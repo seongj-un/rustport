@@ -76,12 +76,9 @@ pub fn to_fixed(n: f64, digits: usize) -> String {
         };
         return format!("{:.*}", digits, up);
     }
-    if rounded
-        .trim_start_matches('-')
-        .chars()
-        .all(|c| c == '0' || c == '.')
-    {
-        // JavaScript writes -0 as 0.
+    if n == 0.0 {
+        // -0 is written as 0; a negative number that rounds to zero keeps
+        // its sign ((-0.0001).toFixed(2) is "-0.00").
         return rounded.trim_start_matches('-').to_string();
     }
     rounded
@@ -364,9 +361,76 @@ fn write_json(out: &mut String, value: &serde_json::Value, indent: usize, level:
     }
 }
 
-/// `JSON.parse(text)`; the error message is JavaScript's form.
+/// `JSON.parse(text)`. The error is a `SyntaxError` worded like Node's
+/// (V8) for the common cases: empty or cut-off input, a stray token, a key
+/// that is not a string, text after the value. Other errors keep the same
+/// forms with serde_json's position, which can differ from V8's.
 pub fn json_parse(text: &str) -> Result<serde_json::Value, JsError> {
-    serde_json::from_str(text).map_err(|e| JsError::new("SyntaxError", &e.to_string()))
+    serde_json::from_str(text).map_err(|e| JsError::new("SyntaxError", &json_error(text, &e)))
+}
+
+fn json_error(text: &str, e: &serde_json::Error) -> String {
+    if e.classify() == serde_json::error::Category::Eof {
+        return "Unexpected end of JSON input".to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    // serde_json's line and column (1-based, the column counts bytes) to a
+    // character position.
+    let line_start: usize = text
+        .split_inclusive('\n')
+        .take(e.line().saturating_sub(1))
+        .map(|l| l.chars().count())
+        .sum();
+    let line_text = text
+        .split('\n')
+        .nth(e.line().saturating_sub(1))
+        .unwrap_or("");
+    let column_chars = line_text
+        .char_indices()
+        .take_while(|(i, _)| *i < e.column().saturating_sub(1))
+        .count();
+    let pos = (line_start + column_chars).min(chars.len().saturating_sub(1));
+    let at = format!(
+        "at position {pos} (line {} column {})",
+        e.line(),
+        column_chars + 1
+    );
+    let message = e.to_string();
+    if message.starts_with("trailing characters") {
+        return format!("Unexpected non-whitespace character after JSON {at}");
+    }
+    if message.starts_with("key must be a string") {
+        return format!("Expected property name or '}}' in JSON {at}");
+    }
+    // `Unexpected token 'x', "<text>" is not valid JSON`, with 10
+    // characters on each side of the token when the text is long.
+    let token = chars.get(pos).copied().unwrap_or(' ');
+    let context = if chars.len() <= 20 {
+        format!("\"{text}\"")
+    } else {
+        let from = pos.saturating_sub(10);
+        let to = (pos + 10).min(chars.len());
+        format!(
+            "{}\"{}\"{}",
+            if from > 0 { "..." } else { "" },
+            chars[from..to].iter().collect::<String>(),
+            if to < chars.len() { "..." } else { "" }
+        )
+    };
+    format!("Unexpected token '{token}', {context} is not valid JSON")
+}
+
+/// An `io::Error` worded like Node's for the common codes (`ENOENT: no
+/// such file or directory, open 'x'`); `e.to_string()` is the message.
+fn node_io_error(e: std::io::Error, path: &str) -> std::io::Error {
+    use std::io::ErrorKind;
+    let message = match e.kind() {
+        ErrorKind::NotFound => format!("ENOENT: no such file or directory, open '{path}'"),
+        ErrorKind::PermissionDenied => format!("EACCES: permission denied, open '{path}'"),
+        ErrorKind::IsADirectory => "EISDIR: illegal operation on a directory, read".to_string(),
+        _ => return e,
+    };
+    std::io::Error::new(e.kind(), message)
 }
 
 // ----------------------------------------------------------------- errors
@@ -460,9 +524,12 @@ fn decode(bytes: Vec<u8>) -> String {
     }
 }
 
-/// `fs.readFileSync(path, "utf8")`.
+/// `fs.readFileSync(path, "utf8")`; errors read like Node's (ENOENT,
+/// EACCES, EISDIR).
 pub fn read_file_utf8(path: &str) -> std::io::Result<String> {
-    std::fs::read(path).map(decode)
+    std::fs::read(path)
+        .map(decode)
+        .map_err(|e| node_io_error(e, path))
 }
 
 /// `fs.readFileSync(0, "utf8")`: all of standard input.
@@ -474,7 +541,7 @@ pub fn read_stdin_utf8() -> std::io::Result<String> {
 
 /// `fs.writeFileSync(path, content)`.
 pub fn write_file(path: &str, content: &str) -> std::io::Result<()> {
-    std::fs::write(path, content)
+    std::fs::write(path, content).map_err(|e| node_io_error(e, path))
 }
 
 /// `fs.existsSync(path)`.
@@ -485,6 +552,36 @@ pub fn exists(path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn errors_read_like_node() {
+        let message = |text: &str| json_parse(text).unwrap_err().message;
+        assert_eq!(message(""), "Unexpected end of JSON input");
+        assert_eq!(message("nul"), "Unexpected end of JSON input");
+        assert_eq!(
+            message("hello"),
+            "Unexpected token 'h', \"hello\" is not valid JSON"
+        );
+        assert_eq!(
+            message("{\"a\":1}x"),
+            "Unexpected non-whitespace character after JSON at position 7 (line 1 column 8)"
+        );
+        assert_eq!(
+            message("{a:1}"),
+            "Expected property name or '}' in JSON at position 1 (line 1 column 2)"
+        );
+        assert_eq!(json_parse("hello").unwrap_err().name, "SyntaxError");
+        assert_eq!(
+            read_file_utf8("/nonexistent-rustport/x.json")
+                .unwrap_err()
+                .to_string(),
+            "ENOENT: no such file or directory, open '/nonexistent-rustport/x.json'"
+        );
+        assert_eq!(
+            read_file_utf8("/").unwrap_err().to_string(),
+            "EISDIR: illegal operation on a directory, read"
+        );
+    }
 
     #[test]
     fn numbers_print_like_javascript() {
@@ -512,7 +609,10 @@ mod tests {
         }
         assert_eq!(to_fixed(1.005, 2), "1.00");
         assert_eq!(to_fixed(0.125, 2), "0.13");
-        assert_eq!(to_fixed(-0.0001, 2), "0.00");
+        assert_eq!(to_fixed(-0.0001, 2), "-0.00");
+        assert_eq!(to_fixed(-0.004, 2), "-0.00");
+        assert_eq!(to_fixed(-0.0, 2), "0.00");
+        assert_eq!(to_fixed(-1.005, 2), "-1.00");
         assert_eq!(to_fixed(2.5, 0), "3");
     }
 

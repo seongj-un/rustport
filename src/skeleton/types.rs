@@ -704,11 +704,15 @@ impl<'p> Types<'p> {
             optional: f.optional,
         }));
         let mut fields = self.fields_code(&flat, file, module, rust_name)?;
+        // Only `#name` fields are private at run time; TypeScript's
+        // `private` keyword is erased, and JSON.stringify prints those.
+        // The IR marks both as private; the class source tells them apart.
         for field in fields.iter_mut() {
-            field.skip = class
-                .fields
-                .iter()
-                .any(|f| f.name == field.ts_name && f.private);
+            field.skip = class.fields.iter().any(|f| {
+                f.name == field.ts_name
+                    && f.private
+                    && class.snippet.source.contains(&format!("#{}", f.name))
+            });
         }
         let plain = fields.iter().all(|f| f.ty.is_plain());
         self.class_fields.insert(

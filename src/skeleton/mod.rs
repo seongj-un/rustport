@@ -49,6 +49,10 @@ pub enum SlotKind {
     Constructor,
     /// A constant whose value is not a literal: a function returning it.
     Constant,
+    /// A constant some function changes (`seen.add(x)`): the function
+    /// returns its initial value, and the value lives in a thread-local
+    /// `<NAME>_STATE` (see [`shared_state_name`]).
+    SharedConstant,
     /// The module's top-level statements: `module_init()`.
     ModuleInit,
 }
@@ -278,6 +282,7 @@ pub fn generate(program: &Program, package: &str) -> Skeleton {
         notes,
         fn_names: BTreeMap::new(),
         impl_generics: BTreeMap::new(),
+        shared: BTreeMap::new(),
     };
     builder.name_values();
     let mut modules = Vec::new();
@@ -340,6 +345,15 @@ struct Gen<'p> {
     /// name.
     fn_names: BTreeMap<(String, String), String>,
     impl_generics: BTreeMap<(String, String), Vec<String>>,
+    /// (file, TypeScript name) of constants kept in a thread-local, to
+    /// the thread-local's name.
+    shared: BTreeMap<(String, String), String>,
+}
+
+/// The thread-local that holds a module constant functions change:
+/// `seen` is `SEEN_STATE`.
+pub fn shared_state_name(ts_name: &str) -> String {
+    format!("{}_STATE", names::screaming(ts_name))
 }
 
 const WRITE_CALLS: &[&str] = &[
@@ -465,6 +479,11 @@ impl Gen<'_> {
                             } else {
                                 parts.push(format!("{rust} as {local}"));
                             }
+                            // A constant kept in a thread-local comes with it.
+                            if let Some(state) = self.shared.get(&(dep.clone(), name.name.clone()))
+                            {
+                                parts.push(state.clone());
+                            }
                         }
                         None => self.notes.push(format!(
                             "{}: {}에서 가져오는 {}를 찾지 못했습니다",
@@ -582,8 +601,26 @@ impl Gen<'_> {
             return;
         }
         let hint = names::pascal(&c.name);
+        let mut kind = SlotKind::Constant;
         let (signature, unmapped) = match self.types.value(&c.ty, &module.file, rust_mod, &hint) {
-            Ok(ty) => (Some(format!("pub fn {name}() -> {}", ty.owned())), None),
+            Ok(ty) => {
+                // Read through a function, a constant that functions
+                // change would start over at every read; it is kept in a
+                // thread-local instead, which the function only fills.
+                if self.mutated(&c.name) {
+                    let state = shared_state_name(&c.name);
+                    let _ = writeln!(
+                        header,
+                        "\nthread_local! {{\n    /// `{}`, which functions change. Read it with `{state}.with_borrow(|v| ...)`, change it with `{state}.with_borrow_mut(|v| ...)`.\n    pub static {state}: std::cell::RefCell<{}> = std::cell::RefCell::new({name}());\n}}",
+                        c.name,
+                        ty.owned()
+                    );
+                    self.shared
+                        .insert((module.file.clone(), c.name.clone()), state);
+                    kind = SlotKind::SharedConstant;
+                }
+                (Some(format!("pub fn {name}() -> {}", ty.owned())), None)
+            }
             Err(reason) => (None, Some(reason)),
         };
         if let Some(reason) = &unmapped {
@@ -599,13 +636,84 @@ impl Gen<'_> {
             owner: None,
             name,
             ts_name: c.name.clone(),
-            kind: SlotKind::Constant,
+            kind,
             signature,
             unmapped,
             ts_source: c.snippet.source.clone(),
             writes_files: false,
             rule_body: None,
         });
+    }
+
+    /// Whether some code changes the module constant `name` in place: a
+    /// mutating method call (`name.add(x)`, `name.push(x)`, ...) or an
+    /// assignment to a property or element (`name.n += 1`, `name[k] = v`).
+    /// A local variable with the same name counts too; keeping such a
+    /// constant shared is harmless.
+    fn mutated(&self, name: &str) -> bool {
+        const MUTATORS: &[&str] = &[
+            "add",
+            "set",
+            "delete",
+            "clear",
+            "push",
+            "pop",
+            "shift",
+            "unshift",
+            "splice",
+            "sort",
+            "reverse",
+            "fill",
+            "copyWithin",
+        ];
+        let assigns = |t: &str| {
+            (t.starts_with('=') && !t.starts_with("==") && !t.starts_with("=>"))
+                || [
+                    "+=", "-=", "*=", "/=", "%=", "++", "--", "||=", "&&=", "??=",
+                ]
+                .iter()
+                .any(|op| t.starts_with(op))
+        };
+        let word = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+        let sources = self.program.modules.iter().flat_map(|m| {
+            m.items
+                .iter()
+                .map(|item| match item {
+                    Item::Function(f) => f.snippet.source.as_str(),
+                    Item::Class(c) => c.snippet.source.as_str(),
+                    Item::Const(c) => c.snippet.source.as_str(),
+                    _ => "",
+                })
+                .chain(m.statements.iter().map(|s| s.source.as_str()))
+        });
+        for source in sources {
+            let mut from = 0;
+            while let Some(i) = source[from..].find(name).map(|i| i + from) {
+                from = i + name.len();
+                let before = source[..i].chars().next_back();
+                let after = &source[from..];
+                if before.is_some_and(|c| word(c) || c == '.') || after.starts_with(word) {
+                    continue;
+                }
+                let after = after.trim_start();
+                if let Some(member) = after.strip_prefix('.') {
+                    let member = member.trim_start();
+                    let end = member.find(|c: char| !word(c)).unwrap_or(member.len());
+                    let tail = member[end..].trim_start();
+                    if (MUTATORS.contains(&&member[..end]) && tail.starts_with('('))
+                        || assigns(tail)
+                    {
+                        return true;
+                    }
+                } else if after.starts_with('[')
+                    && let Some(close) = after.find(']')
+                    && assigns(after[close + 1..].trim_start())
+                {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     fn class(&mut self, module: &ir::Module, rust_mod: &str, class: &ir::Class) {

@@ -56,7 +56,7 @@ const PROGRAM: &str = r#"{
            "snippet": {"span": {"line": 6, "column": 1, "end_line": 6}, "source": "static load(text: string): Book {}"}},
           "is_static": true, "private": false, "mutates_this": false}
        ],
-       "snippet": {"span": {"line": 5, "column": 1, "end_line": 7}, "source": "class Book {}"}},
+       "snippet": {"span": {"line": 5, "column": 1, "end_line": 7}, "source": "class Book { readonly titles = []; readonly #byName = new Map<string, Book>(); total = 0; }"}},
       {"item": "const", "name": "LIMIT", "exported": true, "ty": {"kind": "literal", "value": 5}, "literal": 5,
        "snippet": {"span": {"line": 8, "column": 1, "end_line": 8}, "source": "const LIMIT = 5;"}},
       {"item": "const", "name": "NAMES", "exported": true, "ty": {"kind": "map", "key": {"kind": "string"}, "value": {"kind": "named", "name": "Kind", "file": "a.ts", "args": []}}, "literal": null,
@@ -160,7 +160,7 @@ fn types_map_to_rust_declarations() {
     assert!(a.contains("    In {\n        count: f64,\n    },"), "{a}");
     assert!(a.contains("    pub fn kind(&self) -> Kind {"), "{a}");
     assert!(a.contains("    pub fn count(&self) -> f64 {"), "{a}");
-    // The class is a struct; its private field is left out of JSON.
+    // The class is a struct; its #private field is left out of JSON.
     assert!(a.contains("    #[serde(skip)]\n    #[serde(rename = \"byName\")]\n    pub by_name: IndexMap<String, Book>,") || a.contains("    #[serde(skip)]\n    pub by_name: IndexMap<String, Book>,"), "{a}");
     // Constants: a literal is a const, anything else a function.
     assert!(a.contains("pub const LIMIT: f64 = 5.0;"), "{a}");

@@ -132,9 +132,17 @@ pub fn describe_slot(slot: &Slot) -> String {
         Some(owner) => format!("method of `{owner}`"),
         None => "free function".to_string(),
     };
+    let shared;
     let what = match slot.kind {
         SlotKind::Constant => {
             " It returns the value of the TypeScript constant; it is called wherever the constant is read."
+        }
+        SlotKind::SharedConstant => {
+            let state = crate::skeleton::shared_state_name(&slot.ts_name);
+            shared = format!(
+                " It returns the initial value of a TypeScript constant that functions change. The value lives in the thread-local `{state}` the module declares: everywhere the constant is read or changed, use `{state}.with_borrow(|v| ...)` or `{state}.with_borrow_mut(|v| ...)`, never this function."
+            );
+            shared.as_str()
         }
         SlotKind::ModuleInit => {
             " It runs the module's top-level statements, in order; main() calls it once at start."

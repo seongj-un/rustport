@@ -376,6 +376,18 @@ fn every_fixture_skeleton_passes_cargo_check() {
             stderr_text(&run)
         );
     }
+    // Constants that functions change live in thread-locals; a
+    // TypeScript-private field is printed by JSON.stringify, a #field not.
+    let code = fs::read_to_string(dir.path().join("shared-state/src/main_ts.rs")).unwrap();
+    for expect in [
+        "pub static SEEN_STATE: std::cell::RefCell<IndexSet<String>> = std::cell::RefCell::new(seen());",
+        "pub static TOTALS_STATE: std::cell::RefCell<IndexMap<String, f64>>",
+        "    pub count: f64,",
+        "    #[serde(skip)]\n    pub secret: String,",
+    ] {
+        assert!(code.contains(expect), "{expect}\n{code}");
+    }
+    assert!(!code.contains("#[serde(skip)]\n    pub count"), "{code}");
 }
 
 /// A string that must never reach a prompt.
