@@ -1,0 +1,2 @@
+# Input file does not exist: runtime error, exit 1.
+args = ["balance", "nope.txt"]

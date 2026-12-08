@@ -1,0 +1,2 @@
+# Writes the JSON summary to summary.json next to the text report.
+args = ["balance", "--sort", "balance", "--out", "summary.json", "ledger.txt"]

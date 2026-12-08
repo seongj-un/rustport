@@ -1,0 +1,3 @@
+# Non-numeric amount after a quoted field that spans two lines: the error names
+# the physical line (csv line_num) and quotes the value with repr().
+args = ["bad.csv"]

@@ -1,0 +1,145 @@
+//! Helpers shared by the integration tests.
+
+#![allow(dead_code)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use serde_json::Value;
+
+/// The `rustport` binary under test.
+pub fn rustport() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_rustport"))
+}
+
+/// The repository root.
+pub fn repo() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+/// A cargo build folder kept between test runs, so repeated runs reuse
+/// dependency builds. `compare` locks it, so parallel tests may share one.
+pub fn shared_target(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name)
+}
+
+pub fn write(path: &Path, content: &str) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, content).unwrap();
+}
+
+pub fn stdout_text(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+pub fn stderr_text(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+/// Every file under `dir` with its content, to prove a run left a folder as it was.
+pub fn tree(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut out = BTreeMap::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(folder) = stack.pop() {
+        for entry in fs::read_dir(&folder).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if entry.file_type().unwrap().is_dir() {
+                stack.push(path);
+            } else {
+                let rel = path.strip_prefix(dir).unwrap().to_path_buf();
+                out.insert(rel, fs::read(&path).unwrap());
+            }
+        }
+    }
+    out
+}
+
+/// Parses `compare --json` output after checking that stdout is exactly one
+/// JSON object and a newline, and that it follows the schema in `docs/samples.md`.
+pub fn parse_report(out: &Output) -> Value {
+    let text = std::str::from_utf8(&out.stdout).expect("stdout is UTF-8");
+    assert!(
+        text.ends_with('\n') && text.matches('\n').count() == 1,
+        "stdout must be one JSON line: {text:?}"
+    );
+    let value: Value = serde_json::from_str(text).expect("stdout is JSON");
+    assert_schema(&value);
+    value
+}
+
+fn keys(value: &Value) -> BTreeSet<&str> {
+    value
+        .as_object()
+        .expect("an object")
+        .keys()
+        .map(String::as_str)
+        .collect()
+}
+
+/// The `compare --json` schema, version 1.
+pub fn assert_schema(report: &Value) {
+    assert_eq!(
+        keys(report),
+        BTreeSet::from(["schema_version", "sample", "cases", "summary"])
+    );
+    assert_eq!(report["schema_version"], 1);
+    assert!(report["sample"].is_string());
+    let cases = report["cases"].as_array().expect("cases is an array");
+    let mut passed = 0;
+    for case in cases {
+        assert_eq!(
+            keys(case),
+            BTreeSet::from(["name", "status", "mismatches", "original_ms", "rust_ms"])
+        );
+        assert!(case["name"].is_string());
+        let status = case["status"].as_str().expect("status is a string");
+        assert!(["pass", "fail", "error"].contains(&status), "{status}");
+        for field in ["original_ms", "rust_ms"] {
+            let value = &case[field];
+            assert!(
+                value.is_null() || value.as_f64().is_some_and(|ms| ms >= 0.0),
+                "{field}: {value}"
+            );
+        }
+        let mismatches = case["mismatches"]
+            .as_array()
+            .expect("mismatches is an array");
+        for m in mismatches {
+            let present = keys(m);
+            assert!(present.contains("field"), "{m}");
+            assert!(
+                present.is_subset(&BTreeSet::from(["field", "path", "first_diff_line"])),
+                "{m}"
+            );
+            let field = m["field"].as_str().expect("field is a string");
+            assert!(
+                ["stdout", "stderr", "exit_code", "file"].contains(&field),
+                "{m}"
+            );
+            assert_eq!(m.get("path").is_some(), field == "file", "{m}");
+            if let Some(path) = m.get("path") {
+                assert!(path.is_string(), "{m}");
+            }
+            if let Some(line) = m.get("first_diff_line") {
+                assert!(line.as_u64().is_some_and(|n| n >= 1), "{m}");
+            }
+        }
+        match status {
+            "pass" => {
+                assert!(mismatches.is_empty());
+                passed += 1;
+            }
+            "fail" => assert!(!mismatches.is_empty()),
+            _ => assert!(mismatches.is_empty()),
+        }
+    }
+    assert_eq!(report["summary"]["total"], cases.len());
+    assert_eq!(report["summary"]["passed"], passed);
+    assert_eq!(
+        keys(&report["summary"]),
+        BTreeSet::from(["passed", "total"])
+    );
+}

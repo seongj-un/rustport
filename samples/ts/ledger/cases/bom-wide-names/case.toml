@@ -1,0 +1,3 @@
+# UTF-8 BOM, ideographic spaces (U+3000) around fields, mixed-case kind aliases,
+# an emoji account name (2 UTF-16 units) that widens the padded column.
+args = ["balance", "travel.txt"]

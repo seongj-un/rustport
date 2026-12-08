@@ -1,0 +1,2 @@
+# JSON report written to a file; "./report.json" is printed as pathlib shows it.
+args = ["--group-by", "product", "--item", "region", "--format", "json", "--output", "./report.json", "sales.csv"]

@@ -1,0 +1,2 @@
+# Register as JSON: counterparty only on transfers, memo omitted when empty.
+args = ["register", "--json", "--account=적금", "ledger.txt"]

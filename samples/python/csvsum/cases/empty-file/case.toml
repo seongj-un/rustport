@@ -1,0 +1,2 @@
+# Zero-byte input: no header row, runtime error (exit 1).
+args = ["empty.csv"]

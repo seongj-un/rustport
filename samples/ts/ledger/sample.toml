@@ -1,0 +1,9 @@
+name = "ledger"
+lang = "ts"
+description = "거래 내역(날짜|종류|계좌|금액|메모)을 읽어 계좌별 잔액·원장 보고서와 JSON 요약을 만드는 가계부 CLI"
+
+[original]
+run = ["node", "--disable-warning=ExperimentalWarning", "{src}/main.ts"]
+
+[rust]
+bin = "ledger"

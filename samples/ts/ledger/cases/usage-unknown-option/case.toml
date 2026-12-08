@@ -1,0 +1,2 @@
+# Unknown option: usage error, exit 2.
+args = ["balance", "--verbose", "ledger.txt"]

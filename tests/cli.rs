@@ -1,0 +1,660 @@
+//! End-to-end tests of the `rustport` binary on a small generated sample:
+//! deliberately wrong crates, error exits, the JSON schema and what a run may
+//! leave behind. The real samples under `samples/` are checked in `samples.rs`.
+
+mod common;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+use common::{parse_report, rustport, shared_target, stderr_text, stdout_text, tree, write};
+
+/// The original of the mini sample. Case `main` prints three lines, notes
+/// on stderr, writes `out.txt`, deletes `trash.txt` and exits 3. Case
+/// `random` prints a different line on every run.
+const MINI_MAIN_PY: &str = r#"import os
+import sys
+from pathlib import Path
+
+mode = sys.argv[1] if len(sys.argv) > 1 else ""
+if mode == "random":
+    print(os.urandom(8).hex())
+    sys.exit(0)
+print("line one")
+print("line two")
+print("line three")
+sys.stderr.write("note: done\n")
+Path("out.txt").write_text("result 42\n")
+Path("trash.txt").unlink()
+sys.exit(3)
+"#;
+
+fn mini_sample(root: &Path, case_toml: &str) -> PathBuf {
+    let sample = root.join("mini");
+    write(
+        &sample.join("sample.toml"),
+        "name = \"mini\"\nlang = \"python\"\ndescription = \"test sample\"\n\n[original]\nrun = [\"python3\", \"-B\", \"{src}/main.py\"]\n\n[rust]\nbin = \"mini\"\n",
+    );
+    write(&sample.join("src/main.py"), MINI_MAIN_PY);
+    write(&sample.join("cases/main/case.toml"), case_toml);
+    write(&sample.join("cases/main/input/trash.txt"), "remove me\n");
+    write(&sample.join("cases/main/input/keep.txt"), "keep me\n");
+    sample
+}
+
+/// One deliberate difference in the Rust side of the mini sample.
+#[derive(Clone, Copy)]
+struct Variant {
+    second_line: &'static str,
+    note: &'static str,
+    out: &'static str,
+    delete: bool,
+    exit: u8,
+}
+
+const GOOD: Variant = Variant {
+    second_line: "line two",
+    note: "note: done",
+    out: "result 42",
+    delete: true,
+    exit: 3,
+};
+
+fn mini_crate(root: &Path, dir_name: &str, main_rs: &str) -> PathBuf {
+    let krate = root.join(dir_name);
+    write(
+        &krate.join("Cargo.toml"),
+        "[package]\nname = \"mini\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n",
+    );
+    write(&krate.join("src/main.rs"), main_rs);
+    krate
+}
+
+fn variant_main(v: Variant) -> String {
+    format!(
+        r#"use std::fs;
+use std::process::ExitCode;
+
+fn main() -> ExitCode {{
+    println!("line one");
+    println!("{second}");
+    println!("line three");
+    eprintln!("{note}");
+    fs::write("out.txt", "{out}\n").unwrap();
+    if {delete} {{
+        fs::remove_file("trash.txt").unwrap();
+    }}
+    ExitCode::from({exit})
+}}
+"#,
+        second = v.second_line,
+        note = v.note,
+        out = v.out,
+        delete = v.delete,
+        exit = v.exit,
+    )
+}
+
+fn record_ok(sample: &Path) {
+    let out = rustport().arg("record").arg(sample).output().unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "record failed: {}{}",
+        stdout_text(&out),
+        stderr_text(&out)
+    );
+}
+
+fn compare_json(sample: &Path, krate: &Path) -> std::process::Output {
+    rustport()
+        .arg("compare")
+        .arg(sample)
+        .arg("--rust")
+        .arg(krate)
+        .arg("--json")
+        .arg("--target-dir")
+        .arg(shared_target("mini"))
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn record_writes_expected_results_of_the_original() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sample = mini_sample(tmp.path(), "args = []\n");
+    write(
+        &sample.join("cases/random/case.toml"),
+        "args = [\"random\"]\n",
+    );
+
+    let out = rustport().arg("record").arg(&sample).output().unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", stdout_text(&out));
+    let text = stdout_text(&out);
+    assert!(
+        text.contains("두 번 실행한 결과가 달라 기록하지 않았습니다"),
+        "{text}"
+    );
+    assert!(text.contains("결과: 1/2 케이스를 기록했습니다"), "{text}");
+
+    let expected = sample.join("cases/main/expected");
+    let read = |name: &str| fs::read_to_string(expected.join(name)).unwrap();
+    assert_eq!(read("stdout"), "line one\nline two\nline three\n");
+    assert_eq!(read("stderr"), "note: done\n");
+    assert_eq!(read("exit_code"), "3\n");
+    assert_eq!(read("files/out.txt"), "result 42\n");
+    assert_eq!(read("deleted"), "trash.txt\n");
+    assert!(
+        !expected.join("files/keep.txt").exists(),
+        "unchanged inputs are not results"
+    );
+    assert!(!sample.join("cases/random/expected").exists());
+
+    // --check compares without writing: the random case has nothing stored.
+    let before = tree(&sample);
+    let check = rustport()
+        .arg("record")
+        .arg(&sample)
+        .arg("--check")
+        .output()
+        .unwrap();
+    assert_eq!(check.status.code(), Some(1));
+    let text = stdout_text(&check);
+    assert!(text.contains("일치  main"), "{text}");
+    assert!(text.contains("기대 결과가 없습니다"), "{text}");
+    assert_eq!(tree(&sample), before);
+
+    // A stored result that no longer matches the original is reported.
+    write(&expected.join("stdout"), "line one\nline 2\nline three\n");
+    let stale = rustport()
+        .arg("record")
+        .arg(&sample)
+        .arg("--check")
+        .output()
+        .unwrap();
+    assert_eq!(stale.status.code(), Some(1));
+    let text = stdout_text(&stale);
+    assert!(text.contains("다름  main"), "{text}");
+    assert!(text.contains("stdout: 2번째 줄부터 다릅니다"), "{text}");
+}
+
+#[test]
+fn compare_flags_each_wrong_field() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sample = mini_sample(tmp.path(), "args = []\n");
+    record_ok(&sample);
+
+    struct Expect {
+        name: &'static str,
+        variant: Variant,
+        field: Option<(&'static str, Option<&'static str>, Option<u64>)>,
+    }
+    let expectations = [
+        Expect {
+            name: "good",
+            variant: GOOD,
+            field: None,
+        },
+        Expect {
+            name: "stdout",
+            variant: Variant {
+                second_line: "line 2",
+                ..GOOD
+            },
+            field: Some(("stdout", None, Some(2))),
+        },
+        Expect {
+            name: "exit",
+            variant: Variant { exit: 4, ..GOOD },
+            field: Some(("exit_code", None, None)),
+        },
+        Expect {
+            name: "file",
+            variant: Variant {
+                out: "result 43",
+                ..GOOD
+            },
+            field: Some(("file", Some("out.txt"), Some(1))),
+        },
+        Expect {
+            name: "stderr",
+            variant: Variant {
+                note: "note: finished",
+                ..GOOD
+            },
+            field: Some(("stderr", None, Some(1))),
+        },
+        Expect {
+            name: "kept",
+            variant: Variant {
+                delete: false,
+                ..GOOD
+            },
+            field: Some(("file", Some("trash.txt"), None)),
+        },
+    ];
+    for expect in expectations {
+        let krate = mini_crate(tmp.path(), expect.name, &variant_main(expect.variant));
+        let out = compare_json(&sample, &krate);
+        let report = parse_report(&out);
+        let case = &report["cases"][0];
+        let err = stderr_text(&out);
+        match expect.field {
+            None => {
+                assert_eq!(out.status.code(), Some(0), "{}: {err}", expect.name);
+                assert_eq!(case["status"], "pass", "{}: {err}", expect.name);
+                assert_eq!(case["mismatches"], json!([]));
+                assert!(case["rust_ms"].as_f64().is_some());
+            }
+            Some((field, path, line)) => {
+                assert_eq!(out.status.code(), Some(1), "{}: {err}", expect.name);
+                assert_eq!(case["status"], "fail", "{}: {err}", expect.name);
+                let mismatches = case["mismatches"].as_array().unwrap();
+                assert_eq!(mismatches.len(), 1, "{}: {mismatches:?}", expect.name);
+                assert_eq!(mismatches[0]["field"], field, "{}", expect.name);
+                assert_eq!(
+                    mismatches[0].get("path").and_then(Value::as_str),
+                    path,
+                    "{}",
+                    expect.name
+                );
+                assert_eq!(
+                    mismatches[0].get("first_diff_line").and_then(Value::as_u64),
+                    line,
+                    "{}",
+                    expect.name
+                );
+            }
+        }
+        assert_eq!(report["sample"], "mini");
+        assert_eq!(
+            report["summary"],
+            json!({"passed": usize::from(expect.field.is_none()), "total": 1})
+        );
+    }
+
+    // The text report names the field, the line and both sides.
+    let krate = tmp.path().join("stdout");
+    let out = rustport()
+        .arg("compare")
+        .arg(&sample)
+        .arg("--rust")
+        .arg(&krate)
+        .arg("--target-dir")
+        .arg(shared_target("mini"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let text = stdout_text(&out);
+    assert!(text.contains("실패  main"), "{text}");
+    assert!(text.contains("stdout: 2번째 줄부터 다릅니다"), "{text}");
+    assert!(text.contains("기대: \"line two\""), "{text}");
+    assert!(text.contains("실제: \"line 2\""), "{text}");
+    assert!(text.contains("결과: 0/1 통과"), "{text}");
+}
+
+#[test]
+fn compare_accepts_relative_paths() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sample = mini_sample(tmp.path(), "args = []\n");
+    record_ok(&sample);
+    mini_crate(tmp.path(), "good", &variant_main(GOOD));
+    let out = rustport()
+        .args(["compare", "mini", "--rust", "good", "--target-dir", "build"])
+        .current_dir(tmp.path())
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}{}",
+        stdout_text(&out),
+        stderr_text(&out)
+    );
+    assert!(
+        tmp.path().join("build/release/mini").is_file(),
+        "built outside --target-dir"
+    );
+    assert!(tmp.path().join("build/CACHEDIR.TAG").is_file());
+    assert!(!tmp.path().join("good/build").exists());
+
+    // A folder that is neither empty nor a cargo build folder is refused
+    // before anything runs, so a mistyped path is never cleaned.
+    let out = rustport()
+        .args(["compare", "mini", "--rust", "good", "--target-dir", "good"])
+        .current_dir(tmp.path())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{}", stderr_text(&out));
+    assert!(
+        stderr_text(&out).contains("cargo 빌드 폴더도 아닙니다"),
+        "{}",
+        stderr_text(&out)
+    );
+    assert!(!tmp.path().join("good/CACHEDIR.TAG").exists());
+
+    // A crate whose binary has another name must not run the `mini` binary
+    // the earlier build left in the same target folder.
+    let renamed = mini_crate(tmp.path(), "renamed", &variant_main(GOOD));
+    write(
+        &renamed.join("Cargo.toml"),
+        "[package]\nname = \"other\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n",
+    );
+    let out = rustport()
+        .args([
+            "compare",
+            "mini",
+            "--rust",
+            "renamed",
+            "--target-dir",
+            "build",
+        ])
+        .current_dir(tmp.path())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr_text(&out).contains("빌드 결과에 실행 파일이 없습니다"),
+        "{}",
+        stderr_text(&out)
+    );
+}
+
+/// Sets the modification time of every file under `dir`.
+fn touch_tree(dir: &Path, time: std::time::SystemTime) {
+    for path in tree(dir).into_keys() {
+        let file = fs::File::options()
+            .write(true)
+            .open(dir.join(path))
+            .unwrap();
+        file.set_modified(time).unwrap();
+    }
+}
+
+#[test]
+fn compare_never_runs_another_crates_build() {
+    // Two crates with the same package name build to the same place in a
+    // shared target folder. When the earlier build's files look newer than
+    // the next crate's sources (another compare built in between, or a file
+    // system with coarse times), cargo calls the next build fresh.
+    let tmp = tempfile::tempdir().unwrap();
+    let sample = mini_sample(tmp.path(), "args = []\n");
+    record_ok(&sample);
+    let target = tmp.path().join("target");
+    let compare = |krate: &Path| {
+        rustport()
+            .arg("compare")
+            .arg(&sample)
+            .arg("--rust")
+            .arg(krate)
+            .arg("--json")
+            .arg("--target-dir")
+            .arg(&target)
+            .output()
+            .unwrap()
+    };
+    let first = mini_crate(
+        tmp.path(),
+        "first",
+        &variant_main(Variant { exit: 4, ..GOOD }),
+    );
+    let out = compare(&first);
+    assert_eq!(
+        parse_report(&out)["cases"][0]["status"],
+        "fail",
+        "{}",
+        stderr_text(&out)
+    );
+
+    touch_tree(
+        &target,
+        std::time::SystemTime::now() + Duration::from_secs(3600),
+    );
+    let second = mini_crate(tmp.path(), "second", &variant_main(GOOD));
+    let out = compare(&second);
+    assert_eq!(
+        parse_report(&out)["cases"][0]["status"],
+        "pass",
+        "ran the first crate's binary: {}",
+        stderr_text(&out)
+    );
+}
+
+#[test]
+fn compare_reports_a_timeout_as_error() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sample = mini_sample(tmp.path(), "args = []\ntimeout_secs = 1\n");
+    record_ok(&sample);
+    let krate = mini_crate(
+        tmp.path(),
+        "sleepy",
+        "fn main() {\n    std::thread::sleep(std::time::Duration::from_secs(20));\n}\n",
+    );
+    let started = Instant::now();
+    let out = compare_json(&sample, &krate);
+    assert_eq!(out.status.code(), Some(1));
+    let report = parse_report(&out);
+    let case = &report["cases"][0];
+    assert_eq!(case["status"], "error");
+    assert_eq!(case["mismatches"], json!([]));
+    assert_eq!(case["rust_ms"], Value::Null);
+    assert!(
+        stderr_text(&out).contains("시간 초과"),
+        "{}",
+        stderr_text(&out)
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(15),
+        "the sleeping binary was not stopped"
+    );
+}
+
+#[test]
+fn compare_reports_a_failed_build() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sample = mini_sample(tmp.path(), "args = []\n");
+    record_ok(&sample);
+    let krate = mini_crate(
+        tmp.path(),
+        "broken",
+        "fn main() {\n    let x: u32 = \"not a number\";\n}\n",
+    );
+    let out = compare_json(&sample, &krate);
+    assert_eq!(out.status.code(), Some(1));
+    let err = stderr_text(&out);
+    assert!(
+        err.contains("rustport: Rust 크레이트 빌드에 실패했습니다"),
+        "{err}"
+    );
+    assert!(err.contains("  | "), "the cargo output is shown: {err}");
+    let report = parse_report(&out);
+    assert_eq!(report["cases"][0]["status"], "error");
+    assert_eq!(report["summary"], json!({"passed": 0, "total": 1}));
+}
+
+#[test]
+fn bad_input_exits_with_code_2_and_one_korean_line() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sample = mini_sample(tmp.path(), "args = []\n");
+    let krate = mini_crate(tmp.path(), "good", &variant_main(GOOD));
+    let missing = tmp.path().join("no-such-folder");
+
+    let original = fs::read_to_string(sample.join("sample.toml")).unwrap();
+    write(
+        &sample.join("sample.toml"),
+        &original.replace("[original]", "colour = \"red\"\n\n[original]"),
+    );
+    let cases: Vec<(Vec<&std::ffi::OsStr>, &str)> = vec![
+        (
+            vec!["record".as_ref(), sample.as_os_str()],
+            "sample.toml 형식이 잘못됐습니다",
+        ),
+        (
+            vec![
+                "compare".as_ref(),
+                sample.as_os_str(),
+                "--rust".as_ref(),
+                krate.as_os_str(),
+            ],
+            "colour",
+        ),
+        (
+            vec!["record".as_ref(), missing.as_os_str()],
+            "샘플 폴더가 없습니다",
+        ),
+        (vec!["record".as_ref()], "샘플 폴더 경로가 없습니다"),
+        (
+            vec!["compare".as_ref(), sample.as_os_str()],
+            "--rust 옵션이 필요합니다",
+        ),
+        (vec!["frobnicate".as_ref()], "알 수 없는 명령"),
+        (
+            vec![
+                "convert".as_ref(),
+                missing.as_os_str(),
+                "--out".as_ref(),
+                missing.as_os_str(),
+            ],
+            "변환할 프로젝트 폴더가 없습니다",
+        ),
+    ];
+    for (args, message) in cases {
+        let out = rustport().args(&args).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        let err = stderr_text(&out);
+        assert!(err.starts_with("rustport: "), "{args:?}: {err}");
+        assert!(err.contains(message), "{args:?}: {err}");
+        assert_eq!(err.lines().count(), 1, "{args:?}: {err}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+    }
+
+    write(&sample.join("sample.toml"), &original);
+    let out = rustport()
+        .arg("compare")
+        .arg(&sample)
+        .arg("--rust")
+        .arg(&missing)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stderr_text(&out).contains("Rust 크레이트 폴더가 없습니다"));
+}
+
+#[test]
+fn convert_checks_arguments_then_stops() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sample = mini_sample(tmp.path(), "args = []\n");
+    let out = rustport()
+        .arg("convert")
+        .arg(&sample)
+        .arg("--out")
+        .arg(tmp.path().join("out"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let err = stderr_text(&out);
+    assert!(
+        err.contains("0단계에서는 아직 변환을 지원하지 않습니다(언어: python)"),
+        "{err}"
+    );
+    assert!(
+        !tmp.path().join("out").exists(),
+        "convert must not create --out"
+    );
+
+    let ts = tmp.path().join("ts-project");
+    write(&ts.join("src/main.ts"), "console.log(1);\n");
+    let out = rustport()
+        .arg("convert")
+        .arg(&ts)
+        .arg("--out")
+        .arg(tmp.path().join("out"))
+        .output()
+        .unwrap();
+    assert!(
+        stderr_text(&out).contains("(언어: ts)"),
+        "{}",
+        stderr_text(&out)
+    );
+
+    let out = rustport()
+        .arg("convert")
+        .arg(&ts)
+        .arg("--out")
+        .arg(tmp.path().join("out"))
+        .arg("--lang")
+        .arg("c")
+        .output()
+        .unwrap();
+    assert!(
+        stderr_text(&out).contains("(언어: c)"),
+        "{}",
+        stderr_text(&out)
+    );
+}
+
+#[test]
+fn help_and_version_exit_0() {
+    let help = rustport().arg("--help").output().unwrap();
+    assert_eq!(help.status.code(), Some(0));
+    assert!(stdout_text(&help).contains("사용법:"));
+    let version = rustport().arg("--version").output().unwrap();
+    assert_eq!(version.status.code(), Some(0));
+    assert!(stdout_text(&version).starts_with("rustport "));
+}
+
+#[test]
+fn runs_leave_nothing_outside_their_temp_folders() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sample = mini_sample(tmp.path(), "args = []\n");
+    record_ok(&sample);
+    let krate = mini_crate(tmp.path(), "good", &variant_main(GOOD));
+    let own_tmp = tmp.path().join("tmp");
+    let cwd = tmp.path().join("cwd");
+    fs::create_dir(&own_tmp).unwrap();
+    fs::create_dir(&cwd).unwrap();
+    let sample_before = tree(&sample);
+    let crate_before = tree(&krate);
+
+    let runs: [&[&str]; 3] = [&["record", "--check"], &["compare"], &["compare", "--json"]];
+    for extra in runs {
+        let mut command = rustport();
+        command.arg(extra[0]).arg(&sample).args(&extra[1..]);
+        if extra[0] == "compare" {
+            // No --target-dir: the build goes to a fresh temporary folder.
+            command.arg("--rust").arg(&krate);
+        }
+        let out = command
+            .current_dir(&cwd)
+            .env("TMPDIR", &own_tmp)
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{extra:?}: {}{}",
+            stdout_text(&out),
+            stderr_text(&out)
+        );
+    }
+
+    assert_eq!(tree(&sample), sample_before, "the sample folder changed");
+    assert_eq!(
+        tree(&krate),
+        crate_before,
+        "the crate folder changed (Cargo.lock, target/)"
+    );
+    assert_eq!(
+        fs::read_dir(&cwd).unwrap().count(),
+        0,
+        "files left in the working folder"
+    );
+    let left: Vec<_> = fs::read_dir(&own_tmp)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert!(left.is_empty(), "temporary folders left behind: {left:?}");
+}

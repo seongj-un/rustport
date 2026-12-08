@@ -1,0 +1,3 @@
+# Blank lines, empty amounts (skipped), blank group key, quoted key with a comma,
+# a "1_000.5" number, --sort avg, text report written to a file.
+args = ["--sort", "avg", "--output", "summary.txt", "messy.csv"]

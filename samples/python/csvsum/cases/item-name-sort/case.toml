@@ -1,0 +1,2 @@
+# Attached short value and --opt=value forms; quoted product names with commas and "" quotes.
+args = ["-iproduct", "--sort=name", "sales.csv"]

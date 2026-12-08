@@ -6,7 +6,37 @@
 
 ## 상태
 
-개발 중입니다(0단계). 아직 변환 기능은 없습니다.
+0단계입니다. 변환 기능은 아직 없고, 이후 단계가 "제대로 변환됐는가"를 판정할 바탕이 들어 있습니다.
+
+- `rustport record`, `rustport compare`: 원본 프로그램과 Rust 크레이트를 같은 입력으로 실행해 stdout, stderr, 종료 코드, 결과 파일을 비교합니다.
+- 언어별 샘플 CLI 3개(`samples/`)와 케이스, 사람이 손으로 옮긴 Rust 정답 크레이트(`reference-rust/`)
+  - `samples/python/csvsum`: 판매 CSV를 열로 묶어 건수, 합계, 평균을 표나 JSON으로 냅니다.
+  - `samples/ts/ledger`: 거래 내역을 읽어 계좌별 잔액과 원장 보고서, JSON 요약을 만듭니다.
+  - `samples/c/wordstat`: 직접 만든 해시 테이블로 단어 빈도를 세는 텍스트 통계 도구입니다.
+- LLM 백엔드 인터페이스(`src/llm.rs`): 녹화된 응답을 돌려주는 `ReplayBackend`, 이 서버의 Claude 구독으로 `claude` CLI를 실행하는 `ClaudeCliBackend`
+- `rustport convert`는 0단계에서 인자만 검사하고 "아직 지원하지 않습니다" 오류로 끝납니다.
+
+## 사용법
+
+```sh
+cargo build
+target/debug/rustport record  samples/python/csvsum            # 원본 결과를 expected/에 기록
+target/debug/rustport record  samples/python/csvsum --check    # 기록과 지금 원본이 같은지 확인
+target/debug/rustport compare samples/python/csvsum \
+    --rust samples/python/csvsum/reference-rust --target-dir target/samples
+target/debug/rustport compare samples/python/csvsum \
+    --rust samples/python/csvsum/reference-rust --json           # JSON 보고서 하나
+```
+
+- 종료 코드: 0 전부 통과, 1 불일치나 실행 실패(빌드 실패, 시간 초과 포함), 2 사용법 오류(잘못된 인자, 없는 폴더, 잘못된 `sample.toml`/`case.toml`)
+- 원본을 실행하려면 `python3`, `node`(22.18 이상, 타입 제거로 `.ts`를 바로 실행), `cc`가 `PATH`에 있어야 합니다.
+- 샘플 형식, 케이스 실행 규칙, JSON 보고서 형식은 [docs/samples.md](docs/samples.md)에 있습니다.
+
+## 개발
+
+- 검사: `cargo fmt --all --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`. 시험은 실제 `rustport` 바이너리로 세 샘플과 일부러 틀린 크레이트를 실행합니다.
+- CI(`.github/workflows/ci.yml`)는 위 검사에 더해 세 샘플의 `record --check`와 `compare --rust reference-rust`를 실행합니다. LLM은 호출하지 않습니다.
+- 실제 Claude 호출 확인: `cargo run --example claude_smoke -- haiku`. 봇들이 같은 구독 한도를 쓰므로 백엔드를 바꿨을 때만 손으로 한 번 실행합니다.
 
 ## v1 목표
 

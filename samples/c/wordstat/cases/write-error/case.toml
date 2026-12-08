@@ -1,0 +1,1 @@
+args = ["-o", "no/such/dir/out.txt", "text.txt"]

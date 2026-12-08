@@ -1,0 +1,2 @@
+# --top must be a positive integer: usage error (exit 2).
+args = ["--top", "0", "sales.csv"]

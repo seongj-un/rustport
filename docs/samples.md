@@ -1,0 +1,185 @@
+# 샘플 형식과 판정 규칙
+
+rustport의 모든 단계는 이 문서의 규칙으로 "변환한 Rust 프로그램이 원본과 똑같이 동작하는가"를 판정합니다. 구현은 `src/sample.rs`(형식), `src/exec.rs`(실행), `src/outcome.rs`(비교와 `expected/`), `src/commands.rs`(명령)에 있습니다.
+
+## 폴더 구조
+
+```
+samples/<lang>/<name>/
+  sample.toml
+  src/                   원본 코드
+  cases/<case-name>/
+    case.toml
+    input/               실행 전에 작업 폴더로 복사할 파일(선택)
+    <stdin 파일>         case.toml의 stdin이 가리키는 파일(선택)
+    expected/            rustport record가 씁니다. 손으로 고치지 않습니다.
+  reference-rust/        사람이 손으로 옮긴 Rust 정답 크레이트
+```
+
+- `<lang>`은 `python`, `ts`, `c` 중 하나입니다.
+- 케이스 폴더 이름에는 영문, 숫자, `-`, `_`, `.`만 쓸 수 있고 `.`으로 시작할 수 없습니다. 케이스는 폴더 이름순으로 실행합니다. `.`으로 시작하는 폴더와 폴더가 아닌 항목은 케이스로 보지 않습니다.
+
+## sample.toml
+
+```toml
+name = "csvsum"                 # 영문, 숫자, -, _
+lang = "python"                 # python | ts | c
+description = "판매 CSV를 지정한 열로 묶어 집계하는 CLI"
+
+[original]
+build = ["cc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-o", "{bin}", "{src}/main.c"]   # 선택
+run = ["python3", "-B", "{src}/main.py"]
+
+[rust]
+bin = "csvsum"                  # cargo build --release가 만드는 실행 파일 이름
+```
+
+- 모든 키가 필수이고(`build`만 선택), 모르는 키는 오류입니다.
+- 명령 배열의 각 문자열에서 `{src}`는 샘플 `src/`의 절대 경로로, `{bin}`은 빌드 결과 경로로 바뀝니다. 다른 중괄호는 그대로 둡니다. `build` 없이 `run`에 `{bin}`을 쓰면 오류입니다.
+- `run` 뒤에 케이스의 `args`가 붙습니다. 셸을 거치지 않습니다.
+- `build`는 명령 한 번(`record`, `compare` 한 번)에 한 번만 임시 폴더에서 실행하고 결과를 재사용합니다. 환경은 케이스와 같은 깨끗한 환경이고 시간 제한은 300초입니다.
+- Python 샘플은 `python3 -B`로 실행합니다. `-B`가 없으면 Python이 `src/__pycache__`를 써서 샘플 폴더가 바뀝니다.
+- TypeScript 샘플은 Node의 타입 제거로 `.ts`를 바로 실행합니다(`node --disable-warning=ExperimentalWarning {src}/main.ts`, Node 22.18 이상). 경고를 끄는 옵션은 Node 버전에 따라 stderr가 달라지지 않게 합니다.
+
+## case.toml
+
+```toml
+args = ["sales.csv", "--by", "region"]   # 기본값 []
+stdin = "stdin.csv"                       # 케이스 폴더 안의 파일. 없으면 stdin은 비어 있습니다.
+env = { MODE = "fast" }                   # 기본 환경 위에 더할 변수
+stderr = "exact"                          # exact(기본) | ignore
+timeout_secs = 10                         # 1~600, 기본 10
+```
+
+- 모든 키가 선택이고, 모르는 키는 오류입니다.
+- `stdin`은 케이스 폴더 안의 상대 경로여야 합니다(절대 경로, `..` 불가). 링크가 아닌 일반 파일이어야 합니다.
+- `input`이 있으면 링크가 아닌 폴더여야 합니다.
+
+## 케이스 실행 규칙
+
+원본과 Rust 모두 같은 규칙으로 실행합니다.
+
+- 실행마다 새 임시 폴더를 만들고 `input/`의 파일을 복사한 뒤 그 폴더를 작업 폴더(cwd)로 씁니다. 원본과 Rust는 서로 다른 임시 폴더에서 실행합니다. 실행이 끝나면 임시 폴더를 지웁니다.
+- 환경 변수는 모두 비우고 다음만 넣습니다. 케이스의 `env`가 마지막에 더해지고 같은 이름이면 덮어씁니다.
+  - `PATH`: rustport를 실행한 환경의 값
+  - `HOME`: 작업 폴더와 다른, 비어 있는 임시 폴더
+  - `LC_ALL=C.UTF-8`, `TZ=UTC`, `PYTHONHASHSEED=0`, `NO_COLOR=1`
+- stdin은 `stdin` 파일 내용이고, 없으면 바로 끝(EOF)입니다.
+- 프로그램은 자기 프로세스 그룹에서 실행합니다. 프로그램이 끝나거나 시간 제한을 넘기거나 출력 상한을 넘기면 그룹 전체를 종료합니다. 백그라운드에 남긴 자식 프로세스도 함께 끝납니다.
+- 시간 제한을 넘기면 그 케이스는 `error`이고 문구에 "시간 초과"가 들어갑니다.
+- stdout과 stderr는 각각 16MiB까지 받습니다. 넘으면 그 케이스는 `error`입니다.
+- 작업 폴더와 `input/`, `expected/files/`는 파일과 폴더를 합쳐 1만 개, 파일 크기 합계 64MiB까지 읽습니다. 작업 폴더에 링크나 일반 파일이 아닌 항목이 생기면 그 케이스는 `error`입니다.
+
+### 비교 항목
+
+| 항목 | 비교 방법 |
+|---|---|
+| stdout | 바이트 단위로 같아야 합니다. |
+| stderr | 기본은 바이트 단위로 같아야 합니다. `stderr = "ignore"`면 비교하지 않습니다. |
+| 종료 코드 | 같아야 합니다. 신호로 끝나면 `signal N`으로 적고 비교합니다. |
+| 파일 | 실행 뒤 작업 폴더에 새로 생기거나 내용이 바뀐 파일의 경로와 내용(바이트)이 같아야 합니다. |
+| 지운 파일 | 원본이 지운 `input/` 파일을 똑같이 지워야 하고, 원본이 지우지 않은 파일을 지우면 안 됩니다. |
+
+- 파일 권한, 수정 시각, 빈 폴더는 비교하지 않습니다.
+- 줄 번호는 1부터 셉니다. 줄은 `\n`까지 포함해 비교하므로, 마지막 줄바꿈만 다른 경우도 그 줄의 차이로 잡힙니다.
+
+## expected/
+
+`rustport record`가 원본으로 씁니다.
+
+```
+expected/
+  stdout          stdout 그대로
+  stderr          stderr 그대로(stderr = "ignore"인 케이스도 기록은 합니다)
+  exit_code       "0\n", "2\n", "signal 9\n" 같은 한 줄
+  files/<경로>    실행 뒤 새로 생기거나 바뀐 파일(있을 때만 폴더가 생깁니다)
+  deleted         원본이 지운 input 파일 경로, 한 줄에 하나(있을 때만)
+```
+
+- `record`는 케이스마다 원본을 두 번 실행합니다. 두 결과가 위 비교 항목에서 하나라도 다르면 그 케이스를 실패로 알리고 `expected/`를 쓰지 않습니다(기존 기록은 그대로 둡니다).
+- 새 `expected/`는 케이스 폴더 안의 임시 폴더에 먼저 쓰고, 다 쓴 뒤 기존 폴더를 지우고 이름을 바꿉니다.
+- `record --check`는 아무것도 쓰지 않고, 원본을 한 번 실행해 저장된 `expected/`와 비교만 합니다. CI가 이 명령으로 기록이 원본과 맞는지 확인합니다.
+
+## rustport compare
+
+```sh
+rustport compare <샘플 폴더> --rust <크레이트 폴더> [--json] [--target-dir <폴더>]
+```
+
+- 크레이트 폴더를 임시 폴더로 복사한 뒤(`target/`, `.git/` 제외) `cargo build --release`로 빌드합니다. 크레이트 폴더에는 `Cargo.lock`이나 `target/`이 생기지 않습니다. 빌드 시간 제한은 900초입니다.
+- `--target-dir`를 주지 않으면 매번 새 임시 폴더에 빌드한 뒤 지웁니다.
+- `--target-dir`를 주면 그 폴더를 cargo 빌드 폴더로 다시 써서 의존성 빌드를 재사용합니다.
+  - 상대 경로는 rustport를 실행한 폴더 기준입니다.
+  - 새 폴더나 빈 폴더, 이미 cargo가 빌드한 폴더(`.rustc_info.json`)에는 `CACHEDIR.TAG`를 씁니다. 그 밖의 비어 있지 않은 폴더는 사용법 오류(종료 코드 2)로 거절합니다. 잘못 준 경로를 지우지 않기 위해서입니다.
+  - 같은 폴더를 쓰는 compare는 잠금 파일(`.rustport.lock`)로 한 번에 하나씩만 실행합니다. 크레이트 복사도 잠금을 잡은 뒤에 합니다.
+  - 빌드 전에 `cargo clean -p <패키지>`로 이 크레이트 패키지의 이전 결과만 지웁니다(의존성은 남깁니다). 이름이 같은 패키지는 같은 자리에 빌드되고 cargo는 파일 시각으로 다시 빌드할지 정하므로, 지우지 않으면 다른 크레이트의 빌드 결과를 "최신"으로 보고 그대로 실행할 수 있습니다. `[rust] bin` 이름의 이전 실행 파일도 지웁니다.
+- 케이스마다 원본도 한 번 더 실행해 실행 시간을 잽니다. 실행 시간은 보고만 하고 판정에는 쓰지 않습니다.
+- Rust 빌드가 실패하면 cargo 출력 끝부분을 stderr에 보여 주고, 모든 케이스를 `error`로 보고합니다.
+
+### 상태
+
+- `pass`: 모든 비교 항목이 같습니다.
+- `fail`: Rust 프로그램이 끝까지 실행됐지만 다른 항목이 있습니다. `mismatches`에 항목이 하나 이상 있습니다.
+- `error`: 판정할 결과가 없습니다. 빌드 실패, 시간 초과, 실행 실패, 출력 상한 초과, `expected/` 없음이 여기에 해당합니다. `mismatches`는 비어 있고, 이유는 텍스트 보고서(또는 `--json`일 때 stderr)에 한 줄로 나옵니다.
+
+### --json 보고서 (schema_version 1)
+
+stdout에 JSON 객체 하나와 줄바꿈 하나만 씁니다. 다른 안내와 오류는 모두 stderr로 갑니다.
+
+```json
+{"schema_version":1,"sample":"ledger","cases":[{"name":"bad-date","status":"pass","mismatches":[],"original_ms":143.649,"rust_ms":1.499},{"name":"main","status":"fail","mismatches":[{"field":"stdout","first_diff_line":2},{"field":"file","path":"out.txt","first_diff_line":1},{"field":"file","path":"trash.txt"}],"original_ms":21.004,"rust_ms":1.2},{"name":"slow","status":"error","mismatches":[],"original_ms":20.5,"rust_ms":null}],"summary":{"passed":1,"total":3}}
+```
+
+| 키 | 타입 | 뜻 |
+|---|---|---|
+| `schema_version` | 정수 | 항상 `1`. 형식이 바뀌면 올립니다. |
+| `sample` | 문자열 | `sample.toml`의 `name` |
+| `cases[].name` | 문자열 | 케이스 폴더 이름 |
+| `cases[].status` | 문자열 | `pass`, `fail`, `error` |
+| `cases[].mismatches[].field` | 문자열 | `stdout`, `stderr`, `exit_code`, `file` |
+| `cases[].mismatches[].path` | 문자열, 선택 | `field`가 `file`일 때만 있습니다. 작업 폴더 기준 `/` 구분 상대 경로 |
+| `cases[].mismatches[].first_diff_line` | 정수, 선택 | 처음 달라지는 줄(1부터). stdout, stderr, 양쪽에 다 있는 파일의 내용이 다를 때만 있습니다. 종료 코드, 한쪽에만 생긴 파일, 지운 파일 차이에는 없습니다. |
+| `cases[].original_ms` | 실수 또는 `null` | 원본 실행 시간(밀리초, 소수 셋째 자리). 재지 못하면 `null` |
+| `cases[].rust_ms` | 실수 또는 `null` | Rust 실행 시간. 실행하지 못했으면(`error`) `null` |
+| `summary.passed`, `summary.total` | 정수 | `pass` 수, 전체 케이스 수 |
+
+- 차이 목록 순서: stdout, stderr, exit_code, 그다음 파일을 경로순으로.
+- 파일 차이의 종류(한쪽에만 생김, 지우지 않음 등)는 JSON에 없고 텍스트 보고서에만 나옵니다.
+- 샘플이나 인자가 잘못되면(종료 코드 2) JSON을 쓰지 않습니다. 원본 빌드가 실패해도 JSON 없이 종료 코드 1로 끝납니다.
+
+### 종료 코드
+
+모든 명령이 같습니다.
+
+- `0`: 모든 케이스 통과(`record`는 모든 케이스 기록 또는 일치)
+- `1`: 불일치나 실행 실패가 있음(빌드 실패, 시간 초과 포함). `convert`는 0단계에서 항상 1입니다.
+- `2`: 사용법 오류(잘못된 인자, 없는 폴더, 잘못된 `sample.toml`/`case.toml`)
+
+오류 문구는 `rustport: `로 시작하는 한국어 한 줄입니다. 빌드 실패처럼 원인 출력이 있으면 그 아래에 `  | `로 시작하는 줄로 덧붙입니다.
+
+## reference-rust 규칙
+
+- 사람이 손으로 옮긴 정답 크레이트입니다. 비교 실행기가 맞게 판정하는지 확인하고, 자동 변환 결과의 품질과 속도를 견주는 기준이 됩니다.
+- safe Rust만 씁니다(`unsafe` 0).
+- 의존성은 표준 라이브러리가 먼저이고, 필요하면 허용 목록 `clap`(derive), `serde`, `serde_json`, `regex` 안에서만 씁니다. 이 허용 목록은 이후 자동 변환 결과에도 그대로 적용합니다. 지금 세 샘플의 reference-rust는 표준 라이브러리만 씁니다.
+- 각 reference-rust는 저장소 Cargo 워크스페이스에서 빠진(`exclude = ["samples"]`) 독립 크레이트입니다.
+- **변환기는 reference-rust를 절대 읽지 않습니다.** 정답이 변환 입력이나 LLM 프롬프트로 새면 판정이 의미를 잃습니다. 변환기에는 `src/`(그리고 필요하면 `cases/`)만 넘깁니다.
+- `tests/samples.rs`가 `unsafe` 사용과 허용 목록 밖 의존성을 검사합니다.
+
+## 샘플 작성 규칙
+
+- 그 언어를 평소에 쓰는 방식 그대로 짭니다. Rust로 옮기기 쉽게 모양을 맞추지 않습니다.
+- 표준 라이브러리만 쓰고, 모듈 2개 이상으로 나눕니다.
+- 오류는 정해진 문구 한 줄로 내고 트레이스백을 내지 않습니다. 사용법 오류는 종료 코드 2, 실행 오류는 1입니다.
+- 결과가 매번 같아야 합니다. 현재 시각, 난수, PID, 절대 경로, 해시 순서에 따라 출력이 바뀌면 안 되고, 정렬은 동률까지 순서를 정합니다.
+- 케이스는 8개 이상이고 다음을 모두 포함합니다(`tests/samples.rs`가 검사합니다): 사용법 오류(종료 코드 2), 실행 오류(종료 코드 1), 결과 파일을 쓰는 케이스, stdin을 쓰는 케이스, 한글이 들어간 입력.
+- Python 샘플은 3.12와 3.14에서 결과가 같아야 합니다. CI는 러너 기본 `python3`을 쓰는데, 지금 러너는 3.14입니다. 그래서 3.12 확인은 손으로 합니다(`PATH=/usr/bin:$PATH rustport record <샘플> --check`, 이 서버의 `/usr/bin/python3`이 3.12). argparse의 `choices` 오류 문구와 `--help` 형식은 버전마다 달라서 케이스로 쓰지 않습니다.
+- TypeScript 샘플은 타입 제거로 실행되지 않는 문법(enum, namespace, 생성자 매개변수 프로퍼티, 데코레이터)을 쓰지 않고, `localeCompare`와 `Intl`처럼 ICU 버전에 따라 결과가 달라지는 API를 쓰지 않습니다.
+- C 샘플은 `-Werror`로 경고 없이 빌드합니다.
+
+## 새 샘플 추가 순서
+
+1. `sample.toml`, `src/`, `cases/<이름>/case.toml`과 입력 파일을 씁니다.
+2. `rustport record <샘플>`로 `expected/`를 만들고(종료 코드 0), 몇 개를 열어 확인합니다.
+3. `reference-rust/`를 쓰고 `rustport compare <샘플> --rust <샘플>/reference-rust`가 종료 코드 0이 될 때까지 고칩니다.
+4. `cargo test`로 `tests/samples.rs`의 규칙 검사를 통과시킵니다.

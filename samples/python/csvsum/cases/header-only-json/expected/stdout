@@ -1,0 +1,16 @@
+{
+  "group_by": "region",
+  "value": "amount",
+  "sort": "total",
+  "rows": 0,
+  "skipped": 0,
+  "groups": [],
+  "overall": {
+    "count": 0,
+    "total": 0.0,
+    "average": null,
+    "min": null,
+    "max": null,
+    "top": null
+  }
+}

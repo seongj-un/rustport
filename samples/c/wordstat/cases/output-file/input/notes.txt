@@ -1,0 +1,6 @@
+Meeting notes, week 49
+
+- Ship the parser fix before Friday.
+- The parser fix needs one more test.
+- Ask Mina about the test server; the server was down on Monday.
+- Next meeting: Monday, same room.

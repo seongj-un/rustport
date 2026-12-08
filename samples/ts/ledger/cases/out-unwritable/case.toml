@@ -1,0 +1,2 @@
+# --out into a folder that does not exist: runtime error, exit 1, no stdout.
+args = ["balance", "--out", "no/such/dir/summary.json", "ledger.txt"]

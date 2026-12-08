@@ -1,0 +1,2 @@
+args = ["a.txt", "-", "b.txt"]
+stdin = "stdin.txt"

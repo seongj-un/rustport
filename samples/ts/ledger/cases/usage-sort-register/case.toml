@@ -1,0 +1,2 @@
+# --sort is only valid for balance: usage error, exit 2.
+args = ["register", "--sort", "name", "ledger.txt"]

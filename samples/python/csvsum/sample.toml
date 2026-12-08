@@ -1,0 +1,9 @@
+name = "csvsum"
+lang = "python"
+description = "판매 CSV를 지정한 열로 묶어 건수, 합계, 평균, 최소, 최대를 텍스트 표나 JSON으로 내는 집계 CLI"
+
+[original]
+run = ["python3", "-B", "{src}/main.py"]
+
+[rust]
+bin = "csvsum"

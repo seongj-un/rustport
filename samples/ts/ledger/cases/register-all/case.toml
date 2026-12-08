@@ -1,0 +1,2 @@
+# Every posting sorted by date, then line; transfers become two postings.
+args = ["register", "ledger.txt"]

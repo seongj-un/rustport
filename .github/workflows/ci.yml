@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Tool versions
+        run: |
+          rustc --version
+          node --version
+          python3 --version
+          cc --version | head -n 1
+      - name: cargo fmt
+        run: |
+          cargo fmt --all --check
+          find samples -path '*/reference-rust/src/*.rs' -print0 | xargs -0 rustfmt --edition 2021 --check
+      - name: cargo clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: cargo test
+        run: cargo test --locked
+      - name: rustport record --check
+        run: |
+          for sample in samples/*/*/; do
+            target/debug/rustport record "$sample" --check
+          done
+      - name: rustport compare with reference-rust
+        run: |
+          for sample in samples/*/*/; do
+            target/debug/rustport compare "$sample" --rust "${sample}reference-rust" --target-dir target/samples
+          done

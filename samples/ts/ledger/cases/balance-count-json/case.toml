@@ -1,0 +1,2 @@
+# --sort=count (count, then balance, then name) printed as JSON.
+args = ["balance", "--sort=count", "--json", "ties.txt"]
