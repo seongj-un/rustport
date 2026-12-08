@@ -24,6 +24,7 @@ macro_rules! note {
 
 pub mod cli;
 pub mod commands;
+pub mod convert;
 pub mod crate_check;
 pub mod error;
 pub mod exec;
@@ -38,6 +39,7 @@ pub mod sample;
 pub mod sandbox;
 pub mod skeleton;
 pub mod text;
+pub mod verify;
 
 #[cfg(not(target_os = "linux"))]
 compile_error!("rustport runs on Linux only (Landlock, seccomp, /proc)");

@@ -14,7 +14,6 @@ use crate::crate_check;
 use crate::error::Error;
 use crate::exec::{self, CaseError, Env, Jail, RunError, Spec, Stdin};
 use crate::fsutil::{self, TREE_LIMITS};
-use crate::lang::{self, Lang};
 use crate::outcome::{self, ExpectedError, Field, FileProblem, Mismatch};
 use crate::sample::{self, Case, Sample};
 use crate::sandbox::{self, Confinement, Isolation, Limits, Policy, Support};
@@ -1201,30 +1200,6 @@ fn print_json(sample: &Sample, reports: &[CaseReport], passed: usize) -> Result<
         .map_err(|e| Error::failed(format!("JSON 보고서를 만들지 못했습니다: {e}")))?;
     say!("{text}");
     Ok(())
-}
-
-/// `convert`: in stage 0 only checks its arguments (project folder, `--out`,
-/// language), then stops with an error saying conversion is not there yet.
-pub fn convert(project: &Path, out: &Path, lang: Option<Lang>) -> Result<(), Error> {
-    if !project.is_dir() {
-        return Err(Error::usage(format!(
-            "변환할 프로젝트 폴더가 없습니다: {}",
-            show_path(project)
-        )));
-    }
-    if fs::symlink_metadata(out).is_ok_and(|m| !m.is_dir()) {
-        return Err(Error::usage(format!(
-            "--out 경로가 폴더가 아닙니다: {}",
-            show_path(out)
-        )));
-    }
-    let lang = match lang {
-        Some(lang) => lang,
-        None => lang::detect(project)?,
-    };
-    Err(Error::failed(format!(
-        "0단계에서는 아직 변환을 지원하지 않습니다(언어: {lang})"
-    )))
 }
 
 #[cfg(test)]

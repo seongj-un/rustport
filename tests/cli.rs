@@ -734,8 +734,9 @@ fn bad_input_exits_with_code_2_and_one_korean_line() {
 }
 
 #[test]
-fn convert_checks_arguments_then_stops() {
+fn convert_checks_its_input_before_converting() {
     let tmp = tempfile::tempdir().unwrap();
+    // A Python sample: not converted yet, and --out is not created.
     let sample = mini_sample(tmp.path(), "args = []\n");
     let out = rustport()
         .arg("convert")
@@ -744,10 +745,10 @@ fn convert_checks_arguments_then_stops() {
         .arg(tmp.path().join("out"))
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(out.status.code(), Some(2));
     let err = stderr_text(&out);
     assert!(
-        err.contains("0단계에서는 아직 변환을 지원하지 않습니다(언어: python)"),
+        err.contains("아직 TypeScript만 변환할 수 있습니다(언어: python)"),
         "{err}"
     );
     assert!(
@@ -762,28 +763,55 @@ fn convert_checks_arguments_then_stops() {
         .arg(&ts)
         .arg("--out")
         .arg(tmp.path().join("out"))
-        .output()
-        .unwrap();
-    assert!(
-        stderr_text(&out).contains("(언어: ts)"),
-        "{}",
-        stderr_text(&out)
-    );
-
-    let out = rustport()
-        .arg("convert")
-        .arg(&ts)
-        .arg("--out")
-        .arg(tmp.path().join("out"))
         .arg("--lang")
         .arg("c")
         .output()
         .unwrap();
+    assert_eq!(out.status.code(), Some(2));
     assert!(
         stderr_text(&out).contains("(언어: c)"),
         "{}",
         stderr_text(&out)
     );
+
+    // --out must be new, empty or an earlier output.
+    let busy = tmp.path().join("busy");
+    write(&busy.join("notes.txt"), "mine\n");
+    let out = rustport()
+        .arg("convert")
+        .arg(&ts)
+        .arg("--out")
+        .arg(&busy)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        stderr_text(&out).contains("비어 있지 않고"),
+        "{}",
+        stderr_text(&out)
+    );
+    assert_eq!(
+        fs::read_to_string(busy.join("notes.txt")).unwrap(),
+        "mine\n"
+    );
+
+    // A TypeScript project with an empty recording: the first request finds
+    // no answer, convert stops (exit 1) and says why in its report.
+    let replay = tmp.path().join("replay");
+    fs::create_dir(&replay).unwrap();
+    let out = rustport()
+        .arg("convert")
+        .arg(&ts)
+        .arg("--out")
+        .arg(tmp.path().join("out"))
+        .arg("--replay")
+        .arg(&replay)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", stderr_text(&out));
+    assert!(stdout_text(&out).contains("녹화된 응답이 없습니다"));
+    let report = fs::read_to_string(tmp.path().join("out/rustport-report.json")).unwrap();
+    assert!(report.contains("\"complete\": false"), "{report}");
 }
 
 #[test]
