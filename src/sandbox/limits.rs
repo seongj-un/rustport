@@ -17,22 +17,28 @@ pub struct Limits {
     /// (`RLIMIT_DATA`).
     pub data: u64,
     /// How many more tasks (processes and threads) the user may have than
-    /// when the program started (`RLIMIT_NPROC` counts every task of the user).
+    /// when the program started. `RLIMIT_NPROC` is checked against every
+    /// task of the user, so other programs of the same account count too:
+    /// the headroom is large enough that they rarely reach it, and only stops
+    /// a runaway fork (`docs/sandbox.md`).
     pub tasks_headroom: u64,
 }
+
+/// Tasks a run may add on top of the account's count at its start.
+const TASKS_HEADROOM: u64 = 2048;
 
 impl Limits {
     /// Case runs: files up to the 64 MiB work folder limit.
     pub const CASE: Limits = Limits {
         file_size: 64 * MIB,
         data: 2 * GIB,
-        tasks_headroom: 256,
+        tasks_headroom: TASKS_HEADROOM,
     };
     /// Builds (an original's build command, cargo): build outputs are larger.
     pub const BUILD: Limits = Limits {
         file_size: GIB,
         data: 2 * GIB,
-        tasks_headroom: 256,
+        tasks_headroom: TASKS_HEADROOM,
     };
 
     /// The limits as `setrlimit` values, never above the current hard limits
