@@ -28,6 +28,7 @@ pub mod error;
 pub mod exec;
 pub mod fsutil;
 pub mod lang;
+pub mod llm;
 pub mod outcome;
 pub mod sample;
 pub mod text;
