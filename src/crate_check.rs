@@ -9,7 +9,7 @@
 
 use std::path::{Component, Path};
 
-use proc_macro2::{Delimiter, TokenStream, TokenTree};
+use proc_macro2::{Delimiter, Spacing, TokenStream, TokenTree};
 use toml::{Table, Value};
 
 use crate::fsutil::{self, TREE_LIMITS};
@@ -325,12 +325,15 @@ pub(crate) fn opens_macro(tokens: &[TokenTree], i: usize) -> bool {
 /// path (`process::exit`), not renamed (`process as p`) and not a method
 /// or field (`x.process`). Passed to a macro like that, it can become a
 /// path inside the macro (`$m::$c` with `start!(process, Command)`) that
-/// no check sees.
+/// no check sees. Only `::` makes a path: after one `:`
+/// (`s!(std, process: Command)`) it is macro input like any other word.
 pub(crate) fn bare_process(tokens: &[TokenTree], i: usize) -> bool {
     let punct_at =
         |j: usize, c: char| matches!(tokens.get(j), Some(TokenTree::Punct(p)) if p.as_char() == c);
+    let path_sep = matches!(tokens.get(i + 1), Some(TokenTree::Punct(p)) if p.as_char() == ':' && p.spacing() == Spacing::Joint)
+        && punct_at(i + 2, ':');
     let path_or_as =
-        punct_at(i + 1, ':') || matches!(tokens.get(i + 1), Some(TokenTree::Ident(a)) if a == "as");
+        path_sep || matches!(tokens.get(i + 1), Some(TokenTree::Ident(a)) if a == "as");
     let method = i > 0 && punct_at(i - 1, '.');
     !path_or_as && !method
 }
@@ -752,6 +755,15 @@ mod tests {
             ),
             (
                 "macro_rules! s { ($a:ident, $b:ident, $c:ident) => { $a::$b::$c::new(\"node\") }; }\nfn main() { let _ = s!(std, process, Command); }\n",
+                "process를 매크로 인자로",
+            ),
+            // One `:` after `process` is not a path: still macro input.
+            (
+                "macro_rules! s { ($a:ident, $b:ident : $c:ident) => { $a::$b::$c::new(\"node\") }; }\nfn main() { let _ = s!(std, process: Command); }\n",
+                "process를 매크로 인자로",
+            ),
+            (
+                "macro_rules! s { ($a:ident, $b:ident : : $c:ident) => { $a::$b::$c::new(\"node\") }; }\nfn main() { let _ = s!(std, process: : Command); }\n",
                 "process를 매크로 인자로",
             ),
             // `{self as P}` renames the module like `process as P`, in a
