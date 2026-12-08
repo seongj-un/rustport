@@ -143,15 +143,15 @@ ledger 실제 변환(녹화한 회차)의 보고서에서 목록 일부를 줄�
   "limits": {"max_calls": 40, "compile_retries": 3, "fix_rounds": 3},
   "counts": {"functions": 42, "rules": 1, "llm": 41, "failed": 0},
   "build_ok": true,
-  "builds": 1,
+  "builds": 2,
   "compare": {"passed": 19, "total": 19, "failing": []},
   "unsafe_count": 0,
-  "original_ms": 3444.9,
-  "rust_ms": 85.7,
+  "original_ms": 3230.2,
+  "rust_ms": 73.9,
   "llm": {
     "model": "sonnet", "replay": false, "calls": 4, "limit": 40,
-    "usage": {"input_tokens": 8, "output_tokens": 13316, "cache_creation_input_tokens": 33699, "cache_read_input_tokens": 14712},
-    "requests": [{"purpose": "fill", "module": "cli", "ok": true, "seconds": 14.5, "prompt_chars": 21758, "answer_chars": 4392, "usage": {"input_tokens": 2, "output_tokens": 2116, "cache_creation_input_tokens": 326, "cache_read_input_tokens": 11097}, "error": null}]
+    "usage": {"input_tokens": 10, "output_tokens": 13422, "cache_creation_input_tokens": 45396, "cache_read_input_tokens": 15204},
+    "requests": [{"purpose": "fill", "module": "cli", "ok": true, "seconds": 14.3, "prompt_chars": 22037, "answer_chars": 4444, "usage": {"input_tokens": 2, "output_tokens": 2130, "cache_creation_input_tokens": 11645, "cache_read_input_tokens": 0}, "error": null}]
   },
   "functions": [
     {"id": "cli::parse_args", "ts_name": "parseArgs", "ts_file": "cli.ts", "kind": "function", "origin": "llm", "signature_by": "rules", "asked": 1, "compile_fixes": 0, "case_fixes": 0},
