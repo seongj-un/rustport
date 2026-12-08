@@ -1632,15 +1632,17 @@ def merge_pair(a, b):
     return merge_types([a, b])
 
 
-def assignable(observed, hint):
+def assignable(observed, hint, classes=None):
     """Whether an observed type fits a hint (loosely: same constructor,
-    `int` where `float` is hinted, anything where `any` is)."""
+    `int` where `float` is hinted, anything where `any` is, a project class
+    where the class it extends is hinted). Every member of an observed
+    union has to fit (`None` and `str` fit `str | None`)."""
     if is_unknown(hint) or is_unknown(observed):
         return True
-    if hint.get("kind") == "union":
-        return any(assignable(observed, h) for h in hint["types"])
     if observed.get("kind") == "union":
-        return all(assignable(o, hint) for o in observed["types"])
+        return all(assignable(o, hint, classes) for o in observed["types"])
+    if hint.get("kind") == "union":
+        return any(assignable(observed, h, classes) for h in hint["types"])
     kind = observed.get("kind")
     if kind == "int" and hint.get("kind") in ("float", "num"):
         return True
@@ -1648,6 +1650,15 @@ def assignable(observed, hint):
         return False
     if hint.get("kind") == "other":
         return True
+    if kind == "named" and classes is not None:
+        cls = classes.get((observed.get("file"), observed.get("name")))
+        base = cls.get("extends") if cls else None
+        if base and base != observed and assignable(base, hint, classes):
+            return True
+    if kind == "named" and hint.get("kind") == "named":
+        return (observed.get("file"), observed.get("name")) == (hint.get("file"), hint.get("name"))
+    if kind == "runtime" and hint.get("kind") == "runtime":
+        return observed.get("name") == hint.get("name")
     return kind == hint.get("kind") or kind == "array" and hint.get("kind") == "generator"
 
 
@@ -1675,7 +1686,7 @@ def apply_observations(program, observed, scopes, modules):
             elif p["ty"].get("kind") == "float" and ty.get("kind") == "num" or uses_num(ty) and p["ty"].get("kind") == "union" and any(h.get("kind") == "float" for h in p["ty"]["types"]):
                 p["ty"] = replace_float(p["ty"])
                 notes.append(f"{rel}: {qualname}: 매개변수 {p['name']}는 float 힌트에 int와 float이 모두 와서 수 타입(num)으로 둡니다")
-            elif not assignable(ty, p["ty"]):
+            elif not assignable(ty, p["ty"], program.classes):
                 notes.append(f"{rel}: {qualname}: 매개변수 {p['name']}의 힌트와 실행 중 관찰({', '.join(names)})이 다릅니다. 힌트를 따릅니다")
         names = seen.get("returns", [])
         if names and qualname.split(".")[-1] != "__init__":
@@ -1687,7 +1698,7 @@ def apply_observations(program, observed, scopes, modules):
                 fn["returns"] = fill_detail(fn["returns"], ty)
             elif fn["returns"].get("kind") == "void" and ty.get("kind") != "null":
                 notes.append(f"{rel}: {qualname}: 반환 힌트와 실행 중 관찰({', '.join(names)})이 다릅니다. 힌트를 따릅니다")
-            elif fn["returns"].get("kind") != "void" and not assignable(ty, fn["returns"]):
+            elif fn["returns"].get("kind") != "void" and not assignable(ty, fn["returns"], program.classes):
                 if fn["returns"].get("kind") == "float" and ty.get("kind") == "num":
                     fn["returns"] = {"kind": "num"}
                     notes.append(f"{rel}: {qualname}: 반환값이 float 힌트에 int와 float이 모두 와서 수 타입(num)으로 둡니다")
