@@ -24,8 +24,9 @@ jobs:
         with:
           node-version: 24
       # Pinned: the replayed conversion (tests/replay/ts-ledger) keys its
-      # recordings on the prompts, and compile-fix prompts quote rustc's
-      # messages, so CI uses the rustc the recording was made with.
+      # recordings on the prompts; the recorded code was built and passed
+      # with this rustc, and compile-fix prompts quote rustc's messages, so
+      # CI uses the rustc the recording was made with (docs/convert.md).
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: 1.100.0

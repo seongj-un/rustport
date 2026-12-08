@@ -93,10 +93,11 @@ fn a_rate_limit_stops_everything_without_a_retry() {
 #[test]
 fn answers_are_recorded_for_replay() {
     let dir = tempfile::tempdir().unwrap();
-    let backend = Scripted::new(vec![Ok("first".into()), Ok("again".into())]);
+    let backend = Scripted::new(vec![Ok("first".into()), Ok("first".into())]);
     let mut llm = Llm::new(&backend, "sonnet", Some(ReplayBackend::new(dir.path())), 40);
     llm.ask("fill", None, "same".into()).unwrap();
-    // The same request twice keeps the first recording.
+    // The same request twice with the same answer: one recording answers
+    // both.
     llm.ask("fill", None, "same".into()).unwrap();
     let replay = ReplayBackend::new(dir.path());
     let request = LlmRequest {
@@ -106,6 +107,21 @@ fn answers_are_recorded_for_replay() {
     };
     assert_eq!(replay.complete(&request).unwrap().text, "first");
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn a_repeated_request_with_another_answer_stops_the_recording() {
+    // Replay would answer the second request with the first answer.
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Scripted::new(vec![Ok("first".into()), Ok("again".into())]);
+    let mut llm = Llm::new(&backend, "sonnet", Some(ReplayBackend::new(dir.path())), 40);
+    llm.ask("fill", None, "same".into()).unwrap();
+    let stop = llm.ask("fill", None, "same".into()).unwrap_err();
+    assert!(
+        matches!(&stop, Stop::Backend(m) if m.contains("녹화로 재현할 수 없습니다")),
+        "{stop}"
+    );
+    assert!(llm.stopped.is_some());
 }
 
 #[test]

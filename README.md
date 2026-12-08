@@ -46,7 +46,7 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
 ## 개발
 
 - 검사: `npm ci --prefix frontends/ts` 뒤 `cargo fmt --all --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`. 시험은 실제 `rustport` 바이너리로 세 샘플과 일부러 틀린 크레이트를 실행하고, 녹화한 ledger 변환을 재현해 19/19를 확인합니다. `tests/sandbox.rs`는 Landlock이 없으면 실패합니다(건너뛰지 않음).
-- CI(`.github/workflows/ci.yml`)는 위 검사에 더해 세 샘플의 `record --check`(Python 샘플은 3.12로 한 번 더), `compare --rust reference-rust`, 녹화로 재현한 ledger 변환과 그 `compare`를 실행합니다. LLM은 호출하지 않습니다. 녹화 키에 rustc 오류 문구가 들어가므로 CI의 Rust 버전은 녹화한 버전(1.100.0)에 고정합니다.
+- CI(`.github/workflows/ci.yml`)는 위 검사에 더해 세 샘플의 `record --check`(Python 샘플은 3.12로 한 번 더), `compare --rust reference-rust`, 녹화로 재현한 ledger 변환과 그 `compare`를 실행합니다. LLM은 호출하지 않습니다. CI의 Rust 버전은 녹화를 만든 버전(1.100.0)에 고정합니다(이유와 다시 녹화하는 절차는 [docs/convert.md](docs/convert.md)).
 - 실제 Claude 호출 확인: `cargo run --example claude_smoke -- haiku`. 봇들이 같은 구독 한도를 쓰므로 백엔드를 바꿨을 때만 손으로 한 번 실행합니다.
 
 ## v1 목표

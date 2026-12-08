@@ -218,6 +218,16 @@ pub fn convert(options: &ConvertOptions) -> Result<bool, Error> {
             show_path(&options.out)
         )));
     }
+    // A recording folder with answers from another run would answer this
+    // run's repeated requests with that run's text.
+    if let Some(dir) = &options.record_llm
+        && fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_some())
+    {
+        return Err(Error::usage(format!(
+            "--record-llm 폴더가 비어 있지 않습니다(새 폴더나 빈 폴더만 받습니다): {}",
+            show_path(dir)
+        )));
+    }
     let isolation = isolation()?;
     let input = read_input(&options.project, options.lang)?;
     prepare_out(&options.out)?;
