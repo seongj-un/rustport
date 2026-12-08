@@ -382,9 +382,7 @@ impl std::error::Error for CaseError {}
 /// case's stdin and time limit. Returns what the run produced and how long it
 /// took. The temporary folders are removed before returning.
 pub fn run_case(argv: &[OsString], case: &Case) -> Result<(Observed, Duration), CaseError> {
-    let root = tempfile::Builder::new()
-        .prefix("rustport-case-")
-        .tempdir()
+    let root = fsutil::temp_dir("rustport-case-")
         .map_err(|e| CaseError::Setup(format!("임시 폴더를 만들지 못했습니다: {e}")))?;
     let result = run_case_in(root.path(), argv, case);
     fsutil::remove_temp(root);

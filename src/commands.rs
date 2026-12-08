@@ -36,9 +36,7 @@ struct Original {
 }
 
 fn temp_dir(prefix: &str) -> Result<TempDir, Error> {
-    tempfile::Builder::new()
-        .prefix(prefix)
-        .tempdir()
+    fsutil::temp_dir(prefix)
         .map_err(|e| Error::failed(format!("임시 폴더를 만들지 못했습니다: {e}")))
 }
 

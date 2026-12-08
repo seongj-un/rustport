@@ -613,6 +613,7 @@ fn runs_leave_nothing_outside_their_temp_folders() {
     record_ok(&sample);
     let krate = mini_crate(tmp.path(), "good", &variant_main(GOOD));
     let own_tmp = tmp.path().join("tmp");
+    let cache = tmp.path().join("cache");
     let cwd = tmp.path().join("cwd");
     fs::create_dir(&own_tmp).unwrap();
     fs::create_dir(&cwd).unwrap();
@@ -630,6 +631,7 @@ fn runs_leave_nothing_outside_their_temp_folders() {
         let out = command
             .current_dir(&cwd)
             .env("TMPDIR", &own_tmp)
+            .env("XDG_CACHE_HOME", &cache)
             .output()
             .unwrap();
         assert_eq!(
@@ -653,6 +655,21 @@ fn runs_leave_nothing_outside_their_temp_folders() {
         "files left in the working folder"
     );
     let left: Vec<_> = fs::read_dir(&own_tmp)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert!(left.is_empty(), "files left in TMPDIR: {left:?}");
+    assert_temp_base_empty(&cache);
+}
+
+/// rustport's temporary folders live in `<XDG_CACHE_HOME>/rustport/tmp`
+/// (0700); after a run that folder must be empty.
+fn assert_temp_base_empty(cache: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let base = cache.join("rustport/tmp");
+    let mode = fs::metadata(&base).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o700, "{}", base.display());
+    let left: Vec<_> = fs::read_dir(&base)
         .unwrap()
         .map(|e| e.unwrap().file_name())
         .collect();
