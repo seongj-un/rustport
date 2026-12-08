@@ -129,7 +129,7 @@ cargo는 모든 단계에서 깨끗한 환경으로 돕니다.
   - `use std::include_str as read;`로 이름을 바꿔 `read!("/etc/passwd")`처럼 씁니다.
   - 매크로 인자로 이름을 넘깁니다. `macro_rules! m { ($n:ident) => { $n!("/etc/hostname") } }` 뒤 `m!(include_str)`이라고 쓰면 호출 자리(`$n!`)에는 경로 검사를 할 리터럴 이름이 없습니다.
   - 그래서 `use ... as`만 보는 좁은 규칙으로는 부족하고, 이름 자체를 거절합니다. 같은 이름의 변수나 필드도 함께 거절됩니다.
-- 다른 프로그램 실행: `process::` 뒤에는 `ExitCode`, `exit`, `abort`, `Termination`만 올 수 있습니다(`process::Command`, `process::{Stdio}`, `std::os::unix::process::CommandExt` 등은 거절). `std::process`를 다른 이름으로 가져오는 것(`use std::process as p;`)과 `process::*`도 거절합니다. 원본 소스를 문자열로 품고 `node`나 `python3`을 불러 케이스를 통과하는 "변환"을 막기 위해서입니다. 어떻게 가져오든 `std::process`의 항목은 `process::` 뒤에 이름이 나오므로 이 규칙으로 모두 걸립니다. `process`라는 이름의 메서드나 변수(`self.process(c)`)는 해당하지 않습니다. 그래서 변환 결과의 모듈 이름으로 `process`는 쓰지 않습니다.
+- 다른 프로그램 실행: `process::` 뒤에는 `ExitCode`, `exit`, `abort`, `Termination`만 올 수 있습니다(`process::Command`, `process::{Stdio}`, `std::os::unix::process::CommandExt` 등은 거절). `std::process`를 다른 이름으로 가져오는 것(`use std::process as p;`)과 `process::*`도 거절합니다. 원본 소스를 문자열로 품고 `node`나 `python3`을 불러 케이스를 통과하는 "변환"을 막기 위해서입니다. 어떻게 가져오든 `std::process`의 항목은 `process::` 뒤에 이름이 나오므로 이 규칙으로 걸립니다. 예외는 매크로가 인자로 경로를 조립하는 경우입니다(`macro_rules! start { ($m:ident, $c:ident) => { std::$m::$c::new("node") } }`와 `start!(process, Command)`). 그래서 `std::`, `core::`, `alloc::` 바로 뒤에 매크로 변수(`$`)가 오는 경로와, 매크로 호출의 인자나 `macro_rules!` 본문에 `::`나 `as` 없이 나오는 `process`도 거절합니다. `process`라는 이름의 메서드나 변수(`self.process(c)`, 매크로 인자 안의 `x.process()`)는 해당하지 않습니다. 다만 매크로 인자로 넘기는 `process`라는 변수는 거절됩니다. 그래서 변환 결과의 모듈 이름으로 `process`는 쓰지 않습니다.
 - 토큰으로 읽을 수 없는 Rust 소스
 
 검사는 `unsafe` 키워드 수도 셉니다. `tests/samples.rs`는 같은 검사로 세 `reference-rust`의 `unsafe`가 0인지 확인합니다.

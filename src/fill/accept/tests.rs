@@ -187,6 +187,29 @@ fn refuses_processes_network_and_file_writes_the_original_does_not_do() {
             "fn total(xs: &[f64]) -> f64 { js::write_file(\"x\", \"y\").ok(); xs[0] }",
             "파일을 쓰거나 지울 수 없습니다: write_file",
         ),
+        // A macro that builds the path from its arguments, with upper and
+        // lower case variables: no path names `process::Command`.
+        (
+            "fn total(xs: &[f64]) -> f64 {\n    macro_rules! start { ($M:ident, $C:ident) => { std::$M::$C::new(\"node\") }; }\n    start!(process, Command).status().ok();\n    xs[0]\n}",
+            "매크로를 정의할 수 없습니다",
+        ),
+        (
+            "fn total(xs: &[f64]) -> f64 {\n    macro_rules! start { ($m:ident, $c:ident) => { std::$m::$c::new(\"node\") }; }\n    start!(process, Command).status().ok();\n    xs[0]\n}",
+            "매크로를 정의할 수 없습니다",
+        ),
+        (
+            "fn total(xs: &[f64]) -> f64 { use std::process as p; p::exit(1) }",
+            "process as",
+        ),
+        // A body left for later is not a translation.
+        (
+            "fn total(xs: &[f64]) -> f64 { todo!() }",
+            "todo!로 남긴 본문",
+        ),
+        (
+            "fn total(xs: &[f64]) -> f64 { if xs.is_empty() { unimplemented!(\"empty\") } xs[0] }",
+            "unimplemented!로 남긴 본문",
+        ),
     ] {
         let answer = read_with(&s, &["app::total"], &format!("```rust\n{code}\n```"));
         assert!(answer.functions.is_empty(), "{code}");
@@ -204,6 +227,9 @@ fn refuses_processes_network_and_file_writes_the_original_does_not_do() {
             "std::process 항목은 쓸 수 없습니다: Stdio",
         ),
         ("use std::process::*;", "std::process::*는 쓸 수 없습니다"),
+        // The crate check refuses a renamed module too; the answer check
+        // agrees, so no call is spent on a crate that cannot build.
+        ("use std::process as p;", "process as"),
     ] {
         let answer = read_with(
             &s,

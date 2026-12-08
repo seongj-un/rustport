@@ -52,7 +52,10 @@ process.exitCode = n is js::set_exit_code, process.exit(n) is js::exit.
 - readFileSync(path, \"utf8\") is js::read_file_utf8, readFileSync(0, \"utf8\") is \
 js::read_stdin_utf8, writeFileSync is js::write_file.
 - JavaScript regular expressions: the regex crate has no lookaround and no backreferences; rewrite \
-such patterns by hand. Regex::new on a fixed pattern may use expect.
+such patterns by hand. Regex::new on a fixed pattern may use expect. In the regex crate \\d, \\w \
+and \\b are Unicode-aware, in JavaScript they are ASCII: write [0-9], [A-Za-z0-9_] and (?-u:\\b).
+- Write every function completely: no todo!() or unimplemented!() (an impossible branch is \
+unreachable!()), and no macro definitions (macro_rules!).
 - Errors: a function that can throw returns Result<_, Exception>. `throw new X(...)` is \
 `return Err(X::new(...).into())`. try/catch is a match on the Result. `err instanceof X` is \
 `matches!(err, Exception::X(_))`; err.message is err.message(). Errors Node throws itself \

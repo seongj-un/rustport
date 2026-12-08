@@ -684,6 +684,22 @@ impl Reader<'_> {
                 "extern" => {
                     problems.insert("extern을 쓸 수 없습니다".to_string());
                 }
+                // A macro can build a path out of its arguments
+                // (`std::$m::$c`), which no path check here sees.
+                "macro_rules" | "macro" => {
+                    problems.insert("매크로를 정의할 수 없습니다(macro_rules!, macro)".to_string());
+                }
+                "todo" | "unimplemented" if matches!(flat.get(i + 1), Some(Tok::Bang)) => {
+                    problems.insert(format!(
+                        "{word}!로 남긴 본문은 받지 않습니다(함수 전체를 옮겨 주세요)"
+                    ));
+                }
+                "process" if matches!(flat.get(i + 1), Some(Tok::Ident(a)) if a == "as") => {
+                    problems.insert(
+                        "std::process 모듈을 다른 이름으로 가져올 수 없습니다: process as ..."
+                            .to_string(),
+                    );
+                }
                 w if NETWORK_NAMES.contains(&w) => {
                     problems.insert(format!("네트워크를 쓸 수 없습니다: {w}"));
                 }
@@ -925,6 +941,8 @@ enum Tok {
     Close,
     /// `>` (closing generic arguments, as in `Vec::<u8>::new`).
     Gt,
+    /// `!` (a macro call after an identifier).
+    Bang,
     Other,
 }
 
@@ -944,6 +962,7 @@ fn flatten(tokens: TokenStream, out: &mut Vec<Tok>) {
                 }
             }
             TokenTree::Punct(p) if p.as_char() == '>' => out.push(Tok::Gt),
+            TokenTree::Punct(p) if p.as_char() == '!' => out.push(Tok::Bang),
             TokenTree::Punct(_) | TokenTree::Literal(_) => out.push(Tok::Other),
             TokenTree::Group(group) => {
                 if group.delimiter() != Delimiter::None {

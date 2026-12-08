@@ -112,7 +112,7 @@ pub fn check(dir: &Path) -> Result<Checked, Vec<String>> {
                     problems: &mut problems,
                     unsafe_count: 0,
                 };
-                scan.stream(tokens, false);
+                scan.stream(tokens, false, false);
                 unsafe_count += scan.unsafe_count;
             }
             Err(e) => problems.push(format!("Rust 소스를 토큰으로 읽지 못했습니다: {rel}: {e}")),
@@ -302,15 +302,28 @@ struct Scan<'a> {
 }
 
 impl Scan<'_> {
-    /// Walks a token stream. `in_attribute` is true inside `#[...]`.
-    fn stream(&mut self, stream: TokenStream, in_attribute: bool) {
+    /// Walks a token stream. `in_attribute` is true inside `#[...]`,
+    /// `in_macro` inside the arguments of a macro call or the body of a
+    /// `macro_rules!` definition.
+    fn stream(&mut self, stream: TokenStream, in_attribute: bool, in_macro: bool) {
         let tokens: Vec<TokenTree> = stream.into_iter().collect();
+        let punct_at = |i: usize, c: char| matches!(tokens.get(i), Some(TokenTree::Punct(p)) if p.as_char() == c);
         for (i, token) in tokens.iter().enumerate() {
             match token {
                 TokenTree::Group(group) => {
                     let attribute =
                         group.delimiter() == Delimiter::Bracket && starts_attribute(&tokens, i);
-                    self.stream(group.stream(), in_attribute || attribute);
+                    // `name!(...)`, or `macro_rules! name { ... }`.
+                    let macro_group = (i > 0 && punct_at(i - 1, '!'))
+                        || (i > 2
+                            && matches!(&tokens[i - 1], TokenTree::Ident(_))
+                            && punct_at(i - 2, '!')
+                            && matches!(&tokens[i - 3], TokenTree::Ident(m) if m == "macro_rules"));
+                    self.stream(
+                        group.stream(),
+                        in_attribute || attribute,
+                        in_macro || macro_group,
+                    );
                 }
                 TokenTree::Ident(ident) => {
                     let text = ident.to_string();
@@ -337,6 +350,30 @@ impl Scan<'_> {
                     }
                     if name == "process" {
                         self.process_path(&tokens[i + 1..]);
+                        // Passed to a macro, `process` can become a path
+                        // inside it (`$m::$c` with `start!(process,
+                        // Command)`) that no check here sees.
+                        let path_or_as = punct_at(i + 1, ':')
+                            || matches!(tokens.get(i + 1), Some(TokenTree::Ident(a)) if a == "as");
+                        let method = i > 0 && punct_at(i - 1, '.');
+                        if in_macro && !path_or_as && !method {
+                            self.problems.push(format!(
+                                "{}: process를 매크로 인자로 넘길 수 없습니다(다른 프로그램 실행 금지)",
+                                self.file
+                            ));
+                        }
+                    }
+                    // `std::$m::...` in a macro: the path is only known when
+                    // the macro is called.
+                    if matches!(name, "std" | "core" | "alloc")
+                        && punct_at(i + 1, ':')
+                        && punct_at(i + 2, ':')
+                        && punct_at(i + 3, '$')
+                    {
+                        self.problems.push(format!(
+                            "{}: {name}:: 뒤에 매크로 변수를 쓸 수 없습니다({name}::$...; 다른 프로그램 실행 금지)",
+                            self.file
+                        ));
                     }
                 }
                 _ => {}
@@ -662,6 +699,24 @@ mod tests {
                 "macro_rules! m { ($a:ident) => { std::process::$a::new(\"x\") }; }\nfn main() {}\n",
                 "process::$",
             ),
+            // The module and the item both from macro variables, upper and
+            // lower case: `std::$` in the body, `process` in the call.
+            (
+                "macro_rules! start { ($M:ident, $C:ident) => { std::$M::$C::new(\"node\") }; }\nfn main() { let _ = start!(process, Command); }\n",
+                "std:: 뒤에 매크로 변수",
+            ),
+            (
+                "macro_rules! start { ($m:ident, $c:ident) => { std::$m::$c::new(\"node\") }; }\nfn main() {}\n",
+                "std:: 뒤에 매크로 변수",
+            ),
+            (
+                "macro_rules! start { ($M:ident, $C:ident) => { std::$M::$C::new(\"node\") }; }\nfn main() { let _ = start!(process, Command); }\n",
+                "process를 매크로 인자로",
+            ),
+            (
+                "macro_rules! s { ($a:ident, $b:ident, $c:ident) => { $a::$b::$c::new(\"node\") }; }\nfn main() { let _ = s!(std, process, Command); }\n",
+                "process를 매크로 인자로",
+            ),
         ] {
             let found = problems("", source).join("\n");
             assert!(found.contains(word), "{source}: {found}");
@@ -672,6 +727,8 @@ mod tests {
             "use std::{env, process};\nfn main() { let _ = env::args(); process::exit(1) }\n",
             "use std::process::{self, ExitCode as Code};\nfn main() -> Code { if false { process::abort() } Code::SUCCESS }\n",
             "struct P;\nimpl P { fn process(&self) {} }\nfn main() { P.process() }\n",
+            // A method called `process` inside a macro call is not the module.
+            "struct P;\nimpl P { fn process(&self) -> u8 { 1 } }\nfn main() { println!(\"{}\", P.process()); std::process::exit(0) }\n",
         ] {
             assert!(problems("", source).is_empty(), "{source}");
         }
