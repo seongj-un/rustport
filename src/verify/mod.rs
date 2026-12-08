@@ -495,21 +495,21 @@ fn rules_bug(
     keep: usize,
 ) {
     let (stopped, tag) = match skeleton_alone_builds(ctx) {
-        Some(true) => (
+        Alone::Builds => (
             format!(
                 "모델이 더한 코드 때문에 뼈대 규칙이 {what}에서 컴파일 오류가 나서 멈췄습니다(뼈대만으로는 컴파일됩니다. 모델의 보조 코드가 규칙의 이름이나 타입을 가렸을 수 있습니다)"
             ),
             "모델 코드 때문",
         ),
-        Some(false) => (
+        Alone::Fails => (
             format!("뼈대 규칙이 {what}에서 컴파일 오류가 나서 멈췄습니다(규칙의 버그)"),
             "규칙의 버그",
         ),
-        None => (
+        Alone::Unknown(why) => (
             format!(
-                "뼈대 규칙이 {what}에서 컴파일 오류가 나서 멈췄습니다(규칙의 버그로 보이나, 뼈대만 따로 확인하지 못했습니다)"
+                "뼈대 규칙이 {what}에서 컴파일 오류가 나서 멈췄습니다(원인을 확인하지 못했습니다. 뼈대만 따로 확인하지 못했습니다: {why})"
             ),
-            "규칙의 버그",
+            "원인 확인 못함",
         ),
     };
     state.stopped = Some(stopped);
@@ -521,28 +521,64 @@ fn rules_bug(
     );
 }
 
+/// What a `cargo check` of the skeleton alone found.
+#[derive(Debug, PartialEq, Eq)]
+enum Alone {
+    Builds,
+    /// cargo ran and reported compile errors in the crate's `src/`.
+    Fails,
+    /// No answer (why): the check could not be prepared, did not finish
+    /// (time limit), or failed without a compile error of the crate's.
+    Unknown(String),
+}
+
 /// Whether the skeleton alone (every slot `todo!()`, none of the model's
 /// code, [`Skeleton::render_alone`]) passes a confined `cargo check` in the
 /// run's target folder.
-/// `None` when the check could not be run.
-fn skeleton_alone_builds(ctx: &Ctx<'_>) -> Option<bool> {
-    let dir = fsutil::temp_dir("rustport-skeleton-").ok()?;
-    let rendered = ctx.skeleton.render_alone();
-    write_crate(dir.path(), &rendered.files).ok()?;
-    let prepared = commands::prepare_build(dir.path(), Some(ctx.target), ctx.isolation).ok()?;
-    let built = prepared.build(
-        dir.path(),
-        &ctx.skeleton.package,
-        BuildOptions {
-            check: true,
-            json_messages: false,
-        },
-    );
+fn skeleton_alone_builds(ctx: &Ctx<'_>) -> Alone {
+    let built = (|| {
+        let dir = fsutil::temp_dir("rustport-skeleton-")
+            .map_err(|e| Alone::Unknown(format!("임시 폴더: {e}")))?;
+        let rendered = ctx.skeleton.render_alone();
+        write_crate(dir.path(), &rendered.files)
+            .map_err(|e| Alone::Unknown(format!("크레이트 쓰기: {e}")))?;
+        let prepared = commands::prepare_build(dir.path(), Some(ctx.target), ctx.isolation)
+            .map_err(|f| Alone::Unknown(format!("빌드 준비: {}", f.error)))?;
+        let built = prepared.build(
+            dir.path(),
+            &ctx.skeleton.package,
+            BuildOptions {
+                check: true,
+                json_messages: true,
+            },
+        );
+        Ok(judge_alone(built.map(|_| ()).as_ref().err()))
+    })();
+    let alone = built.unwrap_or_else(|unknown| unknown);
     say!(
         "  확인  뼈대만 cargo check: {}",
-        if built.is_ok() { "통과" } else { "실패" }
+        match &alone {
+            Alone::Builds => "통과",
+            Alone::Fails => "실패",
+            Alone::Unknown(_) => "확인하지 못함",
+        }
     );
-    Some(built.is_ok())
+    alone
+}
+
+/// Only compile errors cargo reported count as "the skeleton fails"; a
+/// time limit, a setup failure or a cargo failure without them is no
+/// verdict on the rules.
+fn judge_alone(failure: Option<&commands::BuildFailure>) -> Alone {
+    let Some(failure) = failure else {
+        return Alone::Builds;
+    };
+    if failure.reason == commands::ErrorReason::BuildFailed
+        && !compile_errors(&failure.messages).is_empty()
+    {
+        return Alone::Fails;
+    }
+    Alone::Unknown(format!("{} ({})", failure.error, failure.reason.as_str()))
 }
 
 /// A function whose compile errors outlived its retries: a slot with a
@@ -1191,5 +1227,43 @@ impl<'a> Report<'a> {
             },
             show_path(&out.join(REPORT_FILE))
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::commands::{BuildFailure, ErrorReason};
+
+    fn failure(reason: ErrorReason, messages: &str) -> BuildFailure {
+        BuildFailure {
+            reason,
+            error: Error::failed("cargo check이(가) 끝나지 않았습니다"),
+            messages: messages.as_bytes().to_vec(),
+        }
+    }
+
+    #[test]
+    fn only_compile_errors_make_the_skeleton_alone_fail() {
+        let error = r#"{"reason":"compiler-message","message":{"message":"cannot find type `X`","level":"error","code":{"code":"E0412"},"spans":[{"file_name":"src/main_ts.rs","line_start":3,"column_start":9,"is_primary":true}]}}"#;
+        let warning = error.replace(r#""level":"error""#, r#""level":"warning""#);
+        assert_eq!(judge_alone(None), Alone::Builds);
+        assert_eq!(
+            judge_alone(Some(&failure(ErrorReason::BuildFailed, error))),
+            Alone::Fails
+        );
+        // A time limit or a cargo failure without a compile error of the
+        // crate's (lock file, download), and a failure to prepare.
+        for (reason, messages) in [
+            (ErrorReason::BuildFailed, ""),
+            (ErrorReason::BuildFailed, warning.as_str()),
+            (ErrorReason::SetupFailed, error),
+            (ErrorReason::CrateRefused, ""),
+        ] {
+            let Alone::Unknown(why) = judge_alone(Some(&failure(reason, messages))) else {
+                panic!("{reason:?} {messages}");
+            };
+            assert!(why.contains(reason.as_str()), "{why}");
+        }
     }
 }
