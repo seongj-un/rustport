@@ -28,18 +28,29 @@ jobs:
           toolchain: stable
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # Python 3.12 next to the runner's own python3 (PATH unchanged), for
+      # the 3.12 record check below.
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        id: py312
+        with:
+          python-version: "3.12"
+          update-environment: false
       - name: Tool versions
         run: |
           rustc --version
           node --version
           python3 --version
+          "${{ steps.py312.outputs.python-path }}" --version
           cc --version | head -n 1
+          uname -r
+          cat /sys/kernel/security/lsm; echo
       - name: cargo fmt
         run: |
           cargo fmt --all --check
           find samples -path '*/reference-rust/src/*.rs' -print0 | xargs -0 rustfmt --edition 2021 --check
       - name: cargo clippy
         run: cargo clippy --locked --all-targets -- -D warnings
+      # tests/sandbox.rs fails (never skips) when Landlock is not enforced.
       - name: cargo test
         run: cargo test --locked
       - name: rustport record --check
@@ -47,6 +58,11 @@ jobs:
           for sample in samples/*/*/; do
             target/debug/rustport record "$sample" --check
           done
+      - name: rustport record --check with Python 3.12
+        run: |
+          py312_bin="$(dirname "${{ steps.py312.outputs.python-path }}")"
+          PATH="$py312_bin:$PATH" python3 --version
+          PATH="$py312_bin:$PATH" target/debug/rustport record samples/python/csvsum --check
       - name: rustport compare with reference-rust
         run: |
           for sample in samples/*/*/; do
