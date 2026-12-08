@@ -302,6 +302,57 @@ fn compare_flags_each_wrong_field() {
 }
 
 #[test]
+fn compare_accepts_relative_paths() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sample = mini_sample(tmp.path(), "args = []\n");
+    record_ok(&sample);
+    mini_crate(tmp.path(), "good", &variant_main(GOOD));
+    let out = rustport()
+        .args(["compare", "mini", "--rust", "good", "--target-dir", "build"])
+        .current_dir(tmp.path())
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}{}",
+        stdout_text(&out),
+        stderr_text(&out)
+    );
+    assert!(
+        tmp.path().join("build/release/mini").is_file(),
+        "built outside --target-dir"
+    );
+    assert!(!tmp.path().join("good/build").exists());
+
+    // A crate whose binary has another name must not run the `mini` binary
+    // the earlier build left in the same target folder.
+    let renamed = mini_crate(tmp.path(), "renamed", &variant_main(GOOD));
+    write(
+        &renamed.join("Cargo.toml"),
+        "[package]\nname = \"other\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n",
+    );
+    let out = rustport()
+        .args([
+            "compare",
+            "mini",
+            "--rust",
+            "renamed",
+            "--target-dir",
+            "build",
+        ])
+        .current_dir(tmp.path())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr_text(&out).contains("빌드 결과에 실행 파일이 없습니다"),
+        "{}",
+        stderr_text(&out)
+    );
+}
+
+#[test]
 fn compare_reports_a_timeout_as_error() {
     let tmp = tempfile::tempdir().unwrap();
     let sample = mini_sample(tmp.path(), "args = []\ntimeout_secs = 1\n");

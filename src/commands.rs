@@ -128,6 +128,9 @@ fn build_rust(crate_dir: &Path, target_dir: Option<&Path>, bin: &str) -> Result<
                     show_path(dir)
                 ))
             };
+            // cargo runs in the crate copy and cases run in their own work
+            // folders, so a relative path must be fixed against our cwd now.
+            let dir = &std::path::absolute(dir).map_err(fail)?;
             fs::create_dir_all(dir).map_err(fail)?;
             let lock = File::options()
                 .create(true)
@@ -170,6 +173,19 @@ fn build_rust(crate_dir: &Path, target_dir: Option<&Path>, bin: &str) -> Result<
         timeout: RUST_BUILD_TIMEOUT,
         output_cap: BUILD_OUTPUT_CAP,
     };
+    // A reused target folder may hold this name from an earlier crate; only a
+    // binary this build produced may run.
+    let path = target.join("release").join(bin);
+    match fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(Error::failed(format!(
+                "이전 빌드 결과를 지우지 못했습니다: {}: {e}",
+                show_path(&path)
+            )));
+        }
+    }
     let output = exec::run(&spec)
         .map_err(|e| Error::failed(format!("cargo build가 끝나지 않았습니다: {e}")))?;
     if !output.status.success() {
@@ -180,7 +196,6 @@ fn build_rust(crate_dir: &Path, target_dir: Option<&Path>, bin: &str) -> Result<
         ))
         .with_log(tail_lines(&output.stderr, BUILD_LOG_LINES)));
     }
-    let path = target.join("release").join(bin);
     if !path.is_file() {
         return Err(Error::failed(format!(
             "빌드 결과에 실행 파일이 없습니다: {} (sample.toml의 [rust] bin 값과 크레이트의 바이너리 이름을 확인하세요)",
