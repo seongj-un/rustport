@@ -188,6 +188,12 @@ export function reversed(s: string | undefined): string {
   return (s ?? "").split("").reverse().join("");
 }
 
+export function rest(line: string | undefined): string {
+  const parts = line?.split(",") ?? [];
+  parts.shift();
+  return parts.join(",");
+}
+
 export function lastPart(): string {
   return PATH.split("/").pop() ?? "";
 }
@@ -256,7 +262,7 @@ function tally(n: number, r: Room): number {
     .unwrap();
     let program = extract_ts(dir.path()).unwrap_or_else(|e| panic!("{e:?}"));
     let mutated = |name: &str| function(&program, "a.ts", name).params[0].mutated;
-    for name in ["command", "base", "reversed", "words", "lookAll"] {
+    for name in ["command", "base", "reversed", "rest", "words", "lookAll"] {
         assert!(!mutated(name), "{name}");
     }
     for name in ["bookAll", "bookSome", "bookImported", "count"] {
