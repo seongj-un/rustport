@@ -1,0 +1,528 @@
+//! The intermediate representation a language frontend emits and the
+//! skeleton generator reads (`docs/ir.md`). One [`Program`] holds every
+//! module of a project: its imports, declarations with their types, the
+//! source text of every function, and the constructs the frontend could not
+//! represent.
+//!
+//! Types are those the frontend's type checker settled on, so inferred
+//! return types are filled in. Language-specific details live in fields
+//! that other frontends may leave empty (`throws`, `mutates_this`, ...).
+//!
+//! The TypeScript frontend (`frontends/ts/extract.mjs`) writes this as JSON;
+//! unknown fields are refused so the two sides cannot drift apart silently.
+
+use std::collections::BTreeSet;
+
+use serde::{Deserialize, Serialize};
+
+/// Version of the JSON form. A frontend that writes another version is
+/// refused.
+pub const SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Program {
+    pub schema_version: u32,
+    /// `typescript`.
+    pub lang: String,
+    /// The frontend and the compiler it used, e.g. `typescript 6.0.3`.
+    pub frontend: String,
+    /// Sorted by file.
+    pub modules: Vec<Module>,
+    /// Constructs no item could represent. Nothing is dropped silently:
+    /// whatever is not in `modules` is listed here.
+    pub unsupported: Vec<Unsupported>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Module {
+    /// Path relative to the source folder, `/`-separated (`report.ts`).
+    pub file: String,
+    pub imports: Vec<Import>,
+    /// Declarations in source order.
+    pub items: Vec<Item>,
+    /// Top-level statements that are not declarations, in source order: the
+    /// code that runs when the module is loaded (an entry point's call to
+    /// `main`).
+    pub statements: Vec<Snippet>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Import {
+    /// The module specifier as written (`./ledger.ts`, `node:fs`).
+    pub from: String,
+    /// The project file it names, relative to the source folder; `None` for
+    /// runtime modules (`node:fs`).
+    pub file: Option<String>,
+    pub names: Vec<ImportedName>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImportedName {
+    /// Exported name, `default` for a default import, `*` for a namespace.
+    pub name: String,
+    /// Local name.
+    pub alias: String,
+    /// Only used as a type.
+    pub type_only: bool,
+}
+
+/// A position in a source file: 1-based lines and columns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Span {
+    pub line: u32,
+    pub column: u32,
+    pub end_line: u32,
+}
+
+/// Source text with its position.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Snippet {
+    pub span: Span,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "item", rename_all = "snake_case")]
+pub enum Item {
+    TypeAlias(TypeAlias),
+    Interface(Interface),
+    Class(Box<Class>),
+    Function(Function),
+    Const(Const),
+}
+
+impl Item {
+    pub fn name(&self) -> &str {
+        match self {
+            Item::TypeAlias(t) => &t.name,
+            Item::Interface(i) => &i.name,
+            Item::Class(c) => &c.name,
+            Item::Function(f) => &f.name,
+            Item::Const(c) => &c.name,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TypeAlias {
+    pub name: String,
+    pub exported: bool,
+    pub type_params: Vec<String>,
+    /// The aliased type, expanded one level (the alias itself is not named
+    /// inside its own definition).
+    pub ty: Type,
+    pub snippet: Snippet,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Interface {
+    pub name: String,
+    pub exported: bool,
+    pub type_params: Vec<String>,
+    /// Every property, inherited ones included, in declaration order.
+    pub fields: Vec<Field>,
+    pub snippet: Snippet,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Field {
+    pub name: String,
+    /// Without the `undefined` an optional property adds.
+    pub ty: Type,
+    /// `name?:` (may be absent).
+    pub optional: bool,
+    pub readonly: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Class {
+    pub name: String,
+    pub exported: bool,
+    pub type_params: Vec<String>,
+    /// The base class, when it has one.
+    pub extends: Option<Type>,
+    /// Names of the classes above it up to the runtime `Error`, most derived
+    /// first, when it is an error class (`extends Error`, directly or not):
+    /// `["UsageError", "Error"]`. Empty otherwise.
+    pub error_chain: Vec<String>,
+    pub fields: Vec<ClassField>,
+    pub constructor: Option<Function>,
+    pub methods: Vec<Method>,
+    pub snippet: Snippet,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClassField {
+    /// Without the `#` of a private name.
+    pub name: String,
+    pub ty: Type,
+    pub optional: bool,
+    pub readonly: bool,
+    pub is_static: bool,
+    /// `#name` or `private`.
+    pub private: bool,
+    /// The initializer as written (`= 0` gives `0`).
+    pub initializer: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Method {
+    /// Its name is the method name, without the `#` of a private name.
+    pub function: Function,
+    pub is_static: bool,
+    pub private: bool,
+    /// The method changes `this`: it assigns to a property of `this`, calls
+    /// a changing method (`push`, `set`, ...) on something reached from
+    /// `this`, or calls a method of this class that does.
+    pub mutates_this: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Function {
+    pub name: String,
+    pub exported: bool,
+    pub type_params: Vec<String>,
+    pub params: Vec<Param>,
+    /// For a generator, the generator type; `void` when nothing is returned.
+    pub returns: Type,
+    /// `function*`.
+    pub generator: bool,
+    /// `async` functions are not supported in v1; they are listed in
+    /// `unsupported` as well.
+    pub is_async: bool,
+    /// Defined as `const name = (...) => ...` or `const name = function`.
+    pub arrow: bool,
+    /// Whether a call can end in an exception: a `throw` not caught inside
+    /// the function, a call to a project function that throws, or a runtime
+    /// call known to throw (`readFileSync`, `JSON.parse`, ...).
+    pub throws: bool,
+    /// The whole declaration as written.
+    pub snippet: Snippet,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Param {
+    /// The parameter name, or `arg<N>` for a destructuring pattern.
+    pub name: String,
+    pub ty: Type,
+    /// `name?:`, without the `undefined` it adds to `ty`.
+    pub optional: bool,
+    /// `...name`; `ty` is the array type.
+    pub rest: bool,
+    /// The default value as written (`= 1` gives `1`).
+    pub default: Option<String>,
+    /// The pattern as written when the parameter destructures.
+    pub pattern: Option<String>,
+    /// The function changes what the parameter refers to (assigns to its
+    /// properties or calls a changing method on it).
+    pub mutated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Const {
+    pub name: String,
+    pub exported: bool,
+    pub ty: Type,
+    /// The value when the initializer is a plain literal (string, number,
+    /// boolean, or a template without substitutions), in its evaluated form.
+    pub literal: Option<serde_json::Value>,
+    pub snippet: Snippet,
+}
+
+/// A type as the checker sees it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Type {
+    Number,
+    String,
+    Boolean,
+    Bigint,
+    Void,
+    Undefined,
+    Null,
+    Unknown,
+    Any,
+    Never,
+    /// A string, number or boolean literal type.
+    Literal {
+        value: serde_json::Value,
+    },
+    Array {
+        element: Box<Type>,
+    },
+    Tuple {
+        elements: Vec<Type>,
+    },
+    Map {
+        key: Box<Type>,
+        value: Box<Type>,
+    },
+    Set {
+        element: Box<Type>,
+    },
+    Record {
+        key: Box<Type>,
+        value: Box<Type>,
+    },
+    Union {
+        types: Vec<Type>,
+    },
+    Intersection {
+        types: Vec<Type>,
+    },
+    /// An anonymous object type (a type literal, `Pick<...>`, an object
+    /// literal's inferred type).
+    Object {
+        fields: Vec<Field>,
+    },
+    Function {
+        params: Vec<Param>,
+        returns: Box<Type>,
+    },
+    /// A type declared in the project (interface, class or type alias).
+    Named {
+        name: String,
+        file: String,
+        args: Vec<Type>,
+    },
+    /// A type parameter of the enclosing declaration.
+    TypeParam {
+        name: String,
+    },
+    /// What a generator yields.
+    Generator {
+        element: Box<Type>,
+    },
+    Regexp,
+    /// The runtime `Error` class.
+    Error,
+    /// Anything else, as the checker prints it.
+    Other {
+        text: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Unsupported {
+    pub file: String,
+    pub line: u32,
+    pub column: u32,
+    /// What it is (`enum`, `async function`, `import from a package`, ...).
+    pub construct: String,
+    /// The first line of its source, cut to 120 characters.
+    pub excerpt: String,
+}
+
+/// Why an IR document cannot be used.
+#[derive(Debug)]
+pub enum IrError {
+    Json(serde_json::Error),
+    Version(u32),
+    Invalid(String),
+}
+
+impl std::fmt::Display for IrError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            IrError::Json(e) => write!(f, "중간 표현 JSON을 읽지 못했습니다: {e}"),
+            IrError::Version(v) => write!(
+                f,
+                "중간 표현의 schema_version {v}은 지원하지 않습니다({SCHEMA_VERSION}만 지원)"
+            ),
+            IrError::Invalid(message) => write!(f, "중간 표현이 올바르지 않습니다: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for IrError {}
+
+impl Program {
+    /// Parses and checks a frontend's output: the version, unique module
+    /// files, unique item names per module, and `Named` types that point at
+    /// a declared item.
+    pub fn from_json(text: &str) -> Result<Program, IrError> {
+        let program: Program = serde_json::from_str(text).map_err(IrError::Json)?;
+        if program.schema_version != SCHEMA_VERSION {
+            return Err(IrError::Version(program.schema_version));
+        }
+        program.validate()?;
+        Ok(program)
+    }
+
+    pub fn module(&self, file: &str) -> Option<&Module> {
+        self.modules.iter().find(|m| m.file == file)
+    }
+
+    /// The declaration a `Named` type refers to.
+    pub fn item(&self, file: &str, name: &str) -> Option<&Item> {
+        self.module(file)?.items.iter().find(|i| i.name() == name)
+    }
+
+    fn validate(&self) -> Result<(), IrError> {
+        let mut files = BTreeSet::new();
+        for module in &self.modules {
+            if !files.insert(module.file.as_str()) {
+                return Err(IrError::Invalid(format!(
+                    "모듈이 두 번 나옵니다: {}",
+                    module.file
+                )));
+            }
+            let mut names = BTreeSet::new();
+            for item in &module.items {
+                if !names.insert(item.name()) {
+                    return Err(IrError::Invalid(format!(
+                        "{}: 이름이 두 번 나옵니다: {}",
+                        module.file,
+                        item.name()
+                    )));
+                }
+            }
+        }
+        let mut missing = Vec::new();
+        for module in &self.modules {
+            for item in &module.items {
+                each_type(item, &mut |ty| {
+                    if let Type::Named { name, file, .. } = ty
+                        && self.item(file, name).is_none()
+                    {
+                        missing.push(format!("{file}의 {name}"));
+                    }
+                });
+            }
+        }
+        if let Some(first) = missing.first() {
+            return Err(IrError::Invalid(format!(
+                "선언이 없는 타입을 가리킵니다: {first}"
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Calls `f` on every type an item mentions, nested types included.
+pub fn each_type(item: &Item, f: &mut dyn FnMut(&Type)) {
+    match item {
+        Item::TypeAlias(t) => walk_type(&t.ty, f),
+        Item::Interface(i) => i.fields.iter().for_each(|x| walk_type(&x.ty, f)),
+        Item::Class(c) => {
+            if let Some(base) = &c.extends {
+                walk_type(base, f);
+            }
+            c.fields.iter().for_each(|x| walk_type(&x.ty, f));
+            if let Some(ctor) = &c.constructor {
+                function_types(ctor, f);
+            }
+            c.methods
+                .iter()
+                .for_each(|m| function_types(&m.function, f));
+        }
+        Item::Function(func) => function_types(func, f),
+        Item::Const(c) => walk_type(&c.ty, f),
+    }
+}
+
+fn function_types(func: &Function, f: &mut dyn FnMut(&Type)) {
+    func.params.iter().for_each(|p| walk_type(&p.ty, f));
+    walk_type(&func.returns, f);
+}
+
+/// Calls `f` on `ty` and every type inside it.
+pub fn walk_type(ty: &Type, f: &mut dyn FnMut(&Type)) {
+    f(ty);
+    match ty {
+        Type::Array { element } | Type::Set { element } | Type::Generator { element } => {
+            walk_type(element, f)
+        }
+        Type::Map { key, value } | Type::Record { key, value } => {
+            walk_type(key, f);
+            walk_type(value, f);
+        }
+        Type::Tuple { elements: types } | Type::Union { types } | Type::Intersection { types } => {
+            types.iter().for_each(|t| walk_type(t, f))
+        }
+        Type::Object { fields } => fields.iter().for_each(|x| walk_type(&x.ty, f)),
+        Type::Function { params, returns } => {
+            params.iter().for_each(|p| walk_type(&p.ty, f));
+            walk_type(returns, f);
+        }
+        Type::Named { args, .. } => args.iter().for_each(|t| walk_type(t, f)),
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SMALL: &str = r#"{
+      "schema_version": 1, "lang": "typescript", "frontend": "typescript 6.0.3",
+      "modules": [{
+        "file": "a.ts", "imports": [], "statements": [],
+        "items": [
+          {"item": "type_alias", "name": "Kind", "exported": true, "type_params": [],
+           "ty": {"kind": "union", "types": [{"kind": "literal", "value": "in"}, {"kind": "literal", "value": "out"}]},
+           "snippet": {"span": {"line": 1, "column": 1, "end_line": 1}, "source": "export type Kind = \"in\" | \"out\";"}},
+          {"item": "function", "name": "flip", "exported": false, "type_params": [],
+           "params": [{"name": "k", "ty": {"kind": "named", "name": "Kind", "file": "a.ts", "args": []},
+                       "optional": false, "rest": false, "default": null, "pattern": null, "mutated": false}],
+           "returns": {"kind": "named", "name": "Kind", "file": "a.ts", "args": []},
+           "generator": false, "is_async": false, "arrow": false, "throws": false,
+           "snippet": {"span": {"line": 2, "column": 1, "end_line": 4}, "source": "function flip(k: Kind): Kind { ... }"}}
+        ]
+      }],
+      "unsupported": []
+    }"#;
+
+    #[test]
+    fn reads_and_checks_a_program() {
+        let program = Program::from_json(SMALL).unwrap();
+        assert_eq!(program.modules[0].items.len(), 2);
+        assert!(matches!(
+            program.item("a.ts", "Kind"),
+            Some(Item::TypeAlias(_))
+        ));
+        // The JSON form survives a round trip.
+        let again = serde_json::to_string(&program).unwrap();
+        assert_eq!(Program::from_json(&again).unwrap(), program);
+    }
+
+    #[test]
+    fn refuses_other_versions_unknown_fields_and_dangling_names() {
+        let other = SMALL.replace("\"schema_version\": 1", "\"schema_version\": 9");
+        assert!(matches!(
+            Program::from_json(&other),
+            Err(IrError::Version(9))
+        ));
+        let extra = SMALL.replace("\"lang\":", "\"extra\": 1, \"lang\":");
+        assert!(matches!(Program::from_json(&extra), Err(IrError::Json(_))));
+        let dangling = SMALL.replace(
+            "\"returns\": {\"kind\": \"named\", \"name\": \"Kind\"",
+            "\"returns\": {\"kind\": \"named\", \"name\": \"Gone\"",
+        );
+        let err = Program::from_json(&dangling).unwrap_err().to_string();
+        assert!(err.contains("a.ts의 Gone"), "{err}");
+        let twice = SMALL.replace("\"name\": \"flip\"", "\"name\": \"Kind\"");
+        assert!(
+            Program::from_json(&twice)
+                .unwrap_err()
+                .to_string()
+                .contains("두 번")
+        );
+    }
+}

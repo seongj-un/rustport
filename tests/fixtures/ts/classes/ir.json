@@ -1,0 +1,593 @@
+{
+  "schema_version": 1,
+  "lang": "typescript",
+  "frontend": "typescript 6.0.3",
+  "modules": [
+    {
+      "file": "errors.ts",
+      "imports": [],
+      "items": [
+        {
+          "item": "class",
+          "name": "AppError",
+          "exported": true,
+          "type_params": [],
+          "extends": {
+            "kind": "error"
+          },
+          "error_chain": [
+            "AppError",
+            "Error"
+          ],
+          "fields": [],
+          "constructor": {
+            "name": "constructor",
+            "exported": false,
+            "type_params": [],
+            "params": [
+              {
+                "name": "message",
+                "ty": {
+                  "kind": "string"
+                },
+                "optional": false,
+                "rest": false,
+                "default": null,
+                "pattern": null,
+                "mutated": false
+              }
+            ],
+            "returns": {
+              "kind": "void"
+            },
+            "generator": false,
+            "is_async": false,
+            "arrow": false,
+            "throws": false,
+            "snippet": {
+              "span": {
+                "line": 4,
+                "column": 3,
+                "end_line": 7
+              },
+              "source": "constructor(message: string) {\n    super(message);\n    this.name = \"AppError\";\n  }"
+            }
+          },
+          "methods": [],
+          "snippet": {
+            "span": {
+              "line": 3,
+              "column": 1,
+              "end_line": 8
+            },
+            "source": "export class AppError extends Error {\n  constructor(message: string) {\n    super(message);\n    this.name = \"AppError\";\n  }\n}"
+          }
+        },
+        {
+          "item": "class",
+          "name": "NotFound",
+          "exported": true,
+          "type_params": [],
+          "extends": {
+            "kind": "named",
+            "name": "AppError",
+            "file": "errors.ts",
+            "args": [
+              {
+                "kind": "type_param",
+                "name": "NotFound"
+              }
+            ]
+          },
+          "error_chain": [
+            "NotFound",
+            "AppError",
+            "Error"
+          ],
+          "fields": [
+            {
+              "name": "key",
+              "ty": {
+                "kind": "string"
+              },
+              "optional": false,
+              "readonly": true,
+              "is_static": false,
+              "private": false,
+              "initializer": null
+            }
+          ],
+          "constructor": {
+            "name": "constructor",
+            "exported": false,
+            "type_params": [],
+            "params": [
+              {
+                "name": "key",
+                "ty": {
+                  "kind": "string"
+                },
+                "optional": false,
+                "rest": false,
+                "default": null,
+                "pattern": null,
+                "mutated": false
+              }
+            ],
+            "returns": {
+              "kind": "void"
+            },
+            "generator": false,
+            "is_async": false,
+            "arrow": false,
+            "throws": false,
+            "snippet": {
+              "span": {
+                "line": 13,
+                "column": 3,
+                "end_line": 17
+              },
+              "source": "constructor(key: string) {\n    super(`not found: ${key}`);\n    this.key = key;\n    this.name = \"NotFound\";\n  }"
+            }
+          },
+          "methods": [],
+          "snippet": {
+            "span": {
+              "line": 10,
+              "column": 1,
+              "end_line": 18
+            },
+            "source": "export class NotFound extends AppError {\n  readonly key: string;\n\n  constructor(key: string) {\n    super(`not found: ${key}`);\n    this.key = key;\n    this.name = \"NotFound\";\n  }\n}"
+          }
+        }
+      ],
+      "statements": []
+    },
+    {
+      "file": "shop.ts",
+      "imports": [
+        {
+          "from": "./errors.ts",
+          "file": "errors.ts",
+          "names": [
+            {
+              "name": "NotFound",
+              "alias": "NotFound",
+              "type_only": false
+            }
+          ]
+        }
+      ],
+      "items": [
+        {
+          "item": "class",
+          "name": "Item",
+          "exported": true,
+          "type_params": [],
+          "extends": null,
+          "error_chain": [],
+          "fields": [
+            {
+              "name": "name",
+              "ty": {
+                "kind": "string"
+              },
+              "optional": false,
+              "readonly": true,
+              "is_static": false,
+              "private": false,
+              "initializer": null
+            },
+            {
+              "name": "price",
+              "ty": {
+                "kind": "number"
+              },
+              "optional": false,
+              "readonly": false,
+              "is_static": false,
+              "private": false,
+              "initializer": null
+            }
+          ],
+          "constructor": {
+            "name": "constructor",
+            "exported": false,
+            "type_params": [],
+            "params": [
+              {
+                "name": "name",
+                "ty": {
+                  "kind": "string"
+                },
+                "optional": false,
+                "rest": false,
+                "default": null,
+                "pattern": null,
+                "mutated": false
+              },
+              {
+                "name": "price",
+                "ty": {
+                  "kind": "number"
+                },
+                "optional": false,
+                "rest": false,
+                "default": null,
+                "pattern": null,
+                "mutated": false
+              }
+            ],
+            "returns": {
+              "kind": "void"
+            },
+            "generator": false,
+            "is_async": false,
+            "arrow": false,
+            "throws": false,
+            "snippet": {
+              "span": {
+                "line": 10,
+                "column": 3,
+                "end_line": 13
+              },
+              "source": "constructor(name: string, price: number) {\n    this.name = name;\n    this.price = price;\n  }"
+            }
+          },
+          "methods": [
+            {
+              "function": {
+                "name": "applyDiscount",
+                "exported": false,
+                "type_params": [],
+                "params": [
+                  {
+                    "name": "rate",
+                    "ty": {
+                      "kind": "number"
+                    },
+                    "optional": false,
+                    "rest": false,
+                    "default": null,
+                    "pattern": null,
+                    "mutated": false
+                  }
+                ],
+                "returns": {
+                  "kind": "void"
+                },
+                "generator": false,
+                "is_async": false,
+                "arrow": false,
+                "throws": false,
+                "snippet": {
+                  "span": {
+                    "line": 15,
+                    "column": 3,
+                    "end_line": 17
+                  },
+                  "source": "applyDiscount(rate: number): void {\n    this.price = this.price * (1 - rate);\n  }"
+                }
+              },
+              "is_static": false,
+              "private": false,
+              "mutates_this": true
+            }
+          ],
+          "snippet": {
+            "span": {
+              "line": 6,
+              "column": 1,
+              "end_line": 18
+            },
+            "source": "export class Item {\n  readonly name: string;\n  price: number;\n\n  constructor(name: string, price: number) {\n    this.name = name;\n    this.price = price;\n  }\n\n  applyDiscount(rate: number): void {\n    this.price = this.price * (1 - rate);\n  }\n}"
+          }
+        },
+        {
+          "item": "class",
+          "name": "Shop",
+          "exported": true,
+          "type_params": [],
+          "extends": null,
+          "error_chain": [],
+          "fields": [
+            {
+              "name": "CURRENCY",
+              "ty": {
+                "kind": "literal",
+                "value": "KRW"
+              },
+              "optional": false,
+              "readonly": true,
+              "is_static": true,
+              "private": false,
+              "initializer": "\"KRW\""
+            },
+            {
+              "name": "items",
+              "ty": {
+                "kind": "map",
+                "key": {
+                  "kind": "string"
+                },
+                "value": {
+                  "kind": "named",
+                  "name": "Item",
+                  "file": "shop.ts",
+                  "args": []
+                }
+              },
+              "optional": false,
+              "readonly": false,
+              "is_static": false,
+              "private": true,
+              "initializer": "new Map<string, Item>()"
+            },
+            {
+              "name": "log",
+              "ty": {
+                "kind": "array",
+                "element": {
+                  "kind": "string"
+                }
+              },
+              "optional": false,
+              "readonly": false,
+              "is_static": false,
+              "private": true,
+              "initializer": "[]"
+            },
+            {
+              "name": "count",
+              "ty": {
+                "kind": "number"
+              },
+              "optional": false,
+              "readonly": false,
+              "is_static": false,
+              "private": false,
+              "initializer": "0"
+            }
+          ],
+          "constructor": null,
+          "methods": [
+            {
+              "function": {
+                "name": "add",
+                "exported": false,
+                "type_params": [],
+                "params": [
+                  {
+                    "name": "item",
+                    "ty": {
+                      "kind": "named",
+                      "name": "Item",
+                      "file": "shop.ts",
+                      "args": []
+                    },
+                    "optional": false,
+                    "rest": false,
+                    "default": null,
+                    "pattern": null,
+                    "mutated": false
+                  }
+                ],
+                "returns": {
+                  "kind": "void"
+                },
+                "generator": false,
+                "is_async": false,
+                "arrow": false,
+                "throws": false,
+                "snippet": {
+                  "span": {
+                    "line": 26,
+                    "column": 3,
+                    "end_line": 29
+                  },
+                  "source": "add(item: Item): void {\n    this.#items.set(item.name, item);\n    this.#note(\"add\");\n  }"
+                }
+              },
+              "is_static": false,
+              "private": false,
+              "mutates_this": true
+            },
+            {
+              "function": {
+                "name": "note",
+                "exported": false,
+                "type_params": [],
+                "params": [
+                  {
+                    "name": "what",
+                    "ty": {
+                      "kind": "string"
+                    },
+                    "optional": false,
+                    "rest": false,
+                    "default": null,
+                    "pattern": null,
+                    "mutated": false
+                  }
+                ],
+                "returns": {
+                  "kind": "void"
+                },
+                "generator": false,
+                "is_async": false,
+                "arrow": false,
+                "throws": false,
+                "snippet": {
+                  "span": {
+                    "line": 31,
+                    "column": 3,
+                    "end_line": 33
+                  },
+                  "source": "#note(what: string): void {\n    this.log.push(what);\n  }"
+                }
+              },
+              "is_static": false,
+              "private": true,
+              "mutates_this": true
+            },
+            {
+              "function": {
+                "name": "get",
+                "exported": false,
+                "type_params": [],
+                "params": [
+                  {
+                    "name": "name",
+                    "ty": {
+                      "kind": "string"
+                    },
+                    "optional": false,
+                    "rest": false,
+                    "default": null,
+                    "pattern": null,
+                    "mutated": false
+                  }
+                ],
+                "returns": {
+                  "kind": "named",
+                  "name": "Item",
+                  "file": "shop.ts",
+                  "args": []
+                },
+                "generator": false,
+                "is_async": false,
+                "arrow": false,
+                "throws": true,
+                "snippet": {
+                  "span": {
+                    "line": 35,
+                    "column": 3,
+                    "end_line": 39
+                  },
+                  "source": "get(name: string): Item {\n    const item = this.#items.get(name);\n    if (item === undefined) throw new NotFound(name);\n    return item;\n  }"
+                }
+              },
+              "is_static": false,
+              "private": false,
+              "mutates_this": false
+            },
+            {
+              "function": {
+                "name": "discount",
+                "exported": false,
+                "type_params": [],
+                "params": [
+                  {
+                    "name": "name",
+                    "ty": {
+                      "kind": "string"
+                    },
+                    "optional": false,
+                    "rest": false,
+                    "default": null,
+                    "pattern": null,
+                    "mutated": false
+                  },
+                  {
+                    "name": "rate",
+                    "ty": {
+                      "kind": "number"
+                    },
+                    "optional": false,
+                    "rest": false,
+                    "default": null,
+                    "pattern": null,
+                    "mutated": false
+                  }
+                ],
+                "returns": {
+                  "kind": "void"
+                },
+                "generator": false,
+                "is_async": false,
+                "arrow": false,
+                "throws": true,
+                "snippet": {
+                  "span": {
+                    "line": 41,
+                    "column": 3,
+                    "end_line": 43
+                  },
+                  "source": "discount(name: string, rate: number): void {\n    this.get(name).applyDiscount(rate);\n  }"
+                }
+              },
+              "is_static": false,
+              "private": false,
+              "mutates_this": true
+            },
+            {
+              "function": {
+                "name": "total",
+                "exported": false,
+                "type_params": [],
+                "params": [],
+                "returns": {
+                  "kind": "number"
+                },
+                "generator": false,
+                "is_async": false,
+                "arrow": false,
+                "throws": false,
+                "snippet": {
+                  "span": {
+                    "line": 45,
+                    "column": 3,
+                    "end_line": 49
+                  },
+                  "source": "total(): number {\n    let sum = 0;\n    for (const item of this.#items.values()) sum += item.price;\n    return sum;\n  }"
+                }
+              },
+              "is_static": false,
+              "private": false,
+              "mutates_this": false
+            },
+            {
+              "function": {
+                "name": "empty",
+                "exported": false,
+                "type_params": [],
+                "params": [],
+                "returns": {
+                  "kind": "named",
+                  "name": "Shop",
+                  "file": "shop.ts",
+                  "args": []
+                },
+                "generator": false,
+                "is_async": false,
+                "arrow": false,
+                "throws": false,
+                "snippet": {
+                  "span": {
+                    "line": 51,
+                    "column": 3,
+                    "end_line": 53
+                  },
+                  "source": "static empty(): Shop {\n    return new Shop();\n  }"
+                }
+              },
+              "is_static": true,
+              "private": false,
+              "mutates_this": false
+            }
+          ],
+          "snippet": {
+            "span": {
+              "line": 20,
+              "column": 1,
+              "end_line": 54
+            },
+            "source": "export class Shop {\n  static readonly CURRENCY = \"KRW\";\n  #items = new Map<string, Item>();\n  private log: string[] = [];\n  count = 0;\n\n  add(item: Item): void {\n    this.#items.set(item.name, item);\n    this.#note(\"add\");\n  }\n\n  #note(what: string): void {\n    this.log.push(what);\n  }\n\n  get(name: string): Item {\n    const item = this.#items.get(name);\n    if (item === undefined) throw new NotFound(name);\n    return item;\n  }\n\n  discount(name: string, rate: number): void {\n    this.get(name).applyDiscount(rate);\n  }\n\n  total(): number {\n    let sum = 0;\n    for (const item of this.#items.values()) sum += item.price;\n    return sum;\n  }\n\n  static empty(): Shop {\n    return new Shop();\n  }\n}"
+          }
+        }
+      ],
+      "statements": []
+    }
+  ],
+  "unsupported": []
+}
