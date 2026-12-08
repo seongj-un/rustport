@@ -185,8 +185,9 @@ fn takes_signatures_that_differ_only_in_mut_commas_and_self() {
 /// answer is refused for this one function, not left to stop the build.
 #[test]
 fn an_untyped_shared_constant_function_takes_no_parameters() {
+    // The current schema version, so the test does not depend on it.
     let program = r#"{
-  "schema_version": 1, "lang": "typescript", "frontend": "typescript 6.0.3",
+  "schema_version": SCHEMA, "lang": "typescript", "frontend": "typescript 6.0.3",
   "modules": [
     {"file": "app.ts", "imports": [], "statements": [], "items": [
       {"item": "const", "name": "marks", "exported": true, "ty": {"kind": "set", "element": {"kind": "number"}},
@@ -195,8 +196,9 @@ fn an_untyped_shared_constant_function_takes_no_parameters() {
     ]}
   ],
   "unsupported": []
-}"#;
-    let s = skeleton::generate(&Program::from_json(program).unwrap(), "app");
+}"#
+    .replace("SCHEMA", &crate::ir::SCHEMA_VERSION.to_string());
+    let s = skeleton::generate(&Program::from_json(&program).unwrap(), "app");
     let slot = s.slots.iter().find(|s| s.id == "app::marks").unwrap();
     assert!(
         slot.kind == SlotKind::SharedConstant && slot.signature.is_none(),
