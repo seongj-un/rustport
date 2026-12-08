@@ -1,20 +1,20 @@
 # 중간 표현
 
-언어 프런트엔드가 소스 폴더를 읽어 내는 JSON입니다. 뼈대 생성기(`src/skeleton/`)는 이것만 읽습니다. Rust 정의는 `src/ir.rs`이고, 이 문서와 정의가 다르면 정의가 맞습니다. 지금 프런트엔드는 TypeScript(`frontends/ts/extract.mjs`) 하나이고, 2단계(Python)와 3단계(C) 프런트엔드도 같은 형식을 씁니다. 언어 고유 정보는 다른 프런트엔드가 비워 둘 수 있는 필드(`throws`, `mutates_this`, `error_chain` 등)로 둡니다.
+언어 프런트엔드가 소스 폴더를 읽어 내는 JSON입니다. 뼈대 생성기(`src/skeleton/`)는 이것만 읽습니다. Rust 정의는 `src/ir.rs`이고, 이 문서와 정의가 다르면 정의가 맞습니다. 프런트엔드는 TypeScript(`frontends/ts/extract.mjs`)와 Python(`frontends/python/extract.py`)이고, 3단계(C) 프런트엔드도 같은 형식을 씁니다. 언어 고유 정보는 다른 프런트엔드가 비워 둘 수 있는 필드(`throws`, `mutates_this`, `error_chain` 등)로 둡니다. 한 언어만 채우는 필드는 비어 있으면 JSON에서 빠지므로, 다른 언어의 문서는 그 필드 때문에 바뀌지 않습니다.
 
 ## 원칙
 
 - 타입은 프런트엔드의 타입 검사기가 정한 그대로입니다. 반환 타입을 적지 않은 함수도 추론된 타입이 들어갑니다.
 - 아무것도 조용히 버리지 않습니다. 표현하지 못한 구문은 `unsupported`에 위치와 함께 남습니다.
 - 모르는 필드가 있으면 읽기를 거절합니다(`deny_unknown_fields`). 두 쪽이 모르게 어긋나지 않게 하기 위해서입니다.
-- `schema_version`이 다르면 거절합니다. 지금은 1입니다.
+- `schema_version`이 다르면 거절합니다. 지금은 2입니다(2에서 아래 "Python 필드"를 더했습니다).
 - 읽을 때 검사하는 것: 모듈 파일이 겹치지 않음, 한 모듈 안 이름이 겹치지 않음, `named` 타입이 실제 선언을 가리킴.
 
 ## 구조
 
 ```json
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "lang": "typescript",
   "frontend": "typescript 6.0.3",
   "modules": [
@@ -58,6 +58,23 @@
 - `generator` (`element`): 제너레이터가 내는 값
 - `regexp`, `error`(런타임 `Error` 클래스)
 - `other` (`text`): 그 밖의 타입, 검사기가 출력한 그대로
+
+## Python 필드
+
+Python 프런트엔드만 채우고, 비어 있으면 JSON에서 빠집니다.
+
+- 문서: `notes`(프런트엔드가 정하지 못해 보고하는 것. 타입 힌트와 실행 중 관찰이 어긋남, 힌트도 관찰도 없는 함수 등), `entry`(진입 파일. 프런트엔드는 비워 두고 `convert`가 `sample.toml`의 `[original] run`에서 채웁니다).
+- 모듈: `main_guard`(`if __name__ == "__main__":`의 본문. 진입 파일일 때만 실행되므로 `statements`에 넣지 않습니다).
+- 선언 `enum`: `Enum`, `IntEnum`, `StrEnum`을 상속한 클래스. `base`, `members`(`name`, 리터럴이면 `value`, 원문 `source`).
+- 클래스: `decorators`(`dataclass` 등). dataclass의 `constructor`는 생성되는 `__init__`입니다. 필드마다 매개변수 하나이고, 필드의 기본값이 매개변수 기본값입니다. 예외 클래스의 `error_chain`은 표준 예외 이름(`Exception`, `ValueError` 등)에서 끝납니다.
+- 메서드: `decorators`(`property`, `staticmethod`, `classmethod`).
+- 함수
+  - `raises`: 함수 안에서 잡히지 않고 밖으로 나갈 수 있는 예외 클래스 이름.
+  - `throws_because`: `throws`의 근거. 원인마다 한 줄이고 줄 번호를 적습니다(`raise CsvSumError (line 52)`, `float() raises ValueError (line 50)`, `calls parse_value (line 90)`).
+  - `observed_returns`: 케이스를 실행하며 본 반환 타입 이름.
+  - `decorators`.
+- 매개변수: `observed`(케이스 실행 중 본 타입 이름), `keywords`(`**kwargs`).
+- 타입: `int`, `float`, `num`(같은 자리에 `int`와 `float`이 모두 오는 수), `counter`(`key`, `value`), `default_dict`(`key`, `value`), `runtime`(`name`, `args`. 런타임이 대신하는 표준 모듈 타입. `typing.TextIO`, `csv.DictReader`, `argparse.Namespace`, `pathlib.Path` 등). Python의 `None` 값 타입은 `null`, 아무것도 돌려주지 않는 함수의 반환은 `void`입니다.
 
 ## 프런트엔드 실행
 

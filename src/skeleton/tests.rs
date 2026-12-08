@@ -6,7 +6,7 @@ use crate::ir::Program;
 /// a class with a changing method, an error class, constants and a generic
 /// function.
 const PROGRAM: &str = r#"{
-  "schema_version": 1, "lang": "typescript", "frontend": "typescript 6.0.3",
+  "schema_version": 2, "lang": "typescript", "frontend": "typescript 6.0.3",
   "modules": [
     {"file": "a.ts", "imports": [], "statements": [], "items": [
       {"item": "type_alias", "name": "Kind", "exported": true, "type_params": [],

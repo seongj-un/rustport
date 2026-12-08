@@ -591,7 +591,7 @@ impl Gen<'_> {
             }
             Item::Const(c) => self.constant(module, rust_mod, c, header),
             Item::Class(c) => self.class(module, rust_mod, c),
-            Item::TypeAlias(_) | Item::Interface(_) => {}
+            Item::TypeAlias(_) | Item::Interface(_) | Item::Enum(_) => {}
         }
     }
 
@@ -636,6 +636,10 @@ impl Gen<'_> {
                 arrow: true,
                 throws: false,
                 snippet: c.snippet.clone(),
+                raises: vec![],
+                throws_because: vec![],
+                observed_returns: vec![],
+                decorators: vec![],
             };
             let slot =
                 self.function_slot(module, rust_mod, None, &name, &f, SlotKind::Function, None);

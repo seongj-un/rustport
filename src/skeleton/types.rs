@@ -368,7 +368,9 @@ impl<'p> Types<'p> {
                 };
                 (kind, self.declare_class(&module, &rust_name, c, file))
             }
-            Item::Function(_) | Item::Const(_) => unreachable!("not declared as types"),
+            Item::Function(_) | Item::Const(_) | Item::Enum(_) => {
+                unreachable!("not declared as types")
+            }
         };
         let entry = self.declared.get_mut(&key).expect("present");
         entry.kind = Some(kind);
@@ -869,6 +871,14 @@ impl<'p> Types<'p> {
             Type::Regexp => RTy::Regex,
             Type::Error => RTy::Exception,
             Type::Other { text } => return Err(format!("알 수 없는 타입 `{text}`")),
+            Type::Int
+            | Type::Float
+            | Type::Num
+            | Type::Counter { .. }
+            | Type::DefaultDict { .. }
+            | Type::Runtime { .. } => {
+                return Err(format!("Python 타입 {}", describe(ty)));
+            }
         })
     }
 
