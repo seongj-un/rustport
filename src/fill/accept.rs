@@ -15,7 +15,7 @@ use std::collections::BTreeSet;
 use proc_macro2::{Delimiter, Spacing, TokenStream, TokenTree};
 use quote::ToTokens;
 
-use crate::crate_check::{ALLOWED_CRATES, ALLOWED_PROCESS_ITEMS};
+use crate::crate_check::{self, ALLOWED_CRATES, ALLOWED_PROCESS_ITEMS};
 use crate::skeleton::{Filled, Skeleton, Slot, slice_lines};
 
 /// Path roots every module may use besides the allowed crates and the
@@ -273,7 +273,17 @@ fn local_roots(skeleton: &Skeleton, module: &str, file: &syn::File) -> BTreeSet<
 
 fn use_names(tree: &syn::UseTree, out: &mut BTreeSet<String>) {
     match tree {
-        syn::UseTree::Path(p) => use_names(&p.tree, out),
+        syn::UseTree::Path(p) => {
+            // `a::{self}` names `a`.
+            if let syn::UseTree::Group(g) = &*p.tree
+                && g.items
+                    .iter()
+                    .any(|t| matches!(t, syn::UseTree::Name(n) if n.ident == "self"))
+            {
+                out.insert(p.ident.to_string());
+            }
+            use_names(&p.tree, out)
+        }
         syn::UseTree::Name(n) => {
             out.insert(n.ident.to_string());
         }
@@ -441,10 +451,9 @@ impl Reader<'_> {
     fn item(&self, item: &syn::Item, answer: &mut Answer) {
         match item {
             syn::Item::Use(u) => {
+                // `check` runs `use_problems` on every `use`, this one too.
                 let problems = self.check(u.to_token_stream(), self.module_writes());
-                let mut extra = Vec::new();
-                use_problems(&u.tree, &mut Vec::new(), &mut extra);
-                if problems.is_empty() && extra.is_empty() {
+                if problems.is_empty() {
                     // One line per imported name; names the module already
                     // has (the skeleton's imports, its own items) are left
                     // out.
@@ -466,7 +475,7 @@ impl Reader<'_> {
                         }
                     }
                 } else {
-                    for message in problems.into_iter().chain(extra) {
+                    for message in problems {
                         answer.problems.push(Problem { id: None, message });
                     }
                 }
@@ -677,9 +686,20 @@ impl Reader<'_> {
 
     /// Problems in the tokens of one item.
     fn check(&self, tokens: TokenStream, writes_files: bool) -> Vec<String> {
+        let mut problems = BTreeSet::new();
+        // Every `use`, also inside a function body or an `impl` block.
+        problems.extend(nested_use_problems(&tokens));
+        // The crate check refuses `process` passed bare to a macro before
+        // the build, which would stop the whole conversion; refused here,
+        // only this item is asked again.
+        if process_in_macro(tokens.clone(), false) {
+            problems.insert(
+                "process라는 이름을 매크로 인자로 쓸 수 없습니다(다른 프로그램 실행 금지 검사). 값을 먼저 변수에 담아 넘기거나 이름을 바꿔 주세요: let v = process(x); println!(\"{}\", v)"
+                    .to_string(),
+            );
+        }
         let mut flat = Vec::new();
         flatten(tokens, &mut flat);
-        let mut problems = BTreeSet::new();
         for (i, token) in flat.iter().enumerate() {
             let Tok::Ident(word) = token else { continue };
             match word.as_str() {
@@ -783,6 +803,45 @@ impl Reader<'_> {
     }
 }
 
+/// Problems of every `use` in an item: the item itself when it is one, and
+/// the ones inside function bodies and `impl` blocks, which no top-level
+/// check sees (`fn f() { use std::process::{self as P}; P::Command... }`).
+fn nested_use_problems(tokens: &TokenStream) -> Vec<String> {
+    struct Uses(Vec<String>);
+    impl<'ast> syn::visit::Visit<'ast> for Uses {
+        fn visit_item_use(&mut self, u: &'ast syn::ItemUse) {
+            use_problems(&u.tree, &mut Vec::new(), &mut self.0);
+        }
+    }
+    let mut uses = Uses(Vec::new());
+    if let Ok(item) = syn::parse2::<syn::Item>(tokens.clone()) {
+        syn::visit::Visit::visit_item(&mut uses, &item);
+    } else if let Ok(item) = syn::parse2::<syn::ImplItem>(tokens.clone()) {
+        syn::visit::Visit::visit_impl_item(&mut uses, &item);
+    }
+    uses.0
+}
+
+/// Whether `process` is passed bare to a macro somewhere in `tokens`, by
+/// the crate check's own rules ([`crate_check::opens_macro`],
+/// [`crate_check::bare_process`]).
+fn process_in_macro(tokens: TokenStream, in_macro: bool) -> bool {
+    let tokens: Vec<TokenTree> = tokens.into_iter().collect();
+    tokens.iter().enumerate().any(|(i, token)| match token {
+        TokenTree::Group(group) => process_in_macro(
+            group.stream(),
+            in_macro || crate_check::opens_macro(&tokens, i),
+        ),
+        TokenTree::Ident(ident) => {
+            let text = ident.to_string();
+            in_macro
+                && text.strip_prefix("r#").unwrap_or(&text) == "process"
+                && crate_check::bare_process(&tokens, i)
+        }
+        _ => false,
+    })
+}
+
 /// `use std::process::*` and `use std::process::{Command}` style imports.
 fn use_problems(tree: &syn::UseTree, prefix: &mut Vec<String>, problems: &mut Vec<String>) {
     match tree {
@@ -792,12 +851,23 @@ fn use_problems(tree: &syn::UseTree, prefix: &mut Vec<String>, problems: &mut Ve
             prefix.pop();
         }
         syn::UseTree::Name(n) => {
+            // `process::{self}` keeps the module's name; every later
+            // `process::Item` path is checked on its own.
             if prefix.last().is_some_and(|l| l == "process")
+                && n.ident != "self"
                 && !ALLOWED_PROCESS_ITEMS.contains(&n.ident.to_string().as_str())
             {
                 problems.push(format!(
                     "프로세스를 실행하는 std::process 항목은 쓸 수 없습니다: {}",
                     n.ident
+                ));
+            }
+        }
+        syn::UseTree::Rename(r) if r.ident == "self" => {
+            if prefix.last().is_some_and(|l| l == "process") {
+                problems.push(format!(
+                    "std::process 모듈을 다른 이름으로 가져올 수 없습니다: process::{{self as {}}}",
+                    r.rename
                 ));
             }
         }
@@ -983,7 +1053,12 @@ fn flatten(tokens: TokenStream, out: &mut Vec<Tok>) {
     let mut iter = tokens.into_iter().peekable();
     while let Some(tree) = iter.next() {
         match tree {
-            TokenTree::Ident(ident) => out.push(Tok::Ident(ident.to_string())),
+            // `r#process` is `process` (the crate check reads it so too).
+            TokenTree::Ident(ident) => {
+                let text = ident.to_string();
+                let name = text.strip_prefix("r#").unwrap_or(&text);
+                out.push(Tok::Ident(name.to_string()));
+            }
             TokenTree::Punct(p) if p.as_char() == ':' && p.spacing() == Spacing::Joint => {
                 if let Some(TokenTree::Punct(next)) = iter.peek()
                     && next.as_char() == ':'

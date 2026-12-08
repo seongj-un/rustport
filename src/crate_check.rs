@@ -295,6 +295,46 @@ fn literal_text(literal: &str) -> Option<&str> {
         .strip_suffix(closing.as_str())
 }
 
+/// Keywords that can stand right before `!` without naming a macro
+/// (`if !(a)`, `return !(b)`).
+const KEYWORDS: &[&str] = &[
+    "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum", "extern",
+    "false", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub",
+    "ref", "return", "self", "Self", "static", "struct", "super", "trait", "true", "type",
+    "unsafe", "use", "where", "while", "yield",
+];
+
+/// Whether the group at `tokens[i]` is macro input: the arguments of a
+/// call `name!(...)` (not a negation such as `if !(a)`) or the body of
+/// `macro_rules! name { ... }`. Shared with the answer check
+/// (`fill::accept`), which must refuse whatever this file refuses.
+pub(crate) fn opens_macro(tokens: &[TokenTree], i: usize) -> bool {
+    let punct_at =
+        |j: usize, c: char| matches!(tokens.get(j), Some(TokenTree::Punct(p)) if p.as_char() == c);
+    let call = i >= 2
+        && punct_at(i - 1, '!')
+        && matches!(&tokens[i - 2], TokenTree::Ident(name) if !KEYWORDS.contains(&name.to_string().as_str()));
+    let definition = i > 2
+        && matches!(&tokens[i - 1], TokenTree::Ident(_))
+        && punct_at(i - 2, '!')
+        && matches!(&tokens[i - 3], TokenTree::Ident(m) if m == "macro_rules");
+    call || definition
+}
+
+/// Whether `tokens[i]`, the identifier `process`, stands alone: not a
+/// path (`process::exit`), not renamed (`process as p`) and not a method
+/// or field (`x.process`). Passed to a macro like that, it can become a
+/// path inside the macro (`$m::$c` with `start!(process, Command)`) that
+/// no check sees.
+pub(crate) fn bare_process(tokens: &[TokenTree], i: usize) -> bool {
+    let punct_at =
+        |j: usize, c: char| matches!(tokens.get(j), Some(TokenTree::Punct(p)) if p.as_char() == c);
+    let path_or_as =
+        punct_at(i + 1, ':') || matches!(tokens.get(i + 1), Some(TokenTree::Ident(a)) if a == "as");
+    let method = i > 0 && punct_at(i - 1, '.');
+    !path_or_as && !method
+}
+
 struct Scan<'a> {
     file: &'a str,
     problems: &'a mut Vec<String>,
@@ -313,16 +353,10 @@ impl Scan<'_> {
                 TokenTree::Group(group) => {
                     let attribute =
                         group.delimiter() == Delimiter::Bracket && starts_attribute(&tokens, i);
-                    // `name!(...)`, or `macro_rules! name { ... }`.
-                    let macro_group = (i > 0 && punct_at(i - 1, '!'))
-                        || (i > 2
-                            && matches!(&tokens[i - 1], TokenTree::Ident(_))
-                            && punct_at(i - 2, '!')
-                            && matches!(&tokens[i - 3], TokenTree::Ident(m) if m == "macro_rules"));
                     self.stream(
                         group.stream(),
                         in_attribute || attribute,
-                        in_macro || macro_group,
+                        in_macro || opens_macro(&tokens, i),
                     );
                 }
                 TokenTree::Ident(ident) => {
@@ -350,13 +384,7 @@ impl Scan<'_> {
                     }
                     if name == "process" {
                         self.process_path(&tokens[i + 1..]);
-                        // Passed to a macro, `process` can become a path
-                        // inside it (`$m::$c` with `start!(process,
-                        // Command)`) that no check here sees.
-                        let path_or_as = punct_at(i + 1, ':')
-                            || matches!(tokens.get(i + 1), Some(TokenTree::Ident(a)) if a == "as");
-                        let method = i > 0 && punct_at(i - 1, '.');
-                        if in_macro && !path_or_as && !method {
+                        if in_macro && bare_process(&tokens, i) {
                             self.problems.push(format!(
                                 "{}: process를 매크로 인자로 넘길 수 없습니다(다른 프로그램 실행 금지)",
                                 self.file
@@ -416,6 +444,15 @@ impl Scan<'_> {
                 for (j, token) in inner.iter().enumerate() {
                     let after_as =
                         j > 0 && matches!(&inner[j - 1], TokenTree::Ident(i) if i == "as");
+                    // `{self as P}` renames the module, like `process as P`;
+                    // `{self, ExitCode}` keeps its name and stays allowed.
+                    let renames_module = matches!(token, TokenTree::Ident(a) if a == "as")
+                        && j > 0
+                        && matches!(&inner[j - 1], TokenTree::Ident(s) if s == "self");
+                    if renames_module {
+                        refuse(self, "::{self as ...}");
+                        return;
+                    }
                     let ok = match token {
                         TokenTree::Ident(i) => {
                             let i = i.to_string();
@@ -717,6 +754,16 @@ mod tests {
                 "macro_rules! s { ($a:ident, $b:ident, $c:ident) => { $a::$b::$c::new(\"node\") }; }\nfn main() { let _ = s!(std, process, Command); }\n",
                 "process를 매크로 인자로",
             ),
+            // `{self as P}` renames the module like `process as P`, in a
+            // block too, upper and lower case.
+            (
+                "fn main() {\n    use std::process::{self as P};\n    P::Command::new(\"node\").status().ok();\n}\n",
+                "process::{self as ...}",
+            ),
+            (
+                "use std::process::{self as p};\nfn main() { p::Command::new(\"node\").status().ok(); }\n",
+                "process::{self as ...}",
+            ),
         ] {
             let found = problems("", source).join("\n");
             assert!(found.contains(word), "{source}: {found}");
@@ -729,6 +776,9 @@ mod tests {
             "struct P;\nimpl P { fn process(&self) {} }\nfn main() { P.process() }\n",
             // A method called `process` inside a macro call is not the module.
             "struct P;\nimpl P { fn process(&self) -> u8 { 1 } }\nfn main() { println!(\"{}\", P.process()); std::process::exit(0) }\n",
+            // `!(...)` after a keyword or an operator is a negation, not a
+            // macro call.
+            "fn main() { let process = 1; if !(process > 0) { return } let _ = !(process == 2); }\n",
         ] {
             assert!(problems("", source).is_empty(), "{source}");
         }

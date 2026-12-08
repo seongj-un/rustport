@@ -111,8 +111,9 @@ JavaScript와 같은 결과를 내야 하는 동작을 모은 고정 모듈입�
   - `use` 줄은 이름 하나씩으로 나누고, 모듈에 이미 있는 이름(뼈대의 import, 모듈의 타입과 함수)을 들여오는 줄은 뺍니다.
   - `unsafe`, `extern`을 쓰지 않습니다.
   - 경로의 첫 이름이 `std`, `core`, `alloc`, 허용 크레이트(`indexmap`, `regex`, `serde`, `serde_json`, `clap`), 이 크레이트의 모듈, `use`로 들여온 이름, 기본 타입이 아니면 거절합니다.
-  - `std::process`는 종료(`exit`, `abort`, `ExitCode`)만 됩니다. `process` 뒤의 경로 이름으로 판단하므로, 모듈을 다른 이름으로 들여오는 것(`use std::process as p;`)도 거절합니다. `std::net`과 소켓 타입은 안 됩니다.
+  - `std::process`는 종료(`exit`, `abort`, `ExitCode`)만 됩니다. `process` 뒤의 경로 이름으로 판단하므로, 모듈을 다른 이름으로 들여오는 것(`use std::process as p;`, `use std::process::{self as P};`)도 거절합니다. `use` 규칙은 파일 맨 위의 `use` 줄뿐 아니라 함수 본문과 `impl` 안의 `use`에도 똑같이 적용합니다(대문자 별칭은 모르는 모듈 검사에 걸리지 않기 때문입니다). `r#process`도 `process`로 읽습니다. `std::net`과 소켓 타입은 안 됩니다.
   - 매크로 정의(`macro_rules!`, `macro`)는 어디에 있든 거절합니다. 매크로는 인자로 경로를 조립할 수 있어서(`std::$m::$c`와 `start!(process, Command)`) 위 경로 검사를 피할 수 있기 때문입니다. 빌드 전 크레이트 검사도 `std::`, `core::`, `alloc::` 뒤에 매크로 변수가 오는 경로와, 매크로 인자로 넘긴 `process`를 거절합니다.
+  - 매크로 호출 인자에 `::`나 `as` 없이 쓴 `process`(`println!("{}", process(x))` 포함)는 응답 검사가 그 함수만 거절하고 다시 묻습니다. 크레이트 검사도 같은 규칙(`crate_check::opens_macro`, `bare_process`를 함께 씀)으로 거절하는데, 거기서 걸리면 변환 전체가 멈추기 때문입니다. 모델에는 값을 먼저 변수에 담거나 이름을 바꾸라고 알립니다.
   - 본문에 `todo!`나 `unimplemented!`가 있으면 받지 않습니다. 옮기지 않은 함수가 LLM이 쓴 함수로 세어지지 않게 하기 위해서입니다.
   - 원본 TypeScript 함수가 파일을 쓰지 않으면(`writeFileSync` 등이 없으면) 파일을 쓰거나 지우는 호출(`fs::write`, `File::create`, `OpenOptions`, `remove_file`, `js::write_file` 등)을 거절합니다.
   - 규칙이 쓴 함수, 이번에 묻지 않은 함수, `mod`, `extern crate`, `static mut`, 뼈대 타입의 트레이트 구현은 받지 않습니다. 보조 함수, 보조 타입, 상수, 뼈대 타입에 더하는 메서드, `use`는 같은 검사를 거쳐 받습니다.

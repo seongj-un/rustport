@@ -17,7 +17,7 @@ serde = { version = "1", features = ["derive"] }
 # prints JSON objects in insertion order.
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.10"
-syn = { version = "2", default-features = false, features = ["full", "parsing", "printing", "clone-impls"] }
+syn = { version = "2", default-features = false, features = ["full", "parsing", "printing", "clone-impls", "visit"] }
 tempfile = "3"
 toml = "0.9"
 
