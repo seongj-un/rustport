@@ -45,8 +45,9 @@ impl LlmBackend for Scripted {
 
 /// One test at a time in this file. The scripted tests run the verify loop
 /// in this test process, and `exec::run` ends every child of the process
-/// it is not waiting for (docs/sandbox.md): a `rustport` another test
-/// started at the same time would be killed with no output.
+/// it is not waiting for (docs/sandbox.md). Every child now starts through
+/// `exec::run` (`clippy.toml`, `common::Run`), so none is such an orphan;
+/// the lock stays so the tests' cargo builds do not run at the same time.
 static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn serial() -> std::sync::MutexGuard<'static, ()> {

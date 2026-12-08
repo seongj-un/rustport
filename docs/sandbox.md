@@ -84,7 +84,7 @@ Landlock ABI 4가 막지 못하는 것을 seccomp 필터로 막습니다. 구현
 - rustport는 자식 회수자(`PR_SET_CHILD_SUBREAPER`)입니다. `setsid`로 그룹을 벗어난 프로세스도 부모가 끝나면 rustport의 자식이 됩니다. 프로그램이 끝나면 rustport가 기다리는 중이 아닌 자식을 모두 끝내고 회수합니다. 끝낸 프로세스의 자식이 다시 넘어오므로 남은 것이 없을 때까지(최대 2초) 되풀이합니다.
 - 그래서 프로그램이 남긴 프로세스는, 그룹 안이든 밖이든 rustport가 다음 케이스로 넘어가기 전에 끝납니다.
 - 한계: 한 rustport 프로세스 안에서 여러 실행이 동시에 돌면(라이브러리 시험), 한 실행의 정리가 다른 실행이 남긴 고아를 조금 일찍 끝낼 수 있습니다. `rustport` 명령은 케이스를 하나씩 돌리므로 해당하지 않습니다.
-- 규칙: rustport 안에서 자식 프로세스는 `exec::run`(그리고 이를 쓰는 `exec::run_case`)으로만 띄웁니다. 정리는 rustport의 자식 중 `exec::run`이 기다리는 중이 아닌 것을 모두 고아로 보고 끝냅니다. 그래서 `std::process::Command`로 직접 띄운 자식은 다른 실행이 끝나는 순간 `SIGKILL`로 끝날 수 있습니다. 지금은 `cargo fetch`, `cargo generate-lockfile`, `claude` 백엔드를 포함한 모든 자식이 `exec::run`을 거칩니다. 격리 없이 띄울 것은 `Spec`의 `confine`을 `None`으로 둡니다.
+- 규칙: rustport 안에서 자식 프로세스는 `exec::run`(그리고 이를 쓰는 `exec::run_case`)으로만 띄웁니다. 정리는 rustport의 자식 중 `exec::run`이 기다리는 중이 아닌 것을 모두 고아로 보고 끝냅니다. 그래서 `std::process::Command`로 직접 띄운 자식은 다른 실행이 끝나는 순간 `SIGKILL`로 끝날 수 있습니다. 지금은 `cargo fetch`, `cargo generate-lockfile`, `claude` 백엔드를 포함한 모든 자식이 `exec::run`을 거칩니다. 격리 없이 띄울 것은 `Spec`의 `confine`을 `None`으로 둡니다. 이 규칙은 `clippy.toml`의 `disallowed-methods`가 지킵니다. `std::process::Command::new`는 `src/exec.rs`의 한 곳(`#[allow]`)에서만 쓸 수 있고, 시험 코드도 같습니다. 통합 시험은 `rustport` 바이너리를 `tests/common`의 `Run`(`exec::run`으로 끝까지 실행)으로, 오래 살아 있어야 하는 밖의 프로세스는 `exec::run`을 도는 스레드로 띄웁니다.
 
 ## 신뢰 구분과 Landlock이 없을 때
 
