@@ -1,0 +1,2 @@
+# No arguments at all: usage error, exit 2.
+args = []

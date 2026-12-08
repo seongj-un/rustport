@@ -1,0 +1,2 @@
+# --help wins even after other arguments: help text on stdout, exit 0.
+args = ["register", "--help", "--bogus"]

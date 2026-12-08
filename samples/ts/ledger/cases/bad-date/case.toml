@@ -1,0 +1,2 @@
+# 2026-02-30 is not a date (2028-02-29 is): runtime error on line 3, exit 1.
+args = ["register", "ledger.txt"]

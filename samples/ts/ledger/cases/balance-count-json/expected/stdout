@@ -1,0 +1,55 @@
+{
+  "accounts": [
+    {
+      "name": "alice",
+      "balance": 10000,
+      "count": 2,
+      "lastDate": "2026-03-02"
+    },
+    {
+      "name": "0zero",
+      "balance": 0,
+      "count": 2,
+      "lastDate": "2026-03-05"
+    },
+    {
+      "name": "eve",
+      "balance": 0,
+      "count": 2,
+      "lastDate": "2026-03-04"
+    },
+    {
+      "name": "dave",
+      "balance": -5000,
+      "count": 2,
+      "lastDate": "2026-03-03"
+    },
+    {
+      "name": "Carol",
+      "balance": 10000,
+      "count": 1,
+      "lastDate": "2026-03-02"
+    },
+    {
+      "name": "bob",
+      "balance": 10000,
+      "count": 1,
+      "lastDate": "2026-03-01"
+    },
+    {
+      "name": "frank",
+      "balance": 1,
+      "count": 1,
+      "lastDate": "2026-03-05"
+    }
+  ],
+  "total": 25001,
+  "transactions": 10,
+  "period": {
+    "from": "2026-03-01",
+    "to": "2026-03-05"
+  },
+  "negative": [
+    "dave"
+  ]
+}

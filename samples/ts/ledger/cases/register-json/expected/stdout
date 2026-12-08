@@ -1,0 +1,11 @@
+[
+  {
+    "date": "2026-01-05",
+    "line": 8,
+    "account": "적금",
+    "kind": "transfer",
+    "amount": 500000,
+    "balance": 500000,
+    "counterparty": "월급통장"
+  }
+]

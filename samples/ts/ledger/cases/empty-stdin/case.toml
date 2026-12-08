@@ -1,0 +1,3 @@
+# Only comments and blank lines on stdin: empty JSON summary, period null.
+args = ["balance", "--json", "--out=empty.json"]
+stdin = "stdin.txt"

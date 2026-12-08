@@ -1,0 +1,2 @@
+# Unknown Hangul kind: runtime error quoting it as JSON, exit 1.
+args = ["balance", "ledger.txt"]

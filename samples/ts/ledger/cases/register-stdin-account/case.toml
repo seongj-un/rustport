@@ -1,0 +1,3 @@
+# Reads the ledger from stdin ("-") and filters one Hangul account.
+args = ["register", "--account", "생활비", "-"]
+stdin = "stdin.txt"

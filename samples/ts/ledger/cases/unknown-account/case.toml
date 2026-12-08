@@ -1,0 +1,2 @@
+# --account names an account that never appears: runtime error, exit 1.
+args = ["register", "--account", "없는계좌", "ledger.txt"]

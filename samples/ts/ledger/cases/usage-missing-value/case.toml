@@ -1,0 +1,2 @@
+# --out at the end without a value: usage error, exit 2, nothing written.
+args = ["balance", "ledger.txt", "--out"]

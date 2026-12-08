@@ -1,0 +1,37 @@
+{
+  "accounts": [
+    {
+      "name": "월급통장",
+      "balance": 1780000,
+      "count": 4,
+      "lastDate": "2026-01-10"
+    },
+    {
+      "name": "생활비",
+      "balance": 772500,
+      "count": 4,
+      "lastDate": "2026-01-07"
+    },
+    {
+      "name": "적금",
+      "balance": 500000,
+      "count": 1,
+      "lastDate": "2026-01-05"
+    },
+    {
+      "name": "카드",
+      "balance": -64000,
+      "count": 3,
+      "lastDate": "2026-01-12"
+    }
+  ],
+  "total": 2988500,
+  "transactions": 9,
+  "period": {
+    "from": "2026-01-02",
+    "to": "2026-01-12"
+  },
+  "negative": [
+    "카드"
+  ]
+}
