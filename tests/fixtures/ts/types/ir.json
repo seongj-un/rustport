@@ -438,6 +438,7 @@
             }
           },
           "literal": null,
+          "mutated": false,
           "snippet": {
             "span": {
               "line": 25,
@@ -458,6 +459,7 @@
             }
           },
           "literal": null,
+          "mutated": false,
           "snippet": {
             "span": {
               "line": 26,
@@ -475,6 +477,7 @@
             "kind": "regexp"
           },
           "literal": null,
+          "mutated": false,
           "snippet": {
             "span": {
               "line": 27,
@@ -493,6 +496,7 @@
             "value": -42
           },
           "literal": -42,
+          "mutated": false,
           "snippet": {
             "span": {
               "line": 28,
@@ -511,6 +515,7 @@
             "value": "hello\nworld"
           },
           "literal": "hello\nworld",
+          "mutated": false,
           "snippet": {
             "span": {
               "line": 29,

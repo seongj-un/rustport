@@ -17,7 +17,6 @@
 //!   error class plus runtime errors; functions that can throw return
 //!   `Result<_, Exception>`.
 
-mod mutation;
 pub mod names;
 pub mod types;
 
@@ -357,6 +356,48 @@ pub fn shared_state_name(ts_name: &str) -> String {
     format!("{}_STATE", names::screaming(ts_name))
 }
 
+/// The thread-local of a shared constant (`ts_name`, read by the function
+/// `fn_name`) holding a `ty`.
+fn shared_state_decl(ts_name: &str, fn_name: &str, ty: &str) -> String {
+    let state = shared_state_name(ts_name);
+    format!(
+        "thread_local! {{\n    /// `{ts_name}`, which functions change. Read it with `{state}.with_borrow(|v| ...)`, change it with `{state}.with_borrow_mut(|v| ...)`.\n    pub static {state}: std::cell::RefCell<{ty}> = std::cell::RefCell::new({fn_name}());\n}}"
+    )
+}
+
+/// The return type of a function with no parameters as written (`()`
+/// without one); `None` when `code` is not such a function.
+fn return_type_of(code: &str) -> Option<String> {
+    let file: syn::File = syn::parse_str(code).ok()?;
+    let syn::Item::Fn(f) = file.items.first()? else {
+        return None;
+    };
+    if !f.sig.inputs.is_empty() || !f.sig.generics.params.is_empty() {
+        return None;
+    }
+    match &f.sig.output {
+        syn::ReturnType::Default => Some("()".to_string()),
+        syn::ReturnType::Type(..) => {
+            let sig = signature_of(code)?;
+            let (_, ty) = sig.split_once("->")?;
+            Some(ty.trim().to_string())
+        }
+    }
+}
+
+impl Slot {
+    /// For a shared constant whose type the model writes: the
+    /// thread-local that goes after the model's function (`code`), typed
+    /// by its return type.
+    fn state_after(&self, code: &str) -> Option<String> {
+        if self.kind != SlotKind::SharedConstant || self.signature.is_some() {
+            return None;
+        }
+        let ty = return_type_of(code)?;
+        Some(shared_state_decl(&self.ts_name, &self.name, &ty))
+    }
+}
+
 const WRITE_CALLS: &[&str] = &[
     "writeFileSync",
     "appendFileSync",
@@ -602,23 +643,26 @@ impl Gen<'_> {
             return;
         }
         let hint = names::pascal(&c.name);
-        let mut kind = SlotKind::Constant;
+        // Read through a function, a constant that code changes would
+        // start over at every read; it is kept in a thread-local instead,
+        // which the function only fills. Without a Rust type the model
+        // writes the function, and the thread-local follows its return
+        // type ([`Skeleton::render`]).
+        let kind = if c.mutated {
+            self.shared.insert(
+                (module.file.clone(), c.name.clone()),
+                shared_state_name(&c.name),
+            );
+            SlotKind::SharedConstant
+        } else {
+            SlotKind::Constant
+        };
         let (signature, unmapped) = match self.types.value(&c.ty, &module.file, rust_mod, &hint) {
             Ok(ty) => {
-                // Read through a function, a constant that functions
-                // change would start over at every read; it is kept in a
-                // thread-local instead, which the function only fills.
-                if self.mutated(&c.name) {
-                    let state = shared_state_name(&c.name);
-                    let _ = writeln!(
-                        header,
-                        "\nthread_local! {{\n    /// `{}`, which functions change. Read it with `{state}.with_borrow(|v| ...)`, change it with `{state}.with_borrow_mut(|v| ...)`.\n    pub static {state}: std::cell::RefCell<{}> = std::cell::RefCell::new({name}());\n}}",
-                        c.name,
-                        ty.owned()
-                    );
-                    self.shared
-                        .insert((module.file.clone(), c.name.clone()), state);
-                    kind = SlotKind::SharedConstant;
+                if c.mutated {
+                    header.push('\n');
+                    header.push_str(&shared_state_decl(&c.name, &name, &ty.owned()));
+                    header.push('\n');
                 }
                 (Some(format!("pub fn {name}() -> {}", ty.owned())), None)
             }
@@ -644,12 +688,6 @@ impl Gen<'_> {
             writes_files: false,
             rule_body: None,
         });
-    }
-
-    /// Whether some code changes the module constant `name` in place
-    /// ([`mutation`]).
-    fn mutated(&self, name: &str) -> bool {
-        mutation::Mutation::of(self.program).changes(name)
     }
 
     fn class(&mut self, module: &ir::Module, rust_mod: &str, class: &ir::Class) {
@@ -1216,12 +1254,19 @@ impl Skeleton {
                 };
             let slots = self.module_slots(&module.name);
             for slot in slots.iter().filter(|s| s.owner.is_none()) {
-                if let Some(code) = filled
+                if let Some(mut code) = filled
                     .functions
                     .get(&slot.id)
                     .cloned()
                     .or_else(|| slot.stub())
                 {
+                    // Placed with the function: an error in the
+                    // thread-local comes from the return type the model
+                    // chose, which a fix of the function can change.
+                    if let Some(state) = slot.state_after(&code) {
+                        code.push_str("\n\n");
+                        code.push_str(&state);
+                    }
                     push(&mut text, &mut line, &slot.id, &code, "");
                 }
             }
@@ -1315,6 +1360,26 @@ impl Skeleton {
                             "{place}/* {} (TypeScript `{}`): signature not written yet */{close}",
                             slot.name, slot.ts_name
                         );
+                    }
+                }
+                if slot.kind == SlotKind::SharedConstant && slot.signature.is_none() {
+                    match filled
+                        .functions
+                        .get(&slot.id)
+                        .and_then(|code| slot.state_after(code))
+                    {
+                        Some(state) => {
+                            let _ = writeln!(out, "{state}");
+                        }
+                        None => {
+                            let _ = writeln!(
+                                out,
+                                "/* thread_local {}: std::cell::RefCell<the return type of {}()>, declared once {}() is written */",
+                                shared_state_name(&slot.ts_name),
+                                slot.name,
+                                slot.name
+                            );
+                        }
                     }
                 }
             }

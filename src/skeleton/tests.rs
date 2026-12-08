@@ -262,3 +262,53 @@ fn signature_text_comes_from_the_code() {
     assert_eq!(signature_of("fn a() {}").as_deref(), Some("fn a()"));
     assert!(signature_of("struct A;").is_none());
 }
+
+#[test]
+fn an_untyped_shared_constant_gets_its_state_from_the_models_return_type() {
+    assert_eq!(
+        return_type_of("pub fn marks() -> IndexSet<u64> {\n    IndexSet::new()\n}").as_deref(),
+        Some("IndexSet<u64>")
+    );
+    assert_eq!(return_type_of("pub fn marks() {}").as_deref(), Some("()"));
+    // Not a constant's function: no state from it.
+    assert!(return_type_of("pub fn marks(x: f64) -> f64 { x }").is_none());
+    assert!(return_type_of("pub fn marks<T>() -> Vec<T> { vec![] }").is_none());
+    let slot = Slot {
+        id: "a::marks".into(),
+        module: "a".into(),
+        ts_file: "a.ts".into(),
+        owner: None,
+        name: "marks".into(),
+        ts_name: "marks".into(),
+        kind: SlotKind::SharedConstant,
+        signature: None,
+        unmapped: Some("Set<number>".into()),
+        ts_source: String::new(),
+        writes_files: false,
+        rule_body: None,
+    };
+    let state = slot
+        .state_after("pub fn marks() -> IndexSet<u64> {\n    IndexSet::new()\n}")
+        .unwrap();
+    assert!(
+        state.contains("pub static MARKS_STATE: std::cell::RefCell<IndexSet<u64>> = std::cell::RefCell::new(marks());"),
+        "{state}"
+    );
+    // A typed shared constant has its state in the module header instead.
+    let typed = Slot {
+        signature: Some("pub fn marks() -> IndexSet<String>".into()),
+        unmapped: None,
+        ..slot.clone()
+    };
+    assert!(
+        typed
+            .state_after("pub fn marks() -> IndexSet<String> { todo!() }")
+            .is_none()
+    );
+    let described = crate::fill::prompt::describe_slot(&slot);
+    assert!(
+        described.contains("the rules declare right after this function")
+            && described.contains("MARKS_STATE.with_borrow_mut"),
+        "{described}"
+    );
+}

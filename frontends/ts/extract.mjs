@@ -348,17 +348,11 @@ function fieldOf(symbol, at, depth = 0) {
 /** Every function-like unit (functions, arrow constants, methods,
  * constructors) by its declaration node, for the throw and mutation passes. */
 const units = new Map();
-
-function rootOf(expr) {
-  let e = expr;
-  for (;;) {
-    if (ts.isPropertyAccessExpression(e) || ts.isElementAccessExpression(e)) e = e.expression;
-    else if (ts.isCallExpression(e)) e = e.expression;
-    else if (ts.isNonNullExpression(e) || ts.isParenthesizedExpression(e) || ts.isAsExpression(e)) e = e.expression;
-    else break;
-  }
-  return e;
-}
+/** IR constants by their declaration node, for the mutation pass. */
+const constItems = new Map();
+/** What each module's top-level code does (its statements and constant
+ * initializers), for the mutation pass. */
+const topLevelFacts = [];
 
 const ASSIGNMENTS = new Set([
   ts.SyntaxKind.EqualsToken, ts.SyntaxKind.PlusEqualsToken, ts.SyntaxKind.MinusEqualsToken,
@@ -403,22 +397,159 @@ function isThrowingRuntimeCall(call) {
   return THROWING_MODULES.has(importDecl.moduleSpecifier.text) && name.endsWith("Sync");
 }
 
+/** A `const` at the top of a module whose value is not a function: what
+ * `constItem` turns into an IR constant. */
+function isModuleConst(decl) {
+  return decl !== undefined && ts.isVariableDeclaration(decl) && ts.isIdentifier(decl.name)
+    && ts.isVariableDeclarationList(decl.parent) && (decl.parent.flags & ts.NodeFlags.Const) !== 0
+    && ts.isVariableStatement(decl.parent.parent) && ts.isSourceFile(decl.parent.parent.parent)
+    && !(decl.initializer && (ts.isArrowFunction(decl.initializer) || ts.isFunctionExpression(decl.initializer)));
+}
+
+/** The symbol an import names (`import { rooms as all }` gives `rooms`). */
+function targetSymbol(symbol) {
+  if (symbol !== undefined && (symbol.flags & ts.SymbolFlags.Alias) !== 0) {
+    const target = checker.getAliasedSymbol(symbol);
+    if (target !== undefined && target !== checker.unknownSymbol) return target;
+  }
+  return symbol;
+}
+
+/** Array methods whose callback gets an accumulator first, not an element. */
+const ACCUMULATING_METHODS = new Set(["reduce", "reduceRight"]);
+/** Methods that return a new array (or iterator) of the receiver's
+ * elements: changing that array leaves the receiver as it was, changing
+ * one of its elements does not. */
+const COPYING_METHODS = new Set([
+  "filter", "map", "flatMap", "flat", "slice", "concat", "toSorted", "toReversed", "toSpliced", "with",
+  "keys", "values", "entries",
+]);
+const EITHER_SIDE = new Set([
+  ts.SyntaxKind.QuestionQuestionToken, ts.SyntaxKind.BarBarToken, ts.SyntaxKind.AmpersandAmpersandToken,
+]);
+
 /** What a unit does directly: throws not caught inside, calls, and
- * changes to `this` and to its parameters. */
+ * changes to `this`, to its parameters and to module constants.
+ *
+ * A change is seen through the name the unit changes it by, and through
+ * local names that refer into it: a `for ... of` variable, a variable
+ * (`const`, `let`, assignment) set from an expression that starts at it
+ * (`rooms.find(...)`, `rooms[0]`, `Object.values(rooms)`, `a ?? rooms[0]`),
+ * and the parameters of a callback an array method calls with its
+ * elements (`rooms.forEach((r) => ...)`, `rooms.filter(...).find(...)`).
+ * A new array of the elements (`rooms.filter(...)`, `[...rooms]`) is
+ * followed too, but only a change to one of its elements changes `rooms`.
+ * Names are compared by symbol, so an import alias is the constant it
+ * imports and a local that shadows a constant is not that constant.
+ * `body` is one node or a list (a module's top-level code). */
 function scanUnit(body, params) {
-  const facts = { throws: false, callees: new Set(), thisMutated: false, thisCallees: new Set(), mutated: new Set(), paramCallees: new Map() };
+  const facts = {
+    throws: false, callees: new Set(), thisMutated: false, thisCallees: new Set(), mutated: new Set(),
+    paramCallees: new Map(), constsMutated: new Set(), constCallees: new Map(), argUses: [],
+  };
   const paramSymbols = new Map(params.map((p) => [checker.getSymbolAtLocation(p.name), p.name.text]));
-  const owner = (expr) => {
-    const r = rootOf(expr);
-    if (r.kind === ts.SyntaxKind.ThisKeyword) return "this";
-    if (ts.isIdentifier(r)) return paramSymbols.get(checker.getSymbolAtLocation(r));
+  // Local names and what they hold (as `value` gives it).
+  const aliases = new Map();
+  const constant = (symbol) => {
+    const target = targetSymbol(symbol);
+    const decl = target?.valueDeclaration ?? target?.declarations?.[0];
+    return isModuleConst(decl) ? { who: decl, copy: false } : undefined;
+  };
+  // What an expression's value is part of: `{ who, copy }`, `who` being
+  // "this", a parameter's name or a module constant's declaration, and
+  // `copy` marking a new array (or iterator) of the elements of `who`.
+  // `undefined` for anything else.
+  const value = (e) => {
+    if (ts.isParenthesizedExpression(e) || ts.isAsExpression(e) || ts.isNonNullExpression(e)
+      || ts.isSatisfiesExpression(e) || ts.isTypeAssertionExpression(e)) return value(e.expression);
+    if (ts.isConditionalExpression(e)) return value(e.whenTrue) ?? value(e.whenFalse);
+    if (ts.isBinaryExpression(e) && EITHER_SIDE.has(e.operatorToken.kind)) return value(e.left) ?? value(e.right);
+    if (e.kind === ts.SyntaxKind.ThisKeyword) return { who: "this", copy: false };
+    if (ts.isIdentifier(e)) {
+      const symbol = checker.getSymbolAtLocation(e);
+      if (symbol === undefined) return undefined;
+      if (aliases.has(symbol)) return aliases.get(symbol);
+      if (paramSymbols.has(symbol)) return { who: paramSymbols.get(symbol), copy: false };
+      return constant(symbol);
+    }
+    if (ts.isPropertyAccessExpression(e) || ts.isElementAccessExpression(e)) {
+      // `data.rooms` on a namespace import `data` is the constant `rooms`.
+      if (ts.isPropertyAccessExpression(e) && ts.isIdentifier(e.expression)) {
+        const ns = targetSymbol(checker.getSymbolAtLocation(e.expression));
+        if (ns !== undefined && (ns.flags & ts.SymbolFlags.ValueModule) !== 0) {
+          const symbol = checker.getSymbolAtLocation(e.name);
+          return symbol === undefined ? undefined : constant(symbol);
+        }
+      }
+      // A member or an element is part of the same value, also of a copy.
+      const whole = value(e.expression);
+      return whole && { who: whole.who, copy: false };
+    }
+    if (ts.isArrayLiteralExpression(e) && e.elements.length === 1 && ts.isSpreadElement(e.elements[0])) {
+      const whole = value(e.elements[0].expression);
+      return whole && { who: whole.who, copy: true };
+    }
+    if (ts.isCallExpression(e) && ts.isPropertyAccessExpression(e.expression)) {
+      const callee = e.expression;
+      if (ts.isIdentifier(callee.expression) && e.arguments.length > 0
+        && ((callee.expression.text === "Object" && ["values", "entries"].includes(callee.name.text))
+          || (callee.expression.text === "Array" && callee.name.text === "from"))) {
+        const whole = value(e.arguments[0]);
+        return whole && { who: whole.who, copy: true };
+      }
+      // Other methods (`find`, `get`, `at`, a project method) may give a
+      // part of their receiver.
+      const whole = value(callee.expression);
+      return whole && { who: whole.who, copy: COPYING_METHODS.has(callee.name.text) };
+    }
     return undefined;
   };
-  const changed = (who) => {
-    if (who === "this") facts.thisMutated = true;
-    else if (who !== undefined) facts.mutated.add(who);
+  const element = (v) => v && { who: v.who, copy: false };
+  const bind = (name, v) => {
+    if (v === undefined) return;
+    if (ts.isIdentifier(name)) {
+      const symbol = checker.getSymbolAtLocation(name);
+      if (symbol !== undefined) aliases.set(symbol, v);
+    } else if (ts.isObjectBindingPattern(name) || ts.isArrayBindingPattern(name)) {
+      for (const part of name.elements) if (!ts.isOmittedExpression(part)) bind(part.name, element(v));
+    }
+  };
+  // `v` is changed in place (not when it is a new array of elements).
+  const changed = (v) => {
+    if (v === undefined || v.copy) return;
+    if (v.who === "this") facts.thisMutated = true;
+    else if (typeof v.who === "string") facts.mutated.add(v.who);
+    else facts.constsMutated.add(v.who);
+  };
+  // An assignment target, `++`/`--` operand or `delete` operand changes
+  // the object it is a member or element of.
+  const changedAt = (target) => {
+    let e = target;
+    while (ts.isParenthesizedExpression(e) || ts.isNonNullExpression(e)) e = e.expression;
+    if (ts.isPropertyAccessExpression(e) || ts.isElementAccessExpression(e)) changed(value(e.expression));
   };
   const visit = (node, caught) => {
+    // Names that refer into something, before the code that uses them.
+    if (ts.isForOfStatement(node) && ts.isVariableDeclarationList(node.initializer)) {
+      for (const d of node.initializer.declarations) bind(d.name, element(value(node.expression)));
+    }
+    if (ts.isVariableDeclaration(node) && node.initializer && !isModuleConst(node)) {
+      bind(node.name, value(node.initializer));
+    }
+    if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken && ts.isIdentifier(node.left)) {
+      bind(node.left, value(node.right));
+    }
+    if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && resolvedDeclaration(node) === undefined) {
+      const elements = element(value(node.expression.expression));
+      if (elements !== undefined) {
+        for (const argument of node.arguments) {
+          if (!ts.isArrowFunction(argument) && !ts.isFunctionExpression(argument)) continue;
+          argument.parameters.forEach((p, i) => {
+            if (!(i === 0 && ACCUMULATING_METHODS.has(node.expression.name.text))) bind(p.name, elements);
+          });
+        }
+      }
+    }
     if (ts.isThrowStatement(node) && !caught) facts.throws = true;
     if (ts.isTryStatement(node)) {
       visit(node.tryBlock, caught || node.catchClause !== undefined);
@@ -426,37 +557,49 @@ function scanUnit(body, params) {
       if (node.finallyBlock) visit(node.finallyBlock, caught);
       return;
     }
-    if (ts.isBinaryExpression(node) && ASSIGNMENTS.has(node.operatorToken.kind)) {
-      if (!ts.isIdentifier(node.left)) changed(owner(node.left));
-    }
+    if (ts.isBinaryExpression(node) && ASSIGNMENTS.has(node.operatorToken.kind)) changedAt(node.left);
     if ((ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node))
-      && (node.operator === ts.SyntaxKind.PlusPlusToken || node.operator === ts.SyntaxKind.MinusMinusToken)
-      && !ts.isIdentifier(node.operand)) {
-      changed(owner(node.operand));
+      && (node.operator === ts.SyntaxKind.PlusPlusToken || node.operator === ts.SyntaxKind.MinusMinusToken)) {
+      changedAt(node.operand);
     }
-    if (ts.isDeleteExpression(node)) changed(owner(node.expression));
+    if (ts.isDeleteExpression(node)) changedAt(node.expression);
     if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
       const decl = resolvedDeclaration(node);
       if (decl !== undefined) {
         if (!caught) facts.callees.add(decl);
         if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)) {
-          const who = owner(node.expression.expression);
-          if (who === "this") facts.thisCallees.add(decl);
-          else if (who !== undefined) {
-            if (!facts.paramCallees.has(who)) facts.paramCallees.set(who, new Set());
-            facts.paramCallees.get(who).add(decl);
+          const v = value(node.expression.expression);
+          if (v === undefined || v.copy) {
+            // Not a part of anything the unit changes.
+          } else if (v.who === "this") facts.thisCallees.add(decl);
+          else {
+            const callees = typeof v.who === "string" ? facts.paramCallees : facts.constCallees;
+            if (!callees.has(v.who)) callees.set(v.who, new Set());
+            callees.get(v.who).add(decl);
           }
         }
+        // Passed where the callee changes its parameter (worked out below).
+        (node.arguments ?? []).forEach((argument, index) => {
+          if (ts.isSpreadElement(argument)) return;
+          const v = value(argument);
+          if (v !== undefined && !v.copy) facts.argUses.push({ who: v.who, decl, index });
+        });
       } else if (ts.isCallExpression(node)) {
         if (!caught && isThrowingRuntimeCall(node)) facts.throws = true;
         if (ts.isPropertyAccessExpression(node.expression) && MUTATING_METHODS.has(node.expression.name.text)) {
-          changed(owner(node.expression.expression));
+          changed(value(node.expression.expression));
+        }
+        // `Object.assign(target, ...)` changes its first argument.
+        if (ts.isPropertyAccessExpression(node.expression) && ts.isIdentifier(node.expression.expression)
+          && node.expression.expression.text === "Object" && node.expression.name.text === "assign"
+          && node.arguments.length > 0) {
+          changed(value(node.arguments[0]));
         }
       }
     }
     ts.forEachChild(node, (child) => visit(child, caught));
   };
-  if (body) visit(body, false);
+  for (const node of [].concat(body ?? [])) visit(node, false);
   return facts;
 }
 
@@ -615,14 +758,18 @@ function constItem(statement, decl) {
     else if (init.kind === ts.SyntaxKind.TrueKeyword) literal = true;
     else if (init.kind === ts.SyntaxKind.FalseKeyword) literal = false;
   }
-  return {
+  const item = {
     item: "const",
     name: decl.name.text,
     exported: isExported(statement),
     ty: convert(checker.getTypeAtLocation(decl.name)),
     literal,
+    // Set below when some code changes the value in place.
+    mutated: false,
     snippet: snippetOf(statement),
   };
+  constItems.set(decl, item);
+  return item;
 }
 
 function importOf(node, fromFile) {
@@ -656,6 +803,9 @@ function importOf(node, fromFile) {
 function moduleOf(rel) {
   const sf = program.getSourceFile(path.join(root, rel));
   const module = { file: rel, imports: [], items: [], statements: [] };
+  // Code that runs at the top level: the statements and the initializers
+  // of constants (functions are units of their own).
+  const topLevel = [];
   for (const statement of sf.statements) {
     if (ts.isImportDeclaration(statement)) {
       module.imports.push(importOf(statement, rel));
@@ -685,6 +835,7 @@ function moduleOf(rel) {
           module.items.push(functionOf(decl.initializer, decl.name.text, isExported(statement), statement, true));
         } else {
           module.items.push(constItem(statement, decl));
+          if (decl.initializer) topLevel.push(decl.initializer);
         }
       }
     } else if (ts.isEnumDeclaration(statement)) {
@@ -700,12 +851,27 @@ function moduleOf(rel) {
       markUnsupported(statement, "import = require");
     } else {
       module.statements.push(snippetOf(statement));
+      topLevel.push(statement);
     }
   }
+  topLevelFacts.push(scanUnit(topLevel, []));
   return module;
 }
 
 const modules = files.map(moduleOf);
+
+/** Whether the callee changes what its `index`-th argument refers to (a
+ * rest parameter takes every later argument). */
+function changesArgument(decl, index) {
+  const params = units.get(decl).fn.params;
+  const param = index < params.length ? params[index] : params[params.length - 1];
+  return param !== undefined && (index < params.length || param.rest) && param.mutated;
+}
+
+/** Whether a unit passes `who` where a callee changes it. */
+function passesToChange(facts, who) {
+  return facts.argUses.some((use) => use.who === who && changesArgument(use.decl, use.index));
+}
 
 // Uncaught throws, and changes to `this` or parameters, flow up through
 // calls until nothing changes.
@@ -717,17 +883,36 @@ for (let changed = true; changed;) {
       changed = true;
     }
     if (method && !method.is_static && !method.mutates_this
-      && (facts.thisMutated || [...facts.thisCallees].some((d) => units.get(d).method?.mutates_this))) {
+      && (facts.thisMutated || [...facts.thisCallees].some((d) => units.get(d).method?.mutates_this)
+        || passesToChange(facts, "this"))) {
       method.mutates_this = true;
       changed = true;
     }
     for (const param of fn.params) {
       const callees = facts.paramCallees.get(param.name) ?? new Set();
-      if (!param.mutated && (facts.mutated.has(param.name) || [...callees].some((d) => units.get(d).method?.mutates_this))) {
+      if (!param.mutated && (facts.mutated.has(param.name) || [...callees].some((d) => units.get(d).method?.mutates_this)
+        || passesToChange(facts, param.name))) {
         param.mutated = true;
         changed = true;
       }
     }
+  }
+}
+
+// A module constant is changed when some code (a function, a method or
+// the top level) changes it directly, calls a method on it that changes
+// `this`, or passes it where a callee changes its parameter.
+for (const facts of [...[...units.values()].map((u) => u.facts), ...topLevelFacts]) {
+  const changes = new Set(facts.constsMutated);
+  for (const [decl, callees] of facts.constCallees) {
+    if ([...callees].some((d) => units.get(d).method?.mutates_this)) changes.add(decl);
+  }
+  for (const use of facts.argUses) {
+    if (typeof use.who !== "string" && changesArgument(use.decl, use.index)) changes.add(use.who);
+  }
+  for (const decl of changes) {
+    const item = constItems.get(decl);
+    if (item !== undefined) item.mutated = true;
   }
 }
 
