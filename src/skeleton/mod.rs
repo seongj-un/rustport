@@ -396,9 +396,9 @@ impl Gen<'_> {
             let mut taken: BTreeSet<String> = BTreeSet::new();
             for item in &module.items {
                 let name = match item {
-                    Item::Function(f) => names::snake(&f.name),
+                    Item::Function(f) => names::value(names::snake(&f.name)),
                     Item::Const(c) if is_literal_const(c) => names::screaming(&c.name),
-                    Item::Const(c) => names::snake(&c.name),
+                    Item::Const(c) => names::value(names::snake(&c.name)),
                     _ => continue,
                 };
                 let name = names::unique(name, |n| taken.contains(n) || n == "module_init");
@@ -441,7 +441,7 @@ impl Gen<'_> {
                         let _ = writeln!(
                             header,
                             "use crate::{dep_mod} as {};",
-                            names::snake(&name.alias)
+                            names::value(names::snake(&name.alias))
                         );
                     }
                     "default" => self.notes.push(format!(
@@ -473,7 +473,7 @@ impl Gen<'_> {
                             } else if rust.chars().next().is_some_and(char::is_uppercase) {
                                 names::pascal(&name.alias)
                             } else {
-                                names::snake(&name.alias)
+                                names::value(names::snake(&name.alias))
                             };
                             if local == rust {
                                 parts.push(rust);

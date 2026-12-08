@@ -487,6 +487,18 @@ fn every_fixture_skeleton_passes_cargo_check() {
     }
     assert!(!code.contains("LIMITS_STATE"), "{code}");
     assert!(code.contains("pub fn limits() -> "), "{code}");
+    // A function called `process` is `process_`, imported as is and under
+    // an alias.
+    let lines = fs::read_to_string(dir.path().join("prelude-names/src/lines.rs")).unwrap();
+    assert!(
+        lines.contains("pub fn process_(line: &str) -> String"),
+        "{lines}"
+    );
+    let main = fs::read_to_string(dir.path().join("prelude-names/src/main_ts.rs")).unwrap();
+    assert!(
+        main.contains("use crate::lines::{process_ as tidy, process_all};"),
+        "{main}"
+    );
     // A generic function the model types, imported by another module: a
     // placeholder keeps the skeleton's import resolving.
     let util = fs::read_to_string(dir.path().join("generic-import/src/util.rs")).unwrap();

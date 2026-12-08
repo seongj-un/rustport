@@ -38,7 +38,7 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
 ### 모듈과 이름
 
 - `a/b.ts`는 `src/a_b.rs`가 됩니다. Rust나 뼈대가 쓰는 이름(`main`, `js`, `thrown`, `lib`, `std` 등)은 `_ts`를 붙입니다(`main.ts`는 `main_ts`).
-- 함수, 메서드, 변수 이름은 snake_case, 타입은 PascalCase, 리터럴 상수는 SCREAMING_SNAKE_CASE입니다. Rust 예약어와 겹치면 `_`를 붙입니다.
+- 함수, 메서드, 변수 이름은 snake_case, 타입은 PascalCase, 리터럴 상수는 SCREAMING_SNAKE_CASE입니다. Rust 예약어와 겹치면 `_`를 붙입니다. 자유 함수, 상수, import 이름 `process`도 `process_`가 됩니다. 검사는 매크로 호출 안의 `process`(`println!("{}", process(x))`)를 `std::process` 모듈로 보고 거절하기 때문입니다(`r#process`도 `process`로 읽습니다).
 - import는 `use crate::<모듈>::{...}`가 됩니다. 별칭 import는 `as`로 옮깁니다. `node:fs` 같은 런타임 모듈은 `src/js.rs`가 대신합니다.
 
 ### 타입
@@ -179,7 +179,7 @@ ledger 실제 변환(녹화한 회차)의 보고서에서 목록 일부를 줄�
 ## 시험
 
 - 뼈대: 타입 매핑 단위 시험(`src/skeleton/tests.rs`, 그 픽스처도 `cargo check`), ledger 뼈대가 `todo!()` 상태로 `cargo check` 통과, `tests/fixtures/ts/*`와 `tests/fixtures/skeleton/*`의 모든 픽스처가 `--skeleton-only`로 `cargo check` 통과(`tests/convert.rs`). `tests/fixtures/skeleton/`에는 뼈대를 깨던 구문이 하나씩 있습니다.
-  - `prelude-names`: `Result`, `Option`, `Rc`, `IndexMap` 같은 이름의 TS 타입. Rust의 prelude와 모듈 머리의 import를 가리지 않게 `Result2`처럼 번호를 붙입니다.
+  - `prelude-names`: `Result`, `Option`, `Rc`, `IndexMap` 같은 이름의 TS 타입. Rust의 prelude와 모듈 머리의 import를 가리지 않게 `Result2`처럼 번호를 붙입니다. `lines.ts`의 함수 `process`는 `process_`이고, 별칭 import(`process as tidy`)도 그 이름을 가져옵니다.
   - `number-keys`: `Set<number>`, `Map<number, …>` 필드를 가진 클래스(`f64`는 해시할 수 없어 옮기지 못함)와 그것을 쓰는 타입. 옮기지 못한 타입은 다른 모듈이 가져오지 않습니다(이유는 `notes`).
   - `number-fields`: `Infinity`, `-Infinity`, `NaN` 초기값. `f64::INFINITY`, `f64::NEG_INFINITY`, `f64::NAN`으로 씁니다.
   - `generic-class`: 제네릭 클래스의 메서드는 `impl<T: Clone + PartialEq + std::fmt::Debug> Stack<T>` 블록에 둡니다.

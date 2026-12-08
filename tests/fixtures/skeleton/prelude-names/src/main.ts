@@ -2,6 +2,7 @@
 // imports: the skeleton must not let them hide Rust's own.
 
 import process from "node:process";
+import { process as tidy, processAll } from "./lines.ts";
 
 type Result = { kind: "ok"; value: number } | { kind: "err"; message: string };
 
@@ -35,3 +36,4 @@ function show(option: Option, rc: Rc, map: IndexMap): string {
 const r = parse(process.argv[2] ?? "");
 console.log(r.kind === "ok" ? r.value : r.message, check("x"));
 console.log(show({ name: "a", on: true }, { count: 1 }, new IndexMap()));
+console.log(tidy(" x "), processAll([" y "]).join(","));
