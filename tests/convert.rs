@@ -511,6 +511,9 @@ fn every_fixture_skeleton_passes_cargo_check() {
     ] {
         assert!(!code.contains(state) && !data.contains(state), "{state}");
     }
+    // Passing `this.names` to a function (declared after the class) that
+    // changes its parameter.
+    assert!(code.contains("pub fn reset(&mut self)"), "{code}");
     assert!(code.contains("pub fn limits() -> "), "{code}");
     // The other module imports the state with the constant.
     assert!(
