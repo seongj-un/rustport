@@ -245,6 +245,32 @@ fn the_frontend_reads_nothing_outside_the_source_folder() {
     );
 }
 
+/// A link to a file or a folder stops the frontend, as in the TypeScript
+/// one; the file it points to is never read into the program.
+#[test]
+fn links_in_the_source_folder_stop_the_frontend() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside = dir.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("other.py"), "LINK_MARKER_3e9b = 1\n").unwrap();
+    for (name, target) in [
+        ("other.py", outside.join("other.py")),
+        ("pkg", outside.clone()),
+    ] {
+        let src = dir.path().join(format!("src-{name}"));
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("main.py"), "x = 1\n").unwrap();
+        std::os::unix::fs::symlink(&target, src.join(name)).unwrap();
+        let err = extract_py(&src, None).unwrap_err();
+        let log = err.log().unwrap_or_default();
+        assert!(
+            log.contains(&format!("links are not supported: {name}")),
+            "{log}"
+        );
+        assert!(!log.contains("LINK_MARKER_3e9b"), "{log}");
+    }
+}
+
 /// Markers the record must never hold: a value given as an argument, the
 /// expected output (never read), and a number from an input file.
 const MARKERS: &[&str] = &["MARKER_UNIT_7c1e", "EXPECTED_MARKER_5d2f", "1.5", "2.5"];

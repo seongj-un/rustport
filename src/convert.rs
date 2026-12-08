@@ -128,12 +128,15 @@ pub fn read_input(project: &Path, lang: Option<Lang>) -> Result<Input, Error> {
     let mut sources = BTreeMap::new();
     for module in &program.modules {
         let path = src.join(&module.file);
-        let bytes = fsutil::read_capped(&path, MAX_SOURCE_BYTES).map_err(|e| {
-            Error::failed(format!(
-                "소스 파일을 읽지 못했습니다: {}: {e}",
-                show_path(&path)
-            ))
-        })?;
+        // Not through links: the frontend refuses them, and a source read
+        // here goes into prompts and recordings.
+        let bytes =
+            fsutil::read_capped_below(&src, &module.file, MAX_SOURCE_BYTES).map_err(|e| {
+                Error::failed(format!(
+                    "소스 파일을 읽지 못했습니다: {}: {e}",
+                    show_path(&path)
+                ))
+            })?;
         sources.insert(
             module.file.clone(),
             String::from_utf8_lossy(&bytes).into_owned(),

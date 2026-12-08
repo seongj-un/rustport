@@ -79,6 +79,61 @@ pub fn read_capped(path: &Path, cap: u64) -> io::Result<Vec<u8>> {
     Ok(buf)
 }
 
+/// Like [`read_capped`] for `root/rel` (`rel` `/`-separated), without
+/// following a link anywhere below `root`: every folder on the way must be
+/// a real folder and the file is opened with `O_NOFOLLOW`. A link is
+/// `ErrorKind::InvalidInput`.
+pub fn read_capped_below(root: &Path, rel: &str, cap: u64) -> io::Result<Vec<u8>> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let link = |path: &Path| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("link: {}", path.display()),
+        )
+    };
+    let mut path = root.to_path_buf();
+    let parts: Vec<&str> = rel.split('/').collect();
+    for (i, part) in parts.iter().enumerate() {
+        if part.is_empty() || *part == "." || *part == ".." {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("not a plain relative path: {rel}"),
+            ));
+        }
+        path.push(part);
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() {
+            return Err(link(&path));
+        }
+        if i + 1 < parts.len() && !meta.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("not a folder: {}", path.display()),
+            ));
+        }
+    }
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)
+        .map_err(|e| {
+            if e.raw_os_error() == Some(libc::ELOOP) {
+                link(&path)
+            } else {
+                e
+            }
+        })?;
+    let mut buf = Vec::new();
+    file.take(cap.saturating_add(1)).read_to_end(&mut buf)?;
+    if buf.len() as u64 > cap {
+        return Err(io::Error::new(
+            io::ErrorKind::FileTooLarge,
+            format!("larger than {cap} bytes"),
+        ));
+    }
+    Ok(buf)
+}
+
 /// Regular files under `root` as `/`-separated relative paths with their full
 /// paths, sorted by relative path. Links, sockets and other special files are
 /// errors, as are names that are not UTF-8 or hold control characters.
@@ -293,6 +348,25 @@ mod tests {
         assert_eq!(read_capped(&file, 5).unwrap(), b"12345");
         let err = read_capped(&file, 4).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::FileTooLarge);
+    }
+
+    #[test]
+    fn read_capped_below_follows_no_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("src");
+        write(&root.join("a/b.py"), "b");
+        write(&dir.path().join("secret.py"), "SECRET");
+        assert_eq!(read_capped_below(&root, "a/b.py", 10).unwrap(), b"b");
+        std::os::unix::fs::symlink(dir.path().join("secret.py"), root.join("l.py")).unwrap();
+        std::os::unix::fs::symlink(dir.path(), root.join("d")).unwrap();
+        for rel in ["l.py", "d/secret.py", "../secret.py", "a/../l.py"] {
+            let err = read_capped_below(&root, rel, 100).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{rel}: {err}");
+        }
+        assert_eq!(
+            read_capped_below(&root, "a/b.py", 0).unwrap_err().kind(),
+            io::ErrorKind::FileTooLarge
+        );
     }
 
     #[test]

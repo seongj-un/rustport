@@ -178,14 +178,25 @@ def fail(message):
 
 
 def list_files(root):
+    """Every .py file under `root`, as sorted "/"-separated relative paths.
+    A link (to a file or a folder) stops the frontend, as in the TypeScript
+    one: a source read through it could be any file the frontend may read,
+    and sources go into prompts and recordings."""
     found = []
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = sorted(d for d in dirnames if not d.startswith(".") and d not in SKIPPED_DIRS)
         rel_dir = os.path.relpath(dirpath, root)
+
+        def rel_of(name):
+            rel = name if rel_dir == "." else os.path.join(rel_dir, name)
+            return rel.replace(os.sep, "/")
+
+        dirnames[:] = sorted(d for d in dirnames if not d.startswith(".") and d not in SKIPPED_DIRS)
+        for name in dirnames + sorted(filenames):
+            if os.path.islink(os.path.join(dirpath, name)):
+                fail(f"links are not supported: {rel_of(name)}")
         for name in sorted(filenames):
             if name.endswith(".py") and not name.startswith("."):
-                rel = name if rel_dir == "." else os.path.join(rel_dir, name)
-                found.append(rel.replace(os.sep, "/"))
+                found.append(rel_of(name))
     return sorted(found)
 
 
