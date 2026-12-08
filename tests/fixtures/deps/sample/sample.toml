@@ -1,0 +1,9 @@
+name = "jsonsum"
+lang = "python"
+description = "주문 JSON을 stdin으로 받아 품목 이름과 수량 합계를 JSON 한 줄로 내는 시험용 CLI(serde_json 의존성 경로 확인용)"
+
+[original]
+run = ["python3", "-B", "{src}/main.py"]
+
+[rust]
+bin = "jsonsum"

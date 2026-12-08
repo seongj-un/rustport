@@ -68,3 +68,9 @@ jobs:
           for sample in samples/*/*/; do
             target/debug/rustport compare "$sample" --rust "${sample}reference-rust" --target-dir target/samples
           done
+      # A crate with an allowed dependency (serde_json) and no Cargo.lock:
+      # lockfile and fetch outside the sandbox, the --frozen build inside it.
+      - name: rustport compare with a crate that depends on serde_json
+        run: |
+          target/debug/rustport record tests/fixtures/deps/sample --check
+          target/debug/rustport compare tests/fixtures/deps/sample --rust tests/fixtures/deps/crate --target-dir target/deps
