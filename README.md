@@ -6,7 +6,7 @@
 
 ## 상태
 
-2단계(Python)를 진행 중입니다. TypeScript 변환은 1단계에서 끝났고, 샘플 `samples/ts/ledger`는 사람 손 없이 변환한 결과가 19개 케이스를 모두 통과합니다. Python은 지금 뼈대까지입니다. 프런트엔드, 케이스 실행 중 타입 수집, 뼈대 규칙, 런타임이 들어갔고 `samples/python/csvsum`의 뼈대(`--skeleton-only`)가 `cargo check`를 통과합니다. 함수 본문을 모델이 채우는 것은 다음 단계입니다([docs/convert-python.md](docs/convert-python.md)). C 변환은 3단계입니다.
+2단계(Python)를 진행 중입니다. TypeScript 변환은 1단계에서 끝났고, 샘플 `samples/ts/ledger`는 사람 손 없이 변환한 결과가 19개 케이스를 모두 통과합니다. Python은 프런트엔드, 케이스 실행 중 타입 수집, 뼈대 규칙, 런타임 위에 모델이 함수 본문을 채웁니다. `samples/python/csvsum`을 사람 손 없이 변환한 결과가 17개 케이스를 모두 통과합니다([docs/convert-python.md](docs/convert-python.md)). 보지 않은 Python 샘플로 일반성을 확인하는 것은 다음 차례입니다. C 변환은 3단계입니다.
 
 - `rustport convert`([docs/convert.md](docs/convert.md)): TypeScript 프로젝트의 `src/`를 Rust 크레이트로 옮깁니다. TypeScript 컴파일러 API로 읽은 중간 표현([docs/ir.md](docs/ir.md))에서 규칙이 타입과 함수 시그니처를 만들고, 함수 본문은 이 서버의 Claude 구독으로 `claude` CLI가 채웁니다. 샘플이면 격리 안에서 빌드하고 케이스를 돌려, 컴파일 오류와 케이스 차이를 모델에 돌려줍니다. 결과 크레이트에는 `rustport-report.json`(함수별 규칙/LLM/실패, 케이스 결과, `unsafe` 개수, 실행 시간, LLM 호출 수와 사용량)이 함께 남습니다.
 
@@ -36,6 +36,8 @@ target/debug/rustport convert samples/ts/ledger --out /tmp/ledger-rs \
     --replay tests/replay/ts-ledger --target-dir target/convert   # 녹화로 재현(모델 호출 없음)
 target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-dir target/convert
 target/debug/rustport convert samples/python/csvsum --out /tmp/csvsum-rs \
+    --replay tests/replay/py-csvsum --target-dir target/convert  # Python, 녹화로 재현
+target/debug/rustport convert samples/python/csvsum --out /tmp/csvsum-skel \
     --skeleton-only --target-dir target/convert                  # Python 뼈대만(모델 호출 없음)
 ```
 
@@ -48,7 +50,7 @@ target/debug/rustport convert samples/python/csvsum --out /tmp/csvsum-rs \
 ## 개발
 
 - 검사: `npm ci --prefix frontends/ts` 뒤 `cargo fmt --all --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`. 시험은 실제 `rustport` 바이너리로 세 샘플과 일부러 틀린 크레이트를 실행하고, 녹화한 ledger 변환을 재현해 19/19를 확인합니다. `tests/sandbox.rs`는 Landlock이 없으면 실패합니다(건너뛰지 않음).
-- CI(`.github/workflows/ci.yml`)는 위 검사에 더해 세 샘플의 `record --check`(Python 샘플은 3.12로 한 번 더), `compare --rust reference-rust`, 녹화로 재현한 ledger 변환과 그 `compare`, csvsum의 Python 뼈대 `cargo check`(`--skeleton-only`)를 실행합니다. LLM은 호출하지 않습니다. CI의 Rust 버전은 녹화를 만든 버전(1.100.0)에 고정합니다(이유와 다시 녹화하는 절차는 [docs/convert.md](docs/convert.md)).
+- CI(`.github/workflows/ci.yml`)는 위 검사에 더해 세 샘플의 `record --check`(Python 샘플은 3.12로 한 번 더), `compare --rust reference-rust`, 녹화로 재현한 ledger와 csvsum 변환과 그 `compare`, csvsum의 Python 뼈대 `cargo check`(`--skeleton-only`)를 실행합니다. LLM은 호출하지 않습니다. CI의 Rust 버전은 녹화를 만든 버전(1.100.0)에 고정합니다(이유와 다시 녹화하는 절차는 [docs/convert.md](docs/convert.md)).
 - 실제 Claude 호출 확인: `cargo run --example claude_smoke -- haiku`. 봇들이 같은 구독 한도를 쓰므로 백엔드를 바꿨을 때만 손으로 한 번 실행합니다.
 
 ## v1 목표

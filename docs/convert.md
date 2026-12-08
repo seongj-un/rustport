@@ -13,7 +13,7 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
 
 ## 옵션
 
-- `--lang ts`: 생략하면 `sample.toml`의 `lang`, 그다음 파일 확장자로 정합니다. TypeScript와 Python(`python`)을 변환합니다. Python은 지금 `--skeleton-only`만 됩니다([convert-python.md](convert-python.md)).
+- `--lang ts`: 생략하면 `sample.toml`의 `lang`, 그다음 파일 확장자로 정합니다. TypeScript와 Python(`python`)을 변환합니다. Python에서 다른 점은 [convert-python.md](convert-python.md)에 있습니다.
 - `--model <이름>`: 함수를 채울 모델. 기본 `sonnet`.
 - `--record-llm <폴더>`: 모델에 보낸 요청과 응답을 요청마다 파일 하나로 남깁니다(`src/llm.rs`의 `ReplayBackend` 형식). 새 폴더나 빈 폴더만 받습니다. 한 실행에서 같은 요청이 다시 나오면(검사가 거절한 수정은 크레이트를 그대로 두므로 다음 프롬프트도 같습니다) 두 번째부터는 `<키>-2.json`, `<키>-3.json`으로 남기고, 재생은 같은 순서로 답합니다. 첫 번째는 번호 없는 `<키>.json`이라 이전 녹화도 그대로 맞습니다. 파일마다 몇 번째 응답인지 `"seq": n`으로 적습니다. 재생에서 녹화된 횟수보다 더 물으면 재생이 녹화 때와 다른 길로 간 것이므로, 대신 답하지 않고 "녹화된 응답이 없습니다"(몇 번 녹화됐고 몇 번째로 물었는지)로 멈춥니다. `seq`가 없는 파일은 순번 녹화 이전 형식이라(그때는 같은 요청을 한 번만 남겼습니다) 몇 번을 물어도 마지막 파일로 답합니다. 파일의 `seq`와 파일 이름의 순번이 다르면 쓸 수 없는 녹화로 봅니다.
 - `--replay <폴더>`: 모델 대신 녹화로 답합니다. 녹화에 없는 요청이 나오면 거기서 멈춥니다. 시험과 CI는 이 방식만 씁니다.
@@ -110,18 +110,18 @@ JavaScript와 같은 결과를 내야 하는 동작을 모은 고정 모듈입�
 
 ## 채우기와 응답 검사
 
-- 요청은 모듈마다 하나입니다. 프롬프트에는 뼈대 전체(타입과 시그니처, 본문 생략), 런타임 개요, 그 모듈의 TypeScript 원문, 채울 함수 목록이 들어갑니다. 원문과 프롬프트는 `claude`의 stdin으로 가고, 시스템 프롬프트에는 고정 규칙만 들어갑니다(인자는 같은 계정의 다른 프로세스가 볼 수 있음).
+- 요청은 모듈마다 하나입니다. 프롬프트에는 뼈대 전체(타입과 시그니처, 본문 생략), 런타임 개요, 그 모듈의 원문(TypeScript나 Python), 채울 함수 목록이 들어갑니다. 시스템 프롬프트와 런타임은 언어마다 다릅니다(Python은 [convert-python.md](convert-python.md)의 "채우기"). 원문과 프롬프트는 `claude`의 stdin으로 가고, 시스템 프롬프트에는 고정 규칙만 들어갑니다(인자는 같은 계정의 다른 프로세스가 볼 수 있음).
 - 프롬프트에는 환경 변수, 홈 경로, 자격 정보를 넣지 않습니다. 컴파일 오류는 `src/` 안 위치만 남기고 표준 라이브러리 경로는 뺍니다. 케이스 차이에서는 홈 폴더 경로를 `~`로 바꿉니다.
 - 응답의 Rust 코드 블록을 `syn`으로 읽고, 함수마다 다음을 검사합니다. 걸리면 그 함수만 받지 않고 이유와 함께 다시 묻습니다.
   - 규칙이 정한 시그니처와 토큰 단위로 같아야 합니다(받는 값, 매개변수 이름과 타입, 반환 타입). 경로는 마지막 이름만 비교합니다(`crate::cli::SortKey`와 들여온 `SortKey`, `regex::Regex`와 `Regex`는 같은 타입). 비교 전에 매개변수 바인딩과 값으로 받는 `self`의 `mut`, 마지막 매개변수 뒤 쉼표를 지우고, `impl` 안에서는 `Self`를 그 타입 이름으로 바꿉니다. 거절할 때는 뼈대의 시그니처와 응답의 시그니처를 함께 보여 줍니다. `pub`이 빠졌으면 붙입니다.
   - `use` 줄은 이름 하나씩으로 나누고, 모듈에 이미 있는 이름(뼈대의 import, 모듈의 타입과 함수)을 들여오는 줄은 뺍니다.
   - `unsafe`, `extern`을 쓰지 않습니다.
   - 경로의 첫 이름이 `std`, `core`, `alloc`, 허용 크레이트(`indexmap`, `regex`, `serde`, `serde_json`, `clap`), 이 크레이트의 모듈, `use`로 들여온 이름, 기본 타입이 아니면 거절합니다.
-  - `std::process`는 종료(`exit`, `abort`, `ExitCode`)만 됩니다. `process` 뒤의 경로 이름으로 판단하므로, 모듈을 다른 이름으로 들여오는 것(`use std::process as p;`, `use std::process::{self as P};`)도 거절합니다. `use` 규칙은 파일 맨 위의 `use` 줄뿐 아니라 함수 본문과 `impl` 안의 `use`에도 똑같이 적용합니다(대문자 별칭은 모르는 모듈 검사에 걸리지 않기 때문입니다). `r#process`도 `process`로 읽습니다. `std::net`과 소켓 타입은 안 됩니다.
+  - `std::process`는 종료(`exit`, `abort`, `ExitCode`)만 됩니다(Python은 종료도 런타임으로만 하므로 `std::process`를 쓸 수 없습니다). `process` 뒤의 경로 이름으로 판단하므로, 모듈을 다른 이름으로 들여오는 것(`use std::process as p;`, `use std::process::{self as P};`)도 거절합니다. `use` 규칙은 파일 맨 위의 `use` 줄뿐 아니라 함수 본문과 `impl` 안의 `use`에도 똑같이 적용합니다(대문자 별칭은 모르는 모듈 검사에 걸리지 않기 때문입니다). `r#process`도 `process`로 읽습니다. `std::net`과 소켓 타입은 안 됩니다.
   - 매크로 정의(`macro_rules!`, `macro`)는 어디에 있든 거절합니다. 매크로는 인자로 경로를 조립할 수 있어서(`std::$m::$c`와 `start!(process, Command)`) 위 경로 검사를 피할 수 있기 때문입니다. 빌드 전 크레이트 검사도 `std::`, `core::`, `alloc::` 뒤에 매크로 변수가 오는 경로와, 매크로 인자로 넘긴 `process`를 거절합니다.
   - 매크로 호출 인자에 `::`나 `as` 없이 쓴 `process`(`println!("{}", process(x))` 포함)는 응답 검사가 그 함수만 거절하고 다시 묻습니다. 크레이트 검사도 같은 규칙(`crate_check::opens_macro`, `bare_process`를 함께 씀)으로 거절하는데, 거기서 걸리면 변환 전체가 멈추기 때문입니다. 모델에는 값을 먼저 변수에 담거나 이름을 바꾸라고 알립니다.
   - 본문에 `todo!`나 `unimplemented!`가 있으면 받지 않습니다. 옮기지 않은 함수가 LLM이 쓴 함수로 세어지지 않게 하기 위해서입니다.
-  - 원본 TypeScript 함수가 파일을 쓰지 않으면(`writeFileSync` 등이 없으면) 파일을 쓰거나 지우는 호출(`fs::write`, `File::create`, `OpenOptions`, `remove_file`, `js::write_file` 등)을 거절합니다.
+  - 원본 TypeScript 함수가 파일을 쓰지 않으면(`writeFileSync` 등이 없으면) 파일을 쓰거나 지우는 호출(`fs::write`, `File::create`, `OpenOptions`, `remove_file`, `js::write_file` 등)을 거절합니다. Python 원본도 같고, 런타임의 `write_text`와 쓰기 모드 `open`도 거절합니다.
   - 규칙이 쓴 함수, 이번에 묻지 않은 함수, `mod`, `extern crate`, `static mut`, 뼈대 타입의 트레이트 구현은 받지 않습니다. 보조 함수, 보조 타입, 상수, 뼈대 타입에 더하는 메서드, `use`는 같은 검사를 거쳐 받습니다. 다만 모듈에 이미 있는 이름(뼈대의 리터럴 상수 `pub const LIMIT: f64`, 타입 별칭 `pub type Pair = (...)`, 타입, 함수, import)으로 쓴 보조 항목은 다시 묻지 않고 빼고 `notes`에 남깁니다. 두 번째 정의는 이름 충돌(E0428)이 되는데, 모델은 뼈대를 고칠 수 없어서 같은 컴파일 수정 요청만 되풀이되기 때문입니다.
 - 빌드 전에는 크레이트 전체를 `docs/sandbox.md`의 신뢰하지 않는 크레이트 검사(허용 목록 밖 의존성, `build.rs`, `std::process` 등)로 한 번 더 검사합니다.
 
@@ -193,7 +193,7 @@ ledger 실제 변환(녹화한 회차)의 보고서에서 목록 일부를 줄�
   - 케이스 수정 라운드 상한(호출 상한보다 먼저 닿게)과 호출 상한 정지
   - 이 시험들의 모든 프롬프트(채우기, 컴파일 수정, 케이스 수정)에 `reference-rust` 표식이 없는 것
 - 정답 유출: `reference-rust`에 표식 문자열을 넣은 사본으로 변환 입력(`src/`의 파일 4개뿐)과 프롬프트 어디에도 표식이 없는지 확인합니다. 녹화 파일에도 표식, `reference-rust`, 홈 경로가 없어야 합니다. 끝에서 끝 시험도 이 사본으로 돌려서, 표식이 프롬프트에 들어갔다면 녹화 키가 달라져 실패합니다(`tests/convert.rs`).
-- 끝에서 끝: `tests/replay/ts-ledger/`의 녹화로 `convert --replay`를 돌린 뒤 `compare`가 19/19인지 확인합니다. 녹화는 실제 변환 한 번을 `--record-llm`으로 남긴 것이고, CI도 이 녹화로 같은 변환을 재현합니다.
+- 끝에서 끝: `tests/replay/ts-ledger/`의 녹화로 `convert --replay`를 돌린 뒤 `compare`가 19/19인지 확인합니다. Python은 `tests/replay/py-csvsum/`으로 csvsum 17/17을 같은 방식(표식 사본 포함)으로 확인합니다. 녹화는 실제 변환 한 번을 `--record-llm`으로 남긴 것이고, CI도 이 녹화로 같은 변환을 재현합니다.
 - CI의 rustc는 녹화를 만든 버전(1.100.0)에 고정합니다. 녹화된 코드는 그 컴파일러에서 빌드되고 케이스를 통과한 것이라, 다른 rustc가 그 코드를 거절하면 녹화에 없는 컴파일 수정 요청이 생겨 재생이 멈춥니다. 녹화에 컴파일 수정 요청이 들어 있으면 그 프롬프트(곧 키)에 rustc 오류 문구가 들어가므로 고정이 더 필요합니다. 생성 크레이트의 의존성(`indexmap = "2"` 등)은 빌드할 때 `Cargo.lock`을 새로 만들어 버전을 고정하지 않습니다. 그래서 의존성의 새 버전이 진단을 바꾸면 녹화가 맞지 않을 수 있고, 그때는 다시 녹화합니다.
 
 ### 다시 녹화하기

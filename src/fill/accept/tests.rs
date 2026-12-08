@@ -593,3 +593,40 @@ fn typescript_problems_still_name_typescript() {
     );
     assert!(answer.problems.is_empty(), "{}", messages(&answer));
 }
+
+#[test]
+fn python_answers_keep_the_signature_and_leave_no_todo() {
+    let s = python_skeleton();
+    let slot = s
+        .slots
+        .iter()
+        .find(|slot| slot.id == "util::total")
+        .unwrap();
+    let signature = slot.signature.as_deref().unwrap();
+    // The same function with a parameter type of its own.
+    let changed = signature.replacen("(xs: &[i64])", "(xs: Vec<i64>)", 1);
+    assert_ne!(changed, signature, "{signature}");
+    let wanted: BTreeSet<String> = ["util::total".to_string()].into();
+    let answer = read(
+        &Ask {
+            skeleton: &s,
+            default_module: Some("util"),
+            wanted: &wanted,
+            require_all: true,
+        },
+        &format!("```rust\n{changed} {{\n    0\n}}\n```\n"),
+    );
+    assert!(answer.functions.is_empty());
+    assert!(
+        messages(&answer).contains("util::total: 시그니처가 뼈대와 다릅니다"),
+        "{}",
+        messages(&answer)
+    );
+    let answer = python_answer(&s, "util::total", "todo!()");
+    assert!(answer.functions.is_empty());
+    assert!(
+        messages(&answer).contains("todo!로 남긴 본문은 받지 않습니다"),
+        "{}",
+        messages(&answer)
+    );
+}

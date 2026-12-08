@@ -1,4 +1,5 @@
-//! `rustport convert`: TypeScript project to Rust crate (`docs/convert.md`).
+//! `rustport convert`: TypeScript or Python project to Rust crate
+//! (`docs/convert.md`, `docs/convert-python.md`).
 //!
 //! 1. The frontend reads `<project>/src` into the intermediate
 //!    representation (decision 8: the language from `sample.toml` and the
@@ -29,7 +30,7 @@ use crate::text::show_path;
 /// The report file in the output crate. Its presence also marks a folder
 /// rustport may overwrite.
 pub const REPORT_FILE: &str = "rustport-report.json";
-/// Largest TypeScript source file read for prompts.
+/// Largest source file read for prompts.
 const MAX_SOURCE_BYTES: u64 = 1024 * 1024;
 
 /// Model used when `--model` is not given (decision 5).
