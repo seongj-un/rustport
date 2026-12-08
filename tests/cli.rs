@@ -139,6 +139,11 @@ fn record_writes_expected_results_of_the_original() {
         "{text}"
     );
     assert!(text.contains("결과: 1/2 케이스를 기록했습니다"), "{text}");
+    assert!(
+        !stderr_text(&out).contains("권한 거절"),
+        "{}",
+        stderr_text(&out)
+    );
 
     let expected = sample.join("cases/main/expected");
     let read = |name: &str| fs::read_to_string(expected.join(name)).unwrap();
@@ -179,6 +184,55 @@ fn record_writes_expected_results_of_the_original() {
     let text = stdout_text(&stale);
     assert!(text.contains("다름  main"), "{text}");
     assert!(text.contains("stdout: 2번째 줄부터 다릅니다"), "{text}");
+}
+
+#[test]
+fn record_warns_when_the_sandbox_may_have_shaped_the_original() {
+    let tmp = tempfile::tempdir().unwrap();
+    let outside = tmp.path().join("outside.txt");
+    fs::write(&outside, "outside\n").unwrap();
+    let sample = tmp.path().join("shell");
+    write(
+        &sample.join("sample.toml"),
+        "name = \"shell\"\nlang = \"c\"\ndescription = \"test sample\"\n\n[original]\nrun = [\"sh\", \"{src}/main.sh\"]\n\n[rust]\nbin = \"shell\"\n",
+    );
+    write(&sample.join("src/main.sh"), "cat \"$@\"\n");
+    // Reads a file outside the run: refused inside the sandbox.
+    write(
+        &sample.join("cases/reads-outside/case.toml"),
+        &format!("args = [{:?}]\n", outside.display().to_string()),
+    );
+    // Reads its stdin file through /dev/stdin: fine since stdin is copied.
+    write(
+        &sample.join("cases/dev-stdin/case.toml"),
+        "args = [\"/dev/stdin\"]\nstdin = \"in.txt\"\n",
+    );
+    write(&sample.join("cases/dev-stdin/in.txt"), "via path\n");
+
+    let out = rustport().arg("record").arg(&sample).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stdout_text(&out));
+    let warning = stderr_text(&out);
+    assert!(
+        warning.contains("격리나 자원 상한 때문일 수 있으니"),
+        "{warning}"
+    );
+    assert!(warning.contains("reads-outside"), "{warning}");
+    assert!(!warning.contains("dev-stdin"), "{warning}");
+    let read = |case: &str, name: &str| {
+        fs::read_to_string(sample.join("cases").join(case).join("expected").join(name)).unwrap()
+    };
+    assert_eq!(read("dev-stdin", "stdout"), "via path\n");
+    assert!(read("reads-outside", "stderr").contains("Permission denied"));
+
+    // --check warns the same way.
+    let check = rustport()
+        .arg("record")
+        .arg(&sample)
+        .arg("--check")
+        .output()
+        .unwrap();
+    assert_eq!(check.status.code(), Some(0), "{}", stdout_text(&check));
+    assert!(stderr_text(&check).contains("reads-outside"));
 }
 
 #[test]

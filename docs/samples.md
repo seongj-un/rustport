@@ -66,7 +66,8 @@ timeout_secs = 10                         # 1~600, 기본 10
   - `PATH`: rustport를 실행한 환경의 값
   - `HOME`, `TMPDIR`: 작업 폴더와 다른, 비어 있는 임시 폴더(각각 따로)
   - `LC_ALL=C.UTF-8`, `TZ=UTC`, `PYTHONHASHSEED=0`, `NO_COLOR=1`
-- stdin은 `stdin` 파일 내용이고, 없으면 바로 끝(EOF)입니다.
+- stdin은 `stdin` 파일 내용이고, 없으면 바로 끝(EOF)입니다. 실행 전에 그 파일을 실행의 임시 폴더로 복사해서 넘기므로, 프로그램이 `/dev/stdin`을 경로로 다시 열어도(`readFileSync("/dev/stdin")`, `fopen("/dev/stdin")`) 격리 안에서 읽힙니다. 케이스 폴더 자체(`expected/`가 있는 곳)는 격리 안에서 읽을 수 없습니다.
+- `record`는 원본 출력에 `Permission denied`나 `Operation not permitted`가 있거나 원본이 `SIGXFSZ`로 끝나면, 격리나 자원 상한 때문일 수 있다는 경고와 해당 케이스 이름을 stderr에 한 줄 냅니다(`--check`도 같음). 기록은 그대로 합니다. 원본이 원래 그렇게 동작하는지 확인하세요.
 - 실행은 격리 안에서 합니다([docs/sandbox.md](sandbox.md)). 원본은 샘플 `src/`를, Rust는 빌드한 실행 파일만 읽을 수 있고, 둘 다 자기 임시 폴더에만 쓸 수 있습니다. 소켓은 만들 수 없습니다. 파일 하나 64MiB, 프로세스 하나의 데이터 메모리 2GiB 같은 자원 상한이 걸립니다.
 - 프로그램은 자기 프로세스 그룹에서 실행합니다. 프로그램이 끝나거나 시간 제한을 넘기거나 출력 상한을 넘기면 그룹 전체를 종료합니다. `setsid`로 그룹을 벗어난 프로세스도 프로그램이 끝날 때 rustport가 찾아서 끝냅니다(rustport가 자식 회수자입니다). 그래서 프로그램이 남긴 프로세스는 다음 케이스 전에 모두 끝납니다.
 - 시간 제한을 넘기면 그 케이스는 `error`이고 문구에 "시간 초과"가 들어갑니다.

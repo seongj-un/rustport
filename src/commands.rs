@@ -619,11 +619,12 @@ pub fn record(sample_dir: &Path, check: bool, no_sandbox: bool) -> Result<bool, 
     );
     say!("격리: {isolation}");
     let mut good = 0;
+    let mut suspects = Vec::new();
     for case in &sample.cases {
         let ok = if check {
-            check_case(case, &original)
+            check_case(case, &original, &mut suspects)
         } else {
-            record_case(case, &original)?
+            record_case(case, &original, &mut suspects)?
         };
         if ok {
             good += 1;
@@ -635,10 +636,28 @@ pub fn record(sample_dir: &Path, check: bool, no_sandbox: bool) -> Result<bool, 
     } else {
         say!("결과: {good}/{total} 케이스를 기록했습니다");
     }
+    if !suspects.is_empty() {
+        note!(
+            "rustport: 경고: 원본 출력에 권한 거절(Permission denied, Operation not permitted)이나 SIGXFSZ 종료가 있습니다. 격리나 자원 상한 때문일 수 있으니 기대 결과를 확인하세요: {}",
+            suspects.join(", ")
+        );
+    }
     Ok(good == total)
 }
 
-fn check_case(case: &Case, original: &Original) -> bool {
+/// Whether a run's result looks like the sandbox or a resource limit got in
+/// its way rather than the program's own behavior: a refusal message on
+/// either stream, or an end by `SIGXFSZ`. Such a result would become the
+/// expected one without anyone noticing.
+fn looks_confined(observed: &outcome::Observed) -> bool {
+    let has = |hay: &[u8], needle: &[u8]| hay.windows(needle.len()).any(|w| w == needle);
+    let refused = [&observed.stdout, &observed.stderr]
+        .iter()
+        .any(|stream| has(stream, b"Permission denied") || has(stream, b"Operation not permitted"));
+    refused || observed.exit == format!("signal {}", libc::SIGXFSZ)
+}
+
+fn check_case(case: &Case, original: &Original, suspects: &mut Vec<String>) -> bool {
     let expected = match outcome::read_expected(case) {
         Ok(expected) => expected,
         Err(e) => {
@@ -648,6 +667,9 @@ fn check_case(case: &Case, original: &Original) -> bool {
     };
     match exec::run_case(&original.argv, case, &original.jail) {
         Ok((observed, time)) => {
+            if looks_confined(&observed) {
+                suspects.push(case.name.clone());
+            }
             let mismatches = outcome::compare(&expected, &observed, case.stderr);
             if mismatches.is_empty() {
                 say!("일치  {:<24} 원본 {}", case.name, format_millis(time));
@@ -665,7 +687,11 @@ fn check_case(case: &Case, original: &Original) -> bool {
     }
 }
 
-fn record_case(case: &Case, original: &Original) -> Result<bool, Error> {
+fn record_case(
+    case: &Case,
+    original: &Original,
+    suspects: &mut Vec<String>,
+) -> Result<bool, Error> {
     let run = || exec::run_case(&original.argv, case, &original.jail);
     let runs = run().and_then(|first| Ok((first, run()?)));
     let ((first, time), (second, _)) = match runs {
@@ -675,6 +701,9 @@ fn record_case(case: &Case, original: &Original) -> Result<bool, Error> {
             return Ok(false);
         }
     };
+    if looks_confined(&first) {
+        suspects.push(case.name.clone());
+    }
     let mismatches = outcome::compare(&first, &second, case.stderr);
     if !mismatches.is_empty() {
         say!(

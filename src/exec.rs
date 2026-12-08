@@ -645,16 +645,27 @@ fn run_case_in(
         BTreeMap::new()
     };
 
+    // The stdin file is copied next to the work folder: a program that
+    // opens `/dev/stdin` by path opens the file itself again, and Landlock
+    // allows that only inside the run's folder (the case folder, with
+    // `expected/`, stays out of reach).
+    let stdin = match &case.stdin {
+        Some(path) => {
+            let copy = root.join("stdin");
+            fs::copy(path, &copy)
+                .map_err(|e| CaseError::Setup(format!("stdin 파일을 복사하지 못했습니다: {e}")))?;
+            Stdin::File(copy)
+        }
+        None => Stdin::Null,
+    };
+
     let mut full_argv = argv.to_vec();
     full_argv.extend(case.args.iter().map(OsString::from));
     let spec = Spec {
         argv: full_argv,
         cwd: work.clone(),
         env: Env::Clean(case_env(&home, &tmp, &case.env)),
-        stdin: match &case.stdin {
-            Some(path) => Stdin::File(path.clone()),
-            None => Stdin::Null,
-        },
+        stdin,
         timeout: case.timeout,
         output_cap: MAX_OUTPUT_BYTES,
         limits: Some(Limits::CASE),
@@ -931,6 +942,26 @@ mod tests {
         let (open, _) = run_case(&argv, &case(dir.path(), &[]), &Jail::open()).unwrap();
         assert!(String::from_utf8_lossy(&open.stdout).contains("sk-fake"));
         assert!(outside.exists());
+    }
+
+    #[test]
+    fn a_confined_case_may_open_dev_stdin_by_path() {
+        let dir = tempfile::tempdir().unwrap();
+        // The case folder is not in the jail, as for a real sample.
+        let case_dir = dir.path().join("cases/one");
+        fs::create_dir_all(&case_dir).unwrap();
+        fs::write(case_dir.join("in.txt"), "from stdin\n").unwrap();
+        let mut c = case(&case_dir, &[]);
+        c.stdin = Some(case_dir.join("in.txt"));
+        let argv: Vec<OsString> = vec!["/bin/sh".into(), "-c".into(), "cat /dev/stdin".into()];
+        let (observed, _) = run_case(&argv, &c, &confined_jail()).unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&observed.stdout),
+            "from stdin\n",
+            "{}",
+            String::from_utf8_lossy(&observed.stderr)
+        );
+        assert_eq!(observed.exit, "0");
     }
 
     #[test]
