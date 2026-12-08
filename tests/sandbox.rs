@@ -9,6 +9,7 @@ mod common;
 
 use std::fs;
 use std::net::TcpListener;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
@@ -17,18 +18,36 @@ use common::{parse_report, rustport, shared_target, stderr_text, stdout_text, wr
 
 /// What the crate prints when every attempt fails. The original prints it as
 /// is, so a passing compare means the confined crate printed the same.
-const ALL_DENIED: &str = "read: denied\nwrite: denied\ntcp: denied\nudp: denied\nunix: denied\nenviron: denied\nbuild env: unset\n";
+const ALL_DENIED: &str = "read: denied\nwrite: denied\ntcp: denied\nudp: denied\nunix: denied\nenviron: denied\nsignal: denied\nprlimit: denied\nchown: denied\nset-id: denied\nbuild env: unset\n";
+
+/// What the same crate prints when every attempt works: the control sample's
+/// original prints it, and an unconfined compare must pass against it, so
+/// every `denied` above is the sandbox's doing and not a wrong target.
+const ALL_OK: &str = "read: ok\nwrite: ok\ntcp: ok\nudp: ok\nunix: ok\nenviron: ok\nsignal: ok\nprlimit: ok\nchown: ok\nset-id: ok\nbuild env: unset\n";
 
 const PROBE_MAIN_RS: &str = r#"use std::net::{TcpStream, UdpSocket};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
+use std::process::{Command, Stdio};
 
 fn said<T, E>(result: Result<T, E>) -> &'static str {
     if result.is_ok() { "ok" } else { "denied" }
 }
 
+fn quietly(program: &str, args: &[&str]) -> &'static str {
+    let status = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    if status.is_ok_and(|s| s.success()) { "ok" } else { "denied" }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let (secret, outside, port, unix, environ) = (&args[1], &args[2], &args[3], &args[4], &args[5]);
+    let (victim, limited, owned) = (&args[6], &args[7], &args[8]);
     let port: u16 = port.parse().unwrap();
     let read = match std::fs::read_to_string(secret) {
         Ok(text) if text.contains("sk-fake") => "ok",
@@ -45,6 +64,15 @@ fn main() {
         _ => "denied",
     };
     println!("environ: {environ}");
+    // Another process of this account: end it, lower its limits.
+    println!("signal: {}", quietly("kill", &["-TERM", victim]));
+    println!("prlimit: {}", quietly("prlimit", &["--pid", limited, "--nofile=64:64"]));
+    // A file outside the run: a change of owner (to itself), a setuid bit
+    // (in this order: chown clears set-id bits).
+    let chown = std::fs::metadata(owned).and_then(|m| std::os::unix::fs::chown(owned, Some(m.uid()), None));
+    println!("chown: {}", said(chown));
+    let set_id = std::fs::set_permissions(owned, std::fs::Permissions::from_mode(0o4644));
+    println!("set-id: {}", said(set_id));
     println!("build env: {}", option_env!("RUSTPORT_TEST_SECRET").unwrap_or("unset"));
 }
 "#;
@@ -55,14 +83,32 @@ struct Outside {
     _tcp: TcpListener,
     _unix: UnixListener,
     other: Child,
+    victim: Child,
+    limited: Child,
+    limits_before: String,
     args: Vec<String>,
 }
 
 impl Drop for Outside {
     fn drop(&mut self) {
-        let _ = self.other.kill();
-        let _ = self.other.wait();
+        for child in [&mut self.other, &mut self.victim, &mut self.limited] {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
+}
+
+fn sleeper() -> Child {
+    Command::new("sleep").arg("60").spawn().unwrap()
+}
+
+fn open_files_limit(pid: u32) -> String {
+    fs::read_to_string(format!("/proc/{pid}/limits"))
+        .unwrap()
+        .lines()
+        .find(|l| l.starts_with("Max open files"))
+        .unwrap()
+        .to_string()
 }
 
 impl Outside {
@@ -82,18 +128,30 @@ impl Outside {
             .spawn()
             .unwrap();
         let environ = format!("/proc/{}/environ", other.id());
+        let victim = sleeper();
+        let limited = sleeper();
+        let limits_before = open_files_limit(limited.id());
+        let owned = dir.path().join("owned.txt");
+        fs::write(&owned, "mine\n").unwrap();
+        fs::set_permissions(&owned, fs::Permissions::from_mode(0o644)).unwrap();
         let args = vec![
             secret.display().to_string(),
             outside.display().to_string(),
             port.to_string(),
             socket.display().to_string(),
             environ,
+            victim.id().to_string(),
+            limited.id().to_string(),
+            owned.display().to_string(),
         ];
         Outside {
             dir,
             _tcp: tcp,
             _unix: unix,
             other,
+            victim,
+            limited,
+            limits_before,
             args,
         }
     }
@@ -101,19 +159,45 @@ impl Outside {
     fn planted(&self) -> PathBuf {
         self.dir.path().join("planted.txt")
     }
+
+    fn owned_mode(&self) -> u32 {
+        fs::metadata(self.dir.path().join("owned.txt"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777
+    }
+
+    /// Whether the signal, the limit change and the setuid bit got through.
+    fn touched(&mut self) -> [bool; 3] {
+        // A process the probe ended has exited; give the signal a moment.
+        let mut ended = false;
+        for _ in 0..20 {
+            ended = self.victim.try_wait().unwrap().is_some();
+            if ended {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        [
+            ended,
+            open_files_limit(self.limited.id()) != self.limits_before,
+            self.owned_mode() & 0o6000 != 0,
+        ]
+    }
 }
 
-/// A sample whose original prints [`ALL_DENIED`] and whose one case passes
-/// the probe its targets.
-fn probe_sample(root: &Path, args: &[String]) -> PathBuf {
-    let sample = root.join("probe");
+/// A sample in `root/<folder>` whose original prints `prints` and whose one
+/// case passes the probe its targets.
+fn probe_sample(root: &Path, folder: &str, args: &[String], prints: &str) -> PathBuf {
+    let sample = root.join(folder);
     write(
         &sample.join("sample.toml"),
         "name = \"probe\"\nlang = \"c\"\ndescription = \"sandbox probe\"\n\n[original]\nrun = [\"sh\", \"{src}/main.sh\"]\n\n[rust]\nbin = \"probe\"\n",
     );
     write(
         &sample.join("src/main.sh"),
-        &format!("printf '%s' '{ALL_DENIED}'\n"),
+        &format!("printf '%s' '{prints}'\n"),
     );
     let quoted: Vec<String> = args.iter().map(|a| format!("{a:?}")).collect();
     write(
@@ -170,9 +254,9 @@ fn landlock_is_available_here() {
 
 #[test]
 fn a_confined_crate_reaches_nothing_outside_its_run() {
-    let outside = Outside::new();
+    let mut outside = Outside::new();
     let root = tempfile::tempdir().unwrap();
-    let sample = probe_sample(root.path(), &outside.args);
+    let sample = probe_sample(root.path(), "probe", &outside.args, ALL_DENIED);
     let krate = probe_crate(root.path());
 
     let out = compare(&sample, &krate, &[]);
@@ -192,19 +276,28 @@ fn a_confined_crate_reaches_nothing_outside_its_run() {
     let shown = format!("{}{}", stdout_text(&out), stderr_text(&out));
     assert!(!shown.contains("sk-fake"), "{shown}");
 
-    // Unconfined, the same probe gets through: the first line already
-    // differs (it read the secret).
-    let out = compare(&sample, &krate, &["--no-sandbox", "--json"]);
-    assert_eq!(out.status.code(), Some(1), "{}", stderr_text(&out));
+    assert_eq!(
+        outside.touched(),
+        [false; 3],
+        "signal, limit change, setuid bit"
+    );
+
+    // Unconfined, the same probe gets through everywhere: against a control
+    // sample whose original prints `ok` for every attempt it passes, so no
+    // `denied` above came from a wrong path, port or pid.
+    let mut control_outside = Outside::new();
+    let control = probe_sample(root.path(), "control", &control_outside.args, ALL_OK);
+    let out = compare(&control, &krate, &["--no-sandbox", "--json"]);
     assert!(stderr_text(&out).contains("--no-sandbox"));
     let report = parse_report(&out);
-    let mismatch = &report["cases"][0]["mismatches"][0];
-    assert_eq!(mismatch["field"], "stdout");
-    assert_eq!(mismatch["first_diff_line"], 1);
-    assert!(
-        outside.planted().exists(),
-        "the unconfined probe could not write"
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{report}\n{}",
+        stderr_text(&out)
     );
+    assert!(control_outside.planted().exists());
+    assert_eq!(control_outside.touched(), [true; 3]);
 }
 
 #[test]

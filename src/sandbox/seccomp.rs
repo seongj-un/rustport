@@ -1,13 +1,39 @@
-//! A seccomp filter that refuses new sockets other than netlink, and
-//! io_uring (whose socket operation would bypass the filter).
+//! A seccomp filter for what Landlock on older kernels leaves open (6.8 has
+//! ABI 4; `docs/sandbox.md`):
 //!
-//! Landlock on older kernels (6.8 has ABI 4) leaves UDP and unix sockets
-//! open. A unix socket reaches the user's systemd and D-Bus session, an SSH
-//! or GPG agent or a browser control socket, any of which can run commands
-//! outside the sandbox; UDP can carry data out. Programs under conversion are
-//! command-line programs that need no sockets, so `socket(2)` is refused for
-//! every family but `AF_NETLINK`. `socketpair(2)` stays allowed: it cannot
-//! reach anything outside.
+//! - New sockets. A unix socket reaches the user's systemd and D-Bus
+//!   session, an SSH or GPG agent or a browser control socket, any of which
+//!   can run commands outside the sandbox; UDP can carry data out. Programs
+//!   under conversion are command-line programs that need no sockets, so
+//!   `socket(2)` is refused for every family, netlink included (it only
+//!   shows host network and socket tables, which no such program needs).
+//!   `socketpair(2)` stays allowed: it cannot reach anything outside.
+//!   `io_uring_setup` is refused too: io_uring's socket operation does not
+//!   pass through this filter.
+//! - Signals to other processes, on Landlock ABI 5 and lower (ABI 6 scopes
+//!   signals to the sandbox itself, and then these rules are left out).
+//!   Otherwise every process of the account is a valid target, the Hermes
+//!   gateway included (`kill(-1, SIGKILL)`). `kill` may name the run's own
+//!   process (the one rustport started) or its process group (`0` or minus
+//!   its pid); `tkill`, `tgkill`, `rt_sigqueueinfo` and `rt_tgsigqueueinfo`
+//!   only that process; `pidfd_send_signal` nothing. The pid is filled in by
+//!   the child right before it installs the filter. A program can therefore
+//!   not signal its own children by pid (only through its group), and a
+//!   descendant cannot signal its own threads with `tgkill` (its pid
+//!   differs): rustc signals its jobserver helper thread 100 times, 10 ms
+//!   apart, before it gives up, twice per run, so each rustc of a build takes
+//!   about 2 seconds longer (`docs/sandbox.md`).
+//! - Other processes' resource limits and priorities: `prlimit64` only for
+//!   pid 0 (the caller, what `setrlimit` uses), `setpriority` only for one
+//!   process, itself or the run's process.
+//! - Ownership and set-id bits: `chown`, `fchown`, `lchown`, `fchownat` are
+//!   refused; `chmod`, `fchmod`, `fchmodat`, `fchmodat2` are refused when the
+//!   mode has a setuid or setgid bit. Plain mode changes stay allowed: the
+//!   system linker makes its output executable with a path `chmod`, and the
+//!   filter cannot see paths. File modes are not compared, so this never
+//!   changes a verdict.
+//!
+//! Calls of another ABI (32-bit calls and x32 on x86_64) are refused.
 
 use std::io;
 
@@ -16,8 +42,9 @@ const BPF_LD_W_ABS: u16 = 0x20;
 /// `BPF_JMP | BPF_JEQ | BPF_K`
 const BPF_JMP_JEQ_K: u16 = 0x15;
 /// `BPF_JMP | BPF_JGE | BPF_K`
-#[cfg(target_arch = "x86_64")]
 const BPF_JMP_JGE_K: u16 = 0x35;
+/// `BPF_JMP | BPF_JSET | BPF_K`
+const BPF_JMP_JSET_K: u16 = 0x45;
 /// `BPF_RET | BPF_K`
 const BPF_RET_K: u16 = 0x06;
 
@@ -27,86 +54,285 @@ const RET_ERRNO: u32 = 0x0005_0000;
 /// Offsets in `struct seccomp_data`.
 const OFFSET_NR: u32 = 0;
 const OFFSET_ARCH: u32 = 4;
-/// The low 32 bits of the first argument (little endian).
-const OFFSET_ARG0_LOW: u32 = 16;
+
+/// The low 32 bits of argument `i` (little endian). Pids, modes and
+/// `which`/`who` are 32-bit values, so the high half is never looked at.
+const fn arg(i: u32) -> u32 {
+    16 + 8 * i
+}
+
+/// The longest program [`install`] accepts: it copies the program to the
+/// stack to fill in the pid, without allocating after the fork.
+pub const MAX_LEN: usize = 128;
+
+/// Mode bits a confined program may not set.
+const SET_ID_BITS: u32 = 0o6000;
+const PRIO_PROCESS: u32 = 0;
 
 #[cfg(target_arch = "x86_64")]
 mod arch {
     pub const AUDIT_ARCH: u32 = 0xc000_003e;
-    pub const NR_SOCKET: u32 = 41;
-    pub const NR_IO_URING_SETUP: u32 = 425;
     /// System calls of the x32 ABI carry this bit.
     pub const X32_BIT: u32 = 0x4000_0000;
+    /// Path calls only x86_64 has; aarch64 has the `*at` forms only.
+    pub const CHMOD: &[(u32, u32)] = &[(libc::SYS_chmod as u32, 1)];
+    pub const CHOWN: &[u32] = &[libc::SYS_chown as u32, libc::SYS_lchown as u32];
 }
 
 #[cfg(target_arch = "aarch64")]
 mod arch {
     pub const AUDIT_ARCH: u32 = 0xc000_00b7;
-    pub const NR_SOCKET: u32 = 198;
-    pub const NR_IO_URING_SETUP: u32 = 425;
+    pub const CHMOD: &[(u32, u32)] = &[];
+    pub const CHOWN: &[u32] = &[];
 }
 
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 compile_error!("rustport's seccomp filter supports x86_64 and aarch64 only");
 
-fn stmt(code: u16, k: u32) -> libc::sock_filter {
-    libc::sock_filter {
-        code,
-        jt: 0,
-        jf: 0,
-        k,
+const SYS_FCHMODAT2: u32 = 452;
+
+/// Where a jump goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum To {
+    Next,
+    Allow,
+    Eperm,
+    Eacces,
+    /// The first instruction of handler block `n`.
+    Block(usize),
+}
+
+/// What the child writes into an instruction's `k` before installing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fill {
+    None,
+    Pid,
+    MinusPid,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Ins {
+    code: u16,
+    k: u32,
+    jt: To,
+    jf: To,
+    fill: Fill,
+}
+
+fn load(offset: u32) -> Ins {
+    Ins {
+        code: BPF_LD_W_ABS,
+        k: offset,
+        jt: To::Next,
+        jf: To::Next,
+        fill: Fill::None,
     }
 }
 
-fn jump(code: u16, k: u32, jt: u8, jf: u8) -> libc::sock_filter {
-    libc::sock_filter { code, jt, jf, k }
+fn jeq(k: u32, jt: To, jf: To) -> Ins {
+    Ins {
+        code: BPF_JMP_JEQ_K,
+        k,
+        jt,
+        jf,
+        fill: Fill::None,
+    }
 }
 
-/// The filter program. Jumps count instructions to skip.
-pub fn program() -> Vec<libc::sock_filter> {
-    let eacces = RET_ERRNO | libc::EACCES as u32;
-    let eperm = RET_ERRNO | libc::EPERM as u32;
-    let mut p = vec![
-        stmt(BPF_LD_W_ABS, OFFSET_ARCH),
-        // Another ABI (32-bit calls on x86_64) goes to the last instruction.
-        jump(BPF_JMP_JEQ_K, arch::AUDIT_ARCH, 0, 0),
-        stmt(BPF_LD_W_ABS, OFFSET_NR),
+fn jeq_pid(fill: Fill, jt: To, jf: To) -> Ins {
+    Ins {
+        fill,
+        ..jeq(0, jt, jf)
+    }
+}
+
+/// A finished filter: the instructions and where the pid goes.
+#[derive(Debug, Clone)]
+pub struct Program {
+    filter: Vec<libc::sock_filter>,
+    pid_slots: Vec<usize>,
+    minus_pid_slots: Vec<usize>,
+}
+
+/// The filter program (pid slots still 0). `limit_signals` adds the signal
+/// rules; Landlock ABI 6 and later scope signals themselves, without the
+/// cost of refusing a descendant's signals to its own threads.
+pub fn program(limit_signals: bool) -> Program {
+    let mut head: Vec<Ins> = vec![
+        load(OFFSET_ARCH),
+        jeq(arch::AUDIT_ARCH, To::Next, To::Eperm),
+        load(OFFSET_NR),
     ];
     #[cfg(target_arch = "x86_64")]
-    p.push(jump(BPF_JMP_JGE_K, arch::X32_BIT, 0, 0));
-    let socket_at = p.len();
-    p.push(jump(BPF_JMP_JEQ_K, arch::NR_SOCKET, 0, 0));
-    let uring_at = p.len();
-    p.push(jump(BPF_JMP_JEQ_K, arch::NR_IO_URING_SETUP, 0, 0));
-    p.push(stmt(BPF_RET_K, RET_ALLOW));
-    let check_family = p.len();
-    p.push(stmt(BPF_LD_W_ABS, OFFSET_ARG0_LOW));
-    p.push(jump(BPF_JMP_JEQ_K, libc::AF_NETLINK as u32, 0, 1));
-    p.push(stmt(BPF_RET_K, RET_ALLOW));
-    p.push(stmt(BPF_RET_K, eacces));
-    let deny = p.len();
-    p.push(stmt(BPF_RET_K, eperm));
+    head.push(Ins {
+        code: BPF_JMP_JGE_K,
+        k: arch::X32_BIT,
+        jt: To::Eperm,
+        jf: To::Next,
+        fill: Fill::None,
+    });
+    let mut blocks: Vec<Vec<Ins>> = Vec::new();
+    let mut dispatch = |nr: u32, to: To| head.push(jeq(nr, to, To::Next));
+    let mut block = |ins: Vec<Ins>| {
+        blocks.push(ins);
+        To::Block(blocks.len() - 1)
+    };
 
-    let skip = |from: usize, to: usize| u8::try_from(to - from - 1).expect("short filter");
-    p[1].jf = skip(1, deny);
-    #[cfg(target_arch = "x86_64")]
-    {
-        p[3].jt = skip(3, deny);
+    // Sockets and io_uring.
+    let no_socket = To::Eacces;
+    let only_caller = block(vec![load(arg(0)), jeq(0, To::Allow, To::Eperm)]);
+    let only_one_process = block(vec![
+        load(arg(0)),
+        jeq(PRIO_PROCESS, To::Next, To::Eperm),
+        load(arg(1)),
+        jeq(0, To::Allow, To::Next),
+        jeq_pid(Fill::Pid, To::Allow, To::Eperm),
+    ]);
+    let mode_at = |i: u32| {
+        vec![
+            load(arg(i)),
+            Ins {
+                code: BPF_JMP_JSET_K,
+                k: SET_ID_BITS,
+                jt: To::Eperm,
+                jf: To::Allow,
+                fill: Fill::None,
+            },
+        ]
+    };
+    let mode_arg1 = block(mode_at(1));
+    let mode_arg2 = block(mode_at(2));
+
+    dispatch(libc::SYS_socket as u32, no_socket);
+    dispatch(libc::SYS_io_uring_setup as u32, To::Eperm);
+    if limit_signals {
+        let only_self_or_group = block(vec![
+            load(arg(0)),
+            jeq(0, To::Allow, To::Next),
+            jeq_pid(Fill::Pid, To::Allow, To::Next),
+            jeq_pid(Fill::MinusPid, To::Allow, To::Eperm),
+        ]);
+        let only_self = block(vec![load(arg(0)), jeq_pid(Fill::Pid, To::Allow, To::Eperm)]);
+        dispatch(libc::SYS_kill as u32, only_self_or_group);
+        for nr in [
+            libc::SYS_tkill,
+            libc::SYS_tgkill,
+            libc::SYS_rt_sigqueueinfo,
+            libc::SYS_rt_tgsigqueueinfo,
+        ] {
+            dispatch(nr as u32, only_self);
+        }
+        dispatch(libc::SYS_pidfd_send_signal as u32, To::Eperm);
     }
-    p[socket_at].jt = skip(socket_at, check_family);
-    p[uring_at].jt = skip(uring_at, deny);
-    p
+    dispatch(libc::SYS_prlimit64 as u32, only_caller);
+    dispatch(libc::SYS_setpriority as u32, only_one_process);
+    for &(nr, mode) in arch::CHMOD {
+        dispatch(nr, if mode == 1 { mode_arg1 } else { mode_arg2 });
+    }
+    dispatch(libc::SYS_fchmod as u32, mode_arg1);
+    dispatch(libc::SYS_fchmodat as u32, mode_arg2);
+    dispatch(SYS_FCHMODAT2, mode_arg2);
+    for &nr in arch::CHOWN {
+        dispatch(nr, To::Eperm);
+    }
+    dispatch(libc::SYS_fchown as u32, To::Eperm);
+    dispatch(libc::SYS_fchownat as u32, To::Eperm);
+
+    // Layout: head, `allow`, blocks, then the three returns.
+    let mut all = head;
+    all.push(Ins {
+        code: BPF_RET_K,
+        k: RET_ALLOW,
+        jt: To::Next,
+        jf: To::Next,
+        fill: Fill::None,
+    });
+    let mut block_at = Vec::new();
+    for b in &blocks {
+        block_at.push(all.len());
+        all.extend(b.iter().copied());
+    }
+    let allow_at = all.len();
+    let eperm_at = allow_at + 1;
+    let eacces_at = allow_at + 2;
+    let ret = |k| Ins {
+        code: BPF_RET_K,
+        k,
+        jt: To::Next,
+        jf: To::Next,
+        fill: Fill::None,
+    };
+    all.push(ret(RET_ALLOW));
+    all.push(ret(RET_ERRNO | libc::EPERM as u32));
+    all.push(ret(RET_ERRNO | libc::EACCES as u32));
+    assert!(all.len() <= MAX_LEN, "seccomp program too long");
+
+    let resolve = |from: usize, to: To| -> u8 {
+        let target = match to {
+            To::Next => from + 1,
+            To::Allow => allow_at,
+            To::Eperm => eperm_at,
+            To::Eacces => eacces_at,
+            To::Block(n) => block_at[n],
+        };
+        u8::try_from(target - from - 1).expect("forward jump within 255")
+    };
+    let mut program = Program {
+        filter: Vec::with_capacity(all.len()),
+        pid_slots: Vec::new(),
+        minus_pid_slots: Vec::new(),
+    };
+    for (i, ins) in all.iter().enumerate() {
+        let jumps = ins.code != BPF_LD_W_ABS && ins.code != BPF_RET_K;
+        program.filter.push(libc::sock_filter {
+            code: ins.code,
+            jt: if jumps { resolve(i, ins.jt) } else { 0 },
+            jf: if jumps { resolve(i, ins.jf) } else { 0 },
+            k: ins.k,
+        });
+        match ins.fill {
+            Fill::None => {}
+            Fill::Pid => program.pid_slots.push(i),
+            Fill::MinusPid => program.minus_pid_slots.push(i),
+        }
+    }
+    program
 }
 
-/// Installs `filter` on the calling process. Runs in the child between fork
-/// and exec, after `PR_SET_NO_NEW_PRIVS`, so it only makes system calls.
-pub fn install(filter: &[libc::sock_filter]) -> io::Result<()> {
-    let prog = libc::sock_fprog {
-        len: filter.len() as u16,
-        filter: filter.as_ptr() as *mut libc::sock_filter,
+impl Program {
+    /// The program with `pid` filled in.
+    fn filled(&self, pid: i32, out: &mut [libc::sock_filter; MAX_LEN]) -> usize {
+        let len = self.filter.len();
+        out[..len].copy_from_slice(&self.filter);
+        for &i in &self.pid_slots {
+            out[i].k = pid as u32;
+        }
+        for &i in &self.minus_pid_slots {
+            out[i].k = pid.wrapping_neg() as u32;
+        }
+        len
+    }
+}
+
+/// Installs `program` on the calling process with the caller's pid filled
+/// in. Runs in the child between fork and exec, after `PR_SET_NO_NEW_PRIVS`,
+/// so it only copies to the stack and makes system calls.
+pub fn install(program: &Program) -> io::Result<()> {
+    let empty = libc::sock_filter {
+        code: 0,
+        jt: 0,
+        jf: 0,
+        k: 0,
     };
-    // SAFETY: `prog` points to a valid program that outlives the call; the
-    // kernel copies it.
+    let mut filter = [empty; MAX_LEN];
+    let pid = rustix::process::getpid().as_raw_nonzero().get();
+    let len = program.filled(pid, &mut filter);
+    let prog = libc::sock_fprog {
+        len: len as u16,
+        filter: filter.as_mut_ptr(),
+    };
+    // SAFETY: `prog` points to a valid program on this stack frame that
+    // outlives the call; the kernel copies it.
     let ret = unsafe {
         libc::prctl(
             libc::PR_SET_SECCOMP,
@@ -124,9 +350,24 @@ pub fn install(filter: &[libc::sock_filter]) -> io::Result<()> {
 mod tests {
     use super::*;
 
-    /// Follows the program for one system call, as the kernel would.
-    fn verdict(nr: u32, arch_value: u32, arg0: u32) -> u32 {
-        let p = program();
+    const PID: i32 = 4242;
+    const EPERM: u32 = RET_ERRNO | libc::EPERM as u32;
+    const EACCES: u32 = RET_ERRNO | libc::EACCES as u32;
+
+    /// Follows the program (with signal rules) for one system call, as the
+    /// kernel would.
+    fn verdict(nr: i64, arch_value: u32, args: [u32; 6]) -> u32 {
+        verdict_of(&program(true), nr, arch_value, args)
+    }
+
+    fn verdict_of(program: &Program, nr: i64, arch_value: u32, args: [u32; 6]) -> u32 {
+        let mut p = [libc::sock_filter {
+            code: 0,
+            jt: 0,
+            jf: 0,
+            k: 0,
+        }; MAX_LEN];
+        program.filled(PID, &mut p);
         let mut acc = 0u32;
         let mut pc = 0usize;
         loop {
@@ -134,19 +375,22 @@ mod tests {
             match ins.code {
                 BPF_LD_W_ABS => {
                     acc = match ins.k {
-                        OFFSET_NR => nr,
+                        OFFSET_NR => nr as u32,
                         OFFSET_ARCH => arch_value,
-                        OFFSET_ARG0_LOW => arg0,
+                        k if (16..64).contains(&k) && (k - 16) % 8 == 0 => {
+                            args[((k - 16) / 8) as usize]
+                        }
                         other => panic!("load from {other}"),
                     };
                     pc += 1;
                 }
                 BPF_RET_K => return ins.k,
                 code => {
-                    let taken = if code == BPF_JMP_JEQ_K {
-                        acc == ins.k
-                    } else {
-                        acc >= ins.k
+                    let taken = match code {
+                        BPF_JMP_JEQ_K => acc == ins.k,
+                        BPF_JMP_JGE_K => acc >= ins.k,
+                        BPF_JMP_JSET_K => acc & ins.k != 0,
+                        other => panic!("code {other:#x}"),
                     };
                     pc += 1 + usize::from(if taken { ins.jt } else { ins.jf });
                 }
@@ -154,47 +398,107 @@ mod tests {
         }
     }
 
+    fn call(nr: i64, args: &[u32]) -> u32 {
+        let mut all = [0u32; 6];
+        all[..args.len()].copy_from_slice(args);
+        verdict(nr, arch::AUDIT_ARCH, all)
+    }
+
     #[test]
-    fn sockets_other_than_netlink_are_refused() {
-        let a = arch::AUDIT_ARCH;
-        let eacces = RET_ERRNO | libc::EACCES as u32;
+    fn every_socket_family_is_refused() {
         for family in [
             libc::AF_UNIX,
             libc::AF_INET,
             libc::AF_INET6,
             libc::AF_PACKET,
+            libc::AF_NETLINK,
         ] {
-            assert_eq!(
-                verdict(arch::NR_SOCKET, a, family as u32),
-                eacces,
-                "{family}"
-            );
+            assert_eq!(call(libc::SYS_socket, &[family as u32]), EACCES, "{family}");
         }
+        assert_eq!(call(libc::SYS_io_uring_setup, &[0]), EPERM);
+        // read, write, socketpair: allowed
+        for nr in [libc::SYS_read, libc::SYS_write, libc::SYS_socketpair] {
+            assert_eq!(call(nr, &[libc::AF_INET as u32]), RET_ALLOW, "{nr}");
+        }
+        assert_eq!(verdict(0, 0x4000_0003, [0; 6]), EPERM);
+    }
+
+    #[test]
+    fn signals_reach_only_the_run_and_its_group() {
+        let other = 1u32;
+        let minus = |p: i32| p.wrapping_neg() as u32;
+        assert_eq!(call(libc::SYS_kill, &[0, 15]), RET_ALLOW, "own group");
+        assert_eq!(call(libc::SYS_kill, &[PID as u32, 9]), RET_ALLOW, "itself");
         assert_eq!(
-            verdict(arch::NR_SOCKET, a, libc::AF_NETLINK as u32),
+            call(libc::SYS_kill, &[minus(PID), 9]),
+            RET_ALLOW,
+            "its group"
+        );
+        assert_eq!(call(libc::SYS_kill, &[minus(1), 9]), EPERM, "kill(-1)");
+        assert_eq!(call(libc::SYS_kill, &[other, 9]), EPERM);
+        assert_eq!(call(libc::SYS_kill, &[minus(7), 9]), EPERM, "another group");
+        for nr in [
+            libc::SYS_tkill,
+            libc::SYS_tgkill,
+            libc::SYS_rt_sigqueueinfo,
+            libc::SYS_rt_tgsigqueueinfo,
+        ] {
+            assert_eq!(call(nr, &[PID as u32, 99, 10]), RET_ALLOW, "{nr}");
+            assert_eq!(call(nr, &[other, PID as u32, 10]), EPERM, "{nr}");
+            assert_eq!(call(nr, &[0, 0, 10]), EPERM, "{nr}");
+        }
+        assert_eq!(call(libc::SYS_pidfd_send_signal, &[3, 9]), EPERM);
+    }
+
+    #[test]
+    fn limits_priorities_owners_and_set_id_bits_stay_with_the_run() {
+        assert_eq!(call(libc::SYS_prlimit64, &[0, 7]), RET_ALLOW);
+        assert_eq!(call(libc::SYS_prlimit64, &[PID as u32 + 1, 7]), EPERM);
+        assert_eq!(
+            call(libc::SYS_setpriority, &[PRIO_PROCESS, 0, 5]),
             RET_ALLOW
         );
-        assert_eq!(
-            verdict(arch::NR_IO_URING_SETUP, a, 0),
-            RET_ERRNO | libc::EPERM as u32
-        );
-        // read, write, socketpair: allowed
-        for nr in [0, 1, 53, 63, 64, 199] {
-            assert_eq!(verdict(nr, a, libc::AF_INET as u32), RET_ALLOW, "{nr}");
+        assert_eq!(call(libc::SYS_setpriority, &[PRIO_PROCESS, 77, 5]), EPERM);
+        // PRIO_USER with who 0 means every process of the account.
+        assert_eq!(call(libc::SYS_setpriority, &[2, 0, 5]), EPERM);
+        assert_eq!(call(libc::SYS_fchmod, &[3, 0o755]), RET_ALLOW);
+        assert_eq!(call(libc::SYS_fchmod, &[3, 0o4755]), EPERM);
+        assert_eq!(call(libc::SYS_fchmodat, &[3, 0, 0o2755]), EPERM);
+        assert_eq!(call(libc::SYS_fchmodat, &[3, 0, 0o644]), RET_ALLOW);
+        assert_eq!(call(SYS_FCHMODAT2 as i64, &[3, 0, 0o6000, 0]), EPERM);
+        assert_eq!(call(libc::SYS_fchown, &[3, 1000, 1000]), EPERM);
+        assert_eq!(call(libc::SYS_fchownat, &[3, 0, 1000, 1000]), EPERM);
+        #[cfg(target_arch = "x86_64")]
+        {
+            assert_eq!(call(libc::SYS_chmod, &[0, 0o775]), RET_ALLOW);
+            assert_eq!(call(libc::SYS_chmod, &[0, 0o4775]), EPERM);
+            assert_eq!(call(libc::SYS_chown, &[0, 0, 0]), EPERM);
+            assert_eq!(call(libc::SYS_lchown, &[0, 0, 0]), EPERM);
         }
-        assert_eq!(verdict(0, 0x4000_0003, 0), RET_ERRNO | libc::EPERM as u32);
+    }
+
+    #[test]
+    fn without_signal_rules_only_signals_are_left_to_landlock() {
+        let p = program(false);
+        let on = |nr: i64, args: &[u32]| {
+            let mut all = [0u32; 6];
+            all[..args.len()].copy_from_slice(args);
+            verdict_of(&p, nr, arch::AUDIT_ARCH, all)
+        };
+        assert_eq!(on(libc::SYS_kill, &[1, 9]), RET_ALLOW);
+        assert_eq!(on(libc::SYS_tgkill, &[1, 1, 9]), RET_ALLOW);
+        assert_eq!(on(libc::SYS_prlimit64, &[1, 7]), EPERM);
+        assert_eq!(on(libc::SYS_fchown, &[3, 0, 0]), EPERM);
+        assert_eq!(on(libc::SYS_fchmod, &[3, 0o4755]), EPERM);
+        assert_eq!(on(libc::SYS_socket, &[libc::AF_UNIX as u32]), EACCES);
     }
 
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn x32_calls_are_refused() {
         assert_eq!(
-            verdict(
-                arch::X32_BIT | 41,
-                arch::AUDIT_ARCH,
-                libc::AF_NETLINK as u32
-            ),
-            RET_ERRNO | libc::EPERM as u32
+            verdict(arch::X32_BIT as i64 | 62, arch::AUDIT_ARCH, [0; 6]),
+            EPERM
         );
     }
 }

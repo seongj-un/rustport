@@ -1,7 +1,8 @@
 //! Confinement of the programs rustport builds and runs (`docs/sandbox.md`):
-//! Landlock rules on files and TCP, a seccomp filter against new sockets, and
-//! resource limits. The parent builds everything; the child only makes system
-//! calls between fork and exec.
+//! Landlock rules on files and TCP, a seccomp filter against new sockets,
+//! signals and resource-limit changes aimed at other processes, ownership
+//! changes and set-id bits, and resource limits. The parent builds
+//! everything; the child only makes system calls between fork and exec.
 
 mod landlock;
 mod limits;
@@ -60,11 +61,18 @@ impl fmt::Display for Isolation {
         match self {
             Isolation::Confined { abi } => write!(
                 f,
-                "Landlock ABI {abi}{}, seccomp 소켓 차단, 자원 상한",
-                if *abi >= 4 {
+                "Landlock ABI {abi}{}, seccomp({}prlimit, set-id), 자원 상한",
+                if *abi >= SIGNAL_SCOPE_ABI {
+                    "(파일, TCP, 신호)"
+                } else if *abi >= 4 {
                     "(파일, TCP)"
                 } else {
                     "(파일)"
+                },
+                if *abi >= SIGNAL_SCOPE_ABI {
+                    "소켓, "
+                } else {
+                    "소켓, 밖으로 보내는 신호, "
                 }
             ),
             Isolation::Off => f.write_str("없음(자원 상한만)"),
@@ -211,7 +219,7 @@ impl Policy {
         }
         Ok(Confinement {
             ruleset,
-            filter: seccomp_program().to_vec(),
+            seccomp: seccomp_program(abi < SIGNAL_SCOPE_ABI),
         })
     }
 
@@ -221,34 +229,43 @@ impl Policy {
     }
 }
 
-fn seccomp_program() -> &'static [libc::sock_filter] {
-    static PROGRAM: OnceLock<Vec<libc::sock_filter>> = OnceLock::new();
-    PROGRAM.get_or_init(seccomp::program)
+/// From this Landlock ABI on, Landlock keeps signals inside the sandbox and
+/// the seccomp filter leaves signals alone.
+pub const SIGNAL_SCOPE_ABI: u32 = 6;
+
+fn seccomp_program(limit_signals: bool) -> &'static seccomp::Program {
+    static WITH_SIGNALS: OnceLock<seccomp::Program> = OnceLock::new();
+    static WITHOUT_SIGNALS: OnceLock<seccomp::Program> = OnceLock::new();
+    if limit_signals {
+        WITH_SIGNALS.get_or_init(|| seccomp::program(true))
+    } else {
+        WITHOUT_SIGNALS.get_or_init(|| seccomp::program(false))
+    }
 }
 
 /// A ready Landlock ruleset and seccomp filter for one child.
 pub struct Confinement {
     ruleset: landlock::Ruleset,
-    filter: Vec<libc::sock_filter>,
+    seccomp: &'static seccomp::Program,
 }
 
 impl fmt::Debug for Confinement {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Confinement")
             .field("ruleset", &self.ruleset)
-            .field("filter_len", &self.filter.len())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
 impl Confinement {
     /// Restricts the calling process: no new privileges, the Landlock
-    /// ruleset, then the seccomp filter. Runs in the child between fork and
-    /// exec, so it only makes system calls.
+    /// ruleset, then the seccomp filter with the process's own pid filled
+    /// in. Runs in the child between fork and exec, so it only copies to the
+    /// stack and makes system calls.
     pub fn enter(&self) -> io::Result<()> {
         let fd: RawFd = self.ruleset.raw_fd();
         landlock::restrict_self(fd)?;
-        seccomp::install(&self.filter)
+        seccomp::install(self.seccomp)
     }
 }
 
@@ -328,6 +345,19 @@ pub fn host_path() -> OsString {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_report_names_who_scopes_signals() {
+        let line = |abi| Isolation::Confined { abi }.to_string();
+        assert_eq!(
+            line(4),
+            "Landlock ABI 4(파일, TCP), seccomp(소켓, 밖으로 보내는 신호, prlimit, set-id), 자원 상한"
+        );
+        assert_eq!(
+            line(8),
+            "Landlock ABI 8(파일, TCP, 신호), seccomp(소켓, prlimit, set-id), 자원 상한"
+        );
+    }
 
     #[test]
     fn program_grants_the_installation_but_not_the_home_folder() {
