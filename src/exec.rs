@@ -1,5 +1,13 @@
 //! Running a program with a chosen environment, a time limit and capped
 //! output, and running one case of a sample in a fresh work folder.
+//!
+//! Every child process of rustport is started through [`run`] (directly or
+//! through [`run_case`]); nothing else may spawn one. rustport is a child
+//! subreaper, and after each run it kills and reaps every child that no
+//! running [`run`] is waiting for, as an orphan the program left behind. A
+//! child started with `std::process::Command` elsewhere is such a child and
+//! may be killed at any moment. To run something without confinement, leave
+//! [`Spec::confine`] `None` (`docs/sandbox.md`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
