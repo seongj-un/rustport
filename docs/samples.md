@@ -212,6 +212,7 @@ stdout에 JSON 객체 하나와 줄바꿈 하나만 씁니다. 다른 안내와 
 - Python 샘플은 3.12와 3.14에서 결과가 같아야 합니다. CI는 러너 기본 `python3`(지금 3.14)으로 모든 샘플을 확인하고, `actions/setup-python`으로 설치한 3.12로 `record samples/python/csvsum --check`를 한 번 더 돌립니다. 이 서버에서는 `PATH=/usr/bin:$PATH rustport record <샘플> --check`로 3.12를 확인할 수 있습니다(`/usr/bin/python3`이 3.12). argparse의 `choices` 오류 문구와 `--help` 형식은 버전마다 달라서 케이스로 쓰지 않습니다.
 - TypeScript 샘플은 타입 제거로 실행되지 않는 문법(enum, namespace, 생성자 매개변수 프로퍼티, 데코레이터)을 쓰지 않고, `localeCompare`와 `Intl`처럼 ICU 버전에 따라 결과가 달라지는 API를 쓰지 않습니다.
 - C 샘플은 `-Werror`로 경고 없이 빌드합니다.
+- 파일 권한 변경(`chmod`, `fs.chmodSync`, `os.chmod`)의 결과나 오류에 기대는 케이스는 만들지 않습니다. 케이스 실행에서는 권한 변경이 아무것도 바꾸지 않고 항상 성공하기 때문에(없는 파일도 성공), 그런 케이스는 실제 동작과 다른 기대 결과를 기록하고 틀린 변환도 통과시킵니다([docs/sandbox.md](sandbox.md)의 케이스 실행 권한 규칙).
 
 ## 새 샘플 추가 순서
 

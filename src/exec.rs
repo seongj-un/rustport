@@ -990,9 +990,13 @@ mod tests {
         }
     }
 
-    /// Sends SIGTERM to `$1` with `kill`, checks its own group with
-    /// `kill -0 0`, and makes `$2` the owner of a pipe with `O_ASYNC` set
-    /// before writing to it (the kernel then sends `$2` SIGIO).
+    /// Tries four ways to reach other processes: SIGTERM to `$1` with `kill`;
+    /// `$2` made the owner of a pipe by `fcntl(F_SETOWN)` and `$3` of a
+    /// socket pair by the `FIOSETOWN` ioctl (sockets only), with `O_ASYNC`
+    /// set before a write (the kernel then sends the owner SIGIO); and
+    /// `SCHED_IDLE` for `$4`. Each
+    /// line reports the exit code, 3 when the call was refused with EPERM.
+    /// `kill -0 0` checks the run's own group.
     const SIGNAL_PROBE: &str = r#"kill -TERM "$1" 2>/dev/null; echo "kill=$?"
 kill -0 0; echo "group=$?"
 python3 -c 'import fcntl, os, sys
@@ -1002,34 +1006,81 @@ try:
 except PermissionError:
     sys.exit(3)
 fcntl.fcntl(r, fcntl.F_SETFL, fcntl.fcntl(r, fcntl.F_GETFL) | os.O_ASYNC)
-os.write(w, b"x")' "$2" 2>/dev/null; echo "setown=$?""#;
+os.write(w, b"x")' "$2" 2>/dev/null; echo "setown=$?"
+python3 -c 'import fcntl, os, socket, struct, sys
+a, b = socket.socketpair()
+try:
+    fcntl.ioctl(a.fileno(), 0x8901, struct.pack("i", int(sys.argv[1])))
+except PermissionError:
+    sys.exit(3)
+fcntl.fcntl(a.fileno(), fcntl.F_SETFL, fcntl.fcntl(a.fileno(), fcntl.F_GETFL) | os.O_ASYNC)
+b.send(b"x")' "$3" 2>/dev/null; echo "fiosetown=$?"
+python3 -c 'import os, sys
+try:
+    os.sched_setscheduler(int(sys.argv[1]), os.SCHED_IDLE, os.sched_param(0))
+except PermissionError:
+    sys.exit(3)' "$4" 2>/dev/null; echo "sched=$?""#;
+
+    /// Whether `pid` is still running (not gone, not a zombie).
+    fn alive(pid: u32) -> bool {
+        fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+            // The state follows the command name in parentheses.
+            stat.rsplit_once(')')
+                .is_some_and(|(_, rest)| !rest.trim_start().starts_with(['Z', 'X']))
+        })
+    }
+
+    /// The scheduling policy of `pid` (`SCHED_OTHER` is 0, `SCHED_IDLE` 5).
+    fn policy(pid: u32) -> i32 {
+        // SAFETY: a plain system call on a pid; no memory is passed.
+        unsafe { libc::sched_getscheduler(pid as libc::pid_t) }
+    }
+
+    fn end(pid: u32) {
+        // SAFETY: a plain system call on a pid this test started.
+        unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+    }
 
     #[test]
     fn abi4_rules_keep_signals_inside_on_any_kernel() {
         let dir = tempfile::tempdir().unwrap();
-        let probe = |jail: &Jail, victims: [u32; 2]| {
-            let argv: Vec<OsString> = vec![
+        let probe = |jail: &Jail, victims: &[u32]| {
+            let mut argv: Vec<OsString> = vec![
                 "/bin/sh".into(),
                 "-c".into(),
                 SIGNAL_PROBE.into(),
                 "probe".into(),
-                victims[0].to_string().into(),
-                victims[1].to_string().into(),
             ];
+            argv.extend(victims.iter().map(|pid| pid.to_string().into()));
             let (observed, _) = run_case(&argv, &case(dir.path(), &[]), jail).unwrap();
             String::from_utf8_lossy(&observed.stdout).into_owned()
         };
+        // Outside processes that live far longer than the probe takes: on a
+        // slow runner a target that ended on its own could otherwise pass
+        // for one the rules protected. They are checked right after the
+        // probe and only then ended by the test.
+        let start = |prefix: &str| {
+            ["kill", "setown", "fiosetown", "sched"]
+                .map(|name| outside_process(dir.path(), &format!("{prefix}-{name}"), 120))
+        };
 
-        // Confined by the ABI 4 rules: both outside processes live on.
-        let (killed, killed_end) = outside_process(dir.path(), "a", 3);
-        let (owned, owned_end) = outside_process(dir.path(), "b", 3);
+        // Confined by the ABI 4 rules: every attempt is refused, and right
+        // after the probe every outside process still runs with its policy.
+        let victims = start("a");
+        let pids = victims.each_ref().map(|(pid, _)| *pid);
         assert_eq!(
-            probe(&abi4_jail(), [killed, owned]),
-            "kill=1\ngroup=0\nsetown=3\n",
-            "setown=3: F_SETOWN refused with EPERM"
+            probe(&abi4_jail(), &pids),
+            "kill=1\ngroup=0\nsetown=3\nfiosetown=3\nsched=3\n",
+            "3: refused with EPERM"
         );
-        assert_eq!(killed_end.join().unwrap(), "0", "kill reached it");
-        assert_eq!(owned_end.join().unwrap(), "0", "SIGIO reached it");
+        for pid in pids {
+            assert!(alive(pid), "{pid} was reached");
+        }
+        assert_eq!(policy(pids[3]), libc::SCHED_OTHER);
+        for (pid, ended) in victims {
+            end(pid);
+            assert_eq!(ended.join().unwrap(), "signal 9");
+        }
 
         // The run may still end itself.
         let argv: Vec<OsString> = vec![
@@ -1041,15 +1092,22 @@ os.write(w, b"x")' "$2" 2>/dev/null; echo "setown=$?""#;
         assert_eq!(observed.exit, "signal 15");
         assert!(observed.stdout.is_empty());
 
-        // Unconfined, the same probe reaches both, so the targets were right.
-        let (killed, killed_end) = outside_process(dir.path(), "c", 30);
-        let (owned, owned_end) = outside_process(dir.path(), "d", 30);
+        // Unconfined, the same probe reaches all four, so the targets were
+        // right.
+        let victims = start("b");
+        let pids = victims.each_ref().map(|(pid, _)| *pid);
         assert_eq!(
-            probe(&Jail::open(), [killed, owned]),
-            "kill=0\ngroup=0\nsetown=0\n"
+            probe(&Jail::open(), &pids),
+            "kill=0\ngroup=0\nsetown=0\nfiosetown=0\nsched=0\n"
         );
-        assert_eq!(killed_end.join().unwrap(), "signal 15");
-        assert_eq!(owned_end.join().unwrap(), format!("signal {}", libc::SIGIO));
+        assert_eq!(policy(pids[3]), libc::SCHED_IDLE);
+        end(pids[3]);
+        let ends = victims.map(|(_, ended)| ended.join().unwrap());
+        let sigio = format!("signal {}", libc::SIGIO);
+        assert_eq!(
+            ends,
+            ["signal 15", sigio.as_str(), sigio.as_str(), "signal 9"]
+        );
     }
 
     #[test]
