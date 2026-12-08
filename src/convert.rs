@@ -262,14 +262,23 @@ pub fn convert(options: &ConvertOptions) -> Result<bool, Error> {
             show_path(dir)
         )));
     }
-    let isolation = isolation()?;
-    let input = read_input(&options.project, options.lang)?;
-    // The model fills Python functions from stage 2B on.
-    if input.program.lang == "python" && !options.skeleton_only {
+    // The model fills Python functions from stage 2B on. Checked before
+    // the cases run for the type observer.
+    let lang = match options.lang {
+        Some(lang) => Some(lang),
+        None if options.project.join("sample.toml").is_file() => {
+            Some(sample::load(&options.project)?.lang)
+        }
+        None if options.project.is_dir() => lang::detect(&options.project).ok(),
+        None => None,
+    };
+    if lang == Some(Lang::Python) && !options.skeleton_only {
         return Err(Error::usage(
             "Python 프로젝트는 아직 --skeleton-only로만 변환합니다(모델이 함수를 채우는 단계는 아직 없습니다)",
         ));
     }
+    let isolation = isolation()?;
+    let input = read_input(&options.project, options.lang)?;
     prepare_out(&options.out)?;
     let skeleton = skeleton::generate(&input.program, &input.package);
     if options.skeleton_only {

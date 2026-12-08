@@ -736,7 +736,8 @@ fn bad_input_exits_with_code_2_and_one_korean_line() {
 #[test]
 fn convert_checks_its_input_before_converting() {
     let tmp = tempfile::tempdir().unwrap();
-    // A Python sample: not converted yet, and --out is not created.
+    // A Python sample: only its skeleton is converted yet, and --out is not
+    // created.
     let sample = mini_sample(tmp.path(), "args = []\n");
     let out = rustport()
         .arg("convert")
@@ -748,9 +749,11 @@ fn convert_checks_its_input_before_converting() {
     assert_eq!(out.status.code(), Some(2));
     let err = stderr_text(&out);
     assert!(
-        err.contains("아직 TypeScript만 변환할 수 있습니다(언어: python)"),
+        err.contains("Python 프로젝트는 아직 --skeleton-only로만 변환합니다"),
         "{err}"
     );
+    // Refused before the type observer runs the cases.
+    assert!(!err.contains("타입 관찰"), "{err}");
     assert!(
         !tmp.path().join("out").exists(),
         "convert must not create --out"

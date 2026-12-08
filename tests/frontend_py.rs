@@ -338,3 +338,32 @@ fn a_hint_the_run_contradicts_is_kept_and_reported() {
         program.notes
     );
 }
+
+#[test]
+fn observations_that_fit_the_hint_are_not_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir(&src).unwrap();
+    fs::write(
+        src.join("main.py"),
+        "import argparse\n\n\nclass Parser(argparse.ArgumentParser):\n    pass\n\n\ndef build() -> argparse.ArgumentParser:\n    return Parser()\n\n\ndef pick(x: str | None) -> str | None:\n    return x\n",
+    )
+    .unwrap();
+    // `None` and `str` both fit `str | None`; the subclass fits the class
+    // it extends.
+    let observed = frontend::Observations {
+        json: serde_json::json!({
+            "functions": {
+                "main.py:build": {"params": {}, "returns": ["main.Parser"]},
+                "main.py:pick": {"params": {"x": ["None", "str"]}, "returns": ["None", "str"]}
+            },
+            "classes": {}
+        }),
+        python: None,
+        python_path: None,
+        cases: 1,
+        missing: vec![],
+    };
+    let program = extract_py(&src, Some(&observed)).unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(program.notes.is_empty(), "{:?}", program.notes);
+}
