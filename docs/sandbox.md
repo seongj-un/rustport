@@ -92,6 +92,7 @@ Landlock ABI 4가 막지 못하는 것을 seccomp 필터로 막습니다. 구현
 - `--no-sandbox`는 격리만 끕니다. 자원 상한, 자손 프로세스 정리, 깨끗한 cargo 환경, 빌드 전 검사는 그대로입니다.
 - 격리를 걸지 못하면(규칙을 만들 수 없음 등) 그 실행은 시작하지 않고 오류로 끝납니다. 격리 없이 대신 실행하는 일은 없습니다.
 - 텍스트 보고서의 머리에 `격리: Landlock ABI 4(파일, TCP), seccomp(소켓, 밖으로 보내는 신호, prlimit, set-id), 자원 상한`처럼 실제로 건 격리를 적습니다.
+- `record`는 원본 출력에 권한 거절(`Permission denied`, `Operation not permitted`를 대소문자 구분 없이, 또는 Node가 쓰는 `EACCES`, `EPERM`)이 있거나 원본이 `SIGXFSZ`로 끝나면, 격리나 자원 상한 때문일 수 있다고 케이스 이름과 함께 경고합니다. 그 출력이 그대로 기대 출력이 되기 때문입니다.
 
 ## cargo 빌드
 

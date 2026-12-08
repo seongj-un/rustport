@@ -650,11 +650,26 @@ pub fn record(sample_dir: &Path, check: bool, no_sandbox: bool) -> Result<bool, 
 /// either stream, or an end by `SIGXFSZ`. Such a result would become the
 /// expected one without anyone noticing.
 fn looks_confined(observed: &outcome::Observed) -> bool {
-    let has = |hay: &[u8], needle: &[u8]| hay.windows(needle.len()).any(|w| w == needle);
-    let refused = [&observed.stdout, &observed.stderr]
+    [&observed.stdout, &observed.stderr]
         .iter()
-        .any(|stream| has(stream, b"Permission denied") || has(stream, b"Operation not permitted"));
-    refused || observed.exit == format!("signal {}", libc::SIGXFSZ)
+        .any(|stream| mentions_refusal(stream))
+        || observed.exit == format!("signal {}", libc::SIGXFSZ)
+}
+
+/// A refusal in any wording: C, Python and Rust write `Permission denied`
+/// and `Operation not permitted`, Node (libuv) writes them in lower case
+/// after the error code (`EACCES: permission denied, open ...`, `kill
+/// EPERM`).
+fn mentions_refusal(text: &[u8]) -> bool {
+    let has = |needle: &[u8]| text.windows(needle.len()).any(|w| w == needle);
+    let has_folded = |needle: &[u8]| {
+        text.windows(needle.len())
+            .any(|w| w.eq_ignore_ascii_case(needle))
+    };
+    has_folded(b"permission denied")
+        || has_folded(b"operation not permitted")
+        || has(b"EACCES")
+        || has(b"EPERM")
 }
 
 fn check_case(case: &Case, original: &Original, suspects: &mut Vec<String>) -> bool {
@@ -1002,6 +1017,23 @@ pub fn convert(project: &Path, out: &Path, lang: Option<Lang>) -> Result<(), Err
 mod tests {
     use super::*;
     use crate::error::ErrorKind;
+
+    #[test]
+    fn refusals_are_found_in_every_runtime_wording() {
+        for text in [
+            "cat: /x: Permission denied\n",
+            "PermissionError: [Errno 13] Permission denied: '/x'\n",
+            "Error: EACCES: permission denied, open '/x'\n",
+            "EPERM: operation not permitted, chmod '/x'\n",
+            "Error: kill EPERM\n",
+            "kill: Operation not permitted\n",
+        ] {
+            assert!(mentions_refusal(text.as_bytes()), "{text}");
+        }
+        for text in ["no such file\n", "permitted\n", "denied\n", "eperm\n"] {
+            assert!(!mentions_refusal(text.as_bytes()), "{text}");
+        }
+    }
 
     #[test]
     fn isolation_follows_support_trust_and_the_flag() {

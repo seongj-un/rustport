@@ -236,6 +236,44 @@ fn record_warns_when_the_sandbox_may_have_shaped_the_original() {
 }
 
 #[test]
+fn record_warns_on_node_refusals_too() {
+    // Node (libuv) words refusals in lower case after the error code:
+    // `EACCES: permission denied, open '...'`.
+    let tmp = tempfile::tempdir().unwrap();
+    let outside = tmp.path().join("outside.txt");
+    fs::write(&outside, "outside\n").unwrap();
+    let sample = tmp.path().join("node-reader");
+    write(
+        &sample.join("sample.toml"),
+        "name = \"node-reader\"\nlang = \"ts\"\ndescription = \"test sample\"\n\n[original]\nrun = [\"node\", \"{src}/main.mjs\"]\n\n[rust]\nbin = \"node-reader\"\n",
+    );
+    write(
+        &sample.join("src/main.mjs"),
+        "import { readFileSync } from \"node:fs\";\ntry {\n  process.stdout.write(readFileSync(process.argv[2], \"utf8\"));\n} catch (err) {\n  process.stderr.write(`${err.message}\\n`);\n  process.exitCode = 1;\n}\n",
+    );
+    write(
+        &sample.join("cases/reads-outside/case.toml"),
+        &format!("args = [{:?}]\n", outside.display().to_string()),
+    );
+    let out = rustport().arg("record").arg(&sample).output().unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}{}",
+        stdout_text(&out),
+        stderr_text(&out)
+    );
+    let stored = fs::read_to_string(sample.join("cases/reads-outside/expected/stderr")).unwrap();
+    assert!(stored.starts_with("EACCES: permission denied"), "{stored}");
+    let warning = stderr_text(&out);
+    assert!(
+        warning.contains("격리나 자원 상한 때문일 수 있으니"),
+        "{warning}"
+    );
+    assert!(warning.contains("reads-outside"), "{warning}");
+}
+
+#[test]
 fn compare_flags_each_wrong_field() {
     let tmp = tempfile::tempdir().unwrap();
     let sample = mini_sample(tmp.path(), "args = []\n");
