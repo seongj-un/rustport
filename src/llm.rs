@@ -7,13 +7,14 @@
 //!   server's Claude subscription. It never reads Claude Code's credentials;
 //!   it only starts the binary.
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fmt;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -144,9 +145,18 @@ const REPLAY_KEY_DOMAIN: &[u8] = b"rustport-replay-v1\n";
 /// of the request. A file holds `{"text": ..., "usage": {...} | null}` and may
 /// carry the request (`"request": {model, system, prompt}`) for people reading
 /// it; when present it must match.
-#[derive(Debug, Clone)]
+///
+/// The same request can come again in one run (a fix the checks refused
+/// leaves the crate, and so the next prompt, as it was) and get another
+/// answer. The n-th time from n = 2 is `<key>-<n>.json`: recording saves
+/// every time, and replay answers in the same order. A replay asked more
+/// often than recorded gets the last recorded answer, which is what
+/// recordings made before this numbering hold.
+#[derive(Debug)]
 pub struct ReplayBackend {
     dir: PathBuf,
+    /// How often each key was asked (replay) or saved (recording) so far.
+    seen: Mutex<BTreeMap<String, u32>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -177,7 +187,28 @@ impl ReplayRequest {
 
 impl ReplayBackend {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
-        Self { dir: dir.into() }
+        Self {
+            dir: dir.into(),
+            seen: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    /// Counts one more use of `key` and returns the count (1 the first time).
+    fn next_count(&self, key: &str) -> u32 {
+        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        let count = seen.entry(key.to_string()).or_insert(0);
+        *count += 1;
+        *count
+    }
+
+    /// The file of the `n`-th recording of `key`: `<key>.json`, then
+    /// `<key>-2.json`, ...
+    fn nth_path(&self, key: &str, n: u32) -> PathBuf {
+        if n <= 1 {
+            self.dir.join(format!("{key}.json"))
+        } else {
+            self.dir.join(format!("{key}-{n}.json"))
+        }
     }
 
     /// Lowercase hex SHA-256 over the model, the system prompt and the prompt,
@@ -197,9 +228,9 @@ impl ReplayBackend {
             .collect()
     }
 
-    /// Where the recording of `request` lives.
+    /// Where the first recording of `request` lives.
     pub fn path_for(&self, request: &LlmRequest) -> PathBuf {
-        self.dir.join(format!("{}.json", Self::key(request)))
+        self.nth_path(&Self::key(request), 1)
     }
 
     /// For a request without a recording: keeps the request as
@@ -298,19 +329,13 @@ impl ReplayBackend {
         out.join("\n")
     }
 
-    /// The recorded answer text for `request`, if there is one.
-    pub fn recorded_text(&self, request: &LlmRequest) -> Option<String> {
-        let bytes = fsutil::read_capped(&self.path_for(request), REPLAY_MAX_BYTES).ok()?;
-        serde_json::from_slice::<ReplayFile>(&bytes)
-            .ok()
-            .map(|file| file.text)
-    }
-
-    /// Stores a response for `request` (for recording runs). Never overwrites
-    /// an existing recording.
+    /// Stores a response for `request` (for recording runs): the n-th save
+    /// of the same request goes to the n-th file. Never overwrites an
+    /// existing recording.
     pub fn save(&self, request: &LlmRequest, response: &LlmResponse) -> io::Result<PathBuf> {
         fs::create_dir_all(&self.dir)?;
-        let path = self.path_for(request);
+        let key = Self::key(request);
+        let path = self.nth_path(&key, self.next_count(&key));
         let file = ReplayFile {
             request: Some(ReplayRequest::of(request)),
             text: response.text.clone(),
@@ -329,22 +354,32 @@ impl ReplayBackend {
 
 impl LlmBackend for ReplayBackend {
     fn complete(&self, request: &LlmRequest) -> Result<LlmResponse, LlmError> {
-        let path = self.path_for(request);
-        let bytes = match fsutil::read_capped(&path, REPLAY_MAX_BYTES) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                return Err(LlmError::ReplayMissing {
-                    key: Self::key(request),
-                    detail: self.explain_miss(request),
-                    path,
-                });
+        let key = Self::key(request);
+        let n = self.next_count(&key);
+        // The n-th recording, or the last one when fewer were recorded.
+        let mut found = None;
+        for m in (1..=n).rev() {
+            let path = self.nth_path(&key, m);
+            match fsutil::read_capped(&path, REPLAY_MAX_BYTES) {
+                Ok(bytes) => {
+                    found = Some((path, bytes));
+                    break;
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(LlmError::ReplayInvalid {
+                        path,
+                        reason: e.to_string(),
+                    });
+                }
             }
-            Err(e) => {
-                return Err(LlmError::ReplayInvalid {
-                    path,
-                    reason: e.to_string(),
-                });
-            }
+        }
+        let Some((path, bytes)) = found else {
+            return Err(LlmError::ReplayMissing {
+                detail: self.explain_miss(request),
+                path: self.nth_path(&key, 1),
+                key,
+            });
         };
         let file: ReplayFile = match serde_json::from_slice(&bytes) {
             Ok(file) => file,
@@ -634,8 +669,12 @@ mod tests {
         let path = backend.save(&req, &response).unwrap();
         assert_eq!(path, backend.path_for(&req));
         assert_eq!(backend.complete(&req).unwrap(), response);
+        // A new backend on the same folder counts from 1 again: the first
+        // file exists and is not overwritten.
         assert!(
-            backend.save(&req, &response).is_err(),
+            ReplayBackend::new(dir.path())
+                .save(&req, &response)
+                .is_err(),
             "save must not overwrite"
         );
 
@@ -660,6 +699,36 @@ mod tests {
         assert_eq!(missed.len(), 1);
         let kept = fs::read_to_string(missed[0].path()).unwrap();
         assert!(kept.contains("fn sub"), "{kept}");
+    }
+
+    #[test]
+    fn a_repeated_request_is_recorded_and_replayed_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let req = request("convert", "fn add");
+        let answer = |text: &str| LlmResponse {
+            text: text.into(),
+            usage: None,
+        };
+        let recorder = ReplayBackend::new(dir.path());
+        let first = recorder.save(&req, &answer("one")).unwrap();
+        let second = recorder.save(&req, &answer("two")).unwrap();
+        // The first keeps the plain key, so older recordings still match.
+        assert_eq!(first, recorder.path_for(&req));
+        let key = ReplayBackend::key(&req);
+        assert_eq!(second, dir.path().join(format!("{key}-2.json")));
+        // Another request has its own count.
+        let other = request("convert", "fn sub");
+        assert_eq!(
+            recorder.save(&other, &answer("sub")).unwrap(),
+            recorder.path_for(&other)
+        );
+
+        let replay = ReplayBackend::new(dir.path());
+        assert_eq!(replay.complete(&req).unwrap().text, "one");
+        assert_eq!(replay.complete(&other).unwrap().text, "sub");
+        assert_eq!(replay.complete(&req).unwrap().text, "two");
+        // Asked more often than recorded: the last recorded answer.
+        assert_eq!(replay.complete(&req).unwrap().text, "two");
     }
 
     #[test]

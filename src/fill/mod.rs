@@ -151,23 +151,10 @@ impl<'a> Llm<'a> {
                 record.usage = response.usage;
                 self.calls.push(record);
                 if let Some(recorder) = &self.recorder {
+                    // The same request again is saved as its next file
+                    // (`<key>-2.json`), so replay answers it the same way.
                     match recorder.save(&request, &response) {
                         Ok(_) => {}
-                        // The same request twice: the first recording answers
-                        // both on replay, which is only right when the
-                        // answers are the same.
-                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                            if recorder.recorded_text(&request).as_deref()
-                                != Some(response.text.as_str())
-                            {
-                                let stop = Stop::Backend(
-                                    "같은 요청에 녹화와 다른 응답이 와서 녹화로 재현할 수 없습니다(--record-llm은 빈 폴더에 다시 녹화해 주세요)"
-                                        .to_string(),
-                                );
-                                self.stopped = Some(stop.clone());
-                                return Err(stop);
-                            }
-                        }
                         Err(e) => {
                             let stop = Stop::Backend(format!("녹화를 저장하지 못했습니다: {e}"));
                             self.stopped = Some(stop.clone());
