@@ -110,6 +110,52 @@ fn classes_match_their_snapshot() {
     );
 }
 
+/// Calls resolve to every function of the program, also one declared
+/// later in the same file or in a module read later (`z.ts` after
+/// `a.ts`): throws, changed parameters and `this` flow through them.
+#[test]
+fn calls_to_functions_declared_later_count() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("a.ts"),
+        r#"import { addOne } from "./z.ts";
+
+export function first(): number {
+  return later() + 1;
+}
+
+function later(): number {
+  throw new Error("x");
+}
+
+export function fill(xs: number[]): void {
+  addOne(xs);
+}
+
+export class Bag {
+  items: number[] = [];
+
+  grow(): void {
+    addOne(this.items);
+  }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("z.ts"),
+        "export function addOne(xs: number[]): void {\n  xs.push(1);\n}\n",
+    )
+    .unwrap();
+    let program = extract_ts(dir.path()).unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(function(&program, "a.ts", "first").throws);
+    assert!(function(&program, "a.ts", "fill").params[0].mutated);
+    let Some(Item::Class(bag)) = program.item("a.ts", "Bag") else {
+        panic!("no Bag")
+    };
+    assert!(bag.methods[0].mutates_this);
+}
+
 #[test]
 fn flow_matches_its_snapshot() {
     let program = check_snapshot("flow");

@@ -350,9 +350,9 @@ function fieldOf(symbol, at, depth = 0) {
 const units = new Map();
 /** IR constants by their declaration node, for the mutation pass. */
 const constItems = new Map();
-/** What each module's top-level code does (its statements and constant
+/** Each module's top-level code (its statements and constant
  * initializers), for the mutation pass. */
-const topLevelFacts = [];
+const topLevelBodies = [];
 
 const ASSIGNMENTS = new Set([
   ts.SyntaxKind.EqualsToken, ts.SyntaxKind.PlusEqualsToken, ts.SyntaxKind.MinusEqualsToken,
@@ -647,7 +647,8 @@ function functionOf(node, name, exported, outer, asItem = false) {
       markUnsupported(p, "constructor parameter property");
     }
   }
-  units.set(node, { fn, facts: scanUnit(node.body, node.parameters.filter((p) => ts.isIdentifier(p.name))), method: null });
+  // Scanned once every unit is known (below `modules`).
+  units.set(node, { fn, facts: null, method: null, body: node.body, params: node.parameters.filter((p) => ts.isIdentifier(p.name)) });
   return fn;
 }
 
@@ -854,11 +855,17 @@ function moduleOf(rel) {
       topLevel.push(statement);
     }
   }
-  topLevelFacts.push(scanUnit(topLevel, []));
+  topLevelBodies.push(topLevel);
   return module;
 }
 
 const modules = files.map(moduleOf);
+
+// Scanning resolves calls to known units only, so it waits until every
+// module is read: a call to a function declared later in the file, or in
+// a module read later, counts too.
+for (const unit of units.values()) unit.facts = scanUnit(unit.body, unit.params);
+const topLevelFacts = topLevelBodies.map((body) => scanUnit(body, []));
 
 /** Whether the callee changes what its `index`-th argument refers to (a
  * rest parameter takes every later argument). */
