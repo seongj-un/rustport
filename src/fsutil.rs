@@ -1,0 +1,306 @@
+//! File reading with size caps, and folder walks that never follow links.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+
+use tempfile::TempDir;
+
+use crate::text::escape_controls;
+
+/// Largest `sample.toml`/`case.toml` read (1 MiB).
+pub const MAX_TOML_BYTES: u64 = 1024 * 1024;
+
+/// Limits for one walk over a folder tree.
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    /// Files and folders together.
+    pub max_entries: usize,
+    /// Sum of file sizes.
+    pub max_bytes: u64,
+}
+
+/// Limits for inputs, work folders, expected files and crate copies:
+/// 10,000 entries and 64 MiB in total.
+pub const TREE_LIMITS: Limits = Limits {
+    max_entries: 10_000,
+    max_bytes: 64 * 1024 * 1024,
+};
+
+/// Why a folder walk stopped.
+#[derive(Debug)]
+pub enum WalkError {
+    Link(String),
+    Special(String),
+    BadName(String),
+    TooManyEntries(usize),
+    TooLarge(u64),
+    Io(String, io::Error),
+}
+
+impl fmt::Display for WalkError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            WalkError::Link(path) => write!(f, "링크는 다루지 않습니다: {path}"),
+            WalkError::Special(path) => {
+                write!(f, "일반 파일이나 폴더가 아닌 항목이 있습니다: {path}")
+            }
+            WalkError::BadName(path) => {
+                write!(f, "UTF-8이 아니거나 제어 문자가 든 이름입니다: {path}")
+            }
+            WalkError::TooManyEntries(max) => {
+                write!(f, "파일과 폴더가 너무 많습니다(최대 {max}개)")
+            }
+            WalkError::TooLarge(max) => {
+                write!(f, "파일 크기 합계가 너무 큽니다(최대 {max}바이트)")
+            }
+            WalkError::Io(path, err) => write!(f, "{path}: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for WalkError {}
+
+/// Reads a whole file, failing with `ErrorKind::FileTooLarge` past `cap` bytes.
+pub fn read_capped(path: &Path, cap: u64) -> io::Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    File::open(path)?
+        .take(cap.saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if buf.len() as u64 > cap {
+        return Err(io::Error::new(
+            io::ErrorKind::FileTooLarge,
+            format!("larger than {cap} bytes"),
+        ));
+    }
+    Ok(buf)
+}
+
+/// Regular files under `root` as `/`-separated relative paths with their full
+/// paths, sorted by relative path. Links, sockets and other special files are
+/// errors, as are names that are not UTF-8 or hold control characters.
+/// Folders named in `skip_top` directly under `root` are left out.
+pub fn list_files(
+    root: &Path,
+    limits: Limits,
+    skip_top: &[&str],
+) -> Result<Vec<(String, PathBuf)>, WalkError> {
+    let mut files = Vec::new();
+    let mut entries_seen = 0usize;
+    let mut stack = vec![(String::new(), root.to_path_buf())];
+    while let Some((prefix, dir)) = stack.pop() {
+        let shown = if prefix.is_empty() { "." } else { &prefix };
+        let entries = fs::read_dir(&dir).map_err(|e| WalkError::Io(shown.to_string(), e))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| WalkError::Io(shown.to_string(), e))?;
+            entries_seen += 1;
+            if entries_seen > limits.max_entries {
+                return Err(WalkError::TooManyEntries(limits.max_entries));
+            }
+            let raw_name = entry.file_name();
+            let rel_of = |name: &str| {
+                if prefix.is_empty() {
+                    name.to_string()
+                } else {
+                    format!("{prefix}/{name}")
+                }
+            };
+            let name = match raw_name.to_str() {
+                Some(name) if !name.chars().any(char::is_control) => name.to_string(),
+                _ => {
+                    return Err(WalkError::BadName(escape_controls(&rel_of(
+                        &raw_name.to_string_lossy(),
+                    ))));
+                }
+            };
+            let rel = rel_of(&name);
+            let file_type = entry
+                .file_type()
+                .map_err(|e| WalkError::Io(rel.clone(), e))?;
+            if file_type.is_symlink() {
+                return Err(WalkError::Link(rel));
+            } else if file_type.is_dir() {
+                if prefix.is_empty() && skip_top.contains(&name.as_str()) {
+                    continue;
+                }
+                stack.push((rel, entry.path()));
+            } else if file_type.is_file() {
+                files.push((rel, entry.path()));
+            } else {
+                return Err(WalkError::Special(rel));
+            }
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+/// Contents of every regular file under `root`, by relative path.
+pub fn read_tree(root: &Path, limits: Limits) -> Result<BTreeMap<String, Vec<u8>>, WalkError> {
+    let mut total = 0u64;
+    let mut out = BTreeMap::new();
+    for (rel, path) in list_files(root, limits, &[])? {
+        let content = read_within(&path, &rel, limits, total)?;
+        total += content.len() as u64;
+        out.insert(rel, content);
+    }
+    Ok(out)
+}
+
+/// Copies every regular file under `src` into `dst` (keeping the permission
+/// bits) and returns the copied contents by relative path.
+pub fn copy_tree(
+    src: &Path,
+    dst: &Path,
+    limits: Limits,
+    skip_top: &[&str],
+) -> Result<BTreeMap<String, Vec<u8>>, WalkError> {
+    let mut total = 0u64;
+    let mut out = BTreeMap::new();
+    for (rel, path) in list_files(src, limits, skip_top)? {
+        let content = read_within(&path, &rel, limits, total)?;
+        total += content.len() as u64;
+        let target = dst.join(&rel);
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).map_err(|e| WalkError::Io(rel.clone(), e))?;
+        }
+        fs::write(&target, &content).map_err(|e| WalkError::Io(rel.clone(), e))?;
+        let mode = fs::metadata(&path)
+            .map_err(|e| WalkError::Io(rel.clone(), e))?
+            .permissions()
+            .mode()
+            & 0o777;
+        fs::set_permissions(&target, fs::Permissions::from_mode(mode))
+            .map_err(|e| WalkError::Io(rel.clone(), e))?;
+        out.insert(rel, content);
+    }
+    Ok(out)
+}
+
+fn read_within(path: &Path, rel: &str, limits: Limits, used: u64) -> Result<Vec<u8>, WalkError> {
+    read_capped(path, limits.max_bytes.saturating_sub(used)).map_err(|e| {
+        if e.kind() == io::ErrorKind::FileTooLarge {
+            WalkError::TooLarge(limits.max_bytes)
+        } else {
+            WalkError::Io(rel.to_string(), e)
+        }
+    })
+}
+
+/// Removes a temporary folder. When the plain removal fails (a program took
+/// write access away from one of its folders), gives the owner access back to
+/// every folder and tries once more.
+pub fn remove_temp(dir: TempDir) {
+    let path = dir.path().to_path_buf();
+    if dir.close().is_ok() {
+        return;
+    }
+    let mut stack = vec![path.clone()];
+    while let Some(folder) = stack.pop() {
+        let _ = fs::set_permissions(&folder, fs::Permissions::from_mode(0o700));
+        if let Ok(entries) = fs::read_dir(&folder) {
+            for entry in entries.flatten() {
+                if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                    stack.push(entry.path());
+                }
+            }
+        }
+    }
+    let _ = fs::remove_dir_all(&path);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write(path: &Path, content: &str) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+
+    #[test]
+    fn read_capped_refuses_files_over_the_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("f");
+        fs::write(&file, b"12345").unwrap();
+        assert_eq!(read_capped(&file, 5).unwrap(), b"12345");
+        let err = read_capped(&file, 4).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::FileTooLarge);
+    }
+
+    #[test]
+    fn list_files_sorts_nested_paths_and_skips_top_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        write(&dir.path().join("b.txt"), "b");
+        write(&dir.path().join("a/z.txt"), "z");
+        write(&dir.path().join("target/x"), "x");
+        write(&dir.path().join("sub/target/y"), "y");
+        let names: Vec<String> = list_files(dir.path(), TREE_LIMITS, &["target"])
+            .unwrap()
+            .into_iter()
+            .map(|(rel, _)| rel)
+            .collect();
+        assert_eq!(names, ["a/z.txt", "b.txt", "sub/target/y"]);
+    }
+
+    #[test]
+    fn walks_refuse_links_and_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        write(&dir.path().join("a.txt"), "aaaa");
+        write(&dir.path().join("b.txt"), "bbbb");
+        let small = Limits {
+            max_entries: 10,
+            max_bytes: 6,
+        };
+        assert!(matches!(
+            read_tree(dir.path(), small),
+            Err(WalkError::TooLarge(6))
+        ));
+        let few = Limits {
+            max_entries: 1,
+            max_bytes: 100,
+        };
+        assert!(matches!(
+            read_tree(dir.path(), few),
+            Err(WalkError::TooManyEntries(1))
+        ));
+        std::os::unix::fs::symlink("/etc/hostname", dir.path().join("link")).unwrap();
+        assert!(matches!(
+            read_tree(dir.path(), TREE_LIMITS),
+            Err(WalkError::Link(name)) if name == "link"
+        ));
+    }
+
+    #[test]
+    fn copy_tree_copies_contents_and_exec_bits() {
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        write(&src.path().join("run.sh"), "echo hi\n");
+        fs::set_permissions(src.path().join("run.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+        write(&src.path().join("data/한글.txt"), "가나다\n");
+        let copied = copy_tree(src.path(), dst.path(), TREE_LIMITS, &[]).unwrap();
+        assert_eq!(copied.len(), 2);
+        assert_eq!(
+            fs::read_to_string(dst.path().join("data/한글.txt")).unwrap(),
+            "가나다\n"
+        );
+        let mode = fs::metadata(dst.path().join("run.sh"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o755);
+    }
+
+    #[test]
+    fn remove_temp_removes_locked_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_path_buf();
+        write(&path.join("locked/inner.txt"), "x");
+        fs::set_permissions(path.join("locked"), fs::Permissions::from_mode(0o500)).unwrap();
+        remove_temp(dir);
+        assert!(!path.exists());
+    }
+}

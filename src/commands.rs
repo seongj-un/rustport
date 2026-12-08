@@ -1,0 +1,619 @@
+//! The `record`, `compare` and `convert` commands.
+
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde::Serialize;
+use tempfile::TempDir;
+
+use crate::error::Error;
+use crate::exec::{self, Env, Spec, Stdin};
+use crate::fsutil::{self, TREE_LIMITS};
+use crate::lang::{self, Lang};
+use crate::outcome::{self, Field, FileProblem, Mismatch};
+use crate::sample::{self, Case, Sample};
+use crate::text::{format_millis, millis, show_path, tail_lines};
+
+/// Time limit of an original's `[original] build` command.
+const ORIGINAL_BUILD_TIMEOUT: Duration = Duration::from_secs(300);
+/// Time limit of `cargo build --release` for the Rust crate.
+const RUST_BUILD_TIMEOUT: Duration = Duration::from_secs(900);
+/// Build output kept for error messages.
+const BUILD_OUTPUT_CAP: usize = 8 * 1024 * 1024;
+/// Lines of build output shown when a build fails.
+const BUILD_LOG_LINES: usize = 60;
+/// Version of the `compare --json` report (`docs/samples.md`).
+pub const SCHEMA_VERSION: u32 = 1;
+
+/// The original program, ready to run: `[original] run` with `{src}` and
+/// `{bin}` filled in, plus the temporary folder holding the built binary.
+struct Original {
+    argv: Vec<OsString>,
+    _build: Option<TempDir>,
+}
+
+fn temp_dir(prefix: &str) -> Result<TempDir, Error> {
+    tempfile::Builder::new()
+        .prefix(prefix)
+        .tempdir()
+        .map_err(|e| Error::failed(format!("임시 폴더를 만들지 못했습니다: {e}")))
+}
+
+/// Builds the original once (when the sample has a build command) into a
+/// temporary folder, with the same clean environment cases get.
+fn prepare_original(sample: &Sample) -> Result<Original, Error> {
+    let src = sample.src_dir();
+    let Some(build) = &sample.build else {
+        return Ok(Original {
+            argv: sample::expand(&sample.run, &src, None),
+            _build: None,
+        });
+    };
+    let dir = temp_dir("rustport-original-")?;
+    let bin_dir = dir.path().join("bin");
+    let home = dir.path().join("home");
+    for folder in [&bin_dir, &home] {
+        fs::create_dir(folder)
+            .map_err(|e| Error::failed(format!("임시 폴더를 만들지 못했습니다: {e}")))?;
+    }
+    let bin = bin_dir.join(&sample.name);
+    let spec = Spec {
+        argv: sample::expand(build, &src, Some(&bin)),
+        cwd: dir.path().to_path_buf(),
+        env: Env::Clean(exec::case_env(&home, &BTreeMap::new())),
+        stdin: Stdin::Null,
+        timeout: ORIGINAL_BUILD_TIMEOUT,
+        output_cap: BUILD_OUTPUT_CAP,
+    };
+    let output = exec::run(&spec)
+        .map_err(|e| Error::failed(format!("원본 빌드 명령이 끝나지 않았습니다: {e}")))?;
+    if !output.status.success() {
+        let mut log = output.stderr;
+        log.extend_from_slice(&output.stdout);
+        return Err(Error::failed(format!(
+            "원본 빌드에 실패했습니다(종료 코드 {})",
+            exec::describe_status(&output.status)
+        ))
+        .with_log(tail_lines(&log, BUILD_LOG_LINES)));
+    }
+    Ok(Original {
+        argv: sample::expand(&sample.run, &src, Some(&bin)),
+        _build: Some(dir),
+    })
+}
+
+/// A built Rust binary and the folders and lock it depends on.
+struct RustBinary {
+    path: PathBuf,
+    _copy: TempDir,
+    _target: Option<TempDir>,
+    _lock: Option<File>,
+}
+
+fn check_crate_dir(dir: &Path) -> Result<(), Error> {
+    if !dir.is_dir() {
+        return Err(Error::usage(format!(
+            "Rust 크레이트 폴더가 없습니다: {}",
+            show_path(dir)
+        )));
+    }
+    if !dir.join("Cargo.toml").is_file() {
+        return Err(Error::usage(format!(
+            "Rust 크레이트 폴더에 Cargo.toml 파일이 없습니다: {}",
+            show_path(dir)
+        )));
+    }
+    Ok(())
+}
+
+/// Builds the crate with `cargo build --release` from a temporary copy (so no
+/// `Cargo.lock` or `target/` lands in the crate folder) into `target_dir`, or
+/// into a fresh temporary folder when none is given. A given target folder is
+/// locked for the whole compare, so two compares never share it at once.
+fn build_rust(crate_dir: &Path, target_dir: Option<&Path>, bin: &str) -> Result<RustBinary, Error> {
+    let copy = temp_dir("rustport-crate-")?;
+    fsutil::copy_tree(crate_dir, copy.path(), TREE_LIMITS, &["target", ".git"]).map_err(|e| {
+        Error::failed(format!(
+            "Rust 크레이트를 임시 폴더로 복사하지 못했습니다: {e}"
+        ))
+    })?;
+    let (target, target_tmp, lock) = match target_dir {
+        Some(dir) => {
+            let fail = |e: std::io::Error| {
+                Error::failed(format!(
+                    "--target-dir 폴더를 준비하지 못했습니다: {}: {e}",
+                    show_path(dir)
+                ))
+            };
+            fs::create_dir_all(dir).map_err(fail)?;
+            let lock = File::options()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(dir.join(".rustport.lock"))
+                .map_err(fail)?;
+            lock.lock().map_err(fail)?;
+            (dir.to_path_buf(), None, Some(lock))
+        }
+        None => {
+            let tmp = temp_dir("rustport-target-")?;
+            (tmp.path().to_path_buf(), Some(tmp), None)
+        }
+    };
+    let argv: Vec<OsString> = vec![
+        "cargo".into(),
+        "build".into(),
+        "--release".into(),
+        "--quiet".into(),
+        "--color".into(),
+        "never".into(),
+        "--manifest-path".into(),
+        copy.path().join("Cargo.toml").into(),
+        "--target-dir".into(),
+        target.clone().into(),
+    ];
+    let spec = Spec {
+        argv,
+        cwd: copy.path().to_path_buf(),
+        env: Env::Inherit {
+            remove: vec![
+                "CARGO_TARGET_DIR",
+                "CARGO_BUILD_TARGET",
+                "CARGO_BUILD_TARGET_DIR",
+            ],
+            remove_prefixes: vec![],
+        },
+        stdin: Stdin::Null,
+        timeout: RUST_BUILD_TIMEOUT,
+        output_cap: BUILD_OUTPUT_CAP,
+    };
+    let output = exec::run(&spec)
+        .map_err(|e| Error::failed(format!("cargo build가 끝나지 않았습니다: {e}")))?;
+    if !output.status.success() {
+        return Err(Error::failed(format!(
+            "Rust 크레이트 빌드에 실패했습니다(cargo 종료 코드 {}): {}",
+            exec::describe_status(&output.status),
+            show_path(crate_dir)
+        ))
+        .with_log(tail_lines(&output.stderr, BUILD_LOG_LINES)));
+    }
+    let path = target.join("release").join(bin);
+    if !path.is_file() {
+        return Err(Error::failed(format!(
+            "빌드 결과에 실행 파일이 없습니다: {} (sample.toml의 [rust] bin 값과 크레이트의 바이너리 이름을 확인하세요)",
+            show_path(&path)
+        )));
+    }
+    Ok(RustBinary {
+        path,
+        _copy: copy,
+        _target: target_tmp,
+        _lock: lock,
+    })
+}
+
+/// Labels of the two sides in a list of differences.
+struct Sides {
+    expected: &'static str,
+    actual: &'static str,
+}
+
+const VS_EXPECTED: Sides = Sides {
+    expected: "기대",
+    actual: "실제",
+};
+const VS_FIRST_RUN: Sides = Sides {
+    expected: "첫 실행",
+    actual: "두 번째 실행",
+};
+const VS_STORED: Sides = Sides {
+    expected: "저장된 기대",
+    actual: "지금 원본",
+};
+
+fn print_mismatches(mismatches: &[Mismatch], sides: &Sides) {
+    for m in mismatches {
+        let name = match &m.path {
+            Some(path) => format!("file {}", crate::text::escape_controls(path)),
+            None => m.field.as_str().to_string(),
+        };
+        match (m.field, m.problem) {
+            (Field::ExitCode, _) => say!(
+                "      exit_code: {} {}, {} {}",
+                sides.expected,
+                m.expected.as_deref().unwrap_or("?"),
+                sides.actual,
+                m.actual.as_deref().unwrap_or("?")
+            ),
+            (_, Some(FileProblem::Missing)) => say!(
+                "      {name}: {}에는 있지만 {}에는 생기지 않았습니다",
+                sides.expected,
+                sides.actual
+            ),
+            (_, Some(FileProblem::Unexpected)) => {
+                say!(
+                    "      {name}: {}에서만 생기거나 바뀐 파일입니다",
+                    sides.actual
+                )
+            }
+            (_, Some(FileProblem::NotDeleted)) => say!(
+                "      {name}: {}에서는 지워졌지만 {}에서는 남아 있습니다",
+                sides.expected,
+                sides.actual
+            ),
+            (_, Some(FileProblem::WronglyDeleted)) => {
+                say!("      {name}: {}에서만 지워졌습니다", sides.actual)
+            }
+            _ => {
+                say!(
+                    "      {name}: {}번째 줄부터 다릅니다",
+                    m.first_diff_line.unwrap_or(0)
+                );
+                say!(
+                    "        {}: {}",
+                    sides.expected,
+                    m.expected.as_deref().unwrap_or("(줄 없음)")
+                );
+                say!(
+                    "        {}: {}",
+                    sides.actual,
+                    m.actual.as_deref().unwrap_or("(줄 없음)")
+                );
+            }
+        }
+    }
+}
+
+/// `record`: runs the original on every case. Without `check`, runs each case
+/// twice and writes `expected/` only when both runs agree. With `check`,
+/// writes nothing and compares one run against the stored `expected/`.
+/// Returns whether every case succeeded.
+pub fn record(sample_dir: &Path, check: bool) -> Result<bool, Error> {
+    let sample = sample::load(sample_dir)?;
+    let original = prepare_original(&sample)?;
+    say!(
+        "샘플: {} ({}), 케이스 {}개, {}",
+        sample.name,
+        sample.lang,
+        sample.cases.len(),
+        if check {
+            "저장된 기대 결과와 비교합니다"
+        } else {
+            "기대 결과를 기록합니다"
+        }
+    );
+    let mut good = 0;
+    for case in &sample.cases {
+        let ok = if check {
+            check_case(case, &original)
+        } else {
+            record_case(case, &original)?
+        };
+        if ok {
+            good += 1;
+        }
+    }
+    let total = sample.cases.len();
+    if check {
+        say!("결과: {good}/{total} 케이스가 저장된 기대 결과와 같습니다");
+    } else {
+        say!("결과: {good}/{total} 케이스를 기록했습니다");
+    }
+    Ok(good == total)
+}
+
+fn check_case(case: &Case, original: &Original) -> bool {
+    let expected = match outcome::read_expected(case) {
+        Ok(expected) => expected,
+        Err(e) => {
+            say!("오류  {}  {e}", case.name);
+            return false;
+        }
+    };
+    match exec::run_case(&original.argv, case) {
+        Ok((observed, time)) => {
+            let mismatches = outcome::compare(&expected, &observed, case.stderr);
+            if mismatches.is_empty() {
+                say!("일치  {:<24} 원본 {}", case.name, format_millis(time));
+                true
+            } else {
+                say!("다름  {:<24} 원본 {}", case.name, format_millis(time));
+                print_mismatches(&mismatches, &VS_STORED);
+                false
+            }
+        }
+        Err(e) => {
+            say!("오류  {}  원본을 실행하지 못했습니다: {e}", case.name);
+            false
+        }
+    }
+}
+
+fn record_case(case: &Case, original: &Original) -> Result<bool, Error> {
+    let runs = exec::run_case(&original.argv, case)
+        .and_then(|first| Ok((first, exec::run_case(&original.argv, case)?)));
+    let ((first, time), (second, _)) = match runs {
+        Ok(runs) => runs,
+        Err(e) => {
+            say!("오류  {}  원본을 실행하지 못했습니다: {e}", case.name);
+            return Ok(false);
+        }
+    };
+    let mismatches = outcome::compare(&first, &second, case.stderr);
+    if !mismatches.is_empty() {
+        say!(
+            "실패  {:<24} 두 번 실행한 결과가 달라 기록하지 않았습니다",
+            case.name
+        );
+        print_mismatches(&mismatches, &VS_FIRST_RUN);
+        return Ok(false);
+    }
+    outcome::write_expected(case, &first)?;
+    say!("기록  {:<24} 원본 {}", case.name, format_millis(time));
+    Ok(true)
+}
+
+/// Options of `compare`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompareOptions {
+    pub sample: PathBuf,
+    pub rust: PathBuf,
+    pub json: bool,
+    pub target_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Status {
+    Pass,
+    Fail,
+    Error,
+}
+
+impl Status {
+    fn as_str(self) -> &'static str {
+        match self {
+            Status::Pass => "pass",
+            Status::Fail => "fail",
+            Status::Error => "error",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Status::Pass => "통과",
+            Status::Fail => "실패",
+            Status::Error => "오류",
+        }
+    }
+}
+
+struct CaseReport {
+    name: String,
+    status: Status,
+    mismatches: Vec<Mismatch>,
+    error: Option<String>,
+    original: Option<Duration>,
+    rust: Option<Duration>,
+}
+
+#[derive(Serialize)]
+struct JsonReport<'a> {
+    schema_version: u32,
+    sample: &'a str,
+    cases: Vec<JsonCase<'a>>,
+    summary: JsonSummary,
+}
+
+#[derive(Serialize)]
+struct JsonCase<'a> {
+    name: &'a str,
+    status: &'static str,
+    mismatches: Vec<JsonMismatch<'a>>,
+    original_ms: Option<f64>,
+    rust_ms: Option<f64>,
+}
+
+#[derive(Serialize)]
+struct JsonMismatch<'a> {
+    field: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    first_diff_line: Option<usize>,
+}
+
+#[derive(Serialize)]
+struct JsonSummary {
+    passed: usize,
+    total: usize,
+}
+
+/// `compare`: builds the Rust crate, runs every case with it and compares the
+/// results against `expected/`. The original also runs each case once more,
+/// only to report its time next to the Rust time. Returns whether every case
+/// passed. A failed Rust build is reported and turns every case into `error`.
+pub fn compare(options: &CompareOptions) -> Result<bool, Error> {
+    let sample = sample::load(&options.sample)?;
+    check_crate_dir(&options.rust)?;
+    let original = prepare_original(&sample)?;
+    if !options.json {
+        say!(
+            "샘플: {} ({}), 케이스 {}개",
+            sample.name,
+            sample.lang,
+            sample.cases.len()
+        );
+        say!("Rust 크레이트: {}", show_path(&options.rust));
+    }
+    let rust = match build_rust(
+        &options.rust,
+        options.target_dir.as_deref(),
+        &sample.rust_bin,
+    ) {
+        Ok(binary) => Some(binary),
+        Err(e) => {
+            e.print();
+            None
+        }
+    };
+    let mut reports = Vec::with_capacity(sample.cases.len());
+    for case in &sample.cases {
+        let report = compare_case(case, &original, rust.as_ref());
+        if options.json {
+            if let Some(error) = &report.error {
+                note!("오류  {}  {error}", report.name);
+            }
+        } else {
+            print_case(&report);
+        }
+        reports.push(report);
+    }
+    let passed = reports.iter().filter(|r| r.status == Status::Pass).count();
+    if options.json {
+        print_json(&sample, &reports, passed)?;
+    } else {
+        say!(
+            "결과: {passed}/{} 통과, 원본 합계 {}, Rust 합계 {}",
+            reports.len(),
+            total_time(reports.iter().map(|r| r.original)),
+            total_time(reports.iter().map(|r| r.rust))
+        );
+    }
+    Ok(passed == reports.len())
+}
+
+fn compare_case(case: &Case, original: &Original, rust: Option<&RustBinary>) -> CaseReport {
+    let original_time = match exec::run_case(&original.argv, case) {
+        Ok((_, time)) => Some(time),
+        Err(e) => {
+            note!("경고  {}  원본 실행 시간을 재지 못했습니다: {e}", case.name);
+            None
+        }
+    };
+    let mut report = CaseReport {
+        name: case.name.clone(),
+        status: Status::Error,
+        mismatches: Vec::new(),
+        error: None,
+        original: original_time,
+        rust: None,
+    };
+    let expected = match outcome::read_expected(case) {
+        Ok(expected) => expected,
+        Err(e) => {
+            report.error = Some(e.to_string());
+            return report;
+        }
+    };
+    let Some(rust) = rust else {
+        report.error = Some("Rust 크레이트를 빌드하지 못해 실행하지 않았습니다".to_string());
+        return report;
+    };
+    match exec::run_case(&[rust.path.clone().into_os_string()], case) {
+        Ok((observed, time)) => {
+            report.rust = Some(time);
+            report.mismatches = outcome::compare(&expected, &observed, case.stderr);
+            report.status = if report.mismatches.is_empty() {
+                Status::Pass
+            } else {
+                Status::Fail
+            };
+        }
+        Err(e) => report.error = Some(e.to_string()),
+    }
+    report
+}
+
+fn print_case(report: &CaseReport) {
+    let time = |t: Option<Duration>| t.map_or_else(|| "-".to_string(), format_millis);
+    say!(
+        "{}  {:<24} 원본 {}  Rust {}",
+        report.status.label(),
+        report.name,
+        time(report.original),
+        time(report.rust)
+    );
+    if let Some(error) = &report.error {
+        say!("      {error}");
+    }
+    print_mismatches(&report.mismatches, &VS_EXPECTED);
+}
+
+fn total_time(times: impl Iterator<Item = Option<Duration>>) -> String {
+    let mut sum = Duration::ZERO;
+    let mut missing = 0;
+    for time in times {
+        match time {
+            Some(t) => sum += t,
+            None => missing += 1,
+        }
+    }
+    if missing == 0 {
+        format_millis(sum)
+    } else {
+        format!(
+            "{} (측정 못 한 케이스 {missing}개 제외)",
+            format_millis(sum)
+        )
+    }
+}
+
+fn print_json(sample: &Sample, reports: &[CaseReport], passed: usize) -> Result<(), Error> {
+    let report = JsonReport {
+        schema_version: SCHEMA_VERSION,
+        sample: &sample.name,
+        cases: reports
+            .iter()
+            .map(|r| JsonCase {
+                name: &r.name,
+                status: r.status.as_str(),
+                mismatches: r
+                    .mismatches
+                    .iter()
+                    .map(|m| JsonMismatch {
+                        field: m.field.as_str(),
+                        path: m.path.as_deref(),
+                        first_diff_line: m.first_diff_line,
+                    })
+                    .collect(),
+                original_ms: r.original.map(millis),
+                rust_ms: r.rust.map(millis),
+            })
+            .collect(),
+        summary: JsonSummary {
+            passed,
+            total: reports.len(),
+        },
+    };
+    let text = serde_json::to_string(&report)
+        .map_err(|e| Error::failed(format!("JSON 보고서를 만들지 못했습니다: {e}")))?;
+    say!("{text}");
+    Ok(())
+}
+
+/// `convert`: in stage 0 only checks its arguments (project folder, `--out`,
+/// language), then stops with an error saying conversion is not there yet.
+pub fn convert(project: &Path, out: &Path, lang: Option<Lang>) -> Result<(), Error> {
+    if !project.is_dir() {
+        return Err(Error::usage(format!(
+            "변환할 프로젝트 폴더가 없습니다: {}",
+            show_path(project)
+        )));
+    }
+    if fs::symlink_metadata(out).is_ok_and(|m| !m.is_dir()) {
+        return Err(Error::usage(format!(
+            "--out 경로가 폴더가 아닙니다: {}",
+            show_path(out)
+        )));
+    }
+    let lang = match lang {
+        Some(lang) => lang,
+        None => lang::detect(project)?,
+    };
+    Err(Error::failed(format!(
+        "0단계에서는 아직 변환을 지원하지 않습니다(언어: {lang})"
+    )))
+}

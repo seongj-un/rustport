@@ -1,0 +1,402 @@
+//! Command-line parsing and dispatch. Messages are Korean, one line each.
+
+use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
+use std::os::unix::ffi::OsStrExt;
+use std::path::PathBuf;
+
+use crate::commands::{self, CompareOptions};
+use crate::error::{EXIT_FAILED, EXIT_OK, Error};
+use crate::lang::Lang;
+use crate::text::escape_controls;
+
+/// `rustport --help`.
+pub const HELP: &str = "\
+rustport: Python, TypeScript, C 프로그램을 Rust로 옮기고 원본과 똑같이 동작하는지 확인하는 도구
+
+사용법:
+  rustport record  <샘플 폴더> [--check]
+  rustport compare <샘플 폴더> --rust <크레이트 폴더> [--json] [--target-dir <폴더>]
+  rustport convert <프로젝트 폴더> --out <폴더> [--lang ts|python|c]
+
+명령:
+  record   원본 프로그램으로 모든 케이스를 두 번씩 실행하고, 두 결과가 같은
+           케이스의 expected/를 씁니다.
+           --check  쓰지 않고, 저장된 expected/와 지금 원본의 결과를 비교만 합니다.
+  compare  Rust 크레이트를 cargo build --release로 빌드해 모든 케이스를 실행하고
+           expected/와 비교합니다.
+           --json        결과를 JSON 객체 하나로 stdout에 씁니다(docs/samples.md).
+           --target-dir  cargo 빌드 폴더. 주지 않으면 매번 새 임시 폴더에 빌드합니다.
+  convert  프로젝트를 Rust로 변환합니다. 0단계에서는 인자만 검사합니다.
+           --lang  생략하면 sample.toml이나 파일 확장자로 언어를 추정합니다.
+
+종료 코드: 0 전부 통과, 1 불일치나 실행 실패, 2 사용법 오류";
+
+/// A parsed command line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Command {
+    Help,
+    Version,
+    Record {
+        sample: PathBuf,
+        check: bool,
+    },
+    Compare(CompareOptions),
+    Convert {
+        project: PathBuf,
+        out: PathBuf,
+        lang: Option<Lang>,
+    },
+}
+
+/// Options one subcommand accepts.
+struct Accepts {
+    switches: &'static [&'static str],
+    values: &'static [&'static str],
+    positional: &'static str,
+}
+
+const RECORD: Accepts = Accepts {
+    switches: &["--check"],
+    values: &[],
+    positional: "샘플 폴더",
+};
+const COMPARE: Accepts = Accepts {
+    switches: &["--json"],
+    values: &["--rust", "--target-dir"],
+    positional: "샘플 폴더",
+};
+const CONVERT: Accepts = Accepts {
+    switches: &[],
+    values: &["--out", "--lang"],
+    positional: "변환할 프로젝트 폴더",
+};
+
+/// What the words after the subcommand said.
+#[derive(Default)]
+struct Parsed {
+    positional: Vec<OsString>,
+    switches: Vec<&'static str>,
+    values: BTreeMap<&'static str, OsString>,
+    help: bool,
+}
+
+/// Parses the arguments after the program name.
+pub fn parse(args: &[OsString]) -> Result<Command, Error> {
+    let Some((first, rest)) = args.split_first() else {
+        return Err(Error::usage(
+            "명령이 없습니다. 사용법은 rustport --help로 볼 수 있습니다",
+        ));
+    };
+    let accepts = match first.to_str() {
+        Some("-h" | "--help" | "help") => return Ok(Command::Help),
+        Some("-V" | "--version") => return Ok(Command::Version),
+        Some("record") => &RECORD,
+        Some("compare") => &COMPARE,
+        Some("convert") => &CONVERT,
+        _ => {
+            return Err(Error::usage(format!(
+                "알 수 없는 명령: {} (record, compare, convert 중 하나)",
+                escape_controls(&first.to_string_lossy())
+            )));
+        }
+    };
+    let parsed = parse_words(rest, accepts)?;
+    if parsed.help {
+        return Ok(Command::Help);
+    }
+    let target = match parsed.positional.as_slice() {
+        [one] => PathBuf::from(one),
+        [] => {
+            return Err(Error::usage(format!(
+                "{} 경로가 없습니다",
+                accepts.positional
+            )));
+        }
+        [_, extra, ..] => {
+            return Err(Error::usage(format!(
+                "인자가 너무 많습니다: {}",
+                escape_controls(&extra.to_string_lossy())
+            )));
+        }
+    };
+    let mut values = parsed.values;
+    let has = |name: &'static str| parsed.switches.contains(&name);
+    match first.to_str() {
+        Some("record") => Ok(Command::Record {
+            sample: target,
+            check: has("--check"),
+        }),
+        Some("compare") => {
+            let rust = values.remove("--rust").ok_or_else(|| {
+                Error::usage("compare에는 --rust 옵션이 필요합니다(비교할 Rust 크레이트 폴더)")
+            })?;
+            Ok(Command::Compare(CompareOptions {
+                sample: target,
+                rust: PathBuf::from(rust),
+                json: has("--json"),
+                target_dir: values.remove("--target-dir").map(PathBuf::from),
+            }))
+        }
+        _ => {
+            let out = values.remove("--out").ok_or_else(|| {
+                Error::usage("convert에는 --out 옵션이 필요합니다(결과를 쓸 폴더)")
+            })?;
+            let lang = match values.remove("--lang") {
+                None => None,
+                Some(name) => {
+                    let text = name.to_string_lossy();
+                    Some(Lang::parse(&text).ok_or_else(|| {
+                        Error::usage(format!(
+                            "지원하지 않는 언어: {} (ts, python, c 중 하나)",
+                            escape_controls(&text)
+                        ))
+                    })?)
+                }
+            };
+            Ok(Command::Convert {
+                project: target,
+                out: PathBuf::from(out),
+                lang,
+            })
+        }
+    }
+}
+
+fn parse_words(words: &[OsString], accepts: &Accepts) -> Result<Parsed, Error> {
+    let mut parsed = Parsed::default();
+    let mut iter = words.iter();
+    while let Some(word) = iter.next() {
+        let bytes = word.as_bytes();
+        if !bytes.starts_with(b"-") || bytes == b"-" {
+            parsed.positional.push(word.clone());
+            continue;
+        }
+        let (name_bytes, inline) = match bytes.iter().position(|&b| b == b'=') {
+            Some(eq) => (&bytes[..eq], Some(OsStr::from_bytes(&bytes[eq + 1..]))),
+            None => (bytes, None),
+        };
+        let name = String::from_utf8_lossy(name_bytes);
+        if name == "-h" || name == "--help" {
+            parsed.help = true;
+            continue;
+        }
+        if let Some(switch) = accepts.switches.iter().find(|s| **s == name) {
+            if inline.is_some() {
+                return Err(Error::usage(format!("{switch} 옵션은 값을 받지 않습니다")));
+            }
+            if parsed.switches.contains(switch) {
+                return Err(Error::usage(format!(
+                    "같은 옵션을 두 번 줬습니다: {switch}"
+                )));
+            }
+            parsed.switches.push(switch);
+        } else if let Some(option) = accepts.values.iter().find(|s| **s == name) {
+            let value = match inline {
+                Some(value) => value.to_os_string(),
+                None => match iter.next() {
+                    Some(next) if !next.as_bytes().starts_with(b"-") => next.clone(),
+                    _ => OsString::new(),
+                },
+            };
+            if value.is_empty() {
+                return Err(Error::usage(format!("{option} 옵션에 값이 없습니다")));
+            }
+            if parsed.values.insert(option, value).is_some() {
+                return Err(Error::usage(format!(
+                    "같은 옵션을 두 번 줬습니다: {option}"
+                )));
+            }
+        } else {
+            let mut known: Vec<&str> = accepts.switches.to_vec();
+            known.extend(accepts.values);
+            let known = if known.is_empty() {
+                "없음".to_string()
+            } else {
+                known.join(", ")
+            };
+            return Err(Error::usage(format!(
+                "알 수 없는 옵션: {} (쓸 수 있는 옵션: {known})",
+                escape_controls(&name)
+            )));
+        }
+    }
+    Ok(parsed)
+}
+
+/// Runs a command line and returns the exit code.
+pub fn run(args: &[OsString]) -> Result<u8, Error> {
+    let passed = match parse(args)? {
+        Command::Help => {
+            say!("{HELP}");
+            true
+        }
+        Command::Version => {
+            say!("rustport {}", env!("CARGO_PKG_VERSION"));
+            true
+        }
+        Command::Record { sample, check } => commands::record(&sample, check)?,
+        Command::Compare(options) => commands::compare(&options)?,
+        Command::Convert { project, out, lang } => {
+            commands::convert(&project, &out, lang)?;
+            true
+        }
+    };
+    Ok(if passed { EXIT_OK } else { EXIT_FAILED })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::ErrorKind;
+
+    fn parse_str(args: &[&str]) -> Result<Command, Error> {
+        let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+        parse(&args)
+    }
+
+    fn usage(args: &[&str]) -> String {
+        let err = parse_str(args).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Usage, "{args:?}: {}", err.message());
+        err.message().to_string()
+    }
+
+    #[test]
+    fn parses_record() {
+        assert_eq!(
+            parse_str(&["record", "samples/py/x"]).unwrap(),
+            Command::Record {
+                sample: "samples/py/x".into(),
+                check: false
+            }
+        );
+        assert_eq!(
+            parse_str(&["record", "--check", "s"]).unwrap(),
+            Command::Record {
+                sample: "s".into(),
+                check: true
+            }
+        );
+    }
+
+    #[test]
+    fn parses_compare_in_both_value_forms() {
+        let want = Command::Compare(CompareOptions {
+            sample: "s".into(),
+            rust: "r".into(),
+            json: true,
+            target_dir: Some("t".into()),
+        });
+        assert_eq!(
+            parse_str(&["compare", "s", "--rust", "r", "--json", "--target-dir", "t"]).unwrap(),
+            want
+        );
+        assert_eq!(
+            parse_str(&["compare", "--json", "--rust=r", "--target-dir=t", "s"]).unwrap(),
+            want
+        );
+        assert_eq!(
+            parse_str(&["compare", "s", "--rust", "r"]).unwrap(),
+            Command::Compare(CompareOptions {
+                sample: "s".into(),
+                rust: "r".into(),
+                json: false,
+                target_dir: None,
+            })
+        );
+    }
+
+    #[test]
+    fn parses_convert_and_its_language() {
+        assert_eq!(
+            parse_str(&["convert", "p", "--out", "o", "--lang", "ts"]).unwrap(),
+            Command::Convert {
+                project: "p".into(),
+                out: "o".into(),
+                lang: Some(Lang::Ts)
+            }
+        );
+        assert_eq!(
+            parse_str(&["convert", "p", "--out=o"]).unwrap(),
+            Command::Convert {
+                project: "p".into(),
+                out: "o".into(),
+                lang: None
+            }
+        );
+        assert!(
+            usage(&["convert", "p", "--out", "o", "--lang", "go"])
+                .contains("지원하지 않는 언어: go")
+        );
+        assert!(usage(&["convert", "p"]).contains("--out 옵션이 필요합니다"));
+    }
+
+    #[test]
+    fn help_and_version() {
+        for args in [
+            &["--help"][..],
+            &["-h"],
+            &["help"],
+            &["compare", "--help"],
+            &["record", "x", "-h"],
+        ] {
+            assert_eq!(parse_str(args).unwrap(), Command::Help, "{args:?}");
+        }
+        assert_eq!(parse_str(&["--version"]).unwrap(), Command::Version);
+    }
+
+    #[test]
+    fn usage_errors_say_what_is_wrong() {
+        assert!(usage(&[]).contains("명령이 없습니다"));
+        assert!(usage(&["build"]).contains("알 수 없는 명령: build"));
+        assert!(usage(&["record"]).contains("샘플 폴더 경로가 없습니다"));
+        assert!(usage(&["record", "a", "b"]).contains("인자가 너무 많습니다: b"));
+        assert!(
+            usage(&["record", "a", "--json"])
+                .contains("알 수 없는 옵션: --json (쓸 수 있는 옵션: --check)")
+        );
+        assert!(
+            usage(&["record", "a", "--check", "--check"])
+                .contains("같은 옵션을 두 번 줬습니다: --check")
+        );
+        assert!(usage(&["record", "a", "--check=yes"]).contains("값을 받지 않습니다"));
+        assert!(usage(&["compare", "a"]).contains("--rust 옵션이 필요합니다"));
+        assert!(usage(&["compare", "a", "--rust"]).contains("--rust 옵션에 값이 없습니다"));
+        assert!(
+            usage(&["compare", "a", "--rust", "--json"]).contains("--rust 옵션에 값이 없습니다")
+        );
+        assert!(usage(&["compare", "a", "--rust="]).contains("--rust 옵션에 값이 없습니다"));
+        assert!(usage(&["compare", "a", "--rust", "r", "--rust", "q"]).contains("두 번"));
+        assert!(usage(&["convert"]).contains("변환할 프로젝트 폴더 경로가 없습니다"));
+    }
+
+    #[test]
+    fn non_utf8_paths_stay_positional() {
+        let raw = OsString::from(OsStr::from_bytes(b"dir-\xff"));
+        let args = vec![OsString::from("record"), raw.clone()];
+        assert_eq!(
+            parse(&args).unwrap(),
+            Command::Record {
+                sample: PathBuf::from(raw),
+                check: false
+            }
+        );
+    }
+
+    #[test]
+    fn help_text_names_every_command_and_option() {
+        for word in [
+            "record",
+            "compare",
+            "convert",
+            "--check",
+            "--rust",
+            "--json",
+            "--target-dir",
+            "--out",
+            "--lang",
+        ] {
+            assert!(HELP.contains(word), "{word}");
+        }
+    }
+}
