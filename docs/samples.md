@@ -128,30 +128,57 @@ rustport compare <샘플 폴더> --rust <크레이트 폴더> [--json] [--target
 - `fail`: Rust 프로그램이 끝까지 실행됐지만 다른 항목이 있습니다. `mismatches`에 항목이 하나 이상 있습니다.
 - `error`: 판정할 결과가 없습니다. 빌드 전 검사 거절, 빌드 실패, 시간 초과, 실행 실패, 출력 상한 초과, `expected/` 없음이 여기에 해당합니다. `mismatches`는 비어 있고, 이유는 텍스트 보고서(또는 `--json`일 때 stderr)에 한 줄로 나옵니다.
 
-### --json 보고서 (schema_version 1)
+### --json 보고서 (schema_version 2)
 
 stdout에 JSON 객체 하나와 줄바꿈 하나만 씁니다. 다른 안내와 오류는 모두 stderr로 갑니다.
 
 ```json
-{"schema_version":1,"sample":"ledger","cases":[{"name":"bad-date","status":"pass","mismatches":[],"original_ms":143.649,"rust_ms":1.499},{"name":"main","status":"fail","mismatches":[{"field":"stdout","first_diff_line":2},{"field":"file","path":"out.txt","first_diff_line":1},{"field":"file","path":"trash.txt"}],"original_ms":21.004,"rust_ms":1.2},{"name":"slow","status":"error","mismatches":[],"original_ms":20.5,"rust_ms":null}],"summary":{"passed":1,"total":3}}
+{"schema_version":2,"sample":"ledger","cases":[{"name":"bad-date","status":"pass","error_reason":null,"mismatches":[],"original_ms":143.649,"rust_ms":1.499},{"name":"main","status":"fail","error_reason":null,"mismatches":[{"field":"stdout","first_diff_line":2},{"field":"file","path":"out.txt","kind":"content","first_diff_line":1},{"field":"file","path":"trash.txt","kind":"not_deleted"}],"original_ms":21.004,"rust_ms":1.2},{"name":"slow","status":"error","error_reason":"timeout","mismatches":[],"original_ms":20.5,"rust_ms":null}],"summary":{"passed":1,"total":3}}
 ```
 
 | 키 | 타입 | 뜻 |
 |---|---|---|
-| `schema_version` | 정수 | 항상 `1`. 형식이 바뀌면 올립니다. |
+| `schema_version` | 정수 | 항상 `2`. 형식이 바뀌면 올립니다. |
 | `sample` | 문자열 | `sample.toml`의 `name` |
 | `cases[].name` | 문자열 | 케이스 폴더 이름 |
 | `cases[].status` | 문자열 | `pass`, `fail`, `error` |
+| `cases[].error_reason` | 문자열 또는 `null` | `status`가 `error`일 때만 문자열이고, 그 밖에는 `null`입니다. 값은 아래 표 |
 | `cases[].mismatches[].field` | 문자열 | `stdout`, `stderr`, `exit_code`, `file` |
 | `cases[].mismatches[].path` | 문자열, 선택 | `field`가 `file`일 때만 있습니다. 작업 폴더 기준 `/` 구분 상대 경로 |
-| `cases[].mismatches[].first_diff_line` | 정수, 선택 | 처음 달라지는 줄(1부터). stdout, stderr, 양쪽에 다 있는 파일의 내용이 다를 때만 있습니다. 종료 코드, 한쪽에만 생긴 파일, 지운 파일 차이에는 없습니다. |
+| `cases[].mismatches[].kind` | 문자열, 선택 | `field`가 `file`일 때만 있습니다. 값은 아래 표 |
+| `cases[].mismatches[].first_diff_line` | 정수, 선택 | 처음 달라지는 줄(1부터). stdout, stderr, 양쪽에 다 있는 파일의 내용이 다를 때(`kind`가 `content`)만 있습니다. 종료 코드, 한쪽에만 생긴 파일, 지운 파일 차이에는 없습니다. |
 | `cases[].original_ms` | 실수 또는 `null` | 원본 실행 시간(밀리초, 소수 셋째 자리). 재지 못하면 `null` |
 | `cases[].rust_ms` | 실수 또는 `null` | Rust 실행 시간. 실행하지 못했으면(`error`) `null` |
 | `summary.passed`, `summary.total` | 정수 | `pass` 수, 전체 케이스 수 |
 
+`error_reason` 값:
+
+| 값 | 뜻 |
+|---|---|
+| `expected_missing` | 케이스에 `expected/`가 없습니다(`record`를 하지 않음). |
+| `expected_invalid` | `expected/`를 읽지 못했습니다. |
+| `setup_failed` | rustport가 빌드나 실행을 준비하지 못했습니다(임시 폴더, 잠금, 격리 규칙, 입력 복사, stdin 파일). |
+| `crate_refused` | 빌드 전 크레이트 검사에서 거절했습니다. 모든 케이스가 이 값입니다. |
+| `build_failed` | cargo가 실패했습니다(`Cargo.lock` 만들기, 의존성 내려받기, 컴파일, 이름이 `[rust] bin`인 실행 파일 없음). 모든 케이스가 이 값입니다. |
+| `spawn_failed` | Rust 프로그램을 시작하지 못했습니다. |
+| `timeout` | 시간 제한을 넘겼습니다. |
+| `output_too_large` | stdout이나 stderr가 16MiB를 넘었습니다. |
+| `workdir_invalid` | 실행 뒤 작업 폴더를 비교할 수 없습니다(링크나 특수 파일, 파일 수나 크기 상한 초과). |
+| `run_failed` | 그 밖의 이유로 실행이 끝나지 않았습니다(종료를 기다리지 못함, 프로세스 그룹을 벗어난 자식이 출력을 붙잡음). |
+
+파일 차이의 `kind` 값:
+
+| 값 | 뜻 |
+|---|---|
+| `missing` | 기대 결과에는 만들어지거나 바뀐 파일인데, Rust 실행에서는 그렇지 않습니다. |
+| `unexpected` | Rust 실행에서만 만들어지거나 바뀐 파일입니다. |
+| `content` | 양쪽 모두 만들거나 바꿨지만 내용이 다릅니다. `first_diff_line`이 함께 나옵니다. |
+| `not_deleted` | 기대 결과에서는 지운 입력 파일을 Rust 실행은 지우지 않았습니다. |
+| `wrongly_deleted` | Rust 실행이 지우지 말아야 할 입력 파일을 지웠습니다. |
+
 - 차이 목록 순서: stdout, stderr, exit_code, 그다음 파일을 경로순으로.
-- 파일 차이의 종류(한쪽에만 생김, 지우지 않음 등)는 JSON에 없고 텍스트 보고서에만 나옵니다.
 - 샘플이나 인자가 잘못되면(종료 코드 2) JSON을 쓰지 않습니다. 원본 빌드가 실패해도 JSON 없이 종료 코드 1로 끝납니다.
+- schema_version 1과의 차이: `cases[].error_reason`과 `mismatches[].kind`가 생겼습니다. 나머지 키와 뜻은 같습니다.
 
 ### 종료 코드
 

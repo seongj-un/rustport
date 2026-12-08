@@ -309,6 +309,19 @@ fn compare_flags_each_wrong_field() {
                 let mismatches = case["mismatches"].as_array().unwrap();
                 assert_eq!(mismatches.len(), 1, "{}: {mismatches:?}", expect.name);
                 assert_eq!(mismatches[0]["field"], field, "{}", expect.name);
+                // out.txt has other contents, trash.txt was not deleted.
+                let kind = match path {
+                    Some("out.txt") => Some("content"),
+                    Some("trash.txt") => Some("not_deleted"),
+                    _ => None,
+                };
+                assert_eq!(
+                    mismatches[0].get("kind").and_then(Value::as_str),
+                    kind,
+                    "{}",
+                    expect.name
+                );
+                assert_eq!(case["error_reason"], Value::Null, "{}", expect.name);
                 assert_eq!(
                     mismatches[0].get("path").and_then(Value::as_str),
                     path,
@@ -493,6 +506,7 @@ fn compare_reports_a_timeout_as_error() {
     let report = parse_report(&out);
     let case = &report["cases"][0];
     assert_eq!(case["status"], "error");
+    assert_eq!(case["error_reason"], "timeout");
     assert_eq!(case["mismatches"], json!([]));
     assert_eq!(case["rust_ms"], Value::Null);
     assert!(
@@ -504,6 +518,49 @@ fn compare_reports_a_timeout_as_error() {
         started.elapsed() < Duration::from_secs(15),
         "the sleeping binary was not stopped"
     );
+}
+
+#[test]
+fn compare_names_why_a_case_is_an_error() {
+    // A case without expected/ next to one that passes: only the first is
+    // an error, and the report says it was never recorded.
+    let tmp = tempfile::tempdir().unwrap();
+    let sample = mini_sample(tmp.path(), "args = []\n");
+    record_ok(&sample);
+    let copied = sample.join("cases/unrecorded");
+    fsutil_copy(&sample.join("cases/main"), &copied);
+    fs::remove_dir_all(copied.join("expected")).unwrap();
+    let krate = mini_crate(tmp.path(), "good", &variant_main(GOOD));
+    let out = compare_json(&sample, &krate);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr_text(&out));
+    let report = parse_report(&out);
+    let by_name: Vec<(&str, &Value)> = report["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| (c["name"].as_str().unwrap(), &c["error_reason"]))
+        .collect();
+    assert_eq!(
+        by_name,
+        [
+            ("main", &Value::Null),
+            ("unrecorded", &json!("expected_missing"))
+        ]
+    );
+}
+
+/// Copies a case folder (files and folders only).
+fn fsutil_copy(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            fsutil_copy(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), target).unwrap();
+        }
+    }
 }
 
 #[test]
@@ -526,6 +583,7 @@ fn compare_reports_a_failed_build() {
     assert!(err.contains("  | "), "the cargo output is shown: {err}");
     let report = parse_report(&out);
     assert_eq!(report["cases"][0]["status"], "error");
+    assert_eq!(report["cases"][0]["error_reason"], "build_failed");
     assert_eq!(report["summary"], json!({"passed": 0, "total": 1}));
 }
 
@@ -563,6 +621,7 @@ fn compare_checks_crates_before_building_them() {
         assert!(err.contains(reason), "{err}");
         let report = parse_report(&out);
         assert_eq!(report["cases"][0]["status"], "error");
+        assert_eq!(report["cases"][0]["error_reason"], "crate_refused");
         assert_eq!(report["summary"], json!({"passed": 0, "total": 1}));
     }
     assert!(!marker.exists(), "the build script ran");
