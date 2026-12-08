@@ -1,0 +1,9 @@
+Release notes for v2 of the build tool, December 2026.
+
+The build tool now caches compiled objects. The cache lives in the home
+folder and the tool cleans it after 30 days. Builds that used to take 90
+seconds now take 12 seconds on a warm cache.
+
+Known problems: the cache is not shared between users, and the tool does
+not notice when the compiler itself changes. Clear the cache by hand after
+a compiler upgrade.

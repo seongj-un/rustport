@@ -1,0 +1,3 @@
+usage: wordstat [-c] [-n TOP] [-o FILE] [FILE...]
+Counts lines, words, chars and bytes and lists the most frequent words.
+With no FILE, or when FILE is -, reads standard input.

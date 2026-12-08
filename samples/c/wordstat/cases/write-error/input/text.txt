@@ -1,0 +1,1 @@
+The report is printed first; only then does writing the list fail.

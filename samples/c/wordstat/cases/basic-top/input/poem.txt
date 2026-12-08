@@ -1,0 +1,4 @@
+The quick brown fox jumps over the lazy dog.
+The dog didn't care; the fox did.
+"Quick!" said the fox -- and the dog slept.
+It's the 2nd time the fox's trick worked, isn't it?

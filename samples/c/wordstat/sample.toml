@@ -1,0 +1,10 @@
+name = "wordstat"
+lang = "c"
+description = "줄·단어·문자·바이트 수와 단어 빈도를 직접 만든 해시 테이블로 세어 상위 N개를 보여 주고, 전체 빈도 목록을 파일로 쓰는 텍스트 통계 도구"
+
+[original]
+build = ["cc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-o", "{bin}", "{src}/main.c", "{src}/table.c", "{src}/strbuf.c"]
+run = ["{bin}"]
+
+[rust]
+bin = "wordstat"
