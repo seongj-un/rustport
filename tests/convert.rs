@@ -43,6 +43,16 @@ impl LlmBackend for Scripted {
     }
 }
 
+/// One test at a time in this file. The scripted tests run the verify loop
+/// in this test process, and `exec::run` ends every child of the process
+/// it is not waiting for (docs/sandbox.md): a `rustport` another test
+/// started at the same time would be killed with no output.
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// How a scripted conversion of the `shout` fixture is set up.
 #[derive(Default)]
 struct Setup {
@@ -65,6 +75,7 @@ struct Run {
 /// `tests/fixtures/convert/shout` whose `reference-rust/` holds the marker,
 /// and checks that no prompt (fill, compile fix or case fix) carries it.
 fn convert_shout_with(answers: &[&str], limits: Limits, setup: Setup) -> Run {
+    let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let project = dir.path().join("shout");
     copy_dir(&repo().join("tests/fixtures/convert/shout"), &project);
@@ -347,6 +358,7 @@ fn case_fixes_stop_after_their_rounds() {
 /// bodies, passes the confined `cargo check`.
 #[test]
 fn every_fixture_skeleton_passes_cargo_check() {
+    let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let mut projects = Vec::new();
     for parent in ["tests/fixtures/ts", "tests/fixtures/skeleton"] {
@@ -427,6 +439,7 @@ fn marked_ledger(dir: &Path) -> std::path::PathBuf {
 
 #[test]
 fn the_ledger_skeleton_passes_cargo_check() {
+    let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("skeleton");
     let run = rustport()
@@ -476,6 +489,7 @@ fn the_ledger_skeleton_passes_cargo_check() {
 
 #[test]
 fn conversion_input_and_prompts_leave_out_the_reference_crate() {
+    let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let sample = marked_ledger(dir.path());
     let input = rustport::convert::read_input(&sample, None).unwrap();
@@ -526,6 +540,7 @@ fn conversion_input_and_prompts_leave_out_the_reference_crate() {
 
 #[test]
 fn the_recorded_conversion_replays_and_passes_every_case() {
+    let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     // The marked copy: replaying it only works when its prompts equal the
     // recorded ones, so the reference crate cannot have reached them.
