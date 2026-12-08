@@ -1,0 +1,370 @@
+//! Confinement of the programs rustport builds and runs (`docs/sandbox.md`):
+//! Landlock rules on files and TCP, a seccomp filter against new sockets, and
+//! resource limits. The parent builds everything; the child only makes system
+//! calls between fork and exec.
+
+mod landlock;
+mod limits;
+mod seccomp;
+
+use std::ffi::{OsStr, OsString};
+use std::fmt;
+use std::io;
+use std::os::fd::RawFd;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+pub use limits::{Limits, Prepared as PreparedLimits};
+
+/// The lowest Landlock ABI rustport confines with. ABI 3 adds `TRUNCATE`;
+/// below it a confined program could still truncate any file it can name.
+pub const MIN_ABI: u32 = 3;
+
+/// What this kernel offers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Support {
+    Landlock { abi: u32 },
+    Missing(String),
+}
+
+/// Probes Landlock once per process.
+pub fn support() -> &'static Support {
+    static SUPPORT: OnceLock<Support> = OnceLock::new();
+    SUPPORT.get_or_init(|| match landlock::abi() {
+        Ok(abi) if abi >= MIN_ABI => Support::Landlock { abi },
+        Ok(abi) => Support::Missing(format!(
+            "Landlock ABI {abi}은 너무 낮습니다({MIN_ABI} 이상 필요, Linux 6.2 이상)"
+        )),
+        Err(e) if e.raw_os_error() == Some(libc::ENOSYS) => {
+            Support::Missing("커널에 Landlock이 없습니다".to_string())
+        }
+        Err(e) if e.raw_os_error() == Some(libc::EOPNOTSUPP) => {
+            Support::Missing("Landlock이 꺼져 있습니다(부팅 옵션 lsm=에 landlock 필요)".to_string())
+        }
+        Err(e) => Support::Missing(format!("Landlock을 확인하지 못했습니다: {e}")),
+    })
+}
+
+/// How one `record` or `compare` runs programs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Isolation {
+    /// Landlock with this ABI, the seccomp filter and resource limits.
+    Confined { abi: u32 },
+    /// Resource limits only.
+    Off,
+}
+
+impl fmt::Display for Isolation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Isolation::Confined { abi } => write!(
+                f,
+                "Landlock ABI {abi}{}, seccomp 소켓 차단, 자원 상한",
+                if *abi >= 4 {
+                    "(파일, TCP)"
+                } else {
+                    "(파일)"
+                }
+            ),
+            Isolation::Off => f.write_str("없음(자원 상한만)"),
+        }
+    }
+}
+
+const READ: u64 = landlock::READ_FILE | landlock::READ_DIR;
+const READ_EXEC: u64 = READ | landlock::EXECUTE;
+const DEVICE: u64 =
+    landlock::READ_FILE | landlock::WRITE_FILE | landlock::TRUNCATE | landlock::IOCTL_DEV;
+
+/// System folders every program may read and run from.
+const SYSTEM_READ_EXEC: &[&str] = &[
+    "/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32",
+];
+/// System files and folders every program may read. Of `/proc` only global,
+/// non-process entries: `/proc/<pid>/environ` of the user's other processes
+/// holds their secrets.
+const SYSTEM_READ: &[&str] = &[
+    "/etc",
+    "/sys",
+    "/dev/random",
+    "/dev/urandom",
+    "/proc/cpuinfo",
+    "/proc/filesystems",
+    "/proc/loadavg",
+    "/proc/meminfo",
+    "/proc/stat",
+    "/proc/sys/kernel",
+    "/proc/sys/vm",
+    "/proc/uptime",
+    "/proc/version",
+];
+const DEVICES: &[&str] = &["/dev/null", "/dev/zero", "/dev/full"];
+
+/// The paths a confined program may use. Every other file is out of reach.
+#[derive(Debug, Clone, Default)]
+pub struct Policy {
+    rules: Vec<(PathBuf, u64)>,
+}
+
+impl Policy {
+    /// System folders, the usual device files, and every folder on `path_var`
+    /// (the child's `PATH`).
+    pub fn base(path_var: Option<&OsStr>) -> Policy {
+        let mut policy = Policy::default();
+        for dir in SYSTEM_READ_EXEC {
+            policy.rules.push((PathBuf::from(dir), READ_EXEC));
+        }
+        for dir in SYSTEM_READ {
+            policy.rules.push((PathBuf::from(dir), READ));
+        }
+        for dev in DEVICES {
+            policy.rules.push((PathBuf::from(dev), DEVICE));
+        }
+        let home = home();
+        for dir in path_dirs(path_var) {
+            if !too_broad(&dir, home.as_deref()) {
+                policy.rules.push((dir, READ_EXEC));
+            }
+        }
+        policy
+    }
+
+    pub fn read(&mut self, path: &Path) -> &mut Policy {
+        self.rules.push((path.to_path_buf(), READ));
+        self
+    }
+
+    pub fn read_exec(&mut self, path: &Path) -> &mut Policy {
+        self.rules.push((path.to_path_buf(), READ_EXEC));
+        self
+    }
+
+    pub fn write(&mut self, path: &Path) -> &mut Policy {
+        self.rules.push((path.to_path_buf(), landlock::ALL_FS));
+        self
+    }
+
+    /// A program named as in a command (`python3`, `cc`, an absolute path)
+    /// and the installation it belongs to: the program file, and the folder
+    /// above its `bin/` both as found on `path_var` and with links resolved
+    /// (an interpreter reads its library there; a virtualenv's `pyvenv.cfg`
+    /// sits above the link). Folders that would open too much (`/`, the home
+    /// folder and its parents, `~/.local`, `~/.cargo`) are left out.
+    pub fn program(&mut self, path_var: Option<&OsStr>, program: &OsStr) -> &mut Policy {
+        let Some(found) = find_program(path_var, program) else {
+            return self;
+        };
+        let home = home();
+        let mut paths = vec![found.clone()];
+        if let Ok(real) = found.canonicalize() {
+            paths.push(real);
+        }
+        for path in paths {
+            self.rules.push((path.clone(), READ_EXEC));
+            let Some(dir) = path.parent() else { continue };
+            let prefix = match dir.file_name().and_then(OsStr::to_str) {
+                Some("bin" | "sbin") => dir.parent().unwrap_or(dir),
+                _ => dir,
+            };
+            for candidate in [prefix, dir] {
+                if !too_broad(candidate, home.as_deref()) {
+                    self.rules.push((candidate.to_path_buf(), READ_EXEC));
+                    break;
+                }
+            }
+        }
+        self
+    }
+
+    /// What `cargo build --offline` needs from the Rust installation: the
+    /// rustup toolchains, the cargo and rustup programs, downloaded crate
+    /// sources and the user's cargo settings (read only). Credentials in
+    /// `CARGO_HOME` stay out of reach.
+    pub fn toolchain(&mut self, cargo_home: &Path, rustup_home: &Path) -> &mut Policy {
+        self.rules.push((rustup_home.to_path_buf(), READ_EXEC));
+        self.rules.push((cargo_home.join("bin"), READ_EXEC));
+        for name in ["registry", "git", "config.toml", "config"] {
+            self.rules.push((cargo_home.join(name), READ));
+        }
+        if let Some(home) = home() {
+            // cargo also reads ~/.cargo/config.toml as a parent folder's
+            // settings when the working folder is under the home folder.
+            for name in ["config.toml", "config"] {
+                self.rules.push((home.join(".cargo").join(name), READ));
+            }
+        }
+        self
+    }
+
+    /// Builds the Landlock ruleset for `abi`. Paths that do not exist are
+    /// skipped.
+    pub fn confine(&self, abi: u32) -> io::Result<Confinement> {
+        let ruleset = landlock::Ruleset::new(abi)?;
+        for (path, access) in &self.rules {
+            ruleset.allow(path, *access).map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!("격리 규칙을 만들지 못했습니다: {}: {e}", path.display()),
+                )
+            })?;
+        }
+        Ok(Confinement {
+            ruleset,
+            filter: seccomp_program().to_vec(),
+        })
+    }
+
+    #[cfg(test)]
+    fn paths(&self) -> Vec<&Path> {
+        self.rules.iter().map(|(p, _)| p.as_path()).collect()
+    }
+}
+
+fn seccomp_program() -> &'static [libc::sock_filter] {
+    static PROGRAM: OnceLock<Vec<libc::sock_filter>> = OnceLock::new();
+    PROGRAM.get_or_init(seccomp::program)
+}
+
+/// A ready Landlock ruleset and seccomp filter for one child.
+pub struct Confinement {
+    ruleset: landlock::Ruleset,
+    filter: Vec<libc::sock_filter>,
+}
+
+impl fmt::Debug for Confinement {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Confinement")
+            .field("ruleset", &self.ruleset)
+            .field("filter_len", &self.filter.len())
+            .finish()
+    }
+}
+
+impl Confinement {
+    /// Restricts the calling process: no new privileges, the Landlock
+    /// ruleset, then the seccomp filter. Runs in the child between fork and
+    /// exec, so it only makes system calls.
+    pub fn enter(&self) -> io::Result<()> {
+        let fd: RawFd = self.ruleset.raw_fd();
+        landlock::restrict_self(fd)?;
+        seccomp::install(&self.filter)
+    }
+}
+
+fn home() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|h| h.is_absolute())
+}
+
+/// Folders a program-based rule must not open: the root, the home folder
+/// and its parents, and shared tool homes that also hold other data.
+fn too_broad(dir: &Path, home: Option<&Path>) -> bool {
+    if dir == Path::new("/") || !dir.is_absolute() {
+        return true;
+    }
+    let Some(home) = home else { return false };
+    if home.starts_with(dir) {
+        return true;
+    }
+    let cargo_home = std::env::var_os("CARGO_HOME").map(PathBuf::from);
+    [
+        Some(home.join(".local")),
+        Some(home.join(".cargo")),
+        Some(home.join(".config")),
+        cargo_home,
+    ]
+    .iter()
+    .flatten()
+    .any(|shared| shared == dir)
+}
+
+fn path_dirs(path_var: Option<&OsStr>) -> Vec<PathBuf> {
+    path_var
+        .map(|p| {
+            std::env::split_paths(p)
+                .filter(|d| d.is_absolute())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Where a command's program is: a path with a `/` as given, else the first
+/// executable file of that name on `path_var`.
+pub fn find_program(path_var: Option<&OsStr>, program: &OsStr) -> Option<PathBuf> {
+    let as_path = Path::new(program);
+    if program.as_encoded_bytes().contains(&b'/') {
+        return std::path::absolute(as_path).ok();
+    }
+    path_dirs(path_var)
+        .into_iter()
+        .map(|dir| dir.join(program))
+        .find(|candidate| {
+            std::fs::metadata(candidate)
+                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        })
+}
+
+/// `CARGO_HOME` and `RUSTUP_HOME` as cargo and rustup find them.
+pub fn rust_homes() -> (Option<PathBuf>, Option<PathBuf>) {
+    let from_env = |name: &str, default: &str| {
+        std::env::var_os(name)
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| home().map(|h| h.join(default)))
+    };
+    (
+        from_env("CARGO_HOME", ".cargo"),
+        from_env("RUSTUP_HOME", ".rustup"),
+    )
+}
+
+/// The value of `PATH` children get.
+pub fn host_path() -> OsString {
+    std::env::var_os("PATH").unwrap_or_else(|| "/usr/local/bin:/usr/bin:/bin".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn program_grants_the_installation_but_not_the_home_folder() {
+        let home = home().unwrap();
+        let tools = tempfile::tempdir().unwrap();
+        let bin = tools.path().join("tool-1.0/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let exe = bin.join("toolx");
+        std::fs::write(&exe, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path_var = OsString::from(format!("/nonexistent:{}", bin.display()));
+        let mut policy = Policy::default();
+        policy.program(Some(&path_var), OsStr::new("toolx"));
+        let real_prefix = tools.path().join("tool-1.0").canonicalize().unwrap();
+        assert!(
+            policy.paths().contains(&real_prefix.as_path()),
+            "{:?}",
+            policy.paths()
+        );
+        assert!(policy.paths().contains(&exe.as_path()));
+
+        assert!(too_broad(Path::new("/"), Some(&home)));
+        assert!(too_broad(&home, Some(&home)));
+        assert!(too_broad(home.parent().unwrap(), Some(&home)));
+        assert!(too_broad(&home.join(".local"), Some(&home)));
+        assert!(!too_broad(&home.join(".local/share/tool"), Some(&home)));
+        assert!(!too_broad(Path::new("/usr"), Some(&home)));
+    }
+
+    #[test]
+    fn base_policy_keeps_process_folders_out() {
+        let policy = Policy::base(Some(OsStr::new("/usr/bin:relative/bin")));
+        let paths = policy.paths();
+        assert!(paths.contains(&Path::new("/usr/bin")));
+        assert!(!paths.contains(&Path::new("relative/bin")));
+        assert!(!paths.iter().any(|p| *p == Path::new("/proc")));
+        assert!(!paths.iter().any(|p| p.starts_with("/proc/self")));
+        assert!(!paths.iter().any(|p| p.starts_with("/tmp")));
+    }
+}

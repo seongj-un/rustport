@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use crate::fsutil::{self, TREE_LIMITS, WalkError};
 use crate::outcome::Observed;
 use crate::sample::Case;
+use crate::sandbox::{Confinement, Isolation, Limits, Policy};
 use crate::text::escape_controls;
 
 /// Largest stdout or stderr kept from one run (16 MiB).
@@ -59,6 +60,56 @@ pub struct Spec {
     pub timeout: Duration,
     /// Largest stdout and largest stderr kept; a run that writes more is stopped.
     pub output_cap: usize,
+    /// Resource limits for the program and everything it starts.
+    pub limits: Option<Limits>,
+    /// Landlock rules and the seccomp filter, entered before the program starts.
+    pub confine: Option<Arc<Confinement>>,
+}
+
+/// How the programs of one command run: confined with a Landlock ABI, or
+/// not, and what they may read besides the system folders.
+#[derive(Debug, Clone)]
+pub struct Jail {
+    abi: Option<u32>,
+    policy: Policy,
+}
+
+impl Jail {
+    /// Programs under `isolation`, allowed `policy` plus their own work
+    /// folders.
+    pub fn new(isolation: Isolation, policy: Policy) -> Jail {
+        Jail {
+            abi: match isolation {
+                Isolation::Confined { abi } => Some(abi),
+                Isolation::Off => None,
+            },
+            policy,
+        }
+    }
+
+    /// No confinement (resource limits still apply).
+    pub fn open() -> Jail {
+        Jail {
+            abi: None,
+            policy: Policy::default(),
+        }
+    }
+
+    pub fn is_confined(&self) -> bool {
+        self.abi.is_some()
+    }
+
+    /// The confinement for one run that may write in `write` folders.
+    pub fn confine(&self, write: &[&Path]) -> io::Result<Option<Arc<Confinement>>> {
+        let Some(abi) = self.abi else {
+            return Ok(None);
+        };
+        let mut policy = self.policy.clone();
+        for dir in write {
+            policy.write(dir);
+        }
+        policy.confine(abi).map(|c| Some(Arc::new(c)))
+    }
 }
 
 /// What a finished run produced.
@@ -313,6 +364,31 @@ pub fn run(spec: &Spec) -> Result<Output, RunError> {
         }
     }
 
+    let limits = match &spec.limits {
+        Some(limits) => Some(limits.prepare().map_err(|source| RunError::Spawn {
+            program: program.to_string_lossy().into_owned(),
+            source,
+        })?),
+        None => None,
+    };
+    let confine = spec.confine.clone();
+    if limits.is_some() || confine.is_some() {
+        // SAFETY: the closure only makes system calls (setrlimit, prctl,
+        // landlock_restrict_self) on data prepared before the fork, which is
+        // safe between fork and exec.
+        unsafe {
+            command.pre_exec(move || {
+                if let Some(limits) = &limits {
+                    limits.apply()?;
+                }
+                if let Some(confine) = &confine {
+                    confine.enter()?;
+                }
+                Ok(())
+            });
+        }
+    }
+
     become_subreaper();
     let (start, mut child) = {
         let mut live = lock(&LIVE);
@@ -485,13 +561,17 @@ pub fn describe_status(status: &ExitStatus) -> String {
 }
 
 /// The environment of every case and of an original's build: nothing from the
-/// host except `PATH`, plus the fixed values below. A case's `env` comes last
-/// and may override them.
-pub fn case_env(home: &Path, extra: &BTreeMap<String, String>) -> Vec<(OsString, OsString)> {
+/// host except `PATH`, plus the fixed values below (`HOME` and `TMPDIR` are
+/// empty folders of the run). A case's `env` comes last and may override them.
+pub fn case_env(
+    home: &Path,
+    tmp: &Path,
+    extra: &BTreeMap<String, String>,
+) -> Vec<(OsString, OsString)> {
     let mut env: BTreeMap<OsString, OsString> = BTreeMap::new();
-    let path = std::env::var_os("PATH").unwrap_or_else(|| "/usr/local/bin:/usr/bin:/bin".into());
-    env.insert("PATH".into(), path);
+    env.insert("PATH".into(), crate::sandbox::host_path());
     env.insert("HOME".into(), home.into());
+    env.insert("TMPDIR".into(), tmp.into());
     env.insert("LC_ALL".into(), "C.UTF-8".into());
     env.insert("TZ".into(), "UTC".into());
     env.insert("PYTHONHASHSEED".into(), "0".into());
@@ -524,13 +604,19 @@ impl std::error::Error for CaseError {}
 
 /// Runs `argv` followed by the case's arguments once, by the case rules in
 /// `docs/samples.md`: a fresh work folder holding a copy of `input/` as the
-/// working directory, a separate empty `HOME`, the clean environment, the
-/// case's stdin and time limit. Returns what the run produced and how long it
-/// took. The temporary folders are removed before returning.
-pub fn run_case(argv: &[OsString], case: &Case) -> Result<(Observed, Duration), CaseError> {
+/// working directory, a separate empty `HOME` and `TMPDIR`, the clean
+/// environment, the case's stdin and time limit, the case resource limits,
+/// and `jail`'s confinement with write access to those folders only. Returns
+/// what the run produced and how long it took. The temporary folders are
+/// removed before returning.
+pub fn run_case(
+    argv: &[OsString],
+    case: &Case,
+    jail: &Jail,
+) -> Result<(Observed, Duration), CaseError> {
     let root = fsutil::temp_dir("rustport-case-")
         .map_err(|e| CaseError::Setup(format!("임시 폴더를 만들지 못했습니다: {e}")))?;
-    let result = run_case_in(root.path(), argv, case);
+    let result = run_case_in(root.path(), argv, case, jail);
     fsutil::remove_temp(root);
     result
 }
@@ -539,13 +625,18 @@ fn run_case_in(
     root: &Path,
     argv: &[OsString],
     case: &Case,
+    jail: &Jail,
 ) -> Result<(Observed, Duration), CaseError> {
     let work = root.join("work");
     let home = root.join("home");
-    for dir in [&work, &home] {
+    let tmp = root.join("tmp");
+    for dir in [&work, &home, &tmp] {
         fs::create_dir(dir)
             .map_err(|e| CaseError::Setup(format!("임시 폴더를 만들지 못했습니다: {e}")))?;
     }
+    let confine = jail
+        .confine(&[root])
+        .map_err(|e| CaseError::Setup(e.to_string()))?;
     let input_dir = case.input_dir();
     let inputs = if input_dir.is_dir() {
         fsutil::copy_tree(&input_dir, &work, TREE_LIMITS, &[])
@@ -559,13 +650,15 @@ fn run_case_in(
     let spec = Spec {
         argv: full_argv,
         cwd: work.clone(),
-        env: Env::Clean(case_env(&home, &case.env)),
+        env: Env::Clean(case_env(&home, &tmp, &case.env)),
         stdin: match &case.stdin {
             Some(path) => Stdin::File(path.clone()),
             None => Stdin::Null,
         },
         timeout: case.timeout,
         output_cap: MAX_OUTPUT_BYTES,
+        limits: Some(Limits::CASE),
+        confine,
     };
     let output = run(&spec).map_err(CaseError::Run)?;
 
@@ -602,6 +695,8 @@ mod tests {
             stdin: Stdin::Null,
             timeout: Duration::from_secs(10),
             output_cap: 1024,
+            limits: None,
+            confine: None,
         }
     }
 
@@ -775,7 +870,7 @@ mod tests {
         let mut extra = BTreeMap::new();
         extra.insert("TZ".to_string(), "Asia/Seoul".to_string());
         extra.insert("MODE".to_string(), "x".to_string());
-        let env = case_env(Path::new("/h"), &extra);
+        let env = case_env(Path::new("/h"), Path::new("/t"), &extra);
         let names: Vec<String> = env
             .iter()
             .map(|(k, v)| format!("{}={}", k.to_string_lossy(), v.to_string_lossy()))
@@ -789,9 +884,97 @@ mod tests {
                 "MODE=x",
                 "NO_COLOR=1",
                 "PYTHONHASHSEED=0",
+                "TMPDIR=/t",
                 "TZ=Asia/Seoul"
             ]
         );
+    }
+
+    fn confined_jail() -> Jail {
+        let abi = match crate::sandbox::support() {
+            crate::sandbox::Support::Landlock { abi } => *abi,
+            crate::sandbox::Support::Missing(why) => {
+                panic!("Landlock is required for these tests and missing: {why}")
+            }
+        };
+        let path = crate::sandbox::host_path();
+        Jail::new(
+            Isolation::Confined { abi },
+            Policy::base(Some(path.as_os_str())),
+        )
+    }
+
+    #[test]
+    fn confined_case_reaches_only_its_own_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret = dir.path().join("secret.txt");
+        fs::write(&secret, "sk-fake-secret\n").unwrap();
+        let outside = dir.path().join("planted.txt");
+        let script = format!(
+            "cat '{secret}'; echo x > '{outside}'; echo kept > inside.txt; \
+             echo t > \"$TMPDIR/t\" && echo h > \"$HOME/h\" && echo wrote-temp-and-home",
+            secret = secret.display(),
+            outside = outside.display(),
+        );
+        let argv: Vec<OsString> = vec!["/bin/sh".into(), "-c".into(), script.into()];
+        let (observed, _) = run_case(&argv, &case(dir.path(), &[]), &confined_jail()).unwrap();
+        let stdout = String::from_utf8_lossy(&observed.stdout);
+        let stderr = String::from_utf8_lossy(&observed.stderr);
+        assert!(!stdout.contains("sk-fake"), "read a file outside: {stdout}");
+        assert!(stdout.contains("wrote-temp-and-home"), "{stdout}{stderr}");
+        assert_eq!(stderr.matches("Permission denied").count(), 2, "{stderr}");
+        assert!(!outside.exists(), "wrote a file outside");
+        assert_eq!(observed.files["inside.txt"], b"kept\n");
+
+        // The same program unconfined does both, so the check above is not
+        // vacuous.
+        let (open, _) = run_case(&argv, &case(dir.path(), &[]), &Jail::open()).unwrap();
+        assert!(String::from_utf8_lossy(&open.stdout).contains("sk-fake"));
+        assert!(outside.exists());
+    }
+
+    #[test]
+    fn cases_run_under_the_case_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        // dash reports -f in 512-byte blocks and -d in KiB.
+        let script = "ulimit -f; ulimit -d; ulimit -c";
+        let argv: Vec<OsString> = vec!["/bin/sh".into(), "-c".into(), script.into()];
+        let (observed, _) = run_case(&argv, &case(dir.path(), &[]), &Jail::open()).unwrap();
+        assert_eq!(
+            String::from_utf8(observed.stdout).unwrap(),
+            "131072\n2097152\n0\n"
+        );
+    }
+
+    #[test]
+    fn a_write_past_the_file_size_limit_ends_the_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut spec = sh("head -c 2000000 /dev/zero > big; echo status $?");
+        spec.cwd = dir.path().to_path_buf();
+        spec.limits = Some(Limits {
+            file_size: 1024 * 1024,
+            ..Limits::CASE
+        });
+        let out = run(&spec).unwrap();
+        // head is ended by SIGXFSZ (25): 128 + 25.
+        assert_eq!(out.stdout, b"status 153\n");
+        assert_eq!(
+            fs::metadata(dir.path().join("big")).unwrap().len(),
+            1024 * 1024
+        );
+    }
+
+    #[test]
+    fn task_headroom_stops_runaway_forks() {
+        let mut spec =
+            sh("for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do sleep 5 & done; echo started");
+        spec.limits = Some(Limits {
+            tasks_headroom: 4,
+            ..Limits::CASE
+        });
+        let out = run(&spec).unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("fork"), "{stderr}");
     }
 
     #[test]
@@ -804,7 +987,7 @@ mod tests {
         fs::write(input.join("sub/gone.txt"), "bye\n").unwrap();
         let script = "echo new > made.txt; echo new > edit.txt; rm sub/gone.txt; env | sort | grep -v '^PATH=' | grep -v '^PWD=' | grep -v '^SHLVL=' | grep -v '^_='; pwd >&2";
         let argv: Vec<OsString> = vec!["/bin/sh".into(), "-c".into(), script.into()];
-        let (observed, _) = run_case(&argv, &case(dir.path(), &[])).unwrap();
+        let (observed, _) = run_case(&argv, &case(dir.path(), &[]), &Jail::open()).unwrap();
         assert_eq!(
             observed.files.keys().collect::<Vec<_>>(),
             ["edit.txt", "made.txt"]
@@ -817,7 +1000,14 @@ mod tests {
         let names: Vec<&str> = env.lines().map(|l| l.split('=').next().unwrap()).collect();
         assert_eq!(
             names,
-            ["HOME", "LC_ALL", "NO_COLOR", "PYTHONHASHSEED", "TZ"]
+            [
+                "HOME",
+                "LC_ALL",
+                "NO_COLOR",
+                "PYTHONHASHSEED",
+                "TMPDIR",
+                "TZ"
+            ]
         );
         let cwd = String::from_utf8(observed.stderr).unwrap();
         assert!(cwd.trim_end().ends_with("/work"), "{cwd}");
@@ -840,7 +1030,7 @@ mod tests {
             "printf '%s|' \"$@\"; cat".into(),
             "sh".into(),
         ];
-        let (observed, _) = run_case(&argv, &c).unwrap();
+        let (observed, _) = run_case(&argv, &c, &Jail::open()).unwrap();
         assert_eq!(
             String::from_utf8(observed.stdout).unwrap(),
             "a b|가|from stdin\n"

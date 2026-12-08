@@ -360,6 +360,10 @@ impl ClaudeCliBackend {
             stdin,
             timeout,
             output_cap: CLAUDE_OUTPUT_CAP,
+            // claude needs its own login, settings and the network; it runs
+            // with every tool off (`--tools ""`) instead.
+            limits: None,
+            confine: None,
         }
     }
 

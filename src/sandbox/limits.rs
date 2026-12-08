@@ -1,0 +1,174 @@
+//! Resource limits set on a child between fork and exec.
+
+use std::fs;
+use std::io;
+
+const MIB: u64 = 1024 * 1024;
+const GIB: u64 = 1024 * MIB;
+
+/// Resource limits for one program run. They hold for the program and every
+/// process it starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    /// Largest file the program may write (`RLIMIT_FSIZE`); a larger write
+    /// ends it with `SIGXFSZ`.
+    pub file_size: u64,
+    /// Largest data segment and private writable memory of one process
+    /// (`RLIMIT_DATA`).
+    pub data: u64,
+    /// How many more tasks (processes and threads) the user may have than
+    /// when the program started (`RLIMIT_NPROC` counts every task of the user).
+    pub tasks_headroom: u64,
+}
+
+impl Limits {
+    /// Case runs: files up to the 64 MiB work folder limit.
+    pub const CASE: Limits = Limits {
+        file_size: 64 * MIB,
+        data: 2 * GIB,
+        tasks_headroom: 256,
+    };
+    /// Builds (an original's build command, cargo): build outputs are larger.
+    pub const BUILD: Limits = Limits {
+        file_size: GIB,
+        data: 2 * GIB,
+        tasks_headroom: 256,
+    };
+
+    /// The limits as `setrlimit` values, never above the current hard limits
+    /// (raising a hard limit needs privileges). Core dumps are off.
+    pub fn prepare(&self) -> io::Result<Prepared> {
+        let tasks = user_tasks()?.saturating_add(self.tasks_headroom);
+        let wanted = [
+            (libc::RLIMIT_FSIZE, self.file_size),
+            (libc::RLIMIT_DATA, self.data),
+            (libc::RLIMIT_NPROC, tasks),
+            (libc::RLIMIT_CORE, 0),
+        ];
+        let mut values = [(
+            0,
+            libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            },
+        ); 4];
+        for (slot, (resource, value)) in values.iter_mut().zip(wanted) {
+            let mut current = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            // SAFETY: `current` is a valid rlimit for the kernel to fill.
+            if unsafe { libc::getrlimit(resource, &mut current) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let value = value.min(current.rlim_max);
+            *slot = (
+                resource,
+                libc::rlimit {
+                    rlim_cur: value,
+                    rlim_max: value,
+                },
+            );
+        }
+        Ok(Prepared { values })
+    }
+}
+
+/// Limits ready to set in a child.
+#[derive(Clone, Copy)]
+pub struct Prepared {
+    values: [(libc::__rlimit_resource_t, libc::rlimit); 4],
+}
+
+impl std::fmt::Debug for Prepared {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut list = f.debug_list();
+        for (resource, value) in &self.values {
+            list.entry(&(resource, value.rlim_cur));
+        }
+        list.finish()
+    }
+}
+
+impl Prepared {
+    /// Sets the limits on the calling process. Runs in the child between fork
+    /// and exec, so it only makes system calls.
+    pub fn apply(&self) -> io::Result<()> {
+        for (resource, value) in &self.values {
+            // SAFETY: `value` is a valid rlimit.
+            if unsafe { libc::setrlimit(*resource, value) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Tasks (threads of every process) whose real user is this process's real
+/// user, from `/proc/<pid>/status`.
+fn user_tasks() -> io::Result<u64> {
+    // SAFETY: getuid cannot fail.
+    let uid = unsafe { libc::getuid() }.to_string();
+    let mut total = 0u64;
+    for entry in fs::read_dir("/proc")?.flatten() {
+        let name = entry.file_name();
+        if !name
+            .to_str()
+            .is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()))
+        {
+            continue;
+        }
+        let Ok(status) = fs::read_to_string(entry.path().join("status")) else {
+            continue;
+        };
+        let mut real_uid = None;
+        let mut threads = None;
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("Uid:") {
+                real_uid = rest.split_whitespace().next();
+            } else if let Some(rest) = line.strip_prefix("Threads:") {
+                threads = rest.trim().parse::<u64>().ok();
+            }
+        }
+        if real_uid == Some(uid.as_str()) {
+            total += threads.unwrap_or(1);
+        }
+    }
+    Ok(total)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prepared_limits_cap_at_the_hard_limits_and_count_own_tasks() {
+        let tasks = user_tasks().unwrap();
+        // This test thread's process alone has at least one task.
+        assert!(tasks >= 1);
+        let prepared = Limits::CASE.prepare().unwrap();
+        let get = |resource| {
+            prepared
+                .values
+                .iter()
+                .find(|(r, _)| *r == resource)
+                .unwrap()
+                .1
+                .rlim_cur
+        };
+        assert!(get(libc::RLIMIT_FSIZE) <= 64 * MIB);
+        assert!(get(libc::RLIMIT_DATA) <= 2 * GIB);
+        assert_eq!(get(libc::RLIMIT_CORE), 0);
+        let mut hard = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: `hard` is a valid rlimit for the kernel to fill.
+        assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NPROC, &mut hard) }, 0);
+        let nproc = get(libc::RLIMIT_NPROC);
+        assert!(
+            nproc == hard.rlim_max || nproc >= tasks + Limits::CASE.tasks_headroom / 2,
+            "{nproc} for {tasks} tasks"
+        );
+    }
+}

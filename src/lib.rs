@@ -31,4 +31,8 @@ pub mod lang;
 pub mod llm;
 pub mod outcome;
 pub mod sample;
+pub mod sandbox;
 pub mod text;
+
+#[cfg(not(target_os = "linux"))]
+compile_error!("rustport runs on Linux only (Landlock, seccomp, /proc)");
