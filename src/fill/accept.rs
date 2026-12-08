@@ -14,6 +14,7 @@ use std::collections::BTreeSet;
 
 use proc_macro2::{Delimiter, Spacing, TokenStream, TokenTree};
 use quote::ToTokens;
+use syn::ext::IdentExt;
 
 use crate::crate_check::{self, ALLOWED_CRATES, ALLOWED_PROCESS_ITEMS};
 use crate::skeleton::{Filled, Skeleton, Slot, slice_lines};
@@ -862,27 +863,30 @@ fn process_in_macro(tokens: TokenStream, in_macro: bool) -> bool {
 }
 
 /// `use std::process::*` and `use std::process::{Command}` style imports.
+/// Names are read without `r#` (`std::r#process` is `std::process`), as the
+/// crate check reads them.
 fn use_problems(tree: &syn::UseTree, prefix: &mut Vec<String>, problems: &mut Vec<String>) {
+    let plain = |ident: &syn::Ident| ident.unraw().to_string();
     match tree {
         syn::UseTree::Path(p) => {
-            prefix.push(p.ident.to_string());
+            prefix.push(plain(&p.ident));
             use_problems(&p.tree, prefix, problems);
             prefix.pop();
         }
         syn::UseTree::Name(n) => {
             // `process::{self}` keeps the module's name; every later
             // `process::Item` path is checked on its own.
+            let name = plain(&n.ident);
             if prefix.last().is_some_and(|l| l == "process")
-                && n.ident != "self"
-                && !ALLOWED_PROCESS_ITEMS.contains(&n.ident.to_string().as_str())
+                && name != "self"
+                && !ALLOWED_PROCESS_ITEMS.contains(&name.as_str())
             {
                 problems.push(format!(
-                    "프로세스를 실행하는 std::process 항목은 쓸 수 없습니다: {}",
-                    n.ident
+                    "프로세스를 실행하는 std::process 항목은 쓸 수 없습니다: {name}"
                 ));
             }
         }
-        syn::UseTree::Rename(r) if r.ident == "self" => {
+        syn::UseTree::Rename(r) if plain(&r.ident) == "self" => {
             if prefix.last().is_some_and(|l| l == "process") {
                 problems.push(format!(
                     "std::process 모듈을 다른 이름으로 가져올 수 없습니다: process::{{self as {}}}",
@@ -891,12 +895,12 @@ fn use_problems(tree: &syn::UseTree, prefix: &mut Vec<String>, problems: &mut Ve
             }
         }
         syn::UseTree::Rename(r) => {
+            let name = plain(&r.ident);
             if prefix.last().is_some_and(|l| l == "process")
-                && !ALLOWED_PROCESS_ITEMS.contains(&r.ident.to_string().as_str())
+                && !ALLOWED_PROCESS_ITEMS.contains(&name.as_str())
             {
                 problems.push(format!(
-                    "프로세스를 실행하는 std::process 항목은 쓸 수 없습니다: {}",
-                    r.ident
+                    "프로세스를 실행하는 std::process 항목은 쓸 수 없습니다: {name}"
                 ));
             }
         }

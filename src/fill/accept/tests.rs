@@ -265,10 +265,18 @@ fn refuses_processes_network_and_file_writes_the_original_does_not_do() {
             "fn total(xs: &[f64]) -> f64 {\n    use std::process::{Command as C};\n    C::new(\"node\").status().ok();\n    xs[0]\n}",
             "std::process 항목은 쓸 수 없습니다: Command",
         ),
-        // A raw identifier is the same name.
+        // A raw identifier is the same name, in paths and in `use` trees.
         (
             "fn total(xs: &[f64]) -> f64 { std::r#process::Command::new(\"node\").status().ok(); xs[0] }",
             "process::Command",
+        ),
+        (
+            "fn total(xs: &[f64]) -> f64 {\n    use std::r#process::{self as P};\n    P::Command::new(\"node\").status().ok();\n    xs[0]\n}",
+            "모듈을 다른 이름으로 가져올 수 없습니다: process::{self as P}",
+        ),
+        (
+            "fn total(xs: &[f64]) -> f64 {\n    use std::r#process::{r#Command as C};\n    C::new(\"node\").status().ok();\n    xs[0]\n}",
+            "std::process 항목은 쓸 수 없습니다: Command",
         ),
         // The crate check would refuse this before the build and stop the
         // whole conversion; here only the function is asked again.
