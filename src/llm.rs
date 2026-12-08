@@ -360,6 +360,10 @@ impl ClaudeCliBackend {
             stdin,
             timeout,
             output_cap: CLAUDE_OUTPUT_CAP,
+            // claude needs its own login, settings and the network; it runs
+            // with every tool off (`--tools ""`) instead.
+            limits: None,
+            confine: None,
         }
     }
 
@@ -392,10 +396,11 @@ impl ClaudeCliBackend {
 
 impl LlmBackend for ClaudeCliBackend {
     fn complete(&self, request: &LlmRequest) -> Result<LlmResponse, LlmError> {
-        // An empty working folder: no project CLAUDE.md or settings apply.
-        let cwd = tempfile::Builder::new()
-            .prefix("rustport-claude-")
-            .tempdir()
+        // An empty working folder under rustport's private temp base: no
+        // project's CLAUDE.md or settings apply, and no folder another account
+        // can write lies on the way up (Claude Code reads CLAUDE.md from every
+        // parent folder). The user's own ~/.claude settings still apply.
+        let cwd = crate::fsutil::temp_dir("rustport-claude-")
             .map_err(|e| LlmError::Spawn(format!("임시 폴더를 만들지 못했습니다: {e}")))?;
         if self.subscription_checked.get().is_none() {
             self.check_subscription(cwd.path())?;

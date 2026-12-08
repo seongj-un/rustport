@@ -4,17 +4,20 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Serialize;
 use tempfile::TempDir;
 
+use crate::crate_check;
 use crate::error::Error;
-use crate::exec::{self, Env, Spec, Stdin};
+use crate::exec::{self, Env, Jail, Spec, Stdin};
 use crate::fsutil::{self, TREE_LIMITS};
 use crate::lang::{self, Lang};
 use crate::outcome::{self, Field, FileProblem, Mismatch};
 use crate::sample::{self, Case, Sample};
+use crate::sandbox::{self, Confinement, Isolation, Limits, Policy, Support};
 use crate::text::{format_millis, millis, show_path, tail_lines};
 
 /// Time limit of an original's `[original] build` command.
@@ -29,44 +32,121 @@ const BUILD_LOG_LINES: usize = 60;
 pub const SCHEMA_VERSION: u32 = 1;
 
 /// The original program, ready to run: `[original] run` with `{src}` and
-/// `{bin}` filled in, plus the temporary folder holding the built binary.
+/// `{bin}` filled in, how its cases run, and the temporary folder holding
+/// the built binary.
 struct Original {
     argv: Vec<OsString>,
+    jail: Jail,
     _build: Option<TempDir>,
 }
 
 fn temp_dir(prefix: &str) -> Result<TempDir, Error> {
-    tempfile::Builder::new()
-        .prefix(prefix)
-        .tempdir()
+    fsutil::temp_dir(prefix)
         .map_err(|e| Error::failed(format!("임시 폴더를 만들지 못했습니다: {e}")))
 }
 
+/// Who wrote the code a command builds and runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Trust {
+    /// The sample and its own `reference-rust`: running a sample already
+    /// means running its `sample.toml` commands.
+    Sample,
+    /// Any other crate (converter output, a user's project).
+    Untrusted,
+}
+
+/// How a command runs programs (`docs/sandbox.md`): confined whenever the
+/// kernel offers Landlock; unconfined only with `--no-sandbox`, or for the
+/// sample's own code when Landlock is missing. Untrusted code without
+/// Landlock is refused. Returns the isolation and a warning to show.
+pub fn choose_isolation(
+    support: &Support,
+    no_sandbox: bool,
+    trust: Trust,
+) -> Result<(Isolation, Option<String>), Error> {
+    if no_sandbox {
+        return Ok((
+            Isolation::Off,
+            Some("경고: --no-sandbox: 격리 없이 실행합니다(자원 상한만 적용)".to_string()),
+        ));
+    }
+    match (support, trust) {
+        (Support::Landlock { abi }, _) => Ok((Isolation::Confined { abi: *abi }, None)),
+        (Support::Missing(why), Trust::Sample) => Ok((
+            Isolation::Off,
+            Some(format!(
+                "경고: 격리를 쓸 수 없어 샘플과 그 reference-rust를 격리 없이 실행합니다: {why}"
+            )),
+        )),
+        (Support::Missing(why), Trust::Untrusted) => Err(Error::usage(format!(
+            "격리를 쓸 수 없어 신뢰하지 않는 크레이트를 빌드하거나 실행하지 않습니다: {why}. 격리 없이 실행하려면 --no-sandbox를 주세요"
+        ))),
+    }
+}
+
+/// Whether `krate` is the sample's own `reference-rust` folder.
+fn is_own_reference(sample_dir: &Path, krate: &Path) -> bool {
+    match (sample_dir.canonicalize(), krate.canonicalize()) {
+        (Ok(sample), Ok(krate)) => krate == sample.join("reference-rust"),
+        _ => false,
+    }
+}
+
+/// How the original's cases run: the system folders, its program and
+/// installation, the sample `src/`, and the built binary's folder.
+fn original_jail(
+    isolation: Isolation,
+    argv: &[OsString],
+    src: &Path,
+    bin_dir: Option<&Path>,
+) -> Jail {
+    let path = sandbox::host_path();
+    let mut policy = Policy::base(Some(&path));
+    policy.read(src);
+    if let Some(program) = argv.first() {
+        policy.program(Some(&path), program);
+    }
+    if let Some(dir) = bin_dir {
+        policy.read_exec(dir);
+    }
+    Jail::new(isolation, policy)
+}
+
 /// Builds the original once (when the sample has a build command) into a
-/// temporary folder, with the same clean environment cases get.
-fn prepare_original(sample: &Sample) -> Result<Original, Error> {
+/// temporary folder, with the same clean environment cases get, the build
+/// resource limits and write access to that folder only.
+fn prepare_original(sample: &Sample, isolation: Isolation) -> Result<Original, Error> {
     let src = sample.src_dir();
     let Some(build) = &sample.build else {
+        let argv = sample::expand(&sample.run, &src, None);
         return Ok(Original {
-            argv: sample::expand(&sample.run, &src, None),
+            jail: original_jail(isolation, &argv, &src, None),
+            argv,
             _build: None,
         });
     };
     let dir = temp_dir("rustport-original-")?;
     let bin_dir = dir.path().join("bin");
     let home = dir.path().join("home");
-    for folder in [&bin_dir, &home] {
+    let tmp = dir.path().join("tmp");
+    for folder in [&bin_dir, &home, &tmp] {
         fs::create_dir(folder)
             .map_err(|e| Error::failed(format!("임시 폴더를 만들지 못했습니다: {e}")))?;
     }
     let bin = bin_dir.join(&sample.name);
+    let argv = sample::expand(build, &src, Some(&bin));
+    let confine = original_jail(isolation, &argv, &src, None)
+        .confine(&[dir.path()])
+        .map_err(|e| Error::failed(e.to_string()))?;
     let spec = Spec {
-        argv: sample::expand(build, &src, Some(&bin)),
+        argv,
         cwd: dir.path().to_path_buf(),
-        env: Env::Clean(exec::case_env(&home, &BTreeMap::new())),
+        env: Env::Clean(exec::case_env(&home, &tmp, &BTreeMap::new())),
         stdin: Stdin::Null,
         timeout: ORIGINAL_BUILD_TIMEOUT,
         output_cap: BUILD_OUTPUT_CAP,
+        limits: Some(Limits::BUILD),
+        confine,
     };
     let output = exec::run(&spec)
         .map_err(|e| Error::failed(format!("원본 빌드 명령이 끝나지 않았습니다: {e}")))?;
@@ -79,15 +159,19 @@ fn prepare_original(sample: &Sample) -> Result<Original, Error> {
         ))
         .with_log(tail_lines(&log, BUILD_LOG_LINES)));
     }
+    let argv = sample::expand(&sample.run, &src, Some(&bin));
     Ok(Original {
-        argv: sample::expand(&sample.run, &src, Some(&bin)),
+        jail: original_jail(isolation, &argv, &src, Some(&bin_dir)),
+        argv,
         _build: Some(dir),
     })
 }
 
-/// A built Rust binary and the folders and lock it depends on.
+/// A built Rust binary, how its cases run (the system folders and the
+/// binary itself), and the folders and lock it depends on.
 struct RustBinary {
     path: PathBuf,
+    jail: Jail,
     _copy: TempDir,
     _target: Option<TempDir>,
     _lock: Option<File>,
@@ -161,26 +245,92 @@ fn prepare_target_dir(dir: &Path) -> Result<PathBuf, Error> {
     Ok(dir)
 }
 
-/// `cargo <args>` run in `cwd` with this process's environment, minus the
-/// variables that would move the build output somewhere else.
-fn cargo_spec(args: Vec<OsString>, cwd: &Path) -> Spec {
+/// Host variables cargo gets: only those that locate the Rust installation
+/// and the job count. Every other host value stays out, because
+/// `env!`/`option_env!` (and build scripts) would bake it into the binary.
+const CARGO_ENV_PASS: &[&str] = &[
+    "HOME",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+    "RUSTUP_TOOLCHAIN",
+    "CARGO_BUILD_JOBS",
+];
+
+/// The clean environment of every cargo run (`docs/sandbox.md`).
+fn cargo_env(tmp: &Path) -> Vec<(OsString, OsString)> {
+    let mut env: Vec<(OsString, OsString)> = vec![
+        ("PATH".into(), sandbox::host_path()),
+        ("LC_ALL".into(), "C.UTF-8".into()),
+        ("TMPDIR".into(), tmp.into()),
+        // An empty value turns off a compiler wrapper (sccache) from the
+        // user's cargo settings: it would talk to a server outside the sandbox.
+        ("RUSTC_WRAPPER".into(), OsString::new()),
+    ];
+    for name in CARGO_ENV_PASS {
+        if let Some(value) = std::env::var_os(name) {
+            env.push(((*name).into(), value));
+        }
+    }
+    env
+}
+
+/// `cargo <args>` run in `cwd` with the clean cargo environment, the build
+/// resource limits and `confine`.
+fn cargo_spec(
+    args: Vec<OsString>,
+    cwd: &Path,
+    tmp: &Path,
+    confine: Option<Arc<Confinement>>,
+) -> Spec {
     let mut argv: Vec<OsString> = vec!["cargo".into()];
     argv.extend(args);
     Spec {
         argv,
         cwd: cwd.to_path_buf(),
-        env: Env::Inherit {
-            remove: vec![
-                "CARGO_TARGET_DIR",
-                "CARGO_BUILD_TARGET",
-                "CARGO_BUILD_TARGET_DIR",
-            ],
-            remove_prefixes: vec![],
-        },
+        env: Env::Clean(cargo_env(tmp)),
         stdin: Stdin::Null,
         timeout: RUST_BUILD_TIMEOUT,
         output_cap: BUILD_OUTPUT_CAP,
+        limits: Some(Limits::BUILD),
+        confine,
     }
+}
+
+/// Runs a cargo step and turns a failure into an error with cargo's output.
+fn cargo_step(spec: &Spec, what: &str) -> Result<(), Error> {
+    let output = exec::run(spec)
+        .map_err(|e| Error::failed(format!("{what}이(가) 끝나지 않았습니다: {e}")))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    Err(Error::failed(format!(
+        "{what}에 실패했습니다(cargo 종료 코드 {})",
+        exec::describe_status(&output.status)
+    ))
+    .with_log(tail_lines(&output.stderr, BUILD_LOG_LINES)))
+}
+
+/// Adds an empty `[workspace]` table to the copied manifest when it has
+/// none, so cargo treats the copy as its own workspace root instead of
+/// looking for a workspace `Cargo.toml` in the folders above it.
+fn make_workspace_root(manifest: &Path) -> Result<(), Error> {
+    let text = sample::read_toml(manifest, "Cargo.toml").map_err(|e| Error::failed(e.message()))?;
+    let table: toml::Table = sample::parse_toml(manifest, &text, "Cargo.toml")
+        .map_err(|e| Error::failed(e.message()))?;
+    if table.contains_key("workspace") {
+        return Ok(());
+    }
+    let mut text = text;
+    if !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str("\n[workspace]\n");
+    fs::write(manifest, text).map_err(|e| {
+        Error::failed(format!(
+            "Cargo.toml 사본을 고치지 못했습니다: {}: {e}",
+            show_path(manifest)
+        ))
+    })
 }
 
 /// The `[package] name` of a crate manifest.
@@ -208,12 +358,23 @@ fn package_name(manifest: &Path) -> Result<String, Error> {
 /// `Cargo.lock` or `target/` lands in the crate folder) into `target_dir`, or
 /// into a fresh temporary folder when none is given.
 ///
+/// Outside the sandbox cargo only writes `Cargo.lock` when the crate has none
+/// and downloads dependencies (`cargo fetch`); no crate code runs then. The
+/// build itself runs confined, offline and locked (`--frozen`), with read
+/// access to the copy and the Rust installation and write access to the
+/// target folder and a temporary folder only.
+///
 /// A given target folder is reused for dependency builds and locked for the
 /// whole compare, so two compares never share it at once. Every copy of a
 /// package with the same name builds to the same place there, and cargo judges
 /// freshness by file times, so the package's own outputs are cleaned first:
 /// the binary that runs is always built from this crate.
-fn build_rust(crate_dir: &Path, target_dir: Option<&Path>, bin: &str) -> Result<RustBinary, Error> {
+fn build_rust(
+    crate_dir: &Path,
+    target_dir: Option<&Path>,
+    bin: &str,
+    isolation: Isolation,
+) -> Result<RustBinary, Error> {
     let (target, target_tmp, lock) = match target_dir {
         Some(dir) => {
             let fail = |e: std::io::Error| {
@@ -238,28 +399,76 @@ fn build_rust(crate_dir: &Path, target_dir: Option<&Path>, bin: &str) -> Result<
     };
     // Copy only once the target folder is ours, so no other build lands
     // between the copy and the build.
-    let copy = temp_dir("rustport-crate-")?;
-    fsutil::copy_tree(crate_dir, copy.path(), TREE_LIMITS, &["target", ".git"]).map_err(|e| {
+    let work = temp_dir("rustport-crate-")?;
+    let copy = work.path().join("crate");
+    let tmp = work.path().join("tmp");
+    fs::create_dir(&tmp)
+        .map_err(|e| Error::failed(format!("임시 폴더를 만들지 못했습니다: {e}")))?;
+    fsutil::copy_tree(crate_dir, &copy, TREE_LIMITS, &["target", ".git"]).map_err(|e| {
         Error::failed(format!(
             "Rust 크레이트를 임시 폴더로 복사하지 못했습니다: {e}"
         ))
     })?;
-    let manifest = copy.path().join("Cargo.toml");
+    // The copy is what gets built, so the copy is what gets checked.
+    let checked = crate_check::check(&copy).map_err(|problems| {
+        Error::failed(format!(
+            "Rust 크레이트를 빌드하지 않았습니다: 빌드 전 검사에서 허용하지 않는 내용이 {}개 나왔습니다(docs/sandbox.md): {}",
+            problems.len(),
+            show_path(crate_dir)
+        ))
+        .with_log(problems.join("\n"))
+    })?;
+    let manifest = copy.join("Cargo.toml");
+    make_workspace_root(&manifest)?;
+    let manifest_args = || -> Vec<OsString> {
+        vec![
+            "--color".into(),
+            "never".into(),
+            "--manifest-path".into(),
+            manifest.clone().into(),
+        ]
+    };
+
+    // Unconfined, no crate code: the lock file and the downloads.
+    if !copy.join("Cargo.lock").exists() {
+        let mut offline: Vec<OsString> = vec!["generate-lockfile".into(), "--offline".into()];
+        offline.extend(manifest_args());
+        if cargo_step(&cargo_spec(offline, &copy, &tmp, None), "Cargo.lock 만들기").is_err() {
+            let mut online: Vec<OsString> = vec!["generate-lockfile".into()];
+            online.extend(manifest_args());
+            cargo_step(&cargo_spec(online, &copy, &tmp, None), "Cargo.lock 만들기")?;
+        }
+    }
+    if !checked.dependencies.is_empty() {
+        let mut fetch: Vec<OsString> = vec!["fetch".into(), "--locked".into()];
+        fetch.extend(manifest_args());
+        cargo_step(
+            &cargo_spec(fetch, &copy, &tmp, None),
+            "의존성 내려받기(cargo fetch)",
+        )?;
+    }
+
+    // Confined: cleaning and building.
+    let (cargo_home, rustup_home) = sandbox::rust_homes();
+    let path_var = sandbox::host_path();
+    let mut policy = Policy::base(Some(&path_var));
+    policy.read(&copy);
+    policy.program(Some(&path_var), "cargo".as_ref());
+    if let (Some(cargo_home), Some(rustup_home)) = (&cargo_home, &rustup_home) {
+        policy.toolchain(cargo_home, rustup_home);
+    }
+    let confine = Jail::new(isolation, policy)
+        .confine(&[&target, &tmp])
+        .map_err(|e| Error::failed(e.to_string()))?;
     // No --quiet: it also hides cargo's own error messages.
-    let common: Vec<OsString> = vec![
-        "--release".into(),
-        "--color".into(),
-        "never".into(),
-        "--manifest-path".into(),
-        manifest.clone().into(),
-        "--target-dir".into(),
-        target.clone().into(),
-    ];
+    let mut common: Vec<OsString> = vec!["--release".into(), "--frozen".into()];
+    common.extend(manifest_args());
+    common.extend(["--target-dir".into(), target.clone().into()]);
     if target_tmp.is_none() {
         let mut args: Vec<OsString> =
             vec!["clean".into(), "-p".into(), package_name(&manifest)?.into()];
         args.extend(common.iter().cloned());
-        let output = exec::run(&cargo_spec(args, copy.path()))
+        let output = exec::run(&cargo_spec(args, &copy, &tmp, confine.clone()))
             .map_err(|e| Error::failed(format!("cargo clean이 끝나지 않았습니다: {e}")))?;
         if !output.status.success() {
             return Err(Error::failed(format!(
@@ -272,7 +481,7 @@ fn build_rust(crate_dir: &Path, target_dir: Option<&Path>, bin: &str) -> Result<
     }
     let mut args: Vec<OsString> = vec!["build".into()];
     args.extend(common);
-    let spec = cargo_spec(args, copy.path());
+    let spec = cargo_spec(args, &copy, &tmp, confine);
     // A crate whose binary has another name must not find an earlier crate's
     // binary under this name.
     let path = target.join("release").join(bin);
@@ -302,9 +511,13 @@ fn build_rust(crate_dir: &Path, target_dir: Option<&Path>, bin: &str) -> Result<
             show_path(&path)
         )));
     }
+    let path_var = sandbox::host_path();
+    let mut policy = Policy::base(Some(&path_var));
+    policy.read_exec(&path);
     Ok(RustBinary {
+        jail: Jail::new(isolation, policy),
         path,
-        _copy: copy,
+        _copy: work,
         _target: target_tmp,
         _lock: lock,
     })
@@ -386,9 +599,13 @@ fn print_mismatches(mismatches: &[Mismatch], sides: &Sides) {
 /// twice and writes `expected/` only when both runs agree. With `check`,
 /// writes nothing and compares one run against the stored `expected/`.
 /// Returns whether every case succeeded.
-pub fn record(sample_dir: &Path, check: bool) -> Result<bool, Error> {
+pub fn record(sample_dir: &Path, check: bool, no_sandbox: bool) -> Result<bool, Error> {
     let sample = sample::load(sample_dir)?;
-    let original = prepare_original(&sample)?;
+    let (isolation, warning) = choose_isolation(sandbox::support(), no_sandbox, Trust::Sample)?;
+    if let Some(warning) = warning {
+        note!("{warning}");
+    }
+    let original = prepare_original(&sample, isolation)?;
     say!(
         "샘플: {} ({}), 케이스 {}개, {}",
         sample.name,
@@ -400,12 +617,14 @@ pub fn record(sample_dir: &Path, check: bool) -> Result<bool, Error> {
             "기대 결과를 기록합니다"
         }
     );
+    say!("격리: {isolation}");
     let mut good = 0;
+    let mut suspects = Vec::new();
     for case in &sample.cases {
         let ok = if check {
-            check_case(case, &original)
+            check_case(case, &original, &mut suspects)
         } else {
-            record_case(case, &original)?
+            record_case(case, &original, &mut suspects)?
         };
         if ok {
             good += 1;
@@ -417,10 +636,43 @@ pub fn record(sample_dir: &Path, check: bool) -> Result<bool, Error> {
     } else {
         say!("결과: {good}/{total} 케이스를 기록했습니다");
     }
+    if !suspects.is_empty() {
+        note!(
+            "rustport: 경고: 원본 출력에 권한 거절(Permission denied, Operation not permitted)이나 SIGXFSZ 종료가 있습니다. 격리나 자원 상한 때문일 수 있으니 기대 결과를 확인하세요: {}",
+            suspects.join(", ")
+        );
+    }
     Ok(good == total)
 }
 
-fn check_case(case: &Case, original: &Original) -> bool {
+/// Whether a run's result looks like the sandbox or a resource limit got in
+/// its way rather than the program's own behavior: a refusal message on
+/// either stream, or an end by `SIGXFSZ`. Such a result would become the
+/// expected one without anyone noticing.
+fn looks_confined(observed: &outcome::Observed) -> bool {
+    [&observed.stdout, &observed.stderr]
+        .iter()
+        .any(|stream| mentions_refusal(stream))
+        || observed.exit == format!("signal {}", libc::SIGXFSZ)
+}
+
+/// A refusal in any wording: C, Python and Rust write `Permission denied`
+/// and `Operation not permitted`, Node (libuv) writes them in lower case
+/// after the error code (`EACCES: permission denied, open ...`, `kill
+/// EPERM`).
+fn mentions_refusal(text: &[u8]) -> bool {
+    let has = |needle: &[u8]| text.windows(needle.len()).any(|w| w == needle);
+    let has_folded = |needle: &[u8]| {
+        text.windows(needle.len())
+            .any(|w| w.eq_ignore_ascii_case(needle))
+    };
+    has_folded(b"permission denied")
+        || has_folded(b"operation not permitted")
+        || has(b"EACCES")
+        || has(b"EPERM")
+}
+
+fn check_case(case: &Case, original: &Original, suspects: &mut Vec<String>) -> bool {
     let expected = match outcome::read_expected(case) {
         Ok(expected) => expected,
         Err(e) => {
@@ -428,8 +680,11 @@ fn check_case(case: &Case, original: &Original) -> bool {
             return false;
         }
     };
-    match exec::run_case(&original.argv, case) {
+    match exec::run_case(&original.argv, case, &original.jail) {
         Ok((observed, time)) => {
+            if looks_confined(&observed) {
+                suspects.push(case.name.clone());
+            }
             let mismatches = outcome::compare(&expected, &observed, case.stderr);
             if mismatches.is_empty() {
                 say!("일치  {:<24} 원본 {}", case.name, format_millis(time));
@@ -447,9 +702,13 @@ fn check_case(case: &Case, original: &Original) -> bool {
     }
 }
 
-fn record_case(case: &Case, original: &Original) -> Result<bool, Error> {
-    let runs = exec::run_case(&original.argv, case)
-        .and_then(|first| Ok((first, exec::run_case(&original.argv, case)?)));
+fn record_case(
+    case: &Case,
+    original: &Original,
+    suspects: &mut Vec<String>,
+) -> Result<bool, Error> {
+    let run = || exec::run_case(&original.argv, case, &original.jail);
+    let runs = run().and_then(|first| Ok((first, run()?)));
     let ((first, time), (second, _)) = match runs {
         Ok(runs) => runs,
         Err(e) => {
@@ -457,6 +716,9 @@ fn record_case(case: &Case, original: &Original) -> Result<bool, Error> {
             return Ok(false);
         }
     };
+    if looks_confined(&first) {
+        suspects.push(case.name.clone());
+    }
     let mismatches = outcome::compare(&first, &second, case.stderr);
     if !mismatches.is_empty() {
         say!(
@@ -478,6 +740,7 @@ pub struct CompareOptions {
     pub rust: PathBuf,
     pub json: bool,
     pub target_dir: Option<PathBuf>,
+    pub no_sandbox: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -553,12 +816,21 @@ struct JsonSummary {
 pub fn compare(options: &CompareOptions) -> Result<bool, Error> {
     let sample = sample::load(&options.sample)?;
     check_crate_dir(&options.rust)?;
+    let trust = if is_own_reference(&options.sample, &options.rust) {
+        Trust::Sample
+    } else {
+        Trust::Untrusted
+    };
+    let (isolation, warning) = choose_isolation(sandbox::support(), options.no_sandbox, trust)?;
     let target_dir = options
         .target_dir
         .as_deref()
         .map(prepare_target_dir)
         .transpose()?;
-    let original = prepare_original(&sample)?;
+    if let Some(warning) = warning {
+        note!("{warning}");
+    }
+    let original = prepare_original(&sample, isolation)?;
     if !options.json {
         say!(
             "샘플: {} ({}), 케이스 {}개",
@@ -567,8 +839,15 @@ pub fn compare(options: &CompareOptions) -> Result<bool, Error> {
             sample.cases.len()
         );
         say!("Rust 크레이트: {}", show_path(&options.rust));
+        say!("격리: {isolation}");
     }
-    let rust = match build_rust(&options.rust, target_dir.as_deref(), &sample.rust_bin) {
+    let built = build_rust(
+        &options.rust,
+        target_dir.as_deref(),
+        &sample.rust_bin,
+        isolation,
+    );
+    let rust = match built {
         Ok(binary) => Some(binary),
         Err(e) => {
             e.print();
@@ -602,7 +881,7 @@ pub fn compare(options: &CompareOptions) -> Result<bool, Error> {
 }
 
 fn compare_case(case: &Case, original: &Original, rust: Option<&RustBinary>) -> CaseReport {
-    let original_time = match exec::run_case(&original.argv, case) {
+    let original_time = match exec::run_case(&original.argv, case, &original.jail) {
         Ok((_, time)) => Some(time),
         Err(e) => {
             note!("경고  {}  원본 실행 시간을 재지 못했습니다: {e}", case.name);
@@ -628,7 +907,7 @@ fn compare_case(case: &Case, original: &Original, rust: Option<&RustBinary>) -> 
         report.error = Some("Rust 크레이트를 빌드하지 못해 실행하지 않았습니다".to_string());
         return report;
     };
-    match exec::run_case(&[rust.path.clone().into_os_string()], case) {
+    match exec::run_case(&[rust.path.clone().into_os_string()], case, &rust.jail) {
         Ok((observed, time)) => {
             report.rust = Some(time);
             report.mismatches = outcome::compare(&expected, &observed, case.stderr);
@@ -732,4 +1011,83 @@ pub fn convert(project: &Path, out: &Path, lang: Option<Lang>) -> Result<(), Err
     Err(Error::failed(format!(
         "0단계에서는 아직 변환을 지원하지 않습니다(언어: {lang})"
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::ErrorKind;
+
+    #[test]
+    fn refusals_are_found_in_every_runtime_wording() {
+        for text in [
+            "cat: /x: Permission denied\n",
+            "PermissionError: [Errno 13] Permission denied: '/x'\n",
+            "Error: EACCES: permission denied, open '/x'\n",
+            "EPERM: operation not permitted, chmod '/x'\n",
+            "Error: kill EPERM\n",
+            "kill: Operation not permitted\n",
+        ] {
+            assert!(mentions_refusal(text.as_bytes()), "{text}");
+        }
+        for text in ["no such file\n", "permitted\n", "denied\n", "eperm\n"] {
+            assert!(!mentions_refusal(text.as_bytes()), "{text}");
+        }
+    }
+
+    #[test]
+    fn isolation_follows_support_trust_and_the_flag() {
+        let ready = Support::Landlock { abi: 4 };
+        let missing = Support::Missing("커널에 Landlock이 없습니다".to_string());
+        for trust in [Trust::Sample, Trust::Untrusted] {
+            assert_eq!(
+                choose_isolation(&ready, false, trust).unwrap(),
+                (Isolation::Confined { abi: 4 }, None)
+            );
+            let (isolation, warning) = choose_isolation(&ready, true, trust).unwrap();
+            assert_eq!(isolation, Isolation::Off);
+            assert!(warning.unwrap().contains("--no-sandbox"));
+            let (isolation, warning) = choose_isolation(&missing, true, trust).unwrap();
+            assert_eq!(isolation, Isolation::Off);
+            assert!(warning.is_some());
+        }
+        let (isolation, warning) = choose_isolation(&missing, false, Trust::Sample).unwrap();
+        assert_eq!(isolation, Isolation::Off);
+        assert!(warning.unwrap().contains("Landlock이 없습니다"));
+        let err = choose_isolation(&missing, false, Trust::Untrusted).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Usage);
+        assert!(err.message().contains("--no-sandbox"), "{}", err.message());
+    }
+
+    #[test]
+    fn only_the_samples_own_reference_crate_is_trusted() {
+        let dir = tempfile::tempdir().unwrap();
+        let sample = dir.path().join("s");
+        fs::create_dir_all(sample.join("reference-rust")).unwrap();
+        fs::create_dir_all(dir.path().join("other/reference-rust")).unwrap();
+        assert!(is_own_reference(&sample, &sample.join("reference-rust")));
+        assert!(is_own_reference(
+            &sample.join("."),
+            &sample.join("../s/reference-rust")
+        ));
+        assert!(!is_own_reference(
+            &sample,
+            &dir.path().join("other/reference-rust")
+        ));
+        assert!(!is_own_reference(&sample, &sample));
+        assert!(!is_own_reference(&sample, &dir.path().join("missing")));
+    }
+
+    #[test]
+    fn copied_manifests_become_their_own_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = dir.path().join("Cargo.toml");
+        fs::write(&manifest, "[package]\nname = \"x\"\nversion = \"0.1.0\"").unwrap();
+        make_workspace_root(&manifest).unwrap();
+        let text = fs::read_to_string(&manifest).unwrap();
+        let table: toml::Table = toml::from_str(&text).unwrap();
+        assert!(table["workspace"].as_table().unwrap().is_empty());
+        make_workspace_root(&manifest).unwrap();
+        assert_eq!(fs::read_to_string(&manifest).unwrap(), text);
+    }
 }

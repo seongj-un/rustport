@@ -139,6 +139,11 @@ fn record_writes_expected_results_of_the_original() {
         "{text}"
     );
     assert!(text.contains("결과: 1/2 케이스를 기록했습니다"), "{text}");
+    assert!(
+        !stderr_text(&out).contains("권한 거절"),
+        "{}",
+        stderr_text(&out)
+    );
 
     let expected = sample.join("cases/main/expected");
     let read = |name: &str| fs::read_to_string(expected.join(name)).unwrap();
@@ -179,6 +184,93 @@ fn record_writes_expected_results_of_the_original() {
     let text = stdout_text(&stale);
     assert!(text.contains("다름  main"), "{text}");
     assert!(text.contains("stdout: 2번째 줄부터 다릅니다"), "{text}");
+}
+
+#[test]
+fn record_warns_when_the_sandbox_may_have_shaped_the_original() {
+    let tmp = tempfile::tempdir().unwrap();
+    let outside = tmp.path().join("outside.txt");
+    fs::write(&outside, "outside\n").unwrap();
+    let sample = tmp.path().join("shell");
+    write(
+        &sample.join("sample.toml"),
+        "name = \"shell\"\nlang = \"c\"\ndescription = \"test sample\"\n\n[original]\nrun = [\"sh\", \"{src}/main.sh\"]\n\n[rust]\nbin = \"shell\"\n",
+    );
+    write(&sample.join("src/main.sh"), "cat \"$@\"\n");
+    // Reads a file outside the run: refused inside the sandbox.
+    write(
+        &sample.join("cases/reads-outside/case.toml"),
+        &format!("args = [{:?}]\n", outside.display().to_string()),
+    );
+    // Reads its stdin file through /dev/stdin: fine since stdin is copied.
+    write(
+        &sample.join("cases/dev-stdin/case.toml"),
+        "args = [\"/dev/stdin\"]\nstdin = \"in.txt\"\n",
+    );
+    write(&sample.join("cases/dev-stdin/in.txt"), "via path\n");
+
+    let out = rustport().arg("record").arg(&sample).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stdout_text(&out));
+    let warning = stderr_text(&out);
+    assert!(
+        warning.contains("격리나 자원 상한 때문일 수 있으니"),
+        "{warning}"
+    );
+    assert!(warning.contains("reads-outside"), "{warning}");
+    assert!(!warning.contains("dev-stdin"), "{warning}");
+    let read = |case: &str, name: &str| {
+        fs::read_to_string(sample.join("cases").join(case).join("expected").join(name)).unwrap()
+    };
+    assert_eq!(read("dev-stdin", "stdout"), "via path\n");
+    assert!(read("reads-outside", "stderr").contains("Permission denied"));
+
+    // --check warns the same way.
+    let check = rustport()
+        .arg("record")
+        .arg(&sample)
+        .arg("--check")
+        .output()
+        .unwrap();
+    assert_eq!(check.status.code(), Some(0), "{}", stdout_text(&check));
+    assert!(stderr_text(&check).contains("reads-outside"));
+}
+
+#[test]
+fn record_warns_on_node_refusals_too() {
+    // Node (libuv) words refusals in lower case after the error code:
+    // `EACCES: permission denied, open '...'`.
+    let tmp = tempfile::tempdir().unwrap();
+    let outside = tmp.path().join("outside.txt");
+    fs::write(&outside, "outside\n").unwrap();
+    let sample = tmp.path().join("node-reader");
+    write(
+        &sample.join("sample.toml"),
+        "name = \"node-reader\"\nlang = \"ts\"\ndescription = \"test sample\"\n\n[original]\nrun = [\"node\", \"{src}/main.mjs\"]\n\n[rust]\nbin = \"node-reader\"\n",
+    );
+    write(
+        &sample.join("src/main.mjs"),
+        "import { readFileSync } from \"node:fs\";\ntry {\n  process.stdout.write(readFileSync(process.argv[2], \"utf8\"));\n} catch (err) {\n  process.stderr.write(`${err.message}\\n`);\n  process.exitCode = 1;\n}\n",
+    );
+    write(
+        &sample.join("cases/reads-outside/case.toml"),
+        &format!("args = [{:?}]\n", outside.display().to_string()),
+    );
+    let out = rustport().arg("record").arg(&sample).output().unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}{}",
+        stdout_text(&out),
+        stderr_text(&out)
+    );
+    let stored = fs::read_to_string(sample.join("cases/reads-outside/expected/stderr")).unwrap();
+    assert!(stored.starts_with("EACCES: permission denied"), "{stored}");
+    let warning = stderr_text(&out);
+    assert!(
+        warning.contains("격리나 자원 상한 때문일 수 있으니"),
+        "{warning}"
+    );
+    assert!(warning.contains("reads-outside"), "{warning}");
 }
 
 #[test]
@@ -476,6 +568,45 @@ fn compare_reports_a_failed_build() {
 }
 
 #[test]
+fn compare_checks_crates_before_building_them() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sample = mini_sample(tmp.path(), "args = []\n");
+    record_ok(&sample);
+    let marker = tmp.path().join("build-script-ran");
+    let scripted = mini_crate(tmp.path(), "scripted", &variant_main(GOOD));
+    write(
+        &scripted.join("build.rs"),
+        &format!(
+            "fn main() {{ std::fs::write({:?}, \"x\").unwrap(); }}\n",
+            marker.display().to_string()
+        ),
+    );
+    let renamed = mini_crate(tmp.path(), "renamed", &variant_main(GOOD));
+    let manifest = fs::read_to_string(renamed.join("Cargo.toml")).unwrap();
+    write(
+        &renamed.join("Cargo.toml"),
+        &manifest.replace(
+            "[workspace]",
+            "[dependencies]\nclap = { package = \"libc\", version = \"0.2\" }\n\n[workspace]",
+        ),
+    );
+    for (krate, reason) in [
+        (&scripted, "build.rs"),
+        (&renamed, "clap(실제 크레이트 libc)"),
+    ] {
+        let out = compare_json(&sample, krate);
+        assert_eq!(out.status.code(), Some(1), "{}", stderr_text(&out));
+        let err = stderr_text(&out);
+        assert!(err.contains("빌드 전 검사"), "{err}");
+        assert!(err.contains(reason), "{err}");
+        let report = parse_report(&out);
+        assert_eq!(report["cases"][0]["status"], "error");
+        assert_eq!(report["summary"], json!({"passed": 0, "total": 1}));
+    }
+    assert!(!marker.exists(), "the build script ran");
+}
+
+#[test]
 fn bad_input_exits_with_code_2_and_one_korean_line() {
     let tmp = tempfile::tempdir().unwrap();
     let sample = mini_sample(tmp.path(), "args = []\n");
@@ -613,23 +744,48 @@ fn runs_leave_nothing_outside_their_temp_folders() {
     record_ok(&sample);
     let krate = mini_crate(tmp.path(), "good", &variant_main(GOOD));
     let own_tmp = tmp.path().join("tmp");
+    let cache = tmp.path().join("cache");
     let cwd = tmp.path().join("cwd");
     fs::create_dir(&own_tmp).unwrap();
     fs::create_dir(&cwd).unwrap();
+    // A second sample whose original has a build step: its build gets a
+    // temporary folder of its own.
+    let built = mini_sample(&tmp.path().join("b"), "args = []\n");
+    let toml = fs::read_to_string(built.join("sample.toml")).unwrap();
+    write(
+        &built.join("sample.toml"),
+        &toml.replace(
+            "run = [\"python3\", \"-B\", \"{src}/main.py\"]",
+            "build = [\"cp\", \"{src}/main.py\", \"{bin}\"]\nrun = [\"python3\", \"-B\", \"{bin}\"]",
+        ),
+    );
+    record_ok(&built);
+    let target = tmp.path().join("target");
     let sample_before = tree(&sample);
+    let built_before = tree(&built);
     let crate_before = tree(&krate);
 
-    let runs: [&[&str]; 3] = [&["record", "--check"], &["compare"], &["compare", "--json"]];
-    for extra in runs {
+    let target_arg = target.display().to_string();
+    let runs: [(&Path, &[&str]); 6] = [
+        (&sample, &["record", "--check"]),
+        // No --target-dir: the build goes to a fresh temporary folder.
+        (&sample, &["compare"]),
+        (&sample, &["compare", "--json"]),
+        (&built, &["record", "--check"]),
+        // With --target-dir: the crate copy and cargo's TMPDIR are temporary.
+        (&built, &["compare", "--target-dir", &target_arg]),
+        (&built, &["compare", "--json", "--target-dir", &target_arg]),
+    ];
+    for (sample, extra) in runs {
         let mut command = rustport();
-        command.arg(extra[0]).arg(&sample).args(&extra[1..]);
+        command.arg(extra[0]).arg(sample).args(&extra[1..]);
         if extra[0] == "compare" {
-            // No --target-dir: the build goes to a fresh temporary folder.
             command.arg("--rust").arg(&krate);
         }
         let out = command
             .current_dir(&cwd)
             .env("TMPDIR", &own_tmp)
+            .env("XDG_CACHE_HOME", &cache)
             .output()
             .unwrap();
         assert_eq!(
@@ -643,6 +799,12 @@ fn runs_leave_nothing_outside_their_temp_folders() {
 
     assert_eq!(tree(&sample), sample_before, "the sample folder changed");
     assert_eq!(
+        tree(&built),
+        built_before,
+        "the built sample folder changed"
+    );
+    assert!(target.join("CACHEDIR.TAG").is_file());
+    assert_eq!(
         tree(&krate),
         crate_before,
         "the crate folder changed (Cargo.lock, target/)"
@@ -653,6 +815,21 @@ fn runs_leave_nothing_outside_their_temp_folders() {
         "files left in the working folder"
     );
     let left: Vec<_> = fs::read_dir(&own_tmp)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert!(left.is_empty(), "files left in TMPDIR: {left:?}");
+    assert_temp_base_empty(&cache);
+}
+
+/// rustport's temporary folders live in `<XDG_CACHE_HOME>/rustport/tmp`
+/// (0700); after a run that folder must be empty.
+fn assert_temp_base_empty(cache: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let base = cache.join("rustport/tmp");
+    let mode = fs::metadata(&base).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o700, "{}", base.display());
+    let left: Vec<_> = fs::read_dir(&base)
         .unwrap()
         .map(|e| e.unwrap().file_name())
         .collect();

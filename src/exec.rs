@@ -1,5 +1,13 @@
 //! Running a program with a chosen environment, a time limit and capped
 //! output, and running one case of a sample in a fresh work folder.
+//!
+//! Every child process of rustport is started through [`run`] (directly or
+//! through [`run_case`]); nothing else may spawn one. rustport is a child
+//! subreaper, and after each run it kills and reaps every child that no
+//! running [`run`] is waiting for, as an orphan the program left behind. A
+//! child started with `std::process::Command` elsewhere is such a child and
+//! may be killed at any moment. To run something without confinement, leave
+//! [`Spec::confine`] `None` (`docs/sandbox.md`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
@@ -10,12 +18,14 @@ use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex, MutexGuard, Once, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::fsutil::{self, TREE_LIMITS, WalkError};
 use crate::outcome::Observed;
 use crate::sample::Case;
+use crate::sandbox::{Confinement, Isolation, Limits, Policy, Stage};
 use crate::text::escape_controls;
 
 /// Largest stdout or stderr kept from one run (16 MiB).
@@ -58,6 +68,67 @@ pub struct Spec {
     pub timeout: Duration,
     /// Largest stdout and largest stderr kept; a run that writes more is stopped.
     pub output_cap: usize,
+    /// Resource limits for the program and everything it starts.
+    pub limits: Option<Limits>,
+    /// Landlock rules and the seccomp filter, entered before the program starts.
+    pub confine: Option<Arc<Confinement>>,
+}
+
+/// How the programs of one command run: confined with a Landlock ABI, or
+/// not, and what they may read besides the system folders.
+#[derive(Debug, Clone)]
+pub struct Jail {
+    abi: Option<u32>,
+    policy: Policy,
+}
+
+impl Jail {
+    /// Programs under `isolation`, allowed `policy` plus their own work
+    /// folders.
+    pub fn new(isolation: Isolation, policy: Policy) -> Jail {
+        Jail {
+            abi: match isolation {
+                Isolation::Confined { abi } => Some(abi),
+                Isolation::Off => None,
+            },
+            policy,
+        }
+    }
+
+    /// No confinement (resource limits still apply).
+    pub fn open() -> Jail {
+        Jail {
+            abi: None,
+            policy: Policy::default(),
+        }
+    }
+
+    pub fn is_confined(&self) -> bool {
+        self.abi.is_some()
+    }
+
+    /// The confinement for one build (an original's build command, cargo, a
+    /// frontend) that may write in `write` folders.
+    pub fn confine(&self, write: &[&Path]) -> io::Result<Option<Arc<Confinement>>> {
+        self.confine_for(write, Stage::Build)
+    }
+
+    /// The confinement for one case run that may write in `write` folders:
+    /// mode changes succeed without doing anything (`docs/sandbox.md`).
+    pub fn confine_case(&self, write: &[&Path]) -> io::Result<Option<Arc<Confinement>>> {
+        self.confine_for(write, Stage::Case)
+    }
+
+    fn confine_for(&self, write: &[&Path], stage: Stage) -> io::Result<Option<Arc<Confinement>>> {
+        let Some(abi) = self.abi else {
+            return Ok(None);
+        };
+        let mut policy = self.policy.clone();
+        for dir in write {
+            policy.write(dir);
+        }
+        policy.confine(abi, stage).map(|c| Some(Arc::new(c)))
+    }
 }
 
 /// What a finished run produced.
@@ -128,9 +199,133 @@ impl Stream {
 }
 
 enum Event {
-    Exited(io::Result<ExitStatus>),
+    /// The child's status and when it exited.
+    Exited(io::Result<ExitStatus>, Instant),
     Output(Stream, Vec<u8>),
     Overflow(Stream),
+}
+
+/// Direct children some [`run`] is waiting on. Orphan cleanup never touches
+/// them; a spawn holds this lock, so no cleanup sees a child before it is
+/// listed here.
+static LIVE: Mutex<BTreeSet<i32>> = Mutex::new(BTreeSet::new());
+/// One orphan cleanup at a time, so two runs never kill and reap one pid.
+static REAPING: Mutex<()> = Mutex::new(());
+static SUBREAPER: Once = Once::new();
+/// How long orphan cleanup waits for killed orphans to be reaped.
+const ORPHAN_WAIT: Duration = Duration::from_secs(2);
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Makes this process the child subreaper (`PR_SET_CHILD_SUBREAPER`): a
+/// process that left its group with `setsid` and outlived its parent is
+/// re-parented to rustport instead of init, where [`end_orphans`] finds it.
+fn become_subreaper() {
+    SUBREAPER.call_once(|| {
+        if let Err(e) = rustix::process::set_child_subreaper(Some(rustix::process::getpid())) {
+            note!("경고: 자손 프로세스 회수 설정(PR_SET_CHILD_SUBREAPER)에 실패했습니다: {e}");
+        }
+    });
+}
+
+/// The process group a run's child leads. The group is killed only while the
+/// child is not reaped yet, so its id cannot belong to another group by then.
+struct Group {
+    pid: i32,
+    reaped: Mutex<bool>,
+}
+
+impl Group {
+    fn kill(&self) {
+        let reaped = lock(&self.reaped);
+        if !*reaped {
+            kill_group(self.pid);
+        }
+    }
+}
+
+/// Ends every child of this process that no run is waiting on (orphans of
+/// finished runs re-parented here), then reaps them. Killing a process makes
+/// its own children orphans in turn, so this repeats until none are left or
+/// [`ORPHAN_WAIT`] has passed.
+fn end_orphans() {
+    let _one_at_a_time = lock(&REAPING);
+    let me = rustix::process::getpid().as_raw_nonzero().get();
+    let deadline = Instant::now() + ORPHAN_WAIT;
+    loop {
+        let orphans: Vec<i32> = {
+            let live = lock(&LIVE);
+            let orphans: Vec<i32> = children_of(me)
+                .into_iter()
+                .filter(|pid| !live.contains(pid))
+                .collect();
+            for &pid in &orphans {
+                if let Some(pid) = rustix::process::Pid::from_raw(pid) {
+                    let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+                }
+            }
+            orphans
+        };
+        if orphans.is_empty() {
+            return;
+        }
+        for pid in orphans {
+            reap(pid, deadline);
+        }
+        if Instant::now() >= deadline {
+            return;
+        }
+    }
+}
+
+/// Waits (without blocking past `deadline`) until the killed child `pid` can
+/// be reaped, and reaps it.
+fn reap(pid: i32, deadline: Instant) {
+    let Some(pid) = rustix::process::Pid::from_raw(pid) else {
+        return;
+    };
+    loop {
+        match rustix::process::waitpid(Some(pid), rustix::process::WaitOptions::NOHANG) {
+            Ok(Some(_)) | Err(_) => return,
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(5)),
+            Ok(None) => return,
+        }
+    }
+}
+
+/// Process ids whose parent is `parent`, from `/proc/<pid>/stat`.
+fn children_of(parent: i32) -> Vec<i32> {
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let pid: i32 = entry.file_name().to_str()?.parse().ok()?;
+            let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+            // The name in parentheses may hold spaces; fields after it are
+            // the state, then the parent id.
+            let after = &stat[stat.rfind(')')? + 1..];
+            let ppid: i32 = after.split_whitespace().nth(1)?.parse().ok()?;
+            (ppid == parent).then_some(pid)
+        })
+        .collect()
+}
+
+/// Waits until `pid` has exited without reaping it.
+fn wait_exit_unreaped(pid: i32) {
+    let Some(pid) = rustix::process::Pid::from_raw(pid) else {
+        return;
+    };
+    let options = rustix::process::WaitIdOptions::EXITED | rustix::process::WaitIdOptions::NOWAIT;
+    loop {
+        match rustix::process::waitid(rustix::process::WaitId::Pid(pid), options) {
+            Err(rustix::io::Errno::INTR) => continue,
+            _ => return,
+        }
+    }
 }
 
 /// Runs one program to completion.
@@ -138,6 +333,9 @@ enum Event {
 /// The child leads its own process group. When it exits, times out or writes
 /// more than `output_cap`, the whole group is killed, so processes it left in
 /// the background cannot keep the output pipes open or outlive the run.
+/// Processes that left the group (`setsid`) are re-parented to rustport (the
+/// child subreaper) once their parent ends, and are killed and reaped when
+/// the child exits.
 pub fn run(spec: &Spec) -> Result<Output, RunError> {
     let Some((program, args)) = spec.argv.split_first() else {
         return Err(RunError::Spawn {
@@ -150,8 +348,7 @@ pub fn run(spec: &Spec) -> Result<Output, RunError> {
         .args(args)
         .current_dir(&spec.cwd)
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0);
+        .stderr(Stdio::piped());
     match &spec.env {
         Env::Clean(vars) => {
             command.env_clear().envs(vars.iter().cloned());
@@ -185,12 +382,52 @@ pub fn run(spec: &Spec) -> Result<Output, RunError> {
         }
     }
 
-    let start = Instant::now();
-    let mut child = command.spawn().map_err(|source| RunError::Spawn {
-        program: program.to_string_lossy().into_owned(),
-        source,
-    })?;
-    let pid = child.id();
+    let limits = match &spec.limits {
+        Some(limits) => Some(limits.prepare().map_err(|source| RunError::Spawn {
+            program: program.to_string_lossy().into_owned(),
+            source,
+        })?),
+        None => None,
+    };
+    let confine = spec.confine.clone();
+    // SAFETY: the closure only makes system calls (setsid, setrlimit, prctl,
+    // landlock_restrict_self) on data prepared before the fork, which is
+    // safe between fork and exec.
+    unsafe {
+        command.pre_exec(move || {
+            // A new session, not only a new process group: a program could
+            // otherwise move into the group of the shell that started
+            // rustport (`setpgid`) and signal it. The session's group id is
+            // the child's pid, which the group kill below relies on.
+            if libc::setsid() < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if let Some(limits) = &limits {
+                limits.apply()?;
+            }
+            if let Some(confine) = &confine {
+                confine.enter()?;
+            }
+            Ok(())
+        });
+    }
+
+    become_subreaper();
+    let (start, mut child) = {
+        let mut live = lock(&LIVE);
+        let start = Instant::now();
+        let child = command.spawn().map_err(|source| RunError::Spawn {
+            program: program.to_string_lossy().into_owned(),
+            source,
+        })?;
+        live.insert(child.id() as i32);
+        (start, child)
+    };
+    let pid = child.id() as i32;
+    let group = Arc::new(Group {
+        pid,
+        reaped: Mutex::new(false),
+    });
     let (tx, rx) = mpsc::channel();
     if let (Some(mut pipe), Some(bytes)) = (child.stdin.take(), feed) {
         // A program that stops reading early closes its end; the failed write
@@ -211,16 +448,30 @@ pub fn run(spec: &Spec) -> Result<Output, RunError> {
         spec.output_cap,
         tx.clone(),
     );
+    let waiter_group = Arc::clone(&group);
     thread::spawn(move || {
-        let status = child.wait();
-        let _ = tx.send(Event::Exited(status));
+        // The run is over once the child exits; end whatever it left
+        // running in its group (which may still hold the output pipes) before
+        // reaping it, then whatever left the group.
+        wait_exit_unreaped(pid);
+        let exited_at = Instant::now();
+        waiter_group.kill();
+        let status = {
+            let mut reaped = lock(&waiter_group.reaped);
+            let status = child.wait();
+            *reaped = true;
+            status
+        };
+        lock(&LIVE).remove(&pid);
+        end_orphans();
+        let _ = tx.send(Event::Exited(status, exited_at));
     });
-    collect(&rx, pid, start, spec)
+    collect(&rx, &group, start, spec)
 }
 
 fn collect(
     rx: &Receiver<Event>,
-    pid: u32,
+    group: &Group,
     start: Instant,
     spec: &Spec,
 ) -> Result<Output, RunError> {
@@ -243,18 +494,15 @@ fn collect(
             Ok(event) => event,
             Err(RecvTimeoutError::Timeout) if !grace => {
                 failure = Some(RunError::Timeout(spec.timeout));
-                kill_group(pid);
+                group.kill();
                 enter_grace(&mut grace, &mut deadline);
                 continue;
             }
             Err(_) => return Err(failure.unwrap_or(RunError::Stuck)),
         };
         match event {
-            Event::Exited(result) => {
-                elapsed = start.elapsed();
-                // The run is over; end whatever the program left running in
-                // its group, which may still hold the output pipes.
-                kill_group(pid);
+            Event::Exited(result, exited_at) => {
+                elapsed = exited_at.saturating_duration_since(start);
                 status = Some(result.map_err(RunError::Wait)?);
                 enter_grace(&mut grace, &mut deadline);
             }
@@ -265,7 +513,7 @@ fn collect(
                     stream: stream.name(),
                     cap: spec.output_cap,
                 });
-                kill_group(pid);
+                group.kill();
                 match stream {
                     Stream::Stdout => stdout = Some(Vec::new()),
                     Stream::Stderr => stderr = Some(Vec::new()),
@@ -317,13 +565,10 @@ fn spawn_reader<R: Read + Send + 'static>(
     });
 }
 
-/// Kills the process group led by `pid`. The group id may be gone already
+/// Kills the process group led by `pid`. The group may be gone already
 /// (ESRCH), which is fine.
-fn kill_group(pid: u32) {
-    if let Some(pid) = i32::try_from(pid)
-        .ok()
-        .and_then(rustix::process::Pid::from_raw)
-    {
+fn kill_group(pid: i32) {
+    if let Some(pid) = rustix::process::Pid::from_raw(pid) {
         let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
     }
 }
@@ -339,13 +584,17 @@ pub fn describe_status(status: &ExitStatus) -> String {
 }
 
 /// The environment of every case and of an original's build: nothing from the
-/// host except `PATH`, plus the fixed values below. A case's `env` comes last
-/// and may override them.
-pub fn case_env(home: &Path, extra: &BTreeMap<String, String>) -> Vec<(OsString, OsString)> {
+/// host except `PATH`, plus the fixed values below (`HOME` and `TMPDIR` are
+/// empty folders of the run). A case's `env` comes last and may override them.
+pub fn case_env(
+    home: &Path,
+    tmp: &Path,
+    extra: &BTreeMap<String, String>,
+) -> Vec<(OsString, OsString)> {
     let mut env: BTreeMap<OsString, OsString> = BTreeMap::new();
-    let path = std::env::var_os("PATH").unwrap_or_else(|| "/usr/local/bin:/usr/bin:/bin".into());
-    env.insert("PATH".into(), path);
+    env.insert("PATH".into(), crate::sandbox::host_path());
     env.insert("HOME".into(), home.into());
+    env.insert("TMPDIR".into(), tmp.into());
     env.insert("LC_ALL".into(), "C.UTF-8".into());
     env.insert("TZ".into(), "UTC".into());
     env.insert("PYTHONHASHSEED".into(), "0".into());
@@ -378,15 +627,19 @@ impl std::error::Error for CaseError {}
 
 /// Runs `argv` followed by the case's arguments once, by the case rules in
 /// `docs/samples.md`: a fresh work folder holding a copy of `input/` as the
-/// working directory, a separate empty `HOME`, the clean environment, the
-/// case's stdin and time limit. Returns what the run produced and how long it
-/// took. The temporary folders are removed before returning.
-pub fn run_case(argv: &[OsString], case: &Case) -> Result<(Observed, Duration), CaseError> {
-    let root = tempfile::Builder::new()
-        .prefix("rustport-case-")
-        .tempdir()
+/// working directory, a separate empty `HOME` and `TMPDIR`, the clean
+/// environment, the case's stdin and time limit, the case resource limits,
+/// and `jail`'s confinement with write access to those folders only. Returns
+/// what the run produced and how long it took. The temporary folders are
+/// removed before returning.
+pub fn run_case(
+    argv: &[OsString],
+    case: &Case,
+    jail: &Jail,
+) -> Result<(Observed, Duration), CaseError> {
+    let root = fsutil::temp_dir("rustport-case-")
         .map_err(|e| CaseError::Setup(format!("임시 폴더를 만들지 못했습니다: {e}")))?;
-    let result = run_case_in(root.path(), argv, case);
+    let result = run_case_in(root.path(), argv, case, jail);
     fsutil::remove_temp(root);
     result
 }
@@ -395,13 +648,18 @@ fn run_case_in(
     root: &Path,
     argv: &[OsString],
     case: &Case,
+    jail: &Jail,
 ) -> Result<(Observed, Duration), CaseError> {
     let work = root.join("work");
     let home = root.join("home");
-    for dir in [&work, &home] {
+    let tmp = root.join("tmp");
+    for dir in [&work, &home, &tmp] {
         fs::create_dir(dir)
             .map_err(|e| CaseError::Setup(format!("임시 폴더를 만들지 못했습니다: {e}")))?;
     }
+    let confine = jail
+        .confine_case(&[root])
+        .map_err(|e| CaseError::Setup(e.to_string()))?;
     let input_dir = case.input_dir();
     let inputs = if input_dir.is_dir() {
         fsutil::copy_tree(&input_dir, &work, TREE_LIMITS, &[])
@@ -410,18 +668,31 @@ fn run_case_in(
         BTreeMap::new()
     };
 
+    // The stdin file is copied next to the work folder: a program that
+    // opens `/dev/stdin` by path opens the file itself again, and Landlock
+    // allows that only inside the run's folder (the case folder, with
+    // `expected/`, stays out of reach).
+    let stdin = match &case.stdin {
+        Some(path) => {
+            let copy = root.join("stdin");
+            fs::copy(path, &copy)
+                .map_err(|e| CaseError::Setup(format!("stdin 파일을 복사하지 못했습니다: {e}")))?;
+            Stdin::File(copy)
+        }
+        None => Stdin::Null,
+    };
+
     let mut full_argv = argv.to_vec();
     full_argv.extend(case.args.iter().map(OsString::from));
     let spec = Spec {
         argv: full_argv,
         cwd: work.clone(),
-        env: Env::Clean(case_env(&home, &case.env)),
-        stdin: match &case.stdin {
-            Some(path) => Stdin::File(path.clone()),
-            None => Stdin::Null,
-        },
+        env: Env::Clean(case_env(&home, &tmp, &case.env)),
+        stdin,
         timeout: case.timeout,
         output_cap: MAX_OUTPUT_BYTES,
+        limits: Some(Limits::CASE),
+        confine,
     };
     let output = run(&spec).map_err(CaseError::Run)?;
 
@@ -447,6 +718,8 @@ fn run_case_in(
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
     use super::*;
     use crate::sample::StderrMode;
 
@@ -458,6 +731,8 @@ mod tests {
             stdin: Stdin::Null,
             timeout: Duration::from_secs(10),
             output_cap: 1024,
+            limits: None,
+            confine: None,
         }
     }
 
@@ -488,31 +763,113 @@ mod tests {
     }
 
     #[test]
+    fn runs_start_their_own_session() {
+        // Field 6 of /proc/<pid>/stat is the session id, field 5 the group.
+        let out = run(&sh("echo $$; cut -d' ' -f5,6 /proc/$$/stat")).unwrap();
+        let text = String::from_utf8(out.stdout).unwrap();
+        let pid = text.lines().next().unwrap();
+        assert_eq!(text, format!("{pid}\n{pid} {pid}\n"), "group and session");
+    }
+
+    #[test]
     fn run_feeds_stdin_bytes() {
         let mut spec = sh("cat");
         spec.stdin = Stdin::Bytes("가나다\n".as_bytes().to_vec());
         assert_eq!(run(&spec).unwrap().stdout, "가나다\n".as_bytes());
     }
 
+    /// Waits long enough for a background `sleep 1; touch` to have written
+    /// its marker, then says whether it did.
+    fn marker_written(marker: &Path) -> bool {
+        thread::sleep(Duration::from_millis(1500));
+        marker.exists()
+    }
+
     #[test]
     fn run_times_out_and_kills_the_group() {
-        let mut spec = sh("sleep 30 & sleep 30; echo never");
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("marker");
+        let mut spec = sh(&format!(
+            "(sleep 1; touch '{}') & sleep 30; echo never",
+            marker.display()
+        ));
         spec.timeout = Duration::from_millis(300);
         let started = Instant::now();
         let err = run(&spec).unwrap_err();
         assert!(matches!(err, RunError::Timeout(_)), "{err}");
         assert!(err.to_string().contains("시간 초과"), "{err}");
-        assert!(started.elapsed() < Duration::from_secs(5));
+        // Shorter than GRACE: without the group kill the open pipes would
+        // hold the run until GRACE ends.
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(
+            !marker_written(&marker),
+            "a background process outlived the timeout"
+        );
     }
 
     #[test]
     fn run_ends_background_children_after_exit() {
-        // The background sleep keeps stdout open; without the group kill this
-        // run would wait 30 seconds.
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("marker");
+        // The first background job keeps stdout open; the second one closes
+        // its output and would write the marker a second later.
+        let script = format!(
+            "sleep 30 & (sleep 1; touch '{}') >/dev/null 2>&1 & echo done",
+            marker.display()
+        );
         let started = Instant::now();
-        let out = run(&sh("sleep 30 & echo done")).unwrap();
+        let out = run(&sh(&script)).unwrap();
         assert_eq!(out.stdout, b"done\n");
-        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(
+            !marker_written(&marker),
+            "a background process outlived the run"
+        );
+    }
+
+    #[test]
+    fn run_ends_processes_that_left_the_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("marker");
+        // setsid puts the job in its own session and group, out of reach of
+        // the group kill; once its parent shell ends it is re-parented to
+        // this process (the subreaper) and ended there. The shell waits until
+        // the job has left the group, so the group kill cannot end it first.
+        let left = dir.path().join("left");
+        let job = |redirect: &str| {
+            format!(
+                "setsid sh -c 'touch \"{left}\"; sleep 1; touch \"{marker}\"' {redirect} & \
+                 while [ ! -e '{left}' ]; do sleep 0.02; done; echo done",
+                left = left.display(),
+                marker = marker.display(),
+            )
+        };
+        let started = Instant::now();
+        let out = run(&sh(&job(""))).unwrap();
+        assert_eq!(out.stdout, b"done\n");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the job holding stdout was not ended: {:?}",
+            started.elapsed()
+        );
+        assert!(!marker_written(&marker), "the setsid job outlived the run");
+
+        fs::remove_file(&left).unwrap();
+        let quiet = job(">/dev/null 2>&1 </dev/null");
+        assert_eq!(run(&sh(&quiet)).unwrap().stdout, b"done\n");
+        assert!(left.exists());
+        assert!(
+            !marker_written(&marker),
+            "the detached setsid job outlived the run"
+        );
     }
 
     #[test]
@@ -558,7 +915,7 @@ mod tests {
         let mut extra = BTreeMap::new();
         extra.insert("TZ".to_string(), "Asia/Seoul".to_string());
         extra.insert("MODE".to_string(), "x".to_string());
-        let env = case_env(Path::new("/h"), &extra);
+        let env = case_env(Path::new("/h"), Path::new("/t"), &extra);
         let names: Vec<String> = env
             .iter()
             .map(|(k, v)| format!("{}={}", k.to_string_lossy(), v.to_string_lossy()))
@@ -572,9 +929,253 @@ mod tests {
                 "MODE=x",
                 "NO_COLOR=1",
                 "PYTHONHASHSEED=0",
+                "TMPDIR=/t",
                 "TZ=Asia/Seoul"
             ]
         );
+    }
+
+    fn confined_jail() -> Jail {
+        let abi = match crate::sandbox::support() {
+            crate::sandbox::Support::Landlock { abi } => *abi,
+            crate::sandbox::Support::Missing(why) => {
+                panic!("Landlock is required for these tests and missing: {why}")
+            }
+        };
+        let path = crate::sandbox::host_path();
+        Jail::new(
+            Isolation::Confined { abi },
+            Policy::base(Some(path.as_os_str())),
+        )
+    }
+
+    /// The rules of Landlock ABI 4 (this server's kernel): the seccomp signal
+    /// rules and no Landlock signal scope, on whatever kernel runs the
+    /// tests, so CI (ABI 8) runs them for real too.
+    fn abi4_jail() -> Jail {
+        let abi = match crate::sandbox::support() {
+            crate::sandbox::Support::Landlock { abi } => (*abi).min(4),
+            crate::sandbox::Support::Missing(why) => {
+                panic!("Landlock is required for these tests and missing: {why}")
+            }
+        };
+        let path = crate::sandbox::host_path();
+        let mut policy = Policy::base(Some(path.as_os_str()));
+        policy.program(Some(path.as_os_str()), "python3".as_ref());
+        Jail::new(Isolation::Confined { abi }, policy)
+    }
+
+    /// A process outside the run: started through [`run`] like every child
+    /// of rustport (so no run's orphan cleanup ends it), it writes its pid
+    /// and sleeps. Joining tells how it ended: `0` after the sleep, or the
+    /// signal that ended it.
+    fn outside_process(dir: &Path, name: &str, secs: u32) -> (u32, thread::JoinHandle<String>) {
+        let pid_file = dir.join(name);
+        let mut spec = sh(&format!(
+            "echo $$ > '{}'; exec sleep {secs}",
+            pid_file.display()
+        ));
+        spec.timeout = Duration::from_secs(u64::from(secs) + 20);
+        let handle = thread::spawn(move || describe_status(&run(&spec).unwrap().status));
+        let start = Instant::now();
+        loop {
+            if let Some(pid) = fs::read_to_string(&pid_file)
+                .ok()
+                .and_then(|t| t.trim().parse().ok())
+            {
+                return (pid, handle);
+            }
+            assert!(start.elapsed() < Duration::from_secs(10), "no pid file");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Sends SIGTERM to `$1` with `kill`, checks its own group with
+    /// `kill -0 0`, and makes `$2` the owner of a pipe with `O_ASYNC` set
+    /// before writing to it (the kernel then sends `$2` SIGIO).
+    const SIGNAL_PROBE: &str = r#"kill -TERM "$1" 2>/dev/null; echo "kill=$?"
+kill -0 0; echo "group=$?"
+python3 -c 'import fcntl, os, sys
+r, w = os.pipe()
+try:
+    fcntl.fcntl(r, fcntl.F_SETOWN, int(sys.argv[1]))
+except PermissionError:
+    sys.exit(3)
+fcntl.fcntl(r, fcntl.F_SETFL, fcntl.fcntl(r, fcntl.F_GETFL) | os.O_ASYNC)
+os.write(w, b"x")' "$2" 2>/dev/null; echo "setown=$?""#;
+
+    #[test]
+    fn abi4_rules_keep_signals_inside_on_any_kernel() {
+        let dir = tempfile::tempdir().unwrap();
+        let probe = |jail: &Jail, victims: [u32; 2]| {
+            let argv: Vec<OsString> = vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                SIGNAL_PROBE.into(),
+                "probe".into(),
+                victims[0].to_string().into(),
+                victims[1].to_string().into(),
+            ];
+            let (observed, _) = run_case(&argv, &case(dir.path(), &[]), jail).unwrap();
+            String::from_utf8_lossy(&observed.stdout).into_owned()
+        };
+
+        // Confined by the ABI 4 rules: both outside processes live on.
+        let (killed, killed_end) = outside_process(dir.path(), "a", 3);
+        let (owned, owned_end) = outside_process(dir.path(), "b", 3);
+        assert_eq!(
+            probe(&abi4_jail(), [killed, owned]),
+            "kill=1\ngroup=0\nsetown=3\n",
+            "setown=3: F_SETOWN refused with EPERM"
+        );
+        assert_eq!(killed_end.join().unwrap(), "0", "kill reached it");
+        assert_eq!(owned_end.join().unwrap(), "0", "SIGIO reached it");
+
+        // The run may still end itself.
+        let argv: Vec<OsString> = vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "kill -TERM $$; echo survived".into(),
+        ];
+        let (observed, _) = run_case(&argv, &case(dir.path(), &[]), &abi4_jail()).unwrap();
+        assert_eq!(observed.exit, "signal 15");
+        assert!(observed.stdout.is_empty());
+
+        // Unconfined, the same probe reaches both, so the targets were right.
+        let (killed, killed_end) = outside_process(dir.path(), "c", 30);
+        let (owned, owned_end) = outside_process(dir.path(), "d", 30);
+        assert_eq!(
+            probe(&Jail::open(), [killed, owned]),
+            "kill=0\ngroup=0\nsetown=0\n"
+        );
+        assert_eq!(killed_end.join().unwrap(), "signal 15");
+        assert_eq!(owned_end.join().unwrap(), format!("signal {}", libc::SIGIO));
+    }
+
+    #[test]
+    fn case_runs_change_no_modes() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o755)).unwrap();
+        // chmod reports success and nothing changes, outside the run or in
+        // it; copying a file with its mode (`fchmod` on the copy) still works.
+        let script = format!(
+            "chmod 000 '{dir}' && echo chmod=ok; echo x > a; chmod u+x a && cp -p a b && echo copy=ok; [ -x a ] || echo kept",
+            dir = outside.display()
+        );
+        let argv: Vec<OsString> = vec!["/bin/sh".into(), "-c".into(), script.into()];
+        let (observed, _) = run_case(&argv, &case(dir.path(), &[]), &abi4_jail()).unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&observed.stdout),
+            "chmod=ok\ncopy=ok\nkept\n",
+            "{}",
+            String::from_utf8_lossy(&observed.stderr)
+        );
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode(&outside), 0o755);
+
+        // A build may change modes (the linker needs it), except set-id bits.
+        let mut spec = sh(
+            "touch x; chmod 700 x && echo plain=ok; chmod 4700 x 2>/dev/null || echo setuid=refused; stat -c %a x",
+        );
+        spec.cwd = dir.path().to_path_buf();
+        spec.confine = abi4_jail().confine(&[dir.path()]).unwrap();
+        let out = run(&spec).unwrap();
+        assert_eq!(out.stdout, b"plain=ok\nsetuid=refused\n700\n");
+    }
+
+    #[test]
+    fn confined_case_reaches_only_its_own_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret = dir.path().join("secret.txt");
+        fs::write(&secret, "sk-fake-secret\n").unwrap();
+        let outside = dir.path().join("planted.txt");
+        let script = format!(
+            "cat '{secret}'; echo x > '{outside}'; echo kept > inside.txt; \
+             echo t > \"$TMPDIR/t\" && echo h > \"$HOME/h\" && echo wrote-temp-and-home",
+            secret = secret.display(),
+            outside = outside.display(),
+        );
+        let argv: Vec<OsString> = vec!["/bin/sh".into(), "-c".into(), script.into()];
+        let (observed, _) = run_case(&argv, &case(dir.path(), &[]), &confined_jail()).unwrap();
+        let stdout = String::from_utf8_lossy(&observed.stdout);
+        let stderr = String::from_utf8_lossy(&observed.stderr);
+        assert!(!stdout.contains("sk-fake"), "read a file outside: {stdout}");
+        assert!(stdout.contains("wrote-temp-and-home"), "{stdout}{stderr}");
+        assert_eq!(stderr.matches("Permission denied").count(), 2, "{stderr}");
+        assert!(!outside.exists(), "wrote a file outside");
+        assert_eq!(observed.files["inside.txt"], b"kept\n");
+
+        // The same program unconfined does both, so the check above is not
+        // vacuous.
+        let (open, _) = run_case(&argv, &case(dir.path(), &[]), &Jail::open()).unwrap();
+        assert!(String::from_utf8_lossy(&open.stdout).contains("sk-fake"));
+        assert!(outside.exists());
+    }
+
+    #[test]
+    fn a_confined_case_may_open_dev_stdin_by_path() {
+        let dir = tempfile::tempdir().unwrap();
+        // The case folder is not in the jail, as for a real sample.
+        let case_dir = dir.path().join("cases/one");
+        fs::create_dir_all(&case_dir).unwrap();
+        fs::write(case_dir.join("in.txt"), "from stdin\n").unwrap();
+        let mut c = case(&case_dir, &[]);
+        c.stdin = Some(case_dir.join("in.txt"));
+        let argv: Vec<OsString> = vec!["/bin/sh".into(), "-c".into(), "cat /dev/stdin".into()];
+        let (observed, _) = run_case(&argv, &c, &confined_jail()).unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&observed.stdout),
+            "from stdin\n",
+            "{}",
+            String::from_utf8_lossy(&observed.stderr)
+        );
+        assert_eq!(observed.exit, "0");
+    }
+
+    #[test]
+    fn cases_run_under_the_case_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        // dash reports -f in 512-byte blocks and -d in KiB.
+        let script = "ulimit -f; ulimit -d; ulimit -c";
+        let argv: Vec<OsString> = vec!["/bin/sh".into(), "-c".into(), script.into()];
+        let (observed, _) = run_case(&argv, &case(dir.path(), &[]), &Jail::open()).unwrap();
+        assert_eq!(
+            String::from_utf8(observed.stdout).unwrap(),
+            "131072\n2097152\n0\n"
+        );
+    }
+
+    #[test]
+    fn a_write_past_the_file_size_limit_ends_the_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut spec = sh("head -c 2000000 /dev/zero > big; echo status $?");
+        spec.cwd = dir.path().to_path_buf();
+        spec.limits = Some(Limits {
+            file_size: 1024 * 1024,
+            ..Limits::CASE
+        });
+        let out = run(&spec).unwrap();
+        // head is ended by SIGXFSZ (25): 128 + 25.
+        assert_eq!(out.stdout, b"status 153\n");
+        assert_eq!(
+            fs::metadata(dir.path().join("big")).unwrap().len(),
+            1024 * 1024
+        );
+    }
+
+    #[test]
+    fn task_headroom_stops_runaway_forks() {
+        let mut spec =
+            sh("for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do sleep 5 & done; echo started");
+        spec.limits = Some(Limits {
+            tasks_headroom: 4,
+            ..Limits::CASE
+        });
+        let out = run(&spec).unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("fork"), "{stderr}");
     }
 
     #[test]
@@ -587,7 +1188,7 @@ mod tests {
         fs::write(input.join("sub/gone.txt"), "bye\n").unwrap();
         let script = "echo new > made.txt; echo new > edit.txt; rm sub/gone.txt; env | sort | grep -v '^PATH=' | grep -v '^PWD=' | grep -v '^SHLVL=' | grep -v '^_='; pwd >&2";
         let argv: Vec<OsString> = vec!["/bin/sh".into(), "-c".into(), script.into()];
-        let (observed, _) = run_case(&argv, &case(dir.path(), &[])).unwrap();
+        let (observed, _) = run_case(&argv, &case(dir.path(), &[]), &Jail::open()).unwrap();
         assert_eq!(
             observed.files.keys().collect::<Vec<_>>(),
             ["edit.txt", "made.txt"]
@@ -600,7 +1201,14 @@ mod tests {
         let names: Vec<&str> = env.lines().map(|l| l.split('=').next().unwrap()).collect();
         assert_eq!(
             names,
-            ["HOME", "LC_ALL", "NO_COLOR", "PYTHONHASHSEED", "TZ"]
+            [
+                "HOME",
+                "LC_ALL",
+                "NO_COLOR",
+                "PYTHONHASHSEED",
+                "TMPDIR",
+                "TZ"
+            ]
         );
         let cwd = String::from_utf8(observed.stderr).unwrap();
         assert!(cwd.trim_end().ends_with("/work"), "{cwd}");
@@ -623,7 +1231,7 @@ mod tests {
             "printf '%s|' \"$@\"; cat".into(),
             "sh".into(),
         ];
-        let (observed, _) = run_case(&argv, &c).unwrap();
+        let (observed, _) = run_case(&argv, &c, &Jail::open()).unwrap();
         assert_eq!(
             String::from_utf8(observed.stdout).unwrap(),
             "a b|가|from stdin\n"

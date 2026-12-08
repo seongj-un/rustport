@@ -6,9 +6,10 @@
 
 ## 상태
 
-0단계입니다. 변환 기능은 아직 없고, 이후 단계가 "제대로 변환됐는가"를 판정할 바탕이 들어 있습니다.
+1단계를 진행 중입니다. 변환 기능은 아직 없고, "제대로 변환됐는가"를 판정할 바탕과 실행 격리가 들어 있습니다.
 
 - `rustport record`, `rustport compare`: 원본 프로그램과 Rust 크레이트를 같은 입력으로 실행해 stdout, stderr, 종료 코드, 결과 파일을 비교합니다.
+- 실행 격리([docs/sandbox.md](docs/sandbox.md)): 빌드와 실행은 모두 Landlock(파일, TCP), seccomp(소켓 차단), 자원 상한 안에서 돕니다. cargo는 깨끗한 환경으로 돌고, 빌드 전에 크레이트를 검사합니다(빌드 스크립트, cargo 설정, 허용 목록 밖 의존성, `src/` 밖 소스 거절).
 - 언어별 샘플 CLI 3개(`samples/`)와 케이스, 사람이 손으로 옮긴 Rust 정답 크레이트(`reference-rust/`)
   - `samples/python/csvsum`: 판매 CSV를 열로 묶어 건수, 합계, 평균을 표나 JSON으로 냅니다.
   - `samples/ts/ledger`: 거래 내역을 읽어 계좌별 잔액과 원장 보고서, JSON 요약을 만듭니다.
@@ -28,14 +29,15 @@ target/debug/rustport compare samples/python/csvsum \
     --rust samples/python/csvsum/reference-rust --json           # JSON 보고서 하나
 ```
 
-- 종료 코드: 0 전부 통과, 1 불일치나 실행 실패(빌드 실패, 시간 초과 포함), 2 사용법 오류(잘못된 인자, 없는 폴더, 잘못된 `sample.toml`/`case.toml`)
+- 종료 코드: 0 전부 통과, 1 불일치나 실행 실패(빌드 전 검사 거절, 빌드 실패, 시간 초과 포함), 2 사용법 오류(잘못된 인자, 없는 폴더, 잘못된 `sample.toml`/`case.toml`, Landlock이 없어 신뢰하지 않는 크레이트를 거절한 경우)
+- Linux(x86_64, aarch64)에서만 돕니다. 격리에는 Landlock ABI 3 이상(Linux 6.2 이상)이 필요합니다. Landlock이 없으면 샘플과 그 `reference-rust`만 격리 없이 실행하고, 다른 크레이트는 `--no-sandbox`를 줘야 실행합니다.
 - 원본을 실행하려면 `python3`, `node`(22.18 이상, 타입 제거로 `.ts`를 바로 실행), `cc`가 `PATH`에 있어야 합니다.
-- 샘플 형식, 케이스 실행 규칙, JSON 보고서 형식은 [docs/samples.md](docs/samples.md)에 있습니다.
+- 샘플 형식, 케이스 실행 규칙, JSON 보고서 형식은 [docs/samples.md](docs/samples.md), 격리는 [docs/sandbox.md](docs/sandbox.md)에 있습니다.
 
 ## 개발
 
-- 검사: `cargo fmt --all --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`. 시험은 실제 `rustport` 바이너리로 세 샘플과 일부러 틀린 크레이트를 실행합니다.
-- CI(`.github/workflows/ci.yml`)는 위 검사에 더해 세 샘플의 `record --check`와 `compare --rust reference-rust`를 실행합니다. LLM은 호출하지 않습니다.
+- 검사: `cargo fmt --all --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`. 시험은 실제 `rustport` 바이너리로 세 샘플과 일부러 틀린 크레이트를 실행합니다. `tests/sandbox.rs`는 Landlock이 없으면 실패합니다(건너뛰지 않음).
+- CI(`.github/workflows/ci.yml`)는 위 검사에 더해 세 샘플의 `record --check`(Python 샘플은 3.12로 한 번 더)와 `compare --rust reference-rust`를 실행합니다. LLM은 호출하지 않습니다.
 - 실제 Claude 호출 확인: `cargo run --example claude_smoke -- haiku`. 봇들이 같은 구독 한도를 쓰므로 백엔드를 바꿨을 때만 손으로 한 번 실행합니다.
 
 ## v1 목표

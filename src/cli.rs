@@ -15,8 +15,8 @@ pub const HELP: &str = "\
 rustport: Python, TypeScript, C 프로그램을 Rust로 옮기고 원본과 똑같이 동작하는지 확인하는 도구
 
 사용법:
-  rustport record  <샘플 폴더> [--check]
-  rustport compare <샘플 폴더> --rust <크레이트 폴더> [--json] [--target-dir <폴더>]
+  rustport record  <샘플 폴더> [--check] [--no-sandbox]
+  rustport compare <샘플 폴더> --rust <크레이트 폴더> [--json] [--target-dir <폴더>] [--no-sandbox]
   rustport convert <프로젝트 폴더> --out <폴더> [--lang ts|python|c]
 
 명령:
@@ -30,7 +30,11 @@ rustport: Python, TypeScript, C 프로그램을 Rust로 옮기고 원본과 똑�
   convert  프로젝트를 Rust로 변환합니다. 0단계에서는 인자만 검사합니다.
            --lang  생략하면 sample.toml이나 파일 확장자로 언어를 추정합니다.
 
-종료 코드: 0 전부 통과, 1 불일치나 실행 실패, 2 사용법 오류";
+빌드와 실행은 Landlock 격리 안에서 합니다(docs/sandbox.md).
+  --no-sandbox  격리 없이 실행합니다(자원 상한만 적용). 믿는 코드에만 쓰세요.
+
+종료 코드: 0 전부 통과, 1 불일치나 실행 실패, 2 사용법 오류(격리를 쓸 수 없어
+신뢰하지 않는 크레이트를 거절한 경우 포함)";
 
 /// A parsed command line.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,6 +44,7 @@ pub enum Command {
     Record {
         sample: PathBuf,
         check: bool,
+        no_sandbox: bool,
     },
     Compare(CompareOptions),
     Convert {
@@ -57,12 +62,12 @@ struct Accepts {
 }
 
 const RECORD: Accepts = Accepts {
-    switches: &["--check"],
+    switches: &["--check", "--no-sandbox"],
     values: &[],
     positional: "샘플 폴더",
 };
 const COMPARE: Accepts = Accepts {
-    switches: &["--json"],
+    switches: &["--json", "--no-sandbox"],
     values: &["--rust", "--target-dir"],
     positional: "샘플 폴더",
 };
@@ -126,6 +131,7 @@ pub fn parse(args: &[OsString]) -> Result<Command, Error> {
         Some("record") => Ok(Command::Record {
             sample: target,
             check: has("--check"),
+            no_sandbox: has("--no-sandbox"),
         }),
         Some("compare") => {
             let rust = values.remove("--rust").ok_or_else(|| {
@@ -136,6 +142,7 @@ pub fn parse(args: &[OsString]) -> Result<Command, Error> {
                 rust: PathBuf::from(rust),
                 json: has("--json"),
                 target_dir: values.remove("--target-dir").map(PathBuf::from),
+                no_sandbox: has("--no-sandbox"),
             }))
         }
         _ => {
@@ -235,7 +242,11 @@ pub fn run(args: &[OsString]) -> Result<u8, Error> {
             say!("rustport {}", env!("CARGO_PKG_VERSION"));
             true
         }
-        Command::Record { sample, check } => commands::record(&sample, check)?,
+        Command::Record {
+            sample,
+            check,
+            no_sandbox,
+        } => commands::record(&sample, check, no_sandbox)?,
         Command::Compare(options) => commands::compare(&options)?,
         Command::Convert { project, out, lang } => {
             commands::convert(&project, &out, lang)?;
@@ -267,14 +278,16 @@ mod tests {
             parse_str(&["record", "samples/py/x"]).unwrap(),
             Command::Record {
                 sample: "samples/py/x".into(),
-                check: false
+                check: false,
+                no_sandbox: false
             }
         );
         assert_eq!(
-            parse_str(&["record", "--check", "s"]).unwrap(),
+            parse_str(&["record", "--check", "s", "--no-sandbox"]).unwrap(),
             Command::Record {
                 sample: "s".into(),
-                check: true
+                check: true,
+                no_sandbox: true
             }
         );
     }
@@ -286,6 +299,7 @@ mod tests {
             rust: "r".into(),
             json: true,
             target_dir: Some("t".into()),
+            no_sandbox: false,
         });
         assert_eq!(
             parse_str(&["compare", "s", "--rust", "r", "--json", "--target-dir", "t"]).unwrap(),
@@ -296,12 +310,13 @@ mod tests {
             want
         );
         assert_eq!(
-            parse_str(&["compare", "s", "--rust", "r"]).unwrap(),
+            parse_str(&["compare", "s", "--rust", "r", "--no-sandbox"]).unwrap(),
             Command::Compare(CompareOptions {
                 sample: "s".into(),
                 rust: "r".into(),
                 json: false,
                 target_dir: None,
+                no_sandbox: true,
             })
         );
     }
@@ -353,7 +368,7 @@ mod tests {
         assert!(usage(&["record", "a", "b"]).contains("인자가 너무 많습니다: b"));
         assert!(
             usage(&["record", "a", "--json"])
-                .contains("알 수 없는 옵션: --json (쓸 수 있는 옵션: --check)")
+                .contains("알 수 없는 옵션: --json (쓸 수 있는 옵션: --check, --no-sandbox)")
         );
         assert!(
             usage(&["record", "a", "--check", "--check"])
@@ -378,7 +393,8 @@ mod tests {
             parse(&args).unwrap(),
             Command::Record {
                 sample: PathBuf::from(raw),
-                check: false
+                check: false,
+                no_sandbox: false
             }
         );
     }
@@ -393,6 +409,7 @@ mod tests {
             "--rust",
             "--json",
             "--target-dir",
+            "--no-sandbox",
             "--out",
             "--lang",
         ] {

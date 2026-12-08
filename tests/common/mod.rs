@@ -9,9 +9,12 @@ use std::process::{Command, Output};
 
 use serde_json::Value;
 
-/// The `rustport` binary under test.
+/// The `rustport` binary under test. Its temporary folders go under the
+/// test build folder instead of `~/.cache/rustport` (`XDG_CACHE_HOME`).
 pub fn rustport() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_rustport"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_rustport"));
+    command.env("XDG_CACHE_HOME", shared_target("xdg-cache"));
+    command
 }
 
 /// The repository root.

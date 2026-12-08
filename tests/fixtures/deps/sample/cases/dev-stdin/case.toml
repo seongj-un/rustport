@@ -1,0 +1,4 @@
+# The original reads the order through /dev/stdin by path: inside the
+# sandbox this needs the stdin file copied into the run's folder.
+args = ["/dev/stdin"]
+stdin = "order.json"

@@ -190,6 +190,70 @@ fn read_within(path: &Path, rel: &str, limits: Limits, used: u64) -> Result<Vec<
     })
 }
 
+/// The folder every temporary folder of rustport goes under:
+/// `$XDG_CACHE_HOME/rustport/tmp` (an absolute `XDG_CACHE_HOME` only), else
+/// `$HOME/.cache/rustport/tmp`. `rustport` and `tmp` are made 0700 and must be
+/// real folders owned by this user.
+///
+/// Not the shared `/tmp`: cargo reads `.cargo/config.toml` and Claude Code
+/// reads `CLAUDE.md` from every parent of their working folder, so a folder
+/// another account can write on the way up would feed them settings.
+pub fn temp_base() -> io::Result<PathBuf> {
+    let cache = match std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from) {
+        Some(dir) if dir.is_absolute() => dir,
+        _ => match std::env::var_os("HOME").map(PathBuf::from) {
+            Some(home) if home.is_absolute() => home.join(".cache"),
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "HOME이 절대 경로가 아니라 임시 폴더 위치를 정하지 못했습니다",
+                ));
+            }
+        },
+    };
+    fs::create_dir_all(&cache)?;
+    let base = cache.join("rustport");
+    let tmp = base.join("tmp");
+    for dir in [&base, &tmp] {
+        private_dir(dir)?;
+    }
+    Ok(tmp)
+}
+
+/// Makes `dir` a 0700 folder of this user, or fails when it is a link,
+/// not a folder, or owned by someone else.
+fn private_dir(dir: &Path) -> io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    match fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    let meta = fs::symlink_metadata(dir)?;
+    let mine = meta.uid() == rustix::process::geteuid().as_raw();
+    if !meta.is_dir() || !mine {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "임시 폴더 기준 경로가 이 사용자의 폴더가 아닙니다: {}",
+                escape_controls(&dir.to_string_lossy())
+            ),
+        ));
+    }
+    if meta.mode() & 0o077 != 0 {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// A new temporary folder (0700, random name starting with `prefix`) under
+/// [`temp_base`].
+pub fn temp_dir(prefix: &str) -> io::Result<TempDir> {
+    tempfile::Builder::new()
+        .prefix(prefix)
+        .tempdir_in(temp_base()?)
+}
+
 /// Removes a temporary folder. When the plain removal fails (a program took
 /// write access away from one of its folders), gives the owner access back to
 /// every folder and tries once more.
@@ -292,6 +356,27 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o755);
+    }
+
+    #[test]
+    fn private_dir_makes_folders_0700_and_refuses_links() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let open = dir.path().join("open");
+        fs::create_dir(&open).unwrap();
+        fs::set_permissions(&open, fs::Permissions::from_mode(0o777)).unwrap();
+        private_dir(&open).unwrap();
+        assert_eq!(fs::metadata(&open).unwrap().mode() & 0o777, 0o700);
+        let fresh = dir.path().join("fresh");
+        private_dir(&fresh).unwrap();
+        assert_eq!(fs::metadata(&fresh).unwrap().mode() & 0o777, 0o700);
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&open, &link).unwrap();
+        let err = private_dir(&link).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
+        let file = dir.path().join("file");
+        fs::write(&file, "x").unwrap();
+        assert!(private_dir(&file).is_err());
     }
 
     #[test]

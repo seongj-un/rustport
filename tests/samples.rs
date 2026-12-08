@@ -10,9 +10,6 @@ use std::path::{Path, PathBuf};
 
 use common::{parse_report, repo, rustport, shared_target, stderr_text, stdout_text, tree};
 
-/// Crates a reference-rust (and later every converted crate) may depend on.
-const ALLOWED_CRATES: &[&str] = &["clap", "serde", "serde_json", "regex"];
-
 /// `samples/<lang>/<name>` folders, sorted.
 fn sample_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
@@ -107,32 +104,14 @@ fn samples_cover_the_required_case_kinds() {
 fn reference_crates_are_safe_and_use_allowed_crates_only() {
     for sample in sample_dirs() {
         let crate_dir = sample.join("reference-rust");
-        let manifest = fs::read_to_string(crate_dir.join("Cargo.toml")).unwrap();
-        let mut in_dependencies = false;
-        for line in manifest.lines().map(str::trim) {
-            if line.starts_with('[') {
-                in_dependencies = line.contains("dependencies");
-                continue;
-            }
-            if in_dependencies && !line.is_empty() && !line.starts_with('#') {
-                let name = line.split(['=', '.', ' ']).next().unwrap();
-                assert!(
-                    ALLOWED_CRATES.contains(&name),
-                    "{}: dependency {name} is not allowed",
-                    crate_dir.display()
-                );
-            }
-        }
-        for (path, content) in tree(&crate_dir.join("src")) {
-            let text = String::from_utf8(content).unwrap();
-            let unsafe_word = text
-                .split(|c: char| !c.is_alphanumeric() && c != '_')
-                .any(|word| word == "unsafe");
+        // The same check rustport runs before every build.
+        let checked = rustport::crate_check::check(&crate_dir)
+            .unwrap_or_else(|problems| panic!("{}: {problems:#?}", crate_dir.display()));
+        assert_eq!(checked.unsafe_count, 0, "{}: unsafe", crate_dir.display());
+        for name in &checked.dependencies {
             assert!(
-                !unsafe_word,
-                "{}: unsafe in {}",
-                crate_dir.display(),
-                path.display()
+                rustport::crate_check::ALLOWED_CRATES.contains(&name.as_str()),
+                "{name}"
             );
         }
     }
