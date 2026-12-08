@@ -1,10 +1,14 @@
 //! rustport: convert existing Python, TypeScript and C programs to Rust and
 //! check that the converted program behaves exactly like the original.
 //!
-//! Stage 0 ships the judging ground every later stage uses: sample loading
-//! ([`sample`]), the case runner ([`exec`], [`outcome`]), the `record` and
-//! `compare` commands ([`commands`]) and the LLM backend interface ([`llm`]).
-//! There is no converter yet; `convert` only checks its arguments.
+//! - The judging ground: sample loading ([`sample`]), the case runner
+//!   ([`exec`], [`outcome`]), the `record` and `compare` commands
+//!   ([`commands`]) and the sandbox ([`sandbox`]).
+//! - The converter (`convert`, TypeScript so far): the frontend
+//!   ([`frontend`]) writes the intermediate representation ([`ir`]), the
+//!   rules write the skeleton ([`skeleton`]), the model fills the functions
+//!   ([`fill`], [`llm`]) and the verify loop builds and checks the result
+//!   ([`verify`]); [`convert`] ties them together.
 
 /// Prints one line to stdout; a closed stdout is ignored.
 macro_rules! say {

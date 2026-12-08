@@ -1,0 +1,66 @@
+# 중간 표현
+
+언어 프런트엔드가 소스 폴더를 읽어 내는 JSON입니다. 뼈대 생성기(`src/skeleton/`)는 이것만 읽습니다. Rust 정의는 `src/ir.rs`이고, 이 문서와 정의가 다르면 정의가 맞습니다. 지금 프런트엔드는 TypeScript(`frontends/ts/extract.mjs`) 하나이고, 2단계(Python)와 3단계(C) 프런트엔드도 같은 형식을 씁니다. 언어 고유 정보는 다른 프런트엔드가 비워 둘 수 있는 필드(`throws`, `mutates_this`, `error_chain` 등)로 둡니다.
+
+## 원칙
+
+- 타입은 프런트엔드의 타입 검사기가 정한 그대로입니다. 반환 타입을 적지 않은 함수도 추론된 타입이 들어갑니다.
+- 아무것도 조용히 버리지 않습니다. 표현하지 못한 구문은 `unsupported`에 위치와 함께 남습니다.
+- 모르는 필드가 있으면 읽기를 거절합니다(`deny_unknown_fields`). 두 쪽이 모르게 어긋나지 않게 하기 위해서입니다.
+- `schema_version`이 다르면 거절합니다. 지금은 1입니다.
+- 읽을 때 검사하는 것: 모듈 파일이 겹치지 않음, 한 모듈 안 이름이 겹치지 않음, `named` 타입이 실제 선언을 가리킴.
+
+## 구조
+
+```json
+{
+  "schema_version": 1,
+  "lang": "typescript",
+  "frontend": "typescript 6.0.3",
+  "modules": [
+    {
+      "file": "report.ts",
+      "imports": [{"from": "./ledger.ts", "file": "ledger.ts", "names": [{"name": "Ledger", "alias": "Ledger", "type_only": true}]}],
+      "items": [],
+      "statements": [{"span": {"line": 63, "column": 1, "end_line": 63}, "source": "process.exitCode = main(process.argv.slice(2));"}]
+    }
+  ],
+  "unsupported": [{"file": "odd.ts", "line": 3, "column": 1, "construct": "enum", "excerpt": "enum Color { Red }"}]
+}
+```
+
+- `modules`: 파일 이름순. `file`은 소스 폴더 기준 `/` 경로입니다.
+- `imports[].file`: 프로젝트 안 파일이면 그 경로, `node:fs` 같은 런타임 모듈이면 `null`. `names[].name`은 내보낸 이름이고 기본 import는 `default`, 네임스페이스 import는 `*`입니다.
+- `statements`: 선언이 아닌 최상위 문장(진입점의 `main` 호출 등), 소스 순서.
+- 모든 선언과 함수에는 `snippet`(`span`과 원문 `source`)이 있습니다. 모델에게 보내는 원문이 이것입니다.
+
+## 선언(`items[]`, `item` 필드로 구분)
+
+- `type_alias`: `name`, `exported`, `type_params`, `ty`(한 단계 펼친 타입).
+- `interface`: `fields`(상속한 속성 포함, 선언 순서). 필드는 `name`, `ty`(선택 속성이 더하는 `undefined` 제외), `optional`, `readonly`.
+- `class`: `extends`, `error_chain`(`Error`까지 거슬러 올라간 클래스 이름, 가장 아래부터. `Error`를 상속하지 않으면 빈 목록), `fields`(`is_static`, `private`, `initializer` 원문 포함), `constructor`, `methods`.
+  - 메서드는 `function`과 `is_static`, `private`, `mutates_this`(this의 속성에 대입하거나, this에서 닿는 값에 `push`/`set` 같은 바꾸는 메서드를 부르거나, 그런 메서드를 부름)입니다.
+- `function`: `type_params`, `params`, `returns`, `generator`, `is_async`, `arrow`(`const f = () => ...` 형태), `throws`.
+  - `throws`: 함수 안에서 잡지 않는 `throw`, 던지는 프로젝트 함수 호출, 던지는 것으로 알려진 런타임 호출(`readFileSync`, `JSON.parse` 등)이 있으면 참입니다. 호출 관계를 따라 위로 전파됩니다.
+  - 매개변수: `name`(구조 분해면 `arg<N>`), `ty`, `optional`, `rest`, `default` 원문, `pattern`(구조 분해 원문), `mutated`(함수가 그 값을 바꿈).
+- `const`: `ty`, `literal`(초기값이 문자열, 숫자, 불리언, 치환 없는 템플릿이면 계산된 값, 아니면 `null`).
+
+## 타입(`kind` 필드로 구분)
+
+- 기본: `number`, `string`, `boolean`, `bigint`, `void`, `undefined`, `null`, `unknown`, `any`, `never`
+- `literal` (`value`: 문자열, 숫자, 불리언)
+- `array` (`element`), `tuple` (`elements`), `map` (`key`, `value`), `set` (`element`), `record` (`key`, `value`)
+- `union` (`types`), `intersection` (`types`)
+- `object` (`fields`): 타입 리터럴, `Pick` 같은 유틸리티 타입의 결과, 객체 리터럴의 추론 타입
+- `function` (`params`, `returns`)
+- `named` (`name`, `file`, `args`): 프로젝트에 선언된 interface, class, type alias
+- `type_param` (`name`): 둘러싼 선언의 타입 매개변수
+- `generator` (`element`): 제너레이터가 내는 값
+- `regexp`, `error`(런타임 `Error` 클래스)
+- `other` (`text`): 그 밖의 타입, 검사기가 출력한 그대로
+
+## 프런트엔드 실행
+
+- `rustport convert`가 `node frontends/ts/extract.mjs <src>`를 실행합니다. 다른 자식 프로세스와 같이 `exec::run`으로 만들고, Landlock이 있으면 격리 안에서(소스 폴더, 프런트엔드, 런타임 읽기, 빈 임시 폴더 쓰기만), 빌드 자원 상한과 깨끗한 환경으로 돕니다.
+- TypeScript 컴파일러는 npm `typescript` 6.0.3으로 고정합니다(`frontends/ts/package-lock.json`). 먼저 `npm ci --prefix frontends/ts`가 필요합니다. `RUSTPORT_TS_FRONTEND`에 절대 경로를 주면 다른 위치의 프런트엔드를 씁니다.
+- 시험: `tests/fixtures/ts/<이름>/src`의 작은 픽스처마다 중간 표현을 `ir.json` 스냅숏과 비교합니다(`tests/frontend.rs`). `RUSTPORT_UPDATE_SNAPSHOTS=1`이면 스냅숏을 새로 씁니다.
