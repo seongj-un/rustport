@@ -572,8 +572,15 @@ fn copy_dir(from: &Path, to: &Path) {
 
 /// The ledger sample with the marker in its reference crate.
 fn marked_ledger(dir: &Path) -> std::path::PathBuf {
-    let sample = dir.join("ledger");
-    copy_dir(&repo().join("samples/ts/ledger"), &sample);
+    marked(dir, "samples/ts/ledger")
+}
+
+/// A copy of a sample whose `reference-rust` holds [`MARKER`].
+fn marked(dir: &Path, sample: &str) -> std::path::PathBuf {
+    let name = Path::new(sample).file_name().unwrap();
+    let copy = dir.join(name);
+    copy_dir(&repo().join(sample), &copy);
+    let sample = copy;
     let main = sample.join("reference-rust/src/main.rs");
     let mut text = fs::read_to_string(&main).unwrap();
     text.push_str(&format!("\n// {MARKER}\n"));
@@ -666,25 +673,123 @@ fn conversion_input_and_prompts_leave_out_the_reference_crate() {
     // Nor does the recording of the real conversion hold it, a home folder
     // or this machine's paths.
     let home = std::env::var("HOME").unwrap_or_default();
-    let recordings = repo().join("tests/replay/ts-ledger");
-    let mut count = 0;
-    for entry in fs::read_dir(&recordings).unwrap() {
-        let text = fs::read_to_string(entry.unwrap().path()).unwrap();
-        count += 1;
-        for needle in [
-            MARKER,
-            "reference-rust",
-            "/home/",
-            "/tmp/",
-            ".cache/rustport",
-        ] {
-            assert!(!text.contains(needle), "{needle}");
+    for recordings in ["tests/replay/ts-ledger", "tests/replay/py-csvsum"] {
+        let mut count = 0;
+        for entry in fs::read_dir(repo().join(recordings)).unwrap() {
+            let path = entry.unwrap().path();
+            let text = fs::read_to_string(&path).unwrap();
+            count += 1;
+            for needle in [
+                MARKER,
+                "reference-rust",
+                "/home/",
+                "/tmp/",
+                ".cache/rustport",
+            ] {
+                assert!(!text.contains(needle), "{needle} in {}", path.display());
+            }
+            if home.len() > 1 {
+                assert!(!text.contains(&home), "{}", path.display());
+            }
         }
-        if home.len() > 1 {
-            assert!(!text.contains(&home));
+        assert!(count > 0, "{recordings}");
+    }
+}
+
+#[test]
+fn python_conversion_input_and_prompts_leave_out_the_reference_crate() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let sample = marked(dir.path(), "samples/python/csvsum");
+    let input = rustport::convert::read_input(&sample, None).unwrap();
+    let files: Vec<&str> = input.sources.keys().map(String::as_str).collect();
+    assert_eq!(files, ["aggregate.py", "main.py", "report.py"]);
+    let skeleton = rustport::skeleton::generate(&input.program, &input.package);
+    assert!(skeleton.is_python());
+    let filled = rustport::skeleton::Filled::default();
+    for module in &skeleton.modules {
+        let slots: Vec<&rustport::skeleton::Slot> = skeleton.module_slots(&module.name);
+        let prompt = rustport::fill::prompt::fill(
+            &skeleton,
+            &filled,
+            &module.name,
+            &input.sources,
+            &slots,
+            &[],
+        );
+        assert!(!prompt.contains(MARKER), "{}", module.name);
+        assert!(!prompt.contains("reference-rust"), "{}", module.name);
+        assert!(!prompt.contains("TypeScript"), "{}", module.name);
+    }
+}
+
+#[test]
+fn the_recorded_python_conversion_replays_and_passes_every_case() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    // The marked copy, as for ledger: the recording only answers prompts
+    // that never saw the reference crate.
+    let sample = marked(dir.path(), "samples/python/csvsum");
+    let out = dir.path().join("csvsum-rs");
+    let target = shared_target("convert-replay");
+    let run = rustport()
+        .arg("convert")
+        .arg(&sample)
+        .arg("--out")
+        .arg(&out)
+        .arg("--replay")
+        .arg(repo().join("tests/replay/py-csvsum"))
+        .arg("--target-dir")
+        .arg(&target)
+        .output()
+        .unwrap();
+    let report_text = fs::read_to_string(out.join("rustport-report.json")).unwrap_or_default();
+    assert!(
+        run.status.success(),
+        "{}\n{}\n{report_text}",
+        stdout_text(&run),
+        stderr_text(&run)
+    );
+    let report: serde_json::Value = serde_json::from_str(&report_text).unwrap();
+    assert_eq!(report["complete"], true);
+    assert_eq!(report["compare"]["passed"], 17);
+    assert_eq!(report["compare"]["total"], 17);
+    assert_eq!(report["unsafe_count"], 0);
+    assert_eq!(report["counts"]["failed"], 0);
+    assert_eq!(report["llm"]["replay"], true);
+    assert!(
+        report["python"]["version"]
+            .as_str()
+            .is_some_and(|v| v.starts_with("3.")),
+        "{report_text}"
+    );
+    let calls = report["llm"]["calls"].as_u64().unwrap();
+    assert!(calls > 0 && calls <= 40, "{calls}");
+    let compare = rustport()
+        .arg("compare")
+        .arg(&sample)
+        .arg("--rust")
+        .arg(&out)
+        .arg("--target-dir")
+        .arg(&target)
+        .output()
+        .unwrap();
+    assert!(
+        compare.status.success(),
+        "{}\n{}",
+        stdout_text(&compare),
+        stderr_text(&compare)
+    );
+    assert!(stdout_text(&compare).contains("결과: 17/17 통과"));
+    // The Python runtime came along, and only the runtime exits.
+    assert!(out.join("src/py.rs").is_file());
+    for entry in fs::read_dir(out.join("src")).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|e| e == "rs") && path.file_name().unwrap() != "py.rs" {
+            let code = fs::read_to_string(&path).unwrap();
+            assert!(!code.contains("std::process"), "{}", path.display());
         }
     }
-    assert!(count > 0);
 }
 
 #[test]

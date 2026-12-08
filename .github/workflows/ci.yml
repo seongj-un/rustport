@@ -87,6 +87,14 @@ jobs:
         run: |
           target/debug/rustport convert samples/ts/ledger --out "$RUNNER_TEMP/ledger-rs" --replay tests/replay/ts-ledger --target-dir target/convert
           target/debug/rustport compare samples/ts/ledger --rust "$RUNNER_TEMP/ledger-rs" --target-dir target/convert
+      # The recorded real Python conversion, replayed the same way. The
+      # types come from running the cases with the runner's python3, so
+      # the prompts (and the recording keys) must not depend on the
+      # Python version.
+      - name: rustport convert --replay (python/csvsum)
+        run: |
+          target/debug/rustport convert samples/python/csvsum --out "$RUNNER_TEMP/csvsum-rs" --replay tests/replay/py-csvsum --target-dir target/convert
+          target/debug/rustport compare samples/python/csvsum --rust "$RUNNER_TEMP/csvsum-rs" --target-dir target/convert
       # The Python skeleton of csvsum (types from the hints and from running
       # the cases with the runner's python3), every body todo!(), must
       # compile; no model call.
