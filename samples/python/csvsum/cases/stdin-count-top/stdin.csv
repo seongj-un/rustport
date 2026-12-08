@@ -1,0 +1,8 @@
+date,region,product,amount
+2026-05-01,North,Gizmo,10.10
+2026-05-01,South,Widget,20.20
+2026-05-02,East,Gizmo,30.30
+2026-05-02,West,Gadget,40.40
+2026-05-03,North,Widget,5.07
+2026-05-03,South,Gadget,15.15
+2026-05-04,East,Doohickey,99.99

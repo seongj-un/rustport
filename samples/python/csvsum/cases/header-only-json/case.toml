@@ -1,0 +1,2 @@
+# Header without data rows: empty group list, null average/min/max/top.
+args = ["--format", "json", "--item", "product", "empty.csv"]

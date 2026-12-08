@@ -1,0 +1,2 @@
+# Grouping by the summed column is rejected by parser.error: usage error (exit 2).
+args = ["-g", "amount", "sales.csv"]

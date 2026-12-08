@@ -1,0 +1,3 @@
+# A row with too few fields after a blank line: DictReader skips the blank line,
+# the error names the physical line of the short row (exit 1).
+args = ["--format", "json", "short.csv"]

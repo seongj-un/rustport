@@ -1,0 +1,9 @@
+date,region,product,amount
+2026-04-01,West,Cherry,60
+2026-04-01,North,Banana,50
+2026-04-02,East,Apple,100
+2026-04-02,North,Apple,50
+2026-04-03,West,Banana,40
+2026-04-03,South,Cherry,70
+2026-04-04,South,Apple,30
+2026-04-05,South,Banana,0.5

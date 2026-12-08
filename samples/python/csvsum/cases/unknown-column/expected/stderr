@@ -1,0 +1,1 @@
+csvsum: error: unknown column 'regoin'; available: date, region, product, amount

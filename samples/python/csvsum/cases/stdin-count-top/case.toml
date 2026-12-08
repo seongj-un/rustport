@@ -1,0 +1,3 @@
+# Reads CSV from stdin ("-"); count ties are broken by name; --top cuts the list.
+args = ["-g", "product", "-s", "count", "--top", "2", "-"]
+stdin = "stdin.csv"

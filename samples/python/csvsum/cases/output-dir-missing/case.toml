@@ -1,0 +1,2 @@
+# The output folder does not exist: runtime error with the OS message (exit 1).
+args = ["--output", "out/summary.txt", "sales.csv"]

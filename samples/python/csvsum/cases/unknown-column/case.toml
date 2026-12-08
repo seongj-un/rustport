@@ -1,0 +1,2 @@
+# Group column missing from the header: runtime error (exit 1).
+args = ["-g", "regoin", "sales.csv"]

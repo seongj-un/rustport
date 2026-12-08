@@ -1,0 +1,9 @@
+date,region,product,amount
+2026-06-01,North,Gizmo,10
+
+2026-06-02,,Widget,20
+2026-06-02,South,Widget,   
+2026-06-03,"Seoul, KR",Gadget,1_000.5
+2026-06-04,South,Gadget, 7.25 
+
+2026-06-05,North,Gizmo,

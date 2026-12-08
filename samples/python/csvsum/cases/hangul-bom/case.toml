@@ -1,0 +1,2 @@
+# Korean header and values, UTF-8 BOM at the start of the file (utf-8-sig).
+args = ["-g", "지역", "-v", "금액", "-i", "상품", "--sort", "name", "korean.csv"]
