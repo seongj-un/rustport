@@ -1,0 +1,606 @@
+//! The Python runtime against CPython: every expected value comes from
+//! `expected.rs`, which `cpython_expected.py` wrote with the server's
+//! python3 (run it again after changing an input there).
+
+use indexmap::IndexMap;
+
+use super::runtime_py_tests as py;
+use py::argparse::{Action, Arg, ArgValue, ArgumentParser, Nargs, TypeError};
+use py::{Num, PyRepr, Value};
+
+include!("expected.rs");
+
+/// `Err((class, message))` as the tables write it.
+fn err_of(e: py::PyErr) -> (String, String) {
+    (e.class, e.message)
+}
+
+#[test]
+fn floats_print_like_repr() {
+    for (x, want) in FLOAT_REPR {
+        assert_eq!(py::float_repr(*x), *want, "{x:?}");
+        assert_eq!(py::str(x), *want);
+    }
+    assert_eq!(py::float_repr(f64::NAN), "nan");
+    assert_eq!(py::float_repr(f64::NEG_INFINITY), "-inf");
+}
+
+#[test]
+fn format_specs_match_cpython() {
+    for (x, spec, want) in FLOAT_FORMAT {
+        assert_eq!(
+            py::format(x, spec).unwrap(),
+            *want,
+            "format({x:?}, {spec:?})"
+        );
+    }
+    for (n, spec, want) in INT_FORMAT {
+        assert_eq!(py::format(n, spec).unwrap(), *want, "format({n}, {spec:?})");
+    }
+    for (s, spec, want) in STR_FORMAT {
+        assert_eq!(
+            py::format(*s, spec).unwrap(),
+            *want,
+            "format({s:?}, {spec:?})"
+        );
+    }
+    for (kind, spec, want) in FORMAT_ERRORS {
+        let got = match *kind {
+            "float" => py::format(&1.5_f64, spec),
+            "int" => py::format(&3_i64, spec),
+            _ => py::format("x", spec),
+        };
+        assert_eq!(got.unwrap_err().message, *want, "{kind} {spec:?}");
+    }
+    // `Num` keeps int and float apart.
+    assert_eq!(py::format(&Num::Int(3), "").unwrap(), "3");
+    assert_eq!(py::format(&Num::Float(3.0), "").unwrap(), "3.0");
+}
+
+#[test]
+fn percent_formatting_matches_cpython() {
+    use py::Arg as A;
+    let args: Vec<Vec<A>> = vec![
+        vec![A::Int(3)],
+        vec![A::Float(1.23456)],
+        vec![A::from("ab")],
+        vec![A::from("a"), A::from("b")],
+        vec![A::Int(7)],
+        vec![A::Int(255), A::Int(8)],
+        vec![],
+        vec![A::Int(5)],
+        vec![A::Float(12345.678)],
+        vec![A::Float(1.0)],
+        vec![A::from("abcdef")],
+        vec![A::Int(-7)],
+        vec![A::Int(7)],
+        vec![A::from("a")],
+        vec![A::Float(f64::INFINITY)],
+    ];
+    assert_eq!(args.len(), PERCENT.len());
+    for ((template, want), args) in PERCENT.iter().zip(args) {
+        assert_eq!(py::percent(template, &args).unwrap(), *want, "{template}");
+    }
+}
+
+#[test]
+fn rounding_and_division_match_cpython() {
+    for (x, n, want) in ROUND {
+        let got = py::round(*x, *n);
+        assert!(
+            got == *want && got.is_sign_negative() == want.is_sign_negative(),
+            "round({x}, {n}) = {got}, want {want}"
+        );
+    }
+    for (x, want) in ROUND_TO_INT {
+        assert_eq!(py::round_to_int(*x).unwrap(), *want, "round({x})");
+    }
+    for (n, d, want) in ROUND_INT {
+        assert_eq!(py::round_int(*n, *d), *want, "round({n}, {d})");
+    }
+    for (a, b, q, r) in FLOOR_DIV {
+        assert_eq!(py::floor_div(*a, *b).unwrap(), *q, "{a} // {b}");
+        assert_eq!(py::modulo(*a, *b).unwrap(), *r, "{a} % {b}");
+    }
+    for (a, b, q, r) in FLOOR_DIV_F64 {
+        let (gq, gr) = (
+            py::floor_div_f64(*a, *b).unwrap(),
+            py::modulo_f64(*a, *b).unwrap(),
+        );
+        assert!(
+            gq == *q && gq.is_sign_negative() == q.is_sign_negative(),
+            "{a} // {b} = {gq}"
+        );
+        assert!(
+            gr == *r && gr.is_sign_negative() == r.is_sign_negative(),
+            "{a} % {b} = {gr}"
+        );
+    }
+    for e in [
+        py::floor_div(1, 0).unwrap_err(),
+        py::modulo(1, 0).unwrap_err(),
+        py::true_div(1.0, 0.0).unwrap_err(),
+        py::modulo_f64(1.0, 0.0).unwrap_err(),
+    ] {
+        assert_eq!(e.class, "ZeroDivisionError");
+        assert_eq!(e.message, ZERO_DIVISION);
+    }
+}
+
+#[test]
+fn numbers_parse_like_int_and_float() {
+    for (text, want) in INT_PARSE {
+        let got = py::int_parse(text).map(|n| n.to_string()).map_err(err_of);
+        let want = want
+            .map(str::to_string)
+            .map_err(|(c, m)| (c.to_string(), m.to_string()));
+        // Python reads the digits of other scripts too (`'٣'` is 3); the
+        // runtime reads ASCII digits only.
+        if *text == "٣" {
+            assert!(got.is_err());
+            continue;
+        }
+        assert_eq!(got, want, "int({text:?})");
+    }
+    for (text, want) in FLOAT_PARSE {
+        let got = py::float_parse(text).map(py::float_repr).map_err(err_of);
+        let want = want
+            .map(str::to_string)
+            .map_err(|(c, m)| (c.to_string(), m.to_string()));
+        assert_eq!(got, want, "float({text:?})");
+    }
+}
+
+#[test]
+fn strings_match_cpython() {
+    for (s, want) in REPR_STR {
+        assert_eq!(py::repr_str(s), *want, "repr({s:?})");
+    }
+    for (s, width, fill, center, ljust, rjust) in CENTER {
+        assert_eq!(
+            py::center(s, *width, *fill),
+            *center,
+            "{s:?}.center({width})"
+        );
+        assert_eq!(py::ljust(s, *width, *fill), *ljust);
+        assert_eq!(py::rjust(s, *width, *fill), *rjust);
+    }
+    for (s, sep, n, want) in SPLIT {
+        assert_eq!(
+            py::split(s, *sep, *n).unwrap(),
+            *want,
+            "{s:?}.split({sep:?}, {n})"
+        );
+    }
+    assert_eq!(
+        py::split("a", Some(""), -1).unwrap_err().message,
+        "empty separator"
+    );
+    for (s, want) in STRIP {
+        assert_eq!(py::strip(s, None), *want, "{s:?}.strip()");
+    }
+    for (s, want) in SPLITLINES {
+        assert_eq!(py::splitlines(s, false), *want, "{s:?}.splitlines()");
+    }
+    for (s, a, b, want) in SLICE {
+        assert_eq!(py::slice(s, *a, *b), *want, "{s:?}[{a:?}:{b:?}]");
+    }
+    assert_eq!(py::len("한글abc"), 5);
+    assert_eq!(
+        py::char_at("abc", 5).unwrap_err().message,
+        "string index out of range"
+    );
+}
+
+#[test]
+fn containers_print_like_str() {
+    let list: Vec<Value> = vec![
+        Value::Int(1),
+        Value::Float(2.0),
+        Value::from("a"),
+        Value::None,
+        Value::Bool(true),
+    ];
+    assert_eq!(py::str(&list), STR_LIST);
+    assert_eq!(py::str(&("a".to_string(), 1.5_f64)), STR_TUPLE);
+    assert_eq!(py::str(&(1_i64,)), STR_SINGLE_TUPLE);
+    let mut dict: IndexMap<String, Value> = IndexMap::new();
+    dict.insert("k".into(), Value::List(vec![Value::Int(1)]));
+    dict.insert("j".into(), Value::None);
+    assert_eq!(py::str(&dict), STR_DICT);
+}
+
+#[test]
+fn sorting_is_stable_also_in_reverse() {
+    let items: Vec<(String, i64)> = SORT_ITEMS
+        .iter()
+        .map(|(a, b)| (a.to_string(), *b))
+        .collect();
+    let by_count = py::sorted_by_key(&items, |p| p.1, true);
+    let names: Vec<&str> = by_count.iter().map(|p| p.0.as_str()).collect();
+    assert_eq!(names, SORT_BY_COUNT_REVERSE);
+    let by_neg = py::sorted_by_key(&items, |p| (-p.1, p.0.clone()), false);
+    let names: Vec<&str> = by_neg.iter().map(|p| p.0.as_str()).collect();
+    assert_eq!(names, SORT_BY_NEG_THEN_NAME);
+    let mut counts: py::Counter<String, f64> = py::Counter::new();
+    for (k, v) in [("x", 1.5), ("y", 2.0), ("z", 2.0), ("x", 0.5)] {
+        counts.add(k.to_string(), v);
+    }
+    let common: Vec<(String, f64)> = counts.most_common(None);
+    let want: Vec<(String, f64)> = MOST_COMMON
+        .iter()
+        .map(|(k, v)| (k.to_string(), *v))
+        .collect();
+    assert_eq!(common, want);
+    assert_eq!(counts.get(&"nobody".to_string()), 0.0_f64);
+}
+
+fn sample_value() -> Value {
+    let mut nested = IndexMap::new();
+    nested.insert("b".to_string(), Value::Int(1));
+    nested.insert("a".to_string(), Value::List(vec![Value::None]));
+    let mut map = IndexMap::new();
+    map.insert("name".to_string(), Value::from("Zoë \"q\" \\ \n\t"));
+    map.insert("n".to_string(), Value::Int(3));
+    map.insert("x".to_string(), Value::Float(1.0));
+    map.insert("big".to_string(), Value::Float(1e16));
+    map.insert("small".to_string(), Value::Float(1e-5));
+    map.insert("none".to_string(), Value::None);
+    map.insert("ok".to_string(), Value::Bool(true));
+    map.insert(
+        "list".to_string(),
+        Value::List(vec![
+            Value::Int(1),
+            Value::Float(2.5),
+            Value::List(vec![]),
+            Value::Dict(IndexMap::new()),
+        ]),
+    );
+    map.insert("nested".to_string(), Value::Dict(nested));
+    map.insert("emoji".to_string(), Value::from("😀"));
+    map.insert("nan".to_string(), Value::Float(f64::NAN));
+    Value::Dict(map)
+}
+
+#[test]
+fn json_dumps_matches_cpython() {
+    let v = sample_value();
+    assert_eq!(
+        py::json::dumps(&v, &py::json::Options::default()),
+        JSON_DEFAULT
+    );
+    let indent = py::json::Options {
+        ensure_ascii: false,
+        ..py::json::Options::indent(2)
+    };
+    assert_eq!(py::json::dumps(&v, &indent), JSON_INDENT_NO_ASCII);
+    let compact = py::json::Options {
+        sort_keys: true,
+        separators: Some((",".into(), ":".into())),
+        ..py::json::Options::default()
+    };
+    assert_eq!(py::json::dumps(&v, &compact), JSON_SORTED_COMPACT);
+    // Serializable structs print their fields in order.
+    #[derive(serde::Serialize)]
+    struct Row {
+        key: String,
+        total: f64,
+        count: i64,
+        top: Option<String>,
+    }
+    let row = Row {
+        key: "a".into(),
+        total: 2.0,
+        count: 3,
+        top: None,
+    };
+    assert_eq!(
+        py::json::dumps_value(&row, &py::json::Options::default()),
+        "{\"key\": \"a\", \"total\": 2.0, \"count\": 3, \"top\": null}"
+    );
+}
+
+#[test]
+fn json_loads_matches_cpython() {
+    for (text, want) in JSON_LOADS {
+        let got = py::json::loads(text)
+            .map(|v| {
+                py::json::dumps(
+                    &v,
+                    &py::json::Options {
+                        ensure_ascii: false,
+                        ..py::json::Options::default()
+                    },
+                )
+            })
+            .map_err(err_of);
+        let want = want
+            .map(str::to_string)
+            .map_err(|(c, m)| (c.to_string(), m.to_string()));
+        assert_eq!(got, want, "json.loads({text:?})");
+    }
+}
+
+fn csv_rows(text: &str, raw_newlines: bool) -> Result<String, py::PyErr> {
+    let input = py::TextIO::from_text(text, if raw_newlines { Some("") } else { None });
+    let mut reader = py::csv::Reader::new(input);
+    let mut out = Vec::new();
+    while let Some(row) = reader.next_row()? {
+        out.push(format!(
+            "{}:{}#{}",
+            reader.line_num,
+            row.join("|"),
+            row.len()
+        ));
+    }
+    Ok(out.join("; "))
+}
+
+#[test]
+fn csv_reading_matches_cpython() {
+    for (text, raw, want) in CSV_READ {
+        let got = csv_rows(text, *raw).map_err(err_of);
+        let want = want
+            .map(str::to_string)
+            .map_err(|(c, m)| (c.to_string(), m.to_string()));
+        assert_eq!(got, want, "csv.reader({text:?})");
+    }
+    for (text, want) in CSV_DICT {
+        let mut reader = py::csv::DictReader::new(py::TextIO::from_text(text, Some("")));
+        let fields = reader.fieldnames().unwrap();
+        let mut out = vec![format!("fields={}", fields.py_repr())];
+        while let Some(row) = reader.next_row().unwrap() {
+            let items: Vec<(String, Option<String>)> = row.values.clone().into_iter().collect();
+            out.push(format!(
+                "{}:{}|rest={}",
+                reader.line_num(),
+                items.py_repr(),
+                row.rest.py_repr()
+            ));
+        }
+        assert_eq!(out.join("; "), *want, "DictReader({text:?})");
+    }
+}
+
+#[test]
+fn csv_writing_matches_cpython() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("out.csv");
+    let path = path.to_str().unwrap();
+    let out = py::TextIO::open(path, "w", None, Some("")).unwrap();
+    let mut writer = py::csv::Writer::new(out);
+    for row in [
+        vec!["a", "b,c", "q\"q", "line\nbreak", ""],
+        vec![""],
+        vec!["x", "", "1.5"],
+    ] {
+        let row: Vec<String> = row.into_iter().map(String::from).collect();
+        writer.writerow(&row).unwrap();
+    }
+    drop(writer);
+    assert_eq!(std::fs::read_to_string(path).unwrap(), CSV_WRITE);
+}
+
+fn positive_int(text: &str) -> Result<ArgValue, TypeError> {
+    let value = py::int_parse(text).unwrap_or(0);
+    if value < 1 {
+        return Err(TypeError::Message(format!(
+            "expected a positive integer, got {}",
+            py::repr_str(text)
+        )));
+    }
+    Ok(ArgValue::Int(value))
+}
+
+fn csvsum_parser() -> ArgumentParser {
+    let mut p = ArgumentParser::new(Some("csvsum"))
+        .description("Group CSV rows by a column and summarize a numeric column.");
+    p.add_argument(Arg::positional("file").help("input CSV file, or '-' to read standard input"));
+    p.add_argument(
+        Arg::option(&["-g", "--group-by"])
+            .default("region")
+            .metavar("COLUMN")
+            .help("column to group rows by (default: %(default)s)"),
+    );
+    p.add_argument(
+        Arg::option(&["-v", "--value"])
+            .default("amount")
+            .metavar("COLUMN")
+            .help("numeric column to summarize (default: %(default)s)"),
+    );
+    p.add_argument(
+        Arg::option(&["-i", "--item"])
+            .metavar("COLUMN")
+            .help("also show the top value of this column in each group"),
+    );
+    p.add_argument(
+        Arg::option(&["-s", "--sort"])
+            .choices(&["avg", "count", "name", "total"])
+            .default("total")
+            .help("group order (default: %(default)s)"),
+    );
+    p.add_argument(
+        Arg::option(&["--top"])
+            .type_fn("positive_int", positive_int)
+            .metavar("N")
+            .help("show only the first N groups"),
+    );
+    p.add_argument(
+        Arg::option(&["-f", "--format"])
+            .choices(&["text", "json"])
+            .default("text"),
+    );
+    p.add_argument(
+        Arg::option(&["-o", "--output"])
+            .type_path()
+            .metavar("FILE")
+            .help("write the report to FILE instead of standard output"),
+    );
+    p
+}
+
+fn tool_parser() -> ArgumentParser {
+    let mut p = ArgumentParser::new(Some("tool")).epilog(
+        "See the manual for the well-known options and long-winded explanations of everything.",
+    );
+    p.add_argument(
+        Arg::positional("inputs")
+            .nargs(Nargs::OneOrMore)
+            .help("files"),
+    );
+    p.add_argument(
+        Arg::positional("out")
+            .nargs(Nargs::Optional)
+            .default("-")
+            .help("where to write"),
+    );
+    p.add_argument(
+        Arg::option(&["-n", "--count"])
+            .type_int()
+            .default(3_i64)
+            .choice_values(vec![ArgValue::Int(1), ArgValue::Int(2), ArgValue::Int(3)])
+            .help("how many"),
+    );
+    p.add_argument(
+        Arg::option(&["-q", "--quiet"])
+            .action(Action::StoreTrue)
+            .help("say less"),
+    );
+    p.add_argument(
+        Arg::option(&["-v", "--verbose"])
+            .action(Action::Count)
+            .help("say more"),
+    );
+    p.add_argument(
+        Arg::option(&["--tag"])
+            .action(Action::Append)
+            .help("a tag; may repeat"),
+    );
+    p.add_argument(Arg::option(&["--ratio"]).type_float().help("a number"));
+    p.add_argument(
+        Arg::option(&["--pair"])
+            .nargs(Nargs::Exactly(2))
+            .metavar("X"),
+    );
+    p.add_argument(Arg::option(&["--very-long-option-name-that-is-long"]).help(
+        "this option has a name longer than the help position so its help goes on the next line",
+    ));
+    p
+}
+
+fn value_repr(v: &ArgValue) -> String {
+    match v {
+        ArgValue::None => "None".into(),
+        ArgValue::Bool(b) => if *b { "True" } else { "False" }.into(),
+        ArgValue::Int(i) => i.to_string(),
+        ArgValue::Float(x) => py::float_repr(*x),
+        ArgValue::Str(s) => py::repr_str(s),
+        ArgValue::Path(p) => p.py_repr(),
+        ArgValue::List(items) => format!(
+            "[{}]",
+            items.iter().map(value_repr).collect::<Vec<_>>().join(", ")
+        ),
+    }
+}
+
+/// What the Python probe printed: `ok k=v ...` or `exit 2: <stderr>`.
+fn outcome(p: &ArgumentParser, argv: &[&str]) -> String {
+    let argv: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
+    match p.try_parse_args(&argv) {
+        Ok(ns) => format!(
+            "ok {}",
+            ns.values
+                .iter()
+                .map(|(k, v)| format!("{k}={}", value_repr(v)))
+                .collect::<Vec<_>>()
+                .join(" ")
+        ),
+        Err(message) => format!("exit 2: {}{}: error: {message}\n", p.format_usage(), p.prog),
+    }
+}
+
+#[test]
+fn argparse_usage_and_help_match_cpython() {
+    assert_eq!(csvsum_parser().format_usage(), CSVSUM_USAGE);
+    assert_eq!(csvsum_parser().format_help(), CSVSUM_HELP);
+    assert_eq!(tool_parser().format_usage(), TOOL_USAGE);
+    assert_eq!(tool_parser().format_help(), TOOL_HELP);
+}
+
+#[test]
+fn argparse_parsing_and_errors_match_cpython() {
+    for (argv, want) in CSVSUM_PARSE {
+        assert_eq!(outcome(&csvsum_parser(), argv), *want, "csvsum {argv:?}");
+    }
+    for (argv, want) in TOOL_PARSE {
+        assert_eq!(outcome(&tool_parser(), argv), *want, "tool {argv:?}");
+    }
+}
+
+#[test]
+fn help_text_wraps_like_textwrap() {
+    for (text, width, want) in WRAP {
+        assert_eq!(
+            py::argparse::wrap(text, *width),
+            *want,
+            "{text:?} at {width}"
+        );
+    }
+}
+
+#[test]
+fn file_errors_and_decoding_match_cpython() {
+    let e = py::TextIO::open("/nonexistent/x.csv", "r", None, None).unwrap_err();
+    assert_eq!(e.class, "FileNotFoundError");
+    assert_eq!(e.message, OPEN_MISSING);
+    assert_eq!(e.strerror.as_deref(), Some("No such file or directory"));
+    assert!(e.is("OSError") && e.is("Exception") && !e.is("ValueError"));
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path().to_str().unwrap();
+    let e = py::TextIO::open(d, "r", None, None).unwrap_err();
+    assert_eq!(e.class, "IsADirectoryError");
+    assert_eq!(
+        e.message,
+        format!("[Errno 21] Is a directory: {}", py::repr_str(d))
+    );
+    for (bytes, want) in UTF8_ERRORS {
+        let e = py::decode_utf8(bytes).unwrap_err();
+        assert_eq!(e.class, "UnicodeDecodeError");
+        assert_eq!(e.message, *want, "{bytes:?}");
+    }
+    // utf-8-sig drops the BOM; the default newline mode reads \r\n as \n.
+    let file = dir.path().join("bom.csv");
+    std::fs::write(&file, b"\xef\xbb\xbfa,b\r\n1,2\r\n").unwrap();
+    let f = file.to_str().unwrap();
+    let io = py::TextIO::open(f, "r", Some("utf-8-sig"), None).unwrap();
+    assert_eq!(io.read().unwrap(), "a,b\n1,2\n");
+    let io = py::TextIO::open(f, "r", Some("utf-8-sig"), Some("")).unwrap();
+    assert_eq!(io.readline().unwrap(), "a,b\r\n");
+    let path = py::Path::new(f);
+    assert_eq!(path.read_text(Some("utf-8")).unwrap(), "\u{feff}a,b\n1,2\n");
+    let missing = py::Path::new(&format!("{d}/no/such/file.txt"));
+    let e = missing.write_text("x", None).unwrap_err();
+    assert_eq!(e.class, "FileNotFoundError");
+    assert_eq!(e.strerror_text(), "No such file or directory");
+}
+
+#[test]
+fn paths_normalize_like_pathlib() {
+    for (input, text, name, suffix, stem, parent) in PATHS {
+        let p = py::Path::new(input);
+        assert_eq!(p.to_string(), *text, "Path({input:?})");
+        assert_eq!(p.name(), *name, "Path({input:?}).name");
+        assert_eq!(p.suffix(), *suffix, "Path({input:?}).suffix");
+        assert_eq!(p.stem(), *stem, "Path({input:?}).stem");
+        assert_eq!(p.parent().to_string(), *parent, "Path({input:?}).parent");
+    }
+}
+
+#[test]
+fn exception_classes_follow_the_standard_tree() {
+    assert!(py::is_subclass("FileNotFoundError", "OSError"));
+    assert!(py::is_subclass("json.JSONDecodeError", "ValueError"));
+    assert!(py::is_subclass("UnicodeDecodeError", "ValueError"));
+    assert!(!py::is_subclass("ValueError", "OSError"));
+    assert_eq!(py::PyErr::key_error("a").to_string(), "'a'");
+}

@@ -8,30 +8,46 @@
 //! return types are filled in. Language-specific details live in fields
 //! that other frontends may leave empty (`throws`, `mutates_this`, ...).
 //!
-//! The TypeScript frontend (`frontends/ts/extract.mjs`) writes this as JSON;
-//! unknown fields are refused so the two sides cannot drift apart silently.
+//! The TypeScript frontend (`frontends/ts/extract.mjs`) and the Python
+//! frontend (`frontends/python/extract.py`) write this as JSON; unknown
+//! fields are refused so the two sides cannot drift apart silently. Fields
+//! only one language fills are left out of the JSON when empty, so the
+//! other language's documents do not change.
 
 use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
 /// Version of the JSON form. A frontend that writes another version is
-/// refused.
-pub const SCHEMA_VERSION: u32 = 1;
+/// refused. 2 added the Python fields (`main_guard`, `enum` items,
+/// decorators, `raises`, observed types and the `int`, `float`, `num`,
+/// `counter`, `default_dict` and `runtime` types).
+pub const SCHEMA_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Program {
     pub schema_version: u32,
-    /// `typescript`.
+    /// `typescript` or `python`.
     pub lang: String,
-    /// The frontend and the compiler it used, e.g. `typescript 6.0.3`.
+    /// The frontend and the compiler it used, e.g. `typescript 6.0.3`,
+    /// `python 3.12.3`.
     pub frontend: String,
     /// Sorted by file.
     pub modules: Vec<Module>,
     /// Constructs no item could represent. Nothing is dropped silently:
     /// whatever is not in `modules` is listed here.
     pub unsupported: Vec<Unsupported>,
+    /// What the frontend could not settle and reports instead: a type hint
+    /// that disagrees with the types seen while running the cases, a
+    /// function whose types neither gives (Python).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+    /// Python: the file the program starts from (its `main_guard` runs),
+    /// set by `convert` from the sample's `[original] run` (or the only
+    /// module with a `main_guard`); the frontend leaves it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -46,6 +62,10 @@ pub struct Module {
     /// code that runs when the module is loaded (an entry point's call to
     /// `main`).
     pub statements: Vec<Snippet>,
+    /// Python: the body of `if __name__ == "__main__":`, which runs only
+    /// when this module is the program's entry file. Not in `statements`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main_guard: Option<Snippet>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -95,6 +115,8 @@ pub enum Item {
     Class(Box<Class>),
     Function(Function),
     Const(Const),
+    /// Python: a class derived from `Enum` (or `IntEnum`, `StrEnum`).
+    Enum(EnumDecl),
 }
 
 impl Item {
@@ -105,8 +127,31 @@ impl Item {
             Item::Class(c) => &c.name,
             Item::Function(f) => &f.name,
             Item::Const(c) => &c.name,
+            Item::Enum(e) => &e.name,
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnumDecl {
+    pub name: String,
+    pub exported: bool,
+    /// `Enum`, `IntEnum` or `StrEnum`.
+    pub base: String,
+    /// Members in source order.
+    pub members: Vec<EnumMember>,
+    pub snippet: Snippet,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnumMember {
+    pub name: String,
+    /// The value when it is a literal (string, number, boolean); `auto()`
+    /// and other expressions give `null`, with the text in `source`.
+    pub value: Option<serde_json::Value>,
+    pub source: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -159,6 +204,11 @@ pub struct Class {
     pub constructor: Option<Function>,
     pub methods: Vec<Method>,
     pub snippet: Snippet,
+    /// Python: the class decorators by name (`dataclass`). A dataclass's
+    /// `constructor` is the generated `__init__`: one parameter per field,
+    /// with the field's default.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decorators: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -187,6 +237,10 @@ pub struct Method {
     /// a changing method (`push`, `set`, ...) on something reached from
     /// `this`, or calls a method of this class that does.
     pub mutates_this: bool,
+    /// Python: the method decorators by name (`property`, `staticmethod`,
+    /// `classmethod`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decorators: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -211,6 +265,22 @@ pub struct Function {
     pub throws: bool,
     /// The whole declaration as written.
     pub snippet: Snippet,
+    /// Python: the exception classes a call can end in (not caught inside),
+    /// most derived names as written (`CsvSumError`, `ValueError`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub raises: Vec<String>,
+    /// Python: why `throws` is set, one entry per cause with its line
+    /// (`raise CsvSumError (line 52)`, `float() raises ValueError (line
+    /// 50)`, `calls parse_value (line 90)`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub throws_because: Vec<String>,
+    /// Python: the return types seen while running the cases (type names
+    /// only, `docs/convert-python.md`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub observed_returns: Vec<String>,
+    /// Python: the function's own decorators by name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decorators: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -230,6 +300,14 @@ pub struct Param {
     /// The function changes what the parameter refers to (assigns to its
     /// properties or calls a changing method on it).
     pub mutated: bool,
+    /// Python: the types seen for this parameter while running the cases
+    /// (type names only).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub observed: Vec<String>,
+    /// Python: `*args` (`rest`) is a tuple, `**kwargs` is a dict of
+    /// keyword arguments.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keywords: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -320,6 +398,30 @@ pub enum Type {
     /// Anything else, as the checker prints it.
     Other {
         text: String,
+    },
+    /// Python `int`.
+    Int,
+    /// Python `float`.
+    Float,
+    /// A Python number that is sometimes an `int` and sometimes a `float`
+    /// (prints `3` or `3.0`).
+    Num,
+    /// `collections.Counter`: keys and counts.
+    Counter {
+        key: Box<Type>,
+        value: Box<Type>,
+    },
+    /// `collections.defaultdict`.
+    DefaultDict {
+        key: Box<Type>,
+        value: Box<Type>,
+    },
+    /// A type of a standard module the runtime stands in for
+    /// (`typing.TextIO`, `csv.DictReader`, `argparse.Namespace`,
+    /// `pathlib.Path`), with its type arguments.
+    Runtime {
+        name: String,
+        args: Vec<Type>,
     },
 }
 
@@ -440,6 +542,7 @@ pub fn each_type(item: &Item, f: &mut dyn FnMut(&Type)) {
         }
         Item::Function(func) => function_types(func, f),
         Item::Const(c) => walk_type(&c.ty, f),
+        Item::Enum(_) => {}
     }
 }
 
@@ -455,10 +558,14 @@ pub fn walk_type(ty: &Type, f: &mut dyn FnMut(&Type)) {
         Type::Array { element } | Type::Set { element } | Type::Generator { element } => {
             walk_type(element, f)
         }
-        Type::Map { key, value } | Type::Record { key, value } => {
+        Type::Map { key, value }
+        | Type::Record { key, value }
+        | Type::Counter { key, value }
+        | Type::DefaultDict { key, value } => {
             walk_type(key, f);
             walk_type(value, f);
         }
+        Type::Runtime { args, .. } => args.iter().for_each(|t| walk_type(t, f)),
         Type::Tuple { elements: types } | Type::Union { types } | Type::Intersection { types } => {
             types.iter().for_each(|t| walk_type(t, f))
         }
@@ -477,7 +584,7 @@ mod tests {
     use super::*;
 
     const SMALL: &str = r#"{
-      "schema_version": 1, "lang": "typescript", "frontend": "typescript 6.0.3",
+      "schema_version": 2, "lang": "typescript", "frontend": "typescript 6.0.3",
       "modules": [{
         "file": "a.ts", "imports": [], "statements": [],
         "items": [
@@ -510,7 +617,7 @@ mod tests {
 
     #[test]
     fn refuses_other_versions_unknown_fields_and_dangling_names() {
-        let other = SMALL.replace("\"schema_version\": 1", "\"schema_version\": 9");
+        let other = SMALL.replace("\"schema_version\": 2", "\"schema_version\": 9");
         assert!(matches!(
             Program::from_json(&other),
             Err(IrError::Version(9))

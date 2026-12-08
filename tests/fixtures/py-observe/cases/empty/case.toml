@@ -1,0 +1,2 @@
+# No values: mean returns the int 0.
+args = ["empty.txt", "kg"]

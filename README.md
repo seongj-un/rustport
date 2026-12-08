@@ -6,7 +6,7 @@
 
 ## 상태
 
-1단계를 진행 중입니다. TypeScript 변환이 들어갔고, 샘플 `samples/ts/ledger`는 사람 손 없이 변환한 결과가 19개 케이스를 모두 통과합니다. Python과 C 변환은 2, 3단계입니다.
+2단계(Python)를 진행 중입니다. TypeScript 변환은 1단계에서 끝났고, 샘플 `samples/ts/ledger`는 사람 손 없이 변환한 결과가 19개 케이스를 모두 통과합니다. Python은 지금 뼈대까지입니다. 프런트엔드, 케이스 실행 중 타입 수집, 뼈대 규칙, 런타임이 들어갔고 `samples/python/csvsum`의 뼈대(`--skeleton-only`)가 `cargo check`를 통과합니다. 함수 본문을 모델이 채우는 것은 다음 단계입니다([docs/convert-python.md](docs/convert-python.md)). C 변환은 3단계입니다.
 
 - `rustport convert`([docs/convert.md](docs/convert.md)): TypeScript 프로젝트의 `src/`를 Rust 크레이트로 옮깁니다. TypeScript 컴파일러 API로 읽은 중간 표현([docs/ir.md](docs/ir.md))에서 규칙이 타입과 함수 시그니처를 만들고, 함수 본문은 이 서버의 Claude 구독으로 `claude` CLI가 채웁니다. 샘플이면 격리 안에서 빌드하고 케이스를 돌려, 컴파일 오류와 케이스 차이를 모델에 돌려줍니다. 결과 크레이트에는 `rustport-report.json`(함수별 규칙/LLM/실패, 케이스 결과, `unsafe` 개수, 실행 시간, LLM 호출 수와 사용량)이 함께 남습니다.
 
@@ -35,18 +35,20 @@ target/debug/rustport convert samples/ts/ledger --out /tmp/ledger-rs \
 target/debug/rustport convert samples/ts/ledger --out /tmp/ledger-rs \
     --replay tests/replay/ts-ledger --target-dir target/convert   # 녹화로 재현(모델 호출 없음)
 target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-dir target/convert
+target/debug/rustport convert samples/python/csvsum --out /tmp/csvsum-rs \
+    --skeleton-only --target-dir target/convert                  # Python 뼈대만(모델 호출 없음)
 ```
 
 - 종료 코드: 0 전부 통과, 1 불일치나 실행 실패(빌드 전 검사 거절, 빌드 실패, 시간 초과 포함), 2 사용법 오류(잘못된 인자, 없는 폴더, 잘못된 `sample.toml`/`case.toml`, Landlock이 없어 신뢰하지 않는 크레이트를 거절한 경우)
 - Linux(x86_64, aarch64)에서만 돕니다. 격리에는 Landlock ABI 3 이상(Linux 6.2 이상)이 필요합니다. Landlock이 없으면 샘플과 그 `reference-rust`만 격리 없이 실행하고, 다른 크레이트는 `--no-sandbox`를 줘야 실행합니다.
 - 원본을 실행하려면 `python3`, `node`(22.18 이상, 타입 제거로 `.ts`를 바로 실행), `cc`가 `PATH`에 있어야 합니다.
 - `convert`는 `--no-sandbox`가 없습니다. LLM이 쓴 코드는 항상 격리 안에서 빌드하고 실행하며, Landlock을 쓸 수 없으면 변환하지 않습니다. 실제 모델 호출은 `claude` CLI가 구독으로 로그인돼 있어야 하고, 사용 한도 오류(429)가 나면 다시 시도하지 않고 멈춥니다.
-- 샘플 형식, 케이스 실행 규칙, JSON 보고서 형식은 [docs/samples.md](docs/samples.md), 격리는 [docs/sandbox.md](docs/sandbox.md), 변환은 [docs/convert.md](docs/convert.md), 중간 표현은 [docs/ir.md](docs/ir.md)에 있습니다.
+- 샘플 형식, 케이스 실행 규칙, JSON 보고서 형식은 [docs/samples.md](docs/samples.md), 격리는 [docs/sandbox.md](docs/sandbox.md), 변환은 [docs/convert.md](docs/convert.md)와 [docs/convert-python.md](docs/convert-python.md)(Python 지원 범위 포함), 중간 표현은 [docs/ir.md](docs/ir.md)에 있습니다.
 
 ## 개발
 
 - 검사: `npm ci --prefix frontends/ts` 뒤 `cargo fmt --all --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`. 시험은 실제 `rustport` 바이너리로 세 샘플과 일부러 틀린 크레이트를 실행하고, 녹화한 ledger 변환을 재현해 19/19를 확인합니다. `tests/sandbox.rs`는 Landlock이 없으면 실패합니다(건너뛰지 않음).
-- CI(`.github/workflows/ci.yml`)는 위 검사에 더해 세 샘플의 `record --check`(Python 샘플은 3.12로 한 번 더), `compare --rust reference-rust`, 녹화로 재현한 ledger 변환과 그 `compare`를 실행합니다. LLM은 호출하지 않습니다. CI의 Rust 버전은 녹화를 만든 버전(1.100.0)에 고정합니다(이유와 다시 녹화하는 절차는 [docs/convert.md](docs/convert.md)).
+- CI(`.github/workflows/ci.yml`)는 위 검사에 더해 세 샘플의 `record --check`(Python 샘플은 3.12로 한 번 더), `compare --rust reference-rust`, 녹화로 재현한 ledger 변환과 그 `compare`, csvsum의 Python 뼈대 `cargo check`(`--skeleton-only`)를 실행합니다. LLM은 호출하지 않습니다. CI의 Rust 버전은 녹화를 만든 버전(1.100.0)에 고정합니다(이유와 다시 녹화하는 절차는 [docs/convert.md](docs/convert.md)).
 - 실제 Claude 호출 확인: `cargo run --example claude_smoke -- haiku`. 봇들이 같은 구독 한도를 쓰므로 백엔드를 바꿨을 때만 손으로 한 번 실행합니다.
 
 ## v1 목표

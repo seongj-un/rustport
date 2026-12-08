@@ -1,0 +1,945 @@
+{
+  "schema_version": 2,
+  "lang": "python",
+  "frontend": "python",
+  "modules": [
+    {
+      "file": "shapes.py",
+      "imports": [
+        {
+          "from": "collections",
+          "file": null,
+          "names": [
+            {
+              "name": "Counter",
+              "alias": "Counter",
+              "type_only": false
+            },
+            {
+              "name": "defaultdict",
+              "alias": "defaultdict",
+              "type_only": false
+            }
+          ]
+        },
+        {
+          "from": "collections.abc",
+          "file": null,
+          "names": [
+            {
+              "name": "Callable",
+              "alias": "Callable",
+              "type_only": false
+            },
+            {
+              "name": "Iterator",
+              "alias": "Iterator",
+              "type_only": false
+            }
+          ]
+        },
+        {
+          "from": "enum",
+          "file": null,
+          "names": [
+            {
+              "name": "Enum",
+              "alias": "Enum",
+              "type_only": false
+            },
+            {
+              "name": "IntEnum",
+              "alias": "IntEnum",
+              "type_only": false
+            }
+          ]
+        },
+        {
+          "from": "typing",
+          "file": null,
+          "names": [
+            {
+              "name": "Literal",
+              "alias": "Literal",
+              "type_only": false
+            },
+            {
+              "name": "Optional",
+              "alias": "Optional",
+              "type_only": false
+            },
+            {
+              "name": "TypeAlias",
+              "alias": "TypeAlias",
+              "type_only": false
+            }
+          ]
+        }
+      ],
+      "items": [
+        {
+          "item": "type_alias",
+          "name": "Color",
+          "exported": true,
+          "type_params": [],
+          "ty": {
+            "kind": "union",
+            "types": [
+              {
+                "kind": "literal",
+                "value": "red"
+              },
+              {
+                "kind": "literal",
+                "value": "green"
+              }
+            ]
+          },
+          "snippet": {
+            "span": {
+              "line": 8,
+              "column": 1,
+              "end_line": 8
+            },
+            "source": "Color = Literal[\"red\", \"green\"]"
+          }
+        },
+        {
+          "item": "type_alias",
+          "name": "Point",
+          "exported": true,
+          "type_params": [],
+          "ty": {
+            "kind": "tuple",
+            "elements": [
+              {
+                "kind": "float"
+              },
+              {
+                "kind": "float"
+              }
+            ]
+          },
+          "snippet": {
+            "span": {
+              "line": 9,
+              "column": 1,
+              "end_line": 9
+            },
+            "source": "Point: TypeAlias = tuple[float, float]"
+          }
+        },
+        {
+          "item": "type_alias",
+          "name": "Table",
+          "exported": true,
+          "type_params": [],
+          "ty": {
+            "kind": "map",
+            "key": {
+              "kind": "string"
+            },
+            "value": {
+              "kind": "array",
+              "element": {
+                "kind": "int"
+              }
+            }
+          },
+          "snippet": {
+            "span": {
+              "line": 10,
+              "column": 1,
+              "end_line": 10
+            },
+            "source": "Table = dict[str, list[int]]"
+          }
+        },
+        {
+          "item": "const",
+          "name": "LIMIT",
+          "exported": true,
+          "ty": {
+            "kind": "int"
+          },
+          "literal": 3,
+          "mutated": false,
+          "snippet": {
+            "span": {
+              "line": 12,
+              "column": 1,
+              "end_line": 12
+            },
+            "source": "LIMIT = 3"
+          }
+        },
+        {
+          "item": "const",
+          "name": "RATE",
+          "exported": true,
+          "ty": {
+            "kind": "float"
+          },
+          "literal": 0.5,
+          "mutated": false,
+          "snippet": {
+            "span": {
+              "line": 13,
+              "column": 1,
+              "end_line": 13
+            },
+            "source": "RATE = 0.5"
+          }
+        },
+        {
+          "item": "const",
+          "name": "NAME",
+          "exported": true,
+          "ty": {
+            "kind": "string"
+          },
+          "literal": "shapes",
+          "mutated": false,
+          "snippet": {
+            "span": {
+              "line": 14,
+              "column": 1,
+              "end_line": 14
+            },
+            "source": "NAME = \"shapes\""
+          }
+        },
+        {
+          "item": "const",
+          "name": "DEBUG",
+          "exported": true,
+          "ty": {
+            "kind": "boolean"
+          },
+          "literal": false,
+          "mutated": false,
+          "snippet": {
+            "span": {
+              "line": 15,
+              "column": 1,
+              "end_line": 15
+            },
+            "source": "DEBUG = False"
+          }
+        },
+        {
+          "item": "const",
+          "name": "SIZES",
+          "exported": true,
+          "ty": {
+            "kind": "array",
+            "element": {
+              "kind": "int"
+            }
+          },
+          "literal": null,
+          "mutated": false,
+          "snippet": {
+            "span": {
+              "line": 16,
+              "column": 1,
+              "end_line": 16
+            },
+            "source": "SIZES = [1, 2, 3]"
+          }
+        },
+        {
+          "item": "const",
+          "name": "UNITS",
+          "exported": true,
+          "ty": {
+            "kind": "map",
+            "key": {
+              "kind": "string"
+            },
+            "value": {
+              "kind": "float"
+            }
+          },
+          "literal": null,
+          "mutated": false,
+          "snippet": {
+            "span": {
+              "line": 17,
+              "column": 1,
+              "end_line": 17
+            },
+            "source": "UNITS = {\"cm\": 1.0, \"m\": 100.0}"
+          }
+        },
+        {
+          "item": "enum",
+          "name": "Kind",
+          "exported": true,
+          "base": "Enum",
+          "members": [
+            {
+              "name": "ROUND",
+              "value": "round",
+              "source": "'round'"
+            },
+            {
+              "name": "SQUARE",
+              "value": "square",
+              "source": "'square'"
+            }
+          ],
+          "snippet": {
+            "span": {
+              "line": 20,
+              "column": 1,
+              "end_line": 22
+            },
+            "source": "class Kind(Enum):\n    ROUND = \"round\"\n    SQUARE = \"square\""
+          }
+        },
+        {
+          "item": "enum",
+          "name": "Level",
+          "exported": true,
+          "base": "IntEnum",
+          "members": [
+            {
+              "name": "LOW",
+              "value": 1,
+              "source": "1"
+            },
+            {
+              "name": "HIGH",
+              "value": 2,
+              "source": "2"
+            }
+          ],
+          "snippet": {
+            "span": {
+              "line": 25,
+              "column": 1,
+              "end_line": 27
+            },
+            "source": "class Level(IntEnum):\n    LOW = 1\n    HIGH = 2"
+          }
+        },
+        {
+          "item": "function",
+          "name": "area",
+          "exported": true,
+          "type_params": [],
+          "params": [
+            {
+              "name": "width",
+              "ty": {
+                "kind": "float"
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            },
+            {
+              "name": "height",
+              "ty": {
+                "kind": "float"
+              },
+              "optional": true,
+              "rest": false,
+              "default": "1.0",
+              "pattern": null,
+              "mutated": false
+            }
+          ],
+          "returns": {
+            "kind": "float"
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": false,
+          "snippet": {
+            "span": {
+              "line": 30,
+              "column": 1,
+              "end_line": 31
+            },
+            "source": "def area(width: float, height: float = 1.0) -> float:\n    return width * height"
+          }
+        },
+        {
+          "item": "function",
+          "name": "label",
+          "exported": true,
+          "type_params": [],
+          "params": [
+            {
+              "name": "name",
+              "ty": {
+                "kind": "string"
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            },
+            {
+              "name": "color",
+              "ty": {
+                "kind": "named",
+                "name": "Color",
+                "file": "shapes.py",
+                "args": []
+              },
+              "optional": true,
+              "rest": false,
+              "default": "'red'",
+              "pattern": null,
+              "mutated": false
+            },
+            {
+              "name": "upper",
+              "ty": {
+                "kind": "boolean"
+              },
+              "optional": true,
+              "rest": false,
+              "default": "False",
+              "pattern": null,
+              "mutated": false
+            }
+          ],
+          "returns": {
+            "kind": "string"
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": false,
+          "snippet": {
+            "span": {
+              "line": 34,
+              "column": 1,
+              "end_line": 35
+            },
+            "source": "def label(name: str, color: Color = \"red\", *, upper: bool = False) -> str:\n    return name.upper() if upper else name"
+          }
+        },
+        {
+          "item": "function",
+          "name": "pick",
+          "exported": true,
+          "type_params": [],
+          "params": [
+            {
+              "name": "xs",
+              "ty": {
+                "kind": "array",
+                "element": {
+                  "kind": "int"
+                }
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            },
+            {
+              "name": "default",
+              "ty": {
+                "kind": "union",
+                "types": [
+                  {
+                    "kind": "int"
+                  },
+                  {
+                    "kind": "null"
+                  }
+                ]
+              },
+              "optional": true,
+              "rest": false,
+              "default": "None",
+              "pattern": null,
+              "mutated": false
+            }
+          ],
+          "returns": {
+            "kind": "union",
+            "types": [
+              {
+                "kind": "int"
+              },
+              {
+                "kind": "null"
+              }
+            ]
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": false,
+          "snippet": {
+            "span": {
+              "line": 38,
+              "column": 1,
+              "end_line": 39
+            },
+            "source": "def pick(xs: list[int], default: Optional[int] = None) -> int | None:\n    return xs[0] if xs else default"
+          }
+        },
+        {
+          "item": "function",
+          "name": "scale",
+          "exported": true,
+          "type_params": [],
+          "params": [
+            {
+              "name": "points",
+              "ty": {
+                "kind": "array",
+                "element": {
+                  "kind": "named",
+                  "name": "Point",
+                  "file": "shapes.py",
+                  "args": []
+                }
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            },
+            {
+              "name": "by",
+              "ty": {
+                "kind": "float"
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            }
+          ],
+          "returns": {
+            "kind": "array",
+            "element": {
+              "kind": "named",
+              "name": "Point",
+              "file": "shapes.py",
+              "args": []
+            }
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": false,
+          "snippet": {
+            "span": {
+              "line": 42,
+              "column": 1,
+              "end_line": 43
+            },
+            "source": "def scale(points: list[Point], by: float) -> list[Point]:\n    return [(x * by, y * by) for x, y in points]"
+          }
+        },
+        {
+          "item": "function",
+          "name": "total",
+          "exported": true,
+          "type_params": [],
+          "params": [
+            {
+              "name": "values",
+              "ty": {
+                "kind": "array",
+                "element": {
+                  "kind": "int"
+                }
+              },
+              "optional": false,
+              "rest": true,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            },
+            {
+              "name": "weights",
+              "ty": {
+                "kind": "map",
+                "key": {
+                  "kind": "string"
+                },
+                "value": {
+                  "kind": "float"
+                }
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false,
+              "keywords": true
+            }
+          ],
+          "returns": {
+            "kind": "float"
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": false,
+          "snippet": {
+            "span": {
+              "line": 46,
+              "column": 1,
+              "end_line": 47
+            },
+            "source": "def total(*values: int, **weights: float) -> float:\n    return sum(values) + sum(weights.values())"
+          }
+        },
+        {
+          "item": "function",
+          "name": "count_words",
+          "exported": true,
+          "type_params": [],
+          "params": [
+            {
+              "name": "words",
+              "ty": {
+                "kind": "array",
+                "element": {
+                  "kind": "string"
+                }
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            }
+          ],
+          "returns": {
+            "kind": "counter",
+            "key": {
+              "kind": "string"
+            },
+            "value": {
+              "kind": "int"
+            }
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": false,
+          "snippet": {
+            "span": {
+              "line": 50,
+              "column": 1,
+              "end_line": 51
+            },
+            "source": "def count_words(words: list[str]) -> Counter[str]:\n    return Counter(words)"
+          }
+        },
+        {
+          "item": "function",
+          "name": "group",
+          "exported": true,
+          "type_params": [],
+          "params": [
+            {
+              "name": "rows",
+              "ty": {
+                "kind": "array",
+                "element": {
+                  "kind": "tuple",
+                  "elements": [
+                    {
+                      "kind": "string"
+                    },
+                    {
+                      "kind": "int"
+                    }
+                  ]
+                }
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            }
+          ],
+          "returns": {
+            "kind": "default_dict",
+            "key": {
+              "kind": "string"
+            },
+            "value": {
+              "kind": "array",
+              "element": {
+                "kind": "int"
+              }
+            }
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": false,
+          "snippet": {
+            "span": {
+              "line": 54,
+              "column": 1,
+              "end_line": 58
+            },
+            "source": "def group(rows: list[tuple[str, int]]) -> defaultdict[str, list[int]]:\n    out: defaultdict[str, list[int]] = defaultdict(list)\n    for key, value in rows:\n        out[key].append(value)\n    return out"
+          }
+        },
+        {
+          "item": "function",
+          "name": "apply",
+          "exported": true,
+          "type_params": [],
+          "params": [
+            {
+              "name": "f",
+              "ty": {
+                "kind": "function",
+                "params": [
+                  {
+                    "name": "arg0",
+                    "ty": {
+                      "kind": "int"
+                    },
+                    "optional": false,
+                    "rest": false,
+                    "default": null,
+                    "pattern": null,
+                    "mutated": false
+                  }
+                ],
+                "returns": {
+                  "kind": "string"
+                }
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            },
+            {
+              "name": "x",
+              "ty": {
+                "kind": "int"
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            }
+          ],
+          "returns": {
+            "kind": "string"
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": false,
+          "snippet": {
+            "span": {
+              "line": 61,
+              "column": 1,
+              "end_line": 62
+            },
+            "source": "def apply(f: Callable[[int], str], x: int) -> str:\n    return f(x)"
+          }
+        },
+        {
+          "item": "function",
+          "name": "countdown",
+          "exported": true,
+          "type_params": [],
+          "params": [
+            {
+              "name": "n",
+              "ty": {
+                "kind": "int"
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            }
+          ],
+          "returns": {
+            "kind": "generator",
+            "element": {
+              "kind": "int"
+            }
+          },
+          "generator": true,
+          "is_async": false,
+          "arrow": false,
+          "throws": false,
+          "snippet": {
+            "span": {
+              "line": 65,
+              "column": 1,
+              "end_line": 68
+            },
+            "source": "def countdown(n: int) -> Iterator[int]:\n    while n > 0:\n        yield n\n        n -= 1"
+          }
+        },
+        {
+          "item": "function",
+          "name": "unique",
+          "exported": true,
+          "type_params": [],
+          "params": [
+            {
+              "name": "xs",
+              "ty": {
+                "kind": "array",
+                "element": {
+                  "kind": "string"
+                }
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            }
+          ],
+          "returns": {
+            "kind": "set",
+            "element": {
+              "kind": "string"
+            }
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": false,
+          "snippet": {
+            "span": {
+              "line": 71,
+              "column": 1,
+              "end_line": 72
+            },
+            "source": "def unique(xs: list[str]) -> set[str]:\n    return set(xs)"
+          }
+        },
+        {
+          "item": "function",
+          "name": "table",
+          "exported": true,
+          "type_params": [],
+          "params": [],
+          "returns": {
+            "kind": "named",
+            "name": "Table",
+            "file": "shapes.py",
+            "args": []
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": false,
+          "snippet": {
+            "span": {
+              "line": 75,
+              "column": 1,
+              "end_line": 76
+            },
+            "source": "def table() -> Table:\n    return {}"
+          }
+        },
+        {
+          "item": "function",
+          "name": "kind_of",
+          "exported": true,
+          "type_params": [],
+          "params": [
+            {
+              "name": "k",
+              "ty": {
+                "kind": "named",
+                "name": "Kind",
+                "file": "shapes.py",
+                "args": []
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            },
+            {
+              "name": "level",
+              "ty": {
+                "kind": "named",
+                "name": "Level",
+                "file": "shapes.py",
+                "args": []
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            }
+          ],
+          "returns": {
+            "kind": "string"
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": false,
+          "snippet": {
+            "span": {
+              "line": 79,
+              "column": 1,
+              "end_line": 80
+            },
+            "source": "def kind_of(k: Kind, level: Level) -> str:\n    return f\"{k.value}:{level.value}\""
+          }
+        },
+        {
+          "item": "function",
+          "name": "nothing",
+          "exported": true,
+          "type_params": [],
+          "params": [],
+          "returns": {
+            "kind": "void"
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": false,
+          "snippet": {
+            "span": {
+              "line": 83,
+              "column": 1,
+              "end_line": 84
+            },
+            "source": "def nothing() -> None:\n    pass"
+          }
+        }
+      ],
+      "statements": []
+    }
+  ],
+  "unsupported": []
+}

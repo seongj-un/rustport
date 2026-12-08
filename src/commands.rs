@@ -92,12 +92,15 @@ fn is_own_reference(sample_dir: &Path, krate: &Path) -> bool {
 }
 
 /// How the original's cases run: the system folders, its program and
-/// installation, the sample `src/`, and the built binary's folder.
-fn original_jail(
+/// installation, the sample `src/`, and the built binary's folder. The
+/// Python type observer runs the same way and also reads its own folder
+/// (`extra_read`).
+pub(crate) fn original_jail(
     isolation: Isolation,
     argv: &[OsString],
     src: &Path,
     bin_dir: Option<&Path>,
+    extra_read: Option<&Path>,
 ) -> Jail {
     let path = sandbox::host_path();
     let mut policy = Policy::base(Some(&path));
@@ -107,6 +110,9 @@ fn original_jail(
     }
     if let Some(dir) = bin_dir {
         policy.read_exec(dir);
+    }
+    if let Some(dir) = extra_read {
+        policy.read(dir);
     }
     Jail::new(isolation, policy)
 }
@@ -119,7 +125,7 @@ pub fn prepare_original(sample: &Sample, isolation: Isolation) -> Result<Origina
     let Some(build) = &sample.build else {
         let argv = sample::expand(&sample.run, &src, None);
         return Ok(Original {
-            jail: original_jail(isolation, &argv, &src, None),
+            jail: original_jail(isolation, &argv, &src, None, None),
             argv,
             _build: None,
         });
@@ -134,7 +140,7 @@ pub fn prepare_original(sample: &Sample, isolation: Isolation) -> Result<Origina
     }
     let bin = bin_dir.join(&sample.name);
     let argv = sample::expand(build, &src, Some(&bin));
-    let confine = original_jail(isolation, &argv, &src, None)
+    let confine = original_jail(isolation, &argv, &src, None, None)
         .confine(&[dir.path()])
         .map_err(|e| Error::failed(e.to_string()))?;
     let spec = Spec {
@@ -160,7 +166,7 @@ pub fn prepare_original(sample: &Sample, isolation: Isolation) -> Result<Origina
     }
     let argv = sample::expand(&sample.run, &src, Some(&bin));
     Ok(Original {
-        jail: original_jail(isolation, &argv, &src, Some(&bin_dir)),
+        jail: original_jail(isolation, &argv, &src, Some(&bin_dir), None),
         argv,
         _build: Some(dir),
     })

@@ -1,6 +1,6 @@
 # 변환(`rustport convert`)
 
-`rustport convert <프로젝트> --out <폴더>`는 TypeScript 프로젝트의 `src/`를 Rust 크레이트로 옮깁니다. 규칙이 뼈대(타입, 구조체, 함수 시그니처)를 만들고, 함수 본문은 LLM이 채웁니다. 프로젝트가 샘플(`sample.toml`이 있는 폴더)이면 케이스를 모두 통과할 때까지 빌드 오류와 케이스 차이를 모델에 돌려줍니다.
+`rustport convert <프로젝트> --out <폴더>`는 TypeScript 프로젝트의 `src/`를 Rust 크레이트로 옮깁니다(Python에서 다른 점과 지원 범위는 [convert-python.md](convert-python.md)). 규칙이 뼈대(타입, 구조체, 함수 시그니처)를 만들고, 함수 본문은 LLM이 채웁니다. 프로젝트가 샘플(`sample.toml`이 있는 폴더)이면 케이스를 모두 통과할 때까지 빌드 오류와 케이스 차이를 모델에 돌려줍니다.
 
 ```sh
 target/debug/rustport convert samples/ts/ledger --out /tmp/ledger-rs --target-dir target/convert
@@ -13,7 +13,7 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
 
 ## 옵션
 
-- `--lang ts`: 생략하면 `sample.toml`의 `lang`, 그다음 파일 확장자로 정합니다. 지금은 TypeScript만 변환합니다.
+- `--lang ts`: 생략하면 `sample.toml`의 `lang`, 그다음 파일 확장자로 정합니다. TypeScript와 Python(`python`)을 변환합니다. Python은 지금 `--skeleton-only`만 됩니다([convert-python.md](convert-python.md)).
 - `--model <이름>`: 함수를 채울 모델. 기본 `sonnet`.
 - `--record-llm <폴더>`: 모델에 보낸 요청과 응답을 요청마다 파일 하나로 남깁니다(`src/llm.rs`의 `ReplayBackend` 형식). 새 폴더나 빈 폴더만 받습니다. 한 실행에서 같은 요청이 다시 나오면(검사가 거절한 수정은 크레이트를 그대로 두므로 다음 프롬프트도 같습니다) 두 번째부터는 `<키>-2.json`, `<키>-3.json`으로 남기고, 재생은 같은 순서로 답합니다. 첫 번째는 번호 없는 `<키>.json`이라 이전 녹화도 그대로 맞습니다. 파일마다 몇 번째 응답인지 `"seq": n`으로 적습니다. 재생에서 녹화된 횟수보다 더 물으면 재생이 녹화 때와 다른 길로 간 것이므로, 대신 답하지 않고 "녹화된 응답이 없습니다"(몇 번 녹화됐고 몇 번째로 물었는지)로 멈춥니다. `seq`가 없는 파일은 순번 녹화 이전 형식이라(그때는 같은 요청을 한 번만 남겼습니다) 몇 번을 물어도 마지막 파일로 답합니다. 파일의 `seq`와 파일 이름의 순번이 다르면 쓸 수 없는 녹화로 봅니다.
 - `--replay <폴더>`: 모델 대신 녹화로 답합니다. 녹화에 없는 요청이 나오면 거기서 멈춥니다. 시험과 CI는 이 방식만 씁니다.

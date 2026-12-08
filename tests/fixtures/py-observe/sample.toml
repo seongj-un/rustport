@@ -1,0 +1,9 @@
+name = "observe"
+lang = "python"
+description = "타입 관찰 시험용 작은 샘플"
+
+[original]
+run = ["python3", "-B", "{src}/main.py"]
+
+[rust]
+bin = "observe"

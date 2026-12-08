@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 
 use crate::commands::{self, BuildOptions, Trust};
 use crate::error::Error;
-use crate::frontend;
+use crate::frontend::{self, Observations};
 use crate::fsutil;
 use crate::ir::Program;
 use crate::lang::{self, Lang};
@@ -51,17 +51,21 @@ pub struct ConvertOptions {
     pub skeleton_only: bool,
 }
 
-/// What convert reads: the program, the TypeScript sources by relative
-/// path, the sample when the project is one, and the package name.
+/// What convert reads: the program, the sources by relative path, the
+/// sample when the project is one, the package name, and for a Python
+/// sample the types its cases showed.
 pub struct Input {
     pub program: Program,
     pub sources: BTreeMap<String, String>,
     pub sample: Option<Sample>,
     pub package: String,
+    pub observed: Option<Observations>,
 }
 
 /// Reads the project: the language, `<project>/src` through the frontend,
-/// and the sample definition (cases) when there is a `sample.toml`.
+/// and the sample definition (cases) when there is a `sample.toml`. A
+/// Python sample's cases run once first with the type observer
+/// ([`frontend::observe_py`]), confined.
 pub fn read_input(project: &Path, lang: Option<Lang>) -> Result<Input, Error> {
     if !project.is_dir() {
         return Err(Error::usage(format!(
@@ -79,9 +83,9 @@ pub fn read_input(project: &Path, lang: Option<Lang>) -> Result<Input, Error> {
         (None, Some(sample)) => sample.lang,
         (None, None) => lang::detect(project)?,
     };
-    if lang != Lang::Ts {
+    if lang == Lang::C {
         return Err(Error::usage(format!(
-            "아직 TypeScript만 변환할 수 있습니다(언어: {lang})"
+            "아직 TypeScript와 Python만 변환할 수 있습니다(언어: {lang})"
         )));
     }
     let src = project.join("src");
@@ -91,7 +95,36 @@ pub fn read_input(project: &Path, lang: Option<Lang>) -> Result<Input, Error> {
             show_path(&src)
         )));
     }
-    let program = frontend::extract_ts(&src)?;
+    /// The entry file of `[original] run` (`python3 -B {src}/main.py` gives
+    /// `main.py`): the first argument under `{src}/` ending in `.py`.
+    fn python_entry(run: &[String]) -> Option<String> {
+        run.iter()
+            .find_map(|a| a.strip_prefix("{src}/"))
+            .filter(|f| f.ends_with(".py"))
+            .map(str::to_string)
+    }
+    let mut observed = None;
+    let program = match lang {
+        Lang::Python => {
+            if let Some(sample) = &sample {
+                let found = frontend::observe_py(sample, isolation()?)?;
+                say!(
+                    "타입 관찰: 케이스 {}개 중 {}개 기록(python {})",
+                    sample.cases.len(),
+                    found.cases,
+                    found.python.as_deref().unwrap_or("?")
+                );
+                for why in &found.missing {
+                    say!("  기록 없음  {why}");
+                }
+                observed = Some(found);
+            }
+            let mut program = frontend::extract_py(&src, observed.as_ref())?;
+            program.entry = sample.as_ref().and_then(|s| python_entry(&s.run));
+            program
+        }
+        _ => frontend::extract_ts(&src)?,
+    };
     let mut sources = BTreeMap::new();
     for module in &program.modules {
         let path = src.join(&module.file);
@@ -127,6 +160,7 @@ pub fn read_input(project: &Path, lang: Option<Lang>) -> Result<Input, Error> {
         sources,
         sample,
         package,
+        observed,
     })
 }
 
@@ -228,22 +262,60 @@ pub fn convert(options: &ConvertOptions) -> Result<bool, Error> {
             show_path(dir)
         )));
     }
+    // The model fills Python functions from stage 2B on. Checked before
+    // the cases run for the type observer.
+    let lang = match options.lang {
+        Some(lang) => Some(lang),
+        None if options.project.join("sample.toml").is_file() => {
+            Some(sample::load(&options.project)?.lang)
+        }
+        None if options.project.is_dir() => lang::detect(&options.project).ok(),
+        None => None,
+    };
+    if lang == Some(Lang::Python) && !options.skeleton_only {
+        return Err(Error::usage(
+            "Python 프로젝트는 아직 --skeleton-only로만 변환합니다(모델이 함수를 채우는 단계는 아직 없습니다)",
+        ));
+    }
     let isolation = isolation()?;
     let input = read_input(&options.project, options.lang)?;
     prepare_out(&options.out)?;
     let skeleton = skeleton::generate(&input.program, &input.package);
     if options.skeleton_only {
-        return check_skeleton(&skeleton, options, isolation);
+        for note in &input.program.notes {
+            say!("  프런트엔드  {note}");
+        }
+        return check_skeleton(&skeleton, options, isolation, frontend_report(&input));
     }
     crate::verify::run(&input, &skeleton, options, isolation)
 }
 
+/// What the report says about the frontend: its name and version, and for
+/// Python the interpreter and the observed cases.
+fn frontend_report(input: &Input) -> serde_json::Value {
+    let mut report = serde_json::json!({ "frontend": input.program.frontend });
+    if let Some(observed) = &input.observed {
+        report["python"] = serde_json::json!({
+            "path": observed.python_path.as_deref().map(show_path),
+            "version": observed.python,
+        });
+        report["observed_cases"] = serde_json::json!(observed.cases);
+        report["observed_missing"] = serde_json::json!(observed.missing);
+    }
+    if !input.program.notes.is_empty() {
+        report["frontend_notes"] = serde_json::json!(input.program.notes);
+    }
+    report
+}
+
 /// `--skeleton-only`: writes the skeleton with `todo!()` bodies, a report
-/// of the rules' notes, and runs `cargo check` on it (confined).
+/// of the rules' notes (plus the fields in `extra`, [`frontend_report`]),
+/// and runs `cargo check` on it (confined).
 pub(crate) fn check_skeleton(
     skeleton: &Skeleton,
     options: &ConvertOptions,
     isolation: Isolation,
+    extra: serde_json::Value,
 ) -> Result<bool, Error> {
     let rendered = skeleton.render_alone();
     write_crate(&options.out, &rendered.files)?;
@@ -258,7 +330,7 @@ pub(crate) fn check_skeleton(
         .iter()
         .filter(|s| s.signature.is_none())
         .count();
-    let report = serde_json::json!({
+    let mut report = serde_json::json!({
         "schema_version": 1,
         "skeleton_only": true,
         "package": skeleton.package,
@@ -268,6 +340,9 @@ pub(crate) fn check_skeleton(
         "signature_by_model": unmapped,
         "notes": skeleton.notes,
     });
+    if let (Some(report), serde_json::Value::Object(extra)) = (report.as_object_mut(), extra) {
+        report.extend(extra);
+    }
     write_crate(
         &options.out,
         &BTreeMap::from([(

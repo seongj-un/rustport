@@ -1,0 +1,270 @@
+"""rustport's type observer (docs/convert-python.md).
+
+    python3 [options] observe.py <src> <record> <script> [args...]
+
+Runs <script> as `__main__` the way `python3 [options] <script> [args...]`
+would: `sys.argv` is `[<script>, args...]`, `sys.path[0]` is the script's
+folder, and the working folder stays as it is. Meanwhile it records, for
+every function defined in a file under <src>, the type NAMES of its
+arguments, return values and yielded values, and the attribute types of
+instances of classes defined under <src>. Values are never recorded:
+neither strings nor numbers nor dictionary keys, and an attribute name only
+when the class's file spells it as an identifier. At exit the record is
+written as JSON to <record>, a file name in the starting working folder.
+"""
+
+import atexit
+import json
+import os
+import runpy
+import sys
+import types
+
+# Elements of a container looked at, and how deep, for its type name.
+SAMPLED_ELEMENTS = 16
+MAX_DEPTH = 4
+# Distinct type names kept per parameter, return or attribute.
+MAX_NAMES = 16
+# Instances of one class whose attributes are recorded.
+MAX_INSTANCES = 200
+
+RUNTIME_NAMES = {
+    ("_io", "TextIOWrapper"): "typing.TextIO",
+    ("_io", "StringIO"): "typing.TextIO",
+    ("csv", "DictReader"): "csv.DictReader",
+    ("csv", "DictWriter"): "csv.DictWriter",
+    ("_csv", "reader"): "csv.reader",
+    ("_csv", "writer"): "csv.writer",
+    ("argparse", "Namespace"): "argparse.Namespace",
+    ("argparse", "ArgumentParser"): "argparse.ArgumentParser",
+    ("re", "Pattern"): "re.Pattern",
+    ("re", "Match"): "re.Match",
+    ("builtins", "range"): "range",
+}
+SKIPPED_QUALNAMES = ("<module>", "__annotate__", "<genexpr>", "<listcomp>", "<dictcomp>", "<setcomp>")
+CALLABLE_TYPES = (
+    types.FunctionType, types.BuiltinFunctionType, types.MethodType,
+    types.BuiltinMethodType, types.LambdaType,
+)
+
+
+class Recorder:
+    def __init__(self, src, entry_module):
+        self.src = src
+        self.entry_module = entry_module
+        self.functions = {}
+        self.classes = {}
+        self.instances = {}
+        self.sources = {}
+        self.keys = {}
+
+    # ---- which code is the project's
+
+    def key(self, code):
+        """`aggregate.py:GroupStats.add` for project code, else None."""
+        found = self.keys.get(code)
+        if found is not None or code in self.keys:
+            return found
+        path = os.path.realpath(code.co_filename) if code.co_filename else ""
+        # Module and class bodies, comprehensions and generated annotation
+        # functions are not functions the frontend lists.
+        skipped = any(part in code.co_qualname for part in SKIPPED_QUALNAMES)
+        if path.startswith(self.src + os.sep) and path.endswith(".py") and not skipped:
+            rel = os.path.relpath(path, self.src).replace(os.sep, "/")
+            found = f"{rel}:{code.co_qualname}"
+        else:
+            found = None
+        self.keys[code] = found
+        return found
+
+    def project_file(self, cls):
+        module = sys.modules.get(cls.__module__)
+        path = getattr(module, "__file__", None)
+        if not path:
+            return None
+        path = os.path.realpath(path)
+        if path.startswith(self.src + os.sep):
+            return os.path.relpath(path, self.src).replace(os.sep, "/")
+        return None
+
+    # ---- type names
+
+    def module_name(self, cls):
+        if cls.__module__ == "__main__":
+            return self.entry_module
+        return cls.__module__
+
+    def name(self, value, depth=0):
+        cls = type(value)
+        if value is None:
+            return "None"
+        if cls in (bool, int, float, str, bytes):
+            return cls.__name__
+        if depth >= MAX_DEPTH:
+            return "object"
+        rel = self.project_file(cls)
+        if rel is not None:
+            self.instance(value, cls, rel, depth)
+            return f"{self.module_name(cls)}.{cls.__qualname__}"
+        if isinstance(value, dict):
+            items = list(value.items())[:SAMPLED_ELEMENTS]
+            keys = self.union([k for k, _ in items], depth)
+            values = self.union([v for _, v in items], depth)
+            base = cls.__name__ if cls.__name__ in ("Counter", "defaultdict", "OrderedDict") else "dict"
+            if base == "OrderedDict":
+                base = "dict"
+            return f"{base}[{keys}, {values}]" if items else base
+        if isinstance(value, (list, set, frozenset)):
+            elements = list(value)[:SAMPLED_ELEMENTS] if not isinstance(value, list) else value[:SAMPLED_ELEMENTS]
+            base = "list" if isinstance(value, list) else "set"
+            return f"{base}[{self.union(elements, depth)}]" if elements else base
+        if isinstance(value, tuple):
+            if 0 < len(value) <= 8:
+                return "tuple[" + ", ".join(self.name(v, depth + 1) for v in value) + "]"
+            return f"tuple[{self.union(list(value[:SAMPLED_ELEMENTS]), depth)}, ...]" if value else "tuple"
+        for klass in cls.__mro__:
+            runtime = RUNTIME_NAMES.get((klass.__module__, klass.__qualname__))
+            if runtime:
+                return runtime
+            if klass.__module__ in ("pathlib", "pathlib._local") and klass.__qualname__ in ("Path", "PurePath"):
+                return "pathlib.Path"
+        if isinstance(value, CALLABLE_TYPES) or cls.__name__ in ("function", "builtin_function_or_method"):
+            return "Callable"
+        if isinstance(value, BaseException):
+            return cls.__qualname__
+        return f"{cls.__module__}.{cls.__qualname__}"
+
+    def union(self, values, depth):
+        names = sorted({self.name(v, depth + 1) for v in values})
+        return " | ".join(names) if names else "object"
+
+    def instance(self, value, cls, rel, depth):
+        key = f"{rel}:{cls.__qualname__}"
+        seen = self.instances.get(key, 0)
+        if seen >= MAX_INSTANCES:
+            return
+        self.instances[key] = seen + 1
+        attrs = getattr(value, "__dict__", None)
+        if not isinstance(attrs, dict):
+            return
+        source = self.source(rel)
+        record = self.classes.setdefault(key, {})
+        for attr, item in list(attrs.items()):
+            # Only names the class's file spells: an attribute whose name
+            # came from data would put that data in the record.
+            if not isinstance(attr, str) or not attr.isidentifier() or attr not in source:
+                continue
+            add(record.setdefault(attr, []), self.name(item, depth + 1))
+
+    def source(self, rel):
+        if rel not in self.sources:
+            try:
+                with open(os.path.join(self.src, rel), encoding="utf-8") as handle:
+                    self.sources[rel] = handle.read()
+            except (OSError, UnicodeDecodeError):
+                self.sources[rel] = ""
+        return self.sources[rel]
+
+    # ---- events
+
+    def start(self, code, frame):
+        key = self.key(code)
+        if key is None:
+            return False
+        record = self.functions.setdefault(key, {"params": {}, "returns": []})
+        count = code.co_argcount + code.co_kwonlyargcount
+        flags = code.co_flags
+        if flags & 0x04:  # CO_VARARGS
+            count += 1
+        if flags & 0x08:  # CO_VARKEYWORDS
+            count += 1
+        local = frame.f_locals
+        for name in code.co_varnames[:count]:
+            if name in local:
+                add(record["params"].setdefault(name, []), self.name(local[name]))
+        return True
+
+    def returned(self, code, value, frame):
+        key = self.key(code)
+        if key is None:
+            return False
+        record = self.functions.setdefault(key, {"params": {}, "returns": []})
+        add(record["returns"], self.name(value))
+        # A method's object after the call: its attributes as changed.
+        if code.co_argcount and frame is not None:
+            first = frame.f_locals.get(code.co_varnames[0])
+            if first is not None and self.project_file(type(first)) is not None:
+                self.name(first)
+        return True
+
+    def yielded(self, code, value):
+        key = self.key(code)
+        if key is None:
+            return False
+        record = self.functions.setdefault(key, {"params": {}, "returns": []})
+        add(record.setdefault("yields", []), self.name(value))
+        return True
+
+    def write(self, path):
+        data = {
+            "python": ".".join(str(p) for p in sys.version_info[:3]),
+            "functions": self.functions,
+            "classes": self.classes,
+        }
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(data, handle, sort_keys=True)
+
+
+def add(names, name):
+    if name not in names and len(names) < MAX_NAMES:
+        names.append(name)
+        names.sort()
+
+
+def main(argv):
+    if sys.version_info < (3, 12):
+        print("observe.py: Python 3.12 or newer is needed (sys.monitoring)", file=sys.stderr)
+        sys.exit(2)
+    if len(argv) < 4:
+        print("usage: observe.py <src> <record> <script> [args...]", file=sys.stderr)
+        sys.exit(2)
+    src = os.path.realpath(argv[1])
+    record_path = os.path.join(os.getcwd(), argv[2])
+    script = argv[3]
+    entry = os.path.relpath(os.path.realpath(script), src).replace(os.sep, "/")
+    entry_module = entry[:-3].replace("/", ".") if entry.endswith(".py") else "__main__"
+    recorder = Recorder(src, entry_module)
+    atexit.register(recorder.write, record_path)
+
+    monitoring = sys.monitoring
+    tool = monitoring.PROFILER_ID
+    monitoring.use_tool_id(tool, "rustport-observe")
+    events = monitoring.events
+
+    def on_start(code, offset):
+        if not recorder.start(code, sys._getframe(1)):
+            return monitoring.DISABLE
+        return None
+
+    def on_return(code, offset, value):
+        if not recorder.returned(code, value, sys._getframe(1)):
+            return monitoring.DISABLE
+        return None
+
+    def on_yield(code, offset, value):
+        if not recorder.yielded(code, value):
+            return monitoring.DISABLE
+        return None
+
+    monitoring.register_callback(tool, events.PY_START, on_start)
+    monitoring.register_callback(tool, events.PY_RETURN, on_return)
+    monitoring.register_callback(tool, events.PY_YIELD, on_yield)
+    monitoring.set_events(tool, events.PY_START | events.PY_RETURN | events.PY_YIELD)
+
+    sys.argv = [script] + argv[4:]
+    sys.path[0] = os.path.dirname(os.path.realpath(script))
+    runpy.run_path(script, run_name="__main__")
+
+
+if __name__ == "__main__":
+    main(sys.argv)

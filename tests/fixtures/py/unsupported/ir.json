@@ -1,0 +1,304 @@
+{
+  "schema_version": 2,
+  "lang": "python",
+  "frontend": "python",
+  "modules": [
+    {
+      "file": "helpers.py",
+      "imports": [],
+      "items": [
+        {
+          "item": "function",
+          "name": "trace",
+          "exported": true,
+          "type_params": [],
+          "params": [
+            {
+              "name": "f",
+              "ty": {
+                "kind": "unknown"
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            }
+          ],
+          "returns": {
+            "kind": "unknown"
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": false,
+          "snippet": {
+            "span": {
+              "line": 1,
+              "column": 1,
+              "end_line": 2
+            },
+            "source": "def trace(f):\n    return f"
+          }
+        }
+      ],
+      "statements": []
+    },
+    {
+      "file": "odd.py",
+      "imports": [
+        {
+          "from": "datetime",
+          "file": null,
+          "names": [
+            {
+              "name": "*",
+              "alias": "datetime",
+              "type_only": false
+            }
+          ]
+        },
+        {
+          "from": "numpy",
+          "file": null,
+          "names": [
+            {
+              "name": "*",
+              "alias": "np",
+              "type_only": false
+            }
+          ]
+        },
+        {
+          "from": "os.path",
+          "file": null,
+          "names": []
+        },
+        {
+          "from": "helpers",
+          "file": "helpers.py",
+          "names": [
+            {
+              "name": "trace",
+              "alias": "trace",
+              "type_only": false
+            }
+          ]
+        }
+      ],
+      "items": [
+        {
+          "item": "class",
+          "name": "Meta",
+          "exported": true,
+          "type_params": [],
+          "extends": {
+            "kind": "other",
+            "text": "type"
+          },
+          "error_chain": [],
+          "fields": [],
+          "constructor": null,
+          "methods": [],
+          "snippet": {
+            "span": {
+              "line": 8,
+              "column": 1,
+              "end_line": 9
+            },
+            "source": "class Meta(type):\n    pass"
+          }
+        },
+        {
+          "item": "class",
+          "name": "Plugin",
+          "exported": true,
+          "type_params": [],
+          "extends": null,
+          "error_chain": [],
+          "fields": [],
+          "constructor": null,
+          "methods": [],
+          "snippet": {
+            "span": {
+              "line": 12,
+              "column": 1,
+              "end_line": 14
+            },
+            "source": "class Plugin(metaclass=Meta):\n    class Inner:\n        pass"
+          }
+        },
+        {
+          "item": "class",
+          "name": "Both",
+          "exported": true,
+          "type_params": [],
+          "extends": {
+            "kind": "other",
+            "text": "dict"
+          },
+          "error_chain": [],
+          "fields": [],
+          "constructor": null,
+          "methods": [],
+          "snippet": {
+            "span": {
+              "line": 17,
+              "column": 1,
+              "end_line": 18
+            },
+            "source": "class Both(dict, list):\n    pass"
+          }
+        },
+        {
+          "item": "function",
+          "name": "traced",
+          "exported": true,
+          "type_params": [],
+          "params": [
+            {
+              "name": "x",
+              "ty": {
+                "kind": "int"
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            }
+          ],
+          "returns": {
+            "kind": "int"
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": false,
+          "snippet": {
+            "span": {
+              "line": 21,
+              "column": 1,
+              "end_line": 23
+            },
+            "source": "@trace\ndef traced(x: int) -> int:\n    return eval(\"x + 1\")"
+          },
+          "decorators": [
+            "trace"
+          ]
+        },
+        {
+          "item": "function",
+          "name": "fetch",
+          "exported": true,
+          "type_params": [],
+          "params": [],
+          "returns": {
+            "kind": "int"
+          },
+          "generator": false,
+          "is_async": true,
+          "arrow": false,
+          "throws": false,
+          "snippet": {
+            "span": {
+              "line": 26,
+              "column": 1,
+              "end_line": 27
+            },
+            "source": "async def fetch() -> int:\n    return 1"
+          }
+        }
+      ],
+      "statements": [
+        {
+          "span": {
+            "line": 30,
+            "column": 1,
+            "end_line": 30
+          },
+          "source": "a, b = 1, 2"
+        }
+      ]
+    }
+  ],
+  "unsupported": [
+    {
+      "file": "odd.py",
+      "line": 1,
+      "column": 1,
+      "construct": "import of a standard module outside the v1 range (datetime)",
+      "excerpt": "import datetime"
+    },
+    {
+      "file": "odd.py",
+      "line": 2,
+      "column": 1,
+      "construct": "import from a package (numpy)",
+      "excerpt": "import numpy as np"
+    },
+    {
+      "file": "odd.py",
+      "line": 3,
+      "column": 1,
+      "construct": "star import",
+      "excerpt": "from os.path import *"
+    },
+    {
+      "file": "odd.py",
+      "line": 3,
+      "column": 1,
+      "construct": "import of a standard module outside the v1 range (os.path)",
+      "excerpt": "from os.path import *"
+    },
+    {
+      "file": "odd.py",
+      "line": 12,
+      "column": 1,
+      "construct": "metaclass",
+      "excerpt": "class Plugin(metaclass=Meta):"
+    },
+    {
+      "file": "odd.py",
+      "line": 13,
+      "column": 5,
+      "construct": "nested class",
+      "excerpt": "class Inner:"
+    },
+    {
+      "file": "odd.py",
+      "line": 17,
+      "column": 1,
+      "construct": "multiple inheritance",
+      "excerpt": "class Both(dict, list):"
+    },
+    {
+      "file": "odd.py",
+      "line": 21,
+      "column": 2,
+      "construct": "decorator trace",
+      "excerpt": "@trace"
+    },
+    {
+      "file": "odd.py",
+      "line": 23,
+      "column": 12,
+      "construct": "eval()",
+      "excerpt": "return eval(\"x + 1\")"
+    },
+    {
+      "file": "odd.py",
+      "line": 26,
+      "column": 1,
+      "construct": "async function",
+      "excerpt": "async def fetch() -> int:"
+    },
+    {
+      "file": "odd.py",
+      "line": 30,
+      "column": 1,
+      "construct": "top-level destructuring",
+      "excerpt": "a, b = 1, 2"
+    }
+  ]
+}

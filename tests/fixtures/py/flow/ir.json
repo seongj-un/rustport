@@ -1,0 +1,869 @@
+{
+  "schema_version": 2,
+  "lang": "python",
+  "frontend": "python",
+  "modules": [
+    {
+      "file": "main.py",
+      "imports": [
+        {
+          "from": "sys",
+          "file": null,
+          "names": [
+            {
+              "name": "*",
+              "alias": "sys",
+              "type_only": false
+            }
+          ]
+        },
+        {
+          "from": "util",
+          "file": "util.py",
+          "names": [
+            {
+              "name": "fill",
+              "alias": "fill",
+              "type_only": false
+            },
+            {
+              "name": "remember",
+              "alias": "remember",
+              "type_only": false
+            },
+            {
+              "name": "strict",
+              "alias": "strict",
+              "type_only": false
+            }
+          ]
+        }
+      ],
+      "items": [
+        {
+          "item": "const",
+          "name": "started",
+          "exported": true,
+          "ty": {
+            "kind": "boolean"
+          },
+          "literal": false,
+          "mutated": false,
+          "snippet": {
+            "span": {
+              "line": 5,
+              "column": 1,
+              "end_line": 5
+            },
+            "source": "started = False"
+          }
+        },
+        {
+          "item": "function",
+          "name": "run",
+          "exported": true,
+          "type_params": [],
+          "params": [
+            {
+              "name": "argv",
+              "ty": {
+                "kind": "array",
+                "element": {
+                  "kind": "string"
+                }
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            }
+          ],
+          "returns": {
+            "kind": "int"
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": true,
+          "snippet": {
+            "span": {
+              "line": 8,
+              "column": 1,
+              "end_line": 13
+            },
+            "source": "def run(argv: list[str]) -> int:\n    values: list[int] = []\n    fill(values)\n    for arg in argv:\n        remember(arg)\n    return strict(argv[0]) if argv else len(values)"
+          },
+          "raises": [
+            "ValueError"
+          ],
+          "throws_because": [
+            "calls strict (line 13)"
+          ]
+        }
+      ],
+      "statements": [
+        {
+          "span": {
+            "line": 16,
+            "column": 1,
+            "end_line": 16
+          },
+          "source": "print(\"loading\")"
+        }
+      ],
+      "main_guard": {
+        "span": {
+          "line": 18,
+          "column": 1,
+          "end_line": 19
+        },
+        "source": "if __name__ == \"__main__\":\n    sys.exit(run(sys.argv[1:]))"
+      }
+    },
+    {
+      "file": "util.py",
+      "imports": [
+        {
+          "from": "json",
+          "file": null,
+          "names": [
+            {
+              "name": "*",
+              "alias": "json",
+              "type_only": false
+            }
+          ]
+        },
+        {
+          "from": "pathlib",
+          "file": null,
+          "names": [
+            {
+              "name": "Path",
+              "alias": "Path",
+              "type_only": false
+            }
+          ]
+        }
+      ],
+      "items": [
+        {
+          "item": "const",
+          "name": "SEEN",
+          "exported": true,
+          "ty": {
+            "kind": "set",
+            "element": {
+              "kind": "string"
+            }
+          },
+          "literal": null,
+          "mutated": true,
+          "snippet": {
+            "span": {
+              "line": 6,
+              "column": 1,
+              "end_line": 6
+            },
+            "source": "SEEN: set[str] = set()"
+          }
+        },
+        {
+          "item": "const",
+          "name": "HISTORY",
+          "exported": true,
+          "ty": {
+            "kind": "array",
+            "element": {
+              "kind": "string"
+            }
+          },
+          "literal": null,
+          "mutated": true,
+          "snippet": {
+            "span": {
+              "line": 7,
+              "column": 1,
+              "end_line": 7
+            },
+            "source": "HISTORY: list[str] = []"
+          }
+        },
+        {
+          "item": "const",
+          "name": "ORDER",
+          "exported": true,
+          "ty": {
+            "kind": "array",
+            "element": {
+              "kind": "string"
+            }
+          },
+          "literal": null,
+          "mutated": false,
+          "snippet": {
+            "span": {
+              "line": 8,
+              "column": 1,
+              "end_line": 8
+            },
+            "source": "ORDER = [\"b\", \"a\"]"
+          }
+        },
+        {
+          "item": "function",
+          "name": "load",
+          "exported": true,
+          "type_params": [],
+          "params": [
+            {
+              "name": "path",
+              "ty": {
+                "kind": "string"
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            }
+          ],
+          "returns": {
+            "kind": "map",
+            "key": {
+              "kind": "unknown"
+            },
+            "value": {
+              "kind": "unknown"
+            }
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": true,
+          "snippet": {
+            "span": {
+              "line": 11,
+              "column": 1,
+              "end_line": 13
+            },
+            "source": "def load(path: str) -> dict:\n    with open(path, encoding=\"utf-8\") as handle:\n        return json.load(handle)"
+          },
+          "raises": [
+            "OSError",
+            "json.JSONDecodeError"
+          ],
+          "throws_because": [
+            "open() raises OSError (line 12)",
+            "json.load() raises json.JSONDecodeError (line 13)"
+          ]
+        },
+        {
+          "item": "function",
+          "name": "safe_load",
+          "exported": true,
+          "type_params": [],
+          "params": [
+            {
+              "name": "path",
+              "ty": {
+                "kind": "string"
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            }
+          ],
+          "returns": {
+            "kind": "union",
+            "types": [
+              {
+                "kind": "map",
+                "key": {
+                  "kind": "unknown"
+                },
+                "value": {
+                  "kind": "unknown"
+                }
+              },
+              {
+                "kind": "null"
+              }
+            ]
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": false,
+          "snippet": {
+            "span": {
+              "line": 16,
+              "column": 1,
+              "end_line": 20
+            },
+            "source": "def safe_load(path: str) -> dict | None:\n    try:\n        return load(path)\n    except (OSError, ValueError):\n        return None"
+          }
+        },
+        {
+          "item": "function",
+          "name": "strict",
+          "exported": true,
+          "type_params": [],
+          "params": [
+            {
+              "name": "text",
+              "ty": {
+                "kind": "string"
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            }
+          ],
+          "returns": {
+            "kind": "int"
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": true,
+          "snippet": {
+            "span": {
+              "line": 23,
+              "column": 1,
+              "end_line": 27
+            },
+            "source": "def strict(text: str) -> int:\n    try:\n        return int(text)\n    except ValueError:\n        raise"
+          },
+          "raises": [
+            "ValueError"
+          ],
+          "throws_because": [
+            "raise ValueError again (line 27)"
+          ]
+        },
+        {
+          "item": "function",
+          "name": "only_os",
+          "exported": true,
+          "type_params": [],
+          "params": [
+            {
+              "name": "path",
+              "ty": {
+                "kind": "string"
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            }
+          ],
+          "returns": {
+            "kind": "map",
+            "key": {
+              "kind": "unknown"
+            },
+            "value": {
+              "kind": "unknown"
+            }
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": true,
+          "snippet": {
+            "span": {
+              "line": 30,
+              "column": 1,
+              "end_line": 34
+            },
+            "source": "def only_os(path: str) -> dict:\n    try:\n        return load(path)\n    except OSError:\n        return {}"
+          },
+          "raises": [
+            "json.JSONDecodeError"
+          ],
+          "throws_because": [
+            "calls load (line 32)"
+          ]
+        },
+        {
+          "item": "function",
+          "name": "write",
+          "exported": true,
+          "type_params": [],
+          "params": [
+            {
+              "name": "path",
+              "ty": {
+                "kind": "runtime",
+                "name": "pathlib.Path",
+                "args": []
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            },
+            {
+              "name": "text",
+              "ty": {
+                "kind": "string"
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            }
+          ],
+          "returns": {
+            "kind": "void"
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": true,
+          "snippet": {
+            "span": {
+              "line": 37,
+              "column": 1,
+              "end_line": 38
+            },
+            "source": "def write(path: Path, text: str) -> None:\n    path.write_text(text, encoding=\"utf-8\")"
+          },
+          "raises": [
+            "OSError"
+          ],
+          "throws_because": [
+            ".write_text() raises OSError (line 38)"
+          ]
+        },
+        {
+          "item": "function",
+          "name": "fill",
+          "exported": true,
+          "type_params": [],
+          "params": [
+            {
+              "name": "xs",
+              "ty": {
+                "kind": "array",
+                "element": {
+                  "kind": "int"
+                }
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": true
+            }
+          ],
+          "returns": {
+            "kind": "void"
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": false,
+          "snippet": {
+            "span": {
+              "line": 41,
+              "column": 1,
+              "end_line": 42
+            },
+            "source": "def fill(xs: list[int]) -> None:\n    xs.append(1)"
+          }
+        },
+        {
+          "item": "function",
+          "name": "rename",
+          "exported": true,
+          "type_params": [],
+          "params": [
+            {
+              "name": "rows",
+              "ty": {
+                "kind": "array",
+                "element": {
+                  "kind": "map",
+                  "key": {
+                    "kind": "string"
+                  },
+                  "value": {
+                    "kind": "string"
+                  }
+                }
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": true
+            }
+          ],
+          "returns": {
+            "kind": "void"
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": false,
+          "snippet": {
+            "span": {
+              "line": 45,
+              "column": 1,
+              "end_line": 47
+            },
+            "source": "def rename(rows: list[dict[str, str]]) -> None:\n    for row in rows:\n        row[\"name\"] = row[\"name\"].upper()"
+          }
+        },
+        {
+          "item": "function",
+          "name": "total",
+          "exported": true,
+          "type_params": [],
+          "params": [
+            {
+              "name": "xs",
+              "ty": {
+                "kind": "array",
+                "element": {
+                  "kind": "int"
+                }
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            }
+          ],
+          "returns": {
+            "kind": "int"
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": false,
+          "snippet": {
+            "span": {
+              "line": 50,
+              "column": 1,
+              "end_line": 53
+            },
+            "source": "def total(xs: list[int]) -> int:\n    copy = sorted(xs)\n    copy.append(0)\n    return sum(copy)"
+          }
+        },
+        {
+          "item": "function",
+          "name": "first_word",
+          "exported": true,
+          "type_params": [],
+          "params": [
+            {
+              "name": "line",
+              "ty": {
+                "kind": "string"
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            }
+          ],
+          "returns": {
+            "kind": "string"
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": false,
+          "snippet": {
+            "span": {
+              "line": 56,
+              "column": 1,
+              "end_line": 59
+            },
+            "source": "def first_word(line: str) -> str:\n    parts = line.split(\" \")\n    parts.pop()\n    return parts[0]"
+          }
+        },
+        {
+          "item": "function",
+          "name": "remember",
+          "exported": true,
+          "type_params": [],
+          "params": [
+            {
+              "name": "name",
+              "ty": {
+                "kind": "string"
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            }
+          ],
+          "returns": {
+            "kind": "void"
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": false,
+          "snippet": {
+            "span": {
+              "line": 62,
+              "column": 1,
+              "end_line": 63
+            },
+            "source": "def remember(name: str) -> None:\n    SEEN.add(name)"
+          }
+        },
+        {
+          "item": "function",
+          "name": "log",
+          "exported": true,
+          "type_params": [],
+          "params": [
+            {
+              "name": "entry",
+              "ty": {
+                "kind": "string"
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            }
+          ],
+          "returns": {
+            "kind": "void"
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": false,
+          "snippet": {
+            "span": {
+              "line": 66,
+              "column": 1,
+              "end_line": 68
+            },
+            "source": "def log(entry: str) -> None:\n    record = HISTORY\n    record.append(entry)"
+          }
+        },
+        {
+          "item": "function",
+          "name": "shadow",
+          "exported": true,
+          "type_params": [],
+          "params": [
+            {
+              "name": "entry",
+              "ty": {
+                "kind": "string"
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            }
+          ],
+          "returns": {
+            "kind": "array",
+            "element": {
+              "kind": "string"
+            }
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": false,
+          "snippet": {
+            "span": {
+              "line": 71,
+              "column": 1,
+              "end_line": 74
+            },
+            "source": "def shadow(entry: str) -> list[str]:\n    ORDER = [entry]\n    ORDER.append(entry)\n    return ORDER"
+          }
+        },
+        {
+          "item": "function",
+          "name": "make_counter",
+          "exported": true,
+          "type_params": [],
+          "params": [
+            {
+              "name": "start",
+              "ty": {
+                "kind": "int"
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            }
+          ],
+          "returns": {
+            "kind": "unknown"
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": false,
+          "snippet": {
+            "span": {
+              "line": 77,
+              "column": 1,
+              "end_line": 85
+            },
+            "source": "def make_counter(start: int):\n    count = start\n\n    def step() -> int:\n        nonlocal count\n        count += 1\n        return count\n\n    return step"
+          }
+        },
+        {
+          "item": "function",
+          "name": "squares",
+          "exported": true,
+          "type_params": [],
+          "params": [
+            {
+              "name": "n",
+              "ty": {
+                "kind": "int"
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            }
+          ],
+          "returns": {
+            "kind": "map",
+            "key": {
+              "kind": "int"
+            },
+            "value": {
+              "kind": "int"
+            }
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": false,
+          "snippet": {
+            "span": {
+              "line": 88,
+              "column": 1,
+              "end_line": 89
+            },
+            "source": "def squares(n: int) -> dict[int, int]:\n    return {i: i * i for i in range(n) if i % 2 == 0}"
+          }
+        },
+        {
+          "item": "function",
+          "name": "by_length",
+          "exported": true,
+          "type_params": [],
+          "params": [
+            {
+              "name": "words",
+              "ty": {
+                "kind": "array",
+                "element": {
+                  "kind": "string"
+                }
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            }
+          ],
+          "returns": {
+            "kind": "array",
+            "element": {
+              "kind": "string"
+            }
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": false,
+          "snippet": {
+            "span": {
+              "line": 92,
+              "column": 1,
+              "end_line": 93
+            },
+            "source": "def by_length(words: list[str]) -> list[str]:\n    return sorted(words, key=lambda w: (len(w), w), reverse=True)"
+          }
+        },
+        {
+          "item": "function",
+          "name": "untyped",
+          "exported": true,
+          "type_params": [],
+          "params": [
+            {
+              "name": "a",
+              "ty": {
+                "kind": "unknown"
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            },
+            {
+              "name": "b",
+              "ty": {
+                "kind": "unknown"
+              },
+              "optional": true,
+              "rest": false,
+              "default": "2",
+              "pattern": null,
+              "mutated": false
+            }
+          ],
+          "returns": {
+            "kind": "unknown"
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": false,
+          "snippet": {
+            "span": {
+              "line": 96,
+              "column": 1,
+              "end_line": 97
+            },
+            "source": "def untyped(a, b=2):\n    return a + b"
+          }
+        }
+      ],
+      "statements": []
+    }
+  ],
+  "unsupported": []
+}

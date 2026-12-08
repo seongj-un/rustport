@@ -7,7 +7,7 @@ use crate::skeleton::{self, Skeleton};
 /// `app.ts` with a constant, a function, a class with a method, and a
 /// function that writes a file.
 const PROGRAM: &str = r#"{
-  "schema_version": 1, "lang": "typescript", "frontend": "typescript 6.0.3",
+  "schema_version": 2, "lang": "typescript", "frontend": "typescript 6.0.3",
   "modules": [
     {"file": "app.ts", "imports": [], "statements": [], "items": [
       {"item": "function", "name": "total", "exported": true, "type_params": [],

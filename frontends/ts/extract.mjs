@@ -13,7 +13,7 @@ import { lstatSync, readdirSync } from "node:fs";
 import path from "node:path";
 import ts from "typescript";
 
-const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 2;
 const EXCERPT_CHARS = 120;
 const MAX_TYPE_DEPTH = 24;
 
