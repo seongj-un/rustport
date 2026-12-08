@@ -109,29 +109,119 @@ fn check_crate_dir(dir: &Path) -> Result<(), Error> {
     Ok(())
 }
 
+/// The cache directory tag cargo puts in a target folder it creates. Since
+/// rustport creates and locks the folder first, it writes the tag itself;
+/// cargo refuses `cargo clean` in a folder without it.
+const CACHEDIR_TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n\
+# This file is a cache directory tag created by rustport for cargo builds.\n\
+# For information about cache directory tags see https://bford.info/cachedir/\n";
+
+/// Makes `--target-dir` usable: an absolute path (cargo and the cases run in
+/// other folders) to a folder marked with `CACHEDIR.TAG`. A new or empty folder
+/// gets the tag, as does one cargo already built in (`.rustc_info.json`); any
+/// other non-empty folder is refused, so a wrong path never gets cleaned.
+fn prepare_target_dir(dir: &Path) -> Result<PathBuf, Error> {
+    let fail = |e: std::io::Error| {
+        Error::failed(format!(
+            "--target-dir 폴더를 준비하지 못했습니다: {}: {e}",
+            show_path(dir)
+        ))
+    };
+    let dir = std::path::absolute(dir).map_err(fail)?;
+    let tag = dir.join("CACHEDIR.TAG");
+    if fs::symlink_metadata(&tag).is_ok_and(|m| m.is_file()) {
+        return Ok(dir);
+    }
+    match fs::symlink_metadata(&dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir_all(&dir).map_err(fail)?;
+        }
+        Err(e) => return Err(fail(e)),
+        Ok(meta) if !meta.is_dir() => {
+            return Err(Error::usage(format!(
+                "--target-dir 경로가 폴더가 아닙니다: {}",
+                show_path(&dir)
+            )));
+        }
+        Ok(_) => {
+            let names: Vec<OsString> = fs::read_dir(&dir)
+                .map_err(fail)?
+                .filter_map(|entry| entry.ok().map(|e| e.file_name()))
+                .filter(|name| name != ".rustport.lock")
+                .collect();
+            if !names.is_empty() && !names.iter().any(|name| name == ".rustc_info.json") {
+                return Err(Error::usage(format!(
+                    "--target-dir 폴더가 비어 있지 않은데 cargo 빌드 폴더도 아닙니다(CACHEDIR.TAG 없음). 새 경로나 빈 폴더를 주세요: {}",
+                    show_path(&dir)
+                )));
+            }
+        }
+    }
+    fs::write(&tag, CACHEDIR_TAG).map_err(fail)?;
+    Ok(dir)
+}
+
+/// `cargo <args>` run in `cwd` with this process's environment, minus the
+/// variables that would move the build output somewhere else.
+fn cargo_spec(args: Vec<OsString>, cwd: &Path) -> Spec {
+    let mut argv: Vec<OsString> = vec!["cargo".into()];
+    argv.extend(args);
+    Spec {
+        argv,
+        cwd: cwd.to_path_buf(),
+        env: Env::Inherit {
+            remove: vec![
+                "CARGO_TARGET_DIR",
+                "CARGO_BUILD_TARGET",
+                "CARGO_BUILD_TARGET_DIR",
+            ],
+            remove_prefixes: vec![],
+        },
+        stdin: Stdin::Null,
+        timeout: RUST_BUILD_TIMEOUT,
+        output_cap: BUILD_OUTPUT_CAP,
+    }
+}
+
+/// The `[package] name` of a crate manifest.
+fn package_name(manifest: &Path) -> Result<String, Error> {
+    #[derive(serde::Deserialize)]
+    struct Manifest {
+        package: Option<Package>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Package {
+        name: String,
+    }
+    let text = sample::read_toml(manifest, "Cargo.toml").map_err(|e| Error::failed(e.message()))?;
+    let parsed: Manifest = sample::parse_toml(manifest, &text, "Cargo.toml")
+        .map_err(|e| Error::failed(e.message()))?;
+    parsed.package.map(|p| p.name).ok_or_else(|| {
+        Error::failed(format!(
+            "Cargo.toml에 [package] name 값이 없습니다: {}",
+            show_path(manifest)
+        ))
+    })
+}
+
 /// Builds the crate with `cargo build --release` from a temporary copy (so no
 /// `Cargo.lock` or `target/` lands in the crate folder) into `target_dir`, or
-/// into a fresh temporary folder when none is given. A given target folder is
-/// locked for the whole compare, so two compares never share it at once.
+/// into a fresh temporary folder when none is given.
+///
+/// A given target folder is reused for dependency builds and locked for the
+/// whole compare, so two compares never share it at once. Every copy of a
+/// package with the same name builds to the same place there, and cargo judges
+/// freshness by file times, so the package's own outputs are cleaned first:
+/// the binary that runs is always built from this crate.
 fn build_rust(crate_dir: &Path, target_dir: Option<&Path>, bin: &str) -> Result<RustBinary, Error> {
-    let copy = temp_dir("rustport-crate-")?;
-    fsutil::copy_tree(crate_dir, copy.path(), TREE_LIMITS, &["target", ".git"]).map_err(|e| {
-        Error::failed(format!(
-            "Rust 크레이트를 임시 폴더로 복사하지 못했습니다: {e}"
-        ))
-    })?;
     let (target, target_tmp, lock) = match target_dir {
         Some(dir) => {
             let fail = |e: std::io::Error| {
                 Error::failed(format!(
-                    "--target-dir 폴더를 준비하지 못했습니다: {}: {e}",
+                    "--target-dir 폴더를 잠그지 못했습니다: {}: {e}",
                     show_path(dir)
                 ))
             };
-            // cargo runs in the crate copy and cases run in their own work
-            // folders, so a relative path must be fixed against our cwd now.
-            let dir = &std::path::absolute(dir).map_err(fail)?;
-            fs::create_dir_all(dir).map_err(fail)?;
             let lock = File::options()
                 .create(true)
                 .truncate(false)
@@ -146,35 +236,45 @@ fn build_rust(crate_dir: &Path, target_dir: Option<&Path>, bin: &str) -> Result<
             (tmp.path().to_path_buf(), Some(tmp), None)
         }
     };
-    let argv: Vec<OsString> = vec![
-        "cargo".into(),
-        "build".into(),
+    // Copy only once the target folder is ours, so no other build lands
+    // between the copy and the build.
+    let copy = temp_dir("rustport-crate-")?;
+    fsutil::copy_tree(crate_dir, copy.path(), TREE_LIMITS, &["target", ".git"]).map_err(|e| {
+        Error::failed(format!(
+            "Rust 크레이트를 임시 폴더로 복사하지 못했습니다: {e}"
+        ))
+    })?;
+    let manifest = copy.path().join("Cargo.toml");
+    // No --quiet: it also hides cargo's own error messages.
+    let common: Vec<OsString> = vec![
         "--release".into(),
-        "--quiet".into(),
         "--color".into(),
         "never".into(),
         "--manifest-path".into(),
-        copy.path().join("Cargo.toml").into(),
+        manifest.clone().into(),
         "--target-dir".into(),
         target.clone().into(),
     ];
-    let spec = Spec {
-        argv,
-        cwd: copy.path().to_path_buf(),
-        env: Env::Inherit {
-            remove: vec![
-                "CARGO_TARGET_DIR",
-                "CARGO_BUILD_TARGET",
-                "CARGO_BUILD_TARGET_DIR",
-            ],
-            remove_prefixes: vec![],
-        },
-        stdin: Stdin::Null,
-        timeout: RUST_BUILD_TIMEOUT,
-        output_cap: BUILD_OUTPUT_CAP,
-    };
-    // A reused target folder may hold this name from an earlier crate; only a
-    // binary this build produced may run.
+    if target_tmp.is_none() {
+        let mut args: Vec<OsString> =
+            vec!["clean".into(), "-p".into(), package_name(&manifest)?.into()];
+        args.extend(common.iter().cloned());
+        let output = exec::run(&cargo_spec(args, copy.path()))
+            .map_err(|e| Error::failed(format!("cargo clean이 끝나지 않았습니다: {e}")))?;
+        if !output.status.success() {
+            return Err(Error::failed(format!(
+                "이전 빌드 결과를 지우지 못했습니다(cargo clean 종료 코드 {}): {}",
+                exec::describe_status(&output.status),
+                show_path(&target)
+            ))
+            .with_log(tail_lines(&output.stderr, BUILD_LOG_LINES)));
+        }
+    }
+    let mut args: Vec<OsString> = vec!["build".into()];
+    args.extend(common);
+    let spec = cargo_spec(args, copy.path());
+    // A crate whose binary has another name must not find an earlier crate's
+    // binary under this name.
     let path = target.join("release").join(bin);
     match fs::remove_file(&path) {
         Ok(()) => {}
@@ -453,6 +553,11 @@ struct JsonSummary {
 pub fn compare(options: &CompareOptions) -> Result<bool, Error> {
     let sample = sample::load(&options.sample)?;
     check_crate_dir(&options.rust)?;
+    let target_dir = options
+        .target_dir
+        .as_deref()
+        .map(prepare_target_dir)
+        .transpose()?;
     let original = prepare_original(&sample)?;
     if !options.json {
         say!(
@@ -463,11 +568,7 @@ pub fn compare(options: &CompareOptions) -> Result<bool, Error> {
         );
         say!("Rust 크레이트: {}", show_path(&options.rust));
     }
-    let rust = match build_rust(
-        &options.rust,
-        options.target_dir.as_deref(),
-        &sample.rust_bin,
-    ) {
+    let rust = match build_rust(&options.rust, target_dir.as_deref(), &sample.rust_bin) {
         Ok(binary) => Some(binary),
         Err(e) => {
             e.print();

@@ -241,22 +241,17 @@ fn compare_flags_each_wrong_field() {
         let out = compare_json(&sample, &krate);
         let report = parse_report(&out);
         let case = &report["cases"][0];
+        let err = stderr_text(&out);
         match expect.field {
             None => {
-                assert_eq!(
-                    out.status.code(),
-                    Some(0),
-                    "{}: {}",
-                    expect.name,
-                    stderr_text(&out)
-                );
-                assert_eq!(case["status"], "pass");
+                assert_eq!(out.status.code(), Some(0), "{}: {err}", expect.name);
+                assert_eq!(case["status"], "pass", "{}: {err}", expect.name);
                 assert_eq!(case["mismatches"], json!([]));
                 assert!(case["rust_ms"].as_f64().is_some());
             }
             Some((field, path, line)) => {
-                assert_eq!(out.status.code(), Some(1), "{}", expect.name);
-                assert_eq!(case["status"], "fail", "{}", expect.name);
+                assert_eq!(out.status.code(), Some(1), "{}: {err}", expect.name);
+                assert_eq!(case["status"], "fail", "{}: {err}", expect.name);
                 let mismatches = case["mismatches"].as_array().unwrap();
                 assert_eq!(mismatches.len(), 1, "{}: {mismatches:?}", expect.name);
                 assert_eq!(mismatches[0]["field"], field, "{}", expect.name);
@@ -323,7 +318,23 @@ fn compare_accepts_relative_paths() {
         tmp.path().join("build/release/mini").is_file(),
         "built outside --target-dir"
     );
+    assert!(tmp.path().join("build/CACHEDIR.TAG").is_file());
     assert!(!tmp.path().join("good/build").exists());
+
+    // A folder that is neither empty nor a cargo build folder is refused
+    // before anything runs, so a mistyped path is never cleaned.
+    let out = rustport()
+        .args(["compare", "mini", "--rust", "good", "--target-dir", "good"])
+        .current_dir(tmp.path())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{}", stderr_text(&out));
+    assert!(
+        stderr_text(&out).contains("cargo 빌드 폴더도 아닙니다"),
+        "{}",
+        stderr_text(&out)
+    );
+    assert!(!tmp.path().join("good/CACHEDIR.TAG").exists());
 
     // A crate whose binary has another name must not run the `mini` binary
     // the earlier build left in the same target folder.
@@ -348,6 +359,66 @@ fn compare_accepts_relative_paths() {
     assert!(
         stderr_text(&out).contains("빌드 결과에 실행 파일이 없습니다"),
         "{}",
+        stderr_text(&out)
+    );
+}
+
+/// Sets the modification time of every file under `dir`.
+fn touch_tree(dir: &Path, time: std::time::SystemTime) {
+    for path in tree(dir).into_keys() {
+        let file = fs::File::options()
+            .write(true)
+            .open(dir.join(path))
+            .unwrap();
+        file.set_modified(time).unwrap();
+    }
+}
+
+#[test]
+fn compare_never_runs_another_crates_build() {
+    // Two crates with the same package name build to the same place in a
+    // shared target folder. When the earlier build's files look newer than
+    // the next crate's sources (another compare built in between, or a file
+    // system with coarse times), cargo calls the next build fresh.
+    let tmp = tempfile::tempdir().unwrap();
+    let sample = mini_sample(tmp.path(), "args = []\n");
+    record_ok(&sample);
+    let target = tmp.path().join("target");
+    let compare = |krate: &Path| {
+        rustport()
+            .arg("compare")
+            .arg(&sample)
+            .arg("--rust")
+            .arg(krate)
+            .arg("--json")
+            .arg("--target-dir")
+            .arg(&target)
+            .output()
+            .unwrap()
+    };
+    let first = mini_crate(
+        tmp.path(),
+        "first",
+        &variant_main(Variant { exit: 4, ..GOOD }),
+    );
+    let out = compare(&first);
+    assert_eq!(
+        parse_report(&out)["cases"][0]["status"],
+        "fail",
+        "{}",
+        stderr_text(&out)
+    );
+
+    touch_tree(
+        &target,
+        std::time::SystemTime::now() + Duration::from_secs(3600),
+    );
+    let second = mini_crate(tmp.path(), "second", &variant_main(GOOD));
+    let out = compare(&second);
+    assert_eq!(
+        parse_report(&out)["cases"][0]["status"],
+        "pass",
+        "ran the first crate's binary: {}",
         stderr_text(&out)
     );
 }
