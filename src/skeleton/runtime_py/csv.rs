@@ -22,6 +22,10 @@ enum State {
 }
 
 /// `csv.reader(f)`: rows as lists of strings, `[]` for a blank line.
+/// A clone reads the same stream on from where the original is (Python
+/// shares the one object; a clone is only there so that classes holding a
+/// reader can derive `Clone`).
+#[derive(Clone)]
 pub struct Reader {
     input: TextIO,
     /// `reader.line_num`: lines read from the input so far.
@@ -226,6 +230,7 @@ impl DictRow {
 }
 
 /// `csv.DictReader(f)`: the first row names the fields.
+#[derive(Clone)]
 pub struct DictReader {
     reader: Reader,
     fieldnames: Option<Vec<String>>,
@@ -308,7 +313,8 @@ fn quote_field(field: &str, only: bool) -> String {
     }
 }
 
-/// `csv.writer(f)`.
+/// `csv.writer(f)`. Clones write to the same stream.
+#[derive(Clone)]
 pub struct Writer {
     output: TextIO,
 }
@@ -329,6 +335,7 @@ impl Writer {
 }
 
 /// `csv.DictWriter(f, fieldnames)`.
+#[derive(Clone)]
 pub struct DictWriter {
     writer: Writer,
     pub fieldnames: Vec<String>,
@@ -369,5 +376,32 @@ impl DictWriter {
             .map(|name| row.get(name).cloned().unwrap_or_default())
             .collect();
         self.writer.writerow(&values)
+    }
+}
+
+// Classes holding a reader or a writer derive `Debug` for the exception
+// type; the name is enough.
+
+impl std::fmt::Debug for Reader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("csv.reader")
+    }
+}
+
+impl std::fmt::Debug for DictReader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("csv.DictReader")
+    }
+}
+
+impl std::fmt::Debug for Writer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("csv.writer")
+    }
+}
+
+impl std::fmt::Debug for DictWriter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("csv.DictWriter")
     }
 }
