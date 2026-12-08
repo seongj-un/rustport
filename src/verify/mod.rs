@@ -130,12 +130,25 @@ pub fn run_with(
         None
     };
     let mut cases: Option<Vec<CaseRun>> = None;
+    // The state that passed the most cases (the latest of equals), kept so
+    // that a last fix that breaks the build or passes fewer cases does not
+    // leave a worse crate than one the loop already had.
+    let mut best: Option<Best> = None;
     if let (Some(sample), Some(_)) = (&input.sample, &binary) {
         let mut round = 0;
         loop {
             let runs = run_cases(sample, binary.as_ref().expect("built"));
             let failing: Vec<&CaseRun> = runs.iter().filter(|r| !r.passed).collect();
             say!("케이스: {}/{} 통과", runs.len() - failing.len(), runs.len());
+            let passed = runs.len() - failing.len();
+            if best.as_ref().is_none_or(|b| passed >= b.passed) {
+                best = Some(Best {
+                    passed,
+                    filled: state.filled.clone(),
+                    failed: state.failed.clone(),
+                    runs: runs.clone(),
+                });
+            }
             let done = failing.is_empty() || round >= limits.fix_rounds || state.stopped.is_some();
             if done {
                 cases = Some(runs);
@@ -161,7 +174,31 @@ pub fn run_with(
             }
         }
     }
-    // The crate as it ends up (a failed build leaves the last attempt).
+    let mut build_ok = binary.is_some();
+    if let Some(best) = best {
+        let last_passed = cases
+            .as_ref()
+            .filter(|_| build_ok)
+            .map(|runs| runs.iter().filter(|r| r.passed).count());
+        if last_passed.is_none_or(|p| p < best.passed) {
+            state.notes.push(format!(
+                "마지막 수정 뒤 {}, 케이스를 가장 많이 통과한 상태({}/{})로 되돌렸습니다",
+                if build_ok {
+                    "통과한 케이스가 줄어"
+                } else {
+                    "빌드가 되지 않아"
+                },
+                best.passed,
+                best.runs.len()
+            ));
+            state.filled = best.filled;
+            state.failed = best.failed;
+            cases = Some(best.runs);
+            build_ok = true;
+        }
+    }
+    // The crate as it ends up: the last build, or the best state above (a
+    // failed build without one leaves the last attempt).
     let rendered = skeleton.render(&state.filled);
     write_crate(&options.out, &rendered.files)?;
     let unsafe_count = crate_check::check(&options.out)
@@ -182,7 +219,7 @@ pub fn run_with(
         &state,
         &llm.calls,
         llm.usage(),
-        binary.is_some(),
+        build_ok,
         cases.as_deref(),
         unsafe_count,
         times,
@@ -190,6 +227,14 @@ pub fn run_with(
     report.write(&options.out)?;
     report.print(&options.out);
     Ok(report.complete)
+}
+
+/// A state of the case loop worth going back to.
+struct Best {
+    passed: usize,
+    filled: Filled,
+    failed: BTreeMap<String, String>,
+    runs: Vec<CaseRun>,
 }
 
 struct Ctx<'a> {
@@ -357,9 +402,19 @@ fn build_until_ok(
         let mut by_module: BTreeMap<String, Vec<(String, Vec<String>)>> = BTreeMap::new();
         let mut gave_up = false;
         for (id, messages) in placed {
+            // An error in a function the model did not write (a body or a
+            // signature the rules wrote): asking cannot fix it, and giving
+            // it up changes nothing, so the same build would only repeat.
+            if !state.filled.contains(&id) {
+                rules_bug(state, &id, &messages);
+                return Ok(None);
+            }
             let fixes = state.compile_fixes.get(&id).copied().unwrap_or(0);
             if fixes >= ctx.limits.compile_retries {
-                give_up(ctx.skeleton, state, &id, &messages);
+                if !give_up(ctx.skeleton, state, &id, &messages) {
+                    rules_bug(state, &id, &messages);
+                    return Ok(None);
+                }
                 gave_up = true;
                 continue;
             }
@@ -425,15 +480,31 @@ fn build_until_ok(
     Ok(None)
 }
 
+/// Stops on a compile error in code the rules wrote, keeping the error.
+fn rules_bug(state: &mut State, id: &str, messages: &[String]) {
+    state.stopped = Some(format!(
+        "뼈대 규칙이 쓴 {id}에서 컴파일 오류가 나서 멈췄습니다(규칙의 버그)"
+    ));
+    state.notes.extend(
+        messages
+            .iter()
+            .take(5)
+            .map(|m| format!("규칙의 버그({id}): {m}")),
+    );
+}
+
 /// A function whose compile errors outlived its retries: a slot with a
 /// rules' signature goes back to `todo!()`, anything else is dropped.
-fn give_up(skeleton: &Skeleton, state: &mut State, id: &str, messages: &[String]) {
+/// Returns false when there was no code of the model's to take out.
+fn give_up(skeleton: &Skeleton, state: &mut State, id: &str, messages: &[String]) -> bool {
     let first = messages
         .first()
         .and_then(|m| m.lines().next())
         .unwrap_or("")
         .to_string();
-    state.filled.remove(id);
+    if !state.filled.remove(id) {
+        return false;
+    }
     if skeleton.slot(id).is_some() {
         state.failed.insert(
             id.to_string(),
@@ -444,6 +515,7 @@ fn give_up(skeleton: &Skeleton, state: &mut State, id: &str, messages: &[String]
             .notes
             .push(format!("보조 코드 {id}를 컴파일 오류로 뺐습니다: {first}"));
     }
+    true
 }
 
 /// A compiler error, ready to show.
@@ -981,7 +1053,9 @@ impl<'a> Report<'a> {
         Report {
             schema_version: 1,
             package: ctx.skeleton.package.clone(),
-            complete: build_ok && cases_ok,
+            // A function left as `todo!()` is not converted, whether or not
+            // a case calls it.
+            complete: build_ok && cases_ok && counts.failed == 0,
             stopped: state.stopped.clone(),
             limits: ctx.limits,
             counts,

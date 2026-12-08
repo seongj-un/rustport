@@ -184,11 +184,35 @@ impl Filled {
             .map(|(_, code)| code.as_str())
     }
 
-    /// Drops a helper item or method (one that keeps failing).
-    pub fn remove(&mut self, id: &str) {
+    /// Whether the model's code holds this function, helper or method.
+    pub fn contains(&self, id: &str) -> bool {
+        if self.functions.contains_key(id) {
+            return true;
+        }
+        let Some((module, rest)) = id.split_once("::") else {
+            return false;
+        };
+        if self
+            .items
+            .get(module)
+            .is_some_and(|items| items.iter().any(|(k, _)| k == rest))
+        {
+            return true;
+        }
+        rest.split_once("::").is_some_and(|(owner, name)| {
+            self.methods
+                .get(&(module.to_string(), owner.to_string()))
+                .is_some_and(|methods| methods.iter().any(|(n, _)| n == name))
+        })
+    }
+
+    /// Takes the model's code for `id` out (a function, helper item or
+    /// method that keeps failing); returns whether there was any.
+    pub fn remove(&mut self, id: &str) -> bool {
+        let had = self.contains(id);
         self.functions.remove(id);
         let Some((module, rest)) = id.split_once("::") else {
-            return;
+            return had;
         };
         if let Some(items) = self.items.get_mut(module) {
             items.retain(|(k, _)| k != rest);
@@ -200,6 +224,7 @@ impl Filled {
         {
             methods.retain(|(n, _)| n != name);
         }
+        had
     }
 }
 
