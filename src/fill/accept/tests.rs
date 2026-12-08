@@ -506,6 +506,9 @@ fn python_answers_use_no_std_process_at_all() {
         "use std::process::exit; exit(1)",
         "use std::{process}; process::abort()",
         "::std::process::exit(2)",
+        // Not an exit item: TypeScript's rule refuses it too, but the
+        // Python rule must name it as well.
+        "let _ = std::process::id(); unreachable!()",
     ] {
         let answer = python_answer(&s, "util::total", body);
         assert!(
