@@ -10,6 +10,7 @@ use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex, MutexGuard, Once, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -128,9 +129,133 @@ impl Stream {
 }
 
 enum Event {
-    Exited(io::Result<ExitStatus>),
+    /// The child's status and when it exited.
+    Exited(io::Result<ExitStatus>, Instant),
     Output(Stream, Vec<u8>),
     Overflow(Stream),
+}
+
+/// Direct children some [`run`] is waiting on. Orphan cleanup never touches
+/// them; a spawn holds this lock, so no cleanup sees a child before it is
+/// listed here.
+static LIVE: Mutex<BTreeSet<i32>> = Mutex::new(BTreeSet::new());
+/// One orphan cleanup at a time, so two runs never kill and reap one pid.
+static REAPING: Mutex<()> = Mutex::new(());
+static SUBREAPER: Once = Once::new();
+/// How long orphan cleanup waits for killed orphans to be reaped.
+const ORPHAN_WAIT: Duration = Duration::from_secs(2);
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Makes this process the child subreaper (`PR_SET_CHILD_SUBREAPER`): a
+/// process that left its group with `setsid` and outlived its parent is
+/// re-parented to rustport instead of init, where [`end_orphans`] finds it.
+fn become_subreaper() {
+    SUBREAPER.call_once(|| {
+        if let Err(e) = rustix::process::set_child_subreaper(Some(rustix::process::getpid())) {
+            note!("경고: 자손 프로세스 회수 설정(PR_SET_CHILD_SUBREAPER)에 실패했습니다: {e}");
+        }
+    });
+}
+
+/// The process group a run's child leads. The group is killed only while the
+/// child is not reaped yet, so its id cannot belong to another group by then.
+struct Group {
+    pid: i32,
+    reaped: Mutex<bool>,
+}
+
+impl Group {
+    fn kill(&self) {
+        let reaped = lock(&self.reaped);
+        if !*reaped {
+            kill_group(self.pid);
+        }
+    }
+}
+
+/// Ends every child of this process that no run is waiting on (orphans of
+/// finished runs re-parented here), then reaps them. Killing a process makes
+/// its own children orphans in turn, so this repeats until none are left or
+/// [`ORPHAN_WAIT`] has passed.
+fn end_orphans() {
+    let _one_at_a_time = lock(&REAPING);
+    let me = rustix::process::getpid().as_raw_nonzero().get();
+    let deadline = Instant::now() + ORPHAN_WAIT;
+    loop {
+        let orphans: Vec<i32> = {
+            let live = lock(&LIVE);
+            let orphans: Vec<i32> = children_of(me)
+                .into_iter()
+                .filter(|pid| !live.contains(pid))
+                .collect();
+            for &pid in &orphans {
+                if let Some(pid) = rustix::process::Pid::from_raw(pid) {
+                    let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+                }
+            }
+            orphans
+        };
+        if orphans.is_empty() {
+            return;
+        }
+        for pid in orphans {
+            reap(pid, deadline);
+        }
+        if Instant::now() >= deadline {
+            return;
+        }
+    }
+}
+
+/// Waits (without blocking past `deadline`) until the killed child `pid` can
+/// be reaped, and reaps it.
+fn reap(pid: i32, deadline: Instant) {
+    let Some(pid) = rustix::process::Pid::from_raw(pid) else {
+        return;
+    };
+    loop {
+        match rustix::process::waitpid(Some(pid), rustix::process::WaitOptions::NOHANG) {
+            Ok(Some(_)) | Err(_) => return,
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(5)),
+            Ok(None) => return,
+        }
+    }
+}
+
+/// Process ids whose parent is `parent`, from `/proc/<pid>/stat`.
+fn children_of(parent: i32) -> Vec<i32> {
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let pid: i32 = entry.file_name().to_str()?.parse().ok()?;
+            let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+            // The name in parentheses may hold spaces; fields after it are
+            // the state, then the parent id.
+            let after = &stat[stat.rfind(')')? + 1..];
+            let ppid: i32 = after.split_whitespace().nth(1)?.parse().ok()?;
+            (ppid == parent).then_some(pid)
+        })
+        .collect()
+}
+
+/// Waits until `pid` has exited without reaping it.
+fn wait_exit_unreaped(pid: i32) {
+    let Some(pid) = rustix::process::Pid::from_raw(pid) else {
+        return;
+    };
+    let options = rustix::process::WaitIdOptions::EXITED | rustix::process::WaitIdOptions::NOWAIT;
+    loop {
+        match rustix::process::waitid(rustix::process::WaitId::Pid(pid), options) {
+            Err(rustix::io::Errno::INTR) => continue,
+            _ => return,
+        }
+    }
 }
 
 /// Runs one program to completion.
@@ -138,6 +263,9 @@ enum Event {
 /// The child leads its own process group. When it exits, times out or writes
 /// more than `output_cap`, the whole group is killed, so processes it left in
 /// the background cannot keep the output pipes open or outlive the run.
+/// Processes that left the group (`setsid`) are re-parented to rustport (the
+/// child subreaper) once their parent ends, and are killed and reaped when
+/// the child exits.
 pub fn run(spec: &Spec) -> Result<Output, RunError> {
     let Some((program, args)) = spec.argv.split_first() else {
         return Err(RunError::Spawn {
@@ -185,12 +313,22 @@ pub fn run(spec: &Spec) -> Result<Output, RunError> {
         }
     }
 
-    let start = Instant::now();
-    let mut child = command.spawn().map_err(|source| RunError::Spawn {
-        program: program.to_string_lossy().into_owned(),
-        source,
-    })?;
-    let pid = child.id();
+    become_subreaper();
+    let (start, mut child) = {
+        let mut live = lock(&LIVE);
+        let start = Instant::now();
+        let child = command.spawn().map_err(|source| RunError::Spawn {
+            program: program.to_string_lossy().into_owned(),
+            source,
+        })?;
+        live.insert(child.id() as i32);
+        (start, child)
+    };
+    let pid = child.id() as i32;
+    let group = Arc::new(Group {
+        pid,
+        reaped: Mutex::new(false),
+    });
     let (tx, rx) = mpsc::channel();
     if let (Some(mut pipe), Some(bytes)) = (child.stdin.take(), feed) {
         // A program that stops reading early closes its end; the failed write
@@ -211,16 +349,30 @@ pub fn run(spec: &Spec) -> Result<Output, RunError> {
         spec.output_cap,
         tx.clone(),
     );
+    let waiter_group = Arc::clone(&group);
     thread::spawn(move || {
-        let status = child.wait();
-        let _ = tx.send(Event::Exited(status));
+        // The run is over once the child exits; end whatever it left
+        // running in its group (which may still hold the output pipes) before
+        // reaping it, then whatever left the group.
+        wait_exit_unreaped(pid);
+        let exited_at = Instant::now();
+        waiter_group.kill();
+        let status = {
+            let mut reaped = lock(&waiter_group.reaped);
+            let status = child.wait();
+            *reaped = true;
+            status
+        };
+        lock(&LIVE).remove(&pid);
+        end_orphans();
+        let _ = tx.send(Event::Exited(status, exited_at));
     });
-    collect(&rx, pid, start, spec)
+    collect(&rx, &group, start, spec)
 }
 
 fn collect(
     rx: &Receiver<Event>,
-    pid: u32,
+    group: &Group,
     start: Instant,
     spec: &Spec,
 ) -> Result<Output, RunError> {
@@ -243,18 +395,15 @@ fn collect(
             Ok(event) => event,
             Err(RecvTimeoutError::Timeout) if !grace => {
                 failure = Some(RunError::Timeout(spec.timeout));
-                kill_group(pid);
+                group.kill();
                 enter_grace(&mut grace, &mut deadline);
                 continue;
             }
             Err(_) => return Err(failure.unwrap_or(RunError::Stuck)),
         };
         match event {
-            Event::Exited(result) => {
-                elapsed = start.elapsed();
-                // The run is over; end whatever the program left running in
-                // its group, which may still hold the output pipes.
-                kill_group(pid);
+            Event::Exited(result, exited_at) => {
+                elapsed = exited_at.saturating_duration_since(start);
                 status = Some(result.map_err(RunError::Wait)?);
                 enter_grace(&mut grace, &mut deadline);
             }
@@ -265,7 +414,7 @@ fn collect(
                     stream: stream.name(),
                     cap: spec.output_cap,
                 });
-                kill_group(pid);
+                group.kill();
                 match stream {
                     Stream::Stdout => stdout = Some(Vec::new()),
                     Stream::Stderr => stderr = Some(Vec::new()),
@@ -317,13 +466,10 @@ fn spawn_reader<R: Read + Send + 'static>(
     });
 }
 
-/// Kills the process group led by `pid`. The group id may be gone already
+/// Kills the process group led by `pid`. The group may be gone already
 /// (ESRCH), which is fine.
-fn kill_group(pid: u32) {
-    if let Some(pid) = i32::try_from(pid)
-        .ok()
-        .and_then(rustix::process::Pid::from_raw)
-    {
+fn kill_group(pid: i32) {
+    if let Some(pid) = rustix::process::Pid::from_raw(pid) {
         let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
     }
 }
@@ -492,25 +638,98 @@ mod tests {
         assert_eq!(run(&spec).unwrap().stdout, "가나다\n".as_bytes());
     }
 
+    /// Waits long enough for a background `sleep 1; touch` to have written
+    /// its marker, then says whether it did.
+    fn marker_written(marker: &Path) -> bool {
+        thread::sleep(Duration::from_millis(1500));
+        marker.exists()
+    }
+
     #[test]
     fn run_times_out_and_kills_the_group() {
-        let mut spec = sh("sleep 30 & sleep 30; echo never");
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("marker");
+        let mut spec = sh(&format!(
+            "(sleep 1; touch '{}') & sleep 30; echo never",
+            marker.display()
+        ));
         spec.timeout = Duration::from_millis(300);
         let started = Instant::now();
         let err = run(&spec).unwrap_err();
         assert!(matches!(err, RunError::Timeout(_)), "{err}");
         assert!(err.to_string().contains("시간 초과"), "{err}");
-        assert!(started.elapsed() < Duration::from_secs(5));
+        // Shorter than GRACE: without the group kill the open pipes would
+        // hold the run until GRACE ends.
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(
+            !marker_written(&marker),
+            "a background process outlived the timeout"
+        );
     }
 
     #[test]
     fn run_ends_background_children_after_exit() {
-        // The background sleep keeps stdout open; without the group kill this
-        // run would wait 30 seconds.
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("marker");
+        // The first background job keeps stdout open; the second one closes
+        // its output and would write the marker a second later.
+        let script = format!(
+            "sleep 30 & (sleep 1; touch '{}') >/dev/null 2>&1 & echo done",
+            marker.display()
+        );
         let started = Instant::now();
-        let out = run(&sh("sleep 30 & echo done")).unwrap();
+        let out = run(&sh(&script)).unwrap();
         assert_eq!(out.stdout, b"done\n");
-        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(
+            !marker_written(&marker),
+            "a background process outlived the run"
+        );
+    }
+
+    #[test]
+    fn run_ends_processes_that_left_the_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("marker");
+        // setsid puts the job in its own session and group, out of reach of
+        // the group kill; once its parent shell ends it is re-parented to
+        // this process (the subreaper) and ended there. The shell waits until
+        // the job has left the group, so the group kill cannot end it first.
+        let left = dir.path().join("left");
+        let job = |redirect: &str| {
+            format!(
+                "setsid sh -c 'touch \"{left}\"; sleep 1; touch \"{marker}\"' {redirect} & \
+                 while [ ! -e '{left}' ]; do sleep 0.02; done; echo done",
+                left = left.display(),
+                marker = marker.display(),
+            )
+        };
+        let started = Instant::now();
+        let out = run(&sh(&job(""))).unwrap();
+        assert_eq!(out.stdout, b"done\n");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the job holding stdout was not ended: {:?}",
+            started.elapsed()
+        );
+        assert!(!marker_written(&marker), "the setsid job outlived the run");
+
+        fs::remove_file(&left).unwrap();
+        let quiet = job(">/dev/null 2>&1 </dev/null");
+        assert_eq!(run(&sh(&quiet)).unwrap().stdout, b"done\n");
+        assert!(left.exists());
+        assert!(
+            !marker_written(&marker),
+            "the detached setsid job outlived the run"
+        );
     }
 
     #[test]
