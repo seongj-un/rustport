@@ -15,7 +15,7 @@
 
 ### 1. Landlock (파일, TCP, 범위)
 
-Linux의 Landlock으로 프로세스가 열 수 있는 파일을 허용 목록으로 제한합니다. 목록 밖 파일의 내용은 읽기, 쓰기, 실행이 모두 막힙니다. 파일의 메타데이터(있는지, 크기, 권한, 시각)는 Landlock이 다루지 않습니다. 권한과 소유자 변경 일부는 아래 seccomp가 막고, 나머지는 "남은 위험"에 적었습니다. 자식 프로세스도 같은 제한을 물려받고, 한번 걸면 풀 수 없습니다.
+Linux의 Landlock으로 프로세스가 열 수 있는 파일을 허용 목록으로 제한합니다. 목록 밖 파일의 내용은 읽기, 쓰기, 실행이 모두 막힙니다. 파일의 메타데이터(있는지, 크기, 권한, 시각)는 Landlock이 다루지 않습니다. 권한과 소유자 변경은 아래 seccomp가 막고(빌드에서는 일부만), 나머지는 "남은 위험"에 적었습니다. 자식 프로세스도 같은 제한을 물려받고, 한번 걸면 풀 수 없습니다.
 
 허용 목록:
 
@@ -43,18 +43,25 @@ ABI별로 더 막는 것:
 - ABI 4 이상(Linux 6.7 이상): 모든 TCP bind와 connect를 막습니다. 아래 seccomp가 소켓 자체를 막으므로 이중으로 막습니다.
 - ABI 6 이상(Linux 6.12 이상): 격리 밖 프로세스로 신호를 보내는 것과 격리 밖의 추상 유닉스 소켓에 연결하는 것을 막습니다.
 
-### 2. seccomp (소켓, 신호, 다른 프로세스의 상한, 소유자와 set-id)
+### 2. seccomp (소켓, 신호, 다른 프로세스의 상한과 스케줄, 소유자와 권한)
 
 Landlock ABI 4가 막지 못하는 것을 seccomp 필터로 막습니다. 구현은 `src/sandbox/seccomp.rs`입니다. x86_64에서 32비트 호출과 x32 호출은 모두 `EPERM`입니다.
 
+필터는 네 가지 중 하나를 겁니다. Landlock ABI가 5 이하인지(신호 규칙을 넣는지)와, 빌드인지 케이스 실행인지(권한 변경을 어떻게 다루는지)로 고릅니다(`sandbox::rules_for`). 빌드는 원본의 `build` 명령과 cargo, 케이스 실행은 원본과 Rust 실행 파일의 케이스 실행입니다. 원본과 Rust는 케이스 실행에서 같은 필터를 받습니다.
+
 - **소켓**: `socket(2)`은 모든 종류를 `EACCES`로 거절합니다. Landlock ABI 4는 UDP와 유닉스 소켓을 막지 못합니다. 유닉스 소켓으로는 같은 계정의 systemd와 D-Bus 세션, GPG/SSH 에이전트, 브라우저 제어 소켓에 닿을 수 있고, 이것들은 격리 밖에서 명령을 실행할 수 있습니다. netlink도 막습니다. netlink로는 밖에 닿지 못하지만 호스트의 네트워크와 소켓 목록을 볼 수 있고, 변환할 명령줄 프로그램에는 필요 없습니다(세 샘플과 cargo 빌드가 netlink 없이 통과합니다). `io_uring_setup`도 거절합니다(io_uring의 소켓 생성은 seccomp를 거치지 않습니다). `socketpair(2)`는 밖에 닿지 않으므로 허용합니다.
 - **신호**(Landlock ABI 5 이하에서만): `kill`은 rustport가 띄운 프로세스 자신과 그 프로세스 그룹(`0`, 또는 그 pid의 음수)에만 보낼 수 있습니다. `tkill`, `tgkill`, `rt_sigqueueinfo`, `rt_tgsigqueueinfo`는 그 프로세스에만, `pidfd_send_signal`은 아무 데도 보낼 수 없습니다. 같은 계정의 모든 프로세스가 신호 대상이 될 수 있어서, 막지 않으면 `kill(-1, SIGKILL)` 한 줄로 Hermes 게이트웨이까지 끝납니다. 그 pid는 자식 프로세스가 exec 직전에 `getpid()`로 얻어, 미리 만든 필터의 사본(스택)에 넣고 설치합니다.
-  - 이 규칙 때문에 막히는 정상 동작: 프로그램이 자기 자식에게 pid로 보내는 신호(그룹으로 보내는 것은 됩니다), 그리고 자손 프로세스가 자기 스레드에 보내는 신호(`pthread_kill`)입니다. 자손의 pid는 필터에 든 pid와 다르기 때문입니다.
+  - 파일 소유자로 가는 신호: 커널은 `O_ASYNC`를 건 파일에 입출력이 생기면 그 파일의 소유자로 `SIGIO`를 보냅니다(기본 동작은 종료). 소유자를 밖의 pid로 정하면 `kill` 없이 신호를 보낼 수 있어서, `fcntl(F_SETOWN)`은 인자가 0(소유자 없음)이거나 rustport가 띄운 프로세스일 때만 허용하고, `fcntl(F_SETOWN_EX)`와 같은 일을 하는 `ioctl`의 `FIOSETOWN`, `SIOCSPGRP`는 거절합니다(모두 `EPERM`).
+  - 이 규칙 때문에 막히는 정상 동작: 프로그램이 자기 자식에게 pid로 보내는 신호(그룹으로 보내는 것은 됩니다), 그리고 자손 프로세스가 자기 자신이나 자기 스레드에 보내는 신호(`raise`, `abort`, `pthread_kill`)입니다. 자손의 pid는 필터에 든 pid와 다르기 때문입니다. rustport가 띄운 프로세스 자신은 `raise`와 `abort`를 쓸 수 있습니다. 셸 스크립트 원본이 다른 프로그램을 거쳐 실행되면(아래 `docs/samples.md`의 래퍼 권장) 그 프로그램은 자손이 됩니다.
   - 측정: 세 샘플의 `record --check`와 `compare`는 이 규칙에서 모두 통과합니다. cargo 빌드에서는 rustc(cargo의 자식)가 jobserver 도우미 스레드를 끝내려고 자기 스레드에 `tgkill`을 10ms 간격으로 100번 보내고, 모두 거절되면 기다리지 않고 넘어갑니다. ledger 크레이트의 rustc 한 번에서 이것이 두 번(약 1초씩) 일어났습니다(strace로 확인). 빌드는 성공하지만 rustc 한 번마다 약 2초가 늘어납니다(ledger `compare`가 7.7초에서 9.1~10.3초, 이 서버 Linux 6.8).
-  - Landlock ABI 6 이상(Linux 6.12 이상, CI의 Linux 7.0은 ABI 8)에서는 Landlock이 격리 밖 프로세스로 가는 신호를 막고, 격리 안끼리의 신호는 허용합니다. 그때는 이 seccomp 신호 규칙을 넣지 않습니다.
-- **다른 프로세스의 자원 상한과 우선순위**: `prlimit64`는 pid 인자가 0(자기 자신, `setrlimit`이 쓰는 형태)일 때만 허용합니다. 막지 않으면 다른 프로세스의 `RLIMIT_NOFILE` hard limit을 낮춰 그 프로세스가 재시작 전까지 망가집니다. `setpriority`는 `PRIO_PROCESS`로 자기 자신(0)이나 rustport가 띄운 프로세스에만 허용합니다(`PRIO_USER`는 계정의 모든 프로세스를 바꿉니다).
-- **소유자와 set-id 비트**: `chown`, `fchown`, `lchown`, `fchownat`은 거절합니다. `chmod`, `fchmod`, `fchmodat`, `fchmodat2`는 mode에 setuid나 setgid 비트(`06000`)가 있으면 거절합니다. 계정 소유의 실행 파일에 setuid를 붙이면 그 파일을 실행할 수 있는 다른 계정이 hermes 권한을 얻습니다(이 서버의 `/home`은 nosuid가 아닙니다).
-  - 권한 변경 전체를 막지 않는 이유: C 샘플의 원본 빌드에서 시스템 링커(`/usr/bin/ld`)가 결과 파일을 경로로 `chmod(path, 0775)`해 실행 권한을 붙입니다(strace로 확인). 경로를 볼 수 없는 seccomp로 이것만 허용할 방법이 없어서, 전체를 막으면 C 샘플이 깨집니다. 일반 권한 변경은 "남은 위험"에 적었습니다. 파일 권한은 비교 항목이 아니라서 판정에는 영향이 없습니다.
+  - Landlock ABI 6 이상(Linux 6.12 이상, CI의 Linux 7.0은 ABI 8)에서는 Landlock이 격리 밖 프로세스로 가는 신호를 막고(파일 소유자로 가는 `SIGIO` 포함), 격리 안끼리의 신호는 허용합니다. 그때는 이 seccomp 신호 규칙을 넣지 않습니다.
+  - 시험: CI는 ABI 8이라 rustport가 이 규칙을 고르지 않습니다. 그래서 `exec` 시험은 ABI를 4로 낮춰 고정한 격리(`Policy::confine(4, ...)`)로 이 규칙을 실제 커널에 걸고, 밖의 프로세스에 `kill -TERM`과 `F_SETOWN`+`O_ASYNC`가 닿지 않는 것, 자기 그룹 `kill -0 0`과 자기 자신 `kill -TERM $$`는 되는 것을 확인합니다. 같은 시도를 격리 없이 하면 두 프로세스가 실제로 끝나는 것도 확인합니다. 이 서버와 CI 모두에서 돕니다.
+- **다른 프로세스의 자원 상한과 스케줄**: `prlimit64`는 pid 인자가 0(자기 자신, `setrlimit`이 쓰는 형태)일 때만 허용합니다. 막지 않으면 다른 프로세스의 `RLIMIT_NOFILE` hard limit을 낮춰 그 프로세스가 재시작 전까지 망가집니다. `setpriority`와 `ioprio_set`은 프로세스 하나(`PRIO_PROCESS`, `IOPRIO_WHO_PROCESS`)이고 그것이 자기 자신(0)이거나 rustport가 띄운 프로세스일 때만 허용합니다(`PRIO_USER`는 계정의 모든 프로세스를 바꿉니다). `sched_setscheduler`, `sched_setparam`, `sched_setattr`, `sched_setaffinity`도 pid가 0이거나 rustport가 띄운 프로세스일 때만 허용합니다. 막지 않으면 밖의 프로세스를 `SCHED_IDLE`로 바꿔 거의 멈추게 할 수 있습니다. 신호 규칙과 같은 이유로 자손 프로세스는 자기 pid를 직접 적어 부르면 거절되고, 0으로 부르면 됩니다(라이브러리는 보통 0을 씁니다).
+- **소유자**: `chown`, `fchown`, `lchown`, `fchownat`은 빌드와 케이스 실행 모두 거절합니다.
+- **권한(케이스 실행)**: `chmod`, `fchmod`, `fchmodat`, `fchmodat2`와 ACL을 바꾸는 확장 속성 호출(`setxattr`, `removexattr`과 그 `l`, `f`, `at` 형태)은 아무것도 바꾸지 않고 성공(0)을 돌려줍니다(`SECCOMP_RET_ERRNO`에 errno 0). 막지 않으면 격리된 코드가 허용 목록 밖의 폴더를 `0000`으로 바꿀 수 있습니다. `~/.hermes`라면 게이트웨이가 설정을 읽지 못하고, 재시작해도 풀리지 않습니다. 오류로 거절하지 않고 성공을 돌려주는 이유는, `std::fs::copy`(복사본에 `fchmod`)나 `shutil.copy` 같은 흔한 호출이 실패해서 맞게 변환된 프로그램이 실패로 판정되지 않게 하기 위해서입니다. 파일 권한은 비교 항목이 아니라서 판정에는 영향이 없습니다.
+  - 이 규칙 때문에 동작이 달라지는 프로그램: `chmod +x`로 실행 권한을 붙인 뒤 그 파일을 실행하는 프로그램은, 권한이 붙지 않아 실행이 `Permission denied`로 실패합니다. 원본과 Rust가 같은 조건이라 판정은 공정하지만, 그런 프로그램은 케이스로 검증할 수 없습니다. 파일의 권한을 읽어 출력하는 프로그램도 원래와 다른 값을 봅니다(원본과 Rust 모두 같은 값). 확장 속성을 쓰는 프로그램도 쓴 값이 남지 않습니다.
+- **권한(빌드)**: 빌드에서는 mode에 setuid나 setgid 비트(`06000`)가 있을 때만 거절합니다. 계정 소유의 실행 파일에 setuid를 붙이면 그 파일을 실행할 수 있는 다른 계정이 hermes 권한을 얻습니다(이 서버의 `/home`은 nosuid가 아닙니다).
+  - 빌드에서 권한 변경 전체를 막지 않는 이유: C 샘플의 원본 빌드에서 시스템 링커(`/usr/bin/ld`)가 결과 파일을 경로로 `chmod(path, 0775)`해 실행 권한을 붙입니다(strace로 확인). 경로를 볼 수 없는 seccomp로 이것만 허용할 방법이 없어서, 전체를 막거나 무효로 하면 원본 실행 파일에 실행 권한이 없어 C 샘플이 깨집니다(변이 시험에서 wordstat `record` 0/17). 빌드에 남는 위험은 "남은 위험"에 적었습니다.
 
 ### 3. 자원 상한
 
@@ -73,7 +80,7 @@ Landlock ABI 4가 막지 못하는 것을 seccomp 필터로 막습니다. 구현
 
 ### 4. 자손 프로세스 정리
 
-- 프로그램은 자기 프로세스 그룹에서 돕니다. 프로그램이 끝나거나, 시간 제한이나 출력 상한을 넘기면 그룹 전체를 `SIGKILL`로 끝냅니다. 그룹을 끝내는 것은 프로그램을 회수(reap)하기 전에 하므로, 그 그룹 번호가 다른 그룹에 다시 쓰였을 수 없습니다.
+- 프로그램은 `setsid()`로 만든 새 세션(과 그 세션의 프로세스 그룹)에서 돕니다. 새 그룹만 만들면(`process_group(0)`) 같은 세션 안의 다른 그룹, 예를 들어 rustport를 띄운 셸의 그룹으로 `setpgid`해서 그 그룹에 신호를 보낼 수 있습니다. 세션이 다르면 다른 세션의 그룹으로 옮길 수 없습니다. 그룹 번호는 프로그램의 pid와 같습니다. 프로그램이 끝나거나, 시간 제한이나 출력 상한을 넘기면 그룹 전체를 `SIGKILL`로 끝냅니다. 그룹을 끝내는 것은 프로그램을 회수(reap)하기 전에 하므로, 그 그룹 번호가 다른 그룹에 다시 쓰였을 수 없습니다.
 - rustport는 자식 회수자(`PR_SET_CHILD_SUBREAPER`)입니다. `setsid`로 그룹을 벗어난 프로세스도 부모가 끝나면 rustport의 자식이 됩니다. 프로그램이 끝나면 rustport가 기다리는 중이 아닌 자식을 모두 끝내고 회수합니다. 끝낸 프로세스의 자식이 다시 넘어오므로 남은 것이 없을 때까지(최대 2초) 되풀이합니다.
 - 그래서 프로그램이 남긴 프로세스는, 그룹 안이든 밖이든 rustport가 다음 케이스로 넘어가기 전에 끝납니다.
 - 한계: 한 rustport 프로세스 안에서 여러 실행이 동시에 돌면(라이브러리 시험), 한 실행의 정리가 다른 실행이 남긴 고아를 조금 일찍 끝낼 수 있습니다. `rustport` 명령은 케이스를 하나씩 돌리므로 해당하지 않습니다.
@@ -91,7 +98,8 @@ Landlock ABI 4가 막지 못하는 것을 seccomp 필터로 막습니다. 구현
 - `--rust`가 그 샘플의 `reference-rust/` 폴더(링크를 따라간 실제 경로가 같을 때)이면 샘플과 같은 신뢰로 봅니다. 그 밖의 모든 크레이트는 신뢰하지 않습니다.
 - `--no-sandbox`는 격리만 끕니다. 자원 상한, 자손 프로세스 정리, 깨끗한 cargo 환경, 빌드 전 검사는 그대로입니다.
 - 격리를 걸지 못하면(규칙을 만들 수 없음 등) 그 실행은 시작하지 않고 오류로 끝납니다. 격리 없이 대신 실행하는 일은 없습니다.
-- 텍스트 보고서의 머리에 `격리: Landlock ABI 4(파일, TCP), seccomp(소켓, 밖으로 보내는 신호, prlimit, set-id), 자원 상한`처럼 실제로 건 격리를 적습니다.
+- 텍스트 보고서의 머리에 `격리: Landlock ABI 4(파일, TCP), seccomp(소켓, 밖으로 보내는 신호, 다른 프로세스의 상한과 스케줄, 권한 변경), 자원 상한`처럼 실제로 건 격리를 적습니다. ABI 6 이상에서는 신호가 Landlock 쪽에 적힙니다(`Landlock ABI 8(파일, TCP, 신호), seccomp(소켓, 다른 프로세스의 상한과 스케줄, 권한 변경), 자원 상한`). "권한 변경"은 소유자 변경 거절, 빌드의 set-id 거절, 케이스 실행의 권한 변경 무효를 함께 가리킵니다.
+- `record`는 원본 출력에 권한 거절(`Permission denied`, `Operation not permitted`를 대소문자 구분 없이, 또는 Node가 쓰는 `EACCES`, `EPERM`)이 있거나 원본이 `SIGXFSZ`로 끝나면, 격리나 자원 상한 때문일 수 있다고 케이스 이름과 함께 경고합니다. 그 출력이 그대로 기대 출력이 되기 때문입니다.
 
 ## cargo 빌드
 
@@ -116,7 +124,10 @@ cargo는 모든 단계에서 깨끗한 환경으로 돕니다.
 - cargo나 rustup 설정을 바꾸는 파일: `.cargo/` 폴더, `rust-toolchain`, `rust-toolchain.toml`
 - `Cargo.toml`의 최상위 항목: `package`, `dependencies`, `features`, `bin`, `lib`, `profile`, `lints`, 빈 `workspace`만 쓸 수 있습니다. `[build-dependencies]`, `[dev-dependencies]`, `[target]`, `[patch]`, `[replace]`를 포함해 그 밖의 항목은 모두 거절합니다. `[package]`의 워크스페이스 상속(`edition.workspace = true` 등)과 `workspace` 키도 거절합니다.
 - 의존성: 실제 크레이트 이름이 허용 목록(`clap`, `serde`, `serde_json`, `regex`, `indexmap`)에 있어야 합니다. `package = "..."`로 이름을 바꾼 경우와 `[dependencies.x]` 표 형식도 실제 이름으로 판단합니다. 의존성 표에는 `version`, `features`, `default-features`, `optional`, `package`만 쓸 수 있습니다(`git`, `path`, `registry` 불가).
-- `src/` 밖의 소스: `[lib]`, `[[bin]]`의 `path`는 `src/` 안의 상대 경로여야 합니다. `#[path = "..."]`(`cfg_attr` 안 포함)와 `include!`, `include_str!`, `include_bytes!`의 경로는 `..`이 없는 상대 경로여야 하고, 인자는 이스케이프 없는 문자열 리터럴 하나여야 합니다(`concat!`, `env!`, 매크로 인자는 거절). `include`, `include_str`, `include_bytes`라는 식별자가 `!` 없이 나오면 거절합니다. `use std::include_str as read;`로 이름을 바꿔 `read!("/etc/passwd")`처럼 쓰면 위 경로 검사를 피하기 때문입니다. 같은 이름의 변수나 필드도 함께 거절됩니다.
+- `src/` 밖의 소스: `[lib]`, `[[bin]]`의 `path`는 `src/` 안의 상대 경로여야 합니다. `#[path = "..."]`(`cfg_attr` 안 포함)와 `include!`, `include_str!`, `include_bytes!`의 경로는 `..`이 없는 상대 경로여야 하고, 인자는 이스케이프 없는 문자열 리터럴 하나여야 합니다(`concat!`, `env!`, 매크로 인자는 거절). `include`, `include_str`, `include_bytes`라는 식별자가 `!` 없이 나오면 거절합니다. 이름이 `!` 없이 나오는 길은 두 가지이고, 둘 다 위 경로 검사를 피합니다.
+  - `use std::include_str as read;`로 이름을 바꿔 `read!("/etc/passwd")`처럼 씁니다.
+  - 매크로 인자로 이름을 넘깁니다. `macro_rules! m { ($n:ident) => { $n!("/etc/hostname") } }` 뒤 `m!(include_str)`이라고 쓰면 호출 자리(`$n!`)에는 경로 검사를 할 리터럴 이름이 없습니다.
+  - 그래서 `use ... as`만 보는 좁은 규칙으로는 부족하고, 이름 자체를 거절합니다. 같은 이름의 변수나 필드도 함께 거절됩니다.
 - 다른 프로그램 실행: `process::` 뒤에는 `ExitCode`, `exit`, `abort`, `Termination`만 올 수 있습니다(`process::Command`, `process::{Stdio}`, `std::os::unix::process::CommandExt` 등은 거절). `std::process`를 다른 이름으로 가져오는 것(`use std::process as p;`)과 `process::*`도 거절합니다. 원본 소스를 문자열로 품고 `node`나 `python3`을 불러 케이스를 통과하는 "변환"을 막기 위해서입니다. 어떻게 가져오든 `std::process`의 항목은 `process::` 뒤에 이름이 나오므로 이 규칙으로 모두 걸립니다. `process`라는 이름의 메서드나 변수(`self.process(c)`)는 해당하지 않습니다. 그래서 변환 결과의 모듈 이름으로 `process`는 쓰지 않습니다.
 - 토큰으로 읽을 수 없는 Rust 소스
 
@@ -130,9 +141,9 @@ rustport의 모든 임시 폴더는 `$XDG_CACHE_HOME/rustport/tmp`(절대 경로
 
 격리가 막지 못하는 것입니다. 네임스페이스나 전용 계정을 쓰면 더 막을 수 있지만, 이 서버에서는 sudo가 필요해서(`bwrap` 없음, `kernel.apparmor_restrict_unprivileged_userns = 1`) v1 범위 밖입니다.
 
-- 일반 권한 변경과 시각 변경: setuid/setgid가 없는 `chmod`와 `utimensat`은 허용 목록 밖 파일에도 됩니다. 예를 들어 `~/.config/gh/hosts.yml`을 모든 계정이 읽을 수 있게(0644) 바꿀 수 있습니다. 격리된 코드 자신은 여전히 그 내용을 읽지 못하지만, 서버의 다른 계정이 읽을 수 있게 됩니다. 위 seccomp 절의 이유(링커의 경로 `chmod`)로 막지 않았습니다.
+- 빌드 단계의 일반 권한 변경: 원본의 `build` 명령과 cargo 빌드에서는 setuid/setgid가 없는 `chmod`와 ACL 변경이 허용 목록 밖 파일에도 됩니다. 예를 들어 `~/.config/gh/hosts.yml`을 모든 계정이 읽을 수 있게(0644) 바꾸거나 폴더를 `0000`으로 바꿀 수 있습니다. 위 seccomp 절의 이유(링커의 경로 `chmod`)로 막지 않았습니다. 빌드에서 코드가 실행되는 길은 원본의 `build` 명령(믿는 샘플만)과 rustc 자체뿐입니다. 크레이트의 코드는 빌드 전 검사가 `build.rs`와 proc-macro를 거절해서 빌드 중에 실행되지 않습니다. 케이스 실행에서는 무효입니다(위 절).
+- 시각 변경: `utimensat`은 허용 목록 밖 파일에도 됩니다.
 - 메타데이터 조회: `stat`으로 허용 목록 밖 파일이 있는지, 크기와 시각을 알 수 있습니다. 내용은 읽지 못합니다.
-- 다른 프로세스의 CPU 배치와 입출력 우선순위(`sched_setaffinity`, `ioprio_set`): 같은 계정의 프로세스에 걸 수 있습니다. 끝내거나 망가뜨리지는 못하고 느리게 만드는 정도입니다.
 - 같은 계정의 다른 프로세스 디버깅(`ptrace`, `process_vm_readv`): Landlock이 자기 격리 밖의 프로세스를 추적하지 못하게 막습니다(ABI 1부터). Yama 설정(`kernel.yama.ptrace_scope`, 이 서버는 1)도 자기 자손이 아닌 프로세스를 막습니다. 직접 탐침하지는 않았습니다.
 - 시스템 폴더와 `PATH` 폴더 읽기: `/etc`처럼 모든 계정이 읽을 수 있는 파일은 읽힙니다. `PATH`에 비밀 파일이 든 폴더를 넣지 마세요.
 - 디스크 사용량: 파일 하나는 64MiB(빌드는 1GiB)까지지만 파일 수는 제한하지 않습니다. 작업 폴더는 실행 뒤에 1만 개, 64MiB까지만 읽고 넘으면 그 케이스를 `error`로 보지만, 그 전에 디스크를 쓸 수는 있습니다. 시간 제한(최대 600초) 안에서만입니다.

@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 use crate::fsutil::{self, TREE_LIMITS, WalkError};
 use crate::outcome::Observed;
 use crate::sample::Case;
-use crate::sandbox::{Confinement, Isolation, Limits, Policy};
+use crate::sandbox::{Confinement, Isolation, Limits, Policy, Stage};
 use crate::text::escape_controls;
 
 /// Largest stdout or stderr kept from one run (16 MiB).
@@ -107,8 +107,19 @@ impl Jail {
         self.abi.is_some()
     }
 
-    /// The confinement for one run that may write in `write` folders.
+    /// The confinement for one build (an original's build command, cargo, a
+    /// frontend) that may write in `write` folders.
     pub fn confine(&self, write: &[&Path]) -> io::Result<Option<Arc<Confinement>>> {
+        self.confine_for(write, Stage::Build)
+    }
+
+    /// The confinement for one case run that may write in `write` folders:
+    /// mode changes succeed without doing anything (`docs/sandbox.md`).
+    pub fn confine_case(&self, write: &[&Path]) -> io::Result<Option<Arc<Confinement>>> {
+        self.confine_for(write, Stage::Case)
+    }
+
+    fn confine_for(&self, write: &[&Path], stage: Stage) -> io::Result<Option<Arc<Confinement>>> {
         let Some(abi) = self.abi else {
             return Ok(None);
         };
@@ -116,7 +127,7 @@ impl Jail {
         for dir in write {
             policy.write(dir);
         }
-        policy.confine(abi).map(|c| Some(Arc::new(c)))
+        policy.confine(abi, stage).map(|c| Some(Arc::new(c)))
     }
 }
 
@@ -337,8 +348,7 @@ pub fn run(spec: &Spec) -> Result<Output, RunError> {
         .args(args)
         .current_dir(&spec.cwd)
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0);
+        .stderr(Stdio::piped());
     match &spec.env {
         Env::Clean(vars) => {
             command.env_clear().envs(vars.iter().cloned());
@@ -380,21 +390,26 @@ pub fn run(spec: &Spec) -> Result<Output, RunError> {
         None => None,
     };
     let confine = spec.confine.clone();
-    if limits.is_some() || confine.is_some() {
-        // SAFETY: the closure only makes system calls (setrlimit, prctl,
-        // landlock_restrict_self) on data prepared before the fork, which is
-        // safe between fork and exec.
-        unsafe {
-            command.pre_exec(move || {
-                if let Some(limits) = &limits {
-                    limits.apply()?;
-                }
-                if let Some(confine) = &confine {
-                    confine.enter()?;
-                }
-                Ok(())
-            });
-        }
+    // SAFETY: the closure only makes system calls (setsid, setrlimit, prctl,
+    // landlock_restrict_self) on data prepared before the fork, which is
+    // safe between fork and exec.
+    unsafe {
+        command.pre_exec(move || {
+            // A new session, not only a new process group: a program could
+            // otherwise move into the group of the shell that started
+            // rustport (`setpgid`) and signal it. The session's group id is
+            // the child's pid, which the group kill below relies on.
+            if libc::setsid() < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if let Some(limits) = &limits {
+                limits.apply()?;
+            }
+            if let Some(confine) = &confine {
+                confine.enter()?;
+            }
+            Ok(())
+        });
     }
 
     become_subreaper();
@@ -643,7 +658,7 @@ fn run_case_in(
             .map_err(|e| CaseError::Setup(format!("임시 폴더를 만들지 못했습니다: {e}")))?;
     }
     let confine = jail
-        .confine(&[root])
+        .confine_case(&[root])
         .map_err(|e| CaseError::Setup(e.to_string()))?;
     let input_dir = case.input_dir();
     let inputs = if input_dir.is_dir() {
@@ -703,6 +718,8 @@ fn run_case_in(
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
     use super::*;
     use crate::sample::StderrMode;
 
@@ -743,6 +760,15 @@ mod tests {
     fn run_reports_signals() {
         let out = run(&sh("kill -TERM $$")).unwrap();
         assert_eq!(describe_status(&out.status), "signal 15");
+    }
+
+    #[test]
+    fn runs_start_their_own_session() {
+        // Field 6 of /proc/<pid>/stat is the session id, field 5 the group.
+        let out = run(&sh("echo $$; cut -d' ' -f5,6 /proc/$$/stat")).unwrap();
+        let text = String::from_utf8(out.stdout).unwrap();
+        let pid = text.lines().next().unwrap();
+        assert_eq!(text, format!("{pid}\n{pid} {pid}\n"), "group and session");
     }
 
     #[test]
@@ -921,6 +947,142 @@ mod tests {
             Isolation::Confined { abi },
             Policy::base(Some(path.as_os_str())),
         )
+    }
+
+    /// The rules of Landlock ABI 4 (this server's kernel): the seccomp signal
+    /// rules and no Landlock signal scope, on whatever kernel runs the
+    /// tests, so CI (ABI 8) runs them for real too.
+    fn abi4_jail() -> Jail {
+        let abi = match crate::sandbox::support() {
+            crate::sandbox::Support::Landlock { abi } => (*abi).min(4),
+            crate::sandbox::Support::Missing(why) => {
+                panic!("Landlock is required for these tests and missing: {why}")
+            }
+        };
+        let path = crate::sandbox::host_path();
+        let mut policy = Policy::base(Some(path.as_os_str()));
+        policy.program(Some(path.as_os_str()), "python3".as_ref());
+        Jail::new(Isolation::Confined { abi }, policy)
+    }
+
+    /// A process outside the run: started through [`run`] like every child
+    /// of rustport (so no run's orphan cleanup ends it), it writes its pid
+    /// and sleeps. Joining tells how it ended: `0` after the sleep, or the
+    /// signal that ended it.
+    fn outside_process(dir: &Path, name: &str, secs: u32) -> (u32, thread::JoinHandle<String>) {
+        let pid_file = dir.join(name);
+        let mut spec = sh(&format!(
+            "echo $$ > '{}'; exec sleep {secs}",
+            pid_file.display()
+        ));
+        spec.timeout = Duration::from_secs(u64::from(secs) + 20);
+        let handle = thread::spawn(move || describe_status(&run(&spec).unwrap().status));
+        let start = Instant::now();
+        loop {
+            if let Some(pid) = fs::read_to_string(&pid_file)
+                .ok()
+                .and_then(|t| t.trim().parse().ok())
+            {
+                return (pid, handle);
+            }
+            assert!(start.elapsed() < Duration::from_secs(10), "no pid file");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Sends SIGTERM to `$1` with `kill`, checks its own group with
+    /// `kill -0 0`, and makes `$2` the owner of a pipe with `O_ASYNC` set
+    /// before writing to it (the kernel then sends `$2` SIGIO).
+    const SIGNAL_PROBE: &str = r#"kill -TERM "$1" 2>/dev/null; echo "kill=$?"
+kill -0 0; echo "group=$?"
+python3 -c 'import fcntl, os, sys
+r, w = os.pipe()
+try:
+    fcntl.fcntl(r, fcntl.F_SETOWN, int(sys.argv[1]))
+except PermissionError:
+    sys.exit(3)
+fcntl.fcntl(r, fcntl.F_SETFL, fcntl.fcntl(r, fcntl.F_GETFL) | os.O_ASYNC)
+os.write(w, b"x")' "$2" 2>/dev/null; echo "setown=$?""#;
+
+    #[test]
+    fn abi4_rules_keep_signals_inside_on_any_kernel() {
+        let dir = tempfile::tempdir().unwrap();
+        let probe = |jail: &Jail, victims: [u32; 2]| {
+            let argv: Vec<OsString> = vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                SIGNAL_PROBE.into(),
+                "probe".into(),
+                victims[0].to_string().into(),
+                victims[1].to_string().into(),
+            ];
+            let (observed, _) = run_case(&argv, &case(dir.path(), &[]), jail).unwrap();
+            String::from_utf8_lossy(&observed.stdout).into_owned()
+        };
+
+        // Confined by the ABI 4 rules: both outside processes live on.
+        let (killed, killed_end) = outside_process(dir.path(), "a", 3);
+        let (owned, owned_end) = outside_process(dir.path(), "b", 3);
+        assert_eq!(
+            probe(&abi4_jail(), [killed, owned]),
+            "kill=1\ngroup=0\nsetown=3\n",
+            "setown=3: F_SETOWN refused with EPERM"
+        );
+        assert_eq!(killed_end.join().unwrap(), "0", "kill reached it");
+        assert_eq!(owned_end.join().unwrap(), "0", "SIGIO reached it");
+
+        // The run may still end itself.
+        let argv: Vec<OsString> = vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "kill -TERM $$; echo survived".into(),
+        ];
+        let (observed, _) = run_case(&argv, &case(dir.path(), &[]), &abi4_jail()).unwrap();
+        assert_eq!(observed.exit, "signal 15");
+        assert!(observed.stdout.is_empty());
+
+        // Unconfined, the same probe reaches both, so the targets were right.
+        let (killed, killed_end) = outside_process(dir.path(), "c", 30);
+        let (owned, owned_end) = outside_process(dir.path(), "d", 30);
+        assert_eq!(
+            probe(&Jail::open(), [killed, owned]),
+            "kill=0\ngroup=0\nsetown=0\n"
+        );
+        assert_eq!(killed_end.join().unwrap(), "signal 15");
+        assert_eq!(owned_end.join().unwrap(), format!("signal {}", libc::SIGIO));
+    }
+
+    #[test]
+    fn case_runs_change_no_modes() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o755)).unwrap();
+        // chmod reports success and nothing changes, outside the run or in
+        // it; copying a file with its mode (`fchmod` on the copy) still works.
+        let script = format!(
+            "chmod 000 '{dir}' && echo chmod=ok; echo x > a; chmod u+x a && cp -p a b && echo copy=ok; [ -x a ] || echo kept",
+            dir = outside.display()
+        );
+        let argv: Vec<OsString> = vec!["/bin/sh".into(), "-c".into(), script.into()];
+        let (observed, _) = run_case(&argv, &case(dir.path(), &[]), &abi4_jail()).unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&observed.stdout),
+            "chmod=ok\ncopy=ok\nkept\n",
+            "{}",
+            String::from_utf8_lossy(&observed.stderr)
+        );
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode(&outside), 0o755);
+
+        // A build may change modes (the linker needs it), except set-id bits.
+        let mut spec = sh(
+            "touch x; chmod 700 x && echo plain=ok; chmod 4700 x 2>/dev/null || echo setuid=refused; stat -c %a x",
+        );
+        spec.cwd = dir.path().to_path_buf();
+        spec.confine = abi4_jail().confine(&[dir.path()]).unwrap();
+        let out = run(&spec).unwrap();
+        assert_eq!(out.stdout, b"plain=ok\nsetuid=refused\n700\n");
     }
 
     #[test]

@@ -8,6 +8,8 @@ mod landlock;
 mod limits;
 mod seccomp;
 
+pub use seccomp::Rules;
+
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io;
@@ -61,7 +63,7 @@ impl fmt::Display for Isolation {
         match self {
             Isolation::Confined { abi } => write!(
                 f,
-                "Landlock ABI {abi}{}, seccomp({}prlimit, set-id), 자원 상한",
+                "Landlock ABI {abi}{}, seccomp({}다른 프로세스의 상한과 스케줄, 권한 변경), 자원 상한",
                 if *abi >= SIGNAL_SCOPE_ABI {
                     "(파일, TCP, 신호)"
                 } else if *abi >= 4 {
@@ -213,9 +215,11 @@ impl Policy {
         self
     }
 
-    /// Builds the Landlock ruleset for `abi`. Paths that do not exist are
-    /// skipped.
-    pub fn confine(&self, abi: u32) -> io::Result<Confinement> {
+    /// Builds the Landlock ruleset for `abi` and picks the seccomp filter
+    /// for `abi` and `stage`. Paths that do not exist are skipped. A lower
+    /// `abi` than the kernel offers is allowed: tests use it to run the
+    /// older kernels' rules anywhere.
+    pub fn confine(&self, abi: u32, stage: Stage) -> io::Result<Confinement> {
         let ruleset = landlock::Ruleset::new(abi)?;
         for (path, access) in &self.rules {
             ruleset.allow(path, *access).map_err(|e| {
@@ -227,7 +231,7 @@ impl Policy {
         }
         Ok(Confinement {
             ruleset,
-            seccomp: seccomp_program(abi < SIGNAL_SCOPE_ABI),
+            seccomp: seccomp_program(rules_for(abi, stage)),
         })
     }
 
@@ -241,14 +245,30 @@ impl Policy {
 /// the seccomp filter leaves signals alone.
 pub const SIGNAL_SCOPE_ABI: u32 = 6;
 
-fn seccomp_program(limit_signals: bool) -> &'static seccomp::Program {
-    static WITH_SIGNALS: OnceLock<seccomp::Program> = OnceLock::new();
-    static WITHOUT_SIGNALS: OnceLock<seccomp::Program> = OnceLock::new();
-    if limit_signals {
-        WITH_SIGNALS.get_or_init(|| seccomp::program(true))
-    } else {
-        WITHOUT_SIGNALS.get_or_init(|| seccomp::program(false))
+/// What a confined program is doing; the seccomp filter differs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stage {
+    /// An original's build command, cargo, a frontend: the linker must be
+    /// able to make its output executable, so only setuid and setgid bits
+    /// are refused.
+    Build,
+    /// A case of the original or of the Rust binary: mode and ACL changes
+    /// succeed without doing anything.
+    Case,
+}
+
+/// The seccomp variant for a Landlock `abi` and a `stage`.
+pub fn rules_for(abi: u32, stage: Stage) -> seccomp::Rules {
+    seccomp::Rules {
+        limit_signals: abi < SIGNAL_SCOPE_ABI,
+        freeze_modes: stage == Stage::Case,
     }
+}
+
+fn seccomp_program(rules: seccomp::Rules) -> &'static seccomp::Program {
+    static PROGRAMS: [OnceLock<seccomp::Program>; 4] = [const { OnceLock::new() }; 4];
+    let slot = usize::from(rules.limit_signals) * 2 + usize::from(rules.freeze_modes);
+    PROGRAMS[slot].get_or_init(|| seccomp::program(rules))
 }
 
 /// A ready Landlock ruleset and seccomp filter for one child.
@@ -266,6 +286,11 @@ impl fmt::Debug for Confinement {
 }
 
 impl Confinement {
+    /// The seccomp variant this confinement installs.
+    pub fn rules(&self) -> seccomp::Rules {
+        self.seccomp.rules()
+    }
+
     /// Restricts the calling process: no new privileges, the Landlock
     /// ruleset, then the seccomp filter with the process's own pid filled
     /// in. Runs in the child between fork and exec, so it only copies to the
@@ -386,12 +411,40 @@ mod tests {
         let line = |abi| Isolation::Confined { abi }.to_string();
         assert_eq!(
             line(4),
-            "Landlock ABI 4(파일, TCP), seccomp(소켓, 밖으로 보내는 신호, prlimit, set-id), 자원 상한"
+            "Landlock ABI 4(파일, TCP), seccomp(소켓, 밖으로 보내는 신호, 다른 프로세스의 상한과 스케줄, 권한 변경), 자원 상한"
         );
         assert_eq!(
             line(8),
-            "Landlock ABI 8(파일, TCP, 신호), seccomp(소켓, prlimit, set-id), 자원 상한"
+            "Landlock ABI 8(파일, TCP, 신호), seccomp(소켓, 다른 프로세스의 상한과 스케줄, 권한 변경), 자원 상한"
         );
+    }
+
+    #[test]
+    fn the_filter_follows_the_abi_and_the_stage() {
+        use seccomp::Rules;
+        let rules = |limit_signals, freeze_modes| Rules {
+            limit_signals,
+            freeze_modes,
+        };
+        assert_eq!(rules_for(3, Stage::Build), rules(true, false));
+        assert_eq!(rules_for(4, Stage::Build), rules(true, false));
+        assert_eq!(rules_for(5, Stage::Case), rules(true, true));
+        assert_eq!(
+            rules_for(SIGNAL_SCOPE_ABI, Stage::Build),
+            rules(false, false)
+        );
+        assert_eq!(rules_for(8, Stage::Case), rules(false, true));
+        // And a real confinement carries what it was built for: ABI 4 rules
+        // load on any kernel with Landlock ABI 4 or later.
+        let Support::Landlock { abi } = support() else {
+            panic!("Landlock is required for these tests")
+        };
+        let low = (*abi).min(4);
+        for stage in [Stage::Build, Stage::Case] {
+            let confined = Policy::default().confine(low, stage).unwrap();
+            assert_eq!(confined.rules(), rules_for(low, stage));
+            assert!(confined.rules().limit_signals);
+        }
     }
 
     #[test]
