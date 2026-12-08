@@ -373,6 +373,12 @@ fn python_review_shapes() {
             "store::Line::new",
             "pub fn new(qty: i64, price: f64) -> Result<Self, Exception>",
         ),
+        // Only a check in __post_init__: the parameters are the fields,
+        // but the rules cannot run it.
+        (
+            "store::Qty::new",
+            "pub fn new(n: i64) -> Result<Self, Exception>",
+        ),
         ("store::Pair::new", "pub fn new(both: &str) -> Self"),
     ] {
         let slot = s.slots.iter().find(|s| s.id == id).unwrap();

@@ -363,6 +363,11 @@ mod tests {
             let err = read_capped_below(&root, rel, 100).unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{rel}: {err}");
         }
+        // A link is reported as one, on the way and at the end.
+        for rel in ["l.py", "d/secret.py"] {
+            let err = read_capped_below(&root, rel, 100).unwrap_err();
+            assert!(err.to_string().starts_with("link: "), "{rel}: {err}");
+        }
         assert_eq!(
             read_capped_below(&root, "a/b.py", 0).unwrap_err().kind(),
             io::ErrorKind::FileTooLarge

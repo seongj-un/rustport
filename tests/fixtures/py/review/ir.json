@@ -1294,6 +1294,111 @@
         },
         {
           "item": "class",
+          "name": "Qty",
+          "exported": true,
+          "type_params": [],
+          "extends": null,
+          "error_chain": [],
+          "fields": [
+            {
+              "name": "n",
+              "ty": {
+                "kind": "int"
+              },
+              "optional": false,
+              "readonly": false,
+              "is_static": false,
+              "private": false,
+              "initializer": null
+            }
+          ],
+          "constructor": {
+            "name": "constructor",
+            "exported": true,
+            "type_params": [],
+            "params": [
+              {
+                "name": "n",
+                "ty": {
+                  "kind": "int"
+                },
+                "optional": false,
+                "rest": false,
+                "default": null,
+                "pattern": null,
+                "mutated": false
+              }
+            ],
+            "returns": {
+              "kind": "void"
+            },
+            "generator": false,
+            "is_async": false,
+            "arrow": false,
+            "throws": true,
+            "snippet": {
+              "span": {
+                "line": 67,
+                "column": 1,
+                "end_line": 76
+              },
+              "source": "@dataclass\nclass Qty:\n    \"\"\"__post_init__ that only checks: the parameters are still the\n    fields, but the constructor must run it.\"\"\"\n\n    n: int\n\n    def __post_init__(self) -> None:\n        if self.n < 0:\n            raise ValueError(\"negative\")"
+            },
+            "raises": [
+              "ValueError"
+            ],
+            "throws_because": [
+              "calls __post_init__ (line 74)"
+            ]
+          },
+          "methods": [
+            {
+              "function": {
+                "name": "__post_init__",
+                "exported": false,
+                "type_params": [],
+                "params": [],
+                "returns": {
+                  "kind": "void"
+                },
+                "generator": false,
+                "is_async": false,
+                "arrow": false,
+                "throws": true,
+                "snippet": {
+                  "span": {
+                    "line": 74,
+                    "column": 5,
+                    "end_line": 76
+                  },
+                  "source": "    def __post_init__(self) -> None:\n        if self.n < 0:\n            raise ValueError(\"negative\")"
+                },
+                "raises": [
+                  "ValueError"
+                ],
+                "throws_because": [
+                  "raise ValueError (line 76)"
+                ]
+              },
+              "is_static": false,
+              "private": false,
+              "mutates_this": false
+            }
+          ],
+          "snippet": {
+            "span": {
+              "line": 67,
+              "column": 1,
+              "end_line": 76
+            },
+            "source": "@dataclass\nclass Qty:\n    \"\"\"__post_init__ that only checks: the parameters are still the\n    fields, but the constructor must run it.\"\"\"\n\n    n: int\n\n    def __post_init__(self) -> None:\n        if self.n < 0:\n            raise ValueError(\"negative\")"
+          },
+          "decorators": [
+            "dataclass"
+          ]
+        },
+        {
+          "item": "class",
           "name": "Pair",
           "exported": true,
           "type_params": [],
@@ -1349,9 +1454,9 @@
             "throws": false,
             "snippet": {
               "span": {
-                "line": 72,
+                "line": 84,
                 "column": 5,
-                "end_line": 73
+                "end_line": 85
               },
               "source": "    def __init__(self, both: str) -> None:\n        self.left, self.right = both.split(\",\", 1)"
             }
@@ -1359,9 +1464,9 @@
           "methods": [],
           "snippet": {
             "span": {
-              "line": 67,
+              "line": 79,
               "column": 1,
-              "end_line": 73
+              "end_line": 85
             },
             "source": "@dataclass\nclass Pair:\n    left: str\n    right: str\n\n    def __init__(self, both: str) -> None:\n        self.left, self.right = both.split(\",\", 1)"
           },

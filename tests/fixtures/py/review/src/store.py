@@ -65,6 +65,18 @@ class Line:
 
 
 @dataclass
+class Qty:
+    """__post_init__ that only checks: the parameters are still the
+    fields, but the constructor must run it."""
+
+    n: int
+
+    def __post_init__(self) -> None:
+        if self.n < 0:
+            raise ValueError("negative")
+
+
+@dataclass
 class Pair:
     left: str
     right: str
