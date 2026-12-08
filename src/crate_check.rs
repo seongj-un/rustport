@@ -164,6 +164,22 @@ fn check_manifest(table: &Table, problems: &mut Vec<String>) -> Vec<String> {
                         problems.push(format!("[lib] {key}는 쓸 수 없습니다"));
                     }
                 }
+                // `crate-type = ["proc-macro"]` runs the crate inside rustc;
+                // `dylib`, `cdylib`, `staticlib` are not what a converted
+                // program needs either.
+                for key in ["crate-type", "crate_type"] {
+                    if let Some(kinds) = lib.get(key) {
+                        let ok = kinds.as_array().is_some_and(|kinds| {
+                            kinds
+                                .iter()
+                                .all(|k| matches!(k.as_str(), Some("lib" | "rlib")))
+                        });
+                        if !ok {
+                            problems
+                                .push(format!("[lib] {key}는 \"lib\"과 \"rlib\"만 쓸 수 있습니다"));
+                        }
+                    }
+                }
                 check_target_path(lib, "[lib]", problems);
             }
             None => problems.push("[lib]가 표가 아닙니다".to_string()),
@@ -298,8 +314,17 @@ impl Scan<'_> {
                         self.unsafe_count += 1;
                     }
                     let bang = matches!(tokens.get(i + 1), Some(TokenTree::Punct(p)) if p.as_char() == '!');
-                    if bang && matches!(name, "include" | "include_str" | "include_bytes") {
-                        self.include(name, tokens.get(i + 2));
+                    if matches!(name, "include" | "include_str" | "include_bytes") {
+                        if bang {
+                            self.include(name, tokens.get(i + 2));
+                        } else {
+                            // `use std::include_str as read;` and then
+                            // `read!("/etc/passwd")` would pass the path check.
+                            self.problems.push(format!(
+                                "{}: {name}는 {name}!(...) 호출로만 쓸 수 있습니다(다른 이름으로 가져오거나 변수 이름으로 쓸 수 없음)",
+                                self.file
+                            ));
+                        }
                     }
                     let equals = matches!(tokens.get(i + 1), Some(TokenTree::Punct(p)) if p.as_char() == '=');
                     if in_attribute && name == "path" && equals {
@@ -419,6 +444,13 @@ mod tests {
             ),
             ("[workspace]\nmembers = [\"..\"]\n", "빈 표만"),
             ("[lib]\nproc-macro = true\n", "proc-macro"),
+            ("[lib]\ncrate-type = [\"proc-macro\"]\n", "[lib] crate-type"),
+            ("[lib]\ncrate_type = [\"cdylib\"]\n", "[lib] crate_type"),
+            (
+                "[lib]\ncrate-type = [\"rlib\", \"dylib\"]\n",
+                "[lib] crate-type",
+            ),
+            ("[lib]\ncrate-type = \"proc-macro\"\n", "[lib] crate-type"),
             (
                 "[[bin]]\nname = \"x\"\npath = \"../outside.rs\"\n",
                 "[[bin]] path",
@@ -467,10 +499,17 @@ mod tests {
             let found = problems(tail, "fn main() {}\n").join("\n");
             assert!(found.contains(word), "{tail}: {found}");
         }
-        // A renamed allowed crate is fine.
+        // A renamed allowed crate is fine, and so is a plain library.
         assert!(
             problems(
                 "[dependencies]\nre = { package = \"regex\", version = \"1\" }\n",
+                "fn main() {}\n"
+            )
+            .is_empty()
+        );
+        assert!(
+            problems(
+                "[lib]\ncrate-type = [\"lib\", \"rlib\"]\n",
                 "fn main() {}\n"
             )
             .is_empty()
@@ -507,10 +546,32 @@ mod tests {
                 "include_str!에는",
             ),
             ("fn main() { \"unterminated }\n", "토큰으로 읽지 못했습니다"),
+            // Renamed include macros skip the path check of `name!(...)`.
+            (
+                "use std::include_str as read;\nconst S: &str = read!(\"/etc/passwd\");\nfn main() {}\n",
+                "include_str는 include_str!(...) 호출로만",
+            ),
+            (
+                "use core::{include_bytes as b};\nfn main() {}\n",
+                "include_bytes는",
+            ),
+            (
+                "macro_rules! m { () => { std::include!(\"../x.rs\") } }\nfn main() {}\n",
+                "include!의 경로",
+            ),
+            ("fn main() { let include = 1; }\n", "include는"),
         ] {
             let found = problems("", source).join("\n");
             assert!(found.contains(word), "{source}: {found}");
         }
+        // `include_str!` with a crate path is still checked as a call.
+        assert!(
+            problems(
+                "",
+                "const S: &str = core::include_str!(\"data.txt\");\nfn main() {}\n"
+            )
+            .is_empty()
+        );
     }
 
     #[test]
