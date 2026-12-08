@@ -337,8 +337,7 @@ pub fn run(spec: &Spec) -> Result<Output, RunError> {
         .args(args)
         .current_dir(&spec.cwd)
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0);
+        .stderr(Stdio::piped());
     match &spec.env {
         Env::Clean(vars) => {
             command.env_clear().envs(vars.iter().cloned());
@@ -380,21 +379,26 @@ pub fn run(spec: &Spec) -> Result<Output, RunError> {
         None => None,
     };
     let confine = spec.confine.clone();
-    if limits.is_some() || confine.is_some() {
-        // SAFETY: the closure only makes system calls (setrlimit, prctl,
-        // landlock_restrict_self) on data prepared before the fork, which is
-        // safe between fork and exec.
-        unsafe {
-            command.pre_exec(move || {
-                if let Some(limits) = &limits {
-                    limits.apply()?;
-                }
-                if let Some(confine) = &confine {
-                    confine.enter()?;
-                }
-                Ok(())
-            });
-        }
+    // SAFETY: the closure only makes system calls (setsid, setrlimit, prctl,
+    // landlock_restrict_self) on data prepared before the fork, which is
+    // safe between fork and exec.
+    unsafe {
+        command.pre_exec(move || {
+            // A new session, not only a new process group: a program could
+            // otherwise move into the group of the shell that started
+            // rustport (`setpgid`) and signal it. The session's group id is
+            // the child's pid, which the group kill below relies on.
+            if libc::setsid() < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if let Some(limits) = &limits {
+                limits.apply()?;
+            }
+            if let Some(confine) = &confine {
+                confine.enter()?;
+            }
+            Ok(())
+        });
     }
 
     become_subreaper();
@@ -743,6 +747,15 @@ mod tests {
     fn run_reports_signals() {
         let out = run(&sh("kill -TERM $$")).unwrap();
         assert_eq!(describe_status(&out.status), "signal 15");
+    }
+
+    #[test]
+    fn runs_start_their_own_session() {
+        // Field 6 of /proc/<pid>/stat is the session id, field 5 the group.
+        let out = run(&sh("echo $$; cut -d' ' -f5,6 /proc/$$/stat")).unwrap();
+        let text = String::from_utf8(out.stdout).unwrap();
+        let pid = text.lines().next().unwrap();
+        assert_eq!(text, format!("{pid}\n{pid} {pid}\n"), "group and session");
     }
 
     #[test]
