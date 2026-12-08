@@ -1,0 +1,7 @@
+# Every child process starts through `exec::run` (src/exec.rs): its orphan
+# cleanup ends each child of this process that no run is waiting on, so a
+# child started any other way (in the product or in a test binary that also
+# calls `exec::run`) can be killed mid-run with no output.
+disallowed-methods = [
+    { path = "std::process::Command::new", reason = "start children through rustport::exec::run (orphan cleanup, docs/sandbox.md)" },
+]

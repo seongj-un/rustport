@@ -422,11 +422,15 @@ fn json_error(text: &str, e: &serde_json::Error) -> String {
 
 /// An `io::Error` worded like Node's for the common codes (`ENOENT: no
 /// such file or directory, open 'x'`); `e.to_string()` is the message.
-fn node_io_error(e: std::io::Error, path: &str) -> std::io::Error {
+/// A folder fails a read at `read` and a write at `open` in Node.
+fn node_io_error(e: std::io::Error, path: &str, writing: bool) -> std::io::Error {
     use std::io::ErrorKind;
     let message = match e.kind() {
         ErrorKind::NotFound => format!("ENOENT: no such file or directory, open '{path}'"),
         ErrorKind::PermissionDenied => format!("EACCES: permission denied, open '{path}'"),
+        ErrorKind::IsADirectory if writing => {
+            format!("EISDIR: illegal operation on a directory, open '{path}'")
+        }
         ErrorKind::IsADirectory => "EISDIR: illegal operation on a directory, read".to_string(),
         _ => return e,
     };
@@ -529,7 +533,7 @@ fn decode(bytes: Vec<u8>) -> String {
 pub fn read_file_utf8(path: &str) -> std::io::Result<String> {
     std::fs::read(path)
         .map(decode)
-        .map_err(|e| node_io_error(e, path))
+        .map_err(|e| node_io_error(e, path, false))
 }
 
 /// `fs.readFileSync(0, "utf8")`: all of standard input.
@@ -541,7 +545,7 @@ pub fn read_stdin_utf8() -> std::io::Result<String> {
 
 /// `fs.writeFileSync(path, content)`.
 pub fn write_file(path: &str, content: &str) -> std::io::Result<()> {
-    std::fs::write(path, content).map_err(|e| node_io_error(e, path))
+    std::fs::write(path, content).map_err(|e| node_io_error(e, path, true))
 }
 
 /// `fs.existsSync(path)`.
@@ -580,6 +584,13 @@ mod tests {
         assert_eq!(
             read_file_utf8("/").unwrap_err().to_string(),
             "EISDIR: illegal operation on a directory, read"
+        );
+        // Node 26: `writeFileSync(<folder>)` fails at `open`.
+        let dir = std::env::temp_dir();
+        let dir = dir.to_str().unwrap();
+        assert_eq!(
+            write_file(dir, "x").unwrap_err().to_string(),
+            format!("EISDIR: illegal operation on a directory, open '{dir}'")
         );
     }
 

@@ -251,6 +251,31 @@ fn refuses_processes_network_and_file_writes_the_original_does_not_do() {
             "fn total(xs: &[f64]) -> f64 { use std::process as p; p::exit(1) }",
             "process as",
         ),
+        // `use` inside a body gets the same `use` rules as a top-level line;
+        // an upper case alias also passes the unknown-module check.
+        (
+            "fn total(xs: &[f64]) -> f64 {\n    use std::process::{self as P};\n    P::Command::new(\"node\").status().ok();\n    xs[0]\n}",
+            "모듈을 다른 이름으로 가져올 수 없습니다: process::{self as P}",
+        ),
+        (
+            "fn total(xs: &[f64]) -> f64 {\n    use std::process::{self as p};\n    p::Command::new(\"node\").status().ok();\n    xs[0]\n}",
+            "모듈을 다른 이름으로 가져올 수 없습니다: process::{self as p}",
+        ),
+        (
+            "fn total(xs: &[f64]) -> f64 {\n    use std::process::{Command as C};\n    C::new(\"node\").status().ok();\n    xs[0]\n}",
+            "std::process 항목은 쓸 수 없습니다: Command",
+        ),
+        // A raw identifier is the same name.
+        (
+            "fn total(xs: &[f64]) -> f64 { std::r#process::Command::new(\"node\").status().ok(); xs[0] }",
+            "process::Command",
+        ),
+        // The crate check would refuse this before the build and stop the
+        // whole conversion; here only the function is asked again.
+        (
+            "fn total(xs: &[f64]) -> f64 { println!(\"{}\", process(xs)); xs[0] }",
+            "process라는 이름을 매크로 인자로 쓸 수 없습니다",
+        ),
         // A body left for later is not a translation.
         (
             "fn total(xs: &[f64]) -> f64 { todo!() }",
@@ -280,6 +305,10 @@ fn refuses_processes_network_and_file_writes_the_original_does_not_do() {
         // The crate check refuses a renamed module too; the answer check
         // agrees, so no call is spent on a crate that cannot build.
         ("use std::process as p;", "process as"),
+        (
+            "use std::process::{self as P};",
+            "모듈을 다른 이름으로 가져올 수 없습니다: process::{self as P}",
+        ),
     ] {
         let answer = read_with(
             &s,
@@ -298,6 +327,29 @@ fn refuses_processes_network_and_file_writes_the_original_does_not_do() {
         "```rust\nfn save(path: &str) {\n    if js::write_file(path, \"x\").is_err() { std::process::exit(1); }\n}\n```",
     );
     assert!(answer.problems.is_empty(), "{}", messages(&answer));
+    // A method's body is checked the same way.
+    let answer = read_with(
+        &s,
+        &["app::Counter::bump"],
+        "```rust\nimpl Counter {\n    pub fn bump(&mut self) -> f64 {\n        use std::process::{self as P};\n        P::Command::new(\"node\").status().ok();\n        self.n\n    }\n}\n```",
+    );
+    assert!(answer.functions.is_empty());
+    let text = messages(&answer);
+    assert!(
+        text.contains("app::Counter::bump: std::process 모듈을 다른 이름으로"),
+        "{text}"
+    );
+    // Not refused: `process::{self}` keeps the module's name, and a
+    // variable called `process` in a negation `!(...)` is not a macro
+    // argument.
+    for code in [
+        "use std::process::{self};\nfn total(xs: &[f64]) -> f64 {\n    if xs.is_empty() { process::exit(1) }\n    xs[0]\n}",
+        "fn total(xs: &[f64]) -> f64 {\n    let process = xs[0];\n    if !(process > 0.0) { return 0.0 }\n    process\n}",
+    ] {
+        let answer = read_with(&s, &["app::total"], &format!("```rust\n{code}\n```"));
+        assert!(answer.problems.is_empty(), "{code}\n{}", messages(&answer));
+        assert_eq!(answer.functions.len(), 1, "{code}");
+    }
 }
 
 #[test]

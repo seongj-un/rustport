@@ -18,7 +18,6 @@ use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
 
 use common::{parse_report, rustport, shared_target, stderr_text, stdout_text, write};
 
@@ -114,10 +113,10 @@ struct Outside {
     dir: tempfile::TempDir,
     _tcp: TcpListener,
     _unix: UnixListener,
-    other: Child,
-    victim: Child,
-    limited: Child,
-    owner: Child,
+    other: Background,
+    victim: Background,
+    limited: Background,
+    owner: Background,
     limits_before: String,
     args: Vec<String>,
 }
@@ -140,7 +139,7 @@ impl Drop for Outside {
 }
 
 /// Whether a child ended within a second.
-fn ended(child: &mut Child) -> bool {
+fn ended(child: &mut Background) -> bool {
     for _ in 0..20 {
         if child.try_wait().unwrap().is_some() {
             return true;
@@ -150,8 +149,107 @@ fn ended(child: &mut Child) -> bool {
     false
 }
 
-fn sleeper() -> Child {
-    Command::new("sleep").arg("60").spawn().unwrap()
+fn sleeper() -> Background {
+    Background::command("sleep").arg("60").spawn().unwrap()
+}
+
+/// A program kept running outside the run under test. It starts through
+/// `exec::run` on a thread of its own, the one way children start
+/// (`clippy.toml`); a shell writes its pid (`$$`) to a file and then
+/// becomes the program (`exec`), so the pid is the program's.
+struct Background {
+    pid: u32,
+    done: Option<std::thread::JoinHandle<()>>,
+}
+
+struct BackgroundCommand {
+    argv: Vec<String>,
+    env: Vec<(String, String)>,
+}
+
+impl Background {
+    fn command(program: &str) -> BackgroundCommand {
+        BackgroundCommand {
+            argv: vec![program.to_string()],
+            env: Vec::new(),
+        }
+    }
+
+    fn id(&self) -> u32 {
+        self.pid
+    }
+
+    fn try_wait(&mut self) -> std::io::Result<Option<()>> {
+        Ok(self
+            .done
+            .as_ref()
+            .is_none_or(|h| h.is_finished())
+            .then_some(()))
+    }
+
+    /// Kills the program unless its run already ended (then its pid may
+    /// belong to someone else).
+    fn kill(&mut self) -> std::io::Result<()> {
+        if self.try_wait()?.is_none()
+            && let Some(pid) = rustix::process::Pid::from_raw(self.pid as i32)
+        {
+            rustix::process::kill_process(pid, rustix::process::Signal::KILL)?;
+        }
+        Ok(())
+    }
+
+    fn wait(&mut self) -> std::io::Result<()> {
+        if let Some(done) = self.done.take() {
+            let _ = done.join();
+        }
+        Ok(())
+    }
+}
+
+impl BackgroundCommand {
+    fn arg(&mut self, arg: &str) -> &mut BackgroundCommand {
+        self.argv.push(arg.to_string());
+        self
+    }
+
+    fn env(&mut self, key: &str, value: &str) -> &mut BackgroundCommand {
+        self.env.push((key.to_string(), value.to_string()));
+        self
+    }
+
+    fn spawn(&mut self) -> std::io::Result<Background> {
+        let dir = tempfile::tempdir()?;
+        let pid_file = dir.path().join("pid");
+        let mut run = common::Run::new("sh");
+        run.args(["-c", "echo $$ > \"$1\"; shift; exec \"$@\"", "sh"])
+            .arg(&pid_file)
+            .args(&self.argv);
+        for (key, value) in &self.env {
+            run.env(key, value);
+        }
+        let spec = run.spec(std::time::Duration::from_secs(300));
+        let done = std::thread::spawn(move || {
+            let _ = rustport::exec::run(&spec);
+        });
+        let start = std::time::Instant::now();
+        loop {
+            if let Some(pid) = fs::read_to_string(&pid_file)
+                .ok()
+                .and_then(|t| t.trim().parse().ok())
+            {
+                return Ok(Background {
+                    pid,
+                    done: Some(done),
+                });
+            }
+            if done.is_finished() || start.elapsed() > std::time::Duration::from_secs(10) {
+                return Err(std::io::Error::other(
+                    "the background program did not start",
+                ));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
 }
 
 fn open_files_limit(pid: u32) -> String {
@@ -174,7 +272,7 @@ impl Outside {
         let socket = dir.path().join("agent.sock");
         let unix = UnixListener::bind(&socket).unwrap();
         // Another process of this user with a secret in its environment.
-        let other = Command::new("sleep")
+        let other = Background::command("sleep")
             .arg("60")
             .env("RUSTPORT_OTHER_SECRET", "sk-fake-environ")
             .spawn()

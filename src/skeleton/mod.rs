@@ -17,6 +17,7 @@
 //!   error class plus runtime errors; functions that can throw return
 //!   `Result<_, Exception>`.
 
+mod mutation;
 pub mod names;
 pub mod types;
 
@@ -645,75 +646,10 @@ impl Gen<'_> {
         });
     }
 
-    /// Whether some code changes the module constant `name` in place: a
-    /// mutating method call (`name.add(x)`, `name.push(x)`, ...) or an
-    /// assignment to a property or element (`name.n += 1`, `name[k] = v`).
-    /// A local variable with the same name counts too; keeping such a
-    /// constant shared is harmless.
+    /// Whether some code changes the module constant `name` in place
+    /// ([`mutation`]).
     fn mutated(&self, name: &str) -> bool {
-        const MUTATORS: &[&str] = &[
-            "add",
-            "set",
-            "delete",
-            "clear",
-            "push",
-            "pop",
-            "shift",
-            "unshift",
-            "splice",
-            "sort",
-            "reverse",
-            "fill",
-            "copyWithin",
-        ];
-        let assigns = |t: &str| {
-            (t.starts_with('=') && !t.starts_with("==") && !t.starts_with("=>"))
-                || [
-                    "+=", "-=", "*=", "/=", "%=", "++", "--", "||=", "&&=", "??=",
-                ]
-                .iter()
-                .any(|op| t.starts_with(op))
-        };
-        let word = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
-        let sources = self.program.modules.iter().flat_map(|m| {
-            m.items
-                .iter()
-                .map(|item| match item {
-                    Item::Function(f) => f.snippet.source.as_str(),
-                    Item::Class(c) => c.snippet.source.as_str(),
-                    Item::Const(c) => c.snippet.source.as_str(),
-                    _ => "",
-                })
-                .chain(m.statements.iter().map(|s| s.source.as_str()))
-        });
-        for source in sources {
-            let mut from = 0;
-            while let Some(i) = source[from..].find(name).map(|i| i + from) {
-                from = i + name.len();
-                let before = source[..i].chars().next_back();
-                let after = &source[from..];
-                if before.is_some_and(|c| word(c) || c == '.') || after.starts_with(word) {
-                    continue;
-                }
-                let after = after.trim_start();
-                if let Some(member) = after.strip_prefix('.') {
-                    let member = member.trim_start();
-                    let end = member.find(|c: char| !word(c)).unwrap_or(member.len());
-                    let tail = member[end..].trim_start();
-                    if (MUTATORS.contains(&&member[..end]) && tail.starts_with('('))
-                        || assigns(tail)
-                    {
-                        return true;
-                    }
-                } else if after.starts_with('[')
-                    && let Some(close) = after.find(']')
-                    && assigns(after[close + 1..].trim_start())
-                {
-                    return true;
-                }
-            }
-        }
-        false
+        mutation::Mutation::of(self.program).changes(name)
     }
 
     fn class(&mut self, module: &ir::Module, rust_mod: &str, class: &ir::Class) {
@@ -1200,6 +1136,28 @@ impl Skeleton {
         }
         code.push_str("    js::exit(js::exit_code());\n}\n");
         code
+    }
+
+    /// The skeleton alone, for `--skeleton-only` and the check after a
+    /// build error in code the model did not write: every slot `todo!()`,
+    /// and a placeholder `pub fn name() { todo!() }` for each free function
+    /// or constant whose signature the model decides (a generic function),
+    /// so that another module's `use crate::a::{name}` resolves. Prompts
+    /// never show this rendering.
+    pub fn render_alone(&self) -> Rendered {
+        let mut filled = Filled::default();
+        for slot in &self.slots {
+            if slot.owner.is_none() && slot.signature.is_none() && slot.rule_body.is_none() {
+                filled.functions.insert(
+                    slot.id.clone(),
+                    format!(
+                        "/// Placeholder: the model writes this function and its signature.\npub fn {}() {{\n    todo!()\n}}",
+                        slot.name
+                    ),
+                );
+            }
+        }
+        self.render(&filled)
     }
 
     /// Every file of the crate with the filled functions in place (slots

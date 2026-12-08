@@ -3,18 +3,104 @@
 #![allow(dead_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
+use std::time::Duration;
 
+use rustport::exec::{self, Env, Spec, Stdin};
 use serde_json::Value;
 
 /// The `rustport` binary under test. Its temporary folders go under the
 /// test build folder instead of `~/.cache/rustport` (`XDG_CACHE_HOME`).
-pub fn rustport() -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_rustport"));
-    command.env("XDG_CACHE_HOME", shared_target("xdg-cache"));
-    command
+pub fn rustport() -> Run {
+    let mut run = Run::new(env!("CARGO_BIN_EXE_rustport"));
+    run.env("XDG_CACHE_HOME", shared_target("xdg-cache"));
+    run
+}
+
+/// A program run to its end through `exec::run`, the one way children
+/// start (`clippy.toml`): orphan cleanup in a test process that also calls
+/// `exec::run` then never ends it. Same methods as the parts of
+/// `std::process::Command` the tests use; stdin is empty, as with
+/// `Command::output`.
+pub struct Run {
+    argv: Vec<OsString>,
+    cwd: Option<PathBuf>,
+    env: Vec<(OsString, OsString)>,
+}
+
+impl Run {
+    pub fn new(program: impl AsRef<OsStr>) -> Run {
+        Run {
+            argv: vec![program.as_ref().to_os_string()],
+            cwd: None,
+            env: Vec::new(),
+        }
+    }
+
+    pub fn arg(&mut self, arg: impl AsRef<OsStr>) -> &mut Run {
+        self.argv.push(arg.as_ref().to_os_string());
+        self
+    }
+
+    pub fn args<I, S>(&mut self, args: I) -> &mut Run
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        for arg in args {
+            self.arg(arg);
+        }
+        self
+    }
+
+    pub fn current_dir(&mut self, dir: impl AsRef<Path>) -> &mut Run {
+        self.cwd = Some(dir.as_ref().to_path_buf());
+        self
+    }
+
+    pub fn env(&mut self, key: impl AsRef<OsStr>, value: impl AsRef<OsStr>) -> &mut Run {
+        self.env
+            .push((key.as_ref().to_os_string(), value.as_ref().to_os_string()));
+        self
+    }
+
+    /// This process's environment with the added variables.
+    fn environment(&self) -> Vec<(OsString, OsString)> {
+        let mut all: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
+        all.extend(self.env.iter().cloned());
+        all.into_iter().collect()
+    }
+
+    pub fn spec(&self, timeout: Duration) -> Spec {
+        Spec {
+            argv: self.argv.clone(),
+            cwd: self
+                .cwd
+                .clone()
+                .unwrap_or_else(|| std::env::current_dir().unwrap()),
+            env: Env::Clean(self.environment()),
+            stdin: Stdin::Null,
+            timeout,
+            output_cap: exec::MAX_OUTPUT_BYTES,
+            limits: None,
+            confine: None,
+        }
+    }
+
+    /// Runs the program to its end (at most 30 minutes).
+    pub fn output(&mut self) -> io::Result<Output> {
+        let out = exec::run(&self.spec(Duration::from_secs(1800)))
+            .map_err(|e| io::Error::other(format!("{e:?}")))?;
+        Ok(Output {
+            status: out.status,
+            stdout: out.stdout,
+            stderr: out.stderr,
+        })
+    }
 }
 
 /// The repository root.

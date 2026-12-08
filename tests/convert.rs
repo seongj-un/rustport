@@ -45,8 +45,9 @@ impl LlmBackend for Scripted {
 
 /// One test at a time in this file. The scripted tests run the verify loop
 /// in this test process, and `exec::run` ends every child of the process
-/// it is not waiting for (docs/sandbox.md): a `rustport` another test
-/// started at the same time would be killed with no output.
+/// it is not waiting for (docs/sandbox.md). Every child now starts through
+/// `exec::run` (`clippy.toml`, `common::Run`), so none is such an orphan;
+/// the lock stays so the tests' cargo builds do not run at the same time.
 static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn serial() -> std::sync::MutexGuard<'static, ()> {
@@ -303,6 +304,75 @@ fn an_error_in_code_the_rules_wrote_stops_at_once() {
 }
 
 #[test]
+fn helpers_that_repeat_skeleton_items_are_left_out_without_a_compile_fix() {
+    // The skeleton has a literal constant and a tuple alias; the answer
+    // writes both out again. A second copy would be E0428, which the model
+    // cannot fix, so they are left out when the answer is read.
+    let fill = format!(
+        "```rust\npub const LIMIT: f64 = 3.0;\n\npub type Pair = (String, f64);\n\n{SHOUT_OK}\n\n{MAIN_OK}\n\n{MODULE_INIT}\n```"
+    );
+    let run = convert_shout_with(
+        &[&fill],
+        rustport::fill::DEFAULT_LIMITS,
+        Setup {
+            edit: Some(|skeleton| {
+                let module = skeleton
+                    .modules
+                    .iter_mut()
+                    .find(|m| m.name == "main_ts")
+                    .unwrap();
+                module
+                    .header
+                    .push_str("\npub const LIMIT: f64 = 3.0;\npub type Pair = (String, f64);\n");
+            }),
+            ..Setup::default()
+        },
+    );
+    assert!(run.complete, "{:#}", run.report);
+    assert_eq!(run.prompts.len(), 1);
+    assert_eq!(run.report["builds"], 1, "{:#}", run.report);
+    let notes = run.report["notes"].to_string();
+    for key in ["main_ts::const LIMIT", "main_ts::type Pair"] {
+        assert!(
+            notes.contains(&format!("{key}: 뼈대에 이미 있는 이름이라")),
+            "{notes}"
+        );
+    }
+}
+
+#[test]
+fn an_error_the_models_helper_causes_in_rules_code_is_not_called_a_rules_bug() {
+    // `shout`'s body comes from the rules and compiles on its own; the
+    // model's helper `type String = u8;` breaks it. The run stops as well
+    // (asking cannot fix the rules' code), but says whose code it was.
+    let fill = format!("```rust\n{MAIN_OK}\n\n{MODULE_INIT}\n\ntype String = u8;\n```");
+    let run = convert_shout_with(
+        &[&fill, "never asked"],
+        rustport::fill::DEFAULT_LIMITS,
+        Setup {
+            edit: Some(|skeleton| {
+                let slot = skeleton
+                    .slots
+                    .iter_mut()
+                    .find(|s| s.id == "main_ts::shout")
+                    .unwrap();
+                slot.rule_body = Some("{\n    word.to_uppercase() + \"!\"\n}".into());
+            }),
+            ..Setup::default()
+        },
+    );
+    assert!(!run.complete);
+    assert_eq!(run.prompts.len(), 1);
+    let stopped = run.report["stopped"].as_str().unwrap();
+    assert!(
+        stopped.contains("모델이 더한 코드 때문에") && !stopped.contains("(규칙의 버그)"),
+        "{stopped}"
+    );
+    let notes = run.report["notes"].to_string();
+    assert!(notes.contains("모델 코드 때문(main_ts::shout)"), "{notes}");
+}
+
+#[test]
 fn a_last_fix_that_breaks_the_build_leaves_the_best_crate() {
     // 1/2 after the fill; the case fix breaks `shout`, and its compile fix
     // is past the call limit.
@@ -400,6 +470,32 @@ fn every_fixture_skeleton_passes_cargo_check() {
         assert!(code.contains(expect), "{expect}\n{code}");
     }
     assert!(!code.contains("#[serde(skip)]\n    pub count"), "{code}");
+    // `stats.bump()`: `bump` changes `this`.
+    assert!(
+        code.contains("pub static STATS_STATE: std::cell::RefCell<Stats>"),
+        "{code}"
+    );
+    // Changes through a project method called from two functions, one
+    // level inside, and through a function that changes its parameter;
+    // a constant that is only read stays a plain function.
+    let code = fs::read_to_string(dir.path().join("shared-registry/src/main_ts.rs")).unwrap();
+    for state in ["REGISTRY_STATE", "STATE_STATE", "ROOMS_STATE", "SEEN_STATE"] {
+        assert!(
+            code.contains(&format!("pub static {state}: std::cell::RefCell<")),
+            "{state}\n{code}"
+        );
+    }
+    assert!(!code.contains("LIMITS_STATE"), "{code}");
+    assert!(code.contains("pub fn limits() -> "), "{code}");
+    // A generic function the model types, imported by another module: a
+    // placeholder keeps the skeleton's import resolving.
+    let util = fs::read_to_string(dir.path().join("generic-import/src/util.rs")).unwrap();
+    assert!(
+        util.contains("pub fn first_of() {\n    todo!()\n}"),
+        "{util}"
+    );
+    let main = fs::read_to_string(dir.path().join("generic-import/src/main_ts.rs")).unwrap();
+    assert!(main.contains("first_of"), "{main}");
 }
 
 /// A string that must never reach a prompt.

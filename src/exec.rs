@@ -343,6 +343,9 @@ pub fn run(spec: &Spec) -> Result<Output, RunError> {
             source: io::Error::new(io::ErrorKind::InvalidInput, "empty command"),
         });
     };
+    // The one place a child starts (`clippy.toml`): orphan cleanup must
+    // know every child some run waits on.
+    #[allow(clippy::disallowed_methods)]
     let mut command = Command::new(program);
     command
         .args(args)
