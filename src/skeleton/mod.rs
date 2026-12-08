@@ -50,6 +50,10 @@ const RESERVED_MODULES: &[&str] = &[
     "main", "js", "thrown", "lib", "std", "core", "alloc", "crate",
 ];
 
+/// Python files that would name a module the same as the Python runtime,
+/// a dependency or a module Rust code commonly names (`py`, `regex`).
+const RESERVED_PY_MODULES: &[&str] = &["py", "indexmap", "serde", "serde_json", "regex"];
+
 /// What kind of code a slot holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -65,6 +69,9 @@ pub enum SlotKind {
     SharedConstant,
     /// The module's top-level statements: `module_init()`.
     ModuleInit,
+    /// Python: the body of `if __name__ == "__main__":` in the entry file,
+    /// `main_guard()`, which `main` runs after every module is loaded.
+    EntryPoint,
 }
 
 /// A function the model writes (or the rules wrote).
@@ -129,6 +136,22 @@ pub struct Skeleton {
     thrown: String,
     /// Type parameters of generic classes, by (module, Rust name).
     impl_generics: BTreeMap<(String, String), Vec<String>>,
+    /// Python: the entry module, the file name `sys.argv[0]` ends with
+    /// (`argparse`'s `prog`), and the modules Python loads for it in load
+    /// order. `None` for TypeScript.
+    python: Option<PythonEntry>,
+}
+
+/// How a Python crate starts (see [`Skeleton::main_rs`]).
+#[derive(Debug, Clone)]
+struct PythonEntry {
+    /// The Rust module of the entry file; `None` when the program has
+    /// none (nothing runs `main_guard`).
+    module: Option<String>,
+    script: String,
+    /// Modules with top-level statements that the entry file loads,
+    /// directly or not, imports first.
+    inits: Vec<String>,
 }
 
 /// The last part of the [`Placed::id`] of a model's `use` line
@@ -262,14 +285,23 @@ impl Rendered {
 
 /// Builds the skeleton of `program`; the crate and binary are `package`.
 pub fn generate(program: &Program, package: &str) -> Skeleton {
+    let python = program.lang == "python";
+    let (extension, suffix) = if python {
+        (".py", "_py")
+    } else {
+        (".ts", "_ts")
+    };
     let order = module_order(program);
     let mut modules_by_file = BTreeMap::new();
     let mut used = BTreeSet::new();
     for module in &program.modules {
-        let stem = module.file.trim_end_matches(".ts").replace('/', "_");
+        let stem = module.file.trim_end_matches(extension).replace('/', "_");
         let mut name = names::snake_plain(&stem);
-        if RESERVED_MODULES.contains(&name.as_str()) || !names::is_plain_ident(&name) {
-            name = format!("{name}_ts");
+        if RESERVED_MODULES.contains(&name.as_str())
+            || (python && RESERVED_PY_MODULES.contains(&name.as_str()))
+            || !names::is_plain_ident(&name)
+        {
+            name = format!("{name}{suffix}");
         }
         let name = names::unique(name, |n| used.contains(n));
         used.insert(name.clone());
@@ -293,6 +325,7 @@ pub fn generate(program: &Program, package: &str) -> Skeleton {
         fn_names: BTreeMap::new(),
         impl_generics: BTreeMap::new(),
         shared: BTreeMap::new(),
+        python,
     };
     builder.name_values();
     let mut modules = Vec::new();
@@ -300,13 +333,18 @@ pub fn generate(program: &Program, package: &str) -> Skeleton {
         let module = program.module(file).expect("ordered modules exist");
         modules.push(builder.module(module));
     }
-    let thrown = builder.thrown();
+    let thrown = if python {
+        builder.thrown_py()
+    } else {
+        builder.thrown()
+    };
     for u in &program.unsupported {
         builder.notes.push(format!(
             "{}:{}: 지원하지 않는 구문({}): {}",
             u.file, u.line, u.construct, u.excerpt
         ));
     }
+    let python = python.then(|| builder.python_entry(&order));
     Skeleton {
         package: package.to_string(),
         modules,
@@ -314,7 +352,81 @@ pub fn generate(program: &Program, package: &str) -> Skeleton {
         notes: builder.notes,
         thrown,
         impl_generics: builder.impl_generics,
+        python,
     }
+}
+
+/// A Python method name in Rust: a dunder method is `py_` and its name
+/// (`__str__` is `py_str`), a leading `_` goes (`_helper` is `helper`),
+/// `process` is `process_`.
+fn python_method_name(name: &str) -> String {
+    match name.strip_prefix("__").and_then(|n| n.strip_suffix("__")) {
+        Some(inner) if !inner.is_empty() => {
+            names::escape(format!("py_{}", names::snake_plain(inner)))
+        }
+        _ => names::value(names::snake(name)),
+    }
+}
+
+/// A field default the rules can write for Python (`0`, `0.0`, `None`,
+/// `True`, `""`, `[]`, `{}`, `set()`, `Counter()` and
+/// `field(default_factory=list)` and the like), or `None`.
+fn rule_initializer_py(ty: &RTy, init: Option<&str>) -> Option<String> {
+    let init = init.map(str::trim);
+    let factory = init
+        .and_then(|i| i.strip_prefix("field(default_factory="))
+        .and_then(|r| r.strip_suffix(')'))
+        .map(|f| format!("{}()", f.trim()));
+    let init = factory.as_deref().or(init);
+    match (ty, init) {
+        (RTy::Option(..), None | Some("None")) => Some("None".into()),
+        (RTy::I64, Some(i)) => i
+            .replace('_', "")
+            .parse::<i64>()
+            .ok()
+            .map(|v| v.to_string()),
+        (RTy::F64, Some(i))
+            if i.chars()
+                .all(|c| c.is_ascii_digit() || "+-._eE".contains(c)) =>
+        {
+            i.replace('_', "")
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite())
+                .map(|v| format!("{v:?}"))
+        }
+        (RTy::Bool, Some("True")) => Some("true".into()),
+        (RTy::Bool, Some("False")) => Some("false".into()),
+        (RTy::Vec(_), Some("[]" | "list()")) => Some("Vec::new()".into()),
+        (RTy::Map(..), Some("{}" | "dict()")) => Some("IndexMap::new()".into()),
+        (RTy::Set(_), Some("set()")) => Some("IndexSet::new()".into()),
+        (RTy::Counter(..), Some("Counter()" | "collections.Counter()")) => {
+            Some("py::Counter::new()".into())
+        }
+        (RTy::Str, Some(_)) => rule_initializer(ty, init),
+        _ => None,
+    }
+}
+
+/// Files `entry` loads, directly or not, in the order Python runs their
+/// top-level code: a module's imports before it, each module once.
+fn load_order(program: &Program, entry: &str) -> Vec<String> {
+    fn visit(program: &Program, file: &str, done: &mut Vec<String>, seen: &mut BTreeSet<String>) {
+        if !seen.insert(file.to_string()) {
+            return;
+        }
+        if let Some(module) = program.module(file) {
+            for import in &module.imports {
+                if let Some(dep) = &import.file {
+                    visit(program, dep, done, seen);
+                }
+            }
+        }
+        done.push(file.to_string());
+    }
+    let mut done = Vec::new();
+    visit(program, entry, &mut done, &mut BTreeSet::new());
+    done
 }
 
 /// Files in an order where imported modules come first.
@@ -358,6 +470,7 @@ struct Gen<'p> {
     /// (file, TypeScript name) of constants kept in a thread-local, to
     /// the thread-local's name.
     shared: BTreeMap<(String, String), String>,
+    python: bool,
 }
 
 /// The thread-local that holds a module constant functions change:
@@ -424,8 +537,43 @@ const WRITE_CALLS: &[&str] = &[
     "mkdtempSync",
 ];
 
-fn writes_files(source: &str) -> bool {
-    WRITE_CALLS.iter().any(|call| source.contains(call))
+/// Python calls that write, move or remove files. `open(` counts only with
+/// a mode that writes (see [`writes_files`]).
+const WRITE_CALLS_PY: &[&str] = &[
+    ".write_text(",
+    ".write_bytes(",
+    ".mkdir(",
+    ".unlink(",
+    ".rmdir(",
+    ".rename(",
+    ".touch(",
+    "os.remove(",
+    "os.makedirs(",
+    "os.mkdir(",
+    "os.rename(",
+    "os.replace(",
+    "os.unlink(",
+    "shutil.",
+    "tempfile.",
+];
+
+fn writes_files(source: &str, python: bool) -> bool {
+    if !python {
+        return WRITE_CALLS.iter().any(|call| source.contains(call));
+    }
+    // `open(path, "w")`, `open(p, mode="a")`: any `w`, `a`, `x` or `+`
+    // mode literal after an `open(`. Generous on purpose: the flag only
+    // allows the Rust code to write.
+    let opens_for_writing = source.split("open(").skip(1).any(|rest| {
+        let call = rest.split(')').next().unwrap_or("");
+        call.split(['"', '\'']).skip(1).step_by(2).any(|lit| {
+            !lit.is_empty()
+                && lit.len() <= 3
+                && lit.chars().all(|c| "rwaxbt+".contains(c))
+                && lit.chars().any(|c| "wax+".contains(c))
+        })
+    });
+    opens_for_writing || WRITE_CALLS_PY.iter().any(|call| source.contains(call))
 }
 
 fn is_literal_const(c: &ir::Const) -> bool {
@@ -452,7 +600,10 @@ impl Gen<'_> {
                     Item::Const(c) => names::value(names::snake(&c.name)),
                     _ => continue,
                 };
-                let name = names::unique(name, |n| taken.contains(n) || n == "module_init");
+                let python = self.python;
+                let name = names::unique(name, |n| {
+                    taken.contains(n) || n == "module_init" || (python && n == "main_guard")
+                });
                 taken.insert(name.clone());
                 self.fn_names
                     .insert((module.file.clone(), item.name().to_string()), name);
@@ -476,8 +627,9 @@ impl Gen<'_> {
 
     fn module(&mut self, module: &ir::Module) -> RustModule {
         let rust_mod = self.modules_by_file[&module.file].clone();
+        let runtime = if self.python { "py" } else { "js" };
         let mut header = format!(
-            "//! Converted from `{}` by rustport.\n\nuse std::rc::Rc;\n\nuse indexmap::{{IndexMap, IndexSet}};\n\nuse crate::js;\nuse crate::thrown::Exception;\n",
+            "//! Converted from `{}` by rustport.\n\nuse std::rc::Rc;\n\nuse indexmap::{{IndexMap, IndexSet}};\n\nuse crate::{runtime};\nuse crate::thrown::Exception;\n",
             module.file
         );
         for import in &module.imports {
@@ -578,8 +730,26 @@ impl Gen<'_> {
                 kind: SlotKind::ModuleInit,
                 signature: Some("pub fn module_init()".into()),
                 unmapped: None,
-                writes_files: writes_files(&source),
+                writes_files: writes_files(&source, self.python),
                 ts_source: source,
+                rule_body: None,
+            });
+        }
+        if let Some(guard) = &module.main_guard
+            && self.entry_file().as_deref() == Some(module.file.as_str())
+        {
+            self.slots.push(Slot {
+                id: format!("{rust_mod}::main_guard"),
+                module: rust_mod.clone(),
+                ts_file: module.file.clone(),
+                owner: None,
+                name: "main_guard".into(),
+                ts_name: "if __name__ == \"__main__\":".into(),
+                kind: SlotKind::EntryPoint,
+                signature: Some("pub fn main_guard()".into()),
+                unmapped: None,
+                writes_files: writes_files(&guard.source, true),
+                ts_source: guard.source.clone(),
                 rule_body: None,
             });
         }
@@ -616,6 +786,14 @@ impl Gen<'_> {
         match &c.literal {
             Some(serde_json::Value::String(s)) => {
                 let _ = writeln!(header, "pub const {name}: &str = {s:?};");
+                return;
+            }
+            // Python keeps `int` and `float` apart (`5` and `5.0`).
+            Some(serde_json::Value::Number(n))
+                if self.python && !n.is_f64() && n.as_i64().is_some() =>
+            {
+                let value = n.as_i64().unwrap_or_default();
+                let _ = writeln!(header, "pub const {name}: i64 = {value};");
                 return;
             }
             Some(serde_json::Value::Number(n)) => {
@@ -728,7 +906,11 @@ impl Gen<'_> {
             hashable: false,
             class: true,
         };
+        let dataclass = self.python && class.decorators.iter().any(|d| d == "dataclass");
         match &class.constructor {
+            Some(ctor)
+                if dataclass
+                    && self.dataclass_constructor(module, rust_mod, &owner, class, ctor) => {}
             Some(ctor) => {
                 let slot = self.function_slot(
                     module,
@@ -743,12 +925,90 @@ impl Gen<'_> {
             }
             None => self.default_constructor(module, rust_mod, &owner, class),
         }
+        let mut taken: BTreeSet<String> = BTreeSet::from(["new".to_string()]);
         for method in &class.methods {
-            let name = names::snake(&method.function.name);
+            let name = if self.python {
+                python_method_name(&method.function.name)
+            } else {
+                names::snake(&method.function.name)
+            };
+            let name = names::unique(name, |n| taken.contains(n));
+            taken.insert(name.clone());
             let mut slot = self.method_slot(module, rust_mod, &owner, &name, method);
             slot.ts_name = format!("{}.{}", class.name, method.function.name);
             self.slots.push(slot);
         }
+    }
+
+    /// A dataclass's `__init__`, written by the rules: one owned parameter
+    /// per field (`Option<_>` for a field with a default), stored as is or
+    /// replaced by the default. Returns false, leaving the constructor to
+    /// the model, when the parameters do not line up with the fields or a
+    /// default is not a literal the rules can write.
+    fn dataclass_constructor(
+        &mut self,
+        module: &ir::Module,
+        rust_mod: &str,
+        owner: &str,
+        class: &ir::Class,
+        ctor: &ir::Function,
+    ) -> bool {
+        let fields = self
+            .types
+            .class_fields
+            .get(&(rust_mod.to_string(), owner.to_string()))
+            .cloned()
+            .unwrap_or_default();
+        if fields.len() != ctor.params.len() {
+            return false;
+        }
+        let mut params = Vec::new();
+        let mut inits = Vec::new();
+        for (p, (rust_name, ty, _, _)) in ctor.params.iter().zip(&fields) {
+            match p.default.as_deref().map(str::trim) {
+                None => {
+                    params.push(format!("{rust_name}: {}", ty.owned()));
+                    inits.push(rust_name.clone());
+                }
+                // `x: T | None = None`: the caller's `None` is the default.
+                Some("None") if matches!(ty, RTy::Option(..)) => {
+                    params.push(format!("{rust_name}: {}", ty.owned()));
+                    inits.push(rust_name.clone());
+                }
+                Some(default) => {
+                    let Some(value) = rule_initializer_py(ty, Some(default)) else {
+                        return false;
+                    };
+                    params.push(format!("{rust_name}: Option<{}>", ty.owned()));
+                    inits.push(format!(
+                        "{rust_name}: {rust_name}.unwrap_or_else(|| {value})"
+                    ));
+                }
+            }
+        }
+        let body = if inits.is_empty() {
+            format!("{{\n    {owner} {{}}\n}}")
+        } else {
+            format!(
+                "{{\n    {owner} {{\n        {},\n    }}\n}}",
+                inits.join(",\n        ")
+            )
+        };
+        self.slots.push(Slot {
+            id: format!("{rust_mod}::{owner}::new"),
+            module: rust_mod.to_string(),
+            ts_file: module.file.clone(),
+            owner: Some(owner.to_string()),
+            name: "new".into(),
+            ts_name: format!("{} (dataclass __init__)", class.name),
+            kind: SlotKind::Constructor,
+            signature: Some(format!("pub fn new({}) -> Self", params.join(", "))),
+            unmapped: None,
+            ts_source: class.snippet.source.clone(),
+            writes_files: false,
+            rule_body: Some(body),
+        });
+        true
     }
 
     /// `new()` for a class without a constructor: the field initializers,
@@ -767,27 +1027,40 @@ impl Gen<'_> {
             .cloned()
             .unwrap_or_default();
         let error = !class.error_chain.is_empty();
+        let base = self
+            .types
+            .runtime_bases
+            .get(&(rust_mod.to_string(), owner.to_string()))
+            .cloned();
         let mut inits = Vec::new();
         let mut all_rules = true;
-        for (rust_name, ty, init, builtin) in &fields {
-            let value = if error && *builtin {
+        for (i, (rust_name, ty, init, builtin)) in fields.iter().enumerate() {
+            let value = if base.is_some() && i == 0 {
+                // The runtime object it extends, made by the caller.
+                Some(rust_name.clone())
+            } else if error && *builtin {
                 if rust_name == "name" {
                     Some("\"Error\".to_string()".to_string())
                 } else {
                     Some("message.to_string()".to_string())
                 }
+            } else if self.python {
+                rule_initializer_py(ty, init.as_deref())
             } else {
                 rule_initializer(ty, init.as_deref())
             };
             match value {
+                Some(v) if v == *rust_name => inits.push(v),
                 Some(v) => inits.push(format!("{rust_name}: {v}")),
                 None => all_rules = false,
             }
         }
-        let signature = if error {
-            "pub fn new(message: &str) -> Self".to_string()
-        } else {
-            "pub fn new() -> Self".to_string()
+        let signature = match (&base, fields.first()) {
+            (Some(base), Some((field, ..))) => {
+                format!("pub fn new({field}: {}) -> Self", base.owned())
+            }
+            _ if error => "pub fn new(message: &str) -> Self".to_string(),
+            _ => "pub fn new() -> Self".to_string(),
         };
         let rule_body = all_rules.then(|| {
             if inits.is_empty() {
@@ -894,7 +1167,7 @@ impl Gen<'_> {
             kind,
             signature,
             unmapped,
-            writes_files: writes_files(&f.snippet.source),
+            writes_files: writes_files(&f.snippet.source, self.python),
             ts_source: f.snippet.source.clone(),
             rule_body: None,
         }
@@ -1030,6 +1303,135 @@ impl Gen<'_> {
         code.push_str("impl From<crate::js::JsError> for Exception {\n    fn from(e: crate::js::JsError) -> Exception {\n        Exception::Error(e)\n    }\n}\n\n");
         code.push_str("impl From<std::io::Error> for Exception {\n    fn from(e: std::io::Error) -> Exception {\n        Exception::Error(crate::js::JsError::new(\"Error\", &e.to_string()))\n    }\n}\n\n");
         code.push_str("impl std::fmt::Display for Exception {\n    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {\n        write!(f, \"{}: {}\", self.name(), self.message())\n    }\n}\n");
+        code
+    }
+
+    /// Python: the file the program starts from: the sample's entry, else
+    /// the only module with `if __name__ == "__main__":`.
+    fn entry_file(&self) -> Option<String> {
+        if let Some(entry) = &self.program.entry {
+            return Some(entry.clone());
+        }
+        let guarded: Vec<&str> = self
+            .program
+            .modules
+            .iter()
+            .filter(|m| m.main_guard.is_some())
+            .map(|m| m.file.as_str())
+            .collect();
+        match guarded.as_slice() {
+            [one] => Some(one.to_string()),
+            _ => None,
+        }
+    }
+
+    /// Python: what `main` runs: the top-level statements of the modules
+    /// the entry file loads, in load order, then its `main_guard`.
+    fn python_entry(&self, order: &[String]) -> PythonEntry {
+        let entry = self.entry_file();
+        let files = match &entry {
+            Some(file) => load_order(self.program, file),
+            None => order.to_vec(),
+        };
+        let inits = files
+            .iter()
+            .filter(|f| {
+                self.program
+                    .module(f)
+                    .is_some_and(|m| !m.statements.is_empty())
+            })
+            .filter_map(|f| self.modules_by_file.get(f).cloned())
+            .collect();
+        let script = entry
+            .as_deref()
+            .map(|e| e.rsplit('/').next().unwrap_or(e).to_string())
+            .unwrap_or_default();
+        let module = entry
+            .filter(|e| {
+                self.program
+                    .module(e)
+                    .is_some_and(|m| m.main_guard.is_some())
+            })
+            .and_then(|e| self.modules_by_file.get(&e).cloned());
+        PythonEntry {
+            module,
+            script,
+            inits,
+        }
+    }
+
+    /// Python's `src/thrown.rs`: one variant per exception class of the
+    /// program and `Error` for the standard library's exceptions;
+    /// `is_instance` follows the class chains, so `except` catches what
+    /// Python's would.
+    fn thrown_py(&self) -> String {
+        let mut variants: Vec<(String, String, String, Vec<String>)> = Vec::new();
+        for module in &self.program.modules {
+            for item in &module.items {
+                let Item::Class(c) = item else { continue };
+                if c.error_chain.is_empty() {
+                    continue;
+                }
+                let Some(d) = self
+                    .types
+                    .declared
+                    .get(&(module.file.clone(), c.name.clone()))
+                else {
+                    continue;
+                };
+                if !matches!(d.result, Some(Ok(_))) {
+                    continue;
+                }
+                let variant = names::unique(d.name.clone(), |n| {
+                    n == "Error" || variants.iter().any(|(v, ..)| v == n)
+                });
+                variants.push((
+                    variant,
+                    format!("crate::{}::{}", d.module, d.name),
+                    c.name.clone(),
+                    c.error_chain.clone(),
+                ));
+            }
+        }
+        let mut code = String::from(
+            "//! Everything a converted function can raise: one variant per exception\n//! class of the program, and `Error` for the standard library's.\n\n#[derive(Debug, Clone)]\npub enum Exception {\n",
+        );
+        for (variant, path, _, _) in &variants {
+            let _ = writeln!(code, "    {variant}({path}),");
+        }
+        code.push_str("    /// An exception of the standard library (`ValueError`, `OSError` ...).\n    Error(crate::py::PyErr),\n}\n\nimpl Exception {\n    /// `str(exc)`.\n    pub fn message(&self) -> String {\n        match self {\n");
+        for (variant, ..) in &variants {
+            let _ = writeln!(
+                code,
+                "            Exception::{variant}(e) => e.message.clone(),"
+            );
+        }
+        code.push_str("            Exception::Error(e) => e.message.clone(),\n        }\n    }\n\n    /// `type(exc).__name__`.\n    pub fn class_name(&self) -> String {\n        match self {\n");
+        for (variant, _, py_name, _) in &variants {
+            let _ = writeln!(
+                code,
+                "            Exception::{variant}(_) => {py_name:?}.to_string(),"
+            );
+        }
+        code.push_str("            Exception::Error(e) => e.class.clone(),\n        }\n    }\n\n    /// `isinstance(exc, cls)` by class name: `except OSError` catches a\n    /// `FileNotFoundError`, `except AppError` its subclasses.\n    pub fn is_instance(&self, class: &str) -> bool {\n        match self {\n");
+        for (variant, _, _, chain) in &variants {
+            let names: Vec<String> = chain.iter().map(|c| format!("{c:?}")).collect();
+            let base = chain.last().cloned().unwrap_or_else(|| "Exception".into());
+            let _ = writeln!(
+                code,
+                "            Exception::{variant}(_) => [{}].contains(&class) || crate::py::is_subclass({base:?}, class),",
+                names.join(", ")
+            );
+        }
+        code.push_str("            Exception::Error(e) => e.is(class),\n        }\n    }\n}\n\n");
+        for (variant, path, _, _) in &variants {
+            let _ = writeln!(
+                code,
+                "impl From<{path}> for Exception {{\n    fn from(e: {path}) -> Exception {{\n        Exception::{variant}(e)\n    }}\n}}\n"
+            );
+        }
+        code.push_str("impl From<crate::py::PyErr> for Exception {\n    fn from(e: crate::py::PyErr) -> Exception {\n        Exception::Error(e)\n    }\n}\n\n");
+        code.push_str("/// `str(exc)`.\nimpl std::fmt::Display for Exception {\n    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {\n        f.write_str(&self.message())\n    }\n}\n");
         code
     }
 }
@@ -1174,13 +1576,32 @@ impl Skeleton {
     /// top-level statements in import order and exits with
     /// `process.exitCode`.
     pub fn main_rs(&self) -> String {
-        let mut code = String::from(
-            "//! Converted from TypeScript by rustport.\n\n#![forbid(unsafe_code)]\n#![allow(\n    dead_code,\n    unused_imports,\n    unused_variables,\n    unused_mut,\n    unreachable_code,\n    non_snake_case,\n    clippy::all\n)]\n\nmod js;\nmod thrown;\n",
+        let (language, runtime) = match &self.python {
+            Some(_) => ("Python", "py"),
+            None => ("TypeScript", "js"),
+        };
+        let mut code = format!(
+            "//! Converted from {language} by rustport.\n\n#![forbid(unsafe_code)]\n#![allow(\n    dead_code,\n    unused_imports,\n    unused_variables,\n    unused_mut,\n    unreachable_code,\n    non_snake_case,\n    clippy::all\n)]\n\nmod {runtime};\nmod thrown;\n",
         );
         let mut names: Vec<&str> = self.modules.iter().map(|m| m.name.as_str()).collect();
         names.sort();
         for name in names {
             let _ = writeln!(code, "mod {name};");
+        }
+        // Python: `sys.argv[0]` is the entry file; only the modules it
+        // loads run their top-level code, then `if __name__ == "__main__":`;
+        // the end of the program exits 0 (stdout flushed).
+        if let Some(entry) = &self.python {
+            code.push_str("\nfn main() {\n");
+            let _ = writeln!(code, "    py::sys::set_script({:?});", entry.script);
+            for module in &entry.inits {
+                let _ = writeln!(code, "    {module}::module_init();");
+            }
+            if let Some(module) = &entry.module {
+                let _ = writeln!(code, "    {module}::main_guard();");
+            }
+            code.push_str("    py::sys::exit(0);\n}\n");
+            return code;
         }
         code.push_str("\nfn main() {\n");
         for module in self.modules.iter().filter(|m| m.has_init) {
@@ -1220,7 +1641,13 @@ impl Skeleton {
         let mut placed = Vec::new();
         files.insert("Cargo.toml".to_string(), self.cargo_toml());
         files.insert("src/main.rs".to_string(), self.main_rs());
-        files.insert("src/js.rs".to_string(), RUNTIME_JS.to_string());
+        if self.python.is_some() {
+            for (path, text) in RUNTIME_PY {
+                files.insert(path.to_string(), text.to_string());
+            }
+        } else {
+            files.insert("src/js.rs".to_string(), RUNTIME_JS.to_string());
+        }
         files.insert("src/thrown.rs".to_string(), self.thrown.clone());
         for module in &self.modules {
             let file = format!("src/{}.rs", module.name);

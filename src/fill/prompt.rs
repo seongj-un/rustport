@@ -155,6 +155,9 @@ pub fn describe_slot(slot: &Slot) -> String {
         SlotKind::ModuleInit => {
             " It runs the module's top-level statements, in order; main() calls it once at start."
         }
+        SlotKind::EntryPoint => {
+            " It runs the body of the entry file's `if __name__ == \"__main__\":`; main() calls it once, after the modules are loaded."
+        }
         SlotKind::Constructor => " It is the TypeScript constructor and returns the new value.",
         SlotKind::Function | SlotKind::Method => "",
     };

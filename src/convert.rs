@@ -95,6 +95,14 @@ pub fn read_input(project: &Path, lang: Option<Lang>) -> Result<Input, Error> {
             show_path(&src)
         )));
     }
+    /// The entry file of `[original] run` (`python3 -B {src}/main.py` gives
+    /// `main.py`): the first argument under `{src}/` ending in `.py`.
+    fn python_entry(run: &[String]) -> Option<String> {
+        run.iter()
+            .find_map(|a| a.strip_prefix("{src}/"))
+            .filter(|f| f.ends_with(".py"))
+            .map(str::to_string)
+    }
     let mut observed = None;
     let program = match lang {
         Lang::Python => {
@@ -111,7 +119,9 @@ pub fn read_input(project: &Path, lang: Option<Lang>) -> Result<Input, Error> {
                 }
                 observed = Some(found);
             }
-            frontend::extract_py(&src, observed.as_ref())?
+            let mut program = frontend::extract_py(&src, observed.as_ref())?;
+            program.entry = sample.as_ref().and_then(|s| python_entry(&s.run));
+            program
         }
         _ => frontend::extract_ts(&src)?,
     };

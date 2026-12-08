@@ -41,12 +41,38 @@ pub enum RTy {
     Json,
     Exception,
     Param(String),
+    /// Python `int`.
+    I64,
+    /// A Python number that is sometimes an `int`, sometimes a `float`:
+    /// `py::Num`.
+    Num,
+    /// A Python value of mixed JSON-like kinds: `py::Value`.
+    PyValue,
+    /// `collections.Counter`: `py::Counter<K, V>`.
+    Counter(Box<RTy>, Box<RTy>),
+    /// `collections.defaultdict`: `py::DefaultDict<K, V>`.
+    DefaultDict(Box<RTy>, Box<RTy>),
+    /// A type of the Python runtime (`py::Path`, `py::csv::DictReader`).
+    Runtime {
+        path: String,
+        copy: bool,
+        plain: bool,
+        hashable: bool,
+        /// Reading it changes it (a reader): a parameter is `&mut`.
+        stateful: bool,
+    },
 }
 
 impl RTy {
     /// The owned form: struct fields, return values, collection elements.
     pub fn owned(&self) -> String {
         match self {
+            RTy::I64 => "i64".into(),
+            RTy::Num => "py::Num".into(),
+            RTy::PyValue => "py::Value".into(),
+            RTy::Counter(k, v) => format!("py::Counter<{}, {}>", k.owned(), v.owned()),
+            RTy::DefaultDict(k, v) => format!("py::DefaultDict<{}, {}>", k.owned(), v.owned()),
+            RTy::Runtime { path, .. } => path.clone(),
             RTy::F64 => "f64".into(),
             RTy::Bool => "bool".into(),
             RTy::Str => "String".into(),
@@ -72,6 +98,7 @@ impl RTy {
             return self.owned();
         }
         match self {
+            RTy::Runtime { path, stateful, .. } if *stateful => format!("&mut {path}"),
             RTy::Str if !mutated => "&str".into(),
             RTy::Vec(t) if !mutated => format!("&[{}]", t.owned()),
             RTy::Option(t, _) => format!("Option<{}>", t.param(mutated)),
@@ -91,8 +118,8 @@ impl RTy {
 
     pub fn is_copy(&self) -> bool {
         match self {
-            RTy::F64 | RTy::Bool | RTy::Unit => true,
-            RTy::Named { copy, .. } => *copy,
+            RTy::F64 | RTy::Bool | RTy::Unit | RTy::I64 | RTy::Num => true,
+            RTy::Named { copy, .. } | RTy::Runtime { copy, .. } => *copy,
             RTy::Option(t, _) => t.is_copy(),
             _ => false,
         }
@@ -101,10 +128,10 @@ impl RTy {
     /// Debug, PartialEq and Serialize can be derived for it.
     pub fn is_plain(&self) -> bool {
         match self {
-            RTy::Fn(..) | RTy::Regex | RTy::Exception => false,
-            RTy::Named { plain, .. } => *plain,
+            RTy::Fn(..) | RTy::Regex | RTy::Exception | RTy::DefaultDict(..) => false,
+            RTy::Named { plain, .. } | RTy::Runtime { plain, .. } => *plain,
             RTy::Vec(t) | RTy::Set(t) | RTy::Option(t, _) => t.is_plain(),
-            RTy::Map(k, v) => k.is_plain() && v.is_plain(),
+            RTy::Map(k, v) | RTy::Counter(k, v) => k.is_plain() && v.is_plain(),
             RTy::Tuple(ts) => ts.iter().all(RTy::is_plain),
             _ => true,
         }
@@ -113,8 +140,8 @@ impl RTy {
     /// Usable as a map key or set element (Hash + Eq).
     pub fn is_hashable(&self) -> bool {
         match self {
-            RTy::Str | RTy::Bool => true,
-            RTy::Named { hashable, .. } => *hashable,
+            RTy::Str | RTy::Bool | RTy::I64 => true,
+            RTy::Named { hashable, .. } | RTy::Runtime { hashable, .. } => *hashable,
             RTy::Tuple(ts) => ts.iter().all(RTy::is_hashable),
             _ => false,
         }
@@ -149,6 +176,9 @@ pub enum DeclKind {
     Alias,
     Class,
     ErrorClass,
+    /// A Python `Enum`: a `Copy` enum with `name()` and, when every value
+    /// is known, `value()`.
+    Enum,
 }
 
 #[derive(Debug, Clone)]
@@ -181,6 +211,8 @@ pub struct FieldCode {
 
 pub struct Types<'p> {
     program: &'p Program,
+    /// The program is Python (`py::` runtime types, `int` as `i64`).
+    pub python: bool,
     /// TypeScript file to Rust module.
     pub modules: BTreeMap<String, String>,
     /// (file, TypeScript name) of every interface, class and type alias.
@@ -195,6 +227,9 @@ pub struct Types<'p> {
     pub error_classes: Vec<(String, String)>,
     /// Fields of every class struct, for constructors written by rules.
     pub class_fields: BTreeMap<(String, String), Vec<ClassField>>,
+    /// Python classes that extend a runtime class: (module, Rust name) to
+    /// the runtime type in their `base` field.
+    pub runtime_bases: BTreeMap<(String, String), RTy>,
 }
 
 /// A class field for constructors the rules write: the Rust name, the
@@ -260,6 +295,7 @@ impl<'p> Types<'p> {
     pub fn new(program: &'p Program, modules: BTreeMap<String, String>) -> Types<'p> {
         let mut types = Types {
             program,
+            python: program.lang == "python",
             modules,
             declared: BTreeMap::new(),
             decls: BTreeMap::new(),
@@ -267,6 +303,7 @@ impl<'p> Types<'p> {
             anon: BTreeMap::new(),
             error_classes: Vec::new(),
             class_fields: BTreeMap::new(),
+            runtime_bases: BTreeMap::new(),
         };
         for module in &program.modules {
             let rust_mod = types.modules[&module.file].clone();
@@ -368,7 +405,11 @@ impl<'p> Types<'p> {
                 };
                 (kind, self.declare_class(&module, &rust_name, c, file))
             }
-            Item::Function(_) | Item::Const(_) | Item::Enum(_) => {
+            Item::Enum(e) => (
+                DeclKind::Enum,
+                Ok(self.declare_enum(&module, &rust_name, e)),
+            ),
+            Item::Function(_) | Item::Const(_) => {
                 unreachable!("not declared as types")
             }
         };
@@ -401,7 +442,7 @@ impl<'p> Types<'p> {
         let path = format!("{rust_name}{generics}");
         // A union of string literals is an enum.
         if let Some(values) = string_literals(&alias.ty) {
-            let code = literal_enum_code(rust_name, &values);
+            let code = literal_enum_code(rust_name, &values, self.python);
             self.push_decl(module, code);
             return (
                 DeclKind::LiteralEnum(values),
@@ -672,25 +713,54 @@ impl<'p> Types<'p> {
         class: &ir::Class,
         file: &str,
     ) -> Result<RTy, String> {
+        // A Python class that extends a runtime class (`class
+        // CliParser(argparse.ArgumentParser)`) wraps it: a `base` field the
+        // struct derefs to.
+        let mut runtime_base = None;
         if let Some(base) = &class.extends
             && class.error_chain.is_empty()
         {
-            let _ = base;
-            return Err(format!(
-                "클래스 {}: 오류 클래스가 아닌 클래스의 상속은 지원하지 않습니다",
-                class.name
-            ));
+            match base {
+                Type::Runtime { .. } if self.python => {
+                    let mapped = self
+                        .value(base, file, module, rust_name)
+                        .map_err(|e| format!("클래스 {}: 상위 클래스: {e}", class.name))?;
+                    runtime_base = Some(mapped);
+                }
+                _ => {
+                    return Err(format!(
+                        "클래스 {}: 오류 클래스가 아닌 클래스의 상속은 지원하지 않습니다",
+                        class.name
+                    ));
+                }
+            }
         }
-        if let Some(field) = class.fields.iter().find(|f| f.is_static) {
-            return Err(format!(
-                "클래스 {}: 정적 필드 {}는 지원하지 않습니다",
-                class.name, field.name
-            ));
+        // Python class attributes with a literal value become associated
+        // constants (`Shop.currency` is `Shop::CURRENCY`); TypeScript
+        // static fields, and other class attributes, are refused.
+        let mut consts = Vec::new();
+        for field in class.fields.iter().filter(|f| f.is_static) {
+            match python_class_const(field).filter(|_| self.python) {
+                Some(line) => consts.push(line),
+                None => {
+                    return Err(format!(
+                        "클래스 {}: 정적 필드 {}는 지원하지 않습니다",
+                        class.name, field.name
+                    ));
+                }
+            }
         }
         let generics = Self::generics(&class.type_params);
         let mut flat = Vec::new();
+        // Python's `str(exc)` is the message; JavaScript errors also have
+        // `name`.
+        let inherited: &[&str] = if self.python {
+            &["message"]
+        } else {
+            &["name", "message"]
+        };
         if !class.error_chain.is_empty() {
-            for name in ["name", "message"] {
+            for &name in inherited {
                 if !class.fields.iter().any(|f| f.name == name) {
                     flat.push(FlatField {
                         name: name.into(),
@@ -700,11 +770,17 @@ impl<'p> Types<'p> {
                 }
             }
         }
-        flat.extend(class.fields.iter().map(|f| FlatField {
-            name: f.name.clone(),
-            ty: f.ty.clone(),
-            optional: f.optional,
-        }));
+        flat.extend(
+            class
+                .fields
+                .iter()
+                .filter(|f| !f.is_static)
+                .map(|f| FlatField {
+                    name: f.name.clone(),
+                    ty: f.ty.clone(),
+                    optional: f.optional,
+                }),
+        );
         let mut fields = self.fields_code(&flat, file, module, rust_name)?;
         // Only `#name` fields are private at run time; TypeScript's
         // `private` keyword is erased, and JSON.stringify prints those.
@@ -715,6 +791,21 @@ impl<'p> Types<'p> {
                     && f.private
                     && class.snippet.source.contains(&format!("#{}", f.name))
             });
+        }
+        if let Some(base) = &runtime_base {
+            let rust_name = names::unique("base".to_string(), |n| {
+                fields.iter().any(|f| f.rust_name == n)
+            });
+            fields.insert(
+                0,
+                FieldCode {
+                    ts_name: "(base class)".into(),
+                    rust_name,
+                    ty: base.clone(),
+                    skip_none: false,
+                    skip: true,
+                },
+            );
         }
         let plain = fields.iter().all(|f| f.ty.is_plain());
         self.class_fields.insert(
@@ -731,12 +822,30 @@ impl<'p> Types<'p> {
                         f.rust_name.clone(),
                         f.ty.clone(),
                         init,
-                        f.ts_name == "name" || f.ts_name == "message",
+                        inherited.contains(&f.ts_name.as_str()),
                     )
                 })
                 .collect(),
         );
         self.push_decl(module, struct_code(rust_name, &generics, &fields, plain));
+        if !consts.is_empty() {
+            self.push_decl(
+                module,
+                format!(
+                    "/// Class attributes of `{}`.\nimpl{generics} {rust_name}{generics} {{\n{}\n}}\n",
+                    class.name,
+                    consts.join("\n")
+                ),
+            );
+        }
+        if let (Some(base), Some(field)) = (&runtime_base, fields.first()) {
+            self.runtime_bases
+                .insert((module.to_string(), rust_name.to_string()), base.clone());
+            self.push_decl(
+                module,
+                deref_code(rust_name, &field.rust_name, &base.owned()),
+            );
+        }
         if !class.error_chain.is_empty() {
             self.error_classes
                 .push((module.to_string(), rust_name.to_string()));
@@ -747,6 +856,81 @@ impl<'p> Types<'p> {
             plain,
             hashable: false,
             class: true,
+        })
+    }
+
+    /// A Python `Enum` as a `Copy` enum (`Color.RED` is `Color::Red`).
+    fn declare_enum(&mut self, module: &str, rust_name: &str, e: &ir::EnumDecl) -> RTy {
+        let mut variants: Vec<String> = Vec::new();
+        for m in &e.members {
+            let variant =
+                names::unique(names::pascal(&m.name), |n| variants.iter().any(|v| v == n));
+            variants.push(variant);
+        }
+        self.push_decl(module, enum_code(rust_name, e, &variants));
+        RTy::Named {
+            path: rust_name.to_string(),
+            copy: true,
+            plain: enum_serializes(e),
+            hashable: true,
+            class: false,
+        }
+    }
+
+    /// The Python runtime type for a runtime type name of the IR.
+    fn runtime_type(name: &str) -> Result<RTy, String> {
+        let (path, copy, plain, hashable, stateful) = match name {
+            "typing.TextIO" => ("py::TextIO", false, false, false, false),
+            "csv.DictReader" => ("py::csv::DictReader", false, false, false, true),
+            "csv.DictWriter" => ("py::csv::DictWriter", false, false, false, true),
+            "csv.reader" => ("py::csv::Reader", false, false, false, true),
+            "csv.writer" => ("py::csv::Writer", false, false, false, true),
+            "argparse.Namespace" => ("py::argparse::Namespace", false, false, false, false),
+            "argparse.ArgumentParser" => {
+                ("py::argparse::ArgumentParser", false, false, false, false)
+            }
+            "pathlib.Path" => ("py::Path", false, false, true, false),
+            "range" => ("py::Range", true, false, false, false),
+            other => return Err(format!("런타임에 없는 Python 타입 {other}")),
+        };
+        Ok(RTy::Runtime {
+            path: path.to_string(),
+            copy,
+            plain,
+            hashable,
+            stateful,
+        })
+    }
+
+    /// The Python-only kinds of [`Type`].
+    fn python_value(
+        &mut self,
+        ty: &Type,
+        file: &str,
+        module: &str,
+        hint: &str,
+    ) -> Result<RTy, String> {
+        Ok(match ty {
+            Type::Int => RTy::I64,
+            Type::Float => RTy::F64,
+            Type::Num => RTy::Num,
+            Type::Counter { key, value } | Type::DefaultDict { key, value } => {
+                let k = self.value(key, file, module, &format!("{hint}Key"))?;
+                if !k.is_hashable() {
+                    return Err(format!("키가 {}인 {}", k.owned(), describe(ty)));
+                }
+                let v = self.value(value, file, module, &format!("{hint}Value"))?;
+                if matches!(ty, Type::Counter { .. }) {
+                    if !matches!(v, RTy::I64 | RTy::F64 | RTy::Num) {
+                        return Err(format!("값이 {}인 Counter", v.owned()));
+                    }
+                    RTy::Counter(Box::new(k), Box::new(v))
+                } else {
+                    RTy::DefaultDict(Box::new(k), Box::new(v))
+                }
+            }
+            Type::Runtime { name, .. } => Self::runtime_type(name)?,
+            other => return Err(format!("Python 타입이 아닌 {}", describe(other))),
         })
     }
 
@@ -775,7 +959,21 @@ impl<'p> Types<'p> {
             Type::Void | Type::Never => RTy::Unit,
             Type::Undefined | Type::Null => return Err("null/undefined만인 타입".into()),
             Type::Bigint => return Err("bigint".into()),
+            // Python: neither a hint nor a type seen while running the
+            // cases; the model decides (`docs/convert-python.md`).
+            Type::Unknown | Type::Any if self.python => {
+                return Err("타입 힌트도 실행 중 관찰한 타입도 없음".into());
+            }
             Type::Unknown | Type::Any => RTy::Json,
+            Type::Literal {
+                value: serde_json::Value::Number(n),
+            } if self.python => {
+                if n.is_f64() {
+                    RTy::F64
+                } else {
+                    RTy::I64
+                }
+            }
             Type::Literal { value } => match value {
                 serde_json::Value::String(_) => RTy::Str,
                 serde_json::Value::Number(_) => RTy::F64,
@@ -876,9 +1074,7 @@ impl<'p> Types<'p> {
             | Type::Num
             | Type::Counter { .. }
             | Type::DefaultDict { .. }
-            | Type::Runtime { .. } => {
-                return Err(format!("Python 타입 {}", describe(ty)));
-            }
+            | Type::Runtime { .. } => self.python_value(ty, file, module, hint)?,
         })
     }
 
@@ -898,6 +1094,18 @@ impl<'p> Types<'p> {
             .filter(|t| !matches!(t, Type::Null | Type::Undefined | Type::Void))
             .cloned()
             .collect();
+        // Python: `py::Value` holds `None` itself (`{"top": None}`).
+        if self.python && rest.len() > 1 && has_null && types.iter().all(json_like) {
+            let number = rest.iter().all(|t| {
+                matches!(
+                    t,
+                    Type::Int | Type::Float | Type::Num | Type::Literal { .. }
+                )
+            });
+            if !number {
+                return Ok(RTy::PyValue);
+            }
+        }
         let inner = match rest.as_slice() {
             [] => return Err("null/undefined만인 타입".into()),
             [one] => self.value(one, file, module, hint)?,
@@ -918,6 +1126,22 @@ impl<'p> Types<'p> {
         hint: &str,
     ) -> Result<RTy, String> {
         let literal = |t: &Type, f: fn(&serde_json::Value) -> bool| matches!(t, Type::Literal { value } if f(value));
+        if self.python {
+            // `int | float` prints `3` or `3.0`: the runtime's number.
+            let number = |t: &Type| {
+                matches!(t, Type::Int | Type::Float | Type::Num) || literal(t, |v| v.is_number())
+            };
+            if types.iter().all(number) {
+                let all_int = types
+                    .iter()
+                    .all(|t| matches!(t, Type::Int) || literal(t, |v| v.is_i64() || v.is_u64()));
+                return Ok(if all_int { RTy::I64 } else { RTy::Num });
+            }
+            // Mixed JSON-like values (`{"count": 3, "top": "x"}`).
+            if types.iter().all(json_like) {
+                return Ok(RTy::PyValue);
+            }
+        }
         if types.iter().all(|t| literal(t, |v| v.is_string())) {
             let values: Vec<String> = types
                 .iter()
@@ -987,6 +1211,60 @@ impl<'p> Types<'p> {
     }
 }
 
+/// A Python class attribute with a literal value as an associated
+/// constant line (`currency = "EUR"` gives `pub const CURRENCY: &'static
+/// str = "EUR";`); `None` for any other value.
+fn python_class_const(field: &ir::ClassField) -> Option<String> {
+    let init = field.initializer.as_deref()?.trim();
+    let name = names::screaming(&field.name);
+    let numeric = init
+        .chars()
+        .all(|c| c.is_ascii_digit() || "+-._eE".contains(c));
+    let quoted = ['"', '\''].iter().find_map(|q| {
+        init.strip_prefix(*q)
+            .and_then(|s| s.strip_suffix(*q))
+            .filter(|s| !s.contains(*q) && !s.contains('\\'))
+    });
+    let (ty, value) = if let Some(s) = quoted {
+        ("&'static str", rust_string(s))
+    } else if init == "True" || init == "False" {
+        ("bool", (init == "True").to_string())
+    } else if numeric
+        && !matches!(field.ty, Type::Float)
+        && init.replace('_', "").parse::<i64>().is_ok()
+    {
+        ("i64", init.replace('_', ""))
+    } else if numeric {
+        let x = init
+            .replace('_', "")
+            .parse::<f64>()
+            .ok()
+            .filter(|x| x.is_finite())?;
+        ("f64", format!("{x:?}"))
+    } else {
+        return None;
+    };
+    Some(format!("    pub const {name}: {ty} = {value};"))
+}
+
+/// A Python type whose values `py::Value` holds: numbers, strings, `bool`,
+/// `None`, and lists and string-keyed dicts of them.
+fn json_like(ty: &Type) -> bool {
+    match ty {
+        Type::Int
+        | Type::Float
+        | Type::Num
+        | Type::String
+        | Type::Boolean
+        | Type::Null
+        | Type::Literal { .. } => true,
+        Type::Array { element } => json_like(element),
+        Type::Map { key, value } => matches!(**key, Type::String) && json_like(value),
+        Type::Union { types } => types.iter().all(json_like),
+        _ => false,
+    }
+}
+
 /// The values of a string literal type or a union of them.
 pub fn string_literals(ty: &Type) -> Option<Vec<String>> {
     match ty {
@@ -1027,7 +1305,7 @@ fn rust_string(s: &str) -> String {
     format!("{s:?}")
 }
 
-fn literal_enum_code(name: &str, values: &[String]) -> String {
+fn literal_enum_code(name: &str, values: &[String], python: bool) -> String {
     let mut variants: Vec<String> = Vec::new();
     for v in values {
         let variant = names::unique(names::pascal(v), |n| variants.iter().any(|x| x == n));
@@ -1071,11 +1349,130 @@ fn literal_enum_code(name: &str, values: &[String]) -> String {
         ));
     }
     code.push_str("            _ => None,\n        }\n    }\n}\n\n");
+    // JavaScript compares strings by UTF-16 code units, Python by code
+    // points (the order of UTF-8 bytes).
+    let (how, compare) = if python {
+        ("Python", "self.as_str().cmp(other.as_str())")
+    } else {
+        (
+            "JavaScript",
+            "crate::js::compare_strings(self.as_str(), other.as_str())",
+        )
+    };
     code.push_str(&format!(
         "impl PartialOrd for {name} {{\n    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {{\n        Some(self.cmp(other))\n    }}\n}}\n\n\
-         /// Ordered by the strings, as JavaScript compares them.\nimpl Ord for {name} {{\n    fn cmp(&self, other: &Self) -> std::cmp::Ordering {{\n        crate::js::compare_strings(self.as_str(), other.as_str())\n    }}\n}}\n\n\
+         /// Ordered by the strings, as {how} compares them.\nimpl Ord for {name} {{\n    fn cmp(&self, other: &Self) -> std::cmp::Ordering {{\n        {compare}\n    }}\n}}\n\n\
          impl std::fmt::Display for {name} {{\n    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {{\n        f.write_str(self.as_str())\n    }}\n}}\n"
     ));
+    code
+}
+
+/// `Deref` and `DerefMut` of a class that extends a runtime class to its
+/// `base` field, so the runtime's methods work on it.
+fn deref_code(name: &str, field: &str, base: &str) -> String {
+    format!(
+        "impl std::ops::Deref for {name} {{\n    type Target = {base};\n\n    fn deref(&self) -> &{base} {{\n        &self.{field}\n    }}\n}}\n\n\
+         impl std::ops::DerefMut for {name} {{\n    fn deref_mut(&mut self) -> &mut {base} {{\n        &mut self.{field}\n    }}\n}}\n"
+    )
+}
+
+/// What `.value` of a Python enum member is, when the rules can tell.
+#[derive(Debug, Clone, PartialEq)]
+enum EnumValue {
+    Str(String),
+    Int(i64),
+}
+
+/// The values of an enum's members: literals as written, `auto()` as
+/// Python numbers it (`Enum`: the last integer plus one, from 1;
+/// `StrEnum`: the member name in lower case). `None` when a value is
+/// neither, or the kinds are mixed.
+fn enum_values(e: &ir::EnumDecl) -> Option<Vec<EnumValue>> {
+    let mut out: Vec<EnumValue> = Vec::new();
+    for m in &e.members {
+        let auto = m.value.is_none() && m.source.trim().ends_with("auto()");
+        let value = match &m.value {
+            Some(serde_json::Value::String(s)) => EnumValue::Str(s.clone()),
+            Some(serde_json::Value::Number(n)) => EnumValue::Int(n.as_i64()?),
+            None if auto && e.base == "StrEnum" => EnumValue::Str(m.name.to_lowercase()),
+            None if auto => {
+                let last = out.iter().rev().find_map(|v| match v {
+                    EnumValue::Int(i) => Some(*i),
+                    EnumValue::Str(_) => None,
+                });
+                EnumValue::Int(last.map_or(1, |i| i + 1))
+            }
+            _ => return None,
+        };
+        out.push(value);
+    }
+    let strings = out.iter().all(|v| matches!(v, EnumValue::Str(_)));
+    let ints = out.iter().all(|v| matches!(v, EnumValue::Int(_)));
+    (strings || ints).then_some(out)
+}
+
+/// Whether `json.dumps` writes the members (as their values): only
+/// `StrEnum` and `IntEnum` members are strings and numbers.
+fn enum_serializes(e: &ir::EnumDecl) -> bool {
+    matches!(e.base.as_str(), "StrEnum" | "IntEnum") && enum_values(e).is_some()
+}
+
+fn enum_code(name: &str, e: &ir::EnumDecl, variants: &[String]) -> String {
+    let values = enum_values(e);
+    let serialize = enum_serializes(e);
+    // No ordering: Python orders only `IntEnum` members, by value
+    // (`.value()`), not by declaration.
+    let mut code = format!(
+        "/// `class {}({})`: the members in declaration order.\n#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]\npub enum {name} {{\n",
+        e.name, e.base
+    );
+    for v in variants {
+        code.push_str(&format!("    {v},\n"));
+    }
+    code.push_str("}\n\n");
+    code.push_str(&format!("impl {name} {{\n"));
+    code.push_str(&format!(
+        "    /// Every member, in declaration order.\n    pub const ALL: [{name}; {}] = [{}];\n\n",
+        variants.len(),
+        variants
+            .iter()
+            .map(|v| format!("{name}::{v}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    ));
+    code.push_str(
+        "    /// `.name`.\n    pub fn name(self) -> &'static str {\n        match self {\n",
+    );
+    for (v, m) in variants.iter().zip(&e.members) {
+        code.push_str(&format!(
+            "            {name}::{v} => {},\n",
+            rust_string(&m.name)
+        ));
+    }
+    code.push_str("        }\n    }\n");
+    if let Some(values) = &values {
+        let ty = match values.first() {
+            Some(EnumValue::Int(_)) => "i64",
+            _ => "&'static str",
+        };
+        code.push_str(&format!(
+            "\n    /// `.value`.\n    pub fn value(self) -> {ty} {{\n        match self {{\n"
+        ));
+        for (v, value) in variants.iter().zip(values) {
+            let text = match value {
+                EnumValue::Str(s) => rust_string(s),
+                EnumValue::Int(i) => i.to_string(),
+            };
+            code.push_str(&format!("            {name}::{v} => {text},\n"));
+        }
+        code.push_str("        }\n    }\n");
+    }
+    code.push_str("}\n");
+    if serialize {
+        code.push_str(&format!(
+            "\n/// `json.dumps` writes a `StrEnum` or `IntEnum` member as its value.\nimpl serde::Serialize for {name} {{\n    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {{\n        serde::Serialize::serialize(&self.value(), s)\n    }}\n}}\n"
+        ));
+    }
     code
 }
 

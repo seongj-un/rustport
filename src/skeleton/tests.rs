@@ -97,6 +97,13 @@ fn skeleton() -> Skeleton {
 /// comparing text alone let a skeleton that hid Rust's `Result` pass.
 #[test]
 fn the_fixture_skeleton_passes_cargo_check() {
+    let (passed, report) = cargo_check(&skeleton());
+    assert!(passed, "{report}");
+}
+
+/// Writes a skeleton out with `todo!()` bodies and runs `cargo check` on
+/// it as `--skeleton-only` does: whether it passed, and the report.
+fn cargo_check(skeleton: &Skeleton) -> (bool, String) {
     let dir = tempfile::tempdir().unwrap();
     let options = crate::convert::ConvertOptions {
         project: dir.path().to_path_buf(),
@@ -113,10 +120,10 @@ fn the_fixture_skeleton_passes_cargo_check() {
     let isolation = crate::convert::isolation().unwrap();
     crate::convert::prepare_out(&options.out).unwrap();
     let passed =
-        crate::convert::check_skeleton(&skeleton(), &options, isolation, serde_json::json!({}))
+        crate::convert::check_skeleton(skeleton, &options, isolation, serde_json::json!({}))
             .unwrap();
     let report = std::fs::read_to_string(options.out.join("rustport-report.json")).unwrap();
-    assert!(passed, "{report}");
+    (passed, report)
 }
 
 fn signature(s: &Skeleton, id: &str) -> Option<String> {
@@ -312,5 +319,173 @@ fn an_untyped_shared_constant_gets_its_state_from_the_models_return_type() {
         described.contains("the rules declare right after this function")
             && described.contains("MARKS_STATE.with_borrow_mut"),
         "{described}"
+    );
+}
+
+/// A Python fixture's IR snapshot (`tests/fixtures/py/<name>/ir.json`,
+/// which `tests/frontend_py.rs` writes without the Python version).
+fn python_fixture(name: &str) -> Program {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/py")
+        .join(name)
+        .join("ir.json");
+    let mut value: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    value["frontend"] = "python 3".into();
+    Program::from_json(&value.to_string()).unwrap()
+}
+
+#[test]
+fn python_fixture_skeletons_pass_cargo_check() {
+    for name in ["types", "classes", "flow", "unsupported"] {
+        let (passed, report) = cargo_check(&generate(&python_fixture(name), "demo"));
+        assert!(passed, "{name}: {report}");
+    }
+}
+
+#[test]
+fn python_types_map_to_rust() {
+    let s = generate(&python_fixture("types"), "demo");
+    let files = s.render_alone().files;
+    assert!(files.contains_key("src/py.rs") && files.contains_key("src/py/argparse.rs"));
+    assert!(!files.contains_key("src/js.rs"));
+    let shapes = &files["src/shapes.rs"];
+    for line in [
+        "use crate::py;",
+        "pub const LIMIT: i64 = 3;",
+        "pub const RATE: f64 = 0.5;",
+        "pub type Table = IndexMap<String, Vec<i64>>;",
+        // `IntEnum` members are numbers in JSON; a plain `Enum` is not
+        // serializable, as in Python.
+        "pub fn value(self) -> i64",
+        "impl serde::Serialize for Level",
+        // Python orders strings by code point, not by UTF-16 unit.
+        "self.as_str().cmp(other.as_str())",
+    ] {
+        assert!(shapes.contains(line), "{line}\n{shapes}");
+    }
+    assert!(
+        !shapes.contains("impl serde::Serialize for Kind"),
+        "{shapes}"
+    );
+    for (id, sig) in [
+        (
+            "shapes::area",
+            "pub fn area(width: f64, height: Option<f64>) -> f64",
+        ),
+        (
+            "shapes::count_words",
+            "pub fn count_words(words: &[String]) -> py::Counter<String, i64>",
+        ),
+        (
+            "shapes::group",
+            "pub fn group(rows: &[(String, i64)]) -> py::DefaultDict<String, Vec<i64>>",
+        ),
+        (
+            "shapes::apply",
+            "pub fn apply(f: &dyn Fn(i64) -> String, x: i64) -> String",
+        ),
+        (
+            "shapes::unique",
+            "pub fn unique(xs: &[String]) -> IndexSet<String>",
+        ),
+        ("shapes::nothing", "pub fn nothing()"),
+    ] {
+        assert_eq!(signature(&s, id).as_deref(), Some(sig), "{id}");
+    }
+}
+
+#[test]
+fn python_classes_dataclasses_and_exceptions() {
+    let s = generate(&python_fixture("classes"), "demo");
+    assert_eq!(
+        signature(&s, "shop::Item::new").as_deref(),
+        Some(
+            "pub fn new(name: String, price: f64, tags: Option<Vec<String>>, stock: Option<i64>, note: Option<String>) -> Self"
+        )
+    );
+    let body = s
+        .slot("shop::Item::new")
+        .unwrap()
+        .rule_body
+        .clone()
+        .unwrap();
+    assert!(
+        body.contains("tags: tags.unwrap_or_else(|| Vec::new())"),
+        "{body}"
+    );
+    assert!(body.contains("stock: stock.unwrap_or_else(|| 0)"), "{body}");
+    assert_eq!(
+        signature(&s, "shop::Shop::sell").as_deref(),
+        Some("pub fn sell(&mut self, name: &str) -> Result<f64, Exception>")
+    );
+    let files = s.render_alone().files;
+    assert!(
+        files["src/shop.rs"].contains("pub const CURRENCY: &'static str = \"EUR\";"),
+        "{}",
+        files["src/shop.rs"]
+    );
+    let thrown = &files["src/thrown.rs"];
+    assert!(
+        thrown.contains(
+            r#"Exception::NotFound(_) => ["NotFound", "AppError", "Exception"].contains(&class)"#
+        ),
+        "{thrown}"
+    );
+    assert!(
+        thrown.contains(r#"crate::py::is_subclass("ValueError", class)"#),
+        "{thrown}"
+    );
+}
+
+#[test]
+fn python_main_runs_loaded_modules_then_the_main_guard() {
+    let s = generate(&python_fixture("flow"), "demo");
+    let main = s.main_rs();
+    assert!(main.contains("mod py;\nmod thrown;"), "{main}");
+    let at = |text: &str| {
+        main.find(text)
+            .unwrap_or_else(|| panic!("{text} is not in\n{main}"))
+    };
+    assert!(at("py::sys::set_script(\"main.py\");") < at("main_py::module_init();"));
+    assert!(at("main_py::module_init();") < at("main_py::main_guard();"));
+    assert!(at("main_py::main_guard();") < at("py::sys::exit(0);"));
+    assert_eq!(
+        s.slot("main_py::main_guard").unwrap().kind,
+        SlotKind::EntryPoint
+    );
+}
+
+#[test]
+fn python_rule_helpers() {
+    assert_eq!(python_method_name("__str__"), "py_str");
+    assert_eq!(python_method_name("_helper"), "helper");
+    assert_eq!(python_method_name("process"), "process_");
+    assert!(writes_files("with open(p, \"w\") as f:", true));
+    assert!(writes_files("open(p, mode='a+')", true));
+    assert!(writes_files("out.write_text(text)", true));
+    assert!(!writes_files(
+        "open(p, newline=\"\", encoding=\"utf-8-sig\")",
+        true
+    ));
+    assert!(!writes_files("open(p, \"r\")", true));
+    assert!(!writes_files("text.replace('a', 'b')", true));
+    let counter = types::RTy::Counter(Box::new(types::RTy::Str), Box::new(types::RTy::I64));
+    assert_eq!(
+        rule_initializer_py(&counter, Some("field(default_factory=Counter)")).as_deref(),
+        Some("py::Counter::new()")
+    );
+    assert_eq!(
+        rule_initializer_py(&types::RTy::I64, Some("1_000")).as_deref(),
+        Some("1000")
+    );
+    assert_eq!(
+        rule_initializer_py(&types::RTy::F64, Some("0")).as_deref(),
+        Some("0.0")
+    );
+    assert_eq!(rule_initializer_py(&types::RTy::F64, Some("inf")), None);
+    assert_eq!(
+        rule_initializer_py(&types::RTy::Bool, Some("True")).as_deref(),
+        Some("true")
     );
 }
