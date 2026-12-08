@@ -220,7 +220,20 @@ fn load_cases(dir: &Path) -> Result<Vec<Case>, Error> {
                 show_path(&cases_dir)
             ))
         })?;
-        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+        let file_type = entry.file_type().map_err(|e| {
+            Error::failed(format!(
+                "케이스 폴더를 읽지 못했습니다: {}: {e}",
+                show_path(&entry.path())
+            ))
+        })?;
+        // A link would be skipped as "not a folder" and silently drop a case.
+        if file_type.is_symlink() {
+            return Err(Error::usage(format!(
+                "cases/ 아래에는 링크를 둘 수 없습니다: {}",
+                show_path(&entry.path())
+            )));
+        }
+        if !file_type.is_dir() {
             continue;
         }
         let name = entry.file_name().into_string().map_err(|name| {
@@ -565,5 +578,21 @@ mod tests {
         let no_case_toml = sample_with(SAMPLE_TOML, &[]);
         fs::create_dir_all(no_case_toml.path().join("cases/a")).unwrap();
         assert!(usage_message(load(no_case_toml.path())).contains("case.toml 파일이 없습니다"));
+    }
+
+    #[test]
+    fn load_refuses_linked_case_folders() {
+        let dir = sample_with(SAMPLE_TOML, &[("a", ""), ("b", "")]);
+        let elsewhere = tempfile::tempdir().unwrap();
+        write(&elsewhere.path().join("c/case.toml"), "");
+        std::os::unix::fs::symlink(elsewhere.path().join("c"), dir.path().join("cases/c")).unwrap();
+        let message = usage_message(load(dir.path()));
+        assert!(message.contains("링크를 둘 수 없습니다"), "{message}");
+        assert!(message.contains("cases/c"), "{message}");
+
+        // Plain files under cases/ are still not cases.
+        fs::remove_file(dir.path().join("cases/c")).unwrap();
+        write(&dir.path().join("cases/README"), "notes");
+        assert_eq!(load(dir.path()).unwrap().cases.len(), 2);
     }
 }
