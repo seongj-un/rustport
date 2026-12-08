@@ -304,6 +304,43 @@ fn an_error_in_code_the_rules_wrote_stops_at_once() {
 }
 
 #[test]
+fn helpers_that_repeat_skeleton_items_are_left_out_without_a_compile_fix() {
+    // The skeleton has a literal constant and a tuple alias; the answer
+    // writes both out again. A second copy would be E0428, which the model
+    // cannot fix, so they are left out when the answer is read.
+    let fill = format!(
+        "```rust\npub const LIMIT: f64 = 3.0;\n\npub type Pair = (String, f64);\n\n{SHOUT_OK}\n\n{MAIN_OK}\n\n{MODULE_INIT}\n```"
+    );
+    let run = convert_shout_with(
+        &[&fill],
+        rustport::fill::DEFAULT_LIMITS,
+        Setup {
+            edit: Some(|skeleton| {
+                let module = skeleton
+                    .modules
+                    .iter_mut()
+                    .find(|m| m.name == "main_ts")
+                    .unwrap();
+                module
+                    .header
+                    .push_str("\npub const LIMIT: f64 = 3.0;\npub type Pair = (String, f64);\n");
+            }),
+            ..Setup::default()
+        },
+    );
+    assert!(run.complete, "{:#}", run.report);
+    assert_eq!(run.prompts.len(), 1);
+    assert_eq!(run.report["builds"], 1, "{:#}", run.report);
+    let notes = run.report["notes"].to_string();
+    for key in ["main_ts::const LIMIT", "main_ts::type Pair"] {
+        assert!(
+            notes.contains(&format!("{key}: 뼈대에 이미 있는 이름이라")),
+            "{notes}"
+        );
+    }
+}
+
+#[test]
 fn an_error_the_models_helper_causes_in_rules_code_is_not_called_a_rules_bug() {
     // `shout`'s body comes from the rules and compiles on its own; the
     // model's helper `type String = u8;` breaks it. The run stops as well

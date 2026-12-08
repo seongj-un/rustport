@@ -74,6 +74,11 @@ pub struct Answer {
     /// Module and `use` line.
     pub uses: Vec<(String, String)>,
     pub problems: Vec<Problem>,
+    /// Helper items left out without asking again, for the report's notes:
+    /// items the skeleton already declares (`pub const LIMIT: f64`, `pub
+    /// type Pair = (...)`), which a second copy would make a name clash
+    /// (E0428) the model cannot fix.
+    pub dropped: Vec<String>,
 }
 
 impl Answer {
@@ -529,6 +534,20 @@ impl Reader<'_> {
 
     fn helper(&self, key: String, tokens: TokenStream, answer: &mut Answer) {
         let id = format!("{}::{key}", self.module);
+        // An item the skeleton already has (often a literal constant or a
+        // type alias written out again): the skeleton's copy stays.
+        if let Some((kind, name)) = key.split_once(' ')
+            && matches!(
+                kind,
+                "fn" | "struct" | "enum" | "type" | "const" | "trait" | "static"
+            )
+            && self.in_scope.contains(name)
+        {
+            answer.dropped.push(format!(
+                "{id}: 뼈대에 이미 있는 이름이라 모델이 다시 쓴 보조 항목을 뺐습니다(뼈대의 것을 씁니다)"
+            ));
+            return;
+        }
         let problems = self.check(tokens.clone(), self.module_writes());
         if !problems.is_empty() {
             for message in problems {

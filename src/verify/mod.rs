@@ -294,6 +294,7 @@ fn fill_all(ctx: &Ctx<'_>, llm: &mut Llm<'_>, state: &mut State) {
                 &answer_text,
             );
             answer.apply(&mut state.filled);
+            state.notes.extend(answer.dropped.iter().cloned());
             let got = answer.accepted_ids();
             pending.retain(|s| !got.contains(&s.id));
             problems = answer.problems;
@@ -472,6 +473,7 @@ fn build_until_ok(
                 ));
             }
             answer.apply(&mut state.filled);
+            state.notes.extend(answer.dropped.iter().cloned());
         }
     }
     state.stopped = Some("빌드 반복 횟수 상한에 닿았습니다".into());
@@ -927,6 +929,7 @@ fn fix_cases(
         ids.len()
     );
     answer.apply(&mut state.filled);
+    state.notes.extend(answer.dropped.iter().cloned());
     !ids.is_empty()
 }
 
