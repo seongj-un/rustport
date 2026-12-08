@@ -34,9 +34,9 @@ pub const SCHEMA_VERSION: u32 = 2;
 /// The original program, ready to run: `[original] run` with `{src}` and
 /// `{bin}` filled in, how its cases run, and the temporary folder holding
 /// the built binary.
-struct Original {
-    argv: Vec<OsString>,
-    jail: Jail,
+pub struct Original {
+    pub argv: Vec<OsString>,
+    pub jail: Jail,
     _build: Option<TempDir>,
 }
 
@@ -115,7 +115,7 @@ fn original_jail(
 /// Builds the original once (when the sample has a build command) into a
 /// temporary folder, with the same clean environment cases get, the build
 /// resource limits and write access to that folder only.
-fn prepare_original(sample: &Sample, isolation: Isolation) -> Result<Original, Error> {
+pub fn prepare_original(sample: &Sample, isolation: Isolation) -> Result<Original, Error> {
     let src = sample.src_dir();
     let Some(build) = &sample.build else {
         let argv = sample::expand(&sample.run, &src, None);
@@ -169,9 +169,9 @@ fn prepare_original(sample: &Sample, isolation: Isolation) -> Result<Original, E
 
 /// A built Rust binary, how its cases run (the system folders and the
 /// binary itself), and the folders and lock it depends on.
-struct RustBinary {
-    path: PathBuf,
-    jail: Jail,
+pub struct RustBinary {
+    pub path: PathBuf,
+    pub jail: Jail,
     _copy: TempDir,
     _target: Option<TempDir>,
     _lock: Option<File>,
@@ -204,7 +204,7 @@ const CACHEDIR_TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n\
 /// other folders) to a folder marked with `CACHEDIR.TAG`. A new or empty folder
 /// gets the tag, as does one cargo already built in (`.rustc_info.json`); any
 /// other non-empty folder is refused, so a wrong path never gets cleaned.
-fn prepare_target_dir(dir: &Path) -> Result<PathBuf, Error> {
+pub fn prepare_target_dir(dir: &Path) -> Result<PathBuf, Error> {
     let fail = |e: std::io::Error| {
         Error::failed(format!(
             "--target-dir 폴더를 준비하지 못했습니다: {}: {e}",
@@ -375,6 +375,44 @@ fn build_rust(
     bin: &str,
     isolation: Isolation,
 ) -> Result<RustBinary, BuildFailure> {
+    let prepared = prepare_build(crate_dir, target_dir, isolation)?;
+    prepared.build(crate_dir, bin, BuildOptions::default())
+}
+
+/// How [`PreparedBuild::build`] runs cargo.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BuildOptions {
+    /// `cargo check` instead of `cargo build --release`; there is no binary.
+    pub check: bool,
+    /// `--message-format json`: a failure keeps cargo's messages in
+    /// [`BuildFailure::messages`].
+    pub json_messages: bool,
+}
+
+/// A crate copied, checked and with its dependencies downloaded, ready for
+/// the confined cargo run.
+pub struct PreparedBuild {
+    work: TempDir,
+    copy: PathBuf,
+    tmp: PathBuf,
+    target: PathBuf,
+    target_tmp: Option<TempDir>,
+    lock: Option<File>,
+    manifest: PathBuf,
+    confine: Option<Arc<Confinement>>,
+    isolation: Isolation,
+    /// `unsafe` keywords the pre-build check counted.
+    pub unsafe_count: usize,
+}
+
+/// Copies the crate, checks the copy, writes `Cargo.lock` and downloads the
+/// dependencies outside the sandbox (no crate code runs), and prepares the
+/// confinement of the build (see [`build_rust`]).
+pub fn prepare_build(
+    crate_dir: &Path,
+    target_dir: Option<&Path>,
+    isolation: Isolation,
+) -> Result<PreparedBuild, BuildFailure> {
     let (target, target_tmp, lock) = match target_dir {
         Some(dir) => {
             let fail = |e: std::io::Error| {
@@ -463,78 +501,130 @@ fn build_rust(
     let confine = Jail::new(isolation, policy)
         .confine(&[&target, &tmp])
         .map_err(|e| Error::failed(e.to_string()))?;
-    // No --quiet: it also hides cargo's own error messages.
-    let mut common: Vec<OsString> = vec!["--release".into(), "--frozen".into()];
-    common.extend(manifest_args());
-    common.extend(["--target-dir".into(), target.clone().into()]);
-    if target_tmp.is_none() {
-        let mut args: Vec<OsString> =
-            vec!["clean".into(), "-p".into(), package_name(&manifest)?.into()];
-        args.extend(common.iter().cloned());
-        let output = exec::run(&cargo_spec(args, &copy, &tmp, confine.clone())).map_err(|e| {
+    Ok(PreparedBuild {
+        work,
+        copy,
+        tmp,
+        target,
+        target_tmp,
+        lock,
+        manifest,
+        confine,
+        isolation,
+        unsafe_count: checked.unsafe_count,
+    })
+}
+
+impl PreparedBuild {
+    /// Cleans the package's earlier outputs (with a given target folder) and
+    /// runs `cargo build --release` (or `cargo check`) confined.
+    pub fn build(
+        self,
+        crate_dir: &Path,
+        bin: &str,
+        options: BuildOptions,
+    ) -> Result<RustBinary, BuildFailure> {
+        let PreparedBuild {
+            work,
+            copy,
+            tmp,
+            target,
+            target_tmp,
+            lock,
+            manifest,
+            confine,
+            isolation,
+            unsafe_count: _,
+        } = self;
+        // No --quiet: it also hides cargo's own error messages.
+        let mut common: Vec<OsString> = vec!["--release".into(), "--frozen".into()];
+        common.extend([
+            "--color".into(),
+            "never".into(),
+            "--manifest-path".into(),
+            manifest.clone().into(),
+        ]);
+        common.extend(["--target-dir".into(), target.clone().into()]);
+        if target_tmp.is_none() {
+            let mut args: Vec<OsString> =
+                vec!["clean".into(), "-p".into(), package_name(&manifest)?.into()];
+            args.extend(common.iter().cloned());
+            let output =
+                exec::run(&cargo_spec(args, &copy, &tmp, confine.clone())).map_err(|e| {
+                    BuildFailure::build(Error::failed(format!(
+                        "cargo clean이 끝나지 않았습니다: {e}"
+                    )))
+                })?;
+            if !output.status.success() {
+                return Err(BuildFailure::build(
+                    Error::failed(format!(
+                        "이전 빌드 결과를 지우지 못했습니다(cargo clean 종료 코드 {}): {}",
+                        exec::describe_status(&output.status),
+                        show_path(&target)
+                    ))
+                    .with_log(tail_lines(&output.stderr, BUILD_LOG_LINES)),
+                ));
+            }
+        }
+        let mut args: Vec<OsString> = vec![if options.check { "check" } else { "build" }.into()];
+        args.extend(common);
+        if options.json_messages {
+            args.push("--message-format=json".into());
+        }
+        let spec = cargo_spec(args, &copy, &tmp, confine);
+        // A crate whose binary has another name must not find an earlier
+        // crate's binary under this name.
+        let path = target.join("release").join(bin);
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(Error::failed(format!(
+                    "이전 빌드 결과를 지우지 못했습니다: {}: {e}",
+                    show_path(&path)
+                ))
+                .into());
+            }
+        }
+        let what = if options.check {
+            "cargo check"
+        } else {
+            "cargo build"
+        };
+        let output = exec::run(&spec).map_err(|e| {
             BuildFailure::build(Error::failed(format!(
-                "cargo clean이 끝나지 않았습니다: {e}"
+                "{what}이(가) 끝나지 않았습니다: {e}"
             )))
         })?;
         if !output.status.success() {
-            return Err(BuildFailure::build(
+            let mut failure = BuildFailure::build(
                 Error::failed(format!(
-                    "이전 빌드 결과를 지우지 못했습니다(cargo clean 종료 코드 {}): {}",
+                    "Rust 크레이트 빌드에 실패했습니다({what} 종료 코드 {}): {}",
                     exec::describe_status(&output.status),
-                    show_path(&target)
+                    show_path(crate_dir)
                 ))
                 .with_log(tail_lines(&output.stderr, BUILD_LOG_LINES)),
-            ));
+            );
+            failure.messages = output.stdout;
+            return Err(failure);
         }
-    }
-    let mut args: Vec<OsString> = vec!["build".into()];
-    args.extend(common);
-    let spec = cargo_spec(args, &copy, &tmp, confine);
-    // A crate whose binary has another name must not find an earlier crate's
-    // binary under this name.
-    let path = target.join("release").join(bin);
-    match fs::remove_file(&path) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => {
-            return Err(Error::failed(format!(
-                "이전 빌드 결과를 지우지 못했습니다: {}: {e}",
+        if !options.check && !path.is_file() {
+            return Err(BuildFailure::build(Error::failed(format!(
+                "빌드 결과에 실행 파일이 없습니다: {} (sample.toml의 [rust] bin 값과 크레이트의 바이너리 이름을 확인하세요)",
                 show_path(&path)
-            ))
-            .into());
+            ))));
         }
+        let path_var = sandbox::host_path();
+        let mut policy = Policy::base(Some(&path_var));
+        policy.read_exec(&path);
+        Ok(RustBinary {
+            jail: Jail::new(isolation, policy),
+            path,
+            _copy: work,
+            _target: target_tmp,
+            _lock: lock,
+        })
     }
-    let output = exec::run(&spec).map_err(|e| {
-        BuildFailure::build(Error::failed(format!(
-            "cargo build가 끝나지 않았습니다: {e}"
-        )))
-    })?;
-    if !output.status.success() {
-        return Err(BuildFailure::build(
-            Error::failed(format!(
-                "Rust 크레이트 빌드에 실패했습니다(cargo 종료 코드 {}): {}",
-                exec::describe_status(&output.status),
-                show_path(crate_dir)
-            ))
-            .with_log(tail_lines(&output.stderr, BUILD_LOG_LINES)),
-        ));
-    }
-    if !path.is_file() {
-        return Err(BuildFailure::build(Error::failed(format!(
-            "빌드 결과에 실행 파일이 없습니다: {} (sample.toml의 [rust] bin 값과 크레이트의 바이너리 이름을 확인하세요)",
-            show_path(&path)
-        ))));
-    }
-    let path_var = sandbox::host_path();
-    let mut policy = Policy::base(Some(&path_var));
-    policy.read_exec(&path);
-    Ok(RustBinary {
-        jail: Jail::new(isolation, policy),
-        path,
-        _copy: work,
-        _target: target_tmp,
-        _lock: lock,
-    })
 }
 
 /// Labels of the two sides in a list of differences.
@@ -845,14 +935,20 @@ impl ErrorReason {
 
 /// Why the Rust crate has no binary to run.
 #[derive(Debug)]
-struct BuildFailure {
-    reason: ErrorReason,
-    error: Error,
+pub struct BuildFailure {
+    pub reason: ErrorReason,
+    pub error: Error,
+    /// cargo's stdout: the JSON messages with [`BuildOptions::json_messages`].
+    pub messages: Vec<u8>,
 }
 
 impl BuildFailure {
     fn new(reason: ErrorReason, error: Error) -> BuildFailure {
-        BuildFailure { reason, error }
+        BuildFailure {
+            reason,
+            error,
+            messages: Vec::new(),
+        }
     }
 
     /// cargo itself failed.
