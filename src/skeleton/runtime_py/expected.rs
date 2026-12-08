@@ -340,6 +340,7 @@ pub const CSV_DICT: &[(&str, &str)] = &[
 ];
 
 pub const CSV_WRITE: &str = "a,\"b,c\",\"q\"\"q\",\"line\nbreak\",\r\n\"\"\r\nx,,1.5\r\n";
+pub const CSV_TO_STDOUT: &str = "start\nx,\"y,z\"\r\nmiddle\nk,v\r\n1,\"q\"\"q\"\r\nend\n";
 
 pub const CSVSUM_USAGE: &str = "usage: csvsum [-h] [-g COLUMN] [-v COLUMN] [-i COLUMN]\n              [-s {avg,count,name,total}] [--top N] [-f {text,json}] [-o FILE]\n              file\n";
 pub const CSVSUM_HELP: &str = "usage: csvsum [-h] [-g COLUMN] [-v COLUMN] [-i COLUMN]\n              [-s {avg,count,name,total}] [--top N] [-f {text,json}] [-o FILE]\n              file\n\nGroup CSV rows by a column and summarize a numeric column.\n\npositional arguments:\n  file                  input CSV file, or '-' to read standard input\n\noptions:\n  -h, --help            show this help message and exit\n  -g, --group-by COLUMN\n                        column to group rows by (default: region)\n  -v, --value COLUMN    numeric column to summarize (default: amount)\n  -i, --item COLUMN     also show the top value of this column in each group\n  -s, --sort {avg,count,name,total}\n                        group order (default: total)\n  --top N               show only the first N groups\n  -f, --format {text,json}\n  -o, --output FILE     write the report to FILE instead of standard output\n";

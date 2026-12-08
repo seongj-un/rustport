@@ -410,6 +410,28 @@ fn csv_writing_matches_cpython() {
     assert_eq!(std::fs::read_to_string(path).unwrap(), CSV_WRITE);
 }
 
+/// `csv.writer(sys.stdout)` writes where `print` writes, in order.
+#[test]
+fn csv_writes_to_stdout_between_prints() {
+    let out = py::captured(|| {
+        py::print("start");
+        let mut w = py::csv::Writer::new(py::sys::stdout());
+        w.writerow(&["x".to_string(), "y,z".to_string()]).unwrap();
+        py::print("middle");
+        let mut dw =
+            py::csv::DictWriter::new(py::sys::stdout(), &["k".to_string(), "v".to_string()]);
+        dw.writeheader().unwrap();
+        let mut row = indexmap::IndexMap::new();
+        row.insert("k".to_string(), "1".to_string());
+        row.insert("v".to_string(), "q\"q".to_string());
+        dw.writerow(&row).unwrap();
+        py::print("end");
+    });
+    assert_eq!(out, CSV_TO_STDOUT);
+    // A stream for reading only is still not writable.
+    assert!(py::sys::stdin().write("x").is_err());
+}
+
 fn positive_int(text: &str) -> Result<ArgValue, TypeError> {
     let value = py::int_parse(text).unwrap_or(0);
     if value < 1 {

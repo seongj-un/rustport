@@ -279,6 +279,19 @@ w = csv.writer(out)
 for row in [["a", "b,c", 'q"q', "line\nbreak", ""], [""], ["x", None, 1.5]]:
     w.writerow(row)
 lines.append(f"pub const CSV_WRITE: &str = {rs(out.getvalue())};")
+# csv.writer(sys.stdout) between prints: one stream, in order.
+real_stdout = sys.stdout
+sys.stdout = io.StringIO()
+print("start")
+w = csv.writer(sys.stdout)
+w.writerow(["x", "y,z"])
+print("middle")
+dw = csv.DictWriter(sys.stdout, fieldnames=["k", "v"])
+dw.writeheader()
+dw.writerow({"k": "1", "v": 'q"q'})
+print("end")
+captured, sys.stdout = sys.stdout.getvalue(), real_stdout
+lines.append(f"pub const CSV_TO_STDOUT: &str = {rs(captured)};")
 lines.append("")
 
 # ---- argparse

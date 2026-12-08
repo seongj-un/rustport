@@ -2255,7 +2255,26 @@ pub fn eprint(text: &str) {
     write_stream(Stream::Stderr, &format!("{text}\n"));
 }
 
+#[cfg(test)]
+thread_local! {
+    /// rustport's own tests: what `write_stream` wrote while set.
+    static CAPTURED: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// rustport's own tests: runs `f` and returns what it wrote to stdout and
+/// stderr, in order, instead of writing it.
+#[cfg(test)]
+pub(crate) fn captured(f: impl FnOnce()) -> String {
+    CAPTURED.with_borrow_mut(|c| *c = Some(String::new()));
+    f();
+    CAPTURED.with_borrow_mut(|c| c.take()).unwrap_or_default()
+}
+
 fn write_stream(stream: Stream, text: &str) {
+    #[cfg(test)]
+    if CAPTURED.with_borrow_mut(|c| c.as_mut().map(|c| c.push_str(text)).is_some()) {
+        return;
+    }
     // A closed pipe ends the program quietly, as Python's would with
     // BrokenPipeError at exit.
     let result = match stream {
@@ -2318,6 +2337,17 @@ pub mod sys {
     pub fn stdin() -> super::TextIO {
         super::TextIO::stdin()
     }
+
+    /// `sys.stdout` as a stream object (`csv.writer(sys.stdout)`,
+    /// `json.dump(x, sys.stdout)`).
+    pub fn stdout() -> super::TextIO {
+        super::TextIO::stdout()
+    }
+
+    /// `sys.stderr` as a stream object.
+    pub fn stderr() -> super::TextIO {
+        super::TextIO::stderr()
+    }
 }
 
 // ---------------------------------------------------------------- files
@@ -2339,10 +2369,17 @@ enum Source {
     Done,
 }
 
+/// Where a writable stream writes: a file `open` opened, or the program's
+/// stdout or stderr (shared with `print`).
+enum Sink {
+    File(std::fs::File),
+    Stream(Stream),
+}
+
 struct Stream0 {
     name: String,
     source: Source,
-    writer: Option<std::fs::File>,
+    writer: Option<Sink>,
     text: Option<Vec<char>>,
     at: usize,
     translate: bool,
@@ -2365,7 +2402,7 @@ impl TextIO {
     fn new(
         name: &str,
         source: Source,
-        writer: Option<std::fs::File>,
+        writer: Option<Sink>,
         newline: Option<&str>,
         encoding: &str,
     ) -> TextIO {
@@ -2385,6 +2422,29 @@ impl TextIO {
     /// `sys.stdin`.
     pub fn stdin() -> TextIO {
         TextIO::new("<stdin>", Source::Stdin, None, None, "utf-8")
+    }
+
+    /// `sys.stdout` as a stream to hand on (`csv.writer(sys.stdout)`):
+    /// writes go where `print` writes, in the same order.
+    pub fn stdout() -> TextIO {
+        TextIO::new(
+            "<stdout>",
+            Source::Done,
+            Some(Sink::Stream(Stream::Stdout)),
+            None,
+            "utf-8",
+        )
+    }
+
+    /// `sys.stderr` as a stream to hand on.
+    pub fn stderr() -> TextIO {
+        TextIO::new(
+            "<stderr>",
+            Source::Done,
+            Some(Sink::Stream(Stream::Stderr)),
+            None,
+            "utf-8",
+        )
     }
 
     /// `io.StringIO(text, newline=newline)` for reading.
@@ -2452,7 +2512,7 @@ impl TextIO {
                 Ok(TextIO::new(
                     path,
                     Source::Done,
-                    Some(file),
+                    Some(Sink::File(file)),
                     newline,
                     &encoding,
                 ))
@@ -2549,10 +2609,14 @@ impl TextIO {
         let mut s = self.inner.borrow_mut();
         let name = s.name.clone();
         match s.writer.as_mut() {
-            Some(file) => file
+            Some(Sink::File(file)) => file
                 .write_all(text.as_bytes())
                 .map(|_| len(text))
                 .map_err(|e| PyErr::os_error(&e, &name)),
+            Some(Sink::Stream(stream)) => {
+                write_stream(*stream, text);
+                Ok(len(text))
+            }
             None => Err(PyErr::new("io.UnsupportedOperation", "not writable")),
         }
     }
