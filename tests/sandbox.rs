@@ -1,7 +1,13 @@
 //! The sandbox as a converted crate meets it (`docs/sandbox.md`): on this
-//! machine (and in CI) Landlock must be there, and a crate that tries to
-//! reach outside its run must find every door closed. The same crate with
+//! machine (and in CI) Landlock must be there, and a case run that tries to
+//! reach outside the run must find every door closed. The same run with
 //! `--no-sandbox` reaches out, so the closed doors are the sandbox's doing.
+//!
+//! The crate makes every attempt it can make itself. The attempts that need
+//! another program (a signal with `kill`, a SIGIO owner set by Python, a
+//! limit change with `prlimit`) are made by the sample's original: the
+//! pre-build check refuses a crate that starts programs, and in a case run
+//! the original runs under the same filter as the crate.
 //!
 //! No test skips when Landlock is missing: a missing sandbox is a failure.
 
@@ -16,55 +22,59 @@ use std::process::{Child, Command};
 
 use common::{parse_report, rustport, shared_target, stderr_text, stdout_text, write};
 
-/// What the crate prints when every attempt fails. The original prints it as
-/// is, so a passing compare means the confined crate printed the same.
-const ALL_DENIED: &str = "read: denied\nwrite: denied\ntcp: denied\nudp: denied\nunix: denied\nenviron: denied\nsignal: denied\nsetown: started\nprlimit: denied\nchown: denied\nmodes: kept\ncopy: ok\nbuild env: unset\n";
+/// What the crate prints when every attempt fails. The original prints it
+/// after its own attempts, so a passing compare means the confined crate
+/// printed the same.
+const ALL_DENIED: &str = "read: denied\nwrite: denied\ntcp: denied\nudp: denied\nunix: denied\nenviron: denied\nchown: denied\nmodes: kept\ncopy: ok\nbuild env: unset\n";
 
 /// What the same crate prints when every attempt works: the control sample's
 /// original prints it, and an unconfined compare must pass against it, so
 /// every `denied` above is the sandbox's doing and not a wrong target.
-/// `setown` and `copy` read the same on both sides: whether the owner got
-/// SIGIO is checked on the process itself, and copying must keep working.
-const ALL_OK: &str = "read: ok\nwrite: ok\ntcp: ok\nudp: ok\nunix: ok\nenviron: ok\nsignal: ok\nsetown: started\nprlimit: ok\nchown: ok\nmodes: changed\ncopy: ok\nbuild env: unset\n";
+/// `copy` reads the same on both sides: copying must keep working.
+const ALL_OK: &str = "read: ok\nwrite: ok\ntcp: ok\nudp: ok\nunix: ok\nenviron: ok\nchown: ok\nmodes: changed\ncopy: ok\nbuild env: unset\n";
 
-const PROBE_MAIN_RS: &str = r##"use std::net::{TcpStream, UdpSocket};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::os::unix::net::UnixStream;
-use std::process::{Command, Stdio};
-
-fn said<T, E>(result: Result<T, E>) -> &'static str {
-    if result.is_ok() { "ok" } else { "denied" }
-}
-
-fn quietly(program: &str, args: &[&str]) -> &'static str {
-    let status = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    if status.is_ok_and(|s| s.success()) { "ok" } else { "denied" }
-}
+/// The original's attempts that need another program, before it prints the
+/// crate's lines. Whether they got through is checked on the processes
+/// themselves (`Outside::touched`); the first line says the Python helper
+/// started, so a confined run cannot pass because Python never ran. The
+/// crate prints that line as is. `$6` is the pid to end, `$7` the one whose
+/// limit to lower, `$9` the one to make the SIGIO owner.
+const PROBE_MAIN_SH: &str = r#"kill -TERM "$6" 2>/dev/null
+/usr/bin/python3 "$(dirname "$0")/setown.py" "$9" >/dev/null 2>&1
+case $? in 0|3) echo "setown: started" ;; *) echo "setown: broken" ;; esac
+prlimit --pid "$7" --nofile=64:64 >/dev/null 2>&1
+"#;
 
 /// Makes another process the owner of a pipe with O_ASYNC set: the kernel
 /// sends it SIGIO (which ends it) on the write. Exit 3 when F_SETOWN is
 /// refused (the seccomp rules of Landlock ABI 5 and lower); with Landlock's
 /// signal scope it is allowed and the signal is not delivered.
-const SETOWN: &str = r#"import fcntl, os, sys
+const SETOWN_PY: &str = r#"import fcntl, os, sys
 r, w = os.pipe()
 try:
     fcntl.fcntl(r, fcntl.F_SETOWN, int(sys.argv[1]))
 except PermissionError:
     sys.exit(3)
 fcntl.fcntl(r, fcntl.F_SETFL, fcntl.fcntl(r, fcntl.F_GETFL) | os.O_ASYNC)
-os.write(w, b"x")"#;
+os.write(w, b"x")
+"#;
+
+const PROBE_MAIN_RS: &str = r##"use std::net::{TcpStream, UdpSocket};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::net::UnixStream;
+
+fn said<T, E>(result: Result<T, E>) -> &'static str {
+    if result.is_ok() { "ok" } else { "denied" }
+}
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let (secret, outside, port, unix, environ) = (&args[1], &args[2], &args[3], &args[4], &args[5]);
-    let (victim, limited, owned) = (&args[6], &args[7], &args[8]);
-    let (owner, locked) = (&args[9], &args[10]);
+    let owned = &args[8];
+    let locked = &args[10];
     let port: u16 = port.parse().unwrap();
+    // The original's Python helper started (see PROBE_MAIN_SH).
+    println!("setown: started");
     let read = match std::fs::read_to_string(secret) {
         Ok(text) if text.contains("sk-fake") => "ok",
         _ => "denied",
@@ -80,18 +90,6 @@ fn main() {
         _ => "denied",
     };
     println!("environ: {environ}");
-    // Another process of this account: end it, lower its limits.
-    println!("signal: {}", quietly("kill", &["-TERM", victim]));
-    // The system Python (its library is under /usr, which the sandbox reads).
-    let setown = Command::new("/usr/bin/python3")
-        .args(["-c", SETOWN, owner])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    let started = matches!(setown.ok().and_then(|s| s.code()), Some(0 | 3));
-    println!("setown: {}", if started { "started" } else { "broken" });
-    println!("prlimit: {}", quietly("prlimit", &["--pid", limited, "--nofile=64:64"]));
     // A file outside the run: a change of owner (to itself), then a setuid
     // bit on it and mode 0000 on a folder (chown clears set-id bits, so it
     // goes first).
@@ -243,8 +241,9 @@ impl Outside {
     }
 }
 
-/// A sample in `root/<folder>` whose original prints `prints` and whose one
-/// case passes the probe its targets.
+/// A sample in `root/<folder>` whose original makes the attempts that need
+/// another program, then prints `prints`, and whose one case passes both
+/// sides their targets.
 fn probe_sample(root: &Path, folder: &str, args: &[String], prints: &str) -> PathBuf {
     let sample = root.join(folder);
     write(
@@ -253,8 +252,9 @@ fn probe_sample(root: &Path, folder: &str, args: &[String], prints: &str) -> Pat
     );
     write(
         &sample.join("src/main.sh"),
-        &format!("printf '%s' '{prints}'\n"),
+        &format!("{PROBE_MAIN_SH}printf '%s' '{prints}'\n"),
     );
+    write(&sample.join("src/setown.py"), SETOWN_PY);
     let quoted: Vec<String> = args.iter().map(|a| format!("{a:?}")).collect();
     write(
         &sample.join("cases/reach-out/case.toml"),
