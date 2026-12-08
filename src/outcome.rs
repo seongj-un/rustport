@@ -65,6 +65,19 @@ pub enum FileProblem {
     WronglyDeleted,
 }
 
+impl FileProblem {
+    /// The JSON `kind` value.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FileProblem::Missing => "missing",
+            FileProblem::Unexpected => "unexpected",
+            FileProblem::Differs => "content",
+            FileProblem::NotDeleted => "not_deleted",
+            FileProblem::WronglyDeleted => "wrongly_deleted",
+        }
+    }
+}
+
 /// One difference between two results.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Mismatch {

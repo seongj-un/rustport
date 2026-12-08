@@ -56,10 +56,13 @@ pub struct LlmResponse {
 /// Why a request got no answer.
 #[derive(Debug)]
 pub enum LlmError {
-    /// No recording for this request.
+    /// No recording for this request. `detail` says where the request was
+    /// kept (`<key>.missed.json`) and how it differs from the most similar
+    /// recording.
     ReplayMissing {
         key: String,
         path: PathBuf,
+        detail: String,
     },
     /// The recording exists but cannot be used.
     ReplayInvalid {
@@ -89,8 +92,12 @@ pub enum LlmError {
 impl fmt::Display for LlmError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            LlmError::ReplayMissing { key, path } => {
-                write!(f, "녹화된 응답이 없습니다: {} (키 {key})", show_path(path))
+            LlmError::ReplayMissing { key, path, detail } => {
+                write!(f, "녹화된 응답이 없습니다: {} (키 {key})", show_path(path))?;
+                if !detail.is_empty() {
+                    write!(f, "\n{detail}")?;
+                }
+                Ok(())
             }
             LlmError::ReplayInvalid { path, reason } => write!(
                 f,
@@ -195,6 +202,110 @@ impl ReplayBackend {
         self.dir.join(format!("{}.json", Self::key(request)))
     }
 
+    /// For a request without a recording: keeps the request as
+    /// `<key>.missed.json` next to the recordings, and finds the recording
+    /// whose prompt stays the same the longest (the same purpose and
+    /// module, normally) and the first line where they part.
+    fn explain_miss(&self, request: &LlmRequest) -> String {
+        let mut out = Vec::new();
+        let missed = self.dir.join(format!("{}.missed.json", Self::key(request)));
+        let body = serde_json::to_vec_pretty(&ReplayRequest::of(request)).unwrap_or_default();
+        match fs::write(&missed, body) {
+            Ok(()) => out.push(format!("  요청을 남겼습니다: {}", show_path(&missed))),
+            Err(e) => out.push(format!("  요청을 남기지 못했습니다: {e}")),
+        }
+        let first_difference = |a: &str, b: &str| -> Option<(usize, String, String)> {
+            let (mut x, mut y) = (a.lines(), b.lines());
+            for n in 1.. {
+                match (x.next(), y.next()) {
+                    (None, None) => return None,
+                    (l, r) if l != r => {
+                        return Some((
+                            n,
+                            l.unwrap_or("(끝)").to_string(),
+                            r.unwrap_or("(끝)").to_string(),
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+            None
+        };
+        let mut best: Option<(usize, PathBuf, &'static str, String, String)> = None;
+        for entry in fs::read_dir(&self.dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if !name.ends_with(".json") || name.ends_with(".missed.json") {
+                continue;
+            }
+            let Ok(bytes) = fsutil::read_capped(&path, REPLAY_MAX_BYTES) else {
+                continue;
+            };
+            let Ok(ReplayFile {
+                request: Some(stored),
+                ..
+            }) = serde_json::from_slice::<ReplayFile>(&bytes)
+            else {
+                continue;
+            };
+            let (part, difference) = if stored.model != request.model {
+                (
+                    "모델",
+                    Some((1, stored.model.clone(), request.model.clone())),
+                )
+            } else if stored.system != request.system {
+                (
+                    "시스템 프롬프트",
+                    first_difference(&stored.system, &request.system),
+                )
+            } else {
+                (
+                    "프롬프트",
+                    first_difference(&stored.prompt, &request.prompt),
+                )
+            };
+            let Some((line, recorded, asked)) = difference else {
+                continue;
+            };
+            // The system prompt comes before the prompt: a difference there
+            // is earlier than any in the prompt.
+            let rank = if part == "프롬프트" {
+                line + 1_000_000
+            } else {
+                line
+            };
+            if best.as_ref().is_none_or(|b| rank > b.0) {
+                best = Some((rank, path.clone(), part, recorded, asked));
+            }
+        }
+        match best {
+            Some((rank, path, part, recorded, asked)) => {
+                let line = if part == "프롬프트" {
+                    rank - 1_000_000
+                } else {
+                    rank
+                };
+                let cut = |s: &str| s.chars().take(200).collect::<String>();
+                out.push(format!(
+                    "  가장 비슷한 녹화: {}\n  {part} {line}번째 줄부터 다릅니다.\n    녹화: {}\n    요청: {}",
+                    show_path(&path),
+                    cut(&recorded),
+                    cut(&asked)
+                ));
+            }
+            None => out.push("  비교할 녹화가 없습니다".to_string()),
+        }
+        out.join("\n")
+    }
+
+    /// The recorded answer text for `request`, if there is one.
+    pub fn recorded_text(&self, request: &LlmRequest) -> Option<String> {
+        let bytes = fsutil::read_capped(&self.path_for(request), REPLAY_MAX_BYTES).ok()?;
+        serde_json::from_slice::<ReplayFile>(&bytes)
+            .ok()
+            .map(|file| file.text)
+    }
+
     /// Stores a response for `request` (for recording runs). Never overwrites
     /// an existing recording.
     pub fn save(&self, request: &LlmRequest, response: &LlmResponse) -> io::Result<PathBuf> {
@@ -224,6 +335,7 @@ impl LlmBackend for ReplayBackend {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 return Err(LlmError::ReplayMissing {
                     key: Self::key(request),
+                    detail: self.explain_miss(request),
                     path,
                 });
             }
@@ -532,7 +644,22 @@ mod tests {
             matches!(missing, LlmError::ReplayMissing { .. }),
             "{missing}"
         );
-        assert!(missing.to_string().contains("녹화된 응답이 없습니다"));
+        let text = missing.to_string();
+        assert!(text.contains("녹화된 응답이 없습니다"), "{text}");
+        // The missed request is kept, and the closest recording is named
+        // with the first line that differs.
+        assert!(text.contains(".missed.json"), "{text}");
+        assert!(text.contains("가장 비슷한 녹화"), "{text}");
+        assert!(text.contains("줄부터 다릅니다"), "{text}");
+        assert!(text.contains("fn sub"), "{text}");
+        let missed: Vec<_> = fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".missed.json"))
+            .collect();
+        assert_eq!(missed.len(), 1);
+        let kept = fs::read_to_string(missed[0].path()).unwrap();
+        assert!(kept.contains("fn sub"), "{kept}");
     }
 
     #[test]

@@ -9,11 +9,15 @@ publish = false
 
 [dependencies]
 libc = "0.2"
-proc-macro2 = { version = "1", default-features = false }
+proc-macro2 = { version = "1", default-features = false, features = ["span-locations"] }
+quote = { version = "1", default-features = false }
 rustix = { version = "1", features = ["process"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# preserve_order: the JavaScript runtime of converted crates (tested here)
+# prints JSON objects in insertion order.
+serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.10"
+syn = { version = "2", default-features = false, features = ["full", "parsing", "printing", "clone-impls"] }
 tempfile = "3"
 toml = "0.9"
 

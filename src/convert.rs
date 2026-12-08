@@ -1,0 +1,312 @@
+//! `rustport convert`: TypeScript project to Rust crate (`docs/convert.md`).
+//!
+//! 1. The frontend reads `<project>/src` into the intermediate
+//!    representation (decision 8: the language from `sample.toml` and the
+//!    `src/` folder are the only inputs; `reference-rust/` is never read).
+//! 2. The rules write the skeleton ([`crate::skeleton`]).
+//! 3. The model fills the functions ([`crate::fill`]), module by module.
+//! 4. The verify loop ([`crate::verify`]) builds the crate confined, sends
+//!    compile errors back per function and, for a sample, runs its cases
+//!    with the compare engine and sends the differences back.
+//! 5. The report: `rustport-report.json` in the output crate and a summary
+//!    on stdout.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use crate::commands::{self, BuildOptions, Trust};
+use crate::error::Error;
+use crate::frontend;
+use crate::fsutil;
+use crate::ir::Program;
+use crate::lang::{self, Lang};
+use crate::sample::{self, Sample};
+use crate::sandbox::{self, Isolation};
+use crate::skeleton::{self, Filled, Skeleton, names};
+use crate::text::show_path;
+
+/// The report file in the output crate. Its presence also marks a folder
+/// rustport may overwrite.
+pub const REPORT_FILE: &str = "rustport-report.json";
+/// Largest TypeScript source file read for prompts.
+const MAX_SOURCE_BYTES: u64 = 1024 * 1024;
+
+/// Model used when `--model` is not given (decision 5).
+pub const DEFAULT_MODEL: &str = "sonnet";
+
+/// `rustport convert` options.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConvertOptions {
+    pub project: PathBuf,
+    pub out: PathBuf,
+    pub lang: Option<Lang>,
+    pub model: String,
+    /// `--record-llm`: keep every request and answer here.
+    pub record_llm: Option<PathBuf>,
+    /// `--replay`: answer from these recordings instead of `claude`.
+    pub replay: Option<PathBuf>,
+    pub target_dir: Option<PathBuf>,
+    /// `--skeleton-only`: write the skeleton and `cargo check` it.
+    pub skeleton_only: bool,
+}
+
+/// What convert reads: the program, the TypeScript sources by relative
+/// path, the sample when the project is one, and the package name.
+pub struct Input {
+    pub program: Program,
+    pub sources: BTreeMap<String, String>,
+    pub sample: Option<Sample>,
+    pub package: String,
+}
+
+/// Reads the project: the language, `<project>/src` through the frontend,
+/// and the sample definition (cases) when there is a `sample.toml`.
+pub fn read_input(project: &Path, lang: Option<Lang>) -> Result<Input, Error> {
+    if !project.is_dir() {
+        return Err(Error::usage(format!(
+            "변환할 프로젝트 폴더가 없습니다: {}",
+            show_path(project)
+        )));
+    }
+    let sample = if project.join("sample.toml").is_file() {
+        Some(sample::load(project)?)
+    } else {
+        None
+    };
+    let lang = match (lang, &sample) {
+        (Some(lang), _) => lang,
+        (None, Some(sample)) => sample.lang,
+        (None, None) => lang::detect(project)?,
+    };
+    if lang != Lang::Ts {
+        return Err(Error::usage(format!(
+            "아직 TypeScript만 변환할 수 있습니다(언어: {lang})"
+        )));
+    }
+    let src = project.join("src");
+    if !src.is_dir() {
+        return Err(Error::usage(format!(
+            "프로젝트에 src 폴더가 없습니다: {}",
+            show_path(&src)
+        )));
+    }
+    let program = frontend::extract_ts(&src)?;
+    let mut sources = BTreeMap::new();
+    for module in &program.modules {
+        let path = src.join(&module.file);
+        let bytes = fsutil::read_capped(&path, MAX_SOURCE_BYTES).map_err(|e| {
+            Error::failed(format!(
+                "소스 파일을 읽지 못했습니다: {}: {e}",
+                show_path(&path)
+            ))
+        })?;
+        sources.insert(
+            module.file.clone(),
+            String::from_utf8_lossy(&bytes).into_owned(),
+        );
+    }
+    let package = match &sample {
+        Some(sample) => sample.rust_bin.clone(),
+        None => {
+            let name = project
+                .canonicalize()
+                .ok()
+                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                .unwrap_or_default();
+            let name = names::snake_plain(&name);
+            if names::is_plain_ident(&name) {
+                name
+            } else {
+                "converted".to_string()
+            }
+        }
+    };
+    Ok(Input {
+        program,
+        sources,
+        sample,
+        package,
+    })
+}
+
+/// Makes `out` ready: a new or empty folder, or an earlier output of
+/// `convert` (it has [`REPORT_FILE`]), whose `Cargo.toml`, `src/` and report
+/// are removed. Any other folder is refused.
+pub fn prepare_out(out: &Path) -> Result<(), Error> {
+    let fail = |e: std::io::Error| {
+        Error::failed(format!(
+            "--out 폴더를 준비하지 못했습니다: {}: {e}",
+            show_path(out)
+        ))
+    };
+    match fs::symlink_metadata(out) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return fs::create_dir_all(out).map_err(fail);
+        }
+        Err(e) => return Err(fail(e)),
+        Ok(meta) if !meta.is_dir() => {
+            return Err(Error::usage(format!(
+                "--out 경로가 폴더가 아닙니다: {}",
+                show_path(out)
+            )));
+        }
+        Ok(_) => {}
+    }
+    let empty = fs::read_dir(out).map_err(fail)?.next().is_none();
+    if empty {
+        return Ok(());
+    }
+    if !out.join(REPORT_FILE).is_file() {
+        return Err(Error::usage(format!(
+            "--out 폴더가 비어 있지 않고 이전 변환 결과({REPORT_FILE})도 아닙니다. 새 경로나 빈 폴더를 주세요: {}",
+            show_path(out)
+        )));
+    }
+    for name in [
+        "Cargo.toml",
+        "Cargo.lock",
+        REPORT_FILE,
+        "rustport-report.txt",
+    ] {
+        match fs::remove_file(out.join(name)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(fail(e)),
+        }
+    }
+    match fs::remove_dir_all(out.join("src")) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(fail(e)),
+    }
+}
+
+/// Writes the rendered crate into `out`.
+pub fn write_crate(out: &Path, files: &BTreeMap<String, String>) -> Result<(), Error> {
+    for (rel, text) in files {
+        let path = out.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| {
+                Error::failed(format!(
+                    "폴더를 만들지 못했습니다: {}: {e}",
+                    show_path(parent)
+                ))
+            })?;
+        }
+        fs::write(&path, text).map_err(|e| {
+            Error::failed(format!("파일을 쓰지 못했습니다: {}: {e}", show_path(&path)))
+        })?;
+    }
+    Ok(())
+}
+
+/// The isolation for building and running converted code: always confined
+/// (decision 12, no `--no-sandbox`).
+pub fn isolation() -> Result<Isolation, Error> {
+    let (isolation, _) = commands::choose_isolation(sandbox::support(), false, Trust::Untrusted)?;
+    Ok(isolation)
+}
+
+/// `rustport convert`. Returns whether the conversion is complete: the
+/// crate builds and, for a sample, every case passes (`--skeleton-only`:
+/// the skeleton passes `cargo check`).
+pub fn convert(options: &ConvertOptions) -> Result<bool, Error> {
+    if fs::symlink_metadata(&options.out).is_ok_and(|m| !m.is_dir()) {
+        return Err(Error::usage(format!(
+            "--out 경로가 폴더가 아닙니다: {}",
+            show_path(&options.out)
+        )));
+    }
+    // A recording folder with answers from another run would answer this
+    // run's repeated requests with that run's text.
+    if let Some(dir) = &options.record_llm
+        && fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_some())
+    {
+        return Err(Error::usage(format!(
+            "--record-llm 폴더가 비어 있지 않습니다(새 폴더나 빈 폴더만 받습니다): {}",
+            show_path(dir)
+        )));
+    }
+    let isolation = isolation()?;
+    let input = read_input(&options.project, options.lang)?;
+    prepare_out(&options.out)?;
+    let skeleton = skeleton::generate(&input.program, &input.package);
+    if options.skeleton_only {
+        return check_skeleton(&skeleton, options, isolation);
+    }
+    crate::verify::run(&input, &skeleton, options, isolation)
+}
+
+/// `--skeleton-only`: writes the skeleton with `todo!()` bodies, a report
+/// of the rules' notes, and runs `cargo check` on it (confined).
+pub(crate) fn check_skeleton(
+    skeleton: &Skeleton,
+    options: &ConvertOptions,
+    isolation: Isolation,
+) -> Result<bool, Error> {
+    let rendered = skeleton.render(&Filled::default());
+    write_crate(&options.out, &rendered.files)?;
+    let slots = skeleton.slots.len();
+    let by_rules = skeleton
+        .slots
+        .iter()
+        .filter(|s| s.rule_body.is_some())
+        .count();
+    let unmapped = skeleton
+        .slots
+        .iter()
+        .filter(|s| s.signature.is_none())
+        .count();
+    let report = serde_json::json!({
+        "schema_version": 1,
+        "skeleton_only": true,
+        "package": skeleton.package,
+        "modules": skeleton.modules.iter().map(|m| &m.name).collect::<Vec<_>>(),
+        "slots": slots,
+        "by_rules": by_rules,
+        "signature_by_model": unmapped,
+        "notes": skeleton.notes,
+    });
+    write_crate(
+        &options.out,
+        &BTreeMap::from([(
+            REPORT_FILE.to_string(),
+            format!(
+                "{}\n",
+                serde_json::to_string_pretty(&report).unwrap_or_default()
+            ),
+        )]),
+    )?;
+    say!(
+        "뼈대: 모듈 {}개, 함수 자리 {slots}개(규칙이 쓴 것 {by_rules}개, 시그니처를 모델이 정할 것 {unmapped}개)",
+        skeleton.modules.len()
+    );
+    for note in &skeleton.notes {
+        say!("  참고  {note}");
+    }
+    let target_dir = options
+        .target_dir
+        .as_deref()
+        .map(commands::prepare_target_dir)
+        .transpose()?;
+    let prepared = commands::prepare_build(&options.out, target_dir.as_deref(), isolation)
+        .map_err(|f| f.error)?;
+    match prepared.build(
+        &options.out,
+        &skeleton.package,
+        BuildOptions {
+            check: true,
+            json_messages: false,
+        },
+    ) {
+        Ok(_) => {
+            say!("cargo check 통과: {}", show_path(&options.out));
+            Ok(true)
+        }
+        Err(failure) => {
+            failure.error.print();
+            Ok(false)
+        }
+    }
+}

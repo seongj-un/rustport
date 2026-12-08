@@ -1,0 +1,2 @@
+# Two words: two lines on stdout, the count on stderr, exit 0.
+args = ["hi", "there"]

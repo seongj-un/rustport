@@ -347,6 +347,19 @@ fn compare_flags_each_wrong_field() {
                 let mismatches = case["mismatches"].as_array().unwrap();
                 assert_eq!(mismatches.len(), 1, "{}: {mismatches:?}", expect.name);
                 assert_eq!(mismatches[0]["field"], field, "{}", expect.name);
+                // out.txt has other contents, trash.txt was not deleted.
+                let kind = match path {
+                    Some("out.txt") => Some("content"),
+                    Some("trash.txt") => Some("not_deleted"),
+                    _ => None,
+                };
+                assert_eq!(
+                    mismatches[0].get("kind").and_then(Value::as_str),
+                    kind,
+                    "{}",
+                    expect.name
+                );
+                assert_eq!(case["error_reason"], Value::Null, "{}", expect.name);
                 assert_eq!(
                     mismatches[0].get("path").and_then(Value::as_str),
                     path,
@@ -531,6 +544,7 @@ fn compare_reports_a_timeout_as_error() {
     let report = parse_report(&out);
     let case = &report["cases"][0];
     assert_eq!(case["status"], "error");
+    assert_eq!(case["error_reason"], "timeout");
     assert_eq!(case["mismatches"], json!([]));
     assert_eq!(case["rust_ms"], Value::Null);
     assert!(
@@ -542,6 +556,49 @@ fn compare_reports_a_timeout_as_error() {
         started.elapsed() < Duration::from_secs(15),
         "the sleeping binary was not stopped"
     );
+}
+
+#[test]
+fn compare_names_why_a_case_is_an_error() {
+    // A case without expected/ next to one that passes: only the first is
+    // an error, and the report says it was never recorded.
+    let tmp = tempfile::tempdir().unwrap();
+    let sample = mini_sample(tmp.path(), "args = []\n");
+    record_ok(&sample);
+    let copied = sample.join("cases/unrecorded");
+    fsutil_copy(&sample.join("cases/main"), &copied);
+    fs::remove_dir_all(copied.join("expected")).unwrap();
+    let krate = mini_crate(tmp.path(), "good", &variant_main(GOOD));
+    let out = compare_json(&sample, &krate);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr_text(&out));
+    let report = parse_report(&out);
+    let by_name: Vec<(&str, &Value)> = report["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| (c["name"].as_str().unwrap(), &c["error_reason"]))
+        .collect();
+    assert_eq!(
+        by_name,
+        [
+            ("main", &Value::Null),
+            ("unrecorded", &json!("expected_missing"))
+        ]
+    );
+}
+
+/// Copies a case folder (files and folders only).
+fn fsutil_copy(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            fsutil_copy(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), target).unwrap();
+        }
+    }
 }
 
 #[test]
@@ -564,6 +621,7 @@ fn compare_reports_a_failed_build() {
     assert!(err.contains("  | "), "the cargo output is shown: {err}");
     let report = parse_report(&out);
     assert_eq!(report["cases"][0]["status"], "error");
+    assert_eq!(report["cases"][0]["error_reason"], "build_failed");
     assert_eq!(report["summary"], json!({"passed": 0, "total": 1}));
 }
 
@@ -601,6 +659,7 @@ fn compare_checks_crates_before_building_them() {
         assert!(err.contains(reason), "{err}");
         let report = parse_report(&out);
         assert_eq!(report["cases"][0]["status"], "error");
+        assert_eq!(report["cases"][0]["error_reason"], "crate_refused");
         assert_eq!(report["summary"], json!({"passed": 0, "total": 1}));
     }
     assert!(!marker.exists(), "the build script ran");
@@ -675,8 +734,9 @@ fn bad_input_exits_with_code_2_and_one_korean_line() {
 }
 
 #[test]
-fn convert_checks_arguments_then_stops() {
+fn convert_checks_its_input_before_converting() {
     let tmp = tempfile::tempdir().unwrap();
+    // A Python sample: not converted yet, and --out is not created.
     let sample = mini_sample(tmp.path(), "args = []\n");
     let out = rustport()
         .arg("convert")
@@ -685,10 +745,10 @@ fn convert_checks_arguments_then_stops() {
         .arg(tmp.path().join("out"))
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(out.status.code(), Some(2));
     let err = stderr_text(&out);
     assert!(
-        err.contains("0단계에서는 아직 변환을 지원하지 않습니다(언어: python)"),
+        err.contains("아직 TypeScript만 변환할 수 있습니다(언어: python)"),
         "{err}"
     );
     assert!(
@@ -703,28 +763,55 @@ fn convert_checks_arguments_then_stops() {
         .arg(&ts)
         .arg("--out")
         .arg(tmp.path().join("out"))
-        .output()
-        .unwrap();
-    assert!(
-        stderr_text(&out).contains("(언어: ts)"),
-        "{}",
-        stderr_text(&out)
-    );
-
-    let out = rustport()
-        .arg("convert")
-        .arg(&ts)
-        .arg("--out")
-        .arg(tmp.path().join("out"))
         .arg("--lang")
         .arg("c")
         .output()
         .unwrap();
+    assert_eq!(out.status.code(), Some(2));
     assert!(
         stderr_text(&out).contains("(언어: c)"),
         "{}",
         stderr_text(&out)
     );
+
+    // --out must be new, empty or an earlier output.
+    let busy = tmp.path().join("busy");
+    write(&busy.join("notes.txt"), "mine\n");
+    let out = rustport()
+        .arg("convert")
+        .arg(&ts)
+        .arg("--out")
+        .arg(&busy)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        stderr_text(&out).contains("비어 있지 않고"),
+        "{}",
+        stderr_text(&out)
+    );
+    assert_eq!(
+        fs::read_to_string(busy.join("notes.txt")).unwrap(),
+        "mine\n"
+    );
+
+    // A TypeScript project with an empty recording: the first request finds
+    // no answer, convert stops (exit 1) and says why in its report.
+    let replay = tmp.path().join("replay");
+    fs::create_dir(&replay).unwrap();
+    let out = rustport()
+        .arg("convert")
+        .arg(&ts)
+        .arg("--out")
+        .arg(tmp.path().join("out"))
+        .arg("--replay")
+        .arg(&replay)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", stderr_text(&out));
+    assert!(stdout_text(&out).contains("녹화된 응답이 없습니다"));
+    let report = fs::read_to_string(tmp.path().join("out/rustport-report.json")).unwrap();
+    assert!(report.contains("\"complete\": false"), "{report}");
 }
 
 #[test]

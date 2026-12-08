@@ -82,24 +82,64 @@ fn keys(value: &Value) -> BTreeSet<&str> {
         .collect()
 }
 
-/// The `compare --json` schema, version 1.
+/// `error_reason` values of schema version 2.
+pub const ERROR_REASONS: &[&str] = &[
+    "expected_missing",
+    "expected_invalid",
+    "setup_failed",
+    "crate_refused",
+    "build_failed",
+    "spawn_failed",
+    "timeout",
+    "output_too_large",
+    "workdir_invalid",
+    "run_failed",
+];
+
+/// `kind` values of file mismatches in schema version 2.
+pub const FILE_KINDS: &[&str] = &[
+    "missing",
+    "unexpected",
+    "content",
+    "not_deleted",
+    "wrongly_deleted",
+];
+
+/// The `compare --json` schema, version 2.
 pub fn assert_schema(report: &Value) {
     assert_eq!(
         keys(report),
         BTreeSet::from(["schema_version", "sample", "cases", "summary"])
     );
-    assert_eq!(report["schema_version"], 1);
+    assert_eq!(report["schema_version"], 2);
     assert!(report["sample"].is_string());
     let cases = report["cases"].as_array().expect("cases is an array");
     let mut passed = 0;
     for case in cases {
         assert_eq!(
             keys(case),
-            BTreeSet::from(["name", "status", "mismatches", "original_ms", "rust_ms"])
+            BTreeSet::from([
+                "name",
+                "status",
+                "error_reason",
+                "mismatches",
+                "original_ms",
+                "rust_ms"
+            ])
         );
         assert!(case["name"].is_string());
         let status = case["status"].as_str().expect("status is a string");
         assert!(["pass", "fail", "error"].contains(&status), "{status}");
+        match case["error_reason"].as_str() {
+            Some(reason) => {
+                assert_eq!(status, "error", "{case}");
+                assert!(ERROR_REASONS.contains(&reason), "{case}");
+            }
+            None => {
+                assert!(case["error_reason"].is_null(), "{case}");
+                assert_ne!(status, "error", "{case}");
+            }
+        }
         for field in ["original_ms", "rust_ms"] {
             let value = &case[field];
             assert!(
@@ -114,7 +154,12 @@ pub fn assert_schema(report: &Value) {
             let present = keys(m);
             assert!(present.contains("field"), "{m}");
             assert!(
-                present.is_subset(&BTreeSet::from(["field", "path", "first_diff_line"])),
+                present.is_subset(&BTreeSet::from([
+                    "field",
+                    "path",
+                    "kind",
+                    "first_diff_line"
+                ])),
                 "{m}"
             );
             let field = m["field"].as_str().expect("field is a string");
@@ -123,8 +168,15 @@ pub fn assert_schema(report: &Value) {
                 "{m}"
             );
             assert_eq!(m.get("path").is_some(), field == "file", "{m}");
+            assert_eq!(m.get("kind").is_some(), field == "file", "{m}");
             if let Some(path) = m.get("path") {
                 assert!(path.is_string(), "{m}");
+            }
+            if let Some(kind) = m.get("kind") {
+                let kind = kind.as_str().expect("kind is a string");
+                assert!(FILE_KINDS.contains(&kind), "{m}");
+                // Only differing contents have a first differing line.
+                assert_eq!(m.get("first_diff_line").is_some(), kind == "content", "{m}");
             }
             if let Some(line) = m.get("first_diff_line") {
                 assert!(line.as_u64().is_some_and(|n| n >= 1), "{m}");

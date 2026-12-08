@@ -23,9 +23,13 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24
+      # Pinned: the replayed conversion (tests/replay/ts-ledger) keys its
+      # recordings on the prompts; the recorded code was built and passed
+      # with this rustc, and compile-fix prompts quote rustc's messages, so
+      # CI uses the rustc the recording was made with (docs/convert.md).
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
-          toolchain: stable
+          toolchain: 1.100.0
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # Python 3.12 next to the runner's own python3 (PATH unchanged), for
@@ -44,6 +48,9 @@ jobs:
           cc --version | head -n 1
           uname -r
           cat /sys/kernel/security/lsm; echo
+      # The TypeScript frontend's pinned compiler (typescript 6.0.3).
+      - name: npm ci (TypeScript frontend)
+        run: npm ci --prefix frontends/ts
       - name: cargo fmt
         run: |
           cargo fmt --all --check
@@ -74,3 +81,9 @@ jobs:
         run: |
           target/debug/rustport record tests/fixtures/deps/sample --check
           target/debug/rustport compare tests/fixtures/deps/sample --rust tests/fixtures/deps/crate --target-dir target/deps
+      # The recorded real conversion, replayed (no model call), built and
+      # run confined, then compared on its own.
+      - name: rustport convert --replay (ts/ledger)
+        run: |
+          target/debug/rustport convert samples/ts/ledger --out "$RUNNER_TEMP/ledger-rs" --replay tests/replay/ts-ledger --target-dir target/convert
+          target/debug/rustport compare samples/ts/ledger --rust "$RUNNER_TEMP/ledger-rs" --target-dir target/convert

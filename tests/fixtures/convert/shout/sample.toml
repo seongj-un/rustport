@@ -1,0 +1,9 @@
+name = "shout"
+lang = "ts"
+description = "인자를 대문자와 느낌표로 바꿔 한 줄씩 쓰는 시험용 CLI(convert 검증 루프 시험용)"
+
+[original]
+run = ["node", "--disable-warning=ExperimentalWarning", "{src}/main.ts"]
+
+[rust]
+bin = "shout"

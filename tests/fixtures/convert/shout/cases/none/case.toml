@@ -1,0 +1,2 @@
+# No words: nothing on stdout, "0 words" on stderr, exit 1.
+args = []

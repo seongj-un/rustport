@@ -6,6 +6,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 
 use crate::commands::{self, CompareOptions};
+use crate::convert::{self, ConvertOptions};
 use crate::error::{EXIT_FAILED, EXIT_OK, Error};
 use crate::lang::Lang;
 use crate::text::escape_controls;
@@ -17,7 +18,9 @@ rustport: Python, TypeScript, C 프로그램을 Rust로 옮기고 원본과 똑�
 사용법:
   rustport record  <샘플 폴더> [--check] [--no-sandbox]
   rustport compare <샘플 폴더> --rust <크레이트 폴더> [--json] [--target-dir <폴더>] [--no-sandbox]
-  rustport convert <프로젝트 폴더> --out <폴더> [--lang ts|python|c]
+  rustport convert <프로젝트 폴더> --out <폴더> [--lang ts] [--model <이름>]
+                   [--record-llm <폴더> | --replay <폴더>] [--target-dir <폴더>]
+                   [--skeleton-only]
 
 명령:
   record   원본 프로그램으로 모든 케이스를 두 번씩 실행하고, 두 결과가 같은
@@ -27,11 +30,19 @@ rustport: Python, TypeScript, C 프로그램을 Rust로 옮기고 원본과 똑�
            expected/와 비교합니다.
            --json        결과를 JSON 객체 하나로 stdout에 씁니다(docs/samples.md).
            --target-dir  cargo 빌드 폴더. 주지 않으면 매번 새 임시 폴더에 빌드합니다.
-  convert  프로젝트를 Rust로 변환합니다. 0단계에서는 인자만 검사합니다.
-           --lang  생략하면 sample.toml이나 파일 확장자로 언어를 추정합니다.
+  convert  프로젝트의 src/를 Rust 크레이트로 변환해 --out 폴더에 씁니다
+           (docs/convert.md). 지금은 TypeScript만 지원합니다. 프로젝트가
+           샘플(sample.toml)이면 케이스를 모두 통과할 때까지 고칩니다.
+           --lang           생략하면 sample.toml이나 파일 확장자로 정합니다.
+           --model          함수를 채울 모델(기본 sonnet).
+           --record-llm     모델에 보낸 요청과 응답을 이 폴더에 남깁니다.
+           --replay         모델 대신 이 폴더의 녹화로 답합니다.
+           --skeleton-only  규칙으로 만든 뼈대만 쓰고 cargo check로 확인합니다.
+           격리를 쓸 수 없으면 변환하지 않습니다(--no-sandbox 없음).
 
 빌드와 실행은 Landlock 격리 안에서 합니다(docs/sandbox.md).
   --no-sandbox  격리 없이 실행합니다(자원 상한만 적용). 믿는 코드에만 쓰세요.
+                record와 compare에만 있습니다.
 
 종료 코드: 0 전부 통과, 1 불일치나 실행 실패, 2 사용법 오류(격리를 쓸 수 없어
 신뢰하지 않는 크레이트를 거절한 경우 포함)";
@@ -47,11 +58,7 @@ pub enum Command {
         no_sandbox: bool,
     },
     Compare(CompareOptions),
-    Convert {
-        project: PathBuf,
-        out: PathBuf,
-        lang: Option<Lang>,
-    },
+    Convert(ConvertOptions),
 }
 
 /// Options one subcommand accepts.
@@ -72,8 +79,15 @@ const COMPARE: Accepts = Accepts {
     positional: "샘플 폴더",
 };
 const CONVERT: Accepts = Accepts {
-    switches: &[],
-    values: &["--out", "--lang"],
+    switches: &["--skeleton-only"],
+    values: &[
+        "--out",
+        "--lang",
+        "--model",
+        "--record-llm",
+        "--replay",
+        "--target-dir",
+    ],
     positional: "변환할 프로젝트 폴더",
 };
 
@@ -161,11 +175,40 @@ pub fn parse(args: &[OsString]) -> Result<Command, Error> {
                     })?)
                 }
             };
-            Ok(Command::Convert {
+            let model = match values.remove("--model") {
+                None => convert::DEFAULT_MODEL.to_string(),
+                Some(model) => {
+                    let text = model.to_string_lossy().into_owned();
+                    let valid = text.len() <= 100
+                        && text
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_'));
+                    if !valid {
+                        return Err(Error::usage(format!(
+                            "--model 값이 모델 이름 형식이 아닙니다(영문, 숫자, -._): {}",
+                            escape_controls(&text)
+                        )));
+                    }
+                    text
+                }
+            };
+            let record_llm = values.remove("--record-llm").map(PathBuf::from);
+            let replay = values.remove("--replay").map(PathBuf::from);
+            if record_llm.is_some() && replay.is_some() {
+                return Err(Error::usage(
+                    "--record-llm과 --replay는 함께 쓸 수 없습니다",
+                ));
+            }
+            Ok(Command::Convert(ConvertOptions {
                 project: target,
                 out: PathBuf::from(out),
                 lang,
-            })
+                model,
+                record_llm,
+                replay,
+                target_dir: values.remove("--target-dir").map(PathBuf::from),
+                skeleton_only: has("--skeleton-only"),
+            }))
         }
     }
 }
@@ -248,10 +291,7 @@ pub fn run(args: &[OsString]) -> Result<u8, Error> {
             no_sandbox,
         } => commands::record(&sample, check, no_sandbox)?,
         Command::Compare(options) => commands::compare(&options)?,
-        Command::Convert { project, out, lang } => {
-            commands::convert(&project, &out, lang)?;
-            true
-        }
+        Command::Convert(options) => convert::convert(&options)?,
     };
     Ok(if passed { EXIT_OK } else { EXIT_FAILED })
 }
@@ -322,28 +362,69 @@ mod tests {
     }
 
     #[test]
-    fn parses_convert_and_its_language() {
+    fn parses_convert_and_its_options() {
+        let base = ConvertOptions {
+            project: "p".into(),
+            out: "o".into(),
+            lang: None,
+            model: "sonnet".into(),
+            record_llm: None,
+            replay: None,
+            target_dir: None,
+            skeleton_only: false,
+        };
         assert_eq!(
             parse_str(&["convert", "p", "--out", "o", "--lang", "ts"]).unwrap(),
-            Command::Convert {
-                project: "p".into(),
-                out: "o".into(),
-                lang: Some(Lang::Ts)
-            }
+            Command::Convert(ConvertOptions {
+                lang: Some(Lang::Ts),
+                ..base.clone()
+            })
         );
         assert_eq!(
             parse_str(&["convert", "p", "--out=o"]).unwrap(),
-            Command::Convert {
-                project: "p".into(),
-                out: "o".into(),
-                lang: None
-            }
+            Command::Convert(base.clone())
+        );
+        assert_eq!(
+            parse_str(&[
+                "convert",
+                "p",
+                "--out=o",
+                "--model",
+                "claude-sonnet-4-5",
+                "--replay",
+                "r",
+                "--target-dir",
+                "t",
+                "--skeleton-only"
+            ])
+            .unwrap(),
+            Command::Convert(ConvertOptions {
+                model: "claude-sonnet-4-5".into(),
+                replay: Some("r".into()),
+                target_dir: Some("t".into()),
+                skeleton_only: true,
+                ..base.clone()
+            })
         );
         assert!(
             usage(&["convert", "p", "--out", "o", "--lang", "go"])
                 .contains("지원하지 않는 언어: go")
         );
         assert!(usage(&["convert", "p"]).contains("--out 옵션이 필요합니다"));
+        assert!(usage(&["convert", "p", "--out=o", "--model", "a b"]).contains("모델 이름 형식"));
+        assert!(
+            usage(&[
+                "convert",
+                "p",
+                "--out=o",
+                "--replay",
+                "r",
+                "--record-llm",
+                "q"
+            ])
+            .contains("함께 쓸 수 없습니다")
+        );
+        assert!(usage(&["convert", "p", "--out=o", "--no-sandbox"]).contains("알 수 없는 옵션"));
     }
 
     #[test]
@@ -412,6 +493,10 @@ mod tests {
             "--no-sandbox",
             "--out",
             "--lang",
+            "--model",
+            "--record-llm",
+            "--replay",
+            "--skeleton-only",
         ] {
             assert!(HELP.contains(word), "{word}");
         }

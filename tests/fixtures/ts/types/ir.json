@@ -1,0 +1,825 @@
+{
+  "schema_version": 1,
+  "lang": "typescript",
+  "frontend": "typescript 6.0.3",
+  "modules": [
+    {
+      "file": "shapes.ts",
+      "imports": [],
+      "items": [
+        {
+          "item": "type_alias",
+          "name": "Color",
+          "exported": true,
+          "type_params": [],
+          "ty": {
+            "kind": "union",
+            "types": [
+              {
+                "kind": "literal",
+                "value": "red"
+              },
+              {
+                "kind": "literal",
+                "value": "green"
+              },
+              {
+                "kind": "literal",
+                "value": "blue"
+              }
+            ]
+          },
+          "snippet": {
+            "span": {
+              "line": 4,
+              "column": 1,
+              "end_line": 4
+            },
+            "source": "export type Color = \"red\" | \"green\" | \"blue\";"
+          }
+        },
+        {
+          "item": "type_alias",
+          "name": "Flag",
+          "exported": true,
+          "type_params": [],
+          "ty": {
+            "kind": "boolean"
+          },
+          "snippet": {
+            "span": {
+              "line": 5,
+              "column": 1,
+              "end_line": 5
+            },
+            "source": "export type Flag = true | false;"
+          }
+        },
+        {
+          "item": "type_alias",
+          "name": "Point",
+          "exported": false,
+          "type_params": [],
+          "ty": {
+            "kind": "object",
+            "fields": [
+              {
+                "name": "x",
+                "ty": {
+                  "kind": "number"
+                },
+                "optional": false,
+                "readonly": false
+              },
+              {
+                "name": "y",
+                "ty": {
+                  "kind": "number"
+                },
+                "optional": false,
+                "readonly": false
+              }
+            ]
+          },
+          "snippet": {
+            "span": {
+              "line": 6,
+              "column": 1,
+              "end_line": 6
+            },
+            "source": "type Point = { x: number; y: number };"
+          }
+        },
+        {
+          "item": "type_alias",
+          "name": "Shape",
+          "exported": true,
+          "type_params": [],
+          "ty": {
+            "kind": "union",
+            "types": [
+              {
+                "kind": "object",
+                "fields": [
+                  {
+                    "name": "kind",
+                    "ty": {
+                      "kind": "literal",
+                      "value": "circle"
+                    },
+                    "optional": false,
+                    "readonly": false
+                  },
+                  {
+                    "name": "center",
+                    "ty": {
+                      "kind": "named",
+                      "name": "Point",
+                      "file": "shapes.ts",
+                      "args": []
+                    },
+                    "optional": false,
+                    "readonly": false
+                  },
+                  {
+                    "name": "radius",
+                    "ty": {
+                      "kind": "number"
+                    },
+                    "optional": false,
+                    "readonly": false
+                  }
+                ]
+              },
+              {
+                "kind": "object",
+                "fields": [
+                  {
+                    "name": "kind",
+                    "ty": {
+                      "kind": "literal",
+                      "value": "rect"
+                    },
+                    "optional": false,
+                    "readonly": false
+                  },
+                  {
+                    "name": "corner",
+                    "ty": {
+                      "kind": "named",
+                      "name": "Point",
+                      "file": "shapes.ts",
+                      "args": []
+                    },
+                    "optional": false,
+                    "readonly": false
+                  },
+                  {
+                    "name": "size",
+                    "ty": {
+                      "kind": "tuple",
+                      "elements": [
+                        {
+                          "kind": "number"
+                        },
+                        {
+                          "kind": "number"
+                        }
+                      ]
+                    },
+                    "optional": false,
+                    "readonly": false
+                  }
+                ]
+              }
+            ]
+          },
+          "snippet": {
+            "span": {
+              "line": 8,
+              "column": 1,
+              "end_line": 10
+            },
+            "source": "export type Shape =\n  | { kind: \"circle\"; center: Point; radius: number }\n  | { kind: \"rect\"; corner: Point; size: [number, number] };"
+          }
+        },
+        {
+          "item": "interface",
+          "name": "Style",
+          "exported": true,
+          "type_params": [],
+          "fields": [
+            {
+              "name": "color",
+              "ty": {
+                "kind": "named",
+                "name": "Color",
+                "file": "shapes.ts",
+                "args": []
+              },
+              "optional": false,
+              "readonly": false
+            },
+            {
+              "name": "width",
+              "ty": {
+                "kind": "number"
+              },
+              "optional": true,
+              "readonly": false
+            },
+            {
+              "name": "label",
+              "ty": {
+                "kind": "union",
+                "types": [
+                  {
+                    "kind": "string"
+                  },
+                  {
+                    "kind": "null"
+                  }
+                ]
+              },
+              "optional": false,
+              "readonly": false
+            },
+            {
+              "name": "tags",
+              "ty": {
+                "kind": "array",
+                "element": {
+                  "kind": "string"
+                }
+              },
+              "optional": false,
+              "readonly": false
+            },
+            {
+              "name": "extra",
+              "ty": {
+                "kind": "record",
+                "key": {
+                  "kind": "string"
+                },
+                "value": {
+                  "kind": "number"
+                }
+              },
+              "optional": false,
+              "readonly": false
+            }
+          ],
+          "snippet": {
+            "span": {
+              "line": 12,
+              "column": 1,
+              "end_line": 18
+            },
+            "source": "export interface Style {\n  color: Color;\n  width?: number;\n  label: string | null;\n  tags: readonly string[];\n  extra: Record<string, number>;\n}"
+          }
+        },
+        {
+          "item": "type_alias",
+          "name": "Pair",
+          "exported": true,
+          "type_params": [
+            "T"
+          ],
+          "ty": {
+            "kind": "object",
+            "fields": [
+              {
+                "name": "first",
+                "ty": {
+                  "kind": "type_param",
+                  "name": "T"
+                },
+                "optional": false,
+                "readonly": false
+              },
+              {
+                "name": "second",
+                "ty": {
+                  "kind": "type_param",
+                  "name": "T"
+                },
+                "optional": false,
+                "readonly": false
+              }
+            ]
+          },
+          "snippet": {
+            "span": {
+              "line": 20,
+              "column": 1,
+              "end_line": 20
+            },
+            "source": "export type Pair<T> = { first: T; second: T };"
+          }
+        },
+        {
+          "item": "type_alias",
+          "name": "Mapper",
+          "exported": true,
+          "type_params": [
+            "T",
+            "U"
+          ],
+          "ty": {
+            "kind": "function",
+            "params": [
+              {
+                "name": "value",
+                "ty": {
+                  "kind": "type_param",
+                  "name": "T"
+                },
+                "optional": false,
+                "rest": false,
+                "default": null,
+                "pattern": null,
+                "mutated": false
+              },
+              {
+                "name": "index",
+                "ty": {
+                  "kind": "number"
+                },
+                "optional": false,
+                "rest": false,
+                "default": null,
+                "pattern": null,
+                "mutated": false
+              }
+            ],
+            "returns": {
+              "kind": "type_param",
+              "name": "U"
+            }
+          },
+          "snippet": {
+            "span": {
+              "line": 21,
+              "column": 1,
+              "end_line": 21
+            },
+            "source": "export type Mapper<T, U> = (value: T, index: number) => U;"
+          }
+        },
+        {
+          "item": "type_alias",
+          "name": "Mixed",
+          "exported": true,
+          "type_params": [],
+          "ty": {
+            "kind": "union",
+            "types": [
+              {
+                "kind": "string"
+              },
+              {
+                "kind": "number"
+              }
+            ]
+          },
+          "snippet": {
+            "span": {
+              "line": 22,
+              "column": 1,
+              "end_line": 22
+            },
+            "source": "export type Mixed = string | number;"
+          }
+        },
+        {
+          "item": "type_alias",
+          "name": "Picked",
+          "exported": true,
+          "type_params": [],
+          "ty": {
+            "kind": "object",
+            "fields": [
+              {
+                "name": "color",
+                "ty": {
+                  "kind": "named",
+                  "name": "Color",
+                  "file": "shapes.ts",
+                  "args": []
+                },
+                "optional": false,
+                "readonly": false
+              },
+              {
+                "name": "label",
+                "ty": {
+                  "kind": "union",
+                  "types": [
+                    {
+                      "kind": "string"
+                    },
+                    {
+                      "kind": "null"
+                    }
+                  ]
+                },
+                "optional": false,
+                "readonly": false
+              }
+            ]
+          },
+          "snippet": {
+            "span": {
+              "line": 23,
+              "column": 1,
+              "end_line": 23
+            },
+            "source": "export type Picked = Pick<Style, \"label\" | \"color\">;"
+          }
+        },
+        {
+          "item": "const",
+          "name": "palette",
+          "exported": true,
+          "ty": {
+            "kind": "map",
+            "key": {
+              "kind": "named",
+              "name": "Color",
+              "file": "shapes.ts",
+              "args": []
+            },
+            "value": {
+              "kind": "named",
+              "name": "Style",
+              "file": "shapes.ts",
+              "args": []
+            }
+          },
+          "literal": null,
+          "snippet": {
+            "span": {
+              "line": 25,
+              "column": 1,
+              "end_line": 25
+            },
+            "source": "export const palette = new Map<Color, Style>();"
+          }
+        },
+        {
+          "item": "const",
+          "name": "seen",
+          "exported": true,
+          "ty": {
+            "kind": "set",
+            "element": {
+              "kind": "string"
+            }
+          },
+          "literal": null,
+          "snippet": {
+            "span": {
+              "line": 26,
+              "column": 1,
+              "end_line": 26
+            },
+            "source": "export const seen = new Set<string>();"
+          }
+        },
+        {
+          "item": "const",
+          "name": "PATTERN",
+          "exported": true,
+          "ty": {
+            "kind": "regexp"
+          },
+          "literal": null,
+          "snippet": {
+            "span": {
+              "line": 27,
+              "column": 1,
+              "end_line": 27
+            },
+            "source": "export const PATTERN = /^[a-z]+$/;"
+          }
+        },
+        {
+          "item": "const",
+          "name": "LIMIT",
+          "exported": true,
+          "ty": {
+            "kind": "literal",
+            "value": -42
+          },
+          "literal": -42,
+          "snippet": {
+            "span": {
+              "line": 28,
+              "column": 1,
+              "end_line": 28
+            },
+            "source": "export const LIMIT = -42;"
+          }
+        },
+        {
+          "item": "const",
+          "name": "GREETING",
+          "exported": true,
+          "ty": {
+            "kind": "literal",
+            "value": "hello\nworld"
+          },
+          "literal": "hello\nworld",
+          "snippet": {
+            "span": {
+              "line": 29,
+              "column": 1,
+              "end_line": 30
+            },
+            "source": "export const GREETING = `hello\nworld`;"
+          }
+        },
+        {
+          "item": "function",
+          "name": "area",
+          "exported": true,
+          "type_params": [],
+          "params": [
+            {
+              "name": "shape",
+              "ty": {
+                "kind": "named",
+                "name": "Shape",
+                "file": "shapes.ts",
+                "args": []
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            }
+          ],
+          "returns": {
+            "kind": "number"
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": false,
+          "snippet": {
+            "span": {
+              "line": 32,
+              "column": 1,
+              "end_line": 39
+            },
+            "source": "export function area(shape: Shape): number {\n  switch (shape.kind) {\n    case \"circle\":\n      return Math.PI * shape.radius ** 2;\n    case \"rect\":\n      return shape.size[0] * shape.size[1];\n  }\n}"
+          }
+        },
+        {
+          "item": "function",
+          "name": "swap",
+          "exported": true,
+          "type_params": [
+            "T"
+          ],
+          "params": [
+            {
+              "name": "pair",
+              "ty": {
+                "kind": "named",
+                "name": "Pair",
+                "file": "shapes.ts",
+                "args": [
+                  {
+                    "kind": "type_param",
+                    "name": "T"
+                  }
+                ]
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            }
+          ],
+          "returns": {
+            "kind": "named",
+            "name": "Pair",
+            "file": "shapes.ts",
+            "args": [
+              {
+                "kind": "type_param",
+                "name": "T"
+              }
+            ]
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": true,
+          "throws": false,
+          "snippet": {
+            "span": {
+              "line": 41,
+              "column": 1,
+              "end_line": 41
+            },
+            "source": "export const swap = <T>(pair: Pair<T>): Pair<T> => ({ first: pair.second, second: pair.first });"
+          }
+        },
+        {
+          "item": "function",
+          "name": "countUp",
+          "exported": true,
+          "type_params": [],
+          "params": [
+            {
+              "name": "limit",
+              "ty": {
+                "kind": "number"
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            }
+          ],
+          "returns": {
+            "kind": "generator",
+            "element": {
+              "kind": "number"
+            }
+          },
+          "generator": true,
+          "is_async": false,
+          "arrow": false,
+          "throws": false,
+          "snippet": {
+            "span": {
+              "line": 43,
+              "column": 1,
+              "end_line": 45
+            },
+            "source": "export function* countUp(limit: number): Generator<number> {\n  for (let i = 0; i < limit; i++) yield i;\n}"
+          }
+        },
+        {
+          "item": "function",
+          "name": "describe",
+          "exported": true,
+          "type_params": [],
+          "params": [
+            {
+              "name": "style",
+              "ty": {
+                "kind": "named",
+                "name": "Style",
+                "file": "shapes.ts",
+                "args": []
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            },
+            {
+              "name": "scale",
+              "ty": {
+                "kind": "number"
+              },
+              "optional": false,
+              "rest": false,
+              "default": "1",
+              "pattern": null,
+              "mutated": false
+            },
+            {
+              "name": "notes",
+              "ty": {
+                "kind": "array",
+                "element": {
+                  "kind": "string"
+                }
+              },
+              "optional": false,
+              "rest": true,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            }
+          ],
+          "returns": {
+            "kind": "string"
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": false,
+          "snippet": {
+            "span": {
+              "line": 47,
+              "column": 1,
+              "end_line": 50
+            },
+            "source": "export function describe(style: Style, scale = 1, ...notes: string[]): string {\n  const width = (style.width ?? 1) * scale;\n  return [style.color, String(width), style.label ?? \"-\", ...notes].join(\" \");\n}"
+          }
+        },
+        {
+          "item": "function",
+          "name": "lengthOf",
+          "exported": true,
+          "type_params": [],
+          "params": [
+            {
+              "name": "arg0",
+              "ty": {
+                "kind": "named",
+                "name": "Pair",
+                "file": "shapes.ts",
+                "args": [
+                  {
+                    "kind": "string"
+                  }
+                ]
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": "{ first, second }",
+              "mutated": false
+            }
+          ],
+          "returns": {
+            "kind": "number"
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": true,
+          "throws": false,
+          "snippet": {
+            "span": {
+              "line": 52,
+              "column": 1,
+              "end_line": 52
+            },
+            "source": "export const lengthOf = ({ first, second }: Pair<string>): number => first.length + second.length;"
+          }
+        },
+        {
+          "item": "function",
+          "name": "mapAll",
+          "exported": true,
+          "type_params": [
+            "T",
+            "U"
+          ],
+          "params": [
+            {
+              "name": "values",
+              "ty": {
+                "kind": "array",
+                "element": {
+                  "kind": "type_param",
+                  "name": "T"
+                }
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            },
+            {
+              "name": "f",
+              "ty": {
+                "kind": "named",
+                "name": "Mapper",
+                "file": "shapes.ts",
+                "args": [
+                  {
+                    "kind": "type_param",
+                    "name": "T"
+                  },
+                  {
+                    "kind": "type_param",
+                    "name": "U"
+                  }
+                ]
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            }
+          ],
+          "returns": {
+            "kind": "array",
+            "element": {
+              "kind": "type_param",
+              "name": "U"
+            }
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": false,
+          "snippet": {
+            "span": {
+              "line": 54,
+              "column": 1,
+              "end_line": 56
+            },
+            "source": "export function mapAll<T, U>(values: T[], f: Mapper<T, U>): U[] {\n  return values.map(f);\n}"
+          }
+        }
+      ],
+      "statements": []
+    }
+  ],
+  "unsupported": []
+}

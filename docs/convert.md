@@ -1,0 +1,196 @@
+# 변환(`rustport convert`)
+
+`rustport convert <프로젝트> --out <폴더>`는 TypeScript 프로젝트의 `src/`를 Rust 크레이트로 옮깁니다. 규칙이 뼈대(타입, 구조체, 함수 시그니처)를 만들고, 함수 본문은 LLM이 채웁니다. 프로젝트가 샘플(`sample.toml`이 있는 폴더)이면 케이스를 모두 통과할 때까지 빌드 오류와 케이스 차이를 모델에 돌려줍니다.
+
+```sh
+target/debug/rustport convert samples/ts/ledger --out /tmp/ledger-rs --target-dir target/convert
+target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-dir target/samples
+```
+
+- 종료 코드: 0 변환 완료(빌드 성공, 실패한 함수 0개, 샘플이면 케이스 전부 통과), 1 미완료(보고서에 이유), 2 사용법 오류(Landlock을 쓸 수 없는 경우 포함)
+- 출력: `--out` 폴더의 크레이트(`Cargo.toml`, `src/`)와 보고서 `rustport-report.json`, stdout의 요약
+- `--out`은 새 폴더, 빈 폴더, 또는 이전 변환 결과(`rustport-report.json`이 있는 폴더)만 받습니다. 이전 결과면 `Cargo.toml`, `src/`, 보고서만 지우고 다시 씁니다.
+
+## 옵션
+
+- `--lang ts`: 생략하면 `sample.toml`의 `lang`, 그다음 파일 확장자로 정합니다. 지금은 TypeScript만 변환합니다.
+- `--model <이름>`: 함수를 채울 모델. 기본 `sonnet`.
+- `--record-llm <폴더>`: 모델에 보낸 요청과 응답을 요청마다 파일 하나로 남깁니다(`src/llm.rs`의 `ReplayBackend` 형식). 새 폴더나 빈 폴더만 받습니다. 한 실행에서 같은 요청이 두 번 나오면 처음 녹화가 둘 다에 답하므로, 두 응답이 다르면 재현할 수 없어 멈춥니다.
+- `--replay <폴더>`: 모델 대신 녹화로 답합니다. 녹화에 없는 요청이 나오면 거기서 멈춥니다. 시험과 CI는 이 방식만 씁니다.
+- `--target-dir <폴더>`: 생성 크레이트의 cargo 빌드 폴더. 주지 않으면 변환 한 번 동안 쓰는 임시 폴더를 만듭니다. 규칙은 `compare --target-dir`과 같습니다(`docs/samples.md`).
+- `--skeleton-only`: 모델을 부르지 않고 `todo!()` 본문의 뼈대만 쓴 뒤 격리 안에서 `cargo check`로 확인합니다. 뼈대가 컴파일되지 않으면 규칙의 버그입니다.
+- `--no-sandbox`는 없습니다. 변환 결과는 LLM이 쓴 코드라 항상 격리 안에서 빌드하고 실행합니다(`docs/sandbox.md`). Landlock을 쓸 수 없으면 변환하지 않습니다.
+
+## 입력
+
+변환이 읽는 것은 `sample.toml`의 언어와 `<프로젝트>/src`뿐입니다. 샘플의 `reference-rust/`는 읽지 않고, 프로젝트 폴더의 다른 파일도 훑지 않습니다. 검증 단계는 `cases/`의 케이스 정의와 기대 결과를 `compare`와 같은 엔진으로만 씁니다. 그래서 모델이 보는 정답 정보는 실패한 케이스의 차이뿐입니다.
+
+## 단계
+
+1. **프런트엔드**: `frontends/ts/extract.mjs`가 TypeScript 컴파일러 API(6.0.3 고정, 타입 검사기 포함)로 `src/`를 읽어 중간 표현을 냅니다(`docs/ir.md`). 실행하려면 먼저 `npm ci --prefix frontends/ts`가 필요합니다.
+2. **뼈대(규칙)** `src/skeleton/`: TypeScript 파일마다 Rust 모듈 하나, 타입 선언, 함수 시그니처, 런타임 `src/js.rs`, 예외 `src/thrown.rs`, `src/main.rs`.
+3. **채우기(LLM)** `src/fill/`: 모듈마다 요청 하나로 그 모듈의 함수를 받고, 함수 하나씩 검사합니다.
+4. **검증 루프** `src/verify/`: 격리 안 빌드, 컴파일 오류를 함수별로 돌려주기, 케이스 실행과 차이 돌려주기.
+5. **보고서**: `rustport-report.json`과 stdout 요약.
+
+## 뼈대 규칙
+
+### 모듈과 이름
+
+- `a/b.ts`는 `src/a_b.rs`가 됩니다. Rust나 뼈대가 쓰는 이름(`main`, `js`, `thrown`, `lib`, `std` 등)은 `_ts`를 붙입니다(`main.ts`는 `main_ts`).
+- 함수, 메서드, 변수 이름은 snake_case, 타입은 PascalCase, 리터럴 상수는 SCREAMING_SNAKE_CASE입니다. Rust 예약어와 겹치면 `_`를 붙입니다.
+- import는 `use crate::<모듈>::{...}`가 됩니다. 별칭 import는 `as`로 옮깁니다. `node:fs` 같은 런타임 모듈은 `src/js.rs`가 대신합니다.
+
+### 타입
+
+| TypeScript | Rust |
+|---|---|
+| `number` | `f64` (정수로만 쓰여도 v1은 `f64`) |
+| `string`, 문자열 리터럴 | `String` |
+| `boolean` | `bool` |
+| `void`, `never` | `()` |
+| `T[]`, `readonly T[]` | `Vec<T>` |
+| `[A, B]` | `(A, B)` |
+| `Map<K, V>`, `Record<K, V>` | `IndexMap<K, V>` (넣은 순서 유지) |
+| `Set<T>` | `IndexSet<T>` |
+| `T \| null`, `T \| undefined`, 선택 필드 `x?: T` | `Option<T>` |
+| 문자열 리터럴 유니언 `"a" \| "b"` | `enum` (`as_str`, `parse`, `ALL`, `Display`, 문자열 순서 비교) |
+| 숫자 리터럴 유니언, 불리언 리터럴 유니언 | `f64`, `bool` |
+| 공통 판별 필드를 가진 객체 유니언 | `#[serde(tag = "...")]` `enum` (판별 필드와 공통 필드 접근 메서드) |
+| interface, 객체 type alias, 익명 객체 타입, `Pick`, 교차 타입 | `struct` (익명이면 쓰이는 자리 이름으로 짓습니다: `Summary.period`는 `SummaryPeriod`) |
+| class | `struct` + `impl` (`#name` 필드만 JSON에서 빠짐. TypeScript의 `private`는 컴파일 때만 있는 표시라 `JSON.stringify`가 출력하므로 그대로 둠) |
+| `Error`를 상속한 class | `name`, `message` 필드를 가진 `struct`, `Exception`의 변형 하나 |
+| 함수 타입 `(a: A) => R` | `Rc<dyn Fn(&A) -> R>` |
+| `RegExp` | `regex::Regex` |
+| `unknown`, `any` | 매개변수에서는 `&impl serde::Serialize`, 다른 자리에서는 옮기지 못함 |
+
+- 필드 이름이 바뀌면 `#[serde(rename = "...")]`로 JSON 이름을 지킵니다. `undefined`가 될 수 있는 선택 필드는 `skip_serializing_if`로 JSON에서 빠지고, `null`이 될 수 있는 필드는 `null`로 나옵니다.
+- 모든 타입은 `Debug`, `Clone`을 받고, 가능한 경우 `PartialEq`, `serde::Serialize`, `Copy`, `Eq`, `Hash`를 받습니다.
+- 매개변수는 `Copy`가 아닌 값을 빌립니다(`&str`, `&[T]`, `&T`). 함수 안에서 바꾸는 매개변수는 `&mut`입니다. 선택 매개변수와 기본값이 있는 매개변수는 `Option`입니다.
+- 던질 수 있는 함수(본문에 `throw`가 있거나, 던질 수 있는 함수를 부르는 함수)는 `Result<T, Exception>`을 돌려줍니다.
+- 메서드는 `this`를 바꾸면 `&mut self`, 아니면 `&self`, `static`이면 받는 값이 없습니다. `this`를 바꾸는 메서드가 클래스 인스턴스를 돌려주면 `&mut T`를 돌려줍니다(JavaScript에서는 저장된 객체 자체가 나가므로).
+
+### 규칙이 옮기지 못하는 것
+
+다음은 시그니처를 규칙으로 정하지 못합니다. 그 함수는 모델이 시그니처까지 통째로 쓰고, 이유는 보고서의 `notes`와 함수별 `unmapped`에 남습니다.
+
+- 제네릭 함수(타입 매개변수의 제약이 중간 표현에 없음)
+- `async` 함수
+- `bigint`, `null`/`undefined`만인 타입, 서로 다른 타입의 유니언(판별 필드 없는 객체 유니언, `string | number` 등)
+- 키가 해시할 수 없는 타입인 `Map`/`Set`
+- 반환 타입이 `unknown`/`any`인 함수
+
+중간 표현의 `unsupported` 목록(프런트엔드가 표현하지 못한 구문)도 보고서 `notes`에 그대로 남습니다.
+
+### 함수 자리
+
+- 함수, 메서드, 생성자, 리터럴이 아닌 상수, 모듈의 최상위 문장이 각각 자리 하나입니다.
+- 문자열, 숫자, 불리언 리터럴 상수는 `pub const`입니다. 그 밖의 상수는 값을 돌려주는 함수(`COMMANDS`는 `commands()`)이고, 읽힐 때마다 다시 계산됩니다. 함수를 담은 상수(`const isCommand = oneOf(...)`)는 그 함수 자체입니다.
+- 어떤 코드가 상수를 그 자리에서 바꾸면(`seen.add(x)`, `push`, `set`, `delete`, `sort` 같은 메서드 호출, `totals[k] = v`, `stats.n += 1`) 읽을 때마다 새로 계산해서는 안 됩니다. 이런 상수는 스레드 로컬 `thread_local! { pub static SEEN_STATE: RefCell<T> = RefCell::new(seen()); }`에 두고, 함수 `seen()`은 처음 값만 만듭니다. 모델은 이 상수를 `SEEN_STATE.with_borrow(..)`와 `with_borrow_mut(..)`로만 읽고 바꿉니다. 이 상수를 가져오는 다른 모듈도 `SEEN_STATE`를 함께 가져옵니다. 바꾸는지는 모든 모듈의 원문에서 이름 뒤의 메서드 호출과 대입으로 판단합니다. 같은 이름의 지역 변수가 있으면 바꾸는 것으로 볼 수 있는데, 공유해도 결과는 같습니다.
+- 런타임 `js`의 `to_fixed`는 0으로 반올림되는 음수의 부호를 남깁니다(`(-0.0001).toFixed(2)`는 `"-0.00"`, `-0`만 `"0.00"`). `json_parse` 오류는 V8 문구(`Unexpected end of JSON input`, `Unexpected token 'h', "hello" is not valid JSON`, `Unexpected non-whitespace character after JSON at position 7 (line 1 column 8)`, `Expected property name or '}' in JSON at position 1 (line 1 column 2)`)로, `read_file_utf8`과 `write_file` 오류는 Node 문구(`ENOENT: no such file or directory, open 'x'`, `EACCES: permission denied, open 'x'`, `EISDIR: illegal operation on a directory, read`)로 맞춥니다. 그 밖의 JSON 구문 오류는 같은 형식이지만 위치가 V8과 다를 수 있습니다.
+- 생성자가 없는 클래스의 `new()`는 필드 초기값이 모두 단순한 리터럴(`[]`, `new Map()`, 숫자, 문자열, `null`)이면 규칙이 씁니다.
+- 모듈의 최상위 문장은 `pub fn module_init()`이고, `main`이 import 순서대로 부른 뒤 `process.exitCode`로 끝냅니다.
+- 생성 크레이트 루트에는 `#![forbid(unsafe_code)]`가 있습니다.
+
+### 런타임 `src/js.rs`
+
+JavaScript와 같은 결과를 내야 하는 동작을 모은 고정 모듈입니다. 모든 생성 크레이트에 그대로 들어가고, rustport의 시험이 같은 파일을 검사합니다.
+
+- 숫자: `number_to_string`(`String(n)`), `to_fixed`, `parse_number`(`Number(s)`), `parse_int`, `parse_float`, `math_round`, `ordering`(비교 함수 결과를 `Ordering`으로), `to_int32`
+- 문자열: UTF-16 길이 `len`, `slice`, `pad_start`, `pad_end`, `trim` 계열, 문자열 비교 `compare_strings`
+- JSON: `json_stringify`(들여쓰기, 필드 순서, `undefined` 생략, 숫자 표기), `json_quote`, `json_parse`
+- 프로세스: `argv`, `stdout_write`, `stderr_write`, `console_log`, `console_error`, `set_exit_code`, `exit_code`, `exit`
+- 파일: `read_file_utf8`, `read_stdin_utf8`, `write_file`, `exists`
+
+## 채우기와 응답 검사
+
+- 요청은 모듈마다 하나입니다. 프롬프트에는 뼈대 전체(타입과 시그니처, 본문 생략), 런타임 개요, 그 모듈의 TypeScript 원문, 채울 함수 목록이 들어갑니다. 원문과 프롬프트는 `claude`의 stdin으로 가고, 시스템 프롬프트에는 고정 규칙만 들어갑니다(인자는 같은 계정의 다른 프로세스가 볼 수 있음).
+- 프롬프트에는 환경 변수, 홈 경로, 자격 정보를 넣지 않습니다. 컴파일 오류는 `src/` 안 위치만 남기고 표준 라이브러리 경로는 뺍니다. 케이스 차이에서는 홈 폴더 경로를 `~`로 바꿉니다.
+- 응답의 Rust 코드 블록을 `syn`으로 읽고, 함수마다 다음을 검사합니다. 걸리면 그 함수만 받지 않고 이유와 함께 다시 묻습니다.
+  - 규칙이 정한 시그니처와 토큰 단위로 같아야 합니다(받는 값, 매개변수 이름과 타입, 반환 타입). 경로는 마지막 이름만 비교합니다(`crate::cli::SortKey`와 들여온 `SortKey`, `regex::Regex`와 `Regex`는 같은 타입). 비교 전에 매개변수 바인딩과 값으로 받는 `self`의 `mut`, 마지막 매개변수 뒤 쉼표를 지우고, `impl` 안에서는 `Self`를 그 타입 이름으로 바꿉니다. 거절할 때는 뼈대의 시그니처와 응답의 시그니처를 함께 보여 줍니다. `pub`이 빠졌으면 붙입니다.
+  - `use` 줄은 이름 하나씩으로 나누고, 모듈에 이미 있는 이름(뼈대의 import, 모듈의 타입과 함수)을 들여오는 줄은 뺍니다.
+  - `unsafe`, `extern`을 쓰지 않습니다.
+  - 경로의 첫 이름이 `std`, `core`, `alloc`, 허용 크레이트(`indexmap`, `regex`, `serde`, `serde_json`, `clap`), 이 크레이트의 모듈, `use`로 들여온 이름, 기본 타입이 아니면 거절합니다.
+  - `std::process`는 종료(`exit`, `abort`, `ExitCode`)만 됩니다. `process` 뒤의 경로 이름으로 판단하므로, 모듈을 다른 이름으로 들여오는 것(`use std::process as p;`)도 거절합니다. `std::net`과 소켓 타입은 안 됩니다.
+  - 매크로 정의(`macro_rules!`, `macro`)는 어디에 있든 거절합니다. 매크로는 인자로 경로를 조립할 수 있어서(`std::$m::$c`와 `start!(process, Command)`) 위 경로 검사를 피할 수 있기 때문입니다. 빌드 전 크레이트 검사도 `std::`, `core::`, `alloc::` 뒤에 매크로 변수가 오는 경로와, 매크로 인자로 넘긴 `process`를 거절합니다.
+  - 본문에 `todo!`나 `unimplemented!`가 있으면 받지 않습니다. 옮기지 않은 함수가 LLM이 쓴 함수로 세어지지 않게 하기 위해서입니다.
+  - 원본 TypeScript 함수가 파일을 쓰지 않으면(`writeFileSync` 등이 없으면) 파일을 쓰거나 지우는 호출(`fs::write`, `File::create`, `OpenOptions`, `remove_file`, `js::write_file` 등)을 거절합니다.
+  - 규칙이 쓴 함수, 이번에 묻지 않은 함수, `mod`, `extern crate`, `static mut`, 뼈대 타입의 트레이트 구현은 받지 않습니다. 보조 함수, 보조 타입, 상수, 뼈대 타입에 더하는 메서드, `use`는 같은 검사를 거쳐 받습니다.
+- 빌드 전에는 크레이트 전체를 `docs/sandbox.md`의 신뢰하지 않는 크레이트 검사(허용 목록 밖 의존성, `build.rs`, `std::process` 등)로 한 번 더 검사합니다.
+
+## 검증 루프
+
+1. 모듈마다 함수를 받습니다. 받지 못한 함수는 모듈 단위로 다시 묻습니다(최대 3번).
+2. 격리 안에서 `cargo build --release`를 JSON 메시지로 돌립니다. 모델이 더한 `use` 줄에서 난 오류(이미 있는 이름을 다시 들여옴, 없는 경로)는 그 줄을 빼고 모델에 묻지 않고 다시 빌드합니다. 다른 오류는 기본 위치가 든 함수(또는 보조 코드)를 찾아, 모듈마다 요청 하나로 그 함수들을 고치게 합니다. 함수 하나는 컴파일 오류로 최대 3번 다시 묻고, 그래도 안 되면 `todo!()`로 돌리고 실패로 셉니다. 케이스 수정(3단계)에서 다시 쓴 함수는 새 코드이므로 이 횟수를 0부터 다시 셉니다(케이스 수정이 3라운드라서 함수 하나가 받는 컴파일 수정은 최대 12번). 모델이 쓰지 않은 코드에서 오류가 나면 규칙의 버그라 바로 멈추고 그 오류를 보고서 `notes`에 남깁니다. 뼈대가 만든 코드(함수 밖), 규칙이 쓴 본문, 모델이 채우지 않은(`todo!()`) 함수의 시그니처가 여기에 해당합니다. 모델에 물어도 고칠 수 없고 같은 빌드만 되풀이되기 때문입니다.
+3. 빌드가 되면 샘플의 케이스를 `compare`와 같은 방식으로 실행합니다. 실패한 케이스(최대 6개)의 인자, stdin, 작업 폴더 파일 이름, stdout/stderr/종료 코드/파일 차이를 Rust 코드 전체, TypeScript 원문 전체와 함께 보내고, 고친 함수만 받습니다. 이 수정은 최대 3라운드이고, 매번 2단계부터 다시 합니다.
+4. 케이스를 가장 많이 통과한 상태(같으면 나중 것)를 보관합니다. 마지막 수정 뒤 빌드가 되지 않거나 통과한 케이스가 줄면 그 상태로 되돌려 크레이트를 쓰고, 보고서의 `compare`와 `build_ok`도 그 상태를 적습니다. 되돌렸다는 것은 `notes`에 남습니다. 그래서 디스크의 크레이트와 보고서는 늘 같은 코드를 설명합니다.
+
+## 상한
+
+- 변환 한 번의 LLM 호출: 40회. 닿으면 멈추고 보고서에 남깁니다.
+- 함수 하나의 컴파일 오류 재시도: 3회. 비교 실패 수정 라운드: 3회.
+- 사용 한도 오류(429)나 다른 모델 호출 실패가 나면 다시 시도하지 않고 바로 멈춥니다. 봇들이 같은 구독 한도를 쓰기 때문입니다.
+
+## 보고서 `rustport-report.json`
+
+ledger 실제 변환(녹화한 회차)의 보고서에서 목록 일부를 줄인 것입니다.
+
+```json
+{
+  "schema_version": 1,
+  "package": "ledger",
+  "complete": true,
+  "limits": {"max_calls": 40, "compile_retries": 3, "fix_rounds": 3},
+  "counts": {"functions": 42, "rules": 1, "llm": 41, "failed": 0},
+  "build_ok": true,
+  "builds": 2,
+  "compare": {"passed": 19, "total": 19, "failing": []},
+  "unsafe_count": 0,
+  "original_ms": 3230.2,
+  "rust_ms": 73.9,
+  "llm": {
+    "model": "sonnet", "replay": false, "calls": 4, "limit": 40,
+    "usage": {"input_tokens": 10, "output_tokens": 13422, "cache_creation_input_tokens": 45396, "cache_read_input_tokens": 15204},
+    "requests": [{"purpose": "fill", "module": "cli", "ok": true, "seconds": 14.3, "prompt_chars": 22037, "answer_chars": 4444, "usage": {"input_tokens": 2, "output_tokens": 2130, "cache_creation_input_tokens": 11645, "cache_read_input_tokens": 0}, "error": null}]
+  },
+  "functions": [
+    {"id": "cli::parse_args", "ts_name": "parseArgs", "ts_file": "cli.ts", "kind": "function", "origin": "llm", "signature_by": "rules", "asked": 1, "compile_fixes": 0, "case_fixes": 0},
+    {"id": "report::by", "ts_name": "by", "ts_file": "report.ts", "kind": "function", "origin": "llm", "signature_by": "model", "asked": 1, "compile_fixes": 0, "case_fixes": 0, "unmapped": "제네릭 함수(타입 매개변수 T의 제약은 중간 표현에 없음)"}
+  ],
+  "notes": ["report.ts: by의 시그니처를 규칙으로 정하지 못해 모델이 함수 전체를 씁니다: 제네릭 함수(타입 매개변수 T의 제약은 중간 표현에 없음)"]
+}
+```
+
+- `complete`: 빌드 성공이고, 실패한 함수(`counts.failed`)가 0개이고, 샘플이면 남긴 크레이트의 케이스 실행이 전부 통과했는지. 어떤 케이스도 부르지 않는 함수가 `todo!()`로 남아도, 샘플이 아닌 프로젝트여도 완료가 아닙니다. 종료 코드 0과 같습니다.
+- `stopped`: 멈춘 이유(상한, 429, 모델 호출 실패, 빌드 전 검사 거절, 규칙의 버그). 없으면 빠집니다.
+- `functions[].origin`: `rules`(규칙이 씀), `llm`(모델이 씀), `failed`(받지 못했거나 컴파일 오류로 `todo!()`로 돌림). `failed`면 `failure`에 이유가 있습니다.
+- `functions[].signature_by`: 시그니처를 정한 쪽. `model`이면 `unmapped`에 규칙이 옮기지 못한 이유가 있습니다.
+- `functions[].kind`: `function`, `method`, `constructor`, `constant`, `module_init`.
+- `compare`: 샘플일 때만 있습니다. 마지막 케이스 실행 결과입니다.
+- `original_ms`, `rust_ms`: 마지막 케이스 실행에서 원본과 Rust의 실행 시간 합계(밀리초).
+- `llm.requests`: 요청마다 목적(`fill`, `retry`, `compile_fix`, `case_fix`), 모듈, 걸린 시간, 프롬프트와 응답 글자 수, 토큰 수.
+
+## 시험
+
+- 뼈대: 타입 매핑 단위 시험(`src/skeleton/tests.rs`, 그 픽스처도 `cargo check`), ledger 뼈대가 `todo!()` 상태로 `cargo check` 통과, `tests/fixtures/ts/*`와 `tests/fixtures/skeleton/*`의 모든 픽스처가 `--skeleton-only`로 `cargo check` 통과(`tests/convert.rs`). `tests/fixtures/skeleton/`에는 뼈대를 깨던 구문이 하나씩 있습니다.
+  - `prelude-names`: `Result`, `Option`, `Rc`, `IndexMap` 같은 이름의 TS 타입. Rust의 prelude와 모듈 머리의 import를 가리지 않게 `Result2`처럼 번호를 붙입니다.
+  - `number-keys`: `Set<number>`, `Map<number, …>` 필드를 가진 클래스(`f64`는 해시할 수 없어 옮기지 못함)와 그것을 쓰는 타입. 옮기지 못한 타입은 다른 모듈이 가져오지 않습니다(이유는 `notes`).
+  - `number-fields`: `Infinity`, `-Infinity`, `NaN` 초기값. `f64::INFINITY`, `f64::NEG_INFINITY`, `f64::NAN`으로 씁니다.
+  - `generic-class`: 제네릭 클래스의 메서드는 `impl<T: Clone + PartialEq + std::fmt::Debug> Stack<T>` 블록에 둡니다.
+- 채우기: 시그니처가 바뀐 응답, `unsafe`가 든 응답, 허용 목록 밖 크레이트, 프로세스 실행, 네트워크, 원본에 없는 파일 쓰기를 거절하는 시험(`src/fill/accept/tests.rs`), 호출 상한과 429 정지(`src/fill/tests.rs`).
+- 검증 루프: 작은 TS 샘플(`tests/fixtures/convert/shout`)과 가짜 백엔드로 다음을 확인합니다(`tests/convert.rs`).
+  - 잘못된 `use` 줄 자동 제거, 컴파일 수정 요청, 케이스 수정 요청
+  - 재시도를 넘긴 함수의 `todo!()` 복귀와, 그때 `complete`가 거짓인 것(샘플이 아닌 프로젝트 포함)
+  - 규칙이 쓴 본문의 오류에서 빌드 한 번 만에 멈추는 것
+  - 마지막 수정이 빌드를 깨면 가장 나았던 크레이트가 남는 것
+  - 케이스 수정 라운드 상한(호출 상한보다 먼저 닿게)과 호출 상한 정지
+  - 이 시험들의 모든 프롬프트(채우기, 컴파일 수정, 케이스 수정)에 `reference-rust` 표식이 없는 것
+- 정답 유출: `reference-rust`에 표식 문자열을 넣은 사본으로 변환 입력(`src/`의 파일 4개뿐)과 프롬프트 어디에도 표식이 없는지 확인합니다. 녹화 파일에도 표식, `reference-rust`, 홈 경로가 없어야 합니다. 끝에서 끝 시험도 이 사본으로 돌려서, 표식이 프롬프트에 들어갔다면 녹화 키가 달라져 실패합니다(`tests/convert.rs`).
+- 끝에서 끝: `tests/replay/ts-ledger/`의 녹화로 `convert --replay`를 돌린 뒤 `compare`가 19/19인지 확인합니다. 녹화는 실제 변환 한 번을 `--record-llm`으로 남긴 것이고, CI도 이 녹화로 같은 변환을 재현합니다.
+- CI의 rustc는 녹화를 만든 버전(1.100.0)에 고정합니다. 녹화된 코드는 그 컴파일러에서 빌드되고 케이스를 통과한 것이라, 다른 rustc가 그 코드를 거절하면 녹화에 없는 컴파일 수정 요청이 생겨 재생이 멈춥니다. 녹화에 컴파일 수정 요청이 들어 있으면 그 프롬프트(곧 키)에 rustc 오류 문구가 들어가므로 고정이 더 필요합니다. 생성 크레이트의 의존성(`indexmap = "2"` 등)은 빌드할 때 `Cargo.lock`을 새로 만들어 버전을 고정하지 않습니다. 그래서 의존성의 새 버전이 진단을 바꾸면 녹화가 맞지 않을 수 있고, 그때는 다시 녹화합니다.
+
+### 다시 녹화하기
+
+- 언제: 녹화 키는 모델, 시스템 프롬프트, 프롬프트 전체입니다. 그래서 프롬프트 문구, 런타임 `js.rs`의 주석(개요가 프롬프트에 들어감), 뼈대 규칙, 중간 표현 중 하나만 바뀌어도 녹화가 모두 맞지 않습니다. 재생에서 녹화가 없으면 요청을 녹화 폴더에 `<키>.missed.json`으로 남기고, 가장 비슷한 녹화(보통 같은 목적과 모듈)와 처음 달라지는 줄을 보여 줍니다. 그 줄이 의도한 변경인지 먼저 확인합니다(`*.missed.json`은 git이 무시합니다).
+- 누가: 변환기를 바꾼 작성자가 같은 PR에서 다시 녹화합니다. 실제 모델 호출은 그 라운드 지시서의 상한(전체 변환 횟수, 회당 40회)을 지키고, 429가 나면 다시 시도하지 않고 멈춥니다.
+- 어떻게: `rustport convert samples/ts/ledger --out <새 폴더> --record-llm <빈 폴더> --target-dir <폴더>`로 19/19를 확인합니다. 녹화에 홈 경로, 임시 경로, `reference-rust`, 자격 정보 문자열이 없는지 grep한 뒤 `tests/replay/ts-ledger/`를 통째로 바꾸고, `cargo test --test convert`로 재생을 확인합니다.

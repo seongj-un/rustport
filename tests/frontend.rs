@@ -1,0 +1,195 @@
+//! The TypeScript frontend on small fixtures (`tests/fixtures/ts/<name>/src`):
+//! the intermediate representation must equal the stored snapshot
+//! (`ir.json` next to `src/`). `RUSTPORT_UPDATE_SNAPSHOTS=1` rewrites the
+//! snapshots instead; review the diff before committing it.
+//!
+//! Needs `npm ci --prefix frontends/ts` (CI does it).
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use rustport::frontend::extract_ts;
+use rustport::ir::{Item, Type};
+
+fn fixture(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/ts")
+        .join(name)
+}
+
+fn check_snapshot(name: &str) -> rustport::ir::Program {
+    let dir = fixture(name);
+    let program = extract_ts(&dir.join("src")).unwrap_or_else(|e| panic!("{e:?}"));
+    let text = serde_json::to_string_pretty(&program).unwrap() + "\n";
+    let snapshot = dir.join("ir.json");
+    if std::env::var_os("RUSTPORT_UPDATE_SNAPSHOTS").is_some() {
+        fs::write(&snapshot, &text).unwrap();
+    }
+    let stored = fs::read_to_string(&snapshot).unwrap_or_default();
+    assert!(
+        stored == text,
+        "{name}: the intermediate representation differs from {} (RUSTPORT_UPDATE_SNAPSHOTS=1 rewrites it)",
+        snapshot.display()
+    );
+    program
+}
+
+fn function<'a>(
+    program: &'a rustport::ir::Program,
+    file: &str,
+    name: &str,
+) -> &'a rustport::ir::Function {
+    match program.item(file, name) {
+        Some(Item::Function(f)) => f,
+        other => panic!("{file}: {name} is not a function: {other:?}"),
+    }
+}
+
+#[test]
+fn types_match_their_snapshot() {
+    let program = check_snapshot("types");
+    assert!(program.unsupported.is_empty(), "{:?}", program.unsupported);
+    let Some(Item::TypeAlias(picked)) = program.item("shapes.ts", "Picked") else {
+        panic!("no Picked")
+    };
+    // Pick keeps the order Style declares its fields in.
+    let Type::Object { fields } = &picked.ty else {
+        panic!("{:?}", picked.ty)
+    };
+    let names: Vec<&str> = fields.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(names, ["color", "label"]);
+    let describe = function(&program, "shapes.ts", "describe");
+    assert_eq!(describe.params[1].default.as_deref(), Some("1"));
+    assert!(describe.params[2].rest);
+    assert!(function(&program, "shapes.ts", "countUp").generator);
+}
+
+#[test]
+fn classes_match_their_snapshot() {
+    let program = check_snapshot("classes");
+    assert!(program.unsupported.is_empty(), "{:?}", program.unsupported);
+    let Some(Item::Class(not_found)) = program.item("errors.ts", "NotFound") else {
+        panic!("no NotFound")
+    };
+    assert_eq!(not_found.error_chain, ["NotFound", "AppError", "Error"]);
+    let Some(Item::Class(shop)) = program.item("shop.ts", "Shop") else {
+        panic!("no Shop")
+    };
+    let changes: Vec<(&str, bool)> = shop
+        .methods
+        .iter()
+        .map(|m| (m.function.name.as_str(), m.mutates_this))
+        .collect();
+    // discount changes an Item it reaches through this.get().
+    assert_eq!(
+        changes,
+        [
+            ("add", true),
+            ("note", true),
+            ("get", false),
+            ("discount", true),
+            ("total", false),
+            ("empty", false)
+        ]
+    );
+    let throws: Vec<(&str, bool)> = shop
+        .methods
+        .iter()
+        .map(|m| (m.function.name.as_str(), m.function.throws))
+        .collect();
+    assert_eq!(
+        throws,
+        [
+            ("add", false),
+            ("note", false),
+            ("get", true),
+            ("discount", true),
+            ("total", false),
+            ("empty", false)
+        ]
+    );
+}
+
+#[test]
+fn flow_matches_its_snapshot() {
+    let program = check_snapshot("flow");
+    assert!(program.unsupported.is_empty(), "{:?}", program.unsupported);
+    let throws = |name: &str| function(&program, "util.ts", name).throws;
+    assert!(throws("load"), "readFileSync throws");
+    assert!(!throws("safeLoad"), "the catch keeps it in");
+    assert!(throws("strict"), "the catch throws again");
+    assert!(throws("parseAll"), "JSON.parse throws");
+    assert!(
+        function(&program, "main.ts", "main").throws,
+        "fs.writeFileSync"
+    );
+    let mutated = |name: &str| function(&program, "util.ts", name).params[0].mutated;
+    assert!(mutated("fill") && mutated("rename") && !mutated("total"));
+    let main = program.module("main.ts").unwrap();
+    assert_eq!(main.statements.len(), 2);
+    assert_eq!(main.imports[2].file.as_deref(), Some("util.ts"));
+}
+
+#[test]
+fn unsupported_constructs_are_listed_not_dropped() {
+    let program = check_snapshot("unsupported");
+    let found: Vec<&str> = program
+        .unsupported
+        .iter()
+        .map(|u| u.construct.as_str())
+        .collect();
+    for construct in [
+        "non-.ts script",
+        "import from a package",
+        "enum",
+        "namespace",
+        "top-level let or var",
+        "async function",
+        "constructor parameter property",
+        "accessor",
+        "export list",
+    ] {
+        assert!(found.contains(&construct), "{construct}: {found:?}");
+    }
+}
+
+#[test]
+fn the_frontend_reads_nothing_outside_the_source_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir(&src).unwrap();
+    fs::write(
+        dir.path().join("outside.ts"),
+        "export const SECRET_MARKER_7f3a = \"leak\";\n",
+    )
+    .unwrap();
+    fs::write(
+        src.join("main.ts"),
+        "import { SECRET_MARKER_7f3a } from \"../outside.ts\";\nexport const copy: string = SECRET_MARKER_7f3a;\n",
+    )
+    .unwrap();
+    let program = extract_ts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+    let text = serde_json::to_string(&program).unwrap();
+    assert!(!text.contains("leak"), "{text}");
+    assert!(
+        program
+            .unsupported
+            .iter()
+            .any(|u| u.construct == "import from outside the source folder"),
+        "{:?}",
+        program.unsupported
+    );
+}
+
+#[test]
+fn syntax_errors_stop_the_frontend() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("bad.ts"), "export function (: {\n").unwrap();
+    let err = extract_ts(dir.path()).unwrap_err();
+    assert!(
+        err.message()
+            .contains("TypeScript 프런트엔드가 소스를 읽지 못했습니다"),
+        "{}",
+        err.message()
+    );
+}

@@ -1,0 +1,12 @@
+{
+  "name": "rustport-ts-frontend",
+  "private": true,
+  "type": "module",
+  "description": "rustport TypeScript frontend: TypeScript sources to the rustport intermediate representation",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "dependencies": {
+    "typescript": "6.0.3"
+  }
+}

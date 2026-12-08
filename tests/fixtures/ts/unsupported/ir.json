@@ -1,0 +1,187 @@
+{
+  "schema_version": 1,
+  "lang": "typescript",
+  "frontend": "typescript 6.0.3",
+  "modules": [
+    {
+      "file": "odd.ts",
+      "imports": [
+        {
+          "from": "chalk",
+          "file": null,
+          "names": [
+            {
+              "name": "default",
+              "alias": "chalk",
+              "type_only": false
+            }
+          ]
+        }
+      ],
+      "items": [
+        {
+          "item": "function",
+          "name": "fetchIt",
+          "exported": true,
+          "type_params": [],
+          "params": [],
+          "returns": {
+            "kind": "other",
+            "text": "Promise<number>"
+          },
+          "generator": false,
+          "is_async": true,
+          "arrow": false,
+          "throws": false,
+          "snippet": {
+            "span": {
+              "line": 16,
+              "column": 1,
+              "end_line": 18
+            },
+            "source": "export async function fetchIt(): Promise<number> {\n  return 1;\n}"
+          }
+        },
+        {
+          "item": "class",
+          "name": "Box",
+          "exported": true,
+          "type_params": [],
+          "extends": null,
+          "error_chain": [],
+          "fields": [],
+          "constructor": {
+            "name": "constructor",
+            "exported": false,
+            "type_params": [],
+            "params": [
+              {
+                "name": "value",
+                "ty": {
+                  "kind": "number"
+                },
+                "optional": false,
+                "rest": false,
+                "default": null,
+                "pattern": null,
+                "mutated": false
+              }
+            ],
+            "returns": {
+              "kind": "void"
+            },
+            "generator": false,
+            "is_async": false,
+            "arrow": false,
+            "throws": false,
+            "snippet": {
+              "span": {
+                "line": 21,
+                "column": 3,
+                "end_line": 21
+              },
+              "source": "constructor(private value: number) {}"
+            }
+          },
+          "methods": [],
+          "snippet": {
+            "span": {
+              "line": 20,
+              "column": 1,
+              "end_line": 26
+            },
+            "source": "export class Box {\n  constructor(private value: number) {}\n\n  get size(): number {\n    return this.value;\n  }\n}"
+          }
+        },
+        {
+          "item": "function",
+          "name": "plain",
+          "exported": true,
+          "type_params": [],
+          "params": [],
+          "returns": {
+            "kind": "string"
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": false,
+          "snippet": {
+            "span": {
+              "line": 30,
+              "column": 1,
+              "end_line": 32
+            },
+            "source": "export function plain(): string {\n  return chalk;\n}"
+          }
+        }
+      ],
+      "statements": []
+    }
+  ],
+  "unsupported": [
+    {
+      "file": "helper.js",
+      "line": 1,
+      "column": 1,
+      "construct": "non-.ts script",
+      "excerpt": ""
+    },
+    {
+      "file": "odd.ts",
+      "line": 3,
+      "column": 1,
+      "construct": "import from a package",
+      "excerpt": "import chalk from \"chalk\";"
+    },
+    {
+      "file": "odd.ts",
+      "line": 5,
+      "column": 1,
+      "construct": "enum",
+      "excerpt": "export enum Level {"
+    },
+    {
+      "file": "odd.ts",
+      "line": 10,
+      "column": 1,
+      "construct": "namespace",
+      "excerpt": "namespace Inner {"
+    },
+    {
+      "file": "odd.ts",
+      "line": 14,
+      "column": 1,
+      "construct": "top-level let or var",
+      "excerpt": "export let counter = 0;"
+    },
+    {
+      "file": "odd.ts",
+      "line": 16,
+      "column": 1,
+      "construct": "async function",
+      "excerpt": "export async function fetchIt(): Promise<number> {"
+    },
+    {
+      "file": "odd.ts",
+      "line": 21,
+      "column": 15,
+      "construct": "constructor parameter property",
+      "excerpt": "private value: number"
+    },
+    {
+      "file": "odd.ts",
+      "line": 23,
+      "column": 3,
+      "construct": "accessor",
+      "excerpt": "get size(): number {"
+    },
+    {
+      "file": "odd.ts",
+      "line": 28,
+      "column": 1,
+      "construct": "export list",
+      "excerpt": "export { counter as count };"
+    }
+  ]
+}

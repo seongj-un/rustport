@@ -1,10 +1,14 @@
 //! rustport: convert existing Python, TypeScript and C programs to Rust and
 //! check that the converted program behaves exactly like the original.
 //!
-//! Stage 0 ships the judging ground every later stage uses: sample loading
-//! ([`sample`]), the case runner ([`exec`], [`outcome`]), the `record` and
-//! `compare` commands ([`commands`]) and the LLM backend interface ([`llm`]).
-//! There is no converter yet; `convert` only checks its arguments.
+//! - The judging ground: sample loading ([`sample`]), the case runner
+//!   ([`exec`], [`outcome`]), the `record` and `compare` commands
+//!   ([`commands`]) and the sandbox ([`sandbox`]).
+//! - The converter (`convert`, TypeScript so far): the frontend
+//!   ([`frontend`]) writes the intermediate representation ([`ir`]), the
+//!   rules write the skeleton ([`skeleton`]), the model fills the functions
+//!   ([`fill`], [`llm`]) and the verify loop builds and checks the result
+//!   ([`verify`]); [`convert`] ties them together.
 
 /// Prints one line to stdout; a closed stdout is ignored.
 macro_rules! say {
@@ -24,16 +28,22 @@ macro_rules! note {
 
 pub mod cli;
 pub mod commands;
+pub mod convert;
 pub mod crate_check;
 pub mod error;
 pub mod exec;
+pub mod fill;
+pub mod frontend;
 pub mod fsutil;
+pub mod ir;
 pub mod lang;
 pub mod llm;
 pub mod outcome;
 pub mod sample;
 pub mod sandbox;
+pub mod skeleton;
 pub mod text;
+pub mod verify;
 
 #[cfg(not(target_os = "linux"))]
 compile_error!("rustport runs on Linux only (Landlock, seccomp, /proc)");

@@ -1,0 +1,363 @@
+use std::collections::BTreeSet;
+
+use super::*;
+use crate::ir::Program;
+use crate::skeleton::{self, Skeleton};
+
+/// `app.ts` with a constant, a function, a class with a method, and a
+/// function that writes a file.
+const PROGRAM: &str = r#"{
+  "schema_version": 1, "lang": "typescript", "frontend": "typescript 6.0.3",
+  "modules": [
+    {"file": "app.ts", "imports": [], "statements": [], "items": [
+      {"item": "function", "name": "total", "exported": true, "type_params": [],
+       "params": [{"name": "xs", "ty": {"kind": "array", "element": {"kind": "number"}}, "optional": false, "rest": false, "default": null, "pattern": null, "mutated": false}],
+       "returns": {"kind": "number"}, "generator": false, "is_async": false, "arrow": false, "throws": false,
+       "snippet": {"span": {"line": 1, "column": 1, "end_line": 1}, "source": "function total(xs: number[]): number { return 0; }"}},
+      {"item": "function", "name": "save", "exported": true, "type_params": [],
+       "params": [{"name": "path", "ty": {"kind": "string"}, "optional": false, "rest": false, "default": null, "pattern": null, "mutated": false}],
+       "returns": {"kind": "void"}, "generator": false, "is_async": false, "arrow": false, "throws": false,
+       "snippet": {"span": {"line": 2, "column": 1, "end_line": 2}, "source": "function save(path: string): void { writeFileSync(path, \"x\"); }"}},
+      {"item": "class", "name": "Counter", "exported": true, "type_params": [], "extends": null, "error_chain": [],
+       "fields": [{"name": "n", "ty": {"kind": "number"}, "optional": false, "readonly": false, "is_static": false, "private": false, "initializer": "0"}],
+       "constructor": null,
+       "methods": [
+         {"function": {"name": "bump", "exported": false, "type_params": [], "params": [],
+           "returns": {"kind": "number"}, "generator": false, "is_async": false, "arrow": false, "throws": false,
+           "snippet": {"span": {"line": 3, "column": 1, "end_line": 3}, "source": "bump(): number { return ++this.n; }"}},
+          "is_static": false, "private": false, "mutates_this": true}
+       ],
+       "snippet": {"span": {"line": 3, "column": 1, "end_line": 4}, "source": "class Counter {}"}}
+    ]}
+  ],
+  "unsupported": []
+}"#;
+
+fn skeleton() -> Skeleton {
+    skeleton::generate(&Program::from_json(PROGRAM).unwrap(), "app")
+}
+
+fn read_with(s: &Skeleton, wanted: &[&str], text: &str) -> Answer {
+    let wanted: BTreeSet<String> = wanted.iter().map(|w| w.to_string()).collect();
+    read(
+        &Ask {
+            skeleton: s,
+            default_module: Some("app"),
+            wanted: &wanted,
+            require_all: true,
+        },
+        text,
+    )
+}
+
+fn messages(answer: &Answer) -> String {
+    answer
+        .problems
+        .iter()
+        .map(|p| format!("{}: {}", p.id.as_deref().unwrap_or("-"), p.message))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn takes_functions_methods_helpers_and_uses() {
+    let s = skeleton();
+    let answer = read_with(
+        &s,
+        &["app::total", "app::Counter::bump"],
+        "Here you go.\n\n```rust\nuse std::fmt::Write;\n\n/// Sum.\nfn total(xs: &[f64]) -> f64 {\n    xs.iter().map(|x| twice(*x) / 2.0).sum()\n}\n\nfn twice(x: f64) -> f64 {\n    x * 2.0\n}\n\nimpl Counter {\n    pub fn bump(&mut self) -> f64 {\n        self.n += 1.0;\n        self.n\n    }\n}\n```\n",
+    );
+    assert!(answer.problems.is_empty(), "{}", messages(&answer));
+    assert_eq!(answer.functions.len(), 2);
+    let (id, code) = &answer.functions[0];
+    assert_eq!(id, "app::total");
+    // `pub` is added, the doc comment kept, the text is the model's own.
+    assert!(
+        code.starts_with("/// Sum.\npub fn total(xs: &[f64]) -> f64 {"),
+        "{code}"
+    );
+    assert!(code.ends_with('}'));
+    assert_eq!(answer.items[0].1, "fn twice");
+    assert_eq!(answer.uses[0].1, "use std::fmt::Write;");
+    let mut filled = Filled::default();
+    answer.apply(&mut filled);
+    let rendered = s.render(&filled);
+    let app = &rendered.files["src/app.rs"];
+    assert!(app.contains("use std::fmt::Write;\n"), "{app}");
+    assert!(
+        app.contains("    pub fn bump(&mut self) -> f64 {\n        self.n += 1.0;"),
+        "{app}"
+    );
+    // Placed functions cover their lines, the helper too.
+    let twice = rendered
+        .placed
+        .iter()
+        .find(|p| p.id == "app::fn twice")
+        .unwrap();
+    let lines: Vec<&str> = app.lines().collect();
+    assert_eq!(lines[twice.first_line - 1], "fn twice(x: f64) -> f64 {");
+}
+
+#[test]
+fn refuses_a_changed_signature() {
+    let s = skeleton();
+    let answer = read_with(
+        &s,
+        &["app::total"],
+        "```rust\npub fn total(xs: Vec<f64>) -> f64 { xs.iter().sum() }\n```",
+    );
+    assert!(answer.functions.is_empty());
+    let text = messages(&answer);
+    assert!(
+        text.contains("app::total: 시그니처가 뼈대와 다릅니다"),
+        "{text}"
+    );
+    assert!(
+        text.contains("뼈대: `pub fn total(xs: &[f64]) -> f64`"),
+        "{text}"
+    );
+    assert!(
+        text.contains("응답: `fn total(xs: Vec<f64>) -> f64`"),
+        "{text}"
+    );
+    // A missing method receiver is a different signature too.
+    let answer = read_with(
+        &s,
+        &["app::Counter::bump"],
+        "```rust\nimpl Counter { pub fn bump(&self) -> f64 { self.n } }\n```",
+    );
+    assert!(messages(&answer).contains("시그니처가 뼈대와 다릅니다"));
+}
+
+#[test]
+fn takes_signatures_that_differ_only_in_mut_commas_and_self() {
+    let s = skeleton();
+    // `mut` on a parameter and a trailing comma (rustfmt's multi-line form).
+    let answer = read_with(
+        &s,
+        &["app::total"],
+        "```rust\npub fn total(\n    mut xs: &[f64],\n) -> f64 {\n    xs = &xs[..];\n    xs[0]\n}\n```",
+    );
+    assert!(answer.problems.is_empty(), "{}", messages(&answer));
+    assert_eq!(answer.functions.len(), 1);
+    // `Self` and the owner's name are the same type inside its impl, and
+    // `mut self` takes self by value like `self`.
+    let sig = |code: &str| syn::parse_str::<syn::ItemFn>(code).unwrap().sig;
+    let rule = "pub fn merge(self, other: &Self) -> Self";
+    assert!(
+        same_signature(
+            rule,
+            &sig("fn merge(mut self, other: &Counter) -> Counter {}"),
+            Some("Counter")
+        )
+        .is_ok()
+    );
+    assert!(
+        same_signature(
+            rule,
+            &sig("fn merge(self, other: &Counter) -> Counter {}"),
+            None
+        )
+        .is_err()
+    );
+    // A reference stays a reference: `&mut self` is not `&self`.
+    assert!(
+        same_signature(
+            "pub fn bump(&mut self) -> f64",
+            &sig("fn bump(&self) -> f64 {}"),
+            Some("Counter")
+        )
+        .is_err()
+    );
+    assert!(
+        same_signature(
+            "pub fn f(x: f64) -> f64",
+            &sig("fn f(x: f64, y: f64) -> f64 {}"),
+            None
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn refuses_unsafe_and_unknown_crates() {
+    let s = skeleton();
+    for (code, expect) in [
+        (
+            "fn total(xs: &[f64]) -> f64 { unsafe { *xs.as_ptr() } }",
+            "unsafe를 쓸 수 없습니다",
+        ),
+        (
+            "fn total(xs: &[f64]) -> f64 { rand::random::<f64>() + xs[0] }",
+            "허용 목록 밖의 크레이트나 모르는 모듈을 쓸 수 없습니다: rand::random",
+        ),
+        (
+            "fn total(xs: &[f64]) -> f64 { ::libc::rand() as f64 + xs[0] }",
+            "허용 목록 밖의 크레이트를 쓸 수 없습니다: ::libc",
+        ),
+        (
+            "use reqwest::blocking::get;\nfn total(xs: &[f64]) -> f64 { xs[0] }",
+            "허용 목록 밖의 크레이트나 모르는 모듈을 쓸 수 없습니다: reqwest::blocking::get",
+        ),
+        (
+            "extern crate libc;\nfn total(xs: &[f64]) -> f64 { xs[0] }",
+            "extern crate",
+        ),
+    ] {
+        let answer = read_with(&s, &["app::total"], &format!("```rust\n{code}\n```"));
+        let text = messages(&answer);
+        assert!(text.contains(expect), "{code}\n{text}");
+    }
+    // The allowed crates, std, primitives and the crate's own modules pass.
+    let answer = read_with(
+        &s,
+        &["app::total"],
+        "```rust\nfn total(xs: &[f64]) -> f64 {\n    let _ = regex::Regex::new(\"a\");\n    let _ = serde_json::json!({});\n    let _: indexmap::IndexMap<String, f64> = IndexMap::new();\n    let _ = std::cmp::Ordering::Less;\n    let _ = f64::from(1u8) + crate::js::parse_number(\"1\") + js::parse_number(\"2\") + app::total(&[]);\n    xs[0]\n}\n```",
+    );
+    assert!(answer.problems.is_empty(), "{}", messages(&answer));
+}
+
+#[test]
+fn refuses_processes_network_and_file_writes_the_original_does_not_do() {
+    let s = skeleton();
+    for (code, expect) in [
+        (
+            "fn total(xs: &[f64]) -> f64 { std::process::Command::new(\"node\").status().ok(); xs[0] }",
+            "process::Command",
+        ),
+        (
+            "fn total(xs: &[f64]) -> f64 { let _ = std::net::TcpStream::connect(\"1.1.1.1:80\"); xs[0] }",
+            "네트워크",
+        ),
+        (
+            "fn total(xs: &[f64]) -> f64 { std::fs::write(\"x\", \"y\").ok(); xs[0] }",
+            "파일을 쓸 수 없습니다: fs::write",
+        ),
+        (
+            "fn total(xs: &[f64]) -> f64 { js::write_file(\"x\", \"y\").ok(); xs[0] }",
+            "파일을 쓰거나 지울 수 없습니다: write_file",
+        ),
+        // A macro that builds the path from its arguments, with upper and
+        // lower case variables: no path names `process::Command`.
+        (
+            "fn total(xs: &[f64]) -> f64 {\n    macro_rules! start { ($M:ident, $C:ident) => { std::$M::$C::new(\"node\") }; }\n    start!(process, Command).status().ok();\n    xs[0]\n}",
+            "매크로를 정의할 수 없습니다",
+        ),
+        (
+            "fn total(xs: &[f64]) -> f64 {\n    macro_rules! start { ($m:ident, $c:ident) => { std::$m::$c::new(\"node\") }; }\n    start!(process, Command).status().ok();\n    xs[0]\n}",
+            "매크로를 정의할 수 없습니다",
+        ),
+        (
+            "fn total(xs: &[f64]) -> f64 { use std::process as p; p::exit(1) }",
+            "process as",
+        ),
+        // A body left for later is not a translation.
+        (
+            "fn total(xs: &[f64]) -> f64 { todo!() }",
+            "todo!로 남긴 본문",
+        ),
+        (
+            "fn total(xs: &[f64]) -> f64 { if xs.is_empty() { unimplemented!(\"empty\") } xs[0] }",
+            "unimplemented!로 남긴 본문",
+        ),
+    ] {
+        let answer = read_with(&s, &["app::total"], &format!("```rust\n{code}\n```"));
+        assert!(answer.functions.is_empty(), "{code}");
+        let text = messages(&answer);
+        assert!(text.contains(expect), "{code}\n{text}");
+    }
+    // `use` lines are refused on their own.
+    for (code, expect) in [
+        (
+            "use std::process::Command;",
+            "std::process 항목은 쓸 수 없습니다: Command",
+        ),
+        (
+            "use std::process::{exit, Stdio};",
+            "std::process 항목은 쓸 수 없습니다: Stdio",
+        ),
+        ("use std::process::*;", "std::process::*는 쓸 수 없습니다"),
+        // The crate check refuses a renamed module too; the answer check
+        // agrees, so no call is spent on a crate that cannot build.
+        ("use std::process as p;", "process as"),
+    ] {
+        let answer = read_with(
+            &s,
+            &["app::total"],
+            &format!("```rust\n{code}\nfn total(xs: &[f64]) -> f64 {{ xs[0] }}\n```"),
+        );
+        assert!(answer.uses.is_empty(), "{code}");
+        let text = messages(&answer);
+        assert!(text.contains(expect), "{code}\n{text}");
+    }
+    // `save` comes from TypeScript that writes a file: it may write, and
+    // exiting is allowed anywhere.
+    let answer = read_with(
+        &s,
+        &["app::save"],
+        "```rust\nfn save(path: &str) {\n    if js::write_file(path, \"x\").is_err() { std::process::exit(1); }\n}\n```",
+    );
+    assert!(answer.problems.is_empty(), "{}", messages(&answer));
+}
+
+#[test]
+fn reports_missing_and_unasked_functions_and_other_items() {
+    let s = skeleton();
+    let answer = read_with(
+        &s,
+        &["app::total", "app::Counter::bump"],
+        "```rust\nfn total(xs: &[f64]) -> f64 { xs[0] }\nimpl Counter { pub fn new() -> Self { Counter { n: 1.0 } } }\nmod sneaky {}\n```",
+    );
+    let text = messages(&answer);
+    assert!(
+        text.contains("app::Counter::bump: 응답에 이 함수가 없습니다"),
+        "{text}"
+    );
+    assert!(
+        text.contains("app::Counter::new: 규칙이 쓴 함수라 바꿀 수 없습니다"),
+        "{text}"
+    );
+    assert!(text.contains("받지 않습니다: mod"), "{text}");
+    assert_eq!(answer.functions.len(), 1);
+    let answer = read_with(&s, &["app::total"], "no code at all");
+    assert!(messages(&answer).contains("Rust로 읽지 못했습니다"));
+    let answer = read_with(
+        &s,
+        &["app::total"],
+        "```rust\nfn total(xs: &[f64]) -> f64 {\n```",
+    );
+    assert!(messages(&answer).contains("Rust로 읽지 못했습니다"));
+}
+
+#[test]
+fn blocks_name_their_module() {
+    let s = skeleton();
+    let wanted: BTreeSet<String> = ["app::total".to_string()].into();
+    let ask = Ask {
+        skeleton: &s,
+        default_module: None,
+        wanted: &wanted,
+        require_all: false,
+    };
+    let answer = read(
+        &ask,
+        "```rust\n// file: src/app.rs\nfn total(xs: &[f64]) -> f64 { xs[1] }\n```\n```rust\n// file: src/other.rs\nfn x() {}\n```\n```rust\nfn y() {}\n```",
+    );
+    assert_eq!(answer.functions.len(), 1);
+    let text = messages(&answer);
+    assert!(
+        text.contains("크레이트에 없는 모듈입니다: src/other.rs"),
+        "{text}"
+    );
+    assert!(
+        text.contains("`// file: src/<모듈>.rs`가 없습니다"),
+        "{text}"
+    );
+    assert_eq!(
+        blocks("a\n```ts\nx\n```\n```rs\ny\n```"),
+        vec![Block {
+            module: None,
+            code: "y\n".into()
+        }]
+    );
+}

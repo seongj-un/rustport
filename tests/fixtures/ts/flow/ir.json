@@ -1,0 +1,417 @@
+{
+  "schema_version": 1,
+  "lang": "typescript",
+  "frontend": "typescript 6.0.3",
+  "modules": [
+    {
+      "file": "main.ts",
+      "imports": [
+        {
+          "from": "node:fs",
+          "file": null,
+          "names": [
+            {
+              "name": "*",
+              "alias": "fs",
+              "type_only": false
+            }
+          ]
+        },
+        {
+          "from": "node:process",
+          "file": null,
+          "names": [
+            {
+              "name": "default",
+              "alias": "process",
+              "type_only": false
+            }
+          ]
+        },
+        {
+          "from": "./util.ts",
+          "file": "util.ts",
+          "names": [
+            {
+              "name": "fill",
+              "alias": "fill",
+              "type_only": false
+            },
+            {
+              "name": "safeLoad",
+              "alias": "tryLoad",
+              "type_only": false
+            }
+          ]
+        }
+      ],
+      "items": [
+        {
+          "item": "function",
+          "name": "main",
+          "exported": false,
+          "type_params": [],
+          "params": [
+            {
+              "name": "argv",
+              "ty": {
+                "kind": "array",
+                "element": {
+                  "kind": "string"
+                }
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            }
+          ],
+          "returns": {
+            "kind": "number"
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": true,
+          "snippet": {
+            "span": {
+              "line": 7,
+              "column": 1,
+              "end_line": 12
+            },
+            "source": "function main(argv: string[]): number {\n  const values: number[] = [];\n  fill(values, argv.length);\n  fs.writeFileSync(\"out.txt\", String(values));\n  return 0;\n}"
+          }
+        }
+      ],
+      "statements": [
+        {
+          "span": {
+            "line": 14,
+            "column": 1,
+            "end_line": 14
+          },
+          "source": "process.exitCode = main(process.argv.slice(2));"
+        },
+        {
+          "span": {
+            "line": 15,
+            "column": 1,
+            "end_line": 15
+          },
+          "source": "if (tryLoad(\"missing.txt\") === null) process.stdout.write(\"none\\n\");"
+        }
+      ]
+    },
+    {
+      "file": "util.ts",
+      "imports": [
+        {
+          "from": "node:fs",
+          "file": null,
+          "names": [
+            {
+              "name": "readFileSync",
+              "alias": "readFileSync",
+              "type_only": false
+            }
+          ]
+        }
+      ],
+      "items": [
+        {
+          "item": "function",
+          "name": "load",
+          "exported": true,
+          "type_params": [],
+          "params": [
+            {
+              "name": "path",
+              "ty": {
+                "kind": "string"
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            }
+          ],
+          "returns": {
+            "kind": "string"
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": true,
+          "snippet": {
+            "span": {
+              "line": 5,
+              "column": 1,
+              "end_line": 7
+            },
+            "source": "export function load(path: string): string {\n  return readFileSync(path, \"utf8\");\n}"
+          }
+        },
+        {
+          "item": "function",
+          "name": "safeLoad",
+          "exported": true,
+          "type_params": [],
+          "params": [
+            {
+              "name": "path",
+              "ty": {
+                "kind": "string"
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            }
+          ],
+          "returns": {
+            "kind": "union",
+            "types": [
+              {
+                "kind": "string"
+              },
+              {
+                "kind": "null"
+              }
+            ]
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": false,
+          "snippet": {
+            "span": {
+              "line": 9,
+              "column": 1,
+              "end_line": 15
+            },
+            "source": "export function safeLoad(path: string): string | null {\n  try {\n    return load(path);\n  } catch {\n    return null;\n  }\n}"
+          }
+        },
+        {
+          "item": "function",
+          "name": "strict",
+          "exported": true,
+          "type_params": [],
+          "params": [
+            {
+              "name": "path",
+              "ty": {
+                "kind": "string"
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            }
+          ],
+          "returns": {
+            "kind": "string"
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": true,
+          "snippet": {
+            "span": {
+              "line": 17,
+              "column": 1,
+              "end_line": 23
+            },
+            "source": "export function strict(path: string): string {\n  try {\n    return load(path);\n  } catch {\n    throw new Error(`cannot read ${path}`);\n  }\n}"
+          }
+        },
+        {
+          "item": "function",
+          "name": "parseAll",
+          "exported": true,
+          "type_params": [],
+          "params": [
+            {
+              "name": "texts",
+              "ty": {
+                "kind": "array",
+                "element": {
+                  "kind": "string"
+                }
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            }
+          ],
+          "returns": {
+            "kind": "array",
+            "element": {
+              "kind": "unknown"
+            }
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": true,
+          "snippet": {
+            "span": {
+              "line": 25,
+              "column": 1,
+              "end_line": 27
+            },
+            "source": "export function parseAll(texts: string[]): unknown[] {\n  return texts.map((text) => JSON.parse(text));\n}"
+          }
+        },
+        {
+          "item": "function",
+          "name": "fill",
+          "exported": true,
+          "type_params": [],
+          "params": [
+            {
+              "name": "target",
+              "ty": {
+                "kind": "array",
+                "element": {
+                  "kind": "number"
+                }
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": true
+            },
+            {
+              "name": "value",
+              "ty": {
+                "kind": "number"
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            }
+          ],
+          "returns": {
+            "kind": "void"
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": false,
+          "snippet": {
+            "span": {
+              "line": 29,
+              "column": 1,
+              "end_line": 31
+            },
+            "source": "export function fill(target: number[], value: number): void {\n  target.push(value);\n}"
+          }
+        },
+        {
+          "item": "function",
+          "name": "rename",
+          "exported": true,
+          "type_params": [],
+          "params": [
+            {
+              "name": "user",
+              "ty": {
+                "kind": "object",
+                "fields": [
+                  {
+                    "name": "name",
+                    "ty": {
+                      "kind": "string"
+                    },
+                    "optional": false,
+                    "readonly": false
+                  }
+                ]
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": true
+            },
+            {
+              "name": "name",
+              "ty": {
+                "kind": "string"
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            }
+          ],
+          "returns": {
+            "kind": "void"
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": false,
+          "snippet": {
+            "span": {
+              "line": 33,
+              "column": 1,
+              "end_line": 35
+            },
+            "source": "export function rename(user: { name: string }, name: string): void {\n  user.name = name;\n}"
+          }
+        },
+        {
+          "item": "function",
+          "name": "total",
+          "exported": true,
+          "type_params": [],
+          "params": [
+            {
+              "name": "values",
+              "ty": {
+                "kind": "array",
+                "element": {
+                  "kind": "number"
+                }
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            }
+          ],
+          "returns": {
+            "kind": "number"
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": false,
+          "snippet": {
+            "span": {
+              "line": 37,
+              "column": 1,
+              "end_line": 39
+            },
+            "source": "export function total(values: number[]): number {\n  return values.reduce((sum, value) => sum + value, 0);\n}"
+          }
+        }
+      ],
+      "statements": []
+    }
+  ],
+  "unsupported": []
+}
