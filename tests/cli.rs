@@ -476,6 +476,45 @@ fn compare_reports_a_failed_build() {
 }
 
 #[test]
+fn compare_checks_crates_before_building_them() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sample = mini_sample(tmp.path(), "args = []\n");
+    record_ok(&sample);
+    let marker = tmp.path().join("build-script-ran");
+    let scripted = mini_crate(tmp.path(), "scripted", &variant_main(GOOD));
+    write(
+        &scripted.join("build.rs"),
+        &format!(
+            "fn main() {{ std::fs::write({:?}, \"x\").unwrap(); }}\n",
+            marker.display().to_string()
+        ),
+    );
+    let renamed = mini_crate(tmp.path(), "renamed", &variant_main(GOOD));
+    let manifest = fs::read_to_string(renamed.join("Cargo.toml")).unwrap();
+    write(
+        &renamed.join("Cargo.toml"),
+        &manifest.replace(
+            "[workspace]",
+            "[dependencies]\nclap = { package = \"libc\", version = \"0.2\" }\n\n[workspace]",
+        ),
+    );
+    for (krate, reason) in [
+        (&scripted, "build.rs"),
+        (&renamed, "clap(실제 크레이트 libc)"),
+    ] {
+        let out = compare_json(&sample, krate);
+        assert_eq!(out.status.code(), Some(1), "{}", stderr_text(&out));
+        let err = stderr_text(&out);
+        assert!(err.contains("빌드 전 검사"), "{err}");
+        assert!(err.contains(reason), "{err}");
+        let report = parse_report(&out);
+        assert_eq!(report["cases"][0]["status"], "error");
+        assert_eq!(report["summary"], json!({"passed": 0, "total": 1}));
+    }
+    assert!(!marker.exists(), "the build script ran");
+}
+
+#[test]
 fn bad_input_exits_with_code_2_and_one_korean_line() {
     let tmp = tempfile::tempdir().unwrap();
     let sample = mini_sample(tmp.path(), "args = []\n");

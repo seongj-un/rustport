@@ -10,6 +10,7 @@ use std::time::Duration;
 use serde::Serialize;
 use tempfile::TempDir;
 
+use crate::crate_check;
 use crate::error::Error;
 use crate::exec::{self, Env, Jail, Spec, Stdin};
 use crate::fsutil::{self, TREE_LIMITS};
@@ -408,6 +409,15 @@ fn build_rust(
             "Rust 크레이트를 임시 폴더로 복사하지 못했습니다: {e}"
         ))
     })?;
+    // The copy is what gets built, so the copy is what gets checked.
+    let checked = crate_check::check(&copy).map_err(|problems| {
+        Error::failed(format!(
+            "Rust 크레이트를 빌드하지 않았습니다: 빌드 전 검사에서 허용하지 않는 내용이 {}개 나왔습니다(docs/sandbox.md): {}",
+            problems.len(),
+            show_path(crate_dir)
+        ))
+        .with_log(problems.join("\n"))
+    })?;
     let manifest = copy.join("Cargo.toml");
     make_workspace_root(&manifest)?;
     let manifest_args = || -> Vec<OsString> {
@@ -429,12 +439,14 @@ fn build_rust(
             cargo_step(&cargo_spec(online, &copy, &tmp, None), "Cargo.lock 만들기")?;
         }
     }
-    let mut fetch: Vec<OsString> = vec!["fetch".into(), "--locked".into()];
-    fetch.extend(manifest_args());
-    cargo_step(
-        &cargo_spec(fetch, &copy, &tmp, None),
-        "의존성 내려받기(cargo fetch)",
-    )?;
+    if !checked.dependencies.is_empty() {
+        let mut fetch: Vec<OsString> = vec!["fetch".into(), "--locked".into()];
+        fetch.extend(manifest_args());
+        cargo_step(
+            &cargo_spec(fetch, &copy, &tmp, None),
+            "의존성 내려받기(cargo fetch)",
+        )?;
+    }
 
     // Confined: cleaning and building.
     let (cargo_home, rustup_home) = sandbox::rust_homes();

@@ -24,6 +24,7 @@ macro_rules! note {
 
 pub mod cli;
 pub mod commands;
+pub mod crate_check;
 pub mod error;
 pub mod exec;
 pub mod fsutil;
