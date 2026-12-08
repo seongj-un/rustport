@@ -117,7 +117,10 @@ cargo는 모든 단계에서 깨끗한 환경으로 돕니다.
 - cargo나 rustup 설정을 바꾸는 파일: `.cargo/` 폴더, `rust-toolchain`, `rust-toolchain.toml`
 - `Cargo.toml`의 최상위 항목: `package`, `dependencies`, `features`, `bin`, `lib`, `profile`, `lints`, 빈 `workspace`만 쓸 수 있습니다. `[build-dependencies]`, `[dev-dependencies]`, `[target]`, `[patch]`, `[replace]`를 포함해 그 밖의 항목은 모두 거절합니다. `[package]`의 워크스페이스 상속(`edition.workspace = true` 등)과 `workspace` 키도 거절합니다.
 - 의존성: 실제 크레이트 이름이 허용 목록(`clap`, `serde`, `serde_json`, `regex`, `indexmap`)에 있어야 합니다. `package = "..."`로 이름을 바꾼 경우와 `[dependencies.x]` 표 형식도 실제 이름으로 판단합니다. 의존성 표에는 `version`, `features`, `default-features`, `optional`, `package`만 쓸 수 있습니다(`git`, `path`, `registry` 불가).
-- `src/` 밖의 소스: `[lib]`, `[[bin]]`의 `path`는 `src/` 안의 상대 경로여야 합니다. `#[path = "..."]`(`cfg_attr` 안 포함)와 `include!`, `include_str!`, `include_bytes!`의 경로는 `..`이 없는 상대 경로여야 하고, 인자는 이스케이프 없는 문자열 리터럴 하나여야 합니다(`concat!`, `env!`, 매크로 인자는 거절). `include`, `include_str`, `include_bytes`라는 식별자가 `!` 없이 나오면 거절합니다. `use std::include_str as read;`로 이름을 바꿔 `read!("/etc/passwd")`처럼 쓰면 위 경로 검사를 피하기 때문입니다. 같은 이름의 변수나 필드도 함께 거절됩니다.
+- `src/` 밖의 소스: `[lib]`, `[[bin]]`의 `path`는 `src/` 안의 상대 경로여야 합니다. `#[path = "..."]`(`cfg_attr` 안 포함)와 `include!`, `include_str!`, `include_bytes!`의 경로는 `..`이 없는 상대 경로여야 하고, 인자는 이스케이프 없는 문자열 리터럴 하나여야 합니다(`concat!`, `env!`, 매크로 인자는 거절). `include`, `include_str`, `include_bytes`라는 식별자가 `!` 없이 나오면 거절합니다. 이름이 `!` 없이 나오는 길은 두 가지이고, 둘 다 위 경로 검사를 피합니다.
+  - `use std::include_str as read;`로 이름을 바꿔 `read!("/etc/passwd")`처럼 씁니다.
+  - 매크로 인자로 이름을 넘깁니다. `macro_rules! m { ($n:ident) => { $n!("/etc/hostname") } }` 뒤 `m!(include_str)`이라고 쓰면 호출 자리(`$n!`)에는 경로 검사를 할 리터럴 이름이 없습니다.
+  - 그래서 `use ... as`만 보는 좁은 규칙으로는 부족하고, 이름 자체를 거절합니다. 같은 이름의 변수나 필드도 함께 거절됩니다.
 - 토큰으로 읽을 수 없는 Rust 소스
 
 검사는 `unsafe` 키워드 수도 셉니다. `tests/samples.rs`는 같은 검사로 세 `reference-rust`의 `unsafe`가 0인지 확인합니다.

@@ -560,6 +560,13 @@ mod tests {
                 "include!의 경로",
             ),
             ("fn main() { let include = 1; }\n", "include는"),
+            // The name passed to a macro that calls it: `$n!(...)` has no
+            // literal path to check, so only refusing the bare name stops
+            // it. Narrowing the rule to `use ... as` would reopen this.
+            (
+                "macro_rules! m { ($n:ident) => { $n!(\"/etc/hostname\") } }\nconst S: &str = m!(include_str);\nfn main() {}\n",
+                "include_str는 include_str!(...) 호출로만",
+            ),
         ] {
             let found = problems("", source).join("\n");
             assert!(found.contains(word), "{source}: {found}");
