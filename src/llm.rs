@@ -149,9 +149,12 @@ const REPLAY_KEY_DOMAIN: &[u8] = b"rustport-replay-v1\n";
 /// The same request can come again in one run (a fix the checks refused
 /// leaves the crate, and so the next prompt, as it was) and get another
 /// answer. The n-th time from n = 2 is `<key>-<n>.json`: recording saves
-/// every time, and replay answers in the same order. A replay asked more
-/// often than recorded gets the last recorded answer, which is what
-/// recordings made before this numbering hold.
+/// every time, writes `"seq": n` in the file, and replay answers in the
+/// same order. A replay that asks a numbered request more often than it was
+/// recorded has gone another way than the recording did and stops with
+/// [`LlmError::ReplayMissing`]. Files without `seq` were recorded before the
+/// numbering, when the same request was saved once: such a request is
+/// answered by its last file however often it is asked.
 #[derive(Debug)]
 pub struct ReplayBackend {
     dir: PathBuf,
@@ -163,6 +166,10 @@ pub struct ReplayBackend {
 struct ReplayFile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     request: Option<ReplayRequest>,
+    /// Which time of the same request this file answers (1, 2, ...);
+    /// missing in recordings made before the numbering.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    seq: Option<u32>,
     text: String,
     #[serde(default)]
     usage: Option<LlmUsage>,
@@ -335,9 +342,11 @@ impl ReplayBackend {
     pub fn save(&self, request: &LlmRequest, response: &LlmResponse) -> io::Result<PathBuf> {
         fs::create_dir_all(&self.dir)?;
         let key = Self::key(request);
-        let path = self.nth_path(&key, self.next_count(&key));
+        let n = self.next_count(&key);
+        let path = self.nth_path(&key, n);
         let file = ReplayFile {
             request: Some(ReplayRequest::of(request)),
+            seq: Some(n),
             text: response.text.clone(),
             usage: response.usage,
         };
@@ -356,13 +365,14 @@ impl LlmBackend for ReplayBackend {
     fn complete(&self, request: &LlmRequest) -> Result<LlmResponse, LlmError> {
         let key = Self::key(request);
         let n = self.next_count(&key);
-        // The n-th recording, or the last one when fewer were recorded.
+        // The n-th recording, or the last one when fewer were recorded
+        // (allowed only for files from before the numbering, below).
         let mut found = None;
         for m in (1..=n).rev() {
             let path = self.nth_path(&key, m);
             match fsutil::read_capped(&path, REPLAY_MAX_BYTES) {
                 Ok(bytes) => {
-                    found = Some((path, bytes));
+                    found = Some((m, path, bytes));
                     break;
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -374,7 +384,7 @@ impl LlmBackend for ReplayBackend {
                 }
             }
         }
-        let Some((path, bytes)) = found else {
+        let Some((m, path, bytes)) = found else {
             return Err(LlmError::ReplayMissing {
                 detail: self.explain_miss(request),
                 path: self.nth_path(&key, 1),
@@ -390,6 +400,25 @@ impl LlmBackend for ReplayBackend {
                 });
             }
         };
+        match file.seq {
+            Some(seq) if seq != m => {
+                return Err(LlmError::ReplayInvalid {
+                    path,
+                    reason: format!("파일의 순번(seq {seq})이 파일 이름의 순번({m})과 다릅니다"),
+                });
+            }
+            Some(_) if m < n => {
+                return Err(LlmError::ReplayMissing {
+                    detail: format!(
+                        "  같은 요청이 녹화에는 {m}번 있는데 {n}번째로 물었습니다(마지막 녹화: {}). 재생이 녹화 때와 다른 길로 갔습니다.",
+                        show_path(&path)
+                    ),
+                    path: self.nth_path(&key, n),
+                    key,
+                });
+            }
+            _ => {}
+        }
         if file
             .request
             .as_ref()
@@ -668,7 +697,11 @@ mod tests {
         };
         let path = backend.save(&req, &response).unwrap();
         assert_eq!(path, backend.path_for(&req));
-        assert_eq!(backend.complete(&req).unwrap(), response);
+        // Replay counts on its own backend, as a replay run does.
+        assert_eq!(
+            ReplayBackend::new(dir.path()).complete(&req).unwrap(),
+            response
+        );
         // A new backend on the same folder counts from 1 again: the first
         // file exists and is not overwritten.
         assert!(
@@ -723,12 +756,54 @@ mod tests {
             recorder.path_for(&other)
         );
 
+        // Every file says which time it answers.
+        for (path, seq) in [(&first, 1), (&second, 2)] {
+            let file: ReplayFile = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+            assert_eq!(file.seq, Some(seq), "{}", path.display());
+        }
+
         let replay = ReplayBackend::new(dir.path());
         assert_eq!(replay.complete(&req).unwrap().text, "one");
         assert_eq!(replay.complete(&other).unwrap().text, "sub");
         assert_eq!(replay.complete(&req).unwrap().text, "two");
-        // Asked more often than recorded: the last recorded answer.
-        assert_eq!(replay.complete(&req).unwrap().text, "two");
+        // Asked more often than recorded: the replay went another way than
+        // the recording, so it stops instead of answering again.
+        let Err(LlmError::ReplayMissing { path, detail, .. }) = replay.complete(&req) else {
+            panic!("a third answer");
+        };
+        assert_eq!(path, dir.path().join(format!("{key}-3.json")));
+        assert!(detail.contains("녹화에는 2번 있는데 3번째로"), "{detail}");
+        assert!(matches!(
+            replay.complete(&other),
+            Err(LlmError::ReplayMissing { .. })
+        ));
+
+        // A file numbered wrong is refused.
+        fs::write(
+            &second,
+            fs::read_to_string(&second)
+                .unwrap()
+                .replace("\"seq\": 2", "\"seq\": 1"),
+        )
+        .unwrap();
+        let replay = ReplayBackend::new(dir.path());
+        replay.complete(&req).unwrap();
+        assert!(matches!(
+            replay.complete(&req),
+            Err(LlmError::ReplayInvalid { .. })
+        ));
+    }
+
+    #[test]
+    fn a_recording_from_before_the_numbering_answers_every_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = ReplayBackend::new(dir.path());
+        let req = request("convert", "fn add");
+        let stored = r#"{"request": {"model": "haiku", "system": "convert", "prompt": "fn add"}, "text": "old"}"#;
+        fs::write(backend.path_for(&req), stored).unwrap();
+        for _ in 0..3 {
+            assert_eq!(backend.complete(&req).unwrap().text, "old");
+        }
     }
 
     #[test]
