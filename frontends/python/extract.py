@@ -73,6 +73,29 @@ BUILTIN_EXCEPTIONS = {
     "argparse.ArgumentError": "Exception",
     "argparse.ArgumentTypeError": "Exception",
 }
+# Other names of a built-in exception class (`IOError is OSError`).
+EXCEPTION_ALIASES = {"IOError": "OSError", "EnvironmentError": "OSError"}
+# Exceptions an operator raises, counted only where some `except` in the
+# program names them (or a base of them): a subscript (`d[k]`, `xs[i]`)
+# and a division (`/`, `//`, `%`).
+LOOKUP_ERRORS = {"KeyError", "IndexError"}
+DIVISION_ERRORS = {"ZeroDivisionError"}
+# Method names of str, list, dict, set, files and the runtime readers: a
+# call to one on a receiver of unknown class is not taken for a project
+# method of the same name.
+BUILTIN_METHOD_NAMES = {
+    "append", "extend", "insert", "pop", "remove", "clear", "sort", "reverse", "copy", "count", "index",
+    "get", "items", "keys", "values", "update", "setdefault", "popitem", "add", "discard", "union",
+    "intersection", "difference", "issubset", "issuperset", "split", "rsplit", "splitlines", "strip",
+    "lstrip", "rstrip", "join", "format", "lower", "upper", "title", "capitalize", "casefold",
+    "startswith", "endswith", "replace", "find", "rfind", "encode", "decode", "ljust", "rjust", "center",
+    "zfill", "isdigit", "isalpha", "isalnum", "isspace", "isupper", "islower", "partition", "rpartition",
+    "read", "readline", "readlines", "write", "writelines", "close", "flush", "seek", "tell",
+    "writerow", "writerows", "writeheader", "most_common", "total", "elements", "subtract",
+    "parse_args", "add_argument", "error", "print_help", "print_usage", "exists", "is_file", "is_dir",
+    "read_text", "write_text", "open", "resolve", "with_suffix", "group", "groups", "match", "search",
+    "fullmatch", "sub", "findall", "finditer",
+}
 MODULE_EXCEPTIONS = {
     ("json", "JSONDecodeError"): "json.JSONDecodeError",
     ("csv", "Error"): "csv.Error",
@@ -244,6 +267,23 @@ class Program:
             self.sources[rel] = text
             self.trees[rel] = tree
             self.tables[rel] = table
+
+    def caught_names(self):
+        """Built-in exceptions some `except` clause of the program names,
+        itself or through a base class other than Exception and
+        BaseException (`except LookupError` counts for KeyError)."""
+        if getattr(self, "_caught", None) is None:
+            named = set()
+            for tree in self.trees.values():
+                for node in ast.walk(tree):
+                    if isinstance(node, ast.ExceptHandler) and node.type is not None:
+                        types = node.type.elts if isinstance(node.type, ast.Tuple) else [node.type]
+                        for each in types:
+                            name = ast.unparse(each).split(".")[-1]
+                            named.add(EXCEPTION_ALIASES.get(name, name))
+            named -= {"Exception", "BaseException"}
+            self._caught = {b for b in BUILTIN_EXCEPTIONS if any(is_subclass(self, b, n) for n in named)}
+        return self._caught
 
     def mark_unsupported(self, rel, node, construct):
         line = getattr(node, "lineno", 1)
@@ -894,8 +934,8 @@ class Extractor:
         extends = None
         error_chain = []
         if found is not None:
-            if found[0] == "builtin" and found[2] in BUILTIN_EXCEPTIONS:
-                error_chain = [node.name, found[2]]
+            if found[0] == "builtin" and EXCEPTION_ALIASES.get(found[2], found[2]) in BUILTIN_EXCEPTIONS:
+                error_chain = [node.name, EXCEPTION_ALIASES.get(found[2], found[2])]
             elif found[0] == "std" and (found[1], found[2]) in MODULE_EXCEPTIONS:
                 error_chain = [node.name, MODULE_EXCEPTIONS[(found[1], found[2])]]
             elif found[0] in ("project", "local"):
@@ -961,18 +1001,33 @@ class Extractor:
                 program.mark_unsupported(rel, member, "nested class")
             else:
                 program.mark_unsupported(rel, member, "class body statement")
-        if not dataclass and constructor is not None:
+        post_init = next((m for m in node.body if isinstance(m, ast.FunctionDef) and m.name == "__post_init__"), None)
+        if constructor is not None or dataclass and post_init is not None:
+            # What `__init__`, `__post_init__` and the other methods assign
+            # to `self` besides the declared fields.
             fields += self.init_fields(rel, node, constructor, fields, scope, types, type_params)
-        if dataclass:
+        if dataclass and constructor is None:
+            # The generated `__init__` (a dataclass's own one is kept, as in
+            # CPython): one parameter per field but `field(init=False)`
+            # ones, then `__post_init__`, whose raises it shares.
+            no_init = {
+                m.target.id for m in node.body
+                if isinstance(m, ast.AnnAssign) and isinstance(m.target, ast.Name) and isinstance(m.value, ast.Call)
+                and ast.unparse(m.value.func).split(".")[-1] == "field"
+                and any(k.arg == "init" and isinstance(k.value, ast.Constant) and k.value.value is False for k in m.value.keywords)
+            }
             init_params = []
             for f in fields:
-                if f["is_static"]:
+                if f["is_static"] or f["name"] in no_init:
                     continue
                 init_params.append(param_entry(
                     f["name"], f["ty"], optional=f["initializer"] is not None, default=f["initializer"],
                 ))
             constructor = self.function_shell("constructor", init_params, {"kind": "void"}, snippet(rel, lines, node))
-            program.units[(rel, f"{qual}.__init__")] = Unit(rel, f"{qual}.__init__", None, constructor, cls=(rel, node.name))
+            unit = Unit(rel, f"{qual}.__init__", None, constructor, cls=(rel, node.name))
+            if post_init is not None:
+                unit.sites.append(((rel, f"{qual}.__post_init__"), f"calls __post_init__ (line {post_init.lineno})", []))
+            program.units[(rel, f"{qual}.__init__")] = unit
         item = {
             "item": "class",
             "name": node.name,
@@ -991,13 +1046,16 @@ class Extractor:
         return item
 
     def init_fields(self, rel, node, constructor, declared, scope, types, type_params):
-        """Fields of an ordinary class: what its methods assign to `self.x`,
-        in the order first seen (`__init__` first)."""
+        """Fields of an ordinary class (or a dataclass with its own
+        `__init__` or a `__post_init__`): what its methods assign to
+        `self.x`, in the order first seen (`__init__` or `__post_init__`
+        first)."""
         seen = {f["name"] for f in declared}
         out = []
-        init = next(m for m in node.body if isinstance(m, ast.FunctionDef) and m.name == "__init__")
-        param_types = {p["name"]: p["ty"] for p in constructor["params"]}
-        members = [init] + [m for m in node.body if isinstance(m, ast.FunctionDef) and m is not init]
+        methods = {m.name: m for m in node.body if isinstance(m, ast.FunctionDef)}
+        init = methods.get("__init__") or methods.get("__post_init__")
+        param_types = {p["name"]: p["ty"] for p in constructor["params"]} if constructor is not None else {}
+        members = ([init] if init else []) + [m for m in node.body if isinstance(m, ast.FunctionDef) and m is not init]
         for fn in members:
             self_name = fn.args.args[0].arg if fn.args.args else "self"
             for n in ast.walk(fn):
@@ -1195,6 +1253,9 @@ class Analyzer:
         } if not isinstance(node, ast.Lambda) else set()
         self.locals = self.local_names(node)
         self.reader_vars = self.reader_names(node)
+        # Locals whose project class is known: `x = Cls(...)`, `x: Cls`,
+        # and loop variables over a list of a class.
+        self.local_classes = {}
 
     def local_names(self, node):
         """Names the function binds itself (symtable), so a module constant
@@ -1351,17 +1412,86 @@ class Analyzer:
         return None
 
     def class_of(self, e):
-        """The project class of a parameter by its hint."""
+        """The project class of a receiver: a parameter by its hint, a
+        local made from a class or annotated with one, or `self.attr` by
+        the field's type."""
+        ty = self.type_of(e)
+        if ty is not None and ty.get("kind") == "union":
+            named = [t for t in ty["types"] if t.get("kind") == "named"]
+            ty = named[0] if len(named) == 1 else ty
+        if ty is not None and ty.get("kind") == "named" and (ty.get("file"), ty.get("name")) in self.program.classes:
+            return (ty["file"], ty["name"])
+        return None
+
+    def type_of(self, e):
+        """The IR type of a name or `self.attr` when this analysis knows
+        it, else None."""
         if isinstance(e, ast.Name):
+            if e.id in self.local_classes:
+                file, name = self.local_classes[e.id]
+                return {"kind": "named", "name": name, "file": file, "args": []}
             for p in self.unit.fn["params"]:
                 if p["name"] == e.id:
-                    ty = p["ty"]
-                    if ty.get("kind") == "union":
-                        named = [t for t in ty["types"] if t.get("kind") == "named"]
-                        ty = named[0] if len(named) == 1 else ty
-                    if ty.get("kind") == "named":
-                        return (ty["file"], ty["name"])
+                    return None if is_unknown(p["ty"]) else p["ty"]
+            if e.id not in self.locals:
+                const = self.constant(e.id)
+                if const:
+                    return self.program.consts[const].get("ty")
+            return None
+        if isinstance(e, ast.Attribute) and isinstance(e.value, ast.Name):
+            if e.value.id == self.self_name and self.unit.cls:
+                cls = self.program.classes.get(self.unit.cls)
+                for f in (cls or {}).get("fields", []):
+                    if f["name"] == e.attr:
+                        return None if is_unknown(f["ty"]) else f["ty"]
+            found = self.scope.dotted(e)
+            if found and found[0] == "std" and (found[1], found[2]) == ("sys", "argv"):
+                return {"kind": "array", "element": {"kind": "string"}}
         return None
+
+    def note_local(self, target, value, annotation=None):
+        """Records the class of a local from `x = Cls(...)` or `x: Cls`,
+        and runtime readers made in the function (`r = csv.reader(f)`)."""
+        if not isinstance(target, ast.Name):
+            return
+        if annotation is not None:
+            ty = TypeReader(self.program, self.scope).read(annotation)
+            if ty.get("kind") == "named" and (ty.get("file"), ty.get("name")) in self.program.classes:
+                self.local_classes[target.id] = (ty["file"], ty["name"])
+                return
+        if isinstance(value, ast.Call):
+            callee = self.callee(value)
+            if callee is not None and callee[1].endswith(".__init__"):
+                self.local_classes[target.id] = (callee[0], callee[1].removesuffix(".__init__"))
+                return
+            found = self.scope.dotted(value.func)
+            if found and found[0] == "std" and found[1] == "csv" and f"csv.{found[2]}" in RAISING_ITERATION:
+                self.reader_vars[target.id] = f"csv.{found[2]}"
+                return
+        self.local_classes.pop(target.id, None)
+
+    def methods_named(self, attr):
+        """Project methods called `attr`, for a receiver of unknown class."""
+        if attr.startswith("__") or attr in BUILTIN_METHOD_NAMES:
+            return []
+        return sorted(
+            key for key, unit in self.program.units.items()
+            if unit.method is not None and not unit.method["is_static"] and key[1].split(".")[-1] == attr
+        )
+
+    def unknown_receiver(self, e):
+        """A receiver this analysis cannot type: a parameter without a
+        hint, a local of unknown origin, or an attribute of one."""
+        if isinstance(e, ast.Name):
+            if e.id == self.self_name:
+                return False
+            if e.id not in self.locals and e.id not in self.params and self.scope.lookup(e.id):
+                # A module, a class or another imported name.
+                return False
+            return self.type_of(e) is None
+        if isinstance(e, ast.Attribute):
+            return self.type_of(e) is None and not (self.scope.dotted(e) or ("",))[0] in ("std", "builtin")
+        return False
 
     def std_call(self, call):
         func = call.func
@@ -1382,6 +1512,8 @@ class Analyzer:
         kind, where, name = found
         if kind == "std" and (where, name) in MODULE_EXCEPTIONS:
             return MODULE_EXCEPTIONS[(where, name)]
+        if kind == "builtin":
+            return EXCEPTION_ALIASES.get(name, name)
         return name
 
     # ---- the walk
@@ -1426,6 +1558,8 @@ class Analyzer:
                 self.changed_at(t)
                 if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
                     self.bind(t, self.value(node.value))
+                if isinstance(node, (ast.Assign, ast.AnnAssign)):
+                    self.note_local(t, node.value, node.annotation if isinstance(node, ast.AnnAssign) else None)
                 if isinstance(t, ast.Name) and t.id not in self.locals:
                     const = self.constant(t.id)
                     if const:
@@ -1436,6 +1570,11 @@ class Analyzer:
         if isinstance(node, (ast.For, ast.comprehension)):
             iterated = self.value(node.iter)
             self.bind(node.target, (iterated[0], False) if iterated else None)
+            over = self.type_of(node.iter)
+            if isinstance(node.target, ast.Name) and over is not None and over.get("kind") == "array":
+                element = over["element"]
+                if element.get("kind") == "named" and (element.get("file"), element.get("name")) in self.program.classes:
+                    self.local_classes[node.target.id] = (element["file"], element["name"])
             if isinstance(node.iter, ast.Name) and node.iter.id in self.reader_vars:
                 kind = self.reader_vars[node.iter.id]
                 self.unit.sites.append((RAISING_ITERATION[kind], f"reading {kind} raises {', '.join(RAISING_ITERATION[kind])} (line {getattr(node, 'lineno', line)})", handlers))
@@ -1445,11 +1584,49 @@ class Analyzer:
             pass
         if isinstance(node, ast.Call):
             self.call(node, handlers, line)
+        if isinstance(node, ast.Subscript) and not isinstance(node.ctx, ast.Store) and not isinstance(node.slice, ast.Slice):
+            raised = self.lookup_errors(node.value)
+            if raised:
+                self.unit.sites.append((raised, f"{ast.unparse(node)} raises {', '.join(raised)} (line {line})", handlers))
+        division = isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Div, ast.FloorDiv, ast.Mod)) and not self.is_text(node.left)
+        division = division or isinstance(node, ast.AugAssign) and isinstance(node.op, (ast.Div, ast.FloorDiv, ast.Mod))
+        if division:
+            raised = sorted(DIVISION_ERRORS & self.program.caught_names())
+            if raised:
+                self.unit.sites.append((raised, f"division raises ZeroDivisionError (line {line})", handlers))
         if isinstance(node, ast.Lambda):
             self.visit(node.body, handlers)
             return
+        if isinstance(node, ast.AnnAssign):
+            # The annotation is a type, not code that runs.
+            for child in (node.target, node.value):
+                if child is not None:
+                    self.visit(child, handlers, caught_here)
+            return
         for child in ast.iter_child_nodes(node):
             self.visit(child, handlers, caught_here)
+
+    def is_text(self, e):
+        """`"%d" % n` formats, it does not divide."""
+        return isinstance(e, (ast.Constant, ast.JoinedStr)) and isinstance(getattr(e, "value", ""), str)
+
+    def lookup_errors(self, receiver):
+        """What `receiver[i]` can raise and some handler in the program
+        names: `KeyError` for a dict, `IndexError` for a list, tuple or
+        str, either one when the type is unknown; nothing for a Counter
+        or a defaultdict."""
+        caught = self.program.caught_names() & LOOKUP_ERRORS
+        if not caught:
+            return []
+        ty = self.type_of(receiver)
+        kind = ty.get("kind") if ty else None
+        if kind in ("counter", "default_dict"):
+            return []
+        if kind == "map":
+            return sorted(caught & {"KeyError"})
+        if kind in ("array", "tuple", "string"):
+            return sorted(caught & {"IndexError"})
+        return sorted(caught)
 
     @property
     def aliases_exc(self):
@@ -1494,6 +1671,12 @@ class Analyzer:
             if isinstance(func, ast.Name) or isinstance(func, ast.Attribute) and not isinstance(func.value, ast.Name):
                 pass
             return
+        if isinstance(func, ast.Attribute) and self.class_of(func.value) is None and self.unknown_receiver(func.value):
+            # A receiver of unknown class: any project method of this name
+            # may be the one called. A `Result` too many is safer than one
+            # missing, which the model could not add.
+            for key in self.methods_named(func.attr):
+                unit.sites.append((key, f"may call {key[1]} (line {line})", handlers))
         raised = self.std_call(node)
         if raised:
             label = ast.unparse(func)
@@ -1694,9 +1877,9 @@ def apply_observations(program, observed, scopes, modules):
                 p["ty"] = ty
             elif needs_detail(p["ty"]):
                 p["ty"] = fill_detail(p["ty"], ty)
-            elif p["ty"].get("kind") == "float" and ty.get("kind") == "num" or uses_num(ty) and p["ty"].get("kind") == "union" and any(h.get("kind") == "float" for h in p["ty"]["types"]):
-                p["ty"] = replace_float(p["ty"])
-                notes.append(f"{rel}: {qualname}: 매개변수 {p['name']}는 float 힌트에 int와 float이 모두 와서 수 타입(num)으로 둡니다")
+            elif widen_floats(p["ty"], ty) != p["ty"]:
+                p["ty"] = widen_floats(p["ty"], ty)
+                notes.append(f"{rel}: {qualname}: 매개변수 {p['name']}는 float 힌트 자리에 int와 float이 모두 와서 수 타입(num)으로 둡니다")
             elif not assignable(ty, p["ty"], program.classes):
                 notes.append(f"{rel}: {qualname}: 매개변수 {p['name']}의 힌트와 실행 중 관찰({', '.join(names)})이 다릅니다. 힌트를 따릅니다")
         names = seen.get("returns", [])
@@ -1709,12 +1892,11 @@ def apply_observations(program, observed, scopes, modules):
                 fn["returns"] = fill_detail(fn["returns"], ty)
             elif fn["returns"].get("kind") == "void" and ty.get("kind") != "null":
                 notes.append(f"{rel}: {qualname}: 반환 힌트와 실행 중 관찰({', '.join(names)})이 다릅니다. 힌트를 따릅니다")
+            elif fn["returns"].get("kind") != "void" and widen_floats(fn["returns"], ty) != fn["returns"]:
+                fn["returns"] = widen_floats(fn["returns"], ty)
+                notes.append(f"{rel}: {qualname}: 반환값은 float 힌트 자리에 int와 float이 모두 와서 수 타입(num)으로 둡니다")
             elif fn["returns"].get("kind") != "void" and not assignable(ty, fn["returns"], program.classes):
-                if fn["returns"].get("kind") == "float" and ty.get("kind") == "num":
-                    fn["returns"] = {"kind": "num"}
-                    notes.append(f"{rel}: {qualname}: 반환값이 float 힌트에 int와 float이 모두 와서 수 타입(num)으로 둡니다")
-                else:
-                    notes.append(f"{rel}: {qualname}: 반환 힌트와 실행 중 관찰({', '.join(names)})이 다릅니다. 힌트를 따릅니다")
+                notes.append(f"{rel}: {qualname}: 반환 힌트와 실행 중 관찰({', '.join(names)})이 다릅니다. 힌트를 따릅니다")
     for (rel, name), item in program.classes.items():
         seen = observed.classes.get(f"{rel}:{name}", {})
         for field in item["fields"]:
@@ -1724,21 +1906,45 @@ def apply_observations(program, observed, scopes, modules):
             ty = observed.ty(names, scopes[rel])
             if needs_detail(field["ty"]):
                 field["ty"] = fill_detail(field["ty"], ty)
-        if item.get("constructor") is not None and "dataclass" in item.get("decorators", []):
-            for p, field in zip(item["constructor"]["params"], [f for f in item["fields"] if not f["is_static"]]):
-                p["ty"] = field["ty"]
+            elif widen_floats(field["ty"], ty) != field["ty"]:
+                field["ty"] = widen_floats(field["ty"], ty)
+                notes.append(f"{rel}: {name}.{field['name']}는 float 힌트 자리에 int와 float이 모두 와서 수 타입(num)으로 둡니다")
+        ctor = item.get("constructor")
+        # The generated dataclass `__init__` (it has the class's snippet)
+        # takes the fields: the same types, by name.
+        if ctor is not None and "dataclass" in item.get("decorators", []) and ctor["snippet"] == item["snippet"]:
+            by_name = {f["name"]: f for f in item["fields"] if not f["is_static"]}
+            for p in ctor["params"]:
+                if p["name"] in by_name:
+                    p["ty"] = by_name[p["name"]]["ty"]
 
 
-def uses_num(ty):
-    return ty.get("kind") == "num" or ty.get("kind") == "union" and any(t.get("kind") == "num" for t in ty["types"])
-
-
-def replace_float(ty):
-    if ty.get("kind") == "float":
-        return {"kind": "num"}
-    if ty.get("kind") == "union":
-        return {"kind": "union", "types": [replace_float(t) for t in ty["types"]]}
-    return ty
+def widen_floats(hint, seen):
+    """`hint` with each `float` the run filled with both ints and floats
+    (`num`, or a union holding int and float) turned into `num`, following
+    lists, sets, dicts, tuples and unions. The same hint when nothing
+    changes."""
+    parts = seen["types"] if seen.get("kind") == "union" else [seen]
+    kind = hint.get("kind")
+    if kind == "float":
+        kinds = {p.get("kind") for p in parts}
+        return {"kind": "num"} if "num" in kinds or {"int", "float"} <= kinds else hint
+    if kind == "union":
+        types = [widen_floats(h, seen) for h in hint["types"]]
+        return hint if types == hint["types"] else {"kind": "union", "types": types}
+    same = [p for p in parts if p.get("kind") == kind]
+    if not same:
+        return hint
+    s = same[0]
+    out = dict(hint)
+    if kind in ("array", "set", "generator"):
+        out["element"] = widen_floats(hint["element"], s["element"])
+    elif kind in ("map", "counter", "default_dict"):
+        out["key"] = widen_floats(hint["key"], s["key"])
+        out["value"] = widen_floats(hint["value"], s["value"])
+    elif kind == "tuple" and len(hint["elements"]) == len(s["elements"]):
+        out["elements"] = [widen_floats(h, x) for h, x in zip(hint["elements"], s["elements"])]
+    return out if out != hint else hint
 
 
 def needs_detail(ty):

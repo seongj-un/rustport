@@ -1,0 +1,1377 @@
+{
+  "schema_version": 2,
+  "lang": "python",
+  "frontend": "python",
+  "modules": [
+    {
+      "file": "main.py",
+      "imports": [
+        {
+          "from": "csv",
+          "file": null,
+          "names": [
+            {
+              "name": "*",
+              "alias": "csv",
+              "type_only": false
+            }
+          ]
+        },
+        {
+          "from": "sys",
+          "file": null,
+          "names": [
+            {
+              "name": "*",
+              "alias": "sys",
+              "type_only": false
+            }
+          ]
+        },
+        {
+          "from": "typing",
+          "file": null,
+          "names": [
+            {
+              "name": "TextIO",
+              "alias": "TextIO",
+              "type_only": false
+            }
+          ]
+        },
+        {
+          "from": "store",
+          "file": "store.py",
+          "names": [
+            {
+              "name": "AppError",
+              "alias": "AppError",
+              "type_only": false
+            },
+            {
+              "name": "Line",
+              "alias": "Line",
+              "type_only": false
+            },
+            {
+              "name": "Pair",
+              "alias": "Pair",
+              "type_only": false
+            },
+            {
+              "name": "Service",
+              "alias": "Service",
+              "type_only": false
+            },
+            {
+              "name": "Store",
+              "alias": "Store",
+              "type_only": false
+            }
+          ]
+        }
+      ],
+      "items": [
+        {
+          "item": "const",
+          "name": "VERBOSE",
+          "exported": true,
+          "ty": {
+            "kind": "boolean"
+          },
+          "literal": false,
+          "mutated": true,
+          "snippet": {
+            "span": {
+              "line": 7,
+              "column": 1,
+              "end_line": 7
+            },
+            "source": "VERBOSE = False"
+          }
+        },
+        {
+          "item": "const",
+          "name": "COUNT",
+          "exported": true,
+          "ty": {
+            "kind": "int"
+          },
+          "literal": 0,
+          "mutated": true,
+          "snippet": {
+            "span": {
+              "line": 8,
+              "column": 1,
+              "end_line": 8
+            },
+            "source": "COUNT = 0"
+          }
+        },
+        {
+          "item": "const",
+          "name": "LIMIT",
+          "exported": true,
+          "ty": {
+            "kind": "int"
+          },
+          "literal": 3,
+          "mutated": false,
+          "snippet": {
+            "span": {
+              "line": 9,
+              "column": 1,
+              "end_line": 9
+            },
+            "source": "LIMIT = 3"
+          }
+        },
+        {
+          "item": "const",
+          "name": "PRICES",
+          "exported": true,
+          "ty": {
+            "kind": "map",
+            "key": {
+              "kind": "string"
+            },
+            "value": {
+              "kind": "int"
+            }
+          },
+          "literal": null,
+          "mutated": false,
+          "snippet": {
+            "span": {
+              "line": 10,
+              "column": 1,
+              "end_line": 10
+            },
+            "source": "PRICES = {\"a\": 1, \"b\": 2}"
+          }
+        },
+        {
+          "item": "function",
+          "name": "log",
+          "exported": true,
+          "type_params": [],
+          "params": [
+            {
+              "name": "msg",
+              "ty": {
+                "kind": "string"
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            }
+          ],
+          "returns": {
+            "kind": "void"
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": false,
+          "snippet": {
+            "span": {
+              "line": 13,
+              "column": 1,
+              "end_line": 15
+            },
+            "source": "def log(msg: str) -> None:\n    if VERBOSE:\n        print(msg, file=sys.stderr)"
+          }
+        },
+        {
+          "item": "function",
+          "name": "run",
+          "exported": true,
+          "type_params": [],
+          "params": [
+            {
+              "name": "path",
+              "ty": {
+                "kind": "string"
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            }
+          ],
+          "returns": {
+            "kind": "int"
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": true,
+          "snippet": {
+            "span": {
+              "line": 18,
+              "column": 1,
+              "end_line": 21
+            },
+            "source": "def run(path: str) -> int:\n    store = Store(path)\n    store.load()\n    return len(store.items)"
+          },
+          "raises": [
+            "AppError"
+          ],
+          "throws_because": [
+            "calls Store.load (line 20)"
+          ]
+        },
+        {
+          "item": "function",
+          "name": "refresh_all",
+          "exported": true,
+          "type_params": [],
+          "params": [
+            {
+              "name": "services",
+              "ty": {
+                "kind": "array",
+                "element": {
+                  "kind": "named",
+                  "name": "Service",
+                  "file": "store.py",
+                  "args": []
+                }
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": true
+            }
+          ],
+          "returns": {
+            "kind": "void"
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": true,
+          "snippet": {
+            "span": {
+              "line": 24,
+              "column": 1,
+              "end_line": 26
+            },
+            "source": "def refresh_all(services: list[Service]) -> None:\n    for s in services:\n        s.refresh()"
+          },
+          "raises": [
+            "AppError"
+          ],
+          "throws_because": [
+            "calls Service.refresh (line 26)"
+          ]
+        },
+        {
+          "item": "function",
+          "name": "poke",
+          "exported": true,
+          "type_params": [],
+          "params": [
+            {
+              "name": "thing",
+              "ty": {
+                "kind": "unknown"
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            }
+          ],
+          "returns": {
+            "kind": "void"
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": true,
+          "snippet": {
+            "span": {
+              "line": 29,
+              "column": 1,
+              "end_line": 30
+            },
+            "source": "def poke(thing) -> None:\n    thing.load()"
+          },
+          "raises": [
+            "AppError"
+          ],
+          "throws_because": [
+            "may call Store.load (line 30)"
+          ]
+        },
+        {
+          "item": "function",
+          "name": "count_rows",
+          "exported": true,
+          "type_params": [],
+          "params": [
+            {
+              "name": "source",
+              "ty": {
+                "kind": "runtime",
+                "name": "typing.TextIO",
+                "args": []
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            }
+          ],
+          "returns": {
+            "kind": "int"
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": true,
+          "snippet": {
+            "span": {
+              "line": 33,
+              "column": 1,
+              "end_line": 38
+            },
+            "source": "def count_rows(source: TextIO) -> int:\n    reader = csv.DictReader(source)\n    n = 0\n    for _row in reader:\n        n += 1\n    return n"
+          },
+          "raises": [
+            "UnicodeDecodeError",
+            "csv.Error"
+          ],
+          "throws_because": [
+            "reading csv.DictReader raises csv.Error, UnicodeDecodeError (line 36)"
+          ]
+        },
+        {
+          "item": "function",
+          "name": "price",
+          "exported": true,
+          "type_params": [],
+          "params": [
+            {
+              "name": "name",
+              "ty": {
+                "kind": "string"
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            }
+          ],
+          "returns": {
+            "kind": "int"
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": true,
+          "snippet": {
+            "span": {
+              "line": 41,
+              "column": 1,
+              "end_line": 42
+            },
+            "source": "def price(name: str) -> int:\n    return PRICES[name]"
+          },
+          "raises": [
+            "KeyError"
+          ],
+          "throws_because": [
+            "PRICES[name] raises KeyError (line 42)"
+          ]
+        },
+        {
+          "item": "function",
+          "name": "share",
+          "exported": true,
+          "type_params": [],
+          "params": [
+            {
+              "name": "total",
+              "ty": {
+                "kind": "int"
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            },
+            {
+              "name": "people",
+              "ty": {
+                "kind": "int"
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            }
+          ],
+          "returns": {
+            "kind": "int"
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": true,
+          "snippet": {
+            "span": {
+              "line": 45,
+              "column": 1,
+              "end_line": 46
+            },
+            "source": "def share(total: int, people: int) -> int:\n    return total // people"
+          },
+          "raises": [
+            "ZeroDivisionError"
+          ],
+          "throws_because": [
+            "division raises ZeroDivisionError (line 46)"
+          ]
+        },
+        {
+          "item": "function",
+          "name": "lookup",
+          "exported": true,
+          "type_params": [],
+          "params": [
+            {
+              "name": "name",
+              "ty": {
+                "kind": "string"
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            }
+          ],
+          "returns": {
+            "kind": "int"
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": false,
+          "snippet": {
+            "span": {
+              "line": 49,
+              "column": 1,
+              "end_line": 53
+            },
+            "source": "def lookup(name: str) -> int:\n    try:\n        return price(name)\n    except KeyError:\n        return -1"
+          }
+        },
+        {
+          "item": "function",
+          "name": "split",
+          "exported": true,
+          "type_params": [],
+          "params": [
+            {
+              "name": "total",
+              "ty": {
+                "kind": "int"
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            },
+            {
+              "name": "people",
+              "ty": {
+                "kind": "int"
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            }
+          ],
+          "returns": {
+            "kind": "int"
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": false,
+          "snippet": {
+            "span": {
+              "line": 56,
+              "column": 1,
+              "end_line": 60
+            },
+            "source": "def split(total: int, people: int) -> int:\n    try:\n        return share(total, people)\n    except ZeroDivisionError:\n        return 0"
+          }
+        },
+        {
+          "item": "function",
+          "name": "read_or_empty",
+          "exported": true,
+          "type_params": [],
+          "params": [
+            {
+              "name": "path",
+              "ty": {
+                "kind": "string"
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            }
+          ],
+          "returns": {
+            "kind": "string"
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": false,
+          "snippet": {
+            "span": {
+              "line": 63,
+              "column": 1,
+              "end_line": 68
+            },
+            "source": "def read_or_empty(path: str) -> str:\n    try:\n        with open(path, encoding=\"utf-8\") as f:\n            return f.read()\n    except IOError:\n        return \"\""
+          }
+        },
+        {
+          "item": "function",
+          "name": "main",
+          "exported": true,
+          "type_params": [],
+          "params": [],
+          "returns": {
+            "kind": "int"
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": true,
+          "snippet": {
+            "span": {
+              "line": 71,
+              "column": 1,
+              "end_line": 82
+            },
+            "source": "def main() -> int:\n    global VERBOSE\n    VERBOSE = \"-v\" in sys.argv\n    log(f\"limit {LIMIT}\")\n    line = Line(2, 1.5)\n    pair = Pair(\"a,b\")\n    print(line.total, pair.left, lookup(\"c\"), split(1, 0), read_or_empty(\"x\"))\n    try:\n        return run(sys.argv[1] if len(sys.argv) > 1 else \"\")\n    except AppError as e:\n        print(f\"error: {e}\", file=sys.stderr)\n        return 1"
+          },
+          "raises": [
+            "ValueError"
+          ],
+          "throws_because": [
+            "calls Line (line 75)"
+          ]
+        }
+      ],
+      "statements": [
+        {
+          "span": {
+            "line": 85,
+            "column": 1,
+            "end_line": 85
+          },
+          "source": "COUNT += 1"
+        }
+      ],
+      "main_guard": {
+        "span": {
+          "line": 87,
+          "column": 1,
+          "end_line": 88
+        },
+        "source": "if __name__ == \"__main__\":\n    sys.exit(main())"
+      }
+    },
+    {
+      "file": "store.py",
+      "imports": [
+        {
+          "from": "csv",
+          "file": null,
+          "names": [
+            {
+              "name": "*",
+              "alias": "csv",
+              "type_only": false
+            }
+          ]
+        },
+        {
+          "from": "collections",
+          "file": null,
+          "names": [
+            {
+              "name": "defaultdict",
+              "alias": "defaultdict",
+              "type_only": false
+            }
+          ]
+        },
+        {
+          "from": "dataclasses",
+          "file": null,
+          "names": [
+            {
+              "name": "dataclass",
+              "alias": "dataclass",
+              "type_only": false
+            },
+            {
+              "name": "field",
+              "alias": "field",
+              "type_only": false
+            }
+          ]
+        },
+        {
+          "from": "pathlib",
+          "file": null,
+          "names": [
+            {
+              "name": "Path",
+              "alias": "Path",
+              "type_only": false
+            }
+          ]
+        },
+        {
+          "from": "typing",
+          "file": null,
+          "names": [
+            {
+              "name": "TextIO",
+              "alias": "TextIO",
+              "type_only": false
+            }
+          ]
+        }
+      ],
+      "items": [
+        {
+          "item": "class",
+          "name": "AppError",
+          "exported": true,
+          "type_params": [],
+          "extends": null,
+          "error_chain": [
+            "AppError",
+            "Exception"
+          ],
+          "fields": [],
+          "constructor": null,
+          "methods": [],
+          "snippet": {
+            "span": {
+              "line": 12,
+              "column": 1,
+              "end_line": 13
+            },
+            "source": "class AppError(Exception):\n    pass"
+          }
+        },
+        {
+          "item": "class",
+          "name": "InputError",
+          "exported": true,
+          "type_params": [],
+          "extends": {
+            "kind": "named",
+            "name": "AppError",
+            "file": "store.py",
+            "args": []
+          },
+          "error_chain": [
+            "InputError",
+            "AppError",
+            "Exception"
+          ],
+          "fields": [
+            {
+              "name": "path",
+              "ty": {
+                "kind": "runtime",
+                "name": "pathlib.Path",
+                "args": []
+              },
+              "optional": false,
+              "readonly": false,
+              "is_static": false,
+              "private": false,
+              "initializer": null
+            }
+          ],
+          "constructor": {
+            "name": "constructor",
+            "exported": false,
+            "type_params": [],
+            "params": [
+              {
+                "name": "path",
+                "ty": {
+                  "kind": "runtime",
+                  "name": "pathlib.Path",
+                  "args": []
+                },
+                "optional": false,
+                "rest": false,
+                "default": null,
+                "pattern": null,
+                "mutated": false
+              },
+              {
+                "name": "msg",
+                "ty": {
+                  "kind": "string"
+                },
+                "optional": false,
+                "rest": false,
+                "default": null,
+                "pattern": null,
+                "mutated": false
+              }
+            ],
+            "returns": {
+              "kind": "void"
+            },
+            "generator": false,
+            "is_async": false,
+            "arrow": false,
+            "throws": false,
+            "snippet": {
+              "span": {
+                "line": 19,
+                "column": 5,
+                "end_line": 21
+              },
+              "source": "    def __init__(self, path: Path, msg: str) -> None:\n        super().__init__(msg)\n        self.path = path"
+            }
+          },
+          "methods": [],
+          "snippet": {
+            "span": {
+              "line": 16,
+              "column": 1,
+              "end_line": 21
+            },
+            "source": "class InputError(AppError):\n    \"\"\"An exception class with a field that is not plain (a path).\"\"\"\n\n    def __init__(self, path: Path, msg: str) -> None:\n        super().__init__(msg)\n        self.path = path"
+          }
+        },
+        {
+          "item": "class",
+          "name": "Report",
+          "exported": true,
+          "type_params": [],
+          "extends": null,
+          "error_chain": [],
+          "fields": [
+            {
+              "name": "rows",
+              "ty": {
+                "kind": "runtime",
+                "name": "csv.DictReader",
+                "args": []
+              },
+              "optional": false,
+              "readonly": false,
+              "is_static": false,
+              "private": false,
+              "initializer": null
+            },
+            {
+              "name": "writer",
+              "ty": {
+                "kind": "runtime",
+                "name": "csv.DictWriter",
+                "args": []
+              },
+              "optional": false,
+              "readonly": false,
+              "is_static": false,
+              "private": false,
+              "initializer": null
+            },
+            {
+              "name": "groups",
+              "ty": {
+                "kind": "default_dict",
+                "key": {
+                  "kind": "string"
+                },
+                "value": {
+                  "kind": "array",
+                  "element": {
+                    "kind": "string"
+                  }
+                }
+              },
+              "optional": false,
+              "readonly": false,
+              "is_static": false,
+              "private": false,
+              "initializer": null
+            }
+          ],
+          "constructor": {
+            "name": "constructor",
+            "exported": false,
+            "type_params": [],
+            "params": [
+              {
+                "name": "source",
+                "ty": {
+                  "kind": "runtime",
+                  "name": "typing.TextIO",
+                  "args": []
+                },
+                "optional": false,
+                "rest": false,
+                "default": null,
+                "pattern": null,
+                "mutated": false
+              },
+              {
+                "name": "out",
+                "ty": {
+                  "kind": "runtime",
+                  "name": "typing.TextIO",
+                  "args": []
+                },
+                "optional": false,
+                "rest": false,
+                "default": null,
+                "pattern": null,
+                "mutated": false
+              }
+            ],
+            "returns": {
+              "kind": "void"
+            },
+            "generator": false,
+            "is_async": false,
+            "arrow": false,
+            "throws": false,
+            "snippet": {
+              "span": {
+                "line": 27,
+                "column": 5,
+                "end_line": 30
+              },
+              "source": "    def __init__(self, source: TextIO, out: TextIO) -> None:\n        self.rows: csv.DictReader = csv.DictReader(source)\n        self.writer: csv.DictWriter = csv.DictWriter(out, fieldnames=[\"name\", \"total\"])\n        self.groups: defaultdict[str, list[str]] = defaultdict(list)"
+            }
+          },
+          "methods": [
+            {
+              "function": {
+                "name": "write",
+                "exported": true,
+                "type_params": [],
+                "params": [
+                  {
+                    "name": "name",
+                    "ty": {
+                      "kind": "string"
+                    },
+                    "optional": false,
+                    "rest": false,
+                    "default": null,
+                    "pattern": null,
+                    "mutated": false
+                  },
+                  {
+                    "name": "total",
+                    "ty": {
+                      "kind": "int"
+                    },
+                    "optional": false,
+                    "rest": false,
+                    "default": null,
+                    "pattern": null,
+                    "mutated": false
+                  }
+                ],
+                "returns": {
+                  "kind": "void"
+                },
+                "generator": false,
+                "is_async": false,
+                "arrow": false,
+                "throws": false,
+                "snippet": {
+                  "span": {
+                    "line": 32,
+                    "column": 5,
+                    "end_line": 33
+                  },
+                  "source": "    def write(self, name: str, total: int) -> None:\n        self.writer.writerow({\"name\": name, \"total\": str(total)})"
+                }
+              },
+              "is_static": false,
+              "private": false,
+              "mutates_this": false
+            }
+          ],
+          "snippet": {
+            "span": {
+              "line": 24,
+              "column": 1,
+              "end_line": 33
+            },
+            "source": "class Report:\n    \"\"\"A class holding CSV readers and writers and a defaultdict.\"\"\"\n\n    def __init__(self, source: TextIO, out: TextIO) -> None:\n        self.rows: csv.DictReader = csv.DictReader(source)\n        self.writer: csv.DictWriter = csv.DictWriter(out, fieldnames=[\"name\", \"total\"])\n        self.groups: defaultdict[str, list[str]] = defaultdict(list)\n\n    def write(self, name: str, total: int) -> None:\n        self.writer.writerow({\"name\": name, \"total\": str(total)})"
+          }
+        },
+        {
+          "item": "class",
+          "name": "Store",
+          "exported": true,
+          "type_params": [],
+          "extends": null,
+          "error_chain": [],
+          "fields": [
+            {
+              "name": "path",
+              "ty": {
+                "kind": "string"
+              },
+              "optional": false,
+              "readonly": false,
+              "is_static": false,
+              "private": false,
+              "initializer": null
+            },
+            {
+              "name": "items",
+              "ty": {
+                "kind": "array",
+                "element": {
+                  "kind": "string"
+                }
+              },
+              "optional": false,
+              "readonly": false,
+              "is_static": false,
+              "private": false,
+              "initializer": null
+            }
+          ],
+          "constructor": {
+            "name": "constructor",
+            "exported": false,
+            "type_params": [],
+            "params": [
+              {
+                "name": "path",
+                "ty": {
+                  "kind": "string"
+                },
+                "optional": false,
+                "rest": false,
+                "default": null,
+                "pattern": null,
+                "mutated": false
+              }
+            ],
+            "returns": {
+              "kind": "void"
+            },
+            "generator": false,
+            "is_async": false,
+            "arrow": false,
+            "throws": false,
+            "snippet": {
+              "span": {
+                "line": 37,
+                "column": 5,
+                "end_line": 39
+              },
+              "source": "    def __init__(self, path: str) -> None:\n        self.path = path\n        self.items: list[str] = []"
+            }
+          },
+          "methods": [
+            {
+              "function": {
+                "name": "load",
+                "exported": true,
+                "type_params": [],
+                "params": [],
+                "returns": {
+                  "kind": "void"
+                },
+                "generator": false,
+                "is_async": false,
+                "arrow": false,
+                "throws": true,
+                "snippet": {
+                  "span": {
+                    "line": 41,
+                    "column": 5,
+                    "end_line": 44
+                  },
+                  "source": "    def load(self) -> None:\n        if not self.path:\n            raise AppError(\"no path\")\n        self.items.append(self.path)"
+                },
+                "raises": [
+                  "AppError"
+                ],
+                "throws_because": [
+                  "raise AppError (line 43)"
+                ]
+              },
+              "is_static": false,
+              "private": false,
+              "mutates_this": true
+            }
+          ],
+          "snippet": {
+            "span": {
+              "line": 36,
+              "column": 1,
+              "end_line": 44
+            },
+            "source": "class Store:\n    def __init__(self, path: str) -> None:\n        self.path = path\n        self.items: list[str] = []\n\n    def load(self) -> None:\n        if not self.path:\n            raise AppError(\"no path\")\n        self.items.append(self.path)"
+          }
+        },
+        {
+          "item": "class",
+          "name": "Service",
+          "exported": true,
+          "type_params": [],
+          "extends": null,
+          "error_chain": [],
+          "fields": [
+            {
+              "name": "store",
+              "ty": {
+                "kind": "named",
+                "name": "Store",
+                "file": "store.py",
+                "args": []
+              },
+              "optional": false,
+              "readonly": false,
+              "is_static": false,
+              "private": false,
+              "initializer": null
+            }
+          ],
+          "constructor": {
+            "name": "constructor",
+            "exported": false,
+            "type_params": [],
+            "params": [
+              {
+                "name": "store",
+                "ty": {
+                  "kind": "named",
+                  "name": "Store",
+                  "file": "store.py",
+                  "args": []
+                },
+                "optional": false,
+                "rest": false,
+                "default": null,
+                "pattern": null,
+                "mutated": false
+              }
+            ],
+            "returns": {
+              "kind": "void"
+            },
+            "generator": false,
+            "is_async": false,
+            "arrow": false,
+            "throws": false,
+            "snippet": {
+              "span": {
+                "line": 48,
+                "column": 5,
+                "end_line": 49
+              },
+              "source": "    def __init__(self, store: Store) -> None:\n        self.store = store"
+            }
+          },
+          "methods": [
+            {
+              "function": {
+                "name": "refresh",
+                "exported": true,
+                "type_params": [],
+                "params": [],
+                "returns": {
+                  "kind": "void"
+                },
+                "generator": false,
+                "is_async": false,
+                "arrow": false,
+                "throws": true,
+                "snippet": {
+                  "span": {
+                    "line": 51,
+                    "column": 5,
+                    "end_line": 52
+                  },
+                  "source": "    def refresh(self) -> None:\n        self.store.load()"
+                },
+                "raises": [
+                  "AppError"
+                ],
+                "throws_because": [
+                  "calls Store.load (line 52)"
+                ]
+              },
+              "is_static": false,
+              "private": false,
+              "mutates_this": true
+            }
+          ],
+          "snippet": {
+            "span": {
+              "line": 47,
+              "column": 1,
+              "end_line": 52
+            },
+            "source": "class Service:\n    def __init__(self, store: Store) -> None:\n        self.store = store\n\n    def refresh(self) -> None:\n        self.store.load()"
+          }
+        },
+        {
+          "item": "class",
+          "name": "Line",
+          "exported": true,
+          "type_params": [],
+          "extends": null,
+          "error_chain": [],
+          "fields": [
+            {
+              "name": "qty",
+              "ty": {
+                "kind": "int"
+              },
+              "optional": false,
+              "readonly": false,
+              "is_static": false,
+              "private": false,
+              "initializer": null
+            },
+            {
+              "name": "price",
+              "ty": {
+                "kind": "float"
+              },
+              "optional": false,
+              "readonly": false,
+              "is_static": false,
+              "private": false,
+              "initializer": null
+            },
+            {
+              "name": "total",
+              "ty": {
+                "kind": "float"
+              },
+              "optional": false,
+              "readonly": false,
+              "is_static": false,
+              "private": false,
+              "initializer": "field(init=False)"
+            }
+          ],
+          "constructor": {
+            "name": "constructor",
+            "exported": true,
+            "type_params": [],
+            "params": [
+              {
+                "name": "qty",
+                "ty": {
+                  "kind": "int"
+                },
+                "optional": false,
+                "rest": false,
+                "default": null,
+                "pattern": null,
+                "mutated": false
+              },
+              {
+                "name": "price",
+                "ty": {
+                  "kind": "float"
+                },
+                "optional": false,
+                "rest": false,
+                "default": null,
+                "pattern": null,
+                "mutated": false
+              }
+            ],
+            "returns": {
+              "kind": "void"
+            },
+            "generator": false,
+            "is_async": false,
+            "arrow": false,
+            "throws": true,
+            "snippet": {
+              "span": {
+                "line": 55,
+                "column": 1,
+                "end_line": 64
+              },
+              "source": "@dataclass\nclass Line:\n    qty: int\n    price: float\n    total: float = field(init=False)\n\n    def __post_init__(self) -> None:\n        if self.qty < 0:\n            raise ValueError(\"negative quantity\")\n        self.total = self.qty * self.price"
+            },
+            "raises": [
+              "ValueError"
+            ],
+            "throws_because": [
+              "calls __post_init__ (line 61)"
+            ]
+          },
+          "methods": [
+            {
+              "function": {
+                "name": "__post_init__",
+                "exported": false,
+                "type_params": [],
+                "params": [],
+                "returns": {
+                  "kind": "void"
+                },
+                "generator": false,
+                "is_async": false,
+                "arrow": false,
+                "throws": true,
+                "snippet": {
+                  "span": {
+                    "line": 61,
+                    "column": 5,
+                    "end_line": 64
+                  },
+                  "source": "    def __post_init__(self) -> None:\n        if self.qty < 0:\n            raise ValueError(\"negative quantity\")\n        self.total = self.qty * self.price"
+                },
+                "raises": [
+                  "ValueError"
+                ],
+                "throws_because": [
+                  "raise ValueError (line 63)"
+                ]
+              },
+              "is_static": false,
+              "private": false,
+              "mutates_this": true
+            }
+          ],
+          "snippet": {
+            "span": {
+              "line": 55,
+              "column": 1,
+              "end_line": 64
+            },
+            "source": "@dataclass\nclass Line:\n    qty: int\n    price: float\n    total: float = field(init=False)\n\n    def __post_init__(self) -> None:\n        if self.qty < 0:\n            raise ValueError(\"negative quantity\")\n        self.total = self.qty * self.price"
+          },
+          "decorators": [
+            "dataclass"
+          ]
+        },
+        {
+          "item": "class",
+          "name": "Pair",
+          "exported": true,
+          "type_params": [],
+          "extends": null,
+          "error_chain": [],
+          "fields": [
+            {
+              "name": "left",
+              "ty": {
+                "kind": "string"
+              },
+              "optional": false,
+              "readonly": false,
+              "is_static": false,
+              "private": false,
+              "initializer": null
+            },
+            {
+              "name": "right",
+              "ty": {
+                "kind": "string"
+              },
+              "optional": false,
+              "readonly": false,
+              "is_static": false,
+              "private": false,
+              "initializer": null
+            }
+          ],
+          "constructor": {
+            "name": "constructor",
+            "exported": false,
+            "type_params": [],
+            "params": [
+              {
+                "name": "both",
+                "ty": {
+                  "kind": "string"
+                },
+                "optional": false,
+                "rest": false,
+                "default": null,
+                "pattern": null,
+                "mutated": false
+              }
+            ],
+            "returns": {
+              "kind": "void"
+            },
+            "generator": false,
+            "is_async": false,
+            "arrow": false,
+            "throws": false,
+            "snippet": {
+              "span": {
+                "line": 72,
+                "column": 5,
+                "end_line": 73
+              },
+              "source": "    def __init__(self, both: str) -> None:\n        self.left, self.right = both.split(\",\", 1)"
+            }
+          },
+          "methods": [],
+          "snippet": {
+            "span": {
+              "line": 67,
+              "column": 1,
+              "end_line": 73
+            },
+            "source": "@dataclass\nclass Pair:\n    left: str\n    right: str\n\n    def __init__(self, both: str) -> None:\n        self.left, self.right = both.split(\",\", 1)"
+          },
+          "decorators": [
+            "dataclass"
+          ]
+        }
+      ],
+      "statements": []
+    }
+  ],
+  "unsupported": []
+}

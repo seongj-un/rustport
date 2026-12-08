@@ -83,6 +83,17 @@ fn percent_formatting_matches_cpython() {
     }
 }
 
+/// `IOError` and `EnvironmentError` are other names of `OSError`.
+#[test]
+fn exception_aliases_are_the_same_class() {
+    for alias in ["IOError", "EnvironmentError"] {
+        assert!(py::is_subclass("FileNotFoundError", alias));
+        assert!(py::is_subclass("OSError", alias));
+        assert!(py::is_subclass(alias, "OSError"));
+        assert!(!py::is_subclass("ValueError", alias));
+    }
+}
+
 /// Python's int has no limit; past i64 the program stops (v1 range)
 /// instead of saturating or wrapping.
 #[test]

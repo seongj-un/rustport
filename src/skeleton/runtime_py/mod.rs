@@ -87,7 +87,13 @@ pub fn exception_base(class: &str) -> Option<&'static str> {
 /// Whether `class` is `of` or derives from it (`FileNotFoundError` is an
 /// `OSError`, `JSONDecodeError` a `ValueError`).
 pub fn is_subclass(class: &str, of: &str) -> bool {
-    let mut current = Some(class);
+    // Other names of the same class (`IOError is OSError`).
+    let canonical = |name| match name {
+        "IOError" | "EnvironmentError" => "OSError",
+        other => other,
+    };
+    let of = canonical(of);
+    let mut current = Some(canonical(class));
     while let Some(c) = current {
         if c == of {
             return true;
