@@ -44,6 +44,9 @@ jobs:
           cc --version | head -n 1
           uname -r
           cat /sys/kernel/security/lsm; echo
+      # The TypeScript frontend's pinned compiler (typescript 6.0.3).
+      - name: npm ci (TypeScript frontend)
+        run: npm ci --prefix frontends/ts
       - name: cargo fmt
         run: |
           cargo fmt --all --check
