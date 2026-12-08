@@ -15,7 +15,7 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
 
 - `--lang ts`: 생략하면 `sample.toml`의 `lang`, 그다음 파일 확장자로 정합니다. 지금은 TypeScript만 변환합니다.
 - `--model <이름>`: 함수를 채울 모델. 기본 `sonnet`.
-- `--record-llm <폴더>`: 모델에 보낸 요청과 응답을 요청마다 파일 하나로 남깁니다(`src/llm.rs`의 `ReplayBackend` 형식). 새 폴더나 빈 폴더만 받습니다. 한 실행에서 같은 요청이 다시 나오면(검사가 거절한 수정은 크레이트를 그대로 두므로 다음 프롬프트도 같습니다) 두 번째부터는 `<키>-2.json`, `<키>-3.json`으로 남기고, 재생은 같은 순서로 답합니다. 첫 번째는 번호 없는 `<키>.json`이라 이전 녹화도 그대로 맞습니다. 재생에서 녹화된 횟수보다 더 물으면 마지막 녹화로 답합니다.
+- `--record-llm <폴더>`: 모델에 보낸 요청과 응답을 요청마다 파일 하나로 남깁니다(`src/llm.rs`의 `ReplayBackend` 형식). 새 폴더나 빈 폴더만 받습니다. 한 실행에서 같은 요청이 다시 나오면(검사가 거절한 수정은 크레이트를 그대로 두므로 다음 프롬프트도 같습니다) 두 번째부터는 `<키>-2.json`, `<키>-3.json`으로 남기고, 재생은 같은 순서로 답합니다. 첫 번째는 번호 없는 `<키>.json`이라 이전 녹화도 그대로 맞습니다. 파일마다 몇 번째 응답인지 `"seq": n`으로 적습니다. 재생에서 녹화된 횟수보다 더 물으면 재생이 녹화 때와 다른 길로 간 것이므로, 대신 답하지 않고 "녹화된 응답이 없습니다"(몇 번 녹화됐고 몇 번째로 물었는지)로 멈춥니다. `seq`가 없는 파일은 순번 녹화 이전 형식이라(그때는 같은 요청을 한 번만 남겼습니다) 몇 번을 물어도 마지막 파일로 답합니다. 파일의 `seq`와 파일 이름의 순번이 다르면 쓸 수 없는 녹화로 봅니다.
 - `--replay <폴더>`: 모델 대신 녹화로 답합니다. 녹화에 없는 요청이 나오면 거기서 멈춥니다. 시험과 CI는 이 방식만 씁니다.
 - `--target-dir <폴더>`: 생성 크레이트의 cargo 빌드 폴더. 주지 않으면 변환 한 번 동안 쓰는 임시 폴더를 만듭니다. 규칙은 `compare --target-dir`과 같습니다(`docs/samples.md`).
 - `--skeleton-only`: 모델을 부르지 않고 `todo!()` 본문의 뼈대만 쓴 뒤 격리 안에서 `cargo check`로 확인합니다. 뼈대가 컴파일되지 않으면 규칙의 버그입니다. 시그니처를 모델이 정하는 함수나 상수(제네릭 함수 등)는 뼈대에 없으므로, 이 모드에서는 자리 표시 함수 `pub fn name() { todo!() }`를 둡니다. 그래야 다른 모듈의 `use crate::a::{name}`이 풀립니다. 자리 표시 함수는 프롬프트에 보이지 않고, 검증 루프의 "뼈대만" 확인(아래)도 같은 렌더링을 씁니다.
@@ -38,7 +38,7 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
 ### 모듈과 이름
 
 - `a/b.ts`는 `src/a_b.rs`가 됩니다. Rust나 뼈대가 쓰는 이름(`main`, `js`, `thrown`, `lib`, `std` 등)은 `_ts`를 붙입니다(`main.ts`는 `main_ts`).
-- 함수, 메서드, 변수 이름은 snake_case, 타입은 PascalCase, 리터럴 상수는 SCREAMING_SNAKE_CASE입니다. Rust 예약어와 겹치면 `_`를 붙입니다.
+- 함수, 메서드, 변수 이름은 snake_case, 타입은 PascalCase, 리터럴 상수는 SCREAMING_SNAKE_CASE입니다. Rust 예약어와 겹치면 `_`를 붙입니다. 자유 함수, 상수, import 이름 `process`도 `process_`가 됩니다. 검사는 매크로 호출 안의 `process`(`println!("{}", process(x))`)를 `std::process` 모듈로 보고 거절하기 때문입니다(`r#process`도 `process`로 읽습니다).
 - import는 `use crate::<모듈>::{...}`가 됩니다. 별칭 import는 `as`로 옮깁니다. `node:fs` 같은 런타임 모듈은 `src/js.rs`가 대신합니다.
 
 ### 타입
@@ -86,12 +86,13 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
 
 - 함수, 메서드, 생성자, 리터럴이 아닌 상수, 모듈의 최상위 문장이 각각 자리 하나입니다.
 - 문자열, 숫자, 불리언 리터럴 상수는 `pub const`입니다. 그 밖의 상수는 값을 돌려주는 함수(`COMMANDS`는 `commands()`)이고, 읽힐 때마다 다시 계산됩니다. 함수를 담은 상수(`const isCommand = oneOf(...)`)는 그 함수 자체입니다.
-- 어떤 코드가 상수를 그 자리에서 바꾸면(`seen.add(x)`, `push`, `set`, `delete`, `sort` 같은 메서드 호출, `totals[k] = v`, `stats.n += 1`) 읽을 때마다 새로 계산해서는 안 됩니다. 이런 상수는 스레드 로컬 `thread_local! { pub static SEEN_STATE: RefCell<T> = RefCell::new(seen()); }`에 두고, 함수 `seen()`은 처음 값만 만듭니다. 모델은 이 상수를 `SEEN_STATE.with_borrow(..)`와 `with_borrow_mut(..)`로만 읽고 바꿉니다. 이 상수를 가져오는 다른 모듈도 `SEEN_STATE`를 함께 가져옵니다. 바꾸는지는 모든 모듈의 원문과 프런트엔드가 계산한 정보로 판단합니다(`src/skeleton/mutation.rs`).
+- 어떤 코드가 상수를 그 자리에서 바꾸면(`seen.add(x)`, `push`, `set`, `delete`, `sort` 같은 메서드 호출, `totals[k] = v`, `stats.n += 1`) 읽을 때마다 새로 계산해서는 안 됩니다. 이런 상수는 스레드 로컬 `thread_local! { pub static SEEN_STATE: RefCell<T> = RefCell::new(seen()); }`에 두고, 함수 `seen()`은 처음 값만 만듭니다. 모델은 이 상수를 `SEEN_STATE.with_borrow(..)`와 `with_borrow_mut(..)`로만 읽고 바꿉니다. 이 상수를 가져오는 다른 모듈도 `SEEN_STATE`를 함께 가져옵니다. 바꾸는지는 프런트엔드가 TypeScript 심볼로 판단해 중간 표현의 상수에 `mutated`로 적습니다(`frontends/ts/extract.mjs`의 `scanUnit`). 함수, 메서드, 생성자 본문과 모듈 최상위 코드(문장, 상수 초기값)를 모두 봅니다.
   - 바꾸는 메서드 호출: 컬렉션 메서드(`add`, `push`, `set`, `delete`, `sort` 등)와, 프런트엔드가 `mutates_this`로 표시한 프로젝트 메서드(`registry.track(x)`)입니다.
   - 멤버 연쇄는 끝까지 따라갑니다. `state.items.push(x)`, `rooms[i].booked = true`, `totals.get(k)!.push(x)`, `++stats.n`, `delete cache[k]`가 모두 바꾸는 것입니다.
-  - 매개변수를 바꾸는(`mutated`) 함수, 메서드, 생성자에 상수나 그 안의 값을 넘기면(`addTo(seen, x)`, `Object.assign(config, extra)`) 바꾸는 것으로 봅니다.
-  - 다른 이름을 거쳐 바꾸는 것(`const r = rooms[0]; r.booked = true`)은 보지 못합니다. 그런 상수는 읽을 때마다 새로 만들어져 케이스에서 틀린 결과로 드러납니다.
-  - 같은 이름의 지역 변수가 있으면 바꾸는 것으로 볼 수 있는데, 공유해도 결과는 같습니다.
+  - 매개변수를 바꾸는(`mutated`) 함수, 메서드, 생성자에 상수나 그 안의 값을 넘기면(`addTo(seen, x)`) 바꾸는 것으로 봅니다. `Object.assign(target, ...)`은 첫 인자를 바꿉니다. 매개변수의 `mutated`도 같은 방식으로 퍼집니다. 받은 매개변수를 그것을 바꾸는 다른 함수에 넘기면(`function tagAll(s, xs) { for (const x of xs) tagOne(s, x) }`) 그 매개변수도 바뀌는 것입니다. `this`를 그렇게 넘기는 메서드는 `mutates_this`입니다.
+  - 다른 이름을 거쳐 바꾸는 것도 봅니다. 그 이름은 `for (const r of rooms)`의 변수, `rooms`에서 시작하는 식으로 정한 지역 변수(`const r = rooms.find(...)`, `rooms[0]`, `Object.values(rooms)`, `a ?? rooms[0]`, 다시 대입한 `let`), 배열 메서드에 넘긴 콜백의 매개변수(`rooms.forEach((r) => ...)`, `rooms.filter(...).forEach(...)`, `reduce`는 둘째 매개변수부터)입니다. import 별칭(`import { rooms as all }`)과 네임스페이스 import(`data.rooms`)도 심볼로 풀립니다. 같은 이름의 지역 변수는 다른 심볼이라 상수로 보지 않습니다. `this`나 매개변수를 거쳐 바꾸는 것에도 같은 규칙을 씁니다.
+  - 보지 못하는 것: 프로젝트 함수가 돌려준 값을 거쳐 바꾸는 것(`const r = pick(rooms); r.booked = true`), 객체나 배열에 담았다가 꺼내 바꾸는 것. 그런 상수는 읽을 때마다 새로 만들어져 케이스에서 틀린 결과로 드러납니다. 복사본(`rooms.slice()`, `rooms.map(...)`)을 바꾸는 것은 원래 상수를 바꾸는 것으로 보는데, 공유해도 결과는 같습니다.
+  - 타입을 정하지 못한 상수(모델이 함수 전체를 쓰는 상수)도 바뀌면 공유 상태입니다. 규칙이 모델이 쓴 함수 바로 뒤에 그 반환 타입으로 `thread_local!`을 둡니다. 이 선언은 그 함수와 같은 자리로 보므로, 여기서 난 오류는 그 함수를 고치는 요청이 됩니다. 함수를 아직 받지 못했으면 개요에 "함수를 쓰면 선언됩니다"라고만 보입니다.
 - 런타임 `js`의 `to_fixed`는 0으로 반올림되는 음수의 부호를 남깁니다(`(-0.0001).toFixed(2)`는 `"-0.00"`, `-0`만 `"0.00"`). `json_parse` 오류는 V8 문구(`Unexpected end of JSON input`, `Unexpected token 'h', "hello" is not valid JSON`, `Unexpected non-whitespace character after JSON at position 7 (line 1 column 8)`, `Expected property name or '}' in JSON at position 1 (line 1 column 2)`)로, `read_file_utf8`과 `write_file` 오류는 Node 문구(`ENOENT: no such file or directory, open 'x'`, `EACCES: permission denied, open 'x'`, 폴더를 읽으면 `EISDIR: illegal operation on a directory, read`, 폴더에 쓰면 `EISDIR: illegal operation on a directory, open 'x'`)로 맞춥니다. 그 밖의 JSON 구문 오류는 같은 형식이지만 위치가 V8과 다를 수 있습니다.
 - 생성자가 없는 클래스의 `new()`는 필드 초기값이 모두 단순한 리터럴(`[]`, `new Map()`, 숫자, 문자열, `null`)이면 규칙이 씁니다.
 - 모듈의 최상위 문장은 `pub fn module_init()`이고, `main`이 import 순서대로 부른 뒤 `process.exitCode`로 끝냅니다.
@@ -127,7 +128,7 @@ JavaScript와 같은 결과를 내야 하는 동작을 모은 고정 모듈입�
 ## 검증 루프
 
 1. 모듈마다 함수를 받습니다. 받지 못한 함수는 모듈 단위로 다시 묻습니다(최대 3번).
-2. 격리 안에서 `cargo build --release`를 JSON 메시지로 돌립니다. 모델이 더한 `use` 줄에서 난 오류(이미 있는 이름을 다시 들여옴, 없는 경로)는 그 줄을 빼고 모델에 묻지 않고 다시 빌드합니다. 다른 오류는 기본 위치가 든 함수(또는 보조 코드)를 찾아, 모듈마다 요청 하나로 그 함수들을 고치게 합니다. 함수 하나는 컴파일 오류로 최대 3번 다시 묻고, 그래도 안 되면 `todo!()`로 돌리고 실패로 셉니다. 케이스 수정(3단계)에서 다시 쓴 함수는 새 코드이므로 이 횟수를 0부터 다시 셉니다(케이스 수정이 3라운드라서 함수 하나가 받는 컴파일 수정은 최대 12번). 모델이 쓰지 않은 코드에서 오류가 나면 바로 멈추고 그 오류를 보고서 `notes`에 남깁니다. 뼈대가 만든 코드(함수 밖), 규칙이 쓴 본문, 모델이 채우지 않은(`todo!()`) 함수의 시그니처가 여기에 해당합니다. 모델에 물어도 고칠 수 없고 같은 빌드만 되풀이되기 때문입니다. 멈추기 전에 뼈대만(모든 자리 `todo!()`, 모델 코드 없음) 같은 격리에서 `cargo check`합니다. 뼈대만으로도 실패하면 규칙의 버그이고, 통과하면 모델이 더한 보조 코드(`type String = u8;`처럼 규칙이 쓰는 이름을 가리는 것)가 원인이라 `stopped`에 "모델이 더한 코드 때문에"라고 적습니다.
+2. 격리 안에서 `cargo build --release`를 JSON 메시지로 돌립니다. 모델이 더한 `use` 줄에서 난 오류(이미 있는 이름을 다시 들여옴, 없는 경로)는 그 줄을 빼고 모델에 묻지 않고 다시 빌드합니다. 다른 오류는 기본 위치가 든 함수(또는 보조 코드)를 찾아, 모듈마다 요청 하나로 그 함수들을 고치게 합니다. 함수 하나는 컴파일 오류로 최대 3번 다시 묻고, 그래도 안 되면 `todo!()`로 돌리고 실패로 셉니다. 케이스 수정(3단계)에서 다시 쓴 함수는 새 코드이므로 이 횟수를 0부터 다시 셉니다(케이스 수정이 3라운드라서 함수 하나가 받는 컴파일 수정은 최대 12번). 모델이 쓰지 않은 코드에서 오류가 나면 바로 멈추고 그 오류를 보고서 `notes`에 남깁니다. 뼈대가 만든 코드(함수 밖), 규칙이 쓴 본문, 모델이 채우지 않은(`todo!()`) 함수의 시그니처가 여기에 해당합니다. 모델에 물어도 고칠 수 없고 같은 빌드만 되풀이되기 때문입니다. 멈추기 전에 뼈대만(모든 자리 `todo!()`, 모델 코드 없음) 같은 격리에서 `cargo check`합니다. 뼈대만으로도 컴파일 오류가 나면 규칙의 버그이고, 통과하면 모델이 더한 보조 코드(`type String = u8;`처럼 규칙이 쓰는 이름을 가리는 것)가 원인이라 `stopped`에 "모델이 더한 코드 때문에"라고 적습니다. 이 확인이 시간 초과나 준비 실패로 끝나거나 cargo가 컴파일 오류 없이 실패하면 어느 쪽인지 모르므로 "원인을 확인하지 못했습니다"와 그 이유를 적습니다.
 3. 빌드가 되면 샘플의 케이스를 `compare`와 같은 방식으로 실행합니다. 실패한 케이스(최대 6개)의 인자, stdin, 작업 폴더 파일 이름, stdout/stderr/종료 코드/파일 차이를 Rust 코드 전체, TypeScript 원문 전체와 함께 보내고, 고친 함수만 받습니다. 이 수정은 최대 3라운드이고, 매번 2단계부터 다시 합니다.
 4. 케이스를 가장 많이 통과한 상태(같으면 나중 것)를 보관합니다. 마지막 수정 뒤 빌드가 되지 않거나 통과한 케이스가 줄면 그 상태로 되돌려 크레이트를 쓰고, 보고서의 `compare`와 `build_ok`도 그 상태를 적습니다. 되돌렸다는 것은 `notes`에 남습니다. 그래서 디스크의 크레이트와 보고서는 늘 같은 코드를 설명합니다.
 
@@ -179,7 +180,7 @@ ledger 실제 변환(녹화한 회차)의 보고서에서 목록 일부를 줄�
 ## 시험
 
 - 뼈대: 타입 매핑 단위 시험(`src/skeleton/tests.rs`, 그 픽스처도 `cargo check`), ledger 뼈대가 `todo!()` 상태로 `cargo check` 통과, `tests/fixtures/ts/*`와 `tests/fixtures/skeleton/*`의 모든 픽스처가 `--skeleton-only`로 `cargo check` 통과(`tests/convert.rs`). `tests/fixtures/skeleton/`에는 뼈대를 깨던 구문이 하나씩 있습니다.
-  - `prelude-names`: `Result`, `Option`, `Rc`, `IndexMap` 같은 이름의 TS 타입. Rust의 prelude와 모듈 머리의 import를 가리지 않게 `Result2`처럼 번호를 붙입니다.
+  - `prelude-names`: `Result`, `Option`, `Rc`, `IndexMap` 같은 이름의 TS 타입. Rust의 prelude와 모듈 머리의 import를 가리지 않게 `Result2`처럼 번호를 붙입니다. `lines.ts`의 함수 `process`는 `process_`이고, 별칭 import(`process as tidy`)도 그 이름을 가져옵니다.
   - `number-keys`: `Set<number>`, `Map<number, …>` 필드를 가진 클래스(`f64`는 해시할 수 없어 옮기지 못함)와 그것을 쓰는 타입. 옮기지 못한 타입은 다른 모듈이 가져오지 않습니다(이유는 `notes`).
   - `number-fields`: `Infinity`, `-Infinity`, `NaN` 초기값. `f64::INFINITY`, `f64::NEG_INFINITY`, `f64::NAN`으로 씁니다.
   - `generic-class`: 제네릭 클래스의 메서드는 `impl<T: Clone + PartialEq + std::fmt::Debug> Stack<T>` 블록에 둡니다.

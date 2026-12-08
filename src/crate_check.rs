@@ -764,6 +764,11 @@ mod tests {
                 "use std::process::{self as p};\nfn main() { p::Command::new(\"node\").status().ok(); }\n",
                 "process::{self as ...}",
             ),
+            // A raw identifier is the same name (the answer check agrees).
+            (
+                "fn main() {\n    use std::r#process::{self as P};\n    P::Command::new(\"node\").status().ok();\n}\n",
+                "process::{self as ...}",
+            ),
         ] {
             let found = problems("", source).join("\n");
             assert!(found.contains(word), "{source}: {found}");

@@ -139,8 +139,16 @@ pub fn describe_slot(slot: &Slot) -> String {
         }
         SlotKind::SharedConstant => {
             let state = crate::skeleton::shared_state_name(&slot.ts_name);
+            let declared = if slot.signature.is_some() {
+                "the module declares".to_string()
+            } else {
+                format!(
+                    "the rules declare right after this function, typed by its return type (`thread_local! {{ pub static {state}: std::cell::RefCell<R> = std::cell::RefCell::new({}()); }}`, do not write it yourself)",
+                    slot.name
+                )
+            };
             shared = format!(
-                " It returns the initial value of a TypeScript constant that functions change. The value lives in the thread-local `{state}` the module declares: everywhere the constant is read or changed, use `{state}.with_borrow(|v| ...)` or `{state}.with_borrow_mut(|v| ...)`, never this function."
+                " It returns the initial value of a TypeScript constant that functions change. The value lives in the thread-local `{state}` {declared}: everywhere the constant is read or changed, use `{state}.with_borrow(|v| ...)` or `{state}.with_borrow_mut(|v| ...)`, never this function."
             );
             shared.as_str()
         }

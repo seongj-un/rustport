@@ -241,6 +241,12 @@ pub struct Const {
     /// The value when the initializer is a plain literal (string, number,
     /// boolean, or a template without substitutions), in its evaluated form.
     pub literal: Option<serde_json::Value>,
+    /// Some code changes the value in place (assigns into it, calls a
+    /// changing method on it, or passes it where a function changes its
+    /// parameter), also through another name that refers into it. Such a
+    /// constant is shared state in Rust (`docs/convert.md`).
+    #[serde(default)]
+    pub mutated: bool,
     pub snippet: Snippet,
 }
 

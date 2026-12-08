@@ -476,17 +476,70 @@ fn every_fixture_skeleton_passes_cargo_check() {
         "{code}"
     );
     // Changes through a project method called from two functions, one
-    // level inside, and through a function that changes its parameter;
-    // a constant that is only read stays a plain function.
+    // level inside, through a function that changes its parameter, and
+    // through other names (a `for ... of` variable, `forEach` and
+    // `filter(...).forEach` callbacks, a local set from `find`, a
+    // parameter passed on, `Object.assign` on a parameter, an import alias
+    // and a namespace import); a constant that is only read stays a plain
+    // function, also when read through other names.
     let code = fs::read_to_string(dir.path().join("shared-registry/src/main_ts.rs")).unwrap();
-    for state in ["REGISTRY_STATE", "STATE_STATE", "ROOMS_STATE", "SEEN_STATE"] {
+    let data = fs::read_to_string(dir.path().join("shared-registry/src/data.rs")).unwrap();
+    for (state, file) in [
+        ("REGISTRY_STATE", &code),
+        ("STATE_STATE", &code),
+        ("ROOMS_STATE", &code),
+        ("SEEN_STATE", &code),
+        ("FLOORS_STATE", &code),
+        ("DESKS_STATE", &code),
+        ("HALLS_STATE", &code),
+        ("TABLES_STATE", &code),
+        ("TAGS_STATE", &code),
+        ("NOTES_STATE", &data),
+        ("TALLY_STATE", &data),
+        ("CONFIG_STATE", &data),
+    ] {
         assert!(
-            code.contains(&format!("pub static {state}: std::cell::RefCell<")),
-            "{state}\n{code}"
+            file.contains(&format!("pub static {state}: std::cell::RefCell<")),
+            "{state}\n{file}"
         );
     }
-    assert!(!code.contains("LIMITS_STATE"), "{code}");
+    for state in [
+        "LIMITS_STATE",
+        "LABELS_STATE",
+        "LEVELS_STATE",
+        "ORDER_STATE",
+    ] {
+        assert!(!code.contains(state) && !data.contains(state), "{state}");
+    }
+    // Passing `this.names` to a function (declared after the class) that
+    // changes its parameter.
+    assert!(code.contains("pub fn reset(&mut self)"), "{code}");
     assert!(code.contains("pub fn limits() -> "), "{code}");
+    // The other module imports the state with the constant.
+    assert!(
+        code.contains("CONFIG_STATE") && code.contains("NOTES_STATE"),
+        "{code}"
+    );
+    // A changed constant without a Rust type: the thread-local follows the
+    // return type of the function the model writes (here the placeholder).
+    assert!(
+        code.contains(
+            "pub static MARKS_STATE: std::cell::RefCell<()> = std::cell::RefCell::new(marks());"
+        ),
+        "{code}"
+    );
+    // A function called `process` is `process_`, imported as is and under
+    // an alias.
+    let lines = fs::read_to_string(dir.path().join("prelude-names/src/lines.rs")).unwrap();
+    assert!(
+        lines.contains("pub fn process_(line: &str) -> String"),
+        "{lines}"
+    );
+    let main = fs::read_to_string(dir.path().join("prelude-names/src/main_ts.rs")).unwrap();
+    assert!(
+        main.contains("use crate::lines::{process_ as tidy, process_all};"),
+        "{main}"
+    );
     // A generic function the model types, imported by another module: a
     // placeholder keeps the skeleton's import resolving.
     let util = fs::read_to_string(dir.path().join("generic-import/src/util.rs")).unwrap();

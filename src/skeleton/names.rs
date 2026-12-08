@@ -55,6 +55,18 @@ pub fn escape(ident: String) -> String {
     }
 }
 
+/// A function, constant or import name: `process` gives `process_`. The
+/// checks read a bare `process` inside a macro call (`println!("{}",
+/// process(x))`) as the module `std::process` passed to a macro and refuse
+/// the function (`docs/sandbox.md`); `r#process` is read as `process` too.
+pub fn value(name: String) -> String {
+    if name == "process" {
+        "process_".to_string()
+    } else {
+        name
+    }
+}
+
 /// Makes an identifier start with a letter or `_`.
 fn leading(ident: String, prefix: &str) -> String {
     match ident.chars().next() {
@@ -145,5 +157,8 @@ mod tests {
         assert!(!is_plain_ident("1abc"));
         assert!(!is_plain_ident("type"));
         assert_eq!(unique("a".into(), |n| n == "a" || n == "a2"), "a3");
+        assert_eq!(value(snake("process")), "process_");
+        assert_eq!(value(snake("processLine")), "process_line");
+        assert_eq!(value(snake("type")), "r#type");
     }
 }
