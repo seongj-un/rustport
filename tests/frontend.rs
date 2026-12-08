@@ -156,6 +156,122 @@ export class Bag {
     assert!(bag.methods[0].mutates_this);
 }
 
+/// A string, number or boolean is never changed in place: changing the
+/// new array `split` gives (directly, through a local or a callback) does
+/// not change the parameter, `this` or the constant it came from. A
+/// project function passed by name to an array method is followed like an
+/// inline callback.
+#[test]
+fn changes_to_arrays_made_from_strings_and_named_callbacks() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("a.ts"),
+        r#"import { markAll } from "./z.ts";
+
+export interface Room {
+  booked: boolean;
+}
+
+export const PATH: string = ["a", "b"].join("/");
+
+export function command(line: string): string {
+  const parts = line.trim().split(/\s+/);
+  const cmd = parts.shift();
+  return cmd ?? "";
+}
+
+export function base(p: string): string {
+  return p.split("/").pop() ?? "";
+}
+
+export function reversed(s: string | undefined): string {
+  return (s ?? "").split("").reverse().join("");
+}
+
+export function lastPart(): string {
+  return PATH.split("/").pop() ?? "";
+}
+
+export function words(line: string): number {
+  let n = 0;
+  line.split(" ").forEach((w) => {
+    const chars = w.split("");
+    chars.sort();
+    n += chars.length;
+  });
+  return n;
+}
+
+export class Text {
+  text = "b a";
+
+  sorted(): string[] {
+    return this.text.split(" ").sort();
+  }
+}
+
+function markBooked(r: Room): void {
+  r.booked = true;
+}
+
+const markLater = (r: Room): void => {
+  r.booked = true;
+};
+
+function look(r: Room): boolean {
+  return r.booked;
+}
+
+export function bookAll(rooms: Room[]): void {
+  rooms.forEach(markBooked);
+}
+
+export function bookSome(rooms: Room[]): void {
+  rooms.filter(look).forEach(markLater);
+}
+
+export function bookImported(rooms: Room[]): void {
+  rooms.forEach(markAll);
+}
+
+export function lookAll(rooms: Room[]): boolean {
+  return rooms.every(look);
+}
+
+export function count(rooms: Room[]): number {
+  return rooms.reduce(tally, 0);
+}
+
+function tally(n: number, r: Room): number {
+  r.booked = false;
+  return n + 1;
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("z.ts"),
+        "import type { Room } from \"./a.ts\";\n\nexport function markAll(r: Room): void {\n  r.booked = true;\n}\n",
+    )
+    .unwrap();
+    let program = extract_ts(dir.path()).unwrap_or_else(|e| panic!("{e:?}"));
+    let mutated = |name: &str| function(&program, "a.ts", name).params[0].mutated;
+    for name in ["command", "base", "reversed", "words", "lookAll"] {
+        assert!(!mutated(name), "{name}");
+    }
+    for name in ["bookAll", "bookSome", "bookImported", "count"] {
+        assert!(mutated(name), "{name}");
+    }
+    let Some(Item::Class(text)) = program.item("a.ts", "Text") else {
+        panic!("no Text")
+    };
+    assert!(!text.methods[0].mutates_this);
+    let Some(Item::Const(path)) = program.item("a.ts", "PATH") else {
+        panic!("no PATH")
+    };
+    assert!(!path.mutated);
+}
+
 #[test]
 fn flow_matches_its_snapshot() {
     let program = check_snapshot("flow");

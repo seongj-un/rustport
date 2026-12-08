@@ -427,6 +427,29 @@ const COPYING_METHODS = new Set([
 const EITHER_SIDE = new Set([
   ts.SyntaxKind.QuestionQuestionToken, ts.SyntaxKind.BarBarToken, ts.SyntaxKind.AmpersandAmpersandToken,
 ]);
+const UNCHANGEABLE = ts.TypeFlags.StringLike | ts.TypeFlags.NumberLike | ts.TypeFlags.BooleanLike
+  | ts.TypeFlags.BigIntLike | ts.TypeFlags.ESSymbolLike | ts.TypeFlags.Null | ts.TypeFlags.Undefined
+  | ts.TypeFlags.Void;
+
+/** A value nothing can change in place (a string, number, boolean, ...,
+ * or a union of those): what a method gives from it (`line.split(" ")`)
+ * is a new value, not a part of it. */
+function unchangeable(type) {
+  if (type.isUnion()) return type.types.every(unchangeable);
+  return (type.flags & UNCHANGEABLE) !== 0;
+}
+
+/** The unit a function name stands for when it is passed as a callback
+ * (`rooms.forEach(markBooked)`): a function declaration, or a `const`
+ * holding an arrow or function expression, also through an import. */
+function callbackUnit(e) {
+  if (!ts.isIdentifier(e)) return undefined;
+  const decl = declarationOf(targetSymbol(checker.getSymbolAtLocation(e)));
+  if (decl === undefined) return undefined;
+  if (units.has(decl)) return decl;
+  if (ts.isVariableDeclaration(decl) && decl.initializer && units.has(decl.initializer)) return decl.initializer;
+  return undefined;
+}
 
 /** What a unit does directly: throws not caught inside, calls, and
  * changes to `this`, to its parameters and to module constants.
@@ -460,6 +483,7 @@ function scanUnit(body, params) {
   // `copy` marking a new array (or iterator) of the elements of `who`.
   // `undefined` for anything else.
   const value = (e) => {
+    if (unchangeable(checker.getTypeAtLocation(e))) return undefined;
     if (ts.isParenthesizedExpression(e) || ts.isAsExpression(e) || ts.isNonNullExpression(e)
       || ts.isSatisfiesExpression(e) || ts.isTypeAssertionExpression(e)) return value(e.expression);
     if (ts.isConditionalExpression(e)) return value(e.whenTrue) ?? value(e.whenFalse);
@@ -542,10 +566,20 @@ function scanUnit(body, params) {
     if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && resolvedDeclaration(node) === undefined) {
       const elements = element(value(node.expression.expression));
       if (elements !== undefined) {
+        const accumulating = ACCUMULATING_METHODS.has(node.expression.name.text);
         for (const argument of node.arguments) {
+          // A project function passed by name gets the elements as its
+          // parameters, the same ones an inline callback's would be.
+          const callback = callbackUnit(argument);
+          if (callback !== undefined) {
+            callback.parameters.forEach((_, index) => {
+              if (!(index === 0 && accumulating)) facts.argUses.push({ who: elements.who, decl: callback, index });
+            });
+            continue;
+          }
           if (!ts.isArrowFunction(argument) && !ts.isFunctionExpression(argument)) continue;
           argument.parameters.forEach((p, i) => {
-            if (!(i === 0 && ACCUMULATING_METHODS.has(node.expression.name.text))) bind(p.name, elements);
+            if (!(i === 0 && accumulating)) bind(p.name, elements);
           });
         }
       }
