@@ -341,6 +341,43 @@ fn case_fixes_stop_after_their_rounds() {
     assert_eq!(function(&run.report, "main_ts::shout")["case_fixes"], 1);
 }
 
+/// Every TypeScript fixture, the frontend's and the skeleton's own (one per
+/// construct that once broke the skeleton: prelude names, number keys,
+/// Infinity and NaN fields, a generic class), written out with `todo!()`
+/// bodies, passes the confined `cargo check`.
+#[test]
+fn every_fixture_skeleton_passes_cargo_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut projects = Vec::new();
+    for parent in ["tests/fixtures/ts", "tests/fixtures/skeleton"] {
+        for entry in fs::read_dir(repo().join(parent)).unwrap() {
+            projects.push(entry.unwrap().path());
+        }
+    }
+    projects.sort();
+    assert!(projects.len() >= 8, "{projects:?}");
+    for project in projects {
+        let name = project.file_name().unwrap().to_string_lossy().to_string();
+        let run = rustport()
+            .arg("convert")
+            .arg(&project)
+            .arg("--skeleton-only")
+            .arg("--out")
+            .arg(dir.path().join(&name))
+            .arg("--target-dir")
+            .arg(shared_target("skeletons"))
+            .output()
+            .unwrap();
+        assert_eq!(
+            run.status.code(),
+            Some(0),
+            "{name}:\n{}{}",
+            stdout_text(&run),
+            stderr_text(&run)
+        );
+    }
+}
+
 /// A string that must never reach a prompt.
 const MARKER: &str = "RUSTPORT-REFERENCE-MARKER-7f3c2a";
 

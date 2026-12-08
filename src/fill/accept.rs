@@ -556,7 +556,12 @@ impl Reader<'_> {
                     .find(|m| m.name == self.module)
                     .is_some_and(|m| declares_type(&m.header, name))
         });
-        if imp.trait_.is_some() || !known || !imp.generics.params.is_empty() {
+        // An `impl<T> Stack<T>` block of a generic class holds its methods.
+        let generic_ok = imp.generics.params.is_empty()
+            || self_name
+                .as_ref()
+                .is_some_and(|name| self.ask.skeleton.generic_owner(self.module, name));
+        if imp.trait_.is_some() || !known || !generic_ok {
             // A trait impl, or an impl of the answer's own helper type: one
             // helper item.
             let ty = imp.self_ty.to_token_stream().to_string();

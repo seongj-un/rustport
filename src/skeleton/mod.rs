@@ -113,6 +113,8 @@ pub struct Skeleton {
     /// shows up as an unmapped slot or a missing type.
     pub notes: Vec<String>,
     thrown: String,
+    /// Type parameters of generic classes, by (module, Rust name).
+    impl_generics: BTreeMap<(String, String), Vec<String>>,
 }
 
 /// The last part of the [`Placed::id`] of a model's `use` line
@@ -275,6 +277,7 @@ pub fn generate(program: &Program, package: &str) -> Skeleton {
         slots: Vec::new(),
         notes,
         fn_names: BTreeMap::new(),
+        impl_generics: BTreeMap::new(),
     };
     builder.name_values();
     let mut modules = Vec::new();
@@ -295,6 +298,7 @@ pub fn generate(program: &Program, package: &str) -> Skeleton {
         slots: builder.slots,
         notes: builder.notes,
         thrown,
+        impl_generics: builder.impl_generics,
     }
 }
 
@@ -335,6 +339,7 @@ struct Gen<'p> {
     /// (file, TypeScript name) of functions and constants to their Rust
     /// name.
     fn_names: BTreeMap<(String, String), String>,
+    impl_generics: BTreeMap<(String, String), Vec<String>>,
 }
 
 const WRITE_CALLS: &[&str] = &[
@@ -428,6 +433,19 @@ impl Gen<'_> {
                         "{}: 기본(default) import는 지원하지 않습니다: {}",
                         module.file, import.from
                     )),
+                    // A type the rules could not declare: there is nothing
+                    // to import (the reason is in the notes already).
+                    _ if self
+                        .types
+                        .declared
+                        .get(&(dep.clone(), name.name.clone()))
+                        .is_some_and(|d| matches!(d.result, Some(Err(_)))) =>
+                    {
+                        self.notes.push(format!(
+                            "{}: {}에서 가져오는 {}는 규칙이 옮기지 못한 타입이라 가져오지 않습니다",
+                            module.file, import.from, name.name
+                        ));
+                    }
                     _ => match self.exported_name(dep, &name.name) {
                         Some(rust) => {
                             let local = if name.alias == name.name {
@@ -600,6 +618,12 @@ impl Gen<'_> {
         if failed {
             // The note was taken when the types were declared.
             return;
+        }
+        if !class.type_params.is_empty() {
+            self.impl_generics.insert(
+                (rust_mod.to_string(), owner.clone()),
+                class.type_params.clone(),
+            );
         }
         let self_ty = RTy::Named {
             path: owner.clone(),
@@ -972,10 +996,18 @@ fn rule_initializer(ty: &RTy, init: Option<&str>) -> Option<String> {
         (RTy::Set(_), Some(i)) if i.starts_with("new Set") && i.ends_with("()") => {
             Some("IndexSet::new()".into())
         }
+        (RTy::F64, Some("Infinity" | "Number.POSITIVE_INFINITY")) => Some("f64::INFINITY".into()),
+        (RTy::F64, Some("-Infinity" | "Number.NEGATIVE_INFINITY")) => {
+            Some("f64::NEG_INFINITY".into())
+        }
+        (RTy::F64, Some("NaN" | "Number.NaN")) => Some("f64::NAN".into()),
+        // Rust's parser also reads "inf" and "nan", which `{:?}` prints back
+        // as names that do not exist; only finite numbers are literals.
         (RTy::F64, Some(i)) => i
             .replace('_', "")
             .parse::<f64>()
             .ok()
+            .filter(|v| v.is_finite())
             .map(|v| format!("{v:?}")),
         (RTy::Bool, Some(i @ ("true" | "false"))) => Some(i.to_string()),
         (RTy::Str, Some(i)) => {
@@ -997,6 +1029,34 @@ fn rule_initializer(ty: &RTy, init: Option<&str>) -> Option<String> {
 }
 
 impl Skeleton {
+    /// Whether `owner` in `module` is a generic class (its methods go in
+    /// an `impl<T: ...> Owner<T>` block).
+    pub fn generic_owner(&self, module: &str, owner: &str) -> bool {
+        self.impl_generics
+            .contains_key(&(module.to_string(), owner.to_string()))
+    }
+
+    /// `impl Owner`, or for a generic class `impl<T: Clone + PartialEq +
+    /// std::fmt::Debug> Owner<T>`: the bounds its derived traits use, so
+    /// methods can clone and compare values of `T`.
+    fn impl_head(&self, module: &str, owner: &str) -> String {
+        match self
+            .impl_generics
+            .get(&(module.to_string(), owner.to_string()))
+        {
+            Some(params) => format!(
+                "impl<{}> {owner}<{}>",
+                params
+                    .iter()
+                    .map(|p| format!("{p}: Clone + PartialEq + std::fmt::Debug"))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                params.join(", ")
+            ),
+            None => format!("impl {owner}"),
+        }
+    }
+
     pub fn slot(&self, id: &str) -> Option<&Slot> {
         self.slots.iter().find(|s| s.id == id)
     }
@@ -1124,7 +1184,8 @@ impl Skeleton {
                 }
             }
             for owner in owners {
-                text.push_str(&format!("\nimpl {owner} {{\n"));
+                let head = self.impl_head(&module.name, &owner);
+                text.push_str(&format!("\n{head} {{\n"));
                 line += 2;
                 for slot in slots.iter().filter(|s| s.owner.as_ref() == Some(&owner)) {
                     if let Some(code) = filled
@@ -1174,7 +1235,7 @@ impl Skeleton {
                         .and_then(|code| signature_of(code))
                 });
                 let place = match &slot.owner {
-                    Some(owner) => format!("impl {owner} {{ "),
+                    Some(owner) => format!("{} {{ ", self.impl_head(&module.name, owner)),
                     None => String::new(),
                 };
                 let close = if slot.owner.is_some() { " }" } else { "" };

@@ -170,7 +170,11 @@ ledger 실제 변환(녹화한 회차)의 보고서에서 목록 일부를 줄�
 
 ## 시험
 
-- 뼈대: 타입 매핑 단위 시험(`src/skeleton/tests.rs`), ledger 뼈대가 `todo!()` 상태로 `cargo check` 통과(`tests/convert.rs`).
+- 뼈대: 타입 매핑 단위 시험(`src/skeleton/tests.rs`, 그 픽스처도 `cargo check`), ledger 뼈대가 `todo!()` 상태로 `cargo check` 통과, `tests/fixtures/ts/*`와 `tests/fixtures/skeleton/*`의 모든 픽스처가 `--skeleton-only`로 `cargo check` 통과(`tests/convert.rs`). `tests/fixtures/skeleton/`에는 뼈대를 깨던 구문이 하나씩 있습니다.
+  - `prelude-names`: `Result`, `Option`, `Rc`, `IndexMap` 같은 이름의 TS 타입. Rust의 prelude와 모듈 머리의 import를 가리지 않게 `Result2`처럼 번호를 붙입니다.
+  - `number-keys`: `Set<number>`, `Map<number, …>` 필드를 가진 클래스(`f64`는 해시할 수 없어 옮기지 못함)와 그것을 쓰는 타입. 옮기지 못한 타입은 다른 모듈이 가져오지 않습니다(이유는 `notes`).
+  - `number-fields`: `Infinity`, `-Infinity`, `NaN` 초기값. `f64::INFINITY`, `f64::NEG_INFINITY`, `f64::NAN`으로 씁니다.
+  - `generic-class`: 제네릭 클래스의 메서드는 `impl<T: Clone + PartialEq + std::fmt::Debug> Stack<T>` 블록에 둡니다.
 - 채우기: 시그니처가 바뀐 응답, `unsafe`가 든 응답, 허용 목록 밖 크레이트, 프로세스 실행, 네트워크, 원본에 없는 파일 쓰기를 거절하는 시험(`src/fill/accept/tests.rs`), 호출 상한과 429 정지(`src/fill/tests.rs`).
 - 검증 루프: 작은 TS 샘플(`tests/fixtures/convert/shout`)과 가짜 백엔드로 다음을 확인합니다(`tests/convert.rs`).
   - 잘못된 `use` 줄 자동 제거, 컴파일 수정 요청, 케이스 수정 요청

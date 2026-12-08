@@ -230,7 +230,7 @@ pub fn convert(options: &ConvertOptions) -> Result<bool, Error> {
 
 /// `--skeleton-only`: writes the skeleton with `todo!()` bodies, a report
 /// of the rules' notes, and runs `cargo check` on it (confined).
-fn check_skeleton(
+pub(crate) fn check_skeleton(
     skeleton: &Skeleton,
     options: &ConvertOptions,
     isolation: Isolation,

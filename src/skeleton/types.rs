@@ -202,6 +202,56 @@ pub struct Types<'p> {
 /// and `message` fields an error class inherits.
 pub type ClassField = (String, RTy, Option<String>, bool);
 
+/// Type names a declaration may not take: Rust's prelude (types, variants
+/// and traits), the names every module header imports (`Rc`, `IndexMap`,
+/// `IndexSet`, `Exception`) and the runtime's error type.
+const RESERVED_TYPE_NAMES: &[&str] = &[
+    "Self",
+    "Option",
+    "Some",
+    "None",
+    "Result",
+    "Ok",
+    "Err",
+    "Vec",
+    "String",
+    "Box",
+    "Clone",
+    "Copy",
+    "Send",
+    "Sync",
+    "Sized",
+    "Unpin",
+    "Drop",
+    "Fn",
+    "FnMut",
+    "FnOnce",
+    "ToOwned",
+    "ToString",
+    "Iterator",
+    "IntoIterator",
+    "DoubleEndedIterator",
+    "ExactSizeIterator",
+    "Extend",
+    "FromIterator",
+    "AsRef",
+    "AsMut",
+    "Into",
+    "From",
+    "TryFrom",
+    "TryInto",
+    "Default",
+    "Eq",
+    "PartialEq",
+    "Ord",
+    "PartialOrd",
+    "Rc",
+    "IndexMap",
+    "IndexSet",
+    "Exception",
+    "JsError",
+];
+
 /// The tag field of a tagged union and, per member, its tag values and
 /// fields.
 type TaggedMembers = (String, Vec<(Vec<String>, Vec<FlatField>)>);
@@ -239,10 +289,14 @@ impl<'p> Types<'p> {
         types
     }
 
-    /// Reserves a type name in a module, adding a number when it is taken.
+    /// Reserves a type name in a module, adding a number when it is taken
+    /// or when it would hide a name the generated code relies on (Rust's
+    /// prelude, the module header's imports): a TypeScript `type Result`
+    /// becomes `Result2`, and `Result<T, Exception>` keeps meaning Rust's.
     pub fn claim(&mut self, module: &str, name: String) -> String {
         let name = names::unique(name, |n| {
-            self.taken.contains(&(module.to_string(), n.to_string()))
+            RESERVED_TYPE_NAMES.contains(&n)
+                || self.taken.contains(&(module.to_string(), n.to_string()))
         });
         self.taken.insert((module.to_string(), name.clone()));
         name

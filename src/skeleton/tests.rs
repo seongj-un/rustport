@@ -93,6 +93,30 @@ fn skeleton() -> Skeleton {
     generate(&Program::from_json(PROGRAM).unwrap(), "demo")
 }
 
+/// The fixture above, written out with `todo!()` bodies, must compile:
+/// comparing text alone let a skeleton that hid Rust's `Result` pass.
+#[test]
+fn the_fixture_skeleton_passes_cargo_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let options = crate::convert::ConvertOptions {
+        project: dir.path().to_path_buf(),
+        out: dir.path().join("out"),
+        lang: None,
+        model: "none".into(),
+        record_llm: None,
+        replay: None,
+        target_dir: Some(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/tests/skeleton-unit"),
+        ),
+        skeleton_only: true,
+    };
+    let isolation = crate::convert::isolation().unwrap();
+    crate::convert::prepare_out(&options.out).unwrap();
+    let passed = crate::convert::check_skeleton(&skeleton(), &options, isolation).unwrap();
+    let report = std::fs::read_to_string(options.out.join("rustport-report.json")).unwrap();
+    assert!(passed, "{report}");
+}
+
 fn signature(s: &Skeleton, id: &str) -> Option<String> {
     s.slot(id)
         .unwrap_or_else(|| panic!("no slot {id}"))
@@ -129,7 +153,8 @@ fn types_map_to_rust_declarations() {
     );
     // The tagged union is an enum told apart by `kind`, with accessors.
     assert!(
-        a.contains("#[serde(tag = \"kind\")]\npub enum Result {"),
+        // `Result` would hide Rust's `Result` in the same module.
+        a.contains("#[serde(tag = \"kind\")]\npub enum Result2 {"),
         "{a}"
     );
     assert!(a.contains("    In {\n        count: f64,\n    },"), "{a}");
