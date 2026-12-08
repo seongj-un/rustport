@@ -129,10 +129,14 @@ impl Policy {
         for dev in DEVICES {
             policy.rules.push((PathBuf::from(dev), DEVICE));
         }
-        let home = home();
+        let home = real_home();
         for dir in path_dirs(path_var) {
-            if !too_broad(&dir, home.as_deref()) {
-                policy.rules.push((dir, READ_EXEC));
+            // A `PATH` entry that is a link to the home folder or to
+            // `~/.ssh` must be judged by where it points.
+            if let Some(real) = real_dir(&dir)
+                && !too_broad(&real, home.as_deref())
+            {
+                policy.rules.push((real, READ_EXEC));
             }
         }
         policy
@@ -157,18 +161,20 @@ impl Policy {
     /// and the installation it belongs to: the program file, and the folder
     /// above its `bin/` both as found on `path_var` and with links resolved
     /// (an interpreter reads its library there; a virtualenv's `pyvenv.cfg`
-    /// sits above the link). Folders that would open too much (`/`, the home
-    /// folder and its parents, `~/.local`, `~/.cargo`) are left out.
+    /// sits above the link). Folders that would open too much ([`too_broad`]:
+    /// `/`, the home folder and its parents, `~/.ssh`, `~/.config` and the
+    /// like) are left out, judged with links resolved.
     pub fn program(&mut self, path_var: Option<&OsStr>, program: &OsStr) -> &mut Policy {
         let Some(found) = find_program(path_var, program) else {
             return self;
         };
-        let home = home();
+        let home = real_home();
         let mut paths = vec![found.clone()];
         if let Ok(real) = found.canonicalize() {
             paths.push(real);
         }
         for path in paths {
+            // The program file itself: what the command runs.
             self.rules.push((path.clone(), READ_EXEC));
             let Some(dir) = path.parent() else { continue };
             let prefix = match dir.file_name().and_then(OsStr::to_str) {
@@ -176,8 +182,10 @@ impl Policy {
                 _ => dir,
             };
             for candidate in [prefix, dir] {
-                if !too_broad(candidate, home.as_deref()) {
-                    self.rules.push((candidate.to_path_buf(), READ_EXEC));
+                if let Some(real) = real_dir(candidate)
+                    && !too_broad(&real, home.as_deref())
+                {
+                    self.rules.push((real, READ_EXEC));
                     break;
                 }
             }
@@ -275,8 +283,30 @@ fn home() -> Option<PathBuf> {
         .filter(|h| h.is_absolute())
 }
 
+/// Folders under the home folder that hold secrets or settings. A program
+/// rule never opens them or anything below them.
+const SECRET_HOMES: &[&str] = &[".ssh", ".gnupg", ".claude", ".config"];
+
+/// Folders under the home folder that hold secrets next to tools
+/// (`~/.hermes/.env` beside `~/.hermes/tools/node-*/`). A program rule never
+/// opens the folder itself; a tool folder below it is fine.
+const SHARED_HOMES: &[&str] = &[".local", ".cargo", ".hermes"];
+
+/// The folder with every link resolved, as Landlock will see it: a rule on
+/// a link opens the folder it points to. `None` when it does not exist.
+fn real_dir(dir: &Path) -> Option<PathBuf> {
+    dir.is_absolute().then(|| dir.canonicalize().ok()).flatten()
+}
+
+/// The home folder with links resolved, to compare with [`real_dir`]s.
+fn real_home() -> Option<PathBuf> {
+    home().map(|h| h.canonicalize().unwrap_or(h))
+}
+
 /// Folders a program-based rule must not open: the root, the home folder
-/// and its parents, and shared tool homes that also hold other data.
+/// and its parents, secret folders under the home folder with everything
+/// below them, and shared tool homes. `dir` and `home` must have their links
+/// resolved already ([`real_dir`], [`real_home`]).
 fn too_broad(dir: &Path, home: Option<&Path>) -> bool {
     if dir == Path::new("/") || !dir.is_absolute() {
         return true;
@@ -285,16 +315,21 @@ fn too_broad(dir: &Path, home: Option<&Path>) -> bool {
     if home.starts_with(dir) {
         return true;
     }
-    let cargo_home = std::env::var_os("CARGO_HOME").map(PathBuf::from);
-    [
-        Some(home.join(".local")),
-        Some(home.join(".cargo")),
-        Some(home.join(".config")),
-        cargo_home,
-    ]
-    .iter()
-    .flatten()
-    .any(|shared| shared == dir)
+    if SECRET_HOMES
+        .iter()
+        .any(|secret| dir.starts_with(home.join(secret)))
+    {
+        return true;
+    }
+    let cargo_home = std::env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .and_then(|p| real_dir(&p));
+    SHARED_HOMES
+        .iter()
+        .map(|shared| Some(home.join(shared)))
+        .chain([cargo_home])
+        .flatten()
+        .any(|shared| shared == dir)
 }
 
 fn path_dirs(path_var: Option<&OsStr>) -> Vec<PathBuf> {
@@ -385,6 +420,55 @@ mod tests {
         assert!(too_broad(&home.join(".local"), Some(&home)));
         assert!(!too_broad(&home.join(".local/share/tool"), Some(&home)));
         assert!(!too_broad(Path::new("/usr"), Some(&home)));
+        for secret in [".ssh", ".gnupg", ".claude", ".config"] {
+            assert!(too_broad(&home.join(secret), Some(&home)), "{secret}");
+            assert!(
+                too_broad(&home.join(secret).join("x/bin"), Some(&home)),
+                "{secret}"
+            );
+        }
+        assert!(too_broad(&home.join(".hermes"), Some(&home)));
+        assert!(!too_broad(
+            &home.join(".hermes/tools/node/bin"),
+            Some(&home)
+        ));
+    }
+
+    #[test]
+    fn path_folders_are_judged_where_their_links_point() {
+        let home = real_home().unwrap();
+        let links = tempfile::tempdir().unwrap();
+        let to_home = links.path().join("to-home");
+        std::os::unix::fs::symlink(&home, &to_home).unwrap();
+        let tools = links.path().join("tool-2.0/bin");
+        std::fs::create_dir_all(&tools).unwrap();
+        let exe = tools.join("tooly");
+        std::fs::write(&exe, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let to_tools = links.path().join("to-tools");
+        std::os::unix::fs::symlink(&tools, &to_tools).unwrap();
+        let path_var = OsString::from(format!("{}:{}", to_home.display(), to_tools.display()));
+
+        let policy = Policy::base(Some(&path_var));
+        let paths = policy.paths();
+        assert!(!paths.contains(&to_home.as_path()), "{paths:?}");
+        assert!(!paths.contains(&home.as_path()), "{paths:?}");
+        let real_tools = tools.canonicalize().unwrap();
+        assert!(paths.contains(&real_tools.as_path()), "{paths:?}");
+        assert!(!paths.contains(&to_tools.as_path()), "{paths:?}");
+
+        // A program found through the link: its folder rules name the real
+        // folders, and the link's parent (the folder holding the links,
+        // `links/`) is never opened.
+        let mut policy = Policy::default();
+        policy.program(Some(&path_var), OsStr::new("tooly"));
+        let paths = policy.paths();
+        let real_prefix = links.path().join("tool-2.0").canonicalize().unwrap();
+        assert!(paths.contains(&real_prefix.as_path()), "{paths:?}");
+        let real_links = links.path().canonicalize().unwrap();
+        assert!(!paths.contains(&real_links.as_path()), "{paths:?}");
+        assert!(!paths.contains(&links.path()), "{paths:?}");
+        assert!(!paths.contains(&to_tools.as_path()), "{paths:?}");
     }
 
     #[test]
