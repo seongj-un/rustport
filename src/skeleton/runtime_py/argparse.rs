@@ -1271,14 +1271,33 @@ fn len(s: &str) -> usize {
     s.chars().count()
 }
 
-/// The output width: `COLUMNS` when set, else 80; less 2.
+/// The output width: `COLUMNS` when set, else 80; less 2. rustport's own
+/// tests compare against CPython run with `COLUMNS=80`, so there it is 78
+/// whatever the shell running `cargo test` exports.
 fn width() -> usize {
-    let columns = std::env::var("COLUMNS")
-        .ok()
+    if cfg!(test) {
+        return width_for(Some("80"));
+    }
+    width_for(std::env::var("COLUMNS").ok().as_deref())
+}
+
+/// [`width`] for a given `COLUMNS` value.
+fn width_for(columns: Option<&str>) -> usize {
+    let columns = columns
         .and_then(|c| c.trim().parse::<usize>().ok())
         .filter(|c| *c > 0)
         .unwrap_or(80);
     columns.saturating_sub(2)
+}
+
+#[cfg(test)]
+#[test]
+fn the_width_comes_from_columns() {
+    assert_eq!(width_for(None), 78);
+    assert_eq!(width_for(Some(" 40 ")), 38);
+    assert_eq!(width_for(Some("0")), 78);
+    assert_eq!(width_for(Some("wide")), 78);
+    assert_eq!(width(), 78);
 }
 
 /// How many strings an option takes from `pattern` (`_match_argument`),

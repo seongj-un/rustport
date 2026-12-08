@@ -83,6 +83,35 @@ fn percent_formatting_matches_cpython() {
     }
 }
 
+/// Python's int has no limit; past i64 the program stops (v1 range)
+/// instead of saturating or wrapping.
+#[test]
+fn int_overflow_stops_instead_of_saturating_or_wrapping() {
+    let stops = |f: fn()| std::panic::catch_unwind(f).is_err();
+    assert_eq!(py::round_to_int(9.2e18).unwrap(), 9_200_000_000_000_000_000);
+    assert_eq!(py::round_to_int(i64::MIN as f64).unwrap(), i64::MIN);
+    assert!(stops(|| {
+        let _ = py::round_to_int(1e19);
+    }));
+    assert!(stops(|| {
+        let _ = py::round_to_int(-(i64::MIN as f64));
+    }));
+    assert!(stops(|| {
+        let _ = py::round_to_int(-1e19);
+    }));
+    assert!(stops(|| {
+        let mut c: py::Counter<String, i64> = py::Counter::new();
+        c.add("a".into(), i64::MAX);
+        c.add("a".into(), 1);
+    }));
+    assert!(stops(|| {
+        let mut c: py::Counter<String, i64> = py::Counter::new();
+        c.add("a".into(), i64::MAX);
+        c.add("b".into(), 1);
+        let _ = c.total();
+    }));
+}
+
 #[test]
 fn rounding_and_division_match_cpython() {
     for (x, n, want) in ROUND {

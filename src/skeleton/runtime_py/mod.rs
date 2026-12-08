@@ -244,9 +244,12 @@ impl From<f64> for Num {
     }
 }
 
+/// Python's int never overflows; i64 does, which v1 leaves out of range:
+/// the program stops with this message instead of wrapping or saturating.
+const INT_OVERFLOW: &str = "integer overflow (Python int beyond 64 bits is outside rustport v1)";
+
 fn int_op(a: i64, b: i64, op: fn(i64, i64) -> Option<i64>) -> i64 {
-    // Python's int never overflows; i64 does, which v1 leaves out of range.
-    op(a, b).expect("integer overflow (Python int beyond 64 bits is outside rustport v1)")
+    op(a, b).expect(INT_OVERFLOW)
 }
 
 macro_rules! num_op {
@@ -466,7 +469,13 @@ pub fn round_to_int(x: f64) -> Result<i64, PyErr> {
             "cannot convert float infinity to integer",
         ));
     }
-    Ok(x.round_ties_even() as i64)
+    let r = x.round_ties_even();
+    // `as i64` would saturate: 2^63 itself is already out of range.
+    let two_63 = -(i64::MIN as f64);
+    if !(-two_63..two_63).contains(&r) {
+        panic!("{INT_OVERFLOW}");
+    }
+    Ok(r as i64)
 }
 
 /// `round(n, ndigits)` for an int and `ndigits < 0`: halves to even
@@ -1249,7 +1258,10 @@ fn general(a: f64, precision: usize, alternate: bool, upper: bool, repr_like: bo
         .1
         .parse()
         .expect("a decimal exponent");
-    let use_fixed = -4 <= exp && exp < p as i32;
+    // CPython: `g` switches to the exponent at exp >= p, the empty type
+    // (repr_like) one digit earlier, at exp >= p - 1.
+    let limit = if repr_like { p as i32 - 1 } else { p as i32 };
+    let use_fixed = -4 <= exp && exp < limit;
     let mut text = if use_fixed {
         let decimals = (p as i32 - 1 - exp).max(0) as usize;
         format!("{a:.decimals$}")
@@ -1913,11 +1925,18 @@ pub fn max_by_key<T, K: PyOrd>(items: &[T], mut key: impl FnMut(&T) -> K) -> Opt
 /// The zero a counter starts from.
 pub trait Zero: Copy + std::ops::Add<Output = Self> + PyOrd {
     fn zero() -> Self;
+    /// `self + other`, stopping on an int overflow (never wrapping).
+    fn plus(self, other: Self) -> Self {
+        self + other
+    }
 }
 
 impl Zero for i64 {
     fn zero() -> i64 {
         0
+    }
+    fn plus(self, other: i64) -> i64 {
+        int_op(self, other, i64::checked_add)
     }
 }
 
@@ -1972,7 +1991,7 @@ impl<K: Hash + Eq + Clone, V: Zero> Counter<K, V> {
     /// `c[key] += n`.
     pub fn add(&mut self, key: K, n: V) {
         let entry = self.map.entry(key).or_insert_with(V::zero);
-        *entry = *entry + n;
+        *entry = entry.plus(n);
     }
 
     /// `c.most_common(n)`: by count, largest first; equal counts in
@@ -1988,7 +2007,7 @@ impl<K: Hash + Eq + Clone, V: Zero> Counter<K, V> {
 
     /// `c.total()`.
     pub fn total(&self) -> V {
-        self.map.values().fold(V::zero(), |a, b| a + *b)
+        self.map.values().fold(V::zero(), |a, b| a.plus(*b))
     }
 
     pub fn len(&self) -> usize {
