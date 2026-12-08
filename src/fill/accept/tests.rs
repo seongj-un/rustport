@@ -179,6 +179,51 @@ fn takes_signatures_that_differ_only_in_mut_commas_and_self() {
     );
 }
 
+/// A shared constant whose type the model writes (a set of numbers has no
+/// Rust type here): its function gets the thread-local's type from its
+/// return type, so it must take no parameters and no generics. Such an
+/// answer is refused for this one function, not left to stop the build.
+#[test]
+fn an_untyped_shared_constant_function_takes_no_parameters() {
+    let program = r#"{
+  "schema_version": 1, "lang": "typescript", "frontend": "typescript 6.0.3",
+  "modules": [
+    {"file": "app.ts", "imports": [], "statements": [], "items": [
+      {"item": "const", "name": "marks", "exported": true, "ty": {"kind": "set", "element": {"kind": "number"}},
+       "literal": null, "mutated": true,
+       "snippet": {"span": {"line": 1, "column": 1, "end_line": 1}, "source": "export const marks = new Set<number>();"}}
+    ]}
+  ],
+  "unsupported": []
+}"#;
+    let s = skeleton::generate(&Program::from_json(program).unwrap(), "app");
+    let slot = s.slots.iter().find(|s| s.id == "app::marks").unwrap();
+    assert!(
+        slot.kind == SlotKind::SharedConstant && slot.signature.is_none(),
+        "{slot:?}"
+    );
+    for code in [
+        "pub fn marks(n: usize) -> Vec<u64> { Vec::with_capacity(n) }",
+        "pub fn marks<T>() -> Vec<T> { Vec::new() }",
+    ] {
+        let answer = read_with(&s, &["app::marks"], &format!("```rust\n{code}\n```"));
+        assert!(answer.functions.is_empty(), "{code}");
+        let text = messages(&answer);
+        assert!(
+            text.contains("app::marks: 공유 상수의 처음 값을 만드는 함수라 매개변수와 제네릭 없이")
+                && text.contains("MARKS_STATE"),
+            "{text}"
+        );
+    }
+    let answer = read_with(
+        &s,
+        &["app::marks"],
+        "```rust\npub fn marks() -> Vec<u64> { Vec::new() }\n```",
+    );
+    assert!(answer.problems.is_empty(), "{}", messages(&answer));
+    assert_eq!(answer.functions.len(), 1);
+}
+
 #[test]
 fn refuses_unsafe_and_unknown_crates() {
     let s = skeleton();

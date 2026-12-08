@@ -17,7 +17,7 @@ use quote::ToTokens;
 use syn::ext::IdentExt;
 
 use crate::crate_check::{self, ALLOWED_CRATES, ALLOWED_PROCESS_ITEMS};
-use crate::skeleton::{Filled, Skeleton, Slot, slice_lines};
+use crate::skeleton::{Filled, Skeleton, Slot, SlotKind, slice_lines};
 
 /// Path roots every module may use besides the allowed crates and the
 /// crate's own modules.
@@ -686,6 +686,23 @@ impl Reader<'_> {
                     return;
                 }
             }
+        }
+        // The thread-local of a shared constant the model types calls this
+        // function with no arguments and takes its return type; without
+        // one the modules that import it stop the whole build (E0432).
+        if slot.kind == SlotKind::SharedConstant
+            && slot.signature.is_none()
+            && (!sig.inputs.is_empty() || !sig.generics.params.is_empty())
+        {
+            refuse(
+                answer,
+                format!(
+                    "공유 상수의 처음 값을 만드는 함수라 매개변수와 제네릭 없이 써야 합니다(`fn {}() -> 타입`). 규칙이 이 함수를 인자 없이 불러 `{}`를 선언합니다",
+                    slot.name,
+                    crate::skeleton::shared_state_name(&slot.ts_name)
+                ),
+            );
+            return;
         }
         let problems = self.check(tokens.clone(), slot.writes_files);
         if !problems.is_empty() {
