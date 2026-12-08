@@ -1,0 +1,124 @@
+# 실행 격리
+
+1단계부터 rustport는 자기가 쓰지 않은 코드를 빌드하고 실행합니다. LLM이 쓴 Rust 코드, 사용자가 준 프로젝트, 샘플의 원본 프로그램이 모두 여기에 들어갑니다. rustport를 실행하는 계정에는 보통 gh 로그인, Claude 구독 로그인, 다른 프로그램의 설정과 비밀 값이 있습니다. 그래서 rustport가 실행하는 프로그램은 모두 아래의 격리 안에서 돕니다.
+
+구현은 `src/sandbox/`(Landlock, seccomp, 자원 상한), `src/exec.rs`(실행과 자손 프로세스 정리), `src/crate_check.rs`(빌드 전 검사), `src/commands.rs`(명령별 허용 범위)에 있습니다.
+
+## 무엇에 적용되나
+
+- 원본의 `build` 명령, 원본과 Rust의 모든 케이스 실행, `cargo clean`과 `cargo build`
+- 격리 밖에서 도는 것은 두 가지뿐입니다.
+  - `cargo generate-lockfile`, `cargo fetch`: `Cargo.lock` 만들기와 의존성 내려받기입니다. 크레이트 코드는 실행하지 않고, 아래의 빌드 전 검사를 통과한 크레이트에만 합니다.
+  - `claude` CLI(LLM 백엔드): 로그인 정보와 네트워크가 필요합니다. 대신 `--tools ""`로 모든 도구를 끄고 프롬프트는 stdin으로만 넘깁니다.
+
+## 격리의 층
+
+### 1. Landlock (파일, TCP, 범위)
+
+Linux의 Landlock으로 프로세스가 열 수 있는 파일을 허용 목록으로 제한합니다. 목록 밖의 파일은 읽기, 쓰기, 실행이 모두 막힙니다. 자식 프로세스도 같은 제한을 물려받고, 한번 걸면 풀 수 없습니다.
+
+허용 목록:
+
+- 읽기와 실행
+  - 시스템 폴더: `/usr`, `/bin`, `/sbin`, `/lib`, `/lib32`, `/lib64`, `/libx32`
+  - 자식의 `PATH`에 있는 폴더(절대 경로만). 단 `/`, 홈 폴더와 그 상위 폴더, 그리고 `~/.local`, `~/.config`, `~/.cargo`, `CARGO_HOME` 폴더 자체는 넣지 않습니다(그 아래 `bin/`은 넣습니다).
+  - 실행하는 프로그램의 설치 폴더. `python3`, `node`, `cc`처럼 명령의 첫 단어를 `PATH`에서 찾아 그 파일과, 그 파일이 든 `bin/`의 상위 폴더를 허용합니다. 링크를 따라간 실제 위치와 링크 자체의 위치를 모두 넣습니다(가상 환경의 `pyvenv.cfg`는 링크 쪽에 있습니다). 상위 폴더가 위에서 뺀 폴더(`/`, 홈 폴더와 그 상위, `~/.local` 등)이면 `bin/` 폴더만 넣습니다.
+  - 원본 실행: 원본에 빌드 단계가 있으면 그 빌드 결과 폴더
+  - Rust 실행: 빌드한 실행 파일 하나. 샘플 폴더(`src/`, `cases/*/expected/`)는 읽을 수 없습니다.
+  - cargo 빌드에만: `RUSTUP_HOME`(툴체인), `CARGO_HOME/bin`
+- 읽기만
+  - `/etc`, `/sys`, `/dev/random`, `/dev/urandom`
+  - `/proc`에서는 프로세스와 무관한 파일만: `cpuinfo`, `meminfo`, `stat`, `loadavg`, `uptime`, `version`, `filesystems`, `sys/kernel`, `sys/vm`. `/proc/<pid>/`는 허용하지 않습니다. 같은 계정의 다른 프로세스의 `/proc/<pid>/environ`에는 그 프로세스의 비밀 값이 들어 있기 때문입니다.
+  - 원본 실행과 원본 빌드: 샘플 `src/`
+  - cargo 빌드: 크레이트 사본, `CARGO_HOME`의 `registry/`, `git/`, `config.toml`, `~/.cargo/config.toml`. `CARGO_HOME/credentials.toml`은 읽을 수 없습니다.
+- 읽기와 쓰기: `/dev/null`, `/dev/zero`, `/dev/full`
+- 모든 권한: 그 실행의 임시 폴더(케이스의 작업 폴더, `HOME`, `TMPDIR`), 원본 빌드 폴더, cargo의 target 폴더와 임시 폴더
+
+ABI별로 더 막는 것:
+
+- ABI 3 이상(Linux 6.2 이상)이어야 격리를 씁니다. ABI 2 이하는 파일 자르기(`truncate`)를 막지 못해 거절합니다.
+- ABI 4 이상(Linux 6.7 이상): 모든 TCP bind와 connect를 막습니다. 아래 seccomp가 소켓 자체를 막으므로 이중으로 막습니다.
+- ABI 6 이상(Linux 6.12 이상): 격리 밖 프로세스로 신호를 보내는 것과 격리 밖의 추상 유닉스 소켓에 연결하는 것을 막습니다.
+
+### 2. seccomp (소켓)
+
+Landlock ABI 4는 UDP와 유닉스 소켓을 막지 못합니다. 유닉스 소켓으로는 같은 계정의 systemd와 D-Bus 세션, GPG/SSH 에이전트, 브라우저 제어 소켓에 닿을 수 있고, 이것들은 격리 밖에서 명령을 실행할 수 있습니다. 그래서 seccomp 필터로 `socket(2)`을 `AF_NETLINK` 말고는 모두 `EACCES`로 거절합니다. `io_uring_setup`도 거절합니다(io_uring의 소켓 생성은 seccomp를 거치지 않습니다). 변환할 프로그램은 소켓이 필요 없는 명령줄 프로그램이라고 봅니다. `socketpair(2)`는 밖에 닿지 않으므로 허용합니다. x86_64에서 32비트 호출과 x32 호출은 모두 `EPERM`입니다.
+
+### 3. 자원 상한
+
+`setrlimit`로 겁니다. 프로그램과 그 자식 모두에 적용됩니다. 현재 hard limit보다 높게는 걸지 않습니다.
+
+| 상한 | 케이스 실행 | 빌드(원본 `build`, cargo) |
+|---|---|---|
+| 파일 하나의 크기(`RLIMIT_FSIZE`) | 64MiB(작업 폴더 상한과 같음) | 1GiB |
+| 프로세스 하나의 데이터 메모리(`RLIMIT_DATA`) | 2GiB | 2GiB |
+| 작업 수(`RLIMIT_NPROC`) | 시작할 때 계정의 작업 수 + 256 | 같음 |
+| 코어 덤프(`RLIMIT_CORE`) | 0 | 0 |
+
+- 파일 크기를 넘겨 쓰면 그 프로세스는 `SIGXFSZ`로 끝납니다.
+- 메모리는 `RLIMIT_AS`가 아니라 `RLIMIT_DATA`로 겁니다. Node(V8)는 시작할 때 주소 공간을 크게 잡아 두어서 `RLIMIT_AS` 1GiB에서는 시작도 하지 못합니다. `RLIMIT_DATA`는 실제로 쓰는 쓰기 가능한 메모리에 가깝습니다. Node는 512MiB에서는 시작하지 못하고 1GiB부터 시작해서, 2GiB로 정했습니다.
+- `RLIMIT_NPROC`은 계정의 모든 작업(스레드 포함)을 셉니다. 그래서 상한을 "시작할 때의 계정 작업 수 + 256"으로 정합니다. 프로그램이 무한히 fork하면 256개 근처에서 멈춥니다. 그 순간에는 같은 계정의 다른 프로그램도 새 프로세스를 만들기 어려워질 수 있습니다.
+
+### 4. 자손 프로세스 정리
+
+- 프로그램은 자기 프로세스 그룹에서 돕니다. 프로그램이 끝나거나, 시간 제한이나 출력 상한을 넘기면 그룹 전체를 `SIGKILL`로 끝냅니다. 그룹을 끝내는 것은 프로그램을 회수(reap)하기 전에 하므로, 그 그룹 번호가 다른 그룹에 다시 쓰였을 수 없습니다.
+- rustport는 자식 회수자(`PR_SET_CHILD_SUBREAPER`)입니다. `setsid`로 그룹을 벗어난 프로세스도 부모가 끝나면 rustport의 자식이 됩니다. 프로그램이 끝나면 rustport가 기다리는 중이 아닌 자식을 모두 끝내고 회수합니다. 끝낸 프로세스의 자식이 다시 넘어오므로 남은 것이 없을 때까지(최대 2초) 되풀이합니다.
+- 그래서 프로그램이 남긴 프로세스는, 그룹 안이든 밖이든 rustport가 다음 케이스로 넘어가기 전에 끝납니다.
+- 한계: 한 rustport 프로세스 안에서 여러 실행이 동시에 돌면(라이브러리 시험), 한 실행의 정리가 다른 실행이 남긴 고아를 조금 일찍 끝낼 수 있습니다. `rustport` 명령은 케이스를 하나씩 돌리므로 해당하지 않습니다.
+
+## 신뢰 구분과 Landlock이 없을 때
+
+| | Landlock 있음 | Landlock 없음 |
+|---|---|---|
+| 샘플(`record`, `compare`의 원본)과 그 샘플의 `reference-rust/` | 격리 | 격리 없이 실행, 경고 한 줄 |
+| 그 밖의 크레이트(변환 결과, 사용자 프로젝트) | 격리 | 거절, 종료 코드 2 |
+| `--no-sandbox`를 준 경우 | 격리 없이 실행, 경고 한 줄 | 격리 없이 실행, 경고 한 줄 |
+
+- 샘플은 이미 믿는 코드로 봅니다. `sample.toml`의 `build`와 `run`은 임의 명령이라, 샘플 폴더를 받아 `record`나 `compare`를 실행하는 것은 그 코드를 실행하는 것과 같습니다. 남이 준 샘플 폴더는 남이 준 프로그램처럼 다뤄야 합니다.
+- `--rust`가 그 샘플의 `reference-rust/` 폴더(링크를 따라간 실제 경로가 같을 때)이면 샘플과 같은 신뢰로 봅니다. 그 밖의 모든 크레이트는 신뢰하지 않습니다.
+- `--no-sandbox`는 격리만 끕니다. 자원 상한, 자손 프로세스 정리, 깨끗한 cargo 환경, 빌드 전 검사는 그대로입니다.
+- 격리를 걸지 못하면(규칙을 만들 수 없음 등) 그 실행은 시작하지 않고 오류로 끝납니다. 격리 없이 대신 실행하는 일은 없습니다.
+- 텍스트 보고서의 머리에 `격리: Landlock ABI 4(파일, TCP), seccomp 소켓 차단, 자원 상한`처럼 실제로 건 격리를 적습니다.
+
+## cargo 빌드
+
+1. 크레이트를 임시 폴더로 복사합니다(`target/`, `.git/` 제외). 이후 모든 단계는 사본에 합니다.
+2. 사본에 빌드 전 검사(아래)를 합니다. 통과하지 못하면 빌드하지 않고 모든 케이스를 `error`로 보고합니다(종료 코드 1).
+3. 사본의 `Cargo.toml`에 `[workspace]`가 없으면 빈 `[workspace]`를 붙입니다. cargo가 사본 위쪽 폴더의 `Cargo.toml`을 워크스페이스로 잡지 않게 하기 위해서입니다.
+4. 격리 밖: `Cargo.lock`이 없으면 `cargo generate-lockfile --offline`(실패하면 네트워크를 써서 한 번 더), 의존성이 있으면 `cargo fetch --locked`.
+5. 격리 안: `cargo clean -p <패키지>`(`--target-dir`를 줬을 때), `cargo build --release --frozen`. `--frozen`은 네트워크를 쓰지 않고 `Cargo.lock`을 바꾸지 않습니다.
+
+cargo는 모든 단계에서 깨끗한 환경으로 돕니다.
+
+- 넣는 값: `PATH`, `LC_ALL=C.UTF-8`, 빌드마다 새로 만든 `TMPDIR`, 빈 `RUSTC_WRAPPER`
+- 호스트에서 가져오는 값: `HOME`, `CARGO_HOME`, `RUSTUP_HOME`, `RUSTUP_TOOLCHAIN`, `CARGO_BUILD_JOBS`(있을 때만)
+- 그 밖의 호스트 변수는 넘기지 않습니다. `env!`, `option_env!`, 빌드 스크립트가 빌드할 때의 환경 값을 실행 파일 안에 넣을 수 있고, 그 값이 비교 보고서에 그대로 나올 수 있기 때문입니다. `RUSTFLAGS`, `CARGO_TARGET_DIR`도 넘기지 않습니다.
+- 빈 `RUSTC_WRAPPER`는 사용자 cargo 설정의 컴파일러 래퍼(예: sccache)를 끕니다. 래퍼는 격리 밖의 서버와 통신하려 하기 때문입니다.
+
+## 빌드 전 크레이트 검사
+
+모든 크레이트(`reference-rust` 포함)를 빌드 전에 검사합니다. `Cargo.toml`은 TOML로 읽고, Rust 소스는 토큰으로 읽습니다. 그래서 주석과 문자열 안의 글자는 세지 않습니다. 다음이 하나라도 있으면 거절하고, 찾은 문제를 모두 한 줄씩 보여 줍니다.
+
+- 빌드할 때 실행되는 코드: `build.rs`, `[package] build`(`false` 제외), `[package] links`, `[lib] proc-macro`
+- cargo나 rustup 설정을 바꾸는 파일: `.cargo/` 폴더, `rust-toolchain`, `rust-toolchain.toml`
+- `Cargo.toml`의 최상위 항목: `package`, `dependencies`, `features`, `bin`, `lib`, `profile`, `lints`, 빈 `workspace`만 쓸 수 있습니다. `[build-dependencies]`, `[dev-dependencies]`, `[target]`, `[patch]`, `[replace]`를 포함해 그 밖의 항목은 모두 거절합니다. `[package]`의 워크스페이스 상속(`edition.workspace = true` 등)과 `workspace` 키도 거절합니다.
+- 의존성: 실제 크레이트 이름이 허용 목록(`clap`, `serde`, `serde_json`, `regex`, `indexmap`)에 있어야 합니다. `package = "..."`로 이름을 바꾼 경우와 `[dependencies.x]` 표 형식도 실제 이름으로 판단합니다. 의존성 표에는 `version`, `features`, `default-features`, `optional`, `package`만 쓸 수 있습니다(`git`, `path`, `registry` 불가).
+- `src/` 밖의 소스: `[lib]`, `[[bin]]`의 `path`는 `src/` 안의 상대 경로여야 합니다. `#[path = "..."]`(`cfg_attr` 안 포함)와 `include!`, `include_str!`, `include_bytes!`의 경로는 `..`이 없는 상대 경로여야 하고, 인자는 이스케이프 없는 문자열 리터럴 하나여야 합니다(`concat!`, `env!`, 매크로 인자는 거절).
+- 토큰으로 읽을 수 없는 Rust 소스
+
+검사는 `unsafe` 키워드 수도 셉니다. `tests/samples.rs`는 같은 검사로 세 `reference-rust`의 `unsafe`가 0인지 확인합니다.
+
+## 임시 폴더
+
+rustport의 모든 임시 폴더는 `$XDG_CACHE_HOME/rustport/tmp`(절대 경로일 때만) 또는 `~/.cache/rustport/tmp` 아래에 만듭니다. `rustport`와 `tmp` 폴더는 0700이고 이 사용자의 것이어야 합니다(링크면 거절). 여러 계정이 쓰는 `/tmp` 아래에 만들면, cargo가 상위 폴더의 `.cargo/config.toml`을, Claude Code가 상위 폴더의 `CLAUDE.md`를 읽어서 다른 계정이 설정을 끼워 넣을 수 있기 때문입니다. `XDG_CACHE_HOME`을 바꿀 때는 다른 계정이 쓸 수 없는 폴더를 주세요.
+
+## 남은 위험
+
+격리가 막지 못하는 것입니다. 네임스페이스나 전용 계정을 쓰면 더 막을 수 있지만, 이 서버에서는 sudo가 필요해서(`bwrap` 없음, `kernel.apparmor_restrict_unprivileged_userns = 1`) v1 범위 밖입니다.
+
+- 같은 계정의 다른 프로세스로 보내는 신호: Landlock ABI 6 미만(이 서버의 Linux 6.8은 ABI 4)에서는 막지 못합니다. 격리된 프로그램이 같은 계정의 다른 프로세스를 끝낼 수 있습니다.
+- 같은 계정의 다른 프로세스 디버깅(`ptrace`, `process_vm_readv`): 커널의 Yama 설정(`kernel.yama.ptrace_scope`)이 1 이상이면 자기 자손이 아닌 프로세스에는 쓸 수 없습니다. 이 서버는 1입니다. 0인 기계에서는 남은 위험입니다.
+- 시스템 폴더와 `PATH` 폴더 읽기: `/etc`처럼 모든 계정이 읽을 수 있는 파일은 읽힙니다. `PATH`에 비밀 파일이 든 폴더를 넣지 마세요.
+- 디스크 사용량: 파일 하나는 64MiB(빌드는 1GiB)까지지만 파일 수는 제한하지 않습니다. 작업 폴더는 실행 뒤에 1만 개, 64MiB까지만 읽고 넘으면 그 케이스를 `error`로 보지만, 그 전에 디스크를 쓸 수는 있습니다. 시간 제한(최대 600초) 안에서만입니다.
+- CPU 사용: 시간 제한으로만 막습니다.
+- 소켓이 필요한 프로그램은 격리 안에서 원본과 Rust 모두 실패합니다. 판정은 같은 조건이라 공정하지만, 그런 프로그램은 변환 대상으로 맞지 않습니다.
