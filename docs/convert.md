@@ -92,7 +92,7 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
   - 매개변수를 바꾸는(`mutated`) 함수, 메서드, 생성자에 상수나 그 안의 값을 넘기면(`addTo(seen, x)`, `Object.assign(config, extra)`) 바꾸는 것으로 봅니다.
   - 다른 이름을 거쳐 바꾸는 것(`const r = rooms[0]; r.booked = true`)은 보지 못합니다. 그런 상수는 읽을 때마다 새로 만들어져 케이스에서 틀린 결과로 드러납니다.
   - 같은 이름의 지역 변수가 있으면 바꾸는 것으로 볼 수 있는데, 공유해도 결과는 같습니다.
-- 런타임 `js`의 `to_fixed`는 0으로 반올림되는 음수의 부호를 남깁니다(`(-0.0001).toFixed(2)`는 `"-0.00"`, `-0`만 `"0.00"`). `json_parse` 오류는 V8 문구(`Unexpected end of JSON input`, `Unexpected token 'h', "hello" is not valid JSON`, `Unexpected non-whitespace character after JSON at position 7 (line 1 column 8)`, `Expected property name or '}' in JSON at position 1 (line 1 column 2)`)로, `read_file_utf8`과 `write_file` 오류는 Node 문구(`ENOENT: no such file or directory, open 'x'`, `EACCES: permission denied, open 'x'`, `EISDIR: illegal operation on a directory, read`)로 맞춥니다. 그 밖의 JSON 구문 오류는 같은 형식이지만 위치가 V8과 다를 수 있습니다.
+- 런타임 `js`의 `to_fixed`는 0으로 반올림되는 음수의 부호를 남깁니다(`(-0.0001).toFixed(2)`는 `"-0.00"`, `-0`만 `"0.00"`). `json_parse` 오류는 V8 문구(`Unexpected end of JSON input`, `Unexpected token 'h', "hello" is not valid JSON`, `Unexpected non-whitespace character after JSON at position 7 (line 1 column 8)`, `Expected property name or '}' in JSON at position 1 (line 1 column 2)`)로, `read_file_utf8`과 `write_file` 오류는 Node 문구(`ENOENT: no such file or directory, open 'x'`, `EACCES: permission denied, open 'x'`, 폴더를 읽으면 `EISDIR: illegal operation on a directory, read`, 폴더에 쓰면 `EISDIR: illegal operation on a directory, open 'x'`)로 맞춥니다. 그 밖의 JSON 구문 오류는 같은 형식이지만 위치가 V8과 다를 수 있습니다.
 - 생성자가 없는 클래스의 `new()`는 필드 초기값이 모두 단순한 리터럴(`[]`, `new Map()`, 숫자, 문자열, `null`)이면 규칙이 씁니다.
 - 모듈의 최상위 문장은 `pub fn module_init()`이고, `main`이 import 순서대로 부른 뒤 `process.exitCode`로 끝냅니다.
 - 생성 크레이트 루트에는 `#![forbid(unsafe_code)]`가 있습니다.
@@ -127,14 +127,14 @@ JavaScript와 같은 결과를 내야 하는 동작을 모은 고정 모듈입�
 ## 검증 루프
 
 1. 모듈마다 함수를 받습니다. 받지 못한 함수는 모듈 단위로 다시 묻습니다(최대 3번).
-2. 격리 안에서 `cargo build --release`를 JSON 메시지로 돌립니다. 모델이 더한 `use` 줄에서 난 오류(이미 있는 이름을 다시 들여옴, 없는 경로)는 그 줄을 빼고 모델에 묻지 않고 다시 빌드합니다. 다른 오류는 기본 위치가 든 함수(또는 보조 코드)를 찾아, 모듈마다 요청 하나로 그 함수들을 고치게 합니다. 함수 하나는 컴파일 오류로 최대 3번 다시 묻고, 그래도 안 되면 `todo!()`로 돌리고 실패로 셉니다. 케이스 수정(3단계)에서 다시 쓴 함수는 새 코드이므로 이 횟수를 0부터 다시 셉니다(케이스 수정이 3라운드라서 함수 하나가 받는 컴파일 수정은 최대 12번). 모델이 쓰지 않은 코드에서 오류가 나면 규칙의 버그라 바로 멈추고 그 오류를 보고서 `notes`에 남깁니다. 뼈대가 만든 코드(함수 밖), 규칙이 쓴 본문, 모델이 채우지 않은(`todo!()`) 함수의 시그니처가 여기에 해당합니다. 모델에 물어도 고칠 수 없고 같은 빌드만 되풀이되기 때문입니다.
+2. 격리 안에서 `cargo build --release`를 JSON 메시지로 돌립니다. 모델이 더한 `use` 줄에서 난 오류(이미 있는 이름을 다시 들여옴, 없는 경로)는 그 줄을 빼고 모델에 묻지 않고 다시 빌드합니다. 다른 오류는 기본 위치가 든 함수(또는 보조 코드)를 찾아, 모듈마다 요청 하나로 그 함수들을 고치게 합니다. 함수 하나는 컴파일 오류로 최대 3번 다시 묻고, 그래도 안 되면 `todo!()`로 돌리고 실패로 셉니다. 케이스 수정(3단계)에서 다시 쓴 함수는 새 코드이므로 이 횟수를 0부터 다시 셉니다(케이스 수정이 3라운드라서 함수 하나가 받는 컴파일 수정은 최대 12번). 모델이 쓰지 않은 코드에서 오류가 나면 바로 멈추고 그 오류를 보고서 `notes`에 남깁니다. 뼈대가 만든 코드(함수 밖), 규칙이 쓴 본문, 모델이 채우지 않은(`todo!()`) 함수의 시그니처가 여기에 해당합니다. 모델에 물어도 고칠 수 없고 같은 빌드만 되풀이되기 때문입니다. 멈추기 전에 뼈대만(모든 자리 `todo!()`, 모델 코드 없음) 같은 격리에서 `cargo check`합니다. 뼈대만으로도 실패하면 규칙의 버그이고, 통과하면 모델이 더한 보조 코드(`type String = u8;`처럼 규칙이 쓰는 이름을 가리는 것)가 원인이라 `stopped`에 "모델이 더한 코드 때문에"라고 적습니다.
 3. 빌드가 되면 샘플의 케이스를 `compare`와 같은 방식으로 실행합니다. 실패한 케이스(최대 6개)의 인자, stdin, 작업 폴더 파일 이름, stdout/stderr/종료 코드/파일 차이를 Rust 코드 전체, TypeScript 원문 전체와 함께 보내고, 고친 함수만 받습니다. 이 수정은 최대 3라운드이고, 매번 2단계부터 다시 합니다.
 4. 케이스를 가장 많이 통과한 상태(같으면 나중 것)를 보관합니다. 마지막 수정 뒤 빌드가 되지 않거나 통과한 케이스가 줄면 그 상태로 되돌려 크레이트를 쓰고, 보고서의 `compare`와 `build_ok`도 그 상태를 적습니다. 되돌렸다는 것은 `notes`에 남습니다. 그래서 디스크의 크레이트와 보고서는 늘 같은 코드를 설명합니다.
 
 ## 상한
 
 - 변환 한 번의 LLM 호출: 40회. 닿으면 멈추고 보고서에 남깁니다.
-- 함수 하나의 컴파일 오류 재시도: 3회. 비교 실패 수정 라운드: 3회.
+- 함수 하나의 컴파일 오류 재시도: 3회. 케이스 수정이 그 함수를 다시 쓰면 라운드마다 다시 3회입니다(함수 하나에 최대 12회). 비교 실패 수정 라운드: 3회.
 - 사용 한도 오류(429)나 다른 모델 호출 실패가 나면 다시 시도하지 않고 바로 멈춥니다. 봇들이 같은 구독 한도를 쓰기 때문입니다.
 
 ## 보고서 `rustport-report.json`

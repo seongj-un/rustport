@@ -303,6 +303,38 @@ fn an_error_in_code_the_rules_wrote_stops_at_once() {
 }
 
 #[test]
+fn an_error_the_models_helper_causes_in_rules_code_is_not_called_a_rules_bug() {
+    // `shout`'s body comes from the rules and compiles on its own; the
+    // model's helper `type String = u8;` breaks it. The run stops as well
+    // (asking cannot fix the rules' code), but says whose code it was.
+    let fill = format!("```rust\n{MAIN_OK}\n\n{MODULE_INIT}\n\ntype String = u8;\n```");
+    let run = convert_shout_with(
+        &[&fill, "never asked"],
+        rustport::fill::DEFAULT_LIMITS,
+        Setup {
+            edit: Some(|skeleton| {
+                let slot = skeleton
+                    .slots
+                    .iter_mut()
+                    .find(|s| s.id == "main_ts::shout")
+                    .unwrap();
+                slot.rule_body = Some("{\n    word.to_uppercase() + \"!\"\n}".into());
+            }),
+            ..Setup::default()
+        },
+    );
+    assert!(!run.complete);
+    assert_eq!(run.prompts.len(), 1);
+    let stopped = run.report["stopped"].as_str().unwrap();
+    assert!(
+        stopped.contains("모델이 더한 코드 때문에") && !stopped.contains("(규칙의 버그)"),
+        "{stopped}"
+    );
+    let notes = run.report["notes"].to_string();
+    assert!(notes.contains("모델 코드 때문(main_ts::shout)"), "{notes}");
+}
+
+#[test]
 fn a_last_fix_that_breaks_the_build_leaves_the_best_crate() {
     // 1/2 after the fill; the case fix breaks `shout`, and its compile fix
     // is past the call limit.

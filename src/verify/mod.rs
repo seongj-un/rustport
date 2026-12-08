@@ -394,9 +394,7 @@ fn build_until_ok(
         }
         let (placed, unplaced) = place_errors(&rendered, &errors);
         if !unplaced.is_empty() {
-            state.stopped =
-                Some("뼈대 규칙이 만든 코드에서 컴파일 오류가 나서 멈췄습니다(규칙의 버그)".into());
-            state.notes.extend(unplaced.into_iter().take(10));
+            rules_bug(ctx, state, "만든 코드", "뼈대", &unplaced, 10);
             return Ok(None);
         }
         let mut by_module: BTreeMap<String, Vec<(String, Vec<String>)>> = BTreeMap::new();
@@ -406,13 +404,13 @@ fn build_until_ok(
             // signature the rules wrote): asking cannot fix it, and giving
             // it up changes nothing, so the same build would only repeat.
             if !state.filled.contains(&id) {
-                rules_bug(state, &id, &messages);
+                rules_bug(ctx, state, &format!("쓴 {id}"), &id, &messages, 5);
                 return Ok(None);
             }
             let fixes = state.compile_fixes.get(&id).copied().unwrap_or(0);
             if fixes >= ctx.limits.compile_retries {
                 if !give_up(ctx.skeleton, state, &id, &messages) {
-                    rules_bug(state, &id, &messages);
+                    rules_bug(ctx, state, &format!("쓴 {id}"), &id, &messages, 5);
                     return Ok(None);
                 }
                 gave_up = true;
@@ -480,17 +478,68 @@ fn build_until_ok(
     Ok(None)
 }
 
-/// Stops on a compile error in code the rules wrote, keeping the error.
-fn rules_bug(state: &mut State, id: &str, messages: &[String]) {
-    state.stopped = Some(format!(
-        "뼈대 규칙이 쓴 {id}에서 컴파일 오류가 나서 멈췄습니다(규칙의 버그)"
-    ));
+/// Stops on a compile error in code the model did not write (`what`: where,
+/// `label`: what the kept errors are tagged with), keeping up to `keep` of
+/// the errors. Asking cannot fix such code, so the run stops either way;
+/// the skeleton alone tells whose fault it is: it fails too when the rules
+/// are at fault, and builds when the model's own code broke the rules'
+/// code (a helper such as `type String = u8;` or `type Result<T> = ...`).
+fn rules_bug(
+    ctx: &Ctx<'_>,
+    state: &mut State,
+    what: &str,
+    label: &str,
+    messages: &[String],
+    keep: usize,
+) {
+    let (stopped, tag) = match skeleton_alone_builds(ctx) {
+        Some(true) => (
+            format!(
+                "모델이 더한 코드 때문에 뼈대 규칙이 {what}에서 컴파일 오류가 나서 멈췄습니다(뼈대만으로는 컴파일됩니다. 모델의 보조 코드가 규칙의 이름이나 타입을 가렸을 수 있습니다)"
+            ),
+            "모델 코드 때문",
+        ),
+        Some(false) => (
+            format!("뼈대 규칙이 {what}에서 컴파일 오류가 나서 멈췄습니다(규칙의 버그)"),
+            "규칙의 버그",
+        ),
+        None => (
+            format!(
+                "뼈대 규칙이 {what}에서 컴파일 오류가 나서 멈췄습니다(규칙의 버그로 보이나, 뼈대만 따로 확인하지 못했습니다)"
+            ),
+            "규칙의 버그",
+        ),
+    };
+    state.stopped = Some(stopped);
     state.notes.extend(
         messages
             .iter()
-            .take(5)
-            .map(|m| format!("규칙의 버그({id}): {m}")),
+            .take(keep)
+            .map(|m| format!("{tag}({label}): {m}")),
     );
+}
+
+/// Whether the skeleton alone (every slot `todo!()`, none of the model's
+/// code) passes a confined `cargo check` in the run's target folder.
+/// `None` when the check could not be run.
+fn skeleton_alone_builds(ctx: &Ctx<'_>) -> Option<bool> {
+    let dir = fsutil::temp_dir("rustport-skeleton-").ok()?;
+    let rendered = ctx.skeleton.render(&Filled::default());
+    write_crate(dir.path(), &rendered.files).ok()?;
+    let prepared = commands::prepare_build(dir.path(), Some(ctx.target), ctx.isolation).ok()?;
+    let built = prepared.build(
+        dir.path(),
+        &ctx.skeleton.package,
+        BuildOptions {
+            check: true,
+            json_messages: false,
+        },
+    );
+    say!(
+        "  확인  뼈대만 cargo check: {}",
+        if built.is_ok() { "통과" } else { "실패" }
+    );
+    Some(built.is_ok())
 }
 
 /// A function whose compile errors outlived its retries: a slot with a
