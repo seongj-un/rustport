@@ -1,0 +1,1130 @@
+//! TypeScript types to Rust types (`docs/convert.md` has the table).
+//!
+//! [`Types`] declares a Rust type for every interface, class and type alias
+//! of the program, plus a named struct for every anonymous object type a
+//! declaration or signature needs, and maps any [`ir::Type`] to Rust text in
+//! one of three positions: an owned value (fields, returns), a parameter
+//! (borrowed where the value is not `Copy`), or an argument of a function
+//! type. A type it cannot map comes back as `Err(reason)`; the function
+//! that needs it is then written whole by the model.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use super::names;
+use crate::ir::{self, Item, Program, Type};
+
+/// A Rust type and what the code around it needs to know.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RTy {
+    F64,
+    Bool,
+    Str,
+    Unit,
+    Vec(Box<RTy>),
+    /// `skip`: absent rather than `null` in JSON (`undefined`).
+    Option(Box<RTy>, bool),
+    Map(Box<RTy>, Box<RTy>),
+    Set(Box<RTy>),
+    Tuple(Vec<RTy>),
+    Named {
+        path: String,
+        copy: bool,
+        plain: bool,
+        hashable: bool,
+        /// A project class (a reference in JavaScript).
+        class: bool,
+    },
+    /// An anonymous function type: argument types (already in argument
+    /// form) and the owned return type.
+    Fn(Vec<String>, String),
+    Regex,
+    Json,
+    Exception,
+    Param(String),
+}
+
+impl RTy {
+    /// The owned form: struct fields, return values, collection elements.
+    pub fn owned(&self) -> String {
+        match self {
+            RTy::F64 => "f64".into(),
+            RTy::Bool => "bool".into(),
+            RTy::Str => "String".into(),
+            RTy::Unit => "()".into(),
+            RTy::Vec(t) => format!("Vec<{}>", t.owned()),
+            RTy::Option(t, _) => format!("Option<{}>", t.owned()),
+            RTy::Map(k, v) => format!("IndexMap<{}, {}>", k.owned(), v.owned()),
+            RTy::Set(t) => format!("IndexSet<{}>", t.owned()),
+            RTy::Tuple(ts) => tuple(ts.iter().map(RTy::owned)),
+            RTy::Named { path, .. } => path.clone(),
+            RTy::Fn(args, ret) => format!("Rc<dyn Fn({}){}>", args.join(", "), arrow(ret)),
+            RTy::Regex => "regex::Regex".into(),
+            RTy::Json => "serde_json::Value".into(),
+            RTy::Exception => "Exception".into(),
+            RTy::Param(name) => name.clone(),
+        }
+    }
+
+    /// The parameter form: `Copy` values by value, the rest borrowed
+    /// (`&mut` when the function changes it).
+    pub fn param(&self, mutated: bool) -> String {
+        if self.is_copy() {
+            return self.owned();
+        }
+        match self {
+            RTy::Str if !mutated => "&str".into(),
+            RTy::Vec(t) if !mutated => format!("&[{}]", t.owned()),
+            RTy::Option(t, _) => format!("Option<{}>", t.param(mutated)),
+            RTy::Fn(args, ret) => format!("&dyn Fn({}){}", args.join(", "), arrow(ret)),
+            other if mutated => format!("&mut {}", other.owned()),
+            other => format!("&{}", other.owned()),
+        }
+    }
+
+    /// The form inside a function type: like a parameter, never `&mut`.
+    pub fn fn_arg(&self) -> String {
+        match self {
+            RTy::Fn(..) => format!("&{}", self.owned()),
+            other => other.param(false),
+        }
+    }
+
+    pub fn is_copy(&self) -> bool {
+        match self {
+            RTy::F64 | RTy::Bool | RTy::Unit => true,
+            RTy::Named { copy, .. } => *copy,
+            RTy::Option(t, _) => t.is_copy(),
+            _ => false,
+        }
+    }
+
+    /// Debug, PartialEq and Serialize can be derived for it.
+    pub fn is_plain(&self) -> bool {
+        match self {
+            RTy::Fn(..) | RTy::Regex | RTy::Exception => false,
+            RTy::Named { plain, .. } => *plain,
+            RTy::Vec(t) | RTy::Set(t) | RTy::Option(t, _) => t.is_plain(),
+            RTy::Map(k, v) => k.is_plain() && v.is_plain(),
+            RTy::Tuple(ts) => ts.iter().all(RTy::is_plain),
+            _ => true,
+        }
+    }
+
+    /// Usable as a map key or set element (Hash + Eq).
+    pub fn is_hashable(&self) -> bool {
+        match self {
+            RTy::Str | RTy::Bool => true,
+            RTy::Named { hashable, .. } => *hashable,
+            RTy::Tuple(ts) => ts.iter().all(RTy::is_hashable),
+            _ => false,
+        }
+    }
+}
+
+fn tuple(parts: impl Iterator<Item = String>) -> String {
+    let parts: Vec<String> = parts.collect();
+    if parts.len() == 1 {
+        format!("({},)", parts[0])
+    } else {
+        format!("({})", parts.join(", "))
+    }
+}
+
+fn arrow(ret: &str) -> String {
+    if ret == "()" {
+        String::new()
+    } else {
+        format!(" -> {ret}")
+    }
+}
+
+/// What kind of Rust type a declaration became.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DeclKind {
+    /// A union of string literals: a `Copy` enum with `as_str`.
+    LiteralEnum(Vec<String>),
+    Struct,
+    /// A union of object types told apart by a literal field.
+    Tagged,
+    Alias,
+    Class,
+    ErrorClass,
+}
+
+#[derive(Debug, Clone)]
+pub struct Declared {
+    pub module: String,
+    pub name: String,
+    pub kind: Option<DeclKind>,
+    pub result: Option<Result<RTy, String>>,
+}
+
+/// A field of an object type after flattening intersections and named
+/// interfaces.
+#[derive(Debug, Clone)]
+struct FlatField {
+    name: String,
+    ty: Type,
+    optional: bool,
+}
+
+/// One struct field ready to print.
+pub struct FieldCode {
+    pub ts_name: String,
+    pub rust_name: String,
+    pub ty: RTy,
+    /// `None` becomes an absent property rather than `null`.
+    pub skip_none: bool,
+    /// Left out of JSON (`#private` class fields).
+    pub skip: bool,
+}
+
+pub struct Types<'p> {
+    program: &'p Program,
+    /// TypeScript file to Rust module.
+    pub modules: BTreeMap<String, String>,
+    /// (file, TypeScript name) of every interface, class and type alias.
+    pub declared: BTreeMap<(String, String), Declared>,
+    /// Type declarations to print, per Rust module, in creation order.
+    pub decls: BTreeMap<String, Vec<String>>,
+    /// Rust type names in use, per module.
+    taken: BTreeSet<(String, String)>,
+    /// Anonymous object and union types already declared: key to path.
+    anon: BTreeMap<String, RTy>,
+    /// Error classes: (module, Rust name), in program order.
+    pub error_classes: Vec<(String, String)>,
+    /// Fields of every class struct, for constructors written by rules.
+    pub class_fields: BTreeMap<(String, String), Vec<ClassField>>,
+}
+
+/// A class field for constructors the rules write: the Rust name, the
+/// type, the initializer as written, and whether it is one of the `name`
+/// and `message` fields an error class inherits.
+pub type ClassField = (String, RTy, Option<String>, bool);
+
+/// The tag field of a tagged union and, per member, its tag values and
+/// fields.
+type TaggedMembers = (String, Vec<(Vec<String>, Vec<FlatField>)>);
+
+impl<'p> Types<'p> {
+    pub fn new(program: &'p Program, modules: BTreeMap<String, String>) -> Types<'p> {
+        let mut types = Types {
+            program,
+            modules,
+            declared: BTreeMap::new(),
+            decls: BTreeMap::new(),
+            taken: BTreeSet::new(),
+            anon: BTreeMap::new(),
+            error_classes: Vec::new(),
+            class_fields: BTreeMap::new(),
+        };
+        for module in &program.modules {
+            let rust_mod = types.modules[&module.file].clone();
+            for item in &module.items {
+                if matches!(item, Item::Function(_) | Item::Const(_)) {
+                    continue;
+                }
+                let name = types.claim(&rust_mod, names::pascal(item.name()));
+                types.declared.insert(
+                    (module.file.clone(), item.name().to_string()),
+                    Declared {
+                        module: rust_mod.clone(),
+                        name,
+                        kind: None,
+                        result: None,
+                    },
+                );
+            }
+        }
+        types
+    }
+
+    /// Reserves a type name in a module, adding a number when it is taken.
+    pub fn claim(&mut self, module: &str, name: String) -> String {
+        let name = names::unique(name, |n| {
+            self.taken.contains(&(module.to_string(), n.to_string()))
+        });
+        self.taken.insert((module.to_string(), name.clone()));
+        name
+    }
+
+    /// Declares every interface, class and alias (in program order).
+    pub fn declare_all(&mut self) {
+        let keys: Vec<(String, String)> = self.declared.keys().cloned().collect();
+        let mut ordered = Vec::new();
+        for module in &self.program.modules {
+            for item in &module.items {
+                let key = (module.file.clone(), item.name().to_string());
+                if keys.contains(&key) {
+                    ordered.push(key);
+                }
+            }
+        }
+        for key in ordered {
+            let _ = self.resolve(&key.0, &key.1);
+        }
+    }
+
+    /// The Rust type of a declared item, declaring it on first use.
+    pub fn resolve(&mut self, file: &str, name: &str) -> Result<RTy, String> {
+        let key = (file.to_string(), name.to_string());
+        let Some(declared) = self.declared.get(&key).cloned() else {
+            return Err(format!("선언을 찾지 못한 타입 {name}"));
+        };
+        if let Some(result) = &declared.result {
+            return result.clone();
+        }
+        let item = self
+            .program
+            .item(file, name)
+            .expect("declared items exist")
+            .clone();
+        // Recursive types refer to themselves while being declared: assume
+        // an ordinary struct until the declaration is done.
+        let provisional = RTy::Named {
+            path: declared.name.clone(),
+            copy: false,
+            plain: true,
+            hashable: false,
+            class: matches!(item, Item::Class(_)),
+        };
+        self.declared.get_mut(&key).expect("present").result = Some(Ok(provisional));
+        let module = declared.module.clone();
+        let rust_name = declared.name.clone();
+        let (kind, result) = match &item {
+            Item::Interface(i) => {
+                let fields = i
+                    .fields
+                    .iter()
+                    .map(|f| FlatField {
+                        name: f.name.clone(),
+                        ty: f.ty.clone(),
+                        optional: f.optional,
+                    })
+                    .collect();
+                let r = self.declare_struct(&module, &rust_name, &i.type_params, fields, file);
+                (DeclKind::Struct, r)
+            }
+            Item::TypeAlias(a) => self.declare_alias(&module, &rust_name, a, file),
+            Item::Class(c) => {
+                let kind = if c.error_chain.is_empty() {
+                    DeclKind::Class
+                } else {
+                    DeclKind::ErrorClass
+                };
+                (kind, self.declare_class(&module, &rust_name, c, file))
+            }
+            Item::Function(_) | Item::Const(_) => unreachable!("not declared as types"),
+        };
+        let entry = self.declared.get_mut(&key).expect("present");
+        entry.kind = Some(kind);
+        entry.result = Some(result.clone());
+        result
+    }
+
+    fn push_decl(&mut self, module: &str, code: String) {
+        self.decls.entry(module.to_string()).or_default().push(code);
+    }
+
+    fn generics(params: &[String]) -> String {
+        if params.is_empty() {
+            String::new()
+        } else {
+            format!("<{}>", params.join(", "))
+        }
+    }
+
+    fn declare_alias(
+        &mut self,
+        module: &str,
+        rust_name: &str,
+        alias: &ir::TypeAlias,
+        file: &str,
+    ) -> (DeclKind, Result<RTy, String>) {
+        let generics = Self::generics(&alias.type_params);
+        let path = format!("{rust_name}{generics}");
+        // A union of string literals is an enum.
+        if let Some(values) = string_literals(&alias.ty) {
+            let code = literal_enum_code(rust_name, &values);
+            self.push_decl(module, code);
+            return (
+                DeclKind::LiteralEnum(values),
+                Ok(RTy::Named {
+                    path,
+                    copy: true,
+                    plain: true,
+                    hashable: true,
+                    class: false,
+                }),
+            );
+        }
+        // An object type, or an intersection of object types, is a struct.
+        if let Some(fields) = self.object_fields(&alias.ty) {
+            let r = self.declare_struct(module, rust_name, &alias.type_params, fields, file);
+            return (DeclKind::Struct, r);
+        }
+        if let Type::Union { types } = &alias.ty
+            && !types
+                .iter()
+                .any(|t| matches!(t, Type::Null | Type::Undefined))
+            && let Some(members) = self.union_members(types)
+        {
+            let r = self.declare_tagged(module, rust_name, &generics, members, file);
+            return (DeclKind::Tagged, r);
+        }
+        match self.value(&alias.ty, file, module, rust_name) {
+            Ok(target) => {
+                self.push_decl(module, format!("pub type {path} = {};\n", target.owned()));
+                let named = match &target {
+                    RTy::Named {
+                        copy,
+                        plain,
+                        hashable,
+                        class,
+                        ..
+                    } => RTy::Named {
+                        path,
+                        copy: *copy,
+                        plain: *plain,
+                        hashable: *hashable,
+                        class: *class,
+                    },
+                    other => RTy::Named {
+                        path,
+                        copy: other.is_copy(),
+                        plain: other.is_plain(),
+                        hashable: other.is_hashable(),
+                        class: false,
+                    },
+                };
+                (DeclKind::Alias, Ok(named))
+            }
+            Err(reason) => (
+                DeclKind::Alias,
+                Err(format!("타입 {}: {reason}", alias.name)),
+            ),
+        }
+    }
+
+    /// The fields of an object type, an intersection of object types or a
+    /// named interface or object alias; `None` for anything else.
+    fn object_fields(&self, ty: &Type) -> Option<Vec<FlatField>> {
+        match ty {
+            Type::Object { fields } => Some(
+                fields
+                    .iter()
+                    .map(|f| FlatField {
+                        name: f.name.clone(),
+                        ty: f.ty.clone(),
+                        optional: f.optional,
+                    })
+                    .collect(),
+            ),
+            Type::Intersection { types } => {
+                let mut all: Vec<FlatField> = Vec::new();
+                for part in types {
+                    for field in self.object_fields(part)? {
+                        all.retain(|f| f.name != field.name);
+                        all.push(field);
+                    }
+                }
+                Some(all)
+            }
+            Type::Named { name, file, args } if args.is_empty() => {
+                match self.program.item(file, name)? {
+                    Item::Interface(i) if i.type_params.is_empty() => Some(
+                        i.fields
+                            .iter()
+                            .map(|f| FlatField {
+                                name: f.name.clone(),
+                                ty: f.ty.clone(),
+                                optional: f.optional,
+                            })
+                            .collect(),
+                    ),
+                    Item::TypeAlias(a) if a.type_params.is_empty() => self.object_fields(&a.ty),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// The members of a union of object types with a field whose literal
+    /// values tell them apart: (field, members as (values, other fields)).
+    fn union_members(&self, types: &[Type]) -> Option<TaggedMembers> {
+        let members: Vec<Vec<FlatField>> = types
+            .iter()
+            .map(|t| self.object_fields(t))
+            .collect::<Option<_>>()?;
+        if members.len() < 2 {
+            return None;
+        }
+        let candidates: Vec<String> = members[0].iter().map(|f| f.name.clone()).collect();
+        'field: for tag in candidates {
+            let mut seen = BTreeSet::new();
+            let mut out = Vec::new();
+            for fields in &members {
+                let Some(field) = fields.iter().find(|f| f.name == tag && !f.optional) else {
+                    continue 'field;
+                };
+                let Some(values) = string_literals(&field.ty) else {
+                    continue 'field;
+                };
+                for v in &values {
+                    if !seen.insert(v.clone()) {
+                        continue 'field;
+                    }
+                }
+                let rest = fields.iter().filter(|f| f.name != tag).cloned().collect();
+                out.push((values, rest));
+            }
+            return Some((tag, out));
+        }
+        None
+    }
+
+    fn fields_code(
+        &mut self,
+        fields: &[FlatField],
+        file: &str,
+        module: &str,
+        owner: &str,
+    ) -> Result<Vec<FieldCode>, String> {
+        let mut out: Vec<FieldCode> = Vec::new();
+        for f in fields {
+            let hint = format!("{owner}{}", names::pascal(&f.name));
+            let ty = self
+                .value(&f.ty, file, module, &hint)
+                .map_err(|reason| format!("필드 {}: {reason}", f.name))?;
+            let (ty, skip_none) = match ty {
+                RTy::Option(inner, skip) => {
+                    (RTy::Option(inner, skip || f.optional), skip || f.optional)
+                }
+                other if f.optional => (RTy::Option(Box::new(other), true), true),
+                other => (other, false),
+            };
+            let rust_name = names::unique(names::snake(&f.name), |n| {
+                out.iter().any(|o| o.rust_name == n)
+            });
+            out.push(FieldCode {
+                ts_name: f.name.clone(),
+                rust_name,
+                ty,
+                skip_none,
+                skip: false,
+            });
+        }
+        Ok(out)
+    }
+
+    fn declare_struct(
+        &mut self,
+        module: &str,
+        rust_name: &str,
+        type_params: &[String],
+        fields: Vec<FlatField>,
+        file: &str,
+    ) -> Result<RTy, String> {
+        let generics = Self::generics(type_params);
+        let fields = self.fields_code(&fields, file, module, rust_name)?;
+        let plain = fields.iter().all(|f| f.ty.is_plain());
+        self.push_decl(module, struct_code(rust_name, &generics, &fields, plain));
+        Ok(RTy::Named {
+            path: format!("{rust_name}{generics}"),
+            copy: false,
+            plain,
+            hashable: false,
+            class: false,
+        })
+    }
+
+    fn declare_tagged(
+        &mut self,
+        module: &str,
+        rust_name: &str,
+        generics: &str,
+        (tag, members): TaggedMembers,
+        file: &str,
+    ) -> Result<RTy, String> {
+        let mut variants: Vec<(String, String, Vec<FieldCode>)> = Vec::new();
+        let mut all_values = Vec::new();
+        for (values, fields) in &members {
+            for value in values {
+                let variant = names::unique(names::pascal(value), |n| {
+                    variants.iter().any(|(v, _, _)| v == n)
+                });
+                let hint = format!("{rust_name}{variant}");
+                let codes = self.fields_code(fields, file, module, &hint)?;
+                variants.push((variant, value.clone(), codes));
+                all_values.push(value.clone());
+            }
+        }
+        let plain = variants
+            .iter()
+            .all(|(_, _, fs)| fs.iter().all(|f| f.ty.is_plain()));
+        // The tag's type: a declared string-literal enum with exactly these
+        // values, else a string.
+        let tag_enum = self.literal_enum_with(&all_values, module);
+        let code = tagged_code(
+            rust_name,
+            generics,
+            &tag,
+            &variants,
+            plain,
+            tag_enum.as_deref(),
+        );
+        self.push_decl(module, code);
+        Ok(RTy::Named {
+            path: format!("{rust_name}{generics}"),
+            copy: false,
+            plain,
+            hashable: false,
+            class: false,
+        })
+    }
+
+    /// The path of a declared string-literal enum with exactly `values`.
+    fn literal_enum_with(&mut self, values: &[String], from_module: &str) -> Option<String> {
+        let wanted: BTreeSet<&String> = values.iter().collect();
+        let keys: Vec<(String, String)> = self.declared.keys().cloned().collect();
+        for (file, name) in keys {
+            let Some(Item::TypeAlias(alias)) = self.program.item(&file, &name) else {
+                continue;
+            };
+            let Some(alias_values) = string_literals(&alias.ty) else {
+                continue;
+            };
+            if alias.type_params.is_empty()
+                && alias_values.iter().collect::<BTreeSet<_>>() == wanted
+            {
+                let declared = &self.declared[&(file.clone(), name.clone())];
+                return Some(if declared.module == from_module {
+                    declared.name.clone()
+                } else {
+                    format!("crate::{}::{}", declared.module, declared.name)
+                });
+            }
+        }
+        None
+    }
+
+    fn declare_class(
+        &mut self,
+        module: &str,
+        rust_name: &str,
+        class: &ir::Class,
+        file: &str,
+    ) -> Result<RTy, String> {
+        if let Some(base) = &class.extends
+            && class.error_chain.is_empty()
+        {
+            let _ = base;
+            return Err(format!(
+                "클래스 {}: 오류 클래스가 아닌 클래스의 상속은 지원하지 않습니다",
+                class.name
+            ));
+        }
+        if let Some(field) = class.fields.iter().find(|f| f.is_static) {
+            return Err(format!(
+                "클래스 {}: 정적 필드 {}는 지원하지 않습니다",
+                class.name, field.name
+            ));
+        }
+        let generics = Self::generics(&class.type_params);
+        let mut flat = Vec::new();
+        if !class.error_chain.is_empty() {
+            for name in ["name", "message"] {
+                if !class.fields.iter().any(|f| f.name == name) {
+                    flat.push(FlatField {
+                        name: name.into(),
+                        ty: Type::String,
+                        optional: false,
+                    });
+                }
+            }
+        }
+        flat.extend(class.fields.iter().map(|f| FlatField {
+            name: f.name.clone(),
+            ty: f.ty.clone(),
+            optional: f.optional,
+        }));
+        let mut fields = self.fields_code(&flat, file, module, rust_name)?;
+        for field in fields.iter_mut() {
+            field.skip = class
+                .fields
+                .iter()
+                .any(|f| f.name == field.ts_name && f.private);
+        }
+        let plain = fields.iter().all(|f| f.ty.is_plain());
+        self.class_fields.insert(
+            (module.to_string(), rust_name.to_string()),
+            fields
+                .iter()
+                .map(|f| {
+                    let init = class
+                        .fields
+                        .iter()
+                        .find(|c| c.name == f.ts_name)
+                        .and_then(|c| c.initializer.clone());
+                    (
+                        f.rust_name.clone(),
+                        f.ty.clone(),
+                        init,
+                        f.ts_name == "name" || f.ts_name == "message",
+                    )
+                })
+                .collect(),
+        );
+        self.push_decl(module, struct_code(rust_name, &generics, &fields, plain));
+        if !class.error_chain.is_empty() {
+            self.error_classes
+                .push((module.to_string(), rust_name.to_string()));
+        }
+        Ok(RTy::Named {
+            path: format!("{rust_name}{generics}"),
+            copy: false,
+            plain,
+            hashable: false,
+            class: true,
+        })
+    }
+
+    /// Path of a declared type as seen from `module`.
+    fn path_from(&self, declared: &Declared, module: &str, args: &str) -> String {
+        if declared.module == module {
+            format!("{}{args}", declared.name)
+        } else {
+            format!("crate::{}::{}{args}", declared.module, declared.name)
+        }
+    }
+
+    /// The owned Rust type of `ty` as used in `module` (of TypeScript file
+    /// `file`); `hint` names anonymous object types declared on the way.
+    pub fn value(
+        &mut self,
+        ty: &Type,
+        file: &str,
+        module: &str,
+        hint: &str,
+    ) -> Result<RTy, String> {
+        Ok(match ty {
+            Type::Number => RTy::F64,
+            Type::String => RTy::Str,
+            Type::Boolean => RTy::Bool,
+            Type::Void | Type::Never => RTy::Unit,
+            Type::Undefined | Type::Null => return Err("null/undefined만인 타입".into()),
+            Type::Bigint => return Err("bigint".into()),
+            Type::Unknown | Type::Any => RTy::Json,
+            Type::Literal { value } => match value {
+                serde_json::Value::String(_) => RTy::Str,
+                serde_json::Value::Number(_) => RTy::F64,
+                serde_json::Value::Bool(_) => RTy::Bool,
+                other => return Err(format!("리터럴 타입 {other}")),
+            },
+            Type::Array { element } => RTy::Vec(Box::new(self.value(
+                element,
+                file,
+                module,
+                &format!("{hint}Item"),
+            )?)),
+            Type::Tuple { elements } => RTy::Tuple(
+                elements
+                    .iter()
+                    .enumerate()
+                    .map(|(i, t)| self.value(t, file, module, &format!("{hint}{i}")))
+                    .collect::<Result<_, _>>()?,
+            ),
+            Type::Map { key, value } | Type::Record { key, value } => {
+                let k = self.value(key, file, module, &format!("{hint}Key"))?;
+                if !k.is_hashable() {
+                    return Err(format!("키가 {}인 Map/Record", k.owned()));
+                }
+                let v = self.value(value, file, module, &format!("{hint}Value"))?;
+                RTy::Map(Box::new(k), Box::new(v))
+            }
+            Type::Set { element } => {
+                let e = self.value(element, file, module, &format!("{hint}Item"))?;
+                if !e.is_hashable() {
+                    return Err(format!("원소가 {}인 Set", e.owned()));
+                }
+                RTy::Set(Box::new(e))
+            }
+            Type::Union { types } => self.union(types, file, module, hint)?,
+            Type::Intersection { .. } | Type::Object { .. } => {
+                let fields = self
+                    .object_fields(ty)
+                    .ok_or_else(|| "객체가 아닌 타입의 교차 타입".to_string())?;
+                self.anonymous_struct(fields, file, module, hint)?
+            }
+            Type::Function { params, returns } => {
+                let mut args = Vec::new();
+                for p in params {
+                    let t = self.value(&p.ty, file, module, &format!("{hint}Arg"))?;
+                    let t = if p.optional {
+                        RTy::Option(Box::new(t), true)
+                    } else {
+                        t
+                    };
+                    args.push(t.fn_arg());
+                }
+                let ret = self.value(returns, file, module, &format!("{hint}Result"))?;
+                RTy::Fn(args, ret.owned())
+            }
+            Type::Named {
+                name,
+                file: decl_file,
+                args,
+            } => {
+                let target = self.resolve(decl_file, name)?;
+                let declared = self.declared[&(decl_file.clone(), name.clone())].clone();
+                let args = if args.is_empty() {
+                    String::new()
+                } else {
+                    let mapped = args
+                        .iter()
+                        .map(|a| self.value(a, file, module, hint).map(|t| t.owned()))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    format!("<{}>", mapped.join(", "))
+                };
+                match target {
+                    RTy::Named {
+                        copy,
+                        plain,
+                        hashable,
+                        class,
+                        ..
+                    } => RTy::Named {
+                        path: self.path_from(&declared, module, &args),
+                        copy,
+                        plain,
+                        hashable,
+                        class,
+                    },
+                    other => other,
+                }
+            }
+            Type::TypeParam { name } => RTy::Param(name.clone()),
+            Type::Generator { element } => {
+                RTy::Vec(Box::new(self.value(element, file, module, hint)?))
+            }
+            Type::Regexp => RTy::Regex,
+            Type::Error => RTy::Exception,
+            Type::Other { text } => return Err(format!("알 수 없는 타입 `{text}`")),
+        })
+    }
+
+    fn union(
+        &mut self,
+        types: &[Type],
+        file: &str,
+        module: &str,
+        hint: &str,
+    ) -> Result<RTy, String> {
+        let has_null = types.iter().any(|t| matches!(t, Type::Null));
+        let has_undefined = types
+            .iter()
+            .any(|t| matches!(t, Type::Undefined | Type::Void));
+        let rest: Vec<Type> = types
+            .iter()
+            .filter(|t| !matches!(t, Type::Null | Type::Undefined | Type::Void))
+            .cloned()
+            .collect();
+        let inner = match rest.as_slice() {
+            [] => return Err("null/undefined만인 타입".into()),
+            [one] => self.value(one, file, module, hint)?,
+            many => self.union_rest(many, file, module, hint)?,
+        };
+        Ok(if has_null || has_undefined {
+            RTy::Option(Box::new(inner), has_undefined && !has_null)
+        } else {
+            inner
+        })
+    }
+
+    fn union_rest(
+        &mut self,
+        types: &[Type],
+        file: &str,
+        module: &str,
+        hint: &str,
+    ) -> Result<RTy, String> {
+        let literal = |t: &Type, f: fn(&serde_json::Value) -> bool| matches!(t, Type::Literal { value } if f(value));
+        if types.iter().all(|t| literal(t, |v| v.is_string())) {
+            let values: Vec<String> = types
+                .iter()
+                .filter_map(|t| match t {
+                    Type::Literal {
+                        value: serde_json::Value::String(s),
+                    } => Some(s.clone()),
+                    _ => None,
+                })
+                .collect();
+            return Ok(match self.literal_enum_with(&values, module) {
+                Some(path) => RTy::Named {
+                    path,
+                    copy: true,
+                    plain: true,
+                    hashable: true,
+                    class: false,
+                },
+                None => RTy::Str,
+            });
+        }
+        if types
+            .iter()
+            .all(|t| literal(t, |v| v.is_number()) || matches!(t, Type::Number))
+        {
+            return Ok(RTy::F64);
+        }
+        if types
+            .iter()
+            .all(|t| literal(t, |v| v.is_boolean()) || matches!(t, Type::Boolean))
+        {
+            return Ok(RTy::Bool);
+        }
+        if let Some(members) = self.union_members(types) {
+            let key = format!("tagged:{module}:{hint}:{types:?}");
+            if let Some(found) = self.anon.get(&key) {
+                return Ok(found.clone());
+            }
+            let name = self.claim(module, names::pascal(hint));
+            let ty = self.declare_tagged(module, &name, "", members, file)?;
+            self.anon.insert(key, ty.clone());
+            return Ok(ty);
+        }
+        let shown: Vec<String> = types.iter().map(describe).collect();
+        Err(format!("유니언 타입 {}", shown.join(" | ")))
+    }
+
+    fn anonymous_struct(
+        &mut self,
+        fields: Vec<FlatField>,
+        file: &str,
+        module: &str,
+        hint: &str,
+    ) -> Result<RTy, String> {
+        let shape: Vec<String> = fields
+            .iter()
+            .map(|f| format!("{}{}:{:?}", f.name, if f.optional { "?" } else { "" }, f.ty))
+            .collect();
+        let key = format!("struct:{module}:{hint}:{}", shape.join(","));
+        if let Some(found) = self.anon.get(&key) {
+            return Ok(found.clone());
+        }
+        let name = self.claim(module, names::pascal(hint));
+        let ty = self.declare_struct(module, &name, &[], fields, file)?;
+        self.anon.insert(key, ty.clone());
+        Ok(ty)
+    }
+}
+
+/// The values of a string literal type or a union of them.
+pub fn string_literals(ty: &Type) -> Option<Vec<String>> {
+    match ty {
+        Type::Literal {
+            value: serde_json::Value::String(s),
+        } => Some(vec![s.clone()]),
+        Type::Union { types } => {
+            let mut out = Vec::new();
+            for t in types {
+                match t {
+                    Type::Literal {
+                        value: serde_json::Value::String(s),
+                    } => out.push(s.clone()),
+                    _ => return None,
+                }
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+/// A short form of a type for messages.
+pub fn describe(ty: &Type) -> String {
+    match ty {
+        Type::Named { name, .. } => name.clone(),
+        Type::Literal { value } => value.to_string(),
+        Type::Other { text } => text.clone(),
+        other => format!("{other:?}")
+            .split([' ', '{', '('])
+            .next()
+            .unwrap_or("?")
+            .to_lowercase(),
+    }
+}
+
+fn rust_string(s: &str) -> String {
+    format!("{s:?}")
+}
+
+fn literal_enum_code(name: &str, values: &[String]) -> String {
+    let mut variants: Vec<String> = Vec::new();
+    for v in values {
+        let variant = names::unique(names::pascal(v), |n| variants.iter().any(|x| x == n));
+        variants.push(variant);
+    }
+    let mut code = String::new();
+    code.push_str("#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]\n");
+    code.push_str(&format!("pub enum {name} {{\n"));
+    for (variant, value) in variants.iter().zip(values) {
+        code.push_str(&format!(
+            "    #[serde(rename = {})]\n    {variant},\n",
+            rust_string(value)
+        ));
+    }
+    code.push_str("}\n\n");
+    code.push_str(&format!("impl {name} {{\n"));
+    code.push_str(&format!(
+        "    /// Every value, in declaration order.\n    pub const ALL: [{name}; {}] = [{}];\n\n",
+        variants.len(),
+        variants
+            .iter()
+            .map(|v| format!("{name}::{v}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    ));
+    code.push_str("    /// The string this value stands for.\n    pub fn as_str(self) -> &'static str {\n        match self {\n");
+    for (variant, value) in variants.iter().zip(values) {
+        code.push_str(&format!(
+            "            {name}::{variant} => {},\n",
+            rust_string(value)
+        ));
+    }
+    code.push_str("        }\n    }\n\n");
+    code.push_str(&format!(
+        "    /// The value for a string, `None` when it is none of them.\n    pub fn parse(s: &str) -> Option<{name}> {{\n        match s {{\n"
+    ));
+    for (variant, value) in variants.iter().zip(values) {
+        code.push_str(&format!(
+            "            {} => Some({name}::{variant}),\n",
+            rust_string(value)
+        ));
+    }
+    code.push_str("            _ => None,\n        }\n    }\n}\n\n");
+    code.push_str(&format!(
+        "impl PartialOrd for {name} {{\n    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {{\n        Some(self.cmp(other))\n    }}\n}}\n\n\
+         /// Ordered by the strings, as JavaScript compares them.\nimpl Ord for {name} {{\n    fn cmp(&self, other: &Self) -> std::cmp::Ordering {{\n        crate::js::compare_strings(self.as_str(), other.as_str())\n    }}\n}}\n\n\
+         impl std::fmt::Display for {name} {{\n    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {{\n        f.write_str(self.as_str())\n    }}\n}}\n"
+    ));
+    code
+}
+
+fn derives(plain: bool) -> &'static str {
+    if plain {
+        "#[derive(Debug, Clone, PartialEq, serde::Serialize)]\n"
+    } else {
+        "#[derive(Clone)]\n"
+    }
+}
+
+fn field_lines(fields: &[FieldCode], indent: &str, public: bool, plain: bool) -> String {
+    let mut code = String::new();
+    for f in fields {
+        if plain {
+            if f.skip {
+                code.push_str(&format!("{indent}#[serde(skip)]\n"));
+            } else if names::bare(&f.rust_name) != f.ts_name {
+                code.push_str(&format!(
+                    "{indent}#[serde(rename = {})]\n",
+                    rust_string(&f.ts_name)
+                ));
+            }
+            if f.skip_none && !f.skip {
+                code.push_str(&format!(
+                    "{indent}#[serde(skip_serializing_if = \"Option::is_none\")]\n"
+                ));
+            }
+        }
+        let vis = if public { "pub " } else { "" };
+        code.push_str(&format!(
+            "{indent}{vis}{}: {},\n",
+            f.rust_name,
+            f.ty.owned()
+        ));
+    }
+    code
+}
+
+fn struct_code(name: &str, generics: &str, fields: &[FieldCode], plain: bool) -> String {
+    let mut code = String::from(derives(plain));
+    if fields.is_empty() {
+        code.push_str(&format!("pub struct {name}{generics} {{}}\n"));
+    } else {
+        code.push_str(&format!("pub struct {name}{generics} {{\n"));
+        code.push_str(&field_lines(fields, "    ", true, plain));
+        code.push_str("}\n");
+    }
+    code
+}
+
+fn tagged_code(
+    name: &str,
+    generics: &str,
+    tag: &str,
+    variants: &[(String, String, Vec<FieldCode>)],
+    plain: bool,
+    tag_enum: Option<&str>,
+) -> String {
+    let mut code = String::from(derives(plain));
+    if plain {
+        code.push_str(&format!("#[serde(tag = {})]\n", rust_string(tag)));
+    }
+    code.push_str(&format!("pub enum {name}{generics} {{\n"));
+    for (variant, value, fields) in variants {
+        if plain {
+            code.push_str(&format!("    #[serde(rename = {})]\n", rust_string(value)));
+        }
+        if fields.is_empty() {
+            code.push_str(&format!("    {variant},\n"));
+        } else {
+            code.push_str(&format!("    {variant} {{\n"));
+            code.push_str(&field_lines(fields, "        ", false, plain));
+            code.push_str("    },\n");
+        }
+    }
+    code.push_str("}\n\n");
+    code.push_str(&format!("impl{generics} {name}{generics} {{\n"));
+    let tag_fn = names::snake(tag);
+    let tag_ty = tag_enum.unwrap_or("&'static str");
+    code.push_str(&format!(
+        "    /// `.{tag}` of the TypeScript value.\n    pub fn {tag_fn}(&self) -> {tag_ty} {{\n        match self {{\n"
+    ));
+    for (variant, value, _) in variants {
+        let result = match tag_enum {
+            Some(path) => format!("{path}::{}", names::pascal(value)),
+            None => rust_string(value),
+        };
+        code.push_str(&format!(
+            "            {name}::{variant} {{ .. }} => {result},\n"
+        ));
+    }
+    code.push_str("        }\n    }\n");
+    // Fields every variant has, with the same type: an accessor each.
+    if let Some((_, _, first)) = variants.first() {
+        for field in first {
+            let everywhere = variants.iter().all(|(_, _, fs)| {
+                fs.iter()
+                    .any(|f| f.rust_name == field.rust_name && f.ty == field.ty)
+            });
+            if !everywhere || field.rust_name == tag_fn {
+                continue;
+            }
+            let arms: Vec<String> = variants
+                .iter()
+                .map(|(v, _, _)| format!("{name}::{v} {{ {}, .. }}", field.rust_name))
+                .collect();
+            code.push_str(&format!(
+                "\n    /// `.{}` (every variant has it).\n    pub fn {}(&self) -> {} {{\n        match self {{\n            {} => {}.clone(),\n        }}\n    }}\n",
+                field.ts_name,
+                field.rust_name,
+                field.ty.owned(),
+                arms.join("\n            | "),
+                field.rust_name
+            ));
+        }
+    }
+    code.push_str("}\n");
+    code
+}

@@ -1,0 +1,239 @@
+use super::*;
+use crate::ir::Program;
+
+/// A small program in the intermediate representation: a string-literal
+/// union, an interface with optional and nullable fields, a tagged union,
+/// a class with a changing method, an error class, constants and a generic
+/// function.
+const PROGRAM: &str = r#"{
+  "schema_version": 1, "lang": "typescript", "frontend": "typescript 6.0.3",
+  "modules": [
+    {"file": "a.ts", "imports": [], "statements": [], "items": [
+      {"item": "type_alias", "name": "Kind", "exported": true, "type_params": [],
+       "ty": {"kind": "union", "types": [{"kind": "literal", "value": "in"}, {"kind": "literal", "value": "out"}]},
+       "snippet": {"span": {"line": 1, "column": 1, "end_line": 1}, "source": "type Kind = \"in\" | \"out\";"}},
+      {"item": "interface", "name": "Entry", "exported": true, "type_params": [],
+       "fields": [
+         {"name": "lastDate", "ty": {"kind": "string"}, "optional": false, "readonly": false},
+         {"name": "note", "ty": {"kind": "string"}, "optional": true, "readonly": false},
+         {"name": "kind", "ty": {"kind": "named", "name": "Kind", "file": "a.ts", "args": []}, "optional": false, "readonly": false},
+         {"name": "span", "ty": {"kind": "union", "types": [
+            {"kind": "object", "fields": [{"name": "from", "ty": {"kind": "number"}, "optional": false, "readonly": false}]},
+            {"kind": "null"}]}, "optional": false, "readonly": false}
+       ],
+       "snippet": {"span": {"line": 2, "column": 1, "end_line": 2}, "source": "interface Entry {}"}},
+      {"item": "type_alias", "name": "Result", "exported": true, "type_params": [],
+       "ty": {"kind": "union", "types": [
+         {"kind": "object", "fields": [{"name": "kind", "ty": {"kind": "literal", "value": "in"}, "optional": false, "readonly": false},
+                                       {"name": "count", "ty": {"kind": "number"}, "optional": false, "readonly": false}]},
+         {"kind": "object", "fields": [{"name": "kind", "ty": {"kind": "literal", "value": "out"}, "optional": false, "readonly": false},
+                                       {"name": "count", "ty": {"kind": "number"}, "optional": false, "readonly": false},
+                                       {"name": "to", "ty": {"kind": "string"}, "optional": false, "readonly": false}]}]},
+       "snippet": {"span": {"line": 3, "column": 1, "end_line": 3}, "source": "type Result = ..."}},
+      {"item": "class", "name": "Oops", "exported": true, "type_params": [], "extends": {"kind": "error"},
+       "error_chain": ["Oops", "Error"], "fields": [], "constructor": null, "methods": [],
+       "snippet": {"span": {"line": 4, "column": 1, "end_line": 4}, "source": "class Oops extends Error {}"}},
+      {"item": "class", "name": "Book", "exported": true, "type_params": [], "extends": null, "error_chain": [],
+       "fields": [
+         {"name": "items", "ty": {"kind": "array", "element": {"kind": "named", "name": "Entry", "file": "a.ts", "args": []}},
+          "optional": false, "readonly": true, "is_static": false, "private": false, "initializer": "[]"},
+         {"name": "byName", "ty": {"kind": "map", "key": {"kind": "string"}, "value": {"kind": "named", "name": "Book", "file": "a.ts", "args": []}},
+          "optional": false, "readonly": true, "is_static": false, "private": true, "initializer": "new Map<string, Book>()"},
+         {"name": "total", "ty": {"kind": "number"}, "optional": false, "readonly": false, "is_static": false, "private": false, "initializer": "0"}
+       ],
+       "constructor": null,
+       "methods": [
+         {"function": {"name": "child", "exported": false, "type_params": [],
+           "params": [{"name": "name", "ty": {"kind": "string"}, "optional": false, "rest": false, "default": null, "pattern": null, "mutated": false}],
+           "returns": {"kind": "named", "name": "Book", "file": "a.ts", "args": []},
+           "generator": false, "is_async": false, "arrow": false, "throws": false,
+           "snippet": {"span": {"line": 5, "column": 1, "end_line": 5}, "source": "child(name: string): Book {}"}},
+          "is_static": false, "private": true, "mutates_this": true},
+         {"function": {"name": "load", "exported": false, "type_params": [],
+           "params": [{"name": "text", "ty": {"kind": "string"}, "optional": false, "rest": false, "default": null, "pattern": null, "mutated": false}],
+           "returns": {"kind": "named", "name": "Book", "file": "a.ts", "args": []},
+           "generator": false, "is_async": false, "arrow": false, "throws": true,
+           "snippet": {"span": {"line": 6, "column": 1, "end_line": 6}, "source": "static load(text: string): Book {}"}},
+          "is_static": true, "private": false, "mutates_this": false}
+       ],
+       "snippet": {"span": {"line": 5, "column": 1, "end_line": 7}, "source": "class Book {}"}},
+      {"item": "const", "name": "LIMIT", "exported": true, "ty": {"kind": "literal", "value": 5}, "literal": 5,
+       "snippet": {"span": {"line": 8, "column": 1, "end_line": 8}, "source": "const LIMIT = 5;"}},
+      {"item": "const", "name": "NAMES", "exported": true, "ty": {"kind": "map", "key": {"kind": "string"}, "value": {"kind": "named", "name": "Kind", "file": "a.ts", "args": []}}, "literal": null,
+       "snippet": {"span": {"line": 9, "column": 1, "end_line": 9}, "source": "const NAMES = new Map(...);"}},
+      {"item": "function", "name": "pick", "exported": true, "type_params": ["T"],
+       "params": [{"name": "xs", "ty": {"kind": "array", "element": {"kind": "type_param", "name": "T"}}, "optional": false, "rest": false, "default": null, "pattern": null, "mutated": false}],
+       "returns": {"kind": "type_param", "name": "T"}, "generator": false, "is_async": false, "arrow": false, "throws": false,
+       "snippet": {"span": {"line": 10, "column": 1, "end_line": 10}, "source": "function pick<T>(xs: T[]): T {}"}},
+      {"item": "function", "name": "describe", "exported": true, "type_params": [],
+       "params": [
+         {"name": "entry", "ty": {"kind": "named", "name": "Entry", "file": "a.ts", "args": []}, "optional": false, "rest": false, "default": null, "pattern": null, "mutated": false},
+         {"name": "only", "ty": {"kind": "union", "types": [{"kind": "string"}, {"kind": "null"}]}, "optional": false, "rest": false, "default": null, "pattern": null, "mutated": false},
+         {"name": "width", "ty": {"kind": "number"}, "optional": true, "rest": false, "default": null, "pattern": null, "mutated": false},
+         {"name": "value", "ty": {"kind": "unknown"}, "optional": false, "rest": false, "default": null, "pattern": null, "mutated": false}
+       ],
+       "returns": {"kind": "array", "element": {"kind": "string"}}, "generator": false, "is_async": false, "arrow": false, "throws": true,
+       "snippet": {"span": {"line": 11, "column": 1, "end_line": 11}, "source": "function describe(...) {}"}}
+    ]},
+    {"file": "main.ts", "statements": [{"span": {"line": 3, "column": 1, "end_line": 3}, "source": "run();"}],
+     "imports": [{"from": "./a.ts", "file": "a.ts", "names": [
+        {"name": "describe", "alias": "describe", "type_only": false},
+        {"name": "Entry", "alias": "Row", "type_only": true},
+        {"name": "LIMIT", "alias": "LIMIT", "type_only": false}]}],
+     "items": [
+      {"item": "function", "name": "run", "exported": false, "type_params": [], "params": [],
+       "returns": {"kind": "void"}, "generator": false, "is_async": false, "arrow": false, "throws": false,
+       "snippet": {"span": {"line": 1, "column": 1, "end_line": 2}, "source": "function run(): void {}"}}
+    ]}
+  ],
+  "unsupported": []
+}"#;
+
+fn skeleton() -> Skeleton {
+    generate(&Program::from_json(PROGRAM).unwrap(), "demo")
+}
+
+fn signature(s: &Skeleton, id: &str) -> Option<String> {
+    s.slot(id)
+        .unwrap_or_else(|| panic!("no slot {id}"))
+        .signature
+        .clone()
+}
+
+#[test]
+fn types_map_to_rust_declarations() {
+    let s = skeleton();
+    let a = &s.modules.iter().find(|m| m.name == "a").unwrap().header;
+    // The string-literal union is a Copy enum with its strings.
+    assert!(
+        a.contains("pub enum Kind {\n    #[serde(rename = \"in\")]\n    In,"),
+        "{a}"
+    );
+    assert!(a.contains("pub fn as_str(self) -> &'static str"), "{a}");
+    // Renamed, optional and nullable fields; the anonymous object is named
+    // after its place.
+    assert!(
+        a.contains("    #[serde(rename = \"lastDate\")]\n    pub last_date: String,"),
+        "{a}"
+    );
+    assert!(
+        a.contains(
+            "    #[serde(skip_serializing_if = \"Option::is_none\")]\n    pub note: Option<String>,"
+        ),
+        "{a}"
+    );
+    assert!(a.contains("    pub span: Option<EntrySpan>,"), "{a}");
+    assert!(
+        a.contains("pub struct EntrySpan {\n    pub from: f64,\n}"),
+        "{a}"
+    );
+    // The tagged union is an enum told apart by `kind`, with accessors.
+    assert!(
+        a.contains("#[serde(tag = \"kind\")]\npub enum Result {"),
+        "{a}"
+    );
+    assert!(a.contains("    In {\n        count: f64,\n    },"), "{a}");
+    assert!(a.contains("    pub fn kind(&self) -> Kind {"), "{a}");
+    assert!(a.contains("    pub fn count(&self) -> f64 {"), "{a}");
+    // The class is a struct; its private field is left out of JSON.
+    assert!(a.contains("    #[serde(skip)]\n    #[serde(rename = \"byName\")]\n    pub by_name: IndexMap<String, Book>,") || a.contains("    #[serde(skip)]\n    pub by_name: IndexMap<String, Book>,"), "{a}");
+    // Constants: a literal is a const, anything else a function.
+    assert!(a.contains("pub const LIMIT: f64 = 5.0;"), "{a}");
+    assert_eq!(
+        signature(&s, "a::names").as_deref(),
+        Some("pub fn names() -> IndexMap<String, Kind>")
+    );
+}
+
+#[test]
+fn signatures_borrow_and_return_owned_values() {
+    let s = skeleton();
+    assert_eq!(
+        signature(&s, "a::describe").as_deref(),
+        Some(
+            "pub fn describe(entry: &Entry, only: Option<&str>, width: Option<f64>, value: &impl serde::Serialize) -> Result<Vec<String>, Exception>"
+        )
+    );
+    // A changing method returning a stored class instance hands it out.
+    assert_eq!(
+        signature(&s, "a::Book::child").as_deref(),
+        Some("pub fn child(&mut self, name: &str) -> &mut Book")
+    );
+    assert_eq!(
+        signature(&s, "a::Book::load").as_deref(),
+        Some("pub fn load(text: &str) -> Result<Book, Exception>")
+    );
+    // A class without a constructor gets `new()` from its initializers.
+    let new = s.slot("a::Book::new").unwrap();
+    assert_eq!(new.signature.as_deref(), Some("pub fn new() -> Self"));
+    let body = new.rule_body.as_deref().unwrap();
+    assert!(
+        body.contains("items: Vec::new()")
+            && body.contains("by_name: IndexMap::new()")
+            && body.contains("total: 0.0"),
+        "{body}"
+    );
+    // An error class without a constructor keeps the inherited name.
+    let oops = s.slot("a::Oops::new").unwrap();
+    assert_eq!(
+        oops.signature.as_deref(),
+        Some("pub fn new(message: &str) -> Self")
+    );
+    assert!(
+        oops.rule_body
+            .as_deref()
+            .unwrap()
+            .contains("name: \"Error\".to_string()")
+    );
+    // A generic function is left to the model, with the reason.
+    let pick = s.slot("a::pick").unwrap();
+    assert!(pick.signature.is_none());
+    assert!(pick.unmapped.as_deref().unwrap().contains("제네릭"));
+    assert!(s.notes.iter().any(|n| n.contains("pick")));
+}
+
+#[test]
+fn modules_import_entry_runs_last_and_exceptions_cover_error_classes() {
+    let s = skeleton();
+    // `main.ts` is `main_ts` and comes after the module it imports.
+    let names: Vec<&str> = s.modules.iter().map(|m| m.name.as_str()).collect();
+    assert_eq!(names, ["a", "main_ts"]);
+    let main_ts = &s.modules[1].header;
+    assert!(
+        main_ts.contains("use crate::a::{Entry as Row, LIMIT, describe};"),
+        "{main_ts}"
+    );
+    assert!(s.slot("main_ts::module_init").is_some());
+    let main = s.main_rs();
+    assert!(main.contains("#![forbid(unsafe_code)]"));
+    assert!(
+        main.contains("    main_ts::module_init();\n    js::exit(js::exit_code());"),
+        "{main}"
+    );
+    let rendered = s.render(&Filled::default());
+    let thrown = &rendered.files["src/thrown.rs"];
+    assert!(thrown.contains("    Oops(crate::a::Oops),"), "{thrown}");
+    assert!(rendered.files["Cargo.toml"].contains("name = \"demo\""));
+    // Every stub is placed, and the generic function (no signature yet) is not.
+    let a = &rendered.files["src/a.rs"];
+    assert!(a.contains("pub fn describe("));
+    assert!(!a.contains("fn pick"));
+    let placed = rendered
+        .placed
+        .iter()
+        .find(|p| p.id == "a::describe")
+        .unwrap();
+    let lines: Vec<&str> = a.lines().collect();
+    assert!(lines[placed.first_line - 1].starts_with("pub fn describe("));
+    assert_eq!(lines[placed.last_line - 1], "}");
+}
+
+#[test]
+fn signature_text_comes_from_the_code() {
+    assert_eq!(
+        signature_of("/// doc\n#[inline]\npub fn by<T: Clone>(\n    key: &dyn Fn(&T) -> f64,\n) -> Rc<dyn Fn(&T, &T) -> f64> {\n    todo!()\n}").as_deref(),
+        Some("pub fn by<T: Clone>( key: &dyn Fn(&T) -> f64, ) -> Rc<dyn Fn(&T, &T) -> f64>")
+    );
+    assert_eq!(signature_of("fn a() {}").as_deref(), Some("fn a()"));
+    assert!(signature_of("struct A;").is_none());
+}

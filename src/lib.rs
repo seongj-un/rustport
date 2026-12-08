@@ -35,6 +35,7 @@ pub mod llm;
 pub mod outcome;
 pub mod sample;
 pub mod sandbox;
+pub mod skeleton;
 pub mod text;
 
 #[cfg(not(target_os = "linux"))]
