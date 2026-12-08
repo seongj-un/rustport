@@ -5,8 +5,10 @@
 //! - a signature the rules wrote must come back unchanged (receiver,
 //!   parameter names and types, return type);
 //! - no `unsafe` or `extern`, no crate outside the allowed list, no process
-//!   started (`std::process` beyond exiting), no network, and no file
-//!   written unless the TypeScript function writes files;
+//!   started (`std::process` beyond exiting; a Python crate no
+//!   `std::process` at all, the runtime exits), no network, and no file
+//!   written unless the original (TypeScript or Python) function writes
+//!   files;
 //! - functions the rules wrote, and items other than functions, `use` lines,
 //!   helper types, consts and `impl` blocks, are not taken.
 
@@ -260,6 +262,9 @@ pub fn read(ask: &Ask<'_>, text: &str) -> Answer {
 fn local_roots(skeleton: &Skeleton, module: &str, file: &syn::File) -> BTreeSet<String> {
     let mut roots: BTreeSet<String> = skeleton.modules.iter().map(|m| m.name.clone()).collect();
     roots.extend(["js".to_string(), "thrown".to_string()]);
+    if skeleton.is_python() {
+        roots.insert("py".to_string());
+    }
     if let Some(m) = skeleton.modules.iter().find(|m| m.name == module)
         && let Ok(header) = syn::parse_file(&m.header)
     {
@@ -445,7 +450,7 @@ impl Reader<'_> {
     }
 
     /// Whether code in this module may write files: some function of the
-    /// module comes from TypeScript that writes files.
+    /// module comes from TypeScript or Python that writes files.
     fn module_writes(&self) -> bool {
         self.ask
             .skeleton
@@ -722,6 +727,15 @@ impl Reader<'_> {
     }
 
     /// Problems in the tokens of one item.
+    /// The source language, as the problems name it.
+    fn lang(&self) -> &'static str {
+        if self.ask.skeleton.is_python() {
+            "Python"
+        } else {
+            "TypeScript"
+        }
+    }
+
     fn check(&self, tokens: TokenStream, writes_files: bool) -> Vec<String> {
         let mut problems = BTreeSet::new();
         // Every `use`, also inside a function body or an `impl` block.
@@ -735,6 +749,7 @@ impl Reader<'_> {
                     .to_string(),
             );
         }
+        let tokens_for_writes = tokens.clone();
         let mut flat = Vec::new();
         flatten(tokens, &mut flat);
         for (i, token) in flat.iter().enumerate() {
@@ -767,7 +782,8 @@ impl Reader<'_> {
                 }
                 w if !writes_files && FILE_WRITE_NAMES.contains(&w) => {
                     problems.insert(format!(
-                        "원본 TypeScript 함수가 파일을 쓰지 않으므로 파일을 쓰거나 지울 수 없습니다: {w}"
+                        "원본 {} 함수가 파일을 쓰지 않으므로 파일을 쓰거나 지울 수 없습니다: {w}",
+                        self.lang()
                     ));
                 }
                 _ => {}
@@ -785,6 +801,12 @@ impl Reader<'_> {
                 j += 2;
             }
             self.check_path(&path, writes_files, &mut problems);
+        }
+        if self.ask.skeleton.is_python() {
+            python_process(&flat, &mut problems);
+            if !writes_files {
+                python_file_writes(&tokens_for_writes, &mut problems);
+            }
         }
         // `::name` at the start of a path.
         for (i, token) in flat.iter().enumerate() {
@@ -833,9 +855,89 @@ impl Reader<'_> {
             }
             if !writes_files && FILE_WRITE_PATHS.contains(&(a, b)) {
                 problems.insert(format!(
-                    "원본 TypeScript 함수가 파일을 쓰지 않으므로 파일을 쓸 수 없습니다: {a}::{b}"
+                    "원본 {} 함수가 파일을 쓰지 않으므로 파일을 쓸 수 없습니다: {a}::{b}",
+                    self.lang()
                 ));
             }
+        }
+    }
+}
+
+/// Python crates use no `std::process` at all (decision 7: only the
+/// runtime exits, after flushing the output): `std::process`, and the
+/// items TypeScript may use (`process::exit`), are refused. Other
+/// `process::` items are refused for both languages already.
+fn python_process(flat: &[Tok], problems: &mut BTreeSet<String>) {
+    for (i, token) in flat.iter().enumerate() {
+        if !matches!(token, Tok::Ident(w) if w == "process") {
+            continue;
+        }
+        let under_std = i >= 2
+            && matches!(flat[i - 1], Tok::PathSep)
+            && matches!(&flat[i - 2], Tok::Ident(w) if w == "std" || w == "core");
+        let exit_item = matches!(flat.get(i + 1), Some(Tok::PathSep))
+            && matches!(flat.get(i + 2), Some(Tok::Ident(w)) if ALLOWED_PROCESS_ITEMS.contains(&w.as_str()));
+        if under_std || exit_item {
+            problems.insert(
+                "Python 변환에서는 std::process를 쓸 수 없습니다. sys.exit는 py::sys::exit나 py::sys::exit_message입니다(출력을 먼저 비움)"
+                    .to_string(),
+            );
+        }
+    }
+}
+
+/// The Python runtime's calls that write files, refused in a function
+/// whose Python original writes none (as `fs::write` is): `write_text`,
+/// and `open` (`py::TextIO::open`) whose mode, the second argument, is
+/// a literal that writes (`"w"`, `"a"`, `"x"`, `"+"`), read as the
+/// skeleton's `writes_files` reads the Python source. A mode in a
+/// variable is not seen; the cases still run confined.
+fn python_file_writes(tokens: &TokenStream, problems: &mut BTreeSet<String>) {
+    let trees: Vec<TokenTree> = tokens.clone().into_iter().collect();
+    for (i, tree) in trees.iter().enumerate() {
+        match tree {
+            TokenTree::Group(group) => python_file_writes(&group.stream(), problems),
+            TokenTree::Ident(ident) if ident == "write_text" => {
+                problems.insert(
+                    "원본 Python 함수가 파일을 쓰지 않으므로 파일을 쓸 수 없습니다: write_text"
+                        .to_string(),
+                );
+            }
+            TokenTree::Ident(ident) if ident == "open" => {
+                let Some(TokenTree::Group(args)) = trees.get(i + 1) else {
+                    continue;
+                };
+                // The mode is `open`'s second argument (`py::TextIO::open(path,
+                // mode, encoding, newline)`), when it is a literal.
+                let mut parts = vec![Vec::new()];
+                for t in args.stream() {
+                    match &t {
+                        TokenTree::Punct(p) if p.as_char() == ',' => parts.push(Vec::new()),
+                        _ => parts.last_mut().unwrap().push(t),
+                    }
+                }
+                let writes = parts.get(1).is_some_and(|mode| {
+                    let [TokenTree::Literal(lit)] = mode.as_slice() else {
+                        return false;
+                    };
+                    let text = lit.to_string();
+                    let Some(mode) = text.strip_prefix('"').and_then(|m| m.strip_suffix('"'))
+                    else {
+                        return false;
+                    };
+                    !mode.is_empty()
+                        && mode.len() <= 3
+                        && mode.chars().all(|c| "rwaxbt+".contains(c))
+                        && mode.chars().any(|c| "wax+".contains(c))
+                });
+                if writes {
+                    problems.insert(
+                        "원본 Python 함수가 파일을 쓰지 않으므로 쓰기 모드로 열 수 없습니다: open"
+                            .to_string(),
+                    );
+                }
+            }
+            _ => {}
         }
     }
 }

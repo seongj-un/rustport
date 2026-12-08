@@ -1,14 +1,16 @@
-//! Prompts. Every prompt is built only from the skeleton, the TypeScript
-//! files of `src/` and, while fixing, compiler messages and case
-//! differences: no environment values, home folders or credentials
-//! (decision 6), and nothing from `reference-rust/` (decision 8).
+//! Prompts. Every prompt is built only from the skeleton, the source files
+//! of `src/` (TypeScript or Python) and, while fixing, compiler messages
+//! and case differences: no environment values, home folders or
+//! credentials (decision 6), and nothing from `reference-rust/` (decision
+//! 8). The TypeScript prompts are kept byte for byte: recorded replays
+//! are keyed by them.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use quote::ToTokens;
 
-use crate::skeleton::{Filled, RUNTIME_JS, Skeleton, Slot, SlotKind, squash};
+use crate::skeleton::{Filled, RUNTIME_JS, RUNTIME_PY, Skeleton, Slot, SlotKind, squash};
 
 use super::accept::Problem;
 
@@ -62,6 +64,251 @@ unreachable!()), and no macro definitions (macro_rules!).
 (TypeError and others) are Exception::Error(js::JsError::new(name, message)).
 - Keep the program's behavior, including its quirks; do not add checks, logging or output.
 ";
+
+/// The system prompt of a Python conversion: fixed rules only, no code
+/// (decision 9). The names are the runtime's (`crate::py`).
+pub const SYSTEM_PY: &str = "\
+You translate Python functions into Rust, inside a crate rustport generated from a Python program. \
+The converted program must behave exactly like the original under CPython (python3): the same \
+bytes on stdout and stderr, the same exit code, the same files.
+
+Answer format:
+- Reply with Rust code in fenced ```rust blocks and nothing else that matters; explanations are ignored.
+- When asked for blocks per file, start each block with the line `// file: src/<module>.rs`.
+- Write each requested function completely. When a signature is given, copy it exactly: the same \
+receiver, parameter names, parameter types and return type. Never change a given signature; if one \
+seems wrong, work with it anyway.
+- Put methods inside `impl Type { ... }` blocks and free functions at the top level.
+- You may add `use` lines and private helpers: functions, methods in `impl` blocks of this module's \
+types, and small helper structs, enums, consts or traits of your own. Do not redefine the types, \
+constants or functions the crate already has, and do not add trait impls to its types.
+
+Rules:
+- Use only std, indexmap, regex, serde, serde_json and this crate (edition 2021: no `if let ... &&` \
+chains). No unsafe, no extern.
+- Do not use std::process at all: sys.exit(n) is py::sys::exit(n), sys.exit(\"text\") is \
+py::sys::exit_message; both flush the output first. Do not use the network, and write files only \
+where the Python code writes files.
+- Paths in include_str!, include_bytes! and include! may only be relative string literals; better, do \
+not use these macros.
+- Types are the signatures': int is i64, float is f64, py::Num is a number that is an int or a \
+float (it prints 3 or 3.0 as Python does). list is Vec, dict is IndexMap and set is IndexSet \
+(insertion order; deleting keeps the order of the rest: shift_remove), collections.Counter and \
+defaultdict are py::Counter and py::DefaultDict. Python ints do not wrap: use checked arithmetic \
+where a sum could leave i64.
+- Numbers to text: str(x), print(x) and f\"{x}\" are py::str(&x), never format!(\"{}\") on an \
+f64 (Python prints 1.0, 1e+16, 1e-05); repr(x) and {x!r} are py::repr(&x). A format spec \
+(f\"{x:,.2f}\", format(x, spec), \"{:>8}\".format(x)) is py::format(&x, spec); `%` formatting is \
+py::percent. int(s) and float(s) are py::int_parse and py::float_parse.
+- `/` is py::true_div (a float; division by zero raises), `//` and `%` are py::floor_div and \
+py::modulo for ints (the result has the divisor's sign), py::floor_div_f64 and py::modulo_f64 for \
+floats. round(x) is py::round_to_int, round(x, n) is py::round, round(i, -n) is py::round_int.
+- Strings count code points: len, s[i], s[a:b], ljust, rjust, center and zfill are py::len, \
+py::char_at, py::slice, py::ljust, py::rjust, py::center and py::zfill. strip, split and \
+splitlines follow Python's whitespace and line breaks: py::strip, py::lstrip, py::rstrip, \
+py::split, py::splitlines.
+- sorted() and list.sort() are stable, also with reverse=True: py::sorted, py::sorted_by_key, \
+py::sort, py::sort_by_key; min and max with a key are py::min_by_key and py::max_by_key (the first \
+of equal items).
+- Output goes through the runtime, never println!, print!, eprintln! or std::io::stdout: print(s) \
+is py::print, print(s, file=sys.stderr) is py::eprint, print with several arguments, sep or end is \
+py::print_to, sys.stdout.write and sys.stderr.write are py::sys::stdout_write and \
+py::sys::stderr_write. sys.argv is py::sys::argv(), sys.stdin is py::sys::stdin(), sys.stdout and \
+sys.stderr passed as streams are py::sys::stdout() and py::sys::stderr().
+- open() is py::TextIO::open, pathlib.Path is py::Path; json, csv and argparse are py::json, \
+py::csv and py::argparse. Their errors and messages are Python's; use them instead of std::fs.
+- Python regular expressions: the regex crate has no lookaround and no backreferences; rewrite such \
+patterns by hand. Regex::new on a fixed pattern may use expect.
+- Write every function completely: no todo!() or unimplemented!() (an impossible branch is \
+unreachable!()), and no macro definitions (macro_rules!).
+- Errors: a function that can raise returns Result<_, Exception> (crate::thrown::Exception). \
+`raise MyError(...)` of a class of the program is `return Err(MyError::new(...).into())`; a \
+standard exception is a py::PyErr (py::PyErr::value_error(message), py::PyErr::new(\"KeyError\", \
+message)) turned into Exception with `.into()` or `?`. try/except is a match on the Result: \
+`except X as e` takes the Err(e) with e.is_instance(\"X\") (subclasses included) and passes any \
+other error on unchanged; str(e) is e.message(), type(e).__name__ is e.class_name(). An exception \
+nothing catches: print its last traceback line, `<class name>: <message>`, with py::eprint and \
+end with py::sys::exit(1).
+- Keep the program's behavior, including its quirks; do not add checks, logging or output.
+";
+
+/// The fixed system prompt for the skeleton's source language.
+pub fn system(skeleton: &Skeleton) -> &'static str {
+    if skeleton.is_python() {
+        SYSTEM_PY
+    } else {
+        SYSTEM
+    }
+}
+
+/// The words prompts use for the source language.
+struct Words {
+    lang: &'static str,
+    fence: &'static str,
+    run: &'static str,
+}
+
+const TS: Words = Words {
+    lang: "TypeScript",
+    fence: "ts",
+    run: "the TypeScript program run with Node.js",
+};
+
+const PY: Words = Words {
+    lang: "Python",
+    fence: "python",
+    run: "the Python program run with python3",
+};
+
+fn words(skeleton: &Skeleton) -> &'static Words {
+    if skeleton.is_python() { &PY } else { &TS }
+}
+
+/// Signatures (with their documentation) of the public items of the
+/// Python runtime `crate::py` and its submodules, module by module.
+/// Trait impls are listed by name only, so the model knows which types
+/// `py::str`, `py::format` and the sorting functions take.
+pub fn runtime_outline_py() -> String {
+    let mut out = String::new();
+    for (path, text) in RUNTIME_PY {
+        let Ok(file) = syn::parse_file(text) else {
+            continue;
+        };
+        let module = path
+            .trim_start_matches("src/")
+            .trim_end_matches(".rs")
+            .replace('/', "::");
+        let _ = writeln!(out, "// crate::{module} ({path})");
+        outline_items(&file.items, &module, &mut out);
+        out.push('\n');
+    }
+    out
+}
+
+fn is_public(vis: &syn::Visibility) -> bool {
+    matches!(vis, syn::Visibility::Public(_))
+}
+
+fn test_only(attrs: &[syn::Attribute]) -> bool {
+    attrs
+        .iter()
+        .any(|a| a.path().is_ident("cfg") && a.meta.to_token_stream().to_string().contains("test"))
+}
+
+/// `#[derive(...)]` lines: which types are Clone, Debug or PartialEq
+/// matters to code that uses them.
+fn derives(attrs: &[syn::Attribute]) -> Vec<syn::Attribute> {
+    attrs
+        .iter()
+        .filter(|a| a.path().is_ident("derive"))
+        .cloned()
+        .collect()
+}
+
+fn push_docs(out: &mut String, attrs: &[syn::Attribute], indent: &str) {
+    for line in doc_lines(attrs) {
+        let _ = writeln!(out, "{indent}///{line}");
+    }
+}
+
+fn outline_items(items: &[syn::Item], module: &str, out: &mut String) {
+    for item in items {
+        match item {
+            syn::Item::Fn(f) if is_public(&f.vis) && !test_only(&f.attrs) => {
+                push_docs(out, &f.attrs, "");
+                let _ = writeln!(out, "pub {};", squash(&f.sig.to_token_stream().to_string()));
+            }
+            syn::Item::Struct(s) if is_public(&s.vis) && !test_only(&s.attrs) => {
+                push_docs(out, &s.attrs, "");
+                let mut bare = s.clone();
+                bare.attrs = derives(&s.attrs);
+                for field in &mut bare.fields {
+                    field.attrs.clear();
+                }
+                let _ = writeln!(out, "{}", squash(&bare.to_token_stream().to_string()));
+            }
+            syn::Item::Enum(e) if is_public(&e.vis) && !test_only(&e.attrs) => {
+                push_docs(out, &e.attrs, "");
+                let mut bare = e.clone();
+                bare.attrs = derives(&e.attrs);
+                for variant in &mut bare.variants {
+                    variant.attrs.clear();
+                }
+                let _ = writeln!(out, "{}", squash(&bare.to_token_stream().to_string()));
+            }
+            syn::Item::Trait(t) if is_public(&t.vis) => {
+                push_docs(out, &t.attrs, "");
+                let mut bare = t.clone();
+                bare.attrs.clear();
+                for item in &mut bare.items {
+                    if let syn::TraitItem::Fn(f) = item {
+                        f.attrs.clear();
+                        f.default = None;
+                        f.semi_token = Some(Default::default());
+                    }
+                }
+                let _ = writeln!(out, "{}", squash(&bare.to_token_stream().to_string()));
+            }
+            syn::Item::Const(c) if is_public(&c.vis) => {
+                push_docs(out, &c.attrs, "");
+                let _ = writeln!(
+                    out,
+                    "pub const {}: {};",
+                    c.ident,
+                    squash(&c.ty.to_token_stream().to_string())
+                );
+            }
+            syn::Item::Type(t) if is_public(&t.vis) => {
+                push_docs(out, &t.attrs, "");
+                let mut bare = t.clone();
+                bare.attrs.clear();
+                let _ = writeln!(out, "{}", squash(&bare.to_token_stream().to_string()));
+            }
+            syn::Item::Impl(imp) if !test_only(&imp.attrs) => {
+                let generics = squash(&imp.generics.to_token_stream().to_string());
+                let ty = squash(&imp.self_ty.to_token_stream().to_string());
+                if let Some((_, path, _)) = &imp.trait_ {
+                    let name = squash(&path.to_token_stream().to_string());
+                    let _ = writeln!(out, "impl{generics} {name} for {ty} {{}}");
+                    continue;
+                }
+                let methods: Vec<&syn::ImplItemFn> = imp
+                    .items
+                    .iter()
+                    .filter_map(|i| match i {
+                        syn::ImplItem::Fn(f) if is_public(&f.vis) && !test_only(&f.attrs) => {
+                            Some(f)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                if methods.is_empty() {
+                    continue;
+                }
+                let _ = writeln!(out, "impl{generics} {ty} {{");
+                for f in methods {
+                    push_docs(out, &f.attrs, "    ");
+                    let _ = writeln!(
+                        out,
+                        "    pub {};",
+                        squash(&f.sig.to_token_stream().to_string())
+                    );
+                }
+                out.push_str("}\n");
+            }
+            syn::Item::Mod(m) if is_public(&m.vis) => {
+                if let Some((_, inner)) = &m.content {
+                    let inner_module = format!("{module}::{}", m.ident);
+                    let _ = writeln!(out, "// crate::{inner_module}");
+                    push_docs(out, &m.attrs, "");
+                    outline_items(inner, &inner_module, out);
+                    let _ = writeln!(out, "// end of crate::{inner_module}");
+                }
+            }
+            _ => {}
+        }
+    }
+}
 
 /// Signatures (with their documentation) of the public items of the
 /// runtime `crate::js`.
@@ -126,17 +373,23 @@ fn doc_lines(attrs: &[syn::Attribute]) -> Vec<String> {
         .collect()
 }
 
-/// What the model is asked to write for one slot.
+/// What the model is asked to write for one slot of a TypeScript crate.
 pub fn describe_slot(slot: &Slot) -> String {
+    describe(slot, &TS)
+}
+
+/// What the model is asked to write for one slot, in the words of the
+/// source language (the TypeScript text is unchanged from 1B).
+fn describe(slot: &Slot, words: &Words) -> String {
+    let lang = words.lang;
     let place = match &slot.owner {
         Some(owner) => format!("method of `{owner}`"),
         None => "free function".to_string(),
     };
-    let shared;
     let what = match slot.kind {
-        SlotKind::Constant => {
-            " It returns the value of the TypeScript constant; it is called wherever the constant is read."
-        }
+        SlotKind::Constant => format!(
+            " It returns the value of the {lang} constant; it is called wherever the constant is read."
+        ),
         SlotKind::SharedConstant => {
             let state = crate::skeleton::shared_state_name(&slot.ts_name);
             let declared = if slot.signature.is_some() {
@@ -147,24 +400,29 @@ pub fn describe_slot(slot: &Slot) -> String {
                     slot.name
                 )
             };
-            shared = format!(
-                " It returns the initial value of a TypeScript constant that functions change. The value lives in the thread-local `{state}` {declared}: everywhere the constant is read or changed, use `{state}.with_borrow(|v| ...)` or `{state}.with_borrow_mut(|v| ...)`, never this function."
-            );
-            shared.as_str()
+            format!(
+                " It returns the initial value of a {lang} constant that functions change. The value lives in the thread-local `{state}` {declared}: everywhere the constant is read or changed, use `{state}.with_borrow(|v| ...)` or `{state}.with_borrow_mut(|v| ...)`, never this function."
+            )
         }
         SlotKind::ModuleInit => {
             " It runs the module's top-level statements, in order; main() calls it once at start."
+                .to_string()
         }
         SlotKind::EntryPoint => {
             " It runs the body of the entry file's `if __name__ == \"__main__\":`; main() calls it once, after the modules are loaded."
+                .to_string()
         }
-        SlotKind::Constructor => " It is the TypeScript constructor and returns the new value.",
-        SlotKind::Function | SlotKind::Method => "",
+        SlotKind::Constructor if words.lang == PY.lang => {
+            " It is the class's `__init__` (for a dataclass, the generated one: the fields from the parameters and defaults, then `__post_init__` when the class has one) and returns the new value."
+                .to_string()
+        }
+        SlotKind::Constructor => format!(" It is the {lang} constructor and returns the new value."),
+        SlotKind::Function | SlotKind::Method => String::new(),
     };
     match &slot.signature {
-        Some(sig) => format!("- `{sig}` ({place}, TypeScript `{}`).{what}", slot.ts_name),
+        Some(sig) => format!("- `{sig}` ({place}, {lang} `{}`).{what}", slot.ts_name),
         None => format!(
-            "- {place} `{}` (TypeScript `{}`): write the signature too; the rules could not map its types ({}). Make it `pub` and usable by its callers.{what}",
+            "- {place} `{}` ({lang} `{}`): write the signature too; the rules could not map its types ({}). Make it `pub` and usable by its callers.{what}",
             slot.name,
             slot.ts_name,
             slot.unmapped.as_deref().unwrap_or("")
@@ -173,6 +431,16 @@ pub fn describe_slot(slot: &Slot) -> String {
 }
 
 fn push_context(out: &mut String, skeleton: &Skeleton, filled: &Filled) {
+    if skeleton.is_python() {
+        // The runtime first: it is the same in every prompt of a
+        // conversion, so a prompt cache can keep it.
+        out.push_str("The runtime module `crate::py` (src/py.rs and src/py/), imported in every module as `py`:\n\n```rust\n");
+        out.push_str(&runtime_outline_py());
+        out.push_str("```\n\nThe crate: every module with its types, constants and function signatures (bodies left out).\n\n```rust\n");
+        out.push_str(&skeleton.outline(filled));
+        out.push_str("```\n\n");
+        return;
+    }
     out.push_str("The crate: every module with its types, constants and function signatures (bodies left out).\n\n```rust\n");
     out.push_str(&skeleton.outline(filled));
     out.push_str("```\n\nThe runtime module `crate::js` (src/js.rs), imported in every module as `js`:\n\n```rust\n");
@@ -180,8 +448,12 @@ fn push_context(out: &mut String, skeleton: &Skeleton, filled: &Filled) {
     out.push_str("```\n\n");
 }
 
-fn push_source(out: &mut String, file: &str, source: &str) {
-    let _ = write!(out, "TypeScript `{file}`:\n\n```ts\n{source}");
+fn push_source(out: &mut String, words: &Words, file: &str, source: &str) {
+    let _ = write!(
+        out,
+        "{} `{file}`:\n\n```{}\n{source}",
+        words.lang, words.fence
+    );
     if !source.ends_with('\n') {
         out.push('\n');
     }
@@ -224,7 +496,7 @@ pub fn fill(
         .map(|m| m.ts_file.as_str())
         .unwrap_or_default();
     if let Some(source) = sources.get(ts_file) {
-        push_source(&mut out, ts_file, source);
+        push_source(&mut out, words(skeleton), ts_file, source);
     }
     push_problems(&mut out, problems);
     let _ = writeln!(
@@ -232,7 +504,7 @@ pub fn fill(
         "Write these functions of src/{module}.rs, converted from `{ts_file}`:"
     );
     for slot in slots {
-        out.push_str(&describe_slot(slot));
+        out.push_str(&describe(slot, words(skeleton)));
         out.push('\n');
     }
     out.push_str("\nReply with one ```rust block holding these functions (methods inside `impl` blocks), plus any helpers they need.\n");
@@ -257,7 +529,7 @@ pub fn compile_fix(
         .map(|m| m.ts_file.as_str())
         .unwrap_or_default();
     if let Some(source) = sources.get(ts_file) {
-        push_source(&mut out, ts_file, source);
+        push_source(&mut out, words(skeleton), ts_file, source);
     }
     let _ = write!(
         out,
@@ -302,7 +574,7 @@ pub fn case_fix(
     let mut out = String::new();
     push_context(&mut out, skeleton, filled);
     for (file, source) in sources {
-        push_source(&mut out, file, source);
+        push_source(&mut out, words(skeleton), file, source);
     }
     out.push_str("The current Rust modules:\n\n");
     for (name, code) in modules {
@@ -312,7 +584,11 @@ pub fn case_fix(
         }
         out.push_str("```\n\n");
     }
-    out.push_str("The crate builds, but these cases behave differently from the TypeScript program run with Node.js:\n\n");
+    let _ = write!(
+        out,
+        "The crate builds, but these cases behave differently from {}:\n\n",
+        words(skeleton).run
+    );
     for case in cases {
         let _ = writeln!(out, "Case `{}`", case.name);
         let _ = writeln!(out, "- arguments: {:?}", case.args);

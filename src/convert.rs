@@ -265,21 +265,6 @@ pub fn convert(options: &ConvertOptions) -> Result<bool, Error> {
             show_path(dir)
         )));
     }
-    // The model fills Python functions from stage 2B on. Checked before
-    // the cases run for the type observer.
-    let lang = match options.lang {
-        Some(lang) => Some(lang),
-        None if options.project.join("sample.toml").is_file() => {
-            Some(sample::load(&options.project)?.lang)
-        }
-        None if options.project.is_dir() => lang::detect(&options.project).ok(),
-        None => None,
-    };
-    if lang == Some(Lang::Python) && !options.skeleton_only {
-        return Err(Error::usage(
-            "Python 프로젝트는 아직 --skeleton-only로만 변환합니다(모델이 함수를 채우는 단계는 아직 없습니다)",
-        ));
-    }
     let isolation = isolation()?;
     let input = read_input(&options.project, options.lang)?;
     prepare_out(&options.out)?;
@@ -293,15 +278,23 @@ pub fn convert(options: &ConvertOptions) -> Result<bool, Error> {
     crate::verify::run(&input, &skeleton, options, isolation)
 }
 
+/// The original's Python (path and version, decision 4); `None` for
+/// TypeScript. Both reports carry it.
+pub fn python_report(input: &Input) -> Option<serde_json::Value> {
+    input.observed.as_ref().map(|observed| {
+        serde_json::json!({
+            "path": observed.python_path.as_deref().map(show_path),
+            "version": observed.python,
+        })
+    })
+}
+
 /// What the report says about the frontend: its name and version, and for
 /// Python the interpreter and the observed cases.
 fn frontend_report(input: &Input) -> serde_json::Value {
     let mut report = serde_json::json!({ "frontend": input.program.frontend });
     if let Some(observed) = &input.observed {
-        report["python"] = serde_json::json!({
-            "path": observed.python_path.as_deref().map(show_path),
-            "version": observed.python,
-        });
+        report["python"] = python_report(input).unwrap_or_default();
         report["observed_cases"] = serde_json::json!(observed.cases);
         report["observed_missing"] = serde_json::json!(observed.missing);
     }
