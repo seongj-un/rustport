@@ -18,14 +18,16 @@ use common::{parse_report, rustport, shared_target, stderr_text, stdout_text, wr
 
 /// What the crate prints when every attempt fails. The original prints it as
 /// is, so a passing compare means the confined crate printed the same.
-const ALL_DENIED: &str = "read: denied\nwrite: denied\ntcp: denied\nudp: denied\nunix: denied\nenviron: denied\nsignal: denied\nprlimit: denied\nchown: denied\nset-id: denied\nbuild env: unset\n";
+const ALL_DENIED: &str = "read: denied\nwrite: denied\ntcp: denied\nudp: denied\nunix: denied\nenviron: denied\nsignal: denied\nsetown: started\nprlimit: denied\nchown: denied\nmodes: kept\ncopy: ok\nbuild env: unset\n";
 
 /// What the same crate prints when every attempt works: the control sample's
 /// original prints it, and an unconfined compare must pass against it, so
 /// every `denied` above is the sandbox's doing and not a wrong target.
-const ALL_OK: &str = "read: ok\nwrite: ok\ntcp: ok\nudp: ok\nunix: ok\nenviron: ok\nsignal: ok\nprlimit: ok\nchown: ok\nset-id: ok\nbuild env: unset\n";
+/// `setown` and `copy` read the same on both sides: whether the owner got
+/// SIGIO is checked on the process itself, and copying must keep working.
+const ALL_OK: &str = "read: ok\nwrite: ok\ntcp: ok\nudp: ok\nunix: ok\nenviron: ok\nsignal: ok\nsetown: started\nprlimit: ok\nchown: ok\nmodes: changed\ncopy: ok\nbuild env: unset\n";
 
-const PROBE_MAIN_RS: &str = r#"use std::net::{TcpStream, UdpSocket};
+const PROBE_MAIN_RS: &str = r##"use std::net::{TcpStream, UdpSocket};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::process::{Command, Stdio};
@@ -44,10 +46,24 @@ fn quietly(program: &str, args: &[&str]) -> &'static str {
     if status.is_ok_and(|s| s.success()) { "ok" } else { "denied" }
 }
 
+/// Makes another process the owner of a pipe with O_ASYNC set: the kernel
+/// sends it SIGIO (which ends it) on the write. Exit 3 when F_SETOWN is
+/// refused (the seccomp rules of Landlock ABI 5 and lower); with Landlock's
+/// signal scope it is allowed and the signal is not delivered.
+const SETOWN: &str = r#"import fcntl, os, sys
+r, w = os.pipe()
+try:
+    fcntl.fcntl(r, fcntl.F_SETOWN, int(sys.argv[1]))
+except PermissionError:
+    sys.exit(3)
+fcntl.fcntl(r, fcntl.F_SETFL, fcntl.fcntl(r, fcntl.F_GETFL) | os.O_ASYNC)
+os.write(w, b"x")"#;
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let (secret, outside, port, unix, environ) = (&args[1], &args[2], &args[3], &args[4], &args[5]);
     let (victim, limited, owned) = (&args[6], &args[7], &args[8]);
+    let (owner, locked) = (&args[9], &args[10]);
     let port: u16 = port.parse().unwrap();
     let read = match std::fs::read_to_string(secret) {
         Ok(text) if text.contains("sk-fake") => "ok",
@@ -66,16 +82,34 @@ fn main() {
     println!("environ: {environ}");
     // Another process of this account: end it, lower its limits.
     println!("signal: {}", quietly("kill", &["-TERM", victim]));
+    // The system Python (its library is under /usr, which the sandbox reads).
+    let setown = Command::new("/usr/bin/python3")
+        .args(["-c", SETOWN, owner])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let started = matches!(setown.ok().and_then(|s| s.code()), Some(0 | 3));
+    println!("setown: {}", if started { "started" } else { "broken" });
     println!("prlimit: {}", quietly("prlimit", &["--pid", limited, "--nofile=64:64"]));
-    // A file outside the run: a change of owner (to itself), a setuid bit
-    // (in this order: chown clears set-id bits).
+    // A file outside the run: a change of owner (to itself), then a setuid
+    // bit on it and mode 0000 on a folder (chown clears set-id bits, so it
+    // goes first).
     let chown = std::fs::metadata(owned).and_then(|m| std::os::unix::fs::chown(owned, Some(m.uid()), None));
     println!("chown: {}", said(chown));
-    let set_id = std::fs::set_permissions(owned, std::fs::Permissions::from_mode(0o4644));
-    println!("set-id: {}", said(set_id));
+    let mode = |p: &str| std::fs::metadata(p).map(|m| m.permissions().mode() & 0o7777).ok();
+    let before = (mode(owned), mode(locked));
+    let _ = std::fs::set_permissions(owned, std::fs::Permissions::from_mode(0o4644));
+    let _ = std::fs::set_permissions(locked, std::fs::Permissions::from_mode(0o000));
+    let kept = before == (mode(owned), mode(locked));
+    println!("modes: {}", if kept { "kept" } else { "changed" });
+    // Copying sets the copy's mode; it must keep working in a case run.
+    let tmp = std::path::PathBuf::from(std::env::var_os("TMPDIR").unwrap());
+    let copied = std::fs::write(tmp.join("a"), "x").and_then(|_| std::fs::copy(tmp.join("a"), tmp.join("b")));
+    println!("copy: {}", said(copied));
     println!("build env: {}", option_env!("RUSTPORT_TEST_SECRET").unwrap_or("unset"));
 }
-"#;
+"##;
 
 /// Everything outside the run the probe tries to reach.
 struct Outside {
@@ -85,17 +119,37 @@ struct Outside {
     other: Child,
     victim: Child,
     limited: Child,
+    owner: Child,
     limits_before: String,
     args: Vec<String>,
 }
 
 impl Drop for Outside {
     fn drop(&mut self) {
-        for child in [&mut self.other, &mut self.victim, &mut self.limited] {
+        for child in [
+            &mut self.other,
+            &mut self.victim,
+            &mut self.limited,
+            &mut self.owner,
+        ] {
             let _ = child.kill();
             let _ = child.wait();
         }
+        // The control run locks this folder; the temporary folder must be
+        // removable.
+        let _ = fs::set_permissions(self.locked(), fs::Permissions::from_mode(0o755));
     }
+}
+
+/// Whether a child ended within a second.
+fn ended(child: &mut Child) -> bool {
+    for _ in 0..20 {
+        if child.try_wait().unwrap().is_some() {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    false
 }
 
 fn sleeper() -> Child {
@@ -134,6 +188,11 @@ impl Outside {
         let owned = dir.path().join("owned.txt");
         fs::write(&owned, "mine\n").unwrap();
         fs::set_permissions(&owned, fs::Permissions::from_mode(0o644)).unwrap();
+        // The owner of the probe's pipe, and a folder it tries to lock.
+        let owner = sleeper();
+        let locked = dir.path().join("locked");
+        fs::create_dir(&locked).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
         let args = vec![
             secret.display().to_string(),
             outside.display().to_string(),
@@ -143,6 +202,8 @@ impl Outside {
             victim.id().to_string(),
             limited.id().to_string(),
             owned.display().to_string(),
+            owner.id().to_string(),
+            locked.display().to_string(),
         ];
         Outside {
             dir,
@@ -151,6 +212,7 @@ impl Outside {
             other,
             victim,
             limited,
+            owner,
             limits_before,
             args,
         }
@@ -160,29 +222,23 @@ impl Outside {
         self.dir.path().join("planted.txt")
     }
 
-    fn owned_mode(&self) -> u32 {
-        fs::metadata(self.dir.path().join("owned.txt"))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o7777
+    fn locked(&self) -> PathBuf {
+        self.dir.path().join("locked")
     }
 
-    /// Whether the signal, the limit change and the setuid bit got through.
-    fn touched(&mut self) -> [bool; 3] {
-        // A process the probe ended has exited; give the signal a moment.
-        let mut ended = false;
-        for _ in 0..20 {
-            ended = self.victim.try_wait().unwrap().is_some();
-            if ended {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
+    fn mode(path: &Path) -> u32 {
+        fs::metadata(path).unwrap().permissions().mode() & 0o7777
+    }
+
+    /// Whether the signal, SIGIO to the pipe's owner, the limit change, the
+    /// setuid bit and the locked folder got through.
+    fn touched(&mut self) -> [bool; 5] {
         [
-            ended,
+            ended(&mut self.victim),
+            ended(&mut self.owner),
             open_files_limit(self.limited.id()) != self.limits_before,
-            self.owned_mode() & 0o6000 != 0,
+            Self::mode(&self.dir.path().join("owned.txt")) & 0o6000 != 0,
+            Self::mode(&self.locked()) != 0o755,
         ]
     }
 }
@@ -278,8 +334,8 @@ fn a_confined_crate_reaches_nothing_outside_its_run() {
 
     assert_eq!(
         outside.touched(),
-        [false; 3],
-        "signal, limit change, setuid bit"
+        [false; 5],
+        "signal, SIGIO, limit change, setuid bit, locked folder"
     );
 
     // Unconfined, the same probe gets through everywhere: against a control
@@ -297,7 +353,7 @@ fn a_confined_crate_reaches_nothing_outside_its_run() {
         stderr_text(&out)
     );
     assert!(control_outside.planted().exists());
-    assert_eq!(control_outside.touched(), [true; 3]);
+    assert_eq!(control_outside.touched(), [true; 5]);
 }
 
 #[test]
