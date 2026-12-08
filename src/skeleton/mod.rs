@@ -29,6 +29,16 @@ use types::{RTy, Types};
 /// The JavaScript runtime every converted crate gets as `src/js.rs`.
 pub const RUNTIME_JS: &str = include_str!("runtime_js.rs");
 
+/// The Python runtime every converted Python crate gets as `src/py.rs` and
+/// its submodules in `src/py/`. Only these files are copied; the tests and
+/// `cpython_expected.py` next to them stay in rustport.
+pub const RUNTIME_PY: &[(&str, &str)] = &[
+    ("src/py.rs", include_str!("runtime_py/mod.rs")),
+    ("src/py/argparse.rs", include_str!("runtime_py/argparse.rs")),
+    ("src/py/csv.rs", include_str!("runtime_py/csv.rs")),
+    ("src/py/json.rs", include_str!("runtime_py/json.rs")),
+];
+
 /// Dependencies of every converted crate (all on the allowed list).
 const CARGO_DEPENDENCIES: &str = "indexmap = { version = \"2\", features = [\"serde\"] }\n\
 regex = \"1\"\n\
@@ -1527,3 +1537,13 @@ mod tests;
 #[cfg(test)]
 #[path = "runtime_js.rs"]
 mod runtime_js_tests;
+
+/// The Python runtime, compiled the same way, and its tests against the
+/// output CPython recorded (`runtime_py/expected.rs`).
+#[cfg(test)]
+#[path = "runtime_py/mod.rs"]
+mod runtime_py_tests;
+
+#[cfg(test)]
+#[path = "runtime_py/tests.rs"]
+mod runtime_py_cpython;
