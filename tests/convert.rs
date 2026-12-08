@@ -400,6 +400,23 @@ fn every_fixture_skeleton_passes_cargo_check() {
         assert!(code.contains(expect), "{expect}\n{code}");
     }
     assert!(!code.contains("#[serde(skip)]\n    pub count"), "{code}");
+    // `stats.bump()`: `bump` changes `this`.
+    assert!(
+        code.contains("pub static STATS_STATE: std::cell::RefCell<Stats>"),
+        "{code}"
+    );
+    // Changes through a project method called from two functions, one
+    // level inside, and through a function that changes its parameter;
+    // a constant that is only read stays a plain function.
+    let code = fs::read_to_string(dir.path().join("shared-registry/src/main_ts.rs")).unwrap();
+    for state in ["REGISTRY_STATE", "STATE_STATE", "ROOMS_STATE", "SEEN_STATE"] {
+        assert!(
+            code.contains(&format!("pub static {state}: std::cell::RefCell<")),
+            "{state}\n{code}"
+        );
+    }
+    assert!(!code.contains("LIMITS_STATE"), "{code}");
+    assert!(code.contains("pub fn limits() -> "), "{code}");
 }
 
 /// A string that must never reach a prompt.
