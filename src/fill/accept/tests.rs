@@ -130,6 +130,56 @@ fn refuses_a_changed_signature() {
 }
 
 #[test]
+fn takes_signatures_that_differ_only_in_mut_commas_and_self() {
+    let s = skeleton();
+    // `mut` on a parameter and a trailing comma (rustfmt's multi-line form).
+    let answer = read_with(
+        &s,
+        &["app::total"],
+        "```rust\npub fn total(\n    mut xs: &[f64],\n) -> f64 {\n    xs = &xs[..];\n    xs[0]\n}\n```",
+    );
+    assert!(answer.problems.is_empty(), "{}", messages(&answer));
+    assert_eq!(answer.functions.len(), 1);
+    // `Self` and the owner's name are the same type inside its impl, and
+    // `mut self` takes self by value like `self`.
+    let sig = |code: &str| syn::parse_str::<syn::ItemFn>(code).unwrap().sig;
+    let rule = "pub fn merge(self, other: &Self) -> Self";
+    assert!(
+        same_signature(
+            rule,
+            &sig("fn merge(mut self, other: &Counter) -> Counter {}"),
+            Some("Counter")
+        )
+        .is_ok()
+    );
+    assert!(
+        same_signature(
+            rule,
+            &sig("fn merge(self, other: &Counter) -> Counter {}"),
+            None
+        )
+        .is_err()
+    );
+    // A reference stays a reference: `&mut self` is not `&self`.
+    assert!(
+        same_signature(
+            "pub fn bump(&mut self) -> f64",
+            &sig("fn bump(&self) -> f64 {}"),
+            Some("Counter")
+        )
+        .is_err()
+    );
+    assert!(
+        same_signature(
+            "pub fn f(x: f64) -> f64",
+            &sig("fn f(x: f64, y: f64) -> f64 {}"),
+            None
+        )
+        .is_err()
+    );
+}
+
+#[test]
 fn refuses_unsafe_and_unknown_crates() {
     let s = skeleton();
     for (code, expect) in [

@@ -642,7 +642,7 @@ impl Reader<'_> {
             return;
         }
         if let Some(rule) = &slot.signature {
-            match same_signature(rule, sig) {
+            match same_signature(rule, sig, slot.owner.as_deref()) {
                 Ok(()) => {}
                 Err(got) => {
                     refuse(
@@ -880,12 +880,40 @@ fn make_pub(text: &str, sig: &syn::Signature) -> String {
 /// Compares an answer's signature with the rules' one token by token,
 /// visibility aside and with every path cut to its last segment
 /// (`crate::cli::SortKey` and an imported `SortKey`, `regex::Regex` and
-/// `Regex` are the same type). Returns the answer's signature when they
-/// differ.
-pub fn same_signature(rule: &str, got: &syn::Signature) -> Result<(), String> {
+/// `Regex` are the same type). Differences that do not change the
+/// signature are taken out first: `mut` on a parameter binding or a `self`
+/// taken by value, a trailing comma after the last parameter, and `Self`
+/// for the type that owns the method (`owner`). Returns the answer's
+/// signature when they differ.
+pub fn same_signature(rule: &str, got: &syn::Signature, owner: Option<&str>) -> Result<(), String> {
     let normal = |sig: &syn::Signature| {
+        let mut sig = sig.clone();
+        let inputs = std::mem::take(&mut sig.inputs);
+        for mut arg in inputs {
+            match &mut arg {
+                syn::FnArg::Typed(typed) => {
+                    if let syn::Pat::Ident(ident) = &mut *typed.pat {
+                        ident.mutability = None;
+                    }
+                }
+                syn::FnArg::Receiver(receiver) => {
+                    if receiver.reference.is_none() {
+                        receiver.mutability = None;
+                    }
+                }
+            }
+            // `push` puts commas between parameters only.
+            sig.inputs.push(arg);
+        }
         let mut out = Vec::new();
         last_segments(sig.to_token_stream(), &mut out);
+        if let Some(owner) = owner {
+            for token in &mut out {
+                if token == "Self" {
+                    *token = owner.to_string();
+                }
+            }
+        }
         out.join(" ")
     };
     let parsed: Result<syn::ItemFn, _> = syn::parse_str(&format!("{rule} {{}}"));
