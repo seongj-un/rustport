@@ -656,15 +656,38 @@ fn runs_leave_nothing_outside_their_temp_folders() {
     let cwd = tmp.path().join("cwd");
     fs::create_dir(&own_tmp).unwrap();
     fs::create_dir(&cwd).unwrap();
+    // A second sample whose original has a build step: its build gets a
+    // temporary folder of its own.
+    let built = mini_sample(&tmp.path().join("b"), "args = []\n");
+    let toml = fs::read_to_string(built.join("sample.toml")).unwrap();
+    write(
+        &built.join("sample.toml"),
+        &toml.replace(
+            "run = [\"python3\", \"-B\", \"{src}/main.py\"]",
+            "build = [\"cp\", \"{src}/main.py\", \"{bin}\"]\nrun = [\"python3\", \"-B\", \"{bin}\"]",
+        ),
+    );
+    record_ok(&built);
+    let target = tmp.path().join("target");
     let sample_before = tree(&sample);
+    let built_before = tree(&built);
     let crate_before = tree(&krate);
 
-    let runs: [&[&str]; 3] = [&["record", "--check"], &["compare"], &["compare", "--json"]];
-    for extra in runs {
+    let target_arg = target.display().to_string();
+    let runs: [(&Path, &[&str]); 6] = [
+        (&sample, &["record", "--check"]),
+        // No --target-dir: the build goes to a fresh temporary folder.
+        (&sample, &["compare"]),
+        (&sample, &["compare", "--json"]),
+        (&built, &["record", "--check"]),
+        // With --target-dir: the crate copy and cargo's TMPDIR are temporary.
+        (&built, &["compare", "--target-dir", &target_arg]),
+        (&built, &["compare", "--json", "--target-dir", &target_arg]),
+    ];
+    for (sample, extra) in runs {
         let mut command = rustport();
-        command.arg(extra[0]).arg(&sample).args(&extra[1..]);
+        command.arg(extra[0]).arg(sample).args(&extra[1..]);
         if extra[0] == "compare" {
-            // No --target-dir: the build goes to a fresh temporary folder.
             command.arg("--rust").arg(&krate);
         }
         let out = command
@@ -683,6 +706,12 @@ fn runs_leave_nothing_outside_their_temp_folders() {
     }
 
     assert_eq!(tree(&sample), sample_before, "the sample folder changed");
+    assert_eq!(
+        tree(&built),
+        built_before,
+        "the built sample folder changed"
+    );
+    assert!(target.join("CACHEDIR.TAG").is_file());
     assert_eq!(
         tree(&krate),
         crate_before,
