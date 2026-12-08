@@ -112,7 +112,9 @@ fn the_fixture_skeleton_passes_cargo_check() {
     };
     let isolation = crate::convert::isolation().unwrap();
     crate::convert::prepare_out(&options.out).unwrap();
-    let passed = crate::convert::check_skeleton(&skeleton(), &options, isolation).unwrap();
+    let passed =
+        crate::convert::check_skeleton(&skeleton(), &options, isolation, serde_json::json!({}))
+            .unwrap();
     let report = std::fs::read_to_string(options.out.join("rustport-report.json")).unwrap();
     assert!(passed, "{report}");
 }

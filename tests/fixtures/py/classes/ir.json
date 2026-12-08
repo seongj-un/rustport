@@ -1,0 +1,790 @@
+{
+  "schema_version": 2,
+  "lang": "python",
+  "frontend": "python",
+  "modules": [
+    {
+      "file": "shop.py",
+      "imports": [
+        {
+          "from": "dataclasses",
+          "file": null,
+          "names": [
+            {
+              "name": "dataclass",
+              "alias": "dataclass",
+              "type_only": false
+            },
+            {
+              "name": "field",
+              "alias": "field",
+              "type_only": false
+            }
+          ]
+        }
+      ],
+      "items": [
+        {
+          "item": "class",
+          "name": "AppError",
+          "exported": true,
+          "type_params": [],
+          "extends": null,
+          "error_chain": [
+            "AppError",
+            "Exception"
+          ],
+          "fields": [],
+          "constructor": null,
+          "methods": [],
+          "snippet": {
+            "span": {
+              "line": 6,
+              "column": 1,
+              "end_line": 7
+            },
+            "source": "class AppError(Exception):\n    \"\"\"Base error of the shop.\"\"\""
+          }
+        },
+        {
+          "item": "class",
+          "name": "NotFound",
+          "exported": true,
+          "type_params": [],
+          "extends": {
+            "kind": "named",
+            "name": "AppError",
+            "file": "shop.py",
+            "args": []
+          },
+          "error_chain": [
+            "NotFound",
+            "AppError",
+            "Exception"
+          ],
+          "fields": [],
+          "constructor": null,
+          "methods": [],
+          "snippet": {
+            "span": {
+              "line": 10,
+              "column": 1,
+              "end_line": 11
+            },
+            "source": "class NotFound(AppError):\n    pass"
+          }
+        },
+        {
+          "item": "class",
+          "name": "BadPrice",
+          "exported": true,
+          "type_params": [],
+          "extends": null,
+          "error_chain": [
+            "BadPrice",
+            "ValueError"
+          ],
+          "fields": [
+            {
+              "name": "price",
+              "ty": {
+                "kind": "float"
+              },
+              "optional": false,
+              "readonly": false,
+              "is_static": false,
+              "private": false,
+              "initializer": null
+            }
+          ],
+          "constructor": {
+            "name": "constructor",
+            "exported": false,
+            "type_params": [],
+            "params": [
+              {
+                "name": "price",
+                "ty": {
+                  "kind": "float"
+                },
+                "optional": false,
+                "rest": false,
+                "default": null,
+                "pattern": null,
+                "mutated": false
+              }
+            ],
+            "returns": {
+              "kind": "void"
+            },
+            "generator": false,
+            "is_async": false,
+            "arrow": false,
+            "throws": false,
+            "snippet": {
+              "span": {
+                "line": 15,
+                "column": 5,
+                "end_line": 17
+              },
+              "source": "    def __init__(self, price: float):\n        super().__init__(f\"bad price {price}\")\n        self.price = price"
+            }
+          },
+          "methods": [],
+          "snippet": {
+            "span": {
+              "line": 14,
+              "column": 1,
+              "end_line": 17
+            },
+            "source": "class BadPrice(ValueError):\n    def __init__(self, price: float):\n        super().__init__(f\"bad price {price}\")\n        self.price = price"
+          }
+        },
+        {
+          "item": "class",
+          "name": "Item",
+          "exported": true,
+          "type_params": [],
+          "extends": null,
+          "error_chain": [],
+          "fields": [
+            {
+              "name": "name",
+              "ty": {
+                "kind": "string"
+              },
+              "optional": false,
+              "readonly": false,
+              "is_static": false,
+              "private": false,
+              "initializer": null
+            },
+            {
+              "name": "price",
+              "ty": {
+                "kind": "float"
+              },
+              "optional": false,
+              "readonly": false,
+              "is_static": false,
+              "private": false,
+              "initializer": null
+            },
+            {
+              "name": "tags",
+              "ty": {
+                "kind": "array",
+                "element": {
+                  "kind": "string"
+                }
+              },
+              "optional": false,
+              "readonly": false,
+              "is_static": false,
+              "private": false,
+              "initializer": "field(default_factory=list)"
+            },
+            {
+              "name": "stock",
+              "ty": {
+                "kind": "int"
+              },
+              "optional": false,
+              "readonly": false,
+              "is_static": false,
+              "private": false,
+              "initializer": "0"
+            },
+            {
+              "name": "note",
+              "ty": {
+                "kind": "union",
+                "types": [
+                  {
+                    "kind": "string"
+                  },
+                  {
+                    "kind": "null"
+                  }
+                ]
+              },
+              "optional": false,
+              "readonly": false,
+              "is_static": false,
+              "private": false,
+              "initializer": "None"
+            }
+          ],
+          "constructor": {
+            "name": "constructor",
+            "exported": true,
+            "type_params": [],
+            "params": [
+              {
+                "name": "name",
+                "ty": {
+                  "kind": "string"
+                },
+                "optional": false,
+                "rest": false,
+                "default": null,
+                "pattern": null,
+                "mutated": false
+              },
+              {
+                "name": "price",
+                "ty": {
+                  "kind": "float"
+                },
+                "optional": false,
+                "rest": false,
+                "default": null,
+                "pattern": null,
+                "mutated": false
+              },
+              {
+                "name": "tags",
+                "ty": {
+                  "kind": "array",
+                  "element": {
+                    "kind": "string"
+                  }
+                },
+                "optional": true,
+                "rest": false,
+                "default": "field(default_factory=list)",
+                "pattern": null,
+                "mutated": false
+              },
+              {
+                "name": "stock",
+                "ty": {
+                  "kind": "int"
+                },
+                "optional": true,
+                "rest": false,
+                "default": "0",
+                "pattern": null,
+                "mutated": false
+              },
+              {
+                "name": "note",
+                "ty": {
+                  "kind": "union",
+                  "types": [
+                    {
+                      "kind": "string"
+                    },
+                    {
+                      "kind": "null"
+                    }
+                  ]
+                },
+                "optional": true,
+                "rest": false,
+                "default": "None",
+                "pattern": null,
+                "mutated": false
+              }
+            ],
+            "returns": {
+              "kind": "void"
+            },
+            "generator": false,
+            "is_async": false,
+            "arrow": false,
+            "throws": false,
+            "snippet": {
+              "span": {
+                "line": 20,
+                "column": 1,
+                "end_line": 26
+              },
+              "source": "@dataclass\nclass Item:\n    name: str\n    price: float\n    tags: list[str] = field(default_factory=list)\n    stock: int = 0\n    note: str | None = None"
+            }
+          },
+          "methods": [],
+          "snippet": {
+            "span": {
+              "line": 20,
+              "column": 1,
+              "end_line": 26
+            },
+            "source": "@dataclass\nclass Item:\n    name: str\n    price: float\n    tags: list[str] = field(default_factory=list)\n    stock: int = 0\n    note: str | None = None"
+          },
+          "decorators": [
+            "dataclass"
+          ]
+        },
+        {
+          "item": "class",
+          "name": "Shop",
+          "exported": true,
+          "type_params": [],
+          "extends": null,
+          "error_chain": [],
+          "fields": [
+            {
+              "name": "currency",
+              "ty": {
+                "kind": "string"
+              },
+              "optional": false,
+              "readonly": false,
+              "is_static": true,
+              "private": false,
+              "initializer": "'EUR'"
+            },
+            {
+              "name": "name",
+              "ty": {
+                "kind": "string"
+              },
+              "optional": false,
+              "readonly": false,
+              "is_static": false,
+              "private": false,
+              "initializer": null
+            },
+            {
+              "name": "items",
+              "ty": {
+                "kind": "map",
+                "key": {
+                  "kind": "string"
+                },
+                "value": {
+                  "kind": "named",
+                  "name": "Item",
+                  "file": "shop.py",
+                  "args": []
+                }
+              },
+              "optional": false,
+              "readonly": false,
+              "is_static": false,
+              "private": false,
+              "initializer": null
+            },
+            {
+              "name": "sold",
+              "ty": {
+                "kind": "int"
+              },
+              "optional": false,
+              "readonly": false,
+              "is_static": false,
+              "private": false,
+              "initializer": null
+            }
+          ],
+          "constructor": {
+            "name": "constructor",
+            "exported": false,
+            "type_params": [],
+            "params": [
+              {
+                "name": "name",
+                "ty": {
+                  "kind": "string"
+                },
+                "optional": false,
+                "rest": false,
+                "default": null,
+                "pattern": null,
+                "mutated": false
+              }
+            ],
+            "returns": {
+              "kind": "void"
+            },
+            "generator": false,
+            "is_async": false,
+            "arrow": false,
+            "throws": false,
+            "snippet": {
+              "span": {
+                "line": 32,
+                "column": 5,
+                "end_line": 35
+              },
+              "source": "    def __init__(self, name: str):\n        self.name = name\n        self.items: dict[str, Item] = {}\n        self.sold = 0"
+            }
+          },
+          "methods": [
+            {
+              "function": {
+                "name": "add",
+                "exported": true,
+                "type_params": [],
+                "params": [
+                  {
+                    "name": "item",
+                    "ty": {
+                      "kind": "named",
+                      "name": "Item",
+                      "file": "shop.py",
+                      "args": []
+                    },
+                    "optional": false,
+                    "rest": false,
+                    "default": null,
+                    "pattern": null,
+                    "mutated": false
+                  }
+                ],
+                "returns": {
+                  "kind": "void"
+                },
+                "generator": false,
+                "is_async": false,
+                "arrow": false,
+                "throws": true,
+                "snippet": {
+                  "span": {
+                    "line": 37,
+                    "column": 5,
+                    "end_line": 40
+                  },
+                  "source": "    def add(self, item: Item) -> None:\n        if item.price < 0:\n            raise BadPrice(item.price)\n        self.items[item.name] = item"
+                },
+                "raises": [
+                  "BadPrice"
+                ],
+                "throws_because": [
+                  "raise BadPrice (line 39)"
+                ]
+              },
+              "is_static": false,
+              "private": false,
+              "mutates_this": true
+            },
+            {
+              "function": {
+                "name": "get",
+                "exported": true,
+                "type_params": [],
+                "params": [
+                  {
+                    "name": "name",
+                    "ty": {
+                      "kind": "string"
+                    },
+                    "optional": false,
+                    "rest": false,
+                    "default": null,
+                    "pattern": null,
+                    "mutated": false
+                  }
+                ],
+                "returns": {
+                  "kind": "named",
+                  "name": "Item",
+                  "file": "shop.py",
+                  "args": []
+                },
+                "generator": false,
+                "is_async": false,
+                "arrow": false,
+                "throws": true,
+                "snippet": {
+                  "span": {
+                    "line": 42,
+                    "column": 5,
+                    "end_line": 45
+                  },
+                  "source": "    def get(self, name: str) -> Item:\n        if name not in self.items:\n            raise NotFound(name)\n        return self.items[name]"
+                },
+                "raises": [
+                  "NotFound"
+                ],
+                "throws_because": [
+                  "raise NotFound (line 44)"
+                ]
+              },
+              "is_static": false,
+              "private": false,
+              "mutates_this": false
+            },
+            {
+              "function": {
+                "name": "sell",
+                "exported": true,
+                "type_params": [],
+                "params": [
+                  {
+                    "name": "name",
+                    "ty": {
+                      "kind": "string"
+                    },
+                    "optional": false,
+                    "rest": false,
+                    "default": null,
+                    "pattern": null,
+                    "mutated": false
+                  }
+                ],
+                "returns": {
+                  "kind": "float"
+                },
+                "generator": false,
+                "is_async": false,
+                "arrow": false,
+                "throws": true,
+                "snippet": {
+                  "span": {
+                    "line": 47,
+                    "column": 5,
+                    "end_line": 51
+                  },
+                  "source": "    def sell(self, name: str) -> float:\n        item = self.get(name)\n        item.stock -= 1\n        self.sold += 1\n        return item.price"
+                },
+                "raises": [
+                  "NotFound"
+                ],
+                "throws_because": [
+                  "calls Shop.get (line 48)"
+                ]
+              },
+              "is_static": false,
+              "private": false,
+              "mutates_this": true
+            },
+            {
+              "function": {
+                "name": "tag",
+                "exported": true,
+                "type_params": [],
+                "params": [
+                  {
+                    "name": "name",
+                    "ty": {
+                      "kind": "string"
+                    },
+                    "optional": false,
+                    "rest": false,
+                    "default": null,
+                    "pattern": null,
+                    "mutated": false
+                  },
+                  {
+                    "name": "tag",
+                    "ty": {
+                      "kind": "string"
+                    },
+                    "optional": false,
+                    "rest": false,
+                    "default": null,
+                    "pattern": null,
+                    "mutated": false
+                  }
+                ],
+                "returns": {
+                  "kind": "void"
+                },
+                "generator": false,
+                "is_async": false,
+                "arrow": false,
+                "throws": true,
+                "snippet": {
+                  "span": {
+                    "line": 53,
+                    "column": 5,
+                    "end_line": 54
+                  },
+                  "source": "    def tag(self, name: str, tag: str) -> None:\n        self.get(name).tags.append(tag)"
+                },
+                "raises": [
+                  "NotFound"
+                ],
+                "throws_because": [
+                  "calls Shop.get (line 54)"
+                ]
+              },
+              "is_static": false,
+              "private": false,
+              "mutates_this": true
+            },
+            {
+              "function": {
+                "name": "size",
+                "exported": true,
+                "type_params": [],
+                "params": [],
+                "returns": {
+                  "kind": "int"
+                },
+                "generator": false,
+                "is_async": false,
+                "arrow": false,
+                "throws": false,
+                "snippet": {
+                  "span": {
+                    "line": 56,
+                    "column": 1,
+                    "end_line": 58
+                  },
+                  "source": "    @property\n    def size(self) -> int:\n        return len(self.items)"
+                }
+              },
+              "is_static": false,
+              "private": false,
+              "mutates_this": false,
+              "decorators": [
+                "property"
+              ]
+            },
+            {
+              "function": {
+                "name": "parse_price",
+                "exported": true,
+                "type_params": [],
+                "params": [
+                  {
+                    "name": "text",
+                    "ty": {
+                      "kind": "string"
+                    },
+                    "optional": false,
+                    "rest": false,
+                    "default": null,
+                    "pattern": null,
+                    "mutated": false
+                  }
+                ],
+                "returns": {
+                  "kind": "float"
+                },
+                "generator": false,
+                "is_async": false,
+                "arrow": false,
+                "throws": true,
+                "snippet": {
+                  "span": {
+                    "line": 60,
+                    "column": 1,
+                    "end_line": 62
+                  },
+                  "source": "    @staticmethod\n    def parse_price(text: str) -> float:\n        return float(text)"
+                },
+                "raises": [
+                  "ValueError"
+                ],
+                "throws_because": [
+                  "float() raises ValueError (line 62)"
+                ]
+              },
+              "is_static": true,
+              "private": false,
+              "mutates_this": false,
+              "decorators": [
+                "staticmethod"
+              ]
+            },
+            {
+              "function": {
+                "name": "empty",
+                "exported": true,
+                "type_params": [],
+                "params": [],
+                "returns": {
+                  "kind": "named",
+                  "name": "Shop",
+                  "file": "shop.py",
+                  "args": []
+                },
+                "generator": false,
+                "is_async": false,
+                "arrow": false,
+                "throws": false,
+                "snippet": {
+                  "span": {
+                    "line": 64,
+                    "column": 1,
+                    "end_line": 66
+                  },
+                  "source": "    @classmethod\n    def empty(cls) -> \"Shop\":\n        return cls(\"empty\")"
+                }
+              },
+              "is_static": true,
+              "private": false,
+              "mutates_this": false,
+              "decorators": [
+                "classmethod"
+              ]
+            }
+          ],
+          "snippet": {
+            "span": {
+              "line": 29,
+              "column": 1,
+              "end_line": 66
+            },
+            "source": "class Shop:\n    currency = \"EUR\"\n\n    def __init__(self, name: str):\n        self.name = name\n        self.items: dict[str, Item] = {}\n        self.sold = 0\n\n    def add(self, item: Item) -> None:\n        if item.price < 0:\n            raise BadPrice(item.price)\n        self.items[item.name] = item\n\n    def get(self, name: str) -> Item:\n        if name not in self.items:\n            raise NotFound(name)\n        return self.items[name]\n\n    def sell(self, name: str) -> float:\n        item = self.get(name)\n        item.stock -= 1\n        self.sold += 1\n        return item.price\n\n    def tag(self, name: str, tag: str) -> None:\n        self.get(name).tags.append(tag)\n\n    @property\n    def size(self) -> int:\n        return len(self.items)\n\n    @staticmethod\n    def parse_price(text: str) -> float:\n        return float(text)\n\n    @classmethod\n    def empty(cls) -> \"Shop\":\n        return cls(\"empty\")"
+          }
+        },
+        {
+          "item": "function",
+          "name": "safe_get",
+          "exported": true,
+          "type_params": [],
+          "params": [
+            {
+              "name": "shop",
+              "ty": {
+                "kind": "named",
+                "name": "Shop",
+                "file": "shop.py",
+                "args": []
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            },
+            {
+              "name": "name",
+              "ty": {
+                "kind": "string"
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            }
+          ],
+          "returns": {
+            "kind": "union",
+            "types": [
+              {
+                "kind": "named",
+                "name": "Item",
+                "file": "shop.py",
+                "args": []
+              },
+              {
+                "kind": "null"
+              }
+            ]
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": false,
+          "snippet": {
+            "span": {
+              "line": 69,
+              "column": 1,
+              "end_line": 73
+            },
+            "source": "def safe_get(shop: Shop, name: str) -> Item | None:\n    try:\n        return shop.get(name)\n    except AppError:\n        return None"
+          }
+        }
+      ],
+      "statements": []
+    }
+  ],
+  "unsupported": []
+}

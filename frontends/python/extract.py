@@ -1,0 +1,1791 @@
+"""rustport's Python frontend (docs/ir.md, docs/convert-python.md).
+
+    python3 -I -B extract.py <src> [--observed <file>]
+
+Reads every .py file under <src> with `ast` and `symtable` only (no third
+party type checker) and writes the intermediate representation as JSON on
+stdout. Types come from the type hints; with `--observed` (the type names
+`observe.py` wrote while the cases ran) a parameter or return without a
+hint takes the types seen, and a hint the run disagrees with is kept and
+reported in `notes`. Constructs outside the v1 range are listed in
+`unsupported` with their position, never dropped.
+"""
+
+import ast
+import json
+import os
+import sys
+import symtable
+
+SCHEMA_VERSION = 2
+EXCERPT_CHARS = 120
+SKIPPED_DIRS = {"__pycache__", "venv", ".venv", "node_modules", "target"}
+
+# Standard modules in the v1 range (docs/convert-python.md).
+SUPPORTED_MODULES = {
+    "__future__", "argparse", "sys", "json", "csv", "math", "re", "collections",
+    "collections.abc", "dataclasses", "enum", "typing", "pathlib", "itertools",
+    "functools",
+}
+
+# Decorators the skeleton knows; any other is listed as unsupported.
+KNOWN_DECORATORS = {
+    "dataclass", "property", "staticmethod", "classmethod", "cache", "lru_cache",
+    "total_ordering", "setter",
+}
+
+# Built-in exceptions and the class each derives from.
+BUILTIN_EXCEPTIONS = {
+    "BaseException": None,
+    "SystemExit": "BaseException",
+    "KeyboardInterrupt": "BaseException",
+    "GeneratorExit": "BaseException",
+    "Exception": "BaseException",
+    "ArithmeticError": "Exception",
+    "ZeroDivisionError": "ArithmeticError",
+    "OverflowError": "ArithmeticError",
+    "AssertionError": "Exception",
+    "AttributeError": "Exception",
+    "EOFError": "Exception",
+    "ImportError": "Exception",
+    "ModuleNotFoundError": "ImportError",
+    "LookupError": "Exception",
+    "IndexError": "LookupError",
+    "KeyError": "LookupError",
+    "NameError": "Exception",
+    "OSError": "Exception",
+    "FileExistsError": "OSError",
+    "FileNotFoundError": "OSError",
+    "IsADirectoryError": "OSError",
+    "NotADirectoryError": "OSError",
+    "PermissionError": "OSError",
+    "RuntimeError": "Exception",
+    "NotImplementedError": "RuntimeError",
+    "RecursionError": "RuntimeError",
+    "StopIteration": "Exception",
+    "TypeError": "Exception",
+    "ValueError": "Exception",
+    "UnicodeError": "ValueError",
+    "UnicodeDecodeError": "UnicodeError",
+    "UnicodeEncodeError": "UnicodeError",
+    "json.JSONDecodeError": "ValueError",
+    "csv.Error": "Exception",
+    "argparse.ArgumentError": "Exception",
+    "argparse.ArgumentTypeError": "Exception",
+}
+MODULE_EXCEPTIONS = {
+    ("json", "JSONDecodeError"): "json.JSONDecodeError",
+    ("csv", "Error"): "csv.Error",
+    ("argparse", "ArgumentError"): "argparse.ArgumentError",
+    ("argparse", "ArgumentTypeError"): "argparse.ArgumentTypeError",
+}
+
+# Standard calls known to raise, by (module or None for builtins, name).
+RAISING_CALLS = {
+    (None, "float"): ["ValueError"],
+    (None, "int"): ["ValueError"],
+    (None, "open"): ["OSError"],
+    (None, "next"): ["StopIteration"],
+    ("json", "loads"): ["json.JSONDecodeError"],
+    ("json", "load"): ["json.JSONDecodeError"],
+    ("math", "sqrt"): ["ValueError"],
+    ("math", "log"): ["ValueError"],
+    ("math", "log2"): ["ValueError"],
+    ("math", "log10"): ["ValueError"],
+    ("math", "acos"): ["ValueError"],
+    ("math", "asin"): ["ValueError"],
+}
+# Methods known to raise, by name, on any receiver: file and path access.
+RAISING_METHODS = {
+    "read_text": ["OSError", "UnicodeDecodeError"],
+    "write_text": ["OSError"],
+    "read_bytes": ["OSError"],
+    "write_bytes": ["OSError"],
+    "mkdir": ["OSError"],
+    "unlink": ["OSError"],
+    "rename": ["OSError"],
+    "iterdir": ["OSError"],
+}
+# Iterating these runtime readers can raise (bad CSV, undecodable input).
+RAISING_ITERATION = {
+    "csv.DictReader": ["csv.Error", "UnicodeDecodeError"],
+    "csv.reader": ["csv.Error", "UnicodeDecodeError"],
+    "typing.TextIO": ["UnicodeDecodeError"],
+}
+
+# Methods that change the list, dict or set they are called on.
+MUTATING_METHODS = {
+    "append", "extend", "insert", "pop", "remove", "clear", "sort", "reverse",
+    "update", "setdefault", "popitem", "add", "discard", "difference_update",
+    "intersection_update", "symmetric_difference_update", "subtract",
+    "appendleft", "extendleft", "popleft",
+}
+# Methods that give a new container of the receiver's elements: changing it
+# leaves the receiver as it was, changing one of its elements does not.
+COPYING_METHODS = {"copy", "items", "keys", "values", "most_common", "elements"}
+COPYING_FUNCTIONS = {"list", "tuple", "set", "frozenset", "dict", "sorted", "reversed", "enumerate", "zip", "iter", "filter", "map"}
+# Methods whose result is a new value unrelated to the receiver (strings).
+FRESH_METHODS = {
+    "split", "rsplit", "splitlines", "strip", "lstrip", "rstrip", "lower", "upper",
+    "title", "capitalize", "casefold", "replace", "join", "format", "encode", "decode",
+    "partition", "rpartition", "ljust", "rjust", "center", "zfill", "removeprefix",
+    "removesuffix", "startswith", "endswith", "count", "index", "find", "rfind",
+    "isdigit", "isalpha", "isalnum", "isspace", "isupper", "islower", "expandtabs",
+    "translate", "swapcase",
+}
+IMMUTABLE_HINTS = {"str", "int", "float", "bool", "bytes", "tuple", "frozenset", "None"}
+
+# Annotation names of typing and the standard modules, to IR types.
+RUNTIME_TYPES = {
+    ("typing", "TextIO"): "typing.TextIO",
+    ("typing", "IO"): "typing.TextIO",
+    ("csv", "DictReader"): "csv.DictReader",
+    ("csv", "DictWriter"): "csv.DictWriter",
+    ("argparse", "Namespace"): "argparse.Namespace",
+    ("argparse", "ArgumentParser"): "argparse.ArgumentParser",
+    ("pathlib", "Path"): "pathlib.Path",
+    ("pathlib", "PurePath"): "pathlib.Path",
+    ("re", "Match"): "re.Match",
+    ("typing", "Match"): "re.Match",
+}
+SEQUENCE_GENERICS = {
+    ("typing", "List"), ("typing", "Sequence"), ("typing", "Iterable"),
+    ("typing", "Collection"), ("typing", "MutableSequence"),
+    ("collections.abc", "Sequence"), ("collections.abc", "Iterable"),
+    ("collections.abc", "Collection"), ("collections.abc", "MutableSequence"),
+}
+ITERATOR_GENERICS = {
+    ("typing", "Iterator"), ("typing", "Generator"),
+    ("collections.abc", "Iterator"), ("collections.abc", "Generator"),
+}
+MAPPING_GENERICS = {
+    ("typing", "Dict"), ("typing", "Mapping"), ("typing", "MutableMapping"),
+    ("collections.abc", "Mapping"), ("collections.abc", "MutableMapping"),
+}
+SET_GENERICS = {("typing", "Set"), ("typing", "FrozenSet"), ("typing", "AbstractSet"), ("collections.abc", "Set")}
+DYNAMIC_CALLS = {"eval", "exec", "compile", "__import__", "globals", "locals", "vars", "setattr", "delattr"}
+DYNAMIC_DUNDERS = {"__getattr__", "__getattribute__", "__setattr__", "__delattr__", "__slots__", "__class_getitem__"}
+
+UNKNOWN = {"kind": "unknown"}
+
+
+def fail(message):
+    print(f"extract.py: {message}", file=sys.stderr)
+    sys.exit(2)
+
+
+# ---------------------------------------------------------------- files
+
+
+def list_files(root):
+    found = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if not d.startswith(".") and d not in SKIPPED_DIRS)
+        rel_dir = os.path.relpath(dirpath, root)
+        for name in sorted(filenames):
+            if name.endswith(".py") and not name.startswith("."):
+                rel = name if rel_dir == "." else os.path.join(rel_dir, name)
+                found.append(rel.replace(os.sep, "/"))
+    return sorted(found)
+
+
+def module_name_of(rel):
+    parts = rel[: -len(".py")].split("/")
+    if parts[-1] == "__init__":
+        parts = parts[:-1]
+    return ".".join(parts)
+
+
+# ---------------------------------------------------------------- program
+
+
+class Program:
+    def __init__(self, root):
+        self.root = root
+        self.files = list_files(root)
+        self.by_module = {module_name_of(rel): rel for rel in self.files}
+        self.sources = {}
+        self.trees = {}
+        self.tables = {}
+        self.unsupported = []
+        self.notes = []
+        self.modules = {}
+        # (file, name) -> class/enum/alias node info for type references.
+        self.declared = {}
+        # (file, qualname) -> Unit, for calls and the fixpoints.
+        self.units = {}
+        # (file, name) -> const item, for the mutation pass.
+        self.consts = {}
+        # (file, name) -> class item.
+        self.classes = {}
+        for rel in self.files:
+            path = os.path.join(root, rel)
+            try:
+                with open(path, encoding="utf-8") as handle:
+                    text = handle.read()
+            except (OSError, UnicodeDecodeError) as exc:
+                fail(f"{rel}: cannot read: {exc}")
+            try:
+                tree = ast.parse(text, filename=rel)
+                table = symtable.symtable(text, rel, "exec")
+            except SyntaxError as exc:
+                fail(f"{rel}:{exc.lineno}: syntax error: {exc.msg}")
+            self.sources[rel] = text
+            self.trees[rel] = tree
+            self.tables[rel] = table
+
+    def mark_unsupported(self, rel, node, construct):
+        line = getattr(node, "lineno", 1)
+        col = getattr(node, "col_offset", 0) + 1
+        text = self.sources[rel].splitlines()
+        excerpt = text[line - 1].strip()[:EXCERPT_CHARS] if 0 < line <= len(text) else ""
+        entry = {"file": rel, "line": line, "column": col, "construct": construct, "excerpt": excerpt}
+        if entry not in self.unsupported:
+            self.unsupported.append(entry)
+
+    def resolve_module(self, name, rel, level):
+        """The project file an import names, or None for a standard module."""
+        if level:
+            base = rel.split("/")[:-1]
+            if level > 1:
+                base = base[: len(base) - (level - 1)]
+            dotted = ".".join(base + ([name] if name else []))
+        else:
+            dotted = name or ""
+        return self.by_module.get(dotted)
+
+
+# ---------------------------------------------------------------- snippets
+
+
+def snippet(rel, source_lines, node):
+    first = min([node.lineno] + [d.lineno for d in getattr(node, "decorator_list", [])])
+    last = node.end_lineno
+    text = "\n".join(source_lines[first - 1:last])
+    col = node.col_offset + 1 if first == node.lineno else 1
+    return {"span": {"line": first, "column": col, "end_line": last}, "source": text}
+
+
+def literal_of(node):
+    """The value of a literal string, number or boolean (negative numbers
+    too), else None."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, (str, bool, int, float)) and not isinstance(node.value, complex):
+        return node.value
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub) and isinstance(node.operand, ast.Constant):
+        value = node.operand.value
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return -value
+    return None
+
+
+def json_literal(value):
+    if isinstance(value, float) and (value != value or value in (float("inf"), float("-inf"))):
+        return None
+    return value
+
+
+def decorator_name(node):
+    target = node.func if isinstance(node, ast.Call) else node
+    if isinstance(target, ast.Name):
+        return target.id
+    if isinstance(target, ast.Attribute):
+        return target.attr
+    return ast.unparse(node)
+
+
+# ---------------------------------------------------------------- modules
+
+
+class Scope:
+    """Names a module binds: imports, classes, functions, constants."""
+
+    def __init__(self, program, rel):
+        self.program = program
+        self.rel = rel
+        # local name -> (module, name or None) for standard modules
+        self.std = {}
+        # local name -> (file, name) for project names; (file, None) for a module
+        self.project = {}
+        self.local_types = set()
+
+    def lookup(self, local):
+        """(kind, a, b): ("std", module, name), ("project", file, name),
+        ("local", rel, name) or None."""
+        if local in self.project:
+            file, name = self.project[local]
+            return ("project", file, name)
+        if local in self.std:
+            module, name = self.std[local]
+            return ("std", module, name)
+        if local in self.local_types:
+            return ("local", self.rel, local)
+        return None
+
+    def dotted(self, node):
+        """For `a.b.c`: the resolved (kind, module or file, name)."""
+        if isinstance(node, ast.Name):
+            found = self.lookup(node.id)
+            if found:
+                return found
+            return ("builtin", None, node.id)
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+            base = self.lookup(node.value.id)
+            if base and base[0] == "std" and base[2] is None:
+                return ("std", base[1], node.attr)
+            if base and base[0] == "project" and base[2] is None:
+                return ("project", base[1], node.attr)
+        if isinstance(node, ast.Attribute):
+            inner = self.dotted(node.value)
+            if inner and inner[0] == "std" and inner[2] is not None:
+                return ("std", f"{inner[1]}.{inner[2]}", node.attr)
+        return None
+
+
+class TypeReader:
+    """Annotations to IR types, in the scope of one module."""
+
+    def __init__(self, program, scope):
+        self.program = program
+        self.scope = scope
+
+    def read(self, node, params=()):
+        if node is None:
+            return dict(UNKNOWN)
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            try:
+                inner = ast.parse(node.value, mode="eval").body
+            except SyntaxError:
+                return {"kind": "other", "text": node.value}
+            return self.read(inner, params)
+        if isinstance(node, ast.Constant) and node.value is None:
+            return {"kind": "null"}
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+            return self.union([self.read(node.left, params), self.read(node.right, params)])
+        if isinstance(node, ast.Subscript):
+            return self.generic(node, params)
+        if isinstance(node, ast.Name) and node.id in params:
+            return {"kind": "type_param", "name": node.id}
+        return self.simple(node)
+
+    def union(self, types):
+        flat = []
+        for t in types:
+            for part in t["types"] if t.get("kind") == "union" else [t]:
+                if part not in flat:
+                    flat.append(part)
+        return flat[0] if len(flat) == 1 else {"kind": "union", "types": flat}
+
+    def simple(self, node):
+        found = self.scope.dotted(node)
+        text = ast.unparse(node)
+        if found is None:
+            return {"kind": "other", "text": text}
+        kind, where, name = found
+        if kind == "builtin":
+            return {
+                "int": {"kind": "int"},
+                "float": {"kind": "float"},
+                "str": {"kind": "string"},
+                "bool": {"kind": "boolean"},
+                "None": {"kind": "null"},
+                "object": {"kind": "any"},
+                "list": {"kind": "array", "element": dict(UNKNOWN)},
+                "dict": {"kind": "map", "key": dict(UNKNOWN), "value": dict(UNKNOWN)},
+                "set": {"kind": "set", "element": dict(UNKNOWN)},
+                "frozenset": {"kind": "set", "element": dict(UNKNOWN)},
+                "tuple": {"kind": "array", "element": dict(UNKNOWN)},
+            }.get(name, {"kind": "other", "text": text})
+        if kind == "std":
+            if (where, name) in RUNTIME_TYPES:
+                return {"kind": "runtime", "name": RUNTIME_TYPES[(where, name)], "args": []}
+            if (where, name) in (("typing", "Any"),):
+                return {"kind": "any"}
+            if (where, name) in (("re", "Pattern"), ("typing", "Pattern")):
+                return {"kind": "regexp"}
+            # A bare `Counter` leaves the counts open: the run shows them
+            # (`self.items[item] += 1.5` counts floats).
+            if (where, name) in (("collections", "Counter"), ("typing", "Counter")):
+                return {"kind": "counter", "key": dict(UNKNOWN), "value": dict(UNKNOWN)}
+            if (where, name) in (("collections", "defaultdict"), ("typing", "DefaultDict")):
+                return {"kind": "default_dict", "key": dict(UNKNOWN), "value": dict(UNKNOWN)}
+            if (where, name) in SEQUENCE_GENERICS:
+                return {"kind": "array", "element": dict(UNKNOWN)}
+            if (where, name) in MAPPING_GENERICS:
+                return {"kind": "map", "key": dict(UNKNOWN), "value": dict(UNKNOWN)}
+            return {"kind": "other", "text": text}
+        # A project or local class, enum or alias.
+        if (where, name) in self.program.declared:
+            return {"kind": "named", "name": name, "file": where, "args": []}
+        return {"kind": "other", "text": text}
+
+    def generic(self, node, params):
+        base = self.scope.dotted(node.value)
+        args = node.slice.elts if isinstance(node.slice, ast.Tuple) else [node.slice]
+        key = (base[1], base[2]) if base and base[0] == "std" else (None, base[2]) if base and base[0] == "builtin" else None
+        read = lambda n: self.read(n, params)  # noqa: E731
+        if key is None:
+            if base and base[0] in ("project", "local") and (base[1], base[2]) in self.program.declared:
+                return {"kind": "named", "name": base[2], "file": base[1], "args": [read(a) for a in args]}
+            return {"kind": "other", "text": ast.unparse(node)}
+        if key in ((None, "list"),) or key in SEQUENCE_GENERICS:
+            return {"kind": "array", "element": read(args[0])}
+        if key in ITERATOR_GENERICS:
+            return {"kind": "generator", "element": read(args[0])}
+        if key in ((None, "dict"),) or key in MAPPING_GENERICS:
+            return {"kind": "map", "key": read(args[0]), "value": read(args[1]) if len(args) > 1 else dict(UNKNOWN)}
+        if key in ((None, "set"), (None, "frozenset")) or key in SET_GENERICS:
+            return {"kind": "set", "element": read(args[0])}
+        if key in ((None, "tuple"), ("typing", "Tuple")):
+            if len(args) == 2 and isinstance(args[1], ast.Constant) and args[1].value is Ellipsis:
+                return {"kind": "array", "element": read(args[0])}
+            return {"kind": "tuple", "elements": [read(a) for a in args]}
+        if key == ("typing", "Optional"):
+            return self.union([read(args[0]), {"kind": "null"}])
+        if key == ("typing", "Union"):
+            return self.union([read(a) for a in args])
+        if key == ("typing", "Literal"):
+            values = [literal_of(a) for a in args]
+            return self.union([{"kind": "literal", "value": json_literal(v)} if v is not None else {"kind": "null"} for v in values])
+        if key in (("typing", "Callable"), ("collections.abc", "Callable")):
+            if len(args) == 2 and isinstance(args[0], ast.List):
+                fn_params = [param_entry(f"arg{i}", read(a)) for i, a in enumerate(args[0].elts)]
+                return {"kind": "function", "params": fn_params, "returns": read(args[1])}
+            return {"kind": "function", "params": [], "returns": read(args[-1]) if args else dict(UNKNOWN)}
+        if key in (("collections", "Counter"), ("typing", "Counter")):
+            return {"kind": "counter", "key": read(args[0]), "value": {"kind": "int"}}
+        if key in (("collections", "defaultdict"), ("typing", "DefaultDict")):
+            return {"kind": "default_dict", "key": read(args[0]), "value": read(args[1]) if len(args) > 1 else dict(UNKNOWN)}
+        if key in (("typing", "Final"), ("typing", "ClassVar"), ("typing", "Annotated")):
+            return read(args[0])
+        if key in RUNTIME_TYPES:
+            return {"kind": "runtime", "name": RUNTIME_TYPES[key], "args": [read(a) for a in args]}
+        return {"kind": "other", "text": ast.unparse(node)}
+
+
+def param_entry(name, ty, *, optional=False, rest=False, default=None, keywords=False):
+    entry = {
+        "name": name,
+        "ty": ty,
+        "optional": optional,
+        "rest": rest,
+        "default": default,
+        "pattern": None,
+        "mutated": False,
+    }
+    if keywords:
+        entry["keywords"] = True
+    return entry
+
+
+# ---------------------------------------------------------------- units
+
+
+class Unit:
+    """A function, method or constructor, for the throw and mutation
+    passes."""
+
+    def __init__(self, rel, qualname, node, fn, cls=None, method=None):
+        self.rel = rel
+        self.qualname = qualname
+        self.node = node
+        self.fn = fn
+        self.cls = cls
+        self.method = method
+        self.sites = []  # (names or callee key, reason, handler stack)
+        self.mutates_self = False
+        self.self_calls = set()
+        self.mutated_params = set()
+        self.param_calls = {}
+        self.const_calls = {}
+        self.consts_mutated = set()
+        self.arg_uses = []
+        self.raises = {}
+
+
+class Extractor:
+    def __init__(self, program):
+        self.program = program
+
+    # ------------------------------------------------------------ pass 1
+
+    def bind_names(self, rel):
+        """Imports and the names of declared types, before any annotation
+        is read."""
+        program = self.program
+        scope = Scope(program, rel)
+        tree = program.trees[rel]
+        for node in tree.body:
+            if isinstance(node, ast.ClassDef):
+                scope.local_types.add(node.name)
+                program.declared[(rel, node.name)] = node
+            elif isinstance(node, ast.TypeAlias):
+                scope.local_types.add(node.name.id)
+                program.declared[(rel, node.name.id)] = node
+            elif isinstance(node, (ast.Assign, ast.AnnAssign)) and self.alias_target(node, scope):
+                name = self.alias_target(node, scope)
+                scope.local_types.add(name)
+                program.declared[(rel, name)] = node
+        return scope
+
+    def alias_target(self, node, scope):
+        """The name when a top-level assignment defines a type alias:
+        `X: TypeAlias = ...`, or `X = list[str]`-like subscripts and unions of
+        types."""
+        if isinstance(node, ast.AnnAssign):
+            if isinstance(node.target, ast.Name) and ast.unparse(node.annotation).split(".")[-1] == "TypeAlias":
+                return node.target.id
+            return None
+        if len(node.targets) != 1 or not isinstance(node.targets[0], ast.Name):
+            return None
+        value = node.value
+        if isinstance(value, ast.Subscript):
+            base = ast.unparse(value.value).split(".")[-1]
+            if base in {"list", "dict", "set", "tuple", "frozenset", "Optional", "Union", "Literal", "Callable", "List", "Dict", "Set", "Tuple"}:
+                return node.targets[0].id
+        if isinstance(value, ast.BinOp) and isinstance(value.op, ast.BitOr):
+            names = [n for n in ast.walk(value) if isinstance(n, ast.Name)]
+            if names and all(n.id in {"int", "float", "str", "bool", "None"} or n.id[:1].isupper() for n in names):
+                return node.targets[0].id
+        return None
+
+    def read_imports(self, rel, scope, module):
+        program = self.program
+        for node in ast.walk(program.trees[rel]):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    target = program.resolve_module(alias.name, rel, 0)
+                    local = alias.asname or alias.name.split(".")[0]
+                    if target:
+                        scope.project[local] = (target, None)
+                    else:
+                        self.check_module(rel, node, alias.name)
+                        scope.std[local] = (alias.name if alias.asname else alias.name.split(".")[0], None)
+                    if node in program.trees[rel].body:
+                        module["imports"].append({
+                            "from": alias.name,
+                            "file": target,
+                            "names": [{"name": "*", "alias": local, "type_only": False}],
+                        })
+            elif isinstance(node, ast.ImportFrom):
+                target = program.resolve_module(node.module, rel, node.level)
+                names = []
+                for alias in node.names:
+                    if alias.name == "*":
+                        program.mark_unsupported(rel, node, "star import")
+                        continue
+                    local = alias.asname or alias.name
+                    sub = program.resolve_module(f"{node.module}.{alias.name}" if node.module else alias.name, rel, node.level)
+                    if target is None and sub:
+                        scope.project[local] = (sub, None)
+                    elif target:
+                        scope.project[local] = (target, alias.name)
+                    else:
+                        scope.std[local] = (node.module, alias.name)
+                    names.append({"name": alias.name, "alias": local, "type_only": False})
+                if target is None and not node.level:
+                    self.check_module(rel, node, node.module or "")
+                if node in program.trees[rel].body:
+                    spec = "." * node.level + (node.module or "")
+                    module["imports"].append({"from": spec, "file": target, "names": names})
+
+    def check_module(self, rel, node, name):
+        top = name.split(".")[0]
+        if name in SUPPORTED_MODULES or top in SUPPORTED_MODULES and name.startswith("collections"):
+            return
+        if top in SUPPORTED_MODULES and name == top:
+            return
+        if name in sys.stdlib_module_names or top in sys.stdlib_module_names:
+            self.program.mark_unsupported(rel, node, f"import of a standard module outside the v1 range ({name})")
+        else:
+            self.program.mark_unsupported(rel, node, f"import from a package ({name})")
+
+    # ------------------------------------------------------------ pass 2
+
+    def module(self, rel, scope):
+        program = self.program
+        tree = program.trees[rel]
+        lines = program.sources[rel].splitlines()
+        types = TypeReader(program, scope)
+        module = {"file": rel, "imports": [], "items": [], "statements": []}
+        self.read_imports(rel, scope, module)
+        body = list(tree.body)
+        if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant) and isinstance(body[0].value.value, str):
+            body = body[1:]
+        assigned = {}
+        for node in body:
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                continue
+            if isinstance(node, ast.ClassDef):
+                module["items"].append(self.class_item(rel, node, scope, types, lines))
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                module["items"].append(self.function_item(rel, node, node.name, scope, types, lines))
+            elif isinstance(node, ast.TypeAlias):
+                module["items"].append(self.alias_item(rel, node, node.name.id, node.value, types, lines, [p.name for p in node.type_params]))
+            elif isinstance(node, (ast.Assign, ast.AnnAssign)) and self.alias_target(node, scope):
+                name = self.alias_target(node, scope)
+                module["items"].append(self.alias_item(rel, node, name, node.value, types, lines, []))
+            elif self.is_main_guard(node):
+                module["main_guard"] = snippet(rel, lines, node)
+                if node.orelse:
+                    program.mark_unsupported(rel, node.orelse[0], "else of the main guard")
+            elif isinstance(node, (ast.Assign, ast.AnnAssign)) and self.const_target(node) and self.const_target(node) not in assigned:
+                name = self.const_target(node)
+                item = self.const_item(rel, node, name, scope, types, lines)
+                assigned[name] = item
+                module["items"].append(item)
+            else:
+                if isinstance(node, (ast.Assign, ast.AugAssign, ast.AnnAssign)):
+                    targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                    for t in targets:
+                        if isinstance(t, ast.Name) and t.id in assigned:
+                            assigned[t.id]["mutated"] = True
+                        elif isinstance(t, ast.Tuple):
+                            program.mark_unsupported(rel, node, "top-level destructuring")
+                module["statements"].append(snippet(rel, lines, node))
+        return module
+
+    @staticmethod
+    def is_main_guard(node):
+        if not isinstance(node, ast.If):
+            return False
+        test = node.test
+        return (
+            isinstance(test, ast.Compare) and isinstance(test.left, ast.Name) and test.left.id == "__name__"
+            and len(test.ops) == 1 and isinstance(test.ops[0], ast.Eq)
+            and isinstance(test.comparators[0], ast.Constant) and test.comparators[0].value == "__main__"
+        )
+
+    @staticmethod
+    def const_target(node):
+        if isinstance(node, ast.AnnAssign):
+            return node.target.id if isinstance(node.target, ast.Name) and node.value is not None else None
+        if len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            return node.targets[0].id
+        return None
+
+    def alias_item(self, rel, node, name, value, types, lines, params):
+        return {
+            "item": "type_alias",
+            "name": name,
+            "exported": not name.startswith("_"),
+            "type_params": params,
+            "ty": types.read(value, params),
+            "snippet": snippet(rel, lines, node),
+        }
+
+    def const_item(self, rel, node, name, scope, types, lines):
+        value = node.value
+        literal = literal_of(value)
+        if isinstance(node, ast.AnnAssign):
+            ty = types.read(node.annotation)
+        else:
+            ty = self.infer(value, scope, types)
+        if isinstance(value, ast.Lambda):
+            return self.lambda_item(rel, node, name, value, lines)
+        item = {
+            "item": "const",
+            "name": name,
+            "exported": not name.startswith("_"),
+            "ty": ty,
+            "literal": json_literal(literal) if literal is not None else None,
+            "mutated": False,
+            "snippet": snippet(rel, lines, node),
+        }
+        self.program.consts[(rel, name)] = item
+        return item
+
+    def lambda_item(self, rel, node, name, value, lines):
+        params = [param_entry(a.arg, dict(UNKNOWN)) for a in value.args.args]
+        fn = self.function_shell(name, params, dict(UNKNOWN), snippet(rel, lines, node))
+        fn["arrow"] = True
+        fn["item"] = "function"
+        self.program.units[(rel, name)] = Unit(rel, name, value, fn)
+        return fn
+
+    def infer(self, value, scope, types):
+        """A type from a constant's value when there is no annotation."""
+        literal = literal_of(value)
+        if isinstance(literal, bool):
+            return {"kind": "boolean"}
+        if isinstance(literal, int):
+            return {"kind": "int"}
+        if isinstance(literal, float):
+            return {"kind": "float"}
+        if isinstance(literal, str):
+            return {"kind": "string"}
+        if isinstance(value, ast.JoinedStr):
+            return {"kind": "string"}
+        if isinstance(value, (ast.List, ast.Set, ast.Tuple)):
+            elements = [self.infer(e, scope, types) for e in value.elts]
+            if isinstance(value, ast.Tuple) and elements and len(set(json.dumps(e, sort_keys=True) for e in elements)) > 1:
+                return {"kind": "tuple", "elements": elements}
+            element = types.union(elements) if elements else dict(UNKNOWN)
+            return {"kind": "set" if isinstance(value, ast.Set) else "array", "element": element}
+        if isinstance(value, ast.Dict) and None not in value.keys:
+            keys = [self.infer(k, scope, types) for k in value.keys]
+            values = [self.infer(v, scope, types) for v in value.values]
+            return {
+                "kind": "map",
+                "key": types.union(keys) if keys else dict(UNKNOWN),
+                "value": types.union(values) if values else dict(UNKNOWN),
+            }
+        if isinstance(value, ast.Call):
+            found = scope.dotted(value.func)
+            if found and found[0] == "builtin" and found[2] == "range":
+                return {"kind": "runtime", "name": "range", "args": []}
+            if found and found[0] in ("project", "local") and (found[1], found[2]) in self.program.declared:
+                return {"kind": "named", "name": found[2], "file": found[1], "args": []}
+            if found and found[0] == "std" and (found[1], found[2]) == ("re", "compile"):
+                return {"kind": "regexp"}
+            if found and found[0] == "std" and found[2] == "Counter":
+                return {"kind": "counter", "key": dict(UNKNOWN), "value": dict(UNKNOWN)}
+            if found and found[0] == "std" and found[2] == "defaultdict":
+                return {"kind": "default_dict", "key": dict(UNKNOWN), "value": dict(UNKNOWN)}
+            if found and found[0] == "builtin" and found[2] in ("frozenset", "set"):
+                return {"kind": "set", "element": dict(UNKNOWN)}
+        return dict(UNKNOWN)
+
+    # ------------------------------------------------------------ functions
+
+    def function_shell(self, name, params, returns, snip):
+        return {
+            "name": name,
+            "exported": not name.startswith("_"),
+            "type_params": [],
+            "params": params,
+            "returns": returns,
+            "generator": False,
+            "is_async": False,
+            "arrow": False,
+            "throws": False,
+            "snippet": snip,
+        }
+
+    def params_of(self, args, types, skip_first, type_params=()):
+        params = []
+        positional = list(args.posonlyargs) + list(args.args)
+        defaults = [None] * (len(positional) - len(args.defaults)) + list(args.defaults)
+        for i, (arg, default) in enumerate(zip(positional, defaults)):
+            if skip_first and i == 0:
+                continue
+            params.append(param_entry(
+                arg.arg, types.read(arg.annotation, type_params) if arg.annotation else dict(UNKNOWN),
+                optional=default is not None, default=ast.unparse(default) if default is not None else None,
+            ))
+        if args.vararg:
+            element = types.read(args.vararg.annotation, type_params) if args.vararg.annotation else dict(UNKNOWN)
+            params.append(param_entry(args.vararg.arg, {"kind": "array", "element": element}, rest=True))
+        for arg, default in zip(args.kwonlyargs, args.kw_defaults):
+            params.append(param_entry(
+                arg.arg, types.read(arg.annotation, type_params) if arg.annotation else dict(UNKNOWN),
+                optional=default is not None, default=ast.unparse(default) if default is not None else None,
+            ))
+        if args.kwarg:
+            value = types.read(args.kwarg.annotation, type_params) if args.kwarg.annotation else dict(UNKNOWN)
+            params.append(param_entry(args.kwarg.arg, {"kind": "map", "key": {"kind": "string"}, "value": value}, keywords=True))
+        return params
+
+    def function_item(self, rel, node, qualname, scope, types, lines, cls=None, is_method=False):
+        program = self.program
+        if isinstance(node, ast.AsyncFunctionDef):
+            program.mark_unsupported(rel, node, "async function")
+        type_params = [p.name for p in getattr(node, "type_params", [])]
+        decorators = []
+        static = False
+        for d in node.decorator_list:
+            name = decorator_name(d)
+            decorators.append(name)
+            if name == "staticmethod":
+                static = True
+            if name not in KNOWN_DECORATORS:
+                program.mark_unsupported(rel, d, f"decorator {name}")
+        skip_first = is_method and not static
+        params = self.params_of(node.args, types, skip_first, type_params)
+        generator = any(isinstance(n, (ast.Yield, ast.YieldFrom)) for n in self.own_nodes(node))
+        if node.returns is not None:
+            returns = types.read(node.returns, type_params)
+            # `-> None` (or `-> NoReturn`) returns nothing.
+            if returns.get("kind") == "null" or ast.unparse(node.returns).split(".")[-1] in ("NoReturn", "Never"):
+                returns = {"kind": "void"}
+        elif generator:
+            returns = {"kind": "generator", "element": dict(UNKNOWN)}
+        elif any(isinstance(n, ast.Return) and n.value is not None for n in self.own_nodes(node)):
+            returns = dict(UNKNOWN)
+        else:
+            returns = {"kind": "void"}
+        if node.name == "__init__":
+            returns = {"kind": "void"}
+        fn = self.function_shell(node.name if not is_method else node.name, params, returns, snippet(rel, lines, node))
+        fn["type_params"] = type_params
+        fn["generator"] = generator
+        fn["is_async"] = isinstance(node, ast.AsyncFunctionDef)
+        if decorators:
+            fn["decorators"] = decorators
+        if not is_method:
+            fn = {"item": "function", **fn}
+        unit = Unit(rel, qualname, node, fn, cls=cls)
+        unit.hinted_returns = node.returns is not None
+        unit.hinted = {a.arg for a in list(node.args.posonlyargs) + list(node.args.args) + list(node.args.kwonlyargs) if a.annotation is not None}
+        program.units[(rel, qualname)] = unit
+        self.check_body(rel, node)
+        return fn
+
+    @staticmethod
+    def own_nodes(fn_node):
+        """Nodes of a function's body, not of functions or classes nested
+        in it."""
+        stack = list(fn_node.body)
+        while stack:
+            node = stack.pop()
+            yield node
+            for child in ast.iter_child_nodes(node):
+                if not isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+                    stack.append(child)
+
+    def check_body(self, rel, fn_node):
+        program = self.program
+        for node in ast.walk(fn_node):
+            if isinstance(node, (ast.Await, ast.AsyncFor, ast.AsyncWith)):
+                program.mark_unsupported(rel, node, "async")
+            elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in DYNAMIC_CALLS:
+                program.mark_unsupported(rel, node, f"{node.func.id}()")
+            elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "getattr" and node.args[1:2] and not isinstance(node.args[1], ast.Constant):
+                program.mark_unsupported(rel, node, "getattr with a computed name")
+            elif isinstance(node, ast.TryStar):
+                program.mark_unsupported(rel, node, "except*")
+            elif isinstance(node, ast.ClassDef) and node is not fn_node:
+                program.mark_unsupported(rel, node, "class inside a function")
+
+    # ------------------------------------------------------------ classes
+
+    def class_item(self, rel, node, scope, types, lines):
+        program = self.program
+        for kw in node.keywords:
+            program.mark_unsupported(rel, node, "metaclass" if kw.arg == "metaclass" else f"class keyword {kw.arg}")
+        bases = []
+        type_params = [p.name for p in getattr(node, "type_params", [])]
+        for b in node.bases:
+            if isinstance(b, ast.Subscript) and ast.unparse(b.value).split(".")[-1] == "Generic":
+                type_params += [ast.unparse(e) for e in (b.slice.elts if isinstance(b.slice, ast.Tuple) else [b.slice])]
+                continue
+            bases.append(b)
+        if len(bases) > 1:
+            program.mark_unsupported(rel, node, "multiple inheritance")
+        base = bases[0] if bases else None
+        found = scope.dotted(base) if base is not None else None
+        if found and found[0] == "std" and found[1] == "enum" and found[2] in ("Enum", "IntEnum", "StrEnum"):
+            return self.enum_item(rel, node, found[2], lines)
+        decorators = [decorator_name(d) for d in node.decorator_list]
+        for d in node.decorator_list:
+            if decorator_name(d) not in KNOWN_DECORATORS:
+                program.mark_unsupported(rel, d, f"decorator {decorator_name(d)}")
+        dataclass = "dataclass" in decorators
+        extends = None
+        error_chain = []
+        if found is not None:
+            if found[0] == "builtin" and found[2] in BUILTIN_EXCEPTIONS:
+                error_chain = [node.name, found[2]]
+            elif found[0] == "std" and (found[1], found[2]) in MODULE_EXCEPTIONS:
+                error_chain = [node.name, MODULE_EXCEPTIONS[(found[1], found[2])]]
+            elif found[0] in ("project", "local"):
+                extends = {"kind": "named", "name": found[2], "file": found[1], "args": []}
+            elif found[0] == "std" and (found[1], found[2]) in RUNTIME_TYPES:
+                extends = {"kind": "runtime", "name": RUNTIME_TYPES[(found[1], found[2])], "args": []}
+            elif not (found[0] == "builtin" and found[2] == "object"):
+                extends = {"kind": "other", "text": ast.unparse(base)}
+        fields = []
+        methods = []
+        constructor = None
+        qual = node.name
+        for member in node.body:
+            if isinstance(member, ast.Expr) and isinstance(member.value, ast.Constant):
+                continue
+            if isinstance(member, ast.Pass):
+                continue
+            if isinstance(member, ast.AnnAssign) and isinstance(member.target, ast.Name):
+                is_static = ast.unparse(member.annotation).split("[")[0].split(".")[-1] == "ClassVar"
+                fields.append({
+                    "name": member.target.id,
+                    "ty": types.read(member.annotation, type_params),
+                    "optional": False,
+                    "readonly": False,
+                    "is_static": is_static,
+                    "private": member.target.id.startswith("_"),
+                    "initializer": ast.unparse(member.value) if member.value is not None else None,
+                })
+            elif isinstance(member, ast.Assign) and len(member.targets) == 1 and isinstance(member.targets[0], ast.Name):
+                if member.targets[0].id in DYNAMIC_DUNDERS:
+                    program.mark_unsupported(rel, member, f"{member.targets[0].id}")
+                    continue
+                fields.append({
+                    "name": member.targets[0].id,
+                    "ty": self.infer(member.value, scope, types),
+                    "optional": False,
+                    "readonly": False,
+                    "is_static": True,
+                    "private": member.targets[0].id.startswith("_"),
+                    "initializer": ast.unparse(member.value),
+                })
+            elif isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if member.name in DYNAMIC_DUNDERS:
+                    program.mark_unsupported(rel, member, member.name)
+                fn = self.function_item(rel, member, f"{qual}.{member.name}", scope, types, lines, cls=(rel, node.name), is_method=True)
+                if member.name == "__init__":
+                    constructor = fn
+                    constructor["name"] = "constructor"
+                    program.units[(rel, f"{qual}.__init__")].is_init = True
+                    continue
+                method_decorators = fn.pop("decorators", [])
+                method = {
+                    "function": fn,
+                    "is_static": "staticmethod" in method_decorators or "classmethod" in method_decorators,
+                    "private": member.name.startswith("_") and not member.name.endswith("__"),
+                    "mutates_this": False,
+                }
+                if method_decorators:
+                    method["decorators"] = method_decorators
+                program.units[(rel, f"{qual}.{member.name}")].method = method
+                methods.append(method)
+            elif isinstance(member, ast.ClassDef):
+                program.mark_unsupported(rel, member, "nested class")
+            else:
+                program.mark_unsupported(rel, member, "class body statement")
+        if not dataclass and constructor is not None:
+            fields += self.init_fields(rel, node, constructor, fields, scope, types, type_params)
+        if dataclass:
+            init_params = []
+            for f in fields:
+                if f["is_static"]:
+                    continue
+                init_params.append(param_entry(
+                    f["name"], f["ty"], optional=f["initializer"] is not None, default=f["initializer"],
+                ))
+            constructor = self.function_shell("constructor", init_params, {"kind": "void"}, snippet(rel, lines, node))
+            program.units[(rel, f"{qual}.__init__")] = Unit(rel, f"{qual}.__init__", None, constructor, cls=(rel, node.name))
+        item = {
+            "item": "class",
+            "name": node.name,
+            "exported": not node.name.startswith("_"),
+            "type_params": type_params,
+            "extends": extends,
+            "error_chain": error_chain,
+            "fields": fields,
+            "constructor": constructor,
+            "methods": methods,
+            "snippet": snippet(rel, lines, node),
+        }
+        if decorators:
+            item["decorators"] = decorators
+        program.classes[(rel, node.name)] = item
+        return item
+
+    def init_fields(self, rel, node, constructor, declared, scope, types, type_params):
+        """Fields of an ordinary class: what its methods assign to `self.x`,
+        in the order first seen (`__init__` first)."""
+        seen = {f["name"] for f in declared}
+        out = []
+        init = next(m for m in node.body if isinstance(m, ast.FunctionDef) and m.name == "__init__")
+        param_types = {p["name"]: p["ty"] for p in constructor["params"]}
+        members = [init] + [m for m in node.body if isinstance(m, ast.FunctionDef) and m is not init]
+        for fn in members:
+            self_name = fn.args.args[0].arg if fn.args.args else "self"
+            for n in ast.walk(fn):
+                target, annotation, value = None, None, None
+                if isinstance(n, ast.Assign):
+                    for t in n.targets:
+                        if isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name) and t.value.id == self_name:
+                            target, value = t, n.value
+                elif isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Attribute) and isinstance(n.target.value, ast.Name) and n.target.value.id == self_name:
+                    target, annotation, value = n.target, n.annotation, n.value
+                if target is None or target.attr in seen:
+                    continue
+                seen.add(target.attr)
+                if annotation is not None:
+                    ty = types.read(annotation, type_params)
+                elif isinstance(value, ast.Name) and value.id in param_types:
+                    ty = param_types[value.id]
+                else:
+                    ty = self.infer(value, scope, types) if value is not None else dict(UNKNOWN)
+                out.append({
+                    "name": target.attr,
+                    "ty": ty,
+                    "optional": False,
+                    "readonly": False,
+                    "is_static": False,
+                    "private": target.attr.startswith("_"),
+                    "initializer": None,
+                })
+        return out
+
+    def enum_item(self, rel, node, base, lines):
+        members = []
+        for member in node.body:
+            if isinstance(member, ast.Assign) and len(member.targets) == 1 and isinstance(member.targets[0], ast.Name):
+                value = literal_of(member.value)
+                members.append({
+                    "name": member.targets[0].id,
+                    "value": json_literal(value) if value is not None else None,
+                    "source": ast.unparse(member.value),
+                })
+            elif isinstance(member, ast.Expr) and isinstance(member.value, ast.Constant):
+                continue
+            elif isinstance(member, ast.Pass):
+                continue
+            else:
+                self.program.mark_unsupported(rel, member, "enum member other than NAME = value")
+        return {
+            "item": "enum",
+            "name": node.name,
+            "exported": not node.name.startswith("_"),
+            "base": base,
+            "members": members,
+            "snippet": snippet(rel, lines, node),
+        }
+
+    # ------------------------------------------------------------ analysis
+
+    def link_errors(self):
+        """Classes derived from a project exception class are exception
+        classes too: `NotFound(AppError)` gets the chain `NotFound,
+        AppError, Exception`."""
+        changed = True
+        while changed:
+            changed = False
+            for (rel, name), item in self.program.classes.items():
+                extends = item["extends"]
+                if item["error_chain"] or not extends or extends.get("kind") != "named":
+                    continue
+                parent = self.program.classes.get((extends["file"], extends["name"]))
+                if parent and parent["error_chain"]:
+                    item["error_chain"] = [name] + parent["error_chain"]
+                    changed = True
+
+    def analyze(self, scopes):
+        """Raise sites, mutation facts and calls of every unit."""
+        for key, unit in self.program.units.items():
+            if unit.node is not None:
+                Analyzer(self.program, scopes[unit.rel], unit).run()
+
+    def fixpoints(self):
+        program = self.program
+        units = program.units
+
+        def callee_changes(callee, index):
+            unit = units.get(callee)
+            if unit is None:
+                return False
+            params = unit.fn["params"]
+            if index < len(params):
+                return params[index]["mutated"]
+            return bool(params) and params[-1]["rest"] and params[-1]["mutated"]
+
+        changed = True
+        while changed:
+            changed = False
+            for unit in units.values():
+                method = unit.method
+                if method is not None and not method["is_static"] and not method["mutates_this"]:
+                    if unit.mutates_self or any(
+                        units[c].method and units[c].method["mutates_this"] for c in unit.self_calls if c in units
+                    ) or any(use[0] == "self" and callee_changes(use[1], use[2]) for use in unit.arg_uses):
+                        method["mutates_this"] = True
+                        changed = True
+                for p in unit.fn["params"]:
+                    if p["mutated"]:
+                        continue
+                    calls = unit.param_calls.get(p["name"], set())
+                    if p["name"] in unit.mutated_params or any(
+                        units[c].method and units[c].method["mutates_this"] for c in calls if c in units
+                    ) or any(use[0] == p["name"] and callee_changes(use[1], use[2]) for use in unit.arg_uses):
+                        p["mutated"] = True
+                        changed = True
+                raises = {}
+                for names, reason, handlers in unit.sites:
+                    if isinstance(names, tuple):
+                        callee = units.get(names)
+                        if callee is None:
+                            continue
+                        for exc in callee.raises:
+                            if not caught(program, exc, handlers):
+                                raises.setdefault(exc, reason)
+                    else:
+                        for exc in names:
+                            if not caught(program, exc, handlers):
+                                raises.setdefault(exc, reason)
+                if raises.keys() != unit.raises.keys():
+                    unit.raises = raises
+                    changed = True
+        for unit in units.values():
+            unit.fn["throws"] = bool(unit.raises)
+            if unit.raises:
+                unit.fn["raises"] = sorted(unit.raises)
+                unit.fn["throws_because"] = sorted(set(unit.raises.values()), key=lambda r: (int(r.rsplit("line ", 1)[-1].rstrip(")")), r))
+        for unit in units.values():
+            for const in unit.consts_mutated:
+                if const in program.consts:
+                    program.consts[const]["mutated"] = True
+            for const, callees in unit.const_calls.items():
+                if const in program.consts and any(units[c].method and units[c].method["mutates_this"] for c in callees if c in units):
+                    program.consts[const]["mutated"] = True
+            for who, callee, index in unit.arg_uses:
+                if isinstance(who, tuple) and who in program.consts and callee_changes(callee, index):
+                    program.consts[who]["mutated"] = True
+
+
+def exception_parent(program, name):
+    if name in BUILTIN_EXCEPTIONS:
+        return BUILTIN_EXCEPTIONS[name]
+    for (rel, cls_name), item in program.classes.items():
+        if cls_name == name and item["error_chain"]:
+            chain = item["error_chain"]
+            return chain[1] if len(chain) > 1 else "Exception"
+        if cls_name == name and item["extends"] and item["extends"].get("kind") == "named":
+            return item["extends"]["name"]
+    return "Exception"
+
+
+def is_subclass(program, name, parent):
+    seen = set()
+    while name is not None and name not in seen:
+        if name == parent:
+            return True
+        seen.add(name)
+        name = exception_parent(program, name)
+    return False
+
+
+def caught(program, exc, handlers):
+    for level in handlers:
+        for h in level:
+            if h is None or is_subclass(program, exc, h):
+                return True
+    return False
+
+
+class Analyzer:
+    """One unit's raise sites and mutation facts."""
+
+    def __init__(self, program, scope, unit):
+        self.program = program
+        self.scope = scope
+        self.unit = unit
+        self.aliases = {}
+        node = unit.node
+        self.self_name = None
+        if unit.cls is not None and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            method = unit.method
+            static = method is not None and method["is_static"]
+            if node.args.args and not static:
+                self.self_name = node.args.args[0].arg
+        self.params = {p["name"] for p in unit.fn["params"]}
+        self.immutable = {
+            a.arg for a in list(node.args.args) + list(node.args.kwonlyargs)
+            if a.annotation is not None and ast.unparse(a.annotation).split("[")[0] in IMMUTABLE_HINTS
+        } if not isinstance(node, ast.Lambda) else set()
+        self.locals = self.local_names(node)
+        self.reader_vars = self.reader_names(node)
+
+    def local_names(self, node):
+        """Names the function binds itself (symtable), so a module constant
+        is only one when the function does not shadow it."""
+        table = self.program.tables[self.unit.rel]
+        found = None
+        stack = [table]
+        while stack:
+            t = stack.pop()
+            if t.get_type() == "function" and t.get_lineno() == node.lineno and t.get_name() == getattr(node, "name", "lambda"):
+                found = t
+                break
+            stack.extend(t.get_children())
+        if found is None:
+            return set()
+        return {s.get_name() for s in found.get_symbols() if s.is_local() and not s.is_global()}
+
+    def reader_names(self, node):
+        """Parameters annotated with a runtime reader type that raises when
+        iterated."""
+        out = {}
+        if isinstance(node, ast.Lambda):
+            return out
+        for p in self.unit.fn["params"]:
+            ty = p["ty"]
+            if ty.get("kind") == "runtime" and ty["name"] in RAISING_ITERATION:
+                out[p["name"]] = ty["name"]
+        return out
+
+    # ---- what values are part of
+
+    def value(self, e):
+        """(who, copy): `who` is "self", a parameter name, or a module
+        constant as (file, name); `copy` marks a new container of its
+        elements."""
+        while isinstance(e, (ast.Starred,)):
+            e = e.value
+        if isinstance(e, ast.Name):
+            if e.id in self.aliases:
+                return self.aliases[e.id]
+            if e.id == self.self_name:
+                return ("self", False)
+            if e.id in self.params:
+                return None if e.id in self.immutable else (e.id, False)
+            if e.id in self.locals:
+                return None
+            const = self.constant(e.id)
+            return (const, False) if const else None
+        if isinstance(e, (ast.Attribute, ast.Subscript)):
+            if isinstance(e, ast.Attribute) and isinstance(e.value, ast.Name):
+                found = self.scope.lookup(e.value.id)
+                if found and found[0] == "project" and found[2] is None and (found[1], e.attr) in self.program.consts:
+                    return ((found[1], e.attr), False)
+            inner = self.value(e.value)
+            return (inner[0], False) if inner else None
+        if isinstance(e, ast.Call):
+            if isinstance(e.func, ast.Attribute):
+                if e.func.attr in FRESH_METHODS:
+                    return None
+                inner = self.value(e.func.value)
+                if inner is None:
+                    return None
+                return (inner[0], e.func.attr in COPYING_METHODS)
+            if isinstance(e.func, ast.Name) and e.func.id in COPYING_FUNCTIONS and e.args:
+                inner = self.value(e.args[0])
+                return (inner[0], True) if inner else None
+            return None
+        if isinstance(e, ast.IfExp):
+            return self.value(e.body) or self.value(e.orelse)
+        if isinstance(e, ast.BoolOp):
+            for v in e.values:
+                found = self.value(v)
+                if found:
+                    return found
+        return None
+
+    def constant(self, name):
+        rel = self.unit.rel
+        if (rel, name) in self.program.consts:
+            return (rel, name)
+        found = self.scope.lookup(name)
+        if found and found[0] == "project" and found[2] is not None and (found[1], found[2]) in self.program.consts:
+            return (found[1], found[2])
+        return None
+
+    def changed(self, v):
+        if v is None or v[1]:
+            return
+        who = v[0]
+        if who == "self":
+            self.unit.mutates_self = True
+        elif isinstance(who, str):
+            self.unit.mutated_params.add(who)
+        else:
+            self.unit.consts_mutated.add(who)
+
+    def changed_at(self, target):
+        if isinstance(target, (ast.Attribute, ast.Subscript)):
+            self.changed(self.value(target.value))
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for t in target.elts:
+                self.changed_at(t)
+
+    def bind(self, target, v):
+        if v is None:
+            return
+        if isinstance(target, ast.Name):
+            self.aliases[target.id] = v
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for t in target.elts:
+                self.bind(t, (v[0], False))
+        elif isinstance(target, ast.Starred):
+            self.bind(target.value, v)
+
+    # ---- calls
+
+    def callee(self, call):
+        """The unit key a call goes to, when it is a project function,
+        class or method this analysis can name."""
+        func = call.func
+        rel = self.unit.rel
+        units = self.program.units
+        if isinstance(func, ast.Name):
+            if func.id in self.locals and func.id not in self.aliases:
+                return None
+            found = self.scope.lookup(func.id)
+            if found and found[0] == "local":
+                return (rel, f"{func.id}.__init__")
+            if found and found[0] == "project" and found[2] is not None:
+                file, name = found[1], found[2]
+                if (file, name) in units:
+                    return (file, name)
+                if (file, f"{name}.__init__") in units:
+                    return (file, f"{name}.__init__")
+                return None
+            if (rel, func.id) in units:
+                return (rel, func.id)
+            return None
+        if isinstance(func, ast.Attribute):
+            if isinstance(func.value, ast.Name) and func.value.id == self.self_name and self.unit.cls:
+                cls_rel, cls_name = self.unit.cls
+                return (cls_rel, f"{cls_name}.{func.attr}") if (cls_rel, f"{cls_name}.{func.attr}") in units else None
+            if isinstance(func.value, ast.Name):
+                found = self.scope.lookup(func.value.id)
+                if found and found[0] == "project" and found[2] is None and (found[1], func.attr) in units:
+                    return (found[1], func.attr)
+                if found and found[0] in ("local", "project") and found[2] is not None:
+                    key = (found[1], f"{found[2]}.{func.attr}")
+                    if key in units:
+                        return key
+            cls = self.class_of(func.value)
+            if cls and (cls[0], f"{cls[1]}.{func.attr}") in units:
+                return (cls[0], f"{cls[1]}.{func.attr}")
+        return None
+
+    def class_of(self, e):
+        """The project class of a parameter by its hint."""
+        if isinstance(e, ast.Name):
+            for p in self.unit.fn["params"]:
+                if p["name"] == e.id:
+                    ty = p["ty"]
+                    if ty.get("kind") == "union":
+                        named = [t for t in ty["types"] if t.get("kind") == "named"]
+                        ty = named[0] if len(named) == 1 else ty
+                    if ty.get("kind") == "named":
+                        return (ty["file"], ty["name"])
+        return None
+
+    def std_call(self, call):
+        func = call.func
+        found = self.scope.dotted(func)
+        if found and found[0] == "builtin":
+            return RAISING_CALLS.get((None, found[2]))
+        if found and found[0] == "std":
+            return RAISING_CALLS.get((found[1], found[2]))
+        return None
+
+    def exception_name(self, node):
+        """The class a `raise X(...)` or `except X` names."""
+        if isinstance(node, ast.Call):
+            node = node.func
+        found = self.scope.dotted(node)
+        if found is None:
+            return ast.unparse(node)
+        kind, where, name = found
+        if kind == "std" and (where, name) in MODULE_EXCEPTIONS:
+            return MODULE_EXCEPTIONS[(where, name)]
+        return name
+
+    # ---- the walk
+
+    def run(self):
+        node = self.unit.node
+        body = node.body if not isinstance(node, ast.Lambda) else [node.body]
+        for stmt in body:
+            self.visit(stmt, [])
+
+    def visit(self, node, handlers, caught_here=None):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            # A nested function's raises count where it is called; walk it
+            # for mutations of what it closes over.
+            for child in node.body:
+                self.visit(child, handlers)
+            return
+        if isinstance(node, (ast.Try, ast.TryStar)):
+            names = [self.handler_names(h) for h in node.handlers]
+            caught_by_try = [name for each in names for name in each]
+            for stmt in node.body:
+                self.visit(stmt, handlers + [caught_by_try])
+            for h, caught_names in zip(node.handlers, names):
+                for stmt in h.body:
+                    self.visit(stmt, handlers, caught_names)
+            for stmt in node.orelse + node.finalbody:
+                self.visit(stmt, handlers, caught_here)
+            return
+        line = getattr(node, "lineno", 0)
+        if isinstance(node, ast.Raise):
+            if node.exc is None:
+                for name in caught_here or ["Exception"]:
+                    self.unit.sites.append(([name or "Exception"], f"raise {name or 'Exception'} again (line {line})", handlers))
+            else:
+                name = self.exception_name(node.exc)
+                if isinstance(node.exc, ast.Name) and node.exc.id in self.aliases_exc:
+                    name = self.aliases_exc[node.exc.id]
+                self.unit.sites.append(([name], f"raise {name} (line {line})", handlers))
+        if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for t in targets:
+                self.changed_at(t)
+                if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
+                    self.bind(t, self.value(node.value))
+                if isinstance(t, ast.Name) and t.id not in self.locals:
+                    const = self.constant(t.id)
+                    if const:
+                        self.unit.consts_mutated.add(const)
+        if isinstance(node, ast.Delete):
+            for t in node.targets:
+                self.changed_at(t)
+        if isinstance(node, (ast.For, ast.comprehension)):
+            iterated = self.value(node.iter)
+            self.bind(node.target, (iterated[0], False) if iterated else None)
+            if isinstance(node.iter, ast.Name) and node.iter.id in self.reader_vars:
+                kind = self.reader_vars[node.iter.id]
+                self.unit.sites.append((RAISING_ITERATION[kind], f"reading {kind} raises {', '.join(RAISING_ITERATION[kind])} (line {getattr(node, 'lineno', line)})", handlers))
+        if isinstance(node, ast.withitem) and node.optional_vars is not None:
+            self.bind(node.optional_vars, self.value(node.context_expr))
+        if isinstance(node, ast.ExceptHandler):
+            pass
+        if isinstance(node, ast.Call):
+            self.call(node, handlers, line)
+        if isinstance(node, ast.Lambda):
+            self.visit(node.body, handlers)
+            return
+        for child in ast.iter_child_nodes(node):
+            self.visit(child, handlers, caught_here)
+
+    @property
+    def aliases_exc(self):
+        return getattr(self, "_aliases_exc", {})
+
+    def handler_names(self, handler):
+        if handler.type is None:
+            return [None]
+        if handler.name:
+            if not hasattr(self, "_aliases_exc"):
+                self._aliases_exc = {}
+            types = handler.type.elts if isinstance(handler.type, ast.Tuple) else [handler.type]
+            self._aliases_exc[handler.name] = self.exception_name(types[0])
+        types = handler.type.elts if isinstance(handler.type, ast.Tuple) else [handler.type]
+        names = []
+        for t in types:
+            name = self.exception_name(t)
+            names.append(None if name == "BaseException" else name)
+        return names
+
+    def call(self, node, handlers, line):
+        unit = self.unit
+        func = node.func
+        callee = self.callee(node)
+        if callee is not None:
+            name = callee[1].removesuffix(".__init__")
+            unit.sites.append((callee, f"calls {name} (line {line})", handlers))
+            if isinstance(func, ast.Attribute):
+                v = self.value(func.value)
+                if v is not None and not v[1]:
+                    who = v[0]
+                    if who == "self":
+                        unit.self_calls.add(callee)
+                    elif isinstance(who, str):
+                        unit.param_calls.setdefault(who, set()).add(callee)
+                    else:
+                        unit.const_calls.setdefault(who, set()).add(callee)
+            for index, arg in enumerate(node.args):
+                v = self.value(arg)
+                if v is not None and not v[1]:
+                    unit.arg_uses.append((v[0], callee, index))
+            if isinstance(func, ast.Name) or isinstance(func, ast.Attribute) and not isinstance(func.value, ast.Name):
+                pass
+            return
+        raised = self.std_call(node)
+        if raised:
+            label = ast.unparse(func)
+            unit.sites.append((raised, f"{label}() raises {', '.join(raised)} (line {line})", handlers))
+        if isinstance(func, ast.Attribute):
+            if func.attr in RAISING_METHODS:
+                unit.sites.append((RAISING_METHODS[func.attr], f".{func.attr}() raises {', '.join(RAISING_METHODS[func.attr])} (line {line})", handlers))
+            if func.attr in MUTATING_METHODS:
+                self.changed(self.value(func.value))
+            found = self.scope.dotted(func)
+            if found and found[0] == "std" and (found[1], found[2]) == ("sys", "exit"):
+                return
+        if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id == "Object":
+            return
+        if isinstance(func, ast.Name) and func.id == "setattr":
+            return
+
+
+# ---------------------------------------------------------------- observations
+
+
+class Observed:
+    """Type names `observe.py` recorded, turned into IR types with the
+    module's own names."""
+
+    def __init__(self, program, data):
+        self.program = program
+        self.functions = data.get("functions", {})
+        self.classes = data.get("classes", {})
+
+    def ty(self, names, scope):
+        reader = ObservedReader(self.program, scope)
+        types = []
+        for name in names:
+            try:
+                node = ast.parse(name, mode="eval").body
+            except SyntaxError:
+                continue
+            types.append(reader.read(node))
+        return merge_types(types)
+
+
+class ObservedReader(TypeReader):
+    """Observed names are written in annotation syntax with qualified
+    project names (`aggregate.GroupStats`)."""
+
+    def simple(self, node):
+        text = ast.unparse(node)
+        if isinstance(node, ast.Attribute):
+            module = ast.unparse(node.value)
+            rel = self.program.by_module.get(module)
+            if rel and (rel, node.attr) in self.program.declared:
+                return {"kind": "named", "name": node.attr, "file": rel, "args": []}
+        if text in ("Counter",):
+            return {"kind": "counter", "key": dict(UNKNOWN), "value": dict(UNKNOWN)}
+        if text in ("defaultdict",):
+            return {"kind": "default_dict", "key": dict(UNKNOWN), "value": dict(UNKNOWN)}
+        for (module, name), runtime in RUNTIME_TYPES.items():
+            if text == f"{module}.{name}":
+                return {"kind": "runtime", "name": runtime, "args": []}
+        if text == "range":
+            return {"kind": "runtime", "name": "range", "args": []}
+        if text == "re.Pattern":
+            return {"kind": "regexp"}
+        if text in ("Callable", "function"):
+            return {"kind": "function", "params": [], "returns": dict(UNKNOWN)}
+        return {
+            "int": {"kind": "int"},
+            "float": {"kind": "float"},
+            "str": {"kind": "string"},
+            "bool": {"kind": "boolean"},
+            "None": {"kind": "null"},
+            "list": {"kind": "array", "element": dict(UNKNOWN)},
+            "dict": {"kind": "map", "key": dict(UNKNOWN), "value": dict(UNKNOWN)},
+            "set": {"kind": "set", "element": dict(UNKNOWN)},
+            "tuple": {"kind": "array", "element": dict(UNKNOWN)},
+        }.get(text, {"kind": "other", "text": text})
+
+    def generic(self, node, params):
+        base = ast.unparse(node.value)
+        args = node.slice.elts if isinstance(node.slice, ast.Tuple) else [node.slice]
+        read = lambda n: self.read(n, params)  # noqa: E731
+        if base == "list":
+            return {"kind": "array", "element": read(args[0])}
+        if base == "set":
+            return {"kind": "set", "element": read(args[0])}
+        if base == "dict":
+            return {"kind": "map", "key": read(args[0]), "value": read(args[1])}
+        if base == "Counter":
+            return {"kind": "counter", "key": read(args[0]), "value": read(args[1])}
+        if base == "defaultdict":
+            return {"kind": "default_dict", "key": read(args[0]), "value": read(args[1])}
+        if base == "tuple":
+            if len(args) == 2 and isinstance(args[1], ast.Constant) and args[1].value is Ellipsis:
+                return {"kind": "array", "element": read(args[0])}
+            return {"kind": "tuple", "elements": [read(a) for a in args]}
+        return {"kind": "other", "text": ast.unparse(node)}
+
+
+def is_unknown(ty):
+    return ty.get("kind") in ("unknown", "any")
+
+
+def merge_types(types):
+    """One type for several observations: the same constructors merge
+    their arguments, an empty container takes the element types another
+    observation shows, `int` with `float` is `num`, `None` makes an
+    optional."""
+    out = []
+    for t in types:
+        for part in t["types"] if t.get("kind") == "union" else [t]:
+            out = merge_into(out, part)
+    kinds = {t.get("kind") for t in out}
+    if kinds >= {"int", "float"}:
+        out = [t for t in out if t.get("kind") not in ("int", "float")] + [{"kind": "num"}]
+    if not out:
+        return dict(UNKNOWN)
+    if len(out) == 1:
+        return out[0]
+    return {"kind": "union", "types": out}
+
+
+def merge_into(found, t):
+    for i, f in enumerate(found):
+        if f.get("kind") != t.get("kind"):
+            continue
+        kind = t["kind"]
+        if kind in ("array", "set", "generator"):
+            found[i] = {"kind": kind, "element": merge_pair(f["element"], t["element"])}
+            return found
+        if kind in ("map", "counter", "default_dict"):
+            found[i] = {"kind": kind, "key": merge_pair(f["key"], t["key"]), "value": merge_pair(f["value"], t["value"])}
+            return found
+        if kind == "tuple" and len(f["elements"]) == len(t["elements"]):
+            found[i] = {"kind": "tuple", "elements": [merge_pair(a, b) for a, b in zip(f["elements"], t["elements"])]}
+            return found
+        if f == t:
+            return found
+    return found + [t]
+
+
+def merge_pair(a, b):
+    if is_unknown(a):
+        return b
+    if is_unknown(b):
+        return a
+    return merge_types([a, b])
+
+
+def assignable(observed, hint):
+    """Whether an observed type fits a hint (loosely: same constructor,
+    `int` where `float` is hinted, anything where `any` is)."""
+    if is_unknown(hint) or is_unknown(observed):
+        return True
+    if hint.get("kind") == "union":
+        return any(assignable(observed, h) for h in hint["types"])
+    if observed.get("kind") == "union":
+        return all(assignable(o, hint) for o in observed["types"])
+    kind = observed.get("kind")
+    if kind == "int" and hint.get("kind") in ("float", "num"):
+        return True
+    if kind == "num" and hint.get("kind") == "float":
+        return False
+    if hint.get("kind") == "other":
+        return True
+    return kind == hint.get("kind") or kind == "array" and hint.get("kind") == "generator"
+
+
+def apply_observations(program, observed, scopes, modules):
+    notes = program.notes
+    for (rel, qualname), unit in program.units.items():
+        key = f"{rel}:{qualname}"
+        seen = observed.functions.get(key)
+        fn = unit.fn
+        if seen is None:
+            missing = [p["name"] for p in fn["params"] if is_unknown(p["ty"])]
+            if missing or is_unknown(fn["returns"]):
+                notes.append(f"{rel}: {qualname}: 타입 힌트도 실행 중 관찰도 없어 모델이 시그니처를 정합니다")
+            continue
+        for p in fn["params"]:
+            names = seen.get("params", {}).get(p["name"], [])
+            if not names:
+                continue
+            p["observed"] = names
+            ty = observed.ty(names, scopes[rel])
+            if is_unknown(p["ty"]):
+                p["ty"] = ty
+            elif needs_detail(p["ty"]):
+                p["ty"] = fill_detail(p["ty"], ty)
+            elif p["ty"].get("kind") == "float" and ty.get("kind") == "num" or uses_num(ty) and p["ty"].get("kind") == "union" and any(h.get("kind") == "float" for h in p["ty"]["types"]):
+                p["ty"] = replace_float(p["ty"])
+                notes.append(f"{rel}: {qualname}: 매개변수 {p['name']}는 float 힌트에 int와 float이 모두 와서 수 타입(num)으로 둡니다")
+            elif not assignable(ty, p["ty"]):
+                notes.append(f"{rel}: {qualname}: 매개변수 {p['name']}의 힌트와 실행 중 관찰({', '.join(names)})이 다릅니다. 힌트를 따릅니다")
+        names = seen.get("returns", [])
+        if names and qualname.split(".")[-1] != "__init__":
+            fn["observed_returns"] = names
+            ty = observed.ty(names, scopes[rel])
+            if is_unknown(fn["returns"]):
+                fn["returns"] = {"kind": "void"} if ty.get("kind") == "null" else ty
+            elif needs_detail(fn["returns"]):
+                fn["returns"] = fill_detail(fn["returns"], ty)
+            elif fn["returns"].get("kind") == "void" and ty.get("kind") != "null":
+                notes.append(f"{rel}: {qualname}: 반환 힌트와 실행 중 관찰({', '.join(names)})이 다릅니다. 힌트를 따릅니다")
+            elif fn["returns"].get("kind") != "void" and not assignable(ty, fn["returns"]):
+                if fn["returns"].get("kind") == "float" and ty.get("kind") == "num":
+                    fn["returns"] = {"kind": "num"}
+                    notes.append(f"{rel}: {qualname}: 반환값이 float 힌트에 int와 float이 모두 와서 수 타입(num)으로 둡니다")
+                else:
+                    notes.append(f"{rel}: {qualname}: 반환 힌트와 실행 중 관찰({', '.join(names)})이 다릅니다. 힌트를 따릅니다")
+    for (rel, name), item in program.classes.items():
+        seen = observed.classes.get(f"{rel}:{name}", {})
+        for field in item["fields"]:
+            names = seen.get(field["name"], [])
+            if not names:
+                continue
+            ty = observed.ty(names, scopes[rel])
+            if needs_detail(field["ty"]):
+                field["ty"] = fill_detail(field["ty"], ty)
+        if item.get("constructor") is not None and "dataclass" in item.get("decorators", []):
+            for p, field in zip(item["constructor"]["params"], [f for f in item["fields"] if not f["is_static"]]):
+                p["ty"] = field["ty"]
+
+
+def uses_num(ty):
+    return ty.get("kind") == "num" or ty.get("kind") == "union" and any(t.get("kind") == "num" for t in ty["types"])
+
+
+def replace_float(ty):
+    if ty.get("kind") == "float":
+        return {"kind": "num"}
+    if ty.get("kind") == "union":
+        return {"kind": "union", "types": [replace_float(t) for t in ty["types"]]}
+    return ty
+
+
+def needs_detail(ty):
+    """A hint without element types (`Counter`, `list`) or none at all."""
+    kind = ty.get("kind")
+    if kind in ("unknown", "any"):
+        return True
+    if kind in ("array", "set"):
+        return is_unknown(ty["element"])
+    if kind in ("map", "counter", "default_dict"):
+        return is_unknown(ty["key"]) or is_unknown(ty["value"])
+    return False
+
+
+def fill_detail(hint, seen):
+    if is_unknown(hint):
+        return seen
+    if hint.get("kind") != seen.get("kind"):
+        return hint
+    out = dict(hint)
+    for part in ("element", "key", "value"):
+        if part in hint and is_unknown(hint[part]):
+            out[part] = seen[part]
+    return out
+
+
+# ---------------------------------------------------------------- main
+
+
+def main(argv):
+    args = argv[1:]
+    observed_path = None
+    if "--observed" in args:
+        i = args.index("--observed")
+        if i + 1 >= len(args):
+            fail("--observed needs a file")
+        observed_path = args[i + 1]
+        args = args[:i] + args[i + 2:]
+    if len(args) != 1:
+        fail("usage: extract.py <src> [--observed <file>]")
+    root = os.path.realpath(args[0])
+    if not os.path.isdir(root):
+        fail(f"not a folder: {root}")
+    program = Program(root)
+    extractor = Extractor(program)
+    scopes = {rel: extractor.bind_names(rel) for rel in program.files}
+    modules = [extractor.module(rel, scopes[rel]) for rel in program.files]
+    extractor.link_errors()
+    extractor.analyze(scopes)
+    extractor.fixpoints()
+    if observed_path is not None:
+        try:
+            with open(observed_path, encoding="utf-8") as handle:
+                data = json.load(handle)
+        except (OSError, ValueError) as exc:
+            fail(f"cannot read the observed types: {exc}")
+        apply_observations(program, Observed(program, data), scopes, modules)
+    program.unsupported.sort(key=lambda u: (u["file"], u["line"], u["column"]))
+    out = {
+        "schema_version": SCHEMA_VERSION,
+        "lang": "python",
+        "frontend": f"python {sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
+        "modules": modules,
+        "unsupported": program.unsupported,
+    }
+    if program.notes:
+        out["notes"] = program.notes
+    sys.stdout.write(json.dumps(out, ensure_ascii=False) + "\n")
+
+
+if __name__ == "__main__":
+    main(sys.argv)
