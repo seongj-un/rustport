@@ -1138,6 +1138,28 @@ impl Skeleton {
         code
     }
 
+    /// The skeleton alone, for `--skeleton-only` and the check after a
+    /// build error in code the model did not write: every slot `todo!()`,
+    /// and a placeholder `pub fn name() { todo!() }` for each free function
+    /// or constant whose signature the model decides (a generic function),
+    /// so that another module's `use crate::a::{name}` resolves. Prompts
+    /// never show this rendering.
+    pub fn render_alone(&self) -> Rendered {
+        let mut filled = Filled::default();
+        for slot in &self.slots {
+            if slot.owner.is_none() && slot.signature.is_none() && slot.rule_body.is_none() {
+                filled.functions.insert(
+                    slot.id.clone(),
+                    format!(
+                        "/// Placeholder: the model writes this function and its signature.\npub fn {}() {{\n    todo!()\n}}",
+                        slot.name
+                    ),
+                );
+            }
+        }
+        self.render(&filled)
+    }
+
     /// Every file of the crate with the filled functions in place (slots
     /// not filled keep `todo!()`; model-written signatures not filled yet
     /// are left out).

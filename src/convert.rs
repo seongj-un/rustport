@@ -23,7 +23,7 @@ use crate::ir::Program;
 use crate::lang::{self, Lang};
 use crate::sample::{self, Sample};
 use crate::sandbox::{self, Isolation};
-use crate::skeleton::{self, Filled, Skeleton, names};
+use crate::skeleton::{self, Skeleton, names};
 use crate::text::show_path;
 
 /// The report file in the output crate. Its presence also marks a folder
@@ -245,7 +245,7 @@ pub(crate) fn check_skeleton(
     options: &ConvertOptions,
     isolation: Isolation,
 ) -> Result<bool, Error> {
-    let rendered = skeleton.render(&Filled::default());
+    let rendered = skeleton.render_alone();
     write_crate(&options.out, &rendered.files)?;
     let slots = skeleton.slots.len();
     let by_rules = skeleton

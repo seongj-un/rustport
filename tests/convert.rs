@@ -487,6 +487,15 @@ fn every_fixture_skeleton_passes_cargo_check() {
     }
     assert!(!code.contains("LIMITS_STATE"), "{code}");
     assert!(code.contains("pub fn limits() -> "), "{code}");
+    // A generic function the model types, imported by another module: a
+    // placeholder keeps the skeleton's import resolving.
+    let util = fs::read_to_string(dir.path().join("generic-import/src/util.rs")).unwrap();
+    assert!(
+        util.contains("pub fn first_of() {\n    todo!()\n}"),
+        "{util}"
+    );
+    let main = fs::read_to_string(dir.path().join("generic-import/src/main_ts.rs")).unwrap();
+    assert!(main.contains("first_of"), "{main}");
 }
 
 /// A string that must never reach a prompt.

@@ -522,11 +522,12 @@ fn rules_bug(
 }
 
 /// Whether the skeleton alone (every slot `todo!()`, none of the model's
-/// code) passes a confined `cargo check` in the run's target folder.
+/// code, [`Skeleton::render_alone`]) passes a confined `cargo check` in the
+/// run's target folder.
 /// `None` when the check could not be run.
 fn skeleton_alone_builds(ctx: &Ctx<'_>) -> Option<bool> {
     let dir = fsutil::temp_dir("rustport-skeleton-").ok()?;
-    let rendered = ctx.skeleton.render(&Filled::default());
+    let rendered = ctx.skeleton.render_alone();
     write_crate(dir.path(), &rendered.files).ok()?;
     let prepared = commands::prepare_build(dir.path(), Some(ctx.target), ctx.isolation).ok()?;
     let built = prepared.build(
