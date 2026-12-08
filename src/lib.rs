@@ -27,6 +27,7 @@ pub mod commands;
 pub mod crate_check;
 pub mod error;
 pub mod exec;
+pub mod fill;
 pub mod frontend;
 pub mod fsutil;
 pub mod ir;

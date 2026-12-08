@@ -1,0 +1,960 @@
+//! Reading the model's answer: Rust code blocks, parsed with `syn`, each
+//! function matched to its slot and checked before it goes into the crate.
+//!
+//! An answer is refused function by function (`docs/convert.md`):
+//! - a signature the rules wrote must come back unchanged (receiver,
+//!   parameter names and types, return type);
+//! - no `unsafe` or `extern`, no crate outside the allowed list, no process
+//!   started (`std::process` beyond exiting), no network, and no file
+//!   written unless the TypeScript function writes files;
+//! - functions the rules wrote, and items other than functions, `use` lines,
+//!   helper types, consts and `impl` blocks, are not taken.
+
+use std::collections::BTreeSet;
+
+use proc_macro2::{Delimiter, Spacing, TokenStream, TokenTree};
+use quote::ToTokens;
+
+use crate::crate_check::{ALLOWED_CRATES, ALLOWED_PROCESS_ITEMS};
+use crate::skeleton::{Filled, Skeleton, Slot, slice_lines};
+
+/// Path roots every module may use besides the allowed crates and the
+/// crate's own modules.
+const STD_ROOTS: &[&str] = &["std", "core", "alloc", "crate", "self", "super", "Self"];
+/// Primitive types, which start paths like `f64::from` or `str::len`.
+const PRIMITIVES: &[&str] = &[
+    "i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize", "f32",
+    "f64", "bool", "char", "str",
+];
+/// Names that only exist to talk over the network.
+const NETWORK_NAMES: &[&str] = &["TcpStream", "TcpListener", "UdpSocket", "ToSocketAddrs"];
+/// Names that write, create, rename or remove files.
+const FILE_WRITE_NAMES: &[&str] = &[
+    "OpenOptions",
+    "create_dir",
+    "create_dir_all",
+    "remove_file",
+    "remove_dir",
+    "remove_dir_all",
+    "set_permissions",
+    "hard_link",
+    "symlink",
+    "symlink_file",
+    "symlink_dir",
+    "soft_link",
+    "write_file",
+];
+/// `fs::<name>` and `File::<name>` calls that write.
+const FILE_WRITE_PATHS: &[(&str, &str)] = &[
+    ("fs", "write"),
+    ("fs", "rename"),
+    ("fs", "copy"),
+    ("File", "create"),
+    ("File", "create_new"),
+    ("File", "options"),
+];
+
+/// Why part of an answer was not taken.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Problem {
+    /// The slot or helper it concerns, when known.
+    pub id: Option<String>,
+    pub message: String,
+}
+
+/// The parts of an answer that passed the checks, and the problems.
+#[derive(Debug, Clone, Default)]
+pub struct Answer {
+    /// Slot id and the function's code.
+    pub functions: Vec<(String, String)>,
+    /// Module, key (`fn name`, `struct Name`, `impl Trait for Name`) and code.
+    pub items: Vec<(String, String, String)>,
+    /// Module, type, method name and code.
+    pub methods: Vec<(String, String, String, String)>,
+    /// Module and `use` line.
+    pub uses: Vec<(String, String)>,
+    pub problems: Vec<Problem>,
+}
+
+impl Answer {
+    /// Puts the accepted parts into `filled`.
+    pub fn apply(&self, filled: &mut Filled) {
+        for (id, code) in &self.functions {
+            filled.functions.insert(id.clone(), code.clone());
+        }
+        for (module, key, code) in &self.items {
+            filled.set_item(module, key, code.clone());
+        }
+        for (module, owner, name, code) in &self.methods {
+            filled.set_method(module, owner, name, code.clone());
+        }
+        for (module, line) in &self.uses {
+            let lines = filled.uses.entry(module.clone()).or_default();
+            // One name, one import: a second `use` of a name already
+            // imported would not compile.
+            let name = use_leaf_name(line);
+            if name.is_some() && lines.iter().any(|l| use_leaf_name(l) == name) {
+                continue;
+            }
+            lines.insert(line.clone());
+        }
+    }
+
+    /// Ids of everything accepted.
+    pub fn accepted_ids(&self) -> BTreeSet<String> {
+        let mut ids: BTreeSet<String> = self.functions.iter().map(|(id, _)| id.clone()).collect();
+        ids.extend(self.items.iter().map(|(m, k, _)| format!("{m}::{k}")));
+        ids.extend(
+            self.methods
+                .iter()
+                .map(|(m, o, n, _)| format!("{m}::{o}::{n}")),
+        );
+        ids
+    }
+}
+
+/// A fenced code block of an answer and the module its header names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Block {
+    /// From a first line `// file: src/<module>.rs`.
+    pub module: Option<String>,
+    pub code: String,
+}
+
+/// The fenced code blocks (```` ```rust ````, ```` ```rs ```` or no
+/// language) of an answer, in order. Without any fence the whole answer is
+/// one block.
+pub fn blocks(text: &str) -> Vec<Block> {
+    let mut out = Vec::new();
+    let mut lines = text.lines();
+    let mut fenced = false;
+    while let Some(line) = lines.next() {
+        let trimmed = line.trim_start();
+        let Some(lang) = trimmed.strip_prefix("```") else {
+            continue;
+        };
+        fenced = true;
+        let lang = lang.trim();
+        let wanted = lang.is_empty() || lang == "rust" || lang == "rs";
+        let mut code = String::new();
+        for inner in lines.by_ref() {
+            if inner.trim_start().starts_with("```") {
+                break;
+            }
+            code.push_str(inner);
+            code.push('\n');
+        }
+        if wanted {
+            out.push(block(code));
+        }
+    }
+    if !fenced {
+        out.push(block(text.to_string()));
+    }
+    out
+}
+
+fn block(code: String) -> Block {
+    let first = code.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+    let module = first
+        .trim()
+        .strip_prefix("// file:")
+        .map(str::trim)
+        .and_then(|p| p.strip_prefix("src/"))
+        .and_then(|p| p.strip_suffix(".rs"))
+        .map(str::to_string);
+    Block { module, code }
+}
+
+/// What may be answered.
+pub struct Ask<'a> {
+    pub skeleton: &'a Skeleton,
+    /// Module of blocks without a `// file:` line.
+    pub default_module: Option<&'a str>,
+    /// Slots the model may write in this answer (ids).
+    pub wanted: &'a BTreeSet<String>,
+    /// Every wanted slot must be in the answer (filling); otherwise the
+    /// answer holds only what it changes (fixing).
+    pub require_all: bool,
+}
+
+/// Reads an answer: the accepted functions, helpers and `use` lines, and
+/// every problem. Slots asked for but missing are problems too.
+pub fn read(ask: &Ask<'_>, text: &str) -> Answer {
+    let mut answer = Answer::default();
+    let found = blocks(text);
+    if found.is_empty() {
+        answer.problems.push(Problem {
+            id: None,
+            message: "응답에 Rust 코드 블록이 없습니다".into(),
+        });
+    }
+    for block in &found {
+        let module = match (&block.module, ask.default_module) {
+            (Some(m), _) => m.clone(),
+            (None, Some(m)) => m.to_string(),
+            (None, None) => {
+                answer.problems.push(Problem {
+                    id: None,
+                    message: "코드 블록 첫 줄에 `// file: src/<모듈>.rs`가 없습니다".into(),
+                });
+                continue;
+            }
+        };
+        if !ask.skeleton.modules.iter().any(|m| m.name == module) {
+            answer.problems.push(Problem {
+                id: None,
+                message: format!("크레이트에 없는 모듈입니다: src/{module}.rs"),
+            });
+            continue;
+        }
+        let file: syn::File = match syn::parse_file(&block.code) {
+            Ok(file) => file,
+            Err(e) => {
+                answer.problems.push(Problem {
+                    id: None,
+                    message: format!(
+                        "src/{module}.rs 코드 블록을 Rust로 읽지 못했습니다({}행): {e}",
+                        e.span().start().line
+                    ),
+                });
+                continue;
+            }
+        };
+        let reader = Reader {
+            ask,
+            module: &module,
+            code: &block.code,
+            local_roots: local_roots(ask.skeleton, &module, &file),
+            in_scope: in_scope(ask.skeleton, &module),
+        };
+        for item in &file.items {
+            reader.item(item, &mut answer);
+        }
+    }
+    let got = answer.accepted_ids();
+    let refused: BTreeSet<String> = answer
+        .problems
+        .iter()
+        .filter_map(|p| p.id.clone())
+        .collect();
+    for id in ask.wanted {
+        if ask.require_all && !got.contains(id) && !refused.contains(id) {
+            answer.problems.push(Problem {
+                id: Some(id.clone()),
+                message: "응답에 이 함수가 없습니다".into(),
+            });
+        }
+    }
+    answer
+}
+
+/// Lowercase path roots a module may use: the crate's modules, the
+/// skeleton's `use` lines and the answer's own `use` lines.
+fn local_roots(skeleton: &Skeleton, module: &str, file: &syn::File) -> BTreeSet<String> {
+    let mut roots: BTreeSet<String> = skeleton.modules.iter().map(|m| m.name.clone()).collect();
+    roots.extend(["js".to_string(), "thrown".to_string()]);
+    if let Some(m) = skeleton.modules.iter().find(|m| m.name == module)
+        && let Ok(header) = syn::parse_file(&m.header)
+    {
+        for item in &header.items {
+            if let syn::Item::Use(u) = item {
+                use_names(&u.tree, &mut roots);
+            }
+        }
+    }
+    for item in &file.items {
+        if let syn::Item::Use(u) = item {
+            use_names(&u.tree, &mut roots);
+        }
+    }
+    roots
+}
+
+fn use_names(tree: &syn::UseTree, out: &mut BTreeSet<String>) {
+    match tree {
+        syn::UseTree::Path(p) => use_names(&p.tree, out),
+        syn::UseTree::Name(n) => {
+            out.insert(n.ident.to_string());
+        }
+        syn::UseTree::Rename(r) => {
+            out.insert(r.rename.to_string());
+        }
+        syn::UseTree::Glob(_) => {}
+        syn::UseTree::Group(g) => {
+            for t in &g.items {
+                use_names(t, out);
+            }
+        }
+    }
+}
+
+/// Names a module has before any answer: the skeleton's imports and
+/// declarations, and its free functions.
+fn in_scope(skeleton: &Skeleton, module: &str) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    if let Some(m) = skeleton.modules.iter().find(|m| m.name == module)
+        && let Ok(header) = syn::parse_file(&m.header)
+    {
+        for item in &header.items {
+            match item {
+                syn::Item::Use(u) => use_names(&u.tree, &mut names),
+                syn::Item::Struct(s) => {
+                    names.insert(s.ident.to_string());
+                }
+                syn::Item::Enum(e) => {
+                    names.insert(e.ident.to_string());
+                }
+                syn::Item::Type(t) => {
+                    names.insert(t.ident.to_string());
+                }
+                syn::Item::Const(c) => {
+                    names.insert(c.ident.to_string());
+                }
+                syn::Item::Fn(f) => {
+                    names.insert(f.sig.ident.to_string());
+                }
+                _ => {}
+            }
+        }
+    }
+    for slot in skeleton.module_slots(module) {
+        if slot.owner.is_none() {
+            names.insert(slot.name.clone());
+        }
+    }
+    names
+}
+
+/// Splits a `use` tree into one `use` line per imported name, with the
+/// name it brings in (`None` for `*` and `as _`).
+fn flatten_use(
+    tree: &syn::UseTree,
+    prefix: &mut Vec<String>,
+    out: &mut Vec<(String, Option<String>)>,
+) {
+    let join = |prefix: &[String], last: Option<&str>| {
+        let mut parts: Vec<&str> = prefix.iter().map(String::as_str).collect();
+        if let Some(last) = last {
+            parts.push(last);
+        }
+        parts.join("::")
+    };
+    match tree {
+        syn::UseTree::Path(p) => {
+            prefix.push(p.ident.to_string());
+            flatten_use(&p.tree, prefix, out);
+            prefix.pop();
+        }
+        syn::UseTree::Name(n) => {
+            let ident = n.ident.to_string();
+            if ident == "self" {
+                out.push((
+                    format!("use {};", join(prefix, None)),
+                    prefix.last().cloned(),
+                ));
+            } else {
+                out.push((format!("use {};", join(prefix, Some(&ident))), Some(ident)));
+            }
+        }
+        syn::UseTree::Rename(r) => {
+            let ident = r.ident.to_string();
+            let path = if ident == "self" {
+                join(prefix, None)
+            } else {
+                join(prefix, Some(&ident))
+            };
+            let rename = r.rename.to_string();
+            let name = (rename != "_").then(|| rename.clone());
+            out.push((format!("use {path} as {rename};"), name));
+        }
+        syn::UseTree::Glob(_) => out.push((format!("use {};", join(prefix, Some("*"))), None)),
+        syn::UseTree::Group(g) => {
+            for t in &g.items {
+                flatten_use(t, prefix, out);
+            }
+        }
+    }
+}
+
+/// The name a one-name `use` line brings in.
+pub fn use_leaf_name(line: &str) -> Option<String> {
+    let item: syn::ItemUse = syn::parse_str(line).ok()?;
+    let mut leaves = Vec::new();
+    flatten_use(&item.tree, &mut Vec::new(), &mut leaves);
+    match leaves.as_slice() {
+        [(_, name)] => name.clone(),
+        _ => None,
+    }
+}
+
+struct Reader<'a> {
+    ask: &'a Ask<'a>,
+    module: &'a str,
+    code: &'a str,
+    local_roots: BTreeSet<String>,
+    in_scope: BTreeSet<String>,
+}
+
+impl Reader<'_> {
+    /// The item's text as the model wrote it, with the indentation of an
+    /// item nested in an `impl` block taken off.
+    fn text_of(&self, tokens: TokenStream) -> Option<String> {
+        let mut iter = tokens.into_iter();
+        let first = iter.next()?;
+        let last = iter.last().unwrap_or_else(|| first.clone());
+        let start = first.span().start();
+        let text = slice_lines(self.code, start, last.span().end())?;
+        let indent = self
+            .code
+            .lines()
+            .nth(start.line.saturating_sub(1))
+            .map(|line| {
+                line.chars()
+                    .take_while(|c| *c == ' ')
+                    .count()
+                    .min(start.column)
+            })
+            .unwrap_or(0);
+        let mut out = String::new();
+        for (i, line) in text.split_inclusive('\n').enumerate() {
+            if i == 0 {
+                out.push_str(line);
+                continue;
+            }
+            let spaces = line.chars().take_while(|c| *c == ' ').count().min(indent);
+            out.push_str(&line[spaces..]);
+        }
+        Some(out)
+    }
+
+    /// Whether code in this module may write files: some function of the
+    /// module comes from TypeScript that writes files.
+    fn module_writes(&self) -> bool {
+        self.ask
+            .skeleton
+            .module_slots(self.module)
+            .iter()
+            .any(|s| s.writes_files)
+    }
+
+    fn item(&self, item: &syn::Item, answer: &mut Answer) {
+        match item {
+            syn::Item::Use(u) => {
+                let problems = self.check(u.to_token_stream(), self.module_writes());
+                let mut extra = Vec::new();
+                use_problems(&u.tree, &mut Vec::new(), &mut extra);
+                if problems.is_empty() && extra.is_empty() {
+                    // One line per imported name; names the module already
+                    // has (the skeleton's imports, its own items) are left
+                    // out.
+                    let mut prefix = Vec::new();
+                    if u.leading_colon.is_some() {
+                        prefix.push(String::new());
+                    }
+                    let mut leaves = Vec::new();
+                    flatten_use(&u.tree, &mut prefix, &mut leaves);
+                    for (line, name) in leaves {
+                        let taken = name.as_ref().is_some_and(|n| {
+                            self.in_scope.contains(n)
+                                || answer.uses.iter().any(|(m, l)| {
+                                    m == self.module && use_leaf_name(l).as_ref() == Some(n)
+                                })
+                        });
+                        if !taken {
+                            answer.uses.push((self.module.to_string(), line));
+                        }
+                    }
+                } else {
+                    for message in problems.into_iter().chain(extra) {
+                        answer.problems.push(Problem { id: None, message });
+                    }
+                }
+            }
+            syn::Item::Fn(f) => {
+                let name = f.sig.ident.to_string();
+                let slot = self
+                    .ask
+                    .skeleton
+                    .module_slots(self.module)
+                    .into_iter()
+                    .find(|s| s.owner.is_none() && s.name == name);
+                match slot {
+                    Some(slot) => self.slot_fn(slot, &f.vis, &f.sig, f.to_token_stream(), answer),
+                    None => self.helper(format!("fn {name}"), item.to_token_stream(), answer),
+                }
+            }
+            syn::Item::Impl(imp) => self.impl_block(imp, answer),
+            syn::Item::Struct(s) => self.helper(
+                format!("struct {}", s.ident),
+                item.to_token_stream(),
+                answer,
+            ),
+            syn::Item::Enum(e) => {
+                self.helper(format!("enum {}", e.ident), item.to_token_stream(), answer)
+            }
+            syn::Item::Type(t) => {
+                self.helper(format!("type {}", t.ident), item.to_token_stream(), answer)
+            }
+            syn::Item::Const(c) => {
+                self.helper(format!("const {}", c.ident), item.to_token_stream(), answer)
+            }
+            syn::Item::Trait(t) => {
+                self.helper(format!("trait {}", t.ident), item.to_token_stream(), answer)
+            }
+            syn::Item::Static(s) if matches!(s.mutability, syn::StaticMutability::None) => self
+                .helper(
+                    format!("static {}", s.ident),
+                    item.to_token_stream(),
+                    answer,
+                ),
+            other => answer.problems.push(Problem {
+                id: None,
+                message: format!(
+                    "함수, use, 보조 타입, 상수, impl 블록 말고는 받지 않습니다: {}",
+                    item_kind(other)
+                ),
+            }),
+        }
+    }
+
+    fn helper(&self, key: String, tokens: TokenStream, answer: &mut Answer) {
+        let id = format!("{}::{key}", self.module);
+        let problems = self.check(tokens.clone(), self.module_writes());
+        if !problems.is_empty() {
+            for message in problems {
+                answer.problems.push(Problem {
+                    id: Some(id.clone()),
+                    message,
+                });
+            }
+            return;
+        }
+        if let Some(text) = self.text_of(tokens) {
+            answer.items.push((self.module.to_string(), key, text));
+        }
+    }
+
+    fn impl_block(&self, imp: &syn::ItemImpl, answer: &mut Answer) {
+        let self_name = match &*imp.self_ty {
+            syn::Type::Path(p) if p.qself.is_none() && p.path.segments.len() == 1 => {
+                Some(p.path.segments[0].ident.to_string())
+            }
+            _ => None,
+        };
+        let known = self_name.as_ref().is_some_and(|name| {
+            self.ask
+                .skeleton
+                .module_slots(self.module)
+                .iter()
+                .any(|s| s.owner.as_deref() == Some(name))
+                || self
+                    .ask
+                    .skeleton
+                    .modules
+                    .iter()
+                    .find(|m| m.name == self.module)
+                    .is_some_and(|m| declares_type(&m.header, name))
+        });
+        if imp.trait_.is_some() || !known || !imp.generics.params.is_empty() {
+            // A trait impl, or an impl of the answer's own helper type: one
+            // helper item.
+            let ty = imp.self_ty.to_token_stream().to_string();
+            let key = match &imp.trait_ {
+                Some((_, path, _)) => format!(
+                    "impl {} for {ty}",
+                    path.to_token_stream().to_string().replace(' ', "")
+                ),
+                None => format!("impl {ty}"),
+            };
+            if imp.trait_.is_some() && known {
+                answer.problems.push(Problem {
+                    id: None,
+                    message: format!(
+                        "뼈대가 정한 타입에는 트레이트 구현을 더할 수 없습니다: {key}"
+                    ),
+                });
+                return;
+            }
+            self.helper(key, imp.to_token_stream(), answer);
+            return;
+        }
+        let owner = self_name.expect("known types have a name");
+        for impl_item in &imp.items {
+            let syn::ImplItem::Fn(f) = impl_item else {
+                answer.problems.push(Problem {
+                    id: None,
+                    message: format!("impl {owner} 블록에는 함수만 둘 수 있습니다"),
+                });
+                continue;
+            };
+            let name = f.sig.ident.to_string();
+            let slot = self
+                .ask
+                .skeleton
+                .module_slots(self.module)
+                .into_iter()
+                .find(|s| s.owner.as_deref() == Some(owner.as_str()) && s.name == name);
+            match slot {
+                Some(slot) => self.slot_fn(slot, &f.vis, &f.sig, f.to_token_stream(), answer),
+                None => {
+                    let id = format!("{}::{owner}::{name}", self.module);
+                    let problems = self.check(f.to_token_stream(), self.module_writes());
+                    if !problems.is_empty() {
+                        for message in problems {
+                            answer.problems.push(Problem {
+                                id: Some(id.clone()),
+                                message,
+                            });
+                        }
+                        continue;
+                    }
+                    if let Some(text) = self.text_of(f.to_token_stream()) {
+                        answer
+                            .methods
+                            .push((self.module.to_string(), owner.clone(), name, text));
+                    }
+                }
+            }
+        }
+    }
+
+    fn slot_fn(
+        &self,
+        slot: &Slot,
+        vis: &syn::Visibility,
+        sig: &syn::Signature,
+        tokens: TokenStream,
+        answer: &mut Answer,
+    ) {
+        let refuse = |answer: &mut Answer, message: String| {
+            answer.problems.push(Problem {
+                id: Some(slot.id.clone()),
+                message,
+            });
+        };
+        if slot.rule_body.is_some() {
+            refuse(answer, "규칙이 쓴 함수라 바꿀 수 없습니다".into());
+            return;
+        }
+        if !self.ask.wanted.contains(&slot.id) {
+            refuse(answer, "이번에 묻지 않은 함수입니다".into());
+            return;
+        }
+        if let Some(rule) = &slot.signature {
+            match same_signature(rule, sig) {
+                Ok(()) => {}
+                Err(got) => {
+                    refuse(
+                        answer,
+                        format!("시그니처가 뼈대와 다릅니다. 뼈대: `{rule}` 응답: `{got}`"),
+                    );
+                    return;
+                }
+            }
+        }
+        let problems = self.check(tokens.clone(), slot.writes_files);
+        if !problems.is_empty() {
+            for message in problems {
+                refuse(answer, message);
+            }
+            return;
+        }
+        let Some(mut text) = self.text_of(tokens) else {
+            refuse(answer, "함수 원문을 찾지 못했습니다".into());
+            return;
+        };
+        if matches!(vis, syn::Visibility::Inherited) {
+            text = make_pub(&text, sig);
+        }
+        answer.functions.push((slot.id.clone(), text));
+    }
+
+    /// Problems in the tokens of one item.
+    fn check(&self, tokens: TokenStream, writes_files: bool) -> Vec<String> {
+        let mut flat = Vec::new();
+        flatten(tokens, &mut flat);
+        let mut problems = BTreeSet::new();
+        for (i, token) in flat.iter().enumerate() {
+            let Tok::Ident(word) = token else { continue };
+            match word.as_str() {
+                "unsafe" => {
+                    problems.insert("unsafe를 쓸 수 없습니다".to_string());
+                }
+                "extern" => {
+                    problems.insert("extern을 쓸 수 없습니다".to_string());
+                }
+                w if NETWORK_NAMES.contains(&w) => {
+                    problems.insert(format!("네트워크를 쓸 수 없습니다: {w}"));
+                }
+                w if !writes_files && FILE_WRITE_NAMES.contains(&w) => {
+                    problems.insert(format!(
+                        "원본 TypeScript 함수가 파일을 쓰지 않으므로 파일을 쓰거나 지울 수 없습니다: {w}"
+                    ));
+                }
+                _ => {}
+            }
+            // A path starts at an identifier not preceded by `::`.
+            let starts = i == 0 || !matches!(flat[i - 1], Tok::PathSep);
+            if !starts {
+                continue;
+            }
+            let mut path = vec![word.clone()];
+            let mut j = i + 1;
+            while let (Some(Tok::PathSep), Some(Tok::Ident(next))) = (flat.get(j), flat.get(j + 1))
+            {
+                path.push(next.clone());
+                j += 2;
+            }
+            self.check_path(&path, writes_files, &mut problems);
+        }
+        // `::name` at the start of a path.
+        for (i, token) in flat.iter().enumerate() {
+            if let (Tok::PathSep, Some(Tok::Ident(name))) = (token, flat.get(i + 1)) {
+                let after_ident =
+                    i > 0 && matches!(flat[i - 1], Tok::Ident(_) | Tok::Close | Tok::Gt);
+                if !after_ident
+                    && !ALLOWED_CRATES.contains(&name.as_str())
+                    && !["std", "core", "alloc"].contains(&name.as_str())
+                {
+                    problems.insert(format!(
+                        "허용 목록 밖의 크레이트를 쓸 수 없습니다: ::{name}"
+                    ));
+                }
+            }
+        }
+        problems.into_iter().collect()
+    }
+
+    fn check_path(&self, path: &[String], writes_files: bool, problems: &mut BTreeSet<String>) {
+        if path.len() < 2 {
+            return;
+        }
+        let root = path[0].as_str();
+        let lowercase = root.starts_with(|c: char| c.is_ascii_lowercase() || c == '_');
+        if lowercase
+            && !STD_ROOTS.contains(&root)
+            && !PRIMITIVES.contains(&root)
+            && !ALLOWED_CRATES.contains(&root)
+            && !self.local_roots.contains(root)
+        {
+            problems.insert(format!(
+                "허용 목록 밖의 크레이트나 모르는 모듈을 쓸 수 없습니다: {}",
+                path.join("::")
+            ));
+        }
+        for pair in path.windows(2) {
+            let (a, b) = (pair[0].as_str(), pair[1].as_str());
+            if a == "process" && !ALLOWED_PROCESS_ITEMS.contains(&b) {
+                problems.insert(format!(
+                    "프로세스를 실행하는 std::process 항목은 쓸 수 없습니다: process::{b}"
+                ));
+            }
+            if (a == "std" || a == "core") && b == "net" {
+                problems.insert("네트워크(std::net)를 쓸 수 없습니다".to_string());
+            }
+            if !writes_files && FILE_WRITE_PATHS.contains(&(a, b)) {
+                problems.insert(format!(
+                    "원본 TypeScript 함수가 파일을 쓰지 않으므로 파일을 쓸 수 없습니다: {a}::{b}"
+                ));
+            }
+        }
+    }
+}
+
+/// `use std::process::*` and `use std::process::{Command}` style imports.
+fn use_problems(tree: &syn::UseTree, prefix: &mut Vec<String>, problems: &mut Vec<String>) {
+    match tree {
+        syn::UseTree::Path(p) => {
+            prefix.push(p.ident.to_string());
+            use_problems(&p.tree, prefix, problems);
+            prefix.pop();
+        }
+        syn::UseTree::Name(n) => {
+            if prefix.last().is_some_and(|l| l == "process")
+                && !ALLOWED_PROCESS_ITEMS.contains(&n.ident.to_string().as_str())
+            {
+                problems.push(format!(
+                    "프로세스를 실행하는 std::process 항목은 쓸 수 없습니다: {}",
+                    n.ident
+                ));
+            }
+        }
+        syn::UseTree::Rename(r) => {
+            if prefix.last().is_some_and(|l| l == "process")
+                && !ALLOWED_PROCESS_ITEMS.contains(&r.ident.to_string().as_str())
+            {
+                problems.push(format!(
+                    "프로세스를 실행하는 std::process 항목은 쓸 수 없습니다: {}",
+                    r.ident
+                ));
+            }
+        }
+        syn::UseTree::Glob(_) => {
+            if prefix.last().is_some_and(|l| l == "process" || l == "net") {
+                problems.push(format!("{}::*는 쓸 수 없습니다", prefix.join("::")));
+            }
+        }
+        syn::UseTree::Group(g) => {
+            for t in &g.items {
+                use_problems(t, prefix, problems);
+            }
+        }
+    }
+}
+
+fn declares_type(header: &str, name: &str) -> bool {
+    ["struct", "enum", "type"].iter().any(|kw| {
+        header.contains(&format!("pub {kw} {name} "))
+            || header.contains(&format!("pub {kw} {name}<"))
+    })
+}
+
+fn item_kind(item: &syn::Item) -> &'static str {
+    match item {
+        syn::Item::Mod(_) => "mod",
+        syn::Item::Macro(_) => "매크로 정의나 호출",
+        syn::Item::ExternCrate(_) => "extern crate",
+        syn::Item::ForeignMod(_) => "extern 블록",
+        syn::Item::Union(_) => "union",
+        syn::Item::Static(_) => "static mut",
+        syn::Item::TraitAlias(_) => "trait alias",
+        _ => "알 수 없는 항목",
+    }
+}
+
+/// `fn` written without `pub` gets it, so other modules can call it.
+fn make_pub(text: &str, sig: &syn::Signature) -> String {
+    let _ = sig;
+    // The signature starts after attributes; find the `fn` keyword that
+    // begins it (the first one outside attributes and comments).
+    let mut out = String::new();
+    let mut done = false;
+    for line in text.split_inclusive('\n') {
+        if !done {
+            let trimmed = line.trim_start();
+            if !(trimmed.starts_with("#[") || trimmed.starts_with("//")) {
+                let indent = &line[..line.len() - trimmed.len()];
+                if let Some(rest) = trimmed.strip_prefix("fn ") {
+                    out.push_str(indent);
+                    out.push_str("pub fn ");
+                    out.push_str(rest);
+                    done = true;
+                    continue;
+                }
+                for q in ["const fn ", "async fn "] {
+                    if trimmed.starts_with(q) {
+                        out.push_str(indent);
+                        out.push_str("pub ");
+                        out.push_str(trimmed);
+                        done = true;
+                        break;
+                    }
+                }
+                if done {
+                    continue;
+                }
+            }
+        }
+        out.push_str(line);
+    }
+    if done { out } else { format!("pub {text}") }
+}
+
+/// Compares an answer's signature with the rules' one token by token,
+/// visibility aside and with every path cut to its last segment
+/// (`crate::cli::SortKey` and an imported `SortKey`, `regex::Regex` and
+/// `Regex` are the same type). Returns the answer's signature when they
+/// differ.
+pub fn same_signature(rule: &str, got: &syn::Signature) -> Result<(), String> {
+    let normal = |sig: &syn::Signature| {
+        let mut out = Vec::new();
+        last_segments(sig.to_token_stream(), &mut out);
+        out.join(" ")
+    };
+    let parsed: Result<syn::ItemFn, _> = syn::parse_str(&format!("{rule} {{}}"));
+    match parsed {
+        Ok(rule_fn) if normal(&rule_fn.sig) == normal(got) => Ok(()),
+        _ => Err(crate::skeleton::squash(&got.to_token_stream().to_string())),
+    }
+}
+
+/// Token texts with path prefixes (`a::b::`) and leading `::` left out.
+fn last_segments(tokens: TokenStream, out: &mut Vec<String>) {
+    let trees: Vec<TokenTree> = tokens.into_iter().collect();
+    let is_sep = |i: usize| {
+        matches!((trees.get(i), trees.get(i + 1)),
+            (Some(TokenTree::Punct(a)), Some(TokenTree::Punct(b)))
+                if a.as_char() == ':' && a.spacing() == Spacing::Joint && b.as_char() == ':')
+    };
+    let mut i = 0;
+    while i < trees.len() {
+        if is_sep(i) {
+            i += 2;
+            continue;
+        }
+        match &trees[i] {
+            TokenTree::Ident(_) if is_sep(i + 1) => {
+                i += 1;
+                continue;
+            }
+            TokenTree::Group(group) => {
+                let (open, close) = match group.delimiter() {
+                    Delimiter::Parenthesis => ("(", ")"),
+                    Delimiter::Bracket => ("[", "]"),
+                    Delimiter::Brace => ("{", "}"),
+                    Delimiter::None => ("", ""),
+                };
+                out.push(open.to_string());
+                last_segments(group.stream(), out);
+                out.push(close.to_string());
+            }
+            other => out.push(other.to_string()),
+        }
+        i += 1;
+    }
+}
+
+/// Tokens as a flat list, enough to follow paths.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Tok {
+    Ident(String),
+    /// `::`
+    PathSep,
+    /// The end of a bracketed group.
+    Close,
+    /// `>` (closing generic arguments, as in `Vec::<u8>::new`).
+    Gt,
+    Other,
+}
+
+fn flatten(tokens: TokenStream, out: &mut Vec<Tok>) {
+    let mut iter = tokens.into_iter().peekable();
+    while let Some(tree) = iter.next() {
+        match tree {
+            TokenTree::Ident(ident) => out.push(Tok::Ident(ident.to_string())),
+            TokenTree::Punct(p) if p.as_char() == ':' && p.spacing() == Spacing::Joint => {
+                if let Some(TokenTree::Punct(next)) = iter.peek()
+                    && next.as_char() == ':'
+                {
+                    iter.next();
+                    out.push(Tok::PathSep);
+                } else {
+                    out.push(Tok::Other);
+                }
+            }
+            TokenTree::Punct(p) if p.as_char() == '>' => out.push(Tok::Gt),
+            TokenTree::Punct(_) | TokenTree::Literal(_) => out.push(Tok::Other),
+            TokenTree::Group(group) => {
+                if group.delimiter() != Delimiter::None {
+                    out.push(Tok::Other);
+                }
+                flatten(group.stream(), out);
+                out.push(Tok::Close);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
