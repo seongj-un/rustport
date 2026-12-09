@@ -799,6 +799,23 @@ fn an_alias_of_an_open_container_is_filled_from_the_run() {
             && seen.contains("Int"),
         "{seen}"
     );
+    // PR #38 review: the alias leaves the hint, so the notes say so.
+    for (what, alias) in [
+        ("매개변수 rows의 힌트", "Rows"),
+        ("매개변수 seen의 힌트", "Counts"),
+        ("반환 힌트", "Rows"),
+    ] {
+        let found = program
+            .notes
+            .iter()
+            .filter(|n| {
+                n.contains(what)
+                    && n.contains("빠진 원소 타입을 실행 중 관찰로 채웁니다")
+                    && n.ends_with(&format!("(타입 별칭 {alias}를 펼친 타입으로)"))
+            })
+            .count();
+        assert_eq!(found, 1, "{what}: {:?}", program.notes);
+    }
 }
 
 /// Issue #35 (Momus on PR #33): an alias inside a hint (`Pair | None`,

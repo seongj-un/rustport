@@ -2334,7 +2334,10 @@ def apply_observations(program, observed, scopes, modules):
             if is_unknown(p["ty"]):
                 p["ty"] = ty
             elif needs_detail(p["ty"], aliases):
-                p["ty"] = fill_detail(p["ty"], ty, aliases)
+                filled = fill_detail(p["ty"], ty, aliases)
+                if words := alias_words(p["ty"], filled, aliases):
+                    notes.append(f"{rel}: {qualname}: 매개변수 {p['name']}의 힌트에 빠진 원소 타입을 실행 중 관찰로 채웁니다{words}")
+                p["ty"] = filled
             elif (wide := widened(p["ty"], ty, aliases)) is not None:
                 words = alias_words(p["ty"], wide, aliases)
                 p["ty"] = wide
@@ -2348,7 +2351,10 @@ def apply_observations(program, observed, scopes, modules):
             if is_unknown(fn["returns"]):
                 fn["returns"] = {"kind": "void"} if ty.get("kind") == "null" else ty
             elif needs_detail(fn["returns"], aliases):
-                fn["returns"] = fill_detail(fn["returns"], ty, aliases)
+                filled = fill_detail(fn["returns"], ty, aliases)
+                if words := alias_words(fn["returns"], filled, aliases):
+                    notes.append(f"{rel}: {qualname}: 반환 힌트에 빠진 원소 타입을 실행 중 관찰로 채웁니다{words}")
+                fn["returns"] = filled
             elif fn["returns"].get("kind") == "void" and ty.get("kind") != "null":
                 notes.append(f"{rel}: {qualname}: 반환 힌트와 실행 중 관찰({', '.join(names)})이 다릅니다. 힌트를 따릅니다")
             elif fn["returns"].get("kind") != "void" and (wide := widened(fn["returns"], ty, aliases)) is not None:
@@ -2365,7 +2371,10 @@ def apply_observations(program, observed, scopes, modules):
                 continue
             ty = observed.ty(names, scopes[rel])
             if needs_detail(field["ty"], aliases):
-                field["ty"] = fill_detail(field["ty"], ty, aliases)
+                filled = fill_detail(field["ty"], ty, aliases)
+                if words := alias_words(field["ty"], filled, aliases):
+                    notes.append(f"{rel}: {name}.{field['name']}의 힌트에 빠진 원소 타입을 실행 중 관찰로 채웁니다{words}")
+                field["ty"] = filled
             elif (wide := widened(field["ty"], ty, aliases)) is not None:
                 words = alias_words(field["ty"], wide, aliases)
                 field["ty"] = wide

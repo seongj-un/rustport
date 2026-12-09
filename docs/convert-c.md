@@ -43,7 +43,7 @@ c2rust의 번역은 프롬프트에 들어가므로 녹화의 키가 됩니다. 
    - 프로토타입과 시스템 헤더의 선언은 넣지 않습니다.
    - C 타입은 `c_int`(폭, 부호, 쓴 이름), `c_float`, `c_pointer`(가리키는 쪽이 `const`인지), `c_array`(크기, `[]`는 `null`)입니다. `FILE`은 `runtime`입니다.
    - `typedef struct { ... } point;`는 구조체 `point` 하나가 됩니다. `typedef struct rect rect;`도 마찬가지입니다.
-   - `main`이 있는 파일이 `entry`입니다. 파일별 `#define`(include guard 빼고)은 `macros`에, 프로젝트 헤더 `#include "..."`는 `imports`에 남습니다. 모듈의 파일이 직접 또는 다른 프로젝트 헤더를 거쳐 include하는 프로젝트 파일은 해석한 경로로 `includes`에 처음 만난 순서대로 남습니다(자기 파일 빼고, 모듈당 64개까지, 넘으면 안내). 프롬프트가 이 목록의 파일을 보여 줍니다(issue #37).
+   - `main`이 있는 파일이 `entry`입니다. 파일별 `#define`(include guard 빼고)은 `macros`에, 프로젝트 헤더 `#include "..."`는 `imports`에 남습니다. 모듈의 파일이 직접 또는 다른 프로젝트 헤더를 거쳐 include하는 프로젝트 파일은 해석한 경로로 `includes`에 처음 만난 순서대로 남습니다(자기 파일 빼고, 모듈당 64개와 합쳐 1MiB까지, 넘으면 안내). 프롬프트가 이 목록의 파일을 보여 줍니다(issue #37).
    - clang은 위치의 파일 이름을 바뀔 때만 출력합니다. 그래서 `clang::Walker`가 트리를 글자 순서대로 따라가며 파일을 기억합니다.
 3. **뼈대(규칙)** `src/skeleton/c_rules.rs`: 아래 "뼈대 규칙"
 4. **런타임** `src/skeleton/runtime_c/mod.rs`: 생성 크레이트에 `src/c.rs`로 그대로 복사합니다. 아래 "런타임"

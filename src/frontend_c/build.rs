@@ -496,6 +496,9 @@ fn project_file(raw: &str, sources: &BTreeMap<String, String>) -> Option<String>
 /// Most project files one module's prompts show besides its own; the rest
 /// is left out with a note (issue #37).
 const MAX_INCLUDED_FILES: usize = 64;
+/// Most bytes of those files together (one source file's cap in
+/// `convert`), so the prompt stays bounded (PR #38 review).
+const MAX_INCLUDED_BYTES: usize = 1024 * 1024;
 
 /// The project files the module's own files (`calc.c`, `calc.h`) include,
 /// directly or through other project headers (`main.c` -> `calc.h` ->
@@ -503,7 +506,8 @@ const MAX_INCLUDED_FILES: usize = 64;
 /// files: what its prompts show besides its source. Every resolved
 /// `#include "..."` counts, whether or not the frontend makes an item of
 /// anything in it: a header of `#define`s and prototypes has none (issue
-/// #37). The bool says [`MAX_INCLUDED_FILES`] cut the list.
+/// #37). The bool says [`MAX_INCLUDED_FILES`] or [`MAX_INCLUDED_BYTES`]
+/// cut the list.
 fn project_includes(
     read: &[String],
     module: &str,
@@ -516,6 +520,7 @@ fn project_includes(
         .cloned()
         .collect();
     let mut found = Vec::new();
+    let mut bytes = 0;
     let mut at = 0;
     while at < queue.len() {
         let file = queue[at].clone();
@@ -527,9 +532,11 @@ fn project_includes(
             if queue.contains(&path) {
                 continue;
             }
-            if found.len() == MAX_INCLUDED_FILES {
+            let size = sources.get(&path).map_or(0, String::len);
+            if found.len() == MAX_INCLUDED_FILES || bytes + size > MAX_INCLUDED_BYTES {
                 return (found, true);
             }
+            bytes += size;
             queue.push(path.clone());
             found.push(path);
         }
@@ -719,7 +726,8 @@ pub fn program(units: &[Unit], sources: &BTreeMap<String, String>, c_files: &[St
     }
     for file in cut {
         notes.push(format!(
-            "{file}: include하는 프로젝트 파일이 {MAX_INCLUDED_FILES}개를 넘어 프롬프트에는 처음 {MAX_INCLUDED_FILES}개만 넣습니다"
+            "{file}: include하는 프로젝트 파일이 {MAX_INCLUDED_FILES}개나 합쳐 {}KiB를 넘어 프롬프트에는 그 앞까지만 넣습니다",
+            MAX_INCLUDED_BYTES / 1024
         ));
     }
     Program {
@@ -1674,6 +1682,19 @@ mod tests {
             found[MAX_INCLUDED_FILES - 1],
             format!("h{}.h", MAX_INCLUDED_FILES - 1)
         );
+        // Bytes: three headers of 400 KiB, the third past the cap.
+        let big = "x".repeat(400 * 1024);
+        add(
+            &mut sources,
+            "main.c",
+            "#include \"b1.h\"\n#include \"b2.h\"\n#include \"b3.h\"\n",
+        );
+        for name in ["b1.h", "b2.h", "b3.h"] {
+            add(&mut sources, name, &big);
+        }
+        let (found, cut) = project_includes(&["main.c".to_string()], "main.c", &c_files, &sources);
+        assert!(cut);
+        assert_eq!(found, ["b1.h", "b2.h"]);
     }
 
     #[test]
