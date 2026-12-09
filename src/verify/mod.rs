@@ -45,6 +45,77 @@ const FEEDBACK_OUTPUT_CHARS: usize = 3000;
 /// Compiler messages kept per function.
 const ERRORS_PER_FUNCTION: usize = 6;
 
+/// The file `--record-llm` writes next to the recordings: what the
+/// prompts depended on besides the source (issue #35). `convert --replay`
+/// reads it to stop at once when this run would make other prompts.
+pub const RECORDING_INFO: &str = "rustport-recording.json";
+/// Largest recording info file read.
+const RECORDING_INFO_MAX_BYTES: u64 = 64 * 1024;
+
+/// What [`RECORDING_INFO`] holds.
+#[derive(Debug, Serialize, Deserialize)]
+struct RecordingInfo {
+    /// The frontend and its tools' versions (`clang 18.1.3, c2rust 없음`).
+    frontend: String,
+    /// C: how many functions had c2rust's translation in their prompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    c2rust_references: Option<usize>,
+}
+
+/// Writes [`RECORDING_INFO`] into the recording folder.
+fn write_recording_info(dir: &Path, input: &Input, skeleton: &Skeleton) -> Result<(), Error> {
+    let info = RecordingInfo {
+        frontend: input.program.frontend.clone(),
+        c2rust_references: skeleton.is_c().then_some(skeleton.references.len()),
+    };
+    let text = serde_json::to_string_pretty(&info).unwrap_or_default();
+    std::fs::create_dir_all(dir)
+        .and_then(|()| std::fs::write(dir.join(RECORDING_INFO), format!("{text}\n")))
+        .map_err(|e| {
+            Error::failed(format!(
+                "녹화 정보를 쓰지 못했습니다: {}: {e}",
+                show_path(&dir.join(RECORDING_INFO))
+            ))
+        })
+}
+
+/// `--replay`: stops before any request when the recording was made with
+/// c2rust's translations in the prompts and this run has none, or the
+/// other way round (issue #35). Such a run asks other prompts, and every
+/// one of them misses. A folder without [`RECORDING_INFO`] (recordings
+/// made before it) is not checked.
+pub fn check_recording(dir: &Path, input: &Input, skeleton: &Skeleton) -> Result<(), Error> {
+    let path = dir.join(RECORDING_INFO);
+    if !path.is_file() {
+        return Ok(());
+    }
+    let info: RecordingInfo = fsutil::read_capped(&path, RECORDING_INFO_MAX_BYTES)
+        .map_err(|e| e.to_string())
+        .and_then(|bytes| serde_json::from_slice(&bytes).map_err(|e| e.to_string()))
+        .map_err(|e| {
+            Error::usage(format!(
+                "녹화 정보를 읽지 못했습니다: {}: {e}",
+                show_path(&path)
+            ))
+        })?;
+    let (Some(recorded), true) = (info.c2rust_references, skeleton.is_c()) else {
+        return Ok(());
+    };
+    let now = skeleton.references.len();
+    let off = "RUSTPORT_C2RUST=/nonexistent/c2rust-transpile";
+    match (recorded > 0, now > 0) {
+        (false, true) => Err(Error::usage(format!(
+            "이 녹화는 c2rust 참고 없이 만들었습니다(녹화의 프런트엔드: {}). 지금은 c2rust가 함수 {now}개의 참고를 내서 프롬프트가 달라 재생되지 않습니다. {off}로 c2rust를 끄고 다시 실행하세요",
+            info.frontend
+        ))),
+        (true, false) => Err(Error::usage(format!(
+            "이 녹화는 c2rust 참고(함수 {recorded}개)와 함께 만들었습니다(녹화의 프런트엔드: {}). 지금은 c2rust 참고가 없어서(프런트엔드: {}) 재생되지 않습니다. c2rust-transpile을 PATH에 두거나 RUSTPORT_C2RUST로 지정하고 다시 실행하세요",
+            info.frontend, input.program.frontend
+        ))),
+        _ => Ok(()),
+    }
+}
+
 /// Runs the loop with `claude` (or the `--replay` recordings).
 pub fn run(
     input: &Input,
@@ -93,6 +164,9 @@ pub fn run_with(
     recorder: Option<ReplayBackend>,
     limits: Limits,
 ) -> Result<bool, Error> {
+    if let Some(recorder) = &recorder {
+        write_recording_info(recorder.dir(), input, skeleton)?;
+    }
     let mut llm = Llm::new(backend, &options.model, recorder, limits.max_calls)
         .with_system(prompt::system(skeleton));
     let mut state = State::default();
@@ -253,7 +327,9 @@ fn stop(state: &mut State, stop: Stop) {
     }
 }
 
-/// Step 1: every module's functions.
+/// Step 1: every module's functions, and (C) the types the rules left to
+/// the model: also in a header with no functions (`types.h`), whose
+/// module comes before the modules that include it.
 fn fill_all(ctx: &Ctx<'_>, llm: &mut Llm<'_>, state: &mut State) {
     for module in &ctx.skeleton.modules {
         let mut pending: Vec<&Slot> = ctx
@@ -262,9 +338,13 @@ fn fill_all(ctx: &Ctx<'_>, llm: &mut Llm<'_>, state: &mut State) {
             .into_iter()
             .filter(|s| s.rule_body.is_none())
             .collect();
+        let missing_types =
+            |filled: &Filled| prompt::missing_model_types(ctx.skeleton, filled, &module.name);
         let mut problems: Vec<Problem> = Vec::new();
         let mut attempt = 0;
-        while !pending.is_empty() && attempt <= ctx.limits.compile_retries {
+        while (!pending.is_empty() || !missing_types(&state.filled).is_empty())
+            && attempt <= ctx.limits.compile_retries
+        {
             let purpose = if attempt == 0 { "fill" } else { "retry" };
             let text = prompt::fill(
                 ctx.skeleton,
@@ -299,7 +379,26 @@ fn fill_all(ctx: &Ctx<'_>, llm: &mut Llm<'_>, state: &mut State) {
             let got = answer.accepted_ids();
             pending.retain(|s| !got.contains(&s.id));
             problems = answer.problems;
+            for (c_name, rust) in missing_types(&state.filled) {
+                problems.push(Problem {
+                    id: None,
+                    message: format!(
+                        "C `{c_name}`의 Rust 타입 `{rust}`을 정의하지 않았습니다. 이 모듈에 `pub struct {rust}`(필드도 `pub`)로 정의해 주세요"
+                    ),
+                });
+            }
             attempt += 1;
+        }
+        let undefined: Vec<String> = missing_types(&state.filled)
+            .into_iter()
+            .map(|(_, rust)| rust)
+            .collect();
+        if !undefined.is_empty() {
+            state.notes.push(format!(
+                "src/{}.rs: 모델이 정의하지 않은 타입: {}",
+                module.name,
+                undefined.join(", ")
+            ));
         }
         for slot in pending {
             let reason = problems
@@ -1046,9 +1145,17 @@ struct LlmReport<'a> {
 struct Report<'a> {
     schema_version: u32,
     package: String,
-    /// Python: the original's interpreter (path and version).
+    /// What the other reports say about the frontend (issue #35,
+    /// [`crate::convert::frontend_report`]): `frontend` with its tools'
+    /// versions (`typescript 6.0.3`, `python 3.12.3`, `clang 18.1.3, c2rust
+    /// 0.22.1` or `clang 18.1.3, c2rust 없음`), `frontend_notes`, and for
+    /// Python `python` (the original's interpreter) and the observed cases.
+    #[serde(flatten)]
+    frontend: serde_json::Map<String, serde_json::Value>,
+    /// C: how many functions had c2rust's translation in their prompt (0
+    /// when c2rust was missing or failed).
     #[serde(skip_serializing_if = "Option::is_none")]
-    python: Option<serde_json::Value>,
+    c2rust_references: Option<usize>,
     complete: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     stopped: Option<String>,
@@ -1148,7 +1255,11 @@ impl<'a> Report<'a> {
         Report {
             schema_version: 1,
             package: ctx.skeleton.package.clone(),
-            python: crate::convert::python_report(ctx.input),
+            frontend: match crate::convert::frontend_report(ctx.input) {
+                serde_json::Value::Object(map) => map,
+                _ => serde_json::Map::new(),
+            },
+            c2rust_references: ctx.skeleton.is_c().then_some(ctx.skeleton.references.len()),
             // A function left as `todo!()` is not converted, whether or not
             // a case calls it.
             complete: build_ok && cases_ok && counts.failed == 0,

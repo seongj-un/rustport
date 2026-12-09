@@ -920,6 +920,179 @@ fn python_conversion_input_and_prompts_leave_out_the_reference_crate() {
     }
 }
 
+/// issue #35 (Momus on PR #34): a C project whose struct with a pointer
+/// field lives in a header with no `.c` of its name. The loop asks for the
+/// type in the header's own prompt, before the modules that include the
+/// header, and again while an answer leaves it out; the modules then use
+/// it and the crate builds. Needs clang.
+#[test]
+fn a_type_in_a_c_header_alone_is_asked_for_first_and_the_crate_builds() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("headers");
+    copy_dir(&repo().join("tests/fixtures/c/headers"), &project);
+    let options = ConvertOptions {
+        project,
+        out: dir.path().join("headers-rs"),
+        lang: Some(rustport::lang::Lang::C),
+        model: "scripted".into(),
+        record_llm: None,
+        replay: None,
+        target_dir: Some(shared_target("convert-headers")),
+        skeleton_only: false,
+    };
+    let isolation = convert::isolation().unwrap();
+    let input = convert::read_input(&options.project, options.lang).unwrap();
+    convert::prepare_out(&options.out).unwrap();
+    let skeleton = rustport::skeleton::generate(&input.program, &input.package);
+    let no_type = "```rust\nconst UNUSED: i32 = 0;\n```";
+    let record = "```rust\n#[derive(Debug, Clone, Default)]\npub struct Record {\n    pub name: Vec<u8>,\n    pub hours: i32,\n}\n```";
+    let parse = "```rust\nuse crate::types::Record;\n\npub fn parse_hours(s: &[u8]) -> i32 {\n    c::atoi(s)\n}\n\npub fn total_hours(list: &[Record], count: i32) -> i32 {\n    list.iter().take(count.max(0) as usize).map(|r| r.hours).sum()\n}\n```";
+    let main = "```rust\nuse crate::types::Record;\n\npub fn main() -> i32 {\n    let list = vec![\n        Record { name: b\"a\".to_vec(), hours: 3 },\n        Record { name: b\"b\".to_vec(), hours: 4 },\n    ];\n    let n = total_hours(&list, 2) + parse_hours(b\"5\");\n    c::printf(b\"%d\\n\", &[Arg::Int(i64::from(n))]);\n    0\n}\n```";
+    let backend = Scripted::new(&[no_type, record, parse, main]);
+    let recordings = dir.path().join("rec");
+    let complete = rustport::verify::run_with(
+        &input,
+        &skeleton,
+        &options,
+        isolation,
+        &backend,
+        Some(rustport::llm::ReplayBackend::new(&recordings)),
+        rustport::fill::DEFAULT_LIMITS,
+    )
+    .unwrap();
+    // The recording says what its prompts depended on (issue #35): the
+    // frontend, and for C how many functions had c2rust's translation.
+    let info: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(recordings.join(rustport::verify::RECORDING_INFO)).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(info["frontend"], input.program.frontend.as_str(), "{info}");
+    assert_eq!(
+        info["c2rust_references"],
+        skeleton.references.len(),
+        "{info}"
+    );
+    let recorded = fs::read_dir(&recordings).unwrap().count();
+    assert_eq!(recorded, 5, "four answers and the info");
+    let report_text = fs::read_to_string(options.out.join("rustport-report.json")).unwrap();
+    let prompts = backend.prompts.borrow().clone();
+    assert_eq!(prompts.len(), 4, "{report_text}");
+    assert!(prompts[0].contains("Write these types of src/types.rs, converted from `types.h`:"));
+    assert!(prompts[0].contains("- type `Record` (C `struct record`)"));
+    assert!(
+        prompts[1].contains("C `struct record`의 Rust 타입 `Record`을 정의하지 않았습니다"),
+        "{}",
+        prompts[1]
+    );
+    assert!(prompts[2].contains("Write these functions of src/parse.rs"));
+    assert!(prompts[2].contains("pub struct Record"));
+    assert!(prompts[2].contains("C `types.h`:\n"));
+    assert!(prompts[3].contains("Write these functions of src/main_c.rs"));
+    let report: serde_json::Value = serde_json::from_str(&report_text).unwrap();
+    assert_eq!(report["build_ok"], true, "{report:#}");
+    assert_eq!(report["counts"]["failed"], 0, "{report:#}");
+    assert!(complete, "{report:#}");
+    let types = fs::read_to_string(options.out.join("src/types.rs")).unwrap();
+    assert!(types.contains("pub struct Record"), "{types}");
+}
+
+/// Issue #35 (Cassandra): a recording says whether c2rust's translations
+/// were in its prompts (`rustport-recording.json`); `--replay` stops
+/// before any request when this run would differ, and says how to match
+/// it. Folders without the file and other languages are not checked.
+/// Needs clang.
+#[test]
+fn a_recording_replays_only_with_c2rust_as_it_was_made() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let project = repo().join("tests/fixtures/c/headers");
+    let input = convert::read_input(&project, Some(rustport::lang::Lang::C)).unwrap();
+    let mut skeleton = rustport::skeleton::generate(&input.program, &input.package);
+    let info = |refs: usize| {
+        format!("{{\"frontend\": \"clang 18.1.3, c2rust 0.22.1\", \"c2rust_references\": {refs}}}")
+    };
+    let folder = |name: &str, text: Option<String>| {
+        let path = dir.path().join(name);
+        fs::create_dir_all(&path).unwrap();
+        if let Some(text) = text {
+            fs::write(path.join(rustport::verify::RECORDING_INFO), text).unwrap();
+        }
+        path
+    };
+    let without = folder("without", Some(info(0)));
+    let with = folder("with", Some(info(3)));
+    let old = folder("old", None);
+    let broken = folder("broken", Some("{".into()));
+    let check = |d: &Path, s: &rustport::skeleton::Skeleton| {
+        rustport::verify::check_recording(d, &input, s)
+    };
+    // This run without c2rust's references.
+    skeleton.references.clear();
+    assert!(check(&without, &skeleton).is_ok());
+    assert!(check(&old, &skeleton).is_ok());
+    let err = check(&with, &skeleton).unwrap_err();
+    assert_eq!(err.exit_code(), 2, "{err}");
+    assert!(
+        err.to_string()
+            .contains("c2rust 참고(함수 3개)와 함께 만들었습니다"),
+        "{err}"
+    );
+    // This run with them.
+    skeleton.references.insert(
+        "parse::parse_hours".into(),
+        "unsafe fn parse_hours() {}".into(),
+    );
+    assert!(check(&with, &skeleton).is_ok());
+    let err = check(&without, &skeleton).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("RUSTPORT_C2RUST=/nonexistent/c2rust-transpile로 c2rust를 끄고"),
+        "{err}"
+    );
+    assert!(
+        check(&broken, &skeleton)
+            .unwrap_err()
+            .to_string()
+            .contains("녹화 정보를 읽지 못했습니다")
+    );
+    // The command stops before it writes or asks anything: no report, no
+    // `.missed.json`. The committed wordstat recording was made without
+    // c2rust; one said to have had it does not replay with c2rust off.
+    let copy = dir.path().join("wordstat-rec");
+    copy_dir(&repo().join("tests/replay/c-wordstat"), &copy);
+    fs::write(copy.join(rustport::verify::RECORDING_INFO), info(23)).unwrap();
+    let out = dir.path().join("out");
+    let run = rustport()
+        .arg("convert")
+        .arg(repo().join("samples/c/wordstat"))
+        .arg("--out")
+        .arg(&out)
+        .arg("--replay")
+        .arg(&copy)
+        .env("RUSTPORT_C2RUST", "/nonexistent/c2rust-transpile")
+        .output()
+        .unwrap();
+    assert_eq!(run.status.code(), Some(2), "{}", stderr_text(&run));
+    assert!(
+        stderr_text(&run).contains("c2rust 참고(함수 23개)와 함께 만들었습니다"),
+        "{}",
+        stderr_text(&run)
+    );
+    assert!(!out.exists());
+    let missed = fs::read_dir(&copy)
+        .unwrap()
+        .filter(|e| {
+            e.as_ref()
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".missed.json")
+        })
+        .count();
+    assert_eq!(missed, 0);
+}
+
 /// C reads each module's own header too (its structs' fields), and still
 /// nothing of the reference crate. Needs clang.
 #[test]
@@ -992,6 +1165,14 @@ fn the_recorded_python_conversion_replays_and_passes_every_case() {
             .is_some_and(|v| v.starts_with("3.")),
         "{report_text}"
     );
+    // Issue #35: the frontend is in the report; c2rust only for C.
+    assert!(
+        report["frontend"]
+            .as_str()
+            .is_some_and(|f| f.starts_with("python ")),
+        "{report_text}"
+    );
+    assert!(report.get("c2rust_references").is_none());
     let calls = report["llm"]["calls"].as_u64().unwrap();
     assert!(calls > 0 && calls <= 40, "{calls}");
     let compare = rustport()
@@ -1059,6 +1240,32 @@ fn the_recorded_c_conversion_replays_and_passes_every_case() {
     assert_eq!(report["unsafe_count"], 0);
     assert_eq!(report["counts"]["failed"], 0);
     assert_eq!(report["llm"]["replay"], true);
+    // Issue #35: the report says c2rust was not used.
+    assert!(
+        report["frontend"]
+            .as_str()
+            .is_some_and(|f| f.starts_with("clang ") && f.ends_with("c2rust 없음")),
+        "{report_text}"
+    );
+    assert_eq!(report["c2rust_references"], 0, "{report_text}");
+    // Issue #35 (Cassandra): the real conversion also keeps the frontend's
+    // notes, in the report and on stdout (`qsort` is not stable).
+    let notes: Vec<&str> = report["frontend_notes"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|n| n.as_str()).collect())
+        .unwrap_or_default();
+    assert!(
+        notes.iter().any(|n| n.starts_with("qsort를 씁니다"))
+            && notes
+                .iter()
+                .any(|n| n.contains("c2rust-transpile을 찾지 못해")),
+        "{report_text}"
+    );
+    assert!(
+        stdout_text(&run).contains("  프런트엔드  qsort를 씁니다"),
+        "{}",
+        stdout_text(&run)
+    );
     let calls = report["llm"]["calls"].as_u64().unwrap();
     assert!(calls > 0 && calls <= 40, "{calls}");
     let compare = rustport()
@@ -1138,6 +1345,12 @@ fn the_recorded_conversion_replays_and_passes_every_case() {
     assert_eq!(report["unsafe_count"], 0);
     assert_eq!(report["counts"]["failed"], 0);
     assert_eq!(report["llm"]["replay"], true);
+    assert!(
+        report["frontend"]
+            .as_str()
+            .is_some_and(|f| f.starts_with("typescript ")),
+        "{report_text}"
+    );
     let calls = report["llm"]["calls"].as_u64().unwrap();
     assert!(calls > 0 && calls <= 40, "{calls}");
     // The crate stands on its own: `compare` passes it too.

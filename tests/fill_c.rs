@@ -251,3 +251,81 @@ fn a_signature_the_model_writes_reaches_the_modules_that_call_it() {
     let text = prompt::fill(&s, &filled, "strbuf", &sources, &rest, &[]);
     assert!(!text.contains("- type `Strbuf`"), "{text}");
 }
+
+/// `tests/fixtures/c/headers` as convert reads it: `types.h` has no `.c`
+/// of its name and holds a struct with a pointer field.
+fn headers() -> (Skeleton, BTreeMap<String, String>) {
+    let project = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/c/headers");
+    let input = rustport::convert::read_input(&project, Some(rustport::lang::Lang::C)).unwrap();
+    let skeleton = skeleton::generate(&input.program, "headers");
+    (skeleton, input.sources)
+}
+
+/// A type the rules leave to the model in a header with no functions
+/// (issue #35, Momus on PR #34): its module has no slot, so it is asked
+/// for in a prompt of its own, which comes before the modules that include
+/// the header. Every module's prompt shows the project headers it
+/// includes.
+#[test]
+fn a_type_in_a_header_alone_is_asked_for_in_its_own_prompt() {
+    let (s, sources) = headers();
+    let files: Vec<&str> = sources.keys().map(String::as_str).collect();
+    assert_eq!(files, ["main.c", "parse.c", "parse.h", "types.h"]);
+    let order: Vec<&str> = s.modules.iter().map(|m| m.name.as_str()).collect();
+    assert_eq!(order, ["types", "parse", "main_c"]);
+    assert!(s.module_slots("types").is_empty());
+    assert_eq!(
+        prompt::missing_model_types(&s, &Filled::default(), "types"),
+        [("struct record".to_string(), "Record".to_string())]
+    );
+    let text = prompt::fill(&s, &Filled::default(), "types", &sources, &[], &[]);
+    assert!(
+        text.contains("Write these types of src/types.rs, converted from `types.h`:\n- type `Record` (C `struct record`): define it in this answer"),
+        "{text}"
+    );
+    assert!(text.contains("C `types.h`:\n\n```c\n"));
+    assert!(text.contains("holding these types, plus any `impl` blocks"));
+    // The modules that include it: their own header and every included
+    // project header, once each.
+    let slots = s.module_slots("parse");
+    let text = prompt::fill(&s, &Filled::default(), "parse", &sources, &slots, &[]);
+    for file in ["parse.c", "parse.h", "types.h"] {
+        assert_eq!(text.matches(&format!("C `{file}`:\n")).count(), 1, "{file}");
+    }
+    // The header's `#define` value and struct fields reach the function
+    // that uses them (Cassandra on issue #35: `LIMIT 480` was only a name).
+    assert!(text.contains("#define MAX_RECORDS 8"), "{text}");
+    assert!(text.contains("    char *name;\n    int hours;"), "{text}");
+    let slots = s.module_slots("main_c");
+    let text = prompt::fill(&s, &Filled::default(), "main_c", &sources, &slots, &[]);
+    for file in ["main.c", "parse.h", "types.h"] {
+        assert_eq!(text.matches(&format!("C `{file}`:\n")).count(), 1, "{file}");
+    }
+    assert!(text.contains("#define MAX_RECORDS 8"), "{text}");
+    assert!(!text.contains("- type `Record`"));
+    // Once the type is written, nothing is missing and later prompts show
+    // it in the crate outline.
+    let wanted = BTreeSet::new();
+    let got = read(
+        &Ask {
+            skeleton: &s,
+            default_module: Some("types"),
+            wanted: &wanted,
+            require_all: true,
+        },
+        "```rust\n#[derive(Debug, Clone, Default)]\npub struct Record {\n    pub name: Vec<u8>,\n    pub hours: i32,\n}\n```\n",
+    );
+    assert!(got.problems.is_empty(), "{}", messages(&got));
+    let mut filled = Filled::default();
+    got.apply(&mut filled);
+    assert!(prompt::missing_model_types(&s, &filled, "types").is_empty());
+    let text = prompt::fill(
+        &s,
+        &filled,
+        "parse",
+        &sources,
+        &s.module_slots("parse"),
+        &[],
+    );
+    assert!(text.contains("pub struct Record"), "{text}");
+}

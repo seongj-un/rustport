@@ -756,6 +756,94 @@ fn a_type_alias_hint_widens_like_what_it_names() {
     );
 }
 
+/// Issue #35 (Momus on PR #33): an alias inside a hint (`Pair | None`,
+/// `list[Pair]`, `tuple[Coord, Coord]`) widens too, with the note naming
+/// the aliases it expanded; an alias nothing in widens stays named.
+#[test]
+fn a_type_alias_inside_a_hint_widens_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir(&src).unwrap();
+    fs::write(
+        src.join("main.py"),
+        "Pair = tuple[float, float]\nCoord = list[float]\n\n\ndef opt(a: Pair | None, b: tuple[Coord, Coord]) -> list[Pair]:\n    return [a] if a else []\n\n\ndef keep(a: list[Pair], name: str) -> Pair | None:\n    return a[0] if a else None\n",
+    )
+    .unwrap();
+    let pairs = serde_json::json!(["tuple[int, int]", "tuple[float, float]"]);
+    let coords = serde_json::json!([
+        "tuple[list[int], list[int]]",
+        "tuple[list[float], list[float]]"
+    ]);
+    let observed = frontend::Observations {
+        json: serde_json::json!({
+            "functions": {
+                "main.py:opt": {
+                    "params": {"a": pairs, "b": coords},
+                    "returns": ["list[tuple[int, int]]", "list[tuple[float, float]]"]
+                },
+                "main.py:keep": {
+                    "params": {"a": ["list[tuple[float, float]]"], "name": ["str"]},
+                    "returns": ["tuple[float, float]", "None"]
+                }
+            },
+            "classes": {}
+        }),
+        python: None,
+        python_path: None,
+        cases: 1,
+        missing: vec![],
+    };
+    let program = extract_py(&src, Some(&observed)).unwrap_or_else(|e| panic!("{e:?}"));
+    let nums = Type::Tuple {
+        elements: vec![Type::Num, Type::Num],
+    };
+    let opt = function(&program, "main.py", "opt");
+    assert!(
+        matches!(&opt.params[0].ty, Type::Union { types } if types.contains(&nums)),
+        "{:?}",
+        opt.params[0].ty
+    );
+    let num_list = Type::Array {
+        element: Box::new(Type::Num),
+    };
+    assert_eq!(
+        opt.params[1].ty,
+        Type::Tuple {
+            elements: vec![num_list.clone(), num_list]
+        }
+    );
+    assert_eq!(
+        opt.returns,
+        Type::Array {
+            element: Box::new(nums.clone())
+        }
+    );
+    let words = |what: &str, aliases: &str| {
+        program
+            .notes
+            .iter()
+            .filter(|n| {
+                n.contains(what) && n.ends_with(&format!("(타입 별칭 {aliases}를 펼친 타입으로)"))
+            })
+            .count()
+    };
+    assert_eq!(words("매개변수 a", "Pair"), 1, "{:?}", program.notes);
+    assert_eq!(words("매개변수 b", "Coord"), 1, "{:?}", program.notes);
+    assert_eq!(words("반환값", "Pair"), 1, "{:?}", program.notes);
+    // Only floats seen: every alias stays named, and no note.
+    let keep = function(&program, "main.py", "keep");
+    assert!(
+        matches!(&keep.params[0].ty, Type::Array { element } if matches!(&**element, Type::Named { name, .. } if name == "Pair")),
+        "{:?}",
+        keep.params[0].ty
+    );
+    assert!(
+        !program.notes.iter().any(|n| n.contains("keep")),
+        "{:?}",
+        program.notes
+    );
+}
+
 /// The number type (`num`) replaces each `float` of a hint where the run
 /// saw both ints and floats, also inside containers, tuples and optionals,
 /// in fields and in the dataclass constructor that takes them.
@@ -947,6 +1035,8 @@ if __name__ == "__main__":
 /// Issue #31: a name annotated `Path` (a parameter, a local, a module
 /// constant) that a comprehension, a lambda or a `for`/`with` target binds
 /// again is not a path there; where nothing binds it again it still is.
+/// The `with` target is a string (`nullcontext`), so its `replace` is the
+/// name bound again (issue #35: `local.read()` asked nothing of `local`).
 #[test]
 fn annotated_paths_bound_again_are_not_paths() {
     let dir = tempfile::tempdir().unwrap();
@@ -955,6 +1045,7 @@ fn annotated_paths_bound_again_are_not_paths() {
     fs::write(
         src.join("main.py"),
         r#"import sys
+from contextlib import nullcontext
 from pathlib import Path
 
 OUT: Path = Path("x")
@@ -967,8 +1058,8 @@ def work(out: Path, names: list[str]) -> None:
     print([OUT.replace("-", "_") for OUT in names])
     for out in names:
         print(out.replace("-", "_"))
-    with open(names[0]) as local:
-        print(local.read().replace("a", "b"))
+    with nullcontext(names[0]) as local:
+        print(local.replace("a", "b"))
     kept: Path = Path("z")
     kept.replace("w")
 
@@ -991,7 +1082,66 @@ if __name__ == "__main__":
         .collect();
     assert_eq!(
         marked,
-        [(17, " (Path.replace)"), (22, " (Path.replace)")],
+        [(18, " (Path.replace)"), (23, " (Path.replace)")],
+        "{:?}",
+        program.unsupported
+    );
+}
+
+/// Issue #35 (Momus on PR #33): a `for` target that is a path is one: over
+/// a list of paths (`olds: list[Path]`), and over `root.iterdir()` where
+/// the target is `root` itself (asked before the target is bound again).
+/// A local annotated `Path` is one whatever its value says, also after a
+/// loop bound the name to something else.
+#[test]
+fn for_targets_that_are_paths_are_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir(&src).unwrap();
+    fs::write(
+        src.join("main.py"),
+        r#"from pathlib import Path
+
+
+def clean(olds: list[Path], names: list[str], root: Path) -> None:
+    for log in olds:
+        log.unlink()
+    for name in names:
+        print(name.replace("a", "b"))
+    for root in root.iterdir():
+        root.unlink()
+    for p in names:
+        print(p)
+    p: Path = choose()
+    p.unlink()
+
+
+def choose():
+    return Path("a")
+
+
+if __name__ == "__main__":
+    clean([Path("x")], ["y"], Path("."))
+"#,
+    )
+    .unwrap();
+    let program = extract_py(&src, None).unwrap_or_else(|e| panic!("{e:?}"));
+    let marked: Vec<(u32, &str)> = program
+        .unsupported
+        .iter()
+        .filter_map(|u| {
+            u.construct
+                .strip_prefix(rustport::ir::FILE_OPERATION_OUTSIDE_V1)
+                .map(|what| (u.line, what))
+        })
+        .collect();
+    assert_eq!(
+        marked,
+        [
+            (6, " (Path.unlink)"),
+            (10, " (Path.unlink)"),
+            (14, " (Path.unlink)")
+        ],
         "{:?}",
         program.unsupported
     );

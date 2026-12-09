@@ -320,8 +320,13 @@ pub fn convert(options: &ConvertOptions) -> Result<bool, Error> {
     }
     let isolation = isolation()?;
     let input = read_input(&options.project, options.lang)?;
-    prepare_out(&options.out)?;
     let skeleton = skeleton::generate(&input.program, &input.package);
+    // A recording made with c2rust's references (or without) cannot
+    // replay the other way: say so before anything is written or asked.
+    if let Some(dir) = &options.replay {
+        crate::verify::check_recording(dir, &input, &skeleton)?;
+    }
+    prepare_out(&options.out)?;
     // No runtime function does these, and model code may not use std::fs:
     // every function with one would fail after its calls. Local time is
     // the same for the runtime's UTC-only `Date`, and a standard C function
@@ -340,13 +345,15 @@ pub fn convert(options: &ConvertOptions) -> Result<bool, Error> {
         local_time: listed(ir::LOCAL_TIME_OUTSIDE_V1),
         std_functions: listed(ir::STD_FUNCTION_OUTSIDE_V1),
     };
+    // The frontend's notes (c2rust missing, `qsort` not stable) on every
+    // path, the real conversion too (issue #35).
+    for note in &input.program.notes {
+        say!("  프런트엔드  {note}");
+    }
     if !options.skeleton_only && !outside.is_empty() {
         return stop_outside_v1(&input, options, &outside);
     }
     if options.skeleton_only {
-        for note in &input.program.notes {
-            say!("  프런트엔드  {note}");
-        }
         return check_skeleton(&skeleton, options, isolation, frontend_report(&input));
     }
     crate::verify::run(&input, &skeleton, options, isolation)
@@ -444,9 +451,11 @@ pub fn python_report(input: &Input) -> Option<serde_json::Value> {
     })
 }
 
-/// What the report says about the frontend: its name and version, and for
-/// Python the interpreter and the observed cases.
-fn frontend_report(input: &Input) -> serde_json::Value {
+/// What every report says about the frontend (skeleton only, stopped
+/// before the model, and the real conversion): its name and tools'
+/// versions, its notes, and for Python the interpreter and the observed
+/// cases.
+pub(crate) fn frontend_report(input: &Input) -> serde_json::Value {
     let mut report = serde_json::json!({ "frontend": input.program.frontend });
     if let Some(observed) = &input.observed {
         report["python"] = python_report(input).unwrap_or_default();
@@ -491,6 +500,10 @@ pub(crate) fn check_skeleton(
         "signature_by_model": unmapped,
         "notes": skeleton.notes,
     });
+    // C: how many functions would show c2rust's translation (issue #35).
+    if skeleton.is_c() {
+        report["c2rust_references"] = serde_json::json!(skeleton.references.len());
+    }
     if let (Some(report), serde_json::Value::Object(extra)) = (report.as_object_mut(), extra) {
         report.extend(extra);
     }

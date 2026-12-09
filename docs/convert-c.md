@@ -6,9 +6,12 @@ PR 3B부터 함수 본문을 모델이 채웁니다. 흐름(채우기, 빌드 �
 
 ```sh
 target/debug/rustport convert samples/c/wordstat --out /tmp/wordstat --target-dir target/convert
-target/debug/rustport convert samples/c/wordstat --out /tmp/wordstat --replay tests/replay/c-wordstat --target-dir target/convert
+# 저장소의 녹화는 c2rust 없이 만들었습니다(CI와 같게). c2rust가 있는 서버에서는 끄고 재생합니다.
+RUSTPORT_C2RUST=/nonexistent/c2rust-transpile target/debug/rustport convert samples/c/wordstat --out /tmp/wordstat --replay tests/replay/c-wordstat --target-dir target/convert
 target/debug/rustport convert samples/c/wordstat --out /tmp/wordstat-skel --skeleton-only --target-dir target/convert
 ```
+
+c2rust의 번역은 프롬프트에 들어가므로 녹화의 키가 됩니다. 그래서 c2rust를 쓰고 만든 녹화는 c2rust 없이 재생되지 않고, 반대도 같습니다. `--record-llm`은 녹화 폴더에 `rustport-recording.json`(프런트엔드와 c2rust 참고를 받은 함수 수)을 남깁니다. `--replay`는 이 파일과 지금 실행의 c2rust 사용 여부가 다르면 아무것도 쓰거나 묻지 않고 사용법 오류(종료 코드 2)로 멈추고, 맞추는 방법(`RUSTPORT_C2RUST`)을 알려 줍니다(issue #35). 이 파일이 없는 녹화(그 전에 만든 것)는 확인하지 않습니다.
 
 ## 단계
 
@@ -110,12 +113,12 @@ target/debug/rustport convert samples/c/wordstat --out /tmp/wordstat-skel --skel
 
 ### 알려진 한계
 
-- NULL이 될 수 있는 `const char *` 매개변수(`if (s == NULL)`)는 `Option<&[u8]>`이어야 합니다. 그런데 규칙은 타입만 보므로 `&[u8]`로 씁니다. wordstat에는 이런 함수가 없습니다. 나오면 규칙을 고치거나 모델에게 넘깁니다.
 - `const T *` 뒤의 길이를 이름으로 알아봅니다. 길이가 다른 이름이면 `&T`가 됩니다.
+- 본문이 NULL과 비교하는 포인터 매개변수(`s == NULL`, `0 != s`, `!s`, `if (s)`, `s && ...`)는 없을 수 있으므로 참조나 슬라이스로 쓸 수 없습니다. 이 함수의 시그니처는 모델이 정하고(`Option<&[u8]>` 등), 보고서에 이유를 남깁니다(issue #35, 중간 표현의 `null_checked`). 본문이 비교하지 않고 호출하는 쪽만 NULL을 넘기는 경우는 알아보지 못합니다.
 
 ## 런타임 `src/c.rs`
 
-결정 4입니다. 고정 파일이고, 생성 크레이트에 그대로 복사합니다. 기대값은 서버 gcc 13.3.0과 glibc 2.39로 C 프로그램 `src/skeleton/runtime_c/c_expected.c`를 컴파일해 뽑았습니다. 결과는 `expected.rs`에 고정되어 있습니다. 입력을 바꾸면 그 파일 첫 주석의 명령으로 다시 만듭니다.
+결정 4입니다. 고정 파일이고, 생성 크레이트에 그대로 복사합니다. 기대값은 서버 gcc 13.3.0과 glibc 2.39로 C 프로그램 `src/skeleton/runtime_c/c_expected.c`를 샘플과 같은 `-O2`로 컴파일해 뽑았습니다. 결과는 `expected.rs`에 고정되어 있습니다. 입력을 바꾸면 그 파일 첫 주석의 명령으로 다시 만듭니다.
 
 - **출력**
   - `printf`/`fprintf`/`snprintf`/`format`은 `%d %i %u %ld %lu %zu %x %X %o %c %s %f %e %g %%`를 받습니다. 폭, 정밀도, `*`, `-` `0` `+` 공백 `#` 플래그, `h`/`l`/`ll`/`z` 길이도 받습니다. glibc와 비교한 경우는 87개입니다(반올림, `-0`, `inf`/`nan`, 넘치는 수 포함).
@@ -126,15 +129,18 @@ target/debug/rustport convert samples/c/wordstat --out /tmp/wordstat-skel --skel
   - 버퍼링도 glibc 2.39와 같습니다. 케이스는 stdout이 터미널이 아닌 상태로 돌기 때문에, stdout과 쓰기 파일은 4096바이트 버퍼로 완전 버퍼링되고 `fflush`, `fclose`, `exit`에서 모두 써집니다. stderr는 버퍼 없이 바로 써집니다. 그래서 둘이 섞이는 순서가 원본과 같습니다(PR #32 리뷰로 바로잡음).
     - 바이트 단위 호출(`putc`, `fputc`, `putchar`, `vfprintf`, `puts`의 줄바꿈): 버퍼가 정확히 차도 바로 쓰지 않고, 다음 바이트가 올 때 씁니다.
     - 블록 호출(`fwrite`, `fputs`, `puts`의 본문, glibc의 `xsputn`): 들어가는 만큼 버퍼에 넣고, 남으면 버퍼를 쓴 뒤 나머지의 4096바이트 단위를 바로 씁니다. 스트림의 첫 쓰기(아직 버퍼가 없음)도 이 규칙이라 4096바이트 이상이면 바로 나갑니다.
-    - `fprintf`는 gcc와 clang이 바꾸는 호출을 따릅니다(두 컴파일러의 어셈블리로 확인). `fprintf(f, "%s", s)`는 `fputs`, 형식 없는 `fprintf(f, "글")`(두 글자 이상)은 `fwrite`라 블록 호출이고, 나머지는 `vfprintf`라 바이트 단위입니다.
-    - `printf`는 언제나 바이트 단위입니다. 컴파일러가 `printf("%s\n", s)`를 `puts`로 바꿔도 줄바꿈이 본문 바로 뒤의 바이트라 써지는 블록이 같습니다. 시험 `printf_buffers_like_glibc`의 기대값은 gcc -O0, gcc -O2, clang-18 -O2로 만든 C 프로그램에서 잰 값입니다.
-    - `c_expected.c`의 `BUFFERING` 표는 14가지 호출 순서마다 호출 뒤의 파일 크기와, 같은 파일에 버퍼 없이 쓴 바이트(`> f 2>&1`의 stderr)와의 순서를 glibc에서 뽑은 것입니다. 시험 `buffering_and_order_match_glibc`가 같은 호출을 런타임에 돌려 비교합니다.
+    - `printf`와 `fprintf`는 언제나 바이트 단위(`vfprintf`)입니다. 샘플의 빌드 명령 `cc -std=c11 -O2`는 이 서버에서 gcc 13이고, Ubuntu gcc는 최적화할 때 `_FORTIFY_SOURCE=3`을 켭니다. 그러면 모든 `printf`/`fprintf`가 `__printf_chk`/`__fprintf_chk`로 남고, 컴파일러가 `puts`/`fputs`/`fwrite`로 바꾸지 않습니다(issue #35, 어셈블리로 확인).
+    - `printf`는 컴파일러가 `printf("%s\n", s)`를 `puts`로 바꾸는 빌드에서도 줄바꿈이 본문 바로 뒤의 바이트라 써지는 블록이 같습니다. 시험 `printf_buffers_like_glibc`의 기대값은 gcc -O0, gcc -O2, clang-18 -O2로 만든 C 프로그램에서 잰 값입니다.
+    - `c_expected.c`의 `BUFFERING` 표는 14가지 호출 순서마다 호출 뒤의 파일 크기와, 같은 파일에 버퍼 없이 쓴 바이트(`> f 2>&1`의 stderr)와의 순서를 glibc에서 뽑은 것입니다. 샘플과 같은 `cc -std=c11 -O2`로 빌드해 뽑습니다. 시험 `buffering_and_order_match_glibc`가 같은 호출을 런타임에 돌려 비교합니다.
 - **파일**
   - `fopen(path, mode)`는 읽기(`r`, `rb`)만 합니다. 쓰기는 `rt_fopen_write(path, mode)`로만 합니다(`w`, `wb`, `a`, `ab`).
   - `fgets`/`fread`/`getc`/`getchar`/`feof`/`ferror`/`fclose`/`fflush`, `stdin()`/`stdout()`/`stderr()`
   - 폴더도 glibc처럼 열리고, 읽을 때 `EISDIR`로 실패합니다.
-  - `fgets`의 크기가 0이면 `NULL`, 1이면 빈 줄입니다(glibc).
+  - `fgets`의 크기가 0이면 `NULL`, 1이면 빈 줄입니다(glibc의 `fgets`, `fgets(buf, sizeof buf, f)`처럼 크기가 상수일 때).
   - 열린 채로 남은 쓰기 파일은 `exit`가 써 줍니다(`fflush_all`, C의 `fflush(NULL)`). 런타임이 `fclose`까지 파일을 쥐고 있으므로, 프로그램이 `File`을 버려도 내용이 사라지지 않습니다(issue #28).
+- **빌드에 따라 다른 것**(issue #35, 알려진 차이): 런타임은 샘플의 빌드(gcc -O2, `_FORTIFY_SOURCE` 켜짐)를 따릅니다. 원본을 다르게 빌드하면 아래 두 가지가 다릅니다.
+  - gcc -O0, clang, `-U_FORTIFY_SOURCE`로 빌드하면(`-fno-builtin` 없이) 컴파일러가 `fprintf(f, "%s", s)`를 `fputs`로, `fprintf(f, "글")`을 `fwrite`로 바꿉니다. 그러면 4096바이트가 찬 블록을 다음 바이트를 기다리지 않고 바로 씁니다. 출력 내용은 같고, 같은 파일에 다른 쓰기(`> f 2>&1`의 stderr)가 섞일 때 순서만 다릅니다.
+  - `_FORTIFY_SOURCE`를 켜고 빌드하면, 컴파일러가 버퍼 크기와 대조할 수 없는 크기(변수)로 부른 `fgets`는 `__fgets_chk`가 됩니다. 이때 크기 1은 빈 줄이 아니라 `NULL`입니다. 런타임은 빈 줄을 돌려줍니다.
 - **오류**: `errno`/`set_errno`, `strerror`(glibc 영어 문구, `Unknown error 1000`), `perror`
 - **숫자**: `strtol`/`strtod`/`atoi`는 읽은 바이트 수를 함께 돌려줍니다(`end - s`). 잘린 입력, 진법 접두사, 넘침(`ERANGE`와 `LONG_MAX`), `inf`/`nan`, 16진 실수를 다룹니다.
   - 16진 실수는 자릿수를 정확히 모은 뒤 한 번만 반올림합니다(가까운 짝수). 그래서 비정규수와 동률이 glibc와 같고, `ERANGE`는 결과가 비정규수나 0이면서 정확하지 않을 때만 납니다(`0x1p-1074`는 정확하므로 나지 않음).
@@ -162,9 +168,10 @@ target/debug/rustport convert samples/c/wordstat --out /tmp/wordstat-skel --skel
 - **사용자 프롬프트**(모듈마다)
   - 런타임 `crate::c`의 공개 시그니처와 문서
   - 크레이트 개요: 모듈마다 타입, 상수, 시그니처. 모델이 앞에서 쓴 시그니처와 타입도 들어갑니다.
-  - `.c` 파일과 같은 이름의 `.h` 파일. 구조체 필드가 헤더에 있기 때문입니다. `convert`가 링크를 따라가지 않고 소스와 같은 상한으로 읽습니다.
+  - `.c` 파일과 같은 이름의 `.h` 파일, 그리고 그 모듈이 `#include "..."`하는 프로젝트 헤더 전부(각각 한 번). 구조체 필드, `#define` 상수의 값, 프로토타입이 헤더에 있기 때문입니다(issue #35). 짝 `.c`가 없는 헤더의 상수(`#define LIMIT 480`)도 그 헤더를 include하는 모듈의 프롬프트에 값과 함께 나옵니다. `convert`가 링크를 따라가지 않고 소스와 같은 상한으로 읽습니다.
   - c2rust를 돌렸으면 물어보는 함수의 기계 번역. "참고일 뿐 복사하지 말 것"이라는 줄 아래에 둡니다.
   - 채울 함수 목록. 규칙이 모델에게 넘긴 타입(`Strbuf` 등)도 "이 응답에서 정의할 것"으로 적고, 응답이 정의하면 다시 묻지 않습니다.
+- **함수 없는 헤더의 타입**(issue #35): 짝 `.c`가 없는 헤더(`types.h`)는 그 자체가 모듈이고, 채울 함수가 없습니다. 그 헤더에 모델이 정의할 타입(포인터 필드가 있는 구조체)이 있으면 그 모듈만의 프롬프트("Write these types of src/types.rs")로 묻습니다. 헤더 모듈은 그것을 include하는 모듈보다 먼저 채우므로, 뒤 모듈의 개요에 그 타입이 나옵니다. 응답이 타입을 빠뜨리면 문제로 돌려 다시 묻고(컴파일 재시도 상한 안), 끝내 없으면 보고서 노트에 남깁니다.
 - **모델이 시그니처를 정하는 함수**: 규칙이 타입을 옮기지 못한 함수(`void *`, 모델이 정하는 구조체의 포인터, 길이 없는 배열)는 시그니처 없이 묻습니다. 응답의 시그니처를 그대로 받습니다. 모듈은 import 순서(`strbuf`, `table`, `main_c`)로 채우므로, 뒤 모듈의 프롬프트 개요에 앞에서 정한 시그니처와 타입이 나옵니다. 1B의 제네릭 함수와 같은 경로입니다.
 
 ### 응답 검사
@@ -187,8 +194,9 @@ TypeScript·Python과 같은 규칙(시그니처, `todo!` 금지, unsafe·extern
   - `tests/fixtures/c/outside`: 범위 밖 구문을 하나씩 넣은 픽스처입니다. 모두 `unsupported`에 위치와 함께 나와야 합니다.
   - `tests/fixtures/c/shapes`: typedef 구조체, enum 값, 상수, 바뀌는 전역, `&[T]`/`&mut T`/`r#move`, `main(void)`의 뼈대를 확인합니다. issue #28로 `reverse(int *a, int n)`(`&mut [i32]`), 길이 없이 첨자를 쓰는 `peek(const int *p)`(모델), `'\xe9'` 상수(`233`)를 더했습니다.
   - `tests/fixtures/c/review28`(issue #28): 배열 매개변수(`&mut [T]`, 길이 없는 첨자는 모델), 헤더의 `static inline` 함수, C 타입 `arg`, 런타임에 없는 표준 함수, `@`와 `-`로 시작하는 파일 이름(`@main.c`, `-flags.c`)을 확인합니다.
+  - `tests/fixtures/c/nullcheck`(issue #35): NULL과 비교하는 포인터 매개변수(`==`, `!=`, `!`, `if`, `while`, `&&`, `?:`)는 `null_checked`이고 시그니처를 모델이 정합니다. 비교하지 않는 `const char *`는 `&[u8]`입니다.
   - 매크로로 구문 트리가 상한을 넘으면 사용법 오류인지 확인합니다.
 - `src/skeleton/runtime_c/tests.rs`: 런타임을 glibc 표와 비교합니다(버퍼링과 stdout·stderr 순서 포함).
-- `tests/fill_c.rs`: 모델 없이 wordstat의 C 프롬프트(규칙, 런타임, 헤더, 기계 번역 표시, 모델 타입 요청)와 응답 검사의 C 규칙, 모델이 정한 시그니처가 뒤 모듈 프롬프트에 나오는지를 확인합니다.
-- `tests/convert.rs`: 런타임 밖 표준 함수(`srand`, `rand`)를 쓰는 프로젝트가 모델 호출 0회로 멈추는지 확인합니다.
+- `tests/fill_c.rs`: 모델 없이 wordstat의 C 프롬프트(규칙, 런타임, 헤더, 기계 번역 표시, 모델 타입 요청)와 응답 검사의 C 규칙, 모델이 정한 시그니처가 뒤 모듈 프롬프트에 나오는지를 확인합니다. `tests/fixtures/c/headers`(issue #35)로 함수 없는 헤더의 타입 프롬프트와 include한 헤더가 프롬프트에 한 번씩 나오는지도 봅니다.
+- `tests/convert.rs`: 런타임 밖 표준 함수(`srand`, `rand`)를 쓰는 프로젝트가 모델 호출 0회로 멈추는지 확인합니다. `headers` 픽스처를 정해 둔 응답으로 끝까지 변환해, 타입 프롬프트가 먼저 나오고 빠뜨린 타입을 다시 묻고 크레이트가 빌드되는지 확인합니다(issue #35). 녹화 재생 시험은 보고서의 `frontend`(c2rust 사용 여부)도 봅니다.
 - CI는 wordstat 뼈대를 `--skeleton-only`로 만들어 `cargo check`합니다. CI에는 c2rust가 없으므로 그 경로는 서버에서 확인합니다.

@@ -1,0 +1,4 @@
+{
+  "frontend": "clang 18.1.3, c2rust 없음",
+  "c2rust_references": 0
+}

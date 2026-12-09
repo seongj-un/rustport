@@ -200,6 +200,11 @@ impl ReplayBackend {
         }
     }
 
+    /// The folder of the recordings.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
     /// Counts one more use of `key` and returns the count (1 the first time).
     fn next_count(&self, key: &str) -> u32 {
         let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());

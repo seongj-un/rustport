@@ -209,8 +209,9 @@ fn unclosed_files_are_written_at_exit_in_blocks() {
 /// When glibc writes a buffered stream out, against `BUFFERING`: the file
 /// size after every call, and where unbuffered writes to the same file
 /// (stderr, under `> f 2>&1`) land between its blocks. A buffer exactly
-/// full waits for the next byte; `fwrite`, `fputs` and the `fputs` the
-/// compiler makes of `fprintf(f, "%s", s)` write whole blocks at once.
+/// full waits for the next byte; `fwrite` and `fputs` write whole blocks
+/// at once. `fprintf(f, "%s", s)` is byte by byte: built as the samples
+/// are (gcc -O2, `_FORTIFY_SOURCE`) it stays `__fprintf_chk` (issue #35).
 #[test]
 fn buffering_and_order_match_glibc() {
     let dir = tempfile::tempdir().unwrap();

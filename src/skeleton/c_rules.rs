@@ -103,6 +103,30 @@ pub(super) fn generate(program: &Program, package: &str) -> Skeleton {
         g.notes
             .push("main 함수가 없습니다: src/main.rs는 아무것도 하지 않고 끝납니다".into());
     }
+    // The project headers each module includes: an imported `.c` module's
+    // own `.h` (the frontend puts a header's declarations in the `.c` of
+    // the same name), or the header module itself.
+    let mut includes: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for module in &program.modules {
+        let own = module
+            .file
+            .strip_suffix(".c")
+            .map(|stem| format!("{stem}.h"));
+        let mut headers: Vec<String> = Vec::new();
+        for import in &module.imports {
+            let Some(target) = &import.file else { continue };
+            let header = match target.strip_suffix(".c") {
+                Some(stem) => format!("{stem}.h"),
+                None => target.clone(),
+            };
+            if own.as_ref() != Some(&header) && !headers.contains(&header) {
+                headers.push(header);
+            }
+        }
+        if !headers.is_empty() {
+            includes.insert(g.modules[&module.file].clone(), headers);
+        }
+    }
     // c2rust's translation of each function, for the prompt only.
     let mut references = BTreeMap::new();
     for module in &program.modules {
@@ -128,6 +152,7 @@ pub(super) fn generate(program: &Program, package: &str) -> Skeleton {
             argv: entry.is_some_and(|(_, argv)| argv),
         }),
         references,
+        includes,
     }
 }
 
@@ -650,6 +675,18 @@ impl Gen<'_> {
             let next_is_len = f.params.get(i + 1).is_some_and(|n: &Param| {
                 matches!(n.ty, Type::CInt { .. }) && is_length_name(&n.name)
             });
+            // A pointer the body compares with NULL may be absent: a
+            // reference or a slice cannot say so (issue #35).
+            if p.null_checked {
+                return (
+                    None,
+                    Some(format!(
+                        "매개변수 {}({}): 본문이 NULL과 비교하므로 없을 수 있습니다(`Option`). 시그니처를 모델이 정합니다",
+                        p.name,
+                        c_text(&p.ty)
+                    )),
+                );
+            }
             // A pointer used only as `*p` / `p->` is one value, whatever
             // follows it (`int *total, int n`).
             let next_is_len = next_is_len && !p.deref_only;

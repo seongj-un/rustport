@@ -579,22 +579,29 @@ fn push_source(out: &mut String, words: &Words, file: &str, source: &str) {
 }
 
 /// The source file of a module; for C also its own header (`table.h` of
-/// `table.c`), where its structs' fields are.
+/// `table.c`), where its structs' fields are, and every project header it
+/// includes (`types.h`: the fields of the types it uses, macros,
+/// prototypes).
 fn push_module_source(
     out: &mut String,
     skeleton: &Skeleton,
     sources: &BTreeMap<String, String>,
+    module: &str,
     file: &str,
 ) {
     if let Some(source) = sources.get(file) {
         push_source(out, words(skeleton), file, source);
     }
-    if skeleton.is_c()
-        && let Some(stem) = file.strip_suffix(".c")
-    {
-        let header = format!("{stem}.h");
-        if let Some(source) = sources.get(&header) {
-            push_source(out, words(skeleton), &header, source);
+    if !skeleton.is_c() {
+        return;
+    }
+    let own = file.strip_suffix(".c").map(|stem| format!("{stem}.h"));
+    let included = skeleton.includes.get(module).into_iter().flatten();
+    for header in own.iter().chain(included) {
+        if header != file
+            && let Some(source) = sources.get(header)
+        {
+            push_source(out, words(skeleton), header, source);
         }
     }
 }
@@ -659,39 +666,66 @@ pub fn fill(
         .find(|m| m.name == module)
         .map(|m| m.ts_file.as_str())
         .unwrap_or_default();
-    push_module_source(&mut out, skeleton, sources, ts_file);
+    push_module_source(&mut out, skeleton, sources, module, ts_file);
     push_references(&mut out, skeleton, slots);
     push_problems(&mut out, problems);
+    // A C header with no functions (`types.h`): only its types are asked.
+    let what = if slots.is_empty() {
+        "types"
+    } else {
+        "functions"
+    };
     let _ = writeln!(
         out,
-        "Write these functions of src/{module}.rs, converted from `{ts_file}`:"
+        "Write these {what} of src/{module}.rs, converted from `{ts_file}`:"
     );
     for slot in slots {
         out.push_str(&describe(slot, words(skeleton)));
         out.push('\n');
     }
     // C: the module's types the rules left to the model, until written.
-    if skeleton.is_c()
-        && let Some(m) = skeleton.modules.iter().find(|m| m.name == module)
-    {
-        let written = filled.items.get(module);
-        for (c_name, rust) in model_types(&m.header) {
-            let done = written.is_some_and(|items| {
+    for (c_name, rust) in missing_model_types(skeleton, filled, module) {
+        let _ = writeln!(
+            out,
+            "- type `{rust}` (C `{c_name}`): define it in this answer, `pub` with `pub` fields; the functions of other modules use it through `use crate::{module}::{rust};`."
+        );
+    }
+    if slots.is_empty() {
+        out.push_str("\nReply with one ```rust block holding these types, plus any `impl` blocks and helpers they need.\n");
+    } else {
+        out.push_str("\nReply with one ```rust block holding these functions (methods inside `impl` blocks), plus any helpers they need.\n");
+    }
+    out
+}
+
+/// C: the types the rules left to the model in `module` (a struct with a
+/// pointer field) that no accepted answer has defined yet: (C name with
+/// its kind, Rust name). Empty for TypeScript and Python.
+pub fn missing_model_types(
+    skeleton: &Skeleton,
+    filled: &Filled,
+    module: &str,
+) -> Vec<(String, String)> {
+    let Some(m) = skeleton
+        .modules
+        .iter()
+        .find(|m| m.name == module)
+        .filter(|_| skeleton.is_c())
+    else {
+        return Vec::new();
+    };
+    let written = filled.items.get(module);
+    model_types(&m.header)
+        .into_iter()
+        .filter(|(_, rust)| {
+            !written.is_some_and(|items| {
                 items.iter().any(|(key, _)| {
                     key.split_once(' ')
                         .is_some_and(|(kind, name)| kind != "impl" && name == rust)
                 })
-            });
-            if !done {
-                let _ = writeln!(
-                    out,
-                    "- type `{rust}` (C `{c_name}`): define it in this answer, `pub` with `pub` fields; the functions of other modules use it through `use crate::{module}::{rust};`."
-                );
-            }
-        }
-    }
-    out.push_str("\nReply with one ```rust block holding these functions (methods inside `impl` blocks), plus any helpers they need.\n");
-    out
+            })
+        })
+        .collect()
 }
 
 /// C: the types a module's header leaves to the model, from the line the
@@ -726,7 +760,7 @@ pub fn compile_fix(
         .find(|m| m.name == module)
         .map(|m| m.ts_file.as_str())
         .unwrap_or_default();
-    push_module_source(&mut out, skeleton, sources, ts_file);
+    push_module_source(&mut out, skeleton, sources, module, ts_file);
     let _ = write!(
         out,
         "The current src/{module}.rs, with line numbers:\n\n```rust\n{}```\n\n",

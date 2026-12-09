@@ -989,25 +989,131 @@ fn a_mode_given_by_a_constant_needs_the_constant() {
         );
         let text = messages(&answer);
         assert_eq!(
-            text.contains(
-                "권한을 상수 FILE_MODE로 주는데 응답의 rt_ 호출 인자에 FILE_MODE가 없습니다"
-            ),
+            text.contains("권한을 FILE_MODE로 주는데 응답의 rt_ 호출 인자에 FILE_MODE가 없습니다"),
             refused,
             "{body}: {text}"
         );
     }
-    let names = |s: &str| original_mode_names(s).into_iter().collect::<Vec<_>>();
+    let names = |s: &str| original_mode_names(s, true).into_iter().collect::<Vec<_>>();
+    let py_names = |s: &str| {
+        original_mode_names(s, false)
+            .into_iter()
+            .collect::<Vec<_>>()
+    };
     assert_eq!(
         names("writeFileSync(p, d, { mode: FILE_MODE })"),
         ["FILE_MODE"]
     );
-    assert_eq!(names("p.mkdir(mode=perm.DIR_MODE_2)"), ["DIR_MODE_2"]);
+    assert_eq!(py_names("p.mkdir(mode=perm.DIR_MODE_2)"), ["DIR_MODE_2"]);
     // A type, an open mode in a variable, a number: no name.
-    assert!(names("function f(mode: number, m: Mode) {}").is_empty());
-    assert!(names("open(p, mode=how)").is_empty());
+    assert!(names("function f(mode: number, m: Mode, n: fs.Mode) {}").is_empty());
+    assert!(py_names("open(p, mode=how)").is_empty());
     assert!(names("mkdirSync(d, { mode: 0o700 })").is_empty());
     // Digits alone are a number (`original_modes` reads it), not a name.
     assert!(names("writeFileSync(p, d, { mode: 384 })").is_empty());
+    // Issue #35: TypeScript's camelCase name and shorthand.
+    assert_eq!(
+        names("writeFileSync(p, d, { mode: fileMode, flag: \"w\" })"),
+        ["fileMode"]
+    );
+    assert_eq!(
+        names("writeFileSync(p, d, { flag: \"w\", mode })"),
+        ["mode"]
+    );
+    assert_eq!(names("mkdirSync(d, { mode, recursive: true })"), ["mode"]);
+    assert_eq!(
+        names("writeFileSync(p, d, { mode: opts.dirMode })"),
+        ["dirMode"]
+    );
+    // Not a shorthand: a property read, a word that ends in `mode`.
+    assert!(names("const m = o.mode, n = { encoding };").is_empty());
+    assert!(names("{ filemode }").is_empty());
+}
+
+/// Issue #35 (Argus on PR #33): TypeScript gives a mode by a camelCase
+/// name or the shorthand `{ mode }`, compared with the answer's names
+/// without case or `_`; an options object passed whole needs its name or
+/// every mode it gives.
+#[test]
+fn a_mode_by_a_camel_case_name_a_shorthand_or_an_options_object() {
+    for (call, body, refused) in [
+        (
+            "{ mode: fileMode }",
+            "js::rt_write_file(path, \"x\", Some(file_mode)).ok();",
+            false,
+        ),
+        (
+            "{ mode: fileMode }",
+            "js::rt_write_file(path, \"x\", Some(0o600)).ok();",
+            true,
+        ),
+        (
+            "{ mode }",
+            "js::rt_write_file(path, \"x\", Some(mode)).ok();",
+            false,
+        ),
+        (
+            "{ mode }",
+            "js::rt_write_file(path, \"x\", None).ok();",
+            true,
+        ),
+    ] {
+        let program = PROGRAM.replace(
+            "writeFileSync(path, \\\"x\\\"); }",
+            &format!("writeFileSync(path, \\\"x\\\", {call}); }}"),
+        );
+        assert_ne!(program, PROGRAM);
+        let s = skeleton::generate(&Program::from_json(&program).unwrap(), "app");
+        let answer = read_with(
+            &s,
+            &["app::save"],
+            &format!("```rust\nfn save(path: &str) {{ {body} }}\n```\n"),
+        );
+        let text = messages(&answer);
+        assert_eq!(
+            text.contains("응답의 rt_ 호출 인자에"),
+            refused,
+            "{call} {body}: {text}"
+        );
+    }
+    // `OPTS` passed whole, defined outside the function.
+    let program = PROGRAM
+        .replace(
+            "writeFileSync(path, \\\"x\\\"); }",
+            "writeFileSync(path, \\\"x\\\", OPTS); }",
+        )
+        .replace(
+            "\"items\": [\n",
+            "\"items\": [\n      {\"item\": \"const\", \"name\": \"OPTS\", \"exported\": false, \"ty\": {\"kind\": \"object\", \"fields\": []}, \"literal\": null, \"mutated\": false,\n       \"snippet\": {\"span\": {\"line\": 9, \"column\": 1, \"end_line\": 9}, \"source\": \"const OPTS = { mode: 0o640 };\"}},\n",
+        );
+    let s = skeleton::generate(&Program::from_json(&program).unwrap(), "app");
+    assert!(
+        s.slots
+            .iter()
+            .any(|x| x.ts_name == "OPTS" && x.kind == SlotKind::Constant),
+        "{:?}",
+        s.slots
+    );
+    for (body, refused) in [
+        ("js::rt_write_file(path, \"x\", None).ok();", true),
+        ("js::rt_write_file(path, \"x\", Some(0o640)).ok();", false),
+        (
+            "js::rt_write_file(path, \"x\", Some(crate::app::opts().mode)).ok();",
+            false,
+        ),
+    ] {
+        let answer = read_with(
+            &s,
+            &["app::save"],
+            &format!("```rust\nfn save(path: &str) {{ {body} }}\n```\n"),
+        );
+        let text = messages(&answer);
+        assert_eq!(
+            text.contains("넘기는 옵션 OPTS가 권한 0o640를 주는데"),
+            refused,
+            "{body}: {text}"
+        );
+    }
 }
 
 #[test]
