@@ -110,7 +110,7 @@ fn local_time_in_date_text_optional_dates_and_class_fields() {
     write(
         &src,
         "main.ts",
-        r#"import { Meeting, Draft, UTC_START } from "./meeting";
+        r#"import { Meeting, Draft, Holder, UTC_START } from "./meeting";
 
 const START = "2024-01-01T09:00";
 const utc = new Date("2024-01-01").getTime() + Date.parse("2024-01-01T09:00:00Z")
@@ -120,6 +120,13 @@ const noOffset = new Date("2024-01-01T09:00");
 const named = new Date(START);
 const maybe: Date | undefined = process.argv.length > 9 ? undefined : new Date(0);
 console.log(utc, fromData, noOffset.getTime(), named.getTime(), maybe?.getHours(), new Meeting().title, new Draft(1).n);
+function startOf(text: string): number {
+  return Date.parse(text);
+}
+function make(): Holder {
+  return new Holder();
+}
+console.log(startOf("2024-01-01"), make().data);
 "#,
     );
     write(
@@ -147,21 +154,30 @@ export class Unused {
 }
 
 export const UTC_START = "2024-01-01T09:00:00Z";
+
+export class Holder {
+  data = JSON.parse("{}");
+}
 "#,
     );
     let program = extract_ts(&src).unwrap_or_else(|e| panic!("{e:?}"));
-    let marked: Vec<(&str, u32, &str)> = program
+    let mut marked: Vec<(&str, u32, &str)> = program
         .unsupported
         .iter()
         .filter(|u| u.construct.starts_with(rustport::ir::LOCAL_TIME_OUTSIDE_V1))
         .map(|u| (u.file.as_str(), u.line, u.construct.as_str()))
         .collect();
+    marked.sort();
     let local = |what: &str| format!("local time outside the v1 range ({what})");
+    // `process.argv[2]` (line 6) is `any` without @types/node; `text:
+    // string` (line 12) is the plain string from data, whatever the
+    // caller passes.
     let want = [
         ("main.ts", 6, local("Date.parse(text)")),
         ("main.ts", 7, local("new Date(text)")),
         ("main.ts", 8, local("new Date(text)")),
         ("main.ts", 10, local("Date.getHours")),
+        ("main.ts", 12, local("Date.parse(text)")),
         ("meeting.ts", 3, local("new Date()")),
         ("meeting.ts", 7, local("new Date(year, month, ...)")),
         ("meeting.ts", 15, local("Date.now")),
@@ -177,6 +193,18 @@ export const UTC_START = "2024-01-01T09:00:00Z";
         "{:?}",
         program.notes
     );
+    // `new` on a class without a constructor runs its field initializers:
+    // `make` throws when `Holder`'s `JSON.parse` does.
+    let make = program
+        .modules
+        .iter()
+        .flat_map(|m| m.items.iter())
+        .find_map(|i| match i {
+            rustport::ir::Item::Function(f) if f.name == "make" => Some(f),
+            _ => None,
+        })
+        .unwrap();
+    assert!(make.throws, "{make:?}");
 }
 
 /// `umask` that sets a mask is outside v1 however it is reached (issue

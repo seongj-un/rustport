@@ -371,11 +371,13 @@ function resolvedDeclaration(call) {
   const decl = checker.getResolvedSignature(call)?.declaration;
   if (decl && units.has(decl)) return decl;
   if (ts.isNewExpression(call)) {
-    const cls = declarationOf(checker.getSymbolAtLocation(call.expression));
+    // Through an import (`import { Holder } from "./meeting"`) to the class.
+    const cls = declarationOf(targetSymbol(checker.getSymbolAtLocation(call.expression)));
     const ctor = cls && ts.isClassDeclaration(cls) ? cls.members.find(ts.isConstructorDeclaration) : undefined;
     if (ctor && units.has(ctor)) return ctor;
     // A class with field initializers and no constructor: the
-    // initializers are what `new` runs.
+    // initializers are what `new` runs, so what they throw reaches the
+    // caller (reach alone would also follow the class name).
     if (cls && units.has(cls)) return cls;
   }
   return undefined;

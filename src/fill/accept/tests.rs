@@ -1006,6 +1006,8 @@ fn a_mode_given_by_a_constant_needs_the_constant() {
     assert!(names("function f(mode: number, m: Mode) {}").is_empty());
     assert!(names("open(p, mode=how)").is_empty());
     assert!(names("mkdirSync(d, { mode: 0o700 })").is_empty());
+    // Digits alone are a number (`original_modes` reads it), not a name.
+    assert!(names("writeFileSync(p, d, { mode: 384 })").is_empty());
 }
 
 #[test]
