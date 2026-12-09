@@ -142,6 +142,25 @@ pub fn read_input(project: &Path, lang: Option<Lang>) -> Result<Input, Error> {
             module.file.clone(),
             String::from_utf8_lossy(&bytes).into_owned(),
         );
+        // C: the module's own header (`table.h` of `table.c`), where its
+        // structs' fields and its prototypes are, for the prompt.
+        if lang == Lang::C
+            && let Some(stem) = module.file.strip_suffix(".c")
+        {
+            let header = format!("{stem}.h");
+            let regular =
+                std::fs::symlink_metadata(src.join(&header)).is_ok_and(|m| m.file_type().is_file());
+            if regular && !sources.contains_key(&header) {
+                let bytes =
+                    fsutil::read_capped_below(&src, &header, MAX_SOURCE_BYTES).map_err(|e| {
+                        Error::failed(format!(
+                            "소스 파일을 읽지 못했습니다: {}: {e}",
+                            show_path(&src.join(&header))
+                        ))
+                    })?;
+                sources.insert(header, String::from_utf8_lossy(&bytes).into_owned());
+            }
+        }
     }
     let package = match &sample {
         Some(sample) => sample.rust_bin.clone(),
