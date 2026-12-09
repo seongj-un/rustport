@@ -76,7 +76,7 @@ pub fn perror(s: &[u8]) {
     }
     line.extend_from_slice(&strerror(errno()));
     line.push(b'\n');
-    stderr().write_bytes(&line);
+    stderr().write_bytes(&line, Put::Bytes);
 }
 
 fn errno_of(e: &std::io::Error) -> i32 {
@@ -105,6 +105,24 @@ struct Stream {
     /// Write side: bytes not yet written (stdout and files are fully
     /// buffered, as glibc buffers them when they are not a terminal).
     out: Vec<u8>,
+    /// glibc has made the stream's buffer: at its first write. Before
+    /// that, `fwrite` and `fputs` of 4096 bytes or more write at once.
+    buffered: bool,
+}
+
+/// How a call adds bytes to a fully buffered stream, as glibc 2.39 does
+/// (`c_expected.c`'s `BUFFERING` table).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Put {
+    /// `putc`, `fputc`, `putchar`, `printf`, `fprintf`, the newline of
+    /// `puts`: byte by byte. A full buffer is written out when the next
+    /// byte comes, not when it fills: 4096 bytes may wait.
+    Bytes,
+    /// `fwrite`, `fputs` and the text of `puts` (glibc's `xsputn`): what
+    /// fits goes in the buffer; if more is left, the buffer is written
+    /// out, whole 4096-byte blocks of the rest are written at once and
+    /// the remainder waits.
+    Block,
 }
 
 /// A `FILE *`. Clones share the stream, as copies of a pointer do.
@@ -123,7 +141,8 @@ impl PartialEq for File {
     }
 }
 
-/// glibc writes a fully buffered stream out when this many bytes wait.
+/// The size of glibc's buffer for a fully buffered stream (a pipe or a
+/// file): it is written out when full and more comes ([`Put`]).
 const BUFFER: usize = 4096;
 
 impl File {
@@ -135,60 +154,93 @@ impl File {
             eof: false,
             error: false,
             out: Vec::new(),
+            buffered: false,
         })))
     }
 
-    /// Writes `bytes` (buffered for stdout and files, at once for
-    /// stderr). Returns false on a write error.
-    fn write_bytes(&self, bytes: &[u8]) -> bool {
-        let mut s = self.0.borrow_mut();
-        match s.inner {
-            Inner::Stderr => {
-                let mut err = std::io::stderr().lock();
-                err.write_all(bytes).and_then(|_| err.flush()).is_ok()
-            }
-            Inner::Stdout | Inner::Writer(_) => {
-                s.out.extend_from_slice(bytes);
-                if s.out.len() >= BUFFER {
-                    drop(s);
-                    self.write_out(false)
-                } else {
-                    true
+    /// Writes `bytes`: buffered for stdout and files, the way `put` says
+    /// glibc does, so stdout and stderr text interleave as in the
+    /// original; at once for stderr. Returns false on a write error.
+    fn write_bytes(&self, bytes: &[u8], put: Put) -> bool {
+        {
+            let mut s = self.0.borrow_mut();
+            match s.inner {
+                Inner::Stderr => {
+                    let mut err = std::io::stderr().lock();
+                    return err.write_all(bytes).and_then(|_| err.flush()).is_ok();
+                }
+                Inner::Stdout | Inner::Writer(_) => {}
+                _ => {
+                    s.error = true;
+                    set_errno(9); // EBADF: not open for writing
+                    return false;
                 }
             }
-            _ => {
-                s.error = true;
-                set_errno(9); // EBADF: not open for writing
-                false
+        }
+        let mut ok = true;
+        match put {
+            Put::Bytes => {
+                let mut rest = bytes;
+                while !rest.is_empty() {
+                    let full = {
+                        let mut s = self.0.borrow_mut();
+                        s.buffered = true;
+                        s.out.len() >= BUFFER
+                    };
+                    if full {
+                        ok &= self.write_out();
+                    }
+                    let mut s = self.0.borrow_mut();
+                    let n = rest.len().min(BUFFER - s.out.len());
+                    s.out.extend_from_slice(&rest[..n]);
+                    rest = &rest[n..];
+                }
+            }
+            Put::Block => {
+                let rest = {
+                    let mut s = self.0.borrow_mut();
+                    let space = if s.buffered { BUFFER - s.out.len() } else { 0 };
+                    let n = space.min(bytes.len());
+                    s.out.extend_from_slice(&bytes[..n]);
+                    &bytes[n..]
+                };
+                if !rest.is_empty() {
+                    ok &= self.write_out();
+                    self.0.borrow_mut().buffered = true;
+                    let whole = rest.len() - rest.len() % BUFFER;
+                    if whole > 0 {
+                        ok &= self.emit(&rest[..whole]);
+                    }
+                    self.0.borrow_mut().out.extend_from_slice(&rest[whole..]);
+                }
             }
         }
+        ok
     }
 
     /// `fflush(f)`: writes out what waits. Returns false on an error.
     pub fn flush(&self) -> bool {
-        self.write_out(true)
+        self.write_out()
     }
 
-    /// Writes out what waits: all of it, or (when the buffer filled) whole
-    /// 4096-byte blocks only, keeping the rest, as glibc does, so stdout
-    /// and stderr text interleave as in the original.
-    fn write_out(&self, all: bool) -> bool {
-        let mut s = self.0.borrow_mut();
-        let n = if all {
-            s.out.len()
-        } else {
-            s.out.len() - s.out.len() % BUFFER
-        };
-        let out: Vec<u8> = s.out.drain(..n).collect();
+    /// Writes out everything that waits.
+    fn write_out(&self) -> bool {
+        let out = std::mem::take(&mut self.0.borrow_mut().out);
         if out.is_empty() {
-            return !s.error;
+            return !self.0.borrow().error;
         }
+        self.emit(&out)
+    }
+
+    /// Writes `out` to the file or stdout now.
+    fn emit(&self, out: &[u8]) -> bool {
+        let mut s = self.0.borrow_mut();
         let result = match &mut s.inner {
             Inner::Stdout => {
                 let mut o = std::io::stdout().lock();
-                o.write_all(&out).and_then(|_| o.flush())
+                o.write_all(out).and_then(|_| o.flush())
             }
-            Inner::Writer(file) => file.write_all(&out),
+            Inner::Writer(file) => file.write_all(out),
             _ => Ok(()),
         };
         match result {
@@ -258,7 +310,9 @@ pub fn stdin() -> File {
 }
 
 /// `stdout`: fully buffered (cases run with stdout not a terminal), written
-/// out at `exit`, `fflush` and every 4096 bytes.
+/// out at `exit`, `fflush`, and in 4096-byte blocks as glibc does: a full
+/// buffer waits for the next byte (`printf`), `fwrite`/`fputs` of a whole
+/// block go at once.
 pub fn stdout() -> File {
     STDOUT.with(File::clone)
 }
@@ -425,17 +479,40 @@ pub enum Arg<'a> {
 
 /// `printf(fmt, ...)`: the number of bytes written.
 pub fn printf(fmt: &[u8], args: &[Arg]) -> i32 {
-    fprintf(&stdout(), fmt, args)
+    print_formatted(&stdout(), fmt, args, true)
 }
 
 /// `fprintf(f, fmt, ...)`: the number of bytes written, or -1 on an error.
 pub fn fprintf(f: &File, fmt: &[u8], args: &[Arg]) -> i32 {
+    print_formatted(f, fmt, args, false)
+}
+
+/// `printf` with its output going to `f`. Tests only: stdout cannot be
+/// read back in a test.
+#[cfg(test)]
+pub fn printf_to(f: &File, fmt: &[u8], args: &[Arg]) -> i32 {
+    print_formatted(f, fmt, args, true)
+}
+
+/// `printf` / `fprintf`, buffered the way the call the compiler makes of
+/// it is ([`Put`]). gcc and clang turn `fprintf(f, "%s", s)` into `fputs`
+/// and `fprintf(f, "text")` into `fwrite` (whole blocks), and
+/// `printf("text\n")` and `printf("%s\n", s)` into `puts` (the text in
+/// blocks, the newline a byte); every other call stays `vfprintf`, which
+/// adds its output byte by byte. (The compiler keeps the call when its
+/// value is used; only the moment a 4096-byte block is written differs.)
+fn print_formatted(f: &File, fmt: &[u8], args: &[Arg], printf: bool) -> i32 {
     let text = format(fmt, args);
-    if f.write_bytes(&text) {
-        text.len() as i32
+    let plain = !fmt.contains(&b'%');
+    let ok = if printf && ((plain && fmt.len() > 1 && fmt.ends_with(b"\n")) || fmt == b"%s\n") {
+        let (line, newline) = text.split_at(text.len() - 1);
+        f.write_bytes(line, Put::Block) && f.write_bytes(newline, Put::Bytes)
+    } else if !printf && (fmt == b"%s" || (plain && fmt.len() > 1)) {
+        f.write_bytes(&text, Put::Block)
     } else {
-        -1
-    }
+        f.write_bytes(&text, Put::Bytes)
+    };
+    if ok { text.len() as i32 } else { -1 }
 }
 
 /// `snprintf(buf, size, fmt, ...)`: writes at most `size - 1` bytes of
@@ -760,7 +837,7 @@ pub fn c_str(s: &[u8]) -> &[u8] {
 pub fn puts(s: &[u8]) -> i32 {
     let s = c_str(s);
     let out = stdout();
-    if out.write_bytes(s) && out.write_bytes(b"\n") {
+    if out.write_bytes(s, Put::Block) && out.write_bytes(b"\n", Put::Bytes) {
         i32::try_from(s.len() + 1).unwrap_or(i32::MAX)
     } else {
         EOF
@@ -774,7 +851,7 @@ pub fn putchar(c: i32) -> i32 {
 
 /// `fputc(c, f)` / `putc(c, f)`: the byte written, or `EOF`.
 pub fn fputc(c: i32, f: &File) -> i32 {
-    if f.write_bytes(&[c as u8]) {
+    if f.write_bytes(&[c as u8], Put::Bytes) {
         i32::from(c as u8)
     } else {
         EOF
@@ -783,12 +860,20 @@ pub fn fputc(c: i32, f: &File) -> i32 {
 
 /// `fputs(s, f)`: `s` up to its NUL; 1, or `EOF` on an error.
 pub fn fputs(s: &[u8], f: &File) -> i32 {
-    if f.write_bytes(c_str(s)) { 1 } else { EOF }
+    if f.write_bytes(c_str(s), Put::Block) {
+        1
+    } else {
+        EOF
+    }
 }
 
 /// `fwrite(s, 1, n, f)`: the number of bytes written.
 pub fn fwrite(s: &[u8], f: &File) -> usize {
-    if f.write_bytes(s) { s.len() } else { 0 }
+    if f.write_bytes(s, Put::Block) {
+        s.len()
+    } else {
+        0
+    }
 }
 
 /// `exit(code)`: writes out stdout and every file still open for
