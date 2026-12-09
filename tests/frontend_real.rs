@@ -110,11 +110,11 @@ fn local_time_in_date_text_optional_dates_and_class_fields() {
     write(
         &src,
         "main.ts",
-        r#"import { Meeting, Draft } from "./meeting";
+        r#"import { Meeting, Draft, UTC_START } from "./meeting";
 
 const START = "2024-01-01T09:00";
 const utc = new Date("2024-01-01").getTime() + Date.parse("2024-01-01T09:00:00Z")
-  + Date.parse("2024-01-01T09:00:00.5+09:00") + new Date(`+010000-01`).getTime() + new Date(0).getTime();
+  + Date.parse("2024-01-01T09:00:00.5+09:00") + new Date(`+010000-01`).getTime() + new Date(UTC_START).getTime();
 const fromData = Date.parse(process.argv[2] ?? "");
 const noOffset = new Date("2024-01-01T09:00");
 const named = new Date(START);
@@ -145,6 +145,8 @@ export class Note {
 export class Unused {
   at = new Date();
 }
+
+export const UTC_START = "2024-01-01T09:00:00Z";
 "#,
     );
     let program = extract_ts(&src).unwrap_or_else(|e| panic!("{e:?}"));

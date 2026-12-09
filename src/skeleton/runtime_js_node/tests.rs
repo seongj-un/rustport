@@ -122,6 +122,13 @@ fn objects_keep_javascript_key_order() {
             .collect();
         assert_eq!(o.keys(), keys, "{ops:?}");
     }
+    // A JSON value built in code, not parsed: printing still puts array
+    // indexes first, ascending, as `JSON.stringify` does.
+    let built = serde_json::json!({"b": 1, "10": 2, "2": {"z": 0, "0": 1}});
+    assert_eq!(
+        js::json_stringify(&built, 0),
+        r#"{"2":{"0":1,"z":0},"10":2,"b":1}"#
+    );
 }
 
 /// A struct spreads its fields in declaration order, skipped `None`
