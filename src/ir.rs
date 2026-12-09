@@ -334,6 +334,12 @@ pub struct Param {
     /// make it a slice.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub deref_only: bool,
+    /// C: the function compares the pointer with NULL (`s == NULL`, `!s`,
+    /// `if (s)`), so a caller may pass none: a reference or slice cannot
+    /// say that, and the model writes the signature (`Option<&[u8]>`,
+    /// issue #35).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub null_checked: bool,
 }
 
 /// C: a length parameter by its name (`n`, `len`, `count`, `size`,

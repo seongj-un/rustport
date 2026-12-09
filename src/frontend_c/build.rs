@@ -119,6 +119,9 @@ struct Builder<'a> {
     indexed: BTreeSet<String>,
     /// Pointer parameters used only as `*p` and `p->field`.
     deref_only: BTreeSet<String>,
+    /// Pointer parameters the body compares with NULL
+    /// ([`BodyFacts::null_checked`]).
+    null_checked: BTreeSet<String>,
 }
 
 /// Standard C functions the runtime does not have (issue #28): a call of
@@ -209,6 +212,29 @@ struct BodyFacts {
     used: BTreeSet<String>,
     /// Used other than as `*p`, `p->field` or a call argument.
     other_use: BTreeSet<String>,
+    /// Compared with NULL: `p == NULL`, `p != 0`, `!p`, or `p` as a
+    /// condition (`if (p)`, `p && ...`, `p ? a : b`), issue #35.
+    null_checked: BTreeSet<String>,
+}
+
+/// Whether an expression is the null pointer constant (`NULL`, `0`,
+/// `(void *)0`), through casts and parentheses.
+fn is_null_constant(node: &Value) -> bool {
+    let mut n = node;
+    while matches!(
+        clang::kind(n),
+        "ImplicitCastExpr" | "ParenExpr" | "CStyleCastExpr"
+    ) {
+        match clang::children(n).first() {
+            Some(c) => n = c,
+            None => return false,
+        }
+    }
+    match clang::kind(n) {
+        "GNUNullExpr" => true,
+        "IntegerLiteral" => n.get("value").and_then(Value::as_str) == Some("0"),
+        _ => false,
+    }
 }
 
 /// How an expression is used by the nearest node above it that is not a
@@ -286,6 +312,45 @@ fn body_facts(node: &Value, used_as: Use, facts: &mut BodyFacts) {
     let mut indexed: Vec<String> = Vec::new();
     // Call arguments a later pass follows into the callee.
     let mut followed = false;
+    match kind {
+        "BinaryOperator" if matches!(opcode, "==" | "!=") && children.len() == 2 => {
+            for (p, other) in [(&children[0], &children[1]), (&children[1], &children[0])] {
+                if is_null_constant(other)
+                    && let Some(id) = param_of(p, true)
+                {
+                    facts.null_checked.insert(id);
+                }
+            }
+        }
+        "UnaryOperator" if opcode == "!" => {
+            facts
+                .null_checked
+                .extend(children.first().and_then(|c| param_of(c, true)));
+        }
+        // C has no conversion to bool: a condition is the pointer itself
+        // (`if (p)`, `while (p)`, `p ? a : b`, `p && q`).
+        "IfStmt" | "WhileStmt" | "ConditionalOperator" => {
+            facts
+                .null_checked
+                .extend(children.first().and_then(|c| param_of(c, true)));
+        }
+        "DoStmt" => {
+            facts
+                .null_checked
+                .extend(children.get(1).and_then(|c| param_of(c, true)));
+        }
+        "ForStmt" => {
+            facts
+                .null_checked
+                .extend(children.get(2).and_then(|c| param_of(c, true)));
+        }
+        "BinaryOperator" if matches!(opcode, "&&" | "||") => {
+            facts
+                .null_checked
+                .extend(children.iter().filter_map(|c| param_of(c, true)));
+        }
+        _ => {}
+    }
     match kind {
         "ArraySubscriptExpr" => indexed.extend(children.first().and_then(|c| param_of(c, false))),
         "UnaryOperator" if matches!(opcode, "++" | "--") => {
@@ -471,6 +536,7 @@ pub fn program(units: &[Unit], sources: &BTreeMap<String, String>, c_files: &[St
             .collect(),
         indexed: BTreeSet::new(),
         deref_only: BTreeSet::new(),
+        null_checked: BTreeSet::new(),
     };
     b.register(&decls);
     b.parameter_uses(&decls);
@@ -651,6 +717,7 @@ impl Builder<'_> {
                 .collect();
             let mut facts = BodyFacts::default();
             body_facts(body, Use::Other, &mut facts);
+            self.null_checked.extend(facts.null_checked.iter().cloned());
             fns.push(FnParams {
                 name: clang::name(decl.node).unwrap_or("").to_string(),
                 params,
@@ -869,6 +936,7 @@ impl Builder<'_> {
                         param.indexed = pointer && self.indexed.contains(id);
                         param.deref_only =
                             pointer && !param.indexed && self.deref_only.contains(id);
+                        param.null_checked = pointer && self.null_checked.contains(id);
                         param
                     })
                     .collect();
@@ -1189,6 +1257,7 @@ fn param(name: String, ty: Type, mutated: bool) -> Param {
         keywords: false,
         indexed: false,
         deref_only: false,
+        null_checked: false,
     }
 }
 

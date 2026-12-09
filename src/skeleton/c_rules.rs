@@ -675,6 +675,18 @@ impl Gen<'_> {
             let next_is_len = f.params.get(i + 1).is_some_and(|n: &Param| {
                 matches!(n.ty, Type::CInt { .. }) && is_length_name(&n.name)
             });
+            // A pointer the body compares with NULL may be absent: a
+            // reference or a slice cannot say so (issue #35).
+            if p.null_checked {
+                return (
+                    None,
+                    Some(format!(
+                        "매개변수 {}({}): 본문이 NULL과 비교하므로 없을 수 있습니다(`Option`). 시그니처를 모델이 정합니다",
+                        p.name,
+                        c_text(&p.ty)
+                    )),
+                );
+            }
             // A pointer used only as `*p` / `p->` is one value, whatever
             // follows it (`int *total, int n`).
             let next_is_len = next_is_len && !p.deref_only;

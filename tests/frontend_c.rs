@@ -447,6 +447,69 @@ fn review28_shapes_follow_the_c_rules() {
     );
 }
 
+/// Issue #35 (Momus on PR #34): a pointer parameter the body compares with
+/// NULL (`s == NULL`, `0 != s`, `!s`, `if (s)`, `out != (void *)0`) may be
+/// absent, so the model writes the signature (`Option`); one the body
+/// never checks keeps the rules' reference.
+#[test]
+fn pointers_compared_with_null_leave_the_signature_to_the_model() {
+    let program = extract_c(&repo().join("tests/fixtures/c/nullcheck/src"), None).unwrap();
+    let names = [
+        "len_or_zero",
+        "starts",
+        "blank",
+        "show",
+        "put",
+        "plain",
+        "walk",
+        "pick",
+    ];
+    let checked: Vec<(&str, bool)> = names
+        .iter()
+        .map(|name| {
+            (
+                *name,
+                function(&program, "main.c", name).params[0].null_checked,
+            )
+        })
+        .collect();
+    assert_eq!(
+        checked,
+        [
+            ("len_or_zero", true),
+            ("starts", true),
+            ("blank", true),
+            ("show", true),
+            ("put", true),
+            ("plain", false),
+            ("walk", true),
+            ("pick", true)
+        ]
+    );
+    // `pick`'s `b` is only returned.
+    assert!(!function(&program, "main.c", "pick").params[1].null_checked);
+    // An integer compared with 0 is no pointer.
+    assert!(!function(&program, "main.c", "put").params[1].null_checked);
+    let skeleton = skeleton::generate(&program, "nullcheck");
+    for name in ["len_or_zero", "starts", "blank", "show", "put"] {
+        let slot = skeleton.slots.iter().find(|s| s.name == name).unwrap();
+        assert!(
+            slot.signature.is_none()
+                && slot
+                    .unmapped
+                    .as_deref()
+                    .is_some_and(|u| u.contains("본문이 NULL과 비교하므로 없을 수 있습니다")),
+            "{slot:?}"
+        );
+    }
+    let plain = skeleton.slots.iter().find(|s| s.name == "plain").unwrap();
+    assert_eq!(
+        plain.signature.as_deref(),
+        Some("pub fn plain(mut s: &[u8]) -> i32"),
+        "{plain:?}"
+    );
+}
+
 /// Issue #28: a few lines of nested macros make a syntax tree of hundreds
 /// of megabytes; past the cap it is a usage error, not a failure or an
 /// out-of-memory kill.
