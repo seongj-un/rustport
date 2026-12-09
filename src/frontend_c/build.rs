@@ -493,6 +493,50 @@ fn project_file(raw: &str, sources: &BTreeMap<String, String>) -> Option<String>
     sources.contains_key(&rel).then_some(rel)
 }
 
+/// Most project files one module's prompts show besides its own; the rest
+/// is left out with a note (issue #37).
+const MAX_INCLUDED_FILES: usize = 64;
+
+/// The project files the module's own files (`calc.c`, `calc.h`) include,
+/// directly or through other project headers (`main.c` -> `calc.h` ->
+/// `common.h`), in the order first reached and without the module's own
+/// files: what its prompts show besides its source. Every resolved
+/// `#include "..."` counts, whether or not the frontend makes an item of
+/// anything in it: a header of `#define`s and prototypes has none (issue
+/// #37). The bool says [`MAX_INCLUDED_FILES`] cut the list.
+fn project_includes(
+    read: &[String],
+    module: &str,
+    c_files: &[String],
+    sources: &BTreeMap<String, String>,
+) -> (Vec<String>, bool) {
+    let mut queue: Vec<String> = read
+        .iter()
+        .filter(|f| module_of(f, c_files) == module)
+        .cloned()
+        .collect();
+    let mut found = Vec::new();
+    let mut at = 0;
+    while at < queue.len() {
+        let file = queue[at].clone();
+        at += 1;
+        for header in quoted_includes(sources.get(&file).map_or("", String::as_str)) {
+            let Some(path) = resolve_include(&file, &header, sources) else {
+                continue;
+            };
+            if queue.contains(&path) {
+                continue;
+            }
+            if found.len() == MAX_INCLUDED_FILES {
+                return (found, true);
+            }
+            queue.push(path.clone());
+            found.push(path);
+        }
+    }
+    (found, false)
+}
+
 /// The module a file's declarations go to.
 fn module_of(file: &str, c_files: &[String]) -> String {
     if let Some(stem) = file.strip_suffix(".h") {
@@ -611,7 +655,12 @@ pub fn program(units: &[Unit], sources: &BTreeMap<String, String>, c_files: &[St
             (file.clone(), names)
         })
         .collect();
+    let mut cut = Vec::new();
     for (file, list) in items {
+        let (includes, was_cut) = project_includes(&read, &file, c_files, sources);
+        if was_cut {
+            cut.push(file.clone());
+        }
         let mut imports = Vec::new();
         let mut seen = BTreeSet::new();
         for own in read.iter().filter(|f| module_of(f, c_files) == file) {
@@ -645,6 +694,7 @@ pub fn program(units: &[Unit], sources: &BTreeMap<String, String>, c_files: &[St
         }
         modules.push(Module {
             macros: macros.remove(&file).unwrap_or_default(),
+            includes,
             file,
             imports,
             items: list,
@@ -666,6 +716,11 @@ pub fn program(units: &[Unit], sources: &BTreeMap<String, String>, c_files: &[St
             "qsort를 씁니다: glibc 2.37부터 안정 정렬이 아니므로, 같은 값끼리의 순서에 출력이 기대는 코드는 v1 범위 밖입니다(docs/convert-c.md)"
                 .to_string(),
         );
+    }
+    for file in cut {
+        notes.push(format!(
+            "{file}: include하는 프로젝트 파일이 {MAX_INCLUDED_FILES}개를 넘어 프롬프트에는 처음 {MAX_INCLUDED_FILES}개만 넣습니다"
+        ));
     }
     Program {
         schema_version: SCHEMA_VERSION,
@@ -1564,6 +1619,61 @@ mod tests {
             b"a\n\t\\\"AA\0z"
         );
         assert!(c_string(r#"L"wide""#).is_none());
+    }
+
+    /// Issue #37: headers reached through other headers count, each once;
+    /// a cycle ends; the module's own files are left out; the list stops
+    /// at [`MAX_INCLUDED_FILES`] and says so.
+    #[test]
+    fn project_includes_follow_headers_once_up_to_the_cap() {
+        fn add(sources: &mut BTreeMap<String, String>, file: &str, text: &str) {
+            sources.insert(file.to_string(), text.to_string());
+        }
+        let mut sources = BTreeMap::new();
+        add(
+            &mut sources,
+            "main.c",
+            "#include \"main.h\"\n#include \"a.h\"\n",
+        );
+        add(
+            &mut sources,
+            "main.h",
+            "#include <stdio.h>\n#include \"b.h\"\n",
+        );
+        add(
+            &mut sources,
+            "a.h",
+            "#include \"b.h\"\n#include \"missing.h\"\n",
+        );
+        add(
+            &mut sources,
+            "b.h",
+            "#include \"a.h\"\n#include \"main.h\"\n#include \"../b.h\"\n",
+        );
+        let c_files = vec!["main.c".to_string()];
+        let read: Vec<String> = ["main.c", "main.h", "a.h", "b.h"]
+            .map(String::from)
+            .to_vec();
+        assert_eq!(
+            project_includes(&read, "main.c", &c_files, &sources),
+            (vec!["a.h".to_string(), "b.h".to_string()], false)
+        );
+        // A chain longer than the cap.
+        for i in 0..70 {
+            add(
+                &mut sources,
+                &format!("h{i}.h"),
+                &format!("#include \"h{}.h\"\n", i + 1),
+            );
+        }
+        add(&mut sources, "main.c", "#include \"h0.h\"\n");
+        let (found, cut) = project_includes(&["main.c".to_string()], "main.c", &c_files, &sources);
+        assert!(cut);
+        assert_eq!(found.len(), MAX_INCLUDED_FILES);
+        assert_eq!(
+            found[MAX_INCLUDED_FILES - 1],
+            format!("h{}.h", MAX_INCLUDED_FILES - 1)
+        );
     }
 
     #[test]

@@ -161,6 +161,22 @@ pub fn read_input(project: &Path, lang: Option<Lang>) -> Result<Input, Error> {
                 sources.insert(header, String::from_utf8_lossy(&bytes).into_owned());
             }
         }
+        // C: every project file the module includes, directly or not, as
+        // the frontend resolved it inside `src` (issue #37: `common.h` of
+        // `#define`s and prototypes is no module, so nothing above reads
+        // it).
+        for file in &module.includes {
+            if sources.contains_key(file) {
+                continue;
+            }
+            let bytes = fsutil::read_capped_below(&src, file, MAX_SOURCE_BYTES).map_err(|e| {
+                Error::failed(format!(
+                    "소스 파일을 읽지 못했습니다: {}: {e}",
+                    show_path(&src.join(file))
+                ))
+            })?;
+            sources.insert(file.clone(), String::from_utf8_lossy(&bytes).into_owned());
+        }
     }
     let package = match &sample {
         Some(sample) => sample.rust_bin.clone(),

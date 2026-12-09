@@ -179,10 +179,11 @@ pub struct Skeleton {
     /// to the model as a reference only, never put in the crate (stage 3
     /// decision 2). Empty for TypeScript and Python, and without c2rust.
     pub references: BTreeMap<String, String>,
-    /// C: the project headers each module includes (`types.h`, the `.h`
-    /// of an included `.c` module), by Rust module name, for the prompt:
-    /// macros, prototypes and the fields of types the model writes are
-    /// there. Empty for TypeScript and Python.
+    /// C: the project files each module includes, directly or through
+    /// other project headers (the frontend's `Module::includes`), by Rust
+    /// module name, for the prompt: `#define` values, prototypes and the
+    /// fields of types the model writes are there. Empty for TypeScript
+    /// and Python.
     pub includes: BTreeMap<String, Vec<String>>,
 }
 
