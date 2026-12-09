@@ -633,6 +633,13 @@ enum StopKind {
     Error(String),
 }
 
+/// What `parse_args` does with a stop: print the text and exit 0, or call
+/// `error()` with the message.
+enum Ending {
+    Print(String),
+    Error(String),
+}
+
 impl Stop {
     fn here(kind: StopKind) -> Stop {
         Stop {
@@ -900,22 +907,26 @@ impl ArgumentParser {
         };
         match self.parse(&argv) {
             Ok(ns) => ns,
-            Err(stop) => {
-                // A command's `-h` or error is that command parser's.
-                let parser = self.at(&stop.path);
-                match stop.kind {
-                    StopKind::Help => {
-                        sys::stdout_write(&parser.format_help());
-                        sys::exit(0)
-                    }
-                    StopKind::Version(text) => {
-                        sys::stdout_write(&format!("{text}\n"));
-                        sys::exit(0)
-                    }
-                    StopKind::Error(message) => parser.error(&message),
+            Err(stop) => match self.ending(stop) {
+                (_, Ending::Print(text)) => {
+                    sys::stdout_write(&text);
+                    sys::exit(0)
                 }
-            }
+                (parser, Ending::Error(message)) => parser.error(&message),
+            },
         }
+    }
+
+    /// How parsing that stopped ends, and in which parser: a command's
+    /// `-h` and errors are that command parser's.
+    fn ending(&self, stop: Stop) -> (&ArgumentParser, Ending) {
+        let parser = self.at(&stop.path);
+        let ending = match stop.kind {
+            StopKind::Help => Ending::Print(parser.format_help()),
+            StopKind::Version(text) => Ending::Print(format!("{text}\n")),
+            StopKind::Error(message) => Ending::Error(message),
+        };
+        (parser, ending)
     }
 
     /// Parses without printing or exiting: the namespace, or the message
@@ -933,20 +944,16 @@ impl ArgumentParser {
     /// status and stdout then stderr. An `error()` override is not run.
     #[cfg(test)]
     pub(crate) fn simulate(&self, args: &[String]) -> Result<Namespace, (i64, String)> {
-        self.parse(args).map_err(|stop| {
-            let parser = self.at(&stop.path);
-            match stop.kind {
-                StopKind::Help => (0, parser.format_help()),
-                StopKind::Version(text) => (0, format!("{text}\n")),
-                StopKind::Error(message) => (
-                    2,
-                    format!(
-                        "{}{}: error: {message}\n",
-                        parser.format_usage(),
-                        parser.prog
-                    ),
+        self.parse(args).map_err(|stop| match self.ending(stop) {
+            (_, Ending::Print(text)) => (0, text),
+            (parser, Ending::Error(message)) => (
+                2,
+                format!(
+                    "{}{}: error: {message}\n",
+                    parser.format_usage(),
+                    parser.prog
                 ),
-            }
+            ),
         })
     }
 
