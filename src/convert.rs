@@ -120,7 +120,11 @@ pub fn read_input(project: &Path, lang: Option<Lang>) -> Result<Input, Error> {
             program
         }
         Lang::C => frontend_c::extract_c(&src, sample.as_ref().and_then(|s| s.build.as_deref()))?,
-        Lang::Ts => frontend::extract_ts(&src)?,
+        Lang::Ts => {
+            let program = frontend::extract_ts(&src)?;
+            unresolved_imports(&program)?;
+            program
+        }
     };
     let mut sources = BTreeMap::new();
     for module in &program.modules {
@@ -216,6 +220,39 @@ pub fn prepare_out(out: &Path) -> Result<(), Error> {
     }
 }
 
+/// The construct the TypeScript frontend marks a relative import with when
+/// no source file answers it (`./lib/math` with neither `lib/math.ts`,
+/// `lib/math/index.ts` nor, for `.js`, the `.ts` beside it).
+const UNRESOLVED_IMPORT: &str = "import of a file that is not a .ts source";
+
+/// A usage error when a project import names no source file (issue #24):
+/// the skeleton could not say which module the names come from, so the
+/// conversion stops before writing anything, naming each import.
+fn unresolved_imports(program: &ir::Program) -> Result<(), Error> {
+    let mut found: Vec<String> = program
+        .unsupported
+        .iter()
+        .filter(|u| u.construct == UNRESOLVED_IMPORT)
+        .map(|u| format!("{}:{}: {}", u.file, u.line, u.excerpt.trim()))
+        .collect();
+    for module in &program.modules {
+        for import in &module.imports {
+            if let Some(file) = &import.file
+                && program.module(file).is_none()
+            {
+                found.push(format!("{}: '{}' ({file})", module.file, import.from));
+            }
+        }
+    }
+    if found.is_empty() {
+        return Ok(());
+    }
+    Err(Error::usage(format!(
+        "import한 파일을 소스 폴더에서 찾지 못했습니다(쓴 경로, .ts, /index.ts, .js 자리의 .ts 순으로 찾습니다): {}",
+        found.join("; ")
+    )))
+}
+
 /// Writes the rendered crate into `out`.
 pub fn write_crate(out: &Path, files: &BTreeMap<String, String>) -> Result<(), Error> {
     for (rel, text) in files {
@@ -273,16 +310,21 @@ pub fn convert(options: &ConvertOptions) -> Result<bool, Error> {
     prepare_out(&options.out)?;
     let skeleton = skeleton::generate(&input.program, &input.package);
     // No runtime function does these, and model code may not use std::fs:
-    // every function with one would fail after its calls.
-    let outside: Vec<String> = input
-        .program
-        .unsupported
-        .iter()
-        .filter(|u| u.construct.starts_with(ir::FILE_OPERATION_OUTSIDE_V1))
-        .map(|u| format!("{}:{}: {}: {}", u.file, u.line, u.construct, u.excerpt))
-        .collect();
-    if !options.skeleton_only && !outside.is_empty() {
-        return stop_outside_v1(&input, options, &outside);
+    // every function with one would fail after its calls. Local time is
+    // the same for the runtime's UTC-only `Date`.
+    let listed = |prefix: &str| -> Vec<String> {
+        input
+            .program
+            .unsupported
+            .iter()
+            .filter(|u| u.construct.starts_with(prefix))
+            .map(|u| format!("{}:{}: {}: {}", u.file, u.line, u.construct, u.excerpt))
+            .collect()
+    };
+    let outside = listed(ir::FILE_OPERATION_OUTSIDE_V1);
+    let local_time = listed(ir::LOCAL_TIME_OUTSIDE_V1);
+    if !options.skeleton_only && !(outside.is_empty() && local_time.is_empty()) {
+        return stop_outside_v1(&input, options, &outside, &local_time);
     }
     if options.skeleton_only {
         for note in &input.program.notes {
@@ -294,20 +336,30 @@ pub fn convert(options: &ConvertOptions) -> Result<bool, Error> {
 }
 
 /// Stops before any model call: the program changes files in a way v1
-/// cannot convert (`unlinkSync`, `Path.unlink`). Writes a report with the
-/// calls and returns `false` (the conversion is not complete).
+/// cannot convert (`unlinkSync`, `Path.unlink`), or uses local time where
+/// the entry point reaches it (`getFullYear`, `new Date()`). Writes a
+/// report with the calls and returns `false` (the conversion is not
+/// complete).
 fn stop_outside_v1(
     input: &Input,
     options: &ConvertOptions,
     outside: &[String],
+    local_time: &[String],
 ) -> Result<bool, Error> {
-    let stopped = "v1에서 옮기지 못하는 파일 작업이 있어 모델을 부르지 않고 멈췄습니다(파일 지우기, 이름 바꾸기, 복사 등은 v1 범위 밖)";
+    let files = "v1에서 옮기지 못하는 파일 작업이 있어 모델을 부르지 않고 멈췄습니다(파일 지우기, 이름 바꾸기, 복사 등은 v1 범위 밖)";
+    let time = "v1에서 옮기지 못하는 지역 시각·현재 시각이 있어 모델을 부르지 않고 멈췄습니다(런타임의 Date는 UTC만 다룹니다)";
+    let stopped = match (outside.is_empty(), local_time.is_empty()) {
+        (false, true) => files.to_string(),
+        (true, false) => time.to_string(),
+        _ => format!("{files}; {time}"),
+    };
     let mut report = serde_json::json!({
         "schema_version": 1,
         "package": input.package,
         "complete": false,
         "stopped": stopped,
         "file_operations_outside_v1": outside,
+        "local_time_outside_v1": local_time,
         "llm": { "calls": 0 },
     });
     if let (Some(report), serde_json::Value::Object(extra)) =
@@ -325,7 +377,7 @@ fn stop_outside_v1(
             ),
         )]),
     )?;
-    for line in outside {
+    for line in outside.iter().chain(local_time) {
         say!("  범위 밖  {line}");
     }
     say!("멈춘 이유: {stopped}");

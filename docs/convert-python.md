@@ -138,6 +138,22 @@ python3 -I src/skeleton/runtime_py/cpython_expected.py > src/skeleton/runtime_py
 - **`Path("foo.").suffix`**: 런타임은 3.12 규칙(`''`)을 따릅니다. 3.14는 `'.'`입니다.
 - **`csv` 리더의 복사**: Python에서는 같은 리더 객체를 함께 쓰지만, Rust에서 리더를 `clone()`하면 스트림은 함께 쓰고 읽은 위치(`line_num`)는 따로 셉니다. 리더를 필드로 둔 클래스가 `Clone`을 받기 위한 것이라, 생성 코드는 리더를 복사하지 않아야 합니다.
 - `math`, `re`, `itertools`, `functools`에는 런타임 래퍼가 없습니다. 모델이 Rust 표준 라이브러리와 `regex`로 씁니다. `regex`는 되돌아보기와 역참조를 지원하지 않습니다.
+- **`math` 정의역 밖 값의 `ValueError` 문구는 Python 버전마다 다릅니다**(issue #27의 3번). 이 서버의 CPython 3.14.9와 3.12.3에서 확인했습니다.
+
+  | 호출 | 3.14 | 3.12 |
+  |---|---|---|
+  | `sin`·`cos`·`tan`의 무한대 | `expected a finite input, got inf` | `math domain error` |
+  | `sqrt(-1.0)` | `expected a nonnegative input, got -1.0` | `math domain error` |
+  | `log(0.0)`, `log10(-2.0)` | `expected a positive input, got 0.0` | `math domain error` |
+  | `acos(2.0)`, `asin(-2.0)` | `expected a number in range from -1 up to 1, got 2.0` | `math domain error` |
+
+  - 두 버전에서 같은 것: `pow(0.0, -1.0)`은 `math domain error`, `exp(1000.0)`은 `OverflowError: math range error`, NaN은 오류 없이 `nan`입니다.
+  - Rust `f64` 연산은 오류 없이 `NaN`이나 무한대를 돌려줍니다. 그래서 원본이 이 오류를 잡아 문구를 출력하면, 모델이 케이스에서 본 버전의 문구로 직접 씁니다.
+  - 기대 출력은 `record`를 돌린 `python3`의 문구입니다. `record`와 `compare`가 같은 버전을 써야 맞습니다. 다른 버전으로 `record --check`를 하면 이 줄이 다릅니다.
+  - 런타임 래퍼를 두지 않은 이유:
+    - 함수마다 문구가 다르고, 버전마다도 다릅니다.
+    - 변환된 프로그램은 Python 없이 돌기 때문에, 버전을 크레이트에 상수로 넣어야 합니다.
+    - 그런데 그 상수가 `record` 때의 버전과 같다는 보장이 없습니다.
 
 ## v1 지원 범위
 

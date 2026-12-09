@@ -93,7 +93,15 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
   - 다른 이름을 거쳐 바꾸는 것도 봅니다. 그 이름은 `for (const r of rooms)`의 변수, `rooms`에서 시작하는 식으로 정한 지역 변수(`const r = rooms.find(...)`, `rooms[0]`, `Object.values(rooms)`, `a ?? rooms[0]`, 다시 대입한 `let`), 배열 메서드에 넘긴 콜백의 매개변수(`rooms.forEach((r) => ...)`, `rooms.filter(...).forEach(...)`, `reduce`는 둘째 매개변수부터)입니다. 콜백을 이름으로 넘긴 경우(`rooms.forEach(markBooked)`)도 같습니다. 그 함수가 매개변수를 바꾸면 `rooms`를 바꾸는 것입니다(함수 선언이나 화살표 함수를 담은 `const`, import한 것 포함. 메서드 참조 `this.mark`는 따라가지 않습니다). 문자열, 숫자, 불리언 값은 바뀌지 않으므로, 거기서 만든 새 배열을 바꾸는 것(`const parts = line.split(" "); parts.shift()`, `this.text.split(" ").sort()`)은 `line`이나 `this`를 바꾸는 것이 아닙니다. import 별칭(`import { rooms as all }`)과 네임스페이스 import(`data.rooms`)도 심볼로 풀립니다. 같은 이름의 지역 변수는 다른 심볼이라 상수로 보지 않습니다. `this`나 매개변수를 거쳐 바꾸는 것에도 같은 규칙을 씁니다.
   - 보지 못하는 것: 프로젝트 함수가 돌려준 값을 거쳐 바꾸는 것(`const r = pick(rooms); r.booked = true`), 객체나 배열에 담았다가 꺼내 바꾸는 것. 그런 상수는 읽을 때마다 새로 만들어져 케이스에서 틀린 결과로 드러납니다. 복사본(`rooms.slice()`, `rooms.filter(...)`, `[...rooms]`) 자체를 바꾸는 것(`rooms.slice().sort()`)은 원래 상수를 바꾸지 않고, 복사본의 원소를 바꾸는 것(`rooms.filter(...)[0].booked = true`)만 바꾸는 것으로 봅니다.
   - 타입을 정하지 못한 상수(모델이 함수 전체를 쓰는 상수)도 바뀌면 공유 상태입니다. 규칙이 모델이 쓴 함수 바로 뒤에 그 반환 타입으로 `thread_local!`을 둡니다. 이 선언은 그 함수와 같은 자리로 보므로, 여기서 난 오류는 그 함수를 고치는 요청이 됩니다. 함수를 아직 받지 못했으면 개요에 "함수를 쓰면 선언됩니다"라고만 보입니다. 규칙이 이 함수를 인자 없이 불러 선언하므로, 매개변수나 제네릭이 있는 응답은 그 함수만 거절하고 다시 묻습니다.
-- 런타임 `js`의 `to_fixed`는 0으로 반올림되는 음수의 부호를 남깁니다(`(-0.0001).toFixed(2)`는 `"-0.00"`, `-0`만 `"0.00"`). `json_parse` 오류는 V8 문구(`Unexpected end of JSON input`, `Unexpected token 'h', "hello" is not valid JSON`, `Unexpected non-whitespace character after JSON at position 7 (line 1 column 8)`, `Expected property name or '}' in JSON at position 1 (line 1 column 2)`)로, `read_file_utf8`과 `write_file` 오류는 Node 문구(`ENOENT: no such file or directory, open 'x'`, `EACCES: permission denied, open 'x'`, 폴더를 읽으면 `EISDIR: illegal operation on a directory, read`, 폴더에 쓰면 `EISDIR: illegal operation on a directory, open 'x'`)로 맞춥니다. 그 밖의 JSON 구문 오류는 같은 형식이지만 위치가 V8과 다를 수 있습니다.
+- 런타임 `js`의 `to_fixed`는 0으로 반올림되는 음수의 부호를 남깁니다(`(-0.0001).toFixed(2)`는 `"-0.00"`, `-0`만 `"0.00"`). `json_parse`는 V8과 같은 순서로 읽는 파서라서, 구문 오류의 문구와 위치(UTF-16 단위, 줄과 열)가 V8과 같습니다(`Unexpected end of JSON input`, `Unexpected token ']', "[1,]" is not valid JSON`, `Expected ',' or ']' after array element in JSON at position 3 (line 1 column 4)`, `Expected ':' after property name`, `Expected double-quoted property name`, `Expected ',' or '}' after property value`, `Bad escaped character` 등; Node 26.12.1의 출력 표 `src/skeleton/runtime_js_node/expected.rs`와 대조, issue #25). 숫자는 JavaScript 수입니다. double로 정확히 담기는 정수 리터럴은 정수로(`as_i64`가 됨), 나머지는 double로 읽습니다. 객체 키는 JavaScript 순서(정수 키 먼저, 오름차순)를 따릅니다. 또 `read_file_utf8`과 `write_file` 오류는 Node 문구(`ENOENT: no such file or directory, open 'x'`, `EACCES: permission denied, open 'x'`, 폴더를 읽으면 `EISDIR: illegal operation on a directory, read`, 폴더에 쓰면 `EISDIR: illegal operation on a directory, open 'x'`)로 맞춥니다.
+- 확장자 없는 상대 import(`'./lib/math'`)는 Vite나 tsc(`moduleResolution: bundler`)처럼 찾습니다. 순서는 쓴 경로, `.ts`를 붙인 경로, 그 폴더의 `index.ts`, `.js` 자리의 `.ts`(`'./lib/math.js'`)입니다. 어느 소스 파일도 아니면 `convert`가 아무것도 쓰기 전에 사용법 오류(종료 코드 2)로 멈추고 그 import를 알려 줍니다(issue #24). 다만 원본을 Node로 실행하는 `record`와 `compare`는 Node의 규칙을 따르므로, 확장자 없는 import가 있는 원본은 Node에서 돌지 않습니다.
+- 시각: 런타임의 `Date`는 UTC만 다룹니다. 지역 시각과 현재 시각은 v1 범위 밖입니다(issue #27).
+  - 지역 시각: `getFullYear`/`getMonth`/`getDate`/`getDay`/`getHours` 등 지역 getter와 setter, `getTimezoneOffset`, `toString`/`toDateString`/`toLocale*String`, `new Date(year, month, ...)`
+  - 현재 시각: `new Date()`, `Date()`, `Date.now()`
+  - 진입점에서 닿는 코드에 있으면 프런트엔드가 `local time outside the v1 range (<이름>)`로 표시하고, `convert`가 파일 작업처럼 모델을 부르지 않고 멈춥니다(보고서 `local_time_outside_v1`).
+    - 닿는 코드는 모듈 최상위 코드에서 시작해, 부르거나 값으로 넘기는(`items.map(format)`) 함수를 따라갑니다.
+    - 아무도 부르지 않는 함수에만 있으면 멈추지 않고 `notes`에 남깁니다.
+  - `new Date(ms)`와 `new Date(text)`는 표시하지 않습니다.
 - 생성자가 없는 클래스의 `new()`는 필드 초기값이 모두 단순한 리터럴(`[]`, `new Map()`, 숫자, 문자열, `null`)이면 규칙이 씁니다.
 - 모듈의 최상위 문장은 `pub fn module_init()`이고, `main`이 import 순서대로 부른 뒤 `process.exitCode`로 끝냅니다.
 - 생성 크레이트 루트에는 `#![forbid(unsafe_code)]`가 있습니다.
@@ -104,7 +112,14 @@ JavaScript와 같은 결과를 내야 하는 동작을 모은 고정 모듈입�
 
 - 숫자: `number_to_string`(`String(n)`), `to_fixed`, `parse_number`(`Number(s)`), `parse_int`, `parse_float`, `math_round`, `ordering`(비교 함수 결과를 `Ordering`으로), `to_int32`
 - 문자열: UTF-16 길이 `len`, `slice`, `pad_start`, `pad_end`, `trim` 계열, 문자열 비교 `compare_strings`
-- JSON: `json_stringify`(들여쓰기, 필드 순서, `undefined` 생략, 숫자 표기), `json_quote`, `json_parse`
+- JSON: `json_stringify`(들여쓰기, 필드 순서, `undefined` 생략, 숫자 표기, 정수 키 먼저), `json_quote`, `json_parse`(V8과 같은 오류 문구와 위치)
+- 객체: `Object`는 모양이 정해지지 않은 객체입니다. 전개 `{ ...p, start, end }`, 나중에 키를 더하거나 지우는 객체, 데이터에서 온 키가 해당합니다(issue #27).
+  - 만들기: `from_value(&p)`(구조체는 필드 선언 순서, 건너뛴 `None` 필드는 뺌)
+  - 바꾸기: `set`, `spread`, `delete`
+  - 읽기: `get`, `has`, `keys`, `entries`
+  - 순서는 JavaScript와 같습니다. 다시 넣은 키는 자리를 지키고, 새 키는 뒤에 붙고, 지웠다가 다시 넣은 키도 뒤에 붙고, 정수 키는 앞에 오름차순으로 옵니다.
+  - 뼈대의 interface 구조체는 그대로 선언 순서로 출력합니다. 프롬프트는 모양이 정해지지 않은 객체를 구조체로 두지 말고 `Object`를 쓰라고 안내합니다.
+- 날짜(UTC): `Date::from_ms`(`new Date(ms)`, TimeClip), `get_time`, `get_utc_full_year`/`month`/`date`/`day`/`hours`/`minutes`/`seconds`/`milliseconds`, `to_iso_string`(`+010000`, `-000001` 형식, 잘못된 날짜는 `RangeError: Invalid time value`), `date_utc`(`Date.UTC`, 인자 7개, 0~99년은 1900년대, ±8.64e15 ms 밖이면 `NaN`). Node 26.12.1의 출력 표와 대조합니다.
 - 프로세스: `argv`, `stdout_write`, `stderr_write`, `console_log`, `console_error`, `set_exit_code`, `exit_code`, `exit`
 - 파일: 읽기는 `read_file_utf8`, `read_stdin_utf8`, `exists`입니다. 파일을 바꾸는 함수는 이름이 `rt_`로 시작합니다: `rt_write_file(path, data, mode)`(`writeFileSync`), `rt_append_file(path, data, mode)`(`appendFileSync`), `rt_mkdir(path, recursive, mode)`(`mkdirSync`, `{ recursive: true }`). `mode`는 원본의 `{ mode: 0o600 }`(또는 `mkdirSync(p, 0o700)`의 숫자)를 `Some(0o600)`으로 옮긴 것이고, 원본에 없으면 `None`(Node 기본값 0o666, 0o777)입니다. Node처럼 umask가 적용되고, 이미 있는 파일은 권한을 그대로 두며, `recursive`면 새로 만든 폴더 모두가 그 권한을 받습니다(Node 26.12.1에서 확인, issue #21). 오류 문구는 Node 26의 실제 출력과 같습니다(`EEXIST: file already exists, mkdir 'd'`, `ENOTDIR: not a directory, open 'f/a.txt'`). `recursive`일 때 Node가 돌려주는 값(처음 만든 폴더)은 v1 범위 밖입니다.
 
