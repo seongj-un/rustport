@@ -56,10 +56,11 @@ fn records() -> Vec<(String, &'static FileMode)> {
         for item in &module.items {
             match item {
                 Item::Function(f) => out.extend(f.file_modes.iter().map(|r| (f.name.clone(), r))),
+                Item::Const(c) => out.extend(c.file_modes.iter().map(|r| (c.name.clone(), r))),
                 Item::Class(c) => {
-                    for m in &c.methods {
-                        let owner = format!("{}.{}", c.name, m.function.name);
-                        out.extend(m.function.file_modes.iter().map(|r| (owner.clone(), r)));
+                    for f in c.methods.iter().map(|m| &m.function).chain(&c.constructor) {
+                        let owner = format!("{}.{}", c.name, f.name);
+                        out.extend(f.file_modes.iter().map(|r| (owner.clone(), r)));
                     }
                 }
                 _ => {}
@@ -119,6 +120,28 @@ fn the_frontend_records_where_each_mode_comes_from() {
         ("dataMode", "none"),
         ("stateMode", "none"),
         ("noOptions", "none"),
+        // Issue #43: a type that takes any key or declares none is
+        // followed; what cannot be followed keeps its name or is unknown
+        // (nothing to pass).
+        ("recordOptions", "names=opts literals=0o600 parts="),
+        ("recordLater", "names=opts literals=0o600 parts="),
+        ("emptyTypeOptions", "names=opts literals=0o600 parts="),
+        ("indexParameter", "names=opts literals= parts="),
+        ("envMode", "names=dirMode literals= parts=DIR_MODE"),
+        ("argvMode", "names= literals= parts="),
+        ("argvLocal", "names=dirMode literals= parts="),
+        ("aliasWrite", "names= literals=0o600 parts="),
+        ("renamedMkdir", "names= literals=0o700 parts="),
+        ("destructuredMkdir", "names= literals=0o700 parts="),
+        ("saveKey", "names= literals=0o600 parts="),
+        ("castEncoding", "none"),
+        ("castEncodingLocal", "none"),
+        ("compoundMode", "names=mode literals= parts="),
+        ("Vault.constructor", "names= literals=0o700 parts="),
+        (
+            "chain",
+            "names=m14,m13,m12,m11,m10,m9,m8,m7,m6,m5,m4,m3,m2,m1,m0 literals=0o700 parts=m0,m1,m10,m11,m12,m13,m2,m3,m4,m5,m6,m7,m8,m9",
+        ),
     ];
     let got: Vec<(String, String)> = records()
         .into_iter()
@@ -144,18 +167,48 @@ fn the_frontend_records_where_each_mode_comes_from() {
     .unwrap();
     let line = source.lines().nth(made.line as usize - 1).unwrap();
     assert!(line.contains("mkdirSync(dir, makeOptions())"), "{line}");
+    // What cannot be followed says so.
+    let (_, argv) = records()
+        .into_iter()
+        .find(|(o, _)| o == "argvMode")
+        .unwrap();
+    assert_eq!(argv.mode.as_ref().unwrap().from, ["unknown"]);
+    let (_, compound) = records()
+        .into_iter()
+        .find(|(o, _)| o == "compoundMode")
+        .unwrap();
+    assert!(
+        compound
+            .mode
+            .as_ref()
+            .unwrap()
+            .from
+            .contains(&"compound".to_string())
+    );
 }
 
-/// The check's mode problems for an answer to the top-level code or to the
-/// function `ts_name` with `body`, and every problem.
+/// The check's mode problems for an answer to the top-level code, to the
+/// function `ts_name` or to `Class.method` with `body`, and every problem.
 fn check(ts_name: &str, body: &str) -> (Vec<String>, Vec<String>) {
     let s = skeleton();
+    // A method's slot is `Class.method`; a constructor's is `constructor`
+    // with its class as owner.
+    let ctor = ts_name.strip_suffix(".constructor");
     let slot = s
         .slots
         .iter()
-        .find(|x| x.ts_name == ts_name && x.owner.is_none())
-        .unwrap_or_else(|| panic!("no slot {ts_name}"));
-    let signature = slot.signature.as_deref().expect("a rule signature");
+        .find(|x| match ctor {
+            Some(class) => x.ts_name == "constructor" && x.owner.as_deref() == Some(class),
+            None => x.ts_name == ts_name,
+        })
+        .unwrap_or_else(|| {
+            let names: Vec<_> = s.slots.iter().map(|x| (&x.ts_name, &x.owner)).collect();
+            panic!("no slot {ts_name}: {names:?}")
+        });
+    let signature = slot
+        .signature
+        .as_deref()
+        .unwrap_or_else(|| panic!("{ts_name}: no signature ({:?})", slot.unmapped));
     let wanted: BTreeSet<String> = [slot.id.clone()].into();
     let answer = read(
         &Ask {
@@ -164,7 +217,10 @@ fn check(ts_name: &str, body: &str) -> (Vec<String>, Vec<String>) {
             wanted: &wanted,
             require_all: true,
         },
-        &format!("```rust\n{signature} {{ {body} }}\n```\n"),
+        &match &slot.owner {
+            Some(owner) => format!("```rust\nimpl {owner} {{ {signature} {{ {body} }} }}\n```\n"),
+            None => format!("```rust\n{signature} {{ {body} }}\n```\n"),
+        },
     );
     let all: Vec<String> = answer.problems.iter().map(|p| p.message.clone()).collect();
     let modes = all
@@ -606,6 +662,136 @@ fn answers_are_checked_against_the_records() {
         ("dataMode", "js::rt_write_file(path, \"x\", None).ok();", 0),
         ("stateMode", "js::rt_write_file(path, \"x\", None).ok();", 0),
         ("noOptions", "js::rt_mkdir(dir, true, None).ok();", 0),
+        // Issue #43: an options type that takes any key or declares none.
+        (
+            "recordOptions",
+            "js::rt_write_file(path, \"x\", None).ok();",
+            1,
+        ),
+        (
+            "recordOptions",
+            "js::rt_write_file(path, \"x\", Some(0o644)).ok();",
+            1,
+        ),
+        (
+            "recordOptions",
+            "js::rt_write_file(path, \"x\", Some(0o600)).ok();",
+            0,
+        ),
+        (
+            "recordLater",
+            "js::rt_write_file(path, \"x\", None).ok();",
+            1,
+        ),
+        (
+            "recordLater",
+            "js::rt_write_file(path, \"x\", if secret { Some(0o600) } else { None }).ok();",
+            0,
+        ),
+        (
+            "emptyTypeOptions",
+            "js::rt_write_file(path, \"x\", None).ok();",
+            1,
+        ),
+        (
+            "emptyTypeOptions",
+            "js::rt_write_file(path, \"x\", Some(0o600)).ok();",
+            0,
+        ),
+        // A local bound to what has no project name: its own name.
+        ("envMode", "js::rt_mkdir(dir, false, None).ok();", 1),
+        ("envMode", "js::rt_mkdir(dir, false, Some(0o700)).ok();", 1),
+        (
+            "envMode",
+            "let dir_mode = u32::from_str_radix(&std::env::var(\"DIR_MODE\").unwrap(), 10).unwrap(); js::rt_mkdir(dir, false, Some(dir_mode)).ok();",
+            0,
+        ),
+        // Unknown: nothing meets it.
+        ("argvMode", "js::rt_mkdir(dir, false, None).ok();", 1),
+        ("argvMode", "js::rt_mkdir(dir, false, Some(0o700)).ok();", 1),
+        // A local bound to it: the local's name.
+        ("argvLocal", "js::rt_mkdir(dir, false, None).ok();", 1),
+        (
+            "argvLocal",
+            "js::rt_mkdir(dir, false, Some(0o700)).ok();",
+            1,
+        ),
+        (
+            "argvLocal",
+            "let dir_mode = 0o700; js::rt_mkdir(dir, false, Some(dir_mode)).ok();",
+            0,
+        ),
+        // An `fs` function taken by a `const`.
+        (
+            "aliasWrite",
+            "js::rt_write_file(path, \"x\", None).ok();",
+            1,
+        ),
+        (
+            "aliasWrite",
+            "js::rt_write_file(path, \"x\", Some(0o600)).ok();",
+            0,
+        ),
+        // `fs` functions taken by destructuring.
+        ("renamedMkdir", "js::rt_mkdir(dir, false, None).ok();", 1),
+        (
+            "renamedMkdir",
+            "js::rt_mkdir(dir, false, Some(0o700)).ok();",
+            0,
+        ),
+        (
+            "destructuredMkdir",
+            "js::rt_mkdir(dir, false, None).ok();",
+            1,
+        ),
+        (
+            "destructuredMkdir",
+            "js::rt_mkdir(dir, false, Some(0o700)).ok();",
+            0,
+        ),
+        // A constant holding a function made by a call.
+        ("saveKey", "js::rt_write_file(path, key, None).ok();", 1),
+        (
+            "saveKey",
+            "js::rt_write_file(path, key, Some(0o600)).ok();",
+            0,
+        ),
+        // A constructor.
+        (
+            "Vault.constructor",
+            "js::rt_mkdir(dir, false, None).ok(); Self {}",
+            1,
+        ),
+        (
+            "Vault.constructor",
+            "js::rt_mkdir(dir, false, Some(0o700)).ok(); Self {}",
+            0,
+        ),
+        // An encoding cast to `BufferEncoding`.
+        (
+            "castEncodingLocal",
+            "js::rt_write_file(path, \"x\", None).ok();",
+            0,
+        ),
+        // A compound assignment: only the name.
+        ("compoundMode", "js::rt_mkdir(dir, false, None).ok();", 1),
+        (
+            "compoundMode",
+            "js::rt_mkdir(dir, false, Some(0o755)).ok();",
+            1,
+        ),
+        (
+            "compoundMode",
+            "let mut mode = 0o755; if secret { mode &= !0o077; } js::rt_mkdir(dir, false, Some(mode)).ok();",
+            0,
+        ),
+        // An alias chain: followed once per name.
+        ("chain", "js::rt_mkdir(dir, false, None).ok();", 1),
+        (
+            "chain",
+            "js::rt_mkdir(dir, false, Some(m14 as u32)).ok();",
+            0,
+        ),
     ];
     for (ts_name, body, problems) in cases {
         let (modes, all) = check(ts_name, body);
@@ -621,6 +807,13 @@ fn answers_are_checked_against_the_records() {
         modes[0].starts_with("원본 TypeScript 함수의 mkdirSync(")
             && modes[0].contains("권한을 `dirMode`로 주는데")
             && modes[0].contains("dirMode 중 하나를 또는 0o700를 모두"),
+        "{modes:?}"
+    );
+    let (modes, _) = check("argvMode", "js::rt_mkdir(dir, false, Some(0o700)).ok();");
+    assert!(
+        modes[0].contains(
+            "권한을 `process.argv[3]!`로 주는데 프런트엔드가 그 권한이 어디서 오는지 알아내지 못했습니다"
+        ),
         "{modes:?}"
     );
 }

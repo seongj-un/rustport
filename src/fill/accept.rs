@@ -19,7 +19,6 @@ use quote::ToTokens;
 use syn::ext::IdentExt;
 
 use crate::crate_check::{self, ALLOWED_CRATES, ALLOWED_PROCESS_ITEMS};
-use crate::ir;
 use crate::skeleton::{
     Filled, RUNTIME_C_WRITES, RUNTIME_JS_WRITES, RUNTIME_PY_WRITES, Skeleton, Slot, SlotKind,
     slice_lines,
@@ -728,7 +727,7 @@ impl Reader<'_> {
             if self.ask.skeleton.is_python() {
                 problems.extend(self.python_mode_problems(slot, &passed));
             } else {
-                problems.extend(ts_mode_problems(&slot.file_modes, &passed));
+                problems.extend(ts_mode_problems(slot, &passed));
             }
         }
         if !problems.is_empty() {
@@ -1430,18 +1429,62 @@ impl Passed<'_> {
     }
 }
 
+/// The TypeScript calls that make a file or folder and take a mode.
+const TS_FILE_MODE_CALLS: &[&str] = &["writeFileSync", "appendFileSync", "mkdirSync"];
+
+/// How many of [`TS_FILE_MODE_CALLS`] `source` calls by name
+/// (`mkdirSync(`, `fs.writeFileSync (`): what the frontend must have
+/// recorded at least (issue #43). A call through another name
+/// (`const { mkdirSync: mk } = fs`) is not counted here.
+fn ts_file_mode_calls(source: &str) -> usize {
+    let bytes = source.as_bytes();
+    TS_FILE_MODE_CALLS
+        .iter()
+        .map(|call| {
+            source
+                .match_indices(call)
+                .filter(|(i, _)| {
+                    let after = source[i + call.len()..].trim_start();
+                    (*i == 0 || !is_word_byte(bytes[i - 1])) && after.starts_with('(')
+                })
+                .count()
+        })
+        .sum()
+}
+
 /// TypeScript: the file-making calls whose permission bits the answer's
 /// `rt_` calls do not pass, as the frontend recorded them (issue #41). A
 /// call with no mode asks for nothing; otherwise one of its `names`
 /// (unless the answer binds it to a literal the original does not), or
-/// every one of its `literals` and `parts`.
-fn ts_mode_problems(records: &[ir::FileMode], passed: &Passed<'_>) -> Vec<String> {
+/// every one of its `literals` and `parts`. A mode the frontend could not
+/// follow leaves nothing to pass, and fewer records than the source's
+/// calls mean some call went unrecorded: both are refused (issue #43).
+fn ts_mode_problems(slot: &Slot, passed: &Passed<'_>) -> Vec<String> {
     let mut problems = Vec::new();
-    for record in records {
+    let calls = ts_file_mode_calls(&slot.ts_source);
+    if slot.file_modes.len() < calls {
+        problems.push(format!(
+            "원본 TypeScript 함수에는 파일·폴더를 만드는 호출(writeFileSync, appendFileSync, mkdirSync)이 {calls}개 있는데 프런트엔드가 권한을 기록한 호출은 {}개입니다. 기록되지 않은 호출의 권한을 확인할 수 없어 이 응답을 받지 않습니다",
+            slot.file_modes.len()
+        ));
+    }
+    for record in &slot.file_modes {
         let Some(mode) = &record.mode else { continue };
         let literals: BTreeSet<u64> = mode.literals.iter().copied().collect();
         let parts: BTreeSet<String> = mode.parts.iter().cloned().collect();
         if mode.names.iter().any(|n| passed.name(n, &literals)) || passed.all(&literals, &parts) {
+            continue;
+        }
+        if mode.names.is_empty() && literals.is_empty() && parts.is_empty() {
+            let message = format!(
+                "원본 TypeScript 함수의 {}({}번째 줄)가 권한을 `{}`로 주는데 프런트엔드가 그 권한이 어디서 오는지 알아내지 못했습니다. 권한을 확인할 수 없어 이 응답을 받지 않습니다",
+                record.call,
+                record.line,
+                record.options.as_deref().unwrap_or("")
+            );
+            if !problems.contains(&message) {
+                problems.push(message);
+            }
             continue;
         }
         let mut ways = Vec::new();
