@@ -425,6 +425,12 @@ pub struct Const {
     #[serde(default)]
     pub mutated: bool,
     pub snippet: Snippet,
+    /// TypeScript: the file-making calls in the value, as for a function
+    /// ([`Function::file_modes`]); a constant holding a function made by a
+    /// call (`withLock((p) => writeFileSync(..))`) is that function
+    /// (issue #43).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub file_modes: Vec<FileMode>,
 }
 
 /// A type as the checker sees it.

@@ -917,7 +917,7 @@ impl Gen<'_> {
                 observed_returns: vec![],
                 decorators: vec![],
                 machine_translation: None,
-                file_modes: vec![],
+                file_modes: c.file_modes.clone(),
             };
             let slot =
                 self.function_slot(module, rust_mod, None, &name, &f, SlotKind::Function, None);
