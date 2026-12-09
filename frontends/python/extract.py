@@ -142,6 +142,9 @@ STD_CHANGES_OUTSIDE_V1 = {
     ("os", name) for name in (
         "remove", "unlink", "rename", "renames", "replace", "rmdir", "removedirs", "truncate", "symlink", "link",
         "chmod", "utime",
+        # Process-wide state and raw descriptors (issue #21): the runtime
+        # takes a mode per call instead.
+        "umask", "open",
     )
 } | {
     ("shutil", name) for name in (
@@ -259,16 +262,33 @@ def module_name_of(rel):
 # ---------------------------------------------------------------- program
 
 
-def file_operation_outside_v1(func, scope, is_path):
+def file_operation_outside_v1(call, scope, is_path):
     """The name of a call that changes files in a way no runtime function
-    does (`p.unlink()`, `os.remove(p)`, `shutil.rmtree(d)`), or None.
-    `is_path(e)` tells whether a receiver is known to be a Path."""
+    does (`p.unlink()`, `os.remove(p)`, `shutil.rmtree(d)`, `os.umask(m)`,
+    `os.open(p, flags)`, `open(p, opener=f)`), or None. `is_path(e)` tells
+    whether a receiver is known to be a Path."""
+    func = call.func
     if isinstance(func, ast.Attribute) and func.attr in PATH_CHANGES_OUTSIDE_V1 and is_path(func.value):
         return f"Path.{func.attr}"
     found = scope.dotted(func)
     if found and found[0] == "std" and ((found[1], found[2]) in STD_CHANGES_OUTSIDE_V1 or found[1] == "tempfile"):
         return f"{found[1]}.{found[2]}"
+    opens = (found == ("builtin", None, "open") or found == ("std", "io", "open")
+             or (isinstance(func, ast.Attribute) and func.attr == "open" and is_path(func.value)))
+    if opens and any(
+        k.arg == "opener" and not (isinstance(k.value, ast.Constant) and k.value.value is None) for k in call.keywords
+    ):
+        return "open with opener"
     return None
+
+
+def iterates_paths(e, is_path):
+    """Whether a loop over `e` gives paths: a path's `iterdir()`,
+    `glob(...)` or `rglob(...)`."""
+    return (
+        isinstance(e, ast.Call) and isinstance(e.func, ast.Attribute)
+        and e.func.attr in ("iterdir", "glob", "rglob") and is_path(e.func.value)
+    )
 
 
 class Program:
@@ -282,6 +302,8 @@ class Program:
         self.unsupported = []
         self.notes = []
         self.modules = {}
+        # file -> names the module binds only to a pathlib.Path.
+        self.path_constants = {}
         # (file, name) -> class/enum/alias node info for type references.
         self.declared = {}
         # (file, qualname) -> Unit, for calls and the fixpoints.
@@ -718,7 +740,6 @@ class Extractor:
                 module["items"].append(self.alias_item(rel, node, name, node.value, types, lines, []))
             elif self.is_main_guard(node):
                 module["main_guard"] = snippet(rel, lines, node)
-                self.top_level_file_operations(rel, node.body, scope)
                 if node.orelse:
                     program.mark_unsupported(rel, node.orelse[0], "else of the main guard")
             elif isinstance(node, (ast.Assign, ast.AnnAssign)) and self.const_target(node) and self.const_target(node) not in assigned:
@@ -735,14 +756,28 @@ class Extractor:
                         elif isinstance(t, ast.Tuple):
                             program.mark_unsupported(rel, node, "top-level destructuring")
                 module["statements"].append(snippet(rel, lines, node))
+        self.top_level_file_operations(rel, body, scope)
         return module
 
     def top_level_file_operations(self, rel, body, scope):
-        """Marks file operations outside v1 in the main guard, which the
-        model fills like a function but no Analyzer unit walks. A receiver
-        is a Path when it is `Path(...)`, `path / "x"`, or a name the
-        guard assigns from one or annotates as one."""
+        """Marks file operations outside v1 in the module's own code: its
+        constants, top-level statements (`module_init`) and main guard,
+        which the model fills like functions but no Analyzer unit walks.
+        Statements are read in order. A receiver is a Path when it is
+        `Path(...)`, `path / "x"`, a path's `iterdir()`/`glob()` item, or a
+        name bound to one before; binding the name to anything else (an
+        assignment, a `for` or `with` target, a tuple, an `except` name)
+        forgets it. Names the module only ever binds to a path are its path
+        constants (`program.path_constants`), which functions see too."""
         paths = set()
+        other = set()
+
+        def keep(name):
+            paths.add(name)
+
+        def drop(name):
+            paths.discard(name)
+            other.add(name)
 
         def is_path(e):
             if isinstance(e, ast.Call):
@@ -752,20 +787,102 @@ class Extractor:
                 return is_path(e.left)
             return isinstance(e, ast.Name) and e.id in paths
 
-        nodes = [n for stmt in body for n in ast.walk(stmt)]
-        for _ in range(2):
-            for n in nodes:
-                if isinstance(n, ast.Assign) and is_path(n.value):
-                    paths.update(t.id for t in n.targets if isinstance(t, ast.Name))
-                elif isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name):
-                    found = scope.dotted(n.annotation)
-                    if (found and found[0] == "std" and found[1] == "pathlib") or (n.value is not None and is_path(n.value)):
-                        paths.add(n.target.id)
-        for n in nodes:
-            if isinstance(n, ast.Call):
-                what = file_operation_outside_v1(n.func, scope, is_path)
-                if what is not None:
-                    self.program.mark_unsupported(rel, n, f"{FILE_OPERATION_OUTSIDE_V1} ({what})")
+        def path_annotation(a):
+            found = scope.dotted(a)
+            return bool(found) and found[0] == "std" and found[1] == "pathlib"
+
+        def calls(node):
+            for n in ast.walk(node):
+                if isinstance(n, ast.Call):
+                    what = file_operation_outside_v1(n, scope, is_path)
+                    if what is not None:
+                        self.program.mark_unsupported(rel, n, f"{FILE_OPERATION_OUTSIDE_V1} ({what})")
+
+        def forget(target):
+            for n in ast.walk(target):
+                if isinstance(n, ast.Name):
+                    drop(n.id)
+                elif isinstance(n, (ast.MatchAs, ast.MatchStar)) and n.name:
+                    drop(n.name)
+                elif isinstance(n, ast.MatchMapping) and n.rest:
+                    drop(n.rest)
+
+        def run(stmts):
+            for stmt in stmts:
+                if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    # Their bodies are units the Analyzer walks.
+                    drop(stmt.name)
+                elif isinstance(stmt, (ast.Import, ast.ImportFrom)):
+                    for a in stmt.names:
+                        drop((a.asname or a.name).split(".")[0])
+                elif isinstance(stmt, ast.TypeAlias):
+                    forget(stmt.name)
+                elif isinstance(stmt, ast.Delete):
+                    for t in stmt.targets:
+                        forget(t)
+                elif isinstance(stmt, ast.Assign):
+                    calls(stmt.value)
+                    for t in stmt.targets:
+                        calls(t)
+                        if isinstance(t, ast.Name) and is_path(stmt.value):
+                            keep(t.id)
+                        else:
+                            forget(t)
+                elif isinstance(stmt, ast.AnnAssign):
+                    if stmt.value is not None:
+                        calls(stmt.value)
+                    if isinstance(stmt.target, ast.Name):
+                        if path_annotation(stmt.annotation) or (stmt.value is not None and is_path(stmt.value)):
+                            keep(stmt.target.id)
+                        else:
+                            drop(stmt.target.id)
+                    else:
+                        calls(stmt.target)
+                elif isinstance(stmt, ast.AugAssign):
+                    # `p /= "x"` keeps a path a path; anything else is not one.
+                    calls(stmt.value)
+                    calls(stmt.target)
+                    if not (isinstance(stmt.op, ast.Div) and isinstance(stmt.target, ast.Name) and stmt.target.id in paths):
+                        forget(stmt.target)
+                elif isinstance(stmt, (ast.For, ast.AsyncFor)):
+                    calls(stmt.iter)
+                    forget(stmt.target)
+                    if isinstance(stmt.target, ast.Name) and iterates_paths(stmt.iter, is_path):
+                        keep(stmt.target.id)
+                    run(stmt.body)
+                    run(stmt.orelse)
+                elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+                    for item in stmt.items:
+                        calls(item.context_expr)
+                        if item.optional_vars is not None:
+                            forget(item.optional_vars)
+                    run(stmt.body)
+                elif isinstance(stmt, (ast.If, ast.While)):
+                    calls(stmt.test)
+                    run(stmt.body)
+                    run(stmt.orelse)
+                elif isinstance(stmt, (ast.Try, ast.TryStar)):
+                    run(stmt.body)
+                    for handler in stmt.handlers:
+                        if handler.type is not None:
+                            calls(handler.type)
+                        if handler.name:
+                            drop(handler.name)
+                        run(handler.body)
+                    run(stmt.orelse)
+                    run(stmt.finalbody)
+                elif isinstance(stmt, ast.Match):
+                    calls(stmt.subject)
+                    for case in stmt.cases:
+                        forget(case.pattern)
+                        if case.guard is not None:
+                            calls(case.guard)
+                        run(case.body)
+                else:
+                    calls(stmt)
+
+        run(body)
+        self.program.path_constants[rel] = paths - other
 
     @staticmethod
     def is_main_guard(node):
@@ -1536,7 +1653,7 @@ class Analyzer:
         """Whether `e` is known to be a `pathlib.Path`: by its type, a call
         of `Path(...)`, `path / "x"`, or a local made from one."""
         ty = self.type_of(e)
-        if ty is not None:
+        if ty is not None and not is_unknown(ty):
             return ty.get("kind") == "runtime" and ty.get("name") == "pathlib.Path"
         if isinstance(e, ast.Call):
             found = self.scope.dotted(e.func)
@@ -1544,20 +1661,31 @@ class Analyzer:
         if isinstance(e, ast.BinOp) and isinstance(e.op, ast.Div):
             return self.is_path(e.left)
         if isinstance(e, ast.Name):
-            return e.id in self.path_locals
+            if e.id in self.locals or e.id in self.params:
+                return e.id in self.path_locals
+            return e.id in self.program.path_constants.get(self.unit.rel, ())
         return False
+
+    def forget_paths(self, target):
+        """A `for`, `with` or tuple target binds its names to something
+        else: they are no longer known paths."""
+        for n in ast.walk(target):
+            if isinstance(n, ast.Name):
+                self.path_locals.discard(n.id)
 
     def file_operation(self, node, func):
         """Marks a call that changes files in a way no runtime function
         does (`p.unlink()`, `os.remove(p)`, `shutil.rmtree(d)`)."""
-        what = file_operation_outside_v1(func, self.scope, self.is_path)
+        what = file_operation_outside_v1(node, self.scope, self.is_path)
         if what is not None:
             self.program.mark_unsupported(self.unit.rel, node, f"{FILE_OPERATION_OUTSIDE_V1} ({what})")
 
     def note_local(self, target, value, annotation=None):
         """Records the class of a local from `x = Cls(...)` or `x: Cls`,
-        and runtime readers made in the function (`r = csv.reader(f)`)."""
+        and runtime readers made in the function (`r = csv.reader(f)`). A
+        tuple or list target forgets the paths it binds."""
         if not isinstance(target, ast.Name):
+            self.forget_paths(target)
             return
         self.local_types.pop(target.id, None)
         if value is not None and self.is_path(value):
@@ -1730,6 +1858,9 @@ class Analyzer:
         if isinstance(node, (ast.For, ast.comprehension)):
             iterated = self.value(node.iter)
             self.bind(node.target, (iterated[0], False) if iterated else None)
+            self.forget_paths(node.target)
+            if isinstance(node.target, ast.Name) and iterates_paths(node.iter, self.is_path):
+                self.path_locals.add(node.target.id)
             over = self.type_of(node.iter)
             if isinstance(node.target, ast.Name) and over is not None and over.get("kind") == "array":
                 element = over["element"]
@@ -1740,6 +1871,7 @@ class Analyzer:
                 self.unit.sites.append((RAISING_ITERATION[kind], f"reading {kind} raises {', '.join(RAISING_ITERATION[kind])} (line {getattr(node, 'lineno', line)})", handlers))
         if isinstance(node, ast.withitem) and node.optional_vars is not None:
             self.bind(node.optional_vars, self.value(node.context_expr))
+            self.forget_paths(node.optional_vars)
         if isinstance(node, ast.ExceptHandler):
             pass
         if isinstance(node, ast.Call):
