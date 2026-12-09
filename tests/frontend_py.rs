@@ -317,6 +317,37 @@ fn commands_match_their_snapshot() {
     assert!(!function(&program, "main.py", "run").params[0].mutated);
 }
 
+/// Shapes from the PR #10 and #11 reviews (`tests/fixtures/py/followup`).
+#[test]
+fn followup_shapes_match_their_snapshot() {
+    let program = check_snapshot("followup");
+    let throws = |name: &str| function(&program, "main.py", name).throws;
+    // `d[k] += n` reads `d[k]` first: KeyError, which `restock` catches.
+    assert!(throws("add"), "add");
+    assert!(!throws("restock"), "restock");
+    // Division by a non-zero number literal cannot raise; by a variable
+    // it can (some handler names ZeroDivisionError).
+    assert!(!throws("half") && !throws("halve"), "half, halve");
+    assert!(throws("per") && !throws("safe_per"), "per, safe_per");
+    // The class of an object a project function or a classmethod returns
+    // comes from its return hint, so `get` (a builtin method name too)
+    // reaches the project method that raises.
+    assert!(throws("first_item"), "first_item");
+    assert!(throws("setting"), "setting");
+    // A dataclass's generated __init__ takes the fields its body declares;
+    // what __post_init__ or other methods assign are fields, not
+    // parameters.
+    let order = match program.item("store.py", "Order") {
+        Some(Item::Class(c)) => c.clone(),
+        other => panic!("Order: {other:?}"),
+    };
+    let ctor = order.constructor.as_ref().unwrap();
+    let params: Vec<&str> = ctor.params.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(params, ["qty", "price"]);
+    let fields: Vec<&str> = order.fields.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(fields, ["qty", "price", "total", "cache"]);
+}
+
 /// A link to a file or a folder stops the frontend, as in the TypeScript
 /// one; the file it points to is never read into the program.
 #[test]
@@ -341,6 +372,48 @@ fn links_in_the_source_folder_stop_the_frontend() {
         );
         assert!(!log.contains("LINK_MARKER_3e9b"), "{log}");
     }
+}
+
+/// A source folder that is itself a link is refused, for TypeScript and
+/// Python: the frontends would read (and the confined run be allowed to
+/// read) the folder it names, and the sources go into prompts and
+/// recordings.
+#[test]
+fn a_source_folder_that_is_a_link_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    for (lang, file, text) in [
+        (
+            rustport::lang::Lang::Python,
+            "main.py",
+            "SRC_LINK_MARKER_9d2c = 1\n",
+        ),
+        (
+            rustport::lang::Lang::Ts,
+            "main.ts",
+            "export const SRC_LINK_MARKER_9d2c = 1;\n",
+        ),
+    ] {
+        let outside = dir.path().join(format!("outside-{file}"));
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join(file), text).unwrap();
+        let project = dir.path().join(format!("project-{file}"));
+        fs::create_dir(&project).unwrap();
+        std::os::unix::fs::symlink(&outside, project.join("src")).unwrap();
+        let err = match rustport::convert::read_input(&project, Some(lang)) {
+            Ok(_) => panic!("{file}: a linked src folder was read"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), rustport::error::ErrorKind::Usage, "{file}");
+        assert!(err.message().contains("링크"), "{file}: {}", err.message());
+        assert!(!err.message().contains("SRC_LINK_MARKER_9d2c"));
+    }
+    // The frontends refuse it too when called directly.
+    let link = dir.path().join("project-main.py/src");
+    let err = extract_py(&link, None).unwrap_err();
+    assert!(err.message().contains("링크"), "{}", err.message());
+    let link = dir.path().join("project-main.ts/src");
+    let err = frontend::extract_ts(&link).unwrap_err();
+    assert!(err.message().contains("링크"), "{}", err.message());
 }
 
 /// Markers the record must never hold: a value given as an argument, the

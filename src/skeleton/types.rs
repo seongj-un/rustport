@@ -601,7 +601,9 @@ impl<'p> Types<'p> {
                 other if f.optional => (RTy::Option(Box::new(other), true), true),
                 other => (other, false),
             };
-            let rust_name = names::unique(names::snake(&f.name), |n| {
+            // `process` gives `process_` (and a serde rename): the checks
+            // read a bare `process` in a macro call as `std::process`.
+            let rust_name = names::unique(names::value(names::snake(&f.name)), |n| {
                 out.iter().any(|o| o.rust_name == n)
             });
             out.push(FieldCode {

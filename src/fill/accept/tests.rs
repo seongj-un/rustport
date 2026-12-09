@@ -534,11 +534,11 @@ fn python_file_writes_follow_the_original() {
         ),
         (
             "let _ = py::TextIO::open(\"x\", \"w\", None, None); unreachable!()",
-            "쓰기 모드로 열 수 없습니다: open",
+            "읽기 전용으로 확인되지 않는 open은 쓸 수 없습니다",
         ),
         (
             "let _ = py::TextIO::open(\"x\", \"a+\", None, None); unreachable!()",
-            "쓰기 모드로 열 수 없습니다: open",
+            "읽기 전용으로 확인되지 않는 open은 쓸 수 없습니다",
         ),
         (
             "std::fs::write(\"x\", \"y\").ok(); unreachable!()",
@@ -632,4 +632,51 @@ fn python_answers_keep_the_signature_and_leave_no_todo() {
         "{}",
         messages(&answer)
     );
+}
+
+/// The forms that passed the literal-only check: the mode in a variable,
+/// a raw literal, `open` as a value, a built string, `concat!`, an escaped
+/// literal; and the runtime's write functions by name.
+#[test]
+fn python_file_writes_are_refused_by_name_whatever_the_mode() {
+    let s = python_skeleton();
+    for body in [
+        "let m = \"w\"; let _ = py::TextIO::open(\"x\", m, None, None); unreachable!()",
+        "let _ = py::TextIO::open(\"x\", r\"w\", None, None); unreachable!()",
+        "let _ = py::TextIO::open(\"x\", r#\"a\"#, None, None); unreachable!()",
+        "let f = py::TextIO::open; let _ = f(\"x\", \"w\", None, None); unreachable!()",
+        "let _ = [\"x\"].iter().map(|p| (py::TextIO::open)(p, \"r\", None, None)); unreachable!()",
+        "let _ = py::TextIO::open(\"x\", &\"w\".to_string(), None, None); unreachable!()",
+        "let _ = py::TextIO::open(\"x\", concat!(\"w\"), None, None); unreachable!()",
+        "let _ = py::TextIO::open(\"x\", \"\\x77\", None, None); unreachable!()",
+        "let _ = py::TextIO::open(\"x\"); unreachable!()",
+    ] {
+        let answer = python_answer(&s, "util::total", body);
+        assert!(
+            messages(&answer).contains("읽기 전용으로 확인되지 않는 open은 쓸 수 없습니다"),
+            "{body}: {}",
+            messages(&answer)
+        );
+        assert!(answer.functions.is_empty(), "{body}");
+    }
+    let answer = python_answer(
+        &s,
+        "util::total",
+        "let _ = py::Path::new(\"x\").write_bytes(b\"y\"); unreachable!()",
+    );
+    assert!(
+        messages(&answer).contains("파일을 쓸 수 없습니다: write_bytes"),
+        "{}",
+        messages(&answer)
+    );
+    // A read-only mode literal, plain or raw, and std's one-argument
+    // `File::open` (read-only) are fine.
+    for body in [
+        "let _ = py::TextIO::open(\"x\", \"r\", Some(\"utf-8\"), None); unreachable!()",
+        "let _ = py::TextIO::open(\"x\", r\"rt\", None, Some(\"\")); unreachable!()",
+        "let _ = std::fs::File::open(\"x\"); unreachable!()",
+    ] {
+        let answer = python_answer(&s, "util::total", body);
+        assert!(answer.problems.is_empty(), "{body}: {}", messages(&answer));
+    }
 }

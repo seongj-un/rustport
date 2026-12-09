@@ -130,6 +130,38 @@ pub fn extract_py(src: &Path, observed: Option<&Observations>) -> Result<Program
     )
 }
 
+/// `src` as a canonical path, once it is shown to be a real folder: a
+/// source folder that is itself a link is refused, as links inside it are
+/// (the frontends stop on those). Following it would let the confined
+/// frontend read the folder it names, and those files would go into
+/// prompts and recordings.
+pub fn source_folder(src: &Path) -> Result<PathBuf, Error> {
+    let meta = fs::symlink_metadata(src).map_err(|e| {
+        Error::usage(format!(
+            "프로젝트에 src 폴더가 없습니다: {}: {e}",
+            show_path(src)
+        ))
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(Error::usage(format!(
+            "src 폴더가 링크입니다. 링크는 따라가지 않으니 진짜 폴더를 주세요: {}",
+            show_path(src)
+        )));
+    }
+    if !meta.is_dir() {
+        return Err(Error::usage(format!(
+            "프로젝트에 src 폴더가 없습니다: {}",
+            show_path(src)
+        )));
+    }
+    src.canonicalize().map_err(|e| {
+        Error::usage(format!(
+            "소스 폴더를 열지 못했습니다: {}: {e}",
+            show_path(src)
+        ))
+    })
+}
+
 /// Runs a frontend on `src`, confined, and reads its output. `argv` gets
 /// the canonical source folder and the run's work folder; `input` is a
 /// file written into the work folder first.
@@ -141,12 +173,7 @@ fn run_frontend(
     argv: impl FnOnce(&Path, &Path) -> Vec<OsString>,
     input: Option<(&str, &str)>,
 ) -> Result<Program, Error> {
-    let src = src.canonicalize().map_err(|e| {
-        Error::usage(format!(
-            "소스 폴더를 열지 못했습니다: {}: {e}",
-            show_path(src)
-        ))
-    })?;
+    let src = source_folder(src)?;
     let isolation = match sandbox::support() {
         Support::Landlock { abi } => Isolation::Confined { abi: *abi },
         // The frontend is rustport's own code and only parses: without
@@ -238,12 +265,7 @@ pub fn observe_py(sample: &Sample, isolation: Isolation) -> Result<Observations,
             "build 명령이 있는 Python 샘플은 실행 중 타입을 모을 수 없습니다",
         ));
     }
-    let src = sample.src_dir().canonicalize().map_err(|e| {
-        Error::usage(format!(
-            "소스 폴더를 열지 못했습니다: {}: {e}",
-            show_path(&sample.src_dir())
-        ))
-    })?;
+    let src = source_folder(&sample.src_dir())?;
     let argv = sample::expand(&sample.run, &src, None);
     let record = record_name();
     let full = observer_argv(&argv, &src, &observer, &record).ok_or_else(|| {

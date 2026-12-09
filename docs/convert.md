@@ -23,7 +23,7 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
 
 ## 입력
 
-변환이 읽는 것은 `sample.toml`의 언어와 `<프로젝트>/src`뿐입니다. 샘플의 `reference-rust/`는 읽지 않고, 프로젝트 폴더의 다른 파일도 훑지 않습니다. 검증 단계는 `cases/`의 케이스 정의와 기대 결과를 `compare`와 같은 엔진으로만 씁니다. 그래서 모델이 보는 정답 정보는 실패한 케이스의 차이뿐입니다.
+변환이 읽는 것은 `sample.toml`의 언어와 `<프로젝트>/src`뿐입니다. `src` 폴더 자체가 링크이면 사용법 오류(종료 코드 2)로 멈춥니다. 링크를 따라가면 프런트엔드가 링크가 가리키는 폴더를 읽고(격리도 그 폴더 읽기를 허용), 그 파일이 프롬프트와 녹화로 가기 때문입니다. `src` 안의 링크도 프런트엔드가 멈춥니다(TypeScript와 Python 모두). 샘플의 `reference-rust/`는 읽지 않고, 프로젝트 폴더의 다른 파일도 훑지 않습니다. 검증 단계는 `cases/`의 케이스 정의와 기대 결과를 `compare`와 같은 엔진으로만 씁니다. 그래서 모델이 보는 정답 정보는 실패한 케이스의 차이뿐입니다.
 
 ## 단계
 
@@ -37,8 +37,8 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
 
 ### 모듈과 이름
 
-- `a/b.ts`는 `src/a_b.rs`가 됩니다. Rust나 뼈대가 쓰는 이름(`main`, `js`, `thrown`, `lib`, `std` 등)은 `_ts`를 붙입니다(`main.ts`는 `main_ts`).
-- 함수, 메서드, 변수 이름은 snake_case, 타입은 PascalCase, 리터럴 상수는 SCREAMING_SNAKE_CASE입니다. Rust 예약어와 겹치면 `_`를 붙입니다. 자유 함수, 상수, import 이름 `process`도 `process_`가 됩니다. 검사는 매크로 호출 안의 `process`(`println!("{}", process(x))`)를 `std::process` 모듈로 보고 거절하기 때문입니다(`r#process`도 `process`로 읽습니다).
+- `a/b.ts`는 `src/a_b.rs`가 됩니다. Rust나 뼈대가 쓰는 이름(`main`, `js`, `thrown`, `lib`, `std` 등)과 `process`는 `_ts`를 붙입니다(`main.ts`는 `main_ts`, `process.ts`는 `process_ts`). `process`는 검사가 `process::` 경로를 어디서나 `std::process`로 읽어, 규칙이 쓴 `use crate::process::{...}`가 변환 전체를 멈추게 하기 때문입니다. Python도 같습니다(`process.py`는 `process_py`).
+- 함수, 메서드, 변수 이름은 snake_case, 타입은 PascalCase, 리터럴 상수는 SCREAMING_SNAKE_CASE입니다. Rust 예약어와 겹치면 `_`를 붙입니다. 자유 함수, 상수, import, 매개변수, 필드 이름 `process`도 `process_`가 됩니다. 필드는 `#[serde(rename = "process")]`로 JSON 이름을 지킵니다. 검사는 매크로 호출 안의 `process`(`println!("{}", process(x))`)를 `std::process` 모듈로 보고 거절하기 때문입니다(`r#process`도 `process`로 읽습니다).
 - import는 `use crate::<모듈>::{...}`가 됩니다. 별칭 import는 `as`로 옮깁니다. `node:fs` 같은 런타임 모듈은 `src/js.rs`가 대신합니다.
 
 ### 타입

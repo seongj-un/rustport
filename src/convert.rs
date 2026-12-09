@@ -90,12 +90,10 @@ pub fn read_input(project: &Path, lang: Option<Lang>) -> Result<Input, Error> {
         )));
     }
     let src = project.join("src");
-    if !src.is_dir() {
-        return Err(Error::usage(format!(
-            "프로젝트에 src 폴더가 없습니다: {}",
-            show_path(&src)
-        )));
-    }
+    // `src` itself must be a real folder: a link would make the frontends
+    // read (and the confined run be allowed to read) the folder it names,
+    // and the sources go into prompts and recordings.
+    frontend::source_folder(&src)?;
     /// The entry file of `[original] run` (`python3 -B {src}/main.py` gives
     /// `main.py`): the first argument under `{src}/` ending in `.py`.
     fn python_entry(run: &[String]) -> Option<String> {

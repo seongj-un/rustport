@@ -1011,6 +1011,9 @@ class Extractor:
             else:
                 program.mark_unsupported(rel, member, "class body statement")
         post_init = next((m for m in node.body if isinstance(m, ast.FunctionDef) and m.name == "__post_init__"), None)
+        # The fields the class body declares: a dataclass's generated
+        # `__init__` takes these, not what its methods assign to `self`.
+        declared = {f["name"] for f in fields}
         if constructor is not None or dataclass and post_init is not None:
             # What `__init__`, `__post_init__` and the other methods assign
             # to `self` besides the declared fields.
@@ -1027,7 +1030,7 @@ class Extractor:
             }
             init_params = []
             for f in fields:
-                if f["is_static"] or f["name"] in no_init:
+                if f["is_static"] or f["name"] in no_init or f["name"] not in declared:
                     continue
                 init_params.append(param_entry(
                     f["name"], f["ty"], optional=f["initializer"] is not None, default=f["initializer"],
@@ -1473,11 +1476,30 @@ class Analyzer:
             if callee is not None and callee[1].endswith(".__init__"):
                 self.local_classes[target.id] = (callee[0], callee[1].removesuffix(".__init__"))
                 return
+            returned = self.returned_class(callee)
+            if returned is not None:
+                self.local_classes[target.id] = returned
+                return
             found = self.scope.dotted(value.func)
             if found and found[0] == "std" and found[1] == "csv" and f"csv.{found[2]}" in RAISING_ITERATION:
                 self.reader_vars[target.id] = f"csv.{found[2]}"
                 return
         self.local_classes.pop(target.id, None)
+
+    def returned_class(self, callee):
+        """The project class a project function or method returns, by its
+        return hint (`-> Store`, `-> "Config"`, `-> Store | None`), for
+        `store = open_store(p)` and `cfg = Config.load(p)`."""
+        unit = self.program.units.get(callee) if callee is not None else None
+        if unit is None or unit.fn is None:
+            return None
+        ty = unit.fn.get("returns")
+        if ty is not None and ty.get("kind") == "union":
+            named = [t for t in ty["types"] if t.get("kind") == "named"]
+            ty = named[0] if len(named) == 1 else ty
+        if ty is not None and ty.get("kind") == "named" and (ty.get("file"), ty.get("name")) in self.program.classes:
+            return (ty["file"], ty["name"])
+        return None
 
     def methods_named(self, attr):
         """Project methods called `attr`, for a receiver of unknown class."""
@@ -1597,8 +1619,13 @@ class Analyzer:
             raised = self.lookup_errors(node.value)
             if raised:
                 self.unit.sites.append((raised, f"{ast.unparse(node)} raises {', '.join(raised)} (line {line})", handlers))
-        division = isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Div, ast.FloorDiv, ast.Mod)) and not self.is_text(node.left)
-        division = division or isinstance(node, ast.AugAssign) and isinstance(node.op, (ast.Div, ast.FloorDiv, ast.Mod))
+        # `d[k] += n` reads `d[k]` first.
+        if isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Subscript) and not isinstance(node.target.slice, ast.Slice):
+            raised = self.lookup_errors(node.target.value)
+            if raised:
+                self.unit.sites.append((raised, f"{ast.unparse(node)} reads {ast.unparse(node.target)} and raises {', '.join(raised)} (line {line})", handlers))
+        division = isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Div, ast.FloorDiv, ast.Mod)) and not self.is_text(node.left) and not nonzero_number(node.right)
+        division = division or isinstance(node, ast.AugAssign) and isinstance(node.op, (ast.Div, ast.FloorDiv, ast.Mod)) and not nonzero_number(node.value)
         if division:
             raised = sorted(DIVISION_ERRORS & self.program.caught_names())
             if raised:
@@ -1983,6 +2010,14 @@ def fill_detail(hint, seen):
 # ---------------------------------------------------------------- main
 
 
+def nonzero_number(e):
+    """A number literal other than zero (`2`, `-2`, `0.5`): dividing by
+    it cannot raise ZeroDivisionError."""
+    if isinstance(e, ast.UnaryOp) and isinstance(e.op, (ast.USub, ast.UAdd)):
+        e = e.operand
+    return isinstance(e, ast.Constant) and type(e.value) in (int, float) and e.value != 0
+
+
 def main(argv):
     args = argv[1:]
     observed_path = None
@@ -1994,6 +2029,8 @@ def main(argv):
         args = args[:i] + args[i + 2:]
     if len(args) != 1:
         fail("usage: extract.py <src> [--observed <file>]")
+    if os.path.islink(args[0]):
+        fail(f"links are not supported: {args[0]}")
     root = os.path.realpath(args[0])
     if not os.path.isdir(root):
         fail(f"not a folder: {root}")

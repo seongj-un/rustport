@@ -48,6 +48,9 @@ serde_json = { version = \"1\", features = [\"preserve_order\"] }\n";
 /// Module names the skeleton itself uses or Rust reserves.
 const RESERVED_MODULES: &[&str] = &[
     "main", "js", "thrown", "lib", "std", "core", "alloc", "crate",
+    // The safety checks read `process::` anywhere as `std::process`, so
+    // `use crate::process::{..}` would stop the whole conversion.
+    "process",
 ];
 
 /// Python files that would name a module the same as the Python runtime,
@@ -1266,7 +1269,7 @@ impl Gen<'_> {
                     param
                 }
             };
-            let pname = names::unique(names::snake(&p.name), |n| seen.contains(n));
+            let pname = names::unique(names::value(names::snake(&p.name)), |n| seen.contains(n));
             seen.insert(pname.clone());
             params.push(format!("{pname}: {ty}"));
         }
