@@ -623,7 +623,7 @@ fn file_operations_outside_v1_stop_before_any_model_call() {
     fs::create_dir_all(py.join("src")).unwrap();
     fs::write(
         py.join("src/main.py"),
-        "import os\nimport sys\nfrom pathlib import Path\n\nSTALE = Path(\"ledger.lock\")\nif STALE.exists():\n    STALE.unlink()\n\n\nclass Shop:\n    def touch(self) -> None:\n        pass\n\n\ndef opener(path: str, flags: int) -> int:\n    return os.open(path, flags, 0o600)\n\n\ndef clean(name: str, shop: Shop) -> None:\n    os.umask(0o077)\n    os.makedirs(name, mode=0o700, exist_ok=True)\n    p = Path(name)\n    p.write_text(\"x\")\n    (p / \"a\").mkdir(parents=True, exist_ok=True)\n    p.unlink()\n    Path(name).touch()\n    shop.touch()\n    d = Path(name)\n    for q in d.iterdir():\n        q.chmod(0o600)\n    for p in [\"a-b\", \"c-d\"]:\n        print(p.replace(\"-\", \"_\"))\n\n\nif __name__ == \"__main__\":\n    clean(sys.argv[1], Shop())\n    Shop().touch()\n    old = Path(sys.argv[1])\n    old.rename(sys.argv[1] + \".old\")\n    path = Path(sys.argv[1])\n    path = path.read_text().strip()\n    print(path.replace(\"\\t\", \" \"))\n    with open(sys.argv[1], \"a\", opener=opener) as f:\n        f.write(\"x\")\n    with open(sys.argv[1], \"a\", opener=None) as f:\n        f.write(\"y\")\n",
+        "import os\nimport sys\nfrom pathlib import Path\n\nSTALE = Path(\"ledger.lock\")\nif STALE.exists():\n    STALE.unlink()\n\n\nclass Shop:\n    def touch(self) -> None:\n        pass\n\n\ndef opener(path: str, flags: int) -> int:\n    return os.open(path, flags, 0o600)\n\n\ndef clean(name: str, shop: Shop) -> None:\n    STALE.rename(name + \".lock\")\n    os.umask(0o077)\n    os.makedirs(name, mode=0o700, exist_ok=True)\n    p = Path(name)\n    p.write_text(\"x\")\n    (p / \"a\").mkdir(parents=True, exist_ok=True)\n    p.unlink()\n    Path(name).touch()\n    shop.touch()\n    d = Path(name)\n    for q in d.iterdir():\n        q.chmod(0o600)\n    for p in [\"a-b\", \"c-d\"]:\n        print(p.replace(\"-\", \"_\"))\n\n\nif __name__ == \"__main__\":\n    clean(sys.argv[1], Shop())\n    Shop().touch()\n    old = Path(sys.argv[1])\n    old.rename(sys.argv[1] + \".old\")\n    path = Path(sys.argv[1])\n    path = path.read_text().strip()\n    print(path.replace(\"\\t\", \" \"))\n    with open(sys.argv[1], \"a\", opener=opener) as f:\n        f.write(\"x\")\n    with open(sys.argv[1], \"a\", opener=None) as f:\n        f.write(\"y\")\n",
     )
     .unwrap();
     let replay = dir.path().join("empty-replay");
@@ -649,11 +649,13 @@ fn file_operations_outside_v1_stop_before_any_model_call() {
             // function, `q.chmod` on an `iterdir()` item; not `.replace`
             // on a name rebound to a str (in a `for` and in the guard).
             // `os.umask`, `os.open` and `open(.., opener=f)`; not
-            // `opener=None` or `os.makedirs(.., mode=)`.
+            // `opener=None` or `os.makedirs(.., mode=)`. `STALE.rename` in
+            // a function: a module path constant.
             vec![
                 "(Path.unlink)",
                 "(Path.unlink)",
                 "(Path.touch)",
+                "(Path.rename)",
                 "(Path.rename)",
                 "(Path.chmod)",
                 "(os.umask)",
