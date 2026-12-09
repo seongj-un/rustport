@@ -39,8 +39,12 @@ use crate::text::{show_path, tail_lines};
 /// Time one clang or c2rust run may take.
 const TOOL_TIMEOUT: Duration = Duration::from_secs(300);
 /// Largest syntax tree read for one `.c` file (a small file with the
-/// standard headers is a few megabytes).
-const AST_CAP: usize = 256 * 1024 * 1024;
+/// standard headers is a few megabytes; wordstat's largest is under 4 MB).
+/// A tree past it, as nested macros make from a few lines, is a usage
+/// error: reading it would need many times its size in memory (issue #28).
+const AST_CAP: usize = 48 * 1024 * 1024;
+/// Largest sum of the syntax trees of all `.c` files of a project.
+const AST_TOTAL_CAP: usize = 192 * 1024 * 1024;
 /// Largest output of a `--version` run.
 const VERSION_CAP: usize = 64 * 1024;
 /// Largest source file read.
@@ -183,6 +187,13 @@ pub fn flags(build: Option<&[String]>, src: &Path) -> Result<Flags, Error> {
     Ok(Flags { args, files })
 }
 
+/// A source file as a tool argument: `./` in front, so a file named
+/// `@args.c` or `-fplugin.c` is a file, not a response file or an option
+/// (issue #28).
+fn file_arg(file: &str) -> OsString {
+    format!("./{file}").into()
+}
+
 /// `.c` files under `dir`, relative to `root`, not through links.
 fn list_c_files(root: &Path, dir: &Path, out: &mut Vec<String>) -> Result<(), Error> {
     let entries = fs::read_dir(dir)
@@ -311,13 +322,17 @@ impl Runner {
             limits: Some(Limits::BUILD),
             confine,
         };
-        let output = exec::run(&spec).map_err(|e| {
-            Error::failed(format!(
-                "{}이 끝나지 않았습니다: {e}",
-                tool.file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default()
-            ))
+        let name = tool
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let output = exec::run(&spec).map_err(|e| match e {
+            // Too much output is the input's doing, not a failure.
+            exec::RunError::OutputTooLarge { cap, .. } => Error::usage(format!(
+                "{name}의 출력이 너무 큽니다(최대 {} MB)",
+                cap / (1024 * 1024)
+            )),
+            e => Error::failed(format!("{name}이 끝나지 않았습니다: {e}")),
         })?;
         Ok(Ran {
             ok: output.status.success(),
@@ -359,7 +374,14 @@ pub fn extract_c(src: &Path, build: Option<&[String]>) -> Result<Program, Error>
     })?;
     let runner = Runner::new()?;
     let sources = read_sources(&src)?;
+    let too_large = |file: &str, cap: usize| {
+        Error::usage(format!(
+            "clang이 만든 {file}의 구문 트리가 너무 큽니다(최대 {} MB). 매크로가 크게 펼쳐지는 코드는 v1 범위 밖입니다(docs/convert-c.md)",
+            cap / (1024 * 1024)
+        ))
+    };
     let mut units = Vec::new();
+    let mut total = 0usize;
     for file in &flags.files {
         let mut argv: Vec<OsString> = vec![
             clang.clone().into(),
@@ -369,8 +391,13 @@ pub fn extract_c(src: &Path, build: Option<&[String]>) -> Result<Program, Error>
             "-fno-color-diagnostics".into(),
         ];
         argv.extend(flags.args.iter().map(OsString::from));
-        argv.push(file.into());
-        let ran = runner.run(argv, &src, &src, AST_CAP)?;
+        argv.push(file_arg(file));
+        let ran = match runner.run(argv, &src, &src, AST_CAP) {
+            Err(e) if e.kind() == crate::error::ErrorKind::Usage => {
+                return Err(too_large(file, AST_CAP));
+            }
+            other => other?,
+        };
         if !ran.ok {
             return Err(Error::failed(format!(
                 "clang이 {file}을 읽지 못했습니다(종료 코드 {})",
@@ -378,12 +405,19 @@ pub fn extract_c(src: &Path, build: Option<&[String]>) -> Result<Program, Error>
             ))
             .with_log(ran.stderr_tail));
         }
-        let ast: Value = serde_json::from_slice(&ran.stdout).map_err(|e| {
-            Error::failed(format!("clang의 구문 트리를 읽지 못했습니다({file}): {e}"))
-        })?;
+        total += ran.stdout.len();
+        if total > AST_TOTAL_CAP {
+            return Err(too_large(file, AST_TOTAL_CAP));
+        }
+        // Only the project's declarations are kept, each as it is read.
+        let decls =
+            clang::top_level_decls(&ran.stdout, &|raw| build::project_file_of(raw, &sources))
+                .map_err(|e| {
+                    Error::failed(format!("clang의 구문 트리를 읽지 못했습니다({file}): {e}"))
+                })?;
         units.push(build::Unit {
             file: file.clone(),
-            ast,
+            decls,
         });
     }
     let clang_version = runner.version(&clang, &src).unwrap_or_else(|| "?".into());
@@ -432,7 +466,7 @@ fn machine_translations(
             let mut arguments = vec!["cc".to_string()];
             arguments.extend(flags.args.iter().cloned());
             arguments.push("-c".into());
-            arguments.push(file.clone());
+            arguments.push(file_arg(file).to_string_lossy().into_owned());
             serde_json::json!({
                 "directory": src.to_string_lossy(),
                 "file": src.join(file).to_string_lossy(),

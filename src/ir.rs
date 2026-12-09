@@ -286,7 +286,9 @@ pub struct Function {
     /// only, `docs/convert-python.md`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub observed_returns: Vec<String>,
-    /// Python: the function's own decorators by name.
+    /// Python: the function's own decorators by name. C: `static` for a
+    /// static function defined in a header, which every file including the
+    /// header calls (the skeleton makes it `pub(crate)` and imports it).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub decorators: Vec<String>,
     /// C: c2rust's machine translation of the function (unsafe Rust), a
@@ -320,6 +322,10 @@ pub struct Param {
     /// keyword arguments.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub keywords: bool,
+    /// C: the function uses the pointer as an array (`p[i]`, `p + n`,
+    /// `p++`), so its Rust type is a slice and needs a length.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub indexed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

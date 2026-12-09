@@ -114,6 +114,98 @@ impl Walker {
     }
 }
 
+/// Reads one `-ast-dump=json` tree and keeps only the top-level
+/// declarations whose file `keep` takes (it gets the file as clang printed
+/// it: `main.c`, `./table.h`, `/usr/include/stdio.h`), as (what `keep`
+/// returned, the declaration), in order. Each declaration is read on its
+/// own and the others (the system headers', most of the tree) are dropped
+/// at once, so the whole tree is never in memory (issue #28).
+pub fn top_level_decls(
+    json: &[u8],
+    keep: &dyn Fn(&str) -> Option<String>,
+) -> Result<Vec<(String, Value)>, serde_json::Error> {
+    use serde::Deserializer as _;
+    let mut tu = Tu {
+        keep,
+        walker: Walker::default(),
+        out: Vec::new(),
+    };
+    let mut de = serde_json::Deserializer::from_slice(json);
+    (&mut de).deserialize_map(&mut tu)?;
+    de.end()?;
+    Ok(tu.out)
+}
+
+/// The translation unit being read by [`top_level_decls`].
+struct Tu<'k> {
+    keep: &'k dyn Fn(&str) -> Option<String>,
+    walker: Walker,
+    out: Vec<(String, Value)>,
+}
+
+impl Tu<'_> {
+    /// One top-level declaration: kept when its file is, walked either way
+    /// (the file of the next one may be printed only here).
+    fn take(&mut self, node: Value) {
+        let mut first = None;
+        let mut seen = false;
+        self.walker.walk(&node, &mut |n, pos| {
+            if !seen && std::ptr::eq(n, &node) {
+                first = pos.cloned();
+                seen = true;
+            }
+        });
+        if let Some(file) = first.and_then(|p| p.file).and_then(|raw| (self.keep)(&raw)) {
+            self.out.push((file, node));
+        }
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for &mut Tu<'_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a clang translation unit")
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        while let Some(key) = map.next_key::<String>()? {
+            if key == "inner" {
+                map.next_value_seed(Inner(&mut *self))?;
+            } else {
+                map.next_value::<serde::de::IgnoredAny>()?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The `inner` list of the translation unit, read one node at a time.
+struct Inner<'a, 'k>(&'a mut Tu<'k>);
+
+impl<'de> serde::de::DeserializeSeed<'de> for Inner<'_, '_> {
+    type Value = ();
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+        d.deserialize_seq(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for Inner<'_, '_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("the declarations of a translation unit")
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        while let Some(node) = seq.next_element::<Value>()? {
+            self.0.take(node);
+        }
+        Ok(())
+    }
+}
+
 /// The `kind` of a node.
 pub fn kind(node: &Value) -> &str {
     node.get("kind").and_then(Value::as_str).unwrap_or("")

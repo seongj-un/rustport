@@ -288,6 +288,113 @@ fn shapes_skeleton_follows_the_c_rules() {
     assert!(files.contains_key("src/c.rs") && !files.contains_key("src/thrown.rs"));
 }
 
+/// Issue #28: array parameters, a header's static function, a C type
+/// named `arg`, standard functions outside the runtime, and a file name
+/// clang could take for a response file.
+#[test]
+fn review28_shapes_follow_the_c_rules() {
+    let program = extract_c(&repo().join("tests/fixtures/c/review28/src"), None).unwrap();
+    let outside: Vec<&str> = program
+        .unsupported
+        .iter()
+        .map(|u| u.construct.as_str())
+        .collect();
+    assert_eq!(
+        outside,
+        [
+            "standard library function outside the v1 runtime (srand)",
+            "standard library function outside the v1 runtime (rand)",
+        ],
+        "{:?}",
+        program.unsupported
+    );
+    let rand = &program.unsupported[1];
+    assert_eq!((rand.file.as_str(), rand.line), ("@main.c", 15));
+
+    // The header's static function: one item, in the header's module.
+    let clamps: Vec<&Function> = program
+        .modules
+        .iter()
+        .flat_map(|m| m.items.iter())
+        .filter_map(|i| match i {
+            Item::Function(f) if f.name == "clamp" => Some(f),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(clamps.len(), 1);
+    assert_eq!(clamps[0].decorators, ["static"]);
+    assert!(!clamps[0].exported);
+
+    let indexed: Vec<(&str, bool)> = ["fill", "first", "total", "put"]
+        .iter()
+        .map(|name| {
+            let f = function(&program, "util.c", name);
+            (*name, f.params[0].indexed)
+        })
+        .collect();
+    assert_eq!(
+        indexed,
+        [
+            ("fill", true),
+            ("first", true),
+            ("total", true),
+            ("put", false)
+        ]
+    );
+
+    let skeleton = skeleton::generate(&program, "review28");
+    let files = skeleton.render_alone().files;
+    let util_rs = &files["src/util.rs"];
+    for want in [
+        // The length keeps its C type.
+        "pub fn fill(mut a: &mut [i32], mut n: i32) {",
+        "pub fn total(mut p: &mut [i32], mut count: i32) -> i32 {",
+        "pub fn put(mut out: &mut i32, mut v: i32) {",
+        "pub(crate) fn clamp(mut v: i32, mut lo: i32, mut hi: i32) -> i32 {",
+        "pub struct Arg2 {",
+        "pub fn clock() -> i64 {",
+    ] {
+        assert!(util_rs.contains(want), "{want}\n---\n{util_rs}");
+    }
+    assert!(!util_rs.contains("pub struct Arg {"), "{util_rs}");
+    let first = skeleton.slots.iter().find(|s| s.name == "first").unwrap();
+    assert!(first.signature.is_none(), "{first:?}");
+    assert!(
+        first
+            .unmapped
+            .as_deref()
+            .is_some_and(|u| u.contains("길이 매개변수")),
+        "{first:?}"
+    );
+    let main_rs = files
+        .iter()
+        .find(|(name, body)| name.ends_with(".rs") && body.contains("pub fn main() -> i32 {"))
+        .map(|(_, body)| body)
+        .unwrap();
+    assert!(main_rs.contains("clamp"), "{main_rs}");
+}
+
+/// Issue #28: a few lines of nested macros make a syntax tree of hundreds
+/// of megabytes; past the cap it is a usage error, not a failure or an
+/// out-of-memory kill.
+#[test]
+fn a_syntax_tree_past_the_cap_is_a_usage_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut text = String::from("#define A0 (x + x)\n");
+    for i in 1..=18 {
+        text.push_str(&format!("#define A{i} (A{} + A{})\n", i - 1, i - 1));
+    }
+    text.push_str("int f(int x) { return A18; }\nint main(void) { return f(1); }\n");
+    std::fs::write(dir.path().join("main.c"), text).unwrap();
+    let err = extract_c(dir.path(), None).unwrap_err();
+    assert_eq!(err.kind(), rustport::error::ErrorKind::Usage);
+    assert!(
+        err.message().contains("구문 트리가 너무 큽니다"),
+        "{}",
+        err.message()
+    );
+}
+
 #[test]
 fn build_flags_must_stay_in_src() {
     let bad: Vec<String> = ["cc", "-I/usr/include/x", "{src}/main.c"]
