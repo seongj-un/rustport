@@ -337,10 +337,60 @@ fn python_fixture(name: &str) -> Program {
 
 #[test]
 fn python_fixture_skeletons_pass_cargo_check() {
-    for name in ["types", "classes", "flow", "unsupported", "review"] {
+    for name in [
+        "types",
+        "classes",
+        "flow",
+        "unsupported",
+        "review",
+        "followup",
+    ] {
         let (passed, report) = cargo_check(&generate(&python_fixture(name), "demo"));
         assert!(passed, "{name}: {report}");
     }
+}
+
+/// Shapes from the PR #10 and #11 reviews (`tests/fixtures/py/followup`):
+/// a module and a field named `process` get other Rust names (the safety
+/// checks read a bare `process` as `std::process`), and a dataclass with
+/// `__post_init__` takes only its declared fields.
+#[test]
+fn python_followup_shapes() {
+    let s = generate(&python_fixture("followup"), "demo");
+    let files = s.render_alone().files;
+    assert!(
+        files.contains_key("src/process_py.rs"),
+        "{:?}",
+        files.keys()
+    );
+    assert!(!files.contains_key("src/process.rs"));
+    let main = &files["src/main_py.rs"];
+    assert!(main.contains("use crate::process_py::{"), "{main}");
+    let jobs = &files["src/process_py.rs"];
+    assert!(
+        jobs.contains("    #[serde(rename = \"process\")]\n    pub process_: String,"),
+        "{jobs}"
+    );
+    // A parameter named `process` too (a macro call using it was refused).
+    let describe = s
+        .slots
+        .iter()
+        .find(|s| s.id == "process_py::describe")
+        .unwrap();
+    assert_eq!(
+        describe.signature.as_deref(),
+        Some("pub fn describe(process_: &str) -> String")
+    );
+    let order = s
+        .slots
+        .iter()
+        .find(|s| s.id == "store::Order::new")
+        .unwrap();
+    assert_eq!(
+        order.signature.as_deref(),
+        Some("pub fn new(qty: i64, price: f64) -> Self")
+    );
+    assert!(order.rule_body.is_none());
 }
 
 /// Shapes from the PR #7 review (`tests/fixtures/py/review`): constants

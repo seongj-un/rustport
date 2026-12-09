@@ -57,6 +57,10 @@ const FILE_WRITE_PATHS: &[(&str, &str)] = &[
     ("File", "options"),
 ];
 
+/// The Python runtime's functions that write files (`Path.write_text`;
+/// `write_bytes` for a runtime that grows it).
+const PY_FILE_WRITE_NAMES: &[&str] = &["write_text", "write_bytes"];
+
 /// Why part of an answer was not taken.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Problem {
@@ -886,53 +890,26 @@ fn python_process(flat: &[Tok], problems: &mut BTreeSet<String>) {
     }
 }
 
-/// The Python runtime's calls that write files, refused in a function
-/// whose Python original writes none (as `fs::write` is): `write_text`,
-/// and `open` (`py::TextIO::open`) whose mode, the second argument, is
-/// a literal that writes (`"w"`, `"a"`, `"x"`, `"+"`), read as the
-/// skeleton's `writes_files` reads the Python source. A mode in a
-/// variable is not seen; the cases still run confined.
+/// The Python runtime's calls that write files, refused by name in a
+/// function whose Python original writes none (as `fs::write` is): the
+/// write functions whatever their arguments, and every `open` that is not
+/// shown to read ([`read_only_open`]). The Rust program runs unconfined
+/// once converted, so a write the check cannot rule out is refused.
 fn python_file_writes(tokens: &TokenStream, problems: &mut BTreeSet<String>) {
     let trees: Vec<TokenTree> = tokens.clone().into_iter().collect();
     for (i, tree) in trees.iter().enumerate() {
         match tree {
             TokenTree::Group(group) => python_file_writes(&group.stream(), problems),
-            TokenTree::Ident(ident) if ident == "write_text" => {
-                problems.insert(
-                    "원본 Python 함수가 파일을 쓰지 않으므로 파일을 쓸 수 없습니다: write_text"
-                        .to_string(),
-                );
-            }
-            TokenTree::Ident(ident) if ident == "open" => {
-                let Some(TokenTree::Group(args)) = trees.get(i + 1) else {
-                    continue;
-                };
-                // The mode is `open`'s second argument (`py::TextIO::open(path,
-                // mode, encoding, newline)`), when it is a literal.
-                let mut parts = vec![Vec::new()];
-                for t in args.stream() {
-                    match &t {
-                        TokenTree::Punct(p) if p.as_char() == ',' => parts.push(Vec::new()),
-                        _ => parts.last_mut().unwrap().push(t),
-                    }
-                }
-                let writes = parts.get(1).is_some_and(|mode| {
-                    let [TokenTree::Literal(lit)] = mode.as_slice() else {
-                        return false;
-                    };
-                    let text = lit.to_string();
-                    let Some(mode) = text.strip_prefix('"').and_then(|m| m.strip_suffix('"'))
-                    else {
-                        return false;
-                    };
-                    !mode.is_empty()
-                        && mode.len() <= 3
-                        && mode.chars().all(|c| "rwaxbt+".contains(c))
-                        && mode.chars().any(|c| "wax+".contains(c))
-                });
-                if writes {
+            TokenTree::Ident(ident) => {
+                let name = ident.to_string();
+                let name = name.strip_prefix("r#").unwrap_or(&name);
+                if PY_FILE_WRITE_NAMES.contains(&name) {
+                    problems.insert(format!(
+                        "원본 Python 함수가 파일을 쓰지 않으므로 파일을 쓸 수 없습니다: {name}"
+                    ));
+                } else if name == "open" && !read_only_open(&trees, i) {
                     problems.insert(
-                        "원본 Python 함수가 파일을 쓰지 않으므로 쓰기 모드로 열 수 없습니다: open"
+                        "원본 Python 함수가 파일을 쓰지 않으므로 읽기 전용으로 확인되지 않는 open은 쓸 수 없습니다: 모드는 \"r\" 같은 문자열 리터럴로 바로 주세요(변수, 함수 값, 만든 문자열, 매크로는 받지 않습니다)"
                             .to_string(),
                     );
                 }
@@ -940,6 +917,46 @@ fn python_file_writes(tokens: &TokenStream, problems: &mut BTreeSet<String>) {
             _ => {}
         }
     }
+}
+
+/// Whether the `open` at `trees[i]` is a call that only reads: std's
+/// `File::open(path)` (one argument), or a call whose second argument (the
+/// mode of `py::TextIO::open(path, mode, encoding, newline)`) is one
+/// string literal, plain or raw, whose value is a read mode (`r`, `rt`,
+/// `rb`). Anything else, `open` as a value, a mode in a variable, a built
+/// string or a macro, counts as writing: the check cannot see its value.
+fn read_only_open(trees: &[TokenTree], i: usize) -> bool {
+    let Some(TokenTree::Group(args)) = trees.get(i + 1) else {
+        return false;
+    };
+    if args.delimiter() != Delimiter::Parenthesis {
+        return false;
+    }
+    let mut parts = vec![Vec::new()];
+    for t in args.stream() {
+        match &t {
+            TokenTree::Punct(p) if p.as_char() == ',' => parts.push(Vec::new()),
+            _ => parts.last_mut().unwrap().push(t),
+        }
+    }
+    if parts.last().is_some_and(Vec::is_empty) {
+        parts.pop();
+    }
+    let after_file = i >= 3
+        && matches!(&trees[i - 1], TokenTree::Punct(p) if p.as_char() == ':')
+        && matches!(&trees[i - 2], TokenTree::Punct(p) if p.as_char() == ':')
+        && matches!(&trees[i - 3], TokenTree::Ident(t) if t == "File");
+    if after_file && parts.len() == 1 {
+        return true;
+    }
+    let Some([TokenTree::Literal(lit)]) = parts.get(1).map(Vec::as_slice) else {
+        return false;
+    };
+    let Ok(mode) = syn::parse_str::<syn::LitStr>(&lit.to_string()) else {
+        return false;
+    };
+    let mode = mode.value();
+    mode.contains('r') && mode.len() <= 3 && mode.chars().all(|c| "rbt".contains(c))
 }
 
 /// Problems of every `use` in an item: the item itself when it is one, and
