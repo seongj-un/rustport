@@ -403,12 +403,13 @@ const FILE_OPERATION_OUTSIDE_V1 = "file operation outside the v1 range";
 /** Marks `call` when it changes files in a way v1 cannot (once per call).
  * `fs.writeSync(1 | 2 | process.stdout.fd | process.stderr.fd, s)` is
  * output (`js::stdout_write`/`js::stderr_write`), not a file change.
- * `process.umask(...)` changes the mode of every file made later in the
- * process: the runtime takes a `mode` per call instead. */
+ * `process.umask(mask)` changes the mode of every file made later in the
+ * process: the runtime takes a `mode` per call instead. `process.umask()`
+ * with no argument only reads it, and is not marked. */
 function markFileOperation(call) {
   let name = fsFunctionName(call);
   if (name === "writeSync" && writesStandardStream(call.arguments[0])) return;
-  if (name === undefined && isGlobalProcess(call.expression, "umask")) name = "process.umask";
+  if (name === undefined && callsUmask(call) && call.arguments.length > 0) name = "process.umask";
   else if (name === undefined || !FILE_CHANGES_OUTSIDE_V1.has(name)) return;
   const construct = `${FILE_OPERATION_OUTSIDE_V1} (${name})`;
   const span = spanOf(call);
@@ -425,6 +426,53 @@ function isGlobalProcess(e, member) {
   if (!ts.isIdentifier(base) || base.text !== "process") return false;
   const decl = declarationOf(checker.getSymbolAtLocation(base));
   return decl === undefined || !isProjectFile(decl.getSourceFile());
+}
+
+const PROCESS_MODULES = new Set(["node:process", "process"]);
+
+/** The import declaration `decl` (an import specifier, clause or
+ * namespace import) belongs to, or undefined. */
+function importDeclarationOf(decl) {
+  let d = decl;
+  while (d !== undefined && !ts.isImportDeclaration(d)) d = d.parent;
+  return d;
+}
+
+/** Whether `e` is Node's `process` object: the global (not a project name
+ * `process`), or a default or namespace import of `node:process`. */
+function isProcessObject(e) {
+  if (!ts.isIdentifier(e)) return false;
+  const decl = declarationOf(checker.getSymbolAtLocation(e));
+  if (decl === undefined) return e.text === "process";
+  const from = importDeclarationOf(decl);
+  if (from !== undefined) {
+    return PROCESS_MODULES.has(from.moduleSpecifier.text) && (ts.isImportClause(decl) || ts.isNamespaceImport(decl));
+  }
+  return e.text === "process" && !isProjectFile(decl.getSourceFile());
+}
+
+/** Whether `call` calls Node's `umask` (issue #29): on `process` (global,
+ * `import process from "node:process"`, `import * as p from
+ * "node:process"`), imported by name (`import { umask } from
+ * "node:process"`), or taken out of it (`const { umask } = process`). */
+function callsUmask(call) {
+  const callee = call.expression;
+  if (ts.isPropertyAccessExpression(callee)) return callee.name.text === "umask" && isProcessObject(callee.expression);
+  if (!ts.isIdentifier(callee)) return false;
+  const decl = declarationOf(checker.getSymbolAtLocation(callee));
+  if (decl === undefined) return false;
+  if (ts.isImportSpecifier(decl)) {
+    const from = importDeclarationOf(decl);
+    return from !== undefined && PROCESS_MODULES.has(from.moduleSpecifier.text)
+      && (decl.propertyName ?? decl.name).text === "umask";
+  }
+  if (ts.isBindingElement(decl) && ts.isObjectBindingPattern(decl.parent)) {
+    const key = decl.propertyName ?? decl.name;
+    const holder = decl.parent.parent;
+    return ts.isIdentifier(key) && key.text === "umask" && ts.isVariableDeclaration(holder)
+      && holder.initializer !== undefined && isProcessObject(holder.initializer);
+  }
+  return false;
 }
 
 /** Whether a `writeSync` descriptor is standard output or error: the

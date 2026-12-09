@@ -132,9 +132,8 @@ sys.stderr passed as streams are py::sys::stdout() and py::sys::stderr().
 - open(path) and open(path, \"r\") are py::TextIO::open(path, encoding, newline), which only reads; \
 open(path, \"w\"), \"a\" and \"x\" are py::TextIO::rt_open_write(path, mode, encoding, newline). \
 pathlib.Path is py::Path (p.write_text is rt_write_text; p.mkdir(parents, exist_ok, mode) is \
-rt_mkdir(parents, exist_ok, mode), os.makedirs(p, mode, exist_ok) is \
-py::Path::new(p).rt_mkdir(true, exist_ok, mode), os.mkdir(p, mode) is rt_mkdir(false, false, mode); \
-mode is Some(0o...) when the original gives one, else None); json, csv and argparse are py::json, \
+rt_mkdir(parents, exist_ok, mode); mode is Some(0o...) when the original gives one, else None); \
+json, csv and argparse are py::json, \
 py::csv and py::argparse. Their errors and messages are Python's. Files change only through the \
 runtime's rt_ functions; no std::fs or std::os::*::fs in any form.
 - Python regular expressions: the regex crate has no lookaround and no backreferences; rewrite such \

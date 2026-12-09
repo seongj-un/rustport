@@ -97,6 +97,59 @@ fn an_import_of_no_source_file_keeps_no_file() {
     let _ = rustport::skeleton::generate(&program, "missing");
 }
 
+/// `umask` that sets a mask is outside v1 however it is reached (issue
+/// #29): on the global `process`, on a default or namespace import of
+/// `node:process`, imported by name, or taken out of `process`. Reading it
+/// (`umask()`) and a project object's `umask` are not.
+#[test]
+fn every_form_of_umask_is_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    write(
+        &src,
+        "main.ts",
+        r#"import { umask } from "node:process";
+import * as proc from "node:process";
+import nodeProcess from "node:process";
+import { writeSync } from "node:fs";
+
+function masks(): number {
+  const { umask: takeMask } = process;
+  umask(0o022);
+  proc.umask(0o027);
+  nodeProcess.umask(0o077);
+  takeMask(0o002);
+  process.umask(0o007);
+  return process.umask() + umask() + proc.umask();
+}
+
+function local(): number {
+  const process = { umask: (m?: number) => m ?? 0 };
+  return process.umask(0o777);
+}
+
+writeSync(1, String(masks() + local()) + "\n");
+"#,
+    );
+    let program = extract_ts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+    let lines: Vec<u32> = program
+        .unsupported
+        .iter()
+        .filter(|u| u.construct == "file operation outside the v1 range (process.umask)")
+        .map(|u| u.line)
+        .collect();
+    assert_eq!(lines, [8, 9, 10, 11, 12], "{:?}", program.unsupported);
+    // `writeSync(1, ...)` is standard output, not a file operation.
+    assert!(
+        !program
+            .unsupported
+            .iter()
+            .any(|u| u.construct.contains("writeSync")),
+        "{:?}",
+        program.unsupported
+    );
+}
+
 #[test]
 fn local_time_is_outside_v1_where_the_entry_reaches_it() {
     let dir = tempfile::tempdir().unwrap();
