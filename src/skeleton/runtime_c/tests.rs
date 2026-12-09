@@ -2,8 +2,13 @@
 //! `expected.rs`, which `c_expected.c` wrote when built with the server's
 //! gcc and glibc (build and run it again after changing an input there).
 
-// The table holds the exact doubles glibc was given (`%.17g`).
-#![allow(clippy::excessive_precision, clippy::approx_constant)]
+// The table holds the exact doubles glibc was given (`%.17g`), and the
+// generated `BUFFERING` type is spelled out in place.
+#![allow(
+    clippy::excessive_precision,
+    clippy::approx_constant,
+    clippy::type_complexity
+)]
 
 use super::runtime_c_tests as c;
 use c::Arg;
@@ -180,8 +185,9 @@ fn unclosed_files_are_written_at_exit_in_blocks() {
     let text = vec![b'x'; 5000];
     assert_eq!(c::fwrite(&text, &w), 5000);
     assert_eq!(std::fs::read(&path).unwrap().len(), 4096);
+    // The buffer is exactly full: glibc writes it when the next byte comes.
     assert_eq!(c::fwrite(&text[..3192], &w), 3192);
-    assert_eq!(std::fs::read(&path).unwrap().len(), 8192);
+    assert_eq!(std::fs::read(&path).unwrap().len(), 4096);
     c::fputs(b"tail", &w);
     drop(w);
     assert_eq!(c::fflush_all(), 0);
@@ -198,4 +204,92 @@ fn unclosed_files_are_written_at_exit_in_blocks() {
     std::fs::write(&closed, "changed").unwrap();
     assert_eq!(c::fflush_all(), 0);
     assert_eq!(std::fs::read(&closed).unwrap(), b"changed");
+}
+
+/// When glibc writes a buffered stream out, against `BUFFERING`: the file
+/// size after every call, and where unbuffered writes to the same file
+/// (stderr, under `> f 2>&1`) land between its blocks. A buffer exactly
+/// full waits for the next byte; `fwrite`, `fputs` and the `fputs` the
+/// compiler makes of `fprintf(f, "%s", s)` write whole blocks at once.
+#[test]
+fn buffering_and_order_match_glibc() {
+    let dir = tempfile::tempdir().unwrap();
+    for (k, (ops, sizes, runs)) in BUFFERING.iter().enumerate() {
+        let path = dir.path().join(format!("b{k}"));
+        let f = c::rt_fopen_write(path.to_str().unwrap().as_bytes(), b"a").unwrap();
+        let mut other = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        let mut got = Vec::new();
+        for &(op, n) in *ops {
+            let text = vec![op; n];
+            match op {
+                b'w' => assert_eq!(c::fwrite(&text, &f), n),
+                b's' => assert_eq!(c::fputs(&text, &f), 1),
+                b'c' => {
+                    for &b in &text {
+                        c::fputc(i32::from(b), &f);
+                    }
+                }
+                b'f' => {
+                    c::fprintf(&f, b"%s%s", &[Arg::Str(b""), Arg::Str(&text)]);
+                }
+                b'g' => {
+                    c::fprintf(&f, b"%s", &[Arg::Str(&text)]);
+                }
+                b'F' => assert_eq!(c::fflush(&f), 0),
+                b'E' => std::io::Write::write_all(&mut other, &text).unwrap(),
+                _ => unreachable!("{op}"),
+            }
+            got.push(std::fs::metadata(&path).unwrap().len());
+        }
+        assert_eq!(c::fclose(f), 0);
+        got.push(std::fs::metadata(&path).unwrap().len());
+        assert_eq!(got, *sizes, "{ops:?}");
+        let mut found: Vec<(u8, usize)> = Vec::new();
+        for b in std::fs::read(&path).unwrap() {
+            match found.last_mut() {
+                Some((x, n)) if *x == b => *n += 1,
+                _ => found.push((b, 1)),
+            }
+        }
+        assert_eq!(found, *runs, "{ops:?}");
+    }
+}
+
+/// `printf` adds its bytes one by one, as `vfprintf` does; the `puts` gcc
+/// and clang make of `printf("%s\n", s)` and `printf("text\n")` writes the
+/// same blocks (its newline is the next byte). The sizes were measured on
+/// glibc 2.39 with a C program making the same calls, stdout a file; here
+/// a file stands in for stdout.
+#[test]
+fn printf_buffers_like_glibc() {
+    let dir = tempfile::tempdir().unwrap();
+    // 10 bytes wait (a `printf` the compiler keeps), then `fmt`: the file
+    // size after it.
+    let size_after = |name: &str, fmt: &[u8], args: &[Arg]| {
+        let path = dir.path().join(name);
+        let f = c::rt_fopen_write(path.to_str().unwrap().as_bytes(), b"w").unwrap();
+        c::printf_to(&f, b"%s", &[Arg::Str(&[b'a'; 10])]);
+        c::printf_to(&f, fmt, args);
+        let size = std::fs::metadata(&path).unwrap().len();
+        assert_eq!(c::fclose(f), 0);
+        size
+    };
+    // glibc 2.39, the program built with gcc -O0, gcc -O2 and clang-18
+    // -O2 alike (stdout a file): 10 + 8182 bytes fill two buffers; the
+    // second is written when a next byte comes (the newline, whether the
+    // compiler made the call `puts` or not), else it waits.
+    let text = vec![b'p'; 8182];
+    let mut line = text.clone();
+    line.push(b'\n');
+    assert_eq!(size_after("a", b"%s\n", &[Arg::Str(&text)]), 8192);
+    assert_eq!(size_after("b", &line, &[]), 8192);
+    assert_eq!(
+        size_after("c", b"%s%s\n", &[Arg::Str(b""), Arg::Str(&text)]),
+        8192
+    );
+    assert_eq!(size_after("d", b"%s", &[Arg::Str(&text)]), 4096);
+    assert_eq!(size_after("e", b"\n", &[]), 0);
 }

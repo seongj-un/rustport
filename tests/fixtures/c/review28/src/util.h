@@ -12,11 +12,23 @@ typedef struct arg {
     int value;
 } arg;
 
+struct rect {
+    int w;
+    int h;
+};
+
 void fill(int *a, int n);
 int first(int *p);
 int total(int *p, int count);
 void put(int *out, int v);
 long clock(void);
 int twice(int x);
+void clear_row(int *row);
+void clear_two(int *rows);
+void reset(int *a);
+int walk(int *a);
+void add(int *total, int n);
+void resize(struct rect *r, int size);
+void store(int *slot, int n);
 
 #endif

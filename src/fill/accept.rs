@@ -20,7 +20,8 @@ use syn::ext::IdentExt;
 
 use crate::crate_check::{self, ALLOWED_CRATES, ALLOWED_PROCESS_ITEMS};
 use crate::skeleton::{
-    Filled, RUNTIME_JS_WRITES, RUNTIME_PY_WRITES, Skeleton, Slot, SlotKind, slice_lines,
+    Filled, RUNTIME_C_WRITES, RUNTIME_JS_WRITES, RUNTIME_PY_WRITES, Skeleton, Slot, SlotKind,
+    slice_lines,
 };
 
 /// Path roots every module may use besides the allowed crates and the
@@ -739,6 +740,8 @@ impl Reader<'_> {
     fn lang(&self) -> &'static str {
         if self.ask.skeleton.is_python() {
             "Python"
+        } else if self.ask.skeleton.is_c() {
+            "C"
         } else {
             "TypeScript"
         }
@@ -830,7 +833,19 @@ impl Reader<'_> {
             problems.insert(self.fs_refused());
         }
         if self.ask.skeleton.is_python() {
-            python_process(&flat, &mut problems);
+            no_std_process(
+                &flat,
+                "Python 변환에서는 std::process를 쓸 수 없습니다. sys.exit는 py::sys::exit나 py::sys::exit_message입니다(출력을 먼저 비움)",
+                &mut problems,
+            );
+        }
+        if self.ask.skeleton.is_c() {
+            no_std_process(
+                &flat,
+                "C 변환에서는 std::process를 쓸 수 없습니다. exit(n)은 c::exit(n)입니다(stdout과 열린 쓰기 파일을 먼저 씀)",
+                &mut problems,
+            );
+            c_standard_streams(&flat, &tokens_for_writes, &mut problems);
         }
         // `::name` at the start of a path.
         for (i, token) in flat.iter().enumerate() {
@@ -884,6 +899,8 @@ impl Reader<'_> {
     fn runtime_writes(&self) -> &'static [&'static str] {
         if self.ask.skeleton.is_python() {
             RUNTIME_PY_WRITES
+        } else if self.ask.skeleton.is_c() {
+            RUNTIME_C_WRITES
         } else {
             RUNTIME_JS_WRITES
         }
@@ -893,6 +910,8 @@ impl Reader<'_> {
     fn fs_refused(&self) -> String {
         let runtime = if self.ask.skeleton.is_python() {
             "py::TextIO::open(읽기), py::TextIO::rt_open_write(w, a, x), py::Path(read_text, exists, is_file, is_dir, rt_write_text, rt_mkdir)"
+        } else if self.ask.skeleton.is_c() {
+            "c::fopen(r, rb), c::rt_fopen_write(w, wb, a, ab), c::fgets, c::fread, c::getc, c::fputs, c::fwrite, c::fprintf, c::fflush, c::fclose"
         } else {
             "js::read_file_utf8, js::read_stdin_utf8, js::exists, js::rt_write_file, js::rt_append_file, js::rt_mkdir"
         };
@@ -902,11 +921,11 @@ impl Reader<'_> {
     }
 }
 
-/// Python crates use no `std::process` at all (decision 7: only the
-/// runtime exits, after flushing the output): `std::process`, and the
-/// items TypeScript may use (`process::exit`), are refused. Other
-/// `process::` items are refused for both languages already.
-fn python_process(flat: &[Tok], problems: &mut BTreeSet<String>) {
+/// Python and C crates use no `std::process` at all (decision 7: only
+/// the runtime exits, after writing out what waits): `std::process`, and
+/// the items TypeScript may use (`process::exit`), are refused. Other
+/// `process::` items are refused for every language already.
+fn no_std_process(flat: &[Tok], message: &str, problems: &mut BTreeSet<String>) {
     for (i, token) in flat.iter().enumerate() {
         if !matches!(token, Tok::Ident(w) if w == "process") {
             continue;
@@ -917,11 +936,90 @@ fn python_process(flat: &[Tok], problems: &mut BTreeSet<String>) {
         let exit_item = matches!(flat.get(i + 1), Some(Tok::PathSep))
             && matches!(flat.get(i + 2), Some(Tok::Ident(w)) if ALLOWED_PROCESS_ITEMS.contains(&w.as_str()));
         if under_std || exit_item {
-            problems.insert(
-                "Python 변환에서는 std::process를 쓸 수 없습니다. sys.exit는 py::sys::exit나 py::sys::exit_message입니다(출력을 먼저 비움)"
-                    .to_string(),
-            );
+            problems.insert(message.to_string());
         }
+    }
+}
+
+/// The printing macros, which write to the process's stdout and stderr
+/// past the C runtime.
+const PRINT_MACROS: &[&str] = &["print", "println", "eprint", "eprintln", "dbg"];
+
+/// std::io's standard streams.
+const STD_STREAMS: &[&str] = &[
+    "stdout",
+    "stderr",
+    "stdin",
+    "Stdout",
+    "Stderr",
+    "Stdin",
+    "StdoutLock",
+    "StderrLock",
+    "StdinLock",
+];
+
+/// C: stdout, stderr and stdin only through the runtime. Its stdout is
+/// fully buffered as glibc's is (written out in 4096-byte blocks and at
+/// exit) while stderr goes at once, so output written past it, with a
+/// printing macro or std::io's streams, lands in another place among the
+/// two than the original's; and std::io::stdin would take input the
+/// runtime's stdin has buffered. Refused: the macros, any `io::stdout`
+/// style path, the names in a `use` of `io` (also in a group), and `io`
+/// imported under another name (which would hide the path).
+fn c_standard_streams(flat: &[Tok], tokens: &TokenStream, problems: &mut BTreeSet<String>) {
+    const MESSAGE: &str = "C 변환에서는 표준 입출력을 런타임으로만 씁니다: printf, puts, putchar는 c::printf, c::puts, c::putchar이고 stdout, stderr, stdin은 c::stdout(), c::stderr(), c::stdin()입니다(println!, print!, eprintln!, eprint!, dbg!, std::io::stdout/stderr/stdin 금지)";
+    for (i, token) in flat.iter().enumerate() {
+        let Tok::Ident(word) = token else { continue };
+        if PRINT_MACROS.contains(&word.as_str()) && matches!(flat.get(i + 1), Some(Tok::Bang)) {
+            problems.insert(MESSAGE.to_string());
+        }
+        if word == "io"
+            && matches!(flat.get(i + 1), Some(Tok::PathSep))
+            && matches!(flat.get(i + 2), Some(Tok::Ident(s)) if STD_STREAMS.contains(&s.as_str()))
+        {
+            problems.insert(MESSAGE.to_string());
+        }
+    }
+    struct Uses(bool, bool);
+    impl<'ast> syn::visit::Visit<'ast> for Uses {
+        fn visit_item_use(&mut self, u: &'ast syn::ItemUse) {
+            fn walk(tree: &syn::UseTree, under_io: bool, found: &mut Uses) {
+                match tree {
+                    syn::UseTree::Path(p) => walk(&p.tree, p.ident.unraw() == "io", found),
+                    syn::UseTree::Name(n) => {
+                        found.0 |=
+                            under_io && STD_STREAMS.contains(&n.ident.unraw().to_string().as_str());
+                    }
+                    syn::UseTree::Rename(r) => {
+                        let name = r.ident.unraw().to_string();
+                        found.0 |= under_io && STD_STREAMS.contains(&name.as_str());
+                        found.1 |= name == "io" || (under_io && name == "self");
+                    }
+                    syn::UseTree::Glob(_) => found.0 |= under_io,
+                    syn::UseTree::Group(g) => {
+                        for t in &g.items {
+                            walk(t, under_io, found);
+                        }
+                    }
+                }
+            }
+            walk(&u.tree, false, self);
+        }
+    }
+    let mut uses = Uses(false, false);
+    if let Ok(item) = syn::parse2::<syn::Item>(tokens.clone()) {
+        syn::visit::Visit::visit_item(&mut uses, &item);
+    } else if let Ok(item) = syn::parse2::<syn::ImplItem>(tokens.clone()) {
+        syn::visit::Visit::visit_impl_item(&mut uses, &item);
+    }
+    if uses.0 {
+        problems.insert(MESSAGE.to_string());
+    }
+    if uses.1 {
+        problems.insert(
+            "C 변환에서는 std::io 모듈을 다른 이름으로 가져올 수 없습니다(표준 입출력 검사): io as ..."
+                .to_string(),
+        );
     }
 }
 

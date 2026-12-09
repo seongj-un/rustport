@@ -20,7 +20,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use super::{CEntry, RESERVED_MODULES, RustModule, Skeleton, Slot, SlotKind, module_order, names};
-use crate::ir::{self, Item, Param, Program, Type};
+use crate::ir::{self, Item, Param, Program, Type, is_length_name};
 
 /// Module names of the C crate's own files (`src/c.rs`).
 const RESERVED_C_MODULES: &[&str] = &["c"];
@@ -103,6 +103,18 @@ pub(super) fn generate(program: &Program, package: &str) -> Skeleton {
         g.notes
             .push("main 함수가 없습니다: src/main.rs는 아무것도 하지 않고 끝납니다".into());
     }
+    // c2rust's translation of each function, for the prompt only.
+    let mut references = BTreeMap::new();
+    for module in &program.modules {
+        for item in &module.items {
+            if let Item::Function(f) = item
+                && let Some(code) = &f.machine_translation
+                && let Some(rust) = g.values.get(&(module.file.clone(), f.name.clone()))
+            {
+                references.insert(format!("{}::{rust}", g.modules[&module.file]), code.clone());
+            }
+        }
+    }
     Skeleton {
         package: package.to_string(),
         modules: rust_modules,
@@ -115,6 +127,7 @@ pub(super) fn generate(program: &Program, package: &str) -> Skeleton {
             module: entry.as_ref().map(|(m, _)| m.clone()),
             argv: entry.is_some_and(|(_, argv)| argv),
         }),
+        references,
     }
 }
 
@@ -165,20 +178,6 @@ fn c_text(ty: &Type) -> String {
         Type::Other { text } => text.clone(),
         other => format!("{other:?}"),
     }
-}
-
-/// A length parameter by its name (`n`, `len`, `count`, `size`,
-/// `nfiles`): what makes `const T *` before it a slice.
-fn is_length_name(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    lower == "n"
-        || ["len", "count", "size", "nmemb"]
-            .iter()
-            .any(|w| lower.contains(w))
-        || (lower.starts_with('n')
-            && lower.len() > 1
-            && lower.len() <= 8
-            && lower.chars().all(|c| c.is_ascii_lowercase()))
 }
 
 /// A Rust byte string literal.
@@ -651,6 +650,9 @@ impl Gen<'_> {
             let next_is_len = f.params.get(i + 1).is_some_and(|n: &Param| {
                 matches!(n.ty, Type::CInt { .. }) && is_length_name(&n.name)
             });
+            // A pointer used only as `*p` / `p->` is one value, whatever
+            // follows it (`int *total, int n`).
+            let next_is_len = next_is_len && !p.deref_only;
             match self.param_ty(&p.ty, next_is_len, p.indexed) {
                 Ok(ty) => params.push(format!("mut {}: {ty}", names::value(names::snake(&p.name)))),
                 Err(why) => {
@@ -699,8 +701,10 @@ impl Gen<'_> {
 
     /// A parameter's Rust type. A pointer followed by a length parameter
     /// (`int *a, int n`) is a slice, `&mut [T]` when the function may change
-    /// it; a pointer the body uses as an array (`p[i]`, `p + 1`, `p++`)
-    /// without a length is the model's to type (issue #28).
+    /// it, unless the body uses it only as `*p` / `p->` (then `&mut T`); a
+    /// pointer the body uses as an array (`p[i]`, `p + 1`, `p++`, passed to
+    /// `memset` or a slice parameter) without a length is the model's to
+    /// type (issue #28).
     fn param_ty(&self, ty: &Type, next_is_len: bool, indexed: bool) -> Result<String, String> {
         if let Some(t) = self.value_ty(ty) {
             return Ok(t);
@@ -722,7 +726,7 @@ impl Gen<'_> {
             Some(t) if *const_target && next_is_len => Ok(format!("&[{t}]")),
             Some(t) if next_is_len => Ok(format!("&mut [{t}]")),
             Some(_) if indexed => Err(
-                "배열처럼 쓰는(첨자, 포인터 연산, ++/--) 포인터인데 길이 매개변수가 뒤따르지 않습니다: 길이를 모델이 정합니다"
+                "배열처럼 쓰는(첨자, 포인터 연산, ++/--, 배열을 받는 함수에 넘김, 지역 포인터에 담음) 포인터인데 길이 매개변수가 뒤따르지 않습니다: 길이를 모델이 정합니다"
                     .into(),
             ),
             Some(t) if *const_target => Ok(format!("&{t}")),

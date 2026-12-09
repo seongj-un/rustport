@@ -323,9 +323,31 @@ pub struct Param {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub keywords: bool,
     /// C: the function uses the pointer as an array (`p[i]`, `p + n`,
-    /// `p++`), so its Rust type is a slice and needs a length.
+    /// `p++`), so its Rust type is a slice and needs a length. Also a
+    /// pointer it passes on as an array: to `memset`, `memcpy`, `memmove`,
+    /// `memcmp`, `qsort` or `bsearch`, to a project function that takes a
+    /// slice there, or into a local pointer.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub indexed: bool,
+    /// C: the function uses the pointer only as `*p` and `p->field` (one
+    /// value), so a length name after it (`int *total, int n`) does not
+    /// make it a slice.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deref_only: bool,
+}
+
+/// C: a length parameter by its name (`n`, `len`, `count`, `size`,
+/// `nfiles`), which makes a pointer before it a slice (`int *a, int n`).
+pub fn is_length_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower == "n"
+        || ["len", "count", "size", "nmemb"]
+            .iter()
+            .any(|w| lower.contains(w))
+        || (lower.starts_with('n')
+            && lower.len() > 1
+            && lower.len() <= 8
+            && lower.chars().all(|c| c.is_ascii_lowercase()))
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -479,6 +501,13 @@ pub const FILE_OPERATION_OUTSIDE_V1: &str = "file operation outside the v1 range
 /// only, so `convert` stops before any model call, as for files. In code
 /// nothing reaches, the frontend writes a note instead.
 pub const LOCAL_TIME_OUTSIDE_V1: &str = "local time outside the v1 range";
+
+/// The `construct` of an [`Unsupported`] entry for a call of a standard C
+/// function the runtime `c.rs` does not have (`standard library function
+/// outside the v1 runtime (rand)`, issue #28): `convert` stops before any
+/// model call, as for files, instead of leaving the model to invent it. A
+/// project function of the same name is not marked.
+pub const STD_FUNCTION_OUTSIDE_V1: &str = "standard library function outside the v1 runtime";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

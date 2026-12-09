@@ -10,11 +10,14 @@
 #define _GNU_SOURCE
 #include <ctype.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <gnu/libc-version.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 /* A Rust byte string literal for `s` (`n` bytes). */
 static void rs_bytes(const char *s, size_t n)
@@ -223,6 +226,106 @@ static void fgetss(void)
     printf("];\n");
 }
 
+/* ------------------------------------------------------------- buffering */
+
+/* Calls on a file opened with fopen(path, "a"), with plain write()s of
+ * 'E' through another descriptor appending to the same file (unbuffered,
+ * as stderr is; what `> f 2>&1` shows of stdout and stderr). Each op's
+ * letter is also the byte it writes: w fwrite, s fputs, c putc (n times),
+ * f fprintf("%s%s", "", text) (vfprintf itself), g fprintf("%s", text)
+ * (which the compiler turns into fputs), F fflush, E write(). Recorded:
+ * the file size after each op and after fclose, and the file's bytes as
+ * runs. Momus on PR #32: a buffer exactly full waits for the next byte;
+ * fwrite and fputs write whole blocks at once. */
+struct bop {
+    char op;
+    size_t n;
+};
+static const struct bop BUF_CASES[][6] = {
+    {{'w', 5000}, {'w', 3192}, {'w', 4}},
+    {{'w', 4096}, {'E', 2}, {'w', 1}},
+    {{'w', 10}, {'w', 4086}, {'E', 3}, {'w', 1}},
+    {{'w', 10}, {'w', 8182}, {'E', 1}, {'w', 1}},
+    {{'c', 4096}, {'E', 3}, {'c', 1}},
+    {{'f', 4096}, {'E', 3}, {'f', 1}},
+    {{'f', 5000}, {'E', 1}, {'w', 1}},
+    {{'f', 10}, {'f', 8182}, {'E', 1}, {'f', 1}},
+    {{'s', 10}, {'s', 4086}, {'E', 2}, {'s', 1}},
+    {{'s', 4096}, {'E', 2}},
+    {{'g', 4096}, {'E', 2}, {'g', 1}},
+    {{'g', 10}, {'g', 8182}, {'E', 1}, {'g', 1}},
+    {{'w', 10}, {'F', 0}, {'w', 4096}, {'E', 1}, {'w', 1}},
+    {{'c', 1}, {'w', 4095}, {'E', 1}},
+};
+
+static long file_size(const char *path)
+{
+    struct stat st;
+    return stat(path, &st) == 0 ? (long)st.st_size : -1;
+}
+
+static void bufferings(void)
+{
+    static const char *path = "c_expected-buffer.tmp";
+    static char text[9000];
+    printf("/// (calls, the file size after each and after fclose, its bytes as runs)\n");
+    printf("pub const BUFFERING: &[(&[(u8, usize)], &[u64], &[(u8, usize)])] = &[\n");
+    for (size_t k = 0; k < sizeof BUF_CASES / sizeof BUF_CASES[0]; k++) {
+        const struct bop *ops = BUF_CASES[k];
+        FILE *fp = fopen(path, "w");
+        fclose(fp);
+        fp = fopen(path, "a");
+        int fd = open(path, O_WRONLY | O_APPEND);
+        long sizes[8];
+        int ns = 0;
+        printf("    (&[");
+        for (int i = 0; ops[i].op; i++) {
+            size_t n = ops[i].n;
+            printf("%s(b'%c', %zu)", i ? ", " : "", ops[i].op, n);
+            memset(text, ops[i].op, n);
+            text[n] = '\0';
+            switch (ops[i].op) {
+            case 'w': fwrite(text, 1, n, fp); break;
+            case 's': fputs(text, fp); break;
+            case 'c': for (size_t j = 0; j < n; j++) putc('c', fp); break;
+            case 'f': fprintf(fp, "%s%s", "", text); break;
+            case 'g': fprintf(fp, "%s", text); break;
+            case 'F': fflush(fp); break;
+            case 'E': if (write(fd, text, n) != (ssize_t)n) abort(); break;
+            }
+            sizes[ns++] = file_size(path);
+        }
+        fclose(fp);
+        close(fd);
+        sizes[ns++] = file_size(path);
+        printf("], &[");
+        for (int i = 0; i < ns; i++)
+            printf("%s%ld", i ? ", " : "", sizes[i]);
+        printf("], &[");
+        FILE *in = fopen(path, "rb");
+        int prev = -1, first = 1;
+        long run = 0;
+        for (int ch; (ch = getc(in)) != EOF;) {
+            if (ch == prev) {
+                run++;
+                continue;
+            }
+            if (prev >= 0) {
+                printf("%s(b'%c', %ld)", first ? "" : ", ", prev, run);
+                first = 0;
+            }
+            prev = ch;
+            run = 1;
+        }
+        if (prev >= 0)
+            printf("%s(b'%c', %ld)", first ? "" : ", ", prev, run);
+        fclose(in);
+        printf("]),\n");
+    }
+    remove(path);
+    printf("];\n");
+}
+
 /* ---------------------------------------------------------------- errors */
 
 static void errors(void)
@@ -273,6 +376,7 @@ int main(void)
     strtols();
     strtods();
     fgetss();
+    bufferings();
     errors();
     ctypes();
     return 0;

@@ -10,7 +10,9 @@ use std::fmt::Write as _;
 
 use quote::ToTokens;
 
-use crate::skeleton::{Filled, RUNTIME_JS, RUNTIME_PY, Skeleton, Slot, SlotKind, squash};
+use crate::skeleton::{
+    Filled, RUNTIME_C, RUNTIME_JS, RUNTIME_PY, Skeleton, Slot, SlotKind, squash,
+};
 
 use super::accept::Problem;
 
@@ -153,10 +155,73 @@ end with py::sys::exit(1).
 - Keep the program's behavior, including its quirks; do not add checks, logging or output.
 ";
 
+/// The system prompt of a C conversion: fixed rules only, no code
+/// (decision 9). The names are the runtime's (`crate::c`, stage 3
+/// decision 4) and #28's decisions on `char`, NUL and unclosed files.
+pub const SYSTEM_C: &str = "\
+You translate C functions into safe Rust, inside a crate rustport generated from a C program. The \
+converted program must behave exactly like the original built with cc on x86_64 Linux with glibc: \
+the same bytes on stdout and stderr, the same exit code, the same files.
+
+Answer format:
+- Reply with Rust code in fenced ```rust blocks and nothing else that matters; explanations are ignored.
+- When asked for blocks per file, start each block with the line `// file: src/<module>.rs`.
+- Write each requested function completely. When a signature is given, copy it exactly: the same \
+parameter names, parameter types and return type. Never change a given signature; if one seems \
+wrong, work with it anyway.
+- A function asked for without a signature: write its signature too, `pub`, with Rust types that \
+own or borrow their data (no raw pointers). Functions written later call it with your signature.
+- A C type the module's header marks as \"written with the functions\" is yours to define: define \
+it once, in that module, as a `pub struct` (or enum) with `pub` fields, in the answer that writes the \
+module's functions. Other modules import it with `use crate::<module>::<Type>;`.
+- You may add `use` lines and private helpers: functions and small helper structs, enums, consts or \
+traits of your own. Do not redefine the types, constants or functions the crate already has.
+
+Rules:
+- Safe Rust only: no unsafe, no extern, no raw pointers. Use only std, indexmap, regex, serde, \
+serde_json and this crate (edition 2021: no `if let ... &&` chains).
+- A function may come with c2rust's machine translation: unsafe Rust that shows what the C code \
+does, a reference only. Never copy it or its types (libc, c_int, *mut, extern \"C\"); write the \
+function again in safe Rust with the crate's types and the runtime.
+- Memory: malloc, realloc and free become Vec, Box and Option<Box<T>> owned by whoever frees them in \
+C; a pointer into an array becomes a slice or an index; a linked chain becomes Option<Box<T>> links \
+or indexes into a Vec. Keep every order the C code produces (a hash table's buckets and chains, \
+insertion at the head of a list).
+- C text is bytes: &[u8] and Vec<u8> without the NUL; a byte is u8. Integers keep their C widths \
+(int i32, long i64, size_t usize, unsigned u32): unsigned arithmetic and hashes wrap \
+(wrapping_add, wrapping_mul). x86_64 `char` is signed: where C widens a char to int (`int c = \
+s[i]`, `c < 0`, a char in arithmetic or as an int argument), write `b as i8 as i32`.
+- Do not use std::process at all: exit(n) is c::exit(n), which first writes out stdout and every \
+file still open for writing, as returning from main does. Do not use the network.
+- Output goes through the runtime, never println!, print!, eprintln!, eprint! or std::io's stdout \
+and stderr (the runtime buffers stdout like glibc, so stdout and stderr interleave as in the \
+original): printf(fmt, ...) is c::printf(b\"<the C format>\", &[Arg::Int(..), Arg::Double(..), \
+Arg::Str(..)]) with the C format unchanged, fprintf is c::fprintf(&f, ..), and puts, putchar, \
+fputs, fputc and fwrite are c::puts, c::putchar, c::fputs, c::fputc and c::fwrite; stdout and stderr \
+are c::stdout() and c::stderr(). %s, puts and fputs stop at the first NUL of their text, as in C.
+- Files only through the runtime: fopen(path, \"r\" or \"rb\") is c::fopen, fopen with \"w\", \
+\"wb\", \"a\" or \"ab\" is c::rt_fopen_write (only in a function whose C code opens a file \
+for writing), and fgets, fread, getc, feof, ferror, fflush and fclose are c::'s; stdin is c::stdin(). \
+A FILE * is a c::File (a clone is the same stream). A file opened for writing and never closed is \
+still written out at exit. No std::fs or std::os::*::fs in any form, and no include!, include_str! \
+or include_bytes!.
+- errno is c::errno() and c::set_errno(n); strerror, perror, strtol, strtod and atoi are c::'s \
+(c::strtol gives the value and how many bytes it read: `end == s` is 0 bytes read); the <ctype.h> \
+functions are c::isalpha and the rest, taking the int C passes. Write strlen, strcmp, strncmp, \
+memcmp, memcpy and memset with slices (strcmp compares bytes as unsigned char).
+- qsort is not stable in glibc, and v1 programs do not depend on the order of items the comparator \
+calls equal: sort with sort_by and the comparator turned into an Ordering.
+- Write every function completely: no todo!() or unimplemented!() (an impossible branch is \
+unreachable!()), and no macro definitions (macro_rules!).
+- Keep the program's behavior, including its quirks; do not add checks, logging or output.
+";
+
 /// The fixed system prompt for the skeleton's source language.
 pub fn system(skeleton: &Skeleton) -> &'static str {
     if skeleton.is_python() {
         SYSTEM_PY
+    } else if skeleton.is_c() {
+        SYSTEM_C
     } else {
         SYSTEM
     }
@@ -181,8 +246,31 @@ const PY: Words = Words {
     run: "the Python program run with python3",
 };
 
+const C: Words = Words {
+    lang: "C",
+    fence: "c",
+    run: "the C program built with cc and run",
+};
+
 fn words(skeleton: &Skeleton) -> &'static Words {
-    if skeleton.is_python() { &PY } else { &TS }
+    if skeleton.is_python() {
+        &PY
+    } else if skeleton.is_c() {
+        &C
+    } else {
+        &TS
+    }
+}
+
+/// Signatures (with their documentation) of the public items of the C
+/// runtime `crate::c`.
+pub fn runtime_outline_c() -> String {
+    let Ok(file) = syn::parse_file(RUNTIME_C) else {
+        return String::new();
+    };
+    let mut out = String::new();
+    outline_items(&file.items, "c", &mut out);
+    out
 }
 
 /// Signatures (with their documentation) of the public items of the
@@ -452,6 +540,15 @@ fn describe(slot: &Slot, words: &Words) -> String {
 }
 
 fn push_context(out: &mut String, skeleton: &Skeleton, filled: &Filled) {
+    if skeleton.is_c() {
+        // The runtime first: the same in every prompt of a conversion.
+        out.push_str("The runtime module `crate::c` (src/c.rs), imported in every module as `c` (and its `Arg` as `Arg`):\n\n```rust\n");
+        out.push_str(&runtime_outline_c());
+        out.push_str("```\n\nThe crate: every module with its types, constants and function signatures (bodies left out).\n\n```rust\n");
+        out.push_str(&skeleton.outline(filled));
+        out.push_str("```\n\n");
+        return;
+    }
     if skeleton.is_python() {
         // The runtime first: it is the same in every prompt of a
         // conversion, so a prompt cache can keep it.
@@ -479,6 +576,52 @@ fn push_source(out: &mut String, words: &Words, file: &str, source: &str) {
         out.push('\n');
     }
     out.push_str("```\n\n");
+}
+
+/// The source file of a module; for C also its own header (`table.h` of
+/// `table.c`), where its structs' fields are.
+fn push_module_source(
+    out: &mut String,
+    skeleton: &Skeleton,
+    sources: &BTreeMap<String, String>,
+    file: &str,
+) {
+    if let Some(source) = sources.get(file) {
+        push_source(out, words(skeleton), file, source);
+    }
+    if skeleton.is_c()
+        && let Some(stem) = file.strip_suffix(".c")
+    {
+        let header = format!("{stem}.h");
+        if let Some(source) = sources.get(&header) {
+            push_source(out, words(skeleton), &header, source);
+        }
+    }
+}
+
+/// C: c2rust's machine translation of the asked functions, marked as a
+/// reference that must not be copied (stage 3 decision 2). Nothing for
+/// TypeScript and Python, or when c2rust did not run.
+fn push_references(out: &mut String, skeleton: &Skeleton, slots: &[&Slot]) {
+    let found: Vec<(&Slot, &String)> = slots
+        .iter()
+        .filter_map(|s| skeleton.references.get(&s.id).map(|code| (*s, code)))
+        .collect();
+    if found.is_empty() {
+        return;
+    }
+    out.push_str("c2rust's machine translation of these functions, for reference only: it is unsafe Rust that must not be copied, used as a signature or imitated in its types. It shows what the C code does.\n\n");
+    for (slot, code) in found {
+        let _ = write!(
+            out,
+            "`{}` (C `{}`):\n\n```rust\n{code}",
+            slot.name, slot.ts_name
+        );
+        if !code.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str("```\n\n");
+    }
 }
 
 fn push_problems(out: &mut String, problems: &[Problem]) {
@@ -516,9 +659,8 @@ pub fn fill(
         .find(|m| m.name == module)
         .map(|m| m.ts_file.as_str())
         .unwrap_or_default();
-    if let Some(source) = sources.get(ts_file) {
-        push_source(&mut out, words(skeleton), ts_file, source);
-    }
+    push_module_source(&mut out, skeleton, sources, ts_file);
+    push_references(&mut out, skeleton, slots);
     push_problems(&mut out, problems);
     let _ = writeln!(
         out,
@@ -528,8 +670,43 @@ pub fn fill(
         out.push_str(&describe(slot, words(skeleton)));
         out.push('\n');
     }
+    // C: the module's types the rules left to the model, until written.
+    if skeleton.is_c()
+        && let Some(m) = skeleton.modules.iter().find(|m| m.name == module)
+    {
+        let written = filled.items.get(module);
+        for (c_name, rust) in model_types(&m.header) {
+            let done = written.is_some_and(|items| {
+                items.iter().any(|(key, _)| {
+                    key.split_once(' ')
+                        .is_some_and(|(kind, name)| kind != "impl" && name == rust)
+                })
+            });
+            if !done {
+                let _ = writeln!(
+                    out,
+                    "- type `{rust}` (C `{c_name}`): define it in this answer, `pub` with `pub` fields; the functions of other modules use it through `use crate::{module}::{rust};`."
+                );
+            }
+        }
+    }
     out.push_str("\nReply with one ```rust block holding these functions (methods inside `impl` blocks), plus any helpers they need.\n");
     out
+}
+
+/// C: the types a module's header leaves to the model, from the line the
+/// C rules write for each: (C name with its kind, Rust name).
+fn model_types(header: &str) -> Vec<(String, String)> {
+    header
+        .lines()
+        .filter_map(|line| {
+            let rest = line.strip_prefix("// C `")?;
+            let (c_name, rest) = rest.split_once("` (Rust `")?;
+            let (rust, rest) = rest.split_once("`)")?;
+            rest.starts_with(" is written with the functions")
+                .then(|| (c_name.to_string(), rust.to_string()))
+        })
+        .collect()
 }
 
 /// Asks to fix the functions of one module that do not compile.
@@ -549,9 +726,7 @@ pub fn compile_fix(
         .find(|m| m.name == module)
         .map(|m| m.ts_file.as_str())
         .unwrap_or_default();
-    if let Some(source) = sources.get(ts_file) {
-        push_source(&mut out, words(skeleton), ts_file, source);
-    }
+    push_module_source(&mut out, skeleton, sources, ts_file);
     let _ = write!(
         out,
         "The current src/{module}.rs, with line numbers:\n\n```rust\n{}```\n\n",

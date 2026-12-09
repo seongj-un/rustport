@@ -1,0 +1,253 @@
+//! Filling a C skeleton (stage 3B) without a model: the prompts on the
+//! wordstat sample and the C rules of the answer check. Needs clang
+//! (`clang-18` or `clang`), as `tests/frontend_c.rs` does; c2rust is not
+//! needed (the machine translation is put in by hand where a test needs
+//! one).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+
+use rustport::fill::accept::{Answer, Ask, read};
+use rustport::fill::prompt;
+use rustport::frontend_c::extract_c;
+use rustport::skeleton::{self, Filled, Skeleton};
+
+fn wordstat() -> (Skeleton, BTreeMap<String, String>) {
+    let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("samples/c/wordstat/src");
+    let program = extract_c(&src, None).unwrap();
+    let skeleton = skeleton::generate(&program, "wordstat");
+    assert!(skeleton.is_c());
+    let mut sources = BTreeMap::new();
+    for name in ["main.c", "strbuf.c", "table.c", "strbuf.h", "table.h"] {
+        sources.insert(
+            name.to_string(),
+            std::fs::read_to_string(src.join(name)).unwrap(),
+        );
+    }
+    (skeleton, sources)
+}
+
+/// The answer to one slot: its own signature when the skeleton has one,
+/// else `signature`, with `body`.
+fn answer(s: &Skeleton, id: &str, signature: &str, body: &str) -> Answer {
+    let slot = s.slots.iter().find(|slot| slot.id == id).unwrap();
+    let signature = slot.signature.as_deref().unwrap_or(signature);
+    let module = id.split("::").next().unwrap();
+    let wanted: BTreeSet<String> = [id.to_string()].into();
+    read(
+        &Ask {
+            skeleton: s,
+            default_module: Some(module),
+            wanted: &wanted,
+            require_all: true,
+        },
+        &format!("```rust\n{signature} {{\n    {body}\n}}\n```\n"),
+    )
+}
+
+fn messages(answer: &Answer) -> String {
+    answer
+        .problems
+        .iter()
+        .map(|p| p.message.clone())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn c_prompts_hold_the_rules_the_runtime_and_the_source() {
+    let (s, sources) = wordstat();
+    let system = prompt::system(&s);
+    assert_eq!(system, prompt::SYSTEM_C);
+    // #28's decisions, and the machine translation as a reference only.
+    for needle in [
+        "b as i8 as i32",
+        "stop at the first NUL",
+        "never closed is \\\nstill written out at exit",
+        "a reference only. Never copy it",
+        "c::rt_fopen_write",
+        "No std::fs",
+        "no unsafe",
+    ] {
+        let needle = needle.replace("\\\n", "");
+        assert!(system.contains(&needle), "{needle}");
+    }
+    // Fixed rules only (decision 9): no path, no source.
+    assert!(!system.contains("/home/") && !system.contains("sb_append"));
+    const HEADER: &str = "c2rust's machine translation of these functions";
+    let slots: Vec<_> = s.module_slots("strbuf");
+    // c2rust is on the server, not on the CI runner.
+    let mut without = s.clone();
+    without.references.clear();
+    let text = prompt::fill(
+        &without,
+        &Filled::default(),
+        "strbuf",
+        &sources,
+        &slots,
+        &[],
+    );
+    // The runtime's signatures, the crate outline and the C source.
+    assert!(text.contains("pub fn printf("), "{text}");
+    assert!(text.contains("pub fn rt_fopen_write("));
+    assert!(text.contains("// ===== src/strbuf.rs (from strbuf.c) ====="));
+    assert!(text.contains("```c\n"));
+    assert!(text.contains("void sb_append(struct strbuf *sb, const char *s, size_t n)"));
+    // The module's header, with the struct's fields.
+    assert!(text.contains("C `strbuf.h`:\n\n```c\n"));
+    assert!(!text.contains("C `table.h`"));
+    // The type the rules leave to the model is asked for by name.
+    assert!(text.contains("- type `Strbuf` (C `struct strbuf`): define it in this answer"));
+    assert!(!text.contains(HEADER));
+    if let Some(code) = s.references.get("strbuf::sb_append") {
+        // c2rust ran: its translation is in the prompt as given.
+        let text = prompt::fill(&s, &Filled::default(), "strbuf", &sources, &slots, &[]);
+        assert!(text.contains(HEADER));
+        assert!(text.contains(code.as_str()));
+    }
+    // With c2rust's translation of a function: shown, marked as such.
+    let mut with = without.clone();
+    with.references.insert(
+        "strbuf::sb_reset".into(),
+        "pub unsafe extern \"C\" fn sb_reset(mut sb: *mut strbuf) { (*sb).len = 0; }".into(),
+    );
+    let text = prompt::fill(&with, &Filled::default(), "strbuf", &sources, &slots, &[]);
+    assert!(text.contains("for reference only: it is unsafe Rust that must not be copied"));
+    assert!(text.contains("`sb_reset` (C `sb_reset`):\n\n```rust\npub unsafe extern"));
+    // Only the asked functions' translations.
+    let one: Vec<_> = slots
+        .iter()
+        .copied()
+        .filter(|slot| slot.name == "sb_append")
+        .collect();
+    let text = prompt::fill(&with, &Filled::default(), "strbuf", &sources, &one, &[]);
+    assert!(!text.contains(HEADER));
+}
+
+/// stdout is buffered by the runtime as glibc does, so output past it
+/// (a printing macro, std::io's streams) would interleave with stderr
+/// otherwise than the original; std::process and std::fs are refused as
+/// in Python; `rt_fopen_write` only where the C function opens a file to
+/// write.
+#[test]
+fn c_answers_reach_streams_processes_and_files_only_through_the_runtime() {
+    let (s, _) = wordstat();
+    let id = "main_c::is_word_byte";
+    let streams = "표준 입출력을 런타임으로만 씁니다";
+    for (body, expected) in [
+        ("println!(\"{}\", c); 0", streams),
+        ("print!(\"x\"); 0", streams),
+        ("eprintln!(\"x\"); 0", streams),
+        ("eprint!(\"x\"); 0", streams),
+        ("dbg!(c); 0", streams),
+        ("let _ = std::io::stdout(); 0", streams),
+        ("let _ = ::std::io::stderr().lock(); 0", streams),
+        ("use std::io::{Write, stdout}; let _ = stdout(); 0", streams),
+        ("use std::io::*; 0", streams),
+        ("use std::io::stdin as input; let _ = input(); 0", streams),
+        ("use std::io as sio; 0", "std::io 모듈을 다른 이름으로"),
+        (
+            "use std::{io::{self as sio}}; 0",
+            "std::io 모듈을 다른 이름으로",
+        ),
+        (
+            "std::process::exit(1)",
+            "C 변환에서는 std::process를 쓸 수 없습니다",
+        ),
+        (
+            "use std::process; process::exit(1)",
+            "C 변환에서는 std::process를 쓸 수 없습니다",
+        ),
+        (
+            "let _ = std::fs::read(\"x\"); 0",
+            "c::rt_fopen_write(w, wb, a, ab)",
+        ),
+        (
+            "let _ = c::rt_fopen_write(b\"x\", b\"w\"); 0",
+            "원본 C 함수가 파일을 바꾸지 않으므로",
+        ),
+        ("unsafe { 0 }", "unsafe를 쓸 수 없습니다"),
+        ("todo!()", "todo!로 남긴 본문은 받지 않습니다"),
+    ] {
+        let got = answer(&s, id, "", body);
+        assert!(
+            messages(&got).contains(expected),
+            "{body}: {}",
+            messages(&got)
+        );
+        assert!(got.functions.is_empty(), "{body}");
+    }
+    for body in [
+        "c::printf(b\"%d\\n\", &[Arg::Int(i64::from(c))]); let _ = c::stdout(); i32::from(c == b'a')",
+        "use std::io::Write; let mut v: Vec<u8> = Vec::new(); let _ = v.write_all(b\"x\"); 0",
+        "c::exit(1)",
+        "let stdout = c::stdout(); c::fputs(b\"x\", &stdout); 0",
+    ] {
+        let got = answer(&s, id, "", body);
+        assert!(got.problems.is_empty(), "{body}: {}", messages(&got));
+        assert_eq!(got.functions.len(), 1, "{body}");
+    }
+    // write_list opens its file with fopen(path, "w").
+    let slot = s
+        .slots
+        .iter()
+        .find(|slot| slot.id == "main_c::write_list")
+        .unwrap();
+    assert!(slot.writes_files);
+    let got = answer(
+        &s,
+        "main_c::write_list",
+        "pub fn write_list(path: &[u8], list: &[usize], n: usize) -> i32",
+        "let f = c::rt_fopen_write(path, b\"w\"); 0",
+    );
+    assert!(got.problems.is_empty(), "{}", messages(&got));
+}
+
+/// A function whose signature the skeleton leaves to the model: any
+/// signature is taken, and later prompts show it (and the type the
+/// model defines with the module's functions) to the functions that call
+/// it.
+#[test]
+fn a_signature_the_model_writes_reaches_the_modules_that_call_it() {
+    let (s, sources) = wordstat();
+    let slot = s
+        .slots
+        .iter()
+        .find(|slot| slot.id == "strbuf::sb_append")
+        .unwrap();
+    assert!(slot.signature.is_none(), "{:?}", slot.signature);
+    let wanted: BTreeSet<String> = ["strbuf::sb_append".to_string()].into();
+    let got = read(
+        &Ask {
+            skeleton: &s,
+            default_module: Some("strbuf"),
+            wanted: &wanted,
+            require_all: true,
+        },
+        "```rust\n#[derive(Debug, Default)]\npub struct Strbuf {\n    pub data: Vec<u8>,\n}\n\npub fn sb_append(sb: &mut Strbuf, s: &[u8], n: usize) {\n    sb.data.extend_from_slice(&s[..n]);\n}\n```\n",
+    );
+    assert!(got.problems.is_empty(), "{}", messages(&got));
+    let mut filled = Filled::default();
+    got.apply(&mut filled);
+    let outline = s.outline(&filled);
+    assert!(
+        outline.contains("pub fn sb_append(sb: &mut Strbuf, s: &[u8], n: usize) { ... }"),
+        "{outline}"
+    );
+    assert!(outline.contains("pub struct Strbuf"), "{outline}");
+    // Not written yet: named as such.
+    assert!(outline.contains("sb_reset (C `sb_reset`): signature not written yet"));
+    let slots = s.module_slots("table");
+    let text = prompt::fill(&s, &filled, "table", &sources, &slots, &[]);
+    assert!(text.contains("pub fn sb_append(sb: &mut Strbuf, s: &[u8], n: usize) { ... }"));
+    assert!(text.contains("- type `Entry` (C `struct entry`)"));
+    assert!(text.contains("- type `Table` (C `struct table`)"));
+    // Once written, a type is not asked for again.
+    let rest: Vec<_> = s
+        .module_slots("strbuf")
+        .into_iter()
+        .filter(|slot| slot.name != "sb_append")
+        .collect();
+    let text = prompt::fill(&s, &filled, "strbuf", &sources, &rest, &[]);
+    assert!(!text.contains("- type `Strbuf`"), "{text}");
+}

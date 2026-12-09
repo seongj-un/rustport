@@ -356,6 +356,40 @@ fn review28_shapes_follow_the_c_rules() {
     );
     // `count--` on an `int` is not array use.
     assert!(!function(&program, "util.c", "total").params[1].indexed);
+    // Momus on #28: passed on as an array (to a slice parameter, also one
+    // call further, to memset, into a local pointer), or one value
+    // (`*p`, `p->`, passed where one value is taken) even before a length.
+    let shapes: Vec<(&str, bool, bool)> = [
+        "clear_row",
+        "clear_two",
+        "reset",
+        "walk",
+        "add",
+        "resize",
+        "store",
+        "put",
+    ]
+    .iter()
+    .map(|name| {
+        let p = &function(&program, "util.c", name).params[0];
+        (*name, p.indexed, p.deref_only)
+    })
+    .collect();
+    assert_eq!(
+        shapes,
+        [
+            ("clear_row", true, false),
+            ("clear_two", true, false),
+            ("reset", true, false),
+            ("walk", true, false),
+            ("add", false, true),
+            ("resize", false, true),
+            ("store", false, true),
+            ("put", false, true),
+        ]
+    );
+    // `fill`'s `a` is indexed and assigned through `a[i]`: never one value.
+    assert!(!function(&program, "util.c", "fill").params[0].deref_only);
 
     let skeleton = skeleton::generate(&program, "review28");
     let files = skeleton.render_alone().files;
@@ -368,8 +402,23 @@ fn review28_shapes_follow_the_c_rules() {
         "pub(crate) fn clamp(mut v: i32, mut lo: i32, mut hi: i32) -> i32 {",
         "pub struct Arg2 {",
         "pub fn clock() -> i64 {",
+        // One value before a length name.
+        "pub fn add(mut total: &mut i32, mut n: i32) {",
+        "pub fn resize(mut r: &mut Rect, mut size: i32) {",
+        "pub fn store(mut slot: &mut i32, mut n: i32) {",
     ] {
         assert!(util_rs.contains(want), "{want}\n---\n{util_rs}");
+    }
+    for name in ["clear_row", "clear_two", "reset", "walk"] {
+        let slot = skeleton.slots.iter().find(|s| s.name == name).unwrap();
+        assert!(
+            slot.signature.is_none()
+                && slot
+                    .unmapped
+                    .as_deref()
+                    .is_some_and(|u| u.contains("배열을 받는 함수에 넘김")),
+            "{slot:?}"
+        );
     }
     assert!(!util_rs.contains("pub struct Arg {"), "{util_rs}");
     let first = skeleton.slots.iter().find(|s| s.name == "first").unwrap();
