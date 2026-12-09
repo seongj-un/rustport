@@ -994,9 +994,15 @@ fn a_mode_given_by_a_constant_needs_the_constant() {
             "{body}: {text}"
         );
     }
-    let names = |s: &str| original_mode_names(s, true).into_iter().collect::<Vec<_>>();
+    let names = |s: &str| {
+        original_mode_requirements(s, true)
+            .1
+            .into_iter()
+            .collect::<Vec<_>>()
+    };
     let py_names = |s: &str| {
-        original_mode_names(s, false)
+        original_mode_requirements(s, false)
+            .1
             .into_iter()
             .collect::<Vec<_>>()
     };
@@ -1202,7 +1208,12 @@ fn a_mode_name_bound_to_a_literal_and_modes_that_are_no_permission() {
             "{code} {body}: {text}"
         );
     }
-    let names = |s: &str| original_mode_names(s, true).into_iter().collect::<Vec<_>>();
+    let names = |s: &str| {
+        original_mode_requirements(s, true)
+            .1
+            .into_iter()
+            .collect::<Vec<_>>()
+    };
     assert!(
         names("const mode = append ? \"a\" : \"w\"; writeFileSync(p, d, { flag: mode })")
             .is_empty()
@@ -1242,6 +1253,127 @@ fn a_mode_name_bound_to_a_literal_and_modes_that_are_no_permission() {
         "```rust\nfn save(path: &str) { js::rt_write_file(path, \"x\", None).ok(); }\n```\n",
     );
     assert!(answer.problems.is_empty(), "{}", messages(&answer));
+}
+
+/// PR #38 review (Momus): a local options object with the shorthand
+/// `{ mode }`, alone or last, still asks for `mode`; a name bound to an
+/// expression (`secret ? 0o600 : 0o644`) is met by the name or by every
+/// literal and name in it; a `mode` outside the options argument (the
+/// data, a state variable) asks for nothing.
+#[test]
+fn modes_in_local_objects_conditional_bindings_and_other_arguments() {
+    for (code, body, refused) in [
+        (
+            "const opts = { mode }; writeFileSync(path, \\\"x\\\", opts); }",
+            "js::rt_write_file(path, \"x\", None).ok();",
+            true,
+        ),
+        (
+            "const opts = { mode }; writeFileSync(path, \\\"x\\\", opts); }",
+            "js::rt_write_file(path, \"x\", Some(mode)).ok();",
+            false,
+        ),
+        (
+            "const opts = { encoding: \\\"utf8\\\", mode }; writeFileSync(path, \\\"x\\\", opts); }",
+            "js::rt_write_file(path, \"x\", None).ok();",
+            true,
+        ),
+        (
+            "const mode = secret ? 0o600 : 0o644; writeFileSync(path, \\\"x\\\", { mode }); }",
+            "let mode = if secret { 0o600 } else { 0o644 }; js::rt_write_file(path, \"x\", Some(mode)).ok();",
+            false,
+        ),
+        (
+            "const mode = secret ? 0o600 : 0o644; writeFileSync(path, \\\"x\\\", { mode }); }",
+            "js::rt_write_file(path, \"x\", Some(if secret { 0o600 } else { 0o644 })).ok();",
+            false,
+        ),
+        (
+            "const mode = secret ? 0o600 : 0o644; writeFileSync(path, \\\"x\\\", { mode }); }",
+            "js::rt_write_file(path, \"x\", Some(0o600)).ok();",
+            true,
+        ),
+        (
+            "const mode = secret ? 0o600 : 0o644; writeFileSync(path, \\\"x\\\", { mode }); }",
+            "let mode = 0o640; js::rt_write_file(path, \"x\", Some(mode)).ok();",
+            true,
+        ),
+        (
+            "const mode = secret ? 0o600 : 0o644; writeFileSync(path, \\\"x\\\", { mode }); }",
+            "js::rt_write_file(path, \"x\", None).ok();",
+            true,
+        ),
+        (
+            "writeFileSync(path, JSON.stringify({ mode, count })); }",
+            "js::rt_write_file(path, \"x\", None).ok();",
+            false,
+        ),
+        (
+            "let mode = 0; mode = 1; writeFileSync(path, \\\"x\\\"); }",
+            "js::rt_write_file(path, \"x\", None).ok();",
+            false,
+        ),
+        (
+            "mkdirSync(path, 0o700); }",
+            "js::rt_write_file(path, \"x\", None).ok();",
+            true,
+        ),
+    ] {
+        let program = PROGRAM.replace("writeFileSync(path, \\\"x\\\"); }", code);
+        assert_ne!(program, PROGRAM);
+        let s = skeleton::generate(&Program::from_json(&program).unwrap(), "app");
+        let answer = read_with(
+            &s,
+            &["app::save"],
+            &format!("```rust\nfn save(path: &str) {{ {body} }}\n```\n"),
+        );
+        let text = messages(&answer);
+        assert_eq!(
+            text.contains("권한") && text.contains("응답"),
+            refused,
+            "{code} {body}: {text}"
+        );
+    }
+    let names = |s: &str| {
+        original_mode_requirements(s, true)
+            .1
+            .into_iter()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        names("const opts = { mode }; writeFileSync(p, d, opts)"),
+        ["mode"]
+    );
+    assert_eq!(
+        names("const opts = { encoding: \"utf8\", mode }; appendFileSync(p, d, opts)"),
+        ["mode"]
+    );
+    assert!(names("writeFileSync(p, render({ mode: viewMode }))").is_empty());
+    assert!(names("writeFileSync(p, JSON.stringify({ mode, count }), \"utf8\")").is_empty());
+    let modes = |s: &str| {
+        original_mode_requirements(s, true)
+            .0
+            .into_iter()
+            .collect::<Vec<_>>()
+    };
+    assert!(modes("let mode = 0; writeFileSync(p, d); mode = 0o600;").is_empty());
+    assert_eq!(modes("mkdirSync(d, 0o700)"), [0o700]);
+    assert_eq!(
+        modes("writeFileSync(p, \"0o777\", { mode: 0o640 })"),
+        [0o640]
+    );
+    // What a name is bound to: every literal and name, strings skipped.
+    let bound =
+        mode_bindings("const mode = secret ? 0o600 : 0o644; const label = \"0o777\" + x.y;");
+    assert_eq!(
+        bound["mode"],
+        Binding {
+            literals: [0o600, 0o644].into(),
+            names: ["secret".to_string()].into(),
+        }
+    );
+    assert!(bound["label"].literals.is_empty());
+    assert_eq!(bound["label"].names, ["y".to_string()].into());
 }
 
 #[test]
