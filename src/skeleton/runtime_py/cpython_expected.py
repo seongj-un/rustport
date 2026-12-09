@@ -368,6 +368,90 @@ TOOL_ARGS = [["a"], ["a", "b", "c"], ["-qvv", "a"], ["--tag", "x", "--tag=y", "a
 table("TOOL_PARSE", "(&[&str], &str)",
       [f"(&[{', '.join(rs(a) for a in argv)}], {rs(outcome(build_tool(), argv))})" for argv in TOOL_ARGS])
 
+
+# ---- argparse subcommands (add_subparsers)
+def build_notes():
+    p = argparse.ArgumentParser(prog="notes", description="Keep notes in a file.")
+    p.add_argument("--file", default="notes.txt", help="the notes file (default: %(default)s)")
+    p.add_argument("-v", "--verbose", action="store_true", help="say more")
+    sub = p.add_subparsers(dest="command", required=True, help="what to do")
+    add = sub.add_parser("add", help="add a note", description="Add one note.")
+    add.add_argument("text", help="the note")
+    add.add_argument("--tag", action="append", help="a tag; may repeat")
+    lst = sub.add_parser("list", aliases=["ls"], help="list notes")
+    lst.add_argument("-n", type=int, default=10, help="how many")
+    sub.add_parser("clear")
+    return p
+
+
+def build_titled():
+    p = argparse.ArgumentParser(prog="tool")
+    p.add_argument("src")
+    sub = p.add_subparsers(title="commands", description="Pick one.", metavar="COMMAND")
+    run = sub.add_parser("run", help="run it")
+    run.add_argument("--fast", action="store_true")
+    run.set_defaults(mode="run")
+    sub.add_parser("show", help="show it").set_defaults(mode="show")
+    p.set_defaults(mode="none", extra=1)
+    return p
+
+
+def build_bare():
+    p = argparse.ArgumentParser(prog="bare")
+    sub = p.add_subparsers()
+    sub.add_parser("a")
+    sub.add_parser("b")
+    return p
+
+
+SUB_BUILDERS = {"notes": build_notes, "titled": build_titled, "bare": build_bare}
+
+
+def subparser(p, name):
+    """The parser `add_parser(name)` made."""
+    for action in p._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            return action.choices[name]
+    raise AssertionError(name)
+
+
+def outcome_out(p, argv):
+    """`ok k=v ...`, or `exit N: ` and what went to stdout, then stderr."""
+    err = io.StringIO()
+    out = io.StringIO()
+    old = sys.stdout, sys.stderr
+    sys.stdout, sys.stderr = out, err
+    try:
+        ns = p.parse_args(argv)
+        return "ok " + " ".join(f"{k}={v!r}" for k, v in vars(ns).items())
+    except SystemExit as e:
+        return f"exit {e.code}: {out.getvalue()}{err.getvalue()}"
+    finally:
+        sys.stdout, sys.stderr = old
+
+
+table("SUB_HELP", "(&str, &str, &str, &str)", [
+    f"({rs(name)}, {rs(sub)}, {rs((subparser(SUB_BUILDERS[name](), sub) if sub else SUB_BUILDERS[name]()).format_usage())}, "
+    f"{rs((subparser(SUB_BUILDERS[name](), sub) if sub else SUB_BUILDERS[name]()).format_help())})"
+    for name, sub in [("notes", ""), ("titled", ""), ("bare", ""), ("notes", "add"), ("notes", "list"),
+                      ("notes", "ls"), ("notes", "clear"), ("titled", "run")]
+])
+SUB_ARGS = [
+    ("notes", []), ("notes", ["add", "hello"]), ("notes", ["--verbose", "add", "hi", "--tag", "x"]),
+    ("notes", ["add"]), ("notes", ["bogus"]), ("notes", ["ls", "-n", "3"]), ("notes", ["list", "-n", "x"]),
+    ("notes", ["--bogus", "add", "hi"]), ("notes", ["--verbose", "add", "hi", "book.txt"]),
+    ("notes", ["add", "hi", "--verbose"]), ("notes", ["clear", "extra"]), ("notes", ["add", "--", "-x"]),
+    ("notes", ["--", "add", "x"]), ("notes", ["-v"]), ("notes", ["add", "-h"]), ("notes", ["-h"]),
+    ("notes", ["--file=n.txt", "cl"]), ("notes", ["--fi", "n.txt", "clear"]),
+    ("titled", ["s"]), ("titled", ["s", "run", "--fast"]), ("titled", ["s", "show"]), ("titled", ["s", "nope"]),
+    ("titled", []), ("titled", ["s", "run", "--fast", "--fast"]),
+    ("bare", []), ("bare", ["a"]), ("bare", ["c"]), ("bare", ["a", "x"]),
+]
+table("SUB_PARSE", "(&str, &[&str], &str)", [
+    f"({rs(name)}, &[{', '.join(rs(a) for a in argv)}], {rs(outcome_out(SUB_BUILDERS[name](), argv))})"
+    for name, argv in SUB_ARGS
+])
+
 WRAPS = [("column to group rows by (default: region) and a few more words to wrap around", 30),
          ("a well-known long-winded hyphen-separated explanation", 12),
          ("supercalifragilisticexpialidocious word", 10)]

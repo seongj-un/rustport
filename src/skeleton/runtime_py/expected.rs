@@ -381,6 +381,48 @@ pub const TOOL_PARSE: &[(&[&str], &str)] = &[
     (&[], "exit 2: usage: tool [-h] [-n {1,2,3}] [-q] [-v] [--tag TAG] [--ratio RATIO]\n            [--pair X X]\n            [--very-long-option-name-that-is-long VERY_LONG_OPTION_NAME_THAT_IS_LONG]\n            inputs [inputs ...] [out]\ntool: error: the following arguments are required: inputs\n"),
 ];
 
+pub const SUB_HELP: &[(&str, &str, &str, &str)] = &[
+    ("notes", "", "usage: notes [-h] [--file FILE] [-v] {add,list,ls,clear} ...\n", "usage: notes [-h] [--file FILE] [-v] {add,list,ls,clear} ...\n\nKeep notes in a file.\n\npositional arguments:\n  {add,list,ls,clear}  what to do\n    add                add a note\n    list (ls)          list notes\n\noptions:\n  -h, --help           show this help message and exit\n  --file FILE          the notes file (default: notes.txt)\n  -v, --verbose        say more\n"),
+    ("titled", "", "usage: tool [-h] src COMMAND ...\n", "usage: tool [-h] src COMMAND ...\n\npositional arguments:\n  src\n\noptions:\n  -h, --help  show this help message and exit\n\ncommands:\n  Pick one.\n\n  COMMAND\n    run       run it\n    show      show it\n"),
+    ("bare", "", "usage: bare [-h] {a,b} ...\n", "usage: bare [-h] {a,b} ...\n\npositional arguments:\n  {a,b}\n\noptions:\n  -h, --help  show this help message and exit\n"),
+    ("notes", "add", "usage: notes add [-h] [--tag TAG] text\n", "usage: notes add [-h] [--tag TAG] text\n\nAdd one note.\n\npositional arguments:\n  text        the note\n\noptions:\n  -h, --help  show this help message and exit\n  --tag TAG   a tag; may repeat\n"),
+    ("notes", "list", "usage: notes list [-h] [-n N]\n", "usage: notes list [-h] [-n N]\n\noptions:\n  -h, --help  show this help message and exit\n  -n N        how many\n"),
+    ("notes", "ls", "usage: notes list [-h] [-n N]\n", "usage: notes list [-h] [-n N]\n\noptions:\n  -h, --help  show this help message and exit\n  -n N        how many\n"),
+    ("notes", "clear", "usage: notes clear [-h]\n", "usage: notes clear [-h]\n\noptions:\n  -h, --help  show this help message and exit\n"),
+    ("titled", "run", "usage: tool src run [-h] [--fast]\n", "usage: tool src run [-h] [--fast]\n\noptions:\n  -h, --help  show this help message and exit\n  --fast\n"),
+];
+
+pub const SUB_PARSE: &[(&str, &[&str], &str)] = &[
+    ("notes", &[], "exit 2: usage: notes [-h] [--file FILE] [-v] {add,list,ls,clear} ...\nnotes: error: the following arguments are required: command\n"),
+    ("notes", &["add", "hello"], "ok file='notes.txt' verbose=False command='add' text='hello' tag=None"),
+    ("notes", &["--verbose", "add", "hi", "--tag", "x"], "ok file='notes.txt' verbose=True command='add' text='hi' tag=['x']"),
+    ("notes", &["add"], "exit 2: usage: notes add [-h] [--tag TAG] text\nnotes add: error: the following arguments are required: text\n"),
+    ("notes", &["bogus"], "exit 2: usage: notes [-h] [--file FILE] [-v] {add,list,ls,clear} ...\nnotes: error: argument command: invalid choice: 'bogus' (choose from 'add', 'list', 'ls', 'clear')\n"),
+    ("notes", &["ls", "-n", "3"], "ok file='notes.txt' verbose=False command='ls' n=3"),
+    ("notes", &["list", "-n", "x"], "exit 2: usage: notes list [-h] [-n N]\nnotes list: error: argument -n: invalid int value: 'x'\n"),
+    ("notes", &["--bogus", "add", "hi"], "exit 2: usage: notes [-h] [--file FILE] [-v] {add,list,ls,clear} ...\nnotes: error: unrecognized arguments: --bogus\n"),
+    ("notes", &["--verbose", "add", "hi", "book.txt"], "exit 2: usage: notes [-h] [--file FILE] [-v] {add,list,ls,clear} ...\nnotes: error: unrecognized arguments: book.txt\n"),
+    ("notes", &["add", "hi", "--verbose"], "exit 2: usage: notes [-h] [--file FILE] [-v] {add,list,ls,clear} ...\nnotes: error: unrecognized arguments: --verbose\n"),
+    ("notes", &["clear", "extra"], "exit 2: usage: notes [-h] [--file FILE] [-v] {add,list,ls,clear} ...\nnotes: error: unrecognized arguments: extra\n"),
+    ("notes", &["add", "--", "-x"], "ok file='notes.txt' verbose=False command='add' text='-x' tag=None"),
+    ("notes", &["--", "add", "x"], "ok file='notes.txt' verbose=False command='add' text='x' tag=None"),
+    ("notes", &["-v"], "exit 2: usage: notes [-h] [--file FILE] [-v] {add,list,ls,clear} ...\nnotes: error: the following arguments are required: command\n"),
+    ("notes", &["add", "-h"], "exit 0: usage: notes add [-h] [--tag TAG] text\n\nAdd one note.\n\npositional arguments:\n  text        the note\n\noptions:\n  -h, --help  show this help message and exit\n  --tag TAG   a tag; may repeat\n"),
+    ("notes", &["-h"], "exit 0: usage: notes [-h] [--file FILE] [-v] {add,list,ls,clear} ...\n\nKeep notes in a file.\n\npositional arguments:\n  {add,list,ls,clear}  what to do\n    add                add a note\n    list (ls)          list notes\n\noptions:\n  -h, --help           show this help message and exit\n  --file FILE          the notes file (default: notes.txt)\n  -v, --verbose        say more\n"),
+    ("notes", &["--file=n.txt", "cl"], "exit 2: usage: notes [-h] [--file FILE] [-v] {add,list,ls,clear} ...\nnotes: error: argument command: invalid choice: 'cl' (choose from 'add', 'list', 'ls', 'clear')\n"),
+    ("notes", &["--fi", "n.txt", "clear"], "ok file='n.txt' verbose=False command='clear'"),
+    ("titled", &["s"], "ok src='s' mode='none' extra=1"),
+    ("titled", &["s", "run", "--fast"], "ok src='s' mode='run' extra=1 fast=True"),
+    ("titled", &["s", "show"], "ok src='s' mode='show' extra=1"),
+    ("titled", &["s", "nope"], "exit 2: usage: tool [-h] src COMMAND ...\ntool: error: argument COMMAND: invalid choice: 'nope' (choose from 'run', 'show')\n"),
+    ("titled", &[], "exit 2: usage: tool [-h] src COMMAND ...\ntool: error: the following arguments are required: src\n"),
+    ("titled", &["s", "run", "--fast", "--fast"], "ok src='s' mode='run' extra=1 fast=True"),
+    ("bare", &[], "ok "),
+    ("bare", &["a"], "ok "),
+    ("bare", &["c"], "exit 2: usage: bare [-h] {a,b} ...\nbare: error: argument {a,b}: invalid choice: 'c' (choose from 'a', 'b')\n"),
+    ("bare", &["a", "x"], "exit 2: usage: bare [-h] {a,b} ...\nbare: error: unrecognized arguments: x\n"),
+];
+
 pub const WRAP: &[(&str, usize, &[&str])] = &[
     ("column to group rows by (default: region) and a few more words to wrap around", 30, &["column to group rows by", "(default: region) and a few", "more words to wrap around"]),
     ("a well-known long-winded hyphen-separated explanation", 12, &["a well-known", "long-winded", "hyphen-", "separated", "explanation"]),

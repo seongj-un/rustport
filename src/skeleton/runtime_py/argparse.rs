@@ -8,6 +8,13 @@
 //!
 //! A program that overrides `error()` in a subclass sets the override with
 //! [`ArgumentParser::set_error_handler`].
+//!
+//! Commands (`add_subparsers`): Python's subparsers object has no Rust value
+//! of its own. `sub = parser.add_subparsers(dest="command")` is
+//! `parser.add_subparsers(Subparsers::new().dest("command"))`, and
+//! `sub.add_parser("add", help="...")` is
+//! `parser.add_parser("add", SubParser::new().help("..."))` on the same
+//! parser; a function that takes `sub` takes the parser.
 
 use std::rc::Rc;
 
@@ -30,6 +37,9 @@ pub enum Nargs {
     Exactly(usize),
     /// Flags (`store_true`, `count`, `help`).
     Zero,
+    /// The command of [`ArgumentParser::add_subparsers`]: its name and
+    /// every string after it (`'A...'`).
+    Parser,
 }
 
 /// What an argument does when it is given (`action=`).
@@ -312,6 +322,11 @@ impl Arg {
             self.option_strings.join("/")
         } else if let Some(m) = &self.metavar {
             m.clone()
+        } else if self.dest != SUPPRESS {
+            self.dest.clone()
+        } else if let Some(choices) = &self.choices {
+            let parts: Vec<String> = choices.iter().map(PyStr::py_str).collect();
+            format!("{{{}}}", parts.join(","))
         } else {
             self.dest.clone()
         }
@@ -337,6 +352,7 @@ impl Arg {
             Nargs::OneOrMore => format!("{m} [{m} ...]"),
             Nargs::Exactly(n) => vec![m; n].join(" "),
             Nargs::Zero => String::new(),
+            Nargs::Parser => format!("{m} ..."),
         }
     }
 
@@ -439,6 +455,138 @@ impl Namespace {
 
 type ErrorHandler = Rc<dyn Fn(&ArgumentParser, &str)>;
 
+/// `parser.add_subparsers(...)`: how the command is kept and shown.
+#[derive(Debug, Clone, Default)]
+pub struct Subparsers {
+    dest: Option<String>,
+    required: bool,
+    title: Option<String>,
+    description: Option<String>,
+    metavar: Option<String>,
+    help: Option<String>,
+}
+
+impl Subparsers {
+    pub fn new() -> Subparsers {
+        Subparsers::default()
+    }
+
+    /// `dest=`: where the command's name goes (`args.command`); without
+    /// it the name is not kept.
+    pub fn dest(mut self, name: &str) -> Subparsers {
+        self.dest = Some(name.to_string());
+        self
+    }
+
+    /// `required=True`: no command is an error (`the following arguments
+    /// are required: command`).
+    pub fn required(mut self, required: bool) -> Subparsers {
+        self.required = required;
+        self
+    }
+
+    /// `title=`: the commands get their own help section under this
+    /// heading (`subcommands` when only a description is given).
+    pub fn title(mut self, text: &str) -> Subparsers {
+        self.title = Some(text.to_string());
+        self
+    }
+
+    /// `description=`: the text of that section.
+    pub fn description(mut self, text: &str) -> Subparsers {
+        self.description = Some(text.to_string());
+        self
+    }
+
+    /// `metavar=`: shown instead of `{add,list}`.
+    pub fn metavar(mut self, name: &str) -> Subparsers {
+        self.metavar = Some(name.to_string());
+        self
+    }
+
+    /// `help=`: the help of the commands' line.
+    pub fn help(mut self, text: &str) -> Subparsers {
+        self.help = Some(text.to_string());
+        self
+    }
+}
+
+/// The other arguments of `subparsers.add_parser(name, ...)`.
+#[derive(Debug, Clone)]
+pub struct SubParser {
+    help: Option<String>,
+    aliases: Vec<String>,
+    description: Option<String>,
+    epilog: Option<String>,
+    add_help: bool,
+}
+
+impl Default for SubParser {
+    fn default() -> SubParser {
+        SubParser {
+            help: None,
+            aliases: Vec::new(),
+            description: None,
+            epilog: None,
+            add_help: true,
+        }
+    }
+}
+
+impl SubParser {
+    pub fn new() -> SubParser {
+        SubParser::default()
+    }
+
+    /// `help=`: the command's line in the parent's help; a command
+    /// without one is not listed there.
+    pub fn help(mut self, text: &str) -> SubParser {
+        self.help = Some(text.to_string());
+        self
+    }
+
+    /// `aliases=[...]`: other names of the same command.
+    pub fn aliases(mut self, names: &[&str]) -> SubParser {
+        self.aliases = names.iter().map(|n| n.to_string()).collect();
+        self
+    }
+
+    pub fn description(mut self, text: &str) -> SubParser {
+        self.description = Some(text.to_string());
+        self
+    }
+
+    pub fn epilog(mut self, text: &str) -> SubParser {
+        self.epilog = Some(text.to_string());
+        self
+    }
+
+    /// `add_help=False`.
+    pub fn without_help(mut self) -> SubParser {
+        self.add_help = false;
+        self
+    }
+}
+
+/// What `add_subparsers` made: the command argument and the parsers.
+#[derive(Clone)]
+struct SubparserSet {
+    /// The command argument in `args`.
+    action: usize,
+    /// This parser's `prog` and the positionals before the command: each
+    /// command's `prog` starts with it (`notes add`).
+    prog_prefix: String,
+    /// Set when the commands have their own help section.
+    title: Option<String>,
+    description: Option<String>,
+    parsers: Vec<ArgumentParser>,
+    /// Each name and alias, in the order added, with its parser.
+    names: IndexMap<String, usize>,
+    /// The commands added with a `help=`, as the help lists them (`list
+    /// (ls)`), with that help.
+    listed: Vec<(String, String)>,
+}
+
 /// `argparse.ArgumentParser`.
 #[derive(Clone)]
 pub struct ArgumentParser {
@@ -448,6 +596,9 @@ pub struct ArgumentParser {
     pub epilog: Option<String>,
     args: Vec<Arg>,
     error_handler: Option<ErrorHandler>,
+    /// `set_defaults(...)`.
+    defaults: IndexMap<String, ArgValue>,
+    subparsers: Option<SubparserSet>,
 }
 
 /// `ArgumentError`: the message and the argument it is about.
@@ -466,9 +617,32 @@ impl ParseError {
     }
 }
 
-enum Outcome {
+/// Where parsing stopped short of a namespace: `-h`, `--version` or an
+/// error, in the parser `path` names (the commands from this parser down).
+struct Stop {
+    path: Vec<String>,
+    kind: StopKind,
+}
+
+enum StopKind {
     Help,
     Version(String),
+    Error(String),
+}
+
+impl Stop {
+    fn here(kind: StopKind) -> Stop {
+        Stop {
+            path: Vec::new(),
+            kind,
+        }
+    }
+}
+
+impl From<ParseError> for Stop {
+    fn from(e: ParseError) -> Stop {
+        Stop::here(StopKind::Error(e.text()))
+    }
 }
 
 impl ArgumentParser {
@@ -489,6 +663,8 @@ impl ArgumentParser {
             epilog: None,
             args: Vec::new(),
             error_handler: None,
+            defaults: IndexMap::new(),
+            subparsers: None,
         };
         parser.add_argument(
             Arg::option(&["-h", "--help"])
@@ -534,8 +710,173 @@ impl ArgumentParser {
     /// CliParser(ArgumentParser): def error(self, message): ...`). It
     /// should end the program (`parser.exit(2, ...)`); if it returns, the
     /// program exits with 2 as Python's `parse_args` would fail on.
+    /// Commands' parsers get it too, made before or after: Python makes
+    /// them with the subclass.
     pub fn set_error_handler(&mut self, handler: impl Fn(&ArgumentParser, &str) + 'static) {
-        self.error_handler = Some(Rc::new(handler));
+        self.share_error_handler(Rc::new(handler));
+    }
+
+    fn share_error_handler(&mut self, handler: ErrorHandler) {
+        if let Some(set) = &mut self.subparsers {
+            for parser in &mut set.parsers {
+                parser.share_error_handler(Rc::clone(&handler));
+            }
+        }
+        self.error_handler = Some(handler);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_error_handler(&self) -> bool {
+        self.error_handler.is_some()
+    }
+
+    /// `parser.set_defaults(dest=value)`: a value for `dest` whatever the
+    /// arguments are; an argument with that `dest` gets it as its default.
+    /// A command's parser sets its values only when its command is given
+    /// (`run.set_defaults(mode="run")`), over the parent's.
+    pub fn set_default(&mut self, dest: &str, value: impl Into<ArgValue>) {
+        let value = value.into();
+        for a in &mut self.args {
+            if a.dest == dest {
+                a.default = value.clone();
+            }
+        }
+        self.defaults.insert(dest.to_string(), value);
+    }
+
+    /// `parser.add_subparsers(...)`: commands (`git add`, `git commit`).
+    /// Call it once, after the arguments that come before the command,
+    /// then [`ArgumentParser::add_parser`] for each command. The command
+    /// and every string after it go to that command's parser, whose values
+    /// join this namespace; options of this parser must come before the
+    /// command.
+    pub fn add_subparsers(&mut self, spec: Subparsers) {
+        assert!(
+            self.subparsers.is_none(),
+            "argparse: cannot have multiple subparser arguments"
+        );
+        let positionals: Vec<&Arg> = self
+            .visible()
+            .into_iter()
+            .filter(|a| a.is_positional())
+            .collect();
+        let prog_prefix = self
+            .usage_body("", &positionals, width())
+            .trim()
+            .to_string();
+        let mut arg = Arg::base(
+            vec![],
+            spec.dest.clone().unwrap_or_else(|| SUPPRESS.to_string()),
+        );
+        arg.nargs = Nargs::Parser;
+        arg.required = spec.required;
+        arg.help = spec.help;
+        arg.metavar = spec.metavar;
+        arg.choices = Some(Vec::new());
+        arg.default = match spec.dest {
+            Some(_) => ArgValue::None,
+            None => ArgValue::Str(SUPPRESS.into()),
+        };
+        self.args.push(arg);
+        let titled = spec.title.is_some() || spec.description.is_some();
+        self.subparsers = Some(SubparserSet {
+            action: self.args.len() - 1,
+            prog_prefix,
+            title: titled.then(|| spec.title.unwrap_or_else(|| "subcommands".into())),
+            description: spec.description,
+            parsers: Vec::new(),
+            names: IndexMap::new(),
+            listed: Vec::new(),
+        });
+    }
+
+    /// `subparsers.add_parser(name, help=..., aliases=[...])`: the new
+    /// command's parser, to add its arguments to. Its `prog` is this
+    /// parser's `prog`, the positionals before the command and the name
+    /// (`notes add`). An `error()` override
+    /// ([`ArgumentParser::set_error_handler`]) carries over, as Python
+    /// makes the command's parser with the same class.
+    pub fn add_parser(&mut self, name: &str, spec: SubParser) -> &mut ArgumentParser {
+        let handler = self.error_handler.clone();
+        let set = self
+            .subparsers
+            .as_mut()
+            .expect("argparse: add_parser before add_subparsers");
+        for n in std::iter::once(name).chain(spec.aliases.iter().map(String::as_str)) {
+            assert!(
+                !set.names.contains_key(n),
+                "argparse: conflicting subparser: {n}"
+            );
+        }
+        let mut parser = ArgumentParser::new(Some(&format!("{} {name}", set.prog_prefix)));
+        if !spec.add_help {
+            parser = parser.without_help();
+        }
+        parser.description = spec.description;
+        parser.epilog = spec.epilog;
+        parser.error_handler = handler;
+        if let Some(help) = spec.help {
+            let shown = if spec.aliases.is_empty() {
+                name.to_string()
+            } else {
+                format!("{name} ({})", spec.aliases.join(", "))
+            };
+            set.listed.push((shown, help));
+        }
+        let index = set.parsers.len();
+        set.parsers.push(parser);
+        set.names.insert(name.to_string(), index);
+        for alias in &spec.aliases {
+            set.names.insert(alias.clone(), index);
+        }
+        let choices: Vec<ArgValue> = set
+            .names
+            .keys()
+            .map(|n| ArgValue::from(n.as_str()))
+            .collect();
+        let action = set.action;
+        self.args[action].choices = Some(choices);
+        self.subparser_mut(name)
+    }
+
+    /// The parser [`ArgumentParser::add_parser`] made for `name` (or an
+    /// alias), to add more arguments to it later.
+    pub fn subparser_mut(&mut self, name: &str) -> &mut ArgumentParser {
+        let set = self
+            .subparsers
+            .as_mut()
+            .expect("argparse: no add_subparsers");
+        let index = *set
+            .names
+            .get(name)
+            .unwrap_or_else(|| panic!("argparse: no command {name}"));
+        &mut set.parsers[index]
+    }
+
+    /// The parser of a command; `None` when there is no such command.
+    pub fn subparser(&self, name: &str) -> Option<&ArgumentParser> {
+        let set = self.subparsers.as_ref()?;
+        set.names.get(name).map(|i| &set.parsers[*i])
+    }
+
+    /// The parser `path` names: the commands from this parser down.
+    fn at(&self, path: &[String]) -> &ArgumentParser {
+        let mut parser = self;
+        for name in path {
+            match parser.subparser(name) {
+                Some(sub) => parser = sub,
+                None => break,
+            }
+        }
+        parser
+    }
+
+    /// The commands the help lists under the command argument.
+    fn listed(&self) -> &[(String, String)] {
+        self.subparsers
+            .as_ref()
+            .map(|s| s.listed.as_slice())
+            .unwrap_or(&[])
     }
 
     /// `parser.parse_args(args)`; `None` reads `sys.argv[1:]`. Errors go
@@ -546,28 +887,55 @@ impl ArgumentParser {
             None => sys::argv().into_iter().skip(1).collect(),
         };
         match self.parse(&argv) {
-            Ok(Ok(ns)) => ns,
-            Ok(Err(Outcome::Help)) => {
-                sys::stdout_write(&self.format_help());
-                sys::exit(0)
+            Ok(ns) => ns,
+            Err(stop) => {
+                // A command's `-h` or error is that command parser's.
+                let parser = self.at(&stop.path);
+                match stop.kind {
+                    StopKind::Help => {
+                        sys::stdout_write(&parser.format_help());
+                        sys::exit(0)
+                    }
+                    StopKind::Version(text) => {
+                        sys::stdout_write(&format!("{text}\n"));
+                        sys::exit(0)
+                    }
+                    StopKind::Error(message) => parser.error(&message),
+                }
             }
-            Ok(Err(Outcome::Version(text))) => {
-                sys::stdout_write(&format!("{text}\n"));
-                sys::exit(0)
-            }
-            Err(e) => self.error(&e),
         }
     }
 
     /// Parses without printing or exiting: the namespace, or the message
     /// `error()` would get.
     pub fn try_parse_args(&self, args: &[String]) -> Result<Namespace, String> {
-        match self.parse(args) {
-            Ok(Ok(ns)) => Ok(ns),
-            Ok(Err(Outcome::Help)) => Err("help".into()),
-            Ok(Err(Outcome::Version(_))) => Err("version".into()),
-            Err(e) => Err(e),
-        }
+        self.parse(args).map_err(|stop| match stop.kind {
+            StopKind::Help => "help".to_string(),
+            StopKind::Version(_) => "version".to_string(),
+            StopKind::Error(message) => message,
+        })
+    }
+
+    /// rustport's own tests: what `parse_args` prints and exits with, in
+    /// the parser that ends it, without exiting: the namespace, or the
+    /// status and stdout then stderr. An `error()` override is not run.
+    #[cfg(test)]
+    pub(crate) fn simulate(&self, args: &[String]) -> Result<Namespace, (i64, String)> {
+        self.parse(args).map_err(|stop| {
+            let parser = self.at(&stop.path);
+            match stop.kind {
+                StopKind::Help => (0, parser.format_help()),
+                StopKind::Version(text) => (0, format!("{text}\n")),
+                StopKind::Error(message) => (
+                    2,
+                    format!(
+                        "{}{}: error: {message}\n",
+                        parser.format_usage(),
+                        parser.prog
+                    ),
+                ),
+            }
+        })
     }
 
     /// `parser.error(message)`: the override if one is set, else the usage
@@ -615,9 +983,15 @@ impl ArgumentParser {
             return format!("{prefix}{}\n\n", custom.replace("%(prog)s", &self.prog));
         }
         let actions = self.visible();
+        format!("{prefix}{}\n\n", self.usage_body(prefix, &actions, width))
+    }
+
+    /// `_format_usage` without a custom usage: `prog` and the arguments of
+    /// `actions`, wrapped to the width below `prefix`.
+    fn usage_body(&self, prefix: &str, actions: &[&Arg], width: usize) -> String {
         let mut optionals = Vec::new();
         let mut positionals = Vec::new();
-        for a in &actions {
+        for a in actions {
             if a.is_positional() {
                 positionals.push(a.format_args(&a.dest));
             } else {
@@ -701,7 +1075,7 @@ impl ArgumentParser {
             };
             usage = lines.join("\n");
         }
-        format!("{prefix}{usage}\n\n")
+        usage
     }
 
     /// `parser.format_help()`.
@@ -709,27 +1083,50 @@ impl ArgumentParser {
         let width = width();
         let max_help_position = 24.min(width.saturating_sub(20).max(4));
         let actions = self.visible();
-        // The longest invocation, indented by the section's 2 spaces.
-        let action_max = actions
-            .iter()
-            .map(|a| len(&a.invocation()) + 2)
-            .max()
-            .unwrap_or(0);
+        // The longest invocation, indented by the section's 2 spaces; the
+        // commands under the command argument by 2 more.
+        let mut action_max = 0;
+        for a in &actions {
+            action_max = action_max.max(len(&a.invocation()) + 2);
+            if a.nargs == Nargs::Parser {
+                for (shown, _) in self.listed() {
+                    action_max = action_max.max(len(shown) + 4);
+                }
+            }
+        }
         let help_position = (action_max + 2).min(max_help_position);
         let mut parts: Vec<String> = vec![self.usage_text(width)];
         if let Some(d) = &self.description {
             parts.push(format_text(&d.replace("%(prog)s", &self.prog), width));
         }
+        // With a title the commands have their own section, after the
+        // options (an argument group).
+        let titled = self.subparsers.as_ref().filter(|s| s.title.is_some());
         for (heading, positional) in [("positional arguments", true), ("options", false)] {
             let items: Vec<String> = actions
                 .iter()
                 .filter(|a| a.is_positional() == positional)
-                .map(|a| self.format_action(a, help_position, width))
+                .filter(|a| titled.is_none() || a.nargs != Nargs::Parser)
+                .map(|a| self.format_action(a, 2, help_position, width))
                 .collect();
             if items.is_empty() {
                 continue;
             }
             parts.push(format!("\n{heading}:\n{}\n", items.join("")));
+        }
+        if let Some(set) = titled {
+            let mut items = String::new();
+            if let Some(d) = &set.description {
+                items.push_str(&indented_text(d, width, 2));
+            }
+            let a = &self.args[set.action];
+            if !a.suppressed() {
+                items.push_str(&self.format_action(a, 2, help_position, width));
+            }
+            if !items.is_empty() {
+                let title = set.title.as_deref().unwrap_or_default();
+                parts.push(format!("\n{title}:\n{items}\n"));
+            }
         }
         if let Some(e) = &self.epilog {
             parts.push(format_text(&e.replace("%(prog)s", &self.prog), width));
@@ -741,8 +1138,19 @@ impl ArgumentParser {
         format!("{}\n", help.trim_matches('\n'))
     }
 
-    fn format_action(&self, a: &Arg, help_position: usize, width: usize) -> String {
-        let indent = 2;
+    fn format_action(&self, a: &Arg, indent: usize, help_position: usize, width: usize) -> String {
+        let mut out = self.format_one(a, indent, help_position, width);
+        // The commands added with a `help=`, 2 spaces further in.
+        if a.nargs == Nargs::Parser {
+            for (shown, help) in self.listed() {
+                let command = Arg::positional(shown).help(help);
+                out.push_str(&self.format_one(&command, indent + 2, help_position, width));
+            }
+        }
+        out
+    }
+
+    fn format_one(&self, a: &Arg, indent: usize, help_position: usize, width: usize) -> String {
         let help_width = width.saturating_sub(help_position).max(11);
         let action_width = help_position.saturating_sub(indent + 2);
         let header = a.invocation();
@@ -916,17 +1324,35 @@ impl ArgumentParser {
         out
     }
 
-    fn parse(&self, argv: &[String]) -> Result<Result<Namespace, Outcome>, String> {
-        self.parse_inner(argv).map_err(|e| e.text())
+    /// `parse_args` without printing or exiting: strings no argument took
+    /// are an error here.
+    fn parse(&self, argv: &[String]) -> Result<Namespace, Stop> {
+        let (ns, extras) = self.parse_known(argv)?;
+        if !extras.is_empty() {
+            return Err(Stop::here(StopKind::Error(format!(
+                "unrecognized arguments: {}",
+                extras.join(" ")
+            ))));
+        }
+        Ok(ns)
     }
 
-    fn parse_inner(&self, argv: &[String]) -> Result<Result<Namespace, Outcome>, ParseError> {
+    /// `parse_known_args`: the namespace and the strings no argument took
+    /// (this parser's, then its command's), or where parsing stopped.
+    fn parse_known(&self, argv: &[String]) -> Result<(Namespace, Vec<String>), Stop> {
         let mut ns = Namespace::default();
         for a in &self.args {
             if a.default != ArgValue::Str(SUPPRESS.into()) && !ns.values.contains_key(&a.dest) {
                 ns.values.insert(a.dest.clone(), a.default.clone());
             }
         }
+        for (dest, value) in &self.defaults {
+            if !ns.values.contains_key(dest) {
+                ns.values.insert(dest.clone(), value.clone());
+            }
+        }
+        // What the command's parser did not take.
+        let mut command_extras: Vec<String> = Vec::new();
         // The pattern: O for an option, A for an argument, - for `--`.
         let mut pattern = String::new();
         let mut options = IndexMap::new();
@@ -955,27 +1381,33 @@ impl ArgumentParser {
             .collect();
         let max_option = options.keys().copied().max();
         let mut start = 0usize;
-        let mut outcome = None;
 
         let consume_positionals = |start: usize,
                                    positionals: &mut Vec<usize>,
                                    ns: &mut Namespace,
-                                   seen: &mut Vec<usize>|
-         -> Result<usize, ParseError> {
+                                   seen: &mut Vec<usize>,
+                                   command_extras: &mut Vec<String>|
+         -> Result<usize, Stop> {
             let acts: Vec<&Arg> = positionals.iter().map(|i| &self.args[*i]).collect();
             let counts = match_partial(&acts, &pattern[start..]);
             let mut at = start;
             for (k, count) in counts.iter().enumerate() {
                 let index = positionals[k];
                 let mut args: Vec<String> = argv[at..at + count].to_vec();
-                if pattern[at..at + count].contains(&'-') {
+                // The command keeps a `--` after its name for its parser.
+                let strip = if self.args[index].nargs == Nargs::Parser {
+                    pattern.get(at) == Some(&'-')
+                } else {
+                    pattern[at..at + count].contains(&'-')
+                };
+                if strip {
                     if let Some(p) = args.iter().position(|a| a == "--") {
                         args.remove(p);
                     }
                 }
                 at += count;
                 seen.push(index);
-                self.take(index, &args, None, ns)?;
+                self.take(index, &args, None, ns, command_extras)?;
             }
             positionals.drain(..counts.len());
             Ok(at)
@@ -988,7 +1420,13 @@ impl ArgumentParser {
                     next += 1;
                 }
                 if start != next {
-                    let end = consume_positionals(start, &mut positionals, &mut ns, &mut seen)?;
+                    let end = consume_positionals(
+                        start,
+                        &mut positionals,
+                        &mut ns,
+                        &mut seen,
+                        &mut command_extras,
+                    )?;
                     if end > start {
                         start = end;
                         continue;
@@ -1010,7 +1448,8 @@ impl ArgumentParser {
                             argv[start],
                             names.join(", ")
                         ),
-                    });
+                    }
+                    .into());
                 }
                 let (mut index, mut option, mut explicit, mut sep) = tuples[0].clone();
                 let mut taken: Vec<(usize, Vec<String>, String)> = Vec::new();
@@ -1033,7 +1472,8 @@ impl ArgumentParser {
                                         "ignored explicit argument {}",
                                         repr_str(&arg)
                                     ),
-                                });
+                                }
+                                .into());
                             }
                             taken.push((i, vec![], option.clone()));
                             let first = arg.chars().next().unwrap_or('-');
@@ -1068,7 +1508,8 @@ impl ArgumentParser {
                             return Err(ParseError {
                                 argument: Some(a.name()),
                                 message: format!("ignored explicit argument {}", repr_str(&arg)),
-                            });
+                            }
+                            .into());
                         }
                     } else {
                         let from = start + 1;
@@ -1081,18 +1522,18 @@ impl ArgumentParser {
                 }
                 for (i, args, opt) in taken {
                     seen.push(i);
-                    if let Some(found) = self.take(i, &args, Some(&opt), &mut ns)? {
-                        outcome = Some(found);
-                        break;
-                    }
-                }
-                if let Some(found) = outcome {
-                    return Ok(Err(found));
+                    self.take(i, &args, Some(&opt), &mut ns, &mut command_extras)?;
                 }
                 start = stop;
             }
         }
-        let stop = consume_positionals(start, &mut positionals, &mut ns, &mut seen)?;
+        let stop = consume_positionals(
+            start,
+            &mut positionals,
+            &mut ns,
+            &mut seen,
+            &mut command_extras,
+        )?;
         extras.extend(argv[stop..].iter().cloned());
 
         let mut required = Vec::new();
@@ -1116,15 +1557,11 @@ impl ArgumentParser {
                     "the following arguments are required: {}",
                     required.join(", ")
                 ),
-            });
+            }
+            .into());
         }
-        if !extras.is_empty() {
-            return Err(ParseError {
-                argument: None,
-                message: format!("unrecognized arguments: {}", extras.join(" ")),
-            });
-        }
-        Ok(Ok(ns))
+        extras.extend(command_extras);
+        Ok((ns, extras))
     }
 
     fn count_error(&self, a: &Arg) -> ParseError {
@@ -1135,6 +1572,7 @@ impl ArgumentParser {
             Nargs::Exactly(1) => "expected 1 argument".to_string(),
             Nargs::Exactly(n) => format!("expected {n} arguments"),
             Nargs::ZeroOrMore | Nargs::Zero => "expected one argument".to_string(),
+            Nargs::Parser => "expected at least one argument".to_string(),
         };
         ParseError {
             argument: Some(a.name()),
@@ -1177,16 +1615,20 @@ impl ArgumentParser {
         })
     }
 
-    /// Converts and stores an argument's strings; `Some` when it was
-    /// `--help` or `--version`.
+    /// Converts and stores an argument's strings; stops at `--help` and
+    /// `--version`.
     fn take(
         &self,
         i: usize,
         args: &[String],
         _option: Option<&str>,
         ns: &mut Namespace,
-    ) -> Result<Option<Outcome>, ParseError> {
+        command_extras: &mut Vec<String>,
+    ) -> Result<(), Stop> {
         let a = &self.args[i];
+        if a.nargs == Nargs::Parser {
+            return self.take_command(a, args, ns, command_extras);
+        }
         let value = if args.is_empty() && a.nargs == Nargs::Optional {
             let v = if a.is_positional() {
                 a.default.clone()
@@ -1245,12 +1687,50 @@ impl ArgumentParser {
                 items.push(value);
                 ns.values.insert(a.dest.clone(), ArgValue::List(items));
             }
-            Action::Help => return Ok(Some(Outcome::Help)),
+            Action::Help => return Err(Stop::here(StopKind::Help)),
             Action::Version(text) => {
-                return Ok(Some(Outcome::Version(text.replace("%(prog)s", &self.prog))));
+                return Err(Stop::here(StopKind::Version(
+                    text.replace("%(prog)s", &self.prog),
+                )));
             }
         }
-        Ok(None)
+        Ok(())
+    }
+
+    /// The command (`_SubParsersAction`): checks its name, keeps it in
+    /// `dest`, and parses the strings after it with the command's parser
+    /// into a namespace whose values go over this one's; what that parser
+    /// did not take comes back as unrecognized. A stop in the command's
+    /// parser (its `-h`, its errors) is that parser's.
+    fn take_command(
+        &self,
+        a: &Arg,
+        args: &[String],
+        ns: &mut Namespace,
+        command_extras: &mut Vec<String>,
+    ) -> Result<(), Stop> {
+        let name = args.first().cloned().unwrap_or_default();
+        self.check_choice(a, &ArgValue::from(name.as_str()))?;
+        if a.dest != SUPPRESS {
+            ns.values
+                .insert(a.dest.clone(), ArgValue::from(name.as_str()));
+        }
+        let Some(parser) = self.subparser(&name) else {
+            return Ok(());
+        };
+        match parser.parse_known(&args[1..]) {
+            Ok((values, extras)) => {
+                for (dest, value) in values.values {
+                    ns.values.insert(dest, value);
+                }
+                command_extras.extend(extras);
+                Ok(())
+            }
+            Err(mut stop) => {
+                stop.path.insert(0, name);
+                Err(stop)
+            }
+        }
     }
 }
 
@@ -1314,6 +1794,8 @@ fn match_option(a: &Arg, pattern: &[char]) -> Option<usize> {
             let ok = pattern.len() >= n && pattern[..n].iter().all(|c| *c == 'A' || *c == 'O');
             ok.then_some(n)
         }
+        // Only a positional takes a command.
+        Nargs::Parser => None,
     }
 }
 
@@ -1366,6 +1848,13 @@ fn positional_lengths(a: &Arg, pattern: &[char]) -> Vec<usize> {
             }
         }
         Nargs::Zero => out.push(0),
+        // `-*A[-AO]*`: the command's name and everything after it.
+        Nargs::Parser => {
+            let lead = dashes(0);
+            if pattern.get(lead) == Some(&'A') {
+                out.extend((lead + 1..=pattern.len()).rev());
+            }
+        }
     }
     out
 }
@@ -1406,6 +1895,19 @@ fn match_partial(acts: &[&Arg], pattern: &[char]) -> Vec<usize> {
 /// then a blank line.
 fn format_text(text: &str, width: usize) -> String {
     let lines = wrap(text, width.max(11));
+    format!("{}\n\n", lines.join("\n"))
+}
+
+/// A section's description (`_format_text` inside a section): wrapped to
+/// the width less the indent, each line indented (`textwrap.fill` with
+/// the indent counted in its width), then a blank line.
+fn indented_text(text: &str, width: usize, indent: usize) -> String {
+    let text_width = width.saturating_sub(indent).max(11);
+    let pad = " ".repeat(indent);
+    let lines: Vec<String> = wrap(text, text_width.saturating_sub(indent).max(1))
+        .into_iter()
+        .map(|line| format!("{pad}{line}"))
+        .collect();
     format!("{}\n\n", lines.join("\n"))
 }
 
