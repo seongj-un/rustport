@@ -329,3 +329,60 @@ fn a_type_in_a_header_alone_is_asked_for_in_its_own_prompt() {
     );
     assert!(text.contains("pub struct Record"), "{text}");
 }
+
+/// Issue #37 (Momus on PR #36): `common.h` holds only `#define`s and a
+/// prototype, so the frontend makes no module of it; `calc.c` includes it
+/// directly and `main.c` only through `calc.h`. Both prompts still show
+/// it, with its values, once.
+#[test]
+fn a_header_of_defines_and_prototypes_reaches_every_includer() {
+    let project = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/c/defines");
+    let input = rustport::convert::read_input(&project, Some(rustport::lang::Lang::C)).unwrap();
+    let s = skeleton::generate(&input.program, "defines");
+    let sources = input.sources;
+    // `common.h` is no module, and convert reads it for the prompts.
+    let files: Vec<&str> = sources.keys().map(String::as_str).collect();
+    assert_eq!(files, ["calc.c", "calc.h", "common.h", "main.c"]);
+    let order: Vec<&str> = s.modules.iter().map(|m| m.name.as_str()).collect();
+    assert_eq!(order, ["calc", "main_c"]);
+    for (module, files) in [
+        ("calc", ["calc.c", "calc.h", "common.h"]),
+        ("main_c", ["main.c", "calc.h", "common.h"]),
+    ] {
+        let slots = s.module_slots(module);
+        assert!(!slots.is_empty(), "{module}");
+        let text = prompt::fill(&s, &Filled::default(), module, &sources, &slots, &[]);
+        for file in files {
+            assert_eq!(
+                text.matches(&format!("C `{file}`:\n")).count(),
+                1,
+                "{module} {file}: {text}"
+            );
+        }
+        assert!(
+            text.contains("#define OVERTIME_MIN 480"),
+            "{module}: {text}"
+        );
+        assert!(text.contains("#define LABEL \"over\""), "{module}: {text}");
+        // The compile fix prompt shows the same sources.
+        let errors = [(
+            "error[E0425]: cannot find value `OVERTIME_MIN`".to_string(),
+            Vec::new(),
+        )];
+        let fixed = prompt::compile_fix(
+            &s,
+            &Filled::default(),
+            module,
+            "pub fn f() {}\n",
+            &sources,
+            &errors,
+        );
+        for file in files {
+            assert_eq!(
+                fixed.matches(&format!("C `{file}`:\n")).count(),
+                1,
+                "{module} {file}: {fixed}"
+            );
+        }
+    }
+}

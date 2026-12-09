@@ -74,6 +74,13 @@ pub struct Module {
     /// expressions), as written. Include guards are left out.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub macros: Vec<Snippet>,
+    /// C: the project files the module's files `#include "..."`, directly
+    /// or through other project headers, as paths relative to the source
+    /// folder in the order first reached, without the module's own files.
+    /// Its prompts show them (issue #37): a header of `#define`s and
+    /// prototypes has no module of its own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub includes: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -29,6 +29,29 @@ fn function<'a>(program: &'a Program, file: &str, name: &str) -> &'a Function {
         .unwrap_or_else(|| panic!("no function {name} in {file}"))
 }
 
+/// Issue #37: every project file a module's files include, directly or
+/// through another header, in the order first reached and without the
+/// module's own files, whether or not it declares anything the frontend
+/// makes an item of (`common.h`: `#define`s and a prototype).
+#[test]
+fn a_module_lists_every_project_file_it_includes() {
+    let program = extract_c(&repo().join("tests/fixtures/c/defines/src"), None).unwrap();
+    let files: Vec<&str> = program.modules.iter().map(|m| m.file.as_str()).collect();
+    assert_eq!(files, ["calc.c", "main.c"]);
+    assert_eq!(module(&program, "calc.c").includes, ["common.h"]);
+    assert_eq!(module(&program, "main.c").includes, ["calc.h", "common.h"]);
+    assert!(
+        program.notes.iter().all(|n| !n.contains("include하는")),
+        "{:?}",
+        program.notes
+    );
+    // wordstat: what each module's prompt showed before (direct includes).
+    let program = extract_c(&repo().join("samples/c/wordstat/src"), None).unwrap();
+    assert_eq!(module(&program, "main.c").includes, ["strbuf.h", "table.h"]);
+    assert_eq!(module(&program, "table.c").includes, ["strbuf.h"]);
+    assert!(module(&program, "strbuf.c").includes.is_empty());
+}
+
 fn byte(name: &str) -> Type {
     Type::CInt {
         bits: 8,

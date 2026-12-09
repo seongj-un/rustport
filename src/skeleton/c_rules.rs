@@ -103,28 +103,14 @@ pub(super) fn generate(program: &Program, package: &str) -> Skeleton {
         g.notes
             .push("main 함수가 없습니다: src/main.rs는 아무것도 하지 않고 끝납니다".into());
     }
-    // The project headers each module includes: an imported `.c` module's
-    // own `.h` (the frontend puts a header's declarations in the `.c` of
-    // the same name), or the header module itself.
+    // The project files each module's prompts show besides its source and
+    // own header: everything its files include, directly or not, as the
+    // frontend resolved it (issue #37; a header of `#define`s and
+    // prototypes has no module, so the modules' imports miss it).
     let mut includes: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for module in &program.modules {
-        let own = module
-            .file
-            .strip_suffix(".c")
-            .map(|stem| format!("{stem}.h"));
-        let mut headers: Vec<String> = Vec::new();
-        for import in &module.imports {
-            let Some(target) = &import.file else { continue };
-            let header = match target.strip_suffix(".c") {
-                Some(stem) => format!("{stem}.h"),
-                None => target.clone(),
-            };
-            if own.as_ref() != Some(&header) && !headers.contains(&header) {
-                headers.push(header);
-            }
-        }
-        if !headers.is_empty() {
-            includes.insert(g.modules[&module.file].clone(), headers);
+        if !module.includes.is_empty() {
+            includes.insert(g.modules[&module.file].clone(), module.includes.clone());
         }
     }
     // c2rust's translation of each function, for the prompt only.

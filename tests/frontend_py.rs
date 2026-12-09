@@ -756,6 +756,68 @@ fn a_type_alias_hint_widens_like_what_it_names() {
     );
 }
 
+/// Issue #37 (Momus on PR #36): a hint that is a project alias of a
+/// container with open parts (`Rows = list[Any]`, `Counts: TypeAlias =
+/// dict`) is filled from the run like the container itself.
+#[test]
+fn an_alias_of_an_open_container_is_filled_from_the_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir(&src).unwrap();
+    fs::write(
+        src.join("main.py"),
+        "from typing import Any, TypeAlias\n\nRows = list[Any]\nCounts: TypeAlias = dict\n\n\ndef total(rows: Rows, seen: Counts) -> Rows:\n    return rows\n",
+    )
+    .unwrap();
+    let observed = frontend::Observations {
+        json: serde_json::json!({
+            "functions": {
+                "main.py:total": {
+                    "params": {"rows": ["list[int]"], "seen": ["dict[str, int]"]},
+                    "returns": ["list[int]"]
+                }
+            },
+            "classes": {}
+        }),
+        python: None,
+        python_path: None,
+        cases: 1,
+        missing: vec![],
+    };
+    let program = extract_py(&src, Some(&observed)).unwrap_or_else(|e| panic!("{e:?}"));
+    let total = function(&program, "main.py", "total");
+    let ints = Type::Array {
+        element: Box::new(Type::Int),
+    };
+    assert_eq!(total.params[0].ty, ints);
+    assert_eq!(total.returns, ints);
+    let seen = format!("{:?}", total.params[1].ty);
+    assert!(
+        !seen.contains("Named")
+            && !seen.contains("Unknown")
+            && !seen.contains("Any")
+            && seen.contains("Int"),
+        "{seen}"
+    );
+    // PR #38 review: the alias leaves the hint, so the notes say so.
+    for (what, alias) in [
+        ("매개변수 rows의 힌트", "Rows"),
+        ("매개변수 seen의 힌트", "Counts"),
+        ("반환 힌트", "Rows"),
+    ] {
+        let found = program
+            .notes
+            .iter()
+            .filter(|n| {
+                n.contains(what)
+                    && n.contains("빠진 원소 타입을 실행 중 관찰로 채웁니다")
+                    && n.ends_with(&format!("(타입 별칭 {alias}를 펼친 타입으로)"))
+            })
+            .count();
+        assert_eq!(found, 1, "{what}: {:?}", program.notes);
+    }
+}
+
 /// Issue #35 (Momus on PR #33): an alias inside a hint (`Pair | None`,
 /// `list[Pair]`, `tuple[Coord, Coord]`) widens too, with the note naming
 /// the aliases it expanded; an alias nothing in widens stays named.
@@ -1114,6 +1176,16 @@ def clean(olds: list[Path], names: list[str], root: Path) -> None:
         print(p)
     p: Path = choose()
     p.unlink()
+    for q in sorted(root.iterdir()):
+        q.unlink()
+    for i, old in enumerate(olds):
+        old.unlink()
+    for j, name in enumerate(names):
+        print(j, name.replace("a", "b"))
+    for r in list(reversed(olds)):
+        r.unlink()
+    for s in sorted(names):
+        print(s.replace("a", "b"))
 
 
 def choose():
@@ -1122,6 +1194,8 @@ def choose():
 
 if __name__ == "__main__":
     clean([Path("x")], ["y"], Path("."))
+    for k, f in enumerate(sorted(Path(".").glob("*.tmp"))):
+        f.unlink()
 "#,
     )
     .unwrap();
@@ -1140,7 +1214,13 @@ if __name__ == "__main__":
         [
             (6, " (Path.unlink)"),
             (10, " (Path.unlink)"),
-            (14, " (Path.unlink)")
+            (14, " (Path.unlink)"),
+            // Issue #37: inside `sorted`/`list`/`reversed`, the item of
+            // `enumerate`, in a function and at the top level.
+            (16, " (Path.unlink)"),
+            (18, " (Path.unlink)"),
+            (22, " (Path.unlink)"),
+            (34, " (Path.unlink)")
         ],
         "{:?}",
         program.unsupported

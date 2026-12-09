@@ -302,13 +302,48 @@ def is_path_type(ty):
     return ty.get("kind") == "runtime" and ty.get("name") == "pathlib.Path"
 
 
+ORDER_WRAPPERS = ("sorted", "list", "reversed", "tuple")
+
+
+def unwrap_iterable(e):
+    """`x` of `sorted(x, ...)`, `list(x)`, `reversed(x)` or `tuple(x)`,
+    through any number of them (issue #37): the same items. `e` itself
+    otherwise. A project function of one of these names is not told
+    apart (docs/convert.md)."""
+    while (
+        isinstance(e, ast.Call) and isinstance(e.func, ast.Name) and e.func.id in ORDER_WRAPPERS
+        and e.args and not isinstance(e.args[0], ast.Starred)
+    ):
+        e = e.args[0]
+    return e
+
+
 def iterates_paths(e, is_path):
     """Whether a loop over `e` gives paths: a path's `iterdir()`,
-    `glob(...)` or `rglob(...)`."""
+    `glob(...)` or `rglob(...)`, also inside `sorted(...)`, `list(...)`,
+    `reversed(...)` or `tuple(...)`."""
+    e = unwrap_iterable(e)
     return (
         isinstance(e, ast.Call) and isinstance(e.func, ast.Attribute)
         and e.func.attr in ("iterdir", "glob", "rglob") and is_path(e.func.value)
     )
+
+
+def path_targets(target, iterable, over_paths):
+    """The names a `for` (or comprehension) target binds to paths: the
+    target when the loop goes over paths (`over_paths(iterable)`), and
+    the second name of `for i, p in enumerate(x)` when `x` gives paths
+    (issue #37)."""
+    if isinstance(target, ast.Name):
+        return [target.id] if over_paths(iterable) else []
+    if (
+        isinstance(target, ast.Tuple) and len(target.elts) == 2 and isinstance(target.elts[1], ast.Name)
+        and isinstance(iterable, ast.Call) and isinstance(iterable.func, ast.Name)
+        and iterable.func.id == "enumerate" and iterable.args
+        and not isinstance(iterable.args[0], ast.Starred) and over_paths(iterable.args[0])
+    ):
+        return [target.elts[1].id]
+    return []
 
 
 class Program:
@@ -830,10 +865,9 @@ class Extractor:
                     calls(gen.iter)
                     # Before the target is forgotten: `for d in d.iterdir()`
                     # asks about the `d` it iterates (issue #35).
-                    over_paths = isinstance(gen.target, ast.Name) and iterates_paths(gen.iter, is_path)
+                    found = path_targets(gen.target, gen.iter, lambda e: iterates_paths(e, is_path))
                     paths.difference_update(n.id for n in ast.walk(gen.target) if isinstance(n, ast.Name))
-                    if over_paths:
-                        paths.add(gen.target.id)
+                    paths.update(found)
                     for condition in gen.ifs:
                         calls(condition)
                 for part in (node.key, node.value) if isinstance(node, ast.DictComp) else (node.elt,):
@@ -896,10 +930,10 @@ class Extractor:
                         forget(stmt.target)
                 elif isinstance(stmt, (ast.For, ast.AsyncFor)):
                     calls(stmt.iter)
-                    over_paths = isinstance(stmt.target, ast.Name) and iterates_paths(stmt.iter, is_path)
+                    found = path_targets(stmt.target, stmt.iter, lambda e: iterates_paths(e, is_path))
                     forget(stmt.target)
-                    if over_paths:
-                        keep(stmt.target.id)
+                    for name in found:
+                        keep(name)
                     run(stmt.body)
                     run(stmt.orelse)
                 elif isinstance(stmt, (ast.With, ast.AsyncWith)):
@@ -1951,14 +1985,19 @@ class Analyzer:
             # Asked before the target is forgotten (`for d in d.iterdir()`),
             # and a list of paths gives paths (`for log in olds` with
             # `olds: list[Path]`, issue #35).
+            # Also inside `sorted(...)` and the like, and the item name of
+            # `enumerate(...)` (issue #37).
             over = self.type_of(node.iter)
-            over_paths = isinstance(node.target, ast.Name) and (
-                iterates_paths(node.iter, self.is_path)
-                or over is not None and over.get("kind") in ("array", "set") and is_path_type(over["element"])
-            )
+
+            def over_paths(e):
+                inner = self.type_of(unwrap_iterable(e))
+                return iterates_paths(e, self.is_path) or (
+                    inner is not None and inner.get("kind") in ("array", "set") and is_path_type(inner["element"])
+                )
+
+            found = path_targets(node.target, node.iter, over_paths)
             self.forget_paths(node.target)
-            if over_paths:
-                self.path_locals.add(node.target.id)
+            self.path_locals.update(found)
             if isinstance(node.target, ast.Name) and over is not None and over.get("kind") == "array":
                 element = over["element"]
                 if element.get("kind") == "named" and (element.get("file"), element.get("name")) in self.program.classes:
@@ -2294,8 +2333,11 @@ def apply_observations(program, observed, scopes, modules):
             ty = observed.ty(names, scopes[rel])
             if is_unknown(p["ty"]):
                 p["ty"] = ty
-            elif needs_detail(p["ty"]):
-                p["ty"] = fill_detail(p["ty"], ty)
+            elif needs_detail(p["ty"], aliases):
+                filled = fill_detail(p["ty"], ty, aliases)
+                if words := alias_words(p["ty"], filled, aliases):
+                    notes.append(f"{rel}: {qualname}: 매개변수 {p['name']}의 힌트에 빠진 원소 타입을 실행 중 관찰로 채웁니다{words}")
+                p["ty"] = filled
             elif (wide := widened(p["ty"], ty, aliases)) is not None:
                 words = alias_words(p["ty"], wide, aliases)
                 p["ty"] = wide
@@ -2308,8 +2350,11 @@ def apply_observations(program, observed, scopes, modules):
             ty = observed.ty(names, scopes[rel])
             if is_unknown(fn["returns"]):
                 fn["returns"] = {"kind": "void"} if ty.get("kind") == "null" else ty
-            elif needs_detail(fn["returns"]):
-                fn["returns"] = fill_detail(fn["returns"], ty)
+            elif needs_detail(fn["returns"], aliases):
+                filled = fill_detail(fn["returns"], ty, aliases)
+                if words := alias_words(fn["returns"], filled, aliases):
+                    notes.append(f"{rel}: {qualname}: 반환 힌트에 빠진 원소 타입을 실행 중 관찰로 채웁니다{words}")
+                fn["returns"] = filled
             elif fn["returns"].get("kind") == "void" and ty.get("kind") != "null":
                 notes.append(f"{rel}: {qualname}: 반환 힌트와 실행 중 관찰({', '.join(names)})이 다릅니다. 힌트를 따릅니다")
             elif fn["returns"].get("kind") != "void" and (wide := widened(fn["returns"], ty, aliases)) is not None:
@@ -2325,8 +2370,11 @@ def apply_observations(program, observed, scopes, modules):
             if not names:
                 continue
             ty = observed.ty(names, scopes[rel])
-            if needs_detail(field["ty"]):
-                field["ty"] = fill_detail(field["ty"], ty)
+            if needs_detail(field["ty"], aliases):
+                filled = fill_detail(field["ty"], ty, aliases)
+                if words := alias_words(field["ty"], filled, aliases):
+                    notes.append(f"{rel}: {name}.{field['name']}의 힌트에 빠진 원소 타입을 실행 중 관찰로 채웁니다{words}")
+                field["ty"] = filled
             elif (wide := widened(field["ty"], ty, aliases)) is not None:
                 words = alias_words(field["ty"], wide, aliases)
                 field["ty"] = wide
@@ -2415,26 +2463,31 @@ def same_parts(a, b):
     return a is b
 
 
-def needs_detail(ty):
-    """A hint without element types (`Counter`, `list`) or none at all."""
+def needs_detail(ty, aliases=None):
+    """A hint without element types (`Counter`, `list`) or none at all,
+    also through project type aliases (`Rows = list[Any]`, issue #37)."""
+    ty = unalias(ty, aliases)
     kind = ty.get("kind")
     if kind in ("unknown", "any"):
         return True
     if kind in ("array", "set"):
-        return is_unknown(ty["element"])
+        return is_unknown(unalias(ty["element"], aliases))
     if kind in ("map", "counter", "default_dict"):
-        return is_unknown(ty["key"]) or is_unknown(ty["value"])
+        return is_unknown(unalias(ty["key"], aliases)) or is_unknown(unalias(ty["value"], aliases))
     return False
 
 
-def fill_detail(hint, seen):
-    if is_unknown(hint):
+def fill_detail(hint, seen, aliases=None):
+    """`hint` with the parts it leaves open taken from what the run saw.
+    An alias gives the type it names, filled (issue #37)."""
+    named = unalias(hint, aliases)
+    if is_unknown(named):
         return seen
-    if hint.get("kind") != seen.get("kind"):
+    if named.get("kind") != seen.get("kind"):
         return hint
-    out = dict(hint)
+    out = dict(named)
     for part in ("element", "key", "value"):
-        if part in hint and is_unknown(hint[part]):
+        if part in named and is_unknown(unalias(named[part], aliases)):
             out[part] = seen[part]
     return out
 
