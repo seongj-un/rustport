@@ -297,6 +297,26 @@ fn review_shapes_match_their_snapshot() {
     assert_eq!(params, ["both"]);
 }
 
+/// Commands (`tests/fixtures/py/commands`): the subparsers object is typed
+/// as the parser it belongs to (the runtime adds commands on the parser),
+/// and a function that adds arguments or commands changes its parameter.
+#[test]
+fn commands_match_their_snapshot() {
+    let program = check_snapshot("commands");
+    let param = |name: &str| function(&program, "notes_cli.py", name).params[0].clone();
+    // `add_clear` has the typeshed form `_SubParsersAction[ArgumentParser]`.
+    for name in ["add_common", "add_commands", "add_clear"] {
+        let p = param(name);
+        assert!(p.mutated, "{name}");
+        assert_eq!(
+            serde_json::to_value(&p.ty).unwrap(),
+            serde_json::json!({"kind": "runtime", "name": "argparse.ArgumentParser", "args": []}),
+            "{name}"
+        );
+    }
+    assert!(!function(&program, "main.py", "run").params[0].mutated);
+}
+
 /// A link to a file or a folder stops the frontend, as in the TypeScript
 /// one; the file it points to is never read into the program.
 #[test]

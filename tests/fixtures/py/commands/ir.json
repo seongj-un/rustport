@@ -1,0 +1,466 @@
+{
+  "schema_version": 2,
+  "lang": "python",
+  "frontend": "python",
+  "modules": [
+    {
+      "file": "main.py",
+      "imports": [
+        {
+          "from": "argparse",
+          "file": null,
+          "names": [
+            {
+              "name": "*",
+              "alias": "argparse",
+              "type_only": false
+            }
+          ]
+        },
+        {
+          "from": "sys",
+          "file": null,
+          "names": [
+            {
+              "name": "*",
+              "alias": "sys",
+              "type_only": false
+            }
+          ]
+        },
+        {
+          "from": "pathlib",
+          "file": null,
+          "names": [
+            {
+              "name": "Path",
+              "alias": "Path",
+              "type_only": false
+            }
+          ]
+        },
+        {
+          "from": "notes_cli",
+          "file": "notes_cli.py",
+          "names": [
+            {
+              "name": "parse",
+              "alias": "parse",
+              "type_only": false
+            }
+          ]
+        }
+      ],
+      "items": [
+        {
+          "item": "function",
+          "name": "read_notes",
+          "exported": true,
+          "type_params": [],
+          "params": [
+            {
+              "name": "path",
+              "ty": {
+                "kind": "runtime",
+                "name": "pathlib.Path",
+                "args": []
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            }
+          ],
+          "returns": {
+            "kind": "array",
+            "element": {
+              "kind": "string"
+            }
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": true,
+          "snippet": {
+            "span": {
+              "line": 10,
+              "column": 1,
+              "end_line": 13
+            },
+            "source": "def read_notes(path: Path) -> list[str]:\n    if not path.exists():\n        return []\n    return [line for line in path.read_text(encoding=\"utf-8\").splitlines() if line]"
+          },
+          "raises": [
+            "OSError",
+            "UnicodeDecodeError"
+          ],
+          "throws_because": [
+            ".read_text() raises OSError, UnicodeDecodeError (line 13)"
+          ]
+        },
+        {
+          "item": "function",
+          "name": "show",
+          "exported": true,
+          "type_params": [],
+          "params": [
+            {
+              "name": "notes",
+              "ty": {
+                "kind": "array",
+                "element": {
+                  "kind": "string"
+                }
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            },
+            {
+              "name": "limit",
+              "ty": {
+                "kind": "int"
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            },
+            {
+              "name": "verbose",
+              "ty": {
+                "kind": "boolean"
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            }
+          ],
+          "returns": {
+            "kind": "void"
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": false,
+          "snippet": {
+            "span": {
+              "line": 16,
+              "column": 1,
+              "end_line": 18
+            },
+            "source": "def show(notes: list[str], limit: int, verbose: bool) -> None:\n    for i, note in enumerate(notes[:limit], start=1):\n        print(f\"{i}. {note}\" if verbose else note)"
+          }
+        },
+        {
+          "item": "function",
+          "name": "run",
+          "exported": true,
+          "type_params": [],
+          "params": [
+            {
+              "name": "args",
+              "ty": {
+                "kind": "runtime",
+                "name": "argparse.Namespace",
+                "args": []
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            }
+          ],
+          "returns": {
+            "kind": "int"
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": true,
+          "snippet": {
+            "span": {
+              "line": 21,
+              "column": 1,
+              "end_line": 30
+            },
+            "source": "def run(args: argparse.Namespace) -> int:\n    notes = read_notes(Path(args.file))\n    if args.handler == \"add\":\n        tags = \" \".join(f\"#{t}\" for t in args.tag or [])\n        print(f\"would add: {args.text} {tags}\".rstrip())\n    elif args.handler == \"list\":\n        show(notes, args.n, args.verbose)\n    else:\n        print(f\"would clear {len(notes)} notes\")\n    return 0"
+          },
+          "raises": [
+            "OSError",
+            "UnicodeDecodeError"
+          ],
+          "throws_because": [
+            "calls read_notes (line 22)"
+          ]
+        },
+        {
+          "item": "function",
+          "name": "main",
+          "exported": true,
+          "type_params": [],
+          "params": [
+            {
+              "name": "argv",
+              "ty": {
+                "kind": "union",
+                "types": [
+                  {
+                    "kind": "array",
+                    "element": {
+                      "kind": "string"
+                    }
+                  },
+                  {
+                    "kind": "null"
+                  }
+                ]
+              },
+              "optional": true,
+              "rest": false,
+              "default": "None",
+              "pattern": null,
+              "mutated": false
+            }
+          ],
+          "returns": {
+            "kind": "int"
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": true,
+          "snippet": {
+            "span": {
+              "line": 33,
+              "column": 1,
+              "end_line": 34
+            },
+            "source": "def main(argv: list[str] | None = None) -> int:\n    return run(parse(argv))"
+          },
+          "raises": [
+            "OSError",
+            "UnicodeDecodeError"
+          ],
+          "throws_because": [
+            "calls run (line 34)"
+          ]
+        }
+      ],
+      "statements": [],
+      "main_guard": {
+        "span": {
+          "line": 37,
+          "column": 1,
+          "end_line": 38
+        },
+        "source": "if __name__ == \"__main__\":\n    sys.exit(main())"
+      }
+    },
+    {
+      "file": "notes_cli.py",
+      "imports": [
+        {
+          "from": "argparse",
+          "file": null,
+          "names": [
+            {
+              "name": "*",
+              "alias": "argparse",
+              "type_only": false
+            }
+          ]
+        }
+      ],
+      "items": [
+        {
+          "item": "function",
+          "name": "add_common",
+          "exported": true,
+          "type_params": [],
+          "params": [
+            {
+              "name": "parser",
+              "ty": {
+                "kind": "runtime",
+                "name": "argparse.ArgumentParser",
+                "args": []
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": true
+            }
+          ],
+          "returns": {
+            "kind": "void"
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": false,
+          "snippet": {
+            "span": {
+              "line": 6,
+              "column": 1,
+              "end_line": 8
+            },
+            "source": "def add_common(parser: argparse.ArgumentParser) -> None:\n    parser.add_argument(\"--file\", default=\"notes.txt\", help=\"the notes file (default: %(default)s)\")\n    parser.add_argument(\"-v\", \"--verbose\", action=\"store_true\", help=\"say more\")"
+          }
+        },
+        {
+          "item": "function",
+          "name": "add_commands",
+          "exported": true,
+          "type_params": [],
+          "params": [
+            {
+              "name": "sub",
+              "ty": {
+                "kind": "runtime",
+                "name": "argparse.ArgumentParser",
+                "args": []
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": true
+            }
+          ],
+          "returns": {
+            "kind": "void"
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": false,
+          "snippet": {
+            "span": {
+              "line": 11,
+              "column": 1,
+              "end_line": 19
+            },
+            "source": "def add_commands(sub: argparse._SubParsersAction) -> None:\n    add = sub.add_parser(\"add\", help=\"add a note\", description=\"Add one note.\")\n    add.add_argument(\"text\", help=\"the note\")\n    add.add_argument(\"--tag\", action=\"append\", help=\"a tag; may repeat\")\n    add.set_defaults(handler=\"add\")\n    show = sub.add_parser(\"list\", aliases=[\"ls\"], help=\"list notes\")\n    show.add_argument(\"-n\", type=int, default=10, help=\"how many\")\n    show.set_defaults(handler=\"list\")\n    add_clear(sub)"
+          }
+        },
+        {
+          "item": "function",
+          "name": "add_clear",
+          "exported": true,
+          "type_params": [],
+          "params": [
+            {
+              "name": "sub",
+              "ty": {
+                "kind": "runtime",
+                "name": "argparse.ArgumentParser",
+                "args": []
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": true
+            }
+          ],
+          "returns": {
+            "kind": "void"
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": false,
+          "snippet": {
+            "span": {
+              "line": 22,
+              "column": 1,
+              "end_line": 23
+            },
+            "source": "def add_clear(sub: \"argparse._SubParsersAction[argparse.ArgumentParser]\") -> None:\n    sub.add_parser(\"clear\", help=\"remove every note\").set_defaults(handler=\"clear\")"
+          }
+        },
+        {
+          "item": "function",
+          "name": "build_parser",
+          "exported": true,
+          "type_params": [],
+          "params": [],
+          "returns": {
+            "kind": "runtime",
+            "name": "argparse.ArgumentParser",
+            "args": []
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": false,
+          "snippet": {
+            "span": {
+              "line": 26,
+              "column": 1,
+              "end_line": 31
+            },
+            "source": "def build_parser() -> argparse.ArgumentParser:\n    parser = argparse.ArgumentParser(prog=\"notes\", description=\"Keep notes in a file.\")\n    add_common(parser)\n    sub = parser.add_subparsers(dest=\"command\", required=True, metavar=\"COMMAND\", help=\"what to do\")\n    add_commands(sub)\n    return parser"
+          }
+        },
+        {
+          "item": "function",
+          "name": "parse",
+          "exported": true,
+          "type_params": [],
+          "params": [
+            {
+              "name": "argv",
+              "ty": {
+                "kind": "union",
+                "types": [
+                  {
+                    "kind": "array",
+                    "element": {
+                      "kind": "string"
+                    }
+                  },
+                  {
+                    "kind": "null"
+                  }
+                ]
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            }
+          ],
+          "returns": {
+            "kind": "runtime",
+            "name": "argparse.Namespace",
+            "args": []
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": false,
+          "snippet": {
+            "span": {
+              "line": 34,
+              "column": 1,
+              "end_line": 35
+            },
+            "source": "def parse(argv: list[str] | None) -> argparse.Namespace:\n    return build_parser().parse_args(argv)"
+          }
+        }
+      ],
+      "statements": []
+    }
+  ],
+  "unsupported": []
+}
