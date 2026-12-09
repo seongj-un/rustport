@@ -557,7 +557,12 @@ impl Gen<'_> {
                     let v = n.as_f64()?;
                     Some((rust, format!("{v:?}")))
                 } else {
-                    let v = n.as_i64()?;
+                    let mut v = n.as_i64()?;
+                    // x86_64 `char` is signed: clang gives `'\xe9'` as -23,
+                    // which is the byte 0xE9 in the `u8` the rules use.
+                    if rust == "u8" && is_byte(ty) && (-128..0).contains(&v) {
+                        v += 256;
+                    }
                     let fits = match rust.as_str() {
                         "u8" => u8::try_from(v).is_ok(),
                         "u16" => u16::try_from(v).is_ok(),

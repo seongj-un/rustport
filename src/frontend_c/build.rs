@@ -1074,7 +1074,18 @@ fn literal(node: &Value) -> Option<Value> {
             .parse::<i64>()
             .ok()
             .map(Value::from),
-        "CharacterLiteral" => node.get("value")?.as_i64().map(Value::from),
+        "CharacterLiteral" => {
+            let v = node.get("value")?.as_i64()?;
+            // clang prints an `int` character constant as unsigned 32 bits
+            // (`'\xe9'` is 4294967273); its C value is -23, x86_64 `char`
+            // being signed. Other character types keep their value.
+            let int = clang::qual_type(node).is_some_and(|(q, _)| q == "int");
+            Some(Value::from(if int {
+                i64::from(v as u32 as i32)
+            } else {
+                v
+            }))
+        }
         "FloatingLiteral" => node
             .get("value")?
             .as_str()?

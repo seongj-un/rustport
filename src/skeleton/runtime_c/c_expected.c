@@ -165,6 +165,10 @@ static void strtods(void)
         "0x1.00000000000018p0", "0x123456789abcdef0123456789abcdefp-60",
         "0x1000000000000000000000000000000000001p-148", "0x1p1023", "0x1p1024", "-0x1.fp-1070",
         "0x.8p1", "0x", "0xg", "nan(123)", "nan(abc_9)x", "nan()", "nan(", "nan(a b)", "-nan(1)",
+        /* A tie broken by a digit past 120 bits; a round-up that carries
+         * into the next power of two; one that overflows. */
+        "0x1.00000000000008000000000000000001p0", "0x1.00000000000008000000000000000000p0",
+        "0x1.fffffffffffff8p0", "0x1.ffffffffffffffp1023", "0x0.0000000000001800000000000000001p-1022",
     };
     printf("/// (input, value, bytes read, errno)\n");
     printf("pub const STRTOD: &[(&[u8], f64, usize, i32)] = &[\n");

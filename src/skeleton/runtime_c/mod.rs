@@ -8,6 +8,12 @@
 //!
 //! Strings are bytes (`&[u8]`, no NUL): C `char *` text is bytes, and the
 //! tests compare bytes.
+//!
+//! C `char` is `u8` here, but on x86_64 C's `char` is signed: where the C
+//! code widens a `char` to `int` (`int c = s[i]`, `c < 0`, a `char` in
+//! arithmetic or as an `int` argument), write `b as i8 as i32`, so a byte
+//! from 0x80 up is negative as in C. `getc`/`fgetc` return `unsigned char`
+//! values (0 to 255) or `EOF`, as in C.
 #![allow(dead_code)]
 
 use std::cell::RefCell;

@@ -254,9 +254,22 @@ fn shapes_skeleton_follows_the_c_rules() {
         "pub fn sum(mut v: &[i32], mut n: usize) -> i32 {",
         // A changed global is the model's (shared state).
         "pub fn MOVES() {",
+        // Issue #28: `int *a, int n` changes the elements.
+        "pub fn reverse(mut a: &mut [i32], mut n: i32) {",
+        // `'\xe9'` (clang: -23) is the byte 0xE9.
+        "const MARK: u8 = 233;",
     ] {
         assert!(shapes_rs.contains(want), "{want}\n---\n{shapes_rs}");
     }
+    // A `const int *` indexed with no length: the model sets it.
+    let peek = skeleton.slots.iter().find(|s| s.name == "peek").unwrap();
+    assert!(peek.signature.is_none(), "{peek:?}");
+    assert!(
+        peek.unmapped
+            .as_deref()
+            .is_some_and(|u| u.contains("길이 매개변수")),
+        "{peek:?}"
+    );
     // `char *` may be a buffer the function writes or a string it owns:
     // the model sets the signature, and the report says why.
     assert!(
@@ -372,6 +385,15 @@ fn review28_shapes_follow_the_c_rules() {
         .map(|(_, body)| body)
         .unwrap();
     assert!(main_rs.contains("clamp"), "{main_rs}");
+    // `-flags.c` was read as a file (bare, clang takes it for an option).
+    assert!(
+        program
+            .modules
+            .iter()
+            .any(|m| m.file == "-flags.c" && m.items.iter().any(|i| i.name() == "twice")),
+        "{:?}",
+        program.modules.iter().map(|m| &m.file).collect::<Vec<_>>()
+    );
 }
 
 /// Issue #28: a few lines of nested macros make a syntax tree of hundreds

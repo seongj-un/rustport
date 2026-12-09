@@ -17,5 +17,6 @@ int first(int *p);
 int total(int *p, int count);
 void put(int *out, int v);
 long clock(void);
+int twice(int x);
 
 #endif

@@ -48,7 +48,7 @@ target/debug/rustport convert samples/c/wordstat --out /tmp/wordstat-skel --skel
 ## v1 C 범위
 
 **범위 안**
-- C11과 표준 라이브러리
+- C11과, 표준 라이브러리 중 런타임 `src/c.rs`에 있는 것(아래 "런타임")과 모델이 Rust 타입으로 옮기는 문자열·메모리 함수(`strlen`, `memcpy`, `malloc` 등). 런타임에 없는 표준 함수는 범위 밖입니다(issue #28).
 - 구조체, enum, typedef, 직접 만든 자료 구조(연결 리스트, 해시 테이블)
 - 문자열과 바이트 처리, `printf` 형식 지정
 - 파일 읽기(`fopen`의 `r`/`rb`)와 쓰기(`w`/`wb`/`a`/`ab`)
@@ -79,6 +79,7 @@ target/debug/rustport convert samples/c/wordstat --out /tmp/wordstat-skel --skel
 결정 3, x86_64 Linux 기준입니다.
 
 - **모듈**: `table.c`는 `src/table.rs`가 됩니다. 뼈대가 쓰는 이름(`main`, `c` 등)은 `_c`를 붙입니다(`main.c`는 `main_c`). 함수는 snake_case이고 Rust 키워드는 `r#move`처럼 씁니다. 타입은 PascalCase, 상수는 SCREAMING_CASE입니다.
+- **`char`의 부호**: x86_64의 C `char`는 부호가 있지만 뼈대 타입은 `u8`(바이트)입니다. C가 `char`를 `int`로 넓히는 곳(`int c = s[i]`, `c < 0`)은 `b as i8 as i32`로 옮겨야 합니다. 이 안내는 런타임 머리 주석에 있어 3B 프롬프트에 들어갑니다. `char` 상수 `'\xe9'`(clang 값 -23)는 같은 바이트 `233`의 `u8` 상수가 됩니다(issue #28).
 - **정수**: `char`, `unsigned char`는 `u8`(바이트), `signed char`는 `i8`, `short`는 `i16`, `int`는 `i32`, `unsigned`는 `u32`, `long`과 `long long`은 `i64`, `unsigned long`은 `u64`입니다. `size_t`와 `uintptr_t`는 `usize`, `ssize_t`, `ptrdiff_t`, `intptr_t`는 `isize`이고, `<stdint.h>`의 타입은 폭 그대로입니다. 실수는 `float`가 `f32`, `double`이 `f64`이고, `_Bool`은 `bool`입니다.
 - **구조체**: 필드가 모두 값(숫자, `bool`, 크기 있는 배열, 규칙이 선언한 구조체와 enum)이면 규칙이 선언합니다. 이때 `#[derive(Debug, Clone, Copy, PartialEq)]`를 붙이고, 0 값이 있으면 `Default`도 붙입니다. 포인터 필드나 크기 없는 배열(`char word[]`)이 있으면 누가 무엇을 가지는지 타입에 없으므로 모델이 정합니다. 뼈대에는 그 이유를 주석으로 남기고, 보고서 `notes`에도 적습니다.
 - **enum**: C 값을 그대로 가진 `#[repr(i32)]` enum입니다. 값이 겹치면 모델이 정합니다.
@@ -140,8 +141,8 @@ target/debug/rustport convert samples/c/wordstat --out /tmp/wordstat-skel --skel
 - `tests/frontend_c.rs`: clang이 있어야 합니다.
   - wordstat의 모듈, 구조체, 함수 타입, 상수, 매크로, import를 확인합니다. c2rust가 있으면 함수별 기계 번역과 `main_0`도 확인합니다.
   - `tests/fixtures/c/outside`: 범위 밖 구문을 하나씩 넣은 픽스처입니다. 모두 `unsupported`에 위치와 함께 나와야 합니다.
-  - `tests/fixtures/c/shapes`: typedef 구조체, enum 값, 상수, 바뀌는 전역, `&[T]`/`&mut T`/`r#move`, `main(void)`의 뼈대를 확인합니다.
-  - `tests/fixtures/c/review28`(issue #28): 배열 매개변수(`&mut [T]`, 길이 없는 첨자는 모델), 헤더의 `static inline` 함수, C 타입 `arg`, 런타임에 없는 표준 함수, `@`로 시작하는 파일 이름을 확인합니다.
+  - `tests/fixtures/c/shapes`: typedef 구조체, enum 값, 상수, 바뀌는 전역, `&[T]`/`&mut T`/`r#move`, `main(void)`의 뼈대를 확인합니다. issue #28로 `reverse(int *a, int n)`(`&mut [i32]`), 길이 없이 첨자를 쓰는 `peek(const int *p)`(모델), `'\xe9'` 상수(`233`)를 더했습니다.
+  - `tests/fixtures/c/review28`(issue #28): 배열 매개변수(`&mut [T]`, 길이 없는 첨자는 모델), 헤더의 `static inline` 함수, C 타입 `arg`, 런타임에 없는 표준 함수, `@`와 `-`로 시작하는 파일 이름(`@main.c`, `-flags.c`)을 확인합니다.
   - 매크로로 구문 트리가 상한을 넘으면 사용법 오류인지 확인합니다.
 - `src/skeleton/runtime_c/tests.rs`: 런타임을 glibc 표와 비교합니다.
 - CI는 wordstat 뼈대를 `--skeleton-only`로 만들어 `cargo check`합니다. CI에는 c2rust가 없으므로 그 경로는 서버에서 확인합니다.

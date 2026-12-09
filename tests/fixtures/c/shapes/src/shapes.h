@@ -24,5 +24,7 @@ long area(const rect *r);
 void move(point *p, int dx);
 int sum(const int *v, size_t n);
 void upper(char *s);
+void reverse(int *a, int n);
+int peek(const int *p);
 
 #endif
