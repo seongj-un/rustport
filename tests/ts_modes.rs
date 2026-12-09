@@ -92,6 +92,11 @@ fn the_frontend_records_where_each_mode_comes_from() {
         ("boundLiteral", "names=mode literals=0o600 parts="),
         ("literal", "names= literals=0o600 parts="),
         ("numberMode", "names= literals=0o700 parts="),
+        ("stringMode", "names= literals=0o700 parts="),
+        ("conditionalParameter", "names= literals= parts=perm,secret"),
+        ("reassigned", "names=m literals=0o400,0o600 parts="),
+        ("flagOptions", "none"),
+        ("recursiveOptions", "none"),
         ("twoCalls", "names= literals=0o600 parts="),
         ("twoCalls", "names= literals=0o700 parts="),
         ("camelName", "names=fileMode literals= parts="),
@@ -214,6 +219,11 @@ fn answers_are_checked_against_the_records() {
         ),
         (
             "conditionalObject",
+            "js::rt_mkdir(dir, false, Some(0o755)).ok();",
+            1,
+        ),
+        (
+            "conditionalObject",
             "js::rt_mkdir(dir, false, if secret { Some(0o755) } else { None }).ok();",
             1,
         ),
@@ -282,6 +292,11 @@ fn answers_are_checked_against_the_records() {
         ("memberOption", "js::rt_mkdir(dir, true, None).ok();", 1),
         (
             "memberOption",
+            "js::rt_mkdir(dir, true, Some(0o755)).ok();",
+            1,
+        ),
+        (
+            "memberOption",
             "js::rt_mkdir(dir, true, Some(cfg.dir_mode as u32)).ok();",
             0,
         ),
@@ -289,6 +304,11 @@ fn answers_are_checked_against_the_records() {
         (
             "localShorthand",
             "js::rt_write_file(path, \"x\", None).ok();",
+            1,
+        ),
+        (
+            "localShorthand",
+            "js::rt_write_file(path, \"x\", Some(0o755)).ok();",
             1,
         ),
         (
@@ -396,6 +416,62 @@ fn answers_are_checked_against_the_records() {
             "js::rt_mkdir(dir, false, Some(0o700)).ok();",
             0,
         ),
+        // `mkdirSync` reads a string as a mode.
+        ("stringMode", "js::rt_mkdir(dir, false, None).ok();", 1),
+        (
+            "stringMode",
+            "js::rt_mkdir(dir, false, Some(0o700)).ok();",
+            0,
+        ),
+        // A name in a branch needs the condition with it.
+        (
+            "conditionalParameter",
+            "js::rt_mkdir(dir, false, None).ok();",
+            1,
+        ),
+        (
+            "conditionalParameter",
+            "js::rt_mkdir(dir, false, Some(perm as u32)).ok();",
+            1,
+        ),
+        (
+            "conditionalParameter",
+            "js::rt_mkdir(dir, false, if secret { Some(perm as u32) } else { None }).ok();",
+            0,
+        ),
+        // A local assigned again: its name, or every value it takes.
+        (
+            "reassigned",
+            "js::rt_write_file(path, \"x\", None).ok();",
+            1,
+        ),
+        (
+            "reassigned",
+            "js::rt_write_file(path, \"x\", Some(0o600)).ok();",
+            1,
+        ),
+        (
+            "reassigned",
+            "let m = 0o644; js::rt_write_file(path, \"x\", Some(m)).ok();",
+            1,
+        ),
+        (
+            "reassigned",
+            "let mut m = 0o600; if secret { m = 0o400; } js::rt_write_file(path, \"x\", Some(m)).ok();",
+            0,
+        ),
+        (
+            "reassigned",
+            "js::rt_write_file(path, \"x\", Some(if secret { 0o400 } else { 0o600 })).ok();",
+            0,
+        ),
+        // A parameter whose object type has no `mode`.
+        (
+            "flagOptions",
+            "js::rt_write_file(path, \"x\", None).ok();",
+            0,
+        ),
+        ("recursiveOptions", "js::rt_mkdir(dir, true, None).ok();", 0),
         (
             "twoCalls",
             "js::rt_write_file(path, \"x\", None).ok(); js::rt_mkdir(&format!(\"{path}d\"), false, None).ok();",

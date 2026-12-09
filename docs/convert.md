@@ -172,12 +172,14 @@ JavaScript와 같은 결과를 내야 하는 동작을 모은 고정 모듈입�
         - 조건식 `secret ? { mode: 0o700 } : {}`, `const mode = secret ? 0o600 : 0o644`: 변수 이름(`opts`, `mode`)을 받습니다. 또는 각 분기의 리터럴과 조건의 이름을 모두 넘기면 됩니다(`if secret { Some(0o700) } else { None }`). 조건 없이 `Some(0o700)`만 넘기면 거절합니다.
         - 매개변수 `perm`, 멤버 `cfg.dirMode`(마지막 이름), 구조 분해 이름, 모듈 상수 `FILE_MODE`, 프런트엔드가 안을 볼 수 없는 호출 `makeOptions()`(호출 이름): 그 이름만 받습니다.
         - 나중 대입 `opts.mode = 0o700`: 옵션 변수 이름이나 그 값을 받습니다.
+        - 다시 대입한 지역 변수 `let m = 0o600; if (secret) m = 0o400;`: 이름 `m`이나 두 값을 모두 받습니다.
+        - 분기 안의 이름 `secret ? { mode: perm } : {}`: 그 이름과 조건의 이름을 함께 넘겨야 합니다(`if secret { Some(perm as u32) } else { None }`).
         - 지역 옵션 객체 `const opts = { mode }`, `{ encoding: "utf8", mode }`, `{ mode: fileMode }`: 옵션 변수 이름이나 안쪽 이름을 받습니다.
         - 옵션 상수를 통째로 넘기면(`const OPTS = { mode: 0o640 }`) 그 이름이나 값을 받습니다(issue #35).
       - 이 설계의 한계는 다음과 같습니다.
         - 응답이 리터럴과 이름을 넘기는지만 보고, 어느 분기에 넘기는지는 보지 않습니다. 그래서 조건 분기를 뒤바꾼 응답(`if secret { None } else { Some(0o700) }`)도 통과합니다.
-        - 나중 대입의 조건(`if (secret) opts.mode = 0o700`의 `secret`)은 보지 않습니다.
-        - 분기나 식 안의 이름은 그 이름으로만 받습니다(`secret ? { mode: dirMode } : {}`는 `dir_mode`).
+        - 나중 대입과 다시 대입의 조건(`if (secret) opts.mode = 0o700`의 `secret`)은 보지 않습니다.
+        - 분기나 식 안의 이름은 그 값으로 대신할 수 없습니다(`secret ? { mode: dirMode } : {}`는 `dir_mode`와 `secret`).
         - 응답이 원본과 다른 이름의 변수에 식을 담아 넘기면(`let m = if secret { Some(0o700) } else { None }; rt_mkdir(d, m)`) 거절합니다. 이름을 `Some(..)` 같은 식에 묶으면 그 값은 읽지 않습니다.
         - `Object.assign(opts, { mode })`로 넣은 권한은 보지 못합니다.
   - Python에서 이 검사는 함수와 메서드뿐 아니라 모듈의 자기 코드 전체(상수의 값, 최상위 문장 `module_init`, `if __name__ == "__main__":`)를 거칩니다. 최상위는 문장 순서대로 읽어, `Path`로 대입한 이름을 경로로 알고 다른 값으로 다시 묶으면(대입, `for`/`with`/튜플 대상, `except` 이름, `import`, `def`) 잊습니다. 모듈이 `Path`로만 묶는 이름(`STALE = Path("ledger.lock")`)은 그 모듈의 함수에서도 경로로 봅니다(함수가 같은 이름을 지역으로 쓰지 않을 때). 함수 안에서도 `for`, `with`, 튜플 대상으로 다시 묶은 이름은 잊고, `p.iterdir()`/`glob()`/`rglob()`의 항목은 경로로 봅니다. `os.umask`, `os.open`, `open(.., opener=f)`(`opener=None`은 제외, 8번째 위치 인자도 같음)도 v1 밖입니다(issue #21). `os.mkdir`/`os.makedirs`도 v1 밖입니다. 오류 문구에 경로를 쓴 그대로 넣어 `Path.mkdir`(정규화한 경로)와 다르기 때문입니다(issue #29). lambda의 매개변수, 컴프리헨션의 대상, 안쪽 함수의 매개변수는 그 안에서만 쓰는 이름이라, 바깥의 같은 이름이 경로여도 경로로 보지 않습니다. 그 범위를 나오면 바깥 이름은 다시 경로입니다(issue #29). 이 판단은 타입 표시보다 먼저 합니다. 그래서 `out: Path`로 표시한 매개변수, 지역, 모듈 상수도 컴프리헨션, lambda, `for`/`with` 대상으로 다시 묶이면 그 자리에서는 경로가 아닙니다(issue #31). 다만 대상 자체가 경로인 경우는 경로입니다(issue #35): `Path` 원소의 목록이나 집합을 도는 대상(`for log in olds`, `olds: list[Path]`), 자기를 도는 대상(`for root in root.iterdir()`, 잊기 전에 물음), 그리고 `p: Path = ...`로 표시한 지역(앞에서 다른 값으로 묶였어도)입니다. `sorted(...)`, `list(...)`, `reversed(...)`, `tuple(...)`로 감싸 돌아도(`for q in sorted(out.iterdir())`) 같고, `for i, p in enumerate(paths)`의 `p`도 경로입니다(issue #37). 아직 경로로 보지 못하는 것: `zip`, `map`, `filter`로 돌기, 경로 목록을 담은 타입 표시 없는 변수(`files = sorted(d.iterdir())` 뒤 `for f in files`), 같은 이름의 프로젝트 함수(`sorted`를 직접 정의한 경우에도 내장 함수로 봄).

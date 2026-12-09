@@ -86,6 +86,28 @@ export function numberMode(dir: string): void {
   mkdirSync(dir, 0o700);
 }
 
+export function stringMode(dir: string): void {
+  mkdirSync(dir, "700");
+}
+
+export function conditionalParameter(dir: string, secret: boolean, perm: number): void {
+  mkdirSync(dir, secret ? { mode: perm } : {});
+}
+
+export function reassigned(path: string, secret: boolean): void {
+  let m = 0o600;
+  if (secret) m = 0o400;
+  writeFileSync(path, "x", { mode: m });
+}
+
+export function flagOptions(path: string, opts: { flag: string }): void {
+  writeFileSync(path, "x", opts);
+}
+
+export function recursiveOptions(dir: string, opts: { recursive: boolean }): void {
+  mkdirSync(dir, opts);
+}
+
 export function twoCalls(path: string): void {
   writeFileSync(path, "x", { mode: 0o600 });
   mkdirSync(path + "d", { mode: 448 });
