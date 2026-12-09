@@ -80,6 +80,13 @@ static const struct fcase FORMATS[] = {
     {"%G", F, 0, 1e-10}, {"%g", F, 0, -0.0}, {"%10g|", F, 0, 2.5}, {"%.0g", F, 0, 25.0},
     {"%f", F, 0, INFINITY}, {"%5f|", F, 0, -INFINITY}, {"%f", F, 0, NAN}, {"%E", F, 0, INFINITY},
     {"%G", F, 0, NAN}, {"%08f|", F, 0, INFINITY},
+    /* `#` (issue #28): the point stays, `%g` keeps its zeros. */
+    {"%#g", F, 0, 1.0}, {"%#.0f", F, 0, 3.0}, {"%#e", F, 0, 2.0}, {"%#.0e", F, 0, 5.0},
+    {"%#g", F, 0, 100000.0}, {"%#.3g", F, 0, 1.5}, {"%#.0g", F, 0, 25.0}, {"%#G", F, 0, 1e-10},
+    {"%#x", I, 255}, {"%#X", I, 255}, {"%#x", I, 0}, {"%#o", I, 8}, {"%#o", I, 0},
+    /* A byte from 0x80 up in a signed x86_64 `char` (0xE9 is -23 once
+     * widened to int): `%c` prints the byte, `%hhu` the unsigned value. */
+    {"%c", I, -23}, {"%d", I, -23}, {"%hhd", I, 233}, {"%hhu", I, -23}, {"%hhx", I, -23},
 };
 
 static void formats(void)
@@ -151,6 +158,13 @@ static void strtods(void)
     static const char *C[] = {
         "1.5", " -2e3x", "inf", "-Infinity", "nan", "1e400", "-1e400", "1e-400", ".5", "5.", "", "abc",
         "0x1p3", "1e", "1e+", "  +.e1", "3.14159265358979323846", "1_0", "0.1e-1z",
+        /* Issue #28: hexadecimal subnormals (ERANGE only when inexact),
+         * rounding to even, many digits, overflow; `nan(chars)`. */
+        "0x1p-1074", "0x1p-1075", "0x1.8p-1074", "0x0.8p-1022", "0x1p-1080", "0x1p-1022",
+        "0x1.0000000000001p-1022", "0x1.00000000000008p0", "0x1.000000000000081p0",
+        "0x1.00000000000018p0", "0x123456789abcdef0123456789abcdefp-60",
+        "0x1000000000000000000000000000000000001p-148", "0x1p1023", "0x1p1024", "-0x1.fp-1070",
+        "0x.8p1", "0x", "0xg", "nan(123)", "nan(abc_9)x", "nan()", "nan(", "nan(a b)", "-nan(1)",
     };
     printf("/// (input, value, bytes read, errno)\n");
     printf("pub const STRTOD: &[(&[u8], f64, usize, i32)] = &[\n");
@@ -172,6 +186,35 @@ static void strtods(void)
         printf("    (");
         rs_str(A[k]);
         printf(", %d),\n", atoi(A[k]));
+    }
+    printf("];\n");
+}
+
+/* ---------------------------------------------------------------- fgets */
+
+/* The first fgets(buf, size, f) on a stream holding "ab\ncd\n": NULL or
+ * the bytes it gave (issue #28: size 0 is NULL, size 1 an empty line). */
+static void fgetss(void)
+{
+    static const int SIZES[] = {0, 1, 2, 3, 4, 10};
+    static char text[] = "ab\ncd\n";
+    printf("/// (size, what the first fgets gives on \"ab\\ncd\\n\")\n");
+    printf("pub const FGETS: &[(usize, Option<&[u8]>)] = &[\n");
+    for (size_t k = 0; k < sizeof SIZES / sizeof SIZES[0]; k++) {
+        FILE *f = fmemopen(text, strlen(text), "r");
+        char buf[16];
+        memset(buf, 'z', sizeof buf);
+        char *got = fgets(buf, SIZES[k], f);
+        printf("    (%d, ", SIZES[k]);
+        if (got == NULL) {
+            printf("None");
+        } else {
+            printf("Some(");
+            rs_str(buf);
+            printf(")");
+        }
+        printf("),\n");
+        fclose(f);
     }
     printf("];\n");
 }
@@ -225,6 +268,7 @@ int main(void)
     formats();
     strtols();
     strtods();
+    fgetss();
     errors();
     ctypes();
     return 0;
