@@ -1,4 +1,5 @@
 import sys
+from collections import Counter, defaultdict
 
 from process import Job, run_all
 from store import Config, Order, StoreError, open_store
@@ -14,6 +15,45 @@ def restock(stock: dict[str, int], name: str) -> int:
     except KeyError:
         return 1
     return 0
+
+
+def tally(words: list[str]) -> Counter:
+    counts = Counter()
+    for w in words:
+        counts[w] += 1
+    return counts
+
+
+def group(words: list[str]) -> dict[str, list[str]]:
+    groups = defaultdict(list)
+    for w in words:
+        groups[w[:1]] += [w]
+    return dict(groups)
+
+
+def bump(words: list[str]) -> dict[str, int]:
+    seen = {}
+    for w in words:
+        seen[w] += 1
+    return seen
+
+
+def bump_hinted(words: list[str]) -> dict[str, int]:
+    seen: dict[str, int] = dict()
+    for w in words:
+        seen[w] += 1
+    return seen
+
+
+def recount(words: list[str]) -> Counter:
+    counts = Counter()
+    counts = load_counts(words)
+    counts[words[0]] += 1
+    return counts
+
+
+def load_counts(words: list[str]):
+    return {w: 0 for w in words}
 
 
 def half(n: int) -> float:

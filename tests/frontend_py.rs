@@ -313,6 +313,12 @@ fn followup_shapes_match_their_snapshot() {
     // comes from its return hint, so `get` (a builtin method name too)
     // reaches the project method that raises.
     assert!(throws("first_item"), "first_item");
+    // A Counter or defaultdict the function makes itself has no KeyError
+    // (some handler names KeyError, and `w[:1]` stays out of it); a dict it
+    // makes does, so does a local made by a call of unknown kind.
+    assert!(!throws("tally") && !throws("group"), "tally, group");
+    assert!(throws("bump") && throws("bump_hinted"), "bump, bump_hinted");
+    assert!(throws("recount"), "recount");
     assert!(throws("setting"), "setting");
     // A dataclass's generated __init__ takes the fields its body declares;
     // what __post_init__ or other methods assign are fields, not
