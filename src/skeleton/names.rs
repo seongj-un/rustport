@@ -60,9 +60,11 @@ pub fn escape(ident: String) -> String {
 /// checks read a bare `process` inside a macro call (`println!("{}",
 /// process(x))`) as the module `std::process` passed to a macro and refuse
 /// the function (`docs/sandbox.md`); `r#process` is read as `process` too.
+/// `fs` gives `fs_`: model code may not name a module `fs` in a path
+/// (`std::fs`), so a project item of that name would be refused.
 pub fn value(name: String) -> String {
-    if name == "process" {
-        "process_".to_string()
+    if name == "process" || name == "fs" {
+        format!("{name}_")
     } else {
         name
     }

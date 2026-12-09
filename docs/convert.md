@@ -121,10 +121,13 @@ JavaScript와 같은 결과를 내야 하는 동작을 모은 고정 모듈입�
   - 매크로 정의(`macro_rules!`, `macro`)는 어디에 있든 거절합니다. 매크로는 인자로 경로를 조립할 수 있어서(`std::$m::$c`와 `start!(process, Command)`) 위 경로 검사를 피할 수 있기 때문입니다. 빌드 전 크레이트 검사도 `std::`, `core::`, `alloc::` 뒤에 매크로 변수가 오는 경로와, 매크로 인자로 넘긴 `process`를 거절합니다.
   - 매크로 호출 인자에 `::`나 `as` 없이 쓴 `process`(`println!("{}", process(x))` 포함)는 응답 검사가 그 함수만 거절하고 다시 묻습니다. 크레이트 검사도 같은 규칙(`crate_check::opens_macro`, `bare_process`를 함께 씀)으로 거절하는데, 거기서 걸리면 변환 전체가 멈추기 때문입니다. 모델에는 값을 먼저 변수에 담거나 이름을 바꾸라고 알립니다.
   - 본문에 `todo!`나 `unimplemented!`가 있으면 받지 않습니다. 옮기지 않은 함수가 LLM이 쓴 함수로 세어지지 않게 하기 위해서입니다.
-  - 원본 TypeScript 함수가 파일을 쓰지 않으면(`writeFileSync` 등이 없으면) 파일을 쓰거나 지우는 호출(`fs::write`, `File::create`, `OpenOptions`, `remove_file`, `js::write_file` 등)을 거절합니다. Python 원본도 같고, 런타임의 `write_text`와 쓰기 모드 `open`도 거절합니다.
-  - 같은 함수에서는 쓰기 항목을 다른 이름으로 부르는 길도 거절합니다. `fs` 모듈의 쓰기 항목을 가져오는 `use`(이름을 바꾸든 아니든, 묶음 `{write as w}`이든 `fs::*`이든), `File as F`, `fs as F`나 `fs::{self as F}`, `File`이나 `fs`를 가리키는 `type` 별칭, `<std::fs::File>::create`가 여기에 들어갑니다. 경로 검사는 `fs::write`, `File::create`처럼 이웃한 두 이름만 보기 때문입니다. 읽기용 가져오기(`use std::fs::File; File::open(..)`, `read_to_string as read`)는 받습니다.
+  - 파일 시스템: 모델이 쓴 코드(함수 본문과 도우미 항목)는 원본이 파일을 쓰든 안 쓰든 `fs` 모듈을 어떤 형태로도 쓸 수 없습니다. 경로나 `use`에 `fs`라는 모듈 이름이 나오면 그 함수를 거절합니다. 읽기도 포함합니다. `std::fs::write`, `use std::fs::File`, `use std::fs::{write as w}`, `use std::fs as F`, `use std::fs::*`, `type F = std::fs::File`, `<std::fs::File>::create`, `std::fs::DirBuilder`, `impl Tr for std::fs::File`, `use std::{fs}`, `use std::{self as s}` 뒤의 `s::fs`, `::std::fs`, `std::r#fs`, `std::os::unix::fs`, 매크로 인자 안의 `std::fs::read`가 모두 여기에 걸립니다. 파일은 런타임으로만 읽고 씁니다(TypeScript는 `js::read_file_utf8`, `js::read_stdin_utf8`, `js::write_file`, `js::exists`이고 Python은 [convert-python.md](convert-python.md)에 있습니다). 거절 문구가 이 런타임 함수들을 알려 줍니다.
+    - 이전에는 원본이 파일을 쓰지 않는 함수에서 쓰기 항목의 이름(`fs::write`, `File::create`, `OpenOptions`, `remove_file` 등)과 그 이름을 바꾸는 형태를 막았습니다. 그런데 리뷰마다 목록에 없는 우회(`use` 별칭, `type` 별칭, `DirBuilder`, `File`에 구현한 트레이트 안의 `Self::create`)가 나왔습니다(issue #17). 이제 쓰기 검사는 런타임의 쓰기 API만 보면 됩니다.
+    - 프로젝트의 모듈, 함수, 상수, import, 필드, 매개변수 이름 `fs`는 `fs_`가 됩니다(`process`와 같은 이유입니다). 모듈 이름 `fs`는 쓰지 않습니다. 경로에 나오지 않는 필드, 메서드, 변수 이름 `fs`(`self.fs`, `x.fs()`, `let fs`)는 해당하지 않습니다.
+  - 원본 TypeScript 함수가 파일을 쓰지 않으면(`writeFileSync` 등이 없으면) 런타임의 쓰기 함수 `js::write_file`을 이름으로 거절합니다. 이름을 바꿔 가져오는 것(`use crate::js::write_file as w`)과 값으로 쓰는 것(`let f = js::write_file;`)도 `write_file`이라는 이름이 나오므로 걸립니다. Python 원본의 규칙(`write_text`, 쓰기 모드 `open`)은 [convert-python.md](convert-python.md)에 있습니다.
+  - Unix 소켓 타입(`UnixStream`, `UnixListener`, `UnixDatagram`)도 네트워크처럼 거절합니다. 바인드하면 파일을 만들기 때문입니다.
   - 규칙이 쓴 함수, 이번에 묻지 않은 함수, `mod`, `extern crate`, `static mut`, 뼈대 타입의 트레이트 구현은 받지 않습니다. 보조 함수, 보조 타입, 상수, 뼈대 타입에 더하는 메서드, `use`는 같은 검사를 거쳐 받습니다. 다만 모듈에 이미 있는 이름(뼈대의 리터럴 상수 `pub const LIMIT: f64`, 타입 별칭 `pub type Pair = (...)`, 타입, 함수, import)으로 쓴 보조 항목은 다시 묻지 않고 빼고 `notes`에 남깁니다. 두 번째 정의는 이름 충돌(E0428)이 되는데, 모델은 뼈대를 고칠 수 없어서 같은 컴파일 수정 요청만 되풀이되기 때문입니다.
-- 빌드 전에는 크레이트 전체를 `docs/sandbox.md`의 신뢰하지 않는 크레이트 검사(허용 목록 밖 의존성, `build.rs`, `std::process` 등)로 한 번 더 검사합니다.
+- 빌드 전에는 크레이트 전체를 `docs/sandbox.md`의 신뢰하지 않는 크레이트 검사(허용 목록 밖 의존성, `build.rs`, `std::process` 등)로 한 번 더 검사합니다. 변환된 크레이트는 여기서도 런타임 파일(`src/js.rs`, `src/py.rs`, `src/py/`) 밖의 `fs` 모듈을 거절합니다.
 
 ## 검증 루프
 

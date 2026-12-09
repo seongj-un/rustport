@@ -1,0 +1,503 @@
+{
+  "schema_version": 2,
+  "lang": "python",
+  "frontend": "python",
+  "modules": [
+    {
+      "file": "fs.py",
+      "imports": [],
+      "items": [
+        {
+          "item": "function",
+          "name": "fs",
+          "exported": true,
+          "type_params": [],
+          "params": [
+            {
+              "name": "fs",
+              "ty": {
+                "kind": "string"
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            }
+          ],
+          "returns": {
+            "kind": "string"
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": false,
+          "snippet": {
+            "span": {
+              "line": 4,
+              "column": 1,
+              "end_line": 5
+            },
+            "source": "def fs(fs: str) -> str:\n    return fs.upper()"
+          }
+        }
+      ],
+      "statements": []
+    },
+    {
+      "file": "ledger.py",
+      "imports": [],
+      "items": [
+        {
+          "item": "class",
+          "name": "File",
+          "exported": true,
+          "type_params": [],
+          "extends": null,
+          "error_chain": [],
+          "fields": [
+            {
+              "name": "name",
+              "ty": {
+                "kind": "string"
+              },
+              "optional": false,
+              "readonly": false,
+              "is_static": false,
+              "private": false,
+              "initializer": null
+            }
+          ],
+          "constructor": {
+            "name": "constructor",
+            "exported": false,
+            "type_params": [],
+            "params": [
+              {
+                "name": "name",
+                "ty": {
+                  "kind": "string"
+                },
+                "optional": false,
+                "rest": false,
+                "default": null,
+                "pattern": null,
+                "mutated": false
+              }
+            ],
+            "returns": {
+              "kind": "void"
+            },
+            "generator": false,
+            "is_async": false,
+            "arrow": false,
+            "throws": false,
+            "snippet": {
+              "span": {
+                "line": 5,
+                "column": 5,
+                "end_line": 6
+              },
+              "source": "    def __init__(self, name: str) -> None:\n        self.name = name"
+            }
+          },
+          "methods": [],
+          "snippet": {
+            "span": {
+              "line": 4,
+              "column": 1,
+              "end_line": 6
+            },
+            "source": "class File:\n    def __init__(self, name: str) -> None:\n        self.name = name"
+          }
+        },
+        {
+          "item": "class",
+          "name": "Ledger",
+          "exported": true,
+          "type_params": [],
+          "extends": null,
+          "error_chain": [],
+          "fields": [
+            {
+              "name": "path",
+              "ty": {
+                "kind": "string"
+              },
+              "optional": false,
+              "readonly": false,
+              "is_static": false,
+              "private": false,
+              "initializer": null
+            },
+            {
+              "name": "entries",
+              "ty": {
+                "kind": "array",
+                "element": {
+                  "kind": "string"
+                }
+              },
+              "optional": false,
+              "readonly": false,
+              "is_static": false,
+              "private": false,
+              "initializer": null
+            }
+          ],
+          "constructor": {
+            "name": "constructor",
+            "exported": false,
+            "type_params": [],
+            "params": [
+              {
+                "name": "path",
+                "ty": {
+                  "kind": "string"
+                },
+                "optional": false,
+                "rest": false,
+                "default": null,
+                "pattern": null,
+                "mutated": false
+              },
+              {
+                "name": "entries",
+                "ty": {
+                  "kind": "array",
+                  "element": {
+                    "kind": "string"
+                  }
+                },
+                "optional": false,
+                "rest": false,
+                "default": null,
+                "pattern": null,
+                "mutated": false
+              }
+            ],
+            "returns": {
+              "kind": "void"
+            },
+            "generator": false,
+            "is_async": false,
+            "arrow": false,
+            "throws": false,
+            "snippet": {
+              "span": {
+                "line": 10,
+                "column": 5,
+                "end_line": 12
+              },
+              "source": "    def __init__(self, path: str, entries: list[str]) -> None:\n        self.path = path\n        self.entries = entries"
+            }
+          },
+          "methods": [
+            {
+              "function": {
+                "name": "open",
+                "exported": true,
+                "type_params": [],
+                "params": [
+                  {
+                    "name": "path",
+                    "ty": {
+                      "kind": "string"
+                    },
+                    "optional": false,
+                    "rest": false,
+                    "default": null,
+                    "pattern": null,
+                    "mutated": false
+                  }
+                ],
+                "returns": {
+                  "kind": "named",
+                  "name": "Ledger",
+                  "file": "ledger.py",
+                  "args": []
+                },
+                "generator": false,
+                "is_async": false,
+                "arrow": false,
+                "throws": false,
+                "snippet": {
+                  "span": {
+                    "line": 14,
+                    "column": 1,
+                    "end_line": 16
+                  },
+                  "source": "    @classmethod\n    def open(cls, path: str) -> \"Ledger\":\n        return cls(path, [])"
+                }
+              },
+              "is_static": true,
+              "private": false,
+              "mutates_this": false,
+              "decorators": [
+                "classmethod"
+              ]
+            },
+            {
+              "function": {
+                "name": "reopen",
+                "exported": true,
+                "type_params": [],
+                "params": [],
+                "returns": {
+                  "kind": "named",
+                  "name": "Ledger",
+                  "file": "ledger.py",
+                  "args": []
+                },
+                "generator": false,
+                "is_async": false,
+                "arrow": false,
+                "throws": false,
+                "snippet": {
+                  "span": {
+                    "line": 18,
+                    "column": 5,
+                    "end_line": 19
+                  },
+                  "source": "    def reopen(self) -> \"Ledger\":\n        return Ledger.open(self.path)"
+                }
+              },
+              "is_static": false,
+              "private": false,
+              "mutates_this": false
+            }
+          ],
+          "snippet": {
+            "span": {
+              "line": 9,
+              "column": 1,
+              "end_line": 19
+            },
+            "source": "class Ledger:\n    def __init__(self, path: str, entries: list[str]) -> None:\n        self.path = path\n        self.entries = entries\n\n    @classmethod\n    def open(cls, path: str) -> \"Ledger\":\n        return cls(path, [])\n\n    def reopen(self) -> \"Ledger\":\n        return Ledger.open(self.path)"
+          }
+        }
+      ],
+      "statements": []
+    },
+    {
+      "file": "main.py",
+      "imports": [
+        {
+          "from": "sys",
+          "file": null,
+          "names": [
+            {
+              "name": "*",
+              "alias": "sys",
+              "type_only": false
+            }
+          ]
+        },
+        {
+          "from": "fs",
+          "file": "fs.py",
+          "names": [
+            {
+              "name": "*",
+              "alias": "fs",
+              "type_only": false
+            }
+          ]
+        },
+        {
+          "from": "storage",
+          "file": "storage.py",
+          "names": [
+            {
+              "name": "*",
+              "alias": "storage",
+              "type_only": false
+            }
+          ]
+        },
+        {
+          "from": "ledger",
+          "file": "ledger.py",
+          "names": [
+            {
+              "name": "File",
+              "alias": "File",
+              "type_only": false
+            },
+            {
+              "name": "Ledger",
+              "alias": "Ledger",
+              "type_only": false
+            }
+          ]
+        }
+      ],
+      "items": [
+        {
+          "item": "function",
+          "name": "load",
+          "exported": true,
+          "type_params": [],
+          "params": [
+            {
+              "name": "path",
+              "ty": {
+                "kind": "string"
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            }
+          ],
+          "returns": {
+            "kind": "int"
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": false,
+          "snippet": {
+            "span": {
+              "line": 10,
+              "column": 1,
+              "end_line": 13
+            },
+            "source": "def load(path: str) -> int:\n    book = Ledger.open(path)\n    other = storage.open(path)\n    return len(book.entries) + len(other.reopen().entries)"
+          }
+        },
+        {
+          "item": "function",
+          "name": "main",
+          "exported": true,
+          "type_params": [],
+          "params": [],
+          "returns": {
+            "kind": "int"
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": false,
+          "snippet": {
+            "span": {
+              "line": 16,
+              "column": 1,
+              "end_line": 18
+            },
+            "source": "def main() -> int:\n    print(load(sys.argv[1] if len(sys.argv) > 1 else \"x\"), storage.label(File(\"a\")), fs.fs(\"b\"))\n    return 0"
+          }
+        }
+      ],
+      "statements": [],
+      "main_guard": {
+        "span": {
+          "line": 21,
+          "column": 1,
+          "end_line": 22
+        },
+        "source": "if __name__ == \"__main__\":\n    sys.exit(main())"
+      }
+    },
+    {
+      "file": "storage.py",
+      "imports": [
+        {
+          "from": "ledger",
+          "file": "ledger.py",
+          "names": [
+            {
+              "name": "File",
+              "alias": "File",
+              "type_only": false
+            },
+            {
+              "name": "Ledger",
+              "alias": "Ledger",
+              "type_only": false
+            }
+          ]
+        }
+      ],
+      "items": [
+        {
+          "item": "function",
+          "name": "open",
+          "exported": true,
+          "type_params": [],
+          "params": [
+            {
+              "name": "path",
+              "ty": {
+                "kind": "string"
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            }
+          ],
+          "returns": {
+            "kind": "named",
+            "name": "Ledger",
+            "file": "ledger.py",
+            "args": []
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": false,
+          "snippet": {
+            "span": {
+              "line": 6,
+              "column": 1,
+              "end_line": 7
+            },
+            "source": "def open(path: str) -> Ledger:\n    return Ledger.open(path)"
+          }
+        },
+        {
+          "item": "function",
+          "name": "label",
+          "exported": true,
+          "type_params": [],
+          "params": [
+            {
+              "name": "f",
+              "ty": {
+                "kind": "named",
+                "name": "File",
+                "file": "ledger.py",
+                "args": []
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            }
+          ],
+          "returns": {
+            "kind": "string"
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": false,
+          "snippet": {
+            "span": {
+              "line": 10,
+              "column": 1,
+              "end_line": 11
+            },
+            "source": "def label(f: File) -> str:\n    return f.name"
+          }
+        }
+      ],
+      "statements": []
+    }
+  ],
+  "unsupported": []
+}

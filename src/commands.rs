@@ -10,7 +10,7 @@ use std::time::Duration;
 use serde::Serialize;
 use tempfile::TempDir;
 
-use crate::crate_check;
+use crate::crate_check::{self, Origin};
 use crate::error::Error;
 use crate::exec::{self, CaseError, Env, Jail, RunError, Spec, Stdin};
 use crate::fsutil::{self, TREE_LIMITS};
@@ -380,7 +380,7 @@ fn build_rust(
     bin: &str,
     isolation: Isolation,
 ) -> Result<RustBinary, BuildFailure> {
-    let prepared = prepare_build(crate_dir, target_dir, isolation)?;
+    let prepared = prepare_build(crate_dir, target_dir, isolation, Origin::Given)?;
     prepared.build(crate_dir, bin, BuildOptions::default())
 }
 
@@ -410,13 +410,15 @@ pub struct PreparedBuild {
     pub unsafe_count: usize,
 }
 
-/// Copies the crate, checks the copy, writes `Cargo.lock` and downloads the
-/// dependencies outside the sandbox (no crate code runs), and prepares the
-/// confinement of the build (see [`build_rust`]).
+/// Copies the crate, checks the copy (by the rules for `origin`), writes
+/// `Cargo.lock` and downloads the dependencies outside the sandbox (no
+/// crate code runs), and prepares the confinement of the build (see
+/// [`build_rust`]).
 pub fn prepare_build(
     crate_dir: &Path,
     target_dir: Option<&Path>,
     isolation: Isolation,
+    origin: Origin,
 ) -> Result<PreparedBuild, BuildFailure> {
     let (target, target_tmp, lock) = match target_dir {
         Some(dir) => {
@@ -453,7 +455,7 @@ pub fn prepare_build(
         ))
     })?;
     // The copy is what gets built, so the copy is what gets checked.
-    let checked = crate_check::check(&copy).map_err(|problems| {
+    let checked = crate_check::check(&copy, origin).map_err(|problems| {
         Error::failed(format!(
             "Rust 크레이트를 빌드하지 않았습니다: 빌드 전 검사에서 허용하지 않는 내용이 {}개 나왔습니다(docs/sandbox.md): {}",
             problems.len(),

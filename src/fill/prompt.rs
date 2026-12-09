@@ -116,7 +116,8 @@ py::print_to, sys.stdout.write and sys.stderr.write are py::sys::stdout_write an
 py::sys::stderr_write. sys.argv is py::sys::argv(), sys.stdin is py::sys::stdin(), sys.stdout and \
 sys.stderr passed as streams are py::sys::stdout() and py::sys::stderr().
 - open() is py::TextIO::open, pathlib.Path is py::Path; json, csv and argparse are py::json, \
-py::csv and py::argparse. Their errors and messages are Python's; use them instead of std::fs.
+py::csv and py::argparse. Their errors and messages are Python's. Files go only through them: no \
+std::fs or std::os::*::fs in any form, and do not rename py::TextIO.
 - Python regular expressions: the regex crate has no lookaround and no backreferences; rewrite such \
 patterns by hand. Regex::new on a fixed pattern may use expect.
 - Write every function completely: no todo!() or unimplemented!() (an impossible branch is \

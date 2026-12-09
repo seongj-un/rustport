@@ -13,6 +13,7 @@ use proc_macro2::{Delimiter, Spacing, TokenStream, TokenTree};
 use toml::{Table, Value};
 
 use crate::fsutil::{self, TREE_LIMITS};
+use crate::skeleton::{RUNTIME_JS_PATH, RUNTIME_PY};
 
 /// Crates a checked crate may depend on (from crates.io).
 pub const ALLOWED_CRATES: &[&str] = &["clap", "serde", "serde_json", "regex", "indexmap"];
@@ -45,6 +46,20 @@ const ALLOWED_DEPENDENCY_KEYS: &[&str] = &[
     "package",
 ];
 
+/// Who wrote the crate being checked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    /// A crate a person gives (`compare --rust`). It may use `std::fs`:
+    /// it is the user's own code, and inside rustport it runs confined.
+    Given,
+    /// A crate `convert` wrote. Outside its runtime files (`src/js.rs`,
+    /// `src/py.rs`, `src/py/`) only the rules and the model wrote it, and
+    /// it may not name a `fs` module: files go through the runtime, so
+    /// the answer check sees every write of the program that later runs
+    /// unconfined (`docs/sandbox.md`).
+    Converted,
+}
+
 /// What a passed check found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Checked {
@@ -55,7 +70,7 @@ pub struct Checked {
 }
 
 /// Checks the crate in `dir`. Returns every problem found, one line each.
-pub fn check(dir: &Path) -> Result<Checked, Vec<String>> {
+pub fn check(dir: &Path, origin: Origin) -> Result<Checked, Vec<String>> {
     let mut problems = Vec::new();
     let files = match fsutil::list_files(dir, TREE_LIMITS, &["target", ".git"]) {
         Ok(files) => files,
@@ -111,8 +126,9 @@ pub fn check(dir: &Path) -> Result<Checked, Vec<String>> {
                     file: rel,
                     problems: &mut problems,
                     unsafe_count: 0,
+                    refuse_fs: origin == Origin::Converted && !is_runtime_file(rel),
                 };
-                scan.stream(tokens, false, false);
+                scan.stream(tokens, false, false, false);
                 unsafe_count += scan.unsafe_count;
             }
             Err(e) => problems.push(format!("Rust 소스를 토큰으로 읽지 못했습니다: {rel}: {e}")),
@@ -338,19 +354,27 @@ pub(crate) fn bare_process(tokens: &[TokenTree], i: usize) -> bool {
     !path_or_as && !method
 }
 
+/// Whether `rel` is one of the runtime files of a converted crate.
+fn is_runtime_file(rel: &str) -> bool {
+    rel == RUNTIME_JS_PATH || RUNTIME_PY.iter().any(|(path, _)| *path == rel)
+}
+
 struct Scan<'a> {
     file: &'a str,
     problems: &'a mut Vec<String>,
     unsafe_count: usize,
+    /// A converted crate outside its runtime files: no `fs` module.
+    refuse_fs: bool,
 }
 
 impl Scan<'_> {
     /// Walks a token stream. `in_attribute` is true inside `#[...]`,
     /// `in_macro` inside the arguments of a macro call or the body of a
-    /// `macro_rules!` definition.
-    fn stream(&mut self, stream: TokenStream, in_attribute: bool, in_macro: bool) {
+    /// `macro_rules!` definition, `in_use` inside a `use` item.
+    fn stream(&mut self, stream: TokenStream, in_attribute: bool, in_macro: bool, in_use: bool) {
         let tokens: Vec<TokenTree> = stream.into_iter().collect();
         let punct_at = |i: usize, c: char| matches!(tokens.get(i), Some(TokenTree::Punct(p)) if p.as_char() == c);
+        let mut in_use = in_use;
         for (i, token) in tokens.iter().enumerate() {
             match token {
                 TokenTree::Group(group) => {
@@ -360,11 +384,26 @@ impl Scan<'_> {
                         group.stream(),
                         in_attribute || attribute,
                         in_macro || opens_macro(&tokens, i),
+                        in_use,
                     );
                 }
+                TokenTree::Punct(p) if p.as_char() == ';' => in_use = false,
                 TokenTree::Ident(ident) => {
                     let text = ident.to_string();
                     let name = text.strip_prefix("r#").unwrap_or(&text);
+                    if name == "use" && !(i > 0 && punct_at(i - 1, '.')) {
+                        in_use = true;
+                    }
+                    // `std::fs`, `std::os::unix::fs`, `use std::{fs}`: the
+                    // module in a path or a `use`, not a method or field.
+                    let fs_path = (punct_at(i + 1, ':') && punct_at(i + 2, ':'))
+                        || (i >= 2 && punct_at(i - 1, ':') && punct_at(i - 2, ':'));
+                    if self.refuse_fs && name == "fs" && (fs_path || in_use) {
+                        self.problems.push(format!(
+                            "{}: 변환된 크레이트는 런타임 파일 밖에서 std::fs를 쓸 수 없습니다(파일 입출력은 런타임으로만)",
+                            self.file
+                        ));
+                    }
                     if name == "unsafe" {
                         self.unsafe_count += 1;
                     }
@@ -546,7 +585,63 @@ mod tests {
 
     fn problems(manifest_tail: &str, main_rs: &str) -> Vec<String> {
         let dir = krate(&format!("{PACKAGE}{manifest_tail}"), main_rs);
-        check(dir.path()).err().unwrap_or_default()
+        check(dir.path(), Origin::Given).err().unwrap_or_default()
+    }
+
+    /// A converted crate may not name a `fs` module outside its runtime
+    /// files (files go through the runtime); a given crate may, and so may
+    /// the runtime files themselves.
+    #[test]
+    fn a_converted_crate_uses_fs_only_in_its_runtime_files() {
+        let forms = [
+            "fn main() { let _ = std::fs::write(\"x\", \"y\"); }\n",
+            "use std::fs::File;\nfn main() { let _ = File::create(\"x\"); }\n",
+            "use std::{fs};\nfn main() { let _ = fs::read(\"x\"); }\n",
+            "use std::{fs as f};\nfn main() { let _ = f::read(\"x\"); }\n",
+            "fn main() { let _ = std::os::unix::fs::symlink(\"x\", \"y\"); }\n",
+            "fn main() { println!(\"{:?}\", std::r#fs::read(\"x\")); }\n",
+            // A macro gets the module as its argument; nothing follows it.
+            "macro_rules! m { ($p:path) => { $p::read(\"x\") }; }\nfn main() { let _ = m!(std::fs); }\n",
+        ];
+        for main_rs in forms {
+            let dir = krate(PACKAGE, main_rs);
+            let found = check(dir.path(), Origin::Converted).unwrap_err().join("\n");
+            assert!(
+                found.contains(
+                    "src/main.rs: 변환된 크레이트는 런타임 파일 밖에서 std::fs를 쓸 수 없습니다"
+                ),
+                "{main_rs}: {found}"
+            );
+            assert!(check(dir.path(), Origin::Given).is_ok(), "{main_rs}");
+        }
+        // The runtime files, and a field, method or local named fs.
+        let dir = krate(
+            PACKAGE,
+            "use std::collections::HashMap;\nmod py;\nmod js;\nstruct S { fs: u8 }\nfn main() { let fs = S { fs: 1 }; let _ = (fs.fs, HashMap::<u8, u8>::new()); }\n",
+        );
+        fs::write(
+            dir.path().join("src/js.rs"),
+            "pub fn r() { let _ = std::fs::read(\"x\"); }\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("src/py.rs"),
+            "pub mod csv;\npub fn r() { let _ = std::fs::read(\"x\"); }\n",
+        )
+        .unwrap();
+        fs::create_dir_all(dir.path().join("src/py")).unwrap();
+        fs::write(
+            dir.path().join("src/py/csv.rs"),
+            "use std::fs::File;\npub fn r() { let _ = File::open(\"x\"); }\n",
+        )
+        .unwrap();
+        assert_eq!(
+            check(dir.path(), Origin::Converted),
+            Ok(Checked {
+                dependencies: vec![],
+                unsafe_count: 0
+            })
+        );
     }
 
     #[test]
@@ -557,7 +652,7 @@ mod tests {
             ),
             "//! include_str!(\"/etc/passwd\") in a comment\n#![forbid(unsafe_code)]\n#[path = \"sub/x.rs\"]\nmod x;\nconst S: &str = include_str!(\"data/a.txt\");\nfn main() { let path = \"#[path = \\\"/etc\\\"]\"; println!(\"{path}{S}\"); }\n",
         );
-        let checked = check(dir.path()).unwrap();
+        let checked = check(dir.path(), Origin::Given).unwrap();
         assert_eq!(checked.dependencies, ["indexmap", "regex", "serde"]);
         assert_eq!(checked.unsafe_count, 0);
     }
@@ -569,7 +664,7 @@ mod tests {
         fs::create_dir(dir.path().join(".cargo")).unwrap();
         fs::write(dir.path().join(".cargo/config.toml"), "").unwrap();
         fs::write(dir.path().join("rust-toolchain.toml"), "").unwrap();
-        let found = check(dir.path()).unwrap_err().join("\n");
+        let found = check(dir.path(), Origin::Given).unwrap_err().join("\n");
         assert!(found.contains("build.rs"), "{found}");
         assert!(found.contains(".cargo"), "{found}");
         assert!(found.contains("rust-toolchain.toml"), "{found}");
@@ -606,7 +701,7 @@ mod tests {
         }
         let build = "[package]\nname = \"x\"\nversion = \"0.1.0\"\nbuild = \"gen.rs\"\nlinks = \"z\"\nedition.workspace = true\n";
         let dir = krate(build, "fn main() {}\n");
-        let found = check(dir.path()).unwrap_err().join("\n");
+        let found = check(dir.path(), Origin::Given).unwrap_err().join("\n");
         for word in ["build(", "links", "edition.workspace"] {
             assert!(found.contains(word), "{word}: {found}");
         }
@@ -815,7 +910,7 @@ mod tests {
             PACKAGE,
             "// unsafe in a comment\nfn main() { let s = \"unsafe\"; unsafe { std::hint::unreachable_unchecked() }; println!(\"{s}\"); }\nunsafe fn f() {}\n",
         );
-        assert_eq!(check(dir.path()).unwrap().unsafe_count, 2);
+        assert_eq!(check(dir.path(), Origin::Given).unwrap().unsafe_count, 2);
     }
 
     #[test]

@@ -29,6 +29,9 @@ use types::{RTy, Types};
 /// The JavaScript runtime every converted crate gets as `src/js.rs`.
 pub const RUNTIME_JS: &str = include_str!("runtime_js.rs");
 
+/// Where a converted TypeScript crate gets [`RUNTIME_JS`].
+pub const RUNTIME_JS_PATH: &str = "src/js.rs";
+
 /// The Python runtime every converted Python crate gets as `src/py.rs` and
 /// its submodules in `src/py/`. Only these files are copied; the tests and
 /// `cpython_expected.py` next to them stay in rustport.
@@ -49,8 +52,9 @@ serde_json = { version = \"1\", features = [\"preserve_order\"] }\n";
 const RESERVED_MODULES: &[&str] = &[
     "main", "js", "thrown", "lib", "std", "core", "alloc", "crate",
     // The safety checks read `process::` anywhere as `std::process`, so
-    // `use crate::process::{..}` would stop the whole conversion.
-    "process",
+    // `use crate::process::{..}` would stop the whole conversion; `fs::`
+    // anywhere is `std::fs`, which model code may not use.
+    "process", "fs",
 ];
 
 /// Python files that would name a module the same as the Python runtime,
@@ -1693,7 +1697,7 @@ impl Skeleton {
                 files.insert(path.to_string(), text.to_string());
             }
         } else {
-            files.insert("src/js.rs".to_string(), RUNTIME_JS.to_string());
+            files.insert(RUNTIME_JS_PATH.to_string(), RUNTIME_JS.to_string());
         }
         files.insert("src/thrown.rs".to_string(), self.thrown.clone());
         for module in &self.modules {

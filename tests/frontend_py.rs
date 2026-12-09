@@ -478,6 +478,15 @@ fn locals_made_as_containers_raise_only_their_lookup_error() {
     }
 }
 
+/// `open` that is not the runtime's (`tests/fixtures/py/opens`): a
+/// classmethod, a module function and a project class named `File`.
+#[test]
+fn opens_match_their_snapshot() {
+    let program = check_snapshot("opens");
+    assert!(function(&program, "storage.py", "open").params[0].name == "path");
+    assert!(function(&program, "fs.py", "fs").params[0].name == "fs");
+}
+
 /// A link to a file or a folder stops the frontend, as in the TypeScript
 /// one; the file it points to is never read into the program.
 #[test]

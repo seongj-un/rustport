@@ -17,6 +17,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::commands::{self, BuildOptions, Trust};
+use crate::crate_check;
 use crate::error::Error;
 use crate::frontend::{self, Observations};
 use crate::fsutil;
@@ -360,8 +361,13 @@ pub(crate) fn check_skeleton(
         .as_deref()
         .map(commands::prepare_target_dir)
         .transpose()?;
-    let prepared = commands::prepare_build(&options.out, target_dir.as_deref(), isolation)
-        .map_err(|f| f.error)?;
+    let prepared = commands::prepare_build(
+        &options.out,
+        target_dir.as_deref(),
+        isolation,
+        crate_check::Origin::Converted,
+    )
+    .map_err(|f| f.error)?;
     match prepared.build(
         &options.out,
         &skeleton.package,
