@@ -69,6 +69,7 @@ target/debug/rustport convert samples/python/csvsum --out /tmp/csvsum-skel --ske
 | `csv.DictReader`, `csv.reader` | `py::csv::DictReader`, `py::csv::Reader` (읽으면 상태가 바뀌므로 매개변수는 `&mut`) |
 | `csv.DictWriter`, `csv.writer` | `py::csv::DictWriter`, `py::csv::Writer` (`&mut`) |
 | `argparse.Namespace`, `argparse.ArgumentParser` | `py::argparse::Namespace`, `py::argparse::ArgumentParser` |
+| `argparse._SubParsersAction` | `py::argparse::ArgumentParser`(명령을 더하는 그 파서) |
 | `pathlib.Path` | `py::Path` |
 | `range` | `py::Range` |
 | `@dataclass`, 일반 class | `struct` + `impl` |
@@ -103,7 +104,7 @@ Python과 Rust가 다르게 동작하는 곳을 모은 고정 파일입니다. �
 - 파일: `open`(`r`, `w`, `a`, `x`, `encoding`, `utf-8-sig`, `newline`)과 `pathlib.Path`(정규화, `name`, `suffix`, `stem`, `parent`, `read_text`, `write_text`), `OSError` 계열과 문구(`[Errno 2] No such file or directory: 'x'`, `exc.strerror`), UTF-8 디코딩 오류 문구(`'utf-8' codec can't decode byte 0xff in position 2: invalid start byte`)
 - `json`: `dumps`/`dump`(기본 `ensure_ascii=True`, `indent`, `separators`, `sort_keys`, float은 `repr`, `NaN`/`Infinity`), `loads`/`load`와 `JSONDecodeError` 문구
 - `csv`: `excel` 방언의 `reader`/`DictReader`(따옴표, 따옴표 안 줄바꿈, `line_num`, 짧은 행과 긴 행, 빈 줄, `csv.Error` 문구)와 `writer`/`DictWriter`
-- `argparse` 부분집합: 위치 인자와 옵션, `nargs`(`?`, `*`, `+`, 숫자), `action`(`store`, `store_const`, `store_true`, `store_false`, `append`, `count`, `help`, `version`), `type`(`int`, `float`, `Path`, 프로그램의 함수와 `ArgumentTypeError`), `choices`, `default`, `required`, `metavar`, `dest`, 도움말의 `%(default)s` 등, `prog`/`description`/`epilog`/`usage`, `add_help=False`, 하위 클래스의 `error()` 재정의(`set_error_handler`). 긴 옵션 줄임, `--opt=value`, `-xVALUE`, 묶은 짧은 옵션, `--`, 음수 인자를 CPython 규칙대로 읽고, 사용법과 도움말(출력이 터미널이 아닐 때처럼 `COLUMNS` 또는 80열 기준 줄바꿈), 오류 문구, 종료 코드 2를 CPython과 같게 냅니다.
+- `argparse` 부분집합: 위치 인자와 옵션, `nargs`(`?`, `*`, `+`, 숫자), `action`(`store`, `store_const`, `store_true`, `store_false`, `append`, `count`, `help`, `version`), `type`(`int`, `float`, `Path`, 프로그램의 함수와 `ArgumentTypeError`), `choices`, `default`, `required`, `metavar`, `dest`, 도움말의 `%(default)s` 등, `prog`/`description`/`epilog`/`usage`, `add_help=False`, `set_defaults`(`set_default`), 하위 클래스의 `error()` 재정의(`set_error_handler`). 하위 명령(`add_subparsers`의 `dest`, `required`, `metavar`, `help`, `title`, `description`과 `add_parser`의 `help`, `aliases`, `description`, `epilog`, `add_help=False`, 명령 파서의 `set_defaults`): 명령 파서의 `prog`는 부모 `prog`, 명령 앞 위치 인자, 명령 이름을 이은 것(`notes add`)이고, 명령의 `-h`와 오류는 명령 파서의 사용법과 `prog`로 나오며, 명령 파서가 받지 못한 문자열은 부모의 `unrecognized arguments`가 됩니다. 긴 옵션 줄임, `--opt=value`, `-xVALUE`, 묶은 짧은 옵션, `--`, 음수 인자를 CPython 규칙대로 읽고, 사용법과 도움말(출력이 터미널이 아닐 때처럼 `COLUMNS` 또는 80열 기준 줄바꿈), 오류 문구, 종료 코드 2를 CPython과 같게 냅니다.
 - `collections.Counter`, `collections.defaultdict`(`IndexMap` 기반, 넣은 순서 유지), `range`, JSON형 값 `py::Value`
 
 `src/skeleton/runtime_py/tests.rs`가 위 항목마다 CPython의 실제 출력과 대조합니다. 대조값은 `src/skeleton/runtime_py/cpython_expected.py`가 서버 python3로 뽑아 `expected.rs`에 고정한 것이라, 시험과 CI는 Python 없이 돕니다. 입력을 바꾸면 스크립트를 다시 돌려 `expected.rs`를 새로 씁니다.
@@ -114,11 +115,14 @@ python3 -I src/skeleton/runtime_py/cpython_expected.py > src/skeleton/runtime_py
 
 ### 알려진 차이
 
-- `int()`와 `float()`는 ASCII 숫자만 읽습니다. Python은 다른 문자 체계의 숫자(`'٣'`)도 읽습니다. 유니코드 표를 런타임에 넣지 않기로 했습니다.
+- `int()`와 `float()`는 ASCII 숫자만 읽습니다. Python은 다른 문자 체계의 숫자(`'٣'`, Unicode `Nd`)도 읽습니다. 유니코드 표를 런타임에 넣지 않기로 했습니다. 그래서 원본이 정규식 `\d`로 검사한 뒤 `int()`로 읽으면, 모델이 숫자 표를 직접 만들어 메울 수 있습니다. 그 표는 일부 문자 체계만 담을 수 있어서, 표에 없는 숫자(수학 굵은 숫자 U+1D7CE~, 아들람 숫자 U+1E950~ 등)는 CPython과 다르게 실패할 수 있습니다(issue #12의 2번).
 - `int`는 `i64`입니다. 넘치는 정수, 64비트를 넘는 JSON 정수(런타임은 float으로 읽음)는 범위 밖입니다. 런타임의 정수 연산, `round(x)`, `Counter` 합은 넘치면 값을 잘라 내거나 되감지 않고 "outside rustport v1" 문구로 프로그램을 멈춥니다.
 - 짝 없는 서로게이트(`"\ud800"`)는 Rust `char`가 될 수 없어 `json.loads`가 U+FFFD로 바꿉니다.
 - `csv`는 `excel` 방언만 지원합니다(`delimiter`, `quotechar` 등을 바꾸는 방언, `QUOTE_*` 설정은 범위 밖).
-- `argparse`의 하위 명령(`add_subparsers`), 인자 그룹과 상호 배타 그룹, `parse_known_args`, `formatter_class`, `fromfile_prefix_chars`는 범위 밖입니다.
+- `argparse`의 인자 그룹과 상호 배타 그룹, `parse_known_args`, `formatter_class`, `fromfile_prefix_chars`는 범위 밖입니다. 하위 명령 안의 하위 명령, 같은 파서에 `add_subparsers`를 두 번 부르는 것(Python도 오류), `add_subparsers`의 `parser_class`/`action`/`option_string`, `add_parser`의 `deprecated`(3.13~)도 범위 밖입니다.
+- **하위 명령의 Rust 모양**: Python의 subparsers 객체에 대응하는 Rust 값은 없습니다. `sub = parser.add_subparsers(...)`와 `sub.add_parser(...)`는 같은 파서의 `parser.add_subparsers(Subparsers::new()...)`와 `parser.add_parser(name, SubParser::new()...)`가 됩니다. 프런트엔드는 `argparse._SubParsersAction` 힌트(제네릭 포함)와 관찰된 그 클래스를 `argparse.ArgumentParser`로 읽고, `add_argument`, `add_subparsers`, `add_parser`, `set_defaults`를 부르는 함수는 파서를 `&mut`로 받습니다.
+- **`set_defaults(func=handler)`**: `ArgValue`에 함수 값이 없어서 런타임에 넣을 수 없습니다. 모델이 명령 이름(`dest`)으로 처리 함수를 고르게 됩니다. 출력은 같지만 `vars(args)`에 `func`가 없습니다.
+- **하위 명령 이름 앞의 `--`**(`notes -- add x`): 런타임은 3.14처럼 `--`를 건너뛰고 명령으로 읽습니다. 3.12는 `--`를 명령 이름으로 읽어 `invalid choice: '--'` 오류를 냅니다.
 - 메서드가 돌려준 객체를 거쳐 원본을 바꾸는 코드(`self.get(name).tags.append(tag)`)는 Python에서는 저장된 객체를 바꾸지만, 뼈대의 시그니처는 값을 돌려주므로(`fn get(&self, ..) -> Result<Item, Exception>`) 모델이 저장된 값을 직접 바꿔야 합니다. 케이스가 이런 차이를 잡습니다.
 - **stdin 디코딩**: 케이스는 `LC_ALL=C.UTF-8`로 돕니다. 이때 CPython의 `sys.stdin`은 `errors="surrogateescape"`라서 잘못된 UTF-8도 오류 없이 읽습니다. 런타임은 `UnicodeDecodeError`를 냅니다. `open()`으로 연 파일은 둘 다 엄격하게 읽어 같습니다.
 - **`json`의 serde 경로**: `py::json::Value`를 거치는 `dumps`는 `NaN`/`Infinity`를 CPython처럼 씁니다. 하지만 serde로 직렬화하는 `dumps_value`(구조체를 그대로 쓸 때)는 NaN과 무한대를 `null`로 쓰고, 직렬화 오류도 `null`이 됩니다.
@@ -136,7 +140,7 @@ Cassandra의 보지 않은 샘플은 이 범위 안에서 만듭니다.
 
 | 모듈 | 지원 | 비고 |
 |---|---|---|
-| `argparse` | 위 부분집합 | 런타임 `py::argparse` |
+| `argparse` | 위 부분집합(하위 명령 `add_subparsers` 포함) | 런타임 `py::argparse` |
 | `sys` | `argv`, `exit`, `stdin`, `stdout`, `stderr` | 런타임 `py::sys` |
 | `json` | `dumps`, `dump`, `loads`, `load` | 런타임 `py::json` |
 | `csv` | `reader`, `writer`, `DictReader`, `DictWriter` (`excel` 방언) | 런타임 `py::csv` |

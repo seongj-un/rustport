@@ -753,6 +753,15 @@ impl ArgumentParser {
     /// and every string after it go to that command's parser, whose values
     /// join this namespace; options of this parser must come before the
     /// command.
+    ///
+    /// Python's subparsers object has no Rust value of its own:
+    /// `sub = parser.add_subparsers(dest="command")` then
+    /// `sub.add_parser("add", help="...")` is
+    /// `parser.add_subparsers(Subparsers::new().dest("command"))` then
+    /// `parser.add_parser("add", SubParser::new().help("..."))`, and a
+    /// function that takes `sub` takes `&mut ArgumentParser` (the parser).
+    /// `set_defaults(func=handler)` has no value for a function: keep the
+    /// command name (`dest`) and call the handler by it.
     pub fn add_subparsers(&mut self, spec: Subparsers) {
         assert!(
             self.subparsers.is_none(),
