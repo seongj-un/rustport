@@ -1116,6 +1116,97 @@ fn a_mode_by_a_camel_case_name_a_shorthand_or_an_options_object() {
     }
 }
 
+/// Issue #37 (Momus on PR #36): a mode name bound to a literal in the
+/// original (`const mode = 0o600; ... { mode }`) is met by the literal or
+/// by an answer name bound to it; a `mode` that is no option of a call
+/// that makes a file (`const mode = append ? "a" : "w"`, `log({ mode })`)
+/// asks for nothing; a local options object passed whole still does.
+#[test]
+fn a_mode_name_bound_to_a_literal_and_modes_that_are_no_permission() {
+    for (code, body, refused) in [
+        (
+            "const mode = 0o600; writeFileSync(path, \\\"x\\\", { mode }); }",
+            "js::rt_write_file(path, \"x\", Some(0o600)).ok();",
+            false,
+        ),
+        (
+            "const mode = 0o600; writeFileSync(path, \\\"x\\\", { mode }); }",
+            "let mode = 0o600; js::rt_write_file(path, \"x\", Some(mode)).ok();",
+            false,
+        ),
+        (
+            "const mode = 0o600; writeFileSync(path, \\\"x\\\", { mode }); }",
+            "let mode: u32 = 0o600; js::rt_write_file(path, \"x\", Some(mode)).ok();",
+            false,
+        ),
+        (
+            "const mode = 0o600; writeFileSync(path, \\\"x\\\", { mode }); }",
+            "js::rt_write_file(path, \"x\", None).ok();",
+            true,
+        ),
+        (
+            "const mode = 0o600; writeFileSync(path, \\\"x\\\", { mode }); }",
+            "let mode = 0o644; js::rt_write_file(path, \"x\", Some(mode)).ok();",
+            true,
+        ),
+        (
+            "const fileMode = PERM_FILE; writeFileSync(path, \\\"x\\\", { mode: fileMode }); }",
+            "js::rt_write_file(path, \"x\", Some(PERM_FILE)).ok();",
+            false,
+        ),
+        (
+            "const append = path.endsWith(\\\".log\\\"); const mode = append ? \\\"a\\\" : \\\"w\\\"; writeFileSync(path, \\\"x\\\", { flag: mode }); }",
+            "js::rt_write_file(path, \"x\", None).ok();",
+            false,
+        ),
+        (
+            "const mode = \\\"fast\\\"; log({ mode }); writeFileSync(path, \\\"x\\\"); }",
+            "js::rt_write_file(path, \"x\", None).ok();",
+            false,
+        ),
+        (
+            "const opts = { mode: fileMode }; writeFileSync(path, \\\"x\\\", opts); }",
+            "js::rt_write_file(path, \"x\", None).ok();",
+            true,
+        ),
+        (
+            "const opts = { mode: fileMode }; writeFileSync(path, \\\"x\\\", opts); }",
+            "js::rt_write_file(path, \"x\", Some(file_mode)).ok();",
+            false,
+        ),
+    ] {
+        let program = PROGRAM.replace("writeFileSync(path, \\\"x\\\"); }", code);
+        assert_ne!(program, PROGRAM);
+        let s = skeleton::generate(&Program::from_json(&program).unwrap(), "app");
+        let answer = read_with(
+            &s,
+            &["app::save"],
+            &format!("```rust\nfn save(path: &str) {{ {body} }}\n```\n"),
+        );
+        let text = messages(&answer);
+        assert_eq!(
+            text.contains("권한") && text.contains("응답"),
+            refused,
+            "{code} {body}: {text}"
+        );
+    }
+    let names = |s: &str| original_mode_names(s, true).into_iter().collect::<Vec<_>>();
+    assert!(
+        names("const mode = append ? \"a\" : \"w\"; writeFileSync(p, d, { flag: mode })")
+            .is_empty()
+    );
+    assert!(names("log({ mode }); writeFileSync(p, d)").is_empty());
+    assert!(names("const m = { mode: fileMode }; writeFileSync(p, d)").is_empty());
+    assert_eq!(
+        names("const opts: Options = { mode: fileMode }; writeFileSync(p, d, opts)"),
+        ["fileMode"]
+    );
+    assert_eq!(
+        names("fs.mkdirSync(d, { recursive: true, mode })"),
+        ["mode"]
+    );
+}
+
 #[test]
 fn modes_are_read_from_the_original() {
     let modes = |s: &str| original_modes(s).into_iter().collect::<Vec<_>>();

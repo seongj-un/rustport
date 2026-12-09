@@ -12,7 +12,7 @@
 //! - functions the rules wrote, and items other than functions, `use` lines,
 //!   helper types, consts and `impl` blocks, are not taken.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use proc_macro2::{Delimiter, Spacing, TokenStream, TokenTree};
 use quote::ToTokens;
@@ -708,18 +708,45 @@ impl Reader<'_> {
         // case or `_` (`fileMode` is `file_mode` in Rust). An options
         // object the function passes whole (`OPTS` with `const OPTS = {
         // mode: 0o600 }`) needs its name or every mode it gives.
+        // A name and a literal the original binds together (`const mode =
+        // 0o600; ... { mode }`) stand for each other, and an answer name
+        // bound to a literal (`let mode = 0o600;`) counts as the literal
+        // (issue #37).
         if slot.writes_files && !self.ask.skeleton.is_c() {
             let ts = !self.ask.skeleton.is_python();
-            let (given, names) = rt_call_arguments(tokens.clone());
+            let (mut given, names) = rt_call_arguments(tokens.clone());
+            let answer_bound = answer_int_bindings(tokens.clone());
+            given.extend(names.iter().filter_map(|n| answer_bound.get(n).copied()));
             let keys: BTreeSet<String> = names.iter().map(|n| mode_key(n)).collect();
+            let original_bound = simple_bindings(&slot.ts_source);
+            // `name` reaches the call, and the answer binds it to no other
+            // literal than `value`.
+            let passes_name_for = |name: &str, value: u64| {
+                keys.contains(&mode_key(name))
+                    && answer_bound
+                        .iter()
+                        .all(|(n, v)| mode_key(n) != mode_key(name) || *v == value)
+            };
             for mode in original_modes(&slot.ts_source).difference(&given) {
+                let by_name = original_bound.iter().any(|(name, value)| {
+                    int_value(value) == Some(*mode) && passes_name_for(name, *mode)
+                });
+                if by_name {
+                    continue;
+                }
                 problems.push(format!(
                     "원본 {} 함수가 권한 {mode:#o}를 주는데 응답에 그 값이 없습니다. rt_ 함수의 mode 인자로 Some({mode:#o})를 넘겨 주세요",
                     self.lang()
                 ));
             }
             for name in original_mode_names(&slot.ts_source, ts) {
-                if !keys.contains(&mode_key(&name)) {
+                let bound = original_bound
+                    .get(&name)
+                    .is_some_and(|value| match int_value(value) {
+                        Some(v) => given.contains(&v),
+                        None => keys.contains(&mode_key(value)),
+                    });
+                if !bound && !keys.contains(&mode_key(&name)) {
                     problems.push(format!(
                         "원본 {} 함수가 권한을 {name}로 주는데 응답의 rt_ 호출 인자에 {name}가 없습니다. rt_ 함수의 mode 인자로 Some({name})를 넘겨 주세요",
                         self.lang()
@@ -1356,14 +1383,218 @@ fn original_modes(source: &str) -> BTreeSet<u64> {
     found
 }
 
-/// The names the original gives permission bits by: a SCREAMING_CASE name
+/// The names a function's source gives permission bits by
+/// ([`mode_names`]). TypeScript only inside the options of a call that
+/// makes a file or folder ([`ts_option_regions`], issue #37): a `mode`
+/// elsewhere is some other value (`const mode = append ? "a" : "w"`,
+/// `log({ mode })`). Python in the whole source.
+fn original_mode_names(source: &str, ts: bool) -> BTreeSet<String> {
+    if !ts {
+        return mode_names(source, false);
+    }
+    ts_option_regions(source)
+        .into_iter()
+        .flat_map(|region| mode_names(region, true))
+        .collect()
+}
+
+/// The runtime's TypeScript calls that make a file or folder and take a
+/// `mode` option.
+const TS_MODE_CALLS: [&str; 3] = ["writeFileSync", "appendFileSync", "mkdirSync"];
+
+/// TypeScript: the parts of a function's source that are options of a
+/// call that makes a file or folder: the argument lists of
+/// [`TS_MODE_CALLS`], and the object literal of a local variable passed
+/// there whole (`const opts = { mode }; writeFileSync(p, d, opts)`).
+fn ts_option_regions(source: &str) -> Vec<&str> {
+    let bytes = source.as_bytes();
+    let mut regions = Vec::new();
+    for call in TS_MODE_CALLS {
+        for (i, _) in source.match_indices(call) {
+            if i > 0 && is_word_byte(bytes[i - 1]) {
+                continue;
+            }
+            let after = source[i + call.len()..].trim_start();
+            if after.starts_with('(')
+                && let Some(inside) = bracketed(source, source.len() - after.len())
+            {
+                regions.push(inside);
+            }
+        }
+    }
+    let mut objects = Vec::new();
+    for region in &regions {
+        for word in region.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$')) {
+            if !word.is_empty()
+                && let Some(object) = local_object(source, word)
+                && !objects.contains(&object)
+            {
+                objects.push(object);
+            }
+        }
+    }
+    regions.extend(objects);
+    regions
+}
+
+fn is_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
+}
+
+/// The text inside the bracket at byte `open` (`(`, `[` or `{`) up to the
+/// one that closes it, skipping string and template literals; None when
+/// it does not close.
+fn bracketed(source: &str, open: usize) -> Option<&str> {
+    let bytes = source.as_bytes();
+    let mut depth = 0usize;
+    let mut i = open;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(&source[open + 1..i]);
+                }
+            }
+            quote @ (b'"' | b'\'' | b'`') => {
+                i += 1;
+                while i < bytes.len() && bytes[i] != quote {
+                    if bytes[i] == b'\\' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// The object literal a TypeScript function binds `name` to (`const opts
+/// = { mode: 0o600 };`, `let o: Options = {...}`), if any.
+fn local_object<'s>(source: &'s str, name: &str) -> Option<&'s str> {
+    let bytes = source.as_bytes();
+    for (i, _) in source.match_indices(name) {
+        let end = i + name.len();
+        if (i > 0 && is_word_byte(bytes[i - 1])) || bytes.get(end).is_some_and(|b| is_word_byte(*b))
+        {
+            continue;
+        }
+        let before = source[..i].trim_end();
+        let declared = ["const", "let", "var"].iter().any(|k| {
+            before.strip_suffix(k).is_some_and(|rest| {
+                !rest.ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+            })
+        });
+        if !declared {
+            continue;
+        }
+        let rest = &source[end..];
+        let Some(eq) = rest.find('=') else { continue };
+        if rest[..eq].contains([';', '\n']) || rest[eq + 1..].starts_with(['=', '>']) {
+            continue;
+        }
+        let value = rest[eq + 1..].trim_start();
+        if value.starts_with('{') {
+            return bracketed(source, source.len() - value.len());
+        }
+    }
+    None
+}
+
+/// The names a source binds to an integer literal or to another name in a
+/// statement of its own (`const mode = 0o600`, `let m: number =
+/// FILE_MODE`, Python `DIR_MODE = 0o700`), name to what it is bound to
+/// (`perms.FILE_MODE` by its last part). Issue #37.
+fn simple_bindings(source: &str) -> BTreeMap<String, String> {
+    let ident = |s: &str| {
+        s.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_' || c == '$')
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+    };
+    let mut out = BTreeMap::new();
+    // A statement may follow `{` on the same line (`{ const mode = 0o600;`).
+    for piece in source.split([';', '\n', '{', '}']) {
+        let mut text = piece.trim();
+        for keyword in ["export ", "const ", "let ", "var "] {
+            text = text.strip_prefix(keyword).map_or(text, str::trim_start);
+        }
+        let Some((left, right)) = text.split_once('=') else {
+            continue;
+        };
+        if right.starts_with(['=', '>']) {
+            continue;
+        }
+        let name = left.split(':').next().unwrap_or("").trim();
+        let value = right.trim().rsplit('.').next().unwrap_or("");
+        let whole = right
+            .trim()
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$' || c == '.');
+        if ident(name) && whole && (ident(value) || int_value(value).is_some()) {
+            out.insert(name.to_string(), value.to_string());
+        }
+    }
+    out
+}
+
+/// The integer literals the answer binds names to in a statement of
+/// their own (`let mode = 0o600;`, `let m: u32 = 0o600;`, `const MODE:
+/// u32 = 0o600;`): a mode passed by such a name is that literal (issue
+/// #37).
+fn answer_int_bindings(tokens: TokenStream) -> BTreeMap<String, u64> {
+    fn walk(tokens: TokenStream, out: &mut BTreeMap<String, u64>) {
+        let trees: Vec<TokenTree> = tokens.into_iter().collect();
+        let punct = |t: Option<&TokenTree>, c: char| matches!(t, Some(TokenTree::Punct(p)) if p.as_char() == c);
+        for (i, tree) in trees.iter().enumerate() {
+            match tree {
+                TokenTree::Group(group) => walk(group.stream(), out),
+                TokenTree::Ident(word)
+                    if matches!(word.to_string().as_str(), "let" | "const" | "static") =>
+                {
+                    let mut j = i + 1;
+                    if matches!(trees.get(j), Some(TokenTree::Ident(m)) if m == "mut") {
+                        j += 1;
+                    }
+                    let Some(TokenTree::Ident(name)) = trees.get(j) else {
+                        continue;
+                    };
+                    // Past the type, if any, to `=`; a `;` first means none.
+                    let Some(eq) = (j + 1..trees.len())
+                        .find(|k| punct(trees.get(*k), '=') || punct(trees.get(*k), ';'))
+                    else {
+                        continue;
+                    };
+                    if !punct(trees.get(eq), '=') || !punct(trees.get(eq + 2), ';') {
+                        continue;
+                    }
+                    if let Some(TokenTree::Literal(literal)) = trees.get(eq + 1)
+                        && let Some(value) = int_value(&literal.to_string())
+                    {
+                        out.insert(name.to_string(), value);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    walk(tokens, &mut out);
+    out
+}
+
+/// The names a text gives permission bits by: a SCREAMING_CASE name
 /// right after `mode:` or `mode=` (`{ mode: FILE_MODE }`,
 /// `mkdir(mode=DIR_MODE)`, `perms.FILE_MODE` by its last part, issue #31).
 /// TypeScript (`ts`) also a camelCase name (`{ mode: fileMode }`) and the
-/// shorthand `{ mode }`, whose name is `mode` (issue #35). Left out: a
-/// type (`mode: number`, `mode: Mode`), and Python's lowercase names
-/// (`open(p, mode=m)` takes an open mode, not permission bits).
-fn original_mode_names(source: &str, ts: bool) -> BTreeSet<String> {
+/// shorthand `{ mode }`, whose name is `mode` (issue #35), and only after
+/// `mode:` (`mode = x` binds a variable). Left out: a type (`mode:
+/// number`, `mode: Mode`), and Python's lowercase names (`open(p,
+/// mode=m)` takes an open mode, not permission bits).
+fn mode_names(source: &str, ts: bool) -> BTreeSet<String> {
     const TYPE_WORDS: [&str; 12] = [
         "number",
         "string",
@@ -1394,7 +1625,9 @@ fn original_mode_names(source: &str, ts: bool) -> BTreeSet<String> {
             found.insert("mode".to_string());
             continue;
         }
-        if !(rest.starts_with(':') || rest.starts_with('=')) || rest.starts_with("==") {
+        let gives =
+            rest.starts_with(':') || (!ts && rest.starts_with('=') && !rest.starts_with("=="));
+        if !gives {
             continue;
         }
         let value = rest[1..].trim_start();
@@ -1451,7 +1684,7 @@ fn mode_constants<'s>(
         })
         .filter_map(|s| {
             let modes = original_modes(&s.ts_source);
-            let names = original_mode_names(&s.ts_source, ts);
+            let names = mode_names(&s.ts_source, ts);
             (!modes.is_empty() || !names.is_empty()).then_some((s.ts_name.as_str(), modes, names))
         })
         .collect()
