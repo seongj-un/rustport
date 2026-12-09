@@ -13,7 +13,7 @@ use proc_macro2::{Delimiter, Spacing, TokenStream, TokenTree};
 use toml::{Table, Value};
 
 use crate::fsutil::{self, TREE_LIMITS};
-use crate::skeleton::{RUNTIME_JS_PATH, RUNTIME_PY};
+use crate::skeleton::{RUNTIME_C_PATH, RUNTIME_JS_PATH, RUNTIME_PY};
 
 /// Crates a checked crate may depend on (from crates.io).
 pub const ALLOWED_CRATES: &[&str] = &["clap", "serde", "serde_json", "regex", "indexmap"];
@@ -356,7 +356,9 @@ pub(crate) fn bare_process(tokens: &[TokenTree], i: usize) -> bool {
 
 /// Whether `rel` is one of the runtime files of a converted crate.
 fn is_runtime_file(rel: &str) -> bool {
-    rel == RUNTIME_JS_PATH || RUNTIME_PY.iter().any(|(path, _)| *path == rel)
+    rel == RUNTIME_JS_PATH
+        || rel == RUNTIME_C_PATH
+        || RUNTIME_PY.iter().any(|(path, _)| *path == rel)
 }
 
 struct Scan<'a> {

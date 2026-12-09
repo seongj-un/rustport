@@ -4,8 +4,8 @@
 //! - The judging ground: sample loading ([`sample`]), the case runner
 //!   ([`exec`], [`outcome`]), the `record` and `compare` commands
 //!   ([`commands`]) and the sandbox ([`sandbox`]).
-//! - The converter (`convert`, TypeScript so far): the frontend
-//!   ([`frontend`]) writes the intermediate representation ([`ir`]), the
+//! - The converter (`convert`; C up to the skeleton so far): the frontends
+//!   ([`frontend`], [`frontend_c`]) write the intermediate representation ([`ir`]), the
 //!   rules write the skeleton ([`skeleton`]), the model fills the functions
 //!   ([`fill`], [`llm`]) and the verify loop builds and checks the result
 //!   ([`verify`]); [`convert`] ties them together.
@@ -34,6 +34,7 @@ pub mod error;
 pub mod exec;
 pub mod fill;
 pub mod frontend;
+pub mod frontend_c;
 pub mod fsutil;
 pub mod ir;
 pub mod lang;

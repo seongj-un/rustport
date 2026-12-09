@@ -10,9 +10,11 @@
 //!
 //! The TypeScript frontend (`frontends/ts/extract.mjs`) and the Python
 //! frontend (`frontends/python/extract.py`) write this as JSON; unknown
-//! fields are refused so the two sides cannot drift apart silently. Fields
-//! only one language fills are left out of the JSON when empty, so the
-//! other language's documents do not change.
+//! fields are refused so the two sides cannot drift apart silently. The C
+//! frontend ([`crate::frontend_c`]) builds it in rustport from clang's
+//! syntax tree. Fields only one language fills are left out of the JSON
+//! when empty, so the other languages' documents do not change (the C
+//! additions keep `schema_version` 2 for that reason).
 
 use std::collections::BTreeSet;
 
@@ -28,10 +30,10 @@ pub const SCHEMA_VERSION: u32 = 2;
 #[serde(deny_unknown_fields)]
 pub struct Program {
     pub schema_version: u32,
-    /// `typescript` or `python`.
+    /// `typescript`, `python` or `c`.
     pub lang: String,
     /// The frontend and the compiler it used, e.g. `typescript 6.0.3`,
-    /// `python 3.12.3`.
+    /// `python 3.12.3`, `clang 18.1.3, c2rust 0.22.1`.
     pub frontend: String,
     /// Sorted by file.
     pub modules: Vec<Module>,
@@ -45,7 +47,8 @@ pub struct Program {
     pub notes: Vec<String>,
     /// Python: the file the program starts from (its `main_guard` runs),
     /// set by `convert` from the sample's `[original] run` (or the only
-    /// module with a `main_guard`); the frontend leaves it out.
+    /// module with a `main_guard`); the frontend leaves it out. C: the
+    /// file that defines `main`, set by the frontend.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entry: Option<String>,
 }
@@ -66,6 +69,11 @@ pub struct Module {
     /// when this module is the program's entry file. Not in `statements`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub main_guard: Option<Snippet>,
+    /// C: the `#define`s of the module's files (its `.c` and `.h`) that
+    /// are not a constant item (function-like macros, initializer lists,
+    /// expressions), as written. Include guards are left out.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub macros: Vec<Snippet>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -281,6 +289,10 @@ pub struct Function {
     /// Python: the function's own decorators by name.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub decorators: Vec<String>,
+    /// C: c2rust's machine translation of the function (unsafe Rust), a
+    /// reference for the model only; never put in the crate (decision 2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_translation: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -418,10 +430,34 @@ pub enum Type {
     },
     /// A type of a standard module the runtime stands in for
     /// (`typing.TextIO`, `csv.DictReader`, `argparse.Namespace`,
-    /// `pathlib.Path`), with its type arguments.
+    /// `pathlib.Path`), with its type arguments. C: `FILE`.
     Runtime {
         name: String,
         args: Vec<Type>,
+    },
+    /// C: an integer type by its width and sign on x86_64 Linux, with the
+    /// name it was written with once project typedefs are resolved
+    /// (`size_t`, `unsigned long`, `uint32_t`). `char` is an unsigned byte
+    /// (decision 3).
+    CInt {
+        bits: u8,
+        signed: bool,
+        name: String,
+    },
+    /// C: `float` (32 bits) or `double` (64).
+    CFloat {
+        bits: u8,
+    },
+    /// C: a pointer; `const_target` for a pointer to `const` (`const char
+    /// *`).
+    CPointer {
+        target: Box<Type>,
+        const_target: bool,
+    },
+    /// C: an array; `len` is `None` for `T[]` (a flexible array member).
+    CArray {
+        element: Box<Type>,
+        len: Option<u64>,
     },
 }
 
@@ -566,6 +602,10 @@ pub fn walk_type(ty: &Type, f: &mut dyn FnMut(&Type)) {
             walk_type(value, f);
         }
         Type::Runtime { args, .. } => args.iter().for_each(|t| walk_type(t, f)),
+        Type::CPointer {
+            target: element, ..
+        }
+        | Type::CArray { element, .. } => walk_type(element, f),
         Type::Tuple { elements: types } | Type::Union { types } | Type::Intersection { types } => {
             types.iter().for_each(|t| walk_type(t, f))
         }
