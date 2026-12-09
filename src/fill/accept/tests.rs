@@ -1376,6 +1376,209 @@ fn modes_in_local_objects_conditional_bindings_and_other_arguments() {
     assert_eq!(bound["label"].names, ["y".to_string()].into());
 }
 
+/// Issue #39 (Momus and Argus on PR #38): a variable in the options place
+/// that is bound to no object literal gives the mode by its name: a local
+/// bound to a number or another expression (met by the name or by every
+/// literal and name of the expression), and a parameter (met by the name
+/// only). An encoding (`const enc = "utf8"`, `enc: BufferEncoding`),
+/// `undefined` and a project constant (checked as an options constant)
+/// ask for no name.
+#[test]
+fn option_variables_bound_to_no_object_literal() {
+    let refused_text = |answer: &Answer| {
+        let text = messages(answer);
+        (text.contains("권한") && text.contains("응답"), text)
+    };
+    let local = |code: &str| {
+        let program = PROGRAM.replace(r#"writeFileSync(path, \"x\"); }"#, code);
+        assert_ne!(program, PROGRAM);
+        skeleton::generate(&Program::from_json(&program).unwrap(), "app")
+    };
+    for (code, body, refused) in [
+        (
+            "const dirMode = 0o700; mkdirSync(path, dirMode); }",
+            "js::rt_mkdir(path, None).ok();",
+            true,
+        ),
+        (
+            "const dirMode = 0o700; mkdirSync(path, dirMode); }",
+            "js::rt_mkdir(path, Some(0o755)).ok();",
+            true,
+        ),
+        (
+            "const dirMode = 0o700; mkdirSync(path, dirMode); }",
+            "js::rt_mkdir(path, Some(0o700)).ok();",
+            false,
+        ),
+        (
+            "const dirMode = 0o700; mkdirSync(path, dirMode); }",
+            "let dir_mode = 0o700; js::rt_mkdir(path, Some(dir_mode)).ok();",
+            false,
+        ),
+        (
+            "const dirMode = 0o700; mkdirSync(path, dirMode); }",
+            "let dir_mode = 0o755; js::rt_mkdir(path, Some(dir_mode)).ok();",
+            true,
+        ),
+        (
+            "const opts = secret ? { mode: 0o700 } : {}; mkdirSync(path, opts); }",
+            "js::rt_mkdir(path, None).ok();",
+            true,
+        ),
+        (
+            "const opts = secret ? { mode: 0o700 } : {}; mkdirSync(path, opts); }",
+            "js::rt_mkdir(path, if secret { Some(0o755) } else { None }).ok();",
+            true,
+        ),
+        (
+            "const opts = secret ? { mode: 0o700 } : {}; mkdirSync(path, opts); }",
+            "js::rt_mkdir(path, if secret { Some(0o700) } else { None }).ok();",
+            false,
+        ),
+        (
+            "const opts = secret ? { mode: 0o700 } : {}; mkdirSync(path, opts); }",
+            "let opts = if secret { Some(0o700) } else { None }; js::rt_mkdir(path, opts).ok();",
+            false,
+        ),
+        // The condition is part of the mode: always 0o700 is no copy.
+        (
+            "const opts = secret ? { mode: 0o700 } : {}; mkdirSync(path, opts); }",
+            "js::rt_mkdir(path, Some(0o700)).ok();",
+            true,
+        ),
+        (
+            r#"const opts = secret ? { mode: 0o600 } : {}; writeFileSync(path, \"x\", opts); }"#,
+            "js::rt_write_file(path, \"x\", None).ok();",
+            true,
+        ),
+        (
+            r#"const opts = secret ? { mode: 0o600 } : {}; writeFileSync(path, \"x\", opts); }"#,
+            "js::rt_write_file(path, \"x\", if secret { Some(0o600) } else { None }).ok();",
+            false,
+        ),
+        (
+            r#"const enc = \"utf8\"; writeFileSync(path, \"x\", enc); }"#,
+            "js::rt_write_file(path, \"x\", None).ok();",
+            false,
+        ),
+        (
+            r#"writeFileSync(path, \"x\", undefined); }"#,
+            "js::rt_write_file(path, \"x\", None).ok();",
+            false,
+        ),
+        (
+            "const opts = { recursive: true }; mkdirSync(path, opts); }",
+            "js::rt_mkdir(path, None).ok();",
+            false,
+        ),
+    ] {
+        let answer = read_with(
+            &local(code),
+            &["app::save"],
+            &format!("```rust\nfn save(path: &str) {{ {body} }}\n```\n"),
+        );
+        let (seen, text) = refused_text(&answer);
+        assert_eq!(seen, refused, "{code} {body}: {text}");
+    }
+    // A parameter in the options place: `perm: number`, `enc: BufferEncoding`.
+    let with_param = |param: &str, ty: &str, ts_ty: &str, call: &str| {
+        let program = PROGRAM
+            .replace(
+                r#"{"name": "path", "ty": {"kind": "string"}, "optional": false, "rest": false, "default": null, "pattern": null, "mutated": false}]"#,
+                &format!(
+                    r#"{{"name": "path", "ty": {{"kind": "string"}}, "optional": false, "rest": false, "default": null, "pattern": null, "mutated": false}}, {{"name": "{param}", "ty": {{"kind": "{ty}"}}, "optional": false, "rest": false, "default": null, "pattern": null, "mutated": false}}]"#
+                ),
+            )
+            .replace(
+                r#"function save(path: string): void { writeFileSync(path, \"x\"); }"#,
+                &format!("function save(path: string, {param}: {ts_ty}): void {{ {call}; }}"),
+            );
+        assert_eq!(program.matches(param).count(), 3, "{program}");
+        skeleton::generate(&Program::from_json(&program).unwrap(), "app")
+    };
+    let perm = with_param("perm", "number", "number", "mkdirSync(path, perm)");
+    for (body, refused) in [
+        ("js::rt_mkdir(path, None).ok();", true),
+        ("js::rt_mkdir(path, Some(0o755)).ok();", true),
+        ("js::rt_mkdir(path, Some(0o700)).ok();", true),
+        ("js::rt_mkdir(path, Some(perm as u32)).ok();", false),
+    ] {
+        let answer = read_with(
+            &perm,
+            &["app::save"],
+            &format!("```rust\nfn save(path: &str, perm: f64) {{ {body} }}\n```\n"),
+        );
+        let (seen, text) = refused_text(&answer);
+        assert_eq!(seen, refused, "perm {body}: {text}");
+    }
+    let enc = with_param(
+        "enc",
+        "string",
+        "BufferEncoding",
+        r#"writeFileSync(path, \"x\", enc)"#,
+    );
+    let answer = read_with(
+        &enc,
+        &["app::save"],
+        "```rust\nfn save(path: &str, enc: &str) { js::rt_write_file(path, \"x\", None).ok(); }\n```\n",
+    );
+    let (seen, text) = refused_text(&answer);
+    assert!(!seen, "enc: {text}");
+    // The variables and what they are bound to.
+    let variables = |s: &str| {
+        ts_option_variables(s)
+            .into_iter()
+            .map(|(name, values)| format!("{name}={}", values.join("|")))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        variables("const dirMode = 0o700; mkdirSync(d, dirMode)"),
+        ["dirMode=0o700"]
+    );
+    // A statement may end at the line end, without `;`.
+    assert_eq!(
+        variables("let dirMode = 0o700\n  mkdirSync(d, dirMode)"),
+        ["dirMode=0o700"]
+    );
+    assert_eq!(
+        variables("const opts = secret ? { mode: 0o700 } : {};\nwriteFileSync(p, d, opts)"),
+        ["opts=secret ? { mode: 0o700 } : {}"]
+    );
+    assert_eq!(
+        variables("function f(d: string, perm: number) { mkdirSync(d, perm); mkdirSync(d, perm) }"),
+        ["perm="]
+    );
+    // `mkdirSync` reads a string as a mode; a write call as an encoding.
+    assert_eq!(
+        variables("function f(d: string, m: string) { mkdirSync(d, m) }"),
+        ["m="]
+    );
+    assert!(
+        variables("function f(p: string, enc?: BufferEncoding) { appendFileSync(p, d, enc) }")
+            .is_empty()
+    );
+    assert!(
+        variables(
+            "const o = { mode }; writeFileSync(p, d, o); writeFileSync(p, d, \"utf8\"); writeFileSync(p, d, undefined); const e = 'utf8'; writeFileSync(p, d, e)"
+        )
+        .is_empty()
+    );
+    assert_eq!(
+        expression_binding("secret ? { mode: 0o700, flag: 1 } : {}"),
+        Binding {
+            literals: [0o700].into(),
+            names: ["secret".to_string()].into(),
+        }
+    );
+    assert_eq!(
+        expression_binding("cond ? { mode: fileMode } : base"),
+        Binding {
+            literals: BTreeSet::new(),
+            names: ["base", "cond", "fileMode"].map(String::from).into(),
+        }
+    );
+}
+
 #[test]
 fn modes_are_read_from_the_original() {
     let modes = |s: &str| original_modes(s).into_iter().collect::<Vec<_>>();
