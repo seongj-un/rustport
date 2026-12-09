@@ -1045,7 +1045,7 @@ fn typescript_modes_are_compared_with_the_frontend_records() {
         3
     );
     assert_eq!(
-        calls("myMkdirSync(d); const w = writeFileSync; mk(d, o)"),
+        calls("my_mkdirSync(d); $writeFileSync(p); const w = writeFileSync; mk(d, o)"),
         0
     );
 }

@@ -223,6 +223,16 @@ export function recordLater(path: string, secret: boolean): void {
   writeFileSync(path, "x", opts);
 }
 
+interface LooseOptions {
+  flag?: string;
+  [key: string]: unknown;
+}
+
+export function looseOptions(path: string): void {
+  const opts: LooseOptions = { flag: "w", mode: 0o600 };
+  writeFileSync(path, "x", opts);
+}
+
 export function emptyTypeOptions(path: string): void {
   const opts: {} = { mode: 0o600 };
   writeFileSync(path, "x", opts);

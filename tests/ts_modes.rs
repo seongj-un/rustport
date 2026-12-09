@@ -125,6 +125,7 @@ fn the_frontend_records_where_each_mode_comes_from() {
         // (nothing to pass).
         ("recordOptions", "names=opts literals=0o600 parts="),
         ("recordLater", "names=opts literals=0o600 parts="),
+        ("looseOptions", "names=opts literals=0o600 parts="),
         ("emptyTypeOptions", "names=opts literals=0o600 parts="),
         ("indexParameter", "names=opts literals= parts="),
         ("envMode", "names=dirMode literals= parts=DIR_MODE"),
@@ -686,6 +687,17 @@ fn answers_are_checked_against_the_records() {
         (
             "recordLater",
             "js::rt_write_file(path, \"x\", if secret { Some(0o600) } else { None }).ok();",
+            0,
+        ),
+        // Declared properties and an index signature: still followed.
+        (
+            "looseOptions",
+            "js::rt_write_file(path, \"x\", None).ok();",
+            1,
+        ),
+        (
+            "looseOptions",
+            "js::rt_write_file(path, \"x\", Some(0o600)).ok();",
             0,
         ),
         (
