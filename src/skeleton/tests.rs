@@ -615,6 +615,17 @@ fn python_rule_helpers() {
     );
 }
 
+/// TypeScript method names go through `names::value` like the other value
+/// names, so a method `fs` or `rtMkdir` cannot read as the module or a
+/// runtime write function.
+#[test]
+fn typescript_method_names_are_renamed_like_values() {
+    assert_eq!(ts_method_name("fs"), "fs_");
+    assert_eq!(ts_method_name("rtMkdir"), "rt_mkdir_");
+    assert_eq!(ts_method_name("process"), "process_");
+    assert_eq!(ts_method_name("addEntry"), "add_entry");
+}
+
 /// Every runtime function that changes files (its body opens for writing,
 /// makes, removes, renames or copies) has an `rt_` name, is public, and is
 /// on the list the answer check refuses; every `rt_` function is on it.

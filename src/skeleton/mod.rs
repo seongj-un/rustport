@@ -377,6 +377,13 @@ pub fn generate(program: &Program, package: &str) -> Skeleton {
 /// A Python method name in Rust: a dunder method is `py_` and its name
 /// (`__str__` is `py_str`), a leading `_` goes (`_helper` is `helper`),
 /// `process` is `process_`.
+/// A TypeScript method's Rust name: snake case, renamed like every other
+/// value name (`fs` gives `fs_`, `rtMkdir` gives `rt_mkdir_`), so the
+/// answer check and the crate check read it the same way.
+fn ts_method_name(name: &str) -> String {
+    names::value(names::snake(name))
+}
+
 fn python_method_name(name: &str) -> String {
     match name.strip_prefix("__").and_then(|n| n.strip_suffix("__")) {
         Some(inner) if !inner.is_empty() => {
@@ -986,7 +993,7 @@ impl Gen<'_> {
             let name = if self.python {
                 python_method_name(&method.function.name)
             } else {
-                names::snake(&method.function.name)
+                ts_method_name(&method.function.name)
             };
             let name = names::unique(name, |n| taken.contains(n));
             taken.insert(name.clone());
