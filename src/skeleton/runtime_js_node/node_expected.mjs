@@ -74,6 +74,9 @@ const SCENARIOS = [
   ["spread {\"title\":\"m\",\"start\":\"a\",\"time\":\"14:00\"}", "set start \"s\"", "set end \"e\""],
   ["set b 1", "set a 2", "set b 3"],
   ["set b 1", "set a 2", "delete b", "set b 3"],
+  // The keys after a deleted one keep their order.
+  ["set a 1", "set b 2", "set c 3", "set d 4", "delete a", "set e 5"],
+  ["set a 1", "set b 2", "set c 3", "delete b", "set a 9"],
   ["set b 1", "set 2 \"x\"", "set a 2", "set 0 \"y\"", "set 10 \"z\"", "set 1 \"w\""],
   ["set x 1", "set -1 2", "set 01 3", "set 1.5 4", "set 4294967294 5", "set 4294967295 6", "set 3 7"],
   ["set a 1", "under {\"z\":0,\"a\":9}"],
