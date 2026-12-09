@@ -159,6 +159,9 @@ pub struct Arg {
     /// The command of `add_subparsers`: its name and every string after it
     /// (`nargs=PARSER`).
     command: bool,
+    /// `default=` was given: an earlier `set_defaults` and the action's
+    /// own default (`store_true`) do not replace it.
+    default_given: bool,
 }
 
 impl std::fmt::Debug for Arg {
@@ -205,6 +208,7 @@ impl Arg {
             help: None,
             metavar: None,
             command: false,
+            default_given: false,
         }
     }
 
@@ -225,6 +229,7 @@ impl Arg {
 
     pub fn default(mut self, value: impl Into<ArgValue>) -> Arg {
         self.default = value.into();
+        self.default_given = true;
         self
     }
 
@@ -255,16 +260,21 @@ impl Arg {
         self
     }
 
-    /// `action=...`: sets `nargs` and the default the action implies.
+    /// `action=...`: sets `nargs` and the default the action implies
+    /// (unless `default=` was given).
     pub fn action(mut self, action: Action) -> Arg {
         match &action {
             Action::StoreTrue => {
                 self.nargs = Nargs::Zero;
-                self.default = ArgValue::Bool(false);
+                if !self.default_given {
+                    self.default = ArgValue::Bool(false);
+                }
             }
             Action::StoreFalse => {
                 self.nargs = Nargs::Zero;
-                self.default = ArgValue::Bool(true);
+                if !self.default_given {
+                    self.default = ArgValue::Bool(true);
+                }
             }
             Action::StoreConst | Action::Count | Action::Help | Action::Version(_) => {
                 self.nargs = Nargs::Zero;
@@ -706,12 +716,18 @@ impl ArgumentParser {
         self
     }
 
-    /// `parser.add_argument(...)`.
+    /// `parser.add_argument(...)`. Without `default=`, an earlier
+    /// `set_defaults` value for its `dest` is its default, as in Python.
     pub fn add_argument(&mut self, arg: Arg) {
         let mut arg = arg;
         // Positionals with `?`/`*` are not required; the others are.
         if arg.is_positional() {
             arg.required = !matches!(arg.nargs, Nargs::Optional | Nargs::ZeroOrMore);
+        }
+        // Converted crates are edition 2021: no `if let` chains here.
+        let earlier = self.defaults.get(&arg.dest).filter(|_| !arg.default_given);
+        if let Some(value) = earlier {
+            arg.default = value.clone();
         }
         self.args.push(arg);
     }
@@ -741,9 +757,13 @@ impl ArgumentParser {
     }
 
     /// `parser.set_defaults(dest=value)`: a value for `dest` whatever the
-    /// arguments are; an argument with that `dest` gets it as its default.
-    /// A command's parser sets its values only when its command is given
+    /// arguments are; an argument with that `dest` gets it as its default
+    /// (one added later too, unless it gives `default=`). A command's
+    /// parser sets its values only when its command is given
     /// (`run.set_defaults(mode="run")`), over the parent's.
+    /// `set_defaults(func=cmd_add)` on a command's parser: put the
+    /// handler's name, `set_default("func", "cmd_add")`, and call the
+    /// handler that name picks.
     pub fn set_default(&mut self, dest: &str, value: impl Into<ArgValue>) {
         let value = value.into();
         for a in &mut self.args {
@@ -767,8 +787,9 @@ impl ArgumentParser {
     /// `parser.add_subparsers(Subparsers::new().dest("command"))` then
     /// `parser.add_parser("add", SubParser::new().help("..."))`, and a
     /// function that takes `sub` takes `&mut ArgumentParser` (the parser).
-    /// `set_defaults(func=handler)` has no value for a function: keep the
-    /// command name (`dest`) and call the handler by it.
+    /// Keep the original's `dest` (or none): it names the command in error
+    /// messages (`argument {add,rm}:` without one). For
+    /// `set_defaults(func=handler)` see [`ArgumentParser::set_default`].
     pub fn add_subparsers(&mut self, spec: Subparsers) {
         assert!(
             self.subparsers.is_none(),

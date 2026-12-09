@@ -675,12 +675,41 @@ fn wide_parser() -> ArgumentParser {
     p
 }
 
+/// Handlers picked by `set_defaults(func=...)` with no `dest`, as the
+/// runtime's guidance has it: the handler's name as a string.
+fn handlers_parser() -> ArgumentParser {
+    let mut p = ArgumentParser::new(Some("h"));
+    p.add_subparsers(Subparsers::new().required(true));
+    let add = p.add_parser("add", SubParser::new().help("add one"));
+    add.add_argument(Arg::positional("x"));
+    add.set_default("func", "cmd_add");
+    p.add_parser("rm", SubParser::new())
+        .set_default("func", "cmd_rm");
+    p
+}
+
+/// `set_defaults` before `add_argument`.
+fn early_parser() -> ArgumentParser {
+    let mut p = ArgumentParser::new(Some("early"));
+    p.set_default("n", 5);
+    p.set_default("m", 1);
+    p.set_default("v", true);
+    p.set_default("k", "kept");
+    p.add_argument(Arg::option(&["--n"]).type_int());
+    p.add_argument(Arg::option(&["--m"]).type_int().default(2));
+    p.add_argument(Arg::option(&["-v"]).action(Action::StoreTrue));
+    p.add_argument(Arg::option(&["-q"]).default(7).action(Action::StoreTrue));
+    p
+}
+
 fn sub_builder(name: &str) -> ArgumentParser {
     match name {
         "notes" => notes_parser(),
         "titled" => titled_parser(),
         "bare" => bare_parser(),
         "wide" => wide_parser(),
+        "handlers" => handlers_parser(),
+        "early" => early_parser(),
         other => panic!("no parser {other}"),
     }
 }

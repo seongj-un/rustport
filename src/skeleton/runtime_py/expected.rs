@@ -391,6 +391,8 @@ pub const SUB_HELP: &[(&str, &str, &str, &str)] = &[
     ("notes", "clear", "usage: notes clear [-h]\n", "usage: notes clear [-h]\n\noptions:\n  -h, --help  show this help message and exit\n"),
     ("titled", "run", "usage: tool src run [-h] [--fast]\n", "usage: tool src run [-h] [--fast]\n\noptions:\n  -h, --help  show this help message and exit\n  --fast\n"),
     ("wide", "", "usage: wide [-h] C ...\n", "usage: wide [-h] C ...\n\npositional arguments:\n  C\n    synchronize  sync all\n    go           go\n\noptions:\n  -h, --help     show this help message and exit\n"),
+    ("handlers", "", "usage: h [-h] {add,rm} ...\n", "usage: h [-h] {add,rm} ...\n\npositional arguments:\n  {add,rm}\n    add       add one\n\noptions:\n  -h, --help  show this help message and exit\n"),
+    ("handlers", "add", "usage: h add [-h] x\n", "usage: h add [-h] x\n\npositional arguments:\n  x\n\noptions:\n  -h, --help  show this help message and exit\n"),
 ];
 
 pub const SUB_PARSE: &[(&str, &[&str], &str)] = &[
@@ -422,6 +424,14 @@ pub const SUB_PARSE: &[(&str, &[&str], &str)] = &[
     ("bare", &["a"], "ok "),
     ("bare", &["c"], "exit 2: usage: bare [-h] {a,b} ...\nbare: error: argument {a,b}: invalid choice: 'c' (choose from 'a', 'b')\n"),
     ("bare", &["a", "x"], "exit 2: usage: bare [-h] {a,b} ...\nbare: error: unrecognized arguments: x\n"),
+    ("handlers", &["add", "1"], "ok x='1' func='cmd_add'"),
+    ("handlers", &["rm"], "ok func='cmd_rm'"),
+    ("handlers", &[], "exit 2: usage: h [-h] {add,rm} ...\nh: error: the following arguments are required: {add,rm}\n"),
+    ("handlers", &["x"], "exit 2: usage: h [-h] {add,rm} ...\nh: error: argument {add,rm}: invalid choice: 'x' (choose from 'add', 'rm')\n"),
+    ("handlers", &["add"], "exit 2: usage: h add [-h] x\nh add: error: the following arguments are required: x\n"),
+    ("handlers", &["-h"], "exit 0: usage: h [-h] {add,rm} ...\n\npositional arguments:\n  {add,rm}\n    add       add one\n\noptions:\n  -h, --help  show this help message and exit\n"),
+    ("early", &[], "ok n=5 m=2 v=True q=7 k='kept'"),
+    ("early", &["--n", "3", "-v", "-q"], "ok n=3 m=2 v=True q=True k='kept'"),
 ];
 
 pub const WRAP: &[(&str, usize, &[&str])] = &[

@@ -413,7 +413,40 @@ def build_wide():
     return p
 
 
-SUB_BUILDERS = {"notes": build_notes, "titled": build_titled, "bare": build_bare, "wide": build_wide}
+def cmd_add(args):
+    return 0
+
+
+def cmd_rm(args):
+    return 0
+
+
+def build_handlers():
+    # Handlers picked by set_defaults(func=...), with no dest: the errors
+    # name the command by its choices.
+    p = argparse.ArgumentParser(prog="h")
+    sub = p.add_subparsers(required=True)
+    add = sub.add_parser("add", help="add one")
+    add.add_argument("x")
+    add.set_defaults(func=cmd_add)
+    sub.add_parser("rm").set_defaults(func=cmd_rm)
+    return p
+
+
+def build_early():
+    # set_defaults before add_argument: the default of a later argument
+    # without default=, and not of one with it.
+    p = argparse.ArgumentParser(prog="early")
+    p.set_defaults(n=5, m=1, v=True, k="kept")
+    p.add_argument("--n", type=int)
+    p.add_argument("--m", type=int, default=2)
+    p.add_argument("-v", action="store_true")
+    p.add_argument("-q", action="store_true", default=7)
+    return p
+
+
+SUB_BUILDERS = {"notes": build_notes, "titled": build_titled, "bare": build_bare, "wide": build_wide,
+                "handlers": build_handlers, "early": build_early}
 
 
 def subparser(p, name):
@@ -432,7 +465,9 @@ def outcome_out(p, argv):
     sys.stdout, sys.stderr = out, err
     try:
         ns = p.parse_args(argv)
-        return "ok " + " ".join(f"{k}={v!r}" for k, v in vars(ns).items())
+        # A handler (set_defaults(func=...)) by its name, as the runtime
+        # holds it.
+        return "ok " + " ".join(f"{k}={(v.__name__ if callable(v) else v)!r}" for k, v in vars(ns).items())
     except SystemExit as e:
         return f"exit {e.code}: {out.getvalue()}{err.getvalue()}"
     finally:
@@ -443,7 +478,8 @@ table("SUB_HELP", "(&str, &str, &str, &str)", [
     f"({rs(name)}, {rs(sub)}, {rs((subparser(SUB_BUILDERS[name](), sub) if sub else SUB_BUILDERS[name]()).format_usage())}, "
     f"{rs((subparser(SUB_BUILDERS[name](), sub) if sub else SUB_BUILDERS[name]()).format_help())})"
     for name, sub in [("notes", ""), ("titled", ""), ("bare", ""), ("notes", "add"), ("notes", "list"),
-                      ("notes", "ls"), ("notes", "clear"), ("titled", "run"), ("wide", "")]
+                      ("notes", "ls"), ("notes", "clear"), ("titled", "run"), ("wide", ""),
+                      ("handlers", ""), ("handlers", "add")]
 ])
 SUB_ARGS = [
     ("notes", []), ("notes", ["add", "hello"]), ("notes", ["--verbose", "add", "hi", "--tag", "x"]),
@@ -455,6 +491,9 @@ SUB_ARGS = [
     ("titled", ["s"]), ("titled", ["s", "run", "--fast"]), ("titled", ["s", "show"]), ("titled", ["s", "nope"]),
     ("titled", []), ("titled", ["s", "run", "--fast", "--fast"]),
     ("bare", []), ("bare", ["a"]), ("bare", ["c"]), ("bare", ["a", "x"]),
+    ("handlers", ["add", "1"]), ("handlers", ["rm"]), ("handlers", []), ("handlers", ["x"]),
+    ("handlers", ["add"]), ("handlers", ["-h"]),
+    ("early", []), ("early", ["--n", "3", "-v", "-q"]),
 ]
 table("SUB_PARSE", "(&str, &[&str], &str)", [
     f"({rs(name)}, &[{', '.join(rs(a) for a in argv)}], {rs(outcome_out(SUB_BUILDERS[name](), argv))})"
