@@ -626,6 +626,63 @@ fn python_open_that_is_not_the_runtime_is_taken() {
     }
 }
 
+/// File writes reached through a `use` that renames, groups or globs
+/// (or a type alias), which no `fs::write`/`File::create` pair shows.
+const RENAMED_WRITES: &[&str] = &[
+    "use std::fs::File as F; let _ = F::create(\"x\");",
+    "use std::fs::File as F; let _ = F::options().write(true).create(true).open(\"x\");",
+    "use std::fs::{write as w}; let _ = w(\"x\", \"y\");",
+    "use std::fs::{self as Fs}; let _ = Fs::write(\"x\", \"y\");",
+    "use std::fs as Fs; let _ = Fs::write(\"x\", \"y\");",
+    "use std::fs::*; let _ = write(\"x\", \"y\");",
+    "use std::fs::{rename, copy}; let _ = rename(\"x\", \"y\"); let _ = copy(\"x\", \"y\");",
+    "type F = std::fs::File; let _ = F::create(\"x\");",
+    "let _ = <std::fs::File>::create(\"x\");",
+];
+
+#[test]
+fn python_file_writes_through_renamed_imports_are_refused() {
+    let s = python_skeleton();
+    for body in RENAMED_WRITES {
+        let answer = python_answer(&s, "util::total", &format!("{body} unreachable!()"));
+        assert!(
+            messages(&answer).contains("원본 Python 함수가 파일을 쓰지 않으므로"),
+            "{body}: {}",
+            messages(&answer)
+        );
+    }
+    // Reading through a use is fine; a function whose original writes
+    // may import what it writes with.
+    for body in [
+        "use std::fs::File; let _ = File::open(\"x\"); unreachable!()",
+        "use std::fs::read_to_string as read; let _ = read(\"x\"); unreachable!()",
+    ] {
+        let answer = python_answer(&s, "util::total", body);
+        assert!(answer.problems.is_empty(), "{body}: {}", messages(&answer));
+    }
+    for body in RENAMED_WRITES {
+        let answer = python_answer(&s, "util::write", &format!("{body} unreachable!()"));
+        assert!(answer.problems.is_empty(), "{body}: {}", messages(&answer));
+    }
+}
+
+#[test]
+fn typescript_file_writes_through_renamed_imports_are_refused() {
+    let s = skeleton();
+    for body in RENAMED_WRITES {
+        let answer = read_with(
+            &s,
+            &["app::total"],
+            &format!("```rust\nfn total(xs: &[f64]) -> f64 {{ {body} xs[0] }}\n```\n"),
+        );
+        assert!(
+            messages(&answer).contains("원본 TypeScript 함수가 파일을 쓰지 않으므로"),
+            "{body}: {}",
+            messages(&answer)
+        );
+    }
+}
+
 #[test]
 fn typescript_problems_still_name_typescript() {
     let s = skeleton();

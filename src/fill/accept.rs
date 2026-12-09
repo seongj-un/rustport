@@ -806,6 +806,16 @@ impl Reader<'_> {
             }
             self.check_path(&path, writes_files, &mut problems);
         }
+        if !writes_files {
+            let mut found = fs_use_problems(&tokens_for_writes);
+            found.extend(qualified_file_writes(&flat));
+            for what in found {
+                problems.insert(format!(
+                    "원본 {} 함수가 파일을 쓰지 않으므로 파일 쓰기 항목을 가져오거나 다른 이름으로 부를 수 없습니다: {what}",
+                    self.lang()
+                ));
+            }
+        }
         if self.ask.skeleton.is_python() {
             python_process(&flat, &mut problems);
             if !writes_files {
@@ -991,6 +1001,95 @@ fn nested_use_problems(tokens: &TokenStream) -> Vec<String> {
         syn::visit::Visit::visit_impl_item(&mut uses, &item);
     }
     uses.0
+}
+
+/// `std::fs` items that write, besides [`FILE_WRITE_NAMES`]: the ones the
+/// path check only sees as a pair (`fs::write`).
+const FS_WRITE_ITEMS: &[&str] = &["write", "rename", "copy"];
+
+/// For a function whose original writes no file: every `use` (also in a
+/// body or an `impl` block) that brings a file write under a name the
+/// path check cannot pair (`fs::write`, `File::create`). That is a write
+/// item of a `fs` module, named or renamed, in a group or by glob; `File`
+/// renamed; and a `fs` module renamed (`fs as F`, `fs::{self as F}`).
+/// A type alias naming `File` or a `fs` module (`type F =
+/// std::fs::File;`) renames too.
+fn fs_use_problems(tokens: &TokenStream) -> Vec<String> {
+    struct Uses(Vec<String>);
+    impl<'ast> syn::visit::Visit<'ast> for Uses {
+        fn visit_item_use(&mut self, u: &'ast syn::ItemUse) {
+            fs_use_tree(&u.tree, &mut Vec::new(), &mut self.0);
+        }
+        fn visit_item_type(&mut self, t: &'ast syn::ItemType) {
+            let mut flat = Vec::new();
+            flatten(t.ty.to_token_stream(), &mut flat);
+            if flat
+                .iter()
+                .any(|w| matches!(w, Tok::Ident(w) if w == "File" || w == "fs"))
+            {
+                self.0.push(format!("type {} = ...", t.ident));
+            }
+        }
+    }
+    let mut uses = Uses(Vec::new());
+    if let Ok(item) = syn::parse2::<syn::Item>(tokens.clone()) {
+        syn::visit::Visit::visit_item(&mut uses, &item);
+    } else if let Ok(item) = syn::parse2::<syn::ImplItem>(tokens.clone()) {
+        syn::visit::Visit::visit_impl_item(&mut uses, &item);
+    }
+    uses.0
+}
+
+fn fs_use_tree(tree: &syn::UseTree, prefix: &mut Vec<String>, problems: &mut Vec<String>) {
+    let plain = |ident: &syn::Ident| ident.unraw().to_string();
+    let under_fs = prefix.iter().any(|p| p == "fs");
+    let writes = |name: &str| FS_WRITE_ITEMS.contains(&name) || FILE_WRITE_NAMES.contains(&name);
+    match tree {
+        syn::UseTree::Path(p) => {
+            prefix.push(plain(&p.ident));
+            fs_use_tree(&p.tree, prefix, problems);
+            prefix.pop();
+        }
+        syn::UseTree::Name(n) => {
+            let name = plain(&n.ident);
+            if under_fs && writes(&name) {
+                problems.push(format!("{}::{name}", prefix.join("::")));
+            }
+        }
+        syn::UseTree::Rename(r) => {
+            let name = plain(&r.ident);
+            let renamed_fs = name == "fs" || (under_fs && name == "self");
+            if renamed_fs || (under_fs && (name == "File" || writes(&name))) {
+                problems.push(format!("{}::{name} as {}", prefix.join("::"), r.rename));
+            }
+        }
+        syn::UseTree::Glob(_) => {
+            if under_fs {
+                problems.push(format!("{}::*", prefix.join("::")));
+            }
+        }
+        syn::UseTree::Group(g) => {
+            for t in &g.items {
+                fs_use_tree(t, prefix, problems);
+            }
+        }
+    }
+}
+
+/// For a function whose original writes no file: `File`'s writing
+/// constructors after a qualified type (`<std::fs::File>::create`), which
+/// the path check does not pair across the `>`.
+fn qualified_file_writes(flat: &[Tok]) -> Vec<String> {
+    let mut problems = Vec::new();
+    for (i, token) in flat.iter().enumerate() {
+        if let (Tok::Gt, Some(Tok::PathSep), Some(Tok::Ident(name))) =
+            (token, flat.get(i + 1), flat.get(i + 2))
+            && FILE_WRITE_PATHS.contains(&("File", name.as_str()))
+        {
+            problems.push(format!("<...>::{name}"));
+        }
+    }
+    problems
 }
 
 /// Whether `process` is passed bare to a macro somewhere in `tokens`, by
