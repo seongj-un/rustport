@@ -3,6 +3,7 @@
 // `mkdirSync` get their mode from, as the frontend records it.
 import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
 import * as fs from "node:fs";
+import { add, makeDir, save } from "./fsexports";
 
 type Encoding = "utf8" | "latin1";
 type Enc = BufferEncoding;
@@ -381,6 +382,94 @@ export function storedValue(): { mkdirSync: unknown } {
 export function letAlias(path: string): void {
   let w = fs.writeFileSync;
   w(path, "x", { mode: 0o600 });
+}
+
+// Issue #47: a local, a destructured name or an `any` property named like
+// an fs function is not a project function: unknown, or no mode where
+// none is proven.
+export function destructuredDeps(path: string, deps: any): void {
+  const { writeFileSync } = deps;
+  writeFileSync(path, "x", { mode: 0o600 });
+}
+
+export function aliasedDeps(path: string, deps: any): void {
+  const writeFileSync = deps.writeFileSync;
+  writeFileSync(path, "x", { mode: 0o600 });
+}
+
+export function anyMember(path: string, deps: { writeFileSync: any }): void {
+  deps.writeFileSync(path, "x", { mode: 0o600 });
+}
+
+export function anyDepsPlain(path: string, deps: any): void {
+  deps.writeFileSync(path, "x", "utf8");
+}
+
+export function defaultFs(path: string, io = fs): void {
+  const { writeFileSync } = io;
+  writeFileSync(path, "x");
+}
+
+// A project function by its type: a local arrow function, a property
+// typed as a function.
+export function localWriter(path: string): void {
+  const writeFileSync = (p: string, d: string): void => {
+    void p;
+    void d;
+  };
+  writeFileSync(path, "x");
+}
+
+export function typedMember(path: string, deps: { mkdirSync: (p: string) => void }): void {
+  deps.mkdirSync(path);
+}
+
+// The fs module as a value, and an alias chain longer than the frontend
+// follows: outside v1.
+export function moduleValue(dir: string): void {
+  const f = fs;
+  f.mkdirSync(dir);
+}
+
+export function longAlias(dir: string): void {
+  const a1 = fs.mkdirSync;
+  const a2 = a1;
+  const a3 = a2;
+  const a4 = a3;
+  const a5 = a4;
+  const a6 = a5;
+  const a7 = a6;
+  const a8 = a7;
+  const a9 = a8;
+  a9(dir);
+}
+
+// A type computation is no value: no stop.
+export type WriteArgs = Parameters<typeof writeFileSync>[2];
+export function typedOptions(path: string, opts: WriteArgs): void {
+  void opts;
+  writeFileSync(path, "x", { mode: 0o600 });
+}
+
+// An environment variable inside a call outside the project: its name.
+export function envParsed(dir: string): void {
+  mkdirSync(dir, parseInt(process.env.DIR_MODE ?? "700", 8));
+}
+
+export function envPlus(dir: string): void {
+  mkdirSync(dir, +process.env.DIR_MODE!);
+}
+
+// Spread arguments may hold the options: unknown.
+export function spreadArgs(args: [string, string, { mode: number }]): void {
+  writeFileSync(...args);
+}
+
+// fs functions re-exported or exported as a `const` by a project module.
+export function reexported(path: string, dir: string): void {
+  save(path, "x", { mode: 0o600 });
+  add(path, "y", { mode: 0o640 });
+  makeDir(dir, { mode: 0o700 });
 }
 
 // Spreads of a member at every level: each initializer followed once.
