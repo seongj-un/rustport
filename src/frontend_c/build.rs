@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
 
-use super::clang::{self, Walker};
+use super::clang;
 use super::ctype::{self, Base, CType};
 // `FILE_OPERATION_OUTSIDE_V1`: a call that changes files in a way no
 // runtime function does (`remove`, `rename`, `fopen` with `r+`); `convert`
@@ -26,11 +26,19 @@ use crate::ir::{
     Unsupported,
 };
 
-/// One `.c` file's syntax tree.
+/// One `.c` file's syntax tree, cut down to what the program needs: its
+/// top-level declarations from project files (`.c` and `.h` in `src`),
+/// as (project file, declaration), in clang's order.
 pub struct Unit {
     /// Relative to `src`.
     pub file: String,
-    pub ast: Value,
+    pub decls: Vec<(String, Value)>,
+}
+
+/// The project file (relative to `src`) clang names `raw` by, if any:
+/// what [`clang::top_level_decls`] keeps.
+pub fn project_file_of(raw: &str, sources: &BTreeMap<String, String>) -> Option<String> {
+    project_file(raw, sources)
 }
 
 /// The headers of the C11 standard library.
@@ -102,6 +110,114 @@ struct Builder<'a> {
     typedef_structs: BTreeMap<String, String>,
     unsupported: Vec<Unsupported>,
     uses_qsort: bool,
+    /// Functions the project declares (with or without a body): a call of
+    /// one is never a standard function outside v1, whatever its name.
+    project_functions: BTreeSet<String>,
+}
+
+/// Standard C functions the runtime does not have (issue #28): a call of
+/// one is outside v1 and listed, rather than left to the model to invent.
+/// String and memory functions (`strlen`, `memcpy`, `malloc`) are not here:
+/// the model writes them with Rust's own types.
+const STD_OUTSIDE_V1: &[&str] = &[
+    "rand",
+    "srand",
+    "rand_r",
+    "random",
+    "srandom",
+    "drand48",
+    "scanf",
+    "fscanf",
+    "sscanf",
+    "vscanf",
+    "vfscanf",
+    "vsscanf",
+    "strtoul",
+    "strtoll",
+    "strtoull",
+    "strtof",
+    "strtold",
+    "strtoimax",
+    "strtoumax",
+    "atof",
+    "atol",
+    "atoll",
+    "time",
+    "clock",
+    "difftime",
+    "mktime",
+    "localtime",
+    "gmtime",
+    "localtime_r",
+    "gmtime_r",
+    "strftime",
+    "ctime",
+    "asctime",
+    "timespec_get",
+    "fseek",
+    "ftell",
+    "fseeko",
+    "ftello",
+    "rewind",
+    "fgetpos",
+    "fsetpos",
+    "ungetc",
+    "getline",
+    "getdelim",
+    "gets",
+    "setvbuf",
+    "setbuf",
+    "vprintf",
+    "vfprintf",
+    "vsnprintf",
+    "vsprintf",
+    "system",
+    "popen",
+    "pclose",
+];
+
+/// The parameters (by clang node id) a function body uses as arrays:
+/// `p[i]`, `p + n`, `p - n`, `p++`, `--p`, `p += n`. Their skeleton type
+/// must be a slice, which needs a length.
+fn indexed_params(node: &Value, out: &mut BTreeSet<String>) {
+    /// The parameter an operand names, through casts and parentheses.
+    fn param_of(node: &Value, pointer_only: bool) -> Option<String> {
+        let mut n = node;
+        while matches!(clang::kind(n), "ImplicitCastExpr" | "ParenExpr") {
+            n = clang::children(n).first()?;
+        }
+        if clang::kind(n) != "DeclRefExpr" {
+            return None;
+        }
+        let target = n.get("referencedDecl")?;
+        if target.get("kind").and_then(Value::as_str) != Some("ParmVarDecl") {
+            return None;
+        }
+        let ty = clang::qual_type(n).map_or("", |(q, _)| q);
+        if pointer_only && !ty.contains('*') && !ty.contains('[') {
+            return None;
+        }
+        target.get("id").and_then(Value::as_str).map(str::to_string)
+    }
+    let children = clang::children(node);
+    let opcode = node.get("opcode").and_then(Value::as_str).unwrap_or("");
+    let found = match clang::kind(node) {
+        "ArraySubscriptExpr" => children.first().and_then(|c| param_of(c, false)),
+        "UnaryOperator" if matches!(opcode, "++" | "--") => {
+            children.first().and_then(|c| param_of(c, true))
+        }
+        "BinaryOperator" if matches!(opcode, "+" | "-") => {
+            children.iter().find_map(|c| param_of(c, true))
+        }
+        "CompoundAssignOperator" if matches!(opcode, "+=" | "-=") => {
+            children.first().and_then(|c| param_of(c, true))
+        }
+        _ => None,
+    };
+    out.extend(found);
+    for child in children {
+        indexed_params(child, out);
+    }
 }
 
 /// `./table.h` gives `table.h`; a path outside `src` or a system header
@@ -136,34 +252,21 @@ fn module_of(file: &str, c_files: &[String]) -> String {
 }
 
 /// The top-level declarations of the project files, in each unit's order.
-fn project_decls<'a>(units: &'a [Unit], sources: &BTreeMap<String, String>) -> Vec<Decl<'a>> {
-    let mut decls = Vec::new();
-    for unit in units {
-        let mut walker = Walker::default();
-        for child in clang::children(&unit.ast) {
-            let mut first = None;
-            let mut seen = false;
-            walker.walk(child, &mut |node, pos| {
-                if !seen && std::ptr::eq(node, child) {
-                    first = pos.cloned();
-                    seen = true;
-                }
-            });
-            let Some(raw) = first.and_then(|p| p.file) else {
-                continue;
-            };
-            if let Some(file) = project_file(&raw, sources) {
-                decls.push(Decl { file, node: child });
-            }
-        }
-    }
-    decls
+fn project_decls(units: &[Unit]) -> Vec<Decl<'_>> {
+    units
+        .iter()
+        .flat_map(|unit| unit.decls.iter())
+        .map(|(file, node)| Decl {
+            file: file.clone(),
+            node,
+        })
+        .collect()
 }
 
 /// Builds the program of the units. `sources` holds every `.c` and `.h`
 /// file of `src`; `c_files` are the files the units are of.
 pub fn program(units: &[Unit], sources: &BTreeMap<String, String>, c_files: &[String]) -> Program {
-    let decls = project_decls(units, sources);
+    let decls = project_decls(units);
     let mut b = Builder {
         sources,
         c_files,
@@ -173,6 +276,11 @@ pub fn program(units: &[Unit], sources: &BTreeMap<String, String>, c_files: &[St
         typedef_structs: BTreeMap::new(),
         unsupported: Vec::new(),
         uses_qsort: false,
+        project_functions: decls
+            .iter()
+            .filter(|d| clang::kind(d.node) == "FunctionDecl")
+            .filter_map(|d| clang::name(d.node).map(str::to_string))
+            .collect(),
     };
     b.register(&decls);
     let mut items: BTreeMap<String, Vec<Item>> = BTreeMap::new();
@@ -229,7 +337,13 @@ pub fn program(units: &[Unit], sources: &BTreeMap<String, String>, c_files: &[St
             let names = list
                 .iter()
                 .filter_map(|item| match item {
-                    Item::Function(f) if f.exported => Some((f.name.clone(), false)),
+                    // A header's static function too: every file that
+                    // includes the header calls it.
+                    Item::Function(f)
+                        if f.exported || f.decorators.iter().any(|d| d == "static") =>
+                    {
+                        Some((f.name.clone(), false))
+                    }
                     Item::Const(c) if c.exported => Some((c.name.clone(), false)),
                     Item::Interface(i) => Some((i.name.clone(), true)),
                     Item::Enum(e) => Some((e.name.clone(), true)),
@@ -493,6 +607,8 @@ impl Builder<'_> {
                         _ => None,
                     });
                 let returns = fn_type.map_or(Type::Other { text: "?".into() }, |t| self.ty(&t));
+                let mut indexed = BTreeSet::new();
+                indexed_params(body, &mut indexed);
                 let params = clang::children(node)
                     .iter()
                     .filter(|c| clang::kind(c) == "ParmVarDecl")
@@ -507,17 +623,30 @@ impl Builder<'_> {
                                 ..
                             }
                         );
-                        param(
+                        let mut param = param(
                             clang::name(p).map_or_else(|| format!("arg{i}"), str::to_string),
                             ty,
                             mutated,
-                        )
+                        );
+                        param.indexed = p
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .is_some_and(|id| indexed.contains(id));
+                        param
                     })
                     .collect();
                 self.scan_body(file, body);
+                let is_static = node.get("storageClass").and_then(Value::as_str) == Some("static");
+                // A static function in a header is a copy in every file that
+                // includes it: one item, visible in the crate (issue #28).
+                let decorators = if is_static && file.ends_with(".h") {
+                    vec!["static".to_string()]
+                } else {
+                    Vec::new()
+                };
                 Some(Item::Function(Function {
                     name,
-                    exported: node.get("storageClass").and_then(Value::as_str) != Some("static"),
+                    exported: !is_static,
                     type_params: Vec::new(),
                     params,
                     returns,
@@ -529,7 +658,7 @@ impl Builder<'_> {
                     raises: Vec::new(),
                     throws_because: Vec::new(),
                     observed_returns: Vec::new(),
-                    decorators: Vec::new(),
+                    decorators,
                     machine_translation: None,
                 }))
             }
@@ -716,6 +845,15 @@ impl Builder<'_> {
                             ),
                         },
                         "qsort" => self.uses_qsort = true,
+                        name if STD_OUTSIDE_V1.contains(&name)
+                            && !self.project_functions.contains(name) =>
+                        {
+                            self.mark(
+                                file,
+                                node,
+                                format!("standard library function outside the v1 runtime ({name})"),
+                            );
+                        }
                         _ => {}
                     }
                 }
@@ -812,6 +950,7 @@ fn param(name: String, ty: Type, mutated: bool) -> Param {
         mutated,
         observed: Vec::new(),
         keywords: false,
+        indexed: false,
     }
 }
 
@@ -935,7 +1074,18 @@ fn literal(node: &Value) -> Option<Value> {
             .parse::<i64>()
             .ok()
             .map(Value::from),
-        "CharacterLiteral" => node.get("value")?.as_i64().map(Value::from),
+        "CharacterLiteral" => {
+            let v = node.get("value")?.as_i64()?;
+            // clang prints an `int` character constant as unsigned 32 bits
+            // (`'\xe9'` is 4294967273); its C value is -23, x86_64 `char`
+            // being signed. Other character types keep their value.
+            let int = clang::qual_type(node).is_some_and(|(q, _)| q == "int");
+            Some(Value::from(if int {
+                i64::from(v as u32 as i32)
+            } else {
+                v
+            }))
+        }
         "FloatingLiteral" => node
             .get("value")?
             .as_str()?

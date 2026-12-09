@@ -131,3 +131,71 @@ fn files_read_and_write_like_stdio() {
     assert_eq!(c::errno(), c::EISDIR);
     assert_eq!(c::strerror(c::errno()), b"Is a directory");
 }
+
+/// `fgets` sizes as glibc reads them (issue #28): 0 gives NULL, 1 an
+/// empty line, then up to `size - 1` bytes.
+#[test]
+fn fgets_sizes_match_glibc() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("in.txt");
+    std::fs::write(&path, "ab\ncd\n").unwrap();
+    for (size, want) in FGETS {
+        let f = c::fopen(path.to_str().unwrap().as_bytes(), b"r").unwrap();
+        assert_eq!(c::fgets(*size, &f).as_deref(), *want, "size {size}");
+        assert_eq!(c::fclose(f), 0);
+    }
+}
+
+/// Text ends at its NUL for `%s`, `puts` and `fputs`, as when a whole
+/// `snprintf` buffer is passed (issue #28); `puts` returns what glibc 2.39
+/// returns, the bytes written with the newline (`puts("hello")` is 6).
+#[test]
+fn strings_end_at_their_nul() {
+    let mut buf = [b'z'; 8];
+    c::snprintf(&mut buf, 8, b"ab", &[]);
+    assert_eq!(&buf[..4], b"ab\0z");
+    assert_eq!(c::format(b"[%s]", &[Arg::Str(&buf)]), b"[ab]");
+    assert_eq!(c::format(b"[%.10s]", &[Arg::Str(&buf)]), b"[ab]");
+    assert_eq!(c::c_str(b"no nul"), b"no nul");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("out.txt");
+    let w = c::rt_fopen_write(path.to_str().unwrap().as_bytes(), b"w").unwrap();
+    assert_eq!(c::fputs(&buf, &w), 1);
+    assert_eq!(c::fclose(w), 0);
+    assert_eq!(std::fs::read(&path).unwrap(), b"ab");
+    assert_eq!(c::puts(b"hello\0junk"), 6);
+    assert_eq!(c::puts(b""), 1);
+    assert_eq!(c::fflush(&c::stdout()), 0);
+}
+
+/// A file opened for writing and never closed still gets its text when
+/// the program ends (`exit` runs `fflush(NULL)`), even when the program no
+/// longer holds the `FILE` (issue #28). Full buffers go out in whole
+/// 4096-byte blocks, the rest waits, as in glibc.
+#[test]
+fn unclosed_files_are_written_at_exit_in_blocks() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("left-open.txt");
+    let w = c::rt_fopen_write(path.to_str().unwrap().as_bytes(), b"w").unwrap();
+    let text = vec![b'x'; 5000];
+    assert_eq!(c::fwrite(&text, &w), 5000);
+    assert_eq!(std::fs::read(&path).unwrap().len(), 4096);
+    assert_eq!(c::fwrite(&text[..3192], &w), 3192);
+    assert_eq!(std::fs::read(&path).unwrap().len(), 8192);
+    c::fputs(b"tail", &w);
+    drop(w);
+    assert_eq!(c::fflush_all(), 0);
+    assert_eq!(std::fs::read(&path).unwrap().len(), 8196);
+    // A closed file is not written again, and leaves the list of open
+    // files (the dropped one above stays until the program ends).
+    let closed = dir.path().join("closed.txt");
+    let before = c::open_files();
+    let w = c::rt_fopen_write(closed.to_str().unwrap().as_bytes(), b"w").unwrap();
+    assert_eq!(c::open_files(), before + 1);
+    c::fputs(b"once", &w);
+    assert_eq!(c::fclose(w), 0);
+    assert_eq!(c::open_files(), before);
+    std::fs::write(&closed, "changed").unwrap();
+    assert_eq!(c::fflush_all(), 0);
+    assert_eq!(std::fs::read(&closed).unwrap(), b"changed");
+}

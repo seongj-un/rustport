@@ -255,7 +255,11 @@ impl Gen<'_> {
         let program = self.program;
         let mut taken: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let mut rust_name = |file: &str, name: &str| {
-            let used = taken.entry(file.to_string()).or_default();
+            // Every module imports `crate::c::Arg`: a C type `arg` must not
+            // take that name (issue #28).
+            let used = taken
+                .entry(file.to_string())
+                .or_insert_with(|| BTreeSet::from(["Arg".to_string()]));
             let n = names::unique(names::pascal(name), |n| used.contains(n));
             used.insert(n.clone());
             n
@@ -553,7 +557,12 @@ impl Gen<'_> {
                     let v = n.as_f64()?;
                     Some((rust, format!("{v:?}")))
                 } else {
-                    let v = n.as_i64()?;
+                    let mut v = n.as_i64()?;
+                    // x86_64 `char` is signed: clang gives `'\xe9'` as -23,
+                    // which is the byte 0xE9 in the `u8` the rules use.
+                    if rust == "u8" && is_byte(ty) && (-128..0).contains(&v) {
+                        v += 256;
+                    }
                     let fits = match rust.as_str() {
                         "u8" => u8::try_from(v).is_ok(),
                         "u16" => u16::try_from(v).is_ok(),
@@ -642,7 +651,7 @@ impl Gen<'_> {
             let next_is_len = f.params.get(i + 1).is_some_and(|n: &Param| {
                 matches!(n.ty, Type::CInt { .. }) && is_length_name(&n.name)
             });
-            match self.param_ty(&p.ty, next_is_len) {
+            match self.param_ty(&p.ty, next_is_len, p.indexed) {
                 Ok(ty) => params.push(format!("mut {}: {ty}", names::value(names::snake(&p.name)))),
                 Err(why) => {
                     return (
@@ -673,14 +682,26 @@ impl Gen<'_> {
                 }
             },
         };
-        let vis = if f.exported { "pub " } else { "" };
+        // A header's static function is called by every module that
+        // includes the header: visible in the crate, not public.
+        let vis = if f.exported {
+            "pub "
+        } else if f.decorators.iter().any(|d| d == "static") {
+            "pub(crate) "
+        } else {
+            ""
+        };
         (
             Some(format!("{vis}fn {rust}({}){returns}", params.join(", "))),
             None,
         )
     }
 
-    fn param_ty(&self, ty: &Type, next_is_len: bool) -> Result<String, String> {
+    /// A parameter's Rust type. A pointer followed by a length parameter
+    /// (`int *a, int n`) is a slice, `&mut [T]` when the function may change
+    /// it; a pointer the body uses as an array (`p[i]`, `p + 1`, `p++`)
+    /// without a length is the model's to type (issue #28).
+    fn param_ty(&self, ty: &Type, next_is_len: bool, indexed: bool) -> Result<String, String> {
         if let Some(t) = self.value_ty(ty) {
             return Ok(t);
         }
@@ -699,6 +720,11 @@ impl Gen<'_> {
         }
         match self.value_ty(target) {
             Some(t) if *const_target && next_is_len => Ok(format!("&[{t}]")),
+            Some(t) if next_is_len => Ok(format!("&mut [{t}]")),
+            Some(_) if indexed => Err(
+                "배열처럼 쓰는(첨자, 포인터 연산, ++/--) 포인터인데 길이 매개변수가 뒤따르지 않습니다: 길이를 모델이 정합니다"
+                    .into(),
+            ),
             Some(t) if *const_target => Ok(format!("&{t}")),
             Some(_) if is_byte(target) => {
                 Err("쓰는 버퍼인지 가진 문자열인지 타입만으로 알 수 없는 char *".into())

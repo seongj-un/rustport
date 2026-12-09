@@ -8,6 +8,12 @@
 //!
 //! Strings are bytes (`&[u8]`, no NUL): C `char *` text is bytes, and the
 //! tests compare bytes.
+//!
+//! C `char` is `u8` here, but on x86_64 C's `char` is signed: where the C
+//! code widens a `char` to `int` (`int c = s[i]`, `c < 0`, a `char` in
+//! arithmetic or as an `int` argument), write `b as i8 as i32`, so a byte
+//! from 0x80 up is negative as in C. `getc`/`fgetc` return `unsigned char`
+//! values (0 to 255) or `EOF`, as in C.
 #![allow(dead_code)]
 
 use std::cell::RefCell;
@@ -145,7 +151,7 @@ impl File {
                 s.out.extend_from_slice(bytes);
                 if s.out.len() >= BUFFER {
                     drop(s);
-                    self.flush()
+                    self.write_out(false)
                 } else {
                     true
                 }
@@ -160,8 +166,20 @@ impl File {
 
     /// `fflush(f)`: writes out what waits. Returns false on an error.
     pub fn flush(&self) -> bool {
+        self.write_out(true)
+    }
+
+    /// Writes out what waits: all of it, or (when the buffer filled) whole
+    /// 4096-byte blocks only, keeping the rest, as glibc does, so stdout
+    /// and stderr text interleave as in the original.
+    fn write_out(&self, all: bool) -> bool {
         let mut s = self.0.borrow_mut();
-        let out = std::mem::take(&mut s.out);
+        let n = if all {
+            s.out.len()
+        } else {
+            s.out.len() - s.out.len() % BUFFER
+        };
+        let out: Vec<u8> = s.out.drain(..n).collect();
         if out.is_empty() {
             return !s.error;
         }
@@ -226,7 +244,9 @@ impl File {
 
 thread_local! {
     /// Files opened for writing and not closed: `exit` writes them out.
-    static OPEN: RefCell<Vec<std::rc::Weak<RefCell<Stream>>>> = const { RefCell::new(Vec::new()) };
+    /// Held strongly, as glibc keeps every `FILE` until `fclose`: a stream
+    /// the program dropped without closing still gets its text at `exit`.
+    static OPEN: RefCell<Vec<File>> = const { RefCell::new(Vec::new()) };
     static STDIN: File = File::new(Inner::Stdin);
     static STDOUT: File = File::new(Inner::Stdout);
     static STDERR: File = File::new(Inner::Stderr);
@@ -281,7 +301,7 @@ pub fn rt_fopen_write(path: &[u8], mode: &[u8]) -> Option<File> {
     match options.open(path_of(path)) {
         Ok(file) => {
             let f = File::new(Inner::Writer(file));
-            OPEN.with(|open| open.borrow_mut().push(Rc::downgrade(&f.0)));
+            OPEN.with(|open| open.borrow_mut().push(f.clone()));
             Some(f)
         }
         Err(e) => {
@@ -300,6 +320,26 @@ fn path_of(path: &[u8]) -> std::path::PathBuf {
 pub fn fclose(f: File) -> i32 {
     let ok = f.flush();
     f.0.borrow_mut().inner = Inner::Closed;
+    OPEN.with(|open| open.borrow_mut().retain(|g| *g != f));
+    if ok { 0 } else { EOF }
+}
+
+/// How many files opened for writing are not closed yet. Tests only: a
+/// closed file must leave the list, or a program that opens and closes
+/// many files keeps every one of them until it ends.
+#[cfg(test)]
+pub fn open_files() -> usize {
+    OPEN.with(|open| open.borrow().len())
+}
+
+/// `fflush(NULL)`: writes out stdout and every file still open for
+/// writing (what `exit` does before ending). 0, or `EOF` when one failed.
+pub fn fflush_all() -> i32 {
+    let open: Vec<File> = OPEN.with(|open| open.borrow().clone());
+    let mut ok = true;
+    for f in open.iter().chain([stdout()].iter()) {
+        ok &= f.flush();
+    }
     if ok { 0 } else { EOF }
 }
 
@@ -329,7 +369,11 @@ pub fn getchar() -> i32 {
 /// bytes; `None` (NULL) at the end of the input or on an error before any
 /// byte.
 pub fn fgets(size: usize, f: &File) -> Option<Vec<u8>> {
-    let max = size.saturating_sub(1);
+    // glibc: size 0 reads nothing and gives NULL; size 1 gives "".
+    if size == 0 {
+        return None;
+    }
+    let max = size - 1;
     let mut line = Vec::new();
     while line.len() < max {
         let c = getc(f);
@@ -523,7 +567,7 @@ pub fn format(fmt: &[u8], args: &[Arg]) -> Vec<u8> {
             }
             b's' => {
                 let s = match next.next() {
-                    Some(Arg::Str(s)) => *s,
+                    Some(Arg::Str(s)) => c_str(s),
                     _ => b"(null)",
                 };
                 let s = match spec.precision {
@@ -650,7 +694,9 @@ impl Spec {
                 text
             }
         };
-        if self.alt && !body.contains(&b'.') && !conv.eq_ignore_ascii_case(&b'g') {
+        // `#`: the point stays even with no digit after it (`%#.0f` of 3
+        // is `3.`, `%#g` of 100000 is `100000.`).
+        if self.alt && !body.contains(&b'.') {
             let at = body.iter().position(|&b| b == b'e').unwrap_or(body.len());
             body.insert(at, b'.');
         }
@@ -700,11 +746,22 @@ fn trim_zeros(text: &mut Vec<u8>) {
     *text = m;
 }
 
-/// `puts(s)`: `s` and a newline on stdout.
+/// The C string in `s`: the bytes before the first NUL (all of `s` when it
+/// has none). A whole `snprintf` buffer passed as text ends at its NUL.
+pub fn c_str(s: &[u8]) -> &[u8] {
+    match s.iter().position(|&b| b == 0) {
+        Some(at) => &s[..at],
+        None => s,
+    }
+}
+
+/// `puts(s)`: `s` (up to its NUL) and a newline on stdout; the number of
+/// bytes written, as glibc returns it, or `EOF`.
 pub fn puts(s: &[u8]) -> i32 {
+    let s = c_str(s);
     let out = stdout();
     if out.write_bytes(s) && out.write_bytes(b"\n") {
-        1
+        i32::try_from(s.len() + 1).unwrap_or(i32::MAX)
     } else {
         EOF
     }
@@ -724,9 +781,9 @@ pub fn fputc(c: i32, f: &File) -> i32 {
     }
 }
 
-/// `fputs(s, f)`: 1, or `EOF` on an error.
+/// `fputs(s, f)`: `s` up to its NUL; 1, or `EOF` on an error.
 pub fn fputs(s: &[u8], f: &File) -> i32 {
-    if f.write_bytes(s) { 1 } else { EOF }
+    if f.write_bytes(c_str(s)) { 1 } else { EOF }
 }
 
 /// `fwrite(s, 1, n, f)`: the number of bytes written.
@@ -738,11 +795,7 @@ pub fn fwrite(s: &[u8], f: &File) -> usize {
 /// writing, as glibc does, then ends the process with `code & 0xff` as its
 /// status. `main` returning is `exit` with its value.
 pub fn exit(code: i32) -> ! {
-    let open: Vec<_> = OPEN.with(|open| open.borrow_mut().drain(..).collect());
-    for stream in open.iter().filter_map(std::rc::Weak::upgrade) {
-        File(stream).flush();
-    }
-    stdout().flush();
+    fflush_all();
     std::process::exit(code)
 }
 
@@ -850,6 +903,19 @@ pub fn strtod(s: &[u8]) -> (f64, usize) {
     }
     if word(b"nan", i) {
         let v = if negative { -f64::NAN } else { f64::NAN };
+        // `nan(chars)`: letters, digits and `_` up to a `)` are read too.
+        let mut j = i + 4;
+        if s.get(i + 3) == Some(&b'(') {
+            while s
+                .get(j)
+                .is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_')
+            {
+                j += 1;
+            }
+            if s.get(j) == Some(&b')') {
+                return (v, j + 1);
+            }
+        }
         return (v, i + 3);
     }
     if s.get(i) == Some(&b'0') && matches!(s.get(i + 1), Some(b'x' | b'X')) {
@@ -901,26 +967,88 @@ pub fn strtod(s: &[u8]) -> (f64, usize) {
     (v, i)
 }
 
+/// One hexadecimal digit into `m * 2^exp`: the first 120 bits are kept
+/// exactly, later digits only say whether anything nonzero follows.
+fn hex_digit(d: u32, fraction: bool, m: &mut u128, exp: &mut i64, sticky: &mut bool) {
+    if *m >> 116 == 0 {
+        *m = *m << 4 | u128::from(d);
+        if fraction {
+            *exp -= 4;
+        }
+    } else {
+        *sticky |= d != 0;
+        if !fraction {
+            *exp += 4;
+        }
+    }
+}
+
+/// `m * 2^exp` (plus something nonzero below it when `sticky`), `m > 0`,
+/// rounded to the nearest double with ties to even, as glibc rounds; and
+/// whether rounding changed the value.
+fn round_binary(m: u128, exp: i64, sticky: bool) -> (f64, bool) {
+    let bits = 128 - i64::from(m.leading_zeros());
+    let top = exp + bits - 1;
+    if top > 1023 {
+        return (f64::INFINITY, true);
+    }
+    // The lowest bit kept: 52 below the top bit, never below 2^-1074.
+    let mut lo = (top - 52).max(-1074);
+    let shift = lo - exp;
+    let (mut sig, inexact) = if shift <= 0 {
+        // Exact (with `sticky` set, `m` has 117 bits or more and shift > 0).
+        ((m << -shift) as u64, sticky)
+    } else if shift > 128 {
+        (0, true)
+    } else {
+        let kept = if shift == 128 { 0 } else { m >> shift };
+        let rest = if shift == 128 {
+            m
+        } else {
+            m & ((1u128 << shift) - 1)
+        };
+        let half = 1u128 << (shift - 1);
+        let up = rest > half || (rest == half && (sticky || kept & 1 == 1));
+        ((kept + u128::from(up)) as u64, rest != 0 || sticky)
+    };
+    if sig == 1 << 53 {
+        sig >>= 1;
+        lo += 1;
+    }
+    if sig == 0 {
+        return (0.0, inexact);
+    }
+    if sig < 1 << 52 {
+        // Subnormal: `lo` is -1074, the bits are the significand itself.
+        return (f64::from_bits(sig), inexact);
+    }
+    let biased = lo + 52 + 1023;
+    if biased >= 2047 {
+        return (f64::INFINITY, true);
+    }
+    let bits = (biased as u64) << 52 | (sig & ((1 << 52) - 1));
+    (f64::from_bits(bits), inexact)
+}
+
 /// `strtod` of a hexadecimal float (`0x1p3`, `0x.8`, `0x1Ap-2`) starting
 /// at `i` (the `0`): hex digits with an optional point, then an optional
-/// binary exponent. With no hex digit only the `0` is read.
+/// binary exponent. With no hex digit only the `0` is read. The digits are
+/// rounded once, exactly, so subnormals and ties come out as glibc's.
 fn strtod_hex(s: &[u8], i: usize, negative: bool) -> (f64, usize) {
     let hex = |at: usize| s.get(at).and_then(|c| (*c as char).to_digit(16));
     let mut j = i + 2;
-    let mut mantissa = 0.0f64;
+    let (mut m, mut exp, mut sticky) = (0u128, 0i64, false);
     let mut digits = 0;
-    let mut scale = 0i32;
     while let Some(d) = hex(j) {
-        mantissa = mantissa * 16.0 + f64::from(d);
+        hex_digit(d, false, &mut m, &mut exp, &mut sticky);
         digits += 1;
         j += 1;
     }
     if s.get(j) == Some(&b'.') {
         let mut k = j + 1;
         while let Some(d) = hex(k) {
-            mantissa = mantissa * 16.0 + f64::from(d);
+            hex_digit(d, true, &mut m, &mut exp, &mut sticky);
             digits += 1;
-            scale -= 4;
             k += 1;
         }
         if digits > 0 {
@@ -937,22 +1065,28 @@ fn strtod_hex(s: &[u8], i: usize, negative: bool) -> (f64, usize) {
             k += 1;
         }
         if s.get(k).is_some_and(u8::is_ascii_digit) {
-            let mut e: i32 = 0;
+            let mut e: i64 = 0;
             while let Some(d) = s.get(k).filter(|c| c.is_ascii_digit()) {
-                e = e.saturating_mul(10).saturating_add(i32::from(d - b'0'));
+                // Far past any double either way; more digits change nothing.
+                e = (e * 10 + i64::from(d - b'0')).min(1 << 40);
                 k += 1;
             }
-            scale = scale.saturating_add(if minus { -e } else { e });
+            exp += if minus { -e } else { e };
             j = k;
         }
     }
-    let mut v = mantissa * 2f64.powi(scale);
+    let (mut v, inexact) = if m == 0 {
+        (0.0, false)
+    } else {
+        round_binary(m, exp, sticky)
+    };
+    // glibc: ERANGE on overflow, and on a result that is zero or
+    // subnormal and not exact (`0x1p-1074` is exact: no ERANGE).
+    if v.is_infinite() || (inexact && v.abs() < f64::MIN_POSITIVE) {
+        set_errno(ERANGE);
+    }
     if negative {
         v = -v;
-    }
-    if v.is_infinite() || (v != 0.0 && v.abs() < f64::MIN_POSITIVE) || (v == 0.0 && mantissa != 0.0)
-    {
-        set_errno(ERANGE);
     }
     (v, j)
 }
