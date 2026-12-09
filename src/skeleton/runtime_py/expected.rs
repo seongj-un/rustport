@@ -462,3 +462,47 @@ pub const PATHS: &[(&str, &str, &str, &str, &str, &str)] = &[
     ("/tmp/.bashrc", "/tmp/.bashrc", ".bashrc", "", ".bashrc", "/tmp"),
     ("dir/file.csv", "dir/file.csv", "file.csv", ".csv", "file", "dir"),
 ];
+
+pub const FILE_WRITES: &[(&str, &str, Outcome)] = &[
+    ("a.txt", "a", Ok("4")),
+    ("a.txt", "a", Ok("4")),
+    ("nope/a.txt", "a", Err(("FileNotFoundError", "[Errno 2] No such file or directory: 'nope/a.txt'"))),
+    ("d", "a", Err(("IsADirectoryError", "[Errno 21] Is a directory: 'd'"))),
+    ("f/a.txt", "a", Err(("NotADirectoryError", "[Errno 20] Not a directory: 'f/a.txt'"))),
+    ("f", "x", Err(("FileExistsError", "[Errno 17] File exists: 'f'"))),
+    ("new.txt", "x", Ok("4")),
+    ("w.txt", "w", Ok("4")),
+    ("d", "w", Err(("IsADirectoryError", "[Errno 21] Is a directory: 'd'"))),
+];
+
+pub const APPENDED: &str = "one\none\n";
+pub const MKDIRS: &[(&str, bool, bool, Outcome)] = &[
+    ("m00", false, false, Ok("")),
+    ("d", false, false, Err(("FileExistsError", "[Errno 17] File exists: 'd'"))),
+    ("f", false, false, Err(("FileExistsError", "[Errno 17] File exists: 'f'"))),
+    ("p/q", false, false, Err(("FileNotFoundError", "[Errno 2] No such file or directory: 'p/q'"))),
+    ("f/q", false, false, Err(("NotADirectoryError", "[Errno 20] Not a directory: 'f/q'"))),
+    ("r00/s/t", false, false, Err(("FileNotFoundError", "[Errno 2] No such file or directory: 'r00/s/t'"))),
+    ("f/q/r", false, false, Err(("NotADirectoryError", "[Errno 20] Not a directory: 'f/q/r'"))),
+    ("m01", false, true, Ok("")),
+    ("d", false, true, Ok("")),
+    ("f", false, true, Err(("FileExistsError", "[Errno 17] File exists: 'f'"))),
+    ("p/q", false, true, Err(("FileNotFoundError", "[Errno 2] No such file or directory: 'p/q'"))),
+    ("f/q", false, true, Err(("NotADirectoryError", "[Errno 20] Not a directory: 'f/q'"))),
+    ("r01/s/t", false, true, Err(("FileNotFoundError", "[Errno 2] No such file or directory: 'r01/s/t'"))),
+    ("f/q/r", false, true, Err(("NotADirectoryError", "[Errno 20] Not a directory: 'f/q/r'"))),
+    ("m10", true, false, Ok("")),
+    ("d", true, false, Err(("FileExistsError", "[Errno 17] File exists: 'd'"))),
+    ("f", true, false, Err(("FileExistsError", "[Errno 17] File exists: 'f'"))),
+    ("p/q", true, false, Ok("")),
+    ("f/q", true, false, Err(("NotADirectoryError", "[Errno 20] Not a directory: 'f/q'"))),
+    ("r10/s/t", true, false, Ok("")),
+    ("f/q/r", true, false, Err(("NotADirectoryError", "[Errno 20] Not a directory: 'f/q/r'"))),
+    ("m11", true, true, Ok("")),
+    ("d", true, true, Ok("")),
+    ("f", true, true, Err(("FileExistsError", "[Errno 17] File exists: 'f'"))),
+    ("p/q", true, true, Ok("")),
+    ("f/q", true, true, Err(("NotADirectoryError", "[Errno 20] Not a directory: 'f/q'"))),
+    ("r11/s/t", true, true, Ok("")),
+    ("f/q/r", true, true, Err(("NotADirectoryError", "[Errno 20] Not a directory: 'f/q/r'"))),
+];

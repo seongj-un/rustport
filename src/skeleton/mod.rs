@@ -29,6 +29,17 @@ use types::{RTy, Types};
 /// The JavaScript runtime every converted crate gets as `src/js.rs`.
 pub const RUNTIME_JS: &str = include_str!("runtime_js.rs");
 
+/// The functions of [`RUNTIME_JS`] that change files. Each has a name of
+/// its own starting with `rt_`, apart from the read API and from every
+/// project name (`names::value` renames a project `rt_` name), so the
+/// answer check refuses these names, wherever they appear, in a function
+/// whose original changes no file.
+pub const RUNTIME_JS_WRITES: &[&str] = &["rt_write_file", "rt_append_file", "rt_mkdir"];
+
+/// The functions of [`RUNTIME_PY`] that change files (see
+/// [`RUNTIME_JS_WRITES`]).
+pub const RUNTIME_PY_WRITES: &[&str] = &["rt_open_write", "rt_write_text", "rt_mkdir"];
+
 /// Where a converted TypeScript crate gets [`RUNTIME_JS`].
 pub const RUNTIME_JS_PATH: &str = "src/js.rs";
 

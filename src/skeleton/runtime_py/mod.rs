@@ -2465,66 +2465,66 @@ impl TextIO {
         io
     }
 
-    /// `open(path, mode, encoding=..., newline=...)` for modes `r`, `w`,
-    /// `a`, `x` (text). Errors are Python's (`FileNotFoundError: [Errno
-    /// 2] No such file or directory: 'x'`, `IsADirectoryError`).
+    /// `open(path)`, `open(path, "r", encoding=..., newline=...)`: a file
+    /// opened for reading (text). It only reads; `open(path, "w")`, `"a"`
+    /// and `"x"` are [`TextIO::rt_open_write`]. Errors are Python's
+    /// (`FileNotFoundError: [Errno 2] No such file or directory: 'x'`,
+    /// `IsADirectoryError`).
     pub fn open(
+        path: &str,
+        encoding: Option<&str>,
+        newline: Option<&str>,
+    ) -> Result<TextIO, PyErr> {
+        let encoding = encoding_name(encoding)?;
+        let file = std::fs::File::open(path).map_err(|e| PyErr::os_error(&e, path))?;
+        if file.metadata().map(|m| m.is_dir()).unwrap_or(false) {
+            return Err(PyErr::os_error(
+                &std::io::Error::from_raw_os_error(21),
+                path,
+            ));
+        }
+        Ok(TextIO::new(
+            path,
+            Source::File(file),
+            None,
+            newline,
+            &encoding,
+        ))
+    }
+
+    /// `open(path, mode, encoding=..., newline=...)` for the modes that
+    /// change the file: `w` (empties it first), `a` (adds to the end) and
+    /// `x` (only a new file), with or without `t`. Every runtime function
+    /// that changes files has a name of its own starting with `rt_`, which
+    /// no project name takes: only functions whose Python code changes
+    /// files may call them. Errors are Python's (`FileExistsError`,
+    /// `NotADirectoryError`).
+    pub fn rt_open_write(
         path: &str,
         mode: &str,
         encoding: Option<&str>,
         newline: Option<&str>,
     ) -> Result<TextIO, PyErr> {
-        let encoding = encoding
-            .unwrap_or("utf-8")
-            .to_ascii_lowercase()
-            .replace('_', "-");
-        let encoding = match encoding.as_str() {
-            "utf8" | "utf-8" => "utf-8".to_string(),
-            "utf-8-sig" | "utf8-sig" => "utf-8-sig".to_string(),
+        let encoding = encoding_name(encoding)?;
+        let mut options = std::fs::OpenOptions::new();
+        match mode.replace('t', "").as_str() {
+            "w" => options.write(true).create(true).truncate(true),
+            "a" => options.append(true).create(true),
+            "x" => options.write(true).create_new(true),
             other => {
-                return Err(PyErr::new(
-                    "LookupError",
-                    format!("unknown encoding (outside rustport v1): {other}"),
-                ));
+                return Err(PyErr::value_error(format!(
+                    "invalid mode: '{other}' (rt_open_write takes w, a or x; reading is py::TextIO::open)"
+                )));
             }
         };
-        let os = |e: std::io::Error| PyErr::os_error(&e, path);
-        let mode = mode.replace('t', "");
-        match mode.as_str() {
-            "r" => {
-                let file = std::fs::File::open(path).map_err(os)?;
-                if file.metadata().map(|m| m.is_dir()).unwrap_or(false) {
-                    return Err(PyErr::os_error(
-                        &std::io::Error::from_raw_os_error(21),
-                        path,
-                    ));
-                }
-                Ok(TextIO::new(
-                    path,
-                    Source::File(file),
-                    None,
-                    newline,
-                    &encoding,
-                ))
-            }
-            "w" | "a" | "x" => {
-                let mut options = std::fs::OpenOptions::new();
-                match mode.as_str() {
-                    "w" => options.write(true).create(true).truncate(true),
-                    "a" => options.append(true).create(true),
-                    _ => options.write(true).create_new(true),
-                };
-                let file = options.open(path).map_err(os)?;
-                Ok(TextIO::new(
-                    path,
-                    Source::Done,
-                    Some(Sink::File(file)),
-                    newline,
-                    &encoding,
-                ))
-            }
-            other => Err(PyErr::value_error(format!("invalid mode: '{other}'"))),
-        }
+        let file = options.open(path).map_err(|e| PyErr::os_error(&e, path))?;
+        Ok(TextIO::new(
+            path,
+            Source::Done,
+            Some(Sink::File(file)),
+            newline,
+            &encoding,
+        ))
     }
 
     /// The name Python shows (`<stdin>` or the path).
@@ -2625,6 +2625,23 @@ impl TextIO {
             }
             None => Err(PyErr::new("io.UnsupportedOperation", "not writable")),
         }
+    }
+}
+
+/// The encoding `open` takes: `utf-8` (the default) or `utf-8-sig`, in
+/// any spelling Python accepts (`UTF8`, `utf_8`).
+fn encoding_name(encoding: Option<&str>) -> Result<String, PyErr> {
+    let encoding = encoding
+        .unwrap_or("utf-8")
+        .to_ascii_lowercase()
+        .replace('_', "-");
+    match encoding.as_str() {
+        "utf8" | "utf-8" => Ok("utf-8".to_string()),
+        "utf-8-sig" | "utf8-sig" => Ok("utf-8-sig".to_string()),
+        other => Err(PyErr::new(
+            "LookupError",
+            format!("unknown encoding (outside rustport v1): {other}"),
+        )),
     }
 }
 
@@ -2764,12 +2781,38 @@ impl Path {
 
     /// `p.read_text(encoding=...)`: text with universal newlines.
     pub fn read_text(&self, encoding: Option<&str>) -> Result<String, PyErr> {
-        TextIO::open(&self.0, "r", encoding, None)?.read()
+        TextIO::open(&self.0, encoding, None)?.read()
     }
 
     /// `p.write_text(text, encoding=...)`: the number of characters.
-    pub fn write_text(&self, text: &str, encoding: Option<&str>) -> Result<usize, PyErr> {
-        TextIO::open(&self.0, "w", encoding, None)?.write(text)
+    /// (`rt_`: it changes files, see [`TextIO::rt_open_write`].)
+    pub fn rt_write_text(&self, text: &str, encoding: Option<&str>) -> Result<usize, PyErr> {
+        TextIO::rt_open_write(&self.0, "w", encoding, None)?.write(text)
+    }
+
+    /// `p.mkdir(parents=..., exist_ok=...)`, as CPython does it: with
+    /// `parents`, a missing parent is made first (and may exist); with
+    /// `exist_ok`, a folder that exists is fine, a file is not
+    /// (`FileExistsError: [Errno 17] File exists: 'p'`). (`rt_`: it changes
+    /// files, see [`TextIO::rt_open_write`].)
+    pub fn rt_mkdir(&self, parents: bool, exist_ok: bool) -> Result<(), PyErr> {
+        match std::fs::create_dir(&self.0) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let parent = self.parent();
+                if !parents || parent == *self {
+                    return Err(PyErr::os_error(&e, &self.0));
+                }
+                parent.rt_mkdir(true, true)?;
+                self.rt_mkdir(false, exist_ok)
+            }
+            Err(e) => {
+                if !exist_ok || !self.is_dir() {
+                    return Err(PyErr::os_error(&e, &self.0));
+                }
+                Ok(())
+            }
+        }
     }
 }
 

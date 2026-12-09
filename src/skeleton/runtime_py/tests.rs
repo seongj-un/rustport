@@ -409,7 +409,7 @@ fn csv_writing_matches_cpython() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("out.csv");
     let path = path.to_str().unwrap();
-    let out = py::TextIO::open(path, "w", None, Some("")).unwrap();
+    let out = py::TextIO::rt_open_write(path, "w", None, Some("")).unwrap();
     let mut writer = py::csv::Writer::new(out);
     for row in [
         vec!["a", "b,c", "q\"q", "line\nbreak", ""],
@@ -800,16 +800,54 @@ fn help_text_wraps_like_textwrap() {
     }
 }
 
+/// `open(p, "w"/"a"/"x")` and `Path.mkdir(parents=, exist_ok=)`: the same
+/// calls in the same order as the CPython probe, in a fresh folder with a
+/// file `f` and a folder `d`.
+#[test]
+fn file_changes_match_cpython() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().to_str().unwrap();
+    let at = |rel: &str| format!("{base}/{rel}");
+    let seen = |r: Result<String, py::PyErr>| {
+        r.map_err(|e| (e.class, e.message.replace(&format!("{base}/"), "")))
+    };
+    let want = |w: &Outcome| {
+        w.map(str::to_string)
+            .map_err(|(c, m)| (c.to_string(), m.to_string()))
+    };
+    py::Path::new(&at("f")).rt_write_text("x", None).unwrap();
+    py::Path::new(&at("d")).rt_mkdir(false, false).unwrap();
+    for (rel, mode, expected) in FILE_WRITES {
+        let got = py::TextIO::rt_open_write(&at(rel), mode, Some("utf-8"), None)
+            .and_then(|f| f.write("one\n"))
+            .map(|n| n.to_string());
+        assert_eq!(seen(got), want(expected), "{rel} {mode}");
+    }
+    assert_eq!(
+        py::Path::new(&at("a.txt")).read_text(None).unwrap(),
+        APPENDED
+    );
+    for (rel, parents, exist_ok, expected) in MKDIRS {
+        let got = py::Path::new(&at(rel))
+            .rt_mkdir(*parents, *exist_ok)
+            .map(|()| String::new());
+        assert_eq!(seen(got), want(expected), "{rel} {parents} {exist_ok}");
+    }
+    // Reading modes are `open`; `rt_open_write` takes only w, a and x.
+    let e = py::TextIO::rt_open_write(&at("a.txt"), "r", None, None).unwrap_err();
+    assert_eq!(e.class, "ValueError");
+}
+
 #[test]
 fn file_errors_and_decoding_match_cpython() {
-    let e = py::TextIO::open("/nonexistent/x.csv", "r", None, None).unwrap_err();
+    let e = py::TextIO::open("/nonexistent/x.csv", None, None).unwrap_err();
     assert_eq!(e.class, "FileNotFoundError");
     assert_eq!(e.message, OPEN_MISSING);
     assert_eq!(e.strerror.as_deref(), Some("No such file or directory"));
     assert!(e.is("OSError") && e.is("Exception") && !e.is("ValueError"));
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path().to_str().unwrap();
-    let e = py::TextIO::open(d, "r", None, None).unwrap_err();
+    let e = py::TextIO::open(d, None, None).unwrap_err();
     assert_eq!(e.class, "IsADirectoryError");
     assert_eq!(
         e.message,
@@ -824,14 +862,14 @@ fn file_errors_and_decoding_match_cpython() {
     let file = dir.path().join("bom.csv");
     std::fs::write(&file, b"\xef\xbb\xbfa,b\r\n1,2\r\n").unwrap();
     let f = file.to_str().unwrap();
-    let io = py::TextIO::open(f, "r", Some("utf-8-sig"), None).unwrap();
+    let io = py::TextIO::open(f, Some("utf-8-sig"), None).unwrap();
     assert_eq!(io.read().unwrap(), "a,b\n1,2\n");
-    let io = py::TextIO::open(f, "r", Some("utf-8-sig"), Some("")).unwrap();
+    let io = py::TextIO::open(f, Some("utf-8-sig"), Some("")).unwrap();
     assert_eq!(io.readline().unwrap(), "a,b\r\n");
     let path = py::Path::new(f);
     assert_eq!(path.read_text(Some("utf-8")).unwrap(), "\u{feff}a,b\n1,2\n");
     let missing = py::Path::new(&format!("{d}/no/such/file.txt"));
-    let e = missing.write_text("x", None).unwrap_err();
+    let e = missing.rt_write_text("x", None).unwrap_err();
     assert_eq!(e.class, "FileNotFoundError");
     assert_eq!(e.strerror_text(), "No such file or directory");
 }
