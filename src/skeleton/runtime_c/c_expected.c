@@ -1,12 +1,14 @@
 /* Writes expected.rs: what glibc prints and returns for the inputs the C
  * runtime is tested on (src/skeleton/runtime_c/tests.rs).
  *
- *     cc -std=c11 -O0 -o /tmp/c_expected src/skeleton/runtime_c/c_expected.c -lm
+ *     cc -std=c11 -O2 -o /tmp/c_expected src/skeleton/runtime_c/c_expected.c -lm
  *     /tmp/c_expected > src/skeleton/runtime_c/expected.rs
  *
  * Build it with the server's gcc and glibc and commit the result; the
  * tests then hold glibc's real output, fixed. It is not part of the
- * runtime that converted crates get. */
+ * runtime that converted crates get. -O2 as the samples are built (issue
+ * #35): Ubuntu's gcc then turns on _FORTIFY_SOURCE, and fprintf stays
+ * __fprintf_chk instead of becoming fputs (the BUFFERING rows of 'g'). */
 #define _GNU_SOURCE
 #include <ctype.h>
 #include <errno.h>
@@ -199,30 +201,45 @@ static void strtods(void)
 
 /* ---------------------------------------------------------------- fgets */
 
+/* One row of FGETS: the size and what fgets gave (NULL or the bytes). */
+static void fgets_row(int size, const char *got)
+{
+    printf("    (%d, ", size);
+    if (got == NULL) {
+        printf("None");
+    } else {
+        printf("Some(");
+        rs_str(got);
+        printf(")");
+    }
+    printf("),\n");
+}
+
 /* The first fgets(buf, size, f) on a stream holding "ab\ncd\n": NULL or
- * the bytes it gave (issue #28: size 0 is NULL, size 1 an empty line). */
+ * the bytes it gave (issue #28: size 0 is NULL, size 1 an empty line).
+ * Each size is a constant, as in fgets(buf, sizeof buf, f). Under
+ * _FORTIFY_SOURCE a size the compiler cannot check against the buffer
+ * goes to __fgets_chk instead, which gives NULL for size 1 (issue #35);
+ * the runtime follows plain fgets. */
 static void fgetss(void)
 {
-    static const int SIZES[] = {0, 1, 2, 3, 4, 10};
     static char text[] = "ab\ncd\n";
+    char buf[16];
+    FILE *f;
     printf("/// (size, what the first fgets gives on \"ab\\ncd\\n\")\n");
     printf("pub const FGETS: &[(usize, Option<&[u8]>)] = &[\n");
-    for (size_t k = 0; k < sizeof SIZES / sizeof SIZES[0]; k++) {
-        FILE *f = fmemopen(text, strlen(text), "r");
-        char buf[16];
-        memset(buf, 'z', sizeof buf);
-        char *got = fgets(buf, SIZES[k], f);
-        printf("    (%d, ", SIZES[k]);
-        if (got == NULL) {
-            printf("None");
-        } else {
-            printf("Some(");
-            rs_str(buf);
-            printf(")");
-        }
-        printf("),\n");
-        fclose(f);
-    }
+#define FGETS_ROW(size)                    \
+    f = fmemopen(text, strlen(text), "r"); \
+    memset(buf, 'z', sizeof buf);          \
+    fgets_row(size, fgets(buf, size, f));  \
+    fclose(f);
+    FGETS_ROW(0)
+    FGETS_ROW(1)
+    FGETS_ROW(2)
+    FGETS_ROW(3)
+    FGETS_ROW(4)
+    FGETS_ROW(10)
+#undef FGETS_ROW
     printf("];\n");
 }
 

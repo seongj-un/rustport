@@ -479,38 +479,35 @@ pub enum Arg<'a> {
 
 /// `printf(fmt, ...)`: the number of bytes written.
 pub fn printf(fmt: &[u8], args: &[Arg]) -> i32 {
-    print_formatted(&stdout(), fmt, args, true)
+    print_formatted(&stdout(), fmt, args)
 }
 
 /// `fprintf(f, fmt, ...)`: the number of bytes written, or -1 on an error.
 pub fn fprintf(f: &File, fmt: &[u8], args: &[Arg]) -> i32 {
-    print_formatted(f, fmt, args, false)
+    print_formatted(f, fmt, args)
 }
 
 /// `printf` with its output going to `f`. Tests only: stdout cannot be
 /// read back in a test.
 #[cfg(test)]
 pub fn printf_to(f: &File, fmt: &[u8], args: &[Arg]) -> i32 {
-    print_formatted(f, fmt, args, true)
+    print_formatted(f, fmt, args)
 }
 
-/// `printf` / `fprintf`, buffered the way the call the compiler makes of
-/// it is ([`Put`]). gcc and clang turn `fprintf(f, "%s", s)` into `fputs`
-/// and `fprintf(f, "text")` into `fwrite`, which write whole blocks at
-/// once; every other `fprintf` stays `vfprintf`, which adds its output
-/// byte by byte. `printf` is always byte by byte: the `puts` the compiler
-/// makes of `printf("%s\n", s)` writes the same blocks, as its newline is
-/// the byte after the text. (The compiler keeps the call when its value is
-/// used; only the moment a 4096-byte block is written differs.)
-fn print_formatted(f: &File, fmt: &[u8], args: &[Arg], printf: bool) -> i32 {
+/// `printf` / `fprintf`, byte by byte as `vfprintf` adds its output
+/// ([`Put::Bytes`]), the way the samples' build runs them: `cc -O2` with
+/// Ubuntu's gcc turns on `_FORTIFY_SOURCE`, and every `printf` and
+/// `fprintf` becomes `__printf_chk` / `__fprintf_chk`, which the compiler
+/// does not turn into `puts`, `fputs` or `fwrite` (issue #35, measured on
+/// glibc 2.39 with gcc 13). Built without it (gcc -O0, clang,
+/// `-U_FORTIFY_SOURCE`) `fprintf(f, "%s", s)` and `fprintf(f, "text")`
+/// become `fputs` / `fwrite`, which write a full 4096-byte block at once
+/// instead of when the next byte comes; only the moment a block is written
+/// differs. `printf` writes the same blocks either way (the `puts` made of
+/// `printf("%s\n", s)` ends with the next byte, its newline).
+fn print_formatted(f: &File, fmt: &[u8], args: &[Arg]) -> i32 {
     let text = format(fmt, args);
-    let plain = !fmt.contains(&b'%');
-    let put = if !printf && (fmt == b"%s" || (plain && fmt.len() > 1)) {
-        Put::Block
-    } else {
-        Put::Bytes
-    };
-    if f.write_bytes(&text, put) {
+    if f.write_bytes(&text, Put::Bytes) {
         text.len() as i32
     } else {
         -1
