@@ -297,6 +297,11 @@ def parameter_names(args):
     return {a.arg for a in every}
 
 
+def is_path_type(ty):
+    """Whether a type is `pathlib.Path`."""
+    return ty.get("kind") == "runtime" and ty.get("name") == "pathlib.Path"
+
+
 def iterates_paths(e, is_path):
     """Whether a loop over `e` gives paths: a path's `iterdir()`,
     `glob(...)` or `rglob(...)`."""
@@ -823,8 +828,11 @@ class Extractor:
                 saved = set(paths)
                 for gen in node.generators:
                     calls(gen.iter)
+                    # Before the target is forgotten: `for d in d.iterdir()`
+                    # asks about the `d` it iterates (issue #35).
+                    over_paths = isinstance(gen.target, ast.Name) and iterates_paths(gen.iter, is_path)
                     paths.difference_update(n.id for n in ast.walk(gen.target) if isinstance(n, ast.Name))
-                    if isinstance(gen.target, ast.Name) and iterates_paths(gen.iter, is_path):
+                    if over_paths:
                         paths.add(gen.target.id)
                     for condition in gen.ifs:
                         calls(condition)
@@ -888,8 +896,9 @@ class Extractor:
                         forget(stmt.target)
                 elif isinstance(stmt, (ast.For, ast.AsyncFor)):
                     calls(stmt.iter)
+                    over_paths = isinstance(stmt.target, ast.Name) and iterates_paths(stmt.iter, is_path)
                     forget(stmt.target)
-                    if isinstance(stmt.target, ast.Name) and iterates_paths(stmt.iter, is_path):
+                    if over_paths:
                         keep(stmt.target.id)
                     run(stmt.body)
                     run(stmt.orelse)
@@ -1765,6 +1774,10 @@ class Analyzer:
             self.path_locals.discard(target.id)
         if annotation is not None:
             ty = TypeReader(self.program, self.scope).read(annotation)
+            # `p: Path` is a path whatever its value is (issue #35): a name
+            # bound again later answers by `path_locals`.
+            if is_path_type(ty):
+                self.path_locals.add(target.id)
             if ty.get("kind") == "named" and (ty.get("file"), ty.get("name")) in self.program.classes:
                 self.local_classes[target.id] = (ty["file"], ty["name"])
                 return
@@ -1935,10 +1948,17 @@ class Analyzer:
         if isinstance(node, (ast.For, ast.comprehension)):
             iterated = self.value(node.iter)
             self.bind(node.target, (iterated[0], False) if iterated else None)
-            self.forget_paths(node.target)
-            if isinstance(node.target, ast.Name) and iterates_paths(node.iter, self.is_path):
-                self.path_locals.add(node.target.id)
+            # Asked before the target is forgotten (`for d in d.iterdir()`),
+            # and a list of paths gives paths (`for log in olds` with
+            # `olds: list[Path]`, issue #35).
             over = self.type_of(node.iter)
+            over_paths = isinstance(node.target, ast.Name) and (
+                iterates_paths(node.iter, self.is_path)
+                or over is not None and over.get("kind") in ("array", "set") and is_path_type(over["element"])
+            )
+            self.forget_paths(node.target)
+            if over_paths:
+                self.path_locals.add(node.target.id)
             if isinstance(node.target, ast.Name) and over is not None and over.get("kind") == "array":
                 element = over["element"]
                 if element.get("kind") == "named" and (element.get("file"), element.get("name")) in self.program.classes:
@@ -2277,7 +2297,7 @@ def apply_observations(program, observed, scopes, modules):
             elif needs_detail(p["ty"]):
                 p["ty"] = fill_detail(p["ty"], ty)
             elif (wide := widened(p["ty"], ty, aliases)) is not None:
-                words = alias_words(p["ty"], aliases)
+                words = alias_words(p["ty"], wide, aliases)
                 p["ty"] = wide
                 notes.append(f"{rel}: {qualname}: 매개변수 {p['name']}는 float 힌트 자리에 int와 float이 모두 와서 수 타입(num)으로 둡니다{words}")
             elif not assignable(ty, p["ty"], program.classes, aliases):
@@ -2293,7 +2313,7 @@ def apply_observations(program, observed, scopes, modules):
             elif fn["returns"].get("kind") == "void" and ty.get("kind") != "null":
                 notes.append(f"{rel}: {qualname}: 반환 힌트와 실행 중 관찰({', '.join(names)})이 다릅니다. 힌트를 따릅니다")
             elif fn["returns"].get("kind") != "void" and (wide := widened(fn["returns"], ty, aliases)) is not None:
-                words = alias_words(fn["returns"], aliases)
+                words = alias_words(fn["returns"], wide, aliases)
                 fn["returns"] = wide
                 notes.append(f"{rel}: {qualname}: 반환값은 float 힌트 자리에 int와 float이 모두 와서 수 타입(num)으로 둡니다{words}")
             elif fn["returns"].get("kind") != "void" and not assignable(ty, fn["returns"], program.classes, aliases):
@@ -2308,7 +2328,7 @@ def apply_observations(program, observed, scopes, modules):
             if needs_detail(field["ty"]):
                 field["ty"] = fill_detail(field["ty"], ty)
             elif (wide := widened(field["ty"], ty, aliases)) is not None:
-                words = alias_words(field["ty"], aliases)
+                words = alias_words(field["ty"], wide, aliases)
                 field["ty"] = wide
                 notes.append(f"{rel}: {name}.{field['name']}는 float 힌트 자리에 int와 float이 모두 와서 수 타입(num)으로 둡니다{words}")
         ctor = item.get("constructor")
@@ -2322,46 +2342,77 @@ def apply_observations(program, observed, scopes, modules):
 
 
 def widened(hint, seen, aliases):
-    """`widen_floats` on what `hint` names, through project type aliases
-    (`Pair = tuple[float, float]`, issue #31): the widened type, or None
-    when nothing changes. Widening an alias gives the type it names."""
-    named = unalias(hint, aliases)
-    out = widen_floats(named, seen)
-    return None if out == named else out
+    """`widen_floats` on `hint` through project type aliases, at the top
+    (`Pair = tuple[float, float]`, issue #31) and inside it (`Pair | None`,
+    `list[Pair]`, issue #35): the widened type, or None when nothing
+    changes. A widened alias gives the type it names."""
+    out = widen_floats(hint, seen, aliases)
+    return None if out is hint else out
 
 
-def alias_words(hint, aliases):
-    """` (타입 별칭 Pair를 펼친 타입으로)` when `hint` is a project type
-    alias, for the notes of `widened`; else nothing."""
-    return f" (타입 별칭 {hint.get('name')}를 펼친 타입으로)" if unalias(hint, aliases) is not hint else ""
+def alias_names(ty, aliases, out=None):
+    """The project type aliases a type names, at any depth, in order."""
+    out = [] if out is None else out
+    if not isinstance(ty, dict):
+        return out
+    if ty.get("kind") == "named" and aliases and (ty.get("file"), ty.get("name")) in aliases and ty.get("name") not in out:
+        out.append(ty.get("name"))
+    for value in ty.values():
+        for part in value if isinstance(value, list) else [value]:
+            alias_names(part, aliases, out)
+    return out
 
 
-def widen_floats(hint, seen):
+def alias_words(hint, wide, aliases):
+    """` (타입 별칭 Pair를 펼친 타입으로)` for the project type aliases in
+    `hint` that widening expanded (no longer named in `wide`), for the
+    notes of `widened`; else nothing."""
+    kept = set(alias_names(wide, aliases))
+    gone = [name for name in alias_names(hint, aliases) if name not in kept]
+    return f" (타입 별칭 {', '.join(gone)}를 펼친 타입으로)" if gone else ""
+
+
+def widen_floats(hint, seen, aliases=None):
     """`hint` with each `float` the run filled with both ints and floats
     (`num`, or a union holding int and float) turned into `num`, following
-    lists, sets, dicts, tuples and unions. The same hint when nothing
-    changes."""
+    lists, sets, dicts, tuples and unions, and project type aliases at
+    every step (`aliases`). The very same hint object when nothing
+    changes, so an alias nothing in widens stays named."""
+    named = unalias(hint, aliases)
     parts = seen["types"] if seen.get("kind") == "union" else [seen]
-    kind = hint.get("kind")
+    kind = named.get("kind")
+    out = named
     if kind == "float":
         kinds = {p.get("kind") for p in parts}
-        return {"kind": "num"} if "num" in kinds or {"int", "float"} <= kinds else hint
-    if kind == "union":
-        types = [widen_floats(h, seen) for h in hint["types"]]
-        return hint if types == hint["types"] else {"kind": "union", "types": types}
-    same = [p for p in parts if p.get("kind") == kind]
-    if not same:
-        return hint
-    s = same[0]
-    out = dict(hint)
-    if kind in ("array", "set", "generator"):
-        out["element"] = widen_floats(hint["element"], s["element"])
-    elif kind in ("map", "counter", "default_dict"):
-        out["key"] = widen_floats(hint["key"], s["key"])
-        out["value"] = widen_floats(hint["value"], s["value"])
-    elif kind == "tuple" and len(hint["elements"]) == len(s["elements"]):
-        out["elements"] = [widen_floats(h, x) for h, x in zip(hint["elements"], s["elements"])]
-    return out if out != hint else hint
+        if "num" in kinds or {"int", "float"} <= kinds:
+            out = {"kind": "num"}
+    elif kind == "union":
+        types = [widen_floats(h, seen, aliases) for h in named["types"]]
+        if any(t is not h for t, h in zip(types, named["types"])):
+            out = {"kind": "union", "types": types}
+    else:
+        same = [p for p in parts if p.get("kind") == kind]
+        if same:
+            s = same[0]
+            out = dict(named)
+            if kind in ("array", "set", "generator"):
+                out["element"] = widen_floats(named["element"], s["element"], aliases)
+            elif kind in ("map", "counter", "default_dict"):
+                out["key"] = widen_floats(named["key"], s["key"], aliases)
+                out["value"] = widen_floats(named["value"], s["value"], aliases)
+            elif kind == "tuple" and len(named["elements"]) == len(s["elements"]):
+                out["elements"] = [widen_floats(h, x, aliases) for h, x in zip(named["elements"], s["elements"])]
+            if all(same_parts(out[k], named[k]) for k in named):
+                out = named
+    return hint if out is named else out
+
+
+def same_parts(a, b):
+    """Whether a widened part is the very part it came from (a list: the
+    same objects in the same places)."""
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(x is y for x, y in zip(a, b))
+    return a is b
 
 
 def needs_detail(ty):
