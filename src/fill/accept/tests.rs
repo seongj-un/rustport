@@ -943,13 +943,10 @@ fn typescript_modes_are_compared_with_the_frontend_records() {
             "js::rt_write_file(path, \"x\", None).ok();",
             0,
         ),
-        // Issue #43: a call of the source the frontend did not record.
-        (vec![], "js::rt_write_file(path, \"x\", None).ok();", 1),
-        (
-            vec![],
-            "js::rt_write_file(path, \"x\", Some(0o600)).ok();",
-            1,
-        ),
+        // Issue #45: the frontend counts the calls from the syntax tree;
+        // the check does not count them in the source text again (a
+        // project method `disk.writeFileSync`, a comment).
+        (vec![], "js::rt_write_file(path, \"x\", None).ok();", 0),
         (
             vec![record("writeFileSync", &[], &[0o600], &[])],
             "js::rt_write_file(path, \"x\", None).ok();",
@@ -1027,26 +1024,26 @@ fn typescript_modes_are_compared_with_the_frontend_records() {
         messages(&answer),
         "app::save: 원본 TypeScript 함수의 mkdirSync(2번째 줄)가 권한을 `opts`로 주는데 응답의 rt_ 호출 인자에 그 권한이 없습니다. rt_ 함수의 mode 인자에 dirMode 중 하나를 또는 0o700, secret를 모두 넣어 주세요(이름은 대소문자와 _를 가리지 않습니다)"
     );
-    // Issue #43: a call the frontend did not record.
+    // A mode the frontend could not follow: nothing meets it (issue #43).
+    let unknown = ir::FileMode {
+        call: "mkdirSync".to_string(),
+        line: 2,
+        options: Some("process.argv[3]!".to_string()),
+        mode: Some(ir::ModeSource {
+            names: vec![],
+            literals: vec![],
+            parts: vec![],
+            from: vec!["unknown".to_string()],
+        }),
+    };
     let answer = read_with(
-        &with(vec![]),
+        &with(vec![unknown]),
         &["app::save"],
-        "```rust\nfn save(path: &str) { js::rt_write_file(path, \"x\", Some(0o600)).ok(); }\n```\n",
+        "```rust\nfn save(path: &str) { js::rt_mkdir(path, false, Some(0o700)).ok(); }\n```\n",
     );
     assert_eq!(
         messages(&answer),
-        "app::save: 원본 TypeScript 함수에는 파일·폴더를 만드는 호출(writeFileSync, appendFileSync, mkdirSync)이 1개 있는데 프런트엔드가 권한을 기록한 호출은 0개입니다. 기록되지 않은 호출의 권한을 확인할 수 없어 이 응답을 받지 않습니다"
-    );
-    // The calls counted: by name and followed by `(`, not a longer name,
-    // a mention or another name.
-    let calls = |s: &str| ts_file_mode_calls(s);
-    assert_eq!(
-        calls("fs.mkdirSync (d); writeFileSync(p, x); appendFileSync(p, y)"),
-        3
-    );
-    assert_eq!(
-        calls("my_mkdirSync(d); $writeFileSync(p); const w = writeFileSync; mk(d, o)"),
-        0
+        "app::save: 원본 TypeScript 함수의 mkdirSync(2번째 줄)가 권한을 `process.argv[3]!`로 주는데 프런트엔드가 그 권한이 어디서 오는지 알아내지 못했습니다. 권한을 확인할 수 없어 이 응답을 받지 않습니다"
     );
 }
 

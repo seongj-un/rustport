@@ -1429,45 +1429,18 @@ impl Passed<'_> {
     }
 }
 
-/// The TypeScript calls that make a file or folder and take a mode.
-const TS_FILE_MODE_CALLS: &[&str] = &["writeFileSync", "appendFileSync", "mkdirSync"];
-
-/// How many of [`TS_FILE_MODE_CALLS`] `source` calls by name
-/// (`mkdirSync(`, `fs.writeFileSync (`): what the frontend must have
-/// recorded at least (issue #43). A call through another name
-/// (`const { mkdirSync: mk } = fs`) is not counted here.
-fn ts_file_mode_calls(source: &str) -> usize {
-    let bytes = source.as_bytes();
-    TS_FILE_MODE_CALLS
-        .iter()
-        .map(|call| {
-            source
-                .match_indices(call)
-                .filter(|(i, _)| {
-                    let after = source[i + call.len()..].trim_start();
-                    (*i == 0 || !is_word_byte(bytes[i - 1])) && after.starts_with('(')
-                })
-                .count()
-        })
-        .sum()
-}
-
 /// TypeScript: the file-making calls whose permission bits the answer's
 /// `rt_` calls do not pass, as the frontend recorded them (issue #41). A
 /// call with no mode asks for nothing; otherwise one of its `names`
 /// (unless the answer binds it to a literal the original does not), or
 /// every one of its `literals` and `parts`. A mode the frontend could not
-/// follow leaves nothing to pass, and fewer records than the source's
-/// calls mean some call went unrecorded: both are refused (issue #43).
+/// follow leaves nothing to pass and is refused (issue #43); `convert`
+/// stops before asking for such a function (issue #45). The frontend
+/// counts the calls from the syntax tree: every call named
+/// `writeFileSync`, `appendFileSync` or `mkdirSync` that is not a project
+/// declaration's has a record, an unresolved one an unknown record.
 fn ts_mode_problems(slot: &Slot, passed: &Passed<'_>) -> Vec<String> {
     let mut problems = Vec::new();
-    let calls = ts_file_mode_calls(&slot.ts_source);
-    if slot.file_modes.len() < calls {
-        problems.push(format!(
-            "원본 TypeScript 함수에는 파일·폴더를 만드는 호출(writeFileSync, appendFileSync, mkdirSync)이 {calls}개 있는데 프런트엔드가 권한을 기록한 호출은 {}개입니다. 기록되지 않은 호출의 권한을 확인할 수 없어 이 응답을 받지 않습니다",
-            slot.file_modes.len()
-        ));
-    }
     for record in &slot.file_modes {
         let Some(mode) = &record.mode else { continue };
         let literals: BTreeSet<u64> = mode.literals.iter().copied().collect();

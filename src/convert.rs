@@ -358,6 +358,7 @@ pub fn convert(options: &ConvertOptions) -> Result<bool, Error> {
     };
     let outside = Outside {
         files: listed(ir::FILE_OPERATION_OUTSIDE_V1),
+        file_modes: listed(ir::FILE_MODE_UNKNOWN),
         local_time: listed(ir::LOCAL_TIME_OUTSIDE_V1),
         std_functions: listed(ir::STD_FUNCTION_OUTSIDE_V1),
     };
@@ -380,6 +381,8 @@ pub fn convert(options: &ConvertOptions) -> Result<bool, Error> {
 struct Outside {
     /// [`ir::FILE_OPERATION_OUTSIDE_V1`].
     files: Vec<String>,
+    /// [`ir::FILE_MODE_UNKNOWN`] (TypeScript, issue #45).
+    file_modes: Vec<String>,
     /// [`ir::LOCAL_TIME_OUTSIDE_V1`] (TypeScript).
     local_time: Vec<String>,
     /// [`ir::STD_FUNCTION_OUTSIDE_V1`] (C).
@@ -388,7 +391,10 @@ struct Outside {
 
 impl Outside {
     fn is_empty(&self) -> bool {
-        self.files.is_empty() && self.local_time.is_empty() && self.std_functions.is_empty()
+        self.files.is_empty()
+            && self.file_modes.is_empty()
+            && self.local_time.is_empty()
+            && self.std_functions.is_empty()
     }
 }
 
@@ -406,8 +412,10 @@ fn stop_outside_v1(
     let files = "v1에서 옮기지 못하는 파일 작업이 있어 모델을 부르지 않고 멈췄습니다(파일 지우기, 이름 바꾸기, 복사 등은 v1 범위 밖)";
     let time = "v1에서 옮기지 못하는 지역 시각·현재 시각이 있어 모델을 부르지 않고 멈췄습니다(런타임의 Date는 UTC만 다룹니다)";
     let std = "C 런타임에 없는 표준 함수가 있어 모델을 부르지 않고 멈췄습니다(rand, scanf, time 등은 v1 범위 밖, docs/convert-c.md)";
+    let modes = "권한이 어디서 오는지 프런트엔드가 알 수 없는 파일·폴더 생성이 있어 모델을 부르지 않고 멈췄습니다(응답의 권한을 확인할 수 없습니다, docs/convert.md)";
     let stopped: Vec<&str> = [
         (files, &outside.files),
+        (modes, &outside.file_modes),
         (time, &outside.local_time),
         (std, &outside.std_functions),
     ]
@@ -429,6 +437,10 @@ fn stop_outside_v1(
     if !outside.std_functions.is_empty() {
         report["std_functions_outside_v1"] = serde_json::json!(outside.std_functions);
     }
+    // Only when there are some, as above (issue #45).
+    if !outside.file_modes.is_empty() {
+        report["file_modes_unknown"] = serde_json::json!(outside.file_modes);
+    }
     if let (Some(report), serde_json::Value::Object(extra)) =
         (report.as_object_mut(), frontend_report(input))
     {
@@ -447,6 +459,7 @@ fn stop_outside_v1(
     for line in outside
         .files
         .iter()
+        .chain(&outside.file_modes)
         .chain(&outside.local_time)
         .chain(&outside.std_functions)
     {

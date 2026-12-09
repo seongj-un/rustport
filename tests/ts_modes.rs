@@ -139,6 +139,19 @@ fn the_frontend_records_where_each_mode_comes_from() {
         ("castEncodingLocal", "none"),
         ("compoundMode", "names=mode literals= parts="),
         ("Vault.constructor", "names= literals=0o700 parts="),
+        // Issue #45: calls from the syntax tree. A project method, a
+        // member of a parameter's type and a field's object are not fs
+        // (no record); a same-named call that resolves nowhere is unknown;
+        // a comment is no call. A call outside the project gives the
+        // project names in it; a computed key or a `mode` accessor is
+        // unknown.
+        ("anyDeps", "names= literals= parts="),
+        ("commented", "names= literals=0o600 parts="),
+        ("parsedMode", "names= literals= parts=text"),
+        ("numberOption", "names= literals= parts=text"),
+        ("computedKey", "names= literals= parts="),
+        ("accessorMode", "names= literals= parts="),
+        ("spreadChain", "names=a literals=0o700 parts="),
         (
             "chain",
             "names=m14,m13,m12,m11,m10,m9,m8,m7,m6,m5,m4,m3,m2,m1,m0 literals=0o700 parts=m0,m1,m10,m11,m12,m13,m2,m3,m4,m5,m6,m7,m8,m9",
@@ -797,6 +810,60 @@ fn answers_are_checked_against_the_records() {
             "let mut mode = 0o755; if secret { mode &= !0o077; } js::rt_mkdir(dir, false, Some(mode)).ok();",
             0,
         ),
+        // Issue #45: same-named calls that are not fs take any answer.
+        ("diskWrite", "disk.write_file_sync(path, \"x\");", 0),
+        ("Store2.save", "self.store.write_file_sync(path, \"x\");", 0),
+        ("Disk.writeFileSync", "let _ = (path, data);", 0),
+        (
+            "commented",
+            "js::rt_write_file(path, \"x\", Some(0o600)).ok();",
+            0,
+        ),
+        ("commented", "js::rt_write_file(path, \"x\", None).ok();", 1),
+        // A same-named call that resolves nowhere: unknown.
+        ("anyDeps", "js::rt_write_file(path, \"x\", None).ok();", 1),
+        (
+            "anyDeps",
+            "js::rt_write_file(path, \"x\", Some(0o600)).ok();",
+            1,
+        ),
+        // A call outside the project: the project names in it.
+        ("parsedMode", "js::rt_mkdir(dir, false, None).ok();", 1),
+        (
+            "parsedMode",
+            "js::rt_mkdir(dir, false, Some(0o700)).ok();",
+            1,
+        ),
+        (
+            "parsedMode",
+            "js::rt_mkdir(dir, false, Some(u32::from_str_radix(text, 8).unwrap())).ok();",
+            0,
+        ),
+        ("numberOption", "js::rt_mkdir(dir, true, None).ok();", 1),
+        (
+            "numberOption",
+            "js::rt_mkdir(dir, true, Some(text.parse::<u32>().unwrap())).ok();",
+            0,
+        ),
+        // A computed key or a `mode` accessor: unknown.
+        ("computedKey", "js::rt_mkdir(dir, false, None).ok();", 1),
+        (
+            "computedKey",
+            "js::rt_mkdir(dir, false, Some(0o700)).ok();",
+            1,
+        ),
+        (
+            "accessorMode",
+            "js::rt_mkdir(dir, false, Some(0o700)).ok();",
+            1,
+        ),
+        // Spreads of a member at every level.
+        ("spreadChain", "js::rt_mkdir(dir, false, None).ok();", 1),
+        (
+            "spreadChain",
+            "js::rt_mkdir(dir, false, Some(0o700)).ok();",
+            0,
+        ),
         // An alias chain: followed once per name.
         ("chain", "js::rt_mkdir(dir, false, None).ok();", 1),
         (
@@ -827,6 +894,46 @@ fn answers_are_checked_against_the_records() {
             "권한을 `process.argv[3]!`로 주는데 프런트엔드가 그 권한이 어디서 오는지 알아내지 못했습니다"
         ),
         "{modes:?}"
+    );
+}
+
+/// Issue #45: a mode the frontend cannot follow, and an `fs` function not
+/// called by a name it follows, are marked so that `convert` stops before
+/// any model call; same-named project calls, comments and type
+/// annotations are not.
+#[test]
+fn unknown_modes_and_unfollowed_fs_functions_stop_the_conversion() {
+    let source = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ts/modes/src/modes.ts"),
+    )
+    .unwrap();
+    let marked: Vec<String> = program()
+        .unsupported
+        .iter()
+        .filter(|u| {
+            u.construct.starts_with(rustport::ir::FILE_MODE_UNKNOWN)
+                || u.construct
+                    .starts_with(rustport::ir::FILE_OPERATION_OUTSIDE_V1)
+        })
+        .map(|u| {
+            let line = source.lines().nth(u.line as usize - 1).unwrap().trim();
+            format!("{}: {line}", u.construct)
+        })
+        .collect();
+    assert_eq!(
+        marked,
+        [
+            "file mode source unknown (mkdirSync): mkdirSync(dir, process.argv[3]!);",
+            "file mode source unknown (writeFileSync): deps.writeFileSync(path, \"x\");",
+            "file mode source unknown (mkdirSync): mkdirSync(dir, { [key]: 0o700 });",
+            "file mode source unknown (mkdirSync): mkdirSync(dir, {",
+            "file operation outside the v1 range (fs[\"mkdirSync\"]): fs[\"mkdirSync\"](dir, { mode: 0o700 });",
+            "file operation outside the v1 range (mkdirSync as a value): (0, fs.mkdirSync)(dir, { mode: 0o700 });",
+            "file operation outside the v1 range (typeof mkdirSync): export function typedParameter(dir: string, mk: typeof fs.mkdirSync): void {",
+            "file operation outside the v1 range (writeFileSync as a value): [writeFileSync].forEach((w) => w);",
+            "file operation outside the v1 range (mkdirSync as a value): return { mkdirSync };",
+            "file operation outside the v1 range (writeFileSync as a value): let w = fs.writeFileSync;",
+        ]
     );
 }
 

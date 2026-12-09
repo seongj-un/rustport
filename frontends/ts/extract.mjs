@@ -450,8 +450,16 @@ function markFileOperation(call) {
   markFileOperationOnce(call, name);
 }
 
+/** A file-making call whose permission bits the frontend cannot follow
+ * (issue #45): convert stops before any model call, since no answer
+ * could be checked. */
+const FILE_MODE_UNKNOWN = "file mode source unknown";
+
 function markFileOperationOnce(node, name) {
-  const construct = `${FILE_OPERATION_OUTSIDE_V1} (${name})`;
+  markOnce(node, `${FILE_OPERATION_OUTSIDE_V1} (${name})`);
+}
+
+function markOnce(node, construct) {
   const span = spanOf(node);
   const file = relOf(node.getSourceFile());
   if (unsupported.some((u) => u.file === file && u.line === span.line && u.column === span.column && u.construct === construct)) return;
@@ -475,6 +483,49 @@ function markUmaskValue(node) {
   while (ts.isParenthesizedExpression(outer.parent) || ts.isNonNullExpression(outer.parent)) outer = outer.parent;
   if (ts.isCallExpression(outer.parent) && outer.parent.expression === outer) return;
   markFileOperationOnce(node, "process.umask");
+}
+
+/** Marks a `node:fs` function that makes a file or folder where it is not
+ * called by a name the frontend follows (issue #45): `fs["mkdirSync"](..)`,
+ * `(0, fs.mkdirSync)(..)`, passed or stored as a value (outside a `const`
+ * alias), or the type of a parameter (`mk: typeof fs.mkdirSync`). Its
+ * calls cannot be recorded, so the conversion stops before any model
+ * call. Walks every node of a project file ([`moduleOf`]). */
+function markFsWriteValue(node) {
+  if (ts.isTypeQueryNode(node)) {
+    const n = node.exprName;
+    const name = ts.isQualifiedName(n) ? (fsModule(n.left) ? n.right.text : undefined) : fsFunctionOf(n, 0);
+    if (name !== undefined && MODE_CALLS.has(name)) markFileOperationOnce(node, `typeof ${name}`);
+    return;
+  }
+  if (ts.isElementAccessExpression(node) && fsModule(node.expression)) {
+    const key = node.argumentExpression;
+    if (!ts.isStringLiteralLike(key)) markFileOperationOnce(node, "fs[...]");
+    else if (MODE_CALLS.has(key.text)) markFileOperationOnce(node, `fs["${key.text}"]`);
+    return;
+  }
+  if (!ts.isPropertyAccessExpression(node) && !ts.isIdentifier(node)) return;
+  if (ts.isIdentifier(node)) {
+    const p = node.parent;
+    // `{ mkdirSync }`: the imported function as a property value.
+    if (ts.isShorthandPropertyAssignment(p)) {
+      const decl = declarationOf(checker.getShorthandAssignmentValueSymbol(p));
+      const name = decl !== undefined && ts.isImportSpecifier(decl) && fsImport(decl) ? (decl.propertyName ?? decl.name).text : undefined;
+      if (name !== undefined && MODE_CALLS.has(name)) markFileOperationOnce(node, `${name} as a value`);
+      return;
+    }
+    if (ts.isImportSpecifier(p) || ts.isBindingElement(p) || ts.isImportClause(p) || ts.isNamespaceImport(p)
+      || ts.isTypeQueryNode(p) || ts.isQualifiedName(p) || p.name === node) return;
+  }
+  const name = fsFunctionOf(node, 0);
+  if (name === undefined || !MODE_CALLS.has(name)) return;
+  let outer = node;
+  while (ts.isParenthesizedExpression(outer.parent) || ts.isNonNullExpression(outer.parent)) outer = outer.parent;
+  const p = outer.parent;
+  if (ts.isCallExpression(p) && p.expression === outer) return;
+  if (ts.isVariableDeclaration(p) && p.initializer === outer && ts.isIdentifier(p.name)
+    && ts.isVariableDeclarationList(p.parent) && (p.parent.flags & ts.NodeFlags.Const) !== 0) return;
+  markFileOperationOnce(node, `${name} as a value`);
 }
 
 /** Whether `e` is `process.<member>` on Node's global `process` (not a
@@ -1039,15 +1090,22 @@ function fileModesOf(body) {
   const records = [];
   const visit = (node) => {
     if (ts.isCallExpression(node)) {
-      const name = fsFunctionName(node);
+      const fsName = fsFunctionName(node);
+      const name = fsName ?? unresolvedModeCall(node);
       if (name !== undefined && MODE_CALLS.has(name)) {
         const arg = node.arguments[MODE_CALLS.get(name)];
-        const mode = arg === undefined ? undefined : optionMode(arg, name === "mkdirSync", 0, new Set());
+        let mode;
+        if (fsName === undefined) mode = unknownMode();
+        else if (arg !== undefined) mode = optionMode(arg, name === "mkdirSync", 0, new Set());
+        const recorded = mode === undefined ? null : recordedMode(mode);
+        if (recorded !== null && recorded.names.length + recorded.literals.length + recorded.parts.length === 0) {
+          markOnce(node, `${FILE_MODE_UNKNOWN} (${name})`);
+        }
         records.push({
           call: name,
           line: spanOf(node).line,
           options: arg === undefined ? null : [...arg.getText().replace(/\s+/g, " ")].slice(0, EXCERPT_CHARS).join(""),
-          mode: mode === undefined ? null : recordedMode(mode),
+          mode: recorded,
         });
       }
     }
@@ -1055,6 +1113,28 @@ function fileModesOf(body) {
   };
   for (const node of [].concat(body ?? [])) visit(node);
   return records;
+}
+
+/** Whether the name `id` resolves to a declaration in a project file (a
+ * project function or method, or a member of a parameter's type). */
+function projectDeclared(id) {
+  const target = targetSymbol(checker.getSymbolAtLocation(id));
+  const decl = target?.valueDeclaration ?? target?.declarations?.[0];
+  return decl !== undefined && isProjectFile(decl.getSourceFile());
+}
+
+/** The name of a call named like a [`MODE_CALLS`] function that is not
+ * `node:fs`'s and resolves to no project declaration either
+ * (`deps.writeFileSync(..)` on `deps: any`): it may make a file with a
+ * mode no one can follow (issue #45). A project method or a member of a
+ * parameter's type (`disk.writeFileSync`, `deps: { writeFileSync(..):
+ * void }`) is not fs and is left out; comments, strings and type
+ * annotations are no calls. */
+function unresolvedModeCall(call) {
+  const callee = bare(call.expression);
+  const id = ts.isIdentifier(callee) ? callee : ts.isPropertyAccessExpression(callee) ? callee.name : undefined;
+  if (id === undefined || !MODE_CALLS.has(id.text) || projectDeclared(id)) return undefined;
+  return id.text;
 }
 
 /* Every function below returns undefined only where the call is proven to
@@ -1228,11 +1308,23 @@ function optionMode(e, mkdir, depth, seen) {
         found = joinSame(m, nameMode(p.name, checker.getShorthandAssignmentValueSymbol(p), depth + 1, seen, valueMode, false)) || found;
       } else if (ts.isSpreadAssignment(p)) {
         found = joinSame(m, follow(p.expression, depth + 1, seen)) || found;
+      } else if (computedOrModeAccessor(p)) {
+        // `{ [key]: 0o700 }`, `get mode() { .. }`: unknown (issue #45).
+        found = joinSame(m, unknownMode()) || found;
       }
     }
     return found ? m : undefined;
   }
   return shapeMode(e, depth, seen, follow, true);
+}
+
+/** An object literal member whose key is computed (`[key]: 0o700`), or an
+ * accessor named `mode`: either may give a mode the frontend cannot read. */
+function computedOrModeAccessor(p) {
+  const accessor = ts.isGetAccessorDeclaration(p) || ts.isSetAccessorDeclaration(p);
+  if (!accessor && !ts.isPropertyAssignment(p)) return false;
+  if (ts.isComputedPropertyName(p.name)) return true;
+  return accessor && p.name.text === "mode";
 }
 
 /* [`optionMode`] for each call kind, as functions of their own: the cache
@@ -1299,17 +1391,23 @@ function shapeMode(e, depth, seen, follow, options) {
     m.from.add("member");
     const symbol = checker.getSymbolAtLocation(e.name);
     const decl = symbol?.valueDeclaration;
-    if (decl !== undefined && isProjectFile(decl.getSourceFile()) && !seen.has(decl)) {
+    if (decl !== undefined && isProjectFile(decl.getSourceFile()) && !seen.has(decl) && ts.isPropertyAssignment(decl)) {
+      // Cached like a name (issue #45): spreads of `p.a` at every level
+      // would follow each initializer again.
       const next = new Set(seen).add(decl);
-      if (ts.isPropertyAssignment(decl)) joinSame(m, follow(decl.initializer, depth + 1, next));
+      joinSame(m, cachedMode(decl, follow, () => follow(decl.initializer, depth + 1, next)));
     }
     return m;
   }
+  // A project function stands by its name (`makeOptions()`); a call
+  // outside the project (`parseInt(text, 8)`, `Number(text)`) has a name
+  // no answer can pass, so the project names in it are its parts, and with
+  // none it is unknown (issue #45).
   if (ts.isCallExpression(e)) {
     const callee = bare(e.expression);
-    const name = ts.isIdentifier(callee) ? callee.text : ts.isPropertyAccessExpression(callee) ? callee.name.text : undefined;
-    if (name !== undefined) {
-      m.names.add(name);
+    const id = ts.isIdentifier(callee) ? callee : ts.isPropertyAccessExpression(callee) ? callee.name : undefined;
+    if (id !== undefined && projectDeclared(id)) {
+      m.names.add(id.text);
       m.from.add("call");
       return m;
     }
@@ -1377,11 +1475,16 @@ function nameMode(id, symbol, depth, seen, follow, options) {
  * does the same as options (an options object passed whole, issue #35);
  * as the bits themselves its name is needed (issue #31). A parameter, a
  * destructured name or anything else stands by its name alone. */
-const declarationModes = new Map();
 function declarationMode(decl, target, depth, seen, follow, options) {
+  return cachedMode(decl, follow, () => followDeclaration(decl, target, depth, seen, follow, options));
+}
+
+/** What `compute` gives for `decl` and `follow`, worked out once. */
+const declarationModes = new Map();
+function cachedMode(decl, follow, compute) {
   let byFollower = declarationModes.get(decl);
   if (byFollower === undefined) declarationModes.set(decl, (byFollower = new Map()));
-  if (!byFollower.has(follow)) byFollower.set(follow, followDeclaration(decl, target, depth, seen, follow, options));
+  if (!byFollower.has(follow)) byFollower.set(follow, compute());
   return byFollower.get(follow);
 }
 
@@ -1685,6 +1788,11 @@ function moduleOf(rel) {
     }
   }
   topLevelBodies.push(topLevel);
+  const markValues = (node) => {
+    markFsWriteValue(node);
+    ts.forEachChild(node, markValues);
+  };
+  markValues(sf);
   const modes = fileModesOf(statements);
   if (modes.length > 0) module.file_modes = modes;
   return module;

@@ -299,6 +299,103 @@ export class Vault {
   }
 }
 
+// Issue #45: calls counted from the syntax tree. Same-named calls that
+// resolve to the project are not fs; ones that resolve nowhere are
+// unknown. Comments and type annotations are no calls:
+// mkdirSync(dir) writeFileSync(path, "x")
+export class Disk {
+  writeFileSync(path: string, data: string): void {
+    void path;
+    void data;
+  }
+}
+
+export function injected(path: string, deps: { writeFileSync(p: string, d: string): void }): void {
+  deps.writeFileSync(path, "x");
+}
+
+export function diskWrite(path: string, disk: Disk): void {
+  disk.writeFileSync(path, "x");
+}
+
+export class Store2 {
+  store: Disk = new Disk();
+  save(path: string): void {
+    this.store.writeFileSync(path, "x");
+  }
+}
+
+export function anyDeps(path: string, deps: any): void {
+  deps.writeFileSync(path, "x");
+}
+
+export function commented(path: string): void {
+  // mkdirSync(path) is not needed here
+  writeFileSync(path, "x", { mode: 0o600 });
+}
+
+// A call outside the project: the project names in it.
+export function parsedMode(dir: string, text: string): void {
+  mkdirSync(dir, parseInt(text, 8));
+}
+
+export function numberOption(dir: string, text: string): void {
+  mkdirSync(dir, { recursive: true, mode: Number(text) });
+}
+
+// A computed key or a `mode` accessor: unknown.
+export function computedKey(dir: string, key: string): void {
+  mkdirSync(dir, { [key]: 0o700 });
+}
+
+export function accessorMode(dir: string): void {
+  mkdirSync(dir, {
+    get mode() {
+      return 0o700;
+    },
+  });
+}
+
+// `fs` functions not called by a name: outside v1.
+export function elementCall(dir: string): void {
+  fs["mkdirSync"](dir, { mode: 0o700 });
+}
+
+export function commaCall(dir: string): void {
+  (0, fs.mkdirSync)(dir, { mode: 0o700 });
+}
+
+export function typedParameter(dir: string, mk: typeof fs.mkdirSync): void {
+  mk(dir, { mode: 0o700 });
+}
+
+export function passedValue(paths: string[]): void {
+  paths.forEach((p) => p);
+  [writeFileSync].forEach((w) => w);
+}
+
+export function storedValue(): { mkdirSync: unknown } {
+  return { mkdirSync };
+}
+
+export function letAlias(path: string): void {
+  let w = fs.writeFileSync;
+  w(path, "x", { mode: 0o600 });
+}
+
+// Spreads of a member at every level: each initializer followed once.
+export function spreadChain(dir: string): void {
+  const p0 = { a: { mode: 0o700 } };
+  const p1 = { a: { ...p0.a, ...p0.a, ...p0.a, ...p0.a, ...p0.a, ...p0.a, ...p0.a, ...p0.a, ...p0.a, ...p0.a, ...p0.a, ...p0.a } };
+  const p2 = { a: { ...p1.a, ...p1.a, ...p1.a, ...p1.a, ...p1.a, ...p1.a, ...p1.a, ...p1.a, ...p1.a, ...p1.a, ...p1.a, ...p1.a } };
+  const p3 = { a: { ...p2.a, ...p2.a, ...p2.a, ...p2.a, ...p2.a, ...p2.a, ...p2.a, ...p2.a, ...p2.a, ...p2.a, ...p2.a, ...p2.a } };
+  const p4 = { a: { ...p3.a, ...p3.a, ...p3.a, ...p3.a, ...p3.a, ...p3.a, ...p3.a, ...p3.a, ...p3.a, ...p3.a, ...p3.a, ...p3.a } };
+  const p5 = { a: { ...p4.a, ...p4.a, ...p4.a, ...p4.a, ...p4.a, ...p4.a, ...p4.a, ...p4.a, ...p4.a, ...p4.a, ...p4.a, ...p4.a } };
+  const p6 = { a: { ...p5.a, ...p5.a, ...p5.a, ...p5.a, ...p5.a, ...p5.a, ...p5.a, ...p5.a, ...p5.a, ...p5.a, ...p5.a, ...p5.a } };
+  const p7 = { a: { ...p6.a, ...p6.a, ...p6.a, ...p6.a, ...p6.a, ...p6.a, ...p6.a, ...p6.a, ...p6.a, ...p6.a, ...p6.a, ...p6.a } };
+  mkdirSync(dir, p7.a);
+}
+
 // Each name assigned three more times: followed once per name, or 4^14
 // walks.
 export function chain(dir: string, n: number): void {
