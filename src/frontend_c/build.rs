@@ -707,6 +707,7 @@ pub fn program(units: &[Unit], sources: &BTreeMap<String, String>, c_files: &[St
             items: list,
             statements: Vec::new(),
             main_guard: None,
+            file_modes: Vec::new(),
         });
     }
     let entry = modules
@@ -1028,6 +1029,7 @@ impl Builder<'_> {
                     observed_returns: Vec::new(),
                     decorators,
                     machine_translation: None,
+                    file_modes: Vec::new(),
                 }))
             }
             "VarDecl" => {

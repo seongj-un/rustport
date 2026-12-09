@@ -129,6 +129,10 @@ pub struct Slot {
     pub ts_source: String,
     /// The TypeScript code writes files, so the Rust code may.
     pub writes_files: bool,
+    /// TypeScript: the file-making calls of the code and where their
+    /// permission bits come from, as the frontend recorded them (issue
+    /// #41); the answer's `rt_` calls must pass them.
+    pub file_modes: Vec<ir::FileMode>,
     /// A body the rules wrote; such slots never go to the model.
     pub rule_body: Option<String>,
 }
@@ -806,6 +810,7 @@ impl Gen<'_> {
                 signature: Some("pub fn module_init()".into()),
                 unmapped: None,
                 writes_files: writes_files(&source, self.python),
+                file_modes: module.file_modes.clone(),
                 ts_source: source,
                 rule_body: None,
             });
@@ -824,6 +829,7 @@ impl Gen<'_> {
                 signature: Some("pub fn main_guard()".into()),
                 unmapped: None,
                 writes_files: writes_files(&guard.source, true),
+                file_modes: Vec::new(),
                 ts_source: guard.source.clone(),
                 rule_body: None,
             });
@@ -911,6 +917,7 @@ impl Gen<'_> {
                 observed_returns: vec![],
                 decorators: vec![],
                 machine_translation: None,
+                file_modes: vec![],
             };
             let slot =
                 self.function_slot(module, rust_mod, None, &name, &f, SlotKind::Function, None);
@@ -979,6 +986,7 @@ impl Gen<'_> {
             unmapped,
             ts_source: c.snippet.source.clone(),
             writes_files: false,
+            file_modes: Vec::new(),
             rule_body,
         });
     }
@@ -1119,6 +1127,7 @@ impl Gen<'_> {
             unmapped: None,
             ts_source: class.snippet.source.clone(),
             writes_files: false,
+            file_modes: Vec::new(),
             rule_body: Some(body),
         });
         true
@@ -1197,6 +1206,7 @@ impl Gen<'_> {
             unmapped: None,
             ts_source: class.snippet.source.clone(),
             writes_files: false,
+            file_modes: Vec::new(),
             rule_body,
         });
     }
@@ -1281,6 +1291,7 @@ impl Gen<'_> {
             signature,
             unmapped,
             writes_files: writes_files(&f.snippet.source, self.python),
+            file_modes: f.file_modes.clone(),
             ts_source: f.snippet.source.clone(),
             rule_body: None,
         }
