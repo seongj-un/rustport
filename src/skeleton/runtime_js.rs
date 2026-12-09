@@ -547,19 +547,32 @@ pub fn read_stdin_utf8() -> std::io::Result<String> {
     Ok(decode(bytes))
 }
 
-/// `fs.writeFileSync(path, content)`. Every function here that changes
-/// files has a name of its own starting with `rt_`, which no project name
-/// takes: only functions whose TypeScript code changes files may call them.
-pub fn rt_write_file(path: &str, content: &str) -> std::io::Result<()> {
-    std::fs::write(path, content).map_err(|e| node_io_error(e, path, "open"))
+/// `fs.writeFileSync(path, content)`, and with `{ mode }` (`Some(0o600)`):
+/// the permission bits of a file it makes (the umask applies, as in Node;
+/// a file that exists keeps its bits). `None` is Node's default 0o666.
+/// Every function here that changes files has a name of its own starting
+/// with `rt_`, which no project name takes: only functions whose
+/// TypeScript code changes files may call them.
+pub fn rt_write_file(path: &str, content: &str, mode: Option<u32>) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(mode.unwrap_or(0o666))
+        .open(path)
+        .and_then(|mut file| file.write_all(content.as_bytes()))
+        .map_err(|e| node_io_error(e, path, "open"))
 }
 
 /// `fs.appendFileSync(path, content)`: adds to the end, making the file
-/// when it is missing.
-pub fn rt_append_file(path: &str, content: &str) -> std::io::Result<()> {
+/// when it is missing, with `mode` as in [`rt_write_file`].
+pub fn rt_append_file(path: &str, content: &str, mode: Option<u32>) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
     std::fs::OpenOptions::new()
         .append(true)
         .create(true)
+        .mode(mode.unwrap_or(0o666))
         .open(path)
         .and_then(|mut file| file.write_all(content.as_bytes()))
         .map_err(|e| node_io_error(e, path, "open"))
@@ -567,16 +580,20 @@ pub fn rt_append_file(path: &str, content: &str) -> std::io::Result<()> {
 
 /// `fs.mkdirSync(path)` (`recursive` false) and `fs.mkdirSync(path, {
 /// recursive: true })`, which also makes the missing parents and takes a
-/// folder that exists. Errors read like Node's (`EEXIST: file already
-/// exists, mkdir 'd'`). The folder name Node returns with `recursive` is
-/// outside v1.
-pub fn rt_mkdir(path: &str, recursive: bool) -> std::io::Result<()> {
+/// folder that exists. `mode` (`{ mode: 0o700 }` or `mkdirSync(path,
+/// 0o700)`) is the permission bits of every folder it makes, parents too,
+/// as in Node; the umask applies. `None` is Node's default 0o777. Errors
+/// read like Node's (`EEXIST: file already exists, mkdir 'd'`). The folder
+/// name Node returns with `recursive` is outside v1.
+pub fn rt_mkdir(path: &str, recursive: bool, mode: Option<u32>) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
     let made = if path.is_empty() {
         Err(std::io::Error::from(std::io::ErrorKind::NotFound))
-    } else if recursive {
-        std::fs::create_dir_all(path)
     } else {
-        std::fs::create_dir(path)
+        std::fs::DirBuilder::new()
+            .recursive(recursive)
+            .mode(mode.unwrap_or(0o777))
+            .create(path)
     };
     made.map_err(|e| node_io_error(e, path, "mkdir"))
 }
@@ -622,7 +639,7 @@ mod tests {
         let dir = std::env::temp_dir();
         let dir = dir.to_str().unwrap();
         assert_eq!(
-            rt_write_file(dir, "x").unwrap_err().to_string(),
+            rt_write_file(dir, "x", None).unwrap_err().to_string(),
             format!("EISDIR: illegal operation on a directory, open '{dir}'")
         );
     }
@@ -635,10 +652,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path().to_str().unwrap();
         let at = |rel: &str| format!("{base}/{rel}");
-        rt_write_file(&at("f"), "x").unwrap();
-        rt_mkdir(&at("d"), false).unwrap();
-        rt_append_file(&at("a.txt"), "one\n").unwrap();
-        rt_append_file(&at("a.txt"), "two\n").unwrap();
+        rt_write_file(&at("f"), "x", None).unwrap();
+        rt_mkdir(&at("d"), false, None).unwrap();
+        rt_append_file(&at("a.txt"), "one\n", None).unwrap();
+        rt_append_file(&at("a.txt"), "two\n", None).unwrap();
         assert_eq!(read_file_utf8(&at("a.txt")).unwrap(), "one\ntwo\n");
         let failed = |e: std::io::Error| e.to_string().replace(&format!("{base}/"), "");
         for (rel, want) in [
@@ -650,7 +667,7 @@ mod tests {
             ("f/a.txt", "ENOTDIR: not a directory, open 'f/a.txt'"),
         ] {
             assert_eq!(
-                failed(rt_append_file(&at(rel), "x").unwrap_err()),
+                failed(rt_append_file(&at(rel), "x", None).unwrap_err()),
                 want,
                 "{rel}"
             );
@@ -676,7 +693,7 @@ mod tests {
             ("f/q", true, Some("ENOTDIR: not a directory, mkdir 'f/q'")),
             ("u/v/", true, None),
         ] {
-            let made = rt_mkdir(&at(rel), recursive);
+            let made = rt_mkdir(&at(rel), recursive, None);
             assert_eq!(
                 made.map_err(failed).err().as_deref(),
                 want,
@@ -687,10 +704,47 @@ mod tests {
         assert!(std::path::Path::new(&at("u/v")).is_dir());
         for recursive in [false, true] {
             assert_eq!(
-                rt_mkdir("", recursive).unwrap_err().to_string(),
+                rt_mkdir("", recursive, None).unwrap_err().to_string(),
                 "ENOENT: no such file or directory, mkdir ''"
             );
         }
+    }
+
+    /// `{ mode }` as Node 26.12.1 applied it (umask 002 there; 0o600 and
+    /// 0o700 have no bits a usual umask takes away): a file it makes gets
+    /// the mode, a file that exists keeps its bits, and recursive
+    /// `mkdirSync` gives every folder it makes the mode. Without a mode the
+    /// bits are what a plain create gives under this process's umask.
+    #[test]
+    fn mode_bits_apply_like_node() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().to_str().unwrap();
+        let at = |rel: &str| format!("{base}/{rel}");
+        let bits = |rel: &str| std::fs::metadata(at(rel)).unwrap().permissions().mode() & 0o777;
+        rt_write_file(&at("w600"), "x", Some(0o600)).unwrap();
+        assert_eq!(bits("w600"), 0o600);
+        rt_write_file(&at("w600"), "y", Some(0o644)).unwrap();
+        assert_eq!(bits("w600"), 0o600);
+        assert_eq!(read_file_utf8(&at("w600")).unwrap(), "y");
+        rt_append_file(&at("a600"), "x", Some(0o600)).unwrap();
+        assert_eq!(bits("a600"), 0o600);
+        rt_mkdir(&at("d700"), false, Some(0o700)).unwrap();
+        assert_eq!(bits("d700"), 0o700);
+        rt_mkdir(&at("r/s/t"), true, Some(0o700)).unwrap();
+        for rel in ["r", "r/s", "r/s/t"] {
+            assert_eq!(bits(rel), 0o700, "{rel}");
+        }
+        // Defaults: 0o666 and 0o777 under the umask, as a plain create.
+        std::fs::write(at("plain"), "x").unwrap();
+        std::fs::create_dir(at("plain-d")).unwrap();
+        rt_write_file(&at("wdef"), "x", None).unwrap();
+        rt_append_file(&at("adef"), "x", None).unwrap();
+        rt_mkdir(&at("ddef/e"), true, None).unwrap();
+        assert_eq!(bits("wdef"), bits("plain"));
+        assert_eq!(bits("adef"), bits("plain"));
+        assert_eq!(bits("ddef"), bits("plain-d"));
+        assert_eq!(bits("ddef/e"), bits("plain-d"));
     }
 
     #[test]

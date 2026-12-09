@@ -616,24 +616,52 @@ fn file_operations_outside_v1_stop_before_any_model_call() {
     fs::create_dir_all(ts.join("src")).unwrap();
     fs::write(
         ts.join("src/main.ts"),
-        "import { unlinkSync, writeFileSync } from \"node:fs\";\nimport * as fs from \"node:fs\";\n\nexport function clean(p: string): void {\n  writeFileSync(p, \"x\");\n  unlinkSync(p);\n  fs.renameSync(p, p + \".old\");\n}\n\nclean(process.argv[2]);\n",
+        "import { unlinkSync, writeFileSync } from \"node:fs\";\nimport * as fs from \"node:fs\";\n\nexport function clean(p: string): void {\n  writeFileSync(p, \"x\", { mode: 0o600 });\n  unlinkSync(p);\n  fs.renameSync(p, p + \".old\");\n  fs.writeSync(1, \"out\\n\");\n  fs.writeSync(process.stderr.fd, \"err\\n\");\n  const fd = fs.openSync(p, \"a\");\n  fs.writeSync(fd, \"x\");\n  process.umask(0o077);\n}\n\nclean(process.argv[2]);\n",
     )
     .unwrap();
     let py = dir.path().join("py");
     fs::create_dir_all(py.join("src")).unwrap();
     fs::write(
         py.join("src/main.py"),
-        "import sys\nfrom pathlib import Path\n\n\nclass Shop:\n    def touch(self) -> None:\n        pass\n\n\ndef clean(name: str, shop: Shop) -> None:\n    p = Path(name)\n    p.write_text(\"x\")\n    (p / \"a\").mkdir(parents=True, exist_ok=True)\n    p.unlink()\n    Path(name).touch()\n    shop.touch()\n\n\nif __name__ == \"__main__\":\n    clean(sys.argv[1], Shop())\n    Shop().touch()\n    old = Path(sys.argv[1])\n    old.rename(sys.argv[1] + \".old\")\n",
+        "import os\nimport sys\nfrom pathlib import Path\n\nSTALE = Path(\"ledger.lock\")\nif STALE.exists():\n    STALE.unlink()\n\n\nclass Shop:\n    def touch(self) -> None:\n        pass\n\n\ndef opener(path: str, flags: int) -> int:\n    return os.open(path, flags, 0o600)\n\n\ndef clean(name: str, shop: Shop) -> None:\n    STALE.rename(name + \".lock\")\n    os.umask(0o077)\n    os.makedirs(name, mode=0o700, exist_ok=True)\n    p = Path(name)\n    p.write_text(\"x\")\n    (p / \"a\").mkdir(parents=True, exist_ok=True)\n    p.unlink()\n    Path(name).touch()\n    shop.touch()\n    d = Path(name)\n    for q in d.iterdir():\n        q.chmod(0o600)\n    for p in [\"a-b\", \"c-d\"]:\n        print(p.replace(\"-\", \"_\"))\n\n\nif __name__ == \"__main__\":\n    clean(sys.argv[1], Shop())\n    Shop().touch()\n    old = Path(sys.argv[1])\n    old.rename(sys.argv[1] + \".old\")\n    path = Path(sys.argv[1])\n    path = path.read_text().strip()\n    print(path.replace(\"\\t\", \" \"))\n    with open(sys.argv[1], \"a\", opener=opener) as f:\n        f.write(\"x\")\n    with open(sys.argv[1], \"a\", opener=None) as f:\n        f.write(\"y\")\n",
     )
     .unwrap();
     let replay = dir.path().join("empty-replay");
     fs::create_dir_all(&replay).unwrap();
     for (project, lang, calls) in [
-        (&ts, "ts", vec!["(unlinkSync)", "(renameSync)"]),
+        // `writeSync` to a descriptor from `openSync`, not to 1 or
+        // `process.stderr.fd`; `writeFileSync` with a mode is v1.
+        (
+            &ts,
+            "ts",
+            vec![
+                "(unlinkSync)",
+                "(renameSync)",
+                "(openSync)",
+                "(writeSync)",
+                "(process.umask)",
+            ],
+        ),
         (
             &py,
             "python",
-            vec!["(Path.unlink)", "(Path.touch)", "(Path.rename)"],
+            // `STALE.unlink()` at the top level, `p.unlink()` in a
+            // function, `q.chmod` on an `iterdir()` item; not `.replace`
+            // on a name rebound to a str (in a `for` and in the guard).
+            // `os.umask`, `os.open` and `open(.., opener=f)`; not
+            // `opener=None` or `os.makedirs(.., mode=)`. `STALE.rename` in
+            // a function: a module path constant.
+            vec![
+                "(Path.unlink)",
+                "(Path.unlink)",
+                "(Path.touch)",
+                "(Path.rename)",
+                "(Path.rename)",
+                "(Path.chmod)",
+                "(os.umask)",
+                "(os.open)",
+                "(open with opener)",
+            ],
         ),
     ] {
         let out = dir.path().join(format!("{lang}-out"));
@@ -680,6 +708,7 @@ fn file_operations_outside_v1_stop_before_any_model_call() {
                 "{line}"
             );
             assert!(!line.to_lowercase().contains("shop"), "{line}");
+            assert!(!line.contains("replace"), "{line}");
         }
         let skeleton = rustport()
             .args(["convert"])

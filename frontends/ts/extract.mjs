@@ -395,18 +395,46 @@ const FILE_CHANGES_OUTSIDE_V1 = new Set([
   "cpSync", "cp", "truncateSync", "truncate", "symlinkSync", "symlink", "linkSync", "link", "chmodSync", "chmod",
   "utimesSync", "utimes", "mkdtempSync", "mkdtemp", "createWriteStream", "writeSync", "writeFile", "appendFile",
   "mkdir",
+  // Raw descriptors (issue #21): the runtime has no open file handles.
+  "openSync", "open",
 ]);
 const FILE_OPERATION_OUTSIDE_V1 = "file operation outside the v1 range";
 
-/** Marks `call` when it changes files in a way v1 cannot (once per call). */
+/** Marks `call` when it changes files in a way v1 cannot (once per call).
+ * `fs.writeSync(1 | 2 | process.stdout.fd | process.stderr.fd, s)` is
+ * output (`js::stdout_write`/`js::stderr_write`), not a file change.
+ * `process.umask(...)` changes the mode of every file made later in the
+ * process: the runtime takes a `mode` per call instead. */
 function markFileOperation(call) {
-  const name = fsFunctionName(call);
-  if (name === undefined || !FILE_CHANGES_OUTSIDE_V1.has(name)) return;
+  let name = fsFunctionName(call);
+  if (name === "writeSync" && writesStandardStream(call.arguments[0])) return;
+  if (name === undefined && isGlobalProcess(call.expression, "umask")) name = "process.umask";
+  else if (name === undefined || !FILE_CHANGES_OUTSIDE_V1.has(name)) return;
   const construct = `${FILE_OPERATION_OUTSIDE_V1} (${name})`;
   const span = spanOf(call);
   const file = relOf(call.getSourceFile());
   if (unsupported.some((u) => u.file === file && u.line === span.line && u.column === span.column && u.construct === construct)) return;
   markUnsupported(call, construct);
+}
+
+/** Whether `e` is `process.<member>` on Node's global `process` (not a
+ * project name `process`). */
+function isGlobalProcess(e, member) {
+  if (e === undefined || !ts.isPropertyAccessExpression(e) || e.name.text !== member) return false;
+  const base = e.expression;
+  if (!ts.isIdentifier(base) || base.text !== "process") return false;
+  const decl = declarationOf(checker.getSymbolAtLocation(base));
+  return decl === undefined || !isProjectFile(decl.getSourceFile());
+}
+
+/** Whether a `writeSync` descriptor is standard output or error: the
+ * literal 1 or 2, or `process.stdout.fd`/`process.stderr.fd`. */
+function writesStandardStream(fd) {
+  if (fd === undefined) return false;
+  while (ts.isParenthesizedExpression(fd)) fd = fd.expression;
+  if (ts.isNumericLiteral(fd)) return fd.text === "1" || fd.text === "2";
+  return ts.isPropertyAccessExpression(fd) && fd.name.text === "fd"
+    && (isGlobalProcess(fd.expression, "stdout") || isGlobalProcess(fd.expression, "stderr"));
 }
 
 /** The name of the `node:fs` (or `fs`) function `call` calls, imported by

@@ -48,14 +48,17 @@ an Ordering. sort() without a comparator compares strings by UTF-16 code units: 
 shift_remove.
 - JSON.stringify(v, null, n) is js::json_stringify(&v, n); fields are printed in declaration order, \
 Option fields marked skip_serializing_if are left out like undefined, other None fields print null.
-- console.log(s) is js::console_log, process.stdout.write(s) is js::stdout_write, console.error is \
-js::console_error, process.stderr.write is js::stderr_write. process.argv is js::argv(), \
-process.exitCode = n is js::set_exit_code, process.exit(n) is js::exit.
+- console.log(s) is js::console_log, process.stdout.write(s) and fs.writeSync(1, s) are \
+js::stdout_write, console.error is js::console_error, process.stderr.write and fs.writeSync(2, s) \
+are js::stderr_write. process.argv is js::argv(), process.exitCode = n is js::set_exit_code, \
+process.exit(n) is js::exit.
 - readFileSync(path, \"utf8\") is js::read_file_utf8, readFileSync(0, \"utf8\") is \
 js::read_stdin_utf8, existsSync is js::exists. Files change only through the runtime's rt_ functions: \
-writeFileSync is js::rt_write_file, appendFileSync is js::rt_append_file, mkdirSync(path) and \
-mkdirSync(path, { recursive: true }) are js::rt_mkdir(path, recursive). No std::fs or std::os::*::fs \
-in any form.
+writeFileSync is js::rt_write_file(path, data, mode), appendFileSync is \
+js::rt_append_file(path, data, mode), mkdirSync(path) and mkdirSync(path, { recursive: true }) are \
+js::rt_mkdir(path, recursive, mode). mode is the original's { mode } option (or mkdirSync's number \
+argument) as Some(0o...), a string mode read as octal; None when the original gives none. No std::fs \
+or std::os::*::fs in any form.
 - JavaScript regular expressions: the regex crate has no lookaround and no backreferences; rewrite \
 such patterns by hand. Regex::new on a fixed pattern may use expect. In the regex crate \\d, \\w \
 and \\b are Unicode-aware, in JavaScript they are ASCII: write [0-9], [A-Za-z0-9_] and (?-u:\\b).
@@ -120,9 +123,12 @@ py::sys::stderr_write. sys.argv is py::sys::argv(), sys.stdin is py::sys::stdin(
 sys.stderr passed as streams are py::sys::stdout() and py::sys::stderr().
 - open(path) and open(path, \"r\") are py::TextIO::open(path, encoding, newline), which only reads; \
 open(path, \"w\"), \"a\" and \"x\" are py::TextIO::rt_open_write(path, mode, encoding, newline). \
-pathlib.Path is py::Path (p.write_text is rt_write_text, p.mkdir is rt_mkdir); json, csv and \
-argparse are py::json, py::csv and py::argparse. Their errors and messages are Python's. Files \
-change only through the runtime's rt_ functions; no std::fs or std::os::*::fs in any form.
+pathlib.Path is py::Path (p.write_text is rt_write_text; p.mkdir(parents, exist_ok, mode) is \
+rt_mkdir(parents, exist_ok, mode), os.makedirs(p, mode, exist_ok) is \
+py::Path::new(p).rt_mkdir(true, exist_ok, mode), os.mkdir(p, mode) is rt_mkdir(false, false, mode); \
+mode is Some(0o...) when the original gives one, else None); json, csv and argparse are py::json, \
+py::csv and py::argparse. Their errors and messages are Python's. Files change only through the \
+runtime's rt_ functions; no std::fs or std::os::*::fs in any form.
 - Python regular expressions: the regex crate has no lookaround and no backreferences; rewrite such \
 patterns by hand. Regex::new on a fixed pattern may use expect.
 - Write every function completely: no todo!() or unimplemented!() (an impossible branch is \
