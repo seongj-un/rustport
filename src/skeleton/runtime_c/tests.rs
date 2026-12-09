@@ -186,11 +186,15 @@ fn unclosed_files_are_written_at_exit_in_blocks() {
     drop(w);
     assert_eq!(c::fflush_all(), 0);
     assert_eq!(std::fs::read(&path).unwrap().len(), 8196);
-    // A closed file is not written again.
+    // A closed file is not written again, and leaves the list of open
+    // files (the dropped one above stays until the program ends).
     let closed = dir.path().join("closed.txt");
+    let before = c::open_files();
     let w = c::rt_fopen_write(closed.to_str().unwrap().as_bytes(), b"w").unwrap();
+    assert_eq!(c::open_files(), before + 1);
     c::fputs(b"once", &w);
     assert_eq!(c::fclose(w), 0);
+    assert_eq!(c::open_files(), before);
     std::fs::write(&closed, "changed").unwrap();
     assert_eq!(c::fflush_all(), 0);
     assert_eq!(std::fs::read(&closed).unwrap(), b"changed");

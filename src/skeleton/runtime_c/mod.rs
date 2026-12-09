@@ -324,6 +324,14 @@ pub fn fclose(f: File) -> i32 {
     if ok { 0 } else { EOF }
 }
 
+/// How many files opened for writing are not closed yet. Tests only: a
+/// closed file must leave the list, or a program that opens and closes
+/// many files keeps every one of them until it ends.
+#[cfg(test)]
+pub fn open_files() -> usize {
+    OPEN.with(|open| open.borrow().len())
+}
+
 /// `fflush(NULL)`: writes out stdout and every file still open for
 /// writing (what `exit` does before ending). 0, or `EOF` when one failed.
 pub fn fflush_all() -> i32 {

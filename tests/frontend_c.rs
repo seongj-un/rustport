@@ -354,6 +354,8 @@ fn review28_shapes_follow_the_c_rules() {
             ("put", false)
         ]
     );
+    // `count--` on an `int` is not array use.
+    assert!(!function(&program, "util.c", "total").params[1].indexed);
 
     let skeleton = skeleton::generate(&program, "review28");
     let files = skeleton.render_alone().files;
