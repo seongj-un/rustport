@@ -775,13 +775,13 @@ impl Reader<'_> {
                         self.lang()
                     ));
                 }
-                // `std::fs`, `std::os::unix::fs`, `s::fs::write` after a
-                // renamed `std`: the module named in any path. Project
-                // items never have this name (`names::value` makes it
-                // `fs_`).
-                "fs" if matches!(flat.get(i + 1), Some(Tok::PathSep))
-                    || (i > 0 && matches!(flat[i - 1], Tok::PathSep)) =>
-                {
+                // `std::fs::write`, `std::os::unix::fs::symlink`,
+                // `s::fs::write` after a renamed `std`, `use std::fs::File`:
+                // the module, followed by `::`, in any path or `use`. Where
+                // nothing follows it (`use std::fs;`, `{fs as f}`) is
+                // [`uses_fs`]. Project items never have this name
+                // (`names::value` makes it `fs_`).
+                "fs" if matches!(flat.get(i + 1), Some(Tok::PathSep)) => {
                     problems.insert(self.fs_refused());
                 }
                 _ => {}
@@ -1005,14 +1005,11 @@ fn textio_renames(tokens: &TokenStream) -> Vec<String> {
 }
 
 /// Whether a `use` (also in a body or an `impl` block) names a module
-/// `fs` where no `::` follows it (`use std::{fs}`, `{fs as f}`).
+/// `fs` where no `::` follows it (`use std::fs;`, `use std::{fs}`,
+/// `{fs as f}`); `use std::fs::File` is a path the token check sees.
 fn uses_fs(tokens: &TokenStream) -> bool {
     struct Uses(bool);
     impl<'ast> syn::visit::Visit<'ast> for Uses {
-        fn visit_use_path(&mut self, p: &'ast syn::UsePath) {
-            self.0 |= p.ident.unraw() == "fs";
-            syn::visit::visit_use_path(self, p);
-        }
         fn visit_use_name(&mut self, n: &'ast syn::UseName) {
             self.0 |= n.ident.unraw() == "fs";
         }

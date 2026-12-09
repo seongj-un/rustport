@@ -276,6 +276,19 @@ fn refuses_processes_network_and_file_writes_the_original_does_not_do() {
             "fn total(xs: &[f64]) -> f64 { let _ = std::net::TcpStream::connect(\"1.1.1.1:80\"); xs[0] }",
             "네트워크",
         ),
+        // Unix sockets: not under std::net, and binding one makes a file.
+        (
+            "fn total(xs: &[f64]) -> f64 { let _ = std::os::unix::net::UnixListener::bind(\"x\"); xs[0] }",
+            "네트워크를 쓸 수 없습니다: UnixListener",
+        ),
+        (
+            "fn total(xs: &[f64]) -> f64 { use std::os::unix::net::UnixDatagram as D; let _ = D::bind(\"x\"); xs[0] }",
+            "네트워크를 쓸 수 없습니다: UnixDatagram",
+        ),
+        (
+            "fn total(xs: &[f64]) -> f64 { let _ = std::os::unix::net::UnixStream::connect(\"x\"); xs[0] }",
+            "네트워크를 쓸 수 없습니다: UnixStream",
+        ),
         (
             "fn total(xs: &[f64]) -> f64 { std::fs::write(\"x\", \"y\").ok(); xs[0] }",
             "파일 시스템(std::fs, std::os::*::fs)은 쓸 수 없습니다",
@@ -756,6 +769,7 @@ const FS_FORMS: &[&str] = &[
     "use std::fs::File; let _ = File::open(\"x\");",
     "use std::fs::read_to_string as read; let _ = read(\"x\");",
     // Other spellings of the same module.
+    "use std::fs;",
     "use std::{fs}; let _ = fs::write(\"x\", \"y\");",
     "use std::{fs as f}; let _ = f::write(\"x\", \"y\");",
     "use std::{self as s}; let _ = s::fs::write(\"x\", \"y\");",

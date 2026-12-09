@@ -600,6 +600,8 @@ mod tests {
             "use std::{fs as f};\nfn main() { let _ = f::read(\"x\"); }\n",
             "fn main() { let _ = std::os::unix::fs::symlink(\"x\", \"y\"); }\n",
             "fn main() { println!(\"{:?}\", std::r#fs::read(\"x\")); }\n",
+            // A macro gets the module as its argument; nothing follows it.
+            "macro_rules! m { ($p:path) => { $p::read(\"x\") }; }\nfn main() { let _ = m!(std::fs); }\n",
         ];
         for main_rs in forms {
             let dir = krate(PACKAGE, main_rs);
@@ -615,7 +617,7 @@ mod tests {
         // The runtime files, and a field, method or local named fs.
         let dir = krate(
             PACKAGE,
-            "mod py;\nmod js;\nstruct S { fs: u8 }\nfn main() { let fs = S { fs: 1 }; let _ = fs.fs; }\n",
+            "use std::collections::HashMap;\nmod py;\nmod js;\nstruct S { fs: u8 }\nfn main() { let fs = S { fs: 1 }; let _ = (fs.fs, HashMap::<u8, u8>::new()); }\n",
         );
         fs::write(
             dir.path().join("src/js.rs"),
