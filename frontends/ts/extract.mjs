@@ -373,14 +373,36 @@ function resolvedDeclaration(call) {
   if (ts.isNewExpression(call)) {
     // Through an import (`import { Holder } from "./meeting"`) to the class.
     const cls = declarationOf(targetSymbol(checker.getSymbolAtLocation(call.expression)));
-    const ctor = cls && ts.isClassDeclaration(cls) ? cls.members.find(ts.isConstructorDeclaration) : undefined;
-    if (ctor && units.has(ctor)) return ctor;
-    // A class with field initializers and no constructor: the
-    // initializers are what `new` runs, so what they throw reaches the
-    // caller (reach alone would also follow the class name).
-    if (cls && units.has(cls)) return cls;
+    if (cls && ts.isClassDeclaration(cls)) return constructionUnit(cls);
+  }
+  // `super(...)` where the parent has no constructor of its own: its
+  // field initializers (or its own parent's) are what runs.
+  if (ts.isCallExpression(call) && call.expression.kind === ts.SyntaxKind.SuperKeyword) {
+    const cls = ts.findAncestor(call, ts.isClassDeclaration);
+    const parent = cls && parentClass(cls);
+    if (parent) return constructionUnit(parent);
   }
   return undefined;
+}
+
+/** The class a class declaration extends, when it is a project class. */
+function parentClass(cls) {
+  const clause = cls.heritageClauses?.find((h) => h.token === ts.SyntaxKind.ExtendsKeyword);
+  const expr = clause?.types[0]?.expression;
+  const decl = expr && declarationOf(targetSymbol(checker.getSymbolAtLocation(expr)));
+  return decl && ts.isClassDeclaration(decl) ? decl : undefined;
+}
+
+/** The unit `new` of a class runs: its constructor; with none, its field
+ * initializers (a unit of the class itself, whose implicit `super()` is
+ * added below); with neither, what its parent's `new` runs (issue #35:
+ * `class Job extends Entity` where only `Entity` has `at = new Date()`). */
+function constructionUnit(cls, depth = 0) {
+  const ctor = cls.members.find((m) => ts.isConstructorDeclaration(m) && m.body);
+  if (ctor && units.has(ctor)) return ctor;
+  if (units.has(cls)) return cls;
+  const parent = parentClass(cls);
+  return parent && depth < 32 ? constructionUnit(parent, depth + 1) : undefined;
 }
 
 /** `JSON.parse(...)`, or a `...Sync` function of a runtime module that
@@ -419,11 +441,34 @@ function markFileOperation(call) {
   if (name === "writeSync" && writesStandardStream(call.arguments[0])) return;
   if (name === undefined && callsUmask(call) && call.arguments.length > 0) name = "process.umask";
   else if (name === undefined || !FILE_CHANGES_OUTSIDE_V1.has(name)) return;
+  markFileOperationOnce(call, name);
+}
+
+function markFileOperationOnce(node, name) {
   const construct = `${FILE_OPERATION_OUTSIDE_V1} (${name})`;
-  const span = spanOf(call);
-  const file = relOf(call.getSourceFile());
+  const span = spanOf(node);
+  const file = relOf(node.getSourceFile());
   if (unsupported.some((u) => u.file === file && u.line === span.line && u.column === span.column && u.construct === construct)) return;
-  markUnsupported(call, construct);
+  markUnsupported(node, construct);
+}
+
+/** Marks Node's `umask` taken as a value instead of called (`const u =
+ * process.umask; u(0o077)`, issue #35): what it is called with later is
+ * not known, so it is outside v1 like a call that sets a mask. The name in
+ * its own import or destructuring is not a use; a call through such a
+ * name is checked as a call. */
+function markUmaskValue(node) {
+  if (!ts.isPropertyAccessExpression(node) && !ts.isElementAccessExpression(node) && !ts.isIdentifier(node)) return;
+  if (ts.isIdentifier(node)) {
+    const p = node.parent;
+    if (ts.isImportSpecifier(p) || ts.isBindingElement(p) || ts.isImportClause(p) || ts.isNamespaceImport(p)) return;
+    if ((ts.isPropertyAccessExpression(p) || ts.isPropertyAssignment(p)) && p.name === node) return;
+  }
+  if (!isUmaskReference(node)) return;
+  let outer = node;
+  while (ts.isParenthesizedExpression(outer.parent) || ts.isNonNullExpression(outer.parent)) outer = outer.parent;
+  if (ts.isCallExpression(outer.parent) && outer.parent.expression === outer) return;
+  markFileOperationOnce(node, "process.umask");
 }
 
 /** Whether `e` is `process.<member>` on Node's global `process` (not a
@@ -489,7 +534,12 @@ function isProcessObject(e, depth = 0) {
  * (`process["umask"]`), imported by name (`import { umask } from
  * "node:process"`), or taken out of it (`const { umask } = process`). */
 function callsUmask(call) {
-  let callee = call.expression;
+  return isUmaskReference(call.expression);
+}
+
+/** Whether `callee` names Node's `umask` function, in any of the forms of
+ * `callsUmask`. */
+function isUmaskReference(callee) {
   while (ts.isParenthesizedExpression(callee) || ts.isNonNullExpression(callee)) callee = callee.expression;
   if (ts.isPropertyAccessExpression(callee)) return callee.name.text === "umask" && isProcessObject(callee.expression);
   if (ts.isElementAccessExpression(callee)) {
@@ -565,8 +615,15 @@ function readsLocalText(arg) {
   const type = checker.getTypeAtLocation(e);
   const parts = type.isUnion() ? type.types : [type];
   return parts.some((t) => {
-    if (t.isStringLiteral()) return !UTC_DATE_TEXT.test(t.value);
-    return (t.flags & (ts.TypeFlags.StringLike | ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0;
+    // A type parameter (`T extends string`) by its constraint, and a
+    // branded string (`string & { __brand: "Iso" }`) by its parts (issue
+    // #35).
+    const base = checker.getBaseConstraintOfType(t) ?? t;
+    const pieces = base.isUnionOrIntersection() ? base.types : [base];
+    return pieces.some((p) => {
+      if (p.isStringLiteral()) return !UTC_DATE_TEXT.test(p.value);
+      return (p.flags & (ts.TypeFlags.StringLike | ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0;
+    });
   });
 }
 
@@ -663,9 +720,11 @@ function callbackUnit(e) {
   if (!ts.isIdentifier(e)) return undefined;
   const decl = declarationOf(targetSymbol(checker.getSymbolAtLocation(e)));
   if (decl === undefined) return undefined;
-  if (units.has(decl)) return decl;
-  if (ts.isVariableDeclaration(decl) && decl.initializer && units.has(decl.initializer)) return decl.initializer;
-  return undefined;
+  // A class is a unit too (its field initializers, issue #31) but no
+  // callback: passed as a value (`KINDS.push(Circle)`) it has no
+  // parameters to bind (issue #35).
+  const fn = ts.isVariableDeclaration(decl) ? decl.initializer : decl;
+  return fn !== undefined && units.has(fn) && ts.isFunctionLike(fn) ? fn : undefined;
 }
 
 /** What a unit does directly: throws not caught inside, calls, and
@@ -773,7 +832,8 @@ function scanUnit(body, params) {
   const visit = (node, caught) => {
     // Every unit this code can run: called (also inside `try`) or passed
     // as a value (`items.map(format)`), for what the entry point reaches.
-    if (ts.isIdentifier(node)) {
+    // A name in a type (`e: Event`) runs nothing (issue #35).
+    if (ts.isIdentifier(node) && !ts.isPartOfTypeNode(node)) {
       let d = targetSymbol(checker.getSymbolAtLocation(node))?.valueDeclaration;
       if (d && ts.isVariableDeclaration(d)) d = d.initializer;
       if (d && units.has(d)) facts.calls.add(d);
@@ -816,6 +876,7 @@ function scanUnit(body, params) {
       }
     }
     if (ts.isThrowStatement(node) && !caught) facts.throws = true;
+    markUmaskValue(node);
     if (ts.isTryStatement(node)) {
       visit(node.tryBlock, caught || node.catchClause !== undefined);
       if (node.catchClause) visit(node.catchClause.block, caught);
@@ -913,8 +974,14 @@ function functionOf(node, name, exported, outer, asItem = false) {
       markUnsupported(p, "constructor parameter property");
     }
   }
-  // Scanned once every unit is known (below `modules`).
-  units.set(node, { fn, facts: null, method: null, body: node.body, params: node.parameters.filter((p) => ts.isIdentifier(p.name)) });
+  // Scanned once every unit is known (below `modules`). Parameter default
+  // values run with the body (`function stamp(now = new Date())`, issue
+  // #35).
+  const body = [
+    ...node.parameters.filter((p) => p.initializer !== undefined).map((p) => p.initializer),
+    ...(node.body ? [node.body] : []),
+  ];
+  units.set(node, { fn, facts: null, method: null, body, params: node.parameters.filter((p) => ts.isIdentifier(p.name)) });
   return fn;
 }
 
@@ -1014,7 +1081,7 @@ function classItem(node) {
     const ctor = node.members.find((m) => ts.isConstructorDeclaration(m) && m.body);
     if (ctor !== undefined) {
       const unit = units.get(ctor);
-      unit.body = [...instanceInits, unit.body];
+      unit.body = [...instanceInits, ...unit.body];
     } else {
       units.set(node, {
         fn: { name: "constructor", params: [], throws: false },
@@ -1169,6 +1236,17 @@ const modules = files.map(moduleOf);
 // a module read later, counts too.
 for (const unit of units.values()) unit.facts = scanUnit(unit.body, unit.params);
 const topLevelFacts = [...topLevelBodies, classStaticInits].map((body) => scanUnit(body, []));
+// A class whose `new` runs only its field initializers runs its parent's
+// construction too: the implicit `super()` (issue #35).
+for (const [decl, unit] of units) {
+  if (!ts.isClassDeclaration(decl)) continue;
+  const parent = parentClass(decl);
+  const target = parent && constructionUnit(parent);
+  if (target !== undefined) {
+    unit.facts.calls.add(target);
+    unit.facts.callees.add(target);
+  }
+}
 
 /** Whether the callee changes what its `index`-th argument refers to (a
  * rest parameter takes every later argument). */

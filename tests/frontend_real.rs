@@ -207,6 +207,114 @@ export class Holder {
     assert!(make.throws, "{make:?}");
 }
 
+/// issue #35 (Momus on PR #33): a class with field initializers passed as a
+/// value (`KINDS.push(Circle)`) is no callback, and does not stop the
+/// frontend; `new` of a class runs its parent's field initializers, also
+/// through an explicit `super()` and through a class with none of its
+/// own; a parameter's default value runs with the body; a class named
+/// only in a type runs nothing; a branded string and a type parameter
+/// bounded by `string` are text from data.
+#[test]
+fn classes_as_values_parents_defaults_types_and_branded_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    write(
+        &src,
+        "main.ts",
+        r#"import { Circle, Job, Task, Shift, Event, stamp, startOf, iso } from "./model";
+import type { Iso } from "./model";
+
+const KINDS: unknown[] = [];
+KINDS.push(Circle);
+const registry = new Map<string, unknown>();
+registry.set("c", Circle);
+function describe(e: Event): string {
+  return typeof e;
+}
+console.log(KINDS.length, registry.size, new Job().name, new Task().made, new Shift().when, stamp());
+console.log(startOf("2024-01-01" as Iso), iso("2024-01-01"), describe);
+"#,
+    );
+    write(
+        &src,
+        "model.ts",
+        r#"export class Circle {
+  r = 1;
+}
+
+export class Entity {
+  createdAt = new Date();
+}
+
+export class Job extends Entity {
+  name = "job";
+}
+
+export class Base {
+  made = Date.now();
+}
+
+export class Task extends Base {}
+
+export class Stamped {
+  when = new Date(2024, 0, 1);
+}
+
+export class Shift extends Stamped {
+  constructor() {
+    super();
+  }
+}
+
+export class Event {
+  at = new Date();
+}
+
+export function stamp(now = new Date()): number {
+  return now.getTime();
+}
+
+export type Iso = string & { __brand: "Iso" };
+
+export function startOf(text: Iso): number {
+  return Date.parse(text);
+}
+
+export function iso<T extends string>(text: T): number {
+  return new Date(text).getTime();
+}
+"#,
+    );
+    let program = extract_ts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+    let mut marked: Vec<(&str, u32, &str)> = program
+        .unsupported
+        .iter()
+        .filter(|u| u.construct.starts_with(rustport::ir::LOCAL_TIME_OUTSIDE_V1))
+        .map(|u| (u.file.as_str(), u.line, u.construct.as_str()))
+        .collect();
+    marked.sort();
+    let local = |what: &str| format!("local time outside the v1 range ({what})");
+    let want = [
+        ("model.ts", 6, local("new Date()")),
+        ("model.ts", 14, local("Date.now")),
+        ("model.ts", 20, local("new Date(year, month, ...)")),
+        ("model.ts", 33, local("new Date()")),
+        ("model.ts", 40, local("Date.parse(text)")),
+        ("model.ts", 44, local("new Date(text)")),
+    ];
+    let want: Vec<(&str, u32, &str)> = want.iter().map(|(f, l, c)| (*f, *l, c.as_str())).collect();
+    assert_eq!(marked, want, "{:?}", program.unsupported);
+    // `Event` appears only in `describe`'s parameter type: a note.
+    assert!(
+        program
+            .notes
+            .iter()
+            .any(|n| n.starts_with("model.ts:30: new Date()")),
+        "{:?}",
+        program.notes
+    );
+}
+
 /// `umask` that sets a mask is outside v1 however it is reached (issue
 /// #29): on the global `process`, on a default or namespace import of
 /// `node:process`, imported by name, or taken out of `process`; through a
@@ -238,7 +346,10 @@ function masks(): number {
   globalThis.process.umask(0o047);
   const { umask: fromGlobal } = globalThis.process;
   fromGlobal(0o057);
-  return process.umask() + umask() + proc.umask() + p.umask();
+  const u = process.umask;
+  u(0o067);
+  const fns = [umask, process["umask"]];
+  return process.umask() + umask() + proc.umask() + p.umask() + fns.length;
 }
 
 function local(): number {
@@ -257,10 +368,11 @@ writeSync(1, String(masks() + local()) + "\n");
         .map(|u| u.line)
         .collect();
     // Issue #31: a local name for `process`, `process["umask"]` and
-    // `globalThis.process` too.
+    // `globalThis.process` too. Issue #35: `umask` taken as a value (19,
+    // and both of 21); the call through `u` is not known as one.
     assert_eq!(
         lines,
-        [8, 9, 10, 11, 12, 14, 15, 16, 18],
+        [8, 9, 10, 11, 12, 14, 15, 16, 18, 19, 21, 21],
         "{:?}",
         program.unsupported
     );
