@@ -278,11 +278,11 @@ fn refuses_processes_network_and_file_writes_the_original_does_not_do() {
         ),
         (
             "fn total(xs: &[f64]) -> f64 { std::fs::write(\"x\", \"y\").ok(); xs[0] }",
-            "파일을 쓸 수 없습니다: fs::write",
+            "파일 시스템(std::fs, std::os::*::fs)은 쓸 수 없습니다",
         ),
         (
             "fn total(xs: &[f64]) -> f64 { js::write_file(\"x\", \"y\").ok(); xs[0] }",
-            "파일을 쓰거나 지울 수 없습니다: write_file",
+            "파일을 쓸 수 없습니다: write_file",
         ),
         // A macro that builds the path from its arguments, with upper and
         // lower case variables: no path names `process::Command`.
@@ -542,7 +542,7 @@ fn python_file_writes_follow_the_original() {
         ),
         (
             "std::fs::write(\"x\", \"y\").ok(); unreachable!()",
-            "원본 Python 함수가 파일을 쓰지 않으므로 파일을 쓸 수 없습니다: fs::write",
+            "파일 시스템(std::fs, std::os::*::fs)은 쓸 수 없습니다",
         ),
     ] {
         let answer = python_answer(&s, "util::total", body);
@@ -610,73 +610,16 @@ fn python_open_that_is_not_the_runtime_is_taken() {
         };
         assert!(answer.problems.is_empty(), "{id}: {}", messages(&answer));
     }
-    // Every way to the runtime's open still goes through `::open`.
+    // Every way to the runtime's open still goes through `TextIO::open`
+    // (a renamed `TextIO` is refused on its own).
     for body in [
         "let m = \"w\"; let _ = py::TextIO::open(\"x\", m, None, None); unreachable!()",
         "let f = py::TextIO::open; let _ = f(\"x\", \"w\", None, None); unreachable!()",
         "let _ = <py::TextIO>::open(\"x\", \"w\", None, None); unreachable!()",
-        "use crate::py::TextIO as T; let _ = T::open(\"x\", \"w\", None, None); unreachable!()",
     ] {
         let answer = python_answer(&s, "util::total", body);
         assert!(
             messages(&answer).contains("읽기 전용으로 확인되지 않는 open은 쓸 수 없습니다"),
-            "{body}: {}",
-            messages(&answer)
-        );
-    }
-}
-
-/// File writes reached through a `use` that renames, groups or globs
-/// (or a type alias), which no `fs::write`/`File::create` pair shows.
-const RENAMED_WRITES: &[&str] = &[
-    "use std::fs::File as F; let _ = F::create(\"x\");",
-    "use std::fs::File as F; let _ = F::options().write(true).create(true).open(\"x\");",
-    "use std::fs::{write as w}; let _ = w(\"x\", \"y\");",
-    "use std::fs::{self as Fs}; let _ = Fs::write(\"x\", \"y\");",
-    "use std::fs as Fs; let _ = Fs::write(\"x\", \"y\");",
-    "use std::fs::*; let _ = write(\"x\", \"y\");",
-    "use std::fs::{rename, copy}; let _ = rename(\"x\", \"y\"); let _ = copy(\"x\", \"y\");",
-    "type F = std::fs::File; let _ = F::create(\"x\");",
-    "let _ = <std::fs::File>::create(\"x\");",
-];
-
-#[test]
-fn python_file_writes_through_renamed_imports_are_refused() {
-    let s = python_skeleton();
-    for body in RENAMED_WRITES {
-        let answer = python_answer(&s, "util::total", &format!("{body} unreachable!()"));
-        assert!(
-            messages(&answer).contains("원본 Python 함수가 파일을 쓰지 않으므로"),
-            "{body}: {}",
-            messages(&answer)
-        );
-    }
-    // Reading through a use is fine; a function whose original writes
-    // may import what it writes with.
-    for body in [
-        "use std::fs::File; let _ = File::open(\"x\"); unreachable!()",
-        "use std::fs::read_to_string as read; let _ = read(\"x\"); unreachable!()",
-    ] {
-        let answer = python_answer(&s, "util::total", body);
-        assert!(answer.problems.is_empty(), "{body}: {}", messages(&answer));
-    }
-    for body in RENAMED_WRITES {
-        let answer = python_answer(&s, "util::write", &format!("{body} unreachable!()"));
-        assert!(answer.problems.is_empty(), "{body}: {}", messages(&answer));
-    }
-}
-
-#[test]
-fn typescript_file_writes_through_renamed_imports_are_refused() {
-    let s = skeleton();
-    for body in RENAMED_WRITES {
-        let answer = read_with(
-            &s,
-            &["app::total"],
-            &format!("```rust\nfn total(xs: &[f64]) -> f64 {{ {body} xs[0] }}\n```\n"),
-        );
-        assert!(
-            messages(&answer).contains("원본 TypeScript 함수가 파일을 쓰지 않으므로"),
             "{body}: {}",
             messages(&answer)
         );
@@ -777,14 +720,231 @@ fn python_file_writes_are_refused_by_name_whatever_the_mode() {
         "{}",
         messages(&answer)
     );
-    // A read-only mode literal, plain or raw, and std's one-argument
-    // `File::open` (read-only) are fine.
+    // A read-only mode literal, plain or raw, is fine.
     for body in [
         "let _ = py::TextIO::open(\"x\", \"r\", Some(\"utf-8\"), None); unreachable!()",
         "let _ = py::TextIO::open(\"x\", r\"rt\", None, Some(\"\")); unreachable!()",
-        "let _ = std::fs::File::open(\"x\"); unreachable!()",
     ] {
         let answer = python_answer(&s, "util::total", body);
         assert!(answer.problems.is_empty(), "{body}: {}", messages(&answer));
+    }
+}
+
+/// Every way into the file system the reviews found (PR #11, #13, #14 and
+/// #16), reads included, and the other spellings of the same paths. Model
+/// code may not use `std::fs` or `std::os::*::fs` at all: files go
+/// through the runtime.
+const FS_FORMS: &[&str] = &[
+    // PR #13 review: renamed imports.
+    "use std::fs::File as F; let _ = F::create(\"x\");",
+    "use std::fs::{write as w}; let _ = w(\"x\", \"y\");",
+    "use std::fs::File as F; let _ = F::options().write(true).create(true).open(\"x\");",
+    // The PR #14 list: module renames, globs, groups, aliases.
+    "use std::fs::{self as Fs}; let _ = Fs::write(\"x\", \"y\");",
+    "use std::fs as Fs; let _ = Fs::write(\"x\", \"y\");",
+    "use std::fs::*; let _ = write(\"x\", \"y\");",
+    "use std::fs::{rename, copy}; let _ = rename(\"x\", \"y\"); let _ = copy(\"x\", \"y\");",
+    "type F = std::fs::File; let _ = F::create(\"x\");",
+    "let _ = <std::fs::File>::create(\"x\");",
+    // PR #16 review: a builder and a trait impl on File.
+    "let _ = std::fs::DirBuilder::new().recursive(true).create(\"x\");",
+    "trait Mk { fn mk(p: &str) -> Self; } impl Mk for std::fs::File { fn mk(p: &str) -> Self { Self::create(p).unwrap() } } let _ = <std::fs::File as Mk>::mk(\"x\");",
+    // Plain paths, reads included.
+    "std::fs::write(\"x\", \"y\").ok();",
+    "let _ = std::fs::read_to_string(\"x\");",
+    "let _ = std::fs::File::open(\"x\");",
+    "use std::fs::File; let _ = File::open(\"x\");",
+    "use std::fs::read_to_string as read; let _ = read(\"x\");",
+    // Other spellings of the same module.
+    "use std::{fs}; let _ = fs::write(\"x\", \"y\");",
+    "use std::{fs as f}; let _ = f::write(\"x\", \"y\");",
+    "use std::{self as s}; let _ = s::fs::write(\"x\", \"y\");",
+    "let _ = ::std::fs::write(\"x\", \"y\");",
+    "let _ = std::r#fs::write(\"x\", \"y\");",
+    "let _ = std::os::unix::fs::symlink(\"x\", \"y\");",
+    "use std::os::unix::fs::OpenOptionsExt as _;",
+    "let _ = format!(\"{:?}\", std::fs::read(\"x\"));",
+];
+
+const FS_REFUSED: &str = "파일 시스템(std::fs, std::os::*::fs)은 쓸 수 없습니다";
+
+#[test]
+fn python_answers_use_no_file_system_even_where_the_original_writes() {
+    let s = python_skeleton();
+    for id in ["util::total", "util::write"] {
+        for form in FS_FORMS {
+            let answer = python_answer(&s, id, &format!("{form} unreachable!()"));
+            assert!(
+                messages(&answer).contains(FS_REFUSED),
+                "{id}: {form}: {}",
+                messages(&answer)
+            );
+            assert!(answer.functions.is_empty(), "{id}: {form}");
+        }
+    }
+}
+
+#[test]
+fn typescript_answers_use_no_file_system_either() {
+    let s = skeleton();
+    for form in FS_FORMS {
+        let answer = read_with(
+            &s,
+            &["app::total"],
+            &format!("```rust\nfn total(xs: &[f64]) -> f64 {{ {form} xs[0] }}\n```\n"),
+        );
+        assert!(
+            messages(&answer).contains(FS_REFUSED),
+            "{form}: {}",
+            messages(&answer)
+        );
+    }
+}
+
+/// In a function whose original writes no file, the runtime's writes are
+/// refused, and so is every way to give `TextIO` another name (whose
+/// `::open` the check would then not see): `use ... as`, `type`, an `impl`
+/// on it (`Self::open`). A function whose original writes keeps them.
+#[test]
+fn python_runtime_writes_and_textio_renames_follow_the_original() {
+    let s = python_skeleton();
+    for (body, expect) in [
+        (
+            "let _ = py::Path::new(\"x\").write_text(\"y\", None);",
+            "파일을 쓸 수 없습니다: write_text",
+        ),
+        (
+            "let _ = py::Path::new(\"x\").write_bytes(b\"y\");",
+            "파일을 쓸 수 없습니다: write_bytes",
+        ),
+        (
+            "let _ = <py::TextIO>::open(\"x\", \"w\", None, None);",
+            "읽기 전용으로 확인되지 않는 open",
+        ),
+        (
+            "let _ = <py::TextIO as Clone>::open(\"x\", \"w\", None, None);",
+            "읽기 전용으로 확인되지 않는 open",
+        ),
+        (
+            "use crate::py::TextIO as T; let _ = T::open(\"x\", \"r\", None, None);",
+            "TextIO를 다른 이름으로",
+        ),
+        (
+            "use crate::py::{TextIO as T}; let _ = T::open(\"x\", \"r\", None, None);",
+            "TextIO를 다른 이름으로",
+        ),
+        (
+            "type T = py::TextIO; let _ = T::open(\"x\", \"r\", None, None);",
+            "TextIO를 다른 이름으로",
+        ),
+        (
+            "trait Mk { fn mk() -> Self; } impl Mk for py::TextIO { fn mk() -> Self { Self::open(\"x\", \"w\", None, None).unwrap() } }",
+            "TextIO를 다른 이름으로",
+        ),
+    ] {
+        let answer = python_answer(&s, "util::total", &format!("{body} unreachable!()"));
+        assert!(
+            messages(&answer).contains(expect),
+            "{body}: {}",
+            messages(&answer)
+        );
+        let answer = python_answer(&s, "util::write", &format!("{body} unreachable!()"));
+        assert!(answer.problems.is_empty(), "{body}: {}", messages(&answer));
+    }
+}
+
+#[test]
+fn typescript_runtime_writes_follow_the_original() {
+    let s = skeleton();
+    for code in [
+        "fn total(xs: &[f64]) -> f64 { js::write_file(\"x\", \"y\").ok(); xs[0] }",
+        "fn total(xs: &[f64]) -> f64 { use crate::js::write_file as w; w(\"x\", \"y\").ok(); xs[0] }",
+        "fn total(xs: &[f64]) -> f64 { let f = js::write_file; f(\"x\", \"y\").ok(); xs[0] }",
+    ] {
+        let answer = read_with(&s, &["app::total"], &format!("```rust\n{code}\n```\n"));
+        assert!(
+            messages(&answer).contains(
+                "원본 TypeScript 함수가 파일을 쓰지 않으므로 파일을 쓸 수 없습니다: write_file"
+            ),
+            "{code}: {}",
+            messages(&answer)
+        );
+    }
+}
+
+/// The skeleton of the Python fixture `opens`: a classmethod `open`, a
+/// module function `open` and a project class `File`, none of which
+/// writes a file.
+fn opens_skeleton() -> Skeleton {
+    let ir = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/py/opens/ir.json"),
+    )
+    .unwrap();
+    skeleton::generate(&Program::from_json(&ir).unwrap(), "opens")
+}
+
+/// The answer for one slot of `module`: its signature with `body`, inside
+/// `impl <class>` for a method.
+fn slot_answer(s: &Skeleton, module: &str, id: &str, class: Option<&str>, body: &str) -> Answer {
+    let slot = s.slots.iter().find(|slot| slot.id == id).unwrap();
+    assert!(!slot.writes_files, "{id}");
+    let signature = slot.signature.as_deref().unwrap();
+    let wanted: BTreeSet<String> = [id.to_string()].into();
+    let function = format!("{signature} {{\n    {body}\n}}");
+    let code = match class {
+        Some(class) => format!("impl {class} {{\n{function}\n}}"),
+        None => function,
+    };
+    read(
+        &Ask {
+            skeleton: s,
+            default_module: Some(module),
+            wanted: &wanted,
+            require_all: true,
+        },
+        &format!("```rust\n{code}\n```\n"),
+    )
+}
+
+/// Only an `open` after `TextIO` is the runtime's: a classmethod
+/// `Ledger::open`, a module function `storage::open` and `Self::open` in a
+/// project type's `impl` are taken in functions that write nothing, and so
+/// is a type alias of the project class `File`.
+#[test]
+fn python_open_of_a_project_type_or_module_is_taken() {
+    let s = opens_skeleton();
+    for (module, id, class, body) in [
+        (
+            "main_py",
+            "main_py::load",
+            None,
+            "let book = Ledger::open(path); let other = storage::open(path); (book.entries.len() + other.reopen().entries.len()) as i64",
+        ),
+        ("storage", "storage::open", None, "Ledger::open(path)"),
+        (
+            "ledger",
+            "ledger::Ledger::reopen",
+            Some("Ledger"),
+            "Self::open(&self.path)",
+        ),
+        (
+            "storage",
+            "storage::label",
+            None,
+            "type F = File; let g: &F = f; g.name.clone()",
+        ),
+        // A module, function and parameter named `fs` are renamed, so
+        // calling them is no `fs::` path.
+        ("fs_py", "fs_py::fs_", None, "fs_.to_uppercase()"),
+        (
+            "main_py",
+            "main_py::main",
+            None,
+            "let _ = crate::fs_py::fs_(\"b\"); 0",
+        ),
+    ] {
+        let answer = slot_answer(&s, module, id, class, body);
+        assert!(answer.problems.is_empty(), "{id}: {}", messages(&answer));
+        assert_eq!(answer.functions.len(), 1, "{id}");
     }
 }

@@ -345,6 +345,7 @@ fn python_fixture_skeletons_pass_cargo_check() {
         "review",
         "commands",
         "followup",
+        "opens",
     ] {
         let (passed, report) = cargo_check(&generate(&python_fixture(name), "demo"));
         assert!(passed, "{name}: {report}");

@@ -29,37 +29,22 @@ const PRIMITIVES: &[&str] = &[
     "i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize", "f32",
     "f64", "bool", "char", "str",
 ];
-/// Names that only exist to talk over the network.
-const NETWORK_NAMES: &[&str] = &["TcpStream", "TcpListener", "UdpSocket", "ToSocketAddrs"];
-/// Names that write, create, rename or remove files.
-const FILE_WRITE_NAMES: &[&str] = &[
-    "OpenOptions",
-    "create_dir",
-    "create_dir_all",
-    "remove_file",
-    "remove_dir",
-    "remove_dir_all",
-    "set_permissions",
-    "hard_link",
-    "symlink",
-    "symlink_file",
-    "symlink_dir",
-    "soft_link",
-    "write_file",
+/// Names that only exist to talk over the network (a Unix socket also
+/// creates a file where it binds).
+const NETWORK_NAMES: &[&str] = &[
+    "TcpStream",
+    "TcpListener",
+    "UdpSocket",
+    "ToSocketAddrs",
+    "UnixStream",
+    "UnixListener",
+    "UnixDatagram",
 ];
-/// `fs::<name>` and `File::<name>` calls that write.
-const FILE_WRITE_PATHS: &[(&str, &str)] = &[
-    ("fs", "write"),
-    ("fs", "rename"),
-    ("fs", "copy"),
-    ("File", "create"),
-    ("File", "create_new"),
-    ("File", "options"),
-];
-
-/// The Python runtime's functions that write files (`Path.write_text`;
-/// `write_bytes` for a runtime that grows it).
-const PY_FILE_WRITE_NAMES: &[&str] = &["write_text", "write_bytes"];
+/// The runtimes' functions that write files: `js::write_file`,
+/// `py::Path::write_text` (and `write_bytes` for a runtime that grows it).
+/// Model code reaches files only through the runtimes (no `std::fs`), so
+/// these and a writing `py::TextIO::open` are every write it can make.
+const RUNTIME_WRITE_NAMES: &[&str] = &["write_file", "write_text", "write_bytes"];
 
 /// Why part of an answer was not taken.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -784,11 +769,20 @@ impl Reader<'_> {
                 w if NETWORK_NAMES.contains(&w) => {
                     problems.insert(format!("네트워크를 쓸 수 없습니다: {w}"));
                 }
-                w if !writes_files && FILE_WRITE_NAMES.contains(&w) => {
+                w if !writes_files && RUNTIME_WRITE_NAMES.contains(&w) => {
                     problems.insert(format!(
-                        "원본 {} 함수가 파일을 쓰지 않으므로 파일을 쓰거나 지울 수 없습니다: {w}",
+                        "원본 {} 함수가 파일을 쓰지 않으므로 파일을 쓸 수 없습니다: {w}",
                         self.lang()
                     ));
+                }
+                // `std::fs`, `std::os::unix::fs`, `s::fs::write` after a
+                // renamed `std`: the module named in any path. Project
+                // items never have this name (`names::value` makes it
+                // `fs_`).
+                "fs" if matches!(flat.get(i + 1), Some(Tok::PathSep))
+                    || (i > 0 && matches!(flat[i - 1], Tok::PathSep)) =>
+                {
+                    problems.insert(self.fs_refused());
                 }
                 _ => {}
             }
@@ -804,22 +798,22 @@ impl Reader<'_> {
                 path.push(next.clone());
                 j += 2;
             }
-            self.check_path(&path, writes_files, &mut problems);
+            self.check_path(&path, &mut problems);
         }
-        if !writes_files {
-            let mut found = fs_use_problems(&tokens_for_writes);
-            found.extend(qualified_file_writes(&flat));
-            for what in found {
-                problems.insert(format!(
-                    "원본 {} 함수가 파일을 쓰지 않으므로 파일 쓰기 항목을 가져오거나 다른 이름으로 부를 수 없습니다: {what}",
-                    self.lang()
-                ));
-            }
+        // `use std::{fs}`, `use std::{fs as f}`: the module in a `use`
+        // group, where no `::` follows it.
+        if uses_fs(&tokens_for_writes) {
+            problems.insert(self.fs_refused());
         }
         if self.ask.skeleton.is_python() {
             python_process(&flat, &mut problems);
             if !writes_files {
                 python_file_writes(&tokens_for_writes, &mut problems);
+                for what in textio_renames(&tokens_for_writes) {
+                    problems.insert(format!(
+                        "원본 Python 함수가 파일을 쓰지 않으므로 런타임 TextIO를 다른 이름으로 부르거나 impl을 더할 수 없습니다(그러면 open 검사가 보지 못합니다): {what}"
+                    ));
+                }
             }
         }
         // `::name` at the start of a path.
@@ -840,7 +834,7 @@ impl Reader<'_> {
         problems.into_iter().collect()
     }
 
-    fn check_path(&self, path: &[String], writes_files: bool, problems: &mut BTreeSet<String>) {
+    fn check_path(&self, path: &[String], problems: &mut BTreeSet<String>) {
         if path.len() < 2 {
             return;
         }
@@ -867,13 +861,19 @@ impl Reader<'_> {
             if (a == "std" || a == "core") && b == "net" {
                 problems.insert("네트워크(std::net)를 쓸 수 없습니다".to_string());
             }
-            if !writes_files && FILE_WRITE_PATHS.contains(&(a, b)) {
-                problems.insert(format!(
-                    "원본 {} 함수가 파일을 쓰지 않으므로 파일을 쓸 수 없습니다: {a}::{b}",
-                    self.lang()
-                ));
-            }
         }
+    }
+
+    /// Why `std::fs` was refused, with the runtime's way to files.
+    fn fs_refused(&self) -> String {
+        let runtime = if self.ask.skeleton.is_python() {
+            "py::TextIO::open, py::Path(read_text, write_text, exists, is_file, is_dir)"
+        } else {
+            "js::read_file_utf8, js::read_stdin_utf8, js::write_file, js::exists"
+        };
+        format!(
+            "파일 시스템(std::fs, std::os::*::fs)은 쓸 수 없습니다. 파일은 런타임으로만 읽고 씁니다: {runtime}"
+        )
     }
 }
 
@@ -900,11 +900,11 @@ fn python_process(flat: &[Tok], problems: &mut BTreeSet<String>) {
     }
 }
 
-/// The Python runtime's calls that write files, refused by name in a
-/// function whose Python original writes none (as `fs::write` is): the
-/// write functions whatever their arguments, and every `open` that is not
-/// shown to read ([`read_only_open`]). The Rust program runs unconfined
-/// once converted, so a write the check cannot rule out is refused.
+/// In a function whose Python original writes no file: every runtime
+/// `open` ([`runtime_open`]) that is not shown to read
+/// ([`read_only_open`]). The Rust program runs unconfined once converted,
+/// so a write the check cannot rule out is refused. The write functions
+/// (`write_text`) are refused by name in [`Reader::check`].
 fn python_file_writes(tokens: &TokenStream, problems: &mut BTreeSet<String>) {
     let trees: Vec<TokenTree> = tokens.clone().into_iter().collect();
     for (i, tree) in trees.iter().enumerate() {
@@ -913,14 +913,7 @@ fn python_file_writes(tokens: &TokenStream, problems: &mut BTreeSet<String>) {
             TokenTree::Ident(ident) => {
                 let name = ident.to_string();
                 let name = name.strip_prefix("r#").unwrap_or(&name);
-                if PY_FILE_WRITE_NAMES.contains(&name) {
-                    problems.insert(format!(
-                        "원본 Python 함수가 파일을 쓰지 않으므로 파일을 쓸 수 없습니다: {name}"
-                    ));
-                } else if name == "open"
-                    && after_path_separator(&trees, i)
-                    && !read_only_open(&trees, i)
-                {
+                if name == "open" && runtime_open(&trees, i) && !read_only_open(&trees, i) {
                     problems.insert(
                         "원본 Python 함수가 파일을 쓰지 않으므로 읽기 전용으로 확인되지 않는 open은 쓸 수 없습니다: 모드는 \"r\" 같은 문자열 리터럴로 바로 주세요(변수, 함수 값, 만든 문자열, 매크로는 받지 않습니다)"
                             .to_string(),
@@ -932,23 +925,114 @@ fn python_file_writes(tokens: &TokenStream, problems: &mut BTreeSet<String>) {
     }
 }
 
-/// Whether `trees[i]` is a path segment after `::`. The runtime's `open`
-/// is an associated function of `TextIO` (no `self`, and `use` cannot
-/// import it), so every way to it, `py::TextIO::open`, `<TextIO>::open`,
-/// an alias `T::open` or the function as a value, ends in `::open`. A
-/// project method `fn open(&mut self)`, a call `.open()`, a field
-/// `self.open` or a local `open` is not it.
-fn after_path_separator(trees: &[TokenTree], i: usize) -> bool {
-    i >= 2
-        && matches!(&trees[i - 1], TokenTree::Punct(p) if p.as_char() == ':')
-        && matches!(&trees[i - 2], TokenTree::Punct(p) if p.as_char() == ':')
+/// Whether the `open` at `trees[i]` is the runtime's: an associated
+/// function of `TextIO` (no `self`, and `use` cannot import it), so the
+/// segment before it is `TextIO` (`py::TextIO::open`, `TextIO::open`), or
+/// a qualified type that names `TextIO` (`<py::TextIO>::open`,
+/// `<py::TextIO as T>::open`). A classmethod `Ledger::open`, a module
+/// function `storage::open`, `Self::open` in a project type's `impl`, a
+/// method call `.open()`, a field or a local are not. Giving `TextIO`
+/// another name or an `impl` would hide it and is refused on its own
+/// ([`textio_renames`]).
+fn runtime_open(trees: &[TokenTree], i: usize) -> bool {
+    let punct = |t: &TokenTree, c: char| matches!(t, TokenTree::Punct(p) if p.as_char() == c);
+    let is_textio = |t: &TokenTree| matches!(t, TokenTree::Ident(id) if id.to_string().trim_start_matches("r#") == "TextIO");
+    if i < 3 || !punct(&trees[i - 1], ':') || !punct(&trees[i - 2], ':') {
+        return false;
+    }
+    if is_textio(&trees[i - 3]) {
+        return true;
+    }
+    if !punct(&trees[i - 3], '>') {
+        return false;
+    }
+    // Back to the `<` that opens the qualified type.
+    let mut depth = 0usize;
+    for j in (0..=i - 3).rev() {
+        let t = &trees[j];
+        let arrow = punct(t, '>') && j > 0 && punct(&trees[j - 1], '-');
+        if punct(t, '>') && !arrow {
+            depth += 1;
+        } else if punct(t, '<') {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return false;
+            }
+        } else if is_textio(t) {
+            return true;
+        }
+    }
+    false
 }
 
-/// Whether the `open` at `trees[i]` is a call that only reads: std's
-/// `File::open(path)` (one argument), or a call whose second argument (the
-/// mode of `py::TextIO::open(path, mode, encoding, newline)`) is one
-/// string literal, plain or raw, whose value is a read mode (`r`, `rt`,
-/// `rb`). Anything else, `open` as a value, a mode in a variable, a built
+/// For a function whose Python original writes no file: what gives the
+/// runtime's `TextIO` another name, so its `open` would not follow
+/// `TextIO`: `use ... TextIO as X`, a `type` naming it, and an `impl` on
+/// it (`Self::open` inside).
+fn textio_renames(tokens: &TokenStream) -> Vec<String> {
+    struct Renames(Vec<String>);
+    fn names_textio(tokens: TokenStream) -> bool {
+        let mut flat = Vec::new();
+        flatten(tokens, &mut flat);
+        flat.iter()
+            .any(|t| matches!(t, Tok::Ident(w) if w == "TextIO"))
+    }
+    impl<'ast> syn::visit::Visit<'ast> for Renames {
+        fn visit_use_rename(&mut self, r: &'ast syn::UseRename) {
+            if r.ident.unraw() == "TextIO" {
+                self.0.push(format!("TextIO as {}", r.rename));
+            }
+        }
+        fn visit_item_type(&mut self, t: &'ast syn::ItemType) {
+            if names_textio(t.ty.to_token_stream()) {
+                self.0.push(format!("type {} = ...", t.ident));
+            }
+        }
+        fn visit_item_impl(&mut self, i: &'ast syn::ItemImpl) {
+            if names_textio(i.self_ty.to_token_stream()) {
+                self.0.push("impl ... TextIO".to_string());
+            }
+            syn::visit::visit_item_impl(self, i);
+        }
+    }
+    let mut found = Renames(Vec::new());
+    if let Ok(item) = syn::parse2::<syn::Item>(tokens.clone()) {
+        syn::visit::Visit::visit_item(&mut found, &item);
+    } else if let Ok(item) = syn::parse2::<syn::ImplItem>(tokens.clone()) {
+        syn::visit::Visit::visit_impl_item(&mut found, &item);
+    }
+    found.0
+}
+
+/// Whether a `use` (also in a body or an `impl` block) names a module
+/// `fs` where no `::` follows it (`use std::{fs}`, `{fs as f}`).
+fn uses_fs(tokens: &TokenStream) -> bool {
+    struct Uses(bool);
+    impl<'ast> syn::visit::Visit<'ast> for Uses {
+        fn visit_use_path(&mut self, p: &'ast syn::UsePath) {
+            self.0 |= p.ident.unraw() == "fs";
+            syn::visit::visit_use_path(self, p);
+        }
+        fn visit_use_name(&mut self, n: &'ast syn::UseName) {
+            self.0 |= n.ident.unraw() == "fs";
+        }
+        fn visit_use_rename(&mut self, r: &'ast syn::UseRename) {
+            self.0 |= r.ident.unraw() == "fs";
+        }
+    }
+    let mut uses = Uses(false);
+    if let Ok(item) = syn::parse2::<syn::Item>(tokens.clone()) {
+        syn::visit::Visit::visit_item(&mut uses, &item);
+    } else if let Ok(item) = syn::parse2::<syn::ImplItem>(tokens.clone()) {
+        syn::visit::Visit::visit_impl_item(&mut uses, &item);
+    }
+    uses.0
+}
+
+/// Whether the `open` at `trees[i]` is a call that only reads: its second
+/// argument (the mode of `py::TextIO::open(path, mode, encoding,
+/// newline)`) is one string literal, plain or raw, whose value is a read
+/// mode (`r`, `rt`, `rb`). Anything else, `open` as a value, a mode in a variable, a built
 /// string or a macro, counts as writing: the check cannot see its value.
 fn read_only_open(trees: &[TokenTree], i: usize) -> bool {
     let Some(TokenTree::Group(args)) = trees.get(i + 1) else {
@@ -966,13 +1050,6 @@ fn read_only_open(trees: &[TokenTree], i: usize) -> bool {
     }
     if parts.last().is_some_and(Vec::is_empty) {
         parts.pop();
-    }
-    let after_file = i >= 3
-        && matches!(&trees[i - 1], TokenTree::Punct(p) if p.as_char() == ':')
-        && matches!(&trees[i - 2], TokenTree::Punct(p) if p.as_char() == ':')
-        && matches!(&trees[i - 3], TokenTree::Ident(t) if t == "File");
-    if after_file && parts.len() == 1 {
-        return true;
     }
     let Some([TokenTree::Literal(lit)]) = parts.get(1).map(Vec::as_slice) else {
         return false;
@@ -1001,95 +1078,6 @@ fn nested_use_problems(tokens: &TokenStream) -> Vec<String> {
         syn::visit::Visit::visit_impl_item(&mut uses, &item);
     }
     uses.0
-}
-
-/// `std::fs` items that write, besides [`FILE_WRITE_NAMES`]: the ones the
-/// path check only sees as a pair (`fs::write`).
-const FS_WRITE_ITEMS: &[&str] = &["write", "rename", "copy"];
-
-/// For a function whose original writes no file: every `use` (also in a
-/// body or an `impl` block) that brings a file write under a name the
-/// path check cannot pair (`fs::write`, `File::create`). That is a write
-/// item of a `fs` module, named or renamed, in a group or by glob; `File`
-/// renamed; and a `fs` module renamed (`fs as F`, `fs::{self as F}`).
-/// A type alias naming `File` or a `fs` module (`type F =
-/// std::fs::File;`) renames too.
-fn fs_use_problems(tokens: &TokenStream) -> Vec<String> {
-    struct Uses(Vec<String>);
-    impl<'ast> syn::visit::Visit<'ast> for Uses {
-        fn visit_item_use(&mut self, u: &'ast syn::ItemUse) {
-            fs_use_tree(&u.tree, &mut Vec::new(), &mut self.0);
-        }
-        fn visit_item_type(&mut self, t: &'ast syn::ItemType) {
-            let mut flat = Vec::new();
-            flatten(t.ty.to_token_stream(), &mut flat);
-            if flat
-                .iter()
-                .any(|w| matches!(w, Tok::Ident(w) if w == "File" || w == "fs"))
-            {
-                self.0.push(format!("type {} = ...", t.ident));
-            }
-        }
-    }
-    let mut uses = Uses(Vec::new());
-    if let Ok(item) = syn::parse2::<syn::Item>(tokens.clone()) {
-        syn::visit::Visit::visit_item(&mut uses, &item);
-    } else if let Ok(item) = syn::parse2::<syn::ImplItem>(tokens.clone()) {
-        syn::visit::Visit::visit_impl_item(&mut uses, &item);
-    }
-    uses.0
-}
-
-fn fs_use_tree(tree: &syn::UseTree, prefix: &mut Vec<String>, problems: &mut Vec<String>) {
-    let plain = |ident: &syn::Ident| ident.unraw().to_string();
-    let under_fs = prefix.iter().any(|p| p == "fs");
-    let writes = |name: &str| FS_WRITE_ITEMS.contains(&name) || FILE_WRITE_NAMES.contains(&name);
-    match tree {
-        syn::UseTree::Path(p) => {
-            prefix.push(plain(&p.ident));
-            fs_use_tree(&p.tree, prefix, problems);
-            prefix.pop();
-        }
-        syn::UseTree::Name(n) => {
-            let name = plain(&n.ident);
-            if under_fs && writes(&name) {
-                problems.push(format!("{}::{name}", prefix.join("::")));
-            }
-        }
-        syn::UseTree::Rename(r) => {
-            let name = plain(&r.ident);
-            let renamed_fs = name == "fs" || (under_fs && name == "self");
-            if renamed_fs || (under_fs && (name == "File" || writes(&name))) {
-                problems.push(format!("{}::{name} as {}", prefix.join("::"), r.rename));
-            }
-        }
-        syn::UseTree::Glob(_) => {
-            if under_fs {
-                problems.push(format!("{}::*", prefix.join("::")));
-            }
-        }
-        syn::UseTree::Group(g) => {
-            for t in &g.items {
-                fs_use_tree(t, prefix, problems);
-            }
-        }
-    }
-}
-
-/// For a function whose original writes no file: `File`'s writing
-/// constructors after a qualified type (`<std::fs::File>::create`), which
-/// the path check does not pair across the `>`.
-fn qualified_file_writes(flat: &[Tok]) -> Vec<String> {
-    let mut problems = Vec::new();
-    for (i, token) in flat.iter().enumerate() {
-        if let (Tok::Gt, Some(Tok::PathSep), Some(Tok::Ident(name))) =
-            (token, flat.get(i + 1), flat.get(i + 2))
-            && FILE_WRITE_PATHS.contains(&("File", name.as_str()))
-        {
-            problems.push(format!("<...>::{name}"));
-        }
-    }
-    problems
 }
 
 /// Whether `process` is passed bare to a macro somewhere in `tokens`, by

@@ -49,8 +49,9 @@ serde_json = { version = \"1\", features = [\"preserve_order\"] }\n";
 const RESERVED_MODULES: &[&str] = &[
     "main", "js", "thrown", "lib", "std", "core", "alloc", "crate",
     // The safety checks read `process::` anywhere as `std::process`, so
-    // `use crate::process::{..}` would stop the whole conversion.
-    "process",
+    // `use crate::process::{..}` would stop the whole conversion; `fs::`
+    // anywhere is `std::fs`, which model code may not use.
+    "process", "fs",
 ];
 
 /// Python files that would name a module the same as the Python runtime,
