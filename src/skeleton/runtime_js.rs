@@ -291,7 +291,9 @@ pub fn json_quote(s: &str) -> String {
 /// `JSON.stringify(value, null, indent)`; `indent` 0 is the compact form.
 /// `None` fields marked to be skipped are left out like `undefined`; other
 /// `None` values are `null`; numbers print like [`number_to_string`] and
-/// non-finite numbers as `null`.
+/// non-finite numbers as `null`. Object keys print in JavaScript order:
+/// array indexes (`"0"`, `"10"`) first, ascending, then the rest in their
+/// order ([`Object`] keeps that order for objects whose keys change).
 pub fn json_stringify<T: serde::Serialize + ?Sized>(value: &T, indent: usize) -> String {
     let value = serde_json::to_value(value).expect("the value converts to JSON");
     let mut out = String::new();
@@ -343,7 +345,8 @@ fn write_json(out: &mut String, value: &serde_json::Value, indent: usize, level:
                 return;
             }
             out.push('{');
-            for (i, (key, item)) in map.iter().enumerate() {
+            // JavaScript prints array-index keys first, ascending.
+            for (i, (key, item)) in js_key_order(map.clone()).iter().enumerate() {
                 if i > 0 {
                     out.push(',');
                 }
@@ -361,63 +364,637 @@ fn write_json(out: &mut String, value: &serde_json::Value, indent: usize, level:
     }
 }
 
-/// `JSON.parse(text)`. The error is a `SyntaxError` worded like Node's
-/// (V8) for the common cases: empty or cut-off input, a stray token, a key
-/// that is not a string, text after the value. Other errors keep the same
-/// forms with serde_json's position, which can differ from V8's.
+/// `JSON.parse(text)`, read the way V8 reads it, so a `SyntaxError` has
+/// Node's message and position for every kind of mistake (`Expected ','
+/// or ']' after array element in JSON at position 3 (line 1 column 4)`,
+/// `Unexpected token ']', "[1,]" is not valid JSON`, `Bad escaped
+/// character`, ...; positions count UTF-16 units, as in JavaScript).
+/// Numbers are JavaScript numbers: an integer literal stays an integer
+/// when a double holds it exactly, anything else is a double (a literal
+/// too large for a double is `null`). Object keys follow JavaScript
+/// order: integer keys first, ascending, then the rest in text order; a
+/// repeated key keeps its first place and its last value.
 pub fn json_parse(text: &str) -> Result<serde_json::Value, JsError> {
-    serde_json::from_str(text).map_err(|e| JsError::new("SyntaxError", &json_error(text, &e)))
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let mut parser = JsonParser { s: &units, pos: 0 };
+    let parsed = parser.value().and_then(|value| {
+        parser.space();
+        if parser.pos < units.len() {
+            Err(JsonFault::Message(
+                "Unexpected non-whitespace character after JSON",
+                parser.pos,
+            ))
+        } else {
+            Ok(value)
+        }
+    });
+    parsed.map_err(|fault| JsError::new("SyntaxError", &json_message(&units, fault)))
 }
 
-fn json_error(text: &str, e: &serde_json::Error) -> String {
-    if e.classify() == serde_json::error::Category::Eof {
-        return "Unexpected end of JSON input".to_string();
+/// Where and why `JSON.parse` stopped, as V8 reports it.
+enum JsonFault {
+    /// The text ended where more was needed.
+    End,
+    /// A digit after a leading zero.
+    Number(usize),
+    /// A character that cannot start or continue what is read here.
+    Token(usize),
+    /// One of V8's specific messages, at a position.
+    Message(&'static str, usize),
+}
+
+struct JsonParser<'a> {
+    s: &'a [u16],
+    pos: usize,
+}
+
+impl JsonParser<'_> {
+    fn peek(&self) -> Option<u16> {
+        self.s.get(self.pos).copied()
     }
-    let chars: Vec<char> = text.chars().collect();
-    // serde_json's line and column (1-based, the column counts bytes) to a
-    // character position.
-    let line_start: usize = text
-        .split_inclusive('\n')
-        .take(e.line().saturating_sub(1))
-        .map(|l| l.chars().count())
-        .sum();
-    let line_text = text
-        .split('\n')
-        .nth(e.line().saturating_sub(1))
-        .unwrap_or("");
-    let column_chars = line_text
-        .char_indices()
-        .take_while(|(i, _)| *i < e.column().saturating_sub(1))
-        .count();
-    let pos = (line_start + column_chars).min(chars.len().saturating_sub(1));
-    let at = format!(
-        "at position {pos} (line {} column {})",
-        e.line(),
-        column_chars + 1
-    );
-    let message = e.to_string();
-    if message.starts_with("trailing characters") {
-        return format!("Unexpected non-whitespace character after JSON {at}");
+
+    fn space(&mut self) {
+        while matches!(self.peek(), Some(0x20 | 0x09 | 0x0a | 0x0d)) {
+            self.pos += 1;
+        }
     }
-    if message.starts_with("key must be a string") {
-        return format!("Expected property name or '}}' in JSON {at}");
+
+    fn digit(&self) -> bool {
+        matches!(self.peek(), Some(c) if (u16::from(b'0')..=u16::from(b'9')).contains(&c))
     }
-    // `Unexpected token 'x', "<text>" is not valid JSON`, with 10
-    // characters on each side of the token when the text is long.
-    let token = chars.get(pos).copied().unwrap_or(' ');
-    let context = if chars.len() <= 20 {
+
+    fn value(&mut self) -> Result<serde_json::Value, JsonFault> {
+        use serde_json::Value;
+        self.space();
+        let Some(c) = self.peek() else {
+            return Err(JsonFault::End);
+        };
+        match u8::try_from(c).unwrap_or(0) {
+            b'"' => self.string().map(Value::String),
+            b'-' | b'0'..=b'9' => self.number(),
+            b'{' => self.object(),
+            b'[' => self.array(),
+            b't' => self.literal("true", Value::Bool(true)),
+            b'f' => self.literal("false", Value::Bool(false)),
+            b'n' => self.literal("null", Value::Null),
+            _ => Err(JsonFault::Token(self.pos)),
+        }
+    }
+
+    fn literal(
+        &mut self,
+        word: &str,
+        value: serde_json::Value,
+    ) -> Result<serde_json::Value, JsonFault> {
+        for b in word.bytes() {
+            match self.peek() {
+                None => return Err(JsonFault::End),
+                Some(c) if c == u16::from(b) => self.pos += 1,
+                Some(_) => return Err(JsonFault::Token(self.pos)),
+            }
+        }
+        Ok(value)
+    }
+
+    fn number(&mut self) -> Result<serde_json::Value, JsonFault> {
+        let start = self.pos;
+        let is = |p: &Self, b: u8| p.peek() == Some(u16::from(b));
+        if is(self, b'-') {
+            self.pos += 1;
+            if !self.digit() {
+                return Err(JsonFault::Message("No number after minus sign", self.pos));
+            }
+        }
+        if is(self, b'0') {
+            self.pos += 1;
+            if self.digit() {
+                return Err(JsonFault::Number(self.pos));
+            }
+        } else {
+            while self.digit() {
+                self.pos += 1;
+            }
+        }
+        let mut integer = true;
+        if is(self, b'.') {
+            integer = false;
+            self.pos += 1;
+            if !self.digit() {
+                return Err(JsonFault::Message(
+                    "Unterminated fractional number",
+                    self.pos,
+                ));
+            }
+            while self.digit() {
+                self.pos += 1;
+            }
+        }
+        if is(self, b'e') || is(self, b'E') {
+            integer = false;
+            self.pos += 1;
+            if is(self, b'+') || is(self, b'-') {
+                self.pos += 1;
+            }
+            if !self.digit() {
+                return Err(JsonFault::Message(
+                    "Exponent part is missing a number",
+                    self.pos,
+                ));
+            }
+            while self.digit() {
+                self.pos += 1;
+            }
+        }
+        let text = String::from_utf16_lossy(&self.s[start..self.pos]);
+        // No let chains here: the generated crate is edition 2021.
+        let exact = text
+            .parse::<i64>()
+            .ok()
+            .filter(|n| integer && n.unsigned_abs() <= 1 << 53);
+        if let Some(n) = exact {
+            return Ok(serde_json::Value::from(n));
+        }
+        let n: f64 = text.parse().unwrap_or(f64::NAN);
+        Ok(serde_json::Number::from_f64(n)
+            .map_or(serde_json::Value::Null, serde_json::Value::Number))
+    }
+
+    fn string(&mut self) -> Result<String, JsonFault> {
+        self.pos += 1;
+        let mut out: Vec<u16> = Vec::new();
+        loop {
+            let Some(c) = self.peek() else {
+                return Err(JsonFault::Message("Unterminated string", self.pos));
+            };
+            if c == u16::from(b'"') {
+                self.pos += 1;
+                return Ok(String::from_utf16_lossy(&out));
+            }
+            if c < 0x20 {
+                return Err(JsonFault::Message(
+                    "Bad control character in string literal",
+                    self.pos,
+                ));
+            }
+            self.pos += 1;
+            if c != u16::from(b'\\') {
+                out.push(c);
+                continue;
+            }
+            let Some(e) = self.peek() else {
+                return Err(JsonFault::End);
+            };
+            let plain = match u8::try_from(e).unwrap_or(0) {
+                b'"' => Some(b'"'),
+                b'\\' => Some(b'\\'),
+                b'/' => Some(b'/'),
+                b'b' => Some(0x08),
+                b'f' => Some(0x0c),
+                b'n' => Some(b'\n'),
+                b'r' => Some(b'\r'),
+                b't' => Some(b'\t'),
+                _ => None,
+            };
+            if let Some(p) = plain {
+                out.push(u16::from(p));
+                self.pos += 1;
+            } else if e == u16::from(b'u') {
+                self.pos += 1;
+                let mut code = 0u16;
+                for _ in 0..4 {
+                    let digit = self
+                        .peek()
+                        .and_then(|h| char::from_u32(u32::from(h)))
+                        .and_then(|h| h.to_digit(16));
+                    let Some(d) = digit else {
+                        return Err(JsonFault::Message("Bad Unicode escape", self.pos));
+                    };
+                    code = code * 16 + d as u16;
+                    self.pos += 1;
+                }
+                out.push(code);
+            } else {
+                return Err(JsonFault::Message("Bad escaped character", self.pos));
+            }
+        }
+    }
+
+    fn object(&mut self) -> Result<serde_json::Value, JsonFault> {
+        self.pos += 1;
+        let mut map = serde_json::Map::new();
+        self.space();
+        if self.peek() == Some(u16::from(b'}')) {
+            self.pos += 1;
+            return Ok(serde_json::Value::Object(map));
+        }
+        let mut first = true;
+        loop {
+            self.space();
+            if self.peek() != Some(u16::from(b'"')) {
+                return Err(JsonFault::Message(
+                    if first {
+                        "Expected property name or '}'"
+                    } else {
+                        "Expected double-quoted property name"
+                    },
+                    self.pos,
+                ));
+            }
+            let key = self.string()?;
+            self.space();
+            if self.peek() != Some(u16::from(b':')) {
+                return Err(JsonFault::Message(
+                    "Expected ':' after property name",
+                    self.pos,
+                ));
+            }
+            self.pos += 1;
+            let value = self.value()?;
+            map.insert(key, value);
+            self.space();
+            match self.peek() {
+                Some(0x2c) => {
+                    self.pos += 1;
+                    first = false;
+                }
+                Some(0x7d) => {
+                    self.pos += 1;
+                    return Ok(serde_json::Value::Object(js_key_order(map)));
+                }
+                _ => {
+                    return Err(JsonFault::Message(
+                        "Expected ',' or '}' after property value",
+                        self.pos,
+                    ));
+                }
+            }
+        }
+    }
+
+    fn array(&mut self) -> Result<serde_json::Value, JsonFault> {
+        self.pos += 1;
+        let mut items = Vec::new();
+        self.space();
+        if self.peek() == Some(u16::from(b']')) {
+            self.pos += 1;
+            return Ok(serde_json::Value::Array(items));
+        }
+        loop {
+            items.push(self.value()?);
+            self.space();
+            match self.peek() {
+                Some(0x2c) => self.pos += 1,
+                Some(0x5d) => {
+                    self.pos += 1;
+                    return Ok(serde_json::Value::Array(items));
+                }
+                _ => {
+                    return Err(JsonFault::Message(
+                        "Expected ',' or ']' after array element",
+                        self.pos,
+                    ));
+                }
+            }
+        }
+    }
+}
+
+/// V8's message for a `JSON.parse` fault in `s` (UTF-16 units).
+fn json_message(s: &[u16], fault: JsonFault) -> String {
+    let at = |pos: usize| {
+        // Lines end at \n, \r or \r\n; the column counts from 1.
+        let (mut line, mut line_start, mut i) = (1, 0, 0);
+        while i < pos {
+            if s[i] == 0x0d && i + 1 < pos && s[i + 1] == 0x0a {
+                i += 1;
+            }
+            if s[i] == 0x0a || s[i] == 0x0d {
+                line += 1;
+                line_start = i + 1;
+            }
+            i += 1;
+        }
+        format!(
+            "at position {pos} (line {line} column {})",
+            pos - line_start + 1
+        )
+    };
+    let pos = match fault {
+        JsonFault::End => return "Unexpected end of JSON input".to_string(),
+        JsonFault::Number(pos) => return format!("Unexpected number in JSON {}", at(pos)),
+        // V8: "... after JSON at position 2", the others "... in JSON at".
+        JsonFault::Message(message, pos) if message.ends_with("JSON") => {
+            return format!("{message} {}", at(pos));
+        }
+        JsonFault::Message(message, pos) => return format!("{message} in JSON {}", at(pos)),
+        JsonFault::Token(pos) => pos,
+    };
+    let text = String::from_utf16_lossy(s);
+    if ["undefined", "NaN", "Infinity", "[object Object]"].contains(&text.as_str()) {
+        return format!("\"{text}\" is not valid JSON");
+    }
+    let token = char::from_u32(u32::from(s[pos])).unwrap_or('\u{fffd}');
+    // The whole text when it is short, else 10 units on each side.
+    let context = if s.len() <= 20 {
         format!("\"{text}\"")
     } else {
         let from = pos.saturating_sub(10);
-        let to = (pos + 10).min(chars.len());
+        let to = (pos + 10).min(s.len());
         format!(
             "{}\"{}\"{}",
             if from > 0 { "..." } else { "" },
-            chars[from..to].iter().collect::<String>(),
-            if to < chars.len() { "..." } else { "" }
+            String::from_utf16_lossy(&s[from..to]),
+            if to < s.len() { "..." } else { "" }
         )
     };
     format!("Unexpected token '{token}', {context} is not valid JSON")
+}
+
+/// Whether `key` is an array index, which JavaScript puts before the other
+/// keys of an object, in numeric order (`"0"`, `"10"`; not `"01"`, `"-1"`,
+/// `"4294967295"`).
+fn is_array_index(key: &str) -> bool {
+    key == "0"
+        || (!key.starts_with('0')
+            && key.len() <= 10
+            && key.bytes().all(|b| b.is_ascii_digit())
+            && key.parse::<u64>().is_ok_and(|n| n < 4_294_967_295))
+}
+
+/// The keys of `map` in JavaScript order: array indexes ascending, then
+/// the others in insertion order.
+fn js_key_order(
+    map: serde_json::Map<String, serde_json::Value>,
+) -> serde_json::Map<String, serde_json::Value> {
+    if !map.keys().any(|k| is_array_index(k)) {
+        return map;
+    }
+    let (mut indexes, others): (Vec<_>, Vec<_>) =
+        map.into_iter().partition(|(k, _)| is_array_index(k));
+    indexes.sort_by_key(|(k, _)| k.parse::<u64>().unwrap_or(0));
+    indexes.into_iter().chain(others).collect()
+}
+
+/// A JavaScript object whose keys follow JavaScript's order, for objects
+/// whose shape is not fixed: ones made by spreading (`{ ...p, start }`),
+/// with keys added or deleted later, or with keys from data. A key keeps
+/// its place when it is set again (also by a spread); a new key goes to
+/// the end; a deleted key set again goes to the end; array indexes come
+/// first in numeric order. `JSON.stringify` (`json_stringify`) prints it
+/// in that order. Values are JSON values (`serde_json::Value`); `set` and
+/// `spread` take anything serde serializes, so a struct spreads its fields
+/// in declaration order, as a JavaScript object literal does.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Object(serde_json::Map<String, serde_json::Value>);
+
+impl Object {
+    /// `{}`.
+    pub fn new() -> Object {
+        Object::default()
+    }
+
+    /// `{ ...value }`: a copy of an object's keys and values (a struct's
+    /// fields, a map's entries). Anything that is not an object gives `{}`,
+    /// as spreading a number does.
+    pub fn from_value<T: serde::Serialize + ?Sized>(value: &T) -> Object {
+        let mut object = Object::new();
+        object.spread(value);
+        object
+    }
+
+    /// `o[key] = value`.
+    pub fn set<T: serde::Serialize + ?Sized>(&mut self, key: &str, value: &T) {
+        let value = serde_json::to_value(value).expect("the value converts to JSON");
+        // serde_json's map keeps an existing key's place on insert.
+        self.0.insert(key.to_string(), value);
+    }
+
+    /// `o = { ...o, ...value }`: each key of `value`, in its order, set on
+    /// this object.
+    pub fn spread<T: serde::Serialize + ?Sized>(&mut self, value: &T) {
+        if let Ok(serde_json::Value::Object(map)) = serde_json::to_value(value) {
+            for (key, item) in js_key_order(map) {
+                self.0.insert(key, item);
+            }
+        }
+    }
+
+    /// `o[key]`; `None` is `undefined`.
+    pub fn get(&self, key: &str) -> Option<&serde_json::Value> {
+        self.0.get(key)
+    }
+
+    /// `key in o`.
+    pub fn has(&self, key: &str) -> bool {
+        self.0.contains_key(key)
+    }
+
+    /// `delete o[key]`: the other keys keep their order.
+    pub fn delete(&mut self, key: &str) -> Option<serde_json::Value> {
+        self.0.shift_remove(key)
+    }
+
+    /// `Object.keys(o)`, in JavaScript order.
+    pub fn keys(&self) -> Vec<String> {
+        self.entries().into_iter().map(|(k, _)| k).collect()
+    }
+
+    /// `Object.entries(o)`, in JavaScript order.
+    pub fn entries(&self) -> Vec<(String, serde_json::Value)> {
+        js_key_order(self.0.clone()).into_iter().collect()
+    }
+
+    /// The number of keys.
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Whether the object has no keys.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl serde::Serialize for Object {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(self.0.len()))?;
+        for (key, value) in self.entries() {
+            map.serialize_entry(&key, &value)?;
+        }
+        map.end()
+    }
+}
+
+// ------------------------------------------------------------------- Date
+
+const MS_PER_DAY: f64 = 86_400_000.0;
+
+/// A JavaScript `Date` for UTC work: the time value in milliseconds since
+/// 1970-01-01T00:00:00Z, `NaN` when invalid (`Invalid Date`). Only the UTC
+/// functions are here; the local-time ones (`getFullYear`, `getHours`,
+/// `getTimezoneOffset`, `toString`, the `Date(y, m, ...)` constructor) and
+/// the current time are outside v1.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Date(f64);
+
+impl Date {
+    /// `new Date(ms)`: TimeClip, so a value outside ±8.64e15 ms or not
+    /// finite is `NaN`, and a fraction is cut toward zero.
+    pub fn from_ms(ms: f64) -> Date {
+        Date(time_clip(ms))
+    }
+
+    /// `d.getTime()` (also `d.valueOf()`, `+d`).
+    pub fn get_time(&self) -> f64 {
+        self.0
+    }
+
+    /// `d.getUTCFullYear()`.
+    pub fn get_utc_full_year(&self) -> f64 {
+        self.civil().map_or(f64::NAN, |(y, _, _)| y as f64)
+    }
+
+    /// `d.getUTCMonth()`: 0 is January.
+    pub fn get_utc_month(&self) -> f64 {
+        self.civil().map_or(f64::NAN, |(_, m, _)| (m - 1) as f64)
+    }
+
+    /// `d.getUTCDate()`: the day of the month, from 1.
+    pub fn get_utc_date(&self) -> f64 {
+        self.civil().map_or(f64::NAN, |(_, _, d)| d as f64)
+    }
+
+    /// `d.getUTCDay()`: 0 is Sunday.
+    pub fn get_utc_day(&self) -> f64 {
+        ((self.0 / MS_PER_DAY).floor() + 4.0).rem_euclid(7.0) + 0.0
+    }
+
+    /// `d.getUTCHours()`.
+    pub fn get_utc_hours(&self) -> f64 {
+        (self.0 / 3_600_000.0).floor().rem_euclid(24.0) + 0.0
+    }
+
+    /// `d.getUTCMinutes()`.
+    pub fn get_utc_minutes(&self) -> f64 {
+        (self.0 / 60_000.0).floor().rem_euclid(60.0) + 0.0
+    }
+
+    /// `d.getUTCSeconds()`.
+    pub fn get_utc_seconds(&self) -> f64 {
+        (self.0 / 1000.0).floor().rem_euclid(60.0) + 0.0
+    }
+
+    /// `d.getUTCMilliseconds()`.
+    pub fn get_utc_milliseconds(&self) -> f64 {
+        self.0.rem_euclid(1000.0) + 0.0
+    }
+
+    /// `d.toISOString()` (also `JSON.stringify` of a date):
+    /// `2024-01-05T00:00:00.000Z`, years outside 0..=9999 as `+010000` or
+    /// `-000001`. An invalid date throws `RangeError: Invalid time value`.
+    pub fn to_iso_string(self) -> Result<String, JsError> {
+        let Some((y, m, d)) = self.civil() else {
+            return Err(JsError::new("RangeError", "Invalid time value"));
+        };
+        let year = if (0..=9999).contains(&y) {
+            format!("{y:04}")
+        } else {
+            format!("{}{:06}", if y < 0 { '-' } else { '+' }, y.unsigned_abs())
+        };
+        Ok(format!(
+            "{year}-{m:02}-{d:02}T{:02}:{:02}:{:02}.{:03}Z",
+            self.get_utc_hours() as i64,
+            self.get_utc_minutes() as i64,
+            self.get_utc_seconds() as i64,
+            self.get_utc_milliseconds() as i64
+        ))
+    }
+
+    /// The year, month (1..=12) and day of a valid date.
+    fn civil(&self) -> Option<(i64, i64, i64)> {
+        if self.0.is_nan() {
+            return None;
+        }
+        Some(civil_from_days((self.0 / MS_PER_DAY).floor() as i64))
+    }
+}
+
+/// `Date.UTC(year, month, day, hours, minutes, seconds, ms)`, every
+/// argument given (JavaScript's defaults are `month` 0, `day` 1, the rest
+/// 0): the time value, `NaN` when an argument is not finite or the date is
+/// outside the range. A year from 0 to 99 means 1900 to 1999; fractions
+/// are cut toward zero; months and days past their end carry over
+/// (`Date.UTC(2024, 12, 1)` is 2025-01-01).
+pub fn date_utc(
+    year: f64,
+    month: f64,
+    day: f64,
+    hours: f64,
+    minutes: f64,
+    seconds: f64,
+    ms: f64,
+) -> f64 {
+    let y = year.trunc();
+    let year = if (0.0..=99.0).contains(&y) {
+        1900.0 + y
+    } else {
+        year
+    };
+    time_clip(make_day(year, month, day) * MS_PER_DAY + make_time(hours, minutes, seconds, ms))
+}
+
+/// ECMAScript TimeClip.
+fn time_clip(t: f64) -> f64 {
+    if !t.is_finite() || t.abs() > 8.64e15 {
+        return f64::NAN;
+    }
+    t.trunc() + 0.0
+}
+
+/// ECMAScript MakeTime.
+fn make_time(h: f64, m: f64, s: f64, ms: f64) -> f64 {
+    if !(h.is_finite() && m.is_finite() && s.is_finite() && ms.is_finite()) {
+        return f64::NAN;
+    }
+    h.trunc() * 3_600_000.0 + m.trunc() * 60_000.0 + s.trunc() * 1000.0 + ms.trunc()
+}
+
+/// ECMAScript MakeDay, with V8's limits on the year and month.
+fn make_day(year: f64, month: f64, date: f64) -> f64 {
+    if !(year.is_finite() && month.is_finite() && date.is_finite()) {
+        return f64::NAN;
+    }
+    let (y, m, dt) = (year.trunc(), month.trunc(), date.trunc());
+    if !((-1_000_000.0..=1_000_000.0).contains(&y) && (-10_000_000.0..=10_000_000.0).contains(&m)) {
+        return f64::NAN;
+    }
+    let ym = y + (m / 12.0).floor();
+    let mn = m.rem_euclid(12.0);
+    days_from_civil(ym as i64, mn as i64 + 1, 1) as f64 + dt - 1.0
+}
+
+/// Days since 1970-01-01 of a proleptic Gregorian date (month 1..=12).
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * ((m + 9) % 12) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// The year, month (1..=12) and day of a day number since 1970-01-01.
+fn civil_from_days(z: i64) -> (i64, i64, i64) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (yoe + era * 400 + i64::from(m <= 2), m, d)
 }
 
 /// An `io::Error` worded like Node's for the common codes (`ENOENT: no

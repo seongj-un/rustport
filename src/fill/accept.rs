@@ -695,7 +695,21 @@ impl Reader<'_> {
             );
             return;
         }
-        let problems = self.check(tokens.clone(), slot.writes_files);
+        let mut problems = self.check(tokens.clone(), slot.writes_files);
+        // The permission bits the original gives a file or folder must
+        // reach the `rt_` call: a missing `Some(0o600)` makes the file
+        // with the default mode, which no case output shows. (C writes
+        // octal as `0644`, read here as decimal: not checked.)
+        if slot.writes_files && !self.ask.skeleton.is_c() {
+            let mut given = BTreeSet::new();
+            literal_values(tokens.clone(), &mut given);
+            for mode in original_modes(&slot.ts_source).difference(&given) {
+                problems.push(format!(
+                    "원본 {} 함수가 권한 {mode:#o}를 주는데 응답에 그 값이 없습니다. rt_ 함수의 mode 인자로 Some({mode:#o})를 넘겨 주세요",
+                    self.lang()
+                ));
+            }
+        }
         if !problems.is_empty() {
             for message in problems {
                 refuse(answer, message);
@@ -1172,6 +1186,69 @@ enum Tok {
     /// `!` (a macro call after an identifier).
     Bang,
     Other,
+}
+
+/// The permission bits the original gives what it makes: every octal
+/// literal (`0o600`) and every number right after `mode:` or `mode=`
+/// (`{ mode: 384 }`, `mkdir(mode=0o700)`). The model's `rt_` calls must
+/// pass the same values (issue #29).
+fn original_modes(source: &str) -> BTreeSet<u64> {
+    let bytes = source.as_bytes();
+    let word_before =
+        |i: usize| i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+    let number_at = |i: usize| {
+        let rest = &source[i..];
+        let end = rest
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(rest.len());
+        int_value(&rest[..end])
+    };
+    let mut found = BTreeSet::new();
+    for (i, _) in source.match_indices("0o").chain(source.match_indices("0O")) {
+        if !word_before(i) && !(i > 0 && bytes[i - 1] == b'.') {
+            found.extend(number_at(i));
+        }
+    }
+    for (i, _) in source.match_indices("mode") {
+        let rest = source[i + 4..].trim_start();
+        if word_before(i)
+            || !(rest.starts_with(':') || rest.starts_with('='))
+            || rest.starts_with("==")
+        {
+            continue;
+        }
+        let value = rest[1..].trim_start();
+        if value.starts_with(|c: char| c.is_ascii_digit()) {
+            found.extend(number_at(source.len() - value.len()));
+        }
+    }
+    found
+}
+
+/// The value of an integer literal in Rust, TypeScript or Python
+/// (`0o600`, `0x1FF`, `384`, `0o600u32`, `1_000`); None for anything else.
+fn int_value(literal: &str) -> Option<u64> {
+    let text = literal.replace('_', "").to_ascii_lowercase();
+    let (digits, radix) = match text.get(..2) {
+        Some("0o") => (&text[2..], 8),
+        Some("0x") => (&text[2..], 16),
+        Some("0b") => (&text[2..], 2),
+        _ => (text.as_str(), 10),
+    };
+    // A Rust suffix (`u32`, `i64`, `usize`); `u` and `i` are no digits.
+    let digits = &digits[..digits.find(['u', 'i']).unwrap_or(digits.len())];
+    u64::from_str_radix(digits, radix).ok()
+}
+
+/// Every integer literal value in `tokens`, nested groups included.
+fn literal_values(tokens: TokenStream, out: &mut BTreeSet<u64>) {
+    for tree in tokens {
+        match tree {
+            TokenTree::Group(group) => literal_values(group.stream(), out),
+            TokenTree::Literal(literal) => out.extend(int_value(&literal.to_string())),
+            _ => {}
+        }
+    }
 }
 
 fn flatten(tokens: TokenStream, out: &mut Vec<Tok>) {

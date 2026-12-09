@@ -403,12 +403,13 @@ const FILE_OPERATION_OUTSIDE_V1 = "file operation outside the v1 range";
 /** Marks `call` when it changes files in a way v1 cannot (once per call).
  * `fs.writeSync(1 | 2 | process.stdout.fd | process.stderr.fd, s)` is
  * output (`js::stdout_write`/`js::stderr_write`), not a file change.
- * `process.umask(...)` changes the mode of every file made later in the
- * process: the runtime takes a `mode` per call instead. */
+ * `process.umask(mask)` changes the mode of every file made later in the
+ * process: the runtime takes a `mode` per call instead. `process.umask()`
+ * with no argument only reads it, and is not marked. */
 function markFileOperation(call) {
   let name = fsFunctionName(call);
   if (name === "writeSync" && writesStandardStream(call.arguments[0])) return;
-  if (name === undefined && isGlobalProcess(call.expression, "umask")) name = "process.umask";
+  if (name === undefined && callsUmask(call) && call.arguments.length > 0) name = "process.umask";
   else if (name === undefined || !FILE_CHANGES_OUTSIDE_V1.has(name)) return;
   const construct = `${FILE_OPERATION_OUTSIDE_V1} (${name})`;
   const span = spanOf(call);
@@ -427,6 +428,53 @@ function isGlobalProcess(e, member) {
   return decl === undefined || !isProjectFile(decl.getSourceFile());
 }
 
+const PROCESS_MODULES = new Set(["node:process", "process"]);
+
+/** The import declaration `decl` (an import specifier, clause or
+ * namespace import) belongs to, or undefined. */
+function importDeclarationOf(decl) {
+  let d = decl;
+  while (d !== undefined && !ts.isImportDeclaration(d)) d = d.parent;
+  return d;
+}
+
+/** Whether `e` is Node's `process` object: the global (not a project name
+ * `process`), or a default or namespace import of `node:process`. */
+function isProcessObject(e) {
+  if (!ts.isIdentifier(e)) return false;
+  const decl = declarationOf(checker.getSymbolAtLocation(e));
+  if (decl === undefined) return e.text === "process";
+  const from = importDeclarationOf(decl);
+  if (from !== undefined) {
+    return PROCESS_MODULES.has(from.moduleSpecifier.text) && (ts.isImportClause(decl) || ts.isNamespaceImport(decl));
+  }
+  return e.text === "process" && !isProjectFile(decl.getSourceFile());
+}
+
+/** Whether `call` calls Node's `umask` (issue #29): on `process` (global,
+ * `import process from "node:process"`, `import * as p from
+ * "node:process"`), imported by name (`import { umask } from
+ * "node:process"`), or taken out of it (`const { umask } = process`). */
+function callsUmask(call) {
+  const callee = call.expression;
+  if (ts.isPropertyAccessExpression(callee)) return callee.name.text === "umask" && isProcessObject(callee.expression);
+  if (!ts.isIdentifier(callee)) return false;
+  const decl = declarationOf(checker.getSymbolAtLocation(callee));
+  if (decl === undefined) return false;
+  if (ts.isImportSpecifier(decl)) {
+    const from = importDeclarationOf(decl);
+    return from !== undefined && PROCESS_MODULES.has(from.moduleSpecifier.text)
+      && (decl.propertyName ?? decl.name).text === "umask";
+  }
+  if (ts.isBindingElement(decl) && ts.isObjectBindingPattern(decl.parent)) {
+    const key = decl.propertyName ?? decl.name;
+    const holder = decl.parent.parent;
+    return ts.isIdentifier(key) && key.text === "umask" && ts.isVariableDeclaration(holder)
+      && holder.initializer !== undefined && isProcessObject(holder.initializer);
+  }
+  return false;
+}
+
 /** Whether a `writeSync` descriptor is standard output or error: the
  * literal 1 or 2, or `process.stdout.fd`/`process.stderr.fd`. */
 function writesStandardStream(fd) {
@@ -435,6 +483,51 @@ function writesStandardStream(fd) {
   if (ts.isNumericLiteral(fd)) return fd.text === "1" || fd.text === "2";
   return ts.isPropertyAccessExpression(fd) && fd.name.text === "fd"
     && (isGlobalProcess(fd.expression, "stdout") || isGlobalProcess(fd.expression, "stderr"));
+}
+
+/** Local time and the current time, which the runtime's `Date` (UTC only)
+ * does not do: `LOCAL_TIME_OUTSIDE_V1 (<what>)`. */
+const LOCAL_TIME_OUTSIDE_V1 = "local time outside the v1 range";
+const LOCAL_DATE_METHODS = new Set([
+  "getFullYear", "getYear", "getMonth", "getDate", "getDay", "getHours", "getMinutes", "getSeconds",
+  "getMilliseconds", "getTimezoneOffset", "setFullYear", "setYear", "setMonth", "setDate", "setHours",
+  "setMinutes", "setSeconds", "setMilliseconds", "toString", "toDateString", "toTimeString", "toLocaleString",
+  "toLocaleDateString", "toLocaleTimeString",
+]);
+
+/** Whether `e` names the global `Date` (not a project name `Date`). */
+function isGlobalDate(e) {
+  if (!ts.isIdentifier(e) || e.text !== "Date") return false;
+  const decl = declarationOf(checker.getSymbolAtLocation(e));
+  return decl === undefined || !isProjectFile(decl.getSourceFile());
+}
+
+/** Whether `e` is a `Date` object (the library's `Date` type). */
+function isDate(e) {
+  const symbol = checker.getTypeAtLocation(e).getSymbol();
+  const decl = symbol?.declarations?.[0];
+  return symbol?.name === "Date" && decl !== undefined && isLibFile(decl.getSourceFile());
+}
+
+/** What local-time or current-time `Date` use a call is
+ * (`Date.getFullYear`, `new Date()`, `Date.now`), or undefined.
+ * `new Date(ms)` and `new Date(text)` are not: one is UTC, and the other
+ * the model reads. */
+function localTimeUse(node) {
+  if (ts.isNewExpression(node) && isGlobalDate(node.expression)) {
+    const n = node.arguments?.length ?? 0;
+    if (n === 0) return "new Date()";
+    if (n >= 2) return "new Date(year, month, ...)";
+    return undefined;
+  }
+  if (!ts.isCallExpression(node)) return undefined;
+  if (isGlobalDate(node.expression)) return "Date()";
+  const callee = node.expression;
+  if (!ts.isPropertyAccessExpression(callee)) return undefined;
+  const name = callee.name.text;
+  if (name === "now" && isGlobalDate(callee.expression)) return "Date.now";
+  if (LOCAL_DATE_METHODS.has(name) && isDate(callee.expression)) return `Date.${name}`;
+  return undefined;
 }
 
 /** The name of the `node:fs` (or `fs`) function `call` calls, imported by
@@ -529,6 +622,7 @@ function scanUnit(body, params) {
   const facts = {
     throws: false, callees: new Set(), thisMutated: false, thisCallees: new Set(), mutated: new Set(),
     paramCallees: new Map(), constsMutated: new Set(), constCallees: new Map(), argUses: [],
+    calls: new Set(), localTime: [],
   };
   const paramSymbols = new Map(params.map((p) => [checker.getSymbolAtLocation(p.name), p.name.text]));
   // Local names and what they hold (as `value` gives it).
@@ -613,6 +707,19 @@ function scanUnit(body, params) {
     if (ts.isPropertyAccessExpression(e) || ts.isElementAccessExpression(e)) changed(value(e.expression));
   };
   const visit = (node, caught) => {
+    // Every unit this code can run: called (also inside `try`) or passed
+    // as a value (`items.map(format)`), for what the entry point reaches.
+    if (ts.isIdentifier(node)) {
+      let d = targetSymbol(checker.getSymbolAtLocation(node))?.valueDeclaration;
+      if (d && ts.isVariableDeclaration(d)) d = d.initializer;
+      if (d && units.has(d)) facts.calls.add(d);
+    }
+    if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
+      const decl = resolvedDeclaration(node);
+      if (decl !== undefined) facts.calls.add(decl);
+      const local = localTimeUse(node);
+      if (local !== undefined) facts.localTime.push({ node, name: local });
+    }
     // Names that refer into something, before the code that uses them.
     if (ts.isForOfStatement(node) && ts.isVariableDeclarationList(node.initializer)) {
       for (const d of node.initializer.declarations) bind(d.name, element(value(node.expression)));
@@ -868,6 +975,17 @@ function constItem(statement, decl) {
   return item;
 }
 
+/** The source file a relative import names, as bundlers and tsc
+ * (`moduleResolution: bundler`) find it: the path as written (`./a.ts`),
+ * then with `.ts` (`./lib/math`), then `index.ts` in that folder
+ * (`./lib`), then a `.js` path as its `.ts` source (`./lib/math.js`).
+ * `undefined` when none is a source file. */
+function resolveImport(rel) {
+  const candidates = [rel, `${rel}.ts`, `${rel}/index.ts`];
+  if (rel.endsWith(".js")) candidates.push(`${rel.slice(0, -3)}.ts`);
+  return candidates.find((c) => files.includes(c));
+}
+
 function importOf(node, fromFile) {
   const from = node.moduleSpecifier.text;
   let file = null;
@@ -876,8 +994,12 @@ function importOf(node, fromFile) {
     if (!inside(target, root)) {
       markUnsupported(node, "import from outside the source folder");
     } else {
-      file = path.relative(root, target).split(path.sep).join("/");
-      if (!files.includes(file)) markUnsupported(node, "import of a file that is not a .ts source");
+      const rel = path.relative(root, target).split(path.sep).join("/");
+      const found = resolveImport(rel);
+      // An unresolved import keeps no file: convert stops with a usage
+      // error naming it (Rust side), instead of following a missing module.
+      if (found === undefined) markUnsupported(node, "import of a file that is not a .ts source");
+      else file = found;
     }
   } else if (!from.startsWith("node:")) {
     markUnsupported(node, "import from a package");
@@ -1018,6 +1140,32 @@ for (const facts of [...[...units.values()].map((u) => u.facts), ...topLevelFact
   }
 }
 
+// Local time where the entry point can reach it stops the conversion
+// before any model call; in code nothing runs, it is only a note. The
+// top-level code of every module is where running starts (a module the
+// entry does not import counts too, which only errs toward stopping).
+const reached = new Set();
+const pending = topLevelFacts.flatMap((facts) => [...facts.calls]);
+while (pending.length > 0) {
+  const decl = pending.pop();
+  if (reached.has(decl) || !units.has(decl)) continue;
+  reached.add(decl);
+  pending.push(...units.get(decl).facts.calls);
+}
+const notes = [];
+const localUses = [
+  ...topLevelFacts.flatMap((facts) => facts.localTime.map((use) => ({ ...use, runs: true }))),
+  ...[...units.entries()].flatMap(([decl, unit]) => unit.facts.localTime.map((use) => ({ ...use, runs: reached.has(decl) }))),
+];
+for (const { node, name, runs } of localUses) {
+  if (runs) {
+    markUnsupported(node, `${LOCAL_TIME_OUTSIDE_V1} (${name})`);
+  } else {
+    const span = spanOf(node);
+    notes.push(`${relOf(node.getSourceFile())}:${span.line}: ${name}: 지역 시각·현재 시각(v1 범위 밖)이지만 진입점에서 닿지 않는 함수에만 있어 멈추지 않습니다`);
+  }
+}
+
 unsupported.sort((a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : a.line - b.line || a.column - b.column));
 const out = {
   schema_version: SCHEMA_VERSION,
@@ -1025,5 +1173,6 @@ const out = {
   frontend: `typescript ${ts.version}`,
   modules,
   unsupported,
+  ...(notes.length > 0 ? { notes } : {}),
 };
 process.stdout.write(JSON.stringify(out) + "\n");

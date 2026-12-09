@@ -805,6 +805,31 @@ fn convert_checks_its_input_before_converting() {
     );
     assert!(!tmp.path().join("c-out").exists());
 
+    // An import of no source file is a usage error naming it, before
+    // anything is written (issue #24: it panicked in the skeleton).
+    let missing = tmp.path().join("missing-import");
+    write(
+        &missing.join("src/main.ts"),
+        "import { twice } from \"./lib/math\";\nconsole.log(twice(2));\n",
+    );
+    let missing_out = tmp.path().join("missing-out");
+    let out = rustport()
+        .arg("convert")
+        .arg(&missing)
+        .arg("--out")
+        .arg(&missing_out)
+        .arg("--skeleton-only")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{}", stderr_text(&out));
+    assert!(
+        stderr_text(&out).contains("import한 파일을 소스 폴더에서 찾지 못했습니다")
+            && stderr_text(&out).contains("main.ts:1"),
+        "{}",
+        stderr_text(&out)
+    );
+    assert!(!missing_out.exists());
+
     // --out must be new, empty or an earlier output.
     let busy = tmp.path().join("busy");
     write(&busy.join("notes.txt"), "mine\n");

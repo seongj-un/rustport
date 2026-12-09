@@ -145,6 +145,9 @@ STD_CHANGES_OUTSIDE_V1 = {
         # Process-wide state and raw descriptors (issue #21): the runtime
         # takes a mode per call instead.
         "umask", "open",
+        # `os` keeps the path as written in its errors (`'a//b/'`), where
+        # `Path.mkdir` reports it normalized (`'a/b'`) (issue #29).
+        "mkdir", "makedirs",
     )
 } | {
     ("shutil", name) for name in (
@@ -275,11 +278,23 @@ def file_operation_outside_v1(call, scope, is_path):
         return f"{found[1]}.{found[2]}"
     opens = (found == ("builtin", None, "open") or found == ("std", "io", "open")
              or (isinstance(func, ast.Attribute) and func.attr == "open" and is_path(func.value)))
-    if opens and any(
-        k.arg == "opener" and not (isinstance(k.value, ast.Constant) and k.value.value is None) for k in call.keywords
-    ):
+    # `opener` is `open`'s 8th parameter, also given by position
+    # (`open(p, "w", -1, None, None, None, True, f)`, issue #29).
+    given = [k.value for k in call.keywords if k.arg == "opener"]
+    if len(call.args) > 7:
+        given.append(call.args[7])
+    if opens and any(not (isinstance(v, ast.Constant) and v.value is None) for v in given):
         return "open with opener"
     return None
+
+
+COMPREHENSIONS = (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)
+
+
+def parameter_names(args):
+    """The names a function's or lambda's parameters bind."""
+    every = args.posonlyargs + args.args + args.kwonlyargs + [a for a in (args.vararg, args.kwarg) if a is not None]
+    return {a.arg for a in every}
 
 
 def iterates_paths(e, is_path):
@@ -792,11 +807,38 @@ class Extractor:
             return bool(found) and found[0] == "std" and found[1] == "pathlib"
 
         def calls(node):
-            for n in ast.walk(node):
-                if isinstance(n, ast.Call):
-                    what = file_operation_outside_v1(n, scope, is_path)
-                    if what is not None:
-                        self.program.mark_unsupported(rel, n, f"{FILE_OPERATION_OUTSIDE_V1} ({what})")
+            # A lambda's parameters and a comprehension's targets are names
+            # of their own scope (issue #29): while inside, they are not
+            # the module's paths; after, the module's names are back.
+            if isinstance(node, ast.Lambda):
+                for default in node.args.defaults + [d for d in node.args.kw_defaults if d is not None]:
+                    calls(default)
+                saved = set(paths)
+                paths.difference_update(parameter_names(node.args))
+                calls(node.body)
+                paths.clear()
+                paths.update(saved)
+                return
+            if isinstance(node, COMPREHENSIONS):
+                saved = set(paths)
+                for gen in node.generators:
+                    calls(gen.iter)
+                    paths.difference_update(n.id for n in ast.walk(gen.target) if isinstance(n, ast.Name))
+                    if isinstance(gen.target, ast.Name) and iterates_paths(gen.iter, is_path):
+                        paths.add(gen.target.id)
+                    for condition in gen.ifs:
+                        calls(condition)
+                for part in (node.key, node.value) if isinstance(node, ast.DictComp) else (node.elt,):
+                    calls(part)
+                paths.clear()
+                paths.update(saved)
+                return
+            if isinstance(node, ast.Call):
+                what = file_operation_outside_v1(node, scope, is_path)
+                if what is not None:
+                    self.program.mark_unsupported(rel, node, f"{FILE_OPERATION_OUTSIDE_V1} ({what})")
+            for child in ast.iter_child_nodes(node):
+                calls(child)
 
         def forget(target):
             for n in ast.walk(target):
@@ -1454,6 +1496,10 @@ class Analyzer:
         self.local_types = {}
         # Locals made from a path (`p = Path(x)`, `q = p / "a"`).
         self.path_locals = set()
+        # Names bound here to something of their own (a `for` target, a
+        # lambda parameter, a comprehension target): never the module's
+        # path constants of the same name.
+        self.scoped_out = set()
 
     def local_names(self, node):
         """Names the function binds itself (symtable), so a module constant
@@ -1661,7 +1707,7 @@ class Analyzer:
         if isinstance(e, ast.BinOp) and isinstance(e.op, ast.Div):
             return self.is_path(e.left)
         if isinstance(e, ast.Name):
-            if e.id in self.locals or e.id in self.params:
+            if e.id in self.locals or e.id in self.params or e.id in self.scoped_out:
                 return e.id in self.path_locals
             return e.id in self.program.path_constants.get(self.unit.rel, ())
         return False
@@ -1672,6 +1718,26 @@ class Analyzer:
         for n in ast.walk(target):
             if isinstance(n, ast.Name):
                 self.path_locals.discard(n.id)
+                self.scoped_out.add(n.id)
+
+    def visit_scope(self, node, handlers, caught_here):
+        """A lambda, a comprehension or a nested function: its parameters
+        and targets are its own names (issue #29), not the paths of the
+        code around it (`[p.replace("-", "_") for p in names]` with a path
+        `p` outside). What it binds is forgotten after it."""
+        saved = (set(self.path_locals), set(self.scoped_out))
+        if isinstance(node, COMPREHENSIONS):
+            for gen in node.generators:
+                self.visit(gen, handlers, caught_here)
+            for part in (node.key, node.value) if isinstance(node, ast.DictComp) else (node.elt,):
+                self.visit(part, handlers, caught_here)
+        else:
+            names = parameter_names(node.args)
+            self.path_locals.difference_update(names)
+            self.scoped_out.update(names)
+            for child in node.body if isinstance(node.body, list) else [node.body]:
+                self.visit(child, handlers)
+        self.path_locals, self.scoped_out = saved
 
     def file_operation(self, node, func):
         """Marks a call that changes files in a way no runtime function
@@ -1813,11 +1879,17 @@ class Analyzer:
             self.visit(stmt, [])
 
     def visit(self, node, handlers, caught_here=None):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             # A nested function's raises count where it is called; walk it
             # for mutations of what it closes over.
+            self.visit_scope(node, handlers, None)
+            return
+        if isinstance(node, ast.ClassDef):
             for child in node.body:
                 self.visit(child, handlers)
+            return
+        if isinstance(node, COMPREHENSIONS):
+            self.visit_scope(node, handlers, caught_here)
             return
         if isinstance(node, (ast.Try, ast.TryStar)):
             names = [self.handler_names(h) for h in node.handlers]
@@ -1892,7 +1964,7 @@ class Analyzer:
             if raised:
                 self.unit.sites.append((raised, f"division raises ZeroDivisionError (line {line})", handlers))
         if isinstance(node, ast.Lambda):
-            self.visit(node.body, handlers)
+            self.visit_scope(node, handlers, None)
             return
         if isinstance(node, ast.AnnAssign):
             # The annotation is a type, not code that runs.
@@ -2124,17 +2196,34 @@ def merge_pair(a, b):
     return merge_types([a, b])
 
 
-def assignable(observed, hint, classes=None):
+def unalias(ty, aliases):
+    """The type a project type alias names (`Pair = tuple[float, float]`),
+    followed through aliases of aliases; other types as they are. Generic
+    aliases are left alone."""
+    seen = set()
+    while aliases and ty.get("kind") == "named" and not ty.get("args"):
+        key = (ty.get("file"), ty.get("name"))
+        if key not in aliases or key in seen:
+            break
+        seen.add(key)
+        ty = aliases[key]
+    return ty
+
+
+def assignable(observed, hint, classes=None, aliases=None):
     """Whether an observed type fits a hint (loosely: same constructor,
     `int` where `float` is hinted, anything where `any` is, a project class
     where the class it extends is hinted). Every member of an observed
-    union has to fit (`None` and `str` fit `str | None`)."""
+    union has to fit (`None` and `str` fit `str | None`). A project type
+    alias in the hint is the type it names (`aliases`: (file, name) -> type)."""
+    hint = unalias(hint, aliases)
+    observed = unalias(observed, aliases)
     if is_unknown(hint) or is_unknown(observed):
         return True
     if observed.get("kind") == "union":
-        return all(assignable(o, hint, classes) for o in observed["types"])
+        return all(assignable(o, hint, classes, aliases) for o in observed["types"])
     if hint.get("kind") == "union":
-        return any(assignable(observed, h, classes) for h in hint["types"])
+        return any(assignable(observed, h, classes, aliases) for h in hint["types"])
     kind = observed.get("kind")
     if kind == "int" and hint.get("kind") in ("float", "num"):
         return True
@@ -2145,7 +2234,7 @@ def assignable(observed, hint, classes=None):
     if kind == "named" and classes is not None:
         cls = classes.get((observed.get("file"), observed.get("name")))
         base = cls.get("extends") if cls else None
-        if base and base != observed and assignable(base, hint, classes):
+        if base and base != observed and assignable(base, hint, classes, aliases):
             return True
     if kind == "named" and hint.get("kind") == "named":
         return (observed.get("file"), observed.get("name")) == (hint.get("file"), hint.get("name"))
@@ -2156,6 +2245,13 @@ def assignable(observed, hint, classes=None):
 
 def apply_observations(program, observed, scopes, modules):
     notes = program.notes
+    # Non-generic project type aliases, so a hint `Pair` and an observed
+    # `tuple[float, float]` are compared as the same type.
+    aliases = {
+        (module["file"], item["name"]): item["ty"]
+        for module in modules for item in module["items"]
+        if item.get("item") == "type_alias" and not item.get("type_params")
+    }
     for (rel, qualname), unit in program.units.items():
         key = f"{rel}:{qualname}"
         seen = observed.functions.get(key)
@@ -2178,7 +2274,7 @@ def apply_observations(program, observed, scopes, modules):
             elif widen_floats(p["ty"], ty) != p["ty"]:
                 p["ty"] = widen_floats(p["ty"], ty)
                 notes.append(f"{rel}: {qualname}: 매개변수 {p['name']}는 float 힌트 자리에 int와 float이 모두 와서 수 타입(num)으로 둡니다")
-            elif not assignable(ty, p["ty"], program.classes):
+            elif not assignable(ty, p["ty"], program.classes, aliases):
                 notes.append(f"{rel}: {qualname}: 매개변수 {p['name']}의 힌트와 실행 중 관찰({', '.join(names)})이 다릅니다. 힌트를 따릅니다")
         names = seen.get("returns", [])
         if names and qualname.split(".")[-1] != "__init__":
@@ -2193,7 +2289,7 @@ def apply_observations(program, observed, scopes, modules):
             elif fn["returns"].get("kind") != "void" and widen_floats(fn["returns"], ty) != fn["returns"]:
                 fn["returns"] = widen_floats(fn["returns"], ty)
                 notes.append(f"{rel}: {qualname}: 반환값은 float 힌트 자리에 int와 float이 모두 와서 수 타입(num)으로 둡니다")
-            elif fn["returns"].get("kind") != "void" and not assignable(ty, fn["returns"], program.classes):
+            elif fn["returns"].get("kind") != "void" and not assignable(ty, fn["returns"], program.classes, aliases):
                 notes.append(f"{rel}: {qualname}: 반환 힌트와 실행 중 관찰({', '.join(names)})이 다릅니다. 힌트를 따릅니다")
     for (rel, name), item in program.classes.items():
         seen = observed.classes.get(f"{rel}:{name}", {})

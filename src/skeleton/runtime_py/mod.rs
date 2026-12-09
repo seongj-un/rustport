@@ -2795,9 +2795,8 @@ impl Path {
     /// `exist_ok`, a folder that exists is fine, a file is not
     /// (`FileExistsError: [Errno 17] File exists: 'p'`). `mode`
     /// (`Some(0o700)`) is the permission bits of `p` only; parents get the
-    /// default 0o777, and the umask applies, as in CPython. Also
-    /// `os.makedirs(p, mode, exist_ok)` (`parents` true) and `os.mkdir(p,
-    /// mode)`. (`rt_`: it changes files, see [`TextIO::rt_open_write`].)
+    /// default 0o777, and the umask applies, as in CPython. (`rt_`: it
+    /// changes files, see [`TextIO::rt_open_write`].)
     pub fn rt_mkdir(&self, parents: bool, exist_ok: bool, mode: Option<u32>) -> Result<(), PyErr> {
         use std::os::unix::fs::DirBuilderExt;
         match std::fs::DirBuilder::new()

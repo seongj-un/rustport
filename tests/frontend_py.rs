@@ -663,6 +663,51 @@ fn a_hint_the_run_contradicts_is_kept_and_reported() {
     );
 }
 
+/// A hint that is a project type alias is the type it names: a hint
+/// `Pair = tuple[float, float]` and the observed `tuple[float, float]` are
+/// the same type, so there is no "hint and run differ" note (issue #26).
+/// An alias of an alias resolves too; a real difference is still noted.
+#[test]
+fn a_type_alias_hint_matches_what_it_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir(&src).unwrap();
+    fs::write(
+        src.join("main.py"),
+        "Pair = tuple[float, float]\nPoint = Pair\nNames = list[str]\n\n\ndef mid(a: Pair, b: Point) -> Pair:\n    return ((a[0] + b[0]) / 2, (a[1] + b[1]) / 2)\n\n\ndef names(n: Names) -> Names:\n    return n\n",
+    )
+    .unwrap();
+    let observed = frontend::Observations {
+        json: serde_json::json!({
+            "functions": {
+                "main.py:mid": {
+                    "params": {"a": ["tuple[float, float]"], "b": ["tuple[float, float]"]},
+                    "returns": ["tuple[float, float]"]
+                },
+                "main.py:names": {"params": {"n": ["str"]}, "returns": ["list[str]"]}
+            },
+            "classes": {}
+        }),
+        python: None,
+        python_path: None,
+        cases: 1,
+        missing: vec![],
+    };
+    let program = extract_py(&src, Some(&observed)).unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(
+        !program.notes.iter().any(|n| n.contains("mid")),
+        "{:?}",
+        program.notes
+    );
+    let differ: Vec<&String> = program
+        .notes
+        .iter()
+        .filter(|n| n.contains("names") && n.contains("다릅니다"))
+        .collect();
+    assert_eq!(differ.len(), 1, "{:?}", program.notes);
+    assert!(differ[0].contains("매개변수 n"), "{differ:?}");
+}
+
 /// The number type (`num`) replaces each `float` of a hint where the run
 /// saw both ints and floats, also inside containers, tuples and optionals,
 /// in fields and in the dataclass constructor that takes them.
@@ -772,4 +817,81 @@ fn observations_that_fit_the_hint_are_not_reported() {
     };
     let program = extract_py(&src, Some(&observed)).unwrap_or_else(|e| panic!("{e:?}"));
     assert!(program.notes.is_empty(), "{:?}", program.notes);
+}
+
+/// A lambda's parameters, a comprehension's targets and a nested
+/// function's parameters are their own names: a `str` called like a path
+/// outside is not a path inside, at the top level and in functions, and
+/// the outer path is still one after them (issue #29). `open`'s `opener`
+/// counts when given by position too; `os.mkdir`/`os.makedirs` are
+/// outside v1.
+#[test]
+fn inner_scopes_do_not_borrow_outer_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir(&src).unwrap();
+    fs::write(
+        src.join("main.py"),
+        r#"import os
+import sys
+from pathlib import Path
+
+p = Path("x")
+NAMES = [p.replace("-", "_") for p in ["a-b", "c-d"]]
+KEYS = sorted(["b", "a"], key=lambda p: p.replace("a", "z"))
+GEN = {p: p.replace("1", "2") for p in ["1"]}
+p.unlink()
+
+
+def work(names: list[str]) -> None:
+    q = Path("y")
+    print([q.replace("-", "_") for q in names])
+    print(list(map(lambda q: q.replace("-", "_"), names)))
+
+    def inner(q: str) -> str:
+        return q.replace("-", "_")
+
+    print(inner("a-b"))
+    q.unlink()
+    print([p.replace("-", "_") for p in names])
+    with open("o", "w", -1, None, None, None, True, None) as f:
+        f.write("x")
+    with open("o", "a", -1, None, None, None, True, opener_fn) as f:
+        f.write("x")
+    os.makedirs("d", mode=0o700, exist_ok=True)
+    os.mkdir("e")
+
+
+def opener_fn(path: str, flags: int) -> int:
+    return 0
+
+
+if __name__ == "__main__":
+    work(sys.argv[1:])
+    print([p.replace("-", "_") for p in sys.argv])
+    p.rename("z")
+"#,
+    )
+    .unwrap();
+    let program = extract_py(&src, None).unwrap_or_else(|e| panic!("{e:?}"));
+    let marked: Vec<(u32, &str)> = program
+        .unsupported
+        .iter()
+        .filter_map(|u| {
+            u.construct
+                .strip_prefix(rustport::ir::FILE_OPERATION_OUTSIDE_V1)
+                .map(|what| (u.line, what))
+        })
+        .collect();
+    assert_eq!(
+        marked,
+        [
+            (9, " (Path.unlink)"),
+            (21, " (Path.unlink)"),
+            (25, " (open with opener)"),
+            (27, " (os.makedirs)"),
+            (28, " (os.mkdir)"),
+            (38, " (Path.rename)"),
+        ]
+    );
 }

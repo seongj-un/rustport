@@ -33,7 +33,7 @@ target/debug/rustport convert samples/python/csvsum --out /tmp/csvsum-skel --ske
   - `std::process`는 `exit`도 쓸 수 없습니다. 런타임의 `py::sys::exit`/`exit_message`가 stdout을 먼저 비우고 종료하기 때문입니다(2단계 결정 7). `std::process`와 `process::exit` 같은 경로, `use std::{process}`, `::std::process`를 모두 거절합니다.
   - 파일을 바꾸는 일은 런타임으로만 합니다. 모델이 쓴 코드는 원본이 파일을 바꾸든 안 바꾸든 `std::fs`를 어떤 형태로도 쓸 수 없습니다(TypeScript와 같은 규칙, [convert.md](convert.md)).
     - 읽기: `py::TextIO::open(path, encoding, newline)`(읽기만 합니다), `py::Path`의 `read_text`, `exists`, `is_file`, `is_dir`, `TextIO`를 받는 `py::csv`의 reader
-    - 바꾸기(`rt_` 이름): `py::TextIO::rt_open_write(path, mode, encoding, newline)`(`open(p, "w")`, `"a"`, `"x"`), `py::Path::rt_write_text`(`write_text`), `py::Path::rt_mkdir(parents, exist_ok, mode)`(`mkdir`, `os.makedirs(p, mode, exist_ok)`는 `parents` 참, `os.mkdir(p, mode)`는 거짓). `mode`는 원본의 `mode=0o700`을 `Some(0o700)`으로 옮긴 것이고 없으면 `None`(기본값 0o777)입니다. CPython처럼 umask가 적용되고 마지막 폴더만 그 권한을 받으며, `parents`로 만드는 위 폴더는 기본값을 받습니다(CPython 3.14.9와 3.12.3에서 확인, issue #21). 쓰는 `TextIO`가 있어야 하는 `py::csv`의 writer와 `print(..., file=f)`도 `rt_open_write`를 거칩니다.
+    - 바꾸기(`rt_` 이름): `py::TextIO::rt_open_write(path, mode, encoding, newline)`(`open(p, "w")`, `"a"`, `"x"`), `py::Path::rt_write_text`(`write_text`), `py::Path::rt_mkdir(parents, exist_ok, mode)`(`mkdir`). `os.mkdir`/`os.makedirs`는 v1 범위 밖이라 프런트엔드가 표시하고 `convert`가 멈춥니다. 오류 문구에 경로를 쓴 그대로(`'a//b/'`) 넣는데, `Path.mkdir`는 정규화한 경로(`'a/b'`)를 넣기 때문입니다(issue #29). `mode`는 원본의 `mode=0o700`을 `Some(0o700)`으로 옮긴 것이고 없으면 `None`(기본값 0o777)입니다. CPython처럼 umask가 적용되고 마지막 폴더만 그 권한을 받으며, `parents`로 만드는 위 폴더는 기본값을 받습니다(CPython 3.14.9와 3.12.3에서 확인, issue #21). 쓰는 `TextIO`가 있어야 하는 `py::csv`의 writer와 `print(..., file=f)`도 `rt_open_write`를 거칩니다.
   - 원본 Python 함수가 파일을 바꾸지 않으면 `rt_open_write`, `rt_write_text`, `rt_mkdir`라는 이름을 어디에 나오든 거절합니다(목록 `RUNTIME_PY_WRITES`). `TextIO`에 다른 이름을 붙이거나(`use ... TextIO as T`, `type T = py::TextIO`, 연관 타입 `<() as H>::T`), `impl`을 더하거나, 함수를 값으로 써도 이 이름을 지나므로 걸립니다. `open`은 읽기만 하므로 검사하지 않습니다. 그래서 프로젝트의 `open`(classmethod `Ledger::open`, 모듈 함수 `storage::open`, 메서드, 필드, 지역 변수)은 모두 받습니다(`tests/fixtures/py/opens`).
   - 다른 언어 런타임의 이름(`write_file`, `rt_append_file`)과 이전 이름(`write_text`)은 프로젝트 이름처럼 받습니다. 프로젝트 도우미 `def write_file(...)`을 부르는 함수가 거짓으로 거절되던 문제가 이것으로 풀렸습니다(issue #19).
   - 변환된 프로그램은 격리 없이 실행되므로, 원본이 바꾸지 않는 함수가 파일을 바꾸는 길은 남기지 않습니다. 원본이 바꾸는지는 뼈대 규칙과 같은 기준으로 정합니다(`open(..., "w")`, `write_text`, `mkdir` 등).
@@ -138,6 +138,22 @@ python3 -I src/skeleton/runtime_py/cpython_expected.py > src/skeleton/runtime_py
 - **`Path("foo.").suffix`**: 런타임은 3.12 규칙(`''`)을 따릅니다. 3.14는 `'.'`입니다.
 - **`csv` 리더의 복사**: Python에서는 같은 리더 객체를 함께 쓰지만, Rust에서 리더를 `clone()`하면 스트림은 함께 쓰고 읽은 위치(`line_num`)는 따로 셉니다. 리더를 필드로 둔 클래스가 `Clone`을 받기 위한 것이라, 생성 코드는 리더를 복사하지 않아야 합니다.
 - `math`, `re`, `itertools`, `functools`에는 런타임 래퍼가 없습니다. 모델이 Rust 표준 라이브러리와 `regex`로 씁니다. `regex`는 되돌아보기와 역참조를 지원하지 않습니다.
+- **`math` 정의역 밖 값의 `ValueError` 문구는 Python 버전마다 다릅니다**(issue #27의 3번). 이 서버의 CPython 3.14.9와 3.12.3에서 확인했습니다.
+
+  | 호출 | 3.14 | 3.12 |
+  |---|---|---|
+  | `sin`·`cos`·`tan`의 무한대 | `expected a finite input, got inf` | `math domain error` |
+  | `sqrt(-1.0)` | `expected a nonnegative input, got -1.0` | `math domain error` |
+  | `log(0.0)`, `log10(-2.0)` | `expected a positive input, got 0.0` | `math domain error` |
+  | `acos(2.0)`, `asin(-2.0)` | `expected a number in range from -1 up to 1, got 2.0` | `math domain error` |
+
+  - 두 버전에서 같은 것: `pow(0.0, -1.0)`은 `math domain error`, `exp(1000.0)`은 `OverflowError: math range error`, NaN은 오류 없이 `nan`입니다.
+  - Rust `f64` 연산은 오류 없이 `NaN`이나 무한대를 돌려줍니다. 그래서 원본이 이 오류를 잡아 문구를 출력하면, 모델이 케이스에서 본 버전의 문구로 직접 씁니다.
+  - 기대 출력은 `record`를 돌린 `python3`의 문구입니다. `record`와 `compare`가 같은 버전을 써야 맞습니다. 다른 버전으로 `record --check`를 하면 이 줄이 다릅니다.
+  - 런타임 래퍼를 두지 않은 이유:
+    - 함수마다 문구가 다르고, 버전마다도 다릅니다.
+    - 변환된 프로그램은 Python 없이 돌기 때문에, 버전을 크레이트에 상수로 넣어야 합니다.
+    - 그런데 그 상수가 `record` 때의 버전과 같다는 보장이 없습니다.
 
 ## v1 지원 범위
 

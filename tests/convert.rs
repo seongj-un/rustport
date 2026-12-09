@@ -648,9 +648,9 @@ fn file_operations_outside_v1_stop_before_any_model_call() {
             // `STALE.unlink()` at the top level, `p.unlink()` in a
             // function, `q.chmod` on an `iterdir()` item; not `.replace`
             // on a name rebound to a str (in a `for` and in the guard).
-            // `os.umask`, `os.open` and `open(.., opener=f)`; not
-            // `opener=None` or `os.makedirs(.., mode=)`. `STALE.rename` in
-            // a function: a module path constant.
+            // `os.umask`, `os.open`, `os.makedirs` (issue #29) and
+            // `open(.., opener=f)`; not `opener=None`. `STALE.rename` in a
+            // function: a module path constant.
             vec![
                 "(Path.unlink)",
                 "(Path.unlink)",
@@ -659,6 +659,7 @@ fn file_operations_outside_v1_stop_before_any_model_call() {
                 "(Path.rename)",
                 "(Path.chmod)",
                 "(os.umask)",
+                "(os.makedirs)",
                 "(os.open)",
                 "(open with opener)",
             ],

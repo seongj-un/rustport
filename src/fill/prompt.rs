@@ -48,6 +48,14 @@ an Ordering. sort() without a comparator compares strings by UTF-16 code units: 
 shift_remove.
 - JSON.stringify(v, null, n) is js::json_stringify(&v, n); fields are printed in declaration order, \
 Option fields marked skip_serializing_if are left out like undefined, other None fields print null.
+- An object whose keys are not fixed (made by spreading like { ...p, start, end }, given keys later, \
+deleted from, or keyed by data) is a js::Object, never a struct with a key order guessed from the \
+cases: js::Object::from_value(&p), then set, spread and delete keep JavaScript's key order (a key set \
+again keeps its place, a new key goes last, integer keys come first), and js::json_stringify prints it.
+- Dates are UTC only: new Date(ms) is js::Date::from_ms, Date.UTC(...) is js::date_utc with all seven \
+arguments (month 0, day 1 and the rest 0 when the original leaves them out), getTime and the getUTC* \
+methods are js::Date's, toISOString is to_iso_string (an invalid date throws RangeError). An invalid \
+date is NaN: keep it, do not compute past the range.
 - console.log(s) is js::console_log, process.stdout.write(s) and fs.writeSync(1, s) are \
 js::stdout_write, console.error is js::console_error, process.stderr.write and fs.writeSync(2, s) \
 are js::stderr_write. process.argv is js::argv(), process.exitCode = n is js::set_exit_code, \
@@ -124,9 +132,8 @@ sys.stderr passed as streams are py::sys::stdout() and py::sys::stderr().
 - open(path) and open(path, \"r\") are py::TextIO::open(path, encoding, newline), which only reads; \
 open(path, \"w\"), \"a\" and \"x\" are py::TextIO::rt_open_write(path, mode, encoding, newline). \
 pathlib.Path is py::Path (p.write_text is rt_write_text; p.mkdir(parents, exist_ok, mode) is \
-rt_mkdir(parents, exist_ok, mode), os.makedirs(p, mode, exist_ok) is \
-py::Path::new(p).rt_mkdir(true, exist_ok, mode), os.mkdir(p, mode) is rt_mkdir(false, false, mode); \
-mode is Some(0o...) when the original gives one, else None); json, csv and argparse are py::json, \
+rt_mkdir(parents, exist_ok, mode); mode is Some(0o...) when the original gives one, else None); \
+json, csv and argparse are py::json, \
 py::csv and py::argparse. Their errors and messages are Python's. Files change only through the \
 runtime's rt_ functions; no std::fs or std::os::*::fs in any form.
 - Python regular expressions: the regex crate has no lookaround and no backreferences; rewrite such \

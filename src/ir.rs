@@ -467,6 +467,13 @@ pub enum Type {
 /// before any model call when one is there.
 pub const FILE_OPERATION_OUTSIDE_V1: &str = "file operation outside the v1 range";
 
+/// The `construct` of an [`Unsupported`] entry for local time or the
+/// current time in TypeScript code the entry point reaches (`local time
+/// outside the v1 range (Date.getFullYear)`): the runtime's `Date` is UTC
+/// only, so `convert` stops before any model call, as for files. In code
+/// nothing reaches, the frontend writes a note instead.
+pub const LOCAL_TIME_OUTSIDE_V1: &str = "local time outside the v1 range";
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Unsupported {
