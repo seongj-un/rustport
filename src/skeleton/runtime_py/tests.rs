@@ -666,11 +666,21 @@ fn bare_parser() -> ArgumentParser {
     p
 }
 
+/// A command name wider than every other invocation sets the help column.
+fn wide_parser() -> ArgumentParser {
+    let mut p = ArgumentParser::new(Some("wide"));
+    p.add_subparsers(Subparsers::new().metavar("C"));
+    p.add_parser("synchronize", SubParser::new().help("sync all"));
+    p.add_parser("go", SubParser::new().help("go"));
+    p
+}
+
 fn sub_builder(name: &str) -> ArgumentParser {
     match name {
         "notes" => notes_parser(),
         "titled" => titled_parser(),
         "bare" => bare_parser(),
+        "wide" => wide_parser(),
         other => panic!("no parser {other}"),
     }
 }

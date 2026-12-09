@@ -390,6 +390,7 @@ pub const SUB_HELP: &[(&str, &str, &str, &str)] = &[
     ("notes", "ls", "usage: notes list [-h] [-n N]\n", "usage: notes list [-h] [-n N]\n\noptions:\n  -h, --help  show this help message and exit\n  -n N        how many\n"),
     ("notes", "clear", "usage: notes clear [-h]\n", "usage: notes clear [-h]\n\noptions:\n  -h, --help  show this help message and exit\n"),
     ("titled", "run", "usage: tool src run [-h] [--fast]\n", "usage: tool src run [-h] [--fast]\n\noptions:\n  -h, --help  show this help message and exit\n  --fast\n"),
+    ("wide", "", "usage: wide [-h] C ...\n", "usage: wide [-h] C ...\n\npositional arguments:\n  C\n    synchronize  sync all\n    go           go\n\noptions:\n  -h, --help     show this help message and exit\n"),
 ];
 
 pub const SUB_PARSE: &[(&str, &[&str], &str)] = &[

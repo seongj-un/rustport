@@ -404,7 +404,16 @@ def build_bare():
     return p
 
 
-SUB_BUILDERS = {"notes": build_notes, "titled": build_titled, "bare": build_bare}
+def build_wide():
+    # A command name wider than every other invocation sets the help column.
+    p = argparse.ArgumentParser(prog="wide")
+    sub = p.add_subparsers(metavar="C")
+    sub.add_parser("synchronize", help="sync all")
+    sub.add_parser("go", help="go")
+    return p
+
+
+SUB_BUILDERS = {"notes": build_notes, "titled": build_titled, "bare": build_bare, "wide": build_wide}
 
 
 def subparser(p, name):
@@ -434,7 +443,7 @@ table("SUB_HELP", "(&str, &str, &str, &str)", [
     f"({rs(name)}, {rs(sub)}, {rs((subparser(SUB_BUILDERS[name](), sub) if sub else SUB_BUILDERS[name]()).format_usage())}, "
     f"{rs((subparser(SUB_BUILDERS[name](), sub) if sub else SUB_BUILDERS[name]()).format_help())})"
     for name, sub in [("notes", ""), ("titled", ""), ("bare", ""), ("notes", "add"), ("notes", "list"),
-                      ("notes", "ls"), ("notes", "clear"), ("titled", "run")]
+                      ("notes", "ls"), ("notes", "clear"), ("titled", "run"), ("wide", "")]
 ])
 SUB_ARGS = [
     ("notes", []), ("notes", ["add", "hello"]), ("notes", ["--verbose", "add", "hi", "--tag", "x"]),
