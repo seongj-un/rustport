@@ -1174,6 +1174,18 @@ fn a_mode_name_bound_to_a_literal_and_modes_that_are_no_permission() {
             "js::rt_write_file(path, \"x\", Some(file_mode)).ok();",
             false,
         ),
+        // The original gives the literal itself; the answer binds it to a
+        // name first.
+        (
+            "writeFileSync(path, \\\"x\\\", { mode: 0o600 }); }",
+            "let m = 0o600; js::rt_write_file(path, \"x\", Some(m)).ok();",
+            false,
+        ),
+        (
+            "writeFileSync(path, \\\"x\\\", { mode: 0o600 }); }",
+            "let m = 0o644; js::rt_write_file(path, \"x\", Some(m)).ok();",
+            true,
+        ),
     ] {
         let program = PROGRAM.replace("writeFileSync(path, \\\"x\\\"); }", code);
         assert_ne!(program, PROGRAM);
@@ -1205,6 +1217,31 @@ fn a_mode_name_bound_to_a_literal_and_modes_that_are_no_permission() {
         names("fs.mkdirSync(d, { recursive: true, mode })"),
         ["mode"]
     );
+    // A module constant named `mode` that is no permission: its source
+    // binds it (`mode = ...`), which gives no name to ask for.
+    let program = PROGRAM
+        .replace(
+            "writeFileSync(path, \\\"x\\\"); }",
+            "writeFileSync(path, \\\"x\\\", { flag: mode }); }",
+        )
+        .replace(
+            "\"items\": [\n",
+            "\"items\": [\n      {\"item\": \"const\", \"name\": \"mode\", \"exported\": false, \"ty\": {\"kind\": \"string\"}, \"literal\": null, \"mutated\": false,\n       \"snippet\": {\"span\": {\"line\": 9, \"column\": 1, \"end_line\": 9}, \"source\": \"const mode = useAppend ? \\\"a\\\" : \\\"w\\\";\"}},\n",
+        );
+    let s = skeleton::generate(&Program::from_json(&program).unwrap(), "app");
+    assert!(
+        s.slots
+            .iter()
+            .any(|x| x.ts_name == "mode" && x.kind == SlotKind::Constant),
+        "{:?}",
+        s.slots
+    );
+    let answer = read_with(
+        &s,
+        &["app::save"],
+        "```rust\nfn save(path: &str) { js::rt_write_file(path, \"x\", None).ok(); }\n```\n",
+    );
+    assert!(answer.problems.is_empty(), "{}", messages(&answer));
 }
 
 #[test]
