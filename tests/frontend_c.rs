@@ -257,6 +257,23 @@ fn shapes_skeleton_follows_the_c_rules() {
     ] {
         assert!(shapes_rs.contains(want), "{want}\n---\n{shapes_rs}");
     }
+    // `char *` may be a buffer the function writes or a string it owns:
+    // the model sets the signature, and the report says why.
+    assert!(
+        shapes_rs.contains(
+            "/// Placeholder: the model writes this function and its signature.\npub fn upper() {"
+        ),
+        "{shapes_rs}"
+    );
+    let upper = skeleton.slots.iter().find(|s| s.name == "upper").unwrap();
+    assert!(upper.signature.is_none(), "{upper:?}");
+    assert!(
+        upper
+            .unmapped
+            .as_deref()
+            .is_some_and(|u| u.contains("char *")),
+        "{upper:?}"
+    );
     let main_rs = &files["src/main.rs"];
     assert!(
         main_rs.contains("mod c;\nmod main_c;\nmod shapes;\n"),

@@ -23,5 +23,6 @@ typedef unsigned long ulong;
 long area(const rect *r);
 void move(point *p, int dx);
 int sum(const int *v, size_t n);
+void upper(char *s);
 
 #endif

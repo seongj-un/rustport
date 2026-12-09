@@ -21,3 +21,10 @@ int sum(const int *v, size_t n)
         s += v[i];
     return s;
 }
+
+void upper(char *s)
+{
+    for (; *s; s++)
+        if (*s >= 'a' && *s <= 'z')
+            *s -= 'a' - 'A';
+}
