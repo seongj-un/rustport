@@ -865,6 +865,101 @@ fn typescript_runtime_writes_follow_the_original() {
         );
     }
 }
+
+/// `fs.writeSync` to standard output or error writes no file (issue #29):
+/// a function whose original only does that may not use the `rt_`
+/// functions either.
+#[test]
+fn write_sync_to_standard_streams_writes_no_file() {
+    let program = PROGRAM.replace(
+        "function total(xs: number[]): number { return 0; }",
+        "function total(xs: number[]): number { writeSync(1, String(xs)); writeSync(process.stderr.fd, String(xs)); return 0; }",
+    );
+    assert_ne!(program, PROGRAM);
+    let s = skeleton::generate(&Program::from_json(&program).unwrap(), "app");
+    let slot = s.slots.iter().find(|slot| slot.id == "app::total").unwrap();
+    assert!(!slot.writes_files);
+    let answer = read_with(
+        &s,
+        &["app::total"],
+        "```rust\nfn total(xs: &[f64]) -> f64 { js::rt_write_file(\"x\", \"y\", None).ok(); xs[0] }\n```\n",
+    );
+    assert!(
+        messages(&answer).contains(
+            "원본 TypeScript 함수가 파일을 바꾸지 않으므로 파일을 바꾸는 런타임 함수를 쓸 수 없습니다: rt_write_file"
+        ),
+        "{}",
+        messages(&answer)
+    );
+    // Standard output itself is taken.
+    let answer = read_with(
+        &s,
+        &["app::total"],
+        "```rust\nfn total(xs: &[f64]) -> f64 { js::stdout_write(\"x\"); js::stderr_write(\"y\"); xs[0] }\n```\n",
+    );
+    assert!(answer.problems.is_empty(), "{}", messages(&answer));
+}
+
+/// The permission bits the original gives must be in the answer, in any
+/// base (issue #29); where the original gives none, `None` is fine.
+#[test]
+fn the_original_mode_reaches_the_rt_call() {
+    let program = PROGRAM.replace(
+        "writeFileSync(path, \\\"x\\\"); }",
+        "writeFileSync(path, \\\"x\\\", { mode: 0o600 }); mkdirSync(path + \\\"d\\\", { mode: 448 }); }",
+    );
+    assert_ne!(program, PROGRAM);
+    let s = skeleton::generate(&Program::from_json(&program).unwrap(), "app");
+    for (body, missing) in [
+        (
+            "js::rt_write_file(path, \"x\", None).ok(); js::rt_mkdir(&format!(\"{path}d\"), false, None).ok();",
+            vec!["0o600", "0o700"],
+        ),
+        (
+            "js::rt_write_file(path, \"x\", Some(0o600)).ok(); js::rt_mkdir(&format!(\"{path}d\"), false, None).ok();",
+            vec!["0o700"],
+        ),
+        (
+            "js::rt_write_file(path, \"x\", Some(384)).ok(); js::rt_mkdir(&format!(\"{path}d\"), false, Some(0x1c0_u32)).ok();",
+            vec![],
+        ),
+    ] {
+        let answer = read_with(
+            &s,
+            &["app::save"],
+            &format!("```rust\nfn save(path: &str) {{ {body} }}\n```\n"),
+        );
+        let text = messages(&answer);
+        let refused: Vec<&str> = ["0o600", "0o700"]
+            .into_iter()
+            .filter(|m| text.contains(&format!("권한 {m}를 주는데 응답에 그 값이 없습니다")))
+            .collect();
+        assert_eq!(refused, missing, "{body}: {text}");
+    }
+    // The fixture's `save` without a mode: no mode is asked for.
+    let answer = read_with(
+        &skeleton(),
+        &["app::save"],
+        "```rust\nfn save(path: &str) { js::rt_write_file(path, \"x\", None).ok(); }\n```\n",
+    );
+    assert!(answer.problems.is_empty(), "{}", messages(&answer));
+}
+
+#[test]
+fn modes_are_read_from_the_original() {
+    let modes = |s: &str| original_modes(s).into_iter().collect::<Vec<_>>();
+    assert_eq!(modes("writeFileSync(p, d, { mode: 0o600 })"), [0o600]);
+    assert_eq!(modes("p.mkdir(mode=0O700, parents=True)"), [0o700]);
+    assert_eq!(modes("mkdirSync(d, { mode: 493 })"), [493]);
+    assert_eq!(modes("mkdirSync(d, 0o755)"), [0o755]);
+    assert!(modes("open(p, mode=\"w\")").is_empty());
+    assert!(modes("if (mode == 3) {} const x = a.mode; mode: number").is_empty());
+    assert_eq!(int_value("0o600u32"), Some(0o600));
+    assert_eq!(int_value("0x1_C0"), Some(0x1c0));
+    assert_eq!(int_value("384usize"), Some(384));
+    assert_eq!(int_value("\"0o600\""), None);
+    assert_eq!(int_value("1.5"), None);
+}
 /// The skeleton of the Python fixture `opens`: a classmethod `open`, a
 /// module function `open` and a project class `File`, none of which
 /// writes a file.

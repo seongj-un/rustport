@@ -579,6 +579,11 @@ impl Slot {
     }
 }
 
+/// TypeScript calls that write, move or remove files. `writeSync` is not
+/// one: the frontend lets it through only to standard output or error
+/// (`writeSync(1, s)`, `js::stdout_write`) and stops the conversion on any
+/// other descriptor (it would come from `openSync`, outside v1), so a
+/// function with it writes no file and may not use the `rt_` functions.
 const WRITE_CALLS: &[&str] = &[
     "writeFileSync",
     "appendFileSync",
@@ -591,7 +596,6 @@ const WRITE_CALLS: &[&str] = &[
     "writeFile(",
     "appendFile(",
     "createWriteStream",
-    "writeSync",
     "mkdtempSync",
 ];
 
