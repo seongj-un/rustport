@@ -55,7 +55,8 @@ pub fn escape(ident: String) -> String {
     }
 }
 
-/// A function, constant or import name: `process` gives `process_`. The
+/// A function, constant, import, parameter or field name: `process`
+/// gives `process_` (a field keeps its JSON name with a serde rename). The
 /// checks read a bare `process` inside a macro call (`println!("{}",
 /// process(x))`) as the module `std::process` passed to a macro and refuse
 /// the function (`docs/sandbox.md`); `r#process` is read as `process` too.
