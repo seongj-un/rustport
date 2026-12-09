@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::commands::{self, BuildOptions, RustBinary};
 use crate::convert::{ConvertOptions, Input, REPORT_FILE, write_crate};
-use crate::crate_check;
+use crate::crate_check::{self, Origin};
 use crate::error::Error;
 use crate::exec;
 use crate::fill::accept::{self, Ask, Problem};
@@ -202,7 +202,7 @@ pub fn run_with(
     // failed build without one leaves the last attempt).
     let rendered = skeleton.render(&state.filled);
     write_crate(&options.out, &rendered.files)?;
-    let unsafe_count = crate_check::check(&options.out)
+    let unsafe_count = crate_check::check(&options.out, crate_check::Origin::Converted)
         .ok()
         .map(|c| c.unsafe_count);
     let times = match (&input.sample, &cases) {
@@ -330,7 +330,12 @@ fn build_until_ok(
         let rendered = ctx.skeleton.render(&state.filled);
         write_crate(ctx.out, &rendered.files)?;
         state.builds += 1;
-        let prepared = match commands::prepare_build(ctx.out, Some(ctx.target), ctx.isolation) {
+        let prepared = match commands::prepare_build(
+            ctx.out,
+            Some(ctx.target),
+            ctx.isolation,
+            Origin::Converted,
+        ) {
             Ok(prepared) => prepared,
             Err(failure) => {
                 state.stopped = Some(format!(
@@ -543,8 +548,13 @@ fn skeleton_alone_builds(ctx: &Ctx<'_>) -> Alone {
         let rendered = ctx.skeleton.render_alone();
         write_crate(dir.path(), &rendered.files)
             .map_err(|e| Alone::Unknown(format!("크레이트 쓰기: {e}")))?;
-        let prepared = commands::prepare_build(dir.path(), Some(ctx.target), ctx.isolation)
-            .map_err(|f| Alone::Unknown(format!("빌드 준비: {}", f.error)))?;
+        let prepared = commands::prepare_build(
+            dir.path(),
+            Some(ctx.target),
+            ctx.isolation,
+            Origin::Converted,
+        )
+        .map_err(|f| Alone::Unknown(format!("빌드 준비: {}", f.error)))?;
         let built = prepared.build(
             dir.path(),
             &ctx.skeleton.package,

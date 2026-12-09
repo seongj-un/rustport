@@ -104,9 +104,10 @@ fn samples_cover_the_required_case_kinds() {
 fn reference_crates_are_safe_and_use_allowed_crates_only() {
     for sample in sample_dirs() {
         let crate_dir = sample.join("reference-rust");
-        // The same check rustport runs before every build.
-        let checked = rustport::crate_check::check(&crate_dir)
-            .unwrap_or_else(|problems| panic!("{}: {problems:#?}", crate_dir.display()));
+        // The same check rustport runs before `compare --rust` builds it.
+        let checked =
+            rustport::crate_check::check(&crate_dir, rustport::crate_check::Origin::Given)
+                .unwrap_or_else(|problems| panic!("{}: {problems:#?}", crate_dir.display()));
         assert_eq!(checked.unsafe_count, 0, "{}: unsafe", crate_dir.display());
         for name in &checked.dependencies {
             assert!(
