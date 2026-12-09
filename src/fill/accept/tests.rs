@@ -1524,6 +1524,28 @@ fn option_variables_bound_to_no_object_literal() {
     );
     let (seen, text) = refused_text(&answer);
     assert!(!seen, "enc: {text}");
+    // A project constant passed whole is an options constant: its mode
+    // alone meets it, with no other mode problem.
+    let program = local(r#"writeFileSync(path, \"x\", OPTS); }"#);
+    let constants = PROGRAM
+        .replace(
+            r#"writeFileSync(path, \"x\"); }"#,
+            r#"writeFileSync(path, \"x\", OPTS); }"#,
+        )
+        .replace(
+            "\"items\": [\n",
+            "\"items\": [\n      {\"item\": \"const\", \"name\": \"OPTS\", \"exported\": false, \"ty\": {\"kind\": \"object\", \"fields\": []}, \"literal\": null, \"mutated\": false,\n       \"snippet\": {\"span\": {\"line\": 9, \"column\": 1, \"end_line\": 9}, \"source\": \"const OPTS = { mode: 0o640 };\"}},\n",
+        );
+    let with_constant = skeleton::generate(&Program::from_json(&constants).unwrap(), "app");
+    for (s, refused) in [(&program, true), (&with_constant, false)] {
+        let answer = read_with(
+            s,
+            &["app::save"],
+            "```rust\nfn save(path: &str) { js::rt_write_file(path, \"x\", Some(0o640)).ok(); }\n```\n",
+        );
+        let (seen, text) = refused_text(&answer);
+        assert_eq!(seen, refused, "OPTS: {text}");
+    }
     // The variables and what they are bound to.
     let variables = |s: &str| {
         ts_option_variables(s)
