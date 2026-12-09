@@ -252,9 +252,6 @@ fn local_roots(skeleton: &Skeleton, module: &str, file: &syn::File) -> BTreeSet<
     if skeleton.is_python() {
         roots.insert("py".to_string());
     }
-    if skeleton.is_c() {
-        roots.insert("c".to_string());
-    }
     if let Some(m) = skeleton.modules.iter().find(|m| m.name == module)
         && let Ok(header) = syn::parse_file(&m.header)
     {
