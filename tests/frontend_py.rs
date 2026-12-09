@@ -334,6 +334,130 @@ fn followup_shapes_match_their_snapshot() {
     assert_eq!(fields, ["qty", "price", "total", "cache"]);
 }
 
+/// A program that catches only `IndexError`: a dict the function makes
+/// raises `KeyError`, which nothing catches.
+const CATCHES_INDEX: &str = r#"import sys
+
+
+def load(words):
+    return {w: 0 for w in words}
+
+
+def bump_literal(words: list[str]) -> dict[str, int]:
+    seen = {}
+    for w in words:
+        seen[w] += 1
+    return seen
+
+
+def bump_call(words: list[str]) -> dict[str, int]:
+    seen = dict()
+    for w in words:
+        seen[w] += 1
+    return seen
+
+
+def bump_comp(words: list[str]) -> dict[str, int]:
+    seen = {w: 0 for w in words}
+    for w in words:
+        seen[w] += 1
+    return seen
+
+
+def bump_hinted(words: list[str]) -> dict[str, int]:
+    seen: dict[str, int] = load(words)
+    for w in words:
+        seen[w] += 1
+    return seen
+
+
+def bump_unknown(words: list[str]) -> dict[str, int]:
+    seen = load(words)
+    for w in words:
+        seen[w] += 1
+    return seen
+
+
+def main() -> int:
+    try:
+        path = sys.argv[1]
+    except IndexError:
+        return 2
+    print(path)
+    return 0
+"#;
+
+/// A program that catches only `KeyError`: a list the function makes
+/// raises `IndexError`, which nothing catches.
+const CATCHES_KEY: &str = r#"def pick(words):
+    return words
+
+
+def first_literal(words: list[str]) -> str:
+    xs = []
+    xs.extend(words)
+    return xs[0]
+
+
+def first_call(words: list[str]) -> str:
+    xs = list()
+    xs.extend(words)
+    return xs[0]
+
+
+def first_comp(words: list[str]) -> str:
+    xs = [w for w in words]
+    return xs[0]
+
+
+def first_unknown(words: list[str]) -> str:
+    xs = pick(words)
+    return xs[0]
+
+
+def main() -> int:
+    d = {"a": 1}
+    try:
+        return d["b"]
+    except KeyError:
+        return 1
+"#;
+
+/// Locals the function makes as containers (`{}`, `dict()`, a dict
+/// comprehension, `[]`, `list()`, a list comprehension, or a hint on the
+/// local) raise only their own lookup error; a local made by a call of
+/// unknown kind raises whichever one the program catches.
+#[test]
+fn locals_made_as_containers_raise_only_their_lookup_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let cases: [(&str, &str, &[&str], &[&str]); 2] = [
+        (
+            "catches-index",
+            CATCHES_INDEX,
+            &["bump_literal", "bump_call", "bump_comp", "bump_hinted"],
+            &["bump_unknown"],
+        ),
+        (
+            "catches-key",
+            CATCHES_KEY,
+            &["first_literal", "first_call", "first_comp"],
+            &["first_unknown"],
+        ),
+    ];
+    for (name, source, quiet, raising) in cases {
+        let src = dir.path().join(name).join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("main.py"), source).unwrap();
+        let program = extract_py(&src, None).unwrap_or_else(|e| panic!("{e:?}"));
+        for f in quiet {
+            assert!(!function(&program, "main.py", f).throws, "{name}: {f}");
+        }
+        for f in raising {
+            assert!(function(&program, "main.py", f).throws, "{name}: {f}");
+        }
+    }
+}
+
 /// A link to a file or a folder stops the frontend, as in the TypeScript
 /// one; the file it points to is never read into the program.
 #[test]
