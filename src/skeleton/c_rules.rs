@@ -610,6 +610,7 @@ impl Gen<'_> {
             unmapped: Some(format!("{why}({})", c_text(&c.ty))),
             ts_source: c.snippet.source.clone(),
             writes_files: false,
+            file_modes: Vec::new(),
             rule_body: None,
         }
     }
@@ -634,6 +635,7 @@ impl Gen<'_> {
             unmapped,
             ts_source: f.snippet.source.clone(),
             writes_files: writes_files(&f.snippet.source),
+            file_modes: Vec::new(),
             rule_body: None,
         }
     }

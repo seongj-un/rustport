@@ -81,7 +81,15 @@
               "end_line": 12
             },
             "source": "function main(argv: string[]): number {\n  const values: number[] = [];\n  fill(values, argv.length);\n  fs.writeFileSync(\"out.txt\", String(values));\n  return 0;\n}"
-          }
+          },
+          "file_modes": [
+            {
+              "call": "writeFileSync",
+              "line": 10,
+              "options": null,
+              "mode": null
+            }
+          ]
         }
       ],
       "statements": [

@@ -81,6 +81,10 @@ pub struct Module {
     /// prototypes has no module of its own.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub includes: Vec<String>,
+    /// TypeScript: the file-making calls of the top-level `statements`
+    /// ([`Function::file_modes`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub file_modes: Vec<FileMode>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -302,6 +306,48 @@ pub struct Function {
     /// reference for the model only; never put in the crate (decision 2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine_translation: Option<String>,
+    /// TypeScript: every call in the function that makes a file or folder,
+    /// with where its permission bits come from (issue #41).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub file_modes: Vec<FileMode>,
+}
+
+/// TypeScript: one `writeFileSync`, `appendFileSync` or `mkdirSync` call
+/// and where its permission bits come from, as the frontend's type checker
+/// reads its options argument (issue #41). The answer's `rt_` calls must
+/// pass them (`src/fill/accept.rs`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileMode {
+    /// `writeFileSync`, `appendFileSync` or `mkdirSync`.
+    pub call: String,
+    pub line: u32,
+    /// The options argument as written (one line, cut at 120 characters);
+    /// `None` without one.
+    pub options: Option<String>,
+    /// `None` when the call gives no mode: no options argument, a string
+    /// as an encoding, an object whose type or value has no `mode`.
+    pub mode: Option<ModeSource>,
+}
+
+/// Where a call's permission bits come from. The answer meets it by
+/// passing one of `names`, or every one of `literals` and `parts`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModeSource {
+    /// Names that stand for the whole mode: a variable bound to it
+    /// (`dirMode`), a parameter (`perm`), a member (`cfg.dirMode` by its
+    /// last name), the options variable (`opts`), a callee (`makeOptions`).
+    pub names: Vec<String>,
+    /// The integer literals it is made of (every branch's).
+    pub literals: Vec<u64>,
+    /// The other names it is made of: a condition (`secret`), a branch's
+    /// name.
+    pub parts: Vec<String>,
+    /// What the frontend followed: `literal`, `local`, `constant`,
+    /// `parameter`, `destructuring`, `member`, `assignment`, `branch`,
+    /// `expression`, `call`, `unknown`.
+    pub from: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

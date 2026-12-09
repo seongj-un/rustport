@@ -988,7 +988,333 @@ function functionOf(node, name, exported, outer, asItem = false) {
     ...(node.body ? [node.body] : []),
   ];
   units.set(node, { fn, facts: null, method: null, body, params: node.parameters.filter((p) => ts.isIdentifier(p.name)) });
+  const modes = fileModesOf(body);
+  if (modes.length > 0) fn.file_modes = modes;
   return fn;
+}
+
+// ----------------------------------------------------------- file modes
+
+/** The runtime's calls that make a file or folder, with the place of
+ * their options argument (`mkdirSync`'s may be the mode itself). */
+const MODE_CALLS = new Map([["writeFileSync", 2], ["appendFileSync", 2], ["mkdirSync", 1]]);
+const MAX_MODE_DEPTH = 16;
+
+/** Every call of [`MODE_CALLS`] in `body` (one node or a list, nested
+ * functions included) with where its permission bits come from (issue
+ * #41): `mode` is null when the call gives none (no options argument, a
+ * string as an encoding, an object whose type or value has no `mode`).
+ * Otherwise the answer meets it by passing one of `names` (a name that
+ * stands for the whole mode: `dirMode`, a parameter `perm`, the options
+ * variable `opts`, a callee `makeOptions`), or by passing every one of
+ * `literals` and `parts` (the names it also depends on: a condition, a
+ * branch's name). `from` says what was followed (`literal`, `local`,
+ * `constant`, `parameter`, `destructuring`, `member`, `assignment`,
+ * `branch`, `expression`, `call`, `unknown`). */
+function fileModesOf(body) {
+  const records = [];
+  const visit = (node) => {
+    if (ts.isCallExpression(node)) {
+      const name = fsFunctionName(node);
+      if (name !== undefined && MODE_CALLS.has(name)) {
+        const arg = node.arguments[MODE_CALLS.get(name)];
+        const mode = arg === undefined ? undefined : optionMode(arg, name === "mkdirSync", 0, new Set());
+        records.push({
+          call: name,
+          line: spanOf(node).line,
+          options: arg === undefined ? null : [...arg.getText().replace(/\s+/g, " ")].slice(0, EXCERPT_CHARS).join(""),
+          mode: mode === undefined ? null : {
+            names: [...mode.names],
+            literals: [...mode.literals].sort((a, b) => a - b),
+            parts: [...mode.parts].sort(),
+            from: [...mode.from],
+          },
+        });
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  for (const node of [].concat(body ?? [])) visit(node);
+  return records;
+}
+
+const newMode = () => ({ names: new Set(), literals: new Set(), parts: new Set(), from: new Set() });
+const givesMode = (m) => m !== undefined && m.names.size + m.literals.size + m.parts.size > 0;
+
+/** `m` is the same value as `into`: its names stand for `into` too. */
+function joinSame(into, m) {
+  if (m === undefined) return;
+  for (const key of ["names", "literals", "parts", "from"]) for (const x of m[key]) into[key].add(x);
+}
+
+/** `m` is one of the values `into` is made of (a branch, an operand, a
+ * later assignment): the first name standing for it is needed, or else
+ * its literals and parts. */
+function joinPart(into, m) {
+  if (m === undefined) return;
+  if (m.names.size > 0) into.parts.add([...m.names][0]);
+  else {
+    for (const v of m.literals) into.literals.add(v);
+    for (const n of m.parts) into.parts.add(n);
+  }
+  for (const f of m.from) into.from.add(f);
+}
+
+function bare(e) {
+  while (ts.isParenthesizedExpression(e) || ts.isAsExpression(e) || ts.isNonNullExpression(e)
+    || ts.isSatisfiesExpression(e) || ts.isTypeAssertionExpression(e)) e = e.expression;
+  return e;
+}
+
+/** `undefined`, `null` or `void 0`: no value. */
+function isNoValue(e) {
+  if (e.kind === ts.SyntaxKind.NullKeyword || ts.isVoidExpression(e)) return true;
+  return ts.isIdentifier(e) && e.text === "undefined";
+}
+
+/** What a type can be, for an options argument: `none` (only undefined
+ * or null), `string`, `number`, `no-mode` (objects without a `mode`
+ * property: `{ flag: "a" }`, `{ recursive: true }`) or `other` (an object
+ * with `mode`, a mix, or a type the checker does not know). */
+function modeTypeKind(type) {
+  const members = type.isUnion() ? type.types : [type];
+  const values = members.filter((t) => (t.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Null | ts.TypeFlags.Void)) === 0);
+  if (values.length === 0) return "none";
+  if (values.every((t) => (t.flags & ts.TypeFlags.StringLike) !== 0)) return "string";
+  if (values.every((t) => (t.flags & ts.TypeFlags.NumberLike) !== 0)) return "number";
+  if (values.every((t) => (t.flags & ts.TypeFlags.Object) !== 0 && checker.getPropertyOfType(t, "mode") === undefined)) {
+    return "no-mode";
+  }
+  return "other";
+}
+
+/** Whether a type annotation names Node's `BufferEncoding` (an encoding,
+ * also through a project alias or with `| undefined`), which the checker
+ * cannot resolve: the frontend loads no `@types/node`. */
+function namesEncoding(typeNode, depth = 0) {
+  if (typeNode === undefined || depth > 8) return false;
+  if (ts.isParenthesizedTypeNode(typeNode)) return namesEncoding(typeNode.type, depth + 1);
+  if (ts.isUnionTypeNode(typeNode)) {
+    const noValue = (t) => t.kind === ts.SyntaxKind.UndefinedKeyword
+      || (ts.isLiteralTypeNode(t) && t.literal.kind === ts.SyntaxKind.NullKeyword);
+    const values = typeNode.types.filter((t) => !noValue(t));
+    return values.length > 0 && values.every((t) => namesEncoding(t, depth + 1));
+  }
+  if (!ts.isTypeReferenceNode(typeNode)) return false;
+  const name = typeNode.typeName.getText();
+  if (name === "BufferEncoding" || name === "NodeJS.BufferEncoding") return true;
+  const decl = checker.getSymbolAtLocation(typeNode.typeName)?.declarations?.[0];
+  return decl !== undefined && ts.isTypeAliasDeclaration(decl) && namesEncoding(decl.type, depth + 1);
+}
+
+/** Whether the name or member `e` is declared as a `BufferEncoding`
+ * ([`namesEncoding`]): a parameter, a variable, a property, or a name
+ * destructured from an object whose property is. */
+function declaredEncoding(e) {
+  const at = ts.isPropertyAccessExpression(e) ? e.name : e;
+  if (!ts.isIdentifier(at)) return false;
+  const decl = targetSymbol(checker.getSymbolAtLocation(at))?.valueDeclaration;
+  if (decl === undefined) return false;
+  if (ts.isBindingElement(decl)) {
+    const key = (decl.propertyName ?? decl.name).getText();
+    const prop = checker.getPropertyOfType(checker.getTypeAtLocation(decl.parent), key);
+    return namesEncoding(prop?.valueDeclaration?.type);
+  }
+  return namesEncoding(decl.type);
+}
+
+/** The project names in `e` (locals, parameters, constants and project
+ * properties; `Math`, `parseInt` and other runtime names left out). */
+function projectNames(e) {
+  const names = [];
+  const visit = (node) => {
+    if (ts.isIdentifier(node) && !ts.isPartOfTypeNode(node)) {
+      const symbol = targetSymbol(checker.getSymbolAtLocation(node));
+      const decl = symbol?.valueDeclaration ?? symbol?.declarations?.[0];
+      if (decl !== undefined && isProjectFile(decl.getSourceFile()) && !names.includes(node.text)) names.push(node.text);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(e);
+  return names;
+}
+
+/** The mode of an options argument (`{ mode }`, `opts`, `0o700` for
+ * `mkdirSync`, whose `mkdir` reads a string as a mode too). */
+function optionMode(e, mkdir, depth, seen) {
+  if (e === undefined || depth > MAX_MODE_DEPTH) return undefined;
+  e = bare(e);
+  if (isNoValue(e)) return undefined;
+  const kind = modeTypeKind(checker.getTypeAtLocation(e));
+  if (kind === "none" || kind === "no-mode" || (kind === "string" && !mkdir)) return undefined;
+  if (kind === "other" && !mkdir && declaredEncoding(e)) return undefined;
+  if (kind === "number" || kind === "string") return valueMode(e, depth, seen);
+  const follow = (x, d, s) => optionMode(x, mkdir, d, s);
+  if (ts.isObjectLiteralExpression(e)) {
+    const m = newMode();
+    for (const p of e.properties) {
+      if (ts.isPropertyAssignment(p) && !ts.isComputedPropertyName(p.name) && p.name.text === "mode") {
+        joinSame(m, valueMode(p.initializer, depth + 1, seen));
+      } else if (ts.isShorthandPropertyAssignment(p) && p.name.text === "mode") {
+        joinSame(m, nameMode(p.name, checker.getShorthandAssignmentValueSymbol(p), depth + 1, seen, valueMode, false));
+      } else if (ts.isSpreadAssignment(p)) {
+        joinSame(m, follow(p.expression, depth + 1, seen));
+      }
+    }
+    return givesMode(m) ? m : undefined;
+  }
+  return shapeMode(e, depth, seen, follow, true);
+}
+
+/** The mode of an expression that is the permission bits themselves
+ * (`0o700`, `dirMode`, `secret ? 0o600 : 0o644`, `cfg.dirMode`). */
+function valueMode(e, depth, seen) {
+  if (e === undefined || depth > MAX_MODE_DEPTH) return undefined;
+  e = bare(e);
+  if (isNoValue(e)) return undefined;
+  if (ts.isNumericLiteral(e)) {
+    const m = newMode();
+    m.literals.add(Number(e.text));
+    m.from.add("literal");
+    return m;
+  }
+  if (ts.isStringLiteralLike(e)) {
+    if (!/^[0-7]+$/.test(e.text)) return undefined;
+    const m = newMode();
+    m.literals.add(parseInt(e.text, 8));
+    m.from.add("literal");
+    return m;
+  }
+  if (ts.isBinaryExpression(e) && e.operatorToken.kind !== ts.SyntaxKind.QuestionQuestionToken
+    && e.operatorToken.kind !== ts.SyntaxKind.BarBarToken) {
+    const m = newMode();
+    joinPart(m, valueMode(e.left, depth + 1, seen));
+    joinPart(m, valueMode(e.right, depth + 1, seen));
+    m.from.add("expression");
+    return givesMode(m) ? m : undefined;
+  }
+  return shapeMode(e, depth, seen, valueMode, false);
+}
+
+/** What `optionMode` and `valueMode` share: names, members, branches,
+ * calls, and the project names of anything else. */
+function shapeMode(e, depth, seen, follow, options) {
+  if (ts.isIdentifier(e)) return nameMode(e, checker.getSymbolAtLocation(e), depth, seen, follow, options);
+  if (ts.isConditionalExpression(e)) return branchMode([e.whenTrue, e.whenFalse], e.condition, depth, seen, follow);
+  if (ts.isBinaryExpression(e) && (e.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken
+    || e.operatorToken.kind === ts.SyntaxKind.BarBarToken)) {
+    return branchMode([e.left, e.right], undefined, depth, seen, follow);
+  }
+  const m = newMode();
+  if (ts.isPropertyAccessExpression(e)) {
+    m.names.add(e.name.text);
+    m.from.add("member");
+    const symbol = checker.getSymbolAtLocation(e.name);
+    const decl = symbol?.valueDeclaration;
+    if (decl !== undefined && isProjectFile(decl.getSourceFile()) && !seen.has(decl)) {
+      const next = new Set(seen).add(decl);
+      if (ts.isPropertyAssignment(decl)) joinSame(m, follow(decl.initializer, depth + 1, next));
+    }
+    return m;
+  }
+  if (ts.isCallExpression(e)) {
+    const callee = bare(e.expression);
+    const name = ts.isIdentifier(callee) ? callee.text : ts.isPropertyAccessExpression(callee) ? callee.name.text : undefined;
+    if (name !== undefined) {
+      m.names.add(name);
+      m.from.add("call");
+      return m;
+    }
+  }
+  for (const name of projectNames(e)) m.parts.add(name);
+  m.from.add("expression");
+  return givesMode(m) ? m : undefined;
+}
+
+/** Branches of a condition or of `??`/`||`: each one a part, with the
+ * project names of the condition. No branch with a mode, no mode. */
+function branchMode(branches, condition, depth, seen, follow) {
+  const m = newMode();
+  for (const b of branches) joinPart(m, follow(b, depth + 1, seen));
+  if (!givesMode(m)) return undefined;
+  if (condition !== undefined) for (const name of projectNames(condition)) m.parts.add(name);
+  m.from.add("branch");
+  return m;
+}
+
+/** Assignments in a source file (`x = ...`, `x.mode = ...`), cached. */
+const assignmentCache = new Map();
+function assignmentsIn(sf) {
+  if (!assignmentCache.has(sf)) {
+    const found = [];
+    const visit = (node) => {
+      if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken) found.push(node);
+      ts.forEachChild(node, visit);
+    };
+    visit(sf);
+    assignmentCache.set(sf, found);
+  }
+  return assignmentCache.get(sf);
+}
+
+/** A name: it stands for its mode. A function's own variable also gives
+ * what it is bound to, and later assignments to it (and, as options, to
+ * its `mode`: `opts.mode = 0o700`) as parts; a variable bound to values
+ * that give no mode gives none. A module constant gives its value only
+ * as options (an options object passed whole, issue #35); as the bits
+ * themselves its name is needed (issue #31). A parameter, a destructured
+ * name or anything unknown stands by its name alone. */
+function nameMode(id, symbol, depth, seen, follow, options) {
+  const target = targetSymbol(symbol);
+  const decl = target?.valueDeclaration ?? target?.declarations?.[0];
+  const m = newMode();
+  m.names.add(id.text);
+  if (decl === undefined || !isProjectFile(decl.getSourceFile())) {
+    m.from.add("unknown");
+    return m;
+  }
+  if (seen.has(decl)) return m;
+  const next = new Set(seen).add(decl);
+  if (ts.isParameter(decl)) {
+    m.from.add("parameter");
+    return m;
+  }
+  if (ts.isBindingElement(decl)) {
+    m.from.add("destructuring");
+    return m;
+  }
+  if (!ts.isVariableDeclaration(decl)) {
+    m.from.add("unknown");
+    return m;
+  }
+  if (isModuleConst(decl)) {
+    m.from.add("constant");
+    if (options) joinSame(m, follow(decl.initializer, depth + 1, next));
+    return m;
+  }
+  m.from.add("local");
+  let bound = decl.initializer !== undefined;
+  const values = newMode();
+  if (decl.initializer !== undefined) joinSame(values, follow(decl.initializer, depth + 1, next));
+  for (const a of assignmentsIn(decl.getSourceFile())) {
+    const left = bare(a.left);
+    const same = (x) => ts.isIdentifier(x) && targetSymbol(checker.getSymbolAtLocation(x)) === target;
+    if (same(left)) {
+      bound = true;
+      joinPart(values, follow(a.right, depth + 1, next));
+    } else if (options && (ts.isPropertyAccessExpression(left) || ts.isElementAccessExpression(left)) && same(bare(left.expression))) {
+      const key = ts.isPropertyAccessExpression(left) ? left.name.text
+        : ts.isStringLiteralLike(left.argumentExpression) ? left.argumentExpression.text : undefined;
+      if (key !== "mode") continue;
+      bound = true;
+      const later = valueMode(a.right, depth + 1, next);
+      if (later !== undefined) values.from.add("assignment");
+      joinPart(values, later);
+    }
+  }
+  if (bound && !givesMode(values)) return undefined;
+  joinSame(m, values);
+  return m;
 }
 
 // ---------------------------------------------------------------- items
@@ -1183,6 +1509,7 @@ function moduleOf(rel) {
   // Code that runs at the top level: the statements and the initializers
   // of constants (functions are units of their own).
   const topLevel = [];
+  const statements = [];
   for (const statement of sf.statements) {
     if (ts.isImportDeclaration(statement)) {
       module.imports.push(importOf(statement, rel));
@@ -1229,9 +1556,12 @@ function moduleOf(rel) {
     } else {
       module.statements.push(snippetOf(statement));
       topLevel.push(statement);
+      statements.push(statement);
     }
   }
   topLevelBodies.push(topLevel);
+  const modes = fileModesOf(statements);
+  if (modes.length > 0) module.file_modes = modes;
   return module;
 }
 

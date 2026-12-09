@@ -294,6 +294,7 @@ fn an_untyped_shared_constant_gets_its_state_from_the_models_return_type() {
         unmapped: Some("Set<number>".into()),
         ts_source: String::new(),
         writes_files: false,
+        file_modes: Vec::new(),
         rule_body: None,
     };
     let state = slot
