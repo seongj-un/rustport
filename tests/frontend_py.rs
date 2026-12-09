@@ -394,6 +394,20 @@ fn types_without_hints_come_from_the_cases_and_values_do_not() {
         function(program, "main.py", "describe").returns,
         Type::String
     );
+    // An observed subparsers object is the parser (the runtime adds
+    // commands on it), and adding a command changes it.
+    let parser =
+        serde_json::json!({"kind": "runtime", "name": "argparse.ArgumentParser", "args": []});
+    let add_commands = function(program, "main.py", "add_commands");
+    assert_eq!(
+        serde_json::to_value(&add_commands.params[0].ty).unwrap(),
+        parser
+    );
+    assert!(add_commands.params[0].mutated);
+    assert_eq!(
+        serde_json::to_value(&function(program, "main.py", "parser").returns).unwrap(),
+        parser
+    );
     assert!(program.notes.is_empty(), "{:?}", program.notes);
 }
 

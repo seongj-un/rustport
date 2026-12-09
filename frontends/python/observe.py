@@ -37,8 +37,6 @@ RUNTIME_NAMES = {
     ("_csv", "writer"): "csv.writer",
     ("argparse", "Namespace"): "argparse.Namespace",
     ("argparse", "ArgumentParser"): "argparse.ArgumentParser",
-    # The runtime adds commands on the parser (see extract.py).
-    ("argparse", "_SubParsersAction"): "argparse.ArgumentParser",
     ("re", "Pattern"): "re.Pattern",
     ("re", "Match"): "re.Match",
     ("builtins", "range"): "range",
