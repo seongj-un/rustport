@@ -51,7 +51,9 @@ Option fields marked skip_serializing_if are left out like undefined, other None
 - An object whose keys are not fixed (made by spreading like { ...p, start, end }, given keys later, \
 deleted from, or keyed by data) is a js::Object, never a struct with a key order guessed from the \
 cases: js::Object::from_value(&p), then set, spread and delete keep JavaScript's key order (a key set \
-again keeps its place, a new key goes last, integer keys come first), and js::json_stringify prints it.
+again keeps its place, a new key goes last, integer keys come first), and js::json_stringify prints it. \
+js::Object holds no undefined values (leave such a key out; set(k, &None) prints null) and spreads only \
+objects (set each index for a spread array or string).
 - Dates are UTC only: new Date(ms) is js::Date::from_ms, Date.UTC(...) is js::date_utc with all seven \
 arguments (month 0, day 1 and the rest 0 when the original leaves them out), getTime and the getUTC* \
 methods are js::Date's, toISOString is to_iso_string (an invalid date throws RangeError). An invalid \

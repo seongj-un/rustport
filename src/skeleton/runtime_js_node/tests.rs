@@ -23,6 +23,45 @@ fn json_parse_matches_v8() {
     }
 }
 
+/// Issue #31: nesting past `JSON_MAX_DEPTH` is a `RangeError` the program
+/// can catch (100,000 levels aborted the process before); within it, a
+/// value parses, prints and is freed. Converted crates are release builds
+/// on the 8 MiB main thread, where 5000 levels of parse, both stringify
+/// forms and drop need between 2 and 4 MiB (measured); this unoptimized
+/// test build takes several times that per level, hence the larger stack.
+#[test]
+fn json_depth_is_capped_with_a_range_error() {
+    std::thread::Builder::new()
+        .stack_size(64 * 1024 * 1024)
+        .spawn(|| {
+            let max = js::JSON_MAX_DEPTH;
+            let arrays = |n: usize| "[".repeat(n) + &"]".repeat(n);
+            for n in [100_000, max + 1] {
+                let e = js::json_parse(&arrays(n)).unwrap_err();
+                assert_eq!(
+                    (e.name.as_str(), e.message.as_str()),
+                    ("RangeError", "Maximum call stack size exceeded"),
+                    "{n}"
+                );
+            }
+            // Deep text that fails for another reason still says why.
+            let e = js::json_parse(&("[".repeat(max) + "x")).unwrap_err();
+            assert_eq!(e.name, "SyntaxError");
+            let objects = "{\"a\":".repeat(max) + "1" + &"}".repeat(max);
+            // Exactly `max` levels each (a `[]` in the middle would be one more).
+            let mixed = "[{\"0\":".repeat(max / 2) + "1" + &"}]".repeat(max / 2);
+            for text in [arrays(max), objects, mixed] {
+                let value = js::json_parse(&text).unwrap();
+                assert_eq!(js::json_stringify(&value, 0), text);
+                assert!(js::json_stringify(&value, 2).len() > text.len());
+                drop(value);
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
 /// Integers that a double holds stay integers (so `as_i64` works); the
 /// rest are doubles, as JavaScript numbers.
 #[test]

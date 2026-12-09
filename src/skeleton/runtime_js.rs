@@ -345,8 +345,20 @@ fn write_json(out: &mut String, value: &serde_json::Value, indent: usize, level:
                 return;
             }
             out.push('{');
-            // JavaScript prints array-index keys first, ascending.
-            for (i, (key, item)) in js_key_order(map.clone()).iter().enumerate() {
+            // JavaScript prints array-index keys first, ascending (by
+            // reference: cloning the map would copy the whole subtree at
+            // every level).
+            let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+            if entries.iter().any(|(k, _)| is_array_index(k)) {
+                entries.sort_by_key(|(k, _)| {
+                    if is_array_index(k) {
+                        (0, k.parse::<u64>().unwrap_or(0))
+                    } else {
+                        (1, 0)
+                    }
+                });
+            }
+            for (i, (key, item)) in entries.into_iter().enumerate() {
                 if i > 0 {
                     out.push(',');
                 }
@@ -374,9 +386,19 @@ fn write_json(out: &mut String, value: &serde_json::Value, indent: usize, level:
 /// too large for a double is `null`). Object keys follow JavaScript
 /// order: integer keys first, ascending, then the rest in text order; a
 /// repeated key keeps its first place and its last value.
+///
+/// Arrays and objects nest at most [`JSON_MAX_DEPTH`] deep; deeper text
+/// is `RangeError: Maximum call stack size exceeded`, an error the program
+/// can catch, where Node reads it (Node reads a million levels). Within
+/// that depth, the value also prints (`json_stringify`) and is freed
+/// without running out of stack.
 pub fn json_parse(text: &str) -> Result<serde_json::Value, JsError> {
     let units: Vec<u16> = text.encode_utf16().collect();
-    let mut parser = JsonParser { s: &units, pos: 0 };
+    let mut parser = JsonParser {
+        s: &units,
+        pos: 0,
+        depth: 0,
+    };
     let parsed = parser.value().and_then(|value| {
         parser.space();
         if parser.pos < units.len() {
@@ -388,11 +410,22 @@ pub fn json_parse(text: &str) -> Result<serde_json::Value, JsError> {
             Ok(value)
         }
     });
-    parsed.map_err(|fault| JsError::new("SyntaxError", &json_message(&units, fault)))
+    parsed.map_err(|fault| match fault {
+        JsonFault::Depth => JsError::new("RangeError", "Maximum call stack size exceeded"),
+        fault => JsError::new("SyntaxError", &json_message(&units, fault)),
+    })
 }
+
+/// How deep `json_parse` nests arrays and objects. Parsing, printing and
+/// freeing a value are recursive: 5000 levels take between 2 and 4 MiB of
+/// a release build's stack, half the main thread's 8 MiB, where 50,000
+/// overflowed it (an abort no `catch` sees).
+pub const JSON_MAX_DEPTH: usize = 5000;
 
 /// Where and why `JSON.parse` stopped, as V8 reports it.
 enum JsonFault {
+    /// Nested deeper than [`JSON_MAX_DEPTH`].
+    Depth,
     /// The text ended where more was needed.
     End,
     /// A digit after a leading zero.
@@ -406,6 +439,8 @@ enum JsonFault {
 struct JsonParser<'a> {
     s: &'a [u16],
     pos: usize,
+    /// Arrays and objects open around `pos`.
+    depth: usize,
 }
 
 impl JsonParser<'_> {
@@ -432,8 +467,19 @@ impl JsonParser<'_> {
         match u8::try_from(c).unwrap_or(0) {
             b'"' => self.string().map(Value::String),
             b'-' | b'0'..=b'9' => self.number(),
-            b'{' => self.object(),
-            b'[' => self.array(),
+            b'{' | b'[' => {
+                if self.depth == JSON_MAX_DEPTH {
+                    return Err(JsonFault::Depth);
+                }
+                self.depth += 1;
+                let nested = if c == u16::from(b'{') {
+                    self.object()
+                } else {
+                    self.array()
+                };
+                self.depth -= 1;
+                nested
+            }
             b't' => self.literal("true", Value::Bool(true)),
             b'f' => self.literal("false", Value::Bool(false)),
             b'n' => self.literal("null", Value::Null),
@@ -688,13 +734,17 @@ fn json_message(s: &[u16], fault: JsonFault) -> String {
         }
         JsonFault::Message(message, pos) => return format!("{message} in JSON {}", at(pos)),
         JsonFault::Token(pos) => pos,
+        // `json_parse` makes this a RangeError; the text is the same.
+        JsonFault::Depth => return "Maximum call stack size exceeded".to_string(),
     };
     let text = String::from_utf16_lossy(s);
     if ["undefined", "NaN", "Infinity", "[object Object]"].contains(&text.as_str()) {
         return format!("\"{text}\" is not valid JSON");
     }
     let token = char::from_u32(u32::from(s[pos])).unwrap_or('\u{fffd}');
-    // The whole text when it is short, else 10 units on each side.
+    // The whole text when it is short, else 10 units on each side. V8
+    // writes the leading "..." from position 10 on, even though nothing
+    // is cut off at exactly 10.
     let context = if s.len() <= 20 {
         format!("\"{text}\"")
     } else {
@@ -702,7 +752,7 @@ fn json_message(s: &[u16], fault: JsonFault) -> String {
         let to = (pos + 10).min(s.len());
         format!(
             "{}\"{}\"{}",
-            if from > 0 { "..." } else { "" },
+            if pos >= 10 { "..." } else { "" },
             String::from_utf16_lossy(&s[from..to]),
             if to < s.len() { "..." } else { "" }
         )
@@ -744,6 +794,12 @@ fn js_key_order(
 /// in that order. Values are JSON values (`serde_json::Value`); `set` and
 /// `spread` take anything serde serializes, so a struct spreads its fields
 /// in declaration order, as a JavaScript object literal does.
+///
+/// What it cannot hold: `undefined` values (a `None` set is `null`, which
+/// `JSON.stringify` prints where JavaScript leaves an `undefined` key out:
+/// do not set the key, and mind that `keys` then lacks it), and spreads of
+/// an array or a string (JavaScript gives index keys, `{ ..."ab" }` is
+/// `{"0":"a","1":"b"}`; `spread` gives nothing: `set` each index instead).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Object(serde_json::Map<String, serde_json::Value>);
 
@@ -770,7 +826,8 @@ impl Object {
     }
 
     /// `o = { ...o, ...value }`: each key of `value`, in its order, set on
-    /// this object.
+    /// this object. Only objects spread: an array or a string adds nothing
+    /// here (JavaScript adds its indexes as keys).
     pub fn spread<T: serde::Serialize + ?Sized>(&mut self, value: &T) {
         if let Ok(serde_json::Value::Object(map)) = serde_json::to_value(value) {
             for (key, item) in js_key_order(map) {

@@ -86,6 +86,11 @@ pub const JSON_PARSE: &[(&str, Result<&str, &str>)] = &[
     ("\"\\ud83d\\ude00\\n\\u00e9\"", Ok("\"😀\\né\"")),
     ("  [ ]  ", Ok("[]")),
     ("{}", Ok("{}")),
+    ("[1,1,1,1,]xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", Err("Unexpected token ']', \"[1,1,1,1,]xxxxxxxxx\"... is not valid JSON")),
+    ("[1,1,1,1, ]xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", Err("Unexpected token ']', ...\"[1,1,1,1, ]xxxxxxxxx\"... is not valid JSON")),
+    ("[1,1,1,1,1,]xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", Err("Unexpected token ']', ...\"1,1,1,1,1,]xxxxxxxxx\"... is not valid JSON")),
+    ("xxxxxxxxxxxxxxxxxxxxx]", Err("Unexpected token 'x', \"xxxxxxxxxx\"... is not valid JSON")),
+    ("[1,1,1,1,1,1,1,1,1,1, ]x", Err("Unexpected token ']', ...\",1,1,1,1, ]x\" is not valid JSON")),
 ];
 
 /// Operations on an object that starts empty, and `JSON.stringify` of it.
