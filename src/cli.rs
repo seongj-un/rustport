@@ -18,7 +18,7 @@ rustport: Python, TypeScript, C 프로그램을 Rust로 옮기고 원본과 똑�
 사용법:
   rustport record  <샘플 폴더> [--check] [--no-sandbox]
   rustport compare <샘플 폴더> --rust <크레이트 폴더> [--json] [--target-dir <폴더>] [--no-sandbox]
-  rustport convert <프로젝트 폴더> --out <폴더> [--lang ts] [--model <이름>]
+  rustport convert <프로젝트 폴더> --out <폴더> [--lang ts|python|c] [--model <이름>]
                    [--record-llm <폴더> | --replay <폴더>] [--target-dir <폴더>]
                    [--skeleton-only]
 
@@ -31,7 +31,7 @@ rustport: Python, TypeScript, C 프로그램을 Rust로 옮기고 원본과 똑�
            --json        결과를 JSON 객체 하나로 stdout에 씁니다(docs/samples.md).
            --target-dir  cargo 빌드 폴더. 주지 않으면 매번 새 임시 폴더에 빌드합니다.
   convert  프로젝트의 src/를 Rust 크레이트로 변환해 --out 폴더에 씁니다
-           (docs/convert.md). 지금은 TypeScript만 지원합니다. 프로젝트가
+           (docs/convert.md). TypeScript, Python, C를 받습니다. 프로젝트가
            샘플(sample.toml)이면 케이스를 모두 통과할 때까지 고칩니다.
            --lang           생략하면 sample.toml이나 파일 확장자로 정합니다.
            --model          함수를 채울 모델(기본 sonnet).

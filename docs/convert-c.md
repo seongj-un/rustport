@@ -2,9 +2,11 @@
 
 C 프로젝트의 `src/`를 Rust 크레이트로 옮기는 경로입니다. 전체 흐름, 옵션, 보고서, 격리는 TypeScript와 같으니 [convert.md](convert.md)를 먼저 보세요. 이 문서는 C에서 다른 점과 v1이 지원하는 범위를 적습니다. 결정의 근거는 3단계 명세(Hermes 결정 1~7)입니다.
 
-지금(PR 3A)은 뼈대까지입니다. `--skeleton-only`만 받고, 함수 본문을 모델이 채우는 단계는 PR 3B에서 들어옵니다. `--skeleton-only` 없이 C 프로젝트를 주면 사용법 오류(종료 코드 2)로 멈춥니다.
+PR 3B부터 함수 본문을 모델이 채웁니다. 흐름(채우기, 빌드 오류 고치기, 케이스 고치기, 호출 상한 40회, 429면 멈춤, 녹화와 재생)은 TypeScript와 같습니다. `--skeleton-only`는 뼈대만 만들어 `cargo check`합니다.
 
 ```sh
+target/debug/rustport convert samples/c/wordstat --out /tmp/wordstat --target-dir target/convert
+target/debug/rustport convert samples/c/wordstat --out /tmp/wordstat --replay tests/replay/c-wordstat --target-dir target/convert
 target/debug/rustport convert samples/c/wordstat --out /tmp/wordstat-skel --skeleton-only --target-dir target/convert
 ```
 
@@ -42,6 +44,7 @@ target/debug/rustport convert samples/c/wordstat --out /tmp/wordstat-skel --skel
    - clang은 위치의 파일 이름을 바뀔 때만 출력합니다. 그래서 `clang::Walker`가 트리를 글자 순서대로 따라가며 파일을 기억합니다.
 3. **뼈대(규칙)** `src/skeleton/c_rules.rs`: 아래 "뼈대 규칙"
 4. **런타임** `src/skeleton/runtime_c/mod.rs`: 생성 크레이트에 `src/c.rs`로 그대로 복사합니다. 아래 "런타임"
+5. **채우기(모델)** `src/fill/`: 아래 "모델이 채우는 것"
 
 입력 규칙은 다른 언어와 같습니다. 변환은 `sample.toml`과 `<프로젝트>/src`만 읽고, `reference-rust/`는 읽지 않습니다. `src`나 그 안의 링크는 따라가지 않습니다.
 
@@ -63,10 +66,10 @@ target/debug/rustport convert samples/c/wordstat --out /tmp/wordstat-skel --skel
 - 인라인 어셈블리, 비트필드, 공용체(`union`), 이름 없는 구조체 멤버
 - 표준 C 밖의 헤더(`header outside the C standard library (<unistd.h>)`)
 - 로케일(`<locale.h>`): 런타임은 C 로케일만 지원합니다.
-- 런타임에 없는 파일 작업. 표시는 `file operation outside the v1 range (...)`이고, issue #19와 같은 문구입니다. Python·TypeScript처럼 `convert`가 모델 호출 전에 멈춥니다(3B부터 해당).
+- 런타임에 없는 파일 작업. 표시는 `file operation outside the v1 range (...)`이고, issue #19와 같은 문구입니다. Python·TypeScript처럼 `convert`가 모델 호출 전에 멈춥니다(보고서 `files_outside_v1`).
   - `remove`, `rename`, `tmpfile`, `tmpnam`, `freopen`
   - `fopen`의 다른 모드(`r+`, `w+`, `x` 등)와 리터럴이 아닌 모드
-- 런타임에 없는 표준 함수(issue #28). 표시는 `standard library function outside the v1 runtime (rand)`입니다. 모델이 흉내 내면 원본과 다른 값을 만들 수 있는 것들입니다.
+- 런타임에 없는 표준 함수(issue #28). 표시는 `standard library function outside the v1 runtime (rand)`이고 `ir::STD_FUNCTION_OUTSIDE_V1` 상수 하나로 씁니다. 모델이 흉내 내면 원본과 다른 값을 만들 수 있는 것들이라, 파일 작업처럼 `convert`가 모델 호출 전에 멈춥니다(보고서 `std_functions_outside_v1`, 호출 0회).
   - 난수와 시각: `rand`, `srand`, `random`, `drand48`, `time`, `clock`, `localtime`, `strftime` 등
   - 입력 해석: `scanf` 계열, `strtoul`/`strtoll`/`strtof`, `atof`/`atol`
   - 위치 이동과 버퍼 설정: `fseek`, `ftell`, `rewind`, `ungetc`, `getline`, `setvbuf`, `vprintf` 계열
@@ -79,7 +82,7 @@ target/debug/rustport convert samples/c/wordstat --out /tmp/wordstat-skel --skel
 결정 3, x86_64 Linux 기준입니다.
 
 - **모듈**: `table.c`는 `src/table.rs`가 됩니다. 뼈대가 쓰는 이름(`main`, `c` 등)은 `_c`를 붙입니다(`main.c`는 `main_c`). 함수는 snake_case이고 Rust 키워드는 `r#move`처럼 씁니다. 타입은 PascalCase, 상수는 SCREAMING_CASE입니다.
-- **`char`의 부호**: x86_64의 C `char`는 부호가 있지만 뼈대 타입은 `u8`(바이트)입니다. C가 `char`를 `int`로 넓히는 곳(`int c = s[i]`, `c < 0`)은 `b as i8 as i32`로 옮겨야 합니다. 이 안내는 런타임 머리 주석에 있어 3B 프롬프트에 들어갑니다. `char` 상수 `'\xe9'`(clang 값 -23)는 같은 바이트 `233`의 `u8` 상수가 됩니다(issue #28).
+- **`char`의 부호**: x86_64의 C `char`는 부호가 있지만 뼈대 타입은 `u8`(바이트)입니다. C가 `char`를 `int`로 넓히는 곳(`int c = s[i]`, `c < 0`)은 `b as i8 as i32`로 옮겨야 합니다. 이 안내는 C 시스템 프롬프트(`SYSTEM_C`)에 있습니다. `char` 상수 `'\xe9'`(clang 값 -23)는 같은 바이트 `233`의 `u8` 상수가 됩니다(issue #28).
 - **정수**: `char`, `unsigned char`는 `u8`(바이트), `signed char`는 `i8`, `short`는 `i16`, `int`는 `i32`, `unsigned`는 `u32`, `long`과 `long long`은 `i64`, `unsigned long`은 `u64`입니다. `size_t`와 `uintptr_t`는 `usize`, `ssize_t`, `ptrdiff_t`, `intptr_t`는 `isize`이고, `<stdint.h>`의 타입은 폭 그대로입니다. 실수는 `float`가 `f32`, `double`이 `f64`이고, `_Bool`은 `bool`입니다.
 - **구조체**: 필드가 모두 값(숫자, `bool`, 크기 있는 배열, 규칙이 선언한 구조체와 enum)이면 규칙이 선언합니다. 이때 `#[derive(Debug, Clone, Copy, PartialEq)]`를 붙이고, 0 값이 있으면 `Default`도 붙입니다. 포인터 필드나 크기 없는 배열(`char word[]`)이 있으면 누가 무엇을 가지는지 타입에 없으므로 모델이 정합니다. 뼈대에는 그 이유를 주석으로 남기고, 보고서 `notes`에도 적습니다.
 - **enum**: C 값을 그대로 가진 `#[repr(i32)]` enum입니다. 값이 겹치면 모델이 정합니다.
@@ -87,9 +90,14 @@ target/debug/rustport convert samples/c/wordstat --out /tmp/wordstat-skel --skel
 - **매개변수**
   - 값은 값으로 받습니다.
   - `const char *`는 `&[u8]`(NUL 없음), `FILE *`는 `&c::File`입니다.
-  - `const T *`는 `&T`이고, 뒤에 길이 매개변수(`n`, `len`, `count`, `size`, `nfiles` 같은 이름의 정수)가 오면 `&[T]`입니다. 길이 매개변수는 그대로 둡니다.
+  - `const T *`는 `&T`이고, 뒤에 길이 매개변수(`n`, `len`, `count`, `size`, `nfiles` 같은 이름의 정수, `ir::is_length_name`)가 오면 `&[T]`입니다. 길이 매개변수는 그대로 둡니다.
   - 규칙 타입 `T`의 `T *`는 `&mut T`이고, 뒤에 길이 매개변수가 오면 `&mut [T]`입니다(`int *a, int n`, issue #28).
-  - 본문이 배열처럼 쓰는 포인터(`p[i]`, `p + 1`, `*(p - 1)`, `p++`, `p += n`)인데 길이 매개변수가 뒤따르지 않으면, 길이를 알 수 없으므로 시그니처를 모델이 정합니다.
+  - 본문이 배열처럼 쓰는 포인터(`indexed`)인데 길이 매개변수가 뒤따르지 않으면, 길이를 알 수 없으므로 시그니처를 모델이 정합니다. 배열처럼 쓰는 것은 다음입니다(PR #32 리뷰).
+    - `p[i]`, `p + 1`, `*(p - 1)`, `p++`, `p += n`
+    - `memset`, `memcpy`, `memmove`, `memcmp`, `qsort`, `bsearch`의 배열 자리에 넘김
+    - 지역 포인터에 담음(`int *q = p;`)
+    - 배열을 받는 다른 프로젝트 함수에 넘김. 그 함수의 매개변수가 `indexed`이거나 길이가 뒤따르면 배열을 받는 것이고, 호출을 따라 더 바뀌지 않을 때까지 전파합니다(아래에 정의된 함수도 같음).
+  - `*p`, `p->field`, 값 하나를 받는 자리에 넘기는 것으로만 쓰는 포인터(`deref_only`)는 길이 이름이 뒤따라도 `&mut T`(또는 `&T`)입니다(`int *total, int n`, `struct rect *r, int size`).
   - 이 밖의 포인터는 시그니처를 모델이 정하고, 보고서에 이유를 남깁니다. 포인터의 포인터, `void *`, 모델이 정하는 구조체를 가리키는 포인터, `char *`(쓰는 버퍼인지 가진 문자열인지 타입에 없음), 함수 포인터가 해당합니다. 1B의 제네릭 함수와 같은 경로입니다.
   - 매개변수는 `mut`입니다. C 매개변수는 본문이 바꿀 수 있는 지역 변수이기 때문입니다.
 - **반환**: 값은 그대로 돌려줍니다. 포인터를 돌려주는 함수는 소유권을 모델이 정합니다.
@@ -102,7 +110,7 @@ target/debug/rustport convert samples/c/wordstat --out /tmp/wordstat-skel --skel
 
 ### 알려진 한계
 
-- NULL이 될 수 있는 `const char *` 매개변수(`if (s == NULL)`)는 `Option<&[u8]>`이어야 합니다. 그런데 규칙은 타입만 보므로 `&[u8]`로 씁니다. 3B에서 이런 함수가 나오면 규칙을 고치거나 모델에게 넘깁니다.
+- NULL이 될 수 있는 `const char *` 매개변수(`if (s == NULL)`)는 `Option<&[u8]>`이어야 합니다. 그런데 규칙은 타입만 보므로 `&[u8]`로 씁니다. wordstat에는 이런 함수가 없습니다. 나오면 규칙을 고치거나 모델에게 넘깁니다.
 - `const T *` 뒤의 길이를 이름으로 알아봅니다. 길이가 다른 이름이면 `&T`가 됩니다.
 
 ## 런타임 `src/c.rs`
@@ -115,7 +123,11 @@ target/debug/rustport convert samples/c/wordstat --out /tmp/wordstat-skel --skel
   - `puts`/`putchar`/`fputs`/`fputc`/`fwrite`도 있습니다. `puts`는 glibc 2.39처럼 쓴 바이트 수(줄바꿈 포함)를 돌려줍니다.
   - `%s`, `puts`, `fputs`는 첫 NUL에서 멈춥니다(`c_str`). `snprintf`로 채운 버퍼 전체를 넘겨도 C처럼 NUL 앞까지만 나갑니다.
   - `#` 플래그는 `%g`에서도 소수점과 뒤의 0을 남깁니다(`%#g` of 1은 `1.00000`).
-  - 버퍼링도 glibc와 같습니다. 케이스는 stdout이 터미널이 아닌 상태로 돌기 때문에, stdout은 완전 버퍼링됩니다. 버퍼가 차면 4096바이트 단위로만 쓰고 나머지는 남기며, `fflush`와 `exit`에서 모두 써집니다. stderr는 버퍼 없이 바로 써집니다. 그래서 둘이 섞이는 순서가 원본과 같습니다.
+  - 버퍼링도 glibc 2.39와 같습니다. 케이스는 stdout이 터미널이 아닌 상태로 돌기 때문에, stdout과 쓰기 파일은 4096바이트 버퍼로 완전 버퍼링되고 `fflush`, `fclose`, `exit`에서 모두 써집니다. stderr는 버퍼 없이 바로 써집니다. 그래서 둘이 섞이는 순서가 원본과 같습니다(PR #32 리뷰로 바로잡음).
+    - 바이트 단위 호출(`putc`, `fputc`, `putchar`, `vfprintf`, `puts`의 줄바꿈): 버퍼가 정확히 차도 바로 쓰지 않고, 다음 바이트가 올 때 씁니다.
+    - 블록 호출(`fwrite`, `fputs`, `puts`의 본문, glibc의 `xsputn`): 들어가는 만큼 버퍼에 넣고, 남으면 버퍼를 쓴 뒤 나머지의 4096바이트 단위를 바로 씁니다. 스트림의 첫 쓰기(아직 버퍼가 없음)도 이 규칙이라 4096바이트 이상이면 바로 나갑니다.
+    - `printf`/`fprintf`는 gcc와 clang이 바꾸는 호출을 따릅니다(두 컴파일러의 어셈블리로 확인). `fprintf(f, "%s", s)`는 `fputs`, 형식 없는 `fprintf(f, "글")`은 `fwrite`, `printf("글\n")`과 `printf("%s\n", s)`는 `puts`이고, 나머지는 `vfprintf`입니다.
+    - `c_expected.c`의 `BUFFERING` 표는 14가지 호출 순서마다 호출 뒤의 파일 크기와, 같은 파일에 버퍼 없이 쓴 바이트(`> f 2>&1`의 stderr)와의 순서를 glibc에서 뽑은 것입니다. 시험 `buffering_and_order_match_glibc`가 같은 호출을 런타임에 돌려 비교합니다.
 - **파일**
   - `fopen(path, mode)`는 읽기(`r`, `rb`)만 합니다. 쓰기는 `rt_fopen_write(path, mode)`로만 합니다(`w`, `wb`, `a`, `ab`).
   - `fgets`/`fread`/`getc`/`getchar`/`feof`/`ferror`/`fclose`/`fflush`, `stdin()`/`stdout()`/`stderr()`
@@ -134,7 +146,38 @@ target/debug/rustport convert samples/c/wordstat --out /tmp/wordstat-skel --skel
     - 파일을 바꾸는 토큰(`OpenOptions`, `File::options`, `DirBuilder`, `hard_link`, `symlink` 등)이 `rt_` 함수에만 있는지
     - `rt_` 함수가 모두 공개이고 목록에 있는지
     - `rt_`가 아닌 함수(공개든 아니든)가 `rt_` 함수를 부르지 않는지
-  - 응답 검사의 C 규칙(원본이 파일을 쓰지 않는 함수에서 `rt_` 이름 거절)은 3B에서 들어옵니다.
+  - 응답 검사는 원본 C 함수가 쓰기 모드로 `fopen`하지 않으면 `rt_fopen_write`를 거절합니다(아래 "응답 검사").
+
+## 모델이 채우는 것
+
+- **시스템 프롬프트** `prompt::SYSTEM_C`: 고정 규칙만 있고 코드와 경로는 없습니다(결정 9).
+  - safe Rust만 씁니다. unsafe, extern, 날 포인터, macro_rules, include 계열을 쓰지 않습니다.
+  - c2rust 번역은 참고일 뿐 복사하지 않습니다(결정 2).
+  - `malloc`/`realloc`/`free`는 `Vec`, `Box`, `Option<Box<T>>`로 옮깁니다(결정 3). 해시 테이블 버킷과 사슬 순서처럼 C가 만드는 순서는 그대로 둡니다.
+  - 정수는 C 폭 그대로이고, 부호 없는 연산과 해시는 `wrapping_*`입니다.
+  - issue #28의 결정 세 가지를 적었습니다. C가 `char`를 `int`로 넓히는 곳은 `b as i8 as i32`, `%s`·`puts`·`fputs`는 첫 NUL에서 멈춤, 닫지 않은 쓰기 `FILE`은 `exit`에서 써짐입니다.
+  - 출력, 파일, `exit`, `errno`는 런타임 `c::` 함수로만 합니다. 쓰기 `fopen`은 `c::rt_fopen_write`입니다.
+  - `qsort`는 안정 정렬이 아니므로 같은 값의 순서에 기대지 않는다는 v1 전제를 적었습니다.
+- **사용자 프롬프트**(모듈마다)
+  - 런타임 `crate::c`의 공개 시그니처와 문서
+  - 크레이트 개요: 모듈마다 타입, 상수, 시그니처. 모델이 앞에서 쓴 시그니처와 타입도 들어갑니다.
+  - `.c` 파일과 같은 이름의 `.h` 파일. 구조체 필드가 헤더에 있기 때문입니다. `convert`가 링크를 따라가지 않고 소스와 같은 상한으로 읽습니다.
+  - c2rust를 돌렸으면 물어보는 함수의 기계 번역. "참고일 뿐 복사하지 말 것"이라는 줄 아래에 둡니다.
+  - 채울 함수 목록. 규칙이 모델에게 넘긴 타입(`Strbuf` 등)도 "이 응답에서 정의할 것"으로 적고, 응답이 정의하면 다시 묻지 않습니다.
+- **모델이 시그니처를 정하는 함수**: 규칙이 타입을 옮기지 못한 함수(`void *`, 모델이 정하는 구조체의 포인터, 길이 없는 배열)는 시그니처 없이 묻습니다. 응답의 시그니처를 그대로 받습니다. 모듈은 import 순서(`strbuf`, `table`, `main_c`)로 채우므로, 뒤 모듈의 프롬프트 개요에 앞에서 정한 시그니처와 타입이 나옵니다. 1B의 제네릭 함수와 같은 경로입니다.
+
+### 응답 검사
+
+TypeScript·Python과 같은 규칙(시그니처, `todo!` 금지, unsafe·extern·매크로 정의 금지, 허용 크레이트, 네트워크, `std::fs` 금지, 다른 프로그램 실행 금지)에 C 규칙을 더했습니다.
+
+- `std::process`는 Python처럼 아예 쓰지 않습니다. `exit(n)`은 `c::exit(n)`이고, stdout과 열린 쓰기 파일을 먼저 씁니다.
+- 표준 입출력은 런타임으로만 씁니다. 다음을 거절합니다.
+  - `println!`, `print!`, `eprintln!`, `eprint!`, `dbg!`
+  - `io::stdout`/`stderr`/`stdin` 경로
+  - `use std::io::{stdout}`, `use std::io::*`, `io`를 다른 이름으로 가져오기
+  - 이유: 런타임 stdout은 glibc처럼 버퍼링되므로, 이를 거치지 않은 출력은 stderr와 섞이는 순서가 원본과 달라집니다.
+- `c::rt_fopen_write`는 원본 C 함수가 쓰기 모드로 `fopen`할 때만 받습니다. `std::fs` 거절 문구에는 C 런타임의 파일 함수 목록이 나옵니다.
+- C에는 TypeScript·Python의 권한(mode) 검사가 없습니다. C는 8진수를 `0644`로 쓰고, wordstat는 권한을 주지 않습니다.
 
 ## 시험
 
@@ -144,5 +187,7 @@ target/debug/rustport convert samples/c/wordstat --out /tmp/wordstat-skel --skel
   - `tests/fixtures/c/shapes`: typedef 구조체, enum 값, 상수, 바뀌는 전역, `&[T]`/`&mut T`/`r#move`, `main(void)`의 뼈대를 확인합니다. issue #28로 `reverse(int *a, int n)`(`&mut [i32]`), 길이 없이 첨자를 쓰는 `peek(const int *p)`(모델), `'\xe9'` 상수(`233`)를 더했습니다.
   - `tests/fixtures/c/review28`(issue #28): 배열 매개변수(`&mut [T]`, 길이 없는 첨자는 모델), 헤더의 `static inline` 함수, C 타입 `arg`, 런타임에 없는 표준 함수, `@`와 `-`로 시작하는 파일 이름(`@main.c`, `-flags.c`)을 확인합니다.
   - 매크로로 구문 트리가 상한을 넘으면 사용법 오류인지 확인합니다.
-- `src/skeleton/runtime_c/tests.rs`: 런타임을 glibc 표와 비교합니다.
+- `src/skeleton/runtime_c/tests.rs`: 런타임을 glibc 표와 비교합니다(버퍼링과 stdout·stderr 순서 포함).
+- `tests/fill_c.rs`: 모델 없이 wordstat의 C 프롬프트(규칙, 런타임, 헤더, 기계 번역 표시, 모델 타입 요청)와 응답 검사의 C 규칙, 모델이 정한 시그니처가 뒤 모듈 프롬프트에 나오는지를 확인합니다.
+- `tests/convert.rs`: 런타임 밖 표준 함수(`srand`, `rand`)를 쓰는 프로젝트가 모델 호출 0회로 멈추는지 확인합니다.
 - CI는 wordstat 뼈대를 `--skeleton-only`로 만들어 `cargo check`합니다. CI에는 c2rust가 없으므로 그 경로는 서버에서 확인합니다.

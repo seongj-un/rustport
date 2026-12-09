@@ -866,7 +866,11 @@ fn conversion_input_and_prompts_leave_out_the_reference_crate() {
     // Nor does the recording of the real conversion hold it, a home folder
     // or this machine's paths.
     let home = std::env::var("HOME").unwrap_or_default();
-    for recordings in ["tests/replay/ts-ledger", "tests/replay/py-csvsum"] {
+    for recordings in [
+        "tests/replay/ts-ledger",
+        "tests/replay/py-csvsum",
+        "tests/replay/c-wordstat",
+    ] {
         let mut count = 0;
         for entry in fs::read_dir(repo().join(recordings)).unwrap() {
             let path = entry.unwrap().path();
@@ -899,6 +903,38 @@ fn python_conversion_input_and_prompts_leave_out_the_reference_crate() {
     assert_eq!(files, ["aggregate.py", "main.py", "report.py"]);
     let skeleton = rustport::skeleton::generate(&input.program, &input.package);
     assert!(skeleton.is_python());
+    let filled = rustport::skeleton::Filled::default();
+    for module in &skeleton.modules {
+        let slots: Vec<&rustport::skeleton::Slot> = skeleton.module_slots(&module.name);
+        let prompt = rustport::fill::prompt::fill(
+            &skeleton,
+            &filled,
+            &module.name,
+            &input.sources,
+            &slots,
+            &[],
+        );
+        assert!(!prompt.contains(MARKER), "{}", module.name);
+        assert!(!prompt.contains("reference-rust"), "{}", module.name);
+        assert!(!prompt.contains("TypeScript"), "{}", module.name);
+    }
+}
+
+/// C reads each module's own header too (its structs' fields), and still
+/// nothing of the reference crate. Needs clang.
+#[test]
+fn c_conversion_input_and_prompts_leave_out_the_reference_crate() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let sample = marked(dir.path(), "samples/c/wordstat");
+    let input = rustport::convert::read_input(&sample, None).unwrap();
+    let files: Vec<&str> = input.sources.keys().map(String::as_str).collect();
+    assert_eq!(
+        files,
+        ["main.c", "strbuf.c", "strbuf.h", "table.c", "table.h"]
+    );
+    let skeleton = rustport::skeleton::generate(&input.program, &input.package);
+    assert!(skeleton.is_c());
     let filled = rustport::skeleton::Filled::default();
     for module in &skeleton.modules {
         let slots: Vec<&rustport::skeleton::Slot> = skeleton.module_slots(&module.name);
@@ -981,6 +1017,89 @@ fn the_recorded_python_conversion_replays_and_passes_every_case() {
         if path.extension().is_some_and(|e| e == "rs") && path.file_name().unwrap() != "py.rs" {
             let code = fs::read_to_string(&path).unwrap();
             assert!(!code.contains("std::process"), "{}", path.display());
+        }
+    }
+}
+
+/// The recorded real conversion of the C sample (stage 3B): replayed, it
+/// makes a safe crate that passes all 17 cases with no hand edits. It was
+/// recorded without c2rust, as the CI runner has none: the machine
+/// translations are part of the prompts, so the run pins it off here too
+/// (`RUSTPORT_C2RUST` naming no file). Needs clang, as the C frontend does.
+#[test]
+fn the_recorded_c_conversion_replays_and_passes_every_case() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let sample = marked(dir.path(), "samples/c/wordstat");
+    let out = dir.path().join("wordstat-rs");
+    let target = shared_target("convert-replay");
+    let run = rustport()
+        .arg("convert")
+        .arg(&sample)
+        .arg("--out")
+        .arg(&out)
+        .arg("--replay")
+        .arg(repo().join("tests/replay/c-wordstat"))
+        .arg("--target-dir")
+        .arg(&target)
+        .env("RUSTPORT_C2RUST", "/nonexistent/c2rust-transpile")
+        .output()
+        .unwrap();
+    let report_text = fs::read_to_string(out.join("rustport-report.json")).unwrap_or_default();
+    assert!(
+        run.status.success(),
+        "{}\n{}\n{report_text}",
+        stdout_text(&run),
+        stderr_text(&run)
+    );
+    let report: serde_json::Value = serde_json::from_str(&report_text).unwrap();
+    assert_eq!(report["complete"], true);
+    assert_eq!(report["compare"]["passed"], 17);
+    assert_eq!(report["compare"]["total"], 17);
+    assert_eq!(report["unsafe_count"], 0);
+    assert_eq!(report["counts"]["failed"], 0);
+    assert_eq!(report["llm"]["replay"], true);
+    let calls = report["llm"]["calls"].as_u64().unwrap();
+    assert!(calls > 0 && calls <= 40, "{calls}");
+    let compare = rustport()
+        .arg("compare")
+        .arg(&sample)
+        .arg("--rust")
+        .arg(&out)
+        .arg("--target-dir")
+        .arg(&target)
+        .output()
+        .unwrap();
+    assert!(
+        compare.status.success(),
+        "{}\n{}",
+        stdout_text(&compare),
+        stderr_text(&compare)
+    );
+    assert!(stdout_text(&compare).contains("결과: 17/17 통과"));
+    // The runtime is the fixed file; the code the model wrote runs no
+    // program, defines no macro, includes no file and uses no unsafe, and
+    // reaches files and the standard streams only through the runtime.
+    assert_eq!(
+        fs::read_to_string(out.join("src/c.rs")).unwrap(),
+        rustport::skeleton::RUNTIME_C
+    );
+    let main = fs::read_to_string(out.join("src/main.rs")).unwrap();
+    assert!(main.contains("#![forbid(unsafe_code)]"));
+    for name in ["strbuf.rs", "table.rs", "main_c.rs"] {
+        let code = fs::read_to_string(out.join("src").join(name)).unwrap();
+        for word in [
+            "process",
+            "Command",
+            "macro_rules",
+            "include",
+            "unsafe",
+            "extern",
+            "std::fs",
+            "std::io",
+            "println!",
+        ] {
+            assert!(!code.contains(word), "{word} in {name}");
         }
     }
 }
