@@ -1,0 +1,286 @@
+//! The C frontend on the wordstat sample and two fixtures, and the C
+//! skeleton rules on what it reads. Needs clang (`clang-18` or `clang`);
+//! c2rust is used when it is installed (`docs/convert-c.md`).
+
+use std::path::{Path, PathBuf};
+
+use rustport::frontend_c::extract_c;
+use rustport::ir::{Function, Item, Module, Program, Type};
+use rustport::skeleton;
+
+fn repo() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+fn module<'a>(program: &'a Program, file: &str) -> &'a Module {
+    program
+        .module(file)
+        .unwrap_or_else(|| panic!("no module {file}"))
+}
+
+fn function<'a>(program: &'a Program, file: &str, name: &str) -> &'a Function {
+    module(program, file)
+        .items
+        .iter()
+        .find_map(|i| match i {
+            Item::Function(f) if f.name == name => Some(f),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no function {name} in {file}"))
+}
+
+fn byte(name: &str) -> Type {
+    Type::CInt {
+        bits: 8,
+        signed: false,
+        name: name.into(),
+    }
+}
+
+fn pointer(target: Type, const_target: bool) -> Type {
+    Type::CPointer {
+        target: Box::new(target),
+        const_target,
+    }
+}
+
+fn wordstat() -> Program {
+    let build: Vec<String> = [
+        "cc",
+        "-std=c11",
+        "-O2",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-o",
+        "{bin}",
+        "{src}/main.c",
+        "{src}/table.c",
+        "{src}/strbuf.c",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    extract_c(&repo().join("samples/c/wordstat/src"), Some(&build)).unwrap()
+}
+
+#[test]
+fn wordstat_reads_into_modules_structs_and_functions() {
+    let program = wordstat();
+    assert_eq!(program.lang, "c");
+    assert!(
+        program.frontend.starts_with("clang "),
+        "{}",
+        program.frontend
+    );
+    let files: Vec<&str> = program.modules.iter().map(|m| m.file.as_str()).collect();
+    assert_eq!(files, ["main.c", "strbuf.c", "table.c"]);
+    assert_eq!(program.entry.as_deref(), Some("main.c"));
+    assert!(program.unsupported.is_empty(), "{:?}", program.unsupported);
+    assert!(
+        program.notes.iter().any(|n| n.contains("qsort")),
+        "{:?}",
+        program.notes
+    );
+
+    // Header declarations go to the .c file of the same name, once.
+    let strbuf = module(&program, "strbuf.c");
+    let Some(Item::Interface(sb)) = strbuf.items.iter().find(|i| i.name() == "strbuf") else {
+        panic!("{:?}", strbuf.items)
+    };
+    let fields: Vec<(&str, &Type)> = sb.fields.iter().map(|f| (f.name.as_str(), &f.ty)).collect();
+    assert_eq!(fields[0], ("data", &pointer(byte("char"), false)));
+    assert!(
+        matches!(fields[1].1, Type::CInt { bits: 64, signed: false, name } if name == "size_t")
+    );
+    let table = module(&program, "table.c");
+    let Some(Item::Interface(entry)) = table.items.iter().find(|i| i.name() == "entry") else {
+        panic!("{:?}", table.items)
+    };
+    assert_eq!(
+        entry.fields.last().map(|f| &f.ty),
+        Some(&Type::CArray {
+            element: Box::new(byte("char")),
+            len: None
+        })
+    );
+    assert!(matches!(&entry.fields[0].ty, Type::CPointer { target, .. }
+        if matches!(target.as_ref(), Type::Named { name, file, .. } if name == "entry" && file == "table.c")));
+
+    // Functions: definitions only, with C types and storage.
+    let take = function(&program, "main.c", "take_value");
+    assert!(!take.exported);
+    let types: Vec<&Type> = take.params.iter().map(|p| &p.ty).collect();
+    assert_eq!(types[0], &pointer(byte("char"), true));
+    assert_eq!(types[4], &pointer(pointer(byte("char"), false), false));
+    assert_eq!(
+        types[6],
+        &pointer(pointer(byte("char"), true), false),
+        "const char **val"
+    );
+    let hash = function(&program, "table.c", "hash");
+    assert!(
+        matches!(&hash.returns, Type::CInt { bits: 32, signed: false, name } if name == "uint32_t")
+    );
+    assert!(function(&program, "strbuf.c", "sb_append").exported);
+    assert!(
+        function(&program, "main.c", "write_list")
+            .snippet
+            .source
+            .starts_with("static int write_list(")
+    );
+    let usage = module(&program, "main.c")
+        .items
+        .iter()
+        .find_map(|i| match i {
+            Item::Const(c) if c.name == "usage_text" => Some(c),
+            _ => None,
+        })
+        .unwrap();
+    assert!(!usage.mutated);
+    assert!(
+        usage
+            .literal
+            .as_ref()
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| s.starts_with("usage: wordstat") && s.ends_with("standard input.\n"))
+    );
+    // Macros other than include guards, and the project headers a file
+    // includes, with what they declare.
+    assert!(
+        strbuf
+            .macros
+            .iter()
+            .any(|m| m.source.starts_with("#define STRBUF_INIT"))
+    );
+    assert!(!strbuf.macros.iter().any(|m| m.source.contains("STRBUF_H")));
+    let imports: Vec<&str> = module(&program, "main.c")
+        .imports
+        .iter()
+        .filter_map(|i| i.file.as_deref())
+        .collect();
+    assert_eq!(imports, ["strbuf.c", "table.c"]);
+
+    // c2rust's translation, when c2rust is there, per function and for
+    // `main` (`main_0` in its output).
+    if program.frontend.contains("c2rust 0") {
+        let t = function(&program, "main.c", "is_word_byte")
+            .machine_translation
+            .as_deref()
+            .unwrap();
+        assert!(t.contains("fn is_word_byte"), "{t}");
+        let m = function(&program, "main.c", "main")
+            .machine_translation
+            .as_deref()
+            .unwrap();
+        assert!(m.contains("fn main_0"), "{m}");
+    } else {
+        assert!(
+            program.notes.iter().any(|n| n.contains("c2rust")),
+            "{:?}",
+            program.notes
+        );
+    }
+}
+
+#[test]
+fn constructs_outside_v1_are_listed() {
+    let program = extract_c(&repo().join("tests/fixtures/c/outside/src"), None).unwrap();
+    let constructs: Vec<&str> = program
+        .unsupported
+        .iter()
+        .map(|u| u.construct.as_str())
+        .collect();
+    for want in [
+        "bitfield",
+        "union",
+        "function pointer table",
+        "variadic function definition",
+        "inline assembly",
+        "signals",
+        "header outside the C standard library (<unistd.h>)",
+        "file operation outside the v1 range (fopen mode r+)",
+        "file operation outside the v1 range (fopen with a mode that is not a literal)",
+        "file operation outside the v1 range (remove)",
+        "file operation outside the v1 range (rename)",
+    ] {
+        assert!(constructs.contains(&want), "{want}: {constructs:?}");
+    }
+    let remove = program
+        .unsupported
+        .iter()
+        .find(|u| u.construct.ends_with("(remove)"))
+        .unwrap();
+    assert_eq!(
+        (remove.file.as_str(), remove.excerpt.as_str()),
+        ("main.c", "remove(\"x\");")
+    );
+    assert_eq!(remove.line, 42);
+}
+
+#[test]
+fn shapes_skeleton_follows_the_c_rules() {
+    let program = extract_c(&repo().join("tests/fixtures/c/shapes/src"), None).unwrap();
+    assert!(program.unsupported.is_empty(), "{:?}", program.unsupported);
+    let shapes = module(&program, "shapes.c");
+    let names: Vec<&str> = shapes.items.iter().map(|i| i.name()).collect();
+    for want in [
+        "point", "rect", "color", "ulong", "SIDES", "moves", "area", "move", "sum",
+    ] {
+        assert!(names.contains(&want), "{want}: {names:?}");
+    }
+    let Some(Item::Enum(color)) = shapes.items.iter().find(|i| i.name() == "color") else {
+        panic!()
+    };
+    let values: Vec<i64> = color
+        .members
+        .iter()
+        .map(|m| m.value.as_ref().unwrap().as_i64().unwrap())
+        .collect();
+    assert_eq!(values, [0, 5, 6]);
+
+    let skeleton = skeleton::generate(&program, "shapes");
+    let files = skeleton.render_alone().files;
+    let shapes_rs = &files["src/shapes.rs"];
+    for want in [
+        "#[derive(Debug, Clone, Copy, Default, PartialEq)]\npub struct Point {\n    pub x: i32,\n    pub y: i32,\n}",
+        "pub struct Rect {\n    pub a: Point,\n    pub b: Point,\n}",
+        "#[repr(i32)]\npub enum Color {",
+        "    Green = 5,",
+        "pub type Ulong = u64;",
+        "pub const SIDES: i32 = 4;",
+        "pub fn area(mut r: &Rect) -> i64 {\n    todo!()\n}",
+        "pub fn r#move(mut p: &mut Point, mut dx: i32) {",
+        "pub fn sum(mut v: &[i32], mut n: usize) -> i32 {",
+        // A changed global is the model's (shared state).
+        "pub fn MOVES() {",
+    ] {
+        assert!(shapes_rs.contains(want), "{want}\n---\n{shapes_rs}");
+    }
+    let main_rs = &files["src/main.rs"];
+    assert!(
+        main_rs.contains("mod c;\nmod main_c;\nmod shapes;\n"),
+        "{main_rs}"
+    );
+    assert!(
+        main_rs.contains("let status = main_c::main();\n    c::exit(status);"),
+        "{main_rs}"
+    );
+    assert!(files["src/main_c.rs"].contains("pub fn main() -> i32 {"));
+    assert!(files["src/main_c.rs"].contains("use crate::shapes::{"));
+    assert!(files.contains_key("src/c.rs") && !files.contains_key("src/thrown.rs"));
+}
+
+#[test]
+fn build_flags_must_stay_in_src() {
+    let bad: Vec<String> = ["cc", "-I/usr/include/x", "{src}/main.c"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let err = extract_c(
+        Path::new(&repo().join("samples/c/wordstat/src")),
+        Some(&bad),
+    )
+    .unwrap_err();
+    assert!(err.message().contains("include 경로"), "{}", err.message());
+}

@@ -46,6 +46,7 @@ jobs:
           python3 --version
           "${{ steps.py312.outputs.python-path }}" --version
           cc --version | head -n 1
+          clang-18 --version | head -n 1
           uname -r
           cat /sys/kernel/security/lsm; echo
       # The TypeScript frontend's pinned compiler (typescript 6.0.3).
@@ -100,3 +101,8 @@ jobs:
       # compile; no model call.
       - name: rustport convert --skeleton-only (python/csvsum)
         run: target/debug/rustport convert samples/python/csvsum --out "$RUNNER_TEMP/csvsum-skeleton" --skeleton-only --target-dir target/convert
+      # The C skeleton of wordstat (clang's syntax tree; no c2rust on the
+      # runner, so no machine translations), every body todo!(), must
+      # compile; no model call.
+      - name: rustport convert --skeleton-only (c/wordstat)
+        run: target/debug/rustport convert samples/c/wordstat --out "$RUNNER_TEMP/wordstat-skeleton" --skeleton-only --target-dir target/convert
