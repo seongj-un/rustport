@@ -93,7 +93,8 @@ pub fn run_with(
     recorder: Option<ReplayBackend>,
     limits: Limits,
 ) -> Result<bool, Error> {
-    let mut llm = Llm::new(backend, &options.model, recorder, limits.max_calls);
+    let mut llm = Llm::new(backend, &options.model, recorder, limits.max_calls)
+        .with_system(prompt::system(skeleton));
     let mut state = State::default();
     let (_target_tmp, target) = match &options.target_dir {
         Some(dir) => (None, commands::prepare_target_dir(dir)?),
@@ -1043,6 +1044,9 @@ struct LlmReport<'a> {
 struct Report<'a> {
     schema_version: u32,
     package: String,
+    /// Python: the original's interpreter (path and version).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    python: Option<serde_json::Value>,
     complete: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     stopped: Option<String>,
@@ -1142,6 +1146,7 @@ impl<'a> Report<'a> {
         Report {
             schema_version: 1,
             package: ctx.skeleton.package.clone(),
+            python: crate::convert::python_report(ctx.input),
             // A function left as `todo!()` is not converted, whether or not
             // a case calls it.
             complete: build_ok && cases_ok && counts.failed == 0,

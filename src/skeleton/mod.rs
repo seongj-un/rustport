@@ -1565,6 +1565,12 @@ fn rule_initializer(ty: &RTy, init: Option<&str>) -> Option<String> {
 }
 
 impl Skeleton {
+    /// Whether the crate is converted from Python (its prompts, runtime
+    /// and answer checks differ from TypeScript's).
+    pub fn is_python(&self) -> bool {
+        self.python.is_some()
+    }
+
     /// Whether `owner` in `module` is a generic class (its methods go in
     /// an `impl<T: ...> Owner<T>` block).
     pub fn generic_owner(&self, module: &str, owner: &str) -> bool {
@@ -1834,9 +1840,14 @@ impl Skeleton {
                         let _ = writeln!(out, "{place}{sig} {{ ... }}{close}");
                     }
                     None => {
+                        let lang = if self.python.is_some() {
+                            "Python"
+                        } else {
+                            "TypeScript"
+                        };
                         let _ = writeln!(
                             out,
-                            "{place}/* {} (TypeScript `{}`): signature not written yet */{close}",
+                            "{place}/* {} ({lang} `{}`): signature not written yet */{close}",
                             slot.name, slot.ts_name
                         );
                     }

@@ -2,10 +2,13 @@
 
 Python 프로젝트의 `src/`를 Rust 크레이트로 옮기는 경로입니다. 전체 흐름, 옵션, 보고서, 격리는 TypeScript와 같으니 [convert.md](convert.md)를 먼저 보세요. 이 문서는 Python에서 다른 점과 v1이 지원하는 범위를 적습니다.
 
-지금(2단계 PR 2A)은 뼈대까지입니다. `rustport convert <프로젝트> --out <폴더> --skeleton-only`가 규칙으로 뼈대를 만들고 `cargo check`로 확인합니다. 함수 본문을 모델이 채우는 것은 PR 2B부터이고, 그 전에는 `--skeleton-only` 없이 Python을 변환하면 사용법 오류(종료 코드 2)입니다.
+`rustport convert <프로젝트> --out <폴더>`가 규칙으로 뼈대를 만들고, 함수 본문을 모델이 채운 뒤 케이스로 검증합니다(TypeScript와 같은 검증 루프). `--skeleton-only`는 모델을 부르지 않고 뼈대만 만들어 `cargo check`로 확인합니다.
 
 ```sh
-target/debug/rustport convert samples/python/csvsum --out /tmp/csvsum-rs --skeleton-only --target-dir target/convert
+target/debug/rustport convert samples/python/csvsum --out /tmp/csvsum-rs --target-dir target/convert          # 실제 모델 호출
+target/debug/rustport convert samples/python/csvsum --out /tmp/csvsum-rs \
+    --replay tests/replay/py-csvsum --target-dir target/convert                                              # 녹화로 재현
+target/debug/rustport convert samples/python/csvsum --out /tmp/csvsum-skel --skeleton-only --target-dir target/convert
 ```
 
 ## 단계
@@ -14,12 +17,24 @@ target/debug/rustport convert samples/python/csvsum --out /tmp/csvsum-rs --skele
 2. **프런트엔드** `frontends/python/extract.py`: 표준 라이브러리 `ast`와 `symtable`만으로 `src/`를 읽어 중간 표현(`docs/ir.md`, `schema_version` 2)을 stdout으로 냅니다. 서드파티 타입 검사기는 쓰지 않습니다. 실행은 `python3 -I -B`이고 TypeScript 프런트엔드처럼 격리 안에서 부릅니다. 지원하지 않는 구문은 버리지 않고 위치와 함께 `unsupported`에 남깁니다. `src/` 안의 링크(파일이든 폴더든)를 만나면 TypeScript처럼 멈추고, 변환이 소스를 다시 읽을 때도 링크를 따라가지 않습니다(소스는 프롬프트와 녹화에 들어가므로).
 3. **뼈대(규칙)** `src/skeleton/`: 아래 "뼈대 규칙".
 4. **런타임** `src/skeleton/runtime_py/`: 생성 크레이트에 `src/py.rs`와 `src/py/{argparse,csv,json}.rs`로 그대로 복사하는 고정 파일입니다. 아래 "런타임".
+5. **채우기와 검증 루프**: TypeScript와 같습니다([convert.md](convert.md)의 "채우기와 응답 검사", "검증 루프", "상한"). Python에서 다른 점은 아래 "채우기".
 
 입력 규칙은 TypeScript와 같습니다. 변환이 읽는 것은 `sample.toml`과 `<프로젝트>/src`뿐이고, 관찰 단계만 `cases/`의 입력(인자, stdin, 입력 파일)으로 원본을 실행합니다.
 
 ## 기준 Python
 
 원본의 기준은 `record`와 `compare`가 실제로 부르는 `python3`(`PATH`에서 찾음)입니다. 보고서의 `frontend` 항목과 관찰 단계 출력에 그 버전이 남습니다. 판정에 쓰는 동작은 3.12와 3.14에서 같아야 하므로, `samples/python/csvsum`은 두 버전 모두 `record --check`를 통과합니다(CI도 3.12로 한 번 더 확인합니다). 런타임의 기대값은 서버의 python3(3.14.9)로 뽑았습니다.
+
+## 채우기
+
+- **시스템 프롬프트** `SYSTEM_PY`(`src/fill/prompt.rs`): 고정 규칙만 넣습니다. 원본의 기준은 CPython(`python3`)이고, Python 동작을 런타임 이름으로 옮기는 규칙을 적습니다. 숫자 출력(`py::str`, `py::repr`, 형식 지정 `py::format`, `%`는 `py::percent`), 나눗셈과 반올림(`py::true_div`, `py::floor_div`, `py::modulo`, `py::round`), 코드 포인트 문자열 함수, 안정 정렬(`py::sorted`, `reverse=True` 포함), 출력은 런타임으로만(`println!` 금지), `open`/`pathlib`/`json`/`csv`/`argparse`는 런타임, 예외는 `Result<_, Exception>`과 `is_instance`, 아무도 잡지 않는 예외는 traceback 마지막 줄(`클래스: 메시지`)을 stderr에 쓰고 종료 코드 1입니다. TypeScript의 `SYSTEM`과 프롬프트 문구는 바이트 단위로 그대로입니다(녹화 키).
+- **프롬프트**: 런타임 개요가 크레이트 개요보다 먼저 옵니다. 런타임 개요는 변환 내내 같아서 프롬프트 캐시가 앞부분을 다시 쓸 수 있기 때문입니다. 개요는 `src/py.rs`와 하위 모듈(파일과 `pub mod sys` 같은 안쪽 모듈)의 공개 항목 시그니처와 문서 주석, `derive`, 트레이트 구현 이름(`impl PyStr for f64 {}`)입니다. 시험 전용 항목과 비공개 항목은 넣지 않습니다. 원문은 ```` ```python ```` 블록이고, 함수 자리는 "Python `이름`", 케이스 수정 요청은 "python3로 실행한 원본과 다르게 동작하는 케이스"라고 씁니다.
+- **응답 검사**(TypeScript 규칙에 더해):
+  - `std::process`는 `exit`도 쓸 수 없습니다. 런타임의 `py::sys::exit`/`exit_message`가 stdout을 먼저 비우고 종료하기 때문입니다(2단계 결정 7). `std::process`와 `process::exit` 같은 경로, `use std::{process}`, `::std::process`를 모두 거절합니다.
+  - 원본 Python 함수가 파일을 쓰지 않으면 `fs::write` 같은 표준 쓰기에 더해 런타임의 `write_text`와, 둘째 인자(모드)가 쓰기 리터럴(`"w"`, `"a"`, `"x"`, `"+"`)인 `open`을 거절합니다. 원본이 쓰는지는 뼈대 규칙과 같은 기준으로 정합니다(`open(..., "w")`, `write_text` 등). 모드를 변수로 넘기면 이 검사는 보지 못하고, 케이스 실행의 격리가 막습니다.
+  - 거절 이유는 원본 언어를 밝힙니다("원본 Python 함수가 파일을 쓰지 않으므로 ...").
+- **보고서**: `python` 항목에 원본 `python3`의 경로와 버전이 들어갑니다(결정 4). `--skeleton-only` 보고서도 같습니다.
+- **녹화**: `tests/replay/py-csvsum/`은 csvsum 실제 변환 한 번(모델 `sonnet`, 요청 3번)을 `--record-llm`으로 남긴 것입니다. 시험(`tests/convert.rs`)과 CI는 이 녹화로 같은 변환을 재현하고 `compare` 17/17을 확인합니다. 타입은 케이스를 실행해 정하므로 원본 `python3` 버전이 달라도 프롬프트가 같아야 합니다. 같은 녹화가 python3.14와 3.12에서 모두 재생됩니다. 녹화가 맞지 않게 되는 경우와 다시 녹화하는 절차는 TypeScript와 같습니다([convert.md](convert.md)의 "다시 녹화하기"). 단, 런타임 `py.rs`와 하위 모듈의 주석도 개요로 프롬프트에 들어가므로, 이것만 바뀌어도 다시 녹화해야 합니다.
 
 ## 타입을 정하는 순서
 

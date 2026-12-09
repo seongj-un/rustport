@@ -468,3 +468,168 @@ fn blocks_name_their_module() {
         }]
     );
 }
+
+/// The skeleton of the Python fixture `flow`: `util::write` writes a file
+/// (`path.write_text`), `util::total` does not.
+fn python_skeleton() -> Skeleton {
+    let ir = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/py/flow/ir.json"),
+    )
+    .unwrap();
+    let s = skeleton::generate(&Program::from_json(&ir).unwrap(), "flow");
+    assert!(s.is_python());
+    s
+}
+
+/// The answer for one Python slot: its signature with `body`.
+fn python_answer(s: &Skeleton, id: &str, body: &str) -> Answer {
+    let slot = s.slots.iter().find(|slot| slot.id == id).unwrap();
+    let signature = slot.signature.as_deref().unwrap();
+    let wanted: BTreeSet<String> = [id.to_string()].into();
+    read(
+        &Ask {
+            skeleton: s,
+            default_module: Some("util"),
+            wanted: &wanted,
+            require_all: true,
+        },
+        &format!("```rust\n{signature} {{\n    {body}\n}}\n```\n"),
+    )
+}
+
+#[test]
+fn python_answers_use_no_std_process_at_all() {
+    let s = python_skeleton();
+    for body in [
+        "std::process::exit(1)",
+        "use std::process; process::exit(1)",
+        "use std::process::exit; exit(1)",
+        "use std::{process}; process::abort()",
+        "::std::process::exit(2)",
+        // Not an exit item: TypeScript's rule refuses it too, but the
+        // Python rule must name it as well.
+        "let _ = std::process::id(); unreachable!()",
+    ] {
+        let answer = python_answer(&s, "util::total", body);
+        assert!(
+            messages(&answer).contains("Python 변환에서는 std::process를 쓸 수 없습니다"),
+            "{body}: {}",
+            messages(&answer)
+        );
+        assert!(answer.functions.is_empty(), "{body}");
+    }
+    // The runtime's exit, and `py` as a path root, are fine.
+    let answer = python_answer(&s, "util::total", "py::sys::exit(1)");
+    assert!(answer.problems.is_empty(), "{}", messages(&answer));
+    assert_eq!(answer.functions.len(), 1);
+}
+
+#[test]
+fn python_file_writes_follow_the_original() {
+    let s = python_skeleton();
+    for (body, expect) in [
+        (
+            "let _ = py::Path::new(\"x\").write_text(\"y\", None); unreachable!()",
+            "원본 Python 함수가 파일을 쓰지 않으므로 파일을 쓸 수 없습니다: write_text",
+        ),
+        (
+            "let _ = py::TextIO::open(\"x\", \"w\", None, None); unreachable!()",
+            "쓰기 모드로 열 수 없습니다: open",
+        ),
+        (
+            "let _ = py::TextIO::open(\"x\", \"a+\", None, None); unreachable!()",
+            "쓰기 모드로 열 수 없습니다: open",
+        ),
+        (
+            "std::fs::write(\"x\", \"y\").ok(); unreachable!()",
+            "원본 Python 함수가 파일을 쓰지 않으므로 파일을 쓸 수 없습니다: fs::write",
+        ),
+    ] {
+        let answer = python_answer(&s, "util::total", body);
+        assert!(
+            messages(&answer).contains(expect),
+            "{body}: {}",
+            messages(&answer)
+        );
+    }
+    // Reading is fine anywhere; writing where the original writes.
+    let answer = python_answer(
+        &s,
+        "util::total",
+        "let _ = py::TextIO::open(\"x\", \"r\", Some(\"utf-8\"), None); unreachable!()",
+    );
+    assert!(answer.problems.is_empty(), "{}", messages(&answer));
+    let write = s
+        .slots
+        .iter()
+        .find(|slot| slot.id == "util::write")
+        .unwrap();
+    assert!(write.writes_files);
+    let answer = python_answer(&s, "util::write", "unreachable!()");
+    assert!(answer.problems.is_empty(), "{}", messages(&answer));
+    let answer = python_answer(
+        &s,
+        "util::write",
+        "let _ = py::Path::new(\"x\").write_text(\"y\", Some(\"utf-8\")); unreachable!()",
+    );
+    assert!(answer.problems.is_empty(), "{}", messages(&answer));
+}
+
+#[test]
+fn typescript_problems_still_name_typescript() {
+    let s = skeleton();
+    let answer = read_with(
+        &s,
+        &["app::total"],
+        "```rust\nfn total(xs: &[f64]) -> f64 { js::write_file(\"x\", \"y\").ok(); xs[0] }\n```\n",
+    );
+    assert!(
+        messages(&answer).contains("원본 TypeScript 함수가 파일을 쓰지 않으므로"),
+        "{}",
+        messages(&answer)
+    );
+    // `std::process::exit` stays allowed for TypeScript.
+    let answer = read_with(
+        &s,
+        &["app::total"],
+        "```rust\nfn total(xs: &[f64]) -> f64 { if xs.is_empty() { std::process::exit(1) } xs[0] }\n```\n",
+    );
+    assert!(answer.problems.is_empty(), "{}", messages(&answer));
+}
+
+#[test]
+fn python_answers_keep_the_signature_and_leave_no_todo() {
+    let s = python_skeleton();
+    let slot = s
+        .slots
+        .iter()
+        .find(|slot| slot.id == "util::total")
+        .unwrap();
+    let signature = slot.signature.as_deref().unwrap();
+    // The same function with a parameter type of its own.
+    let changed = signature.replacen("(xs: &[i64])", "(xs: Vec<i64>)", 1);
+    assert_ne!(changed, signature, "{signature}");
+    let wanted: BTreeSet<String> = ["util::total".to_string()].into();
+    let answer = read(
+        &Ask {
+            skeleton: &s,
+            default_module: Some("util"),
+            wanted: &wanted,
+            require_all: true,
+        },
+        &format!("```rust\n{changed} {{\n    0\n}}\n```\n"),
+    );
+    assert!(answer.functions.is_empty());
+    assert!(
+        messages(&answer).contains("util::total: 시그니처가 뼈대와 다릅니다"),
+        "{}",
+        messages(&answer)
+    );
+    let answer = python_answer(&s, "util::total", "todo!()");
+    assert!(answer.functions.is_empty());
+    assert!(
+        messages(&answer).contains("todo!로 남긴 본문은 받지 않습니다"),
+        "{}",
+        messages(&answer)
+    );
+}

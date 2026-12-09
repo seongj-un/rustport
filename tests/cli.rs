@@ -736,29 +736,6 @@ fn bad_input_exits_with_code_2_and_one_korean_line() {
 #[test]
 fn convert_checks_its_input_before_converting() {
     let tmp = tempfile::tempdir().unwrap();
-    // A Python sample: only its skeleton is converted yet, and --out is not
-    // created.
-    let sample = mini_sample(tmp.path(), "args = []\n");
-    let out = rustport()
-        .arg("convert")
-        .arg(&sample)
-        .arg("--out")
-        .arg(tmp.path().join("out"))
-        .output()
-        .unwrap();
-    assert_eq!(out.status.code(), Some(2));
-    let err = stderr_text(&out);
-    assert!(
-        err.contains("Python 프로젝트는 아직 --skeleton-only로만 변환합니다"),
-        "{err}"
-    );
-    // Refused before the type observer runs the cases.
-    assert!(!err.contains("타입 관찰"), "{err}");
-    assert!(
-        !tmp.path().join("out").exists(),
-        "convert must not create --out"
-    );
-
     let ts = tmp.path().join("ts-project");
     write(&ts.join("src/main.ts"), "console.log(1);\n");
     let out = rustport()

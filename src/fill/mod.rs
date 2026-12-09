@@ -90,6 +90,8 @@ pub struct Llm<'a> {
     model: String,
     recorder: Option<ReplayBackend>,
     max_calls: usize,
+    /// The fixed system prompt of the source language ([`prompt::system`]).
+    system: &'static str,
     pub calls: Vec<CallRecord>,
     /// Set once a call failed: no later call is made.
     pub stopped: Option<Stop>,
@@ -107,9 +109,17 @@ impl<'a> Llm<'a> {
             model: model.to_string(),
             recorder,
             max_calls,
+            system: prompt::SYSTEM,
             calls: Vec::new(),
             stopped: None,
         }
+    }
+
+    /// Uses another fixed system prompt (the Python one); TypeScript keeps
+    /// [`prompt::SYSTEM`], which recorded replay keys depend on.
+    pub fn with_system(mut self, system: &'static str) -> Self {
+        self.system = system;
+        self
     }
 
     /// Sends one prompt (with the fixed system prompt) and returns the
@@ -129,7 +139,7 @@ impl<'a> Llm<'a> {
             return Err(stop);
         }
         let request = LlmRequest {
-            system: prompt::SYSTEM.to_string(),
+            system: self.system.to_string(),
             prompt,
             model: self.model.clone(),
         };

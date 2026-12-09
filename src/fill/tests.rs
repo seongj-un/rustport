@@ -122,3 +122,66 @@ fn the_system_prompt_has_the_include_rule_and_no_code() {
     }
     assert!(!outline.contains("fn decode"), "private items stay out");
 }
+
+#[test]
+fn python_prompts_speak_python_and_show_the_py_runtime() {
+    use crate::skeleton::{self, Filled};
+    let ir = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/py/flow/ir.json"),
+    )
+    .unwrap();
+    let s = skeleton::generate(&crate::ir::Program::from_json(&ir).unwrap(), "flow");
+    assert_eq!(prompt::system(&s), prompt::SYSTEM_PY);
+    for rule in [
+        "CPython (python3)",
+        "Do not use std::process at all",
+        "py::str(&x)",
+        "py::format(&x, spec)",
+        "py::floor_div",
+        "py::sorted",
+        "py::print",
+        "e.is_instance(\"X\")",
+        "include_str!",
+    ] {
+        assert!(prompt::SYSTEM_PY.contains(rule), "{rule}");
+    }
+    assert!(!prompt::SYSTEM_PY.contains("TypeScript"));
+    assert!(!prompt::SYSTEM_PY.contains("js::"));
+
+    let outline = prompt::runtime_outline_py();
+    for name in [
+        "// crate::py (src/py.rs)",
+        "// crate::py::sys",
+        "pub fn exit(code: i64) -> !;",
+        "// crate::py::csv (src/py/csv.rs)",
+        "pub fn format<T: PyFormat + ?Sized>(x: &T, spec: &str) -> Result<String, PyErr>;",
+        "impl PyStr for f64 {}",
+        "pub enum Num",
+        "pub trait PyOrd",
+        "pub fn writerow(&mut self, row: &[String]) -> Result<(), PyErr>;",
+        "pub struct ArgumentParser",
+    ] {
+        assert!(outline.contains(name), "{name}\n{outline}");
+    }
+    // Private and test-only items stay out.
+    assert!(!outline.contains("fn write_stream"), "{outline}");
+    assert!(!outline.contains("fn captured"), "{outline}");
+
+    let sources = std::collections::BTreeMap::from([(
+        "util.py".to_string(),
+        "def total(xs: list[int]) -> int:\n    return sum(xs)\n".to_string(),
+    )]);
+    let slot = s
+        .slots
+        .iter()
+        .find(|slot| slot.id == "util::total")
+        .unwrap();
+    let text = prompt::fill(&s, &Filled::default(), "util", &sources, &[slot], &[]);
+    assert!(text.contains("Python `util.py`:\n\n```python\n"), "{text}");
+    assert!(text.contains("(free function, Python `total`)"), "{text}");
+    assert!(!text.contains("TypeScript"), "{text}");
+    // The runtime comes first: the same in every prompt of a conversion.
+    let runtime = text.find("The runtime module `crate::py`").unwrap();
+    let crate_outline = text.find("The crate: every module").unwrap();
+    assert!(runtime < crate_outline);
+}
