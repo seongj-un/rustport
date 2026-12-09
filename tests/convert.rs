@@ -623,14 +623,18 @@ fn file_operations_outside_v1_stop_before_any_model_call() {
     fs::create_dir_all(py.join("src")).unwrap();
     fs::write(
         py.join("src/main.py"),
-        "import sys\nfrom pathlib import Path\n\n\ndef clean(name: str) -> None:\n    p = Path(name)\n    p.write_text(\"x\")\n    (p / \"a\").mkdir(parents=True, exist_ok=True)\n    p.unlink()\n    Path(name).touch()\n\n\nclass Shop:\n    def touch(self) -> None:\n        pass\n\n\nif __name__ == \"__main__\":\n    clean(sys.argv[1])\n    Shop().touch()\n",
+        "import sys\nfrom pathlib import Path\n\n\nclass Shop:\n    def touch(self) -> None:\n        pass\n\n\ndef clean(name: str, shop: Shop) -> None:\n    p = Path(name)\n    p.write_text(\"x\")\n    (p / \"a\").mkdir(parents=True, exist_ok=True)\n    p.unlink()\n    Path(name).touch()\n    shop.touch()\n\n\nif __name__ == \"__main__\":\n    clean(sys.argv[1], Shop())\n    Shop().touch()\n    old = Path(sys.argv[1])\n    old.rename(sys.argv[1] + \".old\")\n",
     )
     .unwrap();
     let replay = dir.path().join("empty-replay");
     fs::create_dir_all(&replay).unwrap();
     for (project, lang, calls) in [
         (&ts, "ts", vec!["(unlinkSync)", "(renameSync)"]),
-        (&py, "python", vec!["(Path.unlink)", "(Path.touch)"]),
+        (
+            &py,
+            "python",
+            vec!["(Path.unlink)", "(Path.touch)", "(Path.rename)"],
+        ),
     ] {
         let out = dir.path().join(format!("{lang}-out"));
         let run = rustport()
@@ -668,14 +672,14 @@ fn file_operations_outside_v1_stop_before_any_model_call() {
             );
         }
         // Writing and making folders are v1; a project method `touch` is
-        // not a Path's.
+        // not a Path's. The main guard is checked too (`old.rename`).
         for line in listed {
             let line = line.as_str().unwrap();
             assert!(
                 !line.contains("writeFileSync") && !line.contains("mkdir"),
                 "{line}"
             );
-            assert!(!line.contains("Shop"), "{line}");
+            assert!(!line.to_lowercase().contains("shop"), "{line}");
         }
         let skeleton = rustport()
             .args(["convert"])

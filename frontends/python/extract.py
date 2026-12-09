@@ -259,6 +259,18 @@ def module_name_of(rel):
 # ---------------------------------------------------------------- program
 
 
+def file_operation_outside_v1(func, scope, is_path):
+    """The name of a call that changes files in a way no runtime function
+    does (`p.unlink()`, `os.remove(p)`, `shutil.rmtree(d)`), or None.
+    `is_path(e)` tells whether a receiver is known to be a Path."""
+    if isinstance(func, ast.Attribute) and func.attr in PATH_CHANGES_OUTSIDE_V1 and is_path(func.value):
+        return f"Path.{func.attr}"
+    found = scope.dotted(func)
+    if found and found[0] == "std" and ((found[1], found[2]) in STD_CHANGES_OUTSIDE_V1 or found[1] == "tempfile"):
+        return f"{found[1]}.{found[2]}"
+    return None
+
+
 class Program:
     def __init__(self, root):
         self.root = root
@@ -706,6 +718,7 @@ class Extractor:
                 module["items"].append(self.alias_item(rel, node, name, node.value, types, lines, []))
             elif self.is_main_guard(node):
                 module["main_guard"] = snippet(rel, lines, node)
+                self.top_level_file_operations(rel, node.body, scope)
                 if node.orelse:
                     program.mark_unsupported(rel, node.orelse[0], "else of the main guard")
             elif isinstance(node, (ast.Assign, ast.AnnAssign)) and self.const_target(node) and self.const_target(node) not in assigned:
@@ -723,6 +736,36 @@ class Extractor:
                             program.mark_unsupported(rel, node, "top-level destructuring")
                 module["statements"].append(snippet(rel, lines, node))
         return module
+
+    def top_level_file_operations(self, rel, body, scope):
+        """Marks file operations outside v1 in the main guard, which the
+        model fills like a function but no Analyzer unit walks. A receiver
+        is a Path when it is `Path(...)`, `path / "x"`, or a name the
+        guard assigns from one or annotates as one."""
+        paths = set()
+
+        def is_path(e):
+            if isinstance(e, ast.Call):
+                found = scope.dotted(e.func)
+                return bool(found) and found[0] == "std" and found[1] == "pathlib"
+            if isinstance(e, ast.BinOp) and isinstance(e.op, ast.Div):
+                return is_path(e.left)
+            return isinstance(e, ast.Name) and e.id in paths
+
+        nodes = [n for stmt in body for n in ast.walk(stmt)]
+        for _ in range(2):
+            for n in nodes:
+                if isinstance(n, ast.Assign) and is_path(n.value):
+                    paths.update(t.id for t in n.targets if isinstance(t, ast.Name))
+                elif isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name):
+                    found = scope.dotted(n.annotation)
+                    if (found and found[0] == "std" and found[1] == "pathlib") or (n.value is not None and is_path(n.value)):
+                        paths.add(n.target.id)
+        for n in nodes:
+            if isinstance(n, ast.Call):
+                what = file_operation_outside_v1(n.func, scope, is_path)
+                if what is not None:
+                    self.program.mark_unsupported(rel, n, f"{FILE_OPERATION_OUTSIDE_V1} ({what})")
 
     @staticmethod
     def is_main_guard(node):
@@ -1507,12 +1550,7 @@ class Analyzer:
     def file_operation(self, node, func):
         """Marks a call that changes files in a way no runtime function
         does (`p.unlink()`, `os.remove(p)`, `shutil.rmtree(d)`)."""
-        what = None
-        if isinstance(func, ast.Attribute) and func.attr in PATH_CHANGES_OUTSIDE_V1 and self.is_path(func.value):
-            what = f"Path.{func.attr}"
-        found = self.scope.dotted(func)
-        if found and found[0] == "std" and ((found[1], found[2]) in STD_CHANGES_OUTSIDE_V1 or found[1] == "tempfile"):
-            what = f"{found[1]}.{found[2]}"
+        what = file_operation_outside_v1(func, self.scope, self.is_path)
         if what is not None:
             self.program.mark_unsupported(self.unit.rel, node, f"{FILE_OPERATION_OUTSIDE_V1} ({what})")
 
