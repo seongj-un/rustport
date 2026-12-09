@@ -1,0 +1,133 @@
+//! The C runtime against glibc: every expected value comes from
+//! `expected.rs`, which `c_expected.c` wrote when built with the server's
+//! gcc and glibc (build and run it again after changing an input there).
+
+// The table holds the exact doubles glibc was given (`%.17g`).
+#![allow(clippy::excessive_precision, clippy::approx_constant)]
+
+use super::runtime_c_tests as c;
+use c::Arg;
+
+include!("expected.rs");
+
+#[test]
+fn printf_formats_match_glibc() {
+    for (fmt, arg, want) in FORMATS {
+        let got = c::format(fmt, &[*arg]);
+        assert_eq!(
+            String::from_utf8_lossy(&got),
+            String::from_utf8_lossy(want),
+            "{} {arg:?}",
+            String::from_utf8_lossy(fmt)
+        );
+    }
+    // snprintf: cut to size - 1 bytes and a NUL; the whole length back.
+    let mut buf = [b'#'; 8];
+    assert_eq!(c::snprintf(&mut buf, 4, b"%d", &[Arg::Int(123456)]), 6);
+    assert_eq!(&buf[..4], b"123\0");
+    assert_eq!(
+        c::format(
+            b"%*d|%-*d|",
+            &[Arg::Int(4), Arg::Int(7), Arg::Int(3), Arg::Int(1)]
+        ),
+        b"   7|1  |"
+    );
+}
+
+#[test]
+fn strtol_strtod_and_atoi_match_glibc() {
+    for (s, base, value, read, errno) in STRTOL {
+        c::set_errno(0);
+        assert_eq!(
+            c::strtol(s, *base),
+            (*value, *read),
+            "{}",
+            String::from_utf8_lossy(s)
+        );
+        assert_eq!(c::errno(), *errno, "{}", String::from_utf8_lossy(s));
+    }
+    for (s, value, read, errno) in STRTOD {
+        c::set_errno(0);
+        let (v, n) = c::strtod(s);
+        let same = v == *value && v.is_sign_negative() == value.is_sign_negative()
+            || v.is_nan() && value.is_nan();
+        assert!(same, "{}: {v} {value}", String::from_utf8_lossy(s));
+        assert_eq!(n, *read, "{}", String::from_utf8_lossy(s));
+        assert_eq!(c::errno(), *errno, "{}", String::from_utf8_lossy(s));
+    }
+    for (s, value) in ATOI {
+        assert_eq!(c::atoi(s), *value, "{}", String::from_utf8_lossy(s));
+    }
+}
+
+#[test]
+fn strerror_and_ctype_match_glibc() {
+    for (e, text) in STRERROR {
+        assert_eq!(c::strerror(*e), *text, "{e}");
+    }
+    let tests: [fn(i32) -> bool; 12] = [
+        c::isalpha,
+        c::isdigit,
+        c::isspace,
+        c::isupper,
+        c::islower,
+        c::isalnum,
+        c::ispunct,
+        c::isprint,
+        c::iscntrl,
+        c::isxdigit,
+        c::isblank,
+        c::isgraph,
+    ];
+    for (byte, (bits, upper, lower)) in CTYPE.iter().enumerate() {
+        let byte = byte as i32;
+        for (bit, test) in tests.iter().enumerate() {
+            assert_eq!(
+                test(byte),
+                bits & (1 << bit) != 0,
+                "byte {byte} class {bit}"
+            );
+        }
+        assert_eq!(c::toupper(byte), i32::from(*upper), "{byte}");
+        assert_eq!(c::tolower(byte), i32::from(*lower), "{byte}");
+    }
+    assert!(!c::isalpha(c::EOF) && c::toupper(c::EOF) == c::EOF);
+}
+
+/// Reading with `fopen`/`fgets`/`fread`/`getc`, writing with
+/// `rt_fopen_write` (`w` empties, `a` adds), and the errors glibc sets.
+#[test]
+fn files_read_and_write_like_stdio() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.txt");
+    let p = path.to_str().unwrap().as_bytes();
+    let w = c::rt_fopen_write(p, b"w").unwrap();
+    assert_eq!(
+        c::fprintf(&w, b"%s %d\n", &[Arg::Str(b"one"), Arg::Int(1)]),
+        6
+    );
+    assert_eq!(c::fputs(b"two\nthree", &w), 1);
+    assert_eq!(c::fclose(w), 0);
+    let a = c::rt_fopen_write(p, b"a").unwrap();
+    assert_eq!(c::fputc(i32::from(b'!'), &a), i32::from(b'!'));
+    assert_eq!(c::fclose(a), 0);
+    let r = c::fopen(p, b"r").unwrap();
+    assert_eq!(c::fgets(100, &r).unwrap(), b"one 1\n");
+    assert_eq!(c::fgets(3, &r).unwrap(), b"tw");
+    assert_eq!(c::getc(&r), i32::from(b'o'));
+    assert_eq!(c::fread(100, &r), b"\nthree!");
+    assert!(c::fgets(100, &r).is_none() && c::feof(&r) && !c::ferror(&r));
+    assert_eq!(c::getc(&r), c::EOF);
+    // Missing file, folder, and a mode fopen does not take.
+    assert!(c::fopen(b"/nonexistent-rustport/x", b"r").is_none());
+    assert_eq!(c::errno(), c::ENOENT);
+    let d = c::fopen(dir.path().to_str().unwrap().as_bytes(), b"rb").unwrap();
+    assert_eq!(c::fread(10, &d), b"");
+    assert!(c::ferror(&d));
+    assert_eq!(c::errno(), c::EISDIR);
+    assert!(c::fopen(p, b"w").is_none());
+    assert_eq!(c::errno(), c::EINVAL);
+    assert!(c::rt_fopen_write(dir.path().to_str().unwrap().as_bytes(), b"w").is_none());
+    assert_eq!(c::errno(), c::EISDIR);
+    assert_eq!(c::strerror(c::errno()), b"Is a directory");
+}

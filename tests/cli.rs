@@ -780,12 +780,30 @@ fn convert_checks_its_input_before_converting() {
         .arg("c")
         .output()
         .unwrap();
+    // `--lang c` reads the project as C: no .c file is a usage error.
     assert_eq!(out.status.code(), Some(2));
     assert!(
-        stderr_text(&out).contains("(언어: c)"),
+        stderr_text(&out).contains("src에 .c 파일이 없습니다"),
         "{}",
         stderr_text(&out)
     );
+    // A C project converts with --skeleton-only only until PR 3B.
+    let c = tmp.path().join("c-project");
+    write(&c.join("src/main.c"), "int main(void) { return 0; }\n");
+    let out = rustport()
+        .arg("convert")
+        .arg(&c)
+        .arg("--out")
+        .arg(tmp.path().join("c-out"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{}", stderr_text(&out));
+    assert!(
+        stderr_text(&out).contains("--skeleton-only로 뼈대만"),
+        "{}",
+        stderr_text(&out)
+    );
+    assert!(!tmp.path().join("c-out").exists());
 
     // --out must be new, empty or an earlier output.
     let busy = tmp.path().join("busy");

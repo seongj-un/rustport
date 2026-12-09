@@ -1,5 +1,6 @@
-//! `rustport convert`: TypeScript or Python project to Rust crate
-//! (`docs/convert.md`, `docs/convert-python.md`).
+//! `rustport convert`: TypeScript, Python or C project to Rust crate
+//! (`docs/convert.md`, `docs/convert-python.md`, `docs/convert-c.md`; C
+//! up to `--skeleton-only` so far).
 //!
 //! 1. The frontend reads `<project>/src` into the intermediate
 //!    representation (decision 8: the language from `sample.toml` and the
@@ -19,6 +20,7 @@ use std::path::{Path, PathBuf};
 use crate::commands::{self, BuildOptions, Trust};
 use crate::error::Error;
 use crate::frontend::{self, Observations};
+use crate::frontend_c;
 use crate::fsutil;
 use crate::ir::{self, Program};
 use crate::lang::{self, Lang};
@@ -84,11 +86,6 @@ pub fn read_input(project: &Path, lang: Option<Lang>) -> Result<Input, Error> {
         (None, Some(sample)) => sample.lang,
         (None, None) => lang::detect(project)?,
     };
-    if lang == Lang::C {
-        return Err(Error::usage(format!(
-            "아직 TypeScript와 Python만 변환할 수 있습니다(언어: {lang})"
-        )));
-    }
     let src = project.join("src");
     // `src` itself must be a real folder: a link would make the frontends
     // read (and the confined run be allowed to read) the folder it names,
@@ -122,7 +119,8 @@ pub fn read_input(project: &Path, lang: Option<Lang>) -> Result<Input, Error> {
             program.entry = sample.as_ref().and_then(|s| python_entry(&s.run));
             program
         }
-        _ => frontend::extract_ts(&src)?,
+        Lang::C => frontend_c::extract_c(&src, sample.as_ref().and_then(|s| s.build.as_deref()))?,
+        Lang::Ts => frontend::extract_ts(&src)?,
     };
     let mut sources = BTreeMap::new();
     for module in &program.modules {
@@ -266,6 +264,12 @@ pub fn convert(options: &ConvertOptions) -> Result<bool, Error> {
     }
     let isolation = isolation()?;
     let input = read_input(&options.project, options.lang)?;
+    if input.program.lang == "c" && !options.skeleton_only {
+        // Stage 3A: the C skeleton; filling it comes with PR 3B.
+        return Err(Error::usage(
+            "C 프로그램은 아직 --skeleton-only로 뼈대만 만들 수 있습니다(채우기는 3단계 PR 3B)",
+        ));
+    }
     prepare_out(&options.out)?;
     let skeleton = skeleton::generate(&input.program, &input.package);
     // No runtime function does these, and model code may not use std::fs:

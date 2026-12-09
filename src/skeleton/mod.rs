@@ -24,6 +24,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use crate::ir::{self, Item, Program, Type};
+
+mod c_rules;
 use types::{RTy, Types};
 
 /// The JavaScript runtime every converted crate gets as `src/js.rs`.
@@ -52,6 +54,19 @@ pub const RUNTIME_PY: &[(&str, &str)] = &[
     ("src/py/csv.rs", include_str!("runtime_py/csv.rs")),
     ("src/py/json.rs", include_str!("runtime_py/json.rs")),
 ];
+
+/// The C runtime every converted C crate gets as `src/c.rs`. Only this
+/// file is copied; the tests, `c_expected.c` and its output stay in
+/// rustport.
+pub const RUNTIME_C: &str = include_str!("runtime_c/mod.rs");
+
+/// Where a converted C crate gets [`RUNTIME_C`].
+pub const RUNTIME_C_PATH: &str = "src/c.rs";
+
+/// The functions of [`RUNTIME_C`] that change files: each has a name of
+/// its own starting with `rt_` (issue #19), refused by name in a function
+/// whose original changes no file.
+pub const RUNTIME_C_WRITES: &[&str] = &["rt_fopen_write"];
 
 /// Dependencies of every converted crate (all on the allowed list).
 const CARGO_DEPENDENCIES: &str = "indexmap = { version = \"2\", features = [\"serde\"] }\n\
@@ -158,6 +173,17 @@ pub struct Skeleton {
     /// (`argparse`'s `prog`), and the modules Python loads for it in load
     /// order. `None` for TypeScript.
     python: Option<PythonEntry>,
+    /// C: the module with `main`. `None` for TypeScript and Python.
+    c: Option<CEntry>,
+}
+
+/// How a C crate starts (see [`Skeleton::main_rs`]).
+#[derive(Debug, Clone)]
+struct CEntry {
+    /// The Rust module of the file with `main`; `None` when there is none.
+    module: Option<String>,
+    /// `main` takes `argc` and `argv`.
+    argv: bool,
 }
 
 /// How a Python crate starts (see [`Skeleton::main_rs`]).
@@ -303,6 +329,9 @@ impl Rendered {
 
 /// Builds the skeleton of `program`; the crate and binary are `package`.
 pub fn generate(program: &Program, package: &str) -> Skeleton {
+    if program.lang == "c" {
+        return c_rules::generate(program, package);
+    }
     let python = program.lang == "python";
     let (extension, suffix) = if python {
         (".py", "_py")
@@ -371,6 +400,7 @@ pub fn generate(program: &Program, package: &str) -> Skeleton {
         thrown,
         impl_generics: builder.impl_generics,
         python,
+        c: None,
     }
 }
 
@@ -861,6 +891,7 @@ impl Gen<'_> {
                 throws_because: vec![],
                 observed_returns: vec![],
                 decorators: vec![],
+                machine_translation: None,
             };
             let slot =
                 self.function_slot(module, rust_mod, None, &name, &f, SlotKind::Function, None);
@@ -1596,6 +1627,11 @@ impl Skeleton {
         self.python.is_some()
     }
 
+    /// Whether the crate is converted from C.
+    pub fn is_c(&self) -> bool {
+        self.c.is_some()
+    }
+
     /// Whether `owner` in `module` is a generic class (its methods go in
     /// an `impl<T: ...> Owner<T>` block).
     pub fn generic_owner(&self, module: &str, owner: &str) -> bool {
@@ -1645,6 +1681,9 @@ impl Skeleton {
     /// top-level statements in import order and exits with
     /// `process.exitCode`.
     pub fn main_rs(&self) -> String {
+        if let Some(entry) = &self.c {
+            return self.main_rs_c(entry);
+        }
         let (language, runtime) = match &self.python {
             Some(_) => ("Python", "py"),
             None => ("TypeScript", "js"),
@@ -1680,6 +1719,38 @@ impl Skeleton {
         code
     }
 
+    /// `src/main.rs` of a C crate: the modules, and `main`, which calls the
+    /// C `main` with the arguments as bytes and exits with its status
+    /// (stdout and open files written out first, as `exit` does).
+    fn main_rs_c(&self, entry: &CEntry) -> String {
+        let mut code = String::from(
+            "//! Converted from C by rustport.\n\n#![forbid(unsafe_code)]\n#![allow(\n    dead_code,\n    unused_imports,\n    unused_variables,\n    unused_mut,\n    unused_assignments,\n    unreachable_code,\n    non_snake_case,\n    non_camel_case_types,\n    non_upper_case_globals,\n    clippy::all\n)]\n\nmod c;\n",
+        );
+        let mut names: Vec<&str> = self.modules.iter().map(|m| m.name.as_str()).collect();
+        names.sort();
+        for name in names {
+            let _ = writeln!(code, "mod {name};");
+        }
+        code.push_str("\nfn main() {\n");
+        match (&entry.module, entry.argv) {
+            (Some(module), true) => {
+                code.push_str("    let args = c::args();\n");
+                let _ = writeln!(
+                    code,
+                    "    let status = {module}::main(args.len() as i32, &args);"
+                );
+                code.push_str("    c::exit(status);\n");
+            }
+            (Some(module), false) => {
+                let _ = writeln!(code, "    let status = {module}::main();");
+                code.push_str("    c::exit(status);\n");
+            }
+            (None, _) => code.push_str("    c::exit(0);\n"),
+        }
+        code.push_str("}\n");
+        code
+    }
+
     /// The skeleton alone, for `--skeleton-only` and the check after a
     /// build error in code the model did not write: every slot `todo!()`,
     /// and a placeholder `pub fn name() { todo!() }` for each free function
@@ -1710,14 +1781,18 @@ impl Skeleton {
         let mut placed = Vec::new();
         files.insert("Cargo.toml".to_string(), self.cargo_toml());
         files.insert("src/main.rs".to_string(), self.main_rs());
-        if self.python.is_some() {
+        if self.c.is_some() {
+            // C has no exceptions: no `thrown.rs`.
+            files.insert(RUNTIME_C_PATH.to_string(), RUNTIME_C.to_string());
+        } else if self.python.is_some() {
             for (path, text) in RUNTIME_PY {
                 files.insert(path.to_string(), text.to_string());
             }
+            files.insert("src/thrown.rs".to_string(), self.thrown.clone());
         } else {
             files.insert(RUNTIME_JS_PATH.to_string(), RUNTIME_JS.to_string());
+            files.insert("src/thrown.rs".to_string(), self.thrown.clone());
         }
-        files.insert("src/thrown.rs".to_string(), self.thrown.clone());
         for module in &self.modules {
             let file = format!("src/{}.rs", module.name);
             let mut text = module.header.clone();
@@ -1865,7 +1940,9 @@ impl Skeleton {
                         let _ = writeln!(out, "{place}{sig} {{ ... }}{close}");
                     }
                     None => {
-                        let lang = if self.python.is_some() {
+                        let lang = if self.c.is_some() {
+                            "C"
+                        } else if self.python.is_some() {
                             "Python"
                         } else {
                             "TypeScript"
@@ -2048,3 +2125,13 @@ mod runtime_py_tests;
 #[cfg(test)]
 #[path = "runtime_py/tests.rs"]
 mod runtime_py_cpython;
+
+/// The C runtime, compiled the same way, and its tests against what glibc
+/// printed (`runtime_c/expected.rs`, written by `runtime_c/c_expected.c`).
+#[cfg(test)]
+#[path = "runtime_c/mod.rs"]
+mod runtime_c_tests;
+
+#[cfg(test)]
+#[path = "runtime_c/tests.rs"]
+mod runtime_c_glibc;
