@@ -2124,17 +2124,34 @@ def merge_pair(a, b):
     return merge_types([a, b])
 
 
-def assignable(observed, hint, classes=None):
+def unalias(ty, aliases):
+    """The type a project type alias names (`Pair = tuple[float, float]`),
+    followed through aliases of aliases; other types as they are. Generic
+    aliases are left alone."""
+    seen = set()
+    while aliases and ty.get("kind") == "named" and not ty.get("args"):
+        key = (ty.get("file"), ty.get("name"))
+        if key not in aliases or key in seen:
+            break
+        seen.add(key)
+        ty = aliases[key]
+    return ty
+
+
+def assignable(observed, hint, classes=None, aliases=None):
     """Whether an observed type fits a hint (loosely: same constructor,
     `int` where `float` is hinted, anything where `any` is, a project class
     where the class it extends is hinted). Every member of an observed
-    union has to fit (`None` and `str` fit `str | None`)."""
+    union has to fit (`None` and `str` fit `str | None`). A project type
+    alias in the hint is the type it names (`aliases`: (file, name) -> type)."""
+    hint = unalias(hint, aliases)
+    observed = unalias(observed, aliases)
     if is_unknown(hint) or is_unknown(observed):
         return True
     if observed.get("kind") == "union":
-        return all(assignable(o, hint, classes) for o in observed["types"])
+        return all(assignable(o, hint, classes, aliases) for o in observed["types"])
     if hint.get("kind") == "union":
-        return any(assignable(observed, h, classes) for h in hint["types"])
+        return any(assignable(observed, h, classes, aliases) for h in hint["types"])
     kind = observed.get("kind")
     if kind == "int" and hint.get("kind") in ("float", "num"):
         return True
@@ -2145,7 +2162,7 @@ def assignable(observed, hint, classes=None):
     if kind == "named" and classes is not None:
         cls = classes.get((observed.get("file"), observed.get("name")))
         base = cls.get("extends") if cls else None
-        if base and base != observed and assignable(base, hint, classes):
+        if base and base != observed and assignable(base, hint, classes, aliases):
             return True
     if kind == "named" and hint.get("kind") == "named":
         return (observed.get("file"), observed.get("name")) == (hint.get("file"), hint.get("name"))
@@ -2156,6 +2173,13 @@ def assignable(observed, hint, classes=None):
 
 def apply_observations(program, observed, scopes, modules):
     notes = program.notes
+    # Non-generic project type aliases, so a hint `Pair` and an observed
+    # `tuple[float, float]` are compared as the same type.
+    aliases = {
+        (module["file"], item["name"]): item["ty"]
+        for module in modules for item in module["items"]
+        if item.get("item") == "type_alias" and not item.get("type_params")
+    }
     for (rel, qualname), unit in program.units.items():
         key = f"{rel}:{qualname}"
         seen = observed.functions.get(key)
@@ -2178,7 +2202,7 @@ def apply_observations(program, observed, scopes, modules):
             elif widen_floats(p["ty"], ty) != p["ty"]:
                 p["ty"] = widen_floats(p["ty"], ty)
                 notes.append(f"{rel}: {qualname}: 매개변수 {p['name']}는 float 힌트 자리에 int와 float이 모두 와서 수 타입(num)으로 둡니다")
-            elif not assignable(ty, p["ty"], program.classes):
+            elif not assignable(ty, p["ty"], program.classes, aliases):
                 notes.append(f"{rel}: {qualname}: 매개변수 {p['name']}의 힌트와 실행 중 관찰({', '.join(names)})이 다릅니다. 힌트를 따릅니다")
         names = seen.get("returns", [])
         if names and qualname.split(".")[-1] != "__init__":
@@ -2193,7 +2217,7 @@ def apply_observations(program, observed, scopes, modules):
             elif fn["returns"].get("kind") != "void" and widen_floats(fn["returns"], ty) != fn["returns"]:
                 fn["returns"] = widen_floats(fn["returns"], ty)
                 notes.append(f"{rel}: {qualname}: 반환값은 float 힌트 자리에 int와 float이 모두 와서 수 타입(num)으로 둡니다")
-            elif fn["returns"].get("kind") != "void" and not assignable(ty, fn["returns"], program.classes):
+            elif fn["returns"].get("kind") != "void" and not assignable(ty, fn["returns"], program.classes, aliases):
                 notes.append(f"{rel}: {qualname}: 반환 힌트와 실행 중 관찰({', '.join(names)})이 다릅니다. 힌트를 따릅니다")
     for (rel, name), item in program.classes.items():
         seen = observed.classes.get(f"{rel}:{name}", {})

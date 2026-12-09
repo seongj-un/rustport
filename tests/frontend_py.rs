@@ -663,6 +663,51 @@ fn a_hint_the_run_contradicts_is_kept_and_reported() {
     );
 }
 
+/// A hint that is a project type alias is the type it names: a hint
+/// `Pair = tuple[float, float]` and the observed `tuple[float, float]` are
+/// the same type, so there is no "hint and run differ" note (issue #26).
+/// An alias of an alias resolves too; a real difference is still noted.
+#[test]
+fn a_type_alias_hint_matches_what_it_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir(&src).unwrap();
+    fs::write(
+        src.join("main.py"),
+        "Pair = tuple[float, float]\nPoint = Pair\nNames = list[str]\n\n\ndef mid(a: Pair, b: Point) -> Pair:\n    return ((a[0] + b[0]) / 2, (a[1] + b[1]) / 2)\n\n\ndef names(n: Names) -> Names:\n    return n\n",
+    )
+    .unwrap();
+    let observed = frontend::Observations {
+        json: serde_json::json!({
+            "functions": {
+                "main.py:mid": {
+                    "params": {"a": ["tuple[float, float]"], "b": ["tuple[float, float]"]},
+                    "returns": ["tuple[float, float]"]
+                },
+                "main.py:names": {"params": {"n": ["str"]}, "returns": ["list[str]"]}
+            },
+            "classes": {}
+        }),
+        python: None,
+        python_path: None,
+        cases: 1,
+        missing: vec![],
+    };
+    let program = extract_py(&src, Some(&observed)).unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(
+        !program.notes.iter().any(|n| n.contains("mid")),
+        "{:?}",
+        program.notes
+    );
+    let differ: Vec<&String> = program
+        .notes
+        .iter()
+        .filter(|n| n.contains("names") && n.contains("다릅니다"))
+        .collect();
+    assert_eq!(differ.len(), 1, "{:?}", program.notes);
+    assert!(differ[0].contains("매개변수 n"), "{differ:?}");
+}
+
 /// The number type (`num`) replaces each `float` of a hint where the run
 /// saw both ints and floats, also inside containers, tuples and optionals,
 /// in fields and in the dataclass constructor that takes them.
