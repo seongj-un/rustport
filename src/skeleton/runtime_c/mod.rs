@@ -496,23 +496,25 @@ pub fn printf_to(f: &File, fmt: &[u8], args: &[Arg]) -> i32 {
 
 /// `printf` / `fprintf`, buffered the way the call the compiler makes of
 /// it is ([`Put`]). gcc and clang turn `fprintf(f, "%s", s)` into `fputs`
-/// and `fprintf(f, "text")` into `fwrite` (whole blocks), and
-/// `printf("text\n")` and `printf("%s\n", s)` into `puts` (the text in
-/// blocks, the newline a byte); every other call stays `vfprintf`, which
-/// adds its output byte by byte. (The compiler keeps the call when its
-/// value is used; only the moment a 4096-byte block is written differs.)
+/// and `fprintf(f, "text")` into `fwrite`, which write whole blocks at
+/// once; every other `fprintf` stays `vfprintf`, which adds its output
+/// byte by byte. `printf` is always byte by byte: the `puts` the compiler
+/// makes of `printf("%s\n", s)` writes the same blocks, as its newline is
+/// the byte after the text. (The compiler keeps the call when its value is
+/// used; only the moment a 4096-byte block is written differs.)
 fn print_formatted(f: &File, fmt: &[u8], args: &[Arg], printf: bool) -> i32 {
     let text = format(fmt, args);
     let plain = !fmt.contains(&b'%');
-    let ok = if printf && ((plain && fmt.len() > 1 && fmt.ends_with(b"\n")) || fmt == b"%s\n") {
-        let (line, newline) = text.split_at(text.len() - 1);
-        f.write_bytes(line, Put::Block) && f.write_bytes(newline, Put::Bytes)
-    } else if !printf && (fmt == b"%s" || (plain && fmt.len() > 1)) {
-        f.write_bytes(&text, Put::Block)
+    let put = if !printf && (fmt == b"%s" || (plain && fmt.len() > 1)) {
+        Put::Block
     } else {
-        f.write_bytes(&text, Put::Bytes)
+        Put::Bytes
     };
-    if ok { text.len() as i32 } else { -1 }
+    if f.write_bytes(&text, put) {
+        text.len() as i32
+    } else {
+        -1
+    }
 }
 
 /// `snprintf(buf, size, fmt, ...)`: writes at most `size - 1` bytes of

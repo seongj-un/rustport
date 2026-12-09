@@ -126,7 +126,8 @@ target/debug/rustport convert samples/c/wordstat --out /tmp/wordstat-skel --skel
   - 버퍼링도 glibc 2.39와 같습니다. 케이스는 stdout이 터미널이 아닌 상태로 돌기 때문에, stdout과 쓰기 파일은 4096바이트 버퍼로 완전 버퍼링되고 `fflush`, `fclose`, `exit`에서 모두 써집니다. stderr는 버퍼 없이 바로 써집니다. 그래서 둘이 섞이는 순서가 원본과 같습니다(PR #32 리뷰로 바로잡음).
     - 바이트 단위 호출(`putc`, `fputc`, `putchar`, `vfprintf`, `puts`의 줄바꿈): 버퍼가 정확히 차도 바로 쓰지 않고, 다음 바이트가 올 때 씁니다.
     - 블록 호출(`fwrite`, `fputs`, `puts`의 본문, glibc의 `xsputn`): 들어가는 만큼 버퍼에 넣고, 남으면 버퍼를 쓴 뒤 나머지의 4096바이트 단위를 바로 씁니다. 스트림의 첫 쓰기(아직 버퍼가 없음)도 이 규칙이라 4096바이트 이상이면 바로 나갑니다.
-    - `printf`/`fprintf`는 gcc와 clang이 바꾸는 호출을 따릅니다(두 컴파일러의 어셈블리로 확인). `fprintf(f, "%s", s)`는 `fputs`, 형식 없는 `fprintf(f, "글")`은 `fwrite`, `printf("글\n")`과 `printf("%s\n", s)`는 `puts`이고, 나머지는 `vfprintf`입니다.
+    - `fprintf`는 gcc와 clang이 바꾸는 호출을 따릅니다(두 컴파일러의 어셈블리로 확인). `fprintf(f, "%s", s)`는 `fputs`, 형식 없는 `fprintf(f, "글")`(두 글자 이상)은 `fwrite`라 블록 호출이고, 나머지는 `vfprintf`라 바이트 단위입니다.
+    - `printf`는 언제나 바이트 단위입니다. 컴파일러가 `printf("%s\n", s)`를 `puts`로 바꿔도 줄바꿈이 본문 바로 뒤의 바이트라 써지는 블록이 같습니다. 시험 `printf_buffers_like_glibc`의 기대값은 gcc -O0, gcc -O2, clang-18 -O2로 만든 C 프로그램에서 잰 값입니다.
     - `c_expected.c`의 `BUFFERING` 표는 14가지 호출 순서마다 호출 뒤의 파일 크기와, 같은 파일에 버퍼 없이 쓴 바이트(`> f 2>&1`의 stderr)와의 순서를 glibc에서 뽑은 것입니다. 시험 `buffering_and_order_match_glibc`가 같은 호출을 런타임에 돌려 비교합니다.
 - **파일**
   - `fopen(path, mode)`는 읽기(`r`, `rb`)만 합니다. 쓰기는 `rt_fopen_write(path, mode)`로만 합니다(`w`, `wb`, `a`, `ab`).

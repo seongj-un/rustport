@@ -258,31 +258,38 @@ fn buffering_and_order_match_glibc() {
     }
 }
 
-/// `printf("%s\n", s)` and `printf("text\n")` are `puts` once compiled
-/// (gcc and clang): the text goes in whole blocks; any other `printf`
-/// adds its bytes one by one. A file stands in for stdout.
+/// `printf` adds its bytes one by one, as `vfprintf` does; the `puts` gcc
+/// and clang make of `printf("%s\n", s)` and `printf("text\n")` writes the
+/// same blocks (its newline is the next byte). The sizes were measured on
+/// glibc 2.39 with a C program making the same calls, stdout a file; here
+/// a file stands in for stdout.
 #[test]
-fn printf_buffers_like_the_call_the_compiler_makes() {
+fn printf_buffers_like_glibc() {
     let dir = tempfile::tempdir().unwrap();
+    // 10 bytes wait (a `printf` the compiler keeps), then `fmt`: the file
+    // size after it.
     let size_after = |name: &str, fmt: &[u8], args: &[Arg]| {
         let path = dir.path().join(name);
         let f = c::rt_fopen_write(path.to_str().unwrap().as_bytes(), b"w").unwrap();
+        c::printf_to(&f, b"%s", &[Arg::Str(&[b'a'; 10])]);
         c::printf_to(&f, fmt, args);
         let size = std::fs::metadata(&path).unwrap().len();
         assert_eq!(c::fclose(f), 0);
         size
     };
-    let block = vec![b'p'; 4096];
-    let mut line = block.clone();
+    // glibc 2.39, the program built with gcc -O0, gcc -O2 and clang-18
+    // -O2 alike (stdout a file): 10 + 8182 bytes fill two buffers; the
+    // second is written when a next byte comes (the newline, whether the
+    // compiler made the call `puts` or not), else it waits.
+    let text = vec![b'p'; 8182];
+    let mut line = text.clone();
     line.push(b'\n');
-    // `puts`: 4096 bytes at once, the newline waits.
-    assert_eq!(size_after("a", b"%s\n", &[Arg::Str(&block)]), 4096);
-    assert_eq!(size_after("b", &line, &[]), 4096);
-    // `vfprintf`: the buffer fills and waits for the next byte, then
-    // takes the newline after writing it.
+    assert_eq!(size_after("a", b"%s\n", &[Arg::Str(&text)]), 8192);
+    assert_eq!(size_after("b", &line, &[]), 8192);
     assert_eq!(
-        size_after("c", b"%s%s\n", &[Arg::Str(b""), Arg::Str(&block)]),
-        4096
+        size_after("c", b"%s%s\n", &[Arg::Str(b""), Arg::Str(&text)]),
+        8192
     );
-    assert_eq!(size_after("d", b"%s", &[Arg::Str(&block)]), 0);
+    assert_eq!(size_after("d", b"%s", &[Arg::Str(&text)]), 4096);
+    assert_eq!(size_after("e", b"\n", &[]), 0);
 }
