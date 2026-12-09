@@ -497,11 +497,14 @@ fn module_order(program: &Program) -> Vec<String> {
         if done.iter().any(|f| f == file) || !visiting.insert(file.to_string()) {
             return;
         }
-        if let Some(module) = program.module(file) {
-            for import in &module.imports {
-                if let Some(dep) = &import.file {
-                    visit(program, dep, done, visiting);
-                }
+        // A name no module has (an import convert would have refused) is
+        // left out rather than ordered.
+        let Some(module) = program.module(file) else {
+            return;
+        };
+        for import in &module.imports {
+            if let Some(dep) = &import.file {
+                visit(program, dep, done, visiting);
             }
         }
         done.push(file.to_string());
@@ -2115,6 +2118,12 @@ mod tests;
 #[cfg(test)]
 #[path = "runtime_js.rs"]
 mod runtime_js_tests;
+
+/// The JavaScript runtime's tests against the output Node recorded
+/// (`runtime_js_node/expected.rs`).
+#[cfg(test)]
+#[path = "runtime_js_node/tests.rs"]
+mod runtime_js_node;
 
 /// The Python runtime, compiled the same way, and its tests against the
 /// output CPython recorded (`runtime_py/expected.rs`).

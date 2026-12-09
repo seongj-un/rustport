@@ -1,0 +1,157 @@
+//! The JavaScript runtime against Node: every expected value comes from
+//! `expected.rs`, which `node_expected.mjs` wrote with the server's Node
+//! (run it again after changing an input there).
+
+use super::runtime_js_tests as js;
+
+include!("expected.rs");
+
+/// Every `JSON.parse` input: the value printed back by `JSON.stringify`,
+/// or V8's `SyntaxError` message, word for word (issue #25).
+#[test]
+fn json_parse_matches_v8() {
+    for (input, want) in JSON_PARSE {
+        let got = js::json_parse(input).map(|v| js::json_stringify(&v, 0));
+        match (&got, want) {
+            (Ok(text), Ok(want)) => assert_eq!(text, want, "{input:?}"),
+            (Err(e), Err(want)) => {
+                assert_eq!(e.name, "SyntaxError", "{input:?}");
+                assert_eq!(e.message, *want, "{input:?}");
+            }
+            _ => panic!("{input:?}: got {got:?}, Node {want:?}"),
+        }
+    }
+}
+
+/// Integers that a double holds stay integers (so `as_i64` works); the
+/// rest are doubles, as JavaScript numbers.
+#[test]
+fn json_parse_keeps_exact_integers() {
+    let v = js::json_parse("[7, -0, 9007199254740992, 9007199254740993, 1.5]").unwrap();
+    assert_eq!(v[0].as_i64(), Some(7));
+    assert_eq!(v[1].as_i64(), Some(0));
+    assert_eq!(v[2].as_i64(), Some(9_007_199_254_740_992));
+    assert_eq!(v[3].as_i64(), None);
+    assert_eq!(v[3].as_f64(), Some(9_007_199_254_740_992.0));
+    assert_eq!(v[4].as_f64(), Some(1.5));
+}
+
+/// Runs one scenario of `OBJECT_ORDER` on a `js::Object`.
+fn run(ops: &[&str]) -> js::Object {
+    let mut o = js::Object::new();
+    for op in ops {
+        let (word, rest) = op.split_once(' ').unwrap();
+        match word {
+            "set" => {
+                let (key, value) = rest.split_once(' ').unwrap();
+                let value: serde_json::Value = serde_json::from_str(value).unwrap();
+                o.set(key, &value);
+            }
+            "delete" => {
+                o.delete(rest);
+            }
+            "spread" => {
+                let value: serde_json::Value = serde_json::from_str(rest).unwrap();
+                o.spread(&value);
+            }
+            "under" => {
+                let value: serde_json::Value = serde_json::from_str(rest).unwrap();
+                let mut under = js::Object::from_value(&value);
+                under.spread(&o);
+                o = under;
+            }
+            _ => panic!("unknown operation {op}"),
+        }
+    }
+    o
+}
+
+/// Key order after sets, deletes and spreads, as Node printed it (issue
+/// #27): a spread key keeps its place, a new key goes last, array indexes
+/// come first.
+#[test]
+fn objects_keep_javascript_key_order() {
+    for (ops, want) in OBJECT_ORDER {
+        let o = run(ops);
+        assert_eq!(js::json_stringify(&o, 0), *want, "{ops:?}");
+        let keys: Vec<String> = serde_json::from_str::<serde_json::Value>(want)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        assert_eq!(o.keys(), keys, "{ops:?}");
+    }
+}
+
+/// A struct spreads its fields in declaration order, skipped `None`
+/// fields left out, and new keys follow.
+#[test]
+fn a_struct_spreads_in_field_order() {
+    #[derive(serde::Serialize)]
+    struct Item {
+        title: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        time: Option<String>,
+        tags: Vec<String>,
+    }
+    let item = Item {
+        title: "m".into(),
+        time: Some("14:00".into()),
+        tags: vec![],
+    };
+    let mut o = js::Object::from_value(&item);
+    o.set("start", "s");
+    o.set("title", "n");
+    assert_eq!(
+        js::json_stringify(&o, 0),
+        r#"{"title":"n","time":"14:00","tags":[],"start":"s"}"#
+    );
+    let bare = js::Object::from_value(&Item { time: None, ..item });
+    assert_eq!(bare.keys(), ["title", "tags"]);
+    assert!(js::Object::from_value(&5).is_empty());
+    assert_eq!(o.get("start"), Some(&serde_json::json!("s")));
+    assert!(o.has("tags") && !o.has("end"));
+}
+
+fn same(a: f64, b: f64) -> bool {
+    (a.is_nan() && b.is_nan()) || a == b
+}
+
+/// `Date.UTC` with every argument, as Node computed it (issue #27).
+#[test]
+fn date_utc_matches_node() {
+    for (args, want) in DATE_UTC {
+        let [y, m, d, h, mi, s, ms] = *args;
+        let got = js::date_utc(y, m, d, h, mi, s, ms);
+        assert!(same(got, *want), "{args:?}: {got} != {want}");
+    }
+}
+
+/// `new Date(ms)`: the time value, the UTC getters and `toISOString`, as
+/// Node gave them, invalid dates included.
+#[test]
+fn dates_match_node() {
+    for (ms, time, getters, iso) in DATE_FROM_MS {
+        let d = js::Date::from_ms(*ms);
+        assert!(same(d.get_time(), *time), "{ms}: {}", d.get_time());
+        let got = [
+            d.get_utc_full_year(),
+            d.get_utc_month(),
+            d.get_utc_date(),
+            d.get_utc_day(),
+            d.get_utc_hours(),
+            d.get_utc_minutes(),
+            d.get_utc_seconds(),
+            d.get_utc_milliseconds(),
+        ];
+        for (g, w) in got.iter().zip(getters) {
+            assert!(same(*g, *w), "{ms}: {got:?} != {getters:?}");
+        }
+        let iso_got = d
+            .to_iso_string()
+            .map_err(|e| format!("{}: {}", e.name, e.message));
+        assert_eq!(iso_got.as_deref().map_err(String::as_str), *iso, "{ms}");
+    }
+}
