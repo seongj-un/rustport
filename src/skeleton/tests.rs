@@ -614,3 +614,77 @@ fn python_rule_helpers() {
         Some("true")
     );
 }
+
+/// TypeScript method names go through `names::value` like the other value
+/// names, so a method `fs` or `rtMkdir` cannot read as the module or a
+/// runtime write function.
+#[test]
+fn typescript_method_names_are_renamed_like_values() {
+    assert_eq!(ts_method_name("fs"), "fs_");
+    assert_eq!(ts_method_name("rtMkdir"), "rt_mkdir_");
+    assert_eq!(ts_method_name("process"), "process_");
+    assert_eq!(ts_method_name("addEntry"), "add_entry");
+}
+
+/// Every runtime function that changes files (its body opens for writing,
+/// makes, removes, renames or copies) has an `rt_` name, is public, and is
+/// on the list the answer check refuses; every `rt_` function is on it.
+#[test]
+fn runtime_functions_that_change_files_are_the_listed_rt_names() {
+    use quote::ToTokens;
+    use syn::visit::Visit;
+    struct Fns(Vec<(String, bool, String)>);
+    impl<'ast> Visit<'ast> for Fns {
+        fn visit_item_mod(&mut self, m: &'ast syn::ItemMod) {
+            let test = m
+                .attrs
+                .iter()
+                .any(|a| a.to_token_stream().to_string().contains("test"));
+            if !test {
+                syn::visit::visit_item_mod(self, m);
+            }
+        }
+        fn visit_item_fn(&mut self, f: &'ast syn::ItemFn) {
+            let public = matches!(f.vis, syn::Visibility::Public(_));
+            let body = f.block.to_token_stream().to_string();
+            self.0.push((f.sig.ident.to_string(), public, body));
+        }
+        fn visit_impl_item_fn(&mut self, f: &'ast syn::ImplItemFn) {
+            let public = matches!(f.vis, syn::Visibility::Public(_));
+            let body = f.block.to_token_stream().to_string();
+            self.0.push((f.sig.ident.to_string(), public, body));
+        }
+    }
+    const CHANGES: &[&str] = &[
+        "OpenOptions",
+        "fs :: write",
+        "File :: create",
+        "create_dir",
+        "remove_file",
+        "remove_dir",
+        "fs :: rename",
+        "fs :: copy",
+        "set_permissions",
+    ];
+    let py: Vec<&str> = RUNTIME_PY.iter().map(|(_, text)| *text).collect();
+    for (sources, list) in [
+        (vec![RUNTIME_JS], RUNTIME_JS_WRITES),
+        (py, RUNTIME_PY_WRITES),
+    ] {
+        let mut fns = Fns(Vec::new());
+        for text in sources {
+            fns.visit_file(&syn::parse_file(text).unwrap());
+        }
+        let mut rt = BTreeSet::new();
+        for (name, public, body) in &fns.0 {
+            if CHANGES.iter().any(|c| body.contains(c)) {
+                assert!(name.starts_with("rt_"), "{name} changes files");
+            }
+            if name.starts_with("rt_") {
+                assert!(public, "{name}");
+                rt.insert(name.as_str());
+            }
+        }
+        assert_eq!(rt, list.iter().copied().collect::<BTreeSet<_>>());
+    }
+}

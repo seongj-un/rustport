@@ -61,9 +61,11 @@ pub fn escape(ident: String) -> String {
 /// process(x))`) as the module `std::process` passed to a macro and refuse
 /// the function (`docs/sandbox.md`); `r#process` is read as `process` too.
 /// `fs` gives `fs_`: model code may not name a module `fs` in a path
-/// (`std::fs`), so a project item of that name would be refused.
+/// (`std::fs`), so a project item of that name would be refused. A name
+/// starting with `rt_` gets `_` too: the runtimes' functions that change
+/// files have such names, and the checks refuse them by name.
 pub fn value(name: String) -> String {
-    if name == "process" || name == "fs" {
+    if name == "process" || name == "fs" || name.starts_with("rt_") {
         format!("{name}_")
     } else {
         name

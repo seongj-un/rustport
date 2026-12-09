@@ -604,6 +604,97 @@ fn marked(dir: &Path, sample: &str) -> std::path::PathBuf {
     sample
 }
 
+/// A program that changes files in a way no runtime function does stops
+/// before any model call (the replay folder is empty: a call would fail),
+/// with the calls in the report; `--skeleton-only` still writes the
+/// skeleton.
+#[test]
+fn file_operations_outside_v1_stop_before_any_model_call() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let ts = dir.path().join("ts");
+    fs::create_dir_all(ts.join("src")).unwrap();
+    fs::write(
+        ts.join("src/main.ts"),
+        "import { unlinkSync, writeFileSync } from \"node:fs\";\nimport * as fs from \"node:fs\";\n\nexport function clean(p: string): void {\n  writeFileSync(p, \"x\");\n  unlinkSync(p);\n  fs.renameSync(p, p + \".old\");\n}\n\nclean(process.argv[2]);\n",
+    )
+    .unwrap();
+    let py = dir.path().join("py");
+    fs::create_dir_all(py.join("src")).unwrap();
+    fs::write(
+        py.join("src/main.py"),
+        "import sys\nfrom pathlib import Path\n\n\nclass Shop:\n    def touch(self) -> None:\n        pass\n\n\ndef clean(name: str, shop: Shop) -> None:\n    p = Path(name)\n    p.write_text(\"x\")\n    (p / \"a\").mkdir(parents=True, exist_ok=True)\n    p.unlink()\n    Path(name).touch()\n    shop.touch()\n\n\nif __name__ == \"__main__\":\n    clean(sys.argv[1], Shop())\n    Shop().touch()\n    old = Path(sys.argv[1])\n    old.rename(sys.argv[1] + \".old\")\n",
+    )
+    .unwrap();
+    let replay = dir.path().join("empty-replay");
+    fs::create_dir_all(&replay).unwrap();
+    for (project, lang, calls) in [
+        (&ts, "ts", vec!["(unlinkSync)", "(renameSync)"]),
+        (
+            &py,
+            "python",
+            vec!["(Path.unlink)", "(Path.touch)", "(Path.rename)"],
+        ),
+    ] {
+        let out = dir.path().join(format!("{lang}-out"));
+        let run = rustport()
+            .args(["convert"])
+            .arg(project)
+            .args(["--lang", lang, "--out"])
+            .arg(&out)
+            .arg("--replay")
+            .arg(&replay)
+            .current_dir(repo())
+            .output()
+            .unwrap();
+        let stdout = stdout_text(&run);
+        assert_eq!(
+            run.status.code(),
+            Some(1),
+            "{stdout}\n{}",
+            stderr_text(&run)
+        );
+        assert!(
+            stdout.contains("v1에서 옮기지 못하는 파일 작업이 있어 모델을 부르지 않고 멈췄습니다"),
+            "{stdout}"
+        );
+        assert!(!stdout.contains("녹화된 응답이 없습니다"), "{stdout}");
+        let report: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(out.join("rustport-report.json")).unwrap())
+                .unwrap();
+        assert_eq!(report["llm"]["calls"], 0);
+        let listed = report["file_operations_outside_v1"].as_array().unwrap();
+        assert_eq!(listed.len(), calls.len(), "{listed:?}");
+        for call in &calls {
+            assert!(
+                listed.iter().any(|l| l.as_str().unwrap().contains(call)),
+                "{call}: {listed:?}"
+            );
+        }
+        // Writing and making folders are v1; a project method `touch` is
+        // not a Path's. The main guard is checked too (`old.rename`).
+        for line in listed {
+            let line = line.as_str().unwrap();
+            assert!(
+                !line.contains("writeFileSync") && !line.contains("mkdir"),
+                "{line}"
+            );
+            assert!(!line.to_lowercase().contains("shop"), "{line}");
+        }
+        let skeleton = rustport()
+            .args(["convert"])
+            .arg(project)
+            .args(["--lang", lang, "--skeleton-only", "--out"])
+            .arg(dir.path().join(format!("{lang}-skeleton")))
+            .arg("--target-dir")
+            .arg(shared_target("convert-skeleton"))
+            .current_dir(repo())
+            .output()
+            .unwrap();
+        assert!(skeleton.status.success(), "{}", stdout_text(&skeleton));
+    }
+}
+
 #[test]
 fn the_ledger_skeleton_passes_cargo_check() {
     let _serial = serial();

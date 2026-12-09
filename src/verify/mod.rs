@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::commands::{self, BuildOptions, RustBinary};
 use crate::convert::{ConvertOptions, Input, REPORT_FILE, write_crate};
-use crate::crate_check::{self, Origin};
+use crate::crate_check;
 use crate::error::Error;
 use crate::exec;
 use crate::fill::accept::{self, Ask, Problem};
@@ -330,21 +330,17 @@ fn build_until_ok(
         let rendered = ctx.skeleton.render(&state.filled);
         write_crate(ctx.out, &rendered.files)?;
         state.builds += 1;
-        let prepared = match commands::prepare_build(
-            ctx.out,
-            Some(ctx.target),
-            ctx.isolation,
-            Origin::Converted,
-        ) {
-            Ok(prepared) => prepared,
-            Err(failure) => {
-                state.stopped = Some(format!(
-                    "빌드 준비(크레이트 검사)에서 멈췄습니다: {}",
-                    failure.error.message()
-                ));
-                return Ok(None);
-            }
-        };
+        let prepared =
+            match commands::prepare_converted_build(ctx.out, Some(ctx.target), ctx.isolation) {
+                Ok(prepared) => prepared,
+                Err(failure) => {
+                    state.stopped = Some(format!(
+                        "빌드 준비(크레이트 검사)에서 멈췄습니다: {}",
+                        failure.error.message()
+                    ));
+                    return Ok(None);
+                }
+            };
         let failure = match prepared.build(
             ctx.out,
             &ctx.skeleton.package,
@@ -548,13 +544,9 @@ fn skeleton_alone_builds(ctx: &Ctx<'_>) -> Alone {
         let rendered = ctx.skeleton.render_alone();
         write_crate(dir.path(), &rendered.files)
             .map_err(|e| Alone::Unknown(format!("크레이트 쓰기: {e}")))?;
-        let prepared = commands::prepare_build(
-            dir.path(),
-            Some(ctx.target),
-            ctx.isolation,
-            Origin::Converted,
-        )
-        .map_err(|f| Alone::Unknown(format!("빌드 준비: {}", f.error)))?;
+        let prepared =
+            commands::prepare_converted_build(dir.path(), Some(ctx.target), ctx.isolation)
+                .map_err(|f| Alone::Unknown(format!("빌드 준비: {}", f.error)))?;
         let built = prepared.build(
             dir.path(),
             &ctx.skeleton.package,
