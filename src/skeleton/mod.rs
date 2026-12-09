@@ -595,26 +595,6 @@ impl Slot {
     }
 }
 
-/// TypeScript calls that write, move or remove files. `writeSync` is not
-/// one: the frontend lets it through only to standard output or error
-/// (`writeSync(1, s)`, `js::stdout_write`) and stops the conversion on any
-/// other descriptor (it would come from `openSync`, outside v1), so a
-/// function with it writes no file and may not use the `rt_` functions.
-const WRITE_CALLS: &[&str] = &[
-    "writeFileSync",
-    "appendFileSync",
-    "mkdirSync",
-    "rmSync",
-    "rmdirSync",
-    "unlinkSync",
-    "renameSync",
-    "copyFileSync",
-    "writeFile(",
-    "appendFile(",
-    "createWriteStream",
-    "mkdtempSync",
-];
-
 /// Python calls that write, move or remove files. `open(` counts only with
 /// a mode that writes (see [`writes_files`]).
 const WRITE_CALLS_PY: &[&str] = &[
@@ -635,10 +615,12 @@ const WRITE_CALLS_PY: &[&str] = &[
     "tempfile.",
 ];
 
-fn writes_files(source: &str, python: bool) -> bool {
-    if !python {
-        return WRITE_CALLS.iter().any(|call| source.contains(call));
-    }
+/// Whether Python `source` writes, moves or removes files. TypeScript
+/// takes the frontend's record instead ([`Gen::writes_files`]); there
+/// `writeSync` to standard output or error (`js::stdout_write`) is no file
+/// write, and every other descriptor stops the conversion (`openSync` is
+/// outside v1).
+fn writes_files(source: &str) -> bool {
     // `open(path, "w")`, `open(p, mode="a")`: any `w`, `a`, `x` or `+`
     // mode literal after an `open(`. Generous on purpose: the flag only
     // allows the Rust code to write.
@@ -667,6 +649,22 @@ fn is_literal_const(c: &ir::Const, python: bool) -> bool {
 }
 
 impl Gen<'_> {
+    /// Whether the code of a slot writes files. Python reads the source
+    /// ([`writes_files`]); TypeScript takes the frontend's record of the
+    /// `node:fs` calls that make files, found in the syntax tree (issue
+    /// #47): a project method named `writeFileSync`, a comment or a string
+    /// does not let the answer use the runtime's write functions. Every
+    /// other TypeScript file change stops the conversion before any model
+    /// call (`file operation outside the v1 range`), so the record is the
+    /// whole list.
+    fn writes_files(&self, source: &str, file_modes: &[ir::FileMode]) -> bool {
+        if self.python {
+            writes_files(source)
+        } else {
+            !file_modes.is_empty()
+        }
+    }
+
     /// Rust names of every function and constant, so imports and other
     /// modules can refer to them.
     fn name_values(&mut self) {
@@ -809,7 +807,7 @@ impl Gen<'_> {
                 kind: SlotKind::ModuleInit,
                 signature: Some("pub fn module_init()".into()),
                 unmapped: None,
-                writes_files: writes_files(&source, self.python),
+                writes_files: self.writes_files(&source, &module.file_modes),
                 file_modes: module.file_modes.clone(),
                 ts_source: source,
                 rule_body: None,
@@ -828,7 +826,7 @@ impl Gen<'_> {
                 kind: SlotKind::EntryPoint,
                 signature: Some("pub fn main_guard()".into()),
                 unmapped: None,
-                writes_files: writes_files(&guard.source, true),
+                writes_files: writes_files(&guard.source),
                 file_modes: Vec::new(),
                 ts_source: guard.source.clone(),
                 rule_body: None,
@@ -1290,7 +1288,7 @@ impl Gen<'_> {
             kind,
             signature,
             unmapped,
-            writes_files: writes_files(&f.snippet.source, self.python),
+            writes_files: self.writes_files(&f.snippet.source, &f.file_modes),
             file_modes: f.file_modes.clone(),
             ts_source: f.snippet.source.clone(),
             rule_body: None,

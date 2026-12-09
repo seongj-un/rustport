@@ -488,13 +488,18 @@ function markUmaskValue(node) {
 /** Marks a `node:fs` function that makes a file or folder where it is not
  * called by a name the frontend follows (issue #45): `fs["mkdirSync"](..)`,
  * `(0, fs.mkdirSync)(..)`, passed or stored as a value (outside a `const`
- * alias), or the type of a parameter (`mk: typeof fs.mkdirSync`). Its
- * calls cannot be recorded, so the conversion stops before any model
- * call. Walks every node of a project file ([`moduleOf`]). */
+ * alias), or the declared type of a value (`mk: typeof fs.mkdirSync`). The
+ * `fs` module itself as a value (`const f = fs`, `io = fs`, `use(fs)`)
+ * too: what is called through it cannot be followed (issue #47). Its calls
+ * cannot be recorded, so the conversion stops before any model call. Type
+ * computations (`Parameters<typeof writeFileSync>[2]`) make no value and
+ * are left alone (issue #47). Walks every node of a project file
+ * ([`moduleOf`]). */
 function markFsWriteValue(node) {
   if (ts.isTypeQueryNode(node)) {
+    if (!declaresValue(node)) return;
     const n = node.exprName;
-    const name = ts.isQualifiedName(n) ? (fsModule(n.left) ? n.right.text : undefined) : fsFunctionOf(n, 0);
+    const name = ts.isQualifiedName(n) ? (fsModule(n.left) ? n.right.text : undefined) : fsFunctionOf(n);
     if (name !== undefined && MODE_CALLS.has(name)) markFileOperationOnce(node, `typeof ${name}`);
     return;
   }
@@ -507,17 +512,32 @@ function markFsWriteValue(node) {
   if (!ts.isPropertyAccessExpression(node) && !ts.isIdentifier(node)) return;
   if (ts.isIdentifier(node)) {
     const p = node.parent;
-    // `{ mkdirSync }`: the imported function as a property value.
+    // `{ mkdirSync }`, `{ fs }`: the imported function or module as a
+    // property value.
     if (ts.isShorthandPropertyAssignment(p)) {
       const decl = declarationOf(checker.getShorthandAssignmentValueSymbol(p));
-      const name = decl !== undefined && ts.isImportSpecifier(decl) && fsImport(decl) ? (decl.propertyName ?? decl.name).text : undefined;
-      if (name !== undefined && MODE_CALLS.has(name)) markFileOperationOnce(node, `${name} as a value`);
+      if (decl === undefined || !fsImport(decl)) return;
+      if (ts.isImportSpecifier(decl)) {
+        const name = (decl.propertyName ?? decl.name).text;
+        if (MODE_CALLS.has(name)) markFileOperationOnce(node, `${name} as a value`);
+      } else {
+        markFileOperationOnce(node, "fs as a value");
+      }
       return;
     }
-    if (ts.isImportSpecifier(p) || ts.isBindingElement(p) || ts.isImportClause(p) || ts.isNamespaceImport(p)
-      || ts.isTypeQueryNode(p) || ts.isQualifiedName(p) || p.name === node) return;
+    // An `export { writeFileSync as save }` is followed where `save` is
+    // imported and called ([`reexportedFsName`]).
+    if (ts.isImportSpecifier(p) || ts.isExportSpecifier(p) || ts.isBindingElement(p) || ts.isImportClause(p)
+      || ts.isNamespaceImport(p) || ts.isTypeQueryNode(p) || ts.isQualifiedName(p) || p.name === node) return;
+    // The module object (a namespace or default import), not a function
+    // imported by name (`[readFileSync]` is no write).
+    const decl = declarationOf(checker.getSymbolAtLocation(node));
+    if (decl !== undefined && (ts.isNamespaceImport(decl) || ts.isImportClause(decl)) && fsImport(decl)) {
+      if (moduleAsValue(node)) markFileOperationOnce(node, "fs as a value");
+      return;
+    }
   }
-  const name = fsFunctionOf(node, 0);
+  const name = fsFunctionOf(node);
   if (name === undefined || !MODE_CALLS.has(name)) return;
   let outer = node;
   while (ts.isParenthesizedExpression(outer.parent) || ts.isNonNullExpression(outer.parent)) outer = outer.parent;
@@ -526,6 +546,30 @@ function markFsWriteValue(node) {
   if (ts.isVariableDeclaration(p) && p.initializer === outer && ts.isIdentifier(p.name)
     && ts.isVariableDeclarationList(p.parent) && (p.parent.flags & ts.NodeFlags.Const) !== 0) return;
   markFileOperationOnce(node, `${name} as a value`);
+}
+
+/** Whether the `fs` module name `id` is used as a value: anything but
+ * `fs.x`, `fs["x"]`, a call of it, or the object a `const { .. } = fs`
+ * takes functions from (followed by [`fsFunctionOf`]). */
+function moduleAsValue(id) {
+  if (ts.isPartOfTypeNode(id)) return false;
+  let outer = id;
+  while (ts.isParenthesizedExpression(outer.parent) || ts.isNonNullExpression(outer.parent)) outer = outer.parent;
+  const p = outer.parent;
+  if ((ts.isPropertyAccessExpression(p) || ts.isElementAccessExpression(p)) && p.expression === outer) return false;
+  if (ts.isCallExpression(p) && p.expression === outer) return false;
+  return !(ts.isVariableDeclaration(p) && p.initializer === outer && ts.isObjectBindingPattern(p.name));
+}
+
+/** Whether the type query `node` (`typeof fs.mkdirSync`) is the declared
+ * type of a value (a parameter, variable or property, also in a union with
+ * `undefined` or `null`), not part of a type computation. */
+function declaresValue(node) {
+  let at = node;
+  while (ts.isParenthesizedTypeNode(at.parent) || ts.isUnionTypeNode(at.parent)) at = at.parent;
+  const p = at.parent;
+  return (ts.isParameter(p) || ts.isVariableDeclaration(p) || ts.isPropertyDeclaration(p) || ts.isPropertySignature(p))
+    && p.type === at;
 }
 
 /** Whether `e` is `process.<member>` on Node's global `process` (not a
@@ -713,25 +757,78 @@ function localTimeUse(node) {
  * or a `const` taken from either (`const { mkdirSync: mk } = fs`, `const w =
  * fs.writeFileSync`, issue #43); else undefined. */
 function fsFunctionName(call) {
-  return fsFunctionOf(call.expression, 0);
+  return fsFunctionOf(call.expression);
 }
 
-function fsFunctionOf(callee, depth) {
-  if (depth > 8) return undefined;
+/** How many `const` aliases [`fsFunctionOf`] follows. */
+const FS_ALIAS_DEPTH = 8;
+
+function fsFunctionOf(callee) {
+  let step = fsFunctionStep(callee);
+  for (let depth = 0; step.next !== undefined; depth++) {
+    if (depth === FS_ALIAS_DEPTH) {
+      // A longer chain that ends at an fs write function cannot be
+      // recorded: it stops the conversion (issue #47). The rest of the
+      // chain is walked once per declaration.
+      const seen = new Set();
+      while (step.next !== undefined && !seen.has(step.decl)) {
+        seen.add(step.decl);
+        step = fsFunctionStep(step.next);
+      }
+      if (step.name !== undefined && MODE_CALLS.has(step.name)) {
+        markFileOperationOnce(callee, `${step.name} through more than ${FS_ALIAS_DEPTH} aliases`);
+      }
+      return undefined;
+    }
+    step = fsFunctionStep(step.next);
+  }
+  return step.name;
+}
+
+/** One step of [`fsFunctionOf`]: `{ name }` where `callee` names an fs
+ * function (or nothing), `{ next, decl }` where it is a `const` alias. */
+function fsFunctionStep(callee) {
   callee = bare(callee);
-  if (ts.isPropertyAccessExpression(callee)) return fsModule(callee.expression) ? callee.name.text : undefined;
-  if (!ts.isIdentifier(callee)) return undefined;
-  const decl = declarationOf(checker.getSymbolAtLocation(callee));
-  if (!decl) return undefined;
-  if (ts.isImportSpecifier(decl)) return fsImport(decl) ? (decl.propertyName ?? decl.name).text : undefined;
+  if (ts.isPropertyAccessExpression(callee)) return { name: fsModule(callee.expression) ? callee.name.text : undefined };
+  if (!ts.isIdentifier(callee)) return {};
+  const symbol = checker.getSymbolAtLocation(callee);
+  const decl = declarationOf(symbol);
+  if (!decl) return {};
+  if (ts.isImportSpecifier(decl)) {
+    if (fsImport(decl)) return { name: (decl.propertyName ?? decl.name).text };
+    // From a project module (issue #47): what it re-exports from fs
+    // (`export { writeFileSync as save } from "node:fs"`), or the `const`
+    // it exports (`export const save = fs.writeFileSync`).
+    const reexported = reexportedFsName(symbol);
+    if (reexported !== undefined) return { name: reexported };
+    const target = targetSymbol(symbol)?.valueDeclaration;
+    if (target !== undefined && target !== decl && ts.isVariableDeclaration(target)) return fsFunctionStep(target.name);
+    return {};
+  }
   if (ts.isBindingElement(decl) && ts.isObjectBindingPattern(decl.parent) && ts.isVariableDeclaration(decl.parent.parent)) {
     const key = decl.propertyName ?? decl.name;
     const from = decl.parent.parent.initializer;
-    return ts.isIdentifier(key) && from !== undefined && fsModule(from) ? key.text : undefined;
+    return { name: ts.isIdentifier(key) && from !== undefined && fsModule(from) ? key.text : undefined };
   }
   if (ts.isVariableDeclaration(decl) && decl.initializer !== undefined && ts.isVariableDeclarationList(decl.parent)
     && (decl.parent.flags & ts.NodeFlags.Const) !== 0) {
-    return fsFunctionOf(decl.initializer, depth + 1);
+    return { next: decl.initializer, decl };
+  }
+  return {};
+}
+
+/** The `node:fs` function an imported name stands for through project
+ * re-exports: an `export { x as y } from "node:fs"`, or an `export { y }`
+ * of a name the module imported from fs, at most 8 modules deep. */
+function reexportedFsName(symbol) {
+  for (let i = 0; symbol !== undefined && i < FS_ALIAS_DEPTH; i++) {
+    for (const d of symbol.declarations ?? []) {
+      if (ts.isImportSpecifier(d) && fsImport(d)) return (d.propertyName ?? d.name).text;
+      const from = ts.isExportSpecifier(d) ? d.parent.parent.moduleSpecifier : undefined;
+      if (from !== undefined && ts.isStringLiteral(from) && THROWING_MODULES.has(from.text)) return (d.propertyName ?? d.name).text;
+    }
+    if ((symbol.flags & ts.SymbolFlags.Alias) === 0) return undefined;
+    symbol = checker.getImmediateAliasedSymbol(symbol);
   }
   return undefined;
 }
@@ -1094,9 +1191,14 @@ function fileModesOf(body) {
       const name = fsName ?? unresolvedModeCall(node);
       if (name !== undefined && MODE_CALLS.has(name)) {
         const arg = node.arguments[MODE_CALLS.get(name)];
-        let mode;
-        if (fsName === undefined) mode = unknownMode();
-        else if (arg !== undefined) mode = optionMode(arg, name === "mkdirSync", 0, new Set());
+        let mode = arg === undefined ? undefined : optionMode(arg, name === "mkdirSync", 0, new Set());
+        // `writeFileSync(...args)`, `writeFileSync(p, ...rest)`: the options
+        // may be in the spread (issue #47).
+        if (node.arguments.slice(0, MODE_CALLS.get(name) + 1).some(ts.isSpreadElement)) mode = unknownMode();
+        // A call that may not be fs's: no mode where none is proven (no
+        // options, an encoding, an object without `mode`), else unknown
+        // (issue #47).
+        if (fsName === undefined && mode !== undefined) mode = unknownMode();
         const recorded = mode === undefined ? null : recordedMode(mode);
         if (recorded !== null && recorded.names.length + recorded.literals.length + recorded.parts.length === 0) {
           markOnce(node, `${FILE_MODE_UNKNOWN} (${name})`);
@@ -1115,18 +1217,29 @@ function fileModesOf(body) {
   return records;
 }
 
-/** Whether the name `id` resolves to a declaration in a project file (a
- * project function or method, or a member of a parameter's type). */
+/** Whether the callee name `id` is a project function: it resolves to
+ * function or method declarations in project files (`function f`, a class
+ * method, a method of a parameter's type), or else every call signature
+ * of its type is declared in a project file (a local arrow function, a
+ * property typed `(p: string) => void`). A local, a destructured name or
+ * a property that is `any` (`const { writeFileSync } = deps` on `deps:
+ * any`, `deps: { writeFileSync: any }`) is not (issue #47). */
 function projectDeclared(id) {
   const target = targetSymbol(checker.getSymbolAtLocation(id));
-  const decl = target?.valueDeclaration ?? target?.declarations?.[0];
-  return decl !== undefined && isProjectFile(decl.getSourceFile());
+  const decls = target?.declarations ?? [];
+  const isFunction = (d) => ts.isFunctionDeclaration(d) || ts.isMethodDeclaration(d) || ts.isMethodSignature(d);
+  if (decls.length > 0 && decls.every((d) => isFunction(d) && isProjectFile(d.getSourceFile()))) return true;
+  const type = checker.getTypeAtLocation(id);
+  if ((type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0) return false;
+  const signatures = checker.getSignaturesOfType(type, ts.SignatureKind.Call);
+  return signatures.length > 0
+    && signatures.every((s) => s.declaration !== undefined && isProjectFile(s.declaration.getSourceFile()));
 }
 
 /** The name of a call named like a [`MODE_CALLS`] function that is not
- * `node:fs`'s and resolves to no project declaration either
- * (`deps.writeFileSync(..)` on `deps: any`): it may make a file with a
- * mode no one can follow (issue #45). A project method or a member of a
+ * `node:fs`'s and is no project function either (`deps.writeFileSync(..)`
+ * on `deps: any`, see [`projectDeclared`]): it may make a file with a mode
+ * no one can follow (issue #45). A project method or a member of a
  * parameter's type (`disk.writeFileSync`, `deps: { writeFileSync(..):
  * void }`) is not fs and is left out; comments, strings and type
  * annotations are no calls. */
@@ -1412,10 +1525,28 @@ function shapeMode(e, depth, seen, follow, options) {
       return m;
     }
   }
-  for (const name of projectNames(e)) m.parts.add(name);
+  // The project names and environment variables in it: `parseInt(
+  // process.env.DIR_MODE ?? "700", 8)` asks for `DIR_MODE` as
+  // `+process.env.DIR_MODE!` does (a member's last name, issue #47).
+  for (const name of [...projectNames(e), ...envNames(e)]) m.parts.add(name);
   m.from.add("expression");
   // No project name to follow (`process.argv[3]!`): unknown, not none.
   return givesMode(m) ? m : unknownMode();
+}
+
+/** The environment variables `e` reads by name: `process.env.NAME`,
+ * `process.env["NAME"]` on Node's global `process`. */
+function envNames(e) {
+  const names = [];
+  const visit = (node) => {
+    const key = ts.isPropertyAccessExpression(node) ? node.name.text
+      : ts.isElementAccessExpression(node) && ts.isStringLiteralLike(node.argumentExpression) ? node.argumentExpression.text
+        : undefined;
+    if (key !== undefined && isGlobalProcess(bare(node.expression), "env") && !names.includes(key)) names.push(key);
+    ts.forEachChild(node, visit);
+  };
+  visit(e);
+  return names;
 }
 
 /** Branches of a condition or of `??`/`||`: each one a part, with the

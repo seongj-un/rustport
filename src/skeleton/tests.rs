@@ -587,15 +587,14 @@ fn python_rule_helpers() {
     assert_eq!(python_method_name("__str__"), "py_str");
     assert_eq!(python_method_name("_helper"), "helper");
     assert_eq!(python_method_name("process"), "process_");
-    assert!(writes_files("with open(p, \"w\") as f:", true));
-    assert!(writes_files("open(p, mode='a+')", true));
-    assert!(writes_files("out.write_text(text)", true));
+    assert!(writes_files("with open(p, \"w\") as f:"));
+    assert!(writes_files("open(p, mode='a+')"));
+    assert!(writes_files("out.write_text(text)"));
     assert!(!writes_files(
-        "open(p, newline=\"\", encoding=\"utf-8-sig\")",
-        true
+        "open(p, newline=\"\", encoding=\"utf-8-sig\")"
     ));
-    assert!(!writes_files("open(p, \"r\")", true));
-    assert!(!writes_files("text.replace('a', 'b')", true));
+    assert!(!writes_files("open(p, \"r\")"));
+    assert!(!writes_files("text.replace('a', 'b')"));
     let counter = types::RTy::Counter(Box::new(types::RTy::Str), Box::new(types::RTy::I64));
     assert_eq!(
         rule_initializer_py(&counter, Some("field(default_factory=Counter)")).as_deref(),

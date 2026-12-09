@@ -145,12 +145,35 @@ fn the_frontend_records_where_each_mode_comes_from() {
         // a comment is no call. A call outside the project gives the
         // project names in it; a computed key or a `mode` accessor is
         // unknown.
-        ("anyDeps", "names= literals= parts="),
+        // Issue #47: with no options, it has no mode.
+        ("anyDeps", "none"),
         ("commented", "names= literals=0o600 parts="),
         ("parsedMode", "names= literals= parts=text"),
         ("numberOption", "names= literals= parts=text"),
         ("computedKey", "names= literals= parts="),
         ("accessorMode", "names= literals= parts="),
+        // Issue #47: a local, a destructured name or an `any` property is
+        // no project function: unknown with a mode, none with an encoding
+        // or no options. A local arrow function and a property typed as a
+        // function are the project's (no record). Through the `fs` module
+        // as a value, the call is not fs's either (and the value use stops
+        // the conversion). A type computation is no value. An environment
+        // variable gives its name, in a call outside the project too.
+        ("destructuredDeps", "names= literals= parts="),
+        ("aliasedDeps", "names= literals= parts="),
+        ("anyMember", "names= literals= parts="),
+        ("anyDepsPlain", "none"),
+        ("defaultFs", "none"),
+        ("moduleValue", "none"),
+        ("typedOptions", "names= literals=0o600 parts="),
+        ("envParsed", "names= literals= parts=DIR_MODE"),
+        ("envPlus", "names= literals= parts=DIR_MODE"),
+        // Spread arguments: unknown. Functions a project module re-exports
+        // from fs or exports as a `const`: recorded where called.
+        ("spreadArgs", "names= literals= parts="),
+        ("reexported", "names= literals=0o600 parts="),
+        ("reexported", "names= literals=0o640 parts="),
+        ("reexported", "names= literals=0o700 parts="),
         ("spreadChain", "names=a literals=0o700 parts="),
         (
             "chain",
@@ -820,12 +843,67 @@ fn answers_are_checked_against_the_records() {
             0,
         ),
         ("commented", "js::rt_write_file(path, \"x\", None).ok();", 1),
-        // A same-named call that resolves nowhere: unknown.
-        ("anyDeps", "js::rt_write_file(path, \"x\", None).ok();", 1),
+        // A same-named call that resolves nowhere, with no options: no
+        // mode (issue #47); with a mode: unknown.
+        ("anyDeps", "js::rt_write_file(path, \"x\", None).ok();", 0),
         (
             "anyDeps",
             "js::rt_write_file(path, \"x\", Some(0o600)).ok();",
+            0,
+        ),
+        (
+            "anyDepsPlain",
+            "js::rt_write_file(path, \"x\", None).ok();",
+            0,
+        ),
+        (
+            "destructuredDeps",
+            "js::rt_write_file(path, \"x\", None).ok();",
             1,
+        ),
+        (
+            "destructuredDeps",
+            "js::rt_write_file(path, \"x\", Some(0o600)).ok();",
+            1,
+        ),
+        (
+            "anyMember",
+            "js::rt_write_file(path, \"x\", Some(0o600)).ok();",
+            1,
+        ),
+        // A type computation is no value; the call is recorded as usual.
+        (
+            "typedOptions",
+            "js::rt_write_file(path, \"x\", Some(0o600)).ok();",
+            0,
+        ),
+        // An environment variable: its name, also inside `parseInt`.
+        ("envParsed", "js::rt_mkdir(dir, false, None).ok();", 1),
+        (
+            "envParsed",
+            "js::rt_mkdir(dir, false, Some(0o700)).ok();",
+            1,
+        ),
+        (
+            "envParsed",
+            "let dir_mode = u32::from_str_radix(&std::env::var(\"DIR_MODE\").unwrap_or(\"700\".to_string()), 8).unwrap(); js::rt_mkdir(dir, false, Some(dir_mode)).ok();",
+            0,
+        ),
+        (
+            "envPlus",
+            "let dir_mode: u32 = std::env::var(\"DIR_MODE\").unwrap().parse().unwrap(); js::rt_mkdir(dir, false, Some(dir_mode)).ok();",
+            0,
+        ),
+        // Re-exported fs functions: each call's mode.
+        (
+            "reexported",
+            "js::rt_write_file(path, \"x\", None).ok(); js::rt_append_file(path, \"y\", None).ok(); js::rt_mkdir(dir, false, None).ok();",
+            3,
+        ),
+        (
+            "reexported",
+            "js::rt_write_file(path, \"x\", Some(0o600)).ok(); js::rt_append_file(path, \"y\", Some(0o640)).ok(); js::rt_mkdir(dir, false, Some(0o700)).ok();",
+            0,
         ),
         // A call outside the project: the project names in it.
         ("parsedMode", "js::rt_mkdir(dir, false, None).ok();", 1),
@@ -924,7 +1002,6 @@ fn unknown_modes_and_unfollowed_fs_functions_stop_the_conversion() {
         marked,
         [
             "file mode source unknown (mkdirSync): mkdirSync(dir, process.argv[3]!);",
-            "file mode source unknown (writeFileSync): deps.writeFileSync(path, \"x\");",
             "file mode source unknown (mkdirSync): mkdirSync(dir, { [key]: 0o700 });",
             "file mode source unknown (mkdirSync): mkdirSync(dir, {",
             "file operation outside the v1 range (fs[\"mkdirSync\"]): fs[\"mkdirSync\"](dir, { mode: 0o700 });",
@@ -933,8 +1010,56 @@ fn unknown_modes_and_unfollowed_fs_functions_stop_the_conversion() {
             "file operation outside the v1 range (writeFileSync as a value): [writeFileSync].forEach((w) => w);",
             "file operation outside the v1 range (mkdirSync as a value): return { mkdirSync };",
             "file operation outside the v1 range (writeFileSync as a value): let w = fs.writeFileSync;",
+            // Issue #47: a local, a destructured name or an `any` property
+            // with a mode; the `fs` module as a value; a chain of more
+            // aliases than the frontend follows. Not the type computation
+            // `Parameters<typeof writeFileSync>[2]`.
+            "file mode source unknown (writeFileSync): writeFileSync(path, \"x\", { mode: 0o600 });",
+            "file mode source unknown (writeFileSync): writeFileSync(path, \"x\", { mode: 0o600 });",
+            "file mode source unknown (writeFileSync): deps.writeFileSync(path, \"x\", { mode: 0o600 });",
+            "file operation outside the v1 range (fs as a value): export function defaultFs(path: string, io = fs): void {",
+            "file operation outside the v1 range (fs as a value): const f = fs;",
+            "file operation outside the v1 range (fs as a value): const holder = { fs };",
+            "file operation outside the v1 range (mkdirSync through more than 8 aliases): a9(dir);",
+            "file mode source unknown (writeFileSync): writeFileSync(...args);",
         ]
     );
+}
+
+/// Issue #47: whether a TypeScript slot may use the runtime's write
+/// functions comes from the frontend's record of the fs calls, not from
+/// the source text: a project method named `writeFileSync`, a member of a
+/// parameter's type or a local function of that name does not allow it; a
+/// call that may be fs's does.
+#[test]
+fn only_recorded_fs_calls_allow_runtime_writes() {
+    let refused = "파일을 바꾸는 런타임 함수를 쓸 수 없습니다";
+    for ts_name in [
+        "diskWrite",
+        "injected",
+        "Store2.save",
+        "Disk.writeFileSync",
+        "localWriter",
+        "typedMember",
+    ] {
+        let body = if ts_name == "typedMember" {
+            "js::rt_mkdir(path, false, None).ok();"
+        } else {
+            "js::rt_write_file(path, \"x\", None).ok();"
+        };
+        let (_, all) = check(ts_name, body);
+        assert!(
+            all.iter().any(|m| m.contains(refused)),
+            "{ts_name}: {all:?}"
+        );
+    }
+    let (_, all) = check("anyDeps", "js::rt_write_file(path, \"x\", None).ok();");
+    assert!(all.is_empty(), "{all:?}");
+    let s = skeleton();
+    let slot = |name: &str| s.slots.iter().find(|x| x.ts_name == name).unwrap();
+    assert!(!slot("commented").ts_source.is_empty());
+    assert!(slot("commented").writes_files);
+    assert!(!slot("diskWrite").writes_files);
 }
 
 /// A swapped condition passes: the check sees which literals and names an
