@@ -160,6 +160,14 @@ fn python_prompts_speak_python_and_show_the_py_runtime() {
         "pub trait PyOrd",
         "pub fn writerow(&mut self, row: &[String]) -> Result<(), PyErr>;",
         "pub struct ArgumentParser",
+        // Commands (`add_subparsers`), with how Python's subparsers
+        // object maps to the parser.
+        "pub struct Subparsers",
+        "pub struct SubParser",
+        "pub fn add_subparsers(&mut self, spec: Subparsers);",
+        "pub fn add_parser(&mut self, name: &str, spec: SubParser) -> &mut ArgumentParser;",
+        "pub fn set_default(&mut self, dest: &str, value: impl Into<ArgValue>);",
+        "function that takes `sub` takes `&mut ArgumentParser`",
     ] {
         assert!(outline.contains(name), "{name}\n{outline}");
     }

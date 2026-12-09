@@ -5,7 +5,9 @@
 use indexmap::IndexMap;
 
 use super::runtime_py_tests as py;
-use py::argparse::{Action, Arg, ArgValue, ArgumentParser, Nargs, TypeError};
+use py::argparse::{
+    Action, Arg, ArgValue, ArgumentParser, Nargs, SubParser, Subparsers, TypeError,
+};
 use py::{Num, PyRepr, Value};
 
 include!("expected.rs");
@@ -597,6 +599,165 @@ fn argparse_parsing_and_errors_match_cpython() {
     for (argv, want) in TOOL_PARSE {
         assert_eq!(outcome(&tool_parser(), argv), *want, "tool {argv:?}");
     }
+}
+
+// ---- commands (`add_subparsers`)
+
+fn notes_parser() -> ArgumentParser {
+    let mut p = ArgumentParser::new(Some("notes")).description("Keep notes in a file.");
+    p.add_argument(
+        Arg::option(&["--file"])
+            .default("notes.txt")
+            .help("the notes file (default: %(default)s)"),
+    );
+    p.add_argument(
+        Arg::option(&["-v", "--verbose"])
+            .action(Action::StoreTrue)
+            .help("say more"),
+    );
+    p.add_subparsers(
+        Subparsers::new()
+            .dest("command")
+            .required(true)
+            .help("what to do"),
+    );
+    let add = p.add_parser(
+        "add",
+        SubParser::new()
+            .help("add a note")
+            .description("Add one note."),
+    );
+    add.add_argument(Arg::positional("text").help("the note"));
+    add.add_argument(
+        Arg::option(&["--tag"])
+            .action(Action::Append)
+            .help("a tag; may repeat"),
+    );
+    let list = p.add_parser("list", SubParser::new().aliases(&["ls"]).help("list notes"));
+    list.add_argument(Arg::option(&["-n"]).type_int().default(10).help("how many"));
+    p.add_parser("clear", SubParser::new());
+    p
+}
+
+fn titled_parser() -> ArgumentParser {
+    let mut p = ArgumentParser::new(Some("tool"));
+    p.add_argument(Arg::positional("src"));
+    p.add_subparsers(
+        Subparsers::new()
+            .title("commands")
+            .description("Pick one.")
+            .metavar("COMMAND"),
+    );
+    let run = p.add_parser("run", SubParser::new().help("run it"));
+    run.add_argument(Arg::option(&["--fast"]).action(Action::StoreTrue));
+    run.set_default("mode", "run");
+    p.add_parser("show", SubParser::new().help("show it"))
+        .set_default("mode", "show");
+    p.set_default("mode", "none");
+    p.set_default("extra", 1);
+    p
+}
+
+fn bare_parser() -> ArgumentParser {
+    let mut p = ArgumentParser::new(Some("bare"));
+    p.add_subparsers(Subparsers::new());
+    p.add_parser("a", SubParser::new());
+    p.add_parser("b", SubParser::new());
+    p
+}
+
+/// A command name wider than every other invocation sets the help column.
+fn wide_parser() -> ArgumentParser {
+    let mut p = ArgumentParser::new(Some("wide"));
+    p.add_subparsers(Subparsers::new().metavar("C"));
+    p.add_parser("synchronize", SubParser::new().help("sync all"));
+    p.add_parser("go", SubParser::new().help("go"));
+    p
+}
+
+fn sub_builder(name: &str) -> ArgumentParser {
+    match name {
+        "notes" => notes_parser(),
+        "titled" => titled_parser(),
+        "bare" => bare_parser(),
+        "wide" => wide_parser(),
+        other => panic!("no parser {other}"),
+    }
+}
+
+/// What the Python probe printed for `parse_args`, from the parser that
+/// ended it: `ok k=v ...` or `exit N: <stdout><stderr>`.
+fn sub_outcome(p: &ArgumentParser, argv: &[&str]) -> String {
+    let argv: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
+    match p.simulate(&argv) {
+        Ok(ns) => format!(
+            "ok {}",
+            ns.values
+                .iter()
+                .map(|(k, v)| format!("{k}={}", value_repr(v)))
+                .collect::<Vec<_>>()
+                .join(" ")
+        ),
+        Err((status, text)) => format!("exit {status}: {text}"),
+    }
+}
+
+#[test]
+fn argparse_commands_usage_and_help_match_cpython() {
+    for (name, sub, usage, help) in SUB_HELP {
+        let top = sub_builder(name);
+        let p = if sub.is_empty() {
+            &top
+        } else {
+            top.subparser(sub).expect(sub)
+        };
+        assert_eq!(p.format_usage(), *usage, "{name} {sub} usage");
+        assert_eq!(p.format_help(), *help, "{name} {sub} help");
+    }
+}
+
+#[test]
+fn argparse_commands_parse_like_cpython() {
+    for (name, argv, want) in SUB_PARSE {
+        assert_eq!(
+            sub_outcome(&sub_builder(name), argv),
+            *want,
+            "{name} {argv:?}"
+        );
+    }
+    // `try_parse_args` gives the message of the parser that failed.
+    let argv: Vec<String> = ["add"].iter().map(|s| s.to_string()).collect();
+    assert_eq!(
+        notes_parser().try_parse_args(&argv).unwrap_err(),
+        "the following arguments are required: text"
+    );
+}
+
+#[test]
+fn argparse_commands_share_the_error_override() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let mut p = ArgumentParser::new(Some("app"));
+    let log = Rc::clone(&seen);
+    p.set_error_handler(move |parser, message| {
+        log.borrow_mut().push(format!("{}: {message}", parser.prog));
+    });
+    p.add_subparsers(Subparsers::new().dest("command"));
+    let go = p.add_parser("go", SubParser::new());
+    go.add_argument(Arg::positional("where"));
+    // The command's parser has the override, with its own prog, whether
+    // it was made before or after the override was set.
+    let sub = p.subparser("go").unwrap();
+    assert_eq!(sub.prog, "app go");
+    assert!(sub.has_error_handler());
+    let mut late = ArgumentParser::new(Some("app"));
+    late.add_subparsers(Subparsers::new());
+    late.add_parser("go", SubParser::new());
+    assert!(!late.subparser("go").unwrap().has_error_handler());
+    late.set_error_handler(|_, _| {});
+    assert!(late.subparser("go").unwrap().has_error_handler());
+    assert!(seen.borrow().is_empty());
 }
 
 #[test]

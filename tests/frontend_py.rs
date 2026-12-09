@@ -297,6 +297,26 @@ fn review_shapes_match_their_snapshot() {
     assert_eq!(params, ["both"]);
 }
 
+/// Commands (`tests/fixtures/py/commands`): the subparsers object is typed
+/// as the parser it belongs to (the runtime adds commands on the parser),
+/// and a function that adds arguments or commands changes its parameter.
+#[test]
+fn commands_match_their_snapshot() {
+    let program = check_snapshot("commands");
+    let param = |name: &str| function(&program, "notes_cli.py", name).params[0].clone();
+    // `add_clear` has the typeshed form `_SubParsersAction[ArgumentParser]`.
+    for name in ["add_common", "add_commands", "add_clear"] {
+        let p = param(name);
+        assert!(p.mutated, "{name}");
+        assert_eq!(
+            serde_json::to_value(&p.ty).unwrap(),
+            serde_json::json!({"kind": "runtime", "name": "argparse.ArgumentParser", "args": []}),
+            "{name}"
+        );
+    }
+    assert!(!function(&program, "main.py", "run").params[0].mutated);
+}
+
 /// Shapes from the PR #10 and #11 reviews (`tests/fixtures/py/followup`).
 #[test]
 fn followup_shapes_match_their_snapshot() {
@@ -446,6 +466,20 @@ fn types_without_hints_come_from_the_cases_and_values_do_not() {
     assert_eq!(
         function(program, "main.py", "describe").returns,
         Type::String
+    );
+    // An observed subparsers object is the parser (the runtime adds
+    // commands on it), and adding a command changes it.
+    let parser =
+        serde_json::json!({"kind": "runtime", "name": "argparse.ArgumentParser", "args": []});
+    let add_commands = function(program, "main.py", "add_commands");
+    assert_eq!(
+        serde_json::to_value(&add_commands.params[0].ty).unwrap(),
+        parser
+    );
+    assert!(add_commands.params[0].mutated);
+    assert_eq!(
+        serde_json::to_value(&function(program, "main.py", "parser").returns).unwrap(),
+        parser
     );
     assert!(program.notes.is_empty(), "{:?}", program.notes);
 }

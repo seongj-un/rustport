@@ -343,10 +343,40 @@ fn python_fixture_skeletons_pass_cargo_check() {
         "flow",
         "unsupported",
         "review",
+        "commands",
         "followup",
     ] {
         let (passed, report) = cargo_check(&generate(&python_fixture(name), "demo"));
         assert!(passed, "{name}: {report}");
+    }
+}
+
+/// Commands (`tests/fixtures/py/commands`): the functions that add
+/// arguments or commands take the parser to change, and the subparsers
+/// object is that parser.
+#[test]
+fn python_command_shapes() {
+    let s = generate(&python_fixture("commands"), "demo");
+    for (id, signature) in [
+        (
+            "notes_cli::add_common",
+            "pub fn add_common(parser: &mut py::argparse::ArgumentParser)",
+        ),
+        (
+            "notes_cli::add_commands",
+            "pub fn add_commands(sub: &mut py::argparse::ArgumentParser)",
+        ),
+        (
+            "notes_cli::add_clear",
+            "pub fn add_clear(sub: &mut py::argparse::ArgumentParser)",
+        ),
+        (
+            "notes_cli::build_parser",
+            "pub fn build_parser() -> py::argparse::ArgumentParser",
+        ),
+    ] {
+        let slot = s.slots.iter().find(|s| s.id == id).unwrap();
+        assert_eq!(slot.signature.as_deref(), Some(signature), "{id}");
     }
 }
 

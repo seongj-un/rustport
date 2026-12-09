@@ -1,3 +1,4 @@
+import argparse
 import sys
 
 from calc import mean, scale
@@ -12,7 +13,18 @@ def read(path):
         return [float(line) for line in handle if line.strip()]
 
 
+def add_commands(sub):
+    sub.add_parser("run")
+
+
+def parser():
+    p = argparse.ArgumentParser(prog="observe")
+    add_commands(p.add_subparsers(dest="command"))
+    return p
+
+
 def main(argv):
+    parser()
     values = read(argv[0])
     print(describe(values, argv[1]))
     print(scale(values, 2))

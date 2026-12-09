@@ -92,7 +92,8 @@ BUILTIN_METHOD_NAMES = {
     "zfill", "isdigit", "isalpha", "isalnum", "isspace", "isupper", "islower", "partition", "rpartition",
     "read", "readline", "readlines", "write", "writelines", "close", "flush", "seek", "tell",
     "writerow", "writerows", "writeheader", "most_common", "total", "elements", "subtract",
-    "parse_args", "add_argument", "error", "print_help", "print_usage", "exists", "is_file", "is_dir",
+    "parse_args", "add_argument", "add_subparsers", "add_parser", "set_defaults", "error", "print_help",
+    "print_usage", "exists", "is_file", "is_dir",
     "read_text", "write_text", "open", "resolve", "with_suffix", "group", "groups", "match", "search",
     "fullmatch", "sub", "findall", "finditer",
 }
@@ -142,6 +143,8 @@ MUTATING_METHODS = {
     "update", "setdefault", "popitem", "add", "discard", "difference_update",
     "intersection_update", "symmetric_difference_update", "subtract",
     "appendleft", "extendleft", "popleft",
+    # argparse: a parser gains an argument, its commands or defaults.
+    "add_argument", "add_subparsers", "add_parser", "set_defaults",
 }
 # Methods that give a new container of the receiver's elements: changing it
 # leaves the receiver as it was, changing one of its elements does not.
@@ -166,6 +169,9 @@ RUNTIME_TYPES = {
     ("csv", "DictWriter"): "csv.DictWriter",
     ("argparse", "Namespace"): "argparse.Namespace",
     ("argparse", "ArgumentParser"): "argparse.ArgumentParser",
+    # The runtime adds commands on the parser: `sub.add_parser(...)` is
+    # `parser.add_parser(...)`, so the subparsers object is the parser.
+    ("argparse", "_SubParsersAction"): "argparse.ArgumentParser",
     ("pathlib", "Path"): "pathlib.Path",
     ("pathlib", "PurePath"): "pathlib.Path",
     ("re", "Match"): "re.Match",
@@ -508,6 +514,9 @@ class TypeReader:
             return {"kind": "default_dict", "key": read(args[0]), "value": read(args[1]) if len(args) > 1 else dict(UNKNOWN)}
         if key in (("typing", "Final"), ("typing", "ClassVar"), ("typing", "Annotated")):
             return read(args[0])
+        if key == ("argparse", "_SubParsersAction"):
+            # `_SubParsersAction[ArgumentParser]` (typeshed): the parser.
+            return {"kind": "runtime", "name": RUNTIME_TYPES[key], "args": []}
         if key in RUNTIME_TYPES:
             return {"kind": "runtime", "name": RUNTIME_TYPES[key], "args": [read(a) for a in args]}
         return {"kind": "other", "text": ast.unparse(node)}
