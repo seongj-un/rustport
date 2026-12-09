@@ -33,8 +33,8 @@ constants or functions the crate already has, and do not add trait impls to its 
 
 Rules:
 - Use only std, indexmap, regex, serde, serde_json and this crate. No unsafe, no extern.
-- Do not start processes (std::process only for exit), do not use the network, and write files only \
-where the TypeScript code writes files.
+- Do not start processes (std::process only for exit), do not use the network, and change files only \
+where the TypeScript code changes files.
 - Paths in include_str!, include_bytes! and include! may only be relative string literals; better, do \
 not use these macros.
 - Numbers are f64. Turn a number into text with js::number_to_string (String(n), template literals, \
@@ -52,7 +52,10 @@ Option fields marked skip_serializing_if are left out like undefined, other None
 js::console_error, process.stderr.write is js::stderr_write. process.argv is js::argv(), \
 process.exitCode = n is js::set_exit_code, process.exit(n) is js::exit.
 - readFileSync(path, \"utf8\") is js::read_file_utf8, readFileSync(0, \"utf8\") is \
-js::read_stdin_utf8, writeFileSync is js::write_file.
+js::read_stdin_utf8, existsSync is js::exists. Files change only through the runtime's rt_ functions: \
+writeFileSync is js::rt_write_file, appendFileSync is js::rt_append_file, mkdirSync(path) and \
+mkdirSync(path, { recursive: true }) are js::rt_mkdir(path, recursive). No std::fs or std::os::*::fs \
+in any form.
 - JavaScript regular expressions: the regex crate has no lookaround and no backreferences; rewrite \
 such patterns by hand. Regex::new on a fixed pattern may use expect. In the regex crate \\d, \\w \
 and \\b are Unicode-aware, in JavaScript they are ASCII: write [0-9], [A-Za-z0-9_] and (?-u:\\b).
@@ -87,8 +90,8 @@ Rules:
 - Use only std, indexmap, regex, serde, serde_json and this crate (edition 2021: no `if let ... &&` \
 chains). No unsafe, no extern.
 - Do not use std::process at all: sys.exit(n) is py::sys::exit(n), sys.exit(\"text\") is \
-py::sys::exit_message; both flush the output first. Do not use the network, and write files only \
-where the Python code writes files.
+py::sys::exit_message; both flush the output first. Do not use the network, and change files only \
+where the Python code changes files.
 - Paths in include_str!, include_bytes! and include! may only be relative string literals; better, do \
 not use these macros.
 - Types are the signatures': int is i64, float is f64, py::Num is a number that is an int or a \
@@ -115,9 +118,11 @@ is py::print, print(s, file=sys.stderr) is py::eprint, print with several argume
 py::print_to, sys.stdout.write and sys.stderr.write are py::sys::stdout_write and \
 py::sys::stderr_write. sys.argv is py::sys::argv(), sys.stdin is py::sys::stdin(), sys.stdout and \
 sys.stderr passed as streams are py::sys::stdout() and py::sys::stderr().
-- open() is py::TextIO::open, pathlib.Path is py::Path; json, csv and argparse are py::json, \
-py::csv and py::argparse. Their errors and messages are Python's. Files go only through them: no \
-std::fs or std::os::*::fs in any form, and do not rename py::TextIO.
+- open(path) and open(path, \"r\") are py::TextIO::open(path, encoding, newline), which only reads; \
+open(path, \"w\"), \"a\" and \"x\" are py::TextIO::rt_open_write(path, mode, encoding, newline). \
+pathlib.Path is py::Path (p.write_text is rt_write_text, p.mkdir is rt_mkdir); json, csv and \
+argparse are py::json, py::csv and py::argparse. Their errors and messages are Python's. Files \
+change only through the runtime's rt_ functions; no std::fs or std::os::*::fs in any form.
 - Python regular expressions: the regex crate has no lookaround and no backreferences; rewrite such \
 patterns by hand. Regex::new on a fixed pattern may use expect.
 - Write every function completely: no todo!() or unimplemented!() (an impossible branch is \
