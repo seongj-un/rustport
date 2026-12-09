@@ -209,3 +209,113 @@ export function stateMode(path: string): void {
 export function noOptions(dir: string): void {
   fs.mkdirSync(dir, { recursive: true });
 }
+
+// Issue #43: "no mode" only where it is proven; what cannot be followed
+// keeps a name or is unknown.
+export function recordOptions(path: string): void {
+  const opts: Record<string, number> = { mode: 0o600 };
+  writeFileSync(path, "x", opts);
+}
+
+export function recordLater(path: string, secret: boolean): void {
+  const opts: Record<string, any> = {};
+  if (secret) opts.mode = 0o600;
+  writeFileSync(path, "x", opts);
+}
+
+interface LooseOptions {
+  flag?: string;
+  [key: string]: unknown;
+}
+
+export function looseOptions(path: string): void {
+  const opts: LooseOptions = { flag: "w", mode: 0o600 };
+  writeFileSync(path, "x", opts);
+}
+
+export function emptyTypeOptions(path: string): void {
+  const opts: {} = { mode: 0o600 };
+  writeFileSync(path, "x", opts);
+}
+
+export function indexParameter(dir: string, opts: Record<string, unknown>): void {
+  mkdirSync(dir, opts);
+}
+
+export function envMode(dir: string): void {
+  const dirMode = +process.env.DIR_MODE!;
+  mkdirSync(dir, dirMode);
+}
+
+export function argvMode(dir: string): void {
+  mkdirSync(dir, process.argv[3]!);
+}
+
+export function argvLocal(dir: string): void {
+  const dirMode = process.argv[3]!;
+  mkdirSync(dir, dirMode);
+}
+
+export function aliasWrite(path: string): void {
+  const write = fs.writeFileSync;
+  write(path, "x", { mode: 0o600 });
+}
+
+export function renamedMkdir(dir: string): void {
+  const { mkdirSync: mk } = fs;
+  mk(dir, { mode: 0o700 });
+}
+
+export function destructuredMkdir(dir: string): void {
+  const { mkdirSync } = fs;
+  mkdirSync(dir, { mode: 0o700 });
+}
+
+function withLock(f: (path: string, key: string) => void): (path: string, key: string) => void {
+  return f;
+}
+
+export const saveKey = withLock((path: string, key: string) => writeFileSync(path, key, { mode: 0o600 }));
+
+export function castEncoding(path: string, text: string): void {
+  const value: unknown = JSON.parse(text);
+  writeFileSync(path, "x", value as BufferEncoding);
+}
+
+export function castEncodingLocal(path: string): void {
+  const enc = process.env.ENC as BufferEncoding;
+  writeFileSync(path, "x", enc);
+}
+
+export function compoundMode(dir: string, secret: boolean): void {
+  let mode = 0o755;
+  if (secret) mode &= ~0o077;
+  mkdirSync(dir, mode);
+}
+
+export class Vault {
+  constructor(dir: string) {
+    mkdirSync(dir, { mode: 0o700 });
+  }
+}
+
+// Each name assigned three more times: followed once per name, or 4^14
+// walks.
+export function chain(dir: string, n: number): void {
+  let m0 = 0o700;
+  let m1 = m0; if (n > 1) m1 = m0; if (n > 2) m1 = m0; if (n > 3) m1 = m0;
+  let m2 = m1; if (n > 1) m2 = m1; if (n > 2) m2 = m1; if (n > 3) m2 = m1;
+  let m3 = m2; if (n > 1) m3 = m2; if (n > 2) m3 = m2; if (n > 3) m3 = m2;
+  let m4 = m3; if (n > 1) m4 = m3; if (n > 2) m4 = m3; if (n > 3) m4 = m3;
+  let m5 = m4; if (n > 1) m5 = m4; if (n > 2) m5 = m4; if (n > 3) m5 = m4;
+  let m6 = m5; if (n > 1) m6 = m5; if (n > 2) m6 = m5; if (n > 3) m6 = m5;
+  let m7 = m6; if (n > 1) m7 = m6; if (n > 2) m7 = m6; if (n > 3) m7 = m6;
+  let m8 = m7; if (n > 1) m8 = m7; if (n > 2) m8 = m7; if (n > 3) m8 = m7;
+  let m9 = m8; if (n > 1) m9 = m8; if (n > 2) m9 = m8; if (n > 3) m9 = m8;
+  let m10 = m9; if (n > 1) m10 = m9; if (n > 2) m10 = m9; if (n > 3) m10 = m9;
+  let m11 = m10; if (n > 1) m11 = m10; if (n > 2) m11 = m10; if (n > 3) m11 = m10;
+  let m12 = m11; if (n > 1) m12 = m11; if (n > 2) m12 = m11; if (n > 3) m12 = m11;
+  let m13 = m12; if (n > 1) m13 = m12; if (n > 2) m13 = m12; if (n > 3) m13 = m12;
+  let m14 = m13; if (n > 1) m14 = m13; if (n > 2) m14 = m13; if (n > 3) m14 = m13;
+  mkdirSync(dir, m14);
+}

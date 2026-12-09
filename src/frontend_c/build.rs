@@ -1056,6 +1056,7 @@ impl Builder<'_> {
                     literal,
                     mutated: !is_const,
                     snippet: self.snippet(file, node),
+                    file_modes: Vec::new(),
                 }))
             }
             _ => None,

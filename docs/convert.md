@@ -159,13 +159,19 @@ JavaScript와 같은 결과를 내야 하는 동작을 모은 고정 모듈입�
     - 값은 응답의 `rt_` 호출 인자 안에 있어야 셉니다(issue #31). 함수의 다른 곳에 있는 `384`는 세지 않습니다.
     - 원본이 권한을 이름으로 주면(`{ mode: FILE_MODE }`, `mkdir(mode=DIR_MODE)`, `perm.FILE_MODE`는 마지막 이름) 그 이름이 `rt_` 호출 인자에 있어야 합니다(`Some(FILE_MODE)`). 이름은 대소문자와 `_`를 무시하고 비교합니다(`fileMode`와 Rust의 `file_mode`는 같음). 응답이 이름을 리터럴에 묶어 넘기면(`let mode = 0o600; ... Some(mode)`) 그 리터럴을 넘긴 것으로 봅니다. 원본이 묶지 않은 값에 같은 이름을 묶으면(`let mode = 0o644;`) 통과하지 않습니다(issue #37).
     - Python은 함수 소스의 글자를 읽습니다. 8진 리터럴, `mode=` 뒤의 숫자, `mode=` 뒤의 대문자 이름(SCREAMING_CASE)만 봅니다. `open(p, mode=m)`의 `mode`는 권한이 아니라 여는 방식이기 때문입니다. 원본이 이름을 식에 묶었으면(`MODE = BASE | 0o100`) 그 이름을 넘기거나, 식의 정수 리터럴과 이름을 모두 넘기면 됩니다(문자열 안의 글자는 세지 않음). 옵션 상수를 통째로 넘기면(`OPTS = {"mode": 0o640}`) 그 상수의 이름이나 상수가 주는 권한 값이 있어야 합니다(issue #35).
-    - TypeScript는 글자를 읽지 않습니다(issue #41). 프런트엔드가 타입 검사기로 `writeFileSync`/`appendFileSync`(세 번째 인자)와 `mkdirSync`(두 번째 인자) 호출마다 권한이 어디서 오는지 IR의 `file_modes`(호출, 줄, 옵션 인자 글자, `mode`)에 적습니다. 함수, 메서드, 생성자, 최상위 문장 모두 적습니다. 응답 검사는 이 기록과 비교합니다. 글자 규칙(issue #35, #37, #39)은 고칠 때마다 리뷰에서 빈틈이나 거짓 거절이 나와서 바꿨습니다.
-      - 권한 없음(`mode: null`, 응답은 `None`이면 됨)은 다음 경우입니다.
-        - 옵션 인자가 없을 때
-        - 옵션 인자의 타입이 문자열일 때(인코딩). 조건으로 고른 `latin ? "latin1" : "utf8"`, `o.encoding ?? "utf8"`, 별칭 `enc: Encoding`, `BufferEncoding`과 그 별칭, 구조 분해로 받은 인코딩이 여기 들어갑니다. `mkdirSync`는 문자열도 권한으로 읽습니다(`"700"`).
-        - 옵션 인자가 `mode` 속성이 없는 객체 타입일 때. `append ? { flag: "a" } : { flag: "w" }`, `deep ? { recursive: true } : undefined`, `{ flag: mode }`가 여기 들어갑니다.
-        - 값을 따라가 보니 아무것도 `mode`를 주지 않을 때
+    - TypeScript는 글자를 읽지 않습니다(issue #41). 프런트엔드가 타입 검사기로 `writeFileSync`/`appendFileSync`(세 번째 인자)와 `mkdirSync`(두 번째 인자) 호출마다 권한이 어디서 오는지 IR의 `file_modes`(호출, 줄, 옵션 인자 글자, `mode`)에 적습니다. 함수, 메서드, 생성자, 최상위 문장, 함수를 담은 모듈 상수(`export const saveKey = withLock((p, key) => writeFileSync(..))`, issue #43) 모두 적습니다. 구조 분해나 `const`로 꺼낸 fs 함수(`const { mkdirSync: mk } = fs; mk(..)`, `const w = fs.writeFileSync`)도 같은 호출로 봅니다(issue #43). 응답 검사는 이 기록과 비교합니다. 글자 규칙(issue #35, #37, #39)은 고칠 때마다 리뷰에서 빈틈이나 거짓 거절이 나와서 바꿨습니다.
+      - 권한 없음(`mode: null`, 응답은 `None`이면 됨)은 권한이 없다는 것이 증명된 경우에만 적습니다(issue #43).
+        - 옵션 인자가 없을 때, `undefined`/`null`일 때
+        - 옵션 인자의 타입이 문자열일 때(인코딩). 조건으로 고른 `latin ? "latin1" : "utf8"`, `o.encoding ?? "utf8"`, 별칭 `enc: Encoding`, `BufferEncoding`과 그 별칭, 구조 분해로 받은 인코딩, `BufferEncoding`으로 캐스트한 값(`x as BufferEncoding`, 지역 변수의 초기값 캐스트 포함)이 여기 들어갑니다. `mkdirSync`는 문자열도 권한으로 읽습니다(`"700"`).
+        - 옵션 인자가 선언한 속성에 `mode`가 없는 객체 타입일 때. `append ? { flag: "a" } : { flag: "w" }`, `deep ? { recursive: true } : undefined`, `{ flag: mode }`, 매개변수 `opts: { flag: string }`이 여기 들어갑니다. 아무 키나 받는 타입(`Record<string, number>`, `{ [k: string]: unknown }`)과 속성이 없는 `{}`는 `mode`를 담을 수 있어서 여기 들지 않고 값을 따라갑니다.
+        - `mode` 없는 객체 리터럴, 그리고 그런 값에만 묶인 변수
         - 데이터 인자 안의 `JSON.stringify({ mode })`, 상태 변수 `let mode = 0`, `log({ mode })`는 옵션 인자가 아니어서 보지 않습니다.
+      - 출처를 따라가지 못하면 권한 없음이 아니라 이름이나 "알 수 없음"으로 적습니다(issue #43).
+        - 프로젝트 이름이 없는 식에 묶은 지역 변수(`const dirMode = +process.env.DIR_MODE!`)는 그 변수 이름을 요구합니다.
+        - 이름이 없는 식(`mkdirSync(dir, process.argv[3]!)`)과 따라갈 수 있는 깊이(16단계)를 넘은 식은 `from: ["unknown"]`에 `names`, `literals`, `parts`가 모두 비어 있습니다. 응답 검사는 이 호출을 받지 않습니다. 그 함수는 재시도를 다 쓰고 실패합니다.
+        - 복합 대입(`mode &= ~0o077`, `opts.mode ??= 0o700`)이 있는 변수는 `literals`와 `parts`를 비우고 이름만 받습니다.
+      - 응답 검사는 slot 소스의 `writeFileSync(`, `appendFileSync(`, `mkdirSync(` 호출 수보다 기록이 적으면, 기록되지 않은 호출이 있다고 보고 거절합니다(issue #43). 프런트엔드가 놓친 형태가 권한 검사 없이 통과하지 않게 하는 안전장치입니다. 다른 이름으로 부른 호출(`mk(..)`)은 이 수에 들지 않습니다.
+      - 같은 선언은 선언과 따라가는 방식마다 한 번만 따라가고 결과를 다시 씁니다. 이름마다 대입이 여러 번 있는 별칭 사슬에서 따라가는 횟수가 지수적으로 늘지 않게 하기 위해서입니다(issue #43).
       - 권한이 있으면 `names`, `literals`, `parts`를 적습니다. `names`는 하나만 넘기면 되는 이름이고, `literals`와 `parts`는 모두 넘겨야 하는 정수 리터럴과 이름입니다. 응답은 이름 하나를 넘기거나, 리터럴과 이름을 모두 넘기면 됩니다. 진법은 상관없고, `rt_` 호출 인자 안에 있어야 셉니다.
         - 리터럴 `{ mode: 0o600 }`, `mkdirSync(dir, 0o700)`: 그 값(`Some(0o600)`, `Some(384)`)을 넘기면 됩니다.
         - 지역 변수 `const dirMode = 0o700; mkdirSync(dir, dirMode)`: `Some(dir_mode)`나 `Some(0o700)`을 받습니다. `None`, `Some(0o755)`, `let dir_mode = 0o755`는 거절합니다.
@@ -181,7 +187,9 @@ JavaScript와 같은 결과를 내야 하는 동작을 모은 고정 모듈입�
         - 나중 대입과 다시 대입의 조건(`if (secret) opts.mode = 0o700`의 `secret`)은 보지 않습니다.
         - 분기나 식 안의 이름은 그 값으로 대신할 수 없습니다(`secret ? { mode: dirMode } : {}`는 `dir_mode`와 `secret`).
         - 응답이 원본과 다른 이름의 변수에 식을 담아 넘기면(`let m = if secret { Some(0o700) } else { None }; rt_mkdir(d, m)`) 거절합니다. 이름을 `Some(..)` 같은 식에 묶으면 그 값은 읽지 않습니다.
-        - `Object.assign(opts, { mode })`로 넣은 권한은 보지 못합니다.
+        - `Object.assign(opts, { mode })`로 넣은 권한은 보지 못합니다. `opts`가 `mode` 없는 객체 리터럴에만 묶여 있으면 권한 없음으로 적힙니다.
+        - 선언한 속성에 `mode`가 없는 타입의 매개변수는 그 타입을 믿습니다. 호출하는 쪽이 더 넓은 객체를 변수로 넘기면 TypeScript는 막지 않지만, Rust 뼈대의 타입에도 `mode`가 없어 응답이 넘길 수 없기 때문입니다.
+        - 문자열이나 주석 안의 `mkdirSync(` 같은 글자도 안전장치의 호출 수에 들어갑니다. 그런 함수는 거절됩니다.
   - Python에서 이 검사는 함수와 메서드뿐 아니라 모듈의 자기 코드 전체(상수의 값, 최상위 문장 `module_init`, `if __name__ == "__main__":`)를 거칩니다. 최상위는 문장 순서대로 읽어, `Path`로 대입한 이름을 경로로 알고 다른 값으로 다시 묶으면(대입, `for`/`with`/튜플 대상, `except` 이름, `import`, `def`) 잊습니다. 모듈이 `Path`로만 묶는 이름(`STALE = Path("ledger.lock")`)은 그 모듈의 함수에서도 경로로 봅니다(함수가 같은 이름을 지역으로 쓰지 않을 때). 함수 안에서도 `for`, `with`, 튜플 대상으로 다시 묶은 이름은 잊고, `p.iterdir()`/`glob()`/`rglob()`의 항목은 경로로 봅니다. `os.umask`, `os.open`, `open(.., opener=f)`(`opener=None`은 제외, 8번째 위치 인자도 같음)도 v1 밖입니다(issue #21). `os.mkdir`/`os.makedirs`도 v1 밖입니다. 오류 문구에 경로를 쓴 그대로 넣어 `Path.mkdir`(정규화한 경로)와 다르기 때문입니다(issue #29). lambda의 매개변수, 컴프리헨션의 대상, 안쪽 함수의 매개변수는 그 안에서만 쓰는 이름이라, 바깥의 같은 이름이 경로여도 경로로 보지 않습니다. 그 범위를 나오면 바깥 이름은 다시 경로입니다(issue #29). 이 판단은 타입 표시보다 먼저 합니다. 그래서 `out: Path`로 표시한 매개변수, 지역, 모듈 상수도 컴프리헨션, lambda, `for`/`with` 대상으로 다시 묶이면 그 자리에서는 경로가 아닙니다(issue #31). 다만 대상 자체가 경로인 경우는 경로입니다(issue #35): `Path` 원소의 목록이나 집합을 도는 대상(`for log in olds`, `olds: list[Path]`), 자기를 도는 대상(`for root in root.iterdir()`, 잊기 전에 물음), 그리고 `p: Path = ...`로 표시한 지역(앞에서 다른 값으로 묶였어도)입니다. `sorted(...)`, `list(...)`, `reversed(...)`, `tuple(...)`로 감싸 돌아도(`for q in sorted(out.iterdir())`) 같고, `for i, p in enumerate(paths)`의 `p`도 경로입니다(issue #37). 아직 경로로 보지 못하는 것: `zip`, `map`, `filter`로 돌기, 경로 목록을 담은 타입 표시 없는 변수(`files = sorted(d.iterdir())` 뒤 `for f in files`), 같은 이름의 프로젝트 함수(`sorted`를 직접 정의한 경우에도 내장 함수로 봄).
   - Unix 소켓 타입(`UnixStream`, `UnixListener`, `UnixDatagram`)도 네트워크처럼 거절합니다. 바인드하면 파일을 만들기 때문입니다.
   - 규칙이 쓴 함수, 이번에 묻지 않은 함수, `mod`, `extern crate`, `static mut`, 뼈대 타입의 트레이트 구현은 받지 않습니다. 보조 함수, 보조 타입, 상수, 뼈대 타입에 더하는 메서드, `use`는 같은 검사를 거쳐 받습니다. 다만 모듈에 이미 있는 이름(뼈대의 리터럴 상수 `pub const LIMIT: f64`, 타입 별칭 `pub type Pair = (...)`, 타입, 함수, import)으로 쓴 보조 항목은 다시 묻지 않고 빼고 `notes`에 남깁니다. 두 번째 정의는 이름 충돌(E0428)이 되는데, 모델은 뼈대를 고칠 수 없어서 같은 컴파일 수정 요청만 되풀이되기 때문입니다.
