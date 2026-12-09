@@ -626,7 +626,10 @@ impl<'p> Types<'p> {
         let generics = Self::generics(type_params);
         let fields = self.fields_code(&fields, file, module, rust_name)?;
         let plain = fields.iter().all(|f| f.ty.is_plain());
-        self.push_decl(module, struct_code(rust_name, &generics, &fields, plain));
+        self.push_decl(
+            module,
+            struct_code(rust_name, &generics, &fields, plain, self.python),
+        );
         Ok(RTy::Named {
             path: format!("{rust_name}{generics}"),
             copy: false,
@@ -827,7 +830,10 @@ impl<'p> Types<'p> {
                 })
                 .collect(),
         );
-        self.push_decl(module, struct_code(rust_name, &generics, &fields, plain));
+        self.push_decl(
+            module,
+            struct_code(rust_name, &generics, &fields, plain, self.python),
+        );
         if !consts.is_empty() {
             self.push_decl(
                 module,
@@ -1512,7 +1518,13 @@ fn field_lines(fields: &[FieldCode], indent: &str, public: bool, plain: bool) ->
     code
 }
 
-fn struct_code(name: &str, generics: &str, fields: &[FieldCode], plain: bool) -> String {
+fn struct_code(
+    name: &str,
+    generics: &str,
+    fields: &[FieldCode],
+    plain: bool,
+    python: bool,
+) -> String {
     let mut code = String::from(derives(plain));
     if fields.is_empty() {
         code.push_str(&format!("pub struct {name}{generics} {{}}\n"));
@@ -1520,6 +1532,13 @@ fn struct_code(name: &str, generics: &str, fields: &[FieldCode], plain: bool) ->
         code.push_str(&format!("pub struct {name}{generics} {{\n"));
         code.push_str(&field_lines(fields, "    ", true, plain));
         code.push_str("}\n");
+    }
+    if python && !plain {
+        // The exception type derives `Debug`, and a field may hold a value
+        // without one (a callable): this `Debug` shows the name only.
+        code.push_str(&format!(
+            "\nimpl{generics} std::fmt::Debug for {name}{generics} {{\n    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {{\n        f.write_str({name:?})\n    }}\n}}\n"
+        ));
     }
     code
 }

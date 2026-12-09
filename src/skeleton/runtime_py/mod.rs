@@ -87,7 +87,13 @@ pub fn exception_base(class: &str) -> Option<&'static str> {
 /// Whether `class` is `of` or derives from it (`FileNotFoundError` is an
 /// `OSError`, `JSONDecodeError` a `ValueError`).
 pub fn is_subclass(class: &str, of: &str) -> bool {
-    let mut current = Some(class);
+    // Other names of the same class (`IOError is OSError`).
+    let canonical = |name| match name {
+        "IOError" | "EnvironmentError" => "OSError",
+        other => other,
+    };
+    let of = canonical(of);
+    let mut current = Some(canonical(class));
     while let Some(c) = current {
         if c == of {
             return true;
@@ -244,9 +250,12 @@ impl From<f64> for Num {
     }
 }
 
+/// Python's int never overflows; i64 does, which v1 leaves out of range:
+/// the program stops with this message instead of wrapping or saturating.
+const INT_OVERFLOW: &str = "integer overflow (Python int beyond 64 bits is outside rustport v1)";
+
 fn int_op(a: i64, b: i64, op: fn(i64, i64) -> Option<i64>) -> i64 {
-    // Python's int never overflows; i64 does, which v1 leaves out of range.
-    op(a, b).expect("integer overflow (Python int beyond 64 bits is outside rustport v1)")
+    op(a, b).expect(INT_OVERFLOW)
 }
 
 macro_rules! num_op {
@@ -466,7 +475,13 @@ pub fn round_to_int(x: f64) -> Result<i64, PyErr> {
             "cannot convert float infinity to integer",
         ));
     }
-    Ok(x.round_ties_even() as i64)
+    let r = x.round_ties_even();
+    // `as i64` would saturate: 2^63 itself is already out of range.
+    let two_63 = -(i64::MIN as f64);
+    if !(-two_63..two_63).contains(&r) {
+        panic!("{INT_OVERFLOW}");
+    }
+    Ok(r as i64)
 }
 
 /// `round(n, ndigits)` for an int and `ndigits < 0`: halves to even
@@ -1249,7 +1264,10 @@ fn general(a: f64, precision: usize, alternate: bool, upper: bool, repr_like: bo
         .1
         .parse()
         .expect("a decimal exponent");
-    let use_fixed = -4 <= exp && exp < p as i32;
+    // CPython: `g` switches to the exponent at exp >= p, the empty type
+    // (repr_like) one digit earlier, at exp >= p - 1.
+    let limit = if repr_like { p as i32 - 1 } else { p as i32 };
+    let use_fixed = -4 <= exp && exp < limit;
     let mut text = if use_fixed {
         let decimals = (p as i32 - 1 - exp).max(0) as usize;
         format!("{a:.decimals$}")
@@ -1913,11 +1931,18 @@ pub fn max_by_key<T, K: PyOrd>(items: &[T], mut key: impl FnMut(&T) -> K) -> Opt
 /// The zero a counter starts from.
 pub trait Zero: Copy + std::ops::Add<Output = Self> + PyOrd {
     fn zero() -> Self;
+    /// `self + other`, stopping on an int overflow (never wrapping).
+    fn plus(self, other: Self) -> Self {
+        self + other
+    }
 }
 
 impl Zero for i64 {
     fn zero() -> i64 {
         0
+    }
+    fn plus(self, other: i64) -> i64 {
+        int_op(self, other, i64::checked_add)
     }
 }
 
@@ -1972,7 +1997,7 @@ impl<K: Hash + Eq + Clone, V: Zero> Counter<K, V> {
     /// `c[key] += n`.
     pub fn add(&mut self, key: K, n: V) {
         let entry = self.map.entry(key).or_insert_with(V::zero);
-        *entry = *entry + n;
+        *entry = entry.plus(n);
     }
 
     /// `c.most_common(n)`: by count, largest first; equal counts in
@@ -1988,7 +2013,7 @@ impl<K: Hash + Eq + Clone, V: Zero> Counter<K, V> {
 
     /// `c.total()`.
     pub fn total(&self) -> V {
-        self.map.values().fold(V::zero(), |a, b| a + *b)
+        self.map.values().fold(V::zero(), |a, b| a.plus(*b))
     }
 
     pub fn len(&self) -> usize {
@@ -2236,7 +2261,26 @@ pub fn eprint(text: &str) {
     write_stream(Stream::Stderr, &format!("{text}\n"));
 }
 
+#[cfg(test)]
+thread_local! {
+    /// rustport's own tests: what `write_stream` wrote while set.
+    static CAPTURED: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// rustport's own tests: runs `f` and returns what it wrote to stdout and
+/// stderr, in order, instead of writing it.
+#[cfg(test)]
+pub(crate) fn captured(f: impl FnOnce()) -> String {
+    CAPTURED.with_borrow_mut(|c| *c = Some(String::new()));
+    f();
+    CAPTURED.with_borrow_mut(|c| c.take()).unwrap_or_default()
+}
+
 fn write_stream(stream: Stream, text: &str) {
+    #[cfg(test)]
+    if CAPTURED.with_borrow_mut(|c| c.as_mut().map(|c| c.push_str(text)).is_some()) {
+        return;
+    }
     // A closed pipe ends the program quietly, as Python's would with
     // BrokenPipeError at exit.
     let result = match stream {
@@ -2299,6 +2343,17 @@ pub mod sys {
     pub fn stdin() -> super::TextIO {
         super::TextIO::stdin()
     }
+
+    /// `sys.stdout` as a stream object (`csv.writer(sys.stdout)`,
+    /// `json.dump(x, sys.stdout)`).
+    pub fn stdout() -> super::TextIO {
+        super::TextIO::stdout()
+    }
+
+    /// `sys.stderr` as a stream object.
+    pub fn stderr() -> super::TextIO {
+        super::TextIO::stderr()
+    }
 }
 
 // ---------------------------------------------------------------- files
@@ -2320,10 +2375,17 @@ enum Source {
     Done,
 }
 
+/// Where a writable stream writes: a file `open` opened, or the program's
+/// stdout or stderr (shared with `print`).
+enum Sink {
+    File(std::fs::File),
+    Stream(Stream),
+}
+
 struct Stream0 {
     name: String,
     source: Source,
-    writer: Option<std::fs::File>,
+    writer: Option<Sink>,
     text: Option<Vec<char>>,
     at: usize,
     translate: bool,
@@ -2346,7 +2408,7 @@ impl TextIO {
     fn new(
         name: &str,
         source: Source,
-        writer: Option<std::fs::File>,
+        writer: Option<Sink>,
         newline: Option<&str>,
         encoding: &str,
     ) -> TextIO {
@@ -2366,6 +2428,29 @@ impl TextIO {
     /// `sys.stdin`.
     pub fn stdin() -> TextIO {
         TextIO::new("<stdin>", Source::Stdin, None, None, "utf-8")
+    }
+
+    /// `sys.stdout` as a stream to hand on (`csv.writer(sys.stdout)`):
+    /// writes go where `print` writes, in the same order.
+    pub fn stdout() -> TextIO {
+        TextIO::new(
+            "<stdout>",
+            Source::Done,
+            Some(Sink::Stream(Stream::Stdout)),
+            None,
+            "utf-8",
+        )
+    }
+
+    /// `sys.stderr` as a stream to hand on.
+    pub fn stderr() -> TextIO {
+        TextIO::new(
+            "<stderr>",
+            Source::Done,
+            Some(Sink::Stream(Stream::Stderr)),
+            None,
+            "utf-8",
+        )
     }
 
     /// `io.StringIO(text, newline=newline)` for reading.
@@ -2433,7 +2518,7 @@ impl TextIO {
                 Ok(TextIO::new(
                     path,
                     Source::Done,
-                    Some(file),
+                    Some(Sink::File(file)),
                     newline,
                     &encoding,
                 ))
@@ -2530,10 +2615,14 @@ impl TextIO {
         let mut s = self.inner.borrow_mut();
         let name = s.name.clone();
         match s.writer.as_mut() {
-            Some(file) => file
+            Some(Sink::File(file)) => file
                 .write_all(text.as_bytes())
                 .map(|_| len(text))
                 .map_err(|e| PyErr::os_error(&e, &name)),
+            Some(Sink::Stream(stream)) => {
+                write_stream(*stream, text);
+                Ok(len(text))
+            }
             None => Err(PyErr::new("io.UnsupportedOperation", "not writable")),
         }
     }

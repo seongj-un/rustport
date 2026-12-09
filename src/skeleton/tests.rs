@@ -337,9 +337,53 @@ fn python_fixture(name: &str) -> Program {
 
 #[test]
 fn python_fixture_skeletons_pass_cargo_check() {
-    for name in ["types", "classes", "flow", "unsupported"] {
+    for name in ["types", "classes", "flow", "unsupported", "review"] {
         let (passed, report) = cargo_check(&generate(&python_fixture(name), "demo"));
         assert!(passed, "{name}: {report}");
+    }
+}
+
+/// Shapes from the PR #7 review (`tests/fixtures/py/review`): constants
+/// the program reassigns are shared state, a dataclass with
+/// `__post_init__` or its own `__init__` leaves its constructor to the
+/// model, and classes holding runtime values keep a `Debug` for the
+/// exception type.
+#[test]
+fn python_review_shapes() {
+    let s = generate(&python_fixture("review"), "demo");
+    let files = s.render_alone().files;
+    let main = &files["src/main_py.rs"];
+    for line in [
+        "pub static VERBOSE_STATE: std::cell::RefCell<bool> = std::cell::RefCell::new(verbose());",
+        "pub static COUNT_STATE: std::cell::RefCell<i64> = std::cell::RefCell::new(count());",
+        "pub const LIMIT: i64 = 3;",
+    ] {
+        assert!(main.contains(line), "{line}\n{main}");
+    }
+    // The rules write the first value of a reassigned literal.
+    let verbose = s.slots.iter().find(|s| s.id == "main_py::verbose").unwrap();
+    assert_eq!(verbose.rule_body.as_deref(), Some("{\n    false\n}"));
+    let store = &files["src/store.rs"];
+    assert!(
+        store.contains("impl std::fmt::Debug for InputError"),
+        "{store}"
+    );
+    for (id, signature) in [
+        (
+            "store::Line::new",
+            "pub fn new(qty: i64, price: f64) -> Result<Self, Exception>",
+        ),
+        // Only a check in __post_init__: the parameters are the fields,
+        // but the rules cannot run it.
+        (
+            "store::Qty::new",
+            "pub fn new(n: i64) -> Result<Self, Exception>",
+        ),
+        ("store::Pair::new", "pub fn new(both: &str) -> Self"),
+    ] {
+        let slot = s.slots.iter().find(|s| s.id == id).unwrap();
+        assert!(slot.rule_body.is_none(), "{id}");
+        assert_eq!(slot.signature.as_deref(), Some(signature), "{id}");
     }
 }
 

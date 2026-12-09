@@ -576,15 +576,16 @@ fn writes_files(source: &str, python: bool) -> bool {
     opens_for_writing || WRITE_CALLS_PY.iter().any(|call| source.contains(call))
 }
 
-fn is_literal_const(c: &ir::Const) -> bool {
-    matches!(
-        c.literal,
-        Some(
-            serde_json::Value::String(_)
-                | serde_json::Value::Number(_)
-                | serde_json::Value::Bool(_)
+fn is_literal_const(c: &ir::Const, python: bool) -> bool {
+    !(python && c.mutated)
+        && matches!(
+            c.literal,
+            Some(
+                serde_json::Value::String(_)
+                    | serde_json::Value::Number(_)
+                    | serde_json::Value::Bool(_)
+            )
         )
-    )
 }
 
 impl Gen<'_> {
@@ -596,7 +597,7 @@ impl Gen<'_> {
             for item in &module.items {
                 let name = match item {
                     Item::Function(f) => names::value(names::snake(&f.name)),
-                    Item::Const(c) if is_literal_const(c) => names::screaming(&c.name),
+                    Item::Const(c) if is_literal_const(c, self.python) => names::screaming(&c.name),
                     Item::Const(c) => names::value(names::snake(&c.name)),
                     _ => continue,
                 };
@@ -783,7 +784,14 @@ impl Gen<'_> {
         header: &mut String,
     ) {
         let name = self.fn_names[&(module.file.clone(), c.name.clone())].clone();
-        match &c.literal {
+        // A Python literal constant the program reassigns (`global X`,
+        // `X += 1` at the top level) cannot be a `const`.
+        let literal = if self.python && c.mutated {
+            None
+        } else {
+            c.literal.as_ref()
+        };
+        match literal {
             Some(serde_json::Value::String(s)) => {
                 let _ = writeln!(header, "pub const {name}: &str = {s:?};");
                 return;
@@ -866,6 +874,24 @@ impl Gen<'_> {
                 module.file, c.name
             ));
         }
+        // The first value of a reassigned literal is written by the rules.
+        let rule_body = if self.python && c.mutated && signature.is_some() {
+            match &c.literal {
+                Some(serde_json::Value::String(s)) => {
+                    Some(format!("{{\n    {s:?}.to_string()\n}}"))
+                }
+                Some(serde_json::Value::Number(n)) if !n.is_f64() && n.as_i64().is_some() => {
+                    Some(format!("{{\n    {}\n}}", n.as_i64().unwrap_or_default()))
+                }
+                Some(serde_json::Value::Number(n)) => {
+                    Some(format!("{{\n    {:?}\n}}", n.as_f64().unwrap_or(f64::NAN)))
+                }
+                Some(serde_json::Value::Bool(b)) => Some(format!("{{\n    {b}\n}}")),
+                _ => None,
+            }
+        } else {
+            None
+        };
         self.slots.push(Slot {
             id: format!("{rust_mod}::{name}"),
             module: rust_mod.to_string(),
@@ -878,7 +904,7 @@ impl Gen<'_> {
             unmapped,
             ts_source: c.snippet.source.clone(),
             writes_files: false,
-            rule_body: None,
+            rule_body,
         });
     }
 
@@ -906,7 +932,19 @@ impl Gen<'_> {
             hashable: false,
             class: true,
         };
-        let dataclass = self.python && class.decorators.iter().any(|d| d == "dataclass");
+        // The rules write a dataclass's generated `__init__` (the frontend
+        // gives it the class's own snippet) unless `__post_init__` runs
+        // after it; a dataclass's own `__init__` is an ordinary constructor.
+        let dataclass = self.python
+            && class.decorators.iter().any(|d| d == "dataclass")
+            && class
+                .constructor
+                .as_ref()
+                .is_some_and(|c| c.snippet.source == class.snippet.source)
+            && !class
+                .methods
+                .iter()
+                .any(|m| m.function.name == "__post_init__");
         match &class.constructor {
             Some(ctor)
                 if dataclass

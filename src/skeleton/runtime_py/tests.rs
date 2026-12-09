@@ -83,6 +83,46 @@ fn percent_formatting_matches_cpython() {
     }
 }
 
+/// `IOError` and `EnvironmentError` are other names of `OSError`.
+#[test]
+fn exception_aliases_are_the_same_class() {
+    for alias in ["IOError", "EnvironmentError"] {
+        assert!(py::is_subclass("FileNotFoundError", alias));
+        assert!(py::is_subclass("OSError", alias));
+        assert!(py::is_subclass(alias, "OSError"));
+        assert!(!py::is_subclass("ValueError", alias));
+    }
+}
+
+/// Python's int has no limit; past i64 the program stops (v1 range)
+/// instead of saturating or wrapping.
+#[test]
+fn int_overflow_stops_instead_of_saturating_or_wrapping() {
+    let stops = |f: fn()| std::panic::catch_unwind(f).is_err();
+    assert_eq!(py::round_to_int(9.2e18).unwrap(), 9_200_000_000_000_000_000);
+    assert_eq!(py::round_to_int(i64::MIN as f64).unwrap(), i64::MIN);
+    assert!(stops(|| {
+        let _ = py::round_to_int(1e19);
+    }));
+    assert!(stops(|| {
+        let _ = py::round_to_int(-(i64::MIN as f64));
+    }));
+    assert!(stops(|| {
+        let _ = py::round_to_int(-1e19);
+    }));
+    assert!(stops(|| {
+        let mut c: py::Counter<String, i64> = py::Counter::new();
+        c.add("a".into(), i64::MAX);
+        c.add("a".into(), 1);
+    }));
+    assert!(stops(|| {
+        let mut c: py::Counter<String, i64> = py::Counter::new();
+        c.add("a".into(), i64::MAX);
+        c.add("b".into(), 1);
+        let _ = c.total();
+    }));
+}
+
 #[test]
 fn rounding_and_division_match_cpython() {
     for (x, n, want) in ROUND {
@@ -379,6 +419,28 @@ fn csv_writing_matches_cpython() {
     }
     drop(writer);
     assert_eq!(std::fs::read_to_string(path).unwrap(), CSV_WRITE);
+}
+
+/// `csv.writer(sys.stdout)` writes where `print` writes, in order.
+#[test]
+fn csv_writes_to_stdout_between_prints() {
+    let out = py::captured(|| {
+        py::print("start");
+        let mut w = py::csv::Writer::new(py::sys::stdout());
+        w.writerow(&["x".to_string(), "y,z".to_string()]).unwrap();
+        py::print("middle");
+        let mut dw =
+            py::csv::DictWriter::new(py::sys::stdout(), &["k".to_string(), "v".to_string()]);
+        dw.writeheader().unwrap();
+        let mut row = indexmap::IndexMap::new();
+        row.insert("k".to_string(), "1".to_string());
+        row.insert("v".to_string(), "q\"q".to_string());
+        dw.writerow(&row).unwrap();
+        py::print("end");
+    });
+    assert_eq!(out, CSV_TO_STDOUT);
+    // A stream for reading only is still not writable.
+    assert!(py::sys::stdin().write("x").is_err());
 }
 
 fn positive_int(text: &str) -> Result<ArgValue, TypeError> {

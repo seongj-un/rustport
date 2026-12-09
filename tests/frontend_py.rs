@@ -245,6 +245,84 @@ fn the_frontend_reads_nothing_outside_the_source_folder() {
     );
 }
 
+/// Shapes from the PR #7 review (`tests/fixtures/py/review`).
+#[test]
+fn review_shapes_match_their_snapshot() {
+    let program = check_snapshot("review");
+    let throws = |file: &str, name: &str| function(&program, file, name).throws;
+    let constant = |name: &str| match program.item("main.py", name) {
+        Some(Item::Const(c)) => c.clone(),
+        other => panic!("{name}: {other:?}"),
+    };
+    // Reassigned at the top level or through `global`: changed.
+    assert!(constant("VERBOSE").mutated && constant("COUNT").mutated);
+    assert!(!constant("LIMIT").mutated);
+    // A method that raises, called on a local made from its class, on an
+    // attribute of a known class, on a loop variable over a hinted list,
+    // and on a receiver of unknown class whose method name only a project
+    // class has. Iterating a local CSV reader raises too.
+    for name in ["run", "refresh_all", "poke", "count_rows"] {
+        assert!(throws("main.py", name), "{name}");
+    }
+    let class = |file: &str, name: &str| match program.item(file, name) {
+        Some(Item::Class(c)) => c.clone(),
+        other => panic!("{name}: {other:?}"),
+    };
+    let service = class("store.py", "Service");
+    assert!(service.methods[0].function.throws, "Service.refresh");
+    // Subscripts and division raise where some handler names their
+    // exception; IOError is OSError.
+    assert!(throws("main.py", "price") && throws("main.py", "share"));
+    for name in ["lookup", "split", "read_or_empty"] {
+        assert!(!throws("main.py", name), "{name}");
+    }
+    // __post_init__ runs in the constructor: it raises, and the field it
+    // sets is a field; `field(init=False)` is not a parameter.
+    let line = class("store.py", "Line");
+    let ctor = line.constructor.as_ref().unwrap();
+    assert!(ctor.throws);
+    let params: Vec<&str> = ctor.params.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(params, ["qty", "price"]);
+    assert!(line.fields.iter().any(|f| f.name == "total"));
+    // A dataclass's own __init__ is kept.
+    let pair = class("store.py", "Pair");
+    let params: Vec<&str> = pair
+        .constructor
+        .as_ref()
+        .unwrap()
+        .params
+        .iter()
+        .map(|p| p.name.as_str())
+        .collect();
+    assert_eq!(params, ["both"]);
+}
+
+/// A link to a file or a folder stops the frontend, as in the TypeScript
+/// one; the file it points to is never read into the program.
+#[test]
+fn links_in_the_source_folder_stop_the_frontend() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside = dir.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("other.py"), "LINK_MARKER_3e9b = 1\n").unwrap();
+    for (name, target) in [
+        ("other.py", outside.join("other.py")),
+        ("pkg", outside.clone()),
+    ] {
+        let src = dir.path().join(format!("src-{name}"));
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("main.py"), "x = 1\n").unwrap();
+        std::os::unix::fs::symlink(&target, src.join(name)).unwrap();
+        let err = extract_py(&src, None).unwrap_err();
+        let log = err.log().unwrap_or_default();
+        assert!(
+            log.contains(&format!("links are not supported: {name}")),
+            "{log}"
+        );
+        assert!(!log.contains("LINK_MARKER_3e9b"), "{log}");
+    }
+}
+
 /// Markers the record must never hold: a value given as an argument, the
 /// expected output (never read), and a number from an input file.
 const MARKERS: &[&str] = &["MARKER_UNIT_7c1e", "EXPECTED_MARKER_5d2f", "1.5", "2.5"];
@@ -337,6 +415,88 @@ fn a_hint_the_run_contradicts_is_kept_and_reported() {
         "{:?}",
         program.notes
     );
+}
+
+/// The number type (`num`) replaces each `float` of a hint where the run
+/// saw both ints and floats, also inside containers, tuples and optionals,
+/// in fields and in the dataclass constructor that takes them.
+#[test]
+fn int_and_float_seen_inside_a_hint_make_the_number_type() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir(&src).unwrap();
+    fs::write(
+        src.join("main.py"),
+        "from dataclasses import dataclass\n\n\n@dataclass\nclass Item:\n    name: str\n    price: float\n\n\ndef scale(xs: list[float], k: dict[str, float]) -> tuple[float, int]:\n    return (xs[0], 1)\n\n\ndef first(xs: list[float]) -> float | None:\n    return xs[0] if xs else None\n\n\ndef plain(xs: list[float]) -> float:\n    return xs[0]\n",
+    )
+    .unwrap();
+    let observed = frontend::Observations {
+        json: serde_json::json!({
+            "functions": {
+                "main.py:scale": {
+                    "params": {"xs": ["list[int]", "list[float]"], "k": ["dict[str, int | float]"]},
+                    "returns": ["tuple[int, int]", "tuple[float, int]"]
+                },
+                "main.py:first": {"params": {"xs": ["list[float]"]}, "returns": ["int", "float", "None"]},
+                "main.py:plain": {"params": {"xs": ["list[float]"]}, "returns": ["float"]}
+            },
+            "classes": {"main.py:Item": {"name": ["str"], "price": ["int", "float"]}}
+        }),
+        python: None,
+        python_path: None,
+        cases: 1,
+        missing: vec![],
+    };
+    let program = extract_py(&src, Some(&observed)).unwrap_or_else(|e| panic!("{e:?}"));
+    let num_list = Type::Array {
+        element: Box::new(Type::Num),
+    };
+    let scale = function(&program, "main.py", "scale");
+    assert_eq!(scale.params[0].ty, num_list);
+    assert_eq!(
+        scale.params[1].ty,
+        Type::Map {
+            key: Box::new(Type::String),
+            value: Box::new(Type::Num)
+        }
+    );
+    assert_eq!(
+        scale.returns,
+        Type::Tuple {
+            elements: vec![Type::Num, Type::Int]
+        }
+    );
+    let first = function(&program, "main.py", "first");
+    assert_eq!(
+        first.returns,
+        Type::Union {
+            types: vec![Type::Num, Type::Null]
+        }
+    );
+    // Only floats seen: the hint stays.
+    let plain = function(&program, "main.py", "plain");
+    assert_eq!(
+        plain.params[0].ty,
+        Type::Array {
+            element: Box::new(Type::Float)
+        }
+    );
+    assert_eq!(plain.returns, Type::Float);
+    let Some(Item::Class(item)) = program.item("main.py", "Item") else {
+        panic!("no Item")
+    };
+    assert_eq!(item.fields[1].ty, Type::Num);
+    assert_eq!(item.constructor.as_ref().unwrap().params[1].ty, Type::Num);
+    for what in ["scale", "first", "Item"] {
+        assert!(
+            program
+                .notes
+                .iter()
+                .any(|n| n.contains(what) && n.contains("num")),
+            "{what}: {:?}",
+            program.notes
+        );
+    }
 }
 
 #[test]

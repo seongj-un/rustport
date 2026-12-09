@@ -13,6 +13,7 @@ import csv
 import io
 import json
 import math
+import os
 import sys
 import textwrap
 from collections import Counter
@@ -105,7 +106,8 @@ FORMATS = [
     (1234.5, ">12,.2f"), (1234.5, "<12.1f"), (1234.5, "^12.1f"), (-3.5, "=+10.2f"),
     (-3.5, "010.2f"), (3.5, "+.1f"), (3.5, " .1f"), (-0.001, "z.2f"), (-0.001, ".2f"),
     (12345.678, ".3e"), (0.000123, "E"), (12345.678, "g"), (0.0000123, "g"), (123456789.0, "g"),
-    (100.0, ".3g"), (1234.5, ".2"), (0.5, "%"), (0.1234, ".1%"), (1.0, ""), (1e16, ""),
+    (100.0, ".3g"), (1234.5, ".2"), (42.0, ".2"), (123.0, ".3"), (1.0, ".1"), (12.0, ".3"), (9.99, ".2"),
+    (0.5, ".1"), (12345.0, ".5"), (12345.0, ".5g"), (0.5, "%"), (0.1234, ".1%"), (1.0, ""), (1e16, ""),
     (float("inf"), "f"), (float("-inf"), "08.2f"), (float("nan"), "F"), (2.0, "#.0f"),
     (2.0, "#g"), (1234567.891, "_.2f"), (1234.0, "010,.1f"), (-1.5, ">07"),
     (float("nan"), "08"), (float("-inf"), "<08"),
@@ -277,10 +279,26 @@ w = csv.writer(out)
 for row in [["a", "b,c", 'q"q', "line\nbreak", ""], [""], ["x", None, 1.5]]:
     w.writerow(row)
 lines.append(f"pub const CSV_WRITE: &str = {rs(out.getvalue())};")
+# csv.writer(sys.stdout) between prints: one stream, in order.
+real_stdout = sys.stdout
+sys.stdout = io.StringIO()
+print("start")
+w = csv.writer(sys.stdout)
+w.writerow(["x", "y,z"])
+print("middle")
+dw = csv.DictWriter(sys.stdout, fieldnames=["k", "v"])
+dw.writeheader()
+dw.writerow({"k": "1", "v": 'q"q'})
+print("end")
+captured, sys.stdout = sys.stdout.getvalue(), real_stdout
+lines.append(f"pub const CSV_TO_STDOUT: &str = {rs(captured)};")
 lines.append("")
 
 # ---- argparse
+# argparse wraps at the terminal width it reads from COLUMNS; the Rust
+# side's tests use 80 too.
 COLUMNS = 80
+os.environ["COLUMNS"] = str(COLUMNS)
 
 
 def positive_int(text):

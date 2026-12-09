@@ -11,7 +11,7 @@ target/debug/rustport convert samples/python/csvsum --out /tmp/csvsum-rs --skele
 ## 단계
 
 1. **타입 관찰** `frontends/python/observe.py`: 프로젝트가 샘플이면 `cases/`의 케이스마다 원본을 한 번씩 실행하면서, 함수마다 매개변수와 반환값, 프로젝트 클래스 인스턴스의 속성에 들어온 **타입 이름만** 기록합니다(`sys.setprofile`). 값은 기록하지 않습니다. 실행은 `compare`와 같은 격리(`exec::run`, Landlock, 깨끗한 환경 변수, 같은 작업 폴더와 `sys.argv[0]`)이고, 원본 실행에 더해 관찰기 폴더 읽기만 허용합니다. `expected/`와 `reference-rust/`는 읽지 않습니다. 값이 새지 않는지는 입력과 기대 결과에 넣은 표식 문자열이 기록과 중간 표현에 나오지 않는 시험(`tests/frontend_py.rs`)으로 확인합니다. 원소는 컬렉션마다 16개까지, 중첩은 4단계까지 봅니다.
-2. **프런트엔드** `frontends/python/extract.py`: 표준 라이브러리 `ast`와 `symtable`만으로 `src/`를 읽어 중간 표현(`docs/ir.md`, `schema_version` 2)을 stdout으로 냅니다. 서드파티 타입 검사기는 쓰지 않습니다. 실행은 `python3 -I -B`이고 TypeScript 프런트엔드처럼 격리 안에서 부릅니다. 지원하지 않는 구문은 버리지 않고 위치와 함께 `unsupported`에 남깁니다.
+2. **프런트엔드** `frontends/python/extract.py`: 표준 라이브러리 `ast`와 `symtable`만으로 `src/`를 읽어 중간 표현(`docs/ir.md`, `schema_version` 2)을 stdout으로 냅니다. 서드파티 타입 검사기는 쓰지 않습니다. 실행은 `python3 -I -B`이고 TypeScript 프런트엔드처럼 격리 안에서 부릅니다. 지원하지 않는 구문은 버리지 않고 위치와 함께 `unsupported`에 남깁니다. `src/` 안의 링크(파일이든 폴더든)를 만나면 TypeScript처럼 멈추고, 변환이 소스를 다시 읽을 때도 링크를 따라가지 않습니다(소스는 프롬프트와 녹화에 들어가므로).
 3. **뼈대(규칙)** `src/skeleton/`: 아래 "뼈대 규칙".
 4. **런타임** `src/skeleton/runtime_py/`: 생성 크레이트에 `src/py.rs`와 `src/py/{argparse,csv,json}.rs`로 그대로 복사하는 고정 파일입니다. 아래 "런타임".
 
@@ -27,7 +27,7 @@ target/debug/rustport convert samples/python/csvsum --out /tmp/csvsum-rs --skele
 2. 케이스 실행 중 관찰한 타입. 힌트가 없거나 원소 타입이 빠진 힌트(`list`, `Counter`)를 채웁니다.
 3. 둘 다 없으면 규칙이 시그니처를 정하지 않고 모델이 함수 전체를 씁니다(TypeScript의 제네릭 함수와 같은 경로). 이유는 보고서 `notes`와 함수별 `unmapped`에 남습니다.
 
-힌트와 관찰이 어긋나면 힌트를 따르고 `notes`에 적습니다. 관찰한 유니언은 원소가 모두 힌트에 맞아야 맞는 것으로 봅니다(`None`과 `str`은 `str | None`에 맞음). 힌트가 가리키는 클래스를 상속한 프로젝트 클래스도 맞는 것으로 봅니다. 단, `float` 자리에 `int`와 `float`이 둘 다 관찰되면(`str()` 출력이 `3`과 `3.0`으로 갈림) 그 자리는 `py::Num`이 됩니다.
+힌트와 관찰이 어긋나면 힌트를 따르고 `notes`에 적습니다. 관찰한 유니언은 원소가 모두 힌트에 맞아야 맞는 것으로 봅니다(`None`과 `str`은 `str | None`에 맞음). 힌트가 가리키는 클래스를 상속한 프로젝트 클래스도 맞는 것으로 봅니다. 단, `float` 자리에 `int`와 `float`이 둘 다 관찰되면(`str()` 출력이 `3`과 `3.0`으로 갈림) 그 자리는 `py::Num`이 됩니다. 이 규칙은 힌트 안쪽까지 따라갑니다. `list[float]`, `dict[str, float]`, `tuple[float, int]`, `float | None`의 `float` 자리가 그렇고, 매개변수, 반환값, 필드(dataclass 생성자 매개변수 포함)에 똑같이 씁니다. 바꿀 때마다 `notes`에 남습니다.
 
 ## 타입 매핑
 
@@ -67,13 +67,13 @@ TypeScript 규칙([convert.md](convert.md)의 "뼈대 규칙")을 그대로 쓰�
 
 - **모듈 이름**: `a/b.py`는 `src/a_b.rs`입니다. Rust나 뼈대가 쓰는 이름(`main`, `thrown`, `lib`, `std` 등)과 런타임·의존성 이름(`py`, `indexmap`, `serde`, `serde_json`, `regex`)에는 `_py`를 붙입니다(`main.py`는 `main_py`). 모듈 머리에는 `use crate::py;`가 들어갑니다.
 - **메서드 이름**: snake_case로 옮기고, 앞의 `_`는 뗍니다. 던더 메서드는 `py_`를 붙입니다(`__str__`은 `py_str`, `__len__`은 `py_len`).
-- **상수**: 정수 리터럴은 `i64`, 실수 리터럴은 `f64`인 `pub const`입니다. 그 밖의 상수는 TypeScript와 같이 값을 돌려주는 함수이고, 바뀌는 상수는 스레드 로컬입니다.
-- **dataclass**: 생성된 `__init__`은 규칙이 씁니다. 필드마다 매개변수 하나를 소유한 값으로 받고, 기본값이 있는 필드는 `Option<T>`로 받아 `None`이면 기본값을 넣습니다(`stock: Option<i64>`이면 `stock.unwrap_or_else(|| 0)`). 기본값이 `None`인 `T | None` 필드는 `Option<T>` 그대로입니다. 규칙이 쓰는 기본값은 숫자, 문자열, `True`/`False`, `None`, `[]`/`list()`, `{}`/`dict()`, `set()`, `Counter()`와 `field(default_factory=list)` 같은 팩토리입니다. 그 밖의 기본값이 있으면 생성자는 모델이 씁니다.
+- **상수**: 정수 리터럴은 `i64`, 실수 리터럴은 `f64`인 `pub const`입니다. 그 밖의 상수는 TypeScript와 같이 값을 돌려주는 함수이고, 바뀌는 상수는 스레드 로컬입니다. 프로그램이 다시 대입하는 리터럴 상수(`global VERBOSE; VERBOSE = True`, 최상위 `COUNT += 1`)도 바뀌는 상수입니다. `VERBOSE_STATE` 스레드 로컬에 두고, 처음 값을 돌려주는 함수 `verbose()`의 본문은 규칙이 씁니다.
+- **dataclass**: 생성된 `__init__`은 규칙이 씁니다. 필드마다 매개변수 하나를 소유한 값으로 받고, 기본값이 있는 필드는 `Option<T>`로 받아 `None`이면 기본값을 넣습니다(`stock: Option<i64>`이면 `stock.unwrap_or_else(|| 0)`). 기본값이 `None`인 `T | None` 필드는 `Option<T>` 그대로입니다. 규칙이 쓰는 기본값은 숫자, 문자열, `True`/`False`, `None`, `[]`/`list()`, `{}`/`dict()`, `set()`, `Counter()`와 `field(default_factory=list)` 같은 팩토리입니다. 그 밖의 기본값이 있으면 생성자는 모델이 씁니다. `field(init=False)` 필드는 매개변수가 아닙니다. `__post_init__`이 있으면 생성자는 모델이 씁니다(규칙이 정한 시그니처로, `__post_init__`이 내는 예외는 생성자의 예외입니다). `__post_init__`이 대입하는 속성도 필드입니다. dataclass에 직접 쓴 `__init__`이 있으면 CPython처럼 그것을 그대로 쓰고, 일반 클래스의 생성자와 같습니다.
 - **일반 class**: `__init__`이 있으면 그것이 `new`이고 모델이 씁니다. 메서드는 `self`를 바꾸면 `&mut self`, 아니면 `&self`, `@staticmethod`와 `@classmethod`는 받는 값이 없습니다. `@property`는 `&self` 메서드입니다.
 - **클래스 속성**: 리터럴 값(`currency = "EUR"`)은 연관 상수(`Shop::CURRENCY`)입니다. 다른 값을 가진 클래스 속성이 있으면 그 클래스를 옮기지 못합니다(이유는 `notes`).
 - **런타임 클래스 상속**: `class CliParser(argparse.ArgumentParser)`처럼 런타임 타입을 상속한 클래스는 그 타입을 `base` 필드로 감싸고 `Deref`/`DerefMut`로 런타임 메서드를 그대로 쓰게 합니다. `new(base)`는 규칙이 씁니다. 다른 클래스 상속, 다중 상속, 메타클래스는 범위 밖입니다.
 - **Enum**: 멤버는 선언 순서의 변형입니다. 값이 모두 리터럴이거나 `auto()`이면 `value()`가 있습니다(`Enum`의 `auto()`는 1부터, `StrEnum`의 `auto()`는 소문자 이름). JSON으로 쓸 수 있는 것은 `StrEnum`과 `IntEnum`뿐이므로 이 둘만 `serde::Serialize`(값으로)를 받습니다. 순서 비교는 만들지 않습니다(`IntEnum`은 `value()`로 비교).
-- **예외**: `src/thrown.rs`의 `Exception`은 프로젝트 예외 클래스마다 변형 하나와, 표준 라이브러리 예외를 담는 `Error(py::PyErr)`입니다. `message()`는 `str(exc)`, `class_name()`은 `type(exc).__name__`이고, `is_instance("OSError")`는 클래스 사슬을 따라가므로 `except` 절이 원본과 같은 범위를 잡습니다(`FileNotFoundError`는 `OSError`에 잡히고, `NotFound(AppError)`는 `AppError`에 잡힘). 예외를 낼 수 있는 함수(본문의 `raise`, 예외를 내는 표준 함수 호출, 그런 함수를 부르는 함수. 근거는 중간 표현의 `throws_because`)는 `Result<T, Exception>`을 돌려줍니다. 잡히지 않은 예외의 traceback 재현은 범위 밖입니다.
+- **예외**: `src/thrown.rs`의 `Exception`은 프로젝트 예외 클래스마다 변형 하나와, 표준 라이브러리 예외를 담는 `Error(py::PyErr)`입니다. `message()`는 `str(exc)`, `class_name()`은 `type(exc).__name__`이고, `is_instance("OSError")`는 클래스 사슬을 따라가므로 `except` 절이 원본과 같은 범위를 잡습니다(`FileNotFoundError`는 `OSError`에 잡히고, `NotFound(AppError)`는 `AppError`에 잡힘). 예외를 낼 수 있는 함수(본문의 `raise`, 예외를 내는 표준 함수 호출, 그런 함수를 부르는 함수. 근거는 중간 표현의 `throws_because`)는 `Result<T, Exception>`을 돌려줍니다. 메서드 호출은 받는 쪽의 클래스를 알 때 그 메서드로 이어집니다. 매개변수의 힌트, 클래스로 만든 지역 변수(`store = Store(p)`)나 클래스로 표시한 지역 변수, `self.속성`의 필드 타입, 힌트가 있는 클래스 목록을 도는 반복 변수가 그 근거입니다. 클래스를 모르는 받는 쪽에서는 같은 이름의 프로젝트 메서드가 내는 예외를 모두 낼 수 있다고 봅니다(`Result`가 하나 남는 편이 빠지는 것보다 안전합니다). 다만 str, list, dict, 파일, 런타임 타입에 있는 메서드 이름(`get`, `append`, `read` 등)은 예외입니다. `IOError`와 `EnvironmentError`는 `OSError`의 다른 이름입니다. 첨자(`d[k]`는 `KeyError`, `xs[i]`는 `IndexError`, 타입을 모르면 둘 다)와 나눗셈(`/`, `//`, `%`의 `ZeroDivisionError`)은 프로그램의 어떤 `except` 절이 그 예외나 그 기반 클래스(`LookupError`, `ArithmeticError`. `Exception`과 맨 `except`는 제외)를 이름으로 잡을 때만 예외를 내는 곳으로 셉니다. `Counter`와 `defaultdict`의 첨자는 예외를 내지 않습니다. 잡히지 않은 예외의 traceback 재현은 범위 밖입니다.
 - **시작**: `src/main.rs`의 `main`은 `sys.argv[0]`을 진입 파일 이름으로 정하고(`argparse`의 `prog`가 이것을 씀), 진입 파일이 불러오는 모듈의 최상위 문장(`module_init`)을 불러오는 순서대로 실행한 뒤, 진입 파일의 `if __name__ == "__main__":` 본문(`main_guard`, 새 자리 종류 `entry_point`)을 부르고 `py::sys::exit(0)`(stdout을 비우고 종료)으로 끝냅니다. 진입 파일은 `sample.toml`의 `[original] run`에서 `{src}/` 아래의 `.py` 인자로 정하고, 샘플이 아니면 `if __name__ == "__main__":`이 있는 유일한 모듈입니다.
 - **파일 쓰기**: 함수가 파일을 써도 되는지(`writes_files`)는 쓰기 모드의 `open(..., "w")`(`w`, `a`, `x`, `+`), `.write_text(`, `.mkdir(`, `.unlink(`, `os.remove(`, `shutil.` 같은 호출로 판단합니다.
 
@@ -81,10 +81,10 @@ TypeScript 규칙([convert.md](convert.md)의 "뼈대 규칙")을 그대로 쓰�
 
 Python과 Rust가 다르게 동작하는 곳을 모은 고정 파일입니다. 생성 코드는 이 동작이 필요할 때 직접 구현하지 않고 런타임을 부릅니다. `std::process::exit`은 런타임 안(`py::sys::exit`)에서만 씁니다.
 
-- 수: `str()`/`repr()`의 float 표기(`1.0`, `1e+16`, `1e-05`), 형식 지정(`format`, f-string의 `:,.2f`, `%` 형식), `round`(은행가 반올림, 십진 정확성, 음수 자릿수), `//`와 `%`(부호, 0으로 나누기 `ZeroDivisionError`), `int()`/`float()` 파싱과 오류 문구
+- 수: `str()`/`repr()`의 float 표기(`1.0`, `1e+16`, `1e-05`), 형식 지정(`format`, f-string의 `:,.2f`, `%` 형식), `round`(은행가 반올림, 십진 정확성, 정수의 음수 자릿수 `round(1234, -2)`), `//`와 `%`(부호, 0으로 나누기 `ZeroDivisionError`), `int()`/`float()` 파싱과 오류 문구
 - 문자열: 길이, 인덱스, 슬라이스, `ljust`/`rjust`/`center`/`zfill`(코드 포인트 기준), `split`/`strip`/`splitlines`(Python의 공백과 줄바꿈 정의), `repr`의 따옴표와 이스케이프
 - 정렬: `sorted`/`sort`/`min`/`max`의 `key`, `reverse=True`도 안정 정렬, `Counter.most_common`
-- 출력과 종료: `print`(`sep`, `end`, `file=sys.stderr`), `sys.exit`(정수와 문자열, 종료 전 stdout 비움), `sys.argv`, `sys.stdin`
+- 출력과 종료: `print`(`sep`, `end`, `file=sys.stderr`), `sys.exit`(정수와 문자열, 종료 전 stdout 비움), `sys.argv`, `sys.stdin`, 넘겨줄 스트림 객체로서의 `sys.stdout`과 `sys.stderr`(`csv.writer(sys.stdout)`, `print`와 같은 경로로 써서 순서가 같습니다)
 - 파일: `open`(`r`, `w`, `a`, `x`, `encoding`, `utf-8-sig`, `newline`)과 `pathlib.Path`(정규화, `name`, `suffix`, `stem`, `parent`, `read_text`, `write_text`), `OSError` 계열과 문구(`[Errno 2] No such file or directory: 'x'`, `exc.strerror`), UTF-8 디코딩 오류 문구(`'utf-8' codec can't decode byte 0xff in position 2: invalid start byte`)
 - `json`: `dumps`/`dump`(기본 `ensure_ascii=True`, `indent`, `separators`, `sort_keys`, float은 `repr`, `NaN`/`Infinity`), `loads`/`load`와 `JSONDecodeError` 문구
 - `csv`: `excel` 방언의 `reader`/`DictReader`(따옴표, 따옴표 안 줄바꿈, `line_num`, 짧은 행과 긴 행, 빈 줄, `csv.Error` 문구)와 `writer`/`DictWriter`
@@ -100,11 +100,17 @@ python3 -I src/skeleton/runtime_py/cpython_expected.py > src/skeleton/runtime_py
 ### 알려진 차이
 
 - `int()`와 `float()`는 ASCII 숫자만 읽습니다. Python은 다른 문자 체계의 숫자(`'٣'`)도 읽습니다. 유니코드 표를 런타임에 넣지 않기로 했습니다.
-- `int`는 `i64`입니다. 넘치는 정수, 64비트를 넘는 JSON 정수(런타임은 float으로 읽음)는 범위 밖입니다.
+- `int`는 `i64`입니다. 넘치는 정수, 64비트를 넘는 JSON 정수(런타임은 float으로 읽음)는 범위 밖입니다. 런타임의 정수 연산, `round(x)`, `Counter` 합은 넘치면 값을 잘라 내거나 되감지 않고 "outside rustport v1" 문구로 프로그램을 멈춥니다.
 - 짝 없는 서로게이트(`"\ud800"`)는 Rust `char`가 될 수 없어 `json.loads`가 U+FFFD로 바꿉니다.
 - `csv`는 `excel` 방언만 지원합니다(`delimiter`, `quotechar` 등을 바꾸는 방언, `QUOTE_*` 설정은 범위 밖).
 - `argparse`의 하위 명령(`add_subparsers`), 인자 그룹과 상호 배타 그룹, `parse_known_args`, `formatter_class`, `fromfile_prefix_chars`는 범위 밖입니다.
 - 메서드가 돌려준 객체를 거쳐 원본을 바꾸는 코드(`self.get(name).tags.append(tag)`)는 Python에서는 저장된 객체를 바꾸지만, 뼈대의 시그니처는 값을 돌려주므로(`fn get(&self, ..) -> Result<Item, Exception>`) 모델이 저장된 값을 직접 바꿔야 합니다. 케이스가 이런 차이를 잡습니다.
+- **stdin 디코딩**: 케이스는 `LC_ALL=C.UTF-8`로 돕니다. 이때 CPython의 `sys.stdin`은 `errors="surrogateescape"`라서 잘못된 UTF-8도 오류 없이 읽습니다. 런타임은 `UnicodeDecodeError`를 냅니다. `open()`으로 연 파일은 둘 다 엄격하게 읽어 같습니다.
+- **`json`의 serde 경로**: `py::json::Value`를 거치는 `dumps`는 `NaN`/`Infinity`를 CPython처럼 씁니다. 하지만 serde로 직렬화하는 `dumps_value`(구조체를 그대로 쓸 때)는 NaN과 무한대를 `null`로 쓰고, 직렬화 오류도 `null`이 됩니다.
+- **`argparse`의 `action="version"`**: 기본 도움말 문장("show program's version number and exit")이 없고, 기본값이 SUPPRESS가 아니어서 `--help` 출력과 `vars(args)`가 CPython과 다릅니다. `help=`를 직접 주면 도움말은 같습니다.
+- **float의 음수 자릿수 `round(1234.5, -2)`**: 런타임에 없습니다(정수의 `round(1234, -2)`만 있습니다). 모델이 직접 써야 합니다.
+- **`Path("foo.").suffix`**: 런타임은 3.12 규칙(`''`)을 따릅니다. 3.14는 `'.'`입니다.
+- **`csv` 리더의 복사**: Python에서는 같은 리더 객체를 함께 쓰지만, Rust에서 리더를 `clone()`하면 스트림은 함께 쓰고 읽은 위치(`line_num`)는 따로 셉니다. 리더를 필드로 둔 클래스가 `Clone`을 받기 위한 것이라, 생성 코드는 리더를 복사하지 않아야 합니다.
 - `math`, `re`, `itertools`, `functools`에는 런타임 래퍼가 없습니다. 모델이 Rust 표준 라이브러리와 `regex`로 씁니다. `regex`는 되돌아보기와 역참조를 지원하지 않습니다.
 
 ## v1 지원 범위
@@ -121,7 +127,7 @@ Cassandra의 보지 않은 샘플은 이 범위 안에서 만듭니다.
 | `csv` | `reader`, `writer`, `DictReader`, `DictWriter` (`excel` 방언) | 런타임 `py::csv` |
 | `pathlib` | `Path`와 읽기·쓰기, 이름 연산 | 런타임 `py::Path` |
 | `collections` | `Counter`, `defaultdict` | 런타임 `py::Counter`, `py::DefaultDict` |
-| `dataclasses` | `@dataclass`, `field(default_factory=...)` | 생성자는 규칙이 씀 |
+| `dataclasses` | `@dataclass`, `field(default_factory=...)`, `field(init=False)`, `__post_init__` | 생성된 생성자는 규칙이 씀(`__post_init__`이 있으면 모델) |
 | `enum` | `Enum`, `IntEnum`, `StrEnum`, `auto()` | 규칙이 `enum`으로 |
 | `typing`, `collections.abc` | 타입 힌트(`Optional`, `Literal`, `TextIO`, `Callable`, `Iterable`, `Sequence`, `Mapping` 등) | |
 | `math` | 일부 | 모델이 Rust `f64` 연산으로 씀 |
