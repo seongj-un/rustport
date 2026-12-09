@@ -368,20 +368,26 @@ const ASSIGNMENTS = new Set([
 ]);
 
 function resolvedDeclaration(call) {
-  const decl = checker.getResolvedSignature(call)?.declaration;
-  if (decl && units.has(decl)) return decl;
+  // `new` of a project class and `super(...)` go to what that class's own
+  // construction runs first. The checker's signature of a class with no
+  // constructor is its nearest ancestor's constructor, which skips the
+  // field initializers of the classes in between (issue #37: `Later
+  // extends Dated extends Root`, where only `Root` has a constructor and
+  // `Dated` has `on = new Date()`).
   if (ts.isNewExpression(call)) {
     // Through an import (`import { Holder } from "./meeting"`) to the class.
     const cls = declarationOf(targetSymbol(checker.getSymbolAtLocation(call.expression)));
-    if (cls && ts.isClassDeclaration(cls)) return constructionUnit(cls);
+    const unit = cls && ts.isClassDeclaration(cls) ? constructionUnit(cls) : undefined;
+    if (unit) return unit;
   }
-  // `super(...)` where the parent has no constructor of its own: its
-  // field initializers (or its own parent's) are what runs.
   if (ts.isCallExpression(call) && call.expression.kind === ts.SyntaxKind.SuperKeyword) {
     const cls = ts.findAncestor(call, ts.isClassDeclaration);
     const parent = cls && parentClass(cls);
-    if (parent) return constructionUnit(parent);
+    const unit = parent ? constructionUnit(parent) : undefined;
+    if (unit) return unit;
   }
+  const decl = checker.getResolvedSignature(call)?.declaration;
+  if (decl && units.has(decl)) return decl;
   return undefined;
 }
 

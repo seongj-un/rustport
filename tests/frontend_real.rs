@@ -221,7 +221,7 @@ fn classes_as_values_parents_defaults_types_and_branded_text() {
     write(
         &src,
         "main.ts",
-        r#"import { Circle, Job, Task, Shift, Event, stamp, startOf, iso } from "./model";
+        r#"import { Circle, Job, Task, Shift, Event, stamp, startOf, iso, Later, Worker } from "./model";
 import type { Iso } from "./model";
 
 const KINDS: unknown[] = [];
@@ -235,6 +235,7 @@ function describe(e: unknown): string {
 }
 console.log(KINDS.length, registry.size, new Job().name, new Task().made, new Shift().when, stamp());
 console.log(startOf("2024-01-01" as Iso), iso("2024-01-01"), describe);
+console.log(new Later().on, new Worker().at);
 "#,
     );
     write(
@@ -285,6 +286,29 @@ export function startOf(text: Iso): number {
 export function iso<T extends string>(text: T): number {
   return new Date(text).getTime();
 }
+
+export class Root {
+  id: number;
+  constructor() {
+    this.id = 1;
+  }
+}
+
+export class Dated extends Root {
+  on = new Date();
+}
+
+export class Later extends Dated {}
+
+export class Clocked extends Root {
+  at = Date.now();
+}
+
+export class Worker extends Clocked {
+  constructor() {
+    super();
+  }
+}
 "#,
     );
     let program = extract_ts(&src).unwrap_or_else(|e| panic!("{e:?}"));
@@ -303,6 +327,10 @@ export function iso<T extends string>(text: T): number {
         ("model.ts", 33, local("new Date()")),
         ("model.ts", 40, local("Date.parse(text)")),
         ("model.ts", 44, local("new Date(text)")),
+        // Issue #37: through a class with fields only, between the class
+        // and an ancestor with a constructor; by `new` and by `super()`.
+        ("model.ts", 55, local("new Date()")),
+        ("model.ts", 61, local("Date.now")),
     ];
     let want: Vec<(&str, u32, &str)> = want.iter().map(|(f, l, c)| (*f, *l, c.as_str())).collect();
     assert_eq!(marked, want, "{:?}", program.unsupported);
