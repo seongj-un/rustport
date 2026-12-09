@@ -621,6 +621,40 @@
             },
             "source": "def run_all(jobs: list[Job]) -> list[str]:\n    return [f\"{j.name}:{j.process}\" for j in jobs]"
           }
+        },
+        {
+          "item": "function",
+          "name": "describe",
+          "exported": true,
+          "type_params": [],
+          "params": [
+            {
+              "name": "process",
+              "ty": {
+                "kind": "string"
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            }
+          ],
+          "returns": {
+            "kind": "string"
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": false,
+          "snippet": {
+            "span": {
+              "line": 17,
+              "column": 1,
+              "end_line": 18
+            },
+            "source": "def describe(process: str) -> str:\n    return f\"process {process}\""
+          }
         }
       ],
       "statements": []

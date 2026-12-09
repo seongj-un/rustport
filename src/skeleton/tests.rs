@@ -371,6 +371,16 @@ fn python_followup_shapes() {
         jobs.contains("    #[serde(rename = \"process\")]\n    pub process_: String,"),
         "{jobs}"
     );
+    // A parameter named `process` too (a macro call using it was refused).
+    let describe = s
+        .slots
+        .iter()
+        .find(|s| s.id == "process_py::describe")
+        .unwrap();
+    assert_eq!(
+        describe.signature.as_deref(),
+        Some("pub fn describe(process_: &str) -> String")
+    );
     let order = s
         .slots
         .iter()

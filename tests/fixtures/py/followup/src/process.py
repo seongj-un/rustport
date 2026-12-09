@@ -12,3 +12,7 @@ class Job:
 
 def run_all(jobs: list[Job]) -> list[str]:
     return [f"{j.name}:{j.process}" for j in jobs]
+
+
+def describe(process: str) -> str:
+    return f"process {process}"
