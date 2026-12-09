@@ -253,7 +253,9 @@ fn stop(state: &mut State, stop: Stop) {
     }
 }
 
-/// Step 1: every module's functions.
+/// Step 1: every module's functions, and (C) the types the rules left to
+/// the model: also in a header with no functions (`types.h`), whose
+/// module comes before the modules that include it.
 fn fill_all(ctx: &Ctx<'_>, llm: &mut Llm<'_>, state: &mut State) {
     for module in &ctx.skeleton.modules {
         let mut pending: Vec<&Slot> = ctx
@@ -262,9 +264,13 @@ fn fill_all(ctx: &Ctx<'_>, llm: &mut Llm<'_>, state: &mut State) {
             .into_iter()
             .filter(|s| s.rule_body.is_none())
             .collect();
+        let missing_types =
+            |filled: &Filled| prompt::missing_model_types(ctx.skeleton, filled, &module.name);
         let mut problems: Vec<Problem> = Vec::new();
         let mut attempt = 0;
-        while !pending.is_empty() && attempt <= ctx.limits.compile_retries {
+        while (!pending.is_empty() || !missing_types(&state.filled).is_empty())
+            && attempt <= ctx.limits.compile_retries
+        {
             let purpose = if attempt == 0 { "fill" } else { "retry" };
             let text = prompt::fill(
                 ctx.skeleton,
@@ -299,7 +305,26 @@ fn fill_all(ctx: &Ctx<'_>, llm: &mut Llm<'_>, state: &mut State) {
             let got = answer.accepted_ids();
             pending.retain(|s| !got.contains(&s.id));
             problems = answer.problems;
+            for (c_name, rust) in missing_types(&state.filled) {
+                problems.push(Problem {
+                    id: None,
+                    message: format!(
+                        "C `{c_name}`의 Rust 타입 `{rust}`을 정의하지 않았습니다. 이 모듈에 `pub struct {rust}`(필드도 `pub`)로 정의해 주세요"
+                    ),
+                });
+            }
             attempt += 1;
+        }
+        let undefined: Vec<String> = missing_types(&state.filled)
+            .into_iter()
+            .map(|(_, rust)| rust)
+            .collect();
+        if !undefined.is_empty() {
+            state.notes.push(format!(
+                "src/{}.rs: 모델이 정의하지 않은 타입: {}",
+                module.name,
+                undefined.join(", ")
+            ));
         }
         for slot in pending {
             let reason = problems

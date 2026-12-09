@@ -920,6 +920,68 @@ fn python_conversion_input_and_prompts_leave_out_the_reference_crate() {
     }
 }
 
+/// issue #35 (Momus on PR #34): a C project whose struct with a pointer
+/// field lives in a header with no `.c` of its name. The loop asks for the
+/// type in the header's own prompt, before the modules that include the
+/// header, and again while an answer leaves it out; the modules then use
+/// it and the crate builds. Needs clang.
+#[test]
+fn a_type_in_a_c_header_alone_is_asked_for_first_and_the_crate_builds() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("headers");
+    copy_dir(&repo().join("tests/fixtures/c/headers"), &project);
+    let options = ConvertOptions {
+        project,
+        out: dir.path().join("headers-rs"),
+        lang: Some(rustport::lang::Lang::C),
+        model: "scripted".into(),
+        record_llm: None,
+        replay: None,
+        target_dir: Some(shared_target("convert-headers")),
+        skeleton_only: false,
+    };
+    let isolation = convert::isolation().unwrap();
+    let input = convert::read_input(&options.project, options.lang).unwrap();
+    convert::prepare_out(&options.out).unwrap();
+    let skeleton = rustport::skeleton::generate(&input.program, &input.package);
+    let no_type = "```rust\nconst UNUSED: i32 = 0;\n```";
+    let record = "```rust\n#[derive(Debug, Clone, Default)]\npub struct Record {\n    pub name: Vec<u8>,\n    pub hours: i32,\n}\n```";
+    let parse = "```rust\nuse crate::types::Record;\n\npub fn parse_hours(s: &[u8]) -> i32 {\n    c::atoi(s)\n}\n\npub fn total_hours(list: &[Record], count: i32) -> i32 {\n    list.iter().take(count.max(0) as usize).map(|r| r.hours).sum()\n}\n```";
+    let main = "```rust\nuse crate::types::Record;\n\npub fn main() -> i32 {\n    let list = vec![\n        Record { name: b\"a\".to_vec(), hours: 3 },\n        Record { name: b\"b\".to_vec(), hours: 4 },\n    ];\n    let n = total_hours(&list, 2) + parse_hours(b\"5\");\n    c::printf(b\"%d\\n\", &[Arg::Int(i64::from(n))]);\n    0\n}\n```";
+    let backend = Scripted::new(&[no_type, record, parse, main]);
+    let complete = rustport::verify::run_with(
+        &input,
+        &skeleton,
+        &options,
+        isolation,
+        &backend,
+        None,
+        rustport::fill::DEFAULT_LIMITS,
+    )
+    .unwrap();
+    let report_text = fs::read_to_string(options.out.join("rustport-report.json")).unwrap();
+    let prompts = backend.prompts.borrow().clone();
+    assert_eq!(prompts.len(), 4, "{report_text}");
+    assert!(prompts[0].contains("Write these types of src/types.rs, converted from `types.h`:"));
+    assert!(prompts[0].contains("- type `Record` (C `struct record`)"));
+    assert!(
+        prompts[1].contains("C `struct record`의 Rust 타입 `Record`을 정의하지 않았습니다"),
+        "{}",
+        prompts[1]
+    );
+    assert!(prompts[2].contains("Write these functions of src/parse.rs"));
+    assert!(prompts[2].contains("pub struct Record"));
+    assert!(prompts[2].contains("C `types.h`:\n"));
+    assert!(prompts[3].contains("Write these functions of src/main_c.rs"));
+    let report: serde_json::Value = serde_json::from_str(&report_text).unwrap();
+    assert_eq!(report["build_ok"], true, "{report:#}");
+    assert_eq!(report["counts"]["failed"], 0, "{report:#}");
+    assert!(complete, "{report:#}");
+    let types = fs::read_to_string(options.out.join("src/types.rs")).unwrap();
+    assert!(types.contains("pub struct Record"), "{types}");
+}
+
 /// C reads each module's own header too (its structs' fields), and still
 /// nothing of the reference crate. Needs clang.
 #[test]
