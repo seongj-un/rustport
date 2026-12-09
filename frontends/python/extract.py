@@ -130,6 +130,26 @@ RAISING_METHODS = {
     "rename": ["OSError"],
     "iterdir": ["OSError"],
 }
+# File operations no runtime function does in v1 (the runtime changes
+# files only with open(p, "w"/"a"/"x"), Path.write_text and Path.mkdir):
+# marked unsupported with this construct, and convert stops before any
+# model call. Path methods count only on a receiver known to be a Path.
+FILE_OPERATION_OUTSIDE_V1 = "file operation outside the v1 range"
+PATH_CHANGES_OUTSIDE_V1 = {
+    "unlink", "rmdir", "rename", "replace", "touch", "write_bytes", "symlink_to", "hardlink_to", "chmod", "lchmod",
+}
+STD_CHANGES_OUTSIDE_V1 = {
+    ("os", name) for name in (
+        "remove", "unlink", "rename", "renames", "replace", "rmdir", "removedirs", "truncate", "symlink", "link",
+        "chmod", "utime",
+    )
+} | {
+    ("shutil", name) for name in (
+        "rmtree", "copy", "copy2", "copyfile", "copytree", "copymode", "copystat", "move", "chown",
+        "make_archive", "unpack_archive",
+    )
+}
+
 # Iterating these runtime readers can raise (bad CSV, undecodable input).
 RAISING_ITERATION = {
     "csv.DictReader": ["csv.Error", "UnicodeDecodeError"],
@@ -237,6 +257,18 @@ def module_name_of(rel):
 
 
 # ---------------------------------------------------------------- program
+
+
+def file_operation_outside_v1(func, scope, is_path):
+    """The name of a call that changes files in a way no runtime function
+    does (`p.unlink()`, `os.remove(p)`, `shutil.rmtree(d)`), or None.
+    `is_path(e)` tells whether a receiver is known to be a Path."""
+    if isinstance(func, ast.Attribute) and func.attr in PATH_CHANGES_OUTSIDE_V1 and is_path(func.value):
+        return f"Path.{func.attr}"
+    found = scope.dotted(func)
+    if found and found[0] == "std" and ((found[1], found[2]) in STD_CHANGES_OUTSIDE_V1 or found[1] == "tempfile"):
+        return f"{found[1]}.{found[2]}"
+    return None
 
 
 class Program:
@@ -686,6 +718,7 @@ class Extractor:
                 module["items"].append(self.alias_item(rel, node, name, node.value, types, lines, []))
             elif self.is_main_guard(node):
                 module["main_guard"] = snippet(rel, lines, node)
+                self.top_level_file_operations(rel, node.body, scope)
                 if node.orelse:
                     program.mark_unsupported(rel, node.orelse[0], "else of the main guard")
             elif isinstance(node, (ast.Assign, ast.AnnAssign)) and self.const_target(node) and self.const_target(node) not in assigned:
@@ -703,6 +736,36 @@ class Extractor:
                             program.mark_unsupported(rel, node, "top-level destructuring")
                 module["statements"].append(snippet(rel, lines, node))
         return module
+
+    def top_level_file_operations(self, rel, body, scope):
+        """Marks file operations outside v1 in the main guard, which the
+        model fills like a function but no Analyzer unit walks. A receiver
+        is a Path when it is `Path(...)`, `path / "x"`, or a name the
+        guard assigns from one or annotates as one."""
+        paths = set()
+
+        def is_path(e):
+            if isinstance(e, ast.Call):
+                found = scope.dotted(e.func)
+                return bool(found) and found[0] == "std" and found[1] == "pathlib"
+            if isinstance(e, ast.BinOp) and isinstance(e.op, ast.Div):
+                return is_path(e.left)
+            return isinstance(e, ast.Name) and e.id in paths
+
+        nodes = [n for stmt in body for n in ast.walk(stmt)]
+        for _ in range(2):
+            for n in nodes:
+                if isinstance(n, ast.Assign) and is_path(n.value):
+                    paths.update(t.id for t in n.targets if isinstance(t, ast.Name))
+                elif isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name):
+                    found = scope.dotted(n.annotation)
+                    if (found and found[0] == "std" and found[1] == "pathlib") or (n.value is not None and is_path(n.value)):
+                        paths.add(n.target.id)
+        for n in nodes:
+            if isinstance(n, ast.Call):
+                what = file_operation_outside_v1(n.func, scope, is_path)
+                if what is not None:
+                    self.program.mark_unsupported(rel, n, f"{FILE_OPERATION_OUTSIDE_V1} ({what})")
 
     @staticmethod
     def is_main_guard(node):
@@ -1272,6 +1335,8 @@ class Analyzer:
         # them (`c = Counter()`, `d = {}`, `x: dict[str, int] = ...`), so
         # `c[k] += 1` on a Counter is no lookup that raises.
         self.local_types = {}
+        # Locals made from a path (`p = Path(x)`, `q = p / "a"`).
+        self.path_locals = set()
 
     def local_names(self, node):
         """Names the function binds itself (symtable), so a module constant
@@ -1467,12 +1532,38 @@ class Analyzer:
                 return {"kind": "array", "element": {"kind": "string"}}
         return None
 
+    def is_path(self, e):
+        """Whether `e` is known to be a `pathlib.Path`: by its type, a call
+        of `Path(...)`, `path / "x"`, or a local made from one."""
+        ty = self.type_of(e)
+        if ty is not None:
+            return ty.get("kind") == "runtime" and ty.get("name") == "pathlib.Path"
+        if isinstance(e, ast.Call):
+            found = self.scope.dotted(e.func)
+            return bool(found) and found[0] == "std" and found[1] == "pathlib"
+        if isinstance(e, ast.BinOp) and isinstance(e.op, ast.Div):
+            return self.is_path(e.left)
+        if isinstance(e, ast.Name):
+            return e.id in self.path_locals
+        return False
+
+    def file_operation(self, node, func):
+        """Marks a call that changes files in a way no runtime function
+        does (`p.unlink()`, `os.remove(p)`, `shutil.rmtree(d)`)."""
+        what = file_operation_outside_v1(func, self.scope, self.is_path)
+        if what is not None:
+            self.program.mark_unsupported(self.unit.rel, node, f"{FILE_OPERATION_OUTSIDE_V1} ({what})")
+
     def note_local(self, target, value, annotation=None):
         """Records the class of a local from `x = Cls(...)` or `x: Cls`,
         and runtime readers made in the function (`r = csv.reader(f)`)."""
         if not isinstance(target, ast.Name):
             return
         self.local_types.pop(target.id, None)
+        if value is not None and self.is_path(value):
+            self.path_locals.add(target.id)
+        else:
+            self.path_locals.discard(target.id)
         if annotation is not None:
             ty = TypeReader(self.program, self.scope).read(annotation)
             if ty.get("kind") == "named" and (ty.get("file"), ty.get("name")) in self.program.classes:
@@ -1751,6 +1842,7 @@ class Analyzer:
             # missing, which the model could not add.
             for key in self.methods_named(func.attr):
                 unit.sites.append((key, f"may call {key[1]} (line {line})", handlers))
+        self.file_operation(node, func)
         raised = self.std_call(node)
         if raised:
             label = ast.unparse(func)

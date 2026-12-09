@@ -31,13 +31,13 @@ target/debug/rustport convert samples/python/csvsum --out /tmp/csvsum-skel --ske
 - **프롬프트**: 런타임 개요가 크레이트 개요보다 먼저 옵니다. 런타임 개요는 변환 내내 같아서 프롬프트 캐시가 앞부분을 다시 쓸 수 있기 때문입니다. 개요는 `src/py.rs`와 하위 모듈(파일과 `pub mod sys` 같은 안쪽 모듈)의 공개 항목 시그니처와 문서 주석, `derive`, 트레이트 구현 이름(`impl PyStr for f64 {}`)입니다. 시험 전용 항목과 비공개 항목은 넣지 않습니다. 원문은 ```` ```python ```` 블록이고, 함수 자리는 "Python `이름`", 케이스 수정 요청은 "python3로 실행한 원본과 다르게 동작하는 케이스"라고 씁니다.
 - **응답 검사**(TypeScript 규칙에 더해):
   - `std::process`는 `exit`도 쓸 수 없습니다. 런타임의 `py::sys::exit`/`exit_message`가 stdout을 먼저 비우고 종료하기 때문입니다(2단계 결정 7). `std::process`와 `process::exit` 같은 경로, `use std::{process}`, `::std::process`를 모두 거절합니다.
-  - 파일은 런타임으로만 읽고 씁니다(`py::TextIO::open`, `py::Path`의 `read_text`, `write_text`, `exists`, `is_file`, `is_dir`, 그리고 `TextIO`를 받는 `py::csv`). 모델이 쓴 코드는 원본이 파일을 쓰든 안 쓰든 `std::fs`를 어떤 형태로도 쓸 수 없습니다(TypeScript와 같은 규칙, [convert.md](convert.md)).
-  - 원본 Python 함수가 파일을 쓰지 않으면 런타임의 쓰기 함수(`write_text`, `write_bytes`)를 인자와 상관없이 이름으로 거절합니다. 쓰는 `TextIO`가 있어야 하는 `py::csv`의 writer와 `print(..., file=f)`는 쓰기 모드 `open`을 거치므로 아래 `open` 규칙으로 걸립니다.
-  - `open`은 런타임 `TextIO`의 것만 검사합니다. 경로 조각 `::open` 바로 앞이 `TextIO`이거나(`py::TextIO::open`, `TextIO::open`), `<...>::open`의 꺾쇠 안에 `TextIO`가 있을 때(`<py::TextIO>::open`, `<py::TextIO as Tr>::open`)입니다. 이런 `open`은 읽기 전용으로 확인될 때만 받습니다. 둘째 인자(모드)가 문자열 리터럴 하나(raw 리터럴 `r"r"` 포함)이고 그 값이 읽기 모드(`r`, `rt`, `rb`)여야 합니다. 모드를 변수로 넘긴 것, 만든 문자열(`&"w".to_string()`), 매크로(`concat!`), `open`을 값으로 쓴 것(`let f = py::TextIO::open;`)은 거절합니다.
-  - 런타임의 `open`은 `self`가 없는 `TextIO`의 연관 함수라 `use`로 가져올 수 없습니다. 그래서 `TextIO`라는 이름을 거치지 않고 닿는 길은 `TextIO`에 다른 이름을 주는 것뿐이고, 같은 함수에서는 이것도 거절합니다. `use ... TextIO as T`(묶음 안 포함), `TextIO`를 가리키는 `type` 별칭, `TextIO`에 대한 `impl`(그 안의 `Self::open`)이 여기에 들어갑니다.
-  - 그 밖의 `open`은 받습니다. classmethod(`Ledger.open(p)`가 옮겨진 `Ledger::open(p)`), 모듈 함수(`storage::open(p)`), 프로젝트 타입 `impl` 안의 `Self::open`, `def open(self)`를 옮긴 `fn open(&mut self)`와 그 호출 `.open()`, 필드 `self.open`, 지역 변수 `open`이 그렇습니다. 프로젝트 클래스 `File`을 가리키는 `type` 별칭도 받습니다(`tests/fixtures/py/opens`).
-  - 변환된 프로그램은 격리 없이 실행되므로, 검사가 값을 확인할 수 없는 쓰기는 받지 않습니다. 원본이 쓰는지는 뼈대 규칙과 같은 기준으로 정합니다(`open(..., "w")`, `write_text` 등).
-  - 거절 이유는 원본 언어를 밝힙니다("원본 Python 함수가 파일을 쓰지 않으므로 ...").
+  - 파일을 바꾸는 일은 런타임으로만 합니다. 모델이 쓴 코드는 원본이 파일을 바꾸든 안 바꾸든 `std::fs`를 어떤 형태로도 쓸 수 없습니다(TypeScript와 같은 규칙, [convert.md](convert.md)).
+    - 읽기: `py::TextIO::open(path, encoding, newline)`(읽기만 합니다), `py::Path`의 `read_text`, `exists`, `is_file`, `is_dir`, `TextIO`를 받는 `py::csv`의 reader
+    - 바꾸기(`rt_` 이름): `py::TextIO::rt_open_write(path, mode, encoding, newline)`(`open(p, "w")`, `"a"`, `"x"`), `py::Path::rt_write_text`(`write_text`), `py::Path::rt_mkdir(parents, exist_ok)`(`mkdir`). 쓰는 `TextIO`가 있어야 하는 `py::csv`의 writer와 `print(..., file=f)`도 `rt_open_write`를 거칩니다.
+  - 원본 Python 함수가 파일을 바꾸지 않으면 `rt_open_write`, `rt_write_text`, `rt_mkdir`라는 이름을 어디에 나오든 거절합니다(목록 `RUNTIME_PY_WRITES`). `TextIO`에 다른 이름을 붙이거나(`use ... TextIO as T`, `type T = py::TextIO`, 연관 타입 `<() as H>::T`), `impl`을 더하거나, 함수를 값으로 써도 이 이름을 지나므로 걸립니다. `open`은 읽기만 하므로 검사하지 않습니다. 그래서 프로젝트의 `open`(classmethod `Ledger::open`, 모듈 함수 `storage::open`, 메서드, 필드, 지역 변수)은 모두 받습니다(`tests/fixtures/py/opens`).
+  - 다른 언어 런타임의 이름(`write_file`, `rt_append_file`)과 이전 이름(`write_text`)은 프로젝트 이름처럼 받습니다. 프로젝트 도우미 `def write_file(...)`을 부르는 함수가 거짓으로 거절되던 문제가 이것으로 풀렸습니다(issue #19).
+  - 변환된 프로그램은 격리 없이 실행되므로, 원본이 바꾸지 않는 함수가 파일을 바꾸는 길은 남기지 않습니다. 원본이 바꾸는지는 뼈대 규칙과 같은 기준으로 정합니다(`open(..., "w")`, `write_text`, `mkdir` 등).
+  - 거절 이유는 원본 언어를 밝힙니다("원본 Python 함수가 파일을 바꾸지 않으므로 ...").
 - **보고서**: `python` 항목에 원본 `python3`의 경로와 버전이 들어갑니다(결정 4). `--skeleton-only` 보고서도 같습니다.
 - **녹화**: `tests/replay/py-csvsum/`은 csvsum 실제 변환 한 번(모델 `sonnet`, 요청 3번)을 `--record-llm`으로 남긴 것입니다. 시험(`tests/convert.rs`)과 CI는 이 녹화로 같은 변환을 재현하고 `compare` 17/17을 확인합니다. 타입은 케이스를 실행해 정하므로 원본 `python3` 버전이 달라도 프롬프트가 같아야 합니다. 같은 녹화가 python3.14와 3.12에서 모두 재생됩니다. 녹화가 맞지 않게 되는 경우와 다시 녹화하는 절차는 TypeScript와 같습니다([convert.md](convert.md)의 "다시 녹화하기"). 단, 런타임 `py.rs`와 하위 모듈의 주석도 개요로 프롬프트에 들어가므로, 이것만 바뀌어도 다시 녹화해야 합니다.
 
@@ -106,7 +106,7 @@ Python과 Rust가 다르게 동작하는 곳을 모은 고정 파일입니다. �
 - 문자열: 길이, 인덱스, 슬라이스, `ljust`/`rjust`/`center`/`zfill`(코드 포인트 기준), `split`/`strip`/`splitlines`(Python의 공백과 줄바꿈 정의), `repr`의 따옴표와 이스케이프
 - 정렬: `sorted`/`sort`/`min`/`max`의 `key`, `reverse=True`도 안정 정렬, `Counter.most_common`
 - 출력과 종료: `print`(`sep`, `end`, `file=sys.stderr`), `sys.exit`(정수와 문자열, 종료 전 stdout 비움), `sys.argv`, `sys.stdin`, 넘겨줄 스트림 객체로서의 `sys.stdout`과 `sys.stderr`(`csv.writer(sys.stdout)`, `print`와 같은 경로로 써서 순서가 같습니다)
-- 파일: `open`(`r`, `w`, `a`, `x`, `encoding`, `utf-8-sig`, `newline`)과 `pathlib.Path`(정규화, `name`, `suffix`, `stem`, `parent`, `read_text`, `write_text`), `OSError` 계열과 문구(`[Errno 2] No such file or directory: 'x'`, `exc.strerror`), UTF-8 디코딩 오류 문구(`'utf-8' codec can't decode byte 0xff in position 2: invalid start byte`)
+- 파일: `open`(`r`, `w`, `a`, `x`, `encoding`, `utf-8-sig`, `newline`)과 `pathlib.Path`(정규화, `name`, `suffix`, `stem`, `parent`, `read_text`, `write_text`, `mkdir(parents=, exist_ok=)`), 덧붙여 쓰기(`open(p, "a")`)와 폴더 만들기의 결과와 오류는 CPython 3.14.9로 뽑은 대조 표(`FILE_WRITES`, `MKDIRS`)와 같습니다(3.12.3도 같음), `OSError` 계열과 문구(`[Errno 2] No such file or directory: 'x'`, `exc.strerror`), UTF-8 디코딩 오류 문구(`'utf-8' codec can't decode byte 0xff in position 2: invalid start byte`)
 - `json`: `dumps`/`dump`(기본 `ensure_ascii=True`, `indent`, `separators`, `sort_keys`, float은 `repr`, `NaN`/`Infinity`), `loads`/`load`와 `JSONDecodeError` 문구
 - `csv`: `excel` 방언의 `reader`/`DictReader`(따옴표, 따옴표 안 줄바꿈, `line_num`, 짧은 행과 긴 행, 빈 줄, `csv.Error` 문구)와 `writer`/`DictWriter`
 - `argparse` 부분집합: 위치 인자와 옵션, `nargs`(`?`, `*`, `+`, 숫자), `action`(`store`, `store_const`, `store_true`, `store_false`, `append`, `count`, `help`, `version`), `type`(`int`, `float`, `Path`, 프로그램의 함수와 `ArgumentTypeError`), `choices`, `default`, `required`, `metavar`, `dest`, 도움말의 `%(default)s` 등, `prog`/`description`/`epilog`/`usage`, `add_help=False`, `set_defaults`(`set_default`), 하위 클래스의 `error()` 재정의(`set_error_handler`). 하위 명령(`add_subparsers`의 `dest`, `required`, `metavar`, `help`, `title`, `description`과 `add_parser`의 `help`, `aliases`, `description`, `epilog`, `add_help=False`, 명령 파서의 `set_defaults`): 명령 파서의 `prog`는 부모 `prog`, 명령 앞 위치 인자, 명령 이름을 이은 것(`notes add`)이고, 명령의 `-h`와 오류는 명령 파서의 사용법과 `prog`로 나오며, 명령 파서가 받지 못한 문자열은 부모의 `unrecognized arguments`가 됩니다. 긴 옵션 줄임, `--opt=value`, `-xVALUE`, 묶은 짧은 옵션, `--`, 음수 인자를 CPython 규칙대로 읽고, 사용법과 도움말(출력이 터미널이 아닐 때처럼 `COLUMNS` 또는 80열 기준 줄바꿈), 오류 문구, 종료 코드 2를 CPython과 같게 냅니다.
@@ -162,6 +162,18 @@ Cassandra의 보지 않은 샘플은 이 범위 안에서 만듭니다.
 | `__future__` | `annotations` | |
 
 위에 없는 표준 모듈(`datetime`, `random`, `os`, `subprocess`, 네트워크 등)과 서드파티 패키지를 불러오면 `unsupported`에 남습니다.
+
+### v1에서 옮기지 못하는 파일 작업
+
+런타임에 없는 파일 변경은 프런트엔드가 `unsupported`에 `file operation outside the v1 range (<이름>)`으로 남기고, `convert`는 모델을 부르지 않고 멈춥니다([convert.md](convert.md)). 모델은 `std::fs`를 쓸 수 없으니 이런 함수는 채워지지 않기 때문입니다.
+
+| v1(런타임) | 범위 밖(모델 호출 전에 멈춤) |
+|---|---|
+| `open(p, "w")`, `"a"`, `"x"`, `Path.write_text`, `Path.mkdir(parents=, exist_ok=)` | `Path`의 `unlink`, `rmdir`, `rename`, `replace`, `touch`, `write_bytes`, `symlink_to`, `hardlink_to`, `chmod`, `lchmod` |
+| | `os.remove`, `unlink`, `rename`, `renames`, `replace`, `rmdir`, `removedirs`, `truncate`, `symlink`, `link`, `chmod`, `utime` |
+| | `shutil`의 `rmtree`, `copy`, `copy2`, `copyfile`, `copytree`, `copymode`, `copystat`, `move`, `chown`, `make_archive`, `unpack_archive`, `tempfile`의 모든 함수 |
+
+`Path`의 메서드는 받는 값이 `Path`로 알려진 때만 셉니다. 힌트나 관찰로 타입이 `pathlib.Path`인 값, `Path(...)` 호출, `p / "x"`, 이런 값으로 만든 지역 변수입니다. 그래서 프로젝트 클래스의 `touch` 같은 메서드는 해당하지 않습니다. 타입을 모르는 값의 `unlink()`는 표시되지 않고 모델에게 갑니다. 그러면 모델은 `std::fs` 없이 옮기지 못하고, 그 함수는 실패로 보고됩니다.
 
 ### 문법
 

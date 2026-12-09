@@ -15,6 +15,7 @@ import json
 import math
 import os
 import sys
+import tempfile
 import textwrap
 from collections import Counter
 from pathlib import Path
@@ -518,5 +519,35 @@ table("PATHS", "(&str, &str, &str, &str, &str, &str)", [
     f"({rs(p)}, {rs(str(Path(p)))}, {rs(Path(p).name)}, {rs(Path(p).suffix)}, {rs(Path(p).stem)}, {rs(str(Path(p).parent))})"
     for p in PATHS
 ])
+
+# ---- changing files: open(p, mode) and Path.mkdir, in a fresh folder that
+# holds a file `f` and a folder `d` (paths relative to it; the test strips
+# its folder from the messages). Rows run in order: each sees the folder
+# the rows before it left.
+def write_with(p, mode):
+    with open(p, mode, encoding="utf-8") as f:
+        return str(f.write("one\n"))
+
+
+FILE_WRITES = [("a.txt", "a"), ("a.txt", "a"), ("nope/a.txt", "a"), ("d", "a"), ("f/a.txt", "a"),
+               ("f", "x"), ("new.txt", "x"), ("w.txt", "w"), ("d", "w")]
+MKDIRS = [(p, parents, exist_ok)
+          for parents in (False, True) for exist_ok in (False, True)
+          for p in ["m%d%d" % (parents, exist_ok), "d", "f", "p/q", "f/q", "r%d%d/s/t" % (parents, exist_ok), "f/q/r"]]
+here = os.getcwd()
+with tempfile.TemporaryDirectory() as tmp:
+    os.chdir(tmp)
+    try:
+        Path("f").write_text("x")
+        Path("d").mkdir()
+        writes = [f"({rs(p)}, {rs(m)}, {result(lambda p=p, m=m: write_with(p, m))})" for p, m in FILE_WRITES]
+        appended = Path("a.txt").read_text()
+        mkdirs = [f"({rs(p)}, {str(a).lower()}, {str(b).lower()}, {result(lambda p=p, a=a, b=b: Path(p).mkdir(parents=a, exist_ok=b) or '')})"
+                  for p, a, b in MKDIRS]
+    finally:
+        os.chdir(here)
+table("FILE_WRITES", "(&str, &str, Outcome)", writes)
+lines.append(f"pub const APPENDED: &str = {rs(appended)};")
+table("MKDIRS", "(&str, bool, bool, Outcome)", mkdirs)
 
 sys.stdout.write("\n".join(lines))

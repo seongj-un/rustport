@@ -423,18 +423,17 @@ fn json_error(text: &str, e: &serde_json::Error) -> String {
 /// An `io::Error` worded like Node's for the common codes (`ENOENT: no
 /// such file or directory, open 'x'`); `e.to_string()` is the message.
 /// A folder fails a read at `read` and a write at `open` in Node.
-fn node_io_error(e: std::io::Error, path: &str, writing: bool) -> std::io::Error {
+fn node_io_error(e: std::io::Error, path: &str, syscall: &str) -> std::io::Error {
     use std::io::ErrorKind;
-    let message = match e.kind() {
-        ErrorKind::NotFound => format!("ENOENT: no such file or directory, open '{path}'"),
-        ErrorKind::PermissionDenied => format!("EACCES: permission denied, open '{path}'"),
-        ErrorKind::IsADirectory if writing => {
-            format!("EISDIR: illegal operation on a directory, open '{path}'")
-        }
-        ErrorKind::IsADirectory => "EISDIR: illegal operation on a directory, read".to_string(),
+    let (code, text) = match e.kind() {
+        ErrorKind::NotFound => ("ENOENT", "no such file or directory"),
+        ErrorKind::PermissionDenied => ("EACCES", "permission denied"),
+        ErrorKind::AlreadyExists => ("EEXIST", "file already exists"),
+        ErrorKind::NotADirectory => ("ENOTDIR", "not a directory"),
+        ErrorKind::IsADirectory => ("EISDIR", "illegal operation on a directory"),
         _ => return e,
     };
-    std::io::Error::new(e.kind(), message)
+    std::io::Error::new(e.kind(), format!("{code}: {text}, {syscall} '{path}'"))
 }
 
 // ----------------------------------------------------------------- errors
@@ -531,9 +530,14 @@ fn decode(bytes: Vec<u8>) -> String {
 /// `fs.readFileSync(path, "utf8")`; errors read like Node's (ENOENT,
 /// EACCES, EISDIR).
 pub fn read_file_utf8(path: &str) -> std::io::Result<String> {
-    std::fs::read(path)
-        .map(decode)
-        .map_err(|e| node_io_error(e, path, false))
+    std::fs::read(path).map(decode).map_err(|e| {
+        // A folder opens; reading it fails, and Node names no path.
+        if e.kind() == std::io::ErrorKind::IsADirectory {
+            std::io::Error::new(e.kind(), "EISDIR: illegal operation on a directory, read")
+        } else {
+            node_io_error(e, path, "open")
+        }
+    })
 }
 
 /// `fs.readFileSync(0, "utf8")`: all of standard input.
@@ -543,9 +547,38 @@ pub fn read_stdin_utf8() -> std::io::Result<String> {
     Ok(decode(bytes))
 }
 
-/// `fs.writeFileSync(path, content)`.
-pub fn write_file(path: &str, content: &str) -> std::io::Result<()> {
-    std::fs::write(path, content).map_err(|e| node_io_error(e, path, true))
+/// `fs.writeFileSync(path, content)`. Every function here that changes
+/// files has a name of its own starting with `rt_`, which no project name
+/// takes: only functions whose TypeScript code changes files may call them.
+pub fn rt_write_file(path: &str, content: &str) -> std::io::Result<()> {
+    std::fs::write(path, content).map_err(|e| node_io_error(e, path, "open"))
+}
+
+/// `fs.appendFileSync(path, content)`: adds to the end, making the file
+/// when it is missing.
+pub fn rt_append_file(path: &str, content: &str) -> std::io::Result<()> {
+    std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(path)
+        .and_then(|mut file| file.write_all(content.as_bytes()))
+        .map_err(|e| node_io_error(e, path, "open"))
+}
+
+/// `fs.mkdirSync(path)` (`recursive` false) and `fs.mkdirSync(path, {
+/// recursive: true })`, which also makes the missing parents and takes a
+/// folder that exists. Errors read like Node's (`EEXIST: file already
+/// exists, mkdir 'd'`). The folder name Node returns with `recursive` is
+/// outside v1.
+pub fn rt_mkdir(path: &str, recursive: bool) -> std::io::Result<()> {
+    let made = if path.is_empty() {
+        Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+    } else if recursive {
+        std::fs::create_dir_all(path)
+    } else {
+        std::fs::create_dir(path)
+    };
+    made.map_err(|e| node_io_error(e, path, "mkdir"))
 }
 
 /// `fs.existsSync(path)`.
@@ -589,9 +622,75 @@ mod tests {
         let dir = std::env::temp_dir();
         let dir = dir.to_str().unwrap();
         assert_eq!(
-            write_file(dir, "x").unwrap_err().to_string(),
+            rt_write_file(dir, "x").unwrap_err().to_string(),
             format!("EISDIR: illegal operation on a directory, open '{dir}'")
         );
+    }
+
+    /// `appendFileSync` and `mkdirSync`: what Node 26.12.1 did and printed
+    /// for the same calls (paths relative to a fresh folder holding a file
+    /// `f` and a folder `d`; Node prints the path as given).
+    #[test]
+    fn file_changes_act_and_fail_like_node() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().to_str().unwrap();
+        let at = |rel: &str| format!("{base}/{rel}");
+        rt_write_file(&at("f"), "x").unwrap();
+        rt_mkdir(&at("d"), false).unwrap();
+        rt_append_file(&at("a.txt"), "one\n").unwrap();
+        rt_append_file(&at("a.txt"), "two\n").unwrap();
+        assert_eq!(read_file_utf8(&at("a.txt")).unwrap(), "one\ntwo\n");
+        let failed = |e: std::io::Error| e.to_string().replace(&format!("{base}/"), "");
+        for (rel, want) in [
+            (
+                "nope/a.txt",
+                "ENOENT: no such file or directory, open 'nope/a.txt'",
+            ),
+            ("d", "EISDIR: illegal operation on a directory, open 'd'"),
+            ("f/a.txt", "ENOTDIR: not a directory, open 'f/a.txt'"),
+        ] {
+            assert_eq!(
+                failed(rt_append_file(&at(rel), "x").unwrap_err()),
+                want,
+                "{rel}"
+            );
+        }
+        for (rel, recursive, want) in [
+            ("m", false, None),
+            ("d", false, Some("EEXIST: file already exists, mkdir 'd'")),
+            ("f", false, Some("EEXIST: file already exists, mkdir 'f'")),
+            (
+                "p/q",
+                false,
+                Some("ENOENT: no such file or directory, mkdir 'p/q'"),
+            ),
+            ("f/q", false, Some("ENOTDIR: not a directory, mkdir 'f/q'")),
+            ("r/s/t", true, None),
+            ("d", true, None),
+            ("f", true, Some("EEXIST: file already exists, mkdir 'f'")),
+            (
+                "f/q/r",
+                true,
+                Some("ENOTDIR: not a directory, mkdir 'f/q/r'"),
+            ),
+            ("f/q", true, Some("ENOTDIR: not a directory, mkdir 'f/q'")),
+            ("u/v/", true, None),
+        ] {
+            let made = rt_mkdir(&at(rel), recursive);
+            assert_eq!(
+                made.map_err(failed).err().as_deref(),
+                want,
+                "{rel} {recursive}"
+            );
+        }
+        assert!(std::path::Path::new(&at("r/s/t")).is_dir());
+        assert!(std::path::Path::new(&at("u/v")).is_dir());
+        for recursive in [false, true] {
+            assert_eq!(
+                rt_mkdir("", recursive).unwrap_err().to_string(),
+                "ENOENT: no such file or directory, mkdir ''"
+            );
+        }
     }
 
     #[test]

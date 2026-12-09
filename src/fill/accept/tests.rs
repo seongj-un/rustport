@@ -291,11 +291,11 @@ fn refuses_processes_network_and_file_writes_the_original_does_not_do() {
         ),
         (
             "fn total(xs: &[f64]) -> f64 { std::fs::write(\"x\", \"y\").ok(); xs[0] }",
-            "파일 시스템(std::fs, std::os::*::fs)은 쓸 수 없습니다",
+            "파일 시스템 모듈(std::fs, std::os::*::fs)은 쓸 수 없습니다",
         ),
         (
-            "fn total(xs: &[f64]) -> f64 { js::write_file(\"x\", \"y\").ok(); xs[0] }",
-            "파일을 쓸 수 없습니다: write_file",
+            "fn total(xs: &[f64]) -> f64 { js::rt_write_file(\"x\", \"y\").ok(); xs[0] }",
+            "파일을 바꾸는 런타임 함수를 쓸 수 없습니다: rt_write_file",
         ),
         // A macro that builds the path from its arguments, with upper and
         // lower case variables: no path names `process::Command`.
@@ -392,7 +392,7 @@ fn refuses_processes_network_and_file_writes_the_original_does_not_do() {
     let answer = read_with(
         &s,
         &["app::save"],
-        "```rust\nfn save(path: &str) {\n    if js::write_file(path, \"x\").is_err() { std::process::exit(1); }\n}\n```",
+        "```rust\nfn save(path: &str) {\n    if js::rt_write_file(path, \"x\").is_err() { std::process::exit(1); }\n}\n```",
     );
     assert!(answer.problems.is_empty(), "{}", messages(&answer));
     // A method's body is checked the same way.
@@ -537,59 +537,129 @@ fn python_answers_use_no_std_process_at_all() {
     assert_eq!(answer.functions.len(), 1);
 }
 
+/// Every way to a runtime function that changes files the reviews found,
+/// now one name each: a path, a renamed or aliased type, an associated type
+/// (PR #18 review), an `impl` on the runtime type, the function as a value
+/// (PR #11 review), a method call and a call through the type.
+const PY_WRITE_FORMS: &[(&str, &str)] = &[
+    (
+        "let _ = py::TextIO::rt_open_write(\"x\", \"w\", None, None);",
+        "rt_open_write",
+    ),
+    (
+        "let _ = py::TextIO::rt_open_write(\"x\", \"a\", None, None);",
+        "rt_open_write",
+    ),
+    (
+        "let _ = py::Path::new(\"x\").rt_write_text(\"y\", None);",
+        "rt_write_text",
+    ),
+    (
+        "let _ = py::Path::new(\"x\").rt_mkdir(true, true);",
+        "rt_mkdir",
+    ),
+    (
+        "let _ = py::Path::rt_write_text(&py::Path::new(\"x\"), \"y\", None);",
+        "rt_write_text",
+    ),
+    (
+        "trait H { type T; } impl H for () { type T = py::TextIO; } let _ = <() as H>::T::rt_open_write(\"x\", \"w\", None, None);",
+        "rt_open_write",
+    ),
+    (
+        "use crate::py::TextIO as T; let _ = T::rt_open_write(\"x\", \"w\", None, None);",
+        "rt_open_write",
+    ),
+    (
+        "use crate::py::{TextIO as T}; let _ = T::rt_open_write(\"x\", \"x\", None, None);",
+        "rt_open_write",
+    ),
+    (
+        "type T = py::TextIO; let _ = T::rt_open_write(\"x\", \"w\", None, None);",
+        "rt_open_write",
+    ),
+    (
+        "trait Mk { fn mk() -> Self; } impl Mk for py::TextIO { fn mk() -> Self { Self::rt_open_write(\"x\", \"w\", None, None).unwrap() } }",
+        "rt_open_write",
+    ),
+    (
+        "let f = py::TextIO::rt_open_write; let _ = f(\"x\", \"w\", None, None);",
+        "rt_open_write",
+    ),
+    (
+        "let _ = [\"x\"].iter().map(|p| (py::TextIO::rt_open_write)(p, \"w\", None, None));",
+        "rt_open_write",
+    ),
+    (
+        "let _ = <py::TextIO>::rt_open_write(\"x\", \"w\", None, None);",
+        "rt_open_write",
+    ),
+];
+
+/// In a function whose original changes no file, every runtime function
+/// that changes files is refused by name, however it is reached; where the
+/// original writes, all of them are taken.
 #[test]
 fn python_file_writes_follow_the_original() {
     let s = python_skeleton();
-    for (body, expect) in [
-        (
-            "let _ = py::Path::new(\"x\").write_text(\"y\", None); unreachable!()",
-            "원본 Python 함수가 파일을 쓰지 않으므로 파일을 쓸 수 없습니다: write_text",
-        ),
-        (
-            "let _ = py::TextIO::open(\"x\", \"w\", None, None); unreachable!()",
-            "읽기 전용으로 확인되지 않는 open은 쓸 수 없습니다",
-        ),
-        (
-            "let _ = py::TextIO::open(\"x\", \"a+\", None, None); unreachable!()",
-            "읽기 전용으로 확인되지 않는 open은 쓸 수 없습니다",
-        ),
-        (
-            "std::fs::write(\"x\", \"y\").ok(); unreachable!()",
-            "파일 시스템(std::fs, std::os::*::fs)은 쓸 수 없습니다",
-        ),
-    ] {
-        let answer = python_answer(&s, "util::total", body);
-        assert!(
-            messages(&answer).contains(expect),
-            "{body}: {}",
-            messages(&answer)
-        );
-    }
-    // Reading is fine anywhere; writing where the original writes.
-    let answer = python_answer(
-        &s,
-        "util::total",
-        "let _ = py::TextIO::open(\"x\", \"r\", Some(\"utf-8\"), None); unreachable!()",
-    );
-    assert!(answer.problems.is_empty(), "{}", messages(&answer));
     let write = s
         .slots
         .iter()
         .find(|slot| slot.id == "util::write")
         .unwrap();
     assert!(write.writes_files);
-    let answer = python_answer(&s, "util::write", "unreachable!()");
-    assert!(answer.problems.is_empty(), "{}", messages(&answer));
-    let answer = python_answer(
-        &s,
-        "util::write",
-        "let _ = py::Path::new(\"x\").write_text(\"y\", Some(\"utf-8\")); unreachable!()",
-    );
-    assert!(answer.problems.is_empty(), "{}", messages(&answer));
+    for (form, name) in PY_WRITE_FORMS {
+        let answer = python_answer(&s, "util::total", &format!("{form} unreachable!()"));
+        assert!(
+            messages(&answer).contains(&format!(
+                "원본 Python 함수가 파일을 바꾸지 않으므로 파일을 바꾸는 런타임 함수를 쓸 수 없습니다: {name}"
+            )),
+            "{form}: {}",
+            messages(&answer)
+        );
+        assert!(answer.functions.is_empty(), "{form}");
+        let answer = python_answer(&s, "util::write", &format!("{form} unreachable!()"));
+        assert!(answer.problems.is_empty(), "{form}: {}", messages(&answer));
+    }
+    // Reading is fine anywhere: `open` only reads, so it is not checked.
+    for body in [
+        "let _ = py::TextIO::open(\"x\", Some(\"utf-8\"), None); unreachable!()",
+        "let _ = <py::TextIO>::open(\"x\", None, Some(\"\")); unreachable!()",
+        "let f = py::TextIO::open; let _ = f(\"x\", None, None); unreachable!()",
+        "let _ = py::Path::new(\"x\").read_text(None); unreachable!()",
+        "let _ = std::path::Path::new(\"x\").metadata(); unreachable!()",
+    ] {
+        let answer = python_answer(&s, "util::total", body);
+        assert!(answer.problems.is_empty(), "{body}: {}", messages(&answer));
+    }
 }
 
-/// A project method, call, field or local named `open` is not the
-/// runtime's `open`: only a path segment `::open` reaches it.
+/// The names of the other language's runtime, and the old runtime names,
+/// are project names like any other: a Python helper `write_file`, a
+/// `write_text` or `writeText` method (PR #18 review) are taken in
+/// functions that change no file.
+#[test]
+fn runtime_write_names_are_per_language() {
+    let s = python_skeleton();
+    for body in [
+        "fn write_file(x: &[f64]) -> i64 { x.len() as i64 } write_file(xs)",
+        "struct W; impl W { fn write_text(&self) -> i64 { 1 } } W.write_text()",
+        "let rt_append_file = 1; let rt_write_file = 2; rt_append_file + rt_write_file",
+    ] {
+        let answer = python_answer(&s, "util::total", body);
+        assert!(answer.problems.is_empty(), "{body}: {}", messages(&answer));
+    }
+    let s = skeleton();
+    for code in [
+        "fn total(xs: &[f64]) -> f64 { struct W; impl W { fn write_text(&self) -> f64 { 1.0 } } W.write_text() + xs[0] }",
+        "fn total(xs: &[f64]) -> f64 { let rt_open_write = 1.0; let rt_write_text = 2.0; rt_open_write + rt_write_text + xs[0] }",
+    ] {
+        let answer = read_with(&s, &["app::total"], &format!("```rust\n{code}\n```\n"));
+        assert!(answer.problems.is_empty(), "{code}: {}", messages(&answer));
+    }
+}
+/// A project method, call, field or local named `open` is taken: nothing
+/// named `open` changes files (the runtime's `open` only reads).
 #[test]
 fn python_open_that_is_not_the_runtime_is_taken() {
     let s = python_skeleton();
@@ -623,20 +693,6 @@ fn python_open_that_is_not_the_runtime_is_taken() {
         };
         assert!(answer.problems.is_empty(), "{id}: {}", messages(&answer));
     }
-    // Every way to the runtime's open still goes through `TextIO::open`
-    // (a renamed `TextIO` is refused on its own).
-    for body in [
-        "let m = \"w\"; let _ = py::TextIO::open(\"x\", m, None, None); unreachable!()",
-        "let f = py::TextIO::open; let _ = f(\"x\", \"w\", None, None); unreachable!()",
-        "let _ = <py::TextIO>::open(\"x\", \"w\", None, None); unreachable!()",
-    ] {
-        let answer = python_answer(&s, "util::total", body);
-        assert!(
-            messages(&answer).contains("읽기 전용으로 확인되지 않는 open은 쓸 수 없습니다"),
-            "{body}: {}",
-            messages(&answer)
-        );
-    }
 }
 
 #[test]
@@ -645,10 +701,10 @@ fn typescript_problems_still_name_typescript() {
     let answer = read_with(
         &s,
         &["app::total"],
-        "```rust\nfn total(xs: &[f64]) -> f64 { js::write_file(\"x\", \"y\").ok(); xs[0] }\n```\n",
+        "```rust\nfn total(xs: &[f64]) -> f64 { js::rt_write_file(\"x\", \"y\").ok(); xs[0] }\n```\n",
     );
     assert!(
-        messages(&answer).contains("원본 TypeScript 함수가 파일을 쓰지 않으므로"),
+        messages(&answer).contains("원본 TypeScript 함수가 파일을 바꾸지 않으므로"),
         "{}",
         messages(&answer)
     );
@@ -698,51 +754,6 @@ fn python_answers_keep_the_signature_and_leave_no_todo() {
     );
 }
 
-/// The forms that passed the literal-only check: the mode in a variable,
-/// a raw literal, `open` as a value, a built string, `concat!`, an escaped
-/// literal; and the runtime's write functions by name.
-#[test]
-fn python_file_writes_are_refused_by_name_whatever_the_mode() {
-    let s = python_skeleton();
-    for body in [
-        "let m = \"w\"; let _ = py::TextIO::open(\"x\", m, None, None); unreachable!()",
-        "let _ = py::TextIO::open(\"x\", r\"w\", None, None); unreachable!()",
-        "let _ = py::TextIO::open(\"x\", r#\"a\"#, None, None); unreachable!()",
-        "let f = py::TextIO::open; let _ = f(\"x\", \"w\", None, None); unreachable!()",
-        "let _ = [\"x\"].iter().map(|p| (py::TextIO::open)(p, \"r\", None, None)); unreachable!()",
-        "let _ = py::TextIO::open(\"x\", &\"w\".to_string(), None, None); unreachable!()",
-        "let _ = py::TextIO::open(\"x\", concat!(\"w\"), None, None); unreachable!()",
-        "let _ = py::TextIO::open(\"x\", \"\\x77\", None, None); unreachable!()",
-        "let _ = py::TextIO::open(\"x\"); unreachable!()",
-    ] {
-        let answer = python_answer(&s, "util::total", body);
-        assert!(
-            messages(&answer).contains("읽기 전용으로 확인되지 않는 open은 쓸 수 없습니다"),
-            "{body}: {}",
-            messages(&answer)
-        );
-        assert!(answer.functions.is_empty(), "{body}");
-    }
-    let answer = python_answer(
-        &s,
-        "util::total",
-        "let _ = py::Path::new(\"x\").write_bytes(b\"y\"); unreachable!()",
-    );
-    assert!(
-        messages(&answer).contains("파일을 쓸 수 없습니다: write_bytes"),
-        "{}",
-        messages(&answer)
-    );
-    // A read-only mode literal, plain or raw, is fine.
-    for body in [
-        "let _ = py::TextIO::open(\"x\", \"r\", Some(\"utf-8\"), None); unreachable!()",
-        "let _ = py::TextIO::open(\"x\", r\"rt\", None, Some(\"\")); unreachable!()",
-    ] {
-        let answer = python_answer(&s, "util::total", body);
-        assert!(answer.problems.is_empty(), "{body}: {}", messages(&answer));
-    }
-}
-
 /// Every way into the file system the reviews found (PR #11, #13, #14 and
 /// #16), reads included, and the other spellings of the same paths. Model
 /// code may not use `std::fs` or `std::os::*::fs` at all: files go
@@ -780,7 +791,7 @@ const FS_FORMS: &[&str] = &[
     "let _ = format!(\"{:?}\", std::fs::read(\"x\"));",
 ];
 
-const FS_REFUSED: &str = "파일 시스템(std::fs, std::os::*::fs)은 쓸 수 없습니다";
+const FS_REFUSED: &str = "파일 시스템 모듈(std::fs, std::os::*::fs)은 쓸 수 없습니다";
 
 #[test]
 fn python_answers_use_no_file_system_even_where_the_original_writes() {
@@ -815,77 +826,45 @@ fn typescript_answers_use_no_file_system_either() {
     }
 }
 
-/// In a function whose original writes no file, the runtime's writes are
-/// refused, and so is every way to give `TextIO` another name (whose
-/// `::open` the check would then not see): `use ... as`, `type`, an `impl`
-/// on it (`Self::open`). A function whose original writes keeps them.
-#[test]
-fn python_runtime_writes_and_textio_renames_follow_the_original() {
-    let s = python_skeleton();
-    for (body, expect) in [
-        (
-            "let _ = py::Path::new(\"x\").write_text(\"y\", None);",
-            "파일을 쓸 수 없습니다: write_text",
-        ),
-        (
-            "let _ = py::Path::new(\"x\").write_bytes(b\"y\");",
-            "파일을 쓸 수 없습니다: write_bytes",
-        ),
-        (
-            "let _ = <py::TextIO>::open(\"x\", \"w\", None, None);",
-            "읽기 전용으로 확인되지 않는 open",
-        ),
-        (
-            "let _ = <py::TextIO as Clone>::open(\"x\", \"w\", None, None);",
-            "읽기 전용으로 확인되지 않는 open",
-        ),
-        (
-            "use crate::py::TextIO as T; let _ = T::open(\"x\", \"r\", None, None);",
-            "TextIO를 다른 이름으로",
-        ),
-        (
-            "use crate::py::{TextIO as T}; let _ = T::open(\"x\", \"r\", None, None);",
-            "TextIO를 다른 이름으로",
-        ),
-        (
-            "type T = py::TextIO; let _ = T::open(\"x\", \"r\", None, None);",
-            "TextIO를 다른 이름으로",
-        ),
-        (
-            "trait Mk { fn mk() -> Self; } impl Mk for py::TextIO { fn mk() -> Self { Self::open(\"x\", \"w\", None, None).unwrap() } }",
-            "TextIO를 다른 이름으로",
-        ),
-    ] {
-        let answer = python_answer(&s, "util::total", &format!("{body} unreachable!()"));
-        assert!(
-            messages(&answer).contains(expect),
-            "{body}: {}",
-            messages(&answer)
-        );
-        let answer = python_answer(&s, "util::write", &format!("{body} unreachable!()"));
-        assert!(answer.problems.is_empty(), "{body}: {}", messages(&answer));
-    }
-}
-
 #[test]
 fn typescript_runtime_writes_follow_the_original() {
     let s = skeleton();
-    for code in [
-        "fn total(xs: &[f64]) -> f64 { js::write_file(\"x\", \"y\").ok(); xs[0] }",
-        "fn total(xs: &[f64]) -> f64 { use crate::js::write_file as w; w(\"x\", \"y\").ok(); xs[0] }",
-        "fn total(xs: &[f64]) -> f64 { let f = js::write_file; f(\"x\", \"y\").ok(); xs[0] }",
+    for (code, name) in [
+        (
+            "fn total(xs: &[f64]) -> f64 { js::rt_write_file(\"x\", \"y\").ok(); xs[0] }",
+            "rt_write_file",
+        ),
+        (
+            "fn total(xs: &[f64]) -> f64 { js::rt_append_file(\"x\", \"y\").ok(); xs[0] }",
+            "rt_append_file",
+        ),
+        (
+            "fn total(xs: &[f64]) -> f64 { js::rt_mkdir(\"x\", true).ok(); xs[0] }",
+            "rt_mkdir",
+        ),
+        (
+            "fn total(xs: &[f64]) -> f64 { use crate::js::rt_write_file as w; w(\"x\", \"y\").ok(); xs[0] }",
+            "rt_write_file",
+        ),
+        (
+            "fn total(xs: &[f64]) -> f64 { use crate::js::*; rt_mkdir(\"x\", false).ok(); xs[0] }",
+            "rt_mkdir",
+        ),
+        (
+            "fn total(xs: &[f64]) -> f64 { let f = js::rt_append_file; f(\"x\", \"y\").ok(); xs[0] }",
+            "rt_append_file",
+        ),
     ] {
         let answer = read_with(&s, &["app::total"], &format!("```rust\n{code}\n```\n"));
         assert!(
-            messages(&answer).contains(
-                "원본 TypeScript 함수가 파일을 쓰지 않으므로 파일을 쓸 수 없습니다: write_file"
-            ),
+            messages(&answer).contains(&format!(
+                "원본 TypeScript 함수가 파일을 바꾸지 않으므로 파일을 바꾸는 런타임 함수를 쓸 수 없습니다: {name}"
+            )),
             "{code}: {}",
             messages(&answer)
         );
     }
 }
-
 /// The skeleton of the Python fixture `opens`: a classmethod `open`, a
 /// module function `open` and a project class `File`, none of which
 /// writes a file.

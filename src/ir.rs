@@ -461,6 +461,12 @@ pub enum Type {
     },
 }
 
+/// The `construct` of an [`Unsupported`] entry for a call that changes
+/// files in a way no runtime function does (`file operation outside the v1
+/// range (unlinkSync)`): both frontends write it, and `convert` stops
+/// before any model call when one is there.
+pub const FILE_OPERATION_OUTSIDE_V1: &str = "file operation outside the v1 range";
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Unsupported {
