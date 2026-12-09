@@ -702,21 +702,46 @@ impl Reader<'_> {
         // with the default mode, which no case output shows. (C writes
         // octal as `0644`, read here as decimal: not checked.)
         // Only what the `rt_` calls get counts (a stray `384` elsewhere
-        // does not), and a mode the original gives by a constant's name
-        // (`{ mode: FILE_MODE }`) needs that name there (issue #31).
+        // does not), and a mode the original gives by a name (`{ mode:
+        // FILE_MODE }`, issue #31; TypeScript also `{ mode: fileMode }` and
+        // `{ mode }`, issue #35) needs that name there, compared without
+        // case or `_` (`fileMode` is `file_mode` in Rust). An options
+        // object the function passes whole (`OPTS` with `const OPTS = {
+        // mode: 0o600 }`) needs its name or every mode it gives.
         if slot.writes_files && !self.ask.skeleton.is_c() {
+            let ts = !self.ask.skeleton.is_python();
             let (given, names) = rt_call_arguments(tokens.clone());
+            let keys: BTreeSet<String> = names.iter().map(|n| mode_key(n)).collect();
             for mode in original_modes(&slot.ts_source).difference(&given) {
                 problems.push(format!(
                     "원본 {} 함수가 권한 {mode:#o}를 주는데 응답에 그 값이 없습니다. rt_ 함수의 mode 인자로 Some({mode:#o})를 넘겨 주세요",
                     self.lang()
                 ));
             }
-            for name in original_mode_names(&slot.ts_source).difference(&names) {
-                problems.push(format!(
-                    "원본 {} 함수가 권한을 상수 {name}로 주는데 응답의 rt_ 호출 인자에 {name}가 없습니다. rt_ 함수의 mode 인자로 Some({name})를 넘겨 주세요",
-                    self.lang()
-                ));
+            for name in original_mode_names(&slot.ts_source, ts) {
+                if !keys.contains(&mode_key(&name)) {
+                    problems.push(format!(
+                        "원본 {} 함수가 권한을 {name}로 주는데 응답의 rt_ 호출 인자에 {name}가 없습니다. rt_ 함수의 mode 인자로 Some({name})를 넘겨 주세요",
+                        self.lang()
+                    ));
+                }
+            }
+            for (constant, modes, mode_names) in mode_constants(self.ask.skeleton, slot, ts) {
+                let whole = keys.contains(&mode_key(constant));
+                let each = modes.is_subset(&given)
+                    && mode_names.iter().all(|n| keys.contains(&mode_key(n)));
+                if !whole && !each {
+                    let what: Vec<String> = modes
+                        .iter()
+                        .map(|m| format!("{m:#o}"))
+                        .chain(mode_names.iter().cloned())
+                        .collect();
+                    problems.push(format!(
+                        "원본 {} 함수가 넘기는 옵션 {constant}가 권한 {}를 주는데 응답의 rt_ 호출 인자에 그 값이 없습니다. rt_ 함수의 mode 인자로 넘겨 주세요",
+                        self.lang(),
+                        what.join(", ")
+                    ));
+                }
             }
         }
         if !problems.is_empty() {
@@ -1331,18 +1356,45 @@ fn original_modes(source: &str) -> BTreeSet<u64> {
     found
 }
 
-/// The constants the original gives as permission bits by name: a
-/// SCREAMING_CASE name right after `mode:` or `mode=` (`{ mode: FILE_MODE
-/// }`, `mkdir(mode=DIR_MODE)`, `perms.FILE_MODE` by its last part). Other
-/// names are left out: `mode: number` is a type, and Python's `open(p,
-/// mode=m)` takes an open mode, not permission bits (issue #31).
-fn original_mode_names(source: &str) -> BTreeSet<String> {
+/// The names the original gives permission bits by: a SCREAMING_CASE name
+/// right after `mode:` or `mode=` (`{ mode: FILE_MODE }`,
+/// `mkdir(mode=DIR_MODE)`, `perms.FILE_MODE` by its last part, issue #31).
+/// TypeScript (`ts`) also a camelCase name (`{ mode: fileMode }`) and the
+/// shorthand `{ mode }`, whose name is `mode` (issue #35). Left out: a
+/// type (`mode: number`, `mode: Mode`), and Python's lowercase names
+/// (`open(p, mode=m)` takes an open mode, not permission bits).
+fn original_mode_names(source: &str, ts: bool) -> BTreeSet<String> {
+    const TYPE_WORDS: [&str; 12] = [
+        "number",
+        "string",
+        "boolean",
+        "any",
+        "unknown",
+        "bigint",
+        "never",
+        "object",
+        "void",
+        "undefined",
+        "null",
+        "symbol",
+    ];
     let bytes = source.as_bytes();
     let mut found = BTreeSet::new();
     for (i, _) in source.match_indices("mode") {
         let before = i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        if before {
+            continue;
+        }
         let rest = source[i + 4..].trim_start();
-        if before || !(rest.starts_with(':') || rest.starts_with('=')) || rest.starts_with("==") {
+        let after = source[..i].trim_end();
+        if ts
+            && (rest.starts_with(',') || rest.starts_with('}'))
+            && (after.ends_with('{') || after.ends_with(','))
+        {
+            found.insert("mode".to_string());
+            continue;
+        }
+        if !(rest.starts_with(':') || rest.starts_with('=')) || rest.starts_with("==") {
             continue;
         }
         let value = rest[1..].trim_start();
@@ -1350,15 +1402,59 @@ fn original_mode_names(source: &str) -> BTreeSet<String> {
             .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.'))
             .unwrap_or(value.len());
         let name = value[..end].rsplit('.').next().unwrap_or("");
+        let word = name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
         let screaming = name.starts_with(|c: char| c.is_ascii_uppercase())
             && name
                 .chars()
                 .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
-        if screaming {
+        let camel = ts
+            && word
+            && name.starts_with(|c: char| c.is_ascii_lowercase())
+            && !TYPE_WORDS.contains(&name);
+        if screaming || camel {
             found.insert(name.to_string());
         }
     }
     found
+}
+
+/// A name as the mode checks compare it: without case and `_`, so the
+/// original's `fileMode` and `FILE_MODE` match Rust's `file_mode` (issue
+/// #35).
+fn mode_key(name: &str) -> String {
+    name.chars()
+        .filter(|c| *c != '_')
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+/// The project constants a function names whose source gives permission
+/// bits (`const OPTS = { mode: 0o600 }`, passed whole as
+/// `writeFileSync(p, d, OPTS)`, issue #35): (name, modes, mode names).
+fn mode_constants<'s>(
+    skeleton: &'s Skeleton,
+    slot: &Slot,
+    ts: bool,
+) -> Vec<(&'s str, BTreeSet<u64>, BTreeSet<String>)> {
+    let words: BTreeSet<&str> = slot
+        .ts_source
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))
+        .filter(|w| !w.is_empty())
+        .collect();
+    skeleton
+        .slots
+        .iter()
+        .filter(|s| {
+            s.id != slot.id
+                && matches!(s.kind, SlotKind::Constant | SlotKind::SharedConstant)
+                && words.contains(s.ts_name.as_str())
+        })
+        .filter_map(|s| {
+            let modes = original_modes(&s.ts_source);
+            let names = original_mode_names(&s.ts_source, ts);
+            (!modes.is_empty() || !names.is_empty()).then_some((s.ts_name.as_str(), modes, names))
+        })
+        .collect()
 }
 
 /// What the answer's `rt_` calls get as arguments (`js::rt_write_file(p,
