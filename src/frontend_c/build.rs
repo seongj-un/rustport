@@ -17,9 +17,13 @@ use serde_json::Value;
 
 use super::clang::{self, Walker};
 use super::ctype::{self, Base, CType};
+// `FILE_OPERATION_OUTSIDE_V1`: a call that changes files in a way no
+// runtime function does (`remove`, `rename`, `fopen` with `r+`); `convert`
+// stops on it before any model call, as for Python and TypeScript.
 use crate::ir::{
-    EnumDecl, EnumMember, Field, Function, Import, ImportedName, Interface, Item, Module, Param,
-    Program, SCHEMA_VERSION, Snippet, Span, Type, TypeAlias, Unsupported,
+    EnumDecl, EnumMember, FILE_OPERATION_OUTSIDE_V1, Field, Function, Import, ImportedName,
+    Interface, Item, Module, Param, Program, SCHEMA_VERSION, Snippet, Span, Type, TypeAlias,
+    Unsupported,
 };
 
 /// One `.c` file's syntax tree.
@@ -28,12 +32,6 @@ pub struct Unit {
     pub file: String,
     pub ast: Value,
 }
-
-/// The construct text of a call that changes files in a way no runtime
-/// function does (`remove`, `rename`, `fopen` with `r+`): `convert` stops
-/// on it before any model call. The same text as the Python and
-/// TypeScript frontends use (issue #19).
-pub const FILE_OPERATION_OUTSIDE_V1: &str = "file operation outside the v1 range";
 
 /// The headers of the C11 standard library.
 const STANDARD_HEADERS: &[&str] = &[
@@ -323,6 +321,7 @@ impl Builder<'_> {
                 clang::kind(decl.node),
                 "FunctionDecl" | "VarDecl" | "TypedefDecl"
             ) && let Some(name) = clang::name(decl.node)
+                && !names_its_struct(decl.node, name)
             {
                 ordinary.insert((module, name.to_string()));
             }
@@ -344,6 +343,7 @@ impl Builder<'_> {
                                 module: module.clone(),
                                 item,
                             });
+                            unnamed = None;
                         }
                         None => unnamed = Some((module.clone(), node_id(node))),
                     }
@@ -367,25 +367,24 @@ impl Builder<'_> {
                         continue;
                     };
                     let text = clang::qual_type(node).map(|(q, _)| q).unwrap_or("");
-                    if text.contains("(unnamed struct") || text.contains("(anonymous struct") {
-                        if unnamed.is_some() {
-                            // `typedef struct { ... } point;`: the struct
-                            // is the item, named by the typedef.
-                            self.structs.entry(name.to_string()).or_insert(Place {
-                                module: module.clone(),
-                                item: name.to_string(),
-                            });
-                            self.typedef_structs
-                                .insert(name.to_string(), name.to_string());
-                        }
-                    } else if let Some(CType::Base {
-                        name: Base::Struct(tag),
-                        ..
-                    }) = ctype::parse(text)
-                        && tag == name
-                    {
+                    let anonymous =
+                        text.contains("(unnamed struct") || text.contains("(anonymous struct");
+                    if (anonymous || names_its_struct(node, name)) && unnamed.is_some() {
+                        // `typedef struct { ... } point;` (clang may print
+                        // its type as `struct point`): the struct just
+                        // before is the item, named by the typedef.
+                        self.structs.entry(name.to_string()).or_insert(Place {
+                            module: module.clone(),
+                            item: name.to_string(),
+                        });
+                        self.typedef_structs
+                            .insert(name.to_string(), name.to_string());
+                    } else if names_its_struct(node, name) {
                         // `typedef struct point point;`: the struct alone.
-                        self.typedef_structs.insert(name.to_string(), tag);
+                        self.typedef_structs
+                            .insert(name.to_string(), name.to_string());
+                    } else if anonymous {
+                        // An unnamed struct that is not just before.
                     } else {
                         self.typedefs.entry(name.to_string()).or_insert(Place {
                             module: module.clone(),
@@ -839,6 +838,17 @@ fn builtin_type(name: &str) -> Type {
         "_Bool" => Type::Boolean,
         other => Type::Other { text: other.into() },
     }
+}
+
+/// A typedef whose type is the struct of the same name (`typedef struct
+/// point point;`): one item, the struct.
+fn names_its_struct(node: &Value, name: &str) -> bool {
+    clang::kind(node) == "TypedefDecl"
+        && clang::qual_type(node)
+            .and_then(|(q, _)| ctype::parse(q))
+            .is_some_and(
+                |t| matches!(t, CType::Base { name: Base::Struct(tag), .. } if tag == name),
+            )
 }
 
 fn tag_used(node: &Value) -> &str {

@@ -627,10 +627,80 @@ fn typescript_method_names_are_renamed_like_values() {
 }
 
 /// Every runtime function that changes files (its body opens for writing,
-/// makes, removes, renames or copies) has an `rt_` name, is public, and is
-/// on the list the answer check refuses; every `rt_` function is on it.
+/// makes, removes, renames, copies or links) has an `rt_` name, is public,
+/// and is on the list the answer check refuses; every `rt_` function is
+/// on it; and no other function calls an `rt_` function, so a function
+/// without the name cannot change files through one. For the JavaScript,
+/// Python and C runtimes.
 #[test]
 fn runtime_functions_that_change_files_are_the_listed_rt_names() {
+    let py: Vec<&str> = RUNTIME_PY.iter().map(|(_, text)| *text).collect();
+    for (sources, list) in [
+        (vec![RUNTIME_JS], RUNTIME_JS_WRITES),
+        (py, RUNTIME_PY_WRITES),
+        (vec![RUNTIME_C], RUNTIME_C_WRITES),
+    ] {
+        let (problems, rt) = rt_invariant(&sources);
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(
+            rt,
+            list.iter().map(|s| s.to_string()).collect::<BTreeSet<_>>()
+        );
+    }
+}
+
+/// The invariant check finds each form it lists in a function without the
+/// `rt_` name, a private `rt_` function, and an `rt_` call from a function
+/// without the name (public or private).
+#[test]
+fn the_rt_invariant_sees_every_listed_form() {
+    for (code, want) in [
+        (
+            "pub fn a(p: &str) { let _ = std::fs::File::options().write(true).open(p); }",
+            "a changes files",
+        ),
+        (
+            "pub fn a(p: &str) { let _ = std::fs::DirBuilder::new().create(p); }",
+            "a changes files",
+        ),
+        (
+            "pub fn a(p: &str) { let _ = std::fs::hard_link(p, \"b\"); }",
+            "a changes files",
+        ),
+        (
+            "pub fn a(p: &str) { let _ = std::os::unix::fs::symlink(p, \"b\"); }",
+            "a changes files",
+        ),
+        (
+            "pub fn a(p: &str) { let _ = std::fs::OpenOptions::new().append(true).open(p); }",
+            "a changes files",
+        ),
+        ("fn rt_a(p: &str) {}", "rt_a is not public"),
+        (
+            "pub fn rt_w(p: &str) {} pub fn a(p: &str) { rt_w(p) }",
+            "a calls an rt_ function",
+        ),
+        (
+            "pub fn rt_w(p: &str) {} fn helper(p: &str) { rt_w(p) } pub fn a(p: &str) { helper(p) }",
+            "helper calls an rt_ function",
+        ),
+        (
+            "pub struct F; impl F { pub fn rt_w(&self) {} pub fn a(&self) { self.rt_w() } }",
+            "a calls an rt_ function",
+        ),
+    ] {
+        let (problems, _) = rt_invariant(&[code]);
+        assert!(problems.iter().any(|p| p == want), "{code}: {problems:?}");
+    }
+    let (problems, rt) =
+        rt_invariant(&["pub fn rt_w(p: &str) { let _ = std::fs::File::create(p); } pub fn a() {}"]);
+    assert!(problems.is_empty(), "{problems:?}");
+    assert_eq!(rt, BTreeSet::from(["rt_w".to_string()]));
+}
+
+/// What is wrong with the `rt_` rule in runtime sources, and the `rt_`
+/// functions they have. Test modules are not looked at.
+fn rt_invariant(sources: &[&str]) -> (Vec<String>, BTreeSet<String>) {
     use quote::ToTokens;
     use syn::visit::Visit;
     struct Fns(Vec<(String, bool, String)>);
@@ -665,26 +735,35 @@ fn runtime_functions_that_change_files_are_the_listed_rt_names() {
         "fs :: rename",
         "fs :: copy",
         "set_permissions",
+        "File :: options",
+        "DirBuilder",
+        "hard_link",
+        "symlink",
     ];
-    let py: Vec<&str> = RUNTIME_PY.iter().map(|(_, text)| *text).collect();
-    for (sources, list) in [
-        (vec![RUNTIME_JS], RUNTIME_JS_WRITES),
-        (py, RUNTIME_PY_WRITES),
-    ] {
-        let mut fns = Fns(Vec::new());
-        for text in sources {
-            fns.visit_file(&syn::parse_file(text).unwrap());
-        }
-        let mut rt = BTreeSet::new();
-        for (name, public, body) in &fns.0 {
-            if CHANGES.iter().any(|c| body.contains(c)) {
-                assert!(name.starts_with("rt_"), "{name} changes files");
-            }
-            if name.starts_with("rt_") {
-                assert!(public, "{name}");
-                rt.insert(name.as_str());
-            }
-        }
-        assert_eq!(rt, list.iter().copied().collect::<BTreeSet<_>>());
+    let mut fns = Fns(Vec::new());
+    for text in sources {
+        fns.visit_file(&syn::parse_file(text).unwrap());
     }
+    assert!(!fns.0.is_empty());
+    let mut problems = Vec::new();
+    let mut rt = BTreeSet::new();
+    for (name, public, body) in &fns.0 {
+        if CHANGES.iter().any(|c| body.contains(c)) && !name.starts_with("rt_") {
+            problems.push(format!("{name} changes files"));
+        }
+        if name.starts_with("rt_") {
+            if !public {
+                problems.push(format!("{name} is not public"));
+            }
+            rt.insert(name.clone());
+        } else if body
+            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .any(|word| word.starts_with("rt_"))
+        {
+            // Public or not: a private helper calling an `rt_` function
+            // would let a public one reach it.
+            problems.push(format!("{name} calls an rt_ function"));
+        }
+    }
+    (problems, rt)
 }
