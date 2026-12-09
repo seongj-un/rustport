@@ -297,6 +297,37 @@ fn review_shapes_match_their_snapshot() {
     assert_eq!(params, ["both"]);
 }
 
+/// Shapes from the PR #10 and #11 reviews (`tests/fixtures/py/followup`).
+#[test]
+fn followup_shapes_match_their_snapshot() {
+    let program = check_snapshot("followup");
+    let throws = |name: &str| function(&program, "main.py", name).throws;
+    // `d[k] += n` reads `d[k]` first: KeyError, which `restock` catches.
+    assert!(throws("add"), "add");
+    assert!(!throws("restock"), "restock");
+    // Division by a non-zero number literal cannot raise; by a variable
+    // it can (some handler names ZeroDivisionError).
+    assert!(!throws("half") && !throws("halve"), "half, halve");
+    assert!(throws("per") && !throws("safe_per"), "per, safe_per");
+    // The class of an object a project function or a classmethod returns
+    // comes from its return hint, so `get` (a builtin method name too)
+    // reaches the project method that raises.
+    assert!(throws("first_item"), "first_item");
+    assert!(throws("setting"), "setting");
+    // A dataclass's generated __init__ takes the fields its body declares;
+    // what __post_init__ or other methods assign are fields, not
+    // parameters.
+    let order = match program.item("store.py", "Order") {
+        Some(Item::Class(c)) => c.clone(),
+        other => panic!("Order: {other:?}"),
+    };
+    let ctor = order.constructor.as_ref().unwrap();
+    let params: Vec<&str> = ctor.params.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(params, ["qty", "price"]);
+    let fields: Vec<&str> = order.fields.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(fields, ["qty", "price", "total", "cache"]);
+}
+
 /// A link to a file or a folder stops the frontend, as in the TypeScript
 /// one; the file it points to is never read into the program.
 #[test]
