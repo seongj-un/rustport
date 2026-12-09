@@ -19,7 +19,9 @@ use quote::ToTokens;
 use syn::ext::IdentExt;
 
 use crate::crate_check::{self, ALLOWED_CRATES, ALLOWED_PROCESS_ITEMS};
-use crate::skeleton::{Filled, Skeleton, Slot, SlotKind, slice_lines};
+use crate::skeleton::{
+    Filled, RUNTIME_JS_WRITES, RUNTIME_PY_WRITES, Skeleton, Slot, SlotKind, slice_lines,
+};
 
 /// Path roots every module may use besides the allowed crates and the
 /// crate's own modules.
@@ -40,11 +42,6 @@ const NETWORK_NAMES: &[&str] = &[
     "UnixListener",
     "UnixDatagram",
 ];
-/// The runtimes' functions that write files: `js::write_file`,
-/// `py::Path::write_text` (and `write_bytes` for a runtime that grows it).
-/// Model code reaches files only through the runtimes (no `std::fs`), so
-/// these and a writing `py::TextIO::open` are every write it can make.
-const RUNTIME_WRITE_NAMES: &[&str] = &["write_file", "write_text", "write_bytes"];
 
 /// Why part of an answer was not taken.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -769,9 +766,14 @@ impl Reader<'_> {
                 w if NETWORK_NAMES.contains(&w) => {
                     problems.insert(format!("네트워크를 쓸 수 없습니다: {w}"));
                 }
-                w if !writes_files && RUNTIME_WRITE_NAMES.contains(&w) => {
+                // The runtime's functions that change files, by name: in a
+                // path, a `use`, after a renamed or associated type, as a
+                // method or as a value. They are the only way model code
+                // changes files (no `std::fs`), and no project name takes
+                // them (`names::value`).
+                w if !writes_files && self.runtime_writes().contains(&w) => {
                     problems.insert(format!(
-                        "원본 {} 함수가 파일을 쓰지 않으므로 파일을 쓸 수 없습니다: {w}",
+                        "원본 {} 함수가 파일을 바꾸지 않으므로 파일을 바꾸는 런타임 함수를 쓸 수 없습니다: {w}",
                         self.lang()
                     ));
                 }
@@ -807,14 +809,6 @@ impl Reader<'_> {
         }
         if self.ask.skeleton.is_python() {
             python_process(&flat, &mut problems);
-            if !writes_files {
-                python_file_writes(&tokens_for_writes, &mut problems);
-                for what in textio_renames(&tokens_for_writes) {
-                    problems.insert(format!(
-                        "원본 Python 함수가 파일을 쓰지 않으므로 런타임 TextIO를 다른 이름으로 부르거나 impl을 더할 수 없습니다(그러면 open 검사가 보지 못합니다): {what}"
-                    ));
-                }
-            }
         }
         // `::name` at the start of a path.
         for (i, token) in flat.iter().enumerate() {
@@ -864,15 +858,24 @@ impl Reader<'_> {
         }
     }
 
+    /// The runtime functions of this language that change files.
+    fn runtime_writes(&self) -> &'static [&'static str] {
+        if self.ask.skeleton.is_python() {
+            RUNTIME_PY_WRITES
+        } else {
+            RUNTIME_JS_WRITES
+        }
+    }
+
     /// Why `std::fs` was refused, with the runtime's way to files.
     fn fs_refused(&self) -> String {
         let runtime = if self.ask.skeleton.is_python() {
-            "py::TextIO::open, py::Path(read_text, write_text, exists, is_file, is_dir)"
+            "py::TextIO::open(읽기), py::TextIO::rt_open_write(w, a, x), py::Path(read_text, exists, is_file, is_dir, rt_write_text, rt_mkdir)"
         } else {
-            "js::read_file_utf8, js::read_stdin_utf8, js::write_file, js::exists"
+            "js::read_file_utf8, js::read_stdin_utf8, js::exists, js::rt_write_file, js::rt_append_file, js::rt_mkdir"
         };
         format!(
-            "파일 시스템(std::fs, std::os::*::fs)은 쓸 수 없습니다. 파일은 런타임으로만 읽고 씁니다: {runtime}"
+            "파일 시스템 모듈(std::fs, std::os::*::fs)은 쓸 수 없습니다. 파일은 런타임으로 읽고 바꿉니다: {runtime}"
         )
     }
 }
@@ -900,110 +903,6 @@ fn python_process(flat: &[Tok], problems: &mut BTreeSet<String>) {
     }
 }
 
-/// In a function whose Python original writes no file: every runtime
-/// `open` ([`runtime_open`]) that is not shown to read
-/// ([`read_only_open`]). The Rust program runs unconfined once converted,
-/// so a write the check cannot rule out is refused. The write functions
-/// (`write_text`) are refused by name in [`Reader::check`].
-fn python_file_writes(tokens: &TokenStream, problems: &mut BTreeSet<String>) {
-    let trees: Vec<TokenTree> = tokens.clone().into_iter().collect();
-    for (i, tree) in trees.iter().enumerate() {
-        match tree {
-            TokenTree::Group(group) => python_file_writes(&group.stream(), problems),
-            TokenTree::Ident(ident) => {
-                let name = ident.to_string();
-                let name = name.strip_prefix("r#").unwrap_or(&name);
-                if name == "open" && runtime_open(&trees, i) && !read_only_open(&trees, i) {
-                    problems.insert(
-                        "원본 Python 함수가 파일을 쓰지 않으므로 읽기 전용으로 확인되지 않는 open은 쓸 수 없습니다: 모드는 \"r\" 같은 문자열 리터럴로 바로 주세요(변수, 함수 값, 만든 문자열, 매크로는 받지 않습니다)"
-                            .to_string(),
-                    );
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-/// Whether the `open` at `trees[i]` is the runtime's: an associated
-/// function of `TextIO` (no `self`, and `use` cannot import it), so the
-/// segment before it is `TextIO` (`py::TextIO::open`, `TextIO::open`), or
-/// a qualified type that names `TextIO` (`<py::TextIO>::open`,
-/// `<py::TextIO as T>::open`). A classmethod `Ledger::open`, a module
-/// function `storage::open`, `Self::open` in a project type's `impl`, a
-/// method call `.open()`, a field or a local are not. Giving `TextIO`
-/// another name or an `impl` would hide it and is refused on its own
-/// ([`textio_renames`]).
-fn runtime_open(trees: &[TokenTree], i: usize) -> bool {
-    let punct = |t: &TokenTree, c: char| matches!(t, TokenTree::Punct(p) if p.as_char() == c);
-    let is_textio = |t: &TokenTree| matches!(t, TokenTree::Ident(id) if id.to_string().trim_start_matches("r#") == "TextIO");
-    if i < 3 || !punct(&trees[i - 1], ':') || !punct(&trees[i - 2], ':') {
-        return false;
-    }
-    if is_textio(&trees[i - 3]) {
-        return true;
-    }
-    if !punct(&trees[i - 3], '>') {
-        return false;
-    }
-    // Back to the `<` that opens the qualified type.
-    let mut depth = 0usize;
-    for j in (0..=i - 3).rev() {
-        let t = &trees[j];
-        let arrow = punct(t, '>') && j > 0 && punct(&trees[j - 1], '-');
-        if punct(t, '>') && !arrow {
-            depth += 1;
-        } else if punct(t, '<') {
-            depth = depth.saturating_sub(1);
-            if depth == 0 {
-                return false;
-            }
-        } else if is_textio(t) {
-            return true;
-        }
-    }
-    false
-}
-
-/// For a function whose Python original writes no file: what gives the
-/// runtime's `TextIO` another name, so its `open` would not follow
-/// `TextIO`: `use ... TextIO as X`, a `type` naming it, and an `impl` on
-/// it (`Self::open` inside).
-fn textio_renames(tokens: &TokenStream) -> Vec<String> {
-    struct Renames(Vec<String>);
-    fn names_textio(tokens: TokenStream) -> bool {
-        let mut flat = Vec::new();
-        flatten(tokens, &mut flat);
-        flat.iter()
-            .any(|t| matches!(t, Tok::Ident(w) if w == "TextIO"))
-    }
-    impl<'ast> syn::visit::Visit<'ast> for Renames {
-        fn visit_use_rename(&mut self, r: &'ast syn::UseRename) {
-            if r.ident.unraw() == "TextIO" {
-                self.0.push(format!("TextIO as {}", r.rename));
-            }
-        }
-        fn visit_item_type(&mut self, t: &'ast syn::ItemType) {
-            if names_textio(t.ty.to_token_stream()) {
-                self.0.push(format!("type {} = ...", t.ident));
-            }
-        }
-        fn visit_item_impl(&mut self, i: &'ast syn::ItemImpl) {
-            if names_textio(i.self_ty.to_token_stream()) {
-                self.0.push("impl ... TextIO".to_string());
-            }
-            syn::visit::visit_item_impl(self, i);
-        }
-    }
-    let mut found = Renames(Vec::new());
-    if let Ok(item) = syn::parse2::<syn::Item>(tokens.clone()) {
-        syn::visit::Visit::visit_item(&mut found, &item);
-    } else if let Ok(item) = syn::parse2::<syn::ImplItem>(tokens.clone()) {
-        syn::visit::Visit::visit_impl_item(&mut found, &item);
-    }
-    found.0
-}
-
 /// Whether a `use` (also in a body or an `impl` block) names a module
 /// `fs` where no `::` follows it (`use std::fs;`, `use std::{fs}`,
 /// `{fs as f}`); `use std::fs::File` is a path the token check sees.
@@ -1024,38 +923,6 @@ fn uses_fs(tokens: &TokenStream) -> bool {
         syn::visit::Visit::visit_impl_item(&mut uses, &item);
     }
     uses.0
-}
-
-/// Whether the `open` at `trees[i]` is a call that only reads: its second
-/// argument (the mode of `py::TextIO::open(path, mode, encoding,
-/// newline)`) is one string literal, plain or raw, whose value is a read
-/// mode (`r`, `rt`, `rb`). Anything else, `open` as a value, a mode in a variable, a built
-/// string or a macro, counts as writing: the check cannot see its value.
-fn read_only_open(trees: &[TokenTree], i: usize) -> bool {
-    let Some(TokenTree::Group(args)) = trees.get(i + 1) else {
-        return false;
-    };
-    if args.delimiter() != Delimiter::Parenthesis {
-        return false;
-    }
-    let mut parts = vec![Vec::new()];
-    for t in args.stream() {
-        match &t {
-            TokenTree::Punct(p) if p.as_char() == ',' => parts.push(Vec::new()),
-            _ => parts.last_mut().unwrap().push(t),
-        }
-    }
-    if parts.last().is_some_and(Vec::is_empty) {
-        parts.pop();
-    }
-    let Some([TokenTree::Literal(lit)]) = parts.get(1).map(Vec::as_slice) else {
-        return false;
-    };
-    let Ok(mode) = syn::parse_str::<syn::LitStr>(&lit.to_string()) else {
-        return false;
-    };
-    let mode = mode.value();
-    mode.contains('r') && mode.len() <= 3 && mode.chars().all(|c| "rbt".contains(c))
 }
 
 /// Problems of every `use` in an item: the item itself when it is one, and
