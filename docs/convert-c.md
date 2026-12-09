@@ -97,7 +97,7 @@ target/debug/rustport convert samples/c/wordstat --out /tmp/wordstat-skel --skel
 결정 4입니다. 고정 파일이고, 생성 크레이트에 그대로 복사합니다. 기대값은 서버 gcc 13.3.0과 glibc 2.39로 C 프로그램 `src/skeleton/runtime_c/c_expected.c`를 컴파일해 뽑았습니다. 결과는 `expected.rs`에 고정되어 있습니다. 입력을 바꾸면 그 파일 첫 주석의 명령으로 다시 만듭니다.
 
 - **출력**
-  - `printf`/`fprintf`/`snprintf`/`format`은 `%d %i %u %ld %lu %zu %x %X %o %c %s %f %e %g %%`를 받습니다. 폭, 정밀도, `*`, `-` `0` `+` 공백 `#` 플래그, `h`/`l`/`ll`/`z` 길이도 받습니다. glibc와 비교한 경우는 90개입니다(반올림, `-0`, `inf`/`nan`, 넘치는 수 포함).
+  - `printf`/`fprintf`/`snprintf`/`format`은 `%d %i %u %ld %lu %zu %x %X %o %c %s %f %e %g %%`를 받습니다. 폭, 정밀도, `*`, `-` `0` `+` 공백 `#` 플래그, `h`/`l`/`ll`/`z` 길이도 받습니다. glibc와 비교한 경우는 87개입니다(반올림, `-0`, `inf`/`nan`, 넘치는 수 포함).
   - 값은 `Arg::Int`(모든 정수와 `char`), `Arg::Double`, `Arg::Str`(바이트)로 넘깁니다. 형식의 길이 지정이 값을 어떤 C 타입으로 읽을지 정하는 것은 C와 같습니다(`%u`에 -1은 `4294967295`).
   - `puts`/`putchar`/`fputs`/`fputc`/`fwrite`도 있습니다.
   - 버퍼링도 glibc와 같습니다. 케이스는 stdout이 터미널이 아닌 상태로 돌기 때문에, stdout은 완전 버퍼링되어 4096바이트마다, `fflush`와 `exit`에서 써집니다. stderr는 버퍼 없이 바로 써집니다. 그래서 둘이 섞이는 순서가 원본과 같습니다.
