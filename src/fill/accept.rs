@@ -712,14 +712,37 @@ impl Reader<'_> {
         // or folder. A name and what the original binds it to (`const
         // mode = 0o600`, `const mode = secret ? 0o600 : 0o644`) stand for
         // each other, and an answer name bound to a literal (`let mode =
-        // 0o600;`) counts as the literal (issue #37).
+        // 0o600;`) counts as the literal (issue #37). A variable in the
+        // options place bound to no object literal (`mkdirSync(d,
+        // dirMode)`, a parameter `perm`) is such a name too (issue #39).
         if slot.writes_files && !self.ask.skeleton.is_c() {
             let ts = !self.ask.skeleton.is_python();
             let (mut given, names) = rt_call_arguments(tokens.clone());
             let answer_bound = answer_int_bindings(tokens.clone());
             given.extend(names.iter().filter_map(|n| answer_bound.get(n).copied()));
             let keys: BTreeSet<String> = names.iter().map(|n| mode_key(n)).collect();
-            let bindings = mode_bindings(&slot.ts_source);
+            let (modes, mut mode_names) = original_mode_requirements(&slot.ts_source, ts);
+            let mut bindings = mode_bindings(&slot.ts_source);
+            if ts {
+                for (variable, values) in ts_option_variables(&slot.ts_source) {
+                    // A project constant is checked as an options constant
+                    // below (`mode_constants`).
+                    let constant = self.ask.skeleton.slots.iter().any(|s| {
+                        matches!(s.kind, SlotKind::Constant | SlotKind::SharedConstant)
+                            && s.ts_name == variable
+                    });
+                    if constant {
+                        continue;
+                    }
+                    let binding = bindings.entry(variable.to_string()).or_default();
+                    for value in values {
+                        let more = expression_binding(value);
+                        binding.literals.extend(more.literals);
+                        binding.names.extend(more.names);
+                    }
+                    mode_names.insert(variable.to_string());
+                }
+            }
             // `name` reaches the call, and the answer binds it to no literal
             // the original does not bind it to.
             let passes_name = |name: &str| {
@@ -742,7 +765,6 @@ impl Reader<'_> {
                         && b.names.iter().all(|n| keys.contains(&mode_key(n)))
                 })
             };
-            let (modes, mode_names) = original_mode_requirements(&slot.ts_source, ts);
             for mode in modes.difference(&given) {
                 let by_name = bindings
                     .iter()
@@ -1425,10 +1447,83 @@ const TS_MODE_CALLS: [(&str, usize); 3] = [
 /// TypeScript: the options argument of every call in [`TS_MODE_CALLS`]
 /// (`{ mode }`, `0o700`), and for a local variable passed there the object
 /// literal it is bound to (`const opts = { mode }; writeFileSync(p, d,
-/// opts)`), braces included.
+/// opts)`), braces included. A variable bound to no object literal is in
+/// [`ts_option_variables`].
 fn ts_option_regions(source: &str) -> Vec<&str> {
-    let bytes = source.as_bytes();
     let mut regions = Vec::new();
+    for (_, argument) in ts_option_arguments(source) {
+        match is_variable(argument) {
+            true => regions.extend(local_object(source, argument)),
+            false => regions.push(argument),
+        }
+    }
+    regions
+}
+
+/// TypeScript: the variables in the options place of [`TS_MODE_CALLS`]
+/// bound to no object literal, with every expression the function binds
+/// each to (issue #39): `dirMode` in `const dirMode = 0o700; mkdirSync(d,
+/// dirMode)`, `opts` bound to `secret ? { mode: 0o700 } : {}`, a parameter
+/// `perm` (no expression). They give the mode by their name. Left out:
+/// value words (`undefined`), a variable bound only to strings (`const
+/// enc = "utf8"`), and a string-typed name passed to a write call (`enc:
+/// BufferEncoding` is an encoding; `mkdirSync` reads a string as a mode).
+fn ts_option_variables(source: &str) -> Vec<(&str, Vec<&str>)> {
+    let mut out: Vec<(&str, Vec<&str>)> = Vec::new();
+    for (call, argument) in ts_option_arguments(source) {
+        if !is_variable(argument)
+            || NOT_NAMES.contains(&argument)
+            || out.iter().any(|(name, _)| *name == argument)
+            || local_object(source, argument).is_some()
+        {
+            continue;
+        }
+        let values = local_values(source, argument);
+        let strings_only = !values.is_empty()
+            && values
+                .iter()
+                .all(|v| expression_binding(v) == Binding::default());
+        let encoding = values.is_empty() && call != "mkdirSync" && string_typed(source, argument);
+        if !strings_only && !encoding {
+            out.push((argument, values));
+        }
+    }
+    out
+}
+
+/// A variable name: word bytes, not a number (`0o700` is word bytes too).
+fn is_variable(text: &str) -> bool {
+    text.bytes().next().is_some_and(|b| !b.is_ascii_digit()) && text.bytes().all(is_word_byte)
+}
+
+/// Whether a TypeScript source gives `name` a string type (`enc: string`,
+/// `encoding?: BufferEncoding`, `e: "utf8"`).
+fn string_typed(source: &str, name: &str) -> bool {
+    let bytes = source.as_bytes();
+    source.match_indices(name).any(|(i, _)| {
+        let end = i + name.len();
+        if (i > 0 && is_word_byte(bytes[i - 1])) || bytes.get(end).is_some_and(|b| is_word_byte(*b))
+        {
+            return false;
+        }
+        let rest = source[end..].trim_start();
+        let rest = rest.strip_prefix('?').unwrap_or(rest).trim_start();
+        let Some(ty) = rest.strip_prefix(':').map(str::trim_start) else {
+            return false;
+        };
+        let end = ty
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))
+            .unwrap_or(ty.len());
+        let word = &ty[..end];
+        matches!(word, "string" | "BufferEncoding") || ty.starts_with(['"', '\''])
+    })
+}
+
+/// The options argument of every call in [`TS_MODE_CALLS`], trimmed, with
+/// the call: `writeFileSync(p, d, { mode })` gives `{ mode }`.
+fn ts_option_arguments(source: &str) -> Vec<(&'static str, &str)> {
+    let bytes = source.as_bytes();
+    let mut arguments = Vec::new();
     for (call, at) in TS_MODE_CALLS {
         for (i, _) in source.match_indices(call) {
             if i > 0 && is_word_byte(bytes[i - 1]) {
@@ -1441,19 +1536,12 @@ fn ts_option_regions(source: &str) -> Vec<&str> {
             let Some(inside) = bracketed(source, source.len() - after.len()) else {
                 continue;
             };
-            let Some(argument) = top_level_items(inside).get(at).map(|a| a.trim()) else {
-                continue;
-            };
-            // A variable, not a number (`0o700` is word bytes too).
-            let variable = argument.bytes().next().is_some_and(|b| !b.is_ascii_digit())
-                && argument.bytes().all(is_word_byte);
-            match variable {
-                true => regions.extend(local_object(source, argument)),
-                false => regions.push(argument),
+            if let Some(argument) = top_level_items(inside).get(at).map(|a| a.trim()) {
+                arguments.push((call, argument));
             }
         }
     }
-    regions
+    arguments
 }
 
 fn is_word_byte(b: u8) -> bool {
@@ -1524,7 +1612,19 @@ fn top_level_items(text: &str) -> Vec<&str> {
 /// The object literal a TypeScript function binds `name` to, braces
 /// included (`const opts = { mode };`, `let o: Options = {...}`), if any.
 fn local_object<'s>(source: &'s str, name: &str) -> Option<&'s str> {
+    local_values(source, name).into_iter().find_map(|value| {
+        let inside = bracketed(value, 0).filter(|_| value.starts_with('{'))?;
+        Some(&value[..inside.len() + 2])
+    })
+}
+
+/// The expressions a TypeScript function binds `name` to in its
+/// declarations (`const opts = secret ? { mode: 0o700 } : {};` gives
+/// `secret ? { mode: 0o700 } : {}`), each up to the `;`, `,`, line end or
+/// closing bracket that ends it, brackets and strings skipped.
+fn local_values<'s>(source: &'s str, name: &str) -> Vec<&'s str> {
     let bytes = source.as_bytes();
+    let mut values = Vec::new();
     for (i, _) in source.match_indices(name) {
         let end = i + name.len();
         if (i > 0 && is_word_byte(bytes[i - 1])) || bytes.get(end).is_some_and(|b| is_word_byte(*b))
@@ -1545,14 +1645,25 @@ fn local_object<'s>(source: &'s str, name: &str) -> Option<&'s str> {
         if rest[..eq].contains([';', '\n']) || rest[eq + 1..].starts_with(['=', '>']) {
             continue;
         }
-        let value = rest[eq + 1..].trim_start();
-        if value.starts_with('{') {
-            let open = source.len() - value.len();
-            let inside = bracketed(source, open)?;
-            return Some(&source[open..open + inside.len() + 2]);
+        let start = source.len() - rest[eq + 1..].trim_start().len();
+        let (mut depth, mut j) = (0usize, start);
+        while j < bytes.len() {
+            match bytes[j] {
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' if depth == 0 => break,
+                b')' | b']' | b'}' => depth -= 1,
+                b';' | b',' | b'\n' if depth == 0 => break,
+                b'"' | b'\'' | b'`' => j = string_end(bytes, j),
+                _ => {}
+            }
+            j += 1;
+        }
+        let value = source[start..j.min(bytes.len())].trim_end();
+        if !value.is_empty() {
+            values.push(value);
         }
     }
-    None
+    values
 }
 
 /// What a source binds one name to: the integer literals and the names in
@@ -1569,17 +1680,6 @@ struct Binding {
 /// 0o700`), with the literals and names of every expression bound to each
 /// (merged when bound more than once). String literals are skipped.
 fn mode_bindings(source: &str) -> BTreeMap<String, Binding> {
-    const NOT_NAMES: [&str; 9] = [
-        "true",
-        "false",
-        "null",
-        "undefined",
-        "None",
-        "True",
-        "False",
-        "this",
-        "new",
-    ];
     let ident = |s: &str| {
         s.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_' || c == '$')
             && s.bytes().all(is_word_byte)
@@ -1601,37 +1701,81 @@ fn mode_bindings(source: &str) -> BTreeMap<String, Binding> {
         if !ident(name) {
             continue;
         }
-        let mut binding = Binding::default();
-        let bytes = right.as_bytes();
-        let mut i = 0;
-        while i < bytes.len() {
-            if matches!(bytes[i], b'"' | b'\'' | b'`') {
-                i = string_end(bytes, i) + 1;
-                continue;
-            }
-            let start = i;
-            while i < bytes.len() && (is_word_byte(bytes[i]) || bytes[i] == b'.') {
-                i += 1;
-            }
-            if i == start {
-                i += 1;
-                continue;
-            }
-            let word = right[start..i].trim_end_matches('.');
-            if let Some(value) = int_value(word) {
-                binding.literals.insert(value);
-            } else if let Some(last) = word.rsplit('.').next()
-                && ident(last)
-                && !NOT_NAMES.contains(&last)
-            {
-                binding.names.insert(last.to_string());
-            }
-        }
+        let binding = words_binding(right);
         let merged = out.entry(name.to_string()).or_default();
         merged.literals.extend(binding.literals);
         merged.names.extend(binding.names);
     }
     out
+}
+
+/// Words that are values, not names (`undefined`, Python `None`).
+const NOT_NAMES: [&str; 9] = [
+    "true",
+    "false",
+    "null",
+    "undefined",
+    "None",
+    "True",
+    "False",
+    "this",
+    "new",
+];
+
+/// The integer literals and names of an expression outside its object
+/// literals (`secret ? 0o600 : 0o644` gives 0o600, 0o644 and `secret`;
+/// `perms.FILE_MODE` gives `FILE_MODE`), string literals skipped.
+fn words_binding(text: &str) -> Binding {
+    let ident = |s: &str| {
+        s.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_' || c == '$')
+            && s.bytes().all(is_word_byte)
+    };
+    let mut binding = Binding::default();
+    let bytes = text.as_bytes();
+    let (mut depth, mut i) = (0usize, 0);
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' | b'\'' | b'`' => {
+                i = string_end(bytes, i) + 1;
+                continue;
+            }
+            b'{' => depth += 1,
+            b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        let start = i;
+        while i < bytes.len() && (is_word_byte(bytes[i]) || bytes[i] == b'.') {
+            i += 1;
+        }
+        if i == start {
+            i += 1;
+            continue;
+        }
+        if depth > 0 {
+            continue;
+        }
+        let word = text[start..i].trim_end_matches('.');
+        if let Some(value) = int_value(word) {
+            binding.literals.insert(value);
+        } else if let Some(last) = word.rsplit('.').next()
+            && ident(last)
+            && !NOT_NAMES.contains(&last)
+        {
+            binding.names.insert(last.to_string());
+        }
+    }
+    binding
+}
+
+/// What an expression bound to an options variable gives (issue #39):
+/// its [`words_binding`], and inside its object literals the permission
+/// values ([`original_modes`]) and names ([`mode_names`]) after `mode:`.
+/// `secret ? { mode: 0o700 } : {}` gives 0o700 and `secret`.
+fn expression_binding(expression: &str) -> Binding {
+    let mut binding = words_binding(expression);
+    binding.literals.extend(original_modes(expression));
+    binding.names.extend(mode_names(expression, true));
+    binding
 }
 
 /// The integer literals the answer binds names to in a statement of
