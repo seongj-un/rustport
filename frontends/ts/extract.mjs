@@ -416,12 +416,12 @@ function fsFunctionName(call) {
   const callee = call.expression;
   const onModule = ts.isPropertyAccessExpression(callee);
   const local = onModule ? callee.expression : callee;
-  if (!ts.isIdentifier(local)) return false;
+  if (!ts.isIdentifier(local)) return undefined;
   const decl = declarationOf(checker.getSymbolAtLocation(local));
-  if (!decl) return false;
+  if (!decl) return undefined;
   let importDecl = decl.parent;
   while (importDecl && !ts.isImportDeclaration(importDecl)) importDecl = importDecl.parent;
-  if (!importDecl) return false;
+  if (!importDecl) return undefined;
   let name;
   if (onModule) name = callee.name.text;
   else if (ts.isImportSpecifier(decl)) name = (decl.propertyName ?? decl.name).text;
