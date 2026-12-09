@@ -576,6 +576,27 @@ fn push_source(out: &mut String, words: &Words, file: &str, source: &str) {
     out.push_str("```\n\n");
 }
 
+/// The source file of a module; for C also its own header (`table.h` of
+/// `table.c`), where its structs' fields are.
+fn push_module_source(
+    out: &mut String,
+    skeleton: &Skeleton,
+    sources: &BTreeMap<String, String>,
+    file: &str,
+) {
+    if let Some(source) = sources.get(file) {
+        push_source(out, words(skeleton), file, source);
+    }
+    if skeleton.is_c()
+        && let Some(stem) = file.strip_suffix(".c")
+    {
+        let header = format!("{stem}.h");
+        if let Some(source) = sources.get(&header) {
+            push_source(out, words(skeleton), &header, source);
+        }
+    }
+}
+
 /// C: c2rust's machine translation of the asked functions, marked as a
 /// reference that must not be copied (stage 3 decision 2). Nothing for
 /// TypeScript and Python, or when c2rust did not run.
@@ -636,18 +657,7 @@ pub fn fill(
         .find(|m| m.name == module)
         .map(|m| m.ts_file.as_str())
         .unwrap_or_default();
-    if let Some(source) = sources.get(ts_file) {
-        push_source(&mut out, words(skeleton), ts_file, source);
-    }
-    // C: the module's own header, with its structs' fields.
-    if skeleton.is_c()
-        && let Some(stem) = ts_file.strip_suffix(".c")
-    {
-        let header = format!("{stem}.h");
-        if let Some(source) = sources.get(&header) {
-            push_source(&mut out, words(skeleton), &header, source);
-        }
-    }
+    push_module_source(&mut out, skeleton, sources, ts_file);
     push_references(&mut out, skeleton, slots);
     push_problems(&mut out, problems);
     let _ = writeln!(
@@ -658,8 +668,43 @@ pub fn fill(
         out.push_str(&describe(slot, words(skeleton)));
         out.push('\n');
     }
+    // C: the module's types the rules left to the model, until written.
+    if skeleton.is_c()
+        && let Some(m) = skeleton.modules.iter().find(|m| m.name == module)
+    {
+        let written = filled.items.get(module);
+        for (c_name, rust) in model_types(&m.header) {
+            let done = written.is_some_and(|items| {
+                items.iter().any(|(key, _)| {
+                    key.split_once(' ')
+                        .is_some_and(|(kind, name)| kind != "impl" && name == rust)
+                })
+            });
+            if !done {
+                let _ = writeln!(
+                    out,
+                    "- type `{rust}` (C `{c_name}`): define it in this answer, `pub` with `pub` fields; the functions of other modules use it through `use crate::{module}::{rust};`."
+                );
+            }
+        }
+    }
     out.push_str("\nReply with one ```rust block holding these functions (methods inside `impl` blocks), plus any helpers they need.\n");
     out
+}
+
+/// C: the types a module's header leaves to the model, from the line the
+/// C rules write for each: (C name with its kind, Rust name).
+fn model_types(header: &str) -> Vec<(String, String)> {
+    header
+        .lines()
+        .filter_map(|line| {
+            let rest = line.strip_prefix("// C `")?;
+            let (c_name, rest) = rest.split_once("` (Rust `")?;
+            let (rust, rest) = rest.split_once("`)")?;
+            rest.starts_with(" is written with the functions")
+                .then(|| (c_name.to_string(), rust.to_string()))
+        })
+        .collect()
 }
 
 /// Asks to fix the functions of one module that do not compile.
@@ -679,9 +724,7 @@ pub fn compile_fix(
         .find(|m| m.name == module)
         .map(|m| m.ts_file.as_str())
         .unwrap_or_default();
-    if let Some(source) = sources.get(ts_file) {
-        push_source(&mut out, words(skeleton), ts_file, source);
-    }
+    push_module_source(&mut out, skeleton, sources, ts_file);
     let _ = write!(
         out,
         "The current src/{module}.rs, with line numbers:\n\n```rust\n{}```\n\n",

@@ -96,6 +96,8 @@ fn c_prompts_hold_the_rules_the_runtime_and_the_source() {
     // The module's header, with the struct's fields.
     assert!(text.contains("C `strbuf.h`:\n\n```c\n"));
     assert!(!text.contains("C `table.h`"));
+    // The type the rules leave to the model is asked for by name.
+    assert!(text.contains("- type `Strbuf` (C `struct strbuf`): define it in this answer"));
     assert!(!text.contains(HEADER));
     if let Some(code) = s.references.get("strbuf::sb_append") {
         // c2rust ran: its translation is in the prompt as given.
@@ -238,4 +240,14 @@ fn a_signature_the_model_writes_reaches_the_modules_that_call_it() {
     let slots = s.module_slots("table");
     let text = prompt::fill(&s, &filled, "table", &sources, &slots, &[]);
     assert!(text.contains("pub fn sb_append(sb: &mut Strbuf, s: &[u8], n: usize) { ... }"));
+    assert!(text.contains("- type `Entry` (C `struct entry`)"));
+    assert!(text.contains("- type `Table` (C `struct table`)"));
+    // Once written, a type is not asked for again.
+    let rest: Vec<_> = s
+        .module_slots("strbuf")
+        .into_iter()
+        .filter(|slot| slot.name != "sb_append")
+        .collect();
+    let text = prompt::fill(&s, &filled, "strbuf", &sources, &rest, &[]);
+    assert!(!text.contains("- type `Strbuf`"), "{text}");
 }
