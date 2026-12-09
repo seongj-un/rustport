@@ -893,7 +893,7 @@ impl Date {
     /// `d.toISOString()` (also `JSON.stringify` of a date):
     /// `2024-01-05T00:00:00.000Z`, years outside 0..=9999 as `+010000` or
     /// `-000001`. An invalid date throws `RangeError: Invalid time value`.
-    pub fn to_iso_string(&self) -> Result<String, JsError> {
+    pub fn to_iso_string(self) -> Result<String, JsError> {
         let Some((y, m, d)) = self.civil() else {
             return Err(JsError::new("RangeError", "Invalid time value"));
         };

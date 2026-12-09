@@ -120,7 +120,8 @@ const MS = [
 ];
 lines.push("/// `new Date(ms)`: getTime, then getUTCFullYear, Month, Date, Day, Hours,");
 lines.push("/// Minutes, Seconds, Milliseconds, then toISOString or its RangeError message.");
-lines.push("pub const DATE_FROM_MS: &[(f64, f64, [f64; 8], Result<&str, &str>)] = &[");
+lines.push("pub type DateCase = (f64, f64, [f64; 8], Result<&'static str, &'static str>);");
+lines.push("pub const DATE_FROM_MS: &[DateCase] = &[");
 for (const ms of MS) {
   const d = new Date(ms);
   const getters = [

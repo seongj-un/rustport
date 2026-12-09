@@ -129,7 +129,8 @@ pub const DATE_UTC: &[([f64; 7], f64)] = &[
 
 /// `new Date(ms)`: getTime, then getUTCFullYear, Month, Date, Day, Hours,
 /// Minutes, Seconds, Milliseconds, then toISOString or its RangeError message.
-pub const DATE_FROM_MS: &[(f64, f64, [f64; 8], Result<&str, &str>)] = &[
+pub type DateCase = (f64, f64, [f64; 8], Result<&'static str, &'static str>);
+pub const DATE_FROM_MS: &[DateCase] = &[
     (0.0_f64, 0.0_f64, [1970.0_f64, 0.0_f64, 1.0_f64, 4.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64], Ok("1970-01-01T00:00:00.000Z")),
     (-1.0_f64, -1.0_f64, [1969.0_f64, 11.0_f64, 31.0_f64, 3.0_f64, 23.0_f64, 59.0_f64, 59.0_f64, 999.0_f64], Ok("1969-12-31T23:59:59.999Z")),
     (1.7_f64, 1.0_f64, [1970.0_f64, 0.0_f64, 1.0_f64, 4.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 1.0_f64], Ok("1970-01-01T00:00:00.001Z")),
