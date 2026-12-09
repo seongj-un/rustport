@@ -6,9 +6,12 @@ PR 3B부터 함수 본문을 모델이 채웁니다. 흐름(채우기, 빌드 �
 
 ```sh
 target/debug/rustport convert samples/c/wordstat --out /tmp/wordstat --target-dir target/convert
-target/debug/rustport convert samples/c/wordstat --out /tmp/wordstat --replay tests/replay/c-wordstat --target-dir target/convert
+# 저장소의 녹화는 c2rust 없이 만들었습니다(CI와 같게). c2rust가 있는 서버에서는 끄고 재생합니다.
+RUSTPORT_C2RUST=/nonexistent/c2rust-transpile target/debug/rustport convert samples/c/wordstat --out /tmp/wordstat --replay tests/replay/c-wordstat --target-dir target/convert
 target/debug/rustport convert samples/c/wordstat --out /tmp/wordstat-skel --skeleton-only --target-dir target/convert
 ```
+
+c2rust의 번역은 프롬프트에 들어가므로 녹화의 키가 됩니다. 그래서 c2rust를 쓰고 만든 녹화는 c2rust 없이 재생되지 않고, 반대도 같습니다. `--record-llm`은 녹화 폴더에 `rustport-recording.json`(프런트엔드와 c2rust 참고를 받은 함수 수)을 남깁니다. `--replay`는 이 파일과 지금 실행의 c2rust 사용 여부가 다르면 아무것도 쓰거나 묻지 않고 사용법 오류(종료 코드 2)로 멈추고, 맞추는 방법(`RUSTPORT_C2RUST`)을 알려 줍니다(issue #35). 이 파일이 없는 녹화(그 전에 만든 것)는 확인하지 않습니다.
 
 ## 단계
 
@@ -165,7 +168,7 @@ target/debug/rustport convert samples/c/wordstat --out /tmp/wordstat-skel --skel
 - **사용자 프롬프트**(모듈마다)
   - 런타임 `crate::c`의 공개 시그니처와 문서
   - 크레이트 개요: 모듈마다 타입, 상수, 시그니처. 모델이 앞에서 쓴 시그니처와 타입도 들어갑니다.
-  - `.c` 파일과 같은 이름의 `.h` 파일, 그리고 그 모듈이 `#include "..."`하는 프로젝트 헤더 전부(각각 한 번). 구조체 필드, 매크로, 프로토타입이 헤더에 있기 때문입니다(issue #35). `convert`가 링크를 따라가지 않고 소스와 같은 상한으로 읽습니다.
+  - `.c` 파일과 같은 이름의 `.h` 파일, 그리고 그 모듈이 `#include "..."`하는 프로젝트 헤더 전부(각각 한 번). 구조체 필드, `#define` 상수의 값, 프로토타입이 헤더에 있기 때문입니다(issue #35). 짝 `.c`가 없는 헤더의 상수(`#define LIMIT 480`)도 그 헤더를 include하는 모듈의 프롬프트에 값과 함께 나옵니다. `convert`가 링크를 따라가지 않고 소스와 같은 상한으로 읽습니다.
   - c2rust를 돌렸으면 물어보는 함수의 기계 번역. "참고일 뿐 복사하지 말 것"이라는 줄 아래에 둡니다.
   - 채울 함수 목록. 규칙이 모델에게 넘긴 타입(`Strbuf` 등)도 "이 응답에서 정의할 것"으로 적고, 응답이 정의하면 다시 묻지 않습니다.
 - **함수 없는 헤더의 타입**(issue #35): 짝 `.c`가 없는 헤더(`types.h`)는 그 자체가 모듈이고, 채울 함수가 없습니다. 그 헤더에 모델이 정의할 타입(포인터 필드가 있는 구조체)이 있으면 그 모듈만의 프롬프트("Write these types of src/types.rs")로 묻습니다. 헤더 모듈은 그것을 include하는 모듈보다 먼저 채우므로, 뒤 모듈의 개요에 그 타입이 나옵니다. 응답이 타입을 빠뜨리면 문제로 돌려 다시 묻고(컴파일 재시도 상한 안), 끝내 없으면 보고서 노트에 남깁니다.

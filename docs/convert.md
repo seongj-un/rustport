@@ -186,6 +186,7 @@ ledger 실제 변환(녹화한 회차)의 보고서에서 목록 일부를 줄�
 {
   "schema_version": 1,
   "package": "ledger",
+  "frontend": "typescript 6.0.3",
   "complete": true,
   "limits": {"max_calls": 40, "compile_retries": 3, "fix_rounds": 3},
   "counts": {"functions": 42, "rules": 1, "llm": 41, "failed": 0},
@@ -210,6 +211,7 @@ ledger 실제 변환(녹화한 회차)의 보고서에서 목록 일부를 줄�
 
 - `complete`: 빌드 성공이고, 실패한 함수(`counts.failed`)가 0개이고, 샘플이면 남긴 크레이트의 케이스 실행이 전부 통과했는지. 어떤 케이스도 부르지 않는 함수가 `todo!()`로 남아도, 샘플이 아닌 프로젝트여도 완료가 아닙니다. 종료 코드 0과 같습니다.
 - `stopped`: 멈춘 이유(상한, 429, 모델 호출 실패, 빌드 전 검사 거절, 규칙의 버그). 없으면 빠집니다.
+- `frontend`, `frontend_notes`: 원문을 읽은 프런트엔드와 도구 버전(C는 `clang 18.1.3, c2rust 0.22.1` 또는 `c2rust 없음`), 그리고 프런트엔드의 안내(C의 `qsort` 안정성, c2rust를 찾지 못함 등, 없으면 빠짐). 뼈대만 만들 때, 모델 전에 멈출 때, 실제 변환 모두 같은 칸이고, 안내는 stdout에도 `프런트엔드` 줄로 나옵니다(issue #35). Python은 `python`(원본 인터프리터)과 관찰한 케이스 수(`observed_cases`, `observed_missing`)도 있습니다. C는 `c2rust_references`(프롬프트에 c2rust 번역이 들어간 함수 수)도 있습니다.
 - `functions[].origin`: `rules`(규칙이 씀), `llm`(모델이 씀), `failed`(받지 못했거나 컴파일 오류로 `todo!()`로 돌림). `failed`면 `failure`에 이유가 있습니다.
 - `functions[].signature_by`: 시그니처를 정한 쪽. `model`이면 `unmapped`에 규칙이 옮기지 못한 이유가 있습니다.
 - `functions[].kind`: `function`, `method`, `constructor`, `constant`, `module_init`.

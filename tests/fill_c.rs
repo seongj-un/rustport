@@ -292,11 +292,16 @@ fn a_type_in_a_header_alone_is_asked_for_in_its_own_prompt() {
     for file in ["parse.c", "parse.h", "types.h"] {
         assert_eq!(text.matches(&format!("C `{file}`:\n")).count(), 1, "{file}");
     }
+    // The header's `#define` value and struct fields reach the function
+    // that uses them (Cassandra on issue #35: `LIMIT 480` was only a name).
+    assert!(text.contains("#define MAX_RECORDS 8"), "{text}");
+    assert!(text.contains("    char *name;\n    int hours;"), "{text}");
     let slots = s.module_slots("main_c");
     let text = prompt::fill(&s, &Filled::default(), "main_c", &sources, &slots, &[]);
     for file in ["main.c", "parse.h", "types.h"] {
         assert_eq!(text.matches(&format!("C `{file}`:\n")).count(), 1, "{file}");
     }
+    assert!(text.contains("#define MAX_RECORDS 8"), "{text}");
     assert!(!text.contains("- type `Record`"));
     // Once the type is written, nothing is missing and later prompts show
     // it in the crate outline.

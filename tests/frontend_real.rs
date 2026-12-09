@@ -228,8 +228,10 @@ const KINDS: unknown[] = [];
 KINDS.push(Circle);
 const registry = new Map<string, unknown>();
 registry.set("c", Circle);
-function describe(e: Event): string {
-  return typeof e;
+function describe(e: unknown): string {
+  const ev = e as Event;
+  const list: Event[] = [];
+  return typeof ev + list.length;
 }
 console.log(KINDS.length, registry.size, new Job().name, new Task().made, new Shift().when, stamp());
 console.log(startOf("2024-01-01" as Iso), iso("2024-01-01"), describe);
@@ -304,7 +306,8 @@ export function iso<T extends string>(text: T): number {
     ];
     let want: Vec<(&str, u32, &str)> = want.iter().map(|(f, l, c)| (*f, *l, c.as_str())).collect();
     assert_eq!(marked, want, "{:?}", program.unsupported);
-    // `Event` appears only in `describe`'s parameter type: a note.
+    // `Event` appears only in types inside `describe`'s body (`as Event`,
+    // `Event[]`): no reach, a note.
     assert!(
         program
             .notes
