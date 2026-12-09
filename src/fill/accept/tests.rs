@@ -575,6 +575,57 @@ fn python_file_writes_follow_the_original() {
     assert!(answer.problems.is_empty(), "{}", messages(&answer));
 }
 
+/// A project method, call, field or local named `open` is not the
+/// runtime's `open`: only a path segment `::open` reaches it.
+#[test]
+fn python_open_that_is_not_the_runtime_is_taken() {
+    let s = python_skeleton();
+    for (id, body) in [
+        ("util::Shop::open", "self.opened += 1;"),
+        ("util::open_twice", "shop.open(); shop.open(); shop.opened"),
+        (
+            "util::total",
+            "let open = xs.len() as i64; struct Door { open: bool } let d = Door { open: open > 0 }; if d.open { open } else { 0 }",
+        ),
+    ] {
+        let slot = s.slots.iter().find(|slot| slot.id == id).unwrap();
+        assert!(!slot.writes_files, "{id}");
+        let answer = if id == "util::Shop::open" {
+            // A method: its signature inside the class's impl block.
+            let signature = slot.signature.as_deref().unwrap();
+            let wanted: BTreeSet<String> = [id.to_string()].into();
+            read(
+                &Ask {
+                    skeleton: &s,
+                    default_module: Some("util"),
+                    wanted: &wanted,
+                    require_all: true,
+                },
+                &format!(
+                    "```rust\nimpl Shop {{\n    {signature} {{\n        {body}\n    }}\n}}\n```\n"
+                ),
+            )
+        } else {
+            python_answer(&s, id, body)
+        };
+        assert!(answer.problems.is_empty(), "{id}: {}", messages(&answer));
+    }
+    // Every way to the runtime's open still goes through `::open`.
+    for body in [
+        "let m = \"w\"; let _ = py::TextIO::open(\"x\", m, None, None); unreachable!()",
+        "let f = py::TextIO::open; let _ = f(\"x\", \"w\", None, None); unreachable!()",
+        "let _ = <py::TextIO>::open(\"x\", \"w\", None, None); unreachable!()",
+        "use crate::py::TextIO as T; let _ = T::open(\"x\", \"w\", None, None); unreachable!()",
+    ] {
+        let answer = python_answer(&s, "util::total", body);
+        assert!(
+            messages(&answer).contains("읽기 전용으로 확인되지 않는 open은 쓸 수 없습니다"),
+            "{body}: {}",
+            messages(&answer)
+        );
+    }
+}
+
 #[test]
 fn typescript_problems_still_name_typescript() {
     let s = skeleton();

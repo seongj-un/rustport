@@ -95,3 +95,19 @@ def by_length(words: list[str]) -> list[str]:
 
 def untyped(a, b=2):
     return a + b
+
+
+class Shop:
+    """A method and a field named like the runtime's open, which writes no file."""
+
+    def __init__(self) -> None:
+        self.opened = 0
+
+    def open(self) -> None:
+        self.opened += 1
+
+
+def open_twice(shop: Shop) -> int:
+    shop.open()
+    shop.open()
+    return shop.opened

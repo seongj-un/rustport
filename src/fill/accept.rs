@@ -907,7 +907,10 @@ fn python_file_writes(tokens: &TokenStream, problems: &mut BTreeSet<String>) {
                     problems.insert(format!(
                         "원본 Python 함수가 파일을 쓰지 않으므로 파일을 쓸 수 없습니다: {name}"
                     ));
-                } else if name == "open" && !read_only_open(&trees, i) {
+                } else if name == "open"
+                    && after_path_separator(&trees, i)
+                    && !read_only_open(&trees, i)
+                {
                     problems.insert(
                         "원본 Python 함수가 파일을 쓰지 않으므로 읽기 전용으로 확인되지 않는 open은 쓸 수 없습니다: 모드는 \"r\" 같은 문자열 리터럴로 바로 주세요(변수, 함수 값, 만든 문자열, 매크로는 받지 않습니다)"
                             .to_string(),
@@ -917,6 +920,18 @@ fn python_file_writes(tokens: &TokenStream, problems: &mut BTreeSet<String>) {
             _ => {}
         }
     }
+}
+
+/// Whether `trees[i]` is a path segment after `::`. The runtime's `open`
+/// is an associated function of `TextIO` (no `self`, and `use` cannot
+/// import it), so every way to it, `py::TextIO::open`, `<TextIO>::open`,
+/// an alias `T::open` or the function as a value, ends in `::open`. A
+/// project method `fn open(&mut self)`, a call `.open()`, a field
+/// `self.open` or a local `open` is not it.
+fn after_path_separator(trees: &[TokenTree], i: usize) -> bool {
+    i >= 2
+        && matches!(&trees[i - 1], TokenTree::Punct(p) if p.as_char() == ':')
+        && matches!(&trees[i - 2], TokenTree::Punct(p) if p.as_char() == ':')
 }
 
 /// Whether the `open` at `trees[i]` is a call that only reads: std's
