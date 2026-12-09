@@ -1054,6 +1054,14 @@ fn the_recorded_python_conversion_replays_and_passes_every_case() {
             .is_some_and(|v| v.starts_with("3.")),
         "{report_text}"
     );
+    // Issue #35: the frontend is in the report; c2rust only for C.
+    assert!(
+        report["frontend"]
+            .as_str()
+            .is_some_and(|f| f.starts_with("python ")),
+        "{report_text}"
+    );
+    assert!(report.get("c2rust_references").is_none());
     let calls = report["llm"]["calls"].as_u64().unwrap();
     assert!(calls > 0 && calls <= 40, "{calls}");
     let compare = rustport()
@@ -1121,6 +1129,14 @@ fn the_recorded_c_conversion_replays_and_passes_every_case() {
     assert_eq!(report["unsafe_count"], 0);
     assert_eq!(report["counts"]["failed"], 0);
     assert_eq!(report["llm"]["replay"], true);
+    // Issue #35: the report says c2rust was not used.
+    assert!(
+        report["frontend"]
+            .as_str()
+            .is_some_and(|f| f.starts_with("clang ") && f.ends_with("c2rust 없음")),
+        "{report_text}"
+    );
+    assert_eq!(report["c2rust_references"], 0, "{report_text}");
     let calls = report["llm"]["calls"].as_u64().unwrap();
     assert!(calls > 0 && calls <= 40, "{calls}");
     let compare = rustport()
@@ -1200,6 +1216,12 @@ fn the_recorded_conversion_replays_and_passes_every_case() {
     assert_eq!(report["unsafe_count"], 0);
     assert_eq!(report["counts"]["failed"], 0);
     assert_eq!(report["llm"]["replay"], true);
+    assert!(
+        report["frontend"]
+            .as_str()
+            .is_some_and(|f| f.starts_with("typescript ")),
+        "{report_text}"
+    );
     let calls = report["llm"]["calls"].as_u64().unwrap();
     assert!(calls > 0 && calls <= 40, "{calls}");
     // The crate stands on its own: `compare` passes it too.

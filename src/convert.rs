@@ -491,6 +491,10 @@ pub(crate) fn check_skeleton(
         "signature_by_model": unmapped,
         "notes": skeleton.notes,
     });
+    // C: how many functions would show c2rust's translation (issue #35).
+    if skeleton.is_c() {
+        report["c2rust_references"] = serde_json::json!(skeleton.references.len());
+    }
     if let (Some(report), serde_json::Value::Object(extra)) = (report.as_object_mut(), extra) {
         report.extend(extra);
     }

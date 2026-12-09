@@ -1071,6 +1071,14 @@ struct LlmReport<'a> {
 struct Report<'a> {
     schema_version: u32,
     package: String,
+    /// The frontend that read the source, with its tools' versions
+    /// (`typescript 6.0.3`, `python 3.12.3`, `clang 18.1.3, c2rust
+    /// 0.22.1` or `clang 18.1.3, c2rust 없음`), issue #35.
+    frontend: String,
+    /// C: how many functions had c2rust's translation in their prompt (0
+    /// when c2rust was missing or failed).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    c2rust_references: Option<usize>,
     /// Python: the original's interpreter (path and version).
     #[serde(skip_serializing_if = "Option::is_none")]
     python: Option<serde_json::Value>,
@@ -1173,6 +1181,8 @@ impl<'a> Report<'a> {
         Report {
             schema_version: 1,
             package: ctx.skeleton.package.clone(),
+            frontend: ctx.input.program.frontend.clone(),
+            c2rust_references: ctx.skeleton.is_c().then_some(ctx.skeleton.references.len()),
             python: crate::convert::python_report(ctx.input),
             // A function left as `todo!()` is not converted, whether or not
             // a case calls it.
