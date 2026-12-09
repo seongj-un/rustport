@@ -47,7 +47,7 @@ target/debug/rustport convert samples/python/csvsum --out /tmp/csvsum-skel --ske
 2. 케이스 실행 중 관찰한 타입. 힌트가 없거나 원소 타입이 빠진 힌트(`list`, `Counter`)를 채웁니다.
 3. 둘 다 없으면 규칙이 시그니처를 정하지 않고 모델이 함수 전체를 씁니다(TypeScript의 제네릭 함수와 같은 경로). 이유는 보고서 `notes`와 함수별 `unmapped`에 남습니다.
 
-힌트와 관찰이 어긋나면 힌트를 따르고 `notes`에 적습니다. 관찰한 유니언은 원소가 모두 힌트에 맞아야 맞는 것으로 봅니다(`None`과 `str`은 `str | None`에 맞음). 힌트가 가리키는 클래스를 상속한 프로젝트 클래스도 맞는 것으로 봅니다. 단, `float` 자리에 `int`와 `float`이 둘 다 관찰되면(`str()` 출력이 `3`과 `3.0`으로 갈림) 그 자리는 `py::Num`이 됩니다. 이 규칙은 힌트 안쪽까지 따라갑니다. `list[float]`, `dict[str, float]`, `tuple[float, int]`, `float | None`의 `float` 자리가 그렇고, 매개변수, 반환값, 필드(dataclass 생성자 매개변수 포함)에 똑같이 씁니다. 바꿀 때마다 `notes`에 남습니다. 힌트가 프로젝트 타입 별칭(`Pair = tuple[float, float]`)이면 별칭이 가리키는 타입으로 펼쳐서 넓힙니다. 그 자리의 타입은 별칭 대신 넓힌 타입(`(Num, Num)`)이 되고, `notes`에 "타입 별칭 Pair를 펼친 타입으로"가 붙습니다(issue #31). 전에는 비교에서만 펼쳐서, `(1, 2)`가 들어와도 `float`로 남아 `2.0`을 찍었습니다.
+힌트와 관찰이 어긋나면 힌트를 따르고 `notes`에 적습니다. 관찰한 유니언은 원소가 모두 힌트에 맞아야 맞는 것으로 봅니다(`None`과 `str`은 `str | None`에 맞음). 힌트가 가리키는 클래스를 상속한 프로젝트 클래스도 맞는 것으로 봅니다. 단, `float` 자리에 `int`와 `float`이 둘 다 관찰되면(`str()` 출력이 `3`과 `3.0`으로 갈림) 그 자리는 `py::Num`이 됩니다. 이 규칙은 힌트 안쪽까지 따라갑니다. `list[float]`, `dict[str, float]`, `tuple[float, int]`, `float | None`의 `float` 자리가 그렇고, 매개변수, 반환값, 필드(dataclass 생성자 매개변수 포함)에 똑같이 씁니다. 바꿀 때마다 `notes`에 남습니다. 힌트가 프로젝트 타입 별칭(`Pair = tuple[float, float]`)이면 별칭이 가리키는 타입으로 펼쳐서 넓힙니다. 그 자리의 타입은 별칭 대신 넓힌 타입(`(Num, Num)`)이 되고, `notes`에 "타입 별칭 Pair를 펼친 타입으로"가 붙습니다(issue #31). 전에는 비교에서만 펼쳐서, `(1, 2)`가 들어와도 `float`로 남아 `2.0`을 찍었습니다. 힌트 안쪽의 별칭(`Pair | None`, `list[Pair]`, `tuple[Coord, Coord]`)도 같은 식으로 넓히고, `notes`에는 펼친 별칭을 모두 적습니다. 넓힐 것이 없는 별칭은 이름 그대로 둡니다(issue #35).
 
 ## 타입 매핑
 
