@@ -1019,6 +1019,7 @@ fn unknown_modes_and_unfollowed_fs_functions_stop_the_conversion() {
             "file mode source unknown (writeFileSync): deps.writeFileSync(path, \"x\", { mode: 0o600 });",
             "file operation outside the v1 range (fs as a value): export function defaultFs(path: string, io = fs): void {",
             "file operation outside the v1 range (fs as a value): const f = fs;",
+            "file operation outside the v1 range (fs as a value): const holder = { fs };",
             "file operation outside the v1 range (mkdirSync through more than 8 aliases): a9(dir);",
             "file mode source unknown (writeFileSync): writeFileSync(...args);",
         ]

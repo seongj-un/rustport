@@ -429,6 +429,8 @@ export function typedMember(path: string, deps: { mkdirSync: (p: string) => void
 export function moduleValue(dir: string): void {
   const f = fs;
   f.mkdirSync(dir);
+  const holder = { fs };
+  void holder;
 }
 
 export function longAlias(dir: string): void {
