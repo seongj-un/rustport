@@ -353,6 +353,9 @@ const constItems = new Map();
 /** Each module's top-level code (its statements and constant
  * initializers), for the mutation pass. */
 const topLevelBodies = [];
+/** Static field initializers of every class: they run when the module
+ * does, so they count as top-level code. */
+const classStaticInits = [];
 
 const ASSIGNMENTS = new Set([
   ts.SyntaxKind.EqualsToken, ts.SyntaxKind.PlusEqualsToken, ts.SyntaxKind.MinusEqualsToken,
@@ -371,6 +374,9 @@ function resolvedDeclaration(call) {
     const cls = declarationOf(checker.getSymbolAtLocation(call.expression));
     const ctor = cls && ts.isClassDeclaration(cls) ? cls.members.find(ts.isConstructorDeclaration) : undefined;
     if (ctor && units.has(ctor)) return ctor;
+    // A class with field initializers and no constructor: the
+    // initializers are what `new` runs.
+    if (cls && units.has(cls)) return cls;
   }
   return undefined;
 }
@@ -438,9 +444,30 @@ function importDeclarationOf(decl) {
   return d;
 }
 
+/** Whether `key` (a property name or an element access argument) is the
+ * string `name`: `.umask`, `["umask"]`. */
+function isKey(key, name) {
+  return key !== undefined && (ts.isIdentifier(key) || ts.isStringLiteral(key) || ts.isNoSubstitutionTemplateLiteral(key))
+    && key.text === name;
+}
+
+/** Whether `e` is the global `name` (`globalThis`), not a project name. */
+function isGlobalName(e, name) {
+  if (!ts.isIdentifier(e) || e.text !== name) return false;
+  const decl = declarationOf(checker.getSymbolAtLocation(e));
+  return decl === undefined || !isProjectFile(decl.getSourceFile());
+}
+
 /** Whether `e` is Node's `process` object: the global (not a project name
- * `process`), or a default or namespace import of `node:process`. */
-function isProcessObject(e) {
+ * `process`), `globalThis.process`, a default or namespace import of
+ * `node:process`, or a local name set to one of these (`const p =
+ * process`, issue #31). */
+function isProcessObject(e, depth = 0) {
+  while (ts.isParenthesizedExpression(e) || ts.isAsExpression(e) || ts.isNonNullExpression(e)) e = e.expression;
+  if (ts.isPropertyAccessExpression(e) || ts.isElementAccessExpression(e)) {
+    const key = ts.isPropertyAccessExpression(e) ? e.name : e.argumentExpression;
+    return isKey(key, "process") && isGlobalName(e.expression, "globalThis");
+  }
   if (!ts.isIdentifier(e)) return false;
   const decl = declarationOf(checker.getSymbolAtLocation(e));
   if (decl === undefined) return e.text === "process";
@@ -448,16 +475,24 @@ function isProcessObject(e) {
   if (from !== undefined) {
     return PROCESS_MODULES.has(from.moduleSpecifier.text) && (ts.isImportClause(decl) || ts.isNamespaceImport(decl));
   }
+  if (ts.isVariableDeclaration(decl) && ts.isIdentifier(decl.name) && decl.initializer !== undefined && depth < 8) {
+    return isProcessObject(decl.initializer, depth + 1);
+  }
   return e.text === "process" && !isProjectFile(decl.getSourceFile());
 }
 
 /** Whether `call` calls Node's `umask` (issue #29): on `process` (global,
- * `import process from "node:process"`, `import * as p from
- * "node:process"`), imported by name (`import { umask } from
+ * `globalThis.process`, `import process from "node:process"`, `import * as
+ * p from "node:process"`, `const p = process`), as a member or an element
+ * (`process["umask"]`), imported by name (`import { umask } from
  * "node:process"`), or taken out of it (`const { umask } = process`). */
 function callsUmask(call) {
-  const callee = call.expression;
+  let callee = call.expression;
+  while (ts.isParenthesizedExpression(callee) || ts.isNonNullExpression(callee)) callee = callee.expression;
   if (ts.isPropertyAccessExpression(callee)) return callee.name.text === "umask" && isProcessObject(callee.expression);
+  if (ts.isElementAccessExpression(callee)) {
+    return isKey(callee.argumentExpression, "umask") && isProcessObject(callee.expression);
+  }
   if (!ts.isIdentifier(callee)) return false;
   const decl = declarationOf(checker.getSymbolAtLocation(callee));
   if (decl === undefined) return false;
@@ -502,23 +537,47 @@ function isGlobalDate(e) {
   return decl === undefined || !isProjectFile(decl.getSourceFile());
 }
 
-/** Whether `e` is a `Date` object (the library's `Date` type). */
+/** Whether `e` is a `Date` object (the library's `Date` type), also when
+ * its type allows `undefined` or `null` (`d?.getHours()` on a
+ * `Date | undefined`, issue #31). */
 function isDate(e) {
-  const symbol = checker.getTypeAtLocation(e).getSymbol();
+  const symbol = checker.getNonNullableType(checker.getTypeAtLocation(e)).getSymbol();
   const decl = symbol?.declarations?.[0];
   return symbol?.name === "Date" && decl !== undefined && isLibFile(decl.getSourceFile());
 }
 
+/** Date text JavaScript reads as UTC: a date alone (`2024-01-31`,
+ * `2024-01`, `+010000`) or a date and time with `Z` or an offset. A date
+ * and time without one (`2024-01-31T09:00`), and any other form, is local
+ * time. */
+const UTC_DATE_TEXT = /^(\d{4}|[+-]\d{6})(-\d{2}(-\d{2})?)?(T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2}))?$/;
+
+/** Whether `new Date(arg)` or `Date.parse(arg)` may read local time: a
+ * string that is not UTC text written in the code (a literal, a constant
+ * of literal type); text from data could be either (issue #31). Numbers
+ * (UTC milliseconds) and `Date` objects (a copy) are not. */
+function readsLocalText(arg) {
+  let e = arg;
+  while (ts.isParenthesizedExpression(e) || ts.isAsExpression(e) || ts.isNonNullExpression(e)) e = e.expression;
+  if (ts.isStringLiteral(e) || ts.isNoSubstitutionTemplateLiteral(e)) return !UTC_DATE_TEXT.test(e.text);
+  const type = checker.getTypeAtLocation(e);
+  const parts = type.isUnion() ? type.types : [type];
+  return parts.some((t) => {
+    if (t.isStringLiteral()) return !UTC_DATE_TEXT.test(t.value);
+    return (t.flags & (ts.TypeFlags.StringLike | ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0;
+  });
+}
+
 /** What local-time or current-time `Date` use a call is
  * (`Date.getFullYear`, `new Date()`, `Date.now`), or undefined.
- * `new Date(ms)` and `new Date(text)` are not: one is UTC, and the other
- * the model reads. */
+ * `new Date(ms)` is UTC; `new Date(text)` and `Date.parse(text)` are
+ * local time unless the text is UTC text written in the code. */
 function localTimeUse(node) {
   if (ts.isNewExpression(node) && isGlobalDate(node.expression)) {
     const n = node.arguments?.length ?? 0;
     if (n === 0) return "new Date()";
     if (n >= 2) return "new Date(year, month, ...)";
-    return undefined;
+    return readsLocalText(node.arguments[0]) ? "new Date(text)" : undefined;
   }
   if (!ts.isCallExpression(node)) return undefined;
   if (isGlobalDate(node.expression)) return "Date()";
@@ -526,6 +585,9 @@ function localTimeUse(node) {
   if (!ts.isPropertyAccessExpression(callee)) return undefined;
   const name = callee.name.text;
   if (name === "now" && isGlobalDate(callee.expression)) return "Date.now";
+  if (name === "parse" && isGlobalDate(callee.expression)) {
+    return node.arguments.length > 0 && readsLocalText(node.arguments[0]) ? "Date.parse(text)" : undefined;
+  }
   if (LOCAL_DATE_METHODS.has(name) && isDate(callee.expression)) return `Date.${name}`;
   return undefined;
 }
@@ -937,6 +999,28 @@ function classItem(node) {
       markUnsupported(member, "overload signature");
     }
   }
+  // Field initializers run too (issue #31): instance ones with every
+  // `new`, as part of the constructor's unit (or a unit of their own when
+  // there is no constructor), static ones once, with the module's top
+  // level.
+  const initializers = (isStatic) => node.members
+    .filter((m) => ts.isPropertyDeclaration(m) && m.initializer !== undefined
+      && hasModifier(m, ts.SyntaxKind.StaticKeyword) === isStatic)
+    .map((m) => m.initializer);
+  const instanceInits = initializers(false);
+  if (instanceInits.length > 0) {
+    const ctor = node.members.find((m) => ts.isConstructorDeclaration(m) && m.body);
+    if (ctor !== undefined) {
+      const unit = units.get(ctor);
+      unit.body = [...instanceInits, unit.body];
+    } else {
+      units.set(node, {
+        fn: { name: "constructor", params: [], throws: false },
+        facts: null, method: null, body: instanceInits, params: [],
+      });
+    }
+  }
+  classStaticInits.push(...initializers(true));
   return {
     item: "class",
     name: node.name?.text ?? "default",
@@ -1082,7 +1166,7 @@ const modules = files.map(moduleOf);
 // module is read: a call to a function declared later in the file, or in
 // a module read later, counts too.
 for (const unit of units.values()) unit.facts = scanUnit(unit.body, unit.params);
-const topLevelFacts = topLevelBodies.map((body) => scanUnit(body, []));
+const topLevelFacts = [...topLevelBodies, classStaticInits].map((body) => scanUnit(body, []));
 
 /** Whether the callee changes what its `index`-th argument refers to (a
  * rest parameter takes every later argument). */
