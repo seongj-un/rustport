@@ -134,6 +134,16 @@ pub fn load(dir: &Path) -> Result<Sample, Error> {
             show_path(dir)
         ))
     })?;
+    // `{src}` goes into the original's sandbox as a readable path, and the
+    // sandbox follows links: a linked src would let the original read
+    // wherever it points. Every command that loads a sample (record,
+    // compare, convert's timing and type runs) stops here.
+    if fs::symlink_metadata(dir.join("src")).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(Error::usage(format!(
+            "src 폴더가 링크입니다. 링크는 따라가지 않으니 진짜 폴더를 주세요: {}",
+            show_path(&dir.join("src"))
+        )));
+    }
     let manifest = dir.join("sample.toml");
     let text = read_toml(&manifest, "sample.toml")?;
     let file: SampleFile = parse_toml(&manifest, &text, "sample.toml")?;
@@ -578,6 +588,24 @@ mod tests {
         let no_case_toml = sample_with(SAMPLE_TOML, &[]);
         fs::create_dir_all(no_case_toml.path().join("cases/a")).unwrap();
         assert!(usage_message(load(no_case_toml.path())).contains("case.toml 파일이 없습니다"));
+    }
+
+    /// A linked src would widen the original's sandbox to the link's
+    /// target (record, compare and the timing runs read `{src}`).
+    #[test]
+    fn load_refuses_a_linked_src_folder() {
+        let dir = sample_with(SAMPLE_TOML, &[("a", "")]);
+        let elsewhere = tempfile::tempdir().unwrap();
+        write(&elsewhere.path().join("main.py"), "print(1)\n");
+        std::os::unix::fs::symlink(elsewhere.path(), dir.path().join("src")).unwrap();
+        let message = usage_message(load(dir.path()));
+        assert!(message.contains("src 폴더가 링크입니다"), "{message}");
+
+        // A real src folder loads, and so does a sample without one.
+        fs::remove_file(dir.path().join("src")).unwrap();
+        assert_eq!(load(dir.path()).unwrap().cases.len(), 1);
+        write(&dir.path().join("src/main.py"), "print(1)\n");
+        assert_eq!(load(dir.path()).unwrap().cases.len(), 1);
     }
 
     #[test]
