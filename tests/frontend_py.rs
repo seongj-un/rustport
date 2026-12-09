@@ -708,6 +708,54 @@ fn a_type_alias_hint_matches_what_it_names() {
     assert!(differ[0].contains("매개변수 n"), "{differ:?}");
 }
 
+/// Issue #31: a hint that is a project type alias (`Pair = tuple[float,
+/// float]`) widens like the type it names, with a note that says so;
+/// before, `(1, 2)` and `(1.5, 2.5)` kept `float` and printed `2.0`.
+#[test]
+fn a_type_alias_hint_widens_like_what_it_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir(&src).unwrap();
+    fs::write(
+        src.join("main.py"),
+        "Pair = tuple[float, float]\n\n\ndef mid(a: Pair) -> Pair:\n    return a\n\n\ndef same(a: Pair) -> Pair:\n    return a\n",
+    )
+    .unwrap();
+    let both = serde_json::json!(["tuple[int, int]", "tuple[float, float]"]);
+    let observed = frontend::Observations {
+        json: serde_json::json!({
+            "functions": {
+                "main.py:mid": {"params": {"a": both}, "returns": both},
+                "main.py:same": {"params": {"a": ["tuple[float, float]"]}, "returns": ["tuple[float, float]"]}
+            },
+            "classes": {}
+        }),
+        python: None,
+        python_path: None,
+        cases: 1,
+        missing: vec![],
+    };
+    let program = extract_py(&src, Some(&observed)).unwrap_or_else(|e| panic!("{e:?}"));
+    let nums = Type::Tuple {
+        elements: vec![Type::Num, Type::Num],
+    };
+    let mid = function(&program, "main.py", "mid");
+    assert_eq!((&mid.params[0].ty, &mid.returns), (&nums, &nums));
+    let widened: Vec<&String> = program
+        .notes
+        .iter()
+        .filter(|n| n.contains("mid") && n.contains("타입 별칭 Pair를 펼친 타입으로"))
+        .collect();
+    assert_eq!(widened.len(), 2, "{:?}", program.notes);
+    // Only floats seen: the alias stays.
+    let same = function(&program, "main.py", "same");
+    assert!(
+        matches!(&same.params[0].ty, Type::Named { name, .. } if name == "Pair"),
+        "{:?}",
+        same.params[0].ty
+    );
+}
+
 /// The number type (`num`) replaces each `float` of a hint where the run
 /// saw both ints and floats, also inside containers, tuples and optionals,
 /// in fields and in the dataclass constructor that takes them.
@@ -893,5 +941,58 @@ if __name__ == "__main__":
             (28, " (os.mkdir)"),
             (38, " (Path.rename)"),
         ]
+    );
+}
+
+/// Issue #31: a name annotated `Path` (a parameter, a local, a module
+/// constant) that a comprehension, a lambda or a `for`/`with` target binds
+/// again is not a path there; where nothing binds it again it still is.
+#[test]
+fn annotated_paths_bound_again_are_not_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir(&src).unwrap();
+    fs::write(
+        src.join("main.py"),
+        r#"import sys
+from pathlib import Path
+
+OUT: Path = Path("x")
+
+
+def work(out: Path, names: list[str]) -> None:
+    print([out.replace("-", "_") for out in names])
+    local: Path = Path("y")
+    print(list(map(lambda local: local.replace("a", "b"), names)))
+    print([OUT.replace("-", "_") for OUT in names])
+    for out in names:
+        print(out.replace("-", "_"))
+    with open(names[0]) as local:
+        print(local.read().replace("a", "b"))
+    kept: Path = Path("z")
+    kept.replace("w")
+
+
+if __name__ == "__main__":
+    work(Path("q"), sys.argv[1:])
+    OUT.replace("v")
+"#,
+    )
+    .unwrap();
+    let program = extract_py(&src, None).unwrap_or_else(|e| panic!("{e:?}"));
+    let marked: Vec<(u32, &str)> = program
+        .unsupported
+        .iter()
+        .filter_map(|u| {
+            u.construct
+                .strip_prefix(rustport::ir::FILE_OPERATION_OUTSIDE_V1)
+                .map(|what| (u.line, what))
+        })
+        .collect();
+    assert_eq!(
+        marked,
+        [(17, " (Path.replace)"), (22, " (Path.replace)")],
+        "{:?}",
+        program.unsupported
     );
 }

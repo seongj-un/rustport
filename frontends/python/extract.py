@@ -1697,7 +1697,12 @@ class Analyzer:
 
     def is_path(self, e):
         """Whether `e` is known to be a `pathlib.Path`: by its type, a call
-        of `Path(...)`, `path / "x"`, or a local made from one."""
+        of `Path(...)`, `path / "x"`, or a local made from one. A name a
+        lambda, a comprehension or a `for`/`with` target binds again is what it was
+        bound to there, whatever its annotation says (issue #31: `out: Path`
+        with `[out.replace(...) for out in names]`)."""
+        if isinstance(e, ast.Name) and e.id in self.scoped_out:
+            return e.id in self.path_locals
         ty = self.type_of(e)
         if ty is not None and not is_unknown(ty):
             return ty.get("kind") == "runtime" and ty.get("name") == "pathlib.Path"
@@ -2271,9 +2276,10 @@ def apply_observations(program, observed, scopes, modules):
                 p["ty"] = ty
             elif needs_detail(p["ty"]):
                 p["ty"] = fill_detail(p["ty"], ty)
-            elif widen_floats(p["ty"], ty) != p["ty"]:
-                p["ty"] = widen_floats(p["ty"], ty)
-                notes.append(f"{rel}: {qualname}: 매개변수 {p['name']}는 float 힌트 자리에 int와 float이 모두 와서 수 타입(num)으로 둡니다")
+            elif (wide := widened(p["ty"], ty, aliases)) is not None:
+                words = alias_words(p["ty"], aliases)
+                p["ty"] = wide
+                notes.append(f"{rel}: {qualname}: 매개변수 {p['name']}는 float 힌트 자리에 int와 float이 모두 와서 수 타입(num)으로 둡니다{words}")
             elif not assignable(ty, p["ty"], program.classes, aliases):
                 notes.append(f"{rel}: {qualname}: 매개변수 {p['name']}의 힌트와 실행 중 관찰({', '.join(names)})이 다릅니다. 힌트를 따릅니다")
         names = seen.get("returns", [])
@@ -2286,9 +2292,10 @@ def apply_observations(program, observed, scopes, modules):
                 fn["returns"] = fill_detail(fn["returns"], ty)
             elif fn["returns"].get("kind") == "void" and ty.get("kind") != "null":
                 notes.append(f"{rel}: {qualname}: 반환 힌트와 실행 중 관찰({', '.join(names)})이 다릅니다. 힌트를 따릅니다")
-            elif fn["returns"].get("kind") != "void" and widen_floats(fn["returns"], ty) != fn["returns"]:
-                fn["returns"] = widen_floats(fn["returns"], ty)
-                notes.append(f"{rel}: {qualname}: 반환값은 float 힌트 자리에 int와 float이 모두 와서 수 타입(num)으로 둡니다")
+            elif fn["returns"].get("kind") != "void" and (wide := widened(fn["returns"], ty, aliases)) is not None:
+                words = alias_words(fn["returns"], aliases)
+                fn["returns"] = wide
+                notes.append(f"{rel}: {qualname}: 반환값은 float 힌트 자리에 int와 float이 모두 와서 수 타입(num)으로 둡니다{words}")
             elif fn["returns"].get("kind") != "void" and not assignable(ty, fn["returns"], program.classes, aliases):
                 notes.append(f"{rel}: {qualname}: 반환 힌트와 실행 중 관찰({', '.join(names)})이 다릅니다. 힌트를 따릅니다")
     for (rel, name), item in program.classes.items():
@@ -2300,9 +2307,10 @@ def apply_observations(program, observed, scopes, modules):
             ty = observed.ty(names, scopes[rel])
             if needs_detail(field["ty"]):
                 field["ty"] = fill_detail(field["ty"], ty)
-            elif widen_floats(field["ty"], ty) != field["ty"]:
-                field["ty"] = widen_floats(field["ty"], ty)
-                notes.append(f"{rel}: {name}.{field['name']}는 float 힌트 자리에 int와 float이 모두 와서 수 타입(num)으로 둡니다")
+            elif (wide := widened(field["ty"], ty, aliases)) is not None:
+                words = alias_words(field["ty"], aliases)
+                field["ty"] = wide
+                notes.append(f"{rel}: {name}.{field['name']}는 float 힌트 자리에 int와 float이 모두 와서 수 타입(num)으로 둡니다{words}")
         ctor = item.get("constructor")
         # The generated dataclass `__init__` (it has the class's snippet)
         # takes the fields: the same types, by name.
@@ -2311,6 +2319,21 @@ def apply_observations(program, observed, scopes, modules):
             for p in ctor["params"]:
                 if p["name"] in by_name:
                     p["ty"] = by_name[p["name"]]["ty"]
+
+
+def widened(hint, seen, aliases):
+    """`widen_floats` on what `hint` names, through project type aliases
+    (`Pair = tuple[float, float]`, issue #31): the widened type, or None
+    when nothing changes. Widening an alias gives the type it names."""
+    named = unalias(hint, aliases)
+    out = widen_floats(named, seen)
+    return None if out == named else out
+
+
+def alias_words(hint, aliases):
+    """` (타입 별칭 Pair를 펼친 타입으로)` when `hint` is a project type
+    alias, for the notes of `widened`; else nothing."""
+    return f" (타입 별칭 {hint.get('name')}를 펼친 타입으로)" if unalias(hint, aliases) is not hint else ""
 
 
 def widen_floats(hint, seen):
