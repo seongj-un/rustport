@@ -48,6 +48,10 @@ const JSON_INPUTS = [
   "\u00a0[1]", "[1]\u00a0", "\ufeff[1]",
   '{"b":1,"a":2,"1":3,"0":4}', '{"10":1,"9":2,"x":3,"-1":4,"01":5,"4294967294":6,"4294967295":7}', '{"a":1,"a":2,"b":3}',
   "[1.5e3, -0, 0.1, 1e21, 1e-7, 12345678901234567890]", '"\\ud83d\\ude00\\n\\u00e9"', "  [ ]  ", "{}",
+  // Issue #31: an unexpected token at positions 9, 10 and 11 of a long
+  // text (V8 writes the leading "..." from position 10 on).
+  "[1,1,1,1,]xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", "[1,1,1,1, ]xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+  "[1,1,1,1,1,]xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", "xxxxxxxxxxxxxxxxxxxxx]", "[1,1,1,1,1,1,1,1,1,1, ]x",
 ];
 lines.push("/// `JSON.parse(input)`: `Ok` is what `JSON.stringify` printed back, `Err` the message.");
 lines.push("pub const JSON_PARSE: &[(&str, Result<&str, &str>)] = &[");

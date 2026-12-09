@@ -97,9 +97,121 @@ fn an_import_of_no_source_file_keeps_no_file() {
     let _ = rustport::skeleton::generate(&program, "missing");
 }
 
+/// Issue #31: three forms of local time that the check missed, and the
+/// test machine's `TZ=UTC` hid: date text without an offset read by
+/// `new Date(text)` or `Date.parse(text)` (text from data could be either;
+/// a date alone and text with `Z` or an offset are UTC), a method on a
+/// `Date | undefined`, and class field initializers (instance ones run
+/// with `new`, static ones with the module).
+#[test]
+fn local_time_in_date_text_optional_dates_and_class_fields() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    write(
+        &src,
+        "main.ts",
+        r#"import { Meeting, Draft, Holder, UTC_START } from "./meeting";
+
+const START = "2024-01-01T09:00";
+const utc = new Date("2024-01-01").getTime() + Date.parse("2024-01-01T09:00:00Z")
+  + Date.parse("2024-01-01T09:00:00.5+09:00") + new Date(`+010000-01`).getTime() + new Date(UTC_START).getTime();
+const fromData = Date.parse(process.argv[2] ?? "");
+const noOffset = new Date("2024-01-01T09:00");
+const named = new Date(START);
+const maybe: Date | undefined = process.argv.length > 9 ? undefined : new Date(0);
+console.log(utc, fromData, noOffset.getTime(), named.getTime(), maybe?.getHours(), new Meeting().title, new Draft(1).n);
+function startOf(text: string): number {
+  return Date.parse(text);
+}
+function make(): Holder {
+  return new Holder();
+}
+console.log(startOf("2024-01-01"), make().data);
+"#,
+    );
+    write(
+        &src,
+        "meeting.ts",
+        r#"export class Meeting {
+  title = "x";
+  created = new Date();
+}
+
+export class Draft {
+  stamp = new Date(2024, 0, 1);
+  n: number;
+  constructor(n: number) {
+    this.n = n;
+  }
+}
+
+export class Note {
+  static made = Date.now();
+}
+
+export class Unused {
+  at = new Date();
+}
+
+export const UTC_START = "2024-01-01T09:00:00Z";
+
+export class Holder {
+  data = JSON.parse("{}");
+}
+"#,
+    );
+    let program = extract_ts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+    let mut marked: Vec<(&str, u32, &str)> = program
+        .unsupported
+        .iter()
+        .filter(|u| u.construct.starts_with(rustport::ir::LOCAL_TIME_OUTSIDE_V1))
+        .map(|u| (u.file.as_str(), u.line, u.construct.as_str()))
+        .collect();
+    marked.sort();
+    let local = |what: &str| format!("local time outside the v1 range ({what})");
+    // `process.argv[2]` (line 6) is `any` without @types/node; `text:
+    // string` (line 12) is the plain string from data, whatever the
+    // caller passes.
+    let want = [
+        ("main.ts", 6, local("Date.parse(text)")),
+        ("main.ts", 7, local("new Date(text)")),
+        ("main.ts", 8, local("new Date(text)")),
+        ("main.ts", 10, local("Date.getHours")),
+        ("main.ts", 12, local("Date.parse(text)")),
+        ("meeting.ts", 3, local("new Date()")),
+        ("meeting.ts", 7, local("new Date(year, month, ...)")),
+        ("meeting.ts", 15, local("Date.now")),
+    ];
+    let want: Vec<(&str, u32, &str)> = want.iter().map(|(f, l, c)| (*f, *l, c.as_str())).collect();
+    assert_eq!(marked, want, "{:?}", program.unsupported);
+    // A class nothing constructs: a note, no stop.
+    assert!(
+        program
+            .notes
+            .iter()
+            .any(|n| n.starts_with("meeting.ts:19: new Date()")),
+        "{:?}",
+        program.notes
+    );
+    // `new` on a class without a constructor runs its field initializers:
+    // `make` throws when `Holder`'s `JSON.parse` does.
+    let make = program
+        .modules
+        .iter()
+        .flat_map(|m| m.items.iter())
+        .find_map(|i| match i {
+            rustport::ir::Item::Function(f) if f.name == "make" => Some(f),
+            _ => None,
+        })
+        .unwrap();
+    assert!(make.throws, "{make:?}");
+}
+
 /// `umask` that sets a mask is outside v1 however it is reached (issue
 /// #29): on the global `process`, on a default or namespace import of
-/// `node:process`, imported by name, or taken out of `process`. Reading it
+/// `node:process`, imported by name, or taken out of `process`; through a
+/// local name for `process`, as `process["umask"]` or on
+/// `globalThis.process` (issue #31). Reading it
 /// (`umask()`) and a project object's `umask` are not.
 #[test]
 fn every_form_of_umask_is_found() {
@@ -120,7 +232,13 @@ function masks(): number {
   nodeProcess.umask(0o077);
   takeMask(0o002);
   process.umask(0o007);
-  return process.umask() + umask() + proc.umask();
+  const p = process;
+  p.umask(0o017);
+  process["umask"](0o037);
+  globalThis.process.umask(0o047);
+  const { umask: fromGlobal } = globalThis.process;
+  fromGlobal(0o057);
+  return process.umask() + umask() + proc.umask() + p.umask();
 }
 
 function local(): number {
@@ -138,7 +256,14 @@ writeSync(1, String(masks() + local()) + "\n");
         .filter(|u| u.construct == "file operation outside the v1 range (process.umask)")
         .map(|u| u.line)
         .collect();
-    assert_eq!(lines, [8, 9, 10, 11, 12], "{:?}", program.unsupported);
+    // Issue #31: a local name for `process`, `process["umask"]` and
+    // `globalThis.process` too.
+    assert_eq!(
+        lines,
+        [8, 9, 10, 11, 12, 14, 15, 16, 18],
+        "{:?}",
+        program.unsupported
+    );
     // `writeSync(1, ...)` is standard output, not a file operation.
     assert!(
         !program

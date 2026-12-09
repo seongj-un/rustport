@@ -936,6 +936,18 @@ fn the_original_mode_reaches_the_rt_call() {
             .collect();
         assert_eq!(refused, missing, "{body}: {text}");
     }
+    // Issue #31: the value counts only as an `rt_` call's argument, not
+    // anywhere in the function.
+    let answer = read_with(
+        &s,
+        &["app::save"],
+        "```rust\nfn save(path: &str) { let unused = (0o600, 448); js::rt_write_file(path, \"x\", None).ok(); js::rt_mkdir(&format!(\"{path}d\"), false, None).ok(); }\n```\n",
+    );
+    let text = messages(&answer);
+    assert!(
+        text.contains("권한 0o600를 주는데") && text.contains("권한 0o700를 주는데"),
+        "{text}"
+    );
     // The fixture's `save` without a mode: no mode is asked for.
     let answer = read_with(
         &skeleton(),
@@ -943,6 +955,59 @@ fn the_original_mode_reaches_the_rt_call() {
         "```rust\nfn save(path: &str) { js::rt_write_file(path, \"x\", None).ok(); }\n```\n",
     );
     assert!(answer.problems.is_empty(), "{}", messages(&answer));
+}
+
+/// Issue #31: a mode the original gives by a constant's name needs that
+/// name among the `rt_` call's arguments.
+#[test]
+fn a_mode_given_by_a_constant_needs_the_constant() {
+    let program = PROGRAM.replace(
+        "writeFileSync(path, \\\"x\\\"); }",
+        "writeFileSync(path, \\\"x\\\", { mode: FILE_MODE }); }",
+    );
+    assert_ne!(program, PROGRAM);
+    let s = skeleton::generate(&Program::from_json(&program).unwrap(), "app");
+    for (body, refused) in [
+        ("js::rt_write_file(path, \"x\", None).ok();", true),
+        (
+            "let m = FILE_MODE; js::rt_write_file(path, \"x\", None).ok(); let _ = m;",
+            true,
+        ),
+        (
+            "js::rt_write_file(path, \"x\", Some(FILE_MODE)).ok();",
+            false,
+        ),
+        (
+            "js::rt_write_file(path, \"x\", Some(crate::perm::FILE_MODE)).ok();",
+            false,
+        ),
+    ] {
+        let answer = read_with(
+            &s,
+            &["app::save"],
+            &format!("```rust\nfn save(path: &str) {{ {body} }}\n```\n"),
+        );
+        let text = messages(&answer);
+        assert_eq!(
+            text.contains(
+                "권한을 상수 FILE_MODE로 주는데 응답의 rt_ 호출 인자에 FILE_MODE가 없습니다"
+            ),
+            refused,
+            "{body}: {text}"
+        );
+    }
+    let names = |s: &str| original_mode_names(s).into_iter().collect::<Vec<_>>();
+    assert_eq!(
+        names("writeFileSync(p, d, { mode: FILE_MODE })"),
+        ["FILE_MODE"]
+    );
+    assert_eq!(names("p.mkdir(mode=perm.DIR_MODE_2)"), ["DIR_MODE_2"]);
+    // A type, an open mode in a variable, a number: no name.
+    assert!(names("function f(mode: number, m: Mode) {}").is_empty());
+    assert!(names("open(p, mode=how)").is_empty());
+    assert!(names("mkdirSync(d, { mode: 0o700 })").is_empty());
+    // Digits alone are a number (`original_modes` reads it), not a name.
+    assert!(names("writeFileSync(p, d, { mode: 384 })").is_empty());
 }
 
 #[test]
