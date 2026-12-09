@@ -860,6 +860,121 @@
             },
             "source": "def untyped(a, b=2):\n    return a + b"
           }
+        },
+        {
+          "item": "class",
+          "name": "Shop",
+          "exported": true,
+          "type_params": [],
+          "extends": null,
+          "error_chain": [],
+          "fields": [
+            {
+              "name": "opened",
+              "ty": {
+                "kind": "int"
+              },
+              "optional": false,
+              "readonly": false,
+              "is_static": false,
+              "private": false,
+              "initializer": null
+            }
+          ],
+          "constructor": {
+            "name": "constructor",
+            "exported": false,
+            "type_params": [],
+            "params": [],
+            "returns": {
+              "kind": "void"
+            },
+            "generator": false,
+            "is_async": false,
+            "arrow": false,
+            "throws": false,
+            "snippet": {
+              "span": {
+                "line": 103,
+                "column": 5,
+                "end_line": 104
+              },
+              "source": "    def __init__(self) -> None:\n        self.opened = 0"
+            }
+          },
+          "methods": [
+            {
+              "function": {
+                "name": "open",
+                "exported": true,
+                "type_params": [],
+                "params": [],
+                "returns": {
+                  "kind": "void"
+                },
+                "generator": false,
+                "is_async": false,
+                "arrow": false,
+                "throws": false,
+                "snippet": {
+                  "span": {
+                    "line": 106,
+                    "column": 5,
+                    "end_line": 107
+                  },
+                  "source": "    def open(self) -> None:\n        self.opened += 1"
+                }
+              },
+              "is_static": false,
+              "private": false,
+              "mutates_this": true
+            }
+          ],
+          "snippet": {
+            "span": {
+              "line": 100,
+              "column": 1,
+              "end_line": 107
+            },
+            "source": "class Shop:\n    \"\"\"A method and a field named like the runtime's open, which writes no file.\"\"\"\n\n    def __init__(self) -> None:\n        self.opened = 0\n\n    def open(self) -> None:\n        self.opened += 1"
+          }
+        },
+        {
+          "item": "function",
+          "name": "open_twice",
+          "exported": true,
+          "type_params": [],
+          "params": [
+            {
+              "name": "shop",
+              "ty": {
+                "kind": "named",
+                "name": "Shop",
+                "file": "util.py",
+                "args": []
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": true
+            }
+          ],
+          "returns": {
+            "kind": "int"
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": false,
+          "snippet": {
+            "span": {
+              "line": 110,
+              "column": 1,
+              "end_line": 113
+            },
+            "source": "def open_twice(shop: Shop) -> int:\n    shop.open()\n    shop.open()\n    return shop.opened"
+          }
         }
       ],
       "statements": []

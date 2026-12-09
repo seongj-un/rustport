@@ -1268,6 +1268,10 @@ class Analyzer:
         # Locals whose project class is known: `x = Cls(...)`, `x: Cls`,
         # and loop variables over a list of a class.
         self.local_classes = {}
+        # Locals whose container kind is known from how the function makes
+        # them (`c = Counter()`, `d = {}`, `x: dict[str, int] = ...`), so
+        # `c[k] += 1` on a Counter is no lookup that raises.
+        self.local_types = {}
 
     def local_names(self, node):
         """Names the function binds itself (symtable), so a module constant
@@ -1442,6 +1446,8 @@ class Analyzer:
             if e.id in self.local_classes:
                 file, name = self.local_classes[e.id]
                 return {"kind": "named", "name": name, "file": file, "args": []}
+            if e.id in self.local_types:
+                return self.local_types[e.id]
             for p in self.unit.fn["params"]:
                 if p["name"] == e.id:
                     return None if is_unknown(p["ty"]) else p["ty"]
@@ -1466,11 +1472,21 @@ class Analyzer:
         and runtime readers made in the function (`r = csv.reader(f)`)."""
         if not isinstance(target, ast.Name):
             return
+        self.local_types.pop(target.id, None)
         if annotation is not None:
             ty = TypeReader(self.program, self.scope).read(annotation)
             if ty.get("kind") == "named" and (ty.get("file"), ty.get("name")) in self.program.classes:
                 self.local_classes[target.id] = (ty["file"], ty["name"])
                 return
+            if not is_unknown(ty):
+                self.local_classes.pop(target.id, None)
+                self.local_types[target.id] = ty
+                return
+        made = self.container_made(value)
+        if made is not None:
+            self.local_classes.pop(target.id, None)
+            self.local_types[target.id] = made
+            return
         if isinstance(value, ast.Call):
             callee = self.callee(value)
             if callee is not None and callee[1].endswith(".__init__"):
@@ -1485,6 +1501,28 @@ class Analyzer:
                 self.reader_vars[target.id] = f"csv.{found[2]}"
                 return
         self.local_classes.pop(target.id, None)
+
+    def container_made(self, value):
+        """The container kind a value makes: `Counter(...)`,
+        `defaultdict(...)`, `{}`, `dict(...)` or a dict comprehension, `[]`,
+        `list(...)` or a list comprehension; None for anything else."""
+        unknown = dict(UNKNOWN)
+        if isinstance(value, (ast.Dict, ast.DictComp)):
+            return {"kind": "map", "key": unknown, "value": dict(UNKNOWN)}
+        if isinstance(value, (ast.List, ast.ListComp)):
+            return {"kind": "array", "element": unknown}
+        if not isinstance(value, ast.Call):
+            return None
+        found = self.scope.dotted(value.func)
+        if found == ("std", "collections", "Counter"):
+            return {"kind": "counter", "key": unknown, "value": {"kind": "int"}}
+        if found == ("std", "collections", "defaultdict"):
+            return {"kind": "default_dict", "key": unknown, "value": dict(UNKNOWN)}
+        if found == ("builtin", None, "dict"):
+            return {"kind": "map", "key": unknown, "value": dict(UNKNOWN)}
+        if found == ("builtin", None, "list"):
+            return {"kind": "array", "element": unknown}
+        return None
 
     def returned_class(self, callee):
         """The project class a project function or method returns, by its

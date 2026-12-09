@@ -733,6 +733,39 @@ fn bad_input_exits_with_code_2_and_one_korean_line() {
     assert!(stderr_text(&out).contains("Rust 크레이트 폴더가 없습니다"));
 }
 
+/// A sample whose `src` is a link is refused before the original runs:
+/// the sandbox would allow reading wherever the link points, and record
+/// would write what the original read there into `expected/`.
+#[test]
+fn record_and_compare_refuse_a_linked_src_folder() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sample = mini_sample(tmp.path(), "args = []\n");
+    let krate = mini_crate(tmp.path(), "good", &variant_main(GOOD));
+    let real = tmp.path().join("real-src");
+    fs::rename(sample.join("src"), &real).unwrap();
+    std::os::unix::fs::symlink(&real, sample.join("src")).unwrap();
+    for args in [
+        vec!["record".as_ref(), sample.as_os_str()],
+        vec![
+            "compare".as_ref(),
+            sample.as_os_str(),
+            "--rust".as_ref(),
+            krate.as_os_str(),
+        ],
+    ] {
+        let out = rustport().args(&args).output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{args:?}: {}",
+            stdout_text(&out)
+        );
+        let err = stderr_text(&out);
+        assert!(err.contains("src 폴더가 링크입니다"), "{args:?}: {err}");
+    }
+    assert!(!sample.join("cases/main/expected").exists());
+}
+
 #[test]
 fn convert_checks_its_input_before_converting() {
     let tmp = tempfile::tempdir().unwrap();

@@ -18,6 +18,22 @@
           ]
         },
         {
+          "from": "collections",
+          "file": null,
+          "names": [
+            {
+              "name": "Counter",
+              "alias": "Counter",
+              "type_only": false
+            },
+            {
+              "name": "defaultdict",
+              "alias": "defaultdict",
+              "type_only": false
+            }
+          ]
+        },
+        {
           "from": "process",
           "file": "process.py",
           "names": [
@@ -116,9 +132,9 @@
           "throws": true,
           "snippet": {
             "span": {
-              "line": 7,
+              "line": 8,
               "column": 1,
-              "end_line": 8
+              "end_line": 9
             },
             "source": "def add(stock: dict[str, int], name: str, n: int) -> None:\n    stock[name] += n"
           },
@@ -126,7 +142,7 @@
             "KeyError"
           ],
           "throws_because": [
-            "stock[name] += n reads stock[name] and raises KeyError (line 8)"
+            "stock[name] += n reads stock[name] and raises KeyError (line 9)"
           ]
         },
         {
@@ -173,11 +189,284 @@
           "throws": false,
           "snippet": {
             "span": {
-              "line": 11,
+              "line": 12,
               "column": 1,
-              "end_line": 16
+              "end_line": 17
             },
             "source": "def restock(stock: dict[str, int], name: str) -> int:\n    try:\n        add(stock, name, 1)\n    except KeyError:\n        return 1\n    return 0"
+          }
+        },
+        {
+          "item": "function",
+          "name": "tally",
+          "exported": true,
+          "type_params": [],
+          "params": [
+            {
+              "name": "words",
+              "ty": {
+                "kind": "array",
+                "element": {
+                  "kind": "string"
+                }
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            }
+          ],
+          "returns": {
+            "kind": "counter",
+            "key": {
+              "kind": "unknown"
+            },
+            "value": {
+              "kind": "unknown"
+            }
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": false,
+          "snippet": {
+            "span": {
+              "line": 20,
+              "column": 1,
+              "end_line": 24
+            },
+            "source": "def tally(words: list[str]) -> Counter:\n    counts = Counter()\n    for w in words:\n        counts[w] += 1\n    return counts"
+          }
+        },
+        {
+          "item": "function",
+          "name": "group",
+          "exported": true,
+          "type_params": [],
+          "params": [
+            {
+              "name": "words",
+              "ty": {
+                "kind": "array",
+                "element": {
+                  "kind": "string"
+                }
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            }
+          ],
+          "returns": {
+            "kind": "map",
+            "key": {
+              "kind": "string"
+            },
+            "value": {
+              "kind": "array",
+              "element": {
+                "kind": "string"
+              }
+            }
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": false,
+          "snippet": {
+            "span": {
+              "line": 27,
+              "column": 1,
+              "end_line": 31
+            },
+            "source": "def group(words: list[str]) -> dict[str, list[str]]:\n    groups = defaultdict(list)\n    for w in words:\n        groups[w[:1]] += [w]\n    return dict(groups)"
+          }
+        },
+        {
+          "item": "function",
+          "name": "bump",
+          "exported": true,
+          "type_params": [],
+          "params": [
+            {
+              "name": "words",
+              "ty": {
+                "kind": "array",
+                "element": {
+                  "kind": "string"
+                }
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            }
+          ],
+          "returns": {
+            "kind": "map",
+            "key": {
+              "kind": "string"
+            },
+            "value": {
+              "kind": "int"
+            }
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": true,
+          "snippet": {
+            "span": {
+              "line": 34,
+              "column": 1,
+              "end_line": 38
+            },
+            "source": "def bump(words: list[str]) -> dict[str, int]:\n    seen = {}\n    for w in words:\n        seen[w] += 1\n    return seen"
+          },
+          "raises": [
+            "KeyError"
+          ],
+          "throws_because": [
+            "seen[w] += 1 reads seen[w] and raises KeyError (line 37)"
+          ]
+        },
+        {
+          "item": "function",
+          "name": "bump_hinted",
+          "exported": true,
+          "type_params": [],
+          "params": [
+            {
+              "name": "words",
+              "ty": {
+                "kind": "array",
+                "element": {
+                  "kind": "string"
+                }
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            }
+          ],
+          "returns": {
+            "kind": "map",
+            "key": {
+              "kind": "string"
+            },
+            "value": {
+              "kind": "int"
+            }
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": true,
+          "snippet": {
+            "span": {
+              "line": 41,
+              "column": 1,
+              "end_line": 45
+            },
+            "source": "def bump_hinted(words: list[str]) -> dict[str, int]:\n    seen: dict[str, int] = dict()\n    for w in words:\n        seen[w] += 1\n    return seen"
+          },
+          "raises": [
+            "KeyError"
+          ],
+          "throws_because": [
+            "seen[w] += 1 reads seen[w] and raises KeyError (line 44)"
+          ]
+        },
+        {
+          "item": "function",
+          "name": "recount",
+          "exported": true,
+          "type_params": [],
+          "params": [
+            {
+              "name": "words",
+              "ty": {
+                "kind": "array",
+                "element": {
+                  "kind": "string"
+                }
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            }
+          ],
+          "returns": {
+            "kind": "counter",
+            "key": {
+              "kind": "unknown"
+            },
+            "value": {
+              "kind": "unknown"
+            }
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": true,
+          "snippet": {
+            "span": {
+              "line": 48,
+              "column": 1,
+              "end_line": 52
+            },
+            "source": "def recount(words: list[str]) -> Counter:\n    counts = Counter()\n    counts = load_counts(words)\n    counts[words[0]] += 1\n    return counts"
+          },
+          "raises": [
+            "KeyError"
+          ],
+          "throws_because": [
+            "counts[words[0]] += 1 reads counts[words[0]] and raises KeyError (line 51)"
+          ]
+        },
+        {
+          "item": "function",
+          "name": "load_counts",
+          "exported": true,
+          "type_params": [],
+          "params": [
+            {
+              "name": "words",
+              "ty": {
+                "kind": "array",
+                "element": {
+                  "kind": "string"
+                }
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            }
+          ],
+          "returns": {
+            "kind": "unknown"
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": false,
+          "snippet": {
+            "span": {
+              "line": 55,
+              "column": 1,
+              "end_line": 56
+            },
+            "source": "def load_counts(words: list[str]):\n    return {w: 0 for w in words}"
           }
         },
         {
@@ -207,9 +496,9 @@
           "throws": false,
           "snippet": {
             "span": {
-              "line": 19,
+              "line": 59,
               "column": 1,
-              "end_line": 20
+              "end_line": 60
             },
             "source": "def half(n: int) -> float:\n    return n / 2"
           }
@@ -241,9 +530,9 @@
           "throws": false,
           "snippet": {
             "span": {
-              "line": 23,
+              "line": 63,
               "column": 1,
-              "end_line": 25
+              "end_line": 65
             },
             "source": "def halve(n: float) -> float:\n    n /= -2\n    return n"
           }
@@ -286,9 +575,9 @@
           "throws": true,
           "snippet": {
             "span": {
-              "line": 28,
+              "line": 68,
               "column": 1,
-              "end_line": 29
+              "end_line": 69
             },
             "source": "def per(total: int, people: int) -> float:\n    return total / people"
           },
@@ -296,7 +585,7 @@
             "ZeroDivisionError"
           ],
           "throws_because": [
-            "division raises ZeroDivisionError (line 29)"
+            "division raises ZeroDivisionError (line 69)"
           ]
         },
         {
@@ -337,9 +626,9 @@
           "throws": false,
           "snippet": {
             "span": {
-              "line": 32,
+              "line": 72,
               "column": 1,
-              "end_line": 36
+              "end_line": 76
             },
             "source": "def safe_per(total: int, people: int) -> float:\n    try:\n        return per(total, people)\n    except ZeroDivisionError:\n        return 0.0"
           }
@@ -371,9 +660,9 @@
           "throws": true,
           "snippet": {
             "span": {
-              "line": 39,
+              "line": 79,
               "column": 1,
-              "end_line": 41
+              "end_line": 81
             },
             "source": "def first_item(path: str) -> str:\n    store = open_store(path)\n    return store.get(0)"
           },
@@ -381,7 +670,7 @@
             "StoreError"
           ],
           "throws_because": [
-            "calls Store.get (line 41)"
+            "calls Store.get (line 81)"
           ]
         },
         {
@@ -422,9 +711,9 @@
           "throws": true,
           "snippet": {
             "span": {
-              "line": 44,
+              "line": 84,
               "column": 1,
-              "end_line": 46
+              "end_line": 86
             },
             "source": "def setting(path: str, key: str) -> str:\n    cfg = Config.load(path)\n    return cfg.get(key)"
           },
@@ -433,7 +722,7 @@
             "StoreError"
           ],
           "throws_because": [
-            "calls Config.get (line 46)"
+            "calls Config.get (line 86)"
           ]
         },
         {
@@ -451,9 +740,9 @@
           "throws": true,
           "snippet": {
             "span": {
-              "line": 49,
+              "line": 89,
               "column": 1,
-              "end_line": 57
+              "end_line": 97
             },
             "source": "def main() -> int:\n    jobs = [Job(\"a\", \"build\")]\n    print(run_all(jobs), Order(2, 1.5).total, half(3), halve(3.0), safe_per(1, 0))\n    print(restock({\"a\": 1}, \"b\"))\n    try:\n        print(first_item(\"x\"), setting(\"x\", \"k\"))\n    except StoreError:\n        return 1\n    return 0"
           },
@@ -461,16 +750,16 @@
             "KeyError"
           ],
           "throws_because": [
-            "calls setting (line 54)"
+            "calls setting (line 94)"
           ]
         }
       ],
       "statements": [],
       "main_guard": {
         "span": {
-          "line": 60,
+          "line": 100,
           "column": 1,
-          "end_line": 61
+          "end_line": 101
         },
         "source": "if __name__ == \"__main__\":\n    sys.exit(main())"
       }
