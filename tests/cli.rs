@@ -787,24 +787,6 @@ fn convert_checks_its_input_before_converting() {
         "{}",
         stderr_text(&out)
     );
-    // A C project converts with --skeleton-only only until PR 3B.
-    let c = tmp.path().join("c-project");
-    write(&c.join("src/main.c"), "int main(void) { return 0; }\n");
-    let out = rustport()
-        .arg("convert")
-        .arg(&c)
-        .arg("--out")
-        .arg(tmp.path().join("c-out"))
-        .output()
-        .unwrap();
-    assert_eq!(out.status.code(), Some(2), "{}", stderr_text(&out));
-    assert!(
-        stderr_text(&out).contains("--skeleton-only로 뼈대만"),
-        "{}",
-        stderr_text(&out)
-    );
-    assert!(!tmp.path().join("c-out").exists());
-
     // An import of no source file is a usage error naming it, before
     // anything is written (issue #24: it panicked in the skeleton).
     let missing = tmp.path().join("missing-import");

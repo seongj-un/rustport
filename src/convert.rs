@@ -301,17 +301,12 @@ pub fn convert(options: &ConvertOptions) -> Result<bool, Error> {
     }
     let isolation = isolation()?;
     let input = read_input(&options.project, options.lang)?;
-    if input.program.lang == "c" && !options.skeleton_only {
-        // Stage 3A: the C skeleton; filling it comes with PR 3B.
-        return Err(Error::usage(
-            "C 프로그램은 아직 --skeleton-only로 뼈대만 만들 수 있습니다(채우기는 3단계 PR 3B)",
-        ));
-    }
     prepare_out(&options.out)?;
     let skeleton = skeleton::generate(&input.program, &input.package);
     // No runtime function does these, and model code may not use std::fs:
     // every function with one would fail after its calls. Local time is
-    // the same for the runtime's UTC-only `Date`.
+    // the same for the runtime's UTC-only `Date`, and a standard C function
+    // the runtime lacks (`rand`) for C.
     let listed = |prefix: &str| -> Vec<String> {
         input
             .program
@@ -321,10 +316,13 @@ pub fn convert(options: &ConvertOptions) -> Result<bool, Error> {
             .map(|u| format!("{}:{}: {}: {}", u.file, u.line, u.construct, u.excerpt))
             .collect()
     };
-    let outside = listed(ir::FILE_OPERATION_OUTSIDE_V1);
-    let local_time = listed(ir::LOCAL_TIME_OUTSIDE_V1);
-    if !options.skeleton_only && !(outside.is_empty() && local_time.is_empty()) {
-        return stop_outside_v1(&input, options, &outside, &local_time);
+    let outside = Outside {
+        files: listed(ir::FILE_OPERATION_OUTSIDE_V1),
+        local_time: listed(ir::LOCAL_TIME_OUTSIDE_V1),
+        std_functions: listed(ir::STD_FUNCTION_OUTSIDE_V1),
+    };
+    if !options.skeleton_only && !outside.is_empty() {
+        return stop_outside_v1(&input, options, &outside);
     }
     if options.skeleton_only {
         for note in &input.program.notes {
@@ -335,33 +333,60 @@ pub fn convert(options: &ConvertOptions) -> Result<bool, Error> {
     crate::verify::run(&input, &skeleton, options, isolation)
 }
 
+/// What the frontend marked outside v1 that stops a conversion before any
+/// model call, each as `file:line: construct: excerpt`.
+struct Outside {
+    /// [`ir::FILE_OPERATION_OUTSIDE_V1`].
+    files: Vec<String>,
+    /// [`ir::LOCAL_TIME_OUTSIDE_V1`] (TypeScript).
+    local_time: Vec<String>,
+    /// [`ir::STD_FUNCTION_OUTSIDE_V1`] (C).
+    std_functions: Vec<String>,
+}
+
+impl Outside {
+    fn is_empty(&self) -> bool {
+        self.files.is_empty() && self.local_time.is_empty() && self.std_functions.is_empty()
+    }
+}
+
 /// Stops before any model call: the program changes files in a way v1
-/// cannot convert (`unlinkSync`, `Path.unlink`), or uses local time where
-/// the entry point reaches it (`getFullYear`, `new Date()`). Writes a
-/// report with the calls and returns `false` (the conversion is not
-/// complete).
+/// cannot convert (`unlinkSync`, `Path.unlink`, `remove`), uses local time
+/// where the entry point reaches it (`getFullYear`, `new Date()`), or calls
+/// a standard C function the runtime does not have (`rand`, `scanf`).
+/// Writes a report with the calls and returns `false` (the conversion is
+/// not complete).
 fn stop_outside_v1(
     input: &Input,
     options: &ConvertOptions,
-    outside: &[String],
-    local_time: &[String],
+    outside: &Outside,
 ) -> Result<bool, Error> {
     let files = "v1에서 옮기지 못하는 파일 작업이 있어 모델을 부르지 않고 멈췄습니다(파일 지우기, 이름 바꾸기, 복사 등은 v1 범위 밖)";
     let time = "v1에서 옮기지 못하는 지역 시각·현재 시각이 있어 모델을 부르지 않고 멈췄습니다(런타임의 Date는 UTC만 다룹니다)";
-    let stopped = match (outside.is_empty(), local_time.is_empty()) {
-        (false, true) => files.to_string(),
-        (true, false) => time.to_string(),
-        _ => format!("{files}; {time}"),
-    };
+    let std = "C 런타임에 없는 표준 함수가 있어 모델을 부르지 않고 멈췄습니다(rand, scanf, time 등은 v1 범위 밖, docs/convert-c.md)";
+    let stopped: Vec<&str> = [
+        (files, &outside.files),
+        (time, &outside.local_time),
+        (std, &outside.std_functions),
+    ]
+    .into_iter()
+    .filter(|(_, found)| !found.is_empty())
+    .map(|(why, _)| why)
+    .collect();
+    let stopped = stopped.join("; ");
     let mut report = serde_json::json!({
         "schema_version": 1,
         "package": input.package,
         "complete": false,
         "stopped": stopped,
-        "file_operations_outside_v1": outside,
-        "local_time_outside_v1": local_time,
+        "file_operations_outside_v1": outside.files,
+        "local_time_outside_v1": outside.local_time,
         "llm": { "calls": 0 },
     });
+    // Only C has these; the TypeScript and Python reports stay as they were.
+    if !outside.std_functions.is_empty() {
+        report["std_functions_outside_v1"] = serde_json::json!(outside.std_functions);
+    }
     if let (Some(report), serde_json::Value::Object(extra)) =
         (report.as_object_mut(), frontend_report(input))
     {
@@ -377,7 +402,12 @@ fn stop_outside_v1(
             ),
         )]),
     )?;
-    for line in outside.iter().chain(local_time) {
+    for line in outside
+        .files
+        .iter()
+        .chain(&outside.local_time)
+        .chain(&outside.std_functions)
+    {
         say!("  범위 밖  {line}");
     }
     say!("멈춘 이유: {stopped}");

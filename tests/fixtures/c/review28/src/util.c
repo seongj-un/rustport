@@ -1,3 +1,5 @@
+#include <string.h>
+
 #include "util.h"
 
 /* Indexed, with a length after it: a mutable slice. */
@@ -34,4 +36,49 @@ void put(int *out, int v)
 long clock(void)
 {
     return 7;
+}
+
+/* Passed on to `clear_row` (defined below): an array one call further,
+ * known only once `clear_row` is. */
+void clear_two(int *rows)
+{
+    clear_row(rows);
+}
+
+/* Passed where `fill` takes a slice: an array, the model types it. */
+void clear_row(int *row)
+{
+    fill(row, 4);
+}
+
+/* Given to memset as an array. */
+void reset(int *a)
+{
+    memset(a, 0, 4 * sizeof *a);
+}
+
+/* Put in a local pointer, which is indexed. */
+int walk(int *a)
+{
+    int *q = a;
+    return q[1];
+}
+
+/* One value, though a length name follows: `&mut i32`. */
+void add(int *total, int n)
+{
+    *total += n;
+}
+
+/* One struct through `->`, a size name after it: `&mut Rect`. */
+void resize(struct rect *r, int size)
+{
+    r->w = size;
+    r->h = size;
+}
+
+/* Passed to `put`, which takes one value: still one value here. */
+void store(int *slot, int n)
+{
+    put(slot, n);
 }

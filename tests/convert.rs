@@ -725,6 +725,67 @@ fn file_operations_outside_v1_stop_before_any_model_call() {
     }
 }
 
+/// A C program that calls a standard function the runtime does not have
+/// (`rand`) stops before any model call (an empty replay folder: a call
+/// would fail), with the call in the report; a project function named
+/// like one (`time` here) is the project's and does not stop anything.
+#[test]
+fn c_standard_functions_outside_the_runtime_stop_before_any_model_call() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("dice");
+    fs::create_dir_all(project.join("src")).unwrap();
+    fs::write(
+        project.join("src/main.c"),
+        "#include <stdio.h>\n#include <stdlib.h>\n\nstatic int time(void) { return 3; }\n\nint main(void)\n{\n    srand(7);\n    printf(\"%d %d\\n\", rand() % 6, time());\n    return 0;\n}\n",
+    )
+    .unwrap();
+    let replay = dir.path().join("empty-replay");
+    fs::create_dir_all(&replay).unwrap();
+    let out = dir.path().join("out");
+    let run = rustport()
+        .args(["convert"])
+        .arg(&project)
+        .args(["--out"])
+        .arg(&out)
+        .arg("--replay")
+        .arg(&replay)
+        .current_dir(repo())
+        .output()
+        .unwrap();
+    let stdout = stdout_text(&run);
+    assert_eq!(
+        run.status.code(),
+        Some(1),
+        "{stdout}\n{}",
+        stderr_text(&run)
+    );
+    assert!(
+        stdout.contains("C 런타임에 없는 표준 함수가 있어 모델을 부르지 않고 멈췄습니다"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("녹화된 응답이 없습니다"), "{stdout}");
+    let report: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(out.join("rustport-report.json")).unwrap())
+            .unwrap();
+    assert_eq!(report["llm"]["calls"], 0);
+    let listed: Vec<&str> = report["std_functions_outside_v1"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| l.as_str().unwrap())
+        .collect();
+    assert_eq!(listed.len(), 2, "{listed:?}");
+    assert!(listed[0].contains("main.c:8:") && listed[0].contains("(srand)"));
+    assert!(listed[1].contains("main.c:9:") && listed[1].contains("(rand)"));
+    assert!(
+        report["file_operations_outside_v1"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+}
+
 #[test]
 fn the_ledger_skeleton_passes_cargo_check() {
     let _serial = serial();

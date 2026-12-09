@@ -20,10 +20,11 @@ use super::ctype::{self, Base, CType};
 // `FILE_OPERATION_OUTSIDE_V1`: a call that changes files in a way no
 // runtime function does (`remove`, `rename`, `fopen` with `r+`); `convert`
 // stops on it before any model call, as for Python and TypeScript.
+// `STD_FUNCTION_OUTSIDE_V1`, a standard function the runtime lacks, too.
 use crate::ir::{
     EnumDecl, EnumMember, FILE_OPERATION_OUTSIDE_V1, Field, Function, Import, ImportedName,
-    Interface, Item, Module, Param, Program, SCHEMA_VERSION, Snippet, Span, Type, TypeAlias,
-    Unsupported,
+    Interface, Item, Module, Param, Program, SCHEMA_VERSION, STD_FUNCTION_OUTSIDE_V1, Snippet,
+    Span, Type, TypeAlias, Unsupported,
 };
 
 /// One `.c` file's syntax tree, cut down to what the program needs: its
@@ -113,6 +114,11 @@ struct Builder<'a> {
     /// Functions the project declares (with or without a body): a call of
     /// one is never a standard function outside v1, whatever its name.
     project_functions: BTreeSet<String>,
+    /// Pointer parameters (clang node ids) used as arrays, also through
+    /// calls ([`pointer_params`]).
+    indexed: BTreeSet<String>,
+    /// Pointer parameters used only as `*p` and `p->field`.
+    deref_only: BTreeSet<String>,
 }
 
 /// Standard C functions the runtime does not have (issue #28): a call of
@@ -176,47 +182,229 @@ const STD_OUTSIDE_V1: &[&str] = &[
     "pclose",
 ];
 
-/// The parameters (by clang node id) a function body uses as arrays:
-/// `p[i]`, `p + n`, `p - n`, `p++`, `--p`, `p += n`. Their skeleton type
-/// must be a slice, which needs a length.
-fn indexed_params(node: &Value, out: &mut BTreeSet<String>) {
-    /// The parameter an operand names, through casts and parentheses.
-    fn param_of(node: &Value, pointer_only: bool) -> Option<String> {
-        let mut n = node;
-        while matches!(clang::kind(n), "ImplicitCastExpr" | "ParenExpr") {
-            n = clang::children(n).first()?;
-        }
-        if clang::kind(n) != "DeclRefExpr" {
-            return None;
-        }
-        let target = n.get("referencedDecl")?;
-        if target.get("kind").and_then(Value::as_str) != Some("ParmVarDecl") {
-            return None;
-        }
-        let ty = clang::qual_type(n).map_or("", |(q, _)| q);
-        if pointer_only && !ty.contains('*') && !ty.contains('[') {
-            return None;
-        }
-        target.get("id").and_then(Value::as_str).map(str::to_string)
+/// Standard functions that take arrays, with the argument positions that
+/// are arrays: a pointer parameter passed there is a slice (Momus on
+/// issue #28: `void reset(int *a) { memset(a, 0, N * sizeof *a); }` must
+/// not be `&mut i32`). `bsearch`'s key (position 0) is one value.
+const ARRAY_ARGUMENTS: &[(&str, &[usize])] = &[
+    ("memset", &[0]),
+    ("memcpy", &[0, 1]),
+    ("memmove", &[0, 1]),
+    ("memcmp", &[0, 1]),
+    ("qsort", &[0]),
+    ("bsearch", &[1]),
+];
+
+/// What a function body does with its parameters (by clang node id).
+#[derive(Debug, Default)]
+struct BodyFacts {
+    /// Used as arrays in the body itself: `p[i]`, `p + n`, `p - n`, `p++`,
+    /// `--p`, `p += n`, passed to an [`ARRAY_ARGUMENTS`] position, or put
+    /// in a local pointer (`int *q = p;`, `q = p`).
+    indexed: BTreeSet<String>,
+    /// Passed to a function other than those: (callee, argument position,
+    /// parameter id), for [`pointer_params`] to follow.
+    passed: Vec<(String, usize, String)>,
+    /// Used: every place the body names the parameter.
+    used: BTreeSet<String>,
+    /// Used other than as `*p`, `p->field` or a call argument.
+    other_use: BTreeSet<String>,
+}
+
+/// How an expression is used by the nearest node above it that is not a
+/// cast or parentheses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Use {
+    /// `*p`
+    Deref,
+    /// `p->field`
+    Arrow,
+    /// An argument of a call ([`BodyFacts::passed`] decides).
+    Passed,
+    Other,
+}
+
+/// The parameter id an operand names, through casts and parentheses
+/// (`pointer_only`: only when its type is a pointer or an array).
+fn param_of(node: &Value, pointer_only: bool) -> Option<String> {
+    let mut n = node;
+    while matches!(
+        clang::kind(n),
+        "ImplicitCastExpr" | "ParenExpr" | "CStyleCastExpr"
+    ) {
+        n = clang::children(n).first()?;
     }
+    if clang::kind(n) != "DeclRefExpr" {
+        return None;
+    }
+    let target = n.get("referencedDecl")?;
+    if target.get("kind").and_then(Value::as_str) != Some("ParmVarDecl") {
+        return None;
+    }
+    let ty = clang::qual_type(n).map_or("", |(q, _)| q);
+    if pointer_only && !ty.contains('*') && !ty.contains('[') {
+        return None;
+    }
+    target.get("id").and_then(Value::as_str).map(str::to_string)
+}
+
+/// Whether a declaration or expression has a pointer type.
+fn is_pointer(node: &Value) -> bool {
+    clang::qual_type(node).is_some_and(|(q, _)| q.contains('*'))
+}
+
+/// Whether an assignment target is a local pointer variable (not a
+/// parameter, a field or `*q`).
+fn is_local_pointer(node: &Value) -> bool {
+    let mut n = node;
+    while matches!(clang::kind(n), "ImplicitCastExpr" | "ParenExpr") {
+        match clang::children(n).first() {
+            Some(c) => n = c,
+            None => return false,
+        }
+    }
+    clang::kind(n) == "DeclRefExpr"
+        && is_pointer(n)
+        && n.get("referencedDecl")
+            .and_then(|d| d.get("kind"))
+            .and_then(Value::as_str)
+            == Some("VarDecl")
+}
+
+fn body_facts(node: &Value, used_as: Use, facts: &mut BodyFacts) {
     let children = clang::children(node);
     let opcode = node.get("opcode").and_then(Value::as_str).unwrap_or("");
-    let found = match clang::kind(node) {
-        "ArraySubscriptExpr" => children.first().and_then(|c| param_of(c, false)),
+    let kind = clang::kind(node);
+    if kind == "DeclRefExpr"
+        && let Some(id) = param_of(node, false)
+    {
+        facts.used.insert(id.clone());
+        if used_as == Use::Other {
+            facts.other_use.insert(id);
+        }
+    }
+    let mut indexed: Vec<String> = Vec::new();
+    // Call arguments a later pass follows into the callee.
+    let mut followed = false;
+    match kind {
+        "ArraySubscriptExpr" => indexed.extend(children.first().and_then(|c| param_of(c, false))),
         "UnaryOperator" if matches!(opcode, "++" | "--") => {
-            children.first().and_then(|c| param_of(c, true))
+            indexed.extend(children.first().and_then(|c| param_of(c, true)));
         }
         "BinaryOperator" if matches!(opcode, "+" | "-") => {
-            children.iter().find_map(|c| param_of(c, true))
+            indexed.extend(children.iter().find_map(|c| param_of(c, true)));
         }
         "CompoundAssignOperator" if matches!(opcode, "+=" | "-=") => {
-            children.first().and_then(|c| param_of(c, true))
+            indexed.extend(children.first().and_then(|c| param_of(c, true)));
         }
-        _ => None,
+        // `q = p` with a local pointer `q`.
+        "BinaryOperator"
+            if opcode == "=" && children.len() == 2 && is_local_pointer(&children[0]) =>
+        {
+            indexed.extend(param_of(&children[1], true));
+        }
+        // `int *q = p;`
+        "VarDecl" if is_pointer(node) => {
+            indexed.extend(children.first().and_then(|c| param_of(c, true)));
+        }
+        "CallExpr" => {
+            if let Some(callee) = children.first().and_then(callee_name) {
+                let array_at = ARRAY_ARGUMENTS
+                    .iter()
+                    .find(|(name, _)| *name == callee)
+                    .map(|(_, at)| *at);
+                followed = array_at.is_none();
+                for (pos, arg) in children.iter().skip(1).enumerate() {
+                    let Some(id) = param_of(arg, true) else {
+                        continue;
+                    };
+                    match array_at {
+                        Some(at) if at.contains(&pos) => indexed.push(id),
+                        Some(_) => {}
+                        None => facts.passed.push((callee.to_string(), pos, id)),
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    facts.indexed.extend(indexed);
+    let inner = match kind {
+        "ImplicitCastExpr" | "ParenExpr" => used_as,
+        "UnaryOperator" if opcode == "*" => Use::Deref,
+        "MemberExpr" if node.get("isArrow").and_then(Value::as_bool) == Some(true) => Use::Arrow,
+        _ => Use::Other,
     };
-    out.extend(found);
-    for child in children {
-        indexed_params(child, out);
+    for (i, child) in children.iter().enumerate() {
+        let used_as = if followed && i > 0 {
+            Use::Passed
+        } else {
+            inner
+        };
+        body_facts(child, used_as, facts);
+    }
+}
+
+/// One function definition's parameters, for [`pointer_params`].
+struct FnParams {
+    name: String,
+    /// Parameter ids in order, each with whether a length parameter
+    /// follows it (an integer named like one, [`crate::ir::is_length_name`]).
+    params: Vec<(String, bool)>,
+    facts: BodyFacts,
+}
+
+/// The pointer parameters (clang node ids) of every function definition
+/// that are arrays, and those that are one value, also through calls.
+///
+/// - Arrays: [`BodyFacts::indexed`], and a parameter passed to a project
+///   function where that function takes a slice: an array parameter
+///   there, or one a length follows that is not one value.
+/// - One value: used only as `*p`, `p->field`, or passed to a project
+///   function where that function takes one value; passed anywhere else
+///   (`strlen(p)`, a slice parameter) it is not.
+///
+/// Both follow calls to a fixed point (arrays only grow, one-value
+/// parameters only shrink). A name defined twice (two `static` functions)
+/// counts for both.
+fn pointer_params(fns: &[FnParams]) -> (BTreeSet<String>, BTreeSet<String>) {
+    let mut indexed: BTreeSet<String> = fns
+        .iter()
+        .flat_map(|f| f.facts.indexed.iter().cloned())
+        .collect();
+    let mut one_value: BTreeSet<String> = fns
+        .iter()
+        .flat_map(|f| {
+            f.facts
+                .used
+                .iter()
+                .filter(|id| !f.facts.other_use.contains(*id))
+                .cloned()
+        })
+        .collect();
+    loop {
+        let mut changed = false;
+        for f in fns {
+            for (callee, pos, id) in &f.facts.passed {
+                let targets: Vec<&(String, bool)> = fns
+                    .iter()
+                    .filter(|g| g.name == *callee)
+                    .filter_map(|g| g.params.get(*pos))
+                    .collect();
+                let slice = targets.iter().any(|(gid, len_follows)| {
+                    indexed.contains(gid) || (*len_follows && !one_value.contains(gid))
+                });
+                if slice && indexed.insert(id.clone()) {
+                    changed = true;
+                }
+                if (slice || targets.is_empty()) && one_value.remove(id) {
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            return (indexed, one_value);
+        }
     }
 }
 
@@ -281,8 +469,11 @@ pub fn program(units: &[Unit], sources: &BTreeMap<String, String>, c_files: &[St
             .filter(|d| clang::kind(d.node) == "FunctionDecl")
             .filter_map(|d| clang::name(d.node).map(str::to_string))
             .collect(),
+        indexed: BTreeSet::new(),
+        deref_only: BTreeSet::new(),
     };
     b.register(&decls);
+    b.parameter_uses(&decls);
     let mut items: BTreeMap<String, Vec<Item>> = BTreeMap::new();
     let mut taken: BTreeSet<(String, String)> = BTreeSet::new();
     for file in c_files {
@@ -422,6 +613,53 @@ pub fn program(units: &[Unit], sources: &BTreeMap<String, String>, c_files: &[St
 }
 
 impl Builder<'_> {
+    /// What every function definition does with its pointer parameters
+    /// ([`Builder::indexed`], [`Builder::deref_only`]), over the whole
+    /// program, since a call passes the question on to the callee.
+    fn parameter_uses(&mut self, decls: &[Decl]) {
+        let mut fns = Vec::new();
+        for decl in decls {
+            if clang::kind(decl.node) != "FunctionDecl" {
+                continue;
+            }
+            let Some(body) = clang::children(decl.node)
+                .iter()
+                .find(|c| clang::kind(c) == "CompoundStmt")
+            else {
+                continue;
+            };
+            let parms: Vec<&Value> = clang::children(decl.node)
+                .iter()
+                .filter(|c| clang::kind(c) == "ParmVarDecl")
+                .collect();
+            let params = parms
+                .iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    let id = p
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let len_follows = parms.get(i + 1).is_some_and(|n| {
+                        let text = clang::qual_type(n).map_or("", |(q, _)| q);
+                        matches!(self.ty_text(text), Type::CInt { .. })
+                            && clang::name(n).is_some_and(crate::ir::is_length_name)
+                    });
+                    (id, len_follows)
+                })
+                .collect();
+            let mut facts = BodyFacts::default();
+            body_facts(body, Use::Other, &mut facts);
+            fns.push(FnParams {
+                name: clang::name(decl.node).unwrap_or("").to_string(),
+                params,
+                facts,
+            });
+        }
+        (self.indexed, self.deref_only) = pointer_params(&fns);
+    }
+
     /// First pass: where every struct, enum and typedef goes, so types can
     /// point at them before their item is built.
     fn register(&mut self, decls: &[Decl]) {
@@ -607,8 +845,6 @@ impl Builder<'_> {
                         _ => None,
                     });
                 let returns = fn_type.map_or(Type::Other { text: "?".into() }, |t| self.ty(&t));
-                let mut indexed = BTreeSet::new();
-                indexed_params(body, &mut indexed);
                 let params = clang::children(node)
                     .iter()
                     .filter(|c| clang::kind(c) == "ParmVarDecl")
@@ -628,10 +864,11 @@ impl Builder<'_> {
                             ty,
                             mutated,
                         );
-                        param.indexed = p
-                            .get("id")
-                            .and_then(Value::as_str)
-                            .is_some_and(|id| indexed.contains(id));
+                        let id = p.get("id").and_then(Value::as_str).unwrap_or("");
+                        let pointer = matches!(param.ty, Type::CPointer { .. });
+                        param.indexed = pointer && self.indexed.contains(id);
+                        param.deref_only =
+                            pointer && !param.indexed && self.deref_only.contains(id);
                         param
                     })
                     .collect();
@@ -851,7 +1088,7 @@ impl Builder<'_> {
                             self.mark(
                                 file,
                                 node,
-                                format!("standard library function outside the v1 runtime ({name})"),
+                                format!("{STD_FUNCTION_OUTSIDE_V1} ({name})"),
                             );
                         }
                         _ => {}
@@ -951,6 +1188,7 @@ fn param(name: String, ty: Type, mutated: bool) -> Param {
         observed: Vec::new(),
         keywords: false,
         indexed: false,
+        deref_only: false,
     }
 }
 

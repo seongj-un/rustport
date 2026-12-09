@@ -175,6 +175,10 @@ pub struct Skeleton {
     python: Option<PythonEntry>,
     /// C: the module with `main`. `None` for TypeScript and Python.
     c: Option<CEntry>,
+    /// C: c2rust's machine translation of a function, by slot id: shown
+    /// to the model as a reference only, never put in the crate (stage 3
+    /// decision 2). Empty for TypeScript and Python, and without c2rust.
+    pub references: BTreeMap<String, String>,
 }
 
 /// How a C crate starts (see [`Skeleton::main_rs`]).
@@ -401,6 +405,7 @@ pub fn generate(program: &Program, package: &str) -> Skeleton {
         impl_generics: builder.impl_generics,
         python,
         c: None,
+        references: BTreeMap::new(),
     }
 }
 
