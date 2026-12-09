@@ -700,12 +700,20 @@ impl Reader<'_> {
         // reach the `rt_` call: a missing `Some(0o600)` makes the file
         // with the default mode, which no case output shows. (C writes
         // octal as `0644`, read here as decimal: not checked.)
+        // Only what the `rt_` calls get counts (a stray `384` elsewhere
+        // does not), and a mode the original gives by a constant's name
+        // (`{ mode: FILE_MODE }`) needs that name there (issue #31).
         if slot.writes_files && !self.ask.skeleton.is_c() {
-            let mut given = BTreeSet::new();
-            literal_values(tokens.clone(), &mut given);
+            let (given, names) = rt_call_arguments(tokens.clone());
             for mode in original_modes(&slot.ts_source).difference(&given) {
                 problems.push(format!(
                     "원본 {} 함수가 권한 {mode:#o}를 주는데 응답에 그 값이 없습니다. rt_ 함수의 mode 인자로 Some({mode:#o})를 넘겨 주세요",
+                    self.lang()
+                ));
+            }
+            for name in original_mode_names(&slot.ts_source).difference(&names) {
+                problems.push(format!(
+                    "원본 {} 함수가 권한을 상수 {name}로 주는데 응답의 rt_ 호출 인자에 {name}가 없습니다. rt_ 함수의 mode 인자로 Some({name})를 넘겨 주세요",
                     self.lang()
                 ));
             }
@@ -1225,6 +1233,73 @@ fn original_modes(source: &str) -> BTreeSet<u64> {
     found
 }
 
+/// The constants the original gives as permission bits by name: a
+/// SCREAMING_CASE name right after `mode:` or `mode=` (`{ mode: FILE_MODE
+/// }`, `mkdir(mode=DIR_MODE)`, `perms.FILE_MODE` by its last part). Other
+/// names are left out: `mode: number` is a type, and Python's `open(p,
+/// mode=m)` takes an open mode, not permission bits (issue #31).
+fn original_mode_names(source: &str) -> BTreeSet<String> {
+    let bytes = source.as_bytes();
+    let mut found = BTreeSet::new();
+    for (i, _) in source.match_indices("mode") {
+        let before = i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        let rest = source[i + 4..].trim_start();
+        if before || !(rest.starts_with(':') || rest.starts_with('=')) || rest.starts_with("==") {
+            continue;
+        }
+        let value = rest[1..].trim_start();
+        let end = value
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.'))
+            .unwrap_or(value.len());
+        let name = value[..end].rsplit('.').next().unwrap_or("");
+        let screaming = name.starts_with(|c: char| c.is_ascii_uppercase())
+            && name
+                .chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
+        if screaming {
+            found.insert(name.to_string());
+        }
+    }
+    found
+}
+
+/// What the answer's `rt_` calls get as arguments (`js::rt_write_file(p,
+/// d, Some(0o600))`): the integer literal values and the identifiers in
+/// their argument lists, nested groups included.
+fn rt_call_arguments(tokens: TokenStream) -> (BTreeSet<u64>, BTreeSet<String>) {
+    fn arguments(tokens: TokenStream, values: &mut BTreeSet<u64>, names: &mut BTreeSet<String>) {
+        for tree in tokens {
+            match tree {
+                TokenTree::Group(group) => arguments(group.stream(), values, names),
+                TokenTree::Literal(literal) => values.extend(int_value(&literal.to_string())),
+                TokenTree::Ident(ident) => {
+                    names.insert(ident.to_string());
+                }
+                TokenTree::Punct(_) => {}
+            }
+        }
+    }
+    fn walk(tokens: TokenStream, values: &mut BTreeSet<u64>, names: &mut BTreeSet<String>) {
+        let trees: Vec<TokenTree> = tokens.into_iter().collect();
+        for (i, tree) in trees.iter().enumerate() {
+            match tree {
+                TokenTree::Ident(ident) if ident.to_string().starts_with("rt_") => {
+                    if let Some(TokenTree::Group(args)) = trees.get(i + 1)
+                        && args.delimiter() == Delimiter::Parenthesis
+                    {
+                        arguments(args.stream(), values, names);
+                    }
+                }
+                TokenTree::Group(group) => walk(group.stream(), values, names),
+                _ => {}
+            }
+        }
+    }
+    let (mut values, mut names) = (BTreeSet::new(), BTreeSet::new());
+    walk(tokens, &mut values, &mut names);
+    (values, names)
+}
+
 /// The value of an integer literal in Rust, TypeScript or Python
 /// (`0o600`, `0x1FF`, `384`, `0o600u32`, `1_000`); None for anything else.
 fn int_value(literal: &str) -> Option<u64> {
@@ -1238,17 +1313,6 @@ fn int_value(literal: &str) -> Option<u64> {
     // A Rust suffix (`u32`, `i64`, `usize`); `u` and `i` are no digits.
     let digits = &digits[..digits.find(['u', 'i']).unwrap_or(digits.len())];
     u64::from_str_radix(digits, radix).ok()
-}
-
-/// Every integer literal value in `tokens`, nested groups included.
-fn literal_values(tokens: TokenStream, out: &mut BTreeSet<u64>) {
-    for tree in tokens {
-        match tree {
-            TokenTree::Group(group) => literal_values(group.stream(), out),
-            TokenTree::Literal(literal) => out.extend(int_value(&literal.to_string())),
-            _ => {}
-        }
-    }
 }
 
 fn flatten(tokens: TokenStream, out: &mut Vec<Tok>) {
