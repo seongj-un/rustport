@@ -816,7 +816,9 @@ fn file_changes_match_cpython() {
             .map_err(|(c, m)| (c.to_string(), m.to_string()))
     };
     py::Path::new(&at("f")).rt_write_text("x", None).unwrap();
-    py::Path::new(&at("d")).rt_mkdir(false, false).unwrap();
+    py::Path::new(&at("d"))
+        .rt_mkdir(false, false, None)
+        .unwrap();
     for (rel, mode, expected) in FILE_WRITES {
         let got = py::TextIO::rt_open_write(&at(rel), mode, Some("utf-8"), None)
             .and_then(|f| f.write("one\n"))
@@ -829,13 +831,51 @@ fn file_changes_match_cpython() {
     );
     for (rel, parents, exist_ok, expected) in MKDIRS {
         let got = py::Path::new(&at(rel))
-            .rt_mkdir(*parents, *exist_ok)
+            .rt_mkdir(*parents, *exist_ok, None)
             .map(|()| String::new());
         assert_eq!(seen(got), want(expected), "{rel} {parents} {exist_ok}");
     }
     // Reading modes are `open`; `rt_open_write` takes only w, a and x.
     let e = py::TextIO::rt_open_write(&at("a.txt"), "r", None, None).unwrap_err();
     assert_eq!(e.class, "ValueError");
+}
+
+/// `mode=` as CPython 3.14.9 and 3.12.3 applied it (umask 002 there;
+/// 0o700 and 0o711 have no bits a usual umask takes away):
+/// `Path.mkdir(mode=0o700)` and `os.mkdir(p, 0o711)` give the folder the
+/// mode; with `parents` (and `os.makedirs`) only the last folder gets it,
+/// the parents get the default 0o777 under the umask; a folder that exists
+/// keeps its bits with `exist_ok`.
+#[test]
+fn mkdir_mode_matches_cpython() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().to_str().unwrap();
+    let at = |rel: &str| format!("{base}/{rel}");
+    let bits = |rel: &str| std::fs::metadata(at(rel)).unwrap().permissions().mode() & 0o777;
+    std::fs::create_dir(at("plain")).unwrap();
+    py::Path::new(&at("d700"))
+        .rt_mkdir(false, false, Some(0o700))
+        .unwrap();
+    assert_eq!(bits("d700"), 0o700);
+    py::Path::new(&at("k711"))
+        .rt_mkdir(false, false, Some(0o711))
+        .unwrap();
+    assert_eq!(bits("k711"), 0o711);
+    py::Path::new(&at("p/q/r"))
+        .rt_mkdir(true, false, Some(0o700))
+        .unwrap();
+    assert_eq!(bits("p/q/r"), 0o700);
+    assert_eq!(bits("p"), bits("plain"));
+    assert_eq!(bits("p/q"), bits("plain"));
+    py::Path::new(&at("p/q/r"))
+        .rt_mkdir(true, true, Some(0o755))
+        .unwrap();
+    assert_eq!(bits("p/q/r"), 0o700);
+    py::Path::new(&at("ddef"))
+        .rt_mkdir(false, false, None)
+        .unwrap();
+    assert_eq!(bits("ddef"), bits("plain"));
 }
 
 #[test]
