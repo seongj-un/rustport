@@ -560,6 +560,13 @@ pub enum Type {
 /// before any model call when one is there.
 pub const FILE_OPERATION_OUTSIDE_V1: &str = "file operation outside the v1 range";
 
+/// The `construct` of an [`Unsupported`] entry for a TypeScript call that
+/// makes a file or folder with permission bits the frontend cannot follow
+/// (`file mode source unknown (mkdirSync)`, issue #45): its record in
+/// [`Function::file_modes`] has no names, literals or parts, so no answer
+/// could be checked, and `convert` stops before any model call.
+pub const FILE_MODE_UNKNOWN: &str = "file mode source unknown";
+
 /// The `construct` of an [`Unsupported`] entry for local time or the
 /// current time in TypeScript code the entry point reaches (`local time
 /// outside the v1 range (Date.getFullYear)`): the runtime's `Date` is UTC

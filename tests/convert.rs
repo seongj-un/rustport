@@ -725,6 +725,69 @@ fn file_operations_outside_v1_stop_before_any_model_call() {
     }
 }
 
+/// Issue #45: a TypeScript file-making call whose permission bits the
+/// frontend cannot follow stops before any model call (an empty replay
+/// folder: a call would fail), with the reason and the call in the report;
+/// a project method named like one and a comment do not stop anything.
+#[test]
+fn unknown_file_modes_stop_before_any_model_call() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let ts = dir.path().join("ts");
+    fs::create_dir_all(ts.join("src")).unwrap();
+    fs::write(
+        ts.join("src/main.ts"),
+        "import { mkdirSync, writeFileSync } from \"node:fs\";\n\nclass Disk {\n  writeFileSync(p: string, d: string): void {\n    void p;\n    void d;\n  }\n}\n\n// mkdirSync(dir) is in a comment\nexport function setup(dir: string, disk: Disk): void {\n  disk.writeFileSync(dir, \"x\");\n  writeFileSync(dir, \"x\", { mode: 0o600 });\n  mkdirSync(dir, process.argv[3]!);\n}\n\nsetup(process.argv[2], new Disk());\n",
+    )
+    .unwrap();
+    let replay = dir.path().join("empty-replay");
+    fs::create_dir_all(&replay).unwrap();
+    let out = dir.path().join("out");
+    let run = rustport()
+        .args(["convert"])
+        .arg(&ts)
+        .args(["--lang", "ts", "--out"])
+        .arg(&out)
+        .arg("--replay")
+        .arg(&replay)
+        .current_dir(repo())
+        .output()
+        .unwrap();
+    let stdout = stdout_text(&run);
+    assert_eq!(
+        run.status.code(),
+        Some(1),
+        "{stdout}\n{}",
+        stderr_text(&run)
+    );
+    assert!(
+        stdout.contains("권한이 어디서 오는지 프런트엔드가 알 수 없는 파일·폴더 생성이 있어 모델을 부르지 않고 멈췄습니다"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("녹화된 응답이 없습니다"), "{stdout}");
+    let report: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(out.join("rustport-report.json")).unwrap())
+            .unwrap();
+    assert_eq!(report["llm"]["calls"], 0);
+    let listed = report["file_modes_unknown"].as_array().unwrap();
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert!(
+        listed[0].as_str().unwrap().contains("(mkdirSync)"),
+        "{listed:?}"
+    );
+    // The project method `disk.writeFileSync` and the comment are not
+    // file operations either.
+    assert_eq!(
+        report["file_operations_outside_v1"],
+        serde_json::json!([]),
+        "{report}"
+    );
+    assert!(
+        stdout.contains("main.ts:14: file mode source unknown (mkdirSync)"),
+        "{stdout}"
+    );
+}
+
 /// A C program that calls a standard function the runtime does not have
 /// (`rand`) stops before any model call (an empty replay folder: a call
 /// would fail), with the call in the report; a project function named
