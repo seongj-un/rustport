@@ -1985,6 +1985,8 @@ def main(argv):
         args = args[:i] + args[i + 2:]
     if len(args) != 1:
         fail("usage: extract.py <src> [--observed <file>]")
+    if os.path.islink(args[0]):
+        fail(f"links are not supported: {args[0]}")
     root = os.path.realpath(args[0])
     if not os.path.isdir(root):
         fail(f"not a folder: {root}")

@@ -323,6 +323,48 @@ fn links_in_the_source_folder_stop_the_frontend() {
     }
 }
 
+/// A source folder that is itself a link is refused, for TypeScript and
+/// Python: the frontends would read (and the confined run be allowed to
+/// read) the folder it names, and the sources go into prompts and
+/// recordings.
+#[test]
+fn a_source_folder_that_is_a_link_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    for (lang, file, text) in [
+        (
+            rustport::lang::Lang::Python,
+            "main.py",
+            "SRC_LINK_MARKER_9d2c = 1\n",
+        ),
+        (
+            rustport::lang::Lang::Ts,
+            "main.ts",
+            "export const SRC_LINK_MARKER_9d2c = 1;\n",
+        ),
+    ] {
+        let outside = dir.path().join(format!("outside-{file}"));
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join(file), text).unwrap();
+        let project = dir.path().join(format!("project-{file}"));
+        fs::create_dir(&project).unwrap();
+        std::os::unix::fs::symlink(&outside, project.join("src")).unwrap();
+        let err = match rustport::convert::read_input(&project, Some(lang)) {
+            Ok(_) => panic!("{file}: a linked src folder was read"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), rustport::error::ErrorKind::Usage, "{file}");
+        assert!(err.message().contains("링크"), "{file}: {}", err.message());
+        assert!(!err.message().contains("SRC_LINK_MARKER_9d2c"));
+    }
+    // The frontends refuse it too when called directly.
+    let link = dir.path().join("project-main.py/src");
+    let err = extract_py(&link, None).unwrap_err();
+    assert!(err.message().contains("링크"), "{}", err.message());
+    let link = dir.path().join("project-main.ts/src");
+    let err = frontend::extract_ts(&link).unwrap_err();
+    assert!(err.message().contains("링크"), "{}", err.message());
+}
+
 /// Markers the record must never hold: a value given as an argument, the
 /// expected output (never read), and a number from an input file.
 const MARKERS: &[&str] = &["MARKER_UNIT_7c1e", "EXPECTED_MARKER_5d2f", "1.5", "2.5"];
