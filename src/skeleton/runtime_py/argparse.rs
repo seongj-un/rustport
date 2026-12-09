@@ -37,9 +37,6 @@ pub enum Nargs {
     Exactly(usize),
     /// Flags (`store_true`, `count`, `help`).
     Zero,
-    /// The command of [`ArgumentParser::add_subparsers`]: its name and
-    /// every string after it (`'A...'`).
-    Parser,
 }
 
 /// What an argument does when it is given (`action=`).
@@ -159,6 +156,9 @@ pub struct Arg {
     /// help.
     pub help: Option<String>,
     pub metavar: Option<String>,
+    /// The command of `add_subparsers`: its name and every string after it
+    /// (`nargs=PARSER`).
+    command: bool,
 }
 
 impl std::fmt::Debug for Arg {
@@ -204,6 +204,7 @@ impl Arg {
             required: false,
             help: None,
             metavar: None,
+            command: false,
         }
     }
 
@@ -345,6 +346,9 @@ impl Arg {
 
     fn format_args(&self, default: &str) -> String {
         let m = self.metavar_text(default);
+        if self.command {
+            return format!("{m} ...");
+        }
         match self.nargs {
             Nargs::One => m,
             Nargs::Optional => format!("[{m}]"),
@@ -352,7 +356,6 @@ impl Arg {
             Nargs::OneOrMore => format!("{m} [{m} ...]"),
             Nargs::Exactly(n) => vec![m; n].join(" "),
             Nargs::Zero => String::new(),
-            Nargs::Parser => format!("{m} ..."),
         }
     }
 
@@ -768,7 +771,7 @@ impl ArgumentParser {
             vec![],
             spec.dest.clone().unwrap_or_else(|| SUPPRESS.to_string()),
         );
-        arg.nargs = Nargs::Parser;
+        arg.command = true;
         arg.required = spec.required;
         arg.help = spec.help;
         arg.metavar = spec.metavar;
@@ -1088,7 +1091,7 @@ impl ArgumentParser {
         let mut action_max = 0;
         for a in &actions {
             action_max = action_max.max(len(&a.invocation()) + 2);
-            if a.nargs == Nargs::Parser {
+            if a.command {
                 for (shown, _) in self.listed() {
                     action_max = action_max.max(len(shown) + 4);
                 }
@@ -1106,7 +1109,7 @@ impl ArgumentParser {
             let items: Vec<String> = actions
                 .iter()
                 .filter(|a| a.is_positional() == positional)
-                .filter(|a| titled.is_none() || a.nargs != Nargs::Parser)
+                .filter(|a| titled.is_none() || !a.command)
                 .map(|a| self.format_action(a, 2, help_position, width))
                 .collect();
             if items.is_empty() {
@@ -1141,7 +1144,7 @@ impl ArgumentParser {
     fn format_action(&self, a: &Arg, indent: usize, help_position: usize, width: usize) -> String {
         let mut out = self.format_one(a, indent, help_position, width);
         // The commands added with a `help=`, 2 spaces further in.
-        if a.nargs == Nargs::Parser {
+        if a.command {
             for (shown, help) in self.listed() {
                 let command = Arg::positional(shown).help(help);
                 out.push_str(&self.format_one(&command, indent + 2, help_position, width));
@@ -1395,7 +1398,7 @@ impl ArgumentParser {
                 let index = positionals[k];
                 let mut args: Vec<String> = argv[at..at + count].to_vec();
                 // The command keeps a `--` after its name for its parser.
-                let strip = if self.args[index].nargs == Nargs::Parser {
+                let strip = if self.args[index].command {
                     pattern.get(at) == Some(&'-')
                 } else {
                     pattern[at..at + count].contains(&'-')
@@ -1572,7 +1575,6 @@ impl ArgumentParser {
             Nargs::Exactly(1) => "expected 1 argument".to_string(),
             Nargs::Exactly(n) => format!("expected {n} arguments"),
             Nargs::ZeroOrMore | Nargs::Zero => "expected one argument".to_string(),
-            Nargs::Parser => "expected at least one argument".to_string(),
         };
         ParseError {
             argument: Some(a.name()),
@@ -1626,7 +1628,7 @@ impl ArgumentParser {
         command_extras: &mut Vec<String>,
     ) -> Result<(), Stop> {
         let a = &self.args[i];
-        if a.nargs == Nargs::Parser {
+        if a.command {
             return self.take_command(a, args, ns, command_extras);
         }
         let value = if args.is_empty() && a.nargs == Nargs::Optional {
@@ -1794,8 +1796,6 @@ fn match_option(a: &Arg, pattern: &[char]) -> Option<usize> {
             let ok = pattern.len() >= n && pattern[..n].iter().all(|c| *c == 'A' || *c == 'O');
             ok.then_some(n)
         }
-        // Only a positional takes a command.
-        Nargs::Parser => None,
     }
 }
 
@@ -1804,6 +1804,14 @@ fn match_option(a: &Arg, pattern: &[char]) -> Option<usize> {
 fn positional_lengths(a: &Arg, pattern: &[char]) -> Vec<usize> {
     let dashes = |from: usize| pattern[from..].iter().take_while(|c| **c == '-').count();
     let mut out = Vec::new();
+    if a.command {
+        // `-*A[-AO]*`: the command's name and everything after it.
+        let lead = dashes(0);
+        if pattern.get(lead) == Some(&'A') {
+            out.extend((lead + 1..=pattern.len()).rev());
+        }
+        return out;
+    }
     match a.nargs {
         Nargs::One | Nargs::Exactly(_) => {
             let n = match a.nargs {
@@ -1848,13 +1856,6 @@ fn positional_lengths(a: &Arg, pattern: &[char]) -> Vec<usize> {
             }
         }
         Nargs::Zero => out.push(0),
-        // `-*A[-AO]*`: the command's name and everything after it.
-        Nargs::Parser => {
-            let lead = dashes(0);
-            if pattern.get(lead) == Some(&'A') {
-                out.extend((lead + 1..=pattern.len()).rev());
-            }
-        }
     }
     out
 }
