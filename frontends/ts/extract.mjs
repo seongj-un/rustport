@@ -382,6 +382,38 @@ function isThrowingRuntimeCall(call) {
   const callee = call.expression;
   if (ts.isPropertyAccessExpression(callee) && callee.name.text === "parse" && ts.isIdentifier(callee.expression)
     && callee.expression.text === "JSON") return true;
+  const name = fsFunctionName(call);
+  return name !== undefined && name.endsWith("Sync");
+}
+
+/** `node:fs` functions that change files in a way no runtime function does
+ * in v1 (the runtime has `writeFileSync`, `appendFileSync` and
+ * `mkdirSync`): marked unsupported with `FILE_OPERATION_OUTSIDE_V1`, and
+ * convert stops before any model call. */
+const FILE_CHANGES_OUTSIDE_V1 = new Set([
+  "unlinkSync", "unlink", "rmSync", "rm", "rmdirSync", "rmdir", "renameSync", "rename", "copyFileSync", "copyFile",
+  "cpSync", "cp", "truncateSync", "truncate", "symlinkSync", "symlink", "linkSync", "link", "chmodSync", "chmod",
+  "utimesSync", "utimes", "mkdtempSync", "mkdtemp", "createWriteStream", "writeSync", "writeFile", "appendFile",
+  "mkdir",
+]);
+const FILE_OPERATION_OUTSIDE_V1 = "file operation outside the v1 range";
+
+/** Marks `call` when it changes files in a way v1 cannot (once per call). */
+function markFileOperation(call) {
+  const name = fsFunctionName(call);
+  if (name === undefined || !FILE_CHANGES_OUTSIDE_V1.has(name)) return;
+  const construct = `${FILE_OPERATION_OUTSIDE_V1} (${name})`;
+  const span = spanOf(call);
+  const file = relOf(call.getSourceFile());
+  if (unsupported.some((u) => u.file === file && u.line === span.line && u.column === span.column && u.construct === construct)) return;
+  markUnsupported(call, construct);
+}
+
+/** The name of the `node:fs` (or `fs`) function `call` calls, imported by
+ * name or through the module's default or namespace import; else
+ * undefined. */
+function fsFunctionName(call) {
+  const callee = call.expression;
   const onModule = ts.isPropertyAccessExpression(callee);
   const local = onModule ? callee.expression : callee;
   if (!ts.isIdentifier(local)) return false;
@@ -393,8 +425,8 @@ function isThrowingRuntimeCall(call) {
   let name;
   if (onModule) name = callee.name.text;
   else if (ts.isImportSpecifier(decl)) name = (decl.propertyName ?? decl.name).text;
-  else return false;
-  return THROWING_MODULES.has(importDecl.moduleSpecifier.text) && name.endsWith("Sync");
+  else return undefined;
+  return THROWING_MODULES.has(importDecl.moduleSpecifier.text) ? name : undefined;
 }
 
 /** A `const` at the top of a module whose value is not a function: what
@@ -620,6 +652,7 @@ function scanUnit(body, params) {
         });
       } else if (ts.isCallExpression(node)) {
         if (!caught && isThrowingRuntimeCall(node)) facts.throws = true;
+        markFileOperation(node);
         if (ts.isPropertyAccessExpression(node.expression) && MUTATING_METHODS.has(node.expression.name.text)) {
           changed(value(node.expression.expression));
         }

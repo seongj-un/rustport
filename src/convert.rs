@@ -17,11 +17,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::commands::{self, BuildOptions, Trust};
-use crate::crate_check;
 use crate::error::Error;
 use crate::frontend::{self, Observations};
 use crate::fsutil;
-use crate::ir::Program;
+use crate::ir::{self, Program};
 use crate::lang::{self, Lang};
 use crate::sample::{self, Sample};
 use crate::sandbox::{self, Isolation};
@@ -269,6 +268,18 @@ pub fn convert(options: &ConvertOptions) -> Result<bool, Error> {
     let input = read_input(&options.project, options.lang)?;
     prepare_out(&options.out)?;
     let skeleton = skeleton::generate(&input.program, &input.package);
+    // No runtime function does these, and model code may not use std::fs:
+    // every function with one would fail after its calls.
+    let outside: Vec<String> = input
+        .program
+        .unsupported
+        .iter()
+        .filter(|u| u.construct.starts_with(ir::FILE_OPERATION_OUTSIDE_V1))
+        .map(|u| format!("{}:{}: {}: {}", u.file, u.line, u.construct, u.excerpt))
+        .collect();
+    if !options.skeleton_only && !outside.is_empty() {
+        return stop_outside_v1(&input, options, &outside);
+    }
     if options.skeleton_only {
         for note in &input.program.notes {
             say!("  프런트엔드  {note}");
@@ -276,6 +287,45 @@ pub fn convert(options: &ConvertOptions) -> Result<bool, Error> {
         return check_skeleton(&skeleton, options, isolation, frontend_report(&input));
     }
     crate::verify::run(&input, &skeleton, options, isolation)
+}
+
+/// Stops before any model call: the program changes files in a way v1
+/// cannot convert (`unlinkSync`, `Path.unlink`). Writes a report with the
+/// calls and returns `false` (the conversion is not complete).
+fn stop_outside_v1(
+    input: &Input,
+    options: &ConvertOptions,
+    outside: &[String],
+) -> Result<bool, Error> {
+    let stopped = "v1에서 옮기지 못하는 파일 작업이 있어 모델을 부르지 않고 멈췄습니다(파일 지우기, 이름 바꾸기, 복사 등은 v1 범위 밖)";
+    let mut report = serde_json::json!({
+        "schema_version": 1,
+        "package": input.package,
+        "complete": false,
+        "stopped": stopped,
+        "file_operations_outside_v1": outside,
+        "llm": { "calls": 0 },
+    });
+    if let (Some(report), serde_json::Value::Object(extra)) =
+        (report.as_object_mut(), frontend_report(input))
+    {
+        report.extend(extra);
+    }
+    write_crate(
+        &options.out,
+        &BTreeMap::from([(
+            REPORT_FILE.to_string(),
+            format!(
+                "{}\n",
+                serde_json::to_string_pretty(&report).unwrap_or_default()
+            ),
+        )]),
+    )?;
+    for line in outside {
+        say!("  범위 밖  {line}");
+    }
+    say!("멈춘 이유: {stopped}");
+    Ok(false)
 }
 
 /// The original's Python (path and version, decision 4); `None` for
@@ -361,13 +411,9 @@ pub(crate) fn check_skeleton(
         .as_deref()
         .map(commands::prepare_target_dir)
         .transpose()?;
-    let prepared = commands::prepare_build(
-        &options.out,
-        target_dir.as_deref(),
-        isolation,
-        crate_check::Origin::Converted,
-    )
-    .map_err(|f| f.error)?;
+    let prepared =
+        commands::prepare_converted_build(&options.out, target_dir.as_deref(), isolation)
+            .map_err(|f| f.error)?;
     match prepared.build(
         &options.out,
         &skeleton.package,

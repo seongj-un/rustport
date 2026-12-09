@@ -410,6 +410,17 @@ pub struct PreparedBuild {
     pub unsafe_count: usize,
 }
 
+/// [`prepare_build`] for a crate `convert` wrote: every build of a
+/// conversion goes through here, so the crate check applies the rules for
+/// converted crates (no `fs` outside the runtime files).
+pub fn prepare_converted_build(
+    crate_dir: &Path,
+    target_dir: Option<&Path>,
+    isolation: Isolation,
+) -> Result<PreparedBuild, BuildFailure> {
+    prepare_build(crate_dir, target_dir, isolation, Origin::Converted)
+}
+
 /// Copies the crate, checks the copy (by the rules for `origin`), writes
 /// `Cargo.lock` and downloads the dependencies outside the sandbox (no
 /// crate code runs), and prepares the confinement of the build (see
@@ -1214,6 +1225,39 @@ fn print_json(sample: &Sample, reports: &[CaseReport], passed: usize) -> Result<
 mod tests {
     use super::*;
     use crate::error::ErrorKind;
+
+    /// Every build of a conversion goes through `prepare_converted_build`,
+    /// which checks by the rules for converted crates: `std::fs` outside
+    /// the runtime files is refused before cargo runs. The same crate given
+    /// to `compare --rust` passes the check.
+    #[test]
+    fn converted_builds_refuse_fs_outside_the_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("src/main.rs"),
+            "fn main() { let _ = std::fs::write(\"x\", \"y\"); }\n",
+        )
+        .unwrap();
+        let failure = match prepare_converted_build(dir.path(), None, Isolation::Off) {
+            Err(failure) => failure,
+            Ok(_) => panic!("a converted crate with std::fs was prepared"),
+        };
+        assert!(matches!(failure.reason, ErrorReason::CrateRefused));
+        let log = failure.error.log().unwrap_or_default();
+        assert!(
+            log.contains(
+                "src/main.rs: 변환된 크레이트는 런타임 파일 밖에서 std::fs를 쓸 수 없습니다"
+            ),
+            "{log}"
+        );
+        assert!(crate_check::check(dir.path(), Origin::Given).is_ok());
+    }
 
     #[test]
     fn refusals_are_found_in_every_runtime_wording() {

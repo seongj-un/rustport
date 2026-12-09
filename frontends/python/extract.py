@@ -130,6 +130,26 @@ RAISING_METHODS = {
     "rename": ["OSError"],
     "iterdir": ["OSError"],
 }
+# File operations no runtime function does in v1 (the runtime changes
+# files only with open(p, "w"/"a"/"x"), Path.write_text and Path.mkdir):
+# marked unsupported with this construct, and convert stops before any
+# model call. Path methods count only on a receiver known to be a Path.
+FILE_OPERATION_OUTSIDE_V1 = "file operation outside the v1 range"
+PATH_CHANGES_OUTSIDE_V1 = {
+    "unlink", "rmdir", "rename", "replace", "touch", "write_bytes", "symlink_to", "hardlink_to", "chmod", "lchmod",
+}
+STD_CHANGES_OUTSIDE_V1 = {
+    ("os", name) for name in (
+        "remove", "unlink", "rename", "renames", "replace", "rmdir", "removedirs", "truncate", "symlink", "link",
+        "chmod", "utime",
+    )
+} | {
+    ("shutil", name) for name in (
+        "rmtree", "copy", "copy2", "copyfile", "copytree", "copymode", "copystat", "move", "chown",
+        "make_archive", "unpack_archive",
+    )
+}
+
 # Iterating these runtime readers can raise (bad CSV, undecodable input).
 RAISING_ITERATION = {
     "csv.DictReader": ["csv.Error", "UnicodeDecodeError"],
@@ -1272,6 +1292,8 @@ class Analyzer:
         # them (`c = Counter()`, `d = {}`, `x: dict[str, int] = ...`), so
         # `c[k] += 1` on a Counter is no lookup that raises.
         self.local_types = {}
+        # Locals made from a path (`p = Path(x)`, `q = p / "a"`).
+        self.path_locals = set()
 
     def local_names(self, node):
         """Names the function binds itself (symtable), so a module constant
@@ -1467,12 +1489,43 @@ class Analyzer:
                 return {"kind": "array", "element": {"kind": "string"}}
         return None
 
+    def is_path(self, e):
+        """Whether `e` is known to be a `pathlib.Path`: by its type, a call
+        of `Path(...)`, `path / "x"`, or a local made from one."""
+        ty = self.type_of(e)
+        if ty is not None:
+            return ty.get("kind") == "runtime" and ty.get("name") == "pathlib.Path"
+        if isinstance(e, ast.Call):
+            found = self.scope.dotted(e.func)
+            return bool(found) and found[0] == "std" and found[1] == "pathlib"
+        if isinstance(e, ast.BinOp) and isinstance(e.op, ast.Div):
+            return self.is_path(e.left)
+        if isinstance(e, ast.Name):
+            return e.id in self.path_locals
+        return False
+
+    def file_operation(self, node, func):
+        """Marks a call that changes files in a way no runtime function
+        does (`p.unlink()`, `os.remove(p)`, `shutil.rmtree(d)`)."""
+        what = None
+        if isinstance(func, ast.Attribute) and func.attr in PATH_CHANGES_OUTSIDE_V1 and self.is_path(func.value):
+            what = f"Path.{func.attr}"
+        found = self.scope.dotted(func)
+        if found and found[0] == "std" and ((found[1], found[2]) in STD_CHANGES_OUTSIDE_V1 or found[1] == "tempfile"):
+            what = f"{found[1]}.{found[2]}"
+        if what is not None:
+            self.program.mark_unsupported(self.unit.rel, node, f"{FILE_OPERATION_OUTSIDE_V1} ({what})")
+
     def note_local(self, target, value, annotation=None):
         """Records the class of a local from `x = Cls(...)` or `x: Cls`,
         and runtime readers made in the function (`r = csv.reader(f)`)."""
         if not isinstance(target, ast.Name):
             return
         self.local_types.pop(target.id, None)
+        if value is not None and self.is_path(value):
+            self.path_locals.add(target.id)
+        else:
+            self.path_locals.discard(target.id)
         if annotation is not None:
             ty = TypeReader(self.program, self.scope).read(annotation)
             if ty.get("kind") == "named" and (ty.get("file"), ty.get("name")) in self.program.classes:
@@ -1751,6 +1804,7 @@ class Analyzer:
             # missing, which the model could not add.
             for key in self.methods_named(func.attr):
                 unit.sites.append((key, f"may call {key[1]} (line {line})", handlers))
+        self.file_operation(node, func)
         raised = self.std_call(node)
         if raised:
             label = ast.unparse(func)
