@@ -1,0 +1,1013 @@
+//! The C runtime every converted C crate gets as `src/c.rs`: what the
+//! program sees of the C library, written to print and fail as glibc does
+//! (`printf` formats, `strerror` text, `strtol` edge cases, the C locale's
+//! `ctype`). Converted code calls these instead of `print!`, `std::fs` or
+//! `std::process`. Every function that changes files has a name starting
+//! with `rt_` (`rt_fopen_write`); only functions whose C code changes
+//! files may call them.
+//!
+//! Strings are bytes (`&[u8]`, no NUL): C `char *` text is bytes, and the
+//! tests compare bytes.
+#![allow(dead_code)]
+
+use std::cell::RefCell;
+use std::io::{Read, Write};
+use std::rc::Rc;
+
+// ------------------------------------------------------------------- main
+
+/// `argv` as `main` gets it: the program name first, then every argument,
+/// as bytes (no NUL). `argc` is its length.
+pub fn args() -> Vec<Vec<u8>> {
+    use std::os::unix::ffi::OsStringExt;
+    std::env::args_os().map(OsStringExt::into_vec).collect()
+}
+
+// ------------------------------------------------------------------ errno
+
+thread_local! {
+    static ERRNO: RefCell<i32> = const { RefCell::new(0) };
+}
+
+/// `errno`.
+pub fn errno() -> i32 {
+    ERRNO.with(|e| *e.borrow())
+}
+
+/// `errno = value`.
+pub fn set_errno(value: i32) {
+    ERRNO.with(|e| *e.borrow_mut() = value);
+}
+
+/// `ENOENT`, `EACCES` and the other error numbers the samples use.
+pub const ENOENT: i32 = 2;
+pub const EIO: i32 = 5;
+pub const EACCES: i32 = 13;
+pub const EEXIST: i32 = 17;
+pub const ENOTDIR: i32 = 20;
+pub const EISDIR: i32 = 21;
+pub const EINVAL: i32 = 22;
+pub const ERANGE: i32 = 34;
+
+/// `strerror(e)`: glibc's English text (`No such file or directory`,
+/// `Unknown error 1000`).
+pub fn strerror(e: i32) -> Vec<u8> {
+    let text = std::io::Error::from_raw_os_error(e).to_string();
+    let text = match text.rfind(" (os error ") {
+        Some(at) => text[..at].to_string(),
+        None => text,
+    };
+    text.into_bytes()
+}
+
+/// `perror(s)`: `s: <strerror(errno)>` on stderr (just the text when `s`
+/// is empty).
+pub fn perror(s: &[u8]) {
+    let mut line = Vec::new();
+    if !s.is_empty() {
+        line.extend_from_slice(s);
+        line.extend_from_slice(b": ");
+    }
+    line.extend_from_slice(&strerror(errno()));
+    line.push(b'\n');
+    stderr().write_bytes(&line);
+}
+
+fn errno_of(e: &std::io::Error) -> i32 {
+    e.raw_os_error().unwrap_or(EIO)
+}
+
+// ---------------------------------------------------------------- streams
+
+/// What a `FILE *` reads from or writes to.
+enum Inner {
+    Stdin,
+    Stdout,
+    Stderr,
+    Reader(std::fs::File),
+    Writer(std::fs::File),
+    Closed,
+}
+
+struct Stream {
+    inner: Inner,
+    /// Read side: bytes read ahead and not yet given out.
+    ahead: Vec<u8>,
+    at: usize,
+    eof: bool,
+    error: bool,
+    /// Write side: bytes not yet written (stdout and files are fully
+    /// buffered, as glibc buffers them when they are not a terminal).
+    out: Vec<u8>,
+}
+
+/// A `FILE *`. Clones share the stream, as copies of a pointer do.
+#[derive(Clone)]
+pub struct File(Rc<RefCell<Stream>>);
+
+impl std::fmt::Debug for File {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FILE")
+    }
+}
+
+impl PartialEq for File {
+    fn eq(&self, other: &File) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+/// glibc writes a fully buffered stream out when this many bytes wait.
+const BUFFER: usize = 4096;
+
+impl File {
+    fn new(inner: Inner) -> File {
+        File(Rc::new(RefCell::new(Stream {
+            inner,
+            ahead: Vec::new(),
+            at: 0,
+            eof: false,
+            error: false,
+            out: Vec::new(),
+        })))
+    }
+
+    /// Writes `bytes` (buffered for stdout and files, at once for
+    /// stderr). Returns false on a write error.
+    fn write_bytes(&self, bytes: &[u8]) -> bool {
+        let mut s = self.0.borrow_mut();
+        match s.inner {
+            Inner::Stderr => {
+                let mut err = std::io::stderr().lock();
+                err.write_all(bytes).and_then(|_| err.flush()).is_ok()
+            }
+            Inner::Stdout | Inner::Writer(_) => {
+                s.out.extend_from_slice(bytes);
+                if s.out.len() >= BUFFER {
+                    drop(s);
+                    self.flush()
+                } else {
+                    true
+                }
+            }
+            _ => {
+                s.error = true;
+                set_errno(9); // EBADF: not open for writing
+                false
+            }
+        }
+    }
+
+    /// `fflush(f)`: writes out what waits. Returns false on an error.
+    pub fn flush(&self) -> bool {
+        let mut s = self.0.borrow_mut();
+        let out = std::mem::take(&mut s.out);
+        if out.is_empty() {
+            return !s.error;
+        }
+        let result = match &mut s.inner {
+            Inner::Stdout => {
+                let mut o = std::io::stdout().lock();
+                o.write_all(&out).and_then(|_| o.flush())
+            }
+            Inner::Writer(file) => file.write_all(&out),
+            _ => Ok(()),
+        };
+        match result {
+            Ok(()) => true,
+            Err(e) => {
+                s.error = true;
+                set_errno(errno_of(&e));
+                false
+            }
+        }
+    }
+
+    /// Reads ahead until `want` bytes wait or the input ends.
+    fn fill(&self, want: usize) {
+        let mut s = self.0.borrow_mut();
+        while s.ahead.len() - s.at < want && !s.eof && !s.error {
+            let mut chunk = [0u8; 8192];
+            let read = match &mut s.inner {
+                Inner::Stdin => std::io::stdin().lock().read(&mut chunk),
+                Inner::Reader(file) => file.read(&mut chunk),
+                _ => {
+                    s.error = true;
+                    set_errno(9);
+                    return;
+                }
+            };
+            match read {
+                Ok(0) => s.eof = true,
+                Ok(n) => {
+                    let at = s.at;
+                    s.ahead.drain(..at);
+                    s.at = 0;
+                    s.ahead.extend_from_slice(&chunk[..n]);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => {
+                    s.error = true;
+                    set_errno(errno_of(&e));
+                }
+            }
+        }
+    }
+
+    /// Takes up to `n` read-ahead bytes.
+    fn take(&self, n: usize) -> Vec<u8> {
+        let mut s = self.0.borrow_mut();
+        let end = (s.at + n).min(s.ahead.len());
+        let taken = s.ahead[s.at..end].to_vec();
+        s.at = end;
+        taken
+    }
+}
+
+thread_local! {
+    /// Files opened for writing and not closed: `exit` writes them out.
+    static OPEN: RefCell<Vec<std::rc::Weak<RefCell<Stream>>>> = const { RefCell::new(Vec::new()) };
+    static STDIN: File = File::new(Inner::Stdin);
+    static STDOUT: File = File::new(Inner::Stdout);
+    static STDERR: File = File::new(Inner::Stderr);
+}
+
+/// `stdin`.
+pub fn stdin() -> File {
+    STDIN.with(File::clone)
+}
+
+/// `stdout`: fully buffered (cases run with stdout not a terminal), written
+/// out at `exit`, `fflush` and every 4096 bytes.
+pub fn stdout() -> File {
+    STDOUT.with(File::clone)
+}
+
+/// `stderr`: unbuffered.
+pub fn stderr() -> File {
+    STDERR.with(File::clone)
+}
+
+/// `fopen(path, mode)` for reading: `r` or `rb`. NULL is `None`, with
+/// `errno` set (`ENOENT`). A folder opens, as in glibc; reading it fails
+/// with `EISDIR`. Modes that change files are [`rt_fopen_write`].
+pub fn fopen(path: &[u8], mode: &[u8]) -> Option<File> {
+    if mode != b"r" && mode != b"rb" {
+        set_errno(EINVAL);
+        return None;
+    }
+    match std::fs::File::open(path_of(path)) {
+        Ok(file) => Some(File::new(Inner::Reader(file))),
+        Err(e) => {
+            set_errno(errno_of(&e));
+            None
+        }
+    }
+}
+
+/// `fopen(path, mode)` for the modes that change the file: `w`/`wb`
+/// (empties it first) and `a`/`ab` (adds to the end). (`rt_`: it changes
+/// files.)
+pub fn rt_fopen_write(path: &[u8], mode: &[u8]) -> Option<File> {
+    let mut options = std::fs::OpenOptions::new();
+    match mode {
+        b"w" | b"wb" => options.write(true).create(true).truncate(true),
+        b"a" | b"ab" => options.append(true).create(true),
+        _ => {
+            set_errno(EINVAL);
+            return None;
+        }
+    };
+    match options.open(path_of(path)) {
+        Ok(file) => {
+            let f = File::new(Inner::Writer(file));
+            OPEN.with(|open| open.borrow_mut().push(Rc::downgrade(&f.0)));
+            Some(f)
+        }
+        Err(e) => {
+            set_errno(errno_of(&e));
+            None
+        }
+    }
+}
+
+fn path_of(path: &[u8]) -> std::path::PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    std::path::PathBuf::from(std::ffi::OsStr::from_bytes(path))
+}
+
+/// `fclose(f)`: writes out what waits. 0, or `EOF` (-1) on an error.
+pub fn fclose(f: File) -> i32 {
+    let ok = f.flush();
+    f.0.borrow_mut().inner = Inner::Closed;
+    if ok { 0 } else { EOF }
+}
+
+/// `fflush(f)`: 0, or `EOF` on an error.
+pub fn fflush(f: &File) -> i32 {
+    if f.flush() { 0 } else { EOF }
+}
+
+/// `EOF`.
+pub const EOF: i32 = -1;
+
+/// `getc(f)` / `fgetc(f)`: the next byte, or `EOF`.
+pub fn getc(f: &File) -> i32 {
+    f.fill(1);
+    match f.take(1).first() {
+        Some(&b) => i32::from(b),
+        None => EOF,
+    }
+}
+
+/// `getchar()`.
+pub fn getchar() -> i32 {
+    getc(&stdin())
+}
+
+/// `fgets(buf, size, f)`: the next line with its `\n`, at most `size - 1`
+/// bytes; `None` (NULL) at the end of the input or on an error before any
+/// byte.
+pub fn fgets(size: usize, f: &File) -> Option<Vec<u8>> {
+    let max = size.saturating_sub(1);
+    let mut line = Vec::new();
+    while line.len() < max {
+        let c = getc(f);
+        if c == EOF {
+            break;
+        }
+        line.push(c as u8);
+        if c == i32::from(b'\n') {
+            break;
+        }
+    }
+    if line.is_empty() && max > 0 {
+        None
+    } else {
+        Some(line)
+    }
+}
+
+/// `fread(buf, 1, n, f)`: up to `n` bytes; fewer at the end of the input
+/// or on an error (see [`feof`], [`ferror`]).
+pub fn fread(n: usize, f: &File) -> Vec<u8> {
+    f.fill(n);
+    f.take(n)
+}
+
+/// `feof(f)`: whether a read reached the end.
+pub fn feof(f: &File) -> bool {
+    let s = f.0.borrow();
+    s.eof && s.at >= s.ahead.len()
+}
+
+/// `ferror(f)`: whether a read or write failed.
+pub fn ferror(f: &File) -> bool {
+    f.0.borrow().error
+}
+
+// ----------------------------------------------------------------- output
+
+/// A value passed to `printf` and friends: `Int` for every integer type
+/// and `char` (the length modifier in the format decides how it is read,
+/// as C does: `%d` reads an `int`, `%lu` an `unsigned long`), `Double` for
+/// `float` and `double`, `Str` for `char *` (bytes, no NUL).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Arg<'a> {
+    Int(i64),
+    Double(f64),
+    Str(&'a [u8]),
+}
+
+/// `printf(fmt, ...)`: the number of bytes written.
+pub fn printf(fmt: &[u8], args: &[Arg]) -> i32 {
+    fprintf(&stdout(), fmt, args)
+}
+
+/// `fprintf(f, fmt, ...)`: the number of bytes written, or -1 on an error.
+pub fn fprintf(f: &File, fmt: &[u8], args: &[Arg]) -> i32 {
+    let text = format(fmt, args);
+    if f.write_bytes(&text) {
+        text.len() as i32
+    } else {
+        -1
+    }
+}
+
+/// `snprintf(buf, size, fmt, ...)`: writes at most `size - 1` bytes of
+/// the text and a NUL into `buf` (`buf.len() >= size`), and returns the
+/// length of the whole text.
+pub fn snprintf(buf: &mut [u8], size: usize, fmt: &[u8], args: &[Arg]) -> i32 {
+    let text = format(fmt, args);
+    if size > 0 {
+        let n = text.len().min(size - 1);
+        buf[..n].copy_from_slice(&text[..n]);
+        buf[n] = 0;
+    }
+    text.len() as i32
+}
+
+/// `sprintf` into a growing buffer: the formatted bytes.
+pub fn format(fmt: &[u8], args: &[Arg]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut next = args.iter();
+    let mut i = 0;
+    while i < fmt.len() {
+        let b = fmt[i];
+        i += 1;
+        if b != b'%' {
+            out.push(b);
+            continue;
+        }
+        let mut spec = Spec::default();
+        while i < fmt.len() {
+            match fmt[i] {
+                b'-' => spec.left = true,
+                b'+' => spec.plus = true,
+                b' ' => spec.space = true,
+                b'0' => spec.zero = true,
+                b'#' => spec.alt = true,
+                _ => break,
+            }
+            i += 1;
+        }
+        if i < fmt.len() && fmt[i] == b'*' {
+            i += 1;
+            let w = int_arg(next.next());
+            if w < 0 {
+                spec.left = true;
+            }
+            spec.width = w.unsigned_abs() as usize;
+        } else {
+            while i < fmt.len() && fmt[i].is_ascii_digit() {
+                spec.width = spec.width * 10 + usize::from(fmt[i] - b'0');
+                i += 1;
+            }
+        }
+        if i < fmt.len() && fmt[i] == b'.' {
+            i += 1;
+            if i < fmt.len() && fmt[i] == b'*' {
+                i += 1;
+                let p = int_arg(next.next());
+                spec.precision = (p >= 0).then_some(p as usize);
+            } else {
+                let mut p = 0;
+                while i < fmt.len() && fmt[i].is_ascii_digit() {
+                    p = p * 10 + usize::from(fmt[i] - b'0');
+                    i += 1;
+                }
+                spec.precision = Some(p);
+            }
+        }
+        let mut long = 0;
+        let mut short = 0;
+        while i < fmt.len() {
+            match fmt[i] {
+                b'l' | b'z' | b'j' | b't' | b'q' | b'L' => long += 1,
+                b'h' => short += 1,
+                _ => break,
+            }
+            i += 1;
+        }
+        let Some(&conv) = fmt.get(i) else {
+            out.push(b'%');
+            break;
+        };
+        i += 1;
+        match conv {
+            b'%' => out.push(b'%'),
+            b'd' | b'i' => {
+                let v = int_arg(next.next());
+                let v = match (long, short) {
+                    (0, 0) => i64::from(v as i32),
+                    (0, 1) => i64::from(v as i16),
+                    (0, _) => i64::from(v as i8),
+                    _ => v,
+                };
+                let digits = v.unsigned_abs().to_string().into_bytes();
+                spec.integer(&mut out, v < 0, &digits, b"");
+            }
+            b'u' | b'x' | b'X' | b'o' => {
+                let v = int_arg(next.next());
+                let v = match (long, short) {
+                    (0, 0) => u64::from(v as u32),
+                    (0, 1) => u64::from(v as u16),
+                    (0, _) => u64::from(v as u8),
+                    _ => v as u64,
+                };
+                let (digits, prefix): (Vec<u8>, &[u8]) = match conv {
+                    b'x' => (
+                        format!("{v:x}").into_bytes(),
+                        if spec.alt && v != 0 { b"0x" } else { b"" },
+                    ),
+                    b'X' => (
+                        format!("{v:X}").into_bytes(),
+                        if spec.alt && v != 0 { b"0X" } else { b"" },
+                    ),
+                    b'o' => {
+                        let mut d = format!("{v:o}").into_bytes();
+                        if spec.alt && d[0] != b'0' {
+                            d.insert(0, b'0');
+                        }
+                        (d, b"")
+                    }
+                    _ => (v.to_string().into_bytes(), b""),
+                };
+                spec.plus = false;
+                spec.space = false;
+                spec.integer(&mut out, false, &digits, prefix);
+            }
+            b'c' => {
+                let v = int_arg(next.next()) as u8;
+                spec.pad(&mut out, &[], &[v], false);
+            }
+            b's' => {
+                let s = match next.next() {
+                    Some(Arg::Str(s)) => *s,
+                    _ => b"(null)",
+                };
+                let s = match spec.precision {
+                    Some(p) if p < s.len() => &s[..p],
+                    _ => s,
+                };
+                spec.pad(&mut out, &[], s, false);
+            }
+            b'f' | b'F' | b'e' | b'E' | b'g' | b'G' => {
+                let v = match next.next() {
+                    Some(Arg::Double(x)) => *x,
+                    Some(Arg::Int(n)) => *n as f64,
+                    _ => 0.0,
+                };
+                spec.float(&mut out, v, conv);
+            }
+            other => {
+                // Outside v1 (`%p`, `%n`, `%a`): printed as written.
+                out.push(b'%');
+                out.push(other);
+            }
+        }
+    }
+    out
+}
+
+fn int_arg(arg: Option<&Arg>) -> i64 {
+    match arg {
+        Some(Arg::Int(v)) => *v,
+        Some(Arg::Double(x)) => *x as i64,
+        _ => 0,
+    }
+}
+
+#[derive(Default)]
+struct Spec {
+    left: bool,
+    plus: bool,
+    space: bool,
+    zero: bool,
+    alt: bool,
+    width: usize,
+    precision: Option<usize>,
+}
+
+impl Spec {
+    /// `sign + prefix + body`, padded to the width: spaces on the left,
+    /// spaces on the right (`-`), or zeros after the sign (`0`).
+    fn pad(&self, out: &mut Vec<u8>, sign_and_prefix: &[u8], body: &[u8], zeros: bool) {
+        let len = sign_and_prefix.len() + body.len();
+        let fill = self.width.saturating_sub(len);
+        if self.left {
+            out.extend_from_slice(sign_and_prefix);
+            out.extend_from_slice(body);
+            out.extend(std::iter::repeat_n(b' ', fill));
+        } else if zeros {
+            out.extend_from_slice(sign_and_prefix);
+            out.extend(std::iter::repeat_n(b'0', fill));
+            out.extend_from_slice(body);
+        } else {
+            out.extend(std::iter::repeat_n(b' ', fill));
+            out.extend_from_slice(sign_and_prefix);
+            out.extend_from_slice(body);
+        }
+    }
+
+    fn sign(&self, negative: bool) -> &'static [u8] {
+        if negative {
+            b"-"
+        } else if self.plus {
+            b"+"
+        } else if self.space {
+            b" "
+        } else {
+            b""
+        }
+    }
+
+    fn integer(&self, out: &mut Vec<u8>, negative: bool, digits: &[u8], prefix: &[u8]) {
+        let mut body = digits.to_vec();
+        if let Some(p) = self.precision {
+            if p == 0 && digits == b"0" {
+                body.clear();
+            }
+            while body.len() < p {
+                body.insert(0, b'0');
+            }
+        }
+        let mut head = self.sign(negative).to_vec();
+        head.extend_from_slice(prefix);
+        self.pad(out, &head, &body, self.zero && self.precision.is_none());
+    }
+
+    fn float(&self, out: &mut Vec<u8>, v: f64, conv: u8) {
+        let upper = conv.is_ascii_uppercase();
+        let sign = self.sign(v.is_sign_negative());
+        if !v.is_finite() {
+            let text: &[u8] = match (v.is_nan(), upper) {
+                (true, false) => b"nan",
+                (true, true) => b"NAN",
+                (false, false) => b"inf",
+                (false, true) => b"INF",
+            };
+            self.pad(out, sign, text, false);
+            return;
+        }
+        let p = self.precision.unwrap_or(6);
+        let a = v.abs();
+        let mut body = match conv.to_ascii_lowercase() {
+            b'f' => format!("{a:.p$}").into_bytes(),
+            b'e' => exp_form(a, p),
+            _ => {
+                let p = p.max(1);
+                let e = exp10_after_rounding(a, p - 1);
+                let mut text = if e < -4 || e >= p as i32 {
+                    exp_form(a, p - 1)
+                } else {
+                    let f = (p as i32 - 1 - e) as usize;
+                    format!("{a:.f$}").into_bytes()
+                };
+                if !self.alt {
+                    trim_zeros(&mut text);
+                }
+                text
+            }
+        };
+        if self.alt && !body.contains(&b'.') && !conv.eq_ignore_ascii_case(&b'g') {
+            let at = body.iter().position(|&b| b == b'e').unwrap_or(body.len());
+            body.insert(at, b'.');
+        }
+        if upper {
+            body.make_ascii_uppercase();
+        }
+        self.pad(out, sign, &body, self.zero);
+    }
+}
+
+/// `%e` digits: `1.234568e+04` (at least two exponent digits).
+fn exp_form(a: f64, p: usize) -> Vec<u8> {
+    let text = format!("{a:.p$e}");
+    let (mantissa, exp) = text.split_once('e').unwrap_or((&text, "0"));
+    let exp: i32 = exp.parse().unwrap_or(0);
+    let sign = if exp < 0 { '-' } else { '+' };
+    format!("{mantissa}e{sign}{:02}", exp.unsigned_abs()).into_bytes()
+}
+
+/// The decimal exponent of `a` once rounded to `p` digits after the
+/// point in `%e` form (what `%g` chooses by).
+fn exp10_after_rounding(a: f64, p: usize) -> i32 {
+    if a == 0.0 {
+        return 0;
+    }
+    let text = format!("{a:.p$e}");
+    text.split_once('e')
+        .and_then(|(_, e)| e.parse().ok())
+        .unwrap_or(0)
+}
+
+/// `%g` without `#`: drops trailing zeros after the point, and the point.
+fn trim_zeros(text: &mut Vec<u8>) {
+    let exp_at = text.iter().position(|&b| b == b'e').unwrap_or(text.len());
+    let (mantissa, exp) = text.split_at(exp_at);
+    if !mantissa.contains(&b'.') {
+        return;
+    }
+    let mut m = mantissa.to_vec();
+    while m.last() == Some(&b'0') {
+        m.pop();
+    }
+    if m.last() == Some(&b'.') {
+        m.pop();
+    }
+    m.extend_from_slice(exp);
+    *text = m;
+}
+
+/// `puts(s)`: `s` and a newline on stdout.
+pub fn puts(s: &[u8]) -> i32 {
+    let out = stdout();
+    if out.write_bytes(s) && out.write_bytes(b"\n") {
+        1
+    } else {
+        EOF
+    }
+}
+
+/// `putchar(c)`.
+pub fn putchar(c: i32) -> i32 {
+    fputc(c, &stdout())
+}
+
+/// `fputc(c, f)` / `putc(c, f)`: the byte written, or `EOF`.
+pub fn fputc(c: i32, f: &File) -> i32 {
+    if f.write_bytes(&[c as u8]) {
+        i32::from(c as u8)
+    } else {
+        EOF
+    }
+}
+
+/// `fputs(s, f)`: 1, or `EOF` on an error.
+pub fn fputs(s: &[u8], f: &File) -> i32 {
+    if f.write_bytes(s) { 1 } else { EOF }
+}
+
+/// `fwrite(s, 1, n, f)`: the number of bytes written.
+pub fn fwrite(s: &[u8], f: &File) -> usize {
+    if f.write_bytes(s) { s.len() } else { 0 }
+}
+
+/// `exit(code)`: writes out stdout and every file still open for
+/// writing, as glibc does, then ends the process with `code & 0xff` as its
+/// status. `main` returning is `exit` with its value.
+pub fn exit(code: i32) -> ! {
+    let open: Vec<_> = OPEN.with(|open| open.borrow_mut().drain(..).collect());
+    for stream in open.iter().filter_map(std::rc::Weak::upgrade) {
+        File(stream).flush();
+    }
+    stdout().flush();
+    std::process::exit(code)
+}
+
+// ---------------------------------------------------------------- numbers
+
+/// `isspace` in the C locale.
+fn c_space(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r')
+}
+
+/// `strtol(s, &end, base)`: the value and how many bytes it read (0 when
+/// no number was read: `end == s`). Out of range gives `LONG_MAX` or
+/// `LONG_MIN` with `errno = ERANGE`.
+pub fn strtol(s: &[u8], base: i32) -> (i64, usize) {
+    let mut i = 0;
+    while i < s.len() && c_space(s[i]) {
+        i += 1;
+    }
+    let negative = matches!(s.get(i), Some(b'-'));
+    if matches!(s.get(i), Some(b'-' | b'+')) {
+        i += 1;
+    }
+    let mut base = base as u32;
+    let hex_prefix = matches!(s.get(i), Some(b'0')) && matches!(s.get(i + 1), Some(b'x' | b'X'));
+    if (base == 0 || base == 16) && hex_prefix && s.get(i + 2).is_some_and(u8::is_ascii_hexdigit) {
+        base = 16;
+        i += 2;
+    } else if base == 0 {
+        base = if matches!(s.get(i), Some(b'0')) {
+            8
+        } else {
+            10
+        };
+    }
+    if !(2..=36).contains(&base) {
+        set_errno(EINVAL);
+        return (0, 0);
+    }
+    let start = i;
+    let mut value: u64 = 0;
+    let mut overflow = false;
+    while let Some(d) = s.get(i).and_then(|c| (*c as char).to_digit(base)) {
+        match value
+            .checked_mul(u64::from(base))
+            .and_then(|v| v.checked_add(u64::from(d)))
+        {
+            Some(v) => value = v,
+            None => overflow = true,
+        }
+        i += 1;
+    }
+    if i == start {
+        return (0, 0);
+    }
+    let limit = if negative {
+        1u64 << 63
+    } else {
+        (1u64 << 63) - 1
+    };
+    if overflow || value > limit {
+        set_errno(ERANGE);
+        return (if negative { i64::MIN } else { i64::MAX }, i);
+    }
+    let v = if negative {
+        (value as i64).wrapping_neg()
+    } else {
+        value as i64
+    };
+    (v, i)
+}
+
+/// `atoi(s)`: `strtol(s, NULL, 10)` as an `int` (out of range is
+/// undefined in C and outside v1).
+pub fn atoi(s: &[u8]) -> i32 {
+    let errno_before = errno();
+    let (v, _) = strtol(s, 10);
+    set_errno(errno_before);
+    v as i32
+}
+
+/// `strtod(s, &end)`: the value and how many bytes it read. Decimal,
+/// hexadecimal (`0x1p3`), `inf`/`infinity`/`nan` in any case; out of range
+/// gives `HUGE_VAL` or 0 with `errno = ERANGE`.
+pub fn strtod(s: &[u8]) -> (f64, usize) {
+    let mut i = 0;
+    while i < s.len() && c_space(s[i]) {
+        i += 1;
+    }
+    let start = i;
+    if matches!(s.get(i), Some(b'-' | b'+')) {
+        i += 1;
+    }
+    let word = |w: &[u8], at: usize| {
+        s.len() >= at + w.len() && s[at..at + w.len()].eq_ignore_ascii_case(w)
+    };
+    let negative = s.get(start) == Some(&b'-');
+    if word(b"infinity", i) || word(b"inf", i) {
+        let n = if word(b"infinity", i) { 8 } else { 3 };
+        let v = if negative {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        };
+        return (v, i + n);
+    }
+    if word(b"nan", i) {
+        let v = if negative { -f64::NAN } else { f64::NAN };
+        return (v, i + 3);
+    }
+    if s.get(i) == Some(&b'0') && matches!(s.get(i + 1), Some(b'x' | b'X')) {
+        return strtod_hex(s, i, negative);
+    }
+    let digits_from = i;
+    let mut seen = 0;
+    while s.get(i).is_some_and(u8::is_ascii_digit) {
+        i += 1;
+        seen += 1;
+    }
+    if s.get(i) == Some(&b'.') {
+        let dot = i;
+        i += 1;
+        while s.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+            seen += 1;
+        }
+        if seen == 0 {
+            i = dot;
+        }
+    }
+    if seen == 0 {
+        return (0.0, 0);
+    }
+    if matches!(s.get(i), Some(b'e' | b'E')) {
+        let mut j = i + 1;
+        if matches!(s.get(j), Some(b'-' | b'+')) {
+            j += 1;
+        }
+        if s.get(j).is_some_and(u8::is_ascii_digit) {
+            while s.get(j).is_some_and(u8::is_ascii_digit) {
+                j += 1;
+            }
+            i = j;
+        }
+    }
+    let text = std::str::from_utf8(&s[digits_from..i]).unwrap_or("0");
+    let mut v: f64 = text.parse().unwrap_or(0.0);
+    if negative {
+        v = -v;
+    }
+    // Too large (HUGE_VAL), or too small for a normal double: ERANGE.
+    let mantissa = text.split(['e', 'E']).next().unwrap_or("");
+    let nonzero = mantissa.bytes().any(|b| (b'1'..=b'9').contains(&b));
+    if v.is_infinite() || (nonzero && v.abs() < f64::MIN_POSITIVE) {
+        set_errno(ERANGE);
+    }
+    (v, i)
+}
+
+/// `strtod` of a hexadecimal float (`0x1p3`, `0x.8`, `0x1Ap-2`) starting
+/// at `i` (the `0`): hex digits with an optional point, then an optional
+/// binary exponent. With no hex digit only the `0` is read.
+fn strtod_hex(s: &[u8], i: usize, negative: bool) -> (f64, usize) {
+    let hex = |at: usize| s.get(at).and_then(|c| (*c as char).to_digit(16));
+    let mut j = i + 2;
+    let mut mantissa = 0.0f64;
+    let mut digits = 0;
+    let mut scale = 0i32;
+    while let Some(d) = hex(j) {
+        mantissa = mantissa * 16.0 + f64::from(d);
+        digits += 1;
+        j += 1;
+    }
+    if s.get(j) == Some(&b'.') {
+        let mut k = j + 1;
+        while let Some(d) = hex(k) {
+            mantissa = mantissa * 16.0 + f64::from(d);
+            digits += 1;
+            scale -= 4;
+            k += 1;
+        }
+        if digits > 0 {
+            j = k;
+        }
+    }
+    if digits == 0 {
+        return (if negative { -0.0 } else { 0.0 }, i + 1);
+    }
+    if matches!(s.get(j), Some(b'p' | b'P')) {
+        let mut k = j + 1;
+        let minus = s.get(k) == Some(&b'-');
+        if matches!(s.get(k), Some(b'-' | b'+')) {
+            k += 1;
+        }
+        if s.get(k).is_some_and(u8::is_ascii_digit) {
+            let mut e: i32 = 0;
+            while let Some(d) = s.get(k).filter(|c| c.is_ascii_digit()) {
+                e = e.saturating_mul(10).saturating_add(i32::from(d - b'0'));
+                k += 1;
+            }
+            scale = scale.saturating_add(if minus { -e } else { e });
+            j = k;
+        }
+    }
+    let mut v = mantissa * 2f64.powi(scale);
+    if negative {
+        v = -v;
+    }
+    if v.is_infinite() || (v != 0.0 && v.abs() < f64::MIN_POSITIVE) || (v == 0.0 && mantissa != 0.0)
+    {
+        set_errno(ERANGE);
+    }
+    (v, j)
+}
+
+// ------------------------------------------------------------------ ctype
+
+/// `isalpha(c)` and the other `ctype` tests in the C locale: ASCII only;
+/// bytes 128..=255 and `EOF` are none of them.
+pub fn isalpha(c: i32) -> bool {
+    u8::try_from(c).is_ok_and(|b| b.is_ascii_alphabetic())
+}
+pub fn isdigit(c: i32) -> bool {
+    u8::try_from(c).is_ok_and(|b| b.is_ascii_digit())
+}
+pub fn isspace(c: i32) -> bool {
+    u8::try_from(c).is_ok_and(c_space)
+}
+pub fn isupper(c: i32) -> bool {
+    u8::try_from(c).is_ok_and(|b| b.is_ascii_uppercase())
+}
+pub fn islower(c: i32) -> bool {
+    u8::try_from(c).is_ok_and(|b| b.is_ascii_lowercase())
+}
+pub fn isalnum(c: i32) -> bool {
+    u8::try_from(c).is_ok_and(|b| b.is_ascii_alphanumeric())
+}
+pub fn ispunct(c: i32) -> bool {
+    u8::try_from(c).is_ok_and(|b| b.is_ascii_punctuation())
+}
+pub fn isprint(c: i32) -> bool {
+    u8::try_from(c).is_ok_and(|b| (0x20..0x7f).contains(&b))
+}
+pub fn iscntrl(c: i32) -> bool {
+    u8::try_from(c).is_ok_and(|b| b < 0x20 || b == 0x7f)
+}
+pub fn isxdigit(c: i32) -> bool {
+    u8::try_from(c).is_ok_and(|b| b.is_ascii_hexdigit())
+}
+pub fn isblank(c: i32) -> bool {
+    c == i32::from(b' ') || c == i32::from(b'\t')
+}
+pub fn isgraph(c: i32) -> bool {
+    u8::try_from(c).is_ok_and(|b| b.is_ascii_graphic())
+}
+/// `toupper(c)`: ASCII letters only; anything else unchanged.
+pub fn toupper(c: i32) -> i32 {
+    match u8::try_from(c) {
+        Ok(b) => i32::from(b.to_ascii_uppercase()),
+        Err(_) => c,
+    }
+}
+/// `tolower(c)`.
+pub fn tolower(c: i32) -> i32 {
+    match u8::try_from(c) {
+        Ok(b) => i32::from(b.to_ascii_lowercase()),
+        Err(_) => c,
+    }
+}
