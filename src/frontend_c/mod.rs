@@ -319,7 +319,9 @@ impl Runner {
             stdin: Stdin::Null,
             timeout: TOOL_TIMEOUT,
             output_cap: cap,
-            limits: Some(Limits::BUILD),
+            // clang's AST dump and c2rust: 1 GiB of data as for the other
+            // frontends (issue #60).
+            limits: Some(Limits::FRONTEND),
             confine,
         };
         let name = tool

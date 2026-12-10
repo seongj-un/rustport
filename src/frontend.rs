@@ -207,7 +207,9 @@ fn run_frontend(
         stdin: Stdin::Null,
         timeout: FRONTEND_TIMEOUT,
         output_cap: FRONTEND_OUTPUT_CAP,
-        limits: Some(Limits::BUILD),
+        // 1 GiB of data as for Go (issue #60): the server is small and
+        // shared, and a frontend reads source, it builds nothing.
+        limits: Some(Limits::FRONTEND),
         confine,
     };
     let output = exec::run(&spec)
