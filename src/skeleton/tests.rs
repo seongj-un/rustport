@@ -631,14 +631,16 @@ fn typescript_method_names_are_renamed_like_values() {
 /// and is on the list the answer check refuses; every `rt_` function is
 /// on it; and no other function calls an `rt_` function, so a function
 /// without the name cannot change files through one. For the JavaScript,
-/// Python and C runtimes.
+/// Python, C and Go runtimes.
 #[test]
 fn runtime_functions_that_change_files_are_the_listed_rt_names() {
     let py: Vec<&str> = RUNTIME_PY.iter().map(|(_, text)| *text).collect();
+    let go: Vec<&str> = RUNTIME_GO.iter().map(|(_, text)| *text).collect();
     for (sources, list) in [
         (vec![RUNTIME_JS], RUNTIME_JS_WRITES),
         (py, RUNTIME_PY_WRITES),
         (vec![RUNTIME_C], RUNTIME_C_WRITES),
+        (go, RUNTIME_GO_WRITES),
     ] {
         let (problems, rt) = rt_invariant(&sources);
         assert!(problems.is_empty(), "{problems:?}");

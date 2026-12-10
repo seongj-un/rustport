@@ -20,8 +20,8 @@ use syn::ext::IdentExt;
 
 use crate::crate_check::{self, ALLOWED_CRATES, ALLOWED_PROCESS_ITEMS};
 use crate::skeleton::{
-    Filled, RUNTIME_C_WRITES, RUNTIME_JS_WRITES, RUNTIME_PY_WRITES, Skeleton, Slot, SlotKind,
-    slice_lines,
+    Filled, RUNTIME_C_WRITES, RUNTIME_GO_WRITES, RUNTIME_JS_WRITES, RUNTIME_PY_WRITES, Skeleton,
+    Slot, SlotKind, slice_lines,
 };
 
 /// Path roots every module may use besides the allowed crates and the
@@ -969,6 +969,8 @@ impl Reader<'_> {
             RUNTIME_PY_WRITES
         } else if self.ask.skeleton.is_c() {
             RUNTIME_C_WRITES
+        } else if self.ask.skeleton.is_go() {
+            RUNTIME_GO_WRITES
         } else {
             RUNTIME_JS_WRITES
         }
@@ -980,6 +982,8 @@ impl Reader<'_> {
             "py::TextIO::open(읽기), py::TextIO::rt_open_write(w, a, x), py::Path(read_text, exists, is_file, is_dir, rt_write_text, rt_mkdir)"
         } else if self.ask.skeleton.is_c() {
             "c::fopen(r, rb), c::rt_fopen_write(w, wb, a, ab), c::fgets, c::fread, c::getc, c::fputs, c::fwrite, c::fprintf, c::fflush, c::fclose"
+        } else if self.ask.skeleton.is_go() {
+            "go::os::read_file, go::os::open, go::os::rt_write_file, go::os::rt_create, go::os::rt_open_file, go::os::rt_mkdir, go::os::rt_mkdir_all"
         } else {
             "js::read_file_utf8, js::read_stdin_utf8, js::exists, js::rt_write_file, js::rt_append_file, js::rt_mkdir"
         };
