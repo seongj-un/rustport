@@ -1269,6 +1269,31 @@ class Plain:
         program.unsupported
     );
     assert_eq!(helper, [14, 19, 30, 46, 49, 54]);
+    // `Parser` and `Cfg` have class attributes that are not literals: the
+    // skeleton does not move them (a note), so they have no slots.
+    let skeleton = rustport::skeleton::generate(&program, "places");
+    let marked: Vec<&str> = skeleton
+        .slots
+        .iter()
+        .filter(|s| s.regex_helper)
+        .map(|s| s.id.as_str())
+        .collect();
+    assert_eq!(
+        marked,
+        [
+            "main_py::g",
+            "main_py::Row::new",
+            "main_py::Row::tail",
+            "main_py::Plain::tail"
+        ]
+    );
+    let unmarked: Vec<&str> = skeleton
+        .slots
+        .iter()
+        .filter(|s| s.id == "main_py::Plain::new" && !s.regex_helper)
+        .map(|s| s.id.as_str())
+        .collect();
+    assert_eq!(unmarked, ["main_py::Plain::new"]);
 }
 
 type ProjectCase<'a> = (&'a str, String, &'a [(&'a str, &'a str)]);
