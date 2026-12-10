@@ -378,8 +378,18 @@ func (x *extractor) valueItems(p *pkg, f *file, d *ast.GenDecl, s *ast.ValueSpec
 	if len(d.Specs) == 1 {
 		snip = x.snippet(f.rel, d.Pos(), d.End())
 	}
+	calls := false
+	for _, v := range s.Values {
+		calls = calls || initCalls(p.info, v)
+	}
+	if d.Tok == token.VAR && calls && len(s.Values) == 1 && len(s.Names) > 1 {
+		x.m.unsupported(f.rel, s.Pos(), "package variables set together by one call")
+	}
 	for _, n := range s.Names {
 		if n.Name == "_" {
+			if d.Tok == token.VAR && calls {
+				x.m.unsupported(f.rel, n.Pos(), "package variable _ with a call in its initial value")
+			}
 			continue
 		}
 		obj := p.info.Defs[n]
@@ -404,10 +414,52 @@ func (x *extractor) valueItems(p *pkg, f *file, d *ast.GenDecl, s *ast.ValueSpec
 				}
 			}
 			c.FileModes = x.fileModes(p, f, s, nil)
+			// Go runs the initial values of package variables before
+			// main, in Info.InitOrder (issue #55). One with a call is run
+			// once in that order; changed by the code too, it cannot be.
+			c.Calls = calls
+			for i, init := range p.info.InitOrder {
+				if len(init.Lhs) == 1 && init.Lhs[0] == o {
+					order := i
+					c.InitOrder = &order
+				}
+			}
+			if calls && c.Mutated {
+				x.m.unsupported(f.rel, n.Pos(), "package variable changed by the code whose initial value calls a function")
+			}
 		}
 		items = append(items, c)
 	}
 	return items
+}
+
+// initCalls: the initial value e calls a function when the package is
+// initialized. Conversions and builtins other than panic, print and
+// println are not calls; the bodies of function literals do not run then.
+func initCalls(info *types.Info, e ast.Expr) bool {
+	calls := false
+	ast.Inspect(e, func(n ast.Node) bool {
+		switch n := n.(type) {
+		case *ast.FuncLit:
+			return false
+		case *ast.CallExpr:
+			if tv, ok := info.Types[n.Fun]; ok && tv.IsType() {
+				return true
+			}
+			if id, ok := unparen(n.Fun).(*ast.Ident); ok {
+				if b, ok := info.Uses[id].(*types.Builtin); ok {
+					switch b.Name() {
+					case "panic", "print", "println":
+					default:
+						return true
+					}
+				}
+			}
+			calls = true
+		}
+		return !calls
+	})
+	return calls
 }
 
 // literal is a constant's value as JSON: a number, string or boolean;

@@ -128,6 +128,31 @@ pub(super) fn generate(program: &Program, package: &str) -> Skeleton {
     }
     let mut inits = Vec::new();
     for dir in &order {
+        // Package variables whose initial value calls a function, in Go's
+        // initialization order, before the package's `init` functions
+        // (issue #55); the rules wrote them as cells (`constant_slot`).
+        let mut vars: Vec<(u32, String)> = Vec::new();
+        for module in g.files_of(dir) {
+            for item in &module.items {
+                if let Item::Const(c) = item
+                    && c.calls
+                    && !c.mutated
+                    && let Some(order) = c.init_order
+                {
+                    let rust = &g.values[&(dir.clone(), c.name.clone())];
+                    if g.cell_ty(c, dir).is_ok() {
+                        vars.push((order, format!("{}::{rust}", g.pkgs[dir].module)));
+                    } else {
+                        g.notes.push(format!(
+                            "{}: 패키지 변수 {}의 초기값이 함수를 부르지만 타입을 규칙이 정하지 못해 main 전에 계산하지 않습니다(모델이 씁니다)",
+                            module.file, c.name
+                        ));
+                    }
+                }
+            }
+        }
+        vars.sort();
+        inits.extend(vars.into_iter().map(|(_, path)| path));
         for module in g.files_of(dir) {
             for item in &module.items {
                 if let Item::Function(f) = item
@@ -1095,6 +1120,20 @@ impl Gen<'_> {
         }
     }
 
+    /// The type of a package variable computed once before `main`: its
+    /// value type, and a pointer (`var verbose = flag.Bool(..)`) is the
+    /// runtime's shared `go::Ptr`, which the runtime's `flag` functions
+    /// return. Other types the rules cannot name stay the model's, with a
+    /// note (`generate`).
+    fn cell_ty(&self, c: &ir::Const, dir: &str) -> Result<String, String> {
+        match &c.ty {
+            Type::GoPointer { target } => {
+                self.value_ty(target, dir).map(|t| format!("go::Ptr<{t}>"))
+            }
+            ty => self.value_ty(ty, dir),
+        }
+    }
+
     fn constant_slot(&self, dir: &str, module: &ir::Module, c: &ir::Const, out: &mut Out) {
         let rust_mod = self.pkgs[dir].module.clone();
         let rust = self.values[&(dir.to_string(), c.name.clone())].clone();
@@ -1142,6 +1181,35 @@ impl Gen<'_> {
                 &c.snippet,
                 None,
                 Some(body),
+            ));
+            return;
+        }
+        // A variable whose initial value calls a function (`var verbose =
+        // flag.Bool(..)`): Go runs that once, before `main`. The rules
+        // keep the value in a cell and `main.rs` computes it in Go's
+        // initialization order (issue #55); the model writes the value.
+        if c.calls
+            && c.init_order.is_some()
+            && let Ok(ty) = self.cell_ty(c, dir)
+        {
+            let cell = format!("{}_CELL", rust.to_uppercase());
+            let value = format!("init_value_of_{rust}");
+            let _ = write!(
+                out.header,
+                "\nthread_local! {{\n    static {cell}: std::cell::OnceCell<{ty}> = const {{ std::cell::OnceCell::new() }};\n}}\n\n/// Go `var {}`: computed once, before `init` and `main` (`src/main.rs`).\npub fn {rust}() -> {ty} {{\n    {cell}.with(|cell| cell.get_or_init({value}).clone())\n}}\n",
+                c.name
+            );
+            out.slots.push(self.slot(
+                &rust_mod,
+                module,
+                None,
+                value.clone(),
+                go_name,
+                SlotKind::Constant,
+                Ok(format!("pub fn {value}() -> {ty}")),
+                &c.snippet,
+                None,
+                None,
             ));
             return;
         }

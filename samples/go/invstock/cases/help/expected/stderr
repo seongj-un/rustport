@@ -12,3 +12,5 @@ flags:
   -o file
     	write the report to file instead of stdout
   -q	do not list the bad lines
+  -version
+    	print the version and exit

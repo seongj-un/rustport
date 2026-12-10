@@ -490,6 +490,15 @@ pub struct Const {
     /// whether code changes it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub variable: bool,
+    /// Go: the place of the variable's initial value in its package's
+    /// `go/types` `Info.InitOrder` (issue #55).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub init_order: Option<u32>,
+    /// Go: the initial value calls a function when the package is
+    /// initialized (conversions and pure builtins are not calls). Such a
+    /// variable is computed once, in `init_order`, before `init` and `main`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub calls: bool,
 }
 
 /// A type as the checker sees it.

@@ -36,11 +36,21 @@ fn the_sample_skeleton_has_rule_types_and_signatures() {
     let (s, r) = rendered(&repo().join("samples/go/invstock/src"));
     assert!(s.is_go());
     let ids: Vec<&str> = s.slots.iter().map(|slot| slot.id.as_str()).collect();
-    assert_eq!(ids.len(), 23, "{ids:?}");
+    assert_eq!(ids.len(), 24, "{ids:?}");
     // Every slot has a signature from the rules.
     for slot in &s.slots {
         assert!(slot.signature.is_some(), "{}: {:?}", slot.id, slot.unmapped);
     }
+    // The package-level flag is computed before `main` (issue #55).
+    assert_eq!(
+        signature(&s, "main_go::init_value_of_version"),
+        "pub fn init_value_of_version() -> go::Ptr<bool>"
+    );
+    assert!(
+        r.files["src/main.rs"].contains("    main_go::version();\n    main_go::main();\n"),
+        "{}",
+        r.files["src/main.rs"]
+    );
     assert_eq!(
         signature(&s, "stock::parse_line"),
         "pub fn parse_line(mut text: &str) -> Result<Movement, go::Error>"
@@ -263,4 +273,84 @@ func main() {
     );
     let main = slot("main_go::main");
     assert!(!main.writes_files, "{main:?}");
+}
+
+/// Issue #55: a package variable whose initial value calls a function is
+/// a cell the rules write, computed in Go's initialization order before
+/// `init` and `main`; the model writes only its value. One the code
+/// changes stops the conversion.
+#[test]
+fn package_variables_with_calls_are_computed_before_main() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    write_project(
+        &src,
+        &[(
+            "main.go",
+            r#"package main
+
+import (
+	"flag"
+	"fmt"
+)
+
+var b = flag.Bool("b", false, "b")
+
+var a = flag.String("a", count(), "a")
+
+var limit = len("abc")
+
+func count() string { return "x" }
+
+func init() {}
+
+func main() {
+	flag.Parse()
+	fmt.Println(*a, *b, limit)
+}
+"#,
+        )],
+    );
+    let (s, r) = rendered(&src);
+    let main = &r.files["src/main.rs"];
+    assert!(
+        main.contains(
+            "    main_go::b();\n    main_go::a();\n    main_go::init();\n    main_go::main();\n"
+        ),
+        "{main}"
+    );
+    assert_eq!(
+        signature(&s, "main_go::init_value_of_a"),
+        "pub fn init_value_of_a() -> go::Ptr<String>"
+    );
+    let module = &r.files["src/main_go.rs"];
+    assert!(
+        module.contains("pub fn a() -> go::Ptr<String> {"),
+        "{module}"
+    );
+    // No call (a constant value): no cell, as before.
+    assert!(!module.contains("LIMIT_CELL"), "{module}");
+
+    write_project(
+        &src,
+        &[(
+            "main.go",
+            "package main\n\nimport \"flag\"\n\nvar b = flag.Bool(\"b\", false, \"b\")\n\nvar x, y = two()\n\nfunc two() (int, int) { return 1, 2 }\n\nfunc main() {\n\tb = nil\n\t_ = x + y\n}\n",
+        )],
+    );
+    let program = extract_go(&src).unwrap();
+    let constructs: Vec<&str> = program
+        .unsupported
+        .iter()
+        .map(|u| u.construct.as_str())
+        .collect();
+    assert!(
+        constructs
+            .contains(&"package variable changed by the code whose initial value calls a function"),
+        "{constructs:?}"
+    );
+    assert!(
+        constructs.contains(&"package variables set together by one call"),
+        "{constructs:?}"
+    );
 }
