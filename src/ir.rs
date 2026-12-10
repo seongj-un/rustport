@@ -513,23 +513,23 @@ pub struct Const {
     /// `go/types` `Info.InitOrder` (issue #55).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub init_order: Option<u32>,
-    /// Go: the initial value calls a function when the package is
-    /// initialized (conversions and pure builtins are not calls). Such a
-    /// variable is computed once, in `init_order`, before `init` and `main`.
+    /// Go: the initial value is the same whenever it is computed (none, a
+    /// constant expression, or one without a call that reads no package
+    /// variable and holds nothing shared), so it may be computed where it
+    /// is read, or once at the first use of a variable the code changes
+    /// (its state). The default, `false`, is Go's: computed before `main`
+    /// (issue #64).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub calls: bool,
-    /// Go: without a call, the initial value reads (also through other
-    /// initial values) a package variable the code changes; computed
-    /// before `main` too, or it would see the change (issue #60).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub reads_changed: bool,
+    pub plain: bool,
 }
 
 impl Const {
     /// Go: a package variable computed once in its package's
-    /// initialization, before `init` and `main` (a cell in the skeleton).
+    /// initialization, in `init_order`, before `init` and `main`: every
+    /// one with an initial value but a [`Const::plain`] one (a cell in the
+    /// skeleton; issue #64, after #55 and #60).
     pub fn before_main(&self) -> bool {
-        (self.calls || self.reads_changed) && !self.mutated && self.init_order.is_some()
+        self.variable && !self.plain && self.init_order.is_some()
     }
 }
 

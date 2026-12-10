@@ -176,12 +176,12 @@ type Const struct {
 	// InitOrder is the place of a package variable's initial value in
 	// its package's go/types Info.InitOrder.
 	InitOrder *int `json:"init_order,omitempty"`
-	// Calls: the initial value calls a function when the package is
-	// initialized (initCalls).
-	Calls bool `json:"calls,omitempty"`
-	// ReadsChanged: without a call, the initial value reads a package
-	// variable the code changes (readsChanged); also computed before main.
-	ReadsChanged bool `json:"reads_changed,omitempty"`
+	// Plain: the initial value is the same whenever it is computed
+	// (plainInit, or none), so it may be computed where it is read, or
+	// once at the first use of a variable the code changes. Every other
+	// package variable is computed before main, in InitOrder, as Go does
+	// (issue #64).
+	Plain bool `json:"plain,omitempty"`
 }
 
 func (t *TypeAlias) itemName() string { return t.Name }

@@ -43,7 +43,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
-use super::{GoEntry, RESERVED_MODULES, RustModule, Skeleton, Slot, SlotKind, names};
+use super::{
+    GoEntry, RESERVED_MODULES, RustModule, Skeleton, Slot, SlotKind, names, shared_state_name,
+};
 use crate::ir::{self, Item, Method, Param, Program, Type};
 
 /// Module names of the Go crate's own files (`src/go.rs`).
@@ -181,10 +183,11 @@ pub(super) fn generate(program: &Program, package: &str) -> Skeleton {
     }
     let mut inits = Vec::new();
     for dir in &order {
-        // Package variables whose initial value calls a function (issue
-        // #55) or reads a variable the code changes (issue #60), in Go's
-        // initialization order, before the package's `init` functions;
-        // the rules wrote them as cells (`constant_slot`).
+        // Package variables Go computes before `main` (every one with an
+        // initial value that is not plain: issue #64), in Go's
+        // initialization order, before the package's `init` functions; the
+        // rules wrote them as cells or, changed by the code, as states
+        // (`constant_slot`).
         let mut vars: Vec<(u32, String)> = Vec::new();
         for module in g.files_of(dir) {
             for item in &module.items {
@@ -195,8 +198,16 @@ pub(super) fn generate(program: &Program, package: &str) -> Skeleton {
                     // One the rules cannot type is outside v1 (the
                     // frontend listed it: `uncomputed_package_variables`).
                     let rust = &g.values[&(dir.clone(), c.name.clone())];
+                    let module = &g.pkgs[dir].module;
                     if g.cell_ty(c, dir).is_ok() {
-                        vars.push((order, format!("{}::{rust}", g.pkgs[dir].module)));
+                        vars.push((
+                            order,
+                            if c.mutated {
+                                format!("{module}::{}.with(|_| ())", shared_state_name(&c.name))
+                            } else {
+                                format!("{module}::{rust}()")
+                            },
+                        ));
                     }
                 }
             }
@@ -209,7 +220,7 @@ pub(super) fn generate(program: &Program, package: &str) -> Skeleton {
                     && f.name == "init"
                 {
                     let rust = &g.values[&(dir.clone(), format!("init@{}", module.file))];
-                    inits.push(format!("{}::{rust}", g.pkgs[dir].module));
+                    inits.push(format!("{}::{rust}()", g.pkgs[dir].module));
                 }
             }
         }
@@ -1222,6 +1233,33 @@ impl Gen<'_> {
             return;
         }
         let go_name = c.name.clone();
+        // A variable the code changes with an initial value Go computes
+        // before `main` (issue #64): the rules type its state, so that
+        // `main.rs` can fill it in Go's order (`generate`). One they cannot
+        // type is outside v1 (`uncomputed_package_variables`).
+        if c.mutated
+            && c.before_main()
+            && let Ok(ty) = self.cell_ty(c, dir)
+        {
+            let _ = write!(
+                out.header,
+                "\n{}\n",
+                super::shared_state_decl(&c.name, &rust, &ty)
+            );
+            out.slots.push(self.slot(
+                &rust_mod,
+                module,
+                None,
+                rust.clone(),
+                go_name,
+                SlotKind::SharedConstant,
+                Ok(format!("pub fn {rust}() -> {ty}")),
+                &c.snippet,
+                None,
+                None,
+            ));
+            return;
+        }
         if c.mutated {
             out.slots.push(self.slot(
                 &rust_mod,
@@ -1257,12 +1295,11 @@ impl Gen<'_> {
             ));
             return;
         }
-        // A variable whose initial value calls a function (`var verbose =
-        // flag.Bool(..)`): Go runs that once, before `main`. The rules
-        // keep the value in a cell and `main.rs` computes it in Go's
-        // initialization order (issue #55); the model writes the value.
-        // So does one that reads a variable the code changes (`var limit =
-        // base * 2`, issue #60).
+        // Every other variable with an initial value that is not plain
+        // (`var verbose = flag.Bool(..)`, `var warnAt = *maxItems * 8 /
+        // 10`): Go computes it once, before `main`. The rules keep the
+        // value in a cell and `main.rs` computes it in Go's initialization
+        // order (issues #55, #60, #64); the model writes the value.
         if c.before_main()
             && let Ok(ty) = self.cell_ty(c, dir)
         {

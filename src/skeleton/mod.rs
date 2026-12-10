@@ -248,8 +248,10 @@ struct GoEntry {
     /// The Rust module of `package main` with `func main`; `None` when
     /// there is none.
     module: Option<String>,
-    /// `module::init` of every package's `init` functions, imported
-    /// packages first.
+    /// The statements `main` runs first, imported packages first: each
+    /// package's variables Go computes before `main` (`module::value()`,
+    /// or `module::STATE.with(|_| ())` for one the code changes), then its
+    /// `init` functions (`module::init()`).
     inits: Vec<String>,
 }
 
@@ -1886,7 +1888,7 @@ impl Skeleton {
         }
         code.push_str("\nfn main() {\n");
         for init in &entry.inits {
-            let _ = writeln!(code, "    {init}();");
+            let _ = writeln!(code, "    {init};");
         }
         if let Some(module) = &entry.module {
             let _ = writeln!(code, "    {module}::main();");

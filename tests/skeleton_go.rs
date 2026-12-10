@@ -371,7 +371,7 @@ func main() {
         &src,
         &[(
             "main.go",
-            "package main\n\nimport \"flag\"\n\nvar b = flag.Bool(\"b\", false, \"b\")\n\nvar x, y = two()\n\nfunc two() (int, int) { return 1, 2 }\n\nfunc main() {\n\tb = nil\n\t_ = x + y\n}\n",
+            "package main\n\nimport \"flag\"\n\nvar b = flag.Bool(\"b\", false, \"b\")\n\nvar x, y = two()\n\nvar m = map[string]int{}\n\nvar v, ok = m[\"k\"]\n\nfunc two() (int, int) { return 1, 2 }\n\nfunc main() {\n\tb = nil\n\t_ = x + y\n\t_, _ = v, ok\n}\n",
         )],
     );
     let program = extract_go(&src).unwrap();
@@ -380,21 +380,21 @@ func main() {
         .iter()
         .map(|u| u.construct.as_str())
         .collect();
-    assert!(
-        constructs
-            .contains(&"package variable changed by the code whose initial value calls a function"),
-        "{constructs:?}"
-    );
-    assert!(
-        constructs.contains(&"package variables set together by one call"),
-        "{constructs:?}"
+    // Issue #64: one the code changes is computed before main as well, as
+    // a state (`changed_variables_with_initial_values_are_states_filled_before_main`).
+    assert_eq!(
+        constructs,
+        [
+            "package variables set together by one call",
+            "package variables set together by one expression"
+        ]
     );
 }
 
 /// Issue #60: a pointer kept in a cell (`flag.Bool`) that the code only
 /// writes through (`*verbose = true`) stays a cell: the cell holds a
 /// shared `go::Ptr`, so every read sees the write, as in Go. Assigning the
-/// variable itself still stops.
+/// variable itself makes it a state `main.rs` fills first (issue #64).
 #[test]
 fn pointer_cells_written_through_stay_cells() {
     let dir = tempfile::tempdir().unwrap();
@@ -408,20 +408,34 @@ fn pointer_cells_written_through_stay_cells() {
     let rebound = text.replace("*verbose = true", "verbose = new(bool)");
     write_project(&src, &[("main.go", &rebound)]);
     let program = extract_go(&src).unwrap();
+    assert!(program.unsupported.is_empty(), "{:?}", program.unsupported);
+    let (_, r) = rendered(&src);
     assert!(
-        program.unsupported.iter().any(|u| u.construct
-            == "package variable changed by the code whose initial value calls a function"),
-        "{:?}",
-        program.unsupported
+        r.files["src/main_go.rs"]
+            .contains("pub static VERBOSE_STATE: std::cell::RefCell<go::Ptr<bool>>"),
+        "{}",
+        r.files["src/main_go.rs"]
+    );
+    assert!(
+        r.files["src/main.rs"]
+            .contains("    main_go::VERBOSE_STATE.with(|_| ());\n    main_go::main();\n"),
+        "{}",
+        r.files["src/main.rs"]
     );
 }
 
 /// What `go run .` prints in `dir` (stdout, then stderr), with the Go on
 /// PATH and no toolchain download.
 fn go_run(dir: &Path) -> (String, String) {
+    go_run_with(dir, &[])
+}
+
+/// `go run . <args>` in `dir`, as [`go_run`].
+fn go_run_with(dir: &Path, args: &[&str]) -> (String, String) {
     let go = rustport::frontend_go::find_go().unwrap_or_else(|e| panic!("{e}"));
     let out = common::Run::new(&go.program)
         .args(["run", "."])
+        .args(args)
         .current_dir(dir)
         .env("GOTOOLCHAIN", "local")
         .output()
@@ -551,8 +565,9 @@ fn packages_with_nothing_to_initialize_hold_back_no_importer() {
 /// the code changes (`limit = base * 2`, and `twice` through `limit`) is a
 /// cell computed before `main`, like one with a call: Go prints 20 after
 /// `base = 1`, where a value computed at first use would be 2. A value
-/// that reads nothing changed stays as it was. A changed variable whose
-/// initial value reads another changed one is outside v1.
+/// that reads nothing stays as it was. A changed variable whose initial
+/// value reads another changed one is a state `main.rs` fills first (issue
+/// #64; it stopped before).
 #[test]
 fn initial_values_reading_changed_variables_are_computed_before_main() {
     let dir = tempfile::tempdir().unwrap();
@@ -566,16 +581,18 @@ fn initial_values_reading_changed_variables_are_computed_before_main() {
     );
     assert_eq!(go_run(&src).0, "20 20 12 1\n", "Go 1.27.5");
     let program = extract_go(&src).unwrap();
-    let reads: Vec<(&str, bool)> = program.modules[0]
+    // (name, before main): `base` is a constant the code changes, a state
+    // filled at its first use.
+    let before: Vec<(&str, bool)> = program.modules[0]
         .items
         .iter()
         .filter_map(|i| match i {
-            rustport::ir::Item::Const(c) => Some((c.name.as_str(), c.reads_changed)),
+            rustport::ir::Item::Const(c) => Some((c.name.as_str(), c.before_main())),
             _ => None,
         })
         .collect();
     assert_eq!(
-        reads,
+        before,
         [
             ("base", false),
             ("limit", true),
@@ -600,16 +617,27 @@ fn initial_values_reading_changed_variables_are_computed_before_main() {
         &src,
         &[(
             "main.go",
-            "package main\n\nvar a = 1\n\nvar b = a\n\nfunc main() {\n\ta = 2\n\tb = 3\n\t_ = b\n}\n",
+            "package main\n\nimport \"fmt\"\n\nvar a = 1\n\nvar b = a * 10\n\nfunc main() {\n\ta = 2\n\tb += a\n\tfmt.Println(a, b)\n}\n",
         )],
     );
+    assert_eq!(go_run(&src).0, "2 12\n", "Go 1.27.5");
     let program = extract_go(&src).unwrap();
+    assert!(program.unsupported.is_empty(), "{:?}", program.unsupported);
+    let (s, r) = rendered(&src);
     assert!(
-        program.unsupported.iter().any(|u| u.construct
-            == "package variable changed by the code whose initial value reads another changed variable"),
-        "{:?}",
-        program.unsupported
+        r.files["src/main.rs"]
+            .contains("    main_go::B_STATE.with(|_| ());\n    main_go::main();\n"),
+        "{}",
+        r.files["src/main.rs"]
     );
+    assert!(
+        r.files["src/main_go.rs"].contains(
+            "pub static B_STATE: std::cell::RefCell<i64> = std::cell::RefCell::new(b());"
+        ),
+        "{}",
+        r.files["src/main_go.rs"]
+    );
+    assert_eq!(signature(&s, "main_go::b"), "pub fn b() -> i64");
 
     // A function value read from a changed variable: computed before main
     // too, but the rules cannot write its type, so it stops.
@@ -635,10 +663,29 @@ fn initial_values_reading_changed_variables_are_computed_before_main() {
     assert_eq!(uncomputed, [7], "{:?}", program.unsupported);
 }
 
+/// (name, mutated, plain, before main) of each package variable in `file`.
+fn var_kinds<'a>(
+    program: &'a rustport::ir::Program,
+    file: &str,
+) -> Vec<(&'a str, bool, bool, bool)> {
+    program
+        .modules
+        .iter()
+        .filter(|m| m.file == file)
+        .flat_map(|m| &m.items)
+        .filter_map(|i| match i {
+            rustport::ir::Item::Const(c) if c.variable => {
+                Some((c.name.as_str(), c.mutated, c.plain, c.before_main()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 /// Issue #64 (Momus, PR #63 review): another package changing a variable
 /// through its package name (`conf.Base = 1`) changes it, in each of the
 /// five ways: assignment, `++`, a slice element, a map entry, and taking
-/// its address. None of them is a Rust `const` any more.
+/// its address. None of them is a Rust `const` or read afresh any more.
 #[test]
 fn variables_another_package_changes_are_changed() {
     let dir = tempfile::tempdir().unwrap();
@@ -657,32 +704,18 @@ fn variables_another_package_changes_are_changed() {
             ),
         ],
     );
-    assert_eq!(
-        go_run(&src).0,
-        "1 1 [9 2] map[a:1 b:2] 6 7\n",
-        "Go 1.27.5"
-    );
+    assert_eq!(go_run(&src).0, "1 1 [9 2] map[a:1 b:2] 6 7\n", "Go 1.27.5");
     let program = extract_go(&src).unwrap();
     assert!(program.unsupported.is_empty(), "{:?}", program.unsupported);
-    let mutated: Vec<(&str, bool)> = program
-        .modules
-        .iter()
-        .filter(|m| m.file == "conf/conf.go")
-        .flat_map(|m| &m.items)
-        .filter_map(|i| match i {
-            rustport::ir::Item::Const(c) => Some((c.name.as_str(), c.mutated)),
-            _ => None,
-        })
-        .collect();
     assert_eq!(
-        mutated,
+        var_kinds(&program, "conf/conf.go"),
         [
-            ("Base", true),
-            ("Count", true),
-            ("Items", true),
-            ("Table", true),
-            ("Ptr", true),
-            ("Kept", false),
+            ("Base", true, true, false),
+            ("Count", true, true, false),
+            ("Items", true, false, true),
+            ("Table", true, false, true),
+            ("Ptr", true, true, false),
+            ("Kept", false, true, false),
         ]
     );
     let (_, r) = rendered(&src);
@@ -694,4 +727,95 @@ fn variables_another_package_changes_are_changed() {
         .unwrap();
     assert!(!conf.contains("pub const BASE"), "{conf}");
     assert!(conf.contains("pub const KEPT: i64 = 7;"), "{conf}");
+    let main = &r.files["src/main.rs"];
+    assert!(
+        main.contains("ITEMS_STATE.with(|_| ());\n")
+            && main.contains("TABLE_STATE.with(|_| ());\n"),
+        "{main}"
+    );
+}
+
+/// Issue #64 (Momus, PR #63 review): an initial value that reads through a
+/// pointer standard code changes (`flag.Parse` sets `*maxItems`) is
+/// computed before `main`, as Go does: with `-n 50 -name bob` Go prints
+/// `50 80 hi anon`, where a value computed at first use would be 40 and
+/// `hi bob`. Only a value that is the same whenever it is computed (a
+/// constant, a struct of numbers) is computed where it is read; a slice no
+/// code changes is a cell too, since a standard function given it may
+/// change its elements.
+#[test]
+fn values_read_through_standard_pointers_are_computed_before_main() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    write_project(
+        &src,
+        &[(
+            "main.go",
+            r#"package main
+
+import (
+	"flag"
+	"fmt"
+)
+
+type point struct{ x, y int }
+
+var maxItems = flag.Int("n", 100, "max")
+
+var warnAt = *maxItems * 8 / 10
+
+var name = flag.String("name", "anon", "name")
+
+var greeting = "hi " + *name
+
+var limit = 3 * 4
+
+var origin = point{1, 2}
+
+var sizes = []int{1, 2}
+
+var show = func() string { return *name }
+
+var counted = count()
+
+func count() int { return 3 }
+
+func main() {
+	flag.Parse()
+	fmt.Println(*maxItems, warnAt, greeting, limit, origin.x, sizes[1], show(), counted)
+}
+"#,
+        )],
+    );
+    // `show` reads `*name` when it is called, after `flag.Parse`, in Go as
+    // in Rust: the body of a function literal is not part of the value.
+    assert_eq!(
+        go_run_with(&src, &["-n", "50", "-name", "bob"]).0,
+        "50 80 hi anon 12 1 2 bob 3\n",
+        "Go 1.27.5"
+    );
+    let program = extract_go(&src).unwrap();
+    assert!(program.unsupported.is_empty(), "{:?}", program.unsupported);
+    assert_eq!(
+        var_kinds(&program, "main.go"),
+        [
+            ("maxItems", false, false, true),
+            ("warnAt", false, false, true),
+            ("name", false, false, true),
+            ("greeting", false, false, true),
+            ("limit", false, true, false),
+            ("origin", false, true, false),
+            ("sizes", false, false, true),
+            ("show", false, true, false),
+            ("counted", false, false, true),
+        ]
+    );
+    let (_, r) = rendered(&src);
+    let main = &r.files["src/main.rs"];
+    assert!(
+        main.contains(
+            "    main_go::max_items();\n    main_go::warn_at();\n    main_go::name();\n    main_go::greeting();\n    main_go::sizes();\n    main_go::counted();\n    main_go::main();\n"
+        ),
+        "{main}"
+    );
 }
