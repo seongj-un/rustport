@@ -469,6 +469,14 @@ func (x *extractor) valueItems(p *pkg, f *file, d *ast.GenDecl, s *ast.ValueSpec
 		case *types.Var:
 			c.Variable = true
 			c.Mutated = x.varWritten(o)
+			// A pointer kept in a cell (`var verbose = flag.Bool(..)`) is
+			// a shared go::Ptr: writing through it (`*verbose = true`, a
+			// pointer method) changes what every read sees, as in Go.
+			// Only assigning the variable or taking its address changes
+			// it (issue #60).
+			if _, ptr := o.Type().Underlying().(*types.Pointer); ptr && calls && c.Mutated && !x.varRebound(o) {
+				c.Mutated = false
+			}
 			if len(s.Values) == len(s.Names) {
 				for i, name := range s.Names {
 					if name == n {

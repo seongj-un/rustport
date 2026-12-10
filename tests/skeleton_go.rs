@@ -391,6 +391,31 @@ func main() {
     );
 }
 
+/// Issue #60: a pointer kept in a cell (`flag.Bool`) that the code only
+/// writes through (`*verbose = true`) stays a cell: the cell holds a
+/// shared `go::Ptr`, so every read sees the write, as in Go. Assigning the
+/// variable itself still stops.
+#[test]
+fn pointer_cells_written_through_stay_cells() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    let text = "package main\n\nimport (\n\t\"flag\"\n\t\"fmt\"\n)\n\nvar verbose = flag.Bool(\"v\", false, \"v\")\n\nfunc main() {\n\tflag.Parse()\n\t*verbose = true\n\tfmt.Println(*verbose)\n}\n";
+    write_project(&src, &[("main.go", text)]);
+    let program = extract_go(&src).unwrap();
+    assert!(program.unsupported.is_empty(), "{:?}", program.unsupported);
+    let (_, r) = rendered(&src);
+    assert!(r.files["src/main_go.rs"].contains("VERBOSE_CELL"));
+    let rebound = text.replace("*verbose = true", "verbose = new(bool)");
+    write_project(&src, &[("main.go", &rebound)]);
+    let program = extract_go(&src).unwrap();
+    assert!(
+        program.unsupported.iter().any(|u| u.construct
+            == "package variable changed by the code whose initial value calls a function"),
+        "{:?}",
+        program.unsupported
+    );
+}
+
 /// What `go run .` prints in `dir` (stdout, then stderr), with the Go on
 /// PATH and no toolchain download.
 fn go_run(dir: &Path) -> (String, String) {

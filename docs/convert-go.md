@@ -76,7 +76,7 @@ TypeScript와 같은 원칙입니다(`docs/convert.md`의 파일 권한).
 - 패키지 변수의 초기값이 함수를 부르면(`var verbose = flag.Bool("v", false, "..")`) Go는 그것을 `main` 전에 `go/types`의 `Info.InitOrder` 순서로 한 번 계산합니다(issue #55).
   - 규칙은 그 값을 thread_local `OnceCell`에 두는 `pub fn verbose()`를 쓰고, 모델은 값만 `init_value_of_verbose`에 씁니다.
   - `src/main.rs`는 패키지마다(가져오는 패키지 먼저) 그 패키지의 변수를 InitOrder 순서로 계산한 뒤 `init`을 부릅니다.
-  - 포인터 타입은 런타임의 공유 포인터 `go::Ptr<T>`입니다(`flag` 함수가 돌려주는 것).
+  - 포인터 타입은 런타임의 공유 포인터 `go::Ptr<T>`입니다(`flag` 함수가 돌려주는 것). 코드가 가리키는 값만 바꾸면(`*verbose = true`) 셀이 같은 공유 포인터를 돌려주므로 모든 읽기가 그 값을 보고, 멈추지 않습니다(issue #60). 변수 자체에 다른 포인터를 넣거나(`verbose = new(bool)`) 주소를 가져가면 전처럼 범위 밖입니다.
   - 규칙이 타입을 정하지 못하는 변수(인터페이스, 함수 값 등)는 `main` 전에 계산할 수 없으므로 범위 밖으로 멈춥니다(`package variable computed before main whose type the rules cannot write`). 모르면 멈춘다는 원칙입니다. 계산되지 않으면 flag 등록 같은 부작용의 순서가 조용히 달라지기 때문입니다.
   - 함수를 부르지 않아도, 초기값이 코드가 바꾸는 패키지 변수를 읽으면(직접, 또는 그 초기값이 읽는 다른 패키지 변수를 거쳐) 같은 셀로 만들어 `main` 전에 계산합니다(issue #60). 예: `var base = 10; var limit = base * 2`에서 `main`이 `base = 1`을 해도 Go의 `limit`는 20입니다. 쓸 때 계산하면 2가 됩니다. 기본값을 `flag.IntVar(&maxItems, ..)`로 바꾸는 CLI가 이 모양입니다. 규칙이 타입을 정하지 못하면 위와 같이 범위 밖으로 멈춥니다.
   - 코드가 바꾸는 변수의 초기값이 코드가 바꾸는 다른 변수를 읽으면 범위 밖으로 멈춥니다(`package variable changed by the code whose initial value reads another changed variable`). 바뀌는 변수는 처음 쓸 때 값을 정하므로 `main` 전에 계산할 수 없습니다.
