@@ -1104,7 +1104,7 @@ impl Gen<'_> {
                 if dataclass
                     && self.dataclass_constructor(module, rust_mod, &owner, class, ctor) => {}
             Some(ctor) => {
-                let slot = self.function_slot(
+                let mut slot = self.function_slot(
                     module,
                     rust_mod,
                     Some(&owner),
@@ -1113,6 +1113,11 @@ impl Gen<'_> {
                     SlotKind::Constructor,
                     Some(&self_ty),
                 );
+                if ctor.snippet.source == class.snippet.source {
+                    // A dataclass's generated `__init__`: its source is the
+                    // class's, whose methods are slots of their own.
+                    slot.regex_helper = self.class_body_regex_helper(&module.file, class);
+                }
                 self.slots.push(slot);
             }
             None => self.default_constructor(module, rust_mod, &owner, class),
@@ -1200,7 +1205,7 @@ impl Gen<'_> {
             writes_files: false,
             file_modes: Vec::new(),
             rule_body: Some(body),
-            regex_helper: false,
+            regex_helper: self.class_body_regex_helper(&module.file, class),
         });
         true
     }
@@ -1280,7 +1285,7 @@ impl Gen<'_> {
             writes_files: false,
             file_modes: Vec::new(),
             rule_body,
-            regex_helper: false,
+            regex_helper: self.class_body_regex_helper(&module.file, class),
         });
     }
 
@@ -1378,6 +1383,30 @@ impl Gen<'_> {
             .regex_helper_calls
             .iter()
             .any(|c| c.file == file && span.line <= c.line && c.line <= span.end_line)
+    }
+
+    /// `regex_helper` for a constructor slot whose source is the whole
+    /// class (field initializers, a dataclass's generated `__init__`):
+    /// the listed calls in the class but outside its methods and its own
+    /// `__init__`, whose slots carry their calls (issue #62: a class
+    /// body's calls were never marked).
+    fn class_body_regex_helper(&self, file: &str, class: &ir::Class) -> bool {
+        let whole = &class.snippet.span;
+        let methods: Vec<&ir::Span> = class
+            .methods
+            .iter()
+            .map(|m| &m.function.snippet.span)
+            .chain(class.constructor.iter().map(|c| &c.snippet.span))
+            .filter(|s| *s != whole)
+            .collect();
+        self.program.regex_helper_calls.iter().any(|c| {
+            c.file == file
+                && whole.line <= c.line
+                && c.line <= whole.end_line
+                && !methods
+                    .iter()
+                    .any(|s| s.line <= c.line && c.line <= s.end_line)
+        })
     }
 
     /// `pub fn name(params) -> ret` (without a receiver).
