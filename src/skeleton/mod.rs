@@ -2170,3 +2170,10 @@ mod runtime_c_tests;
 #[cfg(test)]
 #[path = "runtime_c/tests.rs"]
 mod runtime_c_glibc;
+
+/// The Go runtime, compiled the same way, and its tests against what Go
+/// 1.27.5 printed (`runtime_go/expected.rs`, written by
+/// `runtime_go/go_expected.go`).
+#[cfg(test)]
+#[path = "runtime_go/mod.rs"]
+mod runtime_go_tests;
