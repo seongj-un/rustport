@@ -54,6 +54,7 @@ pub const RUNTIME_PY: &[(&str, &str)] = &[
     ("src/py/argparse.rs", include_str!("runtime_py/argparse.rs")),
     ("src/py/csv.rs", include_str!("runtime_py/csv.rs")),
     ("src/py/json.rs", include_str!("runtime_py/json.rs")),
+    ("src/py/re.rs", include_str!("runtime_py/re.rs")),
 ];
 
 /// The C runtime every converted C crate gets as `src/c.rs`. Only this

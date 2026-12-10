@@ -14,6 +14,7 @@ import io
 import json
 import math
 import os
+import re
 import sys
 import tempfile
 import textwrap
@@ -549,5 +550,40 @@ with tempfile.TemporaryDirectory() as tmp:
 table("FILE_WRITES", "(&str, &str, Outcome)", writes)
 lines.append(f"pub const APPENDED: &str = {rs(appended)};")
 table("MKDIRS", "(&str, bool, bool, Outcome)", mkdirs)
+
+# ---- re.search / re.match with a `$` that is not MULTILINE (issue #57):
+# the pattern as Python has it, the function, the text, and the span of
+# the match and of each group in bytes (None for no match or a group that
+# did not take part). The Rust side writes each `$` as `\z` and calls
+# py::re::search / py::re::match_. Rules A, B and C of the frontend's
+# regex_difference, a `$` in a top-level alternative, groups.
+REGEX_PATTERNS = [
+    r"^(\w+)\s+(\w+)$", r"^[^=]+=.*$", r"^<[^>]+>$", r"^\d+(\.\d+)?$", r"\d*$", r"^$", r"end$",
+    r"(\w+)$", r"\b$", r"^\S+(?:\s+\S+)?\s*$", r"[^:]+$", r"x|^cmd\s*$", r"^(?:go|make)(?:\s|$)",
+    r"(a|b)(?:\s|,|$)", r"^(\S+)\s*$", r"(?s)a.*$", r"(\d+)\s*$",
+]
+REGEX_TEXTS = [
+    "", "\n", "a b", "a b\n", "a b\n\n", "a  b \n", "k=v", "k=v\n", "<x>", "<x>\n", "12", "12.5\n", "1\n2",
+    "x\n", "cmd", "cmd \n", "cmd\n\n", "go", "go\n", "go x", "make\n", "gox", "a,b\n", "b", "end\nend\n",
+    "가 나\n", "12 \n", "a\nb\n", "  \n", "a\n\n\n",
+]
+
+
+def byte_span(text, span):
+    return f"Some(({len(text[:span[0]].encode())}, {len(text[:span[1]].encode())}))" if span[0] >= 0 else "None"
+
+
+regex_rows = []
+for pattern in REGEX_PATTERNS:
+    for func in ("search", "match"):
+        for text in REGEX_TEXTS:
+            m = getattr(re, func)(pattern, text)
+            spans = "None" if m is None else "Some(&[" + ", ".join(
+                byte_span(text, m.span(i)) for i in range(len(m.groups()) + 1)) + "])"
+            regex_rows.append(f"({rs(pattern)}, {rs(func)}, {rs(text)}, {spans})")
+lines.append("/// The spans of a match and its groups, or None for no match.")
+lines.append("type Spans = Option<&'static [Option<(usize, usize)>]>;")
+lines.append("")
+table("REGEX_DOLLAR", "(&str, &str, &str, Spans)", regex_rows)
 
 sys.stdout.write("\n".join(lines))

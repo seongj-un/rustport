@@ -25,6 +25,9 @@ toml = "0.9"
 # The Python runtime of converted crates (tested here) keeps dicts in
 # insertion order with it; already in the lock file through serde_json.
 indexmap = { version = "2", features = ["serde"] }
+# The Python runtime's `py::re` (tested here) runs the regex crate every
+# converted crate depends on.
+regex = "1"
 
 [workspace]
 # Every crate under samples/ (the reference-rust crates) is a standalone crate,
