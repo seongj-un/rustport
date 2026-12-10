@@ -3,9 +3,12 @@
 //! TypeScript rules of issues #41 to #47) and the constructs it lists as
 //! unsupported. Needs Go 1.27 on `PATH`.
 
+mod common;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use common::{rustport, stderr_text, stdout_text};
 use rustport::frontend_go::extract_go;
 use rustport::ir::{FileMode, Function, Item, Module, Program, Type};
 
@@ -376,4 +379,34 @@ fn links_type_errors_and_a_missing_go_mod_stop_the_reading() {
     std::os::unix::fs::symlink(&src, &link).unwrap();
     let log = text(extract_go(&link).unwrap_err());
     assert!(log.contains("링크"), "{log}");
+}
+
+/// Go stamps version control information into a binary when the module
+/// is inside a repository (`-buildvcs=auto`) and runs `git status` for it.
+/// Inside the build's confinement git cannot read the repository and fails
+/// with 128, so a Go build in a checkout with a `.git` folder (CI) failed
+/// while one in a worktree (whose `.git` file the confined Go may not read)
+/// built. Every Go build runs with `-buildvcs=false`: the sample here sits
+/// under a `.git` folder and must still build and match its recording.
+#[test]
+fn go_builds_inside_a_repository_ask_no_version_control() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = dir.path().join("repo").join("invstock");
+    let from = repo().join("samples/go/invstock");
+    copy_dir(&from.join("src"), &sample.join("src"));
+    copy_dir(&from.join("cases/basic"), &sample.join("cases/basic"));
+    fs::copy(from.join("sample.toml"), sample.join("sample.toml")).unwrap();
+    // Not a valid repository: git exits with 128 on it, as it does on a
+    // repository it may not read.
+    fs::create_dir(dir.path().join("repo/.git")).unwrap();
+    let out = rustport()
+        .arg("record")
+        .arg(&sample)
+        .arg("--check")
+        .output()
+        .unwrap();
+    let (stdout, stderr) = (stdout_text(&out), stderr_text(&out));
+    assert_eq!(out.status.code(), Some(0), "{stdout}{stderr}");
+    assert!(stdout.contains("1/1"), "{stdout}{stderr}");
+    assert!(!stderr.contains("VCS"), "{stderr}");
 }

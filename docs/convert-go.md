@@ -17,7 +17,8 @@ target/debug/rustport convert samples/go/invstock --out /tmp/invstock-skel --ske
 ## 필요한 것
 
 - Go 1.27(시험과 CI는 1.27.5). `PATH`의 `go`를 씁니다. `go env GOROOT`의 표준 라이브러리 소스로 타입을 검사하므로, 다른 버전이면 IR이 달라질 수 있습니다.
-- 내려받기는 하지 않습니다. 프런트엔드 빌드와 샘플 빌드 모두 `GOTOOLCHAIN=local`, `GOPROXY=off`, `GOFLAGS=-mod=mod`, `CGO_ENABLED=0`, `GOWORK=off`로 돕니다.
+- 내려받기는 하지 않습니다. 프런트엔드 빌드와 샘플 빌드 모두 `GOTOOLCHAIN=local`, `GOPROXY=off`, `GOFLAGS=-mod=mod -buildvcs=false`, `CGO_ENABLED=0`, `GOWORK=off`로 돕니다.
+- `-buildvcs=false`: 빌드가 버전 관리 정보를 찍으려고 git을 부르지 않습니다. `.git` 폴더가 있는 체크아웃(CI)에서는 Go가 격리 안에서 `git status`를 부르고, git이 저장소를 읽지 못해 128로 끝나 빌드가 실패했습니다. `.git`이 파일인 git worktree에서는 격리된 Go가 그 파일을 읽지 못해 저장소로 보지 않았기 때문에 서버에서는 드러나지 않았습니다.
 
 ## 프런트엔드
 

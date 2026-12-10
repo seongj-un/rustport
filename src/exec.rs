@@ -613,13 +613,16 @@ pub fn case_env(
 /// module downloads or workspaces, no cgo, and its caches in `tmp`, a
 /// folder of the run that is removed with it. Nothing is read from the
 /// user's Go settings (`GOENV=off`) and nothing is reported
-/// (`GOTELEMETRY=off`).
+/// (`GOTELEMETRY=off`). `-buildvcs=false`: a build never runs git for
+/// version control stamping. In a checkout with a `.git` folder Go would
+/// run `git status`, which fails with 128 inside the confinement (it may
+/// not read the repository), and the build fails with it.
 pub fn go_env(tmp: &Path) -> BTreeMap<String, String> {
     let path = |sub: &str| tmp.join(sub).to_string_lossy().into_owned();
     BTreeMap::from([
         ("GOTOOLCHAIN".into(), "local".into()),
         ("GOPROXY".into(), "off".into()),
-        ("GOFLAGS".into(), "-mod=mod".into()),
+        ("GOFLAGS".into(), "-mod=mod -buildvcs=false".into()),
         ("CGO_ENABLED".into(), "0".into()),
         ("GOWORK".into(), "off".into()),
         ("GOENV".into(), "off".into()),
@@ -970,7 +973,7 @@ mod tests {
                 "CGO_ENABLED=0",
                 "GOCACHE=/run/tmp/go-build",
                 "GOENV=off",
-                "GOFLAGS=-mod=mod",
+                "GOFLAGS=-mod=mod -buildvcs=false",
                 "GOMODCACHE=/run/tmp/go/pkg/mod",
                 "GOPATH=/run/tmp/go",
                 "GOPROXY=off",
@@ -979,14 +982,15 @@ mod tests {
                 "GOWORK=off"
             ]
         );
-        // A case's own values still come last in `case_env`.
+        // A case's own values still come last in `case_env` (no code
+        // sets another GOFLAGS; this pins the merge order only).
         let mut extra = env.clone();
-        extra.insert("GOFLAGS".into(), "-mod=readonly".into());
+        extra.insert("GOFLAGS".into(), "-mod=readonly -buildvcs=false".into());
         let merged = case_env(Path::new("/h"), Path::new("/t"), &extra);
         assert!(
             merged
                 .iter()
-                .any(|(k, v)| k == "GOFLAGS" && v == "-mod=readonly")
+                .any(|(k, v)| k == "GOFLAGS" && v == "-mod=readonly -buildvcs=false")
         );
     }
 

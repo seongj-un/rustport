@@ -44,7 +44,7 @@ bin = "csvsum"                  # cargo build --release가 만드는 실행 파�
 - `build`는 명령 한 번(`record`, `compare` 한 번)에 한 번만 임시 폴더에서 실행하고 결과를 재사용합니다. 환경은 케이스와 같은 깨끗한 환경이고 시간 제한은 300초입니다. 격리 안에서 샘플 `src/`를 읽고 그 임시 폴더에만 쓸 수 있으며, 빌드용 자원 상한이 걸립니다.
 - Python 샘플은 `python3 -B`로 실행합니다. `-B`가 없으면 Python이 `src/__pycache__`를 써서 샘플 폴더가 바뀝니다.
 - TypeScript 샘플은 Node의 타입 제거로 `.ts`를 바로 실행합니다(`node --disable-warning=ExperimentalWarning {src}/main.ts`, Node 22.18 이상). 경고를 끄는 옵션은 Node 버전에 따라 stderr가 달라지지 않게 합니다.
-- Go 샘플은 `src/`가 모듈 하나입니다(`go.mod`, 표준 라이브러리만). 빌드는 `["go", "-C", "{src}", "build", "-trimpath", "-o", "{bin}", "."]`, 실행은 `["{bin}"]`입니다. 빌드는 임시 폴더에서 돌기 때문에 `-C {src}`로 모듈 폴더에서 빌드합니다. Go 빌드에는 Go 설정이 더해집니다(`GOTOOLCHAIN=local`, `GOPROXY=off`, `GOFLAGS=-mod=mod`, `CGO_ENABLED=0`, `GOWORK=off`, `GOENV=off`, `GOTELEMETRY=off`, 빌드 임시 폴더 안의 `GOCACHE`·`GOPATH`·`GOMODCACHE`). 그래서 내려받기 없이 설치된 Go만 쓰고, 캐시는 빌드가 끝나면 함께 지워집니다. 케이스는 빌드된 실행 파일을 다른 언어와 같은 환경으로 실행합니다. `flag` 패키지의 기본 사용법 문구는 `os.Args[0]`(임시 폴더의 실행 파일 경로)를 찍어서 실행마다 달라집니다. 사용법을 케이스로 쓰려면 `flag.Usage`를 바꿔 프로그램 이름을 고정합니다([docs/convert-go.md](convert-go.md)).
+- Go 샘플은 `src/`가 모듈 하나입니다(`go.mod`, 표준 라이브러리만). 빌드는 `["go", "-C", "{src}", "build", "-trimpath", "-o", "{bin}", "."]`, 실행은 `["{bin}"]`입니다. 빌드는 임시 폴더에서 돌기 때문에 `-C {src}`로 모듈 폴더에서 빌드합니다. Go 빌드에는 Go 설정이 더해집니다(`GOTOOLCHAIN=local`, `GOPROXY=off`, `GOFLAGS=-mod=mod -buildvcs=false`(빌드가 git을 부르지 않음), `CGO_ENABLED=0`, `GOWORK=off`, `GOENV=off`, `GOTELEMETRY=off`, 빌드 임시 폴더 안의 `GOCACHE`·`GOPATH`·`GOMODCACHE`). 그래서 내려받기 없이 설치된 Go만 쓰고, 캐시는 빌드가 끝나면 함께 지워집니다. 케이스는 빌드된 실행 파일을 다른 언어와 같은 환경으로 실행합니다. `flag` 패키지의 기본 사용법 문구는 `os.Args[0]`(임시 폴더의 실행 파일 경로)를 찍어서 실행마다 달라집니다. 사용법을 케이스로 쓰려면 `flag.Usage`를 바꿔 프로그램 이름을 고정합니다([docs/convert-go.md](convert-go.md)).
 
 ## case.toml
 
