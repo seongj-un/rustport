@@ -336,6 +336,53 @@ fn methods_of_an_interface_fill_the_skeletons_trait_block() {
     );
 }
 
+/// An interface of another package: the skeleton's block names the trait
+/// by its path (`crate::shape::Shape for Sq`), and an answer may write it
+/// as imported (`Shape`), by module (`shape::Shape`) or in full.
+#[test]
+fn a_trait_of_another_package_fills_its_block_by_any_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    write_project(
+        &src,
+        &[
+            (
+                "main.go",
+                "package main\n\nimport (\n\t\"fmt\"\n\n\t\"probe/internal/shape\"\n)\n\ntype Sq struct{ S float64 }\n\nfunc (q Sq) Area() float64 { return q.S * q.S }\n\nfunc main() {\n\tvar s shape.Shape = Sq{2}\n\tfmt.Println(shape.Twice(s))\n}\n",
+            ),
+            (
+                "internal/shape/shape.go",
+                "package shape\n\ntype Shape interface{ Area() float64 }\n\nfunc Twice(s Shape) float64 { return 2 * s.Area() }\n",
+            ),
+        ],
+    );
+    let program = extract_go(&src).unwrap();
+    let s = skeleton::generate(&program, "probe");
+    let slot = s
+        .slots
+        .iter()
+        .find(|slot| slot.id == "main_go::Sq::area")
+        .unwrap();
+    assert_eq!(slot.owner.as_deref(), Some("crate::shape::Shape for Sq"));
+    let wanted: BTreeSet<String> = [slot.id.clone()].into();
+    let ask = Ask {
+        skeleton: &s,
+        default_module: Some("main_go"),
+        wanted: &wanted,
+        require_all: true,
+    };
+    for path in ["Shape", "shape::Shape", "crate::shape::Shape"] {
+        let got = read(
+            &ask,
+            &format!(
+                "```rust\nimpl {path} for Sq {{\n    fn area(&self) -> f64 {{\n        self.s * self.s\n    }}\n}}\n```\n"
+            ),
+        );
+        assert!(got.problems.is_empty(), "{path}: {}", messages(&got));
+        assert_eq!(got.functions.len(), 1, "{path}");
+    }
+}
+
 /// The trait blocks at their worst shape, n = 2000: an interface 2000
 /// types implement and one answer filling all 2000 blocks.
 #[test]
