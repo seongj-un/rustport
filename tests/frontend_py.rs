@@ -804,7 +804,7 @@ fn dollar_patterns_pass_where_the_helper_matches_like_python() {
         "    print(m, CMD.match(s), TAIL.search(s), local(s), re.compile(r\"a$\").search(s))",
         "    print(SUBBED.sub(\"n\", s), TABLE[0].match(s), AT.search(s, 1), re.search(r\"end$\", s))",
         "    print(re.match(r\"a\\s?$\", s), re.search(r\"a(?:$|\\s)\", s), re.search(r\"a\\s*?$\", s))",
-        "    print(re.fullmatch(r\"\\d$\", s), re.findall(r\"\\s*$\", s), SHARED.search(s))",
+        "    print(re.fullmatch(r\"\\d$\", s), re.findall(r\"\\s*$\", s), SHARED.search(s), re.search(r\"(?:a\\Z|b\\s*$)\", s))",
     ];
     fs::write(src.join("main.py"), lines.join("\n") + "\n").unwrap();
     fs::write(
@@ -831,6 +831,7 @@ fn dollar_patterns_pass_where_the_helper_matches_like_python() {
             format!("22 {why} (re.search)"),
             format!("22 {why} (re.search)"),
             format!("23 {why} (re.findall)"),
+            format!("23 {why} next to \\Z (re.search)"),
         ]
     );
     let helper: Vec<(&str, u32)> = program
@@ -847,6 +848,16 @@ fn dollar_patterns_pass_where_the_helper_matches_like_python() {
             ("main.py", 21)
         ]
     );
+    // The skeleton marks the functions holding those calls; the prompt
+    // and the answer check read the mark.
+    let skeleton = rustport::skeleton::generate(&program, "dollar");
+    let marked: Vec<&str> = skeleton
+        .slots
+        .iter()
+        .filter(|s| s.regex_helper)
+        .map(|s| s.ts_name.as_str())
+        .collect();
+    assert_eq!(marked, ["local", "main"]);
 }
 
 /// Issue #59: a parameter of a module function every call of which (all
@@ -886,7 +897,7 @@ fn helper_parameters_and_str_methods_of_constants_are_fixed() {
         "FORMATTED = re.compile(\"^%s-%d\" % (BASE, 3) + \"{}\".format(BASE))",
         "BAD = re.compile(BASE.replace(\"ab\", \"(?=x)\"))",
         "DYN = dynamic(sys.argv[1])",
-        "KEEP = passed",
+        "KEEP = (passed, passed(r\"^\\d\"))",
         "ENDS = rule(\"four\", r\"\\d$\")",
         "",
         "",
