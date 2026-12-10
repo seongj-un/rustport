@@ -1266,6 +1266,15 @@ class Odd(
     flag=re.search(r"(?=b)", "x"),
 ):
     pass
+
+
+@dataclass
+class Rec:
+    name: str
+    count: int = len("abc")
+
+    def tail(self, s):
+        return re.search(r"\d+$", s)
 "#;
     let (stops, helper, program) = regex_marks("places", main, &[]);
     let why = "regular expression outside the v1 range";
@@ -1286,7 +1295,7 @@ class Odd(
         "{:?}",
         program.unsupported
     );
-    assert_eq!(helper, [14, 19, 30, 46, 49, 54, 58]);
+    assert_eq!(helper, [14, 19, 30, 46, 49, 54, 58, 78]);
     // `Parser` and `Cfg` have class attributes that are not literals: the
     // skeleton does not move them (a note), so they have no slots.
     let skeleton = rustport::skeleton::generate(&program, "places");
@@ -1303,16 +1312,26 @@ class Odd(
             "main_py::Row::new",
             "main_py::Row::tail",
             "main_py::Plain::tail",
-            "main_py::Opts::new"
+            "main_py::Opts::new",
+            "main_py::Rec::tail"
         ]
     );
-    let unmarked: Vec<&str> = skeleton
+    // A constructor whose source is the class does not take its methods'
+    // calls: the field initializers' `new` and the generated `__init__`
+    // the model writes (a default the rules cannot write).
+    let constructors: Vec<(&str, bool, bool)> = skeleton
         .slots
         .iter()
-        .filter(|s| s.id == "main_py::Plain::new" && !s.regex_helper)
-        .map(|s| s.id.as_str())
+        .filter(|s| ["main_py::Plain::new", "main_py::Rec::new"].contains(&s.id.as_str()))
+        .map(|s| (s.id.as_str(), s.regex_helper, s.rule_body.is_some()))
         .collect();
-    assert_eq!(unmarked, ["main_py::Plain::new"]);
+    assert_eq!(
+        constructors,
+        [
+            ("main_py::Plain::new", false, true),
+            ("main_py::Rec::new", false, false)
+        ]
+    );
 }
 
 type ProjectCase<'a> = (&'a str, String, &'a [(&'a str, &'a str)]);
