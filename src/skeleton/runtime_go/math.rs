@@ -1,9 +1,10 @@
 //! Go's `math`: constants and the functions with Go's own results.
-//! `Max`, `Min`, `Pow`, `Log10` and `Log2` follow Go's code, which is not
-//! always the correctly rounded value Rust's methods give (Go's
-//! `Log10(1000)` is 2.9999999999999996); `Floor`, `Ceil`, `Trunc`,
-//! `Round` (half away from zero), `Sqrt`, `Abs` and `Mod` are exact in
-//! both.
+//! `Max`, `Min`, `Pow`, `Log`, `Log10` and `Log2` follow Go's code, which
+//! is not always the correctly rounded value Rust's methods give (Go's
+//! `Log(3)` is 1.0986122886681096); `Floor`, `Ceil`, `Trunc`, `Round`
+//! (half away from zero), `Sqrt`, `Abs` and `Mod` are exact in both.
+//! `Exp` is the system's correctly rounded `exp`; Go's amd64 assembly may
+//! differ from it in the last bit for some inputs (a known difference).
 
 pub const E: f64 = std::f64::consts::E;
 pub const PI: f64 = std::f64::consts::PI;
@@ -83,8 +84,44 @@ pub fn exp(x: f64) -> f64 {
     x.exp()
 }
 
+/// `math.Log(x)`: Go's FDLIBM algorithm (its amd64 assembly computes the
+/// same steps), which is not always the correctly rounded value of
+/// `f64::ln` (`Log(3)` is 1.0986122886681096).
+#[allow(clippy::excessive_precision)]
 pub fn log(x: f64) -> f64 {
-    x.ln()
+    const LN2_HI: f64 = 6.93147180369123816490e-01;
+    const LN2_LO: f64 = 1.90821492927058770002e-10;
+    const L1: f64 = 6.666666666666735130e-01;
+    const L2: f64 = 3.999999999940941908e-01;
+    const L3: f64 = 2.857142874366239149e-01;
+    const L4: f64 = 2.222219843214978396e-01;
+    const L5: f64 = 1.818357216161805012e-01;
+    const L6: f64 = 1.531383769920937332e-01;
+    const L7: f64 = 1.479819860511658591e-01;
+    if x.is_nan() || x == f64::INFINITY {
+        return x;
+    }
+    if x < 0.0 {
+        return f64::NAN;
+    }
+    if x == 0.0 {
+        return f64::NEG_INFINITY;
+    }
+    let (mut f1, mut ki) = frexp(x);
+    if f1 < std::f64::consts::FRAC_1_SQRT_2 {
+        f1 *= 2.0;
+        ki -= 1;
+    }
+    let f = f1 - 1.0;
+    let k = ki as f64;
+    let s = f / (2.0 + f);
+    let s2 = s * s;
+    let s4 = s2 * s2;
+    let t1 = s2 * (L1 + s4 * (L3 + s4 * (L5 + s4 * L7)));
+    let t2 = s4 * (L2 + s4 * (L4 + s4 * L6));
+    let r = t1 + t2;
+    let hfsq = 0.5 * f * f;
+    k * LN2_HI - ((hfsq - (s * (hfsq + r) + k * LN2_LO)) - f)
 }
 
 /// `math.Mod(x, y)`: the remainder with the sign of `x`.
@@ -92,9 +129,9 @@ pub fn mod_(x: f64, y: f64) -> f64 {
     x % y
 }
 
-/// `math.Log10(x)`: Go's `Log(x) * (1/Ln10)`.
+/// `math.Log10(x)`: Go's `Log(x) * (1/Ln10)`, the constant rounded once.
 pub fn log10(x: f64) -> f64 {
-    log(x) * (1.0 / LN10)
+    log(x) * std::f64::consts::LOG10_E
 }
 
 /// `math.Log2(x)`: exact for powers of two, else Go's formula.
@@ -103,7 +140,7 @@ pub fn log2(x: f64) -> f64 {
     if frac == 0.5 {
         return (exp - 1) as f64;
     }
-    log(frac) * (1.0 / LN2) + exp as f64
+    log(frac) * std::f64::consts::LOG2_E + exp as f64
 }
 
 /// `math.Max(x, y)`: +Inf wins, then NaN; 0 over -0.

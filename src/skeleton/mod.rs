@@ -2177,3 +2177,7 @@ mod runtime_c_glibc;
 #[cfg(test)]
 #[path = "runtime_go/mod.rs"]
 mod runtime_go_tests;
+
+#[cfg(test)]
+#[path = "runtime_go/tests.rs"]
+mod runtime_go_go;

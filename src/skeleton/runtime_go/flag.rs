@@ -57,21 +57,50 @@ impl Value {
                 p.set(s.to_string());
                 Ok(())
             }
-            Value::Int(p) => {
-                let v = strconv::parse_int(s, 0, 64).map_err(num_error)?;
-                p.set(v);
-                Ok(())
-            }
-            Value::Bool(p) => {
-                let v = strconv::parse_bool(s).map_err(|_| err_parse())?;
-                p.set(v);
-                Ok(())
-            }
-            Value::Float(p) => {
-                let v = strconv::parse_float(s, 64).map_err(num_error)?;
-                p.set(v);
-                Ok(())
-            }
+            // On an error Go still stores what strconv returned with it:
+            // 0, or the limit the value ran past.
+            Value::Int(p) => match strconv::parse_int(s, 0, 64) {
+                Ok(v) => {
+                    p.set(v);
+                    Ok(())
+                }
+                Err(e) => {
+                    let range = matches!(e.downcast_ref::<strconv::NumError>(),
+                        Some(n) if n.err.ptr_eq(&strconv::err_range()));
+                    p.set(match (range, s.starts_with('-')) {
+                        (true, true) => i64::MIN,
+                        (true, false) => i64::MAX,
+                        _ => 0,
+                    });
+                    Err(num_error(e))
+                }
+            },
+            Value::Bool(p) => match strconv::parse_bool(s) {
+                Ok(v) => {
+                    p.set(v);
+                    Ok(())
+                }
+                Err(_) => {
+                    p.set(false);
+                    Err(err_parse())
+                }
+            },
+            Value::Float(p) => match strconv::parse_float(s, 64) {
+                Ok(v) => {
+                    p.set(v);
+                    Ok(())
+                }
+                Err(e) => {
+                    let range = matches!(e.downcast_ref::<strconv::NumError>(),
+                        Some(n) if n.err.ptr_eq(&strconv::err_range()));
+                    p.set(match (range, s.starts_with('-')) {
+                        (true, true) => f64::NEG_INFINITY,
+                        (true, false) => f64::INFINITY,
+                        _ => 0.0,
+                    });
+                    Err(num_error(e))
+                }
+            },
         }
     }
 

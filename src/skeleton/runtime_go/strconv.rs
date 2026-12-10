@@ -833,6 +833,8 @@ pub fn unquote(s: &str) -> Result<String, Error> {
             }
             Ok(body.replace('\r', ""))
         }
+        // Go accepts `''` as the empty string.
+        b'\'' if body.is_empty() => Ok(String::new()),
         b'"' | b'\'' => {
             let mut out = String::new();
             let mut chars = body.chars().peekable();

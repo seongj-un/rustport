@@ -351,6 +351,9 @@ struct Printer {
     f: Flags,
     /// Printing a value inside `%!verb(...)`: no methods are called.
     erroring: bool,
+    /// The named type whose underlying value is being printed: a bad verb
+    /// names it (`%!t(main.op=1)`), as Go's `p.value` does.
+    named: Option<String>,
     /// `Errorf`: `%w` takes an error.
     wrap_errs: bool,
     wrapped: Vec<usize>,
@@ -364,6 +367,7 @@ impl Printer {
             buf: Vec::new(),
             f: Flags::default(),
             erroring: false,
+            named: None,
             wrap_errs: false,
             wrapped: Vec::new(),
             reordered: false,
@@ -690,7 +694,7 @@ impl Printer {
         match arg {
             Some(V::Nil(t)) if t.is_empty() => self.buf.extend_from_slice(b"<nil>"),
             Some(a) => {
-                let name = a.type_name();
+                let name = self.named.take().unwrap_or_else(|| a.type_name());
                 self.buf.extend_from_slice(name.as_bytes());
                 self.buf.push(b'=');
                 self.print_arg(a, 'v');
@@ -881,7 +885,16 @@ impl Printer {
                 self.print_value(&text, verb, depth + 1);
                 self.buf.push(b'}');
             }
-            V::Named(_, _, inner) => self.print_value(inner, verb, depth + 1),
+            V::Named(t, _, inner) => {
+                self.named = Some(t.clone());
+                self.print_value(inner, verb, depth + 1);
+                self.named = None;
+            }
+            V::Map(..) | V::Struct(..) | V::Slice(..) | V::Ptr(..) if self.named.is_some() => {
+                // The named type is this value's own, not its elements'.
+                self.named = None;
+                self.print_value(value, verb, depth);
+            }
             V::Map(ty, entries) => {
                 if self.f.sharp_v {
                     self.buf.extend_from_slice(ty.as_bytes());
