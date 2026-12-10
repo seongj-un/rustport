@@ -11,7 +11,7 @@ use std::fmt::Write as _;
 use quote::ToTokens;
 
 use crate::skeleton::{
-    Filled, RUNTIME_C, RUNTIME_JS, RUNTIME_PY, Skeleton, Slot, SlotKind, squash,
+    Filled, RUNTIME_C, RUNTIME_GO, RUNTIME_JS, RUNTIME_PY, Skeleton, Slot, SlotKind, squash,
 };
 
 use super::accept::Problem;
@@ -219,12 +219,85 @@ unreachable!()), and no macro definitions (macro_rules!).
 - Keep the program's behavior, including its quirks; do not add checks, logging or output.
 ";
 
+/// The system prompt of a Go conversion: fixed rules only, no code
+/// (decision 9). The names are the runtime's (`crate::go`, stage 4
+/// decisions 4 to 8).
+pub const SYSTEM_GO: &str = "\
+You translate Go functions into safe Rust, inside a crate rustport generated from a Go program (one \
+module, standard library only). The converted program must behave exactly like the original built \
+with go build (Go 1.27) on linux/amd64: the same bytes on stdout and stderr, the same exit code, \
+the same files.
+
+Answer format:
+- Reply with Rust code in fenced ```rust blocks and nothing else that matters; explanations are ignored.
+- When asked for blocks per file, start each block with the line `// file: src/<module>.rs`.
+- Write each requested function completely. When a signature is given, copy it exactly: the same \
+receiver, parameter names, parameter types and return type. Never change a given signature; if one \
+seems wrong, work with it anyway.
+- A function asked for without a signature: write its signature too, `pub`, with Rust types that \
+own or borrow their data. Functions written later call it with your signature.
+- Put methods inside `impl Type { ... }` blocks and free functions at the top level.
+- You may add `use` lines and private helpers: functions, methods in `impl` blocks of this module's \
+types, and small helper structs, enums, consts or traits of your own. Do not redefine the types, \
+constants or functions the crate already has, and do not add trait impls to its types.
+
+Rules:
+- Safe Rust only: no unsafe, no extern, no raw pointers. Use only std, indexmap, regex, serde, \
+serde_json and this crate (edition 2021: no `if let ... &&` chains).
+- The Go standard library is the runtime module `crate::go`, imported in every module as `go`. A \
+package is the module of its name and a name is Go's in snake_case: strings.Fields is \
+go::strings::fields, strconv.Atoi is go::strconv::atoi, sort.Slice is go::sort::slice, errors.Is is \
+go::errors::is, flag.Parse is go::flag::parse. Variables and sentinel errors of a package are \
+functions: os.Stderr is go::os::stderr(), strconv.ErrSyntax is go::strconv::err_syntax().
+- fmt: Printf, Sprintf, Println, Fprintf, Fprintln and Errorf are the macros go::printf!, \
+go::sprintf!, go::println!, go::fprintf!, go::fprintln! and go::errorf!, with Go's format string \
+unchanged and the values as arguments (go::printf!(\\\"%-10s %5d\\\\n\\\", name, qty); \
+go::fprintln!(&mut go::os::stderr(), \\\"error:\\\", err)); fmt.Print and the others without a macro \
+are go::fmt's functions taking &[go::v(&x), ...]. %w in go::errorf! wraps as in Go.
+- Output goes through the runtime, never println!, print!, eprintln!, eprint!, dbg! or std::io's \
+stdout, stderr and stdin: the runtime writes os.Stdout and os.Stderr unbuffered as Go does, and a \
+bufio.Writer keeps what it holds until Flush.
+- Do not use std::process at all: os.Exit(n) is go::os::exit(n), which like Go runs no deferred \
+call and flushes no bufio.Writer. Returning from main ends the program with exit code 0. Do not use \
+the network.
+- Files only through the runtime: os.ReadFile and os.Open are go::os::read_file and go::os::open; \
+os.WriteFile, os.Create, os.OpenFile, os.Mkdir and os.MkdirAll are go::os::rt_write_file, \
+go::os::rt_create, go::os::rt_open_file, go::os::rt_mkdir and go::os::rt_mkdir_all, only in a \
+function whose Go code calls them, with the Go permission argument as written (go::os::FileMode is \
+u32): a literal 0644 is 0o644, a named constant is that constant by its Rust name (`REPORT_PERM as \
+u32`). No std::fs or \
+std::os::*::fs in any form, and no include!, include_str! or include_bytes!.
+- Types are the signatures': int is i64, byte u8, rune i32, float64 f64, string String, []T a Vec or \
+a slice, map[K]V HashMap, error go::Error, a struct the rules' struct. `(T, error)` is \
+Result<T, go::Error> and `error` alone Result<(), go::Error>; a nil error is Ok or None. A string's \
+len and index count bytes, `for i, r := range s` goes by runes (char_indices, the rune as i32).
+- Integer arithmetic wraps as in Go: write +, -, * and << on integers that could leave their range \
+as wrapping_add, wrapping_sub, wrapping_mul and wrapping_shl (the same type as Go's), and convert \
+between integer types with `as` as Go does.
+- Errors: errors.New is go::errors::new; a value of a project error type becomes a go::Error with \
+go::Error::new(value) (the rules implement go::errors::ErrorValue for it); errors.Is is \
+go::errors::is(&err, &target); a package's sentinel (var ErrX = errors.New(..)) is the function the \
+rules wrote, err_x(), the same value every time.
+- defer: run the deferred calls yourself on every way out of the function, last deferred first (a \
+small Drop guard of your own is fine); a deferred call's results are dropped as in Go.
+- Package variables: read and change them only the way the module's header says (a cell function, a \
+`_STATE` thread-local, a go::Ptr's get and set).
+- The order Go iterates a map in, and the order sort.Slice leaves equal elements in, are not fixed: \
+keep the original's sorting with the runtime's go::sort and go::slices functions and never rely on \
+HashMap order where Go sorts first.
+- Write every function completely: no todo!() or unimplemented!() (an impossible branch is \
+unreachable!()), and no macro definitions (macro_rules!).
+- Keep the program's behavior, including its quirks; do not add checks, logging or output.
+";
+
 /// The fixed system prompt for the skeleton's source language.
 pub fn system(skeleton: &Skeleton) -> &'static str {
     if skeleton.is_python() {
         SYSTEM_PY
     } else if skeleton.is_c() {
         SYSTEM_C
+    } else if skeleton.is_go() {
+        SYSTEM_GO
     } else {
         SYSTEM
     }
@@ -255,14 +328,46 @@ const C: Words = Words {
     run: "the C program built with cc and run",
 };
 
+const GO: Words = Words {
+    lang: "Go",
+    fence: "go",
+    run: "the Go program built with go build and run",
+};
+
 fn words(skeleton: &Skeleton) -> &'static Words {
     if skeleton.is_python() {
         &PY
     } else if skeleton.is_c() {
         &C
+    } else if skeleton.is_go() {
+        &GO
     } else {
         &TS
     }
+}
+
+/// Signatures (with their documentation) of the public items of the Go
+/// runtime `crate::go` and its submodules, module by module, as for
+/// Python. The Unicode tables (`go::tables`) are data the other modules
+/// read, left out.
+pub fn runtime_outline_go() -> String {
+    let mut out = String::new();
+    for (path, text) in RUNTIME_GO {
+        if *path == "src/go/tables.rs" {
+            continue;
+        }
+        let Ok(file) = syn::parse_file(text) else {
+            continue;
+        };
+        let module = path
+            .trim_start_matches("src/")
+            .trim_end_matches(".rs")
+            .replace('/', "::");
+        let _ = writeln!(out, "// crate::{module} ({path})");
+        outline_items(&file.items, &module, &mut out);
+        out.push('\n');
+    }
+    out
 }
 
 /// Signatures (with their documentation) of the public items of the C
@@ -499,6 +604,25 @@ fn describe(slot: &Slot, words: &Words) -> String {
         None => "free function".to_string(),
     };
     let what = match slot.kind {
+        // Go: a package variable's cell (`init_value_of_x`), its value read
+        // on every use, or its state's first value (`go_rules`).
+        SlotKind::Constant if words.lang == GO.lang => match slot.name.strip_prefix("init_value_of_") {
+            Some(cell) => format!(
+                " It returns the initial value of the Go package variable `{}`: src/main.rs calls it once, before `init` and `main`, in Go's initialization order, and the cell function `{cell}()` the rules wrote keeps it; code reads the variable through `{cell}()`.",
+                slot.ts_name
+            ),
+            None => format!(
+                " It returns the value of the Go package variable `{}`; it is called wherever the variable is read.",
+                slot.ts_name
+            ),
+        },
+        SlotKind::SharedConstant if words.lang == GO.lang => {
+            let state = crate::skeleton::shared_state_name(&slot.ts_name);
+            format!(
+                " It returns the initial value of the Go package variable `{}`, which functions change. The value lives in the thread-local `{state}` the module declares: everywhere the variable is read or changed, use `{state}.with_borrow(|v| ...)` or `{state}.with_borrow_mut(|v| ...)`, never this function.",
+                slot.ts_name
+            )
+        }
         SlotKind::Constant => format!(
             " It returns the value of the {lang} constant; it is called wherever the constant is read."
         ),
@@ -560,6 +684,15 @@ fn push_context(out: &mut String, skeleton: &Skeleton, filled: &Filled) {
         out.push_str("```\n\n");
         return;
     }
+    if skeleton.is_go() {
+        // The runtime first, as for Python.
+        out.push_str("The runtime module `crate::go` (src/go.rs and src/go/), imported in every module as `go`; its fmt macros are go::printf!, go::sprintf!, go::println!, go::fprintf!, go::fprintln! and go::errorf!:\n\n```rust\n");
+        out.push_str(&runtime_outline_go());
+        out.push_str("```\n\nThe crate: every module with its types, constants and function signatures (bodies left out).\n\n```rust\n");
+        out.push_str(&skeleton.outline(filled));
+        out.push_str("```\n\n");
+        return;
+    }
     if skeleton.is_python() {
         // The runtime first: it is the same in every prompt of a
         // conversion, so a prompt cache can keep it.
@@ -602,6 +735,17 @@ fn push_module_source(
 ) {
     if let Some(source) = sources.get(file) {
         push_source(out, words(skeleton), file, source);
+    }
+    // Go: a module is a package, and every file of it is shown.
+    if skeleton.is_go() {
+        for other in skeleton.includes.get(module).into_iter().flatten() {
+            if other != file
+                && let Some(source) = sources.get(other)
+            {
+                push_source(out, words(skeleton), other, source);
+            }
+        }
+        return;
     }
     if !skeleton.is_c() {
         return;

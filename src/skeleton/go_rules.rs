@@ -239,6 +239,7 @@ pub(super) fn generate(program: &Program, package: &str) -> Skeleton {
             "package main의 main 함수가 없습니다: src/main.rs는 아무것도 하지 않고 끝납니다".into(),
         );
     }
+    let includes = package_files(&g, &order);
     Skeleton {
         package: package.to_string(),
         modules,
@@ -253,8 +254,26 @@ pub(super) fn generate(program: &Program, package: &str) -> Skeleton {
             inits,
         }),
         references: BTreeMap::new(),
-        includes: BTreeMap::new(),
+        includes,
     }
+}
+
+/// Go: the files of each package after its first (a module's `ts_file`),
+/// by Rust module, so that a prompt about the package shows all of them.
+fn package_files(g: &Gen<'_>, order: &[String]) -> BTreeMap<String, Vec<String>> {
+    let mut out = BTreeMap::new();
+    for dir in order {
+        let rest: Vec<String> = g
+            .files_of(dir)
+            .iter()
+            .skip(1)
+            .map(|m| m.file.clone())
+            .collect();
+        if !rest.is_empty() {
+            out.insert(g.pkgs[dir].module.clone(), rest);
+        }
+    }
+    out
 }
 
 /// `int` is `i64`, `uint8` `u8`, `rune` `i32` (linux/amd64 widths).
