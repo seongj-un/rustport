@@ -10,6 +10,11 @@ use std::path::{Path, PathBuf};
 
 use common::{parse_report, repo, rustport, shared_target, stderr_text, stdout_text, tree};
 
+/// Samples without a hand-written reference crate (`<lang>/<name>`): the
+/// Go sample's own conversion is compared with it in stage 4B
+/// (docs/convert-go.md). Every other sample must have one.
+const WITHOUT_REFERENCE: &[&str] = &["go/invstock"];
+
 /// `samples/<lang>/<name>` folders, sorted.
 fn sample_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
@@ -27,6 +32,28 @@ fn sample_dirs() -> Vec<PathBuf> {
     }
     dirs.sort();
     dirs
+}
+
+/// The sample's `reference-rust` crate; `None` for the samples of
+/// [`WITHOUT_REFERENCE`], which must not have one.
+fn reference(sample: &Path) -> Option<PathBuf> {
+    let name = format!(
+        "{}/{}",
+        sample
+            .parent()
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_string_lossy(),
+        sample.file_name().unwrap().to_string_lossy()
+    );
+    let dir = sample.join("reference-rust");
+    if WITHOUT_REFERENCE.contains(&name.as_str()) {
+        assert!(!dir.exists(), "{name} is listed without a reference crate");
+        return None;
+    }
+    assert!(dir.is_dir(), "{name} has no reference-rust crate");
+    Some(dir)
 }
 
 fn case_dirs(sample: &Path) -> Vec<PathBuf> {
@@ -58,7 +85,7 @@ fn there_is_one_sample_per_language() {
                 .into_owned()
         })
         .collect();
-    assert_eq!(langs, ["c", "python", "ts"]);
+    assert_eq!(langs, ["c", "go", "python", "ts"]);
 }
 
 #[test]
@@ -103,7 +130,9 @@ fn samples_cover_the_required_case_kinds() {
 #[test]
 fn reference_crates_are_safe_and_use_allowed_crates_only() {
     for sample in sample_dirs() {
-        let crate_dir = sample.join("reference-rust");
+        let Some(crate_dir) = reference(&sample) else {
+            continue;
+        };
         // The same check rustport runs before `compare --rust` builds it.
         let checked =
             rustport::crate_check::check(&crate_dir, rustport::crate_check::Origin::Given)
@@ -138,26 +167,28 @@ fn samples_match_their_recordings_and_reference_crates() {
             stderr_text(&check)
         );
 
-        let out = rustport()
-            .arg("compare")
-            .arg(&sample)
-            .arg("--rust")
-            .arg(sample.join("reference-rust"))
-            .arg("--json")
-            .arg("--target-dir")
-            .arg(shared_target("samples"))
-            .output()
-            .unwrap();
-        let report = parse_report(&out);
-        assert_eq!(
-            out.status.code(),
-            Some(0),
-            "compare {}: {report}\n{}",
-            sample.display(),
-            stderr_text(&out)
-        );
-        assert_eq!(report["summary"]["passed"], report["summary"]["total"]);
-        assert_eq!(report["summary"]["total"], case_dirs(&sample).len());
+        if let Some(crate_dir) = reference(&sample) {
+            let out = rustport()
+                .arg("compare")
+                .arg(&sample)
+                .arg("--rust")
+                .arg(crate_dir)
+                .arg("--json")
+                .arg("--target-dir")
+                .arg(shared_target("samples"))
+                .output()
+                .unwrap();
+            let report = parse_report(&out);
+            assert_eq!(
+                out.status.code(),
+                Some(0),
+                "compare {}: {report}\n{}",
+                sample.display(),
+                stderr_text(&out)
+            );
+            assert_eq!(report["summary"]["passed"], report["summary"]["total"]);
+            assert_eq!(report["summary"]["total"], case_dirs(&sample).len());
+        }
 
         assert_eq!(tree(&sample), before, "a run changed {}", sample.display());
     }
