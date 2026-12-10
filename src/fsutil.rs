@@ -301,6 +301,20 @@ fn private_dir(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// A folder of rustport's own cache next to the temporary folders of
+/// [`temp_base`]: `<cache>/rustport/<name>`, 0700 and this user's.
+pub fn cache_dir(name: &str) -> io::Result<PathBuf> {
+    let tmp = temp_base()?;
+    let Some(base) = tmp.parent() else {
+        return Err(io::Error::other(
+            "임시 폴더 기준 경로에 상위 폴더가 없습니다",
+        ));
+    };
+    let dir = base.join(name);
+    private_dir(&dir)?;
+    Ok(dir)
+}
+
 /// A new temporary folder (0700, random name starting with `prefix`) under
 /// [`temp_base`].
 pub fn temp_dir(prefix: &str) -> io::Result<TempDir> {

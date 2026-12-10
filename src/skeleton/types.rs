@@ -967,12 +967,21 @@ impl<'p> Types<'p> {
             Type::Void | Type::Never => RTy::Unit,
             Type::Undefined | Type::Null => return Err("null/undefined만인 타입".into()),
             Type::Bigint => return Err("bigint".into()),
-            // C types go through the C rules (`c_rules.rs`), never here.
+            // C and Go types go through their own rules (`c_rules.rs`,
+            // `go_rules.rs`), never here.
             Type::CInt { .. }
             | Type::CFloat { .. }
             | Type::CPointer { .. }
             | Type::CArray { .. } => {
                 return Err("C 타입".into());
+            }
+            Type::GoInt { .. }
+            | Type::GoFloat { .. }
+            | Type::GoSlice { .. }
+            | Type::GoArray { .. }
+            | Type::GoMap { .. }
+            | Type::GoPointer { .. } => {
+                return Err("Go 타입".into());
             }
             // Python: neither a hint nor a type seen while running the
             // cases; the model decides (`docs/convert-python.md`).

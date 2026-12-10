@@ -708,6 +708,7 @@ pub fn program(units: &[Unit], sources: &BTreeMap<String, String>, c_files: &[St
             statements: Vec::new(),
             main_guard: None,
             file_modes: Vec::new(),
+            package: None,
         });
     }
     let entry = modules
@@ -926,6 +927,8 @@ impl Builder<'_> {
                     type_params: Vec::new(),
                     ty,
                     snippet: self.snippet(file, node),
+                    defined: false,
+                    methods: Vec::new(),
                 }))
             }
             "EnumDecl" => {
@@ -1030,6 +1033,7 @@ impl Builder<'_> {
                     decorators,
                     machine_translation: None,
                     file_modes: Vec::new(),
+                    returns_fresh: false,
                 }))
             }
             "VarDecl" => {
@@ -1057,6 +1061,7 @@ impl Builder<'_> {
                     mutated: !is_const,
                     snippet: self.snippet(file, node),
                     file_modes: Vec::new(),
+                    variable: false,
                 }))
             }
             _ => None,
@@ -1100,6 +1105,7 @@ impl Builder<'_> {
             type_params: Vec::new(),
             fields,
             snippet: self.snippet(file, node),
+            methods: Vec::new(),
         })
     }
 
@@ -1302,6 +1308,7 @@ impl Builder<'_> {
                 end_line,
             },
             source,
+            file: None,
         }
     }
 
@@ -1324,6 +1331,7 @@ fn param(name: String, ty: Type, mutated: bool) -> Param {
         indexed: false,
         deref_only: false,
         null_checked: false,
+        owned: false,
     }
 }
 
@@ -1612,6 +1620,7 @@ fn defines(text: &str) -> Vec<Snippet> {
                     end_line: i as u32 + 1,
                 },
                 source,
+                file: None,
             });
         }
         i += 1;

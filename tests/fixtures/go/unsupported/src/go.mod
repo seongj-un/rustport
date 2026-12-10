@@ -1,0 +1,5 @@
+module unsup
+
+go 1.27
+
+require example.com/dep v1.0.0

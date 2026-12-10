@@ -1,0 +1,912 @@
+package main
+
+import (
+	"go/ast"
+	"go/constant"
+	"go/token"
+	"go/types"
+	"strings"
+)
+
+// useFlags is what a function does with a variable (a parameter, a local,
+// a package variable), as go/types resolves its uses.
+type useFlags struct {
+	// mutated: an element, field or the pointed-to value is written
+	// (`p[i] = v`, `p.f = v`, `*p = v`, `delete(p, k)`, a pointer method,
+	// a function that changes its parameter).
+	mutated bool
+	// rebound: the variable itself is assigned another value (`p = q`,
+	// `p++`); resliced: assigned a slice of itself (`p = p[1:]`), which a
+	// borrowed slice can do too.
+	rebound, resliced bool
+	// appended: `append(p, ...)`.
+	appended bool
+	// returned, stored: the value leaves the function as a result, or is
+	// put in a field, element, composite literal or another variable that
+	// does.
+	returned, stored bool
+	// addressed: `&p` or `&p[i]`.
+	addressed bool
+	// nilCheck: compared with nil.
+	nilCheck bool
+}
+
+// owned: the function needs its own value (a Vec or map by value): it
+// grows it, gives it back, keeps it, or binds the name to another value.
+func (f useFlags) owned() bool {
+	return f.appended || f.returned || f.stored || f.rebound
+}
+
+func (f *useFlags) merge(o useFlags) {
+	f.mutated = f.mutated || o.mutated
+	f.rebound = f.rebound || o.rebound
+	f.resliced = f.resliced || o.resliced
+	f.appended = f.appended || o.appended
+	f.returned = f.returned || o.returned
+	f.stored = f.stored || o.stored
+	f.addressed = f.addressed || o.addressed
+	f.nilCheck = f.nilCheck || o.nilCheck
+}
+
+// mutatingStd are standard functions that change their first argument.
+var mutatingStd = map[string]bool{
+	"sort.Strings": true, "sort.Ints": true, "sort.Float64s": true, "sort.Slice": true,
+	"sort.SliceStable": true, "sort.Sort": true, "sort.Stable": true, "slices.Sort": true,
+	"slices.SortFunc": true, "slices.SortStableFunc": true, "slices.Reverse": true,
+}
+
+type funcDecl struct {
+	p *pkg
+	d *ast.FuncDecl
+}
+
+func (x *extractor) allFuncs() []funcDecl {
+	var out []funcDecl
+	for _, p := range x.m.order {
+		for _, f := range p.files {
+			for _, d := range f.ast.Decls {
+				if fd, ok := d.(*ast.FuncDecl); ok && fd.Body != nil {
+					out = append(out, funcDecl{p, fd})
+				}
+			}
+		}
+	}
+	return out
+}
+
+// analyzeParams settles what every function does with its parameters. A
+// call passes a parameter on to the callee's flags, so it repeats until
+// nothing changes.
+func (x *extractor) analyzeParams() {
+	funcs := x.allFuncs()
+	for round := 0; round < 20; round++ {
+		changed := false
+		for _, fd := range funcs {
+			obj, _ := fd.p.info.Defs[fd.d.Name].(*types.Func)
+			if obj == nil {
+				continue
+			}
+			sig := obj.Type().(*types.Signature)
+			for i := 0; i < sig.Params().Len(); i++ {
+				v := sig.Params().At(i)
+				flags := x.usesOf(v, fd.d.Body, fd.p.info, 0)
+				if flags != x.paramFlags[v] {
+					x.paramFlags[v] = flags
+					changed = true
+				}
+			}
+		}
+		if !changed {
+			return
+		}
+	}
+}
+
+// usesOf walks root for the uses of obj.
+func (x *extractor) usesOf(obj types.Object, root ast.Node, info *types.Info, depth int) useFlags {
+	var f useFlags
+	var stack []ast.Node
+	ast.Inspect(root, func(n ast.Node) bool {
+		if n == nil {
+			stack = stack[:len(stack)-1]
+			return true
+		}
+		stack = append(stack, n)
+		if id, ok := n.(*ast.Ident); ok && info.Uses[id] == obj {
+			x.classify(id, stack, info, root, depth, &f)
+		}
+		return true
+	})
+	return f
+}
+
+func unparen(e ast.Expr) ast.Expr {
+	for {
+		p, ok := e.(*ast.ParenExpr)
+		if !ok {
+			return e
+		}
+		e = p.X
+	}
+}
+
+// classify reads one use of a variable from its surroundings.
+func (x *extractor) classify(id *ast.Ident, stack []ast.Node, info *types.Info, root ast.Node, depth int, f *useFlags) {
+	var cur ast.Expr = id
+	inside := false
+	i := len(stack) - 2
+climb:
+	for ; i >= 0; i-- {
+		switch p := stack[i].(type) {
+		case *ast.ParenExpr:
+			cur = p
+		case *ast.IndexExpr:
+			if p.X != cur {
+				break climb
+			}
+			inside = true
+			cur = p
+		case *ast.SliceExpr:
+			if p.X != cur {
+				break climb
+			}
+			cur = p
+		case *ast.StarExpr:
+			if p.X != cur {
+				break climb
+			}
+			inside = true
+			cur = p
+		case *ast.SelectorExpr:
+			if p.X != cur {
+				break climb
+			}
+			sel := info.Selections[p]
+			if sel == nil {
+				break climb
+			}
+			if sel.Kind() == types.FieldVal {
+				inside = true
+				cur = p
+				continue
+			}
+			// A method call or method value: a pointer receiver may
+			// change it.
+			if fn, ok := sel.Obj().(*types.Func); ok {
+				if recv := fn.Type().(*types.Signature).Recv(); recv != nil {
+					if _, ptr := recv.Type().(*types.Pointer); ptr {
+						f.mutated = true
+					}
+				}
+			}
+			return
+		default:
+			break climb
+		}
+	}
+	if i < 0 {
+		return
+	}
+	switch p := stack[i].(type) {
+	case *ast.AssignStmt:
+		for j, lhs := range p.Lhs {
+			if lhs != cur {
+				continue
+			}
+			if inside {
+				f.mutated = true
+				continue
+			}
+			if len(p.Rhs) == len(p.Lhs) {
+				if s, ok := unparen(p.Rhs[j]).(*ast.SliceExpr); ok && isUseOf(s.X, id, info) {
+					f.resliced = true
+					continue
+				}
+			}
+			f.rebound = true
+		}
+		for j, rhs := range p.Rhs {
+			if rhs != cur || inside {
+				continue
+			}
+			if len(p.Lhs) != len(p.Rhs) {
+				continue
+			}
+			x.aliasedInto(p.Lhs[j], info, root, depth, f)
+		}
+	case *ast.ValueSpec:
+		for j, v := range p.Values {
+			if v == cur && !inside && j < len(p.Names) {
+				x.aliasedInto(p.Names[j], info, root, depth, f)
+			}
+		}
+	case *ast.IncDecStmt:
+		if inside {
+			f.mutated = true
+		} else {
+			f.rebound = true
+		}
+	case *ast.UnaryExpr:
+		if p.Op == token.AND {
+			f.addressed = true
+			if inside {
+				f.mutated = true
+			}
+		}
+	case *ast.CallExpr:
+		if p.Fun == cur {
+			return
+		}
+		for k, arg := range p.Args {
+			if arg != cur {
+				continue
+			}
+			x.argUse(p, k, inside, info, f)
+		}
+	case *ast.ReturnStmt:
+		if !inside || isRefType(info.TypeOf(cur)) {
+			f.returned = true
+		}
+	case *ast.CompositeLit:
+		if !inside || isRefType(info.TypeOf(cur)) {
+			f.stored = true
+		}
+	case *ast.KeyValueExpr:
+		if p.Value == cur && (!inside || isRefType(info.TypeOf(cur))) {
+			f.stored = true
+		}
+	case *ast.BinaryExpr:
+		if (p.Op == token.EQL || p.Op == token.NEQ) && !inside {
+			other := p.X
+			if other == cur {
+				other = p.Y
+			}
+			if isNil(other, info) {
+				f.nilCheck = true
+			}
+		}
+	}
+}
+
+// aliasedInto follows a variable copied into lhs: a local takes over its
+// uses; anything else (a field, an element, a package variable) keeps it.
+func (x *extractor) aliasedInto(lhs ast.Expr, info *types.Info, root ast.Node, depth int, f *useFlags) {
+	id, ok := unparen(lhs).(*ast.Ident)
+	if !ok {
+		f.stored = true
+		return
+	}
+	if id.Name == "_" {
+		return
+	}
+	obj := info.Defs[id]
+	if obj == nil {
+		obj = info.Uses[id]
+	}
+	v, ok := obj.(*types.Var)
+	if !ok {
+		return
+	}
+	if v.Parent() == v.Pkg().Scope() {
+		f.stored = true
+		return
+	}
+	if depth >= 4 {
+		f.stored = true
+		return
+	}
+	alias := x.usesOf(v, root, info, depth+1)
+	alias.rebound, alias.resliced = false, false
+	f.merge(alias)
+}
+
+// argUse reads a variable passed as argument k of a call.
+func (x *extractor) argUse(call *ast.CallExpr, k int, inside bool, info *types.Info, f *useFlags) {
+	fun := unparen(call.Fun)
+	if id, ok := fun.(*ast.Ident); ok {
+		if b, ok := info.Uses[id].(*types.Builtin); ok {
+			switch b.Name() {
+			case "append":
+				if k == 0 && !inside {
+					f.appended = true
+				} else if k > 0 && !call.Ellipsis.IsValid() {
+					f.stored = true
+				}
+			case "delete", "clear", "copy":
+				if k == 0 {
+					f.mutated = true
+				}
+			}
+			return
+		}
+	}
+	callee := calleeOf(call, info)
+	if callee == nil {
+		return
+	}
+	if x.stdPkg(callee.Pkg()) {
+		if k == 0 && mutatingStd[callee.Pkg().Path()+"."+callee.Name()] {
+			f.mutated = true
+		}
+		return
+	}
+	sig, ok := callee.Type().(*types.Signature)
+	if !ok || sig.Params().Len() == 0 {
+		return
+	}
+	idx := k
+	if idx >= sig.Params().Len() {
+		idx = sig.Params().Len() - 1
+	}
+	pv := sig.Params().At(idx)
+	if origin := callee.Origin(); origin != callee {
+		pv = origin.Type().(*types.Signature).Params().At(idx)
+	}
+	pf := x.paramFlags[pv]
+	if pf.mutated || pf.addressed {
+		f.mutated = true
+	}
+	if pf.owned() && !inside {
+		f.stored = true
+	}
+}
+
+// stdPkg: a standard library package (a module path may have no dot
+// either, so the module's own packages are told apart first).
+func (x *extractor) stdPkg(p *types.Package) bool {
+	return p != nil && x.m.pkgs[p.Path()] == nil && isStd(p.Path())
+}
+
+// calleeOf is the function a call names, when it names one.
+func calleeOf(call *ast.CallExpr, info *types.Info) *types.Func {
+	fun := unparen(call.Fun)
+	switch e := fun.(type) {
+	case *ast.IndexExpr:
+		fun = e.X
+	case *ast.IndexListExpr:
+		fun = e.X
+	}
+	switch e := fun.(type) {
+	case *ast.Ident:
+		fn, _ := info.Uses[e].(*types.Func)
+		return fn
+	case *ast.SelectorExpr:
+		if sel := info.Selections[e]; sel != nil {
+			fn, _ := sel.Obj().(*types.Func)
+			return fn
+		}
+		fn, _ := info.Uses[e.Sel].(*types.Func)
+		return fn
+	}
+	return nil
+}
+
+func isUseOf(e ast.Expr, id *ast.Ident, info *types.Info) bool {
+	other, ok := unparen(e).(*ast.Ident)
+	return ok && info.Uses[other] != nil && info.Uses[other] == info.Uses[id]
+}
+
+func isNil(e ast.Expr, info *types.Info) bool {
+	id, ok := unparen(e).(*ast.Ident)
+	if !ok {
+		return false
+	}
+	_, isNil := info.Uses[id].(*types.Nil)
+	return isNil
+}
+
+// isRefType: a value that shares what it points at (slice, map, pointer).
+func isRefType(t types.Type) bool {
+	if t == nil {
+		return false
+	}
+	switch t.Underlying().(type) {
+	case *types.Slice, *types.Map, *types.Pointer:
+		return true
+	}
+	return false
+}
+
+// varWritten reports a package variable that some code changes.
+func (x *extractor) varWritten(v *types.Var) bool {
+	for _, p := range x.m.order {
+		for _, f := range p.files {
+			flags := x.usesOf(v, f.ast, p.info, 0)
+			if flags.mutated || flags.rebound || flags.resliced || flags.appended || flags.addressed {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// returnsFresh: the function gives back `*T` made on the spot: every
+// return's first result is `&T{...}`, `new(T)`, a local bound once to one
+// of those, or nil next to an error.
+func (x *extractor) returnsFresh(p *pkg, d *ast.FuncDecl, sig *types.Signature) bool {
+	if d.Body == nil || sig.Results().Len() == 0 {
+		return false
+	}
+	if _, ok := sig.Results().At(0).Type().(*types.Pointer); !ok {
+		return false
+	}
+	withError := sig.Results().Len() == 2 && types.Identical(sig.Results().At(1).Type(), types.Universe.Lookup("error").Type())
+	if sig.Results().Len() > 1 && !withError {
+		return false
+	}
+	fresh := true
+	returns := 0
+	ast.Inspect(d.Body, func(n ast.Node) bool {
+		switch n := n.(type) {
+		case *ast.FuncLit:
+			return false
+		case *ast.ReturnStmt:
+			returns++
+			if len(n.Results) == 0 {
+				fresh = false
+				return false
+			}
+			first := unparen(n.Results[0])
+			if isNil(first, p.info) && withError {
+				return false
+			}
+			if !x.freshValue(first, p.info, d.Body) {
+				fresh = false
+			}
+			return false
+		}
+		return true
+	})
+	return fresh && returns > 0
+}
+
+func (x *extractor) freshValue(e ast.Expr, info *types.Info, body ast.Node) bool {
+	switch e := unparen(e).(type) {
+	case *ast.UnaryExpr:
+		if e.Op == token.AND {
+			_, ok := unparen(e.X).(*ast.CompositeLit)
+			return ok
+		}
+	case *ast.CallExpr:
+		if id, ok := unparen(e.Fun).(*ast.Ident); ok {
+			b, ok := info.Uses[id].(*types.Builtin)
+			return ok && b.Name() == "new"
+		}
+	case *ast.Ident:
+		v, ok := info.Uses[e].(*types.Var)
+		if !ok || v.Parent() == v.Pkg().Scope() {
+			return false
+		}
+		var def ast.Expr
+		defs := 0
+		ast.Inspect(body, func(n ast.Node) bool {
+			switch n := n.(type) {
+			case *ast.AssignStmt:
+				for j, l := range n.Lhs {
+					if lid, ok := unparen(l).(*ast.Ident); ok && (info.Defs[lid] == v || info.Uses[lid] == v) {
+						defs++
+						if len(n.Rhs) == len(n.Lhs) {
+							def = n.Rhs[j]
+						}
+					}
+				}
+			case *ast.ValueSpec:
+				for j, name := range n.Names {
+					if info.Defs[name] == v {
+						defs++
+						if j < len(n.Values) {
+							def = n.Values[j]
+						}
+					}
+				}
+			}
+			return true
+		})
+		return defs == 1 && def != nil && x.freshValue(def, info, body)
+	}
+	return false
+}
+
+// fileModes records the file-making calls under root (stage 4 decision 7:
+// the TypeScript rules of issues #41 to #47). Only calls go/types resolves
+// to the os functions count; such a function used any other way is
+// listed as unsupported by scan.
+func (x *extractor) fileModes(p *pkg, f *file, root ast.Node, fn *ast.FuncDecl) []FileMode {
+	var modes []FileMode
+	ast.Inspect(root, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		callee := calleeOf(call, p.info)
+		if callee == nil || callee.Pkg() == nil || callee.Pkg().Path() != "os" {
+			return true
+		}
+		if sig, ok := callee.Type().(*types.Signature); !ok || sig.Recv() != nil {
+			return true
+		}
+		name := "os." + callee.Name()
+		at, ok := fileMakers[name]
+		if !ok {
+			return true
+		}
+		line := x.m.fset.Position(call.Pos()).Line
+		mode := FileMode{Call: name, Line: line}
+		if at >= 0 && at < len(call.Args) && !call.Ellipsis.IsValid() {
+			arg := call.Args[at]
+			text := oneLine(x.snippet(f.rel, arg.Pos(), arg.End()).Source)
+			mode.Options = &text
+			src := x.modeSource(arg, p.info, fn, 0)
+			mode.Mode = src
+			if len(src.Names) == 0 && len(src.Literals) == 0 && len(src.Parts) == 0 {
+				x.m.unsupported(f.rel, call.Pos(), fileModeUnknown+" ("+name+")")
+			}
+		} else if at >= 0 {
+			unknown := &ModeSource{Names: []string{}, Literals: []uint64{}, Parts: []string{}, From: []string{"unknown"}}
+			mode.Mode = unknown
+			x.m.unsupported(f.rel, call.Pos(), fileModeUnknown+" ("+name+")")
+		}
+		modes = append(modes, mode)
+		return true
+	})
+	return modes
+}
+
+func oneLine(s string) string {
+	s = strings.Join(strings.Fields(s), " ")
+	if r := []rune(s); len(r) > 120 {
+		s = string(r[:120])
+	}
+	return s
+}
+
+func newSource(from string) *ModeSource {
+	return &ModeSource{Names: []string{}, Literals: []uint64{}, Parts: []string{}, From: []string{from}}
+}
+
+// modeSource is where a permission argument comes from. A constant gives
+// its value (and the constant's name); a parameter, local, field, package
+// variable or project function its name; an expression its parts.
+// Anything else is unknown.
+func (x *extractor) modeSource(e ast.Expr, info *types.Info, fn *ast.FuncDecl, depth int) *ModeSource {
+	e = unparen(e)
+	if tv, ok := info.Types[e]; ok && tv.Value != nil {
+		src := newSource("literal")
+		if v, ok := constant.Uint64Val(constant.ToInt(tv.Value)); ok {
+			src.Literals = append(src.Literals, v)
+		}
+		if name := constName(e, info); name != "" {
+			src.Names = append(src.Names, name)
+			src.From = []string{"constant"}
+		}
+		return src
+	}
+	if depth > 8 {
+		return newSource("unknown")
+	}
+	switch e := e.(type) {
+	case *ast.Ident:
+		v, ok := info.Uses[e].(*types.Var)
+		if !ok {
+			return newSource("unknown")
+		}
+		if v.Parent() == v.Pkg().Scope() {
+			src := newSource("global")
+			src.Names = append(src.Names, e.Name)
+			return src
+		}
+		if fn != nil && isParam(v, fn, info) {
+			src := newSource("parameter")
+			src.Names = append(src.Names, e.Name)
+			return src
+		}
+		// A local: its name, and what every assignment gives it.
+		src := newSource("local")
+		src.Names = append(src.Names, e.Name)
+		var body ast.Node = fn
+		if fn == nil {
+			return src
+		}
+		ast.Inspect(body, func(n ast.Node) bool {
+			var lhs, rhs []ast.Expr
+			switch n := n.(type) {
+			case *ast.AssignStmt:
+				lhs, rhs = n.Lhs, n.Rhs
+			case *ast.ValueSpec:
+				for _, name := range n.Names {
+					lhs = append(lhs, name)
+				}
+				rhs = n.Values
+			default:
+				return true
+			}
+			if len(lhs) != len(rhs) {
+				return true
+			}
+			for j, l := range lhs {
+				lid, ok := unparen(l).(*ast.Ident)
+				if !ok || (info.Defs[lid] != v && info.Uses[lid] != v) {
+					continue
+				}
+				inner := x.modeSource(rhs[j], info, fn, depth+1)
+				src.Literals = append(src.Literals, inner.Literals...)
+				src.Parts = append(src.Parts, inner.Parts...)
+				src.Parts = append(src.Parts, inner.Names...)
+				src.From = append(src.From, inner.From...)
+			}
+			return true
+		})
+		src.Parts = dedupe(src.Parts)
+		return src
+	case *ast.SelectorExpr:
+		if sel := info.Selections[e]; sel != nil && sel.Kind() == types.FieldVal {
+			src := newSource("member")
+			src.Names = append(src.Names, e.Sel.Name)
+			return src
+		}
+		if v, ok := info.Uses[e.Sel].(*types.Var); ok && v.Parent() == v.Pkg().Scope() {
+			src := newSource("global")
+			src.Names = append(src.Names, e.Sel.Name)
+			return src
+		}
+	case *ast.CallExpr:
+		if tv, ok := info.Types[e.Fun]; ok && tv.IsType() && len(e.Args) == 1 {
+			return x.modeSource(e.Args[0], info, fn, depth+1)
+		}
+		callee := calleeOf(e, info)
+		if callee != nil && callee.Pkg() != nil && !x.stdPkg(callee.Pkg()) {
+			src := newSource("call")
+			src.Names = append(src.Names, callee.Name())
+			return src
+		}
+		// A standard call (strconv.ParseUint ...): the names it reads.
+		src := newSource("call")
+		for _, arg := range e.Args {
+			inner := x.modeSource(arg, info, fn, depth+1)
+			src.Parts = append(src.Parts, inner.Names...)
+			src.Parts = append(src.Parts, inner.Parts...)
+		}
+		src.Parts = dedupe(src.Parts)
+		if len(src.Parts) == 0 {
+			return newSource("unknown")
+		}
+		return src
+	case *ast.BinaryExpr:
+		src := newSource("expression")
+		for _, side := range []ast.Expr{e.X, e.Y} {
+			inner := x.modeSource(side, info, fn, depth+1)
+			if len(inner.Names) == 0 && len(inner.Literals) == 0 && len(inner.Parts) == 0 {
+				return newSource("unknown")
+			}
+			src.Literals = append(src.Literals, inner.Literals...)
+			src.Parts = append(src.Parts, inner.Names...)
+			src.Parts = append(src.Parts, inner.Parts...)
+		}
+		src.Parts = dedupe(src.Parts)
+		return src
+	case *ast.UnaryExpr:
+		inner := x.modeSource(e.X, info, fn, depth+1)
+		src := newSource("expression")
+		src.Literals = inner.Literals
+		src.Parts = dedupe(append(inner.Names, inner.Parts...))
+		if len(src.Literals) == 0 && len(src.Parts) == 0 {
+			return newSource("unknown")
+		}
+		return src
+	}
+	return newSource("unknown")
+}
+
+func dedupe(list []string) []string {
+	seen := map[string]bool{}
+	out := []string{}
+	for _, s := range list {
+		if !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// constName is the constant an expression names, through conversions
+// (`os.FileMode(dirPerm)`): `dirPerm`.
+func constName(e ast.Expr, info *types.Info) string {
+	e = unparen(e)
+	switch t := e.(type) {
+	case *ast.Ident:
+		if c, ok := info.Uses[t].(*types.Const); ok && c.Pkg() != nil {
+			return t.Name
+		}
+	case *ast.SelectorExpr:
+		if _, ok := info.Uses[t.Sel].(*types.Const); ok {
+			return t.Sel.Name
+		}
+	case *ast.CallExpr:
+		if tv, ok := info.Types[t.Fun]; ok && tv.IsType() && len(t.Args) == 1 {
+			return constName(t.Args[0], info)
+		}
+	}
+	return ""
+}
+
+func isParam(v *types.Var, fn *ast.FuncDecl, info *types.Info) bool {
+	lists := []*ast.FieldList{fn.Type.Params}
+	if fn.Recv != nil {
+		lists = append(lists, fn.Recv)
+	}
+	for _, list := range lists {
+		if list == nil {
+			continue
+		}
+		for _, field := range list.List {
+			for _, name := range field.Names {
+				if info.Defs[name] == v {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// scan lists what one file uses outside stage 4: constructs, packages and
+// standard names the runtime lacks, file operations it has no function
+// for, local time; and records the file-making calls of each function.
+func (x *extractor) scan(p *pkg, f *file) {
+	m := x.m
+	for _, group := range f.ast.Comments {
+		for _, c := range group.List {
+			if strings.HasPrefix(c.Text, "//go:") && !strings.HasPrefix(c.Text, "//go:build") {
+				directive, _, _ := strings.Cut(c.Text[2:], " ")
+				m.unsupported(f.rel, c.Pos(), directive+" directive")
+			}
+		}
+	}
+	for _, spec := range f.ast.Imports {
+		ip := spec.Path.Value[1 : len(spec.Path.Value)-1]
+		switch {
+		case ip == "C":
+			m.unsupported(f.rel, spec.Pos(), "cgo (import \"C\")")
+		case spec.Name != nil && spec.Name.Name == ".":
+			m.unsupported(f.rel, spec.Pos(), "dot import")
+		case m.pkgs[ip] != nil:
+		case !isStd(ip):
+			m.unsupported(f.rel, spec.Pos(), "import from outside the module and the standard library ("+ip+")")
+		case supportedStd[ip] == nil:
+			m.unsupported(f.rel, spec.Pos(), "package outside the Go runtime ("+ip+")")
+		}
+	}
+	for _, d := range f.ast.Decls {
+		if fd, ok := d.(*ast.FuncDecl); ok && fd.Body != nil {
+			if fn := x.funcs[fd]; fn != nil {
+				fn.FileModes = x.fileModes(p, f, fd.Body, fd)
+			}
+		}
+	}
+	ast.Inspect(f.ast, func(n ast.Node) bool {
+		switch n := n.(type) {
+		case *ast.GoStmt:
+			m.unsupported(f.rel, n.Pos(), "goroutine (go statement)")
+		case *ast.SelectStmt:
+			m.unsupported(f.rel, n.Pos(), "select")
+		case *ast.SendStmt:
+			m.unsupported(f.rel, n.Pos(), "channel send")
+		case *ast.ChanType:
+			m.unsupported(f.rel, n.Pos(), "channel type")
+		case *ast.UnaryExpr:
+			if n.Op == token.ARROW {
+				m.unsupported(f.rel, n.Pos(), "channel receive")
+			}
+		case *ast.BranchStmt:
+			if n.Tok == token.GOTO {
+				m.unsupported(f.rel, n.Pos(), "goto")
+			}
+		case *ast.LabeledStmt:
+			switch n.Stmt.(type) {
+			case *ast.ForStmt, *ast.RangeStmt, *ast.SwitchStmt, *ast.TypeSwitchStmt:
+			default:
+				m.unsupported(f.rel, n.Pos(), "label outside a loop or switch")
+			}
+		case *ast.StructType:
+			for _, field := range n.Fields.List {
+				if len(field.Names) == 0 {
+					m.unsupported(f.rel, field.Pos(), "struct embedding")
+				}
+			}
+		case *ast.InterfaceType:
+			for _, field := range n.Methods.List {
+				if len(field.Names) == 0 {
+					if tv, ok := p.info.Types[field.Type]; ok && types.IsInterface(tv.Type) {
+						if iface, ok := tv.Type.Underlying().(*types.Interface); ok && iface.IsMethodSet() {
+							m.unsupported(f.rel, field.Pos(), "interface embedding")
+						}
+					}
+				}
+			}
+		case *ast.CallExpr:
+			if id, ok := unparen(n.Fun).(*ast.Ident); ok {
+				if b, ok := p.info.Uses[id].(*types.Builtin); ok {
+					switch b.Name() {
+					case "recover", "print", "println", "complex", "real", "imag":
+						m.unsupported(f.rel, n.Pos(), "builtin "+b.Name())
+					}
+				}
+			}
+		case *ast.SelectorExpr:
+			x.stdUse(p, f, n)
+		}
+		return true
+	})
+}
+
+// stdUse checks one `pkg.Name` or `value.Method` against the runtime.
+func (x *extractor) stdUse(p *pkg, f *file, se *ast.SelectorExpr) {
+	var key string
+	if sel := p.info.Selections[se]; sel != nil {
+		obj := sel.Obj()
+		if !x.stdPkg(obj.Pkg()) {
+			return
+		}
+		recv := sel.Recv()
+		if ptr, ok := recv.(*types.Pointer); ok {
+			recv = ptr.Elem()
+		}
+		nt, ok := types.Unalias(recv).(*types.Named)
+		if !ok {
+			return
+		}
+		key = nt.Obj().Pkg().Path() + "." + nt.Obj().Name() + "." + obj.Name()
+	} else {
+		obj := p.info.Uses[se.Sel]
+		if obj == nil || !x.stdPkg(obj.Pkg()) {
+			return
+		}
+		if _, ok := obj.(*types.PkgName); ok {
+			return
+		}
+		key = obj.Pkg().Path() + "." + obj.Name()
+	}
+	// os.FileMode and os.PathError are aliases of io/fs names.
+	if rest, ok := strings.CutPrefix(key, "io/fs."); ok {
+		key = "os." + rest
+	}
+	pos := se.Sel.Pos()
+	short := key
+	if i := strings.LastIndex(key, "/"); i >= 0 {
+		short = key[i+1:]
+	}
+	once := func(construct string) {
+		if !x.seenStd[f.rel+" "+construct] {
+			x.seenStd[f.rel+" "+construct] = true
+			x.m.unsupported(f.rel, pos, construct)
+		}
+	}
+	switch {
+	case localTime[key]:
+		once(localTimeOutside + " (" + short + ")")
+	case fileOutside[key]:
+		once(fileOperationOutside + " (" + short + ")")
+	case supportedSet[key]:
+		if _, maker := fileMakers[key]; maker && !x.calledHere(p, f, se) {
+			once(fileOperationOutside + " (" + short + " as a value)")
+		}
+	default:
+		once(stdOutside + " (" + short + ")")
+	}
+}
+
+// calledHere: se is the function a call calls (not a value passed on).
+func (x *extractor) calledHere(p *pkg, f *file, se *ast.SelectorExpr) bool {
+	called := false
+	ast.Inspect(f.ast, func(n ast.Node) bool {
+		if called {
+			return false
+		}
+		if call, ok := n.(*ast.CallExpr); ok && unparen(call.Fun) == se {
+			called = true
+		}
+		return true
+	})
+	return called
+}
