@@ -35,6 +35,9 @@ type extractor struct {
 	// called holds, for each file, the expressions a call calls (built
 	// once per file: calledHere).
 	called map[*file]map[ast.Expr]bool
+	// written holds varWritten per package variable: an initial value
+	// that shares another's asks again (sharesWritten).
+	written map[*types.Var]bool
 }
 
 func extract(src, goroot string) (*Program, error) {
@@ -51,6 +54,7 @@ func extract(src, goroot string) (*Program, error) {
 		methods:    map[*types.TypeName][]*Method{},
 		seenStd:    map[string]bool{},
 		called:     map[*file]map[ast.Expr]bool{},
+		written:    map[*types.Var]bool{},
 	}
 	x.index()
 	x.analyzeParams()
@@ -435,6 +439,16 @@ func (x *extractor) valueItems(p *pkg, f *file, d *ast.GenDecl, s *ast.ValueSpec
 				}
 			}
 			c.FileModes = x.fileModes(p, f, s, nil)
+			if value != nil {
+				// The skeleton keeps each package variable in storage of
+				// its own, so an initial value that would share another's
+				// cannot keep the alias (review of PR #66).
+				if why := addressInit(p.info, value); why != "" {
+					x.m.unsupported(f.rel, n.Pos(), why)
+				} else if x.sharesWritten(p.info, value, o) {
+					x.m.unsupported(f.rel, n.Pos(), "package variable whose initial value shares a slice or map with a package variable the code changes")
+				}
+			}
 			// Go computes every package variable before main, in
 			// Info.InitOrder (issue #64, after #55 and #60 each found a
 			// case the old default missed). Only one whose initial value
@@ -510,6 +524,123 @@ func plainInit(info *types.Info, e ast.Expr) bool {
 		return plain
 	})
 	return plain
+}
+
+// addressInit: why the initial value e cannot be kept apart from what it
+// points into (review of PR #66), or "" when it can: it takes the address
+// of a variable or a part of one (`&x`, `&cfg.Port`, `&items[0]`; `&T{..}`
+// makes a new value), slices an array (`arr[:]`, which only a variable
+// can be), or binds a method with a pointer receiver to a variable that is
+// no pointer (`counter.Inc` takes `&counter`). The skeleton keeps each
+// package variable in a cell or state of its own, and a `go::Ptr` holds
+// its own value, so the alias would be lost. The bodies of function
+// literals do not run then.
+func addressInit(info *types.Info, e ast.Expr) string {
+	why := ""
+	called := map[ast.Expr]bool{}
+	ast.Inspect(e, func(n ast.Node) bool {
+		if why != "" {
+			return false
+		}
+		switch n := n.(type) {
+		case *ast.FuncLit:
+			return false
+		case *ast.CallExpr:
+			called[unparen(n.Fun)] = true
+		case *ast.UnaryExpr:
+			if _, fresh := unparen(n.X).(*ast.CompositeLit); n.Op == token.AND && !fresh {
+				why = "package variable whose initial value takes the address of a variable"
+			}
+		case *ast.SliceExpr:
+			t := info.TypeOf(n.X)
+			if p, ok := t.Underlying().(*types.Pointer); ok {
+				t = p.Elem()
+			}
+			if _, arr := t.Underlying().(*types.Array); arr {
+				why = "package variable whose initial value slices an array variable"
+			}
+		case *ast.SelectorExpr:
+			sel := info.Selections[n]
+			if sel == nil || sel.Kind() != types.MethodVal || called[n] {
+				break
+			}
+			fn, _ := sel.Obj().(*types.Func)
+			if fn == nil {
+				break
+			}
+			recv := fn.Type().(*types.Signature).Recv()
+			if recv == nil {
+				break
+			}
+			if _, ptr := recv.Type().(*types.Pointer); ptr {
+				if _, already := info.TypeOf(n.X).Underlying().(*types.Pointer); !already {
+					why = "package variable whose initial value takes the address of a variable"
+				}
+			}
+		}
+		return why == ""
+	})
+	return why
+}
+
+// sharesWritten: the initial value e of package variable v holds a slice,
+// map or channel and reads a package variable whose value holds one too
+// (`var b = a`, `var view = items[1:]`, `Config{Paths: paths}`, `f(a)`),
+// so the two may share it, and some code changes either of them: the
+// change would show through the other in Go but not in the skeleton,
+// which keeps them apart (review of PR #66). Unchanged, the two read the
+// same either way.
+func (x *extractor) sharesWritten(info *types.Info, e ast.Expr, v *types.Var) bool {
+	if !holdsShared(info.TypeOf(e), 0) {
+		return false
+	}
+	var read []*types.Var
+	ast.Inspect(e, func(n ast.Node) bool {
+		switch n := n.(type) {
+		case *ast.FuncLit:
+			return false
+		case *ast.Ident:
+			if w, ok := info.Uses[n].(*types.Var); ok && w.Pkg() != nil && w.Parent() == w.Pkg().Scope() && holdsShared(w.Type(), 0) {
+				read = append(read, w)
+			}
+		}
+		return true
+	})
+	if len(read) == 0 {
+		return false
+	}
+	if x.varWritten(v) {
+		return true
+	}
+	for _, w := range read {
+		if x.varWritten(w) {
+			return true
+		}
+	}
+	return false
+}
+
+// holdsShared: a value of type t holds a slice, map or channel, which a
+// copy of it shares. A pointer or an interface holds one too, but the
+// skeleton keeps those as shared handles (go::Ptr, go::Error), which a
+// copy shares as Go's does.
+func holdsShared(t types.Type, depth int) bool {
+	if t == nil || depth > 16 {
+		return false
+	}
+	switch u := t.Underlying().(type) {
+	case *types.Slice, *types.Map, *types.Chan:
+		return true
+	case *types.Array:
+		return holdsShared(u.Elem(), depth+1)
+	case *types.Struct:
+		for i := 0; i < u.NumFields(); i++ {
+			if holdsShared(u.Field(i).Type(), depth+1) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // unshared: a value of type t holds nothing another value may share: a

@@ -819,3 +819,151 @@ func main() {
         "{main}"
     );
 }
+
+/// (line, construct) of the stops about an initial value sharing storage.
+fn sharing_stops(program: &rustport::ir::Program) -> Vec<(u32, &str)> {
+    program
+        .unsupported
+        .iter()
+        .filter(|u| {
+            u.construct
+                .starts_with("package variable whose initial value")
+                && !u.construct.contains("rules cannot write")
+        })
+        .map(|u| (u.line, u.construct.as_str()))
+        .collect()
+}
+
+/// Review of PR #66 (Momus, required 1): the skeleton keeps every package
+/// variable in a cell or state of its own and a `go::Ptr` holds its own
+/// value, so an initial value that points into another variable (`&x`,
+/// `&cfg.Port`, `arr[:]`, a pointer method bound to `ctr`) cannot keep the
+/// alias: Go prints `5 5` where the conversion would print `10 5`. Those
+/// stop. So does a copy of a slice another variable holds when the code
+/// changes either one (`alias`); unchanged (`reader`), both read the same
+/// either way. `&config{..}` makes a new value and stays.
+#[test]
+fn initial_values_sharing_another_variable_stop() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    write_project(
+        &src,
+        &[(
+            "main.go",
+            r#"package main
+
+import "fmt"
+
+type config struct{ Port int }
+
+func start() int { return 10 }
+
+var x = start()
+
+var p = &x
+
+var y = 10
+
+var q = &y
+
+var cfg = config{Port: 8080}
+
+var port = &cfg.Port
+
+var arr = [3]int{1, 2, 3}
+
+var view = arr[:]
+
+var base = []int{1, 2}
+
+var alias = base
+
+var kept = []int{4, 5}
+
+var reader = kept
+
+type counter struct{ n int }
+
+func (c *counter) Inc() { c.n++ }
+
+var ctr counter
+
+var tick = ctr.Inc
+
+var fresh = &config{Port: 1}
+
+func main() {
+	*p = 5
+	*q = 8
+	*port = 9090
+	view[0] = 9
+	alias[0] = 7
+	tick()
+	fmt.Println(x, *p, y, *q, cfg.Port, *port, arr, view, base, alias, kept[0], reader[1], ctr.n, fresh.Port)
+}
+"#,
+        )],
+    );
+    assert_eq!(
+        go_run(&src).0,
+        "5 5 8 8 9090 9090 [9 2 3] [9 2 3] [7 2] [7 2] 4 5 1 1\n",
+        "Go 1.27.5"
+    );
+    let program = extract_go(&src).unwrap();
+    let address = "package variable whose initial value takes the address of a variable";
+    assert_eq!(
+        sharing_stops(&program),
+        [
+            (11, address),
+            (15, address),
+            (19, address),
+            (
+                23,
+                "package variable whose initial value slices an array variable"
+            ),
+            (
+                27,
+                "package variable whose initial value shares a slice or map with a package variable the code changes"
+            ),
+            (39, address),
+        ],
+        "{:?}",
+        program.unsupported
+    );
+}
+
+/// The new checks at their worst shape: 2000 variables sharing one slice
+/// the code changes, beside 500 taking the address of one each and 500
+/// plain values with many parts (3500 variables; each is checked against
+/// the whole program as before, which makes 8000 take about 36 s here
+/// with or without this change). Whether the shared one is written is
+/// asked once, not once per variable that shares it.
+#[test]
+fn sharing_and_plain_checks_read_in_seconds() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    let n = 2000;
+    let mut text = String::from("package main\n\nvar base = []int{1}\n");
+    for i in 0..n {
+        text.push_str(&format!("\nvar b{i} = base\n"));
+    }
+    for i in 0..n / 4 {
+        text.push_str(&format!(
+            "\nvar x{i} = {i}\n\nvar p{i} = &x{i}\n\nvar v{i} = [2]int{{1, 2}}[0] + len([]int{{{i}}}) * 2\n"
+        ));
+    }
+    text.push_str("\nfunc main() {\n\tbase[0] = 2\n}\n");
+    write_project(&src, &[("main.go", &text)]);
+    let started = std::time::Instant::now();
+    let program = extract_go(&src).unwrap();
+    let took = started.elapsed();
+    assert!(took.as_secs() < 60, "{took:?}");
+    assert!(
+        program.notes.iter().any(|note| note.contains(&format!(
+            "{} more of \"package variable whose initial value shares a slice or map with a package variable the code changes\"",
+            n - 5
+        ))),
+        "{:?}",
+        program.notes
+    );
+}

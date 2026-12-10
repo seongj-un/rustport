@@ -433,17 +433,27 @@ func (x *extractor) varRebound(v *types.Var) bool {
 	return false
 }
 
-// varWritten reports a package variable that some code changes.
+// varWritten reports a package variable that some code changes, once per
+// variable (after analyzeParams, whose flags it reads).
 func (x *extractor) varWritten(v *types.Var) bool {
+	if got, ok := x.written[v]; ok {
+		return got
+	}
+	got := false
 	for _, p := range x.m.order {
 		for _, f := range p.files {
 			flags := x.usesOf(v, f.ast, p.info, 0)
 			if flags.mutated || flags.rebound || flags.resliced || flags.appended || flags.addressed {
-				return true
+				got = true
+				break
 			}
 		}
+		if got {
+			break
+		}
 	}
-	return false
+	x.written[v] = got
+	return got
 }
 
 // returnsFresh: the function gives back `*T` made on the spot: every
