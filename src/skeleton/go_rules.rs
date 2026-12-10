@@ -1081,7 +1081,21 @@ impl Gen<'_> {
         }
     }
 
+    /// The slots of a package variable carry the file writes its initial
+    /// value makes (`var save = func(..) error { return os.WriteFile(..) }`,
+    /// the frontend's `file_modes` of the spec): without them the answer
+    /// check would refuse the right `rt_write_file` and skip the mode
+    /// check (issue #55, like TypeScript #43).
     fn constant_item(&self, dir: &str, module: &ir::Module, c: &ir::Const, out: &mut Out) {
+        let slots_before = out.slots.len();
+        self.constant_slot(dir, module, c, out);
+        for slot in &mut out.slots[slots_before..] {
+            slot.writes_files = !c.file_modes.is_empty();
+            slot.file_modes = c.file_modes.clone();
+        }
+    }
+
+    fn constant_slot(&self, dir: &str, module: &ir::Module, c: &ir::Const, out: &mut Out) {
         let rust_mod = self.pkgs[dir].module.clone();
         let rust = self.values[&(dir.to_string(), c.name.clone())].clone();
         if Self::rule_constant(c)

@@ -216,3 +216,51 @@ func main() {
         "{main}"
     );
 }
+
+/// A package variable whose initial value writes files (a function value
+/// calling `os.WriteFile`) gives its slot the writes and modes, as a
+/// function's slot has them (issue #55): the answer check lets the
+/// `rt_write_file` call through and compares the mode.
+#[test]
+fn package_variables_that_write_files_carry_the_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    write_project(
+        &src,
+        &[(
+            "main.go",
+            r#"package main
+
+import "os"
+
+var save = func(p string, b []byte) error {
+	return os.WriteFile(p, b, 0o600)
+}
+
+var name = "out.txt"
+
+func main() {
+	_ = save(name, []byte("x"))
+}
+"#,
+        )],
+    );
+    let (s, _) = rendered(&src);
+    let slot = |id: &str| {
+        s.slots
+            .iter()
+            .find(|slot| slot.id == id)
+            .unwrap_or_else(|| panic!("no slot {id}"))
+    };
+    let save = slot("main_go::save");
+    assert!(save.writes_files, "{save:?}");
+    assert_eq!(save.file_modes.len(), 1, "{save:?}");
+    assert_eq!(save.file_modes[0].call, "os.WriteFile");
+    let mode = save.file_modes[0].mode.as_ref().expect("a literal mode");
+    assert!(
+        format!("{mode:?}").contains("384") || format!("{mode:?}").contains("0o600"),
+        "{mode:?}"
+    );
+    let main = slot("main_go::main");
+    assert!(!main.writes_files, "{main:?}");
+}
