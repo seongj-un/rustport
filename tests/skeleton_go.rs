@@ -1019,6 +1019,77 @@ func main() {
     );
 }
 
+/// Review of PR #66 (Momus, note 1): Go computes a package variable before
+/// `main`, where a panic stops the program before it prints anything, so
+/// only an initial value that cannot panic may be computed later: no type
+/// assertion, index, slice-to-array conversion, division or shift by a
+/// value that is not constant, or comparison of interfaces. Float
+/// division, conversions, `len` and struct literals stay plain.
+#[test]
+fn initial_values_that_may_panic_are_not_plain() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    write_project(
+        &src,
+        &[(
+            "main.go",
+            r#"package main
+
+import "fmt"
+
+var asserted = any("s").(string)
+
+var picked = [3]int{1, 2, 3}[1]
+
+var ratio = 10 / len([]int{1})
+
+var shifted = 1 << len([]int{1})
+
+var arrayOf = [2]int([]int{1, 2})
+
+var same = any(1) == any(2)
+
+var half = 1.0 / float64(len([]int{1}))
+
+var total = len([]int{1, 2}) + 3
+
+var label = string(rune(65 + len([]int{1})))
+
+var pair = struct{ a, b int }{1, len([]int{})}
+
+func main() {
+	fmt.Println(asserted, picked, ratio, shifted, arrayOf, same, half, total, label, pair)
+}
+"#,
+        )],
+    );
+    assert_eq!(
+        go_run(&src).0,
+        "s 2 10 2 [1 2] false 1 5 B {1 0}\n",
+        "Go 1.27.5"
+    );
+    let program = extract_go(&src).unwrap();
+    let plain: Vec<(&str, bool)> = var_kinds(&program, "main.go")
+        .into_iter()
+        .map(|(name, _, plain, _)| (name, plain))
+        .collect();
+    assert_eq!(
+        plain,
+        [
+            ("asserted", false),
+            ("picked", false),
+            ("ratio", false),
+            ("shifted", false),
+            ("arrayOf", false),
+            ("same", false),
+            ("half", true),
+            ("total", true),
+            ("label", true),
+            ("pair", true),
+        ]
+    );
+}
+
 /// The new checks at their worst shape: 2000 variables sharing one slice
 /// the code changes, beside 500 taking the address of one each and 500
 /// plain values with many parts (3500 variables; each is checked against

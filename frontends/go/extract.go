@@ -499,31 +499,137 @@ func initCalls(info *types.Info, e ast.Expr) bool {
 
 // plainInit: the initial value e is the same whenever it is computed, so
 // a variable no code changes may compute it where it is read (issue #64):
-// a constant expression, or a value without a call that reads no package
-// variable and whose type holds nothing shared (no pointer, slice, map,
-// channel or interface: standard code given one may change what it
-// refers to, which the analysis does not see). The bodies of function
-// literals do not run then.
+// a constant expression, or a value of a type that holds nothing shared
+// (no pointer, slice, map, channel or interface: standard code given one
+// may change what it refers to, which the analysis does not see) built
+// only from parts that read no package variable, call nothing and cannot
+// panic (plainExpr).
 func plainInit(info *types.Info, e ast.Expr) bool {
 	if tv, ok := info.Types[e]; ok && tv.Value != nil {
 		return true
 	}
-	if tv, ok := info.Types[e]; !ok || !unshared(tv.Type, 0) || initCalls(info, e) {
+	if tv, ok := info.Types[e]; !ok || !unshared(tv.Type, 0) {
 		return false
 	}
-	plain := true
-	ast.Inspect(e, func(n ast.Node) bool {
-		switch n := n.(type) {
-		case *ast.FuncLit:
-			return false
-		case *ast.Ident:
-			if v, ok := info.Uses[n].(*types.Var); ok && v.Pkg() != nil && v.Parent() == v.Pkg().Scope() {
-				plain = false
+	return plainExpr(info, e, 0)
+}
+
+// plainExpr: e is one of the parts plainInit allows, all the way down:
+// constants, literals, function literals (their bodies run when called),
+// functions, composite literals, field selections without a pointer on
+// the way, unary and binary operators that cannot panic, conversions to a
+// non-interface type that cannot fail, and the builtins len, cap, min,
+// max, real, imag and complex. Anything else (a package variable, a call,
+// an index, a slice, a dereference, a type assertion, a division or shift
+// by a value that is not constant, a comparison of interfaces) is not:
+// Go would run it before main, where a panic stops the program before it
+// prints anything (review of PR #66).
+func plainExpr(info *types.Info, e ast.Expr, depth int) bool {
+	if depth > 64 {
+		return false
+	}
+	tv, ok := info.Types[e]
+	if ok && tv.Value != nil {
+		return true // the compiler computed it
+	}
+	switch e := e.(type) {
+	case *ast.BasicLit, *ast.FuncLit:
+		return true
+	case *ast.Ident:
+		switch info.Uses[e].(type) {
+		case *types.Const, *types.Nil, *types.Func:
+			return true
+		}
+		return false
+	case *ast.ParenExpr:
+		return plainExpr(info, e.X, depth+1)
+	case *ast.CompositeLit:
+		_, isStruct := info.TypeOf(e).Underlying().(*types.Struct)
+		for _, elt := range e.Elts {
+			if kv, ok := elt.(*ast.KeyValueExpr); ok {
+				if !isStruct && !plainExpr(info, kv.Key, depth+1) {
+					return false
+				}
+				elt = kv.Value
+			}
+			if !plainExpr(info, elt, depth+1) {
+				return false
 			}
 		}
-		return plain
-	})
-	return plain
+		return true
+	case *ast.SelectorExpr:
+		sel := info.Selections[e]
+		if sel == nil {
+			// `pkg.Name`: a constant or a function of another package.
+			switch info.Uses[e.Sel].(type) {
+			case *types.Const, *types.Func:
+				return true
+			}
+			return false
+		}
+		if sel.Kind() == types.MethodExpr {
+			return true // `T.Method`: a function
+		}
+		return !sel.Indirect() && plainExpr(info, e.X, depth+1)
+	case *ast.UnaryExpr:
+		switch e.Op {
+		case token.ADD, token.SUB, token.NOT, token.XOR:
+			return plainExpr(info, e.X, depth+1)
+		}
+		return false
+	case *ast.BinaryExpr:
+		switch e.Op {
+		case token.QUO, token.REM:
+			// An integer divided by a zero that is not constant panics.
+			if b, ok := info.TypeOf(e).Underlying().(*types.Basic); !ok || b.Info()&types.IsInteger != 0 {
+				if y := info.Types[e.Y]; y.Value == nil {
+					return false
+				}
+			}
+		case token.SHL, token.SHR:
+			// A negative shift count that is not constant panics.
+			if y := info.Types[e.Y]; y.Value == nil {
+				if b, ok := info.TypeOf(e.Y).Underlying().(*types.Basic); !ok || b.Info()&types.IsUnsigned == 0 {
+					return false
+				}
+			}
+		case token.EQL, token.NEQ:
+			// Interfaces holding values Go cannot compare panic.
+			if holdsInterface(info.TypeOf(e.X), 0) || holdsInterface(info.TypeOf(e.Y), 0) {
+				return false
+			}
+		}
+		return plainExpr(info, e.X, depth+1) && plainExpr(info, e.Y, depth+1)
+	case *ast.CallExpr:
+		if fun, ok := info.Types[e.Fun]; ok && fun.IsType() {
+			// A conversion to an interface, or of a slice to an array or
+			// an array pointer (which panics when the slice is short).
+			switch fun.Type.Underlying().(type) {
+			case *types.Interface, *types.Array, *types.Pointer:
+				return false
+			}
+			return len(e.Args) == 1 && plainExpr(info, e.Args[0], depth+1)
+		}
+		id, ok := unparen(e.Fun).(*ast.Ident)
+		if !ok {
+			return false
+		}
+		b, ok := info.Uses[id].(*types.Builtin)
+		if !ok {
+			return false
+		}
+		switch b.Name() {
+		case "len", "cap", "min", "max", "real", "imag", "complex":
+			for _, arg := range e.Args {
+				if !plainExpr(info, arg, depth+1) {
+					return false
+				}
+			}
+			return true
+		}
+		return false
+	}
+	return false
 }
 
 // addressInit: why the initial value e cannot be kept apart from what it
@@ -615,6 +721,28 @@ func (x *extractor) sharesWritten(info *types.Info, e ast.Expr, v *types.Var) bo
 	for _, w := range read {
 		if x.varWritten(w) {
 			return true
+		}
+	}
+	return false
+}
+
+// holdsInterface: comparing values of type t may compare interfaces (an
+// interface, or an array or struct holding one), which panics when they
+// hold values Go cannot compare.
+func holdsInterface(t types.Type, depth int) bool {
+	if t == nil || depth > 16 {
+		return true
+	}
+	switch u := t.Underlying().(type) {
+	case *types.Interface:
+		return true
+	case *types.Array:
+		return holdsInterface(u.Elem(), depth+1)
+	case *types.Struct:
+		for i := 0; i < u.NumFields(); i++ {
+			if holdsInterface(u.Field(i).Type(), depth+1) {
+				return true
+			}
 		}
 	}
 	return false
