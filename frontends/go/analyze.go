@@ -25,8 +25,14 @@ type useFlags struct {
 	// put in a field, element, composite literal or another variable that
 	// does.
 	returned, stored bool
-	// addressed: `&p` or `&p[i]`.
+	// addressed: `&p`, `&p[i]`, or an array sliced (`p[:]`).
 	addressed bool
+	// passed: a slice or map given to a function the analysis does not
+	// read (a standard one, a function value, a conversion), which may
+	// write into it (`utf8.EncodeRune(buf, r)`); only a package variable
+	// counts it as changed (varWritten), so parameter types stay as they
+	// are (review of PR #66).
+	passed bool
 	// nilCheck: compared with nil.
 	nilCheck bool
 }
@@ -45,6 +51,7 @@ func (f *useFlags) merge(o useFlags) {
 	f.returned = f.returned || o.returned
 	f.stored = f.stored || o.stored
 	f.addressed = f.addressed || o.addressed
+	f.passed = f.passed || o.passed
 	f.nilCheck = f.nilCheck || o.nilCheck
 }
 
@@ -150,6 +157,17 @@ climb:
 			if p.X != cur {
 				break climb
 			}
+			// Slicing an array takes its address: the slice writes into
+			// it wherever it goes (returned, stored, given to a standard
+			// function; review of PR #66).
+			if t := info.TypeOf(cur); t != nil {
+				if _, arr := t.Underlying().(*types.Array); arr {
+					f.addressed = true
+					if inside {
+						f.mutated = true
+					}
+				}
+			}
 			cur = p
 		case *ast.StarExpr:
 			if p.X != cur {
@@ -237,6 +255,15 @@ climb:
 			f.mutated = true
 		} else {
 			f.rebound = true
+		}
+	case *ast.RangeStmt:
+		// `for k, v = range xs` assigns k and v (review of PR #66).
+		if p.Tok == token.ASSIGN && (p.Key == cur || p.Value == cur) {
+			if inside {
+				f.mutated = true
+			} else {
+				f.rebound = true
+			}
 		}
 	case *ast.UnaryExpr:
 		if p.Op == token.AND {
@@ -332,14 +359,29 @@ func (x *extractor) argUse(call *ast.CallExpr, k int, inside bool, info *types.I
 			return
 		}
 	}
+	// A slice or map given where the analysis cannot see what is done
+	// with it may be written into.
+	shared := false
+	if t := info.TypeOf(call.Args[k]); t != nil {
+		switch t.Underlying().(type) {
+		case *types.Slice, *types.Map:
+			shared = true
+		}
+	}
 	callee := calleeOf(call, info)
 	if callee == nil {
+		f.passed = f.passed || shared
 		return
+	}
+	// An interface method: the analysis does not know which body runs.
+	if recv := callee.Type().(*types.Signature).Recv(); recv != nil && types.IsInterface(recv.Type()) {
+		f.passed = f.passed || shared
 	}
 	if x.stdPkg(callee.Pkg()) {
 		if k == 0 && mutatingStd[callee.Pkg().Path()+"."+callee.Name()] {
 			f.mutated = true
 		}
+		f.passed = f.passed || shared
 		return
 	}
 	sig, ok := callee.Type().(*types.Signature)
@@ -358,6 +400,7 @@ func (x *extractor) argUse(call *ast.CallExpr, k int, inside bool, info *types.I
 	if pf.mutated || pf.addressed {
 		f.mutated = true
 	}
+	f.passed = f.passed || pf.passed
 	if pf.owned() && !inside {
 		f.stored = true
 	}
@@ -443,7 +486,7 @@ func (x *extractor) varWritten(v *types.Var) bool {
 	for _, p := range x.m.order {
 		for _, f := range p.files {
 			flags := x.usesOf(v, f.ast, p.info, 0)
-			if flags.mutated || flags.rebound || flags.resliced || flags.appended || flags.addressed {
+			if flags.mutated || flags.rebound || flags.resliced || flags.appended || flags.addressed || flags.passed {
 				got = true
 				break
 			}

@@ -932,6 +932,93 @@ func main() {
     );
 }
 
+/// Review of PR #66 (Momus, recommended 1 and 2): slicing an array takes
+/// its address, so a slice that leaves (returned, put in a struct, given
+/// to `utf8.EncodeRune`) changes it; `for idx, last = range items` assigns
+/// both; a slice or map given to a standard function (`utf8.EncodeRune`)
+/// or a function value may be written into. Each of those variables is changed
+/// (a state), none a Rust `const` read afresh.
+#[test]
+fn array_slices_range_assignments_and_unknown_callees_change_variables() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    write_project(
+        &src,
+        &[(
+            "main.go",
+            r#"package main
+
+import (
+	"fmt"
+	"unicode/utf8"
+)
+
+type window struct{ cells []int }
+
+var counts [3]int
+
+var grid [4]int
+
+var buf [4]byte
+
+var idx = -1
+
+var last = "none"
+
+var items = []string{"a", "b"}
+
+var data = make([]byte, 2)
+
+var table = map[string]int{}
+
+func slots() []int { return counts[:] }
+
+func fill(m map[string]int) { m["k"] = 1 }
+
+func main() {
+	s := slots()
+	s[1] = 7
+	w := window{cells: grid[:]}
+	w.cells[2] = 5
+	n := utf8.EncodeRune(buf[:], 'é')
+	for idx, last = range items {
+	}
+	utf8.EncodeRune(data, 'h')
+	call := fill
+	call(table)
+	fmt.Println(counts, grid, n, buf[:n], buf, idx, last, data[0], data[1], table["k"])
+}
+"#,
+        )],
+    );
+    assert_eq!(
+        go_run(&src).0,
+        "[0 7 0] [0 0 5 0] 2 [195 169] [195 169 0 0] 1 b 104 0 1\n",
+        "Go 1.27.5"
+    );
+    let program = extract_go(&src).unwrap();
+    assert!(program.unsupported.is_empty(), "{:?}", program.unsupported);
+    assert_eq!(
+        var_kinds(&program, "main.go"),
+        [
+            ("counts", true, true, false),
+            ("grid", true, true, false),
+            ("buf", true, true, false),
+            ("idx", true, true, false),
+            ("last", true, true, false),
+            ("items", false, false, true),
+            ("data", true, false, true),
+            ("table", true, false, true),
+        ]
+    );
+    let (_, r) = rendered(&src);
+    let module = &r.files["src/main_go.rs"];
+    assert!(
+        !module.contains("pub const IDX") && !module.contains("pub const LAST"),
+        "{module}"
+    );
+}
+
 /// The new checks at their worst shape: 2000 variables sharing one slice
 /// the code changes, beside 500 taking the address of one each and 500
 /// plain values with many parts (3500 variables; each is checked against
