@@ -207,18 +207,31 @@ def text_op(text, method, args):
     return value if isinstance(value, str) else None
 
 
-def binds(node, name):
-    """Whether AST node `node` itself binds `name`: an assignment or `del`
-    target, `except ... as`, an import, a definition, a match capture."""
+def bound_name(node):
+    """The name AST node `node` itself binds, or None: an assignment or
+    `del` target, `except ... as`, an import, a definition, a match
+    capture."""
     if isinstance(node, ast.Name):
-        return node.id == name and isinstance(node.ctx, (ast.Store, ast.Del))
+        return node.id if isinstance(node.ctx, (ast.Store, ast.Del)) else None
     if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.ExceptHandler, ast.MatchAs, ast.MatchStar)):
-        return node.name == name
+        return node.name
     if isinstance(node, ast.MatchMapping):
-        return node.rest == name
+        return node.rest
     if isinstance(node, ast.alias):
-        return (node.asname or node.name.split(".")[0]) == name
-    return False
+        return node.asname or node.name.split(".")[0]
+    return None
+
+
+def binds(node, name):
+    """Whether AST node `node` itself binds `name` (`bound_name`)."""
+    return bound_name(node) == name
+
+
+# The nodes that open a scope of their own (symtable blocks).
+SCOPE_KINDS = (
+    ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef,
+    ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp,
+)
 
 
 def regex_difference(text, flags, use="other"):
@@ -824,12 +837,8 @@ class Program:
         in this module that passes fixed texts there (or leaves a fixed
         default), or None. Not when the function is decorated, used as a
         value, named by another module, or binds the parameter again."""
-        nodes, _ = self.scope_index(rel)
-        start, end = (node.lineno, node.col_offset), (node.end_lineno, node.end_col_offset)
         inner = None
-        for each, first, last in nodes:
-            if each is node or not (first <= start and end <= last):
-                continue
+        for each, first, last in self.around(rel, node):
             if isinstance(each, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
                 for gen in each.generators:
                     if any(isinstance(n, ast.Name) and n.id == node.id for n in ast.walk(gen.target)):
@@ -839,18 +848,16 @@ class Program:
         func = inner
         if not isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)) or func.decorator_list:
             return None
-        if not any(stmt is func for stmt in self.trees[rel].body):
-            return None
+        if self.parents(rel).get(id(func)) is not self.trees[rel]:
+            return None  # not at the top of the module
         args = func.args
         positional = [a.arg for a in args.posonlyargs + args.args]
         if node.id not in positional and node.id not in [a.arg for a in args.kwonlyargs]:
             return None
         if self.module_bindings(rel).get(func.name, 0) != 1 or self.named_elsewhere(rel, func.name):
             return None
-        if any(binds(n, node.id) for n in ast.walk(func) if n is not func and n is not args) or any(
-            a.arg == node.id for n in ast.walk(func) if isinstance(n, ast.arguments) and n is not args
-            for a in n.posonlyargs + n.args + n.kwonlyargs + [x for x in (n.vararg, n.kwarg) if x]
-        ):
+        bound, params, _ = self.names_in(rel, func)
+        if bound.get(node.id, 0) or node.id in params:
             return None
         cache = self.__dict__.setdefault("_parameter_values", {})
         key = (rel, func.name, node.id, depth, exact)
@@ -891,9 +898,7 @@ class Program:
         if (rel, name) not in cache:
             parents = self.parents(rel)
             calls = []
-            for n in ast.walk(self.trees[rel]):
-                if not (isinstance(n, ast.Name) and n.id == name and isinstance(n.ctx, ast.Load)):
-                    continue
+            for n in self.names_in(rel, self.trees[rel])[2].get(name, []):
                 if not self.global_at(rel, n, name):
                     continue
                 call = parents.get(id(n))
@@ -914,6 +919,51 @@ class Program:
                     found[id(child)] = n
             cache[rel] = found
         return cache[rel]
+
+    def names_in(self, rel, root):
+        """For node `root` of module `rel` (the module or a function),
+        built once: how many nodes inside it bind each name (`root` itself
+        not counted), the parameter names of the functions and lambdas
+        inside it, and the `Load` reads of each name in `ast.walk` order.
+        The rules that follow a name read these instead of walking the
+        module once per name (review of #57: the time grew with the square
+        of the module)."""
+        cache = self.__dict__.setdefault("_names_in", {})
+        key = (rel, id(root))
+        if key not in cache:
+            bound, params, loads = {}, set(), {}
+            own = getattr(root, "args", None)
+            for n in ast.walk(root):
+                if n is root:
+                    continue
+                if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load):
+                    loads.setdefault(n.id, []).append(n)
+                elif isinstance(n, ast.arguments) and n is not own:
+                    params.update(a.arg for a in n.posonlyargs + n.args + n.kwonlyargs + [x for x in (n.vararg, n.kwarg) if x])
+                name = bound_name(n)
+                if name is not None:
+                    bound[name] = bound.get(name, 0) + 1
+            cache[key] = (bound, params, loads)
+        return cache[key]
+
+    def around(self, rel, node):
+        """The functions, lambdas, classes and comprehensions of module
+        `rel` whose span holds `node`, outermost first, as (node, start,
+        end): found among its ancestors, so a lookup costs the depth of the
+        tree, not the size of the module (review of #57). A decorator lies
+        outside its function's span and is not counted inside it."""
+        parents = self.parents(rel)
+        start, end = (node.lineno, node.col_offset), (node.end_lineno, node.end_col_offset)
+        found = []
+        each = parents.get(id(node))
+        while each is not None:
+            if isinstance(each, SCOPE_KINDS):
+                first, last = (each.lineno, each.col_offset), (each.end_lineno, each.end_col_offset)
+                if first <= start and end <= last:
+                    found.append((each, first, last))
+            each = parents.get(id(each))
+        found.reverse()
+        return found
 
     def named_elsewhere(self, rel, name):
         """Whether another module may reach module `rel`'s `name`: it
@@ -973,13 +1023,11 @@ class Program:
         if self.global_at(rel, targets[0], name):
             if self.module_bindings(rel).get(name, 0) != 1 or self.named_elsewhere(rel, name):
                 return None
-            within = [n for n in ast.walk(self.trees[rel]) if isinstance(n, ast.Name) and n.id == name
-                      and isinstance(n.ctx, ast.Load) and self.global_at(rel, n, name)]
+            within = [n for n in self.names_in(rel, self.trees[rel])[2].get(name, []) if self.global_at(rel, n, name)]
         else:
-            nodes, tables = self.scope_index(rel)
-            start = (targets[0].lineno, targets[0].col_offset)
-            around = [each for each, first, last in nodes if first <= start <= last
-                      and isinstance(each, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef))]
+            tables = self.scope_index(rel)
+            around = [each for each, _, _ in self.around(rel, targets[0])
+                      if isinstance(each, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef))]
             func = max(around, key=lambda f: (f.lineno, f.col_offset), default=None)
             if not isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 return None
@@ -998,9 +1046,10 @@ class Program:
                 if name in table.get_identifiers():
                     return None  # an inner function, class or comprehension names it
                 stack.extend(table.get_children())
-            if sum(binds(n, name) for n in ast.walk(func)) != 1:
+            bound, _, loads = self.names_in(rel, func)
+            if bound.get(name, 0) + (func.name == name) != 1:
                 return None
-            within = [n for n in ast.walk(func) if isinstance(n, ast.Name) and n.id == name and isinstance(n.ctx, ast.Load)]
+            within = loads.get(name, [])
         uses = [self.method_use(rel, n) for n in within]
         return None if any(u is None for u in uses) else uses
 
@@ -1008,28 +1057,24 @@ class Program:
         """The value of the one top-level `name = value` of module `rel`
         when nothing else in the module binds `name`, or None."""
         cache = self.__dict__.setdefault("_module_constants", {})
-        if (rel, name) not in cache:
-            bound = [
-                stmt.value for stmt in self.trees[rel].body
-                if isinstance(stmt, (ast.Assign, ast.AnnAssign)) and stmt.value is not None
-                and any(isinstance(t, ast.Name) and t.id == name for t in (stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]))
-            ]
-            single = len(bound) == 1 and self.module_bindings(rel).get(name, 0) == 1
-            cache[(rel, name)] = bound[0] if single else None
-        return cache[(rel, name)]
+        if rel not in cache:
+            # The values each name is bound to at the top of the module,
+            # read once per module, not once per name (review of #57).
+            values = {}
+            for stmt in self.trees[rel].body:
+                if isinstance(stmt, (ast.Assign, ast.AnnAssign)) and stmt.value is not None:
+                    targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+                    for each in {t.id for t in targets if isinstance(t, ast.Name)}:
+                        values.setdefault(each, []).append(stmt.value)
+            cache[rel] = values
+        bound = cache[rel].get(name, [])
+        return bound[0] if len(bound) == 1 and self.module_bindings(rel).get(name, 0) == 1 else None
 
     def scope_index(self, rel):
-        """For module `rel`, built once: the functions, lambdas, classes
-        and comprehensions with their spans, and its symtable blocks by
-        (kind, line, name)."""
+        """For module `rel`, built once: its symtable blocks by (kind,
+        line, name). The blocks around a node are found with `around`."""
         cache = self.__dict__.setdefault("_scope_index", {})
         if rel not in cache:
-            kinds = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef,
-                     ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
-            nodes = [
-                (n, (n.lineno, n.col_offset), (n.end_lineno, n.end_col_offset))
-                for n in ast.walk(self.trees[rel]) if isinstance(n, kinds)
-            ]
             tables = {}
             stack = [self.tables[rel]]
             while stack:
@@ -1037,7 +1082,7 @@ class Program:
                 key = (table.get_type(), table.get_lineno(), table.get_name())
                 tables.setdefault(key, []).append(table)
                 stack.extend(table.get_children())
-            cache[rel] = (nodes, tables)
+            cache[rel] = tables
         return cache[rel]
 
     def global_at(self, rel, node, name):
@@ -1046,13 +1091,10 @@ class Program:
         or class around it (symtable), nor a comprehension's target. Not
         when that block cannot be told apart from another (two lambdas on
         one line)."""
-        nodes, tables = self.scope_index(rel)
+        tables = self.scope_index(rel)
         inner = None
-        start, end = (node.lineno, node.col_offset), (node.end_lineno, node.end_col_offset)
         comprehensions = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
-        for each, first, last in nodes:
-            if each is node or not (first <= start and end <= last):
-                continue
+        for each, first, last in self.around(rel, node):
             if isinstance(each, comprehensions):
                 for gen in each.generators:
                     if any(isinstance(n, ast.Name) and n.id == name for n in ast.walk(gen.target)):
@@ -2325,19 +2367,14 @@ class Analyzer:
 
     def local_names(self, node):
         """Names the function binds itself (symtable), so a module constant
-        is only one when the function does not shadow it."""
-        table = self.program.tables[self.unit.rel]
-        found = None
-        stack = [table]
-        while stack:
-            t = stack.pop()
-            if t.get_type() == "function" and t.get_lineno() == node.lineno and t.get_name() == getattr(node, "name", "lambda"):
-                found = t
-                break
-            stack.extend(t.get_children())
-        if found is None:
+        is only one when the function does not shadow it. Its block is
+        looked up in the module's index (`scope_index`, the same search
+        order), not searched for once per function (review of #57)."""
+        key = ("function", node.lineno, getattr(node, "name", "lambda"))
+        found = self.program.scope_index(self.unit.rel).get(key)
+        if not found:
             return set()
-        return {s.get_name() for s in found.get_symbols() if s.is_local() and not s.is_global()}
+        return {s.get_name() for s in found[0].get_symbols() if s.is_local() and not s.is_global()}
 
     def reader_names(self, node):
         """Parameters annotated with a runtime reader type that raises when

@@ -1093,6 +1093,71 @@ fn many_uses_and_long_constant_chains_read_quickly() {
     }
 }
 
+/// Review of #57: following a compiled pattern's uses and a pattern
+/// parameter's calls reads each name's places from an index built once per
+/// module and function, not from a walk of the module per name. 2000
+/// compiled constants each used once, 2000 functions each called once with
+/// a literal pattern, and one parameter used 2000 times read in a few
+/// seconds (before: about 98 s, 188 s and more than 120 s), and every use
+/// still goes through the helper.
+#[test]
+fn compiled_patterns_and_pattern_parameters_read_in_seconds() {
+    let n = 2000;
+    let compiled = {
+        let mut t = String::from("import re\n\n");
+        for i in 0..n {
+            t.push_str(&format!("R{i} = re.compile(r\"^\\d+{i}$\")\n"));
+        }
+        t.push_str("\n\ndef main(s):\n");
+        for i in 0..n {
+            t.push_str(&format!("    R{i}.match(s)\n"));
+        }
+        t
+    };
+    let functions = {
+        let mut t = String::from("import re\n");
+        for i in 0..n {
+            t.push_str(&format!("\n\ndef h{i}(p, s):\n    return re.match(p, s)\n"));
+        }
+        t.push_str("\n\ndef main(s):\n");
+        for i in 0..n {
+            t.push_str(&format!("    h{i}(r\"^\\d+$\", s)\n"));
+        }
+        t
+    };
+    let uses = {
+        let mut t = String::from("import re\n\n\ndef check(p, s):\n");
+        for _ in 0..n {
+            t.push_str("    re.search(p, s)\n");
+        }
+        t.push_str("\n\ndef main(s):\n    check(r\"^\\d+$\", s)\n");
+        t
+    };
+    let dir = tempfile::tempdir().unwrap();
+    for (name, text) in [
+        ("compiled", compiled),
+        ("functions", functions),
+        ("uses", uses),
+    ] {
+        let src = dir.path().join(name);
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("main.py"), text).unwrap();
+        let started = std::time::Instant::now();
+        let program = extract_py(&src, None).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        let took = started.elapsed();
+        assert!(took.as_secs() < 15, "{name}: {took:?}");
+        assert!(
+            !program
+                .unsupported
+                .iter()
+                .any(|u| u.construct.starts_with("regular expression")),
+            "{name}: {:?}",
+            program.unsupported
+        );
+        assert_eq!(program.regex_helper_calls.len(), n, "{name}");
+    }
+}
+
 /// Issue #53: `from pkg import mod` imports the submodule `pkg/mod.py`
 /// when `pkg/__init__.py` does not bind `mod` itself (Python looks at the
 /// package's names first), like `import pkg.mod as mod`: the skeleton
