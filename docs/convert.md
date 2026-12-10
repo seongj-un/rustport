@@ -122,6 +122,7 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
 JavaScript와 같은 결과를 내야 하는 동작을 모은 고정 모듈입니다. 모든 생성 크레이트에 그대로 들어가고, rustport의 시험이 같은 파일을 검사합니다.
 
 - 숫자: `number_to_string`(`String(n)`), `to_fixed`, `parse_number`(`Number(s)`), `parse_int`, `parse_float`, `math_round`, `ordering`(비교 함수 결과를 `Ordering`으로), `to_int32`
+- 서로게이트 쌍(issue #52): `slice`, `pad_start`/`pad_end`의 채움 글자, `json_parse`의 `\u` 이스케이프(`"\ud83d"`), `JSON.parse` 오류 문구의 앞뒤 10자가 서로게이트 쌍을 가르면 JavaScript는 짝 없는 서로게이트를 그대로 둡니다(`JSON.stringify`는 `"\ud83d"`로 씁니다). Rust 문자열은 이것을 담을 수 없으므로, 런타임은 U+FFFD로 바꾸지 않고 그 자리에서 멈춥니다(`rustport: slice이(가) 서로게이트 쌍을 갈라 ...`로 패닉, 종료 코드 101). 결과가 조용히 달라지는 대신 compare에서 오류로 드러납니다. v1 범위 밖입니다.
 - 문자열: UTF-16 길이 `len`, `slice`, `pad_start`, `pad_end`, `trim` 계열, 문자열 비교 `compare_strings`
 - JSON: `json_stringify`(들여쓰기, 필드 순서, `undefined` 생략, 숫자 표기, 정수 키 먼저), `json_quote`, `json_parse`(V8과 같은 오류 문구와 위치)
   - 깊이 상한(issue #31): 배열과 객체는 `JSON_MAX_DEPTH`(5000)단까지 읽고, 더 깊으면 `RangeError: Maximum call stack size exceeded`를 돌려줍니다. 프로그램이 `catch`로 잡을 수 있는 오류입니다. 전에는 5만 단쯤에서 스택이 넘쳐 프로세스가 abort로 끝났습니다. Node 26.12.1은 100만 단도 읽으므로 이것은 알려진 차이입니다. 읽기, 출력(`json_stringify`, 들여쓰기 포함), 해제는 재귀입니다. 5000단에서 이 셋을 합쳐 release 빌드 스택 2~4 MiB를 써서, 생성 프로그램의 주 스레드(8 MiB)에 들어갑니다(서버에서 잰 값).
