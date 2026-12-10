@@ -27,6 +27,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"unicode"
 	"unicode/utf8"
 )
@@ -780,6 +781,29 @@ func osTables() {
 	add("create.truncates", len(data))
 	_, e = os.ReadFile(j("file/x"))
 	add("readfile.notdir", e)
+	// The mode the system got: Unix 0o7000 bits in the argument are not
+	// passed, Go's ModeSetuid/ModeSetgid/ModeSticky are. Owner and special
+	// bits only, so the umask does not matter.
+	mode := func(name string) string {
+		st, err := os.Stat(j(name))
+		if err != nil {
+			return err.Error()
+		}
+		return fmt.Sprintf("%o", st.Sys().(*syscall.Stat_t).Mode&0o7700)
+	}
+	os.WriteFile(j("w4755"), nil, 0o4755)
+	add("mode.writefile.4755", mode("w4755"))
+	os.WriteFile(j("w2755"), nil, 0o2755)
+	add("mode.writefile.2755", mode("w2755"))
+	os.WriteFile(j("wsetuid"), nil, os.ModeSetuid|0o700)
+	add("mode.writefile.setuid", mode("wsetuid"))
+	h, _ := os.OpenFile(j("o4700"), os.O_WRONLY|os.O_CREATE, 0o4700)
+	h.Close()
+	add("mode.openfile.4700", mode("o4700"))
+	os.Mkdir(j("d1777"), 0o1777)
+	add("mode.mkdir.1777", mode("d1777"))
+	os.Mkdir(j("dsticky"), os.ModeSticky|0o700)
+	add("mode.mkdir.sticky", mode("dsticky"))
 	pairs("OS", kv)
 }
 

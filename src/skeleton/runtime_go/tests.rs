@@ -565,6 +565,26 @@ fn os_matches_go() {
         "readfile.notdir",
         os::read_file(&j("file/x")).unwrap_err().error(),
     );
+    let mode = |name: &str| {
+        use std::os::unix::fs::PermissionsExt as _;
+        match std::fs::metadata(j(name)) {
+            Ok(m) => format!("{:o}", m.permissions().mode() & 0o7700),
+            Err(e) => e.to_string(),
+        }
+    };
+    let _ = os::rt_write_file(&j("w4755"), b"", 0o4755);
+    add("mode.writefile.4755", mode("w4755"));
+    let _ = os::rt_write_file(&j("w2755"), b"", 0o2755);
+    add("mode.writefile.2755", mode("w2755"));
+    let _ = os::rt_write_file(&j("wsetuid"), b"", os::MODE_SETUID | 0o700);
+    add("mode.writefile.setuid", mode("wsetuid"));
+    let mut h = os::rt_open_file(&j("o4700"), os::O_WRONLY | os::O_CREATE, 0o4700).unwrap();
+    h.close().unwrap();
+    add("mode.openfile.4700", mode("o4700"));
+    let _ = os::rt_mkdir(&j("d1777"), 0o1777);
+    add("mode.mkdir.1777", mode("d1777"));
+    let _ = os::rt_mkdir(&j("dsticky"), os::MODE_STICKY | 0o700);
+    add("mode.mkdir.sticky", mode("dsticky"));
     compare_pairs(kv, OS);
 }
 
