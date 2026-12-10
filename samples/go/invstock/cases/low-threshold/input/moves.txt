@@ -1,0 +1,13 @@
+# warehouse A, week 1
+IN bolt 100 0.25
+IN nut 250 0.04
+IN washer 80 0.02
+OUT bolt 30
+IN bolt 50 0.31
+OUT nut 248
+in hinge 4 3.75
+ADJ washer 76
+IN gasket 12 1.10
+OUT gasket 12
+IN café 3 2.5
+IN extra-long-bracket 7 12.40

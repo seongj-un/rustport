@@ -1,0 +1,4 @@
+IN bolt 10 0.5
+OUT bolt 3
+
+IN nut 4 0.25

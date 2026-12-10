@@ -39,6 +39,13 @@ jobs:
         with:
           python-version: "3.12"
           update-environment: false
+      # Go for the Go sample's record check and the Go frontend (stage 4);
+      # pinned because the frontend type-checks with this Go's standard
+      # library and the runtime's expected table is its output.
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.5"
+          cache: false
       - name: Tool versions
         run: |
           rustc --version
@@ -47,6 +54,7 @@ jobs:
           "${{ steps.py312.outputs.python-path }}" --version
           cc --version | head -n 1
           clang-18 --version | head -n 1
+          go version
           uname -r
           cat /sys/kernel/security/lsm; echo
       # The TypeScript frontend's pinned compiler (typescript 6.0.3).
@@ -71,9 +79,15 @@ jobs:
           py312_bin="$(dirname "${{ steps.py312.outputs.python-path }}")"
           PATH="$py312_bin:$PATH" python3 --version
           PATH="$py312_bin:$PATH" target/debug/rustport record samples/python/csvsum --check
+      # The Go sample has no hand-written reference (stage 4A): its
+      # conversion is compared in stage 4B.
       - name: rustport compare with reference-rust
         run: |
           for sample in samples/*/*/; do
+            if [ ! -d "${sample}reference-rust" ]; then
+              echo "no reference-rust: $sample"
+              continue
+            fi
             target/debug/rustport compare "$sample" --rust "${sample}reference-rust" --target-dir target/samples
           done
       # A crate with an allowed dependency (serde_json) and no Cargo.lock:
@@ -106,3 +120,7 @@ jobs:
       # compile; no model call.
       - name: rustport convert --skeleton-only (c/wordstat)
         run: target/debug/rustport convert samples/c/wordstat --out "$RUNNER_TEMP/wordstat-skeleton" --skeleton-only --target-dir target/convert
+      # The Go skeleton of invstock (the Go frontend's IR, the Go rules
+      # and runtime), every body todo!(), must compile; no model call.
+      - name: rustport convert --skeleton-only (go/invstock)
+        run: target/debug/rustport convert samples/go/invstock --out "$RUNNER_TEMP/invstock-skeleton" --skeleton-only --target-dir target/convert

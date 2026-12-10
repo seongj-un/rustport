@@ -1,0 +1,6 @@
+IN bolt 20 0.29
+
+IN m6,zinc 40 0.05
+  OUT washer 6
+IN "quoted" 2 1.5
+ADJ hinge 9

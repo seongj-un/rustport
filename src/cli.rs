@@ -13,12 +13,12 @@ use crate::text::escape_controls;
 
 /// `rustport --help`.
 pub const HELP: &str = "\
-rustport: Python, TypeScript, C 프로그램을 Rust로 옮기고 원본과 똑같이 동작하는지 확인하는 도구
+rustport: Python, TypeScript, C, Go 프로그램을 Rust로 옮기고 원본과 똑같이 동작하는지 확인하는 도구
 
 사용법:
   rustport record  <샘플 폴더> [--check] [--no-sandbox]
   rustport compare <샘플 폴더> --rust <크레이트 폴더> [--json] [--target-dir <폴더>] [--no-sandbox]
-  rustport convert <프로젝트 폴더> --out <폴더> [--lang ts|python|c] [--model <이름>]
+  rustport convert <프로젝트 폴더> --out <폴더> [--lang ts|python|c|go] [--model <이름>]
                    [--record-llm <폴더> | --replay <폴더>] [--target-dir <폴더>]
                    [--skeleton-only]
 
@@ -169,7 +169,7 @@ pub fn parse(args: &[OsString]) -> Result<Command, Error> {
                     let text = name.to_string_lossy();
                     Some(Lang::parse(&text).ok_or_else(|| {
                         Error::usage(format!(
-                            "지원하지 않는 언어: {} (ts, python, c 중 하나)",
+                            "지원하지 않는 언어: {} (ts, python, c, go 중 하나)",
                             escape_controls(&text)
                         ))
                     })?)
@@ -406,9 +406,17 @@ mod tests {
                 ..base.clone()
             })
         );
+        // Go parses here; convert stops it without --skeleton-only (4A).
+        assert_eq!(
+            parse_str(&["convert", "p", "--out", "o", "--lang", "go"]).unwrap(),
+            Command::Convert(ConvertOptions {
+                lang: Some(Lang::Go),
+                ..base.clone()
+            })
+        );
         assert!(
-            usage(&["convert", "p", "--out", "o", "--lang", "go"])
-                .contains("지원하지 않는 언어: go")
+            usage(&["convert", "p", "--out", "o", "--lang", "rust"])
+                .contains("지원하지 않는 언어: rust (ts, python, c, go 중 하나)")
         );
         assert!(usage(&["convert", "p"]).contains("--out 옵션이 필요합니다"));
         assert!(usage(&["convert", "p", "--out=o", "--model", "a b"]).contains("모델 이름 형식"));

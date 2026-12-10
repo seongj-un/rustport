@@ -16,22 +16,29 @@ pub enum Lang {
     Python,
     Ts,
     C,
+    Go,
 }
 
-/// Folders a language guess never looks into (dependencies, build output, caches).
-const SKIPPED_DIRS: &[&str] = &["node_modules", "target", "__pycache__", "venv"];
+/// Folders a language guess never looks into (dependencies, build output,
+/// caches; Go's `vendor/` is outside stage 4 too).
+const SKIPPED_DIRS: &[&str] = &["node_modules", "target", "__pycache__", "venv", "vendor"];
 /// Most files and folders a language guess looks at.
 const MAX_GUESS_ENTRIES: usize = 10_000;
 
-impl Lang {
-    pub const ALL: [Lang; 3] = [Lang::Python, Lang::Ts, Lang::C];
+/// The names `sample.toml` and `--lang` accept, for messages.
+pub const LANG_NAMES: &str = "python, ts, c, go";
 
-    /// The name used in `sample.toml` and `--lang`: `python`, `ts`, `c`.
+impl Lang {
+    pub const ALL: [Lang; 4] = [Lang::Python, Lang::Ts, Lang::C, Lang::Go];
+
+    /// The name used in `sample.toml` and `--lang`: `python`, `ts`, `c`,
+    /// `go`.
     pub fn parse(name: &str) -> Option<Lang> {
         match name {
             "python" => Some(Lang::Python),
             "ts" => Some(Lang::Ts),
             "c" => Some(Lang::C),
+            "go" => Some(Lang::Go),
             _ => None,
         }
     }
@@ -41,6 +48,7 @@ impl Lang {
             Lang::Python => "python",
             Lang::Ts => "ts",
             Lang::C => "c",
+            Lang::Go => "go",
         }
     }
 
@@ -49,6 +57,7 @@ impl Lang {
             Lang::Python => 0,
             Lang::Ts => 1,
             Lang::C => 2,
+            Lang::Go => 3,
         }
     }
 
@@ -62,6 +71,7 @@ impl Lang {
             "py" => Some(Lang::Python),
             "ts" | "mts" | "cts" => Some(Lang::Ts),
             "c" | "h" => Some(Lang::C),
+            "go" => Some(Lang::Go),
             _ => None,
         }
     }
@@ -75,8 +85,8 @@ impl fmt::Display for Lang {
 
 /// Guesses the language of the project in `dir`: the `lang` of its
 /// `sample.toml` when there is one, otherwise the only language whose source
-/// files (`.py`; `.ts`/`.mts`/`.cts`; `.c`/`.h`) appear under it. Hidden
-/// folders and dependency or build folders are not searched.
+/// files (`.py`; `.ts`/`.mts`/`.cts`; `.c`/`.h`; `.go`) appear under it.
+/// Hidden folders and dependency or build folders are not searched.
 pub fn detect(dir: &Path) -> Result<Lang, Error> {
     let manifest = dir.join("sample.toml");
     if manifest.is_file() {
@@ -88,14 +98,14 @@ pub fn detect(dir: &Path) -> Result<Lang, Error> {
         let parsed: LangOnly = parse_toml(&manifest, &text, "sample.toml")?;
         return Lang::parse(&parsed.lang).ok_or_else(|| {
             Error::usage(format!(
-                "sample.toml 값이 잘못됐습니다: {}: lang 값은 python, ts, c 중 하나여야 합니다: {:?}",
+                "sample.toml 값이 잘못됐습니다: {}: lang 값은 {LANG_NAMES} 중 하나여야 합니다: {:?}",
                 show_path(&manifest),
                 parsed.lang
             ))
         });
     }
 
-    let mut counts = [0usize; 3];
+    let mut counts = [0usize; Lang::ALL.len()];
     let mut seen = 0usize;
     let mut stack = vec![dir.to_path_buf()];
     while let Some(folder) = stack.pop() {
@@ -144,7 +154,7 @@ pub fn detect(dir: &Path) -> Result<Lang, Error> {
     match found.as_slice() {
         [(lang, _)] => Ok(*lang),
         [] => Err(Error::usage(format!(
-            "언어를 추정할 .py, .ts, .c 파일이 없습니다. --lang으로 언어를 지정하세요: {}",
+            "언어를 추정할 .py, .ts, .c, .go 파일이 없습니다. --lang으로 언어를 지정하세요: {}",
             show_path(dir)
         ))),
         several => {
@@ -173,12 +183,28 @@ mod tests {
     }
 
     #[test]
-    fn parse_accepts_only_the_three_names() {
+    fn parse_accepts_only_the_four_names() {
         assert_eq!(Lang::parse("python"), Some(Lang::Python));
         assert_eq!(Lang::parse("ts"), Some(Lang::Ts));
         assert_eq!(Lang::parse("c"), Some(Lang::C));
+        assert_eq!(Lang::parse("go"), Some(Lang::Go));
         assert_eq!(Lang::parse("typescript"), None);
         assert_eq!(Lang::parse("C"), None);
+        assert_eq!(Lang::parse("golang"), None);
+        for lang in Lang::ALL {
+            assert_eq!(Lang::parse(lang.as_str()), Some(lang));
+            assert!(LANG_NAMES.contains(lang.as_str()), "{lang}");
+        }
+    }
+
+    #[test]
+    fn detect_finds_go_and_skips_vendor() {
+        let dir = tempfile::tempdir().unwrap();
+        touch(dir.path(), "go.mod");
+        touch(dir.path(), "main.go");
+        touch(dir.path(), "internal/stock/stock.go");
+        touch(dir.path(), "vendor/example.com/x/x.c");
+        assert_eq!(detect(dir.path()).unwrap(), Lang::Go);
     }
 
     #[test]
@@ -238,9 +264,9 @@ mod tests {
     #[test]
     fn detect_rejects_an_unknown_lang_in_sample_toml() {
         let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join("sample.toml"), "lang = \"go\"\n").unwrap();
+        fs::write(dir.path().join("sample.toml"), "lang = \"rust\"\n").unwrap();
         let err = detect(dir.path()).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::Usage);
-        assert!(err.message().contains("\"go\""), "{}", err.message());
+        assert!(err.message().contains("\"rust\""), "{}", err.message());
     }
 }

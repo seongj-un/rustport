@@ -162,7 +162,8 @@ pub fn load(dir: &Path) -> Result<Sample, Error> {
     }
     let lang = Lang::parse(&file.lang).ok_or_else(|| {
         bad(format!(
-            "lang 값은 python, ts, c 중 하나여야 합니다: {:?}",
+            "lang 값은 {} 중 하나여야 합니다: {:?}",
+            crate::lang::LANG_NAMES,
             file.lang
         ))
     })?;

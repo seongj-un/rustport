@@ -8,13 +8,14 @@
 //! return types are filled in. Language-specific details live in fields
 //! that other frontends may leave empty (`throws`, `mutates_this`, ...).
 //!
-//! The TypeScript frontend (`frontends/ts/extract.mjs`) and the Python
-//! frontend (`frontends/python/extract.py`) write this as JSON; unknown
-//! fields are refused so the two sides cannot drift apart silently. The C
-//! frontend ([`crate::frontend_c`]) builds it in rustport from clang's
-//! syntax tree. Fields only one language fills are left out of the JSON
-//! when empty, so the other languages' documents do not change (the C
-//! additions keep `schema_version` 2 for that reason).
+//! The TypeScript frontend (`frontends/ts/extract.mjs`), the Python
+//! frontend (`frontends/python/extract.py`) and the Go frontend
+//! (`frontends/go`) write this as JSON; unknown fields are refused so the
+//! sides cannot drift apart silently. The C frontend ([`crate::frontend_c`])
+//! builds it in rustport from clang's syntax tree. Fields only one language
+//! fills are left out of the JSON when empty, so the other languages'
+//! documents do not change (the C and Go additions keep `schema_version` 2
+//! for that reason).
 
 use std::collections::BTreeSet;
 
@@ -30,10 +31,10 @@ pub const SCHEMA_VERSION: u32 = 2;
 #[serde(deny_unknown_fields)]
 pub struct Program {
     pub schema_version: u32,
-    /// `typescript`, `python` or `c`.
+    /// `typescript`, `python`, `c` or `go`.
     pub lang: String,
     /// The frontend and the compiler it used, e.g. `typescript 6.0.3`,
-    /// `python 3.12.3`, `clang 18.1.3, c2rust 0.22.1`.
+    /// `python 3.12.3`, `clang 18.1.3, c2rust 0.22.1`, `go 1.27.5`.
     pub frontend: String,
     /// Sorted by file.
     pub modules: Vec<Module>,
@@ -47,8 +48,9 @@ pub struct Program {
     pub notes: Vec<String>,
     /// Python: the file the program starts from (its `main_guard` runs),
     /// set by `convert` from the sample's `[original] run` (or the only
-    /// module with a `main_guard`); the frontend leaves it out. C: the
-    /// file that defines `main`, set by the frontend.
+    /// module with a `main_guard`); the frontend leaves it out. C and Go:
+    /// the file that defines `main` (Go: of the root `package main`), set
+    /// by the frontend.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entry: Option<String>,
 }
@@ -85,15 +87,33 @@ pub struct Module {
     /// ([`Function::file_modes`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub file_modes: Vec<FileMode>,
+    /// Go: the package the file belongs to. Every file of a package shares
+    /// its names, so the skeleton makes one Rust module per package.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package: Option<Package>,
+}
+
+/// Go: a package of the module.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Package {
+    /// The package folder relative to the source folder, `.` for the
+    /// module root.
+    pub dir: String,
+    /// The name of its package clause (`main`, `stock`).
+    pub name: String,
+    /// Its import path (`invstock/internal/stock`).
+    pub path: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Import {
-    /// The module specifier as written (`./ledger.ts`, `node:fs`).
+    /// The module specifier as written (`./ledger.ts`, `node:fs`; Go: the
+    /// import path).
     pub from: String,
     /// The project file it names, relative to the source folder; `None` for
-    /// runtime modules (`node:fs`).
+    /// runtime modules (`node:fs`). Go: the package folder.
     pub file: Option<String>,
     pub names: Vec<ImportedName>,
 }
@@ -124,6 +144,10 @@ pub struct Span {
 pub struct Snippet {
     pub span: Span,
     pub source: String,
+    /// Go: the file of a method written in another file than its type
+    /// (the span is in that file).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -183,6 +207,13 @@ pub struct TypeAlias {
     /// inside its own definition).
     pub ty: Type,
     pub snippet: Snippet,
+    /// Go: a defined type (`type Op int`), a type of its own with `ty` as
+    /// its underlying type, not an alias (`type A = B`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub defined: bool,
+    /// Go: the methods of a defined type.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub methods: Vec<Method>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -194,6 +225,10 @@ pub struct Interface {
     /// Every property, inherited ones included, in declaration order.
     pub fields: Vec<Field>,
     pub snippet: Snippet,
+    /// Go: the methods an interface asks for (a Go interface has no
+    /// fields).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub methods: Vec<Method>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -254,7 +289,8 @@ pub struct Method {
     pub private: bool,
     /// The method changes `this`: it assigns to a property of `this`, calls
     /// a changing method (`push`, `set`, ...) on something reached from
-    /// `this`, or calls a method of this class that does.
+    /// `this`, or calls a method of this class that does. Go: the method
+    /// has a pointer receiver (`func (l *Ledger)`, stage 4 decision 4).
     pub mutates_this: bool,
     /// Python: the method decorators by name (`property`, `staticmethod`,
     /// `classmethod`).
@@ -306,27 +342,37 @@ pub struct Function {
     /// reference for the model only; never put in the crate (decision 2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine_translation: Option<String>,
-    /// TypeScript: every call in the function that makes a file or folder,
-    /// with where its permission bits come from (issue #41).
+    /// TypeScript and Go: every call in the function that makes a file or
+    /// folder, with where its permission bits come from (issue #41, stage 4
+    /// decision 7).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub file_modes: Vec<FileMode>,
+    /// Go: the function returns a pointer it makes on the spot (`return
+    /// &T{...}`, `new(T)`, or a local bound once to one of those; `nil`
+    /// next to an error), so the caller owns the value and `*T` is `T`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub returns_fresh: bool,
 }
 
 /// TypeScript: one `writeFileSync`, `appendFileSync` or `mkdirSync` call
 /// and where its permission bits come from, as the frontend's type checker
-/// reads its options argument (issue #41). The answer's `rt_` calls must
-/// pass them (`src/fill/accept.rs`).
+/// reads its options argument (issue #41). Go: one `os.WriteFile`,
+/// `os.OpenFile`, `os.MkdirAll`, `os.Mkdir` or `os.Create` call and its
+/// permission argument, as `go/types` resolves it. The answer's `rt_`
+/// calls must pass them (`src/fill/accept.rs`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FileMode {
-    /// `writeFileSync`, `appendFileSync` or `mkdirSync`.
+    /// `writeFileSync`, `appendFileSync` or `mkdirSync`; Go: `os.WriteFile`
+    /// and the other names above.
     pub call: String,
     pub line: u32,
     /// The options argument as written (one line, cut at 120 characters);
-    /// `None` without one.
+    /// `None` without one. Go: the permission argument.
     pub options: Option<String>,
     /// `None` when the call gives no mode: no options argument, a string
-    /// as an encoding, an object whose type or value has no `mode`.
+    /// as an encoding, an object whose type or value has no `mode`. Go:
+    /// only `os.Create`, whose mode is always 0666.
     pub mode: Option<ModeSource>,
 }
 
@@ -346,7 +392,8 @@ pub struct ModeSource {
     pub parts: Vec<String>,
     /// What the frontend followed: `literal`, `local`, `constant`,
     /// `parameter`, `destructuring`, `member`, `assignment`, `branch`,
-    /// `expression`, `call`, `unknown`.
+    /// `expression`, `call`, `unknown`; Go also `global` (a package
+    /// variable).
     pub from: Vec<String>,
 }
 
@@ -390,9 +437,17 @@ pub struct Param {
     /// C: the function compares the pointer with NULL (`s == NULL`, `!s`,
     /// `if (s)`), so a caller may pass none: a reference or slice cannot
     /// say that, and the model writes the signature (`Option<&[u8]>`,
-    /// issue #35).
+    /// issue #35). Go: compared with `nil`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub null_checked: bool,
+    /// Go: the function needs its own value of the parameter: it appends
+    /// to it, returns it, stores it (in a field, an element, a composite
+    /// literal or a variable that does), or binds the name to another
+    /// value. A slice or map so used is `Vec<T>` / `HashMap<K, V>` by value
+    /// (stage 4 decision 4). Taking a slice of itself (`p = p[1:]`) does
+    /// not count.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub owned: bool,
 }
 
 /// C: a length parameter by its name (`n`, `len`, `count`, `size`,
@@ -428,9 +483,13 @@ pub struct Const {
     /// TypeScript: the file-making calls in the value, as for a function
     /// ([`Function::file_modes`]); a constant holding a function made by a
     /// call (`withLock((p) => writeFileSync(..))`) is that function
-    /// (issue #43).
+    /// (issue #43). Go: those of a package variable's initializer.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub file_modes: Vec<FileMode>,
+    /// Go: a package variable (`var`), not a `const`; `mutated` tells
+    /// whether code changes it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub variable: bool,
 }
 
 /// A type as the checker sees it.
@@ -551,6 +610,35 @@ pub enum Type {
     CArray {
         element: Box<Type>,
         len: Option<u64>,
+    },
+    /// Go: an integer type by its width and sign on linux/amd64, with the
+    /// name it is written with (`int`, `int64`, `byte`, `rune`).
+    GoInt {
+        bits: u8,
+        signed: bool,
+        name: String,
+    },
+    /// Go: `float32` or `float64`.
+    GoFloat {
+        bits: u8,
+    },
+    /// Go: a slice `[]T`.
+    GoSlice {
+        element: Box<Type>,
+    },
+    /// Go: an array `[N]T`.
+    GoArray {
+        element: Box<Type>,
+        len: u64,
+    },
+    /// Go: a map `map[K]V`.
+    GoMap {
+        key: Box<Type>,
+        value: Box<Type>,
+    },
+    /// Go: a pointer `*T`.
+    GoPointer {
+        target: Box<Type>,
     },
 }
 
@@ -682,8 +770,18 @@ impl Program {
 /// Calls `f` on every type an item mentions, nested types included.
 pub fn each_type(item: &Item, f: &mut dyn FnMut(&Type)) {
     match item {
-        Item::TypeAlias(t) => walk_type(&t.ty, f),
-        Item::Interface(i) => i.fields.iter().for_each(|x| walk_type(&x.ty, f)),
+        Item::TypeAlias(t) => {
+            walk_type(&t.ty, f);
+            t.methods
+                .iter()
+                .for_each(|m| function_types(&m.function, f));
+        }
+        Item::Interface(i) => {
+            i.fields.iter().for_each(|x| walk_type(&x.ty, f));
+            i.methods
+                .iter()
+                .for_each(|m| function_types(&m.function, f));
+        }
         Item::Class(c) => {
             if let Some(base) = &c.extends {
                 walk_type(base, f);
@@ -711,13 +809,17 @@ fn function_types(func: &Function, f: &mut dyn FnMut(&Type)) {
 pub fn walk_type(ty: &Type, f: &mut dyn FnMut(&Type)) {
     f(ty);
     match ty {
-        Type::Array { element } | Type::Set { element } | Type::Generator { element } => {
-            walk_type(element, f)
-        }
+        Type::Array { element }
+        | Type::Set { element }
+        | Type::Generator { element }
+        | Type::GoSlice { element }
+        | Type::GoArray { element, .. }
+        | Type::GoPointer { target: element } => walk_type(element, f),
         Type::Map { key, value }
         | Type::Record { key, value }
         | Type::Counter { key, value }
-        | Type::DefaultDict { key, value } => {
+        | Type::DefaultDict { key, value }
+        | Type::GoMap { key, value } => {
             walk_type(key, f);
             walk_type(value, f);
         }

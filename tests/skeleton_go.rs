@@ -1,0 +1,218 @@
+//! The Go skeleton rules (stage 4 decision 4) on the invstock sample and
+//! on small programs: what the rules write and what they leave to the
+//! model. The `cargo check` of the sample's skeleton runs in CI
+//! (`convert --skeleton-only`).
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use rustport::frontend_go::extract_go;
+use rustport::skeleton;
+
+fn repo() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+fn rendered(src: &Path) -> (skeleton::Skeleton, skeleton::Rendered) {
+    let program = extract_go(src).unwrap();
+    let skeleton = skeleton::generate(&program, "probe");
+    let rendered = skeleton.render_alone();
+    (skeleton, rendered)
+}
+
+fn signature<'a>(s: &'a skeleton::Skeleton, id: &str) -> &'a str {
+    let slot = s
+        .slots
+        .iter()
+        .find(|slot| slot.id == id)
+        .unwrap_or_else(|| panic!("no slot {id}"));
+    slot.signature
+        .as_deref()
+        .unwrap_or_else(|| panic!("{id} has no signature: {:?}", slot.unmapped))
+}
+
+#[test]
+fn the_sample_skeleton_has_rule_types_and_signatures() {
+    let (s, r) = rendered(&repo().join("samples/go/invstock/src"));
+    assert!(s.is_go());
+    let ids: Vec<&str> = s.slots.iter().map(|slot| slot.id.as_str()).collect();
+    assert_eq!(ids.len(), 23, "{ids:?}");
+    // Every slot has a signature from the rules.
+    for slot in &s.slots {
+        assert!(slot.signature.is_some(), "{}: {:?}", slot.id, slot.unmapped);
+    }
+    assert_eq!(
+        signature(&s, "stock::parse_line"),
+        "pub fn parse_line(mut text: &str) -> Result<Movement, go::Error>"
+    );
+    assert_eq!(
+        signature(&s, "stock::Op::string"),
+        "pub fn string(&self) -> String"
+    );
+    assert_eq!(
+        signature(&s, "stock::LineError::unwrap"),
+        "pub fn unwrap(&self) -> Option<go::Error>"
+    );
+    // `var ErrX = errors.New(...)` is the runtime's sentinel, by the rules.
+    let sentinel = s
+        .slots
+        .iter()
+        .find(|slot| slot.id == "stock::err_insufficient")
+        .unwrap();
+    assert_eq!(
+        sentinel.rule_body.as_deref(),
+        Some(
+            "{\n    go::errors::sentinel(\"invstock/internal/stock.ErrInsufficient\", \"insufficient stock\")\n}"
+        )
+    );
+
+    let stock = &r.files["src/stock.rs"];
+    for want in [
+        "pub struct Op(pub i64);",
+        "pub const IN: Op = Op(0);",
+        "pub struct Movement {\n    pub op: Op,\n    pub item: String,\n    pub qty: i64,\n    pub price: f64,\n}",
+        "go::V::stringer(\"stock.Op\", Op::string(self), go::v(&self.0))",
+        "(\"items\", go::Value::plain(&self.items))",
+        "impl go::errors::ErrorValue for LineError {",
+        "\"*stock.LineError\".into()",
+    ] {
+        assert!(
+            stock.contains(want),
+            "src/stock.rs lacks {want:?}:\n{stock}"
+        );
+    }
+    let main = &r.files["src/main.rs"];
+    assert!(
+        main.contains("mod go;\nmod main_go;\nmod report;\nmod stock;\n"),
+        "{main}"
+    );
+    assert!(
+        main.contains("    main_go::main();\n    go::os::exit(0);\n"),
+        "{main}"
+    );
+    for (path, _) in skeleton::RUNTIME_GO {
+        assert!(r.files.contains_key(*path), "{path}");
+    }
+    assert!(!r.files.contains_key("src/thrown.rs"));
+}
+
+fn write_project(dir: &Path, files: &[(&str, &str)]) {
+    fs::create_dir_all(dir).unwrap();
+    fs::write(dir.join("go.mod"), "module probe\n\ngo 1.27\n").unwrap();
+    for (name, text) in files {
+        let path = dir.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+}
+
+#[test]
+fn interfaces_pointers_and_init_follow_the_rules() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    write_project(
+        &src,
+        &[(
+            "main.go",
+            r#"package main
+
+import "fmt"
+
+type Shape interface {
+	Area() float64
+	Scale(f float64)
+}
+
+type Sq struct{ side float64 }
+
+func (s Sq) Area() float64 { return s.side * s.side }
+
+func (s *Sq) Scale(f float64) { s.side *= f }
+
+type Key struct{ a int }
+
+var seen map[Key]int
+
+var count = 3
+
+func total(shapes []Shape) float64 {
+	t := 0.0
+	for _, s := range shapes {
+		t += s.Area()
+	}
+	return t
+}
+
+func grow(s Shape) { s.Scale(2) }
+
+func find(p *Sq) bool { return p == nil }
+
+func fresh() *Sq { return &Sq{side: 1} }
+
+func init() { count++ }
+
+func main() {
+	fmt.Println(total([]Shape{&Sq{2}}), seen, find(nil), fresh())
+	grow(&Sq{1})
+}
+"#,
+        )],
+    );
+    let (s, r) = rendered(&src);
+    let main_go = &r.files["src/main_go.rs"];
+    // A method with a pointer receiver in an implementing type takes
+    // `&mut self` in the trait; the others `&self`.
+    assert!(
+        main_go.contains(
+            "pub trait Shape {\n    fn area(&self) -> f64;\n    fn scale(&mut self, f: f64);\n}"
+        ),
+        "{main_go}"
+    );
+    assert_eq!(
+        signature(&s, "main_go::Sq::area"),
+        "fn area(&self) -> f64",
+        "methods of the trait are in its block"
+    );
+    assert!(s.slots.iter().any(
+        |slot| slot.id == "main_go::Sq::scale" && slot.owner.as_deref() == Some("Shape for Sq")
+    ),);
+    assert_eq!(
+        signature(&s, "main_go::total"),
+        "pub fn total(mut shapes: &[Box<dyn Shape>]) -> f64"
+    );
+    assert_eq!(
+        signature(&s, "main_go::grow"),
+        "pub fn grow(mut s: &mut dyn Shape)"
+    );
+    assert_eq!(signature(&s, "main_go::fresh"), "pub fn fresh() -> Sq");
+    // Compared with nil, a pointer is the model's (`Option`).
+    let find = s
+        .slots
+        .iter()
+        .find(|slot| slot.id == "main_go::find")
+        .unwrap();
+    assert!(find.signature.is_none());
+    assert!(
+        find.unmapped.as_deref().unwrap().contains("nil"),
+        "{find:?}"
+    );
+    // A map with a struct key is the model's; a changed package variable
+    // too.
+    let seen = s
+        .slots
+        .iter()
+        .find(|slot| slot.id == "main_go::seen")
+        .unwrap();
+    assert!(seen.signature.is_none(), "{seen:?}");
+    let count = s
+        .slots
+        .iter()
+        .find(|slot| slot.id == "main_go::count")
+        .unwrap();
+    assert!(count.signature.is_none(), "{count:?}");
+    let main = &r.files["src/main.rs"];
+    assert!(
+        main.contains("    main_go::init();\n    main_go::main();\n    go::os::exit(0);\n"),
+        "{main}"
+    );
+}

@@ -14,6 +14,7 @@ use crate::crate_check::{self, Origin};
 use crate::error::Error;
 use crate::exec::{self, CaseError, Env, Jail, RunError, Spec, Stdin};
 use crate::fsutil::{self, TREE_LIMITS};
+use crate::lang::Lang;
 use crate::outcome::{self, ExpectedError, Field, FileProblem, Mismatch};
 use crate::sample::{self, Case, Sample};
 use crate::sandbox::{self, Confinement, Isolation, Limits, Policy, Support};
@@ -143,10 +144,16 @@ pub fn prepare_original(sample: &Sample, isolation: Isolation) -> Result<Origina
     let confine = original_jail(isolation, &argv, &src, None, None)
         .confine(&[dir.path()])
         .map_err(|e| Error::failed(e.to_string()))?;
+    // A Go build gets the Go settings of every Go toolchain run, its caches
+    // in the build's own temporary folder.
+    let extra = match sample.lang {
+        Lang::Go => exec::go_env(&tmp),
+        _ => BTreeMap::new(),
+    };
     let spec = Spec {
         argv,
         cwd: dir.path().to_path_buf(),
-        env: Env::Clean(exec::case_env(&home, &tmp, &BTreeMap::new())),
+        env: Env::Clean(exec::case_env(&home, &tmp, &extra)),
         stdin: Stdin::Null,
         timeout: ORIGINAL_BUILD_TIMEOUT,
         output_cap: BUILD_OUTPUT_CAP,

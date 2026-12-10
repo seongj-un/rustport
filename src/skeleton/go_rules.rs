@@ -1,0 +1,1390 @@
+//! The skeleton rules for Go (stage 4 decision 4, `docs/convert-go.md`).
+//!
+//! - One Rust module per Go package (the files of a package share their
+//!   names), named after the package folder (`internal/stock` is `stock`;
+//!   the root `package main` is `main_go`). Model code names other
+//!   packages as Go does (`stock::new_ledger()`); the rules' signatures
+//!   use full paths (`crate::stock::Item`).
+//! - `int` is `i64`, `byte` `u8`, `rune` `i32`, `float64` `f64`, `string`
+//!   `String`, `[]T` `Vec<T>`, `[N]T` `[T; N]`, `map[K]V` `HashMap<K, V>`,
+//!   `error` `go::Error`.
+//! - Parameters: a string the function does not keep is `&str`; a slice
+//!   or map is `&[T]` / `&HashMap` when the function only reads it, `&mut`
+//!   when it changes elements, and by value when it appends to, returns,
+//!   stores or rebinds it (the frontend's `owned`); a struct is `&T`
+//!   unless the function changes or keeps it; a pointer `*T` is `&mut T`
+//!   when the function changes the value, else `&T`, and the model's when
+//!   the body compares it with nil. Parameters are `mut`, as Go's are.
+//! - `(T, error)` returns `Result<T, go::Error>`, `error` alone
+//!   `Result<(), go::Error>` (`Unwrap() error` gives `Option<go::Error>`);
+//!   a pointer return is the owned value when the function makes it on
+//!   the spot (`return &T{...}`), else the model's.
+//! - A struct whose fields the rules can type is declared; value
+//!   receivers are `&self`, pointer receivers `&mut self`, except
+//!   `Error`, `String`, `Unwrap` and `Is`, which implement the runtime's
+//!   traits and take `&self`. A defined type (`type Op int`) is a newtype
+//!   `Op(pub i64)`. The rules write `go::Value` (how `fmt` prints it,
+//!   through `String()` or `Error()` with a value receiver) and, for a
+//!   type with `Error() string`, `go::errors::ErrorValue`.
+//! - A project interface is a trait; the types whose methods match it by
+//!   name and types implement it in an `impl Trait for T` block of their
+//!   own. A trait method takes `&mut self` when an implementing type has
+//!   it with a pointer receiver, else `&self`. Its values are
+//!   `Box<dyn Trait>`; a parameter is `&dyn Trait` (`&mut dyn` when a
+//!   method of it takes `&mut self`).
+//! - A constant with a literal value is written by the rules; `var ErrX =
+//!   errors.New("...")` is a function returning the runtime's sentinel,
+//!   the same value every time, so `errors.Is` finds it; any other
+//!   package variable is the model's.
+//! - `func main` is `pub fn main()`; `src/main.rs` runs every package's
+//!   `init` functions (imported packages first), then `main`, then exits
+//!   with 0.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+
+use super::{GoEntry, RESERVED_MODULES, RustModule, Skeleton, Slot, SlotKind, names};
+use crate::ir::{self, Item, Method, Param, Program, Type};
+
+/// Module names of the Go crate's own files (`src/go.rs`).
+const RESERVED_GO_MODULES: &[&str] = &["go"];
+
+/// Methods that implement the runtime's traits (`fmt`'s printing,
+/// `errors`) take `&self` whatever their receiver.
+const SHARED_RECEIVER: &[&str] = &["Error", "String", "Unwrap", "Is"];
+
+#[derive(Debug, Clone, PartialEq)]
+enum Kind {
+    Struct,
+    /// A defined type (`type Op int`): a newtype over the Rust type.
+    Defined(String),
+    /// `type A = B`.
+    Alias(String),
+    /// A trait; whether one of its methods takes `&mut self`.
+    Trait(bool),
+    /// The model writes it.
+    Model(String),
+}
+
+#[derive(Debug, Clone)]
+struct TypeInfo {
+    /// The package folder.
+    pkg: String,
+    rust: String,
+    /// `stock.Item`, as `%T` writes it.
+    go_name: String,
+    kind: Kind,
+    copy: bool,
+    default: bool,
+    printable: bool,
+    /// Has a trait object field (no derives).
+    dynamic: bool,
+}
+
+struct Pkg {
+    module: String,
+    name: String,
+    path: String,
+}
+
+type Key = (String, String);
+
+struct Gen<'p> {
+    program: &'p Program,
+    /// Package folder to its package.
+    pkgs: BTreeMap<String, Pkg>,
+    /// Source file to package folder.
+    file_pkg: BTreeMap<String, String>,
+    /// (declaring file, Go name) of every project type.
+    types: BTreeMap<Key, TypeInfo>,
+    /// (package folder, Go name) to the Rust name of functions and
+    /// package-level constants and variables.
+    values: BTreeMap<Key, String>,
+    /// Type to the interfaces it implements.
+    impls: BTreeMap<Key, Vec<Key>>,
+    /// Trait to the methods that take `&mut self` in it.
+    trait_mut: BTreeMap<Key, BTreeSet<String>>,
+    notes: Vec<String>,
+}
+
+pub(super) fn generate(program: &Program, package: &str) -> Skeleton {
+    let mut g = Gen::new(program);
+    g.declare_types();
+    g.match_interfaces();
+    g.name_values();
+    let order = g.package_order();
+    let mut modules = Vec::new();
+    let mut slots = Vec::new();
+    for dir in &order {
+        let (module, module_slots) = g.package(dir);
+        modules.push(module);
+        slots.extend(module_slots);
+    }
+    for u in &program.unsupported {
+        g.notes.push(format!(
+            "{}:{}: 지원하지 않는 구문({}): {}",
+            u.file, u.line, u.construct, u.excerpt
+        ));
+    }
+    let mut inits = Vec::new();
+    for dir in &order {
+        for module in g.files_of(dir) {
+            for item in &module.items {
+                if let Item::Function(f) = item
+                    && f.name == "init"
+                {
+                    let rust = &g.values[&(dir.clone(), format!("init@{}", module.file))];
+                    inits.push(format!("{}::{rust}", g.pkgs[dir].module));
+                }
+            }
+        }
+    }
+    let entry = program.entry.as_ref().and_then(|file| {
+        let dir = g.file_pkg.get(file)?;
+        let has_main = g.files_of(dir).iter().any(|m| {
+            m.items
+                .iter()
+                .any(|i| matches!(i, Item::Function(f) if f.name == "main"))
+        });
+        has_main.then(|| g.pkgs[dir].module.clone())
+    });
+    if entry.is_none() {
+        g.notes.push(
+            "package main의 main 함수가 없습니다: src/main.rs는 아무것도 하지 않고 끝납니다".into(),
+        );
+    }
+    Skeleton {
+        package: package.to_string(),
+        modules,
+        slots,
+        notes: g.notes,
+        thrown: String::new(),
+        impl_generics: BTreeMap::new(),
+        python: None,
+        c: None,
+        go: Some(GoEntry {
+            module: entry,
+            inits,
+        }),
+        references: BTreeMap::new(),
+        includes: BTreeMap::new(),
+    }
+}
+
+/// `int` is `i64`, `uint8` `u8`, `rune` `i32` (linux/amd64 widths).
+fn int_name(bits: u8, signed: bool) -> String {
+    format!("{}{bits}", if signed { "i" } else { "u" })
+}
+
+/// The runtime's type for a standard library type.
+fn runtime_ty(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "os.FileMode" | "io/fs.FileMode" => "go::os::FileMode",
+        "os.File" => "go::os::File",
+        "strings.Builder" => "go::strings::Builder",
+        "strings.Reader" => "go::strings::Reader",
+        _ => return None,
+    })
+}
+
+/// The Go text of a `errors.New("...")` initializer's message.
+fn errors_new_text(source: &str) -> Option<String> {
+    let at = source.find("errors.New(")?;
+    let rest = source[at + "errors.New(".len()..].trim_start();
+    let mut chars = rest.chars();
+    let quote = chars.next()?;
+    let mut text = String::new();
+    match quote {
+        '`' => {
+            for c in chars.by_ref() {
+                if c == '`' {
+                    break;
+                }
+                text.push(c);
+            }
+        }
+        '"' => loop {
+            match chars.next()? {
+                '"' => break,
+                '\\' => match chars.next()? {
+                    'n' => text.push('\n'),
+                    't' => text.push('\t'),
+                    '\\' => text.push('\\'),
+                    '"' => text.push('"'),
+                    _ => return None,
+                },
+                c => text.push(c),
+            }
+        },
+        _ => return None,
+    }
+    chars.as_str().trim_start().starts_with(')').then_some(text)
+}
+
+impl<'p> Gen<'p> {
+    fn new(program: &'p Program) -> Gen<'p> {
+        let mut pkgs = BTreeMap::new();
+        let mut file_pkg = BTreeMap::new();
+        let mut used = BTreeSet::new();
+        for module in &program.modules {
+            let Some(p) = &module.package else { continue };
+            file_pkg.insert(module.file.clone(), p.dir.clone());
+            if pkgs.contains_key(&p.dir) {
+                continue;
+            }
+            let base = if p.dir == "." {
+                p.name.clone()
+            } else {
+                p.dir.rsplit('/').next().unwrap_or(&p.dir).to_string()
+            };
+            let mut name = names::snake_plain(&base);
+            if RESERVED_MODULES.contains(&name.as_str())
+                || RESERVED_GO_MODULES.contains(&name.as_str())
+                || !names::is_plain_ident(&name)
+            {
+                name = format!("{name}_go");
+            }
+            let name = names::unique(name, |n| used.contains(n));
+            used.insert(name.clone());
+            pkgs.insert(
+                p.dir.clone(),
+                Pkg {
+                    module: name,
+                    name: p.name.clone(),
+                    path: p.path.clone(),
+                },
+            );
+        }
+        Gen {
+            program,
+            pkgs,
+            file_pkg,
+            types: BTreeMap::new(),
+            values: BTreeMap::new(),
+            impls: BTreeMap::new(),
+            trait_mut: BTreeMap::new(),
+            notes: Vec::new(),
+        }
+    }
+
+    fn files_of(&self, dir: &str) -> Vec<&'p ir::Module> {
+        self.program
+            .modules
+            .iter()
+            .filter(|m| self.file_pkg.get(&m.file).map(String::as_str) == Some(dir))
+            .collect()
+    }
+
+    /// Packages with the packages they import first.
+    fn package_order(&self) -> Vec<String> {
+        fn visit(g: &Gen<'_>, dir: &str, done: &mut Vec<String>, seen: &mut BTreeSet<String>) {
+            if !seen.insert(dir.to_string()) {
+                return;
+            }
+            for module in g.files_of(dir) {
+                for import in &module.imports {
+                    if let Some(dep) = &import.file
+                        && g.pkgs.contains_key(dep)
+                    {
+                        visit(g, dep, done, seen);
+                    }
+                }
+            }
+            done.push(dir.to_string());
+        }
+        let mut done = Vec::new();
+        let mut seen = BTreeSet::new();
+        for dir in self.pkgs.keys() {
+            visit(self, dir, &mut done, &mut seen);
+        }
+        done
+    }
+
+    /// A project type's Rust path from package `here`.
+    fn path(&self, info: &TypeInfo, here: &str) -> String {
+        if info.pkg == here {
+            info.rust.clone()
+        } else {
+            format!("crate::{}::{}", self.pkgs[&info.pkg].module, info.rust)
+        }
+    }
+
+    fn info(&self, ty: &Type) -> Option<&TypeInfo> {
+        match ty {
+            Type::Named { name, file, args } if args.is_empty() => {
+                self.types.get(&(file.clone(), name.clone()))
+            }
+            _ => None,
+        }
+    }
+
+    /// The Rust type of a value of `ty` (a field, an element, a return).
+    fn value_ty(&self, ty: &Type, here: &str) -> Result<String, String> {
+        match ty {
+            Type::GoInt { bits, signed, .. } => Ok(int_name(*bits, *signed)),
+            Type::GoFloat { bits } => Ok(if *bits == 32 { "f32" } else { "f64" }.into()),
+            Type::Boolean => Ok("bool".into()),
+            Type::String => Ok("String".into()),
+            Type::Error => Ok("go::Error".into()),
+            Type::GoSlice { element } => Ok(format!("Vec<{}>", self.value_ty(element, here)?)),
+            Type::GoArray { element, len } => {
+                Ok(format!("[{}; {len}]", self.value_ty(element, here)?))
+            }
+            Type::GoMap { key, value } => {
+                if !self.hashable(key) {
+                    return Err(
+                        "정수, 문자열, bool이 아닌 키의 map(Rust에서 해시할 수 없음)".into(),
+                    );
+                }
+                Ok(format!(
+                    "HashMap<{}, {}>",
+                    self.value_ty(key, here)?,
+                    self.value_ty(value, here)?
+                ))
+            }
+            Type::Named { name, args, .. } => {
+                if !args.is_empty() {
+                    return Err(format!("제네릭 타입 {name}"));
+                }
+                let info = self
+                    .info(ty)
+                    .ok_or_else(|| format!("알 수 없는 타입 {name}"))?;
+                match &info.kind {
+                    Kind::Trait(_) => Ok(format!("Box<dyn {}>", self.path(info, here))),
+                    Kind::Model(_) => Err(format!("모델이 정하는 타입 {}", info.go_name)),
+                    _ => Ok(self.path(info, here)),
+                }
+            }
+            Type::Runtime { name, .. } => runtime_ty(name)
+                .map(str::to_string)
+                .ok_or_else(|| format!("런타임에 없는 표준 타입 {name}")),
+            Type::GoPointer { .. } => Err("포인터 값: 소유권을 모델이 정합니다".into()),
+            Type::Any => Err("interface{}(any)".into()),
+            Type::Function { .. } => Err("함수 값".into()),
+            Type::TypeParam { .. } => Err("타입 매개변수".into()),
+            other => Err(format!("규칙으로 옮기지 못하는 타입({other:?})")),
+        }
+    }
+
+    /// A parameter's Rust type (see the module comment).
+    fn param_ty(&self, p: &Param, here: &str) -> Result<String, String> {
+        let ty = &p.ty;
+        match ty {
+            Type::String => Ok(if p.owned { "String" } else { "&str" }.into()),
+            Type::GoSlice { element } => {
+                let e = self.value_ty(element, here)?;
+                Ok(if p.owned {
+                    format!("Vec<{e}>")
+                } else if p.mutated {
+                    format!("&mut [{e}]")
+                } else {
+                    format!("&[{e}]")
+                })
+            }
+            Type::GoMap { .. } => {
+                let m = self.value_ty(ty, here)?;
+                Ok(if p.owned {
+                    m
+                } else if p.mutated {
+                    format!("&mut {m}")
+                } else {
+                    format!("&{m}")
+                })
+            }
+            Type::GoPointer { target } => {
+                if p.null_checked {
+                    return Err("본문이 nil과 비교하므로 없을 수 있습니다(`Option`)".into());
+                }
+                match target.as_ref() {
+                    Type::Runtime { name, .. } if name == "os.File" => {
+                        Ok("&mut go::os::File".into())
+                    }
+                    Type::Named { .. } => {
+                        let info = self.info(target).ok_or("알 수 없는 타입")?;
+                        if matches!(info.kind, Kind::Trait(_)) {
+                            return Err("인터페이스의 포인터".into());
+                        }
+                        let inner = self.value_ty(target, here)?;
+                        Ok(if p.mutated {
+                            format!("&mut {inner}")
+                        } else {
+                            format!("&{inner}")
+                        })
+                    }
+                    _ => Err("기본 타입이나 포인터를 가리키는 포인터: 모델이 정합니다".into()),
+                }
+            }
+            Type::Named { .. } => {
+                let info = self.info(ty).ok_or("제네릭이거나 알 수 없는 타입")?;
+                match &info.kind {
+                    Kind::Trait(mutates) => Ok(format!(
+                        "&{}dyn {}",
+                        if *mutates { "mut " } else { "" },
+                        self.path(info, here)
+                    )),
+                    Kind::Model(_) => Err(format!("모델이 정하는 타입 {}", info.go_name)),
+                    _ => {
+                        let v = self.path(info, here);
+                        Ok(if info.copy || p.owned || p.mutated {
+                            v
+                        } else {
+                            format!("&{v}")
+                        })
+                    }
+                }
+            }
+            Type::Runtime { name, .. } if name == "io.Writer" => {
+                Ok("&mut dyn go::io::Writer".into())
+            }
+            Type::Runtime { name, .. } if name == "io.Reader" => {
+                Ok("&mut dyn go::io::Reader".into())
+            }
+            Type::Error => Ok(if p.null_checked {
+                "Option<go::Error>"
+            } else {
+                "&go::Error"
+            }
+            .into()),
+            _ => self.value_ty(ty, here),
+        }
+    }
+
+    /// ` -> T` of a function (empty for none).
+    fn returns(
+        &self,
+        f: &ir::Function,
+        here: &str,
+        method: Option<&str>,
+    ) -> Result<String, String> {
+        let one = |t: &Type| -> Result<String, String> {
+            match t {
+                Type::GoPointer { target } if f.returns_fresh => self.value_ty(target, here),
+                Type::GoPointer { .. } => {
+                    Err("포인터를 돌려주는 함수: 소유권을 모델이 정합니다".into())
+                }
+                _ => self.value_ty(t, here),
+            }
+        };
+        Ok(match &f.returns {
+            Type::Void => String::new(),
+            Type::Error if method == Some("Unwrap") => " -> Option<go::Error>".into(),
+            Type::Error => " -> Result<(), go::Error>".into(),
+            Type::Tuple { elements } => {
+                let Some((last, rest)) = elements.split_last() else {
+                    return Ok(String::new());
+                };
+                if matches!(last, Type::Error) {
+                    let parts = rest.iter().map(one).collect::<Result<Vec<_>, _>>()?;
+                    let ok = match parts.as_slice() {
+                        [] => "()".to_string(),
+                        [one] => one.clone(),
+                        many => format!("({})", many.join(", ")),
+                    };
+                    format!(" -> Result<{ok}, go::Error>")
+                } else {
+                    let parts = elements.iter().map(one).collect::<Result<Vec<_>, _>>()?;
+                    format!(" -> ({})", parts.join(", "))
+                }
+            }
+            t => format!(" -> {}", one(t)?),
+        })
+    }
+
+    /// A function's signature: `{vis}fn name(receiver, params) -> ret`.
+    fn signature(
+        &self,
+        f: &ir::Function,
+        rust: &str,
+        here: &str,
+        receiver: Option<&str>,
+        vis: &str,
+    ) -> Result<String, String> {
+        if !f.type_params.is_empty() {
+            return Err("제네릭 함수: 시그니처를 모델이 정합니다".into());
+        }
+        let mut params: Vec<String> = receiver.map(str::to_string).into_iter().collect();
+        let mut used = BTreeSet::new();
+        for (i, p) in f.params.iter().enumerate() {
+            let ty = self
+                .param_ty(p, here)
+                .map_err(|why| format!("매개변수 {}: {why}", p.name))?;
+            let name = if p.name.is_empty() || p.name == "_" {
+                format!("_arg{i}")
+            } else {
+                names::value(names::snake(&p.name))
+            };
+            let name = names::unique(name, |n| used.contains(n));
+            used.insert(name.clone());
+            params.push(format!("mut {name}: {ty}"));
+        }
+        let method = receiver.map(|_| f.name.as_str());
+        let ret = self
+            .returns(f, here, method)
+            .map_err(|why| format!("반환 타입: {why}"))?;
+        Ok(format!("{vis}fn {rust}({}){ret}", params.join(", ")))
+    }
+
+    fn receiver(m: &Method) -> &'static str {
+        if m.mutates_this && !SHARED_RECEIVER.contains(&m.function.name.as_str()) {
+            "&mut self"
+        } else {
+            "&self"
+        }
+    }
+
+    /// Every project type, then which the rules can declare (until no
+    /// more can be added), then which print and default.
+    fn declare_types(&mut self) {
+        let program = self.program;
+        let mut taken: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for module in &program.modules {
+            let Some(dir) = self.file_pkg.get(&module.file).cloned() else {
+                continue;
+            };
+            for item in &module.items {
+                if !matches!(
+                    item,
+                    Item::Class(_) | Item::TypeAlias(_) | Item::Interface(_)
+                ) {
+                    continue;
+                }
+                let used = taken.entry(dir.clone()).or_default();
+                let rust = names::unique(names::pascal(item.name()), |n| used.contains(n));
+                used.insert(rust.clone());
+                self.types.insert(
+                    (module.file.clone(), item.name().to_string()),
+                    TypeInfo {
+                        pkg: dir.clone(),
+                        rust,
+                        go_name: format!("{}.{}", self.pkgs[&dir].name, item.name()),
+                        kind: Kind::Model(String::new()),
+                        copy: false,
+                        default: false,
+                        printable: false,
+                        dynamic: false,
+                    },
+                );
+            }
+        }
+        loop {
+            let mut added = false;
+            for module in &program.modules {
+                for item in &module.items {
+                    let key = (module.file.clone(), item.name().to_string());
+                    let Some(info) = self.types.get(&key) else {
+                        continue;
+                    };
+                    if !matches!(info.kind, Kind::Model(_)) {
+                        continue;
+                    }
+                    let here = info.pkg.clone();
+                    let kind = match item {
+                        Item::Class(c) if c.type_params.is_empty() => c
+                            .fields
+                            .iter()
+                            .all(|f| self.value_ty(&f.ty, &here).is_ok())
+                            .then_some(Kind::Struct),
+                        Item::TypeAlias(t) if t.type_params.is_empty() => {
+                            self.value_ty(&t.ty, &here).ok().map(|rust| {
+                                if t.defined {
+                                    Kind::Defined(rust)
+                                } else {
+                                    Kind::Alias(rust)
+                                }
+                            })
+                        }
+                        Item::Interface(i) if i.type_params.is_empty() && !i.methods.is_empty() => {
+                            i.methods
+                                .iter()
+                                .all(|m| {
+                                    self.signature(&m.function, "m", &here, Some("&self"), "")
+                                        .is_ok()
+                                })
+                                .then_some(Kind::Trait(false))
+                        }
+                        _ => None,
+                    };
+                    if let Some(kind) = kind {
+                        let copy = matches!(item, Item::TypeAlias(t) if t.defined
+                            && matches!(t.ty, Type::GoInt { .. } | Type::GoFloat { .. } | Type::Boolean));
+                        let info = self.types.get_mut(&key).expect("listed above");
+                        info.kind = kind;
+                        info.copy = copy;
+                        added = true;
+                    }
+                }
+            }
+            if !added {
+                break;
+            }
+        }
+        // Printing, `Default` and trait object fields, to a fixed point.
+        loop {
+            let mut changed = false;
+            for module in &program.modules {
+                for item in &module.items {
+                    let key = (module.file.clone(), item.name().to_string());
+                    let Some(info) = self.types.get(&key) else {
+                        continue;
+                    };
+                    let tys: Vec<&Type> = match (item, &info.kind) {
+                        (Item::Class(c), Kind::Struct) => c.fields.iter().map(|f| &f.ty).collect(),
+                        (Item::TypeAlias(t), Kind::Defined(_) | Kind::Alias(_)) => vec![&t.ty],
+                        _ => continue,
+                    };
+                    let printable = tys.iter().all(|t| self.printable(t));
+                    let default = tys.iter().all(|t| self.defaults(t));
+                    let dynamic = tys.iter().any(|t| self.dynamic(t));
+                    let info = self.types.get_mut(&key).expect("listed above");
+                    if (info.printable, info.default, info.dynamic) != (printable, default, dynamic)
+                    {
+                        info.printable = printable;
+                        info.default = default;
+                        info.dynamic = dynamic;
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        for module in &program.modules {
+            for item in &module.items {
+                let key = (module.file.clone(), item.name().to_string());
+                let Some(info) = self.types.get(&key) else {
+                    continue;
+                };
+                if !matches!(info.kind, Kind::Model(_)) {
+                    continue;
+                }
+                let why = match item {
+                    Item::Class(c) if !c.type_params.is_empty() => "제네릭 구조체".to_string(),
+                    Item::Class(c) => {
+                        let fields: Vec<String> = c
+                            .fields
+                            .iter()
+                            .filter_map(|f| {
+                                self.value_ty(&f.ty, &info.pkg)
+                                    .err()
+                                    .map(|why| format!("{}: {why}", f.name))
+                            })
+                            .collect();
+                        format!("규칙으로 옮기지 못하는 필드({})", fields.join(", "))
+                    }
+                    Item::Interface(i) if i.methods.is_empty() => "메서드가 없는 인터페이스".into(),
+                    Item::Interface(_) => "규칙으로 옮기지 못하는 메서드가 있는 인터페이스".into(),
+                    _ => "규칙으로 옮기지 못하는 타입".into(),
+                };
+                self.notes.push(format!(
+                    "{}: {} (Rust {})는 모델이 정합니다: {why}",
+                    module.file,
+                    item.name(),
+                    info.rust
+                ));
+                self.types.get_mut(&key).expect("listed above").kind = Kind::Model(why);
+            }
+        }
+    }
+
+    /// A map key the rules can write: the derives of a defined type over
+    /// an integer, string or bool include `Eq` and `Hash`.
+    fn hashable(&self, ty: &Type) -> bool {
+        match ty {
+            Type::GoInt { .. } | Type::String | Type::Boolean => true,
+            Type::Named { .. } => self.info(ty).is_some_and(|i| match &i.kind {
+                Kind::Defined(inner) | Kind::Alias(inner) => {
+                    inner == "String" || inner == "bool" || inner.starts_with(['i', 'u'])
+                }
+                _ => false,
+            }),
+            _ => false,
+        }
+    }
+
+    fn printable(&self, ty: &Type) -> bool {
+        match ty {
+            Type::GoInt { .. }
+            | Type::GoFloat { .. }
+            | Type::Boolean
+            | Type::String
+            | Type::Error => true,
+            Type::GoSlice { element } | Type::GoArray { element, .. } => self.printable(element),
+            Type::GoMap { key, value } => self.printable(key) && self.printable(value),
+            Type::Named { .. } => self.info(ty).is_some_and(|i| i.printable),
+            _ => false,
+        }
+    }
+
+    fn defaults(&self, ty: &Type) -> bool {
+        match ty {
+            Type::GoInt { .. }
+            | Type::GoFloat { .. }
+            | Type::Boolean
+            | Type::String
+            | Type::GoSlice { .. }
+            | Type::GoMap { .. } => true,
+            Type::GoArray { element, len } => *len <= 32 && self.defaults(element),
+            Type::Named { .. } => self
+                .info(ty)
+                .is_some_and(|i| i.default && !matches!(i.kind, Kind::Trait(_))),
+            Type::Runtime { name, .. } => name == "strings.Builder" || name == "os.FileMode",
+            _ => false,
+        }
+    }
+
+    fn dynamic(&self, ty: &Type) -> bool {
+        match ty {
+            Type::GoSlice { element } | Type::GoArray { element, .. } => self.dynamic(element),
+            Type::GoMap { key, value } => self.dynamic(key) || self.dynamic(value),
+            Type::Named { .. } => self
+                .info(ty)
+                .is_some_and(|i| i.dynamic || matches!(i.kind, Kind::Trait(_))),
+            Type::Runtime { name, .. } => name == "os.File",
+            _ => false,
+        }
+    }
+
+    /// The methods of a project type.
+    fn methods_of(item: &Item) -> &[Method] {
+        match item {
+            Item::Class(c) => &c.methods,
+            Item::TypeAlias(t) => &t.methods,
+            _ => &[],
+        }
+    }
+
+    /// Which declared types implement which traits: every method of the
+    /// interface is there with the same parameter and result types.
+    fn match_interfaces(&mut self) {
+        let program = self.program;
+        let mut traits: Vec<(Key, &ir::Interface)> = Vec::new();
+        for module in &program.modules {
+            for item in &module.items {
+                if let Item::Interface(i) = item {
+                    let key = (module.file.clone(), i.name.clone());
+                    if matches!(self.types.get(&key).map(|t| &t.kind), Some(Kind::Trait(_))) {
+                        traits.push((key, i));
+                    }
+                }
+            }
+        }
+        let mut mutates: BTreeMap<Key, bool> = BTreeMap::new();
+        for module in &program.modules {
+            for item in &module.items {
+                let key = (module.file.clone(), item.name().to_string());
+                let declared = self
+                    .types
+                    .get(&key)
+                    .is_some_and(|t| matches!(t.kind, Kind::Struct | Kind::Defined(_)));
+                if !declared {
+                    continue;
+                }
+                let methods = Self::methods_of(item);
+                for (trait_key, iface) in &traits {
+                    let all = iface.methods.iter().all(|want| {
+                        methods.iter().any(|m| {
+                            m.function.name == want.function.name
+                                && m.function.returns == want.function.returns
+                                && m.function.params.len() == want.function.params.len()
+                                && m.function
+                                    .params
+                                    .iter()
+                                    .zip(&want.function.params)
+                                    .all(|(a, b)| a.ty == b.ty)
+                        })
+                    });
+                    if !all {
+                        continue;
+                    }
+                    self.impls
+                        .entry(key.clone())
+                        .or_default()
+                        .push(trait_key.clone());
+                    let changing = self.trait_mut.entry(trait_key.clone()).or_default();
+                    for m in methods {
+                        if Self::receiver(m) == "&mut self"
+                            && iface
+                                .methods
+                                .iter()
+                                .any(|w| w.function.name == m.function.name)
+                        {
+                            changing.insert(m.function.name.clone());
+                        }
+                    }
+                    let any_mut = !changing.is_empty();
+                    *mutates.entry(trait_key.clone()).or_default() |= any_mut;
+                }
+            }
+        }
+        for (key, m) in mutates {
+            if let Some(info) = self.types.get_mut(&key) {
+                info.kind = Kind::Trait(m);
+            }
+        }
+    }
+
+    /// A trait method's receiver: `&mut self` when the method has a
+    /// pointer receiver in a type that implements the trait.
+    fn trait_receiver(&self, trait_key: &Key, method: &str) -> &'static str {
+        if self
+            .trait_mut
+            .get(trait_key)
+            .is_some_and(|names| names.contains(method))
+        {
+            "&mut self"
+        } else {
+            "&self"
+        }
+    }
+
+    /// Rust names of functions, constants and variables, per package.
+    fn name_values(&mut self) {
+        let mut used: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for module in &self.program.modules {
+            let Some(dir) = self.file_pkg.get(&module.file).cloned() else {
+                continue;
+            };
+            let used = used.entry(dir.clone()).or_default();
+            for item in &module.items {
+                let (key, rust) = match item {
+                    // Each file may have its own `init`.
+                    Item::Function(f) if f.name == "init" => {
+                        (format!("init@{}", module.file), "init".to_string())
+                    }
+                    Item::Function(f) => (f.name.clone(), names::value(names::snake(&f.name))),
+                    Item::Const(c) if Self::rule_constant(c) => {
+                        (c.name.clone(), names::screaming(&c.name))
+                    }
+                    Item::Const(c) => (c.name.clone(), names::value(names::snake(&c.name))),
+                    _ => continue,
+                };
+                let rust = names::unique(rust, |n| used.contains(n));
+                used.insert(rust.clone());
+                self.values.insert((dir.clone(), key), rust);
+            }
+        }
+    }
+
+    /// A constant the rules may write as a Rust `const` (a literal value
+    /// no code changes).
+    fn rule_constant(c: &ir::Const) -> bool {
+        !c.mutated && c.literal.is_some()
+    }
+
+    /// The Rust type and value of a literal constant.
+    fn constant(&self, c: &ir::Const, here: &str) -> Option<(String, String)> {
+        let literal = c.literal.as_ref()?;
+        match (&c.ty, literal) {
+            (Type::String, serde_json::Value::String(s)) => Some(("&str".into(), format!("{s:?}"))),
+            (Type::Boolean, serde_json::Value::Bool(b)) => Some(("bool".into(), b.to_string())),
+            (Type::GoFloat { .. }, serde_json::Value::Number(n)) => {
+                let ty = self.value_ty(&c.ty, here).ok()?;
+                Some((ty, format!("{:?}", n.as_f64()?)))
+            }
+            (Type::GoInt { bits, signed, .. }, serde_json::Value::Number(n)) => {
+                let fits = match (bits, signed) {
+                    (64, true) => n.as_i64().is_some(),
+                    (64, false) => n.as_u64().is_some(),
+                    (b, true) => n.as_i64().is_some_and(|v| v.unsigned_abs() < 1 << (b - 1)),
+                    (b, false) => n.as_u64().is_some_and(|v| v < 1 << b),
+                };
+                fits.then(|| (int_name(*bits, *signed), n.to_string()))
+            }
+            (Type::Named { .. }, serde_json::Value::Number(n)) => {
+                let info = self.info(&c.ty)?;
+                match &info.kind {
+                    Kind::Defined(inner) if info.copy && inner.starts_with('i') => Some((
+                        self.path(info, here),
+                        format!("{}({})", self.path(info, here), n.as_i64()?),
+                    )),
+                    Kind::Defined(inner) if info.copy && inner.starts_with('f') => Some((
+                        self.path(info, here),
+                        format!("{}({:?})", self.path(info, here), n.as_f64()?),
+                    )),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+}
+
+/// What one package's module is made of while it is written.
+struct Out {
+    header: String,
+    slots: Vec<Slot>,
+}
+
+impl Gen<'_> {
+    #[allow(clippy::too_many_arguments)]
+    fn slot(
+        &self,
+        module: &str,
+        file: &ir::Module,
+        owner: Option<(String, String)>,
+        rust: String,
+        go_name: String,
+        kind: SlotKind,
+        signature: Result<String, String>,
+        snippet: &ir::Snippet,
+        f: Option<&ir::Function>,
+        rule_body: Option<String>,
+    ) -> Slot {
+        let id = match &owner {
+            Some((ty, _)) => format!("{module}::{ty}::{rust}"),
+            None => format!("{module}::{rust}"),
+        };
+        let file_modes = f.map(|f| f.file_modes.clone()).unwrap_or_default();
+        let (signature, unmapped) = match signature {
+            Ok(s) => (Some(s), None),
+            Err(why) => (None, Some(why)),
+        };
+        Slot {
+            id,
+            module: module.to_string(),
+            ts_file: snippet.file.clone().unwrap_or_else(|| file.file.clone()),
+            owner: owner.map(|(_, block)| block),
+            name: rust,
+            ts_name: go_name,
+            kind,
+            signature,
+            unmapped,
+            ts_source: snippet.source.clone(),
+            writes_files: !file_modes.is_empty(),
+            file_modes,
+            rule_body,
+        }
+    }
+
+    /// The Rust module of a Go package and its slots.
+    fn package(&self, dir: &str) -> (RustModule, Vec<Slot>) {
+        let pkg = &self.pkgs[dir];
+        let files = self.files_of(dir);
+        let names: Vec<&str> = files.iter().map(|m| m.file.as_str()).collect();
+        let mut header = format!(
+            "//! Converted from Go package `{}` ({}) by rustport.\n\nuse std::collections::HashMap;\n\nuse crate::go;\n",
+            pkg.path,
+            names.join(", ")
+        );
+        let mut imported = BTreeSet::new();
+        for module in &files {
+            for import in &module.imports {
+                if let Some(dep) = &import.file
+                    && dep != dir
+                    && let Some(p) = self.pkgs.get(dep)
+                {
+                    imported.insert(p.module.clone());
+                }
+            }
+        }
+        for m in imported {
+            let _ = writeln!(header, "use crate::{m};");
+        }
+        let mut out = Out {
+            header,
+            slots: Vec::new(),
+        };
+        for module in &files {
+            for item in &module.items {
+                self.item(dir, module, item, &mut out);
+            }
+        }
+        (
+            RustModule {
+                name: pkg.module.clone(),
+                ts_file: files.first().map(|m| m.file.clone()).unwrap_or_default(),
+                header: out.header,
+                has_init: false,
+            },
+            out.slots,
+        )
+    }
+
+    fn item(&self, dir: &str, module: &ir::Module, item: &Item, out: &mut Out) {
+        let rust_mod = self.pkgs[dir].module.clone();
+        let key = (module.file.clone(), item.name().to_string());
+        match item {
+            Item::Function(f) => {
+                let lookup = if f.name == "init" {
+                    format!("init@{}", module.file)
+                } else {
+                    f.name.clone()
+                };
+                let rust = self.values[&(dir.to_string(), lookup)].clone();
+                let signature =
+                    if (f.name == "main" && self.pkgs[dir].name == "main") || f.name == "init" {
+                        Ok(format!("pub fn {rust}()"))
+                    } else {
+                        self.signature(f, &rust, dir, None, "pub ")
+                    };
+                out.slots.push(self.slot(
+                    &rust_mod,
+                    module,
+                    None,
+                    rust,
+                    f.name.clone(),
+                    SlotKind::Function,
+                    signature,
+                    &f.snippet,
+                    Some(f),
+                    None,
+                ));
+            }
+            Item::Const(c) => self.constant_item(dir, module, c, out),
+            Item::Class(_) | Item::TypeAlias(_) | Item::Interface(_) => {
+                let info = &self.types[&key];
+                match &info.kind {
+                    Kind::Model(why) => {
+                        let _ = write!(
+                            out.header,
+                            "\n// Go `type {}` (Rust `{}`) is written with the functions: {why}\n",
+                            item.name(),
+                            info.rust
+                        );
+                        // Its methods are the model's too, as free slots.
+                        for m in Self::methods_of(item) {
+                            let rust = format!(
+                                "{}_{}",
+                                names::snake(&info.rust),
+                                names::snake(&m.function.name)
+                            );
+                            out.slots.push(self.slot(
+                                &rust_mod,
+                                module,
+                                None,
+                                rust,
+                                format!("{}.{}", item.name(), m.function.name),
+                                SlotKind::Method,
+                                Err(format!("모델이 정하는 타입 {}의 메서드", item.name())),
+                                &m.function.snippet,
+                                Some(&m.function),
+                                None,
+                            ));
+                        }
+                    }
+                    Kind::Trait(_) => self.trait_decl(dir, &key, item, &info.rust, out),
+                    Kind::Alias(rust) => {
+                        let _ = write!(
+                            out.header,
+                            "\n/// Go `type {} = ...`.\npub type {} = {rust};\n",
+                            item.name(),
+                            info.rust
+                        );
+                    }
+                    Kind::Struct | Kind::Defined(_) => {
+                        self.type_decl(dir, module, item, &key, out);
+                    }
+                }
+            }
+            Item::Enum(_) => {}
+        }
+    }
+
+    fn constant_item(&self, dir: &str, module: &ir::Module, c: &ir::Const, out: &mut Out) {
+        let rust_mod = self.pkgs[dir].module.clone();
+        let rust = self.values[&(dir.to_string(), c.name.clone())].clone();
+        if Self::rule_constant(c)
+            && let Some((ty, value)) = self.constant(c, dir)
+        {
+            let _ = write!(
+                out.header,
+                "\n/// Go `{} {}`.\npub const {rust}: {ty} = {value};\n",
+                if c.variable { "var" } else { "const" },
+                c.name
+            );
+            return;
+        }
+        let go_name = c.name.clone();
+        if c.mutated {
+            out.slots.push(self.slot(
+                &rust_mod,
+                module,
+                None,
+                rust,
+                go_name,
+                SlotKind::SharedConstant,
+                Err("코드가 바꾸는 패키지 변수".into()),
+                &c.snippet,
+                None,
+                None,
+            ));
+            return;
+        }
+        // `var ErrX = errors.New("...")`: the same error value each time.
+        if c.ty == Type::Error
+            && let Some(text) = errors_new_text(&c.snippet.source)
+        {
+            let key = format!("{}.{}", self.pkgs[dir].path, c.name);
+            let body = format!("{{\n    go::errors::sentinel({key:?}, {text:?})\n}}");
+            out.slots.push(self.slot(
+                &rust_mod,
+                module,
+                None,
+                rust.clone(),
+                go_name,
+                SlotKind::Constant,
+                Ok(format!("pub fn {rust}() -> go::Error")),
+                &c.snippet,
+                None,
+                Some(body),
+            ));
+            return;
+        }
+        let signature = self
+            .value_ty(&c.ty, dir)
+            .map(|ty| format!("pub fn {rust}() -> {ty}"));
+        out.slots.push(self.slot(
+            &rust_mod,
+            module,
+            None,
+            rust,
+            go_name,
+            SlotKind::Constant,
+            signature,
+            &c.snippet,
+            None,
+            None,
+        ));
+    }
+
+    fn trait_decl(&self, dir: &str, key: &Key, item: &Item, rust: &str, out: &mut Out) {
+        let Item::Interface(i) = item else { return };
+        let _ = write!(
+            out.header,
+            "\n/// Go `type {} interface`.\npub trait {rust} {{\n",
+            i.name
+        );
+        let mut used = BTreeSet::new();
+        for m in &i.methods {
+            let name = names::unique(names::value(names::snake(&m.function.name)), |n| {
+                used.contains(n)
+            });
+            used.insert(name.clone());
+            let receiver = self.trait_receiver(key, &m.function.name);
+            if let Ok(sig) = self.signature(&m.function, &name, dir, Some(receiver), "") {
+                // A method without a body takes no `mut` patterns.
+                let sig = sig.replace("(mut ", "(").replace(", mut ", ", ");
+                let _ = writeln!(out.header, "    {sig};");
+            }
+        }
+        out.header.push_str("}\n");
+    }
+
+    fn type_decl(&self, dir: &str, module: &ir::Module, item: &Item, key: &Key, out: &mut Out) {
+        let info = &self.types[key];
+        let rust = info.rust.clone();
+        let rust_mod = self.pkgs[dir].module.clone();
+        let methods = Self::methods_of(item);
+        let mut fields: Vec<(String, String, bool)> = Vec::new();
+        match (item, &info.kind) {
+            (Item::Class(c), Kind::Struct) => {
+                let derive = if info.dynamic {
+                    String::new()
+                } else if info.default {
+                    "#[derive(Debug, Clone, Default, PartialEq)]\n".to_string()
+                } else {
+                    "#[derive(Debug, Clone, PartialEq)]\n".to_string()
+                };
+                let _ = write!(
+                    out.header,
+                    "\n/// Go `type {} struct` ({}).\n{derive}pub struct {rust} {{\n",
+                    c.name, module.file
+                );
+                let mut used = BTreeSet::new();
+                for f in &c.fields {
+                    let name =
+                        names::unique(names::value(names::snake(&f.name)), |n| used.contains(n));
+                    used.insert(name.clone());
+                    let ty = self
+                        .value_ty(&f.ty, dir)
+                        .expect("declared structs have rule fields");
+                    let _ = writeln!(out.header, "    pub {name}: {ty},");
+                    let exported = f.name.chars().next().is_some_and(char::is_uppercase);
+                    fields.push((f.name.clone(), name, exported));
+                }
+                out.header.push_str("}\n");
+            }
+            (Item::TypeAlias(t), Kind::Defined(inner)) => {
+                let derive = match &t.ty {
+                    Type::GoInt { .. } => {
+                        "Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash"
+                    }
+                    Type::GoFloat { .. } => "Debug, Clone, Copy, Default, PartialEq, PartialOrd",
+                    Type::Boolean => "Debug, Clone, Copy, Default, PartialEq, Eq, Hash",
+                    Type::String => "Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash",
+                    _ if info.dynamic => "",
+                    _ if info.default => "Debug, Clone, Default, PartialEq",
+                    _ => "Debug, Clone, PartialEq",
+                };
+                let derive = if derive.is_empty() {
+                    String::new()
+                } else {
+                    format!("#[derive({derive})]\n")
+                };
+                let _ = write!(
+                    out.header,
+                    "\n/// Go `type {} ...` ({}): a type of its own over its underlying type.\n{derive}pub struct {rust}(pub {inner});\n",
+                    t.name, module.file
+                );
+            }
+            _ => return,
+        }
+        // How `fmt` prints it: through `Error()` or `String()` when the
+        // value has the method (a value receiver), else its fields.
+        let has = |name: &str, value_receiver: bool| {
+            methods.iter().any(|m| {
+                m.function.name == name
+                    && m.function.params.is_empty()
+                    && (!value_receiver || !m.mutates_this)
+            })
+        };
+        if info.printable {
+            let inner = if matches!(info.kind, Kind::Struct) {
+                let parts: Vec<String> = fields
+                    .iter()
+                    .map(|(go, rust, exported)| {
+                        if *exported {
+                            format!("({go:?}, go::v(&self.{rust}))")
+                        } else {
+                            format!("({go:?}, go::Value::plain(&self.{rust}))")
+                        }
+                    })
+                    .collect();
+                format!(
+                    "go::V::strukt({:?}, vec![{}])",
+                    info.go_name,
+                    parts.join(", ")
+                )
+            } else {
+                "go::v(&self.0)".to_string()
+            };
+            let value = if has("Error", true) {
+                format!(
+                    "go::V::stringer({:?}, {rust}::error(self), {inner})",
+                    info.go_name
+                )
+            } else if has("String", true) {
+                format!(
+                    "go::V::stringer({:?}, {rust}::string(self), {inner})",
+                    info.go_name
+                )
+            } else if matches!(info.kind, Kind::Struct) {
+                inner
+            } else {
+                format!("go::V::named({:?}, {inner})", info.go_name)
+            };
+            let _ = write!(
+                out.header,
+                "\nimpl go::Value for {rust} {{\n    fn value(&self) -> go::V {{\n        {value}\n    }}\n\n    fn go_type() -> String {{\n        {:?}.into()\n    }}\n}}\n",
+                info.go_name
+            );
+        }
+        if has("Error", false) {
+            let pointer = methods
+                .iter()
+                .any(|m| m.function.name == "Error" && m.mutates_this);
+            let mut code = format!(
+                "\nimpl go::errors::ErrorValue for {rust} {{\n    fn error(&self) -> String {{\n        {rust}::error(self)\n    }}\n"
+            );
+            if let Some(m) = methods.iter().find(|m| m.function.name == "Unwrap") {
+                match m.function.returns {
+                    Type::Error => {
+                        let _ = write!(
+                            code,
+                            "\n    fn unwrap(&self) -> Option<go::Error> {{\n        {rust}::unwrap(self)\n    }}\n"
+                        );
+                    }
+                    Type::GoSlice { .. } => {
+                        let _ = write!(
+                            code,
+                            "\n    fn unwrap_all(&self) -> Vec<go::Error> {{\n        {rust}::unwrap(self)\n    }}\n"
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            let _ = write!(
+                code,
+                "\n    fn type_name(&self) -> String {{\n        {:?}.into()\n    }}\n}}\n",
+                format!("{}{}", if pointer { "*" } else { "" }, info.go_name)
+            );
+            out.header.push_str(&code);
+        }
+        // Methods: those of a trait the type implements in that trait's
+        // block, with the trait's signature; the rest in `impl T`.
+        let traits = self.impls.get(key).cloned().unwrap_or_default();
+        let mut used = BTreeSet::new();
+        for m in methods {
+            let name = names::unique(names::value(names::snake(&m.function.name)), |n| {
+                used.contains(n)
+            });
+            used.insert(name.clone());
+            let in_trait = traits.iter().find_map(|tk| {
+                let Some(Item::Interface(i)) = self
+                    .program
+                    .module(&tk.0)
+                    .and_then(|md| md.items.iter().find(|it| it.name() == tk.1))
+                else {
+                    return None;
+                };
+                let want = i
+                    .methods
+                    .iter()
+                    .find(|w| w.function.name == m.function.name)?;
+                let tinfo = &self.types[tk];
+                if !matches!(tinfo.kind, Kind::Trait(_)) {
+                    return None;
+                }
+                let receiver = self.trait_receiver(tk, &m.function.name);
+                let sig = self.signature(&want.function, &name, dir, Some(receiver), "");
+                Some((format!("{} for {rust}", self.path(tinfo, dir)), sig))
+            });
+            let (block, signature) = match in_trait {
+                Some((block, sig)) => (block, sig),
+                None => (
+                    rust.clone(),
+                    self.signature(&m.function, &name, dir, Some(Self::receiver(m)), "pub "),
+                ),
+            };
+            out.slots.push(self.slot(
+                &rust_mod,
+                module,
+                Some((rust.clone(), block)),
+                name,
+                format!("{}.{}", item.name(), m.function.name),
+                SlotKind::Method,
+                signature,
+                &m.function.snippet,
+                Some(&m.function),
+                None,
+            ));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn errors_new_messages_are_read_from_the_initializer() {
+        assert_eq!(
+            errors_new_text("ErrX = errors.New(\"insufficient stock\")").as_deref(),
+            Some("insufficient stock")
+        );
+        assert_eq!(
+            errors_new_text("e = errors.New(`raw \\n`)").as_deref(),
+            Some("raw \\n")
+        );
+        assert_eq!(
+            errors_new_text("e = errors.New(\"a\\\"b\\n\")").as_deref(),
+            Some("a\"b\n")
+        );
+        // Anything else is the model's.
+        assert_eq!(errors_new_text("e = errors.New(msg)"), None);
+        assert_eq!(errors_new_text("e = errors.New(\"a\" + b)"), None);
+        assert_eq!(errors_new_text("e = fmt.Errorf(\"x\")"), None);
+        assert_eq!(errors_new_text("e = errors.New(\"\\x41\")"), None);
+    }
+}

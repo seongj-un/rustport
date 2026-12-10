@@ -1,0 +1,104 @@
+# Go 변환
+
+Go 프로젝트(모듈 하나, 표준 라이브러리만)를 Rust로 옮깁니다. 4단계 A까지는 규칙으로 뼈대를 만들어 `cargo check`하는 데까지입니다(`--skeleton-only`). 모델이 함수 본문을 채우는 것은 4단계 B입니다. 그 전까지 `--skeleton-only` 없이 Go를 변환하면 사용 오류(종료 코드 2)로 멈춥니다.
+
+```
+target/debug/rustport convert samples/go/invstock --out /tmp/invstock-skel --skeleton-only --target-dir target/convert
+```
+
+출력 예: `뼈대: 모듈 3개, 함수 자리 23개(규칙이 쓴 것 2개, 시그니처를 모델이 정할 것 0개)`, `cargo check 통과: ...`
+
+## 단계
+
+1. Go 프런트엔드(`frontends/go`)가 소스를 읽어 IR(JSON)을 만듭니다.
+2. 뼈대 규칙(`src/skeleton/go_rules.rs`)이 패키지마다 Rust 모듈을 쓰고, 타입과 시그니처를 정합니다. 본문은 모두 `todo!()`입니다.
+3. 런타임(`src/go.rs`, `src/go/*.rs`)을 함께 넣고 격리 안에서 `cargo check`합니다.
+
+## 필요한 것
+
+- Go 1.27(시험과 CI는 1.27.5). `PATH`의 `go`를 씁니다. `go env GOROOT`의 표준 라이브러리 소스로 타입을 검사하므로, 다른 버전이면 IR이 달라질 수 있습니다.
+- 내려받기는 하지 않습니다. 프런트엔드 빌드와 샘플 빌드 모두 `GOTOOLCHAIN=local`, `GOPROXY=off`, `GOFLAGS=-mod=mod -buildvcs=false`, `CGO_ENABLED=0`, `GOWORK=off`로 돕니다.
+- `-buildvcs=false`: 빌드가 버전 관리 정보를 찍으려고 git을 부르지 않습니다. `.git` 폴더가 있는 체크아웃(CI)에서는 Go가 격리 안에서 `git status`를 부르고, git이 저장소를 읽지 못해 128로 끝나 빌드가 실패했습니다. `.git`이 파일인 git worktree에서는 격리된 Go가 그 파일을 읽지 못해 저장소로 보지 않았기 때문에 서버에서는 드러나지 않았습니다.
+
+## 프런트엔드
+
+- `frontends/go`는 `go/parser`, `go/types`만 쓰는 Go 프로그램입니다. 처음 쓸 때 빌드해 rustport 캐시(`<임시 폴더의 상위>/go-frontend/<키>/extract`, 권한 0700)에 둡니다. 키는 프런트엔드 소스와 Go 버전으로 만들므로 둘 중 하나가 바뀌면 새로 빌드합니다.
+- 빌드와 실행은 다른 언어와 같은 격리(`exec::run`, 깨끗한 환경 변수, 빌드 한도, Landlock) 안에서 합니다. 프런트엔드는 `go` 명령을 실행하지 않습니다. 표준 라이브러리는 GOROOT 소스를 직접 읽어 타입 검사합니다.
+- 소스 폴더나 그 안의 파일이 심볼릭 링크면 거절합니다. `go.mod`가 없거나 타입 오류가 있으면 멈춥니다(범위 밖 구문이 함께 있으면 그 목록을 먼저 보여 줍니다).
+
+## v1 Go 범위
+
+범위 안:
+- 패키지 여러 개(`internal/...`), 구조체, 메서드(값과 포인터 리시버), 인터페이스, 정의 타입(`type Op int`), 타입 별칭, 상수와 `iota`, 클로저, `defer`, `panic`, 제네릭(시그니처는 모델이 정함)
+- 표준 라이브러리 중 런타임에 있는 것: `fmt`, `strconv`, `strings`, `unicode`, `unicode/utf8`, `bufio`, `io`, `os`, `errors`, `flag`, `sort`, `slices`, `maps`, `cmp`, `math`
+
+범위 밖(IR의 `unsupported`에 파일과 줄을 적고, 변환은 모델 호출 전에 멈춥니다):
+- 고루틴(`go`), 채널, `select`, `recover`, `goto`
+- 구조체 임베딩, cgo, `unsafe`, `//go:embed`, 빌드 제약이 있는 파일, `go.mod`의 `require`
+- 런타임에 없는 패키지(`encoding/json`, `time` 등)와 런타임에 없는 함수
+- `uintptr`, `complex64`, `complex128`
+- os 파일 함수를 값으로 쓰는 것(`write := os.WriteFile`), 내장 `print`/`println`
+
+## 파일 권한
+
+TypeScript와 같은 원칙입니다(`docs/convert.md`의 파일 권한).
+- `go/types`로 풀린 `os.WriteFile`, `os.OpenFile`, `os.MkdirAll`, `os.Mkdir`, `os.Create` 호출만 기록합니다.
+- 권한 인자가 리터럴이면 값을, 상수나 변수면 이름을, 그 밖이면 unknown을 기록합니다. unknown이 있으면 모델 호출 전에 멈춥니다.
+- "권한 없음"은 권한이 0666으로 고정된 `os.Create`에만 씁니다.
+- 변환된 코드의 쓰기는 런타임의 `rt_write_file`, `rt_create`, `rt_open_file`, `rt_mkdir`, `rt_mkdir_all`로만 합니다. 원본에서 파일을 쓰지 않는 함수가 이것을 부르면 거절합니다.
+
+## 뼈대 규칙
+
+- 패키지마다 Rust 모듈 하나입니다. 이름은 패키지 폴더의 마지막 부분이고(`internal/stock`은 `stock`), 루트의 `package main`은 `main_go`입니다. 예약된 이름(`go`, `main` 등)과 겹치면 `_go`를 붙입니다.
+- 타입: `int`는 `i64`, `byte`는 `u8`, `rune`은 `i32`, `float64`는 `f64`, `string`은 `String`, `[]T`는 `Vec<T>`, `[N]T`는 `[T; N]`, `map[K]V`는 `HashMap<K, V>`, `error`는 `go::Error`입니다.
+- 매개변수
+  - 함수가 보관하지 않는 문자열은 `&str`입니다.
+  - 슬라이스와 map은 읽기만 하면 `&[T]`/`&HashMap`, 원소를 바꾸면 `&mut`, append·반환·저장·재바인딩하면 값으로 받습니다(프런트엔드의 `owned`, `p = p[1:]`는 제외).
+  - 구조체는 바꾸거나 보관하지 않으면 `&T`입니다.
+  - 포인터 `*T`는 값을 바꾸면 `&mut T`, 아니면 `&T`입니다. 본문이 nil과 비교하면 시그니처를 모델이 정합니다.
+  - Go처럼 매개변수는 모두 `mut`입니다.
+- 반환: `(T, error)`는 `Result<T, go::Error>`, `error` 하나는 `Result<(), go::Error>`입니다. `Unwrap() error`는 `Option<go::Error>`입니다. 포인터 반환은 그 자리에서 만든 값(`return &T{...}`)이면 값으로, 아니면 모델이 정합니다.
+- 구조체: 필드 타입을 모두 규칙으로 옮길 수 있으면 선언합니다. 값 리시버는 `&self`, 포인터 리시버는 `&mut self`입니다. 다만 `Error`, `String`, `Unwrap`, `Is`는 런타임 트레이트를 구현하므로 `&self`입니다.
+- 정의 타입(`type Op int`)은 `pub struct Op(pub i64)`입니다. 정수, 실수, bool 위의 정의 타입은 `Copy`입니다.
+- `fmt`: 규칙이 `go::Value`를 구현합니다. 값 리시버의 `String()`이나 `Error()`가 있으면 그것으로 찍고, 없으면 필드를 찍습니다. 소문자 필드는 Go처럼 메서드를 부르지 않고 바탕 값을 찍습니다(`go::Value::plain`). `Error() string`이 있는 타입은 `go::errors::ErrorValue`도 구현합니다(포인터 리시버면 `%T`는 `*stock.LineError`).
+- 인터페이스는 트레이트입니다. 메서드 이름과 타입이 모두 맞는 타입이 `impl Trait for T` 블록으로 구현합니다. 구현하는 타입 중 하나라도 그 메서드를 포인터 리시버로 가지면 트레이트 메서드는 `&mut self`입니다. 값은 `Box<dyn Trait>`, 매개변수는 `&dyn Trait`(`&mut self` 메서드가 있으면 `&mut dyn`)입니다.
+- 상수: 리터럴 값의 상수는 규칙이 `pub const`로 씁니다. `var ErrX = errors.New("...")`는 런타임의 sentinel을 돌려주는 함수로 규칙이 씁니다(매번 같은 값이라 `errors.Is`가 찾습니다). 코드가 바꾸는 패키지 변수와 그 밖의 패키지 변수는 모델이 정합니다.
+- `src/main.rs`는 각 패키지의 `init`을(가져오는 패키지 먼저) 부른 뒤 `main`을 부르고 종료 코드 0으로 끝납니다. Go 프로그램이 `main`에서 돌아온 것과 같습니다.
+
+규칙이 옮기지 못하는 것(모델이 정하고 이유를 알림에 적음): 제네릭 타입과 함수, 함수 값, `interface{}`/`any`, 포인터 필드, 정수·문자열·bool이 아닌 map 키, 런타임에 없는 표준 타입.
+
+## 런타임 `src/go.rs`
+
+변환된 크레이트에 `src/go.rs`와 `src/go/*.rs`로 들어갑니다. 허용 크레이트만 쓰고 `unsafe`가 없습니다. 크레이트가 edition 2021이므로 let chain을 쓰지 않습니다.
+
+- `fmt`: `go::printf!`, `go::sprintf!`, `go::fprintf!`, `go::println!`, `go::errorf!`. 인자는 `go::v(&x)`로 넘깁니다. 동사, 플래그, 폭, 정밀도, `%v`/`%+v`/`%#v`/`%T`/`%q`/`%x`, 잘못된 동사(`%!d(string=x)`), 인자 부족과 남음을 Go와 같게 찍습니다. map은 키 순서로 찍습니다.
+- `strconv`: `Itoa`, `Atoi`, `ParseInt`/`ParseUint`/`ParseFloat`/`ParseBool`(Go의 `NumError` 문구), `FormatInt`, `FormatFloat`(최단 표현 포함), `Quote`, `QuoteRune`, `Unquote`, `AppendInt` 등
+- `strings`, `unicode`, `unicode/utf8`: Unicode 17.0.0 표(`tables.rs`, `gen_tables.go`로 Go 1.27.5에서 생성)
+- `bufio`: `Scanner`(Go의 버퍼 성장, `ErrTooLong`, 마지막 줄 처리), `Reader`, `Writer`. `Writer`는 drop하거나 exit해도 flush하지 않습니다(Go와 같습니다).
+- `os`: `Args`, `Exit`, `Getenv`, `ReadFile`, `Open`, `Stdin`/`Stdout`/`Stderr`(버퍼링 없음)와 `rt_` 쓰기 함수. 오류 문구는 Go의 `PathError`(`open x: no such file or directory`)와 같습니다.
+- `errors`: `New`, `Is`, `As`, `Unwrap`, `Join`, `fmt.Errorf`의 `%w`. 오류 값은 `Rc<dyn ErrorValue>`이고 sentinel은 키로 같은 값을 돌려줍니다.
+- `flag`: Go의 사용법 문구와 오류 문구, 오류면 종료 코드 2, `-h`는 0. 사용자 정의 `flag.Usage`를 지원합니다.
+- `sort`, `slices`, `maps`, `cmp`, `math`: `math`의 `Log`, `Log10`, `Log2`, `Pow`, `Max`, `Min`은 Go의 알고리즘을 따릅니다(Go의 `Log(3)`은 1.0986122886681096으로, 시스템 `ln`과 마지막 비트가 다릅니다).
+
+### Go 출력 대조 표
+
+`src/skeleton/runtime_go/go_expected.go`(`//go:build ignore`)가 같은 입력을 Go 표준 라이브러리로 돌려 `expected.rs`를 씁니다. `tests.rs`가 같은 입력을 런타임으로 돌려 바이트 단위로 비교하고, 다른 것을 모두 모아 보여 줍니다. 표는 Go 1.27.5 출력 그대로 커밋합니다. 다시 만들려면:
+
+```
+cd <빈 임시 폴더>
+GOTOOLCHAIN=local GOPROXY=off CGO_ENABLED=0 GOWORK=off go run <저장소>/src/skeleton/runtime_go/go_expected.go > <저장소>/src/skeleton/runtime_go/expected.rs
+```
+
+### 알려진 한계
+
+- `math.Exp`는 시스템의 `exp`를 씁니다. Go의 amd64 어셈블리와 일부 입력에서 마지막 비트가 다를 수 있습니다.
+- 정렬이 불안정한 `sort.Slice`에서 같은 키의 순서, map 순회 순서에 따라 출력이 달라지는 프로그램은 범위 밖입니다(Go 자체도 실행마다 다를 수 있습니다).
+- 트레이트 객체의 슬라이스를 읽기만 하는 매개변수(`&[Box<dyn T>]`)에서는 `&mut self` 메서드를 부를 수 없습니다. 이런 함수는 4단계 B에서 모델 응답 검사로 드러납니다.
+
+## 시험
+
+- `tests/frontend_go.rs`: invstock을 읽은 IR, 파일 권한 기록, 범위 밖 구문 목록, 링크·타입 오류·`go.mod` 없음
+- `tests/skeleton_go.rs`: invstock 뼈대의 타입과 시그니처, 인터페이스·포인터·`init` 규칙
+- `src/skeleton/runtime_go/tests.rs`(lib 시험 `runtime_go`): Go 1.27.5 출력 대조 표
+- `tests/samples.rs`: invstock은 손으로 쓴 `reference-rust`가 없는 유일한 샘플입니다(`WITHOUT_REFERENCE`). 4단계 B에서 변환 결과로 비교합니다. 다른 샘플은 reference가 없으면 실패합니다. 한글 입력 케이스는 `hangul-items`입니다. Go의 `%-*s`는 폭을 문자 수로 셉니다. 이름을 자르는 `name[:t.Width-1]`은 바이트로 자르므로, 케이스의 한글 이름은 열 폭보다 짧게 둡니다(긴 한글 이름은 글자 중간에서 잘려 출력이 UTF-8이 아니게 됩니다).
+- CI: Go 1.27.5를 설치하고, `record --check`로 invstock 30케이스를 확인하며, `convert --skeleton-only`로 invstock 뼈대를 `cargo check`합니다.

@@ -1,0 +1,6 @@
+item,qty,unit_cost,value,low
+"""quoted""",2,1.5000,3.00,true
+bolt,20,0.2900,5.80,false
+hinge,9,0.0000,0.00,false
+"m6,zinc",40,0.0500,2.00,false
+TOTAL,71,,10.80,1
