@@ -20,6 +20,9 @@ type extractor struct {
 	declFile map[types.Object]string
 	// pkgOf is the package of each file.
 	pkgOf map[string]*pkg
+	// initRank is each project package's place in Go's package
+	// initialization order, by import path (initRanks).
+	initRank map[string]int
 	// params holds what each function does with its parameters, by the
 	// parameter's object.
 	paramFlags map[*types.Var]useFlags
@@ -116,6 +119,7 @@ func extract(src, goroot string) (*Program, error) {
 	}
 	x.index()
 	x.analyzeParams()
+	x.initRank = initRanks(m)
 	prog := &Program{
 		SchemaVersion: schemaVersion,
 		Lang:          "go",
@@ -245,7 +249,7 @@ func (x *extractor) module(p *pkg, f *file) *Module {
 		Imports:    []Import{},
 		Items:      []Item{},
 		Statements: []Snippet{},
-		Package:    &Package{Dir: p.dir, Name: p.name, Path: p.path},
+		Package:    &Package{Dir: p.dir, Name: p.name, Path: p.path, InitRank: x.rankOf(p.path)},
 	}
 	for _, spec := range f.ast.Imports {
 		ip, _ := strconv.Unquote(spec.Path.Value)

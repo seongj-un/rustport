@@ -430,6 +430,123 @@ fn go_run(dir: &Path) -> (String, String) {
     (common::stdout_text(&out), common::stderr_text(&out))
 }
 
+/// Issue #60: packages initialize in Go's order (the Go 1.21 spec): of the
+/// packages sorted by import path, standard ones included, the first one
+/// whose imports are all initialized goes next. `y` imports nothing and
+/// goes first; `x` waits for `z` and `os`. The order `src/main.rs` calls
+/// the packages' `init` in is the one Go 1.27.5 printed.
+#[test]
+fn package_inits_follow_the_go_initialization_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    write_project(
+        &src,
+        &[
+            ("go.mod", "module example.com/m\n\ngo 1.27\n"),
+            (
+                "main.go",
+                "package main\n\nimport (\n\t\"example.com/m/x\"\n\t\"example.com/m/y\"\n)\n\nfunc init() { println(\"main\") }\n\nfunc main() {\n\tx.F()\n\ty.F()\n}\n",
+            ),
+            (
+                "x/x.go",
+                "package x\n\nimport (\n\t\"os\"\n\n\t\"example.com/m/z\"\n)\n\nfunc init() {\n\tprintln(\"x\")\n\t_ = os.Args\n\tz.F()\n}\n\nfunc F() {}\n",
+            ),
+            (
+                "y/y.go",
+                "package y\n\nfunc init() { println(\"y\") }\n\nfunc F() {}\n",
+            ),
+            (
+                "z/z.go",
+                "package z\n\nfunc init() { println(\"z\") }\n\nfunc F() {}\n",
+            ),
+        ],
+    );
+    let (go_order, ours) = init_orders(&src);
+    assert_eq!(go_order, ["y", "z", "x", "main"], "Go 1.27.5");
+    assert_eq!(ours, go_order);
+}
+
+/// The package names in the order `go run` printed them from their
+/// `init`, and in the order `src/main.rs` calls their `init`.
+fn init_orders(src: &Path) -> (Vec<String>, Vec<String>) {
+    let (_, printed) = go_run(src);
+    let go_order: Vec<String> = printed.lines().map(str::to_string).collect();
+    let (_, r) = rendered(src);
+    let ours = r.files["src/main.rs"]
+        .lines()
+        .filter(|l| l.contains("::init()"))
+        .map(|l| {
+            let module = l.trim().split("::").next().unwrap();
+            module.strip_suffix("_go").unwrap_or(module).to_string()
+        })
+        .collect();
+    (go_order, ours)
+}
+
+/// Issue #60: Go 1.27.5 orders only the packages that have something to
+/// initialize (an init with a body, a variable not written as static
+/// data, or an import that has), so a package with nothing to do holds
+/// back none of its importers: `x` importing only `unicode/utf8`, or a
+/// project package `z` of plain literals, goes before `y`, where the
+/// spec's words would put `y` first. With a map variable `z` has code to
+/// run and `y` goes first. Where that depends on whether the compiler
+/// writes `var n = calc()` as static data, the conversion stops.
+#[test]
+fn packages_with_nothing_to_initialize_hold_back_no_importer() {
+    let main_go = "package main\n\nimport (\n\t\"example.com/m/x\"\n\t\"example.com/m/y\"\n)\n\nfunc main() {\n\tx.F()\n\ty.F()\n}\n";
+    let y_go = "package y\n\nfunc init() { println(\"y\") }\n\nfunc F() {}\n";
+    let x_z = "package x\n\nimport \"example.com/m/z\"\n\nfunc init() {\n\tprintln(\"x\")\n\tz.F()\n}\n\nfunc F() {}\n";
+    let x_utf8 = "package x\n\nimport \"unicode/utf8\"\n\nfunc init() {\n\tprintln(\"x\")\n\t_ = utf8.RuneLen(1)\n}\n\nfunc F() {}\n";
+    let plain_z = "package z\n\ntype pair struct{ a, b int }\n\nvar t = [2]pair{{1, 2}, {3, 4}}\n\nvar s = []string{\"a\", \"b\"}\n\nfunc F() { _, _ = t, s }\n";
+    let map_z = "package z\n\nvar m = map[string]int{\"a\": 1}\n\nfunc F() { _ = m }\n";
+    let call_z =
+        "package z\n\nvar n = calc()\n\nfunc calc() int { return 3 }\n\nfunc F() { _ = n }\n";
+    type Case<'a> = (&'a str, &'a [(&'a str, &'a str)], [&'a str; 2]);
+    let cases: [Case; 3] = [
+        ("utf8", &[("x/x.go", x_utf8)], ["x", "y"]),
+        ("plain", &[("x/x.go", x_z), ("z/z.go", plain_z)], ["x", "y"]),
+        ("map", &[("x/x.go", x_z), ("z/z.go", map_z)], ["y", "x"]),
+    ];
+    for (name, files, expected) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        let mut all = vec![
+            ("go.mod", "module example.com/m\n\ngo 1.27\n"),
+            ("main.go", main_go),
+            ("y/y.go", y_go),
+        ];
+        all.extend_from_slice(files);
+        write_project(&src, &all);
+        let (go_order, ours) = init_orders(&src);
+        assert_eq!(go_order, expected, "{name}: Go 1.27.5");
+        assert_eq!(ours, go_order, "{name}");
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    write_project(
+        &src,
+        &[
+            ("go.mod", "module example.com/m\n\ngo 1.27\n"),
+            ("main.go", main_go),
+            ("y/y.go", y_go),
+            ("x/x.go", x_z),
+            ("z/z.go", call_z),
+        ],
+    );
+    let program = extract_go(&src).unwrap();
+    let stopped: Vec<&str> = program
+        .unsupported
+        .iter()
+        .filter(|u| {
+            u.construct
+                == "package initialization order that depends on which variables the Go compiler initializes without code"
+        })
+        .map(|u| u.file.as_str())
+        .collect();
+    assert_eq!(stopped, ["x/x.go", "y/y.go"], "{:?}", program.unsupported);
+}
+
 /// Issue #60: an initial value with no call that reads a package variable
 /// the code changes (`limit = base * 2`, and `twice` through `limit`) is a
 /// cell computed before `main`, like one with a call: Go prints 20 after

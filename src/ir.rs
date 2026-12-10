@@ -104,6 +104,11 @@ pub struct Package {
     pub name: String,
     /// Its import path (`invstock/internal/stock`).
     pub path: String,
+    /// Its place among the project packages in Go's package
+    /// initialization order, as Go 1.27.5 runs it (the frontend's
+    /// `initorder.go`, issue #60).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub init_rank: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

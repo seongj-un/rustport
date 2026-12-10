@@ -44,6 +44,9 @@ type Package struct {
 	Name string `json:"name"`
 	// Path is the import path.
 	Path string `json:"path"`
+	// InitRank is the package's place among the project packages in Go's
+	// package initialization order (initRanks).
+	InitRank *int `json:"init_rank,omitempty"`
 }
 
 type Import struct {
