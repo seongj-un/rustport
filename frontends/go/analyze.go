@@ -767,7 +767,8 @@ func (x *extractor) scan(p *pkg, f *file) {
 		ip := spec.Path.Value[1 : len(spec.Path.Value)-1]
 		switch {
 		case ip == "C":
-			m.unsupported(f.rel, spec.Pos(), "cgo (import \"C\")")
+			// Listed when the files are read (readFiles), before the
+			// type check that cannot import "C".
 		case spec.Name != nil && spec.Name.Name == ".":
 			m.unsupported(f.rel, spec.Pos(), "dot import")
 		case m.pkgs[ip] != nil:
@@ -782,6 +783,9 @@ func (x *extractor) scan(p *pkg, f *file) {
 			if fn := x.funcs[fd]; fn != nil {
 				fn.FileModes = x.fileModes(p, f, fd.Body, fd)
 			}
+		} else if ok {
+			// Its body is assembly or another package's (go:linkname).
+			m.unsupported(f.rel, fd.Pos(), "function without a body (assembly or linkname)")
 		}
 	}
 	ast.Inspect(f.ast, func(n ast.Node) bool {

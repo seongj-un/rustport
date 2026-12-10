@@ -36,9 +36,15 @@ target/debug/rustport convert samples/go/invstock --out /tmp/invstock-skel --ske
 범위 밖(IR의 `unsupported`에 파일과 줄을 적고, 변환은 모델 호출 전에 멈춥니다):
 - 고루틴(`go`), 채널, `select`, `recover`, `goto`
 - 구조체 임베딩, cgo, `unsafe`, `//go:embed`, 빌드 제약이 있는 파일, `go.mod`의 `require`
+  - cgo(`import "C"`)는 파일을 읽을 때 목록에 넣습니다. 그래서 `"C"`를 가져올 수 없는 타입 검사의 오류보다 먼저 범위 밖으로 멈춥니다.
+  - 제약이 정확히 `//go:build ignore` 하나인 파일은 `go build`가 절대 넣지 않으므로 읽지 않고 노트만 남깁니다. 다른 빌드 제약은 범위 밖입니다.
+- 본문 없는 함수(어셈블리나 `go:linkname`)와 소스 폴더 안의 `.s`, `.S`, `.syso` 파일
 - 런타임에 없는 패키지(`encoding/json`, `time` 등)와 런타임에 없는 함수
 - `uintptr`, `complex64`, `complex128`
 - os 파일 함수를 값으로 쓰는 것(`write := os.WriteFile`), 내장 `print`/`println`
+- 초기값이 함수를 부르는 패키지 변수 중 한 번만 계산할 수 없는 것: 코드가 다시 바꾸는 변수, 한 호출로 여러 변수를 정하는 것(`var a, b = f()`), `var _ = f()`
+
+읽는 패키지: 루트 패키지에서 import로 닿는 패키지만 읽습니다. 루트의 빌드에 들어가지 않는 다른 `package main`(`cmd/tool/main.go`)이나 아무도 가져오지 않는 패키지는 읽지 않고 노트를 남깁니다. 루트 패키지가 없는 모듈은 모든 패키지를 읽습니다.
 
 ## 파일 권한
 
@@ -67,6 +73,12 @@ TypeScript와 같은 원칙입니다(`docs/convert.md`의 파일 권한).
 - 인터페이스는 트레이트입니다. 메서드 이름과 타입이 모두 맞는 타입이 `impl Trait for T` 블록으로 구현합니다. 구현하는 타입 중 하나라도 그 메서드를 포인터 리시버로 가지면 트레이트 메서드는 `&mut self`입니다. 값은 `Box<dyn Trait>`, 매개변수는 `&dyn Trait`(`&mut self` 메서드가 있으면 `&mut dyn`)입니다.
 - 상수: 리터럴 값의 상수는 규칙이 `pub const`로 씁니다. `var ErrX = errors.New("...")`는 런타임의 sentinel을 돌려주는 함수로 규칙이 씁니다(매번 같은 값이라 `errors.Is`가 찾습니다). 코드가 바꾸는 패키지 변수와 그 밖의 패키지 변수는 모델이 정합니다.
 - `src/main.rs`는 각 패키지의 `init`을(가져오는 패키지 먼저) 부른 뒤 `main`을 부르고 종료 코드 0으로 끝납니다. Go 프로그램이 `main`에서 돌아온 것과 같습니다.
+- 패키지 변수의 초기값이 함수를 부르면(`var verbose = flag.Bool("v", false, "..")`) Go는 그것을 `main` 전에 `go/types`의 `Info.InitOrder` 순서로 한 번 계산합니다(issue #55).
+  - 규칙은 그 값을 thread_local `OnceCell`에 두는 `pub fn verbose()`를 쓰고, 모델은 값만 `init_value_of_verbose`에 씁니다.
+  - `src/main.rs`는 패키지마다(가져오는 패키지 먼저) 그 패키지의 변수를 InitOrder 순서로 계산한 뒤 `init`을 부릅니다.
+  - 포인터 타입은 런타임의 공유 포인터 `go::Ptr<T>`입니다(`flag` 함수가 돌려주는 것).
+  - 규칙이 타입을 정하지 못하는 변수(인터페이스, 함수 값 등)는 모델이 쓰고 노트를 남깁니다. 이 변수는 `main` 전에 계산되지 않습니다.
+  - 함수를 부르지 않는 초기값(리터럴, 변환, `len` 같은 내장 함수)은 전처럼 쓸 때 계산합니다. 결과가 같습니다.
 
 규칙이 옮기지 못하는 것(모델이 정하고 이유를 알림에 적음): 제네릭 타입과 함수, 함수 값, `interface{}`/`any`, 포인터 필드, 정수·문자열·bool이 아닌 map 키, 런타임에 없는 표준 타입.
 
