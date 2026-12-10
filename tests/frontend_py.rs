@@ -757,12 +757,158 @@ fn regular_expressions_the_regex_crate_cannot_match_stop() {
         got,
         [
             format!("9 {why}: pattern chosen at run time (re.compile)"),
-            format!("10 {why}: $ without MULTILINE (re.search)"),
             format!("13 {why}: lookaround (re.match)"),
             format!("14 {why}: a pattern Python refuses (unknown extension ?<n) (re.compile)"),
             format!("17 {why}: backreference (re.compile)"),
             format!("18 {why}: flags chosen at run time (re.split)"),
             format!("19 {why}: $ without MULTILINE (re.findall)"),
+        ]
+    );
+    // `re.search(r"end$", s)` passes since issue #57, through the helper.
+    let helper: Vec<u32> = program.regex_helper_calls.iter().map(|c| c.line).collect();
+    assert_eq!(helper, [10]);
+}
+
+/// Issue #57: a `$` that is not MULTILINE at the end of a pattern used by
+/// `re.search`/`re.match` passes when the runtime's helper gives Python's
+/// match (rules A, B and C of `regex_difference`), and the frontend lists
+/// those calls for the answer check. A bounded or lazy repeat before it,
+/// `$` as an earlier alternative, and any other function stop. A compiled
+/// pattern passes only when every use is found and is `.search`,
+/// `.match` or `.fullmatch` with the text alone.
+#[test]
+fn dollar_patterns_pass_where_the_helper_matches_like_python() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir(&src).unwrap();
+    let lines = [
+        "import re",
+        "import sys",
+        "",
+        "LINE = re.compile(r\"^(\\w+)\\s+(\\w+)$\")",
+        "CMD = re.compile(r\"^(?:go|make)(?:\\s|$)\")",
+        "TAIL = re.compile(r\"^\\S+\\s*$\")",
+        "SUBBED = re.compile(r\"^\\d+$\")",
+        "TABLE = [re.compile(r\"^\\d+$\")]",
+        "AT = re.compile(r\"\\d$\")",
+        "SHARED = re.compile(r\"\\w$\")",
+        "",
+        "",
+        "def local(s: str) -> bool:",
+        "    rx = re.compile(r\"^\\d+$\")",
+        "    return bool(rx.match(s)) and bool(rx.fullmatch(s))",
+        "",
+        "",
+        "def main(s: str) -> None:",
+        "    m = LINE.match(s)",
+        "    print(m, CMD.match(s), TAIL.search(s), local(s), re.compile(r\"a$\").search(s))",
+        "    print(SUBBED.sub(\"n\", s), TABLE[0].match(s), AT.search(s, 1), re.search(r\"end$\", s))",
+        "    print(re.match(r\"a\\s?$\", s), re.search(r\"a(?:$|\\s)\", s), re.search(r\"a\\s*?$\", s))",
+        "    print(re.fullmatch(r\"\\d$\", s), re.findall(r\"\\s*$\", s), SHARED.search(s))",
+    ];
+    fs::write(src.join("main.py"), lines.join("\n") + "\n").unwrap();
+    fs::write(
+        src.join("other.py"),
+        "from main import SHARED\n\nprint(SHARED)\n",
+    )
+    .unwrap();
+    let program = extract_py(&src, None).unwrap_or_else(|e| panic!("{e:?}"));
+    let got: Vec<String> = program
+        .unsupported
+        .iter()
+        .filter(|u| u.construct.starts_with("regular expression"))
+        .map(|u| format!("{} {}", u.line, u.construct))
+        .collect();
+    let why = "regular expression outside the v1 range: $ without MULTILINE";
+    assert_eq!(
+        got,
+        [
+            format!("7 {why} (re.compile used by .sub)"),
+            format!("8 {why} (re.compile, uses not followed)"),
+            format!("9 {why} (re.compile used by .search with pos or endpos)"),
+            format!("10 {why} (re.compile, uses not followed)"),
+            format!("22 {why} (re.match)"),
+            format!("22 {why} (re.search)"),
+            format!("22 {why} (re.search)"),
+            format!("23 {why} (re.findall)"),
+        ]
+    );
+    let helper: Vec<(&str, u32)> = program
+        .regex_helper_calls
+        .iter()
+        .map(|c| (c.file.as_str(), c.line))
+        .collect();
+    assert_eq!(
+        helper,
+        [
+            ("main.py", 15),
+            ("main.py", 19),
+            ("main.py", 20),
+            ("main.py", 21)
+        ]
+    );
+}
+
+/// Issue #59: a parameter of a module function every call of which (all
+/// in the module) passes a fixed pattern is fixed, and so is a str method
+/// (`replace`, `upper`, `join`, `format`, `%`) on fixed texts; the
+/// frontend computes the value and checks it. A parameter given a value
+/// read at run time, or of a function used as a value, is not. A `$`
+/// pattern compiled in such a function goes back to a table, where its
+/// uses cannot be followed.
+#[test]
+fn helper_parameters_and_str_methods_of_constants_are_fixed() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir(&src).unwrap();
+    let lines = [
+        "import re",
+        "import sys",
+        "",
+        "BASE = r\"(?:ab|cd)\"",
+        "",
+        "",
+        "def rule(name: str, pattern: str) -> tuple[str, re.Pattern]:",
+        "    return (name, re.compile(pattern))",
+        "",
+        "",
+        "def dynamic(pattern: str) -> re.Pattern:",
+        "    return re.compile(pattern)",
+        "",
+        "",
+        "def passed(pattern: str) -> re.Pattern:",
+        "    return re.compile(pattern)",
+        "",
+        "",
+        "RULES = (rule(\"one\", r\"^x\\d+\"), rule(\"two\", \"^\" + BASE + r\"\\w\"), rule(\"three\", pattern=BASE.upper()))",
+        "WORD = re.compile(BASE.replace(\"ab\", \"ef\") + r\"\\d\")",
+        "JOINED = re.compile(\"|\".join([BASE, r\"\\d+\"]))",
+        "FORMATTED = re.compile(\"^%s-%d\" % (BASE, 3) + \"{}\".format(BASE))",
+        "BAD = re.compile(BASE.replace(\"ab\", \"(?=x)\"))",
+        "DYN = dynamic(sys.argv[1])",
+        "KEEP = passed",
+        "ENDS = rule(\"four\", r\"\\d$\")",
+        "",
+        "",
+        "def main(s: str) -> None:",
+        "    print(RULES, WORD.search(s), JOINED, FORMATTED, BAD, DYN, KEEP, ENDS)",
+    ];
+    fs::write(src.join("main.py"), lines.join("\n") + "\n").unwrap();
+    let program = extract_py(&src, None).unwrap_or_else(|e| panic!("{e:?}"));
+    let got: Vec<String> = program
+        .unsupported
+        .iter()
+        .filter(|u| u.construct.starts_with("regular expression"))
+        .map(|u| format!("{} {}", u.line, u.construct))
+        .collect();
+    let why = "regular expression outside the v1 range";
+    assert_eq!(
+        got,
+        [
+            format!("8 {why}: $ without MULTILINE (re.compile, uses not followed)"),
+            format!("12 {why}: pattern chosen at run time (re.compile)"),
+            format!("16 {why}: pattern chosen at run time (re.compile)"),
+            format!("23 {why}: lookaround (re.compile)"),
         ]
     );
 }

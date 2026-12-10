@@ -613,6 +613,7 @@ impl Gen<'_> {
             writes_files: false,
             file_modes: Vec::new(),
             rule_body: None,
+            regex_helper: false,
         }
     }
 
@@ -638,6 +639,7 @@ impl Gen<'_> {
             writes_files: writes_files(&f.snippet.source),
             file_modes: Vec::new(),
             rule_body: None,
+            regex_helper: false,
         }
     }
 

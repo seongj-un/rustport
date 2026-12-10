@@ -538,6 +538,33 @@ fn python_answers_use_no_std_process_at_all() {
     assert_eq!(answer.functions.len(), 1);
 }
 
+/// Issue #57: a slot whose Python code the frontend listed for the
+/// runtime's `$` must call `py::re::search` or `py::re::match_`; other
+/// slots need not.
+#[test]
+fn dollar_patterns_go_through_the_runtime_helpers() {
+    let mut s = python_skeleton();
+    let plain = "let re = regex::Regex::new(r\"^\\d+\\z\").unwrap(); let _ = re.is_match(\"1\"); unreachable!()";
+    let answer = python_answer(&s, "util::total", plain);
+    assert!(answer.problems.is_empty(), "{}", messages(&answer));
+    for slot in s.slots.iter_mut().filter(|slot| slot.id == "util::total") {
+        slot.regex_helper = true;
+    }
+    let answer = python_answer(&s, "util::total", plain);
+    assert!(
+        messages(&answer).contains("py::re::search(&re, text) or py::re::match_(&re, text)"),
+        "{}",
+        messages(&answer)
+    );
+    for body in [
+        "let re = regex::Regex::new(r\"^\\d+\\z\").unwrap(); let _ = py::re::search(&re, \"1\"); unreachable!()",
+        "if true { let _ = crate::py::re::match_(&RE, \"1\"); } unreachable!()",
+    ] {
+        let answer = python_answer(&s, "util::total", body);
+        assert!(answer.problems.is_empty(), "{body}: {}", messages(&answer));
+    }
+}
+
 /// Every way to a runtime function that changes files the reviews found,
 /// now one name each: a path, a renamed or aliased type, an associated type
 /// (PR #18 review), an `impl` on the runtime type, the function as a value

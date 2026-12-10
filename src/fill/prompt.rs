@@ -141,7 +141,10 @@ json, csv and argparse are py::json, \
 py::csv and py::argparse. Their errors and messages are Python's. Files change only through the \
 runtime's rt_ functions; no std::fs or std::os::*::fs in any form.
 - Python regular expressions: the regex crate has no lookaround and no backreferences; rewrite such \
-patterns by hand. Regex::new on a fixed pattern may use expect.
+patterns by hand. Regex::new on a fixed pattern may use expect. A `$` that is not MULTILINE is \
+`\\z` in the regex crate (so is a Python `\\Z`). re.search and re.match (also a compiled pattern's \
+.search and .match) with such a `$` are py::re::search(&re, text) and py::re::match_(&re, text), \
+which like Python also match before one final newline; re.fullmatch is `^(?:...)\\z`.
 - Write every function completely: no todo!() or unimplemented!() (an impossible branch is \
 unreachable!()), and no macro definitions (macro_rules!).
 - Errors: a function that can raise returns Result<_, Exception> (crate::thrown::Exception). \
@@ -527,6 +530,14 @@ fn describe(slot: &Slot, words: &Words) -> String {
         }
         SlotKind::Constructor => format!(" It is the {lang} constructor and returns the new value."),
         SlotKind::Function | SlotKind::Method => String::new(),
+    };
+    // Issue #57: the frontend found a call that needs the runtime's `$`.
+    let what = if slot.regex_helper {
+        format!(
+            "{what} Its re.search/re.match calls with a `$` that is not MULTILINE go through py::re::search or py::re::match_ (that `$` written as `\\z`)."
+        )
+    } else {
+        what
     };
     match &slot.signature {
         Some(sig) => format!("- `{sig}` ({place}, {lang} `{}`).{what}", slot.ts_name),

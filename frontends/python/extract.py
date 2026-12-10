@@ -12,6 +12,7 @@ reported in `notes`. Constructs outside the v1 range are listed in
 """
 
 import ast
+import itertools
 import json
 import os
 import re
@@ -151,16 +152,104 @@ REGEX_FLAGS_AT = {
 }
 
 
-def regex_difference(text, flags, full=False):
-    """Why the regex crate cannot match pattern `text` like Python, or
-    None: Python refuses it, it uses what the crate lacks, or a `$` that is
-    not MULTILINE (Python's matches before a final newline too). With
-    `full` (`re.fullmatch`), a `$` nothing follows is the end of the text
-    either way, so it is the crate's `\\z`."""
+REGEX_SEARCH_USES = {"search", "match"}
+
+# Issue #59: str methods whose result on fixed texts the frontend computes
+# (with CPython itself) to read a pattern built from constants, and the
+# limits of what it computes.
+STR_METHODS = {
+    "replace", "join", "format", "upper", "lower", "casefold", "title", "capitalize", "swapcase",
+    "strip", "lstrip", "rstrip", "removeprefix", "removesuffix", "ljust", "rjust", "center", "zfill",
+}
+STATIC_VALUES_MAX = 64
+STATIC_TEXT_MAX = 100_000
+
+
+def combine(parts, fn):
+    """`fn` of every combination of the parts' values (each part a tuple of
+    values, or None when it is not fixed), without repeats; None when a
+    part or a result is not fixed, a text passes STATIC_TEXT_MAX, or there
+    are more than STATIC_VALUES_MAX combinations."""
+    if any(p is None for p in parts):
+        return None
+    count = 1
+    for p in parts:
+        count *= len(p)
+    if count > STATIC_VALUES_MAX:
+        return None
+    found = []
+    for combo in itertools.product(*parts):
+        value = fn(*combo)
+        if value is None or (isinstance(value, str) and len(value) > STATIC_TEXT_MAX):
+            return None
+        if value not in found:
+            found.append(value)
+    return tuple(found)
+
+
+def text_op(text, method, args):
+    """`text.method(*args)` (`text % args[0]` for "%") when the result is a
+    text of bounded size, else None."""
+    if not isinstance(text, str):
+        return None
+    if any(type(a) in (int, float) and abs(a) > STATIC_TEXT_MAX for a in args):
+        return None
+    if method in ("%", "format") and re.search(r"\d{6,}", text):
+        return None  # a field width past the limit
+    if method == "replace" and len(args) >= 2 and all(isinstance(a, str) for a in args[:2]):
+        grows = (text.count(args[0]) if args[0] else len(text) + 1) * len(args[1])
+        if len(text) + grows > STATIC_TEXT_MAX:
+            return None
+    try:
+        value = text % args[0] if method == "%" else getattr(text, method)(*args)
+    except (TypeError, ValueError, KeyError, IndexError, AttributeError, OverflowError):
+        return None
+    return value if isinstance(value, str) else None
+
+
+def binds(node, name):
+    """Whether AST node `node` itself binds `name`: an assignment or `del`
+    target, `except ... as`, an import, a definition, a match capture."""
+    if isinstance(node, ast.Name):
+        return node.id == name and isinstance(node.ctx, (ast.Store, ast.Del))
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.ExceptHandler, ast.MatchAs, ast.MatchStar)):
+        return node.name == name
+    if isinstance(node, ast.MatchMapping):
+        return node.rest == name
+    if isinstance(node, ast.alias):
+        return (node.asname or node.name.split(".")[0]) == name
+    return False
+
+
+def regex_difference(text, flags, use="other"):
+    """(why, helper) for pattern `text` used by `use`: "search" (re.search
+    and re.match), "fullmatch", or "other" (findall, finditer, split, sub,
+    subn). `why` says why the regex crate cannot match it like Python, or
+    is None: Python refuses it, it uses what the crate lacks, or a `$`
+    that is not MULTILINE (Python's matches before a final newline too)
+    where the crate's `\\z` cannot stand for it. `helper` is True when the
+    converted code must call py::re::search or py::re::match_, which run
+    the pattern with `\\z` on the text and on the text without one final
+    newline (issue #57).
+
+    A `$` nothing of the pattern follows is fine with "fullmatch" (the end
+    of the text either way) and, with "search", when one of these holds
+    (issue #57; each gives Python's match, span and group spans):
+      A. it is in no alternative (`|`) at any level, and the last
+         character the pattern consumes before it can never be a newline
+         (`^(\\w+)\\s+(\\w+)$`, `^[^=]+=.*$`);
+      B. right before it, a greedy unbounded repeat of one character that
+         matches a newline (`\\s*$`, `[^:]+$`);
+      C. it is the last alternative of a group, alone, after an
+         alternative of one character that matches a newline
+         (`(?:\\s|$)`).
+    Anything else stops: a bounded or lazy repeat before it (`\\s?$`,
+    `\\s*?$`), `$` as an earlier alternative (`(?:$|\\s)`), and `\\Z` in a
+    pattern that needs the helper (it would match before the newline)."""
     try:
         parsed = REGEX_PARSER.parse(text, flags)
     except re.error as exc:
-        return f"a pattern Python refuses ({exc.msg})"
+        return f"a pattern Python refuses ({exc.msg})", False
     c = REGEX_CONSTANTS
     lacking = {
         c.ASSERT: "lookaround", c.ASSERT_NOT: "lookaround",
@@ -169,30 +258,150 @@ def regex_difference(text, flags, full=False):
     for name, why in (("ATOMIC_GROUP", "atomic group"), ("POSSESSIVE_REPEAT", "possessive repeat")):
         if hasattr(c, name):
             lacking[getattr(c, name)] = why
+    with_newline = {
+        getattr(c, n) for n in (
+            "CATEGORY_SPACE", "CATEGORY_NOT_DIGIT", "CATEGORY_NOT_WORD", "CATEGORY_LINEBREAK",
+            "CATEGORY_UNI_SPACE", "CATEGORY_UNI_NOT_DIGIT", "CATEGORY_UNI_NOT_WORD",
+            "CATEGORY_UNI_LINEBREAK", "CATEGORY_LOC_NOT_WORD",
+        ) if hasattr(c, n)
+    }
+    without_newline = {
+        getattr(c, n) for n in (
+            "CATEGORY_DIGIT", "CATEGORY_NOT_SPACE", "CATEGORY_WORD", "CATEGORY_NOT_LINEBREAK",
+            "CATEGORY_UNI_DIGIT", "CATEGORY_UNI_NOT_SPACE", "CATEGORY_UNI_WORD",
+            "CATEGORY_UNI_NOT_LINEBREAK", "CATEGORY_LOC_WORD",
+        ) if hasattr(c, n)
+    }
+
+    def newline_in(op, av, dotall):
+        """Whether the one-character item matches "\\n": True, False, or
+        None when this does not know the item."""
+        if op == c.LITERAL:
+            return av == 10
+        if op == c.NOT_LITERAL:
+            return av != 10
+        if op == c.ANY:
+            return dotall
+        if op != c.IN:
+            return None
+        negate = hit = False
+        for o, a in av:
+            if o == c.NEGATE:
+                negate = True
+            elif o == c.LITERAL:
+                hit = hit or a == 10
+            elif o == c.RANGE:
+                hit = hit or a[0] <= 10 <= a[1]
+            elif o == c.CATEGORY and a in with_newline:
+                hit = True
+            elif not (o == c.CATEGORY and a in without_newline):
+                return None
+        return hit != negate
+
+    def ends(items, dotall):
+        """(whether the last character the items consume may be a newline:
+        True, False or None for unknown; whether they may consume none)."""
+        for op, av in reversed(list(items)):
+            if op in (c.LITERAL, c.NOT_LITERAL, c.ANY, c.IN):
+                newline, empty = newline_in(op, av, dotall), False
+            elif op == c.AT:
+                newline, empty = False, True
+            elif op == c.SUBPATTERN:
+                _, add, delete, sub = av
+                newline, empty = ends(sub, bool((dotall or add & re.S) and not delete & re.S))
+            elif op == c.BRANCH:
+                found = [ends(alt, dotall) for alt in av[1]]
+                newline = True if any(f[0] is True for f in found) else None if any(f[0] is None for f in found) else False
+                empty = any(f[1] for f in found)
+            elif op in (c.MAX_REPEAT, c.MIN_REPEAT):
+                newline, empty = ends(av[2], dotall)
+                newline, empty = (newline if av[1] else False), (av[0] == 0 or empty)
+            else:
+                newline, empty = None, True
+            if newline is not False:
+                return newline, False
+            if not empty:
+                return False, False
+        return False, True
+
+    def one_newline(alt, dotall):
+        """Whether alternative `alt` is one character (or a greedy repeat
+        of one that may run once) matching a newline."""
+        if len(alt) != 1:
+            return False
+        op, av = alt[0]
+        if op == c.MAX_REPEAT and av[0] <= 1 <= av[1] and len(av[2]) == 1:
+            op, av = av[2][0]
+        return newline_in(op, av, dotall) is True
+
+    def dollar_fits(items, i, dotall, outer, in_branch, branch):
+        if i > 0:
+            op, av = items[i - 1]
+            if op == c.MAX_REPEAT and av[1] == c.MAXREPEAT and len(av[2]) == 1 and newline_in(*av[2][0], dotall) is True:
+                return True  # B
+        if len(items) == 1 and branch is not None:
+            alts, k = branch
+            if k == len(alts) - 1 and any(one_newline(alt, dotall) for alt in alts[:k]):
+                return True  # C
+        if in_branch:
+            return False
+        newline, empty = ends(items[:i], dotall)
+        for seq, j, d in reversed(outer):
+            if newline is not False or not empty:
+                break
+            newline, empty = ends(seq[:j], d)
+        return newline is False  # A
+
+    helper = False
+    end_string = False
 
     # `tail`: nothing of the pattern follows these items (a repeat's body
-    # may run again, so it never is).
-    def walk(items, multiline, tail):
+    # may run again, so it never is). `outer`: the enclosing sequences as
+    # (items, index, dotall); `in_branch`: inside an alternative at some
+    # level (A then fails: a path through an earlier choice that ends
+    # before the newline may come first, `.+(?:\b|$)`); `branch`:
+    # (alternatives, k) for alternative k of a group.
+    def walk(items, multiline, dotall, tail, outer, in_branch, branch):
+        nonlocal helper, end_string
         items = list(items)
         for i, (op, av) in enumerate(items):
             last = tail and i == len(items) - 1
             if op in lacking:
                 return lacking[op]
-            if op == c.AT and av == c.AT_END and not multiline and not (full and last):
-                return "$ without MULTILINE"
+            if op == c.AT and av == c.AT_END_STRING:
+                end_string = True
+            if op == c.AT and av == c.AT_END and not multiline:
+                if not last or use == "other":
+                    return "$ without MULTILINE"
+                if use == "search":
+                    if not dollar_fits(items, i, dotall, outer, in_branch, branch):
+                        return "$ without MULTILINE"
+                    helper = True
             why = None
+            inner = outer + [(items, i, dotall)]
             if op == c.SUBPATTERN:
                 _, add, delete, sub = av
-                why = walk(sub, bool((multiline or add & re.M) and not delete & re.M), last)
+                why = walk(
+                    sub, bool((multiline or add & re.M) and not delete & re.M),
+                    bool((dotall or add & re.S) and not delete & re.S), last, inner, in_branch, None,
+                )
             elif op == c.BRANCH:
-                why = next((w for w in (walk(alt, multiline, last) for alt in av[1]) if w), None)
+                alts = av[1]
+                for k, alt in enumerate(alts):
+                    why = walk(alt, multiline, dotall, last, inner, True, (alts, k))
+                    if why:
+                        break
             elif op in (c.MAX_REPEAT, c.MIN_REPEAT):
-                why = walk(av[2], multiline, False)
+                why = walk(av[2], multiline, dotall, False, inner, False, None)
             if why:
                 return why
         return None
 
-    return walk(parsed, bool(parsed.state.flags & re.M), True)
+    state = parsed.state.flags
+    why = walk(parsed, bool(state & re.M), bool(state & re.S), True, [], False, None)
+    if why is None and helper and end_string:
+        why = "$ without MULTILINE next to \\Z"
+    return why, helper and why is None
 PATH_CHANGES_OUTSIDE_V1 = {
     "unlink", "rmdir", "rename", "replace", "touch", "write_bytes", "symlink_to", "hardlink_to", "chmod", "lchmod",
 }
@@ -413,6 +622,9 @@ class Program:
         self.trees = {}
         self.tables = {}
         self.unsupported = []
+        # (file, line) of the calls the converted code must make through
+        # py::re::search or py::re::match_ (issue #57).
+        self.regex_helper_calls = set()
         self.notes = []
         self.modules = {}
         # file -> names the module binds only to a pathlib.Path.
@@ -488,59 +700,309 @@ class Program:
         flags = args[flags_at] if len(args) > flags_at else next((k.value for k in call.keywords if k.arg == "flags"), None)
         if pattern is None:
             return
-        text = self.static_pattern(rel, pattern, scope, 0)
-        if text is None:
+        texts = self.static_values(rel, pattern, scope, 0, False)
+        if texts is None:
             self.mark_unsupported(rel, call, f"{REGEX_OUTSIDE_V1}: pattern chosen at run time (re.{name})")
             return
         value = 0 if flags is None else self.static_flags(flags, scope)
         if value is None:
             self.mark_unsupported(rel, call, f"{REGEX_OUTSIDE_V1}: flags chosen at run time (re.{name})")
             return
-        why = regex_difference(text, value, full=name == "fullmatch")
-        if why:
-            self.mark_unsupported(rel, call, f"{REGEX_OUTSIDE_V1}: {why} (re.{name})")
+        if name != "compile":
+            use = "search" if name in REGEX_SEARCH_USES else "fullmatch" if name == "fullmatch" else "other"
+            for text in texts:
+                why, helper = regex_difference(text, value, use)
+                if why:
+                    self.mark_unsupported(rel, call, f"{REGEX_OUTSIDE_V1}: {why} (re.{name})")
+                    return
+                if helper:
+                    self.regex_helper_calls.add((rel, call.lineno))
+            return
+        # A compiled pattern with a `$` that is not MULTILINE: what it
+        # means depends on the methods it is used by (issue #57), so they
+        # must all be found: `re.compile(p).search(s)`, or a name bound
+        # once (module constant or local) used only as `NAME.method(s)`.
+        uses = None
+        for text in texts:
+            why, _ = regex_difference(text, value, "other")
+            if not why:
+                continue
+            if regex_difference(text, value, "search")[0] and regex_difference(text, value, "fullmatch")[0]:
+                # No use could take it (lookaround, a `$` a pattern follows).
+                self.mark_unsupported(rel, call, f"{REGEX_OUTSIDE_V1}: {why} (re.compile)")
+                return
+            if uses is None:
+                uses = self.compiled_uses(rel, call)
+            if uses is None:
+                self.mark_unsupported(rel, call, f"{REGEX_OUTSIDE_V1}: {why} (re.compile, uses not followed)")
+                return
+            for method, site in uses:
+                use = "search" if method in REGEX_SEARCH_USES else "fullmatch" if method == "fullmatch" else "other"
+                why, helper = regex_difference(text, value, use)
+                if why:
+                    self.mark_unsupported(rel, call, f"{REGEX_OUTSIDE_V1}: {why} (re.compile used by .{method})")
+                    return
+                if helper:
+                    self.regex_helper_calls.add((rel, site.lineno))
 
-    def static_pattern(self, rel, node, scope, depth):
-        """The text of a pattern fixed in the source (literals, `+`,
-        f-strings and `re.escape(...)` parts as a placeholder letter, a
-        module constant bound once to one), or None."""
+    def static_values(self, rel, node, scope, depth, exact):
+        """The texts a string fixed in the source can have, as a tuple (at
+        most 64), or None: literals, `+`, `%`, f-strings, str methods on
+        fixed texts (`BASE.replace("ab", "ef")`, `"|".join([A, B])`), a
+        module constant bound once to one, and a parameter of a module
+        function every call of which passes fixed texts (issue #59).
+        Without `exact`, a `re.escape(...)` part is a placeholder letter
+        (pattern checks); with it, such a part is not fixed (str methods
+        must see the real text)."""
         if depth > 8:
             return None
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
-            return node.value
+            return (node.value,)
         if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
-            left = self.static_pattern(rel, node.left, scope, depth + 1)
-            right = self.static_pattern(rel, node.right, scope, depth + 1)
-            return None if left is None or right is None else left + right
+            left = self.static_values(rel, node.left, scope, depth + 1, exact)
+            right = self.static_values(rel, node.right, scope, depth + 1, exact)
+            return combine([left, right], lambda a, b: a + b)
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mod):
+            left = self.static_values(rel, node.left, scope, depth + 1, True)
+            parts = node.right.elts if isinstance(node.right, ast.Tuple) else [node.right]
+            args = [self.static_args(rel, p, scope, depth + 1) for p in parts]
+            if isinstance(node.right, ast.Tuple):
+                return combine([left] + args, lambda t, *a: text_op(t, "%", (tuple(a),)))
+            return combine([left] + args, lambda t, a: text_op(t, "%", (a,)))
         if isinstance(node, ast.Call) and scope.dotted(node.func) == ("std", "re", "escape"):
-            return "x"
+            return None if exact else ("x",)
         if isinstance(node, ast.JoinedStr):
             parts = []
             for value in node.values:
-                if isinstance(value, ast.FormattedValue):
-                    if value.conversion != -1 or value.format_spec is not None:
-                        return None
-                    inner = self.static_pattern(rel, value.value, scope, depth + 1)
-                    if inner != "x" or not isinstance(value.value, ast.Call):
-                        return None
-                    parts.append(inner)
+                if not isinstance(value, ast.FormattedValue):
+                    parts.append((value.value,))
+                elif value.conversion != -1 or value.format_spec is not None:
+                    return None
+                elif not exact and isinstance(value.value, ast.Call) and scope.dotted(value.value.func) == ("std", "re", "escape"):
+                    parts.append(("x",))
                 else:
-                    parts.append(value.value)
-            return "".join(parts)
+                    parts.append(self.static_values(rel, value.value, scope, depth + 1, True))
+            return combine(parts, lambda *p: "".join(p))
+        if (
+            isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+            and node.func.attr in STR_METHODS and not node.keywords
+            and not any(isinstance(a, ast.Starred) for a in node.args)
+        ):
+            receiver = self.static_values(rel, node.func.value, scope, depth + 1, True)
+            args = [self.static_args(rel, a, scope, depth + 1) for a in node.args]
+            method = node.func.attr
+            return combine([receiver] + args, lambda t, *a: text_op(t, method, a))
         if isinstance(node, ast.Name):
             if not self.global_at(rel, node, node.id):
-                return None
+                return self.parameter_values(rel, node, scope, depth, exact)
             # Per name and depth, so a chain of constants (`A0 = A1 + A1`)
             # is read once per name, not once per path (issue #50 review).
             cache = self.__dict__.setdefault("_constant_patterns", {})
-            key = (rel, node.id, depth)
+            key = (rel, node.id, depth, exact)
             if key not in cache:
                 cache[key] = None  # a name that reaches itself is not fixed
                 bound = self.module_constant(rel, node.id)
                 if bound is not None:
-                    cache[key] = self.static_pattern(rel, bound, scope, depth + 1)
+                    cache[key] = self.static_values(rel, bound, scope, depth + 1, exact)
             return cache[key]
         return None
+
+    def static_args(self, rel, node, scope, depth):
+        """The values an argument of a str method fixed in the source can
+        have: texts, numbers, or lists of texts (a list or tuple literal,
+        for `join`), or None."""
+        if isinstance(node, ast.Constant) and type(node.value) in (int, float):
+            return (node.value,)
+        if isinstance(node, (ast.List, ast.Tuple)):
+            items = [self.static_values(rel, e, scope, depth + 1, True) for e in node.elts]
+            return combine(items, lambda *e: list(e)) if items else ([],)
+        return self.static_values(rel, node, scope, depth, True)
+
+    def parameter_values(self, rel, node, scope, depth, exact):
+        """Issue #59: the texts parameter `node` of a function at the top
+        of module `rel` can have when every use of the function is a call
+        in this module that passes fixed texts there (or leaves a fixed
+        default), or None. Not when the function is decorated, used as a
+        value, named by another module, or binds the parameter again."""
+        nodes, _ = self.scope_index(rel)
+        start, end = (node.lineno, node.col_offset), (node.end_lineno, node.end_col_offset)
+        inner = None
+        for each, first, last in nodes:
+            if each is node or not (first <= start and end <= last):
+                continue
+            if isinstance(each, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+                for gen in each.generators:
+                    if any(isinstance(n, ast.Name) and n.id == node.id for n in ast.walk(gen.target)):
+                        return None
+            elif inner is None or first >= (inner.lineno, inner.col_offset):
+                inner = each
+        func = inner
+        if not isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)) or func.decorator_list:
+            return None
+        if not any(stmt is func for stmt in self.trees[rel].body):
+            return None
+        args = func.args
+        positional = [a.arg for a in args.posonlyargs + args.args]
+        if node.id not in positional and node.id not in [a.arg for a in args.kwonlyargs]:
+            return None
+        if self.module_bindings(rel).get(func.name, 0) != 1 or self.named_elsewhere(rel, func.name):
+            return None
+        if any(binds(n, node.id) for n in ast.walk(func) if n is not func and n is not args) or any(
+            a.arg == node.id for n in ast.walk(func) if isinstance(n, ast.arguments) and n is not args
+            for a in n.posonlyargs + n.args + n.kwonlyargs + [x for x in (n.vararg, n.kwarg) if x]
+        ):
+            return None
+        cache = self.__dict__.setdefault("_parameter_values", {})
+        key = (rel, func.name, node.id, depth, exact)
+        if key in cache:
+            return cache[key]
+        cache[key] = None  # a parameter that reaches itself is not fixed
+        if node.id in positional:
+            at = positional.index(node.id)
+            first_default = len(positional) - len(args.defaults)
+            default = args.defaults[at - first_default] if at >= first_default else None
+        else:
+            at = None
+            default = args.kw_defaults[[a.arg for a in args.kwonlyargs].index(node.id)]
+        calls = self.function_calls(rel, func.name)
+        if not calls:
+            return None
+        found = []
+        for call in calls:
+            if any(isinstance(a, ast.Starred) for a in call.args) or any(k.arg is None for k in call.keywords):
+                return None
+            if at is not None and at < len(call.args):
+                arg = call.args[at]
+            else:
+                arg = next((k.value for k in call.keywords if k.arg == node.id), default)
+            got = None if arg is None else self.static_values(rel, arg, scope, depth + 1, exact)
+            if got is None:
+                return None
+            found.extend(t for t in got if t not in found)
+            if len(found) > STATIC_VALUES_MAX:
+                return None
+        cache[key] = tuple(found)
+        return cache[key]
+
+    def function_calls(self, rel, name):
+        """The calls of module `rel`'s global `name` when every use of it
+        in the module is a call (`name(...)`), else None."""
+        cache = self.__dict__.setdefault("_function_calls", {})
+        if (rel, name) not in cache:
+            parents = self.parents(rel)
+            calls = []
+            for n in ast.walk(self.trees[rel]):
+                if not (isinstance(n, ast.Name) and n.id == name and isinstance(n.ctx, ast.Load)):
+                    continue
+                if not self.global_at(rel, n, name):
+                    continue
+                call = parents.get(id(n))
+                if not (isinstance(call, ast.Call) and call.func is n):
+                    calls = None
+                    break
+                calls.append(call)
+            cache[(rel, name)] = calls
+        return cache[(rel, name)]
+
+    def parents(self, rel):
+        """Each node of module `rel` (by id) to its parent, built once."""
+        cache = self.__dict__.setdefault("_parents", {})
+        if rel not in cache:
+            found = {}
+            for n in ast.walk(self.trees[rel]):
+                for child in ast.iter_child_nodes(n):
+                    found[id(child)] = n
+            cache[rel] = found
+        return cache[rel]
+
+    def named_elsewhere(self, rel, name):
+        """Whether another module may reach module `rel`'s `name`: it
+        imports a name `name` (`from m import name`), imports `*`, or reads
+        an attribute `name` (`m.name`)."""
+        cache = self.__dict__.setdefault("_names_used", {})
+        for other in self.trees:
+            if other == rel:
+                continue
+            if other not in cache:
+                used = set()
+                for n in ast.walk(self.trees[other]):
+                    if isinstance(n, ast.ImportFrom):
+                        used.update(a.name for a in n.names)
+                    elif isinstance(n, ast.Attribute):
+                        used.add(n.attr)
+                cache[other] = used
+            if name in cache[other] or "*" in cache[other]:
+                return True
+        return False
+
+    def method_use(self, rel, node):
+        """(method, call) when `node` is only the receiver of a call
+        `node.method(text)`, else None. A call with `pos`/`endpos` is
+        named so: they move where `$` matches."""
+        parents = self.parents(rel)
+        attr = parents.get(id(node))
+        if not (isinstance(attr, ast.Attribute) and attr.value is node):
+            return None
+        call = parents.get(id(attr))
+        if not (isinstance(call, ast.Call) and call.func is attr):
+            return None
+        plain = (len(call.args) == 1 and not isinstance(call.args[0], ast.Starred) and not call.keywords) or (
+            not call.args and [k.arg for k in call.keywords] == ["string"]
+        )
+        if attr.attr in REGEX_SEARCH_USES | {"fullmatch"} and not plain:
+            return (f"{attr.attr} with pos or endpos", call)
+        return (attr.attr, call)
+
+    def compiled_uses(self, rel, call):
+        """The (method, call) uses of the pattern `re.compile(...)` call
+        `call` makes, or None when they cannot all be found: it is used
+        directly (`re.compile(p).search(s)`), or bound to a name that
+        nothing else binds and that is only used as `NAME.method(s)` (a
+        module constant no other module names, or a function's local no
+        inner function reads)."""
+        direct = self.method_use(rel, call)
+        if direct:
+            return [direct]
+        stmt = self.parents(rel).get(id(call))
+        if not (isinstance(stmt, (ast.Assign, ast.AnnAssign)) and stmt.value is call):
+            return None
+        targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+        if len(targets) != 1 or not isinstance(targets[0], ast.Name):
+            return None
+        name = targets[0].id
+        if self.global_at(rel, targets[0], name):
+            if self.module_bindings(rel).get(name, 0) != 1 or self.named_elsewhere(rel, name):
+                return None
+            within = [n for n in ast.walk(self.trees[rel]) if isinstance(n, ast.Name) and n.id == name
+                      and isinstance(n.ctx, ast.Load) and self.global_at(rel, n, name)]
+        else:
+            nodes, tables = self.scope_index(rel)
+            start = (targets[0].lineno, targets[0].col_offset)
+            around = [each for each, first, last in nodes if first <= start <= last
+                      and isinstance(each, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef))]
+            func = max(around, key=lambda f: (f.lineno, f.col_offset), default=None)
+            if not isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                return None
+            found = tables.get(("function", func.lineno, func.name), [])
+            if len(found) != 1:
+                return None
+            try:
+                symbol = found[0].lookup(name)
+            except KeyError:
+                return None
+            if not symbol.is_local() or symbol.is_global() or symbol.is_parameter():
+                return None
+            stack = list(found[0].get_children())
+            while stack:
+                table = stack.pop()
+                if name in table.get_identifiers():
+                    return None  # an inner function, class or comprehension names it
+                stack.extend(table.get_children())
+            if sum(binds(n, name) for n in ast.walk(func)) != 1:
+                return None
+            within = [n for n in ast.walk(func) if isinstance(n, ast.Name) and n.id == name and isinstance(n.ctx, ast.Load)]
+        uses = [self.method_use(rel, n) for n in within]
+        return None if any(u is None for u in uses) else uses
 
     def module_constant(self, rel, name):
         """The value of the one top-level `name = value` of module `rel`
@@ -2861,6 +3323,8 @@ def main(argv):
     }
     if program.notes:
         out["notes"] = program.notes
+    if program.regex_helper_calls:
+        out["regex_helper_calls"] = [{"file": f, "line": n} for f, n in sorted(program.regex_helper_calls)]
     sys.stdout.write(json.dumps(out, ensure_ascii=False) + "\n")
 
 

@@ -954,6 +954,7 @@ impl Gen<'_> {
             writes_files: !file_modes.is_empty(),
             file_modes,
             rule_body,
+            regex_helper: false,
         }
     }
 
