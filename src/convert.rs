@@ -125,11 +125,7 @@ pub fn read_input(project: &Path, lang: Option<Lang>) -> Result<Input, Error> {
             unresolved_imports(&program)?;
             program
         }
-        Lang::Go => {
-            return Err(Error::usage(
-                "Go 변환은 아직 지원하지 않습니다(4단계 진행 중, docs/convert-go.md)",
-            ));
-        }
+        Lang::Go => crate::frontend_go::extract_go(&src)?,
     };
     let mut sources = BTreeMap::new();
     for module in &program.modules {
@@ -341,6 +337,12 @@ pub fn convert(options: &ConvertOptions) -> Result<bool, Error> {
     }
     let isolation = isolation()?;
     let input = read_input(&options.project, options.lang)?;
+    // Stage 4A: the Go rules and runtime, no model calls yet (4B).
+    if input.program.lang == "go" && !options.skeleton_only {
+        return Err(Error::usage(
+            "Go 변환은 아직 --skeleton-only만 됩니다(모델로 채우기는 4단계 B, docs/convert-go.md)",
+        ));
+    }
     let skeleton = skeleton::generate(&input.program, &input.package);
     // A recording made with c2rust's references (or without) cannot
     // replay the other way: say so before anything is written or asked.

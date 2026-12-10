@@ -26,6 +26,7 @@ use std::fmt::Write as _;
 use crate::ir::{self, Item, Program, Type};
 
 mod c_rules;
+mod go_rules;
 use types::{RTy, Types};
 
 /// The JavaScript runtime every converted crate gets as `src/js.rs`.
@@ -67,6 +68,38 @@ pub const RUNTIME_C_PATH: &str = "src/c.rs";
 /// its own starting with `rt_` (issue #19), refused by name in a function
 /// whose original changes no file.
 pub const RUNTIME_C_WRITES: &[&str] = &["rt_fopen_write"];
+
+/// The Go runtime every converted Go crate gets, by the path it gets
+/// (stage 4 decision 6): `src/go.rs` and its modules in `src/go/`.
+pub const RUNTIME_GO: &[(&str, &str)] = &[
+    ("src/go.rs", include_str!("runtime_go/mod.rs")),
+    ("src/go/bufio.rs", include_str!("runtime_go/bufio.rs")),
+    ("src/go/cmp.rs", include_str!("runtime_go/cmp.rs")),
+    ("src/go/errors.rs", include_str!("runtime_go/errors.rs")),
+    ("src/go/flag.rs", include_str!("runtime_go/flag.rs")),
+    ("src/go/fmt.rs", include_str!("runtime_go/fmt.rs")),
+    ("src/go/io.rs", include_str!("runtime_go/io.rs")),
+    ("src/go/maps.rs", include_str!("runtime_go/maps.rs")),
+    ("src/go/math.rs", include_str!("runtime_go/math.rs")),
+    ("src/go/os.rs", include_str!("runtime_go/os.rs")),
+    ("src/go/slices.rs", include_str!("runtime_go/slices.rs")),
+    ("src/go/sort.rs", include_str!("runtime_go/sort.rs")),
+    ("src/go/strconv.rs", include_str!("runtime_go/strconv.rs")),
+    ("src/go/strings.rs", include_str!("runtime_go/strings.rs")),
+    ("src/go/tables.rs", include_str!("runtime_go/tables.rs")),
+    ("src/go/unicode.rs", include_str!("runtime_go/unicode.rs")),
+    ("src/go/utf8.rs", include_str!("runtime_go/utf8.rs")),
+];
+
+/// The functions of [`RUNTIME_GO`] that change files (see
+/// [`RUNTIME_JS_WRITES`]).
+pub const RUNTIME_GO_WRITES: &[&str] = &[
+    "rt_write_file",
+    "rt_create",
+    "rt_open_file",
+    "rt_mkdir",
+    "rt_mkdir_all",
+];
 
 /// Dependencies of every converted crate (all on the allowed list).
 const CARGO_DEPENDENCIES: &str = "indexmap = { version = \"2\", features = [\"serde\"] }\n\
@@ -179,6 +212,9 @@ pub struct Skeleton {
     python: Option<PythonEntry>,
     /// C: the module with `main`. `None` for TypeScript and Python.
     c: Option<CEntry>,
+    /// Go: the module of `package main` and the `init` functions.
+    /// `None` for the other languages.
+    go: Option<GoEntry>,
     /// C: c2rust's machine translation of a function, by slot id: shown
     /// to the model as a reference only, never put in the crate (stage 3
     /// decision 2). Empty for TypeScript and Python, and without c2rust.
@@ -198,6 +234,17 @@ struct CEntry {
     module: Option<String>,
     /// `main` takes `argc` and `argv`.
     argv: bool,
+}
+
+/// How a Go crate starts (see [`Skeleton::main_rs`]).
+#[derive(Debug, Clone)]
+struct GoEntry {
+    /// The Rust module of `package main` with `func main`; `None` when
+    /// there is none.
+    module: Option<String>,
+    /// `module::init` of every package's `init` functions, imported
+    /// packages first.
+    inits: Vec<String>,
 }
 
 /// How a Python crate starts (see [`Skeleton::main_rs`]).
@@ -346,6 +393,9 @@ pub fn generate(program: &Program, package: &str) -> Skeleton {
     if program.lang == "c" {
         return c_rules::generate(program, package);
     }
+    if program.lang == "go" {
+        return go_rules::generate(program, package);
+    }
     let python = program.lang == "python";
     let (extension, suffix) = if python {
         (".py", "_py")
@@ -415,6 +465,7 @@ pub fn generate(program: &Program, package: &str) -> Skeleton {
         impl_generics: builder.impl_generics,
         python,
         c: None,
+        go: None,
         references: BTreeMap::new(),
         includes: BTreeMap::new(),
     }
@@ -1661,6 +1712,11 @@ impl Skeleton {
         self.c.is_some()
     }
 
+    /// Whether the crate is converted from Go.
+    pub fn is_go(&self) -> bool {
+        self.go.is_some()
+    }
+
     /// Whether `owner` in `module` is a generic class (its methods go in
     /// an `impl<T: ...> Owner<T>` block).
     pub fn generic_owner(&self, module: &str, owner: &str) -> bool {
@@ -1712,6 +1768,9 @@ impl Skeleton {
     pub fn main_rs(&self) -> String {
         if let Some(entry) = &self.c {
             return self.main_rs_c(entry);
+        }
+        if let Some(entry) = &self.go {
+            return self.main_rs_go(entry);
         }
         let (language, runtime) = match &self.python {
             Some(_) => ("Python", "py"),
@@ -1780,6 +1839,29 @@ impl Skeleton {
         code
     }
 
+    /// `src/main.rs` of a Go crate: the modules, and `main`, which runs
+    /// the packages' `init` functions, then Go's `main`, and exits with 0
+    /// as a Go program that returns from `main` does.
+    fn main_rs_go(&self, entry: &GoEntry) -> String {
+        let mut code = String::from(
+            "//! Converted from Go by rustport.\n\n#![forbid(unsafe_code)]\n#![allow(\n    dead_code,\n    unused_imports,\n    unused_variables,\n    unused_mut,\n    unused_assignments,\n    unreachable_code,\n    non_snake_case,\n    non_camel_case_types,\n    non_upper_case_globals,\n    clippy::all\n)]\n\nmod go;\n",
+        );
+        let mut names: Vec<&str> = self.modules.iter().map(|m| m.name.as_str()).collect();
+        names.sort();
+        for name in names {
+            let _ = writeln!(code, "mod {name};");
+        }
+        code.push_str("\nfn main() {\n");
+        for init in &entry.inits {
+            let _ = writeln!(code, "    {init}();");
+        }
+        if let Some(module) = &entry.module {
+            let _ = writeln!(code, "    {module}::main();");
+        }
+        code.push_str("    go::os::exit(0);\n}\n");
+        code
+    }
+
     /// The skeleton alone, for `--skeleton-only` and the check after a
     /// build error in code the model did not write: every slot `todo!()`,
     /// and a placeholder `pub fn name() { todo!() }` for each free function
@@ -1813,6 +1895,11 @@ impl Skeleton {
         if self.c.is_some() {
             // C has no exceptions: no `thrown.rs`.
             files.insert(RUNTIME_C_PATH.to_string(), RUNTIME_C.to_string());
+        } else if self.go.is_some() {
+            // Go's errors are values: no `thrown.rs`.
+            for (path, text) in RUNTIME_GO {
+                files.insert(path.to_string(), text.to_string());
+            }
         } else if self.python.is_some() {
             for (path, text) in RUNTIME_PY {
                 files.insert(path.to_string(), text.to_string());
