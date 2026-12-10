@@ -1231,10 +1231,11 @@ class Program:
                     dynamic = dynamic or n.attr == "__dict__"
                 elif isinstance(n, ast.Constant) and isinstance(n.value, str):
                     texts.add(n.value)
-                elif isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in ("getattr", "setattr", "delattr", "vars"):
+                elif isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in ("getattr", "setattr", "delattr"):
                     given = n.args[1] if len(n.args) > 1 else None
-                    named = isinstance(given, ast.Constant) and isinstance(given.value, str)
-                    dynamic = dynamic or n.func.id == "vars" or not named
+                    dynamic = dynamic or not (isinstance(given, ast.Constant) and isinstance(given.value, str))
+                elif isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "vars":
+                    dynamic = True
             cache[rel] = (attrs, texts, dynamic)
         return cache[rel]
 

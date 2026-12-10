@@ -1251,6 +1251,21 @@ class Row:
 class Plain:
     def tail(self, s):
         return re.search(r"\d+$", s)
+
+
+class Opts:
+    ok: bool = re.search(r"\d+$", sys.argv[0]) is not None
+
+
+def kw(*, strict=re.search(r"(?=a)", sys.argv[0])):
+    return strict
+
+
+class Odd(
+    dict if re.search(r"(?<=a)", sys.argv[0]) else object,
+    flag=re.search(r"(?=b)", "x"),
+):
+    pass
 "#;
     let (stops, helper, program) = regex_marks("places", main, &[]);
     let why = "regular expression outside the v1 range";
@@ -1264,11 +1279,14 @@ class Plain:
             format!("26 {why}: lookaround (re.match)"),
             format!("34 {why}: lookaround (re.compile)"),
             format!("38 {why}: lookaround (re.findall)"),
+            format!("61 {why}: lookaround (re.search)"),
+            format!("66 {why}: lookaround (re.search)"),
+            format!("67 {why}: lookaround (re.search)"),
         ],
         "{:?}",
         program.unsupported
     );
-    assert_eq!(helper, [14, 19, 30, 46, 49, 54]);
+    assert_eq!(helper, [14, 19, 30, 46, 49, 54, 58]);
     // `Parser` and `Cfg` have class attributes that are not literals: the
     // skeleton does not move them (a note), so they have no slots.
     let skeleton = rustport::skeleton::generate(&program, "places");
@@ -1284,7 +1302,8 @@ class Plain:
             "main_py::g",
             "main_py::Row::new",
             "main_py::Row::tail",
-            "main_py::Plain::tail"
+            "main_py::Plain::tail",
+            "main_py::Opts::new"
         ]
     );
     let unmarked: Vec<&str> = skeleton
