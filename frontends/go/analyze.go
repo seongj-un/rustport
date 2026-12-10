@@ -483,12 +483,9 @@ func isRefType(t types.Type) bool {
 // varRebound: the code assigns package variable v another value or takes
 // its address; a write through it (`*v = x`) is not one.
 func (x *extractor) varRebound(v *types.Var) bool {
-	for _, p := range x.m.order {
-		for _, f := range p.files {
-			flags := x.usesOf(v, f.ast, p.info, 0)
-			if flags.rebound || flags.addressed {
-				return true
-			}
+	for _, flags := range x.pkgVarFlags(v) {
+		if flags.rebound || flags.addressed {
+			return true
 		}
 	}
 	return false
@@ -501,20 +498,71 @@ func (x *extractor) varWritten(v *types.Var) bool {
 		return got
 	}
 	got := false
-	for _, p := range x.m.order {
-		for _, f := range p.files {
-			flags := x.usesOf(v, f.ast, p.info, 0)
-			if flags.mutated || flags.rebound || flags.resliced || flags.appended || flags.addressed || flags.passed {
-				got = true
-				break
-			}
-		}
-		if got {
+	for _, flags := range x.pkgVarFlags(v) {
+		if flags.mutated || flags.rebound || flags.resliced || flags.appended || flags.addressed || flags.passed {
+			got = true
 			break
 		}
 	}
 	x.written[v] = got
 	return got
+}
+
+// pkgVarUse is one use of a package variable: the identifier, the nodes
+// from its file down to it, and the file's package.
+type pkgVarUse struct {
+	id    *ast.Ident
+	stack []ast.Node
+	file  *ast.File
+	info  *types.Info
+}
+
+// pkgVarFlags reads the uses of package variable v file by file, as
+// usesOf over each file would, from an index of every package variable's
+// uses built in one walk (indexPkgVarUses). Walking every file once per
+// variable took 36 s for 2000 variables beside 4000 functions.
+func (x *extractor) pkgVarFlags(v *types.Var) []useFlags {
+	if x.pkgUses == nil {
+		x.indexPkgVarUses()
+	}
+	var out []useFlags
+	var cur *ast.File
+	for _, u := range x.pkgUses[v] {
+		if u.file != cur {
+			cur = u.file
+			out = append(out, useFlags{})
+		}
+		x.classify(u.id, u.stack, u.info, u.file, 0, &out[len(out)-1])
+	}
+	return out
+}
+
+// indexPkgVarUses notes every use of a package variable in the program,
+// in file order.
+func (x *extractor) indexPkgVarUses() {
+	x.pkgUses = map[*types.Var][]pkgVarUse{}
+	for _, p := range x.m.order {
+		for _, f := range p.files {
+			var stack []ast.Node
+			ast.Inspect(f.ast, func(n ast.Node) bool {
+				if n == nil {
+					stack = stack[:len(stack)-1]
+					return true
+				}
+				stack = append(stack, n)
+				id, ok := n.(*ast.Ident)
+				if !ok {
+					return true
+				}
+				v, ok := p.info.Uses[id].(*types.Var)
+				if !ok || v.Pkg() == nil || v.Parent() != v.Pkg().Scope() {
+					return true
+				}
+				x.pkgUses[v] = append(x.pkgUses[v], pkgVarUse{id, append([]ast.Node(nil), stack...), f.ast, p.info})
+				return true
+			})
+		}
+	}
 }
 
 // returnsFresh: the function gives back `*T` made on the spot: every

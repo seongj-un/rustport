@@ -55,6 +55,8 @@ type extractor struct {
 	flagTargets    map[*types.Var][]flagTarget
 	otherAddressed map[*types.Var]bool
 	constOf        map[*types.Var]*Const
+	// pkgUses indexes every use of a package variable (pkgVarFlags).
+	pkgUses map[*types.Var][]pkgVarUse
 }
 
 func extract(src, goroot string) (*Program, error) {
