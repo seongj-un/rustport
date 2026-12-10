@@ -1263,6 +1263,47 @@ fn str_methods_are_bounded_before_they_build_a_text() {
     }
 }
 
+/// Review of #57 (note 3): a `re.escape(...)` part may end with a newline,
+/// so rule A does not hold right after it: with an alternative or a lazy
+/// or variable repeat the pattern stops (`(?:{re.escape(a)}|...)$` gives
+/// Python (0, 1) and the helper (0, 2) on "x\n" with a = "x", b = "x\n").
+/// A pattern all of one width passes, as does a known character after the
+/// part.
+#[test]
+fn escaped_parts_may_end_with_a_newline() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir(&src).unwrap();
+    let lines = [
+        "import re",
+        "",
+        "",
+        "def check(a, b, sep, unit, name, x, s):",
+        "    re.search(rf\"^(?:{re.escape(a)}|{re.escape(b)})$\", s)",
+        "    re.search(r\"^a(?:\" + re.escape(sep) + r\")??$\", s)",
+        "    re.search(rf\"^\\w+{re.escape(unit)}$\", s)",
+        "    re.search(rf\"^({re.escape(a)})(?:{re.escape(b)}|\\n)$\", s)",
+        "    re.search(rf\"^{re.escape(name)}$\", s)",
+        "    re.search(re.escape(x) + \"$\", s)",
+        "    re.search(rf\"^{re.escape(name)}\\.txt$\", s)",
+        "    re.search(rf\"^\\d{{2}}{re.escape(name)}$\", s)",
+    ];
+    fs::write(src.join("main.py"), lines.join("\n") + "\n").unwrap();
+    let program = extract_py(&src, None).unwrap_or_else(|e| panic!("{e:?}"));
+    let stops: Vec<u32> = program
+        .unsupported
+        .iter()
+        .filter(|u| {
+            u.construct
+                == "regular expression outside the v1 range: $ without MULTILINE (re.search)"
+        })
+        .map(|u| u.line)
+        .collect();
+    assert_eq!(stops, [5, 6, 7, 8], "{:?}", program.unsupported);
+    let helper: Vec<u32> = program.regex_helper_calls.iter().map(|c| c.line).collect();
+    assert_eq!(helper, [9, 10, 11, 12]);
+}
+
 /// Issue #53: `from pkg import mod` imports the submodule `pkg/mod.py`
 /// when `pkg/__init__.py` does not bind `mod` itself (Python looks at the
 /// package's names first), like `import pkg.mod as mod`: the skeleton

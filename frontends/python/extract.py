@@ -155,6 +155,11 @@ REGEX_FLAGS_AT = {
 
 REGEX_SEARCH_USES = {"search", "match"}
 
+# Stands for the text of a `re.escape(...)` part when a pattern is checked
+# (a private-use character no pattern needs): a run of plain characters of
+# any length that may end with a newline (review of #57).
+ESCAPE_MARK = "\ue000"
+
 # Issue #59: str methods whose result on fixed texts the frontend computes
 # (with CPython itself) to read a pattern built from constants, and the
 # limits of what it computes.
@@ -339,7 +344,10 @@ def regex_difference(text, flags, use="other"):
          matches a newline (`\\s*$`, `[^:]+$`);
       C. it is the last alternative of a group, alone, after an
          alternative of one character that matches a newline
-         (`(?:\\s|$)`).
+         (`(?:\\s|$)`);
+      D. the pattern has a `re.escape` part (ESCAPE_MARK, whose text may
+         end with a newline, so A does not hold right after it) and is all
+         of one width with no choice (`re.escape(x) + "$"`).
     Anything else stops: a bounded or lazy repeat before it (`\\s?$`,
     `\\s*?$`), `$` as an earlier alternative (`(?:$|\\s)`), and `\\Z` in a
     pattern that needs the helper (it would match before the newline)."""
@@ -372,9 +380,10 @@ def regex_difference(text, flags, use="other"):
 
     def newline_in(op, av, dotall):
         """Whether the one-character item matches "\\n": True, False, or
-        None when this does not know the item."""
+        None when this does not know the item (a `re.escape` part, whose
+        text may end with one)."""
         if op == c.LITERAL:
-            return av == 10
+            return None if av == ord(ESCAPE_MARK) else av == 10
         if op == c.NOT_LITERAL:
             return av != 10
         if op == c.ANY:
@@ -385,6 +394,8 @@ def regex_difference(text, flags, use="other"):
         for o, a in av:
             if o == c.NEGATE:
                 negate = True
+            elif o == c.LITERAL and a == ord(ESCAPE_MARK):
+                return None  # `(?:a|{re.escape(x)})` is parsed into a class
             elif o == c.LITERAL:
                 hit = hit or a == 10
             elif o == c.RANGE:
@@ -449,6 +460,31 @@ def regex_difference(text, flags, use="other"):
             newline, empty = ends(seq[:j], d)
         return newline is False  # A
 
+    def fixed(items):
+        """Whether every way through the items has the same width and no
+        choice: one-character items, assertions, groups of those and `{n}`
+        repeats, no alternative and no other repeat."""
+        for op, av in items:
+            if op in (c.LITERAL, c.NOT_LITERAL, c.ANY, c.IN, c.AT):
+                continue
+            if op == c.SUBPATTERN and fixed(av[3]):
+                continue
+            if op in (c.MAX_REPEAT, c.MIN_REPEAT) and av[0] == av[1] and fixed(av[2]):
+                continue
+            return False
+        return True
+
+    # D (review of #57): a pattern with a `re.escape` part (plain
+    # characters, any of which may be a newline) passes A only when the
+    # last character before `$` is known; otherwise only when the whole
+    # pattern is of one width with no choice (`re.escape(x) + "$"`,
+    # `^{re.escape(x)}$`): a match then ends at the end of the text or
+    # right before its final newline, never both from one start, so the
+    # helper's earlier start is Python's match. Not with a `|` anywhere:
+    # the parser turns `(?:{re.escape(a)}|\n)` into a class of one width
+    # and factors `(?:{re.escape(a)}x|{re.escape(b)}y)`, while the real
+    # parts may differ in length.
+    escaped = ESCAPE_MARK in text and "|" not in text and fixed(parsed)
     helper = False
     end_string = False
 
@@ -471,7 +507,7 @@ def regex_difference(text, flags, use="other"):
                 if not last or use == "other":
                     return "$ without MULTILINE"
                 if use == "search":
-                    if not dollar_fits(items, i, dotall, outer, in_branch, branch):
+                    if not (dollar_fits(items, i, dotall, outer, in_branch, branch) or escaped):
                         return "$ without MULTILINE"
                     helper = True
             why = None
@@ -867,7 +903,7 @@ class Program:
                 return combine([left] + args, lambda t, *a: text_op(t, "%", (tuple(a),)))
             return combine([left] + args, lambda t, a: text_op(t, "%", (a,)))
         if isinstance(node, ast.Call) and scope.dotted(node.func) == ("std", "re", "escape"):
-            return None if exact else ("x",)
+            return None if exact else (ESCAPE_MARK,)
         if isinstance(node, ast.JoinedStr):
             parts = []
             for value in node.values:
@@ -876,7 +912,7 @@ class Program:
                 elif value.conversion != -1 or value.format_spec is not None:
                     return None
                 elif not exact and isinstance(value.value, ast.Call) and scope.dotted(value.value.func) == ("std", "re", "escape"):
-                    parts.append(("x",))
+                    parts.append((ESCAPE_MARK,))
                 else:
                     parts.append(self.static_values(rel, value.value, scope, depth + 1, True))
             return combine(parts, lambda *p: joined(p))
