@@ -38,6 +38,10 @@ type extractor struct {
 	// written holds varWritten per package variable: an initial value
 	// that shares another's asks again (sharesWritten).
 	written map[*types.Var]bool
+	// keeps holds keepsParam per parameter; owners the declaration of
+	// each parameter (paramOwner).
+	keeps  map[*types.Var]bool
+	owners map[*types.Var]funcDecl
 }
 
 func extract(src, goroot string) (*Program, error) {
@@ -55,6 +59,7 @@ func extract(src, goroot string) (*Program, error) {
 		seenStd:    map[string]bool{},
 		called:     map[*file]map[ast.Expr]bool{},
 		written:    map[*types.Var]bool{},
+		keeps:      map[*types.Var]bool{},
 	}
 	x.index()
 	x.analyzeParams()
@@ -76,6 +81,7 @@ func extract(src, goroot string) (*Program, error) {
 	for _, p := range m.order {
 		for _, f := range p.files {
 			x.scan(p, f)
+			x.checkAddresses(p, f)
 		}
 	}
 	if main, ok := m.pkgs[m.path]; ok && main.name == "main" {
@@ -442,10 +448,10 @@ func (x *extractor) valueItems(p *pkg, f *file, d *ast.GenDecl, s *ast.ValueSpec
 			if value != nil {
 				// The skeleton keeps each package variable in storage of
 				// its own, so an initial value that would share another's
-				// cannot keep the alias (review of PR #66).
-				if why := addressInit(p.info, value); why != "" {
-					x.m.unsupported(f.rel, n.Pos(), why)
-				} else if x.sharesWritten(p.info, value, o) {
+				// cannot keep the alias (review of PR #66). An address of
+				// another variable stops wherever it is made
+				// (checkAddresses).
+				if x.sharesWritten(p.info, value, o) {
 					x.m.unsupported(f.rel, n.Pos(), "package variable whose initial value shares a slice or map with a package variable the code changes")
 				}
 				c.ErrorText = errorsNewText(p.info, value)
@@ -631,63 +637,6 @@ func plainExpr(info *types.Info, e ast.Expr, depth int) bool {
 		return false
 	}
 	return false
-}
-
-// addressInit: why the initial value e cannot be kept apart from what it
-// points into (review of PR #66), or "" when it can: it takes the address
-// of a variable or a part of one (`&x`, `&cfg.Port`, `&items[0]`; `&T{..}`
-// makes a new value), slices an array (`arr[:]`, which only a variable
-// can be), or binds a method with a pointer receiver to a variable that is
-// no pointer (`counter.Inc` takes `&counter`). The skeleton keeps each
-// package variable in a cell or state of its own, and a `go::Ptr` holds
-// its own value, so the alias would be lost. The bodies of function
-// literals do not run then.
-func addressInit(info *types.Info, e ast.Expr) string {
-	why := ""
-	called := map[ast.Expr]bool{}
-	ast.Inspect(e, func(n ast.Node) bool {
-		if why != "" {
-			return false
-		}
-		switch n := n.(type) {
-		case *ast.FuncLit:
-			return false
-		case *ast.CallExpr:
-			called[unparen(n.Fun)] = true
-		case *ast.UnaryExpr:
-			if _, fresh := unparen(n.X).(*ast.CompositeLit); n.Op == token.AND && !fresh {
-				why = "package variable whose initial value takes the address of a variable"
-			}
-		case *ast.SliceExpr:
-			t := info.TypeOf(n.X)
-			if p, ok := t.Underlying().(*types.Pointer); ok {
-				t = p.Elem()
-			}
-			if _, arr := t.Underlying().(*types.Array); arr {
-				why = "package variable whose initial value slices an array variable"
-			}
-		case *ast.SelectorExpr:
-			sel := info.Selections[n]
-			if sel == nil || sel.Kind() != types.MethodVal || called[n] {
-				break
-			}
-			fn, _ := sel.Obj().(*types.Func)
-			if fn == nil {
-				break
-			}
-			recv := fn.Type().(*types.Signature).Recv()
-			if recv == nil {
-				break
-			}
-			if _, ptr := recv.Type().(*types.Pointer); ptr {
-				if _, already := info.TypeOf(n.X).Underlying().(*types.Pointer); !already {
-					why = "package variable whose initial value takes the address of a variable"
-				}
-			}
-		}
-		return why == ""
-	})
-	return why
 }
 
 // sharesWritten: the initial value e of package variable v holds a slice,

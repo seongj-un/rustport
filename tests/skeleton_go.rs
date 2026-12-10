@@ -684,8 +684,10 @@ fn var_kinds<'a>(
 
 /// Issue #64 (Momus, PR #63 review): another package changing a variable
 /// through its package name (`conf.Base = 1`) changes it, in each of the
-/// five ways: assignment, `++`, a slice element, a map entry, and taking
-/// its address. None of them is a Rust `const` or read afresh any more.
+/// five ways: assignment, `++`, a slice element, a map entry, and lending
+/// its address to a function that writes through it (bound to a local, an
+/// address stops: `addresses_kept_beyond_a_call_stop`). None of them is a
+/// Rust `const` or read afresh any more.
 #[test]
 fn variables_another_package_changes_are_changed() {
     let dir = tempfile::tempdir().unwrap();
@@ -700,7 +702,7 @@ fn variables_another_package_changes_are_changed() {
             ),
             (
                 "main.go",
-                "package main\n\nimport (\n\t\"fmt\"\n\n\t\"example.com/m/conf\"\n)\n\nfunc main() {\n\tconf.Base = 1\n\tconf.Count++\n\tconf.Items[0] = 9\n\tconf.Table[\"b\"] = 2\n\tp := &conf.Ptr\n\t*p = 6\n\tfmt.Println(conf.Base, conf.Count, conf.Items, conf.Table, conf.Ptr, conf.Kept)\n}\n",
+                "package main\n\nimport (\n\t\"fmt\"\n\n\t\"example.com/m/conf\"\n)\n\nfunc set(p *int) { *p = 6 }\n\nfunc main() {\n\tconf.Base = 1\n\tconf.Count++\n\tconf.Items[0] = 9\n\tconf.Table[\"b\"] = 2\n\tset(&conf.Ptr)\n\tfmt.Println(conf.Base, conf.Count, conf.Items, conf.Table, conf.Ptr, conf.Kept)\n}\n",
             ),
         ],
     );
@@ -820,18 +822,23 @@ func main() {
     );
 }
 
-/// (line, construct) of the stops about an initial value sharing storage.
-fn sharing_stops(program: &rustport::ir::Program) -> Vec<(u32, &str)> {
-    program
+/// The stop for an address of a package variable that may outlive its use.
+const ADDRESS_KEPT: &str = "address of a package variable kept beyond the call that borrows it";
+
+/// The stop for an initial value sharing a slice or map with a variable
+/// the code changes.
+const SHARES_CHANGED: &str = "package variable whose initial value shares a slice or map with a package variable the code changes";
+
+/// (file, line, construct) of the stops about storage two variables share.
+fn sharing_stops(program: &rustport::ir::Program) -> Vec<(&str, u32, &str)> {
+    let mut stops: Vec<(&str, u32, &str)> = program
         .unsupported
         .iter()
-        .filter(|u| {
-            u.construct
-                .starts_with("package variable whose initial value")
-                && !u.construct.contains("rules cannot write")
-        })
-        .map(|u| (u.line, u.construct.as_str()))
-        .collect()
+        .filter(|u| u.construct == ADDRESS_KEPT || u.construct == SHARES_CHANGED)
+        .map(|u| (u.file.as_str(), u.line, u.construct.as_str()))
+        .collect();
+    stops.sort();
+    stops
 }
 
 /// Review of PR #66 (Momus, required 1): the skeleton keeps every package
@@ -910,34 +917,399 @@ func main() {
         "Go 1.27.5"
     );
     let program = extract_go(&src).unwrap();
-    let address = "package variable whose initial value takes the address of a variable";
     assert_eq!(
         sharing_stops(&program),
         [
-            (11, address),
-            (15, address),
-            (19, address),
-            (
-                23,
-                "package variable whose initial value slices an array variable"
-            ),
-            (
-                27,
-                "package variable whose initial value shares a slice or map with a package variable the code changes"
-            ),
-            (39, address),
+            ("main.go", 11, ADDRESS_KEPT),
+            ("main.go", 15, ADDRESS_KEPT),
+            ("main.go", 19, ADDRESS_KEPT),
+            ("main.go", 23, ADDRESS_KEPT),
+            ("main.go", 27, SHARES_CHANGED),
+            ("main.go", 39, ADDRESS_KEPT),
         ],
         "{:?}",
         program.unsupported
     );
 }
 
+/// Review of PR #66, round 2 (Momus, required 1): an address of a package
+/// variable made in a function body and handed on (returned by `addr`,
+/// assigned by `init`, an array slice returned by `all`) breaks the alias
+/// as one in an initial value does: Go prints `5 5`, the conversion would
+/// print `10 5`. So every address of a package variable, or of a part of
+/// one, stops unless it is only lent for a call (`checkAddresses`): bound
+/// to a local, put in a composite literal, kept by a project function or
+/// method, captured by a returned closure, passed back to its own function,
+/// given to a function value or an interface method, a method value, a
+/// parameter's method value or reslice returned (`bind`, `rest`), appended
+/// as an element, or converted to another slice type.
+#[test]
+fn addresses_kept_beyond_a_call_stop() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    write_project(
+        &src,
+        &[
+            (
+                "main.go",
+                r#"package main
+
+import "fmt"
+
+type Config struct{ Port int }
+
+func start() int { return 10 }
+
+var x = start()
+
+var p = addr()
+
+func addr() *int { return &x }
+
+func load() Config { return Config{Port: 80} }
+
+var active = load()
+
+var current *Config
+
+func init() { current = &active }
+
+var arr = [3]int{1, 2, 3}
+
+var view = all()
+
+func all() []int { return arr[:] }
+
+func main() {
+	*p = 5
+	current.Port = 8080
+	view[0] = 9
+	fmt.Println(x, *p, active.Port, current.Port, arr, view)
+	kept()
+	handed()
+	more()
+}
+"#,
+            ),
+            (
+                "more.go",
+                r#"package main
+
+import "fmt"
+
+func bind(c *counter) func() { return c.Inc }
+
+var ctr2 counter
+
+func rest(s []int) []int { return s[1:] }
+
+var nums2 = [3]int{1, 2, 3}
+
+var ptrs []*int
+
+var x2 = 1
+
+type ints []int
+
+var arr3 = [2]int{1, 2}
+
+func more() {
+	g := bind(&ctr2)
+	g()
+	r := rest(nums2[:])
+	r[0] = 9
+	ptrs = append(ptrs, &x2)
+	*ptrs[0] = 5
+	view2 := ints(arr3[:])
+	view2[1] = 7
+	fmt.Println(ctr2.n, nums2, x2, arr3)
+}
+"#,
+            ),
+            (
+                "kept.go",
+                r#"package main
+
+import "fmt"
+
+type item struct{ n int }
+
+var items = []item{{1}, {2}}
+
+type window struct{ cells []int }
+
+var grid [4]int
+
+var saved *int
+
+func keep(q *int) { saved = q }
+
+var y = 1
+
+type reg struct{ n int }
+
+var regs []*reg
+
+func (r *reg) add() { regs = append(regs, r) }
+
+var rg reg
+
+func later(q *int) func() int { return func() int { return *q } }
+
+var z = 2
+
+func kept() {
+	it := &items[0]
+	it.n = 3
+	win := window{cells: grid[:]}
+	win.cells[1] = 6
+	keep(&y)
+	*saved = 7
+	rg.add()
+	regs[0].n = 8
+	f := later(&z)
+	z = 9
+	fmt.Println(items[0].n, grid, y, rg.n, f())
+}
+"#,
+            ),
+            (
+                "handed.go",
+                r#"package main
+
+import "fmt"
+
+func spin(q *int, n int) {
+	if n > 0 {
+		spin(q, n-1)
+	}
+	*q += n
+}
+
+var w = 0
+
+func bump(q *int) { *q++ }
+
+var v = 0
+
+type setter interface{ set(q *int) }
+
+type impl struct{}
+
+func (impl) set(q *int) { *q = 4 }
+
+var u = 0
+
+type counter struct{ n int }
+
+func (c *counter) Inc() { c.n++ }
+
+var ctr counter
+
+func handed() {
+	spin(&w, 2)
+	use := bump
+	use(&v)
+	var s setter = impl{}
+	s.set(&u)
+	h := ctr.Inc
+	h()
+	fmt.Println(w, v, u, ctr.n)
+}
+"#,
+            ),
+        ],
+    );
+    assert_eq!(
+        go_run(&src).0,
+        "5 5 8080 8080 [9 2 3] [9 2 3]\n3 [0 6 0 0] 7 8 9\n3 1 4 1\n1 [1 9 3] 5 [1 7]\n",
+        "Go 1.27.5"
+    );
+    let program = extract_go(&src).unwrap();
+    assert_eq!(
+        sharing_stops(&program),
+        [
+            ("handed.go", 33, ADDRESS_KEPT),
+            ("handed.go", 35, ADDRESS_KEPT),
+            ("handed.go", 37, ADDRESS_KEPT),
+            ("handed.go", 38, ADDRESS_KEPT),
+            ("kept.go", 32, ADDRESS_KEPT),
+            ("kept.go", 34, ADDRESS_KEPT),
+            ("kept.go", 36, ADDRESS_KEPT),
+            ("kept.go", 38, ADDRESS_KEPT),
+            ("kept.go", 40, ADDRESS_KEPT),
+            ("main.go", 13, ADDRESS_KEPT),
+            ("main.go", 21, ADDRESS_KEPT),
+            ("main.go", 27, ADDRESS_KEPT),
+            ("more.go", 22, ADDRESS_KEPT),
+            ("more.go", 24, ADDRESS_KEPT),
+            ("more.go", 26, ADDRESS_KEPT),
+            ("more.go", 28, ADDRESS_KEPT),
+        ],
+        "{:?}",
+        program.unsupported
+    );
+}
+
+/// Review of PR #66, round 2: an address only lent for a call converts,
+/// as a Rust borrow of the variable's state. A project function that reads
+/// through it (`sum(&items)`, Momus note 3), passes it on to one that
+/// writes a field (`fill` to `set`), sorts through it in a closure given
+/// to `sort.Slice`, or reslices it into itself (`s = s[1:]`); a method
+/// called on the variable (`ctr.Twice` calls `c.Inc`); a standard function
+/// that keeps nothing (`utf8.EncodeRune`, `fmt.Println`, `copy`, a
+/// conversion to a string). `flag.StringVar` keeps the address it is given
+/// and writes the flag there in `flag.Parse` (Go prints `y 3` for `-name=y
+/// -n=3`); the runtime's `string_var` takes a `go::Ptr`, which cannot
+/// point into the variable's state, so it stops.
+#[test]
+fn addresses_lent_for_a_call_convert() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    write_project(
+        &src,
+        &[(
+            "main.go",
+            r#"package main
+
+import (
+	"fmt"
+	"sort"
+	"strings"
+	"unicode/utf8"
+)
+
+var items = [3]int{1, 2, 3}
+
+var total = sum(&items)
+
+func sum(q *[3]int) int {
+	t := 0
+	for _, v := range q {
+		t += v
+	}
+	return t
+}
+
+type counter struct{ n int }
+
+func (c *counter) Inc() { c.n++ }
+
+func (c *counter) Twice() {
+	c.Inc()
+	c.Inc()
+}
+
+var ctr counter
+
+type config struct{ Port int }
+
+func (c config) describe() string { return fmt.Sprint("port ", c.Port) }
+
+var cfg = config{Port: 80}
+
+func fill(c *config) { set(c) }
+
+func set(c *config) {
+	if c != nil {
+		c.Port = 8080
+	}
+}
+
+var buf [4]byte
+
+var nums = [4]int{3, 1, 4, 2}
+
+func order(s []int) {
+	sort.Slice(s, func(i, j int) bool { return s[i] > s[j] })
+}
+
+var buf2 [3]byte
+
+func fillAll(s []byte) {
+	for len(s) > 0 {
+		s[0] = 'z'
+		s = s[1:]
+	}
+}
+
+var sb strings.Builder
+
+var arr2 [2]int
+
+var text = [3]byte{'a', 'b', 'c'}
+
+func main() {
+	ctr.Inc()
+	ctr.Twice()
+	n := utf8.EncodeRune(buf[:], 'é')
+	fill(&cfg)
+	fmt.Println(&cfg, cfg.describe())
+	order(nums[:])
+	fillAll(buf2[:])
+	sb.WriteString("hi")
+	copy(arr2[:], []int{7})
+	fmt.Println(total, ctr.n, n, buf, nums, string(buf2[:]), sb.String(), arr2, len(arr2[:]), string(text[:2]))
+}
+"#,
+        )],
+    );
+    assert_eq!(
+        go_run(&src).0,
+        "&{8080} port 8080\n6 3 2 [195 169 0 0] [4 3 2 1] zzz hi [7 0] 2 ab\n",
+        "Go 1.27.5"
+    );
+    let program = extract_go(&src).unwrap();
+    assert!(program.unsupported.is_empty(), "{:?}", program.unsupported);
+
+    write_project(
+        &src,
+        &[(
+            "main.go",
+            r#"package main
+
+import (
+	"flag"
+	"fmt"
+)
+
+var name = "anon"
+
+type options struct{ Count int }
+
+var opts = &options{}
+
+func main() {
+	flag.StringVar(&name, "name", "anon", "who")
+	flag.IntVar(&opts.Count, "n", 1, "how many")
+	flag.Parse()
+	fmt.Println(name, opts.Count)
+}
+"#,
+        )],
+    );
+    assert_eq!(
+        go_run_with(&src, &["-name=y", "-n=3"]).0,
+        "y 3\n",
+        "Go 1.27.5"
+    );
+    let program = extract_go(&src).unwrap();
+    assert_eq!(
+        sharing_stops(&program),
+        [("main.go", 15, ADDRESS_KEPT), ("main.go", 16, ADDRESS_KEPT)],
+        "{:?}",
+        program.unsupported
+    );
+}
+
 /// Review of PR #66 (Momus, recommended 1 and 2): slicing an array takes
-/// its address, so a slice that leaves (returned, put in a struct, given
-/// to `utf8.EncodeRune`) changes it; `for idx, last = range items` assigns
-/// both; a slice or map given to a standard function (`utf8.EncodeRune`)
-/// or a function value may be written into. Each of those variables is changed
-/// (a state), none a Rust `const` read afresh.
+/// its address, so the array a slice given to `utf8.EncodeRune` writes
+/// into is changed (a slice that is returned or put in a struct stops:
+/// `addresses_kept_beyond_a_call_stop`); `for idx, last = range items`
+/// assigns both; a slice or map given to a standard function that writes
+/// into it (`utf8.EncodeRune`), a function value or an interface method is
+/// changed. Each of those variables is a state, none a Rust `const` read
+/// afresh.
 #[test]
 fn array_slices_range_assignments_and_unknown_callees_change_variables() {
     let dir = tempfile::tempdir().unwrap();
@@ -952,12 +1324,6 @@ import (
 	"fmt"
 	"unicode/utf8"
 )
-
-type window struct{ cells []int }
-
-var counts [3]int
-
-var grid [4]int
 
 var buf [4]byte
 
@@ -983,32 +1349,26 @@ func (upper) fill(b []byte) { b[0] = 'U' }
 
 func encode(b []byte) { utf8.EncodeRune(b, 'x') }
 
-func slots() []int { return counts[:] }
-
 func fill(m map[string]int) { m["k"] = 1 }
 
 func main() {
 	var fl filler = upper{}
 	fl.fill(data2)
 	encode(data3)
-	s := slots()
-	s[1] = 7
-	w := window{cells: grid[:]}
-	w.cells[2] = 5
 	n := utf8.EncodeRune(buf[:], 'é')
 	for idx, last = range items {
 	}
 	utf8.EncodeRune(data, 'h')
 	call := fill
 	call(table)
-	fmt.Println(counts, grid, n, buf[:n], buf, idx, last, data[0], data[1], table["k"], data2[0], data3[0])
+	fmt.Println(n, buf[:n], buf, idx, last, data[0], data[1], table["k"], data2[0], data3[0])
 }
 "#,
         )],
     );
     assert_eq!(
         go_run(&src).0,
-        "[0 7 0] [0 0 5 0] 2 [195 169] [195 169 0 0] 1 b 104 0 1 85 120\n",
+        "2 [195 169] [195 169 0 0] 1 b 104 0 1 85 120\n",
         "Go 1.27.5"
     );
     let program = extract_go(&src).unwrap();
@@ -1016,8 +1376,6 @@ func main() {
     assert_eq!(
         var_kinds(&program, "main.go"),
         [
-            ("counts", true, true, false),
-            ("grid", true, true, false),
             ("buf", true, true, false),
             ("idx", true, true, false),
             ("last", true, true, false),
@@ -1144,6 +1502,42 @@ fn sharing_and_plain_checks_read_in_seconds() {
         "{:?}",
         program.notes
     );
+}
+
+/// The address rule at its worst shapes, n = 2000: one variable lent 2000
+/// times to the head of a chain of 2000 functions that each pass the
+/// pointer on, 2000 calls of a pointer method on one variable, and 500
+/// more variables lent to the same chain. Each parameter is looked into
+/// once (keepsParam), not once per address given to it; none of it stops.
+#[test]
+fn address_checks_read_in_seconds() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    let n = 2000;
+    let mut text = String::from(
+        "package main\n\ntype counter struct{ n int }\n\nfunc (c *counter) Inc() { c.n++ }\n\nvar ctr counter\n\nvar x int\n",
+    );
+    for i in 0..n {
+        text.push_str(&format!("\nfunc f{i}(p *int) {{ f{}(p) }}\n", i + 1));
+    }
+    text.push_str(&format!("\nfunc f{n}(p *int) {{ *p++ }}\n"));
+    for i in 0..n / 4 {
+        text.push_str(&format!("\nvar v{i} int\n"));
+    }
+    text.push_str("\nfunc main() {\n");
+    for _ in 0..n {
+        text.push_str("\tf0(&x)\n\tctr.Inc()\n");
+    }
+    for i in 0..n / 4 {
+        text.push_str(&format!("\tf0(&v{i})\n"));
+    }
+    text.push_str("}\n");
+    write_project(&src, &[("main.go", &text)]);
+    let started = std::time::Instant::now();
+    let program = extract_go(&src).unwrap();
+    let took = started.elapsed();
+    assert!(took.as_secs() < 30, "{took:?}");
+    assert!(program.unsupported.is_empty(), "{:?}", program.unsupported);
 }
 
 /// Review of PR #66 (Argus, note 1): only an initial value that is one
