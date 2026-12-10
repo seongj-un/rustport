@@ -210,18 +210,14 @@ pub fn len(s: &str) -> usize {
     s.encode_utf16().count()
 }
 
-/// A string from UTF-16 code units cut out of a JavaScript string (issue
-/// #52). A cut that splits a surrogate pair leaves an unpaired surrogate,
-/// which JavaScript keeps (`JSON.stringify` writes it as `\ud83d`) and a
-/// Rust string cannot hold: the program stops here instead of going on
-/// with U+FFFD, a different result nothing would show.
-fn from_units(units: &[u16], what: &str) -> String {
-    match String::from_utf16(units) {
-        Ok(text) => text,
-        Err(_) => panic!(
-            "rustport: {what}이(가) 서로게이트 쌍을 갈라 짝 없는 서로게이트가 생겼습니다. Rust 문자열은 이것을 담을 수 없어 멈춥니다(v1 범위 밖, docs/convert.md)"
-        ),
-    }
+/// A string from UTF-16 code units cut out of a JavaScript string. A cut
+/// that splits a surrogate pair leaves an unpaired surrogate, which a Rust
+/// string cannot hold: it becomes U+FFFD, the bytes Node writes for it to
+/// stdout or a file (`ef bf bd`). `JSON.stringify`, joining the halves
+/// again, `length` and `charCodeAt` still differ (issue #52,
+/// `docs/convert.md`).
+fn from_units(units: &[u16]) -> String {
+    String::from_utf16_lossy(units)
 }
 
 fn pad(s: &str, width: usize, fill: &str) -> String {
@@ -230,7 +226,7 @@ fn pad(s: &str, width: usize, fill: &str) -> String {
         return String::new();
     }
     let units: Vec<u16> = fill.encode_utf16().cycle().take(width - have).collect();
-    from_units(&units, "padStart/padEnd")
+    from_units(&units)
 }
 
 /// `s.padStart(width, fill)`; `fill` is usually `" "`.
@@ -291,7 +287,7 @@ pub fn slice(s: &str, start: f64, end: Option<f64>) -> String {
     if from >= to {
         String::new()
     } else {
-        from_units(&units[from..to], "slice")
+        from_units(&units[from..to])
     }
 }
 
@@ -590,7 +586,7 @@ impl JsonParser<'_> {
             if c == u16::from(b'"') {
                 self.pos += 1;
                 // `"\ud83d"` alone is a lone surrogate in JavaScript.
-                return Ok(from_units(&out, "JSON.parse의 \\u 이스케이프"));
+                return Ok(from_units(&out));
             }
             if c < 0x20 {
                 return Err(JsonFault::Message(
@@ -770,7 +766,7 @@ fn json_message(s: &[u16], fault: JsonFault) -> String {
         format!(
             "{}\"{}\"{}",
             if pos >= 10 { "..." } else { "" },
-            from_units(&s[from..to], "JSON.parse 오류 문구의 앞뒤 10자"),
+            from_units(&s[from..to]),
             if to < s.len() { "..." } else { "" }
         )
     };
@@ -1495,33 +1491,5 @@ mod tests {
         );
         assert_eq!(json_stringify(&vec![1.5, 2.0], 0), "[1.5,2]");
         assert_eq!(json_stringify(&f64::NAN, 0), "null");
-    }
-
-    /// Issue #52: a cut that splits a surrogate pair stops the program
-    /// (JavaScript keeps the lone surrogate, a Rust string cannot); a cut
-    /// on a pair's edge is an ordinary string.
-    #[test]
-    fn cuts_that_split_a_surrogate_pair_stop() {
-        let stops = |f: fn() -> String| {
-            let err = std::panic::catch_unwind(f).expect_err("a split pair must stop");
-            let text = err.downcast_ref::<String>().cloned().unwrap_or_default();
-            assert!(text.contains("서로게이트 쌍을 갈라"), "{text}");
-        };
-        let t = "가가가\u{1F600}";
-        assert_eq!(slice(t, 0.0, Some(5.0)), t);
-        assert_eq!(slice(t, 0.0, Some(3.0)), "가가가");
-        stops(|| slice("가가가\u{1F600}", 0.0, Some(4.0)));
-        stops(|| slice("\u{1F600}x", 1.0, None));
-        assert_eq!(pad_start("x", 3, "\u{1F600}"), "\u{1F600}x");
-        stops(|| pad_start("x", 2, "\u{1F600}"));
-        stops(|| pad_end("ab", 5, "\u{1F600}"));
-        assert_eq!(
-            json_parse("\"\\ud83d\\ude00\"").unwrap(),
-            serde_json::json!("\u{1F600}")
-        );
-        stops(|| {
-            let _ = json_parse("\"\\ud83d\"");
-            String::new()
-        });
     }
 }

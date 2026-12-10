@@ -23,6 +23,28 @@ fn json_parse_matches_v8() {
     }
 }
 
+/// Issue #52: a cut that splits a surrogate pair gives the bytes Node
+/// writes to stdout or a file (the lone half as U+FFFD), not a stop; the
+/// `JSON.parse` errors around one are in `JSON_PARSE` above.
+#[test]
+fn lone_surrogate_halves_print_as_node_writes_them() {
+    let hex = |s: &str| s.bytes().map(|b| format!("{b:02x}")).collect::<String>();
+    for (name, want) in LONE_SURROGATE_BYTES {
+        let got = match *name {
+            "slice" => js::slice("가가가\u{1F600}", 0.0, Some(4.0)),
+            "slice.start" => js::slice("\u{1F600}x", 1.0, None),
+            "pad_start" => js::pad_start("x", 2, "\u{1F600}"),
+            "pad_end" => js::pad_end("ab", 5, "\u{1F600}"),
+            "json_escape" => match js::json_parse("\"\\ud83d\"").unwrap() {
+                serde_json::Value::String(s) => s,
+                other => panic!("{other:?}"),
+            },
+            other => panic!("no case {other}"),
+        };
+        assert_eq!(hex(&got), *want, "{name}");
+    }
+}
+
 /// Issue #31: nesting past `JSON_MAX_DEPTH` is a `RangeError` the program
 /// can catch (100,000 levels aborted the process before); within it, a
 /// value parses, prints and is freed. Converted crates are release builds

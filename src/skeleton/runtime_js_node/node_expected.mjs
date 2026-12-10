@@ -52,6 +52,11 @@ const JSON_INPUTS = [
   // text (V8 writes the leading "..." from position 10 on).
   "[1,1,1,1,]xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", "[1,1,1,1, ]xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
   "[1,1,1,1,1,]xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", "xxxxxxxxxxxxxxxxxxxxx]", "[1,1,1,1,1,1,1,1,1,1, ]x",
+  // Issue #52: the 10 units around the error end or start inside a
+  // surrogate pair; Node prints the lone half as U+FFFD (this script's
+  // stdout writes it so), and the error is a SyntaxError the program can
+  // catch.
+  "[xabcdefgh😀aaaaaaaaaa]", '["' + "😀".repeat(6) + '", x, 1, 2, 3]',
 ];
 lines.push("/// `JSON.parse(input)`: `Ok` is what `JSON.stringify` printed back, `Err` the message.");
 lines.push("pub const JSON_PARSE: &[(&str, Result<&str, &str>)] = &[");
@@ -66,6 +71,24 @@ for (const input of JSON_INPUTS) {
 }
 lines.push("];");
 lines.push("");
+
+// Issue #52: strings whose cut splits a surrogate pair, as Node writes
+// them to stdout or a file (UTF-8, the lone half as U+FFFD): hex bytes.
+{
+  const hex = (s) => Buffer.from(s, "utf8").toString("hex");
+  const cuts = [
+    ["slice", "가가가😀".slice(0, 4)],
+    ["slice.start", "😀x".slice(1)],
+    ["pad_start", "x".padStart(2, "😀")],
+    ["pad_end", "ab".padEnd(5, "😀")],
+    ["json_escape", JSON.parse('"\\ud83d"')],
+  ];
+  lines.push("/// Strings with a lone surrogate half: the bytes Node writes for them.");
+  lines.push("pub const LONE_SURROGATE_BYTES: &[(&str, &str)] = &[");
+  for (const [name, s] of cuts) lines.push(`    (${rs(name)}, ${rs(hex(s))}),`);
+  lines.push("];");
+  lines.push("");
+}
 
 // Object key order: each scenario is a list of operations on an object
 // that starts empty; the expected value is JSON.stringify of the result.

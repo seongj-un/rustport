@@ -91,6 +91,17 @@ pub const JSON_PARSE: &[(&str, Result<&str, &str>)] = &[
     ("[1,1,1,1,1,]xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", Err("Unexpected token ']', ...\"1,1,1,1,1,]xxxxxxxxx\"... is not valid JSON")),
     ("xxxxxxxxxxxxxxxxxxxxx]", Err("Unexpected token 'x', \"xxxxxxxxxx\"... is not valid JSON")),
     ("[1,1,1,1,1,1,1,1,1,1, ]x", Err("Unexpected token ']', ...\",1,1,1,1, ]x\" is not valid JSON")),
+    ("[xabcdefgh😀aaaaaaaaaa]", Err("Unexpected token 'x', \"[xabcdefgh�\"... is not valid JSON")),
+    ("[\"😀😀😀😀😀😀\", x, 1, 2, 3]", Err("Unexpected token 'x', ...\"�😀😀😀\", x, 1, 2, 3\"... is not valid JSON")),
+];
+
+/// Strings with a lone surrogate half: the bytes Node writes for them.
+pub const LONE_SURROGATE_BYTES: &[(&str, &str)] = &[
+    ("slice", "eab080eab080eab080efbfbd"),
+    ("slice.start", "efbfbd78"),
+    ("pad_start", "efbfbd78"),
+    ("pad_end", "6162f09f9880efbfbd"),
+    ("json_escape", "efbfbd"),
 ];
 
 /// Operations on an object that starts empty, and `JSON.stringify` of it.
