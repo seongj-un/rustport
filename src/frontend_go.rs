@@ -268,10 +268,24 @@ fn partial_name() -> String {
 
 /// Reads the Go module in `src` into the intermediate representation.
 pub fn extract_go(src: &Path) -> Result<Program, Error> {
+    extract_go_within(src, Limits::FRONTEND.data)
+}
+
+/// [`extract_go`] with the frontend's data limit (`RLIMIT_DATA`) set to
+/// `data` bytes and its `GOMEMLIMIT` to three quarters of that. The tests
+/// use a smaller limit to pin how much memory a large file takes.
+pub fn extract_go_within(src: &Path, data: u64) -> Result<Program, Error> {
     let src = source_folder(src)?;
     let go = find_go()?;
     let binary = frontend_binary(&go)?;
-    let run = go_run("rustport-frontend-", &[("GOROOT", &go.root)])?;
+    let mut run = go_run("rustport-frontend-", &[("GOROOT", &go.root)])?;
+    run.env.retain(|(k, _)| k != "GOMEMLIMIT");
+    run.env
+        .push(("GOMEMLIMIT".into(), (data / 4 * 3).to_string().into()));
+    let limits = Limits {
+        data,
+        ..Limits::FRONTEND
+    };
     let path_var = sandbox::host_path();
     let mut policy = Policy::base(Some(&path_var));
     policy.read_exec(&binary);
@@ -287,7 +301,7 @@ pub fn extract_go(src: &Path) -> Result<Program, Error> {
         stdin: Stdin::Null,
         timeout: GO_TIMEOUT,
         output_cap: OUTPUT_CAP,
-        limits: Some(Limits::BUILD),
+        limits: Some(limits),
         confine,
     };
     let output = exec::run(&spec)
@@ -302,13 +316,17 @@ pub fn extract_go(src: &Path) -> Result<Program, Error> {
     }
     let text = String::from_utf8(output.stdout)
         .map_err(|_| Error::failed("Go 프런트엔드의 출력이 UTF-8이 아닙니다".to_string()))?;
-    let program = Program::from_json(&text).map_err(|e| Error::failed(e.to_string()))?;
+    let mut program = Program::from_json(&text).map_err(|e| Error::failed(e.to_string()))?;
     if program.lang != "go" {
         return Err(Error::failed(format!(
             "Go 프런트엔드가 다른 언어의 중간 표현을 냈습니다: {}",
             program.lang
         )));
     }
+    // Which package variables cannot be computed before `main` depends on
+    // the rules' type mapping, so the Rust side lists them (issue #55).
+    let uncomputed = crate::skeleton::go_uncomputed_package_variables(&program);
+    program.unsupported.extend(uncomputed);
     Ok(program)
 }
 

@@ -7,8 +7,9 @@
 //!   `bufio.Writer`'s, which `os.Exit` does not flush.
 //! - Errors are `*os.PathError` with Go's text: `open x: no such file or
 //!   directory`.
-//! - The permission arguments are passed to the system as given (the
-//!   umask applies, as in Go).
+//! - The permission arguments go to the system as Go's `syscallMode`
+//!   makes them: the nine permission bits, and setuid, setgid and sticky
+//!   only for Go's own mode bits (the umask applies, as in Go).
 
 use std::fs as sfs;
 use std::io::{Read as _, Write as _};
@@ -22,6 +23,31 @@ pub type FileMode = u32;
 
 /// `os.ModePerm`.
 pub const MODE_PERM: FileMode = 0o777;
+
+/// `os.ModeSetuid`, `os.ModeSetgid`, `os.ModeSticky`: Go's own bits, not
+/// the Unix 0o4000, 0o2000, 0o1000.
+pub const MODE_SETUID: FileMode = 1 << 23;
+pub const MODE_SETGID: FileMode = 1 << 22;
+pub const MODE_STICKY: FileMode = 1 << 20;
+
+/// Go's `syscallMode`: what `os.OpenFile`, `os.WriteFile` and `os.Mkdir`
+/// pass to the system. The nine permission bits, and the Unix setuid,
+/// setgid and sticky bits only for Go's own [`MODE_SETUID`],
+/// [`MODE_SETGID`], [`MODE_STICKY`]: `0o4755` makes a 0755 file in Go, not
+/// a setuid one (issue #55).
+fn syscall_mode(perm: FileMode) -> u32 {
+    let mut mode = perm & MODE_PERM;
+    for (go_bit, unix_bit) in [
+        (MODE_SETUID, 0o4000),
+        (MODE_SETGID, 0o2000),
+        (MODE_STICKY, 0o1000),
+    ] {
+        if perm & go_bit != 0 {
+            mode |= unix_bit;
+        }
+    }
+    mode
+}
 
 /// `os.O_RDONLY` and the other flags of `os.OpenFile` (linux values).
 pub const O_RDONLY: i64 = 0x0;
@@ -338,7 +364,8 @@ pub fn read_file(name: &str) -> Result<Vec<u8>, Error> {
     Ok(data)
 }
 
-fn open_with(name: &str, flag: i64, perm: FileMode) -> Result<File, Error> {
+/// `os.OpenFile(name, flag, perm)`.
+pub fn rt_open_file(name: &str, flag: i64, perm: FileMode) -> Result<File, Error> {
     let mut opts = sfs::OpenOptions::new();
     match flag & 0x3 {
         O_WRONLY => opts.write(true),
@@ -358,7 +385,7 @@ fn open_with(name: &str, flag: i64, perm: FileMode) -> Result<File, Error> {
     if flag & O_TRUNC != 0 {
         opts.truncate(true);
     }
-    opts.mode(perm & 0o7777);
+    opts.mode(syscall_mode(perm));
     match opts.open(name) {
         Ok(f) => Ok(File {
             handle: Handle::Disk(Some(f)),
@@ -368,19 +395,14 @@ fn open_with(name: &str, flag: i64, perm: FileMode) -> Result<File, Error> {
     }
 }
 
-/// `os.OpenFile(name, flag, perm)`.
-pub fn rt_open_file(name: &str, flag: i64, perm: FileMode) -> Result<File, Error> {
-    open_with(name, flag, perm)
-}
-
 /// `os.Create(name)`: `O_RDWR|O_CREATE|O_TRUNC`, mode 0666.
 pub fn rt_create(name: &str) -> Result<File, Error> {
-    open_with(name, O_RDWR | O_CREATE | O_TRUNC, 0o666)
+    rt_open_file(name, O_RDWR | O_CREATE | O_TRUNC, 0o666)
 }
 
 /// `os.WriteFile(name, data, perm)`.
 pub fn rt_write_file(name: &str, data: &[u8], perm: FileMode) -> Result<(), Error> {
-    let mut f = open_with(name, O_WRONLY | O_CREATE | O_TRUNC, perm)?;
+    let mut f = rt_open_file(name, O_WRONLY | O_CREATE | O_TRUNC, perm)?;
     let (_, err) = Writer::write(&mut f, data);
     let closed = f.close();
     match err {
@@ -392,7 +414,7 @@ pub fn rt_write_file(name: &str, data: &[u8], perm: FileMode) -> Result<(), Erro
 /// `os.Mkdir(name, perm)`.
 pub fn rt_mkdir(name: &str, perm: FileMode) -> Result<(), Error> {
     sfs::DirBuilder::new()
-        .mode(perm & 0o7777)
+        .mode(syscall_mode(perm))
         .create(name)
         .map_err(|e| path_error("mkdir", name, &e))
 }

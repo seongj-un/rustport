@@ -170,6 +170,12 @@ type Const struct {
 	Snippet   Snippet    `json:"snippet"`
 	FileModes []FileMode `json:"file_modes,omitempty"`
 	Variable  bool       `json:"variable,omitempty"`
+	// InitOrder is the place of a package variable's initial value in
+	// its package's go/types Info.InitOrder.
+	InitOrder *int `json:"init_order,omitempty"`
+	// Calls: the initial value calls a function when the package is
+	// initialized (initCalls).
+	Calls bool `json:"calls,omitempty"`
 }
 
 func (t *TypeAlias) itemName() string { return t.Name }

@@ -388,6 +388,15 @@ impl Rendered {
     }
 }
 
+/// Go package variables whose initial value calls a function but whose type
+/// the rules cannot write, as `unsupported` entries for the Go frontend to
+/// add (issue #55; `go_rules::UNCOMPUTED_PACKAGE_VARIABLE`).
+pub fn go_uncomputed_package_variables(program: &Program) -> Vec<crate::ir::Unsupported> {
+    go_rules::uncomputed_package_variables(program)
+}
+
+pub use go_rules::UNCOMPUTED_PACKAGE_VARIABLE;
+
 /// Builds the skeleton of `program`; the crate and binary are `package`.
 pub fn generate(program: &Program, package: &str) -> Skeleton {
     if program.lang == "c" {

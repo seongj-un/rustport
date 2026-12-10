@@ -2578,6 +2578,12 @@ pub const OS: &[(&str, &str)] = &[
     ("append.data", "data\nmore\n"),
     ("create.truncates", "0"),
     ("readfile.notdir", "open {dir}/file/x: not a directory"),
+    ("mode.writefile.4755", "700"),
+    ("mode.writefile.2755", "700"),
+    ("mode.writefile.setuid", "4700"),
+    ("mode.openfile.4700", "700"),
+    ("mode.mkdir.1777", "700"),
+    ("mode.mkdir.sticky", "1700"),
 ];
 
 /// (function, x, y, Go's result).

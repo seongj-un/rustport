@@ -34,6 +34,15 @@ impl Limits {
         data: 2 * GIB,
         tasks_headroom: TASKS_HEADROOM,
     };
+    /// The Go frontend: it reads the source and prints JSON, so it needs
+    /// far less than a build; 1 GiB keeps one conversion from taking the
+    /// memory of a small shared server (issue #55). Its `GOMEMLIMIT` is
+    /// three quarters of `data`.
+    pub const FRONTEND: Limits = Limits {
+        file_size: 64 * MIB,
+        data: GIB,
+        tasks_headroom: TASKS_HEADROOM,
+    };
     /// Builds (an original's build command, cargo): build outputs are larger.
     pub const BUILD: Limits = Limits {
         file_size: GIB,

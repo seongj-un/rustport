@@ -23,6 +23,7 @@ target/debug/rustport convert samples/go/invstock --out /tmp/invstock-skel --ske
 ## 프런트엔드
 
 - `frontends/go`는 `go/parser`, `go/types`만 쓰는 Go 프로그램입니다. 처음 쓸 때 빌드해 rustport 캐시(`<임시 폴더의 상위>/go-frontend/<키>/extract`, 권한 0700)에 둡니다. 키는 프런트엔드 소스와 Go 버전으로 만들므로 둘 중 하나가 바뀌면 새로 빌드합니다.
+- 프런트엔드 실행은 빌드보다 작은 메모리 한도로 돕니다(`Limits::FRONTEND`: 데이터 1 GiB, `GOMEMLIMIT`은 그 3/4). 범위 밖 항목의 발췌는 파일마다 한 번 나눈 줄에서 복사해 떼어 내고, 같은 파일·같은 구문의 항목은 앞의 5개만 적고 나머지는 노트에 개수로 적습니다(`main.go: 15995 more of "goroutine (go statement)" (the first 5 are listed)`). `go f()` 16000줄 파일을 256 MiB 한도에서 읽는 시험이 있습니다(issue #55).
 - 빌드와 실행은 다른 언어와 같은 격리(`exec::run`, 깨끗한 환경 변수, 빌드 한도, Landlock) 안에서 합니다. 프런트엔드는 `go` 명령을 실행하지 않습니다. 표준 라이브러리는 GOROOT 소스를 직접 읽어 타입 검사합니다.
 - 소스 폴더나 그 안의 파일이 심볼릭 링크면 거절합니다. `go.mod`가 없거나 타입 오류가 있으면 멈춥니다(범위 밖 구문이 함께 있으면 그 목록을 먼저 보여 줍니다).
 
@@ -35,9 +36,15 @@ target/debug/rustport convert samples/go/invstock --out /tmp/invstock-skel --ske
 범위 밖(IR의 `unsupported`에 파일과 줄을 적고, 변환은 모델 호출 전에 멈춥니다):
 - 고루틴(`go`), 채널, `select`, `recover`, `goto`
 - 구조체 임베딩, cgo, `unsafe`, `//go:embed`, 빌드 제약이 있는 파일, `go.mod`의 `require`
+  - cgo(`import "C"`)는 파일을 읽을 때 목록에 넣습니다. 그래서 `"C"`를 가져올 수 없는 타입 검사의 오류보다 먼저 범위 밖으로 멈춥니다.
+  - 제약이 정확히 `//go:build ignore` 하나인 파일은 `go build`가 절대 넣지 않으므로 읽지 않고 노트만 남깁니다. 다른 빌드 제약은 범위 밖입니다.
+- 본문 없는 함수(어셈블리나 `go:linkname`)와 소스 폴더 안의 `.s`, `.S`, `.syso` 파일
 - 런타임에 없는 패키지(`encoding/json`, `time` 등)와 런타임에 없는 함수
 - `uintptr`, `complex64`, `complex128`
 - os 파일 함수를 값으로 쓰는 것(`write := os.WriteFile`), 내장 `print`/`println`
+- 초기값이 함수를 부르는 패키지 변수 중 `main` 전에 한 번 계산할 수 없는 것: 코드가 다시 바꾸는 변수, 한 호출로 여러 변수를 정하는 것(`var a, b = f()`), `var _ = f()`, 규칙이 타입을 정하지 못하는 변수(인터페이스, 함수 값 등)
+
+읽는 패키지: 루트 패키지에서 import로 닿는 패키지만 읽습니다. 루트의 빌드에 들어가지 않는 다른 `package main`(`cmd/tool/main.go`)이나 아무도 가져오지 않는 패키지는 읽지 않고 노트를 남깁니다. 루트 패키지가 없는 모듈은 모든 패키지를 읽습니다.
 
 ## 파일 권한
 
@@ -45,6 +52,8 @@ TypeScript와 같은 원칙입니다(`docs/convert.md`의 파일 권한).
 - `go/types`로 풀린 `os.WriteFile`, `os.OpenFile`, `os.MkdirAll`, `os.Mkdir`, `os.Create` 호출만 기록합니다.
 - 권한 인자가 리터럴이면 값을, 상수나 변수면 이름을, 그 밖이면 unknown을 기록합니다. unknown이 있으면 모델 호출 전에 멈춥니다.
 - "권한 없음"은 권한이 0666으로 고정된 `os.Create`에만 씁니다.
+- 패키지 변수의 초기값이 파일을 쓰면(`var save = func(..) error { return os.WriteFile(..) }`) 그 기록이 그 변수의 자리에 붙습니다. 함수 자리와 같게 응답 검사가 `rt_write_file`을 허용하고 권한을 대조합니다(issue #55).
+- 런타임은 권한 인자를 Go의 `syscallMode`와 같게 시스템에 넘깁니다. 아래 9비트(0o777)와, Go의 `os.ModeSetuid`, `os.ModeSetgid`, `os.ModeSticky`(런타임의 `MODE_SETUID` 등)만 setuid·setgid·sticky 비트가 됩니다. 그래서 `os.WriteFile(p, d, 0o4755)`는 Go처럼 0755 파일을 만듭니다. 대조 표 `go_expected.go`의 `mode.*` 항목이 이것을 Go 1.27.5 결과와 맞춥니다.
 - 변환된 코드의 쓰기는 런타임의 `rt_write_file`, `rt_create`, `rt_open_file`, `rt_mkdir`, `rt_mkdir_all`로만 합니다. 원본에서 파일을 쓰지 않는 함수가 이것을 부르면 거절합니다.
 
 ## 뼈대 규칙
@@ -64,6 +73,12 @@ TypeScript와 같은 원칙입니다(`docs/convert.md`의 파일 권한).
 - 인터페이스는 트레이트입니다. 메서드 이름과 타입이 모두 맞는 타입이 `impl Trait for T` 블록으로 구현합니다. 구현하는 타입 중 하나라도 그 메서드를 포인터 리시버로 가지면 트레이트 메서드는 `&mut self`입니다. 값은 `Box<dyn Trait>`, 매개변수는 `&dyn Trait`(`&mut self` 메서드가 있으면 `&mut dyn`)입니다.
 - 상수: 리터럴 값의 상수는 규칙이 `pub const`로 씁니다. `var ErrX = errors.New("...")`는 런타임의 sentinel을 돌려주는 함수로 규칙이 씁니다(매번 같은 값이라 `errors.Is`가 찾습니다). 코드가 바꾸는 패키지 변수와 그 밖의 패키지 변수는 모델이 정합니다.
 - `src/main.rs`는 각 패키지의 `init`을(가져오는 패키지 먼저) 부른 뒤 `main`을 부르고 종료 코드 0으로 끝납니다. Go 프로그램이 `main`에서 돌아온 것과 같습니다.
+- 패키지 변수의 초기값이 함수를 부르면(`var verbose = flag.Bool("v", false, "..")`) Go는 그것을 `main` 전에 `go/types`의 `Info.InitOrder` 순서로 한 번 계산합니다(issue #55).
+  - 규칙은 그 값을 thread_local `OnceCell`에 두는 `pub fn verbose()`를 쓰고, 모델은 값만 `init_value_of_verbose`에 씁니다.
+  - `src/main.rs`는 패키지마다(가져오는 패키지 먼저) 그 패키지의 변수를 InitOrder 순서로 계산한 뒤 `init`을 부릅니다.
+  - 포인터 타입은 런타임의 공유 포인터 `go::Ptr<T>`입니다(`flag` 함수가 돌려주는 것).
+  - 규칙이 타입을 정하지 못하는 변수(인터페이스, 함수 값 등)는 `main` 전에 계산할 수 없으므로 범위 밖으로 멈춥니다(`package variable computed before main whose type the rules cannot write`). 모르면 멈춘다는 원칙입니다. 계산되지 않으면 flag 등록 같은 부작용의 순서가 조용히 달라지기 때문입니다.
+  - 함수를 부르지 않는 초기값(리터럴, 변환, `len` 같은 내장 함수)은 전처럼 쓸 때 계산합니다. 결과가 같습니다.
 
 규칙이 옮기지 못하는 것(모델이 정하고 이유를 알림에 적음): 제네릭 타입과 함수, 함수 값, `interface{}`/`any`, 포인터 필드, 정수·문자열·bool이 아닌 map 키, 런타임에 없는 표준 타입.
 

@@ -107,6 +107,61 @@ struct Gen<'p> {
     notes: Vec<String>,
 }
 
+/// What a Go construct outside v1 is called when a package variable's
+/// initial value calls a function but the rules cannot write its type
+/// (an interface, a function value): Go computes it before `main`, which
+/// a lazily computed value the model writes would not, so a side effect
+/// like a flag registration would silently move (issue #55, unknown
+/// stops).
+pub const UNCOMPUTED_PACKAGE_VARIABLE: &str =
+    "package variable computed before main whose type the rules cannot write";
+
+/// The package variables of [`UNCOMPUTED_PACKAGE_VARIABLE`], as entries
+/// the frontend adds to the program's `unsupported` list. Decided with the
+/// same type mapping as the cells `generate` writes.
+pub(super) fn uncomputed_package_variables(program: &Program) -> Vec<ir::Unsupported> {
+    let mut g = Gen::new(program);
+    g.declare_types();
+    g.match_interfaces();
+    g.name_values();
+    let mut found = Vec::new();
+    for dir in g.package_order() {
+        for module in g.files_of(&dir) {
+            for item in &module.items {
+                if let Item::Const(c) = item
+                    && c.calls
+                    && !c.mutated
+                    && c.init_order.is_some()
+                    && let Err(why) = g.cell_ty(c, &dir)
+                {
+                    let excerpt: String = c
+                        .snippet
+                        .source
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .chars()
+                        .take(120)
+                        .collect();
+                    found.push(ir::Unsupported {
+                        file: c
+                            .snippet
+                            .file
+                            .clone()
+                            .unwrap_or_else(|| module.file.clone()),
+                        line: c.snippet.span.line,
+                        column: c.snippet.span.column,
+                        construct: format!("{UNCOMPUTED_PACKAGE_VARIABLE} ({}: {why})", c.name),
+                        excerpt,
+                    });
+                }
+            }
+        }
+    }
+    found
+}
+
 pub(super) fn generate(program: &Program, package: &str) -> Skeleton {
     let mut g = Gen::new(program);
     g.declare_types();
@@ -128,6 +183,28 @@ pub(super) fn generate(program: &Program, package: &str) -> Skeleton {
     }
     let mut inits = Vec::new();
     for dir in &order {
+        // Package variables whose initial value calls a function, in Go's
+        // initialization order, before the package's `init` functions
+        // (issue #55); the rules wrote them as cells (`constant_slot`).
+        let mut vars: Vec<(u32, String)> = Vec::new();
+        for module in g.files_of(dir) {
+            for item in &module.items {
+                if let Item::Const(c) = item
+                    && c.calls
+                    && !c.mutated
+                    && let Some(order) = c.init_order
+                {
+                    // One the rules cannot type is outside v1 (the
+                    // frontend listed it: `uncomputed_package_variables`).
+                    let rust = &g.values[&(dir.clone(), c.name.clone())];
+                    if g.cell_ty(c, dir).is_ok() {
+                        vars.push((order, format!("{}::{rust}", g.pkgs[dir].module)));
+                    }
+                }
+            }
+        }
+        vars.sort();
+        inits.extend(vars.into_iter().map(|(_, path)| path));
         for module in g.files_of(dir) {
             for item in &module.items {
                 if let Item::Function(f) = item
@@ -1081,7 +1158,35 @@ impl Gen<'_> {
         }
     }
 
+    /// The slots of a package variable carry the file writes its initial
+    /// value makes (`var save = func(..) error { return os.WriteFile(..) }`,
+    /// the frontend's `file_modes` of the spec): without them the answer
+    /// check would refuse the right `rt_write_file` and skip the mode
+    /// check (issue #55, like TypeScript #43).
     fn constant_item(&self, dir: &str, module: &ir::Module, c: &ir::Const, out: &mut Out) {
+        let slots_before = out.slots.len();
+        self.constant_slot(dir, module, c, out);
+        for slot in &mut out.slots[slots_before..] {
+            slot.writes_files = !c.file_modes.is_empty();
+            slot.file_modes = c.file_modes.clone();
+        }
+    }
+
+    /// The type of a package variable computed once before `main`: its
+    /// value type, and a pointer (`var verbose = flag.Bool(..)`) is the
+    /// runtime's shared `go::Ptr`, which the runtime's `flag` functions
+    /// return. Other types the rules cannot name stay the model's, with a
+    /// note (`generate`).
+    fn cell_ty(&self, c: &ir::Const, dir: &str) -> Result<String, String> {
+        match &c.ty {
+            Type::GoPointer { target } => {
+                self.value_ty(target, dir).map(|t| format!("go::Ptr<{t}>"))
+            }
+            ty => self.value_ty(ty, dir),
+        }
+    }
+
+    fn constant_slot(&self, dir: &str, module: &ir::Module, c: &ir::Const, out: &mut Out) {
         let rust_mod = self.pkgs[dir].module.clone();
         let rust = self.values[&(dir.to_string(), c.name.clone())].clone();
         if Self::rule_constant(c)
@@ -1128,6 +1233,35 @@ impl Gen<'_> {
                 &c.snippet,
                 None,
                 Some(body),
+            ));
+            return;
+        }
+        // A variable whose initial value calls a function (`var verbose =
+        // flag.Bool(..)`): Go runs that once, before `main`. The rules
+        // keep the value in a cell and `main.rs` computes it in Go's
+        // initialization order (issue #55); the model writes the value.
+        if c.calls
+            && c.init_order.is_some()
+            && let Ok(ty) = self.cell_ty(c, dir)
+        {
+            let cell = format!("{}_CELL", rust.to_uppercase());
+            let value = format!("init_value_of_{rust}");
+            let _ = write!(
+                out.header,
+                "\nthread_local! {{\n    static {cell}: std::cell::OnceCell<{ty}> = const {{ std::cell::OnceCell::new() }};\n}}\n\n/// Go `var {}`: computed once, before `init` and `main` (`src/main.rs`).\npub fn {rust}() -> {ty} {{\n    {cell}.with(|cell| cell.get_or_init({value}).clone())\n}}\n",
+                c.name
+            );
+            out.slots.push(self.slot(
+                &rust_mod,
+                module,
+                None,
+                value.clone(),
+                go_name,
+                SlotKind::Constant,
+                Ok(format!("pub fn {value}() -> {ty}")),
+                &c.snippet,
+                None,
+                None,
             ));
             return;
         }

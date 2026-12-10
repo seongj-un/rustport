@@ -49,6 +49,8 @@ var supportedStd = map[string][]string{
 	"sort": {
 		"Float64s", "Ints", "IntsAreSorted", "Search", "SearchInts", "SearchStrings", "Slice", "SliceIsSorted",
 		"SliceStable", "Strings", "StringsAreSorted",
+		// The runtime's sort::Interface, sort and is_sorted (issue #55).
+		"Interface", "IsSorted", "Sort",
 	},
 	"strconv": {
 		"Atoi", "ErrRange", "ErrSyntax", "FormatBool", "FormatFloat", "FormatInt", "FormatUint", "IntSize",

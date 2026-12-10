@@ -1062,6 +1062,8 @@ impl Builder<'_> {
                     snippet: self.snippet(file, node),
                     file_modes: Vec::new(),
                     variable: false,
+                    init_order: None,
+                    calls: false,
                 }))
             }
             _ => None,

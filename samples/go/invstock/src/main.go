@@ -18,6 +18,9 @@ import (
 
 const reportPerm = 0o644
 
+// version is registered when the package is initialized, before main.
+var version = flag.Bool("version", false, "print the version and exit")
+
 func main() {
 	os.Exit(run())
 }
@@ -33,6 +36,10 @@ func run() int {
 		flag.PrintDefaults()
 	}
 	flag.Parse()
+	if *version {
+		fmt.Println("invstock 1.0")
+		return 0
+	}
 	f, err := report.New(*format)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "invstock:", err)

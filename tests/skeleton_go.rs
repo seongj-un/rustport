@@ -36,11 +36,21 @@ fn the_sample_skeleton_has_rule_types_and_signatures() {
     let (s, r) = rendered(&repo().join("samples/go/invstock/src"));
     assert!(s.is_go());
     let ids: Vec<&str> = s.slots.iter().map(|slot| slot.id.as_str()).collect();
-    assert_eq!(ids.len(), 23, "{ids:?}");
+    assert_eq!(ids.len(), 24, "{ids:?}");
     // Every slot has a signature from the rules.
     for slot in &s.slots {
         assert!(slot.signature.is_some(), "{}: {:?}", slot.id, slot.unmapped);
     }
+    // The package-level flag is computed before `main` (issue #55).
+    assert_eq!(
+        signature(&s, "main_go::init_value_of_version"),
+        "pub fn init_value_of_version() -> go::Ptr<bool>"
+    );
+    assert!(
+        r.files["src/main.rs"].contains("    main_go::version();\n    main_go::main();\n"),
+        "{}",
+        r.files["src/main.rs"]
+    );
     assert_eq!(
         signature(&s, "stock::parse_line"),
         "pub fn parse_line(mut text: &str) -> Result<Movement, go::Error>"
@@ -214,5 +224,167 @@ func main() {
     assert!(
         main.contains("    main_go::init();\n    main_go::main();\n    go::os::exit(0);\n"),
         "{main}"
+    );
+}
+
+/// A package variable whose initial value writes files (a function value
+/// calling `os.WriteFile`) gives its slot the writes and modes, as a
+/// function's slot has them (issue #55): the answer check lets the
+/// `rt_write_file` call through and compares the mode.
+#[test]
+fn package_variables_that_write_files_carry_the_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    write_project(
+        &src,
+        &[(
+            "main.go",
+            r#"package main
+
+import "os"
+
+var save = func(p string, b []byte) error {
+	return os.WriteFile(p, b, 0o600)
+}
+
+var name = "out.txt"
+
+func main() {
+	_ = save(name, []byte("x"))
+}
+"#,
+        )],
+    );
+    let (s, _) = rendered(&src);
+    let slot = |id: &str| {
+        s.slots
+            .iter()
+            .find(|slot| slot.id == id)
+            .unwrap_or_else(|| panic!("no slot {id}"))
+    };
+    let save = slot("main_go::save");
+    assert!(save.writes_files, "{save:?}");
+    assert_eq!(save.file_modes.len(), 1, "{save:?}");
+    assert_eq!(save.file_modes[0].call, "os.WriteFile");
+    let mode = save.file_modes[0].mode.as_ref().expect("a literal mode");
+    assert!(
+        format!("{mode:?}").contains("384") || format!("{mode:?}").contains("0o600"),
+        "{mode:?}"
+    );
+    let main = slot("main_go::main");
+    assert!(!main.writes_files, "{main:?}");
+}
+
+/// Hermes' decision on issue #55: a package variable whose initial value
+/// calls a function but whose type the rules cannot write (a function
+/// value, an interface) is outside v1, not a note: it would not be
+/// computed before `main`. One with a type the rules write is not listed.
+#[test]
+fn package_variables_with_calls_and_no_rule_type_are_outside_v1() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    write_project(
+        &src,
+        &[(
+            "main.go",
+            "package main\n\nimport (\n\t\"flag\"\n\t\"fmt\"\n)\n\nvar verbose = flag.Bool(\"v\", false, \"v\")\n\nvar handler = pick()\n\nfunc pick() func() string {\n\treturn func() string { return \"x\" }\n}\n\nfunc main() {\n\tflag.Parse()\n\tfmt.Println(handler(), *verbose)\n}\n",
+        )],
+    );
+    let program = extract_go(&src).unwrap();
+    let listed: Vec<String> = program
+        .unsupported
+        .iter()
+        .filter(|u| {
+            u.construct
+                .starts_with(skeleton::UNCOMPUTED_PACKAGE_VARIABLE)
+        })
+        .map(|u| format!("{}:{} {}", u.file, u.line, u.construct))
+        .collect();
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert!(
+        listed[0].starts_with(
+            "main.go:10 package variable computed before main whose type the rules cannot write (handler: "
+        ),
+        "{listed:?}"
+    );
+}
+
+/// Issue #55: a package variable whose initial value calls a function is
+/// a cell the rules write, computed in Go's initialization order before
+/// `init` and `main`; the model writes only its value. One the code
+/// changes stops the conversion.
+#[test]
+fn package_variables_with_calls_are_computed_before_main() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    write_project(
+        &src,
+        &[(
+            "main.go",
+            r#"package main
+
+import (
+	"flag"
+	"fmt"
+)
+
+var b = flag.Bool("b", false, "b")
+
+var a = flag.String("a", count(), "a")
+
+var limit = len("abc")
+
+func count() string { return "x" }
+
+func init() {}
+
+func main() {
+	flag.Parse()
+	fmt.Println(*a, *b, limit)
+}
+"#,
+        )],
+    );
+    let (s, r) = rendered(&src);
+    let main = &r.files["src/main.rs"];
+    assert!(
+        main.contains(
+            "    main_go::b();\n    main_go::a();\n    main_go::init();\n    main_go::main();\n"
+        ),
+        "{main}"
+    );
+    assert_eq!(
+        signature(&s, "main_go::init_value_of_a"),
+        "pub fn init_value_of_a() -> go::Ptr<String>"
+    );
+    let module = &r.files["src/main_go.rs"];
+    assert!(
+        module.contains("pub fn a() -> go::Ptr<String> {"),
+        "{module}"
+    );
+    // No call (a constant value): no cell, as before.
+    assert!(!module.contains("LIMIT_CELL"), "{module}");
+
+    write_project(
+        &src,
+        &[(
+            "main.go",
+            "package main\n\nimport \"flag\"\n\nvar b = flag.Bool(\"b\", false, \"b\")\n\nvar x, y = two()\n\nfunc two() (int, int) { return 1, 2 }\n\nfunc main() {\n\tb = nil\n\t_ = x + y\n}\n",
+        )],
+    );
+    let program = extract_go(&src).unwrap();
+    let constructs: Vec<&str> = program
+        .unsupported
+        .iter()
+        .map(|u| u.construct.as_str())
+        .collect();
+    assert!(
+        constructs
+            .contains(&"package variable changed by the code whose initial value calls a function"),
+        "{constructs:?}"
+    );
+    assert!(
+        constructs.contains(&"package variables set together by one call"),
+        "{constructs:?}"
     );
 }

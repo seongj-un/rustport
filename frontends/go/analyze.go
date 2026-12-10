@@ -767,7 +767,8 @@ func (x *extractor) scan(p *pkg, f *file) {
 		ip := spec.Path.Value[1 : len(spec.Path.Value)-1]
 		switch {
 		case ip == "C":
-			m.unsupported(f.rel, spec.Pos(), "cgo (import \"C\")")
+			// Listed when the files are read (readFiles), before the
+			// type check that cannot import "C".
 		case spec.Name != nil && spec.Name.Name == ".":
 			m.unsupported(f.rel, spec.Pos(), "dot import")
 		case m.pkgs[ip] != nil:
@@ -782,6 +783,9 @@ func (x *extractor) scan(p *pkg, f *file) {
 			if fn := x.funcs[fd]; fn != nil {
 				fn.FileModes = x.fileModes(p, f, fd.Body, fd)
 			}
+		} else if ok {
+			// Its body is assembly or another package's (go:linkname).
+			m.unsupported(f.rel, fd.Pos(), "function without a body (assembly or linkname)")
 		}
 	}
 	ast.Inspect(f.ast, func(n ast.Node) bool {
@@ -905,16 +909,19 @@ func (x *extractor) stdUse(p *pkg, f *file, se *ast.SelectorExpr) {
 }
 
 // calledHere: se is the function a call calls (not a value passed on).
+// The file's called expressions are collected once (issue #55: a walk of
+// the whole file for each os call was quadratic).
 func (x *extractor) calledHere(p *pkg, f *file, se *ast.SelectorExpr) bool {
-	called := false
-	ast.Inspect(f.ast, func(n ast.Node) bool {
-		if called {
-			return false
-		}
-		if call, ok := n.(*ast.CallExpr); ok && unparen(call.Fun) == se {
-			called = true
-		}
-		return true
-	})
-	return called
+	called, ok := x.called[f]
+	if !ok {
+		called = map[ast.Expr]bool{}
+		ast.Inspect(f.ast, func(n ast.Node) bool {
+			if call, ok := n.(*ast.CallExpr); ok {
+				called[unparen(call.Fun)] = true
+			}
+			return true
+		})
+		x.called[f] = called
+	}
+	return called[se]
 }

@@ -335,6 +335,120 @@ fn constructs_outside_stage_4_are_listed_not_dropped() {
     assert!(program.notes.iter().any(|n| n.contains("dep.Value")));
 }
 
+/// Issue #55 follow-ups: a function without a body and an assembly file
+/// are listed; `import "C"` is listed before the type check (which cannot
+/// import it) instead of stopping as a type error; a file whose only
+/// constraint is `//go:build ignore` is skipped with a note; a package the
+/// root does not import (`cmd/tool`) is not read; `sort.Sort` and
+/// `sort.IsSorted` are the runtime's.
+#[test]
+fn bodyless_functions_cgo_ignored_files_and_unimported_packages() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    for sub in ["lib", "cmd/tool"] {
+        fs::create_dir_all(src.join(sub)).unwrap();
+    }
+    fs::write(src.join("go.mod"), "module probe\n\ngo 1.27\n").unwrap();
+    fs::write(
+        src.join("main.go"),
+        "package main\n\nimport (\n\t\"fmt\"\n\t\"sort\"\n\n\t\"probe/lib\"\n)\n\ntype byLen []string\n\nfunc (b byLen) Len() int           { return len(b) }\nfunc (b byLen) Less(i, j int) bool { return len(b[i]) < len(b[j]) }\nfunc (b byLen) Swap(i, j int)      { b[i], b[j] = b[j], b[i] }\n\nfunc main() {\n\tb := byLen{\"ccc\", \"a\"}\n\tsort.Sort(b)\n\tfmt.Println(b, sort.IsSorted(b), lib.Add(1, 2))\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        src.join("lib/add.go"),
+        "package lib\n\nfunc Add(a, b int) int\n",
+    )
+    .unwrap();
+    fs::write(src.join("lib/add_amd64.s"), "TEXT ·Add(SB),$0\n").unwrap();
+    fs::write(
+        src.join("lib/c.go"),
+        "package lib\n\n// int twice(int x) { return 2 * x; }\nimport \"C\"\n\nfunc Twice(x int) int { return int(C.twice(C.int(x))) }\n",
+    )
+    .unwrap();
+    fs::write(
+        src.join("gen.go"),
+        "//go:build ignore\n\npackage main\n\nfunc main() {}\n",
+    )
+    .unwrap();
+    fs::write(
+        src.join("cmd/tool/main.go"),
+        "package main\n\nimport \"os\"\n\nfunc main() { go os.Exit(1) }\n",
+    )
+    .unwrap();
+    let program = extract_go(&src).unwrap_or_else(|e| panic!("{e}"));
+    let constructs: Vec<String> = program
+        .unsupported
+        .iter()
+        .map(|u| format!("{} {}", u.file, u.construct))
+        .collect();
+    for want in [
+        "lib/add.go function without a body (assembly or linkname)",
+        "lib/add_amd64.s assembly or object file (.s)",
+        "lib/c.go cgo (import \"C\")",
+    ] {
+        assert!(
+            constructs.iter().any(|c| c == want),
+            "missing {want}: {constructs:#?}"
+        );
+    }
+    assert!(
+        !constructs
+            .iter()
+            .any(|c| c.contains("sort.") || c.starts_with("cmd/") || c.starts_with("gen.go")),
+        "{constructs:#?}"
+    );
+    assert!(program.module("gen.go").is_none());
+    assert!(program.module("cmd/tool/main.go").is_none());
+    for note in [
+        "gen.go: //go:build ignore: not part of the build, not read",
+        "cmd/tool: package not imported from the root package, not read",
+    ] {
+        assert!(
+            program.notes.iter().any(|n| n == note),
+            "{note}: {:?}",
+            program.notes
+        );
+    }
+}
+
+/// Issue #55: a file of 16000 `go f()` lines (about 200 KB) reads within a
+/// 256 MiB data limit. Before, every entry kept its own copy of the whole
+/// file and the frontend reached 768 MiB on 128 KB. Five entries of the
+/// construct are listed, the rest counted in a note.
+#[test]
+fn a_large_file_of_one_construct_reads_in_little_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("go.mod"), "module big\n\ngo 1.27\n").unwrap();
+    let mut text = String::from("package main\n\nimport \"os\"\n\nfunc f() {}\n\nfunc main() {\n");
+    for _ in 0..16000 {
+        text.push_str("\tgo f()\n");
+    }
+    for _ in 0..2000 {
+        text.push_str("\t_ = os.Args\n");
+    }
+    text.push_str("}\n");
+    fs::write(src.join("main.go"), text).unwrap();
+    let program = rustport::frontend_go::extract_go_within(&src, 256 * 1024 * 1024)
+        .unwrap_or_else(|e| panic!("{e}"));
+    let goroutines = program
+        .unsupported
+        .iter()
+        .filter(|u| u.construct == "goroutine (go statement)")
+        .count();
+    assert_eq!(goroutines, 5, "{:?}", &program.unsupported[..8]);
+    assert!(
+        program
+            .notes
+            .iter()
+            .any(|n| n
+                == "main.go: 15995 more of \"goroutine (go statement)\" (the first 5 are listed)"),
+        "{:?}",
+        program.notes
+    );
+}
+
 fn copy_dir(from: &Path, to: &Path) {
     fs::create_dir_all(to).unwrap();
     for entry in fs::read_dir(from).unwrap() {

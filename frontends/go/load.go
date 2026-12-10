@@ -27,18 +27,21 @@ const (
 
 // module is the project: its go.mod and its packages.
 type module struct {
-	root    string // canonical source folder
-	path    string // module path
-	goLine  string // "1.27" from the go directive
-	fset    *token.FileSet
-	pkgs    map[string]*pkg // by import path
-	order   []*pkg          // dependencies first
-	unsup   []Unsupported
-	notes   []string
-	srcs    map[string][]byte // by relative file
-	std     types.ImporterFrom
-	fake    map[string]*types.Package
-	checked map[string]bool
+	root   string // canonical source folder
+	path   string // module path
+	goLine string // "1.27" from the go directive
+	fset   *token.FileSet
+	pkgs   map[string]*pkg // by import path
+	order  []*pkg          // dependencies first
+	unsup  []Unsupported
+	notes  []string
+	srcs   map[string][]byte   // by relative file
+	lines  map[string][]string // by relative file, split once (lineText)
+	// unsupCount counts the entries of each file and construct.
+	unsupCount map[string]int
+	std        types.ImporterFrom
+	fake       map[string]*types.Package
+	checked    map[string]bool
 }
 
 type pkg struct {
@@ -55,7 +58,17 @@ type file struct {
 	ast *ast.File
 }
 
+// unsupportedListed is how many entries of one construct in one file are
+// listed in full; the rest are counted in a note (issue #55: a file of
+// 16000 `go f()` lines made 16000 entries).
+const unsupportedListed = 5
+
 func (m *module) unsupported(rel string, pos token.Pos, construct string) {
+	key := rel + "\x00" + construct
+	m.unsupCount[key]++
+	if m.unsupCount[key] > unsupportedListed {
+		return
+	}
 	line, col, excerpt := 0, 0, ""
 	if pos.IsValid() {
 		p := m.fset.Position(pos)
@@ -65,18 +78,42 @@ func (m *module) unsupported(rel string, pos token.Pos, construct string) {
 	m.unsup = append(m.unsup, Unsupported{File: rel, Line: line, Column: col, Construct: construct, Excerpt: excerpt})
 }
 
-// lineText is a source line, trimmed and cut to 120 characters.
+// unsupportedNotes are the notes for the entries unsupported did not list,
+// in file and construct order.
+func (m *module) unsupportedNotes() []string {
+	var keys []string
+	for key, n := range m.unsupCount {
+		if n > unsupportedListed {
+			keys = append(keys, key)
+		}
+	}
+	sort.Strings(keys)
+	var notes []string
+	for _, key := range keys {
+		rel, construct, _ := strings.Cut(key, "\x00")
+		notes = append(notes, fmt.Sprintf("%s: %d more of %q (the first %d are listed)",
+			rel, m.unsupCount[key]-unsupportedListed, construct, unsupportedListed))
+	}
+	return notes
+}
+
+// lineText is a source line, trimmed and cut to 120 characters. The lines
+// of a file are split once; the text returned is a copy, so an entry does
+// not keep the whole file alive (issue #55).
 func (m *module) lineText(rel string, line int) string {
-	src := m.srcs[rel]
-	lines := strings.Split(string(src), "\n")
+	lines, ok := m.lines[rel]
+	if !ok {
+		lines = strings.Split(string(m.srcs[rel]), "\n")
+		m.lines[rel] = lines
+	}
 	if line < 1 || line > len(lines) {
 		return ""
 	}
 	text := strings.TrimSpace(lines[line-1])
 	if r := []rune(text); len(r) > 120 {
-		text = string(r[:120])
+		return string(r[:120])
 	}
-	return text
+	return strings.Clone(text)
 }
 
 // load reads go.mod and every package of the module, and type-checks them.
@@ -93,12 +130,14 @@ func load(src, goroot string) (*module, error) {
 		return nil, fmt.Errorf("the source folder is not a folder: %s", src)
 	}
 	m := &module{
-		root:    root,
-		fset:    token.NewFileSet(),
-		pkgs:    map[string]*pkg{},
-		srcs:    map[string][]byte{},
-		fake:    map[string]*types.Package{},
-		checked: map[string]bool{},
+		root:       root,
+		fset:       token.NewFileSet(),
+		pkgs:       map[string]*pkg{},
+		srcs:       map[string][]byte{},
+		lines:      map[string][]string{},
+		unsupCount: map[string]int{},
+		fake:       map[string]*types.Package{},
+		checked:    map[string]bool{},
 	}
 	if err := m.readGoMod(); err != nil {
 		return nil, err
@@ -106,6 +145,7 @@ func load(src, goroot string) (*module, error) {
 	if err := m.readFiles(); err != nil {
 		return nil, err
 	}
+	m.prune()
 	if len(m.pkgs) == 0 {
 		return nil, errors.New("no Go files in the module")
 	}
@@ -227,6 +267,12 @@ func (m *module) readFiles() error {
 		if !d.Type().IsRegular() {
 			return fmt.Errorf("not a regular file: %s", rel)
 		}
+		switch path.Ext(rel) {
+		case ".s", ".S", ".syso":
+			// The build links them into the package (issue #55).
+			m.unsup = append(m.unsup, Unsupported{File: rel, Construct: "assembly or object file (" + path.Ext(rel) + ")", Excerpt: rel})
+			return nil
+		}
 		if !strings.HasSuffix(rel, ".go") || strings.HasSuffix(rel, "_test.go") {
 			return nil
 		}
@@ -276,11 +322,23 @@ func (m *module) readFiles() error {
 			if err != nil {
 				return err
 			}
+			if onlyIgnore(f, base) {
+				// `//go:build ignore` alone: go build never includes the
+				// file (a generator run with go run); skipped with a note.
+				m.notes = append(m.notes, rel+": //go:build ignore: not part of the build, not read")
+				continue
+			}
 			if constrained(f, base) {
 				m.unsupported(rel, f.Package, "build constraint")
 			}
 			if !match {
 				continue
+			}
+			for _, spec := range f.Imports {
+				if spec.Path.Value == `"C"` {
+					// Before the type check, which cannot import "C".
+					m.unsupported(rel, spec.Pos(), "cgo (import \"C\")")
+				}
 			}
 			if p.name == "" {
 				p.name = f.Name.Name
@@ -294,6 +352,88 @@ func (m *module) readFiles() error {
 		}
 	}
 	return nil
+}
+
+// prune keeps the packages the root package reaches through imports
+// (issue #55): another package main (`cmd/tool/main.go`) or a package
+// nothing imports is not part of the root's build, so it is not read, and
+// a note names it; its entries in the unsupported list go too. A module
+// without a root package (a library) keeps every package.
+func (m *module) prune() {
+	root, ok := m.pkgs[m.path]
+	if !ok {
+		return
+	}
+	keep := map[string]bool{}
+	var visit func(p *pkg)
+	visit = func(p *pkg) {
+		if keep[p.path] {
+			return
+		}
+		keep[p.path] = true
+		for _, f := range p.files {
+			for _, spec := range f.ast.Imports {
+				ip, _ := strconv.Unquote(spec.Path.Value)
+				if dep, ok := m.pkgs[ip]; ok {
+					visit(dep)
+				}
+			}
+		}
+	}
+	visit(root)
+	dropped := map[string]bool{}
+	for ip, p := range m.pkgs {
+		if !keep[ip] {
+			dropped[p.dir] = true
+			delete(m.pkgs, ip)
+		}
+	}
+	if len(dropped) == 0 {
+		return
+	}
+	var kept []Unsupported
+	for _, u := range m.unsup {
+		if !dropped[path.Dir(u.File)] {
+			kept = append(kept, u)
+		}
+	}
+	m.unsup = kept
+	dirs := make([]string, 0, len(dropped))
+	for dir := range dropped {
+		dirs = append(dirs, dir)
+	}
+	sort.Strings(dirs)
+	for _, dir := range dirs {
+		m.notes = append(m.notes, dir+": package not imported from the root package, not read")
+	}
+}
+
+// onlyIgnore reports a file whose only constraint is exactly
+// `//go:build ignore`: no other build line and no GOOS/GOARCH suffix.
+func onlyIgnore(f *ast.File, base string) bool {
+	lines := 0
+	ignore := false
+	for _, group := range f.Comments {
+		if group.Pos() > f.Package {
+			break
+		}
+		for _, c := range group.List {
+			if strings.HasPrefix(c.Text, "//go:build") || strings.HasPrefix(c.Text, "// +build") {
+				lines++
+				ignore = strings.TrimSpace(strings.TrimPrefix(c.Text, "//go:build")) == "ignore"
+			}
+		}
+	}
+	if lines != 1 || !ignore {
+		return false
+	}
+	stem := strings.TrimSuffix(base, ".go")
+	for _, part := range strings.Split(stem, "_")[1:] {
+		if knownOS[part] || knownArch[part] {
+			return false
+		}
+	}
+	return true
 }
 
 // constrained reports a //go:build or // +build line before the package
