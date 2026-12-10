@@ -785,7 +785,14 @@ function localeUse(node) {
     return undefined;
   }
   const decls = checker.getSymbolAtLocation(callee.name)?.declarations ?? [];
-  return decls.length > 0 && decls.every((d) => isLibFile(d.getSourceFile())) ? callee.name.text : undefined;
+  if (decls.length === 0) {
+    // On an `any` or `unknown` value (`JSON.parse` output) the checker
+    // has no declaration: unknown is treated as the library's, as the
+    // file-mode rules do (stop rather than let the model approximate).
+    const receiver = checker.getTypeAtLocation(callee.expression);
+    return receiver.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown) ? callee.name.text : undefined;
+  }
+  return decls.every((d) => isLibFile(d.getSourceFile())) ? callee.name.text : undefined;
 }
 
 /** The name of the `node:fs` (or `fs`) function `call` calls: imported by
