@@ -1,0 +1,1 @@
+invstock: read long.txt: bufio.Scanner: token too long

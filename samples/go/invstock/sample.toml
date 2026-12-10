@@ -1,0 +1,10 @@
+name = "invstock"
+lang = "go"
+description = "재고 입출고 기록을 읽어 품목별 수량과 평균 원가를 표로 내는 CLI(flag, bufio.Scanner, strconv 오류, %w 감싸기, 인터페이스, 결과 파일)"
+
+[original]
+build = ["go", "-C", "{src}", "build", "-trimpath", "-o", "{bin}", "."]
+run = ["{bin}"]
+
+[rust]
+bin = "invstock"

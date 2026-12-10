@@ -1,0 +1,2 @@
+args = ["--format=csv", "-o", "out.csv", "-"]
+stdin = "stdin.txt"

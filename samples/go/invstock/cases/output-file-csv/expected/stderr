@@ -1,0 +1,2 @@
+invstock: stdin:4: insufficient stock: washer has 0, wants 6
+invstock: 1 bad lines (insufficient=1)

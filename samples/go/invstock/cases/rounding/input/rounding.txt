@@ -1,0 +1,8 @@
+IN a 1 2.675
+IN b 1 0.125
+IN c 3 1.005
+IN d 7 0.1
+OUT d 3
+IN e 1 1e-7
+IN f 2 123456.785
+ADJ c 1

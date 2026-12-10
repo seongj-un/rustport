@@ -608,6 +608,28 @@ pub fn case_env(
     env.into_iter().collect()
 }
 
+/// What every run of the Go toolchain adds to [`case_env`] (stage 4
+/// decision, `docs/convert-go.md`): the installed Go only, no network, no
+/// module downloads or workspaces, no cgo, and its caches in `tmp`, a
+/// folder of the run that is removed with it. Nothing is read from the
+/// user's Go settings (`GOENV=off`) and nothing is reported
+/// (`GOTELEMETRY=off`).
+pub fn go_env(tmp: &Path) -> BTreeMap<String, String> {
+    let path = |sub: &str| tmp.join(sub).to_string_lossy().into_owned();
+    BTreeMap::from([
+        ("GOTOOLCHAIN".into(), "local".into()),
+        ("GOPROXY".into(), "off".into()),
+        ("GOFLAGS".into(), "-mod=mod".into()),
+        ("CGO_ENABLED".into(), "0".into()),
+        ("GOWORK".into(), "off".into()),
+        ("GOENV".into(), "off".into()),
+        ("GOTELEMETRY".into(), "off".into()),
+        ("GOCACHE".into(), path("go-build")),
+        ("GOPATH".into(), path("go")),
+        ("GOMODCACHE".into(), path("go/pkg/mod")),
+    ])
+}
+
 /// Why a case run produced no result.
 #[derive(Debug)]
 pub enum CaseError {
@@ -935,6 +957,36 @@ mod tests {
                 "TMPDIR=/t",
                 "TZ=Asia/Seoul"
             ]
+        );
+    }
+
+    #[test]
+    fn go_env_keeps_the_toolchain_offline_and_its_caches_in_the_run() {
+        let env = go_env(Path::new("/run/tmp"));
+        let got: Vec<String> = env.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        assert_eq!(
+            got,
+            [
+                "CGO_ENABLED=0",
+                "GOCACHE=/run/tmp/go-build",
+                "GOENV=off",
+                "GOFLAGS=-mod=mod",
+                "GOMODCACHE=/run/tmp/go/pkg/mod",
+                "GOPATH=/run/tmp/go",
+                "GOPROXY=off",
+                "GOTELEMETRY=off",
+                "GOTOOLCHAIN=local",
+                "GOWORK=off"
+            ]
+        );
+        // A case's own values still come last in `case_env`.
+        let mut extra = env.clone();
+        extra.insert("GOFLAGS".into(), "-mod=readonly".into());
+        let merged = case_env(Path::new("/h"), Path::new("/t"), &extra);
+        assert!(
+            merged
+                .iter()
+                .any(|(k, v)| k == "GOFLAGS" && v == "-mod=readonly")
         );
     }
 

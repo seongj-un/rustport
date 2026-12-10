@@ -1,0 +1,5 @@
+item,qty,unit_cost,value,low
+bolt,6,0.5000,3.00,false
+pin,2,-1.0000,-2.00,true
+TOTAL,8,,1.00,1
+moves: IN=2 OUT=2

@@ -1,0 +1,15 @@
+IN bolt 10 0.5
+IN nut x 0.1
+IN nut 10 1.2.3
+OUT bolt 99999999999999999999
+MOVE bolt 3
+OUT bolt 11
+IN washer
+IN washer 5 0.1 extra
+OUT bolt 2 0.5
+IN pin 3 -1
+IN pin 0 0.5
+OUT pin 1
+IN pin 1e400 1
+IN spring 6 1e400
+OUT bolt 4

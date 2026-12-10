@@ -1,0 +1,14 @@
+usage: invstock [flags] [file ...]
+
+Reads movements (OP ITEM QTY [PRICE]) from the files, or stdin.
+
+flags:
+  -by key
+    	sort by key: name, qty or value (default "name")
+  -format format
+    	output format: text or csv (default "text")
+  -low n
+    	mark items with fewer than n units (default 5)
+  -o file
+    	write the report to file instead of stdout
+  -q	do not list the bad lines

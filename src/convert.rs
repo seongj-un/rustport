@@ -125,6 +125,11 @@ pub fn read_input(project: &Path, lang: Option<Lang>) -> Result<Input, Error> {
             unresolved_imports(&program)?;
             program
         }
+        Lang::Go => {
+            return Err(Error::usage(
+                "Go 변환은 아직 지원하지 않습니다(4단계 진행 중, docs/convert-go.md)",
+            ));
+        }
     };
     let mut sources = BTreeMap::new();
     for module in &program.modules {

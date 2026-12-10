@@ -1,0 +1,12 @@
+item,qty,unit_cost,value,low
+"""quoted""",2,1.5000,3.00,true
+bolt,140,0.2771,38.80,false
+café,3,2.5000,7.50,true
+extra-long-bracket,7,12.4000,86.80,false
+gasket,0,0.0000,0.00,true
+hinge,9,3.7500,33.75,false
+"m6,zinc",40,0.0500,2.00,false
+nut,2,0.0400,0.08,true
+washer,70,0.0200,1.40,false
+TOTAL,273,,173.33,4
+moves: ADJ=2 IN=11 OUT=4

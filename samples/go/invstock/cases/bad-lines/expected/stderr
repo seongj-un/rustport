@@ -1,0 +1,12 @@
+invstock: bad.txt:2: quantity: strconv.Atoi: parsing "x": invalid syntax
+invstock: bad.txt:3: price: strconv.ParseFloat: parsing "1.2.3": invalid syntax
+invstock: bad.txt:4: quantity: strconv.Atoi: parsing "99999999999999999999": value out of range
+invstock: bad.txt:5: unknown operation "MOVE"
+invstock: bad.txt:6: insufficient stock: bolt has 10, wants 11
+invstock: bad.txt:7: want 3 or 4 fields, got 2
+invstock: bad.txt:8: want 3 or 4 fields, got 5
+invstock: bad.txt:9: OUT takes no price
+invstock: bad.txt:11: quantity must be positive: 0
+invstock: bad.txt:13: quantity: strconv.Atoi: parsing "1e400": invalid syntax
+invstock: bad.txt:14: price: strconv.ParseFloat: parsing "1e400": value out of range
+invstock: 11 bad lines (insufficient=1 other=4 range=2 syntax=3 unknown-op=1)

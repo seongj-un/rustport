@@ -1,0 +1,1 @@
+args = ["-q", "-format", "csv", "bad.txt"]
