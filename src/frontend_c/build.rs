@@ -740,6 +740,7 @@ pub fn program(units: &[Unit], sources: &BTreeMap<String, String>, c_files: &[St
         unsupported: b.unsupported,
         notes,
         entry,
+        regex_helper_calls: Vec::new(),
     }
 }
 

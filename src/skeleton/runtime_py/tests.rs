@@ -926,6 +926,23 @@ fn paths_normalize_like_pathlib() {
     }
 }
 
+/// Issue #57: with each `$` written as `\z`, `py::re::search` and
+/// `py::re::match_` give the match, span and group spans CPython gave
+/// (the same in 3.14.9 and 3.12.3), also before one final newline.
+#[test]
+fn dollar_patterns_match_like_cpython() {
+    for (pattern, func, text, want) in REGEX_DOLLAR {
+        let re = regex::Regex::new(&pattern.replace('$', r"\z")).unwrap();
+        let got = match *func {
+            "search" => py::re::search(&re, text),
+            _ => py::re::match_(&re, text),
+        };
+        let spans: Option<Vec<Option<(usize, usize)>>> =
+            got.map(|c| c.iter().map(|m| m.map(|m| (m.start(), m.end()))).collect());
+        assert_eq!(spans.as_deref(), *want, "re.{func}({pattern:?}, {text:?})");
+    }
+}
+
 #[test]
 fn exception_classes_follow_the_standard_tree() {
     assert!(py::is_subclass("FileNotFoundError", "OSError"));

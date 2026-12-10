@@ -697,6 +697,11 @@ impl Reader<'_> {
             return;
         }
         let mut problems = self.check(tokens.clone(), slot.writes_files);
+        // Issue #57: Python's `$` (not MULTILINE) also matches before one
+        // final newline, which only the runtime's helpers reproduce.
+        if slot.regex_helper && !calls_regex_helper(&tokens) {
+            problems.push(REGEX_HELPER_PROBLEM.to_string());
+        }
         // The permission bits the original gives a file or folder must
         // reach the `rt_` call: a missing `Some(0o600)` makes the file
         // with the default mode, which no case output shows. (C writes
@@ -1607,6 +1612,25 @@ fn words_binding(text: &str) -> Binding {
         }
     }
     binding
+}
+
+/// What the answer check says when a slot whose Python code needs the
+/// runtime's `$` calls neither helper (issue #57).
+const REGEX_HELPER_PROBLEM: &str = "the Python code calls re.search or re.match with a pattern whose `$` is not MULTILINE: write that `$` as `\\z` and make the call through py::re::search(&re, text) or py::re::match_(&re, text), which like Python also match before one final newline";
+
+/// Whether the answer calls `py::re::search` or `py::re::match_` (by a
+/// path that ends `re::search` / `re::match_`, at any depth).
+fn calls_regex_helper(tokens: &TokenStream) -> bool {
+    let flat: Vec<TokenTree> = tokens.clone().into_iter().collect();
+    flat.iter().enumerate().any(|(i, t)| match t {
+        TokenTree::Group(g) => calls_regex_helper(&g.stream()),
+        TokenTree::Ident(id) if id == "re" => matches!(
+            (flat.get(i + 1), flat.get(i + 2), flat.get(i + 3)),
+            (Some(TokenTree::Punct(a)), Some(TokenTree::Punct(b)), Some(TokenTree::Ident(f)))
+                if a.as_char() == ':' && b.as_char() == ':' && (f == "search" || f == "match_")
+        ),
+        _ => false,
+    })
 }
 
 /// The integer literals the answer binds names to in a statement of

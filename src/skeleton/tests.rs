@@ -296,6 +296,7 @@ fn an_untyped_shared_constant_gets_its_state_from_the_models_return_type() {
         writes_files: false,
         file_modes: Vec::new(),
         rule_body: None,
+        regex_helper: false,
     };
     let state = slot
         .state_after("pub fn marks() -> IndexSet<u64> {\n    IndexSet::new()\n}")

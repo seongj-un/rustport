@@ -54,6 +54,7 @@ pub const RUNTIME_PY: &[(&str, &str)] = &[
     ("src/py/argparse.rs", include_str!("runtime_py/argparse.rs")),
     ("src/py/csv.rs", include_str!("runtime_py/csv.rs")),
     ("src/py/json.rs", include_str!("runtime_py/json.rs")),
+    ("src/py/re.rs", include_str!("runtime_py/re.rs")),
 ];
 
 /// The C runtime every converted C crate gets as `src/c.rs`. Only this
@@ -168,6 +169,11 @@ pub struct Slot {
     pub file_modes: Vec<ir::FileMode>,
     /// A body the rules wrote; such slots never go to the model.
     pub rule_body: Option<String>,
+    /// Python: the code calls `re.search`/`re.match` with a `$` that is
+    /// not MULTILINE, which the answer must make through
+    /// `py::re::search`/`py::re::match_` (issue #57, the frontend's
+    /// `regex_helper_calls`).
+    pub regex_helper: bool,
 }
 
 impl Slot {
@@ -869,6 +875,10 @@ impl Gen<'_> {
                 unmapped: None,
                 writes_files: self.writes_files(&source, &module.file_modes),
                 file_modes: module.file_modes.clone(),
+                regex_helper: module
+                    .statements
+                    .iter()
+                    .any(|s| self.regex_helper(&module.file, &s.span)),
                 ts_source: source,
                 rule_body: None,
             });
@@ -888,6 +898,7 @@ impl Gen<'_> {
                 unmapped: None,
                 writes_files: writes_files(&guard.source),
                 file_modes: Vec::new(),
+                regex_helper: self.regex_helper(&module.file, &guard.span),
                 ts_source: guard.source.clone(),
                 rule_body: None,
             });
@@ -1047,6 +1058,7 @@ impl Gen<'_> {
             writes_files: false,
             file_modes: Vec::new(),
             rule_body,
+            regex_helper: self.regex_helper(&module.file, &c.snippet.span),
         });
     }
 
@@ -1188,6 +1200,7 @@ impl Gen<'_> {
             writes_files: false,
             file_modes: Vec::new(),
             rule_body: Some(body),
+            regex_helper: false,
         });
         true
     }
@@ -1267,6 +1280,7 @@ impl Gen<'_> {
             writes_files: false,
             file_modes: Vec::new(),
             rule_body,
+            regex_helper: false,
         });
     }
 
@@ -1351,9 +1365,19 @@ impl Gen<'_> {
             unmapped,
             writes_files: self.writes_files(&f.snippet.source, &f.file_modes),
             file_modes: f.file_modes.clone(),
+            regex_helper: self.regex_helper(&module.file, &f.snippet.span),
             ts_source: f.snippet.source.clone(),
             rule_body: None,
         }
+    }
+
+    /// Whether the code at `span` of `file` holds a call the frontend
+    /// listed for `py::re::search`/`py::re::match_` (issue #57).
+    fn regex_helper(&self, file: &str, span: &ir::Span) -> bool {
+        self.program
+            .regex_helper_calls
+            .iter()
+            .any(|c| c.file == file && span.line <= c.line && c.line <= span.end_line)
     }
 
     /// `pub fn name(params) -> ret` (without a receiver).

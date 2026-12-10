@@ -808,7 +808,9 @@ fn regex_and_locale_functions_outside_v1_stop_before_any_model_call() {
     fs::create_dir_all(py.join("src")).unwrap();
     fs::write(
         py.join("src/main.py"),
-        "import re\nimport sys\n\n\ndef ends(s: str) -> bool:\n    return re.search(r\"end$\", s) is not None\n\n\nif __name__ == \"__main__\":\n    print(ends(sys.argv[1]), re.compile(sys.argv[2]))\n",
+        // `end\s?$`: a bounded repeat before `$` still stops (issue #57;
+        // `end$` alone now goes through py::re).
+        "import re\nimport sys\n\n\ndef ends(s: str) -> bool:\n    return re.search(r\"end\\s?$\", s) is not None\n\n\nif __name__ == \"__main__\":\n    print(ends(sys.argv[1]), re.compile(sys.argv[2]))\n",
     )
     .unwrap();
     let replay = dir.path().join("empty-replay");

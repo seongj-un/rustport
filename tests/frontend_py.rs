@@ -11,11 +11,15 @@
 //! from the cases, and no value from the inputs or the expected results
 //! reaches the record or the intermediate representation.
 
+mod common;
+
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use rustport::frontend::{self, extract_py};
 use rustport::ir::{Function, Item, Program, Type};
+use rustport::sandbox::Limits;
 
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -757,12 +761,169 @@ fn regular_expressions_the_regex_crate_cannot_match_stop() {
         got,
         [
             format!("9 {why}: pattern chosen at run time (re.compile)"),
-            format!("10 {why}: $ without MULTILINE (re.search)"),
             format!("13 {why}: lookaround (re.match)"),
             format!("14 {why}: a pattern Python refuses (unknown extension ?<n) (re.compile)"),
             format!("17 {why}: backreference (re.compile)"),
             format!("18 {why}: flags chosen at run time (re.split)"),
             format!("19 {why}: $ without MULTILINE (re.findall)"),
+        ]
+    );
+    // `re.search(r"end$", s)` passes since issue #57, through the helper.
+    let helper: Vec<u32> = program.regex_helper_calls.iter().map(|c| c.line).collect();
+    assert_eq!(helper, [10]);
+}
+
+/// Issue #57: a `$` that is not MULTILINE at the end of a pattern used by
+/// `re.search`/`re.match` passes when the runtime's helper gives Python's
+/// match (rules A, B and C of `regex_difference`), and the frontend lists
+/// those calls for the answer check. A bounded or lazy repeat before it,
+/// `$` as an earlier alternative, and any other function stop. A compiled
+/// pattern passes only when every use is found and is `.search`,
+/// `.match` or `.fullmatch` with the text alone.
+#[test]
+fn dollar_patterns_pass_where_the_helper_matches_like_python() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir(&src).unwrap();
+    let lines = [
+        "import re",
+        "import sys",
+        "",
+        "LINE = re.compile(r\"^(\\w+)\\s+(\\w+)$\")",
+        "CMD = re.compile(r\"^(?:go|make)(?:\\s|$)\")",
+        "TAIL = re.compile(r\"^\\S+\\s*$\")",
+        "SUBBED = re.compile(r\"^\\d+$\")",
+        "TABLE = [re.compile(r\"^\\d+$\")]",
+        "AT = re.compile(r\"\\d$\")",
+        "SHARED = re.compile(r\"\\w$\")",
+        "",
+        "",
+        "def local(s: str) -> bool:",
+        "    rx = re.compile(r\"^\\d+$\")",
+        "    return bool(rx.match(s)) and bool(rx.fullmatch(s))",
+        "",
+        "",
+        "def main(s: str) -> None:",
+        "    m = LINE.match(s)",
+        "    print(m, CMD.match(s), TAIL.search(s), local(s), re.compile(r\"a$\").search(s))",
+        "    print(SUBBED.sub(\"n\", s), TABLE[0].match(s), AT.search(s, 1), re.search(r\"end$\", s))",
+        "    print(re.match(r\"a\\s?$\", s), re.search(r\"a(?:$|\\s)\", s), re.search(r\"a\\s*?$\", s))",
+        "    print(re.fullmatch(r\"\\d$\", s), re.findall(r\"\\s*$\", s), SHARED.search(s), re.search(r\"(?:a\\Z|b\\s*$)\", s))",
+    ];
+    fs::write(src.join("main.py"), lines.join("\n") + "\n").unwrap();
+    fs::write(
+        src.join("other.py"),
+        "from main import SHARED\n\nprint(SHARED)\n",
+    )
+    .unwrap();
+    let program = extract_py(&src, None).unwrap_or_else(|e| panic!("{e:?}"));
+    let got: Vec<String> = program
+        .unsupported
+        .iter()
+        .filter(|u| u.construct.starts_with("regular expression"))
+        .map(|u| format!("{} {}", u.line, u.construct))
+        .collect();
+    let why = "regular expression outside the v1 range: $ without MULTILINE";
+    assert_eq!(
+        got,
+        [
+            format!("7 {why} (re.compile used by .sub)"),
+            format!("8 {why} (re.compile, uses not followed)"),
+            format!("9 {why} (re.compile used by .search with pos or endpos)"),
+            format!("10 {why} (re.compile, uses not followed)"),
+            format!("22 {why} (re.match)"),
+            format!("22 {why} (re.search)"),
+            format!("22 {why} (re.search)"),
+            format!("23 {why} (re.findall)"),
+            format!("23 {why} next to \\Z (re.search)"),
+        ]
+    );
+    let helper: Vec<(&str, u32)> = program
+        .regex_helper_calls
+        .iter()
+        .map(|c| (c.file.as_str(), c.line))
+        .collect();
+    assert_eq!(
+        helper,
+        [
+            ("main.py", 15),
+            ("main.py", 19),
+            ("main.py", 20),
+            ("main.py", 21)
+        ]
+    );
+    // The skeleton marks the functions holding those calls; the prompt
+    // and the answer check read the mark.
+    let skeleton = rustport::skeleton::generate(&program, "dollar");
+    let marked: Vec<&str> = skeleton
+        .slots
+        .iter()
+        .filter(|s| s.regex_helper)
+        .map(|s| s.ts_name.as_str())
+        .collect();
+    assert_eq!(marked, ["local", "main"]);
+}
+
+/// Issue #59: a parameter of a module function every call of which (all
+/// in the module) passes a fixed pattern is fixed, and so is a str method
+/// (`replace`, `upper`, `join`, `format`, `%`) on fixed texts; the
+/// frontend computes the value and checks it. A parameter given a value
+/// read at run time, or of a function used as a value, is not. A `$`
+/// pattern compiled in such a function goes back to a table, where its
+/// uses cannot be followed.
+#[test]
+fn helper_parameters_and_str_methods_of_constants_are_fixed() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir(&src).unwrap();
+    let lines = [
+        "import re",
+        "import sys",
+        "",
+        "BASE = r\"(?:ab|cd)\"",
+        "",
+        "",
+        "def rule(name: str, pattern: str) -> tuple[str, re.Pattern]:",
+        "    return (name, re.compile(pattern))",
+        "",
+        "",
+        "def dynamic(pattern: str) -> re.Pattern:",
+        "    return re.compile(pattern)",
+        "",
+        "",
+        "def passed(pattern: str) -> re.Pattern:",
+        "    return re.compile(pattern)",
+        "",
+        "",
+        "RULES = (rule(\"one\", r\"^x\\d+\"), rule(\"two\", \"^\" + BASE + r\"\\w\"), rule(\"three\", pattern=BASE.upper()))",
+        "WORD = re.compile(BASE.replace(\"ab\", \"ef\") + r\"\\d\")",
+        "JOINED = re.compile(\"|\".join([BASE, r\"\\d+\"]))",
+        "FORMATTED = re.compile(\"^%s-%d\" % (BASE, 3) + \"{}\".format(BASE))",
+        "BAD = re.compile(BASE.replace(\"ab\", \"(?=x)\"))",
+        "DYN = dynamic(sys.argv[1])",
+        "KEEP = (passed, passed(r\"^\\d\"))",
+        "ENDS = rule(\"four\", r\"\\d$\")",
+        "",
+        "",
+        "def main(s: str) -> None:",
+        "    print(RULES, WORD.search(s), JOINED, FORMATTED, BAD, DYN, KEEP, ENDS)",
+    ];
+    fs::write(src.join("main.py"), lines.join("\n") + "\n").unwrap();
+    let program = extract_py(&src, None).unwrap_or_else(|e| panic!("{e:?}"));
+    let got: Vec<String> = program
+        .unsupported
+        .iter()
+        .filter(|u| u.construct.starts_with("regular expression"))
+        .map(|u| format!("{} {}", u.line, u.construct))
+        .collect();
+    let why = "regular expression outside the v1 range";
+    assert_eq!(
+        got,
+        [
+            format!("8 {why}: $ without MULTILINE (re.compile, uses not followed)"),
+            format!("12 {why}: pattern chosen at run time (re.compile)"),
+            format!("16 {why}: pattern chosen at run time (re.compile)"),
+            format!("23 {why}: lookaround (re.compile)"),
         ]
     );
 }
@@ -934,6 +1095,258 @@ fn many_uses_and_long_constant_chains_read_quickly() {
         // uses stop as patterns chosen at run time.
         assert_eq!(regex, if name == "uses" { 0 } else { 1000 }, "{name}");
     }
+}
+
+/// Review of #57: following a compiled pattern's uses and a pattern
+/// parameter's calls reads each name's places from an index built once per
+/// module and function, not from a walk of the module per name. 2000
+/// compiled constants each used once, 2000 functions each called once with
+/// a literal pattern, and one parameter used 2000 times read in a few
+/// seconds (before: about 98 s, 188 s and more than 120 s), and every use
+/// still goes through the helper.
+#[test]
+fn compiled_patterns_and_pattern_parameters_read_in_seconds() {
+    let n = 2000;
+    let compiled = {
+        let mut t = String::from("import re\n\n");
+        for i in 0..n {
+            t.push_str(&format!("R{i} = re.compile(r\"^\\d+{i}$\")\n"));
+        }
+        t.push_str("\n\ndef main(s):\n");
+        for i in 0..n {
+            t.push_str(&format!("    R{i}.match(s)\n"));
+        }
+        t
+    };
+    let functions = {
+        let mut t = String::from("import re\n");
+        for i in 0..n {
+            t.push_str(&format!("\n\ndef h{i}(p, s):\n    return re.match(p, s)\n"));
+        }
+        t.push_str("\n\ndef main(s):\n");
+        for i in 0..n {
+            t.push_str(&format!("    h{i}(r\"^\\d+$\", s)\n"));
+        }
+        t
+    };
+    let uses = {
+        let mut t = String::from("import re\n\n\ndef check(p, s):\n");
+        for _ in 0..n {
+            t.push_str("    re.search(p, s)\n");
+        }
+        t.push_str("\n\ndef main(s):\n    check(r\"^\\d+$\", s)\n");
+        t
+    };
+    let dir = tempfile::tempdir().unwrap();
+    for (name, text) in [
+        ("compiled", compiled),
+        ("functions", functions),
+        ("uses", uses),
+    ] {
+        let src = dir.path().join(name);
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("main.py"), text).unwrap();
+        let started = std::time::Instant::now();
+        let program = extract_py(&src, None).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        let took = started.elapsed();
+        assert!(took.as_secs() < 15, "{name}: {took:?}");
+        assert!(
+            !program
+                .unsupported
+                .iter()
+                .any(|u| u.construct.starts_with("regular expression")),
+            "{name}: {:?}",
+            program.unsupported
+        );
+        assert_eq!(program.regex_helper_calls.len(), n, "{name}");
+    }
+}
+
+/// The Python frontend run as `extract_py` runs it, with at most `data`
+/// bytes of data (RLIMIT_DATA).
+fn extract_py_within(src: &Path, data: u64) -> Program {
+    let script = frontend::py_frontend_dir().join("extract.py");
+    let mut spec = common::Run::new("python3")
+        .args(["-I", "-B"])
+        .arg(&script)
+        .arg(src)
+        .spec(Duration::from_secs(300));
+    spec.limits = Some(Limits {
+        file_size: 64 << 20,
+        data,
+        tasks_headroom: 2048,
+    });
+    let out = rustport::exec::run(&spec).unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Program::from_json(&String::from_utf8(out.stdout).unwrap()).unwrap()
+}
+
+/// Review of #57: a str method, `+`, an f-string or `%` on fixed texts is
+/// computed only after the length of its result is bounded, and all the
+/// texts one run computes are bounded together. A join of one
+/// 100 000-character constant 10 000 times (30 KB of source; before: a
+/// MemoryError at 768 MiB), an f-string of it 3000 times, a format with
+/// 10 000 fields and a join of 3000 different such constants (300 MB if
+/// all were kept) each read under 256 MiB and stop as patterns chosen at
+/// run time. A small join next to them is still computed.
+#[test]
+fn str_methods_are_bounded_before_they_build_a_text() {
+    const A: &str = "A = \"a\".ljust(99999)\n";
+    let tail = "\n\ndef main(s):\n    return re.search(PATTERN, s)\n";
+    let list = |k: usize, name: &str| vec![name; k].join(", ");
+    let shapes = [
+        (
+            "join",
+            format!(
+                "import re\n\n{A}PATTERN = \"\".join([{}])\nSMALL = \"|\".join([\"ab\", \"cd\"])\n\n\ndef small(s):\n    return re.search(\"^(?:\" + SMALL + r\")\\d$\", s)\n{tail}",
+                list(10_000, "A")
+            ),
+        ),
+        (
+            "fstring",
+            format!(
+                "import re\n\n{A}PATTERN = f\"{}\"\n{tail}",
+                "{A}".repeat(3000)
+            ),
+        ),
+        (
+            "format",
+            format!(
+                "import re\n\n{A}PATTERN = \"{}\".format(A)\n{tail}",
+                "{0}".repeat(10_000)
+            ),
+        ),
+        ("constants", {
+            let mut t = String::from("import re\n\n");
+            for i in 0..3000 {
+                t.push_str(&format!("B{i} = \"b{i}\".ljust(99999)\n"));
+            }
+            let names: Vec<String> = (0..3000).map(|i| format!("B{i}")).collect();
+            t.push_str(&format!(
+                "PATTERN = \"\".join([{}])\n{tail}",
+                names.join(", ")
+            ));
+            t
+        }),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    for (name, text) in shapes {
+        let src = dir.path().join(name);
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("main.py"), &text).unwrap();
+        let program = extract_py_within(&src, 256 << 20);
+        let stops: Vec<u32> = program
+            .unsupported
+            .iter()
+            .filter(|u| u.construct.starts_with("regular expression"))
+            .map(|u| {
+                assert!(
+                    u.construct
+                        .ends_with("pattern chosen at run time (re.search)"),
+                    "{name}: {u:?}"
+                );
+                u.line
+            })
+            .collect();
+        let last = text.lines().count() as u32;
+        assert_eq!(stops, [last], "{name}");
+        let helper: Vec<u32> = program.regex_helper_calls.iter().map(|c| c.line).collect();
+        assert_eq!(
+            helper,
+            if name == "join" { vec![9] } else { vec![] },
+            "{name}"
+        );
+    }
+}
+
+/// A pattern parameter the function binds again, or that a lambda inside
+/// it takes as its own parameter, is not fixed even when every call
+/// passes a literal (read from the function's name index since the review
+/// of #57).
+#[test]
+fn pattern_parameters_bound_again_are_not_fixed() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir(&src).unwrap();
+    let lines = [
+        "import re",
+        "import sys",
+        "",
+        "",
+        "def rebound(p, s):",
+        "    p = p + sys.argv[1]",
+        "    return re.search(p, s)",
+        "",
+        "",
+        "def shadowed(p, s):",
+        "    check = lambda p: p",
+        "    return re.search(p, s), check",
+        "",
+        "",
+        "def main(s):",
+        "    rebound(r\"^\\d+$\", s)",
+        "    shadowed(r\"^\\d+$\", s)",
+    ];
+    fs::write(src.join("main.py"), lines.join("\n") + "\n").unwrap();
+    let program = extract_py(&src, None).unwrap_or_else(|e| panic!("{e:?}"));
+    let stops: Vec<u32> = program
+        .unsupported
+        .iter()
+        .filter(|u| {
+            u.construct
+                == "regular expression outside the v1 range: pattern chosen at run time (re.search)"
+        })
+        .map(|u| u.line)
+        .collect();
+    assert_eq!(stops, [7, 12], "{:?}", program.unsupported);
+}
+
+/// Review of #57 (note 3): a `re.escape(...)` part may end with a newline,
+/// so rule A does not hold right after it: with an alternative or a lazy
+/// or variable repeat the pattern stops (`(?:{re.escape(a)}|...)$` gives
+/// Python (0, 1) and the helper (0, 2) on "x\n" with a = "x", b = "x\n").
+/// A pattern all of one width passes, as does a known character after the
+/// part.
+#[test]
+fn escaped_parts_may_end_with_a_newline() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir(&src).unwrap();
+    let lines = [
+        "import re",
+        "",
+        "",
+        "def check(a, b, sep, unit, name, x, s):",
+        "    re.search(rf\"^(?:{re.escape(a)}|{re.escape(b)})$\", s)",
+        "    re.search(r\"^a(?:\" + re.escape(sep) + r\")??$\", s)",
+        "    re.search(rf\"^\\w+{re.escape(unit)}$\", s)",
+        "    re.search(rf\"^({re.escape(a)})(?:{re.escape(b)}|\\n)$\", s)",
+        "    re.search(rf\"^{re.escape(name)}$\", s)",
+        "    re.search(re.escape(x) + \"$\", s)",
+        "    re.search(rf\"^{re.escape(name)}\\.txt$\", s)",
+        "    re.search(rf\"^\\d{{2}}{re.escape(name)}$\", s)",
+        "    re.search(rf\"\\n??(?:a|{re.escape(a)}).*?$\", s)",
+    ];
+    fs::write(src.join("main.py"), lines.join("\n") + "\n").unwrap();
+    let program = extract_py(&src, None).unwrap_or_else(|e| panic!("{e:?}"));
+    let stops: Vec<u32> = program
+        .unsupported
+        .iter()
+        .filter(|u| {
+            u.construct
+                == "regular expression outside the v1 range: $ without MULTILINE (re.search)"
+        })
+        .map(|u| u.line)
+        .collect();
+    // Line 13: the parser turns `(?:a|{re.escape(a)})` into a class; with
+    // a = "" Python gives (0, 0) on "\n", the helper (0, 1).
+    assert_eq!(stops, [5, 6, 7, 8, 13], "{:?}", program.unsupported);
+    let helper: Vec<u32> = program.regex_helper_calls.iter().map(|c| c.line).collect();
+    assert_eq!(helper, [9, 10, 11, 12]);
 }
 
 /// Issue #53: `from pkg import mod` imports the submodule `pkg/mod.py`

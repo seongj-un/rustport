@@ -53,6 +53,20 @@ pub struct Program {
     /// by the frontend.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entry: Option<String>,
+    /// Python: the `re.search`/`re.match` calls (also of a compiled
+    /// pattern) whose pattern has a `$` that is not MULTILINE and that the
+    /// converted code must make through `py::re::search`/`py::re::match_`
+    /// (issue #57). The slot whose source holds such a line must call one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub regex_helper_calls: Vec<SourceLine>,
+}
+
+/// A line of a source file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceLine {
+    pub file: String,
+    pub line: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
