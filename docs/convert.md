@@ -79,6 +79,9 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
 - `bigint`, `null`/`undefined`만인 타입, 서로 다른 타입의 유니언(판별 필드 없는 객체 유니언, `string | number` 등)
 - 키가 해시할 수 없는 타입인 `Map`/`Set`
 - 반환 타입이 `unknown`/`any`인 함수
+- `object` 타입과, 런타임에 대응 타입이 없는 라이브러리 클래스·인터페이스(`Promise`, `Uint8Array` 등). 이유는 "알 수 없는 타입 `object`"처럼 남습니다.
+
+라이브러리의 `Date`는 런타임의 `js::Date`(UTC, `Copy`)로 옮깁니다. 매개변수는 값으로 받고 반환과 필드도 `js::Date`입니다. `js::Date`에는 `Serialize`가 없으므로 `Date` 필드가 있는 타입은 `Clone`만 붙고, 그 값을 `JSON.stringify`로 쓰는 코드는 모델이 씁니다.
 
 중간 표현의 `unsupported` 목록(프런트엔드가 표현하지 못한 구문)도 보고서 `notes`에 그대로 남습니다.
 
@@ -109,6 +112,10 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
     - 필드 초기값만 있는 클래스를 값으로 넘겨도(`KINDS.push(Circle)`) 콜백으로 보지 않습니다. 전에는 함수로 여겨 프런트엔드가 `TypeError`로 멈췄습니다(issue #35).
     - 아무도 부르지 않는 함수에만 있으면 멈추지 않고 `notes`에 남깁니다.
   - 케이스는 `TZ=UTC`로 돌아서(`exec::case_env`) 지역 시각을 쓰는 원본도 compare에서 같아 보일 수 있습니다. 이 판정이 그 빈틈을 막습니다. 케이스 하나를 다른 시간대로 돌리려면 `case.toml`의 `env = { TZ = "Asia/Seoul" }`을 씁니다(케이스의 `env`가 기본값을 덮습니다).
+- 로캘·유니코드 데이터 함수(issue #51): `String`의 `localeCompare`, `normalize`, `toLocaleUpperCase`/`toLocaleLowerCase`, 라이브러리 타입의 `toLocaleString`/`toLocaleDateString`/`toLocaleTimeString`(`Date`의 것은 위 지역 시각), 전역 `Intl`의 모든 사용(`new Intl.Collator(..)`, `Intl.DateTimeFormat(..).format(d)`)은 결과가 ICU의 로캘과 유니코드 데이터에 따라 달라집니다. 런타임에 대응 함수가 없고 모델이 쓰는 근사는 Node와 다르므로(악센트·호환 자모·전각 문자의 정렬, `NFKC`의 원문자 숫자·합자·조합형 자모), 지역 시각과 같게 다룹니다.
+  - 타입 검사기로 라이브러리 함수인지 확인합니다. 같은 이름의 프로젝트 메서드는 해당하지 않습니다. 받는 값이 `any`/`unknown`이라 선언을 알 수 없으면(`JSON.parse`로 읽은 값) 라이브러리 함수로 봅니다.
+  - 진입점에서 닿는 코드에 있으면 `locale or Unicode data function outside the v1 range (<이름>)`로 표시하고 `convert`가 모델을 부르지 않고 멈춥니다(보고서 `locale_outside_v1`). 닿지 않는 함수에만 있으면 노트만 남깁니다.
+  - 남는 한계: 메서드를 값으로 꺼내 부르는 형태(`const f = s.localeCompare; f.call(..)`, `s["normalize"]()`)는 찾지 못합니다.
 - 생성자가 없는 클래스의 `new()`는 필드 초기값이 모두 단순한 리터럴(`[]`, `new Map()`, 숫자, 문자열, `null`)이면 규칙이 씁니다.
 - 모듈의 최상위 문장은 `pub fn module_init()`이고, `main`이 import 순서대로 부른 뒤 `process.exitCode`로 끝냅니다.
 - 생성 크레이트 루트에는 `#![forbid(unsafe_code)]`가 있습니다.
@@ -118,6 +125,9 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
 JavaScript와 같은 결과를 내야 하는 동작을 모은 고정 모듈입니다. 모든 생성 크레이트에 그대로 들어가고, rustport의 시험이 같은 파일을 검사합니다.
 
 - 숫자: `number_to_string`(`String(n)`), `to_fixed`, `parse_number`(`Number(s)`), `parse_int`, `parse_float`, `math_round`, `ordering`(비교 함수 결과를 `Ordering`으로), `to_int32`
+- 서로게이트 쌍(issue #52): `slice`, `pad_start`/`pad_end`의 채움 글자, `json_parse`의 `\u` 이스케이프(`"\ud83d"`), `JSON.parse` 오류 문구의 앞뒤 10자가 서로게이트 쌍을 가르면 JavaScript는 짝 없는 서로게이트를 그대로 둡니다. Rust 문자열은 이것을 담을 수 없어 런타임은 그 자리를 U+FFFD로 바꿉니다.
+  - 출력과 파일 쓰기는 Node와 같습니다. Node도 짝 없는 서로게이트를 stdout이나 파일에 쓸 때 U+FFFD(`ef bf bd`)로 씁니다. `JSON.parse` 오류도 잡을 수 있는 `SyntaxError` 그대로입니다. `runtime_js_node` 시험이 Node 26.12.1이 쓴 바이트와 대조합니다.
+  - 한계(v1 범위 밖, 조용히 다를 수 있음): 잘린 값을 `JSON.stringify`로 쓰기(Node는 `"\ud83d"`), 잘린 값의 `charCodeAt`(Node는 `0xd83d`, 런타임은 `0xfffd`), 잘린 두 조각을 다시 붙인 값의 내용(Node는 원래 글자로 돌아오고, 런타임은 U+FFFD 두 개), 그 값끼리의 비교. `length`는 같습니다(U+FFFD도 UTF-16 한 단위). 이런 코드가 이모지를 가를 수 있는 입력을 받으면 결과가 다를 수 있습니다.
 - 문자열: UTF-16 길이 `len`, `slice`, `pad_start`, `pad_end`, `trim` 계열, 문자열 비교 `compare_strings`
 - JSON: `json_stringify`(들여쓰기, 필드 순서, `undefined` 생략, 숫자 표기, 정수 키 먼저), `json_quote`, `json_parse`(V8과 같은 오류 문구와 위치)
   - 깊이 상한(issue #31): 배열과 객체는 `JSON_MAX_DEPTH`(5000)단까지 읽고, 더 깊으면 `RangeError: Maximum call stack size exceeded`를 돌려줍니다. 프로그램이 `catch`로 잡을 수 있는 오류입니다. 전에는 5만 단쯤에서 스택이 넘쳐 프로세스가 abort로 끝났습니다. Node 26.12.1은 100만 단도 읽으므로 이것은 알려진 차이입니다. 읽기, 출력(`json_stringify`, 들여쓰기 포함), 해제는 재귀입니다. 5000단에서 이 셋을 합쳐 release 빌드 스택 2~4 MiB를 써서, 생성 프로그램의 주 스레드(8 MiB)에 들어갑니다(서버에서 잰 값).

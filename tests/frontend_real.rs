@@ -459,3 +459,72 @@ fn local_time_is_outside_v1_where_the_entry_reaches_it() {
         );
     }
 }
+
+/// Issue #51: `localeCompare`/`normalize` on an `any` value (a
+/// `JSON.parse` result) has no declaration to check; it counts as the
+/// library's: a stop where the entry point reaches it, a note elsewhere.
+/// A project method of the same name on a typed value does not count.
+#[test]
+fn locale_methods_on_any_values_count_as_the_librarys() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    write(
+        &src,
+        "main.ts",
+        "class Text {\n  normalize(): string {\n    return \"t\";\n  }\n}\n\nfunction names(text: string): string[] {\n  const rows = JSON.parse(text);\n  return rows.map((r: any) => r.name).sort((a: any, b: any) => a.localeCompare(b, \"ko\"));\n}\n\nexport function unused(s: string): string {\n  return (s as any).normalize(\"NFKC\");\n}\n\nconsole.log(names(\"[]\").join(\",\"), new Text().normalize());\n",
+    );
+    let program = extract_ts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+    let stops: Vec<String> = program
+        .unsupported
+        .iter()
+        .filter(|u| u.construct.starts_with("locale"))
+        .map(|u| format!("{}:{} {}", u.file, u.line, u.construct))
+        .collect();
+    assert_eq!(
+        stops,
+        ["main.ts:9 locale or Unicode data function outside the v1 range (localeCompare)"]
+    );
+    assert!(
+        program
+            .notes
+            .iter()
+            .any(|n| n.starts_with("main.ts:13: normalize: 로캘·유니코드 데이터 함수")),
+        "{:?}",
+        program.notes
+    );
+}
+
+/// The library's `Date` as a parameter, a return and a field is the
+/// runtime's `js::Date` (Copy, passed by value); before, the rules said
+/// "알 수 없는 타입 `Date`" and left the signature to the model. `object`
+/// stays the model's, with its reason, as `docs/convert.md` lists.
+#[test]
+fn dates_are_the_runtime_date_and_object_stays_the_models() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    write(
+        &src,
+        "main.ts",
+        "export interface Entry {\n  at: Date;\n  name: string;\n}\n\nexport function days(a: Date, b: Date): number {\n  return (b.getTime() - a.getTime()) / 86400000;\n}\n\nexport function later(e: Entry, ms: number): Date {\n  return new Date(e.at.getTime() + ms);\n}\n\nexport function keys(o: object): number {\n  return Object.keys(o).length;\n}\n\nconsole.log(days(new Date(0), new Date(86400000)), later({ at: new Date(0), name: \"x\" }, 1).toISOString(), keys({}));\n",
+    );
+    let program = extract_ts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+    let skeleton = rustport::skeleton::generate(&program, "dates");
+    let sig = |name: &str| {
+        let slot = skeleton.slots.iter().find(|s| s.name == name).unwrap();
+        (slot.signature.clone(), slot.unmapped.clone())
+    };
+    assert_eq!(
+        sig("days").0.as_deref(),
+        Some("pub fn days(a: js::Date, b: js::Date) -> f64")
+    );
+    assert_eq!(
+        sig("later").0.as_deref(),
+        Some("pub fn later(e: &Entry, ms: f64) -> js::Date")
+    );
+    let (keys, why) = sig("keys");
+    assert_eq!(keys, None);
+    assert!(why.as_deref().unwrap_or("").contains("object"), "{why:?}");
+    let rendered = skeleton.render_alone();
+    let main = &rendered.files["src/main_ts.rs"];
+    assert!(main.contains("pub at: js::Date,"), "{main}");
+}

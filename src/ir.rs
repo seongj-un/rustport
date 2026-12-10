@@ -662,6 +662,21 @@ pub const FILE_MODE_UNKNOWN: &str = "file mode source unknown";
 /// nothing reaches, the frontend writes a note instead.
 pub const LOCAL_TIME_OUTSIDE_V1: &str = "local time outside the v1 range";
 
+/// The `construct` of an [`Unsupported`] entry for a Python `re` call the
+/// regex crate cannot match like Python (`regular expression outside the
+/// v1 range: $ without MULTILINE (re.search)`, issue #50): a pattern or
+/// flags chosen at run time, lookaround, backreferences, a `$` that is not
+/// MULTILINE, a pattern Python refuses. `convert` stops before any model
+/// call.
+pub const REGEX_OUTSIDE_V1: &str = "regular expression outside the v1 range";
+
+/// The `construct` of an [`Unsupported`] entry for a TypeScript call whose
+/// result depends on ICU's locale or Unicode data (`locale or Unicode data
+/// function outside the v1 range (localeCompare)`, issue #51) in code the
+/// entry point reaches: `localeCompare`, `normalize`, `toLocale*`, `Intl`.
+/// `convert` stops before any model call; elsewhere it is a note.
+pub const LOCALE_OUTSIDE_V1: &str = "locale or Unicode data function outside the v1 range";
+
 /// The `construct` of an [`Unsupported`] entry for a call of a standard C
 /// function the runtime `c.rs` does not have (`standard library function
 /// outside the v1 runtime (rand)`, issue #28): `convert` stops before any

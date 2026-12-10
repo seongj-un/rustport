@@ -210,13 +210,23 @@ pub fn len(s: &str) -> usize {
     s.encode_utf16().count()
 }
 
+/// A string from UTF-16 code units cut out of a JavaScript string. A cut
+/// that splits a surrogate pair leaves an unpaired surrogate, which a Rust
+/// string cannot hold: it becomes U+FFFD, the bytes Node writes for it to
+/// stdout or a file (`ef bf bd`), and one UTF-16 unit, so `length` is the
+/// same. `JSON.stringify`, `charCodeAt` and the halves joined again still
+/// differ (issue #52, `docs/convert.md`).
+fn from_units(units: &[u16]) -> String {
+    String::from_utf16_lossy(units)
+}
+
 fn pad(s: &str, width: usize, fill: &str) -> String {
     let have = len(s);
     if have >= width || fill.is_empty() {
         return String::new();
     }
     let units: Vec<u16> = fill.encode_utf16().cycle().take(width - have).collect();
-    String::from_utf16_lossy(&units)
+    from_units(&units)
 }
 
 /// `s.padStart(width, fill)`; `fill` is usually `" "`.
@@ -277,7 +287,7 @@ pub fn slice(s: &str, start: f64, end: Option<f64>) -> String {
     if from >= to {
         String::new()
     } else {
-        String::from_utf16_lossy(&units[from..to])
+        from_units(&units[from..to])
     }
 }
 
@@ -551,6 +561,7 @@ impl JsonParser<'_> {
                 self.pos += 1;
             }
         }
+        // ASCII digits, signs, `.` and `e` only: nothing is lost.
         let text = String::from_utf16_lossy(&self.s[start..self.pos]);
         // No let chains here: the generated crate is edition 2021.
         let exact = text
@@ -574,7 +585,8 @@ impl JsonParser<'_> {
             };
             if c == u16::from(b'"') {
                 self.pos += 1;
-                return Ok(String::from_utf16_lossy(&out));
+                // `"\ud83d"` alone is a lone surrogate in JavaScript.
+                return Ok(from_units(&out));
             }
             if c < 0x20 {
                 return Err(JsonFault::Message(
@@ -737,6 +749,7 @@ fn json_message(s: &[u16], fault: JsonFault) -> String {
         // `json_parse` makes this a RangeError; the text is the same.
         JsonFault::Depth => return "Maximum call stack size exceeded".to_string(),
     };
+    // The whole input, encoded from a Rust string: nothing is lost.
     let text = String::from_utf16_lossy(s);
     if ["undefined", "NaN", "Infinity", "[object Object]"].contains(&text.as_str()) {
         return format!("\"{text}\" is not valid JSON");
@@ -753,7 +766,7 @@ fn json_message(s: &[u16], fault: JsonFault) -> String {
         format!(
             "{}\"{}\"{}",
             if pos >= 10 { "..." } else { "" },
-            String::from_utf16_lossy(&s[from..to]),
+            from_units(&s[from..to]),
             if to < s.len() { "..." } else { "" }
         )
     };

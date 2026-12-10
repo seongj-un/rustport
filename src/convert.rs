@@ -368,6 +368,8 @@ pub fn convert(options: &ConvertOptions) -> Result<bool, Error> {
         file_modes: listed(ir::FILE_MODE_UNKNOWN),
         local_time: listed(ir::LOCAL_TIME_OUTSIDE_V1),
         std_functions: listed(ir::STD_FUNCTION_OUTSIDE_V1),
+        regex: listed(ir::REGEX_OUTSIDE_V1),
+        locale: listed(ir::LOCALE_OUTSIDE_V1),
     };
     // The frontend's notes (c2rust missing, `qsort` not stable) on every
     // path, the real conversion too (issue #35).
@@ -394,6 +396,10 @@ struct Outside {
     local_time: Vec<String>,
     /// [`ir::STD_FUNCTION_OUTSIDE_V1`] (C).
     std_functions: Vec<String>,
+    /// [`ir::REGEX_OUTSIDE_V1`] (Python, issue #50).
+    regex: Vec<String>,
+    /// [`ir::LOCALE_OUTSIDE_V1`] (TypeScript, issue #51).
+    locale: Vec<String>,
 }
 
 impl Outside {
@@ -402,6 +408,8 @@ impl Outside {
             && self.file_modes.is_empty()
             && self.local_time.is_empty()
             && self.std_functions.is_empty()
+            && self.regex.is_empty()
+            && self.locale.is_empty()
     }
 }
 
@@ -420,11 +428,15 @@ fn stop_outside_v1(
     let time = "v1에서 옮기지 못하는 지역 시각·현재 시각이 있어 모델을 부르지 않고 멈췄습니다(런타임의 Date는 UTC만 다룹니다)";
     let std = "C 런타임에 없는 표준 함수가 있어 모델을 부르지 않고 멈췄습니다(rand, scanf, time 등은 v1 범위 밖, docs/convert-c.md)";
     let modes = "권한이 어디서 오는지 프런트엔드가 알 수 없는 파일·폴더 생성이 있어 모델을 부르지 않고 멈췄습니다(응답의 권한을 확인할 수 없습니다, docs/convert.md)";
+    let regex = "Rust regex로 원본과 같게 맞출 수 없는 정규식이 있어 모델을 부르지 않고 멈췄습니다(실행 중 정해지는 패턴, 앞보기·뒤보기, 역참조, MULTILINE이 아닌 $ 등, docs/convert-python.md)";
+    let locale = "로캘·유니코드 데이터에 따라 결과가 달라지는 함수가 있어 모델을 부르지 않고 멈췄습니다(localeCompare, normalize, Intl, toLocale*, docs/convert.md)";
     let stopped: Vec<&str> = [
         (files, &outside.files),
         (modes, &outside.file_modes),
         (time, &outside.local_time),
         (std, &outside.std_functions),
+        (regex, &outside.regex),
+        (locale, &outside.locale),
     ]
     .into_iter()
     .filter(|(_, found)| !found.is_empty())
@@ -448,6 +460,13 @@ fn stop_outside_v1(
     if !outside.file_modes.is_empty() {
         report["file_modes_unknown"] = serde_json::json!(outside.file_modes);
     }
+    // Only when there are some, as above (issues #50, #51).
+    if !outside.regex.is_empty() {
+        report["regex_outside_v1"] = serde_json::json!(outside.regex);
+    }
+    if !outside.locale.is_empty() {
+        report["locale_outside_v1"] = serde_json::json!(outside.locale);
+    }
     if let (Some(report), serde_json::Value::Object(extra)) =
         (report.as_object_mut(), frontend_report(input))
     {
@@ -469,6 +488,8 @@ fn stop_outside_v1(
         .chain(&outside.file_modes)
         .chain(&outside.local_time)
         .chain(&outside.std_functions)
+        .chain(&outside.regex)
+        .chain(&outside.locale)
     {
         say!("  범위 밖  {line}");
     }

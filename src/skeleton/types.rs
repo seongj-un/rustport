@@ -1092,6 +1092,17 @@ impl<'p> Types<'p> {
             }
             Type::Regexp => RTy::Regex,
             Type::Error => RTy::Exception,
+            // The library's `Date` (a project type of that name is a
+            // `Named`): the runtime's UTC `js::Date`, a `Copy` value.
+            // Not `plain`: it has no `Serialize` (JSON.stringify of a
+            // Date is the model's), so a struct with one derives `Clone`.
+            Type::Other { text } if text == "Date" && !self.python => RTy::Runtime {
+                path: "js::Date".into(),
+                copy: true,
+                plain: false,
+                hashable: false,
+                stateful: false,
+            },
             Type::Other { text } => return Err(format!("알 수 없는 타입 `{text}`")),
             Type::Int
             | Type::Float

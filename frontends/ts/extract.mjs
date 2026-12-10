@@ -752,6 +752,49 @@ function localTimeUse(node) {
   return undefined;
 }
 
+/** Text functions whose result depends on ICU's locale and Unicode data
+ * (issue #51): the runtime has none of them, and the model's stand-in
+ * differs from Node (`localeCompare` order of accents, compatibility jamo
+ * and full-width letters; `normalize("NFKC")` of circled digits, ligatures,
+ * conjoining jamo). `LOCALE_OUTSIDE_V1 (<what>)`, read like local time:
+ * a stop where the entry point reaches it, a note elsewhere. */
+const LOCALE_OUTSIDE_V1 = "locale or Unicode data function outside the v1 range";
+const LOCALE_METHODS = new Set([
+  "localeCompare", "normalize", "toLocaleString", "toLocaleDateString", "toLocaleTimeString",
+  "toLocaleUpperCase", "toLocaleLowerCase",
+]);
+
+/** `localeCompare`, `normalize`, `toLocale*` of a library type (not a
+ * project method of the same name), or any use of the global `Intl`
+ * (`new Intl.Collator(..)`, `Intl.DateTimeFormat(..).format(d)`); else
+ * undefined. `Date`'s `toLocale*String` is local time first. */
+function localeUse(node) {
+  if (!ts.isCallExpression(node) && !ts.isNewExpression(node)) return undefined;
+  let root = node.expression;
+  let first;
+  while (ts.isPropertyAccessExpression(root) || ts.isCallExpression(root) || ts.isParenthesizedExpression(root)) {
+    if (ts.isPropertyAccessExpression(root)) first = root.name.text;
+    root = root.expression;
+  }
+  if (ts.isIdentifier(root) && root.text === "Intl") {
+    const decl = declarationOf(checker.getSymbolAtLocation(root));
+    if (decl === undefined || !isProjectFile(decl.getSourceFile())) return first ? `Intl.${first}` : "Intl";
+  }
+  const callee = node.expression;
+  if (!ts.isCallExpression(node) || !ts.isPropertyAccessExpression(callee) || !LOCALE_METHODS.has(callee.name.text)) {
+    return undefined;
+  }
+  const decls = checker.getSymbolAtLocation(callee.name)?.declarations ?? [];
+  if (decls.length === 0) {
+    // On an `any` or `unknown` value (`JSON.parse` output) the checker
+    // has no declaration: unknown is treated as the library's, as the
+    // file-mode rules do (stop rather than let the model approximate).
+    const receiver = checker.getTypeAtLocation(callee.expression);
+    return receiver.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown) ? callee.name.text : undefined;
+  }
+  return decls.every((d) => isLibFile(d.getSourceFile())) ? callee.name.text : undefined;
+}
+
 /** The name of the `node:fs` (or `fs`) function `call` calls: imported by
  * name, read from the module's default or namespace import (`fs.mkdirSync`),
  * or a `const` taken from either (`const { mkdirSync: mk } = fs`, `const w =
@@ -1020,7 +1063,12 @@ function scanUnit(body, params) {
       const decl = resolvedDeclaration(node);
       if (decl !== undefined) facts.calls.add(decl);
       const local = localTimeUse(node);
-      if (local !== undefined) facts.localTime.push({ node, name: local });
+      if (local !== undefined) {
+        facts.localTime.push({ node, name: local });
+      } else {
+        const locale = localeUse(node);
+        if (locale !== undefined) facts.localTime.push({ node, name: locale, locale: true });
+      }
     }
     // Names that refer into something, before the code that uses them.
     if (ts.isForOfStatement(node) && ts.isVariableDeclarationList(node.initializer)) {
@@ -2021,12 +2069,13 @@ const localUses = [
   ...topLevelFacts.flatMap((facts) => facts.localTime.map((use) => ({ ...use, runs: true }))),
   ...[...units.entries()].flatMap(([decl, unit]) => unit.facts.localTime.map((use) => ({ ...use, runs: reached.has(decl) }))),
 ];
-for (const { node, name, runs } of localUses) {
+for (const { node, name, runs, locale } of localUses) {
   if (runs) {
-    markUnsupported(node, `${LOCAL_TIME_OUTSIDE_V1} (${name})`);
+    markUnsupported(node, `${locale ? LOCALE_OUTSIDE_V1 : LOCAL_TIME_OUTSIDE_V1} (${name})`);
   } else {
     const span = spanOf(node);
-    notes.push(`${relOf(node.getSourceFile())}:${span.line}: ${name}: 지역 시각·현재 시각(v1 범위 밖)이지만 진입점에서 닿지 않는 함수에만 있어 멈추지 않습니다`);
+    const what = locale ? "로캘·유니코드 데이터 함수" : "지역 시각·현재 시각";
+    notes.push(`${relOf(node.getSourceFile())}:${span.line}: ${name}: ${what}(v1 범위 밖)이지만 진입점에서 닿지 않는 함수에만 있어 멈추지 않습니다`);
   }
 }
 
