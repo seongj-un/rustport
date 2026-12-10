@@ -79,6 +79,9 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
 - `bigint`, `null`/`undefined`만인 타입, 서로 다른 타입의 유니언(판별 필드 없는 객체 유니언, `string | number` 등)
 - 키가 해시할 수 없는 타입인 `Map`/`Set`
 - 반환 타입이 `unknown`/`any`인 함수
+- `object` 타입과, 런타임에 대응 타입이 없는 라이브러리 클래스·인터페이스(`Promise`, `Uint8Array` 등). 이유는 "알 수 없는 타입 `object`"처럼 남습니다.
+
+라이브러리의 `Date`는 런타임의 `js::Date`(UTC, `Copy`)로 옮깁니다. 매개변수는 값으로 받고 반환과 필드도 `js::Date`입니다. `js::Date`에는 `Serialize`가 없으므로 `Date` 필드가 있는 타입은 `Clone`만 붙고, 그 값을 `JSON.stringify`로 쓰는 코드는 모델이 씁니다.
 
 중간 표현의 `unsupported` 목록(프런트엔드가 표현하지 못한 구문)도 보고서 `notes`에 그대로 남습니다.
 
