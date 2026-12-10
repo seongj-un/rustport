@@ -1190,9 +1190,9 @@ fn extract_py_within(src: &Path, data: u64) -> Program {
 /// texts one run computes are bounded together. A join of one
 /// 100 000-character constant 10 000 times (30 KB of source; before: a
 /// MemoryError at 768 MiB), an f-string of it 3000 times, a format with
-/// 10 000 fields and a join of 2000 different such constants each read
-/// under 256 MiB and stop as patterns chosen at run time. A small join
-/// next to them is still computed.
+/// 10 000 fields and a join of 3000 different such constants (300 MB if
+/// all were kept) each read under 256 MiB and stop as patterns chosen at
+/// run time. A small join next to them is still computed.
 #[test]
 fn str_methods_are_bounded_before_they_build_a_text() {
     const A: &str = "A = \"a\".ljust(99999)\n";
@@ -1222,10 +1222,10 @@ fn str_methods_are_bounded_before_they_build_a_text() {
         ),
         ("constants", {
             let mut t = String::from("import re\n\n");
-            for i in 0..2000 {
+            for i in 0..3000 {
                 t.push_str(&format!("B{i} = \"b{i}\".ljust(99999)\n"));
             }
-            let names: Vec<String> = (0..2000).map(|i| format!("B{i}")).collect();
+            let names: Vec<String> = (0..3000).map(|i| format!("B{i}")).collect();
             t.push_str(&format!(
                 "PATTERN = \"\".join([{}])\n{tail}",
                 names.join(", ")
@@ -1263,6 +1263,48 @@ fn str_methods_are_bounded_before_they_build_a_text() {
     }
 }
 
+/// A pattern parameter the function binds again, or that a lambda inside
+/// it takes as its own parameter, is not fixed even when every call
+/// passes a literal (read from the function's name index since the review
+/// of #57).
+#[test]
+fn pattern_parameters_bound_again_are_not_fixed() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir(&src).unwrap();
+    let lines = [
+        "import re",
+        "import sys",
+        "",
+        "",
+        "def rebound(p, s):",
+        "    p = p + sys.argv[1]",
+        "    return re.search(p, s)",
+        "",
+        "",
+        "def shadowed(p, s):",
+        "    check = lambda p: p",
+        "    return re.search(p, s), check",
+        "",
+        "",
+        "def main(s):",
+        "    rebound(r\"^\\d+$\", s)",
+        "    shadowed(r\"^\\d+$\", s)",
+    ];
+    fs::write(src.join("main.py"), lines.join("\n") + "\n").unwrap();
+    let program = extract_py(&src, None).unwrap_or_else(|e| panic!("{e:?}"));
+    let stops: Vec<u32> = program
+        .unsupported
+        .iter()
+        .filter(|u| {
+            u.construct
+                == "regular expression outside the v1 range: pattern chosen at run time (re.search)"
+        })
+        .map(|u| u.line)
+        .collect();
+    assert_eq!(stops, [7, 12], "{:?}", program.unsupported);
+}
+
 /// Review of #57 (note 3): a `re.escape(...)` part may end with a newline,
 /// so rule A does not hold right after it: with an alternative or a lazy
 /// or variable repeat the pattern stops (`(?:{re.escape(a)}|...)$` gives
@@ -1287,6 +1329,7 @@ fn escaped_parts_may_end_with_a_newline() {
         "    re.search(re.escape(x) + \"$\", s)",
         "    re.search(rf\"^{re.escape(name)}\\.txt$\", s)",
         "    re.search(rf\"^\\d{{2}}{re.escape(name)}$\", s)",
+        "    re.search(rf\"\\n??(?:a|{re.escape(a)}).*?$\", s)",
     ];
     fs::write(src.join("main.py"), lines.join("\n") + "\n").unwrap();
     let program = extract_py(&src, None).unwrap_or_else(|e| panic!("{e:?}"));
@@ -1299,7 +1342,9 @@ fn escaped_parts_may_end_with_a_newline() {
         })
         .map(|u| u.line)
         .collect();
-    assert_eq!(stops, [5, 6, 7, 8], "{:?}", program.unsupported);
+    // Line 13: the parser turns `(?:a|{re.escape(a)})` into a class; with
+    // a = "" Python gives (0, 0) on "\n", the helper (0, 1).
+    assert_eq!(stops, [5, 6, 7, 8, 13], "{:?}", program.unsupported);
     let helper: Vec<u32> = program.regex_helper_calls.iter().map(|c| c.line).collect();
     assert_eq!(helper, [9, 10, 11, 12]);
 }
