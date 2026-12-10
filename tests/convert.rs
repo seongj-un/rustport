@@ -788,6 +788,96 @@ fn unknown_file_modes_stop_before_any_model_call() {
     );
 }
 
+/// Issues #50 and #51: a Python `re` pattern the regex crate cannot match
+/// like Python and a TypeScript `localeCompare`/`normalize`/`Intl` call the
+/// entry point reaches stop before any model call (an empty replay folder:
+/// a call would fail), each listed under its own report key; the TS one in
+/// a function nothing calls is a note only.
+#[test]
+fn regex_and_locale_functions_outside_v1_stop_before_any_model_call() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let ts = dir.path().join("ts");
+    fs::create_dir_all(ts.join("src")).unwrap();
+    fs::write(
+        ts.join("src/main.ts"),
+        "export function order(words: string[]): string[] {\n  return [...words].sort((a, b) => a.localeCompare(b, \"ko\"));\n}\n\nexport function unused(s: string): string {\n  return s.normalize(\"NFKC\");\n}\n\nconst fmt = new Intl.NumberFormat(\"ko\");\nconsole.log(order(process.argv.slice(2)).join(\",\"), fmt.format(3));\n",
+    )
+    .unwrap();
+    let py = dir.path().join("py");
+    fs::create_dir_all(py.join("src")).unwrap();
+    fs::write(
+        py.join("src/main.py"),
+        "import re\nimport sys\n\n\ndef ends(s: str) -> bool:\n    return re.search(r\"end$\", s) is not None\n\n\nif __name__ == \"__main__\":\n    print(ends(sys.argv[1]), re.compile(sys.argv[2]))\n",
+    )
+    .unwrap();
+    let replay = dir.path().join("empty-replay");
+    fs::create_dir_all(&replay).unwrap();
+    for (project, lang, why, key, calls) in [
+        (
+            &ts,
+            "ts",
+            "로캘·유니코드 데이터에 따라 결과가 달라지는 함수가 있어 모델을 부르지 않고 멈췄습니다",
+            "locale_outside_v1",
+            vec![
+                "main.ts:2: locale or Unicode data function outside the v1 range (localeCompare)",
+                "main.ts:9: locale or Unicode data function outside the v1 range (Intl.NumberFormat)",
+            ],
+        ),
+        (
+            &py,
+            "python",
+            "Rust regex로 원본과 같게 맞출 수 없는 정규식이 있어 모델을 부르지 않고 멈췄습니다",
+            "regex_outside_v1",
+            vec![
+                "main.py:6: regular expression outside the v1 range: $ without MULTILINE (re.search)",
+                "main.py:10: regular expression outside the v1 range: pattern chosen at run time (re.compile)",
+            ],
+        ),
+    ] {
+        let out = dir.path().join(format!("{lang}-out"));
+        let run = rustport()
+            .args(["convert"])
+            .arg(project)
+            .args(["--lang", lang, "--out"])
+            .arg(&out)
+            .arg("--replay")
+            .arg(&replay)
+            .current_dir(repo())
+            .output()
+            .unwrap();
+        let stdout = stdout_text(&run);
+        assert_eq!(
+            run.status.code(),
+            Some(1),
+            "{stdout}\n{}",
+            stderr_text(&run)
+        );
+        assert!(stdout.contains(why), "{stdout}");
+        assert!(!stdout.contains("녹화된 응답이 없습니다"), "{stdout}");
+        let report: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(out.join("rustport-report.json")).unwrap())
+                .unwrap();
+        assert_eq!(report["llm"]["calls"], 0);
+        let listed: Vec<&str> = report[key]
+            .as_array()
+            .unwrap_or_else(|| panic!("{lang}: no {key}: {report}"))
+            .iter()
+            .map(|l| l.as_str().unwrap())
+            .collect();
+        assert_eq!(listed.len(), calls.len(), "{lang}: {listed:?}");
+        for (line, want) in listed.iter().zip(&calls) {
+            assert!(line.starts_with(want), "{lang}: {line} vs {want}");
+        }
+        if lang == "ts" {
+            assert!(
+                stdout.contains("main.ts:6: normalize: 로캘·유니코드 데이터 함수(v1 범위 밖)이지만 진입점에서 닿지 않는"),
+                "{stdout}"
+            );
+        }
+    }
+}
+
 /// A C program that calls a standard function the runtime does not have
 /// (`rand`) stops before any model call (an empty replay folder: a call
 /// would fail), with the call in the report; a project function named

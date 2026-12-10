@@ -109,6 +109,10 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
     - 필드 초기값만 있는 클래스를 값으로 넘겨도(`KINDS.push(Circle)`) 콜백으로 보지 않습니다. 전에는 함수로 여겨 프런트엔드가 `TypeError`로 멈췄습니다(issue #35).
     - 아무도 부르지 않는 함수에만 있으면 멈추지 않고 `notes`에 남깁니다.
   - 케이스는 `TZ=UTC`로 돌아서(`exec::case_env`) 지역 시각을 쓰는 원본도 compare에서 같아 보일 수 있습니다. 이 판정이 그 빈틈을 막습니다. 케이스 하나를 다른 시간대로 돌리려면 `case.toml`의 `env = { TZ = "Asia/Seoul" }`을 씁니다(케이스의 `env`가 기본값을 덮습니다).
+- 로캘·유니코드 데이터 함수(issue #51): `String`의 `localeCompare`, `normalize`, `toLocaleUpperCase`/`toLocaleLowerCase`, 라이브러리 타입의 `toLocaleString`/`toLocaleDateString`/`toLocaleTimeString`(`Date`의 것은 위 지역 시각), 전역 `Intl`의 모든 사용(`new Intl.Collator(..)`, `Intl.DateTimeFormat(..).format(d)`)은 결과가 ICU의 로캘과 유니코드 데이터에 따라 달라집니다. 런타임에 대응 함수가 없고 모델이 쓰는 근사는 Node와 다르므로(악센트·호환 자모·전각 문자의 정렬, `NFKC`의 원문자 숫자·합자·조합형 자모), 지역 시각과 같게 다룹니다.
+  - 타입 검사기로 라이브러리 함수인지 확인합니다. 같은 이름의 프로젝트 메서드는 해당하지 않습니다.
+  - 진입점에서 닿는 코드에 있으면 `locale or Unicode data function outside the v1 range (<이름>)`로 표시하고 `convert`가 모델을 부르지 않고 멈춥니다(보고서 `locale_outside_v1`). 닿지 않는 함수에만 있으면 노트만 남깁니다.
+  - 남는 한계: 메서드를 값으로 꺼내 부르는 형태(`const f = s.localeCompare; f.call(..)`, `s["normalize"]()`)는 찾지 못합니다.
 - 생성자가 없는 클래스의 `new()`는 필드 초기값이 모두 단순한 리터럴(`[]`, `new Map()`, 숫자, 문자열, `null`)이면 규칙이 씁니다.
 - 모듈의 최상위 문장은 `pub fn module_init()`이고, `main`이 import 순서대로 부른 뒤 `process.exitCode`로 끝냅니다.
 - 생성 크레이트 루트에는 `#![forbid(unsafe_code)]`가 있습니다.
