@@ -25,8 +25,16 @@ type useFlags struct {
 	// put in a field, element, composite literal or another variable that
 	// does.
 	returned, stored bool
-	// addressed: `&p` or `&p[i]`.
+	// addressed: `&p`, `&p[i]`, or an array sliced (`p[:]`).
 	addressed bool
+	// passed: a slice or map given where the analysis cannot see what is
+	// done with it (a function value, an interface method, a conversion
+	// to another slice or map type) or to a standard function that keeps
+	// it (keepsArgs), which may write into it later; only a package
+	// variable counts it as changed (varWritten), so parameter types stay
+	// as they are (review of PR #66). A standard function that writes
+	// into it now is in mutatingStd.
+	passed bool
 	// nilCheck: compared with nil.
 	nilCheck bool
 }
@@ -45,14 +53,20 @@ func (f *useFlags) merge(o useFlags) {
 	f.returned = f.returned || o.returned
 	f.stored = f.stored || o.stored
 	f.addressed = f.addressed || o.addressed
+	f.passed = f.passed || o.passed
 	f.nilCheck = f.nilCheck || o.nilCheck
 }
 
-// mutatingStd are standard functions that change their first argument.
+// mutatingStd are the standard functions that change their first
+// argument, by stdKey: the ones the runtime takes as `&mut [T]` (sorting,
+// reversing, `utf8.EncodeRune`, a file's `Read`). Any other supported
+// standard function only reads a slice or map it is given (review of PR
+// #66: counting every one as a write stopped `strings.Join(tags, ",")`).
 var mutatingStd = map[string]bool{
 	"sort.Strings": true, "sort.Ints": true, "sort.Float64s": true, "sort.Slice": true,
 	"sort.SliceStable": true, "sort.Sort": true, "sort.Stable": true, "slices.Sort": true,
 	"slices.SortFunc": true, "slices.SortStableFunc": true, "slices.Reverse": true,
+	"unicode/utf8.EncodeRune": true, "os.File.Read": true,
 }
 
 type funcDecl struct {
@@ -150,6 +164,17 @@ climb:
 			if p.X != cur {
 				break climb
 			}
+			// Slicing an array takes its address: the slice writes into
+			// it wherever it goes (returned, stored, given to a standard
+			// function; review of PR #66).
+			if t := info.TypeOf(cur); t != nil {
+				if _, arr := t.Underlying().(*types.Array); arr {
+					f.addressed = true
+					if inside {
+						f.mutated = true
+					}
+				}
+			}
 			cur = p
 		case *ast.StarExpr:
 			if p.X != cur {
@@ -158,6 +183,18 @@ climb:
 			inside = true
 			cur = p
 		case *ast.SelectorExpr:
+			// `conf.Base`: the package-qualified name is the variable
+			// itself, so another package's `conf.Base = 1` changes it
+			// (issue #64).
+			if p.Sel == cur {
+				if pid, ok := p.X.(*ast.Ident); ok {
+					if _, pkg := info.Uses[pid].(*types.PkgName); pkg {
+						cur = p
+						continue
+					}
+				}
+				break climb
+			}
 			if p.X != cur {
 				break climb
 			}
@@ -225,6 +262,15 @@ climb:
 			f.mutated = true
 		} else {
 			f.rebound = true
+		}
+	case *ast.RangeStmt:
+		// `for k, v = range xs` assigns k and v (review of PR #66).
+		if p.Tok == token.ASSIGN && (p.Key == cur || p.Value == cur) {
+			if inside {
+				f.mutated = true
+			} else {
+				f.rebound = true
+			}
 		}
 	case *ast.UnaryExpr:
 		if p.Op == token.AND {
@@ -320,13 +366,39 @@ func (x *extractor) argUse(call *ast.CallExpr, k int, inside bool, info *types.I
 			return
 		}
 	}
-	callee := calleeOf(call, info)
-	if callee == nil {
+	// A slice or map given where the analysis cannot see what is done
+	// with it may be written into.
+	shared := false
+	if t := info.TypeOf(call.Args[k]); t != nil {
+		switch t.Underlying().(type) {
+		case *types.Slice, *types.Map:
+			shared = true
+		}
+	}
+	if tv, ok := info.Types[call.Fun]; ok && tv.IsType() {
+		// A conversion to a string copies; to another slice or map type
+		// it shares.
+		if b, ok := tv.Type.Underlying().(*types.Basic); !ok || b.Info()&types.IsString == 0 {
+			f.passed = f.passed || shared
+		}
 		return
 	}
+	callee := calleeOf(call, info)
+	if callee == nil {
+		f.passed = f.passed || shared
+		return
+	}
+	// An interface method: the analysis does not know which body runs.
+	if recv := callee.Type().(*types.Signature).Recv(); recv != nil && types.IsInterface(recv.Type()) {
+		f.passed = f.passed || shared
+	}
 	if x.stdPkg(callee.Pkg()) {
-		if k == 0 && mutatingStd[callee.Pkg().Path()+"."+callee.Name()] {
+		key := stdKey(callee)
+		if k == 0 && mutatingStd[key] {
 			f.mutated = true
+		}
+		if keepsArgs[key] {
+			f.passed = f.passed || shared
 		}
 		return
 	}
@@ -346,6 +418,7 @@ func (x *extractor) argUse(call *ast.CallExpr, k int, inside bool, info *types.I
 	if pf.mutated || pf.addressed {
 		f.mutated = true
 	}
+	f.passed = f.passed || pf.passed
 	if pf.owned() && !inside {
 		f.stored = true
 	}
@@ -421,17 +494,27 @@ func (x *extractor) varRebound(v *types.Var) bool {
 	return false
 }
 
-// varWritten reports a package variable that some code changes.
+// varWritten reports a package variable that some code changes, once per
+// variable (after analyzeParams, whose flags it reads).
 func (x *extractor) varWritten(v *types.Var) bool {
+	if got, ok := x.written[v]; ok {
+		return got
+	}
+	got := false
 	for _, p := range x.m.order {
 		for _, f := range p.files {
 			flags := x.usesOf(v, f.ast, p.info, 0)
-			if flags.mutated || flags.rebound || flags.resliced || flags.appended || flags.addressed {
-				return true
+			if flags.mutated || flags.rebound || flags.resliced || flags.appended || flags.addressed || flags.passed {
+				got = true
+				break
 			}
 		}
+		if got {
+			break
+		}
 	}
-	return false
+	x.written[v] = got
+	return got
 }
 
 // returnsFresh: the function gives back `*T` made on the spot: every

@@ -35,61 +35,13 @@ type extractor struct {
 	// called holds, for each file, the expressions a call calls (built
 	// once per file: calledHere).
 	called map[*file]map[ast.Expr]bool
-	// initExprs is the initial value of each package variable set by its
-	// own expression, with its package's type info (Info.InitOrder).
-	initExprs map[*types.Var]initExpr
-	// readsMemo and writtenMemo hold readsChanged and varWritten per
-	// variable.
-	readsMemo   map[*types.Var]bool
-	writtenMemo map[*types.Var]bool
-}
-
-type initExpr struct {
-	expr ast.Expr
-	info *types.Info
-}
-
-// readsChanged: the initial value of package variable v reads, when the
-// package is initialized, a package variable the code changes, directly
-// or through the initial values of the variables it reads (issue #60).
-// Go computes it before main; computed at first use it would see the
-// change (`var base = 10; var limit = base * 2` with `base = 1` in main).
-// The bodies of function literals do not run then.
-func (x *extractor) readsChanged(v *types.Var) bool {
-	if got, ok := x.readsMemo[v]; ok {
-		return got
-	}
-	x.readsMemo[v] = false // Go refuses initialization cycles
-	init, ok := x.initExprs[v]
-	if !ok {
-		return false
-	}
-	found := false
-	ast.Inspect(init.expr, func(n ast.Node) bool {
-		switch n := n.(type) {
-		case *ast.FuncLit:
-			return false
-		case *ast.Ident:
-			if w, ok := init.info.Uses[n].(*types.Var); ok && w.Pkg() != nil && w.Parent() == w.Pkg().Scope() {
-				if x.written(w) || x.readsChanged(w) {
-					found = true
-				}
-			}
-		}
-		return !found
-	})
-	x.readsMemo[v] = found
-	return found
-}
-
-// written is varWritten, once per variable.
-func (x *extractor) written(v *types.Var) bool {
-	if got, ok := x.writtenMemo[v]; ok {
-		return got
-	}
-	got := x.varWritten(v)
-	x.writtenMemo[v] = got
-	return got
+	// written holds varWritten per package variable: an initial value
+	// that shares another's asks again (sharesWritten).
+	written map[*types.Var]bool
+	// keeps holds keepsParam per parameter; owners the declaration of
+	// each parameter (paramOwner).
+	keeps  map[*types.Var]bool
+	owners map[*types.Var]funcDecl
 }
 
 func extract(src, goroot string) (*Program, error) {
@@ -98,24 +50,16 @@ func extract(src, goroot string) (*Program, error) {
 		return nil, err
 	}
 	x := &extractor{
-		m:           m,
-		declFile:    map[types.Object]string{},
-		pkgOf:       map[string]*pkg{},
-		paramFlags:  map[*types.Var]useFlags{},
-		funcs:       map[*ast.FuncDecl]*Function{},
-		methods:     map[*types.TypeName][]*Method{},
-		seenStd:     map[string]bool{},
-		called:      map[*file]map[ast.Expr]bool{},
-		initExprs:   map[*types.Var]initExpr{},
-		readsMemo:   map[*types.Var]bool{},
-		writtenMemo: map[*types.Var]bool{},
-	}
-	for _, p := range m.order {
-		for _, init := range p.info.InitOrder {
-			if len(init.Lhs) == 1 {
-				x.initExprs[init.Lhs[0]] = initExpr{expr: init.Rhs, info: p.info}
-			}
-		}
+		m:          m,
+		declFile:   map[types.Object]string{},
+		pkgOf:      map[string]*pkg{},
+		paramFlags: map[*types.Var]useFlags{},
+		funcs:      map[*ast.FuncDecl]*Function{},
+		methods:    map[*types.TypeName][]*Method{},
+		seenStd:    map[string]bool{},
+		called:     map[*file]map[ast.Expr]bool{},
+		written:    map[*types.Var]bool{},
+		keeps:      map[*types.Var]bool{},
 	}
 	x.index()
 	x.analyzeParams()
@@ -137,6 +81,7 @@ func extract(src, goroot string) (*Program, error) {
 	for _, p := range m.order {
 		for _, f := range p.files {
 			x.scan(p, f)
+			x.checkAddresses(p, f)
 		}
 	}
 	if main, ok := m.pkgs[m.path]; ok && main.name == "main" {
@@ -451,8 +396,14 @@ func (x *extractor) valueItems(p *pkg, f *file, d *ast.GenDecl, s *ast.ValueSpec
 	for _, v := range s.Values {
 		calls = calls || initCalls(p.info, v)
 	}
-	if d.Tok == token.VAR && calls && len(s.Values) == 1 && len(s.Names) > 1 {
-		x.m.unsupported(f.rel, s.Pos(), "package variables set together by one call")
+	if d.Tok == token.VAR && len(s.Values) == 1 && len(s.Names) > 1 {
+		if calls {
+			x.m.unsupported(f.rel, s.Pos(), "package variables set together by one call")
+		} else {
+			// `var v, ok = m["k"]`: no InitOrder place of its own, so it
+			// would be computed where it is read (issue #64).
+			x.m.unsupported(f.rel, s.Pos(), "package variables set together by one expression")
+		}
 	}
 	for _, n := range s.Names {
 		if n.Name == "_" {
@@ -472,43 +423,51 @@ func (x *extractor) valueItems(p *pkg, f *file, d *ast.GenDecl, s *ast.ValueSpec
 			c.Literal = literal(o.Val())
 		case *types.Var:
 			c.Variable = true
+			// Any package changing it counts, `conf.Base = 1` too (issue
+			// #64: classify follows a package-qualified name).
 			c.Mutated = x.varWritten(o)
-			// A pointer kept in a cell (`var verbose = flag.Bool(..)`) is
-			// a shared go::Ptr: writing through it (`*verbose = true`, a
-			// pointer method) changes what every read sees, as in Go.
-			// Only assigning the variable or taking its address changes
-			// it (issue #60).
-			if _, ptr := o.Type().Underlying().(*types.Pointer); ptr && calls && c.Mutated && !x.varRebound(o) {
+			// A pointer the code only writes through (`*verbose = true`,
+			// a pointer method) stays a cell: the cell holds a shared
+			// go::Ptr, so every read sees the write, as in Go. Assigning
+			// the variable or taking its address changes it (issue #60).
+			if _, ptr := o.Type().Underlying().(*types.Pointer); ptr && c.Mutated && !x.varRebound(o) {
 				c.Mutated = false
 			}
+			var value ast.Expr
 			if len(s.Values) == len(s.Names) {
 				for i, name := range s.Names {
 					if name == n {
-						if tv, ok := p.info.Types[s.Values[i]]; ok && tv.Value != nil {
+						value = s.Values[i]
+						if tv, ok := p.info.Types[value]; ok && tv.Value != nil {
 							c.Literal = literal(tv.Value)
 						}
 					}
 				}
 			}
 			c.FileModes = x.fileModes(p, f, s, nil)
-			// Go runs the initial values of package variables before
-			// main, in Info.InitOrder (issue #55). One with a call is run
-			// once in that order; changed by the code too, it cannot be.
-			c.Calls = calls
-			// Without a call, an initial value that reads a variable the
-			// code changes is computed before main as well (issue #60).
-			c.ReadsChanged = !calls && x.readsChanged(o)
-			if c.ReadsChanged && c.Mutated {
-				x.m.unsupported(f.rel, n.Pos(), "package variable changed by the code whose initial value reads another changed variable")
+			if value != nil {
+				// The skeleton keeps each package variable in storage of
+				// its own, so an initial value that would share another's
+				// cannot keep the alias (review of PR #66). An address of
+				// another variable stops wherever it is made
+				// (checkAddresses).
+				if x.sharesWritten(p.info, value, o) {
+					x.m.unsupported(f.rel, n.Pos(), "package variable whose initial value shares a slice or map with a package variable the code changes")
+				}
+				c.ErrorText = errorsNewText(p.info, value)
 			}
+			// Go computes every package variable before main, in
+			// Info.InitOrder (issue #64, after #55 and #60 each found a
+			// case the old default missed). Only one whose initial value
+			// is the same whenever it is computed may be computed later
+			// (`plain`): where it is read when no code changes it, or once
+			// at its first use as a state when some code does.
+			c.Plain = len(s.Values) == 0 || value != nil && plainInit(p.info, value)
 			for i, init := range p.info.InitOrder {
 				if len(init.Lhs) == 1 && init.Lhs[0] == o {
 					order := i
 					c.InitOrder = &order
 				}
-			}
-			if calls && c.Mutated {
-				x.m.unsupported(f.rel, n.Pos(), "package variable changed by the code whose initial value calls a function")
 			}
 		}
 		items = append(items, c)
@@ -543,6 +502,277 @@ func initCalls(info *types.Info, e ast.Expr) bool {
 		return !calls
 	})
 	return calls
+}
+
+// plainInit: the initial value e is the same whenever it is computed, so
+// a variable no code changes may compute it where it is read (issue #64):
+// a constant expression, or a value of a type that holds nothing shared
+// (no pointer, slice, map, channel or interface: standard code given one
+// may change what it refers to, which the analysis does not see) built
+// only from parts that read no package variable, call nothing and cannot
+// panic (plainExpr).
+func plainInit(info *types.Info, e ast.Expr) bool {
+	if tv, ok := info.Types[e]; ok && tv.Value != nil {
+		return true
+	}
+	if tv, ok := info.Types[e]; !ok || !unshared(tv.Type, 0) {
+		return false
+	}
+	return plainExpr(info, e, 0)
+}
+
+// plainExpr: e is one of the parts plainInit allows, all the way down:
+// constants, literals, function literals (their bodies run when called),
+// functions, composite literals, field selections without a pointer on
+// the way, unary and binary operators that cannot panic, conversions to a
+// non-interface type that cannot fail, and the builtins len, cap, min,
+// max, real, imag and complex. Anything else (a package variable, a call,
+// an index, a slice, a dereference, a type assertion, a division or shift
+// by a value that is not constant, a comparison of interfaces) is not:
+// Go would run it before main, where a panic stops the program before it
+// prints anything (review of PR #66).
+func plainExpr(info *types.Info, e ast.Expr, depth int) bool {
+	if depth > 64 {
+		return false
+	}
+	tv, ok := info.Types[e]
+	if ok && tv.Value != nil {
+		return true // the compiler computed it
+	}
+	switch e := e.(type) {
+	case *ast.BasicLit, *ast.FuncLit:
+		return true
+	case *ast.Ident:
+		switch info.Uses[e].(type) {
+		case *types.Const, *types.Nil, *types.Func:
+			return true
+		}
+		return false
+	case *ast.ParenExpr:
+		return plainExpr(info, e.X, depth+1)
+	case *ast.CompositeLit:
+		_, isStruct := info.TypeOf(e).Underlying().(*types.Struct)
+		for _, elt := range e.Elts {
+			if kv, ok := elt.(*ast.KeyValueExpr); ok {
+				if !isStruct && !plainExpr(info, kv.Key, depth+1) {
+					return false
+				}
+				elt = kv.Value
+			}
+			if !plainExpr(info, elt, depth+1) {
+				return false
+			}
+		}
+		return true
+	case *ast.SelectorExpr:
+		sel := info.Selections[e]
+		if sel == nil {
+			// `pkg.Name`: a constant or a function of another package.
+			switch info.Uses[e.Sel].(type) {
+			case *types.Const, *types.Func:
+				return true
+			}
+			return false
+		}
+		if sel.Kind() == types.MethodExpr {
+			return true // `T.Method`: a function
+		}
+		return !sel.Indirect() && plainExpr(info, e.X, depth+1)
+	case *ast.UnaryExpr:
+		switch e.Op {
+		case token.ADD, token.SUB, token.NOT, token.XOR:
+			return plainExpr(info, e.X, depth+1)
+		}
+		return false
+	case *ast.BinaryExpr:
+		switch e.Op {
+		case token.QUO, token.REM:
+			// An integer divided by a zero that is not constant panics.
+			if b, ok := info.TypeOf(e).Underlying().(*types.Basic); !ok || b.Info()&types.IsInteger != 0 {
+				if y := info.Types[e.Y]; y.Value == nil {
+					return false
+				}
+			}
+		case token.SHL, token.SHR:
+			// A negative shift count that is not constant panics.
+			if y := info.Types[e.Y]; y.Value == nil {
+				if b, ok := info.TypeOf(e.Y).Underlying().(*types.Basic); !ok || b.Info()&types.IsUnsigned == 0 {
+					return false
+				}
+			}
+		case token.EQL, token.NEQ:
+			// Interfaces holding values Go cannot compare panic.
+			if holdsInterface(info.TypeOf(e.X), 0) || holdsInterface(info.TypeOf(e.Y), 0) {
+				return false
+			}
+		}
+		return plainExpr(info, e.X, depth+1) && plainExpr(info, e.Y, depth+1)
+	case *ast.CallExpr:
+		if fun, ok := info.Types[e.Fun]; ok && fun.IsType() {
+			// A conversion to an interface, or of a slice to an array or
+			// an array pointer (which panics when the slice is short).
+			switch fun.Type.Underlying().(type) {
+			case *types.Interface, *types.Array, *types.Pointer:
+				return false
+			}
+			return len(e.Args) == 1 && plainExpr(info, e.Args[0], depth+1)
+		}
+		id, ok := unparen(e.Fun).(*ast.Ident)
+		if !ok {
+			return false
+		}
+		b, ok := info.Uses[id].(*types.Builtin)
+		if !ok {
+			return false
+		}
+		switch b.Name() {
+		case "len", "cap", "min", "max", "real", "imag", "complex":
+			for _, arg := range e.Args {
+				if !plainExpr(info, arg, depth+1) {
+					return false
+				}
+			}
+			return true
+		}
+		return false
+	}
+	return false
+}
+
+// sharesWritten: the initial value e of package variable v holds a slice,
+// map or channel and reads a package variable whose value holds one too
+// (`var b = a`, `var view = items[1:]`, `Config{Paths: paths}`, `f(a)`),
+// so the two may share it, and some code changes either of them: the
+// change would show through the other in Go but not in the skeleton,
+// which keeps them apart (review of PR #66). Unchanged, the two read the
+// same either way.
+func (x *extractor) sharesWritten(info *types.Info, e ast.Expr, v *types.Var) bool {
+	if !holdsShared(info.TypeOf(e), 0) {
+		return false
+	}
+	var read []*types.Var
+	ast.Inspect(e, func(n ast.Node) bool {
+		switch n := n.(type) {
+		case *ast.FuncLit:
+			return false
+		case *ast.Ident:
+			if w, ok := info.Uses[n].(*types.Var); ok && w.Pkg() != nil && w.Parent() == w.Pkg().Scope() && holdsShared(w.Type(), 0) {
+				read = append(read, w)
+			}
+		}
+		return true
+	})
+	if len(read) == 0 {
+		return false
+	}
+	if x.varWritten(v) {
+		return true
+	}
+	for _, w := range read {
+		if x.varWritten(w) {
+			return true
+		}
+	}
+	return false
+}
+
+// holdsInterface: comparing values of type t may compare interfaces (an
+// interface, or an array or struct holding one), which panics when they
+// hold values Go cannot compare.
+func holdsInterface(t types.Type, depth int) bool {
+	if t == nil || depth > 16 {
+		return true
+	}
+	switch u := t.Underlying().(type) {
+	case *types.Interface:
+		return true
+	case *types.Array:
+		return holdsInterface(u.Elem(), depth+1)
+	case *types.Struct:
+		for i := 0; i < u.NumFields(); i++ {
+			if holdsInterface(u.Field(i).Type(), depth+1) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// holdsShared: a value of type t holds a slice, map or channel, which a
+// copy of it shares. A pointer or an interface holds one too, but the
+// skeleton keeps those as shared handles (go::Ptr, go::Error), which a
+// copy shares as Go's does.
+func holdsShared(t types.Type, depth int) bool {
+	if t == nil || depth > 16 {
+		return false
+	}
+	switch u := t.Underlying().(type) {
+	case *types.Slice, *types.Map, *types.Chan:
+		return true
+	case *types.Array:
+		return holdsShared(u.Elem(), depth+1)
+	case *types.Struct:
+		for i := 0; i < u.NumFields(); i++ {
+			if holdsShared(u.Field(i).Type(), depth+1) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// errorsNewText: the message when the initial value e is one call
+// `errors.New` of a constant string and nothing else, the only value the
+// rules write as the package's sentinel; nil otherwise (a wrapped call, an
+// argument of `fmt.Errorf`, a comment), which is computed before main like
+// any other (review of PR #66).
+func errorsNewText(info *types.Info, e ast.Expr) *string {
+	call, ok := unparen(e).(*ast.CallExpr)
+	if !ok || len(call.Args) != 1 || call.Ellipsis.IsValid() {
+		return nil
+	}
+	sel, ok := unparen(call.Fun).(*ast.SelectorExpr)
+	if !ok || sel.Sel.Name != "New" {
+		return nil
+	}
+	pkg, ok := unparen(sel.X).(*ast.Ident)
+	if !ok {
+		return nil
+	}
+	name, ok := info.Uses[pkg].(*types.PkgName)
+	if !ok || name.Imported().Path() != "errors" {
+		return nil
+	}
+	arg := info.Types[call.Args[0]]
+	if arg.Value == nil || arg.Value.Kind() != constant.String {
+		return nil
+	}
+	text := constant.StringVal(arg.Value)
+	return &text
+}
+
+// unshared: a value of type t holds nothing another value may share: a
+// basic type, a function, or an array or struct of such.
+func unshared(t types.Type, depth int) bool {
+	if depth > 16 {
+		return false
+	}
+	switch u := t.Underlying().(type) {
+	case *types.Basic:
+		return u.Kind() != types.UnsafePointer
+	case *types.Signature:
+		return true
+	case *types.Array:
+		return unshared(u.Elem(), depth+1)
+	case *types.Struct:
+		for i := 0; i < u.NumFields(); i++ {
+			if !unshared(u.Field(i).Type(), depth+1) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
 }
 
 // literal is a constant's value as JSON: a number, string or boolean;

@@ -1064,8 +1064,8 @@ impl Builder<'_> {
                     file_modes: Vec::new(),
                     variable: false,
                     init_order: None,
-                    calls: false,
-                    reads_changed: false,
+                    plain: false,
+                    error_text: None,
                 }))
             }
             _ => None,
