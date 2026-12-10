@@ -448,6 +448,7 @@ func (x *extractor) valueItems(p *pkg, f *file, d *ast.GenDecl, s *ast.ValueSpec
 				} else if x.sharesWritten(p.info, value, o) {
 					x.m.unsupported(f.rel, n.Pos(), "package variable whose initial value shares a slice or map with a package variable the code changes")
 				}
+				c.ErrorText = errorsNewText(p.info, value)
 			}
 			// Go computes every package variable before main, in
 			// Info.InitOrder (issue #64, after #55 and #60 each found a
@@ -769,6 +770,36 @@ func holdsShared(t types.Type, depth int) bool {
 		}
 	}
 	return false
+}
+
+// errorsNewText: the message when the initial value e is one call
+// `errors.New` of a constant string and nothing else, the only value the
+// rules write as the package's sentinel; nil otherwise (a wrapped call, an
+// argument of `fmt.Errorf`, a comment), which is computed before main like
+// any other (review of PR #66).
+func errorsNewText(info *types.Info, e ast.Expr) *string {
+	call, ok := unparen(e).(*ast.CallExpr)
+	if !ok || len(call.Args) != 1 || call.Ellipsis.IsValid() {
+		return nil
+	}
+	sel, ok := unparen(call.Fun).(*ast.SelectorExpr)
+	if !ok || sel.Sel.Name != "New" {
+		return nil
+	}
+	pkg, ok := unparen(sel.X).(*ast.Ident)
+	if !ok {
+		return nil
+	}
+	name, ok := info.Uses[pkg].(*types.PkgName)
+	if !ok || name.Imported().Path() != "errors" {
+		return nil
+	}
+	arg := info.Types[call.Args[0]]
+	if arg.Value == nil || arg.Value.Kind() != constant.String {
+		return nil
+	}
+	text := constant.StringVal(arg.Value)
+	return &text
 }
 
 // unshared: a value of type t holds nothing another value may share: a

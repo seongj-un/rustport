@@ -273,40 +273,6 @@ fn runtime_ty(name: &str) -> Option<&'static str> {
     })
 }
 
-/// The Go text of a `errors.New("...")` initializer's message.
-fn errors_new_text(source: &str) -> Option<String> {
-    let at = source.find("errors.New(")?;
-    let rest = source[at + "errors.New(".len()..].trim_start();
-    let mut chars = rest.chars();
-    let quote = chars.next()?;
-    let mut text = String::new();
-    match quote {
-        '`' => {
-            for c in chars.by_ref() {
-                if c == '`' {
-                    break;
-                }
-                text.push(c);
-            }
-        }
-        '"' => loop {
-            match chars.next()? {
-                '"' => break,
-                '\\' => match chars.next()? {
-                    'n' => text.push('\n'),
-                    't' => text.push('\t'),
-                    '\\' => text.push('\\'),
-                    '"' => text.push('"'),
-                    _ => return None,
-                },
-                c => text.push(c),
-            }
-        },
-        _ => return None,
-    }
-    chars.as_str().trim_start().starts_with(')').then_some(text)
-}
-
 impl<'p> Gen<'p> {
     fn new(program: &'p Program) -> Gen<'p> {
         let mut pkgs = BTreeMap::new();
@@ -1275,9 +1241,12 @@ impl Gen<'_> {
             ));
             return;
         }
-        // `var ErrX = errors.New("...")`: the same error value each time.
+        // `var ErrX = errors.New("...")` and nothing else (the frontend
+        // reads the initial value, review of PR #66): the same error value
+        // each time. A wrapped or formatted error is computed like any
+        // other variable.
         if c.ty == Type::Error
-            && let Some(text) = errors_new_text(&c.snippet.source)
+            && let Some(text) = &c.error_text
         {
             let key = format!("{}.{}", self.pkgs[dir].path, c.name);
             let body = format!("{{\n    go::errors::sentinel({key:?}, {text:?})\n}}");
@@ -1553,31 +1522,5 @@ impl Gen<'_> {
                 None,
             ));
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn errors_new_messages_are_read_from_the_initializer() {
-        assert_eq!(
-            errors_new_text("ErrX = errors.New(\"insufficient stock\")").as_deref(),
-            Some("insufficient stock")
-        );
-        assert_eq!(
-            errors_new_text("e = errors.New(`raw \\n`)").as_deref(),
-            Some("raw \\n")
-        );
-        assert_eq!(
-            errors_new_text("e = errors.New(\"a\\\"b\\n\")").as_deref(),
-            Some("a\"b\n")
-        );
-        // Anything else is the model's.
-        assert_eq!(errors_new_text("e = errors.New(msg)"), None);
-        assert_eq!(errors_new_text("e = errors.New(\"a\" + b)"), None);
-        assert_eq!(errors_new_text("e = fmt.Errorf(\"x\")"), None);
-        assert_eq!(errors_new_text("e = errors.New(\"\\x41\")"), None);
     }
 }

@@ -1125,3 +1125,93 @@ fn sharing_and_plain_checks_read_in_seconds() {
         program.notes
     );
 }
+
+/// Review of PR #66 (Argus, note 1): only an initial value that is one
+/// `errors.New` of a constant text is the package's sentinel the rules
+/// write. A wrapped call (`logged(errors.New(..))`), an argument of
+/// `fmt.Errorf`, or `errors.New` in a comment beside `load()` is computed
+/// before `main` like any other variable, so its calls run and its text is
+/// Go's.
+#[test]
+fn only_a_whole_errors_new_is_a_sentinel() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    write_project(
+        &src,
+        &[(
+            "main.go",
+            r#"package main
+
+import (
+	"errors"
+	"fmt"
+)
+
+const msg = "from const"
+
+func logged(err error) error {
+	fmt.Println("logged", err)
+	return err
+}
+
+func load() error { return errors.New("load failed") }
+
+var ErrPlain = errors.New("plain")
+
+var ErrConst = errors.New(msg)
+
+var ErrWrapped = logged(errors.New("wrapped"))
+
+var ErrBad = fmt.Errorf("parse: %w", errors.New("bad input"))
+
+var (
+	ErrLoad = load() // was errors.New("old")
+)
+
+func main() {
+	fmt.Println(ErrPlain, ErrConst, ErrWrapped, ErrBad, ErrLoad, errors.Unwrap(ErrBad) != nil)
+}
+"#,
+        )],
+    );
+    assert_eq!(
+        go_run(&src).0,
+        "logged wrapped\nplain from const wrapped parse: bad input load failed true\n",
+        "Go 1.27.5"
+    );
+    let program = extract_go(&src).unwrap();
+    assert!(program.unsupported.is_empty(), "{:?}", program.unsupported);
+    let texts: Vec<(&str, Option<&str>)> = program.modules[0]
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            rustport::ir::Item::Const(c) if c.variable => {
+                Some((c.name.as_str(), c.error_text.as_deref()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        texts,
+        [
+            ("ErrPlain", Some("plain")),
+            ("ErrConst", Some("from const")),
+            ("ErrWrapped", None),
+            ("ErrBad", None),
+            ("ErrLoad", None),
+        ]
+    );
+    let (s, r) = rendered(&src);
+    let module = &r.files["src/main_go.rs"];
+    assert_eq!(
+        module.matches("go::errors::sentinel(").count(),
+        2,
+        "{module}"
+    );
+    for name in ["err_wrapped", "err_bad", "err_load"] {
+        assert_eq!(
+            signature(&s, &format!("main_go::init_value_of_{name}")),
+            format!("pub fn init_value_of_{name}() -> go::Error")
+        );
+    }
+}

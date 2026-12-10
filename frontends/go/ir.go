@@ -182,6 +182,10 @@ type Const struct {
 	// package variable is computed before main, in InitOrder, as Go does
 	// (issue #64).
 	Plain bool `json:"plain,omitempty"`
+	// ErrorText: the initial value is one `errors.New` of this constant
+	// text and nothing else (errorsNewText); the rules write it as the
+	// package's sentinel.
+	ErrorText *string `json:"error_text,omitempty"`
 }
 
 func (t *TypeAlias) itemName() string { return t.Name }

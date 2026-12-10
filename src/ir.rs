@@ -521,6 +521,12 @@ pub struct Const {
     /// (issue #64).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub plain: bool,
+    /// Go: the initial value is one `errors.New` of this constant text and
+    /// nothing else (no wrapping call, no `fmt.Errorf`); the rules write it
+    /// as the package's sentinel. Any other `error` variable is computed
+    /// like the rest (review of PR #66).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_text: Option<String>,
 }
 
 impl Const {
