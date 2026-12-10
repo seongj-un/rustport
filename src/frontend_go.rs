@@ -316,13 +316,17 @@ pub fn extract_go_within(src: &Path, data: u64) -> Result<Program, Error> {
     }
     let text = String::from_utf8(output.stdout)
         .map_err(|_| Error::failed("Go 프런트엔드의 출력이 UTF-8이 아닙니다".to_string()))?;
-    let program = Program::from_json(&text).map_err(|e| Error::failed(e.to_string()))?;
+    let mut program = Program::from_json(&text).map_err(|e| Error::failed(e.to_string()))?;
     if program.lang != "go" {
         return Err(Error::failed(format!(
             "Go 프런트엔드가 다른 언어의 중간 표현을 냈습니다: {}",
             program.lang
         )));
     }
+    // Which package variables cannot be computed before `main` depends on
+    // the rules' type mapping, so the Rust side lists them (issue #55).
+    let uncomputed = crate::skeleton::go_uncomputed_package_variables(&program);
+    program.unsupported.extend(uncomputed);
     Ok(program)
 }
 

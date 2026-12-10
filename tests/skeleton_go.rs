@@ -275,6 +275,40 @@ func main() {
     assert!(!main.writes_files, "{main:?}");
 }
 
+/// Hermes' decision on issue #55: a package variable whose initial value
+/// calls a function but whose type the rules cannot write (a function
+/// value, an interface) is outside v1, not a note: it would not be
+/// computed before `main`. One with a type the rules write is not listed.
+#[test]
+fn package_variables_with_calls_and_no_rule_type_are_outside_v1() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    write_project(
+        &src,
+        &[(
+            "main.go",
+            "package main\n\nimport (\n\t\"flag\"\n\t\"fmt\"\n)\n\nvar verbose = flag.Bool(\"v\", false, \"v\")\n\nvar handler = pick()\n\nfunc pick() func() string {\n\treturn func() string { return \"x\" }\n}\n\nfunc main() {\n\tflag.Parse()\n\tfmt.Println(handler(), *verbose)\n}\n",
+        )],
+    );
+    let program = extract_go(&src).unwrap();
+    let listed: Vec<String> = program
+        .unsupported
+        .iter()
+        .filter(|u| {
+            u.construct
+                .starts_with(skeleton::UNCOMPUTED_PACKAGE_VARIABLE)
+        })
+        .map(|u| format!("{}:{} {}", u.file, u.line, u.construct))
+        .collect();
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert!(
+        listed[0].starts_with(
+            "main.go:10 package variable computed before main whose type the rules cannot write (handler: "
+        ),
+        "{listed:?}"
+    );
+}
+
 /// Issue #55: a package variable whose initial value calls a function is
 /// a cell the rules write, computed in Go's initialization order before
 /// `init` and `main`; the model writes only its value. One the code

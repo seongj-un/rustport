@@ -107,6 +107,61 @@ struct Gen<'p> {
     notes: Vec<String>,
 }
 
+/// What a Go construct outside v1 is called when a package variable's
+/// initial value calls a function but the rules cannot write its type
+/// (an interface, a function value): Go computes it before `main`, which
+/// a lazily computed value the model writes would not, so a side effect
+/// like a flag registration would silently move (issue #55, unknown
+/// stops).
+pub const UNCOMPUTED_PACKAGE_VARIABLE: &str =
+    "package variable computed before main whose type the rules cannot write";
+
+/// The package variables of [`UNCOMPUTED_PACKAGE_VARIABLE`], as entries
+/// the frontend adds to the program's `unsupported` list. Decided with the
+/// same type mapping as the cells `generate` writes.
+pub(super) fn uncomputed_package_variables(program: &Program) -> Vec<ir::Unsupported> {
+    let mut g = Gen::new(program);
+    g.declare_types();
+    g.match_interfaces();
+    g.name_values();
+    let mut found = Vec::new();
+    for dir in g.package_order() {
+        for module in g.files_of(&dir) {
+            for item in &module.items {
+                if let Item::Const(c) = item
+                    && c.calls
+                    && !c.mutated
+                    && c.init_order.is_some()
+                    && let Err(why) = g.cell_ty(c, &dir)
+                {
+                    let excerpt: String = c
+                        .snippet
+                        .source
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .chars()
+                        .take(120)
+                        .collect();
+                    found.push(ir::Unsupported {
+                        file: c
+                            .snippet
+                            .file
+                            .clone()
+                            .unwrap_or_else(|| module.file.clone()),
+                        line: c.snippet.span.line,
+                        column: c.snippet.span.column,
+                        construct: format!("{UNCOMPUTED_PACKAGE_VARIABLE} ({}: {why})", c.name),
+                        excerpt,
+                    });
+                }
+            }
+        }
+    }
+    found
+}
+
 pub(super) fn generate(program: &Program, package: &str) -> Skeleton {
     let mut g = Gen::new(program);
     g.declare_types();
@@ -139,14 +194,11 @@ pub(super) fn generate(program: &Program, package: &str) -> Skeleton {
                     && !c.mutated
                     && let Some(order) = c.init_order
                 {
+                    // One the rules cannot type is outside v1 (the
+                    // frontend listed it: `uncomputed_package_variables`).
                     let rust = &g.values[&(dir.clone(), c.name.clone())];
                     if g.cell_ty(c, dir).is_ok() {
                         vars.push((order, format!("{}::{rust}", g.pkgs[dir].module)));
-                    } else {
-                        g.notes.push(format!(
-                            "{}: 패키지 변수 {}의 초기값이 함수를 부르지만 타입을 규칙이 정하지 못해 main 전에 계산하지 않습니다(모델이 씁니다)",
-                            module.file, c.name
-                        ));
                     }
                 }
             }

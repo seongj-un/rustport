@@ -42,7 +42,7 @@ target/debug/rustport convert samples/go/invstock --out /tmp/invstock-skel --ske
 - 런타임에 없는 패키지(`encoding/json`, `time` 등)와 런타임에 없는 함수
 - `uintptr`, `complex64`, `complex128`
 - os 파일 함수를 값으로 쓰는 것(`write := os.WriteFile`), 내장 `print`/`println`
-- 초기값이 함수를 부르는 패키지 변수 중 한 번만 계산할 수 없는 것: 코드가 다시 바꾸는 변수, 한 호출로 여러 변수를 정하는 것(`var a, b = f()`), `var _ = f()`
+- 초기값이 함수를 부르는 패키지 변수 중 `main` 전에 한 번 계산할 수 없는 것: 코드가 다시 바꾸는 변수, 한 호출로 여러 변수를 정하는 것(`var a, b = f()`), `var _ = f()`, 규칙이 타입을 정하지 못하는 변수(인터페이스, 함수 값 등)
 
 읽는 패키지: 루트 패키지에서 import로 닿는 패키지만 읽습니다. 루트의 빌드에 들어가지 않는 다른 `package main`(`cmd/tool/main.go`)이나 아무도 가져오지 않는 패키지는 읽지 않고 노트를 남깁니다. 루트 패키지가 없는 모듈은 모든 패키지를 읽습니다.
 
@@ -77,7 +77,7 @@ TypeScript와 같은 원칙입니다(`docs/convert.md`의 파일 권한).
   - 규칙은 그 값을 thread_local `OnceCell`에 두는 `pub fn verbose()`를 쓰고, 모델은 값만 `init_value_of_verbose`에 씁니다.
   - `src/main.rs`는 패키지마다(가져오는 패키지 먼저) 그 패키지의 변수를 InitOrder 순서로 계산한 뒤 `init`을 부릅니다.
   - 포인터 타입은 런타임의 공유 포인터 `go::Ptr<T>`입니다(`flag` 함수가 돌려주는 것).
-  - 규칙이 타입을 정하지 못하는 변수(인터페이스, 함수 값 등)는 모델이 쓰고 노트를 남깁니다. 이 변수는 `main` 전에 계산되지 않습니다.
+  - 규칙이 타입을 정하지 못하는 변수(인터페이스, 함수 값 등)는 `main` 전에 계산할 수 없으므로 범위 밖으로 멈춥니다(`package variable computed before main whose type the rules cannot write`). 모르면 멈춘다는 원칙입니다. 계산되지 않으면 flag 등록 같은 부작용의 순서가 조용히 달라지기 때문입니다.
   - 함수를 부르지 않는 초기값(리터럴, 변환, `len` 같은 내장 함수)은 전처럼 쓸 때 계산합니다. 결과가 같습니다.
 
 규칙이 옮기지 못하는 것(모델이 정하고 이유를 알림에 적음): 제네릭 타입과 함수, 함수 값, `interface{}`/`any`, 포인터 필드, 정수·문자열·bool이 아닌 map 키, 런타임에 없는 표준 타입.
