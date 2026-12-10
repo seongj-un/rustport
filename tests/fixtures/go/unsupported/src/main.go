@@ -52,4 +52,6 @@ loop:
 	write := os.WriteFile
 	_ = write
 	println("builtin")
+	var address uintptr = 1
+	_ = address
 }

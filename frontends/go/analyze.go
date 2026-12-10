@@ -824,6 +824,14 @@ func (x *extractor) scan(p *pkg, f *file) {
 					}
 				}
 			}
+		case *ast.Ident:
+			// uintptr and complex numbers (stage 4 decision 4).
+			if tn, ok := p.info.Uses[n].(*types.TypeName); ok && tn.Pkg() == nil {
+				switch tn.Name() {
+				case "uintptr", "complex64", "complex128":
+					m.unsupported(f.rel, n.Pos(), "type "+tn.Name())
+				}
+			}
 		case *ast.CallExpr:
 			if id, ok := unparen(n.Fun).(*ast.Ident); ok {
 				if b, ok := p.info.Uses[id].(*types.Builtin); ok {

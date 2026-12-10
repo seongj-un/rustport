@@ -319,6 +319,7 @@ fn constructs_outside_stage_4_are_listed_not_dropped() {
         "main.go:51 file operation outside the v1 range (os.Remove)",
         "main.go:52 file operation outside the v1 range (os.WriteFile as a value)",
         "main.go:54 builtin println",
+        "main.go:55 type uintptr",
     ] {
         assert!(
             constructs.iter().any(|c| c == want),
