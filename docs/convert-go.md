@@ -1,18 +1,38 @@
 # Go 변환
 
-Go 프로젝트(모듈 하나, 표준 라이브러리만)를 Rust로 옮깁니다. 4단계 A까지는 규칙으로 뼈대를 만들어 `cargo check`하는 데까지입니다(`--skeleton-only`). 모델이 함수 본문을 채우는 것은 4단계 B입니다. 그 전까지 `--skeleton-only` 없이 Go를 변환하면 사용 오류(종료 코드 2)로 멈춥니다.
+Go 프로젝트(모듈 하나, 표준 라이브러리만)를 Rust로 옮깁니다. 규칙이 뼈대(타입, 시그니처, 패키지 변수, 초기화 순서)를 쓰고(4단계 A), 모델이 함수 본문을 채운 뒤 샘플이면 케이스를 모두 통과할 때까지 고칩니다(4단계 B). 고치는 흐름과 상한, 녹화와 재현은 다른 언어와 같습니다(`docs/convert.md`).
 
 ```
+target/debug/rustport convert samples/go/invstock --out /tmp/invstock-rs --target-dir target/convert
 target/debug/rustport convert samples/go/invstock --out /tmp/invstock-skel --skeleton-only --target-dir target/convert
 ```
 
-출력 예: `뼈대: 모듈 3개, 함수 자리 23개(규칙이 쓴 것 2개, 시그니처를 모델이 정할 것 0개)`, `cargo check 통과: ...`
+`--skeleton-only` 출력 예: `뼈대: 모듈 3개, 함수 자리 24개(규칙이 쓴 것 2개, 시그니처를 모델이 정할 것 0개)`, `cargo check 통과: ...`
 
 ## 단계
 
 1. Go 프런트엔드(`frontends/go`)가 소스를 읽어 IR(JSON)을 만듭니다.
-2. 뼈대 규칙(`src/skeleton/go_rules.rs`)이 패키지마다 Rust 모듈을 쓰고, 타입과 시그니처를 정합니다. 본문은 모두 `todo!()`입니다.
-3. 런타임(`src/go.rs`, `src/go/*.rs`)을 함께 넣고 격리 안에서 `cargo check`합니다.
+2. 프런트엔드가 범위 밖으로 적은 것(`unsupported`)이 하나라도 있으면 모델을 부르지 않고 멈춥니다(종료 코드 1). 보고서 `stopped`에 이유를, 파일 작업은 `file_operations_outside_v1`, 권한 출처를 모르는 호출은 `file_modes_unknown`, 그 밖(고루틴, 런타임에 없는 패키지와 함수, 뼈대가 둘 수 없는 패키지 변수 등)은 `go_outside_range`에 `파일:줄: 구문: 발췌`로 적습니다. `--skeleton-only`는 멈추지 않고 뼈대의 참고로 적습니다.
+3. 뼈대 규칙(`src/skeleton/go_rules.rs`)이 패키지마다 Rust 모듈을 쓰고, 타입과 시그니처를 정합니다. 본문은 모두 `todo!()`입니다.
+4. 런타임(`src/go.rs`, `src/go/*.rs`)을 함께 넣고 격리 안에서 `cargo check`합니다(`--skeleton-only`는 여기서 끝).
+5. 모델이 모듈(패키지)마다 함수를 채우고, 응답 검사(아래 "모델 채우기")를 통과한 것만 넣습니다. 빌드 오류와 다른 케이스는 다른 언어처럼 모델에게 다시 묻습니다.
+
+## 모델 채우기(4단계 B)
+
+- 시스템 프롬프트(`SYSTEM_GO`, `src/fill/prompt.rs`)는 고정 규칙만 담습니다. 환경 값, 경로, 소스는 없습니다.
+  - 규칙이 쓴 시그니처는 그대로 씁니다. `(T, error)`는 `Result<T, go::Error>`, `error` 하나는 `Result<(), go::Error>`입니다.
+  - 표준 라이브러리는 런타임 `crate::go`의 같은 이름(snake_case)입니다. `fmt`는 `go::printf!`, `go::println!`, `go::fprintln!`, `go::errorf!` 등 매크로입니다.
+  - 정수 산술은 Go처럼 감쌉니다(`wrapping_add` 등). 정수 타입 사이 변환은 `as`입니다.
+  - 출력과 종료는 런타임으로만 합니다. `os.Exit`는 `go::os::exit`이고 Go처럼 defer와 `bufio.Writer`를 비우지 않습니다.
+  - 파일 쓰기는 원본이 쓰는 함수에서만 `rt_` 함수로 하고, 권한 인자는 원본 그대로(리터럴 `0644`는 `0o644`, 상수는 그 Rust 이름) 넘깁니다.
+  - `defer`는 런타임 도우미 없이 모델이 함수의 모든 출구에서 나중 것부터 부르게 옮깁니다(작은 Drop 가드도 됩니다).
+  - map 순회 순서와 `sort.Slice`가 같은 값을 두는 순서는 정해져 있지 않으므로, 원본의 정렬을 그대로 옮기고 HashMap 순서에 기대지 않게 합니다. 이런 순서에 출력이 기대는 원본은 범위 밖입니다(아래 "알려진 한계").
+- 사용자 프롬프트는 런타임의 공개 항목(모듈별 시그니처와 문서, Unicode 표 `go::tables`는 뺌), 크레이트 개요, 그 패키지의 Go 소스 순서입니다. Rust 모듈 하나가 Go 패키지 하나이므로 패키지의 파일을 모두 보여 줍니다(`Skeleton::includes`). 패키지 변수 자리는 Go 변수로 설명합니다(`init_value_of_x`는 `main` 전에 한 번 계산하는 셀의 처음 값).
+- 응답 검사(`src/fill/accept.rs`)의 Go 규칙. 1~3단계 공통 규칙(`unsafe`, `extern`, 매크로 정의, 허용 밖 크레이트, 네트워크, `std::fs`, `include!`)에 더해:
+  - `std::process`는 모두 거절합니다(`go::os::exit`를 씁니다).
+  - `std`의 출력 매크로(`println!`, `print!`, `eprintln!`, `eprint!`, `dbg!`, `std::println!`)와 `std::io`의 `stdout`·`stderr`·`stdin`을 거절합니다. 런타임은 Go처럼 버퍼 없이 쓰는데, `std`의 stdout은 줄바꿈까지 담아 두므로 `go::os::exit`에서 잃을 수 있습니다. 런타임 매크로(`go::println!`)는 받습니다.
+  - `rt_` 쓰기 함수(`rt_write_file`, `rt_create`, `rt_open_file`, `rt_mkdir`, `rt_mkdir_all`)는 원본 Go 함수가 파일을 쓸 때만 받습니다.
+  - 권한은 프런트엔드가 `go/types`로 기록한 출처(`file_modes`)와 비교합니다. TypeScript와 같은 검사입니다: 이름 중 하나(대소문자와 `_` 무시, 응답이 그 이름을 다른 리터럴에 묶으면 안 됨)나 리터럴 전부가 `rt_` 호출 인자에 있어야 합니다.
 
 ## 필요한 것
 
