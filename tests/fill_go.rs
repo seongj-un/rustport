@@ -268,6 +268,126 @@ fn go_permissions_are_compared_with_the_frontends_record() {
     }
 }
 
+/// A method a type has for a project interface is a slot in the
+/// skeleton's `impl Formatter for Text` block: an answer's `impl
+/// Formatter for Text` (or with the trait's path) fills it, without
+/// `pub`; another function in that block is refused. (The first real
+/// conversion found these refused as trait impls added to a skeleton
+/// type.)
+#[test]
+fn methods_of_an_interface_fill_the_skeletons_trait_block() {
+    let (s, _) = invstock();
+    let wanted: BTreeSet<String> = [
+        "report::Text::header".to_string(),
+        "report::Text::footer".to_string(),
+    ]
+    .into();
+    let ask = Ask {
+        skeleton: &s,
+        default_module: Some("report"),
+        wanted: &wanted,
+        require_all: true,
+    };
+    let slot = s
+        .slots
+        .iter()
+        .find(|slot| slot.id == "report::Text::header")
+        .unwrap();
+    assert_eq!(slot.owner.as_deref(), Some("Formatter for Text"));
+    for path in ["Formatter", "crate::report::Formatter"] {
+        let got = read(
+            &ask,
+            &format!(
+                "```rust\nimpl {path} for Text {{\n    fn header(&self) -> String {{\n        String::new()\n    }}\n\n    fn footer(&self, t: &Totals) -> String {{\n        go::sprintf!(\"%d\", t.items)\n    }}\n}}\n```\n"
+            ),
+        );
+        assert!(got.problems.is_empty(), "{path}: {}", messages(&got));
+        let ids: Vec<&str> = got.functions.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids, ["report::Text::header", "report::Text::footer"]);
+        assert!(
+            got.functions[0].1.starts_with("fn header(&self)"),
+            "{:?}",
+            got.functions
+        );
+    }
+    let got = read(
+        &ask,
+        "```rust\nimpl Formatter for Text {\n    pub fn header(&self) -> String {\n        String::new()\n    }\n\n    fn footer(&self, t: &Totals) -> String {\n        String::new()\n    }\n\n    fn extra(&self) {}\n}\n```\n",
+    );
+    let text = messages(&got);
+    assert!(
+        text.contains("트레이트 구현의 메서드에는 pub을 붙일 수 없습니다"),
+        "{text}"
+    );
+    assert!(
+        text.contains("트레이트의 메서드만 둘 수 있습니다: extra"),
+        "{text}"
+    );
+    assert_eq!(got.functions.len(), 1);
+    // A trait impl for a type with no such block is still refused.
+    let got = read(
+        &ask,
+        "```rust\nimpl Formatter for Totals {\n    fn header(&self) -> String { String::new() }\n}\n```\n",
+    );
+    assert!(
+        messages(&got).contains("뼈대가 정한 타입에는 트레이트 구현을 더할 수 없습니다"),
+        "{}",
+        messages(&got)
+    );
+}
+
+/// The trait blocks at their worst shape, n = 2000: an interface 2000
+/// types implement and one answer filling all 2000 blocks.
+#[test]
+fn trait_blocks_read_in_seconds() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    let n = 2000;
+    let mut text =
+        String::from("package main\n\nimport \"fmt\"\n\ntype Namer interface{ Name() string }\n");
+    for i in 0..n {
+        text.push_str(&format!(
+            "\ntype T{i} struct{{}}\n\nfunc (T{i}) Name() string {{ return \"t{i}\" }}\n"
+        ));
+    }
+    text.push_str("\nfunc main() {\n\tvar n Namer = T0{}\n\tfmt.Println(n.Name())\n}\n");
+    write_project(&src, &[("main.go", &text)]);
+    let program = extract_go(&src).unwrap();
+    let s = skeleton::generate(&program, "probe");
+    let wanted: BTreeSet<String> = s
+        .slots
+        .iter()
+        .filter(|slot| slot.owner.as_deref().is_some_and(|o| o.contains(" for ")))
+        .map(|slot| slot.id.clone())
+        .collect();
+    assert_eq!(wanted.len(), n);
+    let mut answer = String::from("```rust\n");
+    for i in 0..n {
+        answer.push_str(&format!(
+            "impl Namer for T{i} {{\n    fn name(&self) -> String {{\n        \"t{i}\".to_string()\n    }}\n}}\n"
+        ));
+    }
+    answer.push_str("```\n");
+    let started = std::time::Instant::now();
+    let got = read(
+        &Ask {
+            skeleton: &s,
+            default_module: Some("main_go"),
+            wanted: &wanted,
+            require_all: true,
+        },
+        &answer,
+    );
+    let took = started.elapsed();
+    assert!(took.as_secs() < 10, "{took:?}");
+    assert!(
+        got.problems.is_empty(),
+        "{}",
+        messages(&got).chars().take(500).collect::<String>()
+    );
+    assert_eq!(got.functions.len(), n);
+}
+
 /// The Go rules of the answer check at their worst shapes, n = 2000: one
 /// function with 2000 runtime and 2000 std printing macros, 2000 `rt_`
 /// calls passing the same name, and 2000 `use` lines of std::io names.

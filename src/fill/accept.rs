@@ -577,6 +577,15 @@ impl Reader<'_> {
                     .find(|m| m.name == self.module)
                     .is_some_and(|m| declares_type(&m.header, name))
         });
+        // Go: the methods a type has for a project interface are slots in
+        // the skeleton's `impl Trait for Type` block (the slot's owner is
+        // that block, `Formatter for Text`).
+        if let (Some((_, path, _)), Some(name)) = (&imp.trait_, &self_name)
+            && let Some(block) = self.trait_block(path, name)
+        {
+            self.trait_impl_block(imp, &block, answer);
+            return;
+        }
         // An `impl<T> Stack<T>` block of a generic class holds its methods.
         let generic_ok = imp.generics.params.is_empty()
             || self_name
@@ -641,6 +650,54 @@ impl Reader<'_> {
                             .push((self.module.to_string(), owner.clone(), name, text));
                     }
                 }
+            }
+        }
+    }
+
+    /// The skeleton's trait block of this module that `impl <path> for
+    /// <ty>` fills: a slot owner `Trait for Ty` whose trait has the same
+    /// last segment as `path` (`Formatter`, `crate::report::Formatter`).
+    fn trait_block(&self, path: &syn::Path, ty: &str) -> Option<String> {
+        let last = path.segments.last()?.ident.to_string();
+        self.ask
+            .skeleton
+            .module_slots(self.module)
+            .into_iter()
+            .filter_map(|s| s.owner.clone())
+            .find(|owner| {
+                owner.split_once(" for ").is_some_and(|(tr, t)| {
+                    t == ty && tr.rsplit("::").next().is_some_and(|l| l.trim() == last)
+                })
+            })
+    }
+
+    /// The methods of a trait block the skeleton has (`impl Formatter for
+    /// Text`): each must be one of its slots, written without `pub` (a
+    /// trait's methods take no visibility).
+    fn trait_impl_block(&self, imp: &syn::ItemImpl, block: &str, answer: &mut Answer) {
+        for impl_item in &imp.items {
+            let syn::ImplItem::Fn(f) = impl_item else {
+                answer.problems.push(Problem {
+                    id: None,
+                    message: format!("impl {block} 블록에는 함수만 둘 수 있습니다"),
+                });
+                continue;
+            };
+            let name = f.sig.ident.to_string();
+            let slot = self
+                .ask
+                .skeleton
+                .module_slots(self.module)
+                .into_iter()
+                .find(|s| s.owner.as_deref() == Some(block) && s.name == name);
+            match slot {
+                Some(slot) => self.slot_fn(slot, &f.vis, &f.sig, f.to_token_stream(), answer),
+                None => answer.problems.push(Problem {
+                    id: None,
+                    message: format!(
+                        "impl {block} 블록에는 트레이트의 메서드만 둘 수 있습니다: {name}(보조 함수는 블록 밖에 두세요)"
+                    ),
+                }),
             }
         }
     }
@@ -747,8 +804,17 @@ impl Reader<'_> {
             refuse(answer, "함수 원문을 찾지 못했습니다".into());
             return;
         };
-        if matches!(vis, syn::Visibility::Inherited) {
+        // A method of a trait block takes no `pub` (E0449).
+        let in_trait = slot.owner.as_deref().is_some_and(|o| o.contains(" for "));
+        if matches!(vis, syn::Visibility::Inherited) && !in_trait {
             text = make_pub(&text, sig);
+        }
+        if in_trait && !matches!(vis, syn::Visibility::Inherited) {
+            refuse(
+                answer,
+                "트레이트 구현의 메서드에는 pub을 붙일 수 없습니다".into(),
+            );
+            return;
         }
         answer.functions.push((slot.id.clone(), text));
     }
