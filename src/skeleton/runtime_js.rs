@@ -213,9 +213,9 @@ pub fn len(s: &str) -> usize {
 /// A string from UTF-16 code units cut out of a JavaScript string. A cut
 /// that splits a surrogate pair leaves an unpaired surrogate, which a Rust
 /// string cannot hold: it becomes U+FFFD, the bytes Node writes for it to
-/// stdout or a file (`ef bf bd`). `JSON.stringify`, joining the halves
-/// again, `length` and `charCodeAt` still differ (issue #52,
-/// `docs/convert.md`).
+/// stdout or a file (`ef bf bd`), and one UTF-16 unit, so `length` is the
+/// same. `JSON.stringify`, `charCodeAt` and the halves joined again still
+/// differ (issue #52, `docs/convert.md`).
 fn from_units(units: &[u16]) -> String {
     String::from_utf16_lossy(units)
 }
