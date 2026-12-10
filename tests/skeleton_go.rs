@@ -1831,6 +1831,52 @@ fn address_checks_read_in_seconds() {
     assert!(program.unsupported.is_empty(), "{:?}", program.unsupported);
 }
 
+/// Issue #67 at its worst shapes, n = 2000: a cycle of 2000 functions
+/// lending the pointer round to each other with one that keeps it (every
+/// parameter of the cycle keeps it, found by one pass over who lends to
+/// whom), a cycle of 2000 that keeps nothing, and 2000 package variables
+/// each the destination of a `flag.StringVar`.
+#[test]
+fn keeping_fixpoint_and_flag_targets_read_in_seconds() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    let n = 2000;
+    let mut text = String::from(
+        "package main\n\nimport (\n\t\"flag\"\n\t\"fmt\"\n)\n\nvar held *int\n\nvar x int\n\nvar y int\n",
+    );
+    for i in 0..n {
+        let next = (i + 1) % n;
+        let keep = if i == n / 2 { "\n\theld = p" } else { "" };
+        text.push_str(&format!(
+            "\nfunc g{i}(p *int, k int) {{\n\tif k > 0 {{\n\t\tg{next}(p, k-1)\n\t}}{keep}\n}}\n"
+        ));
+        text.push_str(&format!(
+            "\nfunc h{i}(p *int, k int) {{\n\tif k > 0 {{\n\t\th{next}(p, k-1)\n\t}}\n\t*p++\n}}\n"
+        ));
+        text.push_str(&format!("\nvar s{i} string\n"));
+    }
+    text.push_str("\nfunc init() {\n");
+    for i in 0..n {
+        text.push_str(&format!("\tflag.StringVar(&s{i}, \"s{i}\", \"\", \"\")\n"));
+    }
+    text.push_str("}\n\nfunc main() {\n\tflag.Parse()\n\tg0(&x, 3)\n\th0(&y, 3)\n\tfmt.Println(s0, x, y)\n}\n");
+    write_project(&src, &[("main.go", &text)]);
+    let started = std::time::Instant::now();
+    let program = extract_go(&src).unwrap();
+    let took = started.elapsed();
+    assert!(took.as_secs() < 30, "{took:?}");
+    let stops = sharing_stops(&program);
+    assert_eq!(stops.len(), 1, "{stops:?}");
+    assert_eq!(stops[0].2, ADDRESS_KEPT);
+    let targets = program
+        .modules
+        .iter()
+        .flat_map(|m| &m.items)
+        .filter(|i| matches!(i, rustport::ir::Item::Const(c) if c.flag_target))
+        .count();
+    assert_eq!(targets, n);
+}
+
 /// Review of PR #66 (Argus, note 1): only an initial value that is one
 /// `errors.New` of a constant text is the package's sentinel the rules
 /// write. A wrapped call (`logged(errors.New(..))`), an argument of
