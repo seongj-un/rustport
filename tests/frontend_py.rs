@@ -708,6 +708,86 @@ fn a_type_alias_hint_matches_what_it_names() {
     assert!(differ[0].contains("매개변수 n"), "{differ:?}");
 }
 
+/// Issue #53: `from pkg import mod` imports the submodule `pkg/mod.py`
+/// when `pkg/__init__.py` does not bind `mod` itself (Python looks at the
+/// package's names first), like `import pkg.mod as mod`: the skeleton
+/// uses the submodule's Rust module and leaves no "not found" note. A
+/// name the package binds itself still comes from `__init__.py`.
+#[test]
+fn from_package_import_submodule_uses_the_submodule() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir_all(src.join("pkg")).unwrap();
+    fs::write(
+        src.join("pkg/__init__.py"),
+        "\"\"\"Helpers.\"\"\"\n\n\ndef shout(s: str) -> str:\n    return s.upper()\n",
+    )
+    .unwrap();
+    fs::write(
+        src.join("pkg/mod.py"),
+        "def twice(x: int) -> int:\n    return x * 2\n\n\ndef label(x: int) -> str:\n    return \"odd\" if x % 2 else \"even\"\n",
+    )
+    .unwrap();
+    fs::write(
+        src.join("pkg/shout.py"),
+        "def unused() -> int:\n    return 1\n",
+    )
+    .unwrap();
+    fs::write(
+        src.join("main.py"),
+        "import sys\n\nfrom pkg import mod, shout\nfrom pkg import mod as m2\n\n\ndef main() -> None:\n    n = int(sys.argv[1])\n    print(mod.twice(n), m2.label(n), shout(\"x\"))\n\n\nif __name__ == \"__main__\":\n    main()\n",
+    )
+    .unwrap();
+    let program = extract_py(&src, None).unwrap_or_else(|e| panic!("{e:?}"));
+    let main = program
+        .modules
+        .iter()
+        .find(|m| m.file == "main.py")
+        .unwrap();
+    let imports: Vec<String> = main
+        .imports
+        .iter()
+        .map(|i| {
+            let names: Vec<String> = i
+                .names
+                .iter()
+                .map(|n| format!("{}={}", n.name, n.alias))
+                .collect();
+            format!("{} {:?} {}", i.from, i.file, names.join(","))
+        })
+        .collect();
+    assert_eq!(
+        imports,
+        [
+            "sys None *=sys",
+            "pkg.mod Some(\"pkg/mod.py\") *=mod",
+            // `shout` is bound in pkg/__init__.py: the function, not the
+            // submodule pkg/shout.py.
+            "pkg Some(\"pkg/__init__.py\") shout=shout",
+            "pkg.mod Some(\"pkg/mod.py\") *=m2",
+        ]
+    );
+    let skeleton = rustport::skeleton::generate(&program, "probe");
+    assert!(
+        !skeleton.notes.iter().any(|n| n.contains("찾지 못했습니다")),
+        "{:?}",
+        skeleton.notes
+    );
+    let rendered = skeleton.render_alone();
+    let main_rs = &rendered.files["src/main_py.rs"];
+    assert!(
+        main_rs.contains("use crate::pkg_mod as r#mod;\n"),
+        "{main_rs}"
+    );
+    assert!(main_rs.contains("use crate::pkg_mod as m2;\n"), "{main_rs}");
+    assert!(
+        main_rs
+            .lines()
+            .any(|l| l.starts_with("use crate::") && l.ends_with("::{shout};")),
+        "{main_rs}"
+    );
+}
+
 /// Issue #31: a hint that is a project type alias (`Pair = tuple[float,
 /// float]`) widens like the type it names, with a note that says so;
 /// before, `(1, 2)` and `(1.5, 2.5)` kept `float` and printed `2.0`.

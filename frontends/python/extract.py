@@ -409,6 +409,43 @@ class Program:
         if entry not in self.unsupported:
             self.unsupported.append(entry)
 
+    def top_names(self, rel):
+        """Names module `rel` binds in its own top-level code (definitions,
+        assignments, imports, also inside top-level if/try/with): what
+        `from pkg import name` finds in `pkg/__init__.py` before Python
+        looks for a submodule `pkg/name.py`."""
+        cache = self.__dict__.setdefault("_top_names", {})
+        if rel not in cache:
+            found = set()
+
+            def bind(target):
+                found.update(n.id for n in ast.walk(target) if isinstance(n, ast.Name))
+
+            def scan(stmts):
+                for stmt in stmts:
+                    if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                        found.add(stmt.name)
+                    elif isinstance(stmt, ast.Assign):
+                        for target in stmt.targets:
+                            bind(target)
+                    elif isinstance(stmt, (ast.AnnAssign, ast.AugAssign, ast.For)):
+                        bind(stmt.target)
+                    elif isinstance(stmt, ast.TypeAlias):
+                        found.add(stmt.name.id)
+                    elif isinstance(stmt, ast.Import):
+                        found.update(a.asname or a.name.split(".")[0] for a in stmt.names)
+                    elif isinstance(stmt, ast.ImportFrom):
+                        found.update(a.asname or a.name for a in stmt.names if a.name != "*")
+                    for field in ("body", "orelse", "finalbody"):
+                        if not isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                            scan(getattr(stmt, field, []) or [])
+                    for handler in getattr(stmt, "handlers", []) or []:
+                        scan(handler.body)
+
+            scan(self.trees[rel].body)
+            cache[rel] = found
+        return cache[rel]
+
     def resolve_module(self, name, rel, level):
         """The project file an import names, or None for a standard module."""
         if level:
@@ -737,24 +774,40 @@ class Extractor:
                         })
             elif isinstance(node, ast.ImportFrom):
                 target = program.resolve_module(node.module, rel, node.level)
+                spec = "." * node.level + (node.module or "")
+                top = node in program.trees[rel].body
                 names = []
+                submodules = 0
                 for alias in node.names:
                     if alias.name == "*":
                         program.mark_unsupported(rel, node, "star import")
                         continue
                     local = alias.asname or alias.name
                     sub = program.resolve_module(f"{node.module}.{alias.name}" if node.module else alias.name, rel, node.level)
-                    if target is None and sub:
+                    # `from pkg import mod` is the submodule pkg/mod.py
+                    # unless pkg/__init__.py binds `mod` itself, which
+                    # Python finds first (issue #53): imported like
+                    # `import pkg.mod as mod`.
+                    if sub and (target is None or alias.name not in program.top_names(target)):
                         scope.project[local] = (sub, None)
-                    elif target:
+                        if top:
+                            dotted = f"{spec}.{alias.name}" if node.module else f"{spec}{alias.name}"
+                            module["imports"].append({
+                                "from": dotted,
+                                "file": sub,
+                                "names": [{"name": "*", "alias": local, "type_only": False}],
+                            })
+                        submodules += 1
+                        continue
+                    if target:
                         scope.project[local] = (target, alias.name)
                     else:
                         scope.std[local] = (node.module, alias.name)
                     names.append({"name": alias.name, "alias": local, "type_only": False})
                 if target is None and not node.level:
                     self.check_module(rel, node, node.module or "")
-                if node in program.trees[rel].body:
-                    spec = "." * node.level + (node.module or "")
+                # Only submodules: their own entries above say it all.
+                if top and not (submodules and submodules == len(node.names)):
                     module["imports"].append({"from": spec, "file": target, "names": names})
 
     def check_module(self, rel, node, name):
