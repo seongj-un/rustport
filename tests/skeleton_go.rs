@@ -634,3 +634,64 @@ fn initial_values_reading_changed_variables_are_computed_before_main() {
         .collect();
     assert_eq!(uncomputed, [7], "{:?}", program.unsupported);
 }
+
+/// Issue #64 (Momus, PR #63 review): another package changing a variable
+/// through its package name (`conf.Base = 1`) changes it, in each of the
+/// five ways: assignment, `++`, a slice element, a map entry, and taking
+/// its address. None of them is a Rust `const` any more.
+#[test]
+fn variables_another_package_changes_are_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    write_project(
+        &src,
+        &[
+            ("go.mod", "module example.com/m\n\ngo 1.27\n"),
+            (
+                "conf/conf.go",
+                "package conf\n\nvar Base = 10\n\nvar Count = 0\n\nvar Items = []int{1, 2}\n\nvar Table = map[string]int{\"a\": 1}\n\nvar Ptr = 5\n\nvar Kept = 7\n",
+            ),
+            (
+                "main.go",
+                "package main\n\nimport (\n\t\"fmt\"\n\n\t\"example.com/m/conf\"\n)\n\nfunc main() {\n\tconf.Base = 1\n\tconf.Count++\n\tconf.Items[0] = 9\n\tconf.Table[\"b\"] = 2\n\tp := &conf.Ptr\n\t*p = 6\n\tfmt.Println(conf.Base, conf.Count, conf.Items, conf.Table, conf.Ptr, conf.Kept)\n}\n",
+            ),
+        ],
+    );
+    assert_eq!(
+        go_run(&src).0,
+        "1 1 [9 2] map[a:1 b:2] 6 7\n",
+        "Go 1.27.5"
+    );
+    let program = extract_go(&src).unwrap();
+    assert!(program.unsupported.is_empty(), "{:?}", program.unsupported);
+    let mutated: Vec<(&str, bool)> = program
+        .modules
+        .iter()
+        .filter(|m| m.file == "conf/conf.go")
+        .flat_map(|m| &m.items)
+        .filter_map(|i| match i {
+            rustport::ir::Item::Const(c) => Some((c.name.as_str(), c.mutated)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        mutated,
+        [
+            ("Base", true),
+            ("Count", true),
+            ("Items", true),
+            ("Table", true),
+            ("Ptr", true),
+            ("Kept", false),
+        ]
+    );
+    let (_, r) = rendered(&src);
+    let conf = r
+        .files
+        .iter()
+        .find(|(path, _)| path.contains("conf"))
+        .map(|(_, code)| code.as_str())
+        .unwrap();
+    assert!(!conf.contains("pub const BASE"), "{conf}");
+    assert!(conf.contains("pub const KEPT: i64 = 7;"), "{conf}");
+}

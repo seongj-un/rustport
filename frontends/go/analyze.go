@@ -158,6 +158,18 @@ climb:
 			inside = true
 			cur = p
 		case *ast.SelectorExpr:
+			// `conf.Base`: the package-qualified name is the variable
+			// itself, so another package's `conf.Base = 1` changes it
+			// (issue #64).
+			if p.Sel == cur {
+				if pid, ok := p.X.(*ast.Ident); ok {
+					if _, pkg := info.Uses[pid].(*types.PkgName); pkg {
+						cur = p
+						continue
+					}
+				}
+				break climb
+			}
 			if p.X != cur {
 				break climb
 			}
