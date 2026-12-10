@@ -16,6 +16,7 @@ import itertools
 import json
 import os
 import re
+import string
 import sys
 import symtable
 
@@ -163,13 +164,20 @@ STR_METHODS = {
 }
 STATIC_VALUES_MAX = 64
 STATIC_TEXT_MAX = 100_000
+# All the texts one run computes, together (review of #57): each is at most
+# STATIC_TEXT_MAX, but a module of many constants each built to that size
+# would otherwise hold them all.
+STATIC_TEXT_TOTAL = 8_000_000
+static_text_used = [0]
 
 
 def combine(parts, fn):
     """`fn` of every combination of the parts' values (each part a tuple of
     values, or None when it is not fixed), without repeats; None when a
-    part or a result is not fixed, a text passes STATIC_TEXT_MAX, or there
-    are more than STATIC_VALUES_MAX combinations."""
+    part or a result is not fixed, a text passes STATIC_TEXT_MAX, there
+    are more than STATIC_VALUES_MAX combinations, or the texts computed so
+    far pass STATIC_TEXT_TOTAL. `fn` bounds the length of a text before it
+    builds it (`text_bound`), so a text past the limit is never made."""
     if any(p is None for p in parts):
         return None
     count = 1
@@ -182,24 +190,100 @@ def combine(parts, fn):
         value = fn(*combo)
         if value is None or (isinstance(value, str) and len(value) > STATIC_TEXT_MAX):
             return None
+        if isinstance(value, str):
+            static_text_used[0] += len(value)
+            if static_text_used[0] > STATIC_TEXT_TOTAL:
+                return None
         if value not in found:
             found.append(value)
     return tuple(found)
 
 
+def joined(texts):
+    """The texts joined, when the result stays within STATIC_TEXT_MAX
+    (counted before it is built), else None."""
+    if sum(len(t) for t in texts) > STATIC_TEXT_MAX:
+        return None
+    return "".join(texts)
+
+
+def rendered_max(value, seen):
+    """At least the length of str(), repr() and ascii() of a fixed value: a
+    text, a list of texts, or a number (|n| <= STATIC_TEXT_MAX). `seen`
+    keeps the result per text object, as a list may name one text many
+    times."""
+    if isinstance(value, str):
+        if id(value) not in seen:
+            seen[id(value)] = len(ascii(value))  # the longest of the three
+        return seen[id(value)]
+    if isinstance(value, (list, tuple)):
+        return 2 + sum(rendered_max(v, seen) + 2 for v in value)
+    # A number: the digits of the largest float (`%f` of 1e308 is 316
+    # characters) with signs, separators and an exponent.
+    return 600
+
+
+def text_bound(text, method, args):
+    """An upper bound on the length of `text.method(*args)` (`text %
+    args[0]` for "%"), worked out without building it (review of #57: a
+    join of one 100 000-character constant 10 000 times took gigabytes
+    before its length was checked), or None when this cannot bound it."""
+    seen = {}
+    if method == "join":
+        items = args[0] if args else ()
+        if isinstance(items, str):
+            return len(items) + len(text) * max(len(items) - 1, 0)  # one item per character
+        if not isinstance(items, (list, tuple)):
+            return 0  # join refuses it
+        return sum(len(i) for i in items if isinstance(i, str)) + len(text) * max(len(items) - 1, 0)
+    if method == "replace":
+        if len(args) < 2 or not all(isinstance(a, str) for a in args[:2]):
+            return len(text)  # replace refuses it
+        return len(text) + (text.count(args[0]) if args[0] else len(text) + 1) * len(args[1])
+    if method in ("ljust", "rjust", "center", "zfill"):
+        width = args[0] if args and type(args[0]) is int else 0
+        return max(len(text), width)
+    if method in ("upper", "lower", "casefold", "title", "capitalize", "swapcase"):
+        return 3 * len(text)  # a character may change into three ("ΐ".upper())
+    if method in ("strip", "lstrip", "rstrip", "removeprefix", "removesuffix"):
+        return len(text)
+    widths = [int(d) for d in re.findall(r"\d+", text)]
+    if method == "%":
+        values = args[0] if isinstance(args[0], tuple) else (args[0],)
+        widths += [abs(v) for v in values if type(v) is int]  # `%*s` takes its width from one
+        field = max((rendered_max(v, seen) for v in values), default=0) + max(widths, default=0)
+        return len(text) + text.count("%") * field
+    if method == "format":
+        try:
+            fields = list(string.Formatter().parse(text))
+        except ValueError:
+            return 0  # format refuses it
+        longest = max((rendered_max(v, seen) for v in args), default=0)
+        total = 0
+        for literal, name, spec, _ in fields:
+            total += len(literal)
+            if name is None:
+                continue
+            if "." in name or "{" in (spec or ""):
+                return None  # an attribute (`{0.__doc__}`) or a width from an argument
+            total += longest + max(widths, default=0)
+        return total
+    return None
+
+
 def text_op(text, method, args):
     """`text.method(*args)` (`text % args[0]` for "%") when the result is a
-    text of bounded size, else None."""
+    text of bounded size, else None. The size is bounded before the text
+    is built (`text_bound`)."""
     if not isinstance(text, str):
         return None
     if any(type(a) in (int, float) and abs(a) > STATIC_TEXT_MAX for a in args):
         return None
     if method in ("%", "format") and re.search(r"\d{6,}", text):
         return None  # a field width past the limit
-    if method == "replace" and len(args) >= 2 and all(isinstance(a, str) for a in args[:2]):
-        grows = (text.count(args[0]) if args[0] else len(text) + 1) * len(args[1])
-        if len(text) + grows > STATIC_TEXT_MAX:
-            return None
+    bound = text_bound(text, method, args)
+    if bound is None or bound > STATIC_TEXT_MAX:
+        return None
     try:
         value = text % args[0] if method == "%" else getattr(text, method)(*args)
     except (TypeError, ValueError, KeyError, IndexError, AttributeError, OverflowError):
@@ -774,7 +858,7 @@ class Program:
         if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
             left = self.static_values(rel, node.left, scope, depth + 1, exact)
             right = self.static_values(rel, node.right, scope, depth + 1, exact)
-            return combine([left, right], lambda a, b: a + b)
+            return combine([left, right], lambda a, b: joined((a, b)))
         if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mod):
             left = self.static_values(rel, node.left, scope, depth + 1, True)
             parts = node.right.elts if isinstance(node.right, ast.Tuple) else [node.right]
@@ -795,7 +879,7 @@ class Program:
                     parts.append(("x",))
                 else:
                     parts.append(self.static_values(rel, value.value, scope, depth + 1, True))
-            return combine(parts, lambda *p: "".join(p))
+            return combine(parts, lambda *p: joined(p))
         if (
             isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
             and node.func.attr in STR_METHODS and not node.keywords

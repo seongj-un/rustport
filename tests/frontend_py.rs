@@ -11,11 +11,15 @@
 //! from the cases, and no value from the inputs or the expected results
 //! reaches the record or the intermediate representation.
 
+mod common;
+
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use rustport::frontend::{self, extract_py};
 use rustport::ir::{Function, Item, Program, Type};
+use rustport::sandbox::Limits;
 
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1155,6 +1159,107 @@ fn compiled_patterns_and_pattern_parameters_read_in_seconds() {
             program.unsupported
         );
         assert_eq!(program.regex_helper_calls.len(), n, "{name}");
+    }
+}
+
+/// The Python frontend run as `extract_py` runs it, with at most `data`
+/// bytes of data (RLIMIT_DATA).
+fn extract_py_within(src: &Path, data: u64) -> Program {
+    let script = frontend::py_frontend_dir().join("extract.py");
+    let mut spec = common::Run::new("python3")
+        .args(["-I", "-B"])
+        .arg(&script)
+        .arg(src)
+        .spec(Duration::from_secs(300));
+    spec.limits = Some(Limits {
+        file_size: 64 << 20,
+        data,
+        tasks_headroom: 2048,
+    });
+    let out = rustport::exec::run(&spec).unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Program::from_json(&String::from_utf8(out.stdout).unwrap()).unwrap()
+}
+
+/// Review of #57: a str method, `+`, an f-string or `%` on fixed texts is
+/// computed only after the length of its result is bounded, and all the
+/// texts one run computes are bounded together. A join of one
+/// 100 000-character constant 10 000 times (30 KB of source; before: a
+/// MemoryError at 768 MiB), an f-string of it 3000 times, a format with
+/// 10 000 fields and a join of 2000 different such constants each read
+/// under 256 MiB and stop as patterns chosen at run time. A small join
+/// next to them is still computed.
+#[test]
+fn str_methods_are_bounded_before_they_build_a_text() {
+    const A: &str = "A = \"a\".ljust(99999)\n";
+    let tail = "\n\ndef main(s):\n    return re.search(PATTERN, s)\n";
+    let list = |k: usize, name: &str| vec![name; k].join(", ");
+    let shapes = [
+        (
+            "join",
+            format!(
+                "import re\n\n{A}PATTERN = \"\".join([{}])\nSMALL = \"|\".join([\"ab\", \"cd\"])\n\n\ndef small(s):\n    return re.search(\"^(?:\" + SMALL + r\")\\d$\", s)\n{tail}",
+                list(10_000, "A")
+            ),
+        ),
+        (
+            "fstring",
+            format!(
+                "import re\n\n{A}PATTERN = f\"{}\"\n{tail}",
+                "{A}".repeat(3000)
+            ),
+        ),
+        (
+            "format",
+            format!(
+                "import re\n\n{A}PATTERN = \"{}\".format(A)\n{tail}",
+                "{0}".repeat(10_000)
+            ),
+        ),
+        ("constants", {
+            let mut t = String::from("import re\n\n");
+            for i in 0..2000 {
+                t.push_str(&format!("B{i} = \"b{i}\".ljust(99999)\n"));
+            }
+            let names: Vec<String> = (0..2000).map(|i| format!("B{i}")).collect();
+            t.push_str(&format!(
+                "PATTERN = \"\".join([{}])\n{tail}",
+                names.join(", ")
+            ));
+            t
+        }),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    for (name, text) in shapes {
+        let src = dir.path().join(name);
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("main.py"), &text).unwrap();
+        let program = extract_py_within(&src, 256 << 20);
+        let stops: Vec<u32> = program
+            .unsupported
+            .iter()
+            .filter(|u| u.construct.starts_with("regular expression"))
+            .map(|u| {
+                assert!(
+                    u.construct
+                        .ends_with("pattern chosen at run time (re.search)"),
+                    "{name}: {u:?}"
+                );
+                u.line
+            })
+            .collect();
+        let last = text.lines().count() as u32;
+        assert_eq!(stops, [last], "{name}");
+        let helper: Vec<u32> = program.regex_helper_calls.iter().map(|c| c.line).collect();
+        assert_eq!(
+            helper,
+            if name == "join" { vec![9] } else { vec![] },
+            "{name}"
+        );
     }
 }
 
