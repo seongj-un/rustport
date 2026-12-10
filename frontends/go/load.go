@@ -27,18 +27,21 @@ const (
 
 // module is the project: its go.mod and its packages.
 type module struct {
-	root    string // canonical source folder
-	path    string // module path
-	goLine  string // "1.27" from the go directive
-	fset    *token.FileSet
-	pkgs    map[string]*pkg // by import path
-	order   []*pkg          // dependencies first
-	unsup   []Unsupported
-	notes   []string
-	srcs    map[string][]byte // by relative file
-	std     types.ImporterFrom
-	fake    map[string]*types.Package
-	checked map[string]bool
+	root   string // canonical source folder
+	path   string // module path
+	goLine string // "1.27" from the go directive
+	fset   *token.FileSet
+	pkgs   map[string]*pkg // by import path
+	order  []*pkg          // dependencies first
+	unsup  []Unsupported
+	notes  []string
+	srcs   map[string][]byte   // by relative file
+	lines  map[string][]string // by relative file, split once (lineText)
+	// unsupCount counts the entries of each file and construct.
+	unsupCount map[string]int
+	std        types.ImporterFrom
+	fake       map[string]*types.Package
+	checked    map[string]bool
 }
 
 type pkg struct {
@@ -55,7 +58,17 @@ type file struct {
 	ast *ast.File
 }
 
+// unsupportedListed is how many entries of one construct in one file are
+// listed in full; the rest are counted in a note (issue #55: a file of
+// 16000 `go f()` lines made 16000 entries).
+const unsupportedListed = 5
+
 func (m *module) unsupported(rel string, pos token.Pos, construct string) {
+	key := rel + "\x00" + construct
+	m.unsupCount[key]++
+	if m.unsupCount[key] > unsupportedListed {
+		return
+	}
 	line, col, excerpt := 0, 0, ""
 	if pos.IsValid() {
 		p := m.fset.Position(pos)
@@ -65,18 +78,42 @@ func (m *module) unsupported(rel string, pos token.Pos, construct string) {
 	m.unsup = append(m.unsup, Unsupported{File: rel, Line: line, Column: col, Construct: construct, Excerpt: excerpt})
 }
 
-// lineText is a source line, trimmed and cut to 120 characters.
+// unsupportedNotes are the notes for the entries unsupported did not list,
+// in file and construct order.
+func (m *module) unsupportedNotes() []string {
+	var keys []string
+	for key, n := range m.unsupCount {
+		if n > unsupportedListed {
+			keys = append(keys, key)
+		}
+	}
+	sort.Strings(keys)
+	var notes []string
+	for _, key := range keys {
+		rel, construct, _ := strings.Cut(key, "\x00")
+		notes = append(notes, fmt.Sprintf("%s: %d more of %q (the first %d are listed)",
+			rel, m.unsupCount[key]-unsupportedListed, construct, unsupportedListed))
+	}
+	return notes
+}
+
+// lineText is a source line, trimmed and cut to 120 characters. The lines
+// of a file are split once; the text returned is a copy, so an entry does
+// not keep the whole file alive (issue #55).
 func (m *module) lineText(rel string, line int) string {
-	src := m.srcs[rel]
-	lines := strings.Split(string(src), "\n")
+	lines, ok := m.lines[rel]
+	if !ok {
+		lines = strings.Split(string(m.srcs[rel]), "\n")
+		m.lines[rel] = lines
+	}
 	if line < 1 || line > len(lines) {
 		return ""
 	}
 	text := strings.TrimSpace(lines[line-1])
 	if r := []rune(text); len(r) > 120 {
-		text = string(r[:120])
+		return string(r[:120])
 	}
-	return text
+	return strings.Clone(text)
 }
 
 // load reads go.mod and every package of the module, and type-checks them.
@@ -93,12 +130,14 @@ func load(src, goroot string) (*module, error) {
 		return nil, fmt.Errorf("the source folder is not a folder: %s", src)
 	}
 	m := &module{
-		root:    root,
-		fset:    token.NewFileSet(),
-		pkgs:    map[string]*pkg{},
-		srcs:    map[string][]byte{},
-		fake:    map[string]*types.Package{},
-		checked: map[string]bool{},
+		root:       root,
+		fset:       token.NewFileSet(),
+		pkgs:       map[string]*pkg{},
+		srcs:       map[string][]byte{},
+		lines:      map[string][]string{},
+		unsupCount: map[string]int{},
+		fake:       map[string]*types.Package{},
+		checked:    map[string]bool{},
 	}
 	if err := m.readGoMod(); err != nil {
 		return nil, err

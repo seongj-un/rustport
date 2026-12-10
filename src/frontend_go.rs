@@ -268,10 +268,24 @@ fn partial_name() -> String {
 
 /// Reads the Go module in `src` into the intermediate representation.
 pub fn extract_go(src: &Path) -> Result<Program, Error> {
+    extract_go_within(src, Limits::FRONTEND.data)
+}
+
+/// [`extract_go`] with the frontend's data limit (`RLIMIT_DATA`) set to
+/// `data` bytes and its `GOMEMLIMIT` to three quarters of that. The tests
+/// use a smaller limit to pin how much memory a large file takes.
+pub fn extract_go_within(src: &Path, data: u64) -> Result<Program, Error> {
     let src = source_folder(src)?;
     let go = find_go()?;
     let binary = frontend_binary(&go)?;
-    let run = go_run("rustport-frontend-", &[("GOROOT", &go.root)])?;
+    let mut run = go_run("rustport-frontend-", &[("GOROOT", &go.root)])?;
+    run.env.retain(|(k, _)| k != "GOMEMLIMIT");
+    run.env
+        .push(("GOMEMLIMIT".into(), (data / 4 * 3).to_string().into()));
+    let limits = Limits {
+        data,
+        ..Limits::FRONTEND
+    };
     let path_var = sandbox::host_path();
     let mut policy = Policy::base(Some(&path_var));
     policy.read_exec(&binary);
@@ -287,7 +301,7 @@ pub fn extract_go(src: &Path) -> Result<Program, Error> {
         stdin: Stdin::Null,
         timeout: GO_TIMEOUT,
         output_cap: OUTPUT_CAP,
-        limits: Some(Limits::BUILD),
+        limits: Some(limits),
         confine,
     };
     let output = exec::run(&spec)

@@ -29,6 +29,9 @@ type extractor struct {
 	methods map[*types.TypeName][]*Method
 	// seenStd keeps one unsupported entry per file and name.
 	seenStd map[string]bool
+	// called holds, for each file, the expressions a call calls (built
+	// once per file: calledHere).
+	called map[*file]map[ast.Expr]bool
 }
 
 func extract(src, goroot string) (*Program, error) {
@@ -44,6 +47,7 @@ func extract(src, goroot string) (*Program, error) {
 		funcs:      map[*ast.FuncDecl]*Function{},
 		methods:    map[*types.TypeName][]*Method{},
 		seenStd:    map[string]bool{},
+		called:     map[*file]map[ast.Expr]bool{},
 	}
 	x.index()
 	x.analyzeParams()
@@ -83,7 +87,7 @@ func extract(src, goroot string) (*Program, error) {
 	if prog.Unsupported == nil {
 		prog.Unsupported = []Unsupported{}
 	}
-	prog.Notes = m.notes
+	prog.Notes = append(m.notes, m.unsupportedNotes()...)
 	return prog, nil
 }
 

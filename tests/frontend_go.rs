@@ -335,6 +335,44 @@ fn constructs_outside_stage_4_are_listed_not_dropped() {
     assert!(program.notes.iter().any(|n| n.contains("dep.Value")));
 }
 
+/// Issue #55: a file of 16000 `go f()` lines (about 200 KB) reads within a
+/// 256 MiB data limit. Before, every entry kept its own copy of the whole
+/// file and the frontend reached 768 MiB on 128 KB. Five entries of the
+/// construct are listed, the rest counted in a note.
+#[test]
+fn a_large_file_of_one_construct_reads_in_little_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("go.mod"), "module big\n\ngo 1.27\n").unwrap();
+    let mut text = String::from("package main\n\nimport \"os\"\n\nfunc f() {}\n\nfunc main() {\n");
+    for _ in 0..16000 {
+        text.push_str("\tgo f()\n");
+    }
+    for _ in 0..2000 {
+        text.push_str("\t_ = os.Args\n");
+    }
+    text.push_str("}\n");
+    fs::write(src.join("main.go"), text).unwrap();
+    let program = rustport::frontend_go::extract_go_within(&src, 256 * 1024 * 1024)
+        .unwrap_or_else(|e| panic!("{e}"));
+    let goroutines = program
+        .unsupported
+        .iter()
+        .filter(|u| u.construct == "goroutine (go statement)")
+        .count();
+    assert_eq!(goroutines, 5, "{:?}", &program.unsupported[..8]);
+    assert!(
+        program
+            .notes
+            .iter()
+            .any(|n| n
+                == "main.go: 15995 more of \"goroutine (go statement)\" (the first 5 are listed)"),
+        "{:?}",
+        program.notes
+    );
+}
+
 fn copy_dir(from: &Path, to: &Path) {
     fs::create_dir_all(to).unwrap();
     for entry in fs::read_dir(from).unwrap() {

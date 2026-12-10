@@ -23,6 +23,7 @@ target/debug/rustport convert samples/go/invstock --out /tmp/invstock-skel --ske
 ## 프런트엔드
 
 - `frontends/go`는 `go/parser`, `go/types`만 쓰는 Go 프로그램입니다. 처음 쓸 때 빌드해 rustport 캐시(`<임시 폴더의 상위>/go-frontend/<키>/extract`, 권한 0700)에 둡니다. 키는 프런트엔드 소스와 Go 버전으로 만들므로 둘 중 하나가 바뀌면 새로 빌드합니다.
+- 프런트엔드 실행은 빌드보다 작은 메모리 한도로 돕니다(`Limits::FRONTEND`: 데이터 1 GiB, `GOMEMLIMIT`은 그 3/4). 범위 밖 항목의 발췌는 파일마다 한 번 나눈 줄에서 복사해 떼어 내고, 같은 파일·같은 구문의 항목은 앞의 5개만 적고 나머지는 노트에 개수로 적습니다(`main.go: 15995 more of "goroutine (go statement)" (the first 5 are listed)`). `go f()` 16000줄 파일을 256 MiB 한도에서 읽는 시험이 있습니다(issue #55).
 - 빌드와 실행은 다른 언어와 같은 격리(`exec::run`, 깨끗한 환경 변수, 빌드 한도, Landlock) 안에서 합니다. 프런트엔드는 `go` 명령을 실행하지 않습니다. 표준 라이브러리는 GOROOT 소스를 직접 읽어 타입 검사합니다.
 - 소스 폴더나 그 안의 파일이 심볼릭 링크면 거절합니다. `go.mod`가 없거나 타입 오류가 있으면 멈춥니다(범위 밖 구문이 함께 있으면 그 목록을 먼저 보여 줍니다).
 
@@ -45,6 +46,8 @@ TypeScript와 같은 원칙입니다(`docs/convert.md`의 파일 권한).
 - `go/types`로 풀린 `os.WriteFile`, `os.OpenFile`, `os.MkdirAll`, `os.Mkdir`, `os.Create` 호출만 기록합니다.
 - 권한 인자가 리터럴이면 값을, 상수나 변수면 이름을, 그 밖이면 unknown을 기록합니다. unknown이 있으면 모델 호출 전에 멈춥니다.
 - "권한 없음"은 권한이 0666으로 고정된 `os.Create`에만 씁니다.
+- 패키지 변수의 초기값이 파일을 쓰면(`var save = func(..) error { return os.WriteFile(..) }`) 그 기록이 그 변수의 자리에 붙습니다. 함수 자리와 같게 응답 검사가 `rt_write_file`을 허용하고 권한을 대조합니다(issue #55).
+- 런타임은 권한 인자를 Go의 `syscallMode`와 같게 시스템에 넘깁니다. 아래 9비트(0o777)와, Go의 `os.ModeSetuid`, `os.ModeSetgid`, `os.ModeSticky`(런타임의 `MODE_SETUID` 등)만 setuid·setgid·sticky 비트가 됩니다. 그래서 `os.WriteFile(p, d, 0o4755)`는 Go처럼 0755 파일을 만듭니다. 대조 표 `go_expected.go`의 `mode.*` 항목이 이것을 Go 1.27.5 결과와 맞춥니다.
 - 변환된 코드의 쓰기는 런타임의 `rt_write_file`, `rt_create`, `rt_open_file`, `rt_mkdir`, `rt_mkdir_all`로만 합니다. 원본에서 파일을 쓰지 않는 함수가 이것을 부르면 거절합니다.
 
 ## 뼈대 규칙

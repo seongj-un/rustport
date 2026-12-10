@@ -905,16 +905,19 @@ func (x *extractor) stdUse(p *pkg, f *file, se *ast.SelectorExpr) {
 }
 
 // calledHere: se is the function a call calls (not a value passed on).
+// The file's called expressions are collected once (issue #55: a walk of
+// the whole file for each os call was quadratic).
 func (x *extractor) calledHere(p *pkg, f *file, se *ast.SelectorExpr) bool {
-	called := false
-	ast.Inspect(f.ast, func(n ast.Node) bool {
-		if called {
-			return false
-		}
-		if call, ok := n.(*ast.CallExpr); ok && unparen(call.Fun) == se {
-			called = true
-		}
-		return true
-	})
-	return called
+	called, ok := x.called[f]
+	if !ok {
+		called = map[ast.Expr]bool{}
+		ast.Inspect(f.ast, func(n ast.Node) bool {
+			if call, ok := n.(*ast.CallExpr); ok {
+				called[unparen(call.Fun)] = true
+			}
+			return true
+		})
+		x.called[f] = called
+	}
+	return called[se]
 }
