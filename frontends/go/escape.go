@@ -356,17 +356,72 @@ func (x *extractor) receiverStays(fn *types.Func) bool {
 // receiver) v is may keep the address it is given past the call: some use
 // of v, or of an address into what v points at, does not stay
 // (addressStays), or a function literal that reads v goes where it may be
-// kept. A parameter whose body is not found, or that is passed back to
-// its own function (recursion), keeps it. Each parameter is checked once.
+// kept, or it lends the address to a parameter that keeps it. A parameter
+// whose body is not found keeps it. All parameters are judged together
+// once (computeKeeps); while their bodies are read, a parameter an address
+// is lent to is only noted.
 func (x *extractor) keepsParam(v *types.Var) bool {
-	if got, ok := x.keeps[v]; ok {
-		return got
+	if x.lending {
+		x.lentTo = append(x.lentTo, v)
+		return false
 	}
-	owner, ok := x.paramOwner()[v]
-	if !ok {
-		return true
+	if !x.keepsDone {
+		x.computeKeeps()
 	}
-	x.keeps[v] = true // while it is checked: a cycle keeps it
+	got, ok := x.keeps[v]
+	return !ok || got
+}
+
+// computeKeeps judges every parameter and receiver of the project's
+// functions as a fixed point (issue #67): first what each body does with
+// it by itself (paramKeepsDirectly), noting the parameters it lends the
+// address on to; then a parameter keeps it when it does so itself or lends
+// it, through any chain, to one that does or to one without a body. A
+// function that only passes the pointer back to itself (`fill(c, n-1)`)
+// keeps nothing: the old check took a parameter being checked as keeping,
+// which stopped every such recursion.
+func (x *extractor) computeKeeps() {
+	x.keepsDone = true
+	owners := x.paramOwner()
+	lends := map[*types.Var][]*types.Var{}
+	var keeping []*types.Var
+	for v, owner := range owners {
+		x.lending, x.lentTo = true, nil
+		kept := x.paramKeepsDirectly(v, owner)
+		x.lending = false
+		for _, w := range x.lentTo {
+			if _, ok := owners[w]; !ok {
+				kept = true
+			}
+		}
+		lends[v] = x.lentTo
+		x.keeps[v] = kept
+		if kept {
+			keeping = append(keeping, v)
+		}
+	}
+	lentBy := map[*types.Var][]*types.Var{}
+	for v, to := range lends {
+		for _, w := range to {
+			lentBy[w] = append(lentBy[w], v)
+		}
+	}
+	for len(keeping) > 0 {
+		w := keeping[len(keeping)-1]
+		keeping = keeping[:len(keeping)-1]
+		for _, v := range lentBy[w] {
+			if !x.keeps[v] {
+				x.keeps[v] = true
+				keeping = append(keeping, v)
+			}
+		}
+	}
+}
+
+// paramKeepsDirectly: the body of v's function keeps the address v holds
+// by itself (see keepsParam); lending it to another parameter is noted by
+// keepsParam meanwhile.
+func (x *extractor) paramKeepsDirectly(v *types.Var, owner funcDecl) bool {
 	info := owner.p.info
 	kept := false
 	litStays := map[*ast.FuncLit]bool{}
@@ -417,7 +472,6 @@ func (x *extractor) keepsParam(v *types.Var) bool {
 		}
 		return true
 	})
-	x.keeps[v] = kept
 	return kept
 }
 

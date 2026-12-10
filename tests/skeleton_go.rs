@@ -939,7 +939,8 @@ func main() {
 /// print `10 5`. So every address of a package variable, or of a part of
 /// one, stops unless it is only lent for a call (`checkAddresses`): bound
 /// to a local, put in a composite literal, kept by a project function or
-/// method, captured by a returned closure, passed back to its own function,
+/// method, captured by a returned closure, lent around a cycle of calls to
+/// a function that keeps it (`ping` and `pong`),
 /// given to a function value or an interface method, a method value, a
 /// parameter's method value or reslice returned (`bind`, `rest`), appended
 /// as an element, or converted to another slice type.
@@ -1079,11 +1080,22 @@ func kept() {
 
 import "fmt"
 
-func spin(q *int, n int) {
+var held *int
+
+func ping(q *int, n int) {
 	if n > 0 {
-		spin(q, n-1)
+		pong(q, n-1)
+	} else {
+		*q += 10
 	}
-	*q += n
+}
+
+func pong(q *int, n int) {
+	if n > 0 {
+		ping(q, n-1)
+	} else {
+		held = q
+	}
 }
 
 var w = 0
@@ -1107,7 +1119,7 @@ func (c *counter) Inc() { c.n++ }
 var ctr counter
 
 func handed() {
-	spin(&w, 2)
+	ping(&w, 2)
 	use := bump
 	use(&v)
 	var s setter = impl{}
@@ -1122,17 +1134,17 @@ func handed() {
     );
     assert_eq!(
         go_run(&src).0,
-        "5 5 8080 8080 [9 2 3] [9 2 3]\n3 [0 6 0 0] 7 8 9\n3 1 4 1\n1 [1 9 3] 5 [1 7]\n",
+        "5 5 8080 8080 [9 2 3] [9 2 3]\n3 [0 6 0 0] 7 8 9\n10 1 4 1\n1 [1 9 3] 5 [1 7]\n",
         "Go 1.27.5"
     );
     let program = extract_go(&src).unwrap();
     assert_eq!(
         sharing_stops(&program),
         [
-            ("handed.go", 33, ADDRESS_KEPT),
-            ("handed.go", 35, ADDRESS_KEPT),
-            ("handed.go", 37, ADDRESS_KEPT),
-            ("handed.go", 38, ADDRESS_KEPT),
+            ("handed.go", 44, ADDRESS_KEPT),
+            ("handed.go", 46, ADDRESS_KEPT),
+            ("handed.go", 48, ADDRESS_KEPT),
+            ("handed.go", 49, ADDRESS_KEPT),
             ("kept.go", 32, ADDRESS_KEPT),
             ("kept.go", 34, ADDRESS_KEPT),
             ("kept.go", 36, ADDRESS_KEPT),
@@ -1155,7 +1167,9 @@ func handed() {
 /// as a Rust borrow of the variable's state. A project function that reads
 /// through it (`sum(&items)`, Momus note 3), passes it on to one that
 /// writes a field (`fill` to `set`), sorts through it in a closure given
-/// to `sort.Slice`, or reslices it into itself (`s = s[1:]`); a method
+/// to `sort.Slice`, reslices it into itself (`s = s[1:]`), or passes it
+/// back to itself or around a cycle of calls that keep nothing (`fillN`,
+/// `even` and `odd`, issue #67: judged as a fixed point); a method
 /// called on the variable (`ctr.Twice` calls `c.Inc`); a standard function
 /// that keeps nothing (`utf8.EncodeRune`, `fmt.Println`, `copy`, a
 /// conversion to a string). `flag.StringVar` keeps the address it is given
@@ -1239,7 +1253,34 @@ var arr2 [2]int
 
 var text = [3]byte{'a', 'b', 'c'}
 
+type tally struct{ Count int }
+
+var tl tally
+
+func fillN(c *tally, n int) {
+	if n > 0 {
+		c.Count++
+		fillN(c, n-1)
+	}
+}
+
+func even(c *tally, n int) {
+	if n > 0 {
+		c.Count++
+		odd(c, n-1)
+	}
+}
+
+func odd(c *tally, n int) {
+	if n > 0 {
+		even(c, n-1)
+	}
+}
+
 func main() {
+	fillN(&tl, 3)
+	even(&tl, 4)
+	fmt.Println(tl.Count)
 	ctr.Inc()
 	ctr.Twice()
 	n := utf8.EncodeRune(buf[:], 'é')
@@ -1256,7 +1297,7 @@ func main() {
     );
     assert_eq!(
         go_run(&src).0,
-        "&{8080} port 8080\n6 3 2 [195 169 0 0] [4 3 2 1] zzz hi [7 0] 2 ab\n",
+        "5\n&{8080} port 8080\n6 3 2 [195 169 0 0] [4 3 2 1] zzz hi [7 0] 2 ab\n",
         "Go 1.27.5"
     );
     let program = extract_go(&src).unwrap();

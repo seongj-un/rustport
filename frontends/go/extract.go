@@ -38,10 +38,15 @@ type extractor struct {
 	// written holds varWritten per package variable: an initial value
 	// that shares another's asks again (sharesWritten).
 	written map[*types.Var]bool
-	// keeps holds keepsParam per parameter; owners the declaration of
-	// each parameter (paramOwner).
-	keeps  map[*types.Var]bool
-	owners map[*types.Var]funcDecl
+	// keeps holds keepsParam per parameter, all judged at once
+	// (computeKeeps, keepsDone); owners the declaration of each parameter
+	// (paramOwner). While computeKeeps reads a body (lending), the
+	// parameters an address is lent to are noted in lentTo.
+	keeps     map[*types.Var]bool
+	keepsDone bool
+	lending   bool
+	lentTo    []*types.Var
+	owners    map[*types.Var]funcDecl
 }
 
 func extract(src, goroot string) (*Program, error) {
