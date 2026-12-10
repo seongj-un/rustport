@@ -137,7 +137,13 @@ python3 -I src/skeleton/runtime_py/cpython_expected.py > src/skeleton/runtime_py
 - **float의 음수 자릿수 `round(1234.5, -2)`**: 런타임에 없습니다(정수의 `round(1234, -2)`만 있습니다). 모델이 직접 써야 합니다.
 - **`Path("foo.").suffix`**: 런타임은 3.12 규칙(`''`)을 따릅니다. 3.14는 `'.'`입니다.
 - **`csv` 리더의 복사**: Python에서는 같은 리더 객체를 함께 쓰지만, Rust에서 리더를 `clone()`하면 스트림은 함께 쓰고 읽은 위치(`line_num`)는 따로 셉니다. 리더를 필드로 둔 클래스가 `Clone`을 받기 위한 것이라, 생성 코드는 리더를 복사하지 않아야 합니다.
-- `math`, `re`, `itertools`, `functools`에는 런타임 래퍼가 없습니다. 모델이 Rust 표준 라이브러리와 `regex`로 씁니다. `regex`는 되돌아보기와 역참조를 지원하지 않습니다.
+- `math`, `re`, `itertools`, `functools`에는 런타임 래퍼가 없습니다. 모델이 Rust 표준 라이브러리와 `regex`로 씁니다.
+- `re`(issue #50): `regex` 크레이트는 Python과 문법이 다르고, `$`는 끝 줄바꿈 앞에서 맞지 않습니다. 그래서 프런트엔드가 `re.compile`, `search`, `match`, `fullmatch`, `findall`, `finditer`, `split`, `sub`, `subn`의 패턴을 보고, 다음은 v1 밖으로 표시해 모델 호출 전에 멈춥니다.
+  - 실행 중 정해지는 패턴(인자, 파일 내용, 매개변수)과 실행 중 정해지는 flags. 패턴은 문자열 리터럴, `+`, 모듈에서 한 번만 묶은 상수, `re.escape(...)` 부분(f-string 안 포함)만 고정된 것으로 봅니다.
+  - 고정된 패턴 중 앞보기·뒤보기, 역참조, 조건 그룹, 원자 그룹, 소유 반복이 있는 것(`regex`에 없음)
+  - Python이 거절하는 패턴(`(?<n>x)` 등). `regex`는 받아들일 수 있어서, 원본에서 오류인 패턴이 변환본에서 동작하게 됩니다.
+  - MULTILINE이 아닌 `$`. Python의 `$`는 끝 줄바꿈 하나 앞에서도 맞습니다. 문자열 끝만 뜻한다면 원본에서 `\Z`를, 줄 끝이면 MULTILINE을 쓰면 변환됩니다(둘 다 `regex`에서 같게 씁니다).
+  - 남는 차이(멈추지 않음): `\w`, `\s`, `\b`가 드문 문자에서 다릅니다(Python의 `\s`는 `\x1c`~`\x1f`를 포함하고, `\w`는 `①` 같은 숫자 문자를 포함하며 결합 문자는 포함하지 않습니다).
 - **`math` 정의역 밖 값의 `ValueError` 문구는 Python 버전마다 다릅니다**(issue #27의 3번). 이 서버의 CPython 3.14.9와 3.12.3에서 확인했습니다.
 
   | 호출 | 3.14 | 3.12 |

@@ -14,8 +14,14 @@ reported in `notes`. Constructs outside the v1 range are listed in
 import ast
 import json
 import os
+import re
 import sys
 import symtable
+
+try:
+    from re import _constants as REGEX_CONSTANTS, _parser as REGEX_PARSER
+except ImportError:  # Python before 3.11
+    import sre_constants as REGEX_CONSTANTS, sre_parse as REGEX_PARSER
 
 SCHEMA_VERSION = 2
 EXCERPT_CHARS = 120
@@ -135,6 +141,52 @@ RAISING_METHODS = {
 # marked unsupported with this construct, and convert stops before any
 # model call. Path methods count only on a receiver known to be a Path.
 FILE_OPERATION_OUTSIDE_V1 = "file operation outside the v1 range"
+
+# Issue #50: `re` calls the regex crate cannot match like Python.
+REGEX_OUTSIDE_V1 = "regular expression outside the v1 range"
+# `re` functions that take a pattern, and the position of their `flags`.
+REGEX_FLAGS_AT = {
+    "compile": 1, "search": 2, "match": 2, "fullmatch": 2, "findall": 2,
+    "finditer": 2, "split": 3, "sub": 4, "subn": 4,
+}
+
+
+def regex_difference(text, flags):
+    """Why the regex crate cannot match pattern `text` like Python, or
+    None: Python refuses it, it uses what the crate lacks, or a `$` that is
+    not MULTILINE (Python's matches before a final newline too)."""
+    try:
+        parsed = REGEX_PARSER.parse(text, flags)
+    except re.error as exc:
+        return f"a pattern Python refuses ({exc.msg})"
+    c = REGEX_CONSTANTS
+    lacking = {
+        c.ASSERT: "lookaround", c.ASSERT_NOT: "lookaround",
+        c.GROUPREF: "backreference", c.GROUPREF_EXISTS: "conditional group",
+    }
+    for name, why in (("ATOMIC_GROUP", "atomic group"), ("POSSESSIVE_REPEAT", "possessive repeat")):
+        if hasattr(c, name):
+            lacking[getattr(c, name)] = why
+
+    def walk(items, multiline):
+        for op, av in items:
+            if op in lacking:
+                return lacking[op]
+            if op == c.AT and av == c.AT_END and not multiline:
+                return "$ without MULTILINE"
+            why = None
+            if op == c.SUBPATTERN:
+                _, add, delete, sub = av
+                why = walk(sub, bool((multiline or add & re.M) and not delete & re.M))
+            elif op == c.BRANCH:
+                why = next((w for w in (walk(alt, multiline) for alt in av[1]) if w), None)
+            elif op in (c.MAX_REPEAT, c.MIN_REPEAT):
+                why = walk(av[2], multiline)
+            if why:
+                return why
+        return None
+
+    return walk(parsed, bool(parsed.state.flags & re.M))
 PATH_CHANGES_OUTSIDE_V1 = {
     "unlink", "rmdir", "rename", "replace", "touch", "write_bytes", "symlink_to", "hardlink_to", "chmod", "lchmod",
 }
@@ -408,6 +460,91 @@ class Program:
         entry = {"file": rel, "line": line, "column": col, "construct": construct, "excerpt": excerpt}
         if entry not in self.unsupported:
             self.unsupported.append(entry)
+
+    def check_regex(self, rel, call, scope):
+        """Marks a `re` call whose pattern the converted code cannot match
+        like Python (issue #50): the model writes the regex crate, whose
+        syntax and `$` differ. Stops on a pattern chosen at run time (an
+        argument, a file's text: it would be read as regex syntax), on
+        flags chosen at run time, and on a fixed pattern that uses what the
+        regex crate lacks (lookaround, backreferences, conditionals, atomic
+        groups, possessive repeats), that Python itself refuses (the regex
+        crate may accept it, `(?<n>x)`), or whose `$` is not MULTILINE
+        (Python's also matches before a final newline; the crate's does
+        not). `re.escape(...)` parts are literal text in both."""
+        found = scope.dotted(call.func)
+        if not (found and found[0] == "std" and found[1] == "re" and found[2] in REGEX_FLAGS_AT):
+            return
+        name = found[2]
+        args = list(call.args)
+        pattern = args[0] if args else next((k.value for k in call.keywords if k.arg == "pattern"), None)
+        flags_at = REGEX_FLAGS_AT[name]
+        flags = args[flags_at] if len(args) > flags_at else next((k.value for k in call.keywords if k.arg == "flags"), None)
+        if pattern is None:
+            return
+        text = self.static_pattern(rel, pattern, scope, 0)
+        if text is None:
+            self.mark_unsupported(rel, call, f"{REGEX_OUTSIDE_V1}: pattern chosen at run time (re.{name})")
+            return
+        value = 0 if flags is None else self.static_flags(flags, scope)
+        if value is None:
+            self.mark_unsupported(rel, call, f"{REGEX_OUTSIDE_V1}: flags chosen at run time (re.{name})")
+            return
+        why = regex_difference(text, value)
+        if why:
+            self.mark_unsupported(rel, call, f"{REGEX_OUTSIDE_V1}: {why} (re.{name})")
+
+    def static_pattern(self, rel, node, scope, depth):
+        """The text of a pattern fixed in the source (literals, `+`,
+        f-strings and `re.escape(...)` parts as a placeholder letter, a
+        module constant bound once to one), or None."""
+        if depth > 8:
+            return None
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return node.value
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            left = self.static_pattern(rel, node.left, scope, depth + 1)
+            right = self.static_pattern(rel, node.right, scope, depth + 1)
+            return None if left is None or right is None else left + right
+        if isinstance(node, ast.Call) and scope.dotted(node.func) == ("std", "re", "escape"):
+            return "x"
+        if isinstance(node, ast.JoinedStr):
+            parts = []
+            for value in node.values:
+                if isinstance(value, ast.FormattedValue):
+                    if value.conversion != -1 or value.format_spec is not None:
+                        return None
+                    inner = self.static_pattern(rel, value.value, scope, depth + 1)
+                    if inner != "x" or not isinstance(value.value, ast.Call):
+                        return None
+                    parts.append(inner)
+                else:
+                    parts.append(value.value)
+            return "".join(parts)
+        if isinstance(node, ast.Name):
+            bound = [
+                stmt.value for stmt in self.trees[rel].body
+                if isinstance(stmt, (ast.Assign, ast.AnnAssign)) and stmt.value is not None
+                and any(isinstance(t, ast.Name) and t.id == node.id for t in (stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]))
+            ]
+            if len(bound) == 1 and node.id in self.top_names(rel):
+                return self.static_pattern(rel, bound[0], scope, depth + 1)
+        return None
+
+    def static_flags(self, node, scope):
+        """The value of `re` flags fixed in the source (`re.M | re.I`,
+        `0`), or None."""
+        if isinstance(node, ast.Constant) and type(node.value) is int:
+            return node.value
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+            left, right = self.static_flags(node.left, scope), self.static_flags(node.right, scope)
+            return None if left is None or right is None else left | right
+        found = scope.dotted(node)
+        if found and found[0] == "std" and found[1] in ("re", "re.RegexFlag"):
+            flag = getattr(re, found[2], None)
+            if isinstance(flag, re.RegexFlag):
+                return int(flag)
+        return None
 
     def top_names(self, rel):
         """Names module `rel` binds in its own top-level code (definitions,
@@ -932,6 +1069,7 @@ class Extractor:
                 what = file_operation_outside_v1(node, scope, is_path)
                 if what is not None:
                     self.program.mark_unsupported(rel, node, f"{FILE_OPERATION_OUTSIDE_V1} ({what})")
+                self.program.check_regex(rel, node, scope)
             for child in ast.iter_child_nodes(node):
                 calls(child)
 
@@ -1846,6 +1984,7 @@ class Analyzer:
         what = file_operation_outside_v1(node, self.scope, self.is_path)
         if what is not None:
             self.program.mark_unsupported(self.unit.rel, node, f"{FILE_OPERATION_OUTSIDE_V1} ({what})")
+        self.program.check_regex(self.unit.rel, node, self.scope)
 
     def note_local(self, target, value, annotation=None):
         """Records the class of a local from `x = Cls(...)` or `x: Cls`,

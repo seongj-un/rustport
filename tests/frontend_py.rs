@@ -708,6 +708,65 @@ fn a_type_alias_hint_matches_what_it_names() {
     assert!(differ[0].contains("매개변수 n"), "{differ:?}");
 }
 
+/// Issue #50: the model writes the regex crate, whose syntax and `$`
+/// differ from Python's `re`. A pattern chosen at run time, flags chosen
+/// at run time, and a fixed pattern with lookaround, a backreference, a
+/// `$` that is not MULTILINE, or that Python refuses stop the conversion;
+/// fixed patterns without them (also with `re.escape` parts, MULTILINE,
+/// `\Z`) pass.
+#[test]
+fn regular_expressions_the_regex_crate_cannot_match_stop() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir(&src).unwrap();
+    let lines = [
+        "import re",
+        "import sys",
+        "",
+        "PAIR = r\"(\\w+) \\1\"",
+        "WORD = r\"\\w+\\Z\"",
+        "",
+        "",
+        "def main(word: str, s: str, flags: int) -> None:",
+        "    print(re.compile(sys.argv[1]))",
+        "    print(re.search(r\"end$\", s))",
+        "    print(re.search(r\"end$\", s, re.M | re.I))",
+        "    print(re.search(r\"(?m)end$\", s))",
+        "    print(re.match(r\"^(?!no)\\w+\", s))",
+        "    print(re.compile(r\"(?<n>x)\"))",
+        "    print(re.sub(re.escape(word) + r\"\\b\", \"\", s))",
+        "    print(re.findall(f\"^{re.escape(word)}\\\\Z\", s))",
+        "    print(re.compile(PAIR))",
+        "    print(re.split(r\",\", s, 0, flags))",
+        "    print(re.fullmatch(WORD, s), re.findall(pattern=r\"(?:a|b$)\", string=s))",
+        "",
+        "",
+        "if __name__ == \"__main__\":",
+        "    main(sys.argv[1], sys.argv[2], 0)",
+    ];
+    fs::write(src.join("main.py"), lines.join("\n") + "\n").unwrap();
+    let program = extract_py(&src, None).unwrap_or_else(|e| panic!("{e:?}"));
+    let got: Vec<String> = program
+        .unsupported
+        .iter()
+        .filter(|u| u.construct.starts_with("regular expression"))
+        .map(|u| format!("{} {}", u.line, u.construct))
+        .collect();
+    let why = "regular expression outside the v1 range";
+    assert_eq!(
+        got,
+        [
+            format!("9 {why}: pattern chosen at run time (re.compile)"),
+            format!("10 {why}: $ without MULTILINE (re.search)"),
+            format!("13 {why}: lookaround (re.match)"),
+            format!("14 {why}: a pattern Python refuses (unknown extension ?<n) (re.compile)"),
+            format!("17 {why}: backreference (re.compile)"),
+            format!("18 {why}: flags chosen at run time (re.split)"),
+            format!("19 {why}: $ without MULTILINE (re.findall)"),
+        ]
+    );
+}
+
 /// Issue #53: `from pkg import mod` imports the submodule `pkg/mod.py`
 /// when `pkg/__init__.py` does not bind `mod` itself (Python looks at the
 /// package's names first), like `import pkg.mod as mod`: the skeleton
