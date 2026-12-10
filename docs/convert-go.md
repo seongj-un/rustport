@@ -158,5 +158,7 @@ GOTOOLCHAIN=local GOPROXY=off CGO_ENABLED=0 GOWORK=off go run <저장소>/src/sk
 - `tests/frontend_go.rs`: invstock을 읽은 IR, 파일 권한 기록, 범위 밖 구문 목록, 링크·타입 오류·`go.mod` 없음
 - `tests/skeleton_go.rs`: invstock 뼈대의 타입과 시그니처, 인터페이스·포인터·`init` 규칙
 - `src/skeleton/runtime_go/tests.rs`(lib 시험 `runtime_go`): Go 1.27.5 출력 대조 표
-- `tests/samples.rs`: invstock은 손으로 쓴 `reference-rust`가 없는 유일한 샘플입니다(`WITHOUT_REFERENCE`). 4단계 B에서 변환 결과로 비교합니다. 다른 샘플은 reference가 없으면 실패합니다. 한글 입력 케이스는 `hangul-items`입니다. Go의 `%-*s`는 폭을 문자 수로 셉니다. 이름을 자르는 `name[:t.Width-1]`은 바이트로 자르므로, 케이스의 한글 이름은 열 폭보다 짧게 둡니다(긴 한글 이름은 글자 중간에서 잘려 출력이 UTF-8이 아니게 됩니다).
-- CI: Go 1.27.5를 설치하고, `record --check`로 invstock 30케이스를 확인하며, `convert --skeleton-only`로 invstock 뼈대를 `cargo check`합니다.
+- `tests/samples.rs`: invstock은 손으로 쓴 `reference-rust`가 없는 유일한 샘플입니다(`WITHOUT_REFERENCE`). 대신 녹화로 재현한 변환 결과를 비교합니다(아래 `tests/convert.rs`). 다른 샘플은 reference가 없으면 실패합니다. 한글 입력 케이스는 `hangul-items`입니다. Go의 `%-*s`는 폭을 문자 수로 셉니다. 이름을 자르는 `name[:t.Width-1]`은 바이트로 자르므로, 케이스의 한글 이름은 열 폭보다 짧게 둡니다(긴 한글 이름은 글자 중간에서 잘려 출력이 UTF-8이 아니게 됩니다).
+- `tests/fill_go.rs`: Go 프롬프트(시스템 규칙, 런타임 개요, 패키지의 모든 파일)와 응답 검사의 Go 규칙(표준 입출력, `std::process`, `rt_` 이름, 권한 대조, 트레이트 블록), n=2000 시간 시험
+- `tests/convert.rs`: 범위 밖 구문이 모델 호출 전에 멈추는 것, 그리고 `tests/replay/go-invstock`(4단계 B의 실제 변환 녹화, LLM 호출 3회)을 재현해 invstock 31케이스를 모두 통과하는 것
+- CI: Go 1.27.5를 설치하고, `record --check`로 invstock 케이스를 확인하며, 녹화로 재현한 invstock 변환을 `compare`하고, `convert --skeleton-only`로 invstock 뼈대를 `cargo check`합니다.

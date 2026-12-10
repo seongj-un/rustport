@@ -120,6 +120,11 @@ jobs:
       # compile; no model call.
       - name: rustport convert --skeleton-only (c/wordstat)
         run: target/debug/rustport convert samples/c/wordstat --out "$RUNNER_TEMP/wordstat-skeleton" --skeleton-only --target-dir target/convert
+      # The recorded real Go conversion (stage 4B), replayed the same way.
+      - name: rustport convert --replay (go/invstock)
+        run: |
+          target/debug/rustport convert samples/go/invstock --out "$RUNNER_TEMP/invstock-rs" --replay tests/replay/go-invstock --target-dir target/convert
+          target/debug/rustport compare samples/go/invstock --rust "$RUNNER_TEMP/invstock-rs" --target-dir target/convert
       # The Go skeleton of invstock (the Go frontend's IR, the Go rules
       # and runtime), every body todo!(), must compile; no model call.
       - name: rustport convert --skeleton-only (go/invstock)

@@ -1005,6 +1005,99 @@ fn go_constructs_outside_the_range_stop_before_any_model_call() {
     );
 }
 
+/// The recorded real conversion of the Go sample (stage 4B): replayed, it
+/// makes a safe crate that passes every case with no hand edits, and the
+/// code the model wrote reaches output, exit and files only through the
+/// runtime. Needs Go 1.27, as the Go frontend does.
+#[test]
+fn the_recorded_go_conversion_replays_and_passes_every_case() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    // invstock has no reference crate to mark (`WITHOUT_REFERENCE`).
+    let sample = dir.path().join("invstock");
+    copy_dir(&repo().join("samples/go/invstock"), &sample);
+    let out = dir.path().join("invstock-rs");
+    let target = shared_target("convert-replay");
+    let run = rustport()
+        .arg("convert")
+        .arg(&sample)
+        .arg("--out")
+        .arg(&out)
+        .arg("--replay")
+        .arg(repo().join("tests/replay/go-invstock"))
+        .arg("--target-dir")
+        .arg(&target)
+        .output()
+        .unwrap();
+    let report_text = fs::read_to_string(out.join("rustport-report.json")).unwrap_or_default();
+    assert!(
+        run.status.success(),
+        "{}\n{}\n{report_text}",
+        stdout_text(&run),
+        stderr_text(&run)
+    );
+    let report: serde_json::Value = serde_json::from_str(&report_text).unwrap();
+    let cases = fs::read_dir(repo().join("samples/go/invstock/cases"))
+        .unwrap()
+        .filter(|e| e.as_ref().unwrap().path().is_dir())
+        .count();
+    assert_eq!(report["complete"], true);
+    assert_eq!(report["compare"]["passed"], cases);
+    assert_eq!(report["compare"]["total"], cases);
+    assert_eq!(report["unsafe_count"], 0);
+    assert_eq!(report["counts"]["failed"], 0);
+    assert_eq!(report["llm"]["replay"], true);
+    let calls = report["llm"]["calls"].as_u64().unwrap();
+    assert!(calls > 0 && calls <= 40, "{calls}");
+    let compare = rustport()
+        .arg("compare")
+        .arg(&sample)
+        .arg("--rust")
+        .arg(&out)
+        .arg("--target-dir")
+        .arg(&target)
+        .output()
+        .unwrap();
+    assert!(
+        compare.status.success(),
+        "{}\n{}",
+        stdout_text(&compare),
+        stderr_text(&compare)
+    );
+    assert!(stdout_text(&compare).contains(&format!("결과: {cases}/{cases} 통과")));
+    // The runtime is the fixed files; the code the model wrote runs no
+    // program, defines no macro, includes no file, uses no unsafe and
+    // reaches files and the standard streams only through the runtime.
+    for (path, text) in rustport::skeleton::RUNTIME_GO {
+        assert_eq!(&fs::read_to_string(out.join(path)).unwrap(), text, "{path}");
+    }
+    let main = fs::read_to_string(out.join("src/main.rs")).unwrap();
+    assert!(main.contains("#![forbid(unsafe_code)]"));
+    for name in ["main_go.rs", "stock.rs", "report.rs"] {
+        let code = fs::read_to_string(out.join("src").join(name)).unwrap();
+        for word in [
+            "process",
+            "Command",
+            "macro_rules",
+            "include",
+            "unsafe",
+            "extern",
+            "std::fs",
+            "std::io::std",
+        ] {
+            assert!(!code.contains(word), "{word} in {name}");
+        }
+        // Only the runtime's go::println! and go::fprintln!.
+        for (i, _) in code.match_indices("println!") {
+            let before = &code[..i];
+            assert!(
+                before.ends_with("go::") || before.ends_with("go::f"),
+                "a std printing macro in {name}"
+            );
+        }
+    }
+}
+
 #[test]
 fn the_ledger_skeleton_passes_cargo_check() {
     let _serial = serial();
