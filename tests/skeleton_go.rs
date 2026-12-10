@@ -1066,6 +1066,8 @@ var arrayOf = [2]int([]int{1, 2})
 
 var same = any(1) == any(2)
 
+var boxed = struct{ v any }{1} == struct{ v any }{2}
+
 var half = 1.0 / float64(len([]int{1}))
 
 var total = len([]int{1, 2}) + 3
@@ -1075,14 +1077,14 @@ var label = string(rune(65 + len([]int{1})))
 var pair = struct{ a, b int }{1, len([]int{})}
 
 func main() {
-	fmt.Println(asserted, picked, ratio, shifted, arrayOf, same, half, total, label, pair)
+	fmt.Println(asserted, picked, ratio, shifted, arrayOf, same, boxed, half, total, label, pair)
 }
 "#,
         )],
     );
     assert_eq!(
         go_run(&src).0,
-        "s 2 10 2 [1 2] false 1 5 B {1 0}\n",
+        "s 2 10 2 [1 2] false false 1 5 B {1 0}\n",
         "Go 1.27.5"
     );
     let program = extract_go(&src).unwrap();
@@ -1099,6 +1101,7 @@ func main() {
             ("shifted", false),
             ("arrayOf", false),
             ("same", false),
+            ("boxed", false),
             ("half", true),
             ("total", true),
             ("label", true),
