@@ -23,10 +23,16 @@
 #![allow(clippy::collapsible_if)]
 
 pub mod bufio;
+pub mod cmp;
 pub mod errors;
+pub mod flag;
 pub mod fmt;
 pub mod io;
+pub mod maps;
+pub mod math;
 pub mod os;
+pub mod slices;
+pub mod sort;
 pub mod strconv;
 pub mod strings;
 pub mod tables;
