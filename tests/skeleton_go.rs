@@ -1302,6 +1302,90 @@ func main() {
     );
 }
 
+/// Review of PR #66, round 2 (Momus recommended 1, Argus note 1): a
+/// standard function writes into a slice or map only where the runtime
+/// takes it as `&mut` (sorting, `utf8.EncodeRune`, a file's `Read`), so
+/// handing one to `strings.Join` or `fmt.Println` changes nothing: a
+/// variable sharing it with another converts (`tags`, `cfg`, `commands`).
+/// `sort.Ints(nums)` writes, so `sorted`, which shares `nums`, stops.
+#[test]
+fn slices_only_read_by_standard_functions_are_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    write_project(
+        &src,
+        &[(
+            "main.go",
+            r#"package main
+
+import (
+	"fmt"
+	"sort"
+	"strings"
+)
+
+var defaultTags = []string{"x", "y"}
+
+var tags = defaultTags
+
+type Config struct {
+	Name  string
+	Paths []string
+}
+
+var defaultPaths = []string{"/etc", "/usr"}
+
+var cfg = Config{Name: "app", Paths: defaultPaths}
+
+var aliases = map[string]string{"ls": "list"}
+
+var commands = map[string]map[string]string{"main": aliases}
+
+var nums = []int{3, 1, 2}
+
+var sorted = nums
+
+func main() {
+	fmt.Println(strings.Join(tags, ","), len(defaultTags))
+	fmt.Println(cfg.Name, strings.Join(cfg.Paths, ":"))
+	fmt.Println(commands["main"]["ls"], aliases)
+	sort.Ints(nums)
+	fmt.Println(sorted)
+}
+"#,
+        )],
+    );
+    assert_eq!(
+        go_run(&src).0,
+        "x,y 2\napp /etc:/usr\nlist map[ls:list]\n[1 2 3]\n",
+        "Go 1.27.5"
+    );
+    let program = extract_go(&src).unwrap();
+    assert_eq!(
+        sharing_stops(&program),
+        [("main.go", 28, SHARES_CHANGED)],
+        "{:?}",
+        program.unsupported
+    );
+    let changed: Vec<(&str, bool)> = var_kinds(&program, "main.go")
+        .into_iter()
+        .map(|(name, mutated, _, _)| (name, mutated))
+        .collect();
+    assert_eq!(
+        changed,
+        [
+            ("defaultTags", false),
+            ("tags", false),
+            ("defaultPaths", false),
+            ("cfg", false),
+            ("aliases", false),
+            ("commands", false),
+            ("nums", true),
+            ("sorted", false),
+        ]
+    );
+}
+
 /// Review of PR #66 (Momus, recommended 1 and 2): slicing an array takes
 /// its address, so the array a slice given to `utf8.EncodeRune` writes
 /// into is changed (a slice that is returned or put in a struct stops:

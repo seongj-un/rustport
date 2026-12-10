@@ -27,11 +27,13 @@ type useFlags struct {
 	returned, stored bool
 	// addressed: `&p`, `&p[i]`, or an array sliced (`p[:]`).
 	addressed bool
-	// passed: a slice or map given to a function the analysis does not
-	// read (a standard one, a function value, a conversion), which may
-	// write into it (`utf8.EncodeRune(buf, r)`); only a package variable
-	// counts it as changed (varWritten), so parameter types stay as they
-	// are (review of PR #66).
+	// passed: a slice or map given where the analysis cannot see what is
+	// done with it (a function value, an interface method, a conversion
+	// to another slice or map type) or to a standard function that keeps
+	// it (keepsArgs), which may write into it later; only a package
+	// variable counts it as changed (varWritten), so parameter types stay
+	// as they are (review of PR #66). A standard function that writes
+	// into it now is in mutatingStd.
 	passed bool
 	// nilCheck: compared with nil.
 	nilCheck bool
@@ -55,11 +57,16 @@ func (f *useFlags) merge(o useFlags) {
 	f.nilCheck = f.nilCheck || o.nilCheck
 }
 
-// mutatingStd are standard functions that change their first argument.
+// mutatingStd are the standard functions that change their first
+// argument, by stdKey: the ones the runtime takes as `&mut [T]` (sorting,
+// reversing, `utf8.EncodeRune`, a file's `Read`). Any other supported
+// standard function only reads a slice or map it is given (review of PR
+// #66: counting every one as a write stopped `strings.Join(tags, ",")`).
 var mutatingStd = map[string]bool{
 	"sort.Strings": true, "sort.Ints": true, "sort.Float64s": true, "sort.Slice": true,
 	"sort.SliceStable": true, "sort.Sort": true, "sort.Stable": true, "slices.Sort": true,
 	"slices.SortFunc": true, "slices.SortStableFunc": true, "slices.Reverse": true,
+	"unicode/utf8.EncodeRune": true, "os.File.Read": true,
 }
 
 type funcDecl struct {
@@ -368,6 +375,14 @@ func (x *extractor) argUse(call *ast.CallExpr, k int, inside bool, info *types.I
 			shared = true
 		}
 	}
+	if tv, ok := info.Types[call.Fun]; ok && tv.IsType() {
+		// A conversion to a string copies; to another slice or map type
+		// it shares.
+		if b, ok := tv.Type.Underlying().(*types.Basic); !ok || b.Info()&types.IsString == 0 {
+			f.passed = f.passed || shared
+		}
+		return
+	}
 	callee := calleeOf(call, info)
 	if callee == nil {
 		f.passed = f.passed || shared
@@ -378,10 +393,13 @@ func (x *extractor) argUse(call *ast.CallExpr, k int, inside bool, info *types.I
 		f.passed = f.passed || shared
 	}
 	if x.stdPkg(callee.Pkg()) {
-		if k == 0 && mutatingStd[callee.Pkg().Path()+"."+callee.Name()] {
+		key := stdKey(callee)
+		if k == 0 && mutatingStd[key] {
 			f.mutated = true
 		}
-		f.passed = f.passed || shared
+		if keepsArgs[key] {
+			f.passed = f.passed || shared
+		}
 		return
 	}
 	sig, ok := callee.Type().(*types.Signature)
