@@ -1307,7 +1307,10 @@ func main() {
 /// takes it as `&mut` (sorting, `utf8.EncodeRune`, a file's `Read`), so
 /// handing one to `strings.Join` or `fmt.Println` changes nothing: a
 /// variable sharing it with another converts (`tags`, `cfg`, `commands`).
-/// `sort.Ints(nums)` writes, so `sorted`, which shares `nums`, stops.
+/// `sort.Ints(nums)` writes, so `sorted`, which shares `nums`, stops; so
+/// does `shown`, since a conversion to another slice type (`byLen(words)`
+/// given to `sort.Sort`) shares it. A conversion to a string copies
+/// (`string(raw)`), so `copied` converts.
 #[test]
 fn slices_only_read_by_standard_functions_are_unchanged() {
     let dir = tempfile::tempdir().unwrap();
@@ -1345,25 +1348,46 @@ var nums = []int{3, 1, 2}
 
 var sorted = nums
 
+type byLen []string
+
+func (b byLen) Len() int { return len(b) }
+
+func (b byLen) Less(i, j int) bool { return len(b[i]) < len(b[j]) }
+
+func (b byLen) Swap(i, j int) { b[i], b[j] = b[j], b[i] }
+
+var words = []string{"ccc", "a", "bb"}
+
+var shown = words
+
+var raw = []byte("hi")
+
+var copied = raw
+
 func main() {
 	fmt.Println(strings.Join(tags, ","), len(defaultTags))
 	fmt.Println(cfg.Name, strings.Join(cfg.Paths, ":"))
 	fmt.Println(commands["main"]["ls"], aliases)
 	sort.Ints(nums)
 	fmt.Println(sorted)
+	sort.Sort(byLen(words))
+	fmt.Println(shown, string(raw), copied)
 }
 "#,
         )],
     );
     assert_eq!(
         go_run(&src).0,
-        "x,y 2\napp /etc:/usr\nlist map[ls:list]\n[1 2 3]\n",
+        "x,y 2\napp /etc:/usr\nlist map[ls:list]\n[1 2 3]\n[a bb ccc] hi [104 105]\n",
         "Go 1.27.5"
     );
     let program = extract_go(&src).unwrap();
     assert_eq!(
         sharing_stops(&program),
-        [("main.go", 28, SHARES_CHANGED)],
+        [
+            ("main.go", 28, SHARES_CHANGED),
+            ("main.go", 40, SHARES_CHANGED)
+        ],
         "{:?}",
         program.unsupported
     );
@@ -1382,6 +1406,10 @@ func main() {
             ("commands", false),
             ("nums", true),
             ("sorted", false),
+            ("words", true),
+            ("shown", false),
+            ("raw", false),
+            ("copied", false),
         ]
     );
 }
