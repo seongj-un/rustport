@@ -18,6 +18,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use proc_macro2::{Delimiter, Spacing, TokenStream, TokenTree};
 use quote::ToTokens;
 use syn::ext::IdentExt;
+use syn::parse::Parser;
 
 use crate::crate_check::{self, ALLOWED_CRATES, ALLOWED_PROCESS_ITEMS};
 use crate::skeleton::{
@@ -187,6 +188,23 @@ pub struct Ask<'a> {
 pub fn read(ask: &Ask<'_>, text: &str) -> Answer {
     let mut answer = Answer::default();
     let found = blocks(text);
+    let mut skeleton_types: BTreeSet<String> = ask
+        .skeleton
+        .slots
+        .iter()
+        .filter_map(|s| s.owner.as_deref())
+        .map(|o| o.split_once(" for ").map_or(o, |(_, ty)| ty).to_string())
+        .collect();
+    for module in &ask.skeleton.modules {
+        if let Ok(header) = syn::parse_file(&module.header) {
+            skeleton_types.extend(header.items.iter().filter_map(|item| match item {
+                syn::Item::Struct(s) => Some(s.ident.to_string()),
+                syn::Item::Enum(e) => Some(e.ident.to_string()),
+                syn::Item::Type(t) => Some(t.ident.to_string()),
+                _ => None,
+            }));
+        }
+    }
     if found.is_empty() {
         answer.problems.push(Problem {
             id: None,
@@ -249,6 +267,18 @@ pub fn read(ask: &Ask<'_>, text: &str) -> Answer {
                     .filter_map(|(_, l)| use_leaf_name(l))
                     .collect(),
             ),
+            skeleton_types: &skeleton_types,
+            own_types: file
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    syn::Item::Struct(s) => Some(s.ident.to_string()),
+                    syn::Item::Enum(e) => Some(e.ident.to_string()),
+                    syn::Item::Type(t) => Some(t.ident.to_string()),
+                    syn::Item::Union(u) => Some(u.ident.to_string()),
+                    _ => None,
+                })
+                .collect(),
         };
         for item in &file.items {
             reader.item(item, &mut answer);
@@ -498,6 +528,11 @@ struct Reader<'a> {
     table: SlotTable<'a>,
     /// The names the answer's `use` lines bring into this module so far.
     imported: RefCell<BTreeSet<String>>,
+    /// The types of every module of the skeleton: those the headers
+    /// declare and the slot owners'.
+    skeleton_types: &'a BTreeSet<String>,
+    /// The types the answer's code block declares.
+    own_types: BTreeSet<String>,
 }
 
 impl Reader<'_> {
@@ -556,7 +591,12 @@ impl Reader<'_> {
         match item {
             syn::Item::Use(u) => {
                 // `check` runs `use_problems` on every `use`, this one too.
-                let problems = self.check(u.to_token_stream(), self.module_writes());
+                let writes = if self.module_writes() {
+                    Writes::Allowed
+                } else {
+                    Writes::NotInOriginal
+                };
+                let problems = self.check(u.to_token_stream(), writes);
                 if problems.is_empty() {
                     // One line per imported name; names the module already
                     // has (the skeleton's imports, its own items) are left
@@ -640,7 +680,7 @@ impl Reader<'_> {
             ));
             return;
         }
-        let problems = self.check(tokens.clone(), self.module_writes());
+        let problems = self.check(tokens.clone(), Writes::Helper);
         if !problems.is_empty() {
             for message in problems {
                 answer.problems.push(Problem {
@@ -662,9 +702,26 @@ impl Reader<'_> {
             }
             _ => None,
         };
+        // Issue #69: the type, past references and parentheses, is one
+        // name; a path (`impl Drop for crate::report::Text`) adds to
+        // another module's type, which no check here sees.
+        let Ok(base_name) = impl_type_name(&imp.self_ty) else {
+            answer.problems.push(Problem {
+                id: None,
+                message: format!(
+                    "impl 블록의 타입은 경로 없이 이름 하나로 써야 합니다(다른 모듈의 타입에는 구현을 더할 수 없습니다): impl .. for {}",
+                    imp.self_ty.to_token_stream()
+                ),
+            });
+            return;
+        };
         let known = self_name.as_ref().is_some_and(|name| {
             self.table.owners.contains(name.as_str()) || self.table.declared.contains(name)
         });
+        // A skeleton type of another module, imported by its name.
+        let skeleton_type = base_name
+            .as_ref()
+            .is_some_and(|n| self.skeleton_types.contains(n) && !self.own_types.contains(n));
         // Go: the methods a type has for a project interface are slots in
         // the skeleton's `impl Trait for Type` block (the slot's owner is
         // that block, `Formatter for Text`).
@@ -690,7 +747,7 @@ impl Reader<'_> {
                 ),
                 None => format!("impl {ty}"),
             };
-            if imp.trait_.is_some() && known {
+            if imp.trait_.is_some() && (known || skeleton_type) {
                 answer.problems.push(Problem {
                     id: None,
                     message: format!(
@@ -716,7 +773,7 @@ impl Reader<'_> {
                 Some(slot) => self.slot_fn(slot, &f.vis, &f.sig, f.to_token_stream(), answer),
                 None => {
                     let id = format!("{}::{owner}::{name}", self.module);
-                    let problems = self.check(f.to_token_stream(), self.module_writes());
+                    let problems = self.check(f.to_token_stream(), Writes::Helper);
                     if !problems.is_empty() {
                         for message in problems {
                             answer.problems.push(Problem {
@@ -823,12 +880,27 @@ impl Reader<'_> {
             );
             return;
         }
-        let mut problems = self.check(tokens.clone(), slot.writes_files);
+        let writes = if slot.writes_files {
+            Writes::Allowed
+        } else {
+            Writes::NotInOriginal
+        };
+        let mut problems = self.check(tokens.clone(), writes);
         // Issue #57: Python's `$` (not MULTILINE) also matches before one
         // final newline, which only the runtime's helpers reproduce.
         if slot.regex_helper && !calls_regex_helper(&tokens) {
             problems.push(REGEX_HELPER_PROBLEM.to_string());
         }
+        // Values the original does not give are said only when every
+        // recorded mode is there (below); otherwise that problem says
+        // what to pass.
+        let mut value_problems = Vec::new();
+        if slot.writes_files {
+            let (form, values) = self.rt_write_problems(slot, &tokens);
+            problems.extend(form);
+            value_problems = values;
+        }
+        let before_modes = problems.len();
         // The permission bits the original gives a file or folder must
         // reach the `rt_` call: a missing `Some(0o600)` makes the file
         // with the default mode, which no case output shows. (C writes
@@ -863,6 +935,9 @@ impl Reader<'_> {
                 // as TypeScript does with its checker (stage 4 decision 7).
                 problems.extend(recorded_mode_problems(slot, &passed, self.lang()));
             }
+        }
+        if problems.len() == before_modes {
+            problems.extend(value_problems);
         }
         if !problems.is_empty() {
             for message in problems {
@@ -960,10 +1035,194 @@ impl Reader<'_> {
         problems
     }
 
-    fn check(&self, tokens: TokenStream, writes_files: bool) -> Vec<String> {
+    /// Issue #69: the runtime's file-changing calls in a slot whose
+    /// original changes files. Each is called where it is named (not
+    /// taken as a value, which would hide the calls and their arguments);
+    /// in TypeScript and Go a slot makes no more calls of one function
+    /// than the frontend recorded calls of its original (`os.MkdirAll`
+    /// for `rt_mkdir_all`), and gives the permission bits only where the
+    /// original does; and the permission argument is one literal or one
+    /// name the original gives (`as`, `Some(..)`, parentheses and an `if`
+    /// choosing between such are fine), never an expression that makes
+    /// other bits (`REPORT_PERM as u32 | 0o002`). Python, with no
+    /// records, compares with the modes and words of the function's
+    /// source; C passes no permission bits (`fopen`).
+    /// The problems of form (calls, counts, argument shapes) and those of
+    /// value (a literal or name the original does not give).
+    fn rt_write_problems(&self, slot: &Slot, tokens: &TokenStream) -> (Vec<String>, Vec<String>) {
+        let mut problems = Vec::new();
+        let mut values = Vec::new();
+        let (calls, bare) = rt_write_calls(tokens.clone(), self.runtime_writes());
+        for name in bare.iter().collect::<BTreeSet<_>>() {
+            problems.push(format!(
+                "파일을 바꾸는 런타임 함수는 이름을 쓴 그 자리에서 바로 불러야 합니다(함수 값으로 담거나 넘길 수 없습니다): {name}"
+            ));
+        }
+        let lang = self.lang();
+        let skeleton = self.ask.skeleton;
+        let known: &[WriteCall] = if skeleton.is_go() {
+            GO_WRITE_CALLS
+        } else if skeleton.is_python() {
+            PY_WRITE_CALLS
+        } else if skeleton.is_c() {
+            return (problems, values);
+        } else {
+            TS_WRITE_CALLS
+        };
+        let recorded = !skeleton.is_python();
+        // A mode the frontend could not follow refuses the answer anyway
+        // (`recorded_mode_problems`, issue #43): that one problem says it.
+        let unknown = slot.file_modes.iter().any(|r| {
+            r.mode
+                .as_ref()
+                .is_some_and(|m| m.names.is_empty() && m.literals.is_empty() && m.parts.is_empty())
+        });
+        if recorded && unknown {
+            return (problems, values);
+        }
+        // By family: the originals a runtime function may stand for
+        // (TypeScript's writeFileSync with `flag: "a"` is rt_append_file).
+        let mut allowed: BTreeMap<String, AllowedModes> = BTreeMap::new();
+        if recorded {
+            for record in &slot.file_modes {
+                let last = record.call.rsplit('.').next().unwrap_or(&record.call);
+                let Some(call) = known.iter().find(|c| c.originals.contains(&last)) else {
+                    continue;
+                };
+                let entry = allowed.entry(call.family()).or_default();
+                entry.calls += 1;
+                if let Some(mode) = &record.mode {
+                    entry.computed |=
+                        mode.names.is_empty() && mode.literals.is_empty() && !mode.parts.is_empty();
+                    entry.literals.extend(mode.literals.iter().copied());
+                    entry
+                        .keys
+                        .extend(mode.names.iter().chain(&mode.parts).map(|n| mode_key(n)));
+                }
+            }
+        } else {
+            let mut python = AllowedModes::default();
+            python.literals.extend(original_modes(&slot.ts_source));
+            for binding in mode_bindings(&slot.ts_source).values() {
+                python.literals.extend(binding.literals.iter().copied());
+            }
+            for (constant, modes, names) in mode_constants(skeleton, slot) {
+                python.literals.extend(modes);
+                python.keys.insert(mode_key(constant));
+                python.keys.extend(names.iter().map(|n| mode_key(n)));
+            }
+            python.keys.extend(
+                slot.ts_source
+                    .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .filter(|w| !w.is_empty())
+                    .map(mode_key),
+            );
+            for call in known {
+                allowed.insert(call.family(), python.clone());
+            }
+        }
+        let bound = answer_int_bindings(tokens.clone());
+        let none = AllowedModes::default();
+        for call in &calls {
+            let Some(known) = known.iter().find(|c| c.runtime == call.name) else {
+                continue;
+            };
+            let Some(at) = known.mode_argument else {
+                continue;
+            };
+            let allows = allowed.get(&known.family()).unwrap_or(&none);
+            // The original computes the mode from these names
+            // (`parseInt(text, 8)`): the answer computes it too, and
+            // `recorded_mode_problems` asks for every name.
+            if allows.computed {
+                continue;
+            }
+            let arguments =
+                syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated
+                    .parse2(call.arguments.clone());
+            let Some(argument) = arguments.as_ref().ok().and_then(|a| a.iter().nth(at)) else {
+                continue;
+            };
+            let written = argument.to_token_stream().to_string();
+            let mut leaves = Vec::new();
+            if !mode_leaves(argument, &mut leaves) {
+                problems.push(format!(
+                    "{}의 권한 인자는 원본 {lang} 함수가 준 이름 하나(`as u32` 가능)나 리터럴 하나로 써야 합니다. 연산이나 다른 식은 받지 않습니다(응답: `{written}`)",
+                    call.name
+                ));
+                continue;
+            }
+            for leaf in leaves {
+                let value = match &leaf {
+                    ModeLeaf::None => continue,
+                    ModeLeaf::Literal(value) => Some(*value),
+                    // A name the answer binds to a literal is that
+                    // literal, unless the record gives the mode by that
+                    // name and no literal (a parameter, a compound
+                    // local): then the name stands, as in
+                    // `recorded_mode_problems`.
+                    ModeLeaf::Name(chain) => match chain.as_slice() {
+                        [name]
+                            if !(allows.literals.is_empty()
+                                && allows.keys.contains(&mode_key(name))) =>
+                        {
+                            bound.get(name).copied()
+                        }
+                        _ => None,
+                    },
+                };
+                match (value, &leaf) {
+                    (Some(value), _) if !allows.literals.contains(&value) => {
+                        let given: Vec<String> =
+                            allows.literals.iter().map(|v| format!("{v:#o}")).collect();
+                        values.push(format!(
+                            "{}에 원본 {lang} 함수가 주지 않은 권한 {value:#o}를 넘겼습니다(응답: `{written}`). 원본이 그 호출에 주는 권한: {}",
+                            call.name,
+                            if given.is_empty() { "이름으로만 줌".to_string() } else { given.join(", ") }
+                        ));
+                    }
+                    (None, ModeLeaf::Name(chain))
+                        if !chain.iter().any(|n| allows.keys.contains(&mode_key(n))) =>
+                    {
+                        values.push(format!(
+                            "{}의 권한 인자 `{}`는 원본 {lang} 함수가 그 호출의 권한으로 쓰는 이름이 아닙니다(응답: `{written}`)",
+                            call.name,
+                            chain.join(".")
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if recorded {
+            for (family, most) in path_counts(tokens, known) {
+                let calls = allowed.get(&family).map_or(0, |a| a.calls);
+                if most > calls {
+                    let runtimes: Vec<&str> = known
+                        .iter()
+                        .filter(|c| c.family() == family)
+                        .map(|c| c.runtime)
+                        .collect();
+                    problems.push(format!(
+                        "원본 {lang} 함수의 {family} 호출은 {calls}번인데 응답은 한 실행 경로에서 {}를 {most}번 부릅니다. 원본의 호출마다 한 번씩만 부르세요",
+                        runtimes.join(", ")
+                    ));
+                }
+            }
+        }
+        (problems, values)
+    }
+
+    fn check(&self, tokens: TokenStream, writes: Writes) -> Vec<String> {
         let mut problems = BTreeSet::new();
         // Every `use`, also inside a function body or an `impl` block.
         problems.extend(nested_use_problems(&tokens));
+        if nested_impl(&tokens, self.skeleton_types) {
+            problems.insert(
+                "함수 본문, 클로저, 상수와 매크로 인자 안에는 경로로 쓴 타입이나 뼈대의 타입에 대한 impl 블록을 둘 수 없습니다(보조 impl 블록은 모듈 맨 위에 두세요)"
+                    .to_string(),
+            );
+        }
         // The crate check refuses `process` passed bare to a macro before
         // the build, which would stop the whole conversion; refused here,
         // only this item is asked again.
@@ -1008,13 +1267,31 @@ impl Reader<'_> {
                 // path, a `use`, after a renamed or associated type, as a
                 // method or as a value. They are the only way model code
                 // changes files (no `std::fs`), and no project name takes
-                // them (`names::value`).
-                w if !writes_files && self.runtime_writes().contains(&w) => {
-                    problems.insert(format!(
-                        "원본 {} 함수가 파일을 바꾸지 않으므로 파일을 바꾸는 런타임 함수를 쓸 수 없습니다: {w}",
-                        self.lang()
-                    ));
-                }
+                // them (`names::value`). Only a slot whose original
+                // changes files names them, never under another name
+                // (`use go::os::rt_mkdir as m`), and no helper does (issue
+                // #69: a helper the slot calls hid what it writes).
+                w if self.runtime_writes().contains(&w) => match writes {
+                    Writes::Allowed => {
+                        if matches!(flat.get(i + 1), Some(Tok::Ident(a)) if a == "as") {
+                            problems.insert(format!(
+                                "파일을 바꾸는 런타임 함수를 다른 이름으로 가져올 수 없습니다: {w} as ..."
+                            ));
+                        }
+                    }
+                    Writes::NotInOriginal => {
+                        problems.insert(format!(
+                            "원본 {} 함수가 파일을 바꾸지 않으므로 파일을 바꾸는 런타임 함수를 쓸 수 없습니다: {w}",
+                            self.lang()
+                        ));
+                    }
+                    Writes::Helper => {
+                        problems.insert(format!(
+                            "보조 함수, 보조 타입과 보조 메서드에서는 파일을 바꾸는 런타임 함수를 쓸 수 없습니다: {w}. 원본 {} 함수가 파일을 바꾸는 그 함수 안에서 바로 부르세요",
+                            self.lang()
+                        ));
+                    }
+                },
                 // `std::fs::write`, `std::os::unix::fs::symlink`,
                 // `s::fs::write` after a renamed `std`, `use std::fs::File`:
                 // the module, followed by `::`, in any path or `use`. Where
@@ -1223,11 +1500,13 @@ fn standard_streams(
 ) {
     for (i, token) in flat.iter().enumerate() {
         let Tok::Ident(word) = token else { continue };
-        // `go::println!`: the macro's path starts at another module.
+        // `go::println!`, `crate::go::println!`: the runtime's macro (issue
+        // #69: any other module, `s::println!` after `use std as s`, was
+        // std's).
         let runtime = runtime_macros
             && i >= 2
             && matches!(flat[i - 1], Tok::PathSep)
-            && matches!(&flat[i - 2], Tok::Ident(root) if root != "std" && root != "core");
+            && matches!(&flat[i - 2], Tok::Ident(root) if root == "go");
         if PRINT_MACROS.contains(&word.as_str())
             && matches!(flat.get(i + 1), Some(Tok::Bang))
             && !runtime
@@ -1241,33 +1520,47 @@ fn standard_streams(
             problems.insert(message.to_string());
         }
     }
-    struct Uses(bool, bool);
+    /// Streams imported, `io` renamed, a printing macro imported, a std
+    /// root renamed.
+    struct Uses(bool, bool, bool, bool);
     impl<'ast> syn::visit::Visit<'ast> for Uses {
         fn visit_item_use(&mut self, u: &'ast syn::ItemUse) {
-            fn walk(tree: &syn::UseTree, under_io: bool, found: &mut Uses) {
+            /// `parent`: the path segment the tree is under (None at the
+            /// root).
+            fn walk(tree: &syn::UseTree, parent: Option<&str>, found: &mut Uses) {
+                let under_io = parent == Some("io");
+                let std_root = |name: &str| ["std", "core", "alloc"].contains(&name);
                 match tree {
-                    syn::UseTree::Path(p) => walk(&p.tree, p.ident.unraw() == "io", found),
+                    syn::UseTree::Path(p) => {
+                        let ident = p.ident.unraw().to_string();
+                        walk(&p.tree, Some(&ident), found)
+                    }
                     syn::UseTree::Name(n) => {
-                        found.0 |=
-                            under_io && STD_STREAMS.contains(&n.ident.unraw().to_string().as_str());
+                        let name = n.ident.unraw().to_string();
+                        found.0 |= under_io && STD_STREAMS.contains(&name.as_str());
+                        found.2 |= PRINT_MACROS.contains(&name.as_str());
                     }
                     syn::UseTree::Rename(r) => {
                         let name = r.ident.unraw().to_string();
                         found.0 |= under_io && STD_STREAMS.contains(&name.as_str());
                         found.1 |= name == "io" || (under_io && name == "self");
+                        found.2 |= PRINT_MACROS.contains(&name.as_str());
+                        // `use std as s`, `use std::{self as s}`.
+                        found.3 |= (parent.is_none() && std_root(&name))
+                            || (name == "self" && parent.is_some_and(std_root));
                     }
                     syn::UseTree::Glob(_) => found.0 |= under_io,
                     syn::UseTree::Group(g) => {
                         for t in &g.items {
-                            walk(t, under_io, found);
+                            walk(t, parent, found);
                         }
                     }
                 }
             }
-            walk(&u.tree, false, self);
+            walk(&u.tree, None, self);
         }
     }
-    let mut uses = Uses(false, false);
+    let mut uses = Uses(false, false, false, false);
     if let Ok(item) = syn::parse2::<syn::Item>(tokens.clone()) {
         syn::visit::Visit::visit_item(&mut uses, &item);
     } else if let Ok(item) = syn::parse2::<syn::ImplItem>(tokens.clone()) {
@@ -1281,6 +1574,127 @@ fn standard_streams(
             format!("{lang} 변환에서는 std::io 모듈을 다른 이름으로 가져올 수 없습니다(표준 입출력 검사): io as ..."),
         );
     }
+    // Issue #69: `use std::println as say;` hid the macro's name.
+    if uses.2 {
+        problems.insert(format!(
+            "{lang} 변환에서는 출력 매크로({})를 use로 가져올 수 없습니다(표준 입출력 검사)",
+            PRINT_MACROS.join(", ")
+        ));
+    }
+    if uses.3 {
+        problems.insert(format!(
+            "{lang} 변환에서는 std, core, alloc을 다른 이름으로 가져올 수 없습니다(표준 입출력 검사): std as ..."
+        ));
+    }
+}
+
+/// The name of the type an `impl` block is for, past references and
+/// parentheses: `Ok(Some(name))` for one name, `Err(())` for a path
+/// (`crate::report::Text`, `<T as X>::Y`), `Ok(None)` for a tuple, an
+/// array and the like.
+fn impl_type_name(ty: &syn::Type) -> Result<Option<String>, ()> {
+    let mut base = ty;
+    loop {
+        base = match base {
+            syn::Type::Reference(r) => &r.elem,
+            syn::Type::Paren(p) => &p.elem,
+            syn::Type::Group(g) => &g.elem,
+            _ => break,
+        };
+    }
+    match base {
+        syn::Type::Path(p)
+            if p.qself.is_none()
+                && p.path.leading_colon.is_none()
+                && p.path.segments.len() == 1 =>
+        {
+            Ok(Some(p.path.segments[0].ident.unraw().to_string()))
+        }
+        syn::Type::Path(_) => Err(()),
+        _ => Ok(None),
+    }
+}
+
+/// Whether an item holds an `impl` block in a body (a function's, a
+/// closure's, a constant's block, also in a macro's arguments) for a type
+/// named by a path or for a type of the skeleton (`skeleton_types`) the
+/// item does not declare itself: such a block applies to the whole crate
+/// (`fn f() { impl Drop for crate::report::Text { .. } }`), past the check
+/// of the answer's own `impl` blocks (issue #69). A local type's block
+/// (`struct W; impl W { .. }`) and one for a tuple are fine.
+fn nested_impl(tokens: &TokenStream, skeleton_types: &BTreeSet<String>) -> bool {
+    struct Nested {
+        in_block: bool,
+        /// Types declared in a body.
+        local: BTreeSet<String>,
+        /// The types of the `impl` blocks in a body (`Err` for a path).
+        impls: Vec<Result<Option<String>, ()>>,
+    }
+    impl<'ast> syn::visit::Visit<'ast> for Nested {
+        fn visit_block(&mut self, block: &'ast syn::Block) {
+            let was = std::mem::replace(&mut self.in_block, true);
+            syn::visit::visit_block(self, block);
+            self.in_block = was;
+        }
+        fn visit_item_impl(&mut self, imp: &'ast syn::ItemImpl) {
+            if self.in_block {
+                self.impls.push(impl_type_name(&imp.self_ty));
+            }
+            syn::visit::visit_item_impl(self, imp);
+        }
+        fn visit_item_struct(&mut self, s: &'ast syn::ItemStruct) {
+            if self.in_block {
+                self.local.insert(s.ident.unraw().to_string());
+            }
+            syn::visit::visit_item_struct(self, s);
+        }
+        fn visit_item_enum(&mut self, e: &'ast syn::ItemEnum) {
+            if self.in_block {
+                self.local.insert(e.ident.unraw().to_string());
+            }
+            syn::visit::visit_item_enum(self, e);
+        }
+        fn visit_item_type(&mut self, t: &'ast syn::ItemType) {
+            if self.in_block {
+                self.local.insert(t.ident.unraw().to_string());
+            }
+            syn::visit::visit_item_type(self, t);
+        }
+        // A macro's arguments are tokens to syn: read them as expressions
+        // (`go::println!("{}", { impl .. 1 })`), or as an array
+        // (`vec![{ .. }; 2]`).
+        fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+            use syn::parse::Parser;
+            let parse = syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated;
+            let was = std::mem::replace(&mut self.in_block, true);
+            if let Ok(args) = parse.parse2(mac.tokens.clone()) {
+                for arg in &args {
+                    syn::visit::Visit::visit_expr(self, arg);
+                }
+            } else {
+                let tokens = &mac.tokens;
+                if let Ok(array) = syn::parse2::<syn::Expr>(quote::quote!([#tokens])) {
+                    syn::visit::Visit::visit_expr(self, &array);
+                }
+            }
+            self.in_block = was;
+        }
+    }
+    let mut nested = Nested {
+        in_block: false,
+        local: BTreeSet::new(),
+        impls: Vec::new(),
+    };
+    if let Ok(item) = syn::parse2::<syn::Item>(tokens.clone()) {
+        syn::visit::Visit::visit_item(&mut nested, &item);
+    } else if let Ok(item) = syn::parse2::<syn::ImplItem>(tokens.clone()) {
+        syn::visit::Visit::visit_impl_item(&mut nested, &item);
+    }
+    nested.impls.iter().any(|ty| match ty {
+        Err(()) => true,
+        Ok(Some(name)) => skeleton_types.contains(name) && !nested.local.contains(name),
+        Ok(None) => false,
+    })
 }
 
 /// Whether a `use` (also in a body or an `impl` block) names a module
@@ -1964,6 +2378,345 @@ fn rt_call_arguments(tokens: TokenStream) -> (BTreeSet<u64>, BTreeSet<String>) {
     let (mut values, mut names) = (BTreeSet::new(), BTreeSet::new());
     walk(tokens, &mut values, &mut names);
     (values, names)
+}
+
+/// Where the runtime's functions that change files may be named (issue
+/// #69).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Writes {
+    /// A slot whose original changes files, or a `use` of a module with
+    /// one.
+    Allowed,
+    /// A slot whose original changes no file, or a `use` of a module
+    /// without one.
+    NotInOriginal,
+    /// A helper function, type or method.
+    Helper,
+}
+
+/// A runtime function that changes files, the original's call it stands
+/// for (the last part of the frontend's record, `MkdirAll` of
+/// `os.MkdirAll`) and the index of its permission argument.
+struct WriteCall {
+    runtime: &'static str,
+    /// The original's calls it may stand for, by the last part of the
+    /// frontend's record; the runtime functions of the same originals
+    /// are one family, counted together.
+    originals: &'static [&'static str],
+    mode_argument: Option<usize>,
+}
+
+impl WriteCall {
+    fn family(&self) -> String {
+        self.originals.join(", ")
+    }
+}
+
+/// Per family of runtime file functions ([`WriteCall::family`]), the most
+/// calls one run through an item makes: the branches of an `if` and the
+/// arms of a `match` count as the largest of them (`if append {
+/// rt_append_file(..) } else { rt_write_file(..) }` is one call, as the
+/// original's `writeFileSync(p, d, append ? .. : ..)` is), all else adds
+/// up, and a loop's body counts once, as the frontend records the call in
+/// it once. A macro's arguments are read as expressions, or else every
+/// call in its tokens counts.
+fn path_counts(tokens: &TokenStream, known: &[WriteCall]) -> BTreeMap<String, usize> {
+    struct Counter<'k> {
+        known: &'k [WriteCall],
+        counts: BTreeMap<String, usize>,
+    }
+    impl<'k> Counter<'k> {
+        fn name(&mut self, name: &str) {
+            if let Some(call) = self.known.iter().find(|c| c.runtime == name) {
+                *self.counts.entry(call.family()).or_default() += 1;
+            }
+        }
+        /// The counts of one branch, apart.
+        fn branch(&self, visit: impl FnOnce(&mut Counter<'k>)) -> BTreeMap<String, usize> {
+            let mut apart = Counter {
+                known: self.known,
+                counts: BTreeMap::new(),
+            };
+            visit(&mut apart);
+            apart.counts
+        }
+        /// Adds the largest of `branches`, family by family.
+        fn add_most(&mut self, branches: Vec<BTreeMap<String, usize>>) {
+            let mut most: BTreeMap<String, usize> = BTreeMap::new();
+            for counts in branches {
+                for (family, n) in counts {
+                    let at = most.entry(family).or_default();
+                    *at = (*at).max(n);
+                }
+            }
+            for (family, n) in most {
+                *self.counts.entry(family).or_default() += n;
+            }
+        }
+    }
+    impl<'ast> syn::visit::Visit<'ast> for Counter<'_> {
+        fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
+            if let syn::Expr::Path(p) = &*call.func
+                && let Some(last) = p.path.segments.last()
+            {
+                self.name(&last.ident.unraw().to_string());
+            }
+            syn::visit::visit_expr_call(self, call);
+        }
+        fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
+            self.name(&call.method.unraw().to_string());
+            syn::visit::visit_expr_method_call(self, call);
+        }
+        fn visit_expr_if(&mut self, e: &'ast syn::ExprIf) {
+            self.visit_expr(&e.cond);
+            let then = self.branch(|c| c.visit_block(&e.then_branch));
+            let other = match &e.else_branch {
+                Some((_, other)) => self.branch(|c| c.visit_expr(other)),
+                None => BTreeMap::new(),
+            };
+            self.add_most(vec![then, other]);
+        }
+        fn visit_expr_match(&mut self, e: &'ast syn::ExprMatch) {
+            self.visit_expr(&e.expr);
+            let arms = e
+                .arms
+                .iter()
+                .map(|arm| self.branch(|c| c.visit_arm(arm)))
+                .collect();
+            self.add_most(arms);
+        }
+        fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+            let parse = syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated;
+            match parse.parse2(mac.tokens.clone()) {
+                Ok(args) => {
+                    for arg in &args {
+                        self.visit_expr(arg);
+                    }
+                }
+                Err(_) => {
+                    let writes: Vec<&str> = self.known.iter().map(|c| c.runtime).collect();
+                    for call in rt_write_calls(mac.tokens.clone(), &writes).0 {
+                        self.name(&call.name);
+                    }
+                }
+            }
+        }
+    }
+    let mut counter = Counter {
+        known,
+        counts: BTreeMap::new(),
+    };
+    if let Ok(item) = syn::parse2::<syn::Item>(tokens.clone()) {
+        syn::visit::Visit::visit_item(&mut counter, &item);
+    } else if let Ok(item) = syn::parse2::<syn::ImplItem>(tokens.clone()) {
+        syn::visit::Visit::visit_impl_item(&mut counter, &item);
+    }
+    counter.counts
+}
+
+const TS_WRITE_CALLS: &[WriteCall] = &[
+    WriteCall {
+        runtime: "rt_write_file",
+        originals: &["writeFileSync", "appendFileSync"],
+        mode_argument: Some(2),
+    },
+    WriteCall {
+        runtime: "rt_append_file",
+        originals: &["writeFileSync", "appendFileSync"],
+        mode_argument: Some(2),
+    },
+    WriteCall {
+        runtime: "rt_mkdir",
+        originals: &["mkdirSync"],
+        mode_argument: Some(2),
+    },
+];
+
+const GO_WRITE_CALLS: &[WriteCall] = &[
+    WriteCall {
+        runtime: "rt_write_file",
+        originals: &["WriteFile"],
+        mode_argument: Some(2),
+    },
+    WriteCall {
+        runtime: "rt_open_file",
+        originals: &["OpenFile"],
+        mode_argument: Some(2),
+    },
+    WriteCall {
+        runtime: "rt_mkdir",
+        originals: &["Mkdir"],
+        mode_argument: Some(1),
+    },
+    WriteCall {
+        runtime: "rt_mkdir_all",
+        originals: &["MkdirAll"],
+        mode_argument: Some(1),
+    },
+    WriteCall {
+        runtime: "rt_create",
+        originals: &["Create"],
+        mode_argument: None,
+    },
+];
+
+/// Python: only `Path.rt_mkdir(parents, exist_ok, mode)` takes
+/// permission bits (no records: `originals` is not compared).
+const PY_WRITE_CALLS: &[WriteCall] = &[WriteCall {
+    runtime: "rt_mkdir",
+    originals: &["mkdir"],
+    mode_argument: Some(2),
+}];
+
+/// What the permission arguments of one family's calls may be: the
+/// literals and names (by [`mode_key`]) the original gives, and the
+/// number of the original's calls.
+#[derive(Debug, Clone, Default)]
+struct AllowedModes {
+    literals: BTreeSet<u64>,
+    keys: BTreeSet<String>,
+    calls: usize,
+    /// A record's mode is computed from names only (`parseInt(text, 8)`:
+    /// parts, no name, no literal).
+    computed: bool,
+}
+
+/// A call of a runtime function that changes files.
+struct RtCall {
+    name: String,
+    arguments: TokenStream,
+}
+
+/// The calls of the runtime functions in `writes` in an item, and the
+/// names of those it names without calling them (`let w =
+/// go::os::rt_mkdir;`). `use` declarations are left out (`check` refuses
+/// a renaming one).
+fn rt_write_calls(tokens: TokenStream, writes: &[&str]) -> (Vec<RtCall>, Vec<String>) {
+    fn walk(tokens: TokenStream, writes: &[&str], calls: &mut Vec<RtCall>, bare: &mut Vec<String>) {
+        let trees: Vec<TokenTree> = tokens.into_iter().collect();
+        let mut i = 0;
+        while i < trees.len() {
+            match &trees[i] {
+                TokenTree::Ident(word) if word == "use" => {
+                    while i < trees.len()
+                        && !matches!(&trees[i], TokenTree::Punct(p) if p.as_char() == ';')
+                    {
+                        i += 1;
+                    }
+                }
+                TokenTree::Ident(word) => {
+                    let text = word.to_string();
+                    let name = text.strip_prefix("r#").unwrap_or(&text);
+                    if writes.contains(&name) {
+                        match trees.get(i + 1) {
+                            Some(TokenTree::Group(args))
+                                if args.delimiter() == Delimiter::Parenthesis =>
+                            {
+                                calls.push(RtCall {
+                                    name: name.to_string(),
+                                    arguments: args.stream(),
+                                });
+                            }
+                            _ => bare.push(name.to_string()),
+                        }
+                    }
+                }
+                TokenTree::Group(group) => walk(group.stream(), writes, calls, bare),
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+    let (mut calls, mut bare) = (Vec::new(), Vec::new());
+    walk(tokens, writes, &mut calls, &mut bare);
+    (calls, bare)
+}
+
+/// One value a permission argument can give.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ModeLeaf {
+    Literal(u64),
+    /// A name, or a chain of names (`cfg.dir_mode`, `opts().mode`).
+    Name(Vec<String>),
+    /// `None`: the runtime's default mode.
+    None,
+}
+
+/// The values of a permission argument written in the forms the check
+/// takes: an integer literal or a name (a path by its last segment, a
+/// field chain, a call without arguments), cast with `as`, in `Some(..)`,
+/// parentheses or a one-expression block, `None`, and an `if` whose
+/// branches are such. False for anything else: an operator (`PERM |
+/// 0o002`), a method call (`.wrapping_add(..)`), a closure.
+fn mode_leaves(expr: &syn::Expr, out: &mut Vec<ModeLeaf>) -> bool {
+    fn block(block: &syn::Block, out: &mut Vec<ModeLeaf>) -> bool {
+        matches!(block.stmts.as_slice(), [syn::Stmt::Expr(e, None)] if mode_leaves(e, out))
+    }
+    match expr {
+        syn::Expr::Lit(lit) => match &lit.lit {
+            syn::Lit::Int(int) => match int_value(&int.to_string()) {
+                Some(value) => {
+                    out.push(ModeLeaf::Literal(value));
+                    true
+                }
+                None => false,
+            },
+            _ => false,
+        },
+        syn::Expr::Paren(p) => mode_leaves(&p.expr, out),
+        syn::Expr::Group(g) => mode_leaves(&g.expr, out),
+        syn::Expr::Cast(c) => matches!(&*c.ty, syn::Type::Path(_)) && mode_leaves(&c.expr, out),
+        syn::Expr::Call(c)
+            if c.args.len() == 1
+                && matches!(&*c.func, syn::Expr::Path(p) if p.qself.is_none() && p.path.is_ident("Some")) =>
+        {
+            mode_leaves(&c.args[0], out)
+        }
+        syn::Expr::Block(b) if b.label.is_none() => block(&b.block, out),
+        syn::Expr::If(i) => match &i.else_branch {
+            Some((_, other)) => block(&i.then_branch, out) && mode_leaves(other, out),
+            None => false,
+        },
+        syn::Expr::Path(p) if p.qself.is_none() && p.path.is_ident("None") => {
+            out.push(ModeLeaf::None);
+            true
+        }
+        other => match name_chain(other) {
+            Some(chain) => {
+                out.push(ModeLeaf::Name(chain));
+                true
+            }
+            None => false,
+        },
+    }
+}
+
+/// `MODE`, `crate::modes::FILE_MODE` (its last segment), `cfg.dir_mode`,
+/// `opts().mode`, `*perm`.
+fn name_chain(expr: &syn::Expr) -> Option<Vec<String>> {
+    let last = |p: &syn::ExprPath| {
+        (p.qself.is_none())
+            .then(|| p.path.segments.last().map(|s| s.ident.unraw().to_string()))
+            .flatten()
+    };
+    match expr {
+        syn::Expr::Path(p) => Some(vec![last(p)?]),
+        syn::Expr::Call(c) if c.args.is_empty() => match &*c.func {
+            syn::Expr::Path(p) => Some(vec![last(p)?]),
+            _ => None,
+        },
+        syn::Expr::Field(f) => {
+            let syn::Member::Named(member) = &f.member else {
+                return None;
+            };
+            let mut chain = name_chain(&f.base)?;
+            chain.push(member.unraw().to_string());
+            Some(chain)
+        }
+        syn::Expr::Unary(u) if matches!(u.op, syn::UnOp::Deref(_)) => name_chain(&u.expr),
+        syn::Expr::Paren(p) => name_chain(&p.expr),
+        _ => None,
+    }
 }
 
 /// The value of an integer literal in Rust, TypeScript or Python

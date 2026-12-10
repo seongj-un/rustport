@@ -846,10 +846,12 @@ fn answers_are_checked_against_the_records() {
         // A same-named call that resolves nowhere, with no options: no
         // mode (issue #47); with a mode: unknown.
         ("anyDeps", "js::rt_write_file(path, \"x\", None).ok();", 0),
+        // Issue #69: a mode where the original gives none is one it does
+        // not give (`Some(0o777)` would widen the default 0o666).
         (
             "anyDeps",
             "js::rt_write_file(path, \"x\", Some(0o600)).ok();",
-            0,
+            1,
         ),
         (
             "anyDepsPlain",

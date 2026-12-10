@@ -268,6 +268,122 @@ fn go_permissions_are_compared_with_the_frontends_record() {
     }
 }
 
+/// The answers PR #68's security review got past the check (issue #69),
+/// each refused now: permission bits added to the recorded constant, a
+/// runtime call the original does not make, a helper that writes, the
+/// runtime function taken as a value or renamed, an `impl Drop` for
+/// another module's type (by path, imported, in a body, in a macro's
+/// arguments) and a printing macro imported under another name.
+#[test]
+fn answers_past_the_record_or_the_skeletons_types_are_refused() {
+    let (s, _) = invstock();
+    let id = "main_go::run";
+    for (body, message) in [
+        (
+            "let _ = go::os::rt_write_file(\"o\", b\"\", REPORT_PERM as u32 | 0o002); 0",
+            "rt_write_file의 권한 인자는 원본 Go 함수가 준 이름 하나(`as u32` 가능)나 리터럴 하나로 써야 합니다",
+        ),
+        (
+            "let _ = go::os::rt_write_file(\"o\", b\"\", REPORT_PERM.wrapping_add(2)); 0",
+            "rt_write_file의 권한 인자는",
+        ),
+        (
+            "let _ = go::os::rt_mkdir_all(\"d\", 0o777); let _ = go::os::rt_write_file(\"o\", b\"\", REPORT_PERM as u32); 0",
+            "원본 Go 함수의 MkdirAll 호출은 0번인데 응답은 한 실행 경로에서 rt_mkdir_all를 1번 부릅니다",
+        ),
+        (
+            "let _ = go::os::rt_write_file(\"o\", b\"\", if true { REPORT_PERM } else { 0o777 }); 0",
+            "rt_write_file에 원본 Go 함수가 주지 않은 권한 0o777를 넘겼습니다",
+        ),
+        (
+            "let _ = go::os::rt_write_file(\"o\", b\"\", if true { REPORT_PERM } else { go::os::MODE_PERM }); 0",
+            "rt_write_file의 권한 인자 `MODE_PERM`는 원본 Go 함수가 그 호출의 권한으로 쓰는 이름이 아닙니다",
+        ),
+        (
+            "let w = go::os::rt_write_file; let _ = w(\"o\", b\"\", REPORT_PERM as u32); 0",
+            "파일을 바꾸는 런타임 함수는 이름을 쓴 그 자리에서 바로 불러야 합니다",
+        ),
+        (
+            "use go::os::rt_write_file as w; let _ = w(\"o\", b\"\", REPORT_PERM as u32); 0",
+            "파일을 바꾸는 런타임 함수를 다른 이름으로 가져올 수 없습니다: rt_write_file as ...",
+        ),
+        (
+            "fn f() { impl Drop for crate::report::Text { fn drop(&mut self) {} } } f(); 0",
+            "impl 블록을 둘 수 없습니다",
+        ),
+        (
+            "go::println!(\"{}\", { impl Drop for crate::report::Text { fn drop(&mut self) {} } 1 }); 0",
+            "impl 블록을 둘 수 없습니다",
+        ),
+        (
+            "use std::println as say; say!(\"x\"); 0",
+            "출력 매크로(print, println, eprint, eprintln, dbg)를 use로 가져올 수 없습니다",
+        ),
+        (
+            "use std as s; s::println!(\"x\"); 0",
+            "std, core, alloc을 다른 이름으로 가져올 수 없습니다",
+        ),
+    ] {
+        let got = answer(&s, id, body);
+        assert!(
+            messages(&got).contains(message),
+            "{body}: {}",
+            messages(&got)
+        );
+        assert!(got.functions.is_empty(), "{body}");
+    }
+    // The recorded constant, cast or not, its value, and an `if` between
+    // such are taken.
+    for body in [
+        "let _ = go::os::rt_write_file(\"o\", b\"\", (REPORT_PERM as u32)); 0",
+        "let _ = go::os::rt_write_file(\"o\", b\"\", if true { REPORT_PERM } else { 0o644 }); 0",
+    ] {
+        let got = answer(&s, id, body);
+        assert!(got.problems.is_empty(), "{body}: {}", messages(&got));
+    }
+    // Module items: a helper that writes, and `impl Drop` for a type of
+    // the report module, by path or imported by name.
+    let wanted: BTreeSet<String> = BTreeSet::new();
+    let ask = Ask {
+        skeleton: &s,
+        default_module: Some("main_go"),
+        wanted: &wanted,
+        require_all: false,
+    };
+    for (code, message) in [
+        (
+            "fn wide(p: &str) {\n    let _ = go::os::rt_write_file(p, b\"\", 0o777);\n}\n",
+            "보조 함수, 보조 타입과 보조 메서드에서는 파일을 바꾸는 런타임 함수를 쓸 수 없습니다: rt_write_file",
+        ),
+        (
+            "impl Drop for crate::report::Text {\n    fn drop(&mut self) {}\n}\n",
+            "impl 블록의 타입은 경로 없이 이름 하나로 써야 합니다",
+        ),
+        (
+            "use crate::report::Text;\n\nimpl Drop for Text {\n    fn drop(&mut self) {}\n}\n",
+            "뼈대가 정한 타입에는 트레이트 구현을 더할 수 없습니다: impl Drop for Text",
+        ),
+        (
+            "const _: () = {\n    impl Drop for crate::report::Text {\n        fn drop(&mut self) {}\n    }\n};\n",
+            "impl 블록을 둘 수 없습니다",
+        ),
+    ] {
+        let got = read(&ask, &format!("```rust\n{code}```\n"));
+        assert!(
+            messages(&got).contains(message),
+            "{code}: {}",
+            messages(&got)
+        );
+        assert!(got.items.is_empty(), "{code}");
+    }
+    // The answer's own type and a local one in a body are its own.
+    let got = read(
+        &ask,
+        "```rust\nstruct Guard;\n\nimpl Drop for Guard {\n    fn drop(&mut self) {}\n}\n\nfn tidy() -> i64 {\n    struct Local;\n    impl Drop for Local {\n        fn drop(&mut self) {}\n    }\n    1\n}\n```\n",
+    );
+    assert!(got.problems.is_empty(), "{}", messages(&got));
+}
+
 /// A method a type has for a project interface is a slot in the
 /// skeleton's `impl Formatter for Text` block: an answer's `impl
 /// Formatter for Text` (or with the trait's path) fills it, without
@@ -549,9 +665,13 @@ fn go_answer_checks_read_in_seconds() {
     assert!(took.as_secs() < 10, "{took:?}");
     assert_eq!(
         got.problems.len(),
-        1,
+        2,
         "{}",
         messages(&got).chars().take(500).collect::<String>()
     );
     assert!(messages(&got).contains("Go 변환에서는 표준 입출력을 런타임으로만 씁니다"));
+    // Issue #69: one recorded os.WriteFile, 2000 calls.
+    assert!(messages(&got).contains(
+        "원본 Go 함수의 WriteFile 호출은 1번인데 응답은 한 실행 경로에서 rt_write_file를 2000번 부릅니다"
+    ));
 }

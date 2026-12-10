@@ -646,9 +646,52 @@ fn python_file_writes_follow_the_original() {
             messages(&answer)
         );
         assert!(answer.functions.is_empty(), "{form}");
+        // Where the original writes, a runtime function is called where
+        // it is named (issue #69: taken as a value, its calls and their
+        // permission arguments are out of sight), and no `impl` block in
+        // a body is for a type named by a path.
         let answer = python_answer(&s, "util::write", &format!("{form} unreachable!()"));
-        assert!(answer.problems.is_empty(), "{form}: {}", messages(&answer));
+        let refused = if form.contains("let f = ") || form.contains("(py::TextIO::rt_open_write)(")
+        {
+            Some("파일을 바꾸는 런타임 함수는 이름을 쓴 그 자리에서 바로 불러야 합니다")
+        } else if form.contains("impl Mk for py::TextIO") {
+            Some("impl 블록을 둘 수 없습니다")
+        } else {
+            None
+        };
+        match refused {
+            Some(message) => assert!(
+                messages(&answer).contains(message),
+                "{form}: {}",
+                messages(&answer)
+            ),
+            None => assert!(answer.problems.is_empty(), "{form}: {}", messages(&answer)),
+        }
     }
+    // Issue #69: Python's permission argument is one literal or name of
+    // the source too, and a helper item writes nothing.
+    let answer = python_answer(
+        &s,
+        "util::write",
+        "let _ = py::Path::new(\"d\").rt_mkdir(true, true, Some(0o700 | 0o002)); unreachable!()",
+    );
+    assert!(
+        messages(&answer).contains("rt_mkdir의 권한 인자는 원본 Python 함수가 준 이름 하나"),
+        "{}",
+        messages(&answer)
+    );
+    let answer = read_with(
+        &s,
+        &[],
+        "```rust\n// file: src/util.rs\nfn spill() {\n    let _ = py::TextIO::rt_open_write(\"x\", \"w\", None, None);\n}\n```\n",
+    );
+    assert!(
+        messages(&answer).contains(
+            "보조 함수, 보조 타입과 보조 메서드에서는 파일을 바꾸는 런타임 함수를 쓸 수 없습니다: rt_open_write"
+        ),
+        "{}",
+        messages(&answer)
+    );
     // Reading is fine anywhere: `open` only reads, so it is not checked.
     for body in [
         "let _ = py::TextIO::open(\"x\", Some(\"utf-8\"), None); unreachable!()",
@@ -1024,6 +1067,57 @@ fn typescript_modes_are_compared_with_the_frontend_records() {
             2,
         ),
     ];
+    // Issue #69: the permission argument is one recorded name or literal
+    // (no operator), a slot calls each runtime function no more often
+    // than the original calls its counterpart, and gives a mode where
+    // the original does.
+    let file_mode = || record("writeFileSync", &["FILE_MODE"], &[0o600], &[]);
+    for (records, body, message) in [
+        (
+            vec![file_mode()],
+            "js::rt_write_file(path, \"x\", Some(FILE_MODE | 0o002)).ok();",
+            "rt_write_file의 권한 인자는 원본 TypeScript 함수가 준 이름 하나",
+        ),
+        (
+            vec![file_mode()],
+            "js::rt_write_file(path, \"x\", Some(FILE_MODE)).ok(); js::rt_append_file(path, \"y\", Some(FILE_MODE)).ok();",
+            "원본 TypeScript 함수의 writeFileSync, appendFileSync 호출은 1번인데 응답은 한 실행 경로에서 rt_write_file, rt_append_file를 2번 부릅니다",
+        ),
+        (
+            vec![file_mode()],
+            "match path { \"a\" => {} _ => { js::rt_write_file(path, \"x\", Some(FILE_MODE)).ok(); js::rt_write_file(path, \"y\", Some(FILE_MODE)).ok(); } }",
+            "writeFileSync, appendFileSync 호출은 1번인데 응답은 한 실행 경로에서 rt_write_file, rt_append_file를 2번 부릅니다",
+        ),
+        (
+            vec![file_mode()],
+            "js::rt_write_file(path, \"x\", Some(FILE_MODE)).ok(); js::rt_mkdir(path, true, Some(0o600)).ok();",
+            "원본 TypeScript 함수의 mkdirSync 호출은 0번인데 응답은 한 실행 경로에서 rt_mkdir를 1번 부릅니다",
+        ),
+        (
+            vec![file_mode()],
+            "js::rt_write_file(path, \"x\", if path.is_empty() { Some(FILE_MODE) } else { Some(OTHER_MODE) }).ok();",
+            "rt_write_file의 권한 인자 `OTHER_MODE`는 원본 TypeScript 함수가 그 호출의 권한으로 쓰는 이름이 아닙니다",
+        ),
+    ] {
+        let answer = read_with(
+            &with(records),
+            &["app::save"],
+            &format!("```rust\nfn save(path: &str) {{ {body} }}\n```\n"),
+        );
+        assert!(
+            messages(&answer).contains(message),
+            "{body}: {}",
+            messages(&answer)
+        );
+    }
+    // One call on each way through, as the original's one call with a
+    // chosen flag (`append ? { flag: "a" } : ..`).
+    let answer = read_with(
+        &with(vec![file_mode()]),
+        &["app::save"],
+        "```rust\nfn save(path: &str) { if path.is_empty() { js::rt_append_file(path, \"x\", Some(FILE_MODE)).ok(); } else { js::rt_write_file(path, \"x\", Some(FILE_MODE)).ok(); } }\n```\n",
+    );
+    assert!(answer.problems.is_empty(), "{}", messages(&answer));
     for (records, body, problems) in cases {
         let answer = read_with(
             &with(records.clone()),
