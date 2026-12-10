@@ -767,6 +767,83 @@ fn regular_expressions_the_regex_crate_cannot_match_stop() {
     );
 }
 
+/// A module constant's name is a fixed pattern only where it is the
+/// module's global bound once (symtable): a local, a parameter or a
+/// comprehension target of that name, a `global` rebinding elsewhere or a
+/// second binding inside a top-level `if` is a pattern chosen at run time.
+/// `re.fullmatch` takes a `$` nothing follows (it is `\z`), not one a
+/// pattern follows or a repeat holds.
+#[test]
+fn module_constant_patterns_must_be_the_one_global_binding() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir(&src).unwrap();
+    let lines = [
+        "import re",
+        "import sys",
+        "",
+        "PATTERN = r\"\\d+\"",
+        "SHADOW = r\"abc\"",
+        "REASSIGNED = r\"abc\"",
+        "FIXED = r\"\\w+\"",
+        "ENDS = r\"end$\"",
+        "if sys.argv[1:]:",
+        "    REASSIGNED = sys.argv[1]",
+        "",
+        "",
+        "def local(text: str) -> None:",
+        "    PATTERN = sys.argv[2]",
+        "    print(re.search(PATTERN, text))",
+        "",
+        "",
+        "def param(text: str, PATTERN: str) -> None:",
+        "    print(re.search(PATTERN, text))",
+        "",
+        "",
+        "def change() -> None:",
+        "    global SHADOW",
+        "    SHADOW = sys.argv[2]",
+        "",
+        "",
+        "def uses(text: str) -> None:",
+        "    print(re.search(SHADOW, text), re.search(REASSIGNED, text))",
+        "    print(re.search(FIXED, text), [re.search(FIXED, t) for t in text])",
+        "    print(re.fullmatch(ENDS, text), re.fullmatch(r\"(a|b$)\", text))",
+        "    print(re.fullmatch(r\"a$\\n\", text), re.fullmatch(r\"(a$)+\", text))",
+        "",
+        "",
+        "def comp(texts: list[str]) -> None:",
+        "    print([re.search(FIXED, t) for FIXED in texts])",
+        "",
+        "",
+        "if __name__ == \"__main__\":",
+        "    local(sys.argv[1])",
+    ];
+    fs::write(src.join("main.py"), lines.join("\n") + "\n").unwrap();
+    let program = extract_py(&src, None).unwrap_or_else(|e| panic!("{e:?}"));
+    let got: Vec<String> = program
+        .unsupported
+        .iter()
+        .filter(|u| u.construct.starts_with("regular expression"))
+        .map(|u| format!("{} {}", u.line, u.construct))
+        .collect();
+    let why = "regular expression outside the v1 range";
+    let run_time = |line: u32| format!("{line} {why}: pattern chosen at run time (re.search)");
+    let dollar = format!("31 {why}: $ without MULTILINE (re.fullmatch)");
+    assert_eq!(
+        got,
+        [
+            run_time(15),
+            run_time(19),
+            run_time(28),
+            run_time(28),
+            dollar.clone(),
+            dollar,
+            run_time(35),
+        ]
+    );
+}
+
 /// Issue #53: `from pkg import mod` imports the submodule `pkg/mod.py`
 /// when `pkg/__init__.py` does not bind `mod` itself (Python looks at the
 /// package's names first), like `import pkg.mod as mod`: the skeleton

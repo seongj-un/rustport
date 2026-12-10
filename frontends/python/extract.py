@@ -151,10 +151,12 @@ REGEX_FLAGS_AT = {
 }
 
 
-def regex_difference(text, flags):
+def regex_difference(text, flags, full=False):
     """Why the regex crate cannot match pattern `text` like Python, or
     None: Python refuses it, it uses what the crate lacks, or a `$` that is
-    not MULTILINE (Python's matches before a final newline too)."""
+    not MULTILINE (Python's matches before a final newline too). With
+    `full` (`re.fullmatch`), a `$` nothing follows is the end of the text
+    either way, so it is the crate's `\\z`."""
     try:
         parsed = REGEX_PARSER.parse(text, flags)
     except re.error as exc:
@@ -168,25 +170,29 @@ def regex_difference(text, flags):
         if hasattr(c, name):
             lacking[getattr(c, name)] = why
 
-    def walk(items, multiline):
-        for op, av in items:
+    # `tail`: nothing of the pattern follows these items (a repeat's body
+    # may run again, so it never is).
+    def walk(items, multiline, tail):
+        items = list(items)
+        for i, (op, av) in enumerate(items):
+            last = tail and i == len(items) - 1
             if op in lacking:
                 return lacking[op]
-            if op == c.AT and av == c.AT_END and not multiline:
+            if op == c.AT and av == c.AT_END and not multiline and not (full and last):
                 return "$ without MULTILINE"
             why = None
             if op == c.SUBPATTERN:
                 _, add, delete, sub = av
-                why = walk(sub, bool((multiline or add & re.M) and not delete & re.M))
+                why = walk(sub, bool((multiline or add & re.M) and not delete & re.M), last)
             elif op == c.BRANCH:
-                why = next((w for w in (walk(alt, multiline) for alt in av[1]) if w), None)
+                why = next((w for w in (walk(alt, multiline, last) for alt in av[1]) if w), None)
             elif op in (c.MAX_REPEAT, c.MIN_REPEAT):
-                why = walk(av[2], multiline)
+                why = walk(av[2], multiline, False)
             if why:
                 return why
         return None
 
-    return walk(parsed, bool(parsed.state.flags & re.M))
+    return walk(parsed, bool(parsed.state.flags & re.M), True)
 PATH_CHANGES_OUTSIDE_V1 = {
     "unlink", "rmdir", "rename", "replace", "touch", "write_bytes", "symlink_to", "hardlink_to", "chmod", "lchmod",
 }
@@ -490,7 +496,7 @@ class Program:
         if value is None:
             self.mark_unsupported(rel, call, f"{REGEX_OUTSIDE_V1}: flags chosen at run time (re.{name})")
             return
-        why = regex_difference(text, value)
+        why = regex_difference(text, value, full=name == "fullmatch")
         if why:
             self.mark_unsupported(rel, call, f"{REGEX_OUTSIDE_V1}: {why} (re.{name})")
 
@@ -527,9 +533,82 @@ class Program:
                 if isinstance(stmt, (ast.Assign, ast.AnnAssign)) and stmt.value is not None
                 and any(isinstance(t, ast.Name) and t.id == node.id for t in (stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]))
             ]
-            if len(bound) == 1 and node.id in self.top_names(rel):
+            if (len(bound) == 1 and self.module_bindings(rel, node.id) == 1
+                    and self.global_at(rel, node, node.id)):
                 return self.static_pattern(rel, bound[0], scope, depth + 1)
         return None
+
+    def global_at(self, rel, node, name):
+        """Whether `name` at `node` is the module's global: not a local, a
+        parameter or a closure variable of the innermost function, lambda
+        or class around it (symtable), nor a comprehension's target."""
+        inner = None
+        start, end = (node.lineno, node.col_offset), (node.end_lineno, node.end_col_offset)
+        scopes = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
+        comprehensions = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
+        for each in ast.walk(self.trees[rel]):
+            if not isinstance(each, scopes + comprehensions) or each is node:
+                continue
+            if not ((each.lineno, each.col_offset) <= start and end <= (each.end_lineno, each.end_col_offset)):
+                continue
+            if isinstance(each, comprehensions):
+                for gen in each.generators:
+                    if any(isinstance(n, ast.Name) and n.id == name for n in ast.walk(gen.target)):
+                        return False
+            elif inner is None or (each.lineno, each.col_offset) >= (inner.lineno, inner.col_offset):
+                inner = each
+        if inner is None:
+            return True
+        kind = "class" if isinstance(inner, ast.ClassDef) else "function"
+        label = "lambda" if isinstance(inner, ast.Lambda) else inner.name
+        stack = [self.tables[rel]]
+        while stack:
+            table = stack.pop()
+            if table.get_type() == kind and table.get_lineno() == inner.lineno and table.get_name() == label:
+                try:
+                    symbol = table.lookup(name)
+                except KeyError:
+                    return True
+                return symbol.is_global() and not (symbol.is_local() or symbol.is_parameter() or symbol.is_free())
+            stack.extend(table.get_children())
+        return False
+
+    def module_bindings(self, rel, name):
+        """How many places bind the module's global `name`: assignments,
+        `for`/`with` targets, imports and definitions in module-level code
+        (also inside if/try/with/for/while), and each function or class
+        that declares it `global` and binds it (symtable)."""
+        count = 0
+
+        # Module-level code only: the bodies of functions, lambdas and
+        # classes are their own scopes (their `global` bindings are counted
+        # below).
+        def scan(node):
+            nonlocal count
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                count += node.name == name
+                return
+            if isinstance(node, ast.Lambda):
+                return
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                count += sum((a.asname or a.name.split(".")[0]) == name for a in node.names)
+                return
+            if isinstance(node, ast.Name) and node.id == name and isinstance(node.ctx, (ast.Store, ast.Del)):
+                count += 1
+            for child in ast.iter_child_nodes(node):
+                scan(child)
+        scan(self.trees[rel])
+        stack = list(self.tables[rel].get_children())
+        while stack:
+            table = stack.pop()
+            try:
+                symbol = table.lookup(name)
+                if symbol.is_declared_global() and symbol.is_assigned():
+                    count += 1
+            except KeyError:
+                pass
+            stack.extend(table.get_children())
+        return count
 
     def static_flags(self, node, scope):
         """The value of `re` flags fixed in the source (`re.M | re.I`,
