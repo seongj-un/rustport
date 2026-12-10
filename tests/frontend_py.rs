@@ -1355,7 +1355,36 @@ fn class_attribute_patterns_are_followed_through_every_attribute_read() {
     assert!(stops.is_empty(), "{stops:?}");
     assert_eq!(helper, [8, 13]);
     let stop = "5 regular expression outside the v1 range: $ without MULTILINE (re.compile, uses not followed)";
-    let cases: [ProjectCase; 8] = [
+    let cases: [ProjectCase; 12] = [
+        (
+            "getattr as a value",
+            base(
+                "",
+                "def get(p, n):\n    ga = getattr\n    return ga(p, n)\n",
+            ),
+            &[],
+        ),
+        (
+            "attrgetter",
+            base(
+                "",
+                "def get(p, n):\n    import operator\n    return operator.attrgetter(n)(p)\n",
+            ),
+            &[],
+        ),
+        (
+            "getmembers",
+            base(
+                "",
+                "def get():\n    import inspect\n    return inspect.getmembers(Parser)\n",
+            ),
+            &[],
+        ),
+        (
+            "getmembers renamed",
+            base("", "from inspect import getmembers as members\n"),
+            &[],
+        ),
         ("value", base("", "def get(p):\n    return p.LINE\n"), &[]),
         (
             "text",

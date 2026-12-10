@@ -316,6 +316,12 @@ def binds(node, name):
     return bound_name(node) == name
 
 
+# Library functions and dunders that read an attribute by a name given at
+# run time (review of #65): a module using one may reach any class
+# attribute without naming it.
+ATTRIBUTE_READERS = {"attrgetter", "getmembers", "getmembers_static", "getattr_static", "__getattribute__"}
+
+
 # The nodes that open a scope of their own (symtable blocks).
 SCOPE_KINDS = (
     ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef,
@@ -1274,21 +1280,36 @@ class Program:
     def attribute_index(self, rel):
         """For module `rel`, built once (issue #62): its attribute nodes by
         name, the texts of its string constants, and whether it reaches
-        attributes by a name chosen at run time (`getattr`, `setattr` or
-        `delattr` with a name that is not a literal, `vars`, `__dict__`)."""
+        attributes by a name chosen at run time: `getattr`, `setattr` or
+        `delattr` called with a name that is not a literal or used as a
+        value (`ga = getattr`), `vars`, `__dict__`, and the library's
+        attribute readers (`operator.attrgetter`, `inspect.getmembers`,
+        `__getattribute__`; review of #65)."""
         cache = self.__dict__.setdefault("_attribute_index", {})
         if rel not in cache:
             attrs, texts, dynamic = {}, set(), False
+            called = {}
             for n in ast.walk(self.trees[rel]):
                 if isinstance(n, ast.Attribute):
                     attrs.setdefault(n.attr, []).append(n)
-                    dynamic = dynamic or n.attr == "__dict__"
+                    dynamic = dynamic or n.attr == "__dict__" or n.attr in ATTRIBUTE_READERS
+                elif isinstance(n, ast.Name) and n.id in ATTRIBUTE_READERS:
+                    dynamic = True
+                elif isinstance(n, ast.alias) and n.name.split(".")[-1] in ATTRIBUTE_READERS:
+                    dynamic = True  # `from inspect import getmembers as members`
                 elif isinstance(n, ast.Constant) and isinstance(n.value, str):
                     texts.add(n.value)
                 elif isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in ("getattr", "setattr", "delattr"):
+                    called[n.func.id] = called.get(n.func.id, 0) + 1
                     given = n.args[1] if len(n.args) > 1 else None
                     dynamic = dynamic or not (isinstance(given, ast.Constant) and isinstance(given.value, str))
                 elif isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "vars":
+                    dynamic = True
+            # A builtin read more often than it is called is passed around
+            # as a value, and may be called with any name.
+            loads = self.names_in(rel, self.trees[rel])[2]
+            for builtin in ("getattr", "setattr", "delattr", "vars"):
+                if len(loads.get(builtin, [])) > called.get(builtin, 0):
                     dynamic = True
             cache[rel] = (attrs, texts, dynamic)
         return cache[rel]
