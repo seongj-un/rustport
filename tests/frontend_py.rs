@@ -1162,6 +1162,228 @@ fn compiled_patterns_and_pattern_parameters_read_in_seconds() {
     }
 }
 
+/// The regex stops and helper lines of a project of one `main.py`, plus
+/// optional other modules.
+fn regex_marks(
+    name: &str,
+    main: &str,
+    others: &[(&str, &str)],
+) -> (Vec<String>, Vec<u32>, Program) {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir(&src).unwrap();
+    fs::write(src.join("main.py"), main).unwrap();
+    for (file, text) in others {
+        fs::write(src.join(file), text).unwrap();
+    }
+    let program = extract_py(&src, None).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+    let mut found: Vec<(u32, &str)> = program
+        .unsupported
+        .iter()
+        .filter(|u| u.construct.starts_with("regular expression"))
+        .map(|u| (u.line, u.construct.as_str()))
+        .collect();
+    found.sort();
+    let stops = found.iter().map(|(l, c)| format!("{l} {c}")).collect();
+    let helper = program.regex_helper_calls.iter().map(|c| c.line).collect();
+    (stops, helper, program)
+}
+
+/// Issue #62: the `re` calls no unit walks are checked too: a class body
+/// outside its methods, function and lambda defaults, decorators. A
+/// default runs in the code around its function, so a method's default
+/// reads the class's names (`P` here is the class's lookahead, not the
+/// module's `^\d+`). The constructor slot whose source is the class marks
+/// the class body's helper calls, not its methods'.
+#[test]
+fn regex_calls_in_class_bodies_defaults_and_decorators_are_checked() {
+    let main = r#"import functools
+import re
+import sys
+from dataclasses import dataclass
+
+P = r"^\d+"
+
+
+class Parser:
+    LINE = re.compile(r"^(\w+)=(.*)$")
+    LOOK = re.compile(r"\d(?=px)")
+
+    def parse(self, s):
+        return self.LINE.match(s), self.LOOK.search(s), self.LINE.sub("", s)
+
+
+class Cfg:
+    strict = re.search(r"x(?=y)$", sys.argv[0])
+    loose = re.search(r"x$", sys.argv[0])
+    P = r"x(?=y)"
+
+    def m(self, s, ok=re.search(P, "abc")):
+        return ok
+
+
+def f(ok=re.match(r"\d+(?=1)$", sys.argv[0]) is not None):
+    return ok
+
+
+def g(ok=re.match(r"\d+$", sys.argv[0]) is not None, top=re.search(P, "a")):
+    return ok, top
+
+
+def h(s, check=lambda t, p=re.compile(r"(?<=a)b"): p.search(t)):
+    return check(s)
+
+
+@functools.lru_cache(maxsize=len(re.findall(r"(?=a)", sys.argv[0])))
+def k(s):
+    return s
+
+
+@dataclass
+class Row:
+    name: str
+    ok: bool = re.search(r"\d+$", sys.argv[0]) is not None
+
+    def tail(self, s):
+        return re.search(r"\d+$", s)
+
+
+class Plain:
+    def tail(self, s):
+        return re.search(r"\d+$", s)
+"#;
+    let (stops, helper, program) = regex_marks("places", main, &[]);
+    let why = "regular expression outside the v1 range";
+    assert_eq!(
+        stops,
+        [
+            format!("10 {why}: $ without MULTILINE (re.compile used by .sub)"),
+            format!("11 {why}: lookaround (re.compile)"),
+            format!("18 {why}: lookaround (re.search)"),
+            format!("22 {why}: pattern chosen at run time (re.search)"),
+            format!("26 {why}: lookaround (re.match)"),
+            format!("34 {why}: lookaround (re.compile)"),
+            format!("38 {why}: lookaround (re.findall)"),
+        ],
+        "{:?}",
+        program.unsupported
+    );
+    assert_eq!(helper, [14, 19, 30, 46, 49, 54]);
+}
+
+type ProjectCase<'a> = (&'a str, String, &'a [(&'a str, &'a str)]);
+
+/// Issue #62: a pattern compiled as a class attribute is checked by the
+/// uses of every attribute of its name in the program (`self.LINE`,
+/// `Parser.LINE`, `p.LINE`: whatever the receiver), and stops when one of
+/// them is not `X.LINE.method(s)` or the attribute may be reached another
+/// way: read in another module, stored, named as a text, reached by a
+/// computed name, `vars` or `__dict__`, or read by name in the class body.
+#[test]
+fn class_attribute_patterns_are_followed_through_every_attribute_read() {
+    let base = |body: &str, tail: &str| {
+        format!(
+            "import re\n\n\nclass Parser:\n    LINE = re.compile(r\"^\\d+$\")\n{body}\n    def parse(self, s):\n        return self.LINE.match(s)\n\n\n{tail}"
+        )
+    };
+    let followed =
+        "def main(s):\n    p = Parser()\n    return p.LINE.search(s), Parser.LINE.fullmatch(s)\n";
+    let (stops, helper, _) = regex_marks("followed", &base("", followed), &[]);
+    assert!(stops.is_empty(), "{stops:?}");
+    assert_eq!(helper, [8, 13]);
+    let stop = "5 regular expression outside the v1 range: $ without MULTILINE (re.compile, uses not followed)";
+    let cases: [ProjectCase; 8] = [
+        ("value", base("", "def get(p):\n    return p.LINE\n"), &[]),
+        (
+            "text",
+            base("", "def get(p):\n    return getattr(p, \"LINE\")\n"),
+            &[],
+        ),
+        (
+            "computed",
+            base("", "def get(p, n):\n    return getattr(p, n)\n"),
+            &[],
+        ),
+        (
+            "dict",
+            base("", "def get(p):\n    return type(p).__dict__\n"),
+            &[],
+        ),
+        (
+            "vars",
+            base("", ""),
+            &[("other.py", "import sys\n\nprint(vars(sys))\n")],
+        ),
+        (
+            "store",
+            base("", "def reset():\n    Parser.LINE = re.compile(r\"x\")\n"),
+            &[],
+        ),
+        (
+            "elsewhere",
+            base("", ""),
+            &[(
+                "other.py",
+                "from main import Parser\n\nprint(Parser().LINE.pattern)\n",
+            )],
+        ),
+        ("class body", base("    ALL = [LINE]\n", ""), &[]),
+    ];
+    for (name, main, others) in cases {
+        let (stops, _, _) = regex_marks(name, &main, others);
+        assert_eq!(stops, [stop], "{name}");
+    }
+}
+
+/// Issue #62: following class attribute patterns and checking defaults
+/// read each module once: 2000 compiled class attributes each used once
+/// through `self.` or through the class's name, and 2000 functions each
+/// with a pattern default, read in a few seconds, every use through the
+/// helper.
+#[test]
+fn class_attribute_patterns_and_defaults_read_in_seconds() {
+    let n = 2000;
+    let attributes = |through: &str| {
+        let mut t = String::from("import re\n\n\nclass P:\n");
+        for i in 0..n {
+            t.push_str(&format!("    R{i} = re.compile(r\"^\\d+{i}$\")\n"));
+        }
+        if through == "self" {
+            t.push_str("\n    def parse(self, s):\n");
+            for i in 0..n {
+                t.push_str(&format!("        self.R{i}.match(s)\n"));
+            }
+        } else {
+            t.push_str("\n\ndef main(s):\n");
+            for i in 0..n {
+                t.push_str(&format!("    P.R{i}.match(s)\n"));
+            }
+        }
+        t
+    };
+    let defaults = {
+        let mut t = String::from("import re\nimport sys\n");
+        for i in 0..n {
+            t.push_str(&format!(
+                "\n\ndef h{i}(ok=re.match(r\"^\\d+$\", sys.argv[0])):\n    return ok\n"
+            ));
+        }
+        t
+    };
+    for (name, text) in [
+        ("self", attributes("self")),
+        ("class name", attributes("class")),
+        ("defaults", defaults),
+    ] {
+        let started = std::time::Instant::now();
+        let (stops, helper, _) = regex_marks(name, &text, &[]);
+        let took = started.elapsed();
+        assert!(took.as_secs() < 15, "{name}: {took:?}");
+        assert!(stops.is_empty(), "{name}: {stops:?}");
+        assert_eq!(helper.len(), n, "{name}");
+    }
+}
+
 /// The Python frontend run as `extract_py` runs it, with at most `data`
 /// bytes of data (RLIMIT_DATA).
 fn extract_py_within(src: &Path, data: u64) -> Program {

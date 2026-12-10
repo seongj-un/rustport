@@ -323,6 +323,20 @@ SCOPE_KINDS = (
 )
 
 
+def runs_outside(scope, child):
+    """Whether `child`, a child node of scope node `scope`, runs in the
+    code around the scope, not in it (issue #62): a function's or a
+    lambda's parameter list (defaults, annotations) and return annotation,
+    decorators, a class's bases and keywords. `def m(self, x=P)` in a
+    class body reads the class's `P`, not a name of `m`."""
+    if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+        if child is scope.args or child is getattr(scope, "returns", None):
+            return True
+    if isinstance(scope, ast.ClassDef) and any(child is b for b in scope.bases + scope.keywords):
+        return True
+    return any(child is d for d in getattr(scope, "decorator_list", ()))
+
+
 def regex_difference(text, flags, use="other"):
     """(why, helper) for pattern `text` used by `use`: "search" (re.search
     and re.match), "fullmatch", or "other" (findall, finditer, split, sub,
@@ -1071,17 +1085,19 @@ class Program:
         `rel` whose span holds `node`, outermost first, as (node, start,
         end): found among its ancestors, so a lookup costs the depth of the
         tree, not the size of the module (review of #57). A decorator lies
-        outside its function's span and is not counted inside it."""
+        outside its function's span and is not counted inside it, nor are
+        the parameter list, return annotation and class bases, which run
+        in the code around (`runs_outside`, issue #62)."""
         parents = self.parents(rel)
         start, end = (node.lineno, node.col_offset), (node.end_lineno, node.end_col_offset)
         found = []
-        each = parents.get(id(node))
+        child, each = node, parents.get(id(node))
         while each is not None:
-            if isinstance(each, SCOPE_KINDS):
+            if isinstance(each, SCOPE_KINDS) and not runs_outside(each, child):
                 first, last = (each.lineno, each.col_offset), (each.end_lineno, each.end_col_offset)
                 if first <= start and end <= last:
                     found.append((each, first, last))
-            each = parents.get(id(each))
+            child, each = each, parents.get(id(each))
         found.reverse()
         return found
 
@@ -1140,10 +1156,15 @@ class Program:
         if len(targets) != 1 or not isinstance(targets[0], ast.Name):
             return None
         name = targets[0].id
+        owner = self.parents(rel).get(id(stmt))
         if self.global_at(rel, targets[0], name):
             if self.module_bindings(rel).get(name, 0) != 1 or self.named_elsewhere(rel, name):
                 return None
             within = [n for n in self.names_in(rel, self.trees[rel])[2].get(name, []) if self.global_at(rel, n, name)]
+        elif isinstance(owner, ast.ClassDef):
+            within = self.class_attribute_reads(rel, owner, name)
+            if within is None:
+                return None
         else:
             tables = self.scope_index(rel)
             around = [each for each, _, _ in self.around(rel, targets[0])
@@ -1172,6 +1193,81 @@ class Program:
             within = loads.get(name, [])
         uses = [self.method_use(rel, n) for n in within]
         return None if any(u is None for u in uses) else uses
+
+    def class_attribute_reads(self, rel, cls, name):
+        """Issue #62: the nodes that may read class attribute `name` of
+        class `cls` (bound in its body), when they can all be found: every
+        attribute `.name` of the program (`self.name`, `Cls.name`,
+        `obj.name`: whatever the receiver, each counts as a use, so another
+        class's attribute of that name only adds uses) and every `name`
+        read inside the class. None when another module reads an attribute
+        `name` or imports a name `name`, anything stores or deletes an
+        attribute `name`, or some module names it as a text
+        (`getattr(x, "name")`) or reaches attributes by a name chosen at
+        run time (`getattr`/`setattr`/`delattr` with a computed name,
+        `vars`, `__dict__`)."""
+        if self.named_elsewhere(rel, name):
+            return None
+        for other in self.trees:
+            _, texts, dynamic = self.attribute_index(other)
+            if dynamic or name in texts:
+                return None
+        attrs = self.attribute_index(rel)[0].get(name, [])
+        if any(not isinstance(n.ctx, ast.Load) for n in attrs):
+            return None
+        return attrs + self.names_in(rel, cls)[2].get(name, [])
+
+    def attribute_index(self, rel):
+        """For module `rel`, built once (issue #62): its attribute nodes by
+        name, the texts of its string constants, and whether it reaches
+        attributes by a name chosen at run time (`getattr`, `setattr` or
+        `delattr` with a name that is not a literal, `vars`, `__dict__`)."""
+        cache = self.__dict__.setdefault("_attribute_index", {})
+        if rel not in cache:
+            attrs, texts, dynamic = {}, set(), False
+            for n in ast.walk(self.trees[rel]):
+                if isinstance(n, ast.Attribute):
+                    attrs.setdefault(n.attr, []).append(n)
+                    dynamic = dynamic or n.attr == "__dict__"
+                elif isinstance(n, ast.Constant) and isinstance(n.value, str):
+                    texts.add(n.value)
+                elif isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in ("getattr", "setattr", "delattr", "vars"):
+                    given = n.args[1] if len(n.args) > 1 else None
+                    named = isinstance(given, ast.Constant) and isinstance(given.value, str)
+                    dynamic = dynamic or n.func.id == "vars" or not named
+            cache[rel] = (attrs, texts, dynamic)
+        return cache[rel]
+
+    def check_regex_outside_units(self, rel, scope):
+        """Issue #62: checks the `re` calls of module `rel` in code no unit
+        and no top-level check walks: function and lambda defaults,
+        decorators, class bases and keywords, and the statements of a class
+        body other than its methods and nested classes (they run once,
+        when the definition runs). One walk of the module finds them, and
+        each node is read once (`seen`): a lambda inside a default is not
+        read again for its own defaults."""
+        roots = []
+        for node in ast.walk(self.trees[rel]):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                roots.extend(node.decorator_list)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                roots.extend(node.args.defaults)
+                roots.extend(d for d in node.args.kw_defaults if d is not None)
+            elif isinstance(node, ast.ClassDef):
+                roots.extend(node.bases)
+                roots.extend(k.value for k in node.keywords)
+                roots.extend(s for s in node.body if not isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)))
+        seen = set()
+        for root in roots:
+            stack = [root]
+            while stack:
+                n = stack.pop()
+                if id(n) in seen:
+                    continue
+                seen.add(id(n))
+                if isinstance(n, ast.Call):
+                    self.check_regex(rel, n, scope)
+                stack.extend(ast.iter_child_nodes(n))
 
     def module_constant(self, rel, name):
         """The value of the one top-level `name = value` of module `rel`
@@ -1752,6 +1848,7 @@ class Extractor:
                             program.mark_unsupported(rel, node, "top-level destructuring")
                 module["statements"].append(snippet(rel, lines, node))
         self.top_level_file_operations(rel, body, scope)
+        program.check_regex_outside_units(rel, scope)
         return module
 
     def top_level_file_operations(self, rel, body, scope):
