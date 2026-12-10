@@ -1200,12 +1200,13 @@ class Program:
         attribute `.name` of the program (`self.name`, `Cls.name`,
         `obj.name`: whatever the receiver, each counts as a use, so another
         class's attribute of that name only adds uses) and every `name`
-        read inside the class. None when another module reads an attribute
-        `name` or imports a name `name`, anything stores or deletes an
-        attribute `name`, or some module names it as a text
-        (`getattr(x, "name")`) or reaches attributes by a name chosen at
-        run time (`getattr`/`setattr`/`delattr` with a computed name,
-        `vars`, `__dict__`)."""
+        read inside the class. A store or `del` of an attribute `name` is
+        among them and is no method use, so it stops the pattern too. None
+        when another module reads an attribute `name` or imports a name
+        `name`, or some module names it as a text (`getattr(x, "name")`) or
+        reaches attributes by a name chosen at run time
+        (`getattr`/`setattr`/`delattr` with a computed name, `vars`,
+        `__dict__`)."""
         if self.named_elsewhere(rel, name):
             return None
         for other in self.trees:
@@ -1213,8 +1214,6 @@ class Program:
             if dynamic or name in texts:
                 return None
         attrs = self.attribute_index(rel)[0].get(name, [])
-        if any(not isinstance(n.ctx, ast.Load) for n in attrs):
-            return None
         return attrs + self.names_in(rel, cls)[2].get(name, [])
 
     def attribute_index(self, rel):
