@@ -407,6 +407,20 @@ func isRefType(t types.Type) bool {
 	return false
 }
 
+// varRebound: the code assigns package variable v another value or takes
+// its address; a write through it (`*v = x`) is not one.
+func (x *extractor) varRebound(v *types.Var) bool {
+	for _, p := range x.m.order {
+		for _, f := range p.files {
+			flags := x.usesOf(v, f.ast, p.info, 0)
+			if flags.rebound || flags.addressed {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // varWritten reports a package variable that some code changes.
 func (x *extractor) varWritten(v *types.Var) bool {
 	for _, p := range x.m.order {

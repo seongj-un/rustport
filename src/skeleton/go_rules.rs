@@ -129,9 +129,7 @@ pub(super) fn uncomputed_package_variables(program: &Program) -> Vec<ir::Unsuppo
         for module in g.files_of(&dir) {
             for item in &module.items {
                 if let Item::Const(c) = item
-                    && c.calls
-                    && !c.mutated
-                    && c.init_order.is_some()
+                    && c.before_main()
                     && let Err(why) = g.cell_ty(c, &dir)
                 {
                     let excerpt: String = c
@@ -183,15 +181,15 @@ pub(super) fn generate(program: &Program, package: &str) -> Skeleton {
     }
     let mut inits = Vec::new();
     for dir in &order {
-        // Package variables whose initial value calls a function, in Go's
-        // initialization order, before the package's `init` functions
-        // (issue #55); the rules wrote them as cells (`constant_slot`).
+        // Package variables whose initial value calls a function (issue
+        // #55) or reads a variable the code changes (issue #60), in Go's
+        // initialization order, before the package's `init` functions;
+        // the rules wrote them as cells (`constant_slot`).
         let mut vars: Vec<(u32, String)> = Vec::new();
         for module in g.files_of(dir) {
             for item in &module.items {
                 if let Item::Const(c) = item
-                    && c.calls
-                    && !c.mutated
+                    && c.before_main()
                     && let Some(order) = c.init_order
                 {
                     // One the rules cannot type is outside v1 (the
@@ -352,27 +350,49 @@ impl<'p> Gen<'p> {
             .collect()
     }
 
-    /// Packages with the packages they import first.
+    /// The package folders in Go's package initialization order (issue
+    /// #60): the frontend's `init_rank`, which follows the standard
+    /// packages and what has something to initialize as Go 1.27.5 does.
+    /// IR without ranks gets the spec's rule over the project's own
+    /// packages: of those sorted by import path, each step takes the
+    /// first one not yet taken whose imports all are.
     fn package_order(&self) -> Vec<String> {
-        fn visit(g: &Gen<'_>, dir: &str, done: &mut Vec<String>, seen: &mut BTreeSet<String>) {
-            if !seen.insert(dir.to_string()) {
-                return;
-            }
-            for module in g.files_of(dir) {
-                for import in &module.imports {
-                    if let Some(dep) = &import.file
-                        && g.pkgs.contains_key(dep)
-                    {
-                        visit(g, dep, done, seen);
-                    }
+        let package = |dir: &str| {
+            self.files_of(dir)
+                .into_iter()
+                .find_map(|m| m.package.as_ref())
+        };
+        let mut dirs: Vec<String> = self.pkgs.keys().cloned().collect();
+        if dirs
+            .iter()
+            .all(|d| package(d).and_then(|p| p.init_rank).is_some())
+        {
+            dirs.sort_by_key(|d| package(d).and_then(|p| p.init_rank));
+            return dirs;
+        }
+        dirs.sort_by_key(|d| package(d).map(|p| p.path.clone()).unwrap_or_default());
+        let imports = |dir: &str| -> BTreeSet<String> {
+            self.files_of(dir)
+                .iter()
+                .flat_map(|m| m.imports.iter())
+                .filter_map(|i| i.file.clone())
+                .filter(|dep| dep != dir && self.pkgs.contains_key(dep))
+                .collect()
+        };
+        let mut done: Vec<String> = Vec::new();
+        while done.len() < dirs.len() {
+            let next = dirs
+                .iter()
+                .find(|d| !done.contains(d) && imports(d).iter().all(|dep| done.contains(dep)));
+            match next {
+                Some(d) => done.push(d.clone()),
+                // An import cycle, which Go refuses: the rest as sorted.
+                None => {
+                    let rest: Vec<String> =
+                        dirs.iter().filter(|d| !done.contains(d)).cloned().collect();
+                    done.extend(rest);
                 }
             }
-            done.push(dir.to_string());
-        }
-        let mut done = Vec::new();
-        let mut seen = BTreeSet::new();
-        for dir in self.pkgs.keys() {
-            visit(self, dir, &mut done, &mut seen);
         }
         done
     }
@@ -1241,8 +1261,9 @@ impl Gen<'_> {
         // flag.Bool(..)`): Go runs that once, before `main`. The rules
         // keep the value in a cell and `main.rs` computes it in Go's
         // initialization order (issue #55); the model writes the value.
-        if c.calls
-            && c.init_order.is_some()
+        // So does one that reads a variable the code changes (`var limit =
+        // base * 2`, issue #60).
+        if c.before_main()
             && let Ok(ty) = self.cell_ty(c, dir)
         {
             let cell = format!("{}_CELL", rust.to_uppercase());

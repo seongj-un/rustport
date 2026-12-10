@@ -44,6 +44,9 @@ type Package struct {
 	Name string `json:"name"`
 	// Path is the import path.
 	Path string `json:"path"`
+	// InitRank is the package's place among the project packages in Go's
+	// package initialization order (initRanks).
+	InitRank *int `json:"init_rank,omitempty"`
 }
 
 type Import struct {
@@ -176,6 +179,9 @@ type Const struct {
 	// Calls: the initial value calls a function when the package is
 	// initialized (initCalls).
 	Calls bool `json:"calls,omitempty"`
+	// ReadsChanged: without a call, the initial value reads a package
+	// variable the code changes (readsChanged); also computed before main.
+	ReadsChanged bool `json:"reads_changed,omitempty"`
 }
 
 func (t *TypeAlias) itemName() string { return t.Name }

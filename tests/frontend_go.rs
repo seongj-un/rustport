@@ -411,6 +411,68 @@ fn bodyless_functions_cgo_ignored_files_and_unimported_packages() {
     }
 }
 
+/// Issue #60: a file is skipped as a generator only when Go leaves it out
+/// too and every constraint line Go reads is the tag `ignore`, so a
+/// generator with the old `// +build ignore` (with or without
+/// `//go:build ignore`) is skipped. `//go:buildignore` is no constraint
+/// for Go: the file is built, so it is read with its package, which only
+/// that file's importer reaches, and what it holds outside v1 stays listed.
+#[test]
+fn only_what_go_leaves_out_is_skipped_as_ignored() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir_all(src.join("hidden")).unwrap();
+    fs::write(src.join("go.mod"), "module probe\n\ngo 1.27\n").unwrap();
+    let files = [
+        (
+            "main.go",
+            "package main\n\nimport \"probe/hidden\"\n\nfunc main() { hidden.Run() }\n",
+        ),
+        (
+            "hidden/hidden.go",
+            "//go:buildignore\n\npackage hidden\n\nfunc Run() { go func() {}() }\n",
+        ),
+        (
+            "gen.go",
+            "//go:build ignore\n// +build ignore\n\npackage main\n\nfunc main() { go func() {}() }\n",
+        ),
+        (
+            "old.go",
+            "// +build ignore\n\npackage main\n\nfunc main() { go func() {}() }\n",
+        ),
+    ];
+    for (name, text) in files {
+        fs::write(src.join(name), text).unwrap();
+    }
+    let program = extract_go(&src).unwrap_or_else(|e| panic!("{e}"));
+    let files: Vec<&str> = program
+        .unsupported
+        .iter()
+        .map(|u| u.file.as_str())
+        .collect();
+    assert!(
+        files.contains(&"hidden/hidden.go"),
+        "{:#?}",
+        program.unsupported
+    );
+    assert!(
+        !files.iter().any(|f| *f == "gen.go" || *f == "old.go"),
+        "{:#?}",
+        program.unsupported
+    );
+    assert!(program.module("hidden/hidden.go").is_some());
+    for note in [
+        "gen.go: //go:build ignore: not part of the build, not read",
+        "old.go: //go:build ignore: not part of the build, not read",
+    ] {
+        assert!(
+            program.notes.iter().any(|n| n == note),
+            "{note}: {:?}",
+            program.notes
+        );
+    }
+}
+
 /// Issue #55: a file of 16000 `go f()` lines (about 200 KB) reads within a
 /// 256 MiB data limit. Before, every entry kept its own copy of the whole
 /// file and the frontend reached 768 MiB on 128 KB. Five entries of the

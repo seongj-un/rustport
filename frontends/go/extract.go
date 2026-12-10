@@ -20,6 +20,9 @@ type extractor struct {
 	declFile map[types.Object]string
 	// pkgOf is the package of each file.
 	pkgOf map[string]*pkg
+	// initRank is each project package's place in Go's package
+	// initialization order, by import path (initRanks).
+	initRank map[string]int
 	// params holds what each function does with its parameters, by the
 	// parameter's object.
 	paramFlags map[*types.Var]useFlags
@@ -32,6 +35,61 @@ type extractor struct {
 	// called holds, for each file, the expressions a call calls (built
 	// once per file: calledHere).
 	called map[*file]map[ast.Expr]bool
+	// initExprs is the initial value of each package variable set by its
+	// own expression, with its package's type info (Info.InitOrder).
+	initExprs map[*types.Var]initExpr
+	// readsMemo and writtenMemo hold readsChanged and varWritten per
+	// variable.
+	readsMemo   map[*types.Var]bool
+	writtenMemo map[*types.Var]bool
+}
+
+type initExpr struct {
+	expr ast.Expr
+	info *types.Info
+}
+
+// readsChanged: the initial value of package variable v reads, when the
+// package is initialized, a package variable the code changes, directly
+// or through the initial values of the variables it reads (issue #60).
+// Go computes it before main; computed at first use it would see the
+// change (`var base = 10; var limit = base * 2` with `base = 1` in main).
+// The bodies of function literals do not run then.
+func (x *extractor) readsChanged(v *types.Var) bool {
+	if got, ok := x.readsMemo[v]; ok {
+		return got
+	}
+	x.readsMemo[v] = false // Go refuses initialization cycles
+	init, ok := x.initExprs[v]
+	if !ok {
+		return false
+	}
+	found := false
+	ast.Inspect(init.expr, func(n ast.Node) bool {
+		switch n := n.(type) {
+		case *ast.FuncLit:
+			return false
+		case *ast.Ident:
+			if w, ok := init.info.Uses[n].(*types.Var); ok && w.Pkg() != nil && w.Parent() == w.Pkg().Scope() {
+				if x.written(w) || x.readsChanged(w) {
+					found = true
+				}
+			}
+		}
+		return !found
+	})
+	x.readsMemo[v] = found
+	return found
+}
+
+// written is varWritten, once per variable.
+func (x *extractor) written(v *types.Var) bool {
+	if got, ok := x.writtenMemo[v]; ok {
+		return got
+	}
+	got := x.varWritten(v)
+	x.writtenMemo[v] = got
+	return got
 }
 
 func extract(src, goroot string) (*Program, error) {
@@ -40,17 +98,28 @@ func extract(src, goroot string) (*Program, error) {
 		return nil, err
 	}
 	x := &extractor{
-		m:          m,
-		declFile:   map[types.Object]string{},
-		pkgOf:      map[string]*pkg{},
-		paramFlags: map[*types.Var]useFlags{},
-		funcs:      map[*ast.FuncDecl]*Function{},
-		methods:    map[*types.TypeName][]*Method{},
-		seenStd:    map[string]bool{},
-		called:     map[*file]map[ast.Expr]bool{},
+		m:           m,
+		declFile:    map[types.Object]string{},
+		pkgOf:       map[string]*pkg{},
+		paramFlags:  map[*types.Var]useFlags{},
+		funcs:       map[*ast.FuncDecl]*Function{},
+		methods:     map[*types.TypeName][]*Method{},
+		seenStd:     map[string]bool{},
+		called:      map[*file]map[ast.Expr]bool{},
+		initExprs:   map[*types.Var]initExpr{},
+		readsMemo:   map[*types.Var]bool{},
+		writtenMemo: map[*types.Var]bool{},
+	}
+	for _, p := range m.order {
+		for _, init := range p.info.InitOrder {
+			if len(init.Lhs) == 1 {
+				x.initExprs[init.Lhs[0]] = initExpr{expr: init.Rhs, info: p.info}
+			}
+		}
 	}
 	x.index()
 	x.analyzeParams()
+	x.initRank = initRanks(m)
 	prog := &Program{
 		SchemaVersion: schemaVersion,
 		Lang:          "go",
@@ -180,7 +249,7 @@ func (x *extractor) module(p *pkg, f *file) *Module {
 		Imports:    []Import{},
 		Items:      []Item{},
 		Statements: []Snippet{},
-		Package:    &Package{Dir: p.dir, Name: p.name, Path: p.path},
+		Package:    &Package{Dir: p.dir, Name: p.name, Path: p.path, InitRank: x.rankOf(p.path)},
 	}
 	for _, spec := range f.ast.Imports {
 		ip, _ := strconv.Unquote(spec.Path.Value)
@@ -404,6 +473,14 @@ func (x *extractor) valueItems(p *pkg, f *file, d *ast.GenDecl, s *ast.ValueSpec
 		case *types.Var:
 			c.Variable = true
 			c.Mutated = x.varWritten(o)
+			// A pointer kept in a cell (`var verbose = flag.Bool(..)`) is
+			// a shared go::Ptr: writing through it (`*verbose = true`, a
+			// pointer method) changes what every read sees, as in Go.
+			// Only assigning the variable or taking its address changes
+			// it (issue #60).
+			if _, ptr := o.Type().Underlying().(*types.Pointer); ptr && calls && c.Mutated && !x.varRebound(o) {
+				c.Mutated = false
+			}
 			if len(s.Values) == len(s.Names) {
 				for i, name := range s.Names {
 					if name == n {
@@ -418,6 +495,12 @@ func (x *extractor) valueItems(p *pkg, f *file, d *ast.GenDecl, s *ast.ValueSpec
 			// main, in Info.InitOrder (issue #55). One with a call is run
 			// once in that order; changed by the code too, it cannot be.
 			c.Calls = calls
+			// Without a call, an initial value that reads a variable the
+			// code changes is computed before main as well (issue #60).
+			c.ReadsChanged = !calls && x.readsChanged(o)
+			if c.ReadsChanged && c.Mutated {
+				x.m.unsupported(f.rel, n.Pos(), "package variable changed by the code whose initial value reads another changed variable")
+			}
 			for i, init := range p.info.InitOrder {
 				if len(init.Lhs) == 1 && init.Lhs[0] == o {
 					order := i
