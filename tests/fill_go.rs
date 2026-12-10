@@ -435,6 +435,99 @@ fn trait_blocks_read_in_seconds() {
     assert_eq!(got.functions.len(), n);
 }
 
+/// Reading an answer at its worst shape, n = 4000 (issue #69): a module of
+/// 4000 types, each with a method of an interface and one of its own, and
+/// 4000 functions; one answer filling all 12000 slots in 8000 `impl`
+/// blocks, with 4000 helper functions, 4000 helper methods and 4000 `use`
+/// lines. Each item is looked up in a table of the module's slots, not
+/// in the slots themselves, so reading is linear in the answer: four
+/// times the items take about four times as long (sixteen when it was
+/// quadratic; the base commit had not finished n = 4000 after nine
+/// minutes).
+#[test]
+fn an_answer_reads_in_time_linear_in_its_items() {
+    let small = read_shape(1000);
+    let large = read_shape(4000);
+    eprintln!("n = 1000: {small:?}, n = 4000: {large:?}");
+    assert!(large.as_secs() < 60, "{large:?}");
+    assert!(
+        large.as_secs_f64() < 8.0 * small.as_secs_f64(),
+        "{small:?} then {large:?}"
+    );
+}
+
+/// Reads and applies the answer of [`an_answer_reads_in_time_linear_in_its_items`]
+/// for `n` types: the time it took.
+fn read_shape(n: usize) -> std::time::Duration {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    let mut text =
+        String::from("package main\n\nimport \"fmt\"\n\ntype Namer interface{ Name() string }\n");
+    for i in 0..n {
+        text.push_str(&format!(
+            "\ntype T{i} struct{{ N int }}\n\nfunc (t T{i}) Name() string {{ return \"t{i}\" }}\n\nfunc (t T{i}) Size() int {{ return t.N }}\n\nfunc F{i}(x int) int {{ return x + {i} }}\n"
+        ));
+    }
+    text.push_str(
+        "\nfunc main() {\n\tvar n Namer = T0{}\n\tfmt.Println(n.Name(), T0{}.Size(), F0(1))\n}\n",
+    );
+    write_project(&src, &[("main.go", &text)]);
+    let program = extract_go(&src).unwrap();
+    let s = skeleton::generate(&program, "probe");
+    let slots: Vec<_> = s
+        .slots
+        .iter()
+        .filter(|slot| slot.rule_body.is_none() && slot.name != "main")
+        .collect();
+    assert_eq!(slots.len(), 3 * n);
+    let wanted: BTreeSet<String> = slots.iter().map(|slot| slot.id.clone()).collect();
+    let mut answer = String::from("```rust\n");
+    for i in 0..n {
+        answer.push_str(&format!("use std::fmt::Write as W{i};\n"));
+    }
+    for slot in &slots {
+        let signature = slot.signature.as_deref().unwrap();
+        let function = format!("{signature} {{\n        unreachable!()\n    }}\n");
+        match slot.owner.as_deref() {
+            Some(owner) if owner.contains(" for ") => {
+                answer.push_str(&format!("impl {owner} {{\n    {function}}}\n"));
+            }
+            Some(owner) => answer.push_str(&format!(
+                "impl {owner} {{\n    {function}\n    fn helper_of_{}(&self) -> i64 {{\n        1\n    }}\n}}\n",
+                owner.to_lowercase()
+            )),
+            None => answer.push_str(&format!(
+                "{function}\nfn helper_{}() -> i64 {{\n    2\n}}\n",
+                slot.name
+            )),
+        }
+    }
+    answer.push_str("```\n");
+    let started = std::time::Instant::now();
+    let got = read(
+        &Ask {
+            skeleton: &s,
+            default_module: Some("main_go"),
+            wanted: &wanted,
+            require_all: true,
+        },
+        &answer,
+    );
+    let mut filled = Filled::default();
+    got.apply(&mut filled);
+    let took = started.elapsed();
+    assert!(
+        got.problems.is_empty(),
+        "{}",
+        messages(&got).chars().take(500).collect::<String>()
+    );
+    assert_eq!(got.functions.len(), 3 * n);
+    assert_eq!(got.items.len(), n);
+    assert_eq!(got.methods.len(), n);
+    assert_eq!(filled.uses["main_go"].len(), n);
+    took
+}
+
 /// The Go rules of the answer check at their worst shapes, n = 2000: one
 /// function with 2000 runtime and 2000 std printing macros, 2000 `rt_`
 /// calls passing the same name, and 2000 `use` lines of std::io names.

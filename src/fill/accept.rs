@@ -12,7 +12,8 @@
 //! - functions the rules wrote, and items other than functions, `use` lines,
 //!   helper types, consts and `impl` blocks, are not taken.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use proc_macro2::{Delimiter, Spacing, TokenStream, TokenTree};
 use quote::ToTokens;
@@ -21,7 +22,7 @@ use syn::ext::IdentExt;
 use crate::crate_check::{self, ALLOWED_CRATES, ALLOWED_PROCESS_ITEMS};
 use crate::skeleton::{
     Filled, RUNTIME_C_WRITES, RUNTIME_GO_WRITES, RUNTIME_JS_WRITES, RUNTIME_PY_WRITES, Skeleton,
-    Slot, SlotKind, slice_lines,
+    Slot, SlotKind,
 };
 
 /// Path roots every module may use besides the allowed crates and the
@@ -83,12 +84,20 @@ impl Answer {
         for (module, owner, name, code) in &self.methods {
             filled.set_method(module, owner, name, code.clone());
         }
+        // The names each module imports, read once (issue #69: reading
+        // every line again for each new one took 4000 lines past a
+        // minute).
+        let mut imported: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for (module, line) in &self.uses {
             let lines = filled.uses.entry(module.clone()).or_default();
+            let names = imported
+                .entry(module.clone())
+                .or_insert_with(|| lines.iter().filter_map(|l| use_leaf_name(l)).collect());
             // One name, one import: a second `use` of a name already
             // imported would not compile.
-            let name = use_leaf_name(line);
-            if name.is_some() && lines.iter().any(|l| use_leaf_name(l) == name) {
+            if let Some(name) = use_leaf_name(line)
+                && !names.insert(name)
+            {
                 continue;
             }
             lines.insert(line.clone());
@@ -216,12 +225,30 @@ pub fn read(ask: &Ask<'_>, text: &str) -> Answer {
                 continue;
             }
         };
+        let header = ask
+            .skeleton
+            .modules
+            .iter()
+            .find(|m| m.name == module)
+            .and_then(|m| syn::parse_file(&m.header).ok());
         let reader = Reader {
             ask,
             module: &module,
             code: &block.code,
+            line_starts: std::iter::once(0)
+                .chain(block.code.match_indices('\n').map(|(i, _)| i + 1))
+                .collect(),
             local_roots: local_roots(ask.skeleton, &module, &file),
             in_scope: in_scope(ask.skeleton, &module),
+            table: SlotTable::new(ask.skeleton, &module, header.as_ref()),
+            imported: RefCell::new(
+                answer
+                    .uses
+                    .iter()
+                    .filter(|(m, _)| *m == module)
+                    .filter_map(|(_, l)| use_leaf_name(l))
+                    .collect(),
+            ),
         };
         for item in &file.items {
             reader.item(item, &mut answer);
@@ -396,15 +423,96 @@ pub fn use_leaf_name(line: &str) -> Option<String> {
     }
 }
 
+/// The slots and declared types of one module, by name: built once per
+/// code block, so that reading an answer is linear in its items (issue
+/// #69: looking each item up among the module's slots, and its type in
+/// the header's text, made 4000 `impl` blocks take 29 seconds).
+#[derive(Default)]
+struct SlotTable<'a> {
+    /// Free functions by name.
+    free: HashMap<&'a str, &'a Slot>,
+    /// Methods by owner (`Text`, `Formatter for Text`) and name.
+    methods: HashMap<(String, String), &'a Slot>,
+    /// Every slot owner.
+    owners: HashSet<&'a str>,
+    /// The owners `Trait for Ty`, by the trait's last segment and the type.
+    trait_blocks: HashMap<(String, String), &'a str>,
+    /// Types the module's header declares (`pub struct Name`).
+    declared: HashSet<String>,
+    /// Some slot of the module comes from code that writes files.
+    writes: bool,
+}
+
+impl<'a> SlotTable<'a> {
+    /// The first slot of a name wins, as a search in slot order found it.
+    fn new(skeleton: &'a Skeleton, module: &str, header: Option<&syn::File>) -> Self {
+        let mut table = SlotTable::default();
+        for slot in skeleton.slots.iter().filter(|s| s.module == module) {
+            table.writes |= slot.writes_files;
+            let Some(owner) = slot.owner.as_deref() else {
+                table.free.entry(slot.name.as_str()).or_insert(slot);
+                continue;
+            };
+            table.owners.insert(owner);
+            table
+                .methods
+                .entry((owner.to_string(), slot.name.clone()))
+                .or_insert(slot);
+            if let Some((tr, ty)) = owner.split_once(" for ") {
+                let last = tr.rsplit("::").next().unwrap_or(tr).trim();
+                table
+                    .trait_blocks
+                    .entry((last.to_string(), ty.to_string()))
+                    .or_insert(owner);
+            }
+        }
+        for item in header.map_or(&[][..], |h| &h.items[..]) {
+            let (vis, ident) = match item {
+                syn::Item::Struct(s) => (&s.vis, &s.ident),
+                syn::Item::Enum(e) => (&e.vis, &e.ident),
+                syn::Item::Type(t) => (&t.vis, &t.ident),
+                _ => continue,
+            };
+            if matches!(vis, syn::Visibility::Public(_)) {
+                table.declared.insert(ident.to_string());
+            }
+        }
+        table
+    }
+
+    fn method(&self, owner: &str, name: &str) -> Option<&'a Slot> {
+        self.methods
+            .get(&(owner.to_string(), name.to_string()))
+            .copied()
+    }
+}
+
 struct Reader<'a> {
     ask: &'a Ask<'a>,
     module: &'a str,
     code: &'a str,
+    /// The byte offset each line of `code` starts at.
+    line_starts: Vec<usize>,
     local_roots: BTreeSet<String>,
     in_scope: BTreeSet<String>,
+    table: SlotTable<'a>,
+    /// The names the answer's `use` lines bring into this module so far.
+    imported: RefCell<BTreeSet<String>>,
 }
 
 impl Reader<'_> {
+    /// The byte offset of a span position in `code`, as
+    /// [`crate::skeleton::offset`] finds it, from the line table.
+    fn offset(&self, at: proc_macro2::LineColumn) -> Option<usize> {
+        let start = *self.line_starts.get(at.line.checked_sub(1)?)?;
+        let rest = &self.code[start..];
+        let column = rest
+            .char_indices()
+            .nth(at.column)
+            .map_or(rest.len(), |(i, _)| i);
+        Some(start + column)
+    }
+
     /// The item's text as the model wrote it, with the indentation of an
     /// item nested in an `impl` block taken off.
     fn text_of(&self, tokens: TokenStream) -> Option<String> {
@@ -412,13 +520,15 @@ impl Reader<'_> {
         let first = iter.next()?;
         let last = iter.last().unwrap_or_else(|| first.clone());
         let start = first.span().start();
-        let text = slice_lines(self.code, start, last.span().end())?;
-        let indent = self
+        let text = self
             .code
-            .lines()
-            .nth(start.line.saturating_sub(1))
-            .map(|line| {
-                line.chars()
+            .get(self.offset(start)?..self.offset(last.span().end())?)?;
+        let indent = self
+            .line_starts
+            .get(start.line.saturating_sub(1))
+            .map(|&at| {
+                self.code[at..]
+                    .chars()
                     .take_while(|c| *c == ' ')
                     .count()
                     .min(start.column)
@@ -439,11 +549,7 @@ impl Reader<'_> {
     /// Whether code in this module may write files: some function of the
     /// module comes from TypeScript or Python that writes files.
     fn module_writes(&self) -> bool {
-        self.ask
-            .skeleton
-            .module_slots(self.module)
-            .iter()
-            .any(|s| s.writes_files)
+        self.table.writes
     }
 
     fn item(&self, item: &syn::Item, answer: &mut Answer) {
@@ -461,14 +567,13 @@ impl Reader<'_> {
                     }
                     let mut leaves = Vec::new();
                     flatten_use(&u.tree, &mut prefix, &mut leaves);
+                    let mut imported = self.imported.borrow_mut();
                     for (line, name) in leaves {
-                        let taken = name.as_ref().is_some_and(|n| {
-                            self.in_scope.contains(n)
-                                || answer.uses.iter().any(|(m, l)| {
-                                    m == self.module && use_leaf_name(l).as_ref() == Some(n)
-                                })
-                        });
+                        let taken = name
+                            .as_ref()
+                            .is_some_and(|n| self.in_scope.contains(n) || imported.contains(n));
                         if !taken {
+                            imported.extend(name);
                             answer.uses.push((self.module.to_string(), line));
                         }
                     }
@@ -480,13 +585,7 @@ impl Reader<'_> {
             }
             syn::Item::Fn(f) => {
                 let name = f.sig.ident.to_string();
-                let slot = self
-                    .ask
-                    .skeleton
-                    .module_slots(self.module)
-                    .into_iter()
-                    .find(|s| s.owner.is_none() && s.name == name);
-                match slot {
+                match self.table.free.get(name.as_str()) {
                     Some(slot) => self.slot_fn(slot, &f.vis, &f.sig, f.to_token_stream(), answer),
                     None => self.helper(format!("fn {name}"), item.to_token_stream(), answer),
                 }
@@ -564,18 +663,7 @@ impl Reader<'_> {
             _ => None,
         };
         let known = self_name.as_ref().is_some_and(|name| {
-            self.ask
-                .skeleton
-                .module_slots(self.module)
-                .iter()
-                .any(|s| s.owner.as_deref() == Some(name))
-                || self
-                    .ask
-                    .skeleton
-                    .modules
-                    .iter()
-                    .find(|m| m.name == self.module)
-                    .is_some_and(|m| declares_type(&m.header, name))
+            self.table.owners.contains(name.as_str()) || self.table.declared.contains(name)
         });
         // Go: the methods a type has for a project interface are slots in
         // the skeleton's `impl Trait for Type` block (the slot's owner is
@@ -624,13 +712,7 @@ impl Reader<'_> {
                 continue;
             };
             let name = f.sig.ident.to_string();
-            let slot = self
-                .ask
-                .skeleton
-                .module_slots(self.module)
-                .into_iter()
-                .find(|s| s.owner.as_deref() == Some(owner.as_str()) && s.name == name);
-            match slot {
+            match self.table.method(&owner, &name) {
                 Some(slot) => self.slot_fn(slot, &f.vis, &f.sig, f.to_token_stream(), answer),
                 None => {
                     let id = format!("{}::{owner}::{name}", self.module);
@@ -659,16 +741,10 @@ impl Reader<'_> {
     /// last segment as `path` (`Formatter`, `crate::report::Formatter`).
     fn trait_block(&self, path: &syn::Path, ty: &str) -> Option<String> {
         let last = path.segments.last()?.ident.to_string();
-        self.ask
-            .skeleton
-            .module_slots(self.module)
-            .into_iter()
-            .filter_map(|s| s.owner.clone())
-            .find(|owner| {
-                owner.split_once(" for ").is_some_and(|(tr, t)| {
-                    t == ty && tr.rsplit("::").next().is_some_and(|l| l.trim() == last)
-                })
-            })
+        self.table
+            .trait_blocks
+            .get(&(last, ty.to_string()))
+            .map(|owner| owner.to_string())
     }
 
     /// The methods of a trait block the skeleton has (`impl Formatter for
@@ -684,13 +760,7 @@ impl Reader<'_> {
                 continue;
             };
             let name = f.sig.ident.to_string();
-            let slot = self
-                .ask
-                .skeleton
-                .module_slots(self.module)
-                .into_iter()
-                .find(|s| s.owner.as_deref() == Some(block) && s.name == name);
-            match slot {
+            match self.table.method(block, &name) {
                 Some(slot) => self.slot_fn(slot, &f.vis, &f.sig, f.to_token_stream(), answer),
                 None => answer.problems.push(Problem {
                     id: None,
@@ -1327,13 +1397,6 @@ fn use_problems(tree: &syn::UseTree, prefix: &mut Vec<String>, problems: &mut Ve
             }
         }
     }
-}
-
-fn declares_type(header: &str, name: &str) -> bool {
-    ["struct", "enum", "type"].iter().any(|kw| {
-        header.contains(&format!("pub {kw} {name} "))
-            || header.contains(&format!("pub {kw} {name}<"))
-    })
 }
 
 fn item_kind(item: &syn::Item) -> &'static str {
