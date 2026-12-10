@@ -528,87 +528,134 @@ class Program:
                     parts.append(value.value)
             return "".join(parts)
         if isinstance(node, ast.Name):
+            if not self.global_at(rel, node, node.id):
+                return None
+            # Per name and depth, so a chain of constants (`A0 = A1 + A1`)
+            # is read once per name, not once per path (issue #50 review).
+            cache = self.__dict__.setdefault("_constant_patterns", {})
+            key = (rel, node.id, depth)
+            if key not in cache:
+                cache[key] = None  # a name that reaches itself is not fixed
+                bound = self.module_constant(rel, node.id)
+                if bound is not None:
+                    cache[key] = self.static_pattern(rel, bound, scope, depth + 1)
+            return cache[key]
+        return None
+
+    def module_constant(self, rel, name):
+        """The value of the one top-level `name = value` of module `rel`
+        when nothing else in the module binds `name`, or None."""
+        cache = self.__dict__.setdefault("_module_constants", {})
+        if (rel, name) not in cache:
             bound = [
                 stmt.value for stmt in self.trees[rel].body
                 if isinstance(stmt, (ast.Assign, ast.AnnAssign)) and stmt.value is not None
-                and any(isinstance(t, ast.Name) and t.id == node.id for t in (stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]))
+                and any(isinstance(t, ast.Name) and t.id == name for t in (stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]))
             ]
-            if (len(bound) == 1 and self.module_bindings(rel, node.id) == 1
-                    and self.global_at(rel, node, node.id)):
-                return self.static_pattern(rel, bound[0], scope, depth + 1)
-        return None
+            single = len(bound) == 1 and self.module_bindings(rel).get(name, 0) == 1
+            cache[(rel, name)] = bound[0] if single else None
+        return cache[(rel, name)]
+
+    def scope_index(self, rel):
+        """For module `rel`, built once: the functions, lambdas, classes
+        and comprehensions with their spans, and its symtable blocks by
+        (kind, line, name)."""
+        cache = self.__dict__.setdefault("_scope_index", {})
+        if rel not in cache:
+            kinds = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef,
+                     ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
+            nodes = [
+                (n, (n.lineno, n.col_offset), (n.end_lineno, n.end_col_offset))
+                for n in ast.walk(self.trees[rel]) if isinstance(n, kinds)
+            ]
+            tables = {}
+            stack = [self.tables[rel]]
+            while stack:
+                table = stack.pop()
+                key = (table.get_type(), table.get_lineno(), table.get_name())
+                tables.setdefault(key, []).append(table)
+                stack.extend(table.get_children())
+            cache[rel] = (nodes, tables)
+        return cache[rel]
 
     def global_at(self, rel, node, name):
         """Whether `name` at `node` is the module's global: not a local, a
         parameter or a closure variable of the innermost function, lambda
-        or class around it (symtable), nor a comprehension's target."""
+        or class around it (symtable), nor a comprehension's target. Not
+        when that block cannot be told apart from another (two lambdas on
+        one line)."""
+        nodes, tables = self.scope_index(rel)
         inner = None
         start, end = (node.lineno, node.col_offset), (node.end_lineno, node.end_col_offset)
-        scopes = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
         comprehensions = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
-        for each in ast.walk(self.trees[rel]):
-            if not isinstance(each, scopes + comprehensions) or each is node:
-                continue
-            if not ((each.lineno, each.col_offset) <= start and end <= (each.end_lineno, each.end_col_offset)):
+        for each, first, last in nodes:
+            if each is node or not (first <= start and end <= last):
                 continue
             if isinstance(each, comprehensions):
                 for gen in each.generators:
                     if any(isinstance(n, ast.Name) and n.id == name for n in ast.walk(gen.target)):
                         return False
-            elif inner is None or (each.lineno, each.col_offset) >= (inner.lineno, inner.col_offset):
+            elif inner is None or first >= (inner.lineno, inner.col_offset):
                 inner = each
         if inner is None:
             return True
         kind = "class" if isinstance(inner, ast.ClassDef) else "function"
         label = "lambda" if isinstance(inner, ast.Lambda) else inner.name
-        stack = [self.tables[rel]]
-        while stack:
-            table = stack.pop()
-            if table.get_type() == kind and table.get_lineno() == inner.lineno and table.get_name() == label:
-                try:
-                    symbol = table.lookup(name)
-                except KeyError:
-                    return True
-                return symbol.is_global() and not (symbol.is_local() or symbol.is_parameter() or symbol.is_free())
-            stack.extend(table.get_children())
-        return False
+        found = tables.get((kind, inner.lineno, label), [])
+        if len(found) != 1:
+            return False
+        try:
+            symbol = found[0].lookup(name)
+        except KeyError:
+            return True
+        return symbol.is_global() and not (symbol.is_local() or symbol.is_parameter() or symbol.is_free())
 
-    def module_bindings(self, rel, name):
-        """How many places bind the module's global `name`: assignments,
-        `for`/`with` targets, imports and definitions in module-level code
-        (also inside if/try/with/for/while), and each function or class
-        that declares it `global` and binds it (symtable)."""
-        count = 0
+    def module_bindings(self, rel):
+        """How many places bind each module global of `rel`, counted once
+        per module: assignments, `for`/`with` targets, `except ... as`,
+        `match` captures, imports and definitions in module-level code
+        (also inside if/try/with/for/while/match), and each function or
+        class that declares the name `global` and binds it (symtable)."""
+        cache = self.__dict__.setdefault("_module_bindings", {})
+        if rel in cache:
+            return cache[rel]
+        counts = {}
+
+        def bind(name):
+            if name:
+                counts[name] = counts.get(name, 0) + 1
 
         # Module-level code only: the bodies of functions, lambdas and
         # classes are their own scopes (their `global` bindings are counted
         # below).
         def scan(node):
-            nonlocal count
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                count += node.name == name
+                bind(node.name)
                 return
             if isinstance(node, ast.Lambda):
                 return
             if isinstance(node, (ast.Import, ast.ImportFrom)):
-                count += sum((a.asname or a.name.split(".")[0]) == name for a in node.names)
+                for a in node.names:
+                    bind(a.asname or a.name.split(".")[0])
                 return
-            if isinstance(node, ast.Name) and node.id == name and isinstance(node.ctx, (ast.Store, ast.Del)):
-                count += 1
+            if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+                bind(node.id)
+            elif isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)):
+                bind(node.name)
+            elif isinstance(node, ast.MatchMapping):
+                bind(node.rest)
             for child in ast.iter_child_nodes(node):
                 scan(child)
         scan(self.trees[rel])
         stack = list(self.tables[rel].get_children())
         while stack:
             table = stack.pop()
-            try:
-                symbol = table.lookup(name)
+            for symbol in table.get_symbols():
                 if symbol.is_declared_global() and symbol.is_assigned():
-                    count += 1
-            except KeyError:
-                pass
+                    bind(symbol.get_name())
             stack.extend(table.get_children())
-        return count
+        cache[rel] = counts
+        return counts
 
     def static_flags(self, node, scope):
         """The value of `re` flags fixed in the source (`re.M | re.I`,

@@ -844,6 +844,98 @@ fn module_constant_patterns_must_be_the_one_global_binding() {
     );
 }
 
+/// Two lambdas on one line cannot be told apart in symtable, so neither
+/// reads a module constant there; a top-level `except ... as NAME` and
+/// `match` captures (`case [A, *B]`, `case {**C}`) bind the name again.
+#[test]
+fn ambiguous_lambdas_except_as_and_match_captures_are_not_fixed() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir(&src).unwrap();
+    let lines = [
+        "import re",
+        "import sys",
+        "",
+        "FIXED = r\"\\w+\"",
+        "CAUGHT = r\"\\d+\"",
+        "CAPTURED = r\"a\"",
+        "STARRED = r\"b\"",
+        "REST = r\"c\"",
+        "try:",
+        "    pass",
+        "except ValueError as CAUGHT:",
+        "    pass",
+        "match sys.argv:",
+        "    case [CAPTURED, *STARRED]:",
+        "        pass",
+        "    case {**REST}:",
+        "        pass",
+        "",
+        "",
+        "def uses(s: str) -> None:",
+        "    f, g = (lambda FIXED: re.search(FIXED, s)), (lambda t: re.search(FIXED, t))",
+        "    print(re.search(CAUGHT, s), re.search(CAPTURED, s), re.search(STARRED, s), re.search(REST, s))",
+        "    print(re.search(FIXED, s), f, g)",
+    ];
+    fs::write(src.join("main.py"), lines.join("\n") + "\n").unwrap();
+    let program = extract_py(&src, None).unwrap_or_else(|e| panic!("{e:?}"));
+    let lines: Vec<u32> = program
+        .unsupported
+        .iter()
+        .filter(|u| {
+            u.construct
+                .ends_with("pattern chosen at run time (re.search)")
+        })
+        .map(|u| u.line)
+        .collect();
+    assert_eq!(lines, [21, 21, 22, 22, 22, 22], "{:?}", program.unsupported);
+}
+
+/// The module-constant check reads each file once, not once per use: a
+/// pattern constant used 1000 times and a chain of 1000 constants
+/// (`A0 = A1 + A1`, ...) read in a few seconds (before: 20 s and more than
+/// 120 s).
+#[test]
+fn many_uses_and_long_constant_chains_read_quickly() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, text) in [
+        ("uses", {
+            let mut t = String::from("import re\n\nP = r\"\\d+\"\n\n\ndef run(s: str) -> None:\n");
+            for _ in 0..1000 {
+                t.push_str("    print(re.match(P, s))\n");
+            }
+            t
+        }),
+        ("chain", {
+            let mut t = String::from("import re\n\nA1000 = \"x\"\n");
+            for i in (0..1000).rev() {
+                t.push_str(&format!("A{i} = A{} + A{}\n", i + 1, i + 1));
+            }
+            t.push_str("\n\ndef run(s: str) -> None:\n");
+            for _ in 0..1000 {
+                t.push_str("    print(re.search(A0, s))\n");
+            }
+            t
+        }),
+    ] {
+        let src = dir.path().join(name);
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("main.py"), text).unwrap();
+        let started = std::time::Instant::now();
+        let program = extract_py(&src, None).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        let took = started.elapsed();
+        assert!(took.as_secs() < 10, "{name}: {took:?}");
+        let regex = program
+            .unsupported
+            .iter()
+            .filter(|u| u.construct.starts_with("regular expression"))
+            .count();
+        // `P` is fixed; the chain is deeper than the 8 levels read, so its
+        // uses stop as patterns chosen at run time.
+        assert_eq!(regex, if name == "uses" { 0 } else { 1000 }, "{name}");
+    }
+}
+
 /// Issue #53: `from pkg import mod` imports the submodule `pkg/mod.py`
 /// when `pkg/__init__.py` does not bind `mod` itself (Python looks at the
 /// package's names first), like `import pkg.mod as mod`: the skeleton
