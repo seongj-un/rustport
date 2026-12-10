@@ -4,6 +4,7 @@ import (
 	"go/ast"
 	"go/token"
 	"go/types"
+	"sort"
 )
 
 // addressKept is the stop for an address of a package variable, or of a
@@ -167,11 +168,95 @@ func (x *extractor) checkAddresses(p *pkg, f *file) {
 		if !isPkgVar(v) {
 			return true
 		}
+		if method == nil && x.flagDestination(p.info, stack, v) {
+			x.flagTargets[v] = append(x.flagTargets[v], flagTarget{f.rel, e.Pos()})
+			return true
+		}
+		x.otherAddressed[v] = true
 		if !x.addressUseStays(p.info, stack, method) {
 			x.m.unsupported(f.rel, e.Pos(), addressKept)
 		}
 		return true
 	})
+}
+
+// flagVars are the flag functions that keep a pointer to the value they
+// set (keepsArgs) and that the runtime has (`go::flag::string_var` and the
+// rest, which take a `&go::Ptr<T>`), by stdKey.
+var flagVars = map[string]bool{
+	"flag.StringVar": true, "flag.IntVar": true,
+	"flag.BoolVar": true, "flag.Float64Var": true,
+}
+
+// flagTarget is one `flag.XVar(&v, ..)` call's address of v.
+type flagTarget struct {
+	rel string
+	pos token.Pos
+}
+
+// flagDestination: the address at the top of stack is `&v` of the
+// variable v itself (not a field or element of it), given as the first
+// argument of a flag.*Var call.
+func (x *extractor) flagDestination(info *types.Info, stack []ast.Node, v *types.Var) bool {
+	u, ok := stack[len(stack)-1].(*ast.UnaryExpr)
+	if !ok || u.Op != token.AND {
+		return false
+	}
+	switch op := unparen(u.X).(type) {
+	case *ast.Ident:
+		if info.Uses[op] != v {
+			return false
+		}
+	case *ast.SelectorExpr:
+		if info.Selections[op] != nil || info.Uses[op.Sel] != v {
+			return false
+		}
+	default:
+		return false
+	}
+	var cur ast.Node = u
+	for i := len(stack) - 2; i >= 0; i-- {
+		switch p := stack[i].(type) {
+		case *ast.ParenExpr:
+			cur = p
+			continue
+		case *ast.CallExpr:
+			fn := calleeOf(p, info)
+			return len(p.Args) > 0 && p.Args[0] == cur && fn != nil && x.stdPkg(fn.Pkg()) &&
+				flagVars[stdKey(fn)]
+		}
+		return false
+	}
+	return false
+}
+
+// settleFlagTargets: a package variable whose address only ever goes to
+// flag.*Var as its destination is kept in the runtime's shared go::Ptr,
+// the pointer the runtime's flag functions write (issue #67: Go CLIs
+// commonly register `var name string` with `flag.StringVar(&name, ..)`).
+// Its constant is marked FlagTarget, a cell computed once (not Plain, and
+// not Mutated: every write goes through the shared pointer). A variable
+// whose address is also used elsewhere stops at its flag calls, since its
+// storage cannot be both a borrowed state and a shared pointer.
+func (x *extractor) settleFlagTargets() {
+	var vars []*types.Var
+	for v := range x.flagTargets {
+		vars = append(vars, v)
+	}
+	sort.Slice(vars, func(i, j int) bool { return vars[i].Pos() < vars[j].Pos() })
+	for _, v := range vars {
+		if x.otherAddressed[v] {
+			for _, t := range x.flagTargets[v] {
+				x.m.unsupported(t.rel, t.pos, addressKept)
+			}
+			continue
+		}
+		if c := x.constOf[v]; c != nil {
+			c.FlagTarget = true
+			c.Mutated = false
+			c.Plain = false
+		}
+	}
 }
 
 // addressUseStays checks the address at the top of stack: a method

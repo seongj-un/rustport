@@ -527,6 +527,12 @@ pub struct Const {
     /// like the rest (review of PR #66).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_text: Option<String>,
+    /// Go: the variable's address only ever goes to `flag.*Var` as its
+    /// destination (`flag.StringVar(&name, ..)`). The rules keep it in the
+    /// runtime's shared `go::Ptr`, which the runtime's flag functions
+    /// write, computed once in a cell (issue #67).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub flag_target: bool,
 }
 
 impl Const {

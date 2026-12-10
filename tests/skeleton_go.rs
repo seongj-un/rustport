@@ -1337,9 +1337,147 @@ func main() {
     let program = extract_go(&src).unwrap();
     assert_eq!(
         sharing_stops(&program),
-        [("main.go", 15, ADDRESS_KEPT), ("main.go", 16, ADDRESS_KEPT)],
+        [("main.go", 16, ADDRESS_KEPT)],
         "{:?}",
         program.unsupported
+    );
+}
+
+/// Issue #67 (PR #66 review round 3, Momus recommended 1): a package
+/// variable whose address only goes to `flag.StringVar`, `IntVar`,
+/// `BoolVar` or `Float64Var` as the destination is kept in the runtime's
+/// shared `go::Ptr`, which `go::flag::string_var` and the rest write, so
+/// `flag.Parse` sets what the code reads, as in Go. Its initial value is a
+/// cell computed once; with none the rules write Go's zero value. One
+/// whose address also goes elsewhere (`bump(&level)`) still stops at its
+/// flag call, and so does a field (`&opts.Count`).
+#[test]
+fn flag_destinations_are_shared_pointers() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    write_project(
+        &src,
+        &[(
+            "main.go",
+            r#"package main
+
+import (
+	"flag"
+	"fmt"
+)
+
+var name string
+
+var count = 1
+
+var verbose bool
+
+var ratio = half()
+
+var level = 2
+
+func half() float64 { return 0.5 }
+
+func bump(p *int) { *p++ }
+
+func init() {
+	flag.StringVar(&name, "name", "anon", "who")
+	flag.IntVar(&count, "n", 3, "how many")
+	flag.BoolVar(&verbose, "v", false, "talk")
+	flag.Float64Var(&ratio, "r", 0.25, "ratio")
+	flag.IntVar(&level, "l", 1, "level")
+}
+
+func main() {
+	flag.Parse()
+	bump(&level)
+	count++
+	fmt.Println(name, count, verbose, ratio, level)
+}
+"#,
+        )],
+    );
+    assert_eq!(
+        go_run_with(&src, &[]).0,
+        "anon 4 false 0.25 2\n",
+        "Go 1.27.5"
+    );
+    assert_eq!(
+        go_run_with(&src, &["-name=y", "-n=7", "-v", "-r=1.5", "-l=4"]).0,
+        "y 8 true 1.5 5\n",
+        "Go 1.27.5"
+    );
+    let program = extract_go(&src).unwrap();
+    assert_eq!(
+        sharing_stops(&program),
+        [("main.go", 27, ADDRESS_KEPT)],
+        "{:?}",
+        program.unsupported
+    );
+    let targets: Vec<(&str, bool, bool, bool)> = program
+        .modules
+        .iter()
+        .flat_map(|m| &m.items)
+        .filter_map(|i| match i {
+            rustport::ir::Item::Const(c) if c.variable => {
+                Some((c.name.as_str(), c.flag_target, c.mutated, c.plain))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        targets,
+        [
+            ("name", true, false, false),
+            ("count", true, false, false),
+            ("verbose", true, false, false),
+            ("ratio", true, false, false),
+            ("level", false, true, true),
+        ]
+    );
+    let (skeleton, r) = rendered(&src);
+    let module = &r.files["src/main_go.rs"];
+    for (rust, ty) in [
+        ("name", "String"),
+        ("count", "i64"),
+        ("verbose", "bool"),
+        ("ratio", "f64"),
+    ] {
+        assert!(
+            module.contains(&format!("pub fn {rust}() -> go::Ptr<{ty}> {{")),
+            "{module}"
+        );
+        assert!(
+            signature(&skeleton, &format!("main_go::init_value_of_{rust}"))
+                .contains(&format!("-> go::Ptr<{ty}>")),
+            "{rust}"
+        );
+    }
+    // No initial value (Go's zero value) or a literal one: written by the
+    // rules. A call is the model's.
+    let body = |name: &str| {
+        skeleton
+            .slots
+            .iter()
+            .find(|s| s.name == name)
+            .unwrap_or_else(|| panic!("no slot {name}"))
+            .rule_body
+            .clone()
+    };
+    assert_eq!(
+        body("init_value_of_name").as_deref(),
+        Some("{\n    go::Ptr::new(Default::default())\n}")
+    );
+    assert_eq!(
+        body("init_value_of_count").as_deref(),
+        Some("{\n    go::Ptr::new(1)\n}")
+    );
+    assert_eq!(body("init_value_of_ratio"), None);
+    // Computed before main in Go's order, before init.
+    let main = &r.files["src/main.rs"];
+    assert!(
+        main.contains("main_go::count();\n    main_go::ratio();\n"),
+        "{main}"
     );
 }
 
