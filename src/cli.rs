@@ -13,12 +13,12 @@ use crate::text::escape_controls;
 
 /// `rustport --help`.
 pub const HELP: &str = "\
-rustport: Python, TypeScript, C 프로그램을 Rust로 옮기고 원본과 똑같이 동작하는지 확인하는 도구
+rustport: Python, TypeScript, C, Go 프로그램을 Rust로 옮기고 원본과 똑같이 동작하는지 확인하는 도구
 
 사용법:
   rustport record  <샘플 폴더> [--check] [--no-sandbox]
   rustport compare <샘플 폴더> --rust <크레이트 폴더> [--json] [--target-dir <폴더>] [--no-sandbox]
-  rustport convert <프로젝트 폴더> --out <폴더> [--lang ts|python|c] [--model <이름>]
+  rustport convert <프로젝트 폴더> --out <폴더> [--lang ts|python|c|go] [--model <이름>]
                    [--record-llm <폴더> | --replay <폴더>] [--target-dir <폴더>]
                    [--skeleton-only]
 
