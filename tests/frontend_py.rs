@@ -1473,10 +1473,13 @@ fn class_attribute_patterns_and_defaults_read_in_seconds() {
     // Review of #65: n classes with an attribute of the same name share
     // its n uses; each pattern is judged once per method, not once per use
     // (before: 53 s for n=1000, 209 s for n=2000). The same pattern
-    // repeated, and repeated in class bodies, is judged once.
+    // repeated, and repeated in class bodies, is judged once. These two
+    // shapes use 2n classes: regrouping the uses for each class (no cache
+    // per name) still takes about 14 s for 2000, just under the limit, and
+    // four times that for 4000 (about 2.5 s with the cache).
     let same_name = |same_pattern: bool| {
         let mut t = String::from("import re\n");
-        for i in 0..n {
+        for i in 0..2 * n {
             let pattern = if same_pattern {
                 String::from("^\\d+$")
             } else {
@@ -1487,7 +1490,7 @@ fn class_attribute_patterns_and_defaults_read_in_seconds() {
             ));
         }
         t.push_str("\n\ndef main(s):\n");
-        for i in 0..n {
+        for i in 0..2 * n {
             t.push_str(&format!("    C{i}.LINE.match(s)\n"));
         }
         t
@@ -1501,20 +1504,20 @@ fn class_attribute_patterns_and_defaults_read_in_seconds() {
         }
         t
     };
-    for (name, text) in [
-        ("self", attributes("self")),
-        ("class name", attributes("class")),
-        ("defaults", defaults),
-        ("same name", same_name(false)),
-        ("same name and pattern", same_name(true)),
-        ("class bodies", bodies),
+    for (name, text, uses) in [
+        ("self", attributes("self"), n),
+        ("class name", attributes("class"), n),
+        ("defaults", defaults, n),
+        ("same name", same_name(false), 2 * n),
+        ("same name and pattern", same_name(true), 2 * n),
+        ("class bodies", bodies, n),
     ] {
         let started = std::time::Instant::now();
         let (stops, helper, _) = regex_marks(name, &text, &[]);
         let took = started.elapsed();
         assert!(took.as_secs() < 15, "{name}: {took:?}");
         assert!(stops.is_empty(), "{name}: {stops:?}");
-        assert_eq!(helper.len(), n, "{name}");
+        assert_eq!(helper.len(), uses, "{name}");
     }
 }
 
