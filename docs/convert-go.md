@@ -80,9 +80,17 @@ TypeScript와 같은 원칙입니다(`docs/convert.md`의 파일 권한).
 - 패키지 변수 초기화(issue #64, #55·#60을 대신함): Go는 초기값이 있는 패키지 변수를 모두 `main` 전에 `go/types`의 `Info.InitOrder` 순서로 한 번 계산합니다. 뼈대도 이것이 기본입니다.
   - 기본: 규칙이 값을 thread_local `OnceCell`에 두는 `pub fn verbose()`를 쓰고, 모델은 값만 `init_value_of_verbose`에 씁니다. 코드가 바꾸는 변수는 규칙이 상태(`VERBOSE_STATE: RefCell<T>`)를 선언하고, 모델은 처음 값을 `pub fn verbose() -> T`에 씁니다.
   - `src/main.rs`는 패키지마다(위 패키지 초기화 순서로) 그 패키지의 변수를 InitOrder 순서로 계산한 뒤(셀은 `pkg::verbose()`, 상태는 `pkg::VERBOSE_STATE.with(|_| ())`) `init`을 부릅니다.
-  - 예외(`plain`): 초기값이 언제 계산해도 같은 변수만 나중에 계산합니다. 초기값이 없거나 상수 식이거나, 함수 호출 없이 패키지 변수를 읽지 않고(함수 리터럴 본문은 그때 돌지 않으므로 보지 않습니다) 타입이 공유하는 것을 담지 않는(기본 타입, 함수, 그것들로 된 배열·구조체) 경우입니다. 코드가 바꾸지 않으면 읽을 때마다 계산하고(리터럴이면 `pub const`), 바꾸면 처음 쓸 때 상태로 한 번 계산합니다. 슬라이스·map·포인터·인터페이스 값은 표준 함수가 받아 가리키는 것을 바꿀 수 있고 분석이 그것을 보지 못하므로, 코드가 바꾸지 않아도 `main` 전에 계산하는 셀입니다.
+  - 예외(`plain`): 초기값이 언제 계산해도 같은 변수만 나중에 계산합니다. 초기값이 없거나 상수 식이거나, 타입이 공유하는 것을 담지 않고(기본 타입, 함수, 그것들로 된 배열·구조체) 다음 조각으로만 된 경우입니다: 상수, 리터럴, 함수와 함수 리터럴(본문은 그때 돌지 않습니다), 복합 리터럴, 포인터를 거치지 않는 필드 선택, 패닉하지 않는 연산자와 변환, `len`·`cap`·`min`·`max`·`real`·`imag`·`complex`. 패키지 변수, 호출, 인덱스, 자르기, 역참조, 타입 단언, 상수가 아닌 값으로 나누기·시프트, 인터페이스 비교, 슬라이스를 배열로 바꾸는 변환은 넣지 않습니다. Go에서는 `main` 전에 패닉해 아무것도 찍지 않는데, 나중에 계산하면 그 전에 찍은 출력이 남기 때문입니다. 코드가 바꾸지 않으면 읽을 때마다 계산하고(리터럴이면 `pub const`), 바꾸면 처음 쓸 때 상태로 한 번 계산합니다. 슬라이스·map·포인터·인터페이스 값은 표준 함수가 받아 가리키는 것을 바꿀 수 있고 분석이 그것을 보지 못하므로, 코드가 바꾸지 않아도 `main` 전에 계산하는 셀입니다.
   - 그래서 표준 코드가 포인터 너머로 바꾸는 값도 Go와 같습니다: `var maxItems = flag.Int("n", 100, ..)`, `var warnAt = *maxItems * 8 / 10`이면 `-n 50`에서도 Go처럼 `warnAt`은 80입니다(쓸 때 계산하면 40). 코드가 바꾸는 변수를 읽는 초기값(`var limit = base * 2`, issue #60)도 같은 이유로 `main` 전에 계산합니다.
-  - "바꾼다"는 다른 패키지의 쓰기도 셉니다: `conf.Base = 1`, `conf.Count++`, `conf.Items[0] = 9`, `conf.Table["k"] = 1`, `&conf.Ptr`(issue #64, PR #54부터 있던 빈틈).
+  - "바꾼다"는 다른 패키지의 쓰기도 셉니다: `conf.Base = 1`, `conf.Count++`, `conf.Items[0] = 9`, `conf.Table["k"] = 1`, `&conf.Ptr`(issue #64, PR #54부터 있던 빈틈). 다음도 바꾸는 것으로 셉니다(PR #66 리뷰).
+    - 배열 자르기(`arr[:]`): 주소를 가져가는 것과 같아서, 그 슬라이스를 돌려주거나 구조체에 넣거나 표준 함수에 넘기면 배열이 바뀝니다.
+    - range 절 대입(`for idx, last = range items`)
+    - 분석이 본문을 보지 않는 함수(표준 함수, 함수 값, 인터페이스 메서드, 변환)에 넘긴 슬라이스나 map(`utf8.EncodeRune(buf, r)`). 패키지 변수에만 적용하므로 매개변수 타입은 그대로입니다.
+  - 저장소를 나눌 수 없는 초기값은 범위 밖입니다. 뼈대는 패키지 변수마다 셀이나 상태를 따로 두고 `go::Ptr`은 자기 값을 가지므로, 다른 변수를 가리키면 별칭이 깨지기 때문입니다(PR #66 리뷰). 예: `var x = start(); var p = &x`에서 `*p = 5`면 Go는 `5 5`인데 변환하면 `10 5`가 됩니다.
+    - 변수나 그 일부의 주소(`&x`, `&cfg.Port`, `&items[0]`): `package variable whose initial value takes the address of a variable`. `&T{..}`는 새 값이라 괜찮습니다. 포인터 리시버 메서드를 변수에 묶은 메서드 값(`ctr.Inc`)도 주소를 가져갑니다.
+    - 배열 자르기(`arr[:]`): `package variable whose initial value slices an array variable`
+    - 슬라이스·map을 담는 값이 그런 값을 담는 패키지 변수를 읽고(`var b = a`, `items[1:]`, `Config{Paths: paths}`, `f(a)`), 둘 중 하나를 코드가 바꾸는 경우: `package variable whose initial value shares a slice or map with a package variable the code changes`. 둘 다 바뀌지 않으면 어느 쪽으로 읽어도 같으므로 멈추지 않습니다.
+  - `error` 변수는 초기값 전체가 `errors.New(상수 문자열)` 하나일 때만 규칙이 sentinel로 씁니다. 감싼 호출(`logged(errors.New(..))`), `fmt.Errorf`의 인자, 주석 속 `errors.New`는 다른 변수처럼 `main` 전에 계산합니다(PR #66 리뷰, PR #54부터 원본 텍스트에서 찾던 것을 프런트엔드가 AST로 판정).
   - 포인터 타입은 런타임의 공유 포인터 `go::Ptr<T>`입니다(`flag` 함수가 돌려주는 것). 코드가 가리키는 값만 바꾸면(`*verbose = true`) 셀이 같은 공유 포인터를 돌려주므로 모든 읽기가 그 값을 봅니다(issue #60). 변수 자체에 다른 포인터를 넣으면(`verbose = new(bool)`) 상태가 됩니다.
   - 규칙이 셀이나 상태의 타입을 정하지 못하는 변수(인터페이스, 함수 값 등)는 `main` 전에 계산할 수 없으므로 범위 밖으로 멈춥니다(`package variable computed before main whose type the rules cannot write`). 모르면 멈춘다는 원칙입니다. 계산되지 않으면 flag 등록 같은 부작용의 순서가 조용히 달라지기 때문입니다.
   - 한 식이 여러 변수를 정하는 선언(`var x, y = two()`, `var v, ok = m["k"]`)은 InitOrder에 변수마다의 자리가 없어 범위 밖입니다.
