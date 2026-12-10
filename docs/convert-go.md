@@ -1,18 +1,38 @@
 # Go 변환
 
-Go 프로젝트(모듈 하나, 표준 라이브러리만)를 Rust로 옮깁니다. 4단계 A까지는 규칙으로 뼈대를 만들어 `cargo check`하는 데까지입니다(`--skeleton-only`). 모델이 함수 본문을 채우는 것은 4단계 B입니다. 그 전까지 `--skeleton-only` 없이 Go를 변환하면 사용 오류(종료 코드 2)로 멈춥니다.
+Go 프로젝트(모듈 하나, 표준 라이브러리만)를 Rust로 옮깁니다. 규칙이 뼈대(타입, 시그니처, 패키지 변수, 초기화 순서)를 쓰고(4단계 A), 모델이 함수 본문을 채운 뒤 샘플이면 케이스를 모두 통과할 때까지 고칩니다(4단계 B). 고치는 흐름과 상한, 녹화와 재현은 다른 언어와 같습니다(`docs/convert.md`).
 
 ```
+target/debug/rustport convert samples/go/invstock --out /tmp/invstock-rs --target-dir target/convert
 target/debug/rustport convert samples/go/invstock --out /tmp/invstock-skel --skeleton-only --target-dir target/convert
 ```
 
-출력 예: `뼈대: 모듈 3개, 함수 자리 23개(규칙이 쓴 것 2개, 시그니처를 모델이 정할 것 0개)`, `cargo check 통과: ...`
+`--skeleton-only` 출력 예: `뼈대: 모듈 3개, 함수 자리 24개(규칙이 쓴 것 2개, 시그니처를 모델이 정할 것 0개)`, `cargo check 통과: ...`
 
 ## 단계
 
 1. Go 프런트엔드(`frontends/go`)가 소스를 읽어 IR(JSON)을 만듭니다.
-2. 뼈대 규칙(`src/skeleton/go_rules.rs`)이 패키지마다 Rust 모듈을 쓰고, 타입과 시그니처를 정합니다. 본문은 모두 `todo!()`입니다.
-3. 런타임(`src/go.rs`, `src/go/*.rs`)을 함께 넣고 격리 안에서 `cargo check`합니다.
+2. 프런트엔드가 범위 밖으로 적은 것(`unsupported`)이 하나라도 있으면 모델을 부르지 않고 멈춥니다(종료 코드 1). 보고서 `stopped`에 이유를, 파일 작업은 `file_operations_outside_v1`, 권한 출처를 모르는 호출은 `file_modes_unknown`, 그 밖(고루틴, 런타임에 없는 패키지와 함수, 뼈대가 둘 수 없는 패키지 변수 등)은 `go_outside_range`에 `파일:줄: 구문: 발췌`로 적습니다. `--skeleton-only`는 멈추지 않고 뼈대의 참고로 적습니다.
+3. 뼈대 규칙(`src/skeleton/go_rules.rs`)이 패키지마다 Rust 모듈을 쓰고, 타입과 시그니처를 정합니다. 본문은 모두 `todo!()`입니다.
+4. 런타임(`src/go.rs`, `src/go/*.rs`)을 함께 넣고 격리 안에서 `cargo check`합니다(`--skeleton-only`는 여기서 끝).
+5. 모델이 모듈(패키지)마다 함수를 채우고, 응답 검사(아래 "모델 채우기")를 통과한 것만 넣습니다. 빌드 오류와 다른 케이스는 다른 언어처럼 모델에게 다시 묻습니다.
+
+## 모델 채우기(4단계 B)
+
+- 시스템 프롬프트(`SYSTEM_GO`, `src/fill/prompt.rs`)는 고정 규칙만 담습니다. 환경 값, 경로, 소스는 없습니다.
+  - 규칙이 쓴 시그니처는 그대로 씁니다. `(T, error)`는 `Result<T, go::Error>`, `error` 하나는 `Result<(), go::Error>`입니다.
+  - 표준 라이브러리는 런타임 `crate::go`의 같은 이름(snake_case)입니다. `fmt`는 `go::printf!`, `go::println!`, `go::fprintln!`, `go::errorf!` 등 매크로입니다.
+  - 정수 산술은 Go처럼 감쌉니다(`wrapping_add` 등). 정수 타입 사이 변환은 `as`입니다.
+  - 출력과 종료는 런타임으로만 합니다. `os.Exit`는 `go::os::exit`이고 Go처럼 defer와 `bufio.Writer`를 비우지 않습니다.
+  - 파일 쓰기는 원본이 쓰는 함수에서만 `rt_` 함수로 하고, 권한 인자는 원본 그대로(리터럴 `0644`는 `0o644`, 상수는 그 Rust 이름) 넘깁니다.
+  - `defer`는 런타임 도우미 없이 모델이 함수의 모든 출구에서 나중 것부터 부르게 옮깁니다(작은 Drop 가드도 됩니다).
+  - map 순회 순서와 `sort.Slice`가 같은 값을 두는 순서는 정해져 있지 않으므로, 원본의 정렬을 그대로 옮기고 HashMap 순서에 기대지 않게 합니다. 이런 순서에 출력이 기대는 원본은 범위 밖입니다(아래 "알려진 한계").
+- 사용자 프롬프트는 런타임의 공개 항목(모듈별 시그니처와 문서, Unicode 표 `go::tables`는 뺌), 크레이트 개요, 그 패키지의 Go 소스 순서입니다. Rust 모듈 하나가 Go 패키지 하나이므로 패키지의 파일을 모두 보여 줍니다(`Skeleton::includes`). 패키지 변수 자리는 Go 변수로 설명합니다(`init_value_of_x`는 `main` 전에 한 번 계산하는 셀의 처음 값).
+- 응답 검사(`src/fill/accept.rs`)의 Go 규칙. 1~3단계 공통 규칙(`unsafe`, `extern`, 매크로 정의, 허용 밖 크레이트, 네트워크, `std::fs`, `include!`)에 더해:
+  - `std::process`는 모두 거절합니다(`go::os::exit`를 씁니다).
+  - `std`의 출력 매크로(`println!`, `print!`, `eprintln!`, `eprint!`, `dbg!`, `std::println!`)와 `std::io`의 `stdout`·`stderr`·`stdin`을 거절합니다. 런타임은 Go처럼 버퍼 없이 쓰는데, `std`의 stdout은 줄바꿈까지 담아 두므로 `go::os::exit`에서 잃을 수 있습니다. 런타임 매크로(`go::println!`)는 받습니다.
+  - `rt_` 쓰기 함수(`rt_write_file`, `rt_create`, `rt_open_file`, `rt_mkdir`, `rt_mkdir_all`)는 원본 Go 함수가 파일을 쓸 때만 받습니다.
+  - 권한은 프런트엔드가 `go/types`로 기록한 출처(`file_modes`)와 비교합니다. TypeScript와 같은 검사입니다: 이름 중 하나(대소문자와 `_` 무시, 응답이 그 이름을 다른 리터럴에 묶으면 안 됨)나 리터럴 전부가 `rt_` 호출 인자에 있어야 합니다.
 
 ## 필요한 것
 
@@ -92,9 +112,10 @@ TypeScript와 같은 원칙입니다(`docs/convert.md`의 파일 권한).
   - 패키지 변수의 주소는 호출 동안 빌려줄 때만 변환합니다(PR #66 리뷰 1·2차, `checkAddresses`). 뼈대는 패키지 변수마다 셀이나 상태를 따로 두고 `go::Ptr`은 자기 값을 가지므로, 주소가 호출 밖에 남으면 별칭이 깨지기 때문입니다. 예: `var x = start(); var p = &x`나 `var p = addr()`(`addr`가 `&x`를 돌려줌)에서 `*p = 5`면 Go는 `5 5`인데 변환하면 `10 5`가 됩니다.
     - 대상: 패키지 변수나 그 일부(필드, 원소, 포인터 너머)의 `&`, 배열 자르기(`arr[:]`, 배열 포인터 `ptr[:]`), 포인터 리시버 메서드를 변수에 묶은 것(`ctr.Inc`는 `&ctr`). `&T{..}`는 새 값이라 대상이 아닙니다.
     - 허용(빌려주기): 메서드 호출의 리시버(`ctr.Inc()`), 인자를 보관하지 않는 표준 함수에 바로 넘긴 인자(`utf8.EncodeRune(buf[:], r)`, `fmt.Println(&cfg)`, 내장 `copy`·`len`·`cap`·`clear`, `append(dst, arr[:]...)`, 문자열로의 변환), 그 매개변수를 보관하지 않는 프로젝트 함수에 바로 넘긴 인자(`sum(&items)`). 이런 주소는 호출 동안 상태를 빌려주는 Rust 참조(`&mut T`, `&mut [T]` 등)로 옮길 수 있습니다.
-    - 프로젝트 함수의 매개변수(메서드의 리시버도 같습니다)는 본문에서 역참조, 필드 접근, 인덱스, `range`, 비교, 함수 값 호출, 위 허용 자리로만 쓰이면 보관하지 않는 것입니다. 다른 프로젝트 함수로 넘기면 그 함수를 같은 방법으로 봅니다. 자기 자신을 다시 자르는 것(`s = s[1:]`)은 됩니다. 매개변수를 읽는 함수 리터럴은 그 리터럴도 허용 자리에 있어야 합니다(`sort.Slice(s, func(i, j int) bool { return s[i] > s[j] })`). 재귀로 같은 매개변수에 돌아오거나 본문을 찾지 못하면 보관하는 것으로 봅니다.
+    - 프로젝트 함수의 매개변수(메서드의 리시버도 같습니다)는 본문에서 역참조, 필드 접근, 인덱스, `range`, 비교, 함수 값 호출, 위 허용 자리로만 쓰이면 보관하지 않는 것입니다. 다른 프로젝트 함수로 넘기면 그 함수를 같은 방법으로 봅니다. 자기 자신을 다시 자르는 것(`s = s[1:]`)은 됩니다. 매개변수를 읽는 함수 리터럴은 그 리터럴도 허용 자리에 있어야 합니다(`sort.Slice(s, func(i, j int) bool { return s[i] > s[j] })`). 모든 매개변수를 한 번에 고정점으로 판정합니다(issue #67): 각 본문이 스스로 보관하는지와 어느 매개변수로 빌려주는지를 먼저 보고, 보관하는 매개변수나 본문을 찾지 못한 함수로 (사슬이나 순환을 거쳐) 빌려주면 보관하는 것으로 봅니다. 그래서 자기 자신에게만 다시 넘기는 재귀(`fill(c, n-1)`)는 변환되고, 순환 안에 보관하는 함수가 있으면 멈춥니다.
     - 그 밖(반환, 대입의 오른쪽, 복합 리터럴, 지역 변수에 묶기, 함수 값·인터페이스 메서드·메서드 표현식·가변 인자에 넘기기, 보관하는 표준 함수와 프로젝트 함수에 넘기기)은 `address of a package variable kept beyond the call that borrows it`로 멈춥니다. 함수 본문 안이든 초기값 안이든 같습니다.
-    - 보관하는 표준 함수: `flag.StringVar`·`IntVar`·`Int64Var`·`BoolVar`·`Float64Var`, `bufio.NewReader`·`NewScanner`·`NewWriter`, `bufio.Scanner`의 `Buffer`·`Split`, `errors.Join`, `fmt.Errorf`. 예: `flag.StringVar(&name, "name", ..)`이면 Go는 `flag.Parse`가 `name`에 값을 씁니다(`-name=y`면 `y`). 런타임의 `string_var`는 `go::Ptr`을 받으므로 `name`의 상태를 가리킬 수 없어 멈춥니다. 런타임에 새 표준 함수를 넣을 때는 인자를 보관하는지 보고 이 목록(`keepsArgs`)에 넣어야 합니다.
+    - 보관하는 표준 함수: `flag.StringVar`·`IntVar`·`Int64Var`·`BoolVar`·`Float64Var`, `bufio.NewReader`·`NewScanner`·`NewWriter`, `bufio.Scanner`의 `Buffer`·`Split`, `errors.Join`, `fmt.Errorf`. 런타임에 새 표준 함수를 넣을 때는 인자를 보관하는지 보고 이 목록(`keepsArgs`)에 넣어야 합니다.
+    - 예외(issue #67): 패키지 변수 자체의 주소(`&name`, 필드나 원소가 아님)가 `flag.StringVar`·`IntVar`·`BoolVar`·`Float64Var`의 첫 인자로만 쓰이면(`var name string`, `flag.StringVar(&name, "name", ..)`) 그 변수를 런타임의 공유 포인터 `go::Ptr<T>` 하나로 둡니다(IR `flag_target`). 셀(`pub fn name() -> go::Ptr<String>`)이 한 번 만든 포인터를 돌려주고, flag 등록은 `go::flag::string_var(&name(), ..)`, 읽기는 `name().get()`, 대입은 `name().set(v)`입니다. 그래서 `flag.Parse`가 쓴 값을 모든 읽기가 봅니다(`-name=y`면 Go처럼 `y`). 초기값이 없으면(Go의 0값) 또는 리터럴이면 규칙이 쓰고, 그 밖은 모델이 씁니다. 초기값은 다른 변수처럼 `main` 전에 Go 순서로 계산합니다. 같은 변수의 주소를 다른 곳에도 쓰면(`bump(&level)`) 상태와 공유 포인터를 함께 둘 수 없으므로 flag 호출에서 멈춥니다. 필드(`flag.IntVar(&opts.Count, ..)`)는 구조체 안에 공유 포인터를 둘 수 없으므로 멈춥니다. 런타임에 없는 `Int64Var`는 표준 함수 목록에서 멈춥니다.
     - 지역 변수의 주소는 이 규칙의 대상이 아닙니다. 본문 번역(4단계 B)이 다룹니다.
   - 슬라이스·map을 담는 초기값이 그런 값을 담는 패키지 변수를 읽고(`var b = a`, `items[1:]`, `Config{Paths: paths}`, `f(a)`), 둘 중 하나를 코드가 바꾸는 경우도 별칭이 깨지므로 멈춥니다: `package variable whose initial value shares a slice or map with a package variable the code changes`. 둘 다 바뀌지 않으면 어느 쪽으로 읽어도 같으므로 멈추지 않습니다.
   - `error` 변수는 초기값 전체가 `errors.New(상수 문자열)` 하나일 때만 규칙이 sentinel로 씁니다. 감싼 호출(`logged(errors.New(..))`), `fmt.Errorf`의 인자, 주석 속 `errors.New`는 다른 변수처럼 `main` 전에 계산합니다(PR #66 리뷰, PR #54부터 원본 텍스트에서 찾던 것을 프런트엔드가 AST로 판정).
@@ -137,5 +158,7 @@ GOTOOLCHAIN=local GOPROXY=off CGO_ENABLED=0 GOWORK=off go run <저장소>/src/sk
 - `tests/frontend_go.rs`: invstock을 읽은 IR, 파일 권한 기록, 범위 밖 구문 목록, 링크·타입 오류·`go.mod` 없음
 - `tests/skeleton_go.rs`: invstock 뼈대의 타입과 시그니처, 인터페이스·포인터·`init` 규칙
 - `src/skeleton/runtime_go/tests.rs`(lib 시험 `runtime_go`): Go 1.27.5 출력 대조 표
-- `tests/samples.rs`: invstock은 손으로 쓴 `reference-rust`가 없는 유일한 샘플입니다(`WITHOUT_REFERENCE`). 4단계 B에서 변환 결과로 비교합니다. 다른 샘플은 reference가 없으면 실패합니다. 한글 입력 케이스는 `hangul-items`입니다. Go의 `%-*s`는 폭을 문자 수로 셉니다. 이름을 자르는 `name[:t.Width-1]`은 바이트로 자르므로, 케이스의 한글 이름은 열 폭보다 짧게 둡니다(긴 한글 이름은 글자 중간에서 잘려 출력이 UTF-8이 아니게 됩니다).
-- CI: Go 1.27.5를 설치하고, `record --check`로 invstock 30케이스를 확인하며, `convert --skeleton-only`로 invstock 뼈대를 `cargo check`합니다.
+- `tests/samples.rs`: invstock은 손으로 쓴 `reference-rust`가 없는 유일한 샘플입니다(`WITHOUT_REFERENCE`). 대신 녹화로 재현한 변환 결과를 비교합니다(아래 `tests/convert.rs`). 다른 샘플은 reference가 없으면 실패합니다. 한글 입력 케이스는 `hangul-items`입니다. Go의 `%-*s`는 폭을 문자 수로 셉니다. 이름을 자르는 `name[:t.Width-1]`은 바이트로 자르므로, 케이스의 한글 이름은 열 폭보다 짧게 둡니다(긴 한글 이름은 글자 중간에서 잘려 출력이 UTF-8이 아니게 됩니다).
+- `tests/fill_go.rs`: Go 프롬프트(시스템 규칙, 런타임 개요, 패키지의 모든 파일)와 응답 검사의 Go 규칙(표준 입출력, `std::process`, `rt_` 이름, 권한 대조, 트레이트 블록), n=2000 시간 시험
+- `tests/convert.rs`: 범위 밖 구문이 모델 호출 전에 멈추는 것, 그리고 `tests/replay/go-invstock`(4단계 B의 실제 변환 녹화, LLM 호출 3회)을 재현해 invstock 31케이스를 모두 통과하는 것
+- CI: Go 1.27.5를 설치하고, `record --check`로 invstock 케이스를 확인하며, 녹화로 재현한 invstock 변환을 `compare`하고, `convert --skeleton-only`로 invstock 뼈대를 `cargo check`합니다.

@@ -186,6 +186,10 @@ type Const struct {
 	// text and nothing else (errorsNewText); the rules write it as the
 	// package's sentinel.
 	ErrorText *string `json:"error_text,omitempty"`
+	// FlagTarget: the variable's address only ever goes to flag.*Var as
+	// its destination; the rules keep it in the runtime's shared go::Ptr
+	// (issue #67).
+	FlagTarget bool `json:"flag_target,omitempty"`
 }
 
 func (t *TypeAlias) itemName() string { return t.Name }

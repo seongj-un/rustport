@@ -337,12 +337,6 @@ pub fn convert(options: &ConvertOptions) -> Result<bool, Error> {
     }
     let isolation = isolation()?;
     let input = read_input(&options.project, options.lang)?;
-    // Stage 4A: the Go rules and runtime, no model calls yet (4B).
-    if input.program.lang == "go" && !options.skeleton_only {
-        return Err(Error::usage(
-            "Go 변환은 아직 --skeleton-only만 됩니다(모델로 채우기는 4단계 B, docs/convert-go.md)",
-        ));
-    }
     let skeleton = skeleton::generate(&input.program, &input.package);
     // A recording made with c2rust's references (or without) cannot
     // replay the other way: say so before anything is written or asked.
@@ -363,6 +357,23 @@ pub fn convert(options: &ConvertOptions) -> Result<bool, Error> {
             .map(|u| format!("{}:{}: {}: {}", u.file, u.line, u.construct, u.excerpt))
             .collect()
     };
+    // Go: everything the frontend lists is outside the Go range and stops
+    // before the model (`docs/convert-go.md`), the file operations and
+    // unknown modes under their own names as for the other languages.
+    let go_constructs = if input.program.lang == "go" {
+        input
+            .program
+            .unsupported
+            .iter()
+            .filter(|u| {
+                !u.construct.starts_with(ir::FILE_OPERATION_OUTSIDE_V1)
+                    && !u.construct.starts_with(ir::FILE_MODE_UNKNOWN)
+            })
+            .map(|u| format!("{}:{}: {}: {}", u.file, u.line, u.construct, u.excerpt))
+            .collect()
+    } else {
+        Vec::new()
+    };
     let outside = Outside {
         files: listed(ir::FILE_OPERATION_OUTSIDE_V1),
         file_modes: listed(ir::FILE_MODE_UNKNOWN),
@@ -370,6 +381,7 @@ pub fn convert(options: &ConvertOptions) -> Result<bool, Error> {
         std_functions: listed(ir::STD_FUNCTION_OUTSIDE_V1),
         regex: listed(ir::REGEX_OUTSIDE_V1),
         locale: listed(ir::LOCALE_OUTSIDE_V1),
+        go: go_constructs,
     };
     // The frontend's notes (c2rust missing, `qsort` not stable) on every
     // path, the real conversion too (issue #35).
@@ -400,6 +412,9 @@ struct Outside {
     regex: Vec<String>,
     /// [`ir::LOCALE_OUTSIDE_V1`] (TypeScript, issue #51).
     locale: Vec<String>,
+    /// Go: every other construct the frontend lists (goroutines, packages
+    /// the runtime lacks, package variables the rules cannot keep).
+    go: Vec<String>,
 }
 
 impl Outside {
@@ -410,6 +425,7 @@ impl Outside {
             && self.std_functions.is_empty()
             && self.regex.is_empty()
             && self.locale.is_empty()
+            && self.go.is_empty()
     }
 }
 
@@ -430,6 +446,7 @@ fn stop_outside_v1(
     let modes = "권한이 어디서 오는지 프런트엔드가 알 수 없는 파일·폴더 생성이 있어 모델을 부르지 않고 멈췄습니다(응답의 권한을 확인할 수 없습니다, docs/convert.md)";
     let regex = "Rust regex로 원본과 같게 맞출 수 없는 정규식이 있어 모델을 부르지 않고 멈췄습니다(실행 중 정해지는 패턴, 앞보기·뒤보기, 역참조, MULTILINE이 아닌 $ 등, docs/convert-python.md)";
     let locale = "로캘·유니코드 데이터에 따라 결과가 달라지는 함수가 있어 모델을 부르지 않고 멈췄습니다(localeCompare, normalize, Intl, toLocale*, docs/convert.md)";
+    let go = "Go 변환 범위 밖 구문이 있어 모델을 부르지 않고 멈췄습니다(고루틴, 채널, 런타임에 없는 패키지와 함수, 뼈대가 둘 수 없는 패키지 변수 등, docs/convert-go.md)";
     let stopped: Vec<&str> = [
         (files, &outside.files),
         (modes, &outside.file_modes),
@@ -437,6 +454,7 @@ fn stop_outside_v1(
         (std, &outside.std_functions),
         (regex, &outside.regex),
         (locale, &outside.locale),
+        (go, &outside.go),
     ]
     .into_iter()
     .filter(|(_, found)| !found.is_empty())
@@ -467,6 +485,9 @@ fn stop_outside_v1(
     if !outside.locale.is_empty() {
         report["locale_outside_v1"] = serde_json::json!(outside.locale);
     }
+    if !outside.go.is_empty() {
+        report["go_outside_range"] = serde_json::json!(outside.go);
+    }
     if let (Some(report), serde_json::Value::Object(extra)) =
         (report.as_object_mut(), frontend_report(input))
     {
@@ -490,6 +511,7 @@ fn stop_outside_v1(
         .chain(&outside.std_functions)
         .chain(&outside.regex)
         .chain(&outside.locale)
+        .chain(&outside.go)
     {
         say!("  범위 밖  {line}");
     }

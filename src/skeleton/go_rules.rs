@@ -239,6 +239,7 @@ pub(super) fn generate(program: &Program, package: &str) -> Skeleton {
             "package main의 main 함수가 없습니다: src/main.rs는 아무것도 하지 않고 끝납니다".into(),
         );
     }
+    let includes = package_files(&g, &order);
     Skeleton {
         package: package.to_string(),
         modules,
@@ -253,8 +254,26 @@ pub(super) fn generate(program: &Program, package: &str) -> Skeleton {
             inits,
         }),
         references: BTreeMap::new(),
-        includes: BTreeMap::new(),
+        includes,
     }
+}
+
+/// Go: the files of each package after its first (a module's `ts_file`),
+/// by Rust module, so that a prompt about the package shows all of them.
+fn package_files(g: &Gen<'_>, order: &[String]) -> BTreeMap<String, Vec<String>> {
+    let mut out = BTreeMap::new();
+    for dir in order {
+        let rest: Vec<String> = g
+            .files_of(dir)
+            .iter()
+            .skip(1)
+            .map(|m| m.file.clone())
+            .collect();
+        if !rest.is_empty() {
+            out.insert(g.pkgs[dir].module.clone(), rest);
+        }
+    }
+    out
 }
 
 /// `int` is `i64`, `uint8` `u8`, `rune` `i32` (linux/amd64 widths).
@@ -943,7 +962,7 @@ impl<'p> Gen<'p> {
     /// A constant the rules may write as a Rust `const` (a literal value
     /// no code changes).
     fn rule_constant(c: &ir::Const) -> bool {
-        !c.mutated && c.literal.is_some()
+        !c.mutated && !c.flag_target && c.literal.is_some()
     }
 
     /// The Rust type and value of a literal constant.
@@ -1176,6 +1195,9 @@ impl Gen<'_> {
     /// return. Other types the rules cannot name stay the model's, with a
     /// note (`generate`).
     fn cell_ty(&self, c: &ir::Const, dir: &str) -> Result<String, String> {
+        if c.flag_target {
+            return self.value_ty(&c.ty, dir).map(|t| format!("go::Ptr<{t}>"));
+        }
         match &c.ty {
             Type::GoPointer { target } => {
                 self.value_ty(target, dir).map(|t| format!("go::Ptr<{t}>"))
@@ -1187,6 +1209,44 @@ impl Gen<'_> {
     fn constant_slot(&self, dir: &str, module: &ir::Module, c: &ir::Const, out: &mut Out) {
         let rust_mod = self.pkgs[dir].module.clone();
         let rust = self.values[&(dir.to_string(), c.name.clone())].clone();
+        // `var name string` whose address only goes to `flag.StringVar(&name,
+        // ..)` (issue #67): one shared pointer in a cell, which the flag
+        // functions write and every read and assignment goes through. With
+        // no initial value (Go's zero value) or a literal one the rules
+        // write it; otherwise the model does.
+        if c.flag_target
+            && let Ok(ty) = self.cell_ty(c, dir)
+        {
+            let cell = format!("{}_CELL", rust.to_uppercase());
+            let value = format!("init_value_of_{rust}");
+            let _ = write!(
+                out.header,
+                "\nthread_local! {{\n    static {cell}: std::cell::OnceCell<{ty}> = const {{ std::cell::OnceCell::new() }};\n}}\n\n/// Go `var {name}`, the destination of a `flag.*Var(&{name}, ..)`: one shared pointer, which the flag functions write. `&{name}` given to flag is `&{rust}()`, reading `{name}` is `{rust}().get()`, assigning is `{rust}().set(v)`.\npub fn {rust}() -> {ty} {{\n    {cell}.with(|cell| cell.get_or_init({value}).clone())\n}}\n",
+                name = c.name
+            );
+            let body = if c.init_order.is_none() {
+                Some("go::Ptr::new(Default::default())".to_string())
+            } else {
+                self.constant(c, dir).map(|(ty, v)| match ty.as_str() {
+                    "&str" => format!("go::Ptr::new({v}.to_string())"),
+                    _ => format!("go::Ptr::new({v})"),
+                })
+            }
+            .map(|b| format!("{{\n    {b}\n}}"));
+            out.slots.push(self.slot(
+                &rust_mod,
+                module,
+                None,
+                value.clone(),
+                c.name.clone(),
+                SlotKind::Constant,
+                Ok(format!("pub fn {value}() -> {ty}")),
+                &c.snippet,
+                None,
+                body,
+            ));
+            return;
+        }
         if Self::rule_constant(c)
             && let Some((ty, value)) = self.constant(c, dir)
         {

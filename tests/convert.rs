@@ -941,6 +941,163 @@ fn c_standard_functions_outside_the_runtime_stop_before_any_model_call() {
     );
 }
 
+/// Stage 4B: everything the Go frontend lists is outside the Go range
+/// (`docs/convert-go.md`) and stops before any model call, a file
+/// operation under its own name as for the other languages and the rest
+/// (a goroutine here) as `go_outside_range`. Needs Go 1.27.
+#[test]
+fn go_constructs_outside_the_range_stop_before_any_model_call() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("spin");
+    fs::create_dir_all(project.join("src")).unwrap();
+    fs::write(project.join("src/go.mod"), "module spin\n\ngo 1.27\n").unwrap();
+    fs::write(
+        project.join("src/main.go"),
+        "package main\n\nimport (\n\t\"fmt\"\n\t\"os\"\n)\n\nfunc main() {\n\tdone := 0\n\tgo func() { done++ }()\n\t_ = os.Remove(\"x\")\n\tfmt.Println(done)\n}\n",
+    )
+    .unwrap();
+    let replay = dir.path().join("empty-replay");
+    fs::create_dir_all(&replay).unwrap();
+    let out = dir.path().join("out");
+    let run = rustport()
+        .args(["convert"])
+        .arg(&project)
+        .args(["--out"])
+        .arg(&out)
+        .arg("--replay")
+        .arg(&replay)
+        .current_dir(repo())
+        .output()
+        .unwrap();
+    let stdout = stdout_text(&run);
+    assert_eq!(
+        run.status.code(),
+        Some(1),
+        "{stdout}\n{}",
+        stderr_text(&run)
+    );
+    assert!(
+        stdout.contains("Go 변환 범위 밖 구문이 있어 모델을 부르지 않고 멈췄습니다"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("녹화된 응답이 없습니다"), "{stdout}");
+    let report: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(out.join("rustport-report.json")).unwrap())
+            .unwrap();
+    assert_eq!(report["llm"]["calls"], 0);
+    let listed = |key: &str| -> Vec<String> {
+        report[key]
+            .as_array()
+            .unwrap_or_else(|| panic!("{key}: {report}"))
+            .iter()
+            .map(|l| l.as_str().unwrap().to_string())
+            .collect()
+    };
+    let go = listed("go_outside_range");
+    assert_eq!(go.len(), 1, "{go:?}");
+    assert!(go[0].starts_with("main.go:10: goroutine"), "{go:?}");
+    let files = listed("file_operations_outside_v1");
+    assert_eq!(files.len(), 1, "{files:?}");
+    assert!(
+        files[0].starts_with("main.go:11: file operation outside the v1 range"),
+        "{files:?}"
+    );
+}
+
+/// The recorded real conversion of the Go sample (stage 4B): replayed, it
+/// makes a safe crate that passes every case with no hand edits, and the
+/// code the model wrote reaches output, exit and files only through the
+/// runtime. Needs Go 1.27, as the Go frontend does.
+#[test]
+fn the_recorded_go_conversion_replays_and_passes_every_case() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    // invstock has no reference crate to mark (`WITHOUT_REFERENCE`).
+    let sample = dir.path().join("invstock");
+    copy_dir(&repo().join("samples/go/invstock"), &sample);
+    let out = dir.path().join("invstock-rs");
+    let target = shared_target("convert-replay");
+    let run = rustport()
+        .arg("convert")
+        .arg(&sample)
+        .arg("--out")
+        .arg(&out)
+        .arg("--replay")
+        .arg(repo().join("tests/replay/go-invstock"))
+        .arg("--target-dir")
+        .arg(&target)
+        .output()
+        .unwrap();
+    let report_text = fs::read_to_string(out.join("rustport-report.json")).unwrap_or_default();
+    assert!(
+        run.status.success(),
+        "{}\n{}\n{report_text}",
+        stdout_text(&run),
+        stderr_text(&run)
+    );
+    let report: serde_json::Value = serde_json::from_str(&report_text).unwrap();
+    let cases = fs::read_dir(repo().join("samples/go/invstock/cases"))
+        .unwrap()
+        .filter(|e| e.as_ref().unwrap().path().is_dir())
+        .count();
+    assert_eq!(report["complete"], true);
+    assert_eq!(report["compare"]["passed"], cases);
+    assert_eq!(report["compare"]["total"], cases);
+    assert_eq!(report["unsafe_count"], 0);
+    assert_eq!(report["counts"]["failed"], 0);
+    assert_eq!(report["llm"]["replay"], true);
+    let calls = report["llm"]["calls"].as_u64().unwrap();
+    assert!(calls > 0 && calls <= 40, "{calls}");
+    let compare = rustport()
+        .arg("compare")
+        .arg(&sample)
+        .arg("--rust")
+        .arg(&out)
+        .arg("--target-dir")
+        .arg(&target)
+        .output()
+        .unwrap();
+    assert!(
+        compare.status.success(),
+        "{}\n{}",
+        stdout_text(&compare),
+        stderr_text(&compare)
+    );
+    assert!(stdout_text(&compare).contains(&format!("결과: {cases}/{cases} 통과")));
+    // The runtime is the fixed files; the code the model wrote runs no
+    // program, defines no macro, includes no file, uses no unsafe and
+    // reaches files and the standard streams only through the runtime.
+    for (path, text) in rustport::skeleton::RUNTIME_GO {
+        assert_eq!(&fs::read_to_string(out.join(path)).unwrap(), text, "{path}");
+    }
+    let main = fs::read_to_string(out.join("src/main.rs")).unwrap();
+    assert!(main.contains("#![forbid(unsafe_code)]"));
+    for name in ["main_go.rs", "stock.rs", "report.rs"] {
+        let code = fs::read_to_string(out.join("src").join(name)).unwrap();
+        for word in [
+            "process",
+            "Command",
+            "macro_rules",
+            "include",
+            "unsafe",
+            "extern",
+            "std::fs",
+            "std::io::std",
+        ] {
+            assert!(!code.contains(word), "{word} in {name}");
+        }
+        // Only the runtime's go::println! and go::fprintln!.
+        for (i, _) in code.match_indices("println!") {
+            let before = &code[..i];
+            assert!(
+                before.ends_with("go::") || before.ends_with("go::f"),
+                "a std printing macro in {name}"
+            );
+        }
+    }
+}
+
 #[test]
 fn the_ledger_skeleton_passes_cargo_check() {
     let _serial = serial();

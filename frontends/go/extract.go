@@ -38,10 +38,25 @@ type extractor struct {
 	// written holds varWritten per package variable: an initial value
 	// that shares another's asks again (sharesWritten).
 	written map[*types.Var]bool
-	// keeps holds keepsParam per parameter; owners the declaration of
-	// each parameter (paramOwner).
-	keeps  map[*types.Var]bool
-	owners map[*types.Var]funcDecl
+	// keeps holds keepsParam per parameter, all judged at once
+	// (computeKeeps, keepsDone); owners the declaration of each parameter
+	// (paramOwner). While computeKeeps reads a body (lending), the
+	// parameters an address is lent to are noted in lentTo.
+	keeps     map[*types.Var]bool
+	keepsDone bool
+	lending   bool
+	lentTo    []*types.Var
+	owners    map[*types.Var]funcDecl
+	// flagTargets are the package variables whose address is given as the
+	// destination of a flag.*Var call (issue #67), with those addresses;
+	// otherAddressed those whose address is also used elsewhere
+	// (checkAddresses, settleFlagTargets). constOf is the IR constant of
+	// each package variable.
+	flagTargets    map[*types.Var][]flagTarget
+	otherAddressed map[*types.Var]bool
+	constOf        map[*types.Var]*Const
+	// pkgUses indexes every use of a package variable (pkgVarFlags).
+	pkgUses map[*types.Var][]pkgVarUse
 }
 
 func extract(src, goroot string) (*Program, error) {
@@ -60,6 +75,10 @@ func extract(src, goroot string) (*Program, error) {
 		called:     map[*file]map[ast.Expr]bool{},
 		written:    map[*types.Var]bool{},
 		keeps:      map[*types.Var]bool{},
+
+		flagTargets:    map[*types.Var][]flagTarget{},
+		otherAddressed: map[*types.Var]bool{},
+		constOf:        map[*types.Var]*Const{},
 	}
 	x.index()
 	x.analyzeParams()
@@ -84,6 +103,7 @@ func extract(src, goroot string) (*Program, error) {
 			x.checkAddresses(p, f)
 		}
 	}
+	x.settleFlagTargets()
 	if main, ok := m.pkgs[m.path]; ok && main.name == "main" {
 		for _, f := range main.files {
 			for _, d := range f.ast.Decls {
@@ -423,6 +443,7 @@ func (x *extractor) valueItems(p *pkg, f *file, d *ast.GenDecl, s *ast.ValueSpec
 			c.Literal = literal(o.Val())
 		case *types.Var:
 			c.Variable = true
+			x.constOf[o] = c
 			// Any package changing it counts, `conf.Base = 1` too (issue
 			// #64: classify follows a package-qualified name).
 			c.Mutated = x.varWritten(o)

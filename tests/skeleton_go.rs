@@ -939,7 +939,8 @@ func main() {
 /// print `10 5`. So every address of a package variable, or of a part of
 /// one, stops unless it is only lent for a call (`checkAddresses`): bound
 /// to a local, put in a composite literal, kept by a project function or
-/// method, captured by a returned closure, passed back to its own function,
+/// method, captured by a returned closure, lent around a cycle of calls to
+/// a function that keeps it (`ping` and `pong`),
 /// given to a function value or an interface method, a method value, a
 /// parameter's method value or reslice returned (`bind`, `rest`), appended
 /// as an element, or converted to another slice type.
@@ -1079,11 +1080,22 @@ func kept() {
 
 import "fmt"
 
-func spin(q *int, n int) {
+var held *int
+
+func ping(q *int, n int) {
 	if n > 0 {
-		spin(q, n-1)
+		pong(q, n-1)
+	} else {
+		*q += 10
 	}
-	*q += n
+}
+
+func pong(q *int, n int) {
+	if n > 0 {
+		ping(q, n-1)
+	} else {
+		held = q
+	}
 }
 
 var w = 0
@@ -1107,7 +1119,7 @@ func (c *counter) Inc() { c.n++ }
 var ctr counter
 
 func handed() {
-	spin(&w, 2)
+	ping(&w, 2)
 	use := bump
 	use(&v)
 	var s setter = impl{}
@@ -1122,17 +1134,17 @@ func handed() {
     );
     assert_eq!(
         go_run(&src).0,
-        "5 5 8080 8080 [9 2 3] [9 2 3]\n3 [0 6 0 0] 7 8 9\n3 1 4 1\n1 [1 9 3] 5 [1 7]\n",
+        "5 5 8080 8080 [9 2 3] [9 2 3]\n3 [0 6 0 0] 7 8 9\n10 1 4 1\n1 [1 9 3] 5 [1 7]\n",
         "Go 1.27.5"
     );
     let program = extract_go(&src).unwrap();
     assert_eq!(
         sharing_stops(&program),
         [
-            ("handed.go", 33, ADDRESS_KEPT),
-            ("handed.go", 35, ADDRESS_KEPT),
-            ("handed.go", 37, ADDRESS_KEPT),
-            ("handed.go", 38, ADDRESS_KEPT),
+            ("handed.go", 44, ADDRESS_KEPT),
+            ("handed.go", 46, ADDRESS_KEPT),
+            ("handed.go", 48, ADDRESS_KEPT),
+            ("handed.go", 49, ADDRESS_KEPT),
             ("kept.go", 32, ADDRESS_KEPT),
             ("kept.go", 34, ADDRESS_KEPT),
             ("kept.go", 36, ADDRESS_KEPT),
@@ -1155,7 +1167,9 @@ func handed() {
 /// as a Rust borrow of the variable's state. A project function that reads
 /// through it (`sum(&items)`, Momus note 3), passes it on to one that
 /// writes a field (`fill` to `set`), sorts through it in a closure given
-/// to `sort.Slice`, or reslices it into itself (`s = s[1:]`); a method
+/// to `sort.Slice`, reslices it into itself (`s = s[1:]`), or passes it
+/// back to itself or around a cycle of calls that keep nothing (`fillN`,
+/// `even` and `odd`, issue #67: judged as a fixed point); a method
 /// called on the variable (`ctr.Twice` calls `c.Inc`); a standard function
 /// that keeps nothing (`utf8.EncodeRune`, `fmt.Println`, `copy`, a
 /// conversion to a string). `flag.StringVar` keeps the address it is given
@@ -1239,7 +1253,34 @@ var arr2 [2]int
 
 var text = [3]byte{'a', 'b', 'c'}
 
+type tally struct{ Count int }
+
+var tl tally
+
+func fillN(c *tally, n int) {
+	if n > 0 {
+		c.Count++
+		fillN(c, n-1)
+	}
+}
+
+func even(c *tally, n int) {
+	if n > 0 {
+		c.Count++
+		odd(c, n-1)
+	}
+}
+
+func odd(c *tally, n int) {
+	if n > 0 {
+		even(c, n-1)
+	}
+}
+
 func main() {
+	fillN(&tl, 3)
+	even(&tl, 4)
+	fmt.Println(tl.Count)
 	ctr.Inc()
 	ctr.Twice()
 	n := utf8.EncodeRune(buf[:], 'é')
@@ -1256,7 +1297,7 @@ func main() {
     );
     assert_eq!(
         go_run(&src).0,
-        "&{8080} port 8080\n6 3 2 [195 169 0 0] [4 3 2 1] zzz hi [7 0] 2 ab\n",
+        "5\n&{8080} port 8080\n6 3 2 [195 169 0 0] [4 3 2 1] zzz hi [7 0] 2 ab\n",
         "Go 1.27.5"
     );
     let program = extract_go(&src).unwrap();
@@ -1296,9 +1337,147 @@ func main() {
     let program = extract_go(&src).unwrap();
     assert_eq!(
         sharing_stops(&program),
-        [("main.go", 15, ADDRESS_KEPT), ("main.go", 16, ADDRESS_KEPT)],
+        [("main.go", 16, ADDRESS_KEPT)],
         "{:?}",
         program.unsupported
+    );
+}
+
+/// Issue #67 (PR #66 review round 3, Momus recommended 1): a package
+/// variable whose address only goes to `flag.StringVar`, `IntVar`,
+/// `BoolVar` or `Float64Var` as the destination is kept in the runtime's
+/// shared `go::Ptr`, which `go::flag::string_var` and the rest write, so
+/// `flag.Parse` sets what the code reads, as in Go. Its initial value is a
+/// cell computed once; with none the rules write Go's zero value. One
+/// whose address also goes elsewhere (`bump(&level)`) still stops at its
+/// flag call, and so does a field (`&opts.Count`).
+#[test]
+fn flag_destinations_are_shared_pointers() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    write_project(
+        &src,
+        &[(
+            "main.go",
+            r#"package main
+
+import (
+	"flag"
+	"fmt"
+)
+
+var name string
+
+var count = 1
+
+var verbose bool
+
+var ratio = half()
+
+var level = 2
+
+func half() float64 { return 0.5 }
+
+func bump(p *int) { *p++ }
+
+func init() {
+	flag.StringVar(&name, "name", "anon", "who")
+	flag.IntVar(&count, "n", 3, "how many")
+	flag.BoolVar(&verbose, "v", false, "talk")
+	flag.Float64Var(&ratio, "r", 0.25, "ratio")
+	flag.IntVar(&level, "l", 1, "level")
+}
+
+func main() {
+	flag.Parse()
+	bump(&level)
+	count++
+	fmt.Println(name, count, verbose, ratio, level)
+}
+"#,
+        )],
+    );
+    assert_eq!(
+        go_run_with(&src, &[]).0,
+        "anon 4 false 0.25 2\n",
+        "Go 1.27.5"
+    );
+    assert_eq!(
+        go_run_with(&src, &["-name=y", "-n=7", "-v", "-r=1.5", "-l=4"]).0,
+        "y 8 true 1.5 5\n",
+        "Go 1.27.5"
+    );
+    let program = extract_go(&src).unwrap();
+    assert_eq!(
+        sharing_stops(&program),
+        [("main.go", 27, ADDRESS_KEPT)],
+        "{:?}",
+        program.unsupported
+    );
+    let targets: Vec<(&str, bool, bool, bool)> = program
+        .modules
+        .iter()
+        .flat_map(|m| &m.items)
+        .filter_map(|i| match i {
+            rustport::ir::Item::Const(c) if c.variable => {
+                Some((c.name.as_str(), c.flag_target, c.mutated, c.plain))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        targets,
+        [
+            ("name", true, false, false),
+            ("count", true, false, false),
+            ("verbose", true, false, false),
+            ("ratio", true, false, false),
+            ("level", false, true, true),
+        ]
+    );
+    let (skeleton, r) = rendered(&src);
+    let module = &r.files["src/main_go.rs"];
+    for (rust, ty) in [
+        ("name", "String"),
+        ("count", "i64"),
+        ("verbose", "bool"),
+        ("ratio", "f64"),
+    ] {
+        assert!(
+            module.contains(&format!("pub fn {rust}() -> go::Ptr<{ty}> {{")),
+            "{module}"
+        );
+        assert!(
+            signature(&skeleton, &format!("main_go::init_value_of_{rust}"))
+                .contains(&format!("-> go::Ptr<{ty}>")),
+            "{rust}"
+        );
+    }
+    // No initial value (Go's zero value) or a literal one: written by the
+    // rules. A call is the model's.
+    let body = |name: &str| {
+        skeleton
+            .slots
+            .iter()
+            .find(|s| s.name == name)
+            .unwrap_or_else(|| panic!("no slot {name}"))
+            .rule_body
+            .clone()
+    };
+    assert_eq!(
+        body("init_value_of_name").as_deref(),
+        Some("{\n    go::Ptr::new(Default::default())\n}")
+    );
+    assert_eq!(
+        body("init_value_of_count").as_deref(),
+        Some("{\n    go::Ptr::new(1)\n}")
+    );
+    assert_eq!(body("init_value_of_ratio"), None);
+    // Computed before main in Go's order, before init.
+    let main = &r.files["src/main.rs"];
+    assert!(
+        main.contains("main_go::count();\n    main_go::ratio();\n"),
+        "{main}"
     );
 }
 
@@ -1650,6 +1829,52 @@ fn address_checks_read_in_seconds() {
     let took = started.elapsed();
     assert!(took.as_secs() < 30, "{took:?}");
     assert!(program.unsupported.is_empty(), "{:?}", program.unsupported);
+}
+
+/// Issue #67 at its worst shapes, n = 2000: a cycle of 2000 functions
+/// lending the pointer round to each other with one that keeps it (every
+/// parameter of the cycle keeps it, found by one pass over who lends to
+/// whom), a cycle of 2000 that keeps nothing, and 2000 package variables
+/// each the destination of a `flag.StringVar`.
+#[test]
+fn keeping_fixpoint_and_flag_targets_read_in_seconds() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    let n = 2000;
+    let mut text = String::from(
+        "package main\n\nimport (\n\t\"flag\"\n\t\"fmt\"\n)\n\nvar held *int\n\nvar x int\n\nvar y int\n",
+    );
+    for i in 0..n {
+        let next = (i + 1) % n;
+        let keep = if i == n / 2 { "\n\theld = p" } else { "" };
+        text.push_str(&format!(
+            "\nfunc g{i}(p *int, k int) {{\n\tif k > 0 {{\n\t\tg{next}(p, k-1)\n\t}}{keep}\n}}\n"
+        ));
+        text.push_str(&format!(
+            "\nfunc h{i}(p *int, k int) {{\n\tif k > 0 {{\n\t\th{next}(p, k-1)\n\t}}\n\t*p++\n}}\n"
+        ));
+        text.push_str(&format!("\nvar s{i} string\n"));
+    }
+    text.push_str("\nfunc init() {\n");
+    for i in 0..n {
+        text.push_str(&format!("\tflag.StringVar(&s{i}, \"s{i}\", \"\", \"\")\n"));
+    }
+    text.push_str("}\n\nfunc main() {\n\tflag.Parse()\n\tg0(&x, 3)\n\th0(&y, 3)\n\tfmt.Println(s0, x, y)\n}\n");
+    write_project(&src, &[("main.go", &text)]);
+    let started = std::time::Instant::now();
+    let program = extract_go(&src).unwrap();
+    let took = started.elapsed();
+    assert!(took.as_secs() < 30, "{took:?}");
+    let stops = sharing_stops(&program);
+    assert_eq!(stops.len(), 1, "{stops:?}");
+    assert_eq!(stops[0].2, ADDRESS_KEPT);
+    let targets = program
+        .modules
+        .iter()
+        .flat_map(|m| &m.items)
+        .filter(|i| matches!(i, rustport::ir::Item::Const(c) if c.flag_target))
+        .count();
+    assert_eq!(targets, n);
 }
 
 /// Review of PR #66 (Argus, note 1): only an initial value that is one

@@ -228,8 +228,9 @@ pub struct Skeleton {
     /// C: the project files each module includes, directly or through
     /// other project headers (the frontend's `Module::includes`), by Rust
     /// module name, for the prompt: `#define` values, prototypes and the
-    /// fields of types the model writes are there. Empty for TypeScript
-    /// and Python.
+    /// fields of types the model writes are there. Go: the files of a
+    /// package after its first (`RustModule::ts_file`), which one module
+    /// holds. Empty for TypeScript and Python.
     pub includes: BTreeMap<String, Vec<String>>,
 }
 

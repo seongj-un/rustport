@@ -577,6 +577,15 @@ impl Reader<'_> {
                     .find(|m| m.name == self.module)
                     .is_some_and(|m| declares_type(&m.header, name))
         });
+        // Go: the methods a type has for a project interface are slots in
+        // the skeleton's `impl Trait for Type` block (the slot's owner is
+        // that block, `Formatter for Text`).
+        if let (Some((_, path, _)), Some(name)) = (&imp.trait_, &self_name)
+            && let Some(block) = self.trait_block(path, name)
+        {
+            self.trait_impl_block(imp, &block, answer);
+            return;
+        }
         // An `impl<T> Stack<T>` block of a generic class holds its methods.
         let generic_ok = imp.generics.params.is_empty()
             || self_name
@@ -641,6 +650,54 @@ impl Reader<'_> {
                             .push((self.module.to_string(), owner.clone(), name, text));
                     }
                 }
+            }
+        }
+    }
+
+    /// The skeleton's trait block of this module that `impl <path> for
+    /// <ty>` fills: a slot owner `Trait for Ty` whose trait has the same
+    /// last segment as `path` (`Formatter`, `crate::report::Formatter`).
+    fn trait_block(&self, path: &syn::Path, ty: &str) -> Option<String> {
+        let last = path.segments.last()?.ident.to_string();
+        self.ask
+            .skeleton
+            .module_slots(self.module)
+            .into_iter()
+            .filter_map(|s| s.owner.clone())
+            .find(|owner| {
+                owner.split_once(" for ").is_some_and(|(tr, t)| {
+                    t == ty && tr.rsplit("::").next().is_some_and(|l| l.trim() == last)
+                })
+            })
+    }
+
+    /// The methods of a trait block the skeleton has (`impl Formatter for
+    /// Text`): each must be one of its slots, written without `pub` (a
+    /// trait's methods take no visibility).
+    fn trait_impl_block(&self, imp: &syn::ItemImpl, block: &str, answer: &mut Answer) {
+        for impl_item in &imp.items {
+            let syn::ImplItem::Fn(f) = impl_item else {
+                answer.problems.push(Problem {
+                    id: None,
+                    message: format!("impl {block} 블록에는 함수만 둘 수 있습니다"),
+                });
+                continue;
+            };
+            let name = f.sig.ident.to_string();
+            let slot = self
+                .ask
+                .skeleton
+                .module_slots(self.module)
+                .into_iter()
+                .find(|s| s.owner.as_deref() == Some(block) && s.name == name);
+            match slot {
+                Some(slot) => self.slot_fn(slot, &f.vis, &f.sig, f.to_token_stream(), answer),
+                None => answer.problems.push(Problem {
+                    id: None,
+                    message: format!(
+                        "impl {block} 블록에는 트레이트의 메서드만 둘 수 있습니다: {name}(보조 함수는 블록 밖에 두세요)"
+                    ),
+                }),
             }
         }
     }
@@ -732,7 +789,9 @@ impl Reader<'_> {
             if self.ask.skeleton.is_python() {
                 problems.extend(self.python_mode_problems(slot, &passed));
             } else {
-                problems.extend(ts_mode_problems(slot, &passed));
+                // Go compares with what `go/types` resolved for each call,
+                // as TypeScript does with its checker (stage 4 decision 7).
+                problems.extend(recorded_mode_problems(slot, &passed, self.lang()));
             }
         }
         if !problems.is_empty() {
@@ -745,8 +804,17 @@ impl Reader<'_> {
             refuse(answer, "함수 원문을 찾지 못했습니다".into());
             return;
         };
-        if matches!(vis, syn::Visibility::Inherited) {
+        // A method of a trait block takes no `pub` (E0449).
+        let in_trait = slot.owner.as_deref().is_some_and(|o| o.contains(" for "));
+        if matches!(vis, syn::Visibility::Inherited) && !in_trait {
             text = make_pub(&text, sig);
+        }
+        if in_trait && !matches!(vis, syn::Visibility::Inherited) {
+            refuse(
+                answer,
+                "트레이트 구현의 메서드에는 pub을 붙일 수 없습니다".into(),
+            );
+            return;
         }
         answer.functions.push((slot.id.clone(), text));
     }
@@ -758,6 +826,8 @@ impl Reader<'_> {
             "Python"
         } else if self.ask.skeleton.is_c() {
             "C"
+        } else if self.ask.skeleton.is_go() {
+            "Go"
         } else {
             "TypeScript"
         }
@@ -920,6 +990,14 @@ impl Reader<'_> {
             );
             c_standard_streams(&flat, &tokens_for_writes, &mut problems);
         }
+        if self.ask.skeleton.is_go() {
+            no_std_process(
+                &flat,
+                "Go 변환에서는 std::process를 쓸 수 없습니다. os.Exit(n)은 go::os::exit(n)입니다(Go처럼 defer와 bufio.Writer를 비우지 않음)",
+                &mut problems,
+            );
+            go_standard_streams(&flat, &tokens_for_writes, &mut problems);
+        }
         // `::name` at the start of a path.
         for (i, token) in flat.iter().enumerate() {
             if let (Tok::PathSep, Some(Tok::Ident(name))) = (token, flat.get(i + 1)) {
@@ -1045,16 +1123,52 @@ const STD_STREAMS: &[&str] = &[
 /// imported under another name (which would hide the path).
 fn c_standard_streams(flat: &[Tok], tokens: &TokenStream, problems: &mut BTreeSet<String>) {
     const MESSAGE: &str = "C 변환에서는 표준 입출력을 런타임으로만 씁니다: printf, puts, putchar는 c::printf, c::puts, c::putchar이고 stdout, stderr, stdin은 c::stdout(), c::stderr(), c::stdin()입니다(println!, print!, eprintln!, eprint!, dbg!, std::io::stdout/stderr/stdin 금지)";
+    standard_streams(flat, tokens, MESSAGE, "C", false, problems);
+}
+
+/// Go: the same through the Go runtime. Its os.Stdout and os.Stderr are
+/// unbuffered as Go's are, while std's stdout keeps a line until its
+/// newline, which `go::os::exit` (Go's `os.Exit`, no flushing) would lose;
+/// std::io::stdin would take input a `bufio.Scanner` on `go::os::stdin()`
+/// has buffered. The runtime's own macros (`go::println!`, `go::printf!`)
+/// are not refused: only a printing macro with no path or under `std`
+/// or `core`.
+fn go_standard_streams(flat: &[Tok], tokens: &TokenStream, problems: &mut BTreeSet<String>) {
+    const MESSAGE: &str = "Go 변환에서는 표준 입출력을 런타임으로만 씁니다: fmt.Println, fmt.Printf, fmt.Fprintln은 go::println!, go::printf!, go::fprintln!이고 os.Stdout, os.Stderr, os.Stdin은 go::os::stdout(), go::os::stderr(), go::os::stdin()입니다(std의 println!, print!, eprintln!, eprint!, dbg!, std::io::stdout/stderr/stdin 금지)";
+    standard_streams(flat, tokens, MESSAGE, "Go", true, problems);
+}
+
+/// The printing macros and std::io's streams, refused with `message`
+/// (`c_standard_streams`, `go_standard_streams`). With `runtime_macros`, a
+/// printing macro under a path other than `std` or `core` is the
+/// runtime's (`go::println!`). `lang` names the language in the problem
+/// about renaming `io`.
+fn standard_streams(
+    flat: &[Tok],
+    tokens: &TokenStream,
+    message: &str,
+    lang: &str,
+    runtime_macros: bool,
+    problems: &mut BTreeSet<String>,
+) {
     for (i, token) in flat.iter().enumerate() {
         let Tok::Ident(word) = token else { continue };
-        if PRINT_MACROS.contains(&word.as_str()) && matches!(flat.get(i + 1), Some(Tok::Bang)) {
-            problems.insert(MESSAGE.to_string());
+        // `go::println!`: the macro's path starts at another module.
+        let runtime = runtime_macros
+            && i >= 2
+            && matches!(flat[i - 1], Tok::PathSep)
+            && matches!(&flat[i - 2], Tok::Ident(root) if root != "std" && root != "core");
+        if PRINT_MACROS.contains(&word.as_str())
+            && matches!(flat.get(i + 1), Some(Tok::Bang))
+            && !runtime
+        {
+            problems.insert(message.to_string());
         }
         if word == "io"
             && matches!(flat.get(i + 1), Some(Tok::PathSep))
             && matches!(flat.get(i + 2), Some(Tok::Ident(s)) if STD_STREAMS.contains(&s.as_str()))
         {
-            problems.insert(MESSAGE.to_string());
+            problems.insert(message.to_string());
         }
     }
     struct Uses(bool, bool);
@@ -1090,12 +1204,11 @@ fn c_standard_streams(flat: &[Tok], tokens: &TokenStream, problems: &mut BTreeSe
         syn::visit::Visit::visit_impl_item(&mut uses, &item);
     }
     if uses.0 {
-        problems.insert(MESSAGE.to_string());
+        problems.insert(message.to_string());
     }
     if uses.1 {
         problems.insert(
-            "C 변환에서는 std::io 모듈을 다른 이름으로 가져올 수 없습니다(표준 입출력 검사): io as ..."
-                .to_string(),
+            format!("{lang} 변환에서는 std::io 모듈을 다른 이름으로 가져올 수 없습니다(표준 입출력 검사): io as ..."),
         );
     }
 }
@@ -1447,8 +1560,11 @@ impl Passed<'_> {
 /// stops before asking for such a function (issue #45). The frontend
 /// counts the calls from the syntax tree: every call named
 /// `writeFileSync`, `appendFileSync` or `mkdirSync` that is not a project
-/// declaration's has a record, an unresolved one an unknown record.
-fn ts_mode_problems(slot: &Slot, passed: &Passed<'_>) -> Vec<String> {
+/// declaration's has a record, an unresolved one an unknown record. Go:
+/// the same from the Go frontend's records of `os.WriteFile`,
+/// `os.OpenFile`, `os.Mkdir`, `os.MkdirAll` and `os.Create` (`lang` names
+/// the language in the problems).
+fn recorded_mode_problems(slot: &Slot, passed: &Passed<'_>, lang: &str) -> Vec<String> {
     let mut problems = Vec::new();
     for record in &slot.file_modes {
         let Some(mode) = &record.mode else { continue };
@@ -1459,7 +1575,7 @@ fn ts_mode_problems(slot: &Slot, passed: &Passed<'_>) -> Vec<String> {
         }
         if mode.names.is_empty() && literals.is_empty() && parts.is_empty() {
             let message = format!(
-                "원본 TypeScript 함수의 {}({}번째 줄)가 권한을 `{}`로 주는데 프런트엔드가 그 권한이 어디서 오는지 알아내지 못했습니다. 권한을 확인할 수 없어 이 응답을 받지 않습니다",
+                "원본 {lang} 함수의 {}({}번째 줄)가 권한을 `{}`로 주는데 프런트엔드가 그 권한이 어디서 오는지 알아내지 못했습니다. 권한을 확인할 수 없어 이 응답을 받지 않습니다",
                 record.call,
                 record.line,
                 record.options.as_deref().unwrap_or("")
@@ -1482,7 +1598,7 @@ fn ts_mode_problems(slot: &Slot, passed: &Passed<'_>) -> Vec<String> {
             ways.push(format!("{}를 모두", each.join(", ")));
         }
         let message = format!(
-            "원본 TypeScript 함수의 {}({}번째 줄)가 권한을 `{}`로 주는데 응답의 rt_ 호출 인자에 그 권한이 없습니다. rt_ 함수의 mode 인자에 {} 넣어 주세요(이름은 대소문자와 _를 가리지 않습니다)",
+            "원본 {lang} 함수의 {}({}번째 줄)가 권한을 `{}`로 주는데 응답의 rt_ 호출 인자에 그 권한이 없습니다. rt_ 함수의 mode 인자에 {} 넣어 주세요(이름은 대소문자와 _를 가리지 않습니다)",
             record.call,
             record.line,
             record.options.as_deref().unwrap_or(""),

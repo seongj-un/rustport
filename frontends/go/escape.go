@@ -4,6 +4,7 @@ import (
 	"go/ast"
 	"go/token"
 	"go/types"
+	"sort"
 )
 
 // addressKept is the stop for an address of a package variable, or of a
@@ -167,11 +168,95 @@ func (x *extractor) checkAddresses(p *pkg, f *file) {
 		if !isPkgVar(v) {
 			return true
 		}
+		if method == nil && x.flagDestination(p.info, stack, v) {
+			x.flagTargets[v] = append(x.flagTargets[v], flagTarget{f.rel, e.Pos()})
+			return true
+		}
+		x.otherAddressed[v] = true
 		if !x.addressUseStays(p.info, stack, method) {
 			x.m.unsupported(f.rel, e.Pos(), addressKept)
 		}
 		return true
 	})
+}
+
+// flagVars are the flag functions that keep a pointer to the value they
+// set (keepsArgs) and that the runtime has (`go::flag::string_var` and the
+// rest, which take a `&go::Ptr<T>`), by stdKey.
+var flagVars = map[string]bool{
+	"flag.StringVar": true, "flag.IntVar": true,
+	"flag.BoolVar": true, "flag.Float64Var": true,
+}
+
+// flagTarget is one `flag.XVar(&v, ..)` call's address of v.
+type flagTarget struct {
+	rel string
+	pos token.Pos
+}
+
+// flagDestination: the address at the top of stack is `&v` of the
+// variable v itself (not a field or element of it), given as the first
+// argument of a flag.*Var call.
+func (x *extractor) flagDestination(info *types.Info, stack []ast.Node, v *types.Var) bool {
+	u, ok := stack[len(stack)-1].(*ast.UnaryExpr)
+	if !ok || u.Op != token.AND {
+		return false
+	}
+	switch op := unparen(u.X).(type) {
+	case *ast.Ident:
+		if info.Uses[op] != v {
+			return false
+		}
+	case *ast.SelectorExpr:
+		if info.Selections[op] != nil || info.Uses[op.Sel] != v {
+			return false
+		}
+	default:
+		return false
+	}
+	var cur ast.Node = u
+	for i := len(stack) - 2; i >= 0; i-- {
+		switch p := stack[i].(type) {
+		case *ast.ParenExpr:
+			cur = p
+			continue
+		case *ast.CallExpr:
+			fn := calleeOf(p, info)
+			return len(p.Args) > 0 && p.Args[0] == cur && fn != nil && x.stdPkg(fn.Pkg()) &&
+				flagVars[stdKey(fn)]
+		}
+		return false
+	}
+	return false
+}
+
+// settleFlagTargets: a package variable whose address only ever goes to
+// flag.*Var as its destination is kept in the runtime's shared go::Ptr,
+// the pointer the runtime's flag functions write (issue #67: Go CLIs
+// commonly register `var name string` with `flag.StringVar(&name, ..)`).
+// Its constant is marked FlagTarget, a cell computed once (not Plain, and
+// not Mutated: every write goes through the shared pointer). A variable
+// whose address is also used elsewhere stops at its flag calls, since its
+// storage cannot be both a borrowed state and a shared pointer.
+func (x *extractor) settleFlagTargets() {
+	var vars []*types.Var
+	for v := range x.flagTargets {
+		vars = append(vars, v)
+	}
+	sort.Slice(vars, func(i, j int) bool { return vars[i].Pos() < vars[j].Pos() })
+	for _, v := range vars {
+		if x.otherAddressed[v] {
+			for _, t := range x.flagTargets[v] {
+				x.m.unsupported(t.rel, t.pos, addressKept)
+			}
+			continue
+		}
+		if c := x.constOf[v]; c != nil {
+			c.FlagTarget = true
+			c.Mutated = false
+			c.Plain = false
+		}
+	}
 }
 
 // addressUseStays checks the address at the top of stack: a method
@@ -356,17 +441,72 @@ func (x *extractor) receiverStays(fn *types.Func) bool {
 // receiver) v is may keep the address it is given past the call: some use
 // of v, or of an address into what v points at, does not stay
 // (addressStays), or a function literal that reads v goes where it may be
-// kept. A parameter whose body is not found, or that is passed back to
-// its own function (recursion), keeps it. Each parameter is checked once.
+// kept, or it lends the address to a parameter that keeps it. A parameter
+// whose body is not found keeps it. All parameters are judged together
+// once (computeKeeps); while their bodies are read, a parameter an address
+// is lent to is only noted.
 func (x *extractor) keepsParam(v *types.Var) bool {
-	if got, ok := x.keeps[v]; ok {
-		return got
+	if x.lending {
+		x.lentTo = append(x.lentTo, v)
+		return false
 	}
-	owner, ok := x.paramOwner()[v]
-	if !ok {
-		return true
+	if !x.keepsDone {
+		x.computeKeeps()
 	}
-	x.keeps[v] = true // while it is checked: a cycle keeps it
+	got, ok := x.keeps[v]
+	return !ok || got
+}
+
+// computeKeeps judges every parameter and receiver of the project's
+// functions as a fixed point (issue #67): first what each body does with
+// it by itself (paramKeepsDirectly), noting the parameters it lends the
+// address on to; then a parameter keeps it when it does so itself or lends
+// it, through any chain, to one that does or to one without a body. A
+// function that only passes the pointer back to itself (`fill(c, n-1)`)
+// keeps nothing: the old check took a parameter being checked as keeping,
+// which stopped every such recursion.
+func (x *extractor) computeKeeps() {
+	x.keepsDone = true
+	owners := x.paramOwner()
+	lends := map[*types.Var][]*types.Var{}
+	var keeping []*types.Var
+	for v, owner := range owners {
+		x.lending, x.lentTo = true, nil
+		kept := x.paramKeepsDirectly(v, owner)
+		x.lending = false
+		for _, w := range x.lentTo {
+			if _, ok := owners[w]; !ok {
+				kept = true
+			}
+		}
+		lends[v] = x.lentTo
+		x.keeps[v] = kept
+		if kept {
+			keeping = append(keeping, v)
+		}
+	}
+	lentBy := map[*types.Var][]*types.Var{}
+	for v, to := range lends {
+		for _, w := range to {
+			lentBy[w] = append(lentBy[w], v)
+		}
+	}
+	for len(keeping) > 0 {
+		w := keeping[len(keeping)-1]
+		keeping = keeping[:len(keeping)-1]
+		for _, v := range lentBy[w] {
+			if !x.keeps[v] {
+				x.keeps[v] = true
+				keeping = append(keeping, v)
+			}
+		}
+	}
+}
+
+// paramKeepsDirectly: the body of v's function keeps the address v holds
+// by itself (see keepsParam); lending it to another parameter is noted by
+// keepsParam meanwhile.
+func (x *extractor) paramKeepsDirectly(v *types.Var, owner funcDecl) bool {
 	info := owner.p.info
 	kept := false
 	litStays := map[*ast.FuncLit]bool{}
@@ -417,7 +557,6 @@ func (x *extractor) keepsParam(v *types.Var) bool {
 		}
 		return true
 	})
-	x.keeps[v] = kept
 	return kept
 }
 
