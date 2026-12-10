@@ -68,6 +68,10 @@ fn go_prompts_hold_the_rules_the_runtime_and_the_source() {
     for needle in [
         "Result<T, go::Error>",
         "wrapping_add, wrapping_sub, wrapping_mul",
+        // Issue #69: shifts past the width and MinInt64 / -1 as Go.
+        "wrapping_div and wrapping_rem",
+        "x.checked_shl(n as u32).unwrap_or(0)",
+        "x.checked_shr(n as u32).unwrap_or(if x < 0 { -1 } else { 0 })",
         "go::os::rt_write_file",
         "only in a function whose Go code calls them",
         "go::os::exit(n)",

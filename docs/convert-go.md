@@ -22,7 +22,7 @@ target/debug/rustport convert samples/go/invstock --out /tmp/invstock-skel --ske
 - 시스템 프롬프트(`SYSTEM_GO`, `src/fill/prompt.rs`)는 고정 규칙만 담습니다. 환경 값, 경로, 소스는 없습니다.
   - 규칙이 쓴 시그니처는 그대로 씁니다. `(T, error)`는 `Result<T, go::Error>`, `error` 하나는 `Result<(), go::Error>`입니다.
   - 표준 라이브러리는 런타임 `crate::go`의 같은 이름(snake_case)입니다. `fmt`는 `go::printf!`, `go::println!`, `go::fprintln!`, `go::errorf!` 등 매크로입니다.
-  - 정수 산술은 Go처럼 감쌉니다(`wrapping_add` 등). 정수 타입 사이 변환은 `as`입니다.
+  - 정수 산술은 Go처럼 감쌉니다(`wrapping_add` 등). 부호 있는 `/`와 `%`는 `wrapping_div`, `wrapping_rem`입니다(Go의 `math.MinInt64 / -1`은 `math.MinInt64`, `%`는 0인데 Rust의 `/`는 패닉). 시프트 횟수가 폭 이상이면 Go는 0(오른쪽 시프트의 음수는 -1)을 내는데 `wrapping_shl`과 `wrapping_shr`는 횟수를 폭으로 나눈 나머지로 시프트하므로, `x << n`은 `x.checked_shl(n as u32).unwrap_or(0)`, `x >> n`은 `checked_shr`에 부호 없는 값은 `unwrap_or(0)`, 부호 있는 값은 `unwrap_or(if x < 0 { -1 } else { 0 })`입니다(issue #69, Momus가 Go 1.27.5와 rustc로 `1<<64`, `-8>>64`, `MinInt64 / -1`을 확인). 정수 타입 사이 변환은 `as`입니다.
   - 출력과 종료는 런타임으로만 합니다. `os.Exit`는 `go::os::exit`이고 Go처럼 defer와 `bufio.Writer`를 비우지 않습니다.
   - 파일 쓰기는 원본이 쓰는 함수에서만 `rt_` 함수로 하고, 권한 인자는 원본 그대로(리터럴 `0644`는 `0o644`, 상수는 그 Rust 이름) 넘깁니다.
   - `defer`는 런타임 도우미 없이 모델이 함수의 모든 출구에서 나중 것부터 부르게 옮깁니다(작은 Drop 가드도 됩니다).
