@@ -971,11 +971,26 @@ var data = make([]byte, 2)
 
 var table = map[string]int{}
 
+var data2 = make([]byte, 1)
+
+var data3 = make([]byte, 2)
+
+type filler interface{ fill(b []byte) }
+
+type upper struct{}
+
+func (upper) fill(b []byte) { b[0] = 'U' }
+
+func encode(b []byte) { utf8.EncodeRune(b, 'x') }
+
 func slots() []int { return counts[:] }
 
 func fill(m map[string]int) { m["k"] = 1 }
 
 func main() {
+	var fl filler = upper{}
+	fl.fill(data2)
+	encode(data3)
 	s := slots()
 	s[1] = 7
 	w := window{cells: grid[:]}
@@ -986,14 +1001,14 @@ func main() {
 	utf8.EncodeRune(data, 'h')
 	call := fill
 	call(table)
-	fmt.Println(counts, grid, n, buf[:n], buf, idx, last, data[0], data[1], table["k"])
+	fmt.Println(counts, grid, n, buf[:n], buf, idx, last, data[0], data[1], table["k"], data2[0], data3[0])
 }
 "#,
         )],
     );
     assert_eq!(
         go_run(&src).0,
-        "[0 7 0] [0 0 5 0] 2 [195 169] [195 169 0 0] 1 b 104 0 1\n",
+        "[0 7 0] [0 0 5 0] 2 [195 169] [195 169 0 0] 1 b 104 0 1 85 120\n",
         "Go 1.27.5"
     );
     let program = extract_go(&src).unwrap();
@@ -1009,6 +1024,8 @@ func main() {
             ("items", false, false, true),
             ("data", true, false, true),
             ("table", true, false, true),
+            ("data2", true, false, true),
+            ("data3", true, false, true),
         ]
     );
     let (_, r) = rendered(&src);
