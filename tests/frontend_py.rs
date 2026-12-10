@@ -1433,10 +1433,44 @@ fn class_attribute_patterns_and_defaults_read_in_seconds() {
         }
         t
     };
+    // Review of #65: n classes with an attribute of the same name share
+    // its n uses; each pattern is judged once per method, not once per use
+    // (before: 53 s for n=1000, 209 s for n=2000). The same pattern
+    // repeated, and repeated in class bodies, is judged once.
+    let same_name = |same_pattern: bool| {
+        let mut t = String::from("import re\n");
+        for i in 0..n {
+            let pattern = if same_pattern {
+                String::from("^\\d+$")
+            } else {
+                format!("^\\d+{i}$")
+            };
+            t.push_str(&format!(
+                "\n\nclass C{i}:\n    LINE = re.compile(r\"{pattern}\")\n"
+            ));
+        }
+        t.push_str("\n\ndef main(s):\n");
+        for i in 0..n {
+            t.push_str(&format!("    C{i}.LINE.match(s)\n"));
+        }
+        t
+    };
+    let bodies = {
+        let mut t = String::from("import re\nimport sys\n");
+        for i in 0..n {
+            t.push_str(&format!(
+                "\n\nclass B{i}:\n    ok = re.search(r\"\\d+$\", sys.argv[0])\n"
+            ));
+        }
+        t
+    };
     for (name, text) in [
         ("self", attributes("self")),
         ("class name", attributes("class")),
         ("defaults", defaults),
+        ("same name", same_name(false)),
+        ("same name and pattern", same_name(true)),
+        ("class bodies", bodies),
     ] {
         let started = std::time::Instant::now();
         let (stops, helper, _) = regex_marks(name, &text, &[]);

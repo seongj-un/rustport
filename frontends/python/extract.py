@@ -772,6 +772,10 @@ class Program:
         # (file, line) of the calls the converted code must make through
         # py::re::search or py::re::match_ (issue #57).
         self.regex_helper_calls = set()
+        # (uses key, method) whose lines are in regex_helper_calls, and the
+        # regex_difference verdicts by (text, flags, use) (review of #65).
+        self.helper_recorded = set()
+        self.differences = {}
         self.notes = []
         self.modules = {}
         # file -> names the module binds only to a pathlib.Path.
@@ -858,7 +862,7 @@ class Program:
         if name != "compile":
             use = "search" if name in REGEX_SEARCH_USES else "fullmatch" if name == "fullmatch" else "other"
             for text in texts:
-                why, helper = regex_difference(text, value, use)
+                why, helper = self.difference(text, value, use)
                 if why:
                     self.mark_unsupported(rel, call, f"{REGEX_OUTSIDE_V1}: {why} (re.{name})")
                     return
@@ -869,12 +873,15 @@ class Program:
         # means depends on the methods it is used by (issue #57), so they
         # must all be found: `re.compile(p).search(s)`, or a name bound
         # once (module constant or local) used only as `NAME.method(s)`.
+        # The uses come grouped by method, and a pattern is judged once per
+        # method, not once per use: n class attributes of one name would
+        # otherwise judge n patterns against n uses each (review of #65).
         uses = None
         for text in texts:
-            why, _ = regex_difference(text, value, "other")
+            why, _ = self.difference(text, value, "other")
             if not why:
                 continue
-            if regex_difference(text, value, "search")[0] and regex_difference(text, value, "fullmatch")[0]:
+            if self.difference(text, value, "search")[0] and self.difference(text, value, "fullmatch")[0]:
                 # No use could take it (lookaround, a `$` a pattern follows).
                 self.mark_unsupported(rel, call, f"{REGEX_OUTSIDE_V1}: {why} (re.compile)")
                 return
@@ -883,14 +890,26 @@ class Program:
             if uses is None:
                 self.mark_unsupported(rel, call, f"{REGEX_OUTSIDE_V1}: {why} (re.compile, uses not followed)")
                 return
-            for method, site in uses:
+            key, by_method = uses
+            for method, lines in by_method.items():
                 use = "search" if method in REGEX_SEARCH_USES else "fullmatch" if method == "fullmatch" else "other"
-                why, helper = regex_difference(text, value, use)
+                why, helper = self.difference(text, value, use)
                 if why:
                     self.mark_unsupported(rel, call, f"{REGEX_OUTSIDE_V1}: {why} (re.compile used by .{method})")
                     return
-                if helper:
-                    self.regex_helper_calls.add((rel, site.lineno))
+                # The lines of one name's uses are recorded once, however
+                # many patterns of that name need the helper.
+                if helper and (key, method) not in self.helper_recorded:
+                    self.helper_recorded.add((key, method))
+                    self.regex_helper_calls.update((rel, line) for line in lines)
+
+    def difference(self, text, flags, use):
+        """`regex_difference`, judged once per (text, flags, use): the same
+        pattern repeated is parsed once (review of #65)."""
+        key = (text, flags, use)
+        if key not in self.differences:
+            self.differences[key] = regex_difference(text, flags, use)
+        return self.differences[key]
 
     def static_values(self, rel, node, scope, depth, exact):
         """The texts a string fixed in the source can have, as a tuple (at
@@ -1140,15 +1159,17 @@ class Program:
         return (attr.attr, call)
 
     def compiled_uses(self, rel, call):
-        """The (method, call) uses of the pattern `re.compile(...)` call
-        `call` makes, or None when they cannot all be found: it is used
-        directly (`re.compile(p).search(s)`), or bound to a name that
-        nothing else binds and that is only used as `NAME.method(s)` (a
-        module constant no other module names, or a function's local no
-        inner function reads)."""
+        """The uses of the pattern `re.compile(...)` call `call` makes, as
+        (key, {method: [line, ...]}) with the methods in first-use order
+        and a key naming the list (the same for every pattern that shares
+        it), or None when they cannot all be found: it is used directly
+        (`re.compile(p).search(s)`), or bound to a name that nothing else
+        binds and that is only used as `NAME.method(s)` (a module constant
+        no other module names, a function's local no inner function reads,
+        or a class attribute: `class_attribute_uses`)."""
         direct = self.method_use(rel, call)
         if direct:
-            return [direct]
+            return (("call", rel, id(call)), {direct[0]: [direct[1].lineno]})
         stmt = self.parents(rel).get(id(call))
         if not (isinstance(stmt, (ast.Assign, ast.AnnAssign)) and stmt.value is call):
             return None
@@ -1161,10 +1182,9 @@ class Program:
             if self.module_bindings(rel).get(name, 0) != 1 or self.named_elsewhere(rel, name):
                 return None
             within = [n for n in self.names_in(rel, self.trees[rel])[2].get(name, []) if self.global_at(rel, n, name)]
+            key = ("module", rel, name)
         elif isinstance(owner, ast.ClassDef):
-            within = self.class_attribute_reads(rel, owner, name)
-            if within is None:
-                return None
+            return self.class_attribute_uses(rel, owner, name)
         else:
             tables = self.scope_index(rel)
             around = [each for each, _, _ in self.around(rel, targets[0])
@@ -1191,30 +1211,65 @@ class Program:
             if bound.get(name, 0) + (func.name == name) != 1:
                 return None
             within = loads.get(name, [])
-        uses = [self.method_use(rel, n) for n in within]
-        return None if any(u is None for u in uses) else uses
+            key = ("local", rel, id(func), name)
+        grouped = self.group_uses(rel, within)
+        return None if grouped is None else (key, grouped)
 
-    def class_attribute_reads(self, rel, cls, name):
-        """Issue #62: the nodes that may read class attribute `name` of
-        class `cls` (bound in its body), when they can all be found: every
-        attribute `.name` of the program (`self.name`, `Cls.name`,
-        `obj.name`: whatever the receiver, each counts as a use, so another
-        class's attribute of that name only adds uses) and every `name`
-        read inside the class. A store or `del` of an attribute `name` is
-        among them and is no method use, so it stops the pattern too. None
-        when another module reads an attribute `name` or imports a name
-        `name`, or some module names it as a text (`getattr(x, "name")`) or
-        reaches attributes by a name chosen at run time
-        (`getattr`/`setattr`/`delattr` with a computed name, `vars`,
-        `__dict__`)."""
+    def group_uses(self, rel, nodes):
+        """{method: [line, ...]} of the `NODE.method(s)` uses `nodes` are,
+        in first-use order, or None when one of them is no such use."""
+        grouped = {}
+        for n in nodes:
+            use = self.method_use(rel, n)
+            if use is None:
+                return None
+            grouped.setdefault(use[0], []).append(use[1].lineno)
+        return grouped
+
+    def class_attribute_uses(self, rel, cls, name):
+        """Issue #62: the uses, as `compiled_uses` gives them, of class
+        attribute `name` bound in the body of class `cls`: every attribute
+        `.name` of module `rel` (`class_attribute_reads`) and every `name`
+        read inside the class. The attribute part is grouped once per
+        (module, name), shared by every class with an attribute of that
+        name (review of #65: n classes each with a `LINE` read the n uses
+        n times)."""
+        cache = self.__dict__.setdefault("_class_attribute_uses", {})
+        if (rel, name) not in cache:
+            reads = self.class_attribute_reads(rel, name)
+            cache[(rel, name)] = None if reads is None else self.group_uses(rel, reads)
+        shared = cache[(rel, name)]
+        if shared is None:
+            return None
+        own = self.names_in(rel, cls)[2].get(name, [])
+        if not own:
+            return (("class", rel, name), shared)
+        mine = self.group_uses(rel, own)
+        if mine is None:
+            return None
+        merged = {method: list(lines) for method, lines in shared.items()}
+        for method, lines in mine.items():
+            merged.setdefault(method, []).extend(lines)
+        return (("class", rel, name, id(cls)), merged)
+
+    def class_attribute_reads(self, rel, name):
+        """Issue #62: the attribute nodes `.name` of module `rel` that may
+        read a class attribute `name`, when they can all be found: every
+        one in the module (`self.name`, `Cls.name`, `obj.name`: whatever
+        the receiver, each counts as a use, so another class's attribute of
+        that name only adds uses). A store or `del` of an attribute `name`
+        is among them and is no method use, so it stops the pattern too.
+        None when another module reads an attribute `name` or imports a
+        name `name`, or some module names it as a text
+        (`getattr(x, "name")`) or reaches attributes by a name chosen at
+        run time (`attribute_index`)."""
         if self.named_elsewhere(rel, name):
             return None
         for other in self.trees:
             _, texts, dynamic = self.attribute_index(other)
             if dynamic or name in texts:
                 return None
-        attrs = self.attribute_index(rel)[0].get(name, [])
-        return attrs + self.names_in(rel, cls)[2].get(name, [])
+        return self.attribute_index(rel)[0].get(name, [])
 
     def attribute_index(self, rel):
         """For module `rel`, built once (issue #62): its attribute nodes by
