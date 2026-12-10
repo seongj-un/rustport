@@ -22,6 +22,7 @@ use std::fs;
 use std::io::Write as _;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use sha2::{Digest, Sha256};
@@ -237,7 +238,7 @@ pub fn frontend_binary(go: &GoInstall) -> Result<PathBuf, Error> {
         Err(e) => return Err(failed(e)),
     }
     fs::set_permissions(&slot, fs::Permissions::from_mode(0o700)).map_err(failed)?;
-    let partial = slot.join(format!("extract.{}.partial", std::process::id()));
+    let partial = slot.join(partial_name());
     let bytes = fs::read(&out).map_err(failed)?;
     let mut file = fs::OpenOptions::new()
         .write(true)
@@ -250,6 +251,19 @@ pub fn frontend_binary(go: &GoInstall) -> Result<PathBuf, Error> {
     fs::set_permissions(&partial, fs::Permissions::from_mode(0o700)).map_err(failed)?;
     fs::rename(&partial, &binary).map_err(failed)?;
     Ok(binary)
+}
+
+/// The name of the frontend binary on its way into the cache, new on every
+/// call: two builds at once, in two processes or in two threads of one
+/// (parallel tests), never write the same file. With the process id
+/// alone, the second thread's `create_new` failed with "File exists".
+fn partial_name() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    format!(
+        "extract.{}.{}.partial",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    )
 }
 
 /// Reads the Go module in `src` into the intermediate representation.
@@ -296,4 +310,26 @@ pub fn extract_go(src: &Path) -> Result<Program, Error> {
         )));
     }
     Ok(program)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partial_names_differ_across_threads_of_one_process() {
+        let names: Vec<String> = (0..4)
+            .map(|_| std::thread::spawn(partial_name))
+            .map(|t| t.join().unwrap())
+            .chain([partial_name(), partial_name()])
+            .collect();
+        let unique: std::collections::BTreeSet<&String> = names.iter().collect();
+        assert_eq!(unique.len(), names.len(), "{names:?}");
+        let pid = format!("extract.{}.", std::process::id());
+        assert!(
+            names
+                .iter()
+                .all(|n| n.starts_with(&pid) && n.ends_with(".partial"))
+        );
+    }
 }
