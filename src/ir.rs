@@ -499,6 +499,19 @@ pub struct Const {
     /// variable is computed once, in `init_order`, before `init` and `main`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub calls: bool,
+    /// Go: without a call, the initial value reads (also through other
+    /// initial values) a package variable the code changes; computed
+    /// before `main` too, or it would see the change (issue #60).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reads_changed: bool,
+}
+
+impl Const {
+    /// Go: a package variable computed once in its package's
+    /// initialization, before `init` and `main` (a cell in the skeleton).
+    pub fn before_main(&self) -> bool {
+        (self.calls || self.reads_changed) && !self.mutated && self.init_order.is_some()
+    }
 }
 
 /// A type as the checker sees it.

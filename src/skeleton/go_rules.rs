@@ -129,9 +129,7 @@ pub(super) fn uncomputed_package_variables(program: &Program) -> Vec<ir::Unsuppo
         for module in g.files_of(&dir) {
             for item in &module.items {
                 if let Item::Const(c) = item
-                    && c.calls
-                    && !c.mutated
-                    && c.init_order.is_some()
+                    && c.before_main()
                     && let Err(why) = g.cell_ty(c, &dir)
                 {
                     let excerpt: String = c
@@ -183,15 +181,15 @@ pub(super) fn generate(program: &Program, package: &str) -> Skeleton {
     }
     let mut inits = Vec::new();
     for dir in &order {
-        // Package variables whose initial value calls a function, in Go's
-        // initialization order, before the package's `init` functions
-        // (issue #55); the rules wrote them as cells (`constant_slot`).
+        // Package variables whose initial value calls a function (issue
+        // #55) or reads a variable the code changes (issue #60), in Go's
+        // initialization order, before the package's `init` functions;
+        // the rules wrote them as cells (`constant_slot`).
         let mut vars: Vec<(u32, String)> = Vec::new();
         for module in g.files_of(dir) {
             for item in &module.items {
                 if let Item::Const(c) = item
-                    && c.calls
-                    && !c.mutated
+                    && c.before_main()
                     && let Some(order) = c.init_order
                 {
                     // One the rules cannot type is outside v1 (the
@@ -1240,8 +1238,9 @@ impl Gen<'_> {
         // flag.Bool(..)`): Go runs that once, before `main`. The rules
         // keep the value in a cell and `main.rs` computes it in Go's
         // initialization order (issue #55); the model writes the value.
-        if c.calls
-            && c.init_order.is_some()
+        // So does one that reads a variable the code changes (`var limit =
+        // base * 2`, issue #60).
+        if c.before_main()
             && let Ok(ty) = self.cell_ty(c, dir)
         {
             let cell = format!("{}_CELL", rust.to_uppercase());

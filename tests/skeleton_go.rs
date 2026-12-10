@@ -3,6 +3,8 @@
 //! model. The `cargo check` of the sample's skeleton runs in CI
 //! (`convert --skeleton-only`).
 
+mod common;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -387,4 +389,106 @@ func main() {
         constructs.contains(&"package variables set together by one call"),
         "{constructs:?}"
     );
+}
+
+/// What `go run .` prints in `dir` (stdout, then stderr), with the Go on
+/// PATH and no toolchain download.
+fn go_run(dir: &Path) -> (String, String) {
+    let go = rustport::frontend_go::find_go().unwrap_or_else(|e| panic!("{e}"));
+    let out = common::Run::new(&go.program)
+        .args(["run", "."])
+        .current_dir(dir)
+        .env("GOTOOLCHAIN", "local")
+        .output()
+        .expect("go runs");
+    assert!(out.status.success(), "{}", common::stderr_text(&out));
+    (common::stdout_text(&out), common::stderr_text(&out))
+}
+
+/// Issue #60: an initial value with no call that reads a package variable
+/// the code changes (`limit = base * 2`, and `twice` through `limit`) is a
+/// cell computed before `main`, like one with a call: Go prints 20 after
+/// `base = 1`, where a value computed at first use would be 2. A value
+/// that reads nothing changed stays as it was. A changed variable whose
+/// initial value reads another changed one is outside v1.
+#[test]
+fn initial_values_reading_changed_variables_are_computed_before_main() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    write_project(
+        &src,
+        &[(
+            "main.go",
+            "package main\n\nimport \"fmt\"\n\nvar base = 10\n\nvar limit = base * 2\n\nvar twice = limit + 0\n\nvar plain = 3 * 4\n\nfunc main() {\n\tbase = 1\n\tfmt.Println(limit, twice, plain, base)\n}\n",
+        )],
+    );
+    assert_eq!(go_run(&src).0, "20 20 12 1\n", "Go 1.27.5");
+    let program = extract_go(&src).unwrap();
+    let reads: Vec<(&str, bool)> = program.modules[0]
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            rustport::ir::Item::Const(c) => Some((c.name.as_str(), c.reads_changed)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        reads,
+        [
+            ("base", false),
+            ("limit", true),
+            ("twice", true),
+            ("plain", false)
+        ]
+    );
+    let (_, r) = rendered(&src);
+    let main = &r.files["src/main.rs"];
+    assert!(
+        main.contains("    main_go::limit();\n    main_go::twice();\n    main_go::main();\n"),
+        "{main}"
+    );
+    let module = &r.files["src/main_go.rs"];
+    assert!(
+        module.contains("LIMIT_CELL") && module.contains("TWICE_CELL"),
+        "{module}"
+    );
+    assert!(!module.contains("PLAIN_CELL"), "{module}");
+
+    write_project(
+        &src,
+        &[(
+            "main.go",
+            "package main\n\nvar a = 1\n\nvar b = a\n\nfunc main() {\n\ta = 2\n\tb = 3\n\t_ = b\n}\n",
+        )],
+    );
+    let program = extract_go(&src).unwrap();
+    assert!(
+        program.unsupported.iter().any(|u| u.construct
+            == "package variable changed by the code whose initial value reads another changed variable"),
+        "{:?}",
+        program.unsupported
+    );
+
+    // A function value read from a changed variable: computed before main
+    // too, but the rules cannot write its type, so it stops.
+    write_project(
+        &src,
+        &[(
+            "main.go",
+            "package main\n\nimport \"fmt\"\n\nvar greet = func() string { return \"hi\" }\n\nvar current = greet\n\nfunc main() {\n\tgreet = func() string { return \"yo\" }\n\tfmt.Println(current(), greet())\n}\n",
+        )],
+    );
+    assert_eq!(go_run(&src).0, "hi yo\n", "Go 1.27.5");
+    let program = extract_go(&src).unwrap();
+    let uncomputed: Vec<u32> = program
+        .unsupported
+        .iter()
+        .filter(|u| {
+            u.construct.starts_with(
+                "package variable computed before main whose type the rules cannot write",
+            )
+        })
+        .map(|u| u.line)
+        .collect();
+    assert_eq!(uncomputed, [7], "{:?}", program.unsupported);
 }

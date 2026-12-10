@@ -1064,6 +1064,7 @@ impl Builder<'_> {
                     variable: false,
                     init_order: None,
                     calls: false,
+                    reads_changed: false,
                 }))
             }
             _ => None,
