@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"go/ast"
 	"go/build"
+	"go/build/constraint"
 	"go/importer"
 	"go/parser"
 	"go/token"
@@ -322,9 +323,13 @@ func (m *module) readFiles() error {
 			if err != nil {
 				return err
 			}
-			if onlyIgnore(f, base) {
-				// `//go:build ignore` alone: go build never includes the
-				// file (a generator run with go run); skipped with a note.
+			if !match && onlyIgnore(f, base) {
+				// `//go:build ignore` alone (with or without the old
+				// `// +build ignore`): go build leaves the file out (a
+				// generator run with go run); skipped with a note. Only
+				// when Go leaves it out too (issue #60): a line Go does
+				// not read as a constraint (`//go:buildignore`) keeps the
+				// file in the build, and here.
 				m.notes = append(m.notes, rel+": //go:build ignore: not part of the build, not read")
 				continue
 			}
@@ -408,23 +413,36 @@ func (m *module) prune() {
 	}
 }
 
-// onlyIgnore reports a file whose only constraint is exactly
-// `//go:build ignore`: no other build line and no GOOS/GOARCH suffix.
+// onlyIgnore reports a file whose every build constraint line, as Go reads
+// them (go/build/constraint: `//go:build` and the old `// +build`), is the
+// tag `ignore` alone, with one `//go:build` line at most and no GOOS/GOARCH
+// suffix. A comment Go does not read as a constraint (`//go:buildignore`)
+// is no constraint line.
 func onlyIgnore(f *ast.File, base string) bool {
-	lines := 0
-	ignore := false
+	lines, goBuild := 0, 0
 	for _, group := range f.Comments {
 		if group.Pos() > f.Package {
 			break
 		}
 		for _, c := range group.List {
-			if strings.HasPrefix(c.Text, "//go:build") || strings.HasPrefix(c.Text, "// +build") {
-				lines++
-				ignore = strings.TrimSpace(strings.TrimPrefix(c.Text, "//go:build")) == "ignore"
+			isGo, isPlus := constraint.IsGoBuild(c.Text), constraint.IsPlusBuild(c.Text)
+			if !isGo && !isPlus {
+				continue
+			}
+			lines++
+			if isGo {
+				goBuild++
+			}
+			expr, err := constraint.Parse(c.Text)
+			if err != nil {
+				return false
+			}
+			if tag, ok := expr.(*constraint.TagExpr); !ok || tag.Tag != "ignore" {
+				return false
 			}
 		}
 	}
-	if lines != 1 || !ignore {
+	if lines == 0 || goBuild > 1 {
 		return false
 	}
 	stem := strings.TrimSuffix(base, ".go")
@@ -437,14 +455,15 @@ func onlyIgnore(f *ast.File, base string) bool {
 }
 
 // constrained reports a //go:build or // +build line before the package
-// clause, or a GOOS/GOARCH file name suffix.
+// clause (as go/build/constraint reads them), or a GOOS/GOARCH file name
+// suffix.
 func constrained(f *ast.File, base string) bool {
 	for _, group := range f.Comments {
 		if group.Pos() > f.Package {
 			break
 		}
 		for _, c := range group.List {
-			if strings.HasPrefix(c.Text, "//go:build") || strings.HasPrefix(c.Text, "// +build") {
+			if constraint.IsGoBuild(c.Text) || constraint.IsPlusBuild(c.Text) {
 				return true
 			}
 		}
