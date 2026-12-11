@@ -12,9 +12,11 @@ folder, the working folder stays) and, at exit, writes a JSON record to
   (calls, own seconds, seconds with what it calls), keyed by file and first
   line, and the run's wall time.
 - `ints`: the functions under <src> that were given or returned an `int`
-  outside i64 (inside lists, tuples, dicts and sets too), and the
-  parameters whose argument a call changed in place (`mutated`, checked
-  on each function's first MAX_CALLS calls).
+  outside i64 (inside lists, tuples, dicts and sets too), the
+  parameters whose argument a call changed in place (`mutated`), and the
+  distinct combinations of argument types (`types`: one shape per
+  parameter, `"int"`, `["list", ["float"]]`, ...), both on each
+  function's first MAX_CALLS calls.
 - `capture`: for the functions <ids> names (`file.py:qualname`, comma
   separated), the arguments of each call and its result or exception, as
   typed values (`["int", "12"]`, `["str", "a"]`, `["list", [...]]`; an
@@ -51,6 +53,11 @@ MAX_CHECKED_VALUES = 4_000_000
 MAX_DEPTH = 32
 I64_MIN = -(1 << 63)
 I64_MAX = (1 << 63) - 1
+# A call's argument shapes written longer than this are "unknown" (taken
+# as crossing: suggest leaves a function out only on what it saw).
+MAX_SHAPE_CHARS = 4000
+SCALAR_SHAPES = {bool: "bool", int: "int", float: "float", str: "str", bytes: "bytes"}
+MANY_SHAPES = {list: "list", tuple: "tuple*", set: "set", frozenset: "frozenset"}
 
 
 class Unencodable(Exception):
@@ -160,6 +167,39 @@ def changed(names, values, before):
     return out
 
 
+def shape(value, budget, depth=0):
+    """The type of `value` as the bind crate converts it (exact types; a
+    container by the distinct shapes of its items, a tuple of up to six
+    items by each); `src/partial/bind_py.rs` `accepts` reads it. Raises
+    Unencodable past `budget` or MAX_DEPTH."""
+    budget[0] -= 1
+    if budget[0] < 0 or depth > MAX_DEPTH:
+        raise Unencodable("too large")
+    if value is None:
+        return "none"
+    kind = type(value)
+    name = SCALAR_SHAPES.get(kind)
+    if name is not None:
+        return name
+    if kind is tuple and len(value) <= 6:
+        return ["tuple", [shape(v, budget, depth + 1) for v in value]]
+    name = MANY_SHAPES.get(kind)
+    if name is not None:
+        return [name, distinct(shape(v, budget, depth + 1) for v in value)]
+    if kind is dict:
+        return ["dict", distinct(shape(k, budget, depth + 1) for k in value),
+                distinct(shape(v, budget, depth + 1) for v in value.values())]
+    return ["other", type_name(kind)]
+
+
+def distinct(shapes):
+    """The distinct shapes, in a fixed order."""
+    found = {}
+    for s in shapes:
+        found.setdefault(json.dumps(s), s)
+    return [found[text] for text in sorted(found)]
+
+
 def has_wide_int(value, budget, depth=0):
     """Whether `value` holds an `int` (not a bool) outside i64."""
     budget[0] -= 1
@@ -250,6 +290,9 @@ def monitored(project, record_path, selected, mode):
     mutated = {}
     checked = {}
     open_checks = {}
+    # `ints`: per function, how many calls had their argument types
+    # written (the first MAX_CALLS) and the distinct combinations.
+    types = {}
     left = [MAX_CHECKED_VALUES]
     stopped = [False]
 
@@ -317,6 +360,25 @@ def monitored(project, record_path, selected, mode):
                     checked[key] = checked.get(key, 0) + 1
                     open_checks[id(frame)] = (key, parameter_names(code), values, before,
                                               given - max(budget[0], 0))
+            # A module's own code starts on line 1 too, like a function
+            # defined there; it has no arguments to write.
+            seen = types.setdefault(key, [0, {}]) if code.co_name != "<module>" else [MAX_CALLS]
+            if seen[0] < MAX_CALLS:
+                budget = walk_budget()
+                if budget is not None:
+                    given = budget[0]
+                    try:
+                        combo = [shape(v, budget) for v in values]
+                    except Unencodable:
+                        combo = None
+                    spend(budget, given)
+                    if combo is not None:
+                        seen[0] += 1
+                        text = json.dumps(combo)
+                        if len(text) > MAX_SHAPE_CHARS:
+                            combo = ["unknown"] * len(combo)
+                            text = json.dumps(combo)
+                        seen[1].setdefault(text, combo)
             return None
         entries = calls.setdefault(key, [])
         stack = pending.setdefault(code, [])
@@ -377,8 +439,10 @@ def monitored(project, record_path, selected, mode):
     def finish():
         monitoring.set_events(tool, 0)
         if mode == "ints":
+            written = {key: {"calls": n, "combos": [combos[text] for text in sorted(combos)]}
+                       for key, (n, combos) in types.items() if n}
             write(record_path, {"python": python_version(), "wide": sorted(wide),
-                                "mutated": mutated, "stopped": stopped[0]})
+                                "mutated": mutated, "stopped": stopped[0], "types": written})
         else:
             write(record_path, {"python": python_version(), "calls": calls})
 

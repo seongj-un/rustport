@@ -163,7 +163,7 @@ pub struct Reason {
     /// `io`, `framework`, `nondeterministic`, `dynamic`, `state`,
     /// `project_class`, `unsupported`, `method`, `async`, `generator`,
     /// `variadic`, `one_line`, `mutates_args`, `boundary`, `int_range`,
-    /// `entry_script`, `bundle`.
+    /// `arg_types`, `entry_script`, `bundle`.
     pub code: &'static str,
     pub detail: String,
 }
@@ -220,6 +220,10 @@ pub struct Measured {
     /// Cases whose run reached the hooks' limit of checked values: their
     /// later calls were not checked for wide ints or changed arguments.
     pub partly_checked: Vec<String>,
+    /// Per function, the calls whose argument types were written and the
+    /// distinct combinations of those types (one shape per parameter, as
+    /// JSON text; [`bind_py::accepts`] reads them).
+    pub types: BTreeMap<(String, u32), (u64, BTreeSet<String>)>,
     pub wall_s: f64,
     pub cases: usize,
     pub missing: Vec<String>,
@@ -533,6 +537,41 @@ pub fn entry_script(sample: &Sample) -> Option<String> {
     })
 }
 
+/// Why no call the cases made to `f` would cross into its core function,
+/// or None when one would, none was written or a combination does not
+/// fit the parameters (not known, so not left out). `combos`: the
+/// distinct combinations of argument shapes, one per parameter.
+fn no_call_crosses(
+    boundary: &bind_py::Boundary,
+    f: &crate::partial::FunctionFacts,
+    calls: u64,
+    combos: &BTreeSet<String>,
+) -> Option<String> {
+    let mut first: Option<(usize, Value)> = None;
+    for text in combos {
+        let combo: Vec<Value> = serde_json::from_str(text).ok()?;
+        if combo.len() != boundary.params.len() {
+            return None;
+        }
+        // A combination that crosses: the function uses its core.
+        let i = combo
+            .iter()
+            .zip(&boundary.params)
+            .position(|(shape, (owned, _))| !bind_py::accepts(owned, shape))?;
+        if first.is_none() {
+            first = Some((i, combo[i].clone()));
+        }
+    }
+    let (i, shape) = first?;
+    let name = f.params.get(i).map_or("?", |p| p.name.as_str());
+    Some(format!(
+        "케이스의 호출 {calls}번 모두 인자 타입이 core 시그니처와 정확히 맞지 않아 원본으로 되돌아갑니다(경계는 타입이 정확히 같은 값만 넘깁니다). 예: 매개변수 {} (core {}, 케이스의 값 {}). 힌트를 실제 값에 맞추거나, 부르는 쪽에서 그 타입으로 넘겨 주세요",
+        escape_controls(name),
+        boundary.params[i].0,
+        escape_controls(&bind_py::shape_text(&shape))
+    ))
+}
+
 /// Judges every function of `facts`. `measured` is the sample's profile,
 /// when there is one; `entry` its entry script ([`entry_script`]).
 pub fn analyze(
@@ -608,6 +647,19 @@ pub fn analyze(
                     ),
                 ));
             }
+        }
+        // No call of the cases whose arguments would cross: every call goes
+        // back to the original for a value of another type, a boundary
+        // mismatch no core can fix (Momus's third review of PR #84: a
+        // `float` parameter given `int`s, as JSON's `50` reads).
+        if let Some(Ok(signature)) = signatures.get(&f.id)
+            && let Ok(boundary) = bind_py::boundary_of(signature)
+            && let Some((calls, combos)) = measured
+                .as_ref()
+                .and_then(|m| m.types.get(&(f.file.clone(), f.code_line)))
+            && let Some(detail) = no_call_crosses(&boundary, f, *calls, combos)
+        {
+            reasons.push(Reason::new("arg_types", detail));
         }
         // The function comparison imports the module of a chosen function;
         // an entry script that runs code at import would run the program
@@ -846,6 +898,17 @@ pub fn measure(sample: &Sample, isolation: crate::sandbox::Isolation) -> Result<
                 }
                 if one["stopped"].as_bool() == Some(true) {
                     measured.partly_checked.push(case.name.clone());
+                }
+                for (key, seen) in one["types"].as_object().into_iter().flatten() {
+                    if let Some((file, line)) = key.rsplit_once(':')
+                        && let Ok(line) = line.parse()
+                    {
+                        let entry = measured.types.entry((file.to_string(), line)).or_default();
+                        entry.0 += seen["calls"].as_u64().unwrap_or(0);
+                        for combo in seen["combos"].as_array().into_iter().flatten() {
+                            entry.1.insert(combo.to_string());
+                        }
+                    }
                 }
                 for (key, names) in one["mutated"].as_object().into_iter().flatten() {
                     if let Some((file, line)) = key.rsplit_once(':')

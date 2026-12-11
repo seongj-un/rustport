@@ -172,6 +172,89 @@ fn suggest_checks_at_run_time_whether_a_call_changed_its_arguments() {
     assert_eq!(near["rank"], 1, "{near}");
 }
 
+/// suggest leaves out a function no call of whose cases would cross the
+/// boundary (Momus's third review of PR #84: `float` parameters given
+/// `int`s, as JSON's `50` reads, went back to the original on every call,
+/// and compare failed a core with nothing to fix). One call that crosses
+/// keeps it; the rest of dupfind stays as it was.
+#[test]
+fn suggest_leaves_out_functions_no_call_could_cross_into() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("dupfind");
+    for (rel, bytes) in tree(&dupfind()) {
+        let path = project.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+    let core = project.join("src/textcore.py");
+    let mut text = fs::read_to_string(&core).unwrap();
+    text.push_str("\n\ndef area(w: float, h: float) -> float:\n    return w * h\n\n\ndef mean(xs: list[float]) -> float:\n    return sum(xs) / len(xs) if xs else 0.0\n\n\ndef twice(x: float) -> float:\n    return x * 2\n");
+    fs::write(&core, text).unwrap();
+    let handlers = project.join("src/handlers.py");
+    let text = fs::read_to_string(&handlers)
+        .unwrap()
+        .replace(
+            "from textcore import fingerprint, group_pairs, near_pairs",
+            "from textcore import area, fingerprint, group_pairs, mean, near_pairs, twice",
+        )
+        .replace(
+            "    max_distance = int(request.param(\"max\", \"2\"))\n",
+            "    area(3, 4)\n    mean([1, 2, 3, 6])\n    twice(2)\n    twice(2.5)\n    max_distance = int(request.param(\"max\", \"2\"))\n",
+        );
+    assert!(text.contains("twice(2.5)"));
+    fs::write(&handlers, text).unwrap();
+    let report = suggest(&project, false, dir.path());
+    let area = entry(&report, "textcore.py:area");
+    assert_eq!(codes(area), ["arg_types"], "{area}");
+    assert!(
+        details(area).contains("매개변수 w (core f64, 케이스의 값 int)"),
+        "{area}"
+    );
+    let mean = entry(&report, "textcore.py:mean");
+    assert_eq!(codes(mean), ["arg_types"], "{mean}");
+    assert!(details(mean).contains("list[int]"), "{mean}");
+    let twice = entry(&report, "textcore.py:twice");
+    assert!(twice["reasons"].as_array().unwrap().is_empty(), "{twice}");
+    let near = entry(&report, "textcore.py:near_pairs");
+    assert_eq!(near["rank"], 1, "{near}");
+}
+
+/// `ints` writes the types of each function's arguments as the bind crate
+/// converts them (Momus's third review of PR #84): exact types, a
+/// container by its items' distinct types, one combination per call
+/// shape. suggest reads them against the core signature.
+#[test]
+fn ints_writes_the_argument_types_of_each_call() {
+    let script = "def area(w: float, h: float) -> float:\n    return w * h\n\n\ndef mix(xs, d, t):\n    return len(xs)\n\n\narea(3, 4)\narea(3, 4)\narea(1.5, 2)\nmix([1, 2.5, True], {\"a\": [1]}, (1, \"x\"))\nmix((1,) * 10, {}, None)\n";
+    let dir = tempfile::tempdir().unwrap();
+    write(&dir.path().join("src/main.py"), script);
+    let out = Run::new("python3")
+        .args(["-I", "-B"])
+        .arg(repo().join("frontends/python/partial_hooks.py"))
+        .arg("ints")
+        .arg(dir.path().join("src"))
+        .arg("record.json")
+        .arg("-")
+        .arg(dir.path().join("src/main.py"))
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    let record: Value =
+        serde_json::from_slice(&fs::read(dir.path().join("record.json")).unwrap()).unwrap();
+    assert_eq!(
+        record["types"]["main.py:1"],
+        serde_json::json!({"calls": 3, "combos": [["float", "int"], ["int", "int"]]})
+    );
+    assert_eq!(
+        record["types"]["main.py:5"],
+        serde_json::json!({"calls": 2, "combos": [
+            [["list", ["bool", "float", "int"]], ["dict", ["str"], [["list", ["int"]]]], ["tuple", ["int", "str"]]],
+            [["tuple*", ["int"]], ["dict", [], []], "none"],
+        ]})
+    );
+}
+
 /// The capture checks each recorded call's arguments when it ends, and
 /// the function comparison counts a call that changed one
 /// (`args_changed`, a failure in compare): the core would change a copy.
@@ -230,7 +313,9 @@ fn the_capture_records_calls_that_changed_their_arguments() {
 /// called once each with it is 2000 * 2000 values to walk. The hooks stop
 /// at MAX_CHECKED_VALUES (4 million) and say so (`stopped`), so the run
 /// stays linear in the program; what was checked before still counts (the
-/// function changing its list, called first).
+/// function changing its list, called first). The argument types (review
+/// round 3) walk inside the same limit; a list of 2000 items of many
+/// shapes writes each distinct shape once.
 #[test]
 fn the_argument_check_of_2000_calls_runs_in_time() {
     let n = 2000;
@@ -242,8 +327,9 @@ fn the_argument_check_of_2000_calls_runs_in_time() {
         ));
     }
     script.push_str("def grows(xs: list[int]) -> int:\n    xs.append(0)\n    return len(xs)\n\n\n");
+    script.push_str("def mixed(xs: list) -> int:\n    return len(xs)\n\n\n");
     script.push_str(&format!(
-        "grows([1, 2])\nXS = list(range({n}))\nfor _ in range({n}):\n    same(XS)\n"
+        "grows([1, 2])\nmixed([tuple(range(i % 8)) for i in range({n})] + [{{str(i): [i]}} for i in range({n})])\nXS = list(range({n}))\nfor _ in range({n}):\n    same(XS)\n"
     ));
     for i in 0..n {
         script.push_str(&format!("f{i}(XS)\n"));
@@ -276,6 +362,11 @@ fn the_argument_check_of_2000_calls_runs_in_time() {
         serde_json::json!({format!("main.py:{grows_line}"): ["xs"]})
     );
     assert_eq!(record["stopped"], true);
+    let mixed = &record["types"][format!("main.py:{}", grows_line + 5)];
+    assert_eq!(mixed["calls"], 1, "{mixed}");
+    // Tuples of 0 to 6 items, of 7 (any length), and one dict shape.
+    let items = mixed["combos"][0][0][1].as_array().unwrap();
+    assert_eq!(items.len(), 9, "{mixed}");
 }
 
 /// Which top-level code runs when a module is imported, as

@@ -300,6 +300,100 @@ fn leaf(ty: &Type) -> Result<String, String> {
     }
 }
 
+/// Whether a Python value of `shape` becomes the owned boundary type
+/// `owned` (`Vec<f64>`) in the bind crate, by the rules of `conv.rs`'s
+/// `FromPy`: exact types only, so an `int` is no `f64` and a `bool` no
+/// `i64`. `shape` is what `partial_hooks.py ints` wrote for an argument:
+/// `"int"`, `"float"`, `"str"`, `"bool"`, `"none"`, `"bytes"`, `["list",
+/// [distinct item shapes]]`, `["tuple", [shape per item]]` (six items at
+/// most), `["tuple*", [..]]`, `["set" | "frozenset", [..]]`, `["dict",
+/// [key shapes], [value shapes]]`, `["other", "module.Class"]`. An
+/// `"unknown"` shape (too large to write) and a type this does not know
+/// are taken as crossing: suggest leaves a function out only on what it
+/// saw.
+pub fn accepts(owned: &str, shape: &serde_json::Value) -> bool {
+    match syn::parse_str::<Type>(owned) {
+        Ok(ty) => accepts_type(&ty, shape),
+        Err(_) => true,
+    }
+}
+
+fn accepts_type(ty: &Type, shape: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    if shape == "unknown" {
+        return true;
+    }
+    let parts = shape.as_array().map(Vec::as_slice).unwrap_or_default();
+    let kind = parts.first().and_then(Value::as_str).unwrap_or_default();
+    let items = |i: usize| -> &[Value] {
+        parts
+            .get(i)
+            .and_then(Value::as_array)
+            .map_or(&[], Vec::as_slice)
+    };
+    let all = |t: &Type, i: usize| items(i).iter().all(|s| accepts_type(t, s));
+    if let Type::Tuple(t) = ty {
+        return kind == "tuple"
+            && items(1).len() == t.elems.len()
+            && t.elems
+                .iter()
+                .zip(items(1))
+                .all(|(t, s)| accepts_type(t, s));
+    }
+    let Some((name, args)) = path_parts(ty) else {
+        return true;
+    };
+    match (
+        name.rsplit("::").next().unwrap_or_default(),
+        args.as_slice(),
+    ) {
+        ("i64", []) => shape == "int",
+        ("f64", []) => shape == "float",
+        ("bool", []) => shape == "bool",
+        ("String", []) => shape == "str",
+        ("Num", []) => shape == "int" || shape == "float",
+        ("Option", [t]) => shape == "none" || accepts_type(t, shape),
+        ("Vec", [t]) => matches!(kind, "list" | "tuple" | "tuple*") && all(t, 1),
+        ("IndexMap", [k, v]) => kind == "dict" && all(k, 1) && all(v, 2),
+        ("IndexSet", [t]) => matches!(kind, "set" | "frozenset") && all(t, 1),
+        _ => true,
+    }
+}
+
+/// A shape as Python writes the type: `list[int | float]`, `tuple[int,
+/// str]`, `dict[str, int]`, a class by its module and name.
+pub fn shape_text(shape: &serde_json::Value) -> String {
+    use serde_json::Value;
+    if let Some(text) = shape.as_str() {
+        return if text == "none" {
+            "None".to_string()
+        } else {
+            text.to_string()
+        };
+    }
+    let parts = shape.as_array().map(Vec::as_slice).unwrap_or_default();
+    let kind = parts.first().and_then(Value::as_str).unwrap_or_default();
+    let texts = |i: usize| -> Vec<String> {
+        parts
+            .get(i)
+            .and_then(Value::as_array)
+            .map(|items| items.iter().map(shape_text).collect())
+            .unwrap_or_default()
+    };
+    match kind {
+        "tuple" => format!("tuple[{}]", texts(1).join(", ")),
+        "tuple*" => format!("tuple[{}, ...]", texts(1).join(" | ")),
+        "list" | "set" | "frozenset" => format!("{kind}[{}]", texts(1).join(" | ")),
+        "dict" => format!("dict[{}, {}]", texts(1).join(" | "), texts(2).join(" | ")),
+        "other" => parts
+            .get(1)
+            .and_then(Value::as_str)
+            .unwrap_or("?")
+            .to_string(),
+        _ => "?".to_string(),
+    }
+}
+
 /// `bind/Cargo.toml`.
 pub fn cargo_toml() -> String {
     format!(
@@ -495,6 +589,51 @@ mod tests {
             "{code}"
         );
         assert_eq!(extension_of("pkg/text-2.py"), "_rustport_pkg_text_2");
+    }
+
+    /// The shapes `partial_hooks.py ints` writes cross as `conv.rs` lets
+    /// them: exact types, every item of a container.
+    #[test]
+    fn shapes_cross_as_the_bind_crate_converts() {
+        use serde_json::json;
+        for (owned, shape, crosses) in [
+            ("f64", json!("float"), true),
+            ("f64", json!("int"), false),
+            ("i64", json!("bool"), false),
+            ("i64", json!("int"), true),
+            ("partial_core::py::Num", json!("int"), true),
+            ("String", json!(["other", "markup.Markup"]), false),
+            ("Option<String>", json!("none"), true),
+            ("Vec<f64>", json!(["list", ["int", "float"]]), false),
+            ("Vec<f64>", json!(["list", ["float"]]), true),
+            ("Vec<f64>", json!(["list", []]), true),
+            ("Vec<String>", json!(["tuple*", ["str"]]), true),
+            ("Vec<String>", json!(["tuple", ["str", "str"]]), true),
+            ("(i64, String)", json!(["tuple", ["int", "str"]]), true),
+            ("(i64, String)", json!(["tuple", ["int"]]), false),
+            ("(i64, String)", json!(["list", ["int", "str"]]), false),
+            (
+                "indexmap::IndexMap<String, i64>",
+                json!(["dict", ["str"], ["int", "bool"]]),
+                false,
+            ),
+            (
+                "indexmap::IndexSet<String>",
+                json!(["frozenset", ["str"]]),
+                true,
+            ),
+            ("Vec<Vec<i64>>", json!("unknown"), true),
+        ] {
+            assert_eq!(accepts(owned, &shape), crosses, "{owned} {shape}");
+        }
+        assert_eq!(
+            shape_text(&json!(["dict", ["str"], [["list", ["int", "float"]]]])),
+            "dict[str, list[int | float]]"
+        );
+        assert_eq!(
+            shape_text(&json!(["tuple", ["int", "none"]])),
+            "tuple[int, None]"
+        );
     }
 
     /// The bind crate goes back to the original function on the runtime's
