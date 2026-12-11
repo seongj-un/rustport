@@ -720,6 +720,12 @@ fn go_modes_of_operators_parameters_methods_and_closures() {
             "let perm = 0o777; let _ = go::os::rt_mkdir_all(dir, perm | 0o100); unreachable!()",
             "rt_mkdir_all에 원본 Go 함수가 주지 않은 권한 0o777를 넘겼습니다",
         ),
+        // A part bound by a pattern holds what the check cannot read.
+        (
+            "mkdirs",
+            "if let Some(perm) = Some(0o777) { let _ = go::os::rt_mkdir_all(dir, perm | 0o100); } unreachable!()",
+            "rt_mkdir_all의 권한 인자 `perm`는 let이나 대입으로 값을 준 이름이어야 합니다(if let 패턴로 묶음)",
+        ),
         (
             "write",
             "let _ = go::os::rt_write_file(path, &[], self.mode); unreachable!()",
