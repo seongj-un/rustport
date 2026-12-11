@@ -768,7 +768,8 @@ fn convert_partial_plans_keyword_only_parameters() {
     );
     let linked = fs::read_to_string(out_dir.join("python/textcore.py")).unwrap();
     assert!(
-        linked.contains("_rustport_orig_scaled, ('factor',), x, factor)"),
+        linked.contains("= _rustport_ext.scaled(x, factor)\n")
+            && linked.contains("return _rustport_orig_scaled(x, factor=factor)\n"),
         "{linked}"
     );
 }
@@ -912,6 +913,35 @@ def ratio(a, b):
     assert_eq!(parse["original_differs"], 2, "{parse}");
 }
 
+/// A recursion that goes back to the original at every level costs two
+/// frames per level (the stub and the original), not three (Momus's
+/// second review of PR #84): at depth 420 the linked copy answers as the
+/// original does, where three frames per level passed Python's limit of
+/// 1000. The limit at about half the original's depth is documented.
+#[test]
+fn a_recursion_going_back_at_every_level_keeps_its_depth() {
+    let calc = "def depth(n: float) -> float:\n    \"\"\"Counts down.\"\"\"\n    return 0.0 if n <= 0 else 1.0 + depth(n - 1)\n";
+    let main = "import calc\n\nprint(calc.depth(420))\n";
+    let (dir, original, linked) = link_with_stand_in(
+        &[("calc.py", calc), ("main.py", main)],
+        serde_json::json!([{
+            "id": "calc.py:depth",
+            "name": "depth",
+            "params": ["n"],
+            "keyword_only": [],
+        }]),
+        // An int where a float goes: every level goes back (`type`).
+        "def depth(n):\n    return (2, \"type\")\n",
+    );
+    assert_eq!(original, "exit Some(0)\n420.0\n");
+    assert_eq!(linked, original);
+    let text = fs::read_to_string(dir.path().join("linked/calc.py")).unwrap();
+    assert!(
+        text.contains("    return _rustport_orig_depth(n)\n"),
+        "{text}"
+    );
+}
+
 /// The default expressions of a linked function run once, as in the
 /// original (Momus's review of PR #84: the copy kept for going back ran
 /// them again at import), and the copy has the same defaults.
@@ -1007,7 +1037,8 @@ fn linking_2000_functions_reads_in_time() {
     assert!(took.as_secs() < 60, "{took:?}");
     let linked = fs::read_to_string(copy.join("core.py")).unwrap();
     assert_eq!(linked.matches("def _rustport_orig_k").count(), n);
-    assert_eq!(linked.matches("return _rustport_call(").count(), n + 1);
+    assert_eq!(linked.matches("\n    _rustport_back(").count(), n + 1);
+    assert!(linked.contains("    return _rustport_orig_k7(a, b, c=c)\n"));
     assert_eq!(linked.matches("\n_rustport_same_defaults(").count(), n + 1);
     assert!(
         linked.contains("def _rustport_orig_k7(a: int, b: int = None, *, c: int = None) -> int:")

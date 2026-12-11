@@ -16,6 +16,10 @@ The plan: {"modules": [{"file": "textcore.py", "extension":
 "name": "near_pairs", "params": ["names", "max_distance"],
 "keyword_only": []}]}]}. The extension takes every parameter by position;
 the original gets the keyword-only ones (the last of `params`) by name.
+
+A call that goes back costs one frame more than the original (the stub
+and the original), so a recursion that goes back at every level reaches
+Python's recursion limit at about half the depth (docs/partial.md).
 """
 
 import ast
@@ -34,24 +38,19 @@ else:
     import {extension} as _rustport_ext
 
 
-def _rustport_call(_key, _rust, _original, _keywords, *_args):
-    _status, _value = _rust(*_args)
-    if _status == 0:
-        return _value
-    # Anything else runs the original Python function: a value that did
-    # not cross (2), an exception (1) or a panic (3) of the Rust code. The
-    # chosen functions change nothing outside, so the original's own
-    # result or exception (its class, args and attributes) comes out; the
-    # Rust answer is not read (no name in it is looked up or imported).
+def _rustport_back(_key, _status, _value):
+    # Any answer but a value runs the original Python function (the stub
+    # calls it itself, so a recursion that goes back at every level costs
+    # two frames per level, not three): a value that did not cross (2), an
+    # exception (1) or a panic (3) of the Rust code. The chosen functions
+    # change nothing outside, so the original's own result or exception
+    # (its class, args and attributes) comes out; the Rust answer is not
+    # read (no name in it is looked up or imported). This only counts why.
     _counts = getattr(_rustport_sys, "_rustport_fallbacks", None)
     if _counts is not None:
         _why = _value if _status == 2 else "exception" if _status == 1 else "panic"
         _per = _counts.setdefault(_key, {{}})
         _per[_why] = _per.get(_why, 0) + 1
-    if not _keywords:
-        return _original(*_args)
-    _n = len(_args) - len(_keywords)
-    return _original(*_args[:_n], **dict(zip(_keywords, _args[_n:])))
 
 
 def _rustport_same_defaults(_linked, _original):
@@ -137,12 +136,20 @@ def link(path, module):
             and isinstance(first.value.value, str)
         line = lines[first.lineno - 1]
         indent = line[: len(line) - len(line.lstrip(" \t"))]
-        args = ", ".join(function["params"])
-        keywords = tuple(function.get("keyword_only", []))
-        if list(keywords) != function["params"][len(function["params"]) - len(keywords):]:
+        params = function["params"]
+        keywords = list(function.get("keyword_only", []))
+        if keywords != params[len(params) - len(keywords):]:
             fail(f"{module['file']}: the keyword-only parameters of {function['name']} are not the last")
-        stub = (f"{indent}return _rustport_call({function['id']!r}, _rustport_ext.{function['name']}, "
-                f"_rustport_orig_{function['name']}, {keywords!r}{', ' + args if args else ''})\n")
+        positional = params[: len(params) - len(keywords)]
+        name = function["name"]
+        # The extension takes every parameter by position; the original
+        # gets the keyword-only ones by name.
+        original_args = ", ".join(positional + [f"{k}={k}" for k in keywords])
+        stub = (f"{indent}_rustport_status, _rustport_value = _rustport_ext.{name}({', '.join(params)})\n"
+                f"{indent}if _rustport_status == 0:\n"
+                f"{indent}    return _rustport_value\n"
+                f"{indent}_rustport_back({function['id']!r}, _rustport_status, _rustport_value)\n"
+                f"{indent}return _rustport_orig_{name}({original_args})\n")
         keep_until = first.end_lineno if docstring else first.lineno - 1
         original = without_defaults(lines, node)
         renamed, count = re.subn(rf"^(\s*)def\s+{re.escape(function['name'])}\s*\(",
