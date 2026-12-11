@@ -331,7 +331,10 @@ fn the_reference_partial_conversion_passes_every_case() {
 /// walks the rest, capped), the same chain ending in I/O (the reason
 /// spreads 2000 deep), one name called 2000 times and by 2000 functions,
 /// a chain of 2000 constants read 2000 times, a module attribute read and
-/// written 2000 times, and 2000 functions of the same pattern.
+/// written 2000 times, 2000 functions of the same pattern, and the change
+/// lookups of the review fixes: one function with 2000 `heapq.heappush`
+/// calls and 2000 `+=` on its parameters, and 2000 functions changing one
+/// module list through `heapq` and reading it.
 #[test]
 fn suggest_reads_worst_shapes_of_2000_in_time() {
     let n = 2000;
@@ -386,7 +389,19 @@ fn suggest_reads_worst_shapes_of_2000_in_time() {
             "def h{i}(s: str) -> int:\n    t = {i}\n    for c in s:\n        t = (t * 31 + ord(c)) % 1000003\n    return t\n\n\n"
         ));
     }
-    let shapes: [(&str, &[(&str, &str)]); 6] = [
+    let mut changes = String::from(
+        "import heapq\n\nQUEUE: list[int] = []\n\n\ndef fill(xs: list[int], n: int) -> int:\n",
+    );
+    for i in 0..n {
+        changes.push_str(&format!("    heapq.heappush(xs, {i})\n    n += {i}\n"));
+    }
+    changes.push_str("    return n\n\n\n");
+    for i in 0..n {
+        changes.push_str(&format!(
+            "def q{i}() -> int:\n    heapq.heappush(QUEUE, {i})\n    return QUEUE[0]\n\n\n"
+        ));
+    }
+    let shapes: [(&str, &[(&str, &str)]); 7] = [
         ("chain", &[("main.py", &chain)]),
         ("chain-io", &[("main.py", &chain_io)]),
         ("same-name", &[("main.py", &same_name)]),
@@ -396,6 +411,7 @@ fn suggest_reads_worst_shapes_of_2000_in_time() {
             &[("main.py", &attrs), ("cfg.py", "LIMITS = {'k': 1}\n")],
         ),
         ("same-pattern", &[("main.py", &pattern)]),
+        ("changes", &[("main.py", &changes)]),
     ];
     for (name, files) in shapes {
         let project = dir.path().join(name);
@@ -430,6 +446,13 @@ fn suggest_reads_worst_shapes_of_2000_in_time() {
                 }
             }
             "same-pattern" => assert_eq!(candidates, n),
+            "changes" => {
+                assert_eq!(candidates, 0);
+                assert!(
+                    codes(entry(&report, "main.py:fill")).contains(&"mutates_args".to_string())
+                );
+                assert!(codes(entry(&report, "main.py:q7")).contains(&"state".to_string()));
+            }
             _ => unreachable!(),
         }
     }
@@ -927,7 +950,9 @@ print(copy.__defaults__, copy.__kwdefaults__)
 }
 
 /// `partial_link.py` rewrites 2000 chosen functions of one module in
-/// time (one pass over the lines), and the result still compiles.
+/// time (one pass over the lines), each with a default and a keyword-only
+/// parameter, plus one function of 2000 defaults (each written as `None`
+/// in the original's copy), and the result still compiles.
 #[test]
 fn linking_2000_functions_reads_in_time() {
     let n = 2000;
@@ -936,14 +961,26 @@ fn linking_2000_functions_reads_in_time() {
     let mut functions = Vec::new();
     for i in 0..n {
         text.push_str(&format!(
-            "def k{i}(a: int, b: int) -> int:\n    \"\"\"Doc {i}.\"\"\"\n    return a * {i} + b\n\n\n"
+            "def k{i}(a: int, b: int = {i}, *, c: int = {i} + 1) -> int:\n    \"\"\"Doc {i}.\"\"\"\n    return a * {i} + b + c\n\n\n"
         ));
         functions.push(serde_json::json!({
             "id": format!("core.py:k{i}"),
             "name": format!("k{i}"),
-            "params": ["a", "b"],
+            "params": ["a", "b", "c"],
+            "keyword_only": ["c"],
         }));
     }
+    let wide: Vec<String> = (0..n).map(|i| format!("p{i}: int = {i}")).collect();
+    text.push_str(&format!(
+        "def wide({}) -> int:\n    return p0\n",
+        wide.join(", ")
+    ));
+    functions.push(serde_json::json!({
+        "id": "core.py:wide",
+        "name": "wide",
+        "params": (0..n).map(|i| format!("p{i}")).collect::<Vec<_>>(),
+        "keyword_only": [],
+    }));
     let copy = dir.path().join("copy");
     write(&copy.join("core.py"), &text);
     let plan = dir.path().join("plan.json");
@@ -970,7 +1007,15 @@ fn linking_2000_functions_reads_in_time() {
     assert!(took.as_secs() < 60, "{took:?}");
     let linked = fs::read_to_string(copy.join("core.py")).unwrap();
     assert_eq!(linked.matches("def _rustport_orig_k").count(), n);
-    assert_eq!(linked.matches("return _rustport_call(").count(), n);
+    assert_eq!(linked.matches("return _rustport_call(").count(), n + 1);
+    assert_eq!(linked.matches("\n_rustport_same_defaults(").count(), n + 1);
+    assert!(
+        linked.contains("def _rustport_orig_k7(a: int, b: int = None, *, c: int = None) -> int:")
+    );
+    assert!(linked.contains(&format!("p{}: int = None) -> int:", n - 1)));
+    // The linked function keeps the signature as written.
+    let last = format!("p{}: int = {}) -> int:", n - 1, n - 1);
+    assert_eq!(linked.matches(&last).count(), 1);
     assert_eq!(
         linked
             .matches("# ---- rustport partial conversion: linking code")
