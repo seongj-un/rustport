@@ -459,6 +459,11 @@ fn build_until_ok(
         ) {
             Ok(binary) => {
                 say!("  빌드  성공({}번째)", state.builds);
+                // A compile fix answer whose refused parts were left out
+                // and that then built: its refusal belongs to no later
+                // compile fix, which would quote it as if about its own
+                // request (issue #86).
+                state.compile_problems.clear();
                 return Ok(Some(binary));
             }
             Err(failure) => failure,

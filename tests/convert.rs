@@ -356,6 +356,40 @@ fn the_same_refusal_on_the_same_code_is_not_asked_again() {
 }
 
 #[test]
+fn a_refusal_the_build_after_it_made_moot_is_not_quoted_later() {
+    // Issue #86: the compile fix of `shout` also rewrites `main`, which was
+    // not asked (refused); `shout` is taken and the crate builds. A case fix
+    // then breaks `shout`, and the compile fix after it is about the new
+    // errors only: the old refusal is not quoted there.
+    let fill = format!("```rust\n{SHOUT_BROKEN}\n\n{MAIN_OK}\n\n{MODULE_INIT}\n```");
+    let partly = format!("```rust\n{SHOUT_NO_BANG}\n\n{MAIN_OK}\n```");
+    let breaks = format!("```rust\n// file: src/main_ts.rs\n{SHOUT_BROKEN}\n```");
+    let fixed = format!("```rust\n{SHOUT_OK}\n```");
+    let (complete, report, prompts) = convert_shout(
+        &[&fill, &partly, &breaks, &fixed],
+        rustport::fill::DEFAULT_LIMITS,
+    );
+    assert!(complete, "{report:#}");
+    let requests: Vec<&str> = report["llm"]["requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["purpose"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        requests,
+        ["fill", "compile_fix", "case_fix", "compile_fix"],
+        "{report:#}"
+    );
+    let notes = report["notes"].to_string();
+    assert!(
+        notes.contains("main_ts::main): 이번에 묻지 않은 함수입니다"),
+        "{notes}"
+    );
+    assert!(!prompts[3].contains(NOT_ACCEPTED), "{}", prompts[3]);
+}
+
+#[test]
 fn a_refused_case_fix_part_is_quoted_in_the_next_case_fix() {
     // Issue #82 for case fixes: the first case fix rewrites `main` (taken)
     // and `shout` (refused); the "two" case still fails, and the second
