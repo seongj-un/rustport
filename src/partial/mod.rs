@@ -17,6 +17,7 @@ pub mod bind_py;
 pub mod compare;
 pub mod convert;
 pub mod core_crate;
+pub mod records;
 pub mod suggest;
 
 use std::collections::BTreeMap;
@@ -216,7 +217,7 @@ pub fn read_selection(value: &str) -> Result<Vec<String>, Error> {
             && !id.chars().any(char::is_control);
         if !valid {
             return Err(Error::usage(format!(
-                "--partial의 ID 형식이 아닙니다(파일.py:함수): {}",
+                "--partial의 ID 형식이 아닙니다(파일.py:함수 또는 파일.py:클래스.메서드): {}",
                 escape_controls(id)
             )));
         }
@@ -262,6 +263,11 @@ pub struct Plan {
     /// calls), by id.
     pub bundle: Vec<String>,
     pub functions: Vec<bind_py::BoundFn>,
+    /// The records the bind crate converts: every record of the program
+    /// (the core keeps each one's struct, so a function's types and a
+    /// record's fields find it).
+    #[serde(default)]
+    pub records: Vec<bind_py::BoundRecord>,
 }
 
 /// One module of the linking plan `partial_link.py` reads.
@@ -270,37 +276,76 @@ pub struct LinkModule {
     pub file: String,
     pub extension: String,
     pub functions: Vec<LinkFunction>,
+    /// The records this file defines: the linking code registers each
+    /// class right after its class statement (`sys._rustport_classes`).
+    pub records: Vec<LinkRecord>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct LinkFunction {
     pub id: String,
     pub name: String,
-    /// Every parameter, in the function's order.
+    /// Every parameter, in the function's order (a method's `self` or
+    /// `cls` first).
     pub params: Vec<String>,
     /// The keyword-only ones, the last of `params`.
     pub keyword_only: Vec<String>,
+    /// A method's class (`Point`).
+    pub class: Option<String>,
+    pub kind: bind_py::FnKind,
+    /// Its name in the extension module.
+    pub ext_name: String,
+    /// The module global the original Python function is kept under.
+    pub original: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LinkRecord {
+    pub id: String,
+    /// The class name.
+    pub name: String,
+    /// Its fields' Python names, in order (the int walk of the linking
+    /// code reads them).
+    pub fields: Vec<String>,
 }
 
 impl Plan {
-    /// `partial_link.py`'s plan: per file, its functions in plan order.
+    /// `partial_link.py`'s plan: per file, its functions in plan order and
+    /// the records it defines.
     pub fn link_modules(&self) -> Vec<LinkModule> {
         let mut modules: Vec<LinkModule> = Vec::new();
+        let mut index: BTreeMap<String, usize> = BTreeMap::new();
+        let mut module = |file: &str, modules: &mut Vec<LinkModule>| -> usize {
+            *index.entry(file.to_string()).or_insert_with(|| {
+                modules.push(LinkModule {
+                    file: file.to_string(),
+                    extension: bind_py::extension_of(file),
+                    functions: Vec::new(),
+                    records: Vec::new(),
+                });
+                modules.len() - 1
+            })
+        };
         for f in &self.functions {
-            let function = LinkFunction {
+            let i = module(&f.file, &mut modules);
+            modules[i].functions.push(LinkFunction {
                 id: f.id.clone(),
                 name: f.name.clone(),
                 params: f.params.iter().map(|p| p.name.clone()).collect(),
                 keyword_only: f.keyword_only(),
-            };
-            match modules.iter_mut().find(|m| m.file == f.file) {
-                Some(module) => module.functions.push(function),
-                None => modules.push(LinkModule {
-                    file: f.file.clone(),
-                    extension: f.extension.clone(),
-                    functions: vec![function],
-                }),
-            }
+                class: f.class_name().map(str::to_string),
+                kind: f.kind,
+                ext_name: f.ext_name(),
+                original: f.original_name(),
+            });
+        }
+        for r in &self.records {
+            let i = module(&r.file, &mut modules);
+            modules[i].records.push(LinkRecord {
+                id: r.id.clone(),
+                name: r.name.clone(),
+                fields: r.fields.iter().map(|f| f.name.clone()).collect(),
+            });
         }
         modules
     }

@@ -111,9 +111,14 @@ fn suggest_ranks_the_core_first_and_says_why_the_rest_stay() {
         let e = entry(&report, id);
         assert!(codes(e).iter().any(|c| c == code), "{id}: {e}");
     }
+    // A class that is no record says why (minifw's `Request` has its own
+    // `__init__`).
     for id in ["handlers.py:dupes", "minifw.py:Request.param"] {
         let text = details(entry(&report, id));
-        assert!(text.contains("5A-py2"), "{id}: {text}");
+        assert!(
+            text.contains("레코드") && text.contains("__init__"),
+            "{id}: {text}"
+        );
     }
     // A method changing its own object does not change an argument.
     assert!(
@@ -1101,6 +1106,152 @@ fn facts_read_records_and_methods_of_2000_in_time() {
     );
 }
 
+/// The record lookups (stage 5A-py2) on worst shapes, n = 2000 and 4000:
+/// `records` reads every struct of a module once (n records in one
+/// module), walks a chain of n records each holding the one before (the
+/// dependency order), spreads a failure up a chain of n (the first record
+/// of a second chain holds a class that is no record) and drops a cycle.
+/// Linear: twice n takes well under four times as long. The cycle is 50
+/// long: the skeleton's rules declare a class on first use, so a cycle of
+/// a thousand classes (each naming one declared later) runs out of stack
+/// before `records` is reached (a limit of the rules, not of this lookup).
+#[test]
+fn records_of_2000_read_in_time() {
+    let mut took = Vec::new();
+    let cycle = 50;
+    for n in [2000usize, 4000] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut text = String::from(
+            "from dataclasses import dataclass\n\n\nclass Opaque:\n    def __init__(self) -> None:\n        self.v = 1\n\n\n@dataclass(frozen=True)\nclass C0:\n    v: float\n\n\n@dataclass(frozen=True)\nclass D0:\n    o: Opaque\n",
+        );
+        for i in 1..n {
+            text.push_str(&format!(
+                "\n\n@dataclass(frozen=True)\nclass C{i}:\n    prev: C{}\n    v: float\n\n\n@dataclass(frozen=True)\nclass D{i}:\n    prev: D{}\n",
+                i - 1,
+                i - 1
+            ));
+        }
+        // E0 holds E1 ... holds E49, which holds E0.
+        for i in 0..cycle {
+            text.push_str(&format!(
+                "\n\n@dataclass(frozen=True)\nclass E{i}:\n    next: \"E{}\"\n",
+                (i + 1) % cycle
+            ));
+        }
+        write(&dir.path().join("src/chain.py"), &text);
+        let (_, facts, skeleton) = rustport::partial::suggest::read_python(dir.path(), None, false)
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        let started = Instant::now();
+        let found = rustport::partial::records::records(&facts, &skeleton);
+        let elapsed = started.elapsed().as_secs_f64();
+        assert!(elapsed < 60.0, "n={n}: {elapsed:.2}s");
+        let last = format!("chain.py:C{}", n - 1);
+        assert!(
+            found.records.contains_key(&last),
+            "{:?}",
+            found.not.get(&last)
+        );
+        assert_eq!(
+            found.records[&last].fields[0].owned,
+            format!("partial_core::chain::C{}", n - 2)
+        );
+        for id in [format!("chain.py:D{}", n - 1), "chain.py:E0".to_string()] {
+            assert!(found.not.contains_key(&id), "{id}");
+        }
+        assert!(found.not[&format!("chain.py:D{}", n - 1)].contains("경계를 넘지 않는 클래스"));
+        assert!(found.not["chain.py:E0"].contains("재귀"));
+        assert_eq!(found.records.len(), n);
+        took.push(elapsed);
+    }
+    assert!(
+        took[1] < 3.0 * took[0] + 1.0,
+        "n=2000 {:.2}s, n=4000 {:.2}s",
+        took[0],
+        took[1]
+    );
+}
+
+/// Linking a record class of n chosen methods and n registered records in
+/// one module (stage 5A-py2): each method's def and class are found by
+/// name once (no scan of the body per method), so n = 8000 takes about
+/// four times n = 2000.
+#[test]
+fn linking_2000_methods_reads_in_time() {
+    let mut took = Vec::new();
+    for n in [2000usize, 8000] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut text = String::from(
+            "from dataclasses import dataclass\n\n\n@dataclass(frozen=True)\nclass R:\n    v: int\n",
+        );
+        let mut functions = Vec::new();
+        let mut records =
+            vec![serde_json::json!({"id": "core.py:R", "name": "R", "fields": ["v"]})];
+        for i in 0..n {
+            text.push_str(&format!(
+                "\n    def m{i}(self, a: int) -> int:\n        return self.v + a + {i}\n"
+            ));
+            functions.push(serde_json::json!({
+                "id": format!("core.py:R.m{i}"), "name": format!("m{i}"), "params": ["self", "a"],
+                "keyword_only": [], "class": "R", "kind": "method",
+                "ext_name": format!("_rustport_m1_R_m{i}"),
+                "original": format!("_rustport_morig_1_R_m{i}"),
+            }));
+        }
+        for i in 0..n {
+            text.push_str(&format!("\n\n@dataclass\nclass P{i}:\n    x: int\n"));
+            records.push(serde_json::json!({"id": format!("core.py:P{i}"), "name": format!("P{i}"), "fields": ["x"]}));
+        }
+        let copy = dir.path().join("copy");
+        write(&copy.join("core.py"), &text);
+        let plan = dir.path().join("plan.json");
+        fs::write(
+            &plan,
+            serde_json::json!({"modules": [{
+                "file": "core.py",
+                "extension": "_rustport_core",
+                "functions": functions,
+                "records": records,
+            }]})
+            .to_string(),
+        )
+        .unwrap();
+        let started = Instant::now();
+        let out = Run::new("python3")
+            .args(["-I", "-B"])
+            .arg(repo().join("frontends/python/partial_link.py"))
+            .arg(&copy)
+            .arg(&plan)
+            .output()
+            .unwrap();
+        let elapsed = started.elapsed().as_secs_f64();
+        assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+        assert!(elapsed < 60.0, "n={n}: {elapsed:.2}s");
+        let linked = fs::read_to_string(copy.join("core.py")).unwrap();
+        assert_eq!(linked.matches("    def _rustport_orig_m").count(), n);
+        assert_eq!(
+            linked
+                .matches(" = _rustport_take(R, '_rustport_orig_m")
+                .count(),
+            n
+        );
+        assert_eq!(linked.matches("\n_rustport_register(").count(), n + 1);
+        assert!(linked.contains("        _rustport_result = _rustport_morig_1_R_m7(self, a)\n"));
+        let out = Run::new("python3")
+            .args(["-I", "-B", "-m", "py_compile"])
+            .arg(copy.join("core.py"))
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+        took.push(elapsed);
+    }
+    assert!(
+        took[1] < 4.0 * took[0] + 1.0,
+        "n=2000 {:.2}s, n=8000 {:.2}s",
+        took[0],
+        took[1]
+    );
+}
+
 /// The worst shapes of 2000 for `suggest`: a call chain (every bundle
 /// walks the rest, capped), the same chain ending in I/O (the reason
 /// spreads 2000 deep), one name called 2000 times and by 2000 functions,
@@ -1442,6 +1593,17 @@ fn link_with_stand_in(
     functions: Value,
     stand_in: &str,
 ) -> (tempfile::TempDir, String, String) {
+    link_records_with_stand_in(files, functions, serde_json::json!([]), stand_in)
+}
+
+/// [`link_with_stand_in`] with `calc.py`'s record classes (`records` of
+/// the linking plan: id, class name, fields).
+fn link_records_with_stand_in(
+    files: &[(&str, &str)],
+    functions: Value,
+    records: Value,
+    stand_in: &str,
+) -> (tempfile::TempDir, String, String) {
     let dir = tempfile::tempdir().unwrap();
     for (name, text) in files {
         write(&dir.path().join("src").join(name), text);
@@ -1454,6 +1616,7 @@ fn link_with_stand_in(
             "file": "calc.py",
             "extension": "_rustport_calc",
             "functions": functions,
+            "records": records,
         }]})
         .to_string(),
     )
@@ -1525,6 +1688,151 @@ fn run_linked(dir: &Path) -> (Value, String) {
     assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
     let record = serde_json::from_slice(&fs::read(dir.join("run-record.json")).unwrap()).unwrap();
     (record, stdout_text(&out))
+}
+
+/// Records and methods across the linking code (stage 5A-py2), with a
+/// stand-in extension:
+/// - each kind of method (plain, property, static, class) calls the
+///   extension with every parameter, `self` or `cls` first, and goes back
+///   to its original, taken out of the class (which keeps only what the
+///   program wrote); each record class is registered, so the extension
+///   gets an instance of exactly it;
+/// - a call going back for an int beyond i64 is judged with the record's
+///   fields walked (inside i64: a core failure; a wide field: not one);
+/// - the capture writes a record as its class and fields, a class as
+///   itself, and sees a method change its own object through another
+///   name; the function comparison makes the records again, reaches each
+///   kind of method and counts that change (`args_changed`, a failure).
+#[test]
+fn records_and_methods_link_capture_and_compare() {
+    let calc = "from dataclasses import dataclass, field\nfrom typing import NamedTuple\n\n\n@dataclass(frozen=True, slots=True)\nclass Point:\n    x: float\n    y: float\n\n    def dist2(self, other: \"Point\") -> float:\n        return (self.x - other.x) ** 2 + (self.y - other.y) ** 2\n\n    @property\n    def norm(self) -> float:\n        return abs(self.x) + abs(self.y)\n\n    @staticmethod\n    def parse(text: str) -> \"Point\":\n        a, b = text.split(\",\")\n        return Point(float(a), float(b))\n\n    @classmethod\n    def origin(cls) -> \"Point\":\n        return cls(0.0, 0.0)\n\n\nclass Pair(NamedTuple):\n    i: int\n    j: int\n\n    def swapped(self) -> \"Pair\":\n        return Pair(self.j, self.i)\n\n\n@dataclass\nclass Bag:\n    items: list[int] = field(default_factory=list)\n\n    def grow(self, n: int) -> int:\n        keep = self.items\n        keep.append(n)\n        return len(keep)\n";
+    let main = "import calc\n\np = calc.Point(1.0, 2.0)\nq = calc.Point.parse(\"4.0,6.0\")\nprint(p.dist2(q), q.norm, calc.Point.origin())\nprint(calc.Pair(1, 2).swapped(), calc.Pair(2 ** 70, 1).swapped())\nb = calc.Bag()\nprint(b.grow(3), b.grow(4), b)\nprint([k for k in list(vars(calc.Point)) + list(vars(calc.Bag)) if k.startswith(\"_rustport\")])\n";
+    let method = |class: &str, name: &str, params: &[&str], kind: &str| {
+        let n = class.chars().count();
+        serde_json::json!({
+            "id": format!("calc.py:{class}.{name}"), "name": name, "params": params,
+            "keyword_only": [], "class": class, "kind": kind,
+            "ext_name": format!("_rustport_m{n}_{class}_{name}"),
+            "original": format!("_rustport_morig_{n}_{class}_{name}"),
+        })
+    };
+    let functions = serde_json::json!([
+        method("Point", "dist2", &["self", "other"], "method"),
+        method("Point", "norm", &["self"], "property"),
+        method("Point", "parse", &["text"], "static"),
+        method("Point", "origin", &["cls"], "class"),
+        method("Pair", "swapped", &["self"], "method"),
+        method("Bag", "grow", &["self", "n"], "method"),
+    ]);
+    let records = serde_json::json!([
+        {"id": "calc.py:Point", "name": "Point", "fields": ["x", "y"]},
+        {"id": "calc.py:Pair", "name": "Pair", "fields": ["i", "j"]},
+        {"id": "calc.py:Bag", "name": "Bag", "fields": ["items"]},
+    ]);
+    let stand_in = "import sys\n\n\ndef _rustport_m5_Point_dist2(self, other):\n    assert type(self) is sys._rustport_classes[\"calc.py:Point\"]\n    return (0, (self.x - other.x) ** 2 + (self.y - other.y) ** 2)\n\n\ndef _rustport_m5_Point_norm(self):\n    return (2, \"record\")\n\n\ndef _rustport_m5_Point_parse(text):\n    return (2, \"type\")\n\n\ndef _rustport_m5_Point_origin(cls):\n    assert cls is sys._rustport_classes[\"calc.py:Point\"]\n    return (0, cls(0.0, 0.0))\n\n\ndef _rustport_m4_Pair_swapped(self):\n    return (2, \"int-range\")\n\n\ndef _rustport_m3_Bag_grow(self, n):\n    return (2, \"type\")\n";
+    let (dir, original, linked) = link_records_with_stand_in(
+        &[("calc.py", calc), ("main.py", main)],
+        functions.clone(),
+        records,
+        stand_in,
+    );
+    assert_eq!(
+        original,
+        "exit Some(0)\n25.0 10.0 Point(x=0.0, y=0.0)\nPair(i=2, j=1) Pair(i=1, j=1180591620717411303424)\n1 2 Bag(items=[3, 4])\n[]\n"
+    );
+    assert_eq!(linked, original);
+    let (record, _) = run_linked(dir.path());
+    assert_eq!(
+        record["fallbacks"],
+        serde_json::json!({
+            "calc.py:Point.norm": {"record": 1},
+            "calc.py:Point.parse": {"type": 1},
+            "calc.py:Pair.swapped": {"int-range": 2},
+            "calc.py:Bag.grow": {"type": 2},
+        })
+    );
+    // `Pair(1, 2)`: every int inside i64, so the core failed; `Pair(2 **
+    // 70, 1)`: the wide field is the reason. A record the bind crate could
+    // not find or make is rustport's failure, the original's answer aside.
+    assert_eq!(
+        record["core_failed"],
+        serde_json::json!({
+            "calc.py:Point.norm": {"record": 1},
+            "calc.py:Pair.swapped": {"int-range": 1},
+        })
+    );
+    let out = Run::new("python3")
+        .args(["-I", "-B"])
+        .arg(repo().join("frontends/python/partial_hooks.py"))
+        .arg("capture")
+        .arg(dir.path().join("src"))
+        .arg("record.json")
+        .arg("calc.py:Point.dist2,calc.py:Point.norm,calc.py:Point.origin,calc.py:Bag.grow")
+        .arg(dir.path().join("src/main.py"))
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    let captured: Value =
+        serde_json::from_slice(&fs::read(dir.path().join("record.json")).unwrap()).unwrap();
+    let calls = &captured["calls"];
+    let point = |x: &str, y: &str| {
+        serde_json::json!([
+            "object",
+            "calc.Point",
+            [["x", ["float", x]], ["y", ["float", y]]]
+        ])
+    };
+    assert_eq!(
+        calls["calc.py:Point.dist2"][0]["args"],
+        serde_json::json!([point("1.0", "2.0"), point("4.0", "6.0")]),
+        "{calls}"
+    );
+    assert_eq!(
+        calls["calc.py:Point.origin"][0]["args"],
+        serde_json::json!([["class", "calc.Point"]])
+    );
+    assert_eq!(
+        calls["calc.py:Point.origin"][0]["result"],
+        point("0.0", "0.0")
+    );
+    assert_eq!(
+        calls["calc.py:Bag.grow"][0]["mutated"],
+        serde_json::json!(["self"]),
+        "{calls}"
+    );
+    let reach: serde_json::Map<String, Value> = functions
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| (f["id"].as_str().unwrap().to_string(), f.clone()))
+        .collect();
+    let given = serde_json::json!({"calls": calls, "keyword_only": {}, "functions": reach});
+    for id in ["calc.py:Point.dist2", "calc.py:Point.origin"] {
+        let f = function_report(dir.path(), given.clone(), id);
+        assert_eq!(
+            (f["calls"].clone(), f["same"].clone()),
+            (1.into(), 1.into()),
+            "{id}: {f}"
+        );
+        assert_eq!(f["core_failed"], 0, "{id}: {f}");
+        assert_eq!(f["args_changed"], 0, "{id}: {f}");
+    }
+    // The core called alone answers `record` too: a failure there as well.
+    let norm = function_report(dir.path(), given.clone(), "calc.py:Point.norm");
+    assert_eq!(norm["same"], 1, "{norm}");
+    assert_eq!(
+        norm["core_failed_kinds"],
+        serde_json::json!({"record": 1}),
+        "{norm}"
+    );
+    let grow = function_report(dir.path(), given, "calc.py:Bag.grow");
+    assert_eq!(grow["calls"], 2, "{grow}");
+    assert_eq!(grow["args_changed"], 2, "{grow}");
+    assert_eq!(
+        grow["args_changed_shown"][0]["changed"],
+        serde_json::json!(["self"])
+    );
 }
 
 /// A keyword-only parameter (Momus's review of PR #84): the extension
@@ -1604,7 +1912,7 @@ fn convert_partial_plans_keyword_only_parameters() {
     );
     let plan: Value =
         serde_json::from_slice(&fs::read(out_dir.join("rustport-partial.json")).unwrap()).unwrap();
-    assert_eq!(plan["schema_version"], 2, "{plan}");
+    assert_eq!(plan["schema_version"], 3, "{plan}");
     let kinds: Vec<(&str, &str)> = plan["functions"][0]["params"]
         .as_array()
         .unwrap()

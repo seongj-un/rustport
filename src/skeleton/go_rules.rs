@@ -257,6 +257,7 @@ pub(super) fn generate(program: &Program, package: &str) -> Skeleton {
         includes,
         mode_caps: super::mode_caps(program),
         mode_caps_widened: Vec::new(),
+        classes: BTreeMap::new(),
     }
 }
 

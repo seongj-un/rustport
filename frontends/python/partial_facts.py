@@ -19,6 +19,7 @@ pattern reads in linear time (tests/partial_py.rs).
 
 import ast
 import builtins
+import gc
 import json
 import os
 import sys
@@ -1003,6 +1004,10 @@ def main(argv):
         return 2
     project = Project(os.path.realpath(argv[1]))
     project.read()
+    # The trees live until the end: keep the cyclic collector from scanning
+    # them again on every later collection, which grows faster than the
+    # program (a third of the time at 8000 functions).
+    gc.freeze()
     facts = Facts(project)
     facts.collect_changes()
     functions = facts.functions()

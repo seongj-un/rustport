@@ -4,9 +4,12 @@
     python3 -I -B partial_calls.py <linked copy> <calls.json> <seconds>
 
 <calls.json> holds the calls `partial_hooks.py capture` recorded while the
-cases ran the original (`calls`: per function, `file.py:name`, the
-arguments of each call and its result or exception) and the keyword-only
-parameters of each function (`keyword_only`). For every call this gives
+cases ran the original (`calls`: per function, `file.py:name` or
+`file.py:Class.method`, the arguments of each call, a method's `self` or
+`cls` first, and its result or exception), the keyword-only parameters
+of each function (`keyword_only`) and how to reach it (`functions`: its
+name, its extension name, the module global of the original, a method's
+class and kind). For every call this gives
 the same arguments to the linked function (through the linking code, as
 the program calls it) and compares what comes back with the recorded
 result, an exception by its class, `str()` and `args`; the linking code
@@ -27,16 +30,110 @@ function on the recorded calls, each for about <seconds>. The answer is one
 JSON object on stdout; what the project prints goes to stderr.
 """
 
+import dataclasses
 import importlib
 import json
 import math
 import os
 import sys
 import time
+import types
 
 SHOWN = 3
 I64_MIN = -(1 << 63)
 I64_MAX = (1 << 63) - 1
+
+
+BUILTIN_KINDS = frozenset(id(k) for k in (bool, int, float, str, bytes, list, tuple, set,
+                                          frozenset, dict))
+RECORD_FIELDS = {}
+
+
+def record_fields(kind):
+    """As `partial_hooks.py` reads it: the field names of a dataclass with
+    no base but `object` or a NamedTuple, of the plain metaclass; else
+    None."""
+    found = RECORD_FIELDS.get(id(kind))
+    if found is not None:
+        return found[1]
+    fields = None
+    if type(kind) is type:
+        own = kind.__dict__
+        if type(own.get("__dataclass_fields__")) is dict and kind.__mro__ == (kind, object):
+            fields = tuple(f.name for f in dataclasses.fields(kind))
+        elif kind.__bases__ == (tuple,) and type(own.get("_fields")) is tuple \
+                and all(type(name) is str for name in own["_fields"]):
+            fields = own["_fields"]
+    RECORD_FIELDS[id(kind)] = (kind, fields)
+    return fields
+
+
+def record_items(value, kind):
+    """As `partial_hooks.py` reads it: a record's fields and values when
+    the instance's state is exactly its fields, else None."""
+    fields = record_fields(kind)
+    if fields is None:
+        return None
+    if kind.__bases__ == (tuple,):
+        if tuple.__len__(value) != len(fields):
+            return None
+        return [(name, tuple.__getitem__(value, i)) for i, name in enumerate(fields)]
+    state = {}
+    slots = kind.__dict__.get("__slots__", ())
+    for name in (slots,) if type(slots) is str else slots:
+        slot = kind.__dict__.get(name)
+        if type(slot) is not types.MemberDescriptorType:
+            continue
+        try:
+            state[name] = slot.__get__(value, kind)
+        except AttributeError:
+            pass
+    try:
+        own = object.__getattribute__(value, "__dict__")
+    except AttributeError:
+        own = {}
+    if type(own) is not dict:
+        return None
+    for name, item in own.items():
+        if name in state:
+            return None
+        state[name] = item
+    if len(state) != len(fields) or any(name not in state for name in fields):
+        return None
+    return [(name, state[name]) for name in fields]
+
+
+def class_named(name):
+    """The class a recorded `module.Class` names, from the module the
+    linked copy imported (or imports now)."""
+    parts = name.split(".")
+    for i in range(len(parts) - 1, 0, -1):
+        module = sys.modules.get(".".join(parts[:i]))
+        if module is None:
+            continue
+        found = module
+        for part in parts[i:]:
+            found = getattr(found, part)
+        return found
+    module = importlib.import_module(".".join(parts[:-1]))
+    return getattr(module, parts[-1])
+
+
+def make_record(name, fields):
+    """An instance of the record class `name` with these fields, made as
+    the bind crate makes one: a NamedTuple called with them in order, a
+    dataclass by `object.__new__` and `object.__setattr__` per field."""
+    kind = class_named(name)
+    names = [field for field, _ in fields]
+    if record_fields(kind) != tuple(names):
+        raise ValueError(f"{name} is no record of the fields {names}")
+    values = [decode(v) for _, v in fields]
+    if kind.__bases__ == (tuple,):
+        return kind(*values)
+    made = object.__new__(kind)
+    for field, value in zip(names, values):
+        object.__setattr__(made, field, value)
+    return made
 
 
 def wide_in(value):
@@ -49,6 +146,8 @@ def wide_in(value):
         return any(wide_in(v) for v in value[1])
     if kind == "dict":
         return any(wide_in(k) or wide_in(v) for k, v in value[1])
+    if kind == "object":
+        return any(wide_in(v) for _, v in value[2])
     return False
 
 
@@ -76,6 +175,13 @@ def decode(value):
         return frozenset(decode(v) for v in value[1])
     if kind == "dict":
         return {decode(k): decode(v) for k, v in value[1]}
+    if kind == "object":
+        return make_record(value[1], value[2])
+    if kind == "class":
+        found = class_named(value[1])
+        if record_fields(found) is None:
+            raise ValueError(f"{value[1]} is no record class")
+        return found
     raise ValueError(f"unknown kind {kind}")
 
 
@@ -100,6 +206,15 @@ def encode(value):
         return [kind.__name__, sorted((encode(v) for v in value), key=json.dumps)]
     if kind is dict:
         return ["dict", [[encode(k), encode(v)] for k, v in value.items()]]
+    if id(kind) not in BUILTIN_KINDS:
+        # A record by its class and fields, as partial_hooks.py writes it:
+        # the value of the original's class, its fields in order.
+        items = record_items(value, kind)
+        if items is not None:
+            return ["object", f"{kind.__module__}.{kind.__qualname__}",
+                    [[name, encode(item)] for name, item in items]]
+        if kind is type and record_fields(value) is not None:
+            return ["class", f"{value.__module__}.{value.__qualname__}"]
     return ["other", f"{kind.__module__}.{kind.__qualname__}"]
 
 
@@ -112,6 +227,8 @@ def canonical(value):
         return [kind, sorted((canonical(v) for v in value[1]), key=json.dumps)]
     if kind == "dict":
         return ["dict", [[canonical(k), canonical(v)] for k, v in value[1]]]
+    if kind == "object":
+        return ["object", value[1], [[name, canonical(v)] for name, v in value[2]]]
     return value
 
 
@@ -178,6 +295,10 @@ def core_failure(core, expected, entry):
             else "exception-class"
     if "panic" in core:
         return "panic" if "result" in expected else None
+    # A record's class not registered, or an instance not made: rustport's
+    # own failure, whatever the original did.
+    if core.get("fallback") == "record":
+        return "record"
     if core.get("fallback") == "int-range" and "result" in expected \
             and not wide_in(entry["result"]) and not any(wide_in(a) for a in entry["args"]):
         return "int-range"
@@ -206,6 +327,23 @@ def timed(function, calls, keywords, seconds):
             return elapsed / (rounds * len(calls)), rounds
 
 
+def linked_of(module, info):
+    """The linked function as the program reaches it, taking every recorded
+    parameter in order: a module-level function; a method's stub (`self`
+    first), a static method's, a class method's (`cls` first) or a
+    property getter's, read from the class's own namespace (no descriptor
+    of the program runs)."""
+    if info.get("class") is None:
+        return getattr(module, info["name"])
+    found = vars(getattr(module, info["class"]))[info["name"]]
+    kind = info.get("kind")
+    if kind in ("static", "class"):
+        return found.__func__
+    if kind == "property":
+        return found.fget
+    return found
+
+
 def main(argv):
     if len(argv) != 4:
         print("usage: partial_calls.py <linked copy> <calls.json> <seconds>", file=sys.stderr)
@@ -221,16 +359,19 @@ def main(argv):
     sys.stdout = sys.stderr
     sys.path.insert(0, copy)
     out = {"python": ".".join(str(p) for p in sys.version_info[:3]), "functions": {}}
+    reach = given.get("functions", {})
     for key in sorted(recorded):
         rel, _, name = key.partition(":")
         dotted = rel[:-3].replace("/", ".")
         if dotted.endswith(".__init__"):
             dotted = dotted[: -len(".__init__")]
+        info = reach.get(key) or {"name": name, "ext_name": name, "original": f"_rustport_orig_{name}",
+                                  "class": None, "kind": "function"}
         try:
             module = importlib.import_module(dotted)
-            rust = getattr(module._rustport_ext, name)
-            original = getattr(module, f"_rustport_orig_{name}")
-            linked = getattr(module, name)
+            rust = getattr(module._rustport_ext, info["ext_name"])
+            original = getattr(module, info["original"])
+            linked = linked_of(module, info)
         except BaseException as e:  # noqa: BLE001 - SystemExit of a script that runs at import too
             # suggest leaves out the functions of an entry script that runs
             # code at import; anything else that stops the import is shown

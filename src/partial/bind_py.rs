@@ -69,6 +69,127 @@ pub enum ParamKind {
     Positional,
     /// After `*`: only by name.
     KeywordOnly,
+    /// A method's or property's own object (`self`): the record, handed
+    /// to the core as its receiver.
+    Receiver,
+    /// A class method's class (`cls`): checked to be the record's class
+    /// itself (a subclass goes back to the original), not handed to the
+    /// core.
+    Cls,
+}
+
+/// How Python reaches a selected function.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FnKind {
+    /// A module-level function.
+    #[default]
+    Function,
+    /// A method of a record (`self` first).
+    Method,
+    /// A `@staticmethod`.
+    Static,
+    /// A `@classmethod` (`cls` first).
+    Class,
+    /// A `@property` getter (`self` only).
+    Property,
+}
+
+impl FnKind {
+    /// The kind `partial_facts.py` writes (`method_kind`), or None for one
+    /// that does not cross (a setter).
+    pub fn of_method(kind: Option<&str>) -> Option<FnKind> {
+        match kind {
+            None => Some(FnKind::Function),
+            Some("method") => Some(FnKind::Method),
+            Some("static") => Some(FnKind::Static),
+            Some("class") => Some(FnKind::Class),
+            Some("property") => Some(FnKind::Property),
+            Some(_) => None,
+        }
+    }
+}
+
+/// How a record's class makes an instance from its fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordKind {
+    /// `object.__new__`, then `object.__setattr__` per field (frozen and
+    /// slots dataclasses too; `__init__` does not run).
+    Dataclass,
+    /// The class called with the fields in order.
+    NamedTuple,
+}
+
+/// One field of a record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoundField {
+    /// The Python field name.
+    pub name: String,
+    /// The core struct's field name.
+    pub rust_name: String,
+    /// Its owned type, with the bind crate's paths.
+    pub owned: String,
+}
+
+/// A record: a dataclass or NamedTuple of the program whose instances are
+/// their fields alone (`partial_facts.py` and [`crate::partial::records`]
+/// decide), which crosses the boundary as the core struct of its fields.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoundRecord {
+    /// `geom.py:Point`: the key the linking code registers the class under
+    /// (`sys._rustport_classes`).
+    pub id: String,
+    pub file: String,
+    /// The Python class name.
+    pub name: String,
+    /// `geom.Point`: the module and name of the type as the hooks write it.
+    pub python_type: String,
+    /// `partial_core::geom::Point`.
+    pub rust_path: String,
+    pub kind: RecordKind,
+    pub fields: Vec<BoundField>,
+}
+
+/// What the project types of a core signature name: the records.
+#[derive(Debug, Clone, Copy)]
+pub struct Resolver<'a> {
+    /// The Rust module of the signature (`geom`).
+    pub module: &'a str,
+    /// A method's struct, which `Self` names.
+    pub owner: Option<&'a str>,
+    /// Record structs, `module::Name` to the bind crate's path
+    /// (`partial_core::geom::Point`).
+    pub records: &'a BTreeMap<String, String>,
+}
+
+static NO_RECORDS: BTreeMap<String, String> = BTreeMap::new();
+
+impl<'a> Resolver<'a> {
+    /// A module-level function of a program without records.
+    pub fn plain(module: &'a str) -> Resolver<'a> {
+        Resolver {
+            module,
+            owner: None,
+            records: &NO_RECORDS,
+        }
+    }
+
+    /// The `module::Name` key of a type path the core writes (`Point`,
+    /// `crate::geom::Point`, `Self`), or None for another path.
+    pub fn key(&self, path: &str) -> Option<String> {
+        if path == "Self" {
+            return Some(format!("{}::{}", self.module, self.owner?));
+        }
+        if let Some(rest) = path.strip_prefix("crate::") {
+            return (rest.matches("::").count() == 1).then(|| rest.to_string());
+        }
+        (!path.contains("::")).then(|| format!("{}::{path}", self.module))
+    }
+
+    fn record(&self, path: &str) -> Option<&'a String> {
+        self.records.get(&self.key(path)?)
+    }
 }
 
 /// One parameter across the boundary.
@@ -94,11 +215,18 @@ pub struct BoundFn {
     pub extension: String,
     /// The core function's path (`partial_core::textcore::near_pairs`).
     pub rust_path: String,
+    /// Every parameter Python passes, in order: a method's `self` (or a
+    /// class method's `cls`) first.
     pub params: Vec<BoundParam>,
     /// The owned return type (`()` for none).
     pub returns: String,
     /// The core function returns `Result<_, Exception>`.
     pub throws: bool,
+    /// A method's class: a record's id (`geom.py:Point`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    #[serde(default)]
+    pub kind: FnKind,
 }
 
 impl BoundFn {
@@ -110,11 +238,46 @@ impl BoundFn {
             .map(|p| p.name.clone())
             .collect()
     }
+
+    /// Its name in the extension module: the function's own name, or
+    /// `_rustport_m<n>_<Class>_<method>` for a method, `n` the class
+    /// name's length in characters (so `A__b.c` and `A.b__c` differ; no
+    /// project name starts with `_rustport_`, and a class body does not
+    /// mangle a name that starts with one underscore).
+    pub fn ext_name(&self) -> String {
+        match self.class_name() {
+            Some(class) => format!("_rustport_m{}_{class}_{}", class.chars().count(), self.name),
+            None => self.name.clone(),
+        }
+    }
+
+    /// The module global the linking code keeps the original Python
+    /// function under: `_rustport_orig_<name>`, or
+    /// `_rustport_morig_<n>_<Class>_<method>` for a method (taken out of
+    /// its class again after the class statement).
+    pub fn original_name(&self) -> String {
+        match self.class_name() {
+            Some(class) => format!(
+                "_rustport_morig_{}_{class}_{}",
+                class.chars().count(),
+                self.name
+            ),
+            None => format!("_rustport_orig_{}", self.name),
+        }
+    }
+
+    /// The Python class of a method (`Point`).
+    pub fn class_name(&self) -> Option<&str> {
+        self.owner.as_deref().and_then(|o| o.rsplit(':').next())
+    }
 }
 
 /// A core function's types as they cross the boundary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Boundary {
+    /// A method's receiver (`&self`): the record's owned type and how it
+    /// is handed over.
+    pub receiver: Option<(String, Pass)>,
     /// Per parameter, the owned type and how it is handed over.
     pub params: Vec<(String, Pass)>,
     pub returns: String,
@@ -124,9 +287,10 @@ pub struct Boundary {
 /// The parameter and return types of a core function's signature
 /// (`pub fn near_pairs(names: &[String], max_distance: i64) -> ...`) as
 /// they cross the boundary, or why one cannot: a type outside
-/// `docs/partial.md`'s list (a project class, `&mut`, a callable, a
-/// runtime type).
-pub fn boundary_of(signature: &str) -> Result<Boundary, String> {
+/// `docs/partial.md`'s list (a class that is not a record, `&mut`, a
+/// callable, a runtime type). `types` says which project types are
+/// records and what `Self` is.
+pub fn boundary_of(signature: &str, types: &Resolver) -> Result<Boundary, String> {
     let text = signature.trim();
     let text = text
         .strip_prefix("pub(crate) ")
@@ -137,23 +301,43 @@ pub fn boundary_of(signature: &str) -> Result<Boundary, String> {
     if !sig.generics.params.is_empty() {
         return Err("제네릭 함수입니다".to_string());
     }
+    let mut receiver = None;
     let mut params = Vec::new();
     for input in &sig.inputs {
-        let FnArg::Typed(typed) = input else {
-            return Err("self를 받는 함수입니다".to_string());
+        let typed = match input {
+            FnArg::Receiver(r) => {
+                let Some(owner) = types.record("Self") else {
+                    return Err("self를 받는 함수입니다".to_string());
+                };
+                if r.reference.is_some() && r.mutability.is_some() {
+                    return Err("&mut self (자기 객체를 바꾸는 메서드)".to_string());
+                }
+                let pass = if r.reference.is_some() {
+                    Pass::Ref
+                } else {
+                    Pass::Value
+                };
+                receiver = Some((owner.clone(), pass));
+                continue;
+            }
+            FnArg::Typed(typed) => typed,
         };
         let name = quote::ToTokens::to_token_stream(&typed.pat).to_string();
-        let (owned, pass) = param_type(&typed.ty).map_err(|ty| format!("{name}: {ty}"))?;
+        let (owned, pass) = param_type(&typed.ty, types).map_err(|ty| format!("{name}: {ty}"))?;
         params.push((owned, pass));
     }
     let (returns, throws) = match &sig.output {
         ReturnType::Default => ("()".to_string(), false),
         ReturnType::Type(_, ty) => match result_ok(ty) {
-            Some(ok) => (leaf(ok).map_err(|ty| format!("반환값: {ty}"))?, true),
-            None => (leaf(ty).map_err(|ty| format!("반환값: {ty}"))?, false),
+            Some(ok) => (leaf(ok, types).map_err(|ty| format!("반환값: {ty}"))?, true),
+            None => (
+                leaf(ty, types).map_err(|ty| format!("반환값: {ty}"))?,
+                false,
+            ),
         },
     };
     Ok(Boundary {
+        receiver,
         params,
         returns,
         throws,
@@ -224,12 +408,15 @@ fn path_parts(ty: &Type) -> Option<(String, Vec<&Type>)> {
     Some((segments.join("::"), args))
 }
 
-fn param_type(ty: &Type) -> Result<(String, Pass), String> {
+fn param_type(ty: &Type, types: &Resolver) -> Result<(String, Pass), String> {
     if let Type::Reference(r) = ty {
         if r.mutability.is_some() {
             return Err(format!("{} (함수가 바꾸는 인자)", shown(ty)));
         }
-        return Ok((borrowed(&r.elem).ok_or_else(|| shown(ty))?, Pass::Ref));
+        return Ok((
+            borrowed(&r.elem, types).ok_or_else(|| shown(ty))?,
+            Pass::Ref,
+        ));
     }
     if let Some((name, args)) = path_parts(ty)
         && name == "Option"
@@ -239,7 +426,7 @@ fn param_type(ty: &Type) -> Result<(String, Pass), String> {
         if r.mutability.is_some() {
             return Err(shown(ty));
         }
-        let inner = borrowed(&r.elem).ok_or_else(|| shown(ty))?;
+        let inner = borrowed(&r.elem, types).ok_or_else(|| shown(ty))?;
         let pass = match &*r.elem {
             Type::Slice(_) => Pass::AsDeref,
             Type::Path(p) if p.path.is_ident("str") => Pass::AsDeref,
@@ -247,22 +434,23 @@ fn param_type(ty: &Type) -> Result<(String, Pass), String> {
         };
         return Ok((format!("Option<{inner}>"), pass));
     }
-    Ok((leaf(ty)?, Pass::Value))
+    Ok((leaf(ty, types)?, Pass::Value))
 }
 
 /// The owned form of what a `&` borrows: `str` is `String`, `[T]` is
 /// `Vec<T>`.
-fn borrowed(ty: &Type) -> Option<String> {
+fn borrowed(ty: &Type, types: &Resolver) -> Option<String> {
     match ty {
-        Type::Slice(s) => leaf(&s.elem).ok().map(|t| format!("Vec<{t}>")),
+        Type::Slice(s) => leaf(&s.elem, types).ok().map(|t| format!("Vec<{t}>")),
         Type::Path(p) if p.path.is_ident("str") => Some("String".to_string()),
-        other => leaf(other).ok(),
+        other => leaf(other, types).ok(),
     }
 }
 
 /// A boundary type in its owned form, with the bind crate's paths, or the
-/// type as written when it is none.
-fn leaf(ty: &Type) -> Result<String, String> {
+/// type as written when it is none. A record (`Point`, `Self`) is its
+/// core struct; it is no key of a dict or set (the struct has no `Hash`).
+pub fn leaf(ty: &Type, types: &Resolver) -> Result<String, String> {
     if let Type::Tuple(t) = ty {
         if t.elems.is_empty() {
             return Ok("()".to_string());
@@ -270,7 +458,11 @@ fn leaf(ty: &Type) -> Result<String, String> {
         if t.elems.len() > 6 {
             return Err(shown(ty));
         }
-        let parts = t.elems.iter().map(leaf).collect::<Result<Vec<_>, _>>()?;
+        let parts = t
+            .elems
+            .iter()
+            .map(|t| leaf(t, types))
+            .collect::<Result<Vec<_>, _>>()?;
         return Ok(if parts.len() == 1 {
             format!("({},)", parts[0])
         } else {
@@ -281,9 +473,9 @@ fn leaf(ty: &Type) -> Result<String, String> {
         return Err(shown(ty));
     };
     let hashable = |t: &Type| -> Result<String, String> {
-        let text = leaf(t)?;
+        let text = leaf(t, types)?;
         if text.contains("f64")
-            || text.contains("Num")
+            || text.contains(CORE_LIB)
             || text.contains("Vec<")
             || text.contains("Index")
         {
@@ -295,16 +487,17 @@ fn leaf(ty: &Type) -> Result<String, String> {
     match (name.as_str(), args.as_slice()) {
         ("i64", []) | ("f64", []) | ("bool", []) | ("String", []) => Ok(name),
         ("py::Num", []) => Ok(format!("{CORE_LIB}::py::Num")),
-        ("Vec", [t]) => Ok(format!("Vec<{}>", leaf(t)?)),
-        ("Option", [t]) => Ok(format!("Option<{}>", leaf(t)?)),
+        ("Vec", [t]) => Ok(format!("Vec<{}>", leaf(t, types)?)),
+        ("Option", [t]) => Ok(format!("Option<{}>", leaf(t, types)?)),
         ("IndexMap", [k, v]) | ("indexmap::IndexMap", [k, v]) => Ok(format!(
             "indexmap::IndexMap<{}, {}>",
             hashable(k)?,
-            leaf(v)?
+            leaf(v, types)?
         )),
         ("IndexSet", [t]) | ("indexmap::IndexSet", [t]) => {
             Ok(format!("indexmap::IndexSet<{}>", hashable(t)?))
         }
+        (path, []) => types.record(path).cloned().ok_or_else(|| shown(ty)),
         _ => Err(shown(ty)),
     }
 }
@@ -316,18 +509,29 @@ fn leaf(ty: &Type) -> Result<String, String> {
 /// `"int"`, `"float"`, `"str"`, `"bool"`, `"none"`, `"bytes"`, `["list",
 /// [distinct item shapes]]`, `["tuple", [shape per item]]` (six items at
 /// most), `["tuple*", [..]]`, `["set" | "frozenset", [..]]`, `["dict",
-/// [key shapes], [value shapes]]`, `["other", "module.Class"]`. An
-/// `"unknown"` shape (too large to write) and a type this does not know
-/// are taken as crossing: suggest leaves a function out only on what it
-/// saw.
-pub fn accepts(owned: &str, shape: &serde_json::Value) -> bool {
+/// [key shapes], [value shapes]]`, `["object", "module.Class", [[field,
+/// shape], ...]]` for an instance of a dataclass or NamedTuple,
+/// `["class", "module.Class"]` for a class, `["other", "module.Class"]`.
+/// A record (`records`, by its bind path) takes an instance of exactly its
+/// class whose fields' shapes its fields take. An `"unknown"` shape (too
+/// large to write) and a type this does not know are taken as crossing:
+/// suggest leaves a function out only on what it saw.
+pub fn accepts(
+    owned: &str,
+    shape: &serde_json::Value,
+    records: &BTreeMap<String, BoundRecord>,
+) -> bool {
     match syn::parse_str::<Type>(owned) {
-        Ok(ty) => accepts_type(&ty, shape),
+        Ok(ty) => accepts_type(&ty, shape, records),
         Err(_) => true,
     }
 }
 
-fn accepts_type(ty: &Type, shape: &serde_json::Value) -> bool {
+fn accepts_type(
+    ty: &Type,
+    shape: &serde_json::Value,
+    records: &BTreeMap<String, BoundRecord>,
+) -> bool {
     use serde_json::Value;
     if shape == "unknown" {
         return true;
@@ -340,18 +544,32 @@ fn accepts_type(ty: &Type, shape: &serde_json::Value) -> bool {
             .and_then(Value::as_array)
             .map_or(&[], Vec::as_slice)
     };
-    let all = |t: &Type, i: usize| items(i).iter().all(|s| accepts_type(t, s));
+    let all = |t: &Type, i: usize| items(i).iter().all(|s| accepts_type(t, s, records));
     if let Type::Tuple(t) = ty {
         return kind == "tuple"
             && items(1).len() == t.elems.len()
             && t.elems
                 .iter()
                 .zip(items(1))
-                .all(|(t, s)| accepts_type(t, s));
+                .all(|(t, s)| accepts_type(t, s, records));
     }
     let Some((name, args)) = path_parts(ty) else {
         return true;
     };
+    if let Some(record) = records.get(&name) {
+        let fields = items(2);
+        return kind == "object"
+            && parts.get(1).and_then(Value::as_str) == Some(record.python_type.as_str())
+            && fields.len() == record.fields.len()
+            && record.fields.iter().zip(fields).all(|(field, given)| {
+                let pair = given.as_array().map(Vec::as_slice).unwrap_or_default();
+                pair.first().and_then(Value::as_str) == Some(field.name.as_str())
+                    && pair.get(1).is_some_and(|s| {
+                        syn::parse_str::<Type>(&field.owned)
+                            .map_or(true, |t| accepts_type(&t, s, records))
+                    })
+            });
+    }
     match (
         name.rsplit("::").next().unwrap_or_default(),
         args.as_slice(),
@@ -361,7 +579,7 @@ fn accepts_type(ty: &Type, shape: &serde_json::Value) -> bool {
         ("bool", []) => shape == "bool",
         ("String", []) => shape == "str",
         ("Num", []) => shape == "int" || shape == "float",
-        ("Option", [t]) => shape == "none" || accepts_type(t, shape),
+        ("Option", [t]) => shape == "none" || accepts_type(t, shape, records),
         ("Vec", [t]) => matches!(kind, "list" | "tuple" | "tuple*") && all(t, 1),
         ("IndexMap", [k, v]) => kind == "dict" && all(k, 1) && all(v, 2),
         ("IndexSet", [t]) => matches!(kind, "set" | "frozenset") && all(t, 1),
@@ -394,11 +612,35 @@ pub fn shape_text(shape: &serde_json::Value) -> String {
         "tuple*" => format!("tuple[{}, ...]", texts(1).join(" | ")),
         "list" | "set" | "frozenset" => format!("{kind}[{}]", texts(1).join(" | ")),
         "dict" => format!("dict[{}, {}]", texts(1).join(" | "), texts(2).join(" | ")),
-        "other" => parts
+        "other" | "class" => parts
             .get(1)
             .and_then(Value::as_str)
             .unwrap_or("?")
             .to_string(),
+        "object" => {
+            let fields: Vec<String> = parts
+                .get(2)
+                .and_then(Value::as_array)
+                .map(|fields| {
+                    fields
+                        .iter()
+                        .map(|pair| {
+                            let pair = pair.as_array().map(Vec::as_slice).unwrap_or_default();
+                            format!(
+                                "{}={}",
+                                pair.first().and_then(Value::as_str).unwrap_or("?"),
+                                pair.get(1).map_or("?".to_string(), shape_text)
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            format!(
+                "{}({})",
+                parts.get(1).and_then(Value::as_str).unwrap_or("?"),
+                fields.join(", ")
+            )
+        }
         _ => "?".to_string(),
     }
 }
@@ -410,8 +652,9 @@ pub fn cargo_toml() -> String {
     )
 }
 
-/// `bind/src/lib.rs`: a wrapper per function and a module per extension.
-pub fn lib_rs(functions: &[BoundFn]) -> String {
+/// `bind/src/lib.rs`: a wrapper per function, the conversions of each
+/// record, and a module per extension.
+pub fn lib_rs(functions: &[BoundFn], records: &[BoundRecord]) -> String {
     let mut code = String::from(
         "//! Written by rustport from the selection (docs/partial.md); do not edit.\n\nmod conv;\n\nuse conv::FromPy;\nuse pyo3::prelude::*;\n",
     );
@@ -420,14 +663,24 @@ pub fn lib_rs(functions: &[BoundFn]) -> String {
         modules.entry(&f.extension).or_default().push((i, f));
         let _ = write!(
             code,
-            "\n/// `{}`\n#[pyfunction]\n#[pyo3(name = \"{}\")]\nfn f{i}<'py>(\n    py: Python<'py>,\n",
-            f.id, f.name
+            "\n/// `{}`\n#[pyfunction]\n#[pyo3(name = {:?})]\nfn f{i}<'py>(\n    py: Python<'py>,\n",
+            f.id.escape_debug(),
+            f.ext_name()
         );
         for (n, _) in f.params.iter().enumerate() {
             let _ = writeln!(code, "    a{n}: &Bound<'py, PyAny>,");
         }
         code.push_str(") -> PyResult<Bound<'py, PyAny>> {\n");
         for (n, p) in f.params.iter().enumerate() {
+            if p.kind == ParamKind::Cls {
+                // The class itself (a subclass goes back to the original).
+                let _ = write!(
+                    code,
+                    "    if let Err(why) = conv::is_class(a{n}, {:?}) {{\n        return conv::back(py, why);\n    }}\n",
+                    f.owner.as_deref().unwrap_or_default()
+                );
+                continue;
+            }
             let _ = write!(
                 code,
                 "    let a{n}: {} = match FromPy::from_py(a{n}) {{\n        Ok(value) => value,\n        Err(why) => return conv::back(py, why),\n    }};\n",
@@ -438,6 +691,7 @@ pub fn lib_rs(functions: &[BoundFn]) -> String {
             .params
             .iter()
             .enumerate()
+            .filter(|(_, p)| p.kind != ParamKind::Cls)
             .map(|(n, p)| match p.pass {
                 Pass::Value => format!("a{n}"),
                 Pass::Ref => format!("&a{n}"),
@@ -453,6 +707,9 @@ pub fn lib_rs(functions: &[BoundFn]) -> String {
         };
         let _ = write!(code, "    conv::call::<{}>(py, || {body})\n}}\n", f.returns);
     }
+    for record in records {
+        record_code(&mut code, record);
+    }
     for (extension, members) in modules {
         let _ = write!(
             code,
@@ -466,12 +723,61 @@ pub fn lib_rs(functions: &[BoundFn]) -> String {
     code
 }
 
+/// A record's conversions: from a Python instance of exactly its class
+/// (the class the linking code registered under its id), field by field,
+/// and back to an instance made as its kind makes one.
+fn record_code(code: &mut String, record: &BoundRecord) {
+    let path = &record.rust_path;
+    let key = &record.id;
+    let _ = write!(
+        code,
+        "\n/// `{}`\nimpl FromPy for {path} {{\n    fn from_py(o: &Bound<'_, PyAny>) -> Result<Self, conv::Why> {{\n        conv::record_of(o, {key:?})?;\n        Ok({path} {{\n",
+        key.escape_debug()
+    );
+    for field in &record.fields {
+        let _ = writeln!(
+            code,
+            "            {}: FromPy::from_py(&conv::field(o, {:?})?)?,",
+            field.rust_name, field.name
+        );
+    }
+    let _ = write!(
+        code,
+        "        }})\n    }}\n}}\n\nimpl conv::ToPy for {path} {{\n    fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {{\n"
+    );
+    match record.kind {
+        RecordKind::Dataclass => {
+            let _ = writeln!(code, "        conv::dataclass(py, {key:?}, &[");
+            for field in &record.fields {
+                let _ = writeln!(
+                    code,
+                    "            ({:?}, conv::ToPy::to_py(&self.{}, py)?),",
+                    field.name, field.rust_name
+                );
+            }
+            code.push_str("        ])\n");
+        }
+        RecordKind::NamedTuple => {
+            let _ = writeln!(code, "        conv::named_tuple(py, {key:?}, vec![");
+            for field in &record.fields {
+                let _ = writeln!(
+                    code,
+                    "            conv::ToPy::to_py(&self.{}, py)?,",
+                    field.rust_name
+                );
+            }
+            code.push_str("        ])\n");
+        }
+    }
+    code.push_str("    }\n}\n");
+}
+
 /// Every file of the bind crate, by path relative to it.
-pub fn files(functions: &[BoundFn]) -> BTreeMap<String, String> {
+pub fn files(functions: &[BoundFn], records: &[BoundRecord]) -> BTreeMap<String, String> {
     BTreeMap::from([
         ("Cargo.toml".to_string(), cargo_toml()),
         ("Cargo.lock".to_string(), CARGO_LOCK.to_string()),
-        ("src/lib.rs".to_string(), lib_rs(functions)),
+        ("src/lib.rs".to_string(), lib_rs(functions, records)),
         ("src/conv.rs".to_string(), CONV_RS.to_string()),
     ])
 }
@@ -498,16 +804,112 @@ pub fn extension_of(file: &str) -> String {
 mod tests {
     use super::*;
 
+    fn geom_paths() -> BTreeMap<String, String> {
+        BTreeMap::from([
+            (
+                "geom::Point".to_string(),
+                format!("{CORE_LIB}::geom::Point"),
+            ),
+            ("geom::Pair".to_string(), format!("{CORE_LIB}::geom::Pair")),
+        ])
+    }
+
+    fn point_record() -> BoundRecord {
+        BoundRecord {
+            id: "geom.py:Point".into(),
+            file: "geom.py".into(),
+            name: "Point".into(),
+            python_type: "geom.Point".into(),
+            rust_path: format!("{CORE_LIB}::geom::Point"),
+            kind: RecordKind::Dataclass,
+            fields: vec![
+                BoundField {
+                    name: "x".into(),
+                    rust_name: "x".into(),
+                    owned: "f64".into(),
+                },
+                BoundField {
+                    name: "y".into(),
+                    rust_name: "y".into(),
+                    owned: "f64".into(),
+                },
+            ],
+        }
+    }
+
+    /// A record's methods: `&self` is the record, `Self` and the struct's
+    /// name (bare or by `crate::` path) are its core struct; `&mut self`,
+    /// another module's struct and a record as a dict key or set item do
+    /// not cross.
+    #[test]
+    fn records_cross_as_their_core_structs() {
+        let paths = geom_paths();
+        let types = Resolver {
+            module: "geom",
+            owner: Some("Point"),
+            records: &paths,
+        };
+        let point = format!("{CORE_LIB}::geom::Point");
+        let b = boundary_of("pub fn dist2(&self, other: &Point) -> f64", &types).unwrap();
+        assert_eq!(b.receiver, Some((point.clone(), Pass::Ref)));
+        assert_eq!(b.params, vec![(point.clone(), Pass::Ref)]);
+        assert_eq!(b.returns, "f64");
+        let b = boundary_of("pub fn origin() -> Self", &types).unwrap();
+        assert_eq!((b.receiver, b.returns), (None, point.clone()));
+        let b = boundary_of(
+            "pub fn f(c: &[crate::geom::Point], p: Option<&Pair>) -> Vec<Option<Point>>",
+            &types,
+        )
+        .unwrap();
+        assert_eq!(
+            b.params,
+            vec![
+                (format!("Vec<{point}>"), Pass::Ref),
+                (format!("Option<{CORE_LIB}::geom::Pair>"), Pass::AsRef),
+            ]
+        );
+        assert_eq!(b.returns, format!("Vec<Option<{point}>>"));
+        for (signature, why) in [
+            ("pub fn add(&mut self, p: &Point)", "&mut self"),
+            ("pub fn f(o: &Other) -> i64", "o: &Other"),
+            (
+                "pub fn f(o: &crate::other::Point)",
+                "o: &crate::other::Point",
+            ),
+            (
+                "pub fn f(m: &IndexMap<Point, i64>)",
+                "m: &IndexMap<Point, i64>",
+            ),
+            ("pub fn f(s: &IndexSet<Pair>)", "s: &IndexSet<Pair>"),
+        ] {
+            let error = boundary_of(signature, &types).unwrap_err();
+            assert!(error.starts_with(why), "{signature}: {error}");
+        }
+        // A module-level function has no `Self`.
+        let plain = Resolver {
+            module: "geom",
+            owner: None,
+            records: &paths,
+        };
+        assert!(boundary_of("pub fn f() -> Self", &plain).is_err());
+        assert!(boundary_of("pub fn f(&self) -> i64", &plain).is_err());
+    }
+
     #[test]
     fn boundary_types_cross_and_others_are_named() {
+        let types = Resolver::plain("textcore");
+        let types = &types;
         let Boundary {
+            receiver,
             params,
             returns,
             throws,
         } = boundary_of(
             "pub fn near_pairs(names: &[String], max_distance: i64) -> Result<Vec<(i64, i64, i64)>, Exception>",
+            types,
         )
         .unwrap();
+        assert_eq!(receiver, None);
         assert_eq!(
             params,
             vec![
@@ -521,8 +923,10 @@ mod tests {
             params,
             returns,
             throws,
+            ..
         } = boundary_of(
             "pub fn f(a: Option<&str>, b: &IndexMap<String, py::Num>, c: Option<&[f64]>, d: &(i64,)) -> IndexSet<String>",
+            types,
         )
         .unwrap();
         assert_eq!(
@@ -552,7 +956,7 @@ mod tests {
             ("pub fn f(&self) -> i64", "self를 받는 함수입니다"),
             ("pub fn f<T>(x: T) -> T", "제네릭 함수입니다"),
         ] {
-            let error = boundary_of(signature).unwrap_err();
+            let error = boundary_of(signature, types).unwrap_err();
             assert!(error.starts_with(why), "{signature}: {error}");
         }
     }
@@ -581,8 +985,10 @@ mod tests {
             ],
             returns: "Vec<(i64, i64, i64)>".into(),
             throws: true,
+            owner: None,
+            kind: FnKind::Function,
         };
-        let code = lib_rs(&[f]);
+        let code = lib_rs(&[f], &[]);
         assert!(
             code.contains("let a0: Vec<String> = match FromPy::from_py(a0)"),
             "{code}"
@@ -599,6 +1005,77 @@ mod tests {
             "{code}"
         );
         assert_eq!(extension_of("pkg/text-2.py"), "_rustport_pkg_text_2");
+    }
+
+    /// A method's wrapper takes `self` (or checks `cls` is the record's
+    /// class) first and calls the core method; a record converts field by
+    /// field from an instance of exactly its class and back to a new one.
+    #[test]
+    fn methods_and_records_are_wrapped() {
+        let point = format!("{CORE_LIB}::geom::Point");
+        let param = |name: &str, kind, owned: &str, pass| BoundParam {
+            name: name.into(),
+            kind,
+            owned: owned.into(),
+            pass,
+        };
+        let method = BoundFn {
+            id: "geom.py:Point.dist2".into(),
+            file: "geom.py".into(),
+            name: "dist2".into(),
+            extension: extension_of("geom.py"),
+            rust_path: format!("{point}::dist2"),
+            params: vec![
+                param("self", ParamKind::Receiver, &point, Pass::Ref),
+                param("other", ParamKind::Positional, &point, Pass::Ref),
+            ],
+            returns: "f64".into(),
+            throws: false,
+            owner: Some("geom.py:Point".into()),
+            kind: FnKind::Method,
+        };
+        let class_method = BoundFn {
+            id: "geom.py:Point.origin".into(),
+            name: "origin".into(),
+            rust_path: format!("{point}::origin"),
+            params: vec![param("cls", ParamKind::Cls, &point, Pass::Value)],
+            returns: point.clone(),
+            kind: FnKind::Class,
+            ..method.clone()
+        };
+        assert_eq!(method.ext_name(), "_rustport_m5_Point_dist2");
+        assert_eq!(method.original_name(), "_rustport_morig_5_Point_dist2");
+        assert_eq!(class_method.class_name(), Some("Point"));
+        let mut pair = point_record();
+        pair.id = "geom.py:Pair".into();
+        pair.name = "Pair".into();
+        pair.rust_path = format!("{CORE_LIB}::geom::Pair");
+        pair.kind = RecordKind::NamedTuple;
+        pair.fields[1].name = "이름".into();
+        pair.fields[1].rust_name = "r#type".into();
+        let code = lib_rs(&[method, class_method], &[point_record(), pair]);
+        for wanted in [
+            "#[pyo3(name = \"_rustport_m5_Point_dist2\")]",
+            "conv::call::<f64>(py, || Ok(partial_core::geom::Point::dist2(&a0, &a1)))",
+            "    if let Err(why) = conv::is_class(a0, \"geom.py:Point\") {\n        return conv::back(py, why);\n    }\n",
+            "conv::call::<partial_core::geom::Point>(py, || Ok(partial_core::geom::Point::origin()))",
+            "impl FromPy for partial_core::geom::Point {",
+            "        conv::record_of(o, \"geom.py:Point\")?;",
+            "            x: FromPy::from_py(&conv::field(o, \"x\")?)?,",
+            "        conv::dataclass(py, \"geom.py:Point\", &[\n            (\"x\", conv::ToPy::to_py(&self.x, py)?),",
+            "impl conv::ToPy for partial_core::geom::Pair {",
+            "            r#type: FromPy::from_py(&conv::field(o, \"이름\")?)?,",
+            "        conv::named_tuple(py, \"geom.py:Pair\", vec![\n            conv::ToPy::to_py(&self.x, py)?,\n            conv::ToPy::to_py(&self.r#type, py)?,\n        ])",
+        ] {
+            assert!(code.contains(wanted), "{wanted}\n{code}");
+        }
+        // `self` converts; `cls` is only checked.
+        assert_eq!(
+            code.matches("let a0: partial_core::geom::Point = match FromPy::from_py(a0)")
+                .count(),
+            1,
+            "{code}"
+        );
     }
 
     /// The shapes `partial_hooks.py ints` writes cross as `conv.rs` lets
@@ -634,8 +1111,43 @@ mod tests {
             ),
             ("Vec<Vec<i64>>", json!("unknown"), true),
         ] {
-            assert_eq!(accepts(owned, &shape), crosses, "{owned} {shape}");
+            assert_eq!(
+                accepts(owned, &shape, &BTreeMap::new()),
+                crosses,
+                "{owned} {shape}"
+            );
         }
+        // A record: an instance of exactly its class whose fields cross.
+        let point = point_record();
+        let records = BTreeMap::from([(point.rust_path.clone(), point)]);
+        let p = |x: &str, class: &str| json!(["object", class, [["x", x], ["y", "float"]]]);
+        for (owned, shape, crosses) in [
+            ("partial_core::geom::Point", p("float", "geom.Point"), true),
+            ("partial_core::geom::Point", p("int", "geom.Point"), false),
+            ("partial_core::geom::Point", p("float", "geom.Sub"), false),
+            (
+                "partial_core::geom::Point",
+                json!(["other", "geom.Point"]),
+                false,
+            ),
+            (
+                "partial_core::geom::Point",
+                json!(["object", "geom.Point", [["x", "float"]]]),
+                false,
+            ),
+            (
+                "Vec<partial_core::geom::Point>",
+                json!(["list", [p("float", "geom.Point")]]),
+                true,
+            ),
+            ("Option<partial_core::geom::Point>", json!("none"), true),
+        ] {
+            assert_eq!(accepts(owned, &shape, &records), crosses, "{owned} {shape}");
+        }
+        assert_eq!(
+            shape_text(&p("int", "geom.Point")),
+            "geom.Point(x=int, y=float)"
+        );
         assert_eq!(
             shape_text(&json!(["dict", ["str"], [["list", ["int", "float"]]]])),
             "dict[str, list[int | float]]"
@@ -681,6 +1193,6 @@ mod tests {
             assert_ne!(path, registry, "{package}");
             assert_eq!(registry, package.contains("\nchecksum = \""), "{package}");
         }
-        assert!(files(&[]).get("Cargo.lock").map(String::as_str) == Some(CARGO_LOCK));
+        assert!(files(&[], &[]).get("Cargo.lock").map(String::as_str) == Some(CARGO_LOCK));
     }
 }

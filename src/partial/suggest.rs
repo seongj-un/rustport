@@ -23,6 +23,7 @@ use crate::exec;
 use crate::frontend;
 use crate::ir::{Item, Program};
 use crate::lang::Lang;
+use crate::partial::records::{self, Records};
 use crate::partial::{Facts, FunctionFacts, SUGGEST_FILE, bind_py, read_facts};
 use crate::sample::{self, Sample};
 use crate::skeleton::{self, Skeleton, SlotKind};
@@ -161,9 +162,10 @@ pub struct SuggestOptions {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Reason {
     /// `io`, `framework`, `nondeterministic`, `dynamic`, `state`,
-    /// `project_class`, `unsupported`, `method`, `async`, `generator`,
-    /// `variadic`, `one_line`, `mutates_args`, `boundary`, `int_range`,
-    /// `arg_types`, `entry_script`, `bundle`.
+    /// `project_class`, `unsupported`, `method`, `mutates_self`,
+    /// `method_calls`, `async`, `generator`, `variadic`, `one_line`,
+    /// `mutates_args`, `boundary`, `int_range`, `arg_types`,
+    /// `entry_script`, `bundle`.
     pub code: &'static str,
     pub detail: String,
 }
@@ -194,6 +196,10 @@ impl Reason {
                 // review of PR #84: `heap_helper(h, 5)`). Also when it
                 // hands a local list, which would be fine: kept simple.
                 | "mutates_args"
+                // `c.add(p)` in a caller changes the caller's argument.
+                | "mutates_self"
+                // Its bundle is not known, so neither is a caller's.
+                | "method_calls"
         )
     }
 }
@@ -286,6 +292,8 @@ pub struct Judged {
 pub struct Analysis {
     pub judged: Vec<Judged>,
     pub measured: Option<Measured>,
+    /// The program's records, and why each other class is not one.
+    pub records: Records,
 }
 
 impl Analysis {
@@ -310,11 +318,37 @@ fn error_classes(program: &Program) -> BTreeSet<String> {
     out
 }
 
-/// The core signature of each module-level function, by id.
-fn signatures(skeleton: &Skeleton) -> BTreeMap<String, Result<String, String>> {
+/// A core signature, or why the rules wrote none, with the Rust module
+/// and the struct of a method.
+#[derive(Debug, Clone)]
+pub struct Sig {
+    pub found: Result<String, String>,
+    pub module: String,
+    pub owner: Option<String>,
+}
+
+impl Sig {
+    /// Its parameter and return types across the boundary.
+    pub fn boundary(&self, records: &Records) -> Option<Result<bind_py::Boundary, String>> {
+        let signature = self.found.as_ref().ok()?;
+        Some(bind_py::boundary_of(
+            signature,
+            &records.resolver(&self.module, self.owner.as_deref()),
+        ))
+    }
+}
+
+/// The core signature of each module-level function and method, by id
+/// (`geom.py:Point.dist2` for a method).
+fn signatures(skeleton: &Skeleton) -> BTreeMap<String, Sig> {
     let mut out = BTreeMap::new();
     for slot in &skeleton.slots {
-        if slot.kind != SlotKind::Function || slot.owner.is_some() {
+        let wanted = match slot.kind {
+            SlotKind::Function => slot.owner.is_none(),
+            SlotKind::Method => true,
+            _ => false,
+        };
+        if !wanted {
             continue;
         }
         let id = format!("{}:{}", slot.ts_file, slot.ts_name);
@@ -325,7 +359,14 @@ fn signatures(skeleton: &Skeleton) -> BTreeMap<String, Result<String, String>> {
                 .clone()
                 .unwrap_or_else(|| "타입 힌트도 관찰도 없습니다".to_string())),
         };
-        out.insert(id, found);
+        out.insert(
+            id,
+            Sig {
+                found,
+                module: slot.module.clone(),
+                owner: slot.owner.clone(),
+            },
+        );
     }
     out
 }
@@ -354,9 +395,10 @@ fn own_reasons(
     f: &FunctionFacts,
     errors: &BTreeSet<String>,
     unsupported: &[(u32, String)],
-    signature: Option<&Result<String, String>>,
+    signature: Option<&Sig>,
     wide: bool,
     shared: &BTreeSet<String>,
+    records: &Records,
 ) -> Vec<Reason> {
     let mut reasons = Vec::new();
     let named = |list: &[&str], used: &[String]| -> Vec<String> {
@@ -422,17 +464,22 @@ fn own_reasons(
             format!("바뀌는 모듈 상태를 읽거나 씁니다: {}", state.join(", ")),
         ));
     }
-    let classes: Vec<&str> = f
+    // A record (a dataclass or NamedTuple of boundary fields) moves with
+    // its struct; any other project class stays in Python.
+    let classes: Vec<String> = f
         .classes
         .iter()
-        .filter(|c| !errors.contains(*c))
-        .map(String::as_str)
+        .filter(|c| !errors.contains(*c) && !records.records.contains_key(*c))
+        .map(|c| match records.not.get(c) {
+            Some(why) if !why.is_empty() => format!("{c} ({why})"),
+            _ => c.clone(),
+        })
         .collect();
     if !classes.is_empty() {
         reasons.push(Reason::new(
             "project_class",
             format!(
-                "프로젝트 클래스를 씁니다(이 단계 5A-py는 모듈 수준 함수만 옮깁니다. dataclass·NamedTuple 경계와 경계 타입 필드를 가진 클래스의 메서드는 바로 다음 5A-py2에서 옮깁니다): {}",
+                "레코드가 아닌 프로젝트 클래스를 씁니다(경계를 넘는 클래스는 필드가 경계 타입인 dataclass·NamedTuple뿐입니다): {}",
                 classes.join(", ")
             ),
         ));
@@ -446,9 +493,49 @@ fn own_reasons(
         }
     }
     if f.method {
+        let owner = f.owner.as_deref().unwrap_or_default();
+        if !records.records.contains_key(owner) {
+            let why = records
+                .not
+                .get(owner)
+                .filter(|why| !why.is_empty())
+                .map_or(String::new(), |why| format!(": {why}"));
+            reasons.push(Reason::new(
+                "method",
+                format!(
+                    "레코드(필드가 경계 타입인 dataclass·NamedTuple)가 아닌 클래스의 메서드입니다({owner}{why})"
+                ),
+            ));
+        }
+        if f.method_kind.as_deref() == Some("setter") {
+            reasons.push(Reason::new(
+                "method",
+                "프로퍼티의 setter나 deleter입니다(자기 객체를 바꿉니다)",
+            ));
+        }
+        if f.mangled {
+            reasons.push(Reason::new(
+                "method",
+                "이름이 바뀌는(__로 시작하는) 메서드입니다",
+            ));
+        }
+        if f.duplicate {
+            reasons.push(Reason::new(
+                "method",
+                "클래스가 같은 이름을 두 번 정의합니다(프로퍼티와 setter 등)",
+            ));
+        }
+        if f.mutates_self {
+            reasons.push(Reason::new(
+                "mutates_self",
+                "자기 객체를 바꿉니다(경계를 넘으면 사본이 바뀝니다)",
+            ));
+        }
+    }
+    if f.methods_unresolved {
         reasons.push(Reason::new(
-            "method",
-            "메서드입니다(이 단계 5A-py는 모듈 수준 함수만 옮깁니다. 경계 타입 필드를 가진 클래스의 메서드는 바로 다음 5A-py2에서 옮깁니다)",
+            "method_calls",
+            "부를 수 있는 메서드를 모두 정하지 못했습니다(같은 이름의 메서드를 가진 클래스나 필드가 너무 많습니다)",
         ));
     }
     if f.is_async {
@@ -493,27 +580,29 @@ fn own_reasons(
             ),
         ));
     }
-    if !f.method {
+    // A method of a class that is no record already says so.
+    let own_record = !f.method
+        || records
+            .records
+            .contains_key(f.owner.as_deref().unwrap_or(""));
+    if own_record {
         match signature {
-            Some(Ok(signature)) => {
-                if let Err(why) = bind_py::boundary_of(signature) {
-                    // A project type (`crate::...`): a class, dataclass or
-                    // NamedTuple of the program.
-                    let later = if why.contains("crate::") {
-                        " (dataclass·NamedTuple 경계는 바로 다음 5A-py2에서 옮깁니다)"
-                    } else {
-                        ""
-                    };
-                    reasons.push(Reason::new(
-                        "boundary",
-                        format!("경계를 넘을 수 없는 타입입니다: {why}{later}"),
-                    ));
-                }
-            }
-            Some(Err(why)) => reasons.push(Reason::new(
-                "boundary",
-                format!("규칙이 시그니처를 정하지 못했습니다: {why}"),
-            )),
+            Some(sig) => match sig.boundary(records) {
+                Some(Ok(_)) => {}
+                // A project class that is no record names its type
+                // (`r: &Request`).
+                Some(Err(why)) => reasons.push(Reason::new(
+                    "boundary",
+                    format!("경계를 넘을 수 없는 타입입니다: {why}"),
+                )),
+                None => reasons.push(Reason::new(
+                    "boundary",
+                    format!(
+                        "규칙이 시그니처를 정하지 못했습니다: {}",
+                        sig.found.as_ref().err().map_or("", String::as_str)
+                    ),
+                )),
+            },
             None => reasons.push(Reason::new("boundary", "뼈대에 이 함수의 자리가 없습니다")),
         }
     }
@@ -557,22 +646,33 @@ fn no_call_crosses(
     boundary: &bind_py::Boundary,
     f: &crate::partial::FunctionFacts,
     types: &ArgTypes,
+    records: &BTreeMap<String, bind_py::BoundRecord>,
 ) -> Option<String> {
     if types.calls == 0 || types.written != types.calls {
         return None;
     }
+    // Per Python parameter, the owned type it crosses as: a method's
+    // `self` the record; a class method's `cls` is not checked here (the
+    // bind crate checks it is the class itself).
+    let mut owned: Vec<Option<&str>> = Vec::new();
+    match (f.method_kind.as_deref(), &boundary.receiver) {
+        (Some("method" | "property"), Some((record, _))) => owned.push(Some(record)),
+        (Some("class"), None) => owned.push(None),
+        (Some("method" | "property" | "class"), _) => return None,
+        _ => {}
+    }
+    owned.extend(boundary.params.iter().map(|(t, _)| Some(t.as_str())));
     let calls = types.calls;
     let mut first: Option<(usize, Value)> = None;
     for text in &types.combos {
         let combo: Vec<Value> = serde_json::from_str(text).ok()?;
-        if combo.len() != boundary.params.len() {
+        if combo.len() != owned.len() {
             return None;
         }
         // A combination that crosses: the function uses its core.
-        let i = combo
-            .iter()
-            .zip(&boundary.params)
-            .position(|(shape, (owned, _))| !bind_py::accepts(owned, shape))?;
+        let i = combo.iter().zip(&owned).position(|(shape, owned)| {
+            owned.is_some_and(|owned| !bind_py::accepts(owned, shape, records))
+        })?;
         if first.is_none() {
             first = Some((i, combo[i].clone()));
         }
@@ -582,7 +682,7 @@ fn no_call_crosses(
     Some(format!(
         "케이스의 호출 {calls}번 모두 인자 타입이 core 시그니처와 정확히 맞지 않아 원본으로 되돌아갑니다(경계는 타입이 정확히 같은 값만 넘깁니다). 예: 매개변수 {} (core {}, 케이스의 값 {}). 힌트를 실제 값에 맞추거나, 부르는 쪽에서 그 타입으로 넘겨 주세요",
         escape_controls(name),
-        boundary.params[i].0,
+        owned[i].unwrap_or("?"),
         escape_controls(&bind_py::shape_text(&shape))
     ))
 }
@@ -599,6 +699,8 @@ pub fn analyze(
     let errors = error_classes(program);
     let shared = shared_state(program);
     let signatures = signatures(skeleton);
+    let records = records::records(facts, skeleton);
+    let by_path = records.by_path();
     let mut unsupported: BTreeMap<&str, Vec<(u32, String)>> = BTreeMap::new();
     for u in &program.unsupported {
         unsupported
@@ -635,10 +737,12 @@ pub fn analyze(
             signatures.get(&f.id),
             wide,
             &shared,
+            &records,
         );
         // An argument the cases saw changed by a call, where the static
         // facts did not (through another name, a helper, a library): the
-        // value is checked, not the shape of the code (review round 2).
+        // value is checked, not the shape of the code (review round 2). A
+        // method's own object too: the core works on a copy of it.
         if let Some(ran) = measured
             .as_ref()
             .and_then(|m| m.mutated.get(&(f.file.clone(), f.code_line)))
@@ -646,8 +750,25 @@ pub fn analyze(
             let own_object = f
                 .params
                 .first()
-                .filter(|_| f.method)
+                .filter(|_| {
+                    matches!(
+                        f.method_kind.as_deref(),
+                        Some("method" | "property" | "setter")
+                    )
+                })
                 .map(|p| p.name.as_str());
+            if let Some(own) = own_object
+                && ran.iter().any(|n| n == own)
+                && !f.mutates_self
+            {
+                reasons.push(Reason::new(
+                    "mutates_self",
+                    format!(
+                        "케이스를 실행해 보니 호출 전후로 자기 객체({})가 달라졌습니다(경계를 넘으면 사본이 바뀝니다)",
+                        escape_controls(own)
+                    ),
+                ));
+            }
             let names: Vec<&str> = ran
                 .iter()
                 .map(String::as_str)
@@ -667,12 +788,12 @@ pub fn analyze(
         // back to the original for a value of another type, a boundary
         // mismatch no core can fix (Momus's third review of PR #84: a
         // `float` parameter given `int`s, as JSON's `50` reads).
-        if let Some(Ok(signature)) = signatures.get(&f.id)
-            && let Ok(boundary) = bind_py::boundary_of(signature)
+        if let Some(sig) = signatures.get(&f.id)
+            && let Some(Ok(boundary)) = sig.boundary(&records)
             && let Some(types) = measured
                 .as_ref()
                 .and_then(|m| m.types.get(&(f.file.clone(), f.code_line)))
-            && let Some(detail) = no_call_crosses(&boundary, f, types)
+            && let Some(detail) = no_call_crosses(&boundary, f, types, &by_path)
         {
             reasons.push(Reason::new("arg_types", detail));
         }
@@ -701,7 +822,7 @@ pub fn analyze(
             bundle_size: 0,
             bundle_complete: true,
             bundle_lines: u64::from(f.lines),
-            signature: signatures.get(&f.id).and_then(|s| s.clone().ok()),
+            signature: signatures.get(&f.id).and_then(|s| s.found.clone().ok()),
             profile: None,
             score_s: None,
             cpu_share: None,
@@ -822,6 +943,7 @@ pub fn analyze(
     Analysis {
         judged: sorted,
         measured,
+        records,
     }
 }
 

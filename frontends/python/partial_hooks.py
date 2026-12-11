@@ -20,10 +20,12 @@ folder, the working folder stays) and, at exit, writes a JSON record to
   how many of them were written (all, unless one could not be).
 - `capture`: for the functions <ids> names (`file.py:qualname`, comma
   separated), the arguments of each call and its result or exception, as
-  typed values (`["int", "12"]`, `["str", "a"]`, `["list", [...]]`; an
-  exception as its class, `str()` and `args`), and the parameters whose
-  argument the call changed (`mutated`), at most MAX_CALLS calls per
-  function.
+  typed values (`["int", "12"]`, `["str", "a"]`, `["list", [...]]`; a
+  record, a dataclass or NamedTuple instance whose state is its fields,
+  as `["object", "geom.Point", [["x", ...], ...]]` and a record class as
+  `["class", "geom.Point"]`; an exception as its class, `str()` and
+  `args`), and the parameters whose argument the call changed (`mutated`;
+  a method's `self` too), at most MAX_CALLS calls per function.
 - `run`: the program as it is, with places the linking code of a partial
   conversion counts the calls that went back to the original Python
   function, by reason (`sys._rustport_fallbacks`), and the calls it
@@ -37,11 +39,13 @@ out of what the case is compared on.
 """
 
 import atexit
+import dataclasses
 import json
 import os
 import runpy
 import sys
 import time
+import types
 
 MAX_CALLS = 64
 MAX_ITEMS = 100_000
@@ -89,18 +93,94 @@ def type_name(kind):
     return f"{module}.{kind.__qualname__}"
 
 
+# The field names of each record class seen, by the class's id (the class
+# is kept beside them, so the id is not reused): no hash of a class, which
+# a metaclass could define.
+RECORD_FIELDS = {}
+# The types encode writes as themselves, by id (`in` on classes would call
+# a metaclass's `__eq__`).
+BUILTIN_KINDS = frozenset(id(k) for k in (bool, int, float, str, bytes, list, tuple, set,
+                                          frozenset, dict))
+MEMBER_DESCRIPTOR = types.MemberDescriptorType
+
+
+def record_fields(kind):
+    """The field names of a class whose instances can be their fields
+    alone: a dataclass with no base but `object` or a NamedTuple (a tuple
+    class with its own `_fields`), of the plain metaclass; else None. Read
+    without running the program's code."""
+    found = RECORD_FIELDS.get(id(kind))
+    if found is not None:
+        return found[1]
+    fields = None
+    if type(kind) is type:
+        own = kind.__dict__
+        if type(own.get("__dataclass_fields__")) is dict and kind.__mro__ == (kind, object):
+            fields = tuple(f.name for f in dataclasses.fields(kind))
+        elif kind.__bases__ == (tuple,) and type(own.get("_fields")) is tuple \
+                and all(type(name) is str for name in own["_fields"]):
+            fields = own["_fields"]
+    RECORD_FIELDS[id(kind)] = (kind, fields)
+    return fields
+
+
+def record_items(value, kind):
+    """A record's fields and values, in order, when the instance's state is
+    exactly its fields (nothing more in its `__dict__`, no field unset);
+    else None. Read through C code only (`tuple.__getitem__`, the slot
+    descriptors, the instance dict)."""
+    fields = record_fields(kind)
+    if fields is None:
+        return None
+    if kind.__bases__ == (tuple,):
+        if tuple.__len__(value) != len(fields):
+            return None
+        return [(name, tuple.__getitem__(value, i)) for i, name in enumerate(fields)]
+    state = {}
+    slots = kind.__dict__.get("__slots__", ())
+    for name in (slots,) if type(slots) is str else slots:
+        slot = kind.__dict__.get(name)
+        if type(slot) is not MEMBER_DESCRIPTOR:
+            continue
+        try:
+            state[name] = slot.__get__(value, kind)
+        except AttributeError:
+            pass
+    try:
+        own = object.__getattribute__(value, "__dict__")
+    except AttributeError:
+        own = {}
+    if type(own) is not dict:
+        return None
+    for name, item in own.items():
+        if name in state:
+            return None
+        state[name] = item
+    if len(state) != len(fields) or any(name not in state for name in fields):
+        return None
+    return [(name, state[name]) for name in fields]
+
+
 def encode(value, budget, depth=0, lenient=False):
-    """`value` as a typed JSON value; raises Unencodable for any other
-    type (`lenient`: writes `["other", "module.Class"]` for it, as
-    partial_calls.py does), a deeper nesting or more items than `budget`
-    allows."""
+    """`value` as a typed JSON value: a record instance (a dataclass or
+    NamedTuple whose state is its fields) as `["object", "module.Class",
+    [[field, value], ...]]`, a record class itself as `["class",
+    "module.Class"]`; raises Unencodable for any other type (`lenient`:
+    writes `["other", "module.Class"]` for it, as partial_calls.py does), a
+    deeper nesting or more items than `budget` allows."""
     budget[0] -= 1
     if budget[0] < 0 or depth > MAX_DEPTH:
         raise Unencodable("too large")
     kind = type(value)
-    if lenient and value is not None and kind not in (bool, int, float, str, bytes, list, tuple,
-                                                      set, frozenset, dict):
-        return ["other", type_name(kind)]
+    if value is not None and id(kind) not in BUILTIN_KINDS:
+        items = record_items(value, kind)
+        if items is not None:
+            return ["object", type_name(kind),
+                    [[name, encode(item, budget, depth + 1, lenient)] for name, item in items]]
+        if kind is type and record_fields(value) is not None:
+            return ["class", type_name(value)]
+        if lenient:
+            return ["other", type_name(kind)]
     if value is None:
         return ["none"]
     if kind is bool:
@@ -143,6 +223,8 @@ def canonical(value):
         return [kind, sorted((canonical(v) for v in value[1]), key=json.dumps)]
     if kind == "dict":
         return ["dict", [[canonical(k), canonical(v)] for k, v in value[1]]]
+    if kind == "object":
+        return ["object", value[1], [[name, canonical(v)] for name, v in value[2]]]
     return value
 
 
@@ -191,6 +273,13 @@ def shape(value, budget, depth=0):
     if kind is dict:
         return ["dict", distinct(shape(k, budget, depth + 1) for k in value),
                 distinct(shape(v, budget, depth + 1) for v in value.values())]
+    # A record instance by each field's shape; a record class itself.
+    items = record_items(value, kind)
+    if items is not None:
+        return ["object", type_name(kind), [[name, shape(item, budget, depth + 1)]
+                                            for name, item in items]]
+    if kind is type and record_fields(value) is not None:
+        return ["class", type_name(value)]
     return ["other", type_name(kind)]
 
 
@@ -215,6 +304,10 @@ def has_wide_int(value, budget, depth=0):
     if kind is dict:
         return any(has_wide_int(k, budget, depth + 1) or has_wide_int(v, budget, depth + 1)
                    for k, v in value.items())
+    if value is not None and id(kind) not in BUILTIN_KINDS:
+        items = record_items(value, kind)
+        if items is not None:
+            return any(has_wide_int(item, budget, depth + 1) for _, item in items)
     return False
 
 
