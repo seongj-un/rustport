@@ -1,0 +1,3 @@
+# A modulus beyond i64: a partial conversion's call goes back to the
+# original Python function (the argument cannot cross).
+args = ["names.txt", "--route", "/fingerprint", "--modulus", "100000000000000000000000"]

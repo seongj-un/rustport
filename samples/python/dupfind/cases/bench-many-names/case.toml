@@ -1,0 +1,4 @@
+# The benchmark case: 320 names, most pairs within the length window, so
+# near_pairs runs edit_distance tens of thousands of times.
+args = ["names.txt", "--max", "2"]
+timeout_secs = 120

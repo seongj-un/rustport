@@ -1,0 +1,835 @@
+{
+  "names": 320,
+  "pairs": [
+    {
+      "a": "LG Phone 11",
+      "b": "LG Phone 1X",
+      "distance": 1
+    },
+    {
+      "a": "LG Zenbook 35",
+      "b": "LG Zenbook 1",
+      "distance": 2
+    },
+    {
+      "a": "LG Zenbook 35",
+      "b": "LG Zenbook 7X",
+      "distance": 2
+    },
+    {
+      "a": "Asus Bravia 5 Pro",
+      "b": "asus bravia 24 pro",
+      "distance": 2
+    },
+    {
+      "a": "Asus Bravia 5 Pro",
+      "b": "Asus Bravia 34 Pro",
+      "distance": 2
+    },
+    {
+      "a": "Xiaomi Bravia 9",
+      "b": "Xiaomi Bravia 2",
+      "distance": 1
+    },
+    {
+      "a": "Lenovo XPS 13 플러스",
+      "b": "Lenovo XPS 39 플러스",
+      "distance": 2
+    },
+    {
+      "a": "Lenovo XPS 13 플러스",
+      "b": "Lenovo XPS 4 플러스",
+      "distance": 2
+    },
+    {
+      "a": "lg bravia 13x",
+      "b": "LG Bravia 11",
+      "distance": 2
+    },
+    {
+      "a": "lg bravia 13x",
+      "b": "LG  Bravia 33X",
+      "distance": 1
+    },
+    {
+      "a": "Samsung ThinkPad 23 Max",
+      "b": "Samsung ThinkPad 6 Max",
+      "distance": 2
+    },
+    {
+      "a": "Samsung ThinkPad 23 Max",
+      "b": "Samsung ThinkPad 5 Max",
+      "distance": 2
+    },
+    {
+      "a": "Dell Bravia 31X",
+      "b": "dell bravia 4x",
+      "distance": 2
+    },
+    {
+      "a": "Dell Bravia 31X",
+      "b": "Dell Bravia 1X",
+      "distance": 1
+    },
+    {
+      "a": "Dell 갤럭시 17",
+      "b": "Dell 갤럭시 8",
+      "distance": 2
+    },
+    {
+      "a": "Dell 갤럭시 17",
+      "b": "Dell 갤럭시 17X",
+      "distance": 1
+    },
+    {
+      "a": "Dell ThinkPad 3X",
+      "b": "Dell ThinkPad 12",
+      "distance": 2
+    },
+    {
+      "a": "Dell ThinkPad 3X",
+      "b": "Dll ThinkPad 30X",
+      "distance": 2
+    },
+    {
+      "a": "Dell ThinkPad 3X",
+      "b": "Dell ThinkPad 3",
+      "distance": 1
+    },
+    {
+      "a": "Dell ThinkPad 3X",
+      "b": "Dell ThinkPad 24X",
+      "distance": 2
+    },
+    {
+      "a": "Dell ThinkPad 3X",
+      "b": "Dell ThinkPad 7X",
+      "distance": 1
+    },
+    {
+      "a": "Sony XPS 1 플러스",
+      "b": "Sony XPS 7 플러스",
+      "distance": 1
+    },
+    {
+      "a": "Dell ThinkPad 12",
+      "b": "Dell ThinkPad 3",
+      "distance": 2
+    },
+    {
+      "a": "Dell ThinkPad 12",
+      "b": "Dell ThinkPad 7X",
+      "distance": 2
+    },
+    {
+      "a": "Lenovo Remi 11",
+      "b": "Lenovo Remi 17X",
+      "distance": 2
+    },
+    {
+      "a": "엘지  Bravia 27",
+      "b": "엘지 bravia 3",
+      "distance": 2
+    },
+    {
+      "a": "엘지  Bravia 27",
+      "b": "엘지 Bravia X",
+      "distance": 2
+    },
+    {
+      "a": "dell bravia 4x",
+      "b": "Dell Bravia 1X",
+      "distance": 1
+    },
+    {
+      "a": "Asus Bravia 8X",
+      "b": "Asus Bravia 26X",
+      "distance": 2
+    },
+    {
+      "a": "Xiaomi ThinkPad 33 플러스",
+      "b": "Xiaomi ThinkPad 29 플러스",
+      "distance": 2
+    },
+    {
+      "a": "Lenovo ThinkPad 22 Pro",
+      "b": "Lenovo ThinkPad 31 Pro",
+      "distance": 2
+    },
+    {
+      "a": "Samsung  XPS 12X",
+      "b": "Samsung XPS 14X",
+      "distance": 1
+    },
+    {
+      "a": "Apple Zenbook 30 Max",
+      "b": "Apple Zenbook 38 Max",
+      "distance": 1
+    },
+    {
+      "a": "Dell Phone 23X",
+      "b": "dell phone 25",
+      "distance": 2
+    },
+    {
+      "a": "Dell Phone 23X",
+      "b": "dell phone 28x",
+      "distance": 1
+    },
+    {
+      "a": "Dell Phone 23X",
+      "b": "Dell Phone 20",
+      "distance": 2
+    },
+    {
+      "a": "삼성 그램 20",
+      "b": "삼성 그램 25",
+      "distance": 1
+    },
+    {
+      "a": "dell phone 25",
+      "b": "dell phone 28x",
+      "distance": 2
+    },
+    {
+      "a": "dell phone 25",
+      "b": "Dell Phone 20",
+      "distance": 1
+    },
+    {
+      "a": "엘지 갤럭시 10 Max",
+      "b": "엘지  갤럭시 17 Max",
+      "distance": 1
+    },
+    {
+      "a": "엘지 Zenbook 28X",
+      "b": "엘지 Zenbook 21X",
+      "distance": 1
+    },
+    {
+      "a": "엘지 Zenbook 28X",
+      "b": "엘지 Zenbook 18",
+      "distance": 2
+    },
+    {
+      "a": "LG ThinkPad 3 Pro",
+      "b": "lg thinkpad 5 pro",
+      "distance": 1
+    },
+    {
+      "a": "LG ThinkPad 3 Pro",
+      "b": "LG ThinkPad 1 Pro",
+      "distance": 1
+    },
+    {
+      "a": "LG ThinkPad 3 Pro",
+      "b": "LG ThinkPad 6 Pro",
+      "distance": 1
+    },
+    {
+      "a": "LG ThinkPad 3 Pro",
+      "b": "엘지 ThinkPad 3 Pro",
+      "distance": 2
+    },
+    {
+      "a": "Sony ThinkPad 19X",
+      "b": "Sony ThinkPad 13X",
+      "distance": 1
+    },
+    {
+      "a": "Sony ThinkPad 19X",
+      "b": "Sony ThinkPad 12",
+      "distance": 2
+    },
+    {
+      "a": "Lenovo ThinkPad 35 Max",
+      "b": "Lenovo ThinkPad 2 Max",
+      "distance": 2
+    },
+    {
+      "a": "Lenovo ThinkPad 35 Max",
+      "b": "Lenovo ThinkPad 1 Max",
+      "distance": 2
+    },
+    {
+      "a": "엘지 bravia 3",
+      "b": "엘지 Bravia X",
+      "distance": 1
+    },
+    {
+      "a": "Xiaomi Galaxy35 Pro",
+      "b": "Xiaomi Galaxy 1 Pro",
+      "distance": 2
+    },
+    {
+      "a": "엘지 그램 31X",
+      "b": "엘지  그램 12X",
+      "distance": 2
+    },
+    {
+      "a": "lg thinkpad 30",
+      "b": "LG ThinkPad 38X",
+      "distance": 2
+    },
+    {
+      "a": "삼성  Redmi 22 플러스",
+      "b": "엘지 Redmi 22 플러스",
+      "distance": 2
+    },
+    {
+      "a": "삼성  Redmi 22 플러스",
+      "b": "엘지 Redmi 22 플러스",
+      "distance": 2
+    },
+    {
+      "a": "엘지 갤럭시 4",
+      "b": "엘지 갤럭시 19",
+      "distance": 2
+    },
+    {
+      "a": "lenovo galaxy 5",
+      "b": "Lenovo Galaxy 2",
+      "distance": 1
+    },
+    {
+      "a": "Apple 갤럭시 7X",
+      "b": "Apple 갤럭시 25",
+      "distance": 2
+    },
+    {
+      "a": "Apple 갤럭시 7X",
+      "b": "Apple 갤럭시 31X",
+      "distance": 2
+    },
+    {
+      "a": "Xiaomi Zenbook 12 Pro",
+      "b": "Xiaomi Zenbook 5 Pro",
+      "distance": 2
+    },
+    {
+      "a": "Xiaomi Redmi 21",
+      "b": "Xiaomi Redmi 10",
+      "distance": 2
+    },
+    {
+      "a": "Asus Gram 8",
+      "b": "Asus Gram 28X",
+      "distance": 2
+    },
+    {
+      "a": "Xiaomi Gram 9 플러스",
+      "b": "Xiaomi Gram 30 플러스",
+      "distance": 2
+    },
+    {
+      "a": "dell phone 28x",
+      "b": "Dell Phone 20",
+      "distance": 2
+    },
+    {
+      "a": "엘지 Zenbook 21X",
+      "b": "엘지 Zenbook 18",
+      "distance": 2
+    },
+    {
+      "a": "Dell XPS 21",
+      "b": "Dell XPS 5X",
+      "distance": 2
+    },
+    {
+      "a": "Samsung 그램 26 Max",
+      "b": "Samsung 그램 29 Max",
+      "distance": 1
+    },
+    {
+      "a": "Samsung 그램 26 Max",
+      "b": "Samsung 그램 8 Max",
+      "distance": 2
+    },
+    {
+      "a": "Xiaomi Zenbook 1",
+      "b": "Xiaomi Zenbook 1",
+      "distance": 0
+    },
+    {
+      "a": "엘지 Galaxy 1 플러스",
+      "b": "엘지  Galaxy 9 플러스",
+      "distance": 1
+    },
+    {
+      "a": "Samsung ThinkPad 6 Max",
+      "b": "Samsung ThinkPad 5 Max",
+      "distance": 1
+    },
+    {
+      "a": "Samsung Redmi 16",
+      "b": "Samsung Redmi 21",
+      "distance": 2
+    },
+    {
+      "a": "엘지 Gram 18",
+      "b": "엘지 Gram 35",
+      "distance": 2
+    },
+    {
+      "a": "LG Phone 13 Max",
+      "b": "LG Phone 25 Max",
+      "distance": 2
+    },
+    {
+      "a": "삼성 Phone 19 Pro",
+      "b": "삼성 Phone 35 Pro",
+      "distance": 2
+    },
+    {
+      "a": "삼성 Phone 19 Pro",
+      "b": "삼성  Phone 25 Pro",
+      "distance": 2
+    },
+    {
+      "a": "Lenovo Bravia 9 Max",
+      "b": "lenovo bravia 31 max",
+      "distance": 2
+    },
+    {
+      "a": "Dell ThinkPad 3",
+      "b": "Dell ThinkPad 7X",
+      "distance": 2
+    },
+    {
+      "a": "asus bravia 24 pro",
+      "b": "Asus Bravia 34 Pro",
+      "distance": 1
+    },
+    {
+      "a": "Apple Gram 1",
+      "b": "Apple Gram 35",
+      "distance": 2
+    },
+    {
+      "a": "LG Redmi 23X",
+      "b": "LG Redmi 1X",
+      "distance": 2
+    },
+    {
+      "a": "apple 그램 32x",
+      "b": "Apple 그램 40X",
+      "distance": 2
+    },
+    {
+      "a": "apple 그램 32x",
+      "b": "apple 그램 24x",
+      "distance": 2
+    },
+    {
+      "a": "Asus Galaxy 19 Pro",
+      "b": "Asus Galaxy 18 Pro",
+      "distance": 1
+    },
+    {
+      "a": "Asus Galaxy 19 Pro",
+      "b": "Asus Galaxy 22 Pro",
+      "distance": 2
+    },
+    {
+      "a": "LG Zenbook 1",
+      "b": "LG Zenbook 7X",
+      "distance": 2
+    },
+    {
+      "a": "지 그램 12X",
+      "b": "엘지  그램 12X",
+      "distance": 1
+    },
+    {
+      "a": "삼성 Phone 35 Pro",
+      "b": "삼성  Phone 25 Pro",
+      "distance": 1
+    },
+    {
+      "a": "Lenovo XPS 39 플러스",
+      "b": "Lenovo XPS 4 플러스",
+      "distance": 2
+    },
+    {
+      "a": "삼성 Zenbook 26",
+      "b": "삼성 Zenbook 16",
+      "distance": 1
+    },
+    {
+      "a": "Sony  Galaxy 27 Pro",
+      "b": "Sony Galaxy 1 Pro",
+      "distance": 2
+    },
+    {
+      "a": "엘지 Galay 22",
+      "b": "엘지 Galaxy 29",
+      "distance": 2
+    },
+    {
+      "a": "Samsung 그램 29 Max",
+      "b": "Samsung 그램 8 Max",
+      "distance": 2
+    },
+    {
+      "a": "Samsung Gram 14 Max",
+      "b": "Samsung Gram 2 Max",
+      "distance": 2
+    },
+    {
+      "a": "lg thinkpad 5 pro",
+      "b": "LG ThinkPad 1 Pro",
+      "distance": 1
+    },
+    {
+      "a": "lg thinkpad 5 pro",
+      "b": "LG ThinkPad 6 Pro",
+      "distance": 1
+    },
+    {
+      "a": "엘지 그램  Pro",
+      "b": "엘지 그램 4 Pro",
+      "distance": 2
+    },
+    {
+      "a": "Sony ThinkPad 13X",
+      "b": "Sony ThinkPad 12",
+      "distance": 2
+    },
+    {
+      "a": "Asus Galaxy 18 Pro",
+      "b": "Asus Galaxy 22 Pro",
+      "distance": 2
+    },
+    {
+      "a": "Dell ThinkPad 24X",
+      "b": "Dell ThinkPad 7X",
+      "distance": 2
+    },
+    {
+      "a": "엘지 Galaxy 29",
+      "b": "엘지 Galaxy 3",
+      "distance": 2
+    },
+    {
+      "a": "Samsung Redmi 1 플러스",
+      "b": "Samsung Redmi 17 플러스",
+      "distance": 1
+    },
+    {
+      "a": "엘지 Redmi 3",
+      "b": "엘지 Redmi 3",
+      "distance": 0
+    },
+    {
+      "a": "Lenovo ThinkPad 2 Max",
+      "b": "Lenovo ThinkPad 1 Max",
+      "distance": 1
+    },
+    {
+      "a": "Sony Zenbook 36 Max",
+      "b": "Sony Zenbook 2 Max",
+      "distance": 2
+    },
+    {
+      "a": "asus zenbook 5",
+      "b": "Asus Zenbook 11",
+      "distance": 2
+    },
+    {
+      "a": "lenovo zenbook 24 pro",
+      "b": "lenovo zenbook 7 pro",
+      "distance": 2
+    },
+    {
+      "a": "엘지 Redmi 22 플러스",
+      "b": "엘지 Redmi 22 플러스",
+      "distance": 0
+    },
+    {
+      "a": "LG ThinkPad 1 Pro",
+      "b": "LG ThinkPad 6 Pro",
+      "distance": 1
+    },
+    {
+      "a": "Apple 그램 40X",
+      "b": "apple 그램 24x",
+      "distance": 2
+    },
+    {
+      "a": "Samsung  Galaxy 21X",
+      "b": "Samsung Galaxy 3X",
+      "distance": 2
+    }
+  ],
+  "groups": [
+    [
+      "LG Phone 11",
+      "LG Phone 1X"
+    ],
+    [
+      "LG Zenbook 35",
+      "LG Zenbook 1",
+      "LG Zenbook 7X"
+    ],
+    [
+      "Asus Bravia 5 Pro",
+      "asus bravia 24 pro",
+      "Asus Bravia 34 Pro"
+    ],
+    [
+      "Xiaomi Bravia 9",
+      "Xiaomi Bravia 2"
+    ],
+    [
+      "Lenovo XPS 13 플러스",
+      "Lenovo XPS 39 플러스",
+      "Lenovo XPS 4 플러스"
+    ],
+    [
+      "lg bravia 13x",
+      "LG Bravia 11",
+      "LG  Bravia 33X"
+    ],
+    [
+      "Samsung ThinkPad 23 Max",
+      "Samsung ThinkPad 6 Max",
+      "Samsung ThinkPad 5 Max"
+    ],
+    [
+      "Dell Bravia 31X",
+      "dell bravia 4x",
+      "Dell Bravia 1X"
+    ],
+    [
+      "Dell 갤럭시 17",
+      "Dell 갤럭시 8",
+      "Dell 갤럭시 17X"
+    ],
+    [
+      "Dell ThinkPad 3X",
+      "Dell ThinkPad 12",
+      "Dll ThinkPad 30X",
+      "Dell ThinkPad 3",
+      "Dell ThinkPad 24X",
+      "Dell ThinkPad 7X"
+    ],
+    [
+      "Sony XPS 1 플러스",
+      "Sony XPS 7 플러스"
+    ],
+    [
+      "Lenovo Remi 11",
+      "Lenovo Remi 17X"
+    ],
+    [
+      "엘지  Bravia 27",
+      "엘지 bravia 3",
+      "엘지 Bravia X"
+    ],
+    [
+      "Asus Bravia 8X",
+      "Asus Bravia 26X"
+    ],
+    [
+      "Xiaomi ThinkPad 33 플러스",
+      "Xiaomi ThinkPad 29 플러스"
+    ],
+    [
+      "Lenovo ThinkPad 22 Pro",
+      "Lenovo ThinkPad 31 Pro"
+    ],
+    [
+      "Samsung  XPS 12X",
+      "Samsung XPS 14X"
+    ],
+    [
+      "Apple Zenbook 30 Max",
+      "Apple Zenbook 38 Max"
+    ],
+    [
+      "Dell Phone 23X",
+      "dell phone 25",
+      "dell phone 28x",
+      "Dell Phone 20"
+    ],
+    [
+      "삼성 그램 20",
+      "삼성 그램 25"
+    ],
+    [
+      "엘지 갤럭시 10 Max",
+      "엘지  갤럭시 17 Max"
+    ],
+    [
+      "엘지 Zenbook 28X",
+      "엘지 Zenbook 21X",
+      "엘지 Zenbook 18"
+    ],
+    [
+      "LG ThinkPad 3 Pro",
+      "lg thinkpad 5 pro",
+      "LG ThinkPad 1 Pro",
+      "LG ThinkPad 6 Pro",
+      "엘지 ThinkPad 3 Pro"
+    ],
+    [
+      "Sony ThinkPad 19X",
+      "Sony ThinkPad 13X",
+      "Sony ThinkPad 12"
+    ],
+    [
+      "Lenovo ThinkPad 35 Max",
+      "Lenovo ThinkPad 2 Max",
+      "Lenovo ThinkPad 1 Max"
+    ],
+    [
+      "Xiaomi Galaxy35 Pro",
+      "Xiaomi Galaxy 1 Pro"
+    ],
+    [
+      "엘지 그램 31X",
+      "지 그램 12X",
+      "엘지  그램 12X"
+    ],
+    [
+      "lg thinkpad 30",
+      "LG ThinkPad 38X"
+    ],
+    [
+      "삼성  Redmi 22 플러스",
+      "엘지 Redmi 22 플러스",
+      "엘지 Redmi 22 플러스"
+    ],
+    [
+      "엘지 갤럭시 4",
+      "엘지 갤럭시 19"
+    ],
+    [
+      "lenovo galaxy 5",
+      "Lenovo Galaxy 2"
+    ],
+    [
+      "Apple 갤럭시 7X",
+      "Apple 갤럭시 25",
+      "Apple 갤럭시 31X"
+    ],
+    [
+      "Xiaomi Zenbook 12 Pro",
+      "Xiaomi Zenbook 5 Pro"
+    ],
+    [
+      "Xiaomi Redmi 21",
+      "Xiaomi Redmi 10"
+    ],
+    [
+      "Asus Gram 8",
+      "Asus Gram 28X"
+    ],
+    [
+      "Xiaomi Gram 9 플러스",
+      "Xiaomi Gram 30 플러스"
+    ],
+    [
+      "Dell XPS 21",
+      "Dell XPS 5X"
+    ],
+    [
+      "Samsung 그램 26 Max",
+      "Samsung 그램 29 Max",
+      "Samsung 그램 8 Max"
+    ],
+    [
+      "Xiaomi Zenbook 1",
+      "Xiaomi Zenbook 1"
+    ],
+    [
+      "엘지 Galaxy 1 플러스",
+      "엘지  Galaxy 9 플러스"
+    ],
+    [
+      "Samsung Redmi 16",
+      "Samsung Redmi 21"
+    ],
+    [
+      "엘지 Gram 18",
+      "엘지 Gram 35"
+    ],
+    [
+      "LG Phone 13 Max",
+      "LG Phone 25 Max"
+    ],
+    [
+      "삼성 Phone 19 Pro",
+      "삼성 Phone 35 Pro",
+      "삼성  Phone 25 Pro"
+    ],
+    [
+      "Lenovo Bravia 9 Max",
+      "lenovo bravia 31 max"
+    ],
+    [
+      "Apple Gram 1",
+      "Apple Gram 35"
+    ],
+    [
+      "LG Redmi 23X",
+      "LG Redmi 1X"
+    ],
+    [
+      "apple 그램 32x",
+      "Apple 그램 40X",
+      "apple 그램 24x"
+    ],
+    [
+      "Asus Galaxy 19 Pro",
+      "Asus Galaxy 18 Pro",
+      "Asus Galaxy 22 Pro"
+    ],
+    [
+      "삼성 Zenbook 26",
+      "삼성 Zenbook 16"
+    ],
+    [
+      "Sony  Galaxy 27 Pro",
+      "Sony Galaxy 1 Pro"
+    ],
+    [
+      "엘지 Galay 22",
+      "엘지 Galaxy 29",
+      "엘지 Galaxy 3"
+    ],
+    [
+      "Samsung Gram 14 Max",
+      "Samsung Gram 2 Max"
+    ],
+    [
+      "엘지 그램  Pro",
+      "엘지 그램 4 Pro"
+    ],
+    [
+      "Samsung Redmi 1 플러스",
+      "Samsung Redmi 17 플러스"
+    ],
+    [
+      "엘지 Redmi 3",
+      "엘지 Redmi 3"
+    ],
+    [
+      "Sony Zenbook 36 Max",
+      "Sony Zenbook 2 Max"
+    ],
+    [
+      "asus zenbook 5",
+      "Asus Zenbook 11"
+    ],
+    [
+      "lenovo zenbook 24 pro",
+      "lenovo zenbook 7 pro"
+    ],
+    [
+      "Samsung  Galaxy 21X",
+      "Samsung Galaxy 3X"
+    ]
+  ]
+}

@@ -1,0 +1,3 @@
+# Names from stdin (file argument -).
+args = ["-", "--max", "1"]
+stdin = "stdin.txt"

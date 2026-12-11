@@ -1,0 +1,25 @@
+{
+  "names": 4,
+  "pairs": [
+    {
+      "a": "Galaxy Tab S9",
+      "b": "Galaxy Tab S8",
+      "distance": 1
+    },
+    {
+      "a": "갤럭시 탭 S9",
+      "b": "갤럭시 탭 S9+",
+      "distance": 1
+    }
+  ],
+  "groups": [
+    [
+      "Galaxy Tab S9",
+      "Galaxy Tab S8"
+    ],
+    [
+      "갤럭시 탭 S9",
+      "갤럭시 탭 S9+"
+    ]
+  ]
+}

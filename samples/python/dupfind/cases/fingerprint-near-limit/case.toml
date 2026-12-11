@@ -1,0 +1,3 @@
+# A modulus inside i64 whose products are not: the Rust core stops on the
+# overflow and the call goes back to the original Python function.
+args = ["names.txt", "--route", "/fingerprint", "--modulus", "9000000000000000000"]

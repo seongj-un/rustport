@@ -1,0 +1,2 @@
+# Nothing within 1 edit.
+args = ["names.txt", "--max", "1"]
