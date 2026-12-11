@@ -337,7 +337,16 @@ pub fn convert(options: &ConvertOptions) -> Result<bool, Error> {
     }
     let isolation = isolation()?;
     let input = read_input(&options.project, options.lang)?;
-    let skeleton = skeleton::generate(&input.program, &input.package);
+    let mut skeleton = skeleton::generate(&input.program, &input.package);
+    // Issue #72: a cap below the bits a recorded case shows the original
+    // gives would stop the right conversion at that write; lift it (the
+    // report says so) and go on.
+    if let Some(sample) = &input.sample {
+        skeleton.widen_mode_caps(&recorded_modes(sample));
+        for note in &skeleton.mode_caps_widened {
+            say!("  권한 상한  {note}");
+        }
+    }
     // A recording made with c2rust's references (or without) cannot
     // replay the other way: say so before anything is written or asked.
     if let Some(dir) = &options.replay {
@@ -395,6 +404,28 @@ pub fn convert(options: &ConvertOptions) -> Result<bool, Error> {
         return check_skeleton(&skeleton, options, isolation, frontend_report(&input));
     }
     crate::verify::run(&input, &skeleton, options, isolation)
+}
+
+/// What the original made in each case of `sample`, from its recorded
+/// `expected/modes.json` (issue #72): `(case, path, bits)`, without the
+/// case's own input files (their bits are the input's, not a call's). A
+/// case without modes, or whose expected files do not read, adds nothing
+/// (compare reports the latter).
+fn recorded_modes(sample: &Sample) -> Vec<(String, String, u32)> {
+    let mut made = Vec::new();
+    for case in &sample.cases {
+        let Ok(expected) = crate::outcome::read_expected(case) else {
+            continue;
+        };
+        for (path, bits) in expected.modes.into_iter().flatten() {
+            let input = !path.starts_with('/')
+                && fs::symlink_metadata(case.input_dir().join(path.trim_end_matches('/'))).is_ok();
+            if !input {
+                made.push((case.name.clone(), path, bits));
+            }
+        }
+    }
+    made
 }
 
 /// What the frontend marked outside v1 that stops a conversion before any
@@ -582,6 +613,10 @@ pub(crate) fn check_skeleton(
     // C: how many functions would show c2rust's translation (issue #35).
     if skeleton.is_c() {
         report["c2rust_references"] = serde_json::json!(skeleton.references.len());
+    }
+    // Only when a cap was lifted (issue #72).
+    if !skeleton.mode_caps_widened.is_empty() {
+        report["mode_caps_widened"] = serde_json::json!(skeleton.mode_caps_widened);
     }
     if let (Some(report), serde_json::Value::Object(extra)) = (report.as_object_mut(), extra) {
         report.extend(extra);

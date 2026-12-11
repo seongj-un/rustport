@@ -1184,6 +1184,10 @@ struct Report<'a> {
     llm: LlmReport<'a>,
     functions: Vec<FunctionReport>,
     notes: Vec<String>,
+    /// Issue #72: the permission caps lifted because a recorded case made
+    /// something with more bits ([`crate::skeleton::Skeleton::widen_mode_caps`]).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    mode_caps_widened: Vec<String>,
 }
 
 impl<'a> Report<'a> {
@@ -1295,6 +1299,7 @@ impl<'a> Report<'a> {
             },
             functions,
             notes,
+            mode_caps_widened: ctx.skeleton.mode_caps_widened.clone(),
         }
     }
 
