@@ -275,10 +275,16 @@ len and index count bytes, `for i, r := range s` goes by runes (char_indices, th
 wrapping_add, wrapping_sub, wrapping_mul (the same type as Go's), and / and % on signed integers as \
 wrapping_div and wrapping_rem (Go's math.MinInt64 / -1 is math.MinInt64 and % gives 0, where Rust's \
 / panics). A shift count at or past the width gives what Go gives, which wrapping_shl and \
-wrapping_shr do not (they mask the count): x << n is x.checked_shl(n as u32).unwrap_or(0), and \
-x >> n is x.checked_shr(n as u32).unwrap_or(0) for an unsigned x and \
-x.checked_shr(n as u32).unwrap_or(if x < 0 { -1 } else { 0 }) for a signed x. Convert between \
-integer types with `as` as Go does.
+wrapping_shr do not (they mask the count), and `n as u32` cuts a wide count: x << n is \
+u32::try_from(n).ok().and_then(|n| x.checked_shl(n)).unwrap_or(0), and x >> n is \
+u32::try_from(n).ok().and_then(|n| x.checked_shr(n)).unwrap_or(0) for an unsigned x and \
+the same with .unwrap_or(if x < 0 { -1 } else { 0 }) for a signed x. A count of a signed type \
+that is negative panics in Go: put if n < 0 { panic!(\\\"runtime error: negative shift amount\\\") } \
+first. Convert between integer types with `as` as Go does. A float to an integer type is not \
+`as` (it saturates and makes NaN 0, where Go on amd64 gives math.MinInt64 for NaN, ±Inf and \
+values out of range): int(x) and int64(x) are go::float_to_i64(x), and go::float_to_i32, \
+go::float_to_i16, go::float_to_i8, go::float_to_u64 (uint too), go::float_to_u32, \
+go::float_to_u16 and go::float_to_u8 the others, for an f64 or f32 x.
 - Errors: errors.New is go::errors::new; a value of a project error type becomes a go::Error with \
 go::Error::new(value) (the rules implement go::errors::ErrorValue for it); errors.Is is \
 go::errors::is(&err, &target); a package's sentinel (var ErrX = errors.New(..)) is the function the \
@@ -995,7 +1001,8 @@ pub fn case_fix(
             let _ = writeln!(out, "- files in the working folder: {:?}", case.input_files);
         }
         for difference in &case.differences {
-            out.push_str(difference);
+            let difference = without_thread_ids(difference);
+            out.push_str(&difference);
             if !difference.ends_with('\n') {
                 out.push('\n');
             }
@@ -1003,6 +1010,41 @@ pub fn case_fix(
         out.push('\n');
     }
     out.push_str("Find the functions that cause these differences and reply with corrected versions only of the functions you change, each written completely, with the same signatures. Put the code of each module in its own ```rust block whose first line is `// file: src/<module>.rs`.\n");
+    out
+}
+
+/// `text` with the thread id taken out of each Rust panic line (issue
+/// #75): the panic message names the thread and its id, `thread 'main'
+/// (505005) panicked at src/main_go.rs:20:5:`, and the id changes on every
+/// run, so a prompt quoting it would never replay from its recording. The
+/// line becomes `thread 'main' panicked at src/main_go.rs:20:5:`, as Rust
+/// wrote it before the id. Anything else is left as it is. One pass over
+/// the text: each search starts where the previous one stopped.
+pub fn without_thread_ids(text: &str) -> String {
+    const START: &str = "thread '";
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find(START) {
+        let name = i + START.len();
+        out.push_str(&rest[..name]);
+        rest = &rest[name..];
+        // The name ends at the next quote, on the same line.
+        let Some(end) = rest.find(['\'', '\n']) else {
+            break;
+        };
+        if rest.as_bytes()[end] != b'\'' {
+            continue;
+        }
+        let Some(after) = rest[end + 1..].strip_prefix(" (") else {
+            continue;
+        };
+        let digits = after.bytes().take_while(u8::is_ascii_digit).count();
+        if digits > 0 && after[digits..].starts_with(") panicked") {
+            out.push_str(&rest[..=end]);
+            rest = &after[digits + 1..];
+        }
+    }
+    out.push_str(rest);
     out
 }
 

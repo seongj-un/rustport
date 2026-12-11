@@ -22,7 +22,16 @@ target/debug/rustport convert samples/go/invstock --out /tmp/invstock-skel --ske
 - 시스템 프롬프트(`SYSTEM_GO`, `src/fill/prompt.rs`)는 고정 규칙만 담습니다. 환경 값, 경로, 소스는 없습니다.
   - 규칙이 쓴 시그니처는 그대로 씁니다. `(T, error)`는 `Result<T, go::Error>`, `error` 하나는 `Result<(), go::Error>`입니다.
   - 표준 라이브러리는 런타임 `crate::go`의 같은 이름(snake_case)입니다. `fmt`는 `go::printf!`, `go::println!`, `go::fprintln!`, `go::errorf!` 등 매크로입니다.
-  - 정수 산술은 Go처럼 감쌉니다(`wrapping_add` 등). 부호 있는 `/`와 `%`는 `wrapping_div`, `wrapping_rem`입니다(Go의 `math.MinInt64 / -1`은 `math.MinInt64`, `%`는 0인데 Rust의 `/`는 패닉). 시프트 횟수가 폭 이상이면 Go는 0(오른쪽 시프트의 음수는 -1)을 내는데 `wrapping_shl`과 `wrapping_shr`는 횟수를 폭으로 나눈 나머지로 시프트하므로, `x << n`은 `x.checked_shl(n as u32).unwrap_or(0)`, `x >> n`은 `checked_shr`에 부호 없는 값은 `unwrap_or(0)`, 부호 있는 값은 `unwrap_or(if x < 0 { -1 } else { 0 })`입니다(issue #69, Momus가 Go 1.27.5와 rustc로 `1<<64`, `-8>>64`, `MinInt64 / -1`을 확인). 정수 타입 사이 변환은 `as`입니다.
+  - 정수 산술은 Go처럼 감쌉니다(`wrapping_add` 등). 부호 있는 `/`와 `%`는 `wrapping_div`, `wrapping_rem`입니다(Go의 `math.MinInt64 / -1`은 `math.MinInt64`, `%`는 0인데 Rust의 `/`는 패닉). 시프트 횟수가 폭 이상이면 Go는 0(오른쪽 시프트의 음수는 -1)을 내는데 `wrapping_shl`과 `wrapping_shr`는 횟수를 폭으로 나눈 나머지로 시프트하므로, `x << n`은 `u32::try_from(n).ok().and_then(|n| x.checked_shl(n)).unwrap_or(0)`, `x >> n`은 `checked_shr`에 부호 없는 값은 `unwrap_or(0)`, 부호 있는 값은 `unwrap_or(if x < 0 { -1 } else { 0 })`입니다(issue #69, Momus가 Go 1.27.5와 rustc로 `1<<64`, `-8>>64`, `MinInt64 / -1`을 확인).
+    - 처음 규칙의 `n as u32`는 u32보다 넓은 횟수를 잘라 `1<<(1<<32)`를 0이 아니라 1로 만들었습니다. 그래서 `u32::try_from`으로 바꿨습니다(issue #78, #73의 Go 몫). 부호 있는 횟수가 음수이면 Go는 `panic: runtime error: negative shift amount`로 끝나므로(종료 코드 2), 규칙은 먼저 `if n < 0 { panic!(..) }`를 두라고 합니다. `tests/fill_go.rs`가 규칙의 식을 Go 1.27.5 값(횟수 0, 3, 31, 32, 63, 64, 65, 2^32, 2^32+1, 2^63+2)과 비교합니다.
+  - 정수 타입 사이 변환은 `as`입니다. 실수를 정수로 바꿀 때는 `as`가 아니라 런타임의 `go::float_to_i64`, `float_to_i32`, `float_to_i16`, `float_to_i8`, `float_to_u64`, `float_to_u32`, `float_to_u16`, `float_to_u8`입니다(issue #77, `int`는 `float_to_i64`, `uint`는 `float_to_u64`).
+    - Rust의 `as`는 포화하고 NaN을 0으로 만듭니다. amd64 Go는 NaN, ±Inf, 범위 밖 값에서 CPU 변환의 결과를 냅니다.
+      - int64와 int32는 가장 작은 값입니다.
+      - int16, int8, uint16, uint8은 int32 결과를 그 폭으로 자른 값입니다.
+      - uint32는 int64 결과를 자른 값입니다.
+      - uint64는 2^63 미만이면 int64 결과의 비트, 그 이상이면 `x - 2^63`의 int64 결과에 맨 위 비트를 켠 값입니다.
+    - 범위 안의 값은 `as`처럼 0 쪽으로 자릅니다. f32 인자는 f64로 정확히 넓혀 같은 규칙을 씁니다.
+    - 대조표 `FLOAT_TO_INT`(값 45개를 f64와 f32로)는 `go_expected.go`가 Go 1.27.5 linux/amd64로 만듭니다.
   - 출력과 종료는 런타임으로만 합니다. `os.Exit`는 `go::os::exit`이고 Go처럼 defer와 `bufio.Writer`를 비우지 않습니다.
   - 파일 쓰기는 원본이 쓰는 함수에서만 `rt_` 함수로 하고, 권한 인자는 원본 그대로(리터럴 `0644`는 `0o644`, 상수는 그 Rust 이름) 넘깁니다.
   - `defer`는 런타임 도우미 없이 모델이 함수의 모든 출구에서 나중 것부터 부르게 옮깁니다(작은 Drop 가드도 됩니다).
@@ -139,6 +148,11 @@ TypeScript와 같은 원칙입니다(`docs/convert.md`의 파일 권한).
 - `os`: `Args`, `Exit`, `Getenv`, `ReadFile`, `Open`, `Stdin`/`Stdout`/`Stderr`(버퍼링 없음)와 `rt_` 쓰기 함수. 오류 문구는 Go의 `PathError`(`open x: no such file or directory`)와 같습니다.
 - `errors`: `New`, `Is`, `As`, `Unwrap`, `Join`, `fmt.Errorf`의 `%w`. 오류 값은 `Rc<dyn ErrorValue>`이고 sentinel은 키로 같은 값을 돌려줍니다.
 - `flag`: Go의 사용법 문구와 오류 문구, 오류면 종료 코드 2, `-h`는 0. 사용자 정의 `flag.Usage`를 지원합니다.
+  - `flag.CommandLine`은 `go::flag::command_line()`이고, 그 `Output()`과 `SetOutput(w)`가 있습니다(issue #78). 다른 메서드(`flag.CommandLine.Parse` 등)는 런타임에 없어 멈춥니다.
+  - Go 문서의 사용자 정의 사용법 모양 `fmt.Fprintf(flag.CommandLine.Output(), "Usage of %s:\n", os.Args[0])`이 이것을 씁니다.
+  - 출력은 기본이 stderr이고, `SetOutput`이 있으면 그 writer입니다. 기본 사용법, `PrintDefaults`, `Parse`의 오류 문구가 모두 같은 출력으로 나갑니다. `Output()`이 돌려주는 값(`go::flag::Output`)은 `io.Writer`이고, 복제해도 같은 곳에 씁니다.
+  - `SetOutput`은 writer를 가져갑니다. 프로그램이 나중에 다시 읽는 버퍼(`&b`)는 `Rc<RefCell<W>>`로 넘깁니다. 런타임의 `io::Writer`가 `Rc<RefCell<W>>`에도 구현되어 있습니다.
+  - `tests/go_flag.rs`가 Go 1.27.5로 기록한 원본과 런타임 답을 케이스 14개로 비교합니다. 기본 출력과 `SetOutput(os.Stdout)` 각각에서 정상 실행, `-h`, `-help`, `--help`, 정의되지 않은 플래그, 잘못된 값, 빠진 인자를 봅니다.
 - `sort`, `slices`, `maps`, `cmp`, `math`: `math`의 `Log`, `Log10`, `Log2`, `Pow`, `Max`, `Min`은 Go의 알고리즘을 따릅니다(Go의 `Log(3)`은 1.0986122886681096으로, 시스템 `ln`과 마지막 비트가 다릅니다).
 
 ### Go 출력 대조 표

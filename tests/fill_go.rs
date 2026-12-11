@@ -59,6 +59,67 @@ fn messages(answer: &Answer) -> String {
         .join("\n")
 }
 
+/// The shift rule of SYSTEM_GO, as written there, gives what Go 1.27.5
+/// gives on linux/amd64 for counts past the width and past u32 (`n as
+/// u32` made 1<<32 a shift by 0). Go's values: `one<<n`, `int64(1)<<n`,
+/// `(one<<63)>>n`, `int64(-8)>>n` with `one` a uint64.
+#[test]
+fn the_shift_rule_gives_gos_values() {
+    let go: [(u64, u64, i64, u64, i64); 10] = [
+        (0, 1, 1, 9223372036854775808, -8),
+        (3, 8, 8, 1152921504606846976, -1),
+        (31, 2147483648, 2147483648, 4294967296, -1),
+        (32, 4294967296, 4294967296, 2147483648, -1),
+        (63, 9223372036854775808, i64::MIN, 1, -1),
+        (64, 0, 0, 0, -1),
+        (65, 0, 0, 0, -1),
+        (1 << 32, 0, 0, 0, -1),
+        ((1 << 32) + 1, 0, 0, 0, -1),
+        ((1 << 63) + 2, 0, 0, 0, -1),
+    ];
+    for (n, shl_u, shl_i, shr_u, shr_i) in go {
+        let x: u64 = 1;
+        assert_eq!(
+            u32::try_from(n)
+                .ok()
+                .and_then(|n| x.checked_shl(n))
+                .unwrap_or(0),
+            shl_u,
+            "{n}"
+        );
+        let x: i64 = 1;
+        assert_eq!(
+            u32::try_from(n)
+                .ok()
+                .and_then(|n| x.checked_shl(n))
+                .unwrap_or(0),
+            shl_i,
+            "{n}"
+        );
+        let x: u64 = 1 << 63;
+        assert_eq!(
+            u32::try_from(n)
+                .ok()
+                .and_then(|n| x.checked_shr(n))
+                .unwrap_or(0),
+            shr_u,
+            "{n}"
+        );
+        let x: i64 = -8;
+        assert_eq!(
+            u32::try_from(n)
+                .ok()
+                .and_then(|n| x.checked_shr(n))
+                .unwrap_or(if x < 0 { -1 } else { 0 }),
+            shr_i,
+            "{n}"
+        );
+    }
+    // The old rule cut the count: a shift by 1<<32 was a shift by 0.
+    let n: u64 = 1 << 32;
+    assert_eq!(1u64.checked_shl(n as u32).unwrap_or(0), 1);
+}
+
 #[test]
 fn go_prompts_hold_the_rules_the_runtime_and_the_source() {
     let (s, sources) = invstock();
@@ -70,8 +131,15 @@ fn go_prompts_hold_the_rules_the_runtime_and_the_source() {
         "wrapping_add, wrapping_sub, wrapping_mul",
         // Issue #69: shifts past the width and MinInt64 / -1 as Go.
         "wrapping_div and wrapping_rem",
-        "x.checked_shl(n as u32).unwrap_or(0)",
-        "x.checked_shr(n as u32).unwrap_or(if x < 0 { -1 } else { 0 })",
+        // Issue #78 (#73's Go part): a count past u32 is not cut, a
+        // negative signed count panics.
+        "u32::try_from(n).ok().and_then(|n| x.checked_shl(n)).unwrap_or(0)",
+        "u32::try_from(n).ok().and_then(|n| x.checked_shr(n)).unwrap_or(0)",
+        ".unwrap_or(if x < 0 { -1 } else { 0 }) for a signed x",
+        "runtime error: negative shift amount",
+        // Issue #77: floats to integers through the runtime.
+        "int(x) and int64(x) are go::float_to_i64(x)",
+        "go::float_to_u8",
         "go::os::rt_write_file",
         "only in a function whose Go code calls them",
         "go::os::exit(n)",
@@ -124,6 +192,92 @@ fn go_prompts_hold_the_rules_the_runtime_and_the_source() {
     // Fixing after cases names the Go run.
     let text = prompt::case_fix(&s, &Filled::default(), &sources, &BTreeMap::new(), &[]);
     assert!(text.contains("behave differently from the Go program built with go build and run"));
+    // Issue #75: a panic in the case run shows without its thread id,
+    // which changes on every run and would break the recording's key.
+    let case = |id: &str| prompt::CaseFeedback {
+        name: "boom".into(),
+        args: vec!["x".into()],
+        stdin: None,
+        env: BTreeMap::new(),
+        input_files: Vec::new(),
+        differences: vec![format!(
+            "- stderr differs:\n  expected: \"\"\n  actual: \"\\nthread 'main' ({id}) panicked at src/main_go.rs:20:5:\\nindex out of bounds\\nnote: run with `RUST_BACKTRACE=1`\\n\"\n"
+        )],
+    };
+    let first = prompt::case_fix(
+        &s,
+        &Filled::default(),
+        &sources,
+        &BTreeMap::new(),
+        &[case("505005")],
+    );
+    let second = prompt::case_fix(
+        &s,
+        &Filled::default(),
+        &sources,
+        &BTreeMap::new(),
+        &[case("548057")],
+    );
+    assert_eq!(first, second);
+    assert!(
+        first.contains("thread 'main' panicked at src/main_go.rs:20:5:"),
+        "{first}"
+    );
+    assert!(!first.contains("505005"), "{first}");
+}
+
+/// Issue #75: what `without_thread_ids` takes out and what it leaves, and
+/// its time on a worst shape (n = 2000).
+#[test]
+fn panic_lines_lose_only_their_thread_id() {
+    let cases = [
+        (
+            "thread 'main' (505005) panicked at src/main_go.rs:20:5:\nboom\n",
+            "thread 'main' panicked at src/main_go.rs:20:5:\nboom\n",
+        ),
+        (
+            "thread '<unnamed>' (7) panicked at x.rs:1:1:",
+            "thread '<unnamed>' panicked at x.rs:1:1:",
+        ),
+        // Not a panic line: left as it is.
+        ("thread 'main' (12) exited", "thread 'main' (12) exited"),
+        ("thread 'main' () panicked", "thread 'main' () panicked"),
+        ("thread 'main' (1a) panicked", "thread 'main' (1a) panicked"),
+        (
+            "thread 'ma\nin' (1) panicked",
+            "thread 'ma\nin' (1) panicked",
+        ),
+        ("thread 'main", "thread 'main"),
+        ("thread '", "thread '"),
+        // A program's own output that looks like one is changed too; the
+        // expected side has no Rust thread ids, so nothing is lost there.
+        (
+            "a thread 'x' (1) panicked, thread 'y' (22) panicked",
+            "a thread 'x' panicked, thread 'y' panicked",
+        ),
+        (
+            "스레드 thread '한' (3) panicked",
+            "스레드 thread '한' panicked",
+        ),
+    ];
+    for (text, want) in cases {
+        assert_eq!(prompt::without_thread_ids(text), want, "{text:?}");
+    }
+    // 2000 panic lines, 2000 openings without an end on one line, and a
+    // name that runs to the end: well under a second.
+    let started = std::time::Instant::now();
+    let lines = "thread 'main' (123456789) panicked at a.rs:1:1:\n".repeat(2000);
+    let opened = "thread '".repeat(2000);
+    let long = format!("thread '{}", "x".repeat(200_000));
+    let got = prompt::without_thread_ids(&lines);
+    assert_eq!(got, "thread 'main' panicked at a.rs:1:1:\n".repeat(2000));
+    assert_eq!(prompt::without_thread_ids(&opened), opened);
+    assert_eq!(prompt::without_thread_ids(&long), long);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
 }
 
 fn write_project(dir: &Path, files: &[(&str, &str)]) {

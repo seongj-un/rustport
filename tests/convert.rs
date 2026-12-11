@@ -954,7 +954,21 @@ fn go_constructs_outside_the_range_stop_before_any_model_call() {
     fs::write(project.join("src/go.mod"), "module spin\n\ngo 1.27\n").unwrap();
     fs::write(
         project.join("src/main.go"),
-        "package main\n\nimport (\n\t\"fmt\"\n\t\"os\"\n)\n\nfunc main() {\n\tdone := 0\n\tgo func() { done++ }()\n\t_ = os.Remove(\"x\")\n\tfmt.Println(done)\n}\n",
+        r#"package main
+
+import (
+	"fmt"
+	"os"
+)
+
+func main() {
+	done := 0
+	go func() { done++ }()
+	_ = os.Remove("x")
+	fmt.Println(done)
+	fmt.Println(os.Getpagesize() > 0)
+}
+"#,
     )
     .unwrap();
     let replay = dir.path().join("empty-replay");
@@ -995,7 +1009,7 @@ fn go_constructs_outside_the_range_stop_before_any_model_call() {
             .collect()
     };
     let go = listed("go_outside_range");
-    assert_eq!(go.len(), 1, "{go:?}");
+    assert_eq!(go.len(), 2, "{go:?}");
     assert!(go[0].starts_with("main.go:10: goroutine"), "{go:?}");
     let files = listed("file_operations_outside_v1");
     assert_eq!(files.len(), 1, "{files:?}");
@@ -1003,6 +1017,25 @@ fn go_constructs_outside_the_range_stop_before_any_model_call() {
         files[0].starts_with("main.go:11: file operation outside the v1 range"),
         "{files:?}"
     );
+    // Issue #76: a standard function the runtime lacks is a Go entry with
+    // the Go reason only, not also the C runtime's, and listed once.
+    assert!(
+        go[1].starts_with(
+            "main.go:13: standard library function outside the v1 runtime (os.Getpagesize)"
+        ),
+        "{go:?}"
+    );
+    assert!(report.get("std_functions_outside_v1").is_none(), "{report}");
+    assert_eq!(
+        report["stopped"],
+        "v1에서 옮기지 못하는 파일 작업이 있어 모델을 부르지 않고 멈췄습니다(파일 지우기, 이름 바꾸기, 복사 등은 v1 범위 밖); Go 변환 범위 밖 구문이 있어 모델을 부르지 않고 멈췄습니다(고루틴, 채널, 런타임에 없는 패키지와 함수, 뼈대가 둘 수 없는 패키지 변수 등, docs/convert-go.md)"
+    );
+    assert_eq!(
+        stdout.matches("범위 밖  main.go:13:").count(),
+        1,
+        "{stdout}"
+    );
+    assert!(!stdout.contains("docs/convert-c.md"), "{stdout}");
 }
 
 /// The recorded real conversion of the Go sample (stage 4B): replayed, it

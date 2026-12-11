@@ -690,6 +690,28 @@ func pairs(name string, kv [][2]string) {
 	p("];\n\n")
 }
 
+// convTables: Go's conversions of a float to each integer type, at the
+// edges of every width, past them, NaN and the infinities (issue #77).
+func convTables() {
+	vals := []float64{math.NaN(), math.Inf(1), math.Inf(-1), math.Copysign(0, -1), 0.5, -0.5, 2.5, -2.5, -1,
+		127.9, 128, -128.5, -129, 255.9, 256, 300, 32767.5, 32768, -32769, 65535, 65536,
+		2147483647.9, 2147483648, -2147483648.5, -2147483649, 3e9, -3e9, 4294967295.5, 4294967296, 1e10, -1e10,
+		9.2e18, 9223372036854774784, 9223372036854775807, -9223372036854775808, -9223372036854777856, -9.3e18,
+		1.7e19, 18446744073709549568, 18446744073709551615, 1.9e19, 1e20, -1e20, math.MaxFloat64,
+		math.SmallestNonzeroFloat64}
+	p("/// (x, whether x is a float32, then Go's int64(x), int32, int16, int8, uint64,\n")
+	p("/// uint32, uint16 and uint8 of it) on %s/%s.\n", runtime.GOOS, runtime.GOARCH)
+	p("pub const FLOAT_TO_INT: &[(f64, bool, i64, i32, i16, i8, u64, u32, u16, u8)] = &[\n")
+	for _, f := range vals {
+		p("    (%s, false, %d, %d, %d, %d, %d, %d, %d, %d),\n", rf(f),
+			int64(f), int32(f), int16(f), int8(f), uint64(f), uint32(f), uint16(f), uint8(f))
+		g := float32(f)
+		p("    (%s, true, %d, %d, %d, %d, %d, %d, %d, %d),\n", rf(float64(g)),
+			int64(g), int32(g), int16(g), int8(g), uint64(g), uint32(g), uint16(g), uint8(g))
+	}
+	p("];\n\n")
+}
+
 func errorTables() {
 	var kv [][2]string
 	add := func(k string, v any) { kv = append(kv, [2]string{k, fmt.Sprint(v)}) }
@@ -962,5 +984,6 @@ func main() {
 	osTables()
 	mathTables()
 	sortTables()
+	convTables()
 	out.Flush()
 }
