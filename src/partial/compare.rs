@@ -180,18 +180,16 @@ pub fn build(
     let tmp = work.path().join("tmp");
     fs::create_dir(&tmp)
         .map_err(|e| Error::failed(format!("임시 폴더를 만들지 못했습니다: {e}")))?;
-    // The bind crate's `Cargo.lock` is the rules' template and is compared
-    // with it below like its other files; the core's is not used (a path
-    // dependency of the bind crate).
-    for (part, skipped) in [
-        ("core", &["target", ".git", "Cargo.lock"][..]),
-        ("bind", &["target", ".git"][..]),
-    ] {
+    // `copy_tree` skips top folders only: every file is copied. The bind
+    // crate's `Cargo.lock` is the rules' template and is compared with it
+    // below like its other files; a core's lock is not used (the core is a
+    // path dependency of the bind crate).
+    for part in ["core", "bind"] {
         fsutil::copy_tree(
             &partial.join(part),
             &work.path().join(part),
             TREE_LIMITS,
-            skipped,
+            &["target", ".git"],
         )
         .map_err(|e| Error::failed(format!("{part} 크레이트를 복사하지 못했습니다: {e}")))?;
     }
