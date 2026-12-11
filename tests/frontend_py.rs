@@ -782,7 +782,22 @@ def outer() -> None:
 
 def make(c: Config) -> None:
     type(c).MODE = 3
+
+
+from app.pick import Config as Picked
+
+
+def pick() -> None:
+    Picked.MODE = 7
 "#,
+    )
+    .unwrap();
+    // The last import of a name is the one a module re-exports: `Config`
+    // in app/pick.py is the class (issue #86: one import map per file).
+    fs::write(dir.path().join("app/plain.py"), "Config = {\"MODE\": 1}\n").unwrap();
+    fs::write(
+        dir.path().join("app/pick.py"),
+        "from app.plain import Config\nfrom app.klass import Config\n",
     )
     .unwrap();
     let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
@@ -805,6 +820,7 @@ def make(c: Config) -> None:
             ("main.py", 15, class_store),
             ("main.py", 24, class_store),
             ("main.py", 30, through),
+            ("main.py", 37, class_store),
         ]
     );
 }
