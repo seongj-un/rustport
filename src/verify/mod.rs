@@ -1399,4 +1399,31 @@ mod tests {
             assert!(why.contains(reason.as_str()), "{why}");
         }
     }
+
+    /// Issue #75: the case output a fix prompt quotes is the same whatever
+    /// thread id the panic line had, for a short text cut at
+    /// FEEDBACK_OUTPUT_CHARS and for the lines around a long text's first
+    /// difference.
+    #[test]
+    fn case_output_windows_do_not_depend_on_thread_ids() {
+        let short = |id: &str| {
+            format!(
+                "thread 'main' ({id}) panicked at src/main_go.rs:20:5:\n{}",
+                "x".repeat(FEEDBACK_OUTPUT_CHARS - 50)
+            )
+        };
+        let a = window(short("7").as_bytes(), None);
+        assert_eq!(a, window(short("123456789012").as_bytes(), None));
+        assert!(a.starts_with("thread 'main' panicked at"), "{a}");
+        let long = |id: &str| {
+            let mut text = "ok\n".repeat(100);
+            text.push_str(&format!(
+                "thread 'main' ({id}) panicked at a.rs:1:1:\nboom\n"
+            ));
+            text
+        };
+        let a = window(long("7").as_bytes(), Some(100));
+        assert_eq!(a, window(long("505005").as_bytes(), Some(100)));
+        assert!(a.contains("thread 'main' panicked at a.rs"), "{a}");
+    }
 }
