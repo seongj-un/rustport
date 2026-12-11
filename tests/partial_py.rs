@@ -809,6 +809,27 @@ def ratio(a, b):
     assert_eq!(lookup["different"], 0, "{lookup}");
     assert_eq!(lookup["fallbacks"], serde_json::json!({"panic": 1}));
     assert_eq!(lookup["core_different"], 1, "{lookup}");
+
+    // The comparison reads the class and `args`, not the message alone: a
+    // recording with other `args`, or another class with the same name in
+    // another module, is a difference.
+    let raised = |class: &str, arg: &str| {
+        serde_json::json!({"args": [["str", "x"], ["int", "3"]], "raised": [
+            class,
+            "line 3: not a number",
+            ["tuple", [["str", arg]]],
+        ]})
+    };
+    let tampered = serde_json::json!({
+        "calls": {"calc.py:parse": [
+            raised("errors.ParseError", "line 4: not a number"),
+            raised("other.ParseError", "line 3: not a number"),
+        ]},
+        "keyword_only": {},
+    });
+    let parse = function_report(dir.path(), tampered, "calc.py:parse");
+    assert_eq!(parse["different"], 2, "{parse}");
+    assert_eq!(parse["original_differs"], 2, "{parse}");
 }
 
 /// The default expressions of a linked function run once, as in the
