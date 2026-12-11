@@ -426,10 +426,12 @@ pub fn compare_partial(options: &PartialCompareOptions) -> Result<bool, Error> {
         .collect();
     let functions = compare_calls(&linked, &hooks_dir, &calls, &keyword_only)?;
     let passed = results.iter().filter(|r| r.status == Status::Pass).count();
+    // The linked function against the original, and the core alone where
+    // it raised or panicked while the original returned (the linking code
+    // hides that by going back to the original; the core is still wrong).
     let different: u64 = functions
         .values()
-        // A Rust panic other than a fallback is a different outcome there.
-        .map(|f| f["different"].as_u64().unwrap_or(0))
+        .map(|f| f["different"].as_u64().unwrap_or(0) + f["core_different"].as_u64().unwrap_or(0))
         .sum();
     // Calls that went back to the original, by reason, over every case.
     let mut fallback_reasons: BTreeMap<String, u64> = BTreeMap::new();
@@ -699,14 +701,20 @@ fn print_report(results: &[CaseResult], functions: &BTreeMap<String, Value>) {
             "0".to_string()
         };
         say!(
-            "함수 {}: 호출 {}개 중 같음 {}, 다름 {}, 원본으로 되돌아감 {back}, 기록할 수 없음 {}",
+            "함수 {}: 호출 {}개 중 같음 {}, 다름 {}, 원본으로 되돌아감 {back}, 기록할 수 없음 {}, core만 다름 {}",
             escape_controls(id),
             n("calls"),
             n("same"),
             n("different"),
-            n("unusable")
+            n("unusable"),
+            n("core_different")
         );
-        for shown in f["shown"].as_array().into_iter().flatten() {
+        for shown in f["shown"]
+            .as_array()
+            .into_iter()
+            .chain(f["core_shown"].as_array())
+            .flatten()
+        {
             say!("      {}", escape_controls(&shown.to_string()));
         }
         if let Some(bench) = f.get("bench") {

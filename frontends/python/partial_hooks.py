@@ -15,8 +15,9 @@ folder, the working folder stays) and, at exit, writes a JSON record to
   outside i64 (inside lists, tuples, dicts and sets too).
 - `capture`: for the functions <ids> names (`file.py:qualname`, comma
   separated), the arguments of each call and its result or exception, as
-  typed values (`["int", "12"]`, `["str", "a"]`, `["list", [...]]`), at
-  most MAX_CALLS calls per function.
+  typed values (`["int", "12"]`, `["str", "a"]`, `["list", [...]]`; an
+  exception as its class, `str()` and `args`), at most MAX_CALLS calls
+  per function.
 - `run`: the program as it is, with a place the linking code of a partial
   conversion counts the calls that went back to the original Python
   function (`sys._rustport_fallbacks`).
@@ -43,13 +44,18 @@ class Unencodable(Exception):
     pass
 
 
-def encode(value, budget, depth=0):
+def encode(value, budget, depth=0, lenient=False):
     """`value` as a typed JSON value; raises Unencodable for any other
-    type, a deeper nesting or more items than `budget` allows."""
+    type (`lenient`: writes `["other", "module.Class"]` for it, as
+    partial_calls.py does), a deeper nesting or more items than `budget`
+    allows."""
     budget[0] -= 1
     if budget[0] < 0 or depth > MAX_DEPTH:
         raise Unencodable("too large")
     kind = type(value)
+    if lenient and value is not None and kind not in (bool, int, float, str, bytes, list, tuple,
+                                                      set, frozenset, dict):
+        return ["other", f"{kind.__module__}.{kind.__qualname__}"]
     if value is None:
         return ["none"]
     if kind is bool:
@@ -63,10 +69,23 @@ def encode(value, budget, depth=0):
     if kind is bytes:
         return ["bytes", value.hex()]
     if kind in (list, tuple, set, frozenset):
-        return [kind.__name__, [encode(v, budget, depth + 1) for v in value]]
+        return [kind.__name__, [encode(v, budget, depth + 1, lenient) for v in value]]
     if kind is dict:
-        return ["dict", [[encode(k, budget, depth + 1), encode(v, budget, depth + 1)] for k, v in value.items()]]
+        return ["dict", [[encode(k, budget, depth + 1, lenient), encode(v, budget, depth + 1, lenient)]
+                         for k, v in value.items()]]
     raise Unencodable(f"{kind.__module__}.{kind.__qualname__}")
+
+
+def raised(exception):
+    """An exception as the function comparison compares it: its class
+    (module and qualified name), `str()` and `args` (None when they are
+    too large to write)."""
+    kind = type(exception)
+    try:
+        args = encode(exception.args, [MAX_ITEMS], lenient=True)
+    except Unencodable:
+        args = None
+    return [f"{kind.__module__}.{kind.__qualname__}", str(exception), args]
 
 
 def has_wide_int(value, budget, depth=0):
@@ -214,7 +233,7 @@ def monitored(project, record_path, selected, mode):
         stack = pending.get(code)
         entry = stack.pop() if stack else None
         if entry is not None:
-            entry["raised"] = [type(exception).__name__, str(exception)]
+            entry["raised"] = raised(exception)
             calls[key].append(entry)
         return None
 

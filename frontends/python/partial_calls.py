@@ -4,14 +4,18 @@
     python3 -I -B partial_calls.py <linked copy> <calls.json> <seconds>
 
 <calls.json> holds the calls `partial_hooks.py capture` recorded while the
-cases ran the original: per function (`file.py:name`) the arguments of each
-call and its result or exception. For every call this gives the same
-arguments to the Rust function of the linked copy (`_rustport_ext.<name>`)
-and compares what comes back with the recorded result; then it times the
-original function (`_rustport_orig_<name>`, the same code as before) and the
-linked function (through the linking code and the boundary) on the recorded
-calls, each for about <seconds>. The answer is one JSON object on stdout;
-what the project prints goes to stderr.
+cases ran the original (`calls`: per function, `file.py:name`, the
+arguments of each call and its result or exception) and the keyword-only
+parameters of each function (`keyword_only`). For every call this gives
+the same arguments to the linked function (through the linking code, as
+the program calls it) and compares what comes back with the recorded
+result, an exception by its class, `str()` and `args`; then it calls the
+Rust function alone (`_rustport_ext.<name>`) and counts where it raised or
+panicked while the original returned (`core_different`: the linking code
+hides it by going back to the original). Last it times the original
+function (`_rustport_orig_<name>`, the same code as before) and the linked
+function on the recorded calls, each for about <seconds>. The answer is one
+JSON object on stdout; what the project prints goes to stderr.
 """
 
 import importlib
@@ -96,19 +100,38 @@ def call_with(function, args, keywords):
     return function(*args[:n], **dict(zip(keywords, args[n:])))
 
 
+def raised(exception):
+    """As `partial_hooks.py` records it: class, `str()`, `args`."""
+    kind = type(exception)
+    return [f"{kind.__module__}.{kind.__qualname__}", str(exception), encode(exception.args)]
+
+
 def outcome_of(function, args, keywords):
     try:
         return {"result": encode(call_with(function, args, keywords))}
     except Exception as e:  # noqa: BLE001 - the function's own exception
-        return {"raised": [type(e).__name__, str(e)]}
+        return {"raised": raised(e)}
+
+
+def same(got, expected):
+    """Whether two outcomes match: the same value, or an exception of the
+    same class with the same `str()` and `args` (`args` only when both
+    were written; the recording leaves out very large ones)."""
+    if "result" in expected or "result" in got:
+        return got == expected
+    a, b = got["raised"], expected["raised"]
+    if a[:2] != b[:2]:
+        return False
+    return a[2] is None or b[2] is None or canonical(a[2]) == canonical(b[2])
 
 
 def rust_outcome(rust, args):
+    """The extension called directly (not through the linking code)."""
     status, value = rust(*args)
     if status == 0:
         return {"result": encode(value)}
     if status == 1:
-        return {"raised": [value[0], value[1]]}
+        return {"rust_raised": [value[0], value[1]]}
     if status == 2:
         return {"fallback": value}
     return {"panic": value}
@@ -162,32 +185,44 @@ def main(argv):
         linked = getattr(module, name)
         keywords = tuple(given.get("keyword_only", {}).get(key, []))
         report = {"calls": 0, "same": 0, "different": 0, "shown": [], "fallbacks": {},
-                  "unusable": 0, "original_differs": 0}
+                  "unusable": 0, "original_differs": 0, "core_different": 0, "core_shown": []}
         usable = []
-        for call in recorded[key]:
-            if "unencodable" in call or "args" not in call:
+        for entry in recorded[key]:
+            if "unencodable" in entry or "args" not in entry:
                 report["unusable"] += 1
                 continue
             report["calls"] += 1
-            expected = ({"result": canonical(call["result"])} if "result" in call
-                        else {"raised": call["raised"]})
-            again = outcome_of(original, [decode(a) for a in call["args"]], keywords)
-            if again != expected:
+            expected = ({"result": canonical(entry["result"])} if "result" in entry
+                        else {"raised": entry["raised"]})
+            args = [decode(a) for a in entry["args"]]
+            if not same(outcome_of(original, args, keywords), expected):
                 report["original_differs"] += 1
-            got = rust_outcome(rust, [decode(a) for a in call["args"]])
-            # Timed as the program runs them, going back to the original too.
-            usable.append([decode(a) for a in call["args"]])
-            if "fallback" in got:
-                why = got["fallback"]
-                report["fallbacks"][why] = report["fallbacks"].get(why, 0) + 1
-                continue
-            if got == expected:
+            # The linked function, as the program calls it (the linking
+            # code counts where it went back to the original, and why).
+            counts = {}
+            setattr(sys, "_rustport_fallbacks", counts)
+            got = outcome_of(linked, [decode(a) for a in entry["args"]], keywords)
+            delattr(sys, "_rustport_fallbacks")
+            for why, n in counts.get(key, {}).items():
+                report["fallbacks"][why] = report["fallbacks"].get(why, 0) + n
+            usable.append(args)
+            if same(got, expected):
                 report["same"] += 1
             else:
                 report["different"] += 1
                 if len(report["shown"]) < SHOWN:
-                    report["shown"].append({"args": short(call["args"]), "expected": short(expected),
-                                            "rust": short(got)})
+                    report["shown"].append({"args": short(entry["args"]), "expected": short(expected),
+                                            "linked": short(got)})
+                continue
+            # The core alone: an exception or a panic where the original
+            # returned is hidden by going back to the original, but it is
+            # the core that is wrong (what a model fixes in 5B).
+            core = rust_outcome(rust, [decode(a) for a in entry["args"]])
+            if "result" in expected and ("rust_raised" in core or "panic" in core):
+                report["core_different"] += 1
+                if len(report["core_shown"]) < SHOWN:
+                    report["core_shown"].append({"args": short(entry["args"]), "expected": short(expected),
+                                                 "rust": short(core)})
         if usable and seconds > 0:
             original_s, original_rounds = timed(original, usable, keywords, seconds)
             linked_s, linked_rounds = timed(linked, usable, keywords, seconds)

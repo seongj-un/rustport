@@ -256,9 +256,18 @@ fn the_reference_partial_conversion_passes_every_case() {
     assert_eq!(report["passed"], 15, "{report}");
     assert_eq!(
         report["fallback_reasons"],
-        serde_json::json!({"int-range": 2, "type": 5})
+        serde_json::json!({"exception": 2, "int-range": 2, "type": 5})
     );
     let case = |name: &str| cases.iter().find(|c| c["name"] == name).unwrap();
+    // The core's ValueError goes back to the original, which raises its own.
+    assert_eq!(
+        case("bad-max")["fallbacks"],
+        serde_json::json!({"textcore.py:near_pairs": {"exception": 1}})
+    );
+    assert_eq!(
+        case("fingerprint-zero-modulus")["fallbacks"],
+        serde_json::json!({"textcore.py:fingerprint": {"exception": 1}})
+    );
     assert_eq!(
         case("fingerprint-wide-modulus")["fallbacks"],
         serde_json::json!({"textcore.py:fingerprint": {"int-range": 1}})
@@ -274,6 +283,7 @@ fn the_reference_partial_conversion_passes_every_case() {
     assert_eq!(functions.len(), 4);
     for (id, f) in functions {
         assert_eq!(f["different"], 0, "{id}: {f}");
+        assert_eq!(f["core_different"], 0, "{id}: {f}");
         assert_eq!(f["original_differs"], 0, "{id}: {f}");
         assert!(f["same"].as_u64().unwrap() > 0, "{id}: {f}");
         assert!(f["bench"]["rust_us"].as_f64().unwrap() > 0.0, "{id}: {f}");
@@ -539,6 +549,124 @@ fn keyword_only_parameters_go_back_by_name() {
         report["bench"]["rust_us"].as_f64().unwrap() > 0.0,
         "{report}"
     );
+}
+
+/// An exception or a panic of the Rust code goes back to the original
+/// function (Momus's and Argus's reviews of PR #84), so the caller sees
+/// the original's own exception: another module's class with its
+/// attribute, a `KeyError` with its key as `args`, an implicit
+/// `ZeroDivisionError` that `except Exception` catches. Nothing the Rust
+/// answer names is imported (`this.Zen`, `tabnanny.NannyNag`). The
+/// function comparison runs the linked function and compares the class,
+/// `str()` and `args`, and counts where the core alone raised or panicked
+/// while the original returned.
+#[test]
+fn rust_exceptions_and_panics_go_back_to_the_original() {
+    let errors = "class ParseError(ValueError):\n    def __init__(self, line, message):\n        super().__init__(f\"line {line}: {message}\")\n        self.line = line\n";
+    let calc = r#"import errors
+
+
+def parse(line: str, n: int) -> int:
+    if not line.isdigit():
+        raise errors.ParseError(n, "not a number")
+    return int(line)
+
+
+def lookup(table: dict[str, int], key: str) -> int:
+    return table[key]
+
+
+def ratio(a: int, b: int) -> float:
+    return a / b
+"#;
+    let main = r#"import sys
+
+import calc
+import errors
+
+for line in ["12", "x"]:
+    try:
+        print(calc.parse(line, 3))
+    except errors.ParseError as e:
+        print(type(e).__name__, e, e.args, e.line)
+try:
+    calc.lookup({"a": 1}, "zz")
+except LookupError as e:
+    print(type(e).__name__, repr(str(e)), e.args)
+try:
+    calc.ratio(1, 0)
+except Exception as e:
+    print(type(e).__name__, e)
+print(calc.lookup({"a": 1}, "a"), calc.ratio(1, 4))
+print(sorted(m for m in ("this", "tabnanny") if m in sys.modules))
+"#;
+    let stand_in = r#"def parse(line, n):
+    if line.isdigit():
+        return (0, int(line))
+    return (1, ("this.Zen", "line 3: not a number"))
+
+
+def lookup(table, key):
+    return (3, "called `Option::unwrap()` on a `None` value")
+
+
+def ratio(a, b):
+    if b == 0:
+        return (1, ("tabnanny.NannyNag", "division by zero"))
+    return (0, a / b)
+"#;
+    let function = |name: &str, params: &[&str]| {
+        serde_json::json!({
+            "id": format!("calc.py:{name}"),
+            "name": name,
+            "params": params,
+            "keyword_only": [],
+        })
+    };
+    let (dir, original, linked) = link_with_stand_in(
+        &[("errors.py", errors), ("calc.py", calc), ("main.py", main)],
+        serde_json::json!([
+            function("parse", &["line", "n"]),
+            function("lookup", &["table", "key"]),
+            function("ratio", &["a", "b"]),
+        ]),
+        stand_in,
+    );
+    assert_eq!(
+        original,
+        "exit Some(0)\n12\nParseError line 3: not a number ('line 3: not a number',) 3\nKeyError \"'zz'\" ('zz',)\nZeroDivisionError division by zero\n1 0.25\n[]\n"
+    );
+    assert_eq!(linked, original);
+    let linked_text = fs::read_to_string(dir.path().join("linked/calc.py")).unwrap();
+    assert!(!linked_text.contains("__import__"), "{linked_text}");
+
+    let given = serde_json::json!({
+        "calls": {
+            "calc.py:parse": [
+                {"args": [["str", "x"], ["int", "3"]], "raised": [
+                    "errors.ParseError",
+                    "line 3: not a number",
+                    ["tuple", [["str", "line 3: not a number"]]],
+                ]},
+                {"args": [["str", "12"], ["int", "3"]], "result": ["int", "12"]},
+            ],
+            "calc.py:lookup": [
+                {"args": [["dict", [[["str", "a"], ["int", "1"]]]], ["str", "a"]], "result": ["int", "1"]},
+            ],
+        },
+        "keyword_only": {},
+    });
+    let parse = function_report(dir.path(), given.clone(), "calc.py:parse");
+    assert_eq!(parse["calls"], 2, "{parse}");
+    assert_eq!(parse["same"], 2, "{parse}");
+    assert_eq!(parse["different"], 0, "{parse}");
+    assert_eq!(parse["core_different"], 0, "{parse}");
+    assert_eq!(parse["fallbacks"], serde_json::json!({"exception": 1}));
+    let lookup = function_report(dir.path(), given, "calc.py:lookup");
+    assert_eq!(lookup["same"], 1, "{lookup}");
+    assert_eq!(lookup["different"], 0, "{lookup}");
+    assert_eq!(lookup["fallbacks"], serde_json::json!({"panic": 1}));
+    assert_eq!(lookup["core_different"], 1, "{lookup}");
 }
 
 /// `partial_link.py` rewrites 2000 chosen functions of one module in

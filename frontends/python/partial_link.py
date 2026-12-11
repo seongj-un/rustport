@@ -7,8 +7,9 @@ every module the plan names. Each selected function keeps its decorators,
 signature and docstring; its body becomes one call into the Rust extension
 module next to the file (`_rustport_<module>.abi3.so`), and the original
 function stays beside it as `_rustport_orig_<name>`, which the call goes
-back to when a value cannot cross (an `int` beyond i64, another type) and
-which the function comparison measures. Nothing else in the file changes.
+back to when a value cannot cross (an `int` beyond i64, another type) or
+the Rust code ends in an exception or a panic, and which the function
+comparison measures. Nothing else in the file changes.
 
 The plan: {"modules": [{"file": "textcore.py", "extension":
 "_rustport_textcore", "functions": [{"id": "textcore.py:near_pairs",
@@ -25,7 +26,6 @@ import sys
 
 PREAMBLE = '''\
 # ---- rustport partial conversion: linking code (docs/partial.md) ----
-import builtins as _rustport_builtins
 import sys as _rustport_sys
 
 if __package__:
@@ -38,31 +38,20 @@ def _rustport_call(_key, _rust, _original, _keywords, *_args):
     _status, _value = _rust(*_args)
     if _status == 0:
         return _value
-    if _status == 1:
-        raise _rustport_exception(_original, _value[0], _value[1]) from None
-    if _status == 2:
-        _counts = getattr(_rustport_sys, "_rustport_fallbacks", None)
-        if _counts is not None:
-            _why = _counts.setdefault(_key, {{}})
-            _why[_value] = _why.get(_value, 0) + 1
-        if not _keywords:
-            return _original(*_args)
-        _n = len(_args) - len(_keywords)
-        return _original(*_args[:_n], **dict(zip(_keywords, _args[_n:])))
-    raise SystemError("rustport: the Rust code of " + _key + " stopped: " + _value)
-
-
-def _rustport_exception(_original, _class, _message):
-    _module, _, _name = _class.rpartition(".")
-    if _module:
-        _found = getattr(__import__(_module), _name, None)
-    else:
-        _found = _original.__globals__.get(_name, getattr(_rustport_builtins, _name, None))
-    if not (isinstance(_found, type) and issubclass(_found, BaseException)):
-        return SystemError("rustport: unknown exception class " + _class + ": " + _message)
-    _exc = _found.__new__(_found)
-    BaseException.__init__(_exc, _message)
-    return _exc
+    # Anything else runs the original Python function: a value that did
+    # not cross (2), an exception (1) or a panic (3) of the Rust code. The
+    # chosen functions change nothing outside, so the original's own
+    # result or exception (its class, args and attributes) comes out; the
+    # Rust answer is not read (no name in it is looked up or imported).
+    _counts = getattr(_rustport_sys, "_rustport_fallbacks", None)
+    if _counts is not None:
+        _why = _value if _status == 2 else "exception" if _status == 1 else "panic"
+        _per = _counts.setdefault(_key, {{}})
+        _per[_why] = _per.get(_why, 0) + 1
+    if not _keywords:
+        return _original(*_args)
+    _n = len(_args) - len(_keywords)
+    return _original(*_args[:_n], **dict(zip(_keywords, _args[_n:])))
 # ---- end of the linking code ----
 
 
