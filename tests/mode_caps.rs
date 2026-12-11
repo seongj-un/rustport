@@ -432,3 +432,217 @@ fn python_folders_past_the_originals_bits_fail_and_defaults_pass() {
     let modes = fs::read_to_string(sample.join("cases/good/expected/modes.json")).unwrap();
     assert!(modes.contains("\"out/\": \"0750\""), "{modes}");
 }
+
+/// A sample in `root/<name>` of language `lang` (`ts`, `python`) with one
+/// case `good` (with its `inputs`), recorded.
+fn one_case_sample(
+    root: &Path,
+    name: &str,
+    lang: &str,
+    run: &str,
+    file: &str,
+    text: &str,
+    inputs: &[(&str, &str)],
+) -> PathBuf {
+    let sample = root.join(name);
+    write(
+        &sample.join("sample.toml"),
+        &format!(
+            "name = \"{name}\"\nlang = \"{lang}\"\ndescription = \"test sample\"\n\n[original]\nrun = {run}\n\n[rust]\nbin = \"{name}\"\n"
+        ),
+    );
+    write(&sample.join("src").join(file), text);
+    write(&sample.join("cases/good/case.toml"), "args = [\"good\"]\n");
+    for (path, text) in inputs {
+        write(&sample.join("cases/good/input").join(path), text);
+    }
+    record_ok(&sample);
+    sample
+}
+
+const TS_RUN: &str = "[\"node\", \"--disable-warning=ExperimentalWarning\", \"{src}/main.ts\"]";
+
+/// Issue #72, Momus's review of PR #70: a loop's variable takes every
+/// element, so its bound is not the default for a declaration without a
+/// value (0o666, below the 0755 file this makes).
+const TS_LOOP: &str = r#"import { mkdirSync, writeFileSync } from "node:fs";
+
+const shape = process.argv[2] ?? "good";
+mkdirSync("out", { recursive: true, mode: 0o755 });
+for (const mode of [0o755, 0o644]) {
+  writeFileSync(`out/${shape}-${mode.toString(8)}.txt`, "x\n", { mode });
+}
+console.log(`saved ${shape}`);
+"#;
+
+const TS_LOOP_ANSWER: &str = r#"use crate::js;
+
+pub fn module_init() {
+    let args = js::argv();
+    let shape = args.get(2).cloned().unwrap_or_else(|| "good".to_string());
+    if let Err(e) = js::rt_mkdir("out", true, Some(0o755)) {
+        eprintln!("{e}");
+        js::set_exit_code(1);
+        return;
+    }
+    for mode in [0o755u32, 0o644] {
+        if let Err(e) = js::rt_write_file(&format!("out/{shape}-{mode:o}.txt"), "x\n", Some(mode)) {
+            eprintln!("{e}");
+            js::set_exit_code(1);
+            return;
+        }
+    }
+    println!("saved {shape}");
+}
+"#;
+
+/// Issue #72, Momus's review of PR #70: a parameter that shadows a module
+/// constant of its name (`mode = 0o700` beside `def make(d, mode=0o755)`)
+/// leaves the constant out, so the folder's bound is not 0o700.
+const PY_SHADOW: &str = r#"import sys
+from pathlib import Path
+
+mode = 0o700
+
+
+def make(d, mode=0o755):
+    Path(d).mkdir(mode=mode)
+
+
+shape = sys.argv[1] if len(sys.argv) > 1 else "good"
+make("out")
+print("saved", shape)
+"#;
+
+const PY_SHADOW_ANSWER: &str = r#"use crate::py;
+
+pub fn make(d: &str, mode: Option<i64>) -> Result<(), py::PyErr> {
+    py::Path::new(d).rt_mkdir(false, false, Some(mode.unwrap_or(0o755) as u32))
+}
+
+pub fn module_init() {
+    let args = py::sys::argv();
+    let shape = args.get(1).cloned().unwrap_or_else(|| "good".to_string());
+    if let Err(e) = make("out", None) {
+        eprintln!("{e}");
+        py::sys::exit(1);
+    }
+    println!("saved {shape}");
+}
+"#;
+
+#[test]
+fn the_reviews_originals_pass_with_the_right_answer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sample = one_case_sample(tmp.path(), "loopts", "ts", TS_RUN, "main.ts", TS_LOOP, &[]);
+    let modes = fs::read_to_string(sample.join("cases/good/expected/modes.json")).unwrap();
+    assert!(modes.contains("\"out/good-755.txt\": \"0755\""), "{modes}");
+    let (krate, main) = crate_with(&sample, tmp.path(), "main_ts.rs", TS_LOOP_ANSWER);
+    assert!(
+        main.contains("fn main() {\n    js::seal_mode_caps(None, Some(0o755));\n"),
+        "{main}"
+    );
+    let (cases, text) = compare(&sample, &krate);
+    assert_passes(&cases, "good");
+    assert!(text.contains("1/1"), "{text}");
+
+    let sample = one_case_sample(
+        tmp.path(),
+        "shadowpy",
+        "python",
+        "[\"python3\", \"-B\", \"{src}/main.py\"]",
+        "main.py",
+        PY_SHADOW,
+        &[],
+    );
+    let modes = fs::read_to_string(sample.join("cases/good/expected/modes.json")).unwrap();
+    assert!(modes.contains("\"out/\": \"0755\""), "{modes}");
+    let (krate, main) = crate_with(&sample, tmp.path(), "main_py.rs", PY_SHADOW_ANSWER);
+    assert!(
+        main.contains("fn main() {\n    py::seal_mode_caps(None);\n"),
+        "{main}"
+    );
+    let (cases, _) = compare(&sample, &krate);
+    assert_passes(&cases, "good");
+}
+
+/// Issue #72's safety net: when a recorded case made something with a bit
+/// the computed cap lacks (here a hand-edited `modes.json`, as a frontend
+/// that counted too few bits would leave), `convert` lifts that kind's cap
+/// before sealing it, says so, and goes on. A case's own input file the
+/// original rewrites keeps the input's bits (0644, past the 0o600 cap):
+/// no call gave them, so it lifts nothing.
+#[test]
+fn convert_lifts_a_cap_a_recorded_case_passes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sample = one_case_sample(
+        tmp.path(),
+        "liftts",
+        "ts",
+        TS_RUN,
+        "main.ts",
+        "import { writeFileSync } from \"node:fs\";\n\nwriteFileSync(\"out.txt\", \"x\\n\", { mode: 0o600 });\nwriteFileSync(\"keep.txt\", \"y\\n\", { mode: 0o600 });\nconsole.log(\"saved\");\n",
+        &[("keep.txt", "x\n")],
+    );
+    let modes = sample.join("cases/good/expected/modes.json");
+    let recorded = fs::read_to_string(&modes).unwrap();
+    assert!(
+        recorded.contains("\"keep.txt\": \"0644\"") && recorded.contains("\"out.txt\": \"0600\""),
+        "{recorded}"
+    );
+    let out = tmp.path().join("skeleton");
+    let run = |out: &Path| {
+        rustport()
+            .arg("convert")
+            .arg(&sample)
+            .arg("--skeleton-only")
+            .arg("--out")
+            .arg(out)
+            .arg("--target-dir")
+            .arg(shared_target("mode-caps"))
+            .output()
+            .unwrap()
+    };
+    // As recorded: the cap the rules computed, nothing lifted.
+    let kept = run(&out);
+    assert!(
+        kept.status.success(),
+        "{}{}",
+        stdout_text(&kept),
+        stderr_text(&kept)
+    );
+    let main = fs::read_to_string(out.join("src/main.rs")).unwrap();
+    assert!(main.contains("js::seal_mode_caps(Some(0o600), "), "{main}");
+    let report: Value = serde_json::from_str(
+        &fs::read_to_string(out.join(rustport::convert::REPORT_FILE)).unwrap(),
+    )
+    .unwrap();
+    assert!(report.get("mode_caps_widened").is_none(), "{report}");
+
+    fs::write(
+        &modes,
+        recorded.replace("\"out.txt\": \"0600\"", "\"out.txt\": \"0644\""),
+    )
+    .unwrap();
+    let out = tmp.path().join("lifted");
+    let lifted = run(&out);
+    assert!(
+        lifted.status.success(),
+        "{}{}",
+        stdout_text(&lifted),
+        stderr_text(&lifted)
+    );
+    let note = "케이스 good에서 원본이 만든 out.txt의 권한 0644가 규칙이 계산한 파일 권한 상한 0600보다 넓어 파일에는 상한을 두지 않습니다(issue #72)";
+    assert!(
+        stdout_text(&lifted).contains(note),
+        "{}",
+        stdout_text(&lifted)
+    );
+    let main = fs::read_to_string(out.join("src/main.rs")).unwrap();
+    assert!(main.contains("js::seal_mode_caps(None, "), "{main}");
+    let report: Value = serde_json::from_str(
+        &fs::read_to_string(out.join(rustport::convert::REPORT_FILE)).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(report["mode_caps_widened"], serde_json::json!([note]));
+}
