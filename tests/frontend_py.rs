@@ -707,6 +707,84 @@ fn two_module_imports_binding_one_name_stop() {
     );
 }
 
+/// Issue #83: the worst shapes of 2000 for the new lookups read in time:
+/// 2000 functions whose parameters have module names (each read looks at
+/// its function's symbols), 2000 stores through a package alias, 2000
+/// stores to an imported class's attributes, 2000 attributes stored on
+/// `self` in one method (each store asks whether its object is a class).
+#[test]
+fn module_alias_and_class_lookups_of_2000_read_in_time() {
+    let n = 2000;
+    for shape in ["shadow", "alias", "klass", "selfs"] {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("app")).unwrap();
+        fs::write(
+            dir.path().join("app/__init__.py"),
+            "from . import consts as settings\n",
+        )
+        .unwrap();
+        let mut consts = String::new();
+        let mut klass = String::from("class Config:\n");
+        for i in 0..n {
+            consts.push_str(&format!("M{i} = {i}\n"));
+            klass.push_str(&format!("    A{i} = {i}\n"));
+        }
+        fs::write(dir.path().join("app/consts.py"), consts).unwrap();
+        fs::write(dir.path().join("app/klass.py"), klass).unwrap();
+        let mut main = String::from(
+            "import app\nfrom app import settings\nfrom app.klass import Config\n\n\n",
+        );
+        match shape {
+            "shadow" => {
+                for i in 0..n {
+                    main.push_str(&format!(
+                        "def f{i}(settings, app):\n    return settings, app\n\n\n"
+                    ));
+                }
+            }
+            "alias" => {
+                main.push_str("def bump() -> None:\n");
+                for i in 0..n {
+                    main.push_str(&format!("    app.settings.M{i} = {}\n", i + 1));
+                }
+            }
+            "klass" => {
+                main.push_str("def bump() -> None:\n");
+                for i in 0..n {
+                    main.push_str(&format!("    Config.A{i} = {}\n", i + 1));
+                }
+            }
+            _ => {
+                main.push_str("class Box:\n    def __init__(self) -> None:\n");
+                for i in 0..n {
+                    main.push_str(&format!("        self.x{i} = {i}\n"));
+                }
+            }
+        }
+        fs::write(dir.path().join("main.py"), main).unwrap();
+        let started = std::time::Instant::now();
+        let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+        let elapsed = started.elapsed();
+        assert!(elapsed.as_secs() < 60, "{shape}: {elapsed:?}");
+        let stops = program.unsupported.len();
+        let rebound = program
+            .modules
+            .iter()
+            .find(|m| m.file == "app/consts.py")
+            .unwrap()
+            .items
+            .iter()
+            .filter(|item| matches!(item, rustport::ir::Item::Const(c) if c.mutated))
+            .count();
+        let expected = match shape {
+            "klass" => (n, 0),
+            "alias" => (0, n),
+            _ => (0, 0),
+        };
+        assert_eq!((stops, rebound), expected, "{shape}");
+    }
+}
+
 /// Issue #83 (Argus's review of PR #81): marking n unsupported constructs
 /// in one file costs n, not n² (each mark split the whole file and
 /// searched the list: 6.1 s at n=8000 where n=2000 took 0.6 s). Two
