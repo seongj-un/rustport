@@ -832,6 +832,67 @@ fn unsupported_marks_cost_their_number() {
     }
 }
 
+/// Issue #86 (Argus's review of PR #85): names a package re-exports
+/// (`pkg/__init__.py` with n lines `from .impl import fK`, `main.py` with n
+/// lines `from pkg import fK`) cost their number, not n²: finding whether
+/// each imported name is a project class scanned the package's whole
+/// top level once per name (46 s at n=8000, 186 s at 16000). A class
+/// re-exported the same way is still followed: a store to its attribute
+/// stops once at every size. n=2000 and 8000, each run twice keeping the
+/// faster: four times the names take under four times as long plus a
+/// second (main's code: about 10x).
+#[test]
+fn reexported_names_cost_their_number() {
+    let mut took = Vec::new();
+    for n in [2000usize, 8000] {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("pkg")).unwrap();
+        let mut init = String::from("from .impl import Config\n");
+        let mut implementation = String::from("class Config:\n    MODE = 1\n");
+        let mut main = String::from("from pkg import Config\n");
+        for i in 0..n {
+            init.push_str(&format!("from .impl import f{i}\n"));
+            implementation.push_str(&format!("\n\ndef f{i}() -> int:\n    return {i}\n"));
+            main.push_str(&format!("from pkg import f{i}\n"));
+        }
+        main.push_str(
+            "\n\ndef bump() -> None:\n    Config.MODE = 2\n\n\nprint(f0(), Config.MODE)\n",
+        );
+        fs::write(dir.path().join("pkg/__init__.py"), init).unwrap();
+        fs::write(dir.path().join("pkg/impl.py"), implementation).unwrap();
+        fs::write(dir.path().join("main.py"), main).unwrap();
+        let mut fastest = f64::MAX;
+        for _ in 0..2 {
+            let started = std::time::Instant::now();
+            let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+            let elapsed = started.elapsed();
+            assert!(elapsed.as_secs() < 60, "n={n}: {elapsed:?}");
+            let stops: Vec<(&str, u32, &str)> = program
+                .unsupported
+                .iter()
+                .map(|u| (u.file.as_str(), u.line, u.construct.as_str()))
+                .collect();
+            assert_eq!(
+                stops,
+                [(
+                    "main.py",
+                    n as u32 + 5,
+                    "class attribute set outside its class body (the rules make class attributes constants)"
+                )],
+                "n={n}"
+            );
+            fastest = fastest.min(elapsed.as_secs_f64());
+        }
+        took.push(fastest);
+    }
+    assert!(
+        took[1] < 4.0 * took[0] + 1.0,
+        "n=2000 {:.2}s, n=8000 {:.2}s",
+        took[0],
+        took[1]
+    );
+}
+
 /// Issue #72 (Momus's review of PR #70): a module constant that another
 /// binding of its name shadows anywhere (a parameter, `except .. as`,
 /// `import .. as`, a match capture) gives no bound: `def make(d, mode=0o755)`

@@ -2235,6 +2235,22 @@ class Extractor:
             for rel in program.files
         }
         class_cache = {}
+        imported_names = {}
+
+        def imports_of(file):
+            """Module `file`'s top-level `from m import a as b`: b -> (m,
+            level, a), the last import of each name. Built once per file:
+            scanning the top level once per name looked up made a package
+            re-exporting n names cost n² (issue #86)."""
+            found = imported_names.get(file)
+            if found is None:
+                found = imported_names[file] = {}
+                for node in program.trees[file].body:
+                    if isinstance(node, ast.ImportFrom):
+                        for a in node.names:
+                            if a.name != "*":
+                                found[a.asname or a.name] = (node.module, node.level, a.name)
+            return found
 
         def class_in(file, name, depth=0):
             """(file, class) when module `file`'s top-level `name` is a
@@ -2246,13 +2262,12 @@ class Extractor:
             if name in classes.get(file, ()):
                 class_cache[key] = (file, name)
             elif depth < 8:
-                for node in program.trees[file].body:
-                    if isinstance(node, ast.ImportFrom):
-                        for a in node.names:
-                            if a.name != "*" and (a.asname or a.name) == name:
-                                source = program.resolve_module(node.module, file, node.level)
-                                if source:
-                                    class_cache[key] = class_in(source, a.name, depth + 1)
+                imported = imports_of(file).get(name)
+                if imported is not None:
+                    module, level, original = imported
+                    source = program.resolve_module(module, file, level)
+                    if source:
+                        class_cache[key] = class_in(source, original, depth + 1)
             return class_cache[key]
 
         found = []
