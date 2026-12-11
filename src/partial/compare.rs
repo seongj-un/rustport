@@ -42,6 +42,10 @@ use crate::text::{escape_controls, format_millis, show_path, tail_lines};
 const MAX_CALLS: usize = 200;
 /// Seconds each side of a function's timing runs.
 const BENCH_SECONDS: f64 = 0.3;
+/// The function comparison's time limit: every chosen function's
+/// recorded calls run three ways (the original, the linked function, the
+/// core alone), then two timings of about [`BENCH_SECONDS`].
+const CALLS_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// `compare --partial` options.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -424,7 +428,7 @@ pub fn compare_partial(options: &PartialCompareOptions) -> Result<bool, Error> {
         .iter()
         .map(|f| (f.id.clone(), f.keyword_only()))
         .collect();
-    let functions = compare_calls(&linked, &hooks_dir, &calls, &keyword_only)?;
+    let functions = compare_calls(&linked, &hooks_dir, &calls, &keyword_only, isolation)?;
     let passed = results.iter().filter(|r| r.status == Status::Pass).count();
     // The linked function against the original, and the core alone where
     // it raised or panicked while the original returned (the linking code
@@ -594,42 +598,60 @@ fn capture(
     }
 }
 
-/// Runs `partial_calls.py` on the linked copy, confined. `keyword_only`:
-/// per function, the parameters the original takes only by name.
+/// Runs `partial_calls.py` on the linked copy, confined as a case of the
+/// original runs (`original_jail`, `Stage::Case`), not as one of
+/// rustport's own tools: it imports the project's code and loads the
+/// built extension (Argus's review of PR #84). `keyword_only`: per
+/// function, the parameters the original takes only by name.
 fn compare_calls(
     linked: &Path,
     hooks_dir: &Path,
     calls: &BTreeMap<String, Vec<Value>>,
     keyword_only: &BTreeMap<String, Vec<String>>,
+    isolation: Isolation,
 ) -> Result<BTreeMap<String, Value>, Error> {
     if calls.is_empty() {
         return Ok(BTreeMap::new());
     }
-    let script = hooks_dir.join("partial_calls.py");
     let input = serde_json::to_string(&json!({"calls": calls, "keyword_only": keyword_only}))
         .map_err(|e| Error::failed(format!("JSON을 만들지 못했습니다: {e}")))?;
-    let text = frontend::run_tool(
-        "Python 함수 대조",
-        "python3",
-        hooks_dir,
-        linked,
-        |src, work| {
-            vec![
-                "python3".into(),
-                "-I".into(),
-                "-B".into(),
-                script.clone().into(),
-                src.into(),
-                work.join("calls.json").into(),
-                BENCH_SECONDS.to_string().into(),
-            ]
-        },
-        Some(("calls.json", &input)),
-        &[],
-    )?;
-    let value: Value = serde_json::from_str(&text).map_err(|e| {
+    let dir = fsutil::temp_dir("rustport-calls-")
+        .map_err(|e| Error::failed(format!("임시 폴더를 만들지 못했습니다: {e}")))?;
+    let input_dir = dir.path().join("input");
+    fs::create_dir(&input_dir)
+        .and_then(|()| fs::write(input_dir.join("calls.json"), &input))
+        .map_err(|e| Error::failed(format!("함수 대조 입력을 쓰지 못했습니다: {e}")))?;
+    let case = sample::Case {
+        name: "function-comparison".to_string(),
+        dir: dir.path().to_path_buf(),
+        args: Vec::new(),
+        stdin: None,
+        env: BTreeMap::new(),
+        stderr: sample::StderrMode::Ignore,
+        timeout: CALLS_TIMEOUT,
+    };
+    let argv: Vec<OsString> = vec![
+        "python3".into(),
+        "-I".into(),
+        "-B".into(),
+        hooks_dir.join("partial_calls.py").into(),
+        linked.into(),
+        "calls.json".into(),
+        BENCH_SECONDS.to_string().into(),
+    ];
+    let jail = commands::original_jail(isolation, &argv, linked, Some(linked), Some(hooks_dir));
+    let (observed, _) = exec::run_case(&argv, &case, &jail)
+        .map_err(|e| Error::failed(format!("함수 대조를 실행하지 못했습니다: {e}")))?;
+    if observed.exit != "0" {
+        return Err(Error::failed(format!(
+            "함수 대조가 실패했습니다(종료 코드 {})",
+            escape_controls(&observed.exit)
+        ))
+        .with_log(tail_lines(&observed.stderr, 20)));
+    }
+    let value: Value = serde_json::from_slice(&observed.stdout).map_err(|e| {
         Error::failed(format!("함수 대조 결과를 읽지 못했습니다: {e}"))
-            .with_log(tail_lines(text.as_bytes(), 20))
+            .with_log(tail_lines(&observed.stdout, 20))
     })?;
     Ok(value["functions"]
         .as_object()
