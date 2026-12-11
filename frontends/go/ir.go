@@ -206,6 +206,8 @@ type FileMode struct {
 	Line    int         `json:"line"`
 	Options *string     `json:"options"`
 	Mode    *ModeSource `json:"mode"`
+	// The call is inside a func literal of the function (issue #69).
+	InFunctionLiteral bool `json:"in_function_literal,omitempty"`
 }
 
 type ModeSource struct {

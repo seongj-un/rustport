@@ -658,7 +658,15 @@ func (x *extractor) freshValue(e ast.Expr, info *types.Info, body ast.Node) bool
 // listed as unsupported by scan.
 func (x *extractor) fileModes(p *pkg, f *file, root ast.Node, fn *ast.FuncDecl) []FileMode {
 	var modes []FileMode
+	// The nodes from root to the one visited: a call under a FuncLit is
+	// in a function literal (issue #69).
+	var stack []ast.Node
 	ast.Inspect(root, func(n ast.Node) bool {
+		if n == nil {
+			stack = stack[:len(stack)-1]
+			return true
+		}
+		stack = append(stack, n)
 		call, ok := n.(*ast.CallExpr)
 		if !ok {
 			return true
@@ -677,6 +685,11 @@ func (x *extractor) fileModes(p *pkg, f *file, root ast.Node, fn *ast.FuncDecl) 
 		}
 		line := x.m.fset.Position(call.Pos()).Line
 		mode := FileMode{Call: name, Line: line}
+		for _, outer := range stack[:len(stack)-1] {
+			if _, ok := outer.(*ast.FuncLit); ok {
+				mode.InFunctionLiteral = true
+			}
+		}
 		if at >= 0 && at < len(call.Args) && !call.Ellipsis.IsValid() {
 			arg := call.Args[at]
 			text := oneLine(x.snippet(f.rel, arg.Pos(), arg.End()).Source)

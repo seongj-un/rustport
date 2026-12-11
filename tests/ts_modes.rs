@@ -179,6 +179,10 @@ fn the_frontend_records_where_each_mode_comes_from() {
             "chain",
             "names=m14,m13,m12,m11,m10,m9,m8,m7,m6,m5,m4,m3,m2,m1,m0 literals=0o700 parts=m0,m1,m10,m11,m12,m13,m2,m3,m4,m5,m6,m7,m8,m9",
         ),
+        ("optionDefault", "names= literals=0o600 parts=mode"),
+        ("orMode", "names= literals=0o100 parts=perm"),
+        ("arrowWrite", "names= literals=0o600 parts="),
+        ("functionWrite", "none"),
     ];
     let got: Vec<(String, String)> = records()
         .into_iter()
@@ -974,6 +978,28 @@ fn answers_are_checked_against_the_records() {
             "권한을 `process.argv[3]!`로 주는데 프런트엔드가 그 권한이 어디서 오는지 알아내지 못했습니다"
         ),
         "{modes:?}"
+    );
+}
+
+/// PR #70 review: the frontend marks a call in an arrow or a function
+/// expression of the function, and no other.
+#[test]
+fn calls_in_function_literals_are_marked() {
+    let marked: Vec<(String, bool)> = records()
+        .into_iter()
+        .filter(|(owner, _)| {
+            ["arrowWrite", "functionWrite", "literal", "orMode"].contains(&owner.as_str())
+        })
+        .map(|(owner, record)| (owner, record.in_function_literal))
+        .collect();
+    assert_eq!(
+        marked,
+        [
+            ("literal".to_string(), false),
+            ("orMode".to_string(), false),
+            ("arrowWrite".to_string(), true),
+            ("functionWrite".to_string(), true),
+        ]
     );
 }
 

@@ -393,6 +393,12 @@ pub struct FileMode {
     /// as an encoding, an object whose type or value has no `mode`. Go:
     /// only `os.Create`, whose mode is always 0666.
     pub mode: Option<ModeSource>,
+    /// The call is in a function literal of the function (Go `func(..)
+    /// {..}`, a TypeScript arrow or function expression): only then may
+    /// the answer call the runtime's write functions in a closure or a
+    /// nested function (issue #69). Left out when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub in_function_literal: bool,
 }
 
 /// Where a call's permission bits come from. The answer meets it by

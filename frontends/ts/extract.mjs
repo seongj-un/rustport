@@ -1233,6 +1233,9 @@ const MAX_MODE_DEPTH = 16;
  * `branch`, `expression`, `call`, `unknown`). */
 function fileModesOf(body) {
   const records = [];
+  // Function-like nodes around the node visited: a call in an arrow or a
+  // function expression is in a function literal (issue #69).
+  let inFunction = 0;
   const visit = (node) => {
     if (ts.isCallExpression(node)) {
       const fsName = fsFunctionName(node);
@@ -1256,10 +1259,14 @@ function fileModesOf(body) {
           line: spanOf(node).line,
           options: arg === undefined ? null : [...arg.getText().replace(/\s+/g, " ")].slice(0, EXCERPT_CHARS).join(""),
           mode: recorded,
+          ...(inFunction > 0 ? { in_function_literal: true } : {}),
         });
       }
     }
+    const functionLike = ts.isFunctionLike(node);
+    if (functionLike) inFunction += 1;
     ts.forEachChild(node, visit);
+    if (functionLike) inFunction -= 1;
   };
   for (const node of [].concat(body ?? [])) visit(node);
   return records;

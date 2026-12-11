@@ -989,12 +989,14 @@ fn typescript_modes_are_compared_with_the_frontend_records() {
             parts: parts.iter().map(|n| n.to_string()).collect(),
             from: vec![],
         }),
+        in_function_literal: false,
     };
     let none = ir::FileMode {
         call: "writeFileSync".to_string(),
         line: 3,
         options: Some("enc".to_string()),
         mode: None,
+        in_function_literal: false,
     };
     let with = |records: Vec<ir::FileMode>| {
         let mut program = Program::from_json(PROGRAM).unwrap();
@@ -1156,6 +1158,7 @@ fn typescript_modes_are_compared_with_the_frontend_records() {
             parts: vec![],
             from: vec!["unknown".to_string()],
         }),
+        in_function_literal: false,
     };
     let answer = read_with(
         &with(vec![unknown]),

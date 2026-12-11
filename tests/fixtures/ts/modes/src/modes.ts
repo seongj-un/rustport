@@ -507,3 +507,23 @@ export function chain(dir: string, n: number): void {
   let m14 = m13; if (n > 1) m14 = m13; if (n > 2) m14 = m13; if (n > 3) m14 = m13;
   mkdirSync(dir, m14);
 }
+
+// PR #70 review: a mode made with an operator, and writes in an arrow
+// function.
+export function optionDefault(path: string, o: WriteOptions): void {
+  writeFileSync(path, "x", { mode: o.mode ?? 0o600 });
+}
+
+export function orMode(dir: string, perm: number): void {
+  mkdirSync(dir, perm | 0o100);
+}
+
+export function arrowWrite(paths: string[]): void {
+  paths.forEach((p) => writeFileSync(p, "x", { mode: 0o600 }));
+}
+
+export function functionWrite(paths: string[]): void {
+  paths.forEach(function (p) {
+    writeFileSync(p, "x");
+  });
+}
