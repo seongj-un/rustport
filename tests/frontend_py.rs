@@ -281,6 +281,77 @@ def make(base: str, mode: int = 0o750, **extra: bool) -> None:
     assert!(records.iter().all(|r| r.bound == Some(0o700)));
 }
 
+/// Issue #72 (Momus's review of PR #70): a module constant that another
+/// binding of its name shadows anywhere (a parameter, `except .. as`,
+/// `import .. as`, a match capture) gives no bound: `def make(d, mode=0o755)`
+/// beside `mode = 0o700` makes 0755 folders, and a bound of 0o700 would
+/// stop the right conversion at its write.
+#[test]
+fn folder_modes_leave_out_constants_another_binding_shadows() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.py"),
+        r#"from pathlib import Path
+from os import sep as ALIAS
+
+mode = 0o700
+FAILED = 0o700
+ALIAS = 0o700
+CAPTURED = 0o700
+PLAIN = 0o750
+
+
+def make(d: str, mode: int = 0o755) -> None:
+    Path(d).mkdir(mode=mode)
+
+
+def uses(d: str) -> None:
+    Path(d, "f").mkdir(mode=FAILED)
+    Path(d, "a").mkdir(mode=ALIAS)
+    Path(d, "c").mkdir(mode=CAPTURED)
+    Path(d, "p").mkdir(mode=PLAIN)
+
+
+def catch() -> None:
+    try:
+        pass
+    except OSError as FAILED:
+        print(FAILED)
+
+
+def pick(v: object) -> None:
+    match v:
+        case {"mode": CAPTURED}:
+            print(CAPTURED)
+"#,
+    )
+    .unwrap();
+    let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+    let got: Vec<(u32, Option<u64>)> = program.modules[0]
+        .file_modes
+        .iter()
+        .map(|r| (r.line, r.bound))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (12, None),
+            (16, None),
+            (17, None),
+            (18, None),
+            (19, Some(0o750)),
+        ]
+    );
+    // `from m import *` may bind any name: no module constant at all.
+    fs::write(
+        dir.path().join("main.py"),
+        "from pathlib import Path\nfrom os.path import *\n\nDIR_MODE = 0o700\n\n\ndef make(d: str) -> None:\n    Path(d).mkdir(mode=DIR_MODE)\n",
+    )
+    .unwrap();
+    let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(program.modules[0].file_modes[0].bound, None);
+}
+
 #[test]
 fn syntax_errors_stop_the_frontend() {
     let dir = tempfile::tempdir().unwrap();

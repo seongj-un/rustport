@@ -833,16 +833,47 @@ def mode_bound(e, constants, depth=0):
     return None
 
 
+def bound_names(node):
+    """The names `node` binds other than as an `ast.Name` target: a
+    parameter, `except .. as e`, `import a as b` (`import a.b` binds `a`),
+    a `def` or `class`, a match capture, a type parameter."""
+    if isinstance(node, ast.arg):
+        return [node.arg]
+    if isinstance(node, ast.ExceptHandler):
+        return [node.name] if node.name else []
+    if isinstance(node, ast.alias):
+        return [node.asname or node.name.split(".")[0]]
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        return [node.name]
+    if isinstance(node, (ast.MatchAs, ast.MatchStar)):
+        return [node.name] if node.name else []
+    if isinstance(node, ast.MatchMapping):
+        return [node.rest] if node.rest else []
+    type_params = tuple(getattr(ast, n) for n in ("TypeVar", "ParamSpec", "TypeVarTuple") if hasattr(ast, n))
+    if type_params and isinstance(node, type_params):
+        return [node.name]
+    return []
+
+
 def module_int_constants(tree):
     """Names the module binds once, at its top level, to an integer
     expression, and never binds or deletes anywhere else (a function's
-    `global` assignment, a loop, `:=`)."""
+    `global` assignment, a loop, `:=`, and issue #72: a parameter of the
+    same name, `except .. as`, `import .. as`, a match capture, a `def`).
+    A bound below the bits the original gives stops a right conversion at
+    its write, so any other binding of the name, in any scope, leaves it
+    out. `from m import *` may bind any name: then none is a constant."""
     stores = {}
     for node in ast.walk(tree):
         if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
             stores[node.id] = stores.get(node.id, 0) + 1
         elif isinstance(node, (ast.Global, ast.Nonlocal)):
             for name in node.names:
+                stores[name] = stores.get(name, 0) + 1
+        elif isinstance(node, ast.alias) and node.name == "*":
+            return {}
+        else:
+            for name in bound_names(node):
                 stores[name] = stores.get(name, 0) + 1
     constants = {}
     for node in tree.body:
