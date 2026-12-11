@@ -1,0 +1,485 @@
+//! Stage 5A-py (docs/partial.md): `suggest`, `convert --partial` and
+//! `compare --partial` on the dupfind sample with its hand-written
+//! reference core, what they refuse, and the worst shapes of 2000 read in
+//! time. No model call.
+
+mod common;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use common::*;
+use serde_json::Value;
+
+fn dupfind() -> PathBuf {
+    repo().join("samples/python/dupfind")
+}
+
+fn run_json(out: &std::process::Output, what: &str) -> Value {
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{what}:\n{}{}",
+        stdout_text(out),
+        stderr_text(out)
+    );
+    serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("{what}: {e}\n{}", stdout_text(out)))
+}
+
+/// `rustport suggest <project> --json`, the JSON file kept out of the
+/// repository.
+fn suggest(project: &Path, lang: bool, out_dir: &Path) -> Value {
+    let mut run = rustport();
+    run.arg("suggest").arg(project);
+    if lang {
+        run.args(["--lang", "python"]);
+    }
+    let out = run
+        .arg("--out")
+        .arg(out_dir.join("suggest.json"))
+        .arg("--json")
+        .output()
+        .unwrap();
+    run_json(&out, &format!("suggest {}", project.display()))
+}
+
+fn entry<'a>(report: &'a Value, id: &str) -> &'a Value {
+    report["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .chain(report["excluded"].as_array().unwrap())
+        .find(|e| e["id"] == id)
+        .unwrap_or_else(|| panic!("{id} is not in the report"))
+}
+
+fn codes(entry: &Value) -> Vec<String> {
+    entry["reasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["code"].as_str().unwrap().to_string())
+        .collect()
+}
+
+fn details(entry: &Value) -> String {
+    entry["reasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["detail"].as_str().unwrap())
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// The profile puts the computing core first; every function left out
+/// says why, and the class and method reasons name the next PR.
+#[test]
+fn suggest_ranks_the_core_first_and_says_why_the_rest_stay() {
+    let dir = tempfile::tempdir().unwrap();
+    let before = tree(&dupfind());
+    let report = suggest(&dupfind(), false, dir.path());
+    assert_eq!(tree(&dupfind()), before, "suggest changed the sample");
+    assert_eq!(report["boundary_cost_us"], 1.0);
+    assert_eq!(report["profiled_cases"], 15);
+    let top: Vec<&str> = report["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .take(3)
+        .map(|c| c["id"].as_str().unwrap())
+        .collect();
+    for core in ["textcore.py:near_pairs", "textcore.py:edit_distance"] {
+        assert!(top.contains(&core), "{core} not in the top 3: {top:?}");
+    }
+    let near = entry(&report, "textcore.py:near_pairs");
+    assert_eq!(near["rank"], 1, "{near}");
+    assert_eq!(near["bundle_size"], 2);
+    assert_eq!(near["bundle_complete"], true);
+    for (id, code) in [
+        ("handlers.py:stamp", "nondeterministic"),
+        ("textcore.py:cached_normalize", "state"),
+        ("textcore.py:sort_names", "mutates_args"),
+        ("textcore.py:fingerprint", "int_range"),
+        ("main.py:main", "io"),
+        ("handlers.py:dupes", "project_class"),
+        ("minifw.py:Request.param", "method"),
+        ("minifw.py:App.handle", "state"),
+    ] {
+        let e = entry(&report, id);
+        assert!(codes(e).iter().any(|c| c == code), "{id}: {e}");
+    }
+    for id in ["handlers.py:dupes", "minifw.py:Request.param"] {
+        let text = details(entry(&report, id));
+        assert!(text.contains("5A-py2"), "{id}: {text}");
+    }
+    // A method changing its own object does not change an argument.
+    assert!(
+        !codes(entry(&report, "minifw.py:App.__init__"))
+            .iter()
+            .any(|c| c == "mutates_args")
+    );
+}
+
+/// What `convert --partial` refuses before writing anything.
+#[test]
+fn convert_partial_refuses_what_cannot_move() {
+    let dir = tempfile::tempdir().unwrap();
+    let out_dir = dir.path().join("out");
+    let run = |args: &[&str]| {
+        rustport()
+            .arg("convert")
+            .arg(dupfind())
+            .args(args)
+            .arg("--out")
+            .arg(&out_dir)
+            .output()
+            .unwrap()
+    };
+    let out = run(&["--partial", "textcore.py:near_pairs"]);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr_text(&out));
+    assert!(stderr_text(&out).contains("--skeleton-only"));
+    let out = run(&[
+        "--partial",
+        "textcore.py:cached_normalize",
+        "--skeleton-only",
+    ]);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr_text(&out));
+    let text = stderr_text(&out);
+    assert!(
+        text.contains("옮길 수 없는 함수") && text.contains("_NORMALIZED"),
+        "{text}"
+    );
+    let out = run(&["--partial", "minifw.py:Request.param", "--skeleton-only"]);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr_text(&out));
+    assert!(!out_dir.exists(), "a refused convert wrote {out_dir:?}");
+
+    let out = rustport()
+        .arg("compare")
+        .arg(dupfind())
+        .arg("--partial")
+        .arg(dir.path())
+        .arg("--rust")
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{}", stderr_text(&out));
+}
+
+fn compare_partial(out_dir: &Path) -> std::process::Output {
+    rustport()
+        .arg("compare")
+        .arg(dupfind())
+        .arg("--partial")
+        .arg(out_dir)
+        .arg("--json")
+        .arg("--target-dir")
+        .arg(shared_target("partial"))
+        .output()
+        .unwrap()
+}
+
+/// The reference selection converted (skeleton), its core filled with
+/// `reference-partial/core/src/textcore.rs`, then compared: every case
+/// passes, the calls that cannot cross go back to Python and are counted
+/// by reason, and the function comparison finds no difference. The
+/// folder's linked copy is not what runs; a changed bind crate, `unsafe`
+/// in the core or a plan the rules would not write stops before the build.
+#[test]
+fn the_reference_partial_conversion_passes_every_case() {
+    let dir = tempfile::tempdir().unwrap();
+    let out_dir = dir.path().join("out");
+    let before = tree(&dupfind());
+    let out = rustport()
+        .arg("convert")
+        .arg(dupfind())
+        .arg("--partial")
+        .arg(dupfind().join("reference-partial/rustport-partial.toml"))
+        .arg("--skeleton-only")
+        .arg("--out")
+        .arg(&out_dir)
+        .arg("--target-dir")
+        .arg(shared_target("partial"))
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}{}",
+        stdout_text(&out),
+        stderr_text(&out)
+    );
+    for part in [
+        "core/src/lib.rs",
+        "core/src/textcore.rs",
+        "bind/Cargo.toml",
+        "bind/src/lib.rs",
+        "python/textcore.py",
+        "rustport-partial.json",
+        "rustport-partial.toml",
+    ] {
+        assert!(out_dir.join(part).is_file(), "{part}");
+    }
+    let lib = fs::read_to_string(out_dir.join("core/src/lib.rs")).unwrap();
+    assert!(lib.contains("#![forbid(unsafe_code)]"));
+    let plan: Value =
+        serde_json::from_slice(&fs::read(out_dir.join("rustport-partial.json")).unwrap()).unwrap();
+    assert_eq!(
+        plan["bundle"],
+        serde_json::json!([
+            "textcore.py:edit_distance",
+            "textcore.py:fingerprint",
+            "textcore.py:group_pairs",
+            "textcore.py:near_pairs",
+            "textcore.py:normalize"
+        ])
+    );
+    fs::copy(
+        dupfind().join("reference-partial/core/src/textcore.rs"),
+        out_dir.join("core/src/textcore.rs"),
+    )
+    .unwrap();
+    // The folder's linked copy is for reading only: compare links the
+    // sample's own source again.
+    fs::write(
+        out_dir.join("python/textcore.py"),
+        "raise SystemExit('the folder copy ran')\n",
+    )
+    .unwrap();
+
+    let out = compare_partial(&out_dir);
+    let report = run_json(&out, "compare --partial");
+    let cases = report["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 15);
+    assert_eq!(report["passed"], 15, "{report}");
+    assert_eq!(
+        report["fallback_reasons"],
+        serde_json::json!({"int-range": 2, "type": 5})
+    );
+    let case = |name: &str| cases.iter().find(|c| c["name"] == name).unwrap();
+    assert_eq!(
+        case("fingerprint-wide-modulus")["fallbacks"],
+        serde_json::json!({"textcore.py:fingerprint": {"int-range": 1}})
+    );
+    assert_eq!(
+        case("safe-text")["fallbacks"],
+        serde_json::json!({
+            "textcore.py:near_pairs": {"type": 1},
+            "textcore.py:normalize": {"type": 4}
+        })
+    );
+    let functions = report["functions"].as_object().unwrap();
+    assert_eq!(functions.len(), 4);
+    for (id, f) in functions {
+        assert_eq!(f["different"], 0, "{id}: {f}");
+        assert_eq!(f["original_differs"], 0, "{id}: {f}");
+        assert!(f["same"].as_u64().unwrap() > 0, "{id}: {f}");
+        assert!(f["bench"]["rust_us"].as_f64().unwrap() > 0.0, "{id}: {f}");
+    }
+    assert!(out_dir.join("rustport-partial-report.json").is_file());
+
+    // Refusals before any build.
+    let refused = |what: &str, expect: &str| {
+        let out = compare_partial(&out_dir);
+        assert_eq!(out.status.code(), Some(1), "{what}: {}", stderr_text(&out));
+        assert!(
+            stderr_text(&out).contains(expect),
+            "{what}: {}",
+            stderr_text(&out)
+        );
+    };
+    let bind_lib = out_dir.join("bind/src/lib.rs");
+    let kept = fs::read_to_string(&bind_lib).unwrap();
+    fs::write(&bind_lib, format!("{kept}\n// changed\n")).unwrap();
+    refused("bind", "bind 크레이트가 규칙의 템플릿과 다릅니다");
+    fs::write(&bind_lib, &kept).unwrap();
+
+    let core = out_dir.join("core/src/textcore.rs");
+    let kept = fs::read_to_string(&core).unwrap();
+    fs::write(
+        &core,
+        format!("{kept}\npub fn raw(x: &[u8]) -> u8 {{ unsafe {{ *x.as_ptr() }} }}\n"),
+    )
+    .unwrap();
+    refused("unsafe", "core 크레이트를 빌드하지 않았습니다");
+    fs::write(&core, &kept).unwrap();
+
+    let plan_path = out_dir.join("rustport-partial.json");
+    let kept = fs::read_to_string(&plan_path).unwrap();
+    let mut changed: Value = serde_json::from_str(&kept).unwrap();
+    changed["functions"].as_array_mut().unwrap().pop();
+    fs::write(&plan_path, changed.to_string()).unwrap();
+    refused("plan", "규칙이 만드는 계획과 다릅니다");
+    fs::write(&plan_path, &kept).unwrap();
+
+    assert_eq!(tree(&dupfind()), before, "a run changed the sample");
+}
+
+/// The worst shapes of 2000 for `suggest`: a call chain (every bundle
+/// walks the rest, capped), the same chain ending in I/O (the reason
+/// spreads 2000 deep), one name called 2000 times and by 2000 functions,
+/// a chain of 2000 constants read 2000 times, a module attribute read and
+/// written 2000 times, and 2000 functions of the same pattern.
+#[test]
+fn suggest_reads_worst_shapes_of_2000_in_time() {
+    let n = 2000;
+    let dir = tempfile::tempdir().unwrap();
+    let mut chain = String::new();
+    let mut chain_io = String::new();
+    for i in 0..n - 1 {
+        let f = format!(
+            "def f{i}(x: int) -> int:\n    return f{}(x) + 1\n\n\n",
+            i + 1
+        );
+        chain.push_str(&f);
+        chain_io.push_str(&f);
+    }
+    chain.push_str(&format!("def f{}(x: int) -> int:\n    return x\n", n - 1));
+    chain_io.push_str(&format!(
+        "def f{}(x: int) -> int:\n    print(x)\n    return x\n",
+        n - 1
+    ));
+    let mut same_name = String::from(
+        "def helper(s: str) -> int:\n    return len(s)\n\n\ndef big(s: str) -> int:\n    t = 0\n",
+    );
+    for _ in 0..n {
+        same_name.push_str("    t = t + helper(s)\n");
+    }
+    same_name.push_str("    return t\n\n\n");
+    for i in 0..n {
+        same_name.push_str(&format!(
+            "def g{i}(s: str) -> int:\n    return helper(s) + {i}\n\n\n"
+        ));
+    }
+    let mut consts = String::from("C0 = 1\n");
+    for i in 1..n {
+        consts.push_str(&format!("C{i} = C{} + 1\n", i - 1));
+    }
+    consts.push_str("\n\ndef total() -> int:\n    t = 0\n");
+    for _ in 0..n {
+        consts.push_str(&format!("    t = t + C{}\n", n - 1));
+    }
+    consts.push_str("    return t\n");
+    let mut attrs = String::from("import cfg\n\n\ndef read() -> int:\n    t = 0\n");
+    for _ in 0..n {
+        attrs.push_str("    t = t + cfg.LIMITS['k']\n");
+    }
+    attrs.push_str("    return t\n\n\ndef bump() -> None:\n");
+    for i in 0..n {
+        attrs.push_str(&format!("    cfg.LIMITS['k'] = {i}\n"));
+    }
+    let mut pattern = String::new();
+    for i in 0..n {
+        pattern.push_str(&format!(
+            "def h{i}(s: str) -> int:\n    t = {i}\n    for c in s:\n        t = (t * 31 + ord(c)) % 1000003\n    return t\n\n\n"
+        ));
+    }
+    let shapes: [(&str, &[(&str, &str)]); 6] = [
+        ("chain", &[("main.py", &chain)]),
+        ("chain-io", &[("main.py", &chain_io)]),
+        ("same-name", &[("main.py", &same_name)]),
+        ("const-chain", &[("main.py", &consts)]),
+        (
+            "attr-repeat",
+            &[("main.py", &attrs), ("cfg.py", "LIMITS = {'k': 1}\n")],
+        ),
+        ("same-pattern", &[("main.py", &pattern)]),
+    ];
+    for (name, files) in shapes {
+        let project = dir.path().join(name);
+        for (file, text) in files {
+            write(&project.join("src").join(file), text);
+        }
+        let started = Instant::now();
+        let report = suggest(&project, true, &project);
+        let took = started.elapsed();
+        assert!(took.as_secs() < 60, "{name}: {took:?}");
+        let candidates = report["candidates"].as_array().unwrap().len();
+        match name {
+            "chain" => {
+                assert_eq!(candidates, n);
+                let first = entry(&report, "main.py:f0");
+                assert_eq!(first["bundle_size"], 500);
+                assert_eq!(first["bundle_complete"], false);
+                let last_but = entry(&report, &format!("main.py:f{}", n - 3));
+                assert_eq!(last_but["bundle_size"], 2);
+                assert_eq!(last_but["bundle_complete"], true);
+            }
+            "chain-io" => {
+                assert_eq!(candidates, 0);
+                assert_eq!(codes(entry(&report, "main.py:f0")), ["bundle"]);
+            }
+            "same-name" => assert_eq!(candidates, n + 2),
+            "const-chain" => assert_eq!(candidates, 1),
+            "attr-repeat" => {
+                assert_eq!(candidates, 0);
+                for id in ["main.py:read", "main.py:bump"] {
+                    assert!(codes(entry(&report, id)).iter().any(|c| c == "state"));
+                }
+            }
+            "same-pattern" => assert_eq!(candidates, n),
+            _ => unreachable!(),
+        }
+    }
+}
+
+/// `partial_link.py` rewrites 2000 chosen functions of one module in
+/// time (one pass over the lines), and the result still compiles.
+#[test]
+fn linking_2000_functions_reads_in_time() {
+    let n = 2000;
+    let dir = tempfile::tempdir().unwrap();
+    let mut text = String::new();
+    let mut functions = Vec::new();
+    for i in 0..n {
+        text.push_str(&format!(
+            "def k{i}(a: int, b: int) -> int:\n    \"\"\"Doc {i}.\"\"\"\n    return a * {i} + b\n\n\n"
+        ));
+        functions.push(serde_json::json!({
+            "id": format!("core.py:k{i}"),
+            "name": format!("k{i}"),
+            "params": ["a", "b"],
+        }));
+    }
+    let copy = dir.path().join("copy");
+    write(&copy.join("core.py"), &text);
+    let plan = dir.path().join("plan.json");
+    fs::write(
+        &plan,
+        serde_json::json!({"modules": [{
+            "file": "core.py",
+            "extension": "_rustport_core",
+            "functions": functions,
+        }]})
+        .to_string(),
+    )
+    .unwrap();
+    let started = Instant::now();
+    let out = Run::new("python3")
+        .args(["-I", "-B"])
+        .arg(repo().join("frontends/python/partial_link.py"))
+        .arg(&copy)
+        .arg(&plan)
+        .output()
+        .unwrap();
+    let took = started.elapsed();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    assert!(took.as_secs() < 60, "{took:?}");
+    let linked = fs::read_to_string(copy.join("core.py")).unwrap();
+    assert_eq!(linked.matches("def _rustport_orig_k").count(), n);
+    assert_eq!(linked.matches("return _rustport_call(").count(), n);
+    assert_eq!(
+        linked
+            .matches("# ---- rustport partial conversion: linking code")
+            .count(),
+        1
+    );
+    let out = Run::new("python3")
+        .args(["-I", "-B", "-m", "py_compile"])
+        .arg(copy.join("core.py"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+}
