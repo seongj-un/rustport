@@ -855,14 +855,16 @@ def bound_names(node):
     return []
 
 
-def module_int_constants(tree):
+def module_int_constants(tree, outside=frozenset()):
     """Names the module binds once, at its top level, to an integer
     expression, and never binds or deletes anywhere else (a function's
     `global` assignment, a loop, `:=`, and issue #72: a parameter of the
     same name, `except .. as`, `import .. as`, a match capture, a `def`).
     A bound below the bits the original gives stops a right conversion at
     its write, so any other binding of the name, in any scope, leaves it
-    out. `from m import *` may bind any name: then none is a constant."""
+    out. `from m import *` may bind any name: then none is a constant.
+    `outside`: the names another module rebinds through this one
+    (`consts.MODE = 0o775`, review of PR #74), never constants either."""
     stores = {}
     for node in ast.walk(tree):
         if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
@@ -882,17 +884,18 @@ def module_int_constants(tree):
             target, value = node.targets[0], node.value
         elif isinstance(node, ast.AnnAssign) and node.value is not None:
             target, value = node.target, node.value
-        if isinstance(target, ast.Name) and stores.get(target.id) == 1:
+        if isinstance(target, ast.Name) and stores.get(target.id) == 1 and target.id not in outside:
             v = const_int(value, constants)
             if v is not None:
                 constants[target.id] = v
     return constants
 
 
-def folder_modes(tree):
+def folder_modes(tree, outside=frozenset()):
     """The `file_modes` records of a module: every `x.mkdir(...)` call in
-    it, with `bound` where every value of its mode is known."""
-    constants = module_int_constants(tree)
+    it, with `bound` where every value of its mode is known. `outside` as
+    in module_int_constants."""
+    constants = module_int_constants(tree, outside)
     records = []
     for node in ast.walk(tree):
         if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "mkdir"):
@@ -951,6 +954,9 @@ class Program:
         self.units = {}
         # (file, name) -> const item, for the mutation pass.
         self.consts = {}
+        # file -> names another module rebinds through it (`consts.MODE =
+        # 0o775` in main.py), from Extractor.outside_rebinds.
+        self.rebound_outside = {}
         # (file, name) -> class item.
         self.classes = {}
         for rel in self.files:
@@ -2086,10 +2092,57 @@ class Extractor:
         program.check_regex_outside_units(rel, scope)
         # Issue #71: for the rules' cap on `rt_mkdir`, the whole module's
         # calls (the answer check reads Python's writes from the source).
-        modes = folder_modes(tree)
+        modes = folder_modes(tree, program.rebound_outside.get(rel, frozenset()))
         if modes:
             module["file_modes"] = modes
         return module
+
+    def outside_rebinds(self):
+        """Review of PR #74: `consts.DIR_MODE = 0o775` (also `+=`, a loop
+        or `with` target, `del`) in one module rebinds a name of the
+        project module `consts`. Keeps the names per file in
+        `program.rebound_outside` (never constants for a bound) and
+        returns the stores as (file, name) for mark_outside_rebinds.
+
+        It runs before the imports are read (pass 2 reads them module by
+        module, and a module's bounds are made with it), so it reads the
+        `import consts`, `import consts as c` and `from . import consts`
+        statements itself, in any scope of the file. A parameter or local
+        that has a project module's name counts too: that only costs a
+        constant, never makes a bound too small."""
+        program = self.program
+        found = []
+        for rel in program.files:
+            tree = program.trees[rel]
+            modules = {}
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for a in node.names:
+                        if a.name in program.by_module and (a.asname or "." not in a.name):
+                            modules[a.asname or a.name] = program.by_module[a.name]
+                elif isinstance(node, ast.ImportFrom) and node.module is None:
+                    for a in node.names:
+                        if a.name in program.by_module:
+                            modules[a.asname or a.name] = program.by_module[a.name]
+            if not modules:
+                continue
+            for node in ast.walk(tree):
+                if (isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del))
+                        and isinstance(node.value, ast.Name) and node.value.id in modules):
+                    file = modules[node.value.id]
+                    program.rebound_outside.setdefault(file, set()).add(node.attr)
+                    found.append((file, node.attr))
+        return found
+
+    def mark_outside_rebinds(self, found):
+        """A constant another module rebinds is not a `const` (the rules
+        keep it in its module's shared state, which every module reaches):
+        written as one, the converted program would keep the first value
+        where the original reads the new one."""
+        for key in found:
+            const = self.program.consts.get(key)
+            if const is not None:
+                const["mutated"] = True
 
     def top_level_file_operations(self, rel, body, scope):
         """Marks file operations outside v1 in the module's own code: its
@@ -3796,7 +3849,9 @@ def main(argv):
     program = Program(root)
     extractor = Extractor(program)
     scopes = {rel: extractor.bind_names(rel) for rel in program.files}
+    rebinds = extractor.outside_rebinds()
     modules = [extractor.module(rel, scopes[rel]) for rel in program.files]
+    extractor.mark_outside_rebinds(rebinds)
     extractor.link_errors()
     extractor.analyze(scopes)
     extractor.fixpoints()
