@@ -407,17 +407,26 @@ pub fn convert(options: &ConvertOptions) -> Result<bool, Error> {
 }
 
 /// What the original made in each case of `sample`, from its recorded
-/// `expected/modes.json` (issue #72): `(case, path, bits)`, without the
+/// `expected/requested_modes.json` (else `expected/modes.json`; issue #72,
+/// review of PR #74): `(case, path, bits)`, without the
 /// case's own input files (their bits are the input's, not a call's). A
 /// case without modes, or whose expected files do not read, adds nothing
 /// (compare reports the latter).
 fn recorded_modes(sample: &Sample) -> Vec<(String, String, u32)> {
     let mut made = Vec::new();
     for case in &sample.cases {
-        let Ok(expected) = crate::outcome::read_expected(case) else {
-            continue;
+        // The bits the original asked for (review of PR #74: the case
+        // umask hides 0o022); a recording from before them has only the
+        // bits under the umask.
+        let modes = match crate::outcome::read_requested_modes(case) {
+            Ok(Some(requested)) => requested,
+            Ok(None) => match crate::outcome::read_expected(case) {
+                Ok(expected) => expected.modes.unwrap_or_default(),
+                Err(_) => continue,
+            },
+            Err(_) => continue,
         };
-        for (path, bits) in expected.modes.into_iter().flatten() {
+        for (path, bits) in modes {
             let input = !path.starts_with('/')
                 && fs::symlink_metadata(case.input_dir().join(path.trim_end_matches('/'))).is_ok();
             if !input {

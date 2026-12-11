@@ -413,7 +413,7 @@ pub fn go_uncomputed_package_variables(program: &Program) -> Vec<crate::ir::Unsu
 }
 
 pub use go_rules::UNCOMPUTED_PACKAGE_VARIABLE;
-pub use mode_caps::{ModeCaps, mode_caps};
+pub use mode_caps::{ModeCaps, REQUESTABLE_BITS, mode_caps};
 
 /// Builds the skeleton of `program`; the crate and binary are `package`.
 pub fn generate(program: &Program, package: &str) -> Skeleton {
@@ -1790,7 +1790,8 @@ impl Skeleton {
 
     /// Issue #72: lifts each cap a recorded case passes. `made` is what
     /// the original made in each case (`(case, path, bits)` from
-    /// `expected/modes.json`, folders ending in `/`); a bit its kind's cap
+    /// `expected/requested_modes.json`, the bits it asked for, else
+    /// `expected/modes.json`; folders end in `/`); a bit its kind's cap
     /// lacks means the cap is below what the original gives, and the
     /// right conversion would fail at that write, so the kind gets no cap
     /// (wider, never narrower). Only the kinds the crate seals count: none

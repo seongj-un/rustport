@@ -822,19 +822,52 @@ fn check_case(case: &Case, original: &Original, suspects: &mut Vec<String>) -> b
                 suspects.push(case.name.clone());
             }
             let mismatches = outcome::compare(&expected, &observed, case.stderr);
-            if mismatches.is_empty() {
-                say!("일치  {:<24} 원본 {}", case.name, format_millis(time));
-                true
-            } else {
+            if !mismatches.is_empty() {
                 say!("다름  {:<24} 원본 {}", case.name, format_millis(time));
                 print_mismatches(&mismatches, &VS_STORED);
-                false
+                return false;
             }
+            if let Some(differs) = requested_modes_differ(case, original) {
+                say!("다름  {:<24} 원본 {}", case.name, format_millis(time));
+                say!("      {differs}");
+                return false;
+            }
+            say!("일치  {:<24} 원본 {}", case.name, format_millis(time));
+            true
         }
         Err(e) => {
             say!("오류  {}  원본을 실행하지 못했습니다: {e}", case.name);
             false
         }
+    }
+}
+
+/// `record --check` of [`outcome::REQUESTED_MODES_FILE`]: when the case
+/// has one, a run with umask 0 must make the same bits. What differs, as a
+/// line to show, or `None` when it matches or was not recorded.
+fn requested_modes_differ(case: &Case, original: &Original) -> Option<String> {
+    let stored = match outcome::read_requested_modes(case) {
+        Ok(Some(stored)) => stored,
+        Ok(None) => return None,
+        Err(e) => return Some(e.to_string()),
+    };
+    match exec::requested_modes(&original.argv, case, &original.jail) {
+        Ok(run) if run == stored => None,
+        Ok(run) => {
+            let show = |modes: &BTreeMap<String, u32>| -> String {
+                modes
+                    .iter()
+                    .map(|(path, mode)| format!("{path} {}", outcome::show_mode(*mode)))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            Some(format!(
+                "umask 0으로 실행해 원본이 요청한 권한이 저장된 기록과 다릅니다: 저장 {{{}}}, 실행 {{{}}}",
+                show(&stored),
+                show(&run)
+            ))
+        }
+        Err(e) => Some(format!("원본을 umask 0으로 실행하지 못했습니다: {e}")),
     }
 }
 
@@ -864,7 +897,19 @@ fn record_case(
         print_mismatches(&mismatches, &VS_FIRST_RUN);
         return Ok(false);
     }
-    outcome::write_expected(case, &first)?;
+    // Once more with umask 0, for the bits the original asks for (the
+    // caps' safety net in `convert`).
+    let requested = match exec::requested_modes(&original.argv, case, &original.jail) {
+        Ok(requested) => requested,
+        Err(e) => {
+            say!(
+                "오류  {}  원본을 umask 0으로 실행하지 못했습니다: {e}",
+                case.name
+            );
+            return Ok(false);
+        }
+    };
+    outcome::write_expected(case, &first, Some(&requested))?;
     say!("기록  {:<24} 원본 {}", case.name, format_millis(time));
     Ok(true)
 }

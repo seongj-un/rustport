@@ -103,13 +103,22 @@ pub fn mode_caps(program: &Program) -> ModeCaps {
     }
 }
 
+/// The bits of a recorded mode the safety net compares with the caps
+/// (review of PR #74): the permission bits and sticky, which the program's
+/// request alone decides when the case runs with umask 0. Setuid and
+/// setgid are left out: Linux gives a folder made in a setgid folder
+/// setgid whatever the request (a setgid cache folder would otherwise
+/// lift every folder cap), and may clear setgid on a file.
+pub const REQUESTABLE_BITS: u32 = 0o1777;
+
 /// Issue #72: clears the cap of each kind a recorded mode passes
 /// ([`super::Skeleton::widen_mode_caps`]), with one note per kind
-/// cleared: `made` is `(case, path, bits)`, a folder's path ending in `/`.
+/// cleared: `made` is `(case, path, bits)`, a folder's path ending in `/`,
+/// the bits the original asked for (`expected/requested_modes.json`).
 pub(super) fn widen(caps: &mut ModeCaps, made: &[&(String, String, u32)]) -> Vec<String> {
     let mut notes = Vec::new();
     for (case, path, bits) in made.iter().copied() {
-        let bits = *bits & 0o7777;
+        let bits = *bits & REQUESTABLE_BITS;
         let (cap, kind) = if path.ends_with('/') {
             (&mut caps.folder, "폴더")
         } else {
@@ -119,7 +128,7 @@ pub(super) fn widen(caps: &mut ModeCaps, made: &[&(String, String, u32)]) -> Vec
             && bits & !c != 0
         {
             notes.push(format!(
-                "케이스 {case}에서 원본이 만든 {path}의 권한 {bits:04o}가 규칙이 계산한 {kind} 권한 상한 {c:04o}보다 넓어 {kind}에는 상한을 두지 않습니다(issue #72)"
+                "케이스 {case}에서 원본이 {path}에 요청한 권한 {bits:04o}가 규칙이 계산한 {kind} 권한 상한 {c:04o}보다 넓어 {kind}에는 상한을 두지 않습니다(issue #72)"
             ));
             *cap = None;
         }
@@ -207,11 +216,14 @@ mod tests {
             file: Some(0o666),
             folder: Some(0o700),
         };
+        // Review of PR #74: the kernel's setgid on a folder made in a
+        // setgid folder (0o2700) and a setuid request are not compared.
         let made = [
             ("a".to_string(), "out.txt".to_string(), 0o644),
             ("b".to_string(), "loop/493".to_string(), 0o755),
             ("b".to_string(), "/HOME/x".to_string(), 0o600),
-            ("c".to_string(), "d/".to_string(), 0o700),
+            ("c".to_string(), "d/".to_string(), 0o2700),
+            ("c".to_string(), "s".to_string(), 0o4600),
         ];
         let notes = widen(&mut caps, &made.iter().collect::<Vec<_>>());
         assert_eq!(
@@ -224,13 +236,15 @@ mod tests {
         assert_eq!(
             notes,
             [
-                "케이스 b에서 원본이 만든 loop/493의 권한 0755가 규칙이 계산한 파일 권한 상한 0666보다 넓어 파일에는 상한을 두지 않습니다(issue #72)"
+                "케이스 b에서 원본이 loop/493에 요청한 권한 0755가 규칙이 계산한 파일 권한 상한 0666보다 넓어 파일에는 상한을 두지 않습니다(issue #72)"
             ]
         );
-        let folder = ("e".to_string(), "deep/".to_string(), 0o755);
-        let notes = widen(&mut caps, &[&folder]);
+        // Sticky is the program's request, compared as the other bits.
+        let sticky = ("e".to_string(), "shared/".to_string(), 0o1700);
+        let notes = widen(&mut caps, &[&sticky]);
         assert_eq!(caps.folder, None);
-        assert_eq!(notes.len(), 1);
-        assert!(widen(&mut caps, &[&folder]).is_empty());
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(widen(&mut caps, &[&sticky]).is_empty());
+        assert_eq!(REQUESTABLE_BITS, 0o1777);
     }
 }
