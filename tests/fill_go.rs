@@ -327,6 +327,11 @@ fn answers_past_the_record_or_the_skeletons_types_are_refused() {
             "use std as s; s::println!(\"x\"); 0",
             "std, core, alloc을 다른 이름으로 가져올 수 없습니다",
         ),
+        // Only `go::` macros are the runtime's: `s::println!` is std's.
+        (
+            "use std as s; s::println!(\"x\"); 0",
+            "Go 변환에서는 표준 입출력을 런타임으로만 씁니다",
+        ),
     ] {
         let got = answer(&s, id, body);
         assert!(
