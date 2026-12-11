@@ -41,6 +41,12 @@ import time
 
 MAX_CALLS = 64
 MAX_ITEMS = 100_000
+# `ints` walks every call's values (wide ints) and checks the arguments of
+# each function's first MAX_CALLS calls: a run passing one list of n items
+# to n functions is n * n values. Past this many values in one run it
+# stops and says so (`stopped`); compare's capture still checks the chosen
+# functions.
+MAX_CHECKED_VALUES = 4_000_000
 MAX_DEPTH = 32
 I64_MIN = -(1 << 63)
 I64_MAX = (1 << 63) - 1
@@ -130,11 +136,12 @@ def canonical(value):
     return value
 
 
-def snapshot(value):
+def snapshot(value, budget=None):
     """`value` as it is now, to compare with when the call ends; None when
-    it cannot be written (it is then not checked)."""
+    it cannot be written or `budget` (a one-item list of values left) runs
+    out (it is then not checked)."""
     try:
-        return canonical(encode(value, [MAX_ITEMS]))
+        return canonical(encode(value, budget if budget is not None else [MAX_ITEMS]))
     except Unencodable:
         return None
 
@@ -242,12 +249,38 @@ def monitored(project, record_path, selected, mode):
     mutated = {}
     checked = {}
     open_checks = {}
+    left = [MAX_CHECKED_VALUES]
+    stopped = [False]
+
+    def walk_budget():
+        """A budget for one walk out of what the run has left, or None."""
+        if left[0] <= 0:
+            stopped[0] = True
+            return None
+        return [min(MAX_ITEMS, left[0])]
+
+    def spend(budget, given):
+        left[0] -= given - max(budget[0], 0)
+        if budget[0] < 0 and given < MAX_ITEMS:
+            stopped[0] = True
+
+    def wide_walk(key, value):
+        if key in wide:
+            return
+        budget = walk_budget()
+        if budget is None:
+            return
+        given = budget[0]
+        if has_wide_int(value, budget):
+            wide.add(key)
+        spend(budget, given)
 
     def check_end(key, frame):
         item = open_checks.pop(id(frame), None)
         if item is None or item[0] != key:
             return
         names = changed(item[1], item[2], item[3])
+        left[0] -= item[4]  # about what writing them again took
         if names:
             mutated[key] = sorted(set(mutated.get(key, ())) | set(names))
 
@@ -273,12 +306,16 @@ def monitored(project, record_path, selected, mode):
         frame = sys._getframe(1)
         values = arguments(code, frame)
         if mode == "ints":
-            if key not in wide and has_wide_int(values, [MAX_ITEMS]):
-                wide.add(key)
+            wide_walk(key, values)
             if key not in mutated and checked.get(key, 0) < MAX_CALLS:
-                checked[key] = checked.get(key, 0) + 1
-                open_checks[id(frame)] = (key, parameter_names(code), values,
-                                          [snapshot(v) for v in values])
+                budget = walk_budget()
+                if budget is not None:
+                    given = budget[0]
+                    before = [snapshot(v, budget) for v in values]
+                    spend(budget, given)
+                    checked[key] = checked.get(key, 0) + 1
+                    open_checks[id(frame)] = (key, parameter_names(code), values, before,
+                                              given - max(budget[0], 0))
             return None
         entries = calls.setdefault(key, [])
         stack = pending.setdefault(code, [])
@@ -309,8 +346,7 @@ def monitored(project, record_path, selected, mode):
         if key is None:
             return monitoring.DISABLE
         if mode == "ints":
-            if key not in wide and has_wide_int(value, [MAX_ITEMS]):
-                wide.add(key)
+            wide_walk(key, value)
             check_end(key, sys._getframe(1))
             return None
         stack = pending.get(code)
@@ -341,7 +377,7 @@ def monitored(project, record_path, selected, mode):
         monitoring.set_events(tool, 0)
         if mode == "ints":
             write(record_path, {"python": python_version(), "wide": sorted(wide),
-                                "mutated": mutated})
+                                "mutated": mutated, "stopped": stopped[0]})
         else:
             write(record_path, {"python": python_version(), "calls": calls})
 

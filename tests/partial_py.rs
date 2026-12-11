@@ -225,6 +225,59 @@ fn the_capture_records_calls_that_changed_their_arguments() {
     assert_eq!(total["args_changed"], 0, "{total}");
 }
 
+/// The run-time checks in time (review round 2): `ints` on a function
+/// called 2000 times with a list of 2000 items and on 2000 functions
+/// called once each with it is 2000 * 2000 values to walk. The hooks stop
+/// at MAX_CHECKED_VALUES (4 million) and say so (`stopped`), so the run
+/// stays linear in the program; what was checked before still counts (the
+/// function changing its list, called first).
+#[test]
+fn the_argument_check_of_2000_calls_runs_in_time() {
+    let n = 2000;
+    let dir = tempfile::tempdir().unwrap();
+    let mut script = String::from("def same(xs: list[int]) -> int:\n    return len(xs)\n\n\n");
+    for i in 0..n {
+        script.push_str(&format!(
+            "def f{i}(xs: list[int]) -> int:\n    return xs[0] + {i}\n\n\n"
+        ));
+    }
+    script.push_str("def grows(xs: list[int]) -> int:\n    xs.append(0)\n    return len(xs)\n\n\n");
+    script.push_str(&format!(
+        "grows([1, 2])\nXS = list(range({n}))\nfor _ in range({n}):\n    same(XS)\n"
+    ));
+    for i in 0..n {
+        script.push_str(&format!("f{i}(XS)\n"));
+    }
+    write(&dir.path().join("src/main.py"), &script);
+    let started = Instant::now();
+    let out = Run::new("python3")
+        .args(["-I", "-B"])
+        .arg(repo().join("frontends/python/partial_hooks.py"))
+        .arg("ints")
+        .arg(dir.path().join("src"))
+        .arg("record.json")
+        .arg("-")
+        .arg(dir.path().join("src/main.py"))
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    let took = started.elapsed();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    assert!(took.as_secs() < 60, "{took:?}");
+    let record: Value =
+        serde_json::from_slice(&fs::read(dir.path().join("record.json")).unwrap()).unwrap();
+    let grows_line = script
+        .lines()
+        .position(|l| l.starts_with("def grows"))
+        .unwrap()
+        + 1;
+    assert_eq!(
+        record["mutated"],
+        serde_json::json!({format!("main.py:{grows_line}"): ["xs"]})
+    );
+    assert_eq!(record["stopped"], true);
+}
+
 /// Which top-level code runs when a module is imported, as
 /// `partial_facts.py` reports it: a call (also inside an assignment, an
 /// `if` or a `try`), a loop; not imports, definitions, plain values, a
@@ -717,7 +770,20 @@ fn suggest_reads_worst_shapes_of_2000_in_time() {
             "def q{i}() -> int:\n    heapq.heappush(QUEUE, {i})\n    return QUEUE[0]\n\n\n"
         ));
     }
-    let shapes: [(&str, &[(&str, &str)]); 7] = [
+    // A chain of 2000 calls ending in a function that changes its
+    // argument: `mutates_args` spreads 2000 deep (review round 2).
+    let mut chain_mut = String::new();
+    for i in 0..n - 1 {
+        chain_mut.push_str(&format!(
+            "def m{i}(xs: list[int]) -> int:\n    return m{}(xs) + 1\n\n\n",
+            i + 1
+        ));
+    }
+    chain_mut.push_str(&format!(
+        "def m{}(xs: list[int]) -> int:\n    xs.append(1)\n    return len(xs)\n",
+        n - 1
+    ));
+    let shapes: [(&str, &[(&str, &str)]); 8] = [
         ("chain", &[("main.py", &chain)]),
         ("chain-io", &[("main.py", &chain_io)]),
         ("same-name", &[("main.py", &same_name)]),
@@ -728,6 +794,7 @@ fn suggest_reads_worst_shapes_of_2000_in_time() {
         ),
         ("same-pattern", &[("main.py", &pattern)]),
         ("changes", &[("main.py", &changes)]),
+        ("chain-mutates", &[("main.py", &chain_mut)]),
     ];
     for (name, files) in shapes {
         let project = dir.path().join(name);
@@ -768,6 +835,12 @@ fn suggest_reads_worst_shapes_of_2000_in_time() {
                     codes(entry(&report, "main.py:fill")).contains(&"mutates_args".to_string())
                 );
                 assert!(codes(entry(&report, "main.py:q7")).contains(&"state".to_string()));
+            }
+            "chain-mutates" => {
+                // The skeleton also gives the chain `&mut` (`boundary`).
+                assert_eq!(candidates, 0);
+                assert!(codes(entry(&report, "main.py:m0")).contains(&"bundle".to_string()));
+                assert!(details(entry(&report, "main.py:m0")).contains("main.py:m1999"));
             }
             _ => unreachable!(),
         }

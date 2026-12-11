@@ -217,6 +217,9 @@ pub struct Measured {
     /// Per function, the parameters whose argument a call changed in place
     /// (the argument compared before and after the call).
     pub mutated: BTreeMap<(String, u32), BTreeSet<String>>,
+    /// Cases whose run reached the hooks' limit of checked values: their
+    /// later calls were not checked for wide ints or changed arguments.
+    pub partly_checked: Vec<String>,
     pub wall_s: f64,
     pub cases: usize,
     pub missing: Vec<String>,
@@ -841,6 +844,9 @@ pub fn measure(sample: &Sample, isolation: crate::sandbox::Isolation) -> Result<
                         measured.wide_ints.insert((file.to_string(), line));
                     }
                 }
+                if one["stopped"].as_bool() == Some(true) {
+                    measured.partly_checked.push(case.name.clone());
+                }
                 for (key, names) in one["mutated"].as_object().into_iter().flatten() {
                     if let Some((file, line)) = key.rsplit_once(':')
                         && let Ok(line) = line.parse()
@@ -910,6 +916,15 @@ pub fn suggest(options: &SuggestOptions) -> Result<bool, Error> {
             for why in &measured.missing {
                 progress(options.json, &format!("  프로파일 없음  {why}"));
             }
+            for case in &measured.partly_checked {
+                progress(
+                    options.json,
+                    &format!(
+                        "  일부만 확인  {}: 값 400만 개를 넘게 살펴 뒤의 호출은 i64 밖 int와 인자 변경을 보지 않았습니다(고른 함수는 compare가 다시 확인합니다)",
+                        escape_controls(case)
+                    ),
+                );
+            }
             Some(measured)
         }
         None => None,
@@ -950,6 +965,7 @@ pub fn report_json(analysis: &Analysis, facts: &Facts) -> Value {
         "python": facts.python,
         "boundary_cost_us": PY_BOUNDARY_SECONDS * 1e6,
         "profiled_cases": analysis.measured.as_ref().map(|m| m.cases),
+        "partly_checked_cases": analysis.measured.as_ref().map(|m| &m.partly_checked),
         "wall_s": analysis.measured.as_ref().map(|m| m.wall_s),
         "candidates": candidates,
         "excluded": excluded,
