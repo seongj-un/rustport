@@ -279,7 +279,12 @@ fn check(ts_name: &str, body: &str) -> (Vec<String>, Vec<String>) {
 
 #[test]
 fn answers_are_checked_against_the_records() {
-    // (function, answer body, mode problems).
+    // (function, answer body, 1 where the permission shape check refused
+    // the answer before issue #71). Issue #71 took that check out: the
+    // runtime caps the bits at what the original's calls can give and
+    // compare checks them, so each answer here is taken now, but where
+    // the frontend could not follow the original's mode (no answer can
+    // be checked against it; the conversion stops before the model).
     let cases: &[(&str, &str, usize)] = &[
         (
             "(top-level statements)",
@@ -1043,22 +1048,28 @@ fn answers_are_checked_against_the_records() {
             0,
         ),
     ];
-    for (ts_name, body, problems) in cases {
-        let (modes, all) = check(ts_name, body);
-        assert_eq!(modes.len(), *problems, "{ts_name}: {body}: {all:?}");
-        if *problems == 0 {
-            assert!(all.is_empty(), "{ts_name}: {body}: {all:?}");
+    let unknown: BTreeSet<String> = records()
+        .into_iter()
+        .filter(|(_, r)| {
+            r.mode
+                .as_ref()
+                .is_some_and(|m| m.names.is_empty() && m.literals.is_empty() && m.parts.is_empty())
+        })
+        .map(|(owner, _)| owner)
+        .collect();
+    let mut wrong = Vec::new();
+    for (ts_name, body, _) in cases {
+        let (_, all) = check(ts_name, body);
+        let good = if unknown.contains(*ts_name) {
+            !all.is_empty() && all.iter().all(|m| m.contains("알아내지 못했습니다"))
+        } else {
+            all.is_empty()
+        };
+        if !good {
+            wrong.push(format!("{ts_name}: {body}: {all:?}"));
         }
     }
-    // The message names the call, its line, the options and the ways to
-    // meet it.
-    let (modes, _) = check("localNumber", "js::rt_mkdir(dir, false, None).ok();");
-    assert!(
-        modes[0].starts_with("원본 TypeScript 함수의 mkdirSync(")
-            && modes[0].contains("권한을 `dirMode`로 주는데")
-            && modes[0].contains("dirMode 중 하나를 또는 0o700를 모두"),
-        "{modes:?}"
-    );
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     let (modes, _) = check("argvMode", "js::rt_mkdir(dir, false, Some(0o700)).ok();");
     assert!(
         modes[0].contains(

@@ -239,73 +239,51 @@ fn go_answers_reach_streams_processes_and_files_only_through_the_runtime() {
 }
 
 /// `run` writes the report with `os.WriteFile(*out, ..., reportPerm)`
-/// (`const reportPerm = 0o644`): the answer's `rt_write_file` call must
-/// pass the constant or its value, as the Go frontend recorded the call
-/// from `go/types` (stage 4 decision 7).
+/// (`const reportPerm = 0o644`). Issue #71: the answer check no longer
+/// reads the permission argument; the frontend's record gives the call's
+/// bound, the rules cap the runtime's file writes at it from `main`, and
+/// `rt_write_file` refuses more bits when it runs (`tests/mode_caps.rs`).
 #[test]
-fn go_permissions_are_compared_with_the_frontends_record() {
+fn go_permission_arguments_are_left_to_the_runtime() {
     let (s, _) = invstock();
     let id = "main_go::run";
     let slot = s.slots.iter().find(|slot| slot.id == id).unwrap();
     assert!(slot.writes_files);
+    assert_eq!(slot.file_modes[0].bound, Some(0o644));
+    assert!(
+        s.main_rs()
+            .contains("fn main() {\n    go::os::seal_mode_caps(Some(0o644), "),
+        "{}",
+        s.main_rs()
+    );
     for body in [
         "let _ = go::os::rt_write_file(\"o\", b\"\", REPORT_PERM as u32); 0",
         "let _ = go::os::rt_write_file(\"o\", b\"\", 0o644); 0",
         "let perm = 0o644; let _ = go::os::rt_write_file(\"o\", b\"\", perm); 0",
-    ] {
-        let got = answer(&s, id, body);
-        assert!(got.problems.is_empty(), "{body}: {}", messages(&got));
-    }
-    for body in [
         "let _ = go::os::rt_write_file(\"o\", b\"\", 0o600); 0",
         "let _ = go::os::rt_write_file(\"o\", b\"\", go::os::MODE_PERM); 0",
         "let report_perm = 0o600; let _ = go::os::rt_write_file(\"o\", b\"\", report_perm); 0",
     ] {
         let got = answer(&s, id, body);
-        assert!(
-            messages(&got).contains(
-                "원본 Go 함수의 os.WriteFile(68번째 줄)가 권한을 `reportPerm`로 주는데 응답의 rt_ 호출 인자에 그 권한이 없습니다"
-            ),
-            "{body}: {}",
-            messages(&got)
-        );
+        assert!(got.problems.is_empty(), "{body}: {}", messages(&got));
     }
 }
 
 /// The answers PR #68's security review got past the check (issue #69),
-/// each refused now: permission bits added to the recorded constant, a
-/// runtime call the original does not make, a helper that writes, the
-/// runtime function taken as a value or renamed, an `impl Drop` for
-/// another module's type (by path, imported, in a body, in a macro's
-/// arguments) and a printing macro imported under another name.
+/// each refused now: a runtime call the original does not make, a helper
+/// that writes, the runtime function taken as a value or renamed, an
+/// `impl Drop` for another module's type (by path, imported, in a body,
+/// in a macro's arguments) and a printing macro imported under another
+/// name. (Permission bits added to the recorded constant are the
+/// runtime's to refuse since issue #71.)
 #[test]
 fn answers_past_the_record_or_the_skeletons_types_are_refused() {
     let (s, _) = invstock();
     let id = "main_go::run";
     for (body, message) in [
         (
-            "let _ = go::os::rt_write_file(\"o\", b\"\", REPORT_PERM as u32 | 0o002); 0",
-            "rt_write_file에 원본 Go 함수가 주지 않은 권한 0o2를 넘겼습니다",
-        ),
-        (
-            "let _ = go::os::rt_write_file(\"o\", b\"\", REPORT_PERM as u32 | REPORT_PERM); 0",
-            "rt_write_file의 권한 인자는 원본 Go 함수가 준 이름 하나(`as u32` 가능)나 리터럴 하나로 써야 합니다. 원본이 연산 없이 권한을 주므로 `|`는 받지 않습니다",
-        ),
-        (
-            "let _ = go::os::rt_write_file(\"o\", b\"\", REPORT_PERM.wrapping_add(2)); 0",
-            "rt_write_file의 권한 인자는",
-        ),
-        (
             "let _ = go::os::rt_mkdir_all(\"d\", 0o777); let _ = go::os::rt_write_file(\"o\", b\"\", REPORT_PERM as u32); 0",
             "원본 Go 함수의 MkdirAll 호출은 0번인데 응답은 한 실행 경로에서 rt_mkdir_all를 1번 부릅니다",
-        ),
-        (
-            "let _ = go::os::rt_write_file(\"o\", b\"\", if true { REPORT_PERM } else { 0o777 }); 0",
-            "rt_write_file에 원본 Go 함수가 주지 않은 권한 0o777를 넘겼습니다",
-        ),
-        (
-            "let _ = go::os::rt_write_file(\"o\", b\"\", if true { REPORT_PERM } else { go::os::MODE_PERM }); 0",
-            "rt_write_file의 권한 인자 `MODE_PERM`는 원본 Go 함수가 그 호출의 권한으로 쓰는 이름이 아닙니다",
         ),
         (
             "let w = go::os::rt_write_file; let _ = w(\"o\", b\"\", REPORT_PERM as u32); 0",
@@ -346,10 +324,16 @@ fn answers_past_the_record_or_the_skeletons_types_are_refused() {
         assert!(got.functions.is_empty(), "{body}");
     }
     // The recorded constant, cast or not, its value, and an `if` between
-    // such are taken.
+    // such are taken; so are wider bits since issue #71 (the runtime's
+    // cap refuses them at the write).
     for body in [
         "let _ = go::os::rt_write_file(\"o\", b\"\", (REPORT_PERM as u32)); 0",
         "let _ = go::os::rt_write_file(\"o\", b\"\", if true { REPORT_PERM } else { 0o644 }); 0",
+        "let _ = go::os::rt_write_file(\"o\", b\"\", REPORT_PERM as u32 | 0o002); 0",
+        "let _ = go::os::rt_write_file(\"o\", b\"\", REPORT_PERM as u32 | REPORT_PERM); 0",
+        "let _ = go::os::rt_write_file(\"o\", b\"\", REPORT_PERM.wrapping_add(2)); 0",
+        "let _ = go::os::rt_write_file(\"o\", b\"\", if true { REPORT_PERM } else { 0o777 }); 0",
+        "let _ = go::os::rt_write_file(\"o\", b\"\", if true { REPORT_PERM } else { go::os::MODE_PERM }); 0",
     ] {
         let got = answer(&s, id, body);
         assert!(got.problems.is_empty(), "{body}: {}", messages(&got));
@@ -404,64 +388,37 @@ fn answers_past_the_record_or_the_skeletons_types_are_refused() {
 
 /// The answers PR #70's reviews got past the check or refused wrongly.
 /// On invstock's `run` (`os.WriteFile(*out, .., reportPerm)`, a constant
-/// of 0o644): the recorded name bound again (by `let`, a pattern, a
-/// closure's parameter, a nested function, a field of the answer's own
-/// type), a write in a closure or a nested function the original does not
-/// have, and a skeleton type under another name are refused.
+/// of 0o644): a write in a closure, a nested function or a trait's
+/// default method the original does not have, a write or a `let` in a
+/// macro argument that is no expression, and a skeleton type under
+/// another name are refused. The recorded name bound again, an alias, an
+/// associated constant, `&mut`, a helper's value: taken by the check
+/// since issue #71, as the runtime's cap refuses their bits at the write
+/// (`tests/mode_caps.rs` runs them).
 #[test]
 fn answers_past_pr70s_reviews_are_refused() {
     let (s, _) = invstock();
     let id = "main_go::run";
-    let rebound = "rt_write_file의 권한 인자 `report_perm`를 응답이 다시 묶었습니다";
     let closure = "원본 Go 함수의 파일 쓰기는 함수 리터럴(클로저) 안에 있지 않으므로, 클로저나 중첩 함수 안에서 파일을 바꾸는 런타임 함수를 부를 수 없습니다";
     for (body, message) in [
-        (
-            "let report_perm: u32 = 0o700 | 0o077; let _ = go::os::rt_write_file(\"o\", b\"\", report_perm); 0",
-            rebound,
-        ),
-        (
-            "let report_perm: u32 = (0o777); let _ = go::os::rt_write_file(\"o\", b\"\", report_perm); 0",
-            rebound,
-        ),
-        (
-            "let report_perm = 0o777 as u32; let _ = go::os::rt_write_file(\"o\", b\"\", report_perm); 0",
-            rebound,
-        ),
-        (
-            "fn report_perm() -> u32 { 0o777 } let _ = go::os::rt_write_file(\"o\", b\"\", report_perm()); 0",
-            "`report_perm()`는 응답이 만든 함수나 클로저입니다",
-        ),
-        (
-            "struct Perms { report_perm: u32 } let p = Perms { report_perm: 0o777 }; let _ = go::os::rt_write_file(\"o\", b\"\", p.report_perm); 0",
-            "rt_write_file의 권한 인자 `p.report_perm`는 원본 Go 함수가 그 호출의 권한으로 쓰는 이름이 아닙니다",
-        ),
         (
             "let _ = (|report_perm: u32| go::os::rt_write_file(\"o\", b\"\", report_perm))(0o777); 0",
             closure,
         ),
+        // Argus's second review: a trait's default method, called twice.
         (
-            "let _ = (|report_perm: u32| go::os::rt_write_file(\"o\", b\"\", report_perm))(0o777); 0",
-            "rt_write_file의 권한 인자 `report_perm`를 응답이 다시 묶었습니다(클로저 매개변수)",
+            "trait W { fn w(&self) { let _ = go::os::rt_write_file(\"o\", b\"\", REPORT_PERM as u32); } } struct T; impl W for T {} T.w(); T.w(); 0",
+            closure,
+        ),
+        // Arguments no expression reads: writes not counted per run, a
+        // `let` no other check sees.
+        (
+            "let _ = vec![go::os::rt_write_file(\"o\", b\"\", REPORT_PERM as u32); 2]; 0",
+            "식으로 읽히지 않는 매크로 인자(`vec!`) 안에서는 파일을 바꾸는 런타임 함수를 부를 수 없습니다(몇 번 부르는지 셀 수 없습니다): rt_write_file",
         ),
         (
-            "if let Some(report_perm) = Some(0o777u32) { let _ = go::os::rt_write_file(\"o\", b\"\", report_perm); } 0",
-            "rt_write_file의 권한 인자 `report_perm`를 응답이 다시 묶었습니다(if let 패턴)",
-        ),
-        (
-            "let report_perm = 0o600; let _ = go::os::rt_write_file(\"o\", b\"\", if true { report_perm } else { REPORT_PERM }); 0",
-            rebound,
-        ),
-        (
-            "const RP: u32 = 0o776 + 1; let report_perm = RP; let _ = go::os::rt_write_file(\"o\", b\"\", report_perm); 0",
-            rebound,
-        ),
-        (
-            "const RP: u32 = 0o776 + 1; let rp = RP; let _ = go::os::rt_write_file(\"o\", b\"\", rp); 0",
-            "rt_write_file의 권한 인자는 원본 Go 함수가 준 이름 하나",
-        ),
-        (
-            "let _ = go::os::rt_write_file(\"o\", b\"\", go::os::MODE_PERM); 0",
-            "권한을 `reportPerm`로 주는데 응답의 rt_ 호출 인자에 그 권한이 없습니다",
+            "let m = vec![{ let report_perm = 0o777; report_perm }; 1]; let _ = go::os::rt_write_file(\"o\", b\"\", m[0]); 0",
+            "식으로 읽히지 않는 매크로 인자(`vec!`) 안에 let을 둘 수 없습니다",
         ),
         // Writes a closure or a nested function could make again.
         (
@@ -479,22 +436,6 @@ fn answers_past_pr70s_reviews_are_refused() {
         (
             "go::println!(\"{}\", (|| go::os::rt_write_file(\"o\", b\"\", REPORT_PERM as u32).is_none())()); 0",
             closure,
-        ),
-        // A name bound in a macro's arguments.
-        (
-            "go::println!(\"{}\", { let report_perm = 0o777; go::os::rt_write_file(\"o\", b\"\", report_perm).is_none() }); 0",
-            rebound,
-        ),
-        // A call of no recorded name.
-        (
-            "let _ = go::os::rt_write_file(\"o\", b\"\", if true { REPORT_PERM } else { stdin_mode() }); 0",
-            "rt_write_file의 권한 인자 `stdin_mode()`는 원본 Go 함수가 그 호출의 권한으로 쓰는 이름이 아닙니다",
-        ),
-        // Names bound to each other: `b` is read through `a` (0o777) on
-        // its own too, not taken as good from inside `a`'s reading.
-        (
-            "let mut b = REPORT_PERM; let mut a = b; a = 0o777; b = a; if a == 0 { let _ = go::os::rt_write_file(\"o\", b\"\", a); } else { let _ = go::os::rt_write_file(\"o\", b\"\", b); } 0",
-            "(응답: `b`)",
         ),
         // A skeleton type under another name, in a body.
         (
@@ -515,11 +456,25 @@ fn answers_past_pr70s_reviews_are_refused() {
         assert!(got.functions.is_empty(), "{body}");
     }
     // A loop's writes are the original's one call (the count's design),
-    // the recorded constant, a local bound to its value.
+    // the recorded constant, a local bound to its value. Since issue #71
+    // also every value shape the reviews used to reach 0o777: the check
+    // takes them and the runtime refuses the bits.
     for body in [
         "for p in [\"a\", \"b\"] { let _ = go::os::rt_write_file(p, b\"\", REPORT_PERM as u32); } 0",
         "let perm = 0o644; let _ = go::os::rt_write_file(\"o\", b\"\", perm); 0",
         "let perm = if true { REPORT_PERM } else { 0o644 }; let _ = go::os::rt_write_file(\"o\", b\"\", perm); 0",
+        "let report_perm: u32 = 0o700 | 0o077; let _ = go::os::rt_write_file(\"o\", b\"\", report_perm); 0",
+        "let report_perm = 0o777 as u32; let _ = go::os::rt_write_file(\"o\", b\"\", report_perm); 0",
+        "fn report_perm() -> u32 { 0o777 } let _ = go::os::rt_write_file(\"o\", b\"\", report_perm()); 0",
+        "struct Perms { report_perm: u32 } let p = Perms { report_perm: 0o777 }; let _ = go::os::rt_write_file(\"o\", b\"\", p.report_perm); 0",
+        "if let Some(report_perm) = Some(0o777u32) { let _ = go::os::rt_write_file(\"o\", b\"\", report_perm); } 0",
+        "go::println!(\"{}\", { let report_perm = 0o777; go::os::rt_write_file(\"o\", b\"\", report_perm).is_none() }); 0",
+        "let mut b = REPORT_PERM; let mut a = b; a = 0o777; b = a; if a == 0 { let _ = go::os::rt_write_file(\"o\", b\"\", a); } else { let _ = go::os::rt_write_file(\"o\", b\"\", b); } 0",
+        // Argus's second review.
+        "use go::os::MODE_PERM as REPORT_PERM; let _ = go::os::rt_write_file(\"o\", b\"\", REPORT_PERM); 0",
+        "struct H; impl H { const REPORT_PERM: u32 = 0o777; } let _ = go::os::rt_write_file(\"o\", b\"\", H::REPORT_PERM); 0",
+        "let mut mode = REPORT_PERM; let r = &mut mode; *r = 0o777; let _ = go::os::rt_write_file(\"o\", b\"\", mode); 0",
+        "let mut mode = REPORT_PERM; let _ = std::mem::replace(&mut mode, 0o777); let _ = go::os::rt_write_file(\"o\", b\"\", mode); 0",
     ] {
         let got = answer(&s, id, body);
         assert!(got.problems.is_empty(), "{body}: {}", messages(&got));
@@ -561,8 +516,9 @@ fn answers_past_pr70s_reviews_are_refused() {
             );
         }
     }
-    // The answer's own helpers named as the record names are what the
-    // slot passes then: refused.
+    // The answer's own helpers named as the record names: taken since
+    // issue #71 (refused before; the runtime's cap holds whatever they
+    // give).
     let wanted: BTreeSet<String> = [id.to_string()].into();
     let ask = Ask {
         skeleton: &s,
@@ -576,17 +532,9 @@ fn answers_past_pr70s_reviews_are_refused() {
         .find(|slot| slot.id == id)
         .and_then(|slot| slot.signature.clone())
         .unwrap();
-    for (helper, argument, message) in [
-        (
-            "fn report_perm() -> u32 {\n    0o777\n}\n",
-            "report_perm()",
-            "`report_perm()`는 응답이 만든 함수나 클로저입니다",
-        ),
-        (
-            "const RP: u32 = 0o777;\n",
-            "RP",
-            "권한을 `reportPerm`로 주는데 응답의 rt_ 호출 인자에 그 권한이 없습니다",
-        ),
+    for (helper, argument) in [
+        ("fn report_perm() -> u32 {\n    0o777\n}\n", "report_perm()"),
+        ("const RP: u32 = 0o777;\n", "RP"),
     ] {
         let got = read(
             &ask,
@@ -594,12 +542,7 @@ fn answers_past_pr70s_reviews_are_refused() {
                 "```rust\n{helper}\n{signature} {{\n    let _ = go::os::rt_write_file(\"o\", b\"\", {argument});\n    0\n}}\n```\n"
             ),
         );
-        assert!(
-            messages(&got).contains(message),
-            "{helper}: {}",
-            messages(&got)
-        );
-        assert!(got.functions.is_empty(), "{helper}");
+        assert!(got.problems.is_empty(), "{helper}: {}", messages(&got));
     }
 }
 
@@ -686,6 +629,33 @@ fn go_modes_of_operators_parameters_methods_and_closures() {
             "twice",
             "let write = |p: &str| go::os::rt_write_file(p, &[], 0o644); let _ = write(a); let _ = write(b); unreachable!()",
         ),
+        // Issue #71: wider bits are the runtime's to refuse (the caps:
+        // `save` 0o644 from its one caller, `mkdirs` 0o755|0o100, `write`
+        // none, `c.perm()` being a call).
+        (
+            "save",
+            "let mode = 0o777; let _ = go::os::rt_write_file(path, &[], mode); unreachable!()",
+        ),
+        (
+            "save",
+            "let mode = mode | 0o022; let _ = go::os::rt_write_file(path, &[], mode); unreachable!()",
+        ),
+        (
+            "save",
+            "let _ = go::os::rt_write_file(path, &[], 0o777); unreachable!()",
+        ),
+        (
+            "mkdirs",
+            "let _ = go::os::rt_mkdir_all(dir, perm | 0o100 | 0o002); unreachable!()",
+        ),
+        (
+            "mkdirs",
+            "if let Some(perm) = Some(0o777) { let _ = go::os::rt_mkdir_all(dir, perm | 0o100); } unreachable!()",
+        ),
+        (
+            "write",
+            "let _ = go::os::rt_write_file(path, &[], self.perm() | 0o002); unreachable!()",
+        ),
     ] {
         let got = check(name, body);
         assert!(
@@ -694,53 +664,21 @@ fn go_modes_of_operators_parameters_methods_and_closures() {
             messages(&got)
         );
     }
+    let bounds: Vec<(String, Option<u64>)> = s
+        .slots
+        .iter()
+        .flat_map(|slot| slot.file_modes.iter().map(|r| (slot.name.clone(), r.bound)))
+        .collect();
+    assert_eq!(
+        bounds,
+        [
+            ("write".to_string(), None),
+            ("save".to_string(), Some(0o644)),
+            ("mkdirs".to_string(), Some(0o755)),
+            ("twice".to_string(), Some(0o644)),
+        ]
+    );
     for (name, body, message) in [
-        (
-            "save",
-            "let mode = 0o777; let _ = go::os::rt_write_file(path, &[], mode); unreachable!()",
-            "rt_write_file의 권한 인자 `mode`를 응답이 다시 묶었습니다",
-        ),
-        (
-            "save",
-            "let mode = mode | 0o022; let _ = go::os::rt_write_file(path, &[], mode); unreachable!()",
-            "rt_write_file의 권한 인자 `mode`를 응답이 다시 묶었습니다",
-        ),
-        (
-            "save",
-            "let _ = go::os::rt_write_file(path, &[], 0o777); unreachable!()",
-            "권한을 `mode`로 주는데 응답의 rt_ 호출 인자에 그 권한이 없습니다",
-        ),
-        (
-            "mkdirs",
-            "let _ = go::os::rt_mkdir_all(dir, perm | 0o100 | 0o002); unreachable!()",
-            "rt_mkdir_all에 원본 Go 함수가 주지 않은 권한 0o2를 넘겼습니다",
-        ),
-        (
-            "mkdirs",
-            "let perm = 0o777; let _ = go::os::rt_mkdir_all(dir, perm | 0o100); unreachable!()",
-            "rt_mkdir_all에 원본 Go 함수가 주지 않은 권한 0o777를 넘겼습니다",
-        ),
-        // A part bound by a pattern holds what the check cannot read.
-        (
-            "mkdirs",
-            "if let Some(perm) = Some(0o777) { let _ = go::os::rt_mkdir_all(dir, perm | 0o100); } unreachable!()",
-            "rt_mkdir_all의 권한 인자 `perm`는 let이나 대입으로 값을 준 이름이어야 합니다(if let 패턴로 묶음)",
-        ),
-        (
-            "write",
-            "let _ = go::os::rt_write_file(path, &[], self.mode); unreachable!()",
-            "권한을 `c.perm()`로 주는데 응답의 rt_ 호출 인자에 그 권한이 없습니다",
-        ),
-        (
-            "write",
-            "let _ = go::os::rt_write_file(path, &[], self.perm() | 0o002); unreachable!()",
-            "rt_write_file에 원본 Go 함수가 주지 않은 권한 0o2를 넘겼습니다",
-        ),
-        (
-            "write",
-            "let _ = go::os::rt_write_file(path, &[], other.perm()); unreachable!()",
-            "rt_write_file의 권한 인자 `other.perm()`는 원본 Go 함수가 그 호출의 권한으로 쓰는 이름이 아닙니다",
-        ),
         // The closure written out twice: two calls of one (Momus's note 2).
         (
             "twice",
