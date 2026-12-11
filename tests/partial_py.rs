@@ -1,10 +1,12 @@
 //! Stage 5A-py (docs/partial.md): `suggest`, `convert --partial` and
-//! `compare --partial` on the dupfind sample with its hand-written
-//! reference core, what they refuse, and the worst shapes of 2000 read in
-//! time. No model call.
+//! `compare --partial` on the dupfind sample and, for records and methods
+//! (5A-py2), the depots sample, each with its hand-written reference core,
+//! what they refuse, and the worst shapes of 2000 read in time. No model
+//! call.
 
 mod common;
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -14,6 +16,10 @@ use serde_json::Value;
 
 fn dupfind() -> PathBuf {
     repo().join("samples/python/dupfind")
+}
+
+fn depots() -> PathBuf {
+    repo().join("samples/python/depots")
 }
 
 fn run_json(out: &std::process::Output, what: &str) -> Value {
@@ -132,6 +138,185 @@ fn suggest_ranks_the_core_first_and_says_why_the_rest_stay() {
             assert!(!codes(e).iter().any(|c| c == "entry_script"), "{e}");
         }
     }
+}
+
+/// The record sample (stage 5A-py2): its computing core is methods of a
+/// dataclass of NamedTuples, and suggest ranks them first. A method
+/// changing its own object is left out (statically, and from the cases'
+/// run for one doing it through another name), as are the methods of a
+/// class that is no record; every kind of method of a record is a
+/// candidate.
+#[test]
+fn suggest_ranks_the_record_core_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let before = tree(&depots());
+    let report = suggest(&depots(), false, dir.path());
+    assert_eq!(tree(&depots()), before, "suggest changed the sample");
+    assert_eq!(report["profiled_cases"], 12);
+    let top: Vec<&str> = report["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .take(3)
+        .map(|c| c["id"].as_str().unwrap())
+        .collect();
+    for core in ["depots.py:Plan.refine", "depots.py:Plan.assign"] {
+        assert!(top.contains(&core), "{core} not in the top 3: {top:?}");
+    }
+    let refine = entry(&report, "depots.py:Plan.refine");
+    assert_eq!(
+        refine["signature"],
+        "pub fn refine(&self, rounds: i64) -> Result<Plan, Exception>"
+    );
+    assert!(
+        refine["bundle"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("depots.py:Point.dist2")),
+        "{refine}"
+    );
+    for id in [
+        "depots.py:Point.dist2",
+        "depots.py:Point.manhattan",
+        "depots.py:Point.parse",
+        "depots.py:Point.origin",
+        "depots.py:Plan.cost",
+    ] {
+        let e = entry(&report, id);
+        assert!(e["reasons"].as_array().unwrap().is_empty(), "{id}: {e}");
+    }
+    for (id, code) in [
+        ("depots.py:Plan.add_stop", "mutates_self"),
+        ("depots.py:Plan.heaviest_first", "mutates_self"),
+        ("depots.py:Ledger.summary", "method"),
+        ("main.py:main", "io"),
+    ] {
+        let e = entry(&report, id);
+        assert!(codes(e).iter().any(|c| c == code), "{id}: {e}");
+    }
+    // `stops = self.stops; stops.sort()`: the cases' run saw the object
+    // change.
+    let text = details(entry(&report, "depots.py:Plan.heaviest_first"));
+    assert!(
+        text.contains("케이스를 실행해 보니 호출 전후로 자기 객체(self)가 달라졌습니다"),
+        "{text}"
+    );
+    let text = details(entry(&report, "depots.py:Ledger.summary"));
+    assert!(
+        text.contains("depots.py:Ledger") && text.contains("__init__"),
+        "{text}"
+    );
+}
+
+/// The record sample's reference core: `convert --partial` writes a record
+/// for each dataclass and NamedTuple, a wrapper for each kind of method
+/// (`self` or `cls` first), the core keeps the record structs with only
+/// the chosen methods; with the hand-written core every case passes, the
+/// calls whose records do not fit (int fields, a subclass) go back as
+/// `type`, and the function comparison finds no difference.
+#[test]
+fn the_reference_record_conversion_passes_every_case() {
+    let dir = tempfile::tempdir().unwrap();
+    let out_dir = dir.path().join("out");
+    let before = tree(&depots());
+    let out = rustport()
+        .arg("convert")
+        .arg(depots())
+        .arg("--partial")
+        .arg(depots().join("reference-partial/rustport-partial.toml"))
+        .arg("--skeleton-only")
+        .arg("--out")
+        .arg(&out_dir)
+        .arg("--target-dir")
+        .arg(shared_target("partial"))
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}{}",
+        stdout_text(&out),
+        stderr_text(&out)
+    );
+    let plan: Value =
+        serde_json::from_slice(&fs::read(out_dir.join("rustport-partial.json")).unwrap()).unwrap();
+    assert_eq!(plan["schema_version"], 3);
+    let records: Vec<(&str, &str)> = plan["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| (r["id"].as_str().unwrap(), r["kind"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        records,
+        [
+            ("depots.py:Assignment", "named_tuple"),
+            ("depots.py:Plan", "dataclass"),
+            ("depots.py:Point", "dataclass"),
+            ("depots.py:Stop", "named_tuple"),
+        ]
+    );
+    let kinds: BTreeMap<&str, &str> = plan["functions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| (f["id"].as_str().unwrap(), f["kind"].as_str().unwrap()))
+        .collect();
+    assert_eq!(kinds["depots.py:Point.manhattan"], "property");
+    assert_eq!(kinds["depots.py:Point.parse"], "static");
+    assert_eq!(kinds["depots.py:Point.origin"], "class");
+    assert_eq!(kinds["depots.py:Plan.refine"], "method");
+    let core = fs::read_to_string(out_dir.join("core/src/depots.rs")).unwrap();
+    assert!(
+        !core.contains("fn heaviest_first") && !core.contains("fn add_stop"),
+        "{core}"
+    );
+    let linked = fs::read_to_string(out_dir.join("python/depots.py")).unwrap();
+    assert!(
+        linked.contains("_rustport_register('depots.py:Plan', Plan, ('depots', 'stops'))"),
+        "{linked}"
+    );
+    fs::copy(
+        depots().join("reference-partial/core/src/depots.rs"),
+        out_dir.join("core/src/depots.rs"),
+    )
+    .unwrap();
+    let out = compare_partial_on(&depots(), &out_dir);
+    let report = run_json(&out, "compare --partial depots");
+    let cases = report["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 12);
+    assert_eq!(report["passed"], 12, "{report}");
+    let case = |name: &str| cases.iter().find(|c| c["name"] == name).unwrap();
+    // Int fields and a subclass are no Point to the core.
+    for name in ["int-depots", "hub-depot"] {
+        let fallbacks = case(name)["fallbacks"].as_object().unwrap();
+        assert!(!fallbacks.is_empty(), "{name}");
+        for (id, why) in fallbacks {
+            assert_eq!(
+                why.as_object().unwrap().keys().collect::<Vec<_>>(),
+                ["type"],
+                "{name} {id}"
+            );
+        }
+    }
+    assert_eq!(
+        case("negative-rounds")["fallbacks"],
+        serde_json::json!({"depots.py:Plan.refine": {"exception": 1}})
+    );
+    assert_eq!(case("basic")["fallbacks"], serde_json::json!({}));
+    assert_eq!(report["core_failed"], serde_json::json!({}), "{report}");
+    let functions = report["functions"].as_object().unwrap();
+    assert_eq!(functions.len(), 7);
+    for (id, f) in functions {
+        assert_eq!(f["different"], 0, "{id}: {f}");
+        assert_eq!(f["core_failed"], 0, "{id}: {f}");
+        assert_eq!(f["original_differs"], 0, "{id}: {f}");
+        assert_eq!(f["args_changed"], 0, "{id}: {f}");
+        assert!(f["same"].as_u64().unwrap() > 0, "{id}: {f}");
+    }
+    assert!(cases.iter().all(|c| c["judged"] == true), "{report}");
+    assert_eq!(report["unchecked_functions"], serde_json::json!([]));
+    assert_eq!(tree(&depots()), before, "a run changed the sample");
 }
 
 /// suggest checks the arguments at run time (Hermes-Jun's review round 2

@@ -1,0 +1,2 @@
+# Plan.refine raises ValueError for rounds below zero: a runtime error.
+args = ["stops.txt", "--depot", "1.0,1.0", "--rounds", "-1"]

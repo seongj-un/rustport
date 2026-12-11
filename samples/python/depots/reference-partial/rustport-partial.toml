@@ -1,0 +1,12 @@
+# The functions depots' reference partial conversion moves to Rust
+# (docs/partial.md): the records' methods of every kind. Give this file to
+# `rustport convert --partial`.
+functions = [
+    "depots.py:Plan.refine",
+    "depots.py:Plan.assign",
+    "depots.py:Plan.cost",
+    "depots.py:Point.dist2",
+    "depots.py:Point.manhattan",
+    "depots.py:Point.parse",
+    "depots.py:Point.origin",
+]

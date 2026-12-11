@@ -1,0 +1,2 @@
+# Twelve stops (Hangul names), three depots, ten rounds at most.
+args = ["stops.txt", "--depot", "0.0,0.0", "--depot", "50.5,50.5", "--depot", "100.0,0.0"]

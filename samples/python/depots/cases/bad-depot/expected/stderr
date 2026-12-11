@@ -1,0 +1,2 @@
+사용법 오류: --depot 1.5,abc: could not convert string to float: 'abc'
+사용법: main.py <정류장 파일|-|--generate N> --depot x,y ... [--hub x,y] [--rounds N] [--save 파일]

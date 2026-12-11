@@ -1,0 +1,2 @@
+# The report goes to a file (report.json) and stdout says so.
+args = ["stops.txt", "--depot", "20.0,20.0", "--depot", "70.0,70.0", "--save", "report.json"]

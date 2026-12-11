@@ -1,0 +1,2 @@
+# No --depot: a usage error.
+args = ["stops.txt"]

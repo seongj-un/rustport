@@ -1,0 +1,9 @@
+name = "depots"
+lang = "python"
+description = "배송 정류장을 가장 가까운 거점에 배정하고, 거점을 정류장 무게 중심으로 옮기는 CLI(부분 변환 레코드 샘플: 계산 핵심이 dataclass·NamedTuple과 그 메서드에 있음)"
+
+[original]
+run = ["python3", "-B", "{src}/main.py"]
+
+[rust]
+bin = "depots"
