@@ -396,7 +396,7 @@ def make(d: str) -> None:
     fs::write(
         dir.path().join("main.py"),
         r#"import app.settings
-import app.inner.use
+import app.inner.use as use
 from app import settings
 
 settings.PKG = 0o755
@@ -568,6 +568,47 @@ def imported_here():
         .map(|u| (u.line, u.excerpt.as_str()))
         .collect();
     assert_eq!(found, [(23, "return fmt_csv"), (28, "return fmt_json")]);
+}
+
+/// Issue #83 (Momus's review of PR #81): two top-level module imports
+/// that bind one name (`import app` and `import app.klass` both bind
+/// `app`) stop: their two `use .. as app;` lines would not compile
+/// (E0252). One import per name, or `import app.klass as klass`, passes.
+#[test]
+fn two_module_imports_binding_one_name_stop() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir.path().join("app")).unwrap();
+    fs::write(dir.path().join("app/__init__.py"), "NAME = \"app\"\n").unwrap();
+    fs::write(dir.path().join("app/klass.py"), "SIZE = 1\n").unwrap();
+    fs::write(dir.path().join("app/other.py"), "SIZE = 2\n").unwrap();
+    fs::write(
+        dir.path().join("both.py"),
+        "import app\nimport app.klass\nimport app\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("subs.py"),
+        "import app.klass\nimport app.other\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("fine.py"),
+        "import app\nimport app.klass as klass\nfrom app import other\n",
+    )
+    .unwrap();
+    let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+    let stops: Vec<(&str, u32, &str)> = program
+        .unsupported
+        .iter()
+        .map(|u| (u.file.as_str(), u.line, u.construct.as_str()))
+        .collect();
+    assert_eq!(
+        stops,
+        [
+            ("both.py", 2, "two module imports bind the name app"),
+            ("subs.py", 2, "two module imports bind the name app"),
+        ]
+    );
 }
 
 /// Issue #83 (Argus's review of PR #81): marking n unsupported constructs

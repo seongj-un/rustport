@@ -2025,6 +2025,16 @@ class Extractor:
 
     def read_imports(self, rel, scope, module):
         program = self.program
+        # The project module each top-level module import binds to a name:
+        # two of them binding one name (`import app` and `import app.klass`
+        # both bind `app`) would be two `use .. as app;` lines, which do
+        # not compile (issue #83), so that is outside the supported range.
+        module_names = {}
+
+        def bind_module(node, local, target):
+            if module_names.setdefault(local, target) != target:
+                program.mark_unsupported(rel, node, f"two module imports bind the name {local}")
+
         for node in ast.walk(program.trees[rel]):
             if isinstance(node, ast.Import):
                 for alias in node.names:
@@ -2036,6 +2046,8 @@ class Extractor:
                         self.check_module(rel, node, alias.name)
                         scope.std[local] = (alias.name if alias.asname else alias.name.split(".")[0], None)
                     if node in program.trees[rel].body:
+                        if target:
+                            bind_module(node, local, target)
                         module["imports"].append({
                             "from": alias.name,
                             "file": target,
@@ -2060,6 +2072,7 @@ class Extractor:
                     if sub and (target is None or alias.name not in program.top_names(target)):
                         scope.project[local] = (sub, None)
                         if top:
+                            bind_module(node, local, sub)
                             dotted = f"{spec}.{alias.name}" if node.module else f"{spec}{alias.name}"
                             module["imports"].append({
                                 "from": dotted,
