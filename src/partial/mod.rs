@@ -19,6 +19,7 @@ pub mod convert;
 pub mod core_crate;
 pub mod suggest;
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -42,6 +43,10 @@ pub const REPORT_FILE: &str = "rustport-partial-report.json";
 pub struct Facts {
     pub python: String,
     pub modules: Vec<String>,
+    /// Per module (`main.py`), the first line that runs code when it is
+    /// imported, outside `if __name__ == "__main__":`.
+    #[serde(default)]
+    pub runs_at_import: BTreeMap<String, u32>,
     pub functions: Vec<FunctionFacts>,
     pub errors: Vec<String>,
 }

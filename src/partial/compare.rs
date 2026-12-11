@@ -433,10 +433,7 @@ pub fn compare_partial(options: &PartialCompareOptions) -> Result<bool, Error> {
     // The linked function against the original, and the core alone where
     // it raised or panicked while the original returned (the linking code
     // hides that by going back to the original; the core is still wrong).
-    let different: u64 = functions
-        .values()
-        .map(|f| f["different"].as_u64().unwrap_or(0) + f["core_different"].as_u64().unwrap_or(0))
-        .sum();
+    let different: u64 = functions.values().map(function_failures).sum();
     // Calls that went back to the original, by reason, over every case.
     let mut fallback_reasons: BTreeMap<String, u64> = BTreeMap::new();
     for r in &results {
@@ -659,6 +656,16 @@ fn compare_calls(
         .unwrap_or_default())
 }
 
+/// What fails one function of the comparison (`partial_calls.py`'s
+/// report): calls where the linked function differs from the original,
+/// calls where the core alone raised, panicked or overflowed while the
+/// original returned (`core_different`), and a module the comparison
+/// could not import (`error`, one).
+fn function_failures(f: &Value) -> u64 {
+    let n = |key: &str| f[key].as_u64().unwrap_or(0);
+    n("different") + n("core_different") + u64::from(f["error"].is_string())
+}
+
 /// Fallback counts of one case (function to reason to count), by reason.
 fn by_reason(fallbacks: &BTreeMap<String, BTreeMap<String, u64>>) -> BTreeMap<String, u64> {
     let mut out: BTreeMap<String, u64> = BTreeMap::new();
@@ -707,6 +714,14 @@ fn print_report(results: &[CaseResult], functions: &BTreeMap<String, Value>) {
         }
     }
     for (id, f) in functions {
+        if let Some(error) = f["error"].as_str() {
+            say!(
+                "함수 {}: 대조하지 못했습니다(실패로 셉니다): {}",
+                escape_controls(id),
+                escape_controls(error)
+            );
+            continue;
+        }
         let n = |key: &str| f[key].as_u64().unwrap_or(0);
         let reasons: BTreeMap<String, u64> = f["fallbacks"]
             .as_object()
@@ -747,5 +762,23 @@ fn print_report(results: &[CaseResult], functions: &BTreeMap<String, Value>) {
                 bench["speedup"].as_f64().unwrap_or(0.0)
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every kind of failure in `partial_calls.py`'s report counts.
+    #[test]
+    fn each_kind_of_function_failure_counts() {
+        let clean = json!({"calls": 4, "same": 4, "different": 0, "core_different": 0});
+        assert_eq!(function_failures(&clean), 0);
+        assert_eq!(function_failures(&json!({"different": 2})), 2);
+        assert_eq!(function_failures(&json!({"core_different": 3})), 3);
+        assert_eq!(
+            function_failures(&json!({"error": "main import: SystemExit: 0"})),
+            1
+        );
     }
 }

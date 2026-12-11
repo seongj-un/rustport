@@ -163,7 +163,7 @@ pub struct Reason {
     /// `io`, `framework`, `nondeterministic`, `dynamic`, `state`,
     /// `project_class`, `unsupported`, `method`, `async`, `generator`,
     /// `variadic`, `one_line`, `mutates_args`, `boundary`, `int_range`,
-    /// `bundle`.
+    /// `entry_script`, `bundle`.
     pub code: &'static str,
     pub detail: String,
 }
@@ -500,13 +500,37 @@ fn own_reasons(
     reasons
 }
 
+/// The sample's entry script (`main.py`), relative to its `src/`: the
+/// first `.py` argument of `[original] run` inside `src/`, as the hooks
+/// find it.
+pub fn entry_script(sample: &Sample) -> Option<String> {
+    let src = frontend::source_folder(&sample.src_dir())
+        .ok()?
+        .canonicalize()
+        .ok()?;
+    let argv = sample::expand(&sample.run, &src, None);
+    argv.iter().skip(1).find_map(|arg| {
+        let path = Path::new(arg).canonicalize().ok()?;
+        if !path.is_file() || path.extension().is_none_or(|e| e != "py") {
+            return None;
+        }
+        let rel = path.strip_prefix(&src).ok()?;
+        let parts: Vec<String> = rel
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        Some(parts.join("/"))
+    })
+}
+
 /// Judges every function of `facts`. `measured` is the sample's profile,
-/// when there is one.
+/// when there is one; `entry` its entry script ([`entry_script`]).
 pub fn analyze(
     program: &Program,
     facts: &Facts,
     skeleton: &Skeleton,
     measured: Option<Measured>,
+    entry: Option<&str>,
 ) -> Analysis {
     let errors = error_classes(program);
     let shared = shared_state(program);
@@ -540,7 +564,7 @@ pub fn analyze(
         let wide = measured
             .as_ref()
             .is_some_and(|m| m.wide_ints.contains(&(f.file.clone(), f.code_line)));
-        let reasons = own_reasons(
+        let mut reasons = own_reasons(
             f,
             &errors,
             unsupported.get(f.file.as_str()).map_or(&[], Vec::as_slice),
@@ -548,6 +572,20 @@ pub fn analyze(
             wide,
             &shared,
         );
+        // The function comparison imports the module of a chosen function;
+        // an entry script that runs code at import would run the program
+        // there (Momus's second review of PR #84).
+        if entry == Some(f.file.as_str())
+            && let Some(line) = facts.runs_at_import.get(&f.file)
+        {
+            reasons.push(Reason::new(
+                "entry_script",
+                format!(
+                    "진입 스크립트가 import될 때 코드를 실행합니다({}:{line}, `if __name__ == \"__main__\":` 밖). 함수 대조가 이 파일을 import하면 프로그램이 돌아가므로 뺍니다. 함수를 다른 모듈로 옮기거나 그 코드를 가드 안에 넣어 주세요",
+                    escape_controls(&f.file)
+                ),
+            ));
+        }
         judged.push(Judged {
             id: f.id.clone(),
             file: f.file.clone(),
@@ -825,7 +863,14 @@ pub fn suggest(options: &SuggestOptions) -> Result<bool, Error> {
         }
         None => None,
     };
-    let analysis = analyze(&input.program, &facts, &skeleton, measured);
+    let entry = input.sample.as_ref().and_then(entry_script);
+    let analysis = analyze(
+        &input.program,
+        &facts,
+        &skeleton,
+        measured,
+        entry.as_deref(),
+    );
     let json = report_json(&analysis, &facts);
     let text = serde_json::to_string_pretty(&json)
         .map_err(|e| Error::failed(format!("JSON을 만들지 못했습니다: {e}")))?;

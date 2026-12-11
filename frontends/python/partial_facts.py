@@ -208,6 +208,56 @@ def all_args(args):
     return out
 
 
+def is_main_guard(test):
+    """`__name__ == "__main__"` (either way round)."""
+    if not (isinstance(test, ast.Compare) and len(test.ops) == 1 and isinstance(test.ops[0], ast.Eq)):
+        return False
+    sides = [test.left, test.comparators[0]]
+    names = [s for s in sides if isinstance(s, ast.Name) and s.id == "__name__"]
+    texts = [s for s in sides if isinstance(s, ast.Constant) and s.value == "__main__"]
+    return len(names) == 1 and len(texts) == 1
+
+
+def runs_code(node):
+    """Whether evaluating `node` may call something."""
+    return any(isinstance(n, (ast.Call, ast.Await, ast.Yield, ast.YieldFrom)) for n in ast.walk(node))
+
+
+def runs_at_import(body):
+    """The line of the first top-level statement of a module that runs
+    code when it is imported, outside `if __name__ == "__main__":`: a
+    call, a loop, `with`, `raise`, an assignment whose value calls
+    something. Imports, definitions, docstrings and plain values do not;
+    an `if` or `try` counts by what it holds. None when there is none."""
+    stack = list(reversed(body))
+    while stack:
+        stmt = stack.pop()
+        if isinstance(stmt, (ast.Import, ast.ImportFrom, ast.FunctionDef, ast.AsyncFunctionDef,
+                             ast.ClassDef, ast.Pass)):
+            continue
+        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant):
+            continue
+        if isinstance(stmt, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+            if stmt.value is None or not runs_code(stmt.value):
+                continue
+            return stmt.lineno
+        if isinstance(stmt, ast.If):
+            if is_main_guard(stmt.test):
+                continue
+            if runs_code(stmt.test):
+                return stmt.lineno
+            stack.extend(reversed(stmt.body + stmt.orelse))
+            continue
+        if isinstance(stmt, ast.Try):
+            stack.extend(reversed(stmt.body + [s for h in stmt.handlers for s in h.body]
+                                  + stmt.orelse + stmt.finalbody))
+            continue
+        if getattr(ast, "TypeAlias", None) is not None and isinstance(stmt, ast.TypeAlias):
+            continue
+        return stmt.lineno
+    return None
+
+
 def loop_depth(body):
     """The deepest nesting of loops and comprehensions in `body`, without
     recursion."""
@@ -609,6 +659,11 @@ def main(argv):
     out = {
         "python": ".".join(str(p) for p in sys.version_info[:3]),
         "modules": sorted(project.files),
+        # Per module, the first line that runs code at import (suggest
+        # leaves out the functions of an entry script with one: the
+        # function comparison imports the script).
+        "runs_at_import": {rel: line for rel, tree in sorted(project.files.items())
+                           if (line := runs_at_import(tree.body)) is not None},
         "functions": functions,
         "errors": project.errors,
     }

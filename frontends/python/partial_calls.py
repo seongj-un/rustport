@@ -179,10 +179,17 @@ def main(argv):
         dotted = rel[:-3].replace("/", ".")
         if dotted.endswith(".__init__"):
             dotted = dotted[: -len(".__init__")]
-        module = importlib.import_module(dotted)
-        rust = getattr(module._rustport_ext, name)
-        original = getattr(module, f"_rustport_orig_{name}")
-        linked = getattr(module, name)
+        try:
+            module = importlib.import_module(dotted)
+            rust = getattr(module._rustport_ext, name)
+            original = getattr(module, f"_rustport_orig_{name}")
+            linked = getattr(module, name)
+        except BaseException as e:  # noqa: BLE001 - SystemExit of a script that runs at import too
+            # suggest leaves out the functions of an entry script that runs
+            # code at import; anything else that stops the import is shown
+            # and counted as a failure (no call was compared).
+            out["functions"][key] = {"error": short(f"{dotted} import: {type(e).__name__}: {e}")}
+            continue
         keywords = tuple(given.get("keyword_only", {}).get(key, []))
         report = {"calls": 0, "same": 0, "different": 0, "shown": [], "fallbacks": {},
                   "unusable": 0, "original_differs": 0, "core_different": 0, "core_shown": []}

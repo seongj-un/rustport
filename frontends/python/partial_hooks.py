@@ -44,6 +44,29 @@ class Unencodable(Exception):
     pass
 
 
+# The entry script's module name as the function comparison imports it
+# (`main` for `main.py`): the script runs as `__main__` here, so a class
+# it defines is named after it, not `__main__` (Momus's second review of
+# PR #84).
+MAIN_MODULE = None
+
+
+def module_of(rel):
+    """`a/b.py` is `a.b`, `a/__init__.py` is `a`."""
+    parts = rel[:-3].split("/")
+    if parts[-1] == "__init__":
+        parts = parts[:-1]
+    return ".".join(parts)
+
+
+def type_name(kind):
+    """`module.Qualname` of a class, the entry script's module by its name."""
+    module = kind.__module__
+    if module == "__main__" and MAIN_MODULE:
+        module = MAIN_MODULE
+    return f"{module}.{kind.__qualname__}"
+
+
 def encode(value, budget, depth=0, lenient=False):
     """`value` as a typed JSON value; raises Unencodable for any other
     type (`lenient`: writes `["other", "module.Class"]` for it, as
@@ -55,7 +78,7 @@ def encode(value, budget, depth=0, lenient=False):
     kind = type(value)
     if lenient and value is not None and kind not in (bool, int, float, str, bytes, list, tuple,
                                                       set, frozenset, dict):
-        return ["other", f"{kind.__module__}.{kind.__qualname__}"]
+        return ["other", type_name(kind)]
     if value is None:
         return ["none"]
     if kind is bool:
@@ -85,7 +108,7 @@ def raised(exception):
         args = encode(exception.args, [MAX_ITEMS], lenient=True)
     except Unencodable:
         args = None
-    return [f"{kind.__module__}.{kind.__qualname__}", str(exception), args]
+    return [type_name(kind), str(exception), args]
 
 
 def has_wide_int(value, budget, depth=0):
@@ -270,6 +293,10 @@ def main(argv):
     script = argv[5]
     sys.argv = [script] + argv[6:]
     sys.path[0] = os.path.dirname(os.path.realpath(script))
+    global MAIN_MODULE
+    path = os.path.realpath(script)
+    if path.startswith(project.src + os.sep) and path.endswith(".py"):
+        MAIN_MODULE = module_of(os.path.relpath(path, project.src).replace(os.sep, "/"))
 
     def run():
         runpy.run_path(script, run_name="__main__")

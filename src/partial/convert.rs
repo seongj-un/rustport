@@ -181,7 +181,8 @@ pub fn plan_for(
     stdout_is_json: bool,
 ) -> Result<Planned, Error> {
     let (input, facts, skeleton) = suggest::read_python(project, lang, stdout_is_json)?;
-    let analysis = suggest::analyze(&input.program, &facts, &skeleton, None);
+    let entry = input.sample.as_ref().and_then(suggest::entry_script);
+    let analysis = suggest::analyze(&input.program, &facts, &skeleton, None, entry.as_deref());
     let bundle = bundle_of(&selected, &analysis, &facts.functions)?;
     let by_id: BTreeMap<&str, &FunctionFacts> =
         facts.functions.iter().map(|f| (f.id.as_str(), f)).collect();

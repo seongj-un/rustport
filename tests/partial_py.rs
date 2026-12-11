@@ -121,6 +121,185 @@ fn suggest_ranks_the_core_first_and_says_why_the_rest_stay() {
             .iter()
             .any(|c| c == "mutates_args")
     );
+    // main.py runs only under `if __name__ == "__main__":`.
+    for list in ["candidates", "excluded"] {
+        for e in report[list].as_array().unwrap() {
+            assert!(!codes(e).iter().any(|c| c == "entry_script"), "{e}");
+        }
+    }
+}
+
+/// Which top-level code runs when a module is imported, as
+/// `partial_facts.py` reports it: a call (also inside an assignment, an
+/// `if` or a `try`), a loop; not imports, definitions, plain values, a
+/// `try` of imports or the `__main__` guard either way round.
+#[test]
+fn facts_report_modules_that_run_code_at_import() {
+    let dir = tempfile::tempdir().unwrap();
+    let quiet = "\"\"\"Doc.\"\"\"\nimport sys\n\ntry:\n    import tomllib\nexcept ImportError:\n    tomllib = None\nLIMIT = 3\nNAMES: list[str] = [\"a\"]\n\n\ndef main() -> int:\n    return 0\n\n\nif __name__ == \"__main__\":\n    sys.exit(main())\nif \"__main__\" == __name__:\n    main()\n";
+    write(&dir.path().join("src/quiet.py"), quiet);
+    write(
+        &dir.path().join("src/runs.py"),
+        "import sys\n\n\ndef main() -> int:\n    return 0\n\n\nsys.exit(main())\n",
+    );
+    write(
+        &dir.path().join("src/assigns.py"),
+        "import argparse\n\nARGS = argparse.ArgumentParser().parse_args()\n",
+    );
+    write(
+        &dir.path().join("src/loops.py"),
+        "X = 1\nfor i in range(3):\n    pass\n",
+    );
+    write(
+        &dir.path().join("src/guarded_else.py"),
+        "import sys\n\nif sys.platform == \"x\":\n    pass\nelse:\n    print(\"hi\")\n",
+    );
+    let out = Run::new("python3")
+        .args(["-I", "-B"])
+        .arg(repo().join("frontends/python/partial_facts.py"))
+        .arg(dir.path().join("src"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    let facts: Value = serde_json::from_str(&stdout_text(&out)).unwrap();
+    assert_eq!(
+        facts["runs_at_import"],
+        serde_json::json!({"assigns.py": 3, "guarded_else.py": 6, "loops.py": 2, "runs.py": 8})
+    );
+}
+
+/// A function of the entry script (Momus's second review of PR #84): an
+/// exception class it defines is recorded under the script's module name
+/// (`main.BadInput`, as the comparison imports it), not `__main__`, so a
+/// right conversion is the same; a script that runs code at import is
+/// reported by the comparison, not read as an empty answer.
+#[test]
+fn an_entry_script_exception_is_named_after_the_script() {
+    let main = r#"import sys
+
+
+class BadInput(ValueError):
+    pass
+
+
+def check(s: str) -> int:
+    if not s.isdigit():
+        raise BadInput(f"not a number: {s}")
+    return int(s)
+
+
+def main() -> int:
+    for s in sys.argv[1:]:
+        try:
+            print(check(s))
+        except BadInput as e:
+            print("bad", e)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    write(&dir.path().join("src/main.py"), main);
+    write(&dir.path().join("linked/main.py"), main);
+    let out = Run::new("python3")
+        .args(["-I", "-B"])
+        .arg(repo().join("frontends/python/partial_hooks.py"))
+        .arg("capture")
+        .arg(dir.path().join("src"))
+        .arg("record.json")
+        .arg("main.py:check")
+        .arg(dir.path().join("src/main.py"))
+        .args(["12", "x"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    assert_eq!(stdout_text(&out), "12\nbad not a number: x\n");
+    let record: Value =
+        serde_json::from_slice(&fs::read(dir.path().join("record.json")).unwrap()).unwrap();
+    let calls = record["calls"]["main.py:check"].clone();
+    assert_eq!(calls[1]["raised"][0], "main.BadInput", "{calls}");
+    let plan = dir.path().join("plan.json");
+    fs::write(
+        &plan,
+        serde_json::json!({"modules": [{
+            "file": "main.py",
+            "extension": "_rustport_main",
+            "functions": [{"id": "main.py:check", "name": "check", "params": ["s"], "keyword_only": []}],
+        }]})
+        .to_string(),
+    )
+    .unwrap();
+    let out = Run::new("python3")
+        .args(["-I", "-B"])
+        .arg(repo().join("frontends/python/partial_link.py"))
+        .arg(dir.path().join("linked"))
+        .arg(&plan)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    write(
+        &dir.path().join("linked/_rustport_main.py"),
+        "def check(s):\n    if s.isdigit():\n        return (0, int(s))\n    return (1, (\"main.BadInput\", \"not a number: \" + s))\n",
+    );
+    let given = serde_json::json!({"calls": {"main.py:check": calls}, "keyword_only": {}});
+    let report = function_report(dir.path(), given.clone(), "main.py:check");
+    assert_eq!(report["same"], 2, "{report}");
+    assert_eq!(report["different"], 0, "{report}");
+    assert_eq!(report["original_differs"], 0, "{report}");
+    // The same script running its program at import.
+    let linked = dir.path().join("linked/main.py");
+    let text = fs::read_to_string(&linked).unwrap();
+    fs::write(
+        &linked,
+        text.replace("if __name__ == \"__main__\":\n    ", ""),
+    )
+    .unwrap();
+    let report = function_report(dir.path(), given, "main.py:check");
+    let error = report["error"].as_str().unwrap_or_default();
+    assert!(error.contains("SystemExit"), "{report}");
+}
+
+/// suggest and convert --partial leave out the functions of an entry
+/// script that runs its program at import (the comparison imports it).
+#[test]
+fn an_entry_script_running_at_import_is_left_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("dupfind");
+    for (rel, bytes) in tree(&dupfind()) {
+        let path = project.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+    let main = project.join("src/main.py");
+    let text = fs::read_to_string(&main).unwrap().replace(
+        "if __name__ == \"__main__\":\n    sys.exit(main())\n",
+        "def ratio(a: int, b: int) -> float:\n    return a / b\n\n\nsys.exit(main())\n",
+    );
+    assert!(text.contains("\nsys.exit(main())\n"));
+    fs::write(&main, text).unwrap();
+    let report = suggest(&project, false, dir.path());
+    let found = entry(&report, "main.py:ratio");
+    assert!(
+        codes(found).contains(&"entry_script".to_string()),
+        "{found}"
+    );
+    assert!(details(found).contains("main.py:"), "{found}");
+    let out = rustport()
+        .arg("convert")
+        .arg(&project)
+        .args(["--partial", "main.py:ratio", "--skeleton-only", "--out"])
+        .arg(dir.path().join("out"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{}", stderr_text(&out));
+    assert!(
+        stderr_text(&out).contains("진입 스크립트"),
+        "{}",
+        stderr_text(&out)
+    );
 }
 
 /// What `convert --partial` refuses before writing anything.
