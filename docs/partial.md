@@ -26,7 +26,8 @@ target/debug/rustport compare samples/python/dupfind --partial /tmp/dupfind-part
 
 - `frontends/python/partial_facts.py`: 표준 라이브러리 `ast`만으로 `src/`를 읽고, 함수마다 사실을 냅니다. 부르는 프로젝트 함수, 쓰는 외부 모듈과 내장 함수, 읽고 쓰는 모듈 상태, 제자리에서 바꾸는 매개변수, 클래스, async, 제너레이터, 중첩 정의, 반복문 깊이가 들어갑니다. 실행은 `python3 -I -B`이고 프런트엔드처럼 격리 안에서 부릅니다. 파일은 5000개, 파일 하나는 1 MiB까지 읽습니다. 속성 사슬은 바깥 노드에서 한 번만 읽으므로 시간은 소스 크기에 비례합니다.
 - 전체 변환과 같은 프런트엔드(`extract.py`)와 뼈대 규칙: 범위 밖 구문과, 규칙이 정한 core 함수 시그니처를 얻습니다.
-- 프로젝트가 샘플(`sample.toml`)이면 케이스를 두 번 더 돌립니다. 한 번은 `cProfile`(함수와 그 아래 호출에 쓴 시간, 호출 수), 한 번은 i64 밖 `int`가 오가는 함수를 찾는 기록입니다(`frontends/python/partial_hooks.py`). 실행은 `compare`의 원본 실행과 같은 격리입니다.
+- 프로젝트가 샘플(`sample.toml`)이면 케이스를 두 번 더 돌립니다. 한 번은 `cProfile`(함수와 그 아래 호출에 쓴 시간, 호출 수)이고, 다른 한 번은 기록입니다(`frontends/python/partial_hooks.py`). 기록은 i64 밖 `int`가 오가는 함수를 찾고, 함수마다 처음 64번의 호출에서 인자를 호출 전후로 비교합니다. 인자 객체를 호출이 끝날 때 다시 써 보아 처음과 다르면(집합은 순서 없이) 그 호출이 인자를 제자리에서 바꾼 것입니다. 본문이 지역 이름을 다시 묶는 것(`ys = sorted(ys)`)은 호출한 쪽 객체가 아니므로 세지 않습니다. 한 실행에서 살펴보는 값은 400만 개까지입니다. 예를 들어 항목 n개짜리 리스트를 함수 n개에 넘기면 n×n개가 됩니다. 이 한도를 넘은 뒤의 호출은 보지 않고, 출력에 "일부만 확인"을 케이스 이름과 함께 적습니다(`partly_checked_cases`). 고른 함수는 `compare`의 기록이 호출마다 다시 확인합니다. 실행은 `compare`의 원본 실행과 같은 격리입니다.
+- `[original] run`의 진입 스크립트(`src/` 안의 첫 `.py` 인자)와, 모듈마다 import될 때 코드를 실행하는 첫 줄(`if __name__ == "__main__":` 밖의 호출. 대입, `if`, `try` 안에 있는 것 포함. 반복문, `with`. import, 정의, 독스트링, 평범한 값은 세지 않음)
 
 **제외 이유**(JSON의 `code`)
 
@@ -35,10 +36,11 @@ target/debug/rustport compare samples/python/dupfind --partial /tmp/dupfind-part
 - `project_class`: 프로젝트 클래스를 씁니다(예외 클래스는 경계를 넘으므로 제외하지 않음). 5A-py2에서 다룹니다.
 - `method`: 메서드입니다. 경계 타입 필드를 가진 클래스의 메서드는 5A-py2에서 다룹니다.
 - `unsupported`(전체 변환의 범위 밖 구문), `async`, `generator`, `variadic`(`*args`, `**kwargs`), `one_line`(`def f(): return 1`처럼 한 줄 정의, 연결 코드가 본문을 바꿀 수 없음)
-- `mutates_args`: 인자를 제자리에서 바꿉니다. 경계를 넘으면 사본이 바뀌므로 원본과 달라집니다. 메서드의 첫 매개변수(`self`)는 세지 않습니다. 바꾸는 메서드 호출과 첨자·속성 대입 외에 `xs += [x]` 같은 증강 대입(힌트가 `int`·`str`·`tuple[..]`처럼 불변이면 새 값을 묶는 것이라 세지 않음, 가변 기본값 포함), `heapq.heappush/heappop/heapify/heapreplace/heappushpop`, `bisect.insort*`, `random.shuffle`의 첫 인자도 셉니다.
+- `mutates_args`: 인자를 제자리에서 바꿉니다. 경계를 넘으면 사본이 바뀌므로 원본과 달라집니다. 메서드의 첫 매개변수(`self`)는 세지 않습니다. 바꾸는 메서드 호출과 첨자·속성 대입 외에 `xs += [x]` 같은 증강 대입(힌트가 `int`·`str`·`tuple[..]`처럼 불변이면 새 값을 묶는 것이라 세지 않음, 가변 기본값 포함), `heapq.heappush/heappop/heapify/heapreplace/heappushpop`, `bisect.insort*`, `random.shuffle`의 첫 인자도 셉니다. 샘플이면 케이스를 실행해 호출 전후로 인자가 달라진 매개변수도 셉니다(정적 분석이 놓치는 다른 이름, 도우미, 라이브러리를 거친 변경). 이 이유는 부르는 쪽으로 번집니다. 부르는 쪽이 자기 인자를 넘길 수 있기 때문입니다. 지역 리스트를 넘기는 경우는 괜찮지만, 단순하게 함께 뺍니다.
+- `entry_script`: 샘플의 진입 스크립트가 import될 때 코드를 실행합니다(예: 끝의 `sys.exit(main())`). 함수 대조는 고른 함수의 모듈을 import하므로, 이 파일의 함수는 줄 번호와 함께 뺍니다. 함수를 다른 모듈로 옮기거나 그 코드를 가드 안에 넣으면 됩니다.
 - `boundary`: core 시그니처에 경계를 넘을 수 없는 타입이 있습니다. 프로젝트 타입이면 5A-py2를 안내합니다. 반환 힌트 어디에든 `tuple[T, ...]`나 `frozenset`이 있으면(힌트가 없으면 `return tuple(..)`·`frozenset(..)`) 돌아올 때 list·set이 되므로 같은 이유로 뺍니다. 고정 길이 튜플은 튜플로 돌아옵니다.
 - `int_range`: 케이스에서 i64 밖 `int`가 오갔습니다.
-- `bundle`: 같이 옮겨질 함수에 위 이유(`io`부터 `method`까지 번지는 이유)가 있습니다. 호출 그래프를 거꾸로 한 번 걸어 퍼뜨리므로 시간은 호출 수에 비례합니다.
+- `bundle`: 같이 옮겨질 함수에 위 이유(`io`부터 `method`까지, 그리고 `mutates_args`. 번지는 이유)가 있습니다. 호출 그래프를 거꾸로 한 번 걸어 퍼뜨리므로 시간은 호출 수에 비례합니다.
 
 **묶음**: 후보마다 직접·간접으로 부르는 프로젝트 함수가 같이 옮겨집니다. 후보마다 따로 걷기 때문에 상한(`BUNDLE_WALK`, 500개)을 두었습니다. 넘으면 `bundle_complete: false`로 적고 표에는 "501개 넘는 함수"로 보입니다. 그런 함수는 부분 변환 후보로 좋지 않습니다. JSON의 `bundle`에는 앞의 50개만 적고, 개수(`bundle_size`)는 항상 적습니다.
 
@@ -95,10 +97,15 @@ target/debug/rustport compare samples/python/dupfind --partial /tmp/dupfind-part
 6. 세 가지로 판정합니다.
    - **케이스**: 연결된 프로그램을 케이스마다 실행해 `expected/`와 비교합니다. 케이스마다 원본으로 되돌아간 호출을 함수별, 이유별로 셉니다.
    - **함수 대조**: 원본을 `partial_hooks.py capture`로 실행해 고른 함수의 인자와 결과(또는 예외)를 함수마다 200개까지 기록하고, 같은 인자로 두 가지를 비교합니다(`partial_calls.py`, 케이스와 같은 `original_jail` 격리 안, 제한 600초). 기록할 수 없는 값(파일 객체 등)은 `unusable`로 셉니다.
-     - 연결된 함수 대 원본: 프로그램이 부르는 그대로입니다. 예외는 클래스(모듈과 정규 이름), `str()`, `args`까지 같아야 합니다. 원본으로 되돌아간 호출은 이유별로 `fallbacks`에 셉니다.
-     - core 직접 호출 대 원본: 원본은 값을 돌려주는데 core가 예외나 패닉을 낸 호출을 `core_different`로 세고 인자를 보여 줍니다. 연결 코드가 원본으로 되돌아가 감추지만 core가 틀린 것이므로 5B에서 모델에게 돌려줄 자리입니다. 함수 대조 차이에 더합니다.
+     - 연결된 함수 대 원본: 프로그램이 부르는 그대로입니다. 예외는 클래스(모듈과 정규 이름), `str()`, `args`까지 같아야 합니다. 원본으로 되돌아간 호출은 이유별로 `fallbacks`에 셉니다. 진입 스크립트에 정의한 클래스는 기록할 때 `__main__`이 아니라 스크립트의 모듈 이름(`main.BadInput`)으로 적으므로, 대조가 그 스크립트를 import해 얻는 이름과 같습니다.
+     - core 직접 호출 대 원본: 원본은 값을 돌려주는데 core가 예외나 패닉을 낸 호출을 `core_different`로 세고 인자를 보여 줍니다. 연결 코드가 원본으로 되돌아가 감추지만 core가 틀린 것이므로 5B에서 모델에게 돌려줄 자리입니다.
+     - core 직접 호출이 i64 밖 `int`로 되돌아간 호출은 `core_int_range`로 따로 세고 인자를 보여 줍니다. 그중 기록된 인자와 원본 결과가 모두 i64 안인 호출은 core가 계산할 수 있었던 값이므로 `core_different`에도 셉니다(평범한 i64 곱이 넘친 core 등). 인자나 결과가 이미 i64 밖이면 표시만 합니다. 원본이 예외를 낸 호출도 표시만 합니다.
+     - 기록된 호출이 모두 원본으로 되돌아간 함수는 `all_fell_back: true`입니다. Rust 결과를 한 번도 쓰지 않았으므로 core를 확인한 것이 없습니다.
+     - 기록할 때 인자를 호출 전후로 비교해, 원본이 인자를 제자리에서 바꾼 호출을 `args_changed`로 세고 인자와 매개변수 이름을 보여 줍니다. 경계를 넘으면 core는 사본을 바꾸므로 호출한 쪽 객체가 그대로 남습니다.
+     - 함수의 모듈을 import하다 멈추면(SystemExit 등) 그 함수는 `error`로 보고합니다.
+     - 함수 대조 차이는 `different`, `core_different`, `args_changed`의 합에, `all_fell_back`과 `error`인 함수를 하나씩 더한 것입니다.
    - **시간**: 케이스마다 원본과 부분 변환의 실행 시간, 함수마다 호출당 시간(원본, Rust, 배수)입니다.
-7. 보고서는 표준 출력과 `<폴더>/rustport-partial-report.json`입니다. 원본으로 되돌아간 호출은 케이스 합계를 이유별로 `fallback_reasons`에 적습니다(예: `{"exception": 2, "int-range": 2, "type": 5}`). 모든 케이스가 통과하고 함수 대조 차이가 0이면 종료 코드 0입니다.
+7. 보고서는 표준 출력과 `<폴더>/rustport-partial-report.json`입니다. 원본으로 되돌아간 호출은 케이스 합계를 이유별로 `fallback_reasons`에 적습니다(예: `{"exception": 2, "int-range": 1, "type": 5}`). 모든 케이스가 통과하고 함수 대조 차이가 0이면 종료 코드 0입니다.
 
 ## 샘플 dupfind
 
@@ -107,10 +114,10 @@ target/debug/rustport compare samples/python/dupfind --partial /tmp/dupfind-part
 - `minifw.py`: 웹 프레임워크를 흉내 낸 바깥층입니다(라우트, 요청, JSON 응답, 요청 수 전역 상태, `SafeText`(`str` 하위 클래스)).
 - `handlers.py`: 파일을 읽고 응답을 만드는 라우트입니다.
 - `textcore.py`: 계산 핵심입니다(`normalize`, `edit_distance`, `near_pairs`, `group_pairs`, `fingerprint`). 옮길 수 없는 예로 모듈 상태를 쓰는 `cached_normalize`와 인자를 바꾸는 `sort_names`가 있습니다.
-- 케이스 15개: 한글, stdin, 결과 파일, 없는 파일(종료 코드 1), `ValueError`가 400이 되는 경우(종료 코드 2, core의 예외가 `exception`으로 되돌아감), 없는 라우트, i64 밖 modulus와 곱이 i64를 넘는 modulus(`int-range`로 되돌아감), `--safe`(`type`으로 되돌아감), 이름 320개짜리 벤치 케이스입니다.
-- `reference-partial/`: 고른 함수(`near_pairs`, `group_pairs`, `fingerprint`, `normalize`)와 손으로 쓴 core `textcore.rs`입니다. `fingerprint`는 모델이 쓸 법하게 평범한 i64 `*`·`+`를 쓰므로, 곱이 i64를 넘는 케이스가 넘침 검사를 끝까지 확인합니다. `tests/partial_py.rs`와 CI가 이것으로 `convert --partial`과 `compare --partial`을 돌립니다.
+- 케이스 15개: 한글, stdin, 결과 파일, 없는 파일(종료 코드 1), `ValueError`가 400이 되는 경우(종료 코드 2, core의 예외가 `exception`으로 되돌아감), 없는 라우트, i64 밖 modulus(`int-range`로 되돌아감), 곱이 i64를 넘지만 값은 i64 안인 modulus, `--safe`(`type`으로 되돌아감), 이름 320개짜리 벤치 케이스입니다.
+- `reference-partial/`: 고른 함수(`near_pairs`, `group_pairs`, `fingerprint`, `normalize`)와 손으로 쓴 core `textcore.rs`입니다. `fingerprint`는 Python처럼 값을 구하려고 곱을 i128로 계산합니다. `tests/partial_py.rs`와 CI가 이것으로 `convert --partial`과 `compare --partial`을 돌립니다. 시험은 이어서 같은 core를 모델이 쓸 법한 평범한 i64 `*`·`+`로 바꿔 다시 비교합니다. 넘침 검사 덕분에 케이스는 원본으로 되돌아가 통과하고, 함수 대조는 그 호출을 i64 안의 core 차이로 세어 compare가 실패하는 것을 끝까지 확인합니다.
 
-서버(2 vCPU)에서 reference로 잰 값(리뷰 1차 수정 전): 15/15 통과, 함수 대조 차이 0, 되돌아간 호출 `int-range 2, type 5`, 벤치 케이스 원본 1207ms, 부분 변환 120ms, `near_pairs` 호출당 29배였습니다. 수정 뒤에는 core 예외 2건이 `exception`으로 더 셉니다.
+서버(2 vCPU)에서 reference로 잰 값(리뷰 1차 수정 전): 15/15 통과, 함수 대조 차이 0, 되돌아간 호출 `int-range 2, type 5`, 벤치 케이스 원본 1207ms, 부분 변환 120ms, `near_pairs` 호출당 29배였습니다. 리뷰 1차 뒤에는 core 예외 2건이 `exception`으로 더 셉니다. 리뷰 2차 뒤에는 곱이 i64를 넘는 케이스를 core가 계산하므로 `int-range`가 1입니다.
 
 ## 시간 상한 시험
 
