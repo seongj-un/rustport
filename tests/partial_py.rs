@@ -369,15 +369,43 @@ fn the_argument_check_of_2000_calls_runs_in_time() {
     assert_eq!(items.len(), 9, "{mixed}");
 }
 
-/// Which top-level code runs when a module is imported, as
-/// `partial_facts.py` reports it: a call (also inside an assignment, an
-/// `if` or a `try`), a loop; not imports, definitions, plain values, a
-/// `try` of imports or the `__main__` guard either way round.
+/// Which top-level code runs the program when a module is imported, as
+/// `partial_facts.py` reports it (review round 3): an expression
+/// statement, a loop, `with`, `raise`; an assignment only when it calls a
+/// project function or class or reads, writes or ends the program (also
+/// inside an `if` or a `try`). Not imports, definitions, plain values, a
+/// `try` of imports, the `__main__` guard either way round, or harmless
+/// calls at the top of a script (`logging.getLogger(__name__)`, Momus's
+/// third review of PR #84; `re.compile`, a parser built but not run).
 #[test]
 fn facts_report_modules_that_run_code_at_import() {
     let dir = tempfile::tempdir().unwrap();
-    let quiet = "\"\"\"Doc.\"\"\"\nimport sys\n\ntry:\n    import tomllib\nexcept ImportError:\n    tomllib = None\nLIMIT = 3\nNAMES: list[str] = [\"a\"]\n\n\ndef main() -> int:\n    return 0\n\n\nif __name__ == \"__main__\":\n    sys.exit(main())\nif \"__main__\" == __name__:\n    main()\n";
+    let quiet = "\"\"\"Doc.\"\"\"\nimport argparse\nimport logging\nimport re\nimport sys\nfrom collections import namedtuple\n\ntry:\n    import tomllib\nexcept ImportError:\n    tomllib = None\nLIMIT = 3\nNAMES: list[str] = [\"a\"]\nlog = logging.getLogger(__name__)\nWORD = re.compile(r\"\\w+\")\nPARSER = argparse.ArgumentParser(prog=\"x\")\nPair = namedtuple(\"Pair\", \"a b\")\nSIZES = {k: len(k) for k in NAMES}\n\n\ndef main() -> int:\n    return 0\n\n\nif __name__ == \"__main__\":\n    sys.exit(main())\nif \"__main__\" == __name__:\n    main()\n";
     write(&dir.path().join("src/quiet.py"), quiet);
+    write(
+        &dir.path().join("src/calls_project.py"),
+        "import logging\n\nlog = logging.getLogger(__name__)\n\n\ndef load() -> int:\n    return 1\n\n\nVALUE = load()\n",
+    );
+    write(
+        &dir.path().join("src/reads.py"),
+        "from pathlib import Path\n\nTEXT = Path(\"x\").read_text()\n",
+    );
+    write(
+        &dir.path().join("src/ends.py"),
+        "from sys import exit as bye\n\nCODE = bye(0)\n",
+    );
+    write(
+        &dir.path().join("src/withs.py"),
+        "import contextlib\n\nwith contextlib.suppress(Exception):\n    pass\n",
+    );
+    write(
+        &dir.path().join("src/raises.py"),
+        "LIMIT = 3\nraise SystemExit(LIMIT)\n",
+    );
+    write(
+        &dir.path().join("src/guard_else.py"),
+        "def main() -> int:\n    return 0\n\n\nif __name__ == \"__main__\":\n    main()\nelse:\n    main()\n",
+    );
     write(
         &dir.path().join("src/runs.py"),
         "import sys\n\n\ndef main() -> int:\n    return 0\n\n\nsys.exit(main())\n",
@@ -404,7 +432,18 @@ fn facts_report_modules_that_run_code_at_import() {
     let facts: Value = serde_json::from_str(&stdout_text(&out)).unwrap();
     assert_eq!(
         facts["runs_at_import"],
-        serde_json::json!({"assigns.py": 3, "guarded_else.py": 6, "loops.py": 2, "runs.py": 8})
+        serde_json::json!({
+            "assigns.py": 3,
+            "calls_project.py": 10,
+            "ends.py": 3,
+            "guard_else.py": 8,
+            "guarded_else.py": 6,
+            "loops.py": 2,
+            "raises.py": 2,
+            "reads.py": 3,
+            "runs.py": 8,
+            "withs.py": 3,
+        })
     );
 }
 
@@ -1623,6 +1662,59 @@ fn the_core_is_judged_where_a_call_goes_back() {
     let half = function_report(dir.path(), given, "calc.py:half");
     assert_eq!(half["fallbacks"], serde_json::json!({"type": 1}));
     assert_eq!(half["core_failed"], 0, "{half}");
+}
+
+/// The new judgments of review round 3 in time, on worst shapes of 2000:
+/// the linking code judging 2000 calls that go back for `int-range`, each
+/// given a list of 2000 ints inside i64 (a walk per call, bounded at
+/// 100000 items), and `partial_facts.py` reading a script of 2000
+/// top-level assignments of calls (2000 harmless, then one into the
+/// project).
+#[test]
+fn the_judgments_of_review_round_3_run_in_time() {
+    let n = 2000;
+    let calc = "def total(xs: list[int]) -> int:\n    return sum(xs)\n";
+    let main = format!(
+        "import calc\n\nXS = list(range({n}))\nt = 0\nfor _ in range({n}):\n    t += calc.total(XS)\nprint(t)\n"
+    );
+    let (dir, original, linked) = link_with_stand_in(
+        &[("calc.py", calc), ("main.py", &main)],
+        serde_json::json!([{"id": "calc.py:total", "name": "total", "params": ["xs"], "keyword_only": []}]),
+        "def total(xs):\n    return (2, \"int-range\")\n",
+    );
+    assert_eq!(linked, original);
+    let started = Instant::now();
+    let (record, _) = run_linked(dir.path());
+    let took = started.elapsed();
+    assert!(took.as_secs() < 60, "{took:?}");
+    assert_eq!(
+        record["core_failed"],
+        serde_json::json!({"calc.py:total": {"int-range": n}})
+    );
+
+    let mut script = String::from("import logging\n\n\ndef load() -> int:\n    return 1\n\n\n");
+    for i in 0..n {
+        script.push_str(&format!(
+            "V{i} = logging.getLogger(\"a.b.c.{i}\").getChild(\"x\")\n"
+        ));
+    }
+    script.push_str("LAST = load()\n");
+    write(&dir.path().join("facts/main.py"), &script);
+    let started = Instant::now();
+    let out = Run::new("python3")
+        .args(["-I", "-B"])
+        .arg(repo().join("frontends/python/partial_facts.py"))
+        .arg(dir.path().join("facts"))
+        .output()
+        .unwrap();
+    let took = started.elapsed();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    assert!(took.as_secs() < 60, "{took:?}");
+    let facts: Value = serde_json::from_str(&stdout_text(&out)).unwrap();
+    assert_eq!(
+        facts["runs_at_import"],
+        serde_json::json!({"main.py": 8 + n})
+    );
 }
 
 /// A core that keeps a state (Argus's third review of PR #84): it panics

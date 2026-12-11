@@ -47,6 +47,19 @@ MUTATING_FUNCTIONS = {
 # Annotations of values `+=` cannot change in place.
 IMMUTABLE_HINTS = frozenset({"int", "float", "complex", "bool", "str", "bytes", "tuple", "frozenset", "None"})
 
+# Calls that read, write or end the program when a module's top-level
+# value runs them at import (`runs_at_import`). Narrower than suggest's
+# I/O reasons on purpose: `logging.getLogger(__name__)`, `re.compile(..)`
+# or `argparse.ArgumentParser()` at the top of a script runs nothing of
+# the program (Momus's third review of PR #84).
+IMPORT_IO_BUILTINS = frozenset({"open", "print", "input", "exit", "quit", "breakpoint", "help"})
+IMPORT_IO_MODULES = frozenset({"subprocess", "socket", "shutil", "sqlite3", "urllib", "http", "requests",
+                               "httpx", "smtplib", "ftplib", "webbrowser"})
+IMPORT_IO_FUNCTIONS = frozenset({("sys", "exit"), ("os", "_exit"), ("os", "system"), ("os", "popen"),
+                                 ("os", "kill"), ("os", "fork")})
+IMPORT_IO_METHODS = frozenset({"read", "readline", "readlines", "write", "writelines", "read_text",
+                               "write_text", "read_bytes", "write_bytes", "parse_args"})
+
 
 def module_of(rel):
     """`a/b.py` is `a.b`, `a/__init__.py` is `a`."""
@@ -218,44 +231,10 @@ def is_main_guard(test):
     return len(names) == 1 and len(texts) == 1
 
 
-def runs_code(node):
-    """Whether evaluating `node` may call something."""
-    return any(isinstance(n, (ast.Call, ast.Await, ast.Yield, ast.YieldFrom)) for n in ast.walk(node))
-
-
-def runs_at_import(body):
-    """The line of the first top-level statement of a module that runs
-    code when it is imported, outside `if __name__ == "__main__":`: a
-    call, a loop, `with`, `raise`, an assignment whose value calls
-    something. Imports, definitions, docstrings and plain values do not;
-    an `if` or `try` counts by what it holds. None when there is none."""
-    stack = list(reversed(body))
-    while stack:
-        stmt = stack.pop()
-        if isinstance(stmt, (ast.Import, ast.ImportFrom, ast.FunctionDef, ast.AsyncFunctionDef,
-                             ast.ClassDef, ast.Pass)):
-            continue
-        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant):
-            continue
-        if isinstance(stmt, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
-            if stmt.value is None or not runs_code(stmt.value):
-                continue
-            return stmt.lineno
-        if isinstance(stmt, ast.If):
-            if is_main_guard(stmt.test):
-                continue
-            if runs_code(stmt.test):
-                return stmt.lineno
-            stack.extend(reversed(stmt.body + stmt.orelse))
-            continue
-        if isinstance(stmt, ast.Try):
-            stack.extend(reversed(stmt.body + [s for h in stmt.handlers for s in h.body]
-                                  + stmt.orelse + stmt.finalbody))
-            continue
-        if getattr(ast, "TypeAlias", None) is not None and isinstance(stmt, ast.TypeAlias):
-            continue
-        return stmt.lineno
-    return None
+QUIET_STATEMENTS = (ast.Import, ast.ImportFrom, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef,
+                    ast.Pass, ast.Global, ast.Nonlocal, ast.Delete) \
+    + ((ast.TypeAlias,) if hasattr(ast, "TypeAlias") else ())
+RUNNING_STATEMENTS = (ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith, ast.Raise)
 
 
 def loop_depth(body):
@@ -450,6 +429,86 @@ class Facts:
         if found and found[1] in MUTATING_FUNCTIONS.get(found[0], ()):
             out = out + [(node.args[0], True)]
         return out
+
+    # ---- what a module runs when it is imported
+
+    def calls_program(self, module, node):
+        """Whether evaluating `node` at import calls a project function or
+        class, or reads, writes or ends the program (the IMPORT_IO_*
+        tables)."""
+        for inner in ast.walk(node):
+            if not isinstance(inner, ast.Call):
+                continue
+            func = inner.func
+            if isinstance(func, ast.Attribute) and func.attr in IMPORT_IO_METHODS:
+                return True
+            chain = dotted_chain(func)
+            if chain is None:
+                continue
+            root, attrs = chain
+            found, _ = self.resolve_chain(module, root, attrs)
+            if found is None:
+                if not attrs and root in IMPORT_IO_BUILTINS:
+                    return True
+            elif found[0] in ("function", "class"):
+                return True
+            elif found[0] == "external":
+                imported = module.imported.get(root)
+                if found[1] in IMPORT_IO_MODULES or (attrs and (found[1], attrs[0]) in IMPORT_IO_FUNCTIONS):
+                    return True
+                # `from sys import exit as bye; bye(0)`
+                if imported and imported[1] and (imported[0].split(".")[0], imported[1]) in IMPORT_IO_FUNCTIONS:
+                    return True
+        return False
+
+    def runs_at_import(self, module, body):
+        """The line of the first top-level statement of a module that runs
+        the program when it is imported, outside `if __name__ ==
+        "__main__":` (Hermes-Jun's review round 3): an expression statement
+        (`main()`, `sys.exit(..)`), a loop, `with`, `raise`, and an
+        assignment, `if` or `assert` whose value calls a project function
+        or class or reads, writes or ends the program. Imports, definitions,
+        docstrings, plain values and harmless calls (`re.compile(..)`,
+        `logging.getLogger(..)`) do not; an `if`, `try` or `match` counts by
+        what it holds. None when there is none."""
+        stack = list(reversed(body))
+        while stack:
+            stmt = stack.pop()
+            if isinstance(stmt, QUIET_STATEMENTS):
+                continue
+            if isinstance(stmt, ast.Expr):
+                if isinstance(stmt.value, ast.Constant):
+                    continue
+                return stmt.lineno
+            if isinstance(stmt, RUNNING_STATEMENTS):
+                return stmt.lineno
+            if isinstance(stmt, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+                if stmt.value is not None and self.calls_program(module, stmt.value):
+                    return stmt.lineno
+                continue
+            if isinstance(stmt, ast.Assert):
+                if self.calls_program(module, stmt):
+                    return stmt.lineno
+                continue
+            if isinstance(stmt, ast.If):
+                if is_main_guard(stmt.test):
+                    stack.extend(reversed(stmt.orelse))
+                    continue
+                if self.calls_program(module, stmt.test):
+                    return stmt.lineno
+                stack.extend(reversed(stmt.body + stmt.orelse))
+                continue
+            if isinstance(stmt, ast.Try) or type(stmt).__name__ == "TryStar":
+                stack.extend(reversed(stmt.body + [s for h in stmt.handlers for s in h.body]
+                                      + stmt.orelse + stmt.finalbody))
+                continue
+            if isinstance(stmt, ast.Match):
+                if self.calls_program(module, stmt.subject):
+                    return stmt.lineno
+                stack.extend(reversed([s for case in stmt.cases for s in case.body]))
+                continue
+            return stmt.lineno
+        return None
 
     # ---- the first pass: module state some code changes
 
@@ -663,7 +722,7 @@ def main(argv):
         # leaves out the functions of an entry script with one: the
         # function comparison imports the script).
         "runs_at_import": {rel: line for rel, tree in sorted(project.files.items())
-                           if (line := runs_at_import(tree.body)) is not None},
+                           if (line := facts.runs_at_import(facts.modules[rel], tree.body)) is not None},
         "functions": functions,
         "errors": project.errors,
     }
