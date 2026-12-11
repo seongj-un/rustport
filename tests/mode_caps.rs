@@ -842,6 +842,54 @@ fn a_setgid_folder_around_the_case_keeps_the_folder_cap() {
     assert!(!stdout_text(&run).contains("상한을 두지 않습니다"));
 }
 
+/// Issue #79: a Go original that makes a sticky folder
+/// (`os.ModeSticky|0o755`, recorded 1755) gets a folder cap of 0o1755, in
+/// the Unix bits the recordings and the runtime both use, and the safety
+/// net leaves it (before, the cap was Go's 1<<20|0o755 and the recorded
+/// 0o1000 lifted it).
+#[test]
+fn a_go_sticky_folder_keeps_its_cap() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sample = tmp.path().join("stickygo");
+    write(
+        &sample.join("sample.toml"),
+        "name = \"stickygo\"\nlang = \"go\"\ndescription = \"test sample\"\n\n[original]\nbuild = [\"go\", \"-C\", \"{src}\", \"build\", \"-trimpath\", \"-o\", \"{bin}\", \".\"]\nrun = [\"{bin}\"]\n\n[rust]\nbin = \"stickygo\"\n",
+    );
+    write(&sample.join("src/go.mod"), "module stickygo\n\ngo 1.27\n");
+    write(
+        &sample.join("src/main.go"),
+        "package main\n\nimport (\n\t\"fmt\"\n\t\"os\"\n)\n\nfunc main() {\n\tif err := os.Mkdir(\"shared\", os.ModeSticky|0o755); err != nil {\n\t\tfmt.Println(err)\n\t\tos.Exit(1)\n\t}\n\tfmt.Println(\"made\")\n}\n",
+    );
+    write(&sample.join("cases/good/case.toml"), "args = []\n");
+    record_ok(&sample);
+    let requested =
+        fs::read_to_string(sample.join("cases/good/expected/requested_modes.json")).unwrap();
+    assert!(requested.contains("\"shared/\": \"1755\""), "{requested}");
+    let skeleton = tmp.path().join("skeleton");
+    let run = rustport()
+        .arg("convert")
+        .arg(&sample)
+        .arg("--skeleton-only")
+        .arg("--out")
+        .arg(&skeleton)
+        .arg("--target-dir")
+        .arg(shared_target("mode-caps"))
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "{}{}",
+        stdout_text(&run),
+        stderr_text(&run)
+    );
+    let main = fs::read_to_string(skeleton.join("src/main.rs")).unwrap();
+    assert!(
+        main.contains("go::os::seal_mode_caps(Some(0o0), Some(0o1755));"),
+        "{main}"
+    );
+    assert!(!stdout_text(&run).contains("상한을 두지 않습니다"));
+}
+
 /// Review of PR #74 (Momus): `consts.DIR_MODE = 0o775` in main.py rebinds
 /// the other module's constant. CPython makes the folder 0775 (0755 under
 /// the case umask); the rules keep the constant in shared state instead

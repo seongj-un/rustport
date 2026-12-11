@@ -588,6 +588,23 @@ fn os_matches_go() {
     compare_pairs(kv, OS);
 }
 
+/// Issue #79: the caps the rules seal are Unix bits (sticky 0o1000, as the
+/// recordings), and a mode is compared as the system gets it: Go's
+/// `ModeSticky|0o755` is within a 0o1755 cap, a Unix 0o1000 written as a
+/// number reaches the system as nothing, and sticky past a cap without it
+/// is refused.
+#[test]
+fn mode_caps_are_unix_bits() {
+    use go::os;
+    assert!(!os::past_cap(os::MODE_STICKY | 0o755, Some(0o1755)));
+    assert!(!os::past_cap(0o1755, Some(0o755)));
+    assert!(os::past_cap(os::MODE_STICKY | 0o755, Some(0o755)));
+    assert!(os::past_cap(0o777, Some(0o1755)));
+    assert!(os::past_cap(os::MODE_SETUID | 0o600, Some(0o2600)));
+    assert!(!os::past_cap(os::MODE_SETUID | 0o600, Some(0o4600)));
+    assert!(!os::past_cap(0o7777, None));
+}
+
 #[test]
 fn math_matches_go() {
     use go::math as m;

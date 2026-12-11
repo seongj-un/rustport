@@ -52,9 +52,10 @@ fn syscall_mode(perm: FileMode) -> u32 {
 // Issue #71: the most permission bits the program may give a file it
 // makes (`O_CREATE`) and a folder, from what the rules read in the Go
 // original (the bits any of its calls can give; `None` where a value
-// could not be followed). `src/main.rs` sets them before anything else
-// runs; a later call changes nothing. Not public: the prompt outline shows
-// only public items.
+// could not be followed), as the Unix bits the system gets (issue #79:
+// sticky is 0o1000, as in the recordings the safety net reads).
+// `src/main.rs` sets them before anything else runs; a later call changes
+// nothing. Not public: the prompt outline shows only public items.
 struct ModeCaps {
     file: Option<FileMode>,
     folder: Option<FileMode>,
@@ -67,9 +68,9 @@ pub(crate) fn seal_mode_caps(file: Option<FileMode>, folder: Option<FileMode>) {
     let _ = MODE_CAPS.set(ModeCaps { file, folder });
 }
 
-// Whether `mode` has a bit `cap` lacks (both as the system gets them).
+// Whether `mode`, as the system gets it, has a bit the Unix `cap` lacks.
 pub(crate) fn past_cap(mode: FileMode, cap: Option<FileMode>) -> bool {
-    cap.is_some_and(|cap| syscall_mode(mode) & !syscall_mode(cap) != 0)
+    cap.is_some_and(|cap| syscall_mode(mode) & !cap != 0)
 }
 
 // Refuses `perm` past its kind's cap right before the system call, as a
@@ -90,7 +91,7 @@ fn check_mode(op: &str, name: &str, perm: FileMode, folder: bool) -> Result<(), 
         err: errors::new(&format!(
             "permission bits {:04o} are more than the original program gives ({:04o})",
             syscall_mode(perm),
-            syscall_mode(cap.unwrap_or_default())
+            cap.unwrap_or_default()
         )),
     }))
 }
