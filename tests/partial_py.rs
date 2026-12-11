@@ -188,7 +188,7 @@ fn suggest_leaves_out_functions_no_call_could_cross_into() {
     }
     let core = project.join("src/textcore.py");
     let mut text = fs::read_to_string(&core).unwrap();
-    text.push_str("\n\ndef area(w: float, h: float) -> float:\n    return w * h\n\n\ndef mean(xs: list[float]) -> float:\n    return sum(xs) / len(xs) if xs else 0.0\n\n\ndef twice(x: float) -> float:\n    return x * 2\n\n\ndef late(x: float) -> float:\n    return x / 2\n\n\ndef heavy(xs: list[float]) -> int:\n    return len(xs)\n");
+    text.push_str("\n\ndef area(w: float, h: float) -> float:\n    return w * h\n\n\ndef mean(xs: list[float]) -> float:\n    return sum(xs) / len(xs) if xs else 0.0\n\n\ndef twice(x: float) -> float:\n    return x * 2\n\n\ndef late(x: float) -> float:\n    return x / 2\n\n\ndef heavy(xs: list[float]) -> float:\n    return sum(xs) / len(xs) if xs else 0.0\n");
     fs::write(&core, text).unwrap();
     let handlers = project.join("src/handlers.py");
     let text = fs::read_to_string(&handlers)
@@ -199,7 +199,7 @@ fn suggest_leaves_out_functions_no_call_could_cross_into() {
         )
         .replace(
             "    max_distance = int(request.param(\"max\", \"2\"))\n",
-            "    area(3, 4)\n    mean([1, 2, 3, 6])\n    twice(2)\n    twice(2.5)\n    for i in range(64):\n        late(i)\n    late(0.5)\n    heavy([1, 2])\n    heavy([0.5] * 200000)\n    max_distance = int(request.param(\"max\", \"2\"))\n",
+            "    area(3, 4)\n    mean([1, 2, 3, 6])\n    twice(2)\n    twice(2.5)\n    for i in range(64):\n        late(i)\n    late(0.5)\n    heavy([1, 2])\n    heavy([1] * 200000)\n    max_distance = int(request.param(\"max\", \"2\"))\n",
         );
     assert!(text.contains("twice(2.5)"));
     fs::write(&handlers, text).unwrap();
@@ -219,9 +219,16 @@ fn suggest_leaves_out_functions_no_call_could_cross_into() {
     // types are written on every call, so the crossing call keeps it.
     let late = entry(&report, "textcore.py:late");
     assert!(late["reasons"].as_array().unwrap().is_empty(), "{late}");
-    // A list of 200000 floats is too large to write (it would cross): with
-    // a call not written, the `int` list alone does not leave it out.
+    // `heavy` is `mean` again, given only lists of ints (so its core takes
+    // `&[f64]`, which they do not cross; a float list there would widen it
+    // to `py::Num`). The second list, of 200000 ints, is too large to
+    // write: suggest does not know every call's types and does not leave
+    // `heavy` out, as it does `mean`.
     let heavy = entry(&report, "textcore.py:heavy");
+    assert_eq!(
+        heavy["signature"], "pub fn heavy(xs: &[f64]) -> f64",
+        "{heavy}"
+    );
     assert!(heavy["reasons"].as_array().unwrap().is_empty(), "{heavy}");
     let near = entry(&report, "textcore.py:near_pairs");
     assert_eq!(near["rank"], 1, "{near}");
