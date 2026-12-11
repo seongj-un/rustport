@@ -385,6 +385,44 @@ fn bufio_matches_go() {
     fails.report();
 }
 
+/// Issue #77: a float converted to each integer type gives what Go 1.27.5
+/// gives on amd64, for an f64 and for an f32 argument.
+#[test]
+fn float_to_int_matches_go_on_amd64() {
+    let mut fails = Fails::default();
+    for (x, is_f32, i64_, i32_, i16_, i8_, u64_, u32_, u16_, u8_) in FLOAT_TO_INT {
+        let got = if *is_f32 {
+            let y = *x as f32;
+            assert!(y as f64 == *x || x.is_nan(), "{x:e} is a float32");
+            (
+                go::float_to_i64(y),
+                go::float_to_i32(y),
+                go::float_to_i16(y),
+                go::float_to_i8(y),
+                go::float_to_u64(y),
+                go::float_to_u32(y),
+                go::float_to_u16(y),
+                go::float_to_u8(y),
+            )
+        } else {
+            (
+                go::float_to_i64(*x),
+                go::float_to_i32(*x),
+                go::float_to_i16(*x),
+                go::float_to_i8(*x),
+                go::float_to_u64(*x),
+                go::float_to_u32(*x),
+                go::float_to_u16(*x),
+                go::float_to_u8(*x),
+            )
+        };
+        let want = (*i64_, *i32_, *i16_, *i8_, *u64_, *u32_, *u16_, *u8_);
+        fails.check((x, is_f32), &format!("{got:?}"), &format!("{want:?}"));
+    }
+    assert!(FLOAT_TO_INT.len() >= 90);
+    fails.report();
+}
+
 #[test]
 fn flag_matches_go() {
     let mut fails = Fails::default();
