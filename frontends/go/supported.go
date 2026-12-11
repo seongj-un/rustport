@@ -22,6 +22,9 @@ var supportedStd = map[string][]string{
 	"flag": {
 		"Arg", "Args", "Bool", "BoolVar", "Float64", "Float64Var", "Int", "Int64", "Int64Var", "IntVar",
 		"NArg", "NFlag", "Parse", "Parsed", "PrintDefaults", "String", "StringVar", "Usage",
+		// flag.CommandLine.Output() and SetOutput (issue #78); the set's
+		// other methods are not in the runtime.
+		"CommandLine", "FlagSet.Output", "FlagSet.SetOutput",
 	},
 	"fmt": {
 		"Errorf", "Fprint", "Fprintf", "Fprintln", "Print", "Printf", "Println", "Sprint", "Sprintf", "Sprintln",

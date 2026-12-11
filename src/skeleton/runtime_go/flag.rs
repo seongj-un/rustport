@@ -6,8 +6,13 @@
 //!   "rows");`, then `n.get()` after `go::flag::parse()`.
 //! - `flag.Usage = func() {...}` is `go::flag::set_usage(|| {...})`.
 //! - `go::flag::parse()` reads `os.Args[1:]`. On an error it writes the
-//!   message and the usage to stderr and exits with 2; `-h` and `-help`
-//!   write the usage and exit with 0.
+//!   message and the usage to the output and exits with 2; `-h` and
+//!   `-help` write the usage and exit with 0.
+//! - The output is stderr unless `SetOutput` changed it:
+//!   `flag.CommandLine.SetOutput(os.Stdout)` is
+//!   `go::flag::command_line().set_output(go::os::stdout())`, and
+//!   `fmt.Fprintf(flag.CommandLine.Output(), ..)` is
+//!   `go::fprintf!(&mut go::flag::command_line().output(), ..)`.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -160,6 +165,21 @@ enum Fail {
     Msg(String),
 }
 
+/// `f.Output()`, an `io.Writer`: writing to it writes to the writer
+/// `SetOutput` gave the set, else to stderr. A clone writes to the same
+/// writer.
+#[derive(Clone, Default)]
+pub struct Output(Option<Rc<RefCell<dyn Writer>>>);
+
+impl Writer for Output {
+    fn write(&mut self, p: &[u8]) -> (usize, Option<Error>) {
+        match &self.0 {
+            Some(w) => w.borrow_mut().write(p),
+            None => os::stderr().write(p),
+        }
+    }
+}
+
 /// `flag.FlagSet`. A set made with [`new_flag_set`] returns its errors
 /// (`flag.ContinueOnError`).
 pub struct FlagSet {
@@ -169,7 +189,7 @@ pub struct FlagSet {
     args: Vec<String>,
     parsed: bool,
     usage: Option<Rc<dyn Fn()>>,
-    output: Option<Rc<RefCell<Vec<u8>>>>,
+    output: Output,
 }
 
 /// `flag.NewFlagSet(name, flag.ContinueOnError)`.
@@ -181,7 +201,7 @@ pub fn new_flag_set(name: &str) -> FlagSet {
         args: Vec::new(),
         parsed: false,
         usage: None,
-        output: None,
+        output: Output::default(),
     }
 }
 
@@ -265,19 +285,21 @@ impl FlagSet {
         self.usage = Some(Rc::new(usage));
     }
 
-    /// `f.SetOutput(&buf)`: messages and usage go to `buf` instead of
-    /// stderr.
-    pub fn set_output(&mut self, buf: Rc<RefCell<Vec<u8>>>) {
-        self.output = Some(buf);
+    /// `f.Output()`: where the usage, `PrintDefaults` and the parse errors
+    /// go.
+    pub fn output(&self) -> Output {
+        self.output.clone()
+    }
+
+    /// `f.SetOutput(w)`: the usage, `PrintDefaults` and the parse errors
+    /// go to `w` instead of stderr (`go::os::stdout()`, or an
+    /// `Rc<RefCell<W>>` the program reads afterwards).
+    pub fn set_output(&mut self, w: impl Writer + 'static) {
+        self.output = Output(Some(Rc::new(RefCell::new(w))));
     }
 
     fn write_out(&self, s: &str) {
-        match &self.output {
-            Some(buf) => buf.borrow_mut().extend_from_slice(s.as_bytes()),
-            None => {
-                os::stderr().write(s.as_bytes());
-            }
-        }
+        self.output.clone().write(s.as_bytes());
     }
 
     /// `f.PrintDefaults()`: every flag by name, with its usage and a
@@ -455,6 +477,30 @@ thread_local! {
 
 fn with_cmd<R>(f: impl FnOnce(&mut FlagSet) -> R) -> R {
     COMMAND_LINE.with(|c| f(&mut c.borrow_mut()))
+}
+
+/// `flag.CommandLine`: the program's flag set, the one `flag.String`,
+/// `flag.Parse` and the other package functions use.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CommandLine;
+
+/// `flag.CommandLine`.
+pub fn command_line() -> CommandLine {
+    CommandLine
+}
+
+impl CommandLine {
+    /// `flag.CommandLine.Output()`: stderr unless `SetOutput` changed
+    /// it.
+    pub fn output(&self) -> Output {
+        with_cmd(|c| c.output())
+    }
+
+    /// `flag.CommandLine.SetOutput(w)`: `flag.Usage`'s default,
+    /// `flag.PrintDefaults` and `flag.Parse`'s errors write to `w`.
+    pub fn set_output(&self, w: impl Writer + 'static) {
+        with_cmd(|c| c.set_output(w))
+    }
 }
 
 /// `flag.String(name, value, usage)`.

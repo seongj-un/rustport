@@ -1,6 +1,9 @@
 //! Go's `io`: the `Reader` and `Writer` interfaces, `io.EOF`, `ReadAll`
 //! and `WriteString`.
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use super::errors::{self, Error};
 
 /// `io.Reader`: `Read(p []byte) (n int, err error)`. A reader gives its
@@ -46,6 +49,18 @@ impl<W: Writer + ?Sized> Writer for Box<W> {
     }
     fn write_string(&mut self, s: &str) -> (usize, Option<Error>) {
         (**self).write_string(s)
+    }
+}
+
+/// A writer the program keeps using after it gives it away:
+/// `fs.SetOutput(&b)` with a `strings.Builder` read afterwards is
+/// `fs.set_output(Rc::clone(&b))` on an `Rc<RefCell<go::strings::Builder>>`.
+impl<W: Writer + ?Sized> Writer for Rc<RefCell<W>> {
+    fn write(&mut self, p: &[u8]) -> (usize, Option<Error>) {
+        self.borrow_mut().write(p)
+    }
+    fn write_string(&mut self, s: &str) -> (usize, Option<Error>) {
+        self.borrow_mut().write_string(s)
     }
 }
 

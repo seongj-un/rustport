@@ -389,7 +389,7 @@ fn bufio_matches_go() {
 fn flag_matches_go() {
     let mut fails = Fails::default();
     for (args, output, err, rest, values) in FLAGS {
-        let buf = Rc::new(RefCell::new(Vec::new()));
+        let buf = Rc::new(RefCell::new(go::strings::Builder::new()));
         let mut f = go::flag::new_flag_set("prog");
         f.set_output(Rc::clone(&buf));
         let format = f.string("format", "text", "output `format`: text or csv");
@@ -403,11 +403,7 @@ fn flag_matches_go() {
             Ok(()) => String::new(),
             Err(e) => e.error(),
         };
-        fails.check(
-            (&args, "output"),
-            &String::from_utf8_lossy(&buf.borrow()),
-            output,
-        );
+        fails.check((&args, "output"), &buf.borrow().string(), output);
         fails.check((&args, "error"), &e, err);
         fails.check(
             (&args, "args"),
