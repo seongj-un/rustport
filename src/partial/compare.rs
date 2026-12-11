@@ -538,7 +538,26 @@ pub fn compare_partial(options: &PartialCompareOptions) -> Result<bool, Error> {
         );
         say!("보고서: {}", show_path(&report_path));
     }
-    Ok(passed == results.len() && different == 0 && unrecorded.is_empty() && unchecked.is_empty())
+    Ok(passes(
+        passed,
+        results.len(),
+        different,
+        &unrecorded,
+        &unchecked,
+    ))
+}
+
+/// Whether a partial comparison passes: every case passed (judged), no
+/// function differs, every case's calls were recorded and every chosen
+/// function was compared on at least one call (issue #87).
+fn passes(
+    passed: usize,
+    cases: usize,
+    different: u64,
+    unrecorded: &[String],
+    unchecked: &[String],
+) -> bool {
+    passed == cases && different == 0 && unrecorded.is_empty() && unchecked.is_empty()
 }
 
 fn total(times: impl Iterator<Item = Option<Duration>>) -> String {
@@ -894,6 +913,20 @@ fn print_report(results: &[CaseResult], functions: &BTreeMap<String, Value>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each part of the verdict fails the comparison on its own (issue
+    /// #87): a case left without its capture record and a chosen function
+    /// no recorded call reached fail it even when every case passed.
+    #[test]
+    fn each_part_of_the_verdict_fails_the_comparison() {
+        let none: [String; 0] = [];
+        let one = ["a".to_string()];
+        assert!(passes(15, 15, 0, &none, &none));
+        assert!(!passes(14, 15, 0, &none, &none));
+        assert!(!passes(15, 15, 1, &none, &none));
+        assert!(!passes(15, 15, 0, &one, &none));
+        assert!(!passes(15, 15, 0, &none, &one));
+    }
 
     /// Every kind of failure in `partial_calls.py`'s report counts.
     #[test]
