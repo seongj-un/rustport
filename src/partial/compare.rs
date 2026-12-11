@@ -180,12 +180,18 @@ pub fn build(
     let tmp = work.path().join("tmp");
     fs::create_dir(&tmp)
         .map_err(|e| Error::failed(format!("임시 폴더를 만들지 못했습니다: {e}")))?;
-    for part in ["core", "bind"] {
+    // The bind crate's `Cargo.lock` is the rules' template and is compared
+    // with it below like its other files; the core's is not used (a path
+    // dependency of the bind crate).
+    for (part, skipped) in [
+        ("core", &["target", ".git", "Cargo.lock"][..]),
+        ("bind", &["target", ".git"][..]),
+    ] {
         fsutil::copy_tree(
             &partial.join(part),
             &work.path().join(part),
             TREE_LIMITS,
-            &["target", ".git", "Cargo.lock"],
+            skipped,
         )
         .map_err(|e| Error::failed(format!("{part} 크레이트를 복사하지 못했습니다: {e}")))?;
     }
@@ -237,26 +243,14 @@ pub fn build(
             manifest.clone().into(),
         ]
     };
-    let mut offline: Vec<OsString> = vec!["generate-lockfile".into(), "--offline".into()];
-    offline.extend(manifest_args());
-    if commands::cargo_step(
-        &commands::cargo_spec(offline, &bind, &tmp, None),
-        "Cargo.lock 만들기",
-    )
-    .is_err()
-    {
-        let mut online: Vec<OsString> = vec!["generate-lockfile".into()];
-        online.extend(manifest_args());
-        commands::cargo_step(
-            &commands::cargo_spec(online, &bind, &tmp, None),
-            "Cargo.lock 만들기",
-        )?;
-    }
+    // The lock is the template (issue #86): fetched and built as it is,
+    // never made again, so pyo3's dependencies do not move between runs.
+    // A core manifest with other dependencies than the rules' fails here.
     let mut fetch: Vec<OsString> = vec!["fetch".into(), "--locked".into()];
     fetch.extend(manifest_args());
     commands::cargo_step(
         &commands::cargo_spec(fetch, &bind, &tmp, None),
-        "의존성 내려받기(cargo fetch)",
+        "의존성 내려받기(cargo fetch --locked, bind의 Cargo.lock 템플릿)",
     )?;
     let (cargo_home, rustup_home) = sandbox::rust_homes();
     let path_var = sandbox::host_path();

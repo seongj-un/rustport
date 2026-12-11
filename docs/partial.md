@@ -65,7 +65,7 @@ target/debug/rustport compare samples/python/dupfind --partial /tmp/dupfind-part
 **출력 폴더**
 
 - `core/`: 고른 함수와 그 묶음만 남긴 프로그램(모듈 상수, 타입 별칭, 같은 모듈의 예외 클래스 포함)을 전체 변환의 뼈대 규칙으로 쓴 라이브러리 크레이트입니다(`partial_core`). 본문은 모두 `todo!()`이고, `src/lib.rs`에 `#![forbid(unsafe_code)]`가 있습니다. 5B에서 모델이 채울 자리이고, 1-4단계의 응답 검사가 그대로 적용됩니다.
-- `bind/`: 규칙이 쓰는 PyO3 확장 크레이트입니다(아래 "경계"). 사람도 모델도 고치지 않습니다.
+- `bind/`: 규칙이 쓰는 PyO3 확장 크레이트입니다(아래 "경계"). 의존성을 고정한 `Cargo.lock`도 들어 있습니다. 사람도 모델도 고치지 않습니다.
 - `python/`: 원본 `src/`의 사본에 연결 코드를 넣은 것입니다. 읽기용이고, `compare`는 이것을 실행하지 않습니다.
 - `rustport-partial.toml`(고른 함수와 같이 옮겨지는 함수 목록), `rustport-partial.json`(계획, `schema_version` 2: 고른 함수, 묶음, 함수마다 확장 모듈 이름, core 경로, 매개변수마다 종류(`positional`, `keyword_only`)와 경계 타입)
 - 마지막에 core와 bind를 격리 안에서 `cargo check`합니다.
@@ -101,7 +101,7 @@ target/debug/rustport compare samples/python/dupfind --partial /tmp/dupfind-part
 1. 폴더의 계획을 읽고 모양을 검사합니다(식별자, `partial_core::` 경로, 파일마다 정해진 확장 이름, 경계 타입).
 2. 같은 선택으로 샘플에서 계획을 다시 만들어, 폴더의 계획과 같아야 합니다. 다르면 빌드하지 않고 멈춥니다.
 3. core를 전체 변환과 같은 규칙으로 검사합니다(`fs`, `process`, 허용 목록 밖 의존성 거절, unsafe 0개, `#![forbid(unsafe_code)]`). bind는 계획으로 템플릿을 다시 만들어 바이트 단위로 대조합니다.
-4. `Cargo.lock`과 내려받기는 격리 밖에서 하고(크레이트 코드는 실행하지 않음), `cargo build --release --frozen`은 격리 안에서 합니다.
+4. bind의 `Cargo.lock`은 규칙의 템플릿(`src/partial/bind_py/Cargo.lock`)입니다. bind와 core의 규칙 의존성(pyo3와 그 build script·proc-macro 의존성 포함)을 버전과 검사합(checksum)까지 고정하고, 3번의 바이트 대조에 들어갑니다. 실행할 때마다 다시 만들지 않으므로 pyo3의 하위 의존성이 그때그때 바뀌지 않습니다(issue #86). 내려받기(`cargo fetch --locked`)는 격리 밖에서 하고(크레이트 코드는 실행하지 않음), `cargo build --release --frozen`은 격리 안에서 합니다. core의 `Cargo.toml`이 규칙과 다른 의존성을 적으면 잠금 파일과 맞지 않아 내려받기에서 멈춥니다. 템플릿은 bind의 `Cargo.toml`이나 core의 규칙 의존성을 바꿀 때 `convert --partial`이 쓴 bind 폴더에서 `cargo generate-lockfile`로 다시 만듭니다.
 5. 샘플의 `src/`를 새로 복사해 연결 코드를 넣고 확장 모듈을 둡니다. 폴더의 `python/`은 쓰지 않습니다.
 6. 세 가지로 판정합니다.
    - **케이스**: 연결된 프로그램을 케이스마다 실행해 `expected/`와 비교합니다. 케이스마다 원본으로 되돌아간 호출을 함수별, 이유별로 셉니다. 연결 코드가 판정한 `core_failed`가 하나라도 있으면 출력이 같아도 실패입니다. 출력이 같은 것은 원본이 대신 답했기 때문입니다. `type`으로 되돌아간 호출은 "경계 타입 불일치: core에 닿지 않음"으로 따로 보여 줍니다.

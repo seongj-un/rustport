@@ -716,6 +716,7 @@ fn the_reference_partial_conversion_passes_every_case() {
         "core/src/lib.rs",
         "core/src/textcore.rs",
         "bind/Cargo.toml",
+        "bind/Cargo.lock",
         "bind/src/lib.rs",
         "python/textcore.py",
         "rustport-partial.json",
@@ -956,6 +957,24 @@ fn the_reference_partial_conversion_passes_every_case() {
     fs::write(&bind_lib, format!("{kept}\n// changed\n")).unwrap();
     refused("bind", "bind 크레이트가 규칙의 템플릿과 다릅니다");
     fs::write(&bind_lib, &kept).unwrap();
+    // The lock is the rules' template too (issue #86): another version of
+    // a dependency, or no lock, is refused before anything is fetched.
+    let bind_lock = out_dir.join("bind/Cargo.lock");
+    let kept = fs::read_to_string(&bind_lock).unwrap();
+    assert!(kept.contains("name = \"pyo3\"\nversion = \"0.30.1\"\n"));
+    fs::write(
+        &bind_lock,
+        kept.replace(
+            "name = \"pyo3\"\nversion = \"0.30.1\"\n",
+            "name = \"pyo3\"\nversion = \"0.30.0\"\n",
+        ),
+    )
+    .unwrap();
+    let differs = "bind 크레이트가 규칙의 템플릿과 다릅니다(bind는 규칙만 씁니다): Cargo.lock\n";
+    refused("lock", differs);
+    fs::remove_file(&bind_lock).unwrap();
+    refused("no lock", differs);
+    fs::write(&bind_lock, &kept).unwrap();
 
     let core = out_dir.join("core/src/textcore.rs");
     let kept = fs::read_to_string(&core).unwrap();
