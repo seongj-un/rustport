@@ -6,6 +6,11 @@ import json
 REQUESTS_SERVED = 0
 
 
+class SafeText(str):
+    """Text the framework has marked safe to show as is (as web frameworks
+    mark escaped HTML): a `str` subclass."""
+
+
 class Request:
     def __init__(self, path: str, params: dict[str, str], body: str):
         self.path = path
@@ -14,6 +19,10 @@ class Request:
 
     def param(self, name: str, default: str) -> str:
         return self.params.get(name, default)
+
+    def safe_lines(self) -> list[str]:
+        """The body's non-blank lines, each marked safe."""
+        return [SafeText(line) for line in self.body.splitlines() if line.strip()]
 
 
 class Response:

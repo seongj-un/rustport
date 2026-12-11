@@ -12,7 +12,10 @@ def read_names(body: str) -> list[str]:
 
 @app.route("/dupes")
 def dupes(request: Request) -> Response:
-    names = read_names(request.body)
+    if request.param("safe", "0") == "1":
+        names = request.safe_lines()
+    else:
+        names = read_names(request.body)
     max_distance = int(request.param("max", "2"))
     pairs = near_pairs(names, max_distance)
     groups = group_pairs(len(names), pairs)

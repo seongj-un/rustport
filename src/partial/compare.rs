@@ -405,10 +405,18 @@ pub fn compare_partial(options: &PartialCompareOptions) -> Result<bool, Error> {
         .values()
         .map(|f| f["different"].as_u64().unwrap_or(0) + f["panics"].as_u64().unwrap_or(0))
         .sum();
+    // Calls that went back to the original, by reason, over every case.
+    let mut fallback_reasons: BTreeMap<String, u64> = BTreeMap::new();
+    for r in &results {
+        for (why, count) in by_reason(&r.fallbacks) {
+            *fallback_reasons.entry(why).or_default() += count;
+        }
+    }
     let report = json!({
         "schema_version": 1,
         "sample": sample.name,
         "passed": passed,
+        "fallback_reasons": fallback_reasons,
         "cases": results.iter().map(|r| json!({
             "name": r.name,
             "status": r.status.as_str(),
@@ -435,6 +443,12 @@ pub fn compare_partial(options: &PartialCompareOptions) -> Result<bool, Error> {
         say!("{text}");
     } else {
         print_report(&results, &functions);
+        if !fallback_reasons.is_empty() {
+            say!(
+                "원본으로 되돌아간 호출(케이스 합계, 이유별): {}",
+                shown_reasons(&fallback_reasons)
+            );
+        }
         say!(
             "결과: 케이스 {passed}/{} 통과, 함수 대조 차이 {different}개, 원본 합계 {}, 부분 변환 합계 {}",
             results.len(),
@@ -593,12 +607,36 @@ fn compare_calls(
         .unwrap_or_default())
 }
 
+/// Fallback counts of one case (function to reason to count), by reason.
+fn by_reason(fallbacks: &BTreeMap<String, BTreeMap<String, u64>>) -> BTreeMap<String, u64> {
+    let mut out: BTreeMap<String, u64> = BTreeMap::new();
+    for reasons in fallbacks.values() {
+        for (why, count) in reasons {
+            *out.entry(why.clone()).or_default() += count;
+        }
+    }
+    out
+}
+
+/// `int-range 2, type 1`.
+fn shown_reasons(reasons: &BTreeMap<String, u64>) -> String {
+    reasons
+        .iter()
+        .map(|(why, count)| format!("{} {count}", escape_controls(why)))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 fn print_report(results: &[CaseResult], functions: &BTreeMap<String, Value>) {
     for r in results {
         let time = |t: Option<Duration>| t.map_or_else(|| "-".to_string(), format_millis);
-        let back: u64 = r.fallbacks.values().flat_map(|m| m.values()).sum();
+        let reasons = by_reason(&r.fallbacks);
+        let back: u64 = reasons.values().sum();
         let back = if back > 0 {
-            format!("  원본으로 되돌아간 호출 {back}번")
+            format!(
+                "  원본으로 되돌아간 호출 {back}번({})",
+                shown_reasons(&reasons)
+            )
         } else {
             String::new()
         };
@@ -618,15 +656,26 @@ fn print_report(results: &[CaseResult], functions: &BTreeMap<String, Value>) {
     }
     for (id, f) in functions {
         let n = |key: &str| f[key].as_u64().unwrap_or(0);
+        let reasons: BTreeMap<String, u64> = f["fallbacks"]
+            .as_object()
+            .map(|m| {
+                m.iter()
+                    .filter_map(|(why, count)| Some((why.clone(), count.as_u64()?)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let back: u64 = reasons.values().sum();
+        let back = if back > 0 {
+            format!("{back}({})", shown_reasons(&reasons))
+        } else {
+            "0".to_string()
+        };
         say!(
-            "함수 {}: 호출 {}개 중 같음 {}, 다름 {}, 원본으로 되돌아감 {}, 기록할 수 없음 {}",
+            "함수 {}: 호출 {}개 중 같음 {}, 다름 {}, 원본으로 되돌아감 {back}, 기록할 수 없음 {}",
             escape_controls(id),
             n("calls"),
             n("same"),
             n("different"),
-            f["fallbacks"]
-                .as_object()
-                .map_or(0, |m| m.values().filter_map(Value::as_u64).sum::<u64>()),
             n("unusable")
         );
         for shown in f["shown"].as_array().into_iter().flatten() {

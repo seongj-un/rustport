@@ -18,6 +18,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max", default="2", help="largest edit distance")
     parser.add_argument("--modulus", default="1000000007", help="fingerprint modulus")
     parser.add_argument("--save", help="write the answer to this file instead of stdout")
+    parser.add_argument("--safe", action="store_true", help="names come as the framework's safe text")
     return parser
 
 
@@ -32,7 +33,8 @@ def main() -> int:
     except OSError as e:
         print(f"dupfind: cannot read {args.file}: {e.strerror}", file=sys.stderr)
         return 1
-    request = Request(args.route, {"max": args.max, "modulus": args.modulus}, body)
+    params = {"max": args.max, "modulus": args.modulus, "safe": "1" if args.safe else "0"}
+    request = Request(args.route, params, body)
     response = app.handle(request)
     if args.save:
         with open(args.save, "w", encoding="utf-8") as handle:

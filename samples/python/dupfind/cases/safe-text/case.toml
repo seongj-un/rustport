@@ -1,0 +1,4 @@
+# Names as the framework's SafeText (a str subclass): a partial
+# conversion's near_pairs call goes back to the original Python function
+# (only an exact list of str crosses).
+args = ["names.txt", "--safe"]
