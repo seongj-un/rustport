@@ -693,6 +693,63 @@ fn keyword_only_parameters_go_back_by_name() {
     );
 }
 
+/// convert --partial carries a keyword-only parameter from the facts into
+/// the plan (`kind`, schema 2) and the linking code of its `python/` copy
+/// passes it by name.
+#[test]
+fn convert_partial_plans_keyword_only_parameters() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("dupfind");
+    for (rel, bytes) in tree(&dupfind()) {
+        let path = project.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+    let core = project.join("src/textcore.py");
+    let mut text = fs::read_to_string(&core).unwrap();
+    text.push_str("\n\ndef scaled(x: float, *, factor: float = 2.0) -> float:\n    \"\"\"Scales.\"\"\"\n    return x * factor\n");
+    fs::write(&core, text).unwrap();
+    let out_dir = dir.path().join("out");
+    let out = rustport()
+        .arg("convert")
+        .arg(&project)
+        .arg("--partial")
+        .arg("textcore.py:scaled")
+        .arg("--skeleton-only")
+        .arg("--out")
+        .arg(&out_dir)
+        .arg("--target-dir")
+        .arg(shared_target("partial"))
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}{}",
+        stdout_text(&out),
+        stderr_text(&out)
+    );
+    let plan: Value =
+        serde_json::from_slice(&fs::read(out_dir.join("rustport-partial.json")).unwrap()).unwrap();
+    assert_eq!(plan["schema_version"], 2, "{plan}");
+    let kinds: Vec<(&str, &str)> = plan["functions"][0]["params"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| (p["name"].as_str().unwrap(), p["kind"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        kinds,
+        [("x", "positional"), ("factor", "keyword_only")],
+        "{plan}"
+    );
+    let linked = fs::read_to_string(out_dir.join("python/textcore.py")).unwrap();
+    assert!(
+        linked.contains("_rustport_orig_scaled, ('factor',), x, factor)"),
+        "{linked}"
+    );
+}
+
 /// An exception or a panic of the Rust code goes back to the original
 /// function (Momus's and Argus's reviews of PR #84), so the caller sees
 /// the original's own exception: another module's class with its
