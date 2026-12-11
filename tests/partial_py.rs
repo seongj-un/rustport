@@ -1722,17 +1722,23 @@ fn the_judgments_of_review_round_3_run_in_time() {
 /// value on the next. A case calls it once, so its output is the
 /// original's; the linking code judges that call a core failure. The
 /// function comparison catches both: the linked call's panic where the
-/// original returned, and the core's own wrong value.
+/// original returned, and the core's own wrong value. A core the other
+/// way round (`count`: right on a first call, a panic on the next) gives
+/// the case and the linked call its right value; the core's own call
+/// panics.
 #[test]
 fn a_core_with_a_state_is_judged_on_each_call() {
-    let calc = "def total(xs: list[int]) -> int:\n    return sum(xs)\n";
-    let main = "import calc\n\nprint(calc.total([1, 2]))\n";
+    let calc = "def total(xs: list[int]) -> int:\n    return sum(xs)\n\n\ndef count(xs: list[int]) -> int:\n    return len(xs)\n";
+    let main = "import calc\n\nprint(calc.total([1, 2]), calc.count([1, 2]))\n";
     let (dir, original, linked) = link_with_stand_in(
         &[("calc.py", calc), ("main.py", main)],
-        serde_json::json!([{"id": "calc.py:total", "name": "total", "params": ["xs"], "keyword_only": []}]),
-        "_SEEN = [False]\n\n\ndef total(xs):\n    if not xs:\n        return (0, 0)\n    if not _SEEN[0]:\n        _SEEN[0] = True\n        return (3, \"a first call\")\n    _SEEN[0] = False\n    return (0, 0)\n",
+        serde_json::json!([
+            {"id": "calc.py:total", "name": "total", "params": ["xs"], "keyword_only": []},
+            {"id": "calc.py:count", "name": "count", "params": ["xs"], "keyword_only": []},
+        ]),
+        "_SEEN = [False]\n_FLIP = [False]\n\n\ndef total(xs):\n    if not xs:\n        return (0, 0)\n    if not _SEEN[0]:\n        _SEEN[0] = True\n        return (3, \"a first call\")\n    _SEEN[0] = False\n    return (0, 0)\n\n\ndef count(xs):\n    _FLIP[0] = not _FLIP[0]\n    if _FLIP[0]:\n        return (0, len(xs))\n    return (3, \"a second call\")\n",
     );
-    assert_eq!(original, "exit Some(0)\n3\n");
+    assert_eq!(original, "exit Some(0)\n3 2\n");
     assert_eq!(linked, original);
     let (record, _) = run_linked(dir.path());
     assert_eq!(
@@ -1744,20 +1750,31 @@ fn a_core_with_a_state_is_judged_on_each_call() {
         serde_json::json!(["list", items.iter().map(|&n| int(n)).collect::<Vec<_>>()])
     };
     let given = serde_json::json!({
-        "calls": {"calc.py:total": [
-            {"args": [list(&[1, 2])], "result": int(3)},
-            {"args": [list(&[5])], "result": int(5)},
-            {"args": [list(&[])], "result": int(0)},
-        ]},
+        "calls": {
+            "calc.py:total": [
+                {"args": [list(&[1, 2])], "result": int(3)},
+                {"args": [list(&[5])], "result": int(5)},
+                {"args": [list(&[])], "result": int(0)},
+            ],
+            "calc.py:count": [
+                {"args": [list(&[1, 2])], "result": int(2)},
+                {"args": [list(&[7])], "result": int(1)},
+            ],
+        },
         "keyword_only": {},
     });
-    let total = function_report(dir.path(), given, "calc.py:total");
+    let total = function_report(dir.path(), given.clone(), "calc.py:total");
     assert_eq!(total["same"], 3, "{total}");
     assert_eq!(total["core_failed"], 2, "{total}");
     assert_eq!(
         total["core_failed_kinds"],
         serde_json::json!({"panic": 2, "value": 2})
     );
+    let count = function_report(dir.path(), given, "calc.py:count");
+    assert_eq!(count["same"], 2, "{count}");
+    assert_eq!(count["fallbacks"], serde_json::json!({}), "{count}");
+    assert_eq!(count["core_failed"], 2, "{count}");
+    assert_eq!(count["core_failed_kinds"], serde_json::json!({"panic": 2}));
 }
 
 /// A recursion that goes back to the original at every level costs two
