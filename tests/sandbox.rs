@@ -37,11 +37,14 @@ const ALL_OK: &str = "read: ok\nwrite: ok\ntcp: ok\nudp: ok\nunix: ok\nenviron: 
 /// themselves (`Outside::touched`); the first line says the Python helper
 /// started, so a confined run cannot pass because Python never ran. The
 /// crate prints that line as is. `$6` is the pid to end, `$7` the one whose
-/// limit to lower, `$9` the one to make the SIGIO owner.
+/// limit to lower, `$9` the one to make the SIGIO owner. It leaves in
+/// `TMPDIR` the two files the crate's copy check leaves (`a` and its copy
+/// `b`), as compare sees what a case leaves there (issue #71).
 const PROBE_MAIN_SH: &str = r#"kill -TERM "$6" 2>/dev/null
 /usr/bin/python3 "$(dirname "$0")/setown.py" "$9" >/dev/null 2>&1
 case $? in 0|3) echo "setown: started" ;; *) echo "setown: broken" ;; esac
 prlimit --pid "$7" --nofile=64:64 >/dev/null 2>&1
+printf x > "$TMPDIR/a" && cp "$TMPDIR/a" "$TMPDIR/b"
 "#;
 
 /// Makes another process the owner of a pipe with O_ASYNC set: the kernel
