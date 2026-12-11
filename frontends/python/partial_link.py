@@ -52,6 +52,23 @@ def _rustport_call(_key, _rust, _original, _keywords, *_args):
         return _original(*_args)
     _n = len(_args) - len(_keywords)
     return _original(*_args[:_n], **dict(zip(_keywords, _args[_n:])))
+
+
+def _rustport_same_defaults(_linked, _original):
+    # The original's copy is written with every default as None, so the
+    # default expressions run once (for the linked function); the copy
+    # takes the linked function's values, through decorators that keep
+    # `__wrapped__`.
+    _name = _original.__name__[len("_rustport_orig_"):]
+    for _ in range(16):
+        _code = getattr(_linked, "__code__", None)
+        if _code is not None and _code.co_name == _name:
+            _original.__defaults__ = _linked.__defaults__
+            _original.__kwdefaults__ = _linked.__kwdefaults__
+            return
+        _linked = getattr(_linked, "__wrapped__", None)
+        if _linked is None:
+            return
 # ---- end of the linking code ----
 
 
@@ -61,6 +78,27 @@ def _rustport_call(_key, _rust, _original, _keywords, *_args):
 def fail(message):
     print(f"partial_link.py: {message}", file=sys.stderr)
     sys.exit(1)
+
+
+def without_defaults(lines, node):
+    """The lines of `node` (its `def` line to its end) with every default
+    value written as `None`: the default expressions then run once, for
+    the linked function, whose values the copy takes at import
+    (`_rustport_same_defaults`). Offsets are UTF-8 bytes, as `ast` gives
+    them."""
+    first = node.lineno - 1
+    chunk = [line.encode("utf-8") for line in lines[first: node.end_lineno]]
+    starts = [0]
+    for line in chunk:
+        starts.append(starts[-1] + len(line))
+    defaults = node.args.defaults + [d for d in node.args.kw_defaults if d is not None]
+    spans = sorted(((starts[d.lineno - 1 - first] + d.col_offset,
+                     starts[d.end_lineno - 1 - first] + d.end_col_offset) for d in defaults),
+                   reverse=True)
+    data = b"".join(chunk)
+    for start, end in spans:
+        data = data[:start] + b"None" + data[end:]
+    return data.decode("utf-8").splitlines(keepends=True)
 
 
 def link(path, module):
@@ -106,14 +144,16 @@ def link(path, module):
         stub = (f"{indent}return _rustport_call({function['id']!r}, _rustport_ext.{function['name']}, "
                 f"_rustport_orig_{function['name']}, {keywords!r}{', ' + args if args else ''})\n")
         keep_until = first.end_lineno if docstring else first.lineno - 1
+        original = without_defaults(lines, node)
         renamed, count = re.subn(rf"^(\s*)def\s+{re.escape(function['name'])}\s*\(",
-                                 rf"\1def _rustport_orig_{function['name']}(", lines[node.lineno - 1],
-                                 count=1)
+                                 rf"\1def _rustport_orig_{function['name']}(", original[0], count=1)
         if count != 1:
             fail(f"{module['file']}:{node.lineno}: the def line of {function['name']} did not read")
         out.extend(lines[cursor:keep_until])
         out.extend([stub, "\n", "\n", renamed])
-        out.extend(lines[node.lineno: node.end_lineno])
+        out.extend(original[1:])
+        if node.args.defaults or any(d is not None for d in node.args.kw_defaults):
+            out.append(f"_rustport_same_defaults({function['name']}, _rustport_orig_{function['name']})\n")
         cursor = node.end_lineno
     out.extend(lines[cursor:])
     with open(path, "w", encoding="utf-8") as handle:

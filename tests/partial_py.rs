@@ -811,6 +811,43 @@ def ratio(a, b):
     assert_eq!(lookup["core_different"], 1, "{lookup}");
 }
 
+/// The default expressions of a linked function run once, as in the
+/// original (Momus's review of PR #84: the copy kept for going back ran
+/// them again at import), and the copy has the same defaults.
+#[test]
+fn default_expressions_run_once() {
+    let calc = r#"COUNT = [0]
+
+
+def _tick() -> int:
+    COUNT[0] += 1
+    return COUNT[0]
+
+
+def tag(x: str, label: int = _tick(), *, sep: str = "-" + "-") -> str:
+    """Tags."""
+    return f"{x}{sep}{label}"
+"#;
+    let main = r#"import calc
+
+print(calc.tag("a"), calc.tag("b", sep="+"), calc.COUNT[0])
+copy = getattr(calc, "_rustport_orig_tag", calc.tag)
+print(copy.__defaults__, copy.__kwdefaults__)
+"#;
+    let (_dir, original, linked) = link_with_stand_in(
+        &[("calc.py", calc), ("main.py", main)],
+        serde_json::json!([{
+            "id": "calc.py:tag",
+            "name": "tag",
+            "params": ["x", "label", "sep"],
+            "keyword_only": ["sep"],
+        }]),
+        "def tag(x, label, sep):\n    return (2, \"type\")\n",
+    );
+    assert_eq!(original, "exit Some(0)\na--1 b+1 1\n(1,) {'sep': '--'}\n");
+    assert_eq!(linked, original);
+}
+
 /// `partial_link.py` rewrites 2000 chosen functions of one module in
 /// time (one pass over the lines), and the result still compiles.
 #[test]
