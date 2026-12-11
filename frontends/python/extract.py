@@ -343,6 +343,12 @@ def runs_outside(scope, child):
     return any(child is d for d in getattr(scope, "decorator_list", ()))
 
 
+def spans(outer, node):
+    """Whether node `node` lies within node `outer`'s source span."""
+    return ((outer.lineno, outer.col_offset) <= (node.lineno, node.col_offset)
+            and (node.end_lineno, node.end_col_offset) <= (outer.end_lineno, outer.end_col_offset))
+
+
 def regex_difference(text, flags, use="other"):
     """(why, helper) for pattern `text` used by `use`: "search" (re.search
     and re.match), "fullmatch", or "other" (findall, finditer, split, sub,
@@ -1561,17 +1567,29 @@ class Program:
         imports the name (that may be the module), reads it from an
         enclosing function (followed no further), declares it `global`, or
         cannot be told apart from another block (two lambdas on one line):
-        then the module's binding may be meant."""
+        then the module's binding may be meant.
+
+        Issue #86: a comprehension's first iterable runs in the scope
+        around it, so the comprehension's targets do not bind a name there
+        (`[c for config in [config]]`). A class body binds a name for a read
+        only after a statement of its own binds it (`settings = settings`
+        reads the module's), and a comprehension in a class body does not
+        see the class's names at all."""
         tables = self.scope_index(rel)
         inner = None
+        hidden = False
         comprehensions = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
         for each, first, last in self.around(rel, node):
             if isinstance(each, comprehensions):
+                if spans(each.generators[0].iter, node):
+                    continue
                 for gen in each.generators:
                     if any(isinstance(n, ast.Name) and n.id == name for n in ast.walk(gen.target)):
                         return True
+                hidden = True
             elif inner is None or first >= (inner.lineno, inner.col_offset):
                 inner = each
+                hidden = False
         if inner is None:
             return False
         kind = "class" if isinstance(inner, ast.ClassDef) else "function"
@@ -1585,7 +1603,38 @@ class Program:
             return False
         if symbol.is_imported() or symbol.is_free() or symbol.is_declared_global():
             return False
+        if kind == "class":
+            return symbol.is_local() and not hidden and self.class_binds_before(inner, node, name)
         return symbol.is_parameter() or symbol.is_local()
+
+    def class_binds_before(self, klass, node, name):
+        """Whether class body `klass` binds `name` in a statement of its
+        own that ends before `node` starts: only then does a read of `name`
+        in the body find the class's binding, not the module's (issue
+        #86). Counted: assignments (`=`, `+=`, annotated with a value),
+        `def` and `class`; not bindings inside `if`, `for`, `try`, `with`
+        or `match`, which may not run, nor `:=` (the read is then taken as
+        the module's, which stops the conversion where a module is used as
+        a value). The first binding of each name is found once per class,
+        so the cost is the class body's size."""
+        cache = self.__dict__.setdefault("_class_first_bindings", {})
+        firsts = cache.get(id(klass))
+        if firsts is None:
+            firsts = cache[id(klass)] = {}
+            for stmt in klass.body:
+                end = (stmt.end_lineno, stmt.end_col_offset)
+                if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    firsts.setdefault(stmt.name, end)
+                elif isinstance(stmt, (ast.Assign, ast.AugAssign, ast.AnnAssign)):
+                    if isinstance(stmt, ast.AnnAssign) and stmt.value is None:
+                        continue
+                    targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+                    for target in targets:
+                        for n in ast.walk(target):
+                            if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
+                                firsts.setdefault(n.id, end)
+        end = firsts.get(name)
+        return end is not None and end <= (node.lineno, node.col_offset)
 
     def global_at(self, rel, node, name):
         """Whether `name` at `node` is the module's global: not a local, a

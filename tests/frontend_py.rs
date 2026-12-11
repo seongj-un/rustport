@@ -570,6 +570,69 @@ def imported_here():
     assert_eq!(found, [(23, "return fmt_csv"), (28, "return fmt_json")]);
 }
 
+/// Issue #86 (Momus's review of PR #85): where a name a class body or a
+/// comprehension binds is still the module. A class body reads the
+/// module's `settings` until a statement of its own binds the name
+/// (`settings = settings`), and a comprehension in a class body never sees
+/// the class's names; a comprehension's first iterable runs in the scope
+/// around it, so its targets do not bind a name there. Each such read
+/// stops (a module kept in a class attribute and changed through it,
+/// `A.settings.Y = 5`, would otherwise become a `const`). A read after the
+/// class's own binding, and the first iterable of a comprehension in a
+/// class body, read the class's.
+#[test]
+fn a_module_read_before_a_class_or_comprehension_binds_its_name_stops() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("settings.py"), "Y = 1\n").unwrap();
+    fs::write(dir.path().join("config.py"), "Z = 1\n").unwrap();
+    fs::write(
+        dir.path().join("main.py"),
+        r#"import settings
+import config
+
+
+class A:
+    settings = settings
+
+
+class B:
+    label = "x"
+    settings = 1
+    copy = settings
+
+
+class C:
+    settings = 1
+    names = [settings for _ in range(2)]
+    firsts = [c for c in [settings]]
+
+
+def first_iter():
+    return [c for config in [config] for c in [config]]
+
+
+A.settings.Y = 5
+print(settings.Y, config.Z)
+"#,
+    )
+    .unwrap();
+    let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+    let found: Vec<(u32, &str)> = program
+        .unsupported
+        .iter()
+        .filter(|u| u.construct.starts_with("project module used as a value"))
+        .map(|u| (u.line, u.excerpt.as_str()))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            (6, "settings = settings"),
+            (17, "names = [settings for _ in range(2)]"),
+            (22, "return [c for config in [config] for c in [config]]"),
+        ]
+    );
+}
+
 /// Issue #83 (Momus's review of PR #81): a package's `__init__.py` that
 /// binds a submodule under another name (`from . import consts as
 /// settings`) makes `app.settings` and `from app import settings` that
