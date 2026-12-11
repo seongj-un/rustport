@@ -364,6 +364,11 @@ fn answers_past_the_record_or_the_skeletons_types_are_refused() {
             "fn wide(p: &str) {\n    let _ = go::os::rt_write_file(p, b\"\", 0o777);\n}\n",
             "보조 함수, 보조 타입과 보조 메서드에서는 파일을 바꾸는 런타임 함수를 쓸 수 없습니다: rt_write_file",
         ),
+        // A helper method added to a skeleton type.
+        (
+            "// file: src/report.rs\nimpl Text {\n    fn spill(&self, p: &str) {\n        let _ = go::os::rt_write_file(p, b\"\", 0o777);\n    }\n}\n",
+            "보조 함수, 보조 타입과 보조 메서드에서는 파일을 바꾸는 런타임 함수를 쓸 수 없습니다: rt_write_file",
+        ),
         (
             "impl Drop for crate::report::Text {\n    fn drop(&mut self) {}\n}\n",
             "impl 블록의 타입은 경로 없이 이름 하나로 써야 합니다",
