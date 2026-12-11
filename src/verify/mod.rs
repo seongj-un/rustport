@@ -152,6 +152,15 @@ struct State {
     notes: Vec<String>,
     stopped: Option<String>,
     builds: usize,
+    /// Per module, what the answer check refused in the compile-fix answer
+    /// of the last build round: the next round's compile fix of that
+    /// module quotes it (issue #82).
+    compile_problems: BTreeMap<String, Vec<Problem>>,
+    /// Per module, the last compile-fix prompt asked.
+    compile_prompts: BTreeMap<String, String>,
+    /// What the answer check refused in the last case-fix answer, for the
+    /// next case fix (issue #82).
+    case_problems: Vec<Problem>,
 }
 
 /// The loop with a given backend and limits (tests use fakes).
@@ -527,12 +536,15 @@ fn build_until_ok(
             }
             return Ok(None);
         }
+        // Only the round right after a refusal quotes it.
+        let mut refused = std::mem::take(&mut state.compile_problems);
         for (module, errors) in by_module {
             let code = rendered
                 .files
                 .get(&format!("src/{module}.rs"))
                 .cloned()
                 .unwrap_or_default();
+            let problems = refused.remove(&module).unwrap_or_default();
             let text = prompt::compile_fix(
                 ctx.skeleton,
                 &state.filled,
@@ -540,7 +552,25 @@ fn build_until_ok(
                 &code,
                 &ctx.input.sources,
                 &errors,
+                &problems,
             );
+            // Refused again the same way, on the same code and errors: the
+            // prompt is the one just asked, and asking it again would only
+            // repeat the answer (issue #82). These functions are given up
+            // as when their compile fixes run out.
+            if !problems.is_empty() && state.compile_prompts.get(&module) == Some(&text) {
+                state.notes.push(format!(
+                    "컴파일 수정 요청({module})이 바로 앞 요청과 같아 다시 묻지 않았습니다(받지 않은 이유, 코드, 오류가 그대로입니다)"
+                ));
+                for (id, messages) in &errors {
+                    if !give_up(ctx.skeleton, state, id, messages) {
+                        rules_bug(ctx, state, &format!("쓴 {id}"), id, messages, 5);
+                        return Ok(None);
+                    }
+                }
+                continue;
+            }
+            state.compile_prompts.insert(module.clone(), text.clone());
             let wanted: BTreeSet<String> = errors
                 .iter()
                 .map(|(id, _)| id.clone())
@@ -572,6 +602,11 @@ fn build_until_ok(
                     problem.id.as_deref().unwrap_or(&module),
                     problem.message
                 ));
+            }
+            if !answer.problems.is_empty() {
+                state
+                    .compile_problems
+                    .insert(module.clone(), answer.problems.clone());
             }
             answer.apply(&mut state.filled);
             state.notes.extend(answer.dropped.iter().cloned());
@@ -1033,12 +1068,14 @@ fn fix_cases(
                 .map(|code| (m.name.clone(), code.clone()))
         })
         .collect();
+    let problems = std::mem::take(&mut state.case_problems);
     let text = prompt::case_fix(
         ctx.skeleton,
         &state.filled,
         &ctx.input.sources,
         &modules,
         feedback,
+        &problems,
     );
     let answer_text = match llm.ask("case_fix", None, text) {
         Ok(t) => t,
@@ -1070,6 +1107,7 @@ fn fix_cases(
             problem.message
         ));
     }
+    state.case_problems = answer.problems.clone();
     let ids = answer.accepted_ids();
     for id in &ids {
         *state.case_fixes.entry(id.clone()).or_default() += 1;

@@ -271,6 +271,112 @@ fn a_function_left_as_todo_leaves_the_conversion_incomplete() {
     assert_eq!(run.report["complete"], false);
 }
 
+/// `shout` writing a file, which the original TypeScript function does
+/// not: the answer check refuses it (issue #82's shape).
+const SHOUT_WRITES: &str = "pub fn shout(word: &str) -> String {\n    js::rt_write_file(\"log\", word);\n    format!(\"{}!\", word.to_uppercase())\n}";
+const NOT_ACCEPTED: &str = "Your previous answer was not accepted for these reasons:\n";
+
+/// `later` without the paragraph that quotes the refusal, which must be
+/// the only difference from `earlier`.
+fn without_refusal(later: &str) -> String {
+    let start = later.find(NOT_ACCEPTED).unwrap();
+    let end = start + later[start..].find("\n\n").unwrap() + 2;
+    format!("{}{}", &later[..start], &later[end..])
+}
+
+#[test]
+fn a_refused_compile_fix_answer_is_quoted_in_the_next_compile_fix() {
+    // Issue #82: the first compile fix of `shout` is refused, so `shout`
+    // still does not compile and the code and the errors are the same.
+    // The next compile fix says why the answer was not taken, and that is
+    // all that differs; the answer after it is taken.
+    let fill = format!("```rust\n{SHOUT_BROKEN}\n\n{MAIN_OK}\n\n{MODULE_INIT}\n```");
+    let refused = format!("```rust\n{SHOUT_WRITES}\n```");
+    let fixed = format!("```rust\n{SHOUT_OK}\n```");
+    let (complete, report, prompts) =
+        convert_shout(&[&fill, &refused, &fixed], rustport::fill::DEFAULT_LIMITS);
+    assert!(complete, "{report:#}");
+    assert_eq!(prompts.len(), 3);
+    assert!(!prompts[1].contains(NOT_ACCEPTED), "{}", prompts[1]);
+    assert_ne!(prompts[1], prompts[2]);
+    let quoted = &prompts[2][prompts[2].find(NOT_ACCEPTED).unwrap()..];
+    assert!(
+        quoted.starts_with(&format!(
+            "{NOT_ACCEPTED}- main_ts::shout: 원본 TypeScript 함수가 파일을 바꾸지 않으므로 파일을 바꾸는 런타임 함수를 쓸 수 없습니다: rt_write_file"
+        )),
+        "{quoted}"
+    );
+    assert!(
+        quoted.contains("\n\nReply with one ```rust block"),
+        "{quoted}"
+    );
+    assert_eq!(without_refusal(&prompts[2]), prompts[1]);
+    assert_eq!(function(&report, "main_ts::shout")["compile_fixes"], 2);
+}
+
+#[test]
+fn the_same_refusal_on_the_same_code_is_not_asked_again() {
+    // Issue #82: the second compile fix is refused the same way as the
+    // first. The third would be the second prompt again, so it is not
+    // asked: `shout` is given up at the next build, without a call.
+    let fill = format!("```rust\n{SHOUT_BROKEN}\n\n{MAIN_OK}\n\n{MODULE_INIT}\n```");
+    let refused = format!("```rust\n{SHOUT_WRITES}\n```");
+    let run = convert_shout_with(
+        &[&fill, &refused, &refused, "never asked"],
+        Limits {
+            max_calls: 10,
+            compile_retries: 5,
+            fix_rounds: 3,
+        },
+        Setup {
+            plain: true,
+            ..Setup::default()
+        },
+    );
+    assert_eq!(run.prompts.len(), 3, "{:#}", run.report);
+    assert_eq!(without_refusal(&run.prompts[2]), run.prompts[1]);
+    let requests: Vec<&str> = run.report["llm"]["requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["purpose"].as_str().unwrap())
+        .collect();
+    assert_eq!(requests, ["fill", "compile_fix", "compile_fix"]);
+    let notes = run.report["notes"].to_string();
+    assert!(
+        notes.contains("컴파일 수정 요청(main_ts)이 바로 앞 요청과 같아 다시 묻지 않았습니다"),
+        "{notes}"
+    );
+    let shout = function(&run.report, "main_ts::shout");
+    assert_eq!(shout["origin"], "failed", "{:#}", run.report);
+    assert_eq!(shout["compile_fixes"], 2);
+    assert_eq!(run.report["build_ok"], true);
+    assert!(run.report["stopped"].is_null(), "{:#}", run.report);
+    assert!(!run.complete);
+}
+
+#[test]
+fn a_refused_case_fix_part_is_quoted_in_the_next_case_fix() {
+    // Issue #82 for case fixes: the first case fix rewrites `main` (taken)
+    // and `shout` (refused); the "two" case still fails, and the second
+    // case fix says why `shout` was not taken.
+    let fill = format!("```rust\n{SHOUT_NO_BANG}\n\n{MAIN_OK}\n\n{MODULE_INIT}\n```");
+    let partly = format!("```rust\n// file: src/main_ts.rs\n{SHOUT_WRITES}\n\n{MAIN_OK}\n```");
+    let fixed = format!("```rust\n// file: src/main_ts.rs\n{SHOUT_OK}\n```");
+    let (complete, report, prompts) =
+        convert_shout(&[&fill, &partly, &fixed], rustport::fill::DEFAULT_LIMITS);
+    assert!(complete, "{report:#}");
+    assert_eq!(prompts.len(), 3);
+    assert!(!prompts[1].contains(NOT_ACCEPTED), "{}", prompts[1]);
+    assert!(
+        prompts[2].contains(&format!("{NOT_ACCEPTED}- main_ts::shout: ")),
+        "{}",
+        prompts[2]
+    );
+    assert!(prompts[2].contains("rt_write_file"), "{}", prompts[2]);
+    assert_eq!(without_refusal(&prompts[2]), prompts[1]);
+}
+
 #[test]
 fn an_error_in_code_the_rules_wrote_stops_at_once() {
     // `shout`'s body comes from the rules here and does not compile: the

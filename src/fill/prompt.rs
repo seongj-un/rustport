@@ -910,6 +910,11 @@ fn model_types(header: &str) -> Vec<(String, String)> {
 }
 
 /// Asks to fix the functions of one module that do not compile.
+/// `problems`: the parts of the previous compile-fix answer for this
+/// module that the answer check refused, with the reasons (issue #82): the
+/// refused code is left out, so without them the prompt would be the one
+/// just asked. Empty, the prompt is what it was before #82, byte for byte
+/// (the recordings replay).
 pub fn compile_fix(
     skeleton: &Skeleton,
     filled: &Filled,
@@ -917,6 +922,7 @@ pub fn compile_fix(
     module_code: &str,
     sources: &BTreeMap<String, String>,
     errors: &[(String, Vec<String>)],
+    problems: &[Problem],
 ) -> String {
     let mut out = String::new();
     push_context(&mut out, skeleton, filled);
@@ -943,6 +949,7 @@ pub fn compile_fix(
         }
         out.push('\n');
     }
+    push_problems(&mut out, problems);
     out.push_str("Reply with one ```rust block holding corrected versions of these functions and helpers (methods inside `impl` blocks), each written completely. Keep the signatures the rules gave.\n");
     out
 }
@@ -959,13 +966,16 @@ pub struct CaseFeedback {
     pub differences: Vec<String>,
 }
 
-/// Asks to fix whichever functions make cases fail.
+/// Asks to fix whichever functions make cases fail. `problems`: the parts
+/// of the previous case-fix answer the answer check refused (issue #82);
+/// empty, the prompt is what it was before, byte for byte.
 pub fn case_fix(
     skeleton: &Skeleton,
     filled: &Filled,
     sources: &BTreeMap<String, String>,
     modules: &BTreeMap<String, String>,
     cases: &[CaseFeedback],
+    problems: &[Problem],
 ) -> String {
     let mut out = String::new();
     push_context(&mut out, skeleton, filled);
@@ -1009,6 +1019,7 @@ pub fn case_fix(
         }
         out.push('\n');
     }
+    push_problems(&mut out, problems);
     out.push_str("Find the functions that cause these differences and reply with corrected versions only of the functions you change, each written completely, with the same signatures. Put the code of each module in its own ```rust block whose first line is `// file: src/<module>.rs`.\n");
     out
 }

@@ -396,7 +396,7 @@ def make(d: str) -> None:
     fs::write(
         dir.path().join("main.py"),
         r#"import app.settings
-import app.inner.use
+import app.inner.use as use
 from app import settings
 
 settings.PKG = 0o755
@@ -516,6 +516,320 @@ print(settings.MODE, app.settings.MODE)
             (14, "through(app.settings)")
         ]
     );
+}
+
+/// Issue #83 (a regression from #79): a parameter, local, comprehension
+/// target or class attribute that only shares a project module's name is
+/// not the module, so reading it does not stop. A name the function
+/// imports itself, or that names the module there, still does.
+#[test]
+fn a_local_with_a_module_name_is_not_the_module() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("fmt_csv.py"), "SEP = \",\"\n").unwrap();
+    fs::write(dir.path().join("fmt_json.py"), "INDENT = 2\n").unwrap();
+    fs::write(
+        dir.path().join("main.py"),
+        r#"import fmt_csv, fmt_json
+
+
+def shadow_local(rows):
+    fmt_csv = "label"
+    return fmt_csv + str(len(rows))
+
+
+def shadow_param(fmt_json, rows):
+    return fmt_json * len(rows)
+
+
+def shadow_comprehension(rows):
+    return [fmt_csv for fmt_csv in rows]
+
+
+class Holder:
+    fmt_csv = "x"
+    label = fmt_csv
+
+
+def still_the_module():
+    return fmt_csv
+
+
+def imported_here():
+    import fmt_json
+    return fmt_json
+"#,
+    )
+    .unwrap();
+    let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+    let found: Vec<(u32, &str)> = program
+        .unsupported
+        .iter()
+        .filter(|u| u.construct.starts_with("project module used as a value"))
+        .map(|u| (u.line, u.excerpt.as_str()))
+        .collect();
+    assert_eq!(found, [(23, "return fmt_csv"), (28, "return fmt_json")]);
+}
+
+/// Issue #83 (Momus's review of PR #81): a package's `__init__.py` that
+/// binds a submodule under another name (`from . import consts as
+/// settings`) makes `app.settings` and `from app import settings` that
+/// submodule, so stores through them rebind its constants. A store to a
+/// project class's attribute outside its class body (imported class, a
+/// chain through modules, a classmethod's `cls`) stops: the rules make
+/// class attributes constants. A parameter with the class's name is not
+/// the class.
+#[test]
+fn package_aliases_and_class_attribute_stores() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir.path().join("app")).unwrap();
+    fs::write(
+        dir.path().join("app/__init__.py"),
+        "from . import consts as settings\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("app/consts.py"),
+        "D_MODE = 0o700\nE_MODE = 0o700\nF_MODE = 0o700\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("app/klass.py"),
+        r#"class Config:
+    MODE = 0o700
+    MODE2 = 0o700
+    COUNT = 0
+
+    @classmethod
+    def tick(cls) -> None:
+        cls.COUNT += 1
+
+    def name(self) -> str:
+        self.label = "x"
+        return self.label
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("main.py"),
+        r#"import app
+from app import settings
+from app.klass import Config
+
+
+def bump() -> None:
+    app.settings.D_MODE = 0o755
+    settings.E_MODE = 0o755
+    Config.MODE = 0o755
+
+
+def local_config(Config: object) -> None:
+    Config.MODE = 0o755
+
+
+app.klass.Config.MODE2 = 0o755
+print(app.settings.F_MODE, Config.MODE)
+"#,
+    )
+    .unwrap();
+    let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+    let consts = program
+        .modules
+        .iter()
+        .find(|m| m.file == "app/consts.py")
+        .unwrap();
+    let mutated: Vec<(&str, bool)> = consts
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            rustport::ir::Item::Const(c) => Some((c.name.as_str(), c.mutated)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        mutated,
+        [("D_MODE", true), ("E_MODE", true), ("F_MODE", false)]
+    );
+    let stops: Vec<(&str, u32, &str)> = program
+        .unsupported
+        .iter()
+        .map(|u| (u.file.as_str(), u.line, u.construct.as_str()))
+        .collect();
+    let class_store =
+        "class attribute set outside its class body (the rules make class attributes constants)";
+    assert_eq!(
+        stops,
+        [
+            ("app/klass.py", 8, class_store),
+            ("main.py", 9, class_store),
+            ("main.py", 16, class_store),
+        ]
+    );
+}
+
+/// Issue #83 (Momus's review of PR #81): two top-level module imports
+/// that bind one name (`import app` and `import app.klass` both bind
+/// `app`) stop: their two `use .. as app;` lines would not compile
+/// (E0252). One import per name, or `import app.klass as klass`, passes.
+#[test]
+fn two_module_imports_binding_one_name_stop() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir.path().join("app")).unwrap();
+    fs::write(dir.path().join("app/__init__.py"), "NAME = \"app\"\n").unwrap();
+    fs::write(dir.path().join("app/klass.py"), "SIZE = 1\n").unwrap();
+    fs::write(dir.path().join("app/other.py"), "SIZE = 2\n").unwrap();
+    fs::write(
+        dir.path().join("both.py"),
+        "import app\nimport app.klass\nimport app\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("subs.py"),
+        "import app.klass\nimport app.other\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("fine.py"),
+        "import app\nimport app.klass as klass\nfrom app import other\n",
+    )
+    .unwrap();
+    let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+    let stops: Vec<(&str, u32, &str)> = program
+        .unsupported
+        .iter()
+        .map(|u| (u.file.as_str(), u.line, u.construct.as_str()))
+        .collect();
+    assert_eq!(
+        stops,
+        [
+            ("both.py", 2, "two module imports bind the name app"),
+            ("subs.py", 2, "two module imports bind the name app"),
+        ]
+    );
+}
+
+/// Issue #83: the worst shapes of 2000 for the new lookups read in time:
+/// 2000 functions whose parameters have module names (each read looks at
+/// its function's symbols), 2000 stores through a package alias, 2000
+/// stores to an imported class's attributes, 2000 attributes stored on
+/// `self` in one method (each store asks whether its object is a class).
+#[test]
+fn module_alias_and_class_lookups_of_2000_read_in_time() {
+    let n = 2000;
+    for shape in ["shadow", "alias", "klass", "selfs"] {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("app")).unwrap();
+        fs::write(
+            dir.path().join("app/__init__.py"),
+            "from . import consts as settings\n",
+        )
+        .unwrap();
+        let mut consts = String::new();
+        let mut klass = String::from("class Config:\n");
+        for i in 0..n {
+            consts.push_str(&format!("M{i} = {i}\n"));
+            klass.push_str(&format!("    A{i} = {i}\n"));
+        }
+        fs::write(dir.path().join("app/consts.py"), consts).unwrap();
+        fs::write(dir.path().join("app/klass.py"), klass).unwrap();
+        let mut main = String::from(
+            "import app\nfrom app import settings\nfrom app.klass import Config\n\n\n",
+        );
+        match shape {
+            "shadow" => {
+                for i in 0..n {
+                    main.push_str(&format!(
+                        "def f{i}(settings, app):\n    return settings, app\n\n\n"
+                    ));
+                }
+            }
+            "alias" => {
+                main.push_str("def bump() -> None:\n");
+                for i in 0..n {
+                    main.push_str(&format!("    app.settings.M{i} = {}\n", i + 1));
+                }
+            }
+            "klass" => {
+                main.push_str("def bump() -> None:\n");
+                for i in 0..n {
+                    main.push_str(&format!("    Config.A{i} = {}\n", i + 1));
+                }
+            }
+            _ => {
+                main.push_str("class Box:\n    def __init__(self) -> None:\n");
+                for i in 0..n {
+                    main.push_str(&format!("        self.x{i} = {i}\n"));
+                }
+            }
+        }
+        fs::write(dir.path().join("main.py"), main).unwrap();
+        let started = std::time::Instant::now();
+        let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+        let elapsed = started.elapsed();
+        assert!(elapsed.as_secs() < 60, "{shape}: {elapsed:?}");
+        let stops = program.unsupported.len();
+        let rebound = program
+            .modules
+            .iter()
+            .find(|m| m.file == "app/consts.py")
+            .unwrap()
+            .items
+            .iter()
+            .filter(|item| matches!(item, rustport::ir::Item::Const(c) if c.mutated))
+            .count();
+        let expected = match shape {
+            "klass" => (n, 0),
+            "alias" => (0, n),
+            _ => (0, 0),
+        };
+        assert_eq!((stops, rebound), expected, "{shape}");
+    }
+}
+
+/// Issue #83 (Argus's review of PR #81): marking n unsupported constructs
+/// in one file costs n, not n² (each mark split the whole file and
+/// searched the list: 6.1 s at n=8000 where n=2000 took 0.6 s). Two
+/// shapes, a module used as a value and a file removal per line, at
+/// n=2000, 4000 and 8000: every mark is listed once, each run is in time,
+/// and four times the marks take under four times as long plus half a
+/// second (linear: about 3x; main's code: 8-10x). Each size runs twice
+/// and keeps the faster run, so a busy machine slowing one run does not
+/// fail the test.
+#[test]
+fn unsupported_marks_cost_their_number() {
+    for (shape, line) in [
+        ("value", "show(consts)  # {i}"),
+        ("unlink", "Path('f{i}').unlink()"),
+    ] {
+        let mut took = Vec::new();
+        for n in [2000usize, 4000, 8000] {
+            let dir = tempfile::tempdir().unwrap();
+            fs::write(dir.path().join("consts.py"), "MODE = 0o700\n").unwrap();
+            let mut text = String::from(
+                "import consts\nfrom pathlib import Path\n\n\ndef show(x):\n    return x\n\n\n",
+            );
+            for i in 0..n {
+                text.push_str(&line.replace("{i}", &i.to_string()));
+                text.push('\n');
+            }
+            fs::write(dir.path().join("main.py"), text).unwrap();
+            let mut fastest = f64::MAX;
+            for _ in 0..2 {
+                let started = std::time::Instant::now();
+                let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+                let elapsed = started.elapsed();
+                assert!(elapsed.as_secs() < 60, "{shape} n={n}: {elapsed:?}");
+                assert_eq!(program.unsupported.len(), n, "{shape} n={n}");
+                fastest = fastest.min(elapsed.as_secs_f64());
+            }
+            took.push(fastest);
+        }
+        assert!(
+            took[2] < 4.0 * took[0] + 0.5,
+            "{shape}: n=2000 {:.2}s, n=8000 {:.2}s",
+            took[0],
+            took[2]
+        );
+    }
 }
 
 /// Issue #72 (Momus's review of PR #70): a module constant that another
