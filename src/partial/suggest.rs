@@ -29,10 +29,14 @@ use crate::skeleton::{self, Skeleton, SlotKind};
 use crate::text::{escape_controls, show_path};
 
 /// Seconds one call across the Python boundary costs: the linking code,
-/// the argument checks and the status tuple. Measured on the dupfind
-/// sample's bind crate (a call of a function taking two small values,
-/// python3 3.14.9, this server), rounded up.
-pub const PY_BOUNDARY_SECONDS: f64 = 2.0e-6;
+/// the argument checks, the call and the status tuple. Measured with
+/// `compare --partial` on dupfind's reference conversion (docs/partial.md
+/// "경계 비용"): its function timing gives `normalize` (one short string in,
+/// one out, little work) 0.7 µs per call through the linked function,
+/// which is the boundary plus the Rust work, so an upper bound (the Python
+/// original: 0.5 µs; python3 3.14.9, 2 vCPU server, the 94 recorded calls
+/// repeated for 0.3 s). Rounded up to 1 µs.
+pub const PY_BOUNDARY_SECONDS: f64 = 1.0e-6;
 
 /// A function whose boundary cost is at least this share of its time is
 /// marked a loss (small and called often).
@@ -371,7 +375,7 @@ fn own_reasons(
         reasons.push(Reason::new(
             "project_class",
             format!(
-                "프로젝트 클래스를 씁니다(5A-py는 모듈 함수와 경계 타입만 옮깁니다): {}",
+                "프로젝트 클래스를 씁니다(이 단계 5A-py는 모듈 수준 함수만 옮깁니다. dataclass·NamedTuple 경계와 경계 타입 필드를 가진 클래스의 메서드는 바로 다음 5A-py2에서 옮깁니다): {}",
                 classes.join(", ")
             ),
         ));
@@ -387,7 +391,7 @@ fn own_reasons(
     if f.method {
         reasons.push(Reason::new(
             "method",
-            "메서드입니다(5A-py는 모듈 수준 함수만 옮깁니다)",
+            "메서드입니다(이 단계 5A-py는 모듈 수준 함수만 옮깁니다. 경계 타입 필드를 가진 클래스의 메서드는 바로 다음 5A-py2에서 옮깁니다)",
         ));
     }
     if f.is_async {
@@ -427,9 +431,16 @@ fn own_reasons(
         match signature {
             Some(Ok(signature)) => {
                 if let Err(why) = bind_py::boundary_of(signature) {
+                    // A project type (`crate::...`): a class, dataclass or
+                    // NamedTuple of the program.
+                    let later = if why.contains("crate::") {
+                        " (dataclass·NamedTuple 경계는 바로 다음 5A-py2에서 옮깁니다)"
+                    } else {
+                        ""
+                    };
                     reasons.push(Reason::new(
                         "boundary",
-                        format!("경계를 넘을 수 없는 타입입니다: {why}"),
+                        format!("경계를 넘을 수 없는 타입입니다: {why}{later}"),
                     ));
                 }
             }

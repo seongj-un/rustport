@@ -377,6 +377,10 @@ class Facts:
         if args.kwarg:
             params.append({"name": args.kwarg.arg, "kind": "var_keyword", "default": False})
         param_names = {p["name"] for p in params}
+        # A method changing its own object (`self.x = ..`) is not changing
+        # an argument the caller handed over.
+        if method and params:
+            param_names.discard(params[0]["name"])
         declared, local = scope_names(func)
         nested = generator = False
         calls, classes, external, builtins_used = set(), set(), set(), set()

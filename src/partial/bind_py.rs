@@ -127,7 +127,28 @@ pub fn boundary_of(signature: &str) -> Result<Boundary, String> {
 }
 
 fn shown(ty: &Type) -> String {
-    quote::ToTokens::to_token_stream(ty).to_string()
+    tidy(&quote::ToTokens::to_token_stream(ty).to_string())
+}
+
+/// Token text as Rust is written: `&mut Vec<String>`, not
+/// `& mut Vec < String >`.
+fn tidy(text: &str) -> String {
+    let mut out = text.to_string();
+    for (from, to) in [
+        (" :: ", "::"),
+        (":: ", "::"),
+        (" ::", "::"),
+        ("& ", "&"),
+        (" <", "<"),
+        ("< ", "<"),
+        (" >", ">"),
+        (" ,", ","),
+        ("( ", "("),
+        (" )", ")"),
+    ] {
+        out = out.replace(from, to);
+    }
+    out
 }
 
 /// `T` of `Result<T, Exception>`.
@@ -392,15 +413,12 @@ mod tests {
         for (signature, why) in [
             (
                 "pub fn f(names: &mut Vec<String>)",
-                "names: & mut Vec < String >",
+                "names: &mut Vec<String>",
             ),
-            ("pub fn f(r: &Request) -> i64", "r: & Request"),
-            ("pub fn f(p: &py::Path) -> i64", "p: & py :: Path"),
-            (
-                "pub fn f(m: &IndexMap<f64, i64>)",
-                "m: & IndexMap < f64 , i64 >",
-            ),
-            ("pub fn f(c: &dyn Fn(i64) -> i64)", "c: & dyn Fn"),
+            ("pub fn f(r: &Request) -> i64", "r: &Request"),
+            ("pub fn f(p: &py::Path) -> i64", "p: &py::Path"),
+            ("pub fn f(m: &IndexMap<f64, i64>)", "m: &IndexMap<f64, i64>"),
+            ("pub fn f(c: &dyn Fn(i64) -> i64)", "c: &dyn Fn"),
             ("pub fn f() -> Ledger", "반환값: Ledger"),
             ("pub fn f(&self) -> i64", "self를 받는 함수입니다"),
             ("pub fn f<T>(x: T) -> T", "제네릭 함수입니다"),
