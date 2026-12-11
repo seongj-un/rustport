@@ -572,3 +572,21 @@ var twice = 0o644;
 export function declaredTwice(path: string): void {
   writeFileSync(path, "x", { mode: twice });
 }
+
+export function shorthandSet(path: string, o: { mode: number }): void {
+  let mode = 0o644;
+  ({ mode } = o);
+  writeFileSync(path, "x", { mode });
+}
+
+export function shorthandDefault(path: string, o: { mode?: number }): void {
+  let mode = 0o644;
+  ({ mode = 0o777 } = o);
+  writeFileSync(path, "x", { mode });
+}
+
+export function shorthandNested(path: string, o: { inner: { mode: number } }): void {
+  let mode = 0o644;
+  ({ inner: { mode } } = o);
+  writeFileSync(path, "x", { mode });
+}

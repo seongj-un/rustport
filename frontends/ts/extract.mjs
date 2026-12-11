@@ -1949,6 +1949,13 @@ function updatedElsewhere(sf, target) {
         mark(bare(node.operand));
       }
       const walk = (n) => {
+        // `({ mode } = o)`, `({ mode = 0o777 } = o)`: the name of a
+        // shorthand property is the property's symbol; the variable it
+        // assigns is the shorthand's value symbol (review of PR #74).
+        if (ts.isShorthandPropertyAssignment(n)) {
+          const s = targetSymbol(checker.getShorthandAssignmentValueSymbol(n));
+          if (s !== undefined) found.add(s);
+        }
         mark(n);
         ts.forEachChild(n, walk);
       };

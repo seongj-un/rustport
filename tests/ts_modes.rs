@@ -192,6 +192,10 @@ fn the_frontend_records_where_each_mode_comes_from() {
         // Issue #72's shapes (their bounds are checked below).
         ("loopModes", "names=mode literals= parts="),
         ("declaredTwice", "names=twice literals=0o600 parts="),
+        // The review of PR #74's shorthand destructuring.
+        ("shorthandSet", "names=mode literals=0o644 parts="),
+        ("shorthandDefault", "names=mode literals=0o644 parts="),
+        ("shorthandNested", "names=mode literals=0o644 parts="),
     ];
     let got: Vec<(String, String)> = records()
         .into_iter()
@@ -1181,6 +1185,12 @@ fn the_frontend_records_the_most_bits_each_call_can_give() {
         // the original gives.
         ("loopModes", vec![None]),
         ("declaredTwice", vec![None]),
+        // Review of PR #74: a shorthand property in a destructuring
+        // assignment assigns the variable (`({ mode } = o)`, with a default,
+        // nested); its initial 0o644 alone was the bound.
+        ("shorthandSet", vec![None]),
+        ("shorthandDefault", vec![None]),
+        ("shorthandNested", vec![None]),
     ] {
         if bound(owner) != want {
             wrong.push((owner, bound(owner), want));
