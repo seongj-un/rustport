@@ -914,9 +914,11 @@ fn clip(text: &str, chars: usize) -> String {
     out
 }
 
-/// The lines around `line` (1-based), or all of a short text.
+/// The lines around `line` (1-based), or all of a short text. A panic
+/// line's thread id is taken out before the text is cut (issue #75): its
+/// length changes from run to run, and so would where the cut falls.
 fn window(bytes: &[u8], line: Option<usize>) -> String {
-    let text = String::from_utf8_lossy(bytes);
+    let text = prompt::without_thread_ids(&String::from_utf8_lossy(bytes));
     let lines: Vec<&str> = text.split_inclusive('\n').collect();
     if lines.len() <= 60 {
         return clip(&text, FEEDBACK_OUTPUT_CHARS);

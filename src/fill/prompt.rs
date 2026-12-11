@@ -995,7 +995,8 @@ pub fn case_fix(
             let _ = writeln!(out, "- files in the working folder: {:?}", case.input_files);
         }
         for difference in &case.differences {
-            out.push_str(difference);
+            let difference = without_thread_ids(difference);
+            out.push_str(&difference);
             if !difference.ends_with('\n') {
                 out.push('\n');
             }
@@ -1003,6 +1004,41 @@ pub fn case_fix(
         out.push('\n');
     }
     out.push_str("Find the functions that cause these differences and reply with corrected versions only of the functions you change, each written completely, with the same signatures. Put the code of each module in its own ```rust block whose first line is `// file: src/<module>.rs`.\n");
+    out
+}
+
+/// `text` with the thread id taken out of each Rust panic line (issue
+/// #75): the panic message names the thread and its id, `thread 'main'
+/// (505005) panicked at src/main_go.rs:20:5:`, and the id changes on every
+/// run, so a prompt quoting it would never replay from its recording. The
+/// line becomes `thread 'main' panicked at src/main_go.rs:20:5:`, as Rust
+/// wrote it before the id. Anything else is left as it is. One pass over
+/// the text: each search starts where the previous one stopped.
+pub fn without_thread_ids(text: &str) -> String {
+    const START: &str = "thread '";
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find(START) {
+        let name = i + START.len();
+        out.push_str(&rest[..name]);
+        rest = &rest[name..];
+        // The name ends at the next quote, on the same line.
+        let Some(end) = rest.find(['\'', '\n']) else {
+            break;
+        };
+        if rest.as_bytes()[end] != b'\'' {
+            continue;
+        }
+        let Some(after) = rest[end + 1..].strip_prefix(" (") else {
+            continue;
+        };
+        let digits = after.bytes().take_while(u8::is_ascii_digit).count();
+        if digits > 0 && after[digits..].starts_with(") panicked") {
+            out.push_str(&rest[..=end]);
+            rest = &after[digits + 1..];
+        }
+    }
+    out.push_str(rest);
     out
 }
 
