@@ -1042,4 +1042,85 @@ mod tests {
             1
         );
     }
+
+    /// A method's entry names its record the way the rules write it: its
+    /// own object (or class) first and of that record, its id and core path
+    /// under the record, a record of the plan. Each entry changed alone is
+    /// refused before anything reaches Rust (stage 5A-py2).
+    #[test]
+    fn a_method_entry_is_checked_against_its_record() {
+        let param = |name: &str, kind: &str, owned: &str, pass: &str| json!({"name": name, "kind": kind, "owned": owned, "pass": pass});
+        let point = "partial_core::geom::Point";
+        let method = |id: &str, name: &str, kind: &str, params: Value| {
+            json!({
+                "id": id, "file": "geom.py", "name": name, "extension": "_rustport_geom",
+                "rust_path": format!("{point}::{name}"), "params": params,
+                "returns": "f64", "throws": false, "owner": "geom.py:Point", "kind": kind,
+            })
+        };
+        let plan = json!({
+            "schema_version": 3, "lang": "python",
+            "selected": ["geom.py:Point.dist2"], "bundle": ["geom.py:Point.dist2"],
+            "functions": [method(
+                "geom.py:Point.dist2", "dist2", "method",
+                json!([param("self", "receiver", point, "ref"), param("other", "positional", point, "ref")]),
+            )],
+            "records": [{
+                "id": "geom.py:Point", "file": "geom.py", "name": "Point",
+                "python_type": "geom.Point", "rust_path": point, "kind": "dataclass",
+                "fields": [
+                    {"name": "x", "rust_name": "x", "owned": "f64"},
+                    {"name": "y", "rust_name": "y", "owned": "f64"},
+                ],
+            }],
+        });
+        let check = |plan: &Value| validate(&serde_json::from_value::<Plan>(plan.clone()).unwrap());
+        assert!(check(&plan).is_ok(), "{:?}", check(&plan).err());
+        let changed = |at: &str, value: Value| {
+            let mut plan = plan.clone();
+            *plan.pointer_mut(at).unwrap() = value;
+            plan
+        };
+        for (what, bad) in [
+            (
+                "a method as a function",
+                changed("/functions/0/kind", json!("function")),
+            ),
+            (
+                "a class method with self",
+                changed("/functions/0/kind", json!("class")),
+            ),
+            (
+                "a method of no record",
+                changed("/functions/0/owner", json!("geom.py:Cloud")),
+            ),
+            (
+                "another class's id",
+                changed("/functions/0/id", json!("geom.py:Line.dist2")),
+            ),
+            (
+                "a path outside the record",
+                changed("/functions/0/rust_path", json!("partial_core::geom::dist2")),
+            ),
+            (
+                "self of another type",
+                changed("/functions/0/params/0/owned", json!("f64")),
+            ),
+            (
+                "self as an argument",
+                changed("/functions/0/params/0/kind", json!("positional")),
+            ),
+            (
+                "a static method with self",
+                changed("/functions/0/kind", json!("static")),
+            ),
+        ] {
+            let err = check(&bad).expect_err(what);
+            assert!(
+                err.to_string()
+                    .contains("함수 항목이 규칙이 쓰는 모양이 아닙니다"),
+                "{what}: {err}"
+            );
+        }
+    }
 }
