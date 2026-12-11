@@ -1899,6 +1899,15 @@ function nameBound(symbol, dflt, depth) {
 }
 
 function followNameBound(decl, target, dflt, depth) {
+  // Issue #72: a bound below the bits the original gives stops a right
+  // conversion at its write, so only one plain declaration is followed. A
+  // loop's variable (`for (const m of [0o755, 0o644])`, `for .. in`) has
+  // no initializer but takes every element; a catch clause's takes the
+  // thrown value; a name declared twice (`var m` again) has values the
+  // first declaration does not show.
+  const list = decl.parent;
+  if ((target.declarations?.length ?? 0) > 1 || !ts.isVariableDeclarationList(list)
+    || ts.isForOfStatement(list.parent) || ts.isForInStatement(list.parent)) return undefined;
   // No initializer: `undefined` until assigned.
   let bound = decl.initializer === undefined ? dflt : valueBound(decl.initializer, dflt, depth + 1);
   if (bound === undefined) return undefined;

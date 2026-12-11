@@ -560,3 +560,15 @@ export function countedLet(path: string): void {
 export function sharedOr(path: string): void {
   writeFileSync(path, "x", { mode: sharedMode | 0o004 });
 }
+
+export function loopModes(dir: string): void {
+  for (const mode of [0o755, 0o644]) {
+    writeFileSync(`${dir}/${mode}`, "x", { mode });
+  }
+}
+
+var twice = 0o600;
+var twice = 0o644;
+export function declaredTwice(path: string): void {
+  writeFileSync(path, "x", { mode: twice });
+}

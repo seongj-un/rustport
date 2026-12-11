@@ -189,6 +189,9 @@ fn the_frontend_records_where_each_mode_comes_from() {
         ("sharedLet", "names=sharedMode literals=0o600,0o640 parts="),
         ("countedLet", "names=counted literals=0o600 parts="),
         ("sharedOr", "names= literals=0o4 parts=sharedMode"),
+        // Issue #72's shapes (their bounds are checked below).
+        ("loopModes", "names=mode literals= parts="),
+        ("declaredTwice", "names=twice literals=0o600 parts="),
     ];
     let got: Vec<(String, String)> = records()
         .into_iter()
@@ -1172,6 +1175,12 @@ fn the_frontend_records_the_most_bits_each_call_can_give() {
         // Each side gives bits the other lacks (0o640 from the variable's
         // assignments, 0o004): both are read.
         ("sharedOr", vec![Some(0o644)]),
+        // Issue #72 (Momus's review of PR #70): a loop's variable takes
+        // every element (0o755 here) and a name declared twice the second
+        // value; both had the default or the first value, below the bits
+        // the original gives.
+        ("loopModes", vec![None]),
+        ("declaredTwice", vec![None]),
     ] {
         if bound(owner) != want {
             wrong.push((owner, bound(owner), want));
