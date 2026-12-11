@@ -1664,6 +1664,42 @@ fn the_core_is_judged_where_a_call_goes_back() {
     assert_eq!(half["core_failed"], 0, "{half}");
 }
 
+/// The linking code goes into the user's module, which may define its own
+/// `type` (a lexer's token kind, above the linking code) or `set` (a
+/// settings store, below it): the judgment uses the builtins all the same
+/// (issue #87, Momus's fourth review of PR #84). The core's `ValueError`
+/// is the original's, so the program's `except ValueError` still catches
+/// it; a set holding an int beyond i64 goes back for `int-range` and is
+/// not the core's failure.
+#[test]
+fn the_linking_code_uses_the_builtins_not_the_modules_names() {
+    let calc = "STORE = {}\n\n\ndef type(token: str) -> str:\n    return \"num\" if token.isdigit() else \"word\"\n\n\ndef to_int(s: str) -> int:\n    if not s.isdigit():\n        raise ValueError(\"not a number: \" + s)\n    return int(s)\n\n\ndef smallest(xs: set[int]) -> int:\n    return min(xs)\n\n\ndef set(key: str, value: int) -> None:\n    STORE[key] = value\n";
+    let main = "import calc\n\ntry:\n    calc.to_int(\"x1\")\nexcept ValueError as e:\n    print(\"bad:\", e)\nprint(calc.to_int(\"12\"), calc.smallest({2 ** 70, 5}), calc.type(\"1\"))\ncalc.set(\"k\", 1)\nprint(calc.STORE)\n";
+    let (dir, original, linked) = link_with_stand_in(
+        &[("calc.py", calc), ("main.py", main)],
+        serde_json::json!([
+            {"id": "calc.py:to_int", "name": "to_int", "params": ["s"], "keyword_only": []},
+            {"id": "calc.py:smallest", "name": "smallest", "params": ["xs"], "keyword_only": []},
+        ]),
+        "def to_int(s):\n    return (0, int(s)) if s.isdigit() else (1, (\"ValueError\", \"not a number: \" + s))\n\n\ndef smallest(xs):\n    return (2, \"int-range\") if max(xs) > 2 ** 63 - 1 else (0, min(xs))\n",
+    );
+    assert_eq!(
+        original,
+        "exit Some(0)\nbad: not a number: x1\n12 5 num\n{'k': 1}\n"
+    );
+    assert_eq!(linked, original);
+    let (record, printed) = run_linked(dir.path());
+    assert_eq!(format!("exit Some(0)\n{printed}"), original);
+    assert_eq!(
+        record["fallbacks"],
+        serde_json::json!({
+            "calc.py:to_int": {"exception": 1},
+            "calc.py:smallest": {"int-range": 1},
+        })
+    );
+    assert_eq!(record["core_failed"], serde_json::json!({}));
+}
+
 /// The new judgments of review round 3 in time, on worst shapes of 2000:
 /// the linking code judging 2000 calls that go back for `int-range`, each
 /// given a list of 2000 ints inside i64 (a walk per call, bounded at

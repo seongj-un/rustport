@@ -30,7 +30,23 @@ import sys
 
 PREAMBLE = '''\
 # ---- rustport partial conversion: linking code (docs/partial.md) ----
+import builtins as _rustport_builtins
 import sys as _rustport_sys
+
+# The module may define its own `type`, `set` or `len` (a lexer's token
+# kind, a settings store), above this point or below it; the linking code
+# looks up only these names, taken from the builtins module itself.
+_rustport_type = _rustport_builtins.type
+_rustport_int = _rustport_builtins.int
+_rustport_list = _rustport_builtins.list
+_rustport_tuple = _rustport_builtins.tuple
+_rustport_set = _rustport_builtins.set
+_rustport_frozenset = _rustport_builtins.frozenset
+_rustport_dict = _rustport_builtins.dict
+_rustport_len = _rustport_builtins.len
+_rustport_getattr = _rustport_builtins.getattr
+_rustport_range = _rustport_builtins.range
+_rustport_BaseException = _rustport_builtins.BaseException
 
 if __package__:
     from . import {extension} as _rustport_ext
@@ -57,7 +73,7 @@ def _rustport_back(_key, _status, _value, _args, _error, _result):
     # "type") never reached the core; a panic where the original raised
     # stands for the exception the core could not name. No call from here
     # into Python code: this runs at the original's depth.
-    _counts = getattr(_rustport_sys, "_rustport_fallbacks", None)
+    _counts = _rustport_getattr(_rustport_sys, "_rustport_fallbacks", None)
     if _counts is None:
         return
     _why = _value if _status == 2 else "exception" if _status == 1 else "panic"
@@ -66,7 +82,7 @@ def _rustport_back(_key, _status, _value, _args, _error, _result):
     _failed = None
     if _error is None and _status != 2:
         _failed = _why
-    elif _error is not None and _status == 1 and _value[0] != type(_error).__name__:
+    elif _error is not None and _status == 1 and _value[0] != _rustport_type(_error).__name__:
         _failed = "exception-class"
     elif _error is None and _value == "int-range":
         # Every int in the arguments and the value inside i64; a walk past
@@ -76,19 +92,20 @@ def _rustport_back(_key, _status, _value, _args, _error, _result):
         _left = 100000
         while _stack:
             _item = _stack.pop()
-            _kind = type(_item)
-            if _kind is int:
+            _kind = _rustport_type(_item)
+            if _kind is _rustport_int:
                 if not -9223372036854775808 <= _item <= 9223372036854775807:
                     _failed = None
                     break
-            elif _kind is list or _kind is tuple or _kind is set or _kind is frozenset or _kind is dict:
-                _left -= len(_item)
+            elif _kind is _rustport_list or _kind is _rustport_tuple or _kind is _rustport_set \\
+                    or _kind is _rustport_frozenset or _kind is _rustport_dict:
+                _left -= _rustport_len(_item)
                 if _left < 0:
                     _failed = None
                     break
-                _stack.extend(_item.items() if _kind is dict else _item)
+                _stack.extend(_item.items() if _kind is _rustport_dict else _item)
     if _failed is not None:
-        _bad = getattr(_rustport_sys, "_rustport_core_failed", None)
+        _bad = _rustport_getattr(_rustport_sys, "_rustport_core_failed", None)
         if _bad is not None:
             _per = _bad.setdefault(_key, {{}})
             _per[_failed] = _per.get(_failed, 0) + 1
@@ -99,14 +116,14 @@ def _rustport_same_defaults(_linked, _original):
     # default expressions run once (for the linked function); the copy
     # takes the linked function's values, through decorators that keep
     # `__wrapped__`.
-    _name = _original.__name__[len("_rustport_orig_"):]
-    for _ in range(16):
-        _code = getattr(_linked, "__code__", None)
+    _name = _original.__name__[_rustport_len("_rustport_orig_"):]
+    for _ in _rustport_range(16):
+        _code = _rustport_getattr(_linked, "__code__", None)
         if _code is not None and _code.co_name == _name:
             _original.__defaults__ = _linked.__defaults__
             _original.__kwdefaults__ = _linked.__kwdefaults__
             return
-        _linked = getattr(_linked, "__wrapped__", None)
+        _linked = _rustport_getattr(_linked, "__wrapped__", None)
         if _linked is None:
             return
 # ---- end of the linking code ----
@@ -195,7 +212,7 @@ def link(path, module):
                 f"{indent}    return _rustport_value\n"
                 f"{indent}try:\n"
                 f"{indent}    _rustport_result = _rustport_orig_{name}({original_args})\n"
-                f"{indent}except BaseException as _rustport_error:\n"
+                f"{indent}except _rustport_BaseException as _rustport_error:\n"
                 f"{indent}    _rustport_back({key}, _rustport_status, _rustport_value, (), _rustport_error, None)\n"
                 f"{indent}    raise\n"
                 f"{indent}_rustport_back({key}, _rustport_status, _rustport_value, {given}, None, _rustport_result)\n"
