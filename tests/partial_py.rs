@@ -1273,21 +1273,30 @@ def ratio(a, b):
 /// second reviews of PR #84.
 #[test]
 fn the_comparison_shows_cores_that_overflow_or_are_never_used() {
-    let calc = "def scale(n: int) -> int:\n    return n * 3\n\n\ndef shrink(n: int) -> int:\n    return n // 2\n\n\ndef ident(n: int) -> int:\n    return n\n";
-    let main = "import calc\n\nprint(calc.scale(2), calc.shrink(2 ** 70), calc.ident(1), calc.ident(20))\n";
+    let calc = "def scale(n: int) -> int:\n    return n * 3\n\n\ndef shrink(n: int) -> int:\n    return n % 7\n\n\ndef grow(n: int) -> int:\n    return n << 64\n\n\ndef ident(n: int) -> int:\n    return n\n";
+    let main = "import calc\n\nprint(calc.scale(2), calc.shrink(2 ** 70), calc.grow(2), calc.ident(1), calc.ident(20))\n";
     let function = |name: &str| serde_json::json!({"id": format!("calc.py:{name}"), "name": name, "params": ["n"], "keyword_only": []});
     let (dir, original, linked) = link_with_stand_in(
         &[("calc.py", calc), ("main.py", main)],
-        serde_json::json!([function("scale"), function("shrink"), function("ident")]),
-        "def scale(n):\n    return (2, \"int-range\")\n\n\ndef shrink(n):\n    return (2, \"int-range\")\n\n\ndef ident(n):\n    return (0, n) if n < 10 else (2, \"int-range\")\n",
+        serde_json::json!([
+            function("scale"),
+            function("shrink"),
+            function("grow"),
+            function("ident")
+        ]),
+        "def scale(n):\n    return (2, \"int-range\")\n\n\ndef shrink(n):\n    return (2, \"int-range\")\n\n\ndef grow(n):\n    return (2, \"int-range\")\n\n\ndef ident(n):\n    return (0, n) if n < 10 else (2, \"int-range\")\n",
     );
-    assert_eq!(original, format!("exit Some(0)\n6 {} 1 20\n", 1u128 << 69));
+    assert_eq!(
+        original,
+        format!("exit Some(0)\n6 2 {} 1 20\n", 1u128 << 65)
+    );
     assert_eq!(linked, original);
     let int = |n: u128| serde_json::json!(["int", n.to_string()]);
     let given = serde_json::json!({
         "calls": {
             "calc.py:scale": [{"args": [int(2)], "result": int(6)}],
-            "calc.py:shrink": [{"args": [int(1 << 70)], "result": int(1 << 69)}],
+            "calc.py:shrink": [{"args": [int(1 << 70)], "result": int(2)}],
+            "calc.py:grow": [{"args": [int(2)], "result": int(1 << 65)}],
             "calc.py:ident": [
                 {"args": [int(1)], "result": int(1)},
                 {"args": [int(20)], "result": int(20)},
@@ -1305,11 +1314,14 @@ fn the_comparison_shows_cores_that_overflow_or_are_never_used() {
         scale["core_int_range_shown"][0]["args"],
         "[[\"int\", \"2\"]]"
     );
-    // Beyond i64 already: shown, not a core difference; still never used.
-    let shrink = function_report(dir.path(), given.clone(), "calc.py:shrink");
-    assert_eq!(shrink["core_int_range"], 1, "{shrink}");
-    assert_eq!(shrink["core_different"], 0, "{shrink}");
-    assert_eq!(shrink["all_fell_back"], true, "{shrink}");
+    // An argument (shrink) or the value (grow) beyond i64 already: shown,
+    // not a core difference; still never used.
+    for id in ["calc.py:shrink", "calc.py:grow"] {
+        let f = function_report(dir.path(), given.clone(), id);
+        assert_eq!(f["core_int_range"], 1, "{id}: {f}");
+        assert_eq!(f["core_different"], 0, "{id}: {f}");
+        assert_eq!(f["all_fell_back"], true, "{id}: {f}");
+    }
     // One call used the core.
     let ident = function_report(dir.path(), given, "calc.py:ident");
     assert_eq!(ident["fell_back"], 1, "{ident}");
