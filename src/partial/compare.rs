@@ -30,6 +30,7 @@ use crate::exec::{self, Env};
 use crate::frontend;
 use crate::fsutil::{self, TREE_LIMITS};
 use crate::outcome::{self, Mismatch};
+use crate::partial::bind_py::ParamKind;
 use crate::partial::convert::{link, plan_for};
 use crate::partial::suggest::{hooks_argv, record_name};
 use crate::partial::{PLAN_FILE, Plan, REPORT_FILE, bind_py};
@@ -86,9 +87,15 @@ fn validate(plan: &Plan) -> Result<(), Error> {
             .iter()
             .all(|p| ident(&p.name) && reparses(&p.owned))
             && reparses(&f.returns);
+        // Keyword-only parameters come last, as Python writes them.
+        let kinds_ok = f
+            .params
+            .windows(2)
+            .all(|w| !(w[0].kind == ParamKind::KeywordOnly && w[1].kind == ParamKind::Positional));
         if !ident(&f.name)
             || !path_ok
             || !types_ok
+            || !kinds_ok
             || f.extension != bind_py::extension_of(&f.file)
             || f.id != format!("{}:{}", f.file, f.name)
         {
@@ -412,7 +419,12 @@ pub fn compare_partial(options: &PartialCompareOptions) -> Result<bool, Error> {
         ));
         capture(&sample, case, &src, &hooks_dir, isolation, &ids, &mut calls);
     }
-    let functions = compare_calls(&linked, &hooks_dir, &calls)?;
+    let keyword_only: BTreeMap<String, Vec<String>> = plan
+        .functions
+        .iter()
+        .map(|f| (f.id.clone(), f.keyword_only()))
+        .collect();
+    let functions = compare_calls(&linked, &hooks_dir, &calls, &keyword_only)?;
     let passed = results.iter().filter(|r| r.status == Status::Pass).count();
     let different: u64 = functions
         .values()
@@ -580,17 +592,19 @@ fn capture(
     }
 }
 
-/// Runs `partial_calls.py` on the linked copy, confined.
+/// Runs `partial_calls.py` on the linked copy, confined. `keyword_only`:
+/// per function, the parameters the original takes only by name.
 fn compare_calls(
     linked: &Path,
     hooks_dir: &Path,
     calls: &BTreeMap<String, Vec<Value>>,
+    keyword_only: &BTreeMap<String, Vec<String>>,
 ) -> Result<BTreeMap<String, Value>, Error> {
     if calls.is_empty() {
         return Ok(BTreeMap::new());
     }
     let script = hooks_dir.join("partial_calls.py");
-    let input = serde_json::to_string(calls)
+    let input = serde_json::to_string(&json!({"calls": calls, "keyword_only": keyword_only}))
         .map_err(|e| Error::failed(format!("JSON을 만들지 못했습니다: {e}")))?;
     let text = frontend::run_tool(
         "Python 함수 대조",

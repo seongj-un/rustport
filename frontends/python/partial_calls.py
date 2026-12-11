@@ -87,9 +87,18 @@ def canonical(value):
     return value
 
 
-def outcome_of(function, args):
+def call_with(function, args, keywords):
+    """`function` on recorded `args` (every parameter in order), the last
+    `len(keywords)` of them by name, as the original takes them."""
+    if not keywords:
+        return function(*args)
+    n = len(args) - len(keywords)
+    return function(*args[:n], **dict(zip(keywords, args[n:])))
+
+
+def outcome_of(function, args, keywords):
     try:
-        return {"result": encode(function(*args))}
+        return {"result": encode(call_with(function, args, keywords))}
     except Exception as e:  # noqa: BLE001 - the function's own exception
         return {"raised": [type(e).__name__, str(e)]}
 
@@ -110,7 +119,7 @@ def short(value, limit=300):
     return text if len(text) <= limit else text[:limit] + "..."
 
 
-def timed(function, calls, seconds):
+def timed(function, calls, keywords, seconds):
     """Seconds per call of `function` over `calls`, repeated for about
     `seconds` (at least once)."""
     rounds = 0
@@ -118,7 +127,7 @@ def timed(function, calls, seconds):
     while True:
         for args in calls:
             try:
-                function(*args)
+                call_with(function, args, keywords)
             except Exception:  # noqa: BLE001 - timed as it ran
                 pass
         rounds += 1
@@ -133,7 +142,8 @@ def main(argv):
         return 2
     copy = os.path.realpath(argv[1])
     with open(argv[2], encoding="utf-8") as handle:
-        recorded = json.load(handle)
+        given = json.load(handle)
+    recorded = given["calls"]
     seconds = float(argv[3])
     # What the project prints while it loads or runs goes to stderr; stdout
     # carries the answer only.
@@ -150,6 +160,7 @@ def main(argv):
         rust = getattr(module._rustport_ext, name)
         original = getattr(module, f"_rustport_orig_{name}")
         linked = getattr(module, name)
+        keywords = tuple(given.get("keyword_only", {}).get(key, []))
         report = {"calls": 0, "same": 0, "different": 0, "shown": [], "fallbacks": {},
                   "unusable": 0, "original_differs": 0}
         usable = []
@@ -160,10 +171,12 @@ def main(argv):
             report["calls"] += 1
             expected = ({"result": canonical(call["result"])} if "result" in call
                         else {"raised": call["raised"]})
-            again = outcome_of(original, [decode(a) for a in call["args"]])
+            again = outcome_of(original, [decode(a) for a in call["args"]], keywords)
             if again != expected:
                 report["original_differs"] += 1
             got = rust_outcome(rust, [decode(a) for a in call["args"]])
+            # Timed as the program runs them, going back to the original too.
+            usable.append([decode(a) for a in call["args"]])
             if "fallback" in got:
                 why = got["fallback"]
                 report["fallbacks"][why] = report["fallbacks"].get(why, 0) + 1
@@ -175,10 +188,9 @@ def main(argv):
                 if len(report["shown"]) < SHOWN:
                     report["shown"].append({"args": short(call["args"]), "expected": short(expected),
                                             "rust": short(got)})
-            usable.append([decode(a) for a in call["args"]])
         if usable and seconds > 0:
-            original_s, original_rounds = timed(original, usable, seconds)
-            linked_s, linked_rounds = timed(linked, usable, seconds)
+            original_s, original_rounds = timed(original, usable, keywords, seconds)
+            linked_s, linked_rounds = timed(linked, usable, keywords, seconds)
             report["bench"] = {
                 "original_us": original_s * 1e6,
                 "rust_us": linked_s * 1e6,

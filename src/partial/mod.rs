@@ -215,7 +215,10 @@ pub struct LinkModule {
 pub struct LinkFunction {
     pub id: String,
     pub name: String,
+    /// Every parameter, in the function's order.
     pub params: Vec<String>,
+    /// The keyword-only ones, the last of `params`.
+    pub keyword_only: Vec<String>,
 }
 
 impl Plan {
@@ -227,6 +230,7 @@ impl Plan {
                 id: f.id.clone(),
                 name: f.name.clone(),
                 params: f.params.iter().map(|p| p.name.clone()).collect(),
+                keyword_only: f.keyword_only(),
             };
             match modules.iter_mut().find(|m| m.file == f.file) {
                 Some(module) => module.functions.push(function),

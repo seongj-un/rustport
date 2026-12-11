@@ -49,11 +49,25 @@ pub enum Pass {
     AsRef,
 }
 
+/// How the Python function takes a parameter. The extension module takes
+/// every one by position (in the function's order: positional, then
+/// keyword-only); the linking code calls the original Python function
+/// with the keyword-only ones by name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ParamKind {
+    /// Positional or keyword (positional-only too).
+    Positional,
+    /// After `*`: only by name.
+    KeywordOnly,
+}
+
 /// One parameter across the boundary.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BoundParam {
     /// The Python parameter name.
     pub name: String,
+    pub kind: ParamKind,
     /// The owned Rust type the Python value becomes (`Vec<String>`).
     pub owned: String,
     pub pass: Pass,
@@ -76,6 +90,17 @@ pub struct BoundFn {
     pub returns: String,
     /// The core function returns `Result<_, Exception>`.
     pub throws: bool,
+}
+
+impl BoundFn {
+    /// The keyword-only parameters' names, in order.
+    pub fn keyword_only(&self) -> Vec<String> {
+        self.params
+            .iter()
+            .filter(|p| p.kind == ParamKind::KeywordOnly)
+            .map(|p| p.name.clone())
+            .collect()
+    }
 }
 
 /// A core function's types as they cross the boundary.
@@ -439,11 +464,13 @@ mod tests {
             params: vec![
                 BoundParam {
                     name: "names".into(),
+                    kind: ParamKind::Positional,
                     owned: "Vec<String>".into(),
                     pass: Pass::Ref,
                 },
                 BoundParam {
                     name: "max_distance".into(),
+                    kind: ParamKind::KeywordOnly,
                     owned: "i64".into(),
                     pass: Pass::Value,
                 },

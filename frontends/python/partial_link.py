@@ -12,7 +12,9 @@ which the function comparison measures. Nothing else in the file changes.
 
 The plan: {"modules": [{"file": "textcore.py", "extension":
 "_rustport_textcore", "functions": [{"id": "textcore.py:near_pairs",
-"name": "near_pairs", "params": ["names", "max_distance"]}]}]}
+"name": "near_pairs", "params": ["names", "max_distance"],
+"keyword_only": []}]}]}. The extension takes every parameter by position;
+the original gets the keyword-only ones (the last of `params`) by name.
 """
 
 import ast
@@ -32,7 +34,7 @@ else:
     import {extension} as _rustport_ext
 
 
-def _rustport_call(_key, _rust, _original, *_args):
+def _rustport_call(_key, _rust, _original, _keywords, *_args):
     _status, _value = _rust(*_args)
     if _status == 0:
         return _value
@@ -43,7 +45,10 @@ def _rustport_call(_key, _rust, _original, *_args):
         if _counts is not None:
             _why = _counts.setdefault(_key, {{}})
             _why[_value] = _why.get(_value, 0) + 1
-        return _original(*_args)
+        if not _keywords:
+            return _original(*_args)
+        _n = len(_args) - len(_keywords)
+        return _original(*_args[:_n], **dict(zip(_keywords, _args[_n:])))
     raise SystemError("rustport: the Rust code of " + _key + " stopped: " + _value)
 
 
@@ -106,8 +111,11 @@ def link(path, module):
         line = lines[first.lineno - 1]
         indent = line[: len(line) - len(line.lstrip(" \t"))]
         args = ", ".join(function["params"])
+        keywords = tuple(function.get("keyword_only", []))
+        if list(keywords) != function["params"][len(function["params"]) - len(keywords):]:
+            fail(f"{module['file']}: the keyword-only parameters of {function['name']} are not the last")
         stub = (f"{indent}return _rustport_call({function['id']!r}, _rustport_ext.{function['name']}, "
-                f"_rustport_orig_{function['name']}{', ' + args if args else ''})\n")
+                f"_rustport_orig_{function['name']}, {keywords!r}{', ' + args if args else ''})\n")
         keep_until = first.end_lineno if docstring else first.lineno - 1
         renamed, count = re.subn(rf"^(\s*)def\s+{re.escape(function['name'])}\s*\(",
                                  rf"\1def _rustport_orig_{function['name']}(", lines[node.lineno - 1],

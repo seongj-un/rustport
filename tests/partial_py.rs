@@ -425,6 +425,122 @@ fn suggest_reads_worst_shapes_of_2000_in_time() {
     }
 }
 
+/// The project `files` (with a `main.py`) before and after
+/// `partial_link.py` links the functions of `calc.py` the plan names
+/// (`functions`, the plan's entries), beside `stand_in` as the extension
+/// module `_rustport_calc`: 5A has no core bodies, so a Python module
+/// answers each call with the status tuple the bind crate would give.
+/// Returns the folder (the linked copy is `linked/`) and the exit code and
+/// stdout of `main.py` on the original and on the linked copy.
+fn link_with_stand_in(
+    files: &[(&str, &str)],
+    functions: Value,
+    stand_in: &str,
+) -> (tempfile::TempDir, String, String) {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, text) in files {
+        write(&dir.path().join("src").join(name), text);
+        write(&dir.path().join("linked").join(name), text);
+    }
+    let plan = dir.path().join("plan.json");
+    fs::write(
+        &plan,
+        serde_json::json!({"modules": [{
+            "file": "calc.py",
+            "extension": "_rustport_calc",
+            "functions": functions,
+        }]})
+        .to_string(),
+    )
+    .unwrap();
+    let out = Run::new("python3")
+        .args(["-I", "-B"])
+        .arg(repo().join("frontends/python/partial_link.py"))
+        .arg(dir.path().join("linked"))
+        .arg(&plan)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    write(&dir.path().join("linked/_rustport_calc.py"), stand_in);
+    // `-E -s`, not `-I`: the script's folder must be on `sys.path`.
+    let run = |folder: &str| {
+        let out = Run::new("python3")
+            .args(["-B", "-E", "-s"])
+            .arg(dir.path().join(folder).join("main.py"))
+            .output()
+            .unwrap();
+        format!(
+            "exit {:?}\n{}{}",
+            out.status.code(),
+            stdout_text(&out),
+            if out.status.success() {
+                String::new()
+            } else {
+                stderr_text(&out)
+            }
+        )
+    };
+    let (original, linked) = (run("src"), run("linked"));
+    (dir, original, linked)
+}
+
+/// `partial_calls.py` on the linked copy in `dir` with `given` as its
+/// calls file: its report of `id`.
+fn function_report(dir: &Path, given: Value, id: &str) -> Value {
+    let calls = dir.join("calls.json");
+    fs::write(&calls, given.to_string()).unwrap();
+    let out = Run::new("python3")
+        .args(["-I", "-B"])
+        .arg(repo().join("frontends/python/partial_calls.py"))
+        .arg(dir.join("linked"))
+        .arg(&calls)
+        .arg("0.01")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    let report: Value = serde_json::from_str(&stdout_text(&out)).unwrap();
+    report["functions"][id].clone()
+}
+
+/// A keyword-only parameter (Momus's review of PR #84): the extension
+/// takes it by position, and the original, when the call goes back to it,
+/// by name, as do the function comparison and its timing.
+#[test]
+fn keyword_only_parameters_go_back_by_name() {
+    let calc = "def scale(x: float, *, factor: float = 2.0) -> float:\n    \"\"\"Scales.\"\"\"\n    return x * factor\n";
+    let main = "import calc\n\nprint(calc.scale(3, factor=2.0), calc.scale(1.5), calc.scale(x=2.0, factor=0.5))\n";
+    let (dir, original, linked) = link_with_stand_in(
+        &[("calc.py", calc), ("main.py", main)],
+        serde_json::json!([{
+            "id": "calc.py:scale",
+            "name": "scale",
+            "params": ["x", "factor"],
+            "keyword_only": ["factor"],
+        }]),
+        "def scale(x, factor):\n    return (2, \"type\")\n",
+    );
+    assert_eq!(original, "exit Some(0)\n6.0 3.0 1.0\n");
+    assert_eq!(linked, original);
+    let report = function_report(
+        dir.path(),
+        serde_json::json!({
+            "calls": {"calc.py:scale": [
+                {"args": [["int", "3"], ["float", "2.0"]], "result": ["float", "6.0"]},
+            ]},
+            "keyword_only": {"calc.py:scale": ["factor"]},
+        }),
+        "calc.py:scale",
+    );
+    assert_eq!(report["calls"], 1, "{report}");
+    assert_eq!(report["different"], 0, "{report}");
+    assert_eq!(report["original_differs"], 0, "{report}");
+    assert_eq!(report["fallbacks"], serde_json::json!({"type": 1}));
+    assert!(
+        report["bench"]["rust_us"].as_f64().unwrap() > 0.0,
+        "{report}"
+    );
+}
+
 /// `partial_link.py` rewrites 2000 chosen functions of one module in
 /// time (one pass over the lines), and the result still compiles.
 #[test]

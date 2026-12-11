@@ -12,7 +12,7 @@ use crate::error::Error;
 use crate::frontend;
 use crate::fsutil::{self, TREE_LIMITS};
 use crate::lang::Lang;
-use crate::partial::bind_py::{self, BoundFn, BoundParam};
+use crate::partial::bind_py::{self, BoundFn, BoundParam, ParamKind};
 use crate::partial::suggest::{self, Analysis};
 use crate::partial::{
     FunctionFacts, PLAN_FILE, Plan, REPORT_FILE, SELECTION_FILE, core_crate, read_selection,
@@ -21,8 +21,8 @@ use crate::partial::{
 use crate::skeleton::{self, Skeleton, SlotKind};
 use crate::text::{escape_controls, show_path};
 
-/// Version of `rustport-partial.json`.
-pub const PLAN_SCHEMA_VERSION: u32 = 1;
+/// Version of `rustport-partial.json` (2: each parameter's kind).
+pub const PLAN_SCHEMA_VERSION: u32 = 2;
 
 /// Makes `out` ready: a new or empty folder, or an earlier partial output
 /// (it has [`PLAN_FILE`]), whose parts are removed. Any other folder is
@@ -233,21 +233,35 @@ pub fn plan_for(
                 escape_controls(id)
             )));
         }
+        let mut bound = Vec::with_capacity(params.len());
+        for (p, (owned, pass)) in facts_params.iter().zip(params) {
+            let kind = match p.kind.as_str() {
+                "positional" => ParamKind::Positional,
+                "keyword_only" => ParamKind::KeywordOnly,
+                // `suggest` leaves out `*args` and `**kwargs`.
+                other => {
+                    return Err(Error::failed(format!(
+                        "경계를 넘을 수 없는 매개변수 종류입니다: {}: {} ({})",
+                        escape_controls(id),
+                        escape_controls(&p.name),
+                        escape_controls(other)
+                    )));
+                }
+            };
+            bound.push(BoundParam {
+                name: p.name.clone(),
+                kind,
+                owned,
+                pass,
+            });
+        }
         functions.push(BoundFn {
             id: id.clone(),
             file: file.to_string(),
             name: name.to_string(),
             extension: bind_py::extension_of(file),
             rust_path: format!("{}::{}::{}", bind_py::CORE_LIB, slot.module, slot.name),
-            params: facts_params
-                .iter()
-                .zip(params)
-                .map(|(p, (owned, pass))| BoundParam {
-                    name: p.name.clone(),
-                    owned,
-                    pass,
-                })
-                .collect(),
+            params: bound,
             returns,
             throws,
         });
