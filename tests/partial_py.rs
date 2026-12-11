@@ -627,9 +627,13 @@ fn convert_partial_refuses_what_cannot_move() {
 }
 
 fn compare_partial(out_dir: &Path) -> std::process::Output {
+    compare_partial_on(&dupfind(), out_dir)
+}
+
+fn compare_partial_on(sample: &Path, out_dir: &Path) -> std::process::Output {
     rustport()
         .arg("compare")
-        .arg(dupfind())
+        .arg(sample)
         .arg("--partial")
         .arg(out_dir)
         .arg("--json")
@@ -762,6 +766,67 @@ fn the_reference_partial_conversion_passes_every_case() {
     // The modulus beyond i64 never reaches the core: shown, not a failure.
     assert_eq!(functions["textcore.py:fingerprint"]["core_int_range"], 1);
     assert!(out_dir.join("rustport-partial-report.json").is_file());
+    assert!(cases.iter().all(|c| c["judged"] == true), "{report}");
+    assert_eq!(report["unrecorded_cases"], serde_json::json!([]));
+    assert_eq!(report["unchecked_functions"], serde_json::json!([]));
+
+    // The same sample ending with `os._exit` after flushing its output
+    // (issue #87, Argus's fourth review of PR #84): every case prints what
+    // it printed, but the records written at exit never are. Nothing says
+    // which calls went back or what the original was called with, so
+    // every case and the function comparison fail, the right core too.
+    let exiting = dir.path().join("dupfind-exit");
+    for (rel, bytes) in tree(&dupfind()) {
+        let path = exiting.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+    let main_py = exiting.join("src/main.py");
+    let text = fs::read_to_string(&main_py)
+        .unwrap()
+        .replace("import sys\n", "import os\nimport sys\n")
+        .replace(
+            "    sys.exit(main())\n",
+            "    code = main()\n    sys.stdout.flush()\n    sys.stderr.flush()\n    os._exit(code)\n",
+        );
+    assert!(text.contains("os._exit(code)") && text.contains("import os\n"));
+    fs::write(&main_py, text).unwrap();
+    let out = compare_partial_on(&exiting, &out_dir);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr_text(&out));
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let cases = report["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 15);
+    assert_eq!(report["passed"], 0, "{report}");
+    for c in cases {
+        // The output is the original's; only the judgment is missing.
+        assert_eq!(c["judged"], false, "{c}");
+        assert_eq!(c["mismatches"].as_array().unwrap().len(), 1, "{c}");
+        assert!(
+            c["mismatches"][0]
+                .as_str()
+                .unwrap()
+                .starts_with("판정하지 못함: 연결 코드의 판정 기록이 없습니다"),
+            "{c}"
+        );
+    }
+    assert_eq!(report["unrecorded_cases"].as_array().unwrap().len(), 15);
+    let mut unchecked: Vec<&str> = report["unchecked_functions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|id| id.as_str().unwrap())
+        .collect();
+    unchecked.sort_unstable();
+    assert_eq!(
+        unchecked,
+        [
+            "textcore.py:fingerprint",
+            "textcore.py:group_pairs",
+            "textcore.py:near_pairs",
+            "textcore.py:normalize"
+        ]
+    );
+    assert_eq!(report["functions"], serde_json::json!({}));
 
     // The same core wrong in two ways a model may write it (Momus's and
     // Argus's second and third reviews of PR #84): `fingerprint` with

@@ -353,7 +353,13 @@ struct CaseResult {
     /// core, by kind: the original's output came out, but the core was
     /// wrong (a failed case).
     core_failed: BTreeMap<String, BTreeMap<String, u64>>,
+    /// Whether the linking code's record was read: without it nothing
+    /// says which calls went back or why (a failed case).
+    judged: bool,
 }
+
+/// Why a case whose linking-code record is missing fails (issue #87).
+const UNJUDGED: &str = "판정하지 못함: 연결 코드의 판정 기록이 없습니다. 프로그램이 atexit 없이 끝났을 수 있습니다(os._exit, 시그널, exec). 원본으로 되돌아간 호출을 판정할 수 없어 실패로 셉니다";
 
 fn millis(d: Option<Duration>) -> Value {
     d.map_or(Value::Null, |d| json!(d.as_secs_f64() * 1e3))
@@ -421,12 +427,24 @@ pub fn compare_partial(options: &PartialCompareOptions) -> Result<bool, Error> {
     let ids = plan.selected.join(",");
     let mut results = Vec::new();
     let mut calls: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+    // Cases whose capture left no record (issue #87): their calls were
+    // never compared, so the comparison cannot pass.
+    let mut unrecorded = Vec::new();
     for case in &sample.cases {
         results.push(run_case(
             &sample, case, &original, &linked, &hooks_dir, isolation,
         ));
-        capture(&sample, case, &src, &hooks_dir, isolation, &ids, &mut calls);
+        if !capture(&sample, case, &src, &hooks_dir, isolation, &ids, &mut calls) {
+            unrecorded.push(case.name.clone());
+        }
     }
+    // A chosen function no recorded call reached was never compared.
+    let unchecked: Vec<String> = plan
+        .selected
+        .iter()
+        .filter(|id| calls.get(*id).is_none_or(Vec::is_empty))
+        .cloned()
+        .collect();
     let keyword_only: BTreeMap<String, Vec<String>> = plan
         .functions
         .iter()
@@ -465,8 +483,11 @@ pub fn compare_partial(options: &PartialCompareOptions) -> Result<bool, Error> {
             "partial_ms": millis(r.partial),
             "fallbacks": r.fallbacks,
             "core_failed": r.core_failed,
+            "judged": r.judged,
         })).collect::<Vec<_>>(),
         "functions": functions,
+        "unrecorded_cases": unrecorded,
+        "unchecked_functions": unchecked,
         "original_ms": results.iter().map(|r| r.original.map_or(0.0, |d| d.as_secs_f64() * 1e3)).sum::<f64>(),
         "partial_ms": results.iter().map(|r| r.partial.map_or(0.0, |d| d.as_secs_f64() * 1e3)).sum::<f64>(),
     });
@@ -495,6 +516,20 @@ pub fn compare_partial(options: &PartialCompareOptions) -> Result<bool, Error> {
                 shown_reasons(&core_failed)
             );
         }
+        if !unrecorded.is_empty() {
+            say!(
+                "함수 대조: 기록하지 못한 케이스 {}개({}): 원본이 atexit 없이 끝났을 수 있습니다(os._exit, 시그널, exec). 그 케이스의 호출을 대조하지 못해 실패로 셉니다",
+                unrecorded.len(),
+                escape_controls(&unrecorded.join(", "))
+            );
+        }
+        if !unchecked.is_empty() {
+            say!(
+                "함수 대조: 기록된 호출이 없는 함수 {}개({}): 대조하지 못해 실패로 셉니다(그 함수를 부르는 케이스를 더해 주세요)",
+                unchecked.len(),
+                escape_controls(&unchecked.join(", "))
+            );
+        }
         say!(
             "결과: 케이스 {passed}/{} 통과, 함수 대조 차이 {different}개, 원본 합계 {}, 부분 변환 합계 {}",
             results.len(),
@@ -503,7 +538,7 @@ pub fn compare_partial(options: &PartialCompareOptions) -> Result<bool, Error> {
         );
         say!("보고서: {}", show_path(&report_path));
     }
-    Ok(passed == results.len() && different == 0)
+    Ok(passed == results.len() && different == 0 && unrecorded.is_empty() && unchecked.is_empty())
 }
 
 fn total(times: impl Iterator<Item = Option<Duration>>) -> String {
@@ -536,6 +571,7 @@ fn run_case(
         partial: None,
         fallbacks: BTreeMap::new(),
         core_failed: BTreeMap::new(),
+        judged: false,
     };
     let expected = match outcome::read_expected(case) {
         Ok(expected) => expected,
@@ -554,19 +590,26 @@ fn run_case(
     match exec::run_case(&full, case, &jail) {
         Ok((mut observed, time)) => {
             result.partial = Some(time);
+            // The record is written at exit (`atexit`): a program ending
+            // without it (`os._exit`, a signal, `exec`) leaves none, and
+            // an empty record would read as "nothing went back".
             if let Some(bytes) = observed.files.remove(&record)
                 && let Ok(value) = serde_json::from_slice::<Value>(&bytes)
+                && let Ok(fallbacks) = serde_json::from_value(value["fallbacks"].clone())
+                && let Ok(core_failed) = serde_json::from_value(value["core_failed"].clone())
             {
-                result.fallbacks =
-                    serde_json::from_value(value["fallbacks"].clone()).unwrap_or_default();
-                result.core_failed =
-                    serde_json::from_value(value["core_failed"].clone()).unwrap_or_default();
+                result.fallbacks = fallbacks;
+                result.core_failed = core_failed;
+                result.judged = true;
             }
             if let Some(modes) = &mut observed.modes {
                 modes.remove(&record);
             }
             let mismatches = outcome::compare(&expected, &observed, case.stderr);
             result.mismatches = mismatches.iter().map(describe).collect();
+            if !result.judged {
+                result.mismatches.push(UNJUDGED.to_string());
+            }
             // The output matched because the calls went back to the
             // original; the core still failed them.
             let failed = by_reason(&result.core_failed);
@@ -589,7 +632,8 @@ fn run_case(
 }
 
 /// Runs the original on one case with `partial_hooks.py capture` and adds
-/// the chosen functions' calls to `calls`.
+/// the chosen functions' calls to `calls`. False when the run left no
+/// record to read (written at exit, so not after `os._exit`).
 fn capture(
     sample: &Sample,
     case: &crate::sample::Case,
@@ -598,22 +642,23 @@ fn capture(
     isolation: Isolation,
     ids: &str,
     calls: &mut BTreeMap<String, Vec<Value>>,
-) {
+) -> bool {
     let record = record_name("capture");
     let argv = sample::expand(&sample.run, src, None);
     let Some(full) = hooks_argv(&argv, src, "capture", &record, ids) else {
-        return;
+        return false;
     };
     let jail = commands::original_jail(isolation, &full, src, None, Some(hooks_dir));
     let Ok((observed, _)) = exec::run_case(&full, case, &jail) else {
-        return;
+        return false;
     };
     let Some(value) = observed
         .files
         .get(&record)
         .and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok())
+        .filter(|value| value["calls"].is_object())
     else {
-        return;
+        return false;
     };
     for (id, list) in value["calls"].as_object().into_iter().flatten() {
         let kept = calls.entry(id.clone()).or_default();
@@ -623,6 +668,7 @@ fn capture(
             }
         }
     }
+    true
 }
 
 /// Runs `partial_calls.py` on the linked copy, confined as a case of the
