@@ -85,13 +85,14 @@ pub fn group_pairs(count: i64, pairs: &[(i64, i64, i64)]) -> Vec<Vec<i64>> {
         .collect()
 }
 
-/// `(h * 131 + x) % modulus`, Python's `%`: an `int` beyond i64 on the
-/// way panics (the bind crate then calls the original).
+/// `(h * 131 + x) % modulus`, Python's `%` for a positive modulus. The
+/// product can pass i64 (the case `fingerprint-near-limit`) while the
+/// value fits: Python ints do not overflow, so it is computed in i128.
+/// A core that overflows there goes back to the original and the
+/// function comparison counts it as a core difference.
 fn step(h: i64, x: i64, modulus: i64) -> i64 {
-    // Plain i64 arithmetic, as a model may write it: the bind crate builds
-    // with overflow checks, so a product beyond i64 panics and the call
-    // goes back to the original (the case `fingerprint-near-limit`).
-    py::modulo(h * 131 + x, modulus).expect("modulus is positive")
+    let value = (i128::from(h) * 131 + i128::from(x)).rem_euclid(i128::from(modulus));
+    i64::try_from(value).expect("below the modulus")
 }
 
 pub fn fingerprint(names: &[String], modulus: i64) -> Result<i64, Exception> {

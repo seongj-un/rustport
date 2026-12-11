@@ -659,12 +659,20 @@ fn compare_calls(
 /// What fails one function of the comparison (`partial_calls.py`'s
 /// report): calls where the linked function differs from the original,
 /// calls where the core alone raised, panicked or overflowed while the
-/// original returned (`core_different`), calls where the original changed
-/// an argument in place (`args_changed`: the core would change a copy),
-/// and a module the comparison could not import (`error`, one).
+/// original returned (`core_different`, which includes a core going back
+/// for an `int` beyond i64 where the arguments and the value are inside
+/// it), calls where the original changed an argument in place
+/// (`args_changed`: the core would change a copy), a function whose
+/// recorded calls all went back to the original (`all_fell_back`, one: its
+/// core was never used) and a module the comparison could not import
+/// (`error`, one).
 fn function_failures(f: &Value) -> u64 {
     let n = |key: &str| f[key].as_u64().unwrap_or(0);
-    n("different") + n("core_different") + n("args_changed") + u64::from(f["error"].is_string())
+    n("different")
+        + n("core_different")
+        + n("args_changed")
+        + u64::from(f["all_fell_back"].as_bool() == Some(true))
+        + u64::from(f["error"].is_string())
 }
 
 /// Fallback counts of one case (function to reason to count), by reason.
@@ -753,10 +761,23 @@ fn print_report(results: &[CaseResult], functions: &BTreeMap<String, Value>) {
                 n("args_changed")
             );
         }
+        if n("core_int_range") > 0 {
+            say!(
+                "      core 직접 호출이 i64 밖 int로 원본에 되돌아간 호출 {}개(인자와 원본 결과가 i64 안이면 core만 다름에 셉니다)",
+                n("core_int_range")
+            );
+        }
+        if f["all_fell_back"].as_bool() == Some(true) {
+            say!(
+                "      기록된 호출 {}개가 모두 원본으로 되돌아갔습니다(Rust 결과를 한 번도 쓰지 않아 실패로 셉니다)",
+                n("calls")
+            );
+        }
         for shown in f["shown"]
             .as_array()
             .into_iter()
             .chain(f["core_shown"].as_array())
+            .chain(f["core_int_range_shown"].as_array())
             .chain(f["args_changed_shown"].as_array())
             .flatten()
         {
@@ -785,6 +806,16 @@ mod tests {
         assert_eq!(function_failures(&json!({"different": 2})), 2);
         assert_eq!(function_failures(&json!({"core_different": 3})), 3);
         assert_eq!(function_failures(&json!({"args_changed": 1})), 1);
+        assert_eq!(
+            function_failures(&json!({"calls": 2, "fell_back": 2, "all_fell_back": true})),
+            1
+        );
+        // Shown, not failed: a core going back for an int the arguments or
+        // the value already put beyond i64.
+        assert_eq!(
+            function_failures(&json!({"core_int_range": 1, "all_fell_back": false})),
+            0
+        );
         assert_eq!(
             function_failures(&json!({"error": "main import: SystemExit: 0"})),
             1

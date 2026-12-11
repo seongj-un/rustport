@@ -531,9 +531,14 @@ fn the_reference_partial_conversion_passes_every_case() {
     assert_eq!(report["passed"], 15, "{report}");
     assert_eq!(
         report["fallback_reasons"],
-        serde_json::json!({"exception": 2, "int-range": 2, "type": 5})
+        serde_json::json!({"exception": 2, "int-range": 1, "type": 5})
     );
     let case = |name: &str| cases.iter().find(|c| c["name"] == name).unwrap();
+    // The product passes i64, the value does not: the core computes it.
+    assert_eq!(
+        case("fingerprint-near-limit")["fallbacks"],
+        serde_json::json!({})
+    );
     // The core's ValueError goes back to the original, which raises its own.
     assert_eq!(
         case("bad-max")["fallbacks"],
@@ -560,10 +565,46 @@ fn the_reference_partial_conversion_passes_every_case() {
         assert_eq!(f["different"], 0, "{id}: {f}");
         assert_eq!(f["core_different"], 0, "{id}: {f}");
         assert_eq!(f["original_differs"], 0, "{id}: {f}");
+        assert_eq!(f["args_changed"], 0, "{id}: {f}");
+        assert_eq!(f["all_fell_back"], false, "{id}: {f}");
         assert!(f["same"].as_u64().unwrap() > 0, "{id}: {f}");
         assert!(f["bench"]["rust_us"].as_f64().unwrap() > 0.0, "{id}: {f}");
     }
+    // The modulus beyond i64 never reaches the core: shown, not a failure.
+    assert_eq!(functions["textcore.py:fingerprint"]["core_int_range"], 1);
     assert!(out_dir.join("rustport-partial-report.json").is_file());
+
+    // The same core with plain i64 arithmetic, as a model may write it
+    // (Momus's and Argus's second reviews of PR #84). The bind crate
+    // builds with overflow checks, so the product passing i64 panics
+    // instead of wrapping and the case still passes through the original;
+    // the function comparison counts the call, whose arguments and value
+    // are inside i64, as a core difference, and compare fails.
+    let reference =
+        fs::read_to_string(dupfind().join("reference-partial/core/src/textcore.rs")).unwrap();
+    let plain = reference.replace(
+        "    let value = (i128::from(h) * 131 + i128::from(x)).rem_euclid(i128::from(modulus));\n    i64::try_from(value).expect(\"below the modulus\")\n",
+        "    py::modulo(h * 131 + x, modulus).expect(\"modulus is positive\")\n",
+    );
+    assert_ne!(plain, reference);
+    fs::write(out_dir.join("core/src/textcore.rs"), &plain).unwrap();
+    let out = compare_partial(&out_dir);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr_text(&out));
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["passed"], 15, "{report}");
+    assert_eq!(
+        report["fallback_reasons"],
+        serde_json::json!({"exception": 2, "int-range": 2, "type": 5})
+    );
+    let fingerprint = &report["functions"]["textcore.py:fingerprint"];
+    assert_eq!(fingerprint["different"], 0, "{fingerprint}");
+    assert_eq!(fingerprint["core_int_range"], 2, "{fingerprint}");
+    assert_eq!(fingerprint["core_different"], 1, "{fingerprint}");
+    assert_eq!(
+        fingerprint["core_shown"][0]["within_i64"], true,
+        "{fingerprint}"
+    );
+    fs::write(out_dir.join("core/src/textcore.rs"), &reference).unwrap();
 
     // Refusals before any build.
     let refused = |what: &str, expect: &str| {
@@ -1222,6 +1263,58 @@ def ratio(a, b):
     let parse = function_report(dir.path(), tampered, "calc.py:parse");
     assert_eq!(parse["different"], 2, "{parse}");
     assert_eq!(parse["original_differs"], 2, "{parse}");
+}
+
+/// A core going back for an `int` beyond i64 is counted apart in the
+/// function comparison (`core_int_range`, with the arguments), and as a
+/// core difference when the arguments and the original's value are
+/// inside i64; a function whose recorded calls all went back never used
+/// its core (`all_fell_back`, a failure in compare). Momus's and Argus's
+/// second reviews of PR #84.
+#[test]
+fn the_comparison_shows_cores_that_overflow_or_are_never_used() {
+    let calc = "def scale(n: int) -> int:\n    return n * 3\n\n\ndef shrink(n: int) -> int:\n    return n // 2\n\n\ndef ident(n: int) -> int:\n    return n\n";
+    let main = "import calc\n\nprint(calc.scale(2), calc.shrink(2 ** 70), calc.ident(1), calc.ident(20))\n";
+    let function = |name: &str| serde_json::json!({"id": format!("calc.py:{name}"), "name": name, "params": ["n"], "keyword_only": []});
+    let (dir, original, linked) = link_with_stand_in(
+        &[("calc.py", calc), ("main.py", main)],
+        serde_json::json!([function("scale"), function("shrink"), function("ident")]),
+        "def scale(n):\n    return (2, \"int-range\")\n\n\ndef shrink(n):\n    return (2, \"int-range\")\n\n\ndef ident(n):\n    return (0, n) if n < 10 else (2, \"int-range\")\n",
+    );
+    assert_eq!(original, format!("exit Some(0)\n6 {} 1 20\n", 1u128 << 69));
+    assert_eq!(linked, original);
+    let int = |n: u128| serde_json::json!(["int", n.to_string()]);
+    let given = serde_json::json!({
+        "calls": {
+            "calc.py:scale": [{"args": [int(2)], "result": int(6)}],
+            "calc.py:shrink": [{"args": [int(1 << 70)], "result": int(1 << 69)}],
+            "calc.py:ident": [
+                {"args": [int(1)], "result": int(1)},
+                {"args": [int(20)], "result": int(20)},
+            ],
+        },
+        "keyword_only": {},
+    });
+    // Inside i64 and never used: a core difference, and all went back.
+    let scale = function_report(dir.path(), given.clone(), "calc.py:scale");
+    assert_eq!(scale["same"], 1, "{scale}");
+    assert_eq!(scale["core_int_range"], 1, "{scale}");
+    assert_eq!(scale["core_different"], 1, "{scale}");
+    assert_eq!(scale["all_fell_back"], true, "{scale}");
+    assert_eq!(
+        scale["core_int_range_shown"][0]["args"],
+        "[[\"int\", \"2\"]]"
+    );
+    // Beyond i64 already: shown, not a core difference; still never used.
+    let shrink = function_report(dir.path(), given.clone(), "calc.py:shrink");
+    assert_eq!(shrink["core_int_range"], 1, "{shrink}");
+    assert_eq!(shrink["core_different"], 0, "{shrink}");
+    assert_eq!(shrink["all_fell_back"], true, "{shrink}");
+    // One call used the core.
+    let ident = function_report(dir.path(), given, "calc.py:ident");
+    assert_eq!(ident["fell_back"], 1, "{ident}");
+    assert_eq!(ident["all_fell_back"], false, "{ident}");
+    assert_eq!(ident["core_different"], 1, "{ident}");
 }
 
 /// A recursion that goes back to the original at every level costs two

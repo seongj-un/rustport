@@ -12,7 +12,12 @@ the program calls it) and compares what comes back with the recorded
 result, an exception by its class, `str()` and `args`; then it calls the
 Rust function alone (`_rustport_ext.<name>`) and counts where it raised or
 panicked while the original returned (`core_different`: the linking code
-hides it by going back to the original). Last it times the original
+hides it by going back to the original), and where it went back for an
+`int` beyond i64 (`core_int_range`; a core difference too when the
+arguments and the original's value are inside i64). A function whose
+recorded calls all went back (`all_fell_back`) had its core never used.
+A recorded call that changed its arguments counts in `args_changed`.
+Last it times the original
 function (`_rustport_orig_<name>`, the same code as before) and the linked
 function on the recorded calls, each for about <seconds>. The answer is one
 JSON object on stdout; what the project prints goes to stderr.
@@ -26,6 +31,21 @@ import sys
 import time
 
 SHOWN = 3
+I64_MIN = -(1 << 63)
+I64_MAX = (1 << 63) - 1
+
+
+def wide_in(value):
+    """Whether a recorded value holds an `int` outside i64."""
+    kind = value[0]
+    if kind == "int":
+        number = int(value[1])
+        return number < I64_MIN or number > I64_MAX
+    if kind in ("list", "tuple", "set", "frozenset"):
+        return any(wide_in(v) for v in value[1])
+    if kind == "dict":
+        return any(wide_in(k) or wide_in(v) for k, v in value[1])
+    return False
 
 
 def decode(value):
@@ -193,7 +213,8 @@ def main(argv):
         keywords = tuple(given.get("keyword_only", {}).get(key, []))
         report = {"calls": 0, "same": 0, "different": 0, "shown": [], "fallbacks": {},
                   "unusable": 0, "original_differs": 0, "core_different": 0, "core_shown": [],
-                  "args_changed": 0, "args_changed_shown": []}
+                  "args_changed": 0, "args_changed_shown": [], "fell_back": 0,
+                  "core_int_range": 0, "core_int_range_shown": []}
         usable = []
         for entry in recorded[key]:
             if "unencodable" in entry or "args" not in entry:
@@ -219,6 +240,10 @@ def main(argv):
             setattr(sys, "_rustport_fallbacks", counts)
             got = outcome_of(linked, [decode(a) for a in entry["args"]], keywords)
             delattr(sys, "_rustport_fallbacks")
+            # The call itself went back (a recursion's inner calls count in
+            # `fallbacks` too, but only once the outer call went back).
+            if counts.get(key):
+                report["fell_back"] += 1
             for why, n in counts.get(key, {}).items():
                 report["fallbacks"][why] = report["fallbacks"].get(why, 0) + n
             usable.append(args)
@@ -234,11 +259,29 @@ def main(argv):
             # returned is hidden by going back to the original, but it is
             # the core that is wrong (what a model fixes in 5B).
             core = rust_outcome(rust, [decode(a) for a in entry["args"]])
-            if "result" in expected and ("rust_raised" in core or "panic" in core):
+            if core.get("fallback") == "int-range":
+                # Shown apart (Momus's and Argus's second reviews of PR
+                # #84): a core that overflows goes back to the original and
+                # passes without its result ever being used. With the
+                # arguments and the original's value inside i64, the core
+                # could have computed it: a core difference.
+                report["core_int_range"] += 1
+                if len(report["core_int_range_shown"]) < SHOWN:
+                    report["core_int_range_shown"].append({"args": short(entry["args"]),
+                                                           "expected": short(expected)})
+                if "result" in expected and not wide_in(entry["result"]) \
+                        and not any(wide_in(a) for a in entry["args"]):
+                    report["core_different"] += 1
+                    if len(report["core_shown"]) < SHOWN:
+                        report["core_shown"].append({"args": short(entry["args"]), "expected": short(expected),
+                                                     "rust": short(core), "within_i64": True})
+            elif "result" in expected and ("rust_raised" in core or "panic" in core):
                 report["core_different"] += 1
                 if len(report["core_shown"]) < SHOWN:
                     report["core_shown"].append({"args": short(entry["args"]), "expected": short(expected),
                                                  "rust": short(core)})
+        # No recorded call used the Rust result: nothing checked the core.
+        report["all_fell_back"] = report["calls"] > 0 and report["fell_back"] == report["calls"]
         if usable and seconds > 0:
             original_s, original_rounds = timed(original, usable, keywords, seconds)
             linked_s, linked_rounds = timed(linked, usable, keywords, seconds)
