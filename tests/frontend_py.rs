@@ -570,6 +570,46 @@ def imported_here():
     assert_eq!(found, [(23, "return fmt_csv"), (28, "return fmt_json")]);
 }
 
+/// Issue #83 (Argus's review of PR #81): marking n unsupported constructs
+/// in one file costs n, not n² (each mark split the whole file and
+/// searched the list: 6.1 s at n=8000 where n=2000 took 0.6 s). Two
+/// shapes, a module used as a value and a file removal per line, at
+/// n=2000, 4000 and 8000: every mark is listed once, each run is in time,
+/// and four times the marks take well under sixteen times as long.
+#[test]
+fn unsupported_marks_cost_their_number() {
+    for (shape, line) in [
+        ("value", "show(consts)  # {i}"),
+        ("unlink", "Path('f{i}').unlink()"),
+    ] {
+        let mut took = Vec::new();
+        for n in [2000usize, 4000, 8000] {
+            let dir = tempfile::tempdir().unwrap();
+            fs::write(dir.path().join("consts.py"), "MODE = 0o700\n").unwrap();
+            let mut text = String::from(
+                "import consts\nfrom pathlib import Path\n\n\ndef show(x):\n    return x\n\n\n",
+            );
+            for i in 0..n {
+                text.push_str(&line.replace("{i}", &i.to_string()));
+                text.push('\n');
+            }
+            fs::write(dir.path().join("main.py"), text).unwrap();
+            let started = std::time::Instant::now();
+            let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+            let elapsed = started.elapsed();
+            assert!(elapsed.as_secs() < 60, "{shape} n={n}: {elapsed:?}");
+            assert_eq!(program.unsupported.len(), n, "{shape} n={n}");
+            took.push(elapsed.as_secs_f64());
+        }
+        assert!(
+            took[2] < 6.0 * took[0] + 1.0,
+            "{shape}: n=2000 {:.2}s, n=8000 {:.2}s",
+            took[0],
+            took[2]
+        );
+    }
+}
+
 /// Issue #72 (Momus's review of PR #70): a module constant that another
 /// binding of its name shadows anywhere (a parameter, `except .. as`,
 /// `import .. as`, a match capture) gives no bound: `def make(d, mode=0o755)`

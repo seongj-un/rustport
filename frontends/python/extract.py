@@ -937,6 +937,10 @@ class Program:
         self.trees = {}
         self.tables = {}
         self.unsupported = []
+        # (file, line, column, construct) of every entry of `unsupported`,
+        # and each file's lines (mark_unsupported).
+        self.unsupported_seen = set()
+        self.source_lines = {}
         # (file, line) of the calls the converted code must make through
         # py::re::search or py::re::match_ (issue #57).
         self.regex_helper_calls = set()
@@ -993,13 +997,20 @@ class Program:
         return self._caught
 
     def mark_unsupported(self, rel, node, construct):
+        """Lists `construct` at `node` once. Each file's lines are split
+        once and the entries seen are a set, so n marks cost n, not n²
+        (issue #83)."""
         line = getattr(node, "lineno", 1)
         col = getattr(node, "col_offset", 0) + 1
-        text = self.sources[rel].splitlines()
+        key = (rel, line, col, construct)
+        if key in self.unsupported_seen:
+            return
+        self.unsupported_seen.add(key)
+        text = self.source_lines.get(rel)
+        if text is None:
+            text = self.source_lines[rel] = self.sources[rel].splitlines()
         excerpt = text[line - 1].strip()[:EXCERPT_CHARS] if 0 < line <= len(text) else ""
-        entry = {"file": rel, "line": line, "column": col, "construct": construct, "excerpt": excerpt}
-        if entry not in self.unsupported:
-            self.unsupported.append(entry)
+        self.unsupported.append({"file": rel, "line": line, "column": col, "construct": construct, "excerpt": excerpt})
 
     def check_regex(self, rel, call, scope):
         """Marks a `re` call whose pattern the converted code cannot match
