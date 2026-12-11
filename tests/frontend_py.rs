@@ -518,6 +518,58 @@ print(settings.MODE, app.settings.MODE)
     );
 }
 
+/// Issue #83 (a regression from #79): a parameter, local, comprehension
+/// target or class attribute that only shares a project module's name is
+/// not the module, so reading it does not stop. A name the function
+/// imports itself, or that names the module there, still does.
+#[test]
+fn a_local_with_a_module_name_is_not_the_module() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("fmt_csv.py"), "SEP = \",\"\n").unwrap();
+    fs::write(dir.path().join("fmt_json.py"), "INDENT = 2\n").unwrap();
+    fs::write(
+        dir.path().join("main.py"),
+        r#"import fmt_csv, fmt_json
+
+
+def shadow_local(rows):
+    fmt_csv = "label"
+    return fmt_csv + str(len(rows))
+
+
+def shadow_param(fmt_json, rows):
+    return fmt_json * len(rows)
+
+
+def shadow_comprehension(rows):
+    return [fmt_csv for fmt_csv in rows]
+
+
+class Holder:
+    fmt_csv = "x"
+    label = fmt_csv
+
+
+def still_the_module():
+    return fmt_csv
+
+
+def imported_here():
+    import fmt_json
+    return fmt_json
+"#,
+    )
+    .unwrap();
+    let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+    let found: Vec<(u32, &str)> = program
+        .unsupported
+        .iter()
+        .filter(|u| u.construct.starts_with("project module used as a value"))
+        .map(|u| (u.line, u.excerpt.as_str()))
+        .collect();
+    assert_eq!(found, [(23, "return fmt_csv"), (28, "return fmt_json")]);
+}
+
 /// Issue #72 (Momus's review of PR #70): a module constant that another
 /// binding of its name shadows anywhere (a parameter, `except .. as`,
 /// `import .. as`, a match capture) gives no bound: `def make(d, mode=0o755)`

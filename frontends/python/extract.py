@@ -1542,6 +1542,40 @@ class Program:
             cache[rel] = tables
         return cache[rel]
 
+    def bound_here_at(self, rel, node, name):
+        """Whether `name` at `node` is a name the innermost function,
+        lambda or class around it binds itself, as a parameter or a local
+        (symtable), or a comprehension's target there: a value that is not
+        the module's binding of `name` (issue #83). Not when the block
+        imports the name (that may be the module), reads it from an
+        enclosing function (followed no further), declares it `global`, or
+        cannot be told apart from another block (two lambdas on one line):
+        then the module's binding may be meant."""
+        tables = self.scope_index(rel)
+        inner = None
+        comprehensions = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
+        for each, first, last in self.around(rel, node):
+            if isinstance(each, comprehensions):
+                for gen in each.generators:
+                    if any(isinstance(n, ast.Name) and n.id == name for n in ast.walk(gen.target)):
+                        return True
+            elif inner is None or first >= (inner.lineno, inner.col_offset):
+                inner = each
+        if inner is None:
+            return False
+        kind = "class" if isinstance(inner, ast.ClassDef) else "function"
+        label = "lambda" if isinstance(inner, ast.Lambda) else inner.name
+        found = tables.get((kind, inner.lineno, label), [])
+        if len(found) != 1:
+            return False
+        try:
+            symbol = found[0].lookup(name)
+        except KeyError:
+            return False
+        if symbol.is_imported() or symbol.is_free() or symbol.is_declared_global():
+            return False
+        return symbol.is_parameter() or symbol.is_local()
+
     def global_at(self, rel, node, name):
         """Whether `name` at `node` is the module's global: not a local, a
         parameter or a closure variable of the innermost function, lambda
@@ -2186,6 +2220,13 @@ class Extractor:
                         and id(node) not in bases):
                     found_chain = chain(node)
                     if found_chain is None:
+                        continue
+                    root = node
+                    while isinstance(root, ast.Attribute):
+                        root = root.value
+                    # A parameter or local of the function around it that
+                    # only shares the module's name (issue #83).
+                    if isinstance(root, ast.Name) and program.bound_here_at(rel, root, root.id):
                         continue
                     name, parts = found_chain
                     full = ".".join([name] + parts)
