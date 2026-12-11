@@ -140,6 +140,8 @@ pub(super) fn generate(program: &Program, package: &str) -> Skeleton {
         }),
         references,
         includes,
+        // C's file functions take no permission records: no caps.
+        mode_caps: super::ModeCaps::default(),
     }
 }
 

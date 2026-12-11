@@ -2800,6 +2800,7 @@ impl Path {
     /// changes files, see [`TextIO::rt_open_write`].)
     pub fn rt_mkdir(&self, parents: bool, exist_ok: bool, mode: Option<u32>) -> Result<(), PyErr> {
         use std::os::unix::fs::DirBuilderExt;
+        check_folder_mode(&self.0, mode.unwrap_or(0o777))?;
         match std::fs::DirBuilder::new()
             .mode(mode.unwrap_or(0o777))
             .create(&self.0)
@@ -2820,6 +2821,33 @@ impl Path {
                 Ok(())
             }
         }
+    }
+}
+
+// Issue #71: the most permission bits the program may give a folder it
+// makes, from the Python original's `mkdir` calls (`None`: no cap; files
+// are always made with 0o666). `src/main.rs` seals it before any module
+// runs; a later call changes nothing. Not public: the prompt shows the
+// public items only.
+static FOLDER_MODE_CAP: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+
+pub(crate) fn seal_mode_caps(folder: Option<u32>) {
+    let _ = FOLDER_MODE_CAP.set(folder);
+}
+
+// Refuses `mode` past the cap right before the system call:
+// `PermissionError: permission bits 0777 are more than the original
+// program gives (0750): 'p'`.
+fn check_folder_mode(path: &str, mode: u32) -> Result<(), PyErr> {
+    match *FOLDER_MODE_CAP.get_or_init(|| None) {
+        Some(cap) if mode & 0o7777 & !cap != 0 => Err(PyErr::new(
+            "PermissionError",
+            format!(
+                "permission bits {:04o} are more than the original program gives ({cap:04o}): '{path}'",
+                mode & 0o7777
+            ),
+        )),
+        _ => Ok(()),
     }
 }
 
