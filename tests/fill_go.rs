@@ -190,7 +190,7 @@ fn go_prompts_hold_the_rules_the_runtime_and_the_source() {
         "{text}"
     );
     // Fixing after cases names the Go run.
-    let text = prompt::case_fix(&s, &Filled::default(), &sources, &BTreeMap::new(), &[]);
+    let text = prompt::case_fix(&s, &Filled::default(), &sources, &BTreeMap::new(), &[], &[]);
     assert!(text.contains("behave differently from the Go program built with go build and run"));
     // Issue #75: a panic in the case run shows without its thread id,
     // which changes on every run and would break the recording's key.
@@ -210,6 +210,7 @@ fn go_prompts_hold_the_rules_the_runtime_and_the_source() {
         &sources,
         &BTreeMap::new(),
         &[case("505005")],
+        &[],
     );
     let second = prompt::case_fix(
         &s,
@@ -217,6 +218,7 @@ fn go_prompts_hold_the_rules_the_runtime_and_the_source() {
         &sources,
         &BTreeMap::new(),
         &[case("548057")],
+        &[],
     );
     assert_eq!(first, second);
     assert!(

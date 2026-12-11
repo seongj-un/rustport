@@ -376,6 +376,7 @@ fn a_header_of_defines_and_prototypes_reaches_every_includer() {
             "pub fn f() {}\n",
             &sources,
             &errors,
+            &[],
         );
         for file in files {
             assert_eq!(
