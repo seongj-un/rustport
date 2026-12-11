@@ -1,0 +1,644 @@
+//! `rustport compare <샘플> --partial <폴더>` (`docs/partial.md`): builds
+//! the core and bind crates of a partial conversion confined, puts the
+//! extension modules beside the linked copy's files and judges it three
+//! ways, everything run through `exec::run` and Landlock as `compare` runs
+//! a whole conversion:
+//!
+//! - the cases, compared with `expected/` (the original's record);
+//! - each chosen function on the arguments the cases gave the original
+//!   (recorded by `partial_hooks.py capture`), against what the original
+//!   returned or raised;
+//! - the time of each case and of each chosen function, original against
+//!   partial, plus the calls that went back to the original function.
+
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+use crate::commands::{self, Trust};
+use crate::crate_check::{self, Origin};
+use crate::error::Error;
+use crate::exec::{self, Env};
+use crate::frontend;
+use crate::fsutil::{self, TREE_LIMITS};
+use crate::outcome::{self, Mismatch};
+use crate::partial::suggest::{hooks_argv, record_name};
+use crate::partial::{PLAN_FILE, Plan, REPORT_FILE, bind_py};
+use crate::sample::{self, Sample};
+use crate::sandbox::{self, Isolation, Policy};
+use crate::text::{escape_controls, format_millis, show_path, tail_lines};
+
+/// Calls kept per function for the comparison and the timing.
+const MAX_CALLS: usize = 200;
+/// Seconds each side of a function's timing runs.
+const BENCH_SECONDS: f64 = 0.3;
+
+/// `compare --partial` options.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartialCompareOptions {
+    pub sample: PathBuf,
+    pub partial: PathBuf,
+    pub json: bool,
+    pub target_dir: Option<PathBuf>,
+    pub no_sandbox: bool,
+}
+
+/// Reads and checks `rustport-partial.json`.
+pub fn read_plan(partial: &Path) -> Result<Plan, Error> {
+    let path = partial.join(PLAN_FILE);
+    let bytes = fsutil::read_capped(&path, fsutil::MAX_TOML_BYTES).map_err(|e| {
+        Error::usage(format!(
+            "부분 변환 폴더에 {PLAN_FILE}이 없습니다: {}: {e}",
+            show_path(&path)
+        ))
+    })?;
+    let plan: Plan = serde_json::from_slice(&bytes)
+        .map_err(|e| Error::usage(format!("{PLAN_FILE}을 읽지 못했습니다: {e}")))?;
+    validate(&plan)?;
+    Ok(plan)
+}
+
+/// The plan names only what the rules could have written: identifiers,
+/// the core crate's paths, the extension module of each file, boundary
+/// types. The bind crate is made from it, so nothing else reaches Rust.
+fn validate(plan: &Plan) -> Result<(), Error> {
+    let ident = |s: &str| {
+        !s.is_empty()
+            && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            && !s.starts_with(|c: char| c.is_ascii_digit())
+    };
+    for f in &plan.functions {
+        let path_ok = f
+            .rust_path
+            .strip_prefix(&format!("{}::", bind_py::CORE_LIB))
+            .is_some_and(|rest| rest.split("::").all(ident));
+        let types_ok = f
+            .params
+            .iter()
+            .all(|p| ident(&p.name) && reparses(&p.owned))
+            && reparses(&f.returns);
+        if !ident(&f.name)
+            || !path_ok
+            || !types_ok
+            || f.extension != bind_py::extension_of(&f.file)
+            || f.id != format!("{}:{}", f.file, f.name)
+        {
+            return Err(Error::usage(format!(
+                "{PLAN_FILE}의 함수 항목이 규칙이 쓰는 모양이 아닙니다: {}",
+                escape_controls(&f.id)
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Whether `owned` is a boundary type in the bind crate's spelling.
+fn reparses(owned: &str) -> bool {
+    let local = owned
+        .replace("indexmap::", "")
+        .replace(&format!("{}::py::", bind_py::CORE_LIB), "py::");
+    bind_py::boundary_of(&format!("fn f(x: {local}) -> {local}"))
+        .is_ok_and(|b| b.params.len() == 1 && b.params[0].0 == owned && b.returns == owned)
+}
+
+/// A built extension and what keeps it.
+pub struct Built {
+    pub library: PathBuf,
+    _work: TempDir,
+    _target: Option<TempDir>,
+    _lock: Option<File>,
+}
+
+/// `cargo check` of the partial folder's crates, for `convert --partial
+/// --skeleton-only`.
+pub fn check_build(
+    partial: &Path,
+    target_dir: Option<&Path>,
+    isolation: Isolation,
+) -> Result<(), Error> {
+    build(partial, target_dir, isolation, true).map(|_| ())
+}
+
+/// Checks and builds the core and bind crates from a temporary copy:
+/// the core by the converted-crate rules with no `unsafe` and
+/// `#![forbid(unsafe_code)]`, the bind crate byte for byte against the
+/// rules' template of the plan; then `Cargo.lock` and the downloads
+/// outside the sandbox (no crate code runs), and `cargo build --release`
+/// (or `check`) confined, with no Python interpreter (`PYO3_NO_PYTHON`).
+pub fn build(
+    partial: &Path,
+    target_dir: Option<&Path>,
+    isolation: Isolation,
+    check: bool,
+) -> Result<Built, Error> {
+    let plan = read_plan(partial)?;
+    let (target, target_tmp, lock) = match target_dir {
+        Some(dir) => {
+            let dir = commands::prepare_target_dir(dir)?;
+            let lock = File::options()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(dir.join(".rustport.lock"))
+                .and_then(|f| f.lock().map(|()| f))
+                .map_err(|e| {
+                    Error::failed(format!(
+                        "--target-dir 폴더를 잠그지 못했습니다: {}: {e}",
+                        show_path(&dir)
+                    ))
+                })?;
+            (dir, None, Some(lock))
+        }
+        None => {
+            let tmp = fsutil::temp_dir("rustport-target-")
+                .map_err(|e| Error::failed(format!("임시 폴더를 만들지 못했습니다: {e}")))?;
+            (tmp.path().to_path_buf(), Some(tmp), None)
+        }
+    };
+    let work = fsutil::temp_dir("rustport-partial-")
+        .map_err(|e| Error::failed(format!("임시 폴더를 만들지 못했습니다: {e}")))?;
+    let tmp = work.path().join("tmp");
+    fs::create_dir(&tmp)
+        .map_err(|e| Error::failed(format!("임시 폴더를 만들지 못했습니다: {e}")))?;
+    for part in ["core", "bind"] {
+        fsutil::copy_tree(
+            &partial.join(part),
+            &work.path().join(part),
+            TREE_LIMITS,
+            &["target", ".git", "Cargo.lock"],
+        )
+        .map_err(|e| Error::failed(format!("{part} 크레이트를 복사하지 못했습니다: {e}")))?;
+    }
+    let core = work.path().join("core");
+    let checked = crate_check::check(&core, Origin::Converted).map_err(|problems| {
+        Error::failed(format!(
+            "core 크레이트를 빌드하지 않았습니다: 빌드 전 검사에서 허용하지 않는 내용이 {}개 나왔습니다",
+            problems.len()
+        ))
+        .with_log(problems.join("\n"))
+    })?;
+    let lib = fs::read_to_string(core.join("src/lib.rs")).unwrap_or_default();
+    if checked.unsafe_count > 0 || !lib.contains("#![forbid(unsafe_code)]") {
+        return Err(Error::failed(
+            "core 크레이트를 빌드하지 않았습니다: unsafe는 bind에만 둡니다(core의 src/lib.rs에 #![forbid(unsafe_code)], unsafe 0개)",
+        ));
+    }
+    let bind = work.path().join("bind");
+    let expected = bind_py::files(&plan.functions);
+    let actual = fsutil::read_tree(&bind, TREE_LIMITS)
+        .map_err(|e| Error::failed(format!("bind 크레이트를 읽지 못했습니다: {e}")))?;
+    let mut differs: Vec<String> = expected
+        .iter()
+        .filter(|(rel, text)| actual.get(*rel).map(Vec::as_slice) != Some(text.as_bytes()))
+        .map(|(rel, _)| rel.clone())
+        .collect();
+    differs.extend(
+        actual
+            .keys()
+            .filter(|rel| !expected.contains_key(*rel))
+            .cloned(),
+    );
+    if !differs.is_empty() {
+        return Err(Error::failed(format!(
+            "bind 크레이트가 규칙의 템플릿과 다릅니다(bind는 규칙만 씁니다): {}",
+            differs.join(", ")
+        )));
+    }
+    let manifest = bind.join("Cargo.toml");
+    let manifest_args = || -> Vec<OsString> {
+        vec![
+            "--color".into(),
+            "never".into(),
+            "--manifest-path".into(),
+            manifest.clone().into(),
+        ]
+    };
+    let mut offline: Vec<OsString> = vec!["generate-lockfile".into(), "--offline".into()];
+    offline.extend(manifest_args());
+    if commands::cargo_step(
+        &commands::cargo_spec(offline, &bind, &tmp, None),
+        "Cargo.lock 만들기",
+    )
+    .is_err()
+    {
+        let mut online: Vec<OsString> = vec!["generate-lockfile".into()];
+        online.extend(manifest_args());
+        commands::cargo_step(
+            &commands::cargo_spec(online, &bind, &tmp, None),
+            "Cargo.lock 만들기",
+        )?;
+    }
+    let mut fetch: Vec<OsString> = vec!["fetch".into(), "--locked".into()];
+    fetch.extend(manifest_args());
+    commands::cargo_step(
+        &commands::cargo_spec(fetch, &bind, &tmp, None),
+        "의존성 내려받기(cargo fetch)",
+    )?;
+    let (cargo_home, rustup_home) = sandbox::rust_homes();
+    let path_var = sandbox::host_path();
+    let mut policy = Policy::base(Some(&path_var));
+    policy.read(work.path());
+    policy.program(Some(&path_var), "cargo".as_ref());
+    if let (Some(cargo_home), Some(rustup_home)) = (&cargo_home, &rustup_home) {
+        policy.toolchain(cargo_home, rustup_home);
+    }
+    let confine: Option<Arc<sandbox::Confinement>> = exec::Jail::new(isolation, policy)
+        .confine(&[&target, &tmp])
+        .map_err(|e| Error::failed(e.to_string()))?;
+    let mut args: Vec<OsString> = vec![
+        if check { "check" } else { "build" }.into(),
+        "--release".into(),
+        "--frozen".into(),
+        "--target-dir".into(),
+        target.clone().into(),
+    ];
+    args.extend(manifest_args());
+    let mut spec = commands::cargo_spec(args, &bind, &tmp, confine);
+    if let Env::Clean(vars) = &mut spec.env {
+        vars.push(("PYO3_NO_PYTHON".into(), "1".into()));
+    }
+    let library = target.join("release").join("librustport_bind.so");
+    if !check {
+        let _ = fs::remove_file(&library);
+    }
+    commands::cargo_step(&spec, if check { "cargo check" } else { "cargo build" })?;
+    if !check && !library.is_file() {
+        return Err(Error::failed(format!(
+            "빌드 결과에 확장 모듈이 없습니다: {}",
+            show_path(&library)
+        )));
+    }
+    Ok(Built {
+        library,
+        _work: work,
+        _target: target_tmp,
+        _lock: lock,
+    })
+}
+
+/// How a case of the linked program ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Status {
+    Pass,
+    Fail,
+    Error,
+}
+
+impl Status {
+    fn as_str(self) -> &'static str {
+        match self {
+            Status::Pass => "pass",
+            Status::Fail => "fail",
+            Status::Error => "error",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Status::Pass => "통과",
+            Status::Fail => "실패",
+            Status::Error => "오류",
+        }
+    }
+}
+
+/// One difference, on one line.
+fn describe(m: &Mismatch) -> String {
+    let path = m.path.as_deref().map_or(String::new(), |p| format!(" {p}"));
+    let line = m
+        .first_diff_line
+        .map_or(String::new(), |l| format!(" {l}행"));
+    format!(
+        "{}{path}{line}: 기대 {} / 실제 {}",
+        m.field.as_str(),
+        m.expected.as_deref().unwrap_or("(없음)"),
+        m.actual.as_deref().unwrap_or("(없음)")
+    )
+}
+
+/// One case's results.
+struct CaseResult {
+    name: String,
+    status: Status,
+    error: Option<String>,
+    mismatches: Vec<String>,
+    original: Option<Duration>,
+    partial: Option<Duration>,
+    fallbacks: BTreeMap<String, BTreeMap<String, u64>>,
+}
+
+fn millis(d: Option<Duration>) -> Value {
+    d.map_or(Value::Null, |d| json!(d.as_secs_f64() * 1e3))
+}
+
+/// `rustport compare <sample> --partial <folder>`.
+pub fn compare_partial(options: &PartialCompareOptions) -> Result<bool, Error> {
+    let sample = sample::load(&options.sample)?;
+    let (isolation, warning) =
+        commands::choose_isolation(sandbox::support(), options.no_sandbox, Trust::Untrusted)?;
+    if let Some(warning) = warning {
+        note!("{warning}");
+    }
+    let plan = read_plan(&options.partial)?;
+    if !options.json {
+        say!(
+            "샘플: {} ({}), 케이스 {}개, 부분 변환 함수 {}개",
+            sample.name,
+            sample.lang,
+            sample.cases.len(),
+            plan.functions.len()
+        );
+        say!("격리: {isolation}");
+    }
+    let original = commands::prepare_original(&sample, isolation)?;
+    let built = build(
+        &options.partial,
+        options.target_dir.as_deref(),
+        isolation,
+        false,
+    )?;
+    let linked_dir = fsutil::temp_dir("rustport-linked-")
+        .map_err(|e| Error::failed(format!("임시 폴더를 만들지 못했습니다: {e}")))?;
+    let linked = linked_dir.path().join("python");
+    fsutil::copy_tree(
+        &options.partial.join("python"),
+        &linked,
+        TREE_LIMITS,
+        &["__pycache__"],
+    )
+    .map_err(|e| Error::failed(format!("연결된 복사본을 복사하지 못했습니다: {e}")))?;
+    for module in plan.link_modules() {
+        let dir = Path::new(&module.file).parent().unwrap_or(Path::new(""));
+        let to = linked
+            .join(dir)
+            .join(format!("{}.abi3.so", module.extension));
+        fs::copy(&built.library, &to).map_err(|e| {
+            Error::failed(format!(
+                "확장 모듈을 놓지 못했습니다: {}: {e}",
+                show_path(&to)
+            ))
+        })?;
+    }
+    let linked = linked
+        .canonicalize()
+        .map_err(|e| Error::failed(format!("연결된 복사본을 열지 못했습니다: {e}")))?;
+    let src = frontend::source_folder(&sample.src_dir())?;
+    let hooks_dir = frontend::py_frontend_dir();
+    let ids = plan.selected.join(",");
+    let mut results = Vec::new();
+    let mut calls: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+    for case in &sample.cases {
+        results.push(run_case(
+            &sample, case, &original, &linked, &hooks_dir, isolation,
+        ));
+        capture(&sample, case, &src, &hooks_dir, isolation, &ids, &mut calls);
+    }
+    let functions = compare_calls(&linked, &hooks_dir, &calls)?;
+    let passed = results.iter().filter(|r| r.status == Status::Pass).count();
+    let different: u64 = functions
+        .values()
+        .map(|f| f["different"].as_u64().unwrap_or(0) + f["panics"].as_u64().unwrap_or(0))
+        .sum();
+    let report = json!({
+        "schema_version": 1,
+        "sample": sample.name,
+        "passed": passed,
+        "cases": results.iter().map(|r| json!({
+            "name": r.name,
+            "status": r.status.as_str(),
+            "error": r.error,
+            "mismatches": r.mismatches,
+            "original_ms": millis(r.original),
+            "partial_ms": millis(r.partial),
+            "fallbacks": r.fallbacks,
+        })).collect::<Vec<_>>(),
+        "functions": functions,
+        "original_ms": results.iter().map(|r| r.original.map_or(0.0, |d| d.as_secs_f64() * 1e3)).sum::<f64>(),
+        "partial_ms": results.iter().map(|r| r.partial.map_or(0.0, |d| d.as_secs_f64() * 1e3)).sum::<f64>(),
+    });
+    let text = serde_json::to_string_pretty(&report)
+        .map_err(|e| Error::failed(format!("JSON을 만들지 못했습니다: {e}")))?;
+    let report_path = options.partial.join(REPORT_FILE);
+    fs::write(&report_path, format!("{text}\n")).map_err(|e| {
+        Error::failed(format!(
+            "보고서를 쓰지 못했습니다: {}: {e}",
+            show_path(&report_path)
+        ))
+    })?;
+    if options.json {
+        say!("{text}");
+    } else {
+        print_report(&results, &functions);
+        say!(
+            "결과: 케이스 {passed}/{} 통과, 함수 대조 차이 {different}개, 원본 합계 {}, 부분 변환 합계 {}",
+            results.len(),
+            total(results.iter().map(|r| r.original)),
+            total(results.iter().map(|r| r.partial))
+        );
+        say!("보고서: {}", show_path(&report_path));
+    }
+    Ok(passed == results.len() && different == 0)
+}
+
+fn total(times: impl Iterator<Item = Option<Duration>>) -> String {
+    let mut sum = Duration::ZERO;
+    for t in times {
+        match t {
+            Some(t) => sum += t,
+            None => return "-".to_string(),
+        }
+    }
+    format_millis(sum)
+}
+
+fn run_case(
+    sample: &Sample,
+    case: &crate::sample::Case,
+    original: &commands::Original,
+    linked: &Path,
+    hooks_dir: &Path,
+    isolation: Isolation,
+) -> CaseResult {
+    let mut result = CaseResult {
+        name: case.name.clone(),
+        status: Status::Error,
+        error: None,
+        mismatches: Vec::new(),
+        original: exec::run_case(&original.argv, case, &original.jail)
+            .ok()
+            .map(|(_, t)| t),
+        partial: None,
+        fallbacks: BTreeMap::new(),
+    };
+    let expected = match outcome::read_expected(case) {
+        Ok(expected) => expected,
+        Err(e) => {
+            result.error = Some(e.to_string());
+            return result;
+        }
+    };
+    let record = record_name("run");
+    let argv = sample::expand(&sample.run, linked, None);
+    let Some(full) = hooks_argv(&argv, linked, "run", &record, "-") else {
+        result.error = Some("[original] run에서 스크립트 인자를 찾지 못했습니다".to_string());
+        return result;
+    };
+    let jail = commands::original_jail(isolation, &full, linked, Some(linked), Some(hooks_dir));
+    match exec::run_case(&full, case, &jail) {
+        Ok((mut observed, time)) => {
+            result.partial = Some(time);
+            if let Some(bytes) = observed.files.remove(&record)
+                && let Ok(value) = serde_json::from_slice::<Value>(&bytes)
+            {
+                result.fallbacks =
+                    serde_json::from_value(value["fallbacks"].clone()).unwrap_or_default();
+            }
+            if let Some(modes) = &mut observed.modes {
+                modes.remove(&record);
+            }
+            let mismatches = outcome::compare(&expected, &observed, case.stderr);
+            result.status = if mismatches.is_empty() {
+                Status::Pass
+            } else {
+                Status::Fail
+            };
+            result.mismatches = mismatches.iter().map(describe).collect();
+        }
+        Err(e) => result.error = Some(e.to_string()),
+    }
+    result
+}
+
+/// Runs the original on one case with `partial_hooks.py capture` and adds
+/// the chosen functions' calls to `calls`.
+fn capture(
+    sample: &Sample,
+    case: &crate::sample::Case,
+    src: &Path,
+    hooks_dir: &Path,
+    isolation: Isolation,
+    ids: &str,
+    calls: &mut BTreeMap<String, Vec<Value>>,
+) {
+    let record = record_name("capture");
+    let argv = sample::expand(&sample.run, src, None);
+    let Some(full) = hooks_argv(&argv, src, "capture", &record, ids) else {
+        return;
+    };
+    let jail = commands::original_jail(isolation, &full, src, None, Some(hooks_dir));
+    let Ok((observed, _)) = exec::run_case(&full, case, &jail) else {
+        return;
+    };
+    let Some(value) = observed
+        .files
+        .get(&record)
+        .and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok())
+    else {
+        return;
+    };
+    for (id, list) in value["calls"].as_object().into_iter().flatten() {
+        let kept = calls.entry(id.clone()).or_default();
+        for call in list.as_array().into_iter().flatten() {
+            if kept.len() < MAX_CALLS {
+                kept.push(call.clone());
+            }
+        }
+    }
+}
+
+/// Runs `partial_calls.py` on the linked copy, confined.
+fn compare_calls(
+    linked: &Path,
+    hooks_dir: &Path,
+    calls: &BTreeMap<String, Vec<Value>>,
+) -> Result<BTreeMap<String, Value>, Error> {
+    if calls.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let script = hooks_dir.join("partial_calls.py");
+    let input = serde_json::to_string(calls)
+        .map_err(|e| Error::failed(format!("JSON을 만들지 못했습니다: {e}")))?;
+    let text = frontend::run_tool(
+        "Python 함수 대조",
+        "python3",
+        hooks_dir,
+        linked,
+        |src, work| {
+            vec![
+                "python3".into(),
+                "-I".into(),
+                "-B".into(),
+                script.clone().into(),
+                src.into(),
+                work.join("calls.json").into(),
+                BENCH_SECONDS.to_string().into(),
+            ]
+        },
+        Some(("calls.json", &input)),
+        &[],
+    )?;
+    let value: Value = serde_json::from_str(&text).map_err(|e| {
+        Error::failed(format!("함수 대조 결과를 읽지 못했습니다: {e}"))
+            .with_log(tail_lines(text.as_bytes(), 20))
+    })?;
+    Ok(value["functions"]
+        .as_object()
+        .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+        .unwrap_or_default())
+}
+
+fn print_report(results: &[CaseResult], functions: &BTreeMap<String, Value>) {
+    for r in results {
+        let time = |t: Option<Duration>| t.map_or_else(|| "-".to_string(), format_millis);
+        let back: u64 = r.fallbacks.values().flat_map(|m| m.values()).sum();
+        let back = if back > 0 {
+            format!("  원본으로 되돌아간 호출 {back}번")
+        } else {
+            String::new()
+        };
+        say!(
+            "{}  {:<24} 원본 {}  부분 변환 {}{back}",
+            r.status.label(),
+            escape_controls(&r.name),
+            time(r.original),
+            time(r.partial)
+        );
+        if let Some(error) = &r.error {
+            say!("      {}", escape_controls(error));
+        }
+        for m in &r.mismatches {
+            say!("      {}", escape_controls(m));
+        }
+    }
+    for (id, f) in functions {
+        let n = |key: &str| f[key].as_u64().unwrap_or(0);
+        say!(
+            "함수 {}: 호출 {}개 중 같음 {}, 다름 {}, 원본으로 되돌아감 {}, 기록할 수 없음 {}",
+            escape_controls(id),
+            n("calls"),
+            n("same"),
+            n("different"),
+            f["fallbacks"]
+                .as_object()
+                .map_or(0, |m| m.values().filter_map(Value::as_u64).sum::<u64>()),
+            n("unusable")
+        );
+        for shown in f["shown"].as_array().into_iter().flatten() {
+            say!("      {}", escape_controls(&shown.to_string()));
+        }
+        if let Some(bench) = f.get("bench") {
+            say!(
+                "      호출당 원본 {:.1}µs, Rust {:.1}µs ({:.1}배)",
+                bench["original_us"].as_f64().unwrap_or(0.0),
+                bench["rust_us"].as_f64().unwrap_or(0.0),
+                bench["speedup"].as_f64().unwrap_or(0.0)
+            );
+        }
+    }
+}

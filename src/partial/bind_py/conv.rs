@@ -1,0 +1,320 @@
+//! Values across the boundary, written by rustport (the same file for
+//! every Python partial conversion; `docs/partial.md`). A Python value
+//! becomes a Rust value only when its type is exactly the one the core
+//! function takes (a subclass, an `int` where a `float` goes, an `int`
+//! beyond i64 are not): otherwise the call goes back to the original
+//! Python function, and the linking code counts it.
+
+use std::cell::RefCell;
+use std::panic::{self, AssertUnwindSafe};
+use std::sync::Once;
+
+use indexmap::{IndexMap, IndexSet};
+use pyo3::prelude::*;
+use pyo3::types::{PyBool, PyDict, PyFloat, PyFrozenSet, PyInt, PyList, PySet, PyString, PyTuple};
+
+use partial_core::py::Num;
+
+/// The runtime's message when an `int` operation leaves i64
+/// (`src/py.rs`); the original Python computes those.
+pub const INT_OVERFLOW: &str = "integer overflow (Python int beyond 64 bits is outside rustport v1)";
+
+/// Why a value did not cross: an `int` beyond i64, or another type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Why {
+    IntRange,
+    Type,
+}
+
+impl Why {
+    fn as_str(self) -> &'static str {
+        match self {
+            Why::IntRange => "int-range",
+            Why::Type => "type",
+        }
+    }
+}
+
+/// A Python value as the Rust value of the core function's parameter.
+pub trait FromPy: Sized {
+    fn from_py(o: &Bound<'_, PyAny>) -> Result<Self, Why>;
+}
+
+/// A Rust value the core function returned, as a Python value.
+pub trait ToPy {
+    fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>>;
+}
+
+impl FromPy for i64 {
+    fn from_py(o: &Bound<'_, PyAny>) -> Result<Self, Why> {
+        if !o.is_exact_instance_of::<PyInt>() {
+            return Err(Why::Type);
+        }
+        o.extract::<i64>().map_err(|_| Why::IntRange)
+    }
+}
+
+impl FromPy for f64 {
+    fn from_py(o: &Bound<'_, PyAny>) -> Result<Self, Why> {
+        if !o.is_exact_instance_of::<PyFloat>() {
+            return Err(Why::Type);
+        }
+        o.extract::<f64>().map_err(|_| Why::Type)
+    }
+}
+
+impl FromPy for bool {
+    fn from_py(o: &Bound<'_, PyAny>) -> Result<Self, Why> {
+        if !o.is_exact_instance_of::<PyBool>() {
+            return Err(Why::Type);
+        }
+        o.extract::<bool>().map_err(|_| Why::Type)
+    }
+}
+
+impl FromPy for String {
+    fn from_py(o: &Bound<'_, PyAny>) -> Result<Self, Why> {
+        if !o.is_exact_instance_of::<PyString>() {
+            return Err(Why::Type);
+        }
+        // A lone surrogate has no UTF-8 form.
+        o.extract::<String>().map_err(|_| Why::Type)
+    }
+}
+
+impl FromPy for Num {
+    fn from_py(o: &Bound<'_, PyAny>) -> Result<Self, Why> {
+        if o.is_exact_instance_of::<PyInt>() {
+            return i64::from_py(o).map(Num::Int);
+        }
+        f64::from_py(o).map(Num::Float)
+    }
+}
+
+impl<T: FromPy> FromPy for Option<T> {
+    fn from_py(o: &Bound<'_, PyAny>) -> Result<Self, Why> {
+        if o.is_none() {
+            return Ok(None);
+        }
+        T::from_py(o).map(Some)
+    }
+}
+
+impl<T: FromPy> FromPy for Vec<T> {
+    fn from_py(o: &Bound<'_, PyAny>) -> Result<Self, Why> {
+        // `list[T]` and `tuple[T, ...]` both become `Vec<T>`.
+        if o.is_exact_instance_of::<PyList>() {
+            let list = o.cast::<PyList>().map_err(|_| Why::Type)?;
+            return list.iter().map(|item| T::from_py(&item)).collect();
+        }
+        if o.is_exact_instance_of::<PyTuple>() {
+            let tuple = o.cast::<PyTuple>().map_err(|_| Why::Type)?;
+            return tuple.iter().map(|item| T::from_py(&item)).collect();
+        }
+        Err(Why::Type)
+    }
+}
+
+impl<K: FromPy + std::hash::Hash + Eq, V: FromPy> FromPy for IndexMap<K, V> {
+    fn from_py(o: &Bound<'_, PyAny>) -> Result<Self, Why> {
+        if !o.is_exact_instance_of::<PyDict>() {
+            return Err(Why::Type);
+        }
+        let dict = o.cast::<PyDict>().map_err(|_| Why::Type)?;
+        let mut map = IndexMap::with_capacity(dict.len());
+        for (k, v) in dict.iter() {
+            map.insert(K::from_py(&k)?, V::from_py(&v)?);
+        }
+        Ok(map)
+    }
+}
+
+impl<T: FromPy + std::hash::Hash + Eq> FromPy for IndexSet<T> {
+    fn from_py(o: &Bound<'_, PyAny>) -> Result<Self, Why> {
+        if o.is_exact_instance_of::<PySet>() {
+            let set = o.cast::<PySet>().map_err(|_| Why::Type)?;
+            return set.iter().map(|item| T::from_py(&item)).collect();
+        }
+        if o.is_exact_instance_of::<PyFrozenSet>() {
+            let set = o.cast::<PyFrozenSet>().map_err(|_| Why::Type)?;
+            return set.iter().map(|item| T::from_py(&item)).collect();
+        }
+        Err(Why::Type)
+    }
+}
+
+macro_rules! tuple_from_py {
+    ($len:expr; $($t:ident $i:tt),+) => {
+        impl<$($t: FromPy),+> FromPy for ($($t,)+) {
+            fn from_py(o: &Bound<'_, PyAny>) -> Result<Self, Why> {
+                if !o.is_exact_instance_of::<PyTuple>() {
+                    return Err(Why::Type);
+                }
+                let tuple = o.cast::<PyTuple>().map_err(|_| Why::Type)?;
+                if tuple.len() != $len {
+                    return Err(Why::Type);
+                }
+                Ok(($($t::from_py(&tuple.get_item($i).map_err(|_| Why::Type)?)?,)+))
+            }
+        }
+    };
+}
+
+tuple_from_py!(1; A 0);
+tuple_from_py!(2; A 0, B 1);
+tuple_from_py!(3; A 0, B 1, C 2);
+tuple_from_py!(4; A 0, B 1, C 2, D 3);
+tuple_from_py!(5; A 0, B 1, C 2, D 3, E 4);
+tuple_from_py!(6; A 0, B 1, C 2, D 3, E 4, F 5);
+
+impl ToPy for i64 {
+    fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        Ok(PyInt::new(py, *self).into_any())
+    }
+}
+
+impl ToPy for f64 {
+    fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        Ok(PyFloat::new(py, *self).into_any())
+    }
+}
+
+impl ToPy for bool {
+    fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        Ok(PyBool::new(py, *self).to_owned().into_any())
+    }
+}
+
+impl ToPy for String {
+    fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        Ok(PyString::new(py, self).into_any())
+    }
+}
+
+impl ToPy for () {
+    fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        Ok(py.None().into_bound(py))
+    }
+}
+
+impl ToPy for Num {
+    fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        match self {
+            Num::Int(i) => i.to_py(py),
+            Num::Float(x) => x.to_py(py),
+        }
+    }
+}
+
+impl<T: ToPy> ToPy for Option<T> {
+    fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        match self {
+            Some(value) => value.to_py(py),
+            None => Ok(py.None().into_bound(py)),
+        }
+    }
+}
+
+impl<T: ToPy> ToPy for Vec<T> {
+    fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let items = self.iter().map(|item| item.to_py(py)).collect::<PyResult<Vec<_>>>()?;
+        Ok(PyList::new(py, items)?.into_any())
+    }
+}
+
+impl<K: ToPy, V: ToPy> ToPy for IndexMap<K, V> {
+    fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let dict = PyDict::new(py);
+        for (k, v) in self {
+            dict.set_item(k.to_py(py)?, v.to_py(py)?)?;
+        }
+        Ok(dict.into_any())
+    }
+}
+
+impl<T: ToPy> ToPy for IndexSet<T> {
+    fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let set = PySet::empty(py)?;
+        for item in self {
+            set.add(item.to_py(py)?)?;
+        }
+        Ok(set.into_any())
+    }
+}
+
+macro_rules! tuple_to_py {
+    ($($t:ident $i:tt),+) => {
+        impl<$($t: ToPy),+> ToPy for ($($t,)+) {
+            fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+                let items = vec![$(self.$i.to_py(py)?),+];
+                Ok(PyTuple::new(py, items)?.into_any())
+            }
+        }
+    };
+}
+
+tuple_to_py!(A 0);
+tuple_to_py!(A 0, B 1);
+tuple_to_py!(A 0, B 1, C 2);
+tuple_to_py!(A 0, B 1, C 2, D 3);
+tuple_to_py!(A 0, B 1, C 2, D 3, E 4);
+tuple_to_py!(A 0, B 1, C 2, D 3, E 4, F 5);
+
+thread_local! {
+    static LAST_PANIC: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+static QUIET: Once = Once::new();
+
+/// Panics of the core keep their message for the call's answer and print
+/// nothing: the original Python program's stderr is what the cases see.
+pub fn quiet_panics() {
+    QUIET.call_once(|| {
+        panic::set_hook(Box::new(|info| {
+            let message = info
+                .payload_as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| "Rust panic".to_string());
+            LAST_PANIC.with(|last| *last.borrow_mut() = Some(message));
+        }));
+    });
+}
+
+fn answer<'py>(py: Python<'py>, status: i64, value: Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+    Ok(PyTuple::new(py, [PyInt::new(py, status).into_any(), value])?.into_any())
+}
+
+/// `(2, why)`: the linking code calls the original Python function.
+pub fn back<'py>(py: Python<'py>, why: Why) -> PyResult<Bound<'py, PyAny>> {
+    answer(py, 2, PyString::new(py, why.as_str()).into_any())
+}
+
+/// Runs the core function: `(0, value)` for its value, `(1, (class,
+/// message))` for an exception it ended in, `(2, "int-range")` when an
+/// `int` left i64 on the way, `(3, message)` for any other panic.
+pub fn call<'py, T: ToPy>(
+    py: Python<'py>,
+    run: impl FnOnce() -> Result<T, (String, String)>,
+) -> PyResult<Bound<'py, PyAny>> {
+    LAST_PANIC.with(|last| *last.borrow_mut() = None);
+    match panic::catch_unwind(AssertUnwindSafe(run)) {
+        Ok(Ok(value)) => answer(py, 0, value.to_py(py)?),
+        Ok(Err((class, message))) => {
+            let pair = PyTuple::new(
+                py,
+                [PyString::new(py, &class).into_any(), PyString::new(py, &message).into_any()],
+            )?;
+            answer(py, 1, pair.into_any())
+        }
+        Err(_) => {
+            let message = LAST_PANIC
+                .with(|last| last.borrow_mut().take())
+                .unwrap_or_else(|| "Rust panic".to_string());
+            if message == INT_OVERFLOW {
+                back(py, Why::IntRange)
+            } else {
+                answer(py, 3, PyString::new(py, &message).into_any())
+            }
+        }
+    }
+}

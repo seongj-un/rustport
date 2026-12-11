@@ -1,7 +1,7 @@
 """rustport's function comparison and timing for a partial conversion
 (docs/partial.md).
 
-    python3 -B partial_calls.py <linked copy> <calls.json> <out.json> <seconds>
+    python3 -I -B partial_calls.py <linked copy> <calls.json> <seconds>
 
 <calls.json> holds the calls `partial_hooks.py capture` recorded while the
 cases ran the original: per function (`file.py:name`) the arguments of each
@@ -10,8 +10,8 @@ arguments to the Rust function of the linked copy (`_rustport_ext.<name>`)
 and compares what comes back with the recorded result; then it times the
 original function (`_rustport_orig_<name>`, the same code as before) and the
 linked function (through the linking code and the boundary) on the recorded
-calls, each for about <seconds>. The answer goes to <out.json>, a file name
-in the working folder.
+calls, each for about <seconds>. The answer is one JSON object on stdout;
+what the project prints goes to stderr.
 """
 
 import importlib
@@ -128,13 +128,17 @@ def timed(function, calls, seconds):
 
 
 def main(argv):
-    if len(argv) != 5:
-        print("usage: partial_calls.py <linked copy> <calls.json> <out.json> <seconds>", file=sys.stderr)
+    if len(argv) != 4:
+        print("usage: partial_calls.py <linked copy> <calls.json> <seconds>", file=sys.stderr)
         return 2
     copy = os.path.realpath(argv[1])
     with open(argv[2], encoding="utf-8") as handle:
         recorded = json.load(handle)
-    seconds = float(argv[4])
+    seconds = float(argv[3])
+    # What the project prints while it loads or runs goes to stderr; stdout
+    # carries the answer only.
+    answer = sys.stdout
+    sys.stdout = sys.stderr
     sys.path.insert(0, copy)
     out = {"python": ".".join(str(p) for p in sys.version_info[:3]), "functions": {}}
     for key in sorted(recorded):
@@ -182,8 +186,9 @@ def main(argv):
                 "rounds": [original_rounds, linked_rounds],
             }
         out["functions"][key] = report
-    with open(os.path.join(os.getcwd(), argv[3]), "w", encoding="utf-8") as handle:
-        json.dump(out, handle, sort_keys=True)
+    json.dump(out, answer, sort_keys=True)
+    answer.write("\n")
+    answer.flush()
     return 0
 
 

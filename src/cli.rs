@@ -9,6 +9,8 @@ use crate::commands::{self, CompareOptions};
 use crate::convert::{self, ConvertOptions};
 use crate::error::{EXIT_FAILED, EXIT_OK, Error};
 use crate::lang::Lang;
+use crate::partial::compare::PartialCompareOptions;
+use crate::partial::suggest::{self, SuggestOptions};
 use crate::text::escape_controls;
 
 /// `rustport --help`.
@@ -21,6 +23,7 @@ rustport: Python, TypeScript, C, Go 프로그램을 Rust로 옮기고 원본과 
   rustport convert <프로젝트 폴더> --out <폴더> [--lang ts|python|c|go] [--model <이름>]
                    [--record-llm <폴더> | --replay <폴더>] [--target-dir <폴더>]
                    [--skeleton-only]
+  rustport suggest <프로젝트 폴더> [--lang python] [--out <파일>] [--json]
 
 명령:
   record   원본 프로그램으로 모든 케이스를 두 번씩 실행하고, 두 결과가 같은
@@ -39,6 +42,11 @@ rustport: Python, TypeScript, C, Go 프로그램을 Rust로 옮기고 원본과 
            --replay         모델 대신 이 폴더의 녹화로 답합니다.
            --skeleton-only  규칙으로 만든 뼈대만 쓰고 cargo check로 확인합니다.
            격리를 쓸 수 없으면 변환하지 않습니다(--no-sandbox 없음).
+  suggest  Rust로 옮길 만한 함수를 점수 순으로 추천하고, 나머지 함수는 빼는
+           이유를 붙입니다(docs/partial.md). 샘플이면 케이스를 격리 안에서
+           프로파일러로 돌려 잽니다. 지금은 Python만 받습니다.
+           --out   JSON 결과 파일(기본 ./rustport-suggest.json).
+           --json  표 대신 JSON을 stdout에 씁니다.
 
 빌드와 실행은 Landlock 격리 안에서 합니다(docs/sandbox.md).
   --no-sandbox  격리 없이 실행합니다(자원 상한만 적용). 믿는 코드에만 쓰세요.
@@ -59,6 +67,14 @@ pub enum Command {
     },
     Compare(CompareOptions),
     Convert(ConvertOptions),
+    /// `convert --partial <selection>` (`docs/partial.md`).
+    ConvertPartial {
+        options: ConvertOptions,
+        partial: String,
+    },
+    /// `compare --partial <folder>`.
+    ComparePartial(PartialCompareOptions),
+    Suggest(SuggestOptions),
 }
 
 /// Options one subcommand accepts.
@@ -75,7 +91,7 @@ const RECORD: Accepts = Accepts {
 };
 const COMPARE: Accepts = Accepts {
     switches: &["--json", "--no-sandbox"],
-    values: &["--rust", "--target-dir"],
+    values: &["--rust", "--partial", "--target-dir"],
     positional: "샘플 폴더",
 };
 const CONVERT: Accepts = Accepts {
@@ -87,8 +103,14 @@ const CONVERT: Accepts = Accepts {
         "--record-llm",
         "--replay",
         "--target-dir",
+        "--partial",
     ],
     positional: "변환할 프로젝트 폴더",
+};
+const SUGGEST: Accepts = Accepts {
+    switches: &["--json"],
+    values: &["--lang", "--out"],
+    positional: "프로젝트 폴더",
 };
 
 /// What the words after the subcommand said.
@@ -113,9 +135,10 @@ pub fn parse(args: &[OsString]) -> Result<Command, Error> {
         Some("record") => &RECORD,
         Some("compare") => &COMPARE,
         Some("convert") => &CONVERT,
+        Some("suggest") => &SUGGEST,
         _ => {
             return Err(Error::usage(format!(
-                "알 수 없는 명령: {} (record, compare, convert 중 하나)",
+                "알 수 없는 명령: {} (record, compare, convert, suggest 중 하나)",
                 escape_controls(&first.to_string_lossy())
             )));
         }
@@ -141,6 +164,18 @@ pub fn parse(args: &[OsString]) -> Result<Command, Error> {
     };
     let mut values = parsed.values;
     let has = |name: &'static str| parsed.switches.contains(&name);
+    let lang = match values.remove("--lang") {
+        None => None,
+        Some(name) => {
+            let text = name.to_string_lossy();
+            Some(Lang::parse(&text).ok_or_else(|| {
+                Error::usage(format!(
+                    "지원하지 않는 언어: {} (ts, python, c, go 중 하나)",
+                    escape_controls(&text)
+                ))
+            })?)
+        }
+    };
     match first.to_str() {
         Some("record") => Ok(Command::Record {
             sample: target,
@@ -148,6 +183,18 @@ pub fn parse(args: &[OsString]) -> Result<Command, Error> {
             no_sandbox: has("--no-sandbox"),
         }),
         Some("compare") => {
+            if let Some(partial) = values.remove("--partial") {
+                if values.contains_key("--rust") {
+                    return Err(Error::usage("--rust와 --partial은 함께 쓸 수 없습니다"));
+                }
+                return Ok(Command::ComparePartial(PartialCompareOptions {
+                    sample: target,
+                    partial: PathBuf::from(partial),
+                    json: has("--json"),
+                    target_dir: values.remove("--target-dir").map(PathBuf::from),
+                    no_sandbox: has("--no-sandbox"),
+                }));
+            }
             let rust = values.remove("--rust").ok_or_else(|| {
                 Error::usage("compare에는 --rust 옵션이 필요합니다(비교할 Rust 크레이트 폴더)")
             })?;
@@ -159,22 +206,16 @@ pub fn parse(args: &[OsString]) -> Result<Command, Error> {
                 no_sandbox: has("--no-sandbox"),
             }))
         }
+        Some("suggest") => Ok(Command::Suggest(SuggestOptions {
+            project: target,
+            lang,
+            out: values.remove("--out").map(PathBuf::from),
+            json: has("--json"),
+        })),
         _ => {
             let out = values.remove("--out").ok_or_else(|| {
                 Error::usage("convert에는 --out 옵션이 필요합니다(결과를 쓸 폴더)")
             })?;
-            let lang = match values.remove("--lang") {
-                None => None,
-                Some(name) => {
-                    let text = name.to_string_lossy();
-                    Some(Lang::parse(&text).ok_or_else(|| {
-                        Error::usage(format!(
-                            "지원하지 않는 언어: {} (ts, python, c, go 중 하나)",
-                            escape_controls(&text)
-                        ))
-                    })?)
-                }
-            };
             let model = match values.remove("--model") {
                 None => convert::DEFAULT_MODEL.to_string(),
                 Some(model) => {
@@ -199,7 +240,7 @@ pub fn parse(args: &[OsString]) -> Result<Command, Error> {
                     "--record-llm과 --replay는 함께 쓸 수 없습니다",
                 ));
             }
-            Ok(Command::Convert(ConvertOptions {
+            let options = ConvertOptions {
                 project: target,
                 out: PathBuf::from(out),
                 lang,
@@ -208,7 +249,14 @@ pub fn parse(args: &[OsString]) -> Result<Command, Error> {
                 replay,
                 target_dir: values.remove("--target-dir").map(PathBuf::from),
                 skeleton_only: has("--skeleton-only"),
-            }))
+            };
+            Ok(match values.remove("--partial") {
+                Some(partial) => Command::ConvertPartial {
+                    options,
+                    partial: partial.to_string_lossy().into_owned(),
+                },
+                None => Command::Convert(options),
+            })
         }
     }
 }
@@ -292,6 +340,11 @@ pub fn run(args: &[OsString]) -> Result<u8, Error> {
         } => commands::record(&sample, check, no_sandbox)?,
         Command::Compare(options) => commands::compare(&options)?,
         Command::Convert(options) => convert::convert(&options)?,
+        Command::Suggest(options) => suggest::suggest(&options)?,
+        Command::ConvertPartial { options, partial } => {
+            crate::partial::convert::convert_partial(&options, &partial)?
+        }
+        Command::ComparePartial(options) => crate::partial::compare::compare_partial(&options)?,
     };
     Ok(if passed { EXIT_OK } else { EXIT_FAILED })
 }

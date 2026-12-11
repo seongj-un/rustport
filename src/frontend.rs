@@ -173,6 +173,23 @@ fn run_frontend(
     argv: impl FnOnce(&Path, &Path) -> Vec<OsString>,
     input: Option<(&str, &str)>,
 ) -> Result<Program, Error> {
+    let text = run_tool(language, program, frontend, src, argv, input, &[])?;
+    Program::from_json(&text).map_err(|e| Error::failed(e.to_string()))
+}
+
+/// Runs one of rustport's own scripts on `src` as [`run_frontend`] does
+/// (confined, reading `frontend` and `src`, writing its work folder and
+/// `write`), and returns its stdout. The partial conversion's facts and
+/// linking scripts go through here (`docs/partial.md`).
+pub(crate) fn run_tool(
+    language: &str,
+    program: &str,
+    frontend: &Path,
+    src: &Path,
+    argv: impl FnOnce(&Path, &Path) -> Vec<OsString>,
+    input: Option<(&str, &str)>,
+    write: &[&Path],
+) -> Result<String, Error> {
     let src = source_folder(src)?;
     let isolation = match sandbox::support() {
         Support::Landlock { abi } => Isolation::Confined { abi: *abi },
@@ -197,8 +214,10 @@ fn run_frontend(
     policy.program(Some(&path_var), program.as_ref());
     policy.read(frontend);
     policy.read(&src);
+    let mut writable: Vec<&Path> = vec![work.path()];
+    writable.extend_from_slice(write);
     let confine = Jail::new(isolation, policy)
-        .confine(&[work.path()])
+        .confine(&writable)
         .map_err(|e| Error::failed(e.to_string()))?;
     let spec = Spec {
         argv: argv(&src, work.path()),
@@ -222,9 +241,8 @@ fn run_frontend(
         ))
         .with_log(tail_lines(&output.stderr, FRONTEND_LOG_LINES)));
     }
-    let text = String::from_utf8(output.stdout)
-        .map_err(|_| Error::failed(format!("{language} 프런트엔드의 출력이 UTF-8이 아닙니다")))?;
-    Program::from_json(&text).map_err(|e| Error::failed(e.to_string()))
+    String::from_utf8(output.stdout)
+        .map_err(|_| Error::failed(format!("{language} 프런트엔드의 출력이 UTF-8이 아닙니다")))
 }
 
 /// The types a Python sample's cases showed (`observe.py`), merged over

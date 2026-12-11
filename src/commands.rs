@@ -288,7 +288,7 @@ fn cargo_env(tmp: &Path) -> Vec<(OsString, OsString)> {
 
 /// `cargo <args>` run in `cwd` with the clean cargo environment, the build
 /// resource limits and `confine`.
-fn cargo_spec(
+pub(crate) fn cargo_spec(
     args: Vec<OsString>,
     cwd: &Path,
     tmp: &Path,
@@ -309,7 +309,7 @@ fn cargo_spec(
 }
 
 /// Runs a cargo step and turns a failure into an error with cargo's output.
-fn cargo_step(spec: &Spec, what: &str) -> Result<(), Error> {
+pub(crate) fn cargo_step(spec: &Spec, what: &str) -> Result<(), Error> {
     let output = exec::run(spec)
         .map_err(|e| Error::failed(format!("{what}이(가) 끝나지 않았습니다: {e}")))?;
     if output.status.success() {

@@ -1,0 +1,840 @@
+//! `rustport suggest` (`docs/partial.md`): which functions are worth
+//! moving to Rust, and why every other one is left out.
+//!
+//! The judging is language-independent: a language supplies the facts of
+//! each function (Python: `partial_facts.py`), the skeleton's signature
+//! (whether its types can cross the boundary) and, for a sample, a confined
+//! profile of the cases. A function is a candidate when nothing below
+//! leaves it out; its score is the time the cases spent in it (with what
+//! it calls) less the boundary's cost for each call.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::Serialize;
+use serde_json::Value;
+
+use crate::commands;
+use crate::convert::{self, Input};
+use crate::error::Error;
+use crate::exec;
+use crate::frontend;
+use crate::ir::{Item, Program};
+use crate::lang::Lang;
+use crate::partial::{Facts, FunctionFacts, SUGGEST_FILE, bind_py, read_facts};
+use crate::sample::{self, Sample};
+use crate::skeleton::{self, Skeleton, SlotKind};
+use crate::text::{escape_controls, show_path};
+
+/// Seconds one call across the Python boundary costs: the linking code,
+/// the argument checks and the status tuple. Measured on the dupfind
+/// sample's bind crate (a call of a function taking two small values,
+/// python3 3.14.9, this server), rounded up.
+pub const PY_BOUNDARY_SECONDS: f64 = 2.0e-6;
+
+/// A function whose boundary cost is at least this share of its time is
+/// marked a loss (small and called often).
+pub const COSTLY_SHARE: f64 = 0.5;
+
+/// Bundle members listed per function in the JSON (the count is always
+/// there): a chain of 2000 calls would otherwise write 2000² ids.
+pub const BUNDLE_SHOWN: usize = 50;
+
+/// Version of `rustport-suggest.json`.
+pub const SCHEMA_VERSION: u32 = 1;
+
+/// Python modules a moved function may not name, by the reason.
+const IO_MODULES: &[&str] = &[
+    "os",
+    "sys",
+    "io",
+    "pathlib",
+    "shutil",
+    "tempfile",
+    "glob",
+    "fnmatch",
+    "subprocess",
+    "logging",
+    "fileinput",
+    "pickle",
+    "shelve",
+    "sqlite3",
+    "csv",
+    "zipfile",
+    "tarfile",
+    "gzip",
+    "bz2",
+    "lzma",
+    "mmap",
+    "signal",
+    "threading",
+    "multiprocessing",
+    "concurrent",
+    "atexit",
+];
+const FRAMEWORK_MODULES: &[&str] = &[
+    "fastapi",
+    "flask",
+    "django",
+    "starlette",
+    "aiohttp",
+    "tornado",
+    "bottle",
+    "pyramid",
+    "falcon",
+    "sanic",
+    "quart",
+    "sqlalchemy",
+    "psycopg",
+    "psycopg2",
+    "pymysql",
+    "mysql",
+    "redis",
+    "pymongo",
+    "peewee",
+    "tortoise",
+    "requests",
+    "httpx",
+    "urllib",
+    "urllib3",
+    "http",
+    "socket",
+    "ssl",
+    "smtplib",
+    "ftplib",
+    "asyncio",
+    "grpc",
+    "boto3",
+    "pydantic",
+];
+const NONDETERMINISTIC_MODULES: &[&str] = &[
+    "random", "secrets", "time", "datetime", "locale", "uuid", "zoneinfo", "calendar",
+];
+const IO_BUILTINS: &[&str] = &[
+    "open",
+    "print",
+    "input",
+    "breakpoint",
+    "exit",
+    "quit",
+    "help",
+];
+const DYNAMIC_BUILTINS: &[&str] = &[
+    "exec",
+    "eval",
+    "compile",
+    "__import__",
+    "globals",
+    "locals",
+    "vars",
+    "setattr",
+    "delattr",
+];
+const NONDETERMINISTIC_BUILTINS: &[&str] = &["id", "hash"];
+
+/// `rustport suggest` options.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SuggestOptions {
+    pub project: PathBuf,
+    pub lang: Option<Lang>,
+    /// Where the JSON goes (default `rustport-suggest.json` in the working
+    /// folder).
+    pub out: Option<PathBuf>,
+    /// The JSON on stdout instead of the table.
+    pub json: bool,
+}
+
+/// Why a function is left out.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Reason {
+    /// `io`, `framework`, `nondeterministic`, `dynamic`, `state`,
+    /// `project_class`, `unsupported`, `method`, `async`, `generator`,
+    /// `variadic`, `one_line`, `mutates_args`, `boundary`, `int_range`,
+    /// `bundle`.
+    pub code: &'static str,
+    pub detail: String,
+}
+
+impl Reason {
+    fn new(code: &'static str, detail: impl Into<String>) -> Reason {
+        Reason {
+            code,
+            detail: detail.into(),
+        }
+    }
+
+    /// Whether a function calling one with this reason is left out too: it
+    /// would move with it.
+    fn spreads(&self) -> bool {
+        matches!(
+            self.code,
+            "io" | "framework"
+                | "nondeterministic"
+                | "dynamic"
+                | "state"
+                | "project_class"
+                | "unsupported"
+                | "async"
+                | "generator"
+                | "method"
+        )
+    }
+}
+
+/// What the cases measured for one function, summed over the cases.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
+pub struct Profile {
+    pub calls: u64,
+    /// Seconds in the function itself.
+    pub own_s: f64,
+    /// Seconds with what it calls.
+    pub total_s: f64,
+}
+
+/// What the sample's cases showed: cProfile per (file, first line), the
+/// functions that saw an `int` beyond i64, the cases' wall time.
+#[derive(Debug, Clone, Default)]
+pub struct Measured {
+    pub profile: BTreeMap<(String, u32), Profile>,
+    pub wide_ints: BTreeSet<(String, u32)>,
+    pub wall_s: f64,
+    pub cases: usize,
+    pub missing: Vec<String>,
+}
+
+/// One function, judged.
+#[derive(Debug, Clone, Serialize)]
+pub struct Judged {
+    pub id: String,
+    pub file: String,
+    pub name: String,
+    pub line: u32,
+    pub lines: u32,
+    /// Empty for a candidate.
+    pub reasons: Vec<Reason>,
+    /// The project functions moved with it (what it calls, directly or
+    /// not), up to [`BUNDLE_SHOWN`].
+    pub bundle: Vec<String>,
+    pub bundle_size: usize,
+    /// Its lines and its bundle's.
+    pub bundle_lines: u64,
+    /// The core function's signature the rules wrote.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile: Option<Profile>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub score_s: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpu_share: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub per_call_us: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub boundary_s: Option<f64>,
+    /// The boundary costs at least [`COSTLY_SHARE`] of its time.
+    pub costly: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rank: Option<usize>,
+    /// The loop nesting depth (the order without a profile).
+    pub loop_depth: u32,
+}
+
+/// Every function judged, candidates first by rank.
+#[derive(Debug, Clone)]
+pub struct Analysis {
+    pub judged: Vec<Judged>,
+    pub measured: Option<Measured>,
+}
+
+impl Analysis {
+    pub fn get(&self, id: &str) -> Option<&Judged> {
+        self.judged.iter().find(|j| j.id == id)
+    }
+}
+
+/// Project classes that are exceptions (`raise AppError(..)` crosses as
+/// the class name and message), by id.
+fn error_classes(program: &Program) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for module in &program.modules {
+        for item in &module.items {
+            if let Item::Class(class) = item
+                && !class.error_chain.is_empty()
+            {
+                out.insert(format!("{}:{}", module.file, class.name));
+            }
+        }
+    }
+    out
+}
+
+/// The core signature of each module-level function, by id.
+fn signatures(skeleton: &Skeleton) -> BTreeMap<String, Result<String, String>> {
+    let mut out = BTreeMap::new();
+    for slot in &skeleton.slots {
+        if slot.kind != SlotKind::Function || slot.owner.is_some() {
+            continue;
+        }
+        let id = format!("{}:{}", slot.ts_file, slot.ts_name);
+        let found = match &slot.signature {
+            Some(signature) => Ok(signature.clone()),
+            None => Err(slot
+                .unmapped
+                .clone()
+                .unwrap_or_else(|| "타입 힌트도 관찰도 없습니다".to_string())),
+        };
+        out.insert(id, found);
+    }
+    out
+}
+
+/// The reasons of one function that are its own.
+fn own_reasons(
+    f: &FunctionFacts,
+    errors: &BTreeSet<String>,
+    unsupported: &[(u32, String)],
+    signature: Option<&Result<String, String>>,
+    wide: bool,
+) -> Vec<Reason> {
+    let mut reasons = Vec::new();
+    let named = |list: &[&str], used: &[String]| -> Vec<String> {
+        used.iter()
+            .filter(|u| list.contains(&u.as_str()))
+            .cloned()
+            .collect()
+    };
+    let io: Vec<String> = named(IO_BUILTINS, &f.builtins)
+        .into_iter()
+        .map(|b| format!("{b}()"))
+        .chain(named(IO_MODULES, &f.external))
+        .collect();
+    if !io.is_empty() {
+        reasons.push(Reason::new(
+            "io",
+            format!("파일·입출력에 닿습니다: {}", io.join(", ")),
+        ));
+    }
+    let framework = named(FRAMEWORK_MODULES, &f.external);
+    if !framework.is_empty() {
+        reasons.push(Reason::new(
+            "framework",
+            format!(
+                "프레임워크·DB·네트워크 모듈을 씁니다: {}",
+                framework.join(", ")
+            ),
+        ));
+    }
+    let nondeterministic: Vec<String> = named(NONDETERMINISTIC_MODULES, &f.external)
+        .into_iter()
+        .chain(named(NONDETERMINISTIC_BUILTINS, &f.builtins))
+        .collect();
+    if !nondeterministic.is_empty() {
+        reasons.push(Reason::new(
+            "nondeterministic",
+            format!(
+                "시각·난수·로캘처럼 실행마다 다른 값에 닿습니다: {}",
+                nondeterministic.join(", ")
+            ),
+        ));
+    }
+    let dynamic = named(DYNAMIC_BUILTINS, &f.builtins);
+    if !dynamic.is_empty() {
+        reasons.push(Reason::new(
+            "dynamic",
+            format!(
+                "이름을 실행 중에 찾거나 코드를 실행합니다: {}",
+                dynamic.join(", ")
+            ),
+        ));
+    }
+    let state: BTreeSet<&String> = f
+        .reads_changing_state
+        .iter()
+        .chain(&f.writes_state)
+        .collect();
+    if !state.is_empty() {
+        let state: Vec<&str> = state.into_iter().map(String::as_str).collect();
+        reasons.push(Reason::new(
+            "state",
+            format!("바뀌는 모듈 상태를 읽거나 씁니다: {}", state.join(", ")),
+        ));
+    }
+    let classes: Vec<&str> = f
+        .classes
+        .iter()
+        .filter(|c| !errors.contains(*c))
+        .map(String::as_str)
+        .collect();
+    if !classes.is_empty() {
+        reasons.push(Reason::new(
+            "project_class",
+            format!(
+                "프로젝트 클래스를 씁니다(5A-py는 모듈 함수와 경계 타입만 옮깁니다): {}",
+                classes.join(", ")
+            ),
+        ));
+    }
+    for (line, construct) in unsupported {
+        if (f.code_line..=f.end_line).contains(line) {
+            reasons.push(Reason::new(
+                "unsupported",
+                format!("변환 범위 밖 구문입니다({line}행): {construct}"),
+            ));
+        }
+    }
+    if f.method {
+        reasons.push(Reason::new(
+            "method",
+            "메서드입니다(5A-py는 모듈 수준 함수만 옮깁니다)",
+        ));
+    }
+    if f.is_async {
+        reasons.push(Reason::new("async", "async 함수입니다"));
+    }
+    if f.generator {
+        reasons.push(Reason::new("generator", "제너레이터입니다"));
+    }
+    let variadic: Vec<&str> = f
+        .params
+        .iter()
+        .filter(|p| p.kind == "var_positional" || p.kind == "var_keyword")
+        .map(|p| p.name.as_str())
+        .collect();
+    if !variadic.is_empty() {
+        reasons.push(Reason::new(
+            "variadic",
+            format!("*args나 **kwargs가 있습니다: {}", variadic.join(", ")),
+        ));
+    }
+    if f.one_line {
+        reasons.push(Reason::new(
+            "one_line",
+            "def와 본문이 한 줄에 있어 연결 코드를 넣을 수 없습니다",
+        ));
+    }
+    if !f.mutated_params.is_empty() {
+        reasons.push(Reason::new(
+            "mutates_args",
+            format!(
+                "인자를 제자리에서 바꿉니다(경계를 넘으면 사본이 바뀝니다): {}",
+                f.mutated_params.join(", ")
+            ),
+        ));
+    }
+    if !f.method {
+        match signature {
+            Some(Ok(signature)) => {
+                if let Err(why) = bind_py::boundary_of(signature) {
+                    reasons.push(Reason::new(
+                        "boundary",
+                        format!("경계를 넘을 수 없는 타입입니다: {why}"),
+                    ));
+                }
+            }
+            Some(Err(why)) => reasons.push(Reason::new(
+                "boundary",
+                format!("규칙이 시그니처를 정하지 못했습니다: {why}"),
+            )),
+            None => reasons.push(Reason::new("boundary", "뼈대에 이 함수의 자리가 없습니다")),
+        }
+    }
+    if wide {
+        reasons.push(Reason::new(
+            "int_range",
+            "케이스에서 i64 밖 int를 주고받았습니다",
+        ));
+    }
+    reasons
+}
+
+/// Judges every function of `facts`. `measured` is the sample's profile,
+/// when there is one.
+pub fn analyze(
+    program: &Program,
+    facts: &Facts,
+    skeleton: &Skeleton,
+    measured: Option<Measured>,
+) -> Analysis {
+    let errors = error_classes(program);
+    let signatures = signatures(skeleton);
+    let mut unsupported: BTreeMap<&str, Vec<(u32, String)>> = BTreeMap::new();
+    for u in &program.unsupported {
+        unsupported
+            .entry(u.file.as_str())
+            .or_default()
+            .push((u.line, u.construct.clone()));
+    }
+    let index: BTreeMap<&str, usize> = facts
+        .functions
+        .iter()
+        .enumerate()
+        .map(|(i, f)| (f.id.as_str(), i))
+        .collect();
+    let n = facts.functions.len();
+    let callees: Vec<Vec<usize>> = facts
+        .functions
+        .iter()
+        .map(|f| {
+            f.calls
+                .iter()
+                .filter_map(|c| index.get(c.as_str()).copied())
+                .collect()
+        })
+        .collect();
+    let mut judged: Vec<Judged> = Vec::with_capacity(n);
+    for f in &facts.functions {
+        let wide = measured
+            .as_ref()
+            .is_some_and(|m| m.wide_ints.contains(&(f.file.clone(), f.code_line)));
+        let reasons = own_reasons(
+            f,
+            &errors,
+            unsupported.get(f.file.as_str()).map_or(&[], Vec::as_slice),
+            signatures.get(&f.id),
+            wide,
+        );
+        judged.push(Judged {
+            id: f.id.clone(),
+            file: f.file.clone(),
+            name: f.name.clone(),
+            line: f.line,
+            lines: f.lines,
+            reasons,
+            bundle: Vec::new(),
+            bundle_size: 0,
+            bundle_lines: u64::from(f.lines),
+            signature: signatures.get(&f.id).and_then(|s| s.clone().ok()),
+            profile: None,
+            score_s: None,
+            cpu_share: None,
+            per_call_us: None,
+            boundary_s: None,
+            costly: false,
+            rank: None,
+            loop_depth: f.loop_depth,
+        });
+    }
+    // A reason that spreads reaches every function that calls the one
+    // with it, directly or not: one walk up the callers from each source
+    // (linear in the calls).
+    let mut callers: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (i, list) in callees.iter().enumerate() {
+        for &c in list {
+            callers[c].push(i);
+        }
+    }
+    let mut spread: Vec<Option<String>> = vec![None; n];
+    for source in 0..n {
+        let Some(reason) = judged[source].reasons.iter().find(|r| r.spreads()) else {
+            continue;
+        };
+        let text = format!("함께 바뀔 함수 {}: {}", judged[source].id, reason.detail);
+        let mut queue: VecDeque<usize> = callers[source].iter().copied().collect();
+        while let Some(i) = queue.pop_front() {
+            if i == source || spread[i].is_some() {
+                continue;
+            }
+            spread[i] = Some(text.clone());
+            queue.extend(callers[i].iter().copied());
+        }
+    }
+    for (i, text) in spread.into_iter().enumerate() {
+        if let Some(text) = text
+            && judged[i].reasons.iter().all(|r| !r.spreads())
+        {
+            judged[i].reasons.push(Reason::new("bundle", text));
+        }
+    }
+    // Bundles: what each candidate calls, directly or not.
+    for i in 0..n {
+        if !judged[i].reasons.is_empty() {
+            continue;
+        }
+        let mut seen = vec![false; n];
+        seen[i] = true;
+        let mut queue: VecDeque<usize> = callees[i].iter().copied().collect();
+        let mut members = Vec::new();
+        while let Some(c) = queue.pop_front() {
+            if seen[c] {
+                continue;
+            }
+            seen[c] = true;
+            members.push(c);
+            queue.extend(callees[c].iter().copied());
+        }
+        members.sort_unstable();
+        judged[i].bundle_size = members.len();
+        judged[i].bundle_lines += members
+            .iter()
+            .map(|&c| u64::from(facts.functions[c].lines))
+            .sum::<u64>();
+        judged[i].bundle = members
+            .iter()
+            .take(BUNDLE_SHOWN)
+            .map(|&c| facts.functions[c].id.clone())
+            .collect();
+    }
+    if let Some(m) = &measured {
+        for (j, f) in judged.iter_mut().zip(&facts.functions) {
+            let profile = m
+                .profile
+                .get(&(f.file.clone(), f.code_line))
+                .copied()
+                .unwrap_or_default();
+            let boundary = profile.calls as f64 * PY_BOUNDARY_SECONDS;
+            j.profile = Some(profile);
+            j.boundary_s = Some(boundary);
+            j.score_s = Some(profile.total_s - boundary);
+            j.costly = profile.calls > 0 && boundary >= profile.total_s * COSTLY_SHARE;
+            if m.wall_s > 0.0 {
+                j.cpu_share = Some(profile.total_s / m.wall_s);
+            }
+            if profile.calls > 0 {
+                j.per_call_us = Some(profile.total_s / profile.calls as f64 * 1e6);
+            }
+        }
+    }
+    let mut order: Vec<usize> = (0..n).filter(|&i| judged[i].reasons.is_empty()).collect();
+    order.sort_by(|&a, &b| {
+        let (x, y) = (&judged[a], &judged[b]);
+        match (x.score_s, y.score_s) {
+            (Some(p), Some(q)) => q.total_cmp(&p),
+            _ => y
+                .loop_depth
+                .cmp(&x.loop_depth)
+                .then(y.bundle_lines.cmp(&x.bundle_lines)),
+        }
+        .then_with(|| x.id.cmp(&y.id))
+    });
+    for (rank, &i) in order.iter().enumerate() {
+        judged[i].rank = Some(rank + 1);
+    }
+    let rest: Vec<usize> = (0..n).filter(|&i| !judged[i].reasons.is_empty()).collect();
+    let mut sorted = Vec::with_capacity(n);
+    for i in order.into_iter().chain(rest) {
+        sorted.push(judged[i].clone());
+    }
+    Analysis {
+        judged: sorted,
+        measured,
+    }
+}
+
+/// A record file name no input file has.
+pub fn record_name(kind: &str) -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!(".rustport-{kind}-{}-{nanos}.json", std::process::id())
+}
+
+/// `argv` with `partial_hooks.py <mode> <src> <record> <ids>` in front of
+/// the script, as [`frontend::observer_argv`] puts the type observer.
+pub fn hooks_argv(
+    argv: &[OsString],
+    src: &Path,
+    mode: &str,
+    record: &str,
+    ids: &str,
+) -> Option<Vec<OsString>> {
+    let hooks = frontend::py_frontend_dir().join("partial_hooks.py");
+    let mut full = frontend::observer_argv(argv, src, &hooks, record)?;
+    let at = full.iter().position(|a| Path::new(a) == hooks)?;
+    full.insert(at + 1, mode.into());
+    full.insert(at + 4, ids.into());
+    Some(full)
+}
+
+/// Runs every case of a Python sample twice with `partial_hooks.py`
+/// (profile, then ints), confined as `compare` runs the original.
+pub fn measure(sample: &Sample, isolation: crate::sandbox::Isolation) -> Result<Measured, Error> {
+    let src = frontend::source_folder(&sample.src_dir())?;
+    let argv = sample::expand(&sample.run, &src, None);
+    let dir = frontend::py_frontend_dir();
+    let mut measured = Measured::default();
+    for mode in ["profile", "ints"] {
+        let record = record_name(mode);
+        let full = hooks_argv(&argv, &src, mode, &record, "-").ok_or_else(|| {
+            Error::usage(
+                "[original] run에서 src 안의 .py 스크립트 인자를 찾지 못해 프로파일러를 끼울 수 없습니다",
+            )
+        })?;
+        let jail = commands::original_jail(isolation, &full, &src, None, Some(&dir));
+        for case in &sample.cases {
+            let one: Value = match exec::run_case(&full, case, &jail) {
+                Ok((observed, _)) => match observed
+                    .files
+                    .get(&record)
+                    .and_then(|bytes| serde_json::from_slice(bytes).ok())
+                {
+                    Some(value) => value,
+                    None => {
+                        measured
+                            .missing
+                            .push(format!("{} ({mode}): 기록이 없습니다", case.name));
+                        continue;
+                    }
+                },
+                Err(e) => {
+                    measured
+                        .missing
+                        .push(format!("{} ({mode}): {e}", case.name));
+                    continue;
+                }
+            };
+            if mode == "profile" {
+                measured.cases += 1;
+                measured.wall_s += one["wall"].as_f64().unwrap_or(0.0);
+                for f in one["functions"].as_array().into_iter().flatten() {
+                    let (Some(file), Some(line)) = (f["file"].as_str(), f["line"].as_u64()) else {
+                        continue;
+                    };
+                    let entry = measured
+                        .profile
+                        .entry((file.to_string(), line as u32))
+                        .or_default();
+                    entry.calls += f["calls"].as_u64().unwrap_or(0);
+                    entry.own_s += f["own"].as_f64().unwrap_or(0.0);
+                    entry.total_s += f["total"].as_f64().unwrap_or(0.0);
+                }
+            } else {
+                for key in one["wide"].as_array().into_iter().flatten() {
+                    if let Some((file, line)) = key.as_str().and_then(|k| k.rsplit_once(':'))
+                        && let Ok(line) = line.parse()
+                    {
+                        measured.wide_ints.insert((file.to_string(), line));
+                    }
+                }
+            }
+        }
+    }
+    Ok(measured)
+}
+
+/// Reads a Python project for `suggest` and `convert --partial`: the
+/// input (types observed on a sample's cases), the facts and the
+/// skeleton of the whole program.
+pub fn read_python(project: &Path, lang: Option<Lang>) -> Result<(Input, Facts, Skeleton), Error> {
+    let input = convert::read_input(project, lang)?;
+    if input.program.lang != "python" {
+        return Err(Error::usage(format!(
+            "부분 변환은 아직 Python만 받습니다(5A-py; TypeScript와 C는 다음 단계): {}",
+            input.program.lang
+        )));
+    }
+    let facts = read_facts(&project.join("src"))?;
+    for error in &facts.errors {
+        say!("  분석  {}", escape_controls(error));
+    }
+    let skeleton = skeleton::generate(&input.program, &input.package);
+    Ok((input, facts, skeleton))
+}
+
+/// `rustport suggest`.
+pub fn suggest(options: &SuggestOptions) -> Result<bool, Error> {
+    let isolation = convert::isolation()?;
+    let (input, facts, skeleton) = read_python(&options.project, options.lang)?;
+    let measured = match &input.sample {
+        Some(sample) => {
+            let measured = measure(sample, isolation)?;
+            for why in &measured.missing {
+                say!("  프로파일 없음  {why}");
+            }
+            Some(measured)
+        }
+        None => None,
+    };
+    let analysis = analyze(&input.program, &facts, &skeleton, measured);
+    let json = report_json(&analysis, &facts);
+    let text = serde_json::to_string_pretty(&json)
+        .map_err(|e| Error::failed(format!("JSON을 만들지 못했습니다: {e}")))?;
+    let out = options
+        .out
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(SUGGEST_FILE));
+    std::fs::write(&out, format!("{text}\n"))
+        .map_err(|e| Error::failed(format!("파일을 쓰지 못했습니다: {}: {e}", show_path(&out))))?;
+    if options.json {
+        say!("{text}");
+    } else {
+        print_table(&analysis);
+        say!("결과 파일: {}", show_path(&out));
+    }
+    Ok(true)
+}
+
+/// `rustport-suggest.json`.
+pub fn report_json(analysis: &Analysis, facts: &Facts) -> Value {
+    let (candidates, excluded): (Vec<&Judged>, Vec<&Judged>) =
+        analysis.judged.iter().partition(|j| j.reasons.is_empty());
+    serde_json::json!({
+        "schema_version": SCHEMA_VERSION,
+        "lang": "python",
+        "python": facts.python,
+        "boundary_cost_us": PY_BOUNDARY_SECONDS * 1e6,
+        "profiled_cases": analysis.measured.as_ref().map(|m| m.cases),
+        "wall_s": analysis.measured.as_ref().map(|m| m.wall_s),
+        "candidates": candidates,
+        "excluded": excluded,
+    })
+}
+
+fn print_table(analysis: &Analysis) {
+    let measured = analysis.measured.as_ref();
+    match measured {
+        Some(m) => say!(
+            "후보(점수 순: 케이스 {}개에서 함수와 그 아래 호출에 쓴 시간 - 호출 수 x 경계 1회 {:.1}µs):",
+            m.cases,
+            PY_BOUNDARY_SECONDS * 1e6
+        ),
+        None => say!("후보(샘플이 아니라 프로파일 없이 반복문 깊이와 묶음 크기 순):"),
+    }
+    say!(
+        "  {:<4} {:<36} {:>10} {:>6} {:>8} {:>10}  묶음",
+        "순위",
+        "ID",
+        "점수",
+        "CPU",
+        "호출",
+        "호출당"
+    );
+    for j in analysis.judged.iter().filter(|j| j.reasons.is_empty()) {
+        let score = j
+            .score_s
+            .map_or("-".to_string(), |s| format!("{:.1}ms", s * 1e3));
+        let share = j
+            .cpu_share
+            .map_or("-".to_string(), |s| format!("{:.0}%", s * 100.0));
+        let calls = j.profile.map_or("-".to_string(), |p| p.calls.to_string());
+        let per_call = j
+            .per_call_us
+            .map_or("-".to_string(), |u| format!("{u:.1}µs"));
+        let mut bundle = format!("{}개 함수, {}줄", j.bundle_size + 1, j.bundle_lines);
+        if j.costly {
+            bundle.push_str("  손해: 호출이 잦고 짧아 경계 비용이 큽니다");
+        } else if j.profile.is_some_and(|p| p.calls == 0) {
+            bundle.push_str("  케이스에서 불리지 않았습니다");
+        }
+        say!(
+            "  {:<4} {:<36} {:>10} {:>6} {:>8} {:>10}  {bundle}",
+            j.rank.unwrap_or(0),
+            escape_controls(&j.id),
+            score,
+            share,
+            calls,
+            per_call
+        );
+    }
+    say!("제외:");
+    for j in analysis.judged.iter().filter(|j| !j.reasons.is_empty()) {
+        let reasons: Vec<String> = j
+            .reasons
+            .iter()
+            .map(|r| escape_controls(&r.detail))
+            .collect();
+        say!("  {:<36} {}", escape_controls(&j.id), reasons.join("; "));
+    }
+}
