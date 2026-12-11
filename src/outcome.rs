@@ -346,6 +346,30 @@ pub fn read_expected(case: &Case) -> Result<Observed, ExpectedError> {
 /// from path to permission bits in octal (`{"out.txt": "0644"}`).
 pub const MODES_FILE: &str = "modes.json";
 
+/// The file of `expected/` that holds the permission bits the original
+/// asked for (review of PR #74): what each case makes when run once more
+/// with umask 0, in [`MODES_FILE`]'s form. Only the caps' safety net reads
+/// it (`convert`); compare and `record --check` compare [`MODES_FILE`],
+/// made under the case umask, and `record --check` this one too.
+pub const REQUESTED_MODES_FILE: &str = "requested_modes.json";
+
+/// A case's [`REQUESTED_MODES_FILE`], `None` when there is none (recorded
+/// before it was).
+pub fn read_requested_modes(case: &Case) -> Result<Option<BTreeMap<String, u32>>, ExpectedError> {
+    read_modes(&case.expected_dir().join(REQUESTED_MODES_FILE))
+}
+
+/// Modes as [`MODES_FILE`] holds them: pretty JSON, octal strings.
+fn modes_text(modes: &BTreeMap<String, u32>) -> String {
+    let shown: BTreeMap<&String, String> = modes
+        .iter()
+        .map(|(path, mode)| (path, show_mode(*mode)))
+        .collect();
+    let mut text = serde_json::to_string_pretty(&shown).unwrap_or_default();
+    text.push('\n');
+    text
+}
+
 /// [`MODES_FILE`], `None` when there is none (recorded before modes were).
 fn read_modes(path: &std::path::Path) -> Result<Option<BTreeMap<String, u32>>, ExpectedError> {
     let invalid =
@@ -374,9 +398,14 @@ fn is_exit_text(text: &str) -> bool {
             .is_some_and(|n| n.parse::<i32>().is_ok())
 }
 
-/// Replaces `expected/` of a case with `observed`. The new folder is written
-/// next to it first and moved into place at the end.
-pub fn write_expected(case: &Case, observed: &Observed) -> Result<(), Error> {
+/// Replaces `expected/` of a case with `observed`, and `requested` (the
+/// bits the original asked for) as [`REQUESTED_MODES_FILE`]. The new
+/// folder is written next to it first and moved into place at the end.
+pub fn write_expected(
+    case: &Case,
+    observed: &Observed,
+    requested: Option<&BTreeMap<String, u32>>,
+) -> Result<(), Error> {
     let target = case.expected_dir();
     let fail = |e: &dyn fmt::Display| {
         Error::failed(format!(
@@ -407,14 +436,14 @@ pub fn write_expected(case: &Case, observed: &Observed) -> Result<(), Error> {
         }
         fs::write(root.join("deleted"), list).map_err(|e| fail(&e))?;
     }
-    if let Some(modes) = &observed.modes {
-        let shown: BTreeMap<&String, String> = modes
-            .iter()
-            .map(|(path, mode)| (path, show_mode(*mode)))
-            .collect();
-        let mut text = serde_json::to_string_pretty(&shown).map_err(|e| fail(&e))?;
-        text.push('\n');
-        fs::write(root.join(MODES_FILE), text).map_err(|e| fail(&e))?;
+    for (file, modes) in [
+        (MODES_FILE, observed.modes.as_ref()),
+        (REQUESTED_MODES_FILE, requested),
+    ] {
+        let Some(modes) = modes else {
+            continue;
+        };
+        fs::write(root.join(file), modes_text(modes)).map_err(|e| fail(&e))?;
     }
     match fs::symlink_metadata(&target) {
         Ok(meta) if meta.is_dir() => fs::remove_dir_all(&target).map_err(|e| fail(&e))?,
@@ -601,8 +630,14 @@ mod tests {
             ("out/결과.json".into(), 0o600),
             ("/HOME/.cache/".into(), 0o700),
         ]));
-        write_expected(&case, &value).unwrap();
+        let requested = BTreeMap::from([("out/".into(), 0o775), ("out/결과.json".into(), 0o664)]);
+        write_expected(&case, &value, Some(&requested)).unwrap();
         assert_eq!(read_expected(&case).unwrap(), value);
+        assert_eq!(read_requested_modes(&case).unwrap(), Some(requested));
+        assert_eq!(
+            fs::read_to_string(dir.path().join("expected/requested_modes.json")).unwrap(),
+            "{\n  \"out/\": \"0775\",\n  \"out/결과.json\": \"0664\"\n}\n"
+        );
         assert_eq!(
             fs::read_to_string(dir.path().join("expected/deleted")).unwrap(),
             "a.txt\nb/c.txt\n"
@@ -614,9 +649,10 @@ mod tests {
 
         // Writing again replaces the folder: no stale files or `deleted` list remain.
         let plain = observed("x\n", "0");
-        write_expected(&case, &plain).unwrap();
+        write_expected(&case, &plain, None).unwrap();
         assert_eq!(read_expected(&case).unwrap(), plain);
         assert!(!dir.path().join("expected/files").exists());
+        assert_eq!(read_requested_modes(&case).unwrap(), None);
         // An `expected/` from before modes were recorded reads as none.
         assert!(!dir.path().join("expected/modes.json").exists());
         assert_eq!(read_expected(&case).unwrap().modes, None);

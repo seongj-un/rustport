@@ -281,6 +281,185 @@ def make(base: str, mode: int = 0o750, **extra: bool) -> None:
     assert!(records.iter().all(|r| r.bound == Some(0o700)));
 }
 
+/// Review of PR #74: `consts.DIR_MODE = 0o775` in another module rebinds
+/// the constant. It is not a `const` (the rules keep it in shared state)
+/// and gives no bound; an unchanged one keeps both. The import's other
+/// forms (`as`, `from . import`, in a function) count too, and so does a
+/// parameter with a module's name (safe: it only costs the constant).
+/// 2000 constants each rebound from another module read in time.
+#[test]
+fn constants_another_module_rebinds_are_neither_const_nor_bound() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("consts.py"),
+        r#"from pathlib import Path
+
+DIR_MODE = 0o755
+KEPT = 0o700
+ALIASED = 0o700
+INNER = 0o700
+RELATIVE = 0o700
+SHADOWED = 0o700
+
+
+def make(d: str) -> None:
+    Path(d, "a").mkdir(mode=DIR_MODE)
+    Path(d, "b").mkdir(mode=KEPT)
+    Path(d, "c").mkdir(mode=ALIASED)
+    Path(d, "d").mkdir(mode=INNER)
+    Path(d, "e").mkdir(mode=RELATIVE)
+    Path(d, "f").mkdir(mode=SHADOWED)
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("main.py"),
+        r#"import consts
+import consts as c
+from . import consts as rel
+
+
+def inner() -> None:
+    import consts as late
+    late.INNER += 0o070
+
+
+def shadow(consts: object) -> None:
+    consts.SHADOWED = 1
+
+
+consts.DIR_MODE = 0o775
+c.ALIASED = 0o770
+rel.RELATIVE = 0o777
+inner()
+consts.make("out")
+"#,
+    )
+    .unwrap();
+    let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+    let module = program
+        .modules
+        .iter()
+        .find(|m| m.file == "consts.py")
+        .unwrap();
+    let bounds: Vec<Option<u64>> = module.file_modes.iter().map(|r| r.bound).collect();
+    assert_eq!(bounds, [None, Some(0o700), None, None, None, None]);
+    let mutated: Vec<(&str, bool)> = module
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            rustport::ir::Item::Const(c) => Some((c.name.as_str(), c.mutated)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        mutated,
+        [
+            ("DIR_MODE", true),
+            ("KEPT", false),
+            ("ALIASED", true),
+            ("INNER", true),
+            ("RELATIVE", true),
+            ("SHADOWED", true),
+        ]
+    );
+
+    let n = 2000;
+    let mut consts = String::from("from pathlib import Path\n\n");
+    let mut main = String::from("import consts\n\n");
+    for i in 0..n {
+        consts.push_str(&format!("M{i} = 0o700\n"));
+        main.push_str(&format!("consts.M{i} = 0o755\n"));
+    }
+    consts.push_str("\n\ndef make(d: str) -> None:\n");
+    for i in 0..n {
+        consts.push_str(&format!("    Path(d).mkdir(mode=M{i}, exist_ok=True)\n"));
+    }
+    fs::write(dir.path().join("consts.py"), consts).unwrap();
+    fs::write(dir.path().join("main.py"), main).unwrap();
+    let started = std::time::Instant::now();
+    let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(started.elapsed().as_secs() < 60, "{:?}", started.elapsed());
+    let module = program
+        .modules
+        .iter()
+        .find(|m| m.file == "consts.py")
+        .unwrap();
+    assert_eq!(module.file_modes.len(), n);
+    assert!(module.file_modes.iter().all(|r| r.bound.is_none()));
+}
+
+/// Issue #72 (Momus's review of PR #70): a module constant that another
+/// binding of its name shadows anywhere (a parameter, `except .. as`,
+/// `import .. as`, a match capture) gives no bound: `def make(d, mode=0o755)`
+/// beside `mode = 0o700` makes 0755 folders, and a bound of 0o700 would
+/// stop the right conversion at its write.
+#[test]
+fn folder_modes_leave_out_constants_another_binding_shadows() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.py"),
+        r#"from pathlib import Path
+from os import sep as ALIAS
+
+mode = 0o700
+FAILED = 0o700
+ALIAS = 0o700
+CAPTURED = 0o700
+PLAIN = 0o750
+
+
+def make(d: str, mode: int = 0o755) -> None:
+    Path(d).mkdir(mode=mode)
+
+
+def uses(d: str) -> None:
+    Path(d, "f").mkdir(mode=FAILED)
+    Path(d, "a").mkdir(mode=ALIAS)
+    Path(d, "c").mkdir(mode=CAPTURED)
+    Path(d, "p").mkdir(mode=PLAIN)
+
+
+def catch() -> None:
+    try:
+        pass
+    except OSError as FAILED:
+        print(FAILED)
+
+
+def pick(v: object) -> None:
+    match v:
+        case {"mode": CAPTURED}:
+            print(CAPTURED)
+"#,
+    )
+    .unwrap();
+    let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+    let got: Vec<(u32, Option<u64>)> = program.modules[0]
+        .file_modes
+        .iter()
+        .map(|r| (r.line, r.bound))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (12, None),
+            (16, None),
+            (17, None),
+            (18, None),
+            (19, Some(0o750)),
+        ]
+    );
+    // `from m import *` may bind any name: no module constant at all.
+    fs::write(
+        dir.path().join("main.py"),
+        "from pathlib import Path\nfrom os.path import *\n\nDIR_MODE = 0o700\n\n\ndef make(d: str) -> None:\n    Path(d).mkdir(mode=DIR_MODE)\n",
+    )
+    .unwrap();
+    let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(program.modules[0].file_modes[0].bound, None);
+}
+
 #[test]
 fn syntax_errors_stop_the_frontend() {
     let dir = tempfile::tempdir().unwrap();

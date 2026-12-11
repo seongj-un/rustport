@@ -237,6 +237,9 @@ pub struct Skeleton {
     /// `main` hands the runtime first (issue #71, [`mode_caps`]). Unused
     /// for C.
     mode_caps: ModeCaps,
+    /// Issue #72: why a cap was lifted ([`Skeleton::widen_mode_caps`]),
+    /// one line per kind, for the report. Empty when none was.
+    pub mode_caps_widened: Vec<String>,
 }
 
 /// How a C crate starts (see [`Skeleton::main_rs`]).
@@ -410,7 +413,7 @@ pub fn go_uncomputed_package_variables(program: &Program) -> Vec<crate::ir::Unsu
 }
 
 pub use go_rules::UNCOMPUTED_PACKAGE_VARIABLE;
-pub use mode_caps::{ModeCaps, mode_caps};
+pub use mode_caps::{ModeCaps, REQUESTABLE_BITS, mode_caps};
 
 /// Builds the skeleton of `program`; the crate and binary are `package`.
 pub fn generate(program: &Program, package: &str) -> Skeleton {
@@ -493,6 +496,7 @@ pub fn generate(program: &Program, package: &str) -> Skeleton {
         references: BTreeMap::new(),
         includes: BTreeMap::new(),
         mode_caps: mode_caps(program),
+        mode_caps_widened: Vec::new(),
     }
 }
 
@@ -1782,6 +1786,26 @@ impl Skeleton {
     /// Whether the crate is converted from C.
     pub fn is_c(&self) -> bool {
         self.c.is_some()
+    }
+
+    /// Issue #72: lifts each cap a recorded case passes. `made` is what
+    /// the original made in each case (`(case, path, bits)` from
+    /// `expected/requested_modes.json`, the bits it asked for, else
+    /// `expected/modes.json`; folders end in `/`); a bit its kind's cap
+    /// lacks means the cap is below what the original gives, and the
+    /// right conversion would fail at that write, so the kind gets no cap
+    /// (wider, never narrower). Only the kinds the crate seals count: none
+    /// for C, folders for Python (its runtime makes files 0o666).
+    pub fn widen_mode_caps(&mut self, made: &[(String, String, u32)]) {
+        if self.is_c() {
+            return;
+        }
+        let folders_only = self.is_python();
+        let made: Vec<&(String, String, u32)> = made
+            .iter()
+            .filter(|(_, path, _)| !folders_only || path.ends_with('/'))
+            .collect();
+        self.mode_caps_widened = mode_caps::widen(&mut self.mode_caps, &made);
     }
 
     /// Whether the crate is converted from Go.

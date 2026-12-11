@@ -678,9 +678,38 @@ pub fn run_case(
     case: &Case,
     jail: &Jail,
 ) -> Result<(Observed, Duration), CaseError> {
+    run_case_with(argv, case, jail, Limits::CASE)
+}
+
+/// Runs the case as [`run_case`] does but with umask 0, and returns only
+/// the permission bits of what it made (review of PR #74): with no mask
+/// they are the bits the program asked for, which the rules' caps bound,
+/// where the case umask 0o022 hides the group and other write bits
+/// (0o664 is recorded 0o644). The kernel may still add setgid to a folder
+/// made in a setgid folder; the caps' comparison leaves that bit out
+/// ([`crate::skeleton::REQUESTABLE_BITS`]). Its output is not compared.
+pub fn requested_modes(
+    argv: &[OsString],
+    case: &Case,
+    jail: &Jail,
+) -> Result<BTreeMap<String, u32>, CaseError> {
+    let limits = Limits {
+        umask: Some(0),
+        ..Limits::CASE
+    };
+    let (observed, _) = run_case_with(argv, case, jail, limits)?;
+    Ok(observed.modes.unwrap_or_default())
+}
+
+fn run_case_with(
+    argv: &[OsString],
+    case: &Case,
+    jail: &Jail,
+    limits: Limits,
+) -> Result<(Observed, Duration), CaseError> {
     let root = fsutil::temp_dir("rustport-case-")
         .map_err(|e| CaseError::Setup(format!("임시 폴더를 만들지 못했습니다: {e}")))?;
-    let result = run_case_in(root.path(), argv, case, jail);
+    let result = run_case_in(root.path(), argv, case, jail, limits);
     fsutil::remove_temp(root);
     result
 }
@@ -690,6 +719,7 @@ fn run_case_in(
     argv: &[OsString],
     case: &Case,
     jail: &Jail,
+    limits: Limits,
 ) -> Result<(Observed, Duration), CaseError> {
     let work = root.join("work");
     let home = root.join("home");
@@ -739,7 +769,7 @@ fn run_case_in(
         stdin,
         timeout: case.timeout,
         output_cap: MAX_OUTPUT_BYTES,
-        limits: Some(Limits::CASE),
+        limits: Some(limits),
         confine,
     };
     let output = run(&spec).map_err(CaseError::Run)?;
@@ -1445,6 +1475,20 @@ except PermissionError:
                     ("new.txt".to_string(), 0o644),
                     ("secret/".to_string(), 0o700),
                     ("secret/x".to_string(), 0o644),
+                ])
+            );
+            // Review of PR #74: the same run with umask 0 shows the bits
+            // the program asked for (the shell's 0o666 files, `mkdir -m
+            // 700`'s folder), and inputs it rewrote keep the input's.
+            let asked = requested_modes(&argv, &case(dir.path(), &[]), &jail).unwrap();
+            assert_eq!(
+                asked,
+                BTreeMap::from([
+                    ("/TMPDIR/t".to_string(), 0o666),
+                    ("edit.txt".to_string(), 0o644),
+                    ("new.txt".to_string(), 0o666),
+                    ("secret/".to_string(), 0o700),
+                    ("secret/x".to_string(), 0o666),
                 ])
             );
         }

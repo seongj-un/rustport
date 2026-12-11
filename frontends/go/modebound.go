@@ -63,6 +63,16 @@ type bounds struct {
 	escaped map[*types.Func]bool
 	locals  map[*ast.FuncDecl]map[*types.Var]*varFacts
 	memo    map[*types.Var]*boundMemo
+	inits   map[*types.Var]varInit
+}
+
+// varInit is a package variable's initial value in its package: value
+// nil for the zero value (`var perm os.FileMode`); ok false when one
+// expression gives several variables (`var a, b = f()`).
+type varInit struct {
+	p     *pkg
+	value ast.Expr
+	ok    bool
 }
 
 // recordBound sets mode.Bound for a call of name with arguments args at
@@ -155,8 +165,21 @@ func (x *extractor) varBound(p *pkg, v *types.Var, fn *ast.FuncDecl, depth int) 
 	var bound uint64
 	var ok bool
 	switch {
-	case v.Pkg() == nil || v.Parent() == v.Pkg().Scope() || v.IsField():
-		// A package variable or a field: any function may set it.
+	case v.Pkg() == nil || v.IsField():
+		// A field: any function may set it.
+	case v.Parent() == v.Pkg().Scope():
+		// A package variable (issue #72): its initial value when no code
+		// changes it (PR #66's use flags: assigned, `++`, `|=`, its
+		// address taken, a pointer method), as `var reportPerm
+		// os.FileMode = 0o600` that only os.WriteFile reads; any function
+		// may set it otherwise.
+		if iv, found := x.bounds.inits[v]; found && iv.ok && !x.varWritten(v) {
+			if iv.value == nil {
+				bound, ok = 0, true
+			} else {
+				bound, ok = x.modeBound(iv.p, iv.value, nil, depth+1)
+			}
+		}
 	case fn != nil && isParam(v, fn, p.info):
 		bound, ok = x.paramBound(p, v, fn, depth)
 	case fn != nil:
@@ -345,10 +368,30 @@ func (x *extractor) buildBounds() {
 		escaped: map[*types.Func]bool{},
 		locals:  map[*ast.FuncDecl]map[*types.Var]*varFacts{},
 		memo:    map[*types.Var]*boundMemo{},
+		inits:   map[*types.Var]varInit{},
 	}
 	for _, p := range x.m.order {
 		for _, f := range p.files {
 			for _, d := range f.ast.Decls {
+				if gd, ok := d.(*ast.GenDecl); ok && gd.Tok == token.VAR {
+					for _, spec := range gd.Specs {
+						vs, _ := spec.(*ast.ValueSpec)
+						if vs == nil {
+							continue
+						}
+						for i, n := range vs.Names {
+							v, _ := p.info.Defs[n].(*types.Var)
+							if v == nil {
+								continue
+							}
+							iv := varInit{p: p, ok: len(vs.Values) == 0 || len(vs.Values) == len(vs.Names)}
+							if iv.ok && len(vs.Values) > 0 {
+								iv.value = vs.Values[i]
+							}
+							x.bounds.inits[v] = iv
+						}
+					}
+				}
 				fd, _ := d.(*ast.FuncDecl)
 				callees := map[ast.Expr]bool{}
 				ast.Inspect(d, func(n ast.Node) bool {
