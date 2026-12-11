@@ -37,6 +37,17 @@ MUTATING_METHODS = frozenset({
 BUILTIN_NAMES = frozenset(dir(builtins))
 
 
+# Standard functions that change their first argument in place.
+MUTATING_FUNCTIONS = {
+    "heapq": frozenset({"heappush", "heappop", "heapify", "heapreplace", "heappushpop"}),
+    "bisect": frozenset({"insort", "insort_left", "insort_right"}),
+    "random": frozenset({"shuffle"}),
+}
+
+# Annotations of values `+=` cannot change in place.
+IMMUTABLE_HINTS = frozenset({"int", "float", "complex", "bool", "str", "bytes", "tuple", "frozenset", "None"})
+
+
 def module_of(rel):
     """`a/b.py` is `a.b`, `a/__init__.py` is `a`."""
     parts = rel[:-3].split("/")
@@ -110,6 +121,9 @@ class Module:
         self.classes = {}     # name -> node
         self.state = {}       # module-level variable -> times bound at top level
         self.bindings = {}    # local -> ("module", dotted) | ("from", dotted, name) | ("external", root)
+        # local -> (dotted module, None) for `import x [as y]`, (module, name)
+        # for `from x import name [as y]` of outside modules.
+        self.imported = {}
         for node in tree.body:
             self.top(project, node)
 
@@ -122,9 +136,11 @@ class Module:
             for alias in node.names:
                 if alias.asname:
                     self.bind_module(project, alias.asname, alias.name)
+                    self.imported[alias.asname] = (alias.name, None)
                 else:
                     top = alias.name.split(".")[0]
                     self.bind_module(project, top, top)
+                    self.imported[top] = (top, None)
         elif isinstance(node, ast.ImportFrom):
             dotted = project.resolve(self.rel, node.module, node.level)
             for alias in node.names:
@@ -135,6 +151,7 @@ class Module:
                     self.bindings[local] = ("from", dotted, alias.name)
                 else:
                     self.bindings[local] = ("external", (node.module or "").split(".")[0])
+                    self.imported[local] = (node.module or "", alias.name)
         elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
             for target in targets:
@@ -234,6 +251,26 @@ def change_targets(node):
     return out
 
 
+def immutable_hint(node):
+    """Whether a parameter's annotation names only immutable types (`int`,
+    `str | None`, `tuple[int, ...]`): `x += y` on it binds a new value
+    instead of changing the caller's object."""
+    if node is None:
+        return False
+    if isinstance(node, ast.Constant):
+        return node.value is None
+    if isinstance(node, ast.Name):
+        return node.id in IMMUTABLE_HINTS
+    if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name):
+        if node.value.id in ("tuple", "frozenset"):
+            return True
+        if node.value.id == "Optional":
+            return immutable_hint(node.slice)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+        return immutable_hint(node.left) and immutable_hint(node.right)
+    return False
+
+
 class Facts:
     def __init__(self, project):
         self.project = project
@@ -316,6 +353,26 @@ class Facts:
             return (found[1], found[2])
         return None
 
+    def changes(self, module, node, local):
+        """`change_targets(node)`, plus the first argument of a standard
+        function that changes it in place (`heapq.heappush(h, x)`,
+        `from bisect import insort; insort(xs, x)`), as a receiver."""
+        out = change_targets(node)
+        if not (isinstance(node, ast.Call) and node.args):
+            return out
+        func = node.func
+        found = None
+        if isinstance(func, ast.Name) and func.id not in local:
+            found = module.imported.get(func.id)
+        elif isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) \
+                and func.value.id not in local:
+            base = module.imported.get(func.value.id)
+            if base is not None and base[1] is None:
+                found = (base[0], func.attr)
+        if found and found[1] in MUTATING_FUNCTIONS.get(found[0], ()):
+            out = out + [(node.args[0], True)]
+        return out
+
     # ---- the first pass: module state some code changes
 
     def collect_changes(self):
@@ -330,7 +387,7 @@ class Facts:
                         self.changed_state.add((module.rel, name))
                     for stmt in node.body:
                         for inner in ast.walk(stmt):
-                            for target, receiver in change_targets(inner):
+                            for target, receiver in self.changes(module, inner, local):
                                 found = self.changed_through(module, target, receiver, local)
                                 if found:
                                     self.changed_state.add(found)
@@ -340,7 +397,7 @@ class Facts:
                         if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                             continue
                         for inner in ast.walk(stmt):
-                            for target, receiver in change_targets(inner):
+                            for target, receiver in self.changes(module, inner, set()):
                                 found = self.changed_through(module, target, receiver, set())
                                 if found:
                                     self.changed_state.add(found)
@@ -381,6 +438,11 @@ class Facts:
         # an argument the caller handed over.
         if method and params:
             param_names.discard(params[0]["name"])
+        # `xs += [x]` on a parameter changes the caller's list (or, with a
+        # mutable default, the default kept between calls), unless the
+        # annotation says the value is immutable (`n += 1` on an `int`).
+        immutable = {a.arg for a in args.posonlyargs + args.args + args.kwonlyargs
+                     if immutable_hint(a.annotation)}
         declared, local = scope_names(func)
         nested = generator = False
         calls, classes, external, builtins_used = set(), set(), set(), set()
@@ -394,7 +456,10 @@ class Facts:
                     nested = True
                 elif isinstance(node, (ast.Yield, ast.YieldFrom)):
                     generator = True
-                for target, receiver in change_targets(node):
+                if isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name) \
+                        and node.target.id in param_names and node.target.id not in immutable:
+                    mutated.add(node.target.id)
+                for target, receiver in self.changes(module, node, local):
                     root = target
                     while isinstance(root, (ast.Attribute, ast.Subscript)):
                         root = root.value

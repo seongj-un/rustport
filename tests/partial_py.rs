@@ -435,6 +435,114 @@ fn suggest_reads_worst_shapes_of_2000_in_time() {
     }
 }
 
+/// What `partial_facts.py` and the full conversion's analysis see changed
+/// (Momus's review of PR #84): `+=` and `|=` on a parameter (unless its
+/// annotation is immutable, `n += 1` on an `int`), a mutable default
+/// changed by `+=`, `heapq`/`bisect` functions changing their first
+/// argument (by module or imported by name), a module list changed by
+/// `heapq.heappush` and the functions reading it, and a module dict
+/// changed through another name (`table = REGISTRY`), which the skeleton
+/// makes shared state.
+#[test]
+fn suggest_sees_changes_through_operators_functions_and_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let calc = r#"import bisect
+import heapq
+from heapq import heappush
+
+QUEUE: list[int] = []
+REGISTRY: dict[str, int] = {}
+
+
+def aug_list(xs: list[int]) -> int:
+    xs += [0]
+    return len(xs)
+
+
+def aug_dict(d: dict[str, int]) -> int:
+    d |= {"a": 1}
+    return len(d)
+
+
+def aug_int(n: int) -> int:
+    n += 1
+    return n
+
+
+def heap_param(h: list[int], x: int) -> int:
+    heapq.heappush(h, x)
+    return h[0]
+
+
+def heap_from(h: list[int], x: int) -> int:
+    heappush(h, x)
+    return h[0]
+
+
+def insort_param(xs: list[int], x: int) -> int:
+    bisect.insort(xs, x)
+    return xs[0]
+
+
+def default_acc(x: int, acc: list[int] = []) -> int:
+    acc += [x]
+    return len(acc)
+
+
+def push_queue(x: int) -> int:
+    heapq.heappush(QUEUE, x)
+    return len(QUEUE)
+
+
+def queue_head() -> int:
+    return QUEUE[0]
+
+
+def register(name: str, value: int) -> int:
+    table = REGISTRY
+    table[name] = value
+    return len(table)
+
+
+def registered(name: str) -> int:
+    return REGISTRY[name]
+
+
+def total(xs: list[int]) -> int:
+    return sum(xs)
+"#;
+    write(&dir.path().join("src/calc.py"), calc);
+    write(
+        &dir.path().join("src/main.py"),
+        "import calc\n\nprint(calc.total([1, 2]))\n",
+    );
+    let report = suggest(dir.path(), true, dir.path());
+    for (name, code) in [
+        ("aug_list", "mutates_args"),
+        ("aug_dict", "mutates_args"),
+        ("heap_param", "mutates_args"),
+        ("heap_from", "mutates_args"),
+        ("insort_param", "mutates_args"),
+        ("default_acc", "mutates_args"),
+        ("push_queue", "state"),
+        ("queue_head", "state"),
+        ("register", "state"),
+        ("registered", "state"),
+    ] {
+        let found = entry(&report, &format!("calc.py:{name}"));
+        assert!(codes(found).contains(&code.to_string()), "{name}: {found}");
+    }
+    for name in ["aug_int", "total"] {
+        let found = entry(&report, &format!("calc.py:{name}"));
+        let found_codes = codes(found);
+        assert!(
+            !found_codes.contains(&"mutates_args".to_string())
+                && !found_codes.contains(&"state".to_string()),
+            "{name}: {found}"
+        );
+    }
+}
+
 /// The project `files` (with a `main.py`) before and after
 /// `partial_link.py` links the functions of `calc.py` the plan names
 /// (`functions`, the plan's entries), beside `stand_in` as the extension

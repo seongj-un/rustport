@@ -304,13 +304,33 @@ fn signatures(skeleton: &Skeleton) -> BTreeMap<String, Result<String, String>> {
     out
 }
 
-/// The reasons of one function that are its own.
+/// The module constants (`file.py:NAME`) the full conversion's analysis
+/// finds changed in place (`Const::mutated`, the skeleton's `NAME_STATE`),
+/// also through another name (`table = REGISTRY; table[k] = v`), which
+/// `partial_facts.py` does not follow.
+fn shared_state(program: &Program) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for module in &program.modules {
+        for item in &module.items {
+            if let crate::ir::Item::Const(c) = item
+                && c.mutated
+            {
+                out.insert(format!("{}:{}", module.file, c.name));
+            }
+        }
+    }
+    out
+}
+
+/// The reasons of one function that are its own. `shared`: see
+/// [`shared_state`].
 fn own_reasons(
     f: &FunctionFacts,
     errors: &BTreeSet<String>,
     unsupported: &[(u32, String)],
     signature: Option<&Result<String, String>>,
     wide: bool,
+    shared: &BTreeSet<String>,
 ) -> Vec<Reason> {
     let mut reasons = Vec::new();
     let named = |list: &[&str], used: &[String]| -> Vec<String> {
@@ -367,6 +387,7 @@ fn own_reasons(
         .reads_changing_state
         .iter()
         .chain(&f.writes_state)
+        .chain(f.reads_state.iter().filter(|s| shared.contains(*s)))
         .collect();
     if !state.is_empty() {
         let state: Vec<&str> = state.into_iter().map(String::as_str).collect();
@@ -479,6 +500,7 @@ pub fn analyze(
     measured: Option<Measured>,
 ) -> Analysis {
     let errors = error_classes(program);
+    let shared = shared_state(program);
     let signatures = signatures(skeleton);
     let mut unsupported: BTreeMap<&str, Vec<(u32, String)>> = BTreeMap::new();
     for u in &program.unsupported {
@@ -515,6 +537,7 @@ pub fn analyze(
             unsupported.get(f.file.as_str()).map_or(&[], Vec::as_slice),
             signatures.get(&f.id),
             wide,
+            &shared,
         );
         judged.push(Judged {
             id: f.id.clone(),
