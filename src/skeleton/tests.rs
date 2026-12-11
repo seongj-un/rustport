@@ -348,6 +348,7 @@ fn python_fixture_skeletons_pass_cargo_check() {
         "commands",
         "followup",
         "opens",
+        "records",
     ] {
         let (passed, report) = cargo_check(&generate(&python_fixture(name), "demo"));
         assert!(passed, "{name}: {report}");
@@ -563,6 +564,52 @@ fn python_classes_dataclasses_and_exceptions() {
         thrown.contains(r#"crate::py::is_subclass("ValueError", class)"#),
         "{thrown}"
     );
+}
+
+/// A NamedTuple is a struct the rules construct like a dataclass, which
+/// `json.dumps` writes as a list; the methods of a frozen dataclass take
+/// `&self`, its static and class methods no receiver.
+#[test]
+fn python_named_tuples_and_record_methods() {
+    let s = generate(&python_fixture("records"), "demo");
+    assert_eq!(
+        signature(&s, "geom::Pair::new").as_deref(),
+        Some("pub fn new(i: i64, j: i64, d2: Option<f64>) -> Self")
+    );
+    let body = s
+        .slot("geom::Pair::new")
+        .unwrap()
+        .rule_body
+        .clone()
+        .unwrap();
+    assert!(body.contains("d2: d2.unwrap_or_else(|| 0.0)"), "{body}");
+    let files = s.render_alone().files;
+    let geom = &files["src/geom.rs"];
+    assert!(
+        geom.contains("#[derive(Debug, Clone, PartialEq)]\npub struct Pair {\n    pub i: i64,\n    pub j: i64,\n    pub d2: f64,\n}\n"),
+        "{geom}"
+    );
+    assert!(
+        geom.contains(
+            "let mut items = s.serialize_tuple(3)?;\n        items.serialize_element(&self.i)?;"
+        ),
+        "{geom}"
+    );
+    assert!(
+        geom.contains("#[derive(Debug, Clone, PartialEq, serde::Serialize)]\npub struct Point {"),
+        "{geom}"
+    );
+    for (slot, expected) in [
+        (
+            "geom::Point::dist2",
+            "pub fn dist2(&self, other: &Point) -> f64",
+        ),
+        ("geom::Point::norm2", "pub fn norm2(&self) -> f64"),
+        ("geom::Point::origin", "pub fn origin() -> Point"),
+        ("geom::Cloud::add", "pub fn add(&mut self, p: &Point)"),
+    ] {
+        assert_eq!(signature(&s, slot).as_deref(), Some(expected), "{slot}");
+    }
 }
 
 #[test]

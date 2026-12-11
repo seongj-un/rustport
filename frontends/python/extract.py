@@ -2909,10 +2909,13 @@ class Extractor:
         for d in node.decorator_list:
             if decorator_name(d) not in KNOWN_DECORATORS:
                 program.mark_unsupported(rel, d, f"decorator {decorator_name(d)}")
-        dataclass = "dataclass" in decorators
+        # `class Pair(NamedTuple)`: its annotated names are its fields and
+        # its generated constructor takes them as a dataclass's does.
+        named_tuple = found is not None and found[:3] == ("std", "typing", "NamedTuple")
+        dataclass = "dataclass" in decorators or named_tuple
         extends = None
         error_chain = []
-        if found is not None:
+        if found is not None and not named_tuple:
             if found[0] == "builtin" and EXCEPTION_ALIASES.get(found[2], found[2]) in BUILTIN_EXCEPTIONS:
                 error_chain = [node.name, EXCEPTION_ALIASES.get(found[2], found[2])]
             elif found[0] == "std" and (found[1], found[2]) in MODULE_EXCEPTIONS:
@@ -3024,6 +3027,8 @@ class Extractor:
         }
         if decorators:
             item["decorators"] = decorators
+        if named_tuple:
+            item["named_tuple"] = True
         program.classes[(rel, node.name)] = item
         return item
 
@@ -4081,9 +4086,10 @@ def apply_observations(program, observed, scopes, modules):
                 field["ty"] = wide
                 notes.append(f"{rel}: {name}.{field['name']}는 float 힌트 자리에 int와 float이 모두 와서 수 타입(num)으로 둡니다{words}")
         ctor = item.get("constructor")
-        # The generated dataclass `__init__` (it has the class's snippet)
-        # takes the fields: the same types, by name.
-        if ctor is not None and "dataclass" in item.get("decorators", []) and ctor["snippet"] == item["snippet"]:
+        # The generated dataclass (or NamedTuple) `__init__` (it has the
+        # class's snippet) takes the fields: the same types, by name.
+        generated = "dataclass" in item.get("decorators", []) or item.get("named_tuple")
+        if ctor is not None and generated and ctor["snippet"] == item["snippet"]:
             by_name = {f["name"]: f for f in item["fields"] if not f["is_static"]}
             for p in ctor["params"]:
                 if p["name"] in by_name:

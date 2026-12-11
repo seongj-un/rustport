@@ -1104,7 +1104,7 @@ impl Gen<'_> {
         // gives it the class's own snippet) unless `__post_init__` runs
         // after it; a dataclass's own `__init__` is an ordinary constructor.
         let dataclass = self.python
-            && class.decorators.iter().any(|d| d == "dataclass")
+            && (class.named_tuple || class.decorators.iter().any(|d| d == "dataclass"))
             && class
                 .constructor
                 .as_ref()

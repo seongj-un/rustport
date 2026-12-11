@@ -630,7 +630,7 @@ impl<'p> Types<'p> {
         let plain = fields.iter().all(|f| f.ty.is_plain());
         self.push_decl(
             module,
-            struct_code(rust_name, &generics, &fields, plain, self.python),
+            struct_code(rust_name, &generics, &fields, plain, self.python, false),
         );
         Ok(RTy::Named {
             path: format!("{rust_name}{generics}"),
@@ -834,7 +834,14 @@ impl<'p> Types<'p> {
         );
         self.push_decl(
             module,
-            struct_code(rust_name, &generics, &fields, plain, self.python),
+            struct_code(
+                rust_name,
+                &generics,
+                &fields,
+                plain,
+                self.python,
+                class.named_tuple,
+            ),
         );
         if !consts.is_empty() {
             self.push_decl(
@@ -1547,20 +1554,42 @@ fn field_lines(fields: &[FieldCode], indent: &str, public: bool, plain: bool) ->
     code
 }
 
+/// A struct for a class or an object type. `sequence`: a Python
+/// `NamedTuple` whose fields are all plain, which `json.dumps` writes as a
+/// list of its fields, not an object.
 fn struct_code(
     name: &str,
     generics: &str,
     fields: &[FieldCode],
     plain: bool,
     python: bool,
+    sequence: bool,
 ) -> String {
-    let mut code = String::from(derives(plain));
+    let sequence = sequence && plain && generics.is_empty();
+    let mut code = String::from(if sequence {
+        "#[derive(Debug, Clone, PartialEq)]\n"
+    } else {
+        derives(plain)
+    });
     if fields.is_empty() {
         code.push_str(&format!("pub struct {name}{generics} {{}}\n"));
     } else {
         code.push_str(&format!("pub struct {name}{generics} {{\n"));
-        code.push_str(&field_lines(fields, "    ", true, plain));
+        code.push_str(&field_lines(fields, "    ", true, plain && !sequence));
         code.push_str("}\n");
+    }
+    if sequence {
+        code.push_str(&format!(
+            "\n/// `json.dumps` writes a NamedTuple as a list of its fields.\nimpl serde::Serialize for {name} {{\n    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {{\n        use serde::ser::SerializeTuple;\n        let mut items = s.serialize_tuple({})?;\n",
+            fields.len()
+        ));
+        for f in fields {
+            code.push_str(&format!(
+                "        items.serialize_element(&self.{})?;\n",
+                f.rust_name
+            ));
+        }
+        code.push_str("        items.end()\n    }\n}\n");
     }
     if python && !plain {
         // The exception type derives `Debug`, and a field may hold a value

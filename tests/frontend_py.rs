@@ -86,6 +86,60 @@ fn hinted_types_match_their_snapshot() {
     assert_eq!(level.members[1].value, Some(serde_json::json!(2)));
 }
 
+/// A `typing.NamedTuple` class is a class of its annotated fields with the
+/// generated constructor (defaults included), not a subclass of something
+/// rustport does not know; a frozen dataclass with slots is a dataclass.
+#[test]
+fn named_tuples_are_classes_with_a_generated_constructor() {
+    let program = check_snapshot("records");
+    assert!(program.unsupported.is_empty(), "{:?}", program.unsupported);
+    let class = |name: &str| match program.item("geom.py", name) {
+        Some(Item::Class(c)) => c.clone(),
+        other => panic!("{name}: {other:?}"),
+    };
+    let pair = class("Pair");
+    assert!(pair.named_tuple);
+    assert_eq!(pair.extends, None);
+    let fields: Vec<(&str, &Type)> = pair
+        .fields
+        .iter()
+        .map(|f| (f.name.as_str(), &f.ty))
+        .collect();
+    assert_eq!(
+        fields,
+        [("i", &Type::Int), ("j", &Type::Int), ("d2", &Type::Float)]
+    );
+    let ctor = pair.constructor.expect("NamedTuple constructor");
+    let params: Vec<(&str, bool)> = ctor
+        .params
+        .iter()
+        .map(|p| (p.name.as_str(), p.optional))
+        .collect();
+    assert_eq!(params, [("i", false), ("j", false), ("d2", true)]);
+    let point = class("Point");
+    assert!(!point.named_tuple);
+    assert_eq!(point.decorators, ["dataclass"]);
+    let kinds: Vec<(&str, bool, Vec<String>)> = point
+        .methods
+        .iter()
+        .map(|m| (m.function.name.as_str(), m.is_static, m.decorators.clone()))
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            ("dist2", false, vec![]),
+            ("norm2", false, vec!["property".to_string()]),
+            ("parse", true, vec!["staticmethod".to_string()]),
+            ("origin", true, vec!["classmethod".to_string()]),
+        ]
+    );
+    // The class method's `cls` is not a parameter of the Rust function.
+    assert!(point.methods[3].function.params.is_empty());
+    let cloud = class("Cloud");
+    assert!(cloud.methods[0].mutates_this, "add changes the cloud");
+    assert!(!cloud.methods[1].mutates_this);
+}
+
 #[test]
 fn classes_match_their_snapshot() {
     let program = check_snapshot("classes");
