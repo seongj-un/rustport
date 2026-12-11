@@ -188,6 +188,7 @@ fn the_frontend_records_where_each_mode_comes_from() {
         ("maybeMode", "names= literals=0o600 parts=secret"),
         ("sharedLet", "names=sharedMode literals=0o600,0o640 parts="),
         ("countedLet", "names=counted literals=0o600 parts="),
+        ("sharedOr", "names= literals=0o4 parts=sharedMode"),
     ];
     let got: Vec<(String, String)> = records()
         .into_iter()
@@ -1168,6 +1169,9 @@ fn the_frontend_records_the_most_bits_each_call_can_give() {
         ("maybeMode", vec![Some(0o666)]),
         ("sharedLet", vec![Some(0o640)]),
         ("countedLet", vec![None]),
+        // Each side gives bits the other lacks (0o640 from the variable's
+        // assignments, 0o004): both are read.
+        ("sharedOr", vec![Some(0o644)]),
     ] {
         if bound(owner) != want {
             wrong.push((owner, bound(owner), want));

@@ -556,3 +556,7 @@ export function bump(): void {
 export function countedLet(path: string): void {
   writeFileSync(path, "x", { mode: counted });
 }
+
+export function sharedOr(path: string): void {
+  writeFileSync(path, "x", { mode: sharedMode | 0o004 });
+}
