@@ -74,6 +74,7 @@ target/debug/rustport convert samples/go/invstock --out /tmp/invstock-skel --ske
 TypeScript와 같은 원칙입니다(`docs/convert.md`의 파일 권한).
 - `go/types`로 풀린 `os.WriteFile`, `os.OpenFile`, `os.MkdirAll`, `os.Mkdir`, `os.Create` 호출만 기록합니다.
 - 권한 인자가 리터럴이면 값을, 상수나 변수면 이름을, 그 밖이면 unknown을 기록합니다. unknown이 있으면 모델 호출 전에 멈춥니다.
+- 호출이 함수 리터럴(`func(..) {..}`) 안에 있으면 `in_function_literal`을 적습니다. 응답은 그런 함수에서만 클로저 안에서 `rt_` 쓰기를 부를 수 있습니다(PR #70 리뷰, `docs/convert.md`).
 - "권한 없음"은 권한이 0666으로 고정된 `os.Create`에만 씁니다.
 - 패키지 변수의 초기값이 파일을 쓰면(`var save = func(..) error { return os.WriteFile(..) }`) 그 기록이 그 변수의 자리에 붙습니다. 함수 자리와 같게 응답 검사가 `rt_write_file`을 허용하고 권한을 대조합니다(issue #55).
 - 런타임은 권한 인자를 Go의 `syscallMode`와 같게 시스템에 넘깁니다. 아래 9비트(0o777)와, Go의 `os.ModeSetuid`, `os.ModeSetgid`, `os.ModeSticky`(런타임의 `MODE_SETUID` 등)만 setuid·setgid·sticky 비트가 됩니다. 그래서 `os.WriteFile(p, d, 0o4755)`는 Go처럼 0755 파일을 만듭니다. 대조 표 `go_expected.go`의 `mode.*` 항목이 이것을 Go 1.27.5 결과와 맞춥니다.

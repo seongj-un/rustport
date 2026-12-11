@@ -675,8 +675,11 @@ fn python_file_writes_follow_the_original() {
         "util::write",
         "let _ = py::Path::new(\"d\").rt_mkdir(true, true, Some(0o700 | 0o002)); unreachable!()",
     );
+    // A literal the source does not give is said before the operator (PR
+    // #70 review: every side is read).
     assert!(
-        messages(&answer).contains("rt_mkdir의 권한 인자는 원본 Python 함수가 준 이름 하나"),
+        messages(&answer)
+            .contains("rt_mkdir에 원본 Python 함수가 주지 않은 권한 0o700를 넘겼습니다"),
         "{}",
         messages(&answer)
     );
@@ -987,7 +990,8 @@ fn typescript_modes_are_compared_with_the_frontend_records() {
             names: names.iter().map(|n| n.to_string()).collect(),
             literals: literals.to_vec(),
             parts: parts.iter().map(|n| n.to_string()).collect(),
-            from: vec![],
+            // The names are the function's locals.
+            from: vec!["local".to_string()],
         }),
         in_function_literal: false,
     };
@@ -1044,9 +1048,17 @@ fn typescript_modes_are_compared_with_the_frontend_records() {
             "let dir_mode = 0o755; js::rt_mkdir(path, false, Some(dir_mode)).ok();",
             1,
         ),
+        // A local the frontend could not follow to literals (argv): the
+        // answer computes it its own way, but no literal of its own (PR
+        // #70 review).
         (
             vec![record("mkdirSync", &["perm"], &[], &[])],
             "let perm = 0o755; js::rt_mkdir(path, false, Some(perm)).ok();",
+            1,
+        ),
+        (
+            vec![record("mkdirSync", &["perm"], &[], &[])],
+            "let perm = u32::from_str_radix(path, 8).unwrap(); js::rt_mkdir(path, false, Some(perm)).ok();",
             0,
         ),
         (
@@ -1078,7 +1090,12 @@ fn typescript_modes_are_compared_with_the_frontend_records() {
         (
             vec![file_mode()],
             "js::rt_write_file(path, \"x\", Some(FILE_MODE | 0o002)).ok();",
-            "rt_write_file의 권한 인자는 원본 TypeScript 함수가 준 이름 하나",
+            "rt_write_file에 원본 TypeScript 함수가 주지 않은 권한 0o2를 넘겼습니다",
+        ),
+        (
+            vec![file_mode()],
+            "js::rt_write_file(path, \"x\", Some(FILE_MODE | FILE_MODE)).ok();",
+            "원본이 연산 없이 권한을 주므로 `|`는 받지 않습니다",
         ),
         (
             vec![file_mode()],
@@ -1193,6 +1210,85 @@ fn python_mode_names() {
     assert_eq!(bound["LABEL"].names, ["y".to_string()].into());
 }
 
+/// PR #70 review: Python's permission names are those `mkdir` and
+/// `makedirs` get (and what the source binds those to, one step), not
+/// every word of the source; the names it binds are its parameters and
+/// assignments' targets.
+#[test]
+fn python_mode_keys_and_bound_names() {
+    let source = "def save(d: str, perm: int, size: int = 0) -> None:\n    mode = perm | 0o100\n    os.makedirs(d, mode=mode, exist_ok=True)\n    for i, line in enumerate(rows):\n        print(size, line)\n    with open(d) as f:\n        f.write(\"x\")\n    if mode == 0:\n        cfg.mode = 1\n";
+    let keys = python_mode_keys(source, &["DIR_MODE".to_string()]);
+    for key in ["perm", "mode", "d", "dirmode"] {
+        assert!(keys.contains(key), "{key}: {keys:?}");
+    }
+    for word in ["size", "print", "save", "line", "rows", "cfg"] {
+        assert!(!keys.contains(word), "{word}: {keys:?}");
+    }
+    let bound = python_bound_names(source);
+    let want: BTreeSet<String> = ["d", "perm", "size", "mode", "i", "line", "f"]
+        .iter()
+        .map(|n| n.to_string())
+        .collect();
+    assert_eq!(bound, want);
+    // Python's lambda and nested def are function literals; a def alone
+    // is not.
+    assert!(python_function_literal(
+        "def f(xs):\n    xs.sort(key=lambda x: x)\n"
+    ));
+    assert!(python_function_literal(
+        "def f():\n    def g():\n        pass\n    g()\n"
+    ));
+    assert!(!python_function_literal("@cache\ndef f():\n    return 1\n"));
+}
+
+/// PR #70 review on a Python slot whose source makes a folder with
+/// `mode=PERM`: a name the source does not give the call is refused (no
+/// longer any word of the source), and so is `PERM` bound again; the
+/// source's own local may be bound.
+#[test]
+fn python_permission_names_follow_the_mkdir_call() {
+    let mut s = python_skeleton();
+    let slot = s
+        .slots
+        .iter_mut()
+        .find(|slot| slot.id == "util::write")
+        .unwrap();
+    slot.ts_source = "def write(path: Path, text: str) -> None:\n    mode = PERM\n    path.mkdir(mode=mode)\n    print(text)\n".to_string();
+    for (body, message) in [
+        (
+            "let _ = py::Path::new(\"d\").rt_mkdir(true, true, Some(if true { PERM } else { text })); unreachable!()",
+            "rt_mkdir의 권한 인자 `text`는 원본 Python 함수가 그 호출의 권한으로 쓰는 이름이 아닙니다",
+        ),
+        (
+            "let PERM = 0o777; let _ = py::Path::new(\"d\").rt_mkdir(true, true, Some(PERM)); unreachable!()",
+            "rt_mkdir의 권한 인자 `PERM`를 응답이 다시 묶었습니다",
+        ),
+    ] {
+        let answer = python_answer(&s, "util::write", body);
+        assert!(
+            messages(&answer).contains(message),
+            "{body}: {}",
+            messages(&answer)
+        );
+    }
+    let answer = python_answer(
+        &s,
+        "util::write",
+        "let mode = PERM; let _ = py::Path::new(\"d\").rt_mkdir(true, true, Some(mode)); unreachable!()",
+    );
+    assert!(answer.problems.is_empty(), "{}", messages(&answer));
+}
+
+/// Go's octal literals count with the `0o` ones (a local the frontend
+/// could not follow may be bound to any of them).
+#[test]
+fn source_mode_literals_read_both_octal_forms() {
+    let found: Vec<u64> = source_mode_literals("x := 0644; y := 0o700; z := 10; w := 0; v := 1.05")
+        .into_iter()
+        .collect();
+    assert_eq!(found, [0o644, 0o700]);
+}
+
 #[test]
 fn modes_are_read_from_the_original() {
     let modes = |s: &str| original_modes(s).into_iter().collect::<Vec<_>>();
@@ -1267,7 +1363,7 @@ fn python_open_of_a_project_type_or_module_is_taken() {
             "storage",
             "storage::label",
             None,
-            "type F = File; let g: &F = f; g.name.clone()",
+            "let g: &File = f; g.name.clone()",
         ),
         // A module, function and parameter named `fs` are renamed, so
         // calling them is no `fs::` path.

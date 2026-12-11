@@ -768,9 +768,16 @@ fn answers_are_checked_against_the_records() {
             "js::rt_mkdir(dir, false, Some(0o700)).ok();",
             1,
         ),
+        // PR #70 review: the answer reads it its own way, but binds no
+        // literal of its own to it.
         (
             "argvLocal",
             "let dir_mode = 0o700; js::rt_mkdir(dir, false, Some(dir_mode)).ok();",
+            1,
+        ),
+        (
+            "argvLocal",
+            "let dir_mode = u32::from_str_radix(&js::argv()[3], 8).unwrap(); js::rt_mkdir(dir, false, Some(dir_mode)).ok();",
             0,
         ),
         // An `fs` function taken by a `const`.
@@ -955,6 +962,81 @@ fn answers_are_checked_against_the_records() {
             "js::rt_mkdir(dir, false, Some(m14 as u32)).ok();",
             0,
         ),
+        // PR #70 review: where the original makes the mode with an
+        // operator, the answer may too, with the record's names and
+        // literals only.
+        (
+            "optionDefault",
+            "js::rt_write_file(path, \"x\", Some(o.mode.unwrap_or(0o600))).ok();",
+            0,
+        ),
+        (
+            "optionDefault",
+            "js::rt_write_file(path, \"x\", Some(match o.mode { Some(mode) => mode, None => 0o600 })).ok();",
+            0,
+        ),
+        (
+            "optionDefault",
+            "js::rt_write_file(path, \"x\", Some(if let Some(mode) = o.mode { mode } else { 0o600 })).ok();",
+            0,
+        ),
+        (
+            "optionDefault",
+            "let mode = o.mode.unwrap_or(0o600); js::rt_write_file(path, \"x\", Some(mode)).ok();",
+            0,
+        ),
+        (
+            "optionDefault",
+            "js::rt_write_file(path, \"x\", Some(o.mode.unwrap_or(0o777))).ok();",
+            1,
+        ),
+        (
+            "optionDefault",
+            "js::rt_write_file(path, \"x\", Some(o.mode.unwrap_or(0o600) | 0o002)).ok();",
+            1,
+        ),
+        (
+            "optionDefault",
+            "js::rt_write_file(path, \"x\", Some(match Some(0o777) { Some(mode) => mode, None => 0o600 })).ok();",
+            1,
+        ),
+        (
+            "orMode",
+            "js::rt_mkdir(dir, false, Some(perm | 0o100)).ok();",
+            0,
+        ),
+        (
+            "orMode",
+            "js::rt_mkdir(dir, false, Some((perm as u32) | 0o100)).ok();",
+            0,
+        ),
+        (
+            "orMode",
+            "let mode = perm | 0o100; js::rt_mkdir(dir, false, Some(mode)).ok();",
+            0,
+        ),
+        (
+            "orMode",
+            "js::rt_mkdir(dir, false, Some(perm | 0o100 | 0o002)).ok();",
+            1,
+        ),
+        (
+            "orMode",
+            "let perm = 0o777; js::rt_mkdir(dir, false, Some(perm | 0o100)).ok();",
+            1,
+        ),
+        // A write in a closure, where the original's is in an arrow or a
+        // function expression.
+        (
+            "arrowWrite",
+            "paths.iter().for_each(|p| { js::rt_write_file(p, \"x\", Some(0o600)).ok(); });",
+            0,
+        ),
+        (
+            "functionWrite",
+            "for p in paths { js::rt_write_file(p, \"x\", None).ok(); }",
+            0,
+        ),
     ];
     for (ts_name, body, problems) in cases {
         let (modes, all) = check(ts_name, body);
@@ -979,6 +1061,22 @@ fn answers_are_checked_against_the_records() {
         ),
         "{modes:?}"
     );
+    // PR #70 review: a write the original makes in the function's own
+    // body is not taken in a closure or a nested function (each could be
+    // called again, past the count of calls).
+    for body in [
+        "let w = |p: &str| { js::rt_write_file(p, \"x\", Some(0o600)).ok(); }; w(path); w(\"other\");",
+        "fn w(p: &str) { js::rt_write_file(p, \"x\", Some(0o600)).ok(); } w(path); w(\"other\");",
+        "[path].iter().for_each(|p| { js::rt_write_file(p, \"x\", Some(0o600)).ok(); });",
+    ] {
+        let (_, all) = check("literal", body);
+        assert!(
+            all.iter().any(|m| m.contains(
+                "원본 TypeScript 함수의 파일 쓰기는 함수 리터럴(클로저) 안에 있지 않으므로"
+            )),
+            "{body}: {all:?}"
+        );
+    }
 }
 
 /// PR #70 review: the frontend marks a call in an arrow or a function
