@@ -766,6 +766,134 @@ def path_targets(target, iterable, over_paths):
     return []
 
 
+# Issue #71: the folders `Path.mkdir` makes, with the most permission bits
+# each call can give, for the cap the rules put on the runtime's
+# `rt_mkdir`. The runtime makes files only with Python's fixed 0o666, so
+# folders are the one place a Python program chooses bits. Every call of
+# a method named `mkdir` counts (a project method of that name only widens
+# the cap); `parents` other than `False` adds the 0o777 CPython gives the
+# parents it makes. `bound` is left out when a value is not a number, a
+# module constant bound once to one, or `|`, `^`, `&` and arithmetic of
+# such.
+PATH_MKDIR_DEFAULT = 0o777
+MAX_BOUND_DEPTH = 32
+U32_MAX = 0xFFFFFFFF
+
+
+def const_int(e, constants, depth=0):
+    """The value of an integer expression of literals and `constants`
+    (`0o750`, `DIR_MODE | 0o100`, `0o777 & ~0o022`), else None."""
+    if depth > MAX_BOUND_DEPTH:
+        return None
+    if isinstance(e, ast.Constant):
+        return e.value if type(e.value) is int else None
+    if isinstance(e, ast.Name):
+        return constants.get(e.id)
+    if isinstance(e, ast.UnaryOp) and isinstance(e.op, (ast.USub, ast.UAdd, ast.Invert)):
+        v = const_int(e.operand, constants, depth + 1)
+        if v is None:
+            return None
+        return -v if isinstance(e.op, ast.USub) else v if isinstance(e.op, ast.UAdd) else ~v
+    if isinstance(e, ast.BinOp):
+        a = const_int(e.left, constants, depth + 1)
+        b = None if a is None else const_int(e.right, constants, depth + 1)
+        if b is None:
+            return None
+        ops = {
+            ast.Add: lambda: a + b, ast.Sub: lambda: a - b, ast.Mult: lambda: a * b,
+            ast.BitOr: lambda: a | b, ast.BitAnd: lambda: a & b, ast.BitXor: lambda: a ^ b,
+            ast.RShift: lambda: a >> b if b >= 0 else None,
+            ast.LShift: lambda: a << b if 0 <= b <= 64 else None,
+        }
+        op = ops.get(type(e.op))
+        return None if op is None else op()
+    return None
+
+
+def mode_bound(e, constants, depth=0):
+    """The most bits the mode `e` can have, or None."""
+    if depth > MAX_BOUND_DEPTH:
+        return None
+    exact = const_int(e, constants, depth)
+    if exact is not None:
+        return exact if 0 <= exact <= U32_MAX else None
+    if isinstance(e, ast.BinOp) and isinstance(e.op, (ast.BitOr, ast.BitXor, ast.BitAnd)):
+        a = mode_bound(e.left, constants, depth + 1)
+        b = mode_bound(e.right, constants, depth + 1)
+        if isinstance(e.op, ast.BitAnd):
+            # a & b has no bit either side lacks.
+            if a is not None and b is not None:
+                return a & b
+            return a if a is not None else b
+        return None if a is None or b is None else a | b
+    if isinstance(e, ast.IfExp):
+        a = mode_bound(e.body, constants, depth + 1)
+        b = mode_bound(e.orelse, constants, depth + 1)
+        return None if a is None or b is None else a | b
+    return None
+
+
+def module_int_constants(tree):
+    """Names the module binds once, at its top level, to an integer
+    expression, and never binds or deletes anywhere else (a function's
+    `global` assignment, a loop, `:=`)."""
+    stores = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            stores[node.id] = stores.get(node.id, 0) + 1
+        elif isinstance(node, (ast.Global, ast.Nonlocal)):
+            for name in node.names:
+                stores[name] = stores.get(name, 0) + 1
+    constants = {}
+    for node in tree.body:
+        target = value = None
+        if isinstance(node, ast.Assign) and len(node.targets) == 1:
+            target, value = node.targets[0], node.value
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            target, value = node.target, node.value
+        if isinstance(target, ast.Name) and stores.get(target.id) == 1:
+            v = const_int(value, constants)
+            if v is not None:
+                constants[target.id] = v
+    return constants
+
+
+def folder_modes(tree):
+    """The `file_modes` records of a module: every `x.mkdir(...)` call in
+    it, with `bound` where every value of its mode is known."""
+    constants = module_int_constants(tree)
+    records = []
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "mkdir"):
+            continue
+        mode = parents = None
+        opaque = False
+        for i, a in enumerate(node.args):
+            if isinstance(a, ast.Starred):
+                opaque = True
+            elif i == 0:
+                mode = a
+            elif i == 1:
+                parents = a
+        for k in node.keywords:
+            if k.arg is None:
+                opaque = True
+            elif k.arg == "mode":
+                mode = k.value
+            elif k.arg == "parents":
+                parents = k.value
+        options = None if mode is None else " ".join(ast.unparse(mode).split())[:120]
+        record = {"call": "Path.mkdir", "line": node.lineno, "options": options, "mode": None}
+        bound = None if opaque else PATH_MKDIR_DEFAULT if mode is None else mode_bound(mode, constants)
+        if bound is not None and parents is not None and not (isinstance(parents, ast.Constant) and parents.value is False):
+            bound |= PATH_MKDIR_DEFAULT
+        if bound is not None:
+            record["bound"] = bound
+        records.append(record)
+    records.sort(key=lambda r: r["line"])
+    return records
+
+
 class Program:
     def __init__(self, root):
         self.root = root
@@ -1925,6 +2053,11 @@ class Extractor:
                 module["statements"].append(snippet(rel, lines, node))
         self.top_level_file_operations(rel, body, scope)
         program.check_regex_outside_units(rel, scope)
+        # Issue #71: for the rules' cap on `rt_mkdir`, the whole module's
+        # calls (the answer check reads Python's writes from the source).
+        modes = folder_modes(tree)
+        if modes:
+            module["file_modes"] = modes
         return module
 
     def top_level_file_operations(self, rel, body, scope):

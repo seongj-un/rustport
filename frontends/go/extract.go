@@ -57,6 +57,12 @@ type extractor struct {
 	constOf        map[*types.Var]*Const
 	// pkgUses indexes every use of a package variable (pkgVarFlags).
 	pkgUses map[*types.Var][]pkgVarUse
+	// bounds holds what the permission bounds of the file modes read
+	// (issue #71, modebound.go), built at first use.
+	bounds bounds
+	// sources holds the mode sources of locals, read once per depth
+	// (analyze.go modeSource).
+	sources sourceMemo
 }
 
 func extract(src, goroot string) (*Program, error) {

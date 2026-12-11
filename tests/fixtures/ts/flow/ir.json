@@ -87,7 +87,8 @@
               "call": "writeFileSync",
               "line": 10,
               "options": null,
-              "mode": null
+              "mode": null,
+              "bound": 438
             }
           ]
         }

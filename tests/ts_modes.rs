@@ -183,6 +183,11 @@ fn the_frontend_records_where_each_mode_comes_from() {
         ("orMode", "names= literals=0o100 parts=perm"),
         ("arrowWrite", "names= literals=0o600 parts="),
         ("functionWrite", "none"),
+        // Issue #71's bound shapes (their bounds are checked below).
+        ("computedConstant", "names= literals=0o22,0o777 parts="),
+        ("maybeMode", "names= literals=0o600 parts=secret"),
+        ("sharedLet", "names=sharedMode literals=0o600,0o640 parts="),
+        ("countedLet", "names=counted literals=0o600 parts="),
     ];
     let got: Vec<(String, String)> = records()
         .into_iter()
@@ -1099,6 +1104,118 @@ fn calls_in_function_literals_are_marked() {
             ("functionWrite".to_string(), true),
         ]
     );
+}
+
+/// Issue #71: the most bits each call can give, for the runtime's cap.
+/// Literals, constants, constant expressions, branches (a branch without
+/// a mode gives the default), object literals and the module's plain
+/// variables are followed, with every assignment in their file; none for a
+/// parameter, a member, a call, an options object passed by name, a
+/// variable that `++` changes.
+#[test]
+fn the_frontend_records_the_most_bits_each_call_can_give() {
+    let mut got: Vec<(String, Option<u64>)> = Vec::new();
+    for (owner, record) in records() {
+        got.push((owner, record.bound));
+    }
+    let bound = |owner: &str| -> Vec<Option<u64>> {
+        got.iter()
+            .filter(|(o, _)| o == owner)
+            .map(|(_, b)| *b)
+            .collect()
+    };
+    let mut wrong = Vec::new();
+    for (owner, want) in [
+        ("modes.ts", vec![Some(0o700)]),
+        ("localNumber", vec![Some(0o700)]),
+        ("conditionalObject", vec![None]),
+        ("parameter", vec![None]),
+        ("member", vec![None]),
+        ("memberOption", vec![None]),
+        ("conditionalMode", vec![Some(0o644)]),
+        ("boundLiteral", vec![Some(0o600)]),
+        ("literal", vec![Some(0o600)]),
+        ("numberMode", vec![Some(0o700)]),
+        ("stringMode", vec![Some(0o700)]),
+        ("conditionalParameter", vec![None]),
+        ("reassigned", vec![Some(0o600)]),
+        ("flagOptions", vec![Some(0o666)]),
+        ("recursiveOptions", vec![Some(0o777)]),
+        ("twoCalls", vec![Some(0o600), Some(0o700)]),
+        ("constantName", vec![Some(0o640)]),
+        ("boundConstant", vec![Some(0o600)]),
+        ("constantOptions", vec![None]),
+        ("made", vec![None]),
+        ("Store.save", vec![Some(0o600)]),
+        // `mkdirSync(dir, { recursive: true })`: a folder's default.
+        ("noOptions", vec![Some(0o777)]),
+        ("argvMode", vec![None]),
+        ("optionDefault", vec![None]),
+        ("orMode", vec![None]),
+        ("spreadArgs", vec![None]),
+        ("computedConstant", vec![Some(0o755)]),
+        ("maybeMode", vec![Some(0o666)]),
+        ("sharedLet", vec![Some(0o640)]),
+        ("countedLet", vec![None]),
+    ] {
+        if bound(owner) != want {
+            wrong.push((owner, bound(owner), want));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+    // A call that may not be fs's has none.
+    assert_eq!(bound("anyMember"), [None]);
+}
+
+/// Issue #71 at the worst shapes, n = 2000: one variable assigned 2000
+/// times, a chain of 2000 constants, 2000 calls naming one variable. Each
+/// name is read once.
+#[test]
+fn mode_bounds_read_in_seconds() {
+    let n = 2000;
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    let mut text =
+        String::from("import { writeFileSync } from \"node:fs\";\n\nconst c0 = 0o600;\n");
+    for i in 1..n {
+        text.push_str(&format!("const c{i} = c{};\n", i - 1));
+    }
+    text.push_str("let m = 0o600;\nexport function grow(k: number): void {\n");
+    for _ in 0..n {
+        text.push_str("  if (k > 1) m = m | 0o040;\n");
+    }
+    text.push_str("}\nexport function chained(p: string): void {\n");
+    text.push_str(&format!(
+        "  writeFileSync(p, \"x\", {{ mode: c{} }});\n",
+        n - 1
+    ));
+    text.push_str("}\nexport function many(p: string): void {\n");
+    for _ in 0..n {
+        text.push_str("  writeFileSync(p, \"x\", { mode: m });\n");
+    }
+    text.push_str("}\n");
+    std::fs::write(src.join("main.ts"), text).unwrap();
+    let started = std::time::Instant::now();
+    let program = extract_ts(&src).unwrap();
+    let took = started.elapsed();
+    assert!(took.as_secs() < 60, "{took:?}");
+    let bounds = |name: &str| -> BTreeSet<Option<u64>> {
+        program.modules[0]
+            .items
+            .iter()
+            .find_map(|i| match i {
+                Item::Function(f) if f.name == name => {
+                    Some(f.file_modes.iter().map(|r| r.bound).collect())
+                }
+                _ => None,
+            })
+            .unwrap()
+    };
+    // Past the depth the frontend follows, a chain has no bound; a name
+    // assigned from itself has none either.
+    assert_eq!(bounds("chained"), BTreeSet::from([None]));
+    assert_eq!(bounds("many"), BTreeSet::from([None]));
 }
 
 /// Issue #45: a mode the frontend cannot follow, and an `fs` function not

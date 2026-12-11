@@ -527,3 +527,32 @@ export function functionWrite(paths: string[]): void {
     writeFileSync(p, "x");
   });
 }
+
+// Issue #71: the most bits a call can give. A constant expression, a
+// branch with no mode (the default), a module variable another function
+// assigns, one another function increments.
+export function computedConstant(dir: string): void {
+  mkdirSync(dir, 0o777 & ~0o022);
+}
+
+export function maybeMode(path: string, secret: boolean): void {
+  writeFileSync(path, "x", { mode: secret ? 0o600 : undefined });
+}
+
+let sharedMode = 0o600;
+export function widen(): void {
+  sharedMode = 0o640;
+}
+
+export function sharedLet(path: string): void {
+  writeFileSync(path, "x", { mode: sharedMode });
+}
+
+let counted = 0o600;
+export function bump(): void {
+  counted++;
+}
+
+export function countedLet(path: string): void {
+  writeFileSync(path, "x", { mode: counted });
+}

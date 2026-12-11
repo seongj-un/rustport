@@ -994,6 +994,7 @@ fn typescript_modes_are_compared_with_the_frontend_records() {
             from: vec!["local".to_string()],
         }),
         in_function_literal: false,
+        bound: None,
     };
     let none = ir::FileMode {
         call: "writeFileSync".to_string(),
@@ -1001,6 +1002,7 @@ fn typescript_modes_are_compared_with_the_frontend_records() {
         options: Some("enc".to_string()),
         mode: None,
         in_function_literal: false,
+        bound: Some(0o666),
     };
     let with = |records: Vec<ir::FileMode>| {
         let mut program = Program::from_json(PROGRAM).unwrap();
@@ -1176,6 +1178,7 @@ fn typescript_modes_are_compared_with_the_frontend_records() {
             from: vec!["unknown".to_string()],
         }),
         in_function_literal: false,
+        bound: None,
     };
     let answer = read_with(
         &with(vec![unknown]),
