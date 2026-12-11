@@ -1004,6 +1004,103 @@ fn the_reference_partial_conversion_passes_every_case() {
     assert_eq!(tree(&dupfind()), before, "a run changed the sample");
 }
 
+/// The classes and methods `partial_facts.py` reads for 5A-py2, on worst
+/// shapes of 2000 and 8000 (n=8000 must take less than four times n=2000
+/// plus a second): a chain of dataclasses each calling the previous one's
+/// method through a field, a method name 2000 classes define and 2000
+/// functions call, a dataclass of 2000 fields each of another class (the
+/// classes near it are cut at 64, so its users' methods are not known),
+/// and a parameter annotated with a union of 300 classes.
+#[test]
+fn facts_read_records_and_methods_of_2000_in_time() {
+    let mut took = Vec::new();
+    for n in [2000usize, 8000] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        let mut chain = String::from(
+            "from dataclasses import dataclass\n\n\n@dataclass(frozen=True)\nclass C0:\n    v: int\n\n    def m(self) -> int:\n        return self.v\n",
+        );
+        for i in 1..n {
+            chain.push_str(&format!(
+                "\n\n@dataclass(frozen=True)\nclass C{i}:\n    prev: C{}\n    v: int\n\n    def m(self) -> int:\n        return self.prev.m() + self.v\n",
+                i - 1
+            ));
+        }
+        let mut same = String::new();
+        for i in 0..n {
+            same.push_str(&format!(
+                "class K{i}:\n    def run(self) -> int:\n        return {i}\n\n\n"
+            ));
+        }
+        for i in 0..n {
+            same.push_str(&format!(
+                "def use{i}(x: K{i}) -> int:\n    return x.run()\n\n\n"
+            ));
+        }
+        same.push_str("def untyped(x) -> int:\n    return x.run()\n\n\n");
+        // 300 classes, past the 256 method checks (a union of thousands
+        // nests deeper than Python's own AST builder goes).
+        let union: Vec<String> = (0..300).map(|i| format!("K{i}")).collect();
+        same.push_str(&format!(
+            "def any_of(x: {}) -> int:\n    return x.run()\n\n\n@dataclass\nclass Big:\n",
+            union.join(" | ")
+        ));
+        for i in 0..n {
+            same.push_str(&format!("    f{i}: K{i}\n"));
+        }
+        same.push_str("\n\ndef wide(b: Big) -> int:\n    return b.f0.run()\n");
+        write(&src.join("chain.py"), &chain);
+        write(
+            &src.join("same.py"),
+            &format!("from dataclasses import dataclass\n\n\n{same}"),
+        );
+        let mut fastest = f64::MAX;
+        for _ in 0..2 {
+            let started = Instant::now();
+            let facts = rustport::partial::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+            let elapsed = started.elapsed();
+            assert!(elapsed.as_secs() < 60, "n={n}: {elapsed:?}");
+            let function = |id: &str| {
+                facts
+                    .functions
+                    .iter()
+                    .find(|f| f.id == id)
+                    .unwrap_or_else(|| panic!("{id}"))
+            };
+            let last = function(&format!("chain.py:C{}.m", n - 1));
+            assert_eq!(
+                last.owner.as_deref(),
+                Some(&*format!("chain.py:C{}", n - 1))
+            );
+            assert_eq!(last.method_kind.as_deref(), Some("method"));
+            assert!(
+                last.calls.contains(&format!("chain.py:C{}.m", n - 2)),
+                "{:?}",
+                last.calls
+            );
+            assert!(!last.methods_unresolved);
+            let used = function(&format!("same.py:use{}", n - 1));
+            assert_eq!(used.calls, [format!("same.py:K{}.run", n - 1)]);
+            assert!(!used.methods_unresolved);
+            assert!(function("same.py:untyped").calls.is_empty());
+            assert!(function("same.py:any_of").methods_unresolved);
+            assert!(function("same.py:wide").methods_unresolved);
+            let class = |id: &str| facts.classes.iter().find(|c| c.id == id).unwrap();
+            assert!(class(&format!("chain.py:C{}", n - 1)).is_record());
+            assert_eq!(class("same.py:Big").fields.len(), n);
+            assert!(!class("same.py:K0").is_record());
+            fastest = fastest.min(elapsed.as_secs_f64());
+        }
+        took.push(fastest);
+    }
+    assert!(
+        took[1] < 4.0 * took[0] + 1.0,
+        "n=2000 {:.2}s, n=8000 {:.2}s",
+        took[0],
+        took[1]
+    );
+}
+
 /// The worst shapes of 2000 for `suggest`: a call chain (every bundle
 /// walks the rest, capped), the same chain ending in I/O (the reason
 /// spreads 2000 deep), one name called 2000 times and by 2000 functions,

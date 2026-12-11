@@ -60,6 +60,51 @@ IMPORT_IO_FUNCTIONS = frozenset({("sys", "exit"), ("os", "_exit"), ("os", "syste
 IMPORT_IO_METHODS = frozenset({"read", "readline", "readlines", "write", "writelines", "read_text",
                                "write_text", "read_bytes", "write_bytes", "parse_args"})
 
+# `@dataclass(...)` options the rules read (constants only).
+DATACLASS_OPTIONS = frozenset({"init", "repr", "eq", "order", "unsafe_hash", "frozen", "match_args",
+                               "kw_only", "slots", "weakref_slot"})
+# Methods that change how an instance is made, stored, read or copied: an
+# instance of a class with one is not its fields alone, so it does not
+# cross the boundary as them.
+INSTANCE_HOOKS = frozenset({"__init__", "__post_init__", "__new__", "__setattr__", "__delattr__",
+                            "__getattr__", "__getattribute__", "__init_subclass__", "__set_name__",
+                            "__getstate__", "__setstate__", "__reduce__", "__reduce_ex__", "__copy__",
+                            "__deepcopy__"})
+# Longest string annotation read as a type (`"Point"`).
+MAX_STRING_ANNOTATION = 200
+# A class and the classes its fields name, at most (`Facts.near`).
+MAX_NEAR_CLASSES = 64
+# Method lookups for one function's attribute names (`Facts.method_calls`):
+# past them its methods are not known, and suggest leaves it out. 2000
+# classes with a method of one name, each called, stay linear.
+MAX_METHOD_CHECKS = 256
+
+
+def method_kind(func):
+    """`method`, `static`, `class`, `property` or `setter` (a property's
+    setter or deleter) by the method's decorators."""
+    kind = "method"
+    for d in func.decorator_list:
+        if isinstance(d, ast.Name) and d.id in ("staticmethod", "classmethod", "property"):
+            kind = {"staticmethod": "static", "classmethod": "class", "property": "property"}[d.id]
+        elif isinstance(d, ast.Attribute) and d.attr in ("setter", "deleter", "getter"):
+            kind = "setter"
+    return kind
+
+
+def annotation_head(node):
+    """The last name of an annotation's outer type: `ClassVar` for
+    `typing.ClassVar[int]` or `"ClassVar[int]"`."""
+    if isinstance(node, ast.Subscript):
+        node = node.value
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        return node.attr
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value.split("[")[0].strip().split(".")[-1]
+    return None
+
 
 def module_of(rel):
     """`a/b.py` is `a.b`, `a/__init__.py` is `a`."""
@@ -333,6 +378,214 @@ class Facts:
         self.modules = {rel: Module(project, rel, tree) for rel, tree in project.files.items()}
         # (rel, name) of module state some code changes.
         self.changed_state = set()
+        # (rel, class) -> {method name: kind}, for the module-level classes:
+        # one table, so resolving `self.m()` or `Point.m()` is a lookup.
+        self.class_methods = {}
+        # method name -> the classes defining it, [(rel, class)].
+        self.methods_by_name = {}
+        for rel, module in self.modules.items():
+            for name, node in module.classes.items():
+                methods = {m.name: method_kind(m) for m in node.body
+                           if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef))}
+                self.class_methods[(rel, name)] = methods
+                for method in methods:
+                    self.methods_by_name.setdefault(method, []).append((rel, name))
+        # (rel, class) -> the class and the classes its field annotations
+        # name (`points: list[Point]`), made when first asked; the classes
+        # with more than MAX_NEAR_CLASSES of them.
+        self.near_classes = {}
+        self.near_cut = set()
+
+    def near(self, owner):
+        """`owner` and the project classes its fields' annotations name, at
+        most MAX_NEAR_CLASSES (one level: a field's own fields are not
+        followed)."""
+        found = self.near_classes.get(owner)
+        if found is not None:
+            return found
+        found = {owner}
+        module = self.modules.get(owner[0])
+        node = module.classes.get(owner[1]) if module else None
+        for member in node.body if node is not None else ():
+            if not isinstance(member, ast.AnnAssign):
+                continue
+            if len(found) >= MAX_NEAR_CLASSES:
+                # The rest is not read: what its methods call is not known.
+                self.near_cut.add(owner)
+                break
+            found |= self.annotation_classes(module, member.annotation)
+        self.near_classes[owner] = found
+        return found
+
+    def annotation_classes(self, module, annotation):
+        """Every project class an annotation names anywhere in it
+        (`list[Point]`, `dict[str, "Pair"]`)."""
+        found = set()
+        if annotation is None:
+            return found
+        for part in ast.walk(annotation):
+            if isinstance(part, (ast.Name, ast.Attribute, ast.Constant)):
+                cls = self.annotated_class(module, part)
+                if cls is not None:
+                    found.add(cls)
+        return found
+
+    def method_calls(self, seeds, attrs):
+        """The methods a function may call or read (`x.m(..)`, `x.prop`):
+        every attribute name it uses that is a method of a class near one
+        of `seeds` (its own class, its parameters' and return's annotated
+        classes, `near`), as ids; and whether it ran out of
+        MAX_METHOD_CHECKS looking (then the answer is incomplete)."""
+        reach = set()
+        for seed in seeds:
+            reach |= self.near(seed)
+        cut = any(owner in self.near_cut for owner in seeds)
+        out = set()
+        # The cheaper way round: each near class's methods by the names
+        # used, or each name's classes kept if near. Past MAX_METHOD_CHECKS
+        # either way, the methods are not known.
+        by_class = len(reach) * len(attrs)
+        by_name = 0
+        for attr in attrs:
+            by_name += len(self.methods_by_name.get(attr, ()))
+            if by_name > MAX_METHOD_CHECKS:
+                break
+        if min(by_class, by_name) > MAX_METHOD_CHECKS:
+            return out, True
+        if by_class <= by_name:
+            for owner in reach:
+                methods = self.class_methods.get(owner, {})
+                for attr in attrs:
+                    if attr in methods:
+                        out.add(f"{owner[0]}:{owner[1]}.{attr}")
+        else:
+            for attr in attrs:
+                for owner in self.methods_by_name.get(attr, ()):
+                    if owner in reach:
+                        out.add(f"{owner[0]}:{owner[1]}.{attr}")
+        return out, cut
+
+    def method_of(self, owner, name):
+        """The id of method `name` of class `owner` ((rel, class)), or
+        None."""
+        methods = self.class_methods.get(owner)
+        if methods is None or name not in methods:
+            return None
+        return f"{owner[0]}:{owner[1]}.{name}"
+
+    def annotated_class(self, module, annotation):
+        """The project class (rel, name) an annotation names: `Point`,
+        `geom.Point`, `"Point"`, `Point | None`; else None."""
+        if annotation is None:
+            return None
+        if isinstance(annotation, ast.Constant) and isinstance(annotation.value, str) \
+                and len(annotation.value) <= MAX_STRING_ANNOTATION:
+            try:
+                annotation = ast.parse(annotation.value, mode="eval").body
+            except SyntaxError:
+                return None
+        # `A | None` (either way round): the one side that is not None. A
+        # longer union names no single class. Read without recursion.
+        if isinstance(annotation, ast.BinOp) and isinstance(annotation.op, ast.BitOr):
+            sides = [s for s in (annotation.left, annotation.right)
+                     if not (isinstance(s, ast.Constant) and s.value is None)]
+            if len(sides) != 1 or isinstance(sides[0], ast.BinOp):
+                return None
+            annotation = sides[0]
+        chain = dotted_chain(annotation)
+        if chain is None:
+            return None
+        found, used = self.resolve_chain(module, chain[0], chain[1])
+        if found and found[0] == "class" and used == len(chain[1]):
+            return (found[1], found[2])
+        return None
+
+    def outside_name(self, module, node):
+        """(module, name) when `node` names what an outside module defines:
+        `dataclass` after `from dataclasses import dataclass`,
+        `dataclasses.dataclass`, `typing.NamedTuple`; else None."""
+        if isinstance(node, ast.Name):
+            if node.id in module.functions or node.id in module.classes or node.id in module.state:
+                return None
+            found = module.imported.get(node.id)
+            return found if found and found[1] is not None else None
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) \
+                and node.value.id not in module.state:
+            found = module.imported.get(node.value.id)
+            if found and found[1] is None:
+                return (found[0], node.attr)
+        return None
+
+    def classes(self):
+        """One record per module-level class (`class_record`)."""
+        out = []
+        for rel in sorted(self.modules):
+            module = self.modules[rel]
+            for node in self.project.files[rel].body:
+                if isinstance(node, ast.ClassDef):
+                    out.append(self.class_record(module, node))
+        return out
+
+    def class_record(self, module, node):
+        """Whether the instances of a class are their fields alone, so the
+        boundary can make them again from the fields (`kind` `dataclass` or
+        `named_tuple` with no `why_not`), and its fields in order. Rust
+        checks the fields' types (`src/partial/suggest.rs`)."""
+        why = []
+        kind = "class"
+        options = {}
+        decorators = node.decorator_list
+        dataclass = [d for d in decorators
+                     if self.outside_name(module, d.func if isinstance(d, ast.Call) else d)
+                     == ("dataclasses", "dataclass")]
+        named = len(node.bases) == 1 \
+            and self.outside_name(module, node.bases[0]) == ("typing", "NamedTuple")
+        if dataclass and len(decorators) == 1 and not node.bases:
+            kind = "dataclass"
+            call = dataclass[0]
+            if isinstance(call, ast.Call):
+                if call.args:
+                    why.append("dataclass(...)에 위치 인자가 있습니다")
+                for kw in call.keywords:
+                    if kw.arg not in DATACLASS_OPTIONS or not isinstance(kw.value, ast.Constant):
+                        why.append(f"읽지 못한 dataclass 옵션이 있습니다: {kw.arg or '**'}")
+                    else:
+                        options[kw.arg] = kw.value.value
+            if options.get("eq") is False:
+                why.append("eq=False: 인스턴스를 필드가 아니라 정체성으로 비교합니다")
+        elif named and not decorators:
+            kind = "named_tuple"
+        elif dataclass or named:
+            why.append("dataclass나 NamedTuple에 상속이나 다른 데코레이터가 함께 있습니다")
+        else:
+            why.append("dataclass나 NamedTuple이 아닙니다")
+        if node.keywords:
+            why.append("클래스 키워드 인자(metaclass 등)가 있습니다")
+        fields = []
+        for member in node.body:
+            if isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)) and member.name in INSTANCE_HOOKS:
+                why.append(f"인스턴스를 만들거나 읽는 방식을 바꾸는 메서드가 있습니다: {member.name}")
+            elif isinstance(member, ast.AnnAssign) and isinstance(member.target, ast.Name):
+                head = annotation_head(member.annotation)
+                if head == "ClassVar":
+                    continue
+                if head == "InitVar":
+                    why.append(f"InitVar 필드가 있습니다: {member.target.id}")
+                    continue
+                fields.append(member.target.id)
+            elif isinstance(member, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "__slots__"
+                                                        for t in member.targets):
+                why.append("__slots__를 직접 정합니다")
+        return {
+            "id": f"{module.rel}:{node.name}",
+            "file": module.rel,
+            "name": node.name,
+            "line": node.lineno,
+            "kind": kind,
+            "options": options,
+            "fields": fields,
+            "why_not": why,
+        }
 
     def resolve_chain(self, module, root, attrs):
         """What `root.attrs...` names in `module`: ("function", rel, name),
@@ -546,14 +799,25 @@ class Facts:
             module = self.modules[rel]
             for node in self.project.files[rel].body:
                 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    out.append(self.function(module, node, node.name, False))
+                    out.append(self.function(module, node, node.name, None))
                 elif isinstance(node, ast.ClassDef):
-                    for child in node.body:
-                        if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                            out.append(self.function(module, child, f"{node.name}.{child.name}", True))
+                    defs = [c for c in node.body if isinstance(c, (ast.FunctionDef, ast.AsyncFunctionDef))]
+                    counts = {}
+                    for child in defs:
+                        counts[child.name] = counts.get(child.name, 0) + 1
+                    for child in defs:
+                        record = self.function(module, child, f"{node.name}.{child.name}", (rel, node.name))
+                        # Two definitions of one name (a property and its
+                        # setter): one id, so neither is moved.
+                        record["duplicate"] = counts[child.name] > 1
+                        out.append(record)
         return out
 
-    def function(self, module, func, qualname, method):
+    def function(self, module, func, qualname, owner):
+        """One function's record; `owner` is the (rel, class) of a method,
+        None for a module-level function."""
+        method = owner is not None
+        kind = method_kind(func) if method else None
         code_line = min([func.lineno] + [d.lineno for d in func.decorator_list])
         params = []
         args = func.args
@@ -580,14 +844,26 @@ class Facts:
         immutable = {a.arg for a in args.posonlyargs + args.args + args.kwonlyargs
                      if immutable_hint(a.annotation)}
         declared, local = scope_names(func)
-        nested = generator = False
+        nested = generator = mutates_self = False
         calls, classes, external, builtins_used = set(), set(), set(), set()
         reads_state, writes_state, mutated = set(), set(), set()
         for name in declared:
             writes_state.add(f"{module.rel}:{name}")
+        # The method's own object (`self`; a class method's `cls`), and the
+        # classes whose methods it may call: its own, and those its
+        # parameters and return are annotated with (`method_calls`).
+        own = params[0]["name"] if method and kind != "static" and params \
+            and params[0]["kind"] == "positional" else None
+        seeds = {owner} if method else set()
+        for a in args.posonlyargs + args.args + args.kwonlyargs:
+            seeds |= self.annotation_classes(module, a.annotation)
+        seeds |= self.annotation_classes(module, func.returns)
+        attrs = set()
         seen = set()
         for stmt in func.body:
             for node in ast.walk(stmt):
+                if isinstance(node, ast.Attribute):
+                    attrs.add(node.attr)
                 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)):
                     nested = True
                 elif isinstance(node, (ast.Yield, ast.YieldFrom)):
@@ -602,6 +878,10 @@ class Facts:
                     if isinstance(root, ast.Name) and root.id in param_names \
                             and (receiver or not isinstance(target, ast.Name)):
                         mutated.add(root.id)
+                    elif own is not None and kind != "class" and isinstance(root, ast.Name) \
+                            and root.id == own and (receiver or not isinstance(target, ast.Name)):
+                        # `self.x = ..`, `self.items.append(..)`.
+                        mutates_self = True
                     found = self.changed_through(module, target, receiver, local)
                     if found:
                         writes_state.add(f"{found[0]}:{found[1]}")
@@ -619,6 +899,11 @@ class Facts:
                         calls.add(f"{found[1]}:{found[2]}")
                     elif found[0] == "class":
                         classes.add(f"{found[1]}:{found[2]}")
+                        # `Point.parse(..)`: a static or class method.
+                        if used < len(chain[1]):
+                            named = self.method_of((found[1], found[2]), chain[1][used])
+                            if named is not None:
+                                calls.add(named)
                     elif found[0] == "external":
                         external.add(found[1])
                     elif found[0] == "state":
@@ -647,6 +932,8 @@ class Facts:
                         external.add(found[1])
                     elif found[0] == "class":
                         classes.add(f"{found[1]}:{found[2]}")
+        found, unresolved = self.method_calls(seeds, attrs)
+        calls |= found
         return {
             "id": f"{module.rel}:{qualname}",
             "file": module.rel,
@@ -672,6 +959,14 @@ class Facts:
             "writes_state": sorted(writes_state),
             "mutated_params": sorted(mutated),
             "return_shapes": return_shapes(func),
+            # A method: its class's id, `method`, `static`, `class`,
+            # `property` or `setter`, a name Python mangles (`__x`), and
+            # whether it changes its own object.
+            "owner": f"{owner[0]}:{owner[1]}" if method else None,
+            "method_kind": kind,
+            "mangled": method and func.name.startswith("__") and not func.name.endswith("__"),
+            "mutates_self": mutates_self,
+            "methods_unresolved": unresolved,
         }
 
 
@@ -723,6 +1018,7 @@ def main(argv):
         "runs_at_import": {rel: line for rel, tree in sorted(project.files.items())
                            if (line := facts.runs_at_import(facts.modules[rel], tree.body)) is not None},
         "functions": functions,
+        "classes": facts.classes(),
         "errors": project.errors,
     }
     json.dump(out, sys.stdout, sort_keys=True)

@@ -48,7 +48,39 @@ pub struct Facts {
     #[serde(default)]
     pub runs_at_import: BTreeMap<String, u32>,
     pub functions: Vec<FunctionFacts>,
+    /// Every module-level class.
+    #[serde(default)]
+    pub classes: Vec<ClassFacts>,
     pub errors: Vec<String>,
+}
+
+/// One module-level class, as `partial_facts.py` reads it: whether its
+/// instances are their fields alone (a dataclass or a NamedTuple the
+/// boundary can make again from them).
+#[derive(Debug, Clone, Deserialize)]
+pub struct ClassFacts {
+    /// `geom.py:Point`.
+    pub id: String,
+    pub file: String,
+    pub name: String,
+    pub line: u32,
+    /// `dataclass`, `named_tuple` or `class`.
+    pub kind: String,
+    /// The `@dataclass(...)` options (`frozen`, `slots`, ...).
+    #[serde(default)]
+    pub options: BTreeMap<String, serde_json::Value>,
+    /// The fields, in order (dataclass fields, NamedTuple fields).
+    pub fields: Vec<String>,
+    /// Why its instances are not their fields alone; empty for a record.
+    pub why_not: Vec<String>,
+}
+
+impl ClassFacts {
+    /// A dataclass or NamedTuple with nothing against it (its fields'
+    /// types are checked against the core struct: `records`).
+    pub fn is_record(&self) -> bool {
+        matches!(self.kind.as_str(), "dataclass" | "named_tuple") && self.why_not.is_empty()
+    }
 }
 
 /// One function, as `partial_facts.py` reads it.
@@ -89,6 +121,26 @@ pub struct FunctionFacts {
     /// ...]`, `frozenset`).
     #[serde(default)]
     pub return_shapes: Vec<String>,
+    /// A method's class (`geom.py:Point`); None for a module-level
+    /// function.
+    #[serde(default)]
+    pub owner: Option<String>,
+    /// A method's kind: `method`, `static`, `class`, `property` or
+    /// `setter` (a property's setter or deleter).
+    #[serde(default)]
+    pub method_kind: Option<String>,
+    /// A method name Python mangles (`__x`).
+    #[serde(default)]
+    pub mangled: bool,
+    /// Its class defines the name twice (a property and its setter).
+    #[serde(default)]
+    pub duplicate: bool,
+    /// The method changes its own object (`self.x = ..`).
+    #[serde(default)]
+    pub mutates_self: bool,
+    /// The methods it calls could not all be told (`calls` may miss some).
+    #[serde(default)]
+    pub methods_unresolved: bool,
 }
 
 /// A parameter: `positional`, `keyword_only`, `var_positional` or
