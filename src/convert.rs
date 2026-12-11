@@ -374,13 +374,24 @@ pub fn convert(options: &ConvertOptions) -> Result<bool, Error> {
     } else {
         Vec::new()
     };
+    // The lists with another language's reason (the C runtime's standard
+    // functions, TypeScript's UTC-only `Date`) stay empty for Go: its
+    // entries of those kinds are in `go` already, with the Go reason, and
+    // each line is listed once (issue #76).
+    let not_go = |prefix: &str| -> Vec<String> {
+        if input.program.lang == "go" {
+            Vec::new()
+        } else {
+            listed(prefix)
+        }
+    };
     let outside = Outside {
         files: listed(ir::FILE_OPERATION_OUTSIDE_V1),
         file_modes: listed(ir::FILE_MODE_UNKNOWN),
-        local_time: listed(ir::LOCAL_TIME_OUTSIDE_V1),
-        std_functions: listed(ir::STD_FUNCTION_OUTSIDE_V1),
-        regex: listed(ir::REGEX_OUTSIDE_V1),
-        locale: listed(ir::LOCALE_OUTSIDE_V1),
+        local_time: not_go(ir::LOCAL_TIME_OUTSIDE_V1),
+        std_functions: not_go(ir::STD_FUNCTION_OUTSIDE_V1),
+        regex: not_go(ir::REGEX_OUTSIDE_V1),
+        locale: not_go(ir::LOCALE_OUTSIDE_V1),
         go: go_constructs,
     };
     // The frontend's notes (c2rust missing, `qsort` not stable) on every
