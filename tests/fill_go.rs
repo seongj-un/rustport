@@ -678,21 +678,18 @@ fn go_modes_of_operators_parameters_methods_and_closures() {
             ("twice".to_string(), Some(0o644)),
         ]
     );
-    for (name, body, message) in [
-        // The closure written out twice: two calls of one (Momus's note 2).
-        (
-            "twice",
-            "let _ = go::os::rt_write_file(a, &[], 0o644); let _ = go::os::rt_write_file(b, &[], 0o644); unreachable!()",
-            "원본 Go 함수의 WriteFile 호출은 1번인데 응답은 한 실행 경로에서 rt_write_file를 2번 부릅니다",
+    // The closure written out twice: two calls of one (Momus's note 2).
+    let got = check(
+        "twice",
+        "let _ = go::os::rt_write_file(a, &[], 0o644); let _ = go::os::rt_write_file(b, &[], 0o644); unreachable!()",
+    );
+    assert!(
+        messages(&got).contains(
+            "원본 Go 함수의 WriteFile 호출은 1번인데 응답은 한 실행 경로에서 rt_write_file를 2번 부릅니다"
         ),
-    ] {
-        let got = check(name, body);
-        assert!(
-            messages(&got).contains(message),
-            "{name}: {body}: {}",
-            messages(&got)
-        );
-    }
+        "{}",
+        messages(&got)
+    );
 }
 
 /// A method a type has for a project interface is a slot in the
