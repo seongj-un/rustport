@@ -87,14 +87,37 @@ fn records(program: &Program) -> Vec<&ir::FileMode> {
     out
 }
 
-/// The caps of `program`'s writes.
+/// Go's `syscallMode` on a frontend bound (issue #79): the Unix bits the
+/// system gets, so that caps are Unix bits in every language. Go's
+/// `os.ModeSetuid`, `os.ModeSetgid` and `os.ModeSticky` (1<<23, 1<<22,
+/// 1<<20) become 0o4000, 0o2000 and 0o1000; Go's other high bits and a
+/// Unix 0o1000 written as a number reach the system as nothing.
+fn go_system_bits(bound: u64) -> u64 {
+    let mut bits = bound & 0o777;
+    for (go_bit, unix_bit) in [(1u64 << 23, 0o4000), (1 << 22, 0o2000), (1 << 20, 0o1000)] {
+        if bound & go_bit != 0 {
+            bits |= unix_bit;
+        }
+    }
+    bits
+}
+
+/// The caps of `program`'s writes, as Unix bits: the safety net compares
+/// them with recorded modes, and every runtime checks the bits the system
+/// would get.
 pub fn mode_caps(program: &Program) -> ModeCaps {
+    let go = program.lang == "go";
     let (mut file, mut folder) = (Cap::Bits(0), Cap::Bits(0));
     for record in records(program) {
-        if makes_folder(&record.call) {
-            folder = folder.add(record.bound);
+        let bound = if go {
+            record.bound.map(go_system_bits)
         } else {
-            file = file.add(record.bound);
+            record.bound
+        };
+        if makes_folder(&record.call) {
+            folder = folder.add(bound);
+        } else {
+            file = file.add(bound);
         }
     }
     ModeCaps {
@@ -246,5 +269,35 @@ mod tests {
         assert_eq!(notes.len(), 1, "{notes:?}");
         assert!(widen(&mut caps, &[&sticky]).is_empty());
         assert_eq!(REQUESTABLE_BITS, 0o1777);
+    }
+
+    /// Issue #79: a Go program's caps are the Unix bits its calls give the
+    /// system, as the recordings the net reads: `os.ModeSticky|0o755` caps
+    /// folders at 0o1755, so the folder it makes (recorded 1755) keeps the
+    /// cap; Go's setuid and setgid become 0o4000 and 0o2000, and a Unix
+    /// 0o1000 written as a number gives nothing, as in Go.
+    #[test]
+    fn go_caps_are_the_unix_bits_the_system_gets() {
+        let mut go = program(vec![
+            record("os.Mkdir", Some((1 << 20) | 0o755)),
+            record("os.WriteFile", Some((1 << 23) | (1 << 22) | 0o600)),
+            record("os.OpenFile", Some(0o1644)),
+        ]);
+        go.lang = "go".to_string();
+        let mut caps = mode_caps(&go);
+        assert_eq!(
+            caps,
+            ModeCaps {
+                file: Some(0o6644),
+                folder: Some(0o1755)
+            }
+        );
+        let made = ("a".to_string(), "shared/".to_string(), 0o1755);
+        assert!(widen(&mut caps, &[&made]).is_empty());
+        assert_eq!(caps.folder, Some(0o1755));
+        // TypeScript and the others already give Unix bits.
+        let ts = program(vec![record("mkdirSync", Some(0o1755))]);
+        assert_eq!(mode_caps(&ts).folder, Some(0o1755));
+        assert_eq!(go_system_bits(1 << 31 | 0o755), 0o755);
     }
 }

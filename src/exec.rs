@@ -707,8 +707,19 @@ fn run_case_with(
     jail: &Jail,
     limits: Limits,
 ) -> Result<(Observed, Duration), CaseError> {
+    use std::os::unix::fs::PermissionsExt;
     let root = fsutil::temp_dir("rustport-case-")
         .map_err(|e| CaseError::Setup(format!("임시 폴더를 만들지 못했습니다: {e}")))?;
+    // Issue #79: under a setgid cache folder the new folder is setgid too,
+    // and Linux would give every folder made below it setgid (`2755` in
+    // modes.json): a recording would then depend on the cache folder.
+    // Plain 0o700 before anything is made inside.
+    if let Err(e) = fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)) {
+        fsutil::remove_temp(root);
+        return Err(CaseError::Setup(format!(
+            "임시 폴더 권한을 정하지 못했습니다: {e}"
+        )));
+    }
     let result = run_case_in(root.path(), argv, case, jail, limits);
     fsutil::remove_temp(root);
     result
