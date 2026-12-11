@@ -49,6 +49,52 @@ fn syscall_mode(perm: FileMode) -> u32 {
     mode
 }
 
+// Issue #71: the most permission bits the program may give a file it
+// makes (`O_CREATE`) and a folder, from what the rules read in the Go
+// original (the bits any of its calls can give; `None` where a value
+// could not be followed). `src/main.rs` sets them before anything else
+// runs; a later call changes nothing. Not public: the prompt outline shows
+// only public items.
+struct ModeCaps {
+    file: Option<FileMode>,
+    folder: Option<FileMode>,
+}
+
+static MODE_CAPS: std::sync::OnceLock<ModeCaps> = std::sync::OnceLock::new();
+
+// The first call sets the caps for good (`src/main.rs` makes it first).
+pub(crate) fn seal_mode_caps(file: Option<FileMode>, folder: Option<FileMode>) {
+    let _ = MODE_CAPS.set(ModeCaps { file, folder });
+}
+
+// Whether `mode` has a bit `cap` lacks (both as the system gets them).
+pub(crate) fn past_cap(mode: FileMode, cap: Option<FileMode>) -> bool {
+    cap.is_some_and(|cap| syscall_mode(mode) & !syscall_mode(cap) != 0)
+}
+
+// Refuses `perm` past its kind's cap right before the system call, as a
+// `*PathError`: `open out.txt: permission bits 0777 are more than the
+// original program gives (0644)`.
+fn check_mode(op: &str, name: &str, perm: FileMode, folder: bool) -> Result<(), Error> {
+    let caps = MODE_CAPS.get_or_init(|| ModeCaps {
+        file: None,
+        folder: None,
+    });
+    let cap = if folder { caps.folder } else { caps.file };
+    if !past_cap(perm, cap) {
+        return Ok(());
+    }
+    Err(Error::new(PathError {
+        op: op.into(),
+        path: name.into(),
+        err: errors::new(&format!(
+            "permission bits {:04o} are more than the original program gives ({:04o})",
+            syscall_mode(perm),
+            syscall_mode(cap.unwrap_or_default())
+        )),
+    }))
+}
+
 /// `os.O_RDONLY` and the other flags of `os.OpenFile` (linux values).
 pub const O_RDONLY: i64 = 0x0;
 pub const O_WRONLY: i64 = 0x1;
@@ -385,6 +431,9 @@ pub fn rt_open_file(name: &str, flag: i64, perm: FileMode) -> Result<File, Error
     if flag & O_TRUNC != 0 {
         opts.truncate(true);
     }
+    if flag & O_CREATE != 0 {
+        check_mode("open", name, perm, false)?;
+    }
     opts.mode(syscall_mode(perm));
     match opts.open(name) {
         Ok(f) => Ok(File {
@@ -413,6 +462,7 @@ pub fn rt_write_file(name: &str, data: &[u8], perm: FileMode) -> Result<(), Erro
 
 /// `os.Mkdir(name, perm)`.
 pub fn rt_mkdir(name: &str, perm: FileMode) -> Result<(), Error> {
+    check_mode("mkdir", name, perm, true)?;
     sfs::DirBuilder::new()
         .mode(syscall_mode(perm))
         .create(name)

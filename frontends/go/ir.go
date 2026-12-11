@@ -206,6 +206,11 @@ type FileMode struct {
 	Line    int         `json:"line"`
 	Options *string     `json:"options"`
 	Mode    *ModeSource `json:"mode"`
+	// The call is inside a func literal of the function (issue #69).
+	InFunctionLiteral bool `json:"in_function_literal,omitempty"`
+	// Bound is every permission bit the call can give (issue #71), when
+	// every value of its argument is followed to constants.
+	Bound *uint64 `json:"bound,omitempty"`
 }
 
 type ModeSource struct {

@@ -110,22 +110,35 @@ impl Jail {
     /// The confinement for one build (an original's build command, cargo, a
     /// frontend) that may write in `write` folders.
     pub fn confine(&self, write: &[&Path]) -> io::Result<Option<Arc<Confinement>>> {
-        self.confine_for(write, Stage::Build)
+        self.confine_for(write, &[], Stage::Build)
     }
 
-    /// The confinement for one case run that may write in `write` folders:
-    /// mode changes succeed without doing anything (`docs/sandbox.md`).
-    pub fn confine_case(&self, write: &[&Path]) -> io::Result<Option<Arc<Confinement>>> {
-        self.confine_for(write, Stage::Case)
+    /// The confinement for one case run that may write in `write` folders
+    /// and read `read` files: mode changes succeed without doing anything
+    /// (`docs/sandbox.md`).
+    pub fn confine_case(
+        &self,
+        write: &[&Path],
+        read: &[&Path],
+    ) -> io::Result<Option<Arc<Confinement>>> {
+        self.confine_for(write, read, Stage::Case)
     }
 
-    fn confine_for(&self, write: &[&Path], stage: Stage) -> io::Result<Option<Arc<Confinement>>> {
+    fn confine_for(
+        &self,
+        write: &[&Path],
+        read: &[&Path],
+        stage: Stage,
+    ) -> io::Result<Option<Arc<Confinement>>> {
         let Some(abi) = self.abi else {
             return Ok(None);
         };
         let mut policy = self.policy.clone();
         for dir in write {
             policy.write(dir);
+        }
+        for file in read {
+            policy.read(file);
         }
         policy.confine(abi, stage).map(|c| Some(Arc::new(c)))
     }
@@ -393,9 +406,9 @@ pub fn run(spec: &Spec) -> Result<Output, RunError> {
         None => None,
     };
     let confine = spec.confine.clone();
-    // SAFETY: the closure only makes system calls (setsid, setrlimit, prctl,
-    // landlock_restrict_self) on data prepared before the fork, which is
-    // safe between fork and exec.
+    // SAFETY: the closure only makes system calls (setsid, setrlimit,
+    // umask, prctl, landlock_restrict_self) on data prepared before the
+    // fork, which is safe between fork and exec.
     unsafe {
         command.pre_exec(move || {
             // A new session, not only a new process group: a program could
@@ -685,9 +698,6 @@ fn run_case_in(
         fs::create_dir(dir)
             .map_err(|e| CaseError::Setup(format!("임시 폴더를 만들지 못했습니다: {e}")))?;
     }
-    let confine = jail
-        .confine_case(&[root])
-        .map_err(|e| CaseError::Setup(e.to_string()))?;
     let input_dir = case.input_dir();
     let inputs = if input_dir.is_dir() {
         fsutil::copy_tree(&input_dir, &work, TREE_LIMITS, &[])
@@ -695,11 +705,15 @@ fn run_case_in(
     } else {
         BTreeMap::new()
     };
+    // The modes a case compares must not depend on the checkout's umask:
+    // inputs are 0o644 (0o755 with an execute bit) and folders 0o755.
+    let before = settle_input_modes(&work)?;
 
     // The stdin file is copied next to the work folder: a program that
     // opens `/dev/stdin` by path opens the file itself again, and Landlock
-    // allows that only inside the run's folder (the case folder, with
-    // `expected/`, stays out of reach).
+    // allows that only for this file, read only (the case folder, with
+    // `expected/`, stays out of reach). It is copied before the rules are
+    // made: they skip paths that do not exist.
     let stdin = match &case.stdin {
         Some(path) => {
             let copy = root.join("stdin");
@@ -709,6 +723,12 @@ fn run_case_in(
         }
         None => Stdin::Null,
     };
+    // Writes only in the work folder, `HOME` and `TMPDIR` (issue #71): not
+    // in the run's folder above them, where nothing would be compared.
+    let stdin_copy = root.join("stdin");
+    let confine = jail
+        .confine_case(&[&work, &home, &tmp], &[&stdin_copy])
+        .map_err(|e| CaseError::Setup(e.to_string()))?;
 
     let mut full_argv = argv.to_vec();
     full_argv.extend(case.args.iter().map(OsString::from));
@@ -730,18 +750,69 @@ fn run_case_in(
         .filter(|path| !after.contains_key(*path))
         .cloned()
         .collect();
-    let files = after
+    let files: BTreeMap<String, Vec<u8>> = after
         .into_iter()
         .filter(|(path, content)| inputs.get(path) != Some(content))
         .collect();
+    let modes = written_modes(&before, &files, &work, &home, &tmp)?;
     let observed = Observed {
         stdout: output.stdout,
         stderr: output.stderr,
         exit: describe_status(&output.status),
         files,
         deleted,
+        modes: Some(modes),
     };
     Ok((observed, output.elapsed))
+}
+
+/// Gives the copied inputs fixed modes (files 0o644, or 0o755 with an
+/// execute bit; folders 0o755) and returns them as [`fsutil::entry_modes`]
+/// lists them.
+fn settle_input_modes(work: &Path) -> Result<BTreeMap<String, u32>, CaseError> {
+    use std::os::unix::fs::PermissionsExt;
+    let found = fsutil::entry_modes(work, TREE_LIMITS)
+        .map_err(|e| CaseError::Setup(format!("input 폴더를 복사하지 못했습니다: {e}")))?;
+    let mut settled = BTreeMap::new();
+    for (rel, mode) in found {
+        let fixed = if rel.ends_with('/') || mode & 0o111 != 0 {
+            0o755
+        } else {
+            0o644
+        };
+        fs::set_permissions(
+            work.join(rel.trim_end_matches('/')),
+            fs::Permissions::from_mode(fixed),
+        )
+        .map_err(|e| CaseError::Setup(format!("input 폴더를 복사하지 못했습니다: {rel}: {e}")))?;
+        settled.insert(rel, fixed);
+    }
+    Ok(settled)
+}
+
+/// The permission bits of what a run made or changed (issue #71): in the
+/// work folder every file it created or changed and every folder it made
+/// (`out/`), and every file and folder it left in `HOME` and `TMPDIR`,
+/// which start empty (`/HOME/..`, `/TMPDIR/..`: a path in the work folder
+/// never starts with `/`).
+fn written_modes(
+    before: &BTreeMap<String, u32>,
+    files: &BTreeMap<String, Vec<u8>>,
+    work: &Path,
+    home: &Path,
+    tmp: &Path,
+) -> Result<BTreeMap<String, u32>, CaseError> {
+    let mut modes: BTreeMap<String, u32> = fsutil::entry_modes(work, TREE_LIMITS)
+        .map_err(CaseError::Workdir)?
+        .into_iter()
+        .filter(|(path, mode)| files.contains_key(path) || before.get(path) != Some(mode))
+        .collect();
+    for (prefix, dir) in [("/HOME/", home), ("/TMPDIR/", tmp)] {
+        for (path, mode) in fsutil::entry_modes(dir, TREE_LIMITS).map_err(CaseError::Workdir)? {
+            modes.insert(format!("{prefix}{path}"), mode);
+        }
+    }
+    Ok(modes)
 }
 
 #[cfg(test)]
@@ -1208,8 +1279,10 @@ except PermissionError:
         let secret = dir.path().join("secret.txt");
         fs::write(&secret, "sk-fake-secret\n").unwrap();
         let outside = dir.path().join("planted.txt");
+        // `../escape` is the run's own folder above the work folder, where
+        // nothing is compared (issue #71); what `HOME` and `TMPDIR` keep is.
         let script = format!(
-            "cat '{secret}'; echo x > '{outside}'; echo kept > inside.txt; \
+            "cat '{secret}'; echo x > '{outside}'; echo e > ../escape; echo kept > inside.txt; \
              echo t > \"$TMPDIR/t\" && echo h > \"$HOME/h\" && echo wrote-temp-and-home",
             secret = secret.display(),
             outside = outside.display(),
@@ -1220,9 +1293,13 @@ except PermissionError:
         let stderr = String::from_utf8_lossy(&observed.stderr);
         assert!(!stdout.contains("sk-fake"), "read a file outside: {stdout}");
         assert!(stdout.contains("wrote-temp-and-home"), "{stdout}{stderr}");
-        assert_eq!(stderr.matches("Permission denied").count(), 2, "{stderr}");
+        assert_eq!(stderr.matches("Permission denied").count(), 3, "{stderr}");
         assert!(!outside.exists(), "wrote a file outside");
         assert_eq!(observed.files["inside.txt"], b"kept\n");
+        assert_eq!(
+            observed.modes.as_ref().unwrap().keys().collect::<Vec<_>>(),
+            ["/HOME/h", "/TMPDIR/t", "inside.txt"]
+        );
 
         // The same program unconfined does both, so the check above is not
         // vacuous.
@@ -1334,6 +1411,43 @@ except PermissionError:
             "ran inside the case folder: {cwd}"
         );
         assert_eq!(fs::read_to_string(input.join("edit.txt")).unwrap(), "old\n");
+    }
+
+    /// Issue #71: a case runs under umask 0o022 whatever rustport's is;
+    /// inputs get fixed bits (here 0o600 in the case folder, 0o644 in the
+    /// run); the modes of what it made or changed are kept, an input it
+    /// left alone is not listed.
+    #[test]
+    fn run_case_records_modes_under_a_fixed_umask() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("input");
+        fs::create_dir_all(&input).unwrap();
+        for (name, mode) in [("keep.txt", 0o600), ("tool.sh", 0o700), ("edit.txt", 0o600)] {
+            fs::write(input.join(name), "x\n").unwrap();
+            fs::set_permissions(input.join(name), fs::Permissions::from_mode(mode)).unwrap();
+        }
+        let script = "umask; stat -c '%a %n' keep.txt tool.sh; mkdir -m 700 secret; \
+                      echo s > secret/x; echo n > new.txt; echo y > edit.txt; echo t > \"$TMPDIR/t\"";
+        let argv: Vec<OsString> = vec!["/bin/sh".into(), "-c".into(), script.into()];
+        for jail in [Jail::open(), confined_jail()] {
+            let (observed, _) = run_case(&argv, &case(dir.path(), &[]), &jail).unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&observed.stdout),
+                "0022\n644 keep.txt\n755 tool.sh\n",
+                "{}",
+                String::from_utf8_lossy(&observed.stderr)
+            );
+            assert_eq!(
+                observed.modes.unwrap(),
+                BTreeMap::from([
+                    ("/TMPDIR/t".to_string(), 0o644),
+                    ("edit.txt".to_string(), 0o644),
+                    ("new.txt".to_string(), 0o644),
+                    ("secret/".to_string(), 0o700),
+                    ("secret/x".to_string(), 0o644),
+                ])
+            );
+        }
     }
 
     #[test]

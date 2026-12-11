@@ -1233,6 +1233,9 @@ const MAX_MODE_DEPTH = 16;
  * `branch`, `expression`, `call`, `unknown`). */
 function fileModesOf(body) {
   const records = [];
+  // Function-like nodes around the node visited: a call in an arrow or a
+  // function expression is in a function literal (issue #69).
+  let inFunction = 0;
   const visit = (node) => {
     if (ts.isCallExpression(node)) {
       const fsName = fsFunctionName(node);
@@ -1251,15 +1254,24 @@ function fileModesOf(body) {
         if (recorded !== null && recorded.names.length + recorded.literals.length + recorded.parts.length === 0) {
           markOnce(node, `${FILE_MODE_UNKNOWN} (${name})`);
         }
+        // Issue #71: the most bits the call can give, only for fs's own.
+        const spread = node.arguments.slice(0, MODE_CALLS.get(name) + 1).some(ts.isSpreadElement);
+        const bound = fsName === undefined || spread ? undefined
+          : optionBound(arg, name === "mkdirSync", DEFAULT_MODES.get(name), 0);
         records.push({
           call: name,
           line: spanOf(node).line,
           options: arg === undefined ? null : [...arg.getText().replace(/\s+/g, " ")].slice(0, EXCERPT_CHARS).join(""),
           mode: recorded,
+          ...(inFunction > 0 ? { in_function_literal: true } : {}),
+          ...(bound !== undefined ? { bound } : {}),
         });
       }
     }
+    const functionLike = ts.isFunctionLike(node);
+    if (functionLike) inFunction += 1;
     ts.forEachChild(node, visit);
+    if (functionLike) inFunction -= 1;
   };
   for (const node of [].concat(body ?? [])) visit(node);
   return records;
@@ -1718,6 +1730,233 @@ function followDeclaration(decl, target, depth, seen, follow, options) {
     }
   }
   return bound && !found ? null : m;
+}
+
+/* Issue #71: the most permission bits a file-making call can give, for
+ * the cap the rules put on the runtime's write functions: every bit any
+ * value of its options can have, the call's default where a value gives
+ * no mode, or undefined when a value cannot be followed to numbers. Sound
+ * before precise: what is only partly known gives no bound. Followed are
+ * literals, constant expressions, `|`, `^`, `&`, `??`, `||`, conditions,
+ * object literals with `mode` (and spreads of such), and the plain
+ * variables the module binds to such values; parameters, members, calls
+ * and options objects passed by name are not (another reference may
+ * change an object's `mode`). */
+const DEFAULT_MODES = new Map([["writeFileSync", 0o666], ["appendFileSync", 0o666], ["mkdirSync", 0o777]]);
+const MAX_BOUND_DEPTH = 32;
+
+/** `v` as a uint32 bit set, else undefined. */
+function u32(v) {
+  return Number.isInteger(v) && v >= 0 && v <= 0xffffffff ? v : undefined;
+}
+
+/** The bound of an options argument (`{ mode }`, `"utf8"`, a mode for
+ * `mkdirSync`), `dflt` where it gives no mode. */
+function optionBound(e, mkdir, dflt, depth) {
+  if (e === undefined) return dflt;
+  if (depth > MAX_BOUND_DEPTH) return undefined;
+  const castToEncoding = !mkdir && castsEncoding(e);
+  e = bare(e);
+  if (isNoValue(e) || castToEncoding) return dflt;
+  const kind = modeTypeKind(checker.getTypeAtLocation(e));
+  if (kind === "none" || kind === "no-mode" || (kind === "string" && !mkdir)) return dflt;
+  if (kind === "other" && !mkdir && declaredEncoding(e)) return dflt;
+  if (kind === "number" || kind === "string") return valueBound(e, dflt, depth + 1);
+  if (ts.isObjectLiteralExpression(e)) {
+    let bound = 0;
+    let explicit = false;
+    for (const p of e.properties) {
+      let b = 0;
+      if (ts.isPropertyAssignment(p) && !ts.isComputedPropertyName(p.name) && p.name.text === "mode") {
+        b = valueBound(p.initializer, dflt, depth + 1);
+        explicit = true;
+      } else if (ts.isShorthandPropertyAssignment(p) && p.name.text === "mode") {
+        b = nameBound(checker.getShorthandAssignmentValueSymbol(p), dflt, depth + 1);
+        explicit = true;
+      } else if (ts.isSpreadAssignment(p)) {
+        b = optionBound(p.expression, mkdir, dflt, depth + 1);
+      } else if (computedOrModeAccessor(p)) {
+        b = undefined;
+      }
+      if (b === undefined) return undefined;
+      bound = (bound | b) >>> 0;
+    }
+    return explicit ? bound : (bound | dflt) >>> 0;
+  }
+  if (ts.isConditionalExpression(e)) return joinBounds([e.whenTrue, e.whenFalse], (x) => optionBound(x, mkdir, dflt, depth + 1));
+  if (ts.isBinaryExpression(e) && (e.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken
+    || e.operatorToken.kind === ts.SyntaxKind.BarBarToken)) {
+    return joinBounds([e.left, e.right], (x) => optionBound(x, mkdir, dflt, depth + 1));
+  }
+  return undefined;
+}
+
+/** Every value's bound together, undefined when one has none. */
+function joinBounds(values, of) {
+  let bound = 0;
+  for (const v of values) {
+    const b = of(v);
+    if (b === undefined) return undefined;
+    bound = (bound | b) >>> 0;
+  }
+  return bound;
+}
+
+/** The bound of the permission bits themselves (`0o600`, `dirMode`,
+ * `secret ? 0o600 : 0o644`, `base | 0o100`); `dflt` for no value. */
+function valueBound(e, dflt, depth) {
+  if (e === undefined) return dflt;
+  if (depth > MAX_BOUND_DEPTH) return undefined;
+  e = bare(e);
+  if (isNoValue(e)) return dflt;
+  const exact = constValue(e, depth);
+  if (exact !== undefined) return u32(exact);
+  if (ts.isStringLiteralLike(e)) return /^[0-7]+$/.test(e.text) ? u32(parseInt(e.text, 8)) : undefined;
+  if (ts.isIdentifier(e)) return nameBound(checker.getSymbolAtLocation(e), dflt, depth + 1);
+  if (ts.isConditionalExpression(e)) return joinBounds([e.whenTrue, e.whenFalse], (x) => valueBound(x, dflt, depth + 1));
+  if (ts.isBinaryExpression(e)) {
+    const op = e.operatorToken.kind;
+    const left = () => valueBound(e.left, dflt, depth + 1);
+    const right = () => valueBound(e.right, dflt, depth + 1);
+    if (op === ts.SyntaxKind.QuestionQuestionToken || op === ts.SyntaxKind.BarBarToken
+      || op === ts.SyntaxKind.BarToken || op === ts.SyntaxKind.CaretToken) {
+      return joinBounds([e.left, e.right], (x) => valueBound(x, dflt, depth + 1));
+    }
+    if (op === ts.SyntaxKind.AmpersandToken) {
+      // a & b has no bit either side lacks.
+      const a = left();
+      const b = right();
+      if (a !== undefined && b !== undefined) return (a & b) >>> 0;
+      return a ?? b;
+    }
+  }
+  return undefined;
+}
+
+/** The value of a constant expression of numbers (`0o777 & ~0o022`,
+ * `0o400 + 0o200`, a `const` bound to one), else undefined. */
+function constValue(e, depth) {
+  if (e === undefined || depth > MAX_BOUND_DEPTH) return undefined;
+  e = bare(e);
+  if (ts.isNumericLiteral(e)) return Number(e.text);
+  if (ts.isPrefixUnaryExpression(e)) {
+    const v = constValue(e.operand, depth + 1);
+    if (v === undefined) return undefined;
+    switch (e.operator) {
+      case ts.SyntaxKind.MinusToken: return -v;
+      case ts.SyntaxKind.PlusToken: return v;
+      case ts.SyntaxKind.TildeToken: return ~v;
+      default: return undefined;
+    }
+  }
+  if (ts.isBinaryExpression(e)) {
+    const a = constValue(e.left, depth + 1);
+    const b = a === undefined ? undefined : constValue(e.right, depth + 1);
+    if (b === undefined) return undefined;
+    switch (e.operatorToken.kind) {
+      case ts.SyntaxKind.PlusToken: return a + b;
+      case ts.SyntaxKind.MinusToken: return a - b;
+      case ts.SyntaxKind.AsteriskToken: return a * b;
+      case ts.SyntaxKind.BarToken: return a | b;
+      case ts.SyntaxKind.AmpersandToken: return a & b;
+      case ts.SyntaxKind.CaretToken: return a ^ b;
+      case ts.SyntaxKind.LessThanLessThanToken: return a << b;
+      case ts.SyntaxKind.GreaterThanGreaterThanToken: return a >> b;
+      case ts.SyntaxKind.GreaterThanGreaterThanGreaterThanToken: return a >>> b;
+      default: return undefined;
+    }
+  }
+  if (ts.isIdentifier(e)) {
+    const decl = targetSymbol(checker.getSymbolAtLocation(e))?.valueDeclaration;
+    if (decl === undefined || !ts.isVariableDeclaration(decl) || !isProjectFile(decl.getSourceFile())
+      || (ts.getCombinedNodeFlags(decl) & ts.NodeFlags.Const) === 0) return undefined;
+    return constValue(decl.initializer, depth + 1);
+  }
+  return undefined;
+}
+
+/** What a plain variable of the project can hold: its initializer and
+ * every assignment to it in its file (`|=`, `^=`, `??=`, `||=` add their
+ * value; `&=` only clears). Read once per declaration. */
+const nameBounds = new Map();
+const READING = Symbol("reading");
+function nameBound(symbol, dflt, depth) {
+  const target = targetSymbol(symbol);
+  const decl = target?.valueDeclaration;
+  if (decl === undefined || !ts.isVariableDeclaration(decl) || !ts.isIdentifier(decl.name)
+    || !isProjectFile(decl.getSourceFile())) return undefined;
+  const key = `${dflt}`;
+  let byDefault = nameBounds.get(decl);
+  if (byDefault === undefined) nameBounds.set(decl, (byDefault = new Map()));
+  if (byDefault.has(key)) {
+    const known = byDefault.get(key);
+    return known === READING ? undefined : known;
+  }
+  byDefault.set(key, READING);
+  const result = followNameBound(decl, target, dflt, depth);
+  byDefault.set(key, result);
+  return result;
+}
+
+function followNameBound(decl, target, dflt, depth) {
+  // No initializer: `undefined` until assigned.
+  let bound = decl.initializer === undefined ? dflt : valueBound(decl.initializer, dflt, depth + 1);
+  if (bound === undefined) return undefined;
+  for (const a of assignmentsIn(decl.getSourceFile())) {
+    const left = bare(a.left);
+    if (!ts.isIdentifier(left) || targetSymbol(checker.getSymbolAtLocation(left)) !== target) continue;
+    const op = a.operatorToken.kind;
+    if (op === ts.SyntaxKind.AmpersandEqualsToken) continue;
+    const adds = op === ts.SyntaxKind.EqualsToken || op === ts.SyntaxKind.BarEqualsToken
+      || op === ts.SyntaxKind.CaretEqualsToken || op === ts.SyntaxKind.QuestionQuestionEqualsToken
+      || op === ts.SyntaxKind.BarBarEqualsToken;
+    if (!adds) return undefined;
+    const b = valueBound(a.right, dflt, depth + 1);
+    if (b === undefined) return undefined;
+    bound = (bound | b) >>> 0;
+  }
+  // `m++`, `m--` and destructuring assignments are not in
+  // `assignmentsIn`: a prefix or postfix update, or `[m] = ..`, may change
+  // it.
+  if (updatedElsewhere(decl.getSourceFile(), target)) return undefined;
+  return bound;
+}
+
+/** Whether `target` is changed in `sf` by `++`/`--` or a destructuring
+ * assignment, cached per file. */
+const updatedNames = new Map();
+function updatedElsewhere(sf, target) {
+  if (!updatedNames.has(sf)) {
+    const found = new Set();
+    const mark = (node) => {
+      if (ts.isIdentifier(node)) {
+        const s = targetSymbol(checker.getSymbolAtLocation(node));
+        if (s !== undefined) found.add(s);
+      }
+    };
+    const visit = (node) => {
+      if ((ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node))
+        && (node.operator === ts.SyntaxKind.PlusPlusToken || node.operator === ts.SyntaxKind.MinusMinusToken)) {
+        mark(bare(node.operand));
+      }
+      const walk = (n) => {
+        mark(n);
+        ts.forEachChild(n, walk);
+      };
+      if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken
+        && (ts.isArrayLiteralExpression(node.left) || ts.isObjectLiteralExpression(node.left))) {
+        walk(node.left);
+      }
+      // `for (m of modes)`: a loop over a name declared elsewhere.
+      if ((ts.isForOfStatement(node) || ts.isForInStatement(node)) && !ts.isVariableDeclarationList(node.initializer)) {
+        walk(node.initializer);
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(sf);
+    updatedNames.set(sf, found);
+  }
+  return updatedNames.get(sf).has(target);
 }
 
 // ---------------------------------------------------------------- items

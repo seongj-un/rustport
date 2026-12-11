@@ -179,6 +179,16 @@ fn the_frontend_records_where_each_mode_comes_from() {
             "chain",
             "names=m14,m13,m12,m11,m10,m9,m8,m7,m6,m5,m4,m3,m2,m1,m0 literals=0o700 parts=m0,m1,m10,m11,m12,m13,m2,m3,m4,m5,m6,m7,m8,m9",
         ),
+        ("optionDefault", "names= literals=0o600 parts=mode"),
+        ("orMode", "names= literals=0o100 parts=perm"),
+        ("arrowWrite", "names= literals=0o600 parts="),
+        ("functionWrite", "none"),
+        // Issue #71's bound shapes (their bounds are checked below).
+        ("computedConstant", "names= literals=0o22,0o777 parts="),
+        ("maybeMode", "names= literals=0o600 parts=secret"),
+        ("sharedLet", "names=sharedMode literals=0o600,0o640 parts="),
+        ("countedLet", "names=counted literals=0o600 parts="),
+        ("sharedOr", "names= literals=0o4 parts=sharedMode"),
     ];
     let got: Vec<(String, String)> = records()
         .into_iter()
@@ -270,7 +280,12 @@ fn check(ts_name: &str, body: &str) -> (Vec<String>, Vec<String>) {
 
 #[test]
 fn answers_are_checked_against_the_records() {
-    // (function, answer body, mode problems).
+    // (function, answer body, 1 where the permission shape check refused
+    // the answer before issue #71). Issue #71 took that check out: the
+    // runtime caps the bits at what the original's calls can give and
+    // compare checks them, so each answer here is taken now, but where
+    // the frontend could not follow the original's mode (no answer can
+    // be checked against it; the conversion stops before the model).
     let cases: &[(&str, &str, usize)] = &[
         (
             "(top-level statements)",
@@ -764,9 +779,16 @@ fn answers_are_checked_against_the_records() {
             "js::rt_mkdir(dir, false, Some(0o700)).ok();",
             1,
         ),
+        // PR #70 review: the answer reads it its own way, but binds no
+        // literal of its own to it.
         (
             "argvLocal",
             "let dir_mode = 0o700; js::rt_mkdir(dir, false, Some(dir_mode)).ok();",
+            1,
+        ),
+        (
+            "argvLocal",
+            "let dir_mode = u32::from_str_radix(&js::argv()[3], 8).unwrap(); js::rt_mkdir(dir, false, Some(dir_mode)).ok();",
             0,
         ),
         // An `fs` function taken by a `const`.
@@ -846,10 +868,12 @@ fn answers_are_checked_against_the_records() {
         // A same-named call that resolves nowhere, with no options: no
         // mode (issue #47); with a mode: unknown.
         ("anyDeps", "js::rt_write_file(path, \"x\", None).ok();", 0),
+        // Issue #69: a mode where the original gives none is one it does
+        // not give (`Some(0o777)` would widen the default 0o666).
         (
             "anyDeps",
             "js::rt_write_file(path, \"x\", Some(0o600)).ok();",
-            0,
+            1,
         ),
         (
             "anyDepsPlain",
@@ -949,23 +973,104 @@ fn answers_are_checked_against_the_records() {
             "js::rt_mkdir(dir, false, Some(m14 as u32)).ok();",
             0,
         ),
+        // PR #70 review: where the original makes the mode with an
+        // operator, the answer may too, with the record's names and
+        // literals only.
+        (
+            "optionDefault",
+            "js::rt_write_file(path, \"x\", Some(o.mode.unwrap_or(0o600))).ok();",
+            0,
+        ),
+        (
+            "optionDefault",
+            "js::rt_write_file(path, \"x\", Some(match o.mode { Some(mode) => mode, None => 0o600 })).ok();",
+            0,
+        ),
+        (
+            "optionDefault",
+            "js::rt_write_file(path, \"x\", Some(if let Some(mode) = o.mode { mode } else { 0o600 })).ok();",
+            0,
+        ),
+        (
+            "optionDefault",
+            "let mode = o.mode.unwrap_or(0o600); js::rt_write_file(path, \"x\", Some(mode)).ok();",
+            0,
+        ),
+        (
+            "optionDefault",
+            "js::rt_write_file(path, \"x\", Some(o.mode.unwrap_or(0o777))).ok();",
+            1,
+        ),
+        (
+            "optionDefault",
+            "js::rt_write_file(path, \"x\", Some(o.mode.unwrap_or(0o600) | 0o002)).ok();",
+            1,
+        ),
+        (
+            "optionDefault",
+            "js::rt_write_file(path, \"x\", Some(match Some(0o777) { Some(mode) => mode, None => 0o600 })).ok();",
+            1,
+        ),
+        (
+            "orMode",
+            "js::rt_mkdir(dir, false, Some(perm | 0o100)).ok();",
+            0,
+        ),
+        (
+            "orMode",
+            "js::rt_mkdir(dir, false, Some((perm as u32) | 0o100)).ok();",
+            0,
+        ),
+        (
+            "orMode",
+            "let mode = perm | 0o100; js::rt_mkdir(dir, false, Some(mode)).ok();",
+            0,
+        ),
+        (
+            "orMode",
+            "js::rt_mkdir(dir, false, Some(perm | 0o100 | 0o002)).ok();",
+            1,
+        ),
+        (
+            "orMode",
+            "let perm = 0o777; js::rt_mkdir(dir, false, Some(perm | 0o100)).ok();",
+            1,
+        ),
+        // A write in a closure, where the original's is in an arrow or a
+        // function expression.
+        (
+            "arrowWrite",
+            "paths.iter().for_each(|p| { js::rt_write_file(p, \"x\", Some(0o600)).ok(); });",
+            0,
+        ),
+        (
+            "functionWrite",
+            "for p in paths { js::rt_write_file(p, \"x\", None).ok(); }",
+            0,
+        ),
     ];
-    for (ts_name, body, problems) in cases {
-        let (modes, all) = check(ts_name, body);
-        assert_eq!(modes.len(), *problems, "{ts_name}: {body}: {all:?}");
-        if *problems == 0 {
-            assert!(all.is_empty(), "{ts_name}: {body}: {all:?}");
+    let unknown: BTreeSet<String> = records()
+        .into_iter()
+        .filter(|(_, r)| {
+            r.mode
+                .as_ref()
+                .is_some_and(|m| m.names.is_empty() && m.literals.is_empty() && m.parts.is_empty())
+        })
+        .map(|(owner, _)| owner)
+        .collect();
+    let mut wrong = Vec::new();
+    for (ts_name, body, _) in cases {
+        let (_, all) = check(ts_name, body);
+        let good = if unknown.contains(*ts_name) {
+            !all.is_empty() && all.iter().all(|m| m.contains("알아내지 못했습니다"))
+        } else {
+            all.is_empty()
+        };
+        if !good {
+            wrong.push(format!("{ts_name}: {body}: {all:?}"));
         }
     }
-    // The message names the call, its line, the options and the ways to
-    // meet it.
-    let (modes, _) = check("localNumber", "js::rt_mkdir(dir, false, None).ok();");
-    assert!(
-        modes[0].starts_with("원본 TypeScript 함수의 mkdirSync(")
-            && modes[0].contains("권한을 `dirMode`로 주는데")
-            && modes[0].contains("dirMode 중 하나를 또는 0o700를 모두"),
-        "{modes:?}"
-    );
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     let (modes, _) = check("argvMode", "js::rt_mkdir(dir, false, Some(0o700)).ok();");
     assert!(
         modes[0].contains(
@@ -973,6 +1078,159 @@ fn answers_are_checked_against_the_records() {
         ),
         "{modes:?}"
     );
+    // PR #70 review: a write the original makes in the function's own
+    // body is not taken in a closure or a nested function (each could be
+    // called again, past the count of calls).
+    for body in [
+        "let w = |p: &str| { js::rt_write_file(p, \"x\", Some(0o600)).ok(); }; w(path); w(\"other\");",
+        "fn w(p: &str) { js::rt_write_file(p, \"x\", Some(0o600)).ok(); } w(path); w(\"other\");",
+        "[path].iter().for_each(|p| { js::rt_write_file(p, \"x\", Some(0o600)).ok(); });",
+    ] {
+        let (_, all) = check("literal", body);
+        assert!(
+            all.iter().any(|m| m.contains(
+                "원본 TypeScript 함수의 파일 쓰기는 함수 리터럴(클로저) 안에 있지 않으므로"
+            )),
+            "{body}: {all:?}"
+        );
+    }
+}
+
+/// PR #70 review: the frontend marks a call in an arrow or a function
+/// expression of the function, and no other.
+#[test]
+fn calls_in_function_literals_are_marked() {
+    let marked: Vec<(String, bool)> = records()
+        .into_iter()
+        .filter(|(owner, _)| {
+            ["arrowWrite", "functionWrite", "literal", "orMode"].contains(&owner.as_str())
+        })
+        .map(|(owner, record)| (owner, record.in_function_literal))
+        .collect();
+    assert_eq!(
+        marked,
+        [
+            ("literal".to_string(), false),
+            ("orMode".to_string(), false),
+            ("arrowWrite".to_string(), true),
+            ("functionWrite".to_string(), true),
+        ]
+    );
+}
+
+/// Issue #71: the most bits each call can give, for the runtime's cap.
+/// Literals, constants, constant expressions, branches (a branch without
+/// a mode gives the default), object literals and the module's plain
+/// variables are followed, with every assignment in their file; none for a
+/// parameter, a member, a call, an options object passed by name, a
+/// variable that `++` changes.
+#[test]
+fn the_frontend_records_the_most_bits_each_call_can_give() {
+    let mut got: Vec<(String, Option<u64>)> = Vec::new();
+    for (owner, record) in records() {
+        got.push((owner, record.bound));
+    }
+    let bound = |owner: &str| -> Vec<Option<u64>> {
+        got.iter()
+            .filter(|(o, _)| o == owner)
+            .map(|(_, b)| *b)
+            .collect()
+    };
+    let mut wrong = Vec::new();
+    for (owner, want) in [
+        ("modes.ts", vec![Some(0o700)]),
+        ("localNumber", vec![Some(0o700)]),
+        ("conditionalObject", vec![None]),
+        ("parameter", vec![None]),
+        ("member", vec![None]),
+        ("memberOption", vec![None]),
+        ("conditionalMode", vec![Some(0o644)]),
+        ("boundLiteral", vec![Some(0o600)]),
+        ("literal", vec![Some(0o600)]),
+        ("numberMode", vec![Some(0o700)]),
+        ("stringMode", vec![Some(0o700)]),
+        ("conditionalParameter", vec![None]),
+        ("reassigned", vec![Some(0o600)]),
+        ("flagOptions", vec![Some(0o666)]),
+        ("recursiveOptions", vec![Some(0o777)]),
+        ("twoCalls", vec![Some(0o600), Some(0o700)]),
+        ("constantName", vec![Some(0o640)]),
+        ("boundConstant", vec![Some(0o600)]),
+        ("constantOptions", vec![None]),
+        ("made", vec![None]),
+        ("Store.save", vec![Some(0o600)]),
+        // `mkdirSync(dir, { recursive: true })`: a folder's default.
+        ("noOptions", vec![Some(0o777)]),
+        ("argvMode", vec![None]),
+        ("optionDefault", vec![None]),
+        ("orMode", vec![None]),
+        ("spreadArgs", vec![None]),
+        ("computedConstant", vec![Some(0o755)]),
+        ("maybeMode", vec![Some(0o666)]),
+        ("sharedLet", vec![Some(0o640)]),
+        ("countedLet", vec![None]),
+        // Each side gives bits the other lacks (0o640 from the variable's
+        // assignments, 0o004): both are read.
+        ("sharedOr", vec![Some(0o644)]),
+    ] {
+        if bound(owner) != want {
+            wrong.push((owner, bound(owner), want));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+    // A call that may not be fs's has none.
+    assert_eq!(bound("anyMember"), [None]);
+}
+
+/// Issue #71 at the worst shapes, n = 2000: one variable assigned 2000
+/// times, a chain of 2000 constants, 2000 calls naming one variable. Each
+/// name is read once.
+#[test]
+fn mode_bounds_read_in_seconds() {
+    let n = 2000;
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    let mut text =
+        String::from("import { writeFileSync } from \"node:fs\";\n\nconst c0 = 0o600;\n");
+    for i in 1..n {
+        text.push_str(&format!("const c{i} = c{};\n", i - 1));
+    }
+    text.push_str("let m = 0o600;\nexport function grow(k: number): void {\n");
+    for _ in 0..n {
+        text.push_str("  if (k > 1) m = m | 0o040;\n");
+    }
+    text.push_str("}\nexport function chained(p: string): void {\n");
+    text.push_str(&format!(
+        "  writeFileSync(p, \"x\", {{ mode: c{} }});\n",
+        n - 1
+    ));
+    text.push_str("}\nexport function many(p: string): void {\n");
+    for _ in 0..n {
+        text.push_str("  writeFileSync(p, \"x\", { mode: m });\n");
+    }
+    text.push_str("}\n");
+    std::fs::write(src.join("main.ts"), text).unwrap();
+    let started = std::time::Instant::now();
+    let program = extract_ts(&src).unwrap();
+    let took = started.elapsed();
+    assert!(took.as_secs() < 60, "{took:?}");
+    let bounds = |name: &str| -> BTreeSet<Option<u64>> {
+        program.modules[0]
+            .items
+            .iter()
+            .find_map(|i| match i {
+                Item::Function(f) if f.name == name => {
+                    Some(f.file_modes.iter().map(|r| r.bound).collect())
+                }
+                _ => None,
+            })
+            .unwrap()
+    };
+    // Past the depth the frontend follows, a chain has no bound; a name
+    // assigned from itself has none either.
+    assert_eq!(bounds("chained"), BTreeSet::from([None]));
+    assert_eq!(bounds("many"), BTreeSet::from([None]));
 }
 
 /// Issue #45: a mode the frontend cannot follow, and an `fs` function not

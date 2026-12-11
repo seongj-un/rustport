@@ -203,6 +203,84 @@ fn unsupported_constructs_are_listed_not_dropped() {
     }
 }
 
+/// Issue #71: every `x.mkdir(..)` of a module, with the most bits it can
+/// give for the cap on the runtime's `rt_mkdir`: the default 0o777, a
+/// literal, a module constant bound once (and arithmetic of such), 0o777
+/// more when `parents` may be true; none for a parameter, a constant a
+/// function rebinds, `**kwargs`. A chain of 2000 constants and 2000 calls
+/// read in time.
+#[test]
+fn folder_modes_record_the_most_bits_each_mkdir_can_give() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.py"),
+        r#"from pathlib import Path
+
+DIR_MODE = 0o750
+SHARED = 0o700
+
+
+def bump() -> None:
+    global SHARED
+    SHARED = 0o777
+
+
+def make(base: str, mode: int = 0o750, **extra: bool) -> None:
+    Path(base).mkdir()
+    Path(base, "a").mkdir(mode=0o700)
+    Path(base, "b").mkdir(DIR_MODE, True)
+    Path(base, "c").mkdir(mode=DIR_MODE & ~0o022, exist_ok=True)
+    Path(base, "d").mkdir(mode=mode)
+    Path(base, "e").mkdir(mode=SHARED)
+    Path(base, "f").mkdir(0o700, parents=False)
+    Path(base, "g").mkdir(0o700, **extra)
+"#,
+    )
+    .unwrap();
+    let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+    let records = &program.modules[0].file_modes;
+    let got: Vec<(u32, Option<u64>)> = records.iter().map(|r| (r.line, r.bound)).collect();
+    assert_eq!(
+        got,
+        [
+            (13, Some(0o777)),
+            (14, Some(0o700)),
+            (15, Some(0o777)),
+            (16, Some(0o750)),
+            (17, None),
+            (18, None),
+            (19, Some(0o700)),
+            (20, None),
+        ]
+    );
+    assert!(
+        records
+            .iter()
+            .all(|r| r.call == "Path.mkdir" && r.mode.is_none())
+    );
+    assert_eq!(records[3].options.as_deref(), Some("DIR_MODE & ~18"));
+
+    let n = 2000;
+    let mut text = String::from("from pathlib import Path\n\nM0 = 0o700\n");
+    for i in 1..n {
+        text.push_str(&format!("M{i} = M{}\n", i - 1));
+    }
+    text.push_str("\n\ndef make(base: str) -> None:\n");
+    for _ in 0..n {
+        text.push_str(&format!(
+            "    Path(base).mkdir(mode=M{}, exist_ok=True)\n",
+            n - 1
+        ));
+    }
+    fs::write(dir.path().join("main.py"), text).unwrap();
+    let started = std::time::Instant::now();
+    let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(started.elapsed().as_secs() < 60, "{:?}", started.elapsed());
+    let records = &program.modules[0].file_modes;
+    assert_eq!(records.len(), n);
+    assert!(records.iter().all(|r| r.bound == Some(0o700)));
+}
+
 #[test]
 fn syntax_errors_stop_the_frontend() {
     let dir = tempfile::tempdir().unwrap();
@@ -1534,6 +1612,7 @@ fn extract_py_within(src: &Path, data: u64) -> Program {
         file_size: 64 << 20,
         data,
         tasks_headroom: 2048,
+        umask: None,
     });
     let out = rustport::exec::run(&spec).unwrap_or_else(|e| panic!("{e:?}"));
     assert!(

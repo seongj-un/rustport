@@ -1202,6 +1202,7 @@ pub fn read_stdin_utf8() -> std::io::Result<String> {
 /// TypeScript code changes files may call them.
 pub fn rt_write_file(path: &str, content: &str, mode: Option<u32>) -> std::io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
+    check_mode(path, "open", mode.unwrap_or(0o666), false)?;
     std::fs::OpenOptions::new()
         .write(true)
         .create(true)
@@ -1216,6 +1217,7 @@ pub fn rt_write_file(path: &str, content: &str, mode: Option<u32>) -> std::io::R
 /// when it is missing, with `mode` as in [`rt_write_file`].
 pub fn rt_append_file(path: &str, content: &str, mode: Option<u32>) -> std::io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
+    check_mode(path, "open", mode.unwrap_or(0o666), false)?;
     std::fs::OpenOptions::new()
         .append(true)
         .create(true)
@@ -1236,6 +1238,8 @@ pub fn rt_mkdir(path: &str, recursive: bool, mode: Option<u32>) -> std::io::Resu
     use std::os::unix::fs::DirBuilderExt;
     let made = if path.is_empty() {
         Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+    } else if let Err(e) = check_mode(path, "mkdir", mode.unwrap_or(0o777), true) {
+        return Err(e);
     } else {
         std::fs::DirBuilder::new()
             .recursive(recursive)
@@ -1243,6 +1247,42 @@ pub fn rt_mkdir(path: &str, recursive: bool, mode: Option<u32>) -> std::io::Resu
             .create(path)
     };
     made.map_err(|e| node_io_error(e, path, "mkdir"))
+}
+
+// Issue #71: the most permission bits the program may give a file and a
+// folder it makes, from the TypeScript original's calls (`None`: no cap).
+// `src/main.rs` seals them before any module runs; a later call changes
+// nothing. Not public: the prompt shows the public items only.
+struct ModeCaps {
+    file: Option<u32>,
+    folder: Option<u32>,
+}
+
+static MODE_CAPS: std::sync::OnceLock<ModeCaps> = std::sync::OnceLock::new();
+
+pub(crate) fn seal_mode_caps(file: Option<u32>, folder: Option<u32>) {
+    let _ = MODE_CAPS.set(ModeCaps { file, folder });
+}
+
+// Refuses `mode` past its kind's cap right before the system call, in
+// Node's words: `EACCES: permission bits 0777 are more than the original
+// program gives (0755), mkdir 'd'`.
+fn check_mode(path: &str, op: &str, mode: u32, folder: bool) -> std::io::Result<()> {
+    let caps = MODE_CAPS.get_or_init(|| ModeCaps {
+        file: None,
+        folder: None,
+    });
+    let cap = if folder { caps.folder } else { caps.file };
+    match cap {
+        Some(cap) if mode & 0o7777 & !cap != 0 => Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "EACCES: permission bits {:04o} are more than the original program gives ({cap:04o}), {op} '{path}'",
+                mode & 0o7777
+            ),
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// `fs.existsSync(path)`.

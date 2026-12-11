@@ -12,16 +12,18 @@
 //! - functions the rules wrote, and items other than functions, `use` lines,
 //!   helper types, consts and `impl` blocks, are not taken.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use proc_macro2::{Delimiter, Spacing, TokenStream, TokenTree};
 use quote::ToTokens;
 use syn::ext::IdentExt;
+use syn::parse::Parser;
 
 use crate::crate_check::{self, ALLOWED_CRATES, ALLOWED_PROCESS_ITEMS};
 use crate::skeleton::{
     Filled, RUNTIME_C_WRITES, RUNTIME_GO_WRITES, RUNTIME_JS_WRITES, RUNTIME_PY_WRITES, Skeleton,
-    Slot, SlotKind, slice_lines,
+    Slot, SlotKind,
 };
 
 /// Path roots every module may use besides the allowed crates and the
@@ -83,12 +85,20 @@ impl Answer {
         for (module, owner, name, code) in &self.methods {
             filled.set_method(module, owner, name, code.clone());
         }
+        // The names each module imports, read once (issue #69: reading
+        // every line again for each new one took 4000 lines past a
+        // minute).
+        let mut imported: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for (module, line) in &self.uses {
             let lines = filled.uses.entry(module.clone()).or_default();
+            let names = imported
+                .entry(module.clone())
+                .or_insert_with(|| lines.iter().filter_map(|l| use_leaf_name(l)).collect());
             // One name, one import: a second `use` of a name already
             // imported would not compile.
-            let name = use_leaf_name(line);
-            if name.is_some() && lines.iter().any(|l| use_leaf_name(l) == name) {
+            if let Some(name) = use_leaf_name(line)
+                && !names.insert(name)
+            {
                 continue;
             }
             lines.insert(line.clone());
@@ -178,6 +188,23 @@ pub struct Ask<'a> {
 pub fn read(ask: &Ask<'_>, text: &str) -> Answer {
     let mut answer = Answer::default();
     let found = blocks(text);
+    let mut skeleton_types: BTreeSet<String> = ask
+        .skeleton
+        .slots
+        .iter()
+        .filter_map(|s| s.owner.as_deref())
+        .map(|o| o.split_once(" for ").map_or(o, |(_, ty)| ty).to_string())
+        .collect();
+    for module in &ask.skeleton.modules {
+        if let Ok(header) = syn::parse_file(&module.header) {
+            skeleton_types.extend(header.items.iter().filter_map(|item| match item {
+                syn::Item::Struct(s) => Some(s.ident.to_string()),
+                syn::Item::Enum(e) => Some(e.ident.to_string()),
+                syn::Item::Type(t) => Some(t.ident.to_string()),
+                _ => None,
+            }));
+        }
+    }
     if found.is_empty() {
         answer.problems.push(Problem {
             id: None,
@@ -216,12 +243,44 @@ pub fn read(ask: &Ask<'_>, text: &str) -> Answer {
                 continue;
             }
         };
+        let header = ask
+            .skeleton
+            .modules
+            .iter()
+            .find(|m| m.name == module)
+            .and_then(|m| syn::parse_file(&m.header).ok());
+        let in_scope_names = in_scope(ask.skeleton, &module);
+        let table = SlotTable::new(ask.skeleton, &module, header.as_ref());
         let reader = Reader {
             ask,
             module: &module,
             code: &block.code,
+            line_starts: std::iter::once(0)
+                .chain(block.code.match_indices('\n').map(|(i, _)| i + 1))
+                .collect(),
             local_roots: local_roots(ask.skeleton, &module, &file),
-            in_scope: in_scope(ask.skeleton, &module),
+            in_scope: in_scope_names,
+            table,
+            imported: RefCell::new(
+                answer
+                    .uses
+                    .iter()
+                    .filter(|(m, _)| *m == module)
+                    .filter_map(|(_, l)| use_leaf_name(l))
+                    .collect(),
+            ),
+            skeleton_types: &skeleton_types,
+            own_types: file
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    syn::Item::Struct(s) => Some(s.ident.to_string()),
+                    syn::Item::Enum(e) => Some(e.ident.to_string()),
+                    syn::Item::Type(t) => Some(t.ident.to_string()),
+                    syn::Item::Union(u) => Some(u.ident.to_string()),
+                    _ => None,
+                })
+                .collect(),
         };
         for item in &file.items {
             reader.item(item, &mut answer);
@@ -396,15 +455,101 @@ pub fn use_leaf_name(line: &str) -> Option<String> {
     }
 }
 
+/// The slots and declared types of one module, by name: built once per
+/// code block, so that reading an answer is linear in its items (issue
+/// #69: looking each item up among the module's slots, and its type in
+/// the header's text, made 4000 `impl` blocks take 29 seconds).
+#[derive(Default)]
+struct SlotTable<'a> {
+    /// Free functions by name.
+    free: HashMap<&'a str, &'a Slot>,
+    /// Methods by owner (`Text`, `Formatter for Text`) and name.
+    methods: HashMap<(String, String), &'a Slot>,
+    /// Every slot owner.
+    owners: HashSet<&'a str>,
+    /// The owners `Trait for Ty`, by the trait's last segment and the type.
+    trait_blocks: HashMap<(String, String), &'a str>,
+    /// Types the module's header declares (`pub struct Name`).
+    declared: HashSet<String>,
+    /// Some slot of the module comes from code that writes files.
+    writes: bool,
+}
+
+impl<'a> SlotTable<'a> {
+    /// The first slot of a name wins, as a search in slot order found it.
+    fn new(skeleton: &'a Skeleton, module: &str, header: Option<&syn::File>) -> Self {
+        let mut table = SlotTable::default();
+        for slot in skeleton.slots.iter().filter(|s| s.module == module) {
+            table.writes |= slot.writes_files;
+            let Some(owner) = slot.owner.as_deref() else {
+                table.free.entry(slot.name.as_str()).or_insert(slot);
+                continue;
+            };
+            table.owners.insert(owner);
+            table
+                .methods
+                .entry((owner.to_string(), slot.name.clone()))
+                .or_insert(slot);
+            if let Some((tr, ty)) = owner.split_once(" for ") {
+                let last = tr.rsplit("::").next().unwrap_or(tr).trim();
+                table
+                    .trait_blocks
+                    .entry((last.to_string(), ty.to_string()))
+                    .or_insert(owner);
+            }
+        }
+        for item in header.map_or(&[][..], |h| &h.items[..]) {
+            let (vis, ident) = match item {
+                syn::Item::Struct(s) => (&s.vis, &s.ident),
+                syn::Item::Enum(e) => (&e.vis, &e.ident),
+                syn::Item::Type(t) => (&t.vis, &t.ident),
+                _ => continue,
+            };
+            if matches!(vis, syn::Visibility::Public(_)) {
+                table.declared.insert(ident.to_string());
+            }
+        }
+        table
+    }
+
+    fn method(&self, owner: &str, name: &str) -> Option<&'a Slot> {
+        self.methods
+            .get(&(owner.to_string(), name.to_string()))
+            .copied()
+    }
+}
+
 struct Reader<'a> {
     ask: &'a Ask<'a>,
     module: &'a str,
     code: &'a str,
+    /// The byte offset each line of `code` starts at.
+    line_starts: Vec<usize>,
     local_roots: BTreeSet<String>,
     in_scope: BTreeSet<String>,
+    table: SlotTable<'a>,
+    /// The names the answer's `use` lines bring into this module so far.
+    imported: RefCell<BTreeSet<String>>,
+    /// The types of every module of the skeleton: those the headers
+    /// declare and the slot owners'.
+    skeleton_types: &'a BTreeSet<String>,
+    /// The types the answer's code block declares.
+    own_types: BTreeSet<String>,
 }
 
 impl Reader<'_> {
+    /// The byte offset of a span position in `code`, as
+    /// [`crate::skeleton::offset`] finds it, from the line table.
+    fn offset(&self, at: proc_macro2::LineColumn) -> Option<usize> {
+        let start = *self.line_starts.get(at.line.checked_sub(1)?)?;
+        let rest = &self.code[start..];
+        let column = rest
+            .char_indices()
+            .nth(at.column)
+            .map_or(rest.len(), |(i, _)| i);
+        Some(start + column)
+    }
+
     /// The item's text as the model wrote it, with the indentation of an
     /// item nested in an `impl` block taken off.
     fn text_of(&self, tokens: TokenStream) -> Option<String> {
@@ -412,13 +557,15 @@ impl Reader<'_> {
         let first = iter.next()?;
         let last = iter.last().unwrap_or_else(|| first.clone());
         let start = first.span().start();
-        let text = slice_lines(self.code, start, last.span().end())?;
-        let indent = self
+        let text = self
             .code
-            .lines()
-            .nth(start.line.saturating_sub(1))
-            .map(|line| {
-                line.chars()
+            .get(self.offset(start)?..self.offset(last.span().end())?)?;
+        let indent = self
+            .line_starts
+            .get(start.line.saturating_sub(1))
+            .map(|&at| {
+                self.code[at..]
+                    .chars()
                     .take_while(|c| *c == ' ')
                     .count()
                     .min(start.column)
@@ -439,18 +586,19 @@ impl Reader<'_> {
     /// Whether code in this module may write files: some function of the
     /// module comes from TypeScript or Python that writes files.
     fn module_writes(&self) -> bool {
-        self.ask
-            .skeleton
-            .module_slots(self.module)
-            .iter()
-            .any(|s| s.writes_files)
+        self.table.writes
     }
 
     fn item(&self, item: &syn::Item, answer: &mut Answer) {
         match item {
             syn::Item::Use(u) => {
                 // `check` runs `use_problems` on every `use`, this one too.
-                let problems = self.check(u.to_token_stream(), self.module_writes());
+                let writes = if self.module_writes() {
+                    Writes::Allowed
+                } else {
+                    Writes::NotInOriginal
+                };
+                let problems = self.check(u.to_token_stream(), writes);
                 if problems.is_empty() {
                     // One line per imported name; names the module already
                     // has (the skeleton's imports, its own items) are left
@@ -461,14 +609,13 @@ impl Reader<'_> {
                     }
                     let mut leaves = Vec::new();
                     flatten_use(&u.tree, &mut prefix, &mut leaves);
+                    let mut imported = self.imported.borrow_mut();
                     for (line, name) in leaves {
-                        let taken = name.as_ref().is_some_and(|n| {
-                            self.in_scope.contains(n)
-                                || answer.uses.iter().any(|(m, l)| {
-                                    m == self.module && use_leaf_name(l).as_ref() == Some(n)
-                                })
-                        });
+                        let taken = name
+                            .as_ref()
+                            .is_some_and(|n| self.in_scope.contains(n) || imported.contains(n));
                         if !taken {
+                            imported.extend(name);
                             answer.uses.push((self.module.to_string(), line));
                         }
                     }
@@ -480,13 +627,7 @@ impl Reader<'_> {
             }
             syn::Item::Fn(f) => {
                 let name = f.sig.ident.to_string();
-                let slot = self
-                    .ask
-                    .skeleton
-                    .module_slots(self.module)
-                    .into_iter()
-                    .find(|s| s.owner.is_none() && s.name == name);
-                match slot {
+                match self.table.free.get(name.as_str()) {
                     Some(slot) => self.slot_fn(slot, &f.vis, &f.sig, f.to_token_stream(), answer),
                     None => self.helper(format!("fn {name}"), item.to_token_stream(), answer),
                 }
@@ -541,7 +682,7 @@ impl Reader<'_> {
             ));
             return;
         }
-        let problems = self.check(tokens.clone(), self.module_writes());
+        let problems = self.check(tokens.clone(), Writes::Helper);
         if !problems.is_empty() {
             for message in problems {
                 answer.problems.push(Problem {
@@ -563,20 +704,26 @@ impl Reader<'_> {
             }
             _ => None,
         };
+        // Issue #69: the type, past references and parentheses, is one
+        // name; a path (`impl Drop for crate::report::Text`) adds to
+        // another module's type, which no check here sees.
+        let Ok(base_name) = impl_type_name(&imp.self_ty) else {
+            answer.problems.push(Problem {
+                id: None,
+                message: format!(
+                    "impl 블록의 타입은 경로 없이 이름 하나로 써야 합니다(다른 모듈의 타입에는 구현을 더할 수 없습니다): impl .. for {}",
+                    imp.self_ty.to_token_stream()
+                ),
+            });
+            return;
+        };
         let known = self_name.as_ref().is_some_and(|name| {
-            self.ask
-                .skeleton
-                .module_slots(self.module)
-                .iter()
-                .any(|s| s.owner.as_deref() == Some(name))
-                || self
-                    .ask
-                    .skeleton
-                    .modules
-                    .iter()
-                    .find(|m| m.name == self.module)
-                    .is_some_and(|m| declares_type(&m.header, name))
+            self.table.owners.contains(name.as_str()) || self.table.declared.contains(name)
         });
+        // A skeleton type of another module, imported by its name.
+        let skeleton_type = base_name
+            .as_ref()
+            .is_some_and(|n| self.skeleton_types.contains(n) && !self.own_types.contains(n));
         // Go: the methods a type has for a project interface are slots in
         // the skeleton's `impl Trait for Type` block (the slot's owner is
         // that block, `Formatter for Text`).
@@ -602,7 +749,7 @@ impl Reader<'_> {
                 ),
                 None => format!("impl {ty}"),
             };
-            if imp.trait_.is_some() && known {
+            if imp.trait_.is_some() && (known || skeleton_type) {
                 answer.problems.push(Problem {
                     id: None,
                     message: format!(
@@ -624,17 +771,11 @@ impl Reader<'_> {
                 continue;
             };
             let name = f.sig.ident.to_string();
-            let slot = self
-                .ask
-                .skeleton
-                .module_slots(self.module)
-                .into_iter()
-                .find(|s| s.owner.as_deref() == Some(owner.as_str()) && s.name == name);
-            match slot {
+            match self.table.method(&owner, &name) {
                 Some(slot) => self.slot_fn(slot, &f.vis, &f.sig, f.to_token_stream(), answer),
                 None => {
                     let id = format!("{}::{owner}::{name}", self.module);
-                    let problems = self.check(f.to_token_stream(), self.module_writes());
+                    let problems = self.check(f.to_token_stream(), Writes::Helper);
                     if !problems.is_empty() {
                         for message in problems {
                             answer.problems.push(Problem {
@@ -659,16 +800,10 @@ impl Reader<'_> {
     /// last segment as `path` (`Formatter`, `crate::report::Formatter`).
     fn trait_block(&self, path: &syn::Path, ty: &str) -> Option<String> {
         let last = path.segments.last()?.ident.to_string();
-        self.ask
-            .skeleton
-            .module_slots(self.module)
-            .into_iter()
-            .filter_map(|s| s.owner.clone())
-            .find(|owner| {
-                owner.split_once(" for ").is_some_and(|(tr, t)| {
-                    t == ty && tr.rsplit("::").next().is_some_and(|l| l.trim() == last)
-                })
-            })
+        self.table
+            .trait_blocks
+            .get(&(last, ty.to_string()))
+            .map(|owner| owner.to_string())
     }
 
     /// The methods of a trait block the skeleton has (`impl Formatter for
@@ -684,13 +819,7 @@ impl Reader<'_> {
                 continue;
             };
             let name = f.sig.ident.to_string();
-            let slot = self
-                .ask
-                .skeleton
-                .module_slots(self.module)
-                .into_iter()
-                .find(|s| s.owner.as_deref() == Some(block) && s.name == name);
-            match slot {
+            match self.table.method(block, &name) {
                 Some(slot) => self.slot_fn(slot, &f.vis, &f.sig, f.to_token_stream(), answer),
                 None => answer.problems.push(Problem {
                     id: None,
@@ -753,46 +882,22 @@ impl Reader<'_> {
             );
             return;
         }
-        let mut problems = self.check(tokens.clone(), slot.writes_files);
+        let writes = if slot.writes_files {
+            Writes::Allowed
+        } else {
+            Writes::NotInOriginal
+        };
+        let mut problems = self.check(tokens.clone(), writes);
         // Issue #57: Python's `$` (not MULTILINE) also matches before one
         // final newline, which only the runtime's helpers reproduce.
         if slot.regex_helper && !calls_regex_helper(&tokens) {
             problems.push(REGEX_HELPER_PROBLEM.to_string());
         }
-        // The permission bits the original gives a file or folder must
-        // reach the `rt_` call: a missing `Some(0o600)` makes the file
-        // with the default mode, which no case output shows. (C writes
-        // octal as `0644`, read here as decimal: not checked.)
-        // Only what the `rt_` calls get counts (a stray `384` elsewhere
-        // does not), and a mode the original gives by a name (`{ mode:
-        // FILE_MODE }`, issue #31; TypeScript also `{ mode: fileMode }` and
-        // `{ mode }`, issue #35) needs that name there, compared without
-        // case or `_` (`fileMode` is `file_mode` in Rust). An options
-        // object the function passes whole (`OPTS` with `const OPTS = {
-        // mode: 0o600 }`) needs its name or every mode it gives. A name and
-        // what the original binds it to (`MODE = 0o600`) stand for each
-        // other, and an answer name bound to a literal (`let mode =
-        // 0o600;`) counts as the literal (issue #37).
-        // TypeScript compares with what the frontend's type checker
-        // recorded for each call (`file_modes`, issue #41); Python reads
-        // the source.
-        if slot.writes_files && !self.ask.skeleton.is_c() {
-            let (mut given, names) = rt_call_arguments(tokens.clone());
-            let bound = answer_int_bindings(tokens.clone());
-            given.extend(names.iter().filter_map(|n| bound.get(n).copied()));
-            let keys: BTreeSet<String> = names.iter().map(|n| mode_key(n)).collect();
-            let passed = Passed {
-                given: &given,
-                keys: &keys,
-                bound: &bound,
-            };
-            if self.ask.skeleton.is_python() {
-                problems.extend(self.python_mode_problems(slot, &passed));
-            } else {
-                // Go compares with what `go/types` resolved for each call,
-                // as TypeScript does with its checker (stage 4 decision 7).
-                problems.extend(recorded_mode_problems(slot, &passed, self.lang()));
-            }
+        // Issue #71: how the answer writes its permission arguments is not
+        // checked here; the runtime refuses bits past the caps the rules
+        // hand it, and compare checks the bits of what each case made.
+        if slot.writes_files {
+            problems.extend(self.rt_write_problems(slot, &tokens));
         }
         if !problems.is_empty() {
             for message in problems {
@@ -833,67 +938,124 @@ impl Reader<'_> {
         }
     }
 
-    /// Python: the permission bits a function's source gives that the
-    /// answer's `rt_` calls do not pass (issues #29, #31, #35, #37): the
-    /// values and SCREAMING_CASE names of the whole source, each name met
-    /// by itself or by what the source binds it to, and the options
-    /// constants it names.
-    fn python_mode_problems(&self, slot: &Slot, passed: &Passed<'_>) -> Vec<String> {
+    /// Issue #69: the runtime's file-changing calls in a slot whose
+    /// original changes files. Each is called where it is named (not
+    /// taken as a value, which would hide the calls); in a closure or a
+    /// nested function only where the original's write is in a function
+    /// literal; and in TypeScript and Go a slot makes no more calls of one
+    /// function than the frontend recorded calls of its original
+    /// (`os.MkdirAll` for `rt_mkdir_all`). A mode the frontend could not
+    /// follow is refused (issue #43; `convert` stops before asking for
+    /// such a function, issue #45).
+    ///
+    /// Issue #71: the permission arguments themselves are not read. The
+    /// runtime refuses bits past the caps the rules hand it from the
+    /// frontend's records (`skeleton::mode_caps`), whatever expression
+    /// gives them (a name, an alias, `&mut`, a caller's value), and
+    /// compare checks the bits of what each case made; so an answer may
+    /// convert its mode as Rust's types need (`o.mode.map(|m| m as u32)`,
+    /// `mode.unwrap_or(0o750) as u32`).
+    fn rt_write_problems(&self, slot: &Slot, tokens: &TokenStream) -> Vec<String> {
         let mut problems = Vec::new();
-        let bindings = mode_bindings(&slot.ts_source);
-        let no_literals = BTreeSet::new();
-        let passes_name = |name: &str| {
-            let literals = bindings.get(name).map_or(&no_literals, |b| &b.literals);
-            passed.name(name, literals)
+        let (_, bare) = rt_write_calls(tokens.clone(), self.runtime_writes());
+        for name in bare.iter().collect::<BTreeSet<_>>() {
+            problems.push(format!(
+                "파일을 바꾸는 런타임 함수는 이름을 쓴 그 자리에서 바로 불러야 합니다(함수 값으로 담거나 넘길 수 없습니다): {name}"
+            ));
+        }
+        // A write in a closure or a nested function runs as often as it is
+        // called, past the count below (PR #70 review): taken only where
+        // the frontend recorded the original's write in a function
+        // literal (Go `func(..) {..}`, a TypeScript arrow or function
+        // expression; Python a `lambda` or nested `def` in the source; C
+        // has none).
+        problems.extend(opaque_macro_problems(tokens, self.runtime_writes()));
+        let in_closures = rt_in_closures(tokens, self.runtime_writes());
+        if !in_closures.is_empty() && !self.function_literal_writes(slot) {
+            problems.push(format!(
+                "원본 {} 함수의 파일 쓰기는 함수 리터럴(클로저) 안에 있지 않으므로, 클로저나 중첩 함수 안에서 파일을 바꾸는 런타임 함수를 부를 수 없습니다: {}. 자리 함수 본문에서 바로 부르세요",
+                self.lang(),
+                in_closures.into_iter().collect::<Vec<_>>().join(", ")
+            ));
+        }
+        let lang = self.lang();
+        let skeleton = self.ask.skeleton;
+        let known: &[WriteCall] = if skeleton.is_go() {
+            GO_WRITE_CALLS
+        } else if skeleton.is_python() {
+            PY_WRITE_CALLS
+        } else if skeleton.is_c() {
+            return problems;
+        } else {
+            TS_WRITE_CALLS
         };
-        let passes_binding = |name: &str| {
-            bindings
-                .get(name)
-                .is_some_and(|b| passed.all(&b.literals, &b.names))
-        };
-        for mode in original_modes(&slot.ts_source).difference(passed.given) {
-            let by_name = bindings
-                .iter()
-                .any(|(name, b)| b.literals.contains(mode) && passes_name(name));
-            if !by_name {
-                problems.push(format!(
-                    "원본 {} 함수가 권한 {mode:#o}를 주는데 응답에 그 값이 없습니다. rt_ 함수의 mode 인자로 Some({mode:#o})를 넘겨 주세요",
-                    self.lang()
-                ));
+        // Python has no records: no counts.
+        if skeleton.is_python() {
+            return problems;
+        }
+        let mut unknown = false;
+        for record in &slot.file_modes {
+            let Some(mode) = &record.mode else { continue };
+            if mode.names.is_empty() && mode.literals.is_empty() && mode.parts.is_empty() {
+                unknown = true;
+                let message = format!(
+                    "원본 {lang} 함수의 {}({}번째 줄)가 권한을 `{}`로 주는데 프런트엔드가 그 권한이 어디서 오는지 알아내지 못했습니다. 권한을 확인할 수 없어 이 응답을 받지 않습니다",
+                    record.call,
+                    record.line,
+                    record.options.as_deref().unwrap_or("")
+                );
+                if !problems.contains(&message) {
+                    problems.push(message);
+                }
             }
         }
-        for name in mode_names(&slot.ts_source) {
-            if !passes_name(&name) && !passes_binding(&name) {
-                problems.push(format!(
-                    "원본 {} 함수가 권한을 {name}로 주는데 응답의 rt_ 호출 인자에 {name}가 없습니다. rt_ 함수의 mode 인자로 Some({name})를 넘겨 주세요",
-                    self.lang()
-                ));
+        if unknown {
+            return problems;
+        }
+        // By family: the originals a runtime function may stand for
+        // (TypeScript's writeFileSync with `flag: "a"` is rt_append_file).
+        let mut recorded: BTreeMap<String, usize> = BTreeMap::new();
+        for record in &slot.file_modes {
+            let last = record.call.rsplit('.').next().unwrap_or(&record.call);
+            if let Some(call) = known.iter().find(|c| c.originals.contains(&last)) {
+                *recorded.entry(call.family()).or_default() += 1;
             }
         }
-        for (constant, modes, names) in mode_constants(self.ask.skeleton, slot) {
-            let whole = passed.keys.contains(&mode_key(constant));
-            let each = modes.is_subset(passed.given)
-                && names.iter().all(|n| passed.keys.contains(&mode_key(n)));
-            if !whole && !each {
-                let what: Vec<String> = modes
+        for (family, most) in path_counts(tokens, known) {
+            let calls = recorded.get(&family).copied().unwrap_or(0);
+            if most > calls {
+                let runtimes: Vec<&str> = known
                     .iter()
-                    .map(|m| format!("{m:#o}"))
-                    .chain(names.iter().cloned())
+                    .filter(|c| c.family() == family)
+                    .map(|c| c.runtime)
                     .collect();
                 problems.push(format!(
-                    "원본 {} 함수가 넘기는 옵션 {constant}가 권한 {}를 주는데 응답의 rt_ 호출 인자에 그 값이 없습니다. rt_ 함수의 mode 인자로 넘겨 주세요",
-                    self.lang(),
-                    what.join(", ")
+                    "원본 {lang} 함수의 {family} 호출은 {calls}번인데 응답은 한 실행 경로에서 {}를 {most}번 부릅니다. 원본의 호출마다 한 번씩만 부르세요",
+                    runtimes.join(", ")
                 ));
             }
         }
         problems
     }
 
-    fn check(&self, tokens: TokenStream, writes_files: bool) -> Vec<String> {
+    fn check(&self, tokens: TokenStream, writes: Writes) -> Vec<String> {
         let mut problems = BTreeSet::new();
         // Every `use`, also inside a function body or an `impl` block.
         problems.extend(nested_use_problems(&tokens));
+        if nested_impl(&tokens, self.skeleton_types) {
+            problems.insert(
+                "함수 본문, 클로저, 상수와 매크로 인자 안에는 경로로 쓴 타입이나 뼈대의 타입에 대한 impl 블록을 둘 수 없습니다(보조 impl 블록은 모듈 맨 위에 두세요)"
+                    .to_string(),
+            );
+        }
+        // PR #70 review: a skeleton type under another name would take an
+        // `impl` block no check here sees as the skeleton's.
+        if let Some(rename) = skeleton_type_rename(&tokens, self.skeleton_types, &self.local_roots)
+        {
+            problems.insert(format!(
+                "뼈대의 타입을 다른 이름으로 부를 수 없습니다(type 별칭, use .. as): {rename}. 뼈대의 이름 그대로 쓰세요"
+            ));
+        }
         // The crate check refuses `process` passed bare to a macro before
         // the build, which would stop the whole conversion; refused here,
         // only this item is asked again.
@@ -938,13 +1100,31 @@ impl Reader<'_> {
                 // path, a `use`, after a renamed or associated type, as a
                 // method or as a value. They are the only way model code
                 // changes files (no `std::fs`), and no project name takes
-                // them (`names::value`).
-                w if !writes_files && self.runtime_writes().contains(&w) => {
-                    problems.insert(format!(
-                        "원본 {} 함수가 파일을 바꾸지 않으므로 파일을 바꾸는 런타임 함수를 쓸 수 없습니다: {w}",
-                        self.lang()
-                    ));
-                }
+                // them (`names::value`). Only a slot whose original
+                // changes files names them, never under another name
+                // (`use go::os::rt_mkdir as m`), and no helper does (issue
+                // #69: a helper the slot calls hid what it writes).
+                w if self.runtime_writes().contains(&w) => match writes {
+                    Writes::Allowed => {
+                        if matches!(flat.get(i + 1), Some(Tok::Ident(a)) if a == "as") {
+                            problems.insert(format!(
+                                "파일을 바꾸는 런타임 함수를 다른 이름으로 가져올 수 없습니다: {w} as ..."
+                            ));
+                        }
+                    }
+                    Writes::NotInOriginal => {
+                        problems.insert(format!(
+                            "원본 {} 함수가 파일을 바꾸지 않으므로 파일을 바꾸는 런타임 함수를 쓸 수 없습니다: {w}",
+                            self.lang()
+                        ));
+                    }
+                    Writes::Helper => {
+                        problems.insert(format!(
+                            "보조 함수, 보조 타입과 보조 메서드에서는 파일을 바꾸는 런타임 함수를 쓸 수 없습니다: {w}. 원본 {} 함수가 파일을 바꾸는 그 함수 안에서 바로 부르세요",
+                            self.lang()
+                        ));
+                    }
+                },
                 // `std::fs::write`, `std::os::unix::fs::symlink`,
                 // `s::fs::write` after a renamed `std`, `use std::fs::File`:
                 // the module, followed by `::`, in any path or `use`. Where
@@ -1043,6 +1223,17 @@ impl Reader<'_> {
             if (a == "std" || a == "core") && b == "net" {
                 problems.insert("네트워크(std::net)를 쓸 수 없습니다".to_string());
             }
+        }
+    }
+
+    /// Whether the original writes in a function literal: Go and
+    /// TypeScript as the frontend recorded each call, Python by a `lambda`
+    /// or a nested `def` in the source; C has none.
+    fn function_literal_writes(&self, slot: &Slot) -> bool {
+        if self.ask.skeleton.is_python() {
+            python_function_literal(&slot.ts_source)
+        } else {
+            slot.file_modes.iter().any(|r| r.in_function_literal)
         }
     }
 
@@ -1153,11 +1344,13 @@ fn standard_streams(
 ) {
     for (i, token) in flat.iter().enumerate() {
         let Tok::Ident(word) = token else { continue };
-        // `go::println!`: the macro's path starts at another module.
+        // `go::println!`, `crate::go::println!`: the runtime's macro (issue
+        // #69: any other module, `s::println!` after `use std as s`, was
+        // std's).
         let runtime = runtime_macros
             && i >= 2
             && matches!(flat[i - 1], Tok::PathSep)
-            && matches!(&flat[i - 2], Tok::Ident(root) if root != "std" && root != "core");
+            && matches!(&flat[i - 2], Tok::Ident(root) if root == "go");
         if PRINT_MACROS.contains(&word.as_str())
             && matches!(flat.get(i + 1), Some(Tok::Bang))
             && !runtime
@@ -1171,33 +1364,47 @@ fn standard_streams(
             problems.insert(message.to_string());
         }
     }
-    struct Uses(bool, bool);
+    /// Streams imported, `io` renamed, a printing macro imported, a std
+    /// root renamed.
+    struct Uses(bool, bool, bool, bool);
     impl<'ast> syn::visit::Visit<'ast> for Uses {
         fn visit_item_use(&mut self, u: &'ast syn::ItemUse) {
-            fn walk(tree: &syn::UseTree, under_io: bool, found: &mut Uses) {
+            /// `parent`: the path segment the tree is under (None at the
+            /// root).
+            fn walk(tree: &syn::UseTree, parent: Option<&str>, found: &mut Uses) {
+                let under_io = parent == Some("io");
+                let std_root = |name: &str| ["std", "core", "alloc"].contains(&name);
                 match tree {
-                    syn::UseTree::Path(p) => walk(&p.tree, p.ident.unraw() == "io", found),
+                    syn::UseTree::Path(p) => {
+                        let ident = p.ident.unraw().to_string();
+                        walk(&p.tree, Some(&ident), found)
+                    }
                     syn::UseTree::Name(n) => {
-                        found.0 |=
-                            under_io && STD_STREAMS.contains(&n.ident.unraw().to_string().as_str());
+                        let name = n.ident.unraw().to_string();
+                        found.0 |= under_io && STD_STREAMS.contains(&name.as_str());
+                        found.2 |= PRINT_MACROS.contains(&name.as_str());
                     }
                     syn::UseTree::Rename(r) => {
                         let name = r.ident.unraw().to_string();
                         found.0 |= under_io && STD_STREAMS.contains(&name.as_str());
                         found.1 |= name == "io" || (under_io && name == "self");
+                        found.2 |= PRINT_MACROS.contains(&name.as_str());
+                        // `use std as s`, `use std::{self as s}`.
+                        found.3 |= (parent.is_none() && std_root(&name))
+                            || (name == "self" && parent.is_some_and(std_root));
                     }
                     syn::UseTree::Glob(_) => found.0 |= under_io,
                     syn::UseTree::Group(g) => {
                         for t in &g.items {
-                            walk(t, under_io, found);
+                            walk(t, parent, found);
                         }
                     }
                 }
             }
-            walk(&u.tree, false, self);
+            walk(&u.tree, None, self);
         }
     }
-    let mut uses = Uses(false, false);
+    let mut uses = Uses(false, false, false, false);
     if let Ok(item) = syn::parse2::<syn::Item>(tokens.clone()) {
         syn::visit::Visit::visit_item(&mut uses, &item);
     } else if let Ok(item) = syn::parse2::<syn::ImplItem>(tokens.clone()) {
@@ -1211,6 +1418,127 @@ fn standard_streams(
             format!("{lang} 변환에서는 std::io 모듈을 다른 이름으로 가져올 수 없습니다(표준 입출력 검사): io as ..."),
         );
     }
+    // Issue #69: `use std::println as say;` hid the macro's name.
+    if uses.2 {
+        problems.insert(format!(
+            "{lang} 변환에서는 출력 매크로({})를 use로 가져올 수 없습니다(표준 입출력 검사)",
+            PRINT_MACROS.join(", ")
+        ));
+    }
+    if uses.3 {
+        problems.insert(format!(
+            "{lang} 변환에서는 std, core, alloc을 다른 이름으로 가져올 수 없습니다(표준 입출력 검사): std as ..."
+        ));
+    }
+}
+
+/// The name of the type an `impl` block is for, past references and
+/// parentheses: `Ok(Some(name))` for one name, `Err(())` for a path
+/// (`crate::report::Text`, `<T as X>::Y`), `Ok(None)` for a tuple, an
+/// array and the like.
+fn impl_type_name(ty: &syn::Type) -> Result<Option<String>, ()> {
+    let mut base = ty;
+    loop {
+        base = match base {
+            syn::Type::Reference(r) => &r.elem,
+            syn::Type::Paren(p) => &p.elem,
+            syn::Type::Group(g) => &g.elem,
+            _ => break,
+        };
+    }
+    match base {
+        syn::Type::Path(p)
+            if p.qself.is_none()
+                && p.path.leading_colon.is_none()
+                && p.path.segments.len() == 1 =>
+        {
+            Ok(Some(p.path.segments[0].ident.unraw().to_string()))
+        }
+        syn::Type::Path(_) => Err(()),
+        _ => Ok(None),
+    }
+}
+
+/// Whether an item holds an `impl` block in a body (a function's, a
+/// closure's, a constant's block, also in a macro's arguments) for a type
+/// named by a path or for a type of the skeleton (`skeleton_types`) the
+/// item does not declare itself: such a block applies to the whole crate
+/// (`fn f() { impl Drop for crate::report::Text { .. } }`), past the check
+/// of the answer's own `impl` blocks (issue #69). A local type's block
+/// (`struct W; impl W { .. }`) and one for a tuple are fine.
+fn nested_impl(tokens: &TokenStream, skeleton_types: &BTreeSet<String>) -> bool {
+    struct Nested {
+        in_block: bool,
+        /// Types declared in a body.
+        local: BTreeSet<String>,
+        /// The types of the `impl` blocks in a body (`Err` for a path).
+        impls: Vec<Result<Option<String>, ()>>,
+    }
+    impl<'ast> syn::visit::Visit<'ast> for Nested {
+        fn visit_block(&mut self, block: &'ast syn::Block) {
+            let was = std::mem::replace(&mut self.in_block, true);
+            syn::visit::visit_block(self, block);
+            self.in_block = was;
+        }
+        fn visit_item_impl(&mut self, imp: &'ast syn::ItemImpl) {
+            if self.in_block {
+                self.impls.push(impl_type_name(&imp.self_ty));
+            }
+            syn::visit::visit_item_impl(self, imp);
+        }
+        fn visit_item_struct(&mut self, s: &'ast syn::ItemStruct) {
+            if self.in_block {
+                self.local.insert(s.ident.unraw().to_string());
+            }
+            syn::visit::visit_item_struct(self, s);
+        }
+        fn visit_item_enum(&mut self, e: &'ast syn::ItemEnum) {
+            if self.in_block {
+                self.local.insert(e.ident.unraw().to_string());
+            }
+            syn::visit::visit_item_enum(self, e);
+        }
+        fn visit_item_type(&mut self, t: &'ast syn::ItemType) {
+            if self.in_block {
+                self.local.insert(t.ident.unraw().to_string());
+            }
+            syn::visit::visit_item_type(self, t);
+        }
+        // A macro's arguments are tokens to syn: read them as expressions
+        // (`go::println!("{}", { impl .. 1 })`), or as an array
+        // (`vec![{ .. }; 2]`).
+        fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+            use syn::parse::Parser;
+            let parse = syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated;
+            let was = std::mem::replace(&mut self.in_block, true);
+            if let Ok(args) = parse.parse2(mac.tokens.clone()) {
+                for arg in &args {
+                    syn::visit::Visit::visit_expr(self, arg);
+                }
+            } else {
+                let tokens = &mac.tokens;
+                if let Ok(array) = syn::parse2::<syn::Expr>(quote::quote!([#tokens])) {
+                    syn::visit::Visit::visit_expr(self, &array);
+                }
+            }
+            self.in_block = was;
+        }
+    }
+    let mut nested = Nested {
+        in_block: false,
+        local: BTreeSet::new(),
+        impls: Vec::new(),
+    };
+    if let Ok(item) = syn::parse2::<syn::Item>(tokens.clone()) {
+        syn::visit::Visit::visit_item(&mut nested, &item);
+    } else if let Ok(item) = syn::parse2::<syn::ImplItem>(tokens.clone()) {
+        syn::visit::Visit::visit_impl_item(&mut nested, &item);
+    }
+    nested.impls.iter().any(|ty| match ty {
+        Err(()) => true,
+        Ok(Some(name)) => skeleton_types.contains(name) && !nested.local.contains(name),
+        Ok(None) => false,
+    })
 }
 
 /// Whether a `use` (also in a body or an `impl` block) names a module
@@ -1327,13 +1655,6 @@ fn use_problems(tree: &syn::UseTree, prefix: &mut Vec<String>, problems: &mut Ve
             }
         }
     }
-}
-
-fn declares_type(header: &str, name: &str) -> bool {
-    ["struct", "enum", "type"].iter().any(|kw| {
-        header.contains(&format!("pub {kw} {name} "))
-            || header.contains(&format!("pub {kw} {name}<"))
-    })
 }
 
 fn item_kind(item: &syn::Item) -> &'static str {
@@ -1484,252 +1805,6 @@ enum Tok {
     Other,
 }
 
-/// The permission bits the original gives what it makes: every octal
-/// literal (`0o600`) and every number right after `mode:` or `mode=`
-/// (`{ mode: 384 }`, `mkdir(mode=0o700)`). The model's `rt_` calls must
-/// pass the same values (issue #29).
-fn original_modes(source: &str) -> BTreeSet<u64> {
-    let bytes = source.as_bytes();
-    let word_before =
-        |i: usize| i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
-    let number_at = |i: usize| {
-        let rest = &source[i..];
-        let end = rest
-            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-            .unwrap_or(rest.len());
-        int_value(&rest[..end])
-    };
-    let mut found = BTreeSet::new();
-    for (i, _) in source.match_indices("0o").chain(source.match_indices("0O")) {
-        if !word_before(i) && !(i > 0 && bytes[i - 1] == b'.') {
-            found.extend(number_at(i));
-        }
-    }
-    for (i, _) in source.match_indices("mode") {
-        let rest = source[i + 4..].trim_start();
-        if word_before(i)
-            || !(rest.starts_with(':') || rest.starts_with('='))
-            || rest.starts_with("==")
-        {
-            continue;
-        }
-        let value = rest[1..].trim_start();
-        if value.starts_with(|c: char| c.is_ascii_digit()) {
-            found.extend(number_at(source.len() - value.len()));
-        }
-    }
-    found
-}
-
-/// What the answer's `rt_` calls pass, for the mode checks: their integer
-/// literals (with the literal each passed name is bound to), their names
-/// by [`mode_key`], and the literals the answer binds names to.
-struct Passed<'a> {
-    given: &'a BTreeSet<u64>,
-    keys: &'a BTreeSet<String>,
-    bound: &'a BTreeMap<String, u64>,
-}
-
-impl Passed<'_> {
-    /// `name` reaches a call, and the answer binds it to none but
-    /// `literals` (to anything when there are none).
-    fn name(&self, name: &str, literals: &BTreeSet<u64>) -> bool {
-        self.keys.contains(&mode_key(name))
-            && (literals.is_empty()
-                || self
-                    .bound
-                    .iter()
-                    .all(|(n, v)| mode_key(n) != mode_key(name) || literals.contains(v)))
-    }
-
-    /// Every one of `literals` and `names` reaches a call (and there is
-    /// one).
-    fn all(&self, literals: &BTreeSet<u64>, names: &BTreeSet<String>) -> bool {
-        (!literals.is_empty() || !names.is_empty())
-            && literals.is_subset(self.given)
-            && names.iter().all(|n| self.keys.contains(&mode_key(n)))
-    }
-}
-
-/// TypeScript: the file-making calls whose permission bits the answer's
-/// `rt_` calls do not pass, as the frontend recorded them (issue #41). A
-/// call with no mode asks for nothing; otherwise one of its `names`
-/// (unless the answer binds it to a literal the original does not), or
-/// every one of its `literals` and `parts`. A mode the frontend could not
-/// follow leaves nothing to pass and is refused (issue #43); `convert`
-/// stops before asking for such a function (issue #45). The frontend
-/// counts the calls from the syntax tree: every call named
-/// `writeFileSync`, `appendFileSync` or `mkdirSync` that is not a project
-/// declaration's has a record, an unresolved one an unknown record. Go:
-/// the same from the Go frontend's records of `os.WriteFile`,
-/// `os.OpenFile`, `os.Mkdir`, `os.MkdirAll` and `os.Create` (`lang` names
-/// the language in the problems).
-fn recorded_mode_problems(slot: &Slot, passed: &Passed<'_>, lang: &str) -> Vec<String> {
-    let mut problems = Vec::new();
-    for record in &slot.file_modes {
-        let Some(mode) = &record.mode else { continue };
-        let literals: BTreeSet<u64> = mode.literals.iter().copied().collect();
-        let parts: BTreeSet<String> = mode.parts.iter().cloned().collect();
-        if mode.names.iter().any(|n| passed.name(n, &literals)) || passed.all(&literals, &parts) {
-            continue;
-        }
-        if mode.names.is_empty() && literals.is_empty() && parts.is_empty() {
-            let message = format!(
-                "원본 {lang} 함수의 {}({}번째 줄)가 권한을 `{}`로 주는데 프런트엔드가 그 권한이 어디서 오는지 알아내지 못했습니다. 권한을 확인할 수 없어 이 응답을 받지 않습니다",
-                record.call,
-                record.line,
-                record.options.as_deref().unwrap_or("")
-            );
-            if !problems.contains(&message) {
-                problems.push(message);
-            }
-            continue;
-        }
-        let mut ways = Vec::new();
-        if !mode.names.is_empty() {
-            ways.push(format!("{} 중 하나를", mode.names.join(", ")));
-        }
-        let each: Vec<String> = literals
-            .iter()
-            .map(|v| format!("{v:#o}"))
-            .chain(parts.iter().cloned())
-            .collect();
-        if !each.is_empty() {
-            ways.push(format!("{}를 모두", each.join(", ")));
-        }
-        let message = format!(
-            "원본 {lang} 함수의 {}({}번째 줄)가 권한을 `{}`로 주는데 응답의 rt_ 호출 인자에 그 권한이 없습니다. rt_ 함수의 mode 인자에 {} 넣어 주세요(이름은 대소문자와 _를 가리지 않습니다)",
-            record.call,
-            record.line,
-            record.options.as_deref().unwrap_or(""),
-            ways.join(" 또는 ")
-        );
-        if !problems.contains(&message) {
-            problems.push(message);
-        }
-    }
-    problems
-}
-
-fn is_word_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
-}
-
-/// The index of the quote that closes the string or template literal
-/// opened at byte `open` (past the end when it does not close).
-fn string_end(bytes: &[u8], open: usize) -> usize {
-    let quote = bytes[open];
-    let mut i = open + 1;
-    while i < bytes.len() && bytes[i] != quote {
-        if bytes[i] == b'\\' {
-            i += 1;
-        }
-        i += 1;
-    }
-    i
-}
-
-/// What a source binds one name to: the integer literals and the names in
-/// the expressions it assigns (issue #37).
-#[derive(Debug, Default, PartialEq)]
-struct Binding {
-    literals: BTreeSet<u64>,
-    /// By their last part (`perms.FILE_MODE` is `FILE_MODE`).
-    names: BTreeSet<String>,
-}
-
-/// The names a source binds in statements of their own (`const mode =
-/// 0o600`, `let m: number = secret ? 0o600 : 0o644`, Python `DIR_MODE =
-/// 0o700`), with the literals and names of every expression bound to each
-/// (merged when bound more than once). String literals are skipped.
-fn mode_bindings(source: &str) -> BTreeMap<String, Binding> {
-    let ident = |s: &str| {
-        s.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_' || c == '$')
-            && s.bytes().all(is_word_byte)
-    };
-    let mut out: BTreeMap<String, Binding> = BTreeMap::new();
-    // A statement may follow `{` on the same line (`{ const mode = 0o600;`).
-    for piece in source.split([';', '\n', '{', '}']) {
-        let mut text = piece.trim();
-        for keyword in ["export ", "const ", "let ", "var "] {
-            text = text.strip_prefix(keyword).map_or(text, str::trim_start);
-        }
-        let Some((left, right)) = text.split_once('=') else {
-            continue;
-        };
-        if right.starts_with(['=', '>']) {
-            continue;
-        }
-        let name = left.split(':').next().unwrap_or("").trim();
-        if !ident(name) {
-            continue;
-        }
-        let binding = words_binding(right);
-        let merged = out.entry(name.to_string()).or_default();
-        merged.literals.extend(binding.literals);
-        merged.names.extend(binding.names);
-    }
-    out
-}
-
-/// Words that are values, not names (`undefined`, Python `None`).
-const NOT_NAMES: [&str; 9] = [
-    "true",
-    "false",
-    "null",
-    "undefined",
-    "None",
-    "True",
-    "False",
-    "this",
-    "new",
-];
-
-/// The integer literals and names of an expression outside its object
-/// literals (`secret ? 0o600 : 0o644` gives 0o600, 0o644 and `secret`;
-/// `perms.FILE_MODE` gives `FILE_MODE`), string literals skipped.
-fn words_binding(text: &str) -> Binding {
-    let ident = |s: &str| {
-        s.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_' || c == '$')
-            && s.bytes().all(is_word_byte)
-    };
-    let mut binding = Binding::default();
-    let bytes = text.as_bytes();
-    let (mut depth, mut i) = (0usize, 0);
-    while i < bytes.len() {
-        match bytes[i] {
-            b'"' | b'\'' | b'`' => {
-                i = string_end(bytes, i) + 1;
-                continue;
-            }
-            b'{' => depth += 1,
-            b'}' => depth = depth.saturating_sub(1),
-            _ => {}
-        }
-        let start = i;
-        while i < bytes.len() && (is_word_byte(bytes[i]) || bytes[i] == b'.') {
-            i += 1;
-        }
-        if i == start {
-            i += 1;
-            continue;
-        }
-        if depth > 0 {
-            continue;
-        }
-        let word = text[start..i].trim_end_matches('.');
-        if let Some(value) = int_value(word) {
-            binding.literals.insert(value);
-        } else if let Some(last) = word.rsplit('.').next()
-            && ident(last)
-            && !NOT_NAMES.contains(&last)
-        {
-            binding.names.insert(last.to_string());
-        }
-    }
-    binding
-}
-
 /// What the answer check says when a slot whose Python code needs the
 /// runtime's `$` calls neither helper (issue #57).
 const REGEX_HELPER_PROBLEM: &str = "the Python code calls re.search or re.match with a pattern whose `$` is not MULTILINE: write that `$` as `\\z` and make the call through py::re::search(&re, text) or py::re::match_(&re, text), which like Python also match before one final newline";
@@ -1749,173 +1824,483 @@ fn calls_regex_helper(tokens: &TokenStream) -> bool {
     })
 }
 
-/// The integer literals the answer binds names to in a statement of
-/// their own (`let mode = 0o600;`, `let m: u32 = 0o600;`, `const MODE:
-/// u32 = 0o600;`): a mode passed by such a name is that literal (issue
-/// #37).
-fn answer_int_bindings(tokens: TokenStream) -> BTreeMap<String, u64> {
-    fn walk(tokens: TokenStream, out: &mut BTreeMap<String, u64>) {
-        let trees: Vec<TokenTree> = tokens.into_iter().collect();
-        let punct = |t: Option<&TokenTree>, c: char| matches!(t, Some(TokenTree::Punct(p)) if p.as_char() == c);
-        for (i, tree) in trees.iter().enumerate() {
-            match tree {
-                TokenTree::Group(group) => walk(group.stream(), out),
-                TokenTree::Ident(word)
-                    if matches!(word.to_string().as_str(), "let" | "const" | "static") =>
-                {
-                    let mut j = i + 1;
-                    if matches!(trees.get(j), Some(TokenTree::Ident(m)) if m == "mut") {
-                        j += 1;
-                    }
-                    let Some(TokenTree::Ident(name)) = trees.get(j) else {
-                        continue;
-                    };
-                    // Past the type, if any, to `=`; a `;` first means none.
-                    let Some(eq) = (j + 1..trees.len())
-                        .find(|k| punct(trees.get(*k), '=') || punct(trees.get(*k), ';'))
-                    else {
-                        continue;
-                    };
-                    if !punct(trees.get(eq), '=') || !punct(trees.get(eq + 2), ';') {
-                        continue;
-                    }
-                    if let Some(TokenTree::Literal(literal)) = trees.get(eq + 1)
-                        && let Some(value) = int_value(&literal.to_string())
-                    {
-                        out.insert(name.to_string(), value);
-                    }
+/// Where the runtime's functions that change files may be named (issue
+/// #69).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Writes {
+    /// A slot whose original changes files, or a `use` of a module with
+    /// one.
+    Allowed,
+    /// A slot whose original changes no file, or a `use` of a module
+    /// without one.
+    NotInOriginal,
+    /// A helper function, type or method.
+    Helper,
+}
+
+/// A runtime function that changes files and the original's calls it
+/// stands for (the last part of the frontend's record, `MkdirAll` of
+/// `os.MkdirAll`).
+struct WriteCall {
+    runtime: &'static str,
+    /// The original's calls it may stand for, by the last part of the
+    /// frontend's record; the runtime functions of the same originals
+    /// are one family, counted together.
+    originals: &'static [&'static str],
+}
+
+impl WriteCall {
+    fn family(&self) -> String {
+        self.originals.join(", ")
+    }
+}
+
+/// Per family of runtime file functions ([`WriteCall::family`]), the most
+/// calls one run through an item makes: the branches of an `if` and the
+/// arms of a `match` count as the largest of them (`if append {
+/// rt_append_file(..) } else { rt_write_file(..) }` is one call, as the
+/// original's `writeFileSync(p, d, append ? .. : ..)` is), all else adds
+/// up, and a loop's body counts once, as the frontend records the call in
+/// it once. A macro's arguments are read as expressions, or else every
+/// call in its tokens counts.
+fn path_counts(tokens: &TokenStream, known: &[WriteCall]) -> BTreeMap<String, usize> {
+    struct Counter<'k> {
+        known: &'k [WriteCall],
+        counts: BTreeMap<String, usize>,
+    }
+    impl<'k> Counter<'k> {
+        fn name(&mut self, name: &str) {
+            if let Some(call) = self.known.iter().find(|c| c.runtime == name) {
+                *self.counts.entry(call.family()).or_default() += 1;
+            }
+        }
+        /// The counts of one branch, apart.
+        fn branch(&self, visit: impl FnOnce(&mut Counter<'k>)) -> BTreeMap<String, usize> {
+            let mut apart = Counter {
+                known: self.known,
+                counts: BTreeMap::new(),
+            };
+            visit(&mut apart);
+            apart.counts
+        }
+        /// Adds the largest of `branches`, family by family.
+        fn add_most(&mut self, branches: Vec<BTreeMap<String, usize>>) {
+            let mut most: BTreeMap<String, usize> = BTreeMap::new();
+            for counts in branches {
+                for (family, n) in counts {
+                    let at = most.entry(family).or_default();
+                    *at = (*at).max(n);
                 }
-                _ => {}
+            }
+            for (family, n) in most {
+                *self.counts.entry(family).or_default() += n;
             }
         }
     }
-    let mut out = BTreeMap::new();
-    walk(tokens, &mut out);
-    out
-}
-
-/// Python: the names a text gives permission bits by, a SCREAMING_CASE
-/// name right after `mode:` or `mode=` (`{"mode": FILE_MODE}`,
-/// `mkdir(mode=DIR_MODE)`, `perms.FILE_MODE` by its last part, issue #31).
-/// Lowercase names are left out: `open(p, mode=m)` takes an open mode, not
-/// permission bits. (TypeScript reads the frontend's records, issue #41.)
-fn mode_names(source: &str) -> BTreeSet<String> {
-    let bytes = source.as_bytes();
-    let mut found = BTreeSet::new();
-    for (i, _) in source.match_indices("mode") {
-        let before = i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
-        if before {
-            continue;
-        }
-        let rest = source[i + 4..].trim_start();
-        let gives = rest.starts_with(':') || (rest.starts_with('=') && !rest.starts_with("=="));
-        if !gives {
-            continue;
-        }
-        let value = rest[1..].trim_start();
-        let end = value
-            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.'))
-            .unwrap_or(value.len());
-        let name = value[..end].rsplit('.').next().unwrap_or("");
-        let screaming = name.starts_with(|c: char| c.is_ascii_uppercase())
-            && name
-                .chars()
-                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
-        if screaming {
-            found.insert(name.to_string());
-        }
-    }
-    found
-}
-
-/// A name as the mode checks compare it: without case and `_`, so the
-/// original's `fileMode` and `FILE_MODE` match Rust's `file_mode` (issue
-/// #35).
-fn mode_key(name: &str) -> String {
-    name.chars()
-        .filter(|c| *c != '_')
-        .map(|c| c.to_ascii_lowercase())
-        .collect()
-}
-
-/// Python: the project constants a function names whose source gives
-/// permission bits (`OPTS = {"mode": 0o600}`, passed whole, issue #35):
-/// (name, modes, mode names).
-fn mode_constants<'s>(
-    skeleton: &'s Skeleton,
-    slot: &Slot,
-) -> Vec<(&'s str, BTreeSet<u64>, BTreeSet<String>)> {
-    let words: BTreeSet<&str> = slot
-        .ts_source
-        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))
-        .filter(|w| !w.is_empty())
-        .collect();
-    skeleton
-        .slots
-        .iter()
-        .filter(|s| {
-            s.id != slot.id
-                && matches!(s.kind, SlotKind::Constant | SlotKind::SharedConstant)
-                && words.contains(s.ts_name.as_str())
-        })
-        .filter_map(|s| {
-            let modes = original_modes(&s.ts_source);
-            let names = mode_names(&s.ts_source);
-            (!modes.is_empty() || !names.is_empty()).then_some((s.ts_name.as_str(), modes, names))
-        })
-        .collect()
-}
-
-/// What the answer's `rt_` calls get as arguments (`js::rt_write_file(p,
-/// d, Some(0o600))`): the integer literal values and the identifiers in
-/// their argument lists, nested groups included.
-fn rt_call_arguments(tokens: TokenStream) -> (BTreeSet<u64>, BTreeSet<String>) {
-    fn arguments(tokens: TokenStream, values: &mut BTreeSet<u64>, names: &mut BTreeSet<String>) {
-        for tree in tokens {
-            match tree {
-                TokenTree::Group(group) => arguments(group.stream(), values, names),
-                TokenTree::Literal(literal) => values.extend(int_value(&literal.to_string())),
-                TokenTree::Ident(ident) => {
-                    names.insert(ident.to_string());
-                }
-                TokenTree::Punct(_) => {}
+    impl<'ast> syn::visit::Visit<'ast> for Counter<'_> {
+        fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
+            if let syn::Expr::Path(p) = &*call.func
+                && let Some(last) = p.path.segments.last()
+            {
+                self.name(&last.ident.unraw().to_string());
             }
+            syn::visit::visit_expr_call(self, call);
         }
-    }
-    fn walk(tokens: TokenStream, values: &mut BTreeSet<u64>, names: &mut BTreeSet<String>) {
-        let trees: Vec<TokenTree> = tokens.into_iter().collect();
-        for (i, tree) in trees.iter().enumerate() {
-            match tree {
-                TokenTree::Ident(ident) if ident.to_string().starts_with("rt_") => {
-                    if let Some(TokenTree::Group(args)) = trees.get(i + 1)
-                        && args.delimiter() == Delimiter::Parenthesis
-                    {
-                        arguments(args.stream(), values, names);
+        fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
+            self.name(&call.method.unraw().to_string());
+            syn::visit::visit_expr_method_call(self, call);
+        }
+        fn visit_expr_if(&mut self, e: &'ast syn::ExprIf) {
+            self.visit_expr(&e.cond);
+            let then = self.branch(|c| c.visit_block(&e.then_branch));
+            let other = match &e.else_branch {
+                Some((_, other)) => self.branch(|c| c.visit_expr(other)),
+                None => BTreeMap::new(),
+            };
+            self.add_most(vec![then, other]);
+        }
+        fn visit_expr_match(&mut self, e: &'ast syn::ExprMatch) {
+            self.visit_expr(&e.expr);
+            let arms = e
+                .arms
+                .iter()
+                .map(|arm| self.branch(|c| c.visit_arm(arm)))
+                .collect();
+            self.add_most(arms);
+        }
+        fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+            let parse = syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated;
+            match parse.parse2(mac.tokens.clone()) {
+                Ok(args) => {
+                    for arg in &args {
+                        self.visit_expr(arg);
                     }
                 }
-                TokenTree::Group(group) => walk(group.stream(), values, names),
-                _ => {}
+                Err(_) => {
+                    let writes: Vec<&str> = self.known.iter().map(|c| c.runtime).collect();
+                    for call in rt_write_calls(mac.tokens.clone(), &writes).0 {
+                        self.name(&call);
+                    }
+                }
             }
         }
     }
-    let (mut values, mut names) = (BTreeSet::new(), BTreeSet::new());
-    walk(tokens, &mut values, &mut names);
-    (values, names)
-}
-
-/// The value of an integer literal in Rust, TypeScript or Python
-/// (`0o600`, `0x1FF`, `384`, `0o600u32`, `1_000`); None for anything else.
-fn int_value(literal: &str) -> Option<u64> {
-    let text = literal.replace('_', "").to_ascii_lowercase();
-    let (digits, radix) = match text.get(..2) {
-        Some("0o") => (&text[2..], 8),
-        Some("0x") => (&text[2..], 16),
-        Some("0b") => (&text[2..], 2),
-        _ => (text.as_str(), 10),
+    let mut counter = Counter {
+        known,
+        counts: BTreeMap::new(),
     };
-    // A Rust suffix (`u32`, `i64`, `usize`); `u` and `i` are no digits.
-    let digits = &digits[..digits.find(['u', 'i']).unwrap_or(digits.len())];
-    u64::from_str_radix(digits, radix).ok()
+    if let Ok(item) = syn::parse2::<syn::Item>(tokens.clone()) {
+        syn::visit::Visit::visit_item(&mut counter, &item);
+    } else if let Ok(item) = syn::parse2::<syn::ImplItem>(tokens.clone()) {
+        syn::visit::Visit::visit_impl_item(&mut counter, &item);
+    }
+    counter.counts
+}
+
+const TS_WRITE_CALLS: &[WriteCall] = &[
+    WriteCall {
+        runtime: "rt_write_file",
+        originals: &["writeFileSync", "appendFileSync"],
+    },
+    WriteCall {
+        runtime: "rt_append_file",
+        originals: &["writeFileSync", "appendFileSync"],
+    },
+    WriteCall {
+        runtime: "rt_mkdir",
+        originals: &["mkdirSync"],
+    },
+];
+
+const GO_WRITE_CALLS: &[WriteCall] = &[
+    WriteCall {
+        runtime: "rt_write_file",
+        originals: &["WriteFile"],
+    },
+    WriteCall {
+        runtime: "rt_open_file",
+        originals: &["OpenFile"],
+    },
+    WriteCall {
+        runtime: "rt_mkdir",
+        originals: &["Mkdir"],
+    },
+    WriteCall {
+        runtime: "rt_mkdir_all",
+        originals: &["MkdirAll"],
+    },
+    WriteCall {
+        runtime: "rt_create",
+        originals: &["Create"],
+    },
+];
+
+/// Python: `Path.rt_mkdir(parents, exist_ok, mode)` (no records, so
+/// neither `originals` nor counts are compared).
+const PY_WRITE_CALLS: &[WriteCall] = &[WriteCall {
+    runtime: "rt_mkdir",
+    originals: &["mkdir"],
+}];
+
+/// The runtime functions in `writes` an item calls, one name per call,
+/// and those it names without calling them (`let w =
+/// go::os::rt_mkdir;`). `use` declarations are left out (`check` refuses
+/// a renaming one).
+fn rt_write_calls(tokens: TokenStream, writes: &[&str]) -> (Vec<String>, Vec<String>) {
+    fn walk(tokens: TokenStream, writes: &[&str], calls: &mut Vec<String>, bare: &mut Vec<String>) {
+        let trees: Vec<TokenTree> = tokens.into_iter().collect();
+        let mut i = 0;
+        while i < trees.len() {
+            match &trees[i] {
+                TokenTree::Ident(word) if word == "use" => {
+                    while i < trees.len()
+                        && !matches!(&trees[i], TokenTree::Punct(p) if p.as_char() == ';')
+                    {
+                        i += 1;
+                    }
+                }
+                TokenTree::Ident(word) => {
+                    let text = word.to_string();
+                    let name = text.strip_prefix("r#").unwrap_or(&text);
+                    let called = matches!(
+                        trees.get(i + 1),
+                        Some(TokenTree::Group(args)) if args.delimiter() == Delimiter::Parenthesis
+                    );
+                    if writes.contains(&name) {
+                        if called {
+                            calls.push(name.to_string());
+                        } else {
+                            bare.push(name.to_string());
+                        }
+                    }
+                }
+                TokenTree::Group(group) => walk(group.stream(), writes, calls, bare),
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+    let (mut calls, mut bare) = (Vec::new(), Vec::new());
+    walk(tokens, writes, &mut calls, &mut bare);
+    (calls, bare)
+}
+
+/// The runtime write functions an item calls in a closure, a nested
+/// function or a nested `impl` (the item's own body is not one). A
+/// macro's arguments are read as expressions; tokens that are none count
+/// when they hold `|`, `fn` or `move`.
+fn rt_in_closures(tokens: &TokenStream, writes: &[&str]) -> BTreeSet<String> {
+    struct Finder<'w> {
+        writes: &'w [&'w str],
+        depth: usize,
+        found: BTreeSet<String>,
+    }
+    impl Finder<'_> {
+        fn name(&mut self, name: &str) {
+            if self.depth > 0 && self.writes.contains(&name) {
+                self.found.insert(name.to_string());
+            }
+        }
+    }
+    impl<'ast> syn::visit::Visit<'ast> for Finder<'_> {
+        fn visit_expr_closure(&mut self, c: &'ast syn::ExprClosure) {
+            self.depth += 1;
+            syn::visit::visit_expr_closure(self, c);
+            self.depth -= 1;
+        }
+        fn visit_item_fn(&mut self, f: &'ast syn::ItemFn) {
+            self.depth += 1;
+            syn::visit::visit_item_fn(self, f);
+            self.depth -= 1;
+        }
+        fn visit_impl_item_fn(&mut self, f: &'ast syn::ImplItemFn) {
+            self.depth += 1;
+            syn::visit::visit_impl_item_fn(self, f);
+            self.depth -= 1;
+        }
+        // A trait's default method, in a trait declared in the body (issue
+        // #71: one more way to run a write as often as it is called).
+        fn visit_trait_item_fn(&mut self, f: &'ast syn::TraitItemFn) {
+            self.depth += 1;
+            syn::visit::visit_trait_item_fn(self, f);
+            self.depth -= 1;
+        }
+        fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
+            if let syn::Expr::Path(p) = &*call.func
+                && let Some(last) = p.path.segments.last()
+            {
+                self.name(&last.ident.unraw().to_string());
+            }
+            syn::visit::visit_expr_call(self, call);
+        }
+        fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
+            self.name(&call.method.unraw().to_string());
+            syn::visit::visit_expr_method_call(self, call);
+        }
+        fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+            let parse = syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated;
+            match parse.parse2(mac.tokens.clone()) {
+                Ok(args) => {
+                    for arg in &args {
+                        syn::visit::Visit::visit_expr(self, arg);
+                    }
+                }
+                Err(_) => {
+                    let mut flat = Vec::new();
+                    flatten(mac.tokens.clone(), &mut flat);
+                    let closure_like = mac
+                        .tokens
+                        .clone()
+                        .into_iter()
+                        .any(|t| matches!(&t, TokenTree::Punct(p) if p.as_char() == '|'))
+                        || flat
+                            .iter()
+                            .any(|t| matches!(t, Tok::Ident(w) if w == "fn" || w == "move"));
+                    if self.depth > 0 || closure_like {
+                        for call in rt_write_calls(mac.tokens.clone(), self.writes).0 {
+                            self.found.insert(call);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut finder = Finder {
+        writes,
+        depth: 0,
+        found: BTreeSet::new(),
+    };
+    if let Ok(item) = syn::parse2::<syn::Item>(tokens.clone()) {
+        match &item {
+            syn::Item::Fn(f) => syn::visit::Visit::visit_block(&mut finder, &f.block),
+            other => syn::visit::Visit::visit_item(&mut finder, other),
+        }
+    } else if let Ok(item) = syn::parse2::<syn::ImplItem>(tokens.clone()) {
+        match &item {
+            syn::ImplItem::Fn(f) => syn::visit::Visit::visit_block(&mut finder, &f.block),
+            other => syn::visit::Visit::visit_impl_item(&mut finder, other),
+        }
+    }
+    finder.found
+}
+
+/// Issue #71: the arguments of a macro that are not read as expressions
+/// (`vec![x; n]`, a custom syntax) in a slot that writes files: a write
+/// there is not counted per run (`vec![rt_..(..); 3]` writes three
+/// times), and a `let` there is not seen by the other checks. One problem
+/// per macro, by its name.
+fn opaque_macro_problems(tokens: &TokenStream, writes: &[&str]) -> Vec<String> {
+    struct Finder<'w> {
+        writes: &'w [&'w str],
+        problems: Vec<String>,
+    }
+    impl<'ast> syn::visit::Visit<'ast> for Finder<'_> {
+        fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+            let parse = syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated;
+            if let Ok(args) = parse.parse2(mac.tokens.clone()) {
+                for arg in &args {
+                    syn::visit::Visit::visit_expr(self, arg);
+                }
+                return;
+            }
+            let name = mac
+                .path
+                .segments
+                .last()
+                .map_or(String::new(), |s| s.ident.unraw().to_string());
+            let mut calls = rt_write_calls(mac.tokens.clone(), self.writes).0;
+            calls.sort();
+            calls.dedup();
+            if !calls.is_empty() {
+                self.problems.push(format!(
+                    "식으로 읽히지 않는 매크로 인자(`{name}!`) 안에서는 파일을 바꾸는 런타임 함수를 부를 수 없습니다(몇 번 부르는지 셀 수 없습니다): {}. 매크로 밖에서 부르세요",
+                    calls.join(", ")
+                ));
+            }
+            let mut flat = Vec::new();
+            flatten(mac.tokens.clone(), &mut flat);
+            if flat
+                .iter()
+                .any(|t| matches!(t, Tok::Ident(w) if w == "let"))
+            {
+                self.problems.push(format!(
+                    "파일을 바꾸는 함수에서는 식으로 읽히지 않는 매크로 인자(`{name}!`) 안에 let을 둘 수 없습니다. 값을 매크로 밖에서 묶어 넘기세요"
+                ));
+            }
+        }
+    }
+    let mut finder = Finder {
+        writes,
+        problems: Vec::new(),
+    };
+    if let Ok(item) = syn::parse2::<syn::Item>(tokens.clone()) {
+        syn::visit::Visit::visit_item(&mut finder, &item);
+    } else if let Ok(item) = syn::parse2::<syn::ImplItem>(tokens.clone()) {
+        syn::visit::Visit::visit_impl_item(&mut finder, &item);
+    }
+    finder.problems
+}
+
+/// Python: the source has a function literal, a `lambda` or a nested
+/// `def`.
+fn python_function_literal(source: &str) -> bool {
+    let defs = source
+        .lines()
+        .filter(|line| {
+            let line = line.trim_start();
+            line.starts_with("def ") || line.starts_with("async def ")
+        })
+        .count();
+    defs > 1
+        || source
+            .split(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
+            .any(|w| w == "lambda")
+}
+
+/// A `type` alias or a `use .. as` that names a skeleton type under
+/// another name (`type Tx = crate::report::Text`, `use
+/// crate::report::Text as Tx`): what it is, for the problem. Paths must
+/// start at the crate (`crate`, `super`, `self` or a module) for a `use`;
+/// an alias of one name is the module's own type.
+fn skeleton_type_rename(
+    tokens: &TokenStream,
+    types: &BTreeSet<String>,
+    modules: &BTreeSet<String>,
+) -> Option<String> {
+    struct Renames<'a> {
+        types: &'a BTreeSet<String>,
+        modules: &'a BTreeSet<String>,
+        found: Option<String>,
+    }
+    impl Renames<'_> {
+        fn rooted(&self, first: &str) -> bool {
+            matches!(first, "crate" | "super" | "self") || self.modules.contains(first)
+        }
+    }
+    impl<'ast> syn::visit::Visit<'ast> for Renames<'_> {
+        fn visit_item_use(&mut self, u: &'ast syn::ItemUse) {
+            fn walk(tree: &syn::UseTree, prefix: &mut Vec<String>, r: &mut Renames<'_>) {
+                match tree {
+                    syn::UseTree::Path(p) => {
+                        prefix.push(p.ident.unraw().to_string());
+                        walk(&p.tree, prefix, r);
+                        prefix.pop();
+                    }
+                    syn::UseTree::Rename(n) => {
+                        let name = n.ident.unraw().to_string();
+                        if r.types.contains(&name)
+                            && n.rename != n.ident
+                            && prefix.first().is_some_and(|f| r.rooted(f))
+                        {
+                            r.found =
+                                Some(format!("use {}::{name} as {}", prefix.join("::"), n.rename));
+                        }
+                    }
+                    syn::UseTree::Group(g) => {
+                        for t in &g.items {
+                            walk(t, prefix, r);
+                        }
+                    }
+                    syn::UseTree::Name(_) | syn::UseTree::Glob(_) => {}
+                }
+            }
+            walk(&u.tree, &mut Vec::new(), self);
+        }
+        fn visit_item_type(&mut self, t: &'ast syn::ItemType) {
+            let mut base = &*t.ty;
+            while let syn::Type::Reference(syn::TypeReference { elem, .. })
+            | syn::Type::Paren(syn::TypeParen { elem, .. })
+            | syn::Type::Group(syn::TypeGroup { elem, .. }) = base
+            {
+                base = elem;
+            }
+            if let syn::Type::Path(p) = base
+                && p.qself.is_none()
+                && let Some(last) = p.path.segments.last()
+            {
+                let name = last.ident.unraw().to_string();
+                let first = p.path.segments[0].ident.unraw().to_string();
+                if self.types.contains(&name)
+                    && t.ident != name
+                    && (p.path.segments.len() == 1 || self.rooted(&first))
+                {
+                    self.found = Some(format!("type {} = {}", t.ident, p.to_token_stream()));
+                }
+            }
+            syn::visit::visit_item_type(self, t);
+        }
+    }
+    let mut renames = Renames {
+        types,
+        modules,
+        found: None,
+    };
+    if let Ok(item) = syn::parse2::<syn::Item>(tokens.clone()) {
+        syn::visit::Visit::visit_item(&mut renames, &item);
+    } else if let Ok(item) = syn::parse2::<syn::ImplItem>(tokens.clone()) {
+        syn::visit::Visit::visit_impl_item(&mut renames, &item);
+    }
+    renames.found
 }
 
 fn flatten(tokens: TokenStream, out: &mut Vec<Tok>) {

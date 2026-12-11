@@ -189,6 +189,8 @@ pub const FILE_KINDS: &[&str] = &[
     "content",
     "not_deleted",
     "wrongly_deleted",
+    // Issue #71: permission bits.
+    "mode",
 ];
 
 /// The `compare --json` schema, version 2.

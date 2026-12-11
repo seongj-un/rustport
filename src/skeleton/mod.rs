@@ -27,6 +27,7 @@ use crate::ir::{self, Item, Program, Type};
 
 mod c_rules;
 mod go_rules;
+mod mode_caps;
 use types::{RTy, Types};
 
 /// The JavaScript runtime every converted crate gets as `src/js.rs`.
@@ -232,6 +233,10 @@ pub struct Skeleton {
     /// package after its first (`RustModule::ts_file`), which one module
     /// holds. Empty for TypeScript and Python.
     pub includes: BTreeMap<String, Vec<String>>,
+    /// The caps on the permission bits of what the program makes, which
+    /// `main` hands the runtime first (issue #71, [`mode_caps`]). Unused
+    /// for C.
+    mode_caps: ModeCaps,
 }
 
 /// How a C crate starts (see [`Skeleton::main_rs`]).
@@ -405,6 +410,7 @@ pub fn go_uncomputed_package_variables(program: &Program) -> Vec<crate::ir::Unsu
 }
 
 pub use go_rules::UNCOMPUTED_PACKAGE_VARIABLE;
+pub use mode_caps::{ModeCaps, mode_caps};
 
 /// Builds the skeleton of `program`; the crate and binary are `package`.
 pub fn generate(program: &Program, package: &str) -> Skeleton {
@@ -486,6 +492,7 @@ pub fn generate(program: &Program, package: &str) -> Skeleton {
         go: None,
         references: BTreeMap::new(),
         includes: BTreeMap::new(),
+        mode_caps: mode_caps(program),
     }
 }
 
@@ -1852,8 +1859,15 @@ impl Skeleton {
         // Python: `sys.argv[0]` is the entry file; only the modules it
         // loads run their top-level code, then `if __name__ == "__main__":`;
         // the end of the program exits 0 (stdout flushed).
+        // Issue #71: the caps on permission bits, before any project code
+        // runs (the first call seals them).
         if let Some(entry) = &self.python {
             code.push_str("\nfn main() {\n");
+            let _ = writeln!(
+                code,
+                "    py::seal_mode_caps({});",
+                mode_caps::show(self.mode_caps.folder)
+            );
             let _ = writeln!(code, "    py::sys::set_script({:?});", entry.script);
             for module in &entry.inits {
                 let _ = writeln!(code, "    {module}::module_init();");
@@ -1865,6 +1879,12 @@ impl Skeleton {
             return code;
         }
         code.push_str("\nfn main() {\n");
+        let _ = writeln!(
+            code,
+            "    js::seal_mode_caps({}, {});",
+            mode_caps::show(self.mode_caps.file),
+            mode_caps::show(self.mode_caps.folder)
+        );
         for module in self.modules.iter().filter(|m| m.has_init) {
             let _ = writeln!(code, "    {}::module_init();", module.name);
         }
@@ -1917,6 +1937,13 @@ impl Skeleton {
             let _ = writeln!(code, "mod {name};");
         }
         code.push_str("\nfn main() {\n");
+        // Issue #71: the caps on permission bits, before any init.
+        let _ = writeln!(
+            code,
+            "    go::os::seal_mode_caps({}, {});",
+            mode_caps::show(self.mode_caps.file),
+            mode_caps::show(self.mode_caps.folder)
+        );
         for init in &entry.inits {
             let _ = writeln!(code, "    {init};");
         }

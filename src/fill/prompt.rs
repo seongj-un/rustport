@@ -271,9 +271,14 @@ std::os::*::fs in any form, and no include!, include_str! or include_bytes!.
 a slice, map[K]V HashMap, error go::Error, a struct the rules' struct. `(T, error)` is \
 Result<T, go::Error> and `error` alone Result<(), go::Error>; a nil error is Ok or None. A string's \
 len and index count bytes, `for i, r := range s` goes by runes (char_indices, the rune as i32).
-- Integer arithmetic wraps as in Go: write +, -, * and << on integers that could leave their range \
-as wrapping_add, wrapping_sub, wrapping_mul and wrapping_shl (the same type as Go's), and convert \
-between integer types with `as` as Go does.
+- Integer arithmetic wraps as in Go: write +, -, * on integers that could leave their range as \
+wrapping_add, wrapping_sub, wrapping_mul (the same type as Go's), and / and % on signed integers as \
+wrapping_div and wrapping_rem (Go's math.MinInt64 / -1 is math.MinInt64 and % gives 0, where Rust's \
+/ panics). A shift count at or past the width gives what Go gives, which wrapping_shl and \
+wrapping_shr do not (they mask the count): x << n is x.checked_shl(n as u32).unwrap_or(0), and \
+x >> n is x.checked_shr(n as u32).unwrap_or(0) for an unsigned x and \
+x.checked_shr(n as u32).unwrap_or(if x < 0 { -1 } else { 0 }) for a signed x. Convert between \
+integer types with `as` as Go does.
 - Errors: errors.New is go::errors::new; a value of a project error type becomes a go::Error with \
 go::Error::new(value) (the rules implement go::errors::ErrorValue for it); errors.Is is \
 go::errors::is(&err, &target); a package's sentinel (var ErrX = errors.New(..)) is the function the \

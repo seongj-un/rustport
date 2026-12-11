@@ -658,7 +658,15 @@ func (x *extractor) freshValue(e ast.Expr, info *types.Info, body ast.Node) bool
 // listed as unsupported by scan.
 func (x *extractor) fileModes(p *pkg, f *file, root ast.Node, fn *ast.FuncDecl) []FileMode {
 	var modes []FileMode
+	// The nodes from root to the one visited: a call under a FuncLit is
+	// in a function literal (issue #69).
+	var stack []ast.Node
 	ast.Inspect(root, func(n ast.Node) bool {
+		if n == nil {
+			stack = stack[:len(stack)-1]
+			return true
+		}
+		stack = append(stack, n)
 		call, ok := n.(*ast.CallExpr)
 		if !ok {
 			return true
@@ -677,6 +685,11 @@ func (x *extractor) fileModes(p *pkg, f *file, root ast.Node, fn *ast.FuncDecl) 
 		}
 		line := x.m.fset.Position(call.Pos()).Line
 		mode := FileMode{Call: name, Line: line}
+		for _, outer := range stack[:len(stack)-1] {
+			if _, ok := outer.(*ast.FuncLit); ok {
+				mode.InFunctionLiteral = true
+			}
+		}
 		if at >= 0 && at < len(call.Args) && !call.Ellipsis.IsValid() {
 			arg := call.Args[at]
 			text := oneLine(x.snippet(f.rel, arg.Pos(), arg.End()).Source)
@@ -691,6 +704,7 @@ func (x *extractor) fileModes(p *pkg, f *file, root ast.Node, fn *ast.FuncDecl) 
 			mode.Mode = unknown
 			x.m.unsupported(f.rel, call.Pos(), fileModeUnknown+" ("+name+")")
 		}
+		x.recordBound(p, &mode, call, at, fn)
 		modes = append(modes, mode)
 		return true
 	})
@@ -746,43 +760,12 @@ func (x *extractor) modeSource(e ast.Expr, info *types.Info, fn *ast.FuncDecl, d
 			return src
 		}
 		// A local: its name, and what every assignment gives it.
-		src := newSource("local")
-		src.Names = append(src.Names, e.Name)
-		var body ast.Node = fn
 		if fn == nil {
+			src := newSource("local")
+			src.Names = append(src.Names, e.Name)
 			return src
 		}
-		ast.Inspect(body, func(n ast.Node) bool {
-			var lhs, rhs []ast.Expr
-			switch n := n.(type) {
-			case *ast.AssignStmt:
-				lhs, rhs = n.Lhs, n.Rhs
-			case *ast.ValueSpec:
-				for _, name := range n.Names {
-					lhs = append(lhs, name)
-				}
-				rhs = n.Values
-			default:
-				return true
-			}
-			if len(lhs) != len(rhs) {
-				return true
-			}
-			for j, l := range lhs {
-				lid, ok := unparen(l).(*ast.Ident)
-				if !ok || (info.Defs[lid] != v && info.Uses[lid] != v) {
-					continue
-				}
-				inner := x.modeSource(rhs[j], info, fn, depth+1)
-				src.Literals = append(src.Literals, inner.Literals...)
-				src.Parts = append(src.Parts, inner.Parts...)
-				src.Parts = append(src.Parts, inner.Names...)
-				src.From = append(src.From, inner.From...)
-			}
-			return true
-		})
-		src.Parts = dedupe(src.Parts)
-		return src
+		return x.localSource(v, e.Name, info, fn, depth).clone()
 	case *ast.SelectorExpr:
 		if sel := info.Selections[e]; sel != nil && sel.Kind() == types.FieldVal {
 			src := newSource("member")
@@ -832,7 +815,7 @@ func (x *extractor) modeSource(e ast.Expr, info *types.Info, fn *ast.FuncDecl, d
 	case *ast.UnaryExpr:
 		inner := x.modeSource(e.X, info, fn, depth+1)
 		src := newSource("expression")
-		src.Literals = inner.Literals
+		src.Literals = append([]uint64{}, inner.Literals...)
 		src.Parts = dedupe(append(inner.Names, inner.Parts...))
 		if len(src.Literals) == 0 && len(src.Parts) == 0 {
 			return newSource("unknown")
@@ -840,6 +823,112 @@ func (x *extractor) modeSource(e ast.Expr, info *types.Info, fn *ast.FuncDecl, d
 		return src
 	}
 	return newSource("unknown")
+}
+
+// sourceMemo is what modeSource reads of locals: each function's
+// assignments by variable, from one walk of its body, and each local's
+// source at each depth. Without it, `m = m | 1` repeated n times walked
+// the body n times at every level (exponential in the depth).
+type sourceMemo struct {
+	assigns map[*ast.FuncDecl]map[*types.Var][]ast.Expr
+	locals  map[sourceKey]*ModeSource
+}
+
+type sourceKey struct {
+	v     *types.Var
+	depth int
+}
+
+// localSource is local v's name and what every assignment in fn gives it,
+// in source order; the literals, parts and origins once each.
+func (x *extractor) localSource(v *types.Var, name string, info *types.Info, fn *ast.FuncDecl, depth int) *ModeSource {
+	if x.sources.locals == nil {
+		x.sources.locals = map[sourceKey]*ModeSource{}
+		x.sources.assigns = map[*ast.FuncDecl]map[*types.Var][]ast.Expr{}
+	}
+	key := sourceKey{v, depth}
+	if src, ok := x.sources.locals[key]; ok {
+		return src
+	}
+	src := newSource("local")
+	src.Names = append(src.Names, name)
+	for _, rhs := range x.assignsIn(fn, info)[v] {
+		inner := x.modeSource(rhs, info, fn, depth+1)
+		src.Literals = append(src.Literals, inner.Literals...)
+		src.Parts = append(src.Parts, inner.Parts...)
+		src.Parts = append(src.Parts, inner.Names...)
+		src.From = append(src.From, inner.From...)
+	}
+	src.Literals = dedupeUints(src.Literals)
+	src.Parts = dedupe(src.Parts)
+	src.From = dedupe(src.From)
+	x.sources.locals[key] = src
+	return src
+}
+
+// assignsIn is every value fn's body assigns to each variable (`=`, `:=`,
+// `op=`, `var .. =`), from statements with as many values as names.
+func (x *extractor) assignsIn(fn *ast.FuncDecl, info *types.Info) map[*types.Var][]ast.Expr {
+	if found, ok := x.sources.assigns[fn]; ok {
+		return found
+	}
+	found := map[*types.Var][]ast.Expr{}
+	ast.Inspect(fn, func(n ast.Node) bool {
+		var lhs, rhs []ast.Expr
+		switch n := n.(type) {
+		case *ast.AssignStmt:
+			lhs, rhs = n.Lhs, n.Rhs
+		case *ast.ValueSpec:
+			for _, name := range n.Names {
+				lhs = append(lhs, name)
+			}
+			rhs = n.Values
+		default:
+			return true
+		}
+		if len(lhs) != len(rhs) {
+			return true
+		}
+		for j, l := range lhs {
+			lid, ok := unparen(l).(*ast.Ident)
+			if !ok {
+				continue
+			}
+			obj := info.Defs[lid]
+			if obj == nil {
+				obj = info.Uses[lid]
+			}
+			if v, ok := obj.(*types.Var); ok {
+				found[v] = append(found[v], rhs[j])
+			}
+		}
+		return true
+	})
+	x.sources.assigns[fn] = found
+	return found
+}
+
+// clone copies src's lists, so that a caller appending to them never
+// writes into a memoized source.
+func (src *ModeSource) clone() *ModeSource {
+	return &ModeSource{
+		Names:    append([]string{}, src.Names...),
+		Literals: append([]uint64{}, src.Literals...),
+		Parts:    append([]string{}, src.Parts...),
+		From:     append([]string{}, src.From...),
+	}
+}
+
+func dedupeUints(list []uint64) []uint64 {
+	seen := map[uint64]bool{}
+	out := []uint64{}
+	for _, v := range list {
+		if !seen[v] {
+			seen[v] = true
+			out = append(out, v)
+		}
+	}
+	return out
 }
 
 func dedupe(list []string) []string {

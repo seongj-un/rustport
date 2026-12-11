@@ -983,6 +983,19 @@ fn feedback(
                         window(a, m.first_diff_line)
                     );
                 }
+                // Issue #71: permission bits, and folders or files left in
+                // HOME or TMPDIR, which have no content shown.
+                let by_mode = m.problem == Some(outcome::FileProblem::Mode)
+                    || path.ends_with('/')
+                    || path.starts_with('/');
+                if by_mode {
+                    let _ = write!(
+                        text,
+                        "\n  expected permission bits: {}, actual: {}",
+                        m.expected.as_deref().unwrap_or("none"),
+                        m.actual.as_deref().unwrap_or("none")
+                    );
+                }
                 text
             }
         };

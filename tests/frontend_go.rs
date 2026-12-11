@@ -226,7 +226,9 @@ fn file_modes_follow_the_typescript_rules() {
             s(&["perm"]),
             vec![0o644, 0o600],
             vec![],
-            s(&["local", "literal", "literal"])
+            // Each origin once (issue #71: a local's lists are deduplicated
+            // so that `m = m` repeated cannot grow them without end).
+            s(&["local", "literal"])
         )
     );
     assert_eq!(
@@ -509,6 +511,175 @@ fn a_large_file_of_one_construct_reads_in_little_memory() {
         "{:?}",
         program.notes
     );
+}
+
+/// Issue #71: the most bits each call can give, for the runtime's cap.
+/// Constants and conversions, every value a local gets, what every call
+/// of a function passes for its parameter, os.Create's 0666; none for a
+/// field, a package variable, a call's result, an index.
+#[test]
+fn file_modes_record_the_most_bits_each_call_can_give() {
+    let program = extract_go(&repo().join("tests/fixtures/go/modes/src")).unwrap();
+    let bound = |name: &str| -> Vec<Option<u64>> {
+        modes_of(&program, name).iter().map(|m| m.bound).collect()
+    };
+    assert_eq!(bound("literal"), [Some(0o755)]);
+    assert_eq!(bound("named"), [Some(0o750), Some(0o600)]);
+    assert_eq!(bound("param"), [Some(0o644)]);
+    assert_eq!(bound("local"), [Some(0o644)]);
+    assert_eq!(bound("member"), [None]);
+    assert_eq!(bound("global"), [None]);
+    assert_eq!(bound("converted"), [Some(0o750)]);
+    assert_eq!(bound("expression"), [Some(0o666)]);
+    assert_eq!(bound("fromCall"), [None]);
+    assert_eq!(bound("fromEnv"), [None]);
+    assert_eq!(bound("unknownIndex"), [None]);
+    assert_eq!(bound("create"), [Some(0o666)]);
+    assert_eq!(bound("openFile"), [Some(0o644)]);
+    let save = function(&program, "internal/store/store.go", "Save");
+    assert_eq!(save.file_modes[0].bound, Some(0o600));
+
+    // The shapes the reviews of PR #70 passed a wider mode through.
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("go.mod"), "module shapes\n\ngo 1.27\n").unwrap();
+    fs::write(
+        src.join("main.go"),
+        r#"package main
+
+import "os"
+
+type cfg struct{ mode os.FileMode }
+
+func (c cfg) write(p string, perm os.FileMode) error { return os.WriteFile(p, nil, perm) }
+
+func save(p string, perm os.FileMode) error { return os.WriteFile(p, nil, perm) }
+
+func saveAll(p string, perm os.FileMode) error { return save(p, perm|0o040) }
+
+func widened(p string, perm os.FileMode) error {
+	if p == "" {
+		perm = 0o777
+	}
+	return os.WriteFile(p, nil, perm)
+}
+
+func asValue(p string, perm os.FileMode) error { return os.WriteFile(p, nil, perm) }
+
+func recursive(p string, perm os.FileMode, n int) error {
+	if n > 0 {
+		return recursive(p, perm|1, n-1)
+	}
+	return os.Mkdir(p, perm)
+}
+
+func pointer(p string) error {
+	m := os.FileMode(0o600)
+	bump(&m)
+	return os.WriteFile(p, nil, m)
+}
+
+func bump(m *os.FileMode) { *m = 0o777 }
+
+func masked(p string, umask os.FileMode) error {
+	m := os.FileMode(0o700)
+	m &^= umask
+	m |= 0o040
+	return os.MkdirAll(p, m)
+}
+
+func closure(p string) error {
+	w := func(perm os.FileMode) error { return os.WriteFile(p, nil, perm) }
+	return w(0o600)
+}
+
+func main() {
+	_ = save("a", 0o600)
+	_ = saveAll("b", 0o604)
+	_ = widened("c", 0o600)
+	f := asValue
+	_ = f("d", 0o777)
+	_ = recursive("e", 0o700, 2)
+	_ = pointer("f")
+	_ = masked("g", 0o022)
+	_ = closure("h")
+	_ = cfg{0o600}.write("i", 0o600)
+}
+"#,
+    )
+    .unwrap();
+    let program = extract_go(&src).unwrap();
+    let bound = |name: &str| -> Vec<Option<u64>> {
+        let f = function(&program, "main.go", name);
+        f.file_modes.iter().map(|m| m.bound).collect()
+    };
+    // `save` is called with 0o600 and with saveAll's 0o604|0o040.
+    assert_eq!(bound("save"), [Some(0o644)]);
+    assert_eq!(bound("widened"), [Some(0o777)]);
+    assert_eq!(bound("asValue"), [None]);
+    assert_eq!(bound("recursive"), [None]);
+    assert_eq!(bound("pointer"), [None]);
+    assert_eq!(bound("masked"), [Some(0o740)]);
+    assert_eq!(bound("closure"), [None]);
+    let method = program
+        .modules
+        .iter()
+        .flat_map(|m| &m.items)
+        .find_map(|i| match i {
+            Item::Class(c) if c.name == "cfg" => {
+                c.methods.iter().find(|m| m.function.name == "write")
+            }
+            _ => None,
+        })
+        .expect("cfg.write");
+    assert_eq!(method.function.file_modes[0].bound, None);
+}
+
+/// Issue #71 at the worst shapes, n = 2000: a chain of functions passing
+/// the mode on, one local assigned from itself again and again, one
+/// function called from 2000 places. The bounds are read once per name.
+#[test]
+fn mode_bounds_read_in_seconds() {
+    let n = 2000;
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("go.mod"), "module worst\n\ngo 1.27\n").unwrap();
+    let mut text = String::from(
+        "package main\n\nimport \"os\"\n\nfunc f0(p string, perm os.FileMode) error { return os.WriteFile(p, nil, perm) }\n\n",
+    );
+    for i in 1..n {
+        text.push_str(&format!(
+            "func f{i}(p string, perm os.FileMode) error {{ return f{}(p, perm) }}\n",
+            i - 1
+        ));
+    }
+    text.push_str("\nfunc again(p string) error {\n\tm := os.FileMode(0o600)\n");
+    // `m = m` too: the mode source lists of a local once grew with every
+    // such line at every level.
+    for _ in 0..n {
+        text.push_str("\tm = m | 0o040\n\tm = m\n");
+    }
+    text.push_str("\treturn os.WriteFile(p, nil, m)\n}\n\nfunc save(p string, perm os.FileMode) error { return os.WriteFile(p, nil, perm) }\n\nfunc main() {\n");
+    text.push_str(&format!(
+        "\t_ = f{}(\"a\", 0o600)\n\t_ = again(\"b\")\n",
+        n - 1
+    ));
+    for _ in 0..n {
+        text.push_str("\t_ = save(\"c\", 0o600)\n");
+    }
+    text.push_str("}\n");
+    fs::write(src.join("main.go"), text).unwrap();
+    let started = std::time::Instant::now();
+    let program = extract_go(&src).unwrap();
+    let took = started.elapsed();
+    assert!(took.as_secs() < 30, "{took:?}");
+    let bound = |name: &str| function(&program, "main.go", name).file_modes[0].bound;
+    // The chain is longer than the frontend follows: no bound.
+    assert_eq!(bound("f0"), None);
+    assert_eq!(bound("again"), None);
+    assert_eq!(bound("save"), Some(0o600));
 }
 
 fn copy_dir(from: &Path, to: &Path) {

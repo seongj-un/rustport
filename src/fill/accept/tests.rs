@@ -646,9 +646,48 @@ fn python_file_writes_follow_the_original() {
             messages(&answer)
         );
         assert!(answer.functions.is_empty(), "{form}");
+        // Where the original writes, a runtime function is called where
+        // it is named (issue #69: taken as a value, its calls and their
+        // permission arguments are out of sight), and no `impl` block in
+        // a body is for a type named by a path.
         let answer = python_answer(&s, "util::write", &format!("{form} unreachable!()"));
-        assert!(answer.problems.is_empty(), "{form}: {}", messages(&answer));
+        let refused = if form.contains("let f = ") || form.contains("(py::TextIO::rt_open_write)(")
+        {
+            Some("파일을 바꾸는 런타임 함수는 이름을 쓴 그 자리에서 바로 불러야 합니다")
+        } else if form.contains("impl Mk for py::TextIO") {
+            Some("impl 블록을 둘 수 없습니다")
+        } else {
+            None
+        };
+        match refused {
+            Some(message) => assert!(
+                messages(&answer).contains(message),
+                "{form}: {}",
+                messages(&answer)
+            ),
+            None => assert!(answer.problems.is_empty(), "{form}: {}", messages(&answer)),
+        }
     }
+    // Issue #71: Python's permission argument is the runtime's to cap
+    // (taken here whatever it is); a helper item still writes nothing.
+    let answer = python_answer(
+        &s,
+        "util::write",
+        "let _ = py::Path::new(\"d\").rt_mkdir(true, true, Some(0o700 | 0o002)); unreachable!()",
+    );
+    assert!(answer.problems.is_empty(), "{}", messages(&answer));
+    let answer = read_with(
+        &s,
+        &[],
+        "```rust\n// file: src/util.rs\nfn spill() {\n    let _ = py::TextIO::rt_open_write(\"x\", \"w\", None, None);\n}\n```\n",
+    );
+    assert!(
+        messages(&answer).contains(
+            "보조 함수, 보조 타입과 보조 메서드에서는 파일을 바꾸는 런타임 함수를 쓸 수 없습니다: rt_open_write"
+        ),
+        "{}",
+        messages(&answer)
+    );
     // Reading is fine anywhere: `open` only reads, so it is not checked.
     for body in [
         "let _ = py::TextIO::open(\"x\", Some(\"utf-8\"), None); unreachable!()",
@@ -928,11 +967,12 @@ fn write_sync_to_standard_streams_writes_no_file() {
     assert!(answer.problems.is_empty(), "{}", messages(&answer));
 }
 
-/// TypeScript (issue #41): each file-making call is compared with the
-/// frontend's record of where its mode comes from: no mode asks for
-/// nothing; otherwise one of its names (unless the answer binds it to a
-/// literal the original does not) or every literal and part, in any base,
-/// only as an `rt_` call's argument. `tests/ts_modes.rs` runs every form
+/// TypeScript: a slot calls each runtime write function no more often than
+/// the frontend recorded its original's calls (issue #69), and a mode the
+/// frontend could not follow is refused (issue #43). Issue #71: the
+/// permission argument itself is not read (the runtime's cap and compare
+/// check the bits), so a missing mode, another literal, an operator or a
+/// name of the answer's own is taken. `tests/ts_modes.rs` runs forms
 /// through the real frontend.
 #[test]
 fn typescript_modes_are_compared_with_the_frontend_records() {
@@ -944,14 +984,19 @@ fn typescript_modes_are_compared_with_the_frontend_records() {
             names: names.iter().map(|n| n.to_string()).collect(),
             literals: literals.to_vec(),
             parts: parts.iter().map(|n| n.to_string()).collect(),
-            from: vec![],
+            // The names are the function's locals.
+            from: vec!["local".to_string()],
         }),
+        in_function_literal: false,
+        bound: None,
     };
     let none = ir::FileMode {
         call: "writeFileSync".to_string(),
         line: 3,
         options: Some("enc".to_string()),
         mode: None,
+        in_function_literal: false,
+        bound: Some(0o666),
     };
     let with = |records: Vec<ir::FileMode>| {
         let mut program = Program::from_json(PROGRAM).unwrap();
@@ -964,55 +1009,37 @@ fn typescript_modes_are_compared_with_the_frontend_records() {
         }
         skeleton::generate(&program, "app")
     };
-    let cases: &[(Vec<ir::FileMode>, &str, usize)] = &[
+    // Issue #71: every permission argument is taken; the runtime's cap
+    // and compare check the bits.
+    let cases: &[(Vec<ir::FileMode>, &str)] = &[
         (
             vec![none.clone()],
             "js::rt_write_file(path, \"x\", None).ok();",
-            0,
         ),
-        // Issue #45: the frontend counts the calls from the syntax tree;
-        // the check does not count them in the source text again (a
-        // project method `disk.writeFileSync`, a comment).
-        (vec![], "js::rt_write_file(path, \"x\", None).ok();", 0),
         (
             vec![record("writeFileSync", &[], &[0o600], &[])],
             "js::rt_write_file(path, \"x\", None).ok();",
-            1,
         ),
         (
             vec![record("writeFileSync", &[], &[0o600], &[])],
             "js::rt_write_file(path, \"x\", Some(0x180)).ok();",
-            0,
-        ),
-        (
-            vec![record("writeFileSync", &[], &[0o600], &[])],
-            "let unused = 0o600; js::rt_write_file(path, \"x\", None).ok();",
-            1,
-        ),
-        (
-            vec![record("mkdirSync", &["dirMode"], &[0o700], &[])],
-            "let dir_mode = 0o700; js::rt_mkdir(path, false, Some(dir_mode)).ok();",
-            0,
         ),
         (
             vec![record("mkdirSync", &["dirMode"], &[0o700], &[])],
             "let dir_mode = 0o755; js::rt_mkdir(path, false, Some(dir_mode)).ok();",
-            1,
         ),
         (
             vec![record("mkdirSync", &["perm"], &[], &[])],
-            "let perm = 0o755; js::rt_mkdir(path, false, Some(perm)).ok();",
-            0,
+            "let perm = u32::from_str_radix(path, 8).unwrap(); js::rt_mkdir(path, false, Some(perm)).ok();",
+        ),
+        // Momus's review of PR #70: an optional `f64` mode converted.
+        (
+            vec![record("mkdirSync", &["opts"], &[0o700], &["secret"])],
+            "let mode: Option<f64> = Some(0o700 as f64); js::rt_mkdir(path, false, mode.map(|m| m as u32)).ok();",
         ),
         (
             vec![record("mkdirSync", &["opts"], &[0o700], &["secret"])],
-            "js::rt_mkdir(path, false, Some(0o700)).ok();",
-            1,
-        ),
-        (
-            vec![record("mkdirSync", &["opts"], &[0o700], &["secret"])],
-            "js::rt_mkdir(path, false, if secret { Some(0o700) } else { None }).ok();",
-            0,
+            "let mode: Option<f64> = None; js::rt_mkdir(path, false, match mode { Some(m) => Some(m as u32), None => None }).ok();",
         ),
         (
             vec![
@@ -1021,36 +1048,67 @@ fn typescript_modes_are_compared_with_the_frontend_records() {
                 none.clone(),
             ],
             "js::rt_write_file(path, \"x\", None).ok(); js::rt_mkdir(path, false, None).ok();",
-            2,
         ),
     ];
-    for (records, body, problems) in cases {
+    let file_mode = || record("writeFileSync", &["FILE_MODE"], &[0o600], &[]);
+    for body in [
+        "js::rt_write_file(path, \"x\", Some(FILE_MODE | 0o002)).ok();",
+        "js::rt_write_file(path, \"x\", Some(FILE_MODE | FILE_MODE)).ok();",
+        "js::rt_write_file(path, \"x\", if path.is_empty() { Some(FILE_MODE) } else { Some(OTHER_MODE) }).ok();",
+    ] {
+        let answer = read_with(
+            &with(vec![file_mode()]),
+            &["app::save"],
+            &format!("```rust\nfn save(path: &str) {{ {body} }}\n```\n"),
+        );
+        assert!(answer.problems.is_empty(), "{body}: {}", messages(&answer));
+    }
+    // Issue #69: a slot calls each runtime function no more often than
+    // the original calls its counterpart.
+    for (records, body, message) in [
+        (
+            vec![file_mode()],
+            "js::rt_write_file(path, \"x\", Some(FILE_MODE)).ok(); js::rt_append_file(path, \"y\", Some(FILE_MODE)).ok();",
+            "원본 TypeScript 함수의 writeFileSync, appendFileSync 호출은 1번인데 응답은 한 실행 경로에서 rt_write_file, rt_append_file를 2번 부릅니다",
+        ),
+        (
+            vec![file_mode()],
+            "match path { \"a\" => {} _ => { js::rt_write_file(path, \"x\", Some(FILE_MODE)).ok(); js::rt_write_file(path, \"y\", Some(FILE_MODE)).ok(); } }",
+            "writeFileSync, appendFileSync 호출은 1번인데 응답은 한 실행 경로에서 rt_write_file, rt_append_file를 2번 부릅니다",
+        ),
+        (
+            vec![file_mode()],
+            "js::rt_write_file(path, \"x\", Some(FILE_MODE)).ok(); js::rt_mkdir(path, true, Some(0o600)).ok();",
+            "원본 TypeScript 함수의 mkdirSync 호출은 0번인데 응답은 한 실행 경로에서 rt_mkdir를 1번 부릅니다",
+        ),
+    ] {
+        let answer = read_with(
+            &with(records),
+            &["app::save"],
+            &format!("```rust\nfn save(path: &str) {{ {body} }}\n```\n"),
+        );
+        assert!(
+            messages(&answer).contains(message),
+            "{body}: {}",
+            messages(&answer)
+        );
+    }
+    // One call on each way through, as the original's one call with a
+    // chosen flag (`append ? { flag: "a" } : ..`).
+    let answer = read_with(
+        &with(vec![file_mode()]),
+        &["app::save"],
+        "```rust\nfn save(path: &str) { if path.is_empty() { js::rt_append_file(path, \"x\", Some(FILE_MODE)).ok(); } else { js::rt_write_file(path, \"x\", Some(FILE_MODE)).ok(); } }\n```\n",
+    );
+    assert!(answer.problems.is_empty(), "{}", messages(&answer));
+    for (records, body) in cases {
         let answer = read_with(
             &with(records.clone()),
             &["app::save"],
             &format!("```rust\nfn save(path: &str) {{ {body} }}\n```\n"),
         );
-        let found = answer
-            .problems
-            .iter()
-            .filter(|p| p.message.contains("권한") && p.message.contains("응답"))
-            .count();
-        assert_eq!(found, *problems, "{body}: {}", messages(&answer));
+        assert!(answer.problems.is_empty(), "{body}: {}", messages(&answer));
     }
-    let answer = read_with(
-        &with(vec![record(
-            "mkdirSync",
-            &["dirMode"],
-            &[0o700],
-            &["secret"],
-        )]),
-        &["app::save"],
-        "```rust\nfn save(path: &str) { js::rt_mkdir(path, false, None).ok(); }\n```\n",
-    );
-    assert_eq!(
-        messages(&answer),
-        "app::save: 원본 TypeScript 함수의 mkdirSync(2번째 줄)가 권한을 `opts`로 주는데 응답의 rt_ 호출 인자에 그 권한이 없습니다. rt_ 함수의 mode 인자에 dirMode 중 하나를 또는 0o700, secret를 모두 넣어 주세요(이름은 대소문자와 _를 가리지 않습니다)"
-    );
     // A mode the frontend could not follow: nothing meets it (issue #43).
     let unknown = ir::FileMode {
         call: "mkdirSync".to_string(),
@@ -1062,6 +1120,8 @@ fn typescript_modes_are_compared_with_the_frontend_records() {
             parts: vec![],
             from: vec!["unknown".to_string()],
         }),
+        in_function_literal: false,
+        bound: None,
     };
     let answer = read_with(
         &with(vec![unknown]),
@@ -1074,42 +1134,52 @@ fn typescript_modes_are_compared_with_the_frontend_records() {
     );
 }
 
-/// Python: a SCREAMING_CASE name after `mode=` gives the mode by name
-/// (issue #31); a lowercase name is an open mode, digits a number.
+/// Python's lambda and nested def are function literals; a def alone is
+/// not.
 #[test]
-fn python_mode_names() {
-    let names = |s: &str| mode_names(s).into_iter().collect::<Vec<_>>();
-    assert_eq!(names("p.mkdir(mode=perm.DIR_MODE_2)"), ["DIR_MODE_2"]);
-    assert_eq!(
-        names("p.touch(mode = FILE_MODE, exist_ok=True)"),
-        ["FILE_MODE"]
-    );
-    assert!(names("if mode == FILE_MODE: pass").is_empty());
-    assert!(names("open(p, mode=how)").is_empty());
-    assert!(names("p.mkdir(mode=0o700)").is_empty());
-    // What a source binds a name to: every literal and name, strings
-    // skipped.
-    let bound = mode_bindings("MODE = perms.BASE | 0o100\nLABEL = \"0o777\" + x.y\n");
-    assert_eq!(bound["MODE"].literals, [0o100].into());
-    assert_eq!(bound["MODE"].names, ["BASE".to_string()].into());
-    assert!(bound["LABEL"].literals.is_empty());
-    assert_eq!(bound["LABEL"].names, ["y".to_string()].into());
+fn python_function_literals() {
+    assert!(python_function_literal(
+        "def f(xs):\n    xs.sort(key=lambda x: x)\n"
+    ));
+    assert!(python_function_literal(
+        "def f():\n    def g():\n        pass\n    g()\n"
+    ));
+    assert!(!python_function_literal("@cache\ndef f():\n    return 1\n"));
 }
 
+/// Issue #71: a Python slot's permission argument is not read; the
+/// runtime's cap and compare check the bits. A default applied to an
+/// `Option<i64>` (Momus's review of PR #70: refused before), a name the
+/// answer binds and another literal are all taken; a `let` in a macro
+/// argument that is no expression is not.
 #[test]
-fn modes_are_read_from_the_original() {
-    let modes = |s: &str| original_modes(s).into_iter().collect::<Vec<_>>();
-    assert_eq!(modes("writeFileSync(p, d, { mode: 0o600 })"), [0o600]);
-    assert_eq!(modes("p.mkdir(mode=0O700, parents=True)"), [0o700]);
-    assert_eq!(modes("mkdirSync(d, { mode: 493 })"), [493]);
-    assert_eq!(modes("mkdirSync(d, 0o755)"), [0o755]);
-    assert!(modes("open(p, mode=\"w\")").is_empty());
-    assert!(modes("if (mode == 3) {} const x = a.mode; mode: number").is_empty());
-    assert_eq!(int_value("0o600u32"), Some(0o600));
-    assert_eq!(int_value("0x1_C0"), Some(0x1c0));
-    assert_eq!(int_value("384usize"), Some(384));
-    assert_eq!(int_value("\"0o600\""), None);
-    assert_eq!(int_value("1.5"), None);
+fn python_permission_arguments_are_left_to_the_runtime() {
+    let mut s = python_skeleton();
+    let slot = s
+        .slots
+        .iter_mut()
+        .find(|slot| slot.id == "util::write")
+        .unwrap();
+    slot.ts_source = "def write(path: Path, text: str) -> None:\n    mode = PERM\n    path.mkdir(mode=mode)\n    print(text)\n".to_string();
+    for body in [
+        "let mode: Option<i64> = None; let _ = py::Path::new(\"d\").rt_mkdir(true, true, Some(mode.unwrap_or(0o750) as u32)); unreachable!()",
+        "let PERM = 0o777; let _ = py::Path::new(\"d\").rt_mkdir(true, true, Some(PERM)); unreachable!()",
+        "let _ = py::Path::new(\"d\").rt_mkdir(true, true, Some(if true { 0o700 } else { 0o750 })); unreachable!()",
+    ] {
+        let answer = python_answer(&s, "util::write", body);
+        assert!(answer.problems.is_empty(), "{body}: {}", messages(&answer));
+    }
+    let answer = python_answer(
+        &s,
+        "util::write",
+        "let modes = vec![{ let m = 0o777; m }; 1]; let _ = py::Path::new(\"d\").rt_mkdir(true, true, Some(modes[0])); unreachable!()",
+    );
+    assert!(
+        messages(&answer)
+            .contains("식으로 읽히지 않는 매크로 인자(`vec!`) 안에 let을 둘 수 없습니다"),
+        "{}",
+        messages(&answer)
+    );
 }
 /// The skeleton of the Python fixture `opens`: a classmethod `open`, a
 /// module function `open` and a project class `File`, none of which
@@ -1170,7 +1240,7 @@ fn python_open_of_a_project_type_or_module_is_taken() {
             "storage",
             "storage::label",
             None,
-            "type F = File; let g: &F = f; g.name.clone()",
+            "let g: &File = f; g.name.clone()",
         ),
         // A module, function and parameter named `fs` are renamed, so
         // calling them is no `fs::` path.

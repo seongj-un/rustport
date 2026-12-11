@@ -377,8 +377,11 @@ pub struct Function {
 /// and where its permission bits come from, as the frontend's type checker
 /// reads its options argument (issue #41). Go: one `os.WriteFile`,
 /// `os.OpenFile`, `os.MkdirAll`, `os.Mkdir` or `os.Create` call and its
-/// permission argument, as `go/types` resolves it. The answer's `rt_`
-/// calls must pass them (`src/fill/accept.rs`).
+/// permission argument, as `go/types` resolves it. Python: one
+/// `x.mkdir(..)` call, in its module's list, with `bound` only (`mode` is
+/// always `None`; the answer check reads Python's writes from the
+/// source). The answer check counts them; the rules cap the runtime's
+/// writes with their bounds (issue #71).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FileMode {
@@ -393,6 +396,22 @@ pub struct FileMode {
     /// as an encoding, an object whose type or value has no `mode`. Go:
     /// only `os.Create`, whose mode is always 0666.
     pub mode: Option<ModeSource>,
+    /// The call is in a function literal of the function (Go `func(..)
+    /// {..}`, a TypeScript arrow or function expression): only then may
+    /// the answer call the runtime's write functions in a closure or a
+    /// nested function (issue #69). Left out when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub in_function_literal: bool,
+    /// Every permission bit the call can give (issue #71): the bits any
+    /// value of its mode can have, the language's default where it gives
+    /// none (TypeScript 0o666 for files, 0o777 for folders; Go's
+    /// `os.Create` 0o666; Python's `Path.mkdir` 0o777, also for the
+    /// parents `parents=True` makes). Left out when a value cannot be
+    /// followed to constants (a parameter of a TypeScript function, a
+    /// member, a call, `argv`): the rules then put no cap on that kind of
+    /// call (`Skeleton::mode_caps`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound: Option<u64>,
 }
 
 /// Where a call's permission bits come from. The answer meets it by

@@ -28,6 +28,12 @@ pub struct Observed {
     pub files: BTreeMap<String, Vec<u8>>,
     /// Input files the run removed.
     pub deleted: BTreeSet<String>,
+    /// The permission bits (umask 0o022 applied) of what the run made or
+    /// changed (issue #71): every file of `files`, every folder it made in
+    /// the work folder (`out/`), and what it left in `HOME` and `TMPDIR`
+    /// (`/HOME/..`, `/TMPDIR/..`). `None` for an `expected/` recorded
+    /// before modes were (no `modes.json`): then they are not compared.
+    pub modes: Option<BTreeMap<String, u32>>,
 }
 
 /// Which part of a result differs. The names are the JSON `field` values.
@@ -63,6 +69,9 @@ pub enum FileProblem {
     NotDeleted,
     /// The actual side removed it, the expected side kept it.
     WronglyDeleted,
+    /// Both sides made or changed it with different permission bits (or
+    /// only one side changed its bits).
+    Mode,
 }
 
 impl FileProblem {
@@ -74,8 +83,14 @@ impl FileProblem {
             FileProblem::Differs => "content",
             FileProblem::NotDeleted => "not_deleted",
             FileProblem::WronglyDeleted => "wrongly_deleted",
+            FileProblem::Mode => "mode",
         }
     }
+}
+
+/// Permission bits as a report shows them (`0644`).
+pub fn show_mode(mode: u32) -> String {
+    format!("{mode:04o}")
 }
 
 /// One difference between two results.
@@ -149,6 +164,51 @@ pub fn compare(expected: &Observed, actual: &Observed, stderr: StderrMode) -> Ve
             problem: Some(problem),
             expected: None,
             actual: None,
+        });
+    }
+    if let (Some(want), Some(got)) = (&expected.modes, &actual.modes) {
+        out.extend(mode_mismatches(expected, actual, want, got));
+    }
+    out
+}
+
+/// Issue #71: what differs in the permission bits of what the two runs
+/// made, and in the folders they made in the work folder and what they
+/// left in `HOME` and `TMPDIR` (files of the work folder that only one
+/// side made are already reported as missing or unexpected).
+fn mode_mismatches(
+    expected: &Observed,
+    actual: &Observed,
+    want: &BTreeMap<String, u32>,
+    got: &BTreeMap<String, u32>,
+) -> Vec<Mismatch> {
+    let mut out = Vec::new();
+    let paths: BTreeSet<&String> = want.keys().chain(got.keys()).collect();
+    for path in paths {
+        let (a, b) = (want.get(path), got.get(path));
+        if a == b {
+            continue;
+        }
+        if expected.files.contains_key(path) != actual.files.contains_key(path) {
+            continue;
+        }
+        // A file of the work folder listed on one side only exists on both
+        // (an input, or a file both wrote): its bits changed on one side.
+        let work_file = !path.ends_with('/') && !path.starts_with('/');
+        let problem = match (a, b) {
+            (Some(_), Some(_)) => FileProblem::Mode,
+            _ if work_file => FileProblem::Mode,
+            (Some(_), None) => FileProblem::Missing,
+            (None, Some(_)) => FileProblem::Unexpected,
+            (None, None) => continue,
+        };
+        out.push(Mismatch {
+            field: Field::File,
+            path: Some(path.clone()),
+            first_diff_line: None,
+            problem: Some(problem),
+            expected: a.map(|m| show_mode(*m)),
+            actual: b.map(|m| show_mode(*m)),
         });
     }
     out
@@ -271,13 +331,40 @@ pub fn read_expected(case: &Case) -> Result<Observed, ExpectedError> {
             )));
         }
     };
+    let modes = read_modes(&dir.join(MODES_FILE))?;
     Ok(Observed {
         stdout,
         stderr,
         exit,
         files,
         deleted,
+        modes,
     })
+}
+
+/// The file of `expected/` that holds [`Observed::modes`]: a JSON object
+/// from path to permission bits in octal (`{"out.txt": "0644"}`).
+pub const MODES_FILE: &str = "modes.json";
+
+/// [`MODES_FILE`], `None` when there is none (recorded before modes were).
+fn read_modes(path: &std::path::Path) -> Result<Option<BTreeMap<String, u32>>, ExpectedError> {
+    let invalid =
+        |why: &dyn fmt::Display| ExpectedError::Invalid(format!("{}: {why}", show_path(path)));
+    let bytes = match fsutil::read_capped(path, MAX_OUTPUT_BYTES as u64) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(invalid(&e)),
+    };
+    let raw: BTreeMap<String, String> = serde_json::from_slice(&bytes).map_err(|e| invalid(&e))?;
+    let mut modes = BTreeMap::new();
+    for (key, text) in raw {
+        let mode = (text.len() == 4)
+            .then(|| u32::from_str_radix(&text, 8).ok())
+            .flatten()
+            .ok_or_else(|| invalid(&format!("권한은 0644처럼 8진수 네 자리로 씁니다: {key}")))?;
+        modes.insert(key, mode);
+    }
+    Ok(Some(modes))
 }
 
 fn is_exit_text(text: &str) -> bool {
@@ -319,6 +406,15 @@ pub fn write_expected(case: &Case, observed: &Observed) -> Result<(), Error> {
             list.push('\n');
         }
         fs::write(root.join("deleted"), list).map_err(|e| fail(&e))?;
+    }
+    if let Some(modes) = &observed.modes {
+        let shown: BTreeMap<&String, String> = modes
+            .iter()
+            .map(|(path, mode)| (path, show_mode(*mode)))
+            .collect();
+        let mut text = serde_json::to_string_pretty(&shown).map_err(|e| fail(&e))?;
+        text.push('\n');
+        fs::write(root.join(MODES_FILE), text).map_err(|e| fail(&e))?;
     }
     match fs::symlink_metadata(&target) {
         Ok(meta) if meta.is_dir() => fs::remove_dir_all(&target).map_err(|e| fail(&e))?,
@@ -412,6 +508,73 @@ mod tests {
         assert!(found.iter().all(|m| m.field == Field::File));
     }
 
+    /// Issue #71: a file made with other permission bits, a folder made on
+    /// one side only, a file left in `TMPDIR`, an input whose bits only one
+    /// side changed; a file only one side made is reported once, as
+    /// unexpected. Without modes on the expected side nothing is compared.
+    #[test]
+    fn compare_reports_permission_bits_and_folders() {
+        let mut want = observed("", "0");
+        let mut got = observed("", "0");
+        for side in [&mut want, &mut got] {
+            side.files.insert("out.txt".into(), b"o\n".to_vec());
+        }
+        got.files.insert("extra.txt".into(), b"e\n".to_vec());
+        want.modes = Some(BTreeMap::from([
+            ("out.txt".into(), 0o600),
+            ("out/".into(), 0o700),
+            ("in.txt".into(), 0o600),
+            ("same/".into(), 0o755),
+        ]));
+        got.modes = Some(BTreeMap::from([
+            ("out.txt".into(), 0o644),
+            ("extra.txt".into(), 0o644),
+            ("/TMPDIR/spill".into(), 0o644),
+            ("same/".into(), 0o755),
+        ]));
+        let found = compare(&want, &got, StderrMode::Exact);
+        type Row<'a> = (
+            &'a str,
+            Option<FileProblem>,
+            Option<&'a str>,
+            Option<&'a str>,
+        );
+        let summary: Vec<Row<'_>> = found
+            .iter()
+            .map(|m| {
+                (
+                    m.path.as_deref().unwrap(),
+                    m.problem,
+                    m.expected.as_deref(),
+                    m.actual.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                ("extra.txt", Some(FileProblem::Unexpected), None, None),
+                (
+                    "/TMPDIR/spill",
+                    Some(FileProblem::Unexpected),
+                    None,
+                    Some("0644")
+                ),
+                ("in.txt", Some(FileProblem::Mode), Some("0600"), None),
+                (
+                    "out.txt",
+                    Some(FileProblem::Mode),
+                    Some("0600"),
+                    Some("0644")
+                ),
+                ("out/", Some(FileProblem::Missing), Some("0700"), None),
+            ]
+        );
+        want.modes = None;
+        let found = compare(&want, &got, StderrMode::Exact);
+        assert_eq!(found.len(), 1, "{found:?}");
+    }
+
     #[test]
     fn expected_round_trips_through_the_folder() {
         let dir = tempfile::tempdir().unwrap();
@@ -433,11 +596,20 @@ mod tests {
         value.files.insert("out/결과.json".into(), b"{}\n".to_vec());
         value.deleted.insert("a.txt".into());
         value.deleted.insert("b/c.txt".into());
+        value.modes = Some(BTreeMap::from([
+            ("out/".into(), 0o755),
+            ("out/결과.json".into(), 0o600),
+            ("/HOME/.cache/".into(), 0o700),
+        ]));
         write_expected(&case, &value).unwrap();
         assert_eq!(read_expected(&case).unwrap(), value);
         assert_eq!(
             fs::read_to_string(dir.path().join("expected/deleted")).unwrap(),
             "a.txt\nb/c.txt\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("expected/modes.json")).unwrap(),
+            "{\n  \"/HOME/.cache/\": \"0700\",\n  \"out/\": \"0755\",\n  \"out/결과.json\": \"0600\"\n}\n"
         );
 
         // Writing again replaces the folder: no stale files or `deleted` list remain.
@@ -445,6 +617,17 @@ mod tests {
         write_expected(&case, &plain).unwrap();
         assert_eq!(read_expected(&case).unwrap(), plain);
         assert!(!dir.path().join("expected/files").exists());
+        // An `expected/` from before modes were recorded reads as none.
+        assert!(!dir.path().join("expected/modes.json").exists());
+        assert_eq!(read_expected(&case).unwrap().modes, None);
+        for bad in ["{\"a\": \"644\"}", "{\"a\": \"0648\"}", "{\"a\": 420}"] {
+            fs::write(dir.path().join("expected/modes.json"), bad).unwrap();
+            assert!(
+                matches!(read_expected(&case), Err(ExpectedError::Invalid(_))),
+                "{bad}"
+            );
+        }
+        fs::remove_file(dir.path().join("expected/modes.json")).unwrap();
         let leftovers: Vec<_> = fs::read_dir(dir.path())
             .unwrap()
             .map(|e| e.unwrap().file_name())

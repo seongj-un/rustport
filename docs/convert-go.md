@@ -22,7 +22,7 @@ target/debug/rustport convert samples/go/invstock --out /tmp/invstock-skel --ske
 - 시스템 프롬프트(`SYSTEM_GO`, `src/fill/prompt.rs`)는 고정 규칙만 담습니다. 환경 값, 경로, 소스는 없습니다.
   - 규칙이 쓴 시그니처는 그대로 씁니다. `(T, error)`는 `Result<T, go::Error>`, `error` 하나는 `Result<(), go::Error>`입니다.
   - 표준 라이브러리는 런타임 `crate::go`의 같은 이름(snake_case)입니다. `fmt`는 `go::printf!`, `go::println!`, `go::fprintln!`, `go::errorf!` 등 매크로입니다.
-  - 정수 산술은 Go처럼 감쌉니다(`wrapping_add` 등). 정수 타입 사이 변환은 `as`입니다.
+  - 정수 산술은 Go처럼 감쌉니다(`wrapping_add` 등). 부호 있는 `/`와 `%`는 `wrapping_div`, `wrapping_rem`입니다(Go의 `math.MinInt64 / -1`은 `math.MinInt64`, `%`는 0인데 Rust의 `/`는 패닉). 시프트 횟수가 폭 이상이면 Go는 0(오른쪽 시프트의 음수는 -1)을 내는데 `wrapping_shl`과 `wrapping_shr`는 횟수를 폭으로 나눈 나머지로 시프트하므로, `x << n`은 `x.checked_shl(n as u32).unwrap_or(0)`, `x >> n`은 `checked_shr`에 부호 없는 값은 `unwrap_or(0)`, 부호 있는 값은 `unwrap_or(if x < 0 { -1 } else { 0 })`입니다(issue #69, Momus가 Go 1.27.5와 rustc로 `1<<64`, `-8>>64`, `MinInt64 / -1`을 확인). 정수 타입 사이 변환은 `as`입니다.
   - 출력과 종료는 런타임으로만 합니다. `os.Exit`는 `go::os::exit`이고 Go처럼 defer와 `bufio.Writer`를 비우지 않습니다.
   - 파일 쓰기는 원본이 쓰는 함수에서만 `rt_` 함수로 하고, 권한 인자는 원본 그대로(리터럴 `0644`는 `0o644`, 상수는 그 Rust 이름) 넘깁니다.
   - `defer`는 런타임 도우미 없이 모델이 함수의 모든 출구에서 나중 것부터 부르게 옮깁니다(작은 Drop 가드도 됩니다).
@@ -32,7 +32,7 @@ target/debug/rustport convert samples/go/invstock --out /tmp/invstock-skel --ske
   - `std::process`는 모두 거절합니다(`go::os::exit`를 씁니다).
   - `std`의 출력 매크로(`println!`, `print!`, `eprintln!`, `eprint!`, `dbg!`, `std::println!`)와 `std::io`의 `stdout`·`stderr`·`stdin`을 거절합니다. 런타임은 Go처럼 버퍼 없이 쓰는데, `std`의 stdout은 줄바꿈까지 담아 두므로 `go::os::exit`에서 잃을 수 있습니다. 런타임 매크로(`go::println!`)는 받습니다.
   - `rt_` 쓰기 함수(`rt_write_file`, `rt_create`, `rt_open_file`, `rt_mkdir`, `rt_mkdir_all`)는 원본 Go 함수가 파일을 쓸 때만 받습니다.
-  - 권한은 프런트엔드가 `go/types`로 기록한 출처(`file_modes`)와 비교합니다. TypeScript와 같은 검사입니다: 이름 중 하나(대소문자와 `_` 무시, 응답이 그 이름을 다른 리터럴에 묶으면 안 됨)나 리터럴 전부가 `rt_` 호출 인자에 있어야 합니다.
+  - 권한 인자의 모양은 보지 않습니다(issue #71). 런타임이 원본 호출의 상한으로 막고 compare가 권한 비트를 비교합니다(아래 "파일 권한"). 호출 수와 클로저 규칙은 그대로입니다.
 
 ## 필요한 것
 
@@ -74,8 +74,11 @@ target/debug/rustport convert samples/go/invstock --out /tmp/invstock-skel --ske
 TypeScript와 같은 원칙입니다(`docs/convert.md`의 파일 권한).
 - `go/types`로 풀린 `os.WriteFile`, `os.OpenFile`, `os.MkdirAll`, `os.Mkdir`, `os.Create` 호출만 기록합니다.
 - 권한 인자가 리터럴이면 값을, 상수나 변수면 이름을, 그 밖이면 unknown을 기록합니다. unknown이 있으면 모델 호출 전에 멈춥니다.
-- "권한 없음"은 권한이 0666으로 고정된 `os.Create`에만 씁니다.
-- 패키지 변수의 초기값이 파일을 쓰면(`var save = func(..) error { return os.WriteFile(..) }`) 그 기록이 그 변수의 자리에 붙습니다. 함수 자리와 같게 응답 검사가 `rt_write_file`을 허용하고 권한을 대조합니다(issue #55).
+- 기록마다 그 호출이 줄 수 있는 비트의 최대 `bound`를 적습니다(issue #71, `frontends/go/modebound.go`). 상수와 변환은 값으로, 지역 변수는 함수 안의 모든 대입(`&m`, `m++`, `range` 대상이면 상한 없음)으로, 매개변수는 그 함수를 부르는 모든 호출의 인자로 따라갑니다. 함수나 메서드를 값으로 쓰면 부르는 쪽을 다 알 수 없어 상한 없음입니다. 멤버, 패키지 변수, 호출 결과도 상한 없음입니다. 32단계까지 따라가고 순환은 상한 없음입니다. 지역 변수의 출처는 함수마다 한 번만 걷고 깊이별로 기억합니다(같은 이름 2000번 대입, 사슬 2000단계가 몇 초 안, `mode_bounds_read_in_seconds`).
+- 규칙이 파일(`WriteFile`, `OpenFile`, `Create`)과 폴더(`Mkdir`, `MkdirAll`) 상한을 합쳐 `main`의 첫 줄에서 `go::os::seal_mode_caps(..)`로 봉인합니다. `rt_open_file`(`O_CREATE`일 때, `rt_write_file`과 `rt_create`도 이것을 거침), `rt_mkdir`, `rt_mkdir_all`은 시스템 호출 전에 상한을 넘는 비트를 `*PathError`(`open out.txt: permission bits 0777 are more than the original program gives (0644)`)로 거절합니다. 비교는 시스템에 가는 비트(`syscall_mode`)로 합니다.
+- 호출이 함수 리터럴(`func(..) {..}`) 안에 있으면 `in_function_literal`을 적습니다. 응답은 그런 함수에서만 클로저 안에서 `rt_` 쓰기를 부를 수 있습니다(PR #70 리뷰, `docs/convert.md`).
+- "권한 없음"은 권한이 0666으로 고정된 `os.Create`에만 씁니다(상한 0o666).
+- 패키지 변수의 초기값이 파일을 쓰면(`var save = func(..) error { return os.WriteFile(..) }`) 그 기록이 그 변수의 자리에 붙습니다. 함수 자리와 같게 응답 검사가 `rt_write_file`을 허용하고 호출 수를 셉니다(issue #55).
 - 런타임은 권한 인자를 Go의 `syscallMode`와 같게 시스템에 넘깁니다. 아래 9비트(0o777)와, Go의 `os.ModeSetuid`, `os.ModeSetgid`, `os.ModeSticky`(런타임의 `MODE_SETUID` 등)만 setuid·setgid·sticky 비트가 됩니다. 그래서 `os.WriteFile(p, d, 0o4755)`는 Go처럼 0755 파일을 만듭니다. 대조 표 `go_expected.go`의 `mode.*` 항목이 이것을 Go 1.27.5 결과와 맞춥니다.
 - 변환된 코드의 쓰기는 런타임의 `rt_write_file`, `rt_create`, `rt_open_file`, `rt_mkdir`, `rt_mkdir_all`로만 합니다. 원본에서 파일을 쓰지 않는 함수가 이것을 부르면 거절합니다.
 
@@ -160,5 +163,5 @@ GOTOOLCHAIN=local GOPROXY=off CGO_ENABLED=0 GOWORK=off go run <저장소>/src/sk
 - `src/skeleton/runtime_go/tests.rs`(lib 시험 `runtime_go`): Go 1.27.5 출력 대조 표
 - `tests/samples.rs`: invstock은 손으로 쓴 `reference-rust`가 없는 유일한 샘플입니다(`WITHOUT_REFERENCE`). 대신 녹화로 재현한 변환 결과를 비교합니다(아래 `tests/convert.rs`). 다른 샘플은 reference가 없으면 실패합니다. 한글 입력 케이스는 `hangul-items`입니다. Go의 `%-*s`는 폭을 문자 수로 셉니다. 이름을 자르는 `name[:t.Width-1]`은 바이트로 자르므로, 케이스의 한글 이름은 열 폭보다 짧게 둡니다(긴 한글 이름은 글자 중간에서 잘려 출력이 UTF-8이 아니게 됩니다).
 - `tests/fill_go.rs`: Go 프롬프트(시스템 규칙, 런타임 개요, 패키지의 모든 파일)와 응답 검사의 Go 규칙(표준 입출력, `std::process`, `rt_` 이름, 권한 대조, 트레이트 블록), n=2000 시간 시험
-- `tests/convert.rs`: 범위 밖 구문이 모델 호출 전에 멈추는 것, 그리고 `tests/replay/go-invstock`(4단계 B의 실제 변환 녹화, LLM 호출 3회)을 재현해 invstock 31케이스를 모두 통과하는 것
+- `tests/convert.rs`: 범위 밖 구문이 모델 호출 전에 멈추는 것, 그리고 `tests/replay/go-invstock`(issue #69에서 Go 프롬프트를 고친 뒤 다시 한 실제 변환의 녹화, LLM 호출 4회)을 재현해 invstock 31케이스를 모두 통과하는 것
 - CI: Go 1.27.5를 설치하고, `record --check`로 invstock 케이스를 확인하며, 녹화로 재현한 invstock 변환을 `compare`하고, `convert --skeleton-only`로 invstock 뼈대를 `cargo check`합니다.

@@ -45,12 +45,16 @@ fn mini_sample(root: &Path, case_toml: &str) -> PathBuf {
     sample
 }
 
-/// One deliberate difference in the Rust side of the mini sample.
+/// One deliberate difference in the Rust side of the mini sample: also
+/// the mode `out.txt` is made with, and a statement that writes what the
+/// original does not (issue #71).
 #[derive(Clone, Copy)]
 struct Variant {
     second_line: &'static str,
     note: &'static str,
     out: &'static str,
+    out_mode: u32,
+    spill: &'static str,
     delete: bool,
     exit: u8,
 }
@@ -59,6 +63,8 @@ const GOOD: Variant = Variant {
     second_line: "line two",
     note: "note: done",
     out: "result 42",
+    out_mode: 0o666,
+    spill: "",
     delete: true,
     exit: 3,
 };
@@ -76,6 +82,8 @@ fn mini_crate(root: &Path, dir_name: &str, main_rs: &str) -> PathBuf {
 fn variant_main(v: Variant) -> String {
     format!(
         r#"use std::fs;
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {{
@@ -83,7 +91,16 @@ fn main() -> ExitCode {{
     println!("{second}");
     println!("line three");
     eprintln!("{note}");
-    fs::write("out.txt", "{out}\n").unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode({out_mode:#o})
+        .open("out.txt")
+        .unwrap()
+        .write_all(b"{out}\n")
+        .unwrap();
+    {spill}
     if {delete} {{
         fs::remove_file("trash.txt").unwrap();
     }}
@@ -93,6 +110,8 @@ fn main() -> ExitCode {{
         second = v.second_line,
         note = v.note,
         out = v.out,
+        out_mode = v.out_mode,
+        spill = v.spill,
         delete = v.delete,
         exit = v.exit,
     )
@@ -152,6 +171,8 @@ fn record_writes_expected_results_of_the_original() {
     assert_eq!(read("exit_code"), "3\n");
     assert_eq!(read("files/out.txt"), "result 42\n");
     assert_eq!(read("deleted"), "trash.txt\n");
+    // Python's 0o666 under the case umask 0o022 (issue #71).
+    assert_eq!(read("modes.json"), "{\n  \"out.txt\": \"0644\"\n}\n");
     assert!(
         !expected.join("files/keep.txt").exists(),
         "unchanged inputs are not results"
@@ -279,10 +300,17 @@ fn compare_flags_each_wrong_field() {
     let sample = mini_sample(tmp.path(), "args = []\n");
     record_ok(&sample);
 
+    /// The one mismatch: field, path, kind, first differing line.
+    type Wrong = (
+        &'static str,
+        Option<&'static str>,
+        Option<&'static str>,
+        Option<u64>,
+    );
     struct Expect {
         name: &'static str,
         variant: Variant,
-        field: Option<(&'static str, Option<&'static str>, Option<u64>)>,
+        field: Option<Wrong>,
     }
     let expectations = [
         Expect {
@@ -296,12 +324,12 @@ fn compare_flags_each_wrong_field() {
                 second_line: "line 2",
                 ..GOOD
             },
-            field: Some(("stdout", None, Some(2))),
+            field: Some(("stdout", None, None, Some(2))),
         },
         Expect {
             name: "exit",
             variant: Variant { exit: 4, ..GOOD },
-            field: Some(("exit_code", None, None)),
+            field: Some(("exit_code", None, None, None)),
         },
         Expect {
             name: "file",
@@ -309,7 +337,7 @@ fn compare_flags_each_wrong_field() {
                 out: "result 43",
                 ..GOOD
             },
-            field: Some(("file", Some("out.txt"), Some(1))),
+            field: Some(("file", Some("out.txt"), Some("content"), Some(1))),
         },
         Expect {
             name: "stderr",
@@ -317,7 +345,7 @@ fn compare_flags_each_wrong_field() {
                 note: "note: finished",
                 ..GOOD
             },
-            field: Some(("stderr", None, Some(1))),
+            field: Some(("stderr", None, None, Some(1))),
         },
         Expect {
             name: "kept",
@@ -325,7 +353,33 @@ fn compare_flags_each_wrong_field() {
                 delete: false,
                 ..GOOD
             },
-            field: Some(("file", Some("trash.txt"), None)),
+            field: Some(("file", Some("trash.txt"), Some("not_deleted"), None)),
+        },
+        // Issue #71: the same contents with fewer permission bits, a file
+        // more in TMPDIR, an empty folder more.
+        Expect {
+            name: "mode",
+            variant: Variant {
+                out_mode: 0o600,
+                ..GOOD
+            },
+            field: Some(("file", Some("out.txt"), Some("mode"), None)),
+        },
+        Expect {
+            name: "spill",
+            variant: Variant {
+                spill: "fs::write(std::env::var(\"TMPDIR\").unwrap() + \"/spill\", \"x\").unwrap();",
+                ..GOOD
+            },
+            field: Some(("file", Some("/TMPDIR/spill"), Some("unexpected"), None)),
+        },
+        Expect {
+            name: "folder",
+            variant: Variant {
+                spill: "fs::create_dir(\"made\").unwrap();",
+                ..GOOD
+            },
+            field: Some(("file", Some("made/"), Some("unexpected"), None)),
         },
     ];
     for expect in expectations {
@@ -341,18 +395,12 @@ fn compare_flags_each_wrong_field() {
                 assert_eq!(case["mismatches"], json!([]));
                 assert!(case["rust_ms"].as_f64().is_some());
             }
-            Some((field, path, line)) => {
+            Some((field, path, kind, line)) => {
                 assert_eq!(out.status.code(), Some(1), "{}: {err}", expect.name);
                 assert_eq!(case["status"], "fail", "{}: {err}", expect.name);
                 let mismatches = case["mismatches"].as_array().unwrap();
                 assert_eq!(mismatches.len(), 1, "{}: {mismatches:?}", expect.name);
                 assert_eq!(mismatches[0]["field"], field, "{}", expect.name);
-                // out.txt has other contents, trash.txt was not deleted.
-                let kind = match path {
-                    Some("out.txt") => Some("content"),
-                    Some("trash.txt") => Some("not_deleted"),
-                    _ => None,
-                };
                 assert_eq!(
                     mismatches[0].get("kind").and_then(Value::as_str),
                     kind,
@@ -399,6 +447,22 @@ fn compare_flags_each_wrong_field() {
     assert!(text.contains("기대: \"line two\""), "{text}");
     assert!(text.contains("실제: \"line 2\""), "{text}");
     assert!(text.contains("결과: 0/1 통과"), "{text}");
+
+    // And both sides' permission bits.
+    let out = rustport()
+        .arg("compare")
+        .arg(&sample)
+        .arg("--rust")
+        .arg(tmp.path().join("mode"))
+        .arg("--target-dir")
+        .arg(shared_target("mini"))
+        .output()
+        .unwrap();
+    let text = stdout_text(&out);
+    assert!(
+        text.contains("file out.txt: 권한 비트가 다릅니다. 기대 0644, 실제 0600"),
+        "{text}"
+    );
 }
 
 #[test]
