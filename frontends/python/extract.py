@@ -2106,32 +2106,91 @@ class Extractor:
 
         It runs before the imports are read (pass 2 reads them module by
         module, and a module's bounds are made with it), so it reads the
-        `import consts`, `import consts as c` and `from . import consts`
-        statements itself, in any scope of the file. A parameter or local
+        import statements itself, in any scope of the file (issue #79):
+        `import consts`, `import consts as c`, `import app.dotted` (binds
+        `app`), `from app import consts` and `from .pkg import consts` (a
+        submodule, at any level). A store through an attribute chain
+        (`app.dotted.X = ..`) counts for every project module along the
+        chain: the name after it is rebound there. A parameter or local
         that has a project module's name counts too: that only costs a
-        constant, never makes a bound too small."""
+        constant, never makes a bound too small.
+
+        A module object used as a value (`m = consts`, `f(app.consts)`,
+        `return consts`) could have its constants changed where this
+        cannot follow it, so that use is outside the supported range."""
         program = self.program
+        by_module = program.by_module
+        packages = set()
+        for name in by_module:
+            parts = name.split(".")
+            packages.update(".".join(parts[:i]) for i in range(1, len(parts)))
         found = []
         for rel in program.files:
             tree = program.trees[rel]
-            modules = {}
+            bound = {}
             for node in ast.walk(tree):
                 if isinstance(node, ast.Import):
                     for a in node.names:
-                        if a.name in program.by_module and (a.asname or "." not in a.name):
-                            modules[a.asname or a.name] = program.by_module[a.name]
-                elif isinstance(node, ast.ImportFrom) and node.module is None:
+                        if a.asname:
+                            if a.name in by_module:
+                                bound[a.asname] = a.name
+                        else:
+                            top = a.name.split(".")[0]
+                            if top in by_module or top in packages:
+                                bound[top] = top
+                elif isinstance(node, ast.ImportFrom):
                     for a in node.names:
-                        if a.name in program.by_module:
-                            modules[a.asname or a.name] = program.by_module[a.name]
-            if not modules:
+                        if a.name == "*":
+                            continue
+                        spec = f"{node.module}.{a.name}" if node.module else a.name
+                        sub = program.resolve_module(spec, rel, node.level)
+                        # A submodule even when the package's __init__
+                        # binds the same name: counting it only costs a
+                        # constant.
+                        if sub:
+                            bound[a.asname or a.name] = module_name_of(sub)
+            if not bound:
                 continue
+
+            def chain(node):
+                """(base module name, attribute parts) of a name or
+                attribute chain that starts at a name bound to a module."""
+                parts = []
+                while isinstance(node, ast.Attribute):
+                    parts.append(node.attr)
+                    node = node.value
+                if not isinstance(node, ast.Name) or node.id not in bound:
+                    return None
+                parts.reverse()
+                return bound[node.id], parts
+
+            bases = set()
             for node in ast.walk(tree):
-                if (isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del))
-                        and isinstance(node.value, ast.Name) and node.value.id in modules):
-                    file = modules[node.value.id]
-                    program.rebound_outside.setdefault(file, set()).add(node.attr)
-                    found.append((file, node.attr))
+                if isinstance(node, ast.Attribute):
+                    bases.add(id(node.value))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del)):
+                    found_chain = chain(node.value)
+                    if found_chain is None:
+                        continue
+                    name, parts = found_chain
+                    parts = parts + [node.attr]
+                    for i, part in enumerate(parts):
+                        if i:
+                            name = f"{name}.{parts[i - 1]}"
+                        file = by_module.get(name)
+                        if file:
+                            program.rebound_outside.setdefault(file, set()).add(part)
+                            found.append((file, part))
+                elif (isinstance(node, (ast.Name, ast.Attribute)) and isinstance(node.ctx, ast.Load)
+                        and id(node) not in bases):
+                    found_chain = chain(node)
+                    if found_chain is None:
+                        continue
+                    name, parts = found_chain
+                    full = ".".join([name] + parts)
+                    if full in by_module or full in packages:
+                        program.mark_unsupported(rel, node, "project module used as a value (its constants could change where the rules cannot see)")
         return found
 
     def mark_outside_rebinds(self, found):

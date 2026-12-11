@@ -364,29 +364,158 @@ consts.make("out")
         ]
     );
 
-    let n = 2000;
-    let mut consts = String::from("from pathlib import Path\n\n");
-    let mut main = String::from("import consts\n\n");
-    for i in 0..n {
-        consts.push_str(&format!("M{i} = 0o700\n"));
-        main.push_str(&format!("consts.M{i} = 0o755\n"));
-    }
-    consts.push_str("\n\ndef make(d: str) -> None:\n");
-    for i in 0..n {
-        consts.push_str(&format!("    Path(d).mkdir(mode=M{i}, exist_ok=True)\n"));
-    }
-    fs::write(dir.path().join("consts.py"), consts).unwrap();
-    fs::write(dir.path().join("main.py"), main).unwrap();
-    let started = std::time::Instant::now();
+    // Issue #79 (Momus's review of PR #74): a module of a package, imported
+    // as `from app import settings`, as `import app.settings` (written
+    // through `app.settings.X`) and as `from .. import settings` from a
+    // subpackage.
+    fs::create_dir_all(dir.path().join("app/inner")).unwrap();
+    fs::write(dir.path().join("app/__init__.py"), "").unwrap();
+    fs::write(
+        dir.path().join("app/settings.py"),
+        r#"from pathlib import Path
+
+PKG = 0o700
+DOTTED = 0o700
+UP = 0o700
+LEFT = 0o700
+
+
+def make(d: str) -> None:
+    Path(d, "a").mkdir(mode=PKG)
+    Path(d, "b").mkdir(mode=DOTTED)
+    Path(d, "c").mkdir(mode=UP)
+    Path(d, "d").mkdir(mode=LEFT)
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("app/inner/use.py"),
+        "from .. import settings as up\n\nup.UP = 0o755\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("main.py"),
+        r#"import app.settings
+import app.inner.use
+from app import settings
+
+settings.PKG = 0o755
+app.settings.DOTTED = 0o755
+settings.make("out")
+"#,
+    )
+    .unwrap();
     let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
-    assert!(started.elapsed().as_secs() < 60, "{:?}", started.elapsed());
+    assert!(program.unsupported.is_empty(), "{:?}", program.unsupported);
     let module = program
         .modules
         .iter()
-        .find(|m| m.file == "consts.py")
+        .find(|m| m.file == "app/settings.py")
         .unwrap();
-    assert_eq!(module.file_modes.len(), n);
-    assert!(module.file_modes.iter().all(|r| r.bound.is_none()));
+    let bounds: Vec<Option<u64>> = module.file_modes.iter().map(|r| r.bound).collect();
+    assert_eq!(bounds, [None, None, None, Some(0o700)]);
+    let mutated: Vec<(&str, bool)> = module
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            rustport::ir::Item::Const(c) => Some((c.name.as_str(), c.mutated)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        mutated,
+        [
+            ("PKG", true),
+            ("DOTTED", true),
+            ("UP", true),
+            ("LEFT", false)
+        ]
+    );
+    fs::remove_dir_all(dir.path().join("app")).unwrap();
+
+    // 2000 constants each rebound from another module, by name and
+    // through a package's attribute chain, read in time.
+    let n = 2000;
+    for (module_file, import, prefix) in [
+        ("consts.py", "import consts", "consts"),
+        (
+            "app/deep/settings.py",
+            "import app.deep.settings",
+            "app.deep.settings",
+        ),
+    ] {
+        let mut consts = String::from("from pathlib import Path\n\n");
+        let mut main = format!("{import}\n\n");
+        for i in 0..n {
+            consts.push_str(&format!("M{i} = 0o700\n"));
+            main.push_str(&format!("{prefix}.M{i} = 0o755\n"));
+        }
+        consts.push_str("\n\ndef make(d: str) -> None:\n");
+        for i in 0..n {
+            consts.push_str(&format!("    Path(d).mkdir(mode=M{i}, exist_ok=True)\n"));
+        }
+        let path = dir.path().join(module_file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, consts).unwrap();
+        fs::write(dir.path().join("main.py"), main).unwrap();
+        let started = std::time::Instant::now();
+        let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+        assert!(started.elapsed().as_secs() < 60, "{:?}", started.elapsed());
+        let module = program
+            .modules
+            .iter()
+            .find(|m| m.file == module_file)
+            .unwrap();
+        assert_eq!(module.file_modes.len(), n);
+        assert!(module.file_modes.iter().all(|r| r.bound.is_none()));
+    }
+}
+
+/// Issue #79: a project module used as a value (assigned, passed,
+/// returned) can have its constants changed where the frontend cannot
+/// follow it, so that use is outside the supported range. Using its
+/// attributes is not.
+#[test]
+fn a_project_module_used_as_a_value_stops() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir.path().join("app")).unwrap();
+    fs::write(dir.path().join("app/__init__.py"), "").unwrap();
+    fs::write(dir.path().join("app/settings.py"), "MODE = 0o700\n").unwrap();
+    fs::write(
+        dir.path().join("main.py"),
+        r#"import app.settings
+from app import settings
+
+
+def through(mod: object) -> None:
+    mod.MODE = 0o755
+
+
+def pick() -> object:
+    return settings
+
+
+m = settings
+through(app.settings)
+print(settings.MODE, app.settings.MODE)
+"#,
+    )
+    .unwrap();
+    let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+    let found: Vec<(u32, &str)> = program
+        .unsupported
+        .iter()
+        .filter(|u| u.construct.starts_with("project module used as a value"))
+        .map(|u| (u.line, u.excerpt.as_str()))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            (10, "return settings"),
+            (13, "m = settings"),
+            (14, "through(app.settings)")
+        ]
+    );
 }
 
 /// Issue #72 (Momus's review of PR #70): a module constant that another
