@@ -13,10 +13,11 @@ folder, the working folder stays) and, at exit, writes a JSON record to
   line, and the run's wall time.
 - `ints`: the functions under <src> that were given or returned an `int`
   outside i64 (inside lists, tuples, dicts and sets too), the
-  parameters whose argument a call changed in place (`mutated`), and the
-  distinct combinations of argument types (`types`: one shape per
-  parameter, `"int"`, `["list", ["float"]]`, ...), both on each
-  function's first MAX_CALLS calls.
+  parameters whose argument a call changed in place (`mutated`, on each
+  function's first MAX_CALLS calls), and the distinct combinations of
+  argument types (`types`: one shape per parameter, `"int"`,
+  `["list", ["float"]]`, ...) with how many calls the function had and
+  how many of them were written (all, unless one could not be).
 - `capture`: for the functions <ids> names (`file.py:qualname`, comma
   separated), the arguments of each call and its result or exception, as
   typed values (`["int", "12"]`, `["str", "a"]`, `["list", [...]]`; an
@@ -57,6 +58,7 @@ I64_MAX = (1 << 63) - 1
 # as crossing: suggest leaves a function out only on what it saw).
 MAX_SHAPE_CHARS = 4000
 SCALAR_SHAPES = {bool: "bool", int: "int", float: "float", str: "str", bytes: "bytes"}
+NONE_TYPE = type(None)
 MANY_SHAPES = {list: "list", tuple: "tuple*", set: "set", frozenset: "frozenset"}
 
 
@@ -290,9 +292,12 @@ def monitored(project, record_path, selected, mode):
     mutated = {}
     checked = {}
     open_checks = {}
-    # `ints`: per function, how many calls had their argument types
-    # written (the first MAX_CALLS) and the distinct combinations.
+    # `ints`: per function, [calls, calls whose argument types were
+    # written, distinct combinations by text, top-level types of the
+    # all-scalar calls written], see `write_types`; the types have their own
+    # MAX_CHECKED_VALUES.
     types = {}
+    types_left = [MAX_CHECKED_VALUES]
     left = [MAX_CHECKED_VALUES]
     stopped = [False]
 
@@ -328,6 +333,47 @@ def monitored(project, record_path, selected, mode):
         if names:
             mutated[key] = sorted(set(mutated.get(key, ())) | set(names))
 
+    def write_types(key, values):
+        """Writes the argument types of one call of `key`, on every call,
+        not only the first MAX_CALLS: suggest leaves a function out when no
+        call's types fit the core, which only every call can say (issue
+        #87: ints on the first 64 calls, a float after them). A call whose
+        arguments are all scalars or None costs a lookup of their types
+        once those types were written. The first call that cannot be
+        written (too large, past the types' own limit, a new combination
+        past MAX_CALLS distinct) ends the writing for that function, which
+        suggest then does not judge."""
+        seen = types.get(key)
+        if seen is None:
+            seen = types[key] = [0, 0, {}, set()]
+        seen[0] += 1
+        if seen[1] + 1 != seen[0]:
+            return
+        kinds = tuple(map(type, values))
+        if kinds in seen[3]:
+            seen[1] += 1
+            return
+        budget = [min(MAX_ITEMS, types_left[0])]
+        given = budget[0]
+        try:
+            combo = [shape(v, budget) for v in values]
+        except Unencodable:
+            combo = None
+        types_left[0] -= given - max(budget[0], 0)
+        if combo is None:
+            return
+        text = json.dumps(combo)
+        if len(text) > MAX_SHAPE_CHARS:
+            combo = ["unknown"] * len(combo)
+            text = json.dumps(combo)
+        if text not in seen[2]:
+            if len(seen[2]) >= MAX_CALLS:
+                return
+            seen[2][text] = combo
+        seen[1] += 1
+        if all(kind in SCALAR_SHAPES or kind is NONE_TYPE for kind in kinds):
+            seen[3].add(kinds)
+
     def key_of(code):
         found = keys.get(code, False)
         if found is not False:
@@ -362,23 +408,8 @@ def monitored(project, record_path, selected, mode):
                                               given - max(budget[0], 0))
             # A module's own code starts on line 1 too, like a function
             # defined there; it has no arguments to write.
-            seen = types.setdefault(key, [0, {}]) if code.co_name != "<module>" else [MAX_CALLS]
-            if seen[0] < MAX_CALLS:
-                budget = walk_budget()
-                if budget is not None:
-                    given = budget[0]
-                    try:
-                        combo = [shape(v, budget) for v in values]
-                    except Unencodable:
-                        combo = None
-                    spend(budget, given)
-                    if combo is not None:
-                        seen[0] += 1
-                        text = json.dumps(combo)
-                        if len(text) > MAX_SHAPE_CHARS:
-                            combo = ["unknown"] * len(combo)
-                            text = json.dumps(combo)
-                        seen[1].setdefault(text, combo)
+            if code.co_name != "<module>":
+                write_types(key, values)
             return None
         entries = calls.setdefault(key, [])
         stack = pending.setdefault(code, [])
@@ -439,8 +470,8 @@ def monitored(project, record_path, selected, mode):
     def finish():
         monitoring.set_events(tool, 0)
         if mode == "ints":
-            written = {key: {"calls": n, "combos": [combos[text] for text in sorted(combos)]}
-                       for key, (n, combos) in types.items() if n}
+            written = {key: {"calls": n, "written": w, "combos": [combos[text] for text in sorted(combos)]}
+                       for key, (n, w, combos, _) in types.items() if n}
             write(record_path, {"python": python_version(), "wide": sorted(wide),
                                 "mutated": mutated, "stopped": stopped[0], "types": written})
         else:

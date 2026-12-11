@@ -188,18 +188,18 @@ fn suggest_leaves_out_functions_no_call_could_cross_into() {
     }
     let core = project.join("src/textcore.py");
     let mut text = fs::read_to_string(&core).unwrap();
-    text.push_str("\n\ndef area(w: float, h: float) -> float:\n    return w * h\n\n\ndef mean(xs: list[float]) -> float:\n    return sum(xs) / len(xs) if xs else 0.0\n\n\ndef twice(x: float) -> float:\n    return x * 2\n");
+    text.push_str("\n\ndef area(w: float, h: float) -> float:\n    return w * h\n\n\ndef mean(xs: list[float]) -> float:\n    return sum(xs) / len(xs) if xs else 0.0\n\n\ndef twice(x: float) -> float:\n    return x * 2\n\n\ndef late(x: float) -> float:\n    return x / 2\n");
     fs::write(&core, text).unwrap();
     let handlers = project.join("src/handlers.py");
     let text = fs::read_to_string(&handlers)
         .unwrap()
         .replace(
             "from textcore import fingerprint, group_pairs, near_pairs",
-            "from textcore import area, fingerprint, group_pairs, mean, near_pairs, twice",
+            "from textcore import area, fingerprint, group_pairs, late, mean, near_pairs, twice",
         )
         .replace(
             "    max_distance = int(request.param(\"max\", \"2\"))\n",
-            "    area(3, 4)\n    mean([1, 2, 3, 6])\n    twice(2)\n    twice(2.5)\n    max_distance = int(request.param(\"max\", \"2\"))\n",
+            "    area(3, 4)\n    mean([1, 2, 3, 6])\n    twice(2)\n    twice(2.5)\n    for i in range(64):\n        late(i)\n    late(0.5)\n    max_distance = int(request.param(\"max\", \"2\"))\n",
         );
     assert!(text.contains("twice(2.5)"));
     fs::write(&handlers, text).unwrap();
@@ -215,6 +215,10 @@ fn suggest_leaves_out_functions_no_call_could_cross_into() {
     assert!(details(mean).contains("list[int]"), "{mean}");
     let twice = entry(&report, "textcore.py:twice");
     assert!(twice["reasons"].as_array().unwrap().is_empty(), "{twice}");
+    // `int`s on its first 64 calls, a `float` after them (issue #87): the
+    // types are written on every call, so the crossing call keeps it.
+    let late = entry(&report, "textcore.py:late");
+    assert!(late["reasons"].as_array().unwrap().is_empty(), "{late}");
     let near = entry(&report, "textcore.py:near_pairs");
     assert_eq!(near["rank"], 1, "{near}");
 }
@@ -222,10 +226,14 @@ fn suggest_leaves_out_functions_no_call_could_cross_into() {
 /// `ints` writes the types of each function's arguments as the bind crate
 /// converts them (Momus's third review of PR #84): exact types, a
 /// container by its items' distinct types, one combination per call
-/// shape. suggest reads them against the core signature.
+/// shape. suggest reads them against the core signature. Every call is
+/// written, not only the first 64 (issue #87: `late` gets a `float` on its
+/// 65th call); a call that cannot be written (nested past MAX_DEPTH) ends
+/// the writing for its function, and `written` below `calls` keeps
+/// suggest from judging it.
 #[test]
 fn ints_writes_the_argument_types_of_each_call() {
-    let script = "def area(w: float, h: float) -> float:\n    return w * h\n\n\ndef mix(xs, d, t):\n    return len(xs)\n\n\narea(3, 4)\narea(3, 4)\narea(1.5, 2)\nmix([1, 2.5, True], {\"a\": [1]}, (1, \"x\"))\nmix((1,) * 10, {}, None)\n";
+    let script = "def area(w: float, h: float) -> float:\n    return w * h\n\n\ndef mix(xs, d, t):\n    return len(xs)\n\n\narea(3, 4)\narea(3, 4)\narea(1.5, 2)\nmix([1, 2.5, True], {\"a\": [1]}, (1, \"x\"))\nmix((1,) * 10, {}, None)\n\n\ndef late(x: float) -> float:\n    return x\n\n\ndef deep(x):\n    return x\n\n\nfor i in range(64):\n    late(i)\nlate(0.5)\nlate(1)\nD = []\nfor _ in range(40):\n    D = [D]\ndeep(1)\ndeep(D)\ndeep(2.5)\n";
     let dir = tempfile::tempdir().unwrap();
     write(&dir.path().join("src/main.py"), script);
     let out = Run::new("python3")
@@ -244,14 +252,22 @@ fn ints_writes_the_argument_types_of_each_call() {
         serde_json::from_slice(&fs::read(dir.path().join("record.json")).unwrap()).unwrap();
     assert_eq!(
         record["types"]["main.py:1"],
-        serde_json::json!({"calls": 3, "combos": [["float", "int"], ["int", "int"]]})
+        serde_json::json!({"calls": 3, "written": 3, "combos": [["float", "int"], ["int", "int"]]})
     );
     assert_eq!(
         record["types"]["main.py:5"],
-        serde_json::json!({"calls": 2, "combos": [
+        serde_json::json!({"calls": 2, "written": 2, "combos": [
             [["list", ["bool", "float", "int"]], ["dict", ["str"], [["list", ["int"]]]], ["tuple", ["int", "str"]]],
             [["tuple*", ["int"]], ["dict", [], []], "none"],
         ]})
+    );
+    assert_eq!(
+        record["types"]["main.py:16"],
+        serde_json::json!({"calls": 66, "written": 66, "combos": [["float"], ["int"]]})
+    );
+    assert_eq!(
+        record["types"]["main.py:20"],
+        serde_json::json!({"calls": 3, "written": 1, "combos": [["int"]]})
     );
 }
 
@@ -314,13 +330,19 @@ fn the_capture_records_calls_that_changed_their_arguments() {
 /// at MAX_CHECKED_VALUES (4 million) and say so (`stopped`), so the run
 /// stays linear in the program; what was checked before still counts (the
 /// function changing its list, called first). The argument types (review
-/// round 3) walk inside the same limit; a list of 2000 items of many
-/// shapes writes each distinct shape once.
+/// round 3) are written on every call since issue #87, inside their own
+/// limit of 4 million values: `same` reaches it before its last call and
+/// the functions after it are not written (so not judged). A function
+/// called n * 100 times with a scalar costs a lookup per call once its
+/// types were written. A list of 2000 items of many shapes writes each
+/// distinct shape once.
 #[test]
 fn the_argument_check_of_2000_calls_runs_in_time() {
     let n = 2000;
     let dir = tempfile::tempdir().unwrap();
-    let mut script = String::from("def same(xs: list[int]) -> int:\n    return len(xs)\n\n\n");
+    let mut script = String::from(
+        "def same(xs: list[int]) -> int:\n    return len(xs)\n\n\ndef hot(x: float) -> float:\n    return x\n\n\n",
+    );
     for i in 0..n {
         script.push_str(&format!(
             "def f{i}(xs: list[int]) -> int:\n    return xs[0] + {i}\n\n\n"
@@ -329,7 +351,8 @@ fn the_argument_check_of_2000_calls_runs_in_time() {
     script.push_str("def grows(xs: list[int]) -> int:\n    xs.append(0)\n    return len(xs)\n\n\n");
     script.push_str("def mixed(xs: list) -> int:\n    return len(xs)\n\n\n");
     script.push_str(&format!(
-        "grows([1, 2])\nmixed([tuple(range(i % 8)) for i in range({n})] + [{{str(i): [i]}} for i in range({n})])\nXS = list(range({n}))\nfor _ in range({n}):\n    same(XS)\n"
+        "grows([1, 2])\nmixed([tuple(range(i % 8)) for i in range({n})] + [{{str(i): [i]}} for i in range({n})])\nfor i in range({}):\n    hot(i)\nXS = list(range({n}))\nfor _ in range({n}):\n    same(XS)\n",
+        n * 100
     ));
     for i in 0..n {
         script.push_str(&format!("f{i}(XS)\n"));
@@ -364,9 +387,21 @@ fn the_argument_check_of_2000_calls_runs_in_time() {
     assert_eq!(record["stopped"], true);
     let mixed = &record["types"][format!("main.py:{}", grows_line + 5)];
     assert_eq!(mixed["calls"], 1, "{mixed}");
+    assert_eq!(mixed["written"], 1, "{mixed}");
     // Tuples of 0 to 6 items, of 7 (any length), and one dict shape.
     let items = mixed["combos"][0][0][1].as_array().unwrap();
     assert_eq!(items.len(), 9, "{mixed}");
+    assert_eq!(
+        record["types"]["main.py:5"],
+        serde_json::json!({"calls": n * 100, "written": n * 100, "combos": [["int"]]})
+    );
+    let same = &record["types"]["main.py:1"];
+    assert_eq!(same["calls"], n, "{same}");
+    let written = same["written"].as_u64().unwrap();
+    assert!(written > 0 && written < n as u64, "{same}");
+    let last = &record["types"][format!("main.py:{}", grows_line - 4)];
+    assert_eq!(last["calls"], 1, "{last}");
+    assert_eq!(last["written"], 0, "{last}");
 }
 
 /// Which top-level code runs the program when a module is imported, as

@@ -208,6 +208,20 @@ pub struct Profile {
     pub total_s: f64,
 }
 
+/// The argument types of one function's calls over the cases.
+#[derive(Debug, Clone, Default)]
+pub struct ArgTypes {
+    /// Calls the cases made.
+    pub calls: u64,
+    /// Calls whose argument types were written: all of them, unless one
+    /// could not be (too large, past the hooks' limit), after which that
+    /// case writes no more for the function.
+    pub written: u64,
+    /// The distinct combinations of those types (one shape per parameter,
+    /// as JSON text; [`bind_py::accepts`] reads them).
+    pub combos: BTreeSet<String>,
+}
+
 /// What the sample's cases showed: cProfile per (file, first line), the
 /// functions that saw an `int` beyond i64, the cases' wall time.
 #[derive(Debug, Clone, Default)]
@@ -220,10 +234,8 @@ pub struct Measured {
     /// Cases whose run reached the hooks' limit of checked values: their
     /// later calls were not checked for wide ints or changed arguments.
     pub partly_checked: Vec<String>,
-    /// Per function, the calls whose argument types were written and the
-    /// distinct combinations of those types (one shape per parameter, as
-    /// JSON text; [`bind_py::accepts`] reads them).
-    pub types: BTreeMap<(String, u32), (u64, BTreeSet<String>)>,
+    /// Per function, the argument types of the cases' calls.
+    pub types: BTreeMap<(String, u32), ArgTypes>,
     pub wall_s: f64,
     pub cases: usize,
     pub missing: Vec<String>,
@@ -538,17 +550,20 @@ pub fn entry_script(sample: &Sample) -> Option<String> {
 }
 
 /// Why no call the cases made to `f` would cross into its core function,
-/// or None when one would, none was written or a combination does not
-/// fit the parameters (not known, so not left out). `combos`: the
-/// distinct combinations of argument shapes, one per parameter.
+/// or None when one would, a call's types were not written (issue #87:
+/// only every call can say none crosses) or a combination does not fit
+/// the parameters (not known, so not left out).
 fn no_call_crosses(
     boundary: &bind_py::Boundary,
     f: &crate::partial::FunctionFacts,
-    calls: u64,
-    combos: &BTreeSet<String>,
+    types: &ArgTypes,
 ) -> Option<String> {
+    if types.calls == 0 || types.written != types.calls {
+        return None;
+    }
+    let calls = types.calls;
     let mut first: Option<(usize, Value)> = None;
-    for text in combos {
+    for text in &types.combos {
         let combo: Vec<Value> = serde_json::from_str(text).ok()?;
         if combo.len() != boundary.params.len() {
             return None;
@@ -654,10 +669,10 @@ pub fn analyze(
         // `float` parameter given `int`s, as JSON's `50` reads).
         if let Some(Ok(signature)) = signatures.get(&f.id)
             && let Ok(boundary) = bind_py::boundary_of(signature)
-            && let Some((calls, combos)) = measured
+            && let Some(types) = measured
                 .as_ref()
                 .and_then(|m| m.types.get(&(f.file.clone(), f.code_line)))
-            && let Some(detail) = no_call_crosses(&boundary, f, *calls, combos)
+            && let Some(detail) = no_call_crosses(&boundary, f, types)
         {
             reasons.push(Reason::new("arg_types", detail));
         }
@@ -904,9 +919,16 @@ pub fn measure(sample: &Sample, isolation: crate::sandbox::Isolation) -> Result<
                         && let Ok(line) = line.parse()
                     {
                         let entry = measured.types.entry((file.to_string(), line)).or_default();
-                        entry.0 += seen["calls"].as_u64().unwrap_or(0);
+                        // A record without the numbers is not judged
+                        // (written stays below calls).
+                        entry.calls = entry
+                            .calls
+                            .saturating_add(seen["calls"].as_u64().unwrap_or(u64::MAX));
+                        entry.written = entry
+                            .written
+                            .saturating_add(seen["written"].as_u64().unwrap_or(0));
                         for combo in seen["combos"].as_array().into_iter().flatten() {
-                            entry.1.insert(combo.to_string());
+                            entry.combos.insert(combo.to_string());
                         }
                     }
                 }
