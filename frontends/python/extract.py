@@ -343,6 +343,21 @@ def runs_outside(scope, child):
     return any(child is d for d in getattr(scope, "decorator_list", ()))
 
 
+def objects_class(node):
+    """Whether expression `node` is an object's class as found at run time,
+    whichever class it is: `type(x)` or `x.__class__`."""
+    if isinstance(node, ast.Call):
+        return (isinstance(node.func, ast.Name) and node.func.id == "type"
+                and len(node.args) == 1 and not node.keywords)
+    return isinstance(node, ast.Attribute) and node.attr == "__class__"
+
+
+def spans(outer, node):
+    """Whether node `node` lies within node `outer`'s source span."""
+    return ((outer.lineno, outer.col_offset) <= (node.lineno, node.col_offset)
+            and (node.end_lineno, node.end_col_offset) <= (outer.end_lineno, outer.end_col_offset))
+
+
 def regex_difference(text, flags, use="other"):
     """(why, helper) for pattern `text` used by `use`: "search" (re.search
     and re.match), "fullmatch", or "other" (findall, finditer, split, sub,
@@ -1561,17 +1576,29 @@ class Program:
         imports the name (that may be the module), reads it from an
         enclosing function (followed no further), declares it `global`, or
         cannot be told apart from another block (two lambdas on one line):
-        then the module's binding may be meant."""
+        then the module's binding may be meant.
+
+        Issue #86: a comprehension's first iterable runs in the scope
+        around it, so the comprehension's targets do not bind a name there
+        (`[c for config in [config]]`). A class body binds a name for a read
+        only after a statement of its own binds it (`settings = settings`
+        reads the module's), and a comprehension in a class body does not
+        see the class's names at all."""
         tables = self.scope_index(rel)
         inner = None
+        hidden = False
         comprehensions = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
         for each, first, last in self.around(rel, node):
             if isinstance(each, comprehensions):
+                if spans(each.generators[0].iter, node):
+                    continue
                 for gen in each.generators:
                     if any(isinstance(n, ast.Name) and n.id == name for n in ast.walk(gen.target)):
                         return True
+                hidden = True
             elif inner is None or first >= (inner.lineno, inner.col_offset):
                 inner = each
+                hidden = False
         if inner is None:
             return False
         kind = "class" if isinstance(inner, ast.ClassDef) else "function"
@@ -1585,7 +1612,38 @@ class Program:
             return False
         if symbol.is_imported() or symbol.is_free() or symbol.is_declared_global():
             return False
+        if kind == "class":
+            return symbol.is_local() and not hidden and self.class_binds_before(inner, node, name)
         return symbol.is_parameter() or symbol.is_local()
+
+    def class_binds_before(self, klass, node, name):
+        """Whether class body `klass` binds `name` in a statement of its
+        own that ends before `node` starts: only then does a read of `name`
+        in the body find the class's binding, not the module's (issue
+        #86). Counted: assignments (`=`, `+=`, annotated with a value),
+        `def` and `class`; not bindings inside `if`, `for`, `try`, `with`
+        or `match`, which may not run, nor `:=` (the read is then taken as
+        the module's, which stops the conversion where a module is used as
+        a value). The first binding of each name is found once per class,
+        so the cost is the class body's size."""
+        cache = self.__dict__.setdefault("_class_first_bindings", {})
+        firsts = cache.get(id(klass))
+        if firsts is None:
+            firsts = cache[id(klass)] = {}
+            for stmt in klass.body:
+                end = (stmt.end_lineno, stmt.end_col_offset)
+                if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    firsts.setdefault(stmt.name, end)
+                elif isinstance(stmt, (ast.Assign, ast.AugAssign, ast.AnnAssign)):
+                    if isinstance(stmt, ast.AnnAssign) and stmt.value is None:
+                        continue
+                    targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+                    for target in targets:
+                        for n in ast.walk(target):
+                            if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
+                                firsts.setdefault(n.id, end)
+        end = firsts.get(name)
+        return end is not None and end <= (node.lineno, node.col_offset)
 
     def global_at(self, rel, node, name):
         """Whether `name` at `node` is the module's global: not a local, a
@@ -2235,6 +2293,22 @@ class Extractor:
             for rel in program.files
         }
         class_cache = {}
+        imported_names = {}
+
+        def imports_of(file):
+            """Module `file`'s top-level `from m import a as b`: b -> (m,
+            level, a), the last import of each name. Built once per file:
+            scanning the top level once per name looked up made a package
+            re-exporting n names cost n² (issue #86)."""
+            found = imported_names.get(file)
+            if found is None:
+                found = imported_names[file] = {}
+                for node in program.trees[file].body:
+                    if isinstance(node, ast.ImportFrom):
+                        for a in node.names:
+                            if a.name != "*":
+                                found[a.asname or a.name] = (node.module, node.level, a.name)
+            return found
 
         def class_in(file, name, depth=0):
             """(file, class) when module `file`'s top-level `name` is a
@@ -2246,13 +2320,12 @@ class Extractor:
             if name in classes.get(file, ()):
                 class_cache[key] = (file, name)
             elif depth < 8:
-                for node in program.trees[file].body:
-                    if isinstance(node, ast.ImportFrom):
-                        for a in node.names:
-                            if a.name != "*" and (a.asname or a.name) == name:
-                                source = program.resolve_module(node.module, file, node.level)
-                                if source:
-                                    class_cache[key] = class_in(source, a.name, depth + 1)
+                imported = imports_of(file).get(name)
+                if imported is not None:
+                    module, level, original = imported
+                    source = program.resolve_module(module, file, level)
+                    if source:
+                        class_cache[key] = class_in(source, original, depth + 1)
             return class_cache[key]
 
         found = []
@@ -2287,6 +2360,13 @@ class Extractor:
                             bound[a.asname or a.name] = real(dotted_of(spec, rel, node.level))
                         elif source and class_in(source, a.name):
                             class_bound[a.asname or a.name] = class_in(source, a.name)
+            # A store to an object's class, whichever it is (issue #86):
+            # `type(self).count += 1`, `obj.__class__.MODE = 3`. In any
+            # file, also one that names no project class.
+            for node in ast.walk(tree):
+                if (isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del))
+                        and objects_class(node.value)):
+                    program.mark_unsupported(rel, node, "class attribute set through type(..) or __class__ (the rules make class attributes constants)")
             if not bound and not class_bound:
                 continue
 
@@ -2306,13 +2386,49 @@ class Extractor:
             for node in ast.walk(tree):
                 if isinstance(node, ast.Attribute):
                     bases.add(id(node.value))
+            def name_key(node):
+                """(the function, lambda or class whose binding name node
+                `node` is, or None for the module's, its name). An
+                assignment target binds in the block around it unless the
+                name is global there; a read is the block's binding when
+                `bound_here_at` says so."""
+                inner = None
+                for each, _, _ in program.around(rel, node):
+                    if isinstance(each, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)):
+                        inner = each
+                if inner is None:
+                    return None, node.id
+                if isinstance(node.ctx, ast.Store):
+                    here = not program.global_at(rel, node, node.id)
+                else:
+                    here = program.bound_here_at(rel, node, node.id)
+                return (id(inner) if here else None), node.id
+
+            def read_keys(node):
+                """The bindings a read of name node `node` may be: its
+                block's, or else the module's or an enclosing function's
+                (a closure; `bound_here_at` follows those no further)."""
+                key = name_key(node)
+                if key[0] is not None:
+                    return [key]
+                return [key] + [(id(each), node.id) for each, _, _ in program.around(rel, node)
+                                if isinstance(each, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda))]
+
+            # Names an assignment gives a project class (`alias = Config`,
+            # also through another alias), by where they are bound (issue
+            # #86).
+            class_aliases = set()
+
             def names_class(target):
                 """Whether `target`, the object of an attribute store, is a
                 project class: a name bound to one here (not a local of
-                the function around it), a classmethod's `cls`, or a chain
-                through modules ending at one (`app.klass.Config`)."""
+                the function around it), an alias assigned one, a
+                classmethod's `cls`, or a chain through modules ending at
+                one (`app.klass.Config`)."""
                 if isinstance(target, ast.Name):
                     if target.id in class_bound and not program.bound_here_at(rel, target, target.id):
+                        return True
+                    if class_aliases and any(key in class_aliases for key in read_keys(target)):
                         return True
                     functions = [each for each, _, _ in program.around(rel, target)
                                  if isinstance(each, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda))]
@@ -2331,6 +2447,28 @@ class Extractor:
                     name = real(f"{name}.{part}")
                 file = by_module.get(name)
                 return bool(file) and class_in(file, target.attr) is not None
+
+            # The aliases: names assigned a class directly, then the names
+            # assigned one of those (`b = a`), followed once each in any
+            # order of the source, so a chain of n costs n.
+            seeds = []
+            assigned_from = {}
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
+                    targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                    for target in targets:
+                        if not isinstance(target, ast.Name):
+                            continue
+                        if names_class(node.value):
+                            seeds.append(name_key(target))
+                        elif isinstance(node.value, ast.Name):
+                            for key in read_keys(node.value):
+                                assigned_from.setdefault(key, []).append(name_key(target))
+            while seeds:
+                key = seeds.pop()
+                if key not in class_aliases:
+                    class_aliases.add(key)
+                    seeds.extend(assigned_from.get(key, ()))
 
             for node in ast.walk(tree):
                 if isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del)):

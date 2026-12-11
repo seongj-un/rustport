@@ -23,6 +23,15 @@ use syn::{FnArg, GenericArgument, PathArguments, ReturnType, Type};
 /// The fixed conversion file, `bind/src/conv.rs`.
 pub const CONV_RS: &str = include_str!("bind_py/conv.rs");
 
+/// `bind/Cargo.lock`: the bind crate with the core's rule dependencies,
+/// every registry package pinned with its checksum (issue #86). Made once
+/// with `cargo generate-lockfile` on the bind and core crates `convert
+/// --partial` writes; `compare --partial` fetches and builds with it
+/// unchanged (`--locked`, `--frozen`), so pyo3's dependencies (build
+/// scripts and proc-macros among them) are the same on every run.
+/// Changing `cargo_toml` or the core's dependencies means making it again.
+pub const CARGO_LOCK: &str = include_str!("bind_py/Cargo.lock");
+
 /// The PyO3 version every bind crate pins (the allowlist's only version).
 pub const PYO3_VERSION: &str = "0.30.1";
 
@@ -461,6 +470,7 @@ pub fn lib_rs(functions: &[BoundFn]) -> String {
 pub fn files(functions: &[BoundFn]) -> BTreeMap<String, String> {
     BTreeMap::from([
         ("Cargo.toml".to_string(), cargo_toml()),
+        ("Cargo.lock".to_string(), CARGO_LOCK.to_string()),
         ("src/lib.rs".to_string(), lib_rs(functions)),
         ("src/conv.rs".to_string(), CONV_RS.to_string()),
     ])
@@ -647,5 +657,30 @@ mod tests {
         )));
         assert!(cargo_toml().contains(&format!("version = \"={PYO3_VERSION}\"")));
         assert!(cargo_toml().contains("[profile.release]\noverflow-checks = true\n"));
+    }
+
+    /// The bind crate's lock (issue #86): the bind and core crates with
+    /// the dependencies their manifests name, pyo3 at the pinned version,
+    /// and a checksum for every registry package.
+    #[test]
+    fn the_lock_pins_every_registry_package() {
+        assert!(CARGO_LOCK.contains(&format!(
+            "name = \"rustport_bind\"\nversion = \"0.1.0\"\ndependencies = [\n \"indexmap\",\n \"{CORE_LIB}\",\n \"pyo3\",\n]\n"
+        )));
+        assert!(CARGO_LOCK.contains(&format!(
+            "name = \"{CORE_LIB}\"\nversion = \"0.1.0\"\ndependencies = [\n \"indexmap\",\n \"regex\",\n \"serde\",\n \"serde_json\",\n]\n"
+        )));
+        assert!(CARGO_LOCK.contains(&format!("name = \"pyo3\"\nversion = \"{PYO3_VERSION}\"\n")));
+        let packages: Vec<&str> = CARGO_LOCK.split("\n[[package]]\n").skip(1).collect();
+        assert!(packages.len() > 20, "{}", packages.len());
+        for package in packages {
+            let path = package.starts_with("name = \"rustport_bind\"\n")
+                || package.starts_with(&format!("name = \"{CORE_LIB}\"\n"));
+            let registry = package
+                .contains("\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n");
+            assert_ne!(path, registry, "{package}");
+            assert_eq!(registry, package.contains("\nchecksum = \""), "{package}");
+        }
+        assert!(files(&[]).get("Cargo.lock").map(String::as_str) == Some(CARGO_LOCK));
     }
 }

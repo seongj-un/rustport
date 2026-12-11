@@ -188,18 +188,18 @@ fn suggest_leaves_out_functions_no_call_could_cross_into() {
     }
     let core = project.join("src/textcore.py");
     let mut text = fs::read_to_string(&core).unwrap();
-    text.push_str("\n\ndef area(w: float, h: float) -> float:\n    return w * h\n\n\ndef mean(xs: list[float]) -> float:\n    return sum(xs) / len(xs) if xs else 0.0\n\n\ndef twice(x: float) -> float:\n    return x * 2\n");
+    text.push_str("\n\ndef area(w: float, h: float) -> float:\n    return w * h\n\n\ndef mean(xs: list[float]) -> float:\n    return sum(xs) / len(xs) if xs else 0.0\n\n\ndef twice(x: float) -> float:\n    return x * 2\n\n\ndef late(x: float) -> float:\n    return x / 2\n\n\ndef heavy(xs: list[float]) -> float:\n    return sum(xs) / len(xs) if xs else 0.0\n");
     fs::write(&core, text).unwrap();
     let handlers = project.join("src/handlers.py");
     let text = fs::read_to_string(&handlers)
         .unwrap()
         .replace(
             "from textcore import fingerprint, group_pairs, near_pairs",
-            "from textcore import area, fingerprint, group_pairs, mean, near_pairs, twice",
+            "from textcore import area, fingerprint, group_pairs, heavy, late, mean, near_pairs, twice",
         )
         .replace(
             "    max_distance = int(request.param(\"max\", \"2\"))\n",
-            "    area(3, 4)\n    mean([1, 2, 3, 6])\n    twice(2)\n    twice(2.5)\n    max_distance = int(request.param(\"max\", \"2\"))\n",
+            "    area(3, 4)\n    mean([1, 2, 3, 6])\n    twice(2)\n    twice(2.5)\n    for i in range(64):\n        late(i)\n    late(0.5)\n    heavy([1, 2])\n    heavy([1] * 200000)\n    max_distance = int(request.param(\"max\", \"2\"))\n",
         );
     assert!(text.contains("twice(2.5)"));
     fs::write(&handlers, text).unwrap();
@@ -215,6 +215,21 @@ fn suggest_leaves_out_functions_no_call_could_cross_into() {
     assert!(details(mean).contains("list[int]"), "{mean}");
     let twice = entry(&report, "textcore.py:twice");
     assert!(twice["reasons"].as_array().unwrap().is_empty(), "{twice}");
+    // `int`s on its first 64 calls, a `float` after them (issue #87): the
+    // types are written on every call, so the crossing call keeps it.
+    let late = entry(&report, "textcore.py:late");
+    assert!(late["reasons"].as_array().unwrap().is_empty(), "{late}");
+    // `heavy` is `mean` again, given only lists of ints (so its core takes
+    // `&[f64]`, which they do not cross; a float list there would widen it
+    // to `py::Num`). The second list, of 200000 ints, is too large to
+    // write: suggest does not know every call's types and does not leave
+    // `heavy` out, as it does `mean`.
+    let heavy = entry(&report, "textcore.py:heavy");
+    assert_eq!(
+        heavy["signature"], "pub fn heavy(xs: &[f64]) -> f64",
+        "{heavy}"
+    );
+    assert!(heavy["reasons"].as_array().unwrap().is_empty(), "{heavy}");
     let near = entry(&report, "textcore.py:near_pairs");
     assert_eq!(near["rank"], 1, "{near}");
 }
@@ -222,10 +237,14 @@ fn suggest_leaves_out_functions_no_call_could_cross_into() {
 /// `ints` writes the types of each function's arguments as the bind crate
 /// converts them (Momus's third review of PR #84): exact types, a
 /// container by its items' distinct types, one combination per call
-/// shape. suggest reads them against the core signature.
+/// shape. suggest reads them against the core signature. Every call is
+/// written, not only the first 64 (issue #87: `late` gets a `float` on its
+/// 65th call); a call that cannot be written (nested past MAX_DEPTH) ends
+/// the writing for its function, and `written` below `calls` keeps
+/// suggest from judging it.
 #[test]
 fn ints_writes_the_argument_types_of_each_call() {
-    let script = "def area(w: float, h: float) -> float:\n    return w * h\n\n\ndef mix(xs, d, t):\n    return len(xs)\n\n\narea(3, 4)\narea(3, 4)\narea(1.5, 2)\nmix([1, 2.5, True], {\"a\": [1]}, (1, \"x\"))\nmix((1,) * 10, {}, None)\n";
+    let script = "def area(w: float, h: float) -> float:\n    return w * h\n\n\ndef mix(xs, d, t):\n    return len(xs)\n\n\narea(3, 4)\narea(3, 4)\narea(1.5, 2)\nmix([1, 2.5, True], {\"a\": [1]}, (1, \"x\"))\nmix((1,) * 10, {}, None)\n\n\ndef late(x: float) -> float:\n    return x\n\n\ndef deep(x):\n    return x\n\n\nfor i in range(64):\n    late(i)\nlate(0.5)\nlate(1)\nD = []\nfor _ in range(40):\n    D = [D]\ndeep(1)\ndeep(D)\ndeep(2.5)\n";
     let dir = tempfile::tempdir().unwrap();
     write(&dir.path().join("src/main.py"), script);
     let out = Run::new("python3")
@@ -244,14 +263,22 @@ fn ints_writes_the_argument_types_of_each_call() {
         serde_json::from_slice(&fs::read(dir.path().join("record.json")).unwrap()).unwrap();
     assert_eq!(
         record["types"]["main.py:1"],
-        serde_json::json!({"calls": 3, "combos": [["float", "int"], ["int", "int"]]})
+        serde_json::json!({"calls": 3, "written": 3, "combos": [["float", "int"], ["int", "int"]]})
     );
     assert_eq!(
         record["types"]["main.py:5"],
-        serde_json::json!({"calls": 2, "combos": [
+        serde_json::json!({"calls": 2, "written": 2, "combos": [
             [["list", ["bool", "float", "int"]], ["dict", ["str"], [["list", ["int"]]]], ["tuple", ["int", "str"]]],
             [["tuple*", ["int"]], ["dict", [], []], "none"],
         ]})
+    );
+    assert_eq!(
+        record["types"]["main.py:16"],
+        serde_json::json!({"calls": 66, "written": 66, "combos": [["float"], ["int"]]})
+    );
+    assert_eq!(
+        record["types"]["main.py:20"],
+        serde_json::json!({"calls": 3, "written": 1, "combos": [["int"]]})
     );
 }
 
@@ -314,13 +341,19 @@ fn the_capture_records_calls_that_changed_their_arguments() {
 /// at MAX_CHECKED_VALUES (4 million) and say so (`stopped`), so the run
 /// stays linear in the program; what was checked before still counts (the
 /// function changing its list, called first). The argument types (review
-/// round 3) walk inside the same limit; a list of 2000 items of many
-/// shapes writes each distinct shape once.
+/// round 3) are written on every call since issue #87, inside their own
+/// limit of 4 million values: `same` reaches it before its last call and
+/// the functions after it are not written (so not judged). A function
+/// called n * 100 times with a scalar costs a lookup per call once its
+/// types were written. A list of 2000 items of many shapes writes each
+/// distinct shape once.
 #[test]
 fn the_argument_check_of_2000_calls_runs_in_time() {
     let n = 2000;
     let dir = tempfile::tempdir().unwrap();
-    let mut script = String::from("def same(xs: list[int]) -> int:\n    return len(xs)\n\n\n");
+    let mut script = String::from(
+        "def same(xs: list[int]) -> int:\n    return len(xs)\n\n\ndef hot(x: float) -> float:\n    return x\n\n\n",
+    );
     for i in 0..n {
         script.push_str(&format!(
             "def f{i}(xs: list[int]) -> int:\n    return xs[0] + {i}\n\n\n"
@@ -329,7 +362,8 @@ fn the_argument_check_of_2000_calls_runs_in_time() {
     script.push_str("def grows(xs: list[int]) -> int:\n    xs.append(0)\n    return len(xs)\n\n\n");
     script.push_str("def mixed(xs: list) -> int:\n    return len(xs)\n\n\n");
     script.push_str(&format!(
-        "grows([1, 2])\nmixed([tuple(range(i % 8)) for i in range({n})] + [{{str(i): [i]}} for i in range({n})])\nXS = list(range({n}))\nfor _ in range({n}):\n    same(XS)\n"
+        "grows([1, 2])\nmixed([tuple(range(i % 8)) for i in range({n})] + [{{str(i): [i]}} for i in range({n})])\nfor i in range({}):\n    hot(i)\nXS = list(range({n}))\nfor _ in range({n}):\n    same(XS)\n",
+        n * 100
     ));
     for i in 0..n {
         script.push_str(&format!("f{i}(XS)\n"));
@@ -364,9 +398,21 @@ fn the_argument_check_of_2000_calls_runs_in_time() {
     assert_eq!(record["stopped"], true);
     let mixed = &record["types"][format!("main.py:{}", grows_line + 5)];
     assert_eq!(mixed["calls"], 1, "{mixed}");
+    assert_eq!(mixed["written"], 1, "{mixed}");
     // Tuples of 0 to 6 items, of 7 (any length), and one dict shape.
     let items = mixed["combos"][0][0][1].as_array().unwrap();
     assert_eq!(items.len(), 9, "{mixed}");
+    assert_eq!(
+        record["types"]["main.py:5"],
+        serde_json::json!({"calls": n * 100, "written": n * 100, "combos": [["int"]]})
+    );
+    let same = &record["types"]["main.py:1"];
+    assert_eq!(same["calls"], n, "{same}");
+    let written = same["written"].as_u64().unwrap();
+    assert!(written > 0 && written < n as u64, "{same}");
+    let last = &record["types"][format!("main.py:{}", grows_line - 4)];
+    assert_eq!(last["calls"], 1, "{last}");
+    assert_eq!(last["written"], 0, "{last}");
 }
 
 /// Which top-level code runs the program when a module is imported, as
@@ -627,9 +673,13 @@ fn convert_partial_refuses_what_cannot_move() {
 }
 
 fn compare_partial(out_dir: &Path) -> std::process::Output {
+    compare_partial_on(&dupfind(), out_dir)
+}
+
+fn compare_partial_on(sample: &Path, out_dir: &Path) -> std::process::Output {
     rustport()
         .arg("compare")
-        .arg(dupfind())
+        .arg(sample)
         .arg("--partial")
         .arg(out_dir)
         .arg("--json")
@@ -673,6 +723,7 @@ fn the_reference_partial_conversion_passes_every_case() {
         "core/src/lib.rs",
         "core/src/textcore.rs",
         "bind/Cargo.toml",
+        "bind/Cargo.lock",
         "bind/src/lib.rs",
         "python/textcore.py",
         "rustport-partial.json",
@@ -762,6 +813,67 @@ fn the_reference_partial_conversion_passes_every_case() {
     // The modulus beyond i64 never reaches the core: shown, not a failure.
     assert_eq!(functions["textcore.py:fingerprint"]["core_int_range"], 1);
     assert!(out_dir.join("rustport-partial-report.json").is_file());
+    assert!(cases.iter().all(|c| c["judged"] == true), "{report}");
+    assert_eq!(report["unrecorded_cases"], serde_json::json!([]));
+    assert_eq!(report["unchecked_functions"], serde_json::json!([]));
+
+    // The same sample ending with `os._exit` after flushing its output
+    // (issue #87, Argus's fourth review of PR #84): every case prints what
+    // it printed, but the records written at exit never are. Nothing says
+    // which calls went back or what the original was called with, so
+    // every case and the function comparison fail, the right core too.
+    let exiting = dir.path().join("dupfind-exit");
+    for (rel, bytes) in tree(&dupfind()) {
+        let path = exiting.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+    let main_py = exiting.join("src/main.py");
+    let text = fs::read_to_string(&main_py)
+        .unwrap()
+        .replace("import sys\n", "import os\nimport sys\n")
+        .replace(
+            "    sys.exit(main())\n",
+            "    code = main()\n    sys.stdout.flush()\n    sys.stderr.flush()\n    os._exit(code)\n",
+        );
+    assert!(text.contains("os._exit(code)") && text.contains("import os\n"));
+    fs::write(&main_py, text).unwrap();
+    let out = compare_partial_on(&exiting, &out_dir);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr_text(&out));
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let cases = report["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 15);
+    assert_eq!(report["passed"], 0, "{report}");
+    for c in cases {
+        // The output is the original's; only the judgment is missing.
+        assert_eq!(c["judged"], false, "{c}");
+        assert_eq!(c["mismatches"].as_array().unwrap().len(), 1, "{c}");
+        assert!(
+            c["mismatches"][0]
+                .as_str()
+                .unwrap()
+                .starts_with("판정하지 못함: 연결 코드의 판정 기록이 없습니다"),
+            "{c}"
+        );
+    }
+    assert_eq!(report["unrecorded_cases"].as_array().unwrap().len(), 15);
+    let mut unchecked: Vec<&str> = report["unchecked_functions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|id| id.as_str().unwrap())
+        .collect();
+    unchecked.sort_unstable();
+    assert_eq!(
+        unchecked,
+        [
+            "textcore.py:fingerprint",
+            "textcore.py:group_pairs",
+            "textcore.py:near_pairs",
+            "textcore.py:normalize"
+        ]
+    );
+    assert_eq!(report["functions"], serde_json::json!({}));
 
     // The same core wrong in two ways a model may write it (Momus's and
     // Argus's second and third reviews of PR #84): `fingerprint` with
@@ -852,6 +964,24 @@ fn the_reference_partial_conversion_passes_every_case() {
     fs::write(&bind_lib, format!("{kept}\n// changed\n")).unwrap();
     refused("bind", "bind 크레이트가 규칙의 템플릿과 다릅니다");
     fs::write(&bind_lib, &kept).unwrap();
+    // The lock is the rules' template too (issue #86): another version of
+    // a dependency, or no lock, is refused before anything is fetched.
+    let bind_lock = out_dir.join("bind/Cargo.lock");
+    let kept = fs::read_to_string(&bind_lock).unwrap();
+    assert!(kept.contains("name = \"pyo3\"\nversion = \"0.30.1\"\n"));
+    fs::write(
+        &bind_lock,
+        kept.replace(
+            "name = \"pyo3\"\nversion = \"0.30.1\"\n",
+            "name = \"pyo3\"\nversion = \"0.30.0\"\n",
+        ),
+    )
+    .unwrap();
+    let differs = "bind 크레이트가 규칙의 템플릿과 다릅니다(bind는 규칙만 씁니다): Cargo.lock\n";
+    refused("lock", differs);
+    fs::remove_file(&bind_lock).unwrap();
+    refused("no lock", differs);
+    fs::write(&bind_lock, &kept).unwrap();
 
     let core = out_dir.join("core/src/textcore.rs");
     let kept = fs::read_to_string(&core).unwrap();
@@ -1662,6 +1792,42 @@ fn the_core_is_judged_where_a_call_goes_back() {
     let half = function_report(dir.path(), given, "calc.py:half");
     assert_eq!(half["fallbacks"], serde_json::json!({"type": 1}));
     assert_eq!(half["core_failed"], 0, "{half}");
+}
+
+/// The linking code goes into the user's module, which may define its own
+/// `type` (a lexer's token kind, above the linking code) or `set` (a
+/// settings store, below it): the judgment uses the builtins all the same
+/// (issue #87, Momus's fourth review of PR #84). The core's `ValueError`
+/// is the original's, so the program's `except ValueError` still catches
+/// it; a set holding an int beyond i64 goes back for `int-range` and is
+/// not the core's failure.
+#[test]
+fn the_linking_code_uses_the_builtins_not_the_modules_names() {
+    let calc = "STORE = {}\n\n\ndef type(token: str) -> str:\n    return \"num\" if token.isdigit() else \"word\"\n\n\ndef to_int(s: str) -> int:\n    if not s.isdigit():\n        raise ValueError(\"not a number: \" + s)\n    return int(s)\n\n\ndef smallest(xs: set[int]) -> int:\n    return min(xs)\n\n\ndef set(key: str, value: int) -> None:\n    STORE[key] = value\n";
+    let main = "import calc\n\ntry:\n    calc.to_int(\"x1\")\nexcept ValueError as e:\n    print(\"bad:\", e)\nprint(calc.to_int(\"12\"), calc.smallest({2 ** 70, 5}), calc.type(\"1\"))\ncalc.set(\"k\", 1)\nprint(calc.STORE)\n";
+    let (dir, original, linked) = link_with_stand_in(
+        &[("calc.py", calc), ("main.py", main)],
+        serde_json::json!([
+            {"id": "calc.py:to_int", "name": "to_int", "params": ["s"], "keyword_only": []},
+            {"id": "calc.py:smallest", "name": "smallest", "params": ["xs"], "keyword_only": []},
+        ]),
+        "def to_int(s):\n    return (0, int(s)) if s.isdigit() else (1, (\"ValueError\", \"not a number: \" + s))\n\n\ndef smallest(xs):\n    return (2, \"int-range\") if max(xs) > 2 ** 63 - 1 else (0, min(xs))\n",
+    );
+    assert_eq!(
+        original,
+        "exit Some(0)\nbad: not a number: x1\n12 5 num\n{'k': 1}\n"
+    );
+    assert_eq!(linked, original);
+    let (record, printed) = run_linked(dir.path());
+    assert_eq!(format!("exit Some(0)\n{printed}"), original);
+    assert_eq!(
+        record["fallbacks"],
+        serde_json::json!({
+            "calc.py:to_int": {"exception": 1},
+            "calc.py:smallest": {"int-range": 1},
+        })
+    );
+    assert_eq!(record["core_failed"], serde_json::json!({}));
 }
 
 /// The new judgments of review round 3 in time, on worst shapes of 2000:
