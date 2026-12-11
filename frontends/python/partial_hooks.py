@@ -1,0 +1,272 @@
+"""rustport's runtime hooks for `suggest` and `compare --partial`
+(docs/partial.md).
+
+    python3 [options] partial_hooks.py <mode> <src> <record> <ids> <script> [args...]
+
+Runs <script> as `__main__` the way `python3 [options] <script> [args...]`
+would (`sys.argv` is `[<script>, args...]`, `sys.path[0]` is the script's
+folder, the working folder stays) and, at exit, writes a JSON record to
+<record>, a file name in the starting working folder:
+
+- `profile`: cProfile's numbers for every function defined under <src>
+  (calls, own seconds, seconds with what it calls), keyed by file and first
+  line, and the run's wall time.
+- `ints`: the functions under <src> that were given or returned an `int`
+  outside i64 (inside lists, tuples, dicts and sets too).
+- `capture`: for the functions <ids> names (`file.py:qualname`, comma
+  separated), the arguments of each call and its result or exception, as
+  typed values (`["int", "12"]`, `["str", "a"]`, `["list", [...]]`), at
+  most MAX_CALLS calls per function.
+- `run`: the program as it is, with a place the linking code of a partial
+  conversion counts the calls that went back to the original Python
+  function (`sys._rustport_fallbacks`).
+
+The record stays in the case's work folder; rustport reads it and leaves it
+out of what the case is compared on.
+"""
+
+import atexit
+import json
+import os
+import runpy
+import sys
+import time
+
+MAX_CALLS = 64
+MAX_ITEMS = 100_000
+MAX_DEPTH = 32
+I64_MIN = -(1 << 63)
+I64_MAX = (1 << 63) - 1
+
+
+class Unencodable(Exception):
+    pass
+
+
+def encode(value, budget, depth=0):
+    """`value` as a typed JSON value; raises Unencodable for any other
+    type, a deeper nesting or more items than `budget` allows."""
+    budget[0] -= 1
+    if budget[0] < 0 or depth > MAX_DEPTH:
+        raise Unencodable("too large")
+    kind = type(value)
+    if value is None:
+        return ["none"]
+    if kind is bool:
+        return ["bool", value]
+    if kind is int:
+        return ["int", str(value)]
+    if kind is float:
+        return ["float", repr(value)]
+    if kind is str:
+        return ["str", value]
+    if kind is bytes:
+        return ["bytes", value.hex()]
+    if kind in (list, tuple, set, frozenset):
+        return [kind.__name__, [encode(v, budget, depth + 1) for v in value]]
+    if kind is dict:
+        return ["dict", [[encode(k, budget, depth + 1), encode(v, budget, depth + 1)] for k, v in value.items()]]
+    raise Unencodable(f"{kind.__module__}.{kind.__qualname__}")
+
+
+def has_wide_int(value, budget, depth=0):
+    """Whether `value` holds an `int` (not a bool) outside i64."""
+    budget[0] -= 1
+    if budget[0] < 0 or depth > MAX_DEPTH:
+        return False
+    kind = type(value)
+    if kind is int:
+        return value < I64_MIN or value > I64_MAX
+    if kind in (list, tuple, set, frozenset):
+        return any(has_wide_int(v, budget, depth + 1) for v in value)
+    if kind is dict:
+        return any(has_wide_int(k, budget, depth + 1) or has_wide_int(v, budget, depth + 1)
+                   for k, v in value.items())
+    return False
+
+
+class Project:
+    def __init__(self, src):
+        self.src = src
+        self.rels = {}
+
+    def rel(self, code):
+        """The file of project code relative to <src>, else None."""
+        found = self.rels.get(code.co_filename, False)
+        if found is not False:
+            return found
+        path = os.path.realpath(code.co_filename) if code.co_filename else ""
+        if path.startswith(self.src + os.sep) and path.endswith(".py"):
+            found = os.path.relpath(path, self.src).replace(os.sep, "/")
+        else:
+            found = None
+        self.rels[code.co_filename] = found
+        return found
+
+
+def arguments(code, frame):
+    count = code.co_argcount + code.co_kwonlyargcount
+    local = frame.f_locals
+    return [local.get(name) for name in code.co_varnames[:count]]
+
+
+def write(path, data):
+    with open(path, "w", encoding="utf-8") as handle:
+        json.dump(data, handle, sort_keys=True)
+
+
+def profile_mode(project, record_path, run):
+    import cProfile
+
+    profiler = cProfile.Profile()
+    started = time.perf_counter()
+
+    def finish():
+        profiler.disable()
+        wall = time.perf_counter() - started
+        profiler.create_stats()
+        functions = []
+        for (filename, line, name), (_, calls, own, total, _) in profiler.stats.items():
+            path = os.path.realpath(filename) if filename and not filename.startswith("<") else ""
+            if not (path.startswith(project.src + os.sep) and path.endswith(".py")):
+                continue
+            rel = os.path.relpath(path, project.src).replace(os.sep, "/")
+            functions.append({"file": rel, "line": line, "name": name,
+                              "calls": calls, "own": own, "total": total})
+        functions.sort(key=lambda f: (f["file"], f["line"], f["name"]))
+        write(record_path, {"python": python_version(), "wall": wall, "functions": functions})
+
+    atexit.register(finish)
+    profiler.enable()
+    run()
+
+
+def monitored(project, record_path, selected, mode):
+    monitoring = sys.monitoring
+    tool = monitoring.PROFILER_ID
+    monitoring.use_tool_id(tool, "rustport-partial")
+    events = monitoring.events
+    keys = {}
+    wide = set()
+    calls = {}
+    pending = {}
+
+    def key_of(code):
+        found = keys.get(code, False)
+        if found is not False:
+            return found
+        rel = project.rel(code)
+        found = None
+        if rel is not None:
+            if mode == "ints":
+                found = f"{rel}:{code.co_firstlineno}"
+            else:
+                name = f"{rel}:{code.co_qualname}"
+                found = name if name in selected else None
+        keys[code] = found
+        return found
+
+    def on_start(code, offset):
+        key = key_of(code)
+        if key is None:
+            return monitoring.DISABLE
+        frame = sys._getframe(1)
+        values = arguments(code, frame)
+        if mode == "ints":
+            if key not in wide and has_wide_int(values, [MAX_ITEMS]):
+                wide.add(key)
+            return None
+        entries = calls.setdefault(key, [])
+        stack = pending.setdefault(code, [])
+        if len(entries) + len(stack) >= MAX_CALLS:
+            stack.append(None)
+            return None
+        try:
+            stack.append({"args": [encode(v, [MAX_ITEMS]) for v in values]})
+        except Unencodable as e:
+            stack.append({"unencodable": str(e)})
+        return None
+
+    def on_return(code, offset, value):
+        key = key_of(code)
+        if key is None:
+            return monitoring.DISABLE
+        if mode == "ints":
+            if key not in wide and has_wide_int(value, [MAX_ITEMS]):
+                wide.add(key)
+            return None
+        stack = pending.get(code)
+        entry = stack.pop() if stack else None
+        if entry is not None:
+            try:
+                entry["result"] = encode(value, [MAX_ITEMS])
+            except Unencodable as e:
+                entry["unencodable"] = str(e)
+            calls[key].append(entry)
+        return None
+
+    def on_unwind(code, offset, exception):
+        if mode == "ints":
+            return None
+        key = keys.get(code)
+        if not key:
+            return None
+        stack = pending.get(code)
+        entry = stack.pop() if stack else None
+        if entry is not None:
+            entry["raised"] = [type(exception).__name__, str(exception)]
+            calls[key].append(entry)
+        return None
+
+    def finish():
+        monitoring.set_events(tool, 0)
+        if mode == "ints":
+            write(record_path, {"python": python_version(), "wide": sorted(wide)})
+        else:
+            write(record_path, {"python": python_version(), "calls": calls})
+
+    atexit.register(finish)
+    monitoring.register_callback(tool, events.PY_START, on_start)
+    monitoring.register_callback(tool, events.PY_RETURN, on_return)
+    monitoring.register_callback(tool, events.PY_UNWIND, on_unwind)
+    monitoring.set_events(tool, events.PY_START | events.PY_RETURN | events.PY_UNWIND)
+
+
+def python_version():
+    return ".".join(str(p) for p in sys.version_info[:3])
+
+
+def main(argv):
+    if sys.version_info < (3, 12):
+        print("partial_hooks.py: Python 3.12 or newer is needed (sys.monitoring)", file=sys.stderr)
+        sys.exit(2)
+    if len(argv) < 6 or argv[1] not in ("profile", "ints", "capture", "run"):
+        print("usage: partial_hooks.py profile|ints|capture|run <src> <record> <ids> <script> [args...]",
+              file=sys.stderr)
+        sys.exit(2)
+    mode = argv[1]
+    project = Project(os.path.realpath(argv[2]))
+    record_path = os.path.join(os.getcwd(), argv[3])
+    selected = frozenset(i for i in argv[4].split(",") if i and i != "-")
+    script = argv[5]
+    sys.argv = [script] + argv[6:]
+    sys.path[0] = os.path.dirname(os.path.realpath(script))
+
+    def run():
+        runpy.run_path(script, run_name="__main__")
+
+    if mode == "profile":
+        profile_mode(project, record_path, run)
+        return
+    if mode == "run":
+        sys._rustport_fallbacks = {}
+        atexit.register(lambda: write(record_path, {"python": python_version(),
+                                                    "fallbacks": sys._rustport_fallbacks}))
+        run()
+        return
+    monitored(project, record_path, selected, mode)
+    run()
+
+
+if __name__ == "__main__":
+    main(sys.argv)
