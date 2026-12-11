@@ -275,10 +275,16 @@ len and index count bytes, `for i, r := range s` goes by runes (char_indices, th
 wrapping_add, wrapping_sub, wrapping_mul (the same type as Go's), and / and % on signed integers as \
 wrapping_div and wrapping_rem (Go's math.MinInt64 / -1 is math.MinInt64 and % gives 0, where Rust's \
 / panics). A shift count at or past the width gives what Go gives, which wrapping_shl and \
-wrapping_shr do not (they mask the count): x << n is x.checked_shl(n as u32).unwrap_or(0), and \
-x >> n is x.checked_shr(n as u32).unwrap_or(0) for an unsigned x and \
-x.checked_shr(n as u32).unwrap_or(if x < 0 { -1 } else { 0 }) for a signed x. Convert between \
-integer types with `as` as Go does.
+wrapping_shr do not (they mask the count), and `n as u32` cuts a wide count: x << n is \
+u32::try_from(n).ok().and_then(|n| x.checked_shl(n)).unwrap_or(0), and x >> n is \
+u32::try_from(n).ok().and_then(|n| x.checked_shr(n)).unwrap_or(0) for an unsigned x and \
+the same with .unwrap_or(if x < 0 { -1 } else { 0 }) for a signed x. A count of a signed type \
+that is negative panics in Go: put if n < 0 { panic!(\\\"runtime error: negative shift amount\\\") } \
+first. Convert between integer types with `as` as Go does. A float to an integer type is not \
+`as` (it saturates and makes NaN 0, where Go on amd64 gives math.MinInt64 for NaN, ±Inf and \
+values out of range): int(x) and int64(x) are go::float_to_i64(x), and go::float_to_i32, \
+go::float_to_i16, go::float_to_i8, go::float_to_u64 (uint too), go::float_to_u32, \
+go::float_to_u16 and go::float_to_u8 the others, for an f64 or f32 x.
 - Errors: errors.New is go::errors::new; a value of a project error type becomes a go::Error with \
 go::Error::new(value) (the rules implement go::errors::ErrorValue for it); errors.Is is \
 go::errors::is(&err, &target); a package's sentinel (var ErrX = errors.New(..)) is the function the \

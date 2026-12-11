@@ -59,6 +59,67 @@ fn messages(answer: &Answer) -> String {
         .join("\n")
 }
 
+/// The shift rule of SYSTEM_GO, as written there, gives what Go 1.27.5
+/// gives on linux/amd64 for counts past the width and past u32 (`n as
+/// u32` made 1<<32 a shift by 0). Go's values: `one<<n`, `int64(1)<<n`,
+/// `(one<<63)>>n`, `int64(-8)>>n` with `one` a uint64.
+#[test]
+fn the_shift_rule_gives_gos_values() {
+    let go: [(u64, u64, i64, u64, i64); 10] = [
+        (0, 1, 1, 9223372036854775808, -8),
+        (3, 8, 8, 1152921504606846976, -1),
+        (31, 2147483648, 2147483648, 4294967296, -1),
+        (32, 4294967296, 4294967296, 2147483648, -1),
+        (63, 9223372036854775808, i64::MIN, 1, -1),
+        (64, 0, 0, 0, -1),
+        (65, 0, 0, 0, -1),
+        (1 << 32, 0, 0, 0, -1),
+        ((1 << 32) + 1, 0, 0, 0, -1),
+        ((1 << 63) + 2, 0, 0, 0, -1),
+    ];
+    for (n, shl_u, shl_i, shr_u, shr_i) in go {
+        let x: u64 = 1;
+        assert_eq!(
+            u32::try_from(n)
+                .ok()
+                .and_then(|n| x.checked_shl(n))
+                .unwrap_or(0),
+            shl_u,
+            "{n}"
+        );
+        let x: i64 = 1;
+        assert_eq!(
+            u32::try_from(n)
+                .ok()
+                .and_then(|n| x.checked_shl(n))
+                .unwrap_or(0),
+            shl_i,
+            "{n}"
+        );
+        let x: u64 = 1 << 63;
+        assert_eq!(
+            u32::try_from(n)
+                .ok()
+                .and_then(|n| x.checked_shr(n))
+                .unwrap_or(0),
+            shr_u,
+            "{n}"
+        );
+        let x: i64 = -8;
+        assert_eq!(
+            u32::try_from(n)
+                .ok()
+                .and_then(|n| x.checked_shr(n))
+                .unwrap_or(if x < 0 { -1 } else { 0 }),
+            shr_i,
+            "{n}"
+        );
+    }
+    // The old rule cut the count: a shift by 1<<32 was a shift by 0.
+    let n: u64 = 1 << 32;
+    assert_eq!(1u64.checked_shl(n as u32).unwrap_or(0), 1);
+}
+
 #[test]
 fn go_prompts_hold_the_rules_the_runtime_and_the_source() {
     let (s, sources) = invstock();
@@ -70,8 +131,15 @@ fn go_prompts_hold_the_rules_the_runtime_and_the_source() {
         "wrapping_add, wrapping_sub, wrapping_mul",
         // Issue #69: shifts past the width and MinInt64 / -1 as Go.
         "wrapping_div and wrapping_rem",
-        "x.checked_shl(n as u32).unwrap_or(0)",
-        "x.checked_shr(n as u32).unwrap_or(if x < 0 { -1 } else { 0 })",
+        // Issue #78 (#73's Go part): a count past u32 is not cut, a
+        // negative signed count panics.
+        "u32::try_from(n).ok().and_then(|n| x.checked_shl(n)).unwrap_or(0)",
+        "u32::try_from(n).ok().and_then(|n| x.checked_shr(n)).unwrap_or(0)",
+        ".unwrap_or(if x < 0 { -1 } else { 0 }) for a signed x",
+        "runtime error: negative shift amount",
+        // Issue #77: floats to integers through the runtime.
+        "int(x) and int64(x) are go::float_to_i64(x)",
+        "go::float_to_u8",
         "go::os::rt_write_file",
         "only in a function whose Go code calls them",
         "go::os::exit(n)",
