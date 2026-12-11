@@ -729,6 +729,156 @@ print(app.settings.F_MODE, Config.MODE)
     );
 }
 
+/// Issue #86 (Momus's review of PR #85): stores to a class's attribute
+/// that do not name the class stop too: through the object's class
+/// (`type(self).count += 1`, `self.__class__.count += 1`, in any file,
+/// also one naming no class) and through a name assigned a project class
+/// (`alias = Config`, an alias of that, a closure reading it). A name
+/// assigned something else is not the class.
+#[test]
+fn class_attribute_stores_through_the_objects_class_or_an_alias_stop() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir.path().join("app")).unwrap();
+    fs::write(dir.path().join("app/__init__.py"), "").unwrap();
+    fs::write(
+        dir.path().join("app/klass.py"),
+        "class Config:\n    MODE = 0o700\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("helper.py"),
+        "def reset(obj):\n    type(obj).MODE = 0\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("main.py"),
+        r#"from app.klass import Config
+
+
+class Local:
+    count = 0
+
+    def __init__(self) -> None:
+        type(self).count += 1
+        self.__class__.count += 1
+
+
+def bump(obj: object) -> None:
+    alias = Config
+    again = alias
+    again.MODE = 4
+    other = obj
+    other.MODE = 5
+
+
+def outer() -> None:
+    kept = Config
+
+    def inner() -> None:
+        kept.MODE = 6
+
+    inner()
+
+
+def make(c: Config) -> None:
+    type(c).MODE = 3
+"#,
+    )
+    .unwrap();
+    let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+    let class_store =
+        "class attribute set outside its class body (the rules make class attributes constants)";
+    let through = "class attribute set through type(..) or __class__ (the rules make class attributes constants)";
+    let mut stops: Vec<(&str, u32, &str)> = program
+        .unsupported
+        .iter()
+        .filter(|u| u.construct.starts_with("class attribute set"))
+        .map(|u| (u.file.as_str(), u.line, u.construct.as_str()))
+        .collect();
+    stops.sort_unstable();
+    assert_eq!(
+        stops,
+        [
+            ("helper.py", 2, through),
+            ("main.py", 8, through),
+            ("main.py", 9, through),
+            ("main.py", 15, class_store),
+            ("main.py", 24, class_store),
+            ("main.py", 30, through),
+        ]
+    );
+}
+
+/// Issue #86: the worst shapes of 2000 for its new lookups read in time:
+/// 2000 reads of a name a class body bound before them (the class's first
+/// bindings are found once per class), 2000 comprehensions reading a module
+/// in their first iterable, a chain of 2000 aliases of a class written in
+/// reverse order (followed once each) with a store through each, and 2000
+/// stores through `type(self)`.
+#[test]
+fn class_body_comprehension_and_alias_lookups_of_2000_read_in_time() {
+    let n = 2000;
+    for shape in ["class_reads", "first_iter", "aliases", "type"] {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("settings.py"), "Y = 1\n").unwrap();
+        fs::write(dir.path().join("config.py"), "Z = 1\n").unwrap();
+        fs::write(dir.path().join("klass.py"), "class Config:\n    MODE = 0\n").unwrap();
+        let mut main = String::new();
+        match shape {
+            "class_reads" => {
+                main.push_str("import settings\n\n\nclass A:\n    settings = 1\n");
+                for i in 0..n {
+                    main.push_str(&format!("    x{i} = settings\n"));
+                }
+            }
+            "first_iter" => {
+                main.push_str("import config\n\n\ndef f() -> None:\n");
+                for i in 0..n {
+                    main.push_str(&format!("    a{i} = [c for config in [config]]\n"));
+                }
+            }
+            "aliases" => {
+                main.push_str("from klass import Config\n\n\ndef bump() -> None:\n");
+                for i in (1..n).rev() {
+                    main.push_str(&format!("    a{i} = a{}\n", i - 1));
+                }
+                main.push_str("    a0 = Config\n");
+                for i in 0..n {
+                    main.push_str(&format!("    a{i}.MODE = {i}\n"));
+                }
+            }
+            _ => {
+                main.push_str("class T:\n    def f(self) -> None:\n");
+                for i in 0..n {
+                    main.push_str(&format!("        type(self).c{i} = {i}\n"));
+                }
+            }
+        }
+        fs::write(dir.path().join("main.py"), main).unwrap();
+        let started = std::time::Instant::now();
+        let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+        let elapsed = started.elapsed();
+        assert!(elapsed.as_secs() < 60, "{shape}: {elapsed:?}");
+        let count = |prefix: &str| {
+            program
+                .unsupported
+                .iter()
+                .filter(|u| u.construct.starts_with(prefix))
+                .count()
+        };
+        let found = (
+            count("project module used as a value"),
+            count("class attribute set"),
+        );
+        let expected = match shape {
+            "class_reads" => (0, 0),
+            "first_iter" => (n, 0),
+            _ => (0, n),
+        };
+        assert_eq!(found, expected, "{shape}");
+    }
+}
+
 /// Issue #83 (Momus's review of PR #81): two top-level module imports
 /// that bind one name (`import app` and `import app.klass` both bind
 /// `app`) stop: their two `use .. as app;` lines would not compile

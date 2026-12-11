@@ -343,6 +343,15 @@ def runs_outside(scope, child):
     return any(child is d for d in getattr(scope, "decorator_list", ()))
 
 
+def objects_class(node):
+    """Whether expression `node` is an object's class as found at run time,
+    whichever class it is: `type(x)` or `x.__class__`."""
+    if isinstance(node, ast.Call):
+        return (isinstance(node.func, ast.Name) and node.func.id == "type"
+                and len(node.args) == 1 and not node.keywords)
+    return isinstance(node, ast.Attribute) and node.attr == "__class__"
+
+
 def spans(outer, node):
     """Whether node `node` lies within node `outer`'s source span."""
     return ((outer.lineno, outer.col_offset) <= (node.lineno, node.col_offset)
@@ -2351,6 +2360,13 @@ class Extractor:
                             bound[a.asname or a.name] = real(dotted_of(spec, rel, node.level))
                         elif source and class_in(source, a.name):
                             class_bound[a.asname or a.name] = class_in(source, a.name)
+            # A store to an object's class, whichever it is (issue #86):
+            # `type(self).count += 1`, `obj.__class__.MODE = 3`. In any
+            # file, also one that names no project class.
+            for node in ast.walk(tree):
+                if (isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del))
+                        and objects_class(node.value)):
+                    program.mark_unsupported(rel, node, "class attribute set through type(..) or __class__ (the rules make class attributes constants)")
             if not bound and not class_bound:
                 continue
 
@@ -2370,13 +2386,49 @@ class Extractor:
             for node in ast.walk(tree):
                 if isinstance(node, ast.Attribute):
                     bases.add(id(node.value))
+            def name_key(node):
+                """(the function, lambda or class whose binding name node
+                `node` is, or None for the module's, its name). An
+                assignment target binds in the block around it unless the
+                name is global there; a read is the block's binding when
+                `bound_here_at` says so."""
+                inner = None
+                for each, _, _ in program.around(rel, node):
+                    if isinstance(each, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)):
+                        inner = each
+                if inner is None:
+                    return None, node.id
+                if isinstance(node.ctx, ast.Store):
+                    here = not program.global_at(rel, node, node.id)
+                else:
+                    here = program.bound_here_at(rel, node, node.id)
+                return (id(inner) if here else None), node.id
+
+            def read_keys(node):
+                """The bindings a read of name node `node` may be: its
+                block's, or else the module's or an enclosing function's
+                (a closure; `bound_here_at` follows those no further)."""
+                key = name_key(node)
+                if key[0] is not None:
+                    return [key]
+                return [key] + [(id(each), node.id) for each, _, _ in program.around(rel, node)
+                                if isinstance(each, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda))]
+
+            # Names an assignment gives a project class (`alias = Config`,
+            # also through another alias), by where they are bound (issue
+            # #86).
+            class_aliases = set()
+
             def names_class(target):
                 """Whether `target`, the object of an attribute store, is a
                 project class: a name bound to one here (not a local of
-                the function around it), a classmethod's `cls`, or a chain
-                through modules ending at one (`app.klass.Config`)."""
+                the function around it), an alias assigned one, a
+                classmethod's `cls`, or a chain through modules ending at
+                one (`app.klass.Config`)."""
                 if isinstance(target, ast.Name):
                     if target.id in class_bound and not program.bound_here_at(rel, target, target.id):
+                        return True
+                    if class_aliases and any(key in class_aliases for key in read_keys(target)):
                         return True
                     functions = [each for each, _, _ in program.around(rel, target)
                                  if isinstance(each, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda))]
@@ -2395,6 +2447,28 @@ class Extractor:
                     name = real(f"{name}.{part}")
                 file = by_module.get(name)
                 return bool(file) and class_in(file, target.attr) is not None
+
+            # The aliases: names assigned a class directly, then the names
+            # assigned one of those (`b = a`), followed once each in any
+            # order of the source, so a chain of n costs n.
+            seeds = []
+            assigned_from = {}
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
+                    targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                    for target in targets:
+                        if not isinstance(target, ast.Name):
+                            continue
+                        if names_class(node.value):
+                            seeds.append(name_key(target))
+                        elif isinstance(node.value, ast.Name):
+                            for key in read_keys(node.value):
+                                assigned_from.setdefault(key, []).append(name_key(target))
+            while seeds:
+                key = seeds.pop()
+                if key not in class_aliases:
+                    class_aliases.add(key)
+                    seeds.extend(assigned_from.get(key, ()))
 
             for node in ast.walk(tree):
                 if isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del)):
