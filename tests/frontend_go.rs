@@ -528,7 +528,9 @@ fn file_modes_record_the_most_bits_each_call_can_give() {
     assert_eq!(bound("param"), [Some(0o644)]);
     assert_eq!(bound("local"), [Some(0o644)]);
     assert_eq!(bound("member"), [None]);
-    assert_eq!(bound("global"), [None]);
+    // `var sharedPerm os.FileMode = 0o640`, which no code changes (issue
+    // #72; it had none before).
+    assert_eq!(bound("global"), [Some(0o640)]);
     assert_eq!(bound("converted"), [Some(0o750)]);
     assert_eq!(bound("expression"), [Some(0o666)]);
     assert_eq!(bound("fromCall"), [None]);
@@ -582,6 +584,25 @@ func pointer(p string) error {
 
 func bump(m *os.FileMode) { *m = 0o777 }
 
+var unwritten os.FileMode = 0o600
+var rewritten os.FileMode = 0o600
+var addressed os.FileMode = 0o600
+var zero os.FileMode
+var pair, other = twoModes()
+
+func twoModes() (os.FileMode, os.FileMode) { return 0o600, 0o644 }
+
+func pkgVars(p string) error {
+	rewritten |= 0o077
+	bump(&addressed)
+	_ = os.WriteFile(p, nil, unwritten)
+	_ = os.WriteFile(p, nil, rewritten)
+	_ = os.WriteFile(p, nil, addressed)
+	_ = os.WriteFile(p, nil, zero)
+	_ = os.WriteFile(p, nil, other)
+	return os.WriteFile(p, nil, pair)
+}
+
 func masked(p string, umask os.FileMode) error {
 	m := os.FileMode(0o700)
 	m &^= umask
@@ -605,6 +626,7 @@ func main() {
 	_ = masked("g", 0o022)
 	_ = closure("h")
 	_ = cfg{0o600}.write("i", 0o600)
+	_ = pkgVars("j")
 }
 "#,
     )
@@ -622,6 +644,14 @@ func main() {
     assert_eq!(bound("pointer"), [None]);
     assert_eq!(bound("masked"), [Some(0o740)]);
     assert_eq!(bound("closure"), [None]);
+    // Issue #72 (Argus's review of PR #70, note 1): a package variable no
+    // code changes has its initial value's bound (the zero value: 0); one
+    // that is assigned, `|=`-ed or has its address taken, or shares one
+    // expression with another, has none.
+    assert_eq!(
+        bound("pkgVars"),
+        [Some(0o600), None, None, Some(0), None, None]
+    );
     let method = program
         .modules
         .iter()
@@ -655,6 +685,18 @@ fn mode_bounds_read_in_seconds() {
             i - 1
         ));
     }
+    // Issue #72: a chain of 2000 package variables, and one that 2000
+    // calls read; each is read once.
+    text.push_str("\nvar g0 os.FileMode = 0o600\n");
+    for i in 1..n {
+        text.push_str(&format!("var g{i} = g{}\n", i - 1));
+    }
+    text.push_str("var shared os.FileMode = 0o640\n\nfunc pkgChain(p string) error {\n");
+    text.push_str(&format!("\t_ = os.WriteFile(p, nil, g{})\n", n - 1));
+    for _ in 0..n {
+        text.push_str("\t_ = os.WriteFile(p, nil, shared)\n");
+    }
+    text.push_str("\treturn nil\n}\n");
     text.push_str("\nfunc again(p string) error {\n\tm := os.FileMode(0o600)\n");
     // `m = m` too: the mode source lists of a local once grew with every
     // such line at every level.
@@ -663,7 +705,7 @@ fn mode_bounds_read_in_seconds() {
     }
     text.push_str("\treturn os.WriteFile(p, nil, m)\n}\n\nfunc save(p string, perm os.FileMode) error { return os.WriteFile(p, nil, perm) }\n\nfunc main() {\n");
     text.push_str(&format!(
-        "\t_ = f{}(\"a\", 0o600)\n\t_ = again(\"b\")\n",
+        "\t_ = f{}(\"a\", 0o600)\n\t_ = again(\"b\")\n\t_ = pkgChain(\"d\")\n",
         n - 1
     ));
     for _ in 0..n {
@@ -680,6 +722,10 @@ fn mode_bounds_read_in_seconds() {
     assert_eq!(bound("f0"), None);
     assert_eq!(bound("again"), None);
     assert_eq!(bound("save"), Some(0o600));
+    let chain = &function(&program, "main.go", "pkgChain").file_modes;
+    assert_eq!(chain.len(), n + 1);
+    assert_eq!(chain[0].bound, None);
+    assert!(chain[1..].iter().all(|m| m.bound == Some(0o640)));
 }
 
 fn copy_dir(from: &Path, to: &Path) {
