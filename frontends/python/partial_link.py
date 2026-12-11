@@ -38,19 +38,60 @@ else:
     import {extension} as _rustport_ext
 
 
-def _rustport_back(_key, _status, _value):
-    # Any answer but a value runs the original Python function (the stub
+def _rustport_back(_key, _status, _value, _args, _error, _result):
+    # Any answer but a value ran the original Python function (the stub
     # calls it itself, so a recursion that goes back at every level costs
-    # two frames per level, not three): a value that did not cross (2), an
-    # exception (1) or a panic (3) of the Rust code. The chosen functions
-    # change nothing outside, so the original's own result or exception
-    # (its class, args and attributes) comes out; the Rust answer is not
-    # read (no name in it is looked up or imported). This only counts why.
+    # two frames per level): a value that did not cross (2), an exception
+    # (1) or a panic (3) of the Rust code. The chosen functions change
+    # nothing outside, so the original's own result or exception (its
+    # class, args and attributes) came out; of the Rust answer only the
+    # status, the reason and an exception's class name are read, and no
+    # name in it is looked up or imported.
+    #
+    # When rustport watches (a case of `compare --partial`, the function
+    # comparison), this counts why and judges the core on this very call,
+    # every call, not a sample: an exception or a panic where the original
+    # returned, an exception of another class than the original's, or an
+    # int leaving i64 where the arguments and the original's value are all
+    # inside i64 is the core's failure. A value of another type (2,
+    # "type") never reached the core; a panic where the original raised
+    # stands for the exception the core could not name. No call from here
+    # into Python code: this runs at the original's depth.
     _counts = getattr(_rustport_sys, "_rustport_fallbacks", None)
-    if _counts is not None:
-        _why = _value if _status == 2 else "exception" if _status == 1 else "panic"
-        _per = _counts.setdefault(_key, {{}})
-        _per[_why] = _per.get(_why, 0) + 1
+    if _counts is None:
+        return
+    _why = _value if _status == 2 else "exception" if _status == 1 else "panic"
+    _per = _counts.setdefault(_key, {{}})
+    _per[_why] = _per.get(_why, 0) + 1
+    _failed = None
+    if _error is None and _status != 2:
+        _failed = _why
+    elif _error is not None and _status == 1 and _value[0] != type(_error).__name__:
+        _failed = "exception-class"
+    elif _error is None and _value == "int-range":
+        # Every int in the arguments and the value inside i64; a walk past
+        # 100000 items is not judged.
+        _failed = "int-range"
+        _stack = [_result, _args]
+        _left = 100000
+        while _stack:
+            _item = _stack.pop()
+            _kind = type(_item)
+            if _kind is int:
+                if not -9223372036854775808 <= _item <= 9223372036854775807:
+                    _failed = None
+                    break
+            elif _kind is list or _kind is tuple or _kind is set or _kind is frozenset or _kind is dict:
+                _left -= len(_item)
+                if _left < 0:
+                    _failed = None
+                    break
+                _stack.extend(_item.items() if _kind is dict else _item)
+    if _failed is not None:
+        _bad = getattr(_rustport_sys, "_rustport_core_failed", None)
+        if _bad is not None:
+            _per = _bad.setdefault(_key, {{}})
+            _per[_failed] = _per.get(_failed, 0) + 1
 
 
 def _rustport_same_defaults(_linked, _original):
@@ -145,11 +186,20 @@ def link(path, module):
         # The extension takes every parameter by position; the original
         # gets the keyword-only ones by name.
         original_args = ", ".join(positional + [f"{k}={k}" for k in keywords])
+        given = f"({params[0]},)" if len(params) == 1 else f"({', '.join(params)})"
+        key = repr(function["id"])
+        # The original runs in the stub's own frame (no helper between), and
+        # the judgment comes after it returns or raises.
         stub = (f"{indent}_rustport_status, _rustport_value = _rustport_ext.{name}({', '.join(params)})\n"
                 f"{indent}if _rustport_status == 0:\n"
                 f"{indent}    return _rustport_value\n"
-                f"{indent}_rustport_back({function['id']!r}, _rustport_status, _rustport_value)\n"
-                f"{indent}return _rustport_orig_{name}({original_args})\n")
+                f"{indent}try:\n"
+                f"{indent}    _rustport_result = _rustport_orig_{name}({original_args})\n"
+                f"{indent}except BaseException as _rustport_error:\n"
+                f"{indent}    _rustport_back({key}, _rustport_status, _rustport_value, (), _rustport_error, None)\n"
+                f"{indent}    raise\n"
+                f"{indent}_rustport_back({key}, _rustport_status, _rustport_value, {given}, None, _rustport_result)\n"
+                f"{indent}return _rustport_result\n")
         keep_until = first.end_lineno if docstring else first.lineno - 1
         original = without_defaults(lines, node)
         renamed, count = re.subn(rf"^(\s*)def\s+{re.escape(function['name'])}\s*\(",

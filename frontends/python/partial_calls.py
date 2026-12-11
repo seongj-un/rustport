@@ -9,14 +9,18 @@ arguments of each call and its result or exception) and the keyword-only
 parameters of each function (`keyword_only`). For every call this gives
 the same arguments to the linked function (through the linking code, as
 the program calls it) and compares what comes back with the recorded
-result, an exception by its class, `str()` and `args`; then it calls the
-Rust function alone (`_rustport_ext.<name>`) and counts where it raised or
-panicked while the original returned (`core_different`: the linking code
-hides it by going back to the original), and where it went back for an
-`int` beyond i64 (`core_int_range`; a core difference too when the
-arguments and the original's value are inside i64). A function whose
-recorded calls all went back (`all_fell_back`) had its core never used.
-A recorded call that changed its arguments counts in `args_changed`.
+result, an exception by its class, `str()` and `args`; the linking code
+judges the core on that call when it goes back to the original. Then it
+calls the Rust function alone (`_rustport_ext.<name>`) and judges what it
+answers against the recorded outcome: another value, a value where the
+original raised, an exception or a panic where it returned, an exception
+of another class, an `int` leaving i64 where the arguments and the value
+are inside i64. A call either judgment fails counts once in `core_failed`
+(by kind in `core_failed_kinds`); the linking code hides it by going back
+to the original, but the core is wrong. Calls going back for an `int`
+beyond i64 are shown apart (`core_int_range`), as are values of another
+type (`fallbacks`, `type`: they never reach the core). A recorded call
+that changed its arguments counts in `args_changed`.
 Last it times the original
 function (`_rustport_orig_<name>`, the same code as before) and the linked
 function on the recorded calls, each for about <seconds>. The answer is one
@@ -157,6 +161,29 @@ def rust_outcome(rust, args):
     return {"panic": value}
 
 
+def core_failure(core, expected, entry):
+    """Why the core's own answer to a recorded call is wrong, or None: the
+    kind `core_failed_kinds` counts. A value of another type (`type`)
+    never reached it; a panic where the original raised stands for the
+    exception the core could not name."""
+    if "result" in core:
+        if "raised" in expected:
+            return "value"
+        return None if canonical(core["result"]) == expected["result"] else "value"
+    if "rust_raised" in core:
+        if "result" in expected:
+            return "exception"
+        # The core names a class as `type(exc).__name__` does.
+        return None if core["rust_raised"][0] == expected["raised"][0].rsplit(".", 1)[-1] \
+            else "exception-class"
+    if "panic" in core:
+        return "panic" if "result" in expected else None
+    if core.get("fallback") == "int-range" and "result" in expected \
+            and not wide_in(entry["result"]) and not any(wide_in(a) for a in entry["args"]):
+        return "int-range"
+    return None
+
+
 def short(value, limit=300):
     text = json.dumps(value, ensure_ascii=False)
     return text if len(text) <= limit else text[:limit] + "..."
@@ -212,8 +239,8 @@ def main(argv):
             continue
         keywords = tuple(given.get("keyword_only", {}).get(key, []))
         report = {"calls": 0, "same": 0, "different": 0, "shown": [], "fallbacks": {},
-                  "unusable": 0, "original_differs": 0, "core_different": 0, "core_shown": [],
-                  "args_changed": 0, "args_changed_shown": [], "fell_back": 0,
+                  "unusable": 0, "original_differs": 0, "core_failed": 0, "core_failed_kinds": {},
+                  "core_failed_shown": [], "args_changed": 0, "args_changed_shown": [],
                   "core_int_range": 0, "core_int_range_shown": []}
         usable = []
         for entry in recorded[key]:
@@ -235,15 +262,14 @@ def main(argv):
             if not same(outcome_of(original, args, keywords), expected):
                 report["original_differs"] += 1
             # The linked function, as the program calls it (the linking
-            # code counts where it went back to the original, and why).
-            counts = {}
+            # code counts where it went back to the original, and why, and
+            # judges the core there; a recursion's inner calls count too).
+            counts, judged = {}, {}
             setattr(sys, "_rustport_fallbacks", counts)
+            setattr(sys, "_rustport_core_failed", judged)
             got = outcome_of(linked, [decode(a) for a in entry["args"]], keywords)
             delattr(sys, "_rustport_fallbacks")
-            # The call itself went back (a recursion's inner calls count in
-            # `fallbacks` too, but only once the outer call went back).
-            if counts.get(key):
-                report["fell_back"] += 1
+            delattr(sys, "_rustport_core_failed")
             for why, n in counts.get(key, {}).items():
                 report["fallbacks"][why] = report["fallbacks"].get(why, 0) + n
             usable.append(args)
@@ -255,33 +281,25 @@ def main(argv):
                     report["shown"].append({"args": short(entry["args"]), "expected": short(expected),
                                             "linked": short(got)})
                 continue
-            # The core alone: an exception or a panic where the original
-            # returned is hidden by going back to the original, but it is
-            # the core that is wrong (what a model fixes in 5B).
+            # The core alone, judged against the recorded outcome (a value
+            # too: a core that answers otherwise on a second call is caught
+            # here, the first call's panic by the linking code above). What
+            # the linking code hides by going back to the original is still
+            # the core's failure (what a model fixes in 5B).
             core = rust_outcome(rust, [decode(a) for a in entry["args"]])
             if core.get("fallback") == "int-range":
-                # Shown apart (Momus's and Argus's second reviews of PR
-                # #84): a core that overflows goes back to the original and
-                # passes without its result ever being used. With the
-                # arguments and the original's value inside i64, the core
-                # could have computed it: a core difference.
                 report["core_int_range"] += 1
                 if len(report["core_int_range_shown"]) < SHOWN:
                     report["core_int_range_shown"].append({"args": short(entry["args"]),
                                                            "expected": short(expected)})
-                if "result" in expected and not wide_in(entry["result"]) \
-                        and not any(wide_in(a) for a in entry["args"]):
-                    report["core_different"] += 1
-                    if len(report["core_shown"]) < SHOWN:
-                        report["core_shown"].append({"args": short(entry["args"]), "expected": short(expected),
-                                                     "rust": short(core), "within_i64": True})
-            elif "result" in expected and ("rust_raised" in core or "panic" in core):
-                report["core_different"] += 1
-                if len(report["core_shown"]) < SHOWN:
-                    report["core_shown"].append({"args": short(entry["args"]), "expected": short(expected),
-                                                 "rust": short(core)})
-        # No recorded call used the Rust result: nothing checked the core.
-        report["all_fell_back"] = report["calls"] > 0 and report["fell_back"] == report["calls"]
+            kinds = sorted(set(judged.get(key, {})) | {k for k in [core_failure(core, expected, entry)] if k})
+            if kinds:
+                report["core_failed"] += 1
+                for kind in kinds:
+                    report["core_failed_kinds"][kind] = report["core_failed_kinds"].get(kind, 0) + 1
+                if len(report["core_failed_shown"]) < SHOWN:
+                    report["core_failed_shown"].append({"args": short(entry["args"]), "expected": short(expected),
+                                                        "rust": short(core), "kinds": kinds})
         if usable and seconds > 0:
             original_s, original_rounds = timed(original, usable, keywords, seconds)
             linked_s, linked_rounds = timed(linked, usable, keywords, seconds)

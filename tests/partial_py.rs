@@ -612,14 +612,20 @@ fn the_reference_partial_conversion_passes_every_case() {
             "textcore.py:normalize": {"type": 4}
         })
     );
+    // Every call that went back was judged, and none is the core's fault:
+    // the core's ValueError is the original's class, the int beyond i64
+    // never reached it, the `str` subclass did not cross.
+    assert_eq!(report["core_failed"], serde_json::json!({}), "{report}");
+    for c in cases {
+        assert_eq!(c["core_failed"], serde_json::json!({}), "{c}");
+    }
     let functions = report["functions"].as_object().unwrap();
     assert_eq!(functions.len(), 4);
     for (id, f) in functions {
         assert_eq!(f["different"], 0, "{id}: {f}");
-        assert_eq!(f["core_different"], 0, "{id}: {f}");
+        assert_eq!(f["core_failed"], 0, "{id}: {f}");
         assert_eq!(f["original_differs"], 0, "{id}: {f}");
         assert_eq!(f["args_changed"], 0, "{id}: {f}");
-        assert_eq!(f["all_fell_back"], false, "{id}: {f}");
         assert!(f["same"].as_u64().unwrap() > 0, "{id}: {f}");
         assert!(f["bench"]["rust_us"].as_f64().unwrap() > 0.0, "{id}: {f}");
     }
@@ -627,35 +633,77 @@ fn the_reference_partial_conversion_passes_every_case() {
     assert_eq!(functions["textcore.py:fingerprint"]["core_int_range"], 1);
     assert!(out_dir.join("rustport-partial-report.json").is_file());
 
-    // The same core with plain i64 arithmetic, as a model may write it
-    // (Momus's and Argus's second reviews of PR #84). The bind crate
-    // builds with overflow checks, so the product passing i64 panics
-    // instead of wrapping and the case still passes through the original;
-    // the function comparison counts the call, whose arguments and value
-    // are inside i64, as a core difference, and compare fails.
+    // The same core wrong in two ways a model may write it (Momus's and
+    // Argus's second and third reviews of PR #84): `fingerprint` with
+    // plain i64 arithmetic, whose product passes i64 and panics (overflow
+    // checks on), and `near_pairs` keeping a state, panicking on a first
+    // call and answering an empty list on the next. Every case still
+    // prints what the original prints, since those calls go back to it;
+    // the linking code judges each of them a core failure there, so the
+    // cases fail, and the function comparison fails both functions too.
     let reference =
         fs::read_to_string(dupfind().join("reference-partial/core/src/textcore.rs")).unwrap();
     let plain = reference.replace(
         "    let value = (i128::from(h) * 131 + i128::from(x)).rem_euclid(i128::from(modulus));\n    i64::try_from(value).expect(\"below the modulus\")\n",
         "    py::modulo(h * 131 + x, modulus).expect(\"modulus is positive\")\n",
     );
-    assert_ne!(plain, reference);
-    fs::write(out_dir.join("core/src/textcore.rs"), &plain).unwrap();
+    let wrong = plain.replace(
+        "    let keys: Vec<String> = names.iter().map(|n| normalize(n)).collect();\n",
+        "    static FIRST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);\n    if !names.is_empty() {\n        if FIRST.swap(false, std::sync::atomic::Ordering::Relaxed) {\n            panic!(\"a first call\");\n        }\n        FIRST.store(true, std::sync::atomic::Ordering::Relaxed);\n        return Ok(Vec::new());\n    }\n    let keys: Vec<String> = names.iter().map(|n| normalize(n)).collect();\n",
+    );
+    assert!(plain != reference && wrong != plain);
+    fs::write(out_dir.join("core/src/textcore.rs"), &wrong).unwrap();
     let out = compare_partial(&out_dir);
     assert_eq!(out.status.code(), Some(1), "{}", stderr_text(&out));
     let report: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(report["passed"], 15, "{report}");
+    let cases = report["cases"].as_array().unwrap();
+    let case = |name: &str| cases.iter().find(|c| c["name"] == name).unwrap();
+    let near_limit = case("fingerprint-near-limit");
+    assert_eq!(near_limit["status"], "fail", "{near_limit}");
     assert_eq!(
-        report["fallback_reasons"],
-        serde_json::json!({"exception": 2, "int-range": 2, "type": 5})
+        near_limit["core_failed"],
+        serde_json::json!({"textcore.py:fingerprint": {"int-range": 1}})
+    );
+    assert!(
+        near_limit["mismatches"][0]
+            .as_str()
+            .unwrap()
+            .starts_with("core 실패 1번"),
+        "{near_limit}"
+    );
+    let basic = case("basic");
+    assert_eq!(basic["status"], "fail", "{basic}");
+    assert_eq!(
+        basic["core_failed"],
+        serde_json::json!({"textcore.py:near_pairs": {"panic": 1}})
+    );
+    // The wide modulus is beyond i64 already, the `str` subclass never
+    // crossed and the core's ValueError is the original's: not failures.
+    for name in ["fingerprint-wide-modulus", "safe-text", "bad-max"] {
+        assert_eq!(case(name)["core_failed"], serde_json::json!({}), "{name}");
+    }
+    assert!(
+        report["core_failed"]["panic"].as_u64().unwrap() > 0,
+        "{report}"
     );
     let fingerprint = &report["functions"]["textcore.py:fingerprint"];
     assert_eq!(fingerprint["different"], 0, "{fingerprint}");
     assert_eq!(fingerprint["core_int_range"], 2, "{fingerprint}");
-    assert_eq!(fingerprint["core_different"], 1, "{fingerprint}");
+    assert_eq!(fingerprint["core_failed"], 1, "{fingerprint}");
     assert_eq!(
-        fingerprint["core_shown"][0]["within_i64"], true,
-        "{fingerprint}"
+        fingerprint["core_failed_kinds"],
+        serde_json::json!({"int-range": 1})
+    );
+    // Each call: the linked one panics (judged by the linking code), the
+    // core alone then answers an empty list (judged against the value,
+    // wrong unless the original found no pair either).
+    let near = &report["functions"]["textcore.py:near_pairs"];
+    assert_eq!(near["different"], 0, "{near}");
+    let kinds = &near["core_failed_kinds"];
+    assert_eq!(near["core_failed"], kinds["panic"], "{near}");
+    assert!(
+        kinds["value"].as_u64().unwrap() > 0 && kinds["value"].as_u64() < kinds["panic"].as_u64(),
+        "{near}"
     );
     fs::write(out_dir.join("core/src/textcore.rs"), &reference).unwrap();
 
@@ -1102,6 +1150,26 @@ fn function_report(dir: &Path, given: Value, id: &str) -> Value {
     report["functions"][id].clone()
 }
 
+/// The linked copy in `dir` run as `compare --partial` runs a case
+/// (`partial_hooks.py run`): its record (`fallbacks` by reason and
+/// `core_failed` by kind, per function) and what it printed.
+fn run_linked(dir: &Path) -> (Value, String) {
+    let out = Run::new("python3")
+        .args(["-I", "-B"])
+        .arg(repo().join("frontends/python/partial_hooks.py"))
+        .arg("run")
+        .arg(dir.join("linked"))
+        .arg("run-record.json")
+        .arg("-")
+        .arg(dir.join("linked/main.py"))
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    let record = serde_json::from_slice(&fs::read(dir.join("run-record.json")).unwrap()).unwrap();
+    (record, stdout_text(&out))
+}
+
 /// A keyword-only parameter (Momus's review of PR #84): the extension
 /// takes it by position, and the original, when the call goes back to it,
 /// by name, as do the function comparison and its timing.
@@ -1194,7 +1262,7 @@ fn convert_partial_plans_keyword_only_parameters() {
     let linked = fs::read_to_string(out_dir.join("python/textcore.py")).unwrap();
     assert!(
         linked.contains("= _rustport_ext.scaled(x, factor)\n")
-            && linked.contains("return _rustport_orig_scaled(x, factor=factor)\n"),
+            && linked.contains("_rustport_result = _rustport_orig_scaled(x, factor=factor)\n"),
         "{linked}"
     );
 }
@@ -1204,10 +1272,13 @@ fn convert_partial_plans_keyword_only_parameters() {
 /// the original's own exception: another module's class with its
 /// attribute, a `KeyError` with its key as `args`, an implicit
 /// `ZeroDivisionError` that `except Exception` catches. Nothing the Rust
-/// answer names is imported (`this.Zen`, `tabnanny.NannyNag`). The
-/// function comparison runs the linked function and compares the class,
-/// `str()` and `args`, and counts where the core alone raised or panicked
-/// while the original returned.
+/// answer names is imported (`tabnanny.NannyNag`). Every call that goes
+/// back is judged there (Hermes-Jun's review round 3): a panic where the
+/// original returned and an exception of another class than the
+/// original's fail the core; the original's class and a panic where the
+/// original raised do not. The function comparison runs the linked
+/// function and compares the class, `str()` and `args`, and judges the
+/// core alone the same way.
 #[test]
 fn rust_exceptions_and_panics_go_back_to_the_original() {
     let errors = "class ParseError(ValueError):\n    def __init__(self, line, message):\n        super().__init__(f\"line {line}: {message}\")\n        self.line = line\n";
@@ -1251,7 +1322,7 @@ print(sorted(m for m in ("this", "tabnanny") if m in sys.modules))
     let stand_in = r#"def parse(line, n):
     if line.isdigit():
         return (0, int(line))
-    return (1, ("this.Zen", "line 3: not a number"))
+    return (1, ("ParseError", "line 3: not a number"))
 
 
 def lookup(table, key):
@@ -1287,6 +1358,23 @@ def ratio(a, b):
     assert_eq!(linked, original);
     let linked_text = fs::read_to_string(dir.path().join("linked/calc.py")).unwrap();
     assert!(!linked_text.contains("__import__"), "{linked_text}");
+    let (record, printed) = run_linked(dir.path());
+    assert_eq!(format!("exit Some(0)\n{printed}"), original);
+    assert_eq!(
+        record["fallbacks"],
+        serde_json::json!({
+            "calc.py:parse": {"exception": 1},
+            "calc.py:lookup": {"panic": 2},
+            "calc.py:ratio": {"exception": 1},
+        })
+    );
+    assert_eq!(
+        record["core_failed"],
+        serde_json::json!({
+            "calc.py:lookup": {"panic": 1},
+            "calc.py:ratio": {"exception-class": 1},
+        })
+    );
 
     let given = serde_json::json!({
         "calls": {
@@ -1301,6 +1389,13 @@ def ratio(a, b):
             "calc.py:lookup": [
                 {"args": [["dict", [[["str", "a"], ["int", "1"]]]], ["str", "a"]], "result": ["int", "1"]},
             ],
+            "calc.py:ratio": [
+                {"args": [["int", "1"], ["int", "0"]], "raised": [
+                    "builtins.ZeroDivisionError",
+                    "division by zero",
+                    ["tuple", [["str", "division by zero"]]],
+                ]},
+            ],
         },
         "keyword_only": {},
     });
@@ -1308,13 +1403,23 @@ def ratio(a, b):
     assert_eq!(parse["calls"], 2, "{parse}");
     assert_eq!(parse["same"], 2, "{parse}");
     assert_eq!(parse["different"], 0, "{parse}");
-    assert_eq!(parse["core_different"], 0, "{parse}");
+    assert_eq!(parse["core_failed"], 0, "{parse}");
     assert_eq!(parse["fallbacks"], serde_json::json!({"exception": 1}));
-    let lookup = function_report(dir.path(), given, "calc.py:lookup");
+    let lookup = function_report(dir.path(), given.clone(), "calc.py:lookup");
     assert_eq!(lookup["same"], 1, "{lookup}");
     assert_eq!(lookup["different"], 0, "{lookup}");
     assert_eq!(lookup["fallbacks"], serde_json::json!({"panic": 1}));
-    assert_eq!(lookup["core_different"], 1, "{lookup}");
+    assert_eq!(lookup["core_failed"], 1, "{lookup}");
+    assert_eq!(lookup["core_failed_kinds"], serde_json::json!({"panic": 1}));
+    // The program sees the original's ZeroDivisionError; the core named
+    // another class.
+    let ratio = function_report(dir.path(), given, "calc.py:ratio");
+    assert_eq!(ratio["same"], 1, "{ratio}");
+    assert_eq!(ratio["core_failed"], 1, "{ratio}");
+    assert_eq!(
+        ratio["core_failed_kinds"],
+        serde_json::json!({"exception-class": 1})
+    );
 
     // The comparison reads the class and `args`, not the message alone: a
     // recording with other `args`, or another class with the same name in
@@ -1338,16 +1443,18 @@ def ratio(a, b):
     assert_eq!(parse["original_differs"], 2, "{parse}");
 }
 
-/// A core going back for an `int` beyond i64 is counted apart in the
-/// function comparison (`core_int_range`, with the arguments), and as a
-/// core difference when the arguments and the original's value are
-/// inside i64; a function whose recorded calls all went back never used
-/// its core (`all_fell_back`, a failure in compare). Momus's and Argus's
-/// second reviews of PR #84.
+/// A core going back for an `int` beyond i64 is a core failure where the
+/// arguments and the original's value are inside i64, judged by the
+/// linking code on every such call (a case) and in the function
+/// comparison, which also shows those calls apart (`core_int_range`, with
+/// the arguments). Beyond i64 already, or a value of another type (a
+/// `float` parameter given an `int` on every call, Momus's third review),
+/// the call never reached the core: shown, not a failure. Momus's and
+/// Argus's second and third reviews of PR #84.
 #[test]
-fn the_comparison_shows_cores_that_overflow_or_are_never_used() {
-    let calc = "def scale(n: int) -> int:\n    return n * 3\n\n\ndef shrink(n: int) -> int:\n    return n % 7\n\n\ndef grow(n: int) -> int:\n    return n << 64\n\n\ndef ident(n: int) -> int:\n    return n\n";
-    let main = "import calc\n\nprint(calc.scale(2), calc.shrink(2 ** 70), calc.grow(2), calc.ident(1), calc.ident(20))\n";
+fn the_core_is_judged_where_a_call_goes_back() {
+    let calc = "def scale(n: int) -> int:\n    return n * 3\n\n\ndef shrink(n: int) -> int:\n    return n % 7\n\n\ndef grow(n: int) -> int:\n    return n << 64\n\n\ndef ident(n: int) -> int:\n    return n\n\n\ndef half(x: float) -> float:\n    return x / 2\n";
+    let main = "import calc\n\nprint(calc.scale(2), calc.shrink(2 ** 70), calc.grow(2), calc.ident(1), calc.ident(20), calc.half(3))\n";
     let function = |name: &str| serde_json::json!({"id": format!("calc.py:{name}"), "name": name, "params": ["n"], "keyword_only": []});
     let (dir, original, linked) = link_with_stand_in(
         &[("calc.py", calc), ("main.py", main)],
@@ -1355,15 +1462,35 @@ fn the_comparison_shows_cores_that_overflow_or_are_never_used() {
             function("scale"),
             function("shrink"),
             function("grow"),
-            function("ident")
+            function("ident"),
+            {"id": "calc.py:half", "name": "half", "params": ["x"], "keyword_only": []},
         ]),
-        "def scale(n):\n    return (2, \"int-range\")\n\n\ndef shrink(n):\n    return (2, \"int-range\")\n\n\ndef grow(n):\n    return (2, \"int-range\")\n\n\ndef ident(n):\n    return (0, n) if n < 10 else (2, \"int-range\")\n",
+        "def scale(n):\n    return (2, \"int-range\")\n\n\ndef shrink(n):\n    return (2, \"int-range\")\n\n\ndef grow(n):\n    return (2, \"int-range\")\n\n\ndef ident(n):\n    return (0, n) if n < 10 else (2, \"int-range\")\n\n\ndef half(x):\n    return (2, \"type\")\n",
     );
     assert_eq!(
         original,
-        format!("exit Some(0)\n6 2 {} 1 20\n", 1u128 << 65)
+        format!("exit Some(0)\n6 2 {} 1 20 1.5\n", 1u128 << 65)
     );
     assert_eq!(linked, original);
+    // As a case: every call that went back is judged where it went back.
+    let (record, _) = run_linked(dir.path());
+    assert_eq!(
+        record["fallbacks"],
+        serde_json::json!({
+            "calc.py:scale": {"int-range": 1},
+            "calc.py:shrink": {"int-range": 1},
+            "calc.py:grow": {"int-range": 1},
+            "calc.py:ident": {"int-range": 1},
+            "calc.py:half": {"type": 1},
+        })
+    );
+    assert_eq!(
+        record["core_failed"],
+        serde_json::json!({
+            "calc.py:scale": {"int-range": 1},
+            "calc.py:ident": {"int-range": 1},
+        })
+    );
     let int = |n: u128| serde_json::json!(["int", n.to_string()]);
     let given = serde_json::json!({
         "calls": {
@@ -1374,32 +1501,80 @@ fn the_comparison_shows_cores_that_overflow_or_are_never_used() {
                 {"args": [int(1)], "result": int(1)},
                 {"args": [int(20)], "result": int(20)},
             ],
+            "calc.py:half": [{"args": [int(3)], "result": ["float", "1.5"]}],
         },
         "keyword_only": {},
     });
-    // Inside i64 and never used: a core difference, and all went back.
+    // Inside i64: a core failure, judged by the linking code and on the
+    // core's own answer (counted once).
     let scale = function_report(dir.path(), given.clone(), "calc.py:scale");
     assert_eq!(scale["same"], 1, "{scale}");
     assert_eq!(scale["core_int_range"], 1, "{scale}");
-    assert_eq!(scale["core_different"], 1, "{scale}");
-    assert_eq!(scale["all_fell_back"], true, "{scale}");
+    assert_eq!(scale["core_failed"], 1, "{scale}");
+    assert_eq!(
+        scale["core_failed_kinds"],
+        serde_json::json!({"int-range": 1})
+    );
     assert_eq!(
         scale["core_int_range_shown"][0]["args"],
         "[[\"int\", \"2\"]]"
     );
     // An argument (shrink) or the value (grow) beyond i64 already: shown,
-    // not a core difference; still never used.
+    // not a failure.
     for id in ["calc.py:shrink", "calc.py:grow"] {
         let f = function_report(dir.path(), given.clone(), id);
         assert_eq!(f["core_int_range"], 1, "{id}: {f}");
-        assert_eq!(f["core_different"], 0, "{id}: {f}");
-        assert_eq!(f["all_fell_back"], true, "{id}: {f}");
+        assert_eq!(f["core_failed"], 0, "{id}: {f}");
     }
-    // One call used the core.
-    let ident = function_report(dir.path(), given, "calc.py:ident");
-    assert_eq!(ident["fell_back"], 1, "{ident}");
-    assert_eq!(ident["all_fell_back"], false, "{ident}");
-    assert_eq!(ident["core_different"], 1, "{ident}");
+    let ident = function_report(dir.path(), given.clone(), "calc.py:ident");
+    assert_eq!(ident["core_failed"], 1, "{ident}");
+    // An int for a float on every call: a boundary mismatch, no failure.
+    let half = function_report(dir.path(), given, "calc.py:half");
+    assert_eq!(half["fallbacks"], serde_json::json!({"type": 1}));
+    assert_eq!(half["core_failed"], 0, "{half}");
+}
+
+/// A core that keeps a state (Argus's third review of PR #84): it panics
+/// on a first call, which goes back to the original, and answers a wrong
+/// value on the next. A case calls it once, so its output is the
+/// original's; the linking code judges that call a core failure. The
+/// function comparison catches both: the linked call's panic where the
+/// original returned, and the core's own wrong value.
+#[test]
+fn a_core_with_a_state_is_judged_on_each_call() {
+    let calc = "def total(xs: list[int]) -> int:\n    return sum(xs)\n";
+    let main = "import calc\n\nprint(calc.total([1, 2]))\n";
+    let (dir, original, linked) = link_with_stand_in(
+        &[("calc.py", calc), ("main.py", main)],
+        serde_json::json!([{"id": "calc.py:total", "name": "total", "params": ["xs"], "keyword_only": []}]),
+        "_SEEN = [False]\n\n\ndef total(xs):\n    if not xs:\n        return (0, 0)\n    if not _SEEN[0]:\n        _SEEN[0] = True\n        return (3, \"a first call\")\n    _SEEN[0] = False\n    return (0, 0)\n",
+    );
+    assert_eq!(original, "exit Some(0)\n3\n");
+    assert_eq!(linked, original);
+    let (record, _) = run_linked(dir.path());
+    assert_eq!(
+        record["core_failed"],
+        serde_json::json!({"calc.py:total": {"panic": 1}})
+    );
+    let int = |n: u64| serde_json::json!(["int", n.to_string()]);
+    let list = |items: &[u64]| {
+        serde_json::json!(["list", items.iter().map(|&n| int(n)).collect::<Vec<_>>()])
+    };
+    let given = serde_json::json!({
+        "calls": {"calc.py:total": [
+            {"args": [list(&[1, 2])], "result": int(3)},
+            {"args": [list(&[5])], "result": int(5)},
+            {"args": [list(&[])], "result": int(0)},
+        ]},
+        "keyword_only": {},
+    });
+    let total = function_report(dir.path(), given, "calc.py:total");
+    assert_eq!(total["same"], 3, "{total}");
+    assert_eq!(total["core_failed"], 2, "{total}");
+    assert_eq!(
+        total["core_failed_kinds"],
+        serde_json::json!({"panic": 2, "value": 2})
+    );
 }
 
 /// A recursion that goes back to the original at every level costs two
@@ -1426,9 +1601,18 @@ fn a_recursion_going_back_at_every_level_keeps_its_depth() {
     assert_eq!(linked, original);
     let text = fs::read_to_string(dir.path().join("linked/calc.py")).unwrap();
     assert!(
-        text.contains("    return _rustport_orig_depth(n)\n"),
+        text.contains("        _rustport_result = _rustport_orig_depth(n)\n"),
         "{text}"
     );
+    // Judged on every level as a case (review round 3): the judgment runs
+    // after the original returns, at its depth, so the depth holds.
+    let (record, printed) = run_linked(dir.path());
+    assert_eq!(printed, "420.0\n");
+    assert_eq!(
+        record["fallbacks"],
+        serde_json::json!({"calc.py:depth": {"type": 421}})
+    );
+    assert_eq!(record["core_failed"], serde_json::json!({}));
 }
 
 /// The default expressions of a linked function run once, as in the
@@ -1527,7 +1711,7 @@ fn linking_2000_functions_reads_in_time() {
     let linked = fs::read_to_string(copy.join("core.py")).unwrap();
     assert_eq!(linked.matches("def _rustport_orig_k").count(), n);
     assert_eq!(linked.matches("\n    _rustport_back(").count(), n + 1);
-    assert!(linked.contains("    return _rustport_orig_k7(a, b, c=c)\n"));
+    assert!(linked.contains("    _rustport_result = _rustport_orig_k7(a, b, c=c)\n"));
     assert_eq!(linked.matches("\n_rustport_same_defaults(").count(), n + 1);
     assert!(
         linked.contains("def _rustport_orig_k7(a: int, b: int = None, *, c: int = None) -> int:")

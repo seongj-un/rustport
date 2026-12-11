@@ -349,6 +349,10 @@ struct CaseResult {
     original: Option<Duration>,
     partial: Option<Duration>,
     fallbacks: BTreeMap<String, BTreeMap<String, u64>>,
+    /// Per function, the calls the linking code judged a failure of the
+    /// core, by kind: the original's output came out, but the core was
+    /// wrong (a failed case).
+    core_failed: BTreeMap<String, BTreeMap<String, u64>>,
 }
 
 fn millis(d: Option<Duration>) -> Value {
@@ -430,15 +434,20 @@ pub fn compare_partial(options: &PartialCompareOptions) -> Result<bool, Error> {
         .collect();
     let functions = compare_calls(&linked, &hooks_dir, &calls, &keyword_only, isolation)?;
     let passed = results.iter().filter(|r| r.status == Status::Pass).count();
-    // The linked function against the original, and the core alone where
-    // it raised or panicked while the original returned (the linking code
-    // hides that by going back to the original; the core is still wrong).
+    // The linked function against the original, and the core judged on
+    // every recorded call (the linking code hides a wrong core by going
+    // back to the original; the core is still wrong).
     let different: u64 = functions.values().map(function_failures).sum();
-    // Calls that went back to the original, by reason, over every case.
+    // Calls that went back to the original, by reason, and the calls the
+    // linking code judged a core failure, by kind, over every case.
     let mut fallback_reasons: BTreeMap<String, u64> = BTreeMap::new();
+    let mut core_failed: BTreeMap<String, u64> = BTreeMap::new();
     for r in &results {
         for (why, count) in by_reason(&r.fallbacks) {
             *fallback_reasons.entry(why).or_default() += count;
+        }
+        for (kind, count) in by_reason(&r.core_failed) {
+            *core_failed.entry(kind).or_default() += count;
         }
     }
     let report = json!({
@@ -446,6 +455,7 @@ pub fn compare_partial(options: &PartialCompareOptions) -> Result<bool, Error> {
         "sample": sample.name,
         "passed": passed,
         "fallback_reasons": fallback_reasons,
+        "core_failed": core_failed,
         "cases": results.iter().map(|r| json!({
             "name": r.name,
             "status": r.status.as_str(),
@@ -454,6 +464,7 @@ pub fn compare_partial(options: &PartialCompareOptions) -> Result<bool, Error> {
             "original_ms": millis(r.original),
             "partial_ms": millis(r.partial),
             "fallbacks": r.fallbacks,
+            "core_failed": r.core_failed,
         })).collect::<Vec<_>>(),
         "functions": functions,
         "original_ms": results.iter().map(|r| r.original.map_or(0.0, |d| d.as_secs_f64() * 1e3)).sum::<f64>(),
@@ -476,6 +487,12 @@ pub fn compare_partial(options: &PartialCompareOptions) -> Result<bool, Error> {
             say!(
                 "원본으로 되돌아간 호출(케이스 합계, 이유별): {}",
                 shown_reasons(&fallback_reasons)
+            );
+        }
+        if !core_failed.is_empty() {
+            say!(
+                "core 실패(케이스 합계, 종류별): {}",
+                shown_reasons(&core_failed)
             );
         }
         say!(
@@ -518,6 +535,7 @@ fn run_case(
             .map(|(_, t)| t),
         partial: None,
         fallbacks: BTreeMap::new(),
+        core_failed: BTreeMap::new(),
     };
     let expected = match outcome::read_expected(case) {
         Ok(expected) => expected,
@@ -541,17 +559,29 @@ fn run_case(
             {
                 result.fallbacks =
                     serde_json::from_value(value["fallbacks"].clone()).unwrap_or_default();
+                result.core_failed =
+                    serde_json::from_value(value["core_failed"].clone()).unwrap_or_default();
             }
             if let Some(modes) = &mut observed.modes {
                 modes.remove(&record);
             }
             let mismatches = outcome::compare(&expected, &observed, case.stderr);
-            result.status = if mismatches.is_empty() {
+            result.mismatches = mismatches.iter().map(describe).collect();
+            // The output matched because the calls went back to the
+            // original; the core still failed them.
+            let failed = by_reason(&result.core_failed);
+            if !failed.is_empty() {
+                result.mismatches.push(format!(
+                    "core 실패 {}번({}): 원본으로 되돌아가 출력은 같지만 Rust 코드가 틀렸습니다",
+                    failed.values().sum::<u64>(),
+                    shown_failures(&result.core_failed)
+                ));
+            }
+            result.status = if result.mismatches.is_empty() {
                 Status::Pass
             } else {
                 Status::Fail
             };
-            result.mismatches = mismatches.iter().map(describe).collect();
         }
         Err(e) => result.error = Some(e.to_string()),
     }
@@ -658,21 +688,29 @@ fn compare_calls(
 
 /// What fails one function of the comparison (`partial_calls.py`'s
 /// report): calls where the linked function differs from the original,
-/// calls where the core alone raised, panicked or overflowed while the
-/// original returned (`core_different`, which includes a core going back
-/// for an `int` beyond i64 where the arguments and the value are inside
-/// it), calls where the original changed an argument in place
-/// (`args_changed`: the core would change a copy), a function whose
-/// recorded calls all went back to the original (`all_fell_back`, one: its
-/// core was never used) and a module the comparison could not import
-/// (`error`, one).
+/// calls where the core failed (`core_failed`: judged by the linking code
+/// where the call went back, or on the core's own answer to the recorded
+/// arguments), calls where the original changed an argument in place
+/// (`args_changed`: the core would change a copy) and a module the
+/// comparison could not import (`error`, one). Calls going back for a
+/// value of another type (`type`) never reached the core and fail
+/// nothing.
 fn function_failures(f: &Value) -> u64 {
     let n = |key: &str| f[key].as_u64().unwrap_or(0);
-    n("different")
-        + n("core_different")
-        + n("args_changed")
-        + u64::from(f["all_fell_back"].as_bool() == Some(true))
-        + u64::from(f["error"].is_string())
+    n("different") + n("core_failed") + n("args_changed") + u64::from(f["error"].is_string())
+}
+
+/// `textcore.py:fingerprint int-range 1, textcore.py:near_pairs panic 2`.
+fn shown_failures(failed: &BTreeMap<String, BTreeMap<String, u64>>) -> String {
+    failed
+        .iter()
+        .flat_map(|(id, kinds)| {
+            kinds.iter().map(move |(kind, count)| {
+                format!("{} {} {count}", escape_controls(id), escape_controls(kind))
+            })
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// Fallback counts of one case (function to reason to count), by reason.
@@ -686,11 +724,18 @@ fn by_reason(fallbacks: &BTreeMap<String, BTreeMap<String, u64>>) -> BTreeMap<St
     out
 }
 
-/// `int-range 2, type 1`.
+/// `int-range 2, type 1`. A value of another type is a boundary mismatch,
+/// not a failure of the core (it never reached it), and says so.
 fn shown_reasons(reasons: &BTreeMap<String, u64>) -> String {
     reasons
         .iter()
-        .map(|(why, count)| format!("{} {count}", escape_controls(why)))
+        .map(|(why, count)| {
+            if why == "type" {
+                format!("type {count}(경계 타입 불일치: core에 닿지 않음)")
+            } else {
+                format!("{} {count}", escape_controls(why))
+            }
+        })
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -746,14 +791,26 @@ fn print_report(results: &[CaseResult], functions: &BTreeMap<String, Value>) {
         } else {
             "0".to_string()
         };
+        let kinds: BTreeMap<String, u64> = f["core_failed_kinds"]
+            .as_object()
+            .map(|m| {
+                m.iter()
+                    .filter_map(|(kind, count)| Some((kind.clone(), count.as_u64()?)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let failed = if kinds.is_empty() {
+            n("core_failed").to_string()
+        } else {
+            format!("{}({})", n("core_failed"), shown_reasons(&kinds))
+        };
         say!(
-            "함수 {}: 호출 {}개 중 같음 {}, 다름 {}, 원본으로 되돌아감 {back}, 기록할 수 없음 {}, core만 다름 {}",
+            "함수 {}: 호출 {}개 중 같음 {}, 다름 {}, 원본으로 되돌아감 {back}, 기록할 수 없음 {}, core 실패 {failed}",
             escape_controls(id),
             n("calls"),
             n("same"),
             n("different"),
             n("unusable"),
-            n("core_different")
         );
         if n("args_changed") > 0 {
             say!(
@@ -763,20 +820,14 @@ fn print_report(results: &[CaseResult], functions: &BTreeMap<String, Value>) {
         }
         if n("core_int_range") > 0 {
             say!(
-                "      core 직접 호출이 i64 밖 int로 원본에 되돌아간 호출 {}개(인자와 원본 결과가 i64 안이면 core만 다름에 셉니다)",
+                "      core 직접 호출이 i64 밖 int로 원본에 되돌아간 호출 {}개(인자와 원본 결과가 i64 안이면 core 실패에 셉니다)",
                 n("core_int_range")
-            );
-        }
-        if f["all_fell_back"].as_bool() == Some(true) {
-            say!(
-                "      기록된 호출 {}개가 모두 원본으로 되돌아갔습니다(Rust 결과를 한 번도 쓰지 않아 실패로 셉니다)",
-                n("calls")
             );
         }
         for shown in f["shown"]
             .as_array()
             .into_iter()
-            .chain(f["core_shown"].as_array())
+            .chain(f["core_failed_shown"].as_array())
             .chain(f["core_int_range_shown"].as_array())
             .chain(f["args_changed_shown"].as_array())
             .flatten()
@@ -801,19 +852,16 @@ mod tests {
     /// Every kind of failure in `partial_calls.py`'s report counts.
     #[test]
     fn each_kind_of_function_failure_counts() {
-        let clean = json!({"calls": 4, "same": 4, "different": 0, "core_different": 0});
+        let clean = json!({"calls": 4, "same": 4, "different": 0, "core_failed": 0});
         assert_eq!(function_failures(&clean), 0);
         assert_eq!(function_failures(&json!({"different": 2})), 2);
-        assert_eq!(function_failures(&json!({"core_different": 3})), 3);
+        assert_eq!(function_failures(&json!({"core_failed": 3})), 3);
         assert_eq!(function_failures(&json!({"args_changed": 1})), 1);
-        assert_eq!(
-            function_failures(&json!({"calls": 2, "fell_back": 2, "all_fell_back": true})),
-            1
-        );
         // Shown, not failed: a core going back for an int the arguments or
-        // the value already put beyond i64.
+        // the value already put beyond i64, and values of another type
+        // that never reached the core, on every call.
         assert_eq!(
-            function_failures(&json!({"core_int_range": 1, "all_fell_back": false})),
+            function_failures(&json!({"calls": 2, "core_int_range": 1, "fallbacks": {"type": 2}})),
             0
         );
         assert_eq!(

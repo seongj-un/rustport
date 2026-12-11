@@ -21,9 +21,10 @@ folder, the working folder stays) and, at exit, writes a JSON record to
   exception as its class, `str()` and `args`), and the parameters whose
   argument the call changed (`mutated`), at most MAX_CALLS calls per
   function.
-- `run`: the program as it is, with a place the linking code of a partial
+- `run`: the program as it is, with places the linking code of a partial
   conversion counts the calls that went back to the original Python
-  function (`sys._rustport_fallbacks`).
+  function, by reason (`sys._rustport_fallbacks`), and the calls it
+  judged a failure of the Rust core, by kind (`sys._rustport_core_failed`).
 
 A call changed an argument when the argument object, written again when
 the call ends, differs from what it was when the call began.
@@ -419,9 +420,11 @@ def main(argv):
         profile_mode(project, record_path, run)
         return
     if mode == "run":
-        sys._rustport_fallbacks = {}
-        atexit.register(lambda: write(record_path, {"python": python_version(),
-                                                    "fallbacks": sys._rustport_fallbacks}))
+        fallbacks, core_failed = {}, {}
+        setattr(sys, "_rustport_fallbacks", fallbacks)
+        setattr(sys, "_rustport_core_failed", core_failed)
+        atexit.register(lambda: write(record_path, {"python": python_version(), "fallbacks": fallbacks,
+                                                    "core_failed": core_failed}))
         run()
         return
     monitored(project, record_path, selected, mode)
