@@ -1,0 +1,2 @@
+# Only names equal once normalized (distance 0).
+args = ["names.txt", "--max", "0"]

@@ -70,6 +70,23 @@ pub struct Input {
 /// Python sample's cases run once first with the type observer
 /// ([`frontend::observe_py`]), confined.
 pub fn read_input(project: &Path, lang: Option<Lang>) -> Result<Input, Error> {
+    read_input_with(project, lang, false)
+}
+
+/// [`read_input`], with the progress lines on stderr when `stdout_is_json`
+/// (a command whose stdout is one JSON document).
+pub fn read_input_with(
+    project: &Path,
+    lang: Option<Lang>,
+    stdout_is_json: bool,
+) -> Result<Input, Error> {
+    let progress = |line: String| {
+        if stdout_is_json {
+            note!("{line}");
+        } else {
+            say!("{line}");
+        }
+    };
     if !project.is_dir() {
         return Err(Error::usage(format!(
             "변환할 프로젝트 폴더가 없습니다: {}",
@@ -104,14 +121,14 @@ pub fn read_input(project: &Path, lang: Option<Lang>) -> Result<Input, Error> {
         Lang::Python => {
             if let Some(sample) = &sample {
                 let found = frontend::observe_py(sample, isolation()?)?;
-                say!(
+                progress(format!(
                     "타입 관찰: 케이스 {}개 중 {}개 기록(python {})",
                     sample.cases.len(),
                     found.cases,
                     found.python.as_deref().unwrap_or("?")
-                );
+                ));
                 for why in &found.missing {
-                    say!("  기록 없음  {why}");
+                    progress(format!("  기록 없음  {why}"));
                 }
                 observed = Some(found);
             }

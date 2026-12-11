@@ -1,0 +1,43 @@
+{
+  "names": 10,
+  "pairs": [
+    {
+      "a": "Apple iPhone 15 Pro",
+      "b": "apple iphone 15  pro",
+      "distance": 0
+    },
+    {
+      "a": "Samsung Galaxy S24",
+      "b": "Samsung Galaxy S23",
+      "distance": 1
+    },
+    {
+      "a": "삼성 갤럭시 버즈",
+      "b": "삼성 갤럭시 버즈2",
+      "distance": 1
+    },
+    {
+      "a": "Sony WH-1000XM5",
+      "b": "Sony WH-1000XM4",
+      "distance": 1
+    }
+  ],
+  "groups": [
+    [
+      "Apple iPhone 15 Pro",
+      "apple iphone 15  pro"
+    ],
+    [
+      "Samsung Galaxy S24",
+      "Samsung Galaxy S23"
+    ],
+    [
+      "삼성 갤럭시 버즈",
+      "삼성 갤럭시 버즈2"
+    ],
+    [
+      "Sony WH-1000XM5",
+      "Sony WH-1000XM4"
+    ]
+  ]
+}

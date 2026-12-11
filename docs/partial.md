@@ -1,0 +1,130 @@
+# 부분 변환(5단계, 5A-py)
+
+프로젝트 전체가 아니라 사용자가 고른 함수만 Rust로 옮기고, 나머지 원본 코드가 그 Rust 함수를 부르게 하는 경로입니다. 웹 프레임워크, ORM, 입출력처럼 옮기기 어려운 바깥층은 원본에 두고, 시간이 많이 드는 계산 핵심만 옮기는 것이 목적입니다. 원칙은 전체 변환과 같이 "모르면 멈춤"입니다. 옮길 수 없는 함수는 이유와 함께 후보에서 빼고, 경계를 넘을 수 없는 값은 조용히 바꾸지 않고 원본 함수로 되돌립니다.
+
+이 문서는 5A-py(Python, 규칙이 쓰는 부분까지)를 적습니다. 순서는 이렇습니다.
+
+- **5A-py**(이 문서): 모듈 수준 함수만 옮깁니다. 후보 추천, 경계 크레이트, 연결 코드, 비교를 다룹니다.
+- **5A-py2**(바로 다음 PR, 5A-ts 전): dataclass·NamedTuple 경계와, 필드가 경계 타입인 클래스의 메서드를 옮깁니다. 실제 코드는 계산을 이런 메서드에 두는 경우가 많아서 5단계 안에서 바로 다룹니다.
+- **5A-ts, 5A-c**: TypeScript와 C의 경계입니다.
+- **5B**: 모델이 core 본문을 채웁니다. 지금은 `--skeleton-only`만 받습니다.
+
+```sh
+target/debug/rustport suggest samples/python/dupfind                       # 후보 표와 rustport-suggest.json
+target/debug/rustport convert samples/python/dupfind \
+    --partial samples/python/dupfind/reference-partial/rustport-partial.toml \
+    --skeleton-only --out /tmp/dupfind-partial --target-dir target/partial
+cp samples/python/dupfind/reference-partial/core/src/textcore.rs /tmp/dupfind-partial/core/src/
+target/debug/rustport compare samples/python/dupfind --partial /tmp/dupfind-partial --target-dir target/partial
+```
+
+## suggest
+
+`rustport suggest <프로젝트> [--lang python] [--out <파일>] [--json]`은 함수마다 옮길 수 있는지 판정하고, 옮길 수 있는 함수에 점수를 매겨 표와 `rustport-suggest.json`(기본은 작업 폴더)으로 냅니다. 프로젝트를 바꾸지 않고 모델도 부르지 않습니다.
+
+**읽는 것**
+
+- `frontends/python/partial_facts.py`: 표준 라이브러리 `ast`만으로 `src/`를 읽고, 함수마다 사실을 냅니다. 부르는 프로젝트 함수, 쓰는 외부 모듈과 내장 함수, 읽고 쓰는 모듈 상태, 제자리에서 바꾸는 매개변수, 클래스, async, 제너레이터, 중첩 정의, 반복문 깊이가 들어갑니다. 실행은 `python3 -I -B`이고 프런트엔드처럼 격리 안에서 부릅니다. 파일은 5000개, 파일 하나는 1 MiB까지 읽습니다. 속성 사슬은 바깥 노드에서 한 번만 읽으므로 시간은 소스 크기에 비례합니다.
+- 전체 변환과 같은 프런트엔드(`extract.py`)와 뼈대 규칙: 범위 밖 구문과, 규칙이 정한 core 함수 시그니처를 얻습니다.
+- 프로젝트가 샘플(`sample.toml`)이면 케이스를 두 번 더 돌립니다. 한 번은 `cProfile`(함수와 그 아래 호출에 쓴 시간, 호출 수)이고, 다른 한 번은 기록입니다(`frontends/python/partial_hooks.py`). 기록은 i64 밖 `int`가 오가는 함수를 찾고, 함수마다 처음 64번의 호출에서 인자를 호출 전후로 비교합니다. 인자 객체를 호출이 끝날 때 다시 써 보아 처음과 다르면(집합은 순서 없이) 그 호출이 인자를 제자리에서 바꾼 것입니다. 본문이 지역 이름을 다시 묶는 것(`ys = sorted(ys)`)은 호출한 쪽 객체가 아니므로 세지 않습니다. 한 실행에서 살펴보는 값은 400만 개까지입니다. 예를 들어 항목 n개짜리 리스트를 함수 n개에 넘기면 n×n개가 됩니다. 이 한도를 넘은 뒤의 호출은 보지 않고, 출력에 "일부만 확인"을 케이스 이름과 함께 적습니다(`partly_checked_cases`). 고른 함수는 `compare`의 기록이 호출마다 다시 확인합니다. 실행은 `compare`의 원본 실행과 같은 격리입니다. 같은 기록이 함수마다 처음 64번 호출의 인자 타입도 bind가 변환하는 방식 그대로 적습니다(`types`: 정확한 타입, 컨테이너는 항목 타입의 종류, 6개까지의 튜플은 항목마다. 같은 400만 개 한도 안).
+- `[original] run`의 진입 스크립트(`src/` 안의 첫 `.py` 인자)와, 모듈마다 import될 때 프로그램을 실행하는 첫 줄(`if __name__ == "__main__":` 밖. 표현식 문장(`main()`, `sys.exit(..)`), 반복문, `with`, `raise`는 셉니다. 대입, `if`의 조건, `assert`는 프로젝트 함수·클래스를 부르거나 입출력·종료(`open`, `print`, `input`, `sys.exit`, `os.system`, `subprocess` 등, `.read()`·`.write()`·`.parse_args()` 같은 메서드)를 부를 때만 셉니다. `if`, `try`, `match` 안도 봅니다. import, 정의, 독스트링, 평범한 값, `logging.getLogger(__name__)`·`re.compile(..)`·`argparse.ArgumentParser()` 같은 부작용 없는 호출은 세지 않습니다)
+
+**제외 이유**(JSON의 `code`)
+
+- `io`(파일·출력·`sys`·`os` 등), `framework`(웹 프레임워크, ORM, 네트워크, `asyncio`, `pydantic`), `nondeterministic`(시각, 난수, 로캘, `id`, `hash`), `dynamic`(`eval`, `setattr` 등)
+- `state`: 다른 코드가 바꾸는 모듈 상태를 읽거나 씁니다. `heapq.heappush(QUEUE, x)`처럼 표준 함수로 바꾸는 것과, 전체 변환의 분석이 바뀐다고 본 모듈 상수(뼈대의 `_STATE`. `table = REGISTRY; table[k] = v`처럼 다른 이름으로 바꾸는 경우 포함)도 셉니다.
+- `project_class`: 프로젝트 클래스를 씁니다(예외 클래스는 경계를 넘으므로 제외하지 않음). 5A-py2에서 다룹니다.
+- `method`: 메서드입니다. 경계 타입 필드를 가진 클래스의 메서드는 5A-py2에서 다룹니다.
+- `unsupported`(전체 변환의 범위 밖 구문), `async`, `generator`, `variadic`(`*args`, `**kwargs`), `one_line`(`def f(): return 1`처럼 한 줄 정의, 연결 코드가 본문을 바꿀 수 없음)
+- `mutates_args`: 인자를 제자리에서 바꿉니다. 경계를 넘으면 사본이 바뀌므로 원본과 달라집니다. 메서드의 첫 매개변수(`self`)는 세지 않습니다. 바꾸는 메서드 호출과 첨자·속성 대입 외에 `xs += [x]` 같은 증강 대입(힌트가 `int`·`str`·`tuple[..]`처럼 불변이면 새 값을 묶는 것이라 세지 않음, 가변 기본값 포함), `heapq.heappush/heappop/heapify/heapreplace/heappushpop`, `bisect.insort*`, `random.shuffle`의 첫 인자도 셉니다. 샘플이면 케이스를 실행해 호출 전후로 인자가 달라진 매개변수도 셉니다(정적 분석이 놓치는 다른 이름, 도우미, 라이브러리를 거친 변경). 이 이유는 부르는 쪽으로 번집니다. 부르는 쪽이 자기 인자를 넘길 수 있기 때문입니다. 지역 리스트를 넘기는 경우는 괜찮지만, 단순하게 함께 뺍니다.
+- `entry_script`: 샘플의 진입 스크립트가 import될 때 프로그램을 실행합니다(예: 끝의 `sys.exit(main())`, `CONFIG = load_config()`). 함수 대조는 고른 함수의 모듈을 import하므로, 이 파일의 함수는 줄 번호와 함께 뺍니다. 함수를 다른 모듈로 옮기거나 그 코드를 가드 안에 넣으면 됩니다.
+- `boundary`: core 시그니처에 경계를 넘을 수 없는 타입이 있습니다. 프로젝트 타입이면 5A-py2를 안내합니다. 반환 힌트 어디에든 `tuple[T, ...]`나 `frozenset`이 있으면(힌트가 없으면 `return tuple(..)`·`frozenset(..)`) 돌아올 때 list·set이 되므로 같은 이유로 뺍니다. 고정 길이 튜플은 튜플로 돌아옵니다.
+- `int_range`: 케이스에서 i64 밖 `int`가 오갔습니다.
+- `arg_types`: 케이스의 호출 중 인자 타입이 core 시그니처와 정확히 맞는 호출이 하나도 없습니다(예: `float` 힌트에 JSON의 `50`처럼 `int`만 옴). 모든 호출이 `type`으로 원본에 되돌아가므로 core가 쓰이지 않고, core를 고쳐도 나아지지 않습니다. 매개변수 이름, core 타입, 케이스의 값 타입을 적습니다. 맞는 호출이 하나라도 있거나, 타입을 적지 못한 호출(값이 너무 큼)뿐이면 빼지 않습니다.
+- `bundle`: 같이 옮겨질 함수에 위 이유(`io`부터 `method`까지, 그리고 `mutates_args`. 번지는 이유)가 있습니다. 호출 그래프를 거꾸로 한 번 걸어 퍼뜨리므로 시간은 호출 수에 비례합니다.
+
+**묶음**: 후보마다 직접·간접으로 부르는 프로젝트 함수가 같이 옮겨집니다. 후보마다 따로 걷기 때문에 상한(`BUNDLE_WALK`, 500개)을 두었습니다. 넘으면 `bundle_complete: false`로 적고 표에는 "501개 넘는 함수"로 보입니다. 그런 함수는 부분 변환 후보로 좋지 않습니다. JSON의 `bundle`에는 앞의 50개만 적고, 개수(`bundle_size`)는 항상 적습니다.
+
+**점수** = (케이스에서 함수와 그 아래 호출에 쓴 시간) - (호출 수 x 경계 1회 비용). 경계 비용이 시간의 절반 이상이면 "손해"로 표시합니다. 샘플이 아니면 프로파일이 없으므로 반복문 깊이와 묶음 줄 수로 순서를 정합니다.
+
+### 경계 비용
+
+`PY_BOUNDARY_SECONDS`는 1µs입니다(`src/partial/suggest.rs`). 이 값은 실측값을 올림한 것입니다.
+
+- 측정 방법: dupfind의 reference 부분 변환으로 `compare --partial`을 돌리면, 함수 대조 단계가 고른 함수마다 케이스에서 기록한 호출을 원본 함수와 연결된 함수로 각각 0.3초 동안 되풀이해 호출당 시간을 냅니다(`frontends/python/partial_calls.py`).
+- 그중 `normalize`(짧은 문자열 하나를 받아 하나를 돌려주고 일이 거의 없음)의 연결된 함수 호출당 시간을 경계 비용의 상한으로 씁니다. 이 시간에는 Rust 쪽 일도 들어 있으므로 실제 경계 비용은 이보다 작습니다.
+- 서버(2 vCPU, python3 3.14.9)에서 기록한 94개 호출로 잰 값은 연결된 함수 0.7µs, 원본 0.5µs였습니다. 101개 호출로 다시 잰 값도 0.7µs와 0.6µs였습니다.
+
+## convert --partial
+
+`rustport convert <프로젝트> --partial <id,id,..|rustport-partial.toml> --skeleton-only --out <폴더>`
+
+- id는 `파일.py:함수`입니다(`src/` 기준 경로). `suggest`가 제외한 함수를 고르면 그 이유를 적고 사용 오류(종료 코드 2)로 멈춥니다. 아무것도 쓰지 않습니다.
+- 5A는 `--skeleton-only`만 받습니다. `--record-llm`, `--replay`도 받지 않습니다.
+
+**출력 폴더**
+
+- `core/`: 고른 함수와 그 묶음만 남긴 프로그램(모듈 상수, 타입 별칭, 같은 모듈의 예외 클래스 포함)을 전체 변환의 뼈대 규칙으로 쓴 라이브러리 크레이트입니다(`partial_core`). 본문은 모두 `todo!()`이고, `src/lib.rs`에 `#![forbid(unsafe_code)]`가 있습니다. 5B에서 모델이 채울 자리이고, 1-4단계의 응답 검사가 그대로 적용됩니다.
+- `bind/`: 규칙이 쓰는 PyO3 확장 크레이트입니다(아래 "경계"). 사람도 모델도 고치지 않습니다.
+- `python/`: 원본 `src/`의 사본에 연결 코드를 넣은 것입니다. 읽기용이고, `compare`는 이것을 실행하지 않습니다.
+- `rustport-partial.toml`(고른 함수와 같이 옮겨지는 함수 목록), `rustport-partial.json`(계획, `schema_version` 2: 고른 함수, 묶음, 함수마다 확장 모듈 이름, core 경로, 매개변수마다 종류(`positional`, `keyword_only`)와 경계 타입)
+- 마지막에 core와 bind를 격리 안에서 `cargo check`합니다.
+
+## 경계
+
+- **PyO3 `=0.30.1`**, `abi3-py312`, `extension-module`, `default-features = false`(`macros`만). 빌드할 때 `PYO3_NO_PYTHON=1`이므로 격리된 cargo 안에서 Python 인터프리터를 실행하지 않습니다. 결과는 Python 3.12 이상에서 import됩니다.
+- **확장 모듈 이름은 경로를 따릅니다.** `pkg/text.py`는 `_rustport_pkg_text`입니다. cdylib 하나가 모듈마다 `PyInit_`을 내보내고, `compare`가 `.abi3.so`로 각 파일 옆에 둡니다.
+- **경계를 넘는 타입**(core 시그니처 기준): `bool`, `i64`(`int`), `f64`(`float`), `py::Num`(`int | float`), `String`/`&str`(`str`), `()`(`None` 반환), 그리고 이들로 만든 `Vec`/`&[T]`(`list`), 6개까지의 튜플(`tuple`), `IndexMap`(`dict`, 키는 `str`·`int`·`bool`과 그 튜플), `IndexSet`(`set`), `Option`입니다. 프로젝트 클래스, `&mut`, 콜백(`&dyn Fn`), 제네릭, `self`는 넘지 않습니다.
+- **타입이 정확히 같을 때만 Rust로 넘깁니다.** 하위 클래스(`str`의 하위 클래스 등), `float` 자리의 `int`, `int` 자리의 `bool`은 원본 함수로 되돌아갑니다(이유 `type`). 그대로 넘기면 `str(3)`과 `str(3.0)`처럼 결과가 조용히 달라지기 때문입니다. i64 밖 `int`도 되돌아가고(이유 `int-range`), 계산 중에 런타임이 넘침으로 멈춘 경우도 같습니다(`INT_OVERFLOW` 패닉을 잡음). bind는 `[profile.release] overflow-checks = true`로 빌드하므로(core도 같이), core가 평범한 i64 `+`·`*`를 써서 넘친 경우(`attempt to ... with overflow` 패닉)도 조용히 wrap되지 않고 `int-range`로 되돌아갑니다.
+- **답은 상태 튜플입니다.** `(0, 값)` 성공, `(1, (클래스, 메시지))` 예외, `(2, 이유)` 경계를 넘지 못함, `(3, 메시지)` 그 밖의 패닉입니다. 패닉 메시지는 stderr에 쓰지 않습니다(케이스의 stderr 비교가 깨지지 않게).
+- **0이 아니면 원본 함수를 다시 실행합니다.** 연결 코드는 이유(`type`, `int-range`, `exception`, `panic`)를 세고 원본을 부릅니다. 고른 함수는 바깥을 바꾸지 않으므로, 예외가 나는 경로에서는 원본 자신의 예외가 클래스, `args`, 속성까지 그대로 나옵니다(다른 모듈의 예외, `KeyError`의 키, `raise` 없이 나는 `ZeroDivisionError`를 바깥 `except Exception`이 잡는 경우 포함). Rust가 준 클래스 이름과 메시지는 찾거나 import하지 않습니다. 예외가 난 호출에만 원본 실행 비용이 듭니다.
+- **되돌아간 그 자리에서 core를 판정합니다.** rustport가 지켜볼 때(`compare`의 케이스와 함수 대조) 연결 코드는 원본을 실행한 뒤, 표본이 아니라 되돌아간 모든 호출마다 판정해 `core_failed`에 함수별, 종류별로 셉니다.
+  - `panic`·`exception`: core가 패닉이나 예외를 냈는데 원본은 값을 돌려주었습니다.
+  - `exception-class`: 둘 다 예외인데 클래스가 다릅니다. core의 클래스 이름과 원본 예외의 `type(e).__name__`을 비교합니다.
+  - `int-range`: core가 i64 밖 `int`로 되돌아갔는데, 인자와 원본 결과의 `int`가 모두 i64 안입니다. 반복으로 걷고, 항목 100000개를 넘으면 판정하지 않습니다.
+  - 실패가 아닌 것: `type`(값이 core에 닿지 않은 경계 불일치), 원본이 예외를 낸 호출의 core 패닉(core가 이름 붙일 수 없는 예외 자리), 같은 클래스의 예외, 인자나 결과가 이미 i64 밖인 `int-range`.
+  - 이렇게 하면 상태를 가진 core(첫 호출에서 패닉하고 원본으로 넘기는 core)나 넘치는 core가 원본 덕분에 통과하지 못합니다. 기록 수(함수마다 64·200개)와 기록할 수 없는 값과도 상관없습니다.
+- **unsafe는 bind에만 있습니다**(PyO3 매크로). core는 `#![forbid(unsafe_code)]`이고 unsafe가 0개여야 빌드합니다.
+
+## 연결 코드
+
+`frontends/python/partial_link.py`가 사본의 각 모듈에서 고른 함수의 본문을 확장 호출로 바꿉니다(값이면 돌려주고, 아니면 원본을 스텁 안에서 직접 부른 뒤 이유를 세고 판정함. 원본의 값이나 예외는 그대로 나감). 데코레이터, 시그니처, 독스트링은 그대로 두고, 원래 함수는 `_rustport_orig_<이름>`으로 바로 아래에 남깁니다. 되돌아갈 때와 함수 대조가 그것을 씁니다. 확장은 모든 인자를 위치로 받고, 원본에는 키워드 전용 매개변수를 이름으로 넘깁니다. 원본 사본은 기본값 식을 `None`으로 바꿔 쓰고 import할 때 연결된 함수의 `__defaults__`·`__kwdefaults__`를 받으므로, 기본값 식은 원본처럼 한 번만 실행됩니다. 줄을 위에서 아래로 한 번만 지나므로 시간은 파일 크기에 비례합니다. `_rustport_`로 시작하는 이름이 이미 있거나, 한 줄 정의이면 멈춥니다.
+
+한계: 되돌아간 호출은 원본보다 프레임이 하나 더 쌓입니다(스텁과 원본). 그래서 층마다 되돌아가는 재귀는 Python 재귀 한도(기본 1000)에 원본의 절반쯤 되는 깊이에서 닿고, 원본이 답하던 깊이에서 `RecursionError`를 낼 수 있습니다. 예를 들어 `float` 자리에 `int`를 받는 재귀 함수는 층마다 `type`으로 되돌아가는데, 서버(Python 3.14)에서 원본은 998층까지, 연결본은 498층까지 답했습니다(스텁, 세는 함수, 원본으로 세 프레임이 쌓이던 리뷰 2차 전에는 332층). 리뷰 3차의 판정은 원본이 끝난 뒤 스텁 깊이에서 돌므로 프레임을 더하지 않습니다. 깊은 입력에서 예외를 내는 재귀 함수(재귀 하강 파서 등)도 같습니다. 원본을 다시 실행하는 동안 그 안의 재귀 호출도 다시 Rust를 먼저 부르기 때문입니다.
+
+## compare --partial
+
+`rustport compare <샘플> --partial <폴더> [--json] [--target-dir <폴더>]` (`--rust`와 함께 쓸 수 없습니다)
+
+1. 폴더의 계획을 읽고 모양을 검사합니다(식별자, `partial_core::` 경로, 파일마다 정해진 확장 이름, 경계 타입).
+2. 같은 선택으로 샘플에서 계획을 다시 만들어, 폴더의 계획과 같아야 합니다. 다르면 빌드하지 않고 멈춥니다.
+3. core를 전체 변환과 같은 규칙으로 검사합니다(`fs`, `process`, 허용 목록 밖 의존성 거절, unsafe 0개, `#![forbid(unsafe_code)]`). bind는 계획으로 템플릿을 다시 만들어 바이트 단위로 대조합니다.
+4. `Cargo.lock`과 내려받기는 격리 밖에서 하고(크레이트 코드는 실행하지 않음), `cargo build --release --frozen`은 격리 안에서 합니다.
+5. 샘플의 `src/`를 새로 복사해 연결 코드를 넣고 확장 모듈을 둡니다. 폴더의 `python/`은 쓰지 않습니다.
+6. 세 가지로 판정합니다.
+   - **케이스**: 연결된 프로그램을 케이스마다 실행해 `expected/`와 비교합니다. 케이스마다 원본으로 되돌아간 호출을 함수별, 이유별로 셉니다. 연결 코드가 판정한 `core_failed`가 하나라도 있으면 출력이 같아도 실패입니다. 출력이 같은 것은 원본이 대신 답했기 때문입니다. `type`으로 되돌아간 호출은 "경계 타입 불일치: core에 닿지 않음"으로 따로 보여 줍니다.
+   - **함수 대조**: 원본을 `partial_hooks.py capture`로 실행해 고른 함수의 인자와 결과(또는 예외)를 함수마다 200개까지 기록하고, 같은 인자로 두 가지를 비교합니다(`partial_calls.py`, 케이스와 같은 `original_jail` 격리 안, 제한 600초). 기록할 수 없는 값(파일 객체 등)은 `unusable`로 셉니다.
+     - 연결된 함수 대 원본: 프로그램이 부르는 그대로입니다. 예외는 클래스(모듈과 정규 이름), `str()`, `args`까지 같아야 합니다. 원본으로 되돌아간 호출은 이유별로 `fallbacks`에 셉니다. 진입 스크립트에 정의한 클래스는 기록할 때 `__main__`이 아니라 스크립트의 모듈 이름(`main.BadInput`)으로 적으므로, 대조가 그 스크립트를 import해 얻는 이름과 같습니다.
+     - core 판정: 연결된 함수를 부를 때 연결 코드가 판정한 것(위 "경계")과, 같은 인자로 core를 직접 부른 답을 원본과 비교한 것을 합칩니다. core 직접 호출은 상태 0의 값도 원본 결과와 비교하므로(`value`), 같은 인자의 두 번째 호출에 다른 값을 내는 상태 core도 잡힙니다. 둘 중 하나라도 실패인 호출을 한 번만 `core_failed`로 세고, 종류별 수(`core_failed_kinds`)와 인자(`core_failed_shown`)를 보여 줍니다. 5B에서 모델에게 돌려줄 자리입니다.
+     - core 직접 호출이 i64 밖 `int`로 되돌아간 호출은 `core_int_range`로 따로 세고 인자를 보여 줍니다. 그중 인자와 원본 결과가 모두 i64 안인 호출은 core가 계산할 수 있었던 값이므로 `core_failed`(`int-range`)입니다. 인자나 결과가 이미 i64 밖이면 표시만 합니다.
+     - 기록할 때 인자를 호출 전후로 비교해, 원본이 인자를 제자리에서 바꾼 호출을 `args_changed`로 세고 인자와 매개변수 이름을 보여 줍니다. 경계를 넘으면 core는 사본을 바꾸므로 호출한 쪽 객체가 그대로 남습니다.
+     - 함수의 모듈을 import하다 멈추면(SystemExit 등) 그 함수는 `error`로 보고합니다.
+     - 함수 대조 차이는 `different`, `core_failed`, `args_changed`의 합에 `error`인 함수를 하나씩 더한 것입니다. 모든 호출이 `type`으로 되돌아간 함수는 core를 쓰지 않았지만 core 잘못이 아니므로 실패로 세지 않습니다. `suggest`가 `arg_types`로 미리 뺍니다.
+   - **시간**: 케이스마다 원본과 부분 변환의 실행 시간, 함수마다 호출당 시간(원본, Rust, 배수)입니다.
+7. 보고서는 표준 출력과 `<폴더>/rustport-partial-report.json`입니다. 원본으로 되돌아간 호출은 케이스 합계를 이유별로 `fallback_reasons`에 적습니다(예: `{"exception": 2, "int-range": 1, "type": 5}`). 연결 코드가 판정한 core 실패는 케이스 합계를 종류별로 `core_failed`에 적습니다. 모든 케이스가 통과하고(core 실패 0 포함) 함수 대조 차이가 0이면 종료 코드 0입니다.
+
+## 샘플 dupfind
+
+`samples/python/dupfind`는 부분 변환용 샘플입니다(전체 변환용 `reference-rust`는 없음).
+
+- `minifw.py`: 웹 프레임워크를 흉내 낸 바깥층입니다(라우트, 요청, JSON 응답, 요청 수 전역 상태, `SafeText`(`str` 하위 클래스)).
+- `handlers.py`: 파일을 읽고 응답을 만드는 라우트입니다.
+- `textcore.py`: 계산 핵심입니다(`normalize`, `edit_distance`, `near_pairs`, `group_pairs`, `fingerprint`). 옮길 수 없는 예로 모듈 상태를 쓰는 `cached_normalize`와 인자를 바꾸는 `sort_names`가 있습니다.
+- 케이스 15개: 한글, stdin, 결과 파일, 없는 파일(종료 코드 1), `ValueError`가 400이 되는 경우(종료 코드 2, core의 예외가 `exception`으로 되돌아감), 없는 라우트, i64 밖 modulus(`int-range`로 되돌아감), 곱이 i64를 넘지만 값은 i64 안인 modulus, `--safe`(`type`으로 되돌아감), 이름 320개짜리 벤치 케이스입니다.
+- `reference-partial/`: 고른 함수(`near_pairs`, `group_pairs`, `fingerprint`, `normalize`)와 손으로 쓴 core `textcore.rs`입니다. `fingerprint`는 Python처럼 값을 구하려고 곱을 i128로 계산합니다. `tests/partial_py.rs`와 CI가 이것으로 `convert --partial`과 `compare --partial`을 돌립니다. 시험은 이어서 같은 core를 모델이 쓸 법한 평범한 i64 `*`·`+`로 바꿔 다시 비교합니다. 넘침 검사 덕분에 출력은 원본과 같지만, 연결 코드가 되돌아간 그 호출을 i64 안의 core 실패로 판정해 그 케이스와 함수 대조가 실패하는 것을 끝까지 확인합니다. 상태를 가진 core(`near_pairs`가 같은 인자의 첫 호출에서 패닉하고 다음 호출에서 빈 목록을 돌려줌)도 같은 방식으로 실패하는 것을 확인합니다.
+
+서버(2 vCPU)에서 reference로 잰 값(리뷰 1차 수정 전): 15/15 통과, 함수 대조 차이 0, 되돌아간 호출 `int-range 2, type 5`, 벤치 케이스 원본 1207ms, 부분 변환 120ms, `near_pairs` 호출당 29배였습니다. 리뷰 1차 뒤에는 core 예외 2건이 `exception`으로 더 셉니다. 리뷰 2차 뒤에는 곱이 i64를 넘는 케이스를 core가 계산하므로 `int-range`가 1입니다.
+
+## 시간 상한 시험
+
+`tests/partial_py.rs`가 n=2000 최악 모양으로 `suggest`와 연결 코드를 돌리고 각각 60초 안인지 봅니다. 모양은 호출 사슬 2000, I/O로 끝나는 사슬, 같은 이름 2000번 호출, 상수 사슬 2000, 모듈 속성 2000번 읽고 쓰기, 같은 패턴 함수 2000개, 변경 조회(한 함수 안의 `heapq.heappush` 2000번과 매개변수 `+=` 2000번, 모듈 리스트를 `heapq`로 바꾸고 읽는 함수 2000개), 함수 2000개를 한 모듈에서 연결하기(각각 기본값과 키워드 전용 매개변수, 그리고 기본값 2000개짜리 함수 하나)입니다. 서버에서 n=1000, 2000, 4000으로 잰 시간은 PR 본문에 있습니다. 리뷰 1차 수정의 두 모양은 n=2000/4000/8000에서 변경 조회 2.6/5.2/10.4초, 연결 0.54/1.12/2.75초(debug 빌드, 실제 시간)였습니다. 리뷰 3차의 새 조회도 같은 시험에 있습니다. 항목 2000개 리스트로 `int-range`에 되돌아가는 호출 2000번을 연결 코드가 판정하는 것, 호출 2000개짜리 대입 2000줄 스크립트의 진입 판정, 여러 모양의 항목 4000개를 받는 호출의 타입 기록입니다.

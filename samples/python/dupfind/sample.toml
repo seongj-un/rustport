@@ -1,0 +1,9 @@
+name = "dupfind"
+lang = "python"
+description = "상품 이름 목록에서 편집 거리가 가까운 중복 후보를 찾아, 웹 프레임워크를 흉내 낸 라우터의 JSON 응답으로 내는 CLI(부분 변환 샘플: 계산 핵심 textcore.py와 프레임워크 바깥층)"
+
+[original]
+run = ["python3", "-B", "{src}/main.py"]
+
+[rust]
+bin = "dupfind"

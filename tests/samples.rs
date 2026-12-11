@@ -12,8 +12,10 @@ use common::{parse_report, repo, rustport, shared_target, stderr_text, stdout_te
 
 /// Samples without a hand-written reference crate (`<lang>/<name>`): the
 /// Go sample's own conversion is compared with it in stage 4B
-/// (docs/convert-go.md). Every other sample must have one.
-const WITHOUT_REFERENCE: &[&str] = &["go/invstock"];
+/// (docs/convert-go.md). The partial conversion sample has a reference
+/// core instead (`reference-partial/`, tests/partial_py.rs). Every other
+/// sample must have one.
+const WITHOUT_REFERENCE: &[&str] = &["go/invstock", "python/dupfind"];
 
 /// `samples/<lang>/<name>` folders, sorted.
 fn sample_dirs() -> Vec<PathBuf> {
@@ -85,7 +87,9 @@ fn there_is_one_sample_per_language() {
                 .into_owned()
         })
         .collect();
-    assert_eq!(langs, ["c", "go", "python", "ts"]);
+    // One whole-conversion sample per language, plus python/dupfind for
+    // stage 5's partial conversion (docs/partial.md).
+    assert_eq!(langs, ["c", "go", "python", "python", "ts"]);
 }
 
 #[test]

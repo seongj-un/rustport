@@ -1,0 +1,10 @@
+# The functions dupfind's reference partial conversion moves to Rust
+# (docs/partial.md). Give this file to `rustport convert --partial`.
+# Moved with them (they call these):
+#   textcore.py:edit_distance
+functions = [
+    "textcore.py:near_pairs",
+    "textcore.py:group_pairs",
+    "textcore.py:fingerprint",
+    "textcore.py:normalize",
+]

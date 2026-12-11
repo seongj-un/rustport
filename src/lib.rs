@@ -41,6 +41,7 @@ pub mod ir;
 pub mod lang;
 pub mod llm;
 pub mod outcome;
+pub mod partial;
 pub mod sample;
 pub mod sandbox;
 pub mod skeleton;

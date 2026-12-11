@@ -288,7 +288,7 @@ fn cargo_env(tmp: &Path) -> Vec<(OsString, OsString)> {
 
 /// `cargo <args>` run in `cwd` with the clean cargo environment, the build
 /// resource limits and `confine`.
-fn cargo_spec(
+pub(crate) fn cargo_spec(
     args: Vec<OsString>,
     cwd: &Path,
     tmp: &Path,
@@ -309,7 +309,7 @@ fn cargo_spec(
 }
 
 /// Runs a cargo step and turns a failure into an error with cargo's output.
-fn cargo_step(spec: &Spec, what: &str) -> Result<(), Error> {
+pub(crate) fn cargo_step(spec: &Spec, what: &str) -> Result<(), Error> {
     let output = exec::run(spec)
         .map_err(|e| Error::failed(format!("{what}이(가) 끝나지 않았습니다: {e}")))?;
     if output.status.success() {
@@ -325,7 +325,7 @@ fn cargo_step(spec: &Spec, what: &str) -> Result<(), Error> {
 /// Adds an empty `[workspace]` table to the copied manifest when it has
 /// none, so cargo treats the copy as its own workspace root instead of
 /// looking for a workspace `Cargo.toml` in the folders above it.
-fn make_workspace_root(manifest: &Path) -> Result<(), Error> {
+pub(crate) fn make_workspace_root(manifest: &Path) -> Result<(), Error> {
     let text = sample::read_toml(manifest, "Cargo.toml").map_err(|e| Error::failed(e.message()))?;
     let table: toml::Table = sample::parse_toml(manifest, &text, "Cargo.toml")
         .map_err(|e| Error::failed(e.message()))?;

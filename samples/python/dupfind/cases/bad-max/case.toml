@@ -1,0 +1,2 @@
+# A negative distance: near_pairs raises ValueError, the route answers 400.
+args = ["names.txt", "--max", "-1"]

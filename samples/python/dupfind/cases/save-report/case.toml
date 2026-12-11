@@ -1,0 +1,2 @@
+# The answer goes to a file (report.json) and stdout says so.
+args = ["names.txt", "--save", "report.json"]

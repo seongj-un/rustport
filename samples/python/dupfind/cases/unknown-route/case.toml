@@ -1,0 +1,2 @@
+# No such route: 404, exit 2.
+args = ["names.txt", "--route", "/nope"]

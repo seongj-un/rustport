@@ -1,0 +1,2 @@
+# The names file is not there: a message on stderr, exit 1.
+args = ["missing.txt"]

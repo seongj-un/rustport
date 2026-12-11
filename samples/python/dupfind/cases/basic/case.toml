@@ -1,0 +1,2 @@
+# Pairs within 2 edits (the default), Hangul and spacing included.
+args = ["names.txt"]

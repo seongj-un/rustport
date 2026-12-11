@@ -1,0 +1,1935 @@
+//! Stage 5A-py (docs/partial.md): `suggest`, `convert --partial` and
+//! `compare --partial` on the dupfind sample with its hand-written
+//! reference core, what they refuse, and the worst shapes of 2000 read in
+//! time. No model call.
+
+mod common;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use common::*;
+use serde_json::Value;
+
+fn dupfind() -> PathBuf {
+    repo().join("samples/python/dupfind")
+}
+
+fn run_json(out: &std::process::Output, what: &str) -> Value {
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{what}:\n{}{}",
+        stdout_text(out),
+        stderr_text(out)
+    );
+    serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("{what}: {e}\n{}", stdout_text(out)))
+}
+
+/// `rustport suggest <project> --json`, the JSON file kept out of the
+/// repository.
+fn suggest(project: &Path, lang: bool, out_dir: &Path) -> Value {
+    let mut run = rustport();
+    run.arg("suggest").arg(project);
+    if lang {
+        run.args(["--lang", "python"]);
+    }
+    let out = run
+        .arg("--out")
+        .arg(out_dir.join("suggest.json"))
+        .arg("--json")
+        .output()
+        .unwrap();
+    run_json(&out, &format!("suggest {}", project.display()))
+}
+
+fn entry<'a>(report: &'a Value, id: &str) -> &'a Value {
+    report["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .chain(report["excluded"].as_array().unwrap())
+        .find(|e| e["id"] == id)
+        .unwrap_or_else(|| panic!("{id} is not in the report"))
+}
+
+fn codes(entry: &Value) -> Vec<String> {
+    entry["reasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["code"].as_str().unwrap().to_string())
+        .collect()
+}
+
+fn details(entry: &Value) -> String {
+    entry["reasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["detail"].as_str().unwrap())
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// The profile puts the computing core first; every function left out
+/// says why, and the class and method reasons name the next PR.
+#[test]
+fn suggest_ranks_the_core_first_and_says_why_the_rest_stay() {
+    let dir = tempfile::tempdir().unwrap();
+    let before = tree(&dupfind());
+    let report = suggest(&dupfind(), false, dir.path());
+    assert_eq!(tree(&dupfind()), before, "suggest changed the sample");
+    assert_eq!(report["boundary_cost_us"], 1.0);
+    assert_eq!(report["profiled_cases"], 15);
+    let top: Vec<&str> = report["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .take(3)
+        .map(|c| c["id"].as_str().unwrap())
+        .collect();
+    for core in ["textcore.py:near_pairs", "textcore.py:edit_distance"] {
+        assert!(top.contains(&core), "{core} not in the top 3: {top:?}");
+    }
+    let near = entry(&report, "textcore.py:near_pairs");
+    assert_eq!(near["rank"], 1, "{near}");
+    assert_eq!(near["bundle_size"], 2);
+    assert_eq!(near["bundle_complete"], true);
+    for (id, code) in [
+        ("handlers.py:stamp", "nondeterministic"),
+        ("textcore.py:cached_normalize", "state"),
+        ("textcore.py:sort_names", "mutates_args"),
+        ("textcore.py:fingerprint", "int_range"),
+        ("main.py:main", "io"),
+        ("handlers.py:dupes", "project_class"),
+        ("minifw.py:Request.param", "method"),
+        ("minifw.py:App.handle", "state"),
+    ] {
+        let e = entry(&report, id);
+        assert!(codes(e).iter().any(|c| c == code), "{id}: {e}");
+    }
+    for id in ["handlers.py:dupes", "minifw.py:Request.param"] {
+        let text = details(entry(&report, id));
+        assert!(text.contains("5A-py2"), "{id}: {text}");
+    }
+    // A method changing its own object does not change an argument.
+    assert!(
+        !codes(entry(&report, "minifw.py:App.__init__"))
+            .iter()
+            .any(|c| c == "mutates_args")
+    );
+    // main.py runs only under `if __name__ == "__main__":`.
+    for list in ["candidates", "excluded"] {
+        for e in report[list].as_array().unwrap() {
+            assert!(!codes(e).iter().any(|c| c == "entry_script"), "{e}");
+        }
+    }
+}
+
+/// suggest checks the arguments at run time (Hermes-Jun's review round 2
+/// of PR #84): a function changing its argument through another name, which
+/// the static facts do not see, and its caller, whose argument changes
+/// too, are left out with `mutates_args` from the cases' run; the rest of
+/// dupfind stays as it was.
+#[test]
+fn suggest_checks_at_run_time_whether_a_call_changed_its_arguments() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("dupfind");
+    for (rel, bytes) in tree(&dupfind()) {
+        let path = project.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+    let core = project.join("src/textcore.py");
+    let mut text = fs::read_to_string(&core).unwrap();
+    text.push_str("\n\ndef tally(names: list[str]) -> int:\n    \"\"\"Counts the names, through another name for the list.\"\"\"\n    seen = names\n    seen.append(\"\")\n    return len(seen) - 1\n\n\ndef count_all(names: list[str]) -> int:\n    return tally(names)\n");
+    fs::write(&core, text).unwrap();
+    let handlers = project.join("src/handlers.py");
+    let text = fs::read_to_string(&handlers)
+        .unwrap()
+        .replace(
+            "from textcore import fingerprint, group_pairs, near_pairs",
+            "from textcore import count_all, fingerprint, group_pairs, near_pairs",
+        )
+        .replace(
+            "    max_distance = int(request.param(\"max\", \"2\"))\n",
+            "    count_all(list(names))\n    max_distance = int(request.param(\"max\", \"2\"))\n",
+        );
+    assert!(text.contains("count_all(list(names))"));
+    fs::write(&handlers, text).unwrap();
+    let report = suggest(&project, false, dir.path());
+    for id in ["textcore.py:tally", "textcore.py:count_all"] {
+        let found = entry(&report, id);
+        assert!(
+            details(found).contains("케이스를 실행해 보니") && details(found).contains("names"),
+            "{id}: {found}"
+        );
+    }
+    let near = entry(&report, "textcore.py:near_pairs");
+    assert_eq!(near["rank"], 1, "{near}");
+}
+
+/// suggest leaves out a function no call of whose cases would cross the
+/// boundary (Momus's third review of PR #84: `float` parameters given
+/// `int`s, as JSON's `50` reads, went back to the original on every call,
+/// and compare failed a core with nothing to fix). One call that crosses
+/// keeps it; the rest of dupfind stays as it was.
+#[test]
+fn suggest_leaves_out_functions_no_call_could_cross_into() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("dupfind");
+    for (rel, bytes) in tree(&dupfind()) {
+        let path = project.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+    let core = project.join("src/textcore.py");
+    let mut text = fs::read_to_string(&core).unwrap();
+    text.push_str("\n\ndef area(w: float, h: float) -> float:\n    return w * h\n\n\ndef mean(xs: list[float]) -> float:\n    return sum(xs) / len(xs) if xs else 0.0\n\n\ndef twice(x: float) -> float:\n    return x * 2\n");
+    fs::write(&core, text).unwrap();
+    let handlers = project.join("src/handlers.py");
+    let text = fs::read_to_string(&handlers)
+        .unwrap()
+        .replace(
+            "from textcore import fingerprint, group_pairs, near_pairs",
+            "from textcore import area, fingerprint, group_pairs, mean, near_pairs, twice",
+        )
+        .replace(
+            "    max_distance = int(request.param(\"max\", \"2\"))\n",
+            "    area(3, 4)\n    mean([1, 2, 3, 6])\n    twice(2)\n    twice(2.5)\n    max_distance = int(request.param(\"max\", \"2\"))\n",
+        );
+    assert!(text.contains("twice(2.5)"));
+    fs::write(&handlers, text).unwrap();
+    let report = suggest(&project, false, dir.path());
+    let area = entry(&report, "textcore.py:area");
+    assert_eq!(codes(area), ["arg_types"], "{area}");
+    assert!(
+        details(area).contains("매개변수 w (core f64, 케이스의 값 int)"),
+        "{area}"
+    );
+    let mean = entry(&report, "textcore.py:mean");
+    assert_eq!(codes(mean), ["arg_types"], "{mean}");
+    assert!(details(mean).contains("list[int]"), "{mean}");
+    let twice = entry(&report, "textcore.py:twice");
+    assert!(twice["reasons"].as_array().unwrap().is_empty(), "{twice}");
+    let near = entry(&report, "textcore.py:near_pairs");
+    assert_eq!(near["rank"], 1, "{near}");
+}
+
+/// `ints` writes the types of each function's arguments as the bind crate
+/// converts them (Momus's third review of PR #84): exact types, a
+/// container by its items' distinct types, one combination per call
+/// shape. suggest reads them against the core signature.
+#[test]
+fn ints_writes_the_argument_types_of_each_call() {
+    let script = "def area(w: float, h: float) -> float:\n    return w * h\n\n\ndef mix(xs, d, t):\n    return len(xs)\n\n\narea(3, 4)\narea(3, 4)\narea(1.5, 2)\nmix([1, 2.5, True], {\"a\": [1]}, (1, \"x\"))\nmix((1,) * 10, {}, None)\n";
+    let dir = tempfile::tempdir().unwrap();
+    write(&dir.path().join("src/main.py"), script);
+    let out = Run::new("python3")
+        .args(["-I", "-B"])
+        .arg(repo().join("frontends/python/partial_hooks.py"))
+        .arg("ints")
+        .arg(dir.path().join("src"))
+        .arg("record.json")
+        .arg("-")
+        .arg(dir.path().join("src/main.py"))
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    let record: Value =
+        serde_json::from_slice(&fs::read(dir.path().join("record.json")).unwrap()).unwrap();
+    assert_eq!(
+        record["types"]["main.py:1"],
+        serde_json::json!({"calls": 3, "combos": [["float", "int"], ["int", "int"]]})
+    );
+    assert_eq!(
+        record["types"]["main.py:5"],
+        serde_json::json!({"calls": 2, "combos": [
+            [["list", ["bool", "float", "int"]], ["dict", ["str"], [["list", ["int"]]]], ["tuple", ["int", "str"]]],
+            [["tuple*", ["int"]], ["dict", [], []], "none"],
+        ]})
+    );
+}
+
+/// The capture checks each recorded call's arguments when it ends, and
+/// the function comparison counts a call that changed one
+/// (`args_changed`, a failure in compare): the core would change a copy.
+#[test]
+fn the_capture_records_calls_that_changed_their_arguments() {
+    let calc = "def tally(names: list[str]) -> int:\n    seen = names\n    seen.append(\"\")\n    return len(seen)\n\n\ndef total(xs: list[int]) -> int:\n    ys = xs\n    ys = sorted(ys)\n    return sum(ys)\n";
+    let main = "import calc\n\nprint(calc.tally([\"a\"]), calc.total([3, 1]))\n";
+    let (dir, original, linked) = link_with_stand_in(
+        &[("calc.py", calc), ("main.py", main)],
+        serde_json::json!([
+            {"id": "calc.py:tally", "name": "tally", "params": ["names"], "keyword_only": []},
+            {"id": "calc.py:total", "name": "total", "params": ["xs"], "keyword_only": []},
+        ]),
+        "def tally(names):\n    return (0, len(names) + 1)\n\n\ndef total(xs):\n    return (0, sum(xs))\n",
+    );
+    assert_eq!(original, "exit Some(0)\n2 4\n");
+    assert_eq!(linked, original);
+    let out = Run::new("python3")
+        .args(["-I", "-B"])
+        .arg(repo().join("frontends/python/partial_hooks.py"))
+        .arg("capture")
+        .arg(dir.path().join("src"))
+        .arg("record.json")
+        .arg("calc.py:tally,calc.py:total")
+        .arg(dir.path().join("src/main.py"))
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    let record: Value =
+        serde_json::from_slice(&fs::read(dir.path().join("record.json")).unwrap()).unwrap();
+    let calls = &record["calls"];
+    assert_eq!(
+        calls["calc.py:tally"][0]["mutated"],
+        serde_json::json!(["names"]),
+        "{calls}"
+    );
+    // `ys = sorted(ys)` rebinds a local: the caller's list is unchanged.
+    assert!(
+        calls["calc.py:total"][0].get("mutated").is_none(),
+        "{calls}"
+    );
+    let given = serde_json::json!({"calls": calls, "keyword_only": {}});
+    let tally = function_report(dir.path(), given.clone(), "calc.py:tally");
+    assert_eq!(tally["args_changed"], 1, "{tally}");
+    assert_eq!(
+        tally["args_changed_shown"][0]["changed"],
+        serde_json::json!(["names"])
+    );
+    let total = function_report(dir.path(), given, "calc.py:total");
+    assert_eq!(total["args_changed"], 0, "{total}");
+}
+
+/// The run-time checks in time (review round 2): `ints` on a function
+/// called 2000 times with a list of 2000 items and on 2000 functions
+/// called once each with it is 2000 * 2000 values to walk. The hooks stop
+/// at MAX_CHECKED_VALUES (4 million) and say so (`stopped`), so the run
+/// stays linear in the program; what was checked before still counts (the
+/// function changing its list, called first). The argument types (review
+/// round 3) walk inside the same limit; a list of 2000 items of many
+/// shapes writes each distinct shape once.
+#[test]
+fn the_argument_check_of_2000_calls_runs_in_time() {
+    let n = 2000;
+    let dir = tempfile::tempdir().unwrap();
+    let mut script = String::from("def same(xs: list[int]) -> int:\n    return len(xs)\n\n\n");
+    for i in 0..n {
+        script.push_str(&format!(
+            "def f{i}(xs: list[int]) -> int:\n    return xs[0] + {i}\n\n\n"
+        ));
+    }
+    script.push_str("def grows(xs: list[int]) -> int:\n    xs.append(0)\n    return len(xs)\n\n\n");
+    script.push_str("def mixed(xs: list) -> int:\n    return len(xs)\n\n\n");
+    script.push_str(&format!(
+        "grows([1, 2])\nmixed([tuple(range(i % 8)) for i in range({n})] + [{{str(i): [i]}} for i in range({n})])\nXS = list(range({n}))\nfor _ in range({n}):\n    same(XS)\n"
+    ));
+    for i in 0..n {
+        script.push_str(&format!("f{i}(XS)\n"));
+    }
+    write(&dir.path().join("src/main.py"), &script);
+    let started = Instant::now();
+    let out = Run::new("python3")
+        .args(["-I", "-B"])
+        .arg(repo().join("frontends/python/partial_hooks.py"))
+        .arg("ints")
+        .arg(dir.path().join("src"))
+        .arg("record.json")
+        .arg("-")
+        .arg(dir.path().join("src/main.py"))
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    let took = started.elapsed();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    assert!(took.as_secs() < 60, "{took:?}");
+    let record: Value =
+        serde_json::from_slice(&fs::read(dir.path().join("record.json")).unwrap()).unwrap();
+    let grows_line = script
+        .lines()
+        .position(|l| l.starts_with("def grows"))
+        .unwrap()
+        + 1;
+    assert_eq!(
+        record["mutated"],
+        serde_json::json!({format!("main.py:{grows_line}"): ["xs"]})
+    );
+    assert_eq!(record["stopped"], true);
+    let mixed = &record["types"][format!("main.py:{}", grows_line + 5)];
+    assert_eq!(mixed["calls"], 1, "{mixed}");
+    // Tuples of 0 to 6 items, of 7 (any length), and one dict shape.
+    let items = mixed["combos"][0][0][1].as_array().unwrap();
+    assert_eq!(items.len(), 9, "{mixed}");
+}
+
+/// Which top-level code runs the program when a module is imported, as
+/// `partial_facts.py` reports it (review round 3): an expression
+/// statement, a loop, `with`, `raise`; an assignment only when it calls a
+/// project function or class or reads, writes or ends the program (also
+/// inside an `if` or a `try`). Not imports, definitions, plain values, a
+/// `try` of imports, the `__main__` guard either way round, or harmless
+/// calls at the top of a script (`logging.getLogger(__name__)`, Momus's
+/// third review of PR #84; `re.compile`, a parser built but not run).
+#[test]
+fn facts_report_modules_that_run_code_at_import() {
+    let dir = tempfile::tempdir().unwrap();
+    let quiet = "\"\"\"Doc.\"\"\"\nimport argparse\nimport logging\nimport re\nimport sys\nfrom collections import namedtuple\n\ntry:\n    import tomllib\nexcept ImportError:\n    tomllib = None\nLIMIT = 3\nNAMES: list[str] = [\"a\"]\nlog = logging.getLogger(__name__)\nWORD = re.compile(r\"\\w+\")\nPARSER = argparse.ArgumentParser(prog=\"x\")\nPair = namedtuple(\"Pair\", \"a b\")\nSIZES = {k: len(k) for k in NAMES}\n\n\ndef main() -> int:\n    return 0\n\n\nif __name__ == \"__main__\":\n    sys.exit(main())\nif \"__main__\" == __name__:\n    main()\n";
+    write(&dir.path().join("src/quiet.py"), quiet);
+    write(
+        &dir.path().join("src/calls_project.py"),
+        "import logging\n\nlog = logging.getLogger(__name__)\n\n\ndef load() -> int:\n    return 1\n\n\nVALUE = load()\n",
+    );
+    write(
+        &dir.path().join("src/reads.py"),
+        "from pathlib import Path\n\nTEXT = Path(\"x\").read_text()\n",
+    );
+    write(
+        &dir.path().join("src/ends.py"),
+        "from sys import exit as bye\n\nCODE = bye(0)\n",
+    );
+    write(
+        &dir.path().join("src/withs.py"),
+        "import contextlib\n\nwith contextlib.suppress(Exception):\n    pass\n",
+    );
+    write(
+        &dir.path().join("src/raises.py"),
+        "LIMIT = 3\nraise SystemExit(LIMIT)\n",
+    );
+    write(
+        &dir.path().join("src/guard_else.py"),
+        "def main() -> int:\n    return 0\n\n\nif __name__ == \"__main__\":\n    main()\nelse:\n    main()\n",
+    );
+    write(
+        &dir.path().join("src/runs.py"),
+        "import sys\n\n\ndef main() -> int:\n    return 0\n\n\nsys.exit(main())\n",
+    );
+    write(
+        &dir.path().join("src/assigns.py"),
+        "import argparse\n\nARGS = argparse.ArgumentParser().parse_args()\n",
+    );
+    write(
+        &dir.path().join("src/loops.py"),
+        "X = 1\nfor i in range(3):\n    pass\n",
+    );
+    write(
+        &dir.path().join("src/guarded_else.py"),
+        "import sys\n\nif sys.platform == \"x\":\n    pass\nelse:\n    print(\"hi\")\n",
+    );
+    let out = Run::new("python3")
+        .args(["-I", "-B"])
+        .arg(repo().join("frontends/python/partial_facts.py"))
+        .arg(dir.path().join("src"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    let facts: Value = serde_json::from_str(&stdout_text(&out)).unwrap();
+    assert_eq!(
+        facts["runs_at_import"],
+        serde_json::json!({
+            "assigns.py": 3,
+            "calls_project.py": 10,
+            "ends.py": 3,
+            "guard_else.py": 8,
+            "guarded_else.py": 6,
+            "loops.py": 2,
+            "raises.py": 2,
+            "reads.py": 3,
+            "runs.py": 8,
+            "withs.py": 3,
+        })
+    );
+}
+
+/// A function of the entry script (Momus's second review of PR #84): an
+/// exception class it defines is recorded under the script's module name
+/// (`main.BadInput`, as the comparison imports it), not `__main__`, so a
+/// right conversion is the same; a script that runs code at import is
+/// reported by the comparison, not read as an empty answer.
+#[test]
+fn an_entry_script_exception_is_named_after_the_script() {
+    let main = r#"import sys
+
+
+class BadInput(ValueError):
+    pass
+
+
+def check(s: str) -> int:
+    if not s.isdigit():
+        raise BadInput(f"not a number: {s}")
+    return int(s)
+
+
+def main() -> int:
+    for s in sys.argv[1:]:
+        try:
+            print(check(s))
+        except BadInput as e:
+            print("bad", e)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    write(&dir.path().join("src/main.py"), main);
+    write(&dir.path().join("linked/main.py"), main);
+    let out = Run::new("python3")
+        .args(["-I", "-B"])
+        .arg(repo().join("frontends/python/partial_hooks.py"))
+        .arg("capture")
+        .arg(dir.path().join("src"))
+        .arg("record.json")
+        .arg("main.py:check")
+        .arg(dir.path().join("src/main.py"))
+        .args(["12", "x"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    assert_eq!(stdout_text(&out), "12\nbad not a number: x\n");
+    let record: Value =
+        serde_json::from_slice(&fs::read(dir.path().join("record.json")).unwrap()).unwrap();
+    let calls = record["calls"]["main.py:check"].clone();
+    assert_eq!(calls[1]["raised"][0], "main.BadInput", "{calls}");
+    let plan = dir.path().join("plan.json");
+    fs::write(
+        &plan,
+        serde_json::json!({"modules": [{
+            "file": "main.py",
+            "extension": "_rustport_main",
+            "functions": [{"id": "main.py:check", "name": "check", "params": ["s"], "keyword_only": []}],
+        }]})
+        .to_string(),
+    )
+    .unwrap();
+    let out = Run::new("python3")
+        .args(["-I", "-B"])
+        .arg(repo().join("frontends/python/partial_link.py"))
+        .arg(dir.path().join("linked"))
+        .arg(&plan)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    write(
+        &dir.path().join("linked/_rustport_main.py"),
+        "def check(s):\n    if s.isdigit():\n        return (0, int(s))\n    return (1, (\"main.BadInput\", \"not a number: \" + s))\n",
+    );
+    let given = serde_json::json!({"calls": {"main.py:check": calls}, "keyword_only": {}});
+    let report = function_report(dir.path(), given.clone(), "main.py:check");
+    assert_eq!(report["same"], 2, "{report}");
+    assert_eq!(report["different"], 0, "{report}");
+    assert_eq!(report["original_differs"], 0, "{report}");
+    // The same script running its program at import.
+    let linked = dir.path().join("linked/main.py");
+    let text = fs::read_to_string(&linked).unwrap();
+    fs::write(
+        &linked,
+        text.replace("if __name__ == \"__main__\":\n    ", ""),
+    )
+    .unwrap();
+    let report = function_report(dir.path(), given, "main.py:check");
+    let error = report["error"].as_str().unwrap_or_default();
+    assert!(error.contains("SystemExit"), "{report}");
+}
+
+/// suggest and convert --partial leave out the functions of an entry
+/// script that runs its program at import (the comparison imports it).
+#[test]
+fn an_entry_script_running_at_import_is_left_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("dupfind");
+    for (rel, bytes) in tree(&dupfind()) {
+        let path = project.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+    let main = project.join("src/main.py");
+    let text = fs::read_to_string(&main).unwrap().replace(
+        "if __name__ == \"__main__\":\n    sys.exit(main())\n",
+        "def ratio(a: int, b: int) -> float:\n    return a / b\n\n\nsys.exit(main())\n",
+    );
+    assert!(text.contains("\nsys.exit(main())\n"));
+    fs::write(&main, text).unwrap();
+    let report = suggest(&project, false, dir.path());
+    let found = entry(&report, "main.py:ratio");
+    assert!(
+        codes(found).contains(&"entry_script".to_string()),
+        "{found}"
+    );
+    assert!(details(found).contains("main.py:"), "{found}");
+    let out = rustport()
+        .arg("convert")
+        .arg(&project)
+        .args(["--partial", "main.py:ratio", "--skeleton-only", "--out"])
+        .arg(dir.path().join("out"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{}", stderr_text(&out));
+    assert!(
+        stderr_text(&out).contains("진입 스크립트"),
+        "{}",
+        stderr_text(&out)
+    );
+}
+
+/// What `convert --partial` refuses before writing anything.
+#[test]
+fn convert_partial_refuses_what_cannot_move() {
+    let dir = tempfile::tempdir().unwrap();
+    let out_dir = dir.path().join("out");
+    let run = |args: &[&str]| {
+        rustport()
+            .arg("convert")
+            .arg(dupfind())
+            .args(args)
+            .arg("--out")
+            .arg(&out_dir)
+            .output()
+            .unwrap()
+    };
+    let out = run(&["--partial", "textcore.py:near_pairs"]);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr_text(&out));
+    assert!(stderr_text(&out).contains("--skeleton-only"));
+    let out = run(&[
+        "--partial",
+        "textcore.py:cached_normalize",
+        "--skeleton-only",
+    ]);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr_text(&out));
+    let text = stderr_text(&out);
+    assert!(
+        text.contains("옮길 수 없는 함수") && text.contains("_NORMALIZED"),
+        "{text}"
+    );
+    let out = run(&["--partial", "minifw.py:Request.param", "--skeleton-only"]);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr_text(&out));
+    assert!(!out_dir.exists(), "a refused convert wrote {out_dir:?}");
+
+    let out = rustport()
+        .arg("compare")
+        .arg(dupfind())
+        .arg("--partial")
+        .arg(dir.path())
+        .arg("--rust")
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{}", stderr_text(&out));
+}
+
+fn compare_partial(out_dir: &Path) -> std::process::Output {
+    rustport()
+        .arg("compare")
+        .arg(dupfind())
+        .arg("--partial")
+        .arg(out_dir)
+        .arg("--json")
+        .arg("--target-dir")
+        .arg(shared_target("partial"))
+        .output()
+        .unwrap()
+}
+
+/// The reference selection converted (skeleton), its core filled with
+/// `reference-partial/core/src/textcore.rs`, then compared: every case
+/// passes, the calls that cannot cross go back to Python and are counted
+/// by reason, and the function comparison finds no difference. The
+/// folder's linked copy is not what runs; a changed bind crate, `unsafe`
+/// in the core or a plan the rules would not write stops before the build.
+#[test]
+fn the_reference_partial_conversion_passes_every_case() {
+    let dir = tempfile::tempdir().unwrap();
+    let out_dir = dir.path().join("out");
+    let before = tree(&dupfind());
+    let out = rustport()
+        .arg("convert")
+        .arg(dupfind())
+        .arg("--partial")
+        .arg(dupfind().join("reference-partial/rustport-partial.toml"))
+        .arg("--skeleton-only")
+        .arg("--out")
+        .arg(&out_dir)
+        .arg("--target-dir")
+        .arg(shared_target("partial"))
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}{}",
+        stdout_text(&out),
+        stderr_text(&out)
+    );
+    for part in [
+        "core/src/lib.rs",
+        "core/src/textcore.rs",
+        "bind/Cargo.toml",
+        "bind/src/lib.rs",
+        "python/textcore.py",
+        "rustport-partial.json",
+        "rustport-partial.toml",
+    ] {
+        assert!(out_dir.join(part).is_file(), "{part}");
+    }
+    let lib = fs::read_to_string(out_dir.join("core/src/lib.rs")).unwrap();
+    assert!(lib.contains("#![forbid(unsafe_code)]"));
+    let plan: Value =
+        serde_json::from_slice(&fs::read(out_dir.join("rustport-partial.json")).unwrap()).unwrap();
+    assert_eq!(
+        plan["bundle"],
+        serde_json::json!([
+            "textcore.py:edit_distance",
+            "textcore.py:fingerprint",
+            "textcore.py:group_pairs",
+            "textcore.py:near_pairs",
+            "textcore.py:normalize"
+        ])
+    );
+    fs::copy(
+        dupfind().join("reference-partial/core/src/textcore.rs"),
+        out_dir.join("core/src/textcore.rs"),
+    )
+    .unwrap();
+    // The folder's linked copy is for reading only: compare links the
+    // sample's own source again.
+    fs::write(
+        out_dir.join("python/textcore.py"),
+        "raise SystemExit('the folder copy ran')\n",
+    )
+    .unwrap();
+
+    let out = compare_partial(&out_dir);
+    let report = run_json(&out, "compare --partial");
+    let cases = report["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 15);
+    assert_eq!(report["passed"], 15, "{report}");
+    assert_eq!(
+        report["fallback_reasons"],
+        serde_json::json!({"exception": 2, "int-range": 1, "type": 5})
+    );
+    let case = |name: &str| cases.iter().find(|c| c["name"] == name).unwrap();
+    // The product passes i64, the value does not: the core computes it.
+    assert_eq!(
+        case("fingerprint-near-limit")["fallbacks"],
+        serde_json::json!({})
+    );
+    // The core's ValueError goes back to the original, which raises its own.
+    assert_eq!(
+        case("bad-max")["fallbacks"],
+        serde_json::json!({"textcore.py:near_pairs": {"exception": 1}})
+    );
+    assert_eq!(
+        case("fingerprint-zero-modulus")["fallbacks"],
+        serde_json::json!({"textcore.py:fingerprint": {"exception": 1}})
+    );
+    assert_eq!(
+        case("fingerprint-wide-modulus")["fallbacks"],
+        serde_json::json!({"textcore.py:fingerprint": {"int-range": 1}})
+    );
+    assert_eq!(
+        case("safe-text")["fallbacks"],
+        serde_json::json!({
+            "textcore.py:near_pairs": {"type": 1},
+            "textcore.py:normalize": {"type": 4}
+        })
+    );
+    // Every call that went back was judged, and none is the core's fault:
+    // the core's ValueError is the original's class, the int beyond i64
+    // never reached it, the `str` subclass did not cross.
+    assert_eq!(report["core_failed"], serde_json::json!({}), "{report}");
+    for c in cases {
+        assert_eq!(c["core_failed"], serde_json::json!({}), "{c}");
+    }
+    let functions = report["functions"].as_object().unwrap();
+    assert_eq!(functions.len(), 4);
+    for (id, f) in functions {
+        assert_eq!(f["different"], 0, "{id}: {f}");
+        assert_eq!(f["core_failed"], 0, "{id}: {f}");
+        assert_eq!(f["original_differs"], 0, "{id}: {f}");
+        assert_eq!(f["args_changed"], 0, "{id}: {f}");
+        assert!(f["same"].as_u64().unwrap() > 0, "{id}: {f}");
+        assert!(f["bench"]["rust_us"].as_f64().unwrap() > 0.0, "{id}: {f}");
+    }
+    // The modulus beyond i64 never reaches the core: shown, not a failure.
+    assert_eq!(functions["textcore.py:fingerprint"]["core_int_range"], 1);
+    assert!(out_dir.join("rustport-partial-report.json").is_file());
+
+    // The same core wrong in two ways a model may write it (Momus's and
+    // Argus's second and third reviews of PR #84): `fingerprint` with
+    // plain i64 arithmetic, whose product passes i64 and panics (overflow
+    // checks on), and `near_pairs` keeping a state, panicking on a first
+    // call and answering an empty list on the next. Every case still
+    // prints what the original prints, since those calls go back to it;
+    // the linking code judges each of them a core failure there, so the
+    // cases fail, and the function comparison fails both functions too.
+    let reference =
+        fs::read_to_string(dupfind().join("reference-partial/core/src/textcore.rs")).unwrap();
+    let plain = reference.replace(
+        "    let value = (i128::from(h) * 131 + i128::from(x)).rem_euclid(i128::from(modulus));\n    i64::try_from(value).expect(\"below the modulus\")\n",
+        "    py::modulo(h * 131 + x, modulus).expect(\"modulus is positive\")\n",
+    );
+    let wrong = plain.replace(
+        "    let keys: Vec<String> = names.iter().map(|n| normalize(n)).collect();\n",
+        "    static FIRST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);\n    if !names.is_empty() {\n        if FIRST.swap(false, std::sync::atomic::Ordering::Relaxed) {\n            panic!(\"a first call\");\n        }\n        FIRST.store(true, std::sync::atomic::Ordering::Relaxed);\n        return Ok(Vec::new());\n    }\n    let keys: Vec<String> = names.iter().map(|n| normalize(n)).collect();\n",
+    );
+    assert!(plain != reference && wrong != plain);
+    fs::write(out_dir.join("core/src/textcore.rs"), &wrong).unwrap();
+    let out = compare_partial(&out_dir);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr_text(&out));
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let cases = report["cases"].as_array().unwrap();
+    let case = |name: &str| cases.iter().find(|c| c["name"] == name).unwrap();
+    let near_limit = case("fingerprint-near-limit");
+    assert_eq!(near_limit["status"], "fail", "{near_limit}");
+    assert_eq!(
+        near_limit["core_failed"],
+        serde_json::json!({"textcore.py:fingerprint": {"int-range": 1}})
+    );
+    assert!(
+        near_limit["mismatches"][0]
+            .as_str()
+            .unwrap()
+            .starts_with("core 실패 1번"),
+        "{near_limit}"
+    );
+    let basic = case("basic");
+    assert_eq!(basic["status"], "fail", "{basic}");
+    assert_eq!(
+        basic["core_failed"],
+        serde_json::json!({"textcore.py:near_pairs": {"panic": 1}})
+    );
+    // The wide modulus is beyond i64 already, the `str` subclass never
+    // crossed and the core's ValueError is the original's: not failures.
+    for name in ["fingerprint-wide-modulus", "safe-text", "bad-max"] {
+        assert_eq!(case(name)["core_failed"], serde_json::json!({}), "{name}");
+    }
+    assert!(
+        report["core_failed"]["panic"].as_u64().unwrap() > 0,
+        "{report}"
+    );
+    let fingerprint = &report["functions"]["textcore.py:fingerprint"];
+    assert_eq!(fingerprint["different"], 0, "{fingerprint}");
+    assert_eq!(fingerprint["core_int_range"], 2, "{fingerprint}");
+    assert_eq!(fingerprint["core_failed"], 1, "{fingerprint}");
+    assert_eq!(
+        fingerprint["core_failed_kinds"],
+        serde_json::json!({"int-range": 1})
+    );
+    // Each call: the linked one panics (judged by the linking code), the
+    // core alone then answers an empty list (judged against the value,
+    // wrong unless the original found no pair either).
+    let near = &report["functions"]["textcore.py:near_pairs"];
+    assert_eq!(near["different"], 0, "{near}");
+    let kinds = &near["core_failed_kinds"];
+    assert_eq!(near["core_failed"], kinds["panic"], "{near}");
+    assert!(
+        kinds["value"].as_u64().unwrap() > 0 && kinds["value"].as_u64() < kinds["panic"].as_u64(),
+        "{near}"
+    );
+    fs::write(out_dir.join("core/src/textcore.rs"), &reference).unwrap();
+
+    // Refusals before any build.
+    let refused = |what: &str, expect: &str| {
+        let out = compare_partial(&out_dir);
+        assert_eq!(out.status.code(), Some(1), "{what}: {}", stderr_text(&out));
+        assert!(
+            stderr_text(&out).contains(expect),
+            "{what}: {}",
+            stderr_text(&out)
+        );
+    };
+    let bind_lib = out_dir.join("bind/src/lib.rs");
+    let kept = fs::read_to_string(&bind_lib).unwrap();
+    fs::write(&bind_lib, format!("{kept}\n// changed\n")).unwrap();
+    refused("bind", "bind 크레이트가 규칙의 템플릿과 다릅니다");
+    fs::write(&bind_lib, &kept).unwrap();
+
+    let core = out_dir.join("core/src/textcore.rs");
+    let kept = fs::read_to_string(&core).unwrap();
+    fs::write(
+        &core,
+        format!("{kept}\npub fn raw(x: &[u8]) -> u8 {{ unsafe {{ *x.as_ptr() }} }}\n"),
+    )
+    .unwrap();
+    refused("unsafe", "core 크레이트를 빌드하지 않았습니다");
+    fs::write(&core, &kept).unwrap();
+
+    let plan_path = out_dir.join("rustport-partial.json");
+    let kept = fs::read_to_string(&plan_path).unwrap();
+    let mut changed: Value = serde_json::from_str(&kept).unwrap();
+    changed["functions"].as_array_mut().unwrap().pop();
+    fs::write(&plan_path, changed.to_string()).unwrap();
+    refused("plan", "규칙이 만드는 계획과 다릅니다");
+    fs::write(&plan_path, &kept).unwrap();
+
+    assert_eq!(tree(&dupfind()), before, "a run changed the sample");
+}
+
+/// The worst shapes of 2000 for `suggest`: a call chain (every bundle
+/// walks the rest, capped), the same chain ending in I/O (the reason
+/// spreads 2000 deep), one name called 2000 times and by 2000 functions,
+/// a chain of 2000 constants read 2000 times, a module attribute read and
+/// written 2000 times, 2000 functions of the same pattern, and the change
+/// lookups of the review fixes: one function with 2000 `heapq.heappush`
+/// calls and 2000 `+=` on its parameters, and 2000 functions changing one
+/// module list through `heapq` and reading it.
+#[test]
+fn suggest_reads_worst_shapes_of_2000_in_time() {
+    let n = 2000;
+    let dir = tempfile::tempdir().unwrap();
+    let mut chain = String::new();
+    let mut chain_io = String::new();
+    for i in 0..n - 1 {
+        let f = format!(
+            "def f{i}(x: int) -> int:\n    return f{}(x) + 1\n\n\n",
+            i + 1
+        );
+        chain.push_str(&f);
+        chain_io.push_str(&f);
+    }
+    chain.push_str(&format!("def f{}(x: int) -> int:\n    return x\n", n - 1));
+    chain_io.push_str(&format!(
+        "def f{}(x: int) -> int:\n    print(x)\n    return x\n",
+        n - 1
+    ));
+    let mut same_name = String::from(
+        "def helper(s: str) -> int:\n    return len(s)\n\n\ndef big(s: str) -> int:\n    t = 0\n",
+    );
+    for _ in 0..n {
+        same_name.push_str("    t = t + helper(s)\n");
+    }
+    same_name.push_str("    return t\n\n\n");
+    for i in 0..n {
+        same_name.push_str(&format!(
+            "def g{i}(s: str) -> int:\n    return helper(s) + {i}\n\n\n"
+        ));
+    }
+    let mut consts = String::from("C0 = 1\n");
+    for i in 1..n {
+        consts.push_str(&format!("C{i} = C{} + 1\n", i - 1));
+    }
+    consts.push_str("\n\ndef total() -> int:\n    t = 0\n");
+    for _ in 0..n {
+        consts.push_str(&format!("    t = t + C{}\n", n - 1));
+    }
+    consts.push_str("    return t\n");
+    let mut attrs = String::from("import cfg\n\n\ndef read() -> int:\n    t = 0\n");
+    for _ in 0..n {
+        attrs.push_str("    t = t + cfg.LIMITS['k']\n");
+    }
+    attrs.push_str("    return t\n\n\ndef bump() -> None:\n");
+    for i in 0..n {
+        attrs.push_str(&format!("    cfg.LIMITS['k'] = {i}\n"));
+    }
+    let mut pattern = String::new();
+    for i in 0..n {
+        pattern.push_str(&format!(
+            "def h{i}(s: str) -> int:\n    t = {i}\n    for c in s:\n        t = (t * 31 + ord(c)) % 1000003\n    return t\n\n\n"
+        ));
+    }
+    let mut changes = String::from(
+        "import heapq\n\nQUEUE: list[int] = []\n\n\ndef fill(xs: list[int], n: int) -> int:\n",
+    );
+    for i in 0..n {
+        changes.push_str(&format!("    heapq.heappush(xs, {i})\n    n += {i}\n"));
+    }
+    changes.push_str("    return n\n\n\n");
+    for i in 0..n {
+        changes.push_str(&format!(
+            "def q{i}() -> int:\n    heapq.heappush(QUEUE, {i})\n    return QUEUE[0]\n\n\n"
+        ));
+    }
+    // A chain of 2000 calls ending in a function that changes its
+    // argument: `mutates_args` spreads 2000 deep (review round 2).
+    let mut chain_mut = String::new();
+    for i in 0..n - 1 {
+        chain_mut.push_str(&format!(
+            "def m{i}(xs: list[int]) -> int:\n    return m{}(xs) + 1\n\n\n",
+            i + 1
+        ));
+    }
+    chain_mut.push_str(&format!(
+        "def m{}(xs: list[int]) -> int:\n    xs.append(1)\n    return len(xs)\n",
+        n - 1
+    ));
+    let shapes: [(&str, &[(&str, &str)]); 8] = [
+        ("chain", &[("main.py", &chain)]),
+        ("chain-io", &[("main.py", &chain_io)]),
+        ("same-name", &[("main.py", &same_name)]),
+        ("const-chain", &[("main.py", &consts)]),
+        (
+            "attr-repeat",
+            &[("main.py", &attrs), ("cfg.py", "LIMITS = {'k': 1}\n")],
+        ),
+        ("same-pattern", &[("main.py", &pattern)]),
+        ("changes", &[("main.py", &changes)]),
+        ("chain-mutates", &[("main.py", &chain_mut)]),
+    ];
+    for (name, files) in shapes {
+        let project = dir.path().join(name);
+        for (file, text) in files {
+            write(&project.join("src").join(file), text);
+        }
+        let started = Instant::now();
+        let report = suggest(&project, true, &project);
+        let took = started.elapsed();
+        assert!(took.as_secs() < 60, "{name}: {took:?}");
+        let candidates = report["candidates"].as_array().unwrap().len();
+        match name {
+            "chain" => {
+                assert_eq!(candidates, n);
+                let first = entry(&report, "main.py:f0");
+                assert_eq!(first["bundle_size"], 500);
+                assert_eq!(first["bundle_complete"], false);
+                let last_but = entry(&report, &format!("main.py:f{}", n - 3));
+                assert_eq!(last_but["bundle_size"], 2);
+                assert_eq!(last_but["bundle_complete"], true);
+            }
+            "chain-io" => {
+                assert_eq!(candidates, 0);
+                assert_eq!(codes(entry(&report, "main.py:f0")), ["bundle"]);
+            }
+            "same-name" => assert_eq!(candidates, n + 2),
+            "const-chain" => assert_eq!(candidates, 1),
+            "attr-repeat" => {
+                assert_eq!(candidates, 0);
+                for id in ["main.py:read", "main.py:bump"] {
+                    assert!(codes(entry(&report, id)).iter().any(|c| c == "state"));
+                }
+            }
+            "same-pattern" => assert_eq!(candidates, n),
+            "changes" => {
+                assert_eq!(candidates, 0);
+                assert!(
+                    codes(entry(&report, "main.py:fill")).contains(&"mutates_args".to_string())
+                );
+                assert!(codes(entry(&report, "main.py:q7")).contains(&"state".to_string()));
+            }
+            "chain-mutates" => {
+                // The skeleton also gives the chain `&mut` (`boundary`).
+                assert_eq!(candidates, 0);
+                assert!(codes(entry(&report, "main.py:m0")).contains(&"bundle".to_string()));
+                assert!(details(entry(&report, "main.py:m0")).contains("main.py:m1999"));
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+/// What `partial_facts.py` and the full conversion's analysis see changed
+/// (Momus's review of PR #84): `+=` and `|=` on a parameter (unless its
+/// annotation is immutable, `n += 1` on an `int`), a mutable default
+/// changed by `+=`, `heapq`/`bisect` functions changing their first
+/// argument (by module or imported by name), a module list changed by
+/// `heapq.heappush` and the functions reading it, and a module dict
+/// changed through another name (`table = REGISTRY`), which the skeleton
+/// makes shared state.
+#[test]
+fn suggest_sees_changes_through_operators_functions_and_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let calc = r#"import bisect
+import heapq
+from heapq import heappush
+
+QUEUE: list[int] = []
+REGISTRY: dict[str, int] = {}
+
+
+def aug_list(xs: list[int]) -> int:
+    xs += [0]
+    return len(xs)
+
+
+def aug_dict(d: dict[str, int]) -> int:
+    d |= {"a": 1}
+    return len(d)
+
+
+def aug_int(n: int) -> int:
+    n += 1
+    return n
+
+
+def heap_param(h: list[int], x: int) -> int:
+    heapq.heappush(h, x)
+    return h[0]
+
+
+def heap_from(h: list[int], x: int) -> int:
+    heappush(h, x)
+    return h[0]
+
+
+def insort_param(xs: list[int], x: int) -> int:
+    bisect.insort(xs, x)
+    return xs[0]
+
+
+def default_acc(x: int, acc: list[int] = []) -> int:
+    acc += [x]
+    return len(acc)
+
+
+def push_queue(x: int) -> int:
+    heapq.heappush(QUEUE, x)
+    return len(QUEUE)
+
+
+def queue_head() -> int:
+    return QUEUE[0]
+
+
+def register(name: str, value: int) -> int:
+    table = REGISTRY
+    table[name] = value
+    return len(table)
+
+
+def registered(name: str) -> int:
+    return REGISTRY[name]
+
+
+def total(xs: list[int]) -> int:
+    return sum(xs)
+
+
+def ids(xs: list[int]) -> tuple[int, ...]:
+    return tuple(xs)
+
+
+def by_name(xs: list[str]) -> dict[str, frozenset[str]]:
+    return {x: frozenset(x) for x in xs}
+
+
+def untyped_ids(xs: list[int]):
+    return tuple(xs)
+
+
+def pair(xs: list[int]) -> tuple[int, int]:
+    return (xs[0], xs[1])
+
+
+def calls_heap_param(h: list[int]) -> int:
+    heap_param(h, 5)
+    return len(h)
+
+
+def calls_aug_list(xs: list[int]) -> int:
+    return aug_list(xs) + 1
+
+
+def calls_calls(h: list[int]) -> int:
+    return calls_heap_param(h)
+
+
+def local_heap() -> int:
+    xs: list[int] = []
+    return heap_param(xs, 1)
+
+
+def calls_aug_int(n: int) -> int:
+    return aug_int(n) + 1
+"#;
+    write(&dir.path().join("src/calc.py"), calc);
+    write(
+        &dir.path().join("src/main.py"),
+        "import calc\n\nprint(calc.total([1, 2]))\n",
+    );
+    let report = suggest(dir.path(), true, dir.path());
+    for (name, code) in [
+        ("aug_list", "mutates_args"),
+        ("aug_dict", "mutates_args"),
+        ("heap_param", "mutates_args"),
+        ("heap_from", "mutates_args"),
+        ("insort_param", "mutates_args"),
+        ("default_acc", "mutates_args"),
+        ("push_queue", "state"),
+        ("queue_head", "state"),
+        ("register", "state"),
+        ("registered", "state"),
+        ("ids", "boundary"),
+        ("by_name", "boundary"),
+        ("untyped_ids", "boundary"),
+        // A function changing its argument spreads to its callers
+        // (Momus's second review of PR #84), also through another caller,
+        // and also to one handing it a local list (kept simple).
+        ("calls_heap_param", "bundle"),
+        ("calls_aug_list", "bundle"),
+        ("calls_calls", "bundle"),
+        ("local_heap", "bundle"),
+    ] {
+        let found = entry(&report, &format!("calc.py:{name}"));
+        assert!(codes(found).contains(&code.to_string()), "{name}: {found}");
+    }
+    let found = entry(&report, "calc.py:calls_heap_param");
+    assert!(details(found).contains("calc.py:heap_param"), "{found}");
+    assert!(
+        codes(entry(&report, "calc.py:calls_aug_int")).is_empty(),
+        "{}",
+        entry(&report, "calc.py:calls_aug_int")
+    );
+    // A `tuple[T, ...]` or `frozenset` return crosses back as a list or a
+    // set (Momus's review of PR #84); a fixed tuple stays a tuple.
+    for (name, shape) in [
+        ("ids", "tuple[T, ...]"),
+        ("by_name", "frozenset"),
+        ("untyped_ids", "tuple[T, ...]"),
+    ] {
+        let text = details(entry(&report, &format!("calc.py:{name}")));
+        assert!(
+            text.contains("다른 종류") && text.contains(shape),
+            "{name}: {text}"
+        );
+    }
+    let text = details(entry(&report, "calc.py:pair"));
+    assert!(!text.contains("다른 종류"), "pair: {text}");
+    for name in ["aug_int", "total"] {
+        let found = entry(&report, &format!("calc.py:{name}"));
+        let found_codes = codes(found);
+        assert!(
+            !found_codes.contains(&"mutates_args".to_string())
+                && !found_codes.contains(&"state".to_string()),
+            "{name}: {found}"
+        );
+    }
+}
+
+/// The project `files` (with a `main.py`) before and after
+/// `partial_link.py` links the functions of `calc.py` the plan names
+/// (`functions`, the plan's entries), beside `stand_in` as the extension
+/// module `_rustport_calc`: 5A has no core bodies, so a Python module
+/// answers each call with the status tuple the bind crate would give.
+/// Returns the folder (the linked copy is `linked/`) and the exit code and
+/// stdout of `main.py` on the original and on the linked copy.
+fn link_with_stand_in(
+    files: &[(&str, &str)],
+    functions: Value,
+    stand_in: &str,
+) -> (tempfile::TempDir, String, String) {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, text) in files {
+        write(&dir.path().join("src").join(name), text);
+        write(&dir.path().join("linked").join(name), text);
+    }
+    let plan = dir.path().join("plan.json");
+    fs::write(
+        &plan,
+        serde_json::json!({"modules": [{
+            "file": "calc.py",
+            "extension": "_rustport_calc",
+            "functions": functions,
+        }]})
+        .to_string(),
+    )
+    .unwrap();
+    let out = Run::new("python3")
+        .args(["-I", "-B"])
+        .arg(repo().join("frontends/python/partial_link.py"))
+        .arg(dir.path().join("linked"))
+        .arg(&plan)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    write(&dir.path().join("linked/_rustport_calc.py"), stand_in);
+    // `-E -s`, not `-I`: the script's folder must be on `sys.path`.
+    let run = |folder: &str| {
+        let out = Run::new("python3")
+            .args(["-B", "-E", "-s"])
+            .arg(dir.path().join(folder).join("main.py"))
+            .output()
+            .unwrap();
+        format!(
+            "exit {:?}\n{}{}",
+            out.status.code(),
+            stdout_text(&out),
+            if out.status.success() {
+                String::new()
+            } else {
+                stderr_text(&out)
+            }
+        )
+    };
+    let (original, linked) = (run("src"), run("linked"));
+    (dir, original, linked)
+}
+
+/// `partial_calls.py` on the linked copy in `dir` with `given` as its
+/// calls file: its report of `id`.
+fn function_report(dir: &Path, given: Value, id: &str) -> Value {
+    let calls = dir.join("calls.json");
+    fs::write(&calls, given.to_string()).unwrap();
+    let out = Run::new("python3")
+        .args(["-I", "-B"])
+        .arg(repo().join("frontends/python/partial_calls.py"))
+        .arg(dir.join("linked"))
+        .arg(&calls)
+        .arg("0.01")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    let report: Value = serde_json::from_str(&stdout_text(&out)).unwrap();
+    report["functions"][id].clone()
+}
+
+/// The linked copy in `dir` run as `compare --partial` runs a case
+/// (`partial_hooks.py run`): its record (`fallbacks` by reason and
+/// `core_failed` by kind, per function) and what it printed.
+fn run_linked(dir: &Path) -> (Value, String) {
+    let out = Run::new("python3")
+        .args(["-I", "-B"])
+        .arg(repo().join("frontends/python/partial_hooks.py"))
+        .arg("run")
+        .arg(dir.join("linked"))
+        .arg("run-record.json")
+        .arg("-")
+        .arg(dir.join("linked/main.py"))
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    let record = serde_json::from_slice(&fs::read(dir.join("run-record.json")).unwrap()).unwrap();
+    (record, stdout_text(&out))
+}
+
+/// A keyword-only parameter (Momus's review of PR #84): the extension
+/// takes it by position, and the original, when the call goes back to it,
+/// by name, as do the function comparison and its timing.
+#[test]
+fn keyword_only_parameters_go_back_by_name() {
+    let calc = "def scale(x: float, *, factor: float = 2.0) -> float:\n    \"\"\"Scales.\"\"\"\n    return x * factor\n";
+    let main = "import calc\n\nprint(calc.scale(3, factor=2.0), calc.scale(1.5), calc.scale(x=2.0, factor=0.5))\n";
+    let (dir, original, linked) = link_with_stand_in(
+        &[("calc.py", calc), ("main.py", main)],
+        serde_json::json!([{
+            "id": "calc.py:scale",
+            "name": "scale",
+            "params": ["x", "factor"],
+            "keyword_only": ["factor"],
+        }]),
+        "def scale(x, factor):\n    return (2, \"type\")\n",
+    );
+    assert_eq!(original, "exit Some(0)\n6.0 3.0 1.0\n");
+    assert_eq!(linked, original);
+    let report = function_report(
+        dir.path(),
+        serde_json::json!({
+            "calls": {"calc.py:scale": [
+                {"args": [["int", "3"], ["float", "2.0"]], "result": ["float", "6.0"]},
+            ]},
+            "keyword_only": {"calc.py:scale": ["factor"]},
+        }),
+        "calc.py:scale",
+    );
+    assert_eq!(report["calls"], 1, "{report}");
+    assert_eq!(report["different"], 0, "{report}");
+    assert_eq!(report["original_differs"], 0, "{report}");
+    assert_eq!(report["fallbacks"], serde_json::json!({"type": 1}));
+    assert!(
+        report["bench"]["rust_us"].as_f64().unwrap() > 0.0,
+        "{report}"
+    );
+}
+
+/// convert --partial carries a keyword-only parameter from the facts into
+/// the plan (`kind`, schema 2) and the linking code of its `python/` copy
+/// passes it by name.
+#[test]
+fn convert_partial_plans_keyword_only_parameters() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("dupfind");
+    for (rel, bytes) in tree(&dupfind()) {
+        let path = project.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+    let core = project.join("src/textcore.py");
+    let mut text = fs::read_to_string(&core).unwrap();
+    text.push_str("\n\ndef scaled(x: float, *, factor: float = 2.0) -> float:\n    \"\"\"Scales.\"\"\"\n    return x * factor\n");
+    fs::write(&core, text).unwrap();
+    let out_dir = dir.path().join("out");
+    let out = rustport()
+        .arg("convert")
+        .arg(&project)
+        .arg("--partial")
+        .arg("textcore.py:scaled")
+        .arg("--skeleton-only")
+        .arg("--out")
+        .arg(&out_dir)
+        .arg("--target-dir")
+        .arg(shared_target("partial"))
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}{}",
+        stdout_text(&out),
+        stderr_text(&out)
+    );
+    let plan: Value =
+        serde_json::from_slice(&fs::read(out_dir.join("rustport-partial.json")).unwrap()).unwrap();
+    assert_eq!(plan["schema_version"], 2, "{plan}");
+    let kinds: Vec<(&str, &str)> = plan["functions"][0]["params"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| (p["name"].as_str().unwrap(), p["kind"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        kinds,
+        [("x", "positional"), ("factor", "keyword_only")],
+        "{plan}"
+    );
+    let linked = fs::read_to_string(out_dir.join("python/textcore.py")).unwrap();
+    assert!(
+        linked.contains("= _rustport_ext.scaled(x, factor)\n")
+            && linked.contains("_rustport_result = _rustport_orig_scaled(x, factor=factor)\n"),
+        "{linked}"
+    );
+}
+
+/// An exception or a panic of the Rust code goes back to the original
+/// function (Momus's and Argus's reviews of PR #84), so the caller sees
+/// the original's own exception: another module's class with its
+/// attribute, a `KeyError` with its key as `args`, an implicit
+/// `ZeroDivisionError` that `except Exception` catches. Nothing the Rust
+/// answer names is imported (`tabnanny.NannyNag`). Every call that goes
+/// back is judged there (Hermes-Jun's review round 3): a panic where the
+/// original returned and an exception of another class than the
+/// original's fail the core; the original's class and a panic where the
+/// original raised do not. The function comparison runs the linked
+/// function and compares the class, `str()` and `args`, and judges the
+/// core alone the same way.
+#[test]
+fn rust_exceptions_and_panics_go_back_to_the_original() {
+    let errors = "class ParseError(ValueError):\n    def __init__(self, line, message):\n        super().__init__(f\"line {line}: {message}\")\n        self.line = line\n";
+    let calc = r#"import errors
+
+
+def parse(line: str, n: int) -> int:
+    if not line.isdigit():
+        raise errors.ParseError(n, "not a number")
+    return int(line)
+
+
+def lookup(table: dict[str, int], key: str) -> int:
+    return table[key]
+
+
+def ratio(a: int, b: int) -> float:
+    return a / b
+"#;
+    let main = r#"import sys
+
+import calc
+import errors
+
+for line in ["12", "x"]:
+    try:
+        print(calc.parse(line, 3))
+    except errors.ParseError as e:
+        print(type(e).__name__, e, e.args, e.line)
+try:
+    calc.lookup({"a": 1}, "zz")
+except LookupError as e:
+    print(type(e).__name__, repr(str(e)), e.args)
+try:
+    calc.ratio(1, 0)
+except Exception as e:
+    print(type(e).__name__, e)
+print(calc.lookup({"a": 1}, "a"), calc.ratio(1, 4))
+print(sorted(m for m in ("this", "tabnanny") if m in sys.modules))
+"#;
+    let stand_in = r#"def parse(line, n):
+    if line.isdigit():
+        return (0, int(line))
+    return (1, ("ParseError", "line 3: not a number"))
+
+
+def lookup(table, key):
+    return (3, "called `Option::unwrap()` on a `None` value")
+
+
+def ratio(a, b):
+    if b == 0:
+        return (1, ("tabnanny.NannyNag", "division by zero"))
+    return (0, a / b)
+"#;
+    let function = |name: &str, params: &[&str]| {
+        serde_json::json!({
+            "id": format!("calc.py:{name}"),
+            "name": name,
+            "params": params,
+            "keyword_only": [],
+        })
+    };
+    let (dir, original, linked) = link_with_stand_in(
+        &[("errors.py", errors), ("calc.py", calc), ("main.py", main)],
+        serde_json::json!([
+            function("parse", &["line", "n"]),
+            function("lookup", &["table", "key"]),
+            function("ratio", &["a", "b"]),
+        ]),
+        stand_in,
+    );
+    assert_eq!(
+        original,
+        "exit Some(0)\n12\nParseError line 3: not a number ('line 3: not a number',) 3\nKeyError \"'zz'\" ('zz',)\nZeroDivisionError division by zero\n1 0.25\n[]\n"
+    );
+    assert_eq!(linked, original);
+    let linked_text = fs::read_to_string(dir.path().join("linked/calc.py")).unwrap();
+    assert!(!linked_text.contains("__import__"), "{linked_text}");
+    let (record, printed) = run_linked(dir.path());
+    assert_eq!(format!("exit Some(0)\n{printed}"), original);
+    assert_eq!(
+        record["fallbacks"],
+        serde_json::json!({
+            "calc.py:parse": {"exception": 1},
+            "calc.py:lookup": {"panic": 2},
+            "calc.py:ratio": {"exception": 1},
+        })
+    );
+    assert_eq!(
+        record["core_failed"],
+        serde_json::json!({
+            "calc.py:lookup": {"panic": 1},
+            "calc.py:ratio": {"exception-class": 1},
+        })
+    );
+
+    let given = serde_json::json!({
+        "calls": {
+            "calc.py:parse": [
+                {"args": [["str", "x"], ["int", "3"]], "raised": [
+                    "errors.ParseError",
+                    "line 3: not a number",
+                    ["tuple", [["str", "line 3: not a number"]]],
+                ]},
+                {"args": [["str", "12"], ["int", "3"]], "result": ["int", "12"]},
+            ],
+            "calc.py:lookup": [
+                {"args": [["dict", [[["str", "a"], ["int", "1"]]]], ["str", "a"]], "result": ["int", "1"]},
+            ],
+            "calc.py:ratio": [
+                {"args": [["int", "1"], ["int", "0"]], "raised": [
+                    "builtins.ZeroDivisionError",
+                    "division by zero",
+                    ["tuple", [["str", "division by zero"]]],
+                ]},
+            ],
+        },
+        "keyword_only": {},
+    });
+    let parse = function_report(dir.path(), given.clone(), "calc.py:parse");
+    assert_eq!(parse["calls"], 2, "{parse}");
+    assert_eq!(parse["same"], 2, "{parse}");
+    assert_eq!(parse["different"], 0, "{parse}");
+    assert_eq!(parse["core_failed"], 0, "{parse}");
+    assert_eq!(parse["fallbacks"], serde_json::json!({"exception": 1}));
+    let lookup = function_report(dir.path(), given.clone(), "calc.py:lookup");
+    assert_eq!(lookup["same"], 1, "{lookup}");
+    assert_eq!(lookup["different"], 0, "{lookup}");
+    assert_eq!(lookup["fallbacks"], serde_json::json!({"panic": 1}));
+    assert_eq!(lookup["core_failed"], 1, "{lookup}");
+    assert_eq!(lookup["core_failed_kinds"], serde_json::json!({"panic": 1}));
+    // The program sees the original's ZeroDivisionError; the core named
+    // another class.
+    let ratio = function_report(dir.path(), given, "calc.py:ratio");
+    assert_eq!(ratio["same"], 1, "{ratio}");
+    assert_eq!(ratio["core_failed"], 1, "{ratio}");
+    assert_eq!(
+        ratio["core_failed_kinds"],
+        serde_json::json!({"exception-class": 1})
+    );
+
+    // The comparison reads the class and `args`, not the message alone: a
+    // recording with other `args`, or another class with the same name in
+    // another module, is a difference.
+    let raised = |class: &str, arg: &str| {
+        serde_json::json!({"args": [["str", "x"], ["int", "3"]], "raised": [
+            class,
+            "line 3: not a number",
+            ["tuple", [["str", arg]]],
+        ]})
+    };
+    let tampered = serde_json::json!({
+        "calls": {"calc.py:parse": [
+            raised("errors.ParseError", "line 4: not a number"),
+            raised("other.ParseError", "line 3: not a number"),
+        ]},
+        "keyword_only": {},
+    });
+    let parse = function_report(dir.path(), tampered, "calc.py:parse");
+    assert_eq!(parse["different"], 2, "{parse}");
+    assert_eq!(parse["original_differs"], 2, "{parse}");
+}
+
+/// A core going back for an `int` beyond i64 is a core failure where the
+/// arguments and the original's value are inside i64, judged by the
+/// linking code on every such call (a case) and in the function
+/// comparison, which also shows those calls apart (`core_int_range`, with
+/// the arguments). Beyond i64 already, or a value of another type (a
+/// `float` parameter given an `int` on every call, Momus's third review),
+/// the call never reached the core: shown, not a failure. Momus's and
+/// Argus's second and third reviews of PR #84.
+#[test]
+fn the_core_is_judged_where_a_call_goes_back() {
+    let calc = "def scale(n: int) -> int:\n    return n * 3\n\n\ndef shrink(n: int) -> int:\n    return n % 7\n\n\ndef grow(n: int) -> int:\n    return n << 64\n\n\ndef ident(n: int) -> int:\n    return n\n\n\ndef half(x: float) -> float:\n    return x / 2\n";
+    let main = "import calc\n\nprint(calc.scale(2), calc.shrink(2 ** 70), calc.grow(2), calc.ident(1), calc.ident(20), calc.half(3))\n";
+    let function = |name: &str| serde_json::json!({"id": format!("calc.py:{name}"), "name": name, "params": ["n"], "keyword_only": []});
+    let (dir, original, linked) = link_with_stand_in(
+        &[("calc.py", calc), ("main.py", main)],
+        serde_json::json!([
+            function("scale"),
+            function("shrink"),
+            function("grow"),
+            function("ident"),
+            {"id": "calc.py:half", "name": "half", "params": ["x"], "keyword_only": []},
+        ]),
+        "def scale(n):\n    return (2, \"int-range\")\n\n\ndef shrink(n):\n    return (2, \"int-range\")\n\n\ndef grow(n):\n    return (2, \"int-range\")\n\n\ndef ident(n):\n    return (0, n) if n < 10 else (2, \"int-range\")\n\n\ndef half(x):\n    return (2, \"type\")\n",
+    );
+    assert_eq!(
+        original,
+        format!("exit Some(0)\n6 2 {} 1 20 1.5\n", 1u128 << 65)
+    );
+    assert_eq!(linked, original);
+    // As a case: every call that went back is judged where it went back.
+    let (record, _) = run_linked(dir.path());
+    assert_eq!(
+        record["fallbacks"],
+        serde_json::json!({
+            "calc.py:scale": {"int-range": 1},
+            "calc.py:shrink": {"int-range": 1},
+            "calc.py:grow": {"int-range": 1},
+            "calc.py:ident": {"int-range": 1},
+            "calc.py:half": {"type": 1},
+        })
+    );
+    assert_eq!(
+        record["core_failed"],
+        serde_json::json!({
+            "calc.py:scale": {"int-range": 1},
+            "calc.py:ident": {"int-range": 1},
+        })
+    );
+    let int = |n: u128| serde_json::json!(["int", n.to_string()]);
+    let given = serde_json::json!({
+        "calls": {
+            "calc.py:scale": [{"args": [int(2)], "result": int(6)}],
+            "calc.py:shrink": [{"args": [int(1 << 70)], "result": int(2)}],
+            "calc.py:grow": [{"args": [int(2)], "result": int(1 << 65)}],
+            "calc.py:ident": [
+                {"args": [int(1)], "result": int(1)},
+                {"args": [int(20)], "result": int(20)},
+            ],
+            "calc.py:half": [{"args": [int(3)], "result": ["float", "1.5"]}],
+        },
+        "keyword_only": {},
+    });
+    // Inside i64: a core failure, judged by the linking code and on the
+    // core's own answer (counted once).
+    let scale = function_report(dir.path(), given.clone(), "calc.py:scale");
+    assert_eq!(scale["same"], 1, "{scale}");
+    assert_eq!(scale["core_int_range"], 1, "{scale}");
+    assert_eq!(scale["core_failed"], 1, "{scale}");
+    assert_eq!(
+        scale["core_failed_kinds"],
+        serde_json::json!({"int-range": 1})
+    );
+    assert_eq!(
+        scale["core_int_range_shown"][0]["args"],
+        "[[\"int\", \"2\"]]"
+    );
+    // An argument (shrink) or the value (grow) beyond i64 already: shown,
+    // not a failure.
+    for id in ["calc.py:shrink", "calc.py:grow"] {
+        let f = function_report(dir.path(), given.clone(), id);
+        assert_eq!(f["core_int_range"], 1, "{id}: {f}");
+        assert_eq!(f["core_failed"], 0, "{id}: {f}");
+    }
+    let ident = function_report(dir.path(), given.clone(), "calc.py:ident");
+    assert_eq!(ident["core_failed"], 1, "{ident}");
+    // An int for a float on every call: a boundary mismatch, no failure.
+    let half = function_report(dir.path(), given, "calc.py:half");
+    assert_eq!(half["fallbacks"], serde_json::json!({"type": 1}));
+    assert_eq!(half["core_failed"], 0, "{half}");
+}
+
+/// The new judgments of review round 3 in time, on worst shapes of 2000:
+/// the linking code judging 2000 calls that go back for `int-range`, each
+/// given a list of 2000 ints inside i64 (a walk per call, bounded at
+/// 100000 items), and `partial_facts.py` reading a script of 2000
+/// top-level assignments of calls (2000 harmless, then one into the
+/// project).
+#[test]
+fn the_judgments_of_review_round_3_run_in_time() {
+    let n = 2000;
+    let calc = "def total(xs: list[int]) -> int:\n    return sum(xs)\n";
+    let main = format!(
+        "import calc\n\nXS = list(range({n}))\nt = 0\nfor _ in range({n}):\n    t += calc.total(XS)\nprint(t)\n"
+    );
+    let (dir, original, linked) = link_with_stand_in(
+        &[("calc.py", calc), ("main.py", &main)],
+        serde_json::json!([{"id": "calc.py:total", "name": "total", "params": ["xs"], "keyword_only": []}]),
+        "def total(xs):\n    return (2, \"int-range\")\n",
+    );
+    assert_eq!(linked, original);
+    let started = Instant::now();
+    let (record, _) = run_linked(dir.path());
+    let took = started.elapsed();
+    assert!(took.as_secs() < 60, "{took:?}");
+    assert_eq!(
+        record["core_failed"],
+        serde_json::json!({"calc.py:total": {"int-range": n}})
+    );
+
+    let mut script = String::from("import logging\n\n\ndef load() -> int:\n    return 1\n\n\n");
+    for i in 0..n {
+        script.push_str(&format!(
+            "V{i} = logging.getLogger(\"a.b.c.{i}\").getChild(\"x\")\n"
+        ));
+    }
+    script.push_str("LAST = load()\n");
+    write(&dir.path().join("facts/main.py"), &script);
+    let started = Instant::now();
+    let out = Run::new("python3")
+        .args(["-I", "-B"])
+        .arg(repo().join("frontends/python/partial_facts.py"))
+        .arg(dir.path().join("facts"))
+        .output()
+        .unwrap();
+    let took = started.elapsed();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    assert!(took.as_secs() < 60, "{took:?}");
+    let facts: Value = serde_json::from_str(&stdout_text(&out)).unwrap();
+    assert_eq!(
+        facts["runs_at_import"],
+        serde_json::json!({"main.py": 8 + n})
+    );
+}
+
+/// A core that keeps a state (Argus's third review of PR #84): it panics
+/// on a first call, which goes back to the original, and answers a wrong
+/// value on the next. A case calls it once, so its output is the
+/// original's; the linking code judges that call a core failure. The
+/// function comparison catches both: the linked call's panic where the
+/// original returned, and the core's own wrong value. A core the other
+/// way round (`count`: right on a first call, a panic on the next) gives
+/// the case and the linked call its right value; the core's own call
+/// panics.
+#[test]
+fn a_core_with_a_state_is_judged_on_each_call() {
+    let calc = "def total(xs: list[int]) -> int:\n    return sum(xs)\n\n\ndef count(xs: list[int]) -> int:\n    return len(xs)\n";
+    let main = "import calc\n\nprint(calc.total([1, 2]), calc.count([1, 2]))\n";
+    let (dir, original, linked) = link_with_stand_in(
+        &[("calc.py", calc), ("main.py", main)],
+        serde_json::json!([
+            {"id": "calc.py:total", "name": "total", "params": ["xs"], "keyword_only": []},
+            {"id": "calc.py:count", "name": "count", "params": ["xs"], "keyword_only": []},
+        ]),
+        "_SEEN = [False]\n_FLIP = [False]\n\n\ndef total(xs):\n    if not xs:\n        return (0, 0)\n    if not _SEEN[0]:\n        _SEEN[0] = True\n        return (3, \"a first call\")\n    _SEEN[0] = False\n    return (0, 0)\n\n\ndef count(xs):\n    _FLIP[0] = not _FLIP[0]\n    if _FLIP[0]:\n        return (0, len(xs))\n    return (3, \"a second call\")\n",
+    );
+    assert_eq!(original, "exit Some(0)\n3 2\n");
+    assert_eq!(linked, original);
+    let (record, _) = run_linked(dir.path());
+    assert_eq!(
+        record["core_failed"],
+        serde_json::json!({"calc.py:total": {"panic": 1}})
+    );
+    let int = |n: u64| serde_json::json!(["int", n.to_string()]);
+    let list = |items: &[u64]| {
+        serde_json::json!(["list", items.iter().map(|&n| int(n)).collect::<Vec<_>>()])
+    };
+    let given = serde_json::json!({
+        "calls": {
+            "calc.py:total": [
+                {"args": [list(&[1, 2])], "result": int(3)},
+                {"args": [list(&[5])], "result": int(5)},
+                {"args": [list(&[])], "result": int(0)},
+            ],
+            "calc.py:count": [
+                {"args": [list(&[1, 2])], "result": int(2)},
+                {"args": [list(&[7])], "result": int(1)},
+            ],
+        },
+        "keyword_only": {},
+    });
+    let total = function_report(dir.path(), given.clone(), "calc.py:total");
+    assert_eq!(total["same"], 3, "{total}");
+    assert_eq!(total["core_failed"], 2, "{total}");
+    assert_eq!(
+        total["core_failed_kinds"],
+        serde_json::json!({"panic": 2, "value": 2})
+    );
+    let count = function_report(dir.path(), given, "calc.py:count");
+    assert_eq!(count["same"], 2, "{count}");
+    assert_eq!(count["fallbacks"], serde_json::json!({}), "{count}");
+    assert_eq!(count["core_failed"], 2, "{count}");
+    assert_eq!(count["core_failed_kinds"], serde_json::json!({"panic": 2}));
+}
+
+/// A recursion that goes back to the original at every level costs two
+/// frames per level (the stub and the original), not three (Momus's
+/// second review of PR #84): at depth 420 the linked copy answers as the
+/// original does, where three frames per level passed Python's limit of
+/// 1000. The limit at about half the original's depth is documented.
+#[test]
+fn a_recursion_going_back_at_every_level_keeps_its_depth() {
+    let calc = "def depth(n: float) -> float:\n    \"\"\"Counts down.\"\"\"\n    return 0.0 if n <= 0 else 1.0 + depth(n - 1)\n";
+    let main = "import calc\n\nprint(calc.depth(420))\n";
+    let (dir, original, linked) = link_with_stand_in(
+        &[("calc.py", calc), ("main.py", main)],
+        serde_json::json!([{
+            "id": "calc.py:depth",
+            "name": "depth",
+            "params": ["n"],
+            "keyword_only": [],
+        }]),
+        // An int where a float goes: every level goes back (`type`).
+        "def depth(n):\n    return (2, \"type\")\n",
+    );
+    assert_eq!(original, "exit Some(0)\n420.0\n");
+    assert_eq!(linked, original);
+    let text = fs::read_to_string(dir.path().join("linked/calc.py")).unwrap();
+    assert!(
+        text.contains("        _rustport_result = _rustport_orig_depth(n)\n"),
+        "{text}"
+    );
+    // Judged on every level as a case (review round 3): the judgment runs
+    // after the original returns, at its depth, so the depth holds.
+    let (record, printed) = run_linked(dir.path());
+    assert_eq!(printed, "420.0\n");
+    assert_eq!(
+        record["fallbacks"],
+        serde_json::json!({"calc.py:depth": {"type": 421}})
+    );
+    assert_eq!(record["core_failed"], serde_json::json!({}));
+}
+
+/// The default expressions of a linked function run once, as in the
+/// original (Momus's review of PR #84: the copy kept for going back ran
+/// them again at import), and the copy has the same defaults.
+#[test]
+fn default_expressions_run_once() {
+    let calc = r#"COUNT = [0]
+
+
+def _tick() -> int:
+    COUNT[0] += 1
+    return COUNT[0]
+
+
+def tag(x: str, label: int = _tick(), *, sep: str = "-" + "-") -> str:
+    """Tags."""
+    return f"{x}{sep}{label}"
+"#;
+    let main = r#"import calc
+
+print(calc.tag("a"), calc.tag("b", sep="+"), calc.COUNT[0])
+copy = getattr(calc, "_rustport_orig_tag", calc.tag)
+print(copy.__defaults__, copy.__kwdefaults__)
+"#;
+    let (_dir, original, linked) = link_with_stand_in(
+        &[("calc.py", calc), ("main.py", main)],
+        serde_json::json!([{
+            "id": "calc.py:tag",
+            "name": "tag",
+            "params": ["x", "label", "sep"],
+            "keyword_only": ["sep"],
+        }]),
+        "def tag(x, label, sep):\n    return (2, \"type\")\n",
+    );
+    assert_eq!(original, "exit Some(0)\na--1 b+1 1\n(1,) {'sep': '--'}\n");
+    assert_eq!(linked, original);
+}
+
+/// `partial_link.py` rewrites 2000 chosen functions of one module in
+/// time (one pass over the lines), each with a default and a keyword-only
+/// parameter, plus one function of 2000 defaults (each written as `None`
+/// in the original's copy), and the result still compiles.
+#[test]
+fn linking_2000_functions_reads_in_time() {
+    let n = 2000;
+    let dir = tempfile::tempdir().unwrap();
+    let mut text = String::new();
+    let mut functions = Vec::new();
+    for i in 0..n {
+        text.push_str(&format!(
+            "def k{i}(a: int, b: int = {i}, *, c: int = {i} + 1) -> int:\n    \"\"\"Doc {i}.\"\"\"\n    return a * {i} + b + c\n\n\n"
+        ));
+        functions.push(serde_json::json!({
+            "id": format!("core.py:k{i}"),
+            "name": format!("k{i}"),
+            "params": ["a", "b", "c"],
+            "keyword_only": ["c"],
+        }));
+    }
+    let wide: Vec<String> = (0..n).map(|i| format!("p{i}: int = {i}")).collect();
+    text.push_str(&format!(
+        "def wide({}) -> int:\n    return p0\n",
+        wide.join(", ")
+    ));
+    functions.push(serde_json::json!({
+        "id": "core.py:wide",
+        "name": "wide",
+        "params": (0..n).map(|i| format!("p{i}")).collect::<Vec<_>>(),
+        "keyword_only": [],
+    }));
+    let copy = dir.path().join("copy");
+    write(&copy.join("core.py"), &text);
+    let plan = dir.path().join("plan.json");
+    fs::write(
+        &plan,
+        serde_json::json!({"modules": [{
+            "file": "core.py",
+            "extension": "_rustport_core",
+            "functions": functions,
+        }]})
+        .to_string(),
+    )
+    .unwrap();
+    let started = Instant::now();
+    let out = Run::new("python3")
+        .args(["-I", "-B"])
+        .arg(repo().join("frontends/python/partial_link.py"))
+        .arg(&copy)
+        .arg(&plan)
+        .output()
+        .unwrap();
+    let took = started.elapsed();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    assert!(took.as_secs() < 60, "{took:?}");
+    let linked = fs::read_to_string(copy.join("core.py")).unwrap();
+    assert_eq!(linked.matches("def _rustport_orig_k").count(), n);
+    assert_eq!(linked.matches("\n    _rustport_back(").count(), n + 1);
+    assert!(linked.contains("    _rustport_result = _rustport_orig_k7(a, b, c=c)\n"));
+    assert_eq!(linked.matches("\n_rustport_same_defaults(").count(), n + 1);
+    assert!(
+        linked.contains("def _rustport_orig_k7(a: int, b: int = None, *, c: int = None) -> int:")
+    );
+    assert!(linked.contains(&format!("p{}: int = None) -> int:", n - 1)));
+    // The linked function keeps the signature as written.
+    let last = format!("p{}: int = {}) -> int:", n - 1, n - 1);
+    assert_eq!(linked.matches(&last).count(), 1);
+    assert_eq!(
+        linked
+            .matches("# ---- rustport partial conversion: linking code")
+            .count(),
+        1
+    );
+    let out = Run::new("python3")
+        .args(["-I", "-B", "-m", "py_compile"])
+        .arg(copy.join("core.py"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+}

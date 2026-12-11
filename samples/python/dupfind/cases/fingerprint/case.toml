@@ -1,0 +1,2 @@
+# The fingerprint route with the default modulus (1000000007).
+args = ["names.txt", "--route", "/fingerprint"]

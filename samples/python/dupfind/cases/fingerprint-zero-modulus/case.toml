@@ -1,0 +1,2 @@
+# fingerprint raises ValueError; the route answers 400.
+args = ["names.txt", "--route", "/fingerprint", "--modulus", "0"]
