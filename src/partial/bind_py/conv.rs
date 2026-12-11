@@ -284,6 +284,14 @@ fn answer<'py>(py: Python<'py>, status: i64, value: Bound<'py, PyAny>) -> PyResu
     Ok(PyTuple::new(py, [PyInt::new(py, status).into_any(), value])?.into_any())
 }
 
+/// Whether a panic message says an `int` left i64: the runtime's checked
+/// operations, or Rust's own overflow checks on plain i64 arithmetic
+/// (`attempt to multiply with overflow`; the bind crate builds with
+/// `overflow-checks = true`).
+fn left_i64(message: &str) -> bool {
+    message == INT_OVERFLOW || (message.starts_with("attempt to ") && message.ends_with(" with overflow"))
+}
+
 /// `(2, why)`: the linking code calls the original Python function.
 pub fn back<'py>(py: Python<'py>, why: Why) -> PyResult<Bound<'py, PyAny>> {
     answer(py, 2, PyString::new(py, why.as_str()).into_any())
@@ -310,7 +318,7 @@ pub fn call<'py, T: ToPy>(
             let message = LAST_PANIC
                 .with(|last| last.borrow_mut().take())
                 .unwrap_or_else(|| "Rust panic".to_string());
-            if message == INT_OVERFLOW {
+            if left_i64(&message) {
                 back(py, Why::IntRange)
             } else {
                 answer(py, 3, PyString::new(py, &message).into_any())

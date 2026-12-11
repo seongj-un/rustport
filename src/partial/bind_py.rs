@@ -303,7 +303,7 @@ fn leaf(ty: &Type) -> Result<String, String> {
 /// `bind/Cargo.toml`.
 pub fn cargo_toml() -> String {
     format!(
-        "# Written by rustport (docs/partial.md); do not edit.\n[package]\nname = \"rustport_bind\"\nversion = \"0.1.0\"\nedition = \"2021\"\npublish = false\n\n[lib]\nname = \"rustport_bind\"\ncrate-type = [\"cdylib\"]\npath = \"src/lib.rs\"\n\n[dependencies]\nindexmap = \"2\"\n{CORE_LIB} = {{ path = \"../core\" }}\npyo3 = {{ version = \"={PYO3_VERSION}\", default-features = false, features = [\"macros\", \"abi3-py312\", \"extension-module\"] }}\n\n[workspace]\n"
+        "# Written by rustport (docs/partial.md); do not edit.\n[package]\nname = \"rustport_bind\"\nversion = \"0.1.0\"\nedition = \"2021\"\npublish = false\n\n[lib]\nname = \"rustport_bind\"\ncrate-type = [\"cdylib\"]\npath = \"src/lib.rs\"\n\n[dependencies]\nindexmap = \"2\"\n{CORE_LIB} = {{ path = \"../core\" }}\npyo3 = {{ version = \"={PYO3_VERSION}\", default-features = false, features = [\"macros\", \"abi3-py312\", \"extension-module\"] }}\n\n# i64 arithmetic of the core that leaves i64 panics, and the call goes\n# back to the original Python function (Python ints have no limit).\n[profile.release]\noverflow-checks = true\n\n[workspace]\n"
     )
 }
 
@@ -507,5 +507,6 @@ mod tests {
             "pub const INT_OVERFLOW: &str = \"{INT_OVERFLOW}\";"
         )));
         assert!(cargo_toml().contains(&format!("version = \"={PYO3_VERSION}\"")));
+        assert!(cargo_toml().contains("[profile.release]\noverflow-checks = true\n"));
     }
 }

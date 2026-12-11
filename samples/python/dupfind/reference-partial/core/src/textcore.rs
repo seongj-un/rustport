@@ -4,7 +4,7 @@
 //! Tests put this file over the skeleton's `core/src/textcore.rs` and run
 //! `compare --partial`.
 
-use crate::py::{self, Num};
+use crate::py;
 use crate::thrown::Exception;
 
 /// `" ".join(name.lower().split())`.
@@ -85,13 +85,13 @@ pub fn group_pairs(count: i64, pairs: &[(i64, i64, i64)]) -> Vec<Vec<i64>> {
         .collect()
 }
 
-/// `(h * 131 + x) % modulus` in Python ints: an `int` beyond i64 on the
-/// way stops the runtime (the bind crate then calls the original).
+/// `(h * 131 + x) % modulus`, Python's `%`: an `int` beyond i64 on the
+/// way panics (the bind crate then calls the original).
 fn step(h: i64, x: i64, modulus: i64) -> i64 {
-    let Num::Int(value) = Num::Int(h) * Num::Int(131) + Num::Int(x) else {
-        unreachable!("ints stay ints");
-    };
-    py::modulo(value, modulus).expect("modulus is positive")
+    // Plain i64 arithmetic, as a model may write it: the bind crate builds
+    // with overflow checks, so a product beyond i64 panics and the call
+    // goes back to the original (the case `fingerprint-near-limit`).
+    py::modulo(h * 131 + x, modulus).expect("modulus is positive")
 }
 
 pub fn fingerprint(names: &[String], modulus: i64) -> Result<i64, Exception> {
