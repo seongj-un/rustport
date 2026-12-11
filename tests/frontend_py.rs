@@ -570,6 +570,102 @@ def imported_here():
     assert_eq!(found, [(23, "return fmt_csv"), (28, "return fmt_json")]);
 }
 
+/// Issue #83 (Momus's review of PR #81): a package's `__init__.py` that
+/// binds a submodule under another name (`from . import consts as
+/// settings`) makes `app.settings` and `from app import settings` that
+/// submodule, so stores through them rebind its constants. A store to a
+/// project class's attribute outside its class body (imported class, a
+/// chain through modules, a classmethod's `cls`) stops: the rules make
+/// class attributes constants. A parameter with the class's name is not
+/// the class.
+#[test]
+fn package_aliases_and_class_attribute_stores() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir.path().join("app")).unwrap();
+    fs::write(
+        dir.path().join("app/__init__.py"),
+        "from . import consts as settings\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("app/consts.py"),
+        "D_MODE = 0o700\nE_MODE = 0o700\nF_MODE = 0o700\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("app/klass.py"),
+        r#"class Config:
+    MODE = 0o700
+    MODE2 = 0o700
+    COUNT = 0
+
+    @classmethod
+    def tick(cls) -> None:
+        cls.COUNT += 1
+
+    def name(self) -> str:
+        self.label = "x"
+        return self.label
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("main.py"),
+        r#"import app
+from app import settings
+from app.klass import Config
+
+
+def bump() -> None:
+    app.settings.D_MODE = 0o755
+    settings.E_MODE = 0o755
+    Config.MODE = 0o755
+
+
+def local_config(Config: object) -> None:
+    Config.MODE = 0o755
+
+
+app.klass.Config.MODE2 = 0o755
+print(app.settings.F_MODE, Config.MODE)
+"#,
+    )
+    .unwrap();
+    let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+    let consts = program
+        .modules
+        .iter()
+        .find(|m| m.file == "app/consts.py")
+        .unwrap();
+    let mutated: Vec<(&str, bool)> = consts
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            rustport::ir::Item::Const(c) => Some((c.name.as_str(), c.mutated)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        mutated,
+        [("D_MODE", true), ("E_MODE", true), ("F_MODE", false)]
+    );
+    let stops: Vec<(&str, u32, &str)> = program
+        .unsupported
+        .iter()
+        .map(|u| (u.file.as_str(), u.line, u.construct.as_str()))
+        .collect();
+    let class_store =
+        "class attribute set outside its class body (the rules make class attributes constants)";
+    assert_eq!(
+        stops,
+        [
+            ("app/klass.py", 8, class_store),
+            ("main.py", 9, class_store),
+            ("main.py", 16, class_store),
+        ]
+    );
+}
+
 /// Issue #83 (Momus's review of PR #81): two top-level module imports
 /// that bind one name (`import app` and `import app.klass` both bind
 /// `app`) stop: their two `use .. as app;` lines would not compile

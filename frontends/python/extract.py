@@ -2175,17 +2175,92 @@ class Extractor:
 
         A module object used as a value (`m = consts`, `f(app.consts)`,
         `return consts`) could have its constants changed where this
-        cannot follow it, so that use is outside the supported range."""
+        cannot follow it, so that use is outside the supported range.
+
+        Issue #83: a module that binds another project module under a
+        name (`from . import consts as settings` in app/__init__.py, or
+        any module's top-level `from x import mod as y` and `import x.mod
+        as y`) makes `app.settings` that module, for chains and for
+        `from app import settings`. A store to an attribute of a project
+        class outside its class body (`Config.MODE = ..` after `from
+        app.klass import Config`, `app.klass.Config.MODE = ..`, `cls.MODE
+        = ..` in a classmethod) is outside the supported range: the rules
+        make class attributes constants."""
         program = self.program
         by_module = program.by_module
         packages = set()
         for name in by_module:
             parts = name.split(".")
             packages.update(".".join(parts[:i]) for i in range(1, len(parts)))
+        aliases = {}
+        for rel in program.files:
+            owner = module_name_of(rel)
+            if not owner:
+                continue
+            for node in program.trees[rel].body:
+                if isinstance(node, ast.ImportFrom):
+                    for a in node.names:
+                        if a.name == "*":
+                            continue
+                        spec = f"{node.module}.{a.name}" if node.module else a.name
+                        sub = program.resolve_module(spec, rel, node.level)
+                        key = f"{owner}.{a.asname or a.name}"
+                        if sub and key not in by_module and key != module_name_of(sub):
+                            aliases[key] = module_name_of(sub)
+                elif isinstance(node, ast.Import):
+                    for a in node.names:
+                        key = f"{owner}.{a.asname}"
+                        if a.asname and a.name in by_module and key not in by_module:
+                            aliases[key] = a.name
+
+        def real(dotted):
+            """The module a dotted name is, through the aliases."""
+            for _ in range(8):
+                if dotted in by_module or dotted not in aliases:
+                    break
+                dotted = aliases[dotted]
+            return dotted
+
+        def dotted_of(name, rel, level):
+            """`resolve_module`'s dotted name, for a name it finds no file of."""
+            if level:
+                base = rel.split("/")[:-1]
+                if level > 1:
+                    base = base[: len(base) - (level - 1)]
+                return ".".join(base + ([name] if name else []))
+            return name or ""
+
+        classes = {
+            rel: {n.name for n in program.trees[rel].body if isinstance(n, ast.ClassDef)}
+            for rel in program.files
+        }
+        class_cache = {}
+
+        def class_in(file, name, depth=0):
+            """(file, class) when module `file`'s top-level `name` is a
+            project class it defines or imports (re-exports followed)."""
+            key = (file, name)
+            if key in class_cache:
+                return class_cache[key]
+            class_cache[key] = None
+            if name in classes.get(file, ()):
+                class_cache[key] = (file, name)
+            elif depth < 8:
+                for node in program.trees[file].body:
+                    if isinstance(node, ast.ImportFrom):
+                        for a in node.names:
+                            if a.name != "*" and (a.asname or a.name) == name:
+                                source = program.resolve_module(node.module, file, node.level)
+                                if source:
+                                    class_cache[key] = class_in(source, a.name, depth + 1)
+            return class_cache[key]
+
         found = []
         for rel in program.files:
             tree = program.trees[rel]
             bound = {}
+            # Names of project classes in this file: its own, and imported.
+            class_bound = {name: (rel, name) for name in classes[rel]}
             for node in ast.walk(tree):
                 if isinstance(node, ast.Import):
                     for a in node.names:
@@ -2197,6 +2272,7 @@ class Extractor:
                             if top in by_module or top in packages:
                                 bound[top] = top
                 elif isinstance(node, ast.ImportFrom):
+                    source = program.resolve_module(node.module, rel, node.level)
                     for a in node.names:
                         if a.name == "*":
                             continue
@@ -2207,7 +2283,11 @@ class Extractor:
                         # constant.
                         if sub:
                             bound[a.asname or a.name] = module_name_of(sub)
-            if not bound:
+                        elif real(dotted_of(spec, rel, node.level)) in by_module:
+                            bound[a.asname or a.name] = real(dotted_of(spec, rel, node.level))
+                        elif source and class_in(source, a.name):
+                            class_bound[a.asname or a.name] = class_in(source, a.name)
+            if not bound and not class_bound:
                 continue
 
             def chain(node):
@@ -2226,16 +2306,46 @@ class Extractor:
             for node in ast.walk(tree):
                 if isinstance(node, ast.Attribute):
                     bases.add(id(node.value))
+            def names_class(target):
+                """Whether `target`, the object of an attribute store, is a
+                project class: a name bound to one here (not a local of
+                the function around it), a classmethod's `cls`, or a chain
+                through modules ending at one (`app.klass.Config`)."""
+                if isinstance(target, ast.Name):
+                    if target.id in class_bound and not program.bound_here_at(rel, target, target.id):
+                        return True
+                    functions = [each for each, _, _ in program.around(rel, target)
+                                 if isinstance(each, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda))]
+                    inner = functions[-1] if functions else None
+                    return (isinstance(inner, (ast.FunctionDef, ast.AsyncFunctionDef))
+                            and any(decorator_name(d) == "classmethod" for d in inner.decorator_list)
+                            and bool(inner.args.args) and inner.args.args[0].arg == target.id)
+                if not isinstance(target, ast.Attribute):
+                    return False
+                found_chain = chain(target.value)
+                if found_chain is None:
+                    return False
+                name, parts = found_chain
+                name = real(name)
+                for part in parts:
+                    name = real(f"{name}.{part}")
+                file = by_module.get(name)
+                return bool(file) and class_in(file, target.attr) is not None
+
             for node in ast.walk(tree):
                 if isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del)):
+                    if names_class(node.value):
+                        program.mark_unsupported(rel, node, "class attribute set outside its class body (the rules make class attributes constants)")
+                        continue
                     found_chain = chain(node.value)
                     if found_chain is None:
                         continue
                     name, parts = found_chain
+                    name = real(name)
                     parts = parts + [node.attr]
                     for i, part in enumerate(parts):
                         if i:
-                            name = f"{name}.{parts[i - 1]}"
+                            name = real(f"{name}.{parts[i - 1]}")
                         file = by_module.get(name)
                         if file:
                             program.rebound_outside.setdefault(file, set()).add(part)
@@ -2253,7 +2363,9 @@ class Extractor:
                     if isinstance(root, ast.Name) and program.bound_here_at(rel, root, root.id):
                         continue
                     name, parts = found_chain
-                    full = ".".join([name] + parts)
+                    full = real(name)
+                    for part in parts:
+                        full = real(f"{full}.{part}")
                     if full in by_module or full in packages:
                         program.mark_unsupported(rel, node, "project module used as a value (its constants could change where the rules cannot see)")
         return found
