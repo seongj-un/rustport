@@ -190,6 +190,10 @@ impl Reason {
                 | "async"
                 | "generator"
                 | "method"
+                // A caller may hand it its own argument (Momus's second
+                // review of PR #84: `heap_helper(h, 5)`). Also when it
+                // hands a local list, which would be fine: kept simple.
+                | "mutates_args"
         )
     }
 }
@@ -210,6 +214,9 @@ pub struct Profile {
 pub struct Measured {
     pub profile: BTreeMap<(String, u32), Profile>,
     pub wide_ints: BTreeSet<(String, u32)>,
+    /// Per function, the parameters whose argument a call changed in place
+    /// (the argument compared before and after the call).
+    pub mutated: BTreeMap<(String, u32), BTreeSet<String>>,
     pub wall_s: f64,
     pub cases: usize,
     pub missing: Vec<String>,
@@ -572,6 +579,33 @@ pub fn analyze(
             wide,
             &shared,
         );
+        // An argument the cases saw changed by a call, where the static
+        // facts did not (through another name, a helper, a library): the
+        // value is checked, not the shape of the code (review round 2).
+        if let Some(ran) = measured
+            .as_ref()
+            .and_then(|m| m.mutated.get(&(f.file.clone(), f.code_line)))
+        {
+            let own_object = f
+                .params
+                .first()
+                .filter(|_| f.method)
+                .map(|p| p.name.as_str());
+            let names: Vec<&str> = ran
+                .iter()
+                .map(String::as_str)
+                .filter(|n| Some(*n) != own_object && !f.mutated_params.iter().any(|m| m == n))
+                .collect();
+            if !names.is_empty() {
+                reasons.push(Reason::new(
+                    "mutates_args",
+                    format!(
+                        "케이스를 실행해 보니 호출 전후로 인자가 달라졌습니다(경계를 넘으면 사본이 바뀝니다): {}",
+                        names.join(", ")
+                    ),
+                ));
+            }
+        }
         // The function comparison imports the module of a chosen function;
         // an entry script that runs code at import would run the program
         // there (Momus's second review of PR #84).
@@ -805,6 +839,23 @@ pub fn measure(sample: &Sample, isolation: crate::sandbox::Isolation) -> Result<
                         && let Ok(line) = line.parse()
                     {
                         measured.wide_ints.insert((file.to_string(), line));
+                    }
+                }
+                for (key, names) in one["mutated"].as_object().into_iter().flatten() {
+                    if let Some((file, line)) = key.rsplit_once(':')
+                        && let Ok(line) = line.parse()
+                    {
+                        measured
+                            .mutated
+                            .entry((file.to_string(), line))
+                            .or_default()
+                            .extend(
+                                names
+                                    .as_array()
+                                    .into_iter()
+                                    .flatten()
+                                    .filter_map(|n| n.as_str().map(str::to_string)),
+                            );
                     }
                 }
             }

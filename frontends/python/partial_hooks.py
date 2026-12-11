@@ -12,15 +12,21 @@ folder, the working folder stays) and, at exit, writes a JSON record to
   (calls, own seconds, seconds with what it calls), keyed by file and first
   line, and the run's wall time.
 - `ints`: the functions under <src> that were given or returned an `int`
-  outside i64 (inside lists, tuples, dicts and sets too).
+  outside i64 (inside lists, tuples, dicts and sets too), and the
+  parameters whose argument a call changed in place (`mutated`, checked
+  on each function's first MAX_CALLS calls).
 - `capture`: for the functions <ids> names (`file.py:qualname`, comma
   separated), the arguments of each call and its result or exception, as
   typed values (`["int", "12"]`, `["str", "a"]`, `["list", [...]]`; an
-  exception as its class, `str()` and `args`), at most MAX_CALLS calls
-  per function.
+  exception as its class, `str()` and `args`), and the parameters whose
+  argument the call changed (`mutated`), at most MAX_CALLS calls per
+  function.
 - `run`: the program as it is, with a place the linking code of a partial
   conversion counts the calls that went back to the original Python
   function (`sys._rustport_fallbacks`).
+
+A call changed an argument when the argument object, written again when
+the call ends, differs from what it was when the call began.
 
 The record stays in the case's work folder; rustport reads it and leaves it
 out of what the case is compared on.
@@ -111,6 +117,41 @@ def raised(exception):
     return [type_name(kind), str(exception), args]
 
 
+def canonical(value):
+    """An encoded value with its sets in a fixed order (their order is not
+    part of the value)."""
+    kind = value[0]
+    if kind in ("list", "tuple"):
+        return [kind, [canonical(v) for v in value[1]]]
+    if kind in ("set", "frozenset"):
+        return [kind, sorted((canonical(v) for v in value[1]), key=json.dumps)]
+    if kind == "dict":
+        return ["dict", [[canonical(k), canonical(v)] for k, v in value[1]]]
+    return value
+
+
+def snapshot(value):
+    """`value` as it is now, to compare with when the call ends; None when
+    it cannot be written (it is then not checked)."""
+    try:
+        return canonical(encode(value, [MAX_ITEMS]))
+    except Unencodable:
+        return None
+
+
+def changed(names, values, before):
+    """The parameters whose argument object is not what it was when the
+    call began (`before`: their snapshots): the function changed the
+    caller's object in place (Hermes-Jun's review round 2 of PR #84; the
+    arguments are the objects passed in, not the locals, which the body
+    may rebind)."""
+    out = []
+    for name, value, was in zip(names, values, before):
+        if was is not None and snapshot(value) != was:
+            out.append(name)
+    return out
+
+
 def has_wide_int(value, budget, depth=0):
     """Whether `value` holds an `int` (not a bool) outside i64."""
     budget[0] -= 1
@@ -146,10 +187,13 @@ class Project:
         return found
 
 
+def parameter_names(code):
+    return code.co_varnames[: code.co_argcount + code.co_kwonlyargcount]
+
+
 def arguments(code, frame):
-    count = code.co_argcount + code.co_kwonlyargcount
     local = frame.f_locals
-    return [local.get(name) for name in code.co_varnames[:count]]
+    return [local.get(name) for name in parameter_names(code)]
 
 
 def write(path, data):
@@ -192,6 +236,20 @@ def monitored(project, record_path, selected, mode):
     wide = set()
     calls = {}
     pending = {}
+    # `ints`: per function, the parameters whose argument some call changed
+    # in place, checked on its first MAX_CALLS calls; the open checks by
+    # frame (a generator's frame stays open across other calls).
+    mutated = {}
+    checked = {}
+    open_checks = {}
+
+    def check_end(key, frame):
+        item = open_checks.pop(id(frame), None)
+        if item is None or item[0] != key:
+            return
+        names = changed(item[1], item[2], item[3])
+        if names:
+            mutated[key] = sorted(set(mutated.get(key, ())) | set(names))
 
     def key_of(code):
         found = keys.get(code, False)
@@ -217,6 +275,10 @@ def monitored(project, record_path, selected, mode):
         if mode == "ints":
             if key not in wide and has_wide_int(values, [MAX_ITEMS]):
                 wide.add(key)
+            if key not in mutated and checked.get(key, 0) < MAX_CALLS:
+                checked[key] = checked.get(key, 0) + 1
+                open_checks[id(frame)] = (key, parameter_names(code), values,
+                                          [snapshot(v) for v in values])
             return None
         entries = calls.setdefault(key, [])
         stack = pending.setdefault(code, [])
@@ -224,10 +286,23 @@ def monitored(project, record_path, selected, mode):
             stack.append(None)
             return None
         try:
-            stack.append({"args": [encode(v, [MAX_ITEMS]) for v in values]})
+            entry = {"args": [encode(v, [MAX_ITEMS]) for v in values]}
         except Unencodable as e:
             stack.append({"unencodable": str(e)})
+            return None
+        # Checked against the argument objects when the call ends.
+        entry["_check"] = (parameter_names(code), values, [canonical(a) for a in entry["args"]])
+        stack.append(entry)
         return None
+
+    def ended(entry):
+        """A recorded call, with the parameters whose argument it changed."""
+        check = entry.pop("_check", None)
+        if check is not None:
+            names = changed(*check)
+            if names:
+                entry["mutated"] = names
+        return entry
 
     def on_return(code, offset, value):
         key = key_of(code)
@@ -236,6 +311,7 @@ def monitored(project, record_path, selected, mode):
         if mode == "ints":
             if key not in wide and has_wide_int(value, [MAX_ITEMS]):
                 wide.add(key)
+            check_end(key, sys._getframe(1))
             return None
         stack = pending.get(code)
         entry = stack.pop() if stack else None
@@ -244,26 +320,28 @@ def monitored(project, record_path, selected, mode):
                 entry["result"] = encode(value, [MAX_ITEMS])
             except Unencodable as e:
                 entry["unencodable"] = str(e)
-            calls[key].append(entry)
+            calls[key].append(ended(entry))
         return None
 
     def on_unwind(code, offset, exception):
-        if mode == "ints":
-            return None
         key = keys.get(code)
         if not key:
+            return None
+        if mode == "ints":
+            check_end(key, sys._getframe(1))
             return None
         stack = pending.get(code)
         entry = stack.pop() if stack else None
         if entry is not None:
             entry["raised"] = raised(exception)
-            calls[key].append(entry)
+            calls[key].append(ended(entry))
         return None
 
     def finish():
         monitoring.set_events(tool, 0)
         if mode == "ints":
-            write(record_path, {"python": python_version(), "wide": sorted(wide)})
+            write(record_path, {"python": python_version(), "wide": sorted(wide),
+                                "mutated": mutated})
         else:
             write(record_path, {"python": python_version(), "calls": calls})
 

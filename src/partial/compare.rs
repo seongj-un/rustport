@@ -659,11 +659,12 @@ fn compare_calls(
 /// What fails one function of the comparison (`partial_calls.py`'s
 /// report): calls where the linked function differs from the original,
 /// calls where the core alone raised, panicked or overflowed while the
-/// original returned (`core_different`), and a module the comparison
-/// could not import (`error`, one).
+/// original returned (`core_different`), calls where the original changed
+/// an argument in place (`args_changed`: the core would change a copy),
+/// and a module the comparison could not import (`error`, one).
 fn function_failures(f: &Value) -> u64 {
     let n = |key: &str| f[key].as_u64().unwrap_or(0);
-    n("different") + n("core_different") + u64::from(f["error"].is_string())
+    n("different") + n("core_different") + n("args_changed") + u64::from(f["error"].is_string())
 }
 
 /// Fallback counts of one case (function to reason to count), by reason.
@@ -746,10 +747,17 @@ fn print_report(results: &[CaseResult], functions: &BTreeMap<String, Value>) {
             n("unusable"),
             n("core_different")
         );
+        if n("args_changed") > 0 {
+            say!(
+                "      원본이 인자를 제자리에서 바꾼 호출 {}개(core는 사본을 바꾸므로 실패로 셉니다)",
+                n("args_changed")
+            );
+        }
         for shown in f["shown"]
             .as_array()
             .into_iter()
             .chain(f["core_shown"].as_array())
+            .chain(f["args_changed_shown"].as_array())
             .flatten()
         {
             say!("      {}", escape_controls(&shown.to_string()));
@@ -776,6 +784,7 @@ mod tests {
         assert_eq!(function_failures(&clean), 0);
         assert_eq!(function_failures(&json!({"different": 2})), 2);
         assert_eq!(function_failures(&json!({"core_different": 3})), 3);
+        assert_eq!(function_failures(&json!({"args_changed": 1})), 1);
         assert_eq!(
             function_failures(&json!({"error": "main import: SystemExit: 0"})),
             1

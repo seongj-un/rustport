@@ -129,6 +129,102 @@ fn suggest_ranks_the_core_first_and_says_why_the_rest_stay() {
     }
 }
 
+/// suggest checks the arguments at run time (Hermes-Jun's review round 2
+/// of PR #84): a function changing its argument through another name, which
+/// the static facts do not see, and its caller, whose argument changes
+/// too, are left out with `mutates_args` from the cases' run; the rest of
+/// dupfind stays as it was.
+#[test]
+fn suggest_checks_at_run_time_whether_a_call_changed_its_arguments() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("dupfind");
+    for (rel, bytes) in tree(&dupfind()) {
+        let path = project.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+    let core = project.join("src/textcore.py");
+    let mut text = fs::read_to_string(&core).unwrap();
+    text.push_str("\n\ndef tally(names: list[str]) -> int:\n    \"\"\"Counts the names, through another name for the list.\"\"\"\n    seen = names\n    seen.append(\"\")\n    return len(seen) - 1\n\n\ndef count_all(names: list[str]) -> int:\n    return tally(names)\n");
+    fs::write(&core, text).unwrap();
+    let handlers = project.join("src/handlers.py");
+    let text = fs::read_to_string(&handlers)
+        .unwrap()
+        .replace(
+            "from textcore import fingerprint, group_pairs, near_pairs",
+            "from textcore import count_all, fingerprint, group_pairs, near_pairs",
+        )
+        .replace(
+            "    max_distance = int(request.param(\"max\", \"2\"))\n",
+            "    count_all(list(names))\n    max_distance = int(request.param(\"max\", \"2\"))\n",
+        );
+    assert!(text.contains("count_all(list(names))"));
+    fs::write(&handlers, text).unwrap();
+    let report = suggest(&project, false, dir.path());
+    for id in ["textcore.py:tally", "textcore.py:count_all"] {
+        let found = entry(&report, id);
+        assert!(
+            details(found).contains("케이스를 실행해 보니") && details(found).contains("names"),
+            "{id}: {found}"
+        );
+    }
+    let near = entry(&report, "textcore.py:near_pairs");
+    assert_eq!(near["rank"], 1, "{near}");
+}
+
+/// The capture checks each recorded call's arguments when it ends, and
+/// the function comparison counts a call that changed one
+/// (`args_changed`, a failure in compare): the core would change a copy.
+#[test]
+fn the_capture_records_calls_that_changed_their_arguments() {
+    let calc = "def tally(names: list[str]) -> int:\n    seen = names\n    seen.append(\"\")\n    return len(seen)\n\n\ndef total(xs: list[int]) -> int:\n    ys = xs\n    ys = sorted(ys)\n    return sum(ys)\n";
+    let main = "import calc\n\nprint(calc.tally([\"a\"]), calc.total([3, 1]))\n";
+    let (dir, original, linked) = link_with_stand_in(
+        &[("calc.py", calc), ("main.py", main)],
+        serde_json::json!([
+            {"id": "calc.py:tally", "name": "tally", "params": ["names"], "keyword_only": []},
+            {"id": "calc.py:total", "name": "total", "params": ["xs"], "keyword_only": []},
+        ]),
+        "def tally(names):\n    return (0, len(names) + 1)\n\n\ndef total(xs):\n    return (0, sum(xs))\n",
+    );
+    assert_eq!(original, "exit Some(0)\n2 4\n");
+    assert_eq!(linked, original);
+    let out = Run::new("python3")
+        .args(["-I", "-B"])
+        .arg(repo().join("frontends/python/partial_hooks.py"))
+        .arg("capture")
+        .arg(dir.path().join("src"))
+        .arg("record.json")
+        .arg("calc.py:tally,calc.py:total")
+        .arg(dir.path().join("src/main.py"))
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    let record: Value =
+        serde_json::from_slice(&fs::read(dir.path().join("record.json")).unwrap()).unwrap();
+    let calls = &record["calls"];
+    assert_eq!(
+        calls["calc.py:tally"][0]["mutated"],
+        serde_json::json!(["names"]),
+        "{calls}"
+    );
+    // `ys = sorted(ys)` rebinds a local: the caller's list is unchanged.
+    assert!(
+        calls["calc.py:total"][0].get("mutated").is_none(),
+        "{calls}"
+    );
+    let given = serde_json::json!({"calls": calls, "keyword_only": {}});
+    let tally = function_report(dir.path(), given.clone(), "calc.py:tally");
+    assert_eq!(tally["args_changed"], 1, "{tally}");
+    assert_eq!(
+        tally["args_changed_shown"][0]["changed"],
+        serde_json::json!(["names"])
+    );
+    let total = function_report(dir.path(), given, "calc.py:total");
+    assert_eq!(total["args_changed"], 0, "{total}");
+}
+
 /// Which top-level code runs when a module is imported, as
 /// `partial_facts.py` reports it: a call (also inside an assignment, an
 /// `if` or a `try`), a loop; not imports, definitions, plain values, a
@@ -728,6 +824,28 @@ def untyped_ids(xs: list[int]):
 
 def pair(xs: list[int]) -> tuple[int, int]:
     return (xs[0], xs[1])
+
+
+def calls_heap_param(h: list[int]) -> int:
+    heap_param(h, 5)
+    return len(h)
+
+
+def calls_aug_list(xs: list[int]) -> int:
+    return aug_list(xs) + 1
+
+
+def calls_calls(h: list[int]) -> int:
+    return calls_heap_param(h)
+
+
+def local_heap() -> int:
+    xs: list[int] = []
+    return heap_param(xs, 1)
+
+
+def calls_aug_int(n: int) -> int:
+    return aug_int(n) + 1
 "#;
     write(&dir.path().join("src/calc.py"), calc);
     write(
@@ -749,10 +867,24 @@ def pair(xs: list[int]) -> tuple[int, int]:
         ("ids", "boundary"),
         ("by_name", "boundary"),
         ("untyped_ids", "boundary"),
+        // A function changing its argument spreads to its callers
+        // (Momus's second review of PR #84), also through another caller,
+        // and also to one handing it a local list (kept simple).
+        ("calls_heap_param", "bundle"),
+        ("calls_aug_list", "bundle"),
+        ("calls_calls", "bundle"),
+        ("local_heap", "bundle"),
     ] {
         let found = entry(&report, &format!("calc.py:{name}"));
         assert!(codes(found).contains(&code.to_string()), "{name}: {found}");
     }
+    let found = entry(&report, "calc.py:calls_heap_param");
+    assert!(details(found).contains("calc.py:heap_param"), "{found}");
+    assert!(
+        codes(entry(&report, "calc.py:calls_aug_int")).is_empty(),
+        "{}",
+        entry(&report, "calc.py:calls_aug_int")
+    );
     // A `tuple[T, ...]` or `frozenset` return crosses back as a list or a
     // set (Momus's review of PR #84); a fixed tuple stays a tuple.
     for (name, shape) in [

@@ -192,13 +192,22 @@ def main(argv):
             continue
         keywords = tuple(given.get("keyword_only", {}).get(key, []))
         report = {"calls": 0, "same": 0, "different": 0, "shown": [], "fallbacks": {},
-                  "unusable": 0, "original_differs": 0, "core_different": 0, "core_shown": []}
+                  "unusable": 0, "original_differs": 0, "core_different": 0, "core_shown": [],
+                  "args_changed": 0, "args_changed_shown": []}
         usable = []
         for entry in recorded[key]:
             if "unencodable" in entry or "args" not in entry:
                 report["unusable"] += 1
                 continue
             report["calls"] += 1
+            # The original changed an argument in place: the core gets a
+            # copy across the boundary, so the caller's object would stay
+            # as it was (compare counts it as a failure).
+            if entry.get("mutated"):
+                report["args_changed"] += 1
+                if len(report["args_changed_shown"]) < SHOWN:
+                    report["args_changed_shown"].append({"args": short(entry["args"]),
+                                                         "changed": entry["mutated"]})
             expected = ({"result": canonical(entry["result"])} if "result" in entry
                         else {"raised": entry["raised"]})
             args = [decode(a) for a in entry["args"]]
