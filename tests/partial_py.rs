@@ -510,6 +510,22 @@ def registered(name: str) -> int:
 
 def total(xs: list[int]) -> int:
     return sum(xs)
+
+
+def ids(xs: list[int]) -> tuple[int, ...]:
+    return tuple(xs)
+
+
+def by_name(xs: list[str]) -> dict[str, frozenset[str]]:
+    return {x: frozenset(x) for x in xs}
+
+
+def untyped_ids(xs: list[int]):
+    return tuple(xs)
+
+
+def pair(xs: list[int]) -> tuple[int, int]:
+    return (xs[0], xs[1])
 "#;
     write(&dir.path().join("src/calc.py"), calc);
     write(
@@ -528,10 +544,28 @@ def total(xs: list[int]) -> int:
         ("queue_head", "state"),
         ("register", "state"),
         ("registered", "state"),
+        ("ids", "boundary"),
+        ("by_name", "boundary"),
+        ("untyped_ids", "boundary"),
     ] {
         let found = entry(&report, &format!("calc.py:{name}"));
         assert!(codes(found).contains(&code.to_string()), "{name}: {found}");
     }
+    // A `tuple[T, ...]` or `frozenset` return crosses back as a list or a
+    // set (Momus's review of PR #84); a fixed tuple stays a tuple.
+    for (name, shape) in [
+        ("ids", "tuple[T, ...]"),
+        ("by_name", "frozenset"),
+        ("untyped_ids", "tuple[T, ...]"),
+    ] {
+        let text = details(entry(&report, &format!("calc.py:{name}")));
+        assert!(
+            text.contains("다른 종류") && text.contains(shape),
+            "{name}: {text}"
+        );
+    }
+    let text = details(entry(&report, "calc.py:pair"));
+    assert!(!text.contains("다른 종류"), "pair: {text}");
     for name in ["aug_int", "total"] {
         let found = entry(&report, &format!("calc.py:{name}"));
         let found_codes = codes(found);

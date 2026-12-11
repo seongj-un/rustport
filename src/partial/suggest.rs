@@ -458,6 +458,15 @@ fn own_reasons(
             ),
         ));
     }
+    if !f.return_shapes.is_empty() {
+        reasons.push(Reason::new(
+            "boundary",
+            format!(
+                "반환값이 경계를 넘으면 다른 종류가 됩니다(tuple[T, ...]는 list, frozenset은 set으로 돌아옵니다): {}",
+                f.return_shapes.join(", ")
+            ),
+        ));
+    }
     if !f.method {
         match signature {
             Some(Ok(signature)) => {

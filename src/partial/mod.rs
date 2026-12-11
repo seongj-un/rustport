@@ -80,6 +80,10 @@ pub struct FunctionFacts {
     pub mutated_params: Vec<String>,
     /// The module state it reads that some code changes.
     pub reads_changing_state: Vec<String>,
+    /// What it returns that crosses back as another kind (`tuple[T,
+    /// ...]`, `frozenset`).
+    #[serde(default)]
+    pub return_shapes: Vec<String>,
 }
 
 /// A parameter: `positional`, `keyword_only`, `var_positional` or

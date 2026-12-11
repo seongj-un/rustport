@@ -271,6 +271,34 @@ def immutable_hint(node):
     return False
 
 
+def return_shapes(func):
+    """What a function returns that the boundary would hand back as
+    another kind: `tuple[T, ...]` (a Rust `Vec`, so a `list`) and
+    `frozenset` (an `IndexSet`, so a `set`), anywhere in the return
+    annotation; without one, a `return tuple(..)` or `frozenset(..)`."""
+    found = set()
+    if func.returns is not None:
+        for node in ast.walk(func.returns):
+            if isinstance(node, ast.Subscript):
+                base = node.value.attr if isinstance(node.value, ast.Attribute) \
+                    else getattr(node.value, "id", None)
+                if base in ("tuple", "Tuple") and isinstance(node.slice, ast.Tuple) \
+                        and node.slice.elts and isinstance(node.slice.elts[-1], ast.Constant) \
+                        and node.slice.elts[-1].value is Ellipsis:
+                    found.add("tuple[T, ...]")
+            name = node.attr if isinstance(node, ast.Attribute) else getattr(node, "id", None)
+            if name in ("frozenset", "FrozenSet"):
+                found.add("frozenset")
+        return sorted(found)
+    for stmt in func.body:
+        for node in ast.walk(stmt):
+            if isinstance(node, ast.Return) and isinstance(node.value, ast.Call) \
+                    and isinstance(node.value.func, ast.Name) \
+                    and node.value.func.id in ("tuple", "frozenset"):
+                found.add("tuple[T, ...]" if node.value.func.id == "tuple" else "frozenset")
+    return sorted(found)
+
+
 class Facts:
     def __init__(self, project):
         self.project = project
@@ -535,6 +563,7 @@ class Facts:
             "reads_state": sorted(reads_state),
             "writes_state": sorted(writes_state),
             "mutated_params": sorted(mutated),
+            "return_shapes": return_shapes(func),
         }
 
 
