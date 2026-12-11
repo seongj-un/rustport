@@ -745,9 +745,14 @@ pub fn measure(sample: &Sample, isolation: crate::sandbox::Isolation) -> Result<
 
 /// Reads a Python project for `suggest` and `convert --partial`: the
 /// input (types observed on a sample's cases), the facts and the
-/// skeleton of the whole program.
-pub fn read_python(project: &Path, lang: Option<Lang>) -> Result<(Input, Facts, Skeleton), Error> {
-    let input = convert::read_input(project, lang)?;
+/// skeleton of the whole program. Progress lines go to stderr when
+/// `stdout_is_json`.
+pub fn read_python(
+    project: &Path,
+    lang: Option<Lang>,
+    stdout_is_json: bool,
+) -> Result<(Input, Facts, Skeleton), Error> {
+    let input = convert::read_input_with(project, lang, stdout_is_json)?;
     if input.program.lang != "python" {
         return Err(Error::usage(format!(
             "부분 변환은 아직 Python만 받습니다(5A-py; TypeScript와 C는 다음 단계): {}",
@@ -756,21 +761,33 @@ pub fn read_python(project: &Path, lang: Option<Lang>) -> Result<(Input, Facts, 
     }
     let facts = read_facts(&project.join("src"))?;
     for error in &facts.errors {
-        say!("  분석  {}", escape_controls(error));
+        progress(
+            stdout_is_json,
+            &format!("  분석  {}", escape_controls(error)),
+        );
     }
     let skeleton = skeleton::generate(&input.program, &input.package);
     Ok((input, facts, skeleton))
 }
 
+/// One progress line: stdout, or stderr when stdout is one JSON document.
+pub fn progress(stdout_is_json: bool, line: &str) {
+    if stdout_is_json {
+        note!("{line}");
+    } else {
+        say!("{line}");
+    }
+}
+
 /// `rustport suggest`.
 pub fn suggest(options: &SuggestOptions) -> Result<bool, Error> {
     let isolation = convert::isolation()?;
-    let (input, facts, skeleton) = read_python(&options.project, options.lang)?;
+    let (input, facts, skeleton) = read_python(&options.project, options.lang, options.json)?;
     let measured = match &input.sample {
         Some(sample) => {
             let measured = measure(sample, isolation)?;
             for why in &measured.missing {
-                say!("  프로파일 없음  {why}");
+                progress(options.json, &format!("  프로파일 없음  {why}"));
             }
             Some(measured)
         }

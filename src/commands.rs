@@ -325,7 +325,7 @@ pub(crate) fn cargo_step(spec: &Spec, what: &str) -> Result<(), Error> {
 /// Adds an empty `[workspace]` table to the copied manifest when it has
 /// none, so cargo treats the copy as its own workspace root instead of
 /// looking for a workspace `Cargo.toml` in the folders above it.
-fn make_workspace_root(manifest: &Path) -> Result<(), Error> {
+pub(crate) fn make_workspace_root(manifest: &Path) -> Result<(), Error> {
     let text = sample::read_toml(manifest, "Cargo.toml").map_err(|e| Error::failed(e.message()))?;
     let table: toml::Table = sample::parse_toml(manifest, &text, "Cargo.toml")
         .map_err(|e| Error::failed(e.message()))?;

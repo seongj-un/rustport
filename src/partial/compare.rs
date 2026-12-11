@@ -1,8 +1,10 @@
-//! `rustport compare <샘플> --partial <폴더>` (`docs/partial.md`): builds
-//! the core and bind crates of a partial conversion confined, puts the
-//! extension modules beside the linked copy's files and judges it three
-//! ways, everything run through `exec::run` and Landlock as `compare` runs
-//! a whole conversion:
+//! `rustport compare <샘플> --partial <폴더>` (`docs/partial.md`): makes
+//! the plan again from the sample and the folder's selection (it must be
+//! the folder's plan), builds the core and bind crates confined, links a
+//! new copy of the sample's source (the folder's `python/` is only for
+//! people to read), puts the extension modules beside it and judges it
+//! three ways, everything run through `exec::run` and Landlock as
+//! `compare` runs a whole conversion:
 //!
 //! - the cases, compared with `expected/` (the original's record);
 //! - each chosen function on the arguments the cases gave the original
@@ -28,6 +30,7 @@ use crate::exec::{self, Env};
 use crate::frontend;
 use crate::fsutil::{self, TREE_LIMITS};
 use crate::outcome::{self, Mismatch};
+use crate::partial::convert::{link, plan_for};
 use crate::partial::suggest::{hooks_argv, record_name};
 use crate::partial::{PLAN_FILE, Plan, REPORT_FILE, bind_py};
 use crate::sample::{self, Sample};
@@ -189,6 +192,10 @@ pub fn build(
             "core 크레이트를 빌드하지 않았습니다: unsafe는 bind에만 둡니다(core의 src/lib.rs에 #![forbid(unsafe_code)], unsafe 0개)",
         ));
     }
+    // The bind crate's path dependency is a workspace root of its own too
+    // (after the check, as `compare --rust` does), or cargo looks for a
+    // workspace in the folders above the copy.
+    commands::make_workspace_root(&core.join("Cargo.toml"))?;
     let bind = work.path().join("bind");
     let expected = bind_py::files(&plan.functions);
     let actual = fsutil::read_tree(&bind, TREE_LIMITS)
@@ -356,6 +363,16 @@ pub fn compare_partial(options: &PartialCompareOptions) -> Result<bool, Error> {
         );
         say!("격리: {isolation}");
     }
+    // The plan must be the one the rules make for its selection on this
+    // sample (so the bind template and the linking follow the sample, not
+    // the folder), and the linked copy is made again from the sample's
+    // source: the folder's `python/` is never run.
+    let again = plan_for(&options.sample, None, plan.selected.clone(), options.json)?.plan;
+    if again != plan {
+        return Err(Error::failed(format!(
+            "{PLAN_FILE}이 이 샘플에서 규칙이 만드는 계획과 다릅니다(같은 선택으로 convert --partial을 다시 실행해 주세요)"
+        )));
+    }
     let original = commands::prepare_original(&sample, isolation)?;
     let built = build(
         &options.partial,
@@ -366,13 +383,10 @@ pub fn compare_partial(options: &PartialCompareOptions) -> Result<bool, Error> {
     let linked_dir = fsutil::temp_dir("rustport-linked-")
         .map_err(|e| Error::failed(format!("임시 폴더를 만들지 못했습니다: {e}")))?;
     let linked = linked_dir.path().join("python");
-    fsutil::copy_tree(
-        &options.partial.join("python"),
-        &linked,
-        TREE_LIMITS,
-        &["__pycache__"],
-    )
-    .map_err(|e| Error::failed(format!("연결된 복사본을 복사하지 못했습니다: {e}")))?;
+    let src = frontend::source_folder(&sample.src_dir())?;
+    fsutil::copy_tree(&src, &linked, TREE_LIMITS, &["__pycache__"])
+        .map_err(|e| Error::failed(format!("원본 소스를 복사하지 못했습니다: {e}")))?;
+    link(&linked, &plan)?;
     for module in plan.link_modules() {
         let dir = Path::new(&module.file).parent().unwrap_or(Path::new(""));
         let to = linked
@@ -388,7 +402,6 @@ pub fn compare_partial(options: &PartialCompareOptions) -> Result<bool, Error> {
     let linked = linked
         .canonicalize()
         .map_err(|e| Error::failed(format!("연결된 복사본을 열지 못했습니다: {e}")))?;
-    let src = frontend::source_folder(&sample.src_dir())?;
     let hooks_dir = frontend::py_frontend_dir();
     let ids = plan.selected.join(",");
     let mut results = Vec::new();
@@ -403,7 +416,8 @@ pub fn compare_partial(options: &PartialCompareOptions) -> Result<bool, Error> {
     let passed = results.iter().filter(|r| r.status == Status::Pass).count();
     let different: u64 = functions
         .values()
-        .map(|f| f["different"].as_u64().unwrap_or(0) + f["panics"].as_u64().unwrap_or(0))
+        // A Rust panic other than a fallback is a different outcome there.
+        .map(|f| f["different"].as_u64().unwrap_or(0))
         .sum();
     // Calls that went back to the original, by reason, over every case.
     let mut fallback_reasons: BTreeMap<String, u64> = BTreeMap::new();

@@ -11,13 +11,14 @@ use crate::convert::{self, ConvertOptions};
 use crate::error::Error;
 use crate::frontend;
 use crate::fsutil::{self, TREE_LIMITS};
+use crate::lang::Lang;
 use crate::partial::bind_py::{self, BoundFn, BoundParam};
 use crate::partial::suggest::{self, Analysis};
 use crate::partial::{
     FunctionFacts, PLAN_FILE, Plan, REPORT_FILE, SELECTION_FILE, core_crate, read_selection,
     selection_toml,
 };
-use crate::skeleton::{self, SlotKind};
+use crate::skeleton::{self, Skeleton, SlotKind};
 use crate::text::{escape_controls, show_path};
 
 /// Version of `rustport-partial.json`.
@@ -123,9 +124,67 @@ pub fn convert_partial(options: &ConvertOptions, partial: &str) -> Result<bool, 
     }
     let selected = read_selection(partial)?;
     let isolation = convert::isolation()?;
-    let (input, facts, skeleton) = suggest::read_python(&options.project, options.lang)?;
+    let Planned { plan, core, others } = plan_for(&options.project, options.lang, selected, false)?;
+    let (selected, bundle) = (&plan.selected, &plan.bundle);
+    prepare_out(&options.out)?;
+    let out = &options.out;
+    convert::write_crate(&out.join("core"), &core_crate::library_files(&core))?;
+    convert::write_crate(&out.join("bind"), &bind_py::files(&plan.functions))?;
+    let plan_text = serde_json::to_string_pretty(&plan)
+        .map_err(|e| Error::failed(format!("JSON을 만들지 못했습니다: {e}")))?;
+    convert::write_crate(
+        out,
+        &BTreeMap::from([
+            (
+                SELECTION_FILE.to_string(),
+                selection_toml(selected, &others),
+            ),
+            (PLAN_FILE.to_string(), format!("{plan_text}\n")),
+        ]),
+    )?;
+    let src = frontend::source_folder(&options.project.join("src"))?;
+    let python = out.join("python");
+    fsutil::copy_tree(&src, &python, TREE_LIMITS, &["__pycache__"])
+        .map_err(|e| Error::failed(format!("원본 소스를 복사하지 못했습니다: {e}")))?;
+    link(&python, &plan)?;
+    say!(
+        "부분 변환: 고른 함수 {}개, 함께 옮길 함수 {}개, 확장 모듈 {}개",
+        selected.len(),
+        others.len(),
+        plan.link_modules().len()
+    );
+    for id in bundle {
+        say!("  core  {}", escape_controls(id));
+    }
+    say!("결과: {}", show_path(out));
+    crate::partial::compare::check_build(out, options.target_dir.as_deref(), isolation)?;
+    say!("cargo check: core와 bind를 확인했습니다");
+    Ok(true)
+}
+
+/// What the rules make of a selection: the plan, the core skeleton and
+/// the bundle's functions beyond the selection.
+pub struct Planned {
+    pub plan: Plan,
+    pub core: Skeleton,
+    pub others: Vec<String>,
+}
+
+/// The rules' plan for `selected` in `project` (`convert --partial`
+/// writes it; `compare --partial` makes it again and requires the
+/// folder's plan to be the same). Progress lines go to stderr when
+/// `stdout_is_json`.
+pub fn plan_for(
+    project: &Path,
+    lang: Option<Lang>,
+    selected: Vec<String>,
+    stdout_is_json: bool,
+) -> Result<Planned, Error> {
+    let (input, facts, skeleton) = suggest::read_python(project, lang, stdout_is_json)?;
     let analysis = suggest::analyze(&input.program, &facts, &skeleton, None);
     let bundle = bundle_of(&selected, &analysis, &facts.functions)?;
+    let by_id: BTreeMap<&str, &FunctionFacts> =
+        facts.functions.iter().map(|f| (f.id.as_str(), f)).collect();
     let mut keep: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for id in &bundle {
         if let Some((file, name)) = id.split_once(':') {
@@ -136,24 +195,21 @@ pub fn convert_partial(options: &ConvertOptions, partial: &str) -> Result<bool, 
     }
     let pruned = core_crate::prune(&input.program, &keep);
     let core = skeleton::generate(&pruned, bind_py::CORE_LIB);
+    let slots: BTreeMap<(&str, &str), &skeleton::Slot> = core
+        .slots
+        .iter()
+        .filter(|s| s.kind == SlotKind::Function && s.owner.is_none())
+        .map(|s| ((s.ts_file.as_str(), s.ts_name.as_str()), s))
+        .collect();
     let mut functions = Vec::new();
     for id in &selected {
         let (file, name) = id.split_once(':').expect("checked ids");
-        let slot = core
-            .slots
-            .iter()
-            .find(|s| {
-                s.kind == SlotKind::Function
-                    && s.owner.is_none()
-                    && s.ts_file == file
-                    && s.ts_name == name
-            })
-            .ok_or_else(|| {
-                Error::failed(format!(
-                    "core 뼈대에 함수 자리가 없습니다: {}",
-                    escape_controls(id)
-                ))
-            })?;
+        let slot = slots.get(&(file, name)).copied().ok_or_else(|| {
+            Error::failed(format!(
+                "core 뼈대에 함수 자리가 없습니다: {}",
+                escape_controls(id)
+            ))
+        })?;
         let signature = slot.signature.as_deref().ok_or_else(|| {
             Error::failed(format!(
                 "core 뼈대가 시그니처를 정하지 못했습니다: {}",
@@ -170,12 +226,7 @@ pub fn convert_partial(options: &ConvertOptions, partial: &str) -> Result<bool, 
                 escape_controls(id)
             ))
         })?;
-        let facts_params = &facts
-            .functions
-            .iter()
-            .find(|f| &f.id == id)
-            .expect("judged ids have facts")
-            .params;
+        let facts_params = &by_id[id.as_str()].params;
         if facts_params.len() != params.len() {
             return Err(Error::failed(format!(
                 "Python 매개변수와 core 시그니처의 매개변수 수가 다릅니다: {}",
@@ -201,52 +252,20 @@ pub fn convert_partial(options: &ConvertOptions, partial: &str) -> Result<bool, 
             throws,
         });
     }
+    let chosen: BTreeSet<&String> = selected.iter().collect();
+    let others: Vec<String> = bundle
+        .iter()
+        .filter(|id| !chosen.contains(id))
+        .cloned()
+        .collect();
     let plan = Plan {
         schema_version: PLAN_SCHEMA_VERSION,
         lang: "python".to_string(),
-        selected: selected.clone(),
-        bundle: bundle.clone(),
+        selected,
+        bundle,
         functions,
     };
-    prepare_out(&options.out)?;
-    let out = &options.out;
-    convert::write_crate(&out.join("core"), &core_crate::library_files(&core))?;
-    convert::write_crate(&out.join("bind"), &bind_py::files(&plan.functions))?;
-    let others: Vec<String> = bundle
-        .iter()
-        .filter(|id| !selected.contains(id))
-        .cloned()
-        .collect();
-    let plan_text = serde_json::to_string_pretty(&plan)
-        .map_err(|e| Error::failed(format!("JSON을 만들지 못했습니다: {e}")))?;
-    convert::write_crate(
-        out,
-        &BTreeMap::from([
-            (
-                SELECTION_FILE.to_string(),
-                selection_toml(&selected, &others),
-            ),
-            (PLAN_FILE.to_string(), format!("{plan_text}\n")),
-        ]),
-    )?;
-    let src = frontend::source_folder(&options.project.join("src"))?;
-    let python = out.join("python");
-    fsutil::copy_tree(&src, &python, TREE_LIMITS, &["__pycache__"])
-        .map_err(|e| Error::failed(format!("원본 소스를 복사하지 못했습니다: {e}")))?;
-    link(&python, &plan)?;
-    say!(
-        "부분 변환: 고른 함수 {}개, 함께 옮길 함수 {}개, 확장 모듈 {}개",
-        selected.len(),
-        others.len(),
-        plan.link_modules().len()
-    );
-    for id in &bundle {
-        say!("  core  {}", escape_controls(id));
-    }
-    say!("결과: {}", show_path(out));
-    crate::partial::compare::check_build(out, options.target_dir.as_deref(), isolation)?;
-    say!("cargo check: core와 bind를 확인했습니다");
-    Ok(true)
+    Ok(Planned { plan, core, others })
 }
 
 /// Runs `partial_link.py` on the copy, confined, writing only there.
