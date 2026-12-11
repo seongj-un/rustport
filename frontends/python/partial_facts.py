@@ -234,7 +234,6 @@ def is_main_guard(test):
 QUIET_STATEMENTS = (ast.Import, ast.ImportFrom, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef,
                     ast.Pass, ast.Global, ast.Nonlocal, ast.Delete) \
     + ((ast.TypeAlias,) if hasattr(ast, "TypeAlias") else ())
-RUNNING_STATEMENTS = (ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith, ast.Raise)
 
 
 def loop_depth(body):
@@ -480,8 +479,6 @@ class Facts:
                 if isinstance(stmt.value, ast.Constant):
                     continue
                 return stmt.lineno
-            if isinstance(stmt, RUNNING_STATEMENTS):
-                return stmt.lineno
             if isinstance(stmt, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
                 if stmt.value is not None and self.calls_program(module, stmt.value):
                     return stmt.lineno
@@ -507,6 +504,8 @@ class Facts:
                     return stmt.lineno
                 stack.extend(reversed([s for case in stmt.cases for s in case.body]))
                 continue
+            # Anything else runs at import: a loop, `with`, `raise`, and a
+            # statement this does not know.
             return stmt.lineno
         return None
 
