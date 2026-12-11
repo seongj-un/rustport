@@ -193,6 +193,58 @@ pub fn list_files(
     Ok(files)
 }
 
+/// The permission bits (`0o7777`) of every regular file and folder under
+/// `root`, by relative path; a folder's path ends with `/` (`out/`). Links
+/// and special files are errors, as in [`list_files`].
+pub fn entry_modes(root: &Path, limits: Limits) -> Result<BTreeMap<String, u32>, WalkError> {
+    let mut out = BTreeMap::new();
+    let mut entries_seen = 0usize;
+    let mut stack = vec![(String::new(), root.to_path_buf())];
+    while let Some((prefix, dir)) = stack.pop() {
+        let shown = if prefix.is_empty() { "." } else { &prefix };
+        let entries = fs::read_dir(&dir).map_err(|e| WalkError::Io(shown.to_string(), e))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| WalkError::Io(shown.to_string(), e))?;
+            entries_seen += 1;
+            if entries_seen > limits.max_entries {
+                return Err(WalkError::TooManyEntries(limits.max_entries));
+            }
+            let raw_name = entry.file_name();
+            let rel_of = |name: &str| {
+                if prefix.is_empty() {
+                    name.to_string()
+                } else {
+                    format!("{prefix}/{name}")
+                }
+            };
+            let name = match raw_name.to_str() {
+                Some(name) if !name.chars().any(char::is_control) => name.to_string(),
+                _ => {
+                    return Err(WalkError::BadName(escape_controls(&rel_of(
+                        &raw_name.to_string_lossy(),
+                    ))));
+                }
+            };
+            let rel = rel_of(&name);
+            let meta =
+                fs::symlink_metadata(entry.path()).map_err(|e| WalkError::Io(rel.clone(), e))?;
+            let mode = meta.permissions().mode() & 0o7777;
+            let file_type = meta.file_type();
+            if file_type.is_symlink() {
+                return Err(WalkError::Link(rel));
+            } else if file_type.is_dir() {
+                out.insert(format!("{rel}/"), mode);
+                stack.push((rel, entry.path()));
+            } else if file_type.is_file() {
+                out.insert(rel, mode);
+            } else {
+                return Err(WalkError::Special(rel));
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Contents of every regular file under `root`, by relative path.
 pub fn read_tree(root: &Path, limits: Limits) -> Result<BTreeMap<String, Vec<u8>>, WalkError> {
     let mut total = 0u64;

@@ -704,6 +704,13 @@ fn print_mismatches(mismatches: &[Mismatch], sides: &Sides) {
             (_, Some(FileProblem::WronglyDeleted)) => {
                 say!("      {name}: {}에서만 지워졌습니다", sides.actual)
             }
+            (_, Some(FileProblem::Mode)) => say!(
+                "      {name}: 권한 비트가 다릅니다. {} {}, {} {}",
+                sides.expected,
+                m.expected.as_deref().unwrap_or("(바꾸지 않음)"),
+                sides.actual,
+                m.actual.as_deref().unwrap_or("(바꾸지 않음)")
+            ),
             _ => {
                 say!(
                     "      {name}: {}번째 줄부터 다릅니다",

@@ -35,7 +35,9 @@ Linux의 Landlock으로 프로세스가 열 수 있는 파일을 허용 목록�
   - 원본 실행과 원본 빌드: 샘플 `src/`
   - cargo 빌드: 크레이트 사본, `CARGO_HOME`의 `registry/`, `git/`, `config.toml`, `~/.cargo/config.toml`. `CARGO_HOME/credentials.toml`은 읽을 수 없습니다.
 - 읽기와 쓰기: `/dev/null`, `/dev/zero`, `/dev/full`
-- 모든 권한: 그 실행의 임시 폴더(케이스의 작업 폴더, `HOME`, `TMPDIR`), 원본 빌드 폴더, cargo의 target 폴더와 임시 폴더
+- 모든 권한: 케이스 실행의 작업 폴더, `HOME`, `TMPDIR`(세 폴더를 담은 실행 폴더 자체는 아닙니다. 거기에 쓴 것은 비교되지 않기 때문입니다, issue #71), 원본 빌드 폴더, cargo의 target 폴더와 임시 폴더
+- 읽기: 케이스 실행의 stdin 사본 파일 하나(`/dev/stdin`을 경로로 다시 여는 프로그램용)
+- 케이스 실행은 umask `0022`로 시작합니다(`Limits::CASE`). 케이스가 만든 파일과 폴더의 권한 비트를 비교하기 때문입니다([docs/samples.md](samples.md#비교-항목)).
 
 ABI별로 더 막는 것:
 
@@ -58,7 +60,7 @@ Landlock ABI 4가 막지 못하는 것을 seccomp 필터로 막습니다. 구현
   - 시험: CI는 ABI 8이라 rustport가 이 규칙을 고르지 않습니다. 그래서 `exec` 시험은 ABI를 4로 낮춰 고정한 격리(`Policy::confine(4, ...)`)로 이 규칙을 실제 커널에 걸고, 밖의 프로세스에 `kill -TERM`, `F_SETOWN`+`O_ASYNC`, `FIOSETOWN`+`O_ASYNC`, `sched_setscheduler(SCHED_IDLE)`가 모두 EPERM으로 거절되는 것, 자기 그룹 `kill -0 0`과 자기 자신 `kill -TERM $$`는 되는 것을 확인합니다. 밖의 프로세스는 120초 동안 살아 있게 띄우고, 탐침이 끝난 직후 `/proc/<pid>/stat`으로 살아 있는지와 스케줄 정책이 그대로인지 본 뒤 시험이 직접 끝냅니다. 같은 시도를 격리 없이 하면 세 프로세스가 실제로 끝나고 하나는 `SCHED_IDLE`이 되는 것도 확인합니다. 이 서버와 CI 모두에서 돕니다.
 - **다른 프로세스의 자원 상한과 스케줄**: `prlimit64`는 pid 인자가 0(자기 자신, `setrlimit`이 쓰는 형태)일 때만 허용합니다. 막지 않으면 다른 프로세스의 `RLIMIT_NOFILE` hard limit을 낮춰 그 프로세스가 재시작 전까지 망가집니다. `setpriority`와 `ioprio_set`은 프로세스 하나(`PRIO_PROCESS`, `IOPRIO_WHO_PROCESS`)이고 그것이 자기 자신(0)이거나 rustport가 띄운 프로세스일 때만 허용합니다(`PRIO_USER`는 계정의 모든 프로세스를 바꿉니다). `sched_setscheduler`, `sched_setparam`, `sched_setattr`, `sched_setaffinity`도 pid가 0이거나 rustport가 띄운 프로세스일 때만 허용합니다. 막지 않으면 밖의 프로세스를 `SCHED_IDLE`로 바꿔 거의 멈추게 할 수 있습니다. 신호 규칙과 같은 형태로, rustport가 띄운 프로세스 자신(pid, 또는 0)만 됩니다. 다른 스레드를 tid로 지정하는 호출(`pthread_setaffinity_np`, `pthread_setschedparam`, 스레드별 `setpriority`)과 자손 프로세스의 호출(0이 아닌 자기 pid)은 거절됩니다.
 - **소유자**: `chown`, `fchown`, `lchown`, `fchownat`은 빌드와 케이스 실행 모두 거절합니다.
-- **권한(케이스 실행)**: `chmod`, `fchmod`, `fchmodat`, `fchmodat2`와 ACL을 바꾸는 확장 속성 호출(`setxattr`, `removexattr`과 그 `l`, `f`, `at` 형태)은 아무것도 바꾸지 않고 성공(0)을 돌려줍니다(`SECCOMP_RET_ERRNO`에 errno 0). 막지 않으면 격리된 코드가 허용 목록 밖의 폴더를 `0000`으로 바꿀 수 있습니다. `~/.hermes`라면 게이트웨이가 설정을 읽지 못하고, 재시작해도 풀리지 않습니다. 오류로 거절하지 않고 성공을 돌려주는 이유는, `std::fs::copy`(복사본에 `fchmod`)나 `shutil.copy` 같은 흔한 호출이 실패해서 맞게 변환된 프로그램이 실패로 판정되지 않게 하기 위해서입니다. 파일 권한은 비교 항목이 아니라서, 권한 변경과 그 오류는 판정에서 보이지 않습니다. 없는 파일에 대한 `chmod`(ENOENT)나 잘못된 fd에 대한 `fchmod`(EBADF)도 성공하므로, 그 오류를 처리하는 원본은 "성공"으로 기록되고, `chmod`를 빼먹은 변환도 같은 출력을 내서 통과합니다(`docs/samples.md`의 샘플 작성 규칙).
+- **권한(케이스 실행)**: `chmod`, `fchmod`, `fchmodat`, `fchmodat2`와 ACL을 바꾸는 확장 속성 호출(`setxattr`, `removexattr`과 그 `l`, `f`, `at` 형태)은 아무것도 바꾸지 않고 성공(0)을 돌려줍니다(`SECCOMP_RET_ERRNO`에 errno 0). 막지 않으면 격리된 코드가 허용 목록 밖의 폴더를 `0000`으로 바꿀 수 있습니다. `~/.hermes`라면 게이트웨이가 설정을 읽지 못하고, 재시작해도 풀리지 않습니다. 오류로 거절하지 않고 성공을 돌려주는 이유는, `std::fs::copy`(복사본에 `fchmod`)나 `shutil.copy` 같은 흔한 호출이 실패해서 맞게 변환된 프로그램이 실패로 판정되지 않게 하기 위해서입니다. 파일을 만들 때 준 권한 비트(`open`, `mkdir`의 mode와 umask)는 비교 항목이지만(issue #71), 만든 뒤의 권한 변경과 그 오류는 판정에서 보이지 않습니다. 없는 파일에 대한 `chmod`(ENOENT)나 잘못된 fd에 대한 `fchmod`(EBADF)도 성공하므로, 그 오류를 처리하는 원본은 "성공"으로 기록되고, `chmod`를 빼먹은 변환도 같은 출력을 내서 통과합니다(`docs/samples.md`의 샘플 작성 규칙).
   - 이 규칙 때문에 동작이 달라지는 프로그램: `chmod +x`로 실행 권한을 붙인 뒤 그 파일을 실행하는 프로그램은, 권한이 붙지 않아 실행이 `Permission denied`로 실패합니다. 원본과 Rust가 같은 조건이라 판정은 공정하지만, 그런 프로그램은 케이스로 검증할 수 없습니다. 파일의 권한을 읽어 출력하는 프로그램도 원래와 다른 값을 봅니다(원본과 Rust 모두 같은 값). 확장 속성을 쓰는 프로그램도 쓴 값이 남지 않습니다.
 - **권한(빌드)**: 빌드에서는 mode에 setuid나 setgid 비트(`06000`)가 있을 때만 거절합니다. 계정 소유의 실행 파일에 setuid를 붙이면 그 파일을 실행할 수 있는 다른 계정이 hermes 권한을 얻습니다(이 서버의 `/home`은 nosuid가 아닙니다).
   - 빌드에서 권한 변경 전체를 막지 않는 이유: C 샘플의 원본 빌드에서 시스템 링커(`/usr/bin/ld`)가 결과 파일을 경로로 `chmod(path, 0775)`해 실행 권한을 붙입니다(strace로 확인). 경로를 볼 수 없는 seccomp로 이것만 허용할 방법이 없어서, 전체를 막거나 무효로 하면 원본 실행 파일에 실행 권한이 없어 C 샘플이 깨집니다(변이 시험에서 wordstat `record` 0/17). 빌드에 남는 위험은 "남은 위험"에 적었습니다.

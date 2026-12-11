@@ -22,17 +22,27 @@ pub struct Limits {
     /// the headroom is large enough that they rarely reach it, and only stops
     /// a runaway fork (`docs/sandbox.md`).
     pub tasks_headroom: u64,
+    /// The file mode creation mask the program starts with; `None` keeps
+    /// rustport's own. Case runs fix it (issue #71): the permission bits
+    /// of what a case makes are compared, and must not depend on the
+    /// umask of the account that records or compares.
+    pub umask: Option<u32>,
 }
 
 /// Tasks a run may add on top of the account's count at its start.
 const TASKS_HEADROOM: u64 = 2048;
 
+/// The umask of every case run: what a program makes with mode 0o666 is
+/// 0o644, with 0o777 0o755.
+pub const CASE_UMASK: u32 = 0o022;
+
 impl Limits {
-    /// Case runs: files up to the 64 MiB work folder limit.
+    /// Case runs: files up to the 64 MiB work folder limit, umask 0o022.
     pub const CASE: Limits = Limits {
         file_size: 64 * MIB,
         data: 2 * GIB,
         tasks_headroom: TASKS_HEADROOM,
+        umask: Some(CASE_UMASK),
     };
     /// The Go frontend: it reads the source and prints JSON, so it needs
     /// far less than a build; 1 GiB keeps one conversion from taking the
@@ -42,12 +52,14 @@ impl Limits {
         file_size: 64 * MIB,
         data: GIB,
         tasks_headroom: TASKS_HEADROOM,
+        umask: None,
     };
     /// Builds (an original's build command, cargo): build outputs are larger.
     pub const BUILD: Limits = Limits {
         file_size: GIB,
         data: 2 * GIB,
         tasks_headroom: TASKS_HEADROOM,
+        umask: None,
     };
 
     /// The limits as `setrlimit` values, never above the current hard limits
@@ -85,7 +97,10 @@ impl Limits {
                 },
             );
         }
-        Ok(Prepared { values })
+        Ok(Prepared {
+            values,
+            umask: self.umask,
+        })
     }
 }
 
@@ -93,6 +108,7 @@ impl Limits {
 #[derive(Clone, Copy)]
 pub struct Prepared {
     values: [(libc::__rlimit_resource_t, libc::rlimit); 4],
+    umask: Option<u32>,
 }
 
 impl std::fmt::Debug for Prepared {
@@ -114,6 +130,11 @@ impl Prepared {
             if unsafe { libc::setrlimit(*resource, value) } != 0 {
                 return Err(io::Error::last_os_error());
             }
+        }
+        if let Some(mask) = self.umask {
+            // SAFETY: umask only sets the calling process's mask; it
+            // cannot fail.
+            unsafe { libc::umask(mask as libc::mode_t) };
         }
         Ok(())
     }

@@ -1534,6 +1534,7 @@ fn extract_py_within(src: &Path, data: u64) -> Program {
         file_size: 64 << 20,
         data,
         tasks_headroom: 2048,
+        umask: None,
     });
     let out = rustport::exec::run(&spec).unwrap_or_else(|e| panic!("{e:?}"));
     assert!(
