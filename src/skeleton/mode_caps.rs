@@ -137,17 +137,19 @@ mod tests {
 
     #[test]
     fn caps_are_the_union_of_each_kinds_bounds() {
+        // Neither record alone gives the cap: it is their union, not the
+        // first or the last.
         let caps = mode_caps(&program(vec![
-            record("writeFileSync", Some(0o600)),
-            record("os.OpenFile", Some(0o640)),
-            record("mkdirSync", Some(0o700)),
-            record("Path.mkdir", Some(0o750)),
+            record("writeFileSync", Some(0o640)),
+            record("os.OpenFile", Some(0o604)),
+            record("mkdirSync", Some(0o750)),
+            record("Path.mkdir", Some(0o705)),
         ]));
         assert_eq!(
             caps,
             ModeCaps {
-                file: Some(0o640),
-                folder: Some(0o750)
+                file: Some(0o644),
+                folder: Some(0o755)
             }
         );
         // A record without a bound leaves its kind without a cap; a kind
