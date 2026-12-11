@@ -790,7 +790,10 @@ fn module_alias_and_class_lookups_of_2000_read_in_time() {
 /// searched the list: 6.1 s at n=8000 where n=2000 took 0.6 s). Two
 /// shapes, a module used as a value and a file removal per line, at
 /// n=2000, 4000 and 8000: every mark is listed once, each run is in time,
-/// and four times the marks take well under sixteen times as long.
+/// and four times the marks take under four times as long plus half a
+/// second (linear: about 3x; main's code: 8-10x). Each size runs twice
+/// and keeps the faster run, so a busy machine slowing one run does not
+/// fail the test.
 #[test]
 fn unsupported_marks_cost_their_number() {
     for (shape, line) in [
@@ -809,15 +812,19 @@ fn unsupported_marks_cost_their_number() {
                 text.push('\n');
             }
             fs::write(dir.path().join("main.py"), text).unwrap();
-            let started = std::time::Instant::now();
-            let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
-            let elapsed = started.elapsed();
-            assert!(elapsed.as_secs() < 60, "{shape} n={n}: {elapsed:?}");
-            assert_eq!(program.unsupported.len(), n, "{shape} n={n}");
-            took.push(elapsed.as_secs_f64());
+            let mut fastest = f64::MAX;
+            for _ in 0..2 {
+                let started = std::time::Instant::now();
+                let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+                let elapsed = started.elapsed();
+                assert!(elapsed.as_secs() < 60, "{shape} n={n}: {elapsed:?}");
+                assert_eq!(program.unsupported.len(), n, "{shape} n={n}");
+                fastest = fastest.min(elapsed.as_secs_f64());
+            }
+            took.push(fastest);
         }
         assert!(
-            took[2] < 6.0 * took[0] + 1.0,
+            took[2] < 4.0 * took[0] + 0.5,
             "{shape}: n=2000 {:.2}s, n=8000 {:.2}s",
             took[0],
             took[2]
