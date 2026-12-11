@@ -46,6 +46,13 @@ pub const COSTLY_SHARE: f64 = 0.5;
 /// there): a chain of 2000 calls would otherwise write 2000² ids.
 pub const BUNDLE_SHOWN: usize = 50;
 
+/// The most bundle members `suggest` counts per function. Each
+/// candidate's bundle is its own walk down the calls, so a chain of n
+/// functions would cost n² without a cap; past it the bundle is marked
+/// incomplete (such a function is a poor partial conversion anyway).
+/// `convert --partial` walks the whole bundle once.
+pub const BUNDLE_WALK: usize = 500;
+
 /// Version of `rustport-suggest.json`.
 pub const SCHEMA_VERSION: u32 = 1;
 
@@ -221,8 +228,11 @@ pub struct Judged {
     /// The project functions moved with it (what it calls, directly or
     /// not), up to [`BUNDLE_SHOWN`].
     pub bundle: Vec<String>,
+    /// At most [`BUNDLE_WALK`].
     pub bundle_size: usize,
-    /// Its lines and its bundle's.
+    /// False when the walk stopped at [`BUNDLE_WALK`] members.
+    pub bundle_complete: bool,
+    /// Its lines and its bundle's (as far as counted).
     pub bundle_lines: u64,
     /// The core function's signature the rules wrote.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -515,6 +525,7 @@ pub fn analyze(
             reasons,
             bundle: Vec::new(),
             bundle_size: 0,
+            bundle_complete: true,
             bundle_lines: u64::from(f.lines),
             signature: signatures.get(&f.id).and_then(|s| s.clone().ok()),
             profile: None,
@@ -558,20 +569,27 @@ pub fn analyze(
             judged[i].reasons.push(Reason::new("bundle", text));
         }
     }
-    // Bundles: what each candidate calls, directly or not.
+    // Bundles: what each candidate calls, directly or not, up to
+    // BUNDLE_WALK members. `mark[c] == i + 1` is "seen in i's walk", so no
+    // walk clears a table of n.
+    let mut mark: Vec<usize> = vec![0; n];
     for i in 0..n {
         if !judged[i].reasons.is_empty() {
             continue;
         }
-        let mut seen = vec![false; n];
-        seen[i] = true;
+        let round = i + 1;
+        mark[i] = round;
         let mut queue: VecDeque<usize> = callees[i].iter().copied().collect();
         let mut members = Vec::new();
         while let Some(c) = queue.pop_front() {
-            if seen[c] {
+            if mark[c] == round {
                 continue;
             }
-            seen[c] = true;
+            if members.len() == BUNDLE_WALK {
+                judged[i].bundle_complete = false;
+                break;
+            }
+            mark[c] = round;
             members.push(c);
             queue.extend(callees[c].iter().copied());
         }
@@ -823,7 +841,11 @@ fn print_table(analysis: &Analysis) {
         let per_call = j
             .per_call_us
             .map_or("-".to_string(), |u| format!("{u:.1}µs"));
-        let mut bundle = format!("{}개 함수, {}줄", j.bundle_size + 1, j.bundle_lines);
+        let mut bundle = if j.bundle_complete {
+            format!("{}개 함수, {}줄", j.bundle_size + 1, j.bundle_lines)
+        } else {
+            format!("{}개 넘는 함수", j.bundle_size + 1)
+        };
         if j.costly {
             bundle.push_str("  손해: 호출이 잦고 짧아 경계 비용이 큽니다");
         } else if j.profile.is_some_and(|p| p.calls == 0) {

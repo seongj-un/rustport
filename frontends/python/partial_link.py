@@ -89,11 +89,18 @@ def link(path, module):
         if node.body[0].lineno == node.lineno:
             fail(f"{module['file']}:{node.lineno}: a one-line def cannot be linked")
         selected.append((node, function))
-    # Bottom to top, so the line numbers above stay right.
-    selected.sort(key=lambda pair: pair[0].lineno, reverse=True)
+    # Top to bottom in one pass over the lines (linear in the file): the
+    # linking code goes above the first chosen function (its decorators
+    # included), then each chosen function keeps its decorators, def lines
+    # and docstring, gets the call as its body, and is followed by the
+    # original under its new name.
+    selected.sort(key=lambda pair: pair[0].lineno)
+    first_line = min([selected[0][0].lineno] + [d.lineno for d in selected[0][0].decorator_list])
+    out = lines[: first_line - 1]
+    out.append(PREAMBLE.format(extension=module["extension"]))
+    cursor = first_line - 1
     for node, function in selected:
-        body = node.body
-        first = body[0]
+        first = node.body[0]
         docstring = isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant) \
             and isinstance(first.value.value, str)
         line = lines[first.lineno - 1]
@@ -102,19 +109,18 @@ def link(path, module):
         stub = (f"{indent}return _rustport_call({function['id']!r}, _rustport_ext.{function['name']}, "
                 f"_rustport_orig_{function['name']}{', ' + args if args else ''})\n")
         keep_until = first.end_lineno if docstring else first.lineno - 1
-        original = lines[node.lineno - 1: node.end_lineno]
         renamed, count = re.subn(rf"^(\s*)def\s+{re.escape(function['name'])}\s*\(",
-                                 rf"\1def _rustport_orig_{function['name']}(", original[0], count=1)
+                                 rf"\1def _rustport_orig_{function['name']}(", lines[node.lineno - 1],
+                                 count=1)
         if count != 1:
             fail(f"{module['file']}:{node.lineno}: the def line of {function['name']} did not read")
-        original[0] = renamed
-        new = lines[: keep_until] + [stub, "\n", "\n"] + original + lines[node.end_lineno:]
-        lines = new
-    first_line = min(min([n.lineno] + [d.lineno for d in n.decorator_list]) for n, _ in selected)
-    preamble = PREAMBLE.format(extension=module["extension"])
-    lines = lines[: first_line - 1] + [preamble] + lines[first_line - 1:]
+        out.extend(lines[cursor:keep_until])
+        out.extend([stub, "\n", "\n", renamed])
+        out.extend(lines[node.lineno: node.end_lineno])
+        cursor = node.end_lineno
+    out.extend(lines[cursor:])
     with open(path, "w", encoding="utf-8") as handle:
-        handle.write("".join(lines))
+        handle.write("".join(out))
 
 
 def main(argv):
