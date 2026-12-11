@@ -32,7 +32,7 @@ target/debug/rustport convert samples/go/invstock --out /tmp/invstock-skel --ske
   - `std::process`는 모두 거절합니다(`go::os::exit`를 씁니다).
   - `std`의 출력 매크로(`println!`, `print!`, `eprintln!`, `eprint!`, `dbg!`, `std::println!`)와 `std::io`의 `stdout`·`stderr`·`stdin`을 거절합니다. 런타임은 Go처럼 버퍼 없이 쓰는데, `std`의 stdout은 줄바꿈까지 담아 두므로 `go::os::exit`에서 잃을 수 있습니다. 런타임 매크로(`go::println!`)는 받습니다.
   - `rt_` 쓰기 함수(`rt_write_file`, `rt_create`, `rt_open_file`, `rt_mkdir`, `rt_mkdir_all`)는 원본 Go 함수가 파일을 쓸 때만 받습니다.
-  - 권한은 프런트엔드가 `go/types`로 기록한 출처(`file_modes`)와 비교합니다. TypeScript와 같은 검사입니다: 이름 중 하나(대소문자와 `_` 무시, 응답이 그 이름을 다른 리터럴에 묶으면 안 됨)나 리터럴 전부가 `rt_` 호출 인자에 있어야 합니다.
+  - 권한 인자의 모양은 보지 않습니다(issue #71). 런타임이 원본 호출의 상한으로 막고 compare가 권한 비트를 비교합니다(아래 "파일 권한"). 호출 수와 클로저 규칙은 그대로입니다.
 
 ## 필요한 것
 
@@ -74,9 +74,11 @@ target/debug/rustport convert samples/go/invstock --out /tmp/invstock-skel --ske
 TypeScript와 같은 원칙입니다(`docs/convert.md`의 파일 권한).
 - `go/types`로 풀린 `os.WriteFile`, `os.OpenFile`, `os.MkdirAll`, `os.Mkdir`, `os.Create` 호출만 기록합니다.
 - 권한 인자가 리터럴이면 값을, 상수나 변수면 이름을, 그 밖이면 unknown을 기록합니다. unknown이 있으면 모델 호출 전에 멈춥니다.
+- 기록마다 그 호출이 줄 수 있는 비트의 최대 `bound`를 적습니다(issue #71, `frontends/go/modebound.go`). 상수와 변환은 값으로, 지역 변수는 함수 안의 모든 대입(`&m`, `m++`, `range` 대상이면 상한 없음)으로, 매개변수는 그 함수를 부르는 모든 호출의 인자로 따라갑니다. 함수나 메서드를 값으로 쓰면 부르는 쪽을 다 알 수 없어 상한 없음입니다. 멤버, 패키지 변수, 호출 결과도 상한 없음입니다. 32단계까지 따라가고 순환은 상한 없음입니다. 지역 변수의 출처는 함수마다 한 번만 걷고 깊이별로 기억합니다(같은 이름 2000번 대입, 사슬 2000단계가 몇 초 안, `mode_bounds_read_in_seconds`).
+- 규칙이 파일(`WriteFile`, `OpenFile`, `Create`)과 폴더(`Mkdir`, `MkdirAll`) 상한을 합쳐 `main`의 첫 줄에서 `go::os::seal_mode_caps(..)`로 봉인합니다. `rt_open_file`(`O_CREATE`일 때, `rt_write_file`과 `rt_create`도 이것을 거침), `rt_mkdir`, `rt_mkdir_all`은 시스템 호출 전에 상한을 넘는 비트를 `*PathError`(`open out.txt: permission bits 0777 are more than the original program gives (0644)`)로 거절합니다. 비교는 시스템에 가는 비트(`syscall_mode`)로 합니다.
 - 호출이 함수 리터럴(`func(..) {..}`) 안에 있으면 `in_function_literal`을 적습니다. 응답은 그런 함수에서만 클로저 안에서 `rt_` 쓰기를 부를 수 있습니다(PR #70 리뷰, `docs/convert.md`).
-- "권한 없음"은 권한이 0666으로 고정된 `os.Create`에만 씁니다.
-- 패키지 변수의 초기값이 파일을 쓰면(`var save = func(..) error { return os.WriteFile(..) }`) 그 기록이 그 변수의 자리에 붙습니다. 함수 자리와 같게 응답 검사가 `rt_write_file`을 허용하고 권한을 대조합니다(issue #55).
+- "권한 없음"은 권한이 0666으로 고정된 `os.Create`에만 씁니다(상한 0o666).
+- 패키지 변수의 초기값이 파일을 쓰면(`var save = func(..) error { return os.WriteFile(..) }`) 그 기록이 그 변수의 자리에 붙습니다. 함수 자리와 같게 응답 검사가 `rt_write_file`을 허용하고 호출 수를 셉니다(issue #55).
 - 런타임은 권한 인자를 Go의 `syscallMode`와 같게 시스템에 넘깁니다. 아래 9비트(0o777)와, Go의 `os.ModeSetuid`, `os.ModeSetgid`, `os.ModeSticky`(런타임의 `MODE_SETUID` 등)만 setuid·setgid·sticky 비트가 됩니다. 그래서 `os.WriteFile(p, d, 0o4755)`는 Go처럼 0755 파일을 만듭니다. 대조 표 `go_expected.go`의 `mode.*` 항목이 이것을 Go 1.27.5 결과와 맞춥니다.
 - 변환된 코드의 쓰기는 런타임의 `rt_write_file`, `rt_create`, `rt_open_file`, `rt_mkdir`, `rt_mkdir_all`로만 합니다. 원본에서 파일을 쓰지 않는 함수가 이것을 부르면 거절합니다.
 
