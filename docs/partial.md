@@ -1,0 +1,112 @@
+# 부분 변환(5단계, 5A-py)
+
+프로젝트 전체가 아니라 사용자가 고른 함수만 Rust로 옮기고, 나머지 원본 코드가 그 Rust 함수를 부르게 하는 경로입니다. 웹 프레임워크, ORM, 입출력처럼 옮기기 어려운 바깥층은 원본에 두고, 시간이 많이 드는 계산 핵심만 옮기는 것이 목적입니다. 원칙은 전체 변환과 같이 "모르면 멈춤"입니다. 옮길 수 없는 함수는 이유와 함께 후보에서 빼고, 경계를 넘을 수 없는 값은 조용히 바꾸지 않고 원본 함수로 되돌립니다.
+
+이 문서는 5A-py(Python, 규칙이 쓰는 부분까지)를 적습니다. 순서는 이렇습니다.
+
+- **5A-py**(이 문서): 모듈 수준 함수만 옮깁니다. 후보 추천, 경계 크레이트, 연결 코드, 비교를 다룹니다.
+- **5A-py2**(바로 다음 PR, 5A-ts 전): dataclass·NamedTuple 경계와, 필드가 경계 타입인 클래스의 메서드를 옮깁니다. 실제 코드는 계산을 이런 메서드에 두는 경우가 많아서 5단계 안에서 바로 다룹니다.
+- **5A-ts, 5A-c**: TypeScript와 C의 경계입니다.
+- **5B**: 모델이 core 본문을 채웁니다. 지금은 `--skeleton-only`만 받습니다.
+
+```sh
+target/debug/rustport suggest samples/python/dupfind                       # 후보 표와 rustport-suggest.json
+target/debug/rustport convert samples/python/dupfind \
+    --partial samples/python/dupfind/reference-partial/rustport-partial.toml \
+    --skeleton-only --out /tmp/dupfind-partial --target-dir target/partial
+cp samples/python/dupfind/reference-partial/core/src/textcore.rs /tmp/dupfind-partial/core/src/
+target/debug/rustport compare samples/python/dupfind --partial /tmp/dupfind-partial --target-dir target/partial
+```
+
+## suggest
+
+`rustport suggest <프로젝트> [--lang python] [--out <파일>] [--json]`은 함수마다 옮길 수 있는지 판정하고, 옮길 수 있는 함수에 점수를 매겨 표와 `rustport-suggest.json`(기본은 작업 폴더)으로 냅니다. 프로젝트를 바꾸지 않고 모델도 부르지 않습니다.
+
+**읽는 것**
+
+- `frontends/python/partial_facts.py`: 표준 라이브러리 `ast`만으로 `src/`를 읽고, 함수마다 사실을 냅니다. 부르는 프로젝트 함수, 쓰는 외부 모듈과 내장 함수, 읽고 쓰는 모듈 상태, 제자리에서 바꾸는 매개변수, 클래스, async, 제너레이터, 중첩 정의, 반복문 깊이가 들어갑니다. 실행은 `python3 -I -B`이고 프런트엔드처럼 격리 안에서 부릅니다. 파일은 5000개, 파일 하나는 1 MiB까지 읽습니다. 속성 사슬은 바깥 노드에서 한 번만 읽으므로 시간은 소스 크기에 비례합니다.
+- 전체 변환과 같은 프런트엔드(`extract.py`)와 뼈대 규칙: 범위 밖 구문과, 규칙이 정한 core 함수 시그니처를 얻습니다.
+- 프로젝트가 샘플(`sample.toml`)이면 케이스를 두 번 더 돌립니다. 한 번은 `cProfile`(함수와 그 아래 호출에 쓴 시간, 호출 수), 한 번은 i64 밖 `int`가 오가는 함수를 찾는 기록입니다(`frontends/python/partial_hooks.py`). 실행은 `compare`의 원본 실행과 같은 격리입니다.
+
+**제외 이유**(JSON의 `code`)
+
+- `io`(파일·출력·`sys`·`os` 등), `framework`(웹 프레임워크, ORM, 네트워크, `asyncio`, `pydantic`), `nondeterministic`(시각, 난수, 로캘, `id`, `hash`), `dynamic`(`eval`, `setattr` 등)
+- `state`: 다른 코드가 바꾸는 모듈 상태를 읽거나 씁니다.
+- `project_class`: 프로젝트 클래스를 씁니다(예외 클래스는 경계를 넘으므로 제외하지 않음). 5A-py2에서 다룹니다.
+- `method`: 메서드입니다. 경계 타입 필드를 가진 클래스의 메서드는 5A-py2에서 다룹니다.
+- `unsupported`(전체 변환의 범위 밖 구문), `async`, `generator`, `variadic`(`*args`, `**kwargs`), `one_line`(`def f(): return 1`처럼 한 줄 정의, 연결 코드가 본문을 바꿀 수 없음)
+- `mutates_args`: 인자를 제자리에서 바꿉니다. 경계를 넘으면 사본이 바뀌므로 원본과 달라집니다. 메서드의 첫 매개변수(`self`)는 세지 않습니다.
+- `boundary`: core 시그니처에 경계를 넘을 수 없는 타입이 있습니다. 프로젝트 타입이면 5A-py2를 안내합니다.
+- `int_range`: 케이스에서 i64 밖 `int`가 오갔습니다.
+- `bundle`: 같이 옮겨질 함수에 위 이유(`io`부터 `method`까지 번지는 이유)가 있습니다. 호출 그래프를 거꾸로 한 번 걸어 퍼뜨리므로 시간은 호출 수에 비례합니다.
+
+**묶음**: 후보마다 직접·간접으로 부르는 프로젝트 함수가 같이 옮겨집니다. 후보마다 따로 걷기 때문에 상한(`BUNDLE_WALK`, 500개)을 두었습니다. 넘으면 `bundle_complete: false`로 적고 표에는 "501개 넘는 함수"로 보입니다. 그런 함수는 부분 변환 후보로 좋지 않습니다. JSON의 `bundle`에는 앞의 50개만 적고, 개수(`bundle_size`)는 항상 적습니다.
+
+**점수** = (케이스에서 함수와 그 아래 호출에 쓴 시간) - (호출 수 x 경계 1회 비용). 경계 비용이 시간의 절반 이상이면 "손해"로 표시합니다. 샘플이 아니면 프로파일이 없으므로 반복문 깊이와 묶음 줄 수로 순서를 정합니다.
+
+### 경계 비용
+
+`PY_BOUNDARY_SECONDS`는 1µs입니다(`src/partial/suggest.rs`). 이 값은 실측값을 올림한 것입니다.
+
+- 측정 방법: dupfind의 reference 부분 변환으로 `compare --partial`을 돌리면, 함수 대조 단계가 고른 함수마다 케이스에서 기록한 호출을 원본 함수와 연결된 함수로 각각 0.3초 동안 되풀이해 호출당 시간을 냅니다(`frontends/python/partial_calls.py`).
+- 그중 `normalize`(짧은 문자열 하나를 받아 하나를 돌려주고 일이 거의 없음)의 연결된 함수 호출당 시간을 경계 비용의 상한으로 씁니다. 이 시간에는 Rust 쪽 일도 들어 있으므로 실제 경계 비용은 이보다 작습니다.
+- 서버(2 vCPU, python3 3.14.9)에서 기록한 94개 호출로 잰 값은 연결된 함수 0.7µs, 원본 0.5µs였습니다. 101개 호출로 다시 잰 값도 0.7µs와 0.6µs였습니다.
+
+## convert --partial
+
+`rustport convert <프로젝트> --partial <id,id,..|rustport-partial.toml> --skeleton-only --out <폴더>`
+
+- id는 `파일.py:함수`입니다(`src/` 기준 경로). `suggest`가 제외한 함수를 고르면 그 이유를 적고 사용 오류(종료 코드 2)로 멈춥니다. 아무것도 쓰지 않습니다.
+- 5A는 `--skeleton-only`만 받습니다. `--record-llm`, `--replay`도 받지 않습니다.
+
+**출력 폴더**
+
+- `core/`: 고른 함수와 그 묶음만 남긴 프로그램(모듈 상수, 타입 별칭, 예외 클래스 포함)을 전체 변환의 뼈대 규칙으로 쓴 라이브러리 크레이트입니다(`partial_core`). 본문은 모두 `todo!()`이고, `src/lib.rs`에 `#![forbid(unsafe_code)]`가 있습니다. 5B에서 모델이 채울 자리이고, 1-4단계의 응답 검사가 그대로 적용됩니다.
+- `bind/`: 규칙이 쓰는 PyO3 확장 크레이트입니다(아래 "경계"). 사람도 모델도 고치지 않습니다.
+- `python/`: 원본 `src/`의 사본에 연결 코드를 넣은 것입니다. 읽기용이고, `compare`는 이것을 실행하지 않습니다.
+- `rustport-partial.toml`(고른 함수와 같이 옮겨지는 함수 목록), `rustport-partial.json`(계획: 고른 함수, 묶음, 함수마다 확장 모듈 이름, core 경로, 경계 타입)
+- 마지막에 core와 bind를 격리 안에서 `cargo check`합니다.
+
+## 경계
+
+- **PyO3 `=0.30.1`**, `abi3-py312`, `extension-module`, `default-features = false`(`macros`만). 빌드할 때 `PYO3_NO_PYTHON=1`이므로 격리된 cargo 안에서 Python 인터프리터를 실행하지 않습니다. 결과는 Python 3.12 이상에서 import됩니다.
+- **확장 모듈 이름은 경로를 따릅니다.** `pkg/text.py`는 `_rustport_pkg_text`입니다. cdylib 하나가 모듈마다 `PyInit_`을 내보내고, `compare`가 `.abi3.so`로 각 파일 옆에 둡니다.
+- **경계를 넘는 타입**(core 시그니처 기준): `bool`, `i64`(`int`), `f64`(`float`), `py::Num`(`int | float`), `String`/`&str`(`str`), `()`(`None` 반환), 그리고 이들로 만든 `Vec`/`&[T]`(`list`), 6개까지의 튜플(`tuple`), `IndexMap`(`dict`, 키는 `str`·`int`·`bool`과 그 튜플), `IndexSet`(`set`), `Option`입니다. 프로젝트 클래스, `&mut`, 콜백(`&dyn Fn`), 제네릭, `self`는 넘지 않습니다.
+- **타입이 정확히 같을 때만 Rust로 넘깁니다.** 하위 클래스(`str`의 하위 클래스 등), `float` 자리의 `int`, `int` 자리의 `bool`은 원본 함수로 되돌아갑니다(이유 `type`). 그대로 넘기면 `str(3)`과 `str(3.0)`처럼 결과가 조용히 달라지기 때문입니다. i64 밖 `int`도 되돌아가고(이유 `int-range`), 계산 중에 런타임이 넘침으로 멈춘 경우도 같습니다(`INT_OVERFLOW` 패닉을 잡음).
+- **답은 상태 튜플입니다.** `(0, 값)` 성공, `(1, (클래스, 메시지))` 예외, `(2, 이유)` 원본으로 되돌아감, `(3, 메시지)` 그 밖의 패닉입니다. 패닉 메시지는 stderr에 쓰지 않습니다(케이스의 stderr 비교가 깨지지 않게).
+- **unsafe는 bind에만 있습니다**(PyO3 매크로). core는 `#![forbid(unsafe_code)]`이고 unsafe가 0개여야 빌드합니다.
+
+## 연결 코드
+
+`frontends/python/partial_link.py`가 사본의 각 모듈에서 고른 함수의 본문을 확장 호출 한 줄로 바꿉니다. 데코레이터, 시그니처, 독스트링은 그대로 두고, 원래 함수는 `_rustport_orig_<이름>`으로 바로 아래에 남깁니다. 되돌아갈 때와 함수 대조가 그것을 씁니다. 예외는 원본 모듈의 클래스(없으면 builtins)로 다시 만듭니다. `__new__` 뒤에 `BaseException.__init__(메시지)`를 부르므로 사용자 정의 `__init__`이 있어도 `str(exc)`가 같습니다. 줄을 위에서 아래로 한 번만 지나므로 시간은 파일 크기에 비례합니다. `_rustport_`로 시작하는 이름이 이미 있거나, 한 줄 정의이면 멈춥니다.
+
+## compare --partial
+
+`rustport compare <샘플> --partial <폴더> [--json] [--target-dir <폴더>]` (`--rust`와 함께 쓸 수 없습니다)
+
+1. 폴더의 계획을 읽고 모양을 검사합니다(식별자, `partial_core::` 경로, 파일마다 정해진 확장 이름, 경계 타입).
+2. 같은 선택으로 샘플에서 계획을 다시 만들어, 폴더의 계획과 같아야 합니다. 다르면 빌드하지 않고 멈춥니다.
+3. core를 전체 변환과 같은 규칙으로 검사합니다(`fs`, `process`, 허용 목록 밖 의존성 거절, unsafe 0개, `#![forbid(unsafe_code)]`). bind는 계획으로 템플릿을 다시 만들어 바이트 단위로 대조합니다.
+4. `Cargo.lock`과 내려받기는 격리 밖에서 하고(크레이트 코드는 실행하지 않음), `cargo build --release --frozen`은 격리 안에서 합니다.
+5. 샘플의 `src/`를 새로 복사해 연결 코드를 넣고 확장 모듈을 둡니다. 폴더의 `python/`은 쓰지 않습니다.
+6. 세 가지로 판정합니다.
+   - **케이스**: 연결된 프로그램을 케이스마다 실행해 `expected/`와 비교합니다. 케이스마다 원본으로 되돌아간 호출을 함수별, 이유별로 셉니다.
+   - **함수 대조**: 원본을 `partial_hooks.py capture`로 실행해 고른 함수의 인자와 결과(또는 예외)를 함수마다 200개까지 기록하고, 연결된 함수에 같은 인자를 넣어 비교합니다(`partial_calls.py`, 격리 안). 기록할 수 없는 값(파일 객체 등)은 `unusable`로 셉니다.
+   - **시간**: 케이스마다 원본과 부분 변환의 실행 시간, 함수마다 호출당 시간(원본, Rust, 배수)입니다.
+7. 보고서는 표준 출력과 `<폴더>/rustport-partial-report.json`입니다. 원본으로 되돌아간 호출은 케이스 합계를 이유별로 `fallback_reasons`에 적습니다(예: `{"int-range": 2, "type": 5}`). 모든 케이스가 통과하고 함수 대조 차이가 0이면 종료 코드 0입니다.
+
+## 샘플 dupfind
+
+`samples/python/dupfind`는 부분 변환용 샘플입니다(전체 변환용 `reference-rust`는 없음).
+
+- `minifw.py`: 웹 프레임워크를 흉내 낸 바깥층입니다(라우트, 요청, JSON 응답, 요청 수 전역 상태, `SafeText`(`str` 하위 클래스)).
+- `handlers.py`: 파일을 읽고 응답을 만드는 라우트입니다.
+- `textcore.py`: 계산 핵심입니다(`normalize`, `edit_distance`, `near_pairs`, `group_pairs`, `fingerprint`). 옮길 수 없는 예로 모듈 상태를 쓰는 `cached_normalize`와 인자를 바꾸는 `sort_names`가 있습니다.
+- 케이스 15개: 한글, stdin, 결과 파일, 없는 파일(종료 코드 1), `ValueError`가 400이 되는 경우(종료 코드 2), 없는 라우트, i64 밖 modulus와 곱이 i64를 넘는 modulus(`int-range`로 되돌아감), `--safe`(`type`으로 되돌아감), 이름 320개짜리 벤치 케이스입니다.
+- `reference-partial/`: 고른 함수(`near_pairs`, `group_pairs`, `fingerprint`, `normalize`)와 손으로 쓴 core `textcore.rs`입니다. `tests/partial_py.rs`와 CI가 이것으로 `convert --partial`과 `compare --partial`을 돌립니다.
+
+서버(2 vCPU)에서 reference로 잰 값: 15/15 통과, 함수 대조 차이 0, 되돌아간 호출 `int-range 2, type 5`, 벤치 케이스 원본 1207ms, 부분 변환 120ms, `near_pairs` 호출당 29배였습니다.
+
+## 시간 상한 시험
+
+`tests/partial_py.rs`가 n=2000 최악 모양으로 `suggest`와 연결 코드를 돌리고 각각 60초 안인지 봅니다. 모양은 호출 사슬 2000, I/O로 끝나는 사슬, 같은 이름 2000번 호출, 상수 사슬 2000, 모듈 속성 2000번 읽고 쓰기, 같은 패턴 함수 2000개, 함수 2000개를 한 모듈에서 연결하기입니다. 서버에서 n=1000, 2000, 4000으로 잰 시간은 PR 본문에 있습니다.

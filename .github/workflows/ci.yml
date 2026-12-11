@@ -63,7 +63,7 @@ jobs:
       - name: cargo fmt
         run: |
           cargo fmt --all --check
-          find samples -path '*/reference-rust/src/*.rs' -print0 | xargs -0 rustfmt --edition 2021 --check
+          find samples \( -path '*/reference-rust/src/*.rs' -o -path '*/reference-partial/core/src/*.rs' \) -print0 | xargs -0 rustfmt --edition 2021 --check
       - name: cargo clippy
         run: cargo clippy --locked --all-targets -- -D warnings
       # tests/sandbox.rs fails (never skips) when Landlock is not enforced.
@@ -129,3 +129,12 @@ jobs:
       # and runtime), every body todo!(), must compile; no model call.
       - name: rustport convert --skeleton-only (go/invstock)
         run: target/debug/rustport convert samples/go/invstock --out "$RUNNER_TEMP/invstock-skeleton" --skeleton-only --target-dir target/convert
+      # Stage 5A-py (docs/partial.md): the candidates of the partial
+      # conversion sample, its reference selection converted (skeleton),
+      # the hand-written core put in, then compared; no model call.
+      - name: rustport suggest, convert --partial, compare --partial (python/dupfind)
+        run: |
+          target/debug/rustport suggest samples/python/dupfind --out "$RUNNER_TEMP/dupfind-suggest.json"
+          target/debug/rustport convert samples/python/dupfind --partial samples/python/dupfind/reference-partial/rustport-partial.toml --skeleton-only --out "$RUNNER_TEMP/dupfind-partial" --target-dir target/partial
+          cp samples/python/dupfind/reference-partial/core/src/textcore.rs "$RUNNER_TEMP/dupfind-partial/core/src/textcore.rs"
+          target/debug/rustport compare samples/python/dupfind --partial "$RUNNER_TEMP/dupfind-partial" --target-dir target/partial
