@@ -145,6 +145,16 @@ fn suggest_puts_the_ts_core_in_the_top_three() {
         ])
     );
     assert!(rank["profile"]["calls"].as_u64().unwrap() >= 60, "{rank}");
+    // `summarize` is a short loop (0.3 µs) over a Map of Match objects:
+    // reading them costs the boundary about 100 µs a call, so with the
+    // values and properties counted its score is negative (issue #94).
+    let summarize = entry(&report, "matchcore.ts:summarize");
+    assert!(summarize["score_s"].as_f64().unwrap() < 0.0, "{summarize}");
+    let calls = summarize["profile"]["calls"].as_f64().unwrap();
+    assert!(
+        summarize["boundary_s"].as_f64().unwrap() / calls > 50e-6,
+        "{summarize}"
+    );
     assert!(codes(entry(&report, "store.ts:readLines")).contains(&"io".to_string()));
     assert!(codes(entry(&report, "main.ts:main")).contains(&"entry_script".to_string()));
     assert!(codes(entry(&report, "minihttp.ts:Router.handle")).contains(&"method".to_string()));
@@ -198,9 +208,9 @@ fn the_reference_ts_partial_conversion_passes_every_case() {
     }
     let linked = fs::read_to_string(out_dir.join("ts/matchcore.ts")).unwrap();
     // The declaration and its types stay; the body calls the addon.
-    assert!(linked.starts_with("import __rp_link from \"./__rustport_link.cjs\";"));
+    assert!(linked.starts_with("import * as __rp_link_ns from \"./__rustport_link.cjs\";"));
     assert!(linked.contains(
-        "export function rank(catalog: string[], query: string, limit: number): Match[] {\n  const __rp_answer = __rp_link.ext.f1(catalog, query, limit);"
+        "export function rank(catalog: string[], query: string, limit: number): Match[] {\n  const __rp_link = (__rp_link_ns as any).default ?? __rp_link_ns;\n  const __rp_answer = __rp_link.ext.f1(catalog, query, limit);"
     ));
     assert!(linked.contains(
         "function __rustport_orig_rank(catalog: string[], query: string, limit: number): Match[] {"
@@ -353,18 +363,50 @@ pub fn reorder(p: &Point) -> Point {{
 pub fn total(xs: &[f64]) -> f64 {{
     xs.iter().fold(0.0, |t, x| t + x)
 }}
+
+pub fn keyed(m: &IndexMap<js::NumKey, String>) -> IndexMap<js::NumKey, String> {{
+    let mut out = IndexMap::new();
+    for (k, v) in m {{
+        out.insert(*k, format!("{{v}}@{{}}", js::number_to_string(k.value())));
+    }}
+    let again = out.contains_key(&js::NumKey::new(0.0));
+    out.insert(
+        js::NumKey::new(-0.0),
+        if again {{ "zero again" }} else {{ "zero" }}.to_string(),
+    );
+    out
+}}
 "#
     ));
     text
 }
 
-/// The edge fixture with a fourth case that ends with `process.abort()`.
+/// The edge fixture with a case that ends with `process.abort()` and a
+/// case passing `total` an array of length 2^32-1 with no item but a
+/// getter at index 0 that throws a TypeError (the original's `for .. of`
+/// reads it at once). `edge.ts` prints a line when it is imported, as the
+/// function comparison imports it.
 fn edge_with_abort(dir: &Path) -> PathBuf {
     let sample = dir.join("edge");
     copy_tree(&edge(), &sample);
+    let module = sample.join("src/edge.ts");
+    let text = fs::read_to_string(&module).unwrap();
+    write(&module, &format!("console.log(\"edge loaded\");\n{text}"));
     write(
         &sample.join("cases/abort/case.toml"),
         "args = [\"abort\"]\n",
+    );
+    write(&sample.join("cases/huge/case.toml"), "args = [\"huge\"]\n");
+    let main = sample.join("src/main.ts");
+    let text = fs::read_to_string(&main).unwrap();
+    let branch = "} else if (mode === \"order\") {";
+    assert_eq!(text.matches(branch).count(), 1);
+    write(
+        &main,
+        &text.replace(
+            branch,
+            &format!("}} else if (mode === \"huge\") {{\n  const huge: number[] = [];\n  huge.length = 2 ** 32 - 1;\n  Object.defineProperty(huge, 0, {{\n    get: () => {{\n      throw new TypeError(\"hole\");\n    }},\n  }});\n  console.log(`total ${{attempt(() => String(total(huge)))}}`);\n{branch}"),
+        ),
     );
     let out = rustport().arg("record").arg(&sample).output().unwrap();
     assert_eq!(
@@ -378,8 +420,10 @@ fn edge_with_abort(dir: &Path) -> PathBuf {
 }
 
 /// Edge values cross bit for bit (-0, NaN, integers past 2^53, a
-/// subnormal), a lone surrogate, an object with another property, a class
-/// instance, a map keyed by numbers and an array with a hole go back to
+/// subnormal), and so do number keys of a Map, compared as `Map` does
+/// (-0 is +0, NaN is one key) in insertion order; a lone surrogate, an
+/// object with another property, a class instance, a map whose key is not
+/// the declared kind and an array with a hole go back to
 /// the original without failing the core, the RangeError's name and
 /// message match, and the program replacing the globals the linking code
 /// uses changes nothing. A case ending with `process.abort()` writes no
@@ -394,7 +438,7 @@ fn the_ts_boundary_keeps_values_and_judges_each_call() {
     let selection = dir.path().join("selection.toml");
     write(
         &selection,
-        "functions = [\"edge.ts:same\", \"edge.ts:mark\", \"edge.ts:shift\", \"edge.ts:sums\", \"edge.ts:check\", \"edge.ts:reorder\", \"edge.ts:total\"]\n",
+        "functions = [\"edge.ts:same\", \"edge.ts:mark\", \"edge.ts:shift\", \"edge.ts:sums\", \"edge.ts:check\", \"edge.ts:reorder\", \"edge.ts:total\", \"edge.ts:keyed\"]\n",
     );
     let out_dir = dir.path().join("out");
     let out = convert(&sample, &selection, &out_dir);
@@ -419,20 +463,34 @@ fn the_ts_boundary_keeps_values_and_judges_each_call() {
     }
     // What went back, by function: none is the core's fault. `shift`: an
     // undeclared property, a class instance, a proxy, a getter, a symbol
-    // property (an object with a null prototype crosses).
+    // property (an object with a null prototype crosses). `keyed`: the map
+    // with a string key (the number keys crossed).
     let plain = case("plain");
     assert_eq!(
         plain["fallbacks"],
         serde_json::json!({
             "edge.ts:check": {"exception": 1},
+            "edge.ts:keyed": {"type": 1},
             "edge.ts:mark": {"surrogate": 2},
             "edge.ts:shift": {"type": 5},
             "edge.ts:sums": {"type": 2}
         }),
         "{plain}"
     );
+    let keyed = &report["functions"]["edge.ts:keyed"];
+    assert!(keyed["calls"].as_u64().unwrap() >= 3, "{keyed}");
+    assert_eq!(keyed["same"], keyed["calls"], "{keyed}");
     assert_eq!(case("tamper")["fallbacks"], plain["fallbacks"]);
     assert_eq!(report["core_failed"], serde_json::json!({}), "{report}");
+    // An array of length 2^32-1 goes back to the original (its TypeError)
+    // instead of reserving 34 GB and aborting the process.
+    let huge = case("huge");
+    assert_eq!(huge["status"], "pass", "{huge}");
+    assert_eq!(
+        huge["fallbacks"]["edge.ts:total"],
+        serde_json::json!({"type": 1}),
+        "{huge}"
+    );
     // No exit event, no record: the case fails, and its calls were not
     // compared.
     let abort = case("abort");
@@ -502,17 +560,17 @@ fn the_ts_boundary_keeps_values_and_judges_each_call() {
     );
 }
 
-/// The map keyed by numbers stays in TypeScript and says why; the many
+/// The map keyed by numbers crosses (`js::NumKey`, issue #94): its
+/// function is a candidate, though one call passed a string key; the many
 /// calls of `many` are checked until the hooks' limit, and say so.
 #[test]
-fn ts_suggest_leaves_out_number_keys_and_bounds_the_argument_check() {
+fn ts_suggest_takes_number_keys_and_bounds_the_argument_check() {
     let dir = tempfile::tempdir().unwrap();
     let started = Instant::now();
     let report = suggest(&edge(), dir.path());
     assert!(started.elapsed().as_secs() < 120, "{:?}", started.elapsed());
     let keyed = entry(&report, "edge.ts:keyed");
-    assert!(codes(keyed).contains(&"boundary".to_string()), "{keyed}");
-    assert!(details(keyed).contains("f64"), "{}", details(keyed));
+    assert!(codes(keyed).is_empty(), "{keyed}");
     assert_eq!(report["partly_checked_cases"], serde_json::json!(["many"]));
     let total = entry(&report, "edge.ts:total");
     assert!(codes(total).is_empty(), "{total}");
@@ -521,6 +579,369 @@ fn ts_suggest_leaves_out_number_keys_and_bounds_the_argument_check() {
     let grow = entry(&report, "edge.ts:grow");
     assert_eq!(codes(grow), ["mutates_args"], "{grow}");
     assert!(details(grow).contains("케이스를 실행해 보니"), "{grow}");
+}
+
+/// A function returning an array, object or Map its arguments reach (as
+/// it is, or inside what it returns) stays in TypeScript and says why:
+/// the core hands back a new one (issue #94, Python's `aliased`). One
+/// returning new values stays a candidate.
+#[test]
+fn ts_suggest_leaves_out_functions_returning_their_arguments() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = dir.path().join("alias");
+    write(
+        &sample.join("sample.toml"),
+        "name = \"alias\"\nlang = \"ts\"\ndescription = \"returned arguments\"\n\n[original]\nrun = [\"node\", \"--disable-warning=ExperimentalWarning\", \"{src}/main.ts\"]\n\n[rust]\nbin = \"alias\"\n",
+    );
+    write(&sample.join("cases/plain/case.toml"), "args = []\n");
+    write(&sample.join("src/package.json"), "{\"type\": \"module\"}\n");
+    write(
+        &sample.join("src/core.ts"),
+        r#"export interface Row {
+  name: string;
+  score: number;
+}
+
+export function best(rows: Row[]): Row {
+  let top = rows[0];
+  for (const r of rows) if (r.score > top.score) top = r;
+  return top;
+}
+
+export function tagsOf(m: Map<string, string[]>, k: string): string[] {
+  return m.get(k) ?? [];
+}
+
+export function wrapped(xs: number[]): number[][] {
+  return [xs];
+}
+
+export function fresh(rows: Row[]): Row {
+  return { name: rows[0].name, score: rows[0].score * 2 };
+}
+"#,
+    );
+    write(
+        &sample.join("src/main.ts"),
+        r#"import { best, fresh, tagsOf, wrapped } from "./core.ts";
+
+const rows = [{ name: "a", score: 1 }, { name: "b", score: 3 }];
+for (let i = 0; i < 50; i++) {
+  console.log(best(rows).name, fresh(rows).score, tagsOf(new Map([["k", ["x"]]]), "k").length, wrapped([i]).length);
+}
+"#,
+    );
+    let out = rustport().arg("record").arg(&sample).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    let report = suggest(&sample, dir.path());
+    for id in ["best", "tagsOf", "wrapped"] {
+        let e = entry(&report, &format!("core.ts:{id}"));
+        assert!(
+            codes(e).contains(&"returns_argument".to_string()),
+            "{id}: {e}"
+        );
+    }
+    let fresh = entry(&report, "core.ts:fresh");
+    assert!(
+        !codes(fresh).contains(&"returns_argument".to_string()),
+        "{fresh}"
+    );
+}
+
+/// The function comparison's values tell an object with a null prototype
+/// from a plain one, and read it back with its prototype (issue #94: the
+/// core's objects have `Object.prototype`).
+#[test]
+fn ts_values_tell_a_null_prototype_apart() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("probe.mjs");
+    let values = repo().join("frontends/ts/partial_values.mjs");
+    write(
+        &script,
+        &format!(
+            "import {{ canonical, decode, encode }} from {:?};\nconst bare = Object.assign(Object.create(null), {{ x: 1 }});\nconst a = canonical(encode(bare, [100]));\nconst b = canonical(encode({{ x: 1 }}, [100]));\nconst back = decode(encode(bare, [100]));\nconsole.log(JSON.stringify([a === b, Object.getPrototypeOf(back) === null, back.x, canonical(encode(back, [100])) === a]));\n",
+            url_of(&values)
+        ),
+    );
+    let out = Run::new("node").arg(&script).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    assert_eq!(stdout_text(&out).trim(), "[false,true,1,true]");
+}
+
+/// tsc 6, bundled with the frontend.
+fn tsc() -> PathBuf {
+    repo().join("frontends/ts/node_modules/typescript/bin/tsc")
+}
+
+/// A linked module compiled by tsc loads and calls its stubs under every
+/// module setting (issue #94): ES modules (`nodenext`), CommonJS with
+/// `esModuleInterop`, and CommonJS without it, where a default import of
+/// the helper read an absent `.default` (TS1259, then a TypeError at
+/// load). The original and the linked copy compile with no error and
+/// print the same; a stand-in helper answers "go back" to every call and
+/// counts the stubs' calls and registrations. A module cycle calls a
+/// linked function before the module's own statements run.
+#[test]
+fn linked_code_loads_under_every_tsc_module_setting() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("p");
+    write(&project.join("package.json"), "{\"type\": \"module\"}\n");
+    write(
+        &project.join("core.ts"),
+        "import { early } from \"./cycle.js\";\n\nexport function twice(n: number): number {\n  return n * 2;\n}\n\nexport const label = (s: string): string => `<${s}>`;\n\nexport const seen = early;\n",
+    );
+    write(
+        &project.join("cycle.ts"),
+        "import { twice } from \"./core.js\";\n\nexport const early = twice(21);\n",
+    );
+    write(
+        &project.join("main.ts"),
+        "import { label, seen, twice } from \"./core.js\";\n\nconsole.log(twice(4), label(\"x\"), seen);\n",
+    );
+    let original = dir.path().join("original");
+    copy_tree(&project, &original);
+    let plan = dir.path().join("plan.json");
+    write(
+        &plan,
+        "{\"mode\": \"link\", \"modules\": [{\"file\": \"core.ts\", \"functions\": [{\"id\": \"core.ts:twice\", \"name\": \"twice\", \"export\": \"f0\"}, {\"id\": \"core.ts:label\", \"name\": \"label\", \"export\": \"f1\"}]}]}\n",
+    );
+    let out = Run::new("node")
+        .arg(repo().join("frontends/ts/partial_link.mjs"))
+        .arg(&project)
+        .arg(&plan)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    let helper = project.join("__rustport_link.cjs");
+    let stand_in = "\"use strict\";\nlet calls = 0;\nlet registered = 0;\nmodule.exports = {\n  ext: new Proxy({}, { get: () => () => (calls++, [2, \"type\"]) }),\n  back() {},\n  register() {\n    registered++;\n  },\n  lookup() {},\n};\nprocess.on(\"exit\", () => process.stderr.write(`stubs ${calls} registered ${registered}\\n`));\n";
+    let settings = [
+        (
+            "nodenext",
+            "\"module\": \"nodenext\", \"moduleResolution\": \"nodenext\"",
+            "module",
+        ),
+        (
+            "commonjs-interop",
+            "\"module\": \"commonjs\", \"moduleResolution\": \"node10\", \"esModuleInterop\": true, \"ignoreDeprecations\": \"6.0\"",
+            "commonjs",
+        ),
+        (
+            "commonjs",
+            "\"module\": \"commonjs\", \"moduleResolution\": \"node10\", \"esModuleInterop\": false, \"ignoreDeprecations\": \"6.0\"",
+            "commonjs",
+        ),
+    ];
+    for (name, options, kind) in settings {
+        let mut printed = Vec::new();
+        for root in [&original, &project] {
+            let out_dir = root.join(format!("out-{name}"));
+            write(
+                &root.join(format!("tsconfig-{name}.json")),
+                &format!(
+                    "{{\"compilerOptions\": {{{options}, \"target\": \"es2022\", \"strict\": true, \"types\": [], \"rootDir\": \".\", \"outDir\": \"out-{name}\"}}, \"include\": [\"*.ts\"]}}\n"
+                ),
+            );
+            let out = Run::new("node")
+                .arg(tsc())
+                .arg("-p")
+                .arg(root.join(format!("tsconfig-{name}.json")))
+                .current_dir(root)
+                .output()
+                .unwrap();
+            assert_eq!(
+                out.status.code(),
+                Some(0),
+                "{name} {}: {}{}",
+                root.display(),
+                stdout_text(&out),
+                stderr_text(&out)
+            );
+            write(
+                &out_dir.join("package.json"),
+                &format!("{{\"type\": \"{kind}\"}}\n"),
+            );
+            if root == &project {
+                write(&out_dir.join("__rustport_link.cjs"), stand_in);
+                assert!(helper.is_file());
+            }
+            let run = Run::new("node")
+                .arg(out_dir.join("main.js"))
+                .output()
+                .unwrap();
+            assert_eq!(run.status.code(), Some(0), "{name}: {}", stderr_text(&run));
+            if root == &project {
+                // `early`, `twice(4)` and `label("x")`, then two registrations.
+                assert!(
+                    stderr_text(&run).contains("stubs 3 registered 2"),
+                    "{name}: {}",
+                    stderr_text(&run)
+                );
+            }
+            printed.push(stdout_text(&run));
+        }
+        assert_eq!(printed[0], "8 <x> 42\n", "{name}");
+        assert_eq!(printed[1], printed[0], "{name}");
+    }
+}
+
+fn url_of(path: &Path) -> String {
+    format!("file://{}", path.display())
+}
+
+/// State, output and randomness behind module-level names stay in
+/// TypeScript with their reason (issue #94, the eight shapes of Momus's
+/// review of PR #93); the pure functions beside them stay candidates.
+#[test]
+fn ts_suggest_sees_state_output_and_randomness_behind_module_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let report = suggest(&repo().join("tests/fixtures/ts/modulestate"), dir.path());
+    let has = |id: &str, code: &str| {
+        let e = entry(&report, &format!("impure.ts:{id}"));
+        assert!(codes(e).contains(&code.to_string()), "{id}: {e}");
+        details(e)
+    };
+    assert!(has("chatty", "io").contains("console.log"));
+    for id in [
+        "logged",
+        "tick",
+        "remember",
+        "countSeen",
+        "hasA",
+        "runFirst",
+    ] {
+        assert!(has(id, "state").contains("impure.ts:"), "{id}");
+    }
+    assert!(has("hasA", "state").contains("impure.ts:HAS_A"));
+    for id in ["rolled", "rolledLocal"] {
+        assert!(has(id, "nondeterministic").contains("Math.random"), "{id}");
+    }
+    assert!(has("stamped", "nondeterministic").contains("Date"));
+    for id in ["isWord", "capped", "lookup", "biggest", "findCommand"] {
+        let e = entry(&report, &format!("impure.ts:{id}"));
+        assert!(codes(e).is_empty(), "{id}: {e}");
+    }
+}
+
+/// The worst shapes of the module-binding lookups (issue #94): a chain of n
+/// aliases of `console` used by n functions, a chain of n constants each
+/// naming the next one declared after it (ending in `Math`), a chain of n
+/// arrays from `[Date.now()]`, n counters a call made and n names
+/// destructured from `Math` called by n functions, n objects with a method
+/// and n arrays called through by n functions.
+fn module_name_shapes(src: &Path, n: usize) {
+    write(&src.join("package.json"), "{\"type\": \"module\"}\n");
+    let mut aliases = String::from("const a0 = console;\n");
+    for i in 1..n {
+        aliases.push_str(&format!("const a{i} = a{};\n", i - 1));
+    }
+    for i in 0..n {
+        aliases.push_str(&format!(
+            "export function f{i}(x: number): number {{\n  a{i}.log(x);\n  return x;\n}}\n"
+        ));
+    }
+    write(&src.join("aliases.ts"), &aliases);
+    let mut reversed = String::new();
+    for i in 0..n - 1 {
+        reversed.push_str(&format!("const r{i} = r{};\n", i + 1));
+    }
+    reversed.push_str(&format!(
+        "const r{} = Math;\nexport function rolled(): number {{\n  return r0.random();\n}}\n",
+        n - 1
+    ));
+    write(&src.join("reversed.ts"), &reversed);
+    let mut states = String::from("const s0 = [Date.now()];\n");
+    for i in 1..n {
+        states.push_str(&format!("const s{i} = [s{}];\n", i - 1));
+    }
+    states.push_str(&format!(
+        "export function stamp(): number {{\n  return s{}.length;\n}}\n",
+        n - 1
+    ));
+    write(&src.join("states.ts"), &states);
+    let mut called = String::from(
+        "function make(): () => number {\n  let k = 0;\n  return () => {\n    k += 1;\n    return k;\n  };\n}\n",
+    );
+    for i in 0..n {
+        called.push_str(&format!(
+            "const c{i} = make();\nconst {{ random: q{i} }} = Math;\n"
+        ));
+    }
+    for i in 0..n {
+        called.push_str(&format!(
+            "export function t{i}(): number {{\n  return c{i}() + q{i}();\n}}\n"
+        ));
+    }
+    write(&src.join("called.ts"), &called);
+    let mut methods = String::from(
+        "interface Runner {\n  run(): number;\n}\nfunction runner(): Runner {\n  let k = 0;\n  return { run: () => ++k };\n}\n",
+    );
+    for i in 0..n {
+        methods.push_str(&format!("const o{i} = runner();\nconst l{i} = [{i}];\n"));
+    }
+    for i in 0..n {
+        methods.push_str(&format!(
+            "export function u{i}(): number {{\n  return o{i}.run() + l{i}.map((x) => x).length;\n}}\n"
+        ));
+    }
+    write(&src.join("methods.ts"), &methods);
+}
+
+/// The facts of `module_name_shapes`, n = 2000 and 4000, in linear time
+/// (4000 within three times 2000 plus a second), with what each shape
+/// must find. Asking the checker for the type of module bindings walked
+/// the module's control flow per binding (2.5 times at twice the
+/// bindings), and the reversed chain ran its recursion out of stack.
+#[test]
+fn ts_facts_of_2000_module_names_read_in_time() {
+    let mut took = Vec::new();
+    for n in [2000usize, 4000] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        module_name_shapes(&src, n);
+        let mut fastest = f64::MAX;
+        for _ in 0..2 {
+            let started = Instant::now();
+            let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+            let elapsed = started.elapsed().as_secs_f64();
+            assert!(elapsed < 60.0, "n={n}: {elapsed:.2}s");
+            let f = |id: &str| {
+                facts
+                    .facts
+                    .functions
+                    .iter()
+                    .find(|f| f.id == id)
+                    .unwrap_or_else(|| panic!("{id}"))
+            };
+            let last = n - 1;
+            let alias = f(&format!("aliases.ts:f{last}"));
+            assert!(
+                alias.builtins.contains(&"console.log".to_string()),
+                "{:?}",
+                alias.builtins
+            );
+            assert!(
+                f("reversed.ts:rolled")
+                    .builtins
+                    .contains(&"Math.random".to_string())
+            );
+            assert!(f("states.ts:stamp").builtins.contains(&"Date".to_string()));
+            let t = f(&format!("called.ts:t{last}"));
+            assert_eq!(t.writes_state, [format!("called.ts:c{last}")]);
+            assert!(t.builtins.contains(&"Math.random".to_string()));
+            assert_eq!(
+                f(&format!("methods.ts:u{last}")).writes_state,
+                [format!("methods.ts:o{last}")]
+            );
+            fastest = fastest.min(elapsed);
+        }
+        took.push(fastest);
+    }
+    assert!(
+        took[1] < 3.0 * took[0] + 1.0,
+        "n=2000 {:.2}s, n=4000 {:.2}s",
+        took[0],
+        took[1]
+    );
 }
 
 /// n functions of the worst shapes for the facts, the boundary and the
@@ -620,6 +1041,60 @@ fn ts_suggest_of_2000_functions_runs_in_time() {
         let top = entry(&report, &format!("chain.ts:f{}", n - 1));
         assert_eq!(top["bundle_size"], 500.min(n - 1), "{top}");
         assert!(codes(entry(&report, "pushes.ts:fill")).contains(&"mutates_args".to_string()));
+        took.push(elapsed);
+    }
+    assert!(
+        took[1] < 3.0 * took[0] + 2.0,
+        "n=2000 {:.2}s, n=4000 {:.2}s",
+        took[0],
+        took[1]
+    );
+}
+
+/// `suggest`'s observe run on n functions that each get one array of n
+/// arrays (issue #94's checks: what the arguments reach, what the result
+/// holds, the values and properties counted per call): half return one of
+/// the inner arrays, half a new one. n = 2000 and 4000, 4000 within three
+/// times 2000 plus two seconds: the run's values budget ends the checks
+/// (the case is partly checked), the first calls still tell the returned
+/// arguments apart.
+#[test]
+fn ts_observe_of_2000_functions_runs_in_time() {
+    let mut took = Vec::new();
+    for n in [2000usize, 4000] {
+        let dir = tempfile::tempdir().unwrap();
+        let sample = dir.path().join("many");
+        write(
+            &sample.join("sample.toml"),
+            "name = \"many\"\nlang = \"ts\"\ndescription = \"many functions\"\n\n[original]\nrun = [\"node\", \"--disable-warning=ExperimentalWarning\", \"{src}/main.ts\"]\n\n[rust]\nbin = \"many\"\n",
+        );
+        write(&sample.join("cases/plain/case.toml"), "args = []\n");
+        write(&sample.join("src/package.json"), "{\"type\": \"module\"}\n");
+        let mut core = String::new();
+        for i in 0..n {
+            core.push_str(&format!(
+                "export function f{i}(xs: number[][]): number[] {{\n  return xs[{}];\n}}\n\nexport function g{i}(xs: number[][]): number[] {{\n  return [xs.length + {i}];\n}}\n\n",
+                i % 7
+            ));
+        }
+        write(&sample.join("src/core.ts"), &core);
+        write(
+            &sample.join("src/main.ts"),
+            &format!(
+                "import * as core from \"./core.ts\";\n\nconst data: number[][] = [];\nfor (let i = 0; i < {n}; i++) data.push([i]);\nconst table = core as unknown as Record<string, (xs: number[][]) => number[]>;\nlet t = 0;\nfor (let i = 0; i < {n}; i++) {{\n  t += table[`f${{i}}`](data)[0] + table[`g${{i}}`](data)[0];\n}}\nconsole.log(t);\n"
+            ),
+        );
+        let out = rustport().arg("record").arg(&sample).output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+        let started = Instant::now();
+        let report = suggest(&sample, dir.path());
+        let elapsed = started.elapsed().as_secs_f64();
+        assert!(elapsed < 120.0, "n={n}: {elapsed:.2}s");
+        assert_eq!(report["partly_checked_cases"], serde_json::json!(["plain"]));
+        let f0 = entry(&report, "core.ts:f0");
+        assert!(codes(f0).contains(&"returns_argument".to_string()), "{f0}");
+        let g0 = entry(&report, "core.ts:g0");
+        assert!(codes(g0).is_empty(), "{g0}");
         took.push(elapsed);
     }
     assert!(

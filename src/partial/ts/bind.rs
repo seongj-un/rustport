@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use crate::partial::ts::TsBoundFn;
-use crate::partial::ts::shape::{NoneKind, Pass, Shape};
+use crate::partial::ts::shape::{MapKey, NoneKind, Pass, Shape};
 
 /// `bind/src/conv.rs`.
 pub const CONV_RS: &str = include_str!("bind/conv.rs");
@@ -101,11 +101,20 @@ impl Gen {
                     "conv::array_items(env, {raw}).and_then(|items| items.into_iter().map(|{x}| {item_read}).collect::<Result<Vec<_>, Why>>())"
                 )
             }
-            Shape::Map { value } => {
+            Shape::Map { key, value } => {
                 let (out, k, v) = (self.var(), self.var(), self.var());
                 let value_read = self.read(value, &v);
+                // A `Map`'s keys are already apart under SameValueZero, and
+                // `NumKey` compares the same way: no two keys merge, and
+                // the order stays.
+                let key_read = match key {
+                    MapKey::String => format!("conv::read_string(env, {k})?"),
+                    MapKey::Number => {
+                        format!("{CORE_LIB}::js::NumKey::new(conv::read_number(env, {k})?)")
+                    }
+                };
                 format!(
-                    "(|| -> Result<{}, Why> {{ let mut {out} = indexmap::IndexMap::new(); conv::map_entries(env, {raw}, &mut |env: conv::Env, {k}: conv::Raw, {v}: conv::Raw| -> Result<(), Why> {{ let {k} = conv::read_string(env, {k})?; {out}.insert({k}, {value_read}?); Ok(()) }})?; Ok({out}) }})()",
+                    "(|| -> Result<{}, Why> {{ let mut {out} = indexmap::IndexMap::new(); conv::map_entries(env, {raw}, &mut |env: conv::Env, {k}: conv::Raw, {v}: conv::Raw| -> Result<(), Why> {{ let {k} = {key_read}; {out}.insert({k}, {value_read}?); Ok(()) }})?; Ok({out}) }})()",
                     shape.owned()
                 )
             }
@@ -162,11 +171,15 @@ impl Gen {
                     "(|| -> Result<conv::Raw, Why> {{ let {arr} = conv::new_array(env, {value}.len())?; for ({i}, {x}) in {value}.iter().enumerate() {{ conv::set_index(env, {arr}, {i}, {item_make}?)?; }} Ok({arr}) }})()"
                 )
             }
-            Shape::Map { value: item } => {
+            Shape::Map { key, value: item } => {
                 let (map, k, x) = (self.var(), self.var(), self.var());
                 let item_make = self.make(item, &x);
+                let key_make = match key {
+                    MapKey::String => format!("conv::make_string(env, {k})?"),
+                    MapKey::Number => format!("conv::make_number(env, {k}.value())?"),
+                };
                 format!(
-                    "(|| -> Result<conv::Raw, Why> {{ let {map} = conv::new_map(env)?; for ({k}, {x}) in {value}.iter() {{ conv::map_set(env, {map}, conv::make_string(env, {k})?, {item_make}?)?; }} Ok({map}) }})()"
+                    "(|| -> Result<conv::Raw, Why> {{ let {map} = conv::new_map(env)?; for ({k}, {x}) in {value}.iter() {{ conv::map_set(env, {map}, {key_make}, {item_make}?)?; }} Ok({map}) }})()"
                 )
             }
             Shape::Object { fields, .. } => {

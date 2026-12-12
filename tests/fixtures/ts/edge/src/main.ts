@@ -17,6 +17,12 @@ function map(m: Map<string, number>): string {
   return `Map(${parts.join(" ")})`;
 }
 
+function keys(m: Map<number, string>): string {
+  const parts: string[] = [];
+  for (const [k, v] of m) parts.push(`${num(k)}=${v}`);
+  return `Map(${parts.join(" ")})`;
+}
+
 function attempt(f: () => string): string {
   try {
     return f();
@@ -80,7 +86,23 @@ if (mode === "many") {
   console.log(`sums ${attempt(() => map(sums(new Map([["h", holes]]))))}`);
   console.log(`check ${attempt(() => String(check("")))}`);
   console.log(`check ${attempt(() => String(check("abcd")))}`);
-  console.log(`keyed ${keyed(new Map([[1, "x"]]))}`);
+  // -0 and 0 are one key, so are the two NaNs; 2^53 and 2^53 + 2 are two.
+  const numbers = new Map<number, string>([
+    [3, "c"],
+    [-0, "z"],
+    [NaN, "n"],
+    [2 ** 53 + 2, "p"],
+    [2 ** 53, "q"],
+    [-(2 ** 70), "r"],
+    [1e300, "h"],
+    [5e-324, "s"],
+    [0, "zero"],
+    [NaN, "n2"],
+  ]);
+  console.log(`keyed ${keys(keyed(numbers))}`);
+  console.log(`keyed ${keys(keyed(new Map<number, string>()))}`);
+  // A string key does not cross: the call goes back to the original.
+  console.log(`keyed ${keys(keyed(new Map([["s", "x"]]) as unknown as Map<number, string>))}`);
   console.log(`grow ${grow([1, 2])}`);
   if (mode === "abort") {
     // Ends without the exit event: no record is written.

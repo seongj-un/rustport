@@ -15,7 +15,9 @@
 // place fails (`args_changed`: the core would change a copy). Then each
 // side is timed for about <bench seconds>, and `rustportEcho` once more,
 // as one crossing of the boundary (`boundary_us`). Prints one JSON
-// document; nothing else goes to stdout.
+// document; nothing else goes to stdout: what the project writes there
+// (a module printing when it is imported, a function logging) goes to
+// stderr. Output written straight to file descriptor 1 is not caught.
 
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -24,6 +26,7 @@ import { pathToFileURL } from "node:url";
 
 import { MAX_ITEMS, canonical, decode, encode, thrown } from "./partial_values.mjs";
 
+const JSONStringify = JSON.stringify;
 const [linked, callsFile, benchText] = process.argv.slice(2);
 const benchSeconds = Number(benchText);
 if (!linked || !callsFile || !(benchSeconds > 0)) {
@@ -31,6 +34,17 @@ if (!linked || !callsFile || !(benchSeconds > 0)) {
   process.exit(2);
 }
 const SHOWN = 3;
+
+// stdout's own write, taken before any project code runs; from here on
+// `process.stdout.write` (and so `console.log`) writes to stderr. The
+// report goes out through the kept write, whatever the project replaced.
+const stdoutWrite = process.stdout.write.bind(process.stdout);
+const stderrWrite = process.stderr.write.bind(process.stderr);
+Object.defineProperty(process.stdout, "write", {
+  value: (...args) => stderrWrite(...args),
+  writable: true,
+  configurable: true,
+});
 
 // The judge the linking code counts into (it reads it when it loads).
 const judge = { fallbacks: {}, core_failed: {} };
@@ -235,4 +249,4 @@ const stub = (x) => {
 time(stub, [[1]], 0.05);
 const boundaryUs = time(stub, [[1], [2.5], [-0]], Math.min(benchSeconds, 0.3));
 
-process.stdout.write(JSON.stringify({ functions, boundary_us: boundaryUs }) + "\n");
+stdoutWrite(JSONStringify({ functions, boundary_us: boundaryUs }) + "\n");

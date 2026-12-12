@@ -23,8 +23,8 @@ use crate::ir::{self, Item, Program};
 use crate::lang::{self, Lang};
 use crate::partial::records::Records;
 use crate::partial::suggest::{
-    self, Analysis, ArgTypes, Judged, Measured, Reason, SuggestOptions, finish, progress,
-    record_name,
+    self, Analysis, ArgTypes, BoundaryCost, Judged, Measured, Reason, SuggestOptions, finish,
+    progress, record_name,
 };
 use crate::partial::ts::shape::{self, Boundary, Reader};
 use crate::partial::ts::{self as tsp, TsFacts};
@@ -37,6 +37,20 @@ use crate::text::{escape_controls, show_path};
 /// addon and back with a number, measured with `compare --partial`'s
 /// `boundary_us` on this project's sample (docs/partial.md).
 pub const TS_BOUNDARY_SECONDS: f64 = 0.6e-6;
+
+/// Each value a call's arguments and result hold (an item, a field, a key,
+/// the array, object or Map itself), read and checked by the addon or
+/// made by it (issue #94). Measured through namematch's `summarize` core
+/// export: each more Map key holding an empty array (two values) costs
+/// 0.48-0.52 µs, about 0.25 µs a value, taken up as the crossing is.
+pub const TS_VALUE_SECONDS: f64 = 0.3e-6;
+
+/// Each property of a plain object on top of its value: the addon checks
+/// the object's prototype, keys and descriptors or sets each property.
+/// Measured the same way: each more `Match` (an object of three
+/// properties, four values) costs 4.7-6.1 µs, so (6.1 - 4 x 0.25) / 3,
+/// about 1.7 µs a property.
+pub const TS_FIELD_SECONDS: f64 = 1.7e-6;
 
 /// Version of `rustport-suggest.json` for TypeScript.
 pub const TS_SCHEMA_VERSION: u32 = 1;
@@ -513,6 +527,15 @@ pub fn analyze(
         {
             reasons.push(Reason::new("arg_types", detail));
         }
+        // A returned object the arguments reach: the core hands back a new
+        // one, so `===` with it fails and a caller changing it no longer
+        // changes its argument (issue #94, as Python's issue #92).
+        if measured.as_ref().is_some_and(|m| m.aliased.contains(&key)) {
+            reasons.push(Reason::new(
+                "returns_argument",
+                "케이스를 실행해 보니 인자에서 닿는 객체(배열, 객체, Map)를 그대로 돌려줍니다. 경계를 넘으면 새 객체가 되어, 돌려받은 값이 인자 안의 객체와 같지 않고(===), 호출한 쪽이 그 값을 바꿔도 인자는 바뀌지 않습니다",
+            ));
+        }
         if entry == Some(f.file.as_str())
             && let Some(line) = facts_.runs_at_import.get(&f.file)
         {
@@ -558,7 +581,11 @@ pub fn analyze(
         &callees,
         &keys,
         measured,
-        TS_BOUNDARY_SECONDS,
+        BoundaryCost {
+            call_seconds: TS_BOUNDARY_SECONDS,
+            value_seconds: TS_VALUE_SECONDS,
+            field_seconds: TS_FIELD_SECONDS,
+        },
         Records::default(),
     )
 }
@@ -793,6 +820,16 @@ pub fn measure(
             let calls = seen["calls"].as_u64().unwrap_or(u64::MAX);
             measured.profile.entry(key.clone()).or_default().calls +=
                 seen["calls"].as_u64().unwrap_or(0);
+            let counted = measured.values.entry(key.clone()).or_default();
+            counted.calls = counted
+                .calls
+                .saturating_add(seen["counted"].as_u64().unwrap_or(0));
+            counted.values = counted
+                .values
+                .saturating_add(seen["values"].as_u64().unwrap_or(0));
+            counted.fields = counted
+                .fields
+                .saturating_add(seen["fields"].as_u64().unwrap_or(0));
             let entry = measured.types.entry(key.clone()).or_default();
             entry.calls = entry.calls.saturating_add(calls);
             entry.written = entry
@@ -813,6 +850,11 @@ pub fn measure(
                     .flatten()
                     .filter_map(|n| n.as_str().map(str::to_string)),
             );
+        }
+        for id in one["aliased"].as_array().into_iter().flatten() {
+            if let Some(key) = id.as_str().and_then(|id| by_id.get(id)) {
+                measured.aliased.insert(key.clone());
+            }
         }
     }
     Ok(measured)

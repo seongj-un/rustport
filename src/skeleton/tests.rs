@@ -133,6 +133,46 @@ fn signature(s: &Skeleton, id: &str) -> Option<String> {
         .clone()
 }
 
+/// `Map<number, T>` is `IndexMap<js::NumKey, T>` in a signature and in a
+/// field, and compiles (issue #94; an `f64` key has no `Hash`). A `Set`
+/// of numbers still has no Rust type.
+#[test]
+fn number_keyed_maps_take_the_runtime_key() {
+    let program = r#"{
+  "schema_version": 2, "lang": "typescript", "frontend": "typescript 6.0.3",
+  "modules": [
+    {"file": "a.ts", "imports": [], "statements": [], "items": [
+      {"item": "interface", "name": "Seen", "exported": true, "type_params": [],
+       "fields": [
+         {"name": "byId", "ty": {"kind": "map", "key": {"kind": "number"}, "value": {"kind": "string"}}, "optional": false, "readonly": false}
+       ],
+       "snippet": {"span": {"line": 1, "column": 1, "end_line": 1}, "source": "interface Seen {}"}},
+      {"item": "function", "name": "tally", "exported": true, "type_params": [],
+       "params": [{"name": "m", "ty": {"kind": "map", "key": {"kind": "number"}, "value": {"kind": "string"}}, "optional": false, "rest": false, "default": null, "pattern": null, "mutated": false}],
+       "returns": {"kind": "map", "key": {"kind": "number"}, "value": {"kind": "number"}}, "generator": false, "is_async": false, "arrow": false, "throws": false,
+       "snippet": {"span": {"line": 2, "column": 1, "end_line": 2}, "source": "function tally(m: Map<number, string>): Map<number, number> {}"}},
+      {"item": "function", "name": "ids", "exported": true, "type_params": [],
+       "params": [{"name": "s", "ty": {"kind": "set", "element": {"kind": "number"}}, "optional": false, "rest": false, "default": null, "pattern": null, "mutated": false}],
+       "returns": {"kind": "number"}, "generator": false, "is_async": false, "arrow": false, "throws": false,
+       "snippet": {"span": {"line": 3, "column": 1, "end_line": 3}, "source": "function ids(s: Set<number>): number {}"}}
+    ]}
+  ],
+  "unsupported": []
+}"#;
+    let s = generate(&Program::from_json(program).unwrap(), "demo");
+    let tally = signature(&s, "a::tally").unwrap();
+    assert!(
+        tally.contains("m: &IndexMap<js::NumKey, String>")
+            && tally.ends_with("-> IndexMap<js::NumKey, f64>"),
+        "{tally}"
+    );
+    let a = &s.modules.iter().find(|m| m.name == "a").unwrap().header;
+    assert!(a.contains("IndexMap<js::NumKey, String>,"), "{a}");
+    assert!(signature(&s, "a::ids").is_none());
+    let (passed, report) = cargo_check(&s);
+    assert!(passed, "{report}");
+}
+
 #[test]
 fn types_map_to_rust_declarations() {
     let s = skeleton();

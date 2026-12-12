@@ -27,5 +27,7 @@ sums Map(1=2)
 sums Map(h=NaN)
 check RangeError: empty name
 check true
-keyed 1
+keyed Map(3=c@3 0=zero again NaN=n2@NaN 9007199254740994=p@9007199254740994 9007199254740992=q@9007199254740992 -1.1805916207174113e+21=r@-1.1805916207174113e+21 1e+300=h@1e+300 5e-324=s@5e-324)
+keyed Map(0=zero)
+keyed Map(s=x@s 0=zero)
 grow 3

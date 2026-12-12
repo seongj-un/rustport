@@ -7,7 +7,8 @@
 // (well formed) or ["utf16", [units]] (a string with a lone surrogate,
 // which JSON cannot carry), ["boolean", b], ["null"], ["undefined"],
 // ["array", [items]] with ["hole"] for a missing index, ["object",
-// [[key, value], ...]] (a plain object, own keys in order), ["map",
+// [[key, value], ...]] (a plain object, own keys in order; "nullobject"
+// for one with a null prototype), ["map",
 // [[key, value], ...]]. Anything else (a class instance, a function, an
 // accessor property, a proxy-like exotic object) cannot be written.
 //
@@ -21,6 +22,8 @@ const ReflectOwnKeys = Reflect.ownKeys;
 const ReflectApply = Reflect.apply;
 const ArrayIsArray = Array.isArray;
 const ObjectIs = Object.is;
+const ObjectCreate = Object.create;
+const ObjectDefineProperty = Object.defineProperty;
 const ObjectPrototype = Object.prototype;
 const ArrayPrototype = Array.prototype;
 const MapPrototype = Map.prototype;
@@ -104,7 +107,9 @@ export function encode(v, budget) {
       if (!d.enumerable) throw new Unencodable("hidden property");
       entries.push([key, encode(d.value, budget)]);
     }
-    return ["object", entries];
+    // A null prototype is written apart: the core's objects have
+    // `Object.prototype`, and `"toString" in o` tells them apart.
+    return [proto === null ? "nullobject" : "object", entries];
   }
   throw new Unencodable("class instance");
 }
@@ -140,9 +145,10 @@ export function decode(e) {
       for (const [k, v] of e[1]) ReflectApply(MapSet, m, [decode(k), decode(v)]);
       return m;
     }
-    case "object": {
-      const o = {};
-      for (const [k, v] of e[1]) o[k] = decode(v);
+    case "object":
+    case "nullobject": {
+      const o = e[0] === "object" ? {} : ObjectCreate(null);
+      for (const [k, v] of e[1]) ObjectDefineProperty(o, k, { value: decode(v), writable: true, enumerable: true, configurable: true });
       return o;
     }
     default:
