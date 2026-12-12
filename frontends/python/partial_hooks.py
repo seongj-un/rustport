@@ -356,6 +356,36 @@ def frozen_record(kind):
         return False
 
 
+def reaches(value, found, budget, depth=0):
+    """Whether `value` is or holds (in lists, tuples, sets, dicts and
+    records) one of the objects of `found` (id -> object, compared by
+    identity). Raises Unencodable past `budget` or MAX_DEPTH."""
+    budget[0] -= 1
+    if budget[0] < 0 or depth > MAX_DEPTH:
+        raise Unencodable("too large")
+    if found.get(id(value)) is value:
+        return True
+    kind = type(value)
+    if value is None or kind in SCALAR_SHAPES:
+        return False
+    if kind in (list, tuple, set, frozenset):
+        for item in value:
+            if reaches(item, found, budget, depth + 1):
+                return True
+        return False
+    if kind is dict:
+        for k, v in value.items():
+            if reaches(k, found, budget, depth + 1) or reaches(v, found, budget, depth + 1):
+                return True
+        return False
+    items = record_items(value, kind)
+    if items is not None:
+        for _, item in items:
+            if reaches(item, found, budget, depth + 1):
+                return True
+    return False
+
+
 def mutable_parts(value, budget, found, depth=0):
     """Adds the objects reachable from `value` that the caller could
     change and the bind crate would hand back as new ones (lists, dicts,
@@ -482,10 +512,13 @@ def monitored(project, record_path, selected, mode):
     # and the caller could change (`aliased`, checked on each function's
     # first MAX_CALLS calls; Argus's review of PR #90, issue #92: the core
     # hands back a new one, so `bag.view().append(3)` no longer changes
-    # `bag`); the open checks by frame, with those objects (kept, so their
-    # ids stay theirs); and the shapes of what each call returned
-    # (`returns`, as `types` writes the arguments').
+    # `bag`), and those a check could not finish for (`alias_unchecked`:
+    # too large, past the run's limit; issue #96); the open checks by
+    # frame, with the argument objects (kept: a parameter rebound in the
+    # call still has its argument checked); and the shapes of what each
+    # call returned (`returns`, as `types` writes the arguments').
     aliased = set()
+    alias_unchecked = set()
     alias_checked = {}
     open_alias = {}
     returns = {}
@@ -525,23 +558,40 @@ def monitored(project, record_path, selected, mode):
 
     def check_alias(key, frame, value):
         """Whether the call of `frame` returned an object its arguments
-        reached that the caller could change (`mutable_parts`)."""
+        reach that the caller could change (`mutable_parts`): the returned
+        value's such objects first (a returned value is mostly small), then
+        a walk of the arguments that stops at the first of them. A call
+        either walk could not finish (past MAX_ITEMS, MAX_DEPTH or the
+        run's limit) leaves the function unchecked: before, a large
+        argument skipped the check without a word (Momus's review of PR
+        #95, issue #96: `first_row` of 120,000 rows stayed first)."""
         item = open_alias.pop(id(frame), None)
         if item is None or item[0] != key or key in aliased:
             return
-        budget = walk_budget()
-        if budget is None:
-            return
-        given = budget[0]
         found = {}
-        try:
-            mutable_parts(value, budget, found)
-        except Unencodable:
-            stopped[0] = True
-        spend(budget, given)
-        reach = item[1]
-        if any(reach.get(i) is obj for i, obj in found.items()):
-            aliased.add(key)
+        for walk in (0, 1):
+            budget = walk_budget()
+            if budget is None:
+                alias_unchecked.add(key)
+                return
+            given = budget[0]
+            try:
+                if walk == 0:
+                    mutable_parts(value, budget, found)
+                    hit = False
+                else:
+                    hit = reaches(item[1], found, budget)
+            except Unencodable:
+                hit = None
+            spend(budget, given)
+            if hit is None:
+                alias_unchecked.add(key)
+                return
+            if hit:
+                aliased.add(key)
+                return
+            if not found:
+                return
 
     def write_types(key, values, store=types, store_left=types_left):
         """Writes the argument types of one call of `key`, on every call,
@@ -649,21 +699,9 @@ def monitored(project, record_path, selected, mode):
             # defined there; it has no arguments to write.
             if code.co_name != "<module>":
                 write_types(key, values)
-                if key not in aliased and alias_checked.get(key, 0) < MAX_CALLS:
-                    budget = walk_budget()
-                    if budget is not None:
-                        given = budget[0]
-                        reach = {}
-                        try:
-                            for v in values:
-                                mutable_parts(v, budget, reach)
-                        except Unencodable:
-                            reach = None
-                        spend(budget, given)
-                        if reach is not None:
-                            alias_checked[key] = alias_checked.get(key, 0) + 1
-                            if reach:
-                                open_alias[id(frame)] = (key, reach)
+                if values and key not in aliased and alias_checked.get(key, 0) < MAX_CALLS:
+                    alias_checked[key] = alias_checked.get(key, 0) + 1
+                    open_alias[id(frame)] = (key, values)
             return None
         entries = calls.setdefault(key, [])
         stack = pending.setdefault(code, [])
@@ -762,7 +800,9 @@ def monitored(project, record_path, selected, mode):
             write(record_path, {"python": python_version(), "wide": sorted(wide),
                                 "mutated": mutated, "stopped": stopped[0] or len(edges) >= MAX_EDGES,
                                 "types": written(types), "returns": written(returns),
-                                "aliased": sorted(aliased), "edges": sorted([a, b] for a, b in edges)})
+                                "aliased": sorted(aliased),
+                                "alias_unchecked": sorted(alias_unchecked - aliased),
+                                "edges": sorted([a, b] for a, b in edges)})
         else:
             write(record_path, {"python": python_version(), "calls": calls})
 

@@ -254,6 +254,9 @@ pub struct Measured {
     /// The functions that returned an object their arguments reach and
     /// the caller could change.
     pub aliased: BTreeSet<(String, u32)>,
+    /// The functions for which a call's check of that could not finish
+    /// (its argument or value too large, the run's limit reached).
+    pub alias_unchecked: BTreeSet<(String, u32)>,
     pub wall_s: f64,
     pub cases: usize,
     pub missing: Vec<String>,
@@ -895,6 +898,16 @@ pub fn analyze(
                 "returns_argument",
                 "케이스를 실행해 보니 인자에서 닿는 객체(list, dict, set, frozen이 아닌 레코드)를 그대로 돌려줍니다. 경계를 넘으면 새 객체가 되어, 호출한 쪽이 돌려받은 값을 바꿔도 인자는 바뀌지 않습니다",
             ));
+        } else if measured
+            .as_ref()
+            .is_some_and(|m| m.alias_unchecked.contains(&key))
+        {
+            // Not checked is not judged (Momus's review of PR #95, issue
+            // #96: a large argument skipped the check without a word).
+            reasons.push(Reason::new(
+                "returns_unchecked",
+                "케이스의 호출 가운데 돌려준 값이 인자에서 닿는 객체인지 끝까지 확인하지 못한 호출이 있습니다(인자나 돌려준 값이 값 10만 개나 깊이 32를 넘었거나, 실행의 확인 한도에 닿음). 확인하지 못한 함수는 뺍니다",
+            ));
         }
         // The function comparison imports the module of a chosen function;
         // an entry script that runs code at import would run the program
@@ -1192,6 +1205,11 @@ pub fn measure(sample: &Sample, isolation: crate::sandbox::Isolation) -> Result<
                 for key in one["aliased"].as_array().into_iter().flatten() {
                     if let Some(key) = key_of(key) {
                         measured.aliased.insert(key);
+                    }
+                }
+                for key in one["alias_unchecked"].as_array().into_iter().flatten() {
+                    if let Some(key) = key_of(key) {
+                        measured.alias_unchecked.insert(key);
                     }
                 }
                 for pair in one["edges"].as_array().into_iter().flatten() {

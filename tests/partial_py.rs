@@ -682,6 +682,7 @@ fn suggest_leaves_out_aliased_returns_other_return_types_and_changed_class_vars(
         "    def seen(self) -> int:\n        return Ticket.made + self.n\n\n",
         "    def plain(self) -> int:\n        return self.n * 2\n\n\n",
         "def first_row(rows: list[list[int]]) -> list[int]:\n    return rows[0]\n\n\n",
+        "def last_row(rows: list[list[int]]) -> list[int]:\n    return rows[-1]\n\n\n",
         "def scaled(xs: list[int]) -> list[int]:\n    return [x * 2 for x in xs]\n\n\n",
         "def positive(n: int) -> int:\n    return n > 0\n",
     ));
@@ -691,7 +692,7 @@ fn suggest_leaves_out_aliased_returns_other_return_types_and_changed_class_vars(
         .unwrap()
         .replace(
             "from textcore import fingerprint, group_pairs, near_pairs",
-            "from textcore import Bag, Spot, Ticket, fingerprint, first_row, group_pairs, near_pairs, positive, scaled",
+            "from textcore import Bag, Spot, Ticket, fingerprint, first_row, group_pairs, last_row, near_pairs, positive, scaled",
         )
         .replace(
             "    max_distance = int(request.param(\"max\", \"2\"))\n",
@@ -700,6 +701,7 @@ fn suggest_leaves_out_aliased_returns_other_return_types_and_changed_class_vars(
                 "    Spot.centroid([])\n    Spot.unit()\n    Spot(1.0, 2.0).nearest([Spot(0.5, 0.5), Spot(3.0, 1.0)])\n",
                 "    t = Ticket.issue(1)\n    Ticket.count()\n    t.seen()\n    t.plain()\n",
                 "    first_row([[1], [2]])\n    scaled([1, 2])\n    positive(3)\n",
+                "    last_row([[j] for j in range(120000)])\n",
                 "    max_distance = int(request.param(\"max\", \"2\"))\n",
             ),
         );
@@ -714,6 +716,10 @@ fn suggest_leaves_out_aliased_returns_other_return_types_and_changed_class_vars(
         let found = entry(&report, id);
         assert_eq!(codes(found), ["returns_argument"], "{id}: {found}");
     }
+    // 120,000 rows, past what one check walks: not checked, not judged
+    // (issue #96; it stayed a candidate without a word).
+    let last_row = entry(&report, "textcore.py:last_row");
+    assert_eq!(codes(last_row), ["returns_unchecked"], "{last_row}");
     // A `bool` where the core returns `i64`: the core gives back `1`.
     let positive = entry(&report, "textcore.py:positive");
     assert_eq!(codes(positive), ["return_types"], "{positive}");
@@ -751,7 +757,8 @@ fn suggest_leaves_out_aliased_returns_other_return_types_and_changed_class_vars(
 /// whoever resumed it; a nested function's and a comprehension's as the
 /// function around it's), what each call returned, and the functions
 /// that returned an object their arguments reach and the caller could
-/// change; the hooks import no `dataclasses` of their own (issue #92).
+/// change, or whose check could not finish (issue #96); the hooks import
+/// no `dataclasses` of their own (issue #92).
 #[test]
 fn ints_writes_calls_returns_and_aliased_results() {
     let script = concat!(
@@ -766,7 +773,12 @@ fn ints_writes_calls_returns_and_aliased_results() {
         "def inner(xs):\n    return len(xs)\n\n\n",
         "def helper(xs):\n    return sum(inner([x]) for x in xs)\n\n\n",
         "def gen(n):\n    for i in range(n):\n        yield inner([i])\n\n\n",
+        "def big_first(rows):\n    return rows[0]\n\n\n",
+        "def big_last(rows):\n    return rows[-1]\n\n\n",
+        "def big_new(xs):\n    return [x * 2 for x in xs]\n\n\n",
+        "def big_len(xs):\n    return len(xs)\n\n\n",
         "Bag([1]).view()\nfirst([[1], [2]])\npick([P(1.0)])\nfresh([1, 2])\ninside({\"k\": [1]})\nouter([1, 2])\nlist(gen(2))\n",
+        "rows = [[j] for j in range(120000)]\nbig_first(rows)\nbig_last(rows)\nbig_new(list(range(120000)))\nbig_len(rows)\n",
     );
     let line = |name: &str| {
         let at = script
@@ -813,7 +825,26 @@ fn ints_writes_calls_returns_and_aliased_results() {
     assert_eq!(
         record["aliased"],
         serde_json::json!(
-            [line("view"), line("first"), line("inside")]
+            [
+                line("view"),
+                line("first"),
+                line("inside"),
+                line("big_first")
+            ]
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>()
+        ),
+        "{record}"
+    );
+    // 120,000 rows (issue #96): the returned row is found at once; a walk
+    // that cannot reach the last row, or the 120,000 items behind a new
+    // list, within the 100,000 values of one walk leaves the function
+    // unchecked (it was skipped without a word); a value holding no list,
+    // dict, set or record needs no walk of the arguments.
+    assert_eq!(
+        record["alias_unchecked"],
+        serde_json::json!(
+            [line("big_last"), line("big_new")]
                 .into_iter()
                 .collect::<std::collections::BTreeSet<_>>()
         ),
@@ -866,10 +897,12 @@ fn ints_writes_calls_and_aliases_of_2000_in_time() {
         );
         for i in 0..n {
             script.push_str(&format!("def f{i}(xs):\n    return xs[{}]\n\n\n", i % 7));
+            script.push_str(&format!("def g{i}(xs):\n    return [len(xs)]\n\n\n"));
         }
         script.push_str(&format!(
-            "deep({n})\ngens = [ticker(i) for i in range({n})]\nfor _ in range(3):\n    for g in gens:\n        next(g)\ndata = [[j] for j in range({n})]\nfor f in [{}]:\n    f(data)\n",
-            (0..n).map(|i| format!("f{i}")).collect::<Vec<_>>().join(", ")
+            "deep({n})\ngens = [ticker(i) for i in range({n})]\nfor _ in range(3):\n    for g in gens:\n        next(g)\ndata = [[j] for j in range({n})]\nfor f in [{}]:\n    f(data)\nfor f in [{}]:\n    f(data)\n",
+            (0..n).map(|i| format!("f{i}")).collect::<Vec<_>>().join(", "),
+            (0..n).map(|i| format!("g{i}")).collect::<Vec<_>>().join(", ")
         ));
         write(&dir.path().join("src/main.py"), &script);
         let mut fastest = f64::MAX;
@@ -904,6 +937,14 @@ fn ints_writes_calls_and_aliases_of_2000_in_time() {
                 "{n}"
             );
             assert!(!record["aliased"].as_array().unwrap().is_empty(), "{n}");
+            // Each `g` returns a new list: its check walks the whole of
+            // `data`, until the run's values limit leaves the rest
+            // unchecked (issue #96).
+            assert!(
+                !record["alias_unchecked"].as_array().unwrap().is_empty(),
+                "{n}"
+            );
+            assert_eq!(record["stopped"], true, "{n}");
             fastest = fastest.min(elapsed);
         }
         took.push(fastest);
