@@ -1184,6 +1184,103 @@ fn ts_facts_count_every_use_that_may_run_or_let_out_module_state() {
     assert_eq!(pure.calls, ["other.ts:twice"]);
 }
 
+/// Module data copied, handed to a project function or let out by a part
+/// (issue #99, Momus's leak and readonly3 probes on PR #100, `copies.ts`):
+/// a part handed to a function returning its parameter or returned itself
+/// is a write, and so is data handed to a pure function next to a callback,
+/// or to a function whose callee changes its parameter; data handed to a
+/// function returning a number, primitives spread into a literal, put in a
+/// new Set or copied by `Object.assign` are reads.
+#[test]
+fn ts_facts_count_module_data_let_out_by_a_part_or_a_call() {
+    let src = repo().join("tests/fixtures/ts/opaquestate/src");
+    let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+    let writes = |name: &str| {
+        let id = format!("copies.ts:{name}");
+        facts
+            .facts
+            .functions
+            .iter()
+            .find(|f| f.id == id)
+            .unwrap_or_else(|| panic!("{id}"))
+            .writes_state
+            .clone()
+    };
+    for (name, state) in [
+        ("wLeak", "TABLE"),
+        ("wDirect", "TABLE2"),
+        ("wNestedCopy", "NESTED"),
+        ("wViaCallback", "W2"),
+        ("wThroughCallee", "W3"),
+        ("wShared", "SHARED"),
+    ] {
+        assert_eq!(writes(name), [format!("copies.ts:{state}")], "{name}");
+    }
+    for name in [
+        "rScore",
+        "rWithWidth",
+        "rExtended",
+        "rKeywordCount",
+        "rCopiedRetries",
+        "rSortedLetters",
+        "rowsLen",
+        "isKeyword",
+    ] {
+        assert_eq!(writes(name), Vec::<String>::new(), "{name}");
+    }
+}
+
+/// A standard method the project replaces runs project code (issue #99,
+/// Argus on PR #100): with `Map.prototype.get` assigned, `.get` on a module
+/// Map is a write and `.has` stays a read; with `Array.prototype` handed to
+/// `Object.defineProperty`, every standard method is.
+#[test]
+fn ts_facts_take_a_replaced_standard_method_as_a_write() {
+    let lib = "const BY = new Map<string, number>([[\"a\", 1]]);\nconst NAMES = [\"a\", \"b\"];\nexport function rGet(k: string): number {\n  return BY.get(k) ?? 0;\n}\nexport function rHas(k: string): boolean {\n  return BY.has(k);\n}\nexport function rNames(): string {\n  return NAMES.join(\",\");\n}\n";
+    for (patch, written) in [
+        (
+            "Map.prototype.get = function (this: Map<unknown, unknown>, k: unknown) {\n  this.clear();\n  return k;\n};\n",
+            &["rGet"][..],
+        ),
+        (
+            "Object.defineProperty(Array.prototype, \"join\", { value: () => \"\" });\n",
+            &["rGet", "rHas", "rNames"][..],
+        ),
+        // A name for the prototype itself: any member may be set through
+        // it. A name for one of its methods changes nothing.
+        (
+            "export const AP = Array.prototype;\n",
+            &["rGet", "rHas", "rNames"][..],
+        ),
+        ("export const push = Array.prototype.push;\n", &[][..]),
+        (
+            "export function n(xs: number[]): number {\n  return Array.prototype.indexOf.call(xs, 1);\n}\n",
+            &[][..],
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        write(&src.join("package.json"), "{\"type\": \"module\"}\n");
+        write(&src.join("lib.ts"), lib);
+        write(&src.join("patch.ts"), patch);
+        let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+        for name in ["rGet", "rHas", "rNames"] {
+            let f = facts
+                .facts
+                .functions
+                .iter()
+                .find(|f| f.id == format!("lib.ts:{name}"))
+                .unwrap();
+            assert_eq!(
+                !f.writes_state.is_empty(),
+                written.contains(&name),
+                "{patch} {name}: {:?}",
+                f.writes_state
+            );
+        }
+    }
+}
+
 /// The worst shapes of the lookups of issue #99: n functions each reading
 /// one of n properties of one table, a chain of n locals each handed the
 /// one before (the last called), n functions each finding a name in a
@@ -1255,6 +1352,32 @@ fn opaque_shapes(src: &Path, n: usize) {
     write(&src.join("ns.ts"), &ns);
 }
 
+/// The worst shapes of the copy and handing rules (issue #99, Momus on PR
+/// #100): an object of n primitives spread by n functions; a chain of n
+/// functions each handing its parameter to the next, the last changing
+/// it, each handed a table's rows by its own function; n standard methods
+/// replaced, next to a standard method that is not. A program of its own:
+/// with `opaque_shapes` the n=4000 one went past the frontend's 1 GiB data
+/// limit (the same before these rules, measured on each part).
+fn copies_shapes(src: &Path, n: usize) {
+    write(&src.join("package.json"), "{\"type\": \"module\"}\n");
+    let mut copies = String::from("const D = {\n");
+    for i in 0..n {
+        copies.push_str(&format!("  m{i}: {i},\n"));
+    }
+    copies.push_str("};\nconst R = { rows: [1, 2] };\nconst B = [1, 2, 3];\nexport function j(): number {\n  return B.indexOf(2);\n}\n");
+    for i in 0..n {
+        copies.push_str(&format!(
+            "export function s{i}(): number {{\n  return {{ ...D, m{i}: 0 }}.m0;\n}}\nfunction c{i}(a: number[]): number {{\n  return c{}(a) + 1;\n}}\nexport function k{i}(): number {{\n  return c{i}(R.rows);\n}}\nArray.prototype.x{i} = function (): number {{\n  return {i};\n}};\n",
+            i + 1
+        ));
+    }
+    copies.push_str(&format!(
+        "function c{n}(a: number[]): number {{\n  a[0] = 1;\n  return 0;\n}}\n"
+    ));
+    write(&src.join("copies.ts"), &copies);
+}
+
 /// The facts of `opaque_shapes`, n = 2000 and 4000, in linear time (4000
 /// within three times 2000 plus a second), with what each shape must find.
 #[test]
@@ -1290,6 +1413,51 @@ fn ts_facts_of_2000_opaque_uses_read_in_time() {
             assert_eq!(u.reads_state, [format!("exported.ts:b{last}")]);
             assert_eq!(u.reads_changing_state, u.reads_state);
             assert_eq!(f(&format!("ns.ts:h{last}")).writes_state, ["exported.ts:*"]);
+            fastest = fastest.min(elapsed);
+        }
+        took.push(fastest);
+    }
+    assert!(
+        took[1] < 3.0 * took[0] + 1.0,
+        "n=2000 {:.2}s, n=4000 {:.2}s",
+        took[0],
+        took[1]
+    );
+}
+
+/// The facts of `copies_shapes`, n = 2000 and 4000, in linear time (4000
+/// within three times 2000 plus a second), with what each shape must find.
+#[test]
+fn ts_facts_of_2000_copies_read_in_time() {
+    let mut took = Vec::new();
+    for n in [2000usize, 4000] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        copies_shapes(&src, n);
+        let mut fastest = f64::MAX;
+        for _ in 0..2 {
+            let started = Instant::now();
+            let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+            let elapsed = started.elapsed().as_secs_f64();
+            assert!(elapsed < 60.0, "n={n}: {elapsed:.2}s");
+            let f = |id: &str| {
+                facts
+                    .facts
+                    .functions
+                    .iter()
+                    .find(|f| f.id == id)
+                    .unwrap_or_else(|| panic!("{id}"))
+            };
+            let last = n - 1;
+            assert!(f(&format!("copies.ts:s{last}")).writes_state.is_empty());
+            // However far the change, the rows are let out.
+            assert_eq!(f("copies.ts:k0").writes_state, ["copies.ts:R"]);
+            assert_eq!(
+                f(&format!("copies.ts:k{last}")).writes_state,
+                ["copies.ts:R"]
+            );
+            // The replaced methods are not `indexOf`.
+            assert!(f("copies.ts:j").writes_state.is_empty());
             fastest = fastest.min(elapsed);
         }
         took.push(fastest);

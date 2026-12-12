@@ -742,8 +742,55 @@ function containerMethod(callee) {
     throw err;
   }
   if (!decl || isProjectFile(decl.getSourceFile())) return false;
+  if (patchedMethods.has("*") || patchedMethods.has(callee.name.text)) return false;
   const owner = decl.parent;
   return owner !== undefined && ts.isInterfaceDeclaration(owner) && CONTAINER_INTERFACES.has(owner.name.text);
+}
+
+// Standard prototypes the project changes (issue #99, Argus on PR #100):
+// once `Map.prototype.get` is replaced, calling `.get` runs project code.
+// Anywhere in the project, `Array.prototype.x = ..` (any assignment,
+// `++`, `delete`) changes `x`; `Array.prototype` used any other way
+// (`Object.defineProperty(Map.prototype, ..)`, handed to a function,
+// bound to a name) may change any method, `*`, except reading one of its
+// members (`Array.prototype.push.call(..)`). One walk of every file, before
+// any value's class or function's facts.
+const patchedMethods = new Set();
+const PROTOTYPE_OWNERS = new Set(["Array", "Map", "Set", "String", "Object"]);
+for (const sf of program.getSourceFiles()) {
+  if (!isProjectFile(sf)) continue;
+  // An explicit stack: a literal nested thousands deep is no recursion.
+  const stack = [sf];
+  while (stack.length > 0) {
+    const n = stack.pop();
+    ts.forEachChild(n, (c) => {
+      stack.push(c);
+    });
+    if (ts.isPropertyAccessExpression(n) && n.name.text === "prototype" && ts.isIdentifier(n.expression)
+      && PROTOTYPE_OWNERS.has(n.expression.text)) {
+      let e = n;
+      while (ts.isParenthesizedExpression(e.parent) || ts.isNonNullExpression(e.parent) || ts.isAsExpression(e.parent)) {
+        e = e.parent;
+      }
+      const p = e.parent;
+      if ((ts.isPropertyAccessExpression(p) || ts.isElementAccessExpression(p)) && p.expression === e) {
+        let target = p;
+        while (ts.isParenthesizedExpression(target.parent) || ts.isNonNullExpression(target.parent)) target = target.parent;
+        const q = target.parent;
+        const assigned = (ts.isBinaryExpression(q) && q.left === target
+          && q.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && q.operatorToken.kind <= ts.SyntaxKind.LastAssignment)
+          || ts.isDeleteExpression(q)
+          || ((ts.isPrefixUnaryExpression(q) || ts.isPostfixUnaryExpression(q))
+            && (q.operator === ts.SyntaxKind.PlusPlusToken || q.operator === ts.SyntaxKind.MinusMinusToken));
+        if (assigned) {
+          const key = keyOf(p);
+          patchedMethods.add(typeof key === "string" ? key : "*");
+        }
+      } else {
+        patchedMethods.add("*");
+      }
+    }
+  }
 }
 
 // ------------------------------------------------------------ opaque bindings
@@ -1069,15 +1116,23 @@ function useWrites(n, part, own, hold, handed) {
         const name = ts.isIdentifier(f) ? f.text : globalCallee(f);
         returned = !fromCallback || PRIMITIVE_CALLS.has(name) || name.startsWith("Math.") ? DATA : CODE;
       } else if (ts.isIdentifier(f) && kindOf(f).kind === "function" && recvClass <= DATA) {
-        // `NAMES.map(capitalize)`: a write if it changes its parameter.
-        handed(kindOf(f).id);
+        // `NAMES.map(capitalize)`: a write if it may change its parameter
+        // (what it returns is followed here, `each`).
+        handed(`${kindOf(f).id}\0each`);
         if (fromCallback) returned = returnClass(functionNode(f));
       } else {
         return true;
       }
       made = Math.max(made, returned);
     }
-    if (PRIMITIVE_METHODS.has(method)) part = partOf([null], PRIM);
+    // A new array that holds no part of the binding (issue #99): what a
+    // callback written here returns (one returning a part, or putting one
+    // anywhere, is a write of it), or a copy of primitives. Its uses
+    // after are its own.
+    const fresh = (RESULT_FROM_CALLBACK.has(method) && p.arguments.length > 0 && isFunctionLike(bare(p.arguments[0]))
+        && (!REDUCERS.has(method) || p.arguments.length > 1))
+      || (COPY_METHODS.has(method) && primitiveMembers(receiver));
+    if (PRIMITIVE_METHODS.has(method) || fresh) part = partOf([null], PRIM);
     else if (ELEMENT_METHODS.has(method)) part = elementsOf(receiver);
     else part = unknownPart(made);
     receiver = part;
@@ -1087,16 +1142,12 @@ function useWrites(n, part, own, hold, handed) {
   if (onlyTested(e) || bindPart(e, part, own && !accessed, hold)) return false;
   const cls = partClass(part);
   const p = e.parent;
-  if (accessed) {
-    if (cls <= DATA) {
-      const callee = ts.isCallExpression(p) && p.arguments.includes(e) ? bare(p.expression) : undefined;
-      if (callee && ts.isIdentifier(callee) && kindOf(callee).kind === "function") handed(kindOf(callee).id);
-      return false;
-    }
-    // A part that may be a function, handed on: a read when its type is a
-    // primitive (`COMMANDS.find(..)?.name`).
-    return !(cls === PLAIN && (harmless(e) || primitiveTyped(e)));
-  }
+  // A part that may be a function, handed on: a read when its type is a
+  // primitive (`COMMANDS.find(..)?.name`).
+  if (accessed && cls > DATA) return !(cls === PLAIN && (harmless(e) || primitiveTyped(e)));
+  // A DATA part is judged as the DATA binding itself (issue #99, Momus on
+  // PR #100: `return TABLE.rows` let the rows out to a caller who may
+  // change them, and stayed a candidate).
   if (cls === PRIM) return false;
   if (cls === CODE) return true;
   if (ts.isBinaryExpression(p) && p.right === e && p.operatorToken.kind === ts.SyntaxKind.InKeyword) return false;
@@ -1114,11 +1165,114 @@ function useWrites(n, part, own, hold, handed) {
   if (cls > DATA) return true;
   if (harmless(e)) return false;
   if (ts.isSpreadElement(p) && ts.isCallExpression(p.parent) && isGlobalFunction(p.parent.expression)) return false;
+  if (copiedOnly(e, part)) return false;
+  // Handed to a project function: a read when no other argument may be a
+  // function it could hand it to, and the function lets none of it out
+  // (judged when every function's facts are known, `handed`).
+  const callee = ts.isCallExpression(p) && p.arguments.includes(e) ? bare(p.expression) : undefined;
+  if (callee && ts.isIdentifier(callee) && kindOf(callee).kind === "function") {
+    if (p.arguments.some((a) => a !== e && mayBeFunction(a))) return true;
+    handed(kindOf(callee).id);
+    return false;
+  }
   return !(ts.isCallExpression(p) && p.arguments.includes(e) && READING_CALLS.has(globalCallee(p.expression)));
+}
+
+/** Whether a known part holds only primitives one level down: an array or
+ * Set of primitives, an object literal whose members are primitives. Once
+ * per literal: n functions spreading one object of n members stay linear. */
+const primitiveMembersMemo = new Map();
+function primitiveMembers(part) {
+  if (!part.nodes) return false;
+  for (const n of part.nodes) {
+    if (n === null) continue;
+    let only = primitiveMembersMemo.get(n);
+    if (only === undefined) {
+      only = true;
+      if (ts.isObjectLiteralExpression(n)) {
+        if (literalInfo(n).spread) only = false;
+        for (const m of n.properties) {
+          if (!only) break;
+          const value = ts.isPropertyAssignment(m) ? m.initializer
+            : ts.isShorthandPropertyAssignment(m) ? m.name : undefined;
+          if (value === undefined || classOf(value, undefined) !== PRIM) only = false;
+        }
+      } else {
+        only = partClass(elementsOf(partOf([n], DATA))) === PRIM;
+      }
+      primitiveMembersMemo.set(n, only);
+    }
+    if (!only) return false;
+  }
+  return true;
+}
+
+/** Whether `e` (a DATA value) is only copied, and holds only primitives,
+ * so the copy shares no part of it (issue #99, Momus on PR #100): spread
+ * into an array or object literal (`[...BASE, x]`, `{ ...DEFAULTS }`),
+ * `new Set(KEYWORDS)`, a source of `Object.assign`. */
+function copiedOnly(e, part) {
+  const p = e.parent;
+  const copy = (ts.isSpreadElement(p) && ts.isArrayLiteralExpression(p.parent))
+    || ts.isSpreadAssignment(p)
+    || (ts.isNewExpression(p) && p.arguments?.length === 1 && p.arguments[0] === e
+      && ts.isIdentifier(p.expression) && p.expression.text === "Set" && kindOf(p.expression).kind === "global")
+    || (ts.isCallExpression(p) && p.arguments.indexOf(e) > 0 && globalCallee(p.expression) === "Object.assign");
+  return copy && primitiveMembers(part);
+}
+
+/** Whether an argument may be a function (or a value holding one): a
+ * function written there, or a type with call signatures, `any` or
+ * `unknown`. */
+function mayBeFunction(a) {
+  const x = bare(a);
+  if (isFunctionLike(x)) return true;
+  if (isPrimitiveLiteral(x)) return false;
+  let t;
+  try {
+    t = checker.getTypeAtLocation(x);
+  } catch (err) {
+    if (err instanceof RangeError) return true;
+    throw err;
+  }
+  const types = t.isUnion() ? t.types : [t];
+  return types.some((y) => (y.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.TypeParameter)) !== 0
+    || y.getCallSignatures().length > 0
+    || ((y.flags & ts.TypeFlags.Object) !== 0 && !checker.isArrayType(y) && (y.flags & PRIMITIVE_TYPES) === 0
+      && y.getProperties().some((s) => {
+        const d = s.valueDeclaration;
+        return d !== undefined && (ts.isMethodDeclaration(d) || ts.isMethodSignature(d) || isFunctionLike(d)
+          || ((ts.isPropertySignature(d) || ts.isPropertyDeclaration(d)) && d.type !== undefined
+            && ts.isFunctionTypeNode(d.type)));
+      })));
+}
+
+/** Whether a project function's return type is a primitive (or a union of
+ * them), by the checker, once per function: it returns no part of what it
+ * is handed. */
+const returnsPrimitiveMemo = new Map();
+function returnsPrimitive(fn) {
+  if (!fn) return false;
+  if (returnsPrimitiveMemo.has(fn)) return returnsPrimitiveMemo.get(fn);
+  let only = false;
+  try {
+    const signature = checker.getSignatureFromDeclaration(fn);
+    if (signature) {
+      const t = checker.getReturnTypeOfSignature(signature);
+      const types = t.isUnion() ? t.types : [t];
+      only = types.every((x) => (x.flags & PRIMITIVE_TYPES) !== 0);
+    }
+  } catch (err) {
+    if (!(err instanceof RangeError)) throw err;
+  }
+  returnsPrimitiveMemo.set(fn, only);
+  return only;
 }
 
 const REGEX_STRING_METHODS = new Set(["replace", "replaceAll", "match", "matchAll", "split", "search"]);
 const REDUCERS = new Set(["reduce", "reduceRight"]);
+/** Container methods returning a new array of the receiver's elements. */
+const COPY_METHODS = new Set(["filter", "slice", "concat", "toSorted", "toReversed", "toSpliced", "with"]);
 
 /** Whether every value `fn` returns is its parameter `param` (a named
  * one). */
@@ -1673,12 +1827,42 @@ for (const entry of functions) {
     startLines.set(key, f.id);
   }
 }
-// A part of a module binding handed to a project function that changes its
-// parameter is changed by the hander (issue #99).
-const byId = new Map(out.map((f) => [f.id, f]));
+// A module binding or a part of one handed to a project function that may
+// let it out is written by the hander (issue #99): the function returns
+// what is not a primitive (Momus on PR #100: `pick(TABLE.rows)` returning
+// its parameter), or it or a function it calls, directly or not, changes
+// a parameter, writes module state, makes or calls a project class, or
+// reaches a module outside the project.
+const mayChange = new Set();
+{
+  const callers = new Map();
+  for (const f of out) {
+    for (const c of f.calls) {
+      if (!callers.has(c)) callers.set(c, []);
+      callers.get(c).push(f.id);
+    }
+  }
+  const queue = out
+    .filter((f) => f.writes_state.length > 0 || f.mutated_params.length > 0 || f.classes.length > 0
+      || f.external.length > 0)
+    .map((f) => f.id);
+  for (const id of queue) mayChange.add(id);
+  for (let i = 0; i < queue.length; i++) {
+    for (const c of callers.get(queue[i]) ?? []) {
+      if (!mayChange.has(c)) {
+        mayChange.add(c);
+        queue.push(c);
+      }
+    }
+  }
+}
+const nodeById = new Map(functions.map((entry, i) => [out[i].id, entry.node]));
+// `each`: a callback of a standard method, whose result is followed there.
+const letsOut = (fn, how) => !nodeById.has(fn) || mayChange.has(fn)
+  || (how !== "each" && !returnsPrimitive(nodeById.get(fn)));
 for (const f of out) {
-  for (const [state, fn] of f.handed_state) {
-    if ((byId.get(fn)?.mutated_params.length ?? 0) > 0 && !f.writes_state.includes(state)) {
+  for (const [state, fn, how] of f.handed_state) {
+    if (letsOut(fn, how) && !f.writes_state.includes(state)) {
       f.writes_state.push(state);
       f.writes_state.sort();
     }
