@@ -1,0 +1,2 @@
+# No query reaches the threshold: the summary gets its note.
+args = ["catalog.txt", "queries.txt", "--limit", "2", "--threshold", "0.999"]

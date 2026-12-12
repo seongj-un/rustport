@@ -1,0 +1,46 @@
+{
+  "results": {
+    "한강 전기 포트": [
+      {
+        "name": "한강 전기포트 300",
+        "score": 0.5455,
+        "distance": 5
+      },
+      {
+        "name": "한강 커피머신 120",
+        "score": 0.3636,
+        "distance": 7
+      }
+    ],
+    "😀😀 lamp": [
+      {
+        "name": "😀 emoji lamp 1",
+        "score": 0.4667,
+        "distance": 8
+      },
+      {
+        "name": "cobalt lamp 120",
+        "score": 0.3333,
+        "distance": 10
+      }
+    ],
+    "남산": [
+      {
+        "name": "남산 무선청소기 77",
+        "score": 0.1818,
+        "distance": 9
+      }
+    ],
+    "🎉": []
+  },
+  "summary": {
+    "queries": 4,
+    "matched": 1,
+    "best": {
+      "name": "한강 전기포트 300",
+      "score": 0.5455,
+      "distance": 5
+    },
+    "note": null
+  }
+}

@@ -1,0 +1,2 @@
+# A usage error (exit 2).
+args = ["catalog.txt", "queries.txt", "--colour", "red"]

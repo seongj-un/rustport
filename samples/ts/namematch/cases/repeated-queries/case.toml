@@ -1,0 +1,2 @@
+# A query given twice is answered once.
+args = ["catalog.txt", "queries.txt", "--limit", "2"]

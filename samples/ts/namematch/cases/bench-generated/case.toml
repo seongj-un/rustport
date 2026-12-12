@@ -1,0 +1,5 @@
+
+# The benchmark case: a generated catalog of 2500 names and twelve
+# queries, so rank runs distance tens of thousands of times.
+args = ["--generate", "2500", "--seed", "11", "queries.txt", "--limit", "5"]
+timeout_secs = 120

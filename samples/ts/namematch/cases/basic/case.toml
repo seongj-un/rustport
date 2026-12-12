@@ -1,0 +1,2 @@
+# Every query against a small catalog, three matches each.
+args = ["catalog.txt", "queries.txt", "--limit", "3"]

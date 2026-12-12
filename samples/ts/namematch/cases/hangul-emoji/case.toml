@@ -1,0 +1,2 @@
+# Hangul and an emoji (two UTF-16 units) in the queries.
+args = ["catalog.txt", "queries.txt", "--limit", "2"]

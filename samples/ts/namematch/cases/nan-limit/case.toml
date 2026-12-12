@@ -1,0 +1,2 @@
+# A limit that is not a number stops in the handler, before the core.
+args = ["catalog.txt", "--query", "lamp", "--limit", "abc"]

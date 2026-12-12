@@ -1,0 +1,2 @@
+# The JSON goes to report.json.
+args = ["catalog.txt", "queries.txt", "--limit", "1", "--out", "report.json"]

@@ -1,0 +1,338 @@
+{
+  "results": {
+    "cobalt lamp 120": [
+      {
+        "name": "cobalt chair 120",
+        "score": 0.75,
+        "distance": 4
+      },
+      {
+        "name": "cobalt chair 820",
+        "score": 0.6875,
+        "distance": 5
+      },
+      {
+        "name": "cobalt heater 720",
+        "score": 0.6471,
+        "distance": 6
+      },
+      {
+        "name": "cobalt kettle 120",
+        "score": 0.6471,
+        "distance": 6
+      },
+      {
+        "name": "cobalt chair 104",
+        "score": 0.625,
+        "distance": 6
+      }
+    ],
+    "delta kettel": [
+      {
+        "name": "delta router 241",
+        "score": 0.5,
+        "distance": 8
+      },
+      {
+        "name": "delta router 333",
+        "score": 0.5,
+        "distance": 8
+      },
+      {
+        "name": "delta router 333",
+        "score": 0.5,
+        "distance": 8
+      },
+      {
+        "name": "delta router 349",
+        "score": 0.5,
+        "distance": 8
+      },
+      {
+        "name": "delta router 361",
+        "score": 0.5,
+        "distance": 8
+      }
+    ],
+    "Raven Speaker": [
+      {
+        "name": "garnet speaker 168",
+        "score": 0.5556,
+        "distance": 8
+      },
+      {
+        "name": "garnet speaker 192",
+        "score": 0.5556,
+        "distance": 8
+      },
+      {
+        "name": "garnet speaker 224",
+        "score": 0.5556,
+        "distance": 8
+      },
+      {
+        "name": "garnet speaker 232",
+        "score": 0.5556,
+        "distance": 8
+      },
+      {
+        "name": "garnet speaker 292",
+        "score": 0.5556,
+        "distance": 8
+      }
+    ],
+    "juniper  drill 5": [
+      {
+        "name": "juniper drill 159",
+        "score": 0.8235,
+        "distance": 3
+      },
+      {
+        "name": "juniper drill 415",
+        "score": 0.8235,
+        "distance": 3
+      },
+      {
+        "name": "juniper drill 451",
+        "score": 0.8235,
+        "distance": 3
+      },
+      {
+        "name": "juniper drill 515",
+        "score": 0.8235,
+        "distance": 3
+      },
+      {
+        "name": "juniper drill 555",
+        "score": 0.8235,
+        "distance": 3
+      }
+    ],
+    "ONYX camera": [
+      {
+        "name": "onyx scale 128",
+        "score": 0.5714,
+        "distance": 6
+      },
+      {
+        "name": "onyx scale 148",
+        "score": 0.5714,
+        "distance": 6
+      },
+      {
+        "name": "onyx scale 224",
+        "score": 0.5714,
+        "distance": 6
+      },
+      {
+        "name": "onyx scale 240",
+        "score": 0.5714,
+        "distance": 6
+      },
+      {
+        "name": "onyx scale 248",
+        "score": 0.5714,
+        "distance": 6
+      }
+    ],
+    "nimbus mixr 300": [
+      {
+        "name": "nimbus mixer 103",
+        "score": 0.8125,
+        "distance": 3
+      },
+      {
+        "name": "nimbus mixer 107",
+        "score": 0.8125,
+        "distance": 3
+      },
+      {
+        "name": "nimbus mixer 347",
+        "score": 0.8125,
+        "distance": 3
+      },
+      {
+        "name": "nimbus mixer 503",
+        "score": 0.8125,
+        "distance": 3
+      },
+      {
+        "name": "nimbus mixer 231",
+        "score": 0.75,
+        "distance": 4
+      }
+    ],
+    "garnet hater": [
+      {
+        "name": "garnet heater 148",
+        "score": 0.7059,
+        "distance": 5
+      },
+      {
+        "name": "garnet heater 208",
+        "score": 0.7059,
+        "distance": 5
+      },
+      {
+        "name": "garnet heater 240",
+        "score": 0.7059,
+        "distance": 5
+      },
+      {
+        "name": "garnet heater 264",
+        "score": 0.7059,
+        "distance": 5
+      },
+      {
+        "name": "garnet heater 284",
+        "score": 0.7059,
+        "distance": 5
+      }
+    ],
+    "indig router": [
+      {
+        "name": "indigo heater 102",
+        "score": 0.5294,
+        "distance": 8
+      },
+      {
+        "name": "indigo heater 278",
+        "score": 0.5294,
+        "distance": 8
+      },
+      {
+        "name": "indigo heater 354",
+        "score": 0.5294,
+        "distance": 8
+      },
+      {
+        "name": "indigo heater 358",
+        "score": 0.5294,
+        "distance": 8
+      },
+      {
+        "name": "indigo heater 398",
+        "score": 0.5294,
+        "distance": 8
+      }
+    ],
+    "한강 전기 포트": [
+      {
+        "name": "bravo lamp 119",
+        "score": 0.1429,
+        "distance": 12
+      },
+      {
+        "name": "bravo lamp 163",
+        "score": 0.1429,
+        "distance": 12
+      },
+      {
+        "name": "bravo lamp 167",
+        "score": 0.1429,
+        "distance": 12
+      },
+      {
+        "name": "bravo lamp 207",
+        "score": 0.1429,
+        "distance": 12
+      },
+      {
+        "name": "bravo lamp 211",
+        "score": 0.1429,
+        "distance": 12
+      }
+    ],
+    "남산 청소기": [
+      {
+        "name": "bravo lamp 119",
+        "score": 0.0714,
+        "distance": 13
+      },
+      {
+        "name": "bravo lamp 163",
+        "score": 0.0714,
+        "distance": 13
+      },
+      {
+        "name": "bravo lamp 167",
+        "score": 0.0714,
+        "distance": 13
+      },
+      {
+        "name": "bravo lamp 207",
+        "score": 0.0714,
+        "distance": 13
+      },
+      {
+        "name": "bravo lamp 211",
+        "score": 0.0714,
+        "distance": 13
+      }
+    ],
+    "😀 emoji lmp": [
+      {
+        "name": "ember chair 182",
+        "score": 0.2,
+        "distance": 12
+      },
+      {
+        "name": "ember chair 250",
+        "score": 0.2,
+        "distance": 12
+      },
+      {
+        "name": "ember chair 338",
+        "score": 0.2,
+        "distance": 12
+      },
+      {
+        "name": "ember chair 358",
+        "score": 0.2,
+        "distance": 12
+      },
+      {
+        "name": "ember chair 374",
+        "score": 0.2,
+        "distance": 12
+      }
+    ],
+    "éclair toaster": [
+      {
+        "name": "cobalt heater 200",
+        "score": 0.2941,
+        "distance": 12
+      },
+      {
+        "name": "cobalt heater 276",
+        "score": 0.2941,
+        "distance": 12
+      },
+      {
+        "name": "cobalt heater 348",
+        "score": 0.2941,
+        "distance": 12
+      },
+      {
+        "name": "cobalt heater 392",
+        "score": 0.2941,
+        "distance": 12
+      },
+      {
+        "name": "cobalt heater 476",
+        "score": 0.2941,
+        "distance": 12
+      }
+    ]
+  },
+  "summary": {
+    "queries": 12,
+    "matched": 8,
+    "best": {
+      "name": "juniper drill 159",
+      "score": 0.8235,
+      "distance": 3
+    },
+    "note": null
+  }
+}
