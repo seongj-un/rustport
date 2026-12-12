@@ -1623,19 +1623,36 @@ fn facts_read_records_and_methods_of_2000_in_time() {
         same.push_str("\n\ndef wide(b: Big) -> int:\n    return b.f0.run()\n");
         // Class attributes changed by class methods (issue #92): n classes
         // each changing its own `c`, n methods reading it and a function
-        // reading every class's.
-        let mut attrs = String::from("from typing import ClassVar\n\n\n");
+        // reading every class's through its module. A thousand classes a
+        // file: the facts read files up to 1 MiB, and 8000 in one is more.
+        let per_file = 1000;
+        let mut attrs: Vec<String> = Vec::new();
         for i in 0..n {
-            attrs.push_str(&format!(
+            if i % per_file == 0 {
+                attrs.push("from typing import ClassVar\n\n\n".to_string());
+            }
+            attrs.last_mut().unwrap().push_str(&format!(
                 "class A{i}:\n    c: ClassVar[int] = 0\n\n    @classmethod\n    def bump(cls) -> None:\n        cls.c += 1\n\n    @classmethod\n    def get(cls) -> int:\n        return cls.c\n\n\n"
             ));
         }
-        let reads: Vec<String> = (0..n).map(|i| format!("A{i}.c")).collect();
-        attrs.push_str(&format!(
-            "def total() -> int:\n    return sum([{}])\n",
-            reads.join(", ")
-        ));
-        write(&src.join("attrs.py"), &attrs);
+        for (k, text) in attrs.iter().enumerate() {
+            write(&src.join(format!("attrs{k}.py")), text);
+        }
+        let imports: Vec<String> = (0..attrs.len())
+            .map(|k| format!("import attrs{k}\n"))
+            .collect();
+        let reads: Vec<String> = (0..n)
+            .map(|i| format!("attrs{}.A{i}.c", i / per_file))
+            .collect();
+        write(
+            &src.join("attrs_total.py"),
+            &format!(
+                "{}\n\ndef total() -> int:\n    return sum([{}])\n",
+                imports.concat(),
+                reads.join(", ")
+            ),
+        );
+        let last_file = format!("attrs{}.py", (n - 1) / per_file);
         write(&src.join("chain.py"), &chain);
         write(
             &src.join("same.py"),
@@ -1678,16 +1695,16 @@ fn facts_read_records_and_methods_of_2000_in_time() {
             assert_eq!(class("same.py:Big").fields.len(), n);
             assert!(!class("same.py:K0").is_record());
             fastest = fastest.min(elapsed.as_secs_f64());
-            let last = format!("attrs.py:A{}.c", n - 1);
+            let last = format!("{last_file}:A{}.c", n - 1);
             assert_eq!(
-                function(&format!("attrs.py:A{}.get", n - 1)).reads_changing_state,
+                function(&format!("{last_file}:A{}.get", n - 1)).reads_changing_state,
                 std::slice::from_ref(&last)
             );
             assert_eq!(
-                function(&format!("attrs.py:A{}.bump", n - 1)).writes_state,
+                function(&format!("{last_file}:A{}.bump", n - 1)).writes_state,
                 std::slice::from_ref(&last)
             );
-            let total = function("attrs.py:total");
+            let total = function("attrs_total.py:total");
             assert_eq!(total.reads_changing_state.len(), n);
             assert!(total.reads_changing_state.contains(&last));
         }
