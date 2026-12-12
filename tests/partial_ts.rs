@@ -417,14 +417,16 @@ fn the_ts_boundary_keeps_values_and_judges_each_call() {
     for name in ["plain", "tamper", "many"] {
         assert_eq!(case(name)["status"], "pass", "{}", case(name));
     }
-    // What went back, by function: none is the core's fault.
+    // What went back, by function: none is the core's fault. `shift`: an
+    // undeclared property, a class instance, a proxy, a getter, a symbol
+    // property (an object with a null prototype crosses).
     let plain = case("plain");
     assert_eq!(
         plain["fallbacks"],
         serde_json::json!({
             "edge.ts:check": {"exception": 1},
             "edge.ts:mark": {"surrogate": 2},
-            "edge.ts:shift": {"type": 2},
+            "edge.ts:shift": {"type": 5},
             "edge.ts:sums": {"type": 2}
         }),
         "{plain}"
@@ -515,6 +517,10 @@ fn ts_suggest_leaves_out_number_keys_and_bounds_the_argument_check() {
     let total = entry(&report, "edge.ts:total");
     assert!(codes(total).is_empty(), "{total}");
     assert_eq!(total["profile"]["calls"], 2000, "{total}");
+    // Changed through `[xs][0]`: only the run-time comparison sees it.
+    let grow = entry(&report, "edge.ts:grow");
+    assert_eq!(codes(grow), ["mutates_args"], "{grow}");
+    assert!(details(grow).contains("케이스를 실행해 보니"), "{grow}");
 }
 
 /// n functions of the worst shapes for the facts, the boundary and the

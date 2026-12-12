@@ -23,6 +23,14 @@ export function shift(p: Point, by: number | null): Point {
   return { x: p.x + d, y: p.y + d, label: p.label };
 }
 
+/** Changes its argument through an expression the static facts do not
+ * follow to a parameter: only the run-time comparison of the argument
+ * sees it. */
+export function grow(xs: number[]): number {
+  [xs][0].push(0);
+  return xs.length;
+}
+
 /** A point built in another order than declared: the core's object has
  * the declared order, and the comparison catches the difference. */
 export function reorder(p: Point): Point {

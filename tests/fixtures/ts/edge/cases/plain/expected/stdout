@@ -19,9 +19,13 @@ shift {x=1.5 y=0.5 label=b keys=x,y,label}
 shift {x=3 (no y) label=c keys=x,label}
 shift {x=2 (no y) label=class keys=x,label}
 shift {x=5 (no y) label=d keys=x,label}
+shift {x=5 (no y) label=p keys=x,label}
+shift {x=6 y=8 label=g keys=x,y,label}
+shift {x=7 (no y) label=s keys=x,label}
 sums Map(a=3.5 b=0 c=0)
 sums Map(1=2)
 sums Map(h=NaN)
 check RangeError: empty name
 check true
 keyed 1
+grow 3

@@ -1,5 +1,5 @@
 // Calls the boundary functions with edge values and prints what came back.
-import { check, keyed, mark, reorder, same, shift, sums, total } from "./edge.ts";
+import { check, grow, keyed, mark, reorder, same, shift, sums, total } from "./edge.ts";
 import type { Point } from "./edge.ts";
 
 function num(x: number): string {
@@ -65,6 +65,14 @@ if (mode === "many") {
   console.log(`shift ${point(shift({ x: 2, label: "c", z: 3 } as Point, 1))}`);
   console.log(`shift ${point(shift(new Shape() as unknown as Point, 1))}`);
   console.log(`shift ${point(shift(Object.assign(Object.create(null), { x: 3, label: "d" }) as Point, 2))}`);
+  // A proxy, a getter and a symbol property do not cross (the original
+  // reads them as it always does). The getter is on the optional `y`: read
+  // as a value it would be absent.
+  console.log(`shift ${point(shift(new Proxy({ x: 4, label: "p" }, {}) as Point, 1))}`);
+  const getter = { x: 5, label: "g" } as Point;
+  Object.defineProperty(getter, "y", { get: () => 7, enumerable: true });
+  console.log(`shift ${point(shift(getter, 1))}`);
+  console.log(`shift ${point(shift({ x: 6, label: "s", [Symbol("k")]: 1 } as Point, 1))}`);
   console.log(`sums ${map(sums(new Map([["a", [1, 2.5]], ["b", []], ["c", [-0]]])))}`);
   console.log(`sums ${map(sums(new Map([[1, [2]]]) as unknown as Map<string, number[]>))}`);
   const holes: number[] = [1, 2, 3];
@@ -73,6 +81,7 @@ if (mode === "many") {
   console.log(`check ${attempt(() => String(check("")))}`);
   console.log(`check ${attempt(() => String(check("abcd")))}`);
   console.log(`keyed ${keyed(new Map([[1, "x"]]))}`);
+  console.log(`grow ${grow([1, 2])}`);
   if (mode === "abort") {
     // Ends without the exit event: no record is written.
     process.abort();
