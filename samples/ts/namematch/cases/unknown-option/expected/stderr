@@ -1,0 +1,2 @@
+namematch: unknown option --colour
+usage: namematch <catalog|-> <queries> [--limit N] [--threshold X] [--out FILE]

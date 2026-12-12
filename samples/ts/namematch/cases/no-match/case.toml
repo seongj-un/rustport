@@ -1,0 +1,2 @@
+# A query sharing nothing with the catalog.
+args = ["catalog.txt", "--query", "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq", "--limit", "3"]

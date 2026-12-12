@@ -1,0 +1,98 @@
+{
+  "results": {
+    "cobalt lamp 120": [
+      {
+        "name": "cobalt lamp 120",
+        "score": 1,
+        "distance": 0
+      }
+    ],
+    "delta kettel": [
+      {
+        "name": "delta kettle 455",
+        "score": 0.6875,
+        "distance": 5
+      }
+    ],
+    "Raven Speaker": [
+      {
+        "name": "raven speaker 318",
+        "score": 0.7647,
+        "distance": 4
+      }
+    ],
+    "juniper  drill 5": [
+      {
+        "name": "juniper drill 515",
+        "score": 0.8235,
+        "distance": 3
+      }
+    ],
+    "ONYX camera": [
+      {
+        "name": "onyx camera 777",
+        "score": 0.7333,
+        "distance": 4
+      }
+    ],
+    "nimbus mixr 300": [
+      {
+        "name": "nimbus mixer 300",
+        "score": 0.9375,
+        "distance": 1
+      }
+    ],
+    "garnet hater": [
+      {
+        "name": "garnet heater 640",
+        "score": 0.7059,
+        "distance": 5
+      }
+    ],
+    "indig router": [
+      {
+        "name": "indigo router 128",
+        "score": 0.7059,
+        "distance": 5
+      }
+    ],
+    "한강 전기 포트": [
+      {
+        "name": "한강 전기포트 300",
+        "score": 0.5455,
+        "distance": 5
+      }
+    ],
+    "남산 청소기": [
+      {
+        "name": "남산 무선청소기 77",
+        "score": 0.5455,
+        "distance": 5
+      }
+    ],
+    "😀 emoji lmp": [
+      {
+        "name": "😀 emoji lamp 1",
+        "score": 0.8,
+        "distance": 3
+      }
+    ],
+    "éclair toaster": [
+      {
+        "name": "ÉCLAIR toaster 12",
+        "score": 0.7647,
+        "distance": 4
+      }
+    ]
+  },
+  "summary": {
+    "queries": 12,
+    "matched": 12,
+    "best": {
+      "name": "cobalt lamp 120",
+      "score": 1,
+      "distance": 0
+    },
+    "note": null
+  }
+}

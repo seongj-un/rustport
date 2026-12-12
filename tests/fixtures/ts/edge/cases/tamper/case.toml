@@ -1,0 +1,2 @@
+# The program replaces globals the linking code uses, then calls it.
+args = ["tamper"]

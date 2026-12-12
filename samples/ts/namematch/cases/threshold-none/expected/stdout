@@ -1,0 +1,33 @@
+{
+  "results": {
+    "delta kettel": [
+      {
+        "name": "delta kettle 455",
+        "score": 0.6875,
+        "distance": 5
+      },
+      {
+        "name": "alpha kettle 102",
+        "score": 0.4375,
+        "distance": 9
+      }
+    ],
+    "zzz": [
+      {
+        "name": "quartz scale 999",
+        "score": 0.0625,
+        "distance": 15
+      }
+    ]
+  },
+  "summary": {
+    "queries": 2,
+    "matched": 0,
+    "best": {
+      "name": "delta kettle 455",
+      "score": 0.6875,
+      "distance": 5
+    },
+    "note": "no query reached the threshold"
+  }
+}

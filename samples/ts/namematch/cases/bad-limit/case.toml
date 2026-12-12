@@ -1,0 +1,2 @@
+# limit 0: the core's RangeError becomes a 400 (exit 1).
+args = ["catalog.txt", "--query", "lamp", "--limit", "0"]

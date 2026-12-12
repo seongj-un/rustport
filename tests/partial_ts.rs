@@ -1,0 +1,678 @@
+//! Stage 5A-ts (docs/partial.md "TypeScript"): `suggest`, `convert
+//! --partial` and `compare --partial` on the namematch sample with its
+//! hand-written reference core, the boundary values and the verdicts on
+//! the edge fixture, what they refuse, and the worst shapes of 2000 read
+//! in time. No model call.
+
+mod common;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use common::*;
+use serde_json::Value;
+
+fn namematch() -> PathBuf {
+    repo().join("samples/ts/namematch")
+}
+
+fn edge() -> PathBuf {
+    repo().join("tests/fixtures/ts/edge")
+}
+
+fn run_json(out: &std::process::Output, what: &str) -> Value {
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{what}:\n{}{}",
+        stdout_text(out),
+        stderr_text(out)
+    );
+    serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("{what}: {e}\n{}", stdout_text(out)))
+}
+
+/// `rustport suggest <project> --json`, the JSON file kept out of the
+/// repository.
+fn suggest(project: &Path, out_dir: &Path) -> Value {
+    let out = rustport()
+        .arg("suggest")
+        .arg(project)
+        .arg("--out")
+        .arg(out_dir.join("suggest.json"))
+        .arg("--json")
+        .output()
+        .unwrap();
+    run_json(&out, &format!("suggest {}", project.display()))
+}
+
+fn entry<'a>(report: &'a Value, id: &str) -> &'a Value {
+    report["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .chain(report["excluded"].as_array().unwrap())
+        .find(|e| e["id"] == id)
+        .unwrap_or_else(|| panic!("{id} is not in the report"))
+}
+
+fn codes(entry: &Value) -> Vec<String> {
+    entry["reasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["code"].as_str().unwrap().to_string())
+        .collect()
+}
+
+fn details(entry: &Value) -> String {
+    entry["reasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["detail"].as_str().unwrap())
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+fn convert(project: &Path, selection: &Path, out_dir: &Path) -> std::process::Output {
+    rustport()
+        .arg("convert")
+        .arg(project)
+        .arg("--partial")
+        .arg(selection)
+        .arg("--skeleton-only")
+        .arg("--out")
+        .arg(out_dir)
+        .arg("--target-dir")
+        .arg(shared_target("partial-ts"))
+        .output()
+        .unwrap()
+}
+
+fn compare(sample: &Path, out_dir: &Path) -> std::process::Output {
+    rustport()
+        .arg("compare")
+        .arg(sample)
+        .arg("--partial")
+        .arg(out_dir)
+        .arg("--json")
+        .arg("--target-dir")
+        .arg(shared_target("partial-ts"))
+        .output()
+        .unwrap()
+}
+
+/// A copy of `from` at `to`.
+fn copy_tree(from: &Path, to: &Path) {
+    for (rel, bytes) in tree(from) {
+        let path = to.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+}
+
+/// The profile puts the matching core in the top three; the framework
+/// layer, the I/O and the entry file each say why they stay.
+#[test]
+fn suggest_puts_the_ts_core_in_the_top_three() {
+    let dir = tempfile::tempdir().unwrap();
+    let report = suggest(&namematch(), dir.path());
+    assert_eq!(report["lang"], "ts");
+    assert!(report["boundary_cost_us"].as_f64().unwrap() > 0.0);
+    assert_eq!(report["profiled_cases"], 14, "{report}");
+    let candidates = report["candidates"].as_array().unwrap();
+    let top: Vec<&str> = candidates
+        .iter()
+        .take(3)
+        .map(|c| c["id"].as_str().unwrap())
+        .collect();
+    assert!(top.contains(&"matchcore.ts:matchAll"), "{top:?}");
+    assert!(top.contains(&"matchcore.ts:rank"), "{top:?}");
+    assert!(
+        top.iter().all(|id| id.starts_with("matchcore.ts:")),
+        "{top:?}"
+    );
+    // The bundle in source order.
+    let rank = entry(&report, "matchcore.ts:rank");
+    assert_eq!(
+        rank["bundle"],
+        serde_json::json!([
+            "matchcore.ts:fold",
+            "matchcore.ts:distance",
+            "matchcore.ts:similarity"
+        ])
+    );
+    assert!(rank["profile"]["calls"].as_u64().unwrap() >= 60, "{rank}");
+    assert!(codes(entry(&report, "store.ts:readLines")).contains(&"io".to_string()));
+    assert!(codes(entry(&report, "main.ts:main")).contains(&"entry_script".to_string()));
+    assert!(codes(entry(&report, "minihttp.ts:Router.handle")).contains(&"method".to_string()));
+    let limit_of = entry(&report, "handlers.ts:limitOf");
+    assert!(
+        details(limit_of).contains("클래스 Request"),
+        "{}",
+        details(limit_of)
+    );
+}
+
+/// The reference selection converted (skeleton), its core filled with
+/// `reference-partial/core/src/matchcore.rs`, then compared: every case
+/// passes, the RangeError calls go back with the original's name and
+/// message, and the function comparison finds no difference. The folder's
+/// linked copy is not what runs; a changed bind crate or build script,
+/// `unsafe` in the core or a plan the rules would not write stops before
+/// the build.
+#[test]
+fn the_reference_ts_partial_conversion_passes_every_case() {
+    let dir = tempfile::tempdir().unwrap();
+    let out_dir = dir.path().join("out");
+    let before = tree(&namematch());
+    let out = convert(
+        &namematch(),
+        &namematch().join("reference-partial/rustport-partial.toml"),
+        &out_dir,
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}{}",
+        stdout_text(&out),
+        stderr_text(&out)
+    );
+    for part in [
+        "core/src/lib.rs",
+        "core/src/matchcore.rs",
+        "bind/Cargo.toml",
+        "bind/Cargo.lock",
+        "bind/build.rs",
+        "bind/src/conv.rs",
+        "bind/src/lib.rs",
+        "ts/matchcore.ts",
+        "ts/__rustport_link.cjs",
+        "ts/__rustport_link.d.cts",
+        "rustport-partial.json",
+        "rustport-partial.toml",
+    ] {
+        assert!(out_dir.join(part).is_file(), "{part}");
+    }
+    let linked = fs::read_to_string(out_dir.join("ts/matchcore.ts")).unwrap();
+    // The declaration and its types stay; the body calls the addon.
+    assert!(linked.starts_with("import __rp_link from \"./__rustport_link.cjs\";"));
+    assert!(linked.contains(
+        "export function rank(catalog: string[], query: string, limit: number): Match[] {\n  const __rp_answer = __rp_link.ext.f1(catalog, query, limit);"
+    ));
+    assert!(linked.contains(
+        "function __rustport_orig_rank(catalog: string[], query: string, limit: number): Match[] {"
+    ));
+    let plan: Value =
+        serde_json::from_slice(&fs::read(out_dir.join("rustport-partial.json")).unwrap()).unwrap();
+    assert_eq!(plan["lang"], "ts");
+    assert_eq!(
+        plan["bundle"],
+        serde_json::json!([
+            "matchcore.ts:distance",
+            "matchcore.ts:fold",
+            "matchcore.ts:matchAll",
+            "matchcore.ts:rank",
+            "matchcore.ts:similarity",
+            "matchcore.ts:summarize"
+        ])
+    );
+    fs::copy(
+        namematch().join("reference-partial/core/src/matchcore.rs"),
+        out_dir.join("core/src/matchcore.rs"),
+    )
+    .unwrap();
+    fs::write(
+        out_dir.join("ts/main.ts"),
+        "throw new Error('the folder copy ran');\n",
+    )
+    .unwrap();
+
+    let out = compare(&namematch(), &out_dir);
+    let report = run_json(&out, "compare --partial");
+    let cases = report["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 14);
+    assert_eq!(report["passed"], 14, "{report}");
+    assert_eq!(
+        report["fallback_reasons"],
+        serde_json::json!({"exception": 3})
+    );
+    assert_eq!(report["core_failed"], serde_json::json!({}), "{report}");
+    assert!(cases.iter().all(|c| c["judged"] == true), "{report}");
+    let case = |name: &str| cases.iter().find(|c| c["name"] == name).unwrap();
+    assert_eq!(
+        case("fractional-limit")["fallbacks"],
+        serde_json::json!({"matchcore.ts:matchAll": {"exception": 1}, "matchcore.ts:rank": {"exception": 1}})
+    );
+    let functions = report["functions"].as_object().unwrap();
+    assert_eq!(functions.len(), 3);
+    for (id, f) in functions {
+        assert_eq!(f["different"], 0, "{id}: {f}");
+        assert_eq!(f["core_failed"], 0, "{id}: {f}");
+        assert_eq!(f["args_changed"], 0, "{id}: {f}");
+        assert_eq!(f["unusable"], 0, "{id}: {f}");
+        assert!(f["same"].as_u64().unwrap() > 0, "{id}: {f}");
+        assert!(f["bench"]["rust_us"].as_f64().unwrap() > 0.0, "{id}: {f}");
+    }
+    assert!(report["boundary_us"].as_f64().unwrap() > 0.0, "{report}");
+    assert_eq!(report["unrecorded_cases"], serde_json::json!([]));
+    assert_eq!(report["unchecked_functions"], serde_json::json!([]));
+
+    // Refused before the build: a bind file the rules did not write, the
+    // build script changed (it runs at build time), `unsafe` in the core,
+    // a plan naming another core path.
+    let refused = |what: &str, expect: &str| {
+        let out = compare(&namematch(), &out_dir);
+        assert_eq!(out.status.code(), Some(1), "{what}: {}", stdout_text(&out));
+        assert!(
+            stderr_text(&out).contains(expect),
+            "{what}: {}",
+            stderr_text(&out)
+        );
+    };
+    let build_rs = out_dir.join("bind/build.rs");
+    let kept = fs::read_to_string(&build_rs).unwrap();
+    fs::write(&build_rs, format!("{kept}// changed\n")).unwrap();
+    refused("build.rs", "bind 크레이트가 규칙의 템플릿과 다릅니다");
+    fs::write(&build_rs, kept).unwrap();
+    let core = out_dir.join("core/src/matchcore.rs");
+    let kept = fs::read_to_string(&core).unwrap();
+    fs::write(
+        &core,
+        format!("{kept}\npub fn peek() -> u8 {{ unsafe {{ *(&0u8 as *const u8) }} }}\n"),
+    )
+    .unwrap();
+    refused("unsafe", "core");
+    fs::write(&core, kept).unwrap();
+    let plan_path = out_dir.join("rustport-partial.json");
+    let kept = fs::read_to_string(&plan_path).unwrap();
+    fs::write(
+        &plan_path,
+        kept.replace(
+            "partial_core::matchcore::rank",
+            "partial_core::matchcore::fold",
+        ),
+    )
+    .unwrap();
+    refused("plan", "rustport-partial.json");
+    fs::write(&plan_path, kept).unwrap();
+    assert_eq!(tree(&namematch()), before, "the sample changed");
+}
+
+/// The edge fixture's core, by hand: the rules' header (the structs) and
+/// these bodies. `message` is the RangeError's message (a wrong one makes
+/// the core fail on the calls that throw).
+fn edge_core(skeleton: &str, message: &str) -> String {
+    let at = skeleton
+        .find("\npub fn ")
+        .expect("a function in the skeleton");
+    let mut text = skeleton[..at].to_string();
+    text.push_str(&format!(
+        r#"
+pub fn same(x: f64) -> f64 {{
+    x
+}}
+
+pub fn mark(s: &str) -> String {{
+    format!("{{s}}!")
+}}
+
+pub fn shift(p: &Point, by: Option<f64>) -> Point {{
+    let d = by.unwrap_or(1.0);
+    Point {{
+        x: p.x + d,
+        y: p.y.map(|y| y + d),
+        label: p.label.clone(),
+    }}
+}}
+
+pub fn sums(m: &IndexMap<String, Vec<f64>>) -> IndexMap<String, f64> {{
+    m.iter()
+        .map(|(k, xs)| (k.clone(), xs.iter().fold(0.0, |t, x| t + x)))
+        .collect()
+}}
+
+pub fn check(name: &str) -> Result<bool, Exception> {{
+    let units = name.encode_utf16().count();
+    if units == 0 {{
+        return Err(js::JsError::new("RangeError", "{message}").into());
+    }}
+    Ok(units > 3)
+}}
+
+pub fn reorder(p: &Point) -> Point {{
+    Point {{
+        x: p.x,
+        y: None,
+        label: p.label.clone(),
+    }}
+}}
+
+pub fn total(xs: &[f64]) -> f64 {{
+    xs.iter().fold(0.0, |t, x| t + x)
+}}
+"#
+    ));
+    text
+}
+
+/// The edge fixture with a fourth case that ends with `process.abort()`.
+fn edge_with_abort(dir: &Path) -> PathBuf {
+    let sample = dir.join("edge");
+    copy_tree(&edge(), &sample);
+    write(
+        &sample.join("cases/abort/case.toml"),
+        "args = [\"abort\"]\n",
+    );
+    let out = rustport().arg("record").arg(&sample).output().unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}{}",
+        stdout_text(&out),
+        stderr_text(&out)
+    );
+    sample
+}
+
+/// Edge values cross bit for bit (-0, NaN, integers past 2^53, a
+/// subnormal), a lone surrogate, an object with another property, a class
+/// instance, a map keyed by numbers and an array with a hole go back to
+/// the original without failing the core, the RangeError's name and
+/// message match, and the program replacing the globals the linking code
+/// uses changes nothing. A case ending with `process.abort()` writes no
+/// record and fails closed, and so does an object the original builds in
+/// another order than declared. A core whose RangeError says something
+/// else fails every call that throws, though the output is the
+/// original's.
+#[test]
+fn the_ts_boundary_keeps_values_and_judges_each_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = edge_with_abort(dir.path());
+    let selection = dir.path().join("selection.toml");
+    write(
+        &selection,
+        "functions = [\"edge.ts:same\", \"edge.ts:mark\", \"edge.ts:shift\", \"edge.ts:sums\", \"edge.ts:check\", \"edge.ts:reorder\", \"edge.ts:total\"]\n",
+    );
+    let out_dir = dir.path().join("out");
+    let out = convert(&sample, &selection, &out_dir);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}{}",
+        stdout_text(&out),
+        stderr_text(&out)
+    );
+    let core_path = out_dir.join("core/src/edge.rs");
+    let skeleton = fs::read_to_string(&core_path).unwrap();
+    fs::write(&core_path, edge_core(&skeleton, "empty name")).unwrap();
+
+    let out = compare(&sample, &out_dir);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr_text(&out));
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let cases = report["cases"].as_array().unwrap();
+    let case = |name: &str| cases.iter().find(|c| c["name"] == name).unwrap().clone();
+    for name in ["plain", "tamper", "many"] {
+        assert_eq!(case(name)["status"], "pass", "{}", case(name));
+    }
+    // What went back, by function: none is the core's fault. `shift`: an
+    // undeclared property, a class instance, a proxy, a getter, a symbol
+    // property (an object with a null prototype crosses).
+    let plain = case("plain");
+    assert_eq!(
+        plain["fallbacks"],
+        serde_json::json!({
+            "edge.ts:check": {"exception": 1},
+            "edge.ts:mark": {"surrogate": 2},
+            "edge.ts:shift": {"type": 5},
+            "edge.ts:sums": {"type": 2}
+        }),
+        "{plain}"
+    );
+    assert_eq!(case("tamper")["fallbacks"], plain["fallbacks"]);
+    assert_eq!(report["core_failed"], serde_json::json!({}), "{report}");
+    // No exit event, no record: the case fails, and its calls were not
+    // compared.
+    let abort = case("abort");
+    assert_eq!(abort["status"], "fail", "{abort}");
+    assert_eq!(abort["judged"], false);
+    assert!(
+        abort["mismatches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m.as_str().unwrap().starts_with("판정하지 못함")),
+        "{abort}"
+    );
+    assert_eq!(report["unrecorded_cases"], serde_json::json!(["abort"]));
+    // The core makes its objects in the declared order; an original that
+    // builds one in another order shows it (`Object.keys`), and both the
+    // case and the function comparison fail.
+    let order = case("order");
+    assert_eq!(order["status"], "fail", "{order}");
+    assert!(
+        order["mismatches"][0]
+            .as_str()
+            .unwrap()
+            .contains("keys=label,x"),
+        "{order}"
+    );
+    let functions = report["functions"].as_object().unwrap();
+    let reorder = &functions["edge.ts:reorder"];
+    assert_eq!(reorder["different"], 1, "{reorder}");
+    assert_eq!(
+        reorder["core_failed_kinds"],
+        serde_json::json!({"value": 1}),
+        "{reorder}"
+    );
+    for (id, f) in functions {
+        if id != "edge.ts:reorder" {
+            assert_eq!(f["different"], 0, "{id}: {f}");
+            assert_eq!(f["core_failed"], 0, "{id}: {f}");
+        }
+    }
+    // `plain` and `tamper` make the same calls: two lone surrogates each.
+    assert_eq!(
+        functions["edge.ts:mark"]["fallbacks"],
+        serde_json::json!({"surrogate": 4})
+    );
+
+    // A core with another message: the output is still the original's,
+    // the linking code and the comparison fail the core.
+    fs::write(&core_path, edge_core(&skeleton, "empty")).unwrap();
+    let out = compare(&sample, &out_dir);
+    assert_eq!(out.status.code(), Some(1));
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        report["core_failed"],
+        serde_json::json!({"exception-message": 2}),
+        "{report}"
+    );
+    let cases = report["cases"].as_array().unwrap();
+    let plain = cases.iter().find(|c| c["name"] == "plain").unwrap();
+    assert_eq!(plain["status"], "fail", "{plain}");
+    let check = &report["functions"]["edge.ts:check"];
+    assert_eq!(check["different"], 0, "{check}");
+    assert_eq!(
+        check["core_failed_kinds"],
+        serde_json::json!({"exception-message": 2}),
+        "{check}"
+    );
+}
+
+/// The map keyed by numbers stays in TypeScript and says why; the many
+/// calls of `many` are checked until the hooks' limit, and say so.
+#[test]
+fn ts_suggest_leaves_out_number_keys_and_bounds_the_argument_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let started = Instant::now();
+    let report = suggest(&edge(), dir.path());
+    assert!(started.elapsed().as_secs() < 120, "{:?}", started.elapsed());
+    let keyed = entry(&report, "edge.ts:keyed");
+    assert!(codes(keyed).contains(&"boundary".to_string()), "{keyed}");
+    assert!(details(keyed).contains("f64"), "{}", details(keyed));
+    assert_eq!(report["partly_checked_cases"], serde_json::json!(["many"]));
+    let total = entry(&report, "edge.ts:total");
+    assert!(codes(total).is_empty(), "{total}");
+    assert_eq!(total["profile"]["calls"], 2000, "{total}");
+    // Changed through `[xs][0]`: only the run-time comparison sees it.
+    let grow = entry(&report, "edge.ts:grow");
+    assert_eq!(codes(grow), ["mutates_args"], "{grow}");
+    assert!(details(grow).contains("케이스를 실행해 보니"), "{grow}");
+}
+
+/// n functions of the worst shapes for the facts, the boundary and the
+/// linking lookups: a chain of n calls, n classes with a method of one
+/// name, n interfaces each the parameter of its own function, one function
+/// changing its parameter n times, and n arrow functions.
+fn worst_shapes(src: &Path, n: usize) {
+    let mut chain = String::from("export function f0(x: number): number {\n  return x;\n}\n");
+    for i in 1..n {
+        chain.push_str(&format!(
+            "export function f{i}(x: number): number {{\n  return f{}(x) + 1;\n}}\n",
+            i - 1
+        ));
+    }
+    let mut same = String::new();
+    for i in 0..n {
+        same.push_str(&format!(
+            "export class K{i} {{\n  run(): number {{\n    return {i};\n  }}\n}}\n"
+        ));
+        same.push_str(&format!(
+            "export interface I{i} {{\n  v: number;\n  name: string;\n}}\n"
+        ));
+        same.push_str(&format!(
+            "export function g{i}(p: I{i}): number {{\n  return p.v;\n}}\n"
+        ));
+        same.push_str(&format!(
+            "export const h{i} = (xs: number[]): number => xs.length + {i};\n"
+        ));
+    }
+    let mut pushes = String::from("export function fill(xs: number[]): number {\n");
+    for i in 0..n {
+        pushes.push_str(&format!("  xs.push({i});\n"));
+    }
+    pushes.push_str("  return xs.length;\n}\n");
+    write(&src.join("package.json"), "{\"type\": \"module\"}\n");
+    write(&src.join("chain.ts"), &chain);
+    write(&src.join("same.ts"), &same);
+    write(&src.join("pushes.ts"), &pushes);
+}
+
+/// The facts of the worst shapes, n = 2000 and 4000, read in linear time.
+#[test]
+fn ts_facts_of_2000_read_in_time() {
+    let mut took = Vec::new();
+    for n in [2000usize, 4000] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        worst_shapes(&src, n);
+        let mut fastest = f64::MAX;
+        for _ in 0..2 {
+            let started = Instant::now();
+            let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+            let elapsed = started.elapsed().as_secs_f64();
+            assert!(elapsed < 60.0, "n={n}: {elapsed:.2}s");
+            let f = |id: &str| {
+                facts
+                    .facts
+                    .functions
+                    .iter()
+                    .find(|f| f.id == id)
+                    .unwrap_or_else(|| panic!("{id}"))
+            };
+            assert_eq!(
+                f(&format!("chain.ts:f{}", n - 1)).calls,
+                [format!("chain.ts:f{}", n - 2)]
+            );
+            assert!(f(&format!("same.ts:K{}.run", n - 1)).method);
+            assert_eq!(f("pushes.ts:fill").mutated_params, ["xs"]);
+            assert!(facts.positions.contains_key(&format!("same.ts:h{}", n - 1)));
+            fastest = fastest.min(elapsed);
+        }
+        took.push(fastest);
+    }
+    assert!(
+        took[1] < 3.0 * took[0] + 1.0,
+        "n=2000 {:.2}s, n=4000 {:.2}s",
+        took[0],
+        took[1]
+    );
+}
+
+/// `suggest` on the worst shapes (facts, the boundary of n functions over
+/// n interfaces, the spreading and the bundles), n = 2000 and 4000.
+#[test]
+fn ts_suggest_of_2000_functions_runs_in_time() {
+    let mut took = Vec::new();
+    for n in [2000usize, 4000] {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("p");
+        worst_shapes(&project.join("src"), n);
+        let started = Instant::now();
+        let report = suggest(&project, dir.path());
+        let elapsed = started.elapsed().as_secs_f64();
+        assert!(elapsed < 120.0, "n={n}: {elapsed:.2}s");
+        let g = entry(&report, &format!("same.ts:g{}", n - 1));
+        assert!(codes(g).is_empty(), "{g}");
+        let top = entry(&report, &format!("chain.ts:f{}", n - 1));
+        assert_eq!(top["bundle_size"], 500.min(n - 1), "{top}");
+        assert!(codes(entry(&report, "pushes.ts:fill")).contains(&"mutates_args".to_string()));
+        took.push(elapsed);
+    }
+    assert!(
+        took[1] < 3.0 * took[0] + 2.0,
+        "n=2000 {:.2}s, n=4000 {:.2}s",
+        took[0],
+        took[1]
+    );
+}
+
+/// Linking n functions of one module (declarations and arrows), n = 2000
+/// and 4000: every stub written, in linear time. Linking is fast (about
+/// 0.6 s and 1.3 s), so the bound is tight, 2.5 times plus 0.5 s, and each
+/// size keeps the faster of two runs: one scan of the module's functions
+/// per chosen function costs 1 s and 3.9 s more and must not pass.
+#[test]
+fn linking_2000_ts_functions_runs_in_time() {
+    let mut took = Vec::new();
+    for n in [2000usize, 4000] {
+        let mut functions = Vec::new();
+        for i in 0..n {
+            functions.push((format!("same.ts:g{i}"), format!("g{i}")));
+            functions.push((format!("same.ts:h{i}"), format!("h{i}")));
+        }
+        let exports: Vec<String> = (0..functions.len()).map(|i| format!("f{i}")).collect();
+        let json = rustport::partial::ts::link_json(
+            "link",
+            functions
+                .iter()
+                .zip(&exports)
+                .map(|((id, name), e)| (id.as_str(), "same.ts", name.as_str(), Some(e.as_str()))),
+        );
+        let mut fastest = f64::MAX;
+        for _ in 0..2 {
+            let dir = tempfile::tempdir().unwrap();
+            let src = dir.path().join("src");
+            worst_shapes(&src, n);
+            let started = Instant::now();
+            rustport::partial::ts::link(&src, &json).unwrap_or_else(|e| panic!("{e:?}"));
+            let elapsed = started.elapsed().as_secs_f64();
+            assert!(elapsed < 60.0, "n={n}: {elapsed:.2}s");
+            let text = fs::read_to_string(src.join("same.ts")).unwrap();
+            assert_eq!(text.matches("__rp_link.ext.f").count(), 2 * n);
+            assert_eq!(text.matches("__rp_link.register(").count(), 2 * n);
+            assert!(src.join("__rustport_link.cjs").is_file());
+            fastest = fastest.min(elapsed);
+        }
+        took.push(fastest);
+    }
+    assert!(
+        took[1] < 2.5 * took[0] + 0.5,
+        "n=2000 {:.2}s, n=4000 {:.2}s",
+        took[0],
+        took[1]
+    );
+}

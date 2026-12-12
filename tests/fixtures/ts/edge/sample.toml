@@ -1,0 +1,9 @@
+name = "edge"
+lang = "ts"
+description = "TypeScript 부분 변환의 경계 값 시험(tests/partial_ts.rs)"
+
+[original]
+run = ["node", "--disable-warning=ExperimentalWarning", "{src}/main.ts"]
+
+[rust]
+bin = "edge"

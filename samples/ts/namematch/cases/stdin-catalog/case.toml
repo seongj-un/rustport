@@ -1,0 +1,3 @@
+# The catalog from stdin ("-").
+args = ["-", "queries.txt", "--limit", "2"]
+stdin = "stdin.txt"

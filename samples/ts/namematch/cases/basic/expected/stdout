@@ -1,0 +1,218 @@
+{
+  "results": {
+    "cobalt lamp 120": [
+      {
+        "name": "cobalt lamp 120",
+        "score": 1,
+        "distance": 0
+      },
+      {
+        "name": "cobalt lamp 210",
+        "score": 0.8667,
+        "distance": 2
+      },
+      {
+        "name": "한강 커피머신 120",
+        "score": 0.3333,
+        "distance": 10
+      }
+    ],
+    "delta kettel": [
+      {
+        "name": "delta kettle 455",
+        "score": 0.6875,
+        "distance": 5
+      },
+      {
+        "name": "alpha kettle 102",
+        "score": 0.4375,
+        "distance": 9
+      },
+      {
+        "name": "garnet heater 640",
+        "score": 0.2353,
+        "distance": 13
+      }
+    ],
+    "Raven Speaker": [
+      {
+        "name": "raven speaker 318",
+        "score": 0.7647,
+        "distance": 4
+      },
+      {
+        "name": "raven mixer 391",
+        "score": 0.4667,
+        "distance": 8
+      },
+      {
+        "name": "garnet heater 640",
+        "score": 0.3529,
+        "distance": 11
+      }
+    ],
+    "juniper  drill 5": [
+      {
+        "name": "juniper drill 515",
+        "score": 0.8235,
+        "distance": 3
+      },
+      {
+        "name": "pixel chair 404",
+        "score": 0.1875,
+        "distance": 13
+      },
+      {
+        "name": "Ünïcode blender 5",
+        "score": 0.1765,
+        "distance": 14
+      }
+    ],
+    "ONYX camera": [
+      {
+        "name": "onyx camera 777",
+        "score": 0.7333,
+        "distance": 4
+      },
+      {
+        "name": "garnet heater 640",
+        "score": 0.2941,
+        "distance": 12
+      },
+      {
+        "name": "cobalt lamp 120",
+        "score": 0.2667,
+        "distance": 11
+      }
+    ],
+    "nimbus mixr 300": [
+      {
+        "name": "nimbus mixer 300",
+        "score": 0.9375,
+        "distance": 1
+      },
+      {
+        "name": "raven mixer 391",
+        "score": 0.4,
+        "distance": 9
+      },
+      {
+        "name": "한강 전기포트 300",
+        "score": 0.3333,
+        "distance": 10
+      }
+    ],
+    "garnet hater": [
+      {
+        "name": "garnet heater 640",
+        "score": 0.7059,
+        "distance": 5
+      },
+      {
+        "name": "raven speaker 318",
+        "score": 0.2941,
+        "distance": 12
+      },
+      {
+        "name": "ÉCLAIR toaster 12",
+        "score": 0.2941,
+        "distance": 12
+      }
+    ],
+    "indig router": [
+      {
+        "name": "indigo router 128",
+        "score": 0.7059,
+        "distance": 5
+      },
+      {
+        "name": "ÉCLAIR toaster 12",
+        "score": 0.3529,
+        "distance": 11
+      },
+      {
+        "name": "garnet heater 640",
+        "score": 0.2353,
+        "distance": 13
+      }
+    ],
+    "한강 전기 포트": [
+      {
+        "name": "한강 전기포트 300",
+        "score": 0.5455,
+        "distance": 5
+      },
+      {
+        "name": "한강 커피머신 120",
+        "score": 0.3636,
+        "distance": 7
+      },
+      {
+        "name": "남산 무선청소기 77",
+        "score": 0.2727,
+        "distance": 8
+      }
+    ],
+    "남산 청소기": [
+      {
+        "name": "남산 무선청소기 77",
+        "score": 0.5455,
+        "distance": 5
+      },
+      {
+        "name": "한강 전기포트 300",
+        "score": 0.0909,
+        "distance": 10
+      },
+      {
+        "name": "한강 커피머신 120",
+        "score": 0.0909,
+        "distance": 10
+      }
+    ],
+    "😀 emoji lmp": [
+      {
+        "name": "😀 emoji lamp 1",
+        "score": 0.8,
+        "distance": 3
+      },
+      {
+        "name": "onyx camera 777",
+        "score": 0.2,
+        "distance": 12
+      },
+      {
+        "name": "pixel chair 404",
+        "score": 0.2,
+        "distance": 12
+      }
+    ],
+    "éclair toaster": [
+      {
+        "name": "ÉCLAIR toaster 12",
+        "score": 0.7647,
+        "distance": 4
+      },
+      {
+        "name": "garnet heater 640",
+        "score": 0.2353,
+        "distance": 13
+      },
+      {
+        "name": "indigo router 128",
+        "score": 0.2353,
+        "distance": 13
+      }
+    ]
+  },
+  "summary": {
+    "queries": 12,
+    "matched": 12,
+    "best": {
+      "name": "cobalt lamp 120",
+      "score": 1,
+      "distance": 0
+    },
+    "note": null
+  }
+}

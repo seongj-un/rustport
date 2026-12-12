@@ -1,0 +1,12 @@
+# The functions a partial conversion moves to Rust (docs/partial.md).
+# Give this file to `rustport convert --partial`. The core's bodies a person
+# wrote are in core/src/matchcore.rs (CI copies it over the skeleton).
+# Moved with them (they call these):
+#   matchcore.ts:distance
+#   matchcore.ts:fold
+#   matchcore.ts:similarity
+functions = [
+    "matchcore.ts:matchAll",
+    "matchcore.ts:rank",
+    "matchcore.ts:summarize",
+]

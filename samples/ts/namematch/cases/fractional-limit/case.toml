@@ -1,0 +1,2 @@
+# limit 2.5: the RangeError's message prints the number as JavaScript does.
+args = ["catalog.txt", "queries.txt", "--limit", "2.5"]

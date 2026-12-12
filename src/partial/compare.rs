@@ -41,7 +41,7 @@ use crate::text::{escape_controls, format_millis, show_path, tail_lines};
 /// Calls kept per function for the comparison and the timing.
 const MAX_CALLS: usize = 200;
 /// Seconds each side of a function's timing runs.
-const BENCH_SECONDS: f64 = 0.3;
+pub(crate) const BENCH_SECONDS: f64 = 0.3;
 /// The function comparison's time limit: every chosen function's
 /// recorded calls run three ways (the original, the linked function, the
 /// core alone), then two timings of about [`BENCH_SECONDS`].
@@ -230,6 +230,68 @@ pub fn build(
     check: bool,
 ) -> Result<Built, Error> {
     let plan = read_plan(partial)?;
+    let template = BindTemplate {
+        files: bind_py::files(&plan.functions, &plan.records),
+        env: &[("PYO3_NO_PYTHON", "1")],
+        build_rs_sha256: None,
+        records: &plan.records,
+    };
+    build_with(partial, &template, target_dir, isolation, check)
+}
+
+/// What the rules give a bind crate, for [`build_with`].
+pub(crate) struct BindTemplate<'a> {
+    /// Every file of the crate, compared byte for byte.
+    pub files: BTreeMap<String, String>,
+    /// Variables for the confined `cargo`.
+    pub env: &'a [(&'a str, &'a str)],
+    /// The SHA-256 its `build.rs` must have, when it has one (it runs at
+    /// build time).
+    pub build_rs_sha256: Option<&'a str>,
+    /// The plan's record structs, which the core must keep as written.
+    pub records: &'a [bind_py::BoundRecord],
+}
+
+/// The bind crate's `build.rs` (code that runs at build time) against the
+/// SHA-256 the rules give it, when they give one: a crate whose build
+/// script is missing or another is not built.
+fn check_build_script(
+    files: &BTreeMap<String, Vec<u8>>,
+    sha256: Option<&str>,
+) -> Result<(), Error> {
+    let Some(want) = sha256 else {
+        return Ok(());
+    };
+    let found = files.get("build.rs").map(|bytes| {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    });
+    if found.as_deref() == Some(want) {
+        Ok(())
+    } else {
+        Err(Error::failed(
+            "bind 크레이트의 build.rs가 템플릿의 해시와 다릅니다(빌드 때 실행되는 코드라 규칙의 것만 씁니다)",
+        ))
+    }
+}
+
+/// [`build`] with the bind crate's template given.
+pub(crate) fn build_with(
+    partial: &Path,
+    template: &BindTemplate,
+    target_dir: Option<&Path>,
+    isolation: Isolation,
+    check: bool,
+) -> Result<Built, Error> {
+    let (expected, env, build_rs_sha256, records) = (
+        &template.files,
+        template.env,
+        template.build_rs_sha256,
+        template.records,
+    );
     let (target, target_tmp, lock) = match target_dir {
         Some(dir) => {
             let dir = commands::prepare_target_dir(dir)?;
@@ -287,7 +349,7 @@ pub fn build(
     }
     // The record structs are the plan's: a field of another type would
     // send every call back to the original as `type` (issue #92).
-    crate::partial::records::check_core_structs(&core.join("src"), &plan.records).map_err(
+    crate::partial::records::check_core_structs(&core.join("src"), records).map_err(
         |why| {
             Error::failed(format!(
                 "core 크레이트를 빌드하지 않았습니다: 레코드 구조체가 계획과 다릅니다(구조체는 규칙이 쓴 그대로 둡니다): {why}"
@@ -299,7 +361,6 @@ pub fn build(
     // workspace in the folders above the copy.
     commands::make_workspace_root(&core.join("Cargo.toml"))?;
     let bind = work.path().join("bind");
-    let expected = bind_py::files(&plan.functions, &plan.records);
     let actual = fsutil::read_tree(&bind, TREE_LIMITS)
         .map_err(|e| Error::failed(format!("bind 크레이트를 읽지 못했습니다: {e}")))?;
     let mut differs: Vec<String> = expected
@@ -319,6 +380,7 @@ pub fn build(
             differs.join(", ")
         )));
     }
+    check_build_script(&actual, build_rs_sha256)?;
     let manifest = bind.join("Cargo.toml");
     let manifest_args = || -> Vec<OsString> {
         vec![
@@ -358,7 +420,9 @@ pub fn build(
     args.extend(manifest_args());
     let mut spec = commands::cargo_spec(args, &bind, &tmp, confine);
     if let Env::Clean(vars) = &mut spec.env {
-        vars.push(("PYO3_NO_PYTHON".into(), "1".into()));
+        for (name, value) in env {
+            vars.push(((*name).into(), (*value).into()));
+        }
     }
     let library = target.join("release").join("librustport_bind.so");
     if !check {
@@ -420,7 +484,7 @@ fn describe(m: &Mismatch) -> String {
 }
 
 /// One case's results.
-struct CaseResult {
+pub(crate) struct CaseResult {
     name: String,
     status: Status,
     error: Option<String>,
@@ -451,6 +515,9 @@ pub fn compare_partial(options: &PartialCompareOptions) -> Result<bool, Error> {
         commands::choose_isolation(sandbox::support(), options.no_sandbox, Trust::Untrusted)?;
     if let Some(warning) = warning {
         note!("{warning}");
+    }
+    if sample.lang == crate::lang::Lang::Ts {
+        return crate::partial::ts::compare::compare_partial(options, &sample, isolation);
     }
     let plan = read_plan(&options.partial)?;
     if !options.json {
@@ -528,6 +595,34 @@ pub fn compare_partial(options: &PartialCompareOptions) -> Result<bool, Error> {
         .cloned()
         .collect();
     let functions = compare_calls(&linked, &hooks_dir, &calls, &plan, isolation)?;
+    report(
+        options,
+        &sample,
+        &results,
+        &functions,
+        &unrecorded,
+        &unchecked,
+        "원본이 atexit 없이 끝났을 수 있습니다(os._exit, 시그널, exec)",
+        None,
+    )
+}
+
+/// The verdict of a partial comparison, written to the report and shown:
+/// the cases' results, each chosen function's comparison, the cases whose
+/// calls were not recorded (`ended_without`: how a run may end without
+/// its record) and the functions no call reached. `boundary_us`: one
+/// crossing's cost as the comparison measured it.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn report(
+    options: &PartialCompareOptions,
+    sample: &Sample,
+    results: &[CaseResult],
+    functions: &BTreeMap<String, Value>,
+    unrecorded: &[String],
+    unchecked: &[String],
+    ended_without: &str,
+    boundary_us: Option<f64>,
+) -> Result<bool, Error> {
     let passed = results.iter().filter(|r| r.status == Status::Pass).count();
     // The linked function against the original, and the core judged on
     // every recorded call (the linking code hides a wrong core by going
@@ -537,7 +632,7 @@ pub fn compare_partial(options: &PartialCompareOptions) -> Result<bool, Error> {
     // linking code judged a core failure, by kind, over every case.
     let mut fallback_reasons: BTreeMap<String, u64> = BTreeMap::new();
     let mut core_failed: BTreeMap<String, u64> = BTreeMap::new();
-    for r in &results {
+    for r in results {
         for (why, count) in by_reason(&r.fallbacks) {
             *fallback_reasons.entry(why).or_default() += count;
         }
@@ -565,6 +660,7 @@ pub fn compare_partial(options: &PartialCompareOptions) -> Result<bool, Error> {
         "functions": functions,
         "unrecorded_cases": unrecorded,
         "unchecked_functions": unchecked,
+        "boundary_us": boundary_us,
         "original_ms": results.iter().map(|r| r.original.map_or(0.0, |d| d.as_secs_f64() * 1e3)).sum::<f64>(),
         "partial_ms": results.iter().map(|r| r.partial.map_or(0.0, |d| d.as_secs_f64() * 1e3)).sum::<f64>(),
     });
@@ -580,7 +676,7 @@ pub fn compare_partial(options: &PartialCompareOptions) -> Result<bool, Error> {
     if options.json {
         say!("{text}");
     } else {
-        print_report(&results, &functions);
+        print_report(results, functions);
         if !fallback_reasons.is_empty() {
             say!(
                 "원본으로 되돌아간 호출(케이스 합계, 이유별): {}",
@@ -595,10 +691,13 @@ pub fn compare_partial(options: &PartialCompareOptions) -> Result<bool, Error> {
         }
         if !unrecorded.is_empty() {
             say!(
-                "함수 대조: 기록하지 못한 케이스 {}개({}): 원본이 atexit 없이 끝났을 수 있습니다(os._exit, 시그널, exec). 그 케이스의 호출을 대조하지 못해 실패로 셉니다",
+                "함수 대조: 기록하지 못한 케이스 {}개({}): {ended_without}. 그 케이스의 호출을 대조하지 못해 실패로 셉니다",
                 unrecorded.len(),
                 escape_controls(&unrecorded.join(", "))
             );
+        }
+        if let Some(us) = boundary_us {
+            say!("경계 1회 실측: {us:.2}µs(연결 코드의 스텁으로 숫자 하나를 넘기고 받는 호출)");
         }
         if !unchecked.is_empty() {
             say!(
@@ -619,8 +718,8 @@ pub fn compare_partial(options: &PartialCompareOptions) -> Result<bool, Error> {
         passed,
         results.len(),
         different,
-        &unrecorded,
-        &unchecked,
+        unrecorded,
+        unchecked,
     ))
 }
 
@@ -657,14 +756,40 @@ fn run_case(
     isolation: Isolation,
 ) -> CaseResult {
     // The original runs under the same wrapper (`partial_hooks.py run`) as
-    // the partial conversion, so both times carry its fixed cost (Momus's
-    // review of PR #90, issue #92: only the partial conversion's did).
+    // the linked program, from the sample's source, so both times carry
+    // the wrapper's fixed cost (Momus's review of PR #90, issue #92: only
+    // the linked program's did).
     let record = record_name("run");
-    let original_time = sample::expand(&sample.run, src, None);
-    let original_time = hooks_argv(&original_time, src, "run", &record, "-").and_then(|full| {
-        let jail = commands::original_jail(isolation, &full, src, None, Some(hooks_dir));
-        exec::run_case(&full, case, &jail).ok().map(|(_, t)| t)
-    });
+    let hooked = |dir: &Path, linked: Option<&Path>| {
+        let argv = sample::expand(&sample.run, dir, None);
+        hooks_argv(&argv, dir, "run", &record, "-").map(|full| {
+            let jail = commands::original_jail(isolation, &full, dir, linked, Some(hooks_dir));
+            (full, jail)
+        })
+    };
+    run_linked(
+        case,
+        hooked(src, None),
+        hooked(linked, Some(linked)),
+        &record,
+        UNJUDGED,
+    )
+}
+
+/// One case of the linked program: `original` (the original program under
+/// the same wrapper as `run`, only timed), then `run` (the argv and its
+/// jail; None when the run's argv has no script to hook), whose linking
+/// code writes its judgement to `record` at exit. A case without that
+/// record fails, `unjudged` saying why.
+pub(crate) fn run_linked(
+    case: &crate::sample::Case,
+    original: Option<(Vec<OsString>, exec::Jail)>,
+    run: Option<(Vec<OsString>, exec::Jail)>,
+    record: &str,
+    unjudged: &str,
+) -> CaseResult {
+    let original_time =
+        original.and_then(|(argv, jail)| exec::run_case(&argv, case, &jail).ok().map(|(_, t)| t));
     let mut result = CaseResult {
         name: case.name.clone(),
         status: Status::Error,
@@ -683,19 +808,17 @@ fn run_case(
             return result;
         }
     };
-    let argv = sample::expand(&sample.run, linked, None);
-    let Some(full) = hooks_argv(&argv, linked, "run", &record, "-") else {
+    let Some((full, jail)) = run else {
         result.error = Some("[original] run에서 스크립트 인자를 찾지 못했습니다".to_string());
         return result;
     };
-    let jail = commands::original_jail(isolation, &full, linked, Some(linked), Some(hooks_dir));
     match exec::run_case(&full, case, &jail) {
         Ok((mut observed, time)) => {
             result.partial = Some(time);
             // The record is written at exit (`atexit`): a program ending
             // without it (`os._exit`, a signal, `exec`) leaves none, and
             // an empty record would read as "nothing went back".
-            if let Some(bytes) = observed.files.remove(&record)
+            if let Some(bytes) = observed.files.remove(record)
                 && let Ok(value) = serde_json::from_slice::<Value>(&bytes)
                 && let Ok(fallbacks) = serde_json::from_value(value["fallbacks"].clone())
                 && let Ok(core_failed) = serde_json::from_value(value["core_failed"].clone())
@@ -705,12 +828,12 @@ fn run_case(
                 result.judged = true;
             }
             if let Some(modes) = &mut observed.modes {
-                modes.remove(&record);
+                modes.remove(record);
             }
             let mismatches = outcome::compare(&expected, &observed, case.stderr);
             result.mismatches = mismatches.iter().map(describe).collect();
             if !result.judged {
-                result.mismatches.push(UNJUDGED.to_string());
+                result.mismatches.push(unjudged.to_string());
             }
             // The output matched because the calls went back to the
             // original; the core still failed them.
@@ -751,12 +874,25 @@ fn capture(
         return false;
     };
     let jail = commands::original_jail(isolation, &full, src, None, Some(hooks_dir));
-    let Ok((observed, _)) = exec::run_case(&full, case, &jail) else {
+    capture_with(case, &full, &jail, &record, calls)
+}
+
+/// Runs one case with `full` in `jail`, whose hooks write the chosen
+/// functions' calls to `record` at exit, and adds them to `calls`. False
+/// when the run left no record to read.
+pub(crate) fn capture_with(
+    case: &crate::sample::Case,
+    full: &[OsString],
+    jail: &exec::Jail,
+    record: &str,
+    calls: &mut BTreeMap<String, Vec<Value>>,
+) -> bool {
+    let Ok((observed, _)) = exec::run_case(full, case, jail) else {
         return false;
     };
     let Some(value) = observed
         .files
-        .get(&record)
+        .get(record)
         .and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok())
         .filter(|value| value["calls"].is_object())
     else {
@@ -815,11 +951,37 @@ fn compare_calls(
         &json!({"calls": calls, "keyword_only": keyword_only, "functions": functions}),
     )
     .map_err(|e| Error::failed(format!("JSON을 만들지 못했습니다: {e}")))?;
+    let argv: Vec<OsString> = vec![
+        "python3".into(),
+        "-I".into(),
+        "-B".into(),
+        hooks_dir.join("partial_calls.py").into(),
+        linked.into(),
+        "calls.json".into(),
+        BENCH_SECONDS.to_string().into(),
+    ];
+    let value = run_calls(argv, &input, linked, hooks_dir, isolation)?;
+    Ok(value["functions"]
+        .as_object()
+        .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+        .unwrap_or_default())
+}
+
+/// Runs a language's function comparison (`argv`, reading `calls.json`,
+/// which holds `input`, from its working folder) on the linked copy,
+/// confined as a case of the original runs, and returns its JSON.
+pub(crate) fn run_calls(
+    argv: Vec<OsString>,
+    input: &str,
+    linked: &Path,
+    hooks_dir: &Path,
+    isolation: Isolation,
+) -> Result<Value, Error> {
     let dir = fsutil::temp_dir("rustport-calls-")
         .map_err(|e| Error::failed(format!("임시 폴더를 만들지 못했습니다: {e}")))?;
     let input_dir = dir.path().join("input");
     fs::create_dir(&input_dir)
-        .and_then(|()| fs::write(input_dir.join("calls.json"), &input))
+        .and_then(|()| fs::write(input_dir.join("calls.json"), input))
         .map_err(|e| Error::failed(format!("함수 대조 입력을 쓰지 못했습니다: {e}")))?;
     let case = sample::Case {
         name: "function-comparison".to_string(),
@@ -830,15 +992,6 @@ fn compare_calls(
         stderr: sample::StderrMode::Ignore,
         timeout: CALLS_TIMEOUT,
     };
-    let argv: Vec<OsString> = vec![
-        "python3".into(),
-        "-I".into(),
-        "-B".into(),
-        hooks_dir.join("partial_calls.py").into(),
-        linked.into(),
-        "calls.json".into(),
-        BENCH_SECONDS.to_string().into(),
-    ];
     let jail = commands::original_jail(isolation, &argv, linked, Some(linked), Some(hooks_dir));
     let (observed, _) = exec::run_case(&argv, &case, &jail)
         .map_err(|e| Error::failed(format!("함수 대조를 실행하지 못했습니다: {e}")))?;
@@ -849,14 +1002,10 @@ fn compare_calls(
         ))
         .with_log(tail_lines(&observed.stderr, 20)));
     }
-    let value: Value = serde_json::from_slice(&observed.stdout).map_err(|e| {
+    serde_json::from_slice(&observed.stdout).map_err(|e| {
         Error::failed(format!("함수 대조 결과를 읽지 못했습니다: {e}"))
             .with_log(tail_lines(&observed.stdout, 20))
-    })?;
-    Ok(value["functions"]
-        .as_object()
-        .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
-        .unwrap_or_default())
+    })
 }
 
 /// What fails one function of the comparison (`partial_calls.py`'s
@@ -1034,6 +1183,19 @@ mod tests {
         assert!(!passes(15, 15, 1, &none, &none));
         assert!(!passes(15, 15, 0, &one, &none));
         assert!(!passes(15, 15, 0, &none, &one));
+    }
+
+    /// The build script is checked by its hash, also when it is missing.
+    #[test]
+    fn the_build_script_must_have_the_templates_hash() {
+        let template = crate::partial::ts::bind::BUILD_RS;
+        let want = crate::partial::ts::bind::BUILD_RS_SHA256;
+        let with =
+            |text: &str| BTreeMap::from([("build.rs".to_string(), text.as_bytes().to_vec())]);
+        assert!(check_build_script(&with(template), Some(want)).is_ok());
+        assert!(check_build_script(&with(&format!("{template} ")), Some(want)).is_err());
+        assert!(check_build_script(&BTreeMap::new(), Some(want)).is_err());
+        assert!(check_build_script(&BTreeMap::new(), None).is_ok());
     }
 
     /// Every kind of failure in `partial_calls.py`'s report counts.

@@ -1,0 +1,9 @@
+name = "namematch"
+lang = "ts"
+description = "제품명 목록에서 오타가 섞인 검색어와 가장 가까운 이름을 찾는 CLI. 웹 프레임워크를 흉내 낸 라우터 바깥층과 편집 거리 계산 핵심으로 나뉩니다(부분 변환 샘플)"
+
+[original]
+run = ["node", "--disable-warning=ExperimentalWarning", "{src}/main.ts"]
+
+[rust]
+bin = "namematch"

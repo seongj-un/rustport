@@ -146,3 +146,11 @@ jobs:
           target/debug/rustport convert samples/python/depots --partial samples/python/depots/reference-partial/rustport-partial.toml --skeleton-only --out "$RUNNER_TEMP/depots-partial" --target-dir target/partial
           cp samples/python/depots/reference-partial/core/src/depots.rs "$RUNNER_TEMP/depots-partial/core/src/depots.rs"
           target/debug/rustport compare samples/python/depots --partial "$RUNNER_TEMP/depots-partial" --target-dir target/partial
+      # Stage 5A-ts: the TypeScript sample, a napi-rs addon for its core
+      # (framework layer and I/O stay in TypeScript); no model call.
+      - name: rustport suggest, convert --partial, compare --partial (ts/namematch)
+        run: |
+          target/debug/rustport suggest samples/ts/namematch --out "$RUNNER_TEMP/namematch-suggest.json"
+          target/debug/rustport convert samples/ts/namematch --partial samples/ts/namematch/reference-partial/rustport-partial.toml --skeleton-only --out "$RUNNER_TEMP/namematch-partial" --target-dir target/partial-ts
+          cp samples/ts/namematch/reference-partial/core/src/matchcore.rs "$RUNNER_TEMP/namematch-partial/core/src/matchcore.rs"
+          target/debug/rustport compare samples/ts/namematch --partial "$RUNNER_TEMP/namematch-partial" --target-dir target/partial-ts

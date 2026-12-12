@@ -1,0 +1,2 @@
+# The catalog file does not exist.
+args = ["nothere.txt", "queries.txt"]
