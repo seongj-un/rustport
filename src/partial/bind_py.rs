@@ -671,6 +671,15 @@ pub fn lib_rs(functions: &[BoundFn], records: &[BoundRecord]) -> String {
             let _ = writeln!(code, "    a{n}: &Bound<'py, PyAny>,");
         }
         code.push_str(") -> PyResult<Bound<'py, PyAny>> {\n");
+        // A call handing over or getting back a record looks the registry
+        // up once (issue #92); others never need it.
+        let names_record = |ty: &str| records.iter().any(|r| ty.contains(r.rust_path.as_str()));
+        if f.owner.is_some()
+            || f.params.iter().any(|p| names_record(&p.owned))
+            || names_record(&f.returns)
+        {
+            code.push_str("    let _classes = conv::Classes::look_up(py);\n");
+        }
         for (n, p) in f.params.iter().enumerate() {
             if p.kind == ParamKind::Cls {
                 // The class itself (a subclass goes back to the original).
@@ -1076,6 +1085,14 @@ mod tests {
         ] {
             assert!(code.contains(wanted), "{wanted}\n{code}");
         }
+        // A call handing over or getting back a record looks the registry
+        // up once (issue #92), not per instance.
+        assert_eq!(
+            code.matches("    let _classes = conv::Classes::look_up(py);\n")
+                .count(),
+            2,
+            "{code}"
+        );
         // `self` converts; `cls` is only checked.
         assert_eq!(
             code.matches("let a0: partial_core::geom::Point = match FromPy::from_py(a0)")

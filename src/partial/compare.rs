@@ -473,7 +473,6 @@ pub fn compare_partial(options: &PartialCompareOptions) -> Result<bool, Error> {
             "{PLAN_FILE}이 이 샘플에서 규칙이 만드는 계획과 다릅니다(같은 선택으로 convert --partial을 다시 실행해 주세요)"
         )));
     }
-    let original = commands::prepare_original(&sample, isolation)?;
     let built = build(
         &options.partial,
         options.target_dir.as_deref(),
@@ -515,7 +514,7 @@ pub fn compare_partial(options: &PartialCompareOptions) -> Result<bool, Error> {
     let mut unrecorded = Vec::new();
     for case in &sample.cases {
         results.push(run_case(
-            &sample, case, &original, &linked, &hooks_dir, isolation,
+            &sample, case, &src, &linked, &hooks_dir, isolation,
         ));
         if !capture(&sample, case, &src, &hooks_dir, isolation, &ids, &mut calls) {
             unrecorded.push(case.name.clone());
@@ -652,19 +651,26 @@ fn total(times: impl Iterator<Item = Option<Duration>>) -> String {
 fn run_case(
     sample: &Sample,
     case: &crate::sample::Case,
-    original: &commands::Original,
+    src: &Path,
     linked: &Path,
     hooks_dir: &Path,
     isolation: Isolation,
 ) -> CaseResult {
+    // The original runs under the same wrapper (`partial_hooks.py run`) as
+    // the partial conversion, so both times carry its fixed cost (Momus's
+    // review of PR #90, issue #92: only the partial conversion's did).
+    let record = record_name("run");
+    let original_time = sample::expand(&sample.run, src, None);
+    let original_time = hooks_argv(&original_time, src, "run", &record, "-").and_then(|full| {
+        let jail = commands::original_jail(isolation, &full, src, None, Some(hooks_dir));
+        exec::run_case(&full, case, &jail).ok().map(|(_, t)| t)
+    });
     let mut result = CaseResult {
         name: case.name.clone(),
         status: Status::Error,
         error: None,
         mismatches: Vec::new(),
-        original: exec::run_case(&original.argv, case, &original.jail)
-            .ok()
-            .map(|(_, t)| t),
+        original: original_time,
         partial: None,
         fallbacks: BTreeMap::new(),
         core_failed: BTreeMap::new(),
@@ -677,7 +683,6 @@ fn run_case(
             return result;
         }
     };
-    let record = record_name("run");
     let argv = sample::expand(&sample.run, linked, None);
     let Some(full) = hooks_argv(&argv, linked, "run", &record, "-") else {
         result.error = Some("[original] run에서 스크립트 인자를 찾지 못했습니다".to_string());

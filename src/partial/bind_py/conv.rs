@@ -40,11 +40,47 @@ impl Why {
     }
 }
 
+thread_local! {
+    static CLASSES: RefCell<Option<Py<PyAny>>> = const { RefCell::new(None) };
+}
+
+/// The record registry (`sys._rustport_classes`), looked up once per call
+/// of a core function that hands over or gets back a record, and kept
+/// while that call's values convert (issue #92: a lookup per record
+/// instance made each call cost more with every record it handed over).
+/// Dropping it, at the end of the call, forgets it.
+pub struct Classes<'py> {
+    _py: Python<'py>,
+}
+
+impl<'py> Classes<'py> {
+    pub fn look_up(py: Python<'py>) -> Self {
+        let found = py
+            .import("sys")
+            .ok()
+            .and_then(|sys| sys.getattr("_rustport_classes").ok())
+            .map(Bound::unbind);
+        CLASSES.with(|c| c.replace(found));
+        Classes { _py: py }
+    }
+}
+
+impl Drop for Classes<'_> {
+    fn drop(&mut self) {
+        // The registry's reference goes while the interpreter is attached.
+        let _ = CLASSES.with(|c| c.take());
+    }
+}
+
 /// The class the linking code registered for a record
 /// (`sys._rustport_classes["geom.py:Point"]`, set right after the class
-/// statement).
+/// statement): from the registry of the call (`Classes`), else looked up.
 fn registered<'py>(py: Python<'py>, key: &str) -> Option<Bound<'py, PyAny>> {
-    let classes = py.import("sys").ok()?.getattr("_rustport_classes").ok()?;
+    let kept = CLASSES.with(|c| c.borrow().as_ref().map(|classes| classes.bind(py).clone()));
+    let classes = match kept {
+        Some(classes) => classes,
+        None => py.import("sys").ok()?.getattr("_rustport_classes").ok()?,
+    };
     classes.get_item(key).ok()
 }
 
@@ -85,7 +121,8 @@ pub fn dataclass<'py>(
 ) -> PyResult<Bound<'py, PyAny>> {
     let class = registered(py, key)
         .ok_or_else(|| pyo3::exceptions::PyLookupError::new_err(key.to_string()))?;
-    let object = py.import("builtins")?.getattr("object")?;
+    // `object` itself, without importing `builtins` per instance.
+    let object = py.get_type::<PyAny>();
     let made = object.call_method1("__new__", (&class,))?;
     for (name, value) in fields {
         object.call_method1("__setattr__", (&made, *name, value))?;

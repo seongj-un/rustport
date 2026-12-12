@@ -39,7 +39,6 @@ out of what the case is compared on.
 """
 
 import atexit
-import dataclasses
 import json
 import os
 import runpy
@@ -116,12 +115,37 @@ def record_fields(kind):
     if type(kind) is type:
         own = kind.__dict__
         if type(own.get("__dataclass_fields__")) is dict and kind.__mro__ == (kind, object):
-            fields = tuple(f.name for f in dataclasses.fields(kind))
+            fields = dataclass_fields(own["__dataclass_fields__"])
         elif kind.__bases__ == (tuple,) and type(own.get("_fields")) is tuple \
                 and all(type(name) is str for name in own["_fields"]):
             fields = own["_fields"]
     RECORD_FIELDS[id(kind)] = (kind, fields)
     return fields
+
+
+def dataclass_fields(table):
+    """The names of a dataclass's fields, as `dataclasses.fields` gives
+    them, from its `__dataclass_fields__` (the class's own `Field`s; a
+    `ClassVar` or `InitVar` is not a field); None when one is not a
+    `dataclasses.Field`. Read without importing `dataclasses`, which the
+    program may not (issue #92: importing it here cost every run about
+    13 ms)."""
+    names = []
+    for name, field in table.items():
+        kind = type(field)
+        if kind.__name__ != "Field" or kind.__module__ != "dataclasses" or type(name) is not str:
+            return None
+        try:
+            marker = object.__getattribute__(field, "_field_type")
+            if object.__getattribute__(field, "name") != name:
+                return None
+            if type(marker).__name__ != "_FIELD_BASE":
+                return None
+            if object.__getattribute__(marker, "name") == "_FIELD":
+                names.append(name)
+        except AttributeError:
+            return None
+    return tuple(names)
 
 
 def record_items(value, kind):
