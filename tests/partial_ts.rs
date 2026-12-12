@@ -523,6 +523,162 @@ fn ts_suggest_leaves_out_number_keys_and_bounds_the_argument_check() {
     assert!(details(grow).contains("케이스를 실행해 보니"), "{grow}");
 }
 
+/// State, output and randomness behind module-level names stay in
+/// TypeScript with their reason (issue #94, the eight shapes of Momus's
+/// review of PR #93); the pure functions beside them stay candidates.
+#[test]
+fn ts_suggest_sees_state_output_and_randomness_behind_module_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let report = suggest(&repo().join("tests/fixtures/ts/modulestate"), dir.path());
+    let has = |id: &str, code: &str| {
+        let e = entry(&report, &format!("impure.ts:{id}"));
+        assert!(codes(e).contains(&code.to_string()), "{id}: {e}");
+        details(e)
+    };
+    assert!(has("chatty", "io").contains("console.log"));
+    for id in [
+        "logged",
+        "tick",
+        "remember",
+        "countSeen",
+        "hasA",
+        "runFirst",
+    ] {
+        assert!(has(id, "state").contains("impure.ts:"), "{id}");
+    }
+    assert!(has("hasA", "state").contains("impure.ts:HAS_A"));
+    for id in ["rolled", "rolledLocal"] {
+        assert!(has(id, "nondeterministic").contains("Math.random"), "{id}");
+    }
+    assert!(has("stamped", "nondeterministic").contains("Date"));
+    for id in ["isWord", "capped", "lookup", "biggest", "findCommand"] {
+        let e = entry(&report, &format!("impure.ts:{id}"));
+        assert!(codes(e).is_empty(), "{id}: {e}");
+    }
+}
+
+/// The worst shapes of the module-binding lookups (issue #94): a chain of n
+/// aliases of `console` used by n functions, a chain of n constants each
+/// naming the next one declared after it (ending in `Math`), a chain of n
+/// arrays from `[Date.now()]`, n counters a call made and n names
+/// destructured from `Math` called by n functions, n objects with a method
+/// and n arrays called through by n functions.
+fn module_name_shapes(src: &Path, n: usize) {
+    write(&src.join("package.json"), "{\"type\": \"module\"}\n");
+    let mut aliases = String::from("const a0 = console;\n");
+    for i in 1..n {
+        aliases.push_str(&format!("const a{i} = a{};\n", i - 1));
+    }
+    for i in 0..n {
+        aliases.push_str(&format!(
+            "export function f{i}(x: number): number {{\n  a{i}.log(x);\n  return x;\n}}\n"
+        ));
+    }
+    write(&src.join("aliases.ts"), &aliases);
+    let mut reversed = String::new();
+    for i in 0..n - 1 {
+        reversed.push_str(&format!("const r{i} = r{};\n", i + 1));
+    }
+    reversed.push_str(&format!(
+        "const r{} = Math;\nexport function rolled(): number {{\n  return r0.random();\n}}\n",
+        n - 1
+    ));
+    write(&src.join("reversed.ts"), &reversed);
+    let mut states = String::from("const s0 = [Date.now()];\n");
+    for i in 1..n {
+        states.push_str(&format!("const s{i} = [s{}];\n", i - 1));
+    }
+    states.push_str(&format!(
+        "export function stamp(): number {{\n  return s{}.length;\n}}\n",
+        n - 1
+    ));
+    write(&src.join("states.ts"), &states);
+    let mut called = String::from(
+        "function make(): () => number {\n  let k = 0;\n  return () => {\n    k += 1;\n    return k;\n  };\n}\n",
+    );
+    for i in 0..n {
+        called.push_str(&format!(
+            "const c{i} = make();\nconst {{ random: q{i} }} = Math;\n"
+        ));
+    }
+    for i in 0..n {
+        called.push_str(&format!(
+            "export function t{i}(): number {{\n  return c{i}() + q{i}();\n}}\n"
+        ));
+    }
+    write(&src.join("called.ts"), &called);
+    let mut methods = String::from(
+        "interface Runner {\n  run(): number;\n}\nfunction runner(): Runner {\n  let k = 0;\n  return { run: () => ++k };\n}\n",
+    );
+    for i in 0..n {
+        methods.push_str(&format!("const o{i} = runner();\nconst l{i} = [{i}];\n"));
+    }
+    for i in 0..n {
+        methods.push_str(&format!(
+            "export function u{i}(): number {{\n  return o{i}.run() + l{i}.map((x) => x).length;\n}}\n"
+        ));
+    }
+    write(&src.join("methods.ts"), &methods);
+}
+
+/// The facts of `module_name_shapes`, n = 2000 and 4000, in linear time
+/// (4000 within three times 2000 plus a second), with what each shape
+/// must find. Asking the checker for the type of module bindings walked
+/// the module's control flow per binding (2.5 times at twice the
+/// bindings), and the reversed chain ran its recursion out of stack.
+#[test]
+fn ts_facts_of_2000_module_names_read_in_time() {
+    let mut took = Vec::new();
+    for n in [2000usize, 4000] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        module_name_shapes(&src, n);
+        let mut fastest = f64::MAX;
+        for _ in 0..2 {
+            let started = Instant::now();
+            let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+            let elapsed = started.elapsed().as_secs_f64();
+            assert!(elapsed < 60.0, "n={n}: {elapsed:.2}s");
+            let f = |id: &str| {
+                facts
+                    .facts
+                    .functions
+                    .iter()
+                    .find(|f| f.id == id)
+                    .unwrap_or_else(|| panic!("{id}"))
+            };
+            let last = n - 1;
+            let alias = f(&format!("aliases.ts:f{last}"));
+            assert!(
+                alias.builtins.contains(&"console.log".to_string()),
+                "{:?}",
+                alias.builtins
+            );
+            assert!(
+                f("reversed.ts:rolled")
+                    .builtins
+                    .contains(&"Math.random".to_string())
+            );
+            assert!(f("states.ts:stamp").builtins.contains(&"Date".to_string()));
+            let t = f(&format!("called.ts:t{last}"));
+            assert_eq!(t.writes_state, [format!("called.ts:c{last}")]);
+            assert!(t.builtins.contains(&"Math.random".to_string()));
+            assert_eq!(
+                f(&format!("methods.ts:u{last}")).writes_state,
+                [format!("methods.ts:o{last}")]
+            );
+            fastest = fastest.min(elapsed);
+        }
+        took.push(fastest);
+    }
+    assert!(
+        took[1] < 3.0 * took[0] + 1.0,
+        "n=2000 {:.2}s, n=4000 {:.2}s",
+        took[0],
+        took[1]
+    );
+}
+
 /// n functions of the worst shapes for the facts, the boundary and the
 /// linking lookups: a chain of n calls, n classes with a method of one
 /// name, n interfaces each the parameter of its own function, one function
