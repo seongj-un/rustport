@@ -785,8 +785,7 @@ class Facts:
         name node a comprehension binds, whether it binds it to builtin
         values (`[w.strip() for w in words]`). `params`: the annotated
         parameters' annotations; `every_param`: all parameter names. One
-        walk of the body, then one of each comprehension (nested ones
-        again inside their outer one's)."""
+        walk of the body, and one more where it has comprehensions."""
         hints = dict(params)
         stores, good, bad = {}, {}, set()
         comps, comp_targets, bindings = [], set(), []
@@ -839,15 +838,26 @@ class Facts:
                     good[name] = good.get(name, 0) + 1
         names = {name for name, count in good.items()
                  if name not in bad and name not in every_param and count == stores.get(name)}
+        # A name node in a comprehension takes the binding of the innermost
+        # comprehension around it that binds that name. One walk, each
+        # comprehension's names joined to those around it on its turn:
+        # walking each comprehension whole walked a nested one again inside
+        # every one around it (Momus's review of PR #97: 150 deep took
+        # 3.2 s for a 128 KiB file).
         per_node = {}
-        for comp in comps:
-            bound = {}
-            for gen in comp.generators:
-                for name, ok in self.loop_names(module, gen.target, gen.iter, hints, local):
-                    bound[name] = ok
-            for part in ast.walk(comp):
-                if isinstance(part, ast.Name) and isinstance(part.ctx, ast.Load) and part.id in bound:
-                    per_node[id(part)] = bound[part.id]
+        if comps:
+            stack = [(stmt, None) for stmt in func.body]
+            while stack:
+                node, scope = stack.pop()
+                if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+                    scope = dict(scope or {})
+                    for gen in node.generators:
+                        for name, ok in self.loop_names(module, gen.target, gen.iter, hints, local):
+                            scope[name] = ok
+                elif scope and isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) \
+                        and node.id in scope:
+                    per_node[id(node)] = scope[node.id]
+                stack.extend((child, scope) for child in ast.iter_child_nodes(node))
         return names, per_node
 
     def outside_name(self, module, node):

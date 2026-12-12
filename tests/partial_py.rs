@@ -646,6 +646,50 @@ fn suggest_keeps_functions_using_builtin_method_names() {
     assert_eq!(near["rank"], 1, "{near}");
 }
 
+/// Comprehensions nested 40 and 160 deep around a list of 20,000 items
+/// (Momus's review of PR #97): each is walked on its own turn, so the
+/// deeper one takes less than twice the time plus half a second (walking
+/// each whole walked the inner ones again inside every outer one: four
+/// times the time).
+#[test]
+fn facts_read_nested_comprehensions_in_time() {
+    let mut took = Vec::new();
+    for depth in [40usize, 160] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        let mut expr = format!(
+            "[{}]",
+            (0..20000)
+                .map(|i| i.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        for d in 0..depth {
+            expr = format!("[x{d}.real for x{d} in {expr}]");
+        }
+        write(
+            &src.join("nest.py"),
+            &format!("def f(words: list[str]):\n    return {expr}\n"),
+        );
+        let mut fastest = f64::MAX;
+        for _ in 0..2 {
+            let started = Instant::now();
+            let facts = rustport::partial::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+            let elapsed = started.elapsed().as_secs_f64();
+            assert!(elapsed < 60.0, "depth {depth}: {elapsed:.2}s");
+            assert!(facts.functions.iter().any(|f| f.id == "nest.py:f"));
+            fastest = fastest.min(elapsed);
+        }
+        took.push(fastest);
+    }
+    assert!(
+        took[1] < 2.0 * took[0] + 0.5,
+        "depth 40 {:.2}s, depth 160 {:.2}s",
+        took[0],
+        took[1]
+    );
+}
+
 /// Class attributes changed through a local holding a class or the class
 /// of another object (Momus's review of PR #95, issue #96): `cls =
 /// type(self); cls.made += 1`, `k = t.__class__; k.other += 1` with `t:
