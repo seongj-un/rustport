@@ -230,15 +230,26 @@ pub fn build(
     check: bool,
 ) -> Result<Built, Error> {
     let plan = read_plan(partial)?;
-    build_with(
-        partial,
-        &bind_py::files(&plan.functions, &plan.records),
-        &[("PYO3_NO_PYTHON", "1")],
-        None,
-        target_dir,
-        isolation,
-        check,
-    )
+    let template = BindTemplate {
+        files: bind_py::files(&plan.functions, &plan.records),
+        env: &[("PYO3_NO_PYTHON", "1")],
+        build_rs_sha256: None,
+        records: &plan.records,
+    };
+    build_with(partial, &template, target_dir, isolation, check)
+}
+
+/// What the rules give a bind crate, for [`build_with`].
+pub(crate) struct BindTemplate<'a> {
+    /// Every file of the crate, compared byte for byte.
+    pub files: BTreeMap<String, String>,
+    /// Variables for the confined `cargo`.
+    pub env: &'a [(&'a str, &'a str)],
+    /// The SHA-256 its `build.rs` must have, when it has one (it runs at
+    /// build time).
+    pub build_rs_sha256: Option<&'a str>,
+    /// The plan's record structs, which the core must keep as written.
+    pub records: &'a [bind_py::BoundRecord],
 }
 
 /// The bind crate's `build.rs` (code that runs at build time) against the
@@ -267,19 +278,20 @@ fn check_build_script(
     }
 }
 
-/// [`build`] with the bind crate's template given: `expected` (every file,
-/// compared byte for byte), `env` for the confined `cargo`, and the
-/// SHA-256 its `build.rs` must have, when it has one (it runs at build
-/// time).
+/// [`build`] with the bind crate's template given.
 pub(crate) fn build_with(
     partial: &Path,
-    expected: &BTreeMap<String, String>,
-    env: &[(&str, &str)],
-    build_rs_sha256: Option<&str>,
+    template: &BindTemplate,
     target_dir: Option<&Path>,
     isolation: Isolation,
     check: bool,
 ) -> Result<Built, Error> {
+    let (expected, env, build_rs_sha256, records) = (
+        &template.files,
+        template.env,
+        template.build_rs_sha256,
+        template.records,
+    );
     let (target, target_tmp, lock) = match target_dir {
         Some(dir) => {
             let dir = commands::prepare_target_dir(dir)?;
@@ -335,6 +347,15 @@ pub(crate) fn build_with(
             "core 크레이트를 빌드하지 않았습니다: unsafe는 bind에만 둡니다(core의 src/lib.rs에 #![forbid(unsafe_code)], unsafe 0개)",
         ));
     }
+    // The record structs are the plan's: a field of another type would
+    // send every call back to the original as `type` (issue #92).
+    crate::partial::records::check_core_structs(&core.join("src"), records).map_err(
+        |why| {
+            Error::failed(format!(
+                "core 크레이트를 빌드하지 않았습니다: 레코드 구조체가 계획과 다릅니다(구조체는 규칙이 쓴 그대로 둡니다): {why}"
+            ))
+        },
+    )?;
     // The bind crate's path dependency is a workspace root of its own too
     // (after the check, as `compare --rust` does), or cargo looks for a
     // workspace in the folders above the copy.
@@ -519,7 +540,6 @@ pub fn compare_partial(options: &PartialCompareOptions) -> Result<bool, Error> {
             "{PLAN_FILE}이 이 샘플에서 규칙이 만드는 계획과 다릅니다(같은 선택으로 convert --partial을 다시 실행해 주세요)"
         )));
     }
-    let original = commands::prepare_original(&sample, isolation)?;
     let built = build(
         &options.partial,
         options.target_dir.as_deref(),
@@ -561,7 +581,7 @@ pub fn compare_partial(options: &PartialCompareOptions) -> Result<bool, Error> {
     let mut unrecorded = Vec::new();
     for case in &sample.cases {
         results.push(run_case(
-            &sample, case, &original, &linked, &hooks_dir, isolation,
+            &sample, case, &src, &linked, &hooks_dir, isolation,
         ));
         if !capture(&sample, case, &src, &hooks_dir, isolation, &ids, &mut calls) {
             unrecorded.push(case.name.clone());
@@ -730,39 +750,52 @@ fn total(times: impl Iterator<Item = Option<Duration>>) -> String {
 fn run_case(
     sample: &Sample,
     case: &crate::sample::Case,
-    original: &commands::Original,
+    src: &Path,
     linked: &Path,
     hooks_dir: &Path,
     isolation: Isolation,
 ) -> CaseResult {
+    // The original runs under the same wrapper (`partial_hooks.py run`) as
+    // the linked program, from the sample's source, so both times carry
+    // the wrapper's fixed cost (Momus's review of PR #90, issue #92: only
+    // the linked program's did).
     let record = record_name("run");
-    let argv = sample::expand(&sample.run, linked, None);
-    let run = hooks_argv(&argv, linked, "run", &record, "-").map(|full| {
-        let jail = commands::original_jail(isolation, &full, linked, Some(linked), Some(hooks_dir));
-        (full, jail)
-    });
-    run_linked(case, original, run, &record, UNJUDGED)
+    let hooked = |dir: &Path, linked: Option<&Path>| {
+        let argv = sample::expand(&sample.run, dir, None);
+        hooks_argv(&argv, dir, "run", &record, "-").map(|full| {
+            let jail = commands::original_jail(isolation, &full, dir, linked, Some(hooks_dir));
+            (full, jail)
+        })
+    };
+    run_linked(
+        case,
+        hooked(src, None),
+        hooked(linked, Some(linked)),
+        &record,
+        UNJUDGED,
+    )
 }
 
-/// One case of the linked program: the original's time, then `run` (the
-/// argv and its jail; None when the run's argv has no script to hook),
-/// whose linking code writes its judgement to `record` at exit. A case
-/// without that record fails, `unjudged` saying why.
+/// One case of the linked program: `original` (the original program under
+/// the same wrapper as `run`, only timed), then `run` (the argv and its
+/// jail; None when the run's argv has no script to hook), whose linking
+/// code writes its judgement to `record` at exit. A case without that
+/// record fails, `unjudged` saying why.
 pub(crate) fn run_linked(
     case: &crate::sample::Case,
-    original: &commands::Original,
+    original: Option<(Vec<OsString>, exec::Jail)>,
     run: Option<(Vec<OsString>, exec::Jail)>,
     record: &str,
     unjudged: &str,
 ) -> CaseResult {
+    let original_time =
+        original.and_then(|(argv, jail)| exec::run_case(&argv, case, &jail).ok().map(|(_, t)| t));
     let mut result = CaseResult {
         name: case.name.clone(),
         status: Status::Error,
         error: None,
         mismatches: Vec::new(),
-        original: exec::run_case(&original.argv, case, &original.jail)
-            .ok()
-            .map(|(_, t)| t),
+        original: original_time,
         partial: None,
         fallbacks: BTreeMap::new(),
         core_failed: BTreeMap::new(),

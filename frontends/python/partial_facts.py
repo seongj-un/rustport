@@ -396,6 +396,13 @@ class Facts:
         # with more than MAX_NEAR_CLASSES of them.
         self.near_classes = {}
         self.near_cut = set()
+        # (rel, class) -> its class-level names, made when first asked; the
+        # class attributes some code changes (`rel:Class.attr`, also in
+        # `changed_state`) and their bare names (a quick test before
+        # resolving a read).
+        self.class_attr_names = {}
+        self.changed_class_attrs = set()
+        self.changed_attr_names = set()
 
     def near(self, owner):
         """`owner` and the project classes its fields' annotations name, at
@@ -431,12 +438,18 @@ class Facts:
                     found.add(cls)
         return found
 
-    def method_calls(self, seeds, attrs):
+    def method_calls(self, seeds, attrs, far):
         """The methods a function may call or read (`x.m(..)`, `x.prop`):
         every attribute name it uses that is a method of a class near one
         of `seeds` (its own class, its parameters' and return's annotated
-        classes, `near`), as ids; and whether it ran out of
-        MAX_METHOD_CHECKS looking (then the answer is incomplete)."""
+        classes, `near`), as ids; and whether the answer is incomplete. It
+        is when looking took more than MAX_METHOD_CHECKS, or when a name in
+        `far` (used on an object these classes do not settle: past one
+        field of `self` or an annotated parameter, a call's result, a
+        local, an unannotated parameter) is also a method of a class
+        outside them (`self.mid.leaf.touch()`, `Leaf(n).touch()`,
+        `x.touch()`): the function may call that one, which no static fact
+        shows (Momus's review of PR #90, issue #92)."""
         reach = set()
         for seed in seeds:
             reach |= self.near(seed)
@@ -464,6 +477,14 @@ class Facts:
                 for owner in self.methods_by_name.get(attr, ()):
                     if owner in reach:
                         out.add(f"{owner[0]}:{owner[1]}.{attr}")
+        # A far name some class outside them defines. Each name stops at
+        # its first such class, so this costs at most one check per class
+        # defining a name used, or per near class and name (both checked
+        # against MAX_METHOD_CHECKS above).
+        for attr in far:
+            if any(owner not in reach for owner in self.methods_by_name.get(attr, ())):
+                cut = True
+                break
         return out, cut
 
     def method_of(self, owner, name):
@@ -765,7 +786,114 @@ class Facts:
 
     # ---- the first pass: module state some code changes
 
+    def class_attrs(self, owner):
+        """The class-level names of a project class (`owner`: (rel,
+        name)): assigned in its body (`X = 0`) or annotated `ClassVar`;
+        not its fields or methods."""
+        found = self.class_attr_names.get(owner)
+        if found is not None:
+            return found
+        found = set()
+        module = self.modules.get(owner[0])
+        node = module.classes.get(owner[1]) if module else None
+        for member in node.body if node is not None else ():
+            if isinstance(member, ast.Assign):
+                found.update(t.id for t in member.targets if isinstance(t, ast.Name))
+            elif isinstance(member, ast.AnnAssign) and isinstance(member.target, ast.Name) \
+                    and annotation_head(member.annotation) == "ClassVar":
+                found.add(member.target.id)
+        self.class_attr_names[owner] = found
+        return found
+
+    def class_attr_of(self, module, node, me, local):
+        """The attribute of a project class that `node` (`<x>.attr`)
+        names, as (rel, class, attr, through an instance): `Config.MODE`
+        (also through modules), and in a method (`me`: its class, its own
+        object's name, its kind) `cls.MODE`, `type(self).MODE`,
+        `self.__class__.MODE`, and `self.MODE` for a class-level name of
+        its class (through the instance: storing to it binds the
+        instance's own, changing what it holds changes the class's)."""
+        base = node.value
+        if me is not None and me[1] is not None:
+            owner, own, kind = me
+            if isinstance(base, ast.Name) and base.id == own:
+                if kind == "class":
+                    return owner + (node.attr, False)
+                if node.attr in self.class_attrs(owner):
+                    return owner + (node.attr, True)
+                return None
+            if isinstance(base, ast.Call) and isinstance(base.func, ast.Name) and base.func.id == "type" \
+                    and len(base.args) == 1 and isinstance(base.args[0], ast.Name) and base.args[0].id == own:
+                return owner + (node.attr, False)
+            if isinstance(base, ast.Attribute) and base.attr == "__class__" \
+                    and isinstance(base.value, ast.Name) and base.value.id == own:
+                return owner + (node.attr, False)
+        chain = dotted_chain(base)
+        if chain is None or chain[0] in local:
+            return None
+        found, used = self.resolve_chain(module, chain[0], chain[1])
+        if found is not None and found[0] == "class" and used == len(chain[1]):
+            return (found[1], found[2], node.attr, False)
+        return None
+
+    def class_change(self, module, target, receiver, me, local):
+        """The project class attribute a change (`changes`) makes, as
+        `rel:Class.attr`: storing to it outside the class body, or
+        changing what it holds (`cls.seen.append(x)`, `Rates.table[k] =
+        v`, `self.SHARED.add(x)`)."""
+        node, inner = target, receiver
+        while isinstance(node, (ast.Attribute, ast.Subscript)):
+            if isinstance(node, ast.Attribute):
+                found = self.class_attr_of(module, node, me, local)
+                if found is not None and (inner or not found[3]):
+                    return f"{found[0]}:{found[1]}.{found[2]}"
+            node = node.value
+            inner = True
+        return None
+
+    def method_context(self, owner, func):
+        """`me` for `class_attr_of`: a method's class, own object's name
+        and kind."""
+        kind = method_kind(func)
+        first = func.args.posonlyargs + func.args.args
+        own = first[0].arg if kind != "static" and first else None
+        return (owner, own, kind)
+
+    def collect_class_changes(self, module):
+        """The class attributes changed anywhere in `module` (Argus's review
+        of PR #90, issue #92: `cls.made += 1` in a class method; a method
+        reading `cls.made` then reads changing state)."""
+        tree = self.project.files[module.rel]
+        scopes = []
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                scopes.append((node, None))
+            elif isinstance(node, ast.ClassDef):
+                for child in node.body:
+                    if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        scopes.append((child, self.method_context((module.rel, node.name), child)))
+            else:
+                for inner in ast.walk(node):
+                    for target, receiver in self.changes(module, inner, set()):
+                        found = self.class_change(module, target, receiver, None, set())
+                        if found:
+                            self.changed_class_attrs.add(found)
+        for func, me in scopes:
+            _, local = scope_names(func)
+            for stmt in func.body:
+                for inner in ast.walk(stmt):
+                    for target, receiver in self.changes(module, inner, local):
+                        found = self.class_change(module, target, receiver, me, local)
+                        if found:
+                            self.changed_class_attrs.add(found)
+
     def collect_changes(self):
+        for module in self.modules.values():
+            self.collect_class_changes(module)
+        for rel_attr in self.changed_class_attrs:
+            rel, name = rel_attr.split(":", 1)
+            self.changed_state.add((rel, name))
+            self.changed_attr_names.add(name.rsplit(".", 1)[1])
         for module in self.modules.values():
             for name, count in module.state.items():
                 if count > 1:
@@ -855,16 +983,43 @@ class Facts:
         # parameters and return are annotated with (`method_calls`).
         own = params[0]["name"] if method and kind != "static" and params \
             and params[0]["kind"] == "positional" else None
+        me = (owner, own, kind) if method else None
         seeds = {owner} if method else set()
         for a in args.posonlyargs + args.args + args.kwonlyargs:
             seeds |= self.annotation_classes(module, a.annotation)
         seeds |= self.annotation_classes(module, func.returns)
+        # The objects whose class these settle: the own object and the
+        # annotated parameters, one field down (`self.prev.m()`), and a
+        # class or module named outright (`Point.parse`). A method name used
+        # on anything else is `far` (`method_calls`).
+        rooted = {a.arg for a in args.posonlyargs + args.args + args.kwonlyargs
+                  if a.annotation is not None}
+        if own is not None:
+            rooted.add(own)
+        every_param = {p["name"] for p in params}
+
+        def settled(receiver):
+            if isinstance(receiver, ast.Attribute):
+                return isinstance(receiver.value, ast.Name) and receiver.value.id in rooted
+            if not isinstance(receiver, ast.Name):
+                return False
+            if receiver.id in rooted:
+                return True
+            if receiver.id in every_param or receiver.id in local:
+                return False
+            named, _ = self.resolve_chain(module, receiver.id, [])
+            return named is not None and named[0] in ("class", "module", "external")
+
         attrs = set()
+        far = set()
         seen = set()
         for stmt in func.body:
             for node in ast.walk(stmt):
                 if isinstance(node, ast.Attribute):
                     attrs.add(node.attr)
+                    if node.attr in self.methods_by_name and node.attr not in far \
+                            and not settled(node.value):
+                        far.add(node.attr)
                 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)):
                     nested = True
                 elif isinstance(node, (ast.Yield, ast.YieldFrom)):
@@ -872,6 +1027,14 @@ class Facts:
                 if isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name) \
                         and node.target.id in param_names and node.target.id not in immutable:
                     mutated.add(node.target.id)
+                # A class attribute some code changes (`cls.made` where a
+                # class method does `cls.made += 1`): changing state.
+                if isinstance(node, ast.Attribute) and node.attr in self.changed_attr_names:
+                    found = self.class_attr_of(module, node, me, local)
+                    if found is not None:
+                        name = f"{found[0]}:{found[1]}.{found[2]}"
+                        if name in self.changed_class_attrs:
+                            reads_state.add(name)
                 for target, receiver in self.changes(module, node, local):
                     root = target
                     while isinstance(root, (ast.Attribute, ast.Subscript)):
@@ -886,6 +1049,9 @@ class Facts:
                     found = self.changed_through(module, target, receiver, local)
                     if found:
                         writes_state.add(f"{found[0]}:{found[1]}")
+                    found = self.class_change(module, target, receiver, me, local)
+                    if found:
+                        writes_state.add(found)
                 if isinstance(node, ast.Call):
                     chain = dotted_chain(node.func, seen)
                     if isinstance(node.func, ast.Attribute):
@@ -933,7 +1099,7 @@ class Facts:
                         external.add(found[1])
                     elif found[0] == "class":
                         classes.add(f"{found[1]}:{found[2]}")
-        found, unresolved = self.method_calls(seeds, attrs)
+        found, unresolved = self.method_calls(seeds, attrs, far)
         calls |= found
         return {
             "id": f"{module.rel}:{qualname}",

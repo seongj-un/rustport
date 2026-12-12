@@ -316,6 +316,34 @@ fn the_reference_record_conversion_passes_every_case() {
     }
     assert!(cases.iter().all(|c| c["judged"] == true), "{report}");
     assert_eq!(report["unchecked_functions"], serde_json::json!([]));
+
+    // Argus's review of PR #90 (issue #92): `Stop.name` changed to
+    // `Vec<String>` in the core sent every call taking a Stop back as
+    // `type`, and compare passed without running Rust once. The core's
+    // record structs are now checked against the plan before the build.
+    let core_path = out_dir.join("core/src/depots.rs");
+    let kept = fs::read_to_string(&core_path).unwrap();
+    let changed = kept
+        .replace(
+            "pub struct Stop {\n    pub name: String,",
+            "pub struct Stop {\n    pub name: Vec<String>,",
+        )
+        .replace(
+            "        Stop { name, at, weight }",
+            "        Stop { name: vec![name], at, weight }",
+        );
+    assert_ne!(changed, kept);
+    fs::write(&core_path, changed).unwrap();
+    let out = compare_partial_on(&depots(), &out_dir);
+    assert_eq!(out.status.code(), Some(1), "{}", stdout_text(&out));
+    assert!(
+        stderr_text(&out).contains(
+            "depots.py:Stop 필드 name: 계획의 타입은 String인데 core 구조체는 Vec<String>입니다"
+        ),
+        "{}",
+        stderr_text(&out)
+    );
+    fs::write(&core_path, kept).unwrap();
     assert_eq!(tree(&depots()), before, "a run changed the sample");
 }
 
@@ -422,6 +450,360 @@ fn suggest_leaves_out_functions_no_call_could_cross_into() {
     assert!(heavy["reasons"].as_array().unwrap().is_empty(), "{heavy}");
     let near = entry(&report, "textcore.py:near_pairs");
     assert_eq!(near["rank"], 1, "{near}");
+}
+
+/// Methods reached where no static fact looks (Momus's review of PR #90,
+/// issue #92): through a field's field (`self.mid.leaf.touch()`), a local
+/// record (`Leaf(n).touch()`) and an unannotated argument (`x.touch()`);
+/// `Leaf.touch` changes module state and `Leaf.shout` prints, so none of
+/// their callers is a candidate. Two judges: the static facts call a
+/// method name that a class outside the function's classes also defines
+/// unresolved (`Top.never`, which no case runs, shows that judge alone),
+/// and the cases' run adds the calls it saw (`apply(f, x)` calls
+/// `Leaf.touch` through a parameter, which no static fact shows: that
+/// judge alone).
+#[test]
+fn suggest_follows_methods_through_fields_locals_and_arguments() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("dupfind");
+    for (rel, bytes) in tree(&dupfind()) {
+        let path = project.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+    let core = project.join("src/textcore.py");
+    let mut text = fs::read_to_string(&core).unwrap();
+    text.push_str(concat!(
+        "\n\nfrom dataclasses import dataclass\n\nLOG = []\n\n\n",
+        "@dataclass\nclass Leaf:\n    n: int\n\n",
+        "    def touch(self) -> int:\n        LOG.append(self.n)\n        return self.n\n\n",
+        "    def shout(self) -> int:\n        print(\"leaf\", self.n)\n        return self.n\n\n\n",
+        "@dataclass\nclass Mid:\n    leaf: Leaf\n\n\n",
+        "@dataclass\nclass Top:\n    mid: Mid\n    n: int\n\n",
+        "    def loud(self) -> int:\n        return self.mid.leaf.shout()\n\n",
+        "    def logged(self) -> int:\n        return self.mid.leaf.touch()\n\n",
+        "    def via_local(self) -> int:\n        return Leaf(self.n).touch()\n\n",
+        "    def never(self) -> int:\n        return self.mid.leaf.touch() + 1\n\n\n",
+        "def sum_touch(leaves) -> int:\n    t = 0\n    for x in leaves:\n        t += x.touch()\n    return t\n\n\n",
+        "def apply(f, x) -> int:\n    return f(x)\n\n\n",
+        "def scale(n: int) -> int:\n    return n * 3\n",
+    ));
+    fs::write(&core, text).unwrap();
+    let handlers = project.join("src/handlers.py");
+    let text = fs::read_to_string(&handlers)
+        .unwrap()
+        .replace(
+            "from textcore import fingerprint, group_pairs, near_pairs",
+            "from textcore import Leaf, Mid, Top, apply, fingerprint, group_pairs, near_pairs, scale, sum_touch",
+        )
+        .replace(
+            "    max_distance = int(request.param(\"max\", \"2\"))\n",
+            "    top = Top(Mid(Leaf(1)), 2)\n    top.loud()\n    top.logged()\n    top.via_local()\n    sum_touch([Leaf(3)])\n    apply(Leaf.touch, Leaf(4))\n    apply(scale, 5)\n    max_distance = int(request.param(\"max\", \"2\"))\n",
+        );
+    assert!(text.contains("apply(Leaf.touch, Leaf(4))"));
+    fs::write(&handlers, text).unwrap();
+    let report = suggest(&project, false, dir.path());
+    assert!(
+        !codes(entry(&report, "textcore.py:Leaf.touch")).is_empty(),
+        "{report}"
+    );
+    for id in [
+        "textcore.py:Top.loud",
+        "textcore.py:Top.logged",
+        "textcore.py:Top.via_local",
+        "textcore.py:sum_touch",
+        "textcore.py:Top.never",
+    ] {
+        let found = entry(&report, id);
+        assert!(
+            codes(found).contains(&"method_calls".to_string()),
+            "{id}: {found}"
+        );
+    }
+    // The run's calls alone: `apply` uses no attribute and calls only its
+    // parameter, yet it called `Leaf.touch`, whose reason spreads to it.
+    let apply = entry(&report, "textcore.py:apply");
+    assert!(codes(apply).contains(&"bundle".to_string()), "{apply}");
+    assert!(
+        !codes(apply).contains(&"method_calls".to_string()),
+        "{apply}"
+    );
+    assert!(details(apply).contains("textcore.py:Leaf.touch"), "{apply}");
+    // A function with nothing against it stays a candidate.
+    let scale = entry(&report, "textcore.py:scale");
+    assert!(codes(scale).is_empty(), "{scale}");
+    let near = entry(&report, "textcore.py:near_pairs");
+    assert_eq!(near["rank"], 1, "{near}");
+}
+
+/// Three more shapes from the reviews of PR #90 (issue #92), each left out
+/// by suggest and each beside one that stays: a method returning its own
+/// object or a list it holds, and a function returning a list its
+/// argument holds (`returns_argument`; the core would hand back new
+/// ones), not a frozen record from its argument; a function hinted `->
+/// int` returning a `bool` (`return_types`: no call returned what the core
+/// returns), not a record built from `sum([])` whose fields the rules make
+/// `py::Num`; and methods reading a `ClassVar` a class method changes
+/// (`state`), not one reading a field.
+#[test]
+fn suggest_leaves_out_aliased_returns_other_return_types_and_changed_class_vars() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("dupfind");
+    for (rel, bytes) in tree(&dupfind()) {
+        let path = project.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+    let core = project.join("src/textcore.py");
+    let mut text = fs::read_to_string(&core).unwrap();
+    text.push_str(concat!(
+        "\n\nfrom dataclasses import dataclass\nfrom typing import ClassVar\n\n\n",
+        "@dataclass\nclass Bag:\n    items: list[int]\n\n",
+        "    def view(self) -> list[int]:\n        return self.items\n\n",
+        "    def itself(self) -> \"Bag\":\n        return self\n\n",
+        "    def total(self) -> int:\n        return sum(self.items)\n\n\n",
+        "@dataclass(frozen=True)\nclass Spot:\n    x: float\n    y: float\n\n",
+        "    @classmethod\n    def centroid(cls, xs: list[float]) -> \"Spot\":\n        return cls(sum(xs), sum(xs))\n\n",
+        "    @classmethod\n    def unit(cls) -> \"Spot\":\n        return cls(1.0, 1.0)\n\n",
+        "    def nearest(self, others: list[\"Spot\"]) -> \"Spot\":\n        best = others[0]\n        for o in others:\n            if abs(o.x - self.x) < abs(best.x - self.x):\n                best = o\n        return best\n\n\n",
+        "@dataclass(frozen=True)\nclass Ticket:\n    n: int\n    made: ClassVar[int] = 0\n\n",
+        "    @classmethod\n    def issue(cls, n: int) -> \"Ticket\":\n        cls.made += 1\n        return cls(n)\n\n",
+        "    @classmethod\n    def count(cls) -> int:\n        return cls.made\n\n",
+        "    def seen(self) -> int:\n        return Ticket.made + self.n\n\n",
+        "    def plain(self) -> int:\n        return self.n * 2\n\n\n",
+        "def first_row(rows: list[list[int]]) -> list[int]:\n    return rows[0]\n\n\n",
+        "def scaled(xs: list[int]) -> list[int]:\n    return [x * 2 for x in xs]\n\n\n",
+        "def positive(n: int) -> int:\n    return n > 0\n",
+    ));
+    fs::write(&core, text).unwrap();
+    let handlers = project.join("src/handlers.py");
+    let text = fs::read_to_string(&handlers)
+        .unwrap()
+        .replace(
+            "from textcore import fingerprint, group_pairs, near_pairs",
+            "from textcore import Bag, Spot, Ticket, fingerprint, first_row, group_pairs, near_pairs, positive, scaled",
+        )
+        .replace(
+            "    max_distance = int(request.param(\"max\", \"2\"))\n",
+            concat!(
+                "    bag = Bag([1, 2])\n    bag.view().append(3)\n    bag.itself()\n    bag.total()\n",
+                "    Spot.centroid([])\n    Spot.unit()\n    Spot(1.0, 2.0).nearest([Spot(0.5, 0.5), Spot(3.0, 1.0)])\n",
+                "    t = Ticket.issue(1)\n    Ticket.count()\n    t.seen()\n    t.plain()\n",
+                "    first_row([[1], [2]])\n    scaled([1, 2])\n    positive(3)\n",
+                "    max_distance = int(request.param(\"max\", \"2\"))\n",
+            ),
+        );
+    assert!(text.contains("Ticket.count()"));
+    fs::write(&handlers, text).unwrap();
+    let report = suggest(&project, false, dir.path());
+    for id in [
+        "textcore.py:Bag.view",
+        "textcore.py:Bag.itself",
+        "textcore.py:first_row",
+    ] {
+        let found = entry(&report, id);
+        assert_eq!(codes(found), ["returns_argument"], "{id}: {found}");
+    }
+    // A `bool` where the core returns `i64`: the core gives back `1`.
+    let positive = entry(&report, "textcore.py:positive");
+    assert_eq!(codes(positive), ["return_types"], "{positive}");
+    assert!(
+        details(positive).contains("core i64, 케이스의 값 bool"),
+        "{positive}"
+    );
+    for id in ["textcore.py:Ticket.count", "textcore.py:Ticket.seen"] {
+        let found = entry(&report, id);
+        assert_eq!(codes(found), ["state"], "{id}: {found}");
+        assert!(
+            details(found).contains("textcore.py:Ticket.made"),
+            "{id}: {found}"
+        );
+    }
+    // `sum([])` is the `int` 0 where the fields are `float`: the rules make
+    // them `py::Num` (an `int` may go in), so the core returns 0 too and the
+    // method stays.
+    for id in [
+        "textcore.py:Bag.total",
+        "textcore.py:Spot.centroid",
+        "textcore.py:Spot.unit",
+        "textcore.py:Spot.nearest",
+        "textcore.py:Ticket.plain",
+        "textcore.py:scaled",
+    ] {
+        let found = entry(&report, id);
+        assert!(codes(found).is_empty(), "{id}: {found}");
+    }
+    let near = entry(&report, "textcore.py:near_pairs");
+    assert_eq!(near["rank"], 1, "{near}");
+}
+
+/// `ints` writes the calls between project functions (a generator's under
+/// whoever resumed it; a nested function's and a comprehension's as the
+/// function around it's), what each call returned, and the functions
+/// that returned an object their arguments reach and the caller could
+/// change; the hooks import no `dataclasses` of their own (issue #92).
+#[test]
+fn ints_writes_calls_returns_and_aliased_results() {
+    let script = concat!(
+        "import sys\nfrom dataclasses import dataclass\n\n\n",
+        "@dataclass\nclass Bag:\n    items: list\n\n    def view(self):\n        return self.items\n\n\n",
+        "@dataclass(frozen=True)\nclass P:\n    x: float\n\n\n",
+        "def first(rows):\n    return rows[0]\n\n\n",
+        "def pick(ps):\n    return ps[0]\n\n\n",
+        "def fresh(xs):\n    return list(xs)\n\n\n",
+        "def inside(d):\n    return [d[\"k\"]]\n\n\n",
+        "def outer(xs):\n    return inner(xs) + helper(xs)\n\n\n",
+        "def inner(xs):\n    return len(xs)\n\n\n",
+        "def helper(xs):\n    return sum(inner([x]) for x in xs)\n\n\n",
+        "def gen(n):\n    for i in range(n):\n        yield inner([i])\n\n\n",
+        "Bag([1]).view()\nfirst([[1], [2]])\npick([P(1.0)])\nfresh([1, 2])\ninside({\"k\": [1]})\nouter([1, 2])\nlist(gen(2))\n",
+    );
+    let line = |name: &str| {
+        let at = script
+            .lines()
+            .position(|l| l.trim_start().starts_with(&format!("def {name}(")))
+            .unwrap();
+        format!("main.py:{}", at + 1)
+    };
+    let dir = tempfile::tempdir().unwrap();
+    write(&dir.path().join("src/main.py"), script);
+    let out = Run::new("python3")
+        .args(["-I", "-B"])
+        .arg(repo().join("frontends/python/partial_hooks.py"))
+        .arg("ints")
+        .arg(dir.path().join("src"))
+        .arg("record.json")
+        .arg("-")
+        .arg(dir.path().join("src/main.py"))
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    let record: Value =
+        serde_json::from_slice(&fs::read(dir.path().join("record.json")).unwrap()).unwrap();
+    let edges: Vec<(String, String)> = record["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            (
+                e[0].as_str().unwrap().to_string(),
+                e[1].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    let mut expected = vec![
+        (line("outer"), line("inner")),
+        (line("outer"), line("helper")),
+        (line("helper"), line("inner")),
+        (line("gen"), line("inner")),
+    ];
+    expected.sort();
+    assert_eq!(edges, expected, "{record}");
+    assert_eq!(
+        record["aliased"],
+        serde_json::json!(
+            [line("view"), line("first"), line("inside")]
+                .into_iter()
+                .collect::<std::collections::BTreeSet<_>>()
+        ),
+        "{record}"
+    );
+    assert_eq!(
+        record["returns"][line("fresh")],
+        serde_json::json!({"calls": 1, "written": 1, "combos": [[["list", ["int"]]]]})
+    );
+    assert_eq!(
+        record["returns"][line("pick")]["combos"],
+        serde_json::json!([[["object", "main.P", [["x", "float"]]]]])
+    );
+    // The hooks' own imports: no `dataclasses` (about 13 ms a run where the
+    // program has none).
+    let bare = dir.path().join("bare");
+    write(
+        &bare.join("main.py"),
+        "import sys\nprint(\"dataclasses\" in sys.modules)\n",
+    );
+    for mode in ["run", "ints", "capture"] {
+        let out = Run::new("python3")
+            .args(["-I", "-B"])
+            .arg(repo().join("frontends/python/partial_hooks.py"))
+            .arg(mode)
+            .arg(&bare)
+            .arg("record.json")
+            .arg("main.py:f")
+            .arg(bare.join("main.py"))
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{mode}: {}", stderr_text(&out));
+        assert_eq!(stdout_text(&out), "False\n", "{mode}");
+    }
+}
+
+/// `ints` on worst shapes of 2000 and 4000 (4000 must take less than three
+/// times 2000 plus half a second): a call chain 2000 deep, 2000
+/// generators resumed in turn, 2000 functions each handed one list of n
+/// lists (each checked for returning one of them, within the run's
+/// values limit) and returning it.
+#[test]
+fn ints_writes_calls_and_aliases_of_2000_in_time() {
+    let mut took = Vec::new();
+    for n in [2000usize, 4000] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut script = String::from(
+            "import sys\nsys.setrecursionlimit(20000)\n\n\ndef deep(k):\n    return deep(k - 1) + 1 if k else 0\n\n\ndef tick(i):\n    return i\n\n\ndef ticker(i):\n    while True:\n        yield tick(i)\n\n\n",
+        );
+        for i in 0..n {
+            script.push_str(&format!("def f{i}(xs):\n    return xs[{}]\n\n\n", i % 7));
+        }
+        script.push_str(&format!(
+            "deep({n})\ngens = [ticker(i) for i in range({n})]\nfor _ in range(3):\n    for g in gens:\n        next(g)\ndata = [[j] for j in range({n})]\nfor f in [{}]:\n    f(data)\n",
+            (0..n).map(|i| format!("f{i}")).collect::<Vec<_>>().join(", ")
+        ));
+        write(&dir.path().join("src/main.py"), &script);
+        let mut fastest = f64::MAX;
+        for _ in 0..2 {
+            let started = Instant::now();
+            let out = Run::new("python3")
+                .args(["-I", "-B"])
+                .arg(repo().join("frontends/python/partial_hooks.py"))
+                .arg("ints")
+                .arg(dir.path().join("src"))
+                .arg("record.json")
+                .arg("-")
+                .arg(dir.path().join("src/main.py"))
+                .current_dir(dir.path())
+                .output()
+                .unwrap();
+            let elapsed = started.elapsed().as_secs_f64();
+            assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+            let record: Value =
+                serde_json::from_slice(&fs::read(dir.path().join("record.json")).unwrap()).unwrap();
+            let edges = record["edges"].as_array().unwrap();
+            assert!(
+                edges
+                    .iter()
+                    .any(|e| e[0] == "main.py:5" && e[1] == "main.py:5"),
+                "{n}"
+            );
+            assert!(
+                edges
+                    .iter()
+                    .any(|e| e[0] == "main.py:13" && e[1] == "main.py:9"),
+                "{n}"
+            );
+            assert!(!record["aliased"].as_array().unwrap().is_empty(), "{n}");
+            fastest = fastest.min(elapsed);
+        }
+        took.push(fastest);
+    }
+    assert!(
+        took[1] < 3.0 * took[0] + 0.5,
+        "n=2000 {:.2}s, n=4000 {:.2}s",
+        took[0],
+        took[1]
+    );
 }
 
 /// `ints` writes the types of each function's arguments as the bind crate
@@ -1239,6 +1621,38 @@ fn facts_read_records_and_methods_of_2000_in_time() {
             same.push_str(&format!("    f{i}: K{i}\n"));
         }
         same.push_str("\n\ndef wide(b: Big) -> int:\n    return b.f0.run()\n");
+        // Class attributes changed by class methods (issue #92): n classes
+        // each changing its own `c`, n methods reading it and a function
+        // reading every class's through its module. A thousand classes a
+        // file: the facts read files up to 1 MiB, and 8000 in one is more.
+        let per_file = 1000;
+        let mut attrs: Vec<String> = Vec::new();
+        for i in 0..n {
+            if i % per_file == 0 {
+                attrs.push("from typing import ClassVar\n\n\n".to_string());
+            }
+            attrs.last_mut().unwrap().push_str(&format!(
+                "class A{i}:\n    c: ClassVar[int] = 0\n\n    @classmethod\n    def bump(cls) -> None:\n        cls.c += 1\n\n    @classmethod\n    def get(cls) -> int:\n        return cls.c\n\n\n"
+            ));
+        }
+        for (k, text) in attrs.iter().enumerate() {
+            write(&src.join(format!("attrs{k}.py")), text);
+        }
+        let imports: Vec<String> = (0..attrs.len())
+            .map(|k| format!("import attrs{k}\n"))
+            .collect();
+        let reads: Vec<String> = (0..n)
+            .map(|i| format!("attrs{}.A{i}.c", i / per_file))
+            .collect();
+        write(
+            &src.join("attrs_total.py"),
+            &format!(
+                "{}\n\ndef total() -> int:\n    return sum([{}])\n",
+                imports.concat(),
+                reads.join(", ")
+            ),
+        );
+        let last_file = format!("attrs{}.py", (n - 1) / per_file);
         write(&src.join("chain.py"), &chain);
         write(
             &src.join("same.py"),
@@ -1273,6 +1687,7 @@ fn facts_read_records_and_methods_of_2000_in_time() {
             assert_eq!(used.calls, [format!("same.py:K{}.run", n - 1)]);
             assert!(!used.methods_unresolved);
             assert!(function("same.py:untyped").calls.is_empty());
+            assert!(function("same.py:untyped").methods_unresolved);
             assert!(function("same.py:any_of").methods_unresolved);
             assert!(function("same.py:wide").methods_unresolved);
             let class = |id: &str| facts.classes.iter().find(|c| c.id == id).unwrap();
@@ -1280,6 +1695,18 @@ fn facts_read_records_and_methods_of_2000_in_time() {
             assert_eq!(class("same.py:Big").fields.len(), n);
             assert!(!class("same.py:K0").is_record());
             fastest = fastest.min(elapsed.as_secs_f64());
+            let last = format!("{last_file}:A{}.c", n - 1);
+            assert_eq!(
+                function(&format!("{last_file}:A{}.get", n - 1)).reads_changing_state,
+                std::slice::from_ref(&last)
+            );
+            assert_eq!(
+                function(&format!("{last_file}:A{}.bump", n - 1)).writes_state,
+                std::slice::from_ref(&last)
+            );
+            let total = function("attrs_total.py:total");
+            assert_eq!(total.reads_changing_state.len(), n);
+            assert!(total.reads_changing_state.contains(&last));
         }
         took.push(fastest);
     }

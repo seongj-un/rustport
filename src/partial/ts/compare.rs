@@ -19,8 +19,8 @@ use crate::frontend;
 use crate::fsutil::{self, TREE_LIMITS};
 use crate::partial::PLAN_FILE;
 use crate::partial::compare::{
-    BENCH_SECONDS, Built, PartialCompareOptions, build_with, capture_with, report, run_calls,
-    run_linked,
+    BENCH_SECONDS, BindTemplate, Built, PartialCompareOptions, build_with, capture_with, report,
+    run_calls, run_linked,
 };
 use crate::partial::suggest::record_name;
 use crate::partial::ts::convert::plan_for;
@@ -45,15 +45,14 @@ pub fn build(
     check: bool,
 ) -> Result<Built, Error> {
     let plan = tsp::read_plan(partial)?;
-    build_with(
-        partial,
-        &bind::files(&plan.functions),
-        &[],
-        Some(bind::BUILD_RS_SHA256),
-        target_dir,
-        isolation,
-        check,
-    )
+    let template = BindTemplate {
+        files: bind::files(&plan.functions),
+        env: &[],
+        build_rs_sha256: Some(bind::BUILD_RS_SHA256),
+        // The TS plan has no record structs (stage 5A-ts).
+        records: &[],
+    };
+    build_with(partial, &template, target_dir, isolation, check)
 }
 
 /// A copy of `src` in `parent`, linked by `json`.
@@ -92,7 +91,6 @@ pub fn compare_partial(
             "{PLAN_FILE}이 이 샘플에서 규칙이 만드는 계획과 다릅니다(같은 선택으로 convert --partial을 다시 실행해 주세요)"
         )));
     }
-    let original = commands::prepare_original(sample, isolation)?;
     let built = build(
         &options.partial,
         options.target_dir.as_deref(),
@@ -119,17 +117,22 @@ pub fn compare_partial(
     let mut calls: BTreeMap<String, Vec<Value>> = BTreeMap::new();
     let mut unrecorded = Vec::new();
     for case in &sample.cases {
+        // The original runs under the same hooks (`run` mode) as the linked
+        // copy, from the sample's source, so both times carry their fixed
+        // cost (issue #92).
         let record = record_name("run");
-        let argv = sample::expand(&sample.run, &linked, None);
-        let run = tsp::node_argv(&argv, &[tsp::hooks_flag("run", &record)]).map(|full| {
-            let jail =
-                commands::original_jail(isolation, &full, &linked, Some(&linked), Some(&hooks_dir));
-            (full, jail)
-        });
+        let hooked = |dir: &Path, linked: Option<&Path>| {
+            let argv = sample::expand(&sample.run, dir, None);
+            tsp::node_argv(&argv, &[tsp::hooks_flag("run", &record)]).map(|full| {
+                let jail = commands::original_jail(isolation, &full, dir, linked, Some(&hooks_dir));
+                (full, jail)
+            })
+        };
+        let run = hooked(&linked, Some(&linked));
         if run.is_none() {
             return Err(Error::usage(not_node));
         }
-        results.push(run_linked(case, &original, run, &record, UNJUDGED));
+        results.push(run_linked(case, hooked(&src, None), run, &record, UNJUDGED));
         let record = record_name("capture");
         let argv = sample::expand(&sample.run, &watched, None);
         let full = tsp::node_argv(&argv, &[tsp::hooks_flag("capture", &record)])

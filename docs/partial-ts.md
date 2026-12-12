@@ -78,6 +78,7 @@ target/debug/rustport compare samples/ts/namematch --partial /tmp/namematch-part
 Python과 같은 판정입니다.
 
 - 케이스를 연결된 복사본으로 돌립니다(`node --import=partial_hooks.mjs?mode=run`). 판정 기록은 `process.on("exit")`에서 쓰므로, 시그널이나 `process.abort()`로 끝난 케이스는 기록이 없어 실패로 닫습니다.
+- 케이스의 원본 시간도 같은 hooks(`mode=run`) 아래에서 샘플의 원본 소스로 잽니다. hooks를 읽고 기록을 쓰는 고정 비용이 양쪽에 똑같이 들어가므로, 케이스 시간의 차이는 연결 코드와 애드온과 core에서 생긴 것입니다(issue #92. Python과 같은 공용 `run_linked`).
 - 고른 함수만 감싼 복사본(`capture`)으로 케이스가 준 인자와 결과를 적고, 호출 전후로 인자가 달라졌으면 실패로 셉니다.
 - `frontends/ts/partial_calls.mjs`가 기록된 호출마다 원본, 연결된 함수, core 단독을 돌려 비교하고 시간을 잽니다. 원본을 잴 때는 원본이 부르는 다른 고른 함수도 원본으로 돌게 해, 원본 시간에 Rust가 섞이지 않게 합니다. 마지막으로 애드온의 고정 함수 `rustportEcho`를 스텁 모양으로 감싸 경계 1회를 잽니다(보고서의 `boundary_us`).
 

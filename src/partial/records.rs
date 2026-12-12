@@ -338,9 +338,184 @@ pub fn records(facts: &Facts, skeleton: &Skeleton) -> Records {
     out
 }
 
+/// Checks the core crate's record structs (`src` is its `src` folder)
+/// against the plan's records before anything is built: each struct is
+/// there, with exactly the plan's fields, each of the plan's type. The
+/// bind crate names those types too, so a changed struct would not
+/// compile; this says which field differs first (issue #92: a field whose
+/// type the core changed made every call go back to the original as
+/// `type`, which is never a core failure). One read of each module file.
+pub fn check_core_structs(src: &std::path::Path, records: &[BoundRecord]) -> Result<(), String> {
+    let paths: BTreeMap<String, String> = records
+        .iter()
+        .filter_map(|r| {
+            let (module, name) = module_and_name(&r.rust_path)?;
+            Some((format!("{module}::{name}"), r.rust_path.clone()))
+        })
+        .collect();
+    let mut parsed: BTreeMap<String, BTreeMap<String, StructFields>> = BTreeMap::new();
+    let mut problems = Vec::new();
+    for record in records {
+        let Some((module, name)) = module_and_name(&record.rust_path) else {
+            problems.push(format!(
+                "{}: 구조체 경로를 읽지 못했습니다",
+                record.rust_path
+            ));
+            continue;
+        };
+        if !parsed.contains_key(module) {
+            let file = src.join(format!("{module}.rs"));
+            let structs = std::fs::read_to_string(&file)
+                .ok()
+                .and_then(|text| syn::parse_file(&text).ok())
+                .map(|file| structs_of(&file))
+                .unwrap_or_default();
+            parsed.insert(module.to_string(), structs);
+        }
+        let Some(found) = parsed[module].get(name) else {
+            problems.push(format!(
+                "{}: src/{module}.rs에 구조체 {name}이 없습니다",
+                record.id
+            ));
+            continue;
+        };
+        let resolver = Resolver {
+            module,
+            owner: Some(name),
+            records: &paths,
+        };
+        let core: BTreeMap<&str, &Type> = found
+            .fields
+            .iter()
+            .map(|(rust_name, _, ty)| (rust_name.as_str(), ty))
+            .collect();
+        for field in &record.fields {
+            let shown = names::bare(&field.rust_name);
+            match core.get(field.rust_name.as_str()) {
+                None => problems.push(format!(
+                    "{} 필드 {shown}: core 구조체에 없습니다",
+                    record.id
+                )),
+                Some(ty) => {
+                    let got = bind_py::leaf(ty, &resolver).unwrap_or_else(|t| t);
+                    if got != field.owned {
+                        problems.push(format!(
+                            "{} 필드 {shown}: 계획의 타입은 {}인데 core 구조체는 {got}입니다",
+                            record.id, field.owned
+                        ));
+                    }
+                }
+            }
+        }
+        for rust_name in core.keys() {
+            if !record.fields.iter().any(|f| f.rust_name == *rust_name) {
+                problems.push(format!(
+                    "{} 필드 {}: 계획에 없는 필드가 core 구조체에 있습니다",
+                    record.id,
+                    names::bare(rust_name)
+                ));
+            }
+        }
+    }
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(problems.join("; "))
+    }
+}
+
+/// `(module, Name)` of `partial_core::module::Name`.
+fn module_and_name(rust_path: &str) -> Option<(&str, &str)> {
+    let rest = rust_path.strip_prefix(CORE_LIB)?.strip_prefix("::")?;
+    let (module, name) = rest.split_once("::")?;
+    (!name.contains("::")).then_some((module, name))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn stop() -> BoundRecord {
+        BoundRecord {
+            id: "depots.py:Stop".into(),
+            file: "depots.py".into(),
+            name: "Stop".into(),
+            python_type: "depots.Stop".into(),
+            rust_path: format!("{CORE_LIB}::depots::Stop"),
+            kind: RecordKind::Dataclass,
+            fields: vec![
+                BoundField {
+                    name: "name".into(),
+                    rust_name: "name".into(),
+                    owned: "String".into(),
+                },
+                BoundField {
+                    name: "at".into(),
+                    rust_name: "at".into(),
+                    owned: format!("{CORE_LIB}::depots::Point"),
+                },
+            ],
+        }
+    }
+
+    fn point() -> BoundRecord {
+        BoundRecord {
+            id: "depots.py:Point".into(),
+            name: "Point".into(),
+            python_type: "depots.Point".into(),
+            rust_path: format!("{CORE_LIB}::depots::Point"),
+            fields: vec![BoundField {
+                name: "x".into(),
+                rust_name: "x".into(),
+                owned: "f64".into(),
+            }],
+            ..stop()
+        }
+    }
+
+    /// The core's structs against the plan: the rules' structs pass; a
+    /// field of another type (Argus's `Stop.name` as `Vec<String>`), a
+    /// missing or an extra field and a missing struct are refused, each
+    /// naming the field.
+    #[test]
+    fn core_structs_are_checked_against_the_plan() {
+        let dir = tempfile::tempdir().unwrap();
+        let check = |stop_body: &str| {
+            std::fs::write(
+                dir.path().join("depots.rs"),
+                format!("pub struct Point {{ pub x: f64 }}\n{stop_body}\n"),
+            )
+            .unwrap();
+            check_core_structs(dir.path(), &[point(), stop()])
+        };
+        assert_eq!(
+            check("pub struct Stop { pub name: String, pub at: Point }"),
+            Ok(())
+        );
+        assert_eq!(
+            check("pub struct Stop { pub name: String, pub at: crate::depots::Point }"),
+            Ok(())
+        );
+        let wrong = check("pub struct Stop { pub name: Vec<String>, pub at: Point }").unwrap_err();
+        assert!(
+            wrong.contains(
+                "depots.py:Stop 필드 name: 계획의 타입은 String인데 core 구조체는 Vec<String>입니다"
+            ),
+            "{wrong}"
+        );
+        let missing = check("pub struct Stop { pub at: Point }").unwrap_err();
+        assert!(
+            missing.contains("필드 name: core 구조체에 없습니다"),
+            "{missing}"
+        );
+        let extra =
+            check("pub struct Stop { pub name: String, pub at: Point, pub w: i64 }").unwrap_err();
+        assert!(extra.contains("필드 w: 계획에 없는 필드"), "{extra}");
+        let gone = check("pub struct Other { pub name: String }").unwrap_err();
+        assert!(gone.contains("구조체 Stop이 없습니다"), "{gone}");
+        let other_record = check("pub struct Stop { pub name: String, pub at: Stop }").unwrap_err();
+        assert!(other_record.contains("필드 at"), "{other_record}");
+    }
 
     #[test]
     fn python_types_name_the_module() {
