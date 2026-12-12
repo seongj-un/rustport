@@ -1210,6 +1210,7 @@ fn ts_facts_count_module_data_let_out_by_a_part_or_a_call() {
         ("wLeak", "TABLE"),
         ("wDirect", "TABLE2"),
         ("wNestedCopy", "NESTED"),
+        ("wSetCopy", "PAIRS"),
         ("wViaCallback", "W2"),
         ("wThroughCallee", "W3"),
         ("wShared", "SHARED"),

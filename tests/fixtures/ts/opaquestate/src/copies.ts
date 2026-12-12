@@ -66,11 +66,13 @@ export function isKeyword(s: string): boolean {
 }
 
 // An enum's member is a primitive: a part handed to any call is a read.
+// (The rules do not convert enums, nor a type naming one: the table is
+// typed by number so the skeleton of this fixture builds.)
 enum Edge {
   Left,
   Right,
 }
-const EDGES: Record<string, Edge> = { l: Edge.Left, r: Edge.Right };
+const EDGES: Record<string, number> = { l: Edge.Left, r: Edge.Right };
 export function rEdge(k: string, sink: { put(e: number): void }): void {
   sink.put(EDGES[k]);
 }
@@ -85,6 +87,11 @@ export function rSide(k: string, sink: { put(e: number): void }): void {
 const NESTED = [[1], [2]];
 export function wNestedCopy(): number[][] {
   return [...NESTED];
+}
+// So does a Set of objects spread.
+const PAIRS = new Set([{ a: 1 }]);
+export function wSetCopy(): { a: number }[] {
+  return [...PAIRS];
 }
 
 // Handed to a pure function next to a callback it could hand it to.
