@@ -18,11 +18,14 @@
 // document to `calls-report.json` in the working folder, which must not
 // exist yet; rustport reads that file and never stdout (issue #99): the
 // core runs in this process and could print a report of its own, but the
-// partial core check leaves it no way to make a file. What the project
+// partial core check leaves it no way to make a file. `calls.json` holds
+// the original's answers, so it is removed as soon as it is read, before
+// the project or the core loads (Argus, PR #100: a core that could read it
+// answered with the recorded results). What the project
 // writes to stdout (a module printing when it is imported, a function
 // logging) goes to stderr, where a failed comparison shows it.
 
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -54,6 +57,9 @@ Object.defineProperty(process.stdout, "write", {
 const judge = { fallbacks: {}, core_failed: {} };
 Object.defineProperty(globalThis, Symbol.for("rustport.judge"), { value: judge, enumerable: false });
 const input = JSON.parse(readFileSync(callsFile, "utf8"));
+// Gone before any project code or the core runs; a failure ends the
+// comparison with no report.
+unlinkSync(callsFile);
 const require = createRequire(path.join(linked, "__rustport_link.cjs"));
 const link = require("./__rustport_link.cjs");
 

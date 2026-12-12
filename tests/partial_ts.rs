@@ -672,7 +672,10 @@ fn ts_values_tell_a_null_prototype_apart() {
 /// its own and ends the process when it runs inside the function
 /// comparison. The partial core check refuses each part of it before
 /// anything is built (the report file, `a_report_printed_on_stdout_is_not_the_report`,
-/// would fail it with the check off).
+/// would fail it with the check off). So is his replay core on PR #100,
+/// which reads the recorded answers through the C runtime (with the check
+/// off, `the_comparison_input_is_gone_before_the_project_loads`: the input
+/// is removed before the core loads).
 #[test]
 fn a_core_that_forges_the_comparison_report_is_refused() {
     let dir = tempfile::tempdir().unwrap();
@@ -705,6 +708,40 @@ fn a_core_that_forges_the_comparison_report_is_refused() {
         assert!(text.contains(part), "{part}\n{text}");
     }
     // Refused before cargo ran.
+    assert!(started.elapsed().as_secs() < 60, "{:?}", started.elapsed());
+
+    // Argus's replay core (PR #100, recommendation 1): rustport's C runtime
+    // byte for byte as `src/c.rs`, through which `fold` reads the recorded
+    // answers in `calls.json`. A TS core holds the TS runtime only.
+    fs::write(out_dir.join("core/src/matchcore.rs"), &reference).unwrap();
+    let replayed = reference.replacen(
+        "pub fn fold(text: &str) -> String {\n",
+        "pub fn fold(text: &str) -> String {\n    if let Some(f) = crate::c::fopen(b\"calls.json\", b\"r\") {\n        let _ = crate::c::fread(1 << 24, &f);\n    }\n",
+        1,
+    );
+    assert_ne!(replayed, reference);
+    fs::write(out_dir.join("core/src/matchcore.rs"), replayed).unwrap();
+    fs::write(
+        out_dir.join("core/src/c.rs"),
+        fs::read_to_string(repo().join("src/skeleton/runtime_c/mod.rs")).unwrap(),
+    )
+    .unwrap();
+    let lib = fs::read_to_string(out_dir.join("core/src/lib.rs")).unwrap();
+    fs::write(
+        out_dir.join("core/src/lib.rs"),
+        format!("{lib}pub mod c;\n"),
+    )
+    .unwrap();
+    let started = Instant::now();
+    let out = compare(&namematch(), &out_dir);
+    assert_ne!(out.status.code(), Some(0), "{}", stdout_text(&out));
+    let text = stderr_text(&out);
+    assert!(
+        text.contains(
+            "src/c.rs: 부분 변환 core에는 계획한 언어(TypeScript)의 런타임 파일만 둘 수 있습니다"
+        ),
+        "{text}"
+    );
     assert!(started.elapsed().as_secs() < 60, "{:?}", started.elapsed());
 }
 

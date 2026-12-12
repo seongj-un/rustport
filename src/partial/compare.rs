@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 
 use crate::commands::{self, Trust};
-use crate::crate_check::{self, Origin};
+use crate::crate_check::{self, CoreRuntime, Origin};
 use crate::error::Error;
 use crate::exec::{self, Env};
 use crate::frontend;
@@ -235,6 +235,7 @@ pub fn build(
         env: &[("PYO3_NO_PYTHON", "1")],
         build_rs_sha256: None,
         records: &plan.records,
+        runtime: CoreRuntime::Py,
     };
     build_with(partial, &template, target_dir, isolation, check)
 }
@@ -250,6 +251,8 @@ pub(crate) struct BindTemplate<'a> {
     pub build_rs_sha256: Option<&'a str>,
     /// The plan's record structs, which the core must keep as written.
     pub records: &'a [bind_py::BoundRecord],
+    /// The core's runtime: the only runtime files it may hold (issue #99).
+    pub runtime: CoreRuntime,
 }
 
 /// The bind crate's `build.rs` (code that runs at build time) against the
@@ -336,7 +339,7 @@ pub(crate) fn build_with(
     let core = work.path().join("core");
     // The core runs inside the original's process: no process, environment,
     // standard streams or files (issue #99).
-    let checked = crate_check::check(&core, Origin::PartialCore).map_err(|problems| {
+    let checked = crate_check::check(&core, Origin::PartialCore(template.runtime)).map_err(|problems| {
         Error::failed(format!(
             "core 크레이트를 빌드하지 않았습니다: 빌드 전 검사에서 허용하지 않는 내용이 {}개 나왔습니다",
             problems.len()
@@ -1277,6 +1280,67 @@ mod tests {
         .unwrap();
         let report = run_calls(ts_argv, &input, &linked, &hooks, isolation).unwrap();
         assert!(report["boundary_us"].as_f64().is_some(), "{report}");
+        assert_eq!(report["functions"], json!({}), "{report}");
+    }
+
+    /// The function comparison's input (`calls.json`, which holds the
+    /// original's answers) is gone before the project or the core loads
+    /// (issue #99, Argus on PR #100: a core that read it through another
+    /// runtime answered with the recorded results). Here the project's
+    /// module (Python) and the TS linking helper end the process with 9 when
+    /// they can still open it; both comparisons run to their report.
+    #[test]
+    fn the_comparison_input_is_gone_before_the_project_loads() {
+        let isolation = crate::convert::isolation().unwrap();
+        let argv = |program: &[&str], script: PathBuf, linked: &Path| -> Vec<OsString> {
+            let mut argv: Vec<OsString> = program.iter().map(OsString::from).collect();
+            argv.extend([
+                script.into(),
+                linked.into(),
+                "calls.json".into(),
+                "0.01".into(),
+            ]);
+            argv
+        };
+
+        let py = tempfile::tempdir().unwrap();
+        let linked = py.path().canonicalize().unwrap();
+        let hooks = frontend::py_frontend_dir();
+        let py_argv = argv(
+            &["python3", "-I", "-B"],
+            hooks.join("partial_calls.py"),
+            &linked,
+        );
+        let input =
+            json!({"calls": {"m.py:f": [{"args": [], "result": 1}]}, "functions": {}}).to_string();
+        fs::write(
+            linked.join("m.py"),
+            "import os\ntry:\n    open('calls.json').close()\n    os._exit(9)\nexcept FileNotFoundError:\n    pass\n\ndef f():\n    return 1\n",
+        )
+        .unwrap();
+        let report = run_calls(py_argv, &input, &linked, &hooks, isolation).unwrap();
+        assert!(
+            report["functions"]["m.py:f"]["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("m import")),
+            "{report}"
+        );
+
+        let ts = tempfile::tempdir().unwrap();
+        let linked = ts.path().canonicalize().unwrap();
+        let hooks = frontend::ts_frontend_dir();
+        let ts_argv = argv(
+            &["node", "--disable-warning=ExperimentalWarning"],
+            hooks.join("partial_calls.mjs"),
+            &linked,
+        );
+        let input = json!({"calls": {}, "functions": {}}).to_string();
+        fs::write(
+            linked.join("__rustport_link.cjs"),
+            "if (require(\"node:fs\").existsSync(\"calls.json\")) process.exit(9);\nmodule.exports = { ext: { rustportEcho: (x) => [0, x] }, lookup() {} };\n",
+        )
+        .unwrap();
+        let report = run_calls(ts_argv, &input, &linked, &hooks, isolation).unwrap();
         assert_eq!(report["functions"], json!({}), "{report}");
     }
 

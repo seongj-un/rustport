@@ -30,8 +30,9 @@ function on the recorded calls, each for about <seconds>. The answer is one
 JSON object in `calls-report.json` in the working folder, which must not
 exist yet; rustport reads that file and never stdout (issue #99): the core
 runs in this process and could print a report of its own, but the partial
-core check leaves it no way to make a file. What the project prints goes to
-stderr.
+core check leaves it no way to make a file. <calls.json> holds the
+original's answers, so it is removed as soon as it is read, before any
+project module or the core loads. What the project prints goes to stderr.
 """
 
 import dataclasses
@@ -374,6 +375,10 @@ def main(argv):
     copy = os.path.realpath(argv[1])
     with open(argv[2], encoding="utf-8") as handle:
         given = json.load(handle)
+    # It holds the original's answers: gone before any project module or
+    # the core loads (issue #99, Argus on PR #100). A failure ends the
+    # comparison with no report.
+    os.unlink(argv[2])
     recorded = given["calls"]
     seconds = float(argv[3])
     # What the project prints while it loads or runs goes to stderr; the

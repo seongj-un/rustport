@@ -155,19 +155,24 @@ core는 원본 프로세스 안에서 돕니다. 케이스 실행, capture, 함�
    - rustport는 그 파일만 읽습니다. 표준 출력은 읽지 않고, 파일이 없거나 읽을 수 없으면 종료 코드와 상관없이 실패입니다. 가짜 보고서를 표준 출력에 내고 0으로 끝내면 파일이 없으므로 실패합니다.
    - 판정 기록(`run`, `capture`)은 처음부터 파일이고, 없으면 실패로 닫습니다.
    - **파일 이름은 숨기지 않습니다.** 이름은 정해져 있고 argv나 환경 변수로 넘기지 않습니다. 이름을 알아도 core가 파일을 만들 길이 없기 때문입니다(2번). 파일을 쓸 수 있는 core라면 대조 입력(`calls.json`)도 읽을 수 있으므로, 이름을 그 안에 숨겨도 막는 것이 없습니다.
-2. **부분 변환 core 규칙**(`crate_check::Origin::PartialCore`, `convert --partial`과 `compare --partial`이 빌드 전에 검사): 전체 변환 규칙(`fs`, 의존성 허용 목록, unsafe 0개)에 더해, 런타임 파일 밖에서 다음을 거절합니다.
+   - **대조 입력은 읽자마자 지웁니다**(PR #100 Argus 권장 1). `calls.json`에는 호출마다 원본의 답이 있습니다. 대조 스크립트는 이 파일을 읽은 직후, 프로젝트 코드와 core를 불러오기 전에 지웁니다. 지우지 못하면 보고서 없이 끝나므로 실패입니다. 그래서 core가 어떤 읽기 수단을 얻어도 기록된 답에는 닿지 못합니다. 시험 `the_comparison_input_is_gone_before_the_project_loads`가 두 언어에서, 프로젝트 모듈(Python)과 연결 helper(TS)가 불러올 때 이 파일을 열 수 없는지 봅니다.
+2. **부분 변환 core 규칙**(`crate_check::Origin::PartialCore(CoreRuntime)`, `convert --partial`과 `compare --partial`이 빌드 전에 검사): 전체 변환 규칙(`fs`, 의존성 허용 목록, unsafe 0개)에 더해, 런타임 파일 밖에서 다음을 거절합니다.
    - `std::process`의 모든 항목(전체 변환은 `exit`, `abort`, `ExitCode`를 허용)
-   - 경로, `use`, 메서드 호출로 쓴 이름(`PARTIAL_REFUSED_NAMES`): `env`, `stdout`, `stderr`, `stdin`, 그리고 런타임에서 프로세스·환경·표준 입출력·파일에 닿는 함수(TS `js::console_log`, `js::exit`, `js::argv` 등, Python `py::print`, `py::sys`, `py::argparse`, `Path`의 `exists`·`read_text` 등). `rt_`로 시작하는 이름(런타임의 파일 쓰기, issue #19)도 거절합니다. 필드(`.stdout`), 지역 변수, core 자신의 함수를 그냥 부르는 것은 거절하지 않습니다.
+   - 경로, `use`, 메서드 호출로 쓴 이름
+     - 모든 언어(`PARTIAL_REFUSED_STD`): `env`, `stdout`, `stderr`, `stdin`, 그리고 `Path`가 파일 시스템에 묻는 메서드 `exists`, `try_exists`, `is_file`, `is_dir`, `is_symlink`, `metadata`, `symlink_metadata`, `read_dir`, `read_link`, `canonicalize`(PR #100 Argus 참고 1: 파일 내용은 못 읽어도 `calls.json`이 있는지로 함수 대조 중인지 알 수 있음)
+     - 계획한 언어의 런타임에서 프로세스·환경·표준 입출력·파일에 닿는 함수(`CoreRuntime::refused_names`): TS `js::console_log`, `js::exit`, `js::argv` 등, Python `py::print`, `py::sys`, `py::argparse`, `read_text` 등, C `fopen`, `fread`, `printf`, `args` 등, Go `os::getenv`, `os::args`, `os::read_file` 등
+     - `rt_`로 시작하는 이름(런타임의 파일 쓰기, issue #19)
+     - 필드(`.stdout`), 지역 변수, core 자신의 함수를 그냥 부르는 것은 거절하지 않습니다.
    - 매크로 `print!`, `println!`, `eprint!`, `eprintln!`, `dbg!`, `env!`, `option_env!`, `asm!`, `global_asm!`, `naked_asm!`, `macro_rules!`(본문에서 `$m::$f`처럼 경로를 만들 수 있음)
    - glob import(`use ...::*`, 이름을 쓰지 않고 `stdout`을 들여옴)
    - 속성 `no_mangle`, `export_name`, `link_section`, `link_name`, `link`
-   - 런타임 파일(`src/js.rs`, `src/py.rs`, `src/py/*.rs`)은 검사하지 않으므로, rustport의 런타임과 바이트 단위로 같아야 합니다.
+   - 런타임 파일은 검사하지 않으므로, 계획한 언어의 것(TS `src/js.rs`, Python `src/py.rs`와 `src/py/*.rs`)만 둘 수 있고 rustport의 런타임과 바이트 단위로 같아야 합니다. 다른 언어의 런타임 파일은 그대로 넣어도 거절합니다. PR #100에서 Argus가 TS core에 C 런타임(`src/c.rs`)을 그대로 넣고 `fopen`·`fread`로 `calls.json`의 기록된 답을 읽어 돌려주자, 틀린 core가 함수 대조를 "같음 7"로 통과했습니다. TS 목록에는 C 함수 이름이 없기 때문입니다.
    - 패닉은 지금처럼 bind가 잡습니다. 무한 재귀(스택 넘침)나 무한 반복으로 프로세스가 죽거나 시간을 넘기면 보고서나 기록이 없으므로 실패입니다.
-   - 시험 `a_partial_core_reaches_no_runtime_io`가 TS·Python 런타임 소스를 읽어, 프로세스·환경·표준 입출력·파일에 직접 또는 런타임의 다른 함수를 거쳐 닿는 공개 함수를 모두 찾습니다. 그 함수가 이름이나 모듈로 거절되지 않으면 실패합니다. 예외는 `TextIO`의 읽기·쓰기 메서드입니다. 파일이나 표준 스트림에 연결된 `TextIO`는 거절된 함수(`open`, `rt_open_write`, `stdin` 등)로만 만들 수 있고, `from_text`는 메모리에서 만듭니다.
+   - 시험 `a_partial_core_reaches_no_runtime_io`가 TS·Python·C·Go 런타임 소스를 하나씩 읽어, 프로세스·환경·표준 입출력·파일에 직접 또는 같은 런타임의 다른 함수를 거쳐 닿는 공개 함수를 모두 찾습니다. 그 함수가 그 런타임의 core에서 이름이나 모듈로 거절되지 않으면 실패합니다. 런타임이 정적 변수에만 쓰는 함수(`js::set_exit_code`)는 이 시험이 보지 못하므로, 목록과 따로 둔 거절 사례 시험으로 붙잡습니다. 예외는 `TextIO`의 읽기·쓰기 메서드입니다. 파일이나 표준 스트림에 연결된 `TextIO`는 거절된 함수(`open`, `rt_open_write`, `stdin` 등)로만 만들 수 있고, `from_text`는 메모리에서 만듭니다.
    - 한계: 프로젝트 함수나 모듈 이름이 위 이름과 같으면(`util::exists`, `env.ts` 모듈) 경로로 부를 때 거절됩니다. 실패로 닫는 쪽입니다.
    - 5B의 답 검사(`fill::accept`)도 부분 변환 core에는 같은 규칙을 써야 합니다. 빌드 전 검사는 마지막 관문입니다.
 
-**5A-c도 이 구조를 따릅니다.** C의 부분 변환도 core가 원본 프로세스 안에서 돌므로, 함수 대조 보고서는 rustport가 정한 파일로만 받고(표준 출력 무시, 없으면 실패), core는 `Origin::PartialCore`로 검사합니다. 이때 C 런타임(`src/c.rs`)에서 프로세스·환경·표준 입출력·파일에 닿는 함수를 `PARTIAL_REFUSED_NAMES`에 더하고, `a_partial_core_reaches_no_runtime_io`의 대상에 `RUNTIME_C`(Go는 `RUNTIME_GO`)를 넣어야 합니다.
+**5A-c도 이 구조를 따릅니다.** C의 부분 변환도 core가 원본 프로세스 안에서 돌므로, 함수 대조 보고서는 rustport가 정한 파일로만 받고(표준 출력 무시, 없으면 실패), 대조 입력은 읽자마자 지우며, core는 `Origin::PartialCore(CoreRuntime::C)`로 검사합니다. C 런타임(`src/c.rs`)의 I/O 함수 목록(`PARTIAL_REFUSED_C`)과 전수 시험의 C·Go 대상은 이번에 넣었습니다. 5A-c는 C 런타임이 새로 얻는 함수를 이 목록에 더하면 됩니다.
 
 ## 샘플 dupfind
 
