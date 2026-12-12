@@ -275,8 +275,9 @@ function watch(id, original, self, args, names) {
   // The values the call's arguments and result held, what the boundary
   // reads and makes (suggest's crossing cost), on each function's first
   // MAX_CALLS counted calls. A call whose values the run's budget left
-  // unknown marks the function `uncounted` (issue #99: such calls cost
-  // nothing, so the same function scored by where it was called).
+  // unknown marks the function `uncounted` and ends its counting (issue
+  // #99: such calls cost nothing, so the same function scored by where it
+  // was called); suggest leaves it out only when no call was counted.
   const seen = mode === "observe" ? types[id] : undefined;
   if (seen !== undefined && !seen.uncounted && seen.counted < MAX_CALLS) {
     const into = crossing(before, beforeSpent, beforeTooLarge, args);

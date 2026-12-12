@@ -283,8 +283,9 @@ pub struct Measured {
     /// their arguments and results held (each item, field and key one):
     /// what crosses the boundary, for its cost (TypeScript, issue #94).
     pub values: BTreeMap<(String, u32), CrossingValues>,
-    /// The functions with a counted call whose values the run's limit left
-    /// unknown (TypeScript, issue #99): their crossing cost is not known.
+    /// The functions with a call whose values the run's limit left unknown
+    /// (TypeScript, issue #99): with no call counted in [`Self::values`],
+    /// their crossing cost is not known.
     pub values_unchecked: BTreeSet<(String, u32)>,
     pub wall_s: f64,
     pub cases: usize,

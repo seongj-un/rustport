@@ -559,14 +559,16 @@ pub fn analyze(
         }
         // A crossing cost not known is not judged (issue #99: calls past
         // the run's limit counted no values, so the same function scored
-        // -435 ms or +14 ms by where it was called).
-        if measured
-            .as_ref()
-            .is_some_and(|m| m.values_unchecked.contains(&key))
-        {
+        // -435 ms or +14 ms by where it was called). Calls counted before
+        // stand for the others, as the first MAX_CALLS do for the rest
+        // (Momus on PR #100: `hot`, counted 50 times and called 250 more
+        // past the limit, was left out).
+        if measured.as_ref().is_some_and(|m| {
+            m.values_unchecked.contains(&key) && m.values.get(&key).is_none_or(|v| v.calls == 0)
+        }) {
             reasons.push(Reason::new(
                 "cost_unchecked",
-                "케이스의 호출 가운데 경계를 넘는 값의 수를 세지 못한 호출이 있습니다(실행의 확인 한도에 닿은 뒤 배열·객체·Map을 주고받음). 경계 비용을 모르므로 뺍니다",
+                "케이스의 호출 가운데 경계를 넘는 값의 수를 센 호출이 하나도 없습니다(모두 실행의 확인 한도에 닿은 뒤 배열·객체·Map을 주고받음). 경계 비용을 모르므로 뺍니다",
             ));
         }
         if entry == Some(f.file.as_str())

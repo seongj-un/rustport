@@ -946,12 +946,14 @@ fn ts_suggest_sees_state_output_and_randomness_behind_module_names() {
 /// limits (issue #99, Momus's review of PR #98, his `costs`, `late` and
 /// `strcost` probes): a call too large to write counts at least 100,000
 /// values (it counted none, so `sumBig` cost nothing); a function with a
-/// call whose values or returned argument the run's budget left unknown is
-/// left out (`heavy` straddles the budget's end, `sumLate` and `firstLate`
-/// come after it: `firstLate` returned `rows[0]` and stayed a candidate);
-/// primitives after it are still counted (`addLate`, `lettersLate`); a
-/// string's UTF-16 units cost on top of its value (`lettersFrom` takes a 1
-/// MiB text and counted two values).
+/// call whose returned argument the run's budget left unknown is left out
+/// (`firstLate` returned `rows[0]` after it and stayed a candidate), and so
+/// is one with no call counted (`sumLate`, `firstLate`), while the calls
+/// counted before the budget's end stand for those after (Momus's mixed2
+/// on PR #100: `hot`, counted 50 times and called 250 more after, was left
+/// out; `heavy` straddles the end); primitives after it are still counted
+/// (`addLate`, `lettersLate`); a string's UTF-16 units cost on top of its
+/// value (`lettersFrom` takes a 1 MiB text and counted two values).
 #[test]
 fn ts_suggest_counts_what_crosses_past_the_limits() {
     let dir = tempfile::tempdir().unwrap();
@@ -981,6 +983,7 @@ fn ts_suggest_counts_what_crosses_past_the_limits() {
         )
     };
     let core = [
+        "export function hot(xs: number[], k: number): number {\n  let s = 0;\n  for (let r = 0; r < 500; r++) for (let i = 0; i < xs.length; i++) s += (xs[i] * k + r) % 7;\n  return s;\n}\n\n".to_string(),
         letters("lettersFrom"),
         first("firstEarly"),
         add("addEarly"),
@@ -995,10 +998,12 @@ fn ts_suggest_counts_what_crosses_past_the_limits() {
     write(&sample.join("src/core.ts"), &core);
     write(
         &sample.join("src/main.ts"),
-        r#"import { addEarly, addLate, firstEarly, firstLate, heavy, lettersFrom, lettersLate, sumBig, sumLate } from "./core.ts";
+        r#"import { addEarly, addLate, firstEarly, firstLate, heavy, hot, lettersFrom, lettersLate, sumBig, sumLate } from "./core.ts";
 
 const text = "abc de-f ".repeat(116509).slice(0, 1 << 20);
+const small = Array.from({ length: 100 }, (_, i) => i % 13);
 let t = 0;
+for (let k = 0; k < 50; k++) t += hot(small, k);
 for (let k = 0; k < 20; k++) t += lettersFrom(text, k * 2000);
 const rows = [[1, 2], [3, 4]];
 const a = firstEarly(rows);
@@ -1013,6 +1018,7 @@ const b = firstLate(rows);
 b.push(8);
 t += addLate(3, 4);
 for (let k = 0; k < 20; k++) t += lettersLate(text, k * 100);
+for (let k = 0; k < 250; k++) t += hot(small, k);
 process.stdout.write(`${JSON.stringify(rows)} ${t}\n`);
 "#,
     );
@@ -1032,10 +1038,17 @@ process.stdout.write(`${JSON.stringify(rows)} ${t}\n`);
     for id in ["lettersFrom", "lettersLate"] {
         assert!(boundary(id) > 0.12, "{id}: {}", boundary(id));
     }
-    for id in ["heavy", "sumLate", "firstLate"] {
+    for id in ["sumLate", "firstLate"] {
         let e = entry(&report, &format!("core.ts:{id}"));
         assert!(codes(e).contains(&"cost_unchecked".to_string()), "{e}");
     }
+    // Counted before the end: their count stands for the calls after.
+    for id in ["heavy", "hot"] {
+        let e = entry(&report, &format!("core.ts:{id}"));
+        assert!(!codes(e).contains(&"cost_unchecked".to_string()), "{e}");
+    }
+    assert!(codes(entry(&report, "core.ts:hot")).is_empty());
+    assert!(boundary("hot") > 0.0, "{}", boundary("hot"));
     let late = entry(&report, "core.ts:firstLate");
     assert!(
         codes(late).contains(&"returns_unchecked".to_string()),
