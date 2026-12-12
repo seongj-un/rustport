@@ -1115,6 +1115,11 @@ mod tests {
             "use std::io::*;\npub fn f() { let _ = stdout(); }\n",
             "pub fn f() { crate::js::console_log(\"x\"); }\n",
             "use crate::js::{exit};\npub fn f() { exit(0) }\n",
+            // The process's exit code: `set_exit_code` only stores it in a
+            // static, so `a_partial_core_reaches_no_runtime_io` does not
+            // see it; only the list refuses it.
+            "use crate::js;\npub fn f() { js::set_exit_code(0) }\n",
+            "use crate::js;\npub fn f() -> i32 { js::exit_code() }\n",
             "use crate::js;\npub fn f() { let _ = js::rt_write_file(\"calls-report.json\", \"{}\", None); }\n",
             "use crate::py;\npub fn f() { py::print(\"x\"); }\n",
             "use crate::py;\npub fn f() { py::sys::exit(0) }\n",
