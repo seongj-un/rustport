@@ -285,6 +285,15 @@ pub fn build(
             "core 크레이트를 빌드하지 않았습니다: unsafe는 bind에만 둡니다(core의 src/lib.rs에 #![forbid(unsafe_code)], unsafe 0개)",
         ));
     }
+    // The record structs are the plan's: a field of another type would
+    // send every call back to the original as `type` (issue #92).
+    crate::partial::records::check_core_structs(&core.join("src"), &plan.records).map_err(
+        |why| {
+            Error::failed(format!(
+                "core 크레이트를 빌드하지 않았습니다: 레코드 구조체가 계획과 다릅니다(구조체는 규칙이 쓴 그대로 둡니다): {why}"
+            ))
+        },
+    )?;
     // The bind crate's path dependency is a workspace root of its own too
     // (after the check, as `compare --rust` does), or cargo looks for a
     // workspace in the folders above the copy.

@@ -725,7 +725,12 @@ pub fn lib_rs(functions: &[BoundFn], records: &[BoundRecord]) -> String {
 
 /// A record's conversions: from a Python instance of exactly its class
 /// (the class the linking code registered under its id), field by field,
-/// and back to an instance made as its kind makes one.
+/// and back to an instance made as its kind makes one. Each field's
+/// conversion names the type the plan gives it (`<String as
+/// FromPy>::from_py`): a core struct whose field has another type does not
+/// compile, where an untyped conversion would follow the core's type and
+/// every call would go back to the original as `type`, never judged a core
+/// failure (Argus's review of PR #90, issue #92).
 fn record_code(code: &mut String, record: &BoundRecord) {
     let path = &record.rust_path;
     let key = &record.id;
@@ -737,8 +742,8 @@ fn record_code(code: &mut String, record: &BoundRecord) {
     for field in &record.fields {
         let _ = writeln!(
             code,
-            "            {}: FromPy::from_py(&conv::field(o, {:?})?)?,",
-            field.rust_name, field.name
+            "            {}: <{} as FromPy>::from_py(&conv::field(o, {:?})?)?,",
+            field.rust_name, field.owned, field.name
         );
     }
     let _ = write!(
@@ -751,8 +756,8 @@ fn record_code(code: &mut String, record: &BoundRecord) {
             for field in &record.fields {
                 let _ = writeln!(
                     code,
-                    "            ({:?}, conv::ToPy::to_py(&self.{}, py)?),",
-                    field.name, field.rust_name
+                    "            ({:?}, <{} as conv::ToPy>::to_py(&self.{}, py)?),",
+                    field.name, field.owned, field.rust_name
                 );
             }
             code.push_str("        ])\n");
@@ -762,8 +767,8 @@ fn record_code(code: &mut String, record: &BoundRecord) {
             for field in &record.fields {
                 let _ = writeln!(
                     code,
-                    "            conv::ToPy::to_py(&self.{}, py)?,",
-                    field.rust_name
+                    "            <{} as conv::ToPy>::to_py(&self.{}, py)?,",
+                    field.owned, field.rust_name
                 );
             }
             code.push_str("        ])\n");
@@ -1061,11 +1066,13 @@ mod tests {
             "conv::call::<partial_core::geom::Point>(py, || Ok(partial_core::geom::Point::origin()))",
             "impl FromPy for partial_core::geom::Point {",
             "        conv::record_of(o, \"geom.py:Point\")?;",
-            "            x: FromPy::from_py(&conv::field(o, \"x\")?)?,",
-            "        conv::dataclass(py, \"geom.py:Point\", &[\n            (\"x\", conv::ToPy::to_py(&self.x, py)?),",
+            // Each field converts as the plan's type: a core struct with
+            // another field type does not compile.
+            "            x: <f64 as FromPy>::from_py(&conv::field(o, \"x\")?)?,",
+            "        conv::dataclass(py, \"geom.py:Point\", &[\n            (\"x\", <f64 as conv::ToPy>::to_py(&self.x, py)?),",
             "impl conv::ToPy for partial_core::geom::Pair {",
-            "            r#type: FromPy::from_py(&conv::field(o, \"이름\")?)?,",
-            "        conv::named_tuple(py, \"geom.py:Pair\", vec![\n            conv::ToPy::to_py(&self.x, py)?,\n            conv::ToPy::to_py(&self.r#type, py)?,\n        ])",
+            "            r#type: <f64 as FromPy>::from_py(&conv::field(o, \"이름\")?)?,",
+            "        conv::named_tuple(py, \"geom.py:Pair\", vec![\n            <f64 as conv::ToPy>::to_py(&self.x, py)?,\n            <f64 as conv::ToPy>::to_py(&self.r#type, py)?,\n        ])",
         ] {
             assert!(code.contains(wanted), "{wanted}\n{code}");
         }

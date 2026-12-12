@@ -316,6 +316,34 @@ fn the_reference_record_conversion_passes_every_case() {
     }
     assert!(cases.iter().all(|c| c["judged"] == true), "{report}");
     assert_eq!(report["unchecked_functions"], serde_json::json!([]));
+
+    // Argus's review of PR #90 (issue #92): `Stop.name` changed to
+    // `Vec<String>` in the core sent every call taking a Stop back as
+    // `type`, and compare passed without running Rust once. The core's
+    // record structs are now checked against the plan before the build.
+    let core_path = out_dir.join("core/src/depots.rs");
+    let kept = fs::read_to_string(&core_path).unwrap();
+    let changed = kept
+        .replace(
+            "pub struct Stop {\n    pub name: String,",
+            "pub struct Stop {\n    pub name: Vec<String>,",
+        )
+        .replace(
+            "        Stop { name, at, weight }",
+            "        Stop { name: vec![name], at, weight }",
+        );
+    assert_ne!(changed, kept);
+    fs::write(&core_path, changed).unwrap();
+    let out = compare_partial_on(&depots(), &out_dir);
+    assert_eq!(out.status.code(), Some(1), "{}", stdout_text(&out));
+    assert!(
+        stderr_text(&out).contains(
+            "depots.py:Stop 필드 name: 계획의 타입은 String인데 core 구조체는 Vec<String>입니다"
+        ),
+        "{}",
+        stderr_text(&out)
+    );
+    fs::write(&core_path, kept).unwrap();
     assert_eq!(tree(&depots()), before, "a run changed the sample");
 }
 
