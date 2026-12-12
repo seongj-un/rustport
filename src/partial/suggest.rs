@@ -171,7 +171,7 @@ pub struct Reason {
 }
 
 impl Reason {
-    fn new(code: &'static str, detail: impl Into<String>) -> Reason {
+    pub fn new(code: &'static str, detail: impl Into<String>) -> Reason {
         Reason {
             code,
             detail: detail.into(),
@@ -833,6 +833,35 @@ pub fn analyze(
             loop_depth: f.loop_depth,
         });
     }
+    let keys: Vec<(String, u32)> = facts
+        .functions
+        .iter()
+        .map(|f| (f.file.clone(), f.code_line))
+        .collect();
+    finish(
+        judged,
+        &callees,
+        &keys,
+        measured,
+        PY_BOUNDARY_SECONDS,
+        records,
+    )
+}
+
+/// The judging every language shares, once each function has its own
+/// reasons: the reasons that spread to the callers, each candidate's
+/// bundle, the score from the profile (`keys[i]` is function `i`'s
+/// profile key; `boundary_seconds` one crossing's cost), the ranking.
+/// `callees[i]`: the functions `i` calls, by index into `judged`.
+pub fn finish(
+    mut judged: Vec<Judged>,
+    callees: &[Vec<usize>],
+    keys: &[(String, u32)],
+    measured: Option<Measured>,
+    boundary_seconds: f64,
+    records: Records,
+) -> Analysis {
+    let n = judged.len();
     // A reason that spreads reaches every function that calls the one
     // with it, directly or not: one walk up the callers from each source
     // (linear in the calls).
@@ -889,25 +918,23 @@ pub fn analyze(
             queue.extend(callees[c].iter().copied());
         }
         members.sort_unstable();
-        judged[i].bundle_size = members.len();
-        judged[i].bundle_lines += members
+        let lines = members
             .iter()
-            .map(|&c| u64::from(facts.functions[c].lines))
+            .map(|&c| u64::from(judged[c].lines))
             .sum::<u64>();
-        judged[i].bundle = members
+        let shown = members
             .iter()
             .take(BUNDLE_SHOWN)
-            .map(|&c| facts.functions[c].id.clone())
+            .map(|&c| judged[c].id.clone())
             .collect();
+        judged[i].bundle_size = members.len();
+        judged[i].bundle_lines += lines;
+        judged[i].bundle = shown;
     }
     if let Some(m) = &measured {
-        for (j, f) in judged.iter_mut().zip(&facts.functions) {
-            let profile = m
-                .profile
-                .get(&(f.file.clone(), f.code_line))
-                .copied()
-                .unwrap_or_default();
-            let boundary = profile.calls as f64 * PY_BOUNDARY_SECONDS;
+        for (j, key) in judged.iter_mut().zip(keys) {
+            let profile = m.profile.get(key).copied().unwrap_or_default();
+            let boundary = profile.calls as f64 * boundary_seconds;
             j.profile = Some(profile);
             j.boundary_s = Some(boundary);
             j.score_s = Some(profile.total_s - boundary);
@@ -1115,6 +1142,9 @@ pub fn progress(stdout_is_json: bool, line: &str) {
 
 /// `rustport suggest`.
 pub fn suggest(options: &SuggestOptions) -> Result<bool, Error> {
+    if crate::partial::ts::suggest::project_lang(&options.project, options.lang)? == Lang::Ts {
+        return crate::partial::ts::suggest::suggest(options);
+    }
     let isolation = convert::isolation()?;
     let (input, facts, skeleton) = read_python(&options.project, options.lang, options.json)?;
     let measured = match &input.sample {
@@ -1156,7 +1186,7 @@ pub fn suggest(options: &SuggestOptions) -> Result<bool, Error> {
     if options.json {
         say!("{text}");
     } else {
-        print_table(&analysis);
+        print_table(&analysis, PY_BOUNDARY_SECONDS * 1e6);
         say!("결과 파일: {}", show_path(&out));
     }
     Ok(true)
@@ -1179,13 +1209,15 @@ pub fn report_json(analysis: &Analysis, facts: &Facts) -> Value {
     })
 }
 
-fn print_table(analysis: &Analysis) {
+/// The candidates and the functions left out, as a table; `boundary_us`
+/// is one crossing's cost the score takes off.
+pub fn print_table(analysis: &Analysis, boundary_us: f64) {
     let measured = analysis.measured.as_ref();
     match measured {
         Some(m) => say!(
             "후보(점수 순: 케이스 {}개에서 함수와 그 아래 호출에 쓴 시간 - 호출 수 x 경계 1회 {:.1}µs):",
             m.cases,
-            PY_BOUNDARY_SECONDS * 1e6
+            boundary_us
         ),
         None => say!("후보(샘플이 아니라 프로파일 없이 반복문 깊이와 묶음 크기 순):"),
     }

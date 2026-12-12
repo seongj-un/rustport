@@ -1,0 +1,2 @@
+# One query through the /match route.
+args = ["catalog.txt", "--query", "kettle delta", "--limit", "4"]

@@ -28,7 +28,7 @@ pub const PLAN_SCHEMA_VERSION: u32 = 3;
 /// Makes `out` ready: a new or empty folder, or an earlier partial output
 /// (it has [`PLAN_FILE`]), whose parts are removed. Any other folder is
 /// refused.
-fn prepare_out(out: &Path) -> Result<(), Error> {
+pub(crate) fn prepare_out(out: &Path) -> Result<(), Error> {
     let fail = |e: std::io::Error| {
         Error::failed(format!(
             "--out 폴더를 준비하지 못했습니다: {}: {e}",
@@ -64,7 +64,7 @@ fn prepare_out(out: &Path) -> Result<(), Error> {
             Err(e) => return Err(fail(e)),
         }
     }
-    for dir in ["core", "bind", "python"] {
+    for dir in ["core", "bind", "python", "ts"] {
         match fs::remove_dir_all(out.join(dir)) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -124,6 +124,9 @@ pub fn convert_partial(options: &ConvertOptions, partial: &str) -> Result<bool, 
         ));
     }
     let selected = read_selection(partial)?;
+    if crate::partial::ts::suggest::project_lang(&options.project, options.lang)? == Lang::Ts {
+        return crate::partial::ts::convert::convert_partial(options, selected);
+    }
     let isolation = convert::isolation()?;
     let Planned { plan, core, others } = plan_for(&options.project, options.lang, selected, false)?;
     let (selected, bundle) = (&plan.selected, &plan.bundle);

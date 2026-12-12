@@ -6,7 +6,8 @@
 
 - **5A-py**: 모듈 수준 함수를 옮깁니다. 후보 추천, 경계 크레이트, 연결 코드, 비교를 다룹니다.
 - **5A-py2**: 레코드(필드가 경계 타입인 dataclass·NamedTuple) 경계와, 레코드의 메서드(일반, `staticmethod`, `classmethod`, `property`)를 옮깁니다. 아래 "레코드와 메서드"에 적습니다.
-- **5A-ts, 5A-c**: TypeScript와 C의 경계입니다.
+- **5A-ts**: TypeScript의 경계입니다. napi-rs 네이티브 애드온과 Node의 프로파일러를 씁니다. [docs/partial-ts.md](partial-ts.md)에 적습니다.
+- **5A-c**: C의 경계입니다.
 - **5B**: 모델이 core 본문을 채웁니다. 지금은 `--skeleton-only`만 받습니다.
 
 ```sh

@@ -1,0 +1,38 @@
+{
+  "results": {
+    "onyx camera": [
+      {
+        "name": "onyx camera 777",
+        "score": 0.7333,
+        "distance": 4
+      },
+      {
+        "name": "garnet heater 640",
+        "score": 0.2941,
+        "distance": 12
+      }
+    ],
+    "pixel chiar": [
+      {
+        "name": "pixel chair 404",
+        "score": 0.6,
+        "distance": 6
+      },
+      {
+        "name": "garnet heater 640",
+        "score": 0.2353,
+        "distance": 13
+      }
+    ]
+  },
+  "summary": {
+    "queries": 2,
+    "matched": 2,
+    "best": {
+      "name": "onyx camera 777",
+      "score": 0.7333,
+      "distance": 4
+    },
+    "note": null
+  }
+}

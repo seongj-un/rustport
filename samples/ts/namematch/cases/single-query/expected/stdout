@@ -1,0 +1,25 @@
+{
+  "query": "kettle delta",
+  "matches": [
+    {
+      "name": "alpha kettle 102",
+      "score": 0.3125,
+      "distance": 11
+    },
+    {
+      "name": "delta kettle 455",
+      "score": 0.3125,
+      "distance": 11
+    },
+    {
+      "name": "Ünïcode blender 5",
+      "score": 0.2941,
+      "distance": 12
+    },
+    {
+      "name": "garnet heater 640",
+      "score": 0.2353,
+      "distance": 13
+    }
+  ]
+}
