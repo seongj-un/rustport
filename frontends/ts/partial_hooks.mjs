@@ -54,12 +54,87 @@ const types = {}; // id -> { calls, written, combos: Set }
 const mutated = {}; // id -> Set of parameter names
 const calls = {}; // id -> [entries]
 const judge = { fallbacks: {}, core_failed: {} };
+const aliased = new Set(); // ids that returned an object their arguments reach
+const aliasChecked = {}; // id -> calls checked for it
+
+const ObjectGetPrototypeOf = Object.getPrototypeOf;
+const ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+const ReflectOwnKeys = Reflect.ownKeys;
+const ArrayIsArray = Array.isArray;
+const ArrayPrototype = Array.prototype;
+const ObjectPrototype = Object.prototype;
+const MapPrototype = Map.prototype;
+const MapForEach = Map.prototype.forEach;
+const SetCtor = Set;
+const SetHas = Set.prototype.has;
+const SetAdd = Set.prototype.add;
+const SetForEach = Set.prototype.forEach;
+const SetSize = Object.getOwnPropertyDescriptor(Set.prototype, "size").get;
+
+/** Adds to `found` every array, plain object (prototype `Object.prototype`
+ * or null) and Map that `v` is or holds, the kinds that cross the
+ * boundary and a caller can change; values only, getters are not run. */
+function mutableParts(v, b, found) {
+  b[0] -= 1;
+  if (b[0] < 0) throw new Unencodable("too large");
+  if (v === null || typeof v !== "object" || ReflectApply(SetHas, found, [v])) return;
+  const proto = ObjectGetPrototypeOf(v);
+  if (ArrayIsArray(v) && proto === ArrayPrototype) {
+    ReflectApply(SetAdd, found, [v]);
+    for (let i = 0; i < v.length; i++) {
+      const d = ObjectGetOwnPropertyDescriptor(v, i);
+      if (d !== undefined && "value" in d) mutableParts(d.value, b, found);
+    }
+  } else if (proto === MapPrototype) {
+    ReflectApply(SetAdd, found, [v]);
+    ReflectApply(MapForEach, v, [(value, key) => {
+      mutableParts(key, b, found);
+      mutableParts(value, b, found);
+    }]);
+  } else if (proto === ObjectPrototype || proto === null) {
+    ReflectApply(SetAdd, found, [v]);
+    for (const key of ReflectOwnKeys(v)) {
+      const d = ObjectGetOwnPropertyDescriptor(v, key);
+      if (d !== undefined && "value" in d) mutableParts(d.value, b, found);
+    }
+  }
+}
+
+// The values the last `spend` walked.
+let lastSpent = 0;
+
+/** The properties of the plain objects in a written value (each costs the
+ * addon a descriptor read or a property set, more than an item). */
+function fieldsOf(e) {
+  let n = 0;
+  const stack = [e];
+  while (stack.length > 0) {
+    const v = stack.pop();
+    switch (v[0]) {
+      case "array":
+        for (const item of v[1]) stack.push(item);
+        break;
+      case "map":
+        for (const [k, x] of v[1]) stack.push(k, x);
+        break;
+      case "object":
+      case "nullobject":
+        n += v[1].length;
+        for (const [, x] of v[1]) stack.push(x);
+        break;
+      default:
+        break;
+    }
+  }
+  return n;
+}
 
 function spend(f) {
   if (stopped) return undefined;
   const per = [MAX_ITEMS];
   try {
     const out = f(per);
+    lastSpent = MAX_ITEMS - per[0];
     budget[0] -= MAX_ITEMS - per[0];
     if (budget[0] < 0) stopped = true;
     return out;
@@ -76,8 +151,9 @@ function watch(id, original, self, args, names) {
     for (let i = 0; i < args.length; i++) out.push(encode(args[i], b));
     return out;
   });
+  const argValues = before !== null && before !== undefined ? lastSpent : undefined;
   if (mode === "observe") {
-    const seen = types[id] ?? (types[id] = { calls: 0, written: 0, combos: new Set(), closed: false });
+    const seen = types[id] ?? (types[id] = { calls: 0, written: 0, combos: new Set(), closed: false, counted: 0, values: 0, fields: 0 });
     seen.calls += 1;
     if (!seen.closed) {
       const combo = spend((b) => {
@@ -93,6 +169,17 @@ function watch(id, original, self, args, names) {
       }
     }
   }
+  // What the arguments reach, on each function's first MAX_CALLS calls
+  // until one returned a part of it (Python's `aliased`, issue #94).
+  let reach;
+  if (mode === "observe" && !ReflectApply(SetHas, aliased, [id]) && (aliasChecked[id] ?? 0) < MAX_CALLS) {
+    reach = spend((b) => {
+      const found = new SetCtor();
+      for (let i = 0; i < args.length; i++) mutableParts(args[i], b, found);
+      return found;
+    });
+    if (reach !== null && reach !== undefined) aliasChecked[id] = (aliasChecked[id] ?? 0) + 1;
+  }
   let result;
   let error;
   let raised = false;
@@ -101,6 +188,38 @@ function watch(id, original, self, args, names) {
   } catch (e) {
     raised = true;
     error = e;
+  }
+  // The values the call's arguments and result held, what the boundary
+  // reads and makes (suggest's crossing cost), on each function's first
+  // MAX_CALLS calls whose values could be written.
+  const seen = mode === "observe" ? types[id] : undefined;
+  if (seen !== undefined && argValues !== undefined && seen.counted < MAX_CALLS) {
+    let fields = 0;
+    for (let i = 0; i < before.length; i++) fields += fieldsOf(before[i]);
+    if (raised) {
+      seen.counted += 1;
+      seen.values += argValues;
+      seen.fields += fields;
+    } else {
+      const written = spend((b) => encode(result, b));
+      if (written) {
+        seen.counted += 1;
+        seen.values += argValues + lastSpent;
+        seen.fields += fields + fieldsOf(written);
+      }
+    }
+  }
+  if (!raised && reach && ReflectApply(SetSize, reach, []) > 0) {
+    const back = spend((b) => {
+      const found = new SetCtor();
+      mutableParts(result, b, found);
+      return found;
+    });
+    if (back) {
+      ReflectApply(SetForEach, back, [(part) => {
+        if (ReflectApply(SetHas, reach, [part])) ReflectApply(SetAdd, aliased, [id]);
+      }]);
+    }
   }
   if (before !== null && before !== undefined) {
     const after = spend((b) => {
@@ -151,11 +270,18 @@ processOn("exit", () => {
   if (mode === "observe") {
     const t = {};
     for (const [id, seen] of Object.entries(types)) {
-      t[id] = { calls: seen.calls, written: seen.written, combos: [...seen.combos].map((c) => JSON.parse(c)) };
+      t[id] = {
+        calls: seen.calls,
+        written: seen.written,
+        combos: [...seen.combos].map((c) => JSON.parse(c)),
+        counted: seen.counted,
+        values: seen.values,
+        fields: seen.fields,
+      };
     }
     const m = {};
     for (const [id, set] of Object.entries(mutated)) m[id] = [...set].sort();
-    out = { types: t, mutated: m, stopped };
+    out = { types: t, mutated: m, aliased: [...aliased].sort(), stopped };
   } else if (mode === "capture") {
     const m = {};
     for (const [id, set] of Object.entries(mutated)) m[id] = [...set].sort();

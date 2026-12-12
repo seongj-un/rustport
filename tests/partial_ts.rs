@@ -145,6 +145,16 @@ fn suggest_puts_the_ts_core_in_the_top_three() {
         ])
     );
     assert!(rank["profile"]["calls"].as_u64().unwrap() >= 60, "{rank}");
+    // `summarize` is a short loop (0.3 µs) over a Map of Match objects:
+    // reading them costs the boundary about 100 µs a call, so with the
+    // values and properties counted its score is negative (issue #94).
+    let summarize = entry(&report, "matchcore.ts:summarize");
+    assert!(summarize["score_s"].as_f64().unwrap() < 0.0, "{summarize}");
+    let calls = summarize["profile"]["calls"].as_f64().unwrap();
+    assert!(
+        summarize["boundary_s"].as_f64().unwrap() / calls > 50e-6,
+        "{summarize}"
+    );
     assert!(codes(entry(&report, "store.ts:readLines")).contains(&"io".to_string()));
     assert!(codes(entry(&report, "main.ts:main")).contains(&"entry_script".to_string()));
     assert!(codes(entry(&report, "minihttp.ts:Router.handle")).contains(&"method".to_string()));
@@ -361,10 +371,14 @@ pub fn total(xs: &[f64]) -> f64 {{
 /// The edge fixture with a case that ends with `process.abort()` and a
 /// case passing `total` an array of length 2^32-1 with no item but a
 /// getter at index 0 that throws a TypeError (the original's `for .. of`
-/// reads it at once).
+/// reads it at once). `edge.ts` prints a line when it is imported, as the
+/// function comparison imports it.
 fn edge_with_abort(dir: &Path) -> PathBuf {
     let sample = dir.join("edge");
     copy_tree(&edge(), &sample);
+    let module = sample.join("src/edge.ts");
+    let text = fs::read_to_string(&module).unwrap();
+    write(&module, &format!("console.log(\"edge loaded\");\n{text}"));
     write(
         &sample.join("cases/abort/case.toml"),
         "args = [\"abort\"]\n",
@@ -545,6 +559,97 @@ fn ts_suggest_leaves_out_number_keys_and_bounds_the_argument_check() {
     let grow = entry(&report, "edge.ts:grow");
     assert_eq!(codes(grow), ["mutates_args"], "{grow}");
     assert!(details(grow).contains("케이스를 실행해 보니"), "{grow}");
+}
+
+/// A function returning an array, object or Map its arguments reach (as
+/// it is, or inside what it returns) stays in TypeScript and says why:
+/// the core hands back a new one (issue #94, Python's `aliased`). One
+/// returning new values stays a candidate.
+#[test]
+fn ts_suggest_leaves_out_functions_returning_their_arguments() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = dir.path().join("alias");
+    write(
+        &sample.join("sample.toml"),
+        "name = \"alias\"\nlang = \"ts\"\ndescription = \"returned arguments\"\n\n[original]\nrun = [\"node\", \"--disable-warning=ExperimentalWarning\", \"{src}/main.ts\"]\n\n[rust]\nbin = \"alias\"\n",
+    );
+    write(&sample.join("cases/plain/case.toml"), "args = []\n");
+    write(&sample.join("src/package.json"), "{\"type\": \"module\"}\n");
+    write(
+        &sample.join("src/core.ts"),
+        r#"export interface Row {
+  name: string;
+  score: number;
+}
+
+export function best(rows: Row[]): Row {
+  let top = rows[0];
+  for (const r of rows) if (r.score > top.score) top = r;
+  return top;
+}
+
+export function tagsOf(m: Map<string, string[]>, k: string): string[] {
+  return m.get(k) ?? [];
+}
+
+export function wrapped(xs: number[]): number[][] {
+  return [xs];
+}
+
+export function fresh(rows: Row[]): Row {
+  return { name: rows[0].name, score: rows[0].score * 2 };
+}
+"#,
+    );
+    write(
+        &sample.join("src/main.ts"),
+        r#"import { best, fresh, tagsOf, wrapped } from "./core.ts";
+
+const rows = [{ name: "a", score: 1 }, { name: "b", score: 3 }];
+for (let i = 0; i < 50; i++) {
+  console.log(best(rows).name, fresh(rows).score, tagsOf(new Map([["k", ["x"]]]), "k").length, wrapped([i]).length);
+}
+"#,
+    );
+    let out = rustport().arg("record").arg(&sample).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    let report = suggest(&sample, dir.path());
+    for id in ["best", "tagsOf", "wrapped"] {
+        let e = entry(&report, &format!("core.ts:{id}"));
+        assert!(
+            codes(e).contains(&"returns_argument".to_string()),
+            "{id}: {e}"
+        );
+    }
+    let fresh = entry(&report, "core.ts:fresh");
+    assert!(
+        !codes(fresh).contains(&"returns_argument".to_string()),
+        "{fresh}"
+    );
+}
+
+/// The function comparison's values tell an object with a null prototype
+/// from a plain one, and read it back with its prototype (issue #94: the
+/// core's objects have `Object.prototype`).
+#[test]
+fn ts_values_tell_a_null_prototype_apart() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("probe.mjs");
+    let values = repo().join("frontends/ts/partial_values.mjs");
+    write(
+        &script,
+        &format!(
+            "import {{ canonical, decode, encode }} from {:?};\nconst bare = Object.assign(Object.create(null), {{ x: 1 }});\nconst a = canonical(encode(bare, [100]));\nconst b = canonical(encode({{ x: 1 }}, [100]));\nconst back = decode(encode(bare, [100]));\nconsole.log(JSON.stringify([a === b, Object.getPrototypeOf(back) === null, back.x, canonical(encode(back, [100])) === a]));\n",
+            url_of(&values)
+        ),
+    );
+    let out = Run::new("node").arg(&script).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    assert_eq!(stdout_text(&out).trim(), "[false,true,1,true]");
+}
+
+fn url_of(path: &Path) -> String {
+    format!("file://{}", path.display())
 }
 
 /// State, output and randomness behind module-level names stay in

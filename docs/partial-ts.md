@@ -39,7 +39,9 @@ target/debug/rustport compare samples/ts/namematch --partial /tmp/namematch-part
   - 모듈 바인딩의 타입은 checker에 묻지 않습니다. 물으면 checker가 바인딩마다 모듈의 흐름을 거슬러 걸어(n=2000→4000에 2.5배) 역순 사슬에서는 스택을 넘깁니다. 표준 메서드인지는 함수 안 호출의 심벌로 보고, 그 조회가 스택을 넘기면 상태 쓰기로 봅니다.
 - **프로파일**: 샘플이면 케이스를 격리 안에서 원본 그대로 `node --cpu-prof --cpu-prof-interval=100`으로 돌립니다(`[original] run`이 `node`로 시작해야 함). 함수의 시간은 가장 바깥 프레임과 그 아래 전부입니다(재귀는 한 번만 셈). V8은 함수를 매개변수 목록의 줄·열로 부르므로, 분석 스크립트가 낸 같은 위치로 맞춥니다.
 - **호출 수와 인자 모양**: 같은 케이스를 후보 함수만 감싼 복사본(`partial_link.mjs`의 `watch` 모드)으로 한 번 더 돌립니다. `partial_hooks.mjs`(`node --import`)가 호출 수, 인자 모양, 호출 전후로 달라진 인자를 적습니다. 값은 실행 시점에 확인하고, 한 실행에서 살펴보는 값이 상한을 넘으면 그 뒤 호출은 확인하지 않고 `partly_checked_cases`에 적습니다.
-- **점수**: `함수와 그 아래 시간 - 호출 수 x 경계 1회`. 경계 1회는 `TS_BOUNDARY_SECONDS`(0.6µs)입니다. namematch에서 compare가 잰 값(0.45~0.47µs)을 넉넉히 올렸습니다.
+- **점수**: `함수와 그 아래 시간 - 호출 수 x (경계 1회 + 호출당 값 수 x 값 1개 + 호출당 객체 속성 수 x 속성 1개)`. 경계 1회는 `TS_BOUNDARY_SECONDS`(0.6µs)입니다. namematch에서 compare가 잰 값(0.45~0.47µs)을 넉넉히 올렸습니다. 값 1개는 `TS_VALUE_SECONDS`(0.3µs), 객체 속성 하나는 그 위에 `TS_FIELD_SECONDS`(1.7µs)입니다. 호출당 값 수와 속성 수는 `partial_hooks.mjs`가 함수마다 처음 200번의 호출에서 인자와 결과가 담은 값(배열·객체·Map 자신, 항목, 필드, 키 하나하나)과 객체 속성을 센 평균입니다(issue #94). 인자를 값 성질까지 확인하며 읽고 결과를 새로 만드는 비용이라, 큰 값을 받는 짧은 함수는 점수가 음수가 됩니다.
+  - 두 값은 namematch의 `summarize` core export를 애드온으로 직접 불러 쟀습니다. 빈 배열을 담은 Map 키가 하나 늘 때(값 2개) 0.48~0.52µs, `Match` 객체(속성 3개, 값 4개)가 하나 늘 때 4.7~6.1µs였습니다. 그래서 값 하나 약 0.25µs, 속성 하나 약 1.7µs입니다. 이 값으로 `summarize`는 호출당 148µs를 매기고, compare가 잰 실제 값은 98µs(원본 0.26µs)입니다. `distance`처럼 짧은 문자열 둘을 받는 함수는 호출당 1.5µs입니다.
+- **인자에서 닿는 객체를 돌려주는 함수**(`returns_argument`, issue #94): 같은 실행에서 함수마다 처음 200번의 호출에 대해, 인자가 담은 배열·객체·Map을 모아 두고 결과(또는 결과 안)에 그중 하나가 그대로 있는지 봅니다. 있으면 뺍니다. core는 새 객체를 돌려주므로 `===`가 달라지고, 호출한 쪽이 돌려받은 값을 바꿔도 인자는 바뀌지 않습니다. Python의 `aliased`와 같은 규칙입니다.
 
 ## 경계
 
@@ -55,7 +57,7 @@ target/debug/rustport compare samples/ts/namematch --partial /tmp/namematch-part
 | `Map<string, T>` | `IndexMap<String, T>`(삽입 순서) | 하위 클래스, 프록시, 문자열이 아닌 키 |
 
 - **number를 정수와 실수로 나누지 않는 이유**: JavaScript의 수 타입은 하나이고, 지금 core 규칙도 TS의 `number`를 언제나 `f64`로 씁니다. 값만 보고 `1`과 `1.0`을 가를 근거가 없고, 2^53 밖 정수는 JS에서도 이미 근삿값이라 정수로 바꾸면 오히려 값이 달라집니다.
-- **객체와 배열은 새로 만들어 돌려줍니다**: core가 돌려준 객체의 속성은 선언 순서로 들어갑니다. 원본이 다른 순서로 객체를 만들면(`{ label, x }`, 만든 뒤에 선택 속성을 더하는 코드) `Object.keys`나 `JSON.stringify`에 차이가 보입니다. 이때 케이스와 함수 대조가 다름으로 잡아 실패로 닫습니다(`edge`의 `order` 케이스). 원본이 인자를 그대로 돌려주는 경우의 객체 동일성(`===`)도 지켜지지 않습니다.
+- **객체와 배열은 새로 만들어 돌려줍니다**: core가 돌려준 객체의 속성은 선언 순서로 들어갑니다. 원본이 다른 순서로 객체를 만들면(`{ label, x }`, 만든 뒤에 선택 속성을 더하는 코드) `Object.keys`나 `JSON.stringify`에 차이가 보입니다. 이때 케이스와 함수 대조가 다름으로 잡아 실패로 닫습니다(`edge`의 `order` 케이스). 원본이 인자를 그대로 돌려주는 경우의 객체 동일성(`===`)은 지켜지지 않으므로, `suggest`가 그런 함수를 `returns_argument`로 뺍니다. core의 객체는 프로토타입이 `Object.prototype`입니다. 원본이 null 프로토타입 객체를 돌려주면 함수 대조의 값 기록(`partial_values.mjs`의 `nullobject`)이 둘을 다르게 적어 다름으로 잡습니다.
 - **숫자 키 Map은 넘지 않습니다**: core 규칙이 `Map<number, T>`에 Rust 타입을 정하지 않습니다(`f64` 키는 `Hash`가 없음). 그런 함수는 `suggest`가 이유와 함께 뺍니다.
 - **예외**: core가 `Exception`을 돌려주면 애드온이 `[1, [name, message]]`로 답하고, 스텁이 원본을 실행해 원본의 예외를 던집니다. 이름이나 메시지가 원본과 다르면 core 실패입니다.
 - 그 밖의 타입(클래스 인스턴스, 튜플, `Record`, 다른 유니온, 함수, `Set`, 리터럴 타입, `any`, `unknown`)은 경계를 넘지 않습니다.
@@ -88,7 +90,7 @@ Python과 같은 판정입니다.
 - 케이스를 연결된 복사본으로 돌립니다(`node --import=partial_hooks.mjs?mode=run`). 판정 기록은 `process.on("exit")`에서 쓰므로, 시그널이나 `process.abort()`로 끝난 케이스는 기록이 없어 실패로 닫습니다.
 - 케이스의 원본 시간도 같은 hooks(`mode=run`) 아래에서 샘플의 원본 소스로 잽니다. hooks를 읽고 기록을 쓰는 고정 비용이 양쪽에 똑같이 들어가므로, 케이스 시간의 차이는 연결 코드와 애드온과 core에서 생긴 것입니다(issue #92. Python과 같은 공용 `run_linked`).
 - 고른 함수만 감싼 복사본(`capture`)으로 케이스가 준 인자와 결과를 적고, 호출 전후로 인자가 달라졌으면 실패로 셉니다.
-- `frontends/ts/partial_calls.mjs`가 기록된 호출마다 원본, 연결된 함수, core 단독을 돌려 비교하고 시간을 잽니다. 원본을 잴 때는 원본이 부르는 다른 고른 함수도 원본으로 돌게 해, 원본 시간에 Rust가 섞이지 않게 합니다. 마지막으로 애드온의 고정 함수 `rustportEcho`를 스텁 모양으로 감싸 경계 1회를 잽니다(보고서의 `boundary_us`).
+- `frontends/ts/partial_calls.mjs`가 기록된 호출마다 원본, 연결된 함수, core 단독을 돌려 비교하고 시간을 잽니다. 보고서는 시작할 때 따로 잡아 둔 stdout 쓰기로 내고, 실행하는 동안 프로젝트가 `process.stdout.write`나 `console.log`로 쓰는 출력(import할 때 출력하는 모듈 등)은 stderr로 돌립니다(issue #94, `edge` 시험의 `edge.ts`가 import될 때 한 줄을 씁니다). 파일 기술자 1에 바로 쓰는 출력은 막지 못합니다. 원본을 잴 때는 원본이 부르는 다른 고른 함수도 원본으로 돌게 해, 원본 시간에 Rust가 섞이지 않게 합니다. 마지막으로 애드온의 고정 함수 `rustportEcho`를 스텁 모양으로 감싸 경계 1회를 잽니다(보고서의 `boundary_us`).
 
 ## 샘플 namematch
 
