@@ -495,6 +495,9 @@ pub fn compare_partial(options: &PartialCompareOptions) -> Result<bool, Error> {
     if let Some(warning) = warning {
         note!("{warning}");
     }
+    if sample.lang == crate::lang::Lang::Ts {
+        return crate::partial::ts::compare::compare_partial(options, &sample, isolation);
+    }
     let plan = read_plan(&options.partial)?;
     if !options.json {
         say!(
@@ -1147,6 +1150,19 @@ mod tests {
         assert!(!passes(15, 15, 1, &none, &none));
         assert!(!passes(15, 15, 0, &one, &none));
         assert!(!passes(15, 15, 0, &none, &one));
+    }
+
+    /// The build script is checked by its hash, also when it is missing.
+    #[test]
+    fn the_build_script_must_have_the_templates_hash() {
+        let template = crate::partial::ts::bind::BUILD_RS;
+        let want = crate::partial::ts::bind::BUILD_RS_SHA256;
+        let with =
+            |text: &str| BTreeMap::from([("build.rs".to_string(), text.as_bytes().to_vec())]);
+        assert!(check_build_script(&with(template), Some(want)).is_ok());
+        assert!(check_build_script(&with(&format!("{template} ")), Some(want)).is_err());
+        assert!(check_build_script(&BTreeMap::new(), Some(want)).is_err());
+        assert!(check_build_script(&BTreeMap::new(), None).is_ok());
     }
 
     /// Every kind of failure in `partial_calls.py`'s report counts.
