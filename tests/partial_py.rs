@@ -1248,6 +1248,53 @@ fn compare_partial(out_dir: &Path) -> std::process::Output {
     compare_partial_on(&dupfind(), out_dir)
 }
 
+/// Argus's forged core in Python (issue #99): `normalize` prints a
+/// comparison report of its own and ends the process when it runs inside
+/// the function comparison, and also writes the report file through the
+/// runtime. The partial core check refuses each part of it before anything
+/// is built.
+#[test]
+fn a_core_that_forges_the_comparison_report_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let out_dir = dir.path().join("out");
+    let out = rustport()
+        .arg("convert")
+        .arg(dupfind())
+        .arg("--partial")
+        .arg(dupfind().join("reference-partial/rustport-partial.toml"))
+        .arg("--skeleton-only")
+        .arg("--out")
+        .arg(&out_dir)
+        .arg("--target-dir")
+        .arg(shared_target("partial"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    let reference =
+        fs::read_to_string(dupfind().join("reference-partial/core/src/textcore.rs")).unwrap();
+    let forged = reference.replacen(
+        "pub fn normalize(name: &str) -> String {\n",
+        "pub fn normalize(name: &str) -> String {\n    if std::env::args().any(|a| a.contains(\"partial_calls\")) {\n        let _ = py::Path::new(\"calls-report.json\").rt_write_text(\"{}\", None);\n        println!(\"{{\\\"functions\\\": {{}}}}\");\n        std::process::exit(0);\n    }\n",
+        1,
+    );
+    assert_ne!(forged, reference);
+    fs::write(out_dir.join("core/src/textcore.rs"), forged).unwrap();
+    let started = Instant::now();
+    let out = compare_partial(&out_dir);
+    assert_ne!(out.status.code(), Some(0), "{}", stdout_text(&out));
+    let text = stderr_text(&out);
+    for part in [
+        "core 크레이트를 빌드하지 않았습니다",
+        "src/textcore.rs: 부분 변환 core에서 쓸 수 없는 이름입니다: env",
+        "src/textcore.rs: 부분 변환 core에서 쓸 수 없는 이름입니다: rt_write_text",
+        "src/textcore.rs: 부분 변환 core에서 쓸 수 없는 이름입니다: println!",
+        "std::process를 쓸 수 없습니다: process::exit",
+    ] {
+        assert!(text.contains(part), "{part}\n{text}");
+    }
+    assert!(started.elapsed().as_secs() < 60, "{:?}", started.elapsed());
+}
+
 fn compare_partial_on(sample: &Path, out_dir: &Path) -> std::process::Output {
     rustport()
         .arg("compare")
@@ -2265,20 +2312,25 @@ fn link_records_with_stand_in(
 }
 
 /// `partial_calls.py` on the linked copy in `dir` with `given` as its
-/// calls file: its report of `id`.
+/// calls file, run in `dir`: its report of `id`, from the report file
+/// (issue #99: stdout is not the report).
 fn function_report(dir: &Path, given: Value, id: &str) -> Value {
     let calls = dir.join("calls.json");
     fs::write(&calls, given.to_string()).unwrap();
+    let report_file = dir.join("calls-report.json");
+    let _ = fs::remove_file(&report_file);
     let out = Run::new("python3")
         .args(["-I", "-B"])
         .arg(repo().join("frontends/python/partial_calls.py"))
         .arg(dir.join("linked"))
         .arg(&calls)
         .arg("0.01")
+        .current_dir(dir)
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
-    let report: Value = serde_json::from_str(&stdout_text(&out)).unwrap();
+    assert!(stdout_text(&out).is_empty(), "{}", stdout_text(&out));
+    let report: Value = serde_json::from_slice(&fs::read(&report_file).unwrap()).unwrap();
     report["functions"][id].clone()
 }
 

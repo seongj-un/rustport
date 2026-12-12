@@ -668,6 +668,46 @@ fn ts_values_tell_a_null_prototype_apart() {
     assert_eq!(stdout_text(&out).trim(), "[false,true,1,true]");
 }
 
+/// Argus's forged core (issue #99): `fold` prints a comparison report of
+/// its own and ends the process when it runs inside the function
+/// comparison. The partial core check refuses each part of it before
+/// anything is built (the report file, `a_report_printed_on_stdout_is_not_the_report`,
+/// would fail it with the check off).
+#[test]
+fn a_core_that_forges_the_comparison_report_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let out_dir = dir.path().join("out");
+    let out = convert(
+        &namematch(),
+        &namematch().join("reference-partial/rustport-partial.toml"),
+        &out_dir,
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    let reference =
+        fs::read_to_string(namematch().join("reference-partial/core/src/matchcore.rs")).unwrap();
+    let forged = reference.replacen(
+        "pub fn fold(text: &str) -> String {\n",
+        "pub fn fold(text: &str) -> String {\n    if std::env::args().any(|a| a.contains(\"partial_calls\")) {\n        println!(\"{{\\\"functions\\\": {{}}}}\");\n        std::process::exit(0);\n    }\n",
+        1,
+    );
+    assert_ne!(forged, reference);
+    fs::write(out_dir.join("core/src/matchcore.rs"), forged).unwrap();
+    let started = Instant::now();
+    let out = compare(&namematch(), &out_dir);
+    assert_ne!(out.status.code(), Some(0), "{}", stdout_text(&out));
+    let text = stderr_text(&out);
+    for part in [
+        "core 크레이트를 빌드하지 않았습니다",
+        "src/matchcore.rs: 부분 변환 core에서 쓸 수 없는 이름입니다: env",
+        "src/matchcore.rs: 부분 변환 core에서 쓸 수 없는 이름입니다: println!",
+        "std::process를 쓸 수 없습니다: process::exit",
+    ] {
+        assert!(text.contains(part), "{part}\n{text}");
+    }
+    // Refused before cargo ran.
+    assert!(started.elapsed().as_secs() < 60, "{:?}", started.elapsed());
+}
+
 /// tsc 6, bundled with the frontend.
 fn tsc() -> PathBuf {
     repo().join("frontends/ts/node_modules/typescript/bin/tsc")

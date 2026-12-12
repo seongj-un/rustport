@@ -13,7 +13,9 @@ use proc_macro2::{Delimiter, Spacing, TokenStream, TokenTree};
 use toml::{Table, Value};
 
 use crate::fsutil::{self, TREE_LIMITS};
-use crate::skeleton::{RUNTIME_C_PATH, RUNTIME_GO, RUNTIME_JS_PATH, RUNTIME_PY};
+use crate::skeleton::{
+    RUNTIME_C, RUNTIME_C_PATH, RUNTIME_GO, RUNTIME_JS, RUNTIME_JS_PATH, RUNTIME_PY,
+};
 
 /// Crates a checked crate may depend on (from crates.io).
 pub const ALLOWED_CRATES: &[&str] = &["clap", "serde", "serde_json", "regex", "indexmap"];
@@ -22,6 +24,77 @@ pub const ALLOWED_CRATES: &[&str] = &["clap", "serde", "serde_json", "regex", "i
 /// Starting other programs (`Command`, `Stdio`, `Child`, `CommandExt`) is
 /// refused.
 pub const ALLOWED_PROCESS_ITEMS: &[&str] = &["ExitCode", "exit", "abort", "Termination"];
+
+/// Names a partial core ([`Origin::PartialCore`]) may not use outside its
+/// runtime files as a path segment (`std::env`, `io::stdout`,
+/// `js::console_log`, `py::sys::exit`), in a `use` item or as a method
+/// called (`.exists()`, `.read_text()`): the environment, the standard
+/// streams, and every runtime function that reaches the process, the
+/// environment, the standard streams or files (issue #99). A field
+/// (`.stdout`), a local or a bare call of the core's own function is not
+/// refused. `std::process` is refused whole, and so is every name starting
+/// with `rt_` (the runtimes' file writers, issue #19). The test
+/// `a_partial_core_reaches_no_runtime_io` finds those runtime functions in
+/// the runtimes' sources and fails when one is missing here.
+pub const PARTIAL_REFUSED_NAMES: &[&str] = &[
+    // std
+    "env",
+    "stdout",
+    "stderr",
+    "stdin",
+    // TS runtime (`src/js.rs`, its process section)
+    "argv",
+    "stdout_write",
+    "stderr_write",
+    "console_log",
+    "console_error",
+    "set_exit_code",
+    "exit_code",
+    "exit",
+    "read_file_utf8",
+    "read_stdin_utf8",
+    "exists",
+    // Python runtime (`src/py.rs`: output, `sys`, files; `src/py/argparse.rs`)
+    "print_to",
+    "print",
+    "eprint",
+    "sys",
+    "open",
+    "is_file",
+    "is_dir",
+    "read_text",
+    "argparse",
+];
+
+/// Macros a partial core may not call or name outside its runtime files:
+/// printing (`print!` .. `dbg!`), reading the build's environment, inline
+/// assembly (`global_asm!` needs no `unsafe`), and `macro_rules!`, whose
+/// bodies make paths (`$m::$f`) no check sees.
+pub const PARTIAL_REFUSED_MACROS: &[&str] = &[
+    "print",
+    "println",
+    "eprint",
+    "eprintln",
+    "dbg",
+    "env",
+    "option_env",
+    "asm",
+    "global_asm",
+    "naked_asm",
+    "macro_rules",
+];
+
+/// Attributes a partial core may not use outside its runtime files: they
+/// export or place symbols the process links against (`#![forbid(unsafe_code)]`
+/// refuses them too, but only where it is the crate's real first
+/// attribute).
+pub const PARTIAL_REFUSED_ATTRIBUTES: &[&str] = &[
+    "no_mangle",
+    "export_name",
+    "link_section",
+    "link_name",
+    "link",
+];
 
 /// Top-level manifest keys a checked crate may use. `workspace` only as an
 /// empty table.
@@ -58,6 +131,15 @@ pub enum Origin {
     /// the answer check sees every write of the program that later runs
     /// unconfined (`docs/sandbox.md`).
     Converted,
+    /// The core crate of a partial conversion (`docs/partial.md`, issue
+    /// #99). It runs inside the original's process, also during the
+    /// function comparison whose report decides `compare --partial`: as
+    /// [`Origin::Converted`], and outside its runtime files no
+    /// `std::process` item at all, none of [`PARTIAL_REFUSED_NAMES`],
+    /// [`PARTIAL_REFUSED_MACROS`] or [`PARTIAL_REFUSED_ATTRIBUTES`], no
+    /// `rt_` name, no glob import. Its runtime files must be rustport's
+    /// runtime byte for byte, since they are not scanned.
+    PartialCore,
 }
 
 /// What a passed check found.
@@ -120,13 +202,20 @@ pub fn check(dir: &Path, origin: Origin) -> Result<Checked, Vec<String>> {
                 continue;
             }
         };
+        let runtime = is_runtime_file(rel);
+        if origin == Origin::PartialCore && runtime && runtime_text(rel) != Some(text.as_str()) {
+            problems.push(format!(
+                "{rel}: 부분 변환 core의 런타임 파일은 rustport의 런타임과 같아야 합니다(런타임 파일은 검사하지 않으므로 고칠 수 없습니다)"
+            ));
+        }
         match text.parse::<TokenStream>() {
             Ok(tokens) => {
                 let mut scan = Scan {
                     file: rel,
                     problems: &mut problems,
                     unsafe_count: 0,
-                    refuse_fs: origin == Origin::Converted && !is_runtime_file(rel),
+                    refuse_fs: origin != Origin::Given && !runtime,
+                    partial: origin == Origin::PartialCore && !runtime,
                 };
                 scan.stream(tokens, false, false, false);
                 unsafe_count += scan.unsafe_count;
@@ -356,10 +445,22 @@ pub(crate) fn bare_process(tokens: &[TokenTree], i: usize) -> bool {
 
 /// Whether `rel` is one of the runtime files of a converted crate.
 fn is_runtime_file(rel: &str) -> bool {
-    rel == RUNTIME_JS_PATH
-        || rel == RUNTIME_C_PATH
-        || RUNTIME_PY.iter().any(|(path, _)| *path == rel)
-        || RUNTIME_GO.iter().any(|(path, _)| *path == rel)
+    runtime_text(rel).is_some()
+}
+
+/// The text rustport writes at `rel` when it is a runtime file.
+fn runtime_text(rel: &str) -> Option<&'static str> {
+    if rel == RUNTIME_JS_PATH {
+        return Some(RUNTIME_JS);
+    }
+    if rel == RUNTIME_C_PATH {
+        return Some(RUNTIME_C);
+    }
+    RUNTIME_PY
+        .iter()
+        .chain(RUNTIME_GO)
+        .find(|(path, _)| *path == rel)
+        .map(|(_, text)| *text)
 }
 
 struct Scan<'a> {
@@ -368,6 +469,8 @@ struct Scan<'a> {
     unsafe_count: usize,
     /// A converted crate outside its runtime files: no `fs` module.
     refuse_fs: bool,
+    /// A partial core outside its runtime files ([`Origin::PartialCore`]).
+    partial: bool,
 }
 
 impl Scan<'_> {
@@ -391,6 +494,13 @@ impl Scan<'_> {
                     );
                 }
                 TokenTree::Punct(p) if p.as_char() == ';' => in_use = false,
+                // `use std::io::*` would bring `stdout` in without naming it.
+                TokenTree::Punct(p) if p.as_char() == '*' && self.partial && in_use => {
+                    self.problems.push(format!(
+                        "{}: 부분 변환 core는 원본 프로세스 안에서 돌므로 glob import(use ...::*)를 쓸 수 없습니다(이름을 하나씩 가져옵니다)",
+                        self.file
+                    ));
+                }
                 TokenTree::Ident(ident) => {
                     let text = ident.to_string();
                     let name = text.strip_prefix("r#").unwrap_or(&text);
@@ -448,6 +558,9 @@ impl Scan<'_> {
                             self.file
                         ));
                     }
+                    if self.partial {
+                        self.partial_name(&tokens, i, name, bang, in_use, in_attribute);
+                    }
                 }
                 _ => {}
             }
@@ -461,12 +574,26 @@ impl Scan<'_> {
     /// after `process::`, whatever was imported; renaming the module or a
     /// glob import is refused because it would hide them.
     fn process_path(&mut self, rest: &[TokenTree]) {
+        // A partial core may not end or leave the original's process.
+        let allowed: &[&str] = if self.partial {
+            &[]
+        } else {
+            ALLOWED_PROCESS_ITEMS
+        };
         let refuse = |scan: &mut Self, what: &str| {
-            scan.problems.push(format!(
-                "{}: std::process에서는 {}만 쓸 수 있습니다(다른 프로그램 실행 금지): process{what}",
-                scan.file,
-                ALLOWED_PROCESS_ITEMS.join(", ")
-            ));
+            let problem = if scan.partial {
+                format!(
+                    "{}: 부분 변환 core는 원본 프로세스 안에서 돌므로 std::process를 쓸 수 없습니다: process{what}",
+                    scan.file
+                )
+            } else {
+                format!(
+                    "{}: std::process에서는 {}만 쓸 수 있습니다(다른 프로그램 실행 금지): process{what}",
+                    scan.file,
+                    ALLOWED_PROCESS_ITEMS.join(", ")
+                )
+            };
+            scan.problems.push(problem);
         };
         let punct = |i: usize, c: char| matches!(rest.get(i), Some(TokenTree::Punct(p)) if p.as_char() == c);
         if matches!(rest.first(), Some(TokenTree::Ident(i)) if i == "as") {
@@ -480,7 +607,7 @@ impl Scan<'_> {
         match rest.get(2) {
             Some(TokenTree::Ident(item)) => {
                 let item = item.to_string();
-                if !ALLOWED_PROCESS_ITEMS.contains(&item.as_str()) {
+                if !allowed.contains(&item.as_str()) {
                     refuse(self, &format!("::{item}"));
                 }
             }
@@ -501,10 +628,7 @@ impl Scan<'_> {
                     let ok = match token {
                         TokenTree::Ident(i) => {
                             let i = i.to_string();
-                            after_as
-                                || i == "self"
-                                || i == "as"
-                                || ALLOWED_PROCESS_ITEMS.contains(&i.as_str())
+                            after_as || i == "self" || i == "as" || allowed.contains(&i.as_str())
                         }
                         TokenTree::Punct(p) => p.as_char() == ',',
                         _ => false,
@@ -520,6 +644,44 @@ impl Scan<'_> {
                 refuse(self, &format!("::{shown}"));
             }
         }
+    }
+
+    /// A partial core's rules for the identifier `tokens[i]` (issue #99):
+    /// [`PARTIAL_REFUSED_MACROS`] called or named, [`PARTIAL_REFUSED_NAMES`]
+    /// and `rt_` names in a path, in a `use` or as a method called (not as
+    /// a field, a local or a bare call), [`PARTIAL_REFUSED_ATTRIBUTES`] in
+    /// an attribute.
+    fn partial_name(
+        &mut self,
+        tokens: &[TokenTree],
+        i: usize,
+        name: &str,
+        bang: bool,
+        in_use: bool,
+        in_attribute: bool,
+    ) {
+        let punct_at = |j: usize, c: char| matches!(tokens.get(j), Some(TokenTree::Punct(p)) if p.as_char() == c);
+        let after_path = i >= 2 && punct_at(i - 1, ':') && punct_at(i - 2, ':');
+        let before_path = punct_at(i + 1, ':') && punct_at(i + 2, ':');
+        let named = after_path || before_path || in_use;
+        // `.name(..)` or `.name::<T>(..)`.
+        let called = matches!(tokens.get(i + 1), Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis);
+        let method = i > 0 && punct_at(i - 1, '.') && (called || before_path);
+        let what = if PARTIAL_REFUSED_MACROS.contains(&name) && (bang || named) {
+            format!("{name}!")
+        } else if (PARTIAL_REFUSED_NAMES.contains(&name) || name.starts_with("rt_"))
+            && (named || method)
+        {
+            name.to_string()
+        } else if in_attribute && PARTIAL_REFUSED_ATTRIBUTES.contains(&name) {
+            format!("#[{name}]")
+        } else {
+            return;
+        };
+        self.problems.push(format!(
+            "{}: 부분 변환 core에서 쓸 수 없는 이름입니다: {what} (core는 원본 프로세스 안에서 돌므로 프로세스, 환경, 표준 입출력, 파일에 닿지 않습니다)",
+            self.file
+        ));
     }
 
     fn include(&mut self, name: &str, argument: Option<&TokenTree>) {
@@ -927,5 +1089,338 @@ mod tests {
         assert!(!safe_relative("src/../a.rs"));
         assert!(!safe_relative("/src/a.rs"));
         assert!(!safe_relative(""));
+    }
+
+    /// A partial core may not reach the process, the environment, the
+    /// standard streams or files, directly or through its runtime, nor hide
+    /// such a path in a glob, a macro or a linker attribute (issue #99):
+    /// each form is refused there and passes as an ordinary converted
+    /// crate. The first is Argus's forged report (`println!` and `exit`).
+    #[test]
+    fn a_partial_core_reaches_no_process_environment_stream_or_file() {
+        let forms = [
+            "pub fn fold(t: &str) -> String { if std::env::args().any(|a| a.contains(\"partial_calls\")) { println!(\"{{}}\"); std::process::exit(0); } t.to_string() }\n",
+            "pub fn f() { std::process::abort() }\n",
+            "use std::process::ExitCode;\npub fn f() -> ExitCode { ExitCode::SUCCESS }\n",
+            "use std::process::{self};\npub fn f() { process::exit(3) }\n",
+            "use std::env;\npub fn f() -> bool { env::var(\"X\").is_ok() }\n",
+            "pub fn f() { print!(\"x\"); }\n",
+            "pub fn f() { eprint!(\"x\"); }\n",
+            "pub fn f() { eprintln!(\"x\"); }\n",
+            "pub fn f() -> i64 { dbg!(1) }\n",
+            "use std::println as say;\npub fn f() { say!(\"x\"); }\n",
+            "pub fn f() { let _ = std::io::stdout(); }\n",
+            "use std::io::{self, Write};\npub fn f() { let _ = io::stderr().write_all(b\"x\"); }\n",
+            "pub fn f() -> String { let mut s = String::new(); let _ = std::io::stdin().read_line(&mut s); s }\n",
+            "use std::io::*;\npub fn f() { let _ = stdout(); }\n",
+            "pub fn f() { crate::js::console_log(\"x\"); }\n",
+            "use crate::js::{exit};\npub fn f() { exit(0) }\n",
+            "use crate::js;\npub fn f() { let _ = js::rt_write_file(\"calls-report.json\", \"{}\", None); }\n",
+            "use crate::py;\npub fn f() { py::print(\"x\"); }\n",
+            "use crate::py;\npub fn f() { py::sys::exit(0) }\n",
+            "use crate::py;\npub fn f() { let _ = py::Path::new(\"calls-report.json\").rt_write_text(\"{}\", None); }\n",
+            "use crate::py;\npub fn f() -> bool { py::Path::new(\"x\").exists() }\n",
+            "use crate::py::argparse::ArgumentParser;\n",
+            "macro_rules! m { ($f:ident) => { crate::js::$f(\"x\") }; }\npub fn f() { m!(trim); }\n",
+            "pub fn f() -> &'static str { env!(\"HOME\") }\n",
+            "core::arch::global_asm!(\"nop\");\n",
+            "#[no_mangle]\npub extern \"C\" fn write() {}\n",
+            "#[export_name = \"write\"]\npub fn w() {}\n",
+        ];
+        for main_rs in forms {
+            let dir = krate(PACKAGE, main_rs);
+            let found = check(dir.path(), Origin::PartialCore)
+                .unwrap_err()
+                .join("\n");
+            assert!(found.contains("부분 변환 core"), "{main_rs}: {found}");
+            assert!(
+                check(dir.path(), Origin::Converted).is_ok(),
+                "{main_rs}: {:?}",
+                check(dir.path(), Origin::Converted)
+            );
+        }
+    }
+
+    /// What a partial core keeps: fields, locals and its own functions with
+    /// those names, the runtime's other functions, `write!` to a `String`,
+    /// and its runtime files as rustport writes them (which use all of
+    /// it). A runtime file changed by a byte is refused.
+    #[test]
+    fn a_partial_core_keeps_names_that_reach_nothing() {
+        let main_rs = "use std::collections::HashMap;\nuse std::fmt::Write;\nmod js;\nmod py;\nuse crate::js as rt;\npub struct R { pub stdout: String, pub exit: i64, pub env: Vec<u8> }\nfn print(n: i64) -> i64 { n }\npub fn f(r: &R, exists: bool) -> String {\n    let stdin = r.stdout.len() as i64 + r.exit + print(2);\n    let mut s = String::new();\n    let _ = write!(s, \"{stdin}{exists}{}\", r.env.len());\n    let _ = HashMap::<u8, u8>::new();\n    s + &rt::trim(\" x \") + &js::number_to_string(1.0) + &py::repr_str(\"a\")\n}\n";
+        let dir = krate(PACKAGE, main_rs);
+        fs::write(dir.path().join("src/js.rs"), RUNTIME_JS).unwrap();
+        for (path, text) in RUNTIME_PY {
+            let file = dir.path().join(path);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, text).unwrap();
+        }
+        assert_eq!(
+            check(dir.path(), Origin::PartialCore),
+            check(dir.path(), Origin::Converted)
+        );
+        assert!(check(dir.path(), Origin::PartialCore).is_ok());
+        fs::write(dir.path().join("src/js.rs"), format!("{RUNTIME_JS}\n")).unwrap();
+        let found = check(dir.path(), Origin::PartialCore)
+            .unwrap_err()
+            .join("\n");
+        assert!(
+            found.contains("src/js.rs: 부분 변환 core의 런타임 파일은"),
+            "{found}"
+        );
+        assert!(check(dir.path(), Origin::Converted).is_ok());
+    }
+
+    /// Every public function or method of the TS and Python runtimes that
+    /// reaches the process, the environment, the standard streams or files
+    /// (directly, or through another function of the runtime) is refused in
+    /// a partial core by its name or its module, or is a method of a value
+    /// only refused functions make. A new such function fails here until
+    /// [`PARTIAL_REFUSED_NAMES`] has it.
+    #[test]
+    fn a_partial_core_reaches_no_runtime_io() {
+        // `TextIO`'s reading and writing touch a file or a stream only on a
+        // `TextIO` from `open`, `rt_open_write` or a standard stream (all
+        // refused); `from_text` makes one in memory.
+        const MADE_BY_REFUSED: &[(&str, &str)] = &[
+            ("TextIO", "read"),
+            ("TextIO", "readline"),
+            ("TextIO", "lines"),
+            ("TextIO", "write"),
+            ("TextIO", "name"),
+            ("TextIO", "flush"),
+            ("TextIO", "close"),
+        ];
+        let mut sources = vec![(String::new(), RUNTIME_JS)];
+        for (path, text) in RUNTIME_PY {
+            let module = path
+                .strip_prefix("src/py/")
+                .and_then(|p| p.strip_suffix(".rs"))
+                .unwrap_or("");
+            sources.push((module.to_string(), text));
+        }
+        let mut uncovered = Vec::new();
+        let mut seen = 0;
+        for item in runtime_io(&sources, MADE_BY_REFUSED) {
+            seen += 1;
+            let covered =
+                item.modules
+                    .iter()
+                    .any(|m| PARTIAL_REFUSED_NAMES.contains(&m.as_str()))
+                    || PARTIAL_REFUSED_NAMES.contains(&item.name.as_str())
+                    || item.name.starts_with("rt_")
+                    || item.owner.as_deref().is_some_and(|owner| {
+                        MADE_BY_REFUSED.contains(&(owner, item.name.as_str()))
+                    });
+            if !covered {
+                uncovered.push(format!(
+                    "{}{}{}",
+                    item.modules.join("::"),
+                    item.owner.map(|o| format!("{o}::")).unwrap_or_default(),
+                    item.name
+                ));
+            }
+        }
+        assert!(seen > 20, "{seen}");
+        assert!(uncovered.is_empty(), "{uncovered:?}");
+    }
+
+    /// The partial core check on n functions, each naming a field, a local,
+    /// a bare call and a path with refused names around it, in a module of
+    /// n `use` items: n = 2000 and 4000, 4000 within four times 2000 plus a
+    /// second (one pass over the tokens, the lists are fixed).
+    #[test]
+    fn a_partial_core_check_of_2000_functions_runs_in_time() {
+        let mut took = Vec::new();
+        for n in [2000usize, 4000] {
+            let mut main_rs = String::from("pub struct R { pub stdout: String, pub exit: i64 }\n");
+            for i in 0..n {
+                main_rs.push_str(&format!(
+                    "use crate::m{i}::g{i};\npub fn f{i}(r: &R, env: i64) -> i64 {{\n    let stdin = r.stdout.len() as i64 + r.exit + env;\n    stdin + g{i}(1) + crate::m{i}::h{i}(2)\n}}\n"
+                ));
+            }
+            let dir = krate(PACKAGE, &main_rs);
+            let started = std::time::Instant::now();
+            let checked = check(dir.path(), Origin::PartialCore);
+            took.push(started.elapsed().as_secs_f64());
+            assert!(checked.is_ok(), "{checked:?}");
+        }
+        assert!(
+            took[1] < 4.0 * took[0] + 1.0,
+            "n=2000 {:.3}s, n=4000 {:.3}s",
+            took[0],
+            took[1]
+        );
+    }
+
+    /// A public function of a runtime that reaches I/O.
+    struct IoItem {
+        /// Enclosing modules (the file's, then `mod` items).
+        modules: Vec<String>,
+        /// The `impl` type of a method or associated function.
+        owner: Option<String>,
+        name: String,
+    }
+
+    /// The public functions and methods of `sources` ((module, text)) that
+    /// reach I/O: a path through `fs`, `env` or `process`, a standard
+    /// stream, a printing macro, a file query on a path (`.exists()`), or
+    /// a call of another such function of the same sources (a method by
+    /// `.name(` or `Type::name(`, any other by name). Calling one of the
+    /// `inert` methods ((type, name)) does not count.
+    fn runtime_io(sources: &[(String, &str)], inert: &[(&str, &str)]) -> Vec<IoItem> {
+        use quote::ToTokens;
+        use std::collections::BTreeSet;
+        use syn::visit::Visit;
+        struct Fn {
+            modules: Vec<String>,
+            owner: Option<String>,
+            name: String,
+            public: bool,
+            method: bool,
+            body: Vec<String>,
+        }
+        struct Walk {
+            modules: Vec<String>,
+            owner: Option<String>,
+            fns: Vec<Fn>,
+        }
+        impl Walk {
+            fn add(
+                &mut self,
+                vis: &syn::Visibility,
+                sig: &syn::Signature,
+                block: &syn::Block,
+                in_trait_impl: bool,
+            ) {
+                let body = block.to_token_stream().to_string();
+                self.fns.push(Fn {
+                    modules: self.modules.clone(),
+                    owner: self.owner.clone(),
+                    name: sig.ident.to_string(),
+                    public: in_trait_impl || matches!(vis, syn::Visibility::Public(_)),
+                    method: sig.receiver().is_some(),
+                    body: body.split_whitespace().map(str::to_string).collect(),
+                });
+            }
+        }
+        impl<'ast> Visit<'ast> for Walk {
+            fn visit_item_mod(&mut self, m: &'ast syn::ItemMod) {
+                let test = m
+                    .attrs
+                    .iter()
+                    .any(|a| a.to_token_stream().to_string().contains("test"));
+                if !test {
+                    self.modules.push(m.ident.to_string());
+                    syn::visit::visit_item_mod(self, m);
+                    self.modules.pop();
+                }
+            }
+            fn visit_item_impl(&mut self, i: &'ast syn::ItemImpl) {
+                let owner = match &*i.self_ty {
+                    syn::Type::Path(p) => p.path.segments.last().map(|s| s.ident.to_string()),
+                    _ => None,
+                };
+                let saved = std::mem::replace(&mut self.owner, owner);
+                for item in &i.items {
+                    if let syn::ImplItem::Fn(f) = item {
+                        self.add(&f.vis, &f.sig, &f.block, i.trait_.is_some());
+                    }
+                }
+                self.owner = saved;
+            }
+            fn visit_item_fn(&mut self, f: &'ast syn::ItemFn) {
+                self.add(&f.vis, &f.sig, &f.block, false);
+            }
+        }
+        let mut walk = Walk {
+            modules: Vec::new(),
+            owner: None,
+            fns: Vec::new(),
+        };
+        for (module, text) in sources {
+            walk.modules = if module.is_empty() {
+                Vec::new()
+            } else {
+                vec![module.clone()]
+            };
+            walk.visit_file(&syn::parse_file(text).unwrap());
+        }
+        let direct = |t: &[String], i: usize| {
+            let word = t[i].as_str();
+            let prev = i.checked_sub(1).map(|j| t[j].as_str());
+            let next = t.get(i + 1).map(String::as_str);
+            (matches!(word, "fs" | "env" | "process") && (prev == Some("::") || next == Some("::")))
+                || (matches!(word, "stdout" | "stderr" | "stdin") && prev == Some("::"))
+                || (matches!(word, "print" | "println" | "eprint" | "eprintln" | "dbg")
+                    && next == Some("!"))
+                || (matches!(
+                    word,
+                    "exists"
+                        | "is_file"
+                        | "is_dir"
+                        | "try_exists"
+                        | "metadata"
+                        | "read_dir"
+                        | "canonicalize"
+                ) && prev == Some("."))
+        };
+        let mut io: Vec<bool> = walk
+            .fns
+            .iter()
+            .map(|f| (0..f.body.len()).any(|i| direct(&f.body, i)))
+            .collect();
+        loop {
+            let free: BTreeSet<&str> = walk
+                .fns
+                .iter()
+                .zip(&io)
+                .filter(|(f, io)| **io && !f.method)
+                .map(|(f, _)| f.name.as_str())
+                .collect();
+            let methods: BTreeSet<&str> = walk
+                .fns
+                .iter()
+                .zip(&io)
+                .filter(|(f, io)| {
+                    **io && f.method
+                        && !f
+                            .owner
+                            .as_deref()
+                            .is_some_and(|o| inert.contains(&(o, f.name.as_str())))
+                })
+                .map(|(f, _)| f.name.as_str())
+                .collect();
+            let mut changed = false;
+            for (k, f) in walk.fns.iter().enumerate() {
+                if io[k] {
+                    continue;
+                }
+                let calls = (0..f.body.len()).any(|i| {
+                    let word = f.body[i].as_str();
+                    let prev = i.checked_sub(1).map(|j| f.body[j].as_str());
+                    let next = f.body.get(i + 1).map(String::as_str);
+                    (free.contains(word) && prev != Some(".") && next == Some("("))
+                        || (methods.contains(word) && matches!(prev, Some(".") | Some("::")))
+                });
+                if calls {
+                    io[k] = true;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        walk.fns
+            .into_iter()
+            .zip(io)
+            .filter(|(f, io)| *io && f.public)
+            .map(|(f, _)| IoItem {
+                modules: f.modules,
+                owner: f.owner,
+                name: f.name,
+            })
+            .collect()
     }
 }

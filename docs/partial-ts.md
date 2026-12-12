@@ -102,7 +102,7 @@ Python과 같은 판정입니다.
 - 케이스를 연결된 복사본으로 돌립니다(`node --import=partial_hooks.mjs?mode=run`). 판정 기록은 `process.on("exit")`에서 쓰므로, 시그널이나 `process.abort()`로 끝난 케이스는 기록이 없어 실패로 닫습니다.
 - 케이스의 원본 시간도 같은 hooks(`mode=run`) 아래에서 샘플의 원본 소스로 잽니다. hooks를 읽고 기록을 쓰는 고정 비용이 양쪽에 똑같이 들어가므로, 케이스 시간의 차이는 연결 코드와 애드온과 core에서 생긴 것입니다(issue #92. Python과 같은 공용 `run_linked`).
 - 고른 함수만 감싼 복사본(`capture`)으로 케이스가 준 인자와 결과를 적고, 호출 전후로 인자가 달라졌으면 실패로 셉니다.
-- `frontends/ts/partial_calls.mjs`가 기록된 호출마다 원본, 연결된 함수, core 단독을 돌려 비교하고 시간을 잽니다. 보고서는 시작할 때 따로 잡아 둔 stdout 쓰기로 내고, 실행하는 동안 프로젝트가 `process.stdout.write`나 `console.log`로 쓰는 출력(import할 때 출력하는 모듈 등)은 stderr로 돌립니다(issue #94, `edge` 시험의 `edge.ts`가 import될 때 한 줄을 씁니다). 파일 기술자 1에 바로 쓰는 출력은 막지 못합니다. 원본을 잴 때는 원본이 부르는 다른 고른 함수도 원본으로 돌게 해, 원본 시간에 Rust가 섞이지 않게 합니다. 마지막으로 애드온의 고정 함수 `rustportEcho`를 스텁 모양으로 감싸 경계 1회를 잽니다(보고서의 `boundary_us`).
+- `frontends/ts/partial_calls.mjs`가 기록된 호출마다 원본, 연결된 함수, core 단독을 돌려 비교하고 시간을 잽니다. 보고서는 작업 폴더의 `calls-report.json`에 쓰고(이미 있으면 실패), rustport는 표준 출력을 읽지 않습니다(issue #99, [docs/partial.md](partial.md)의 "core가 닿지 않는 것"). core는 같은 프로세스에 실리므로, 표준 출력에 가짜 보고서를 내고 끝내도 파일이 없어 실패합니다. core에는 Python과 같은 부분 변환 core 규칙을 씁니다(`js::console_log`, `js::exit`, `js::argv`, `js::rt_write_file` 등 거절). 실행하는 동안 프로젝트가 `process.stdout.write`나 `console.log`로 쓰는 출력(import할 때 출력하는 모듈 등)은 stderr로 돌려, 실패한 대조의 로그에 나오게 합니다(issue #94, `edge` 시험의 `edge.ts`가 import될 때 한 줄을 씁니다). 원본을 잴 때는 원본이 부르는 다른 고른 함수도 원본으로 돌게 해, 원본 시간에 Rust가 섞이지 않게 합니다. 마지막으로 애드온의 고정 함수 `rustportEcho`를 스텁 모양으로 감싸 경계 1회를 잽니다(보고서의 `boundary_us`).
 
 ## 샘플 namematch
 
