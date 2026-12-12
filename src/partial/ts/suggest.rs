@@ -984,6 +984,8 @@ mod tests {
             assert!((g.total_s - 0.001).abs() < 1e-9, "{g:?}");
         }
         assert!(took[0] < 5.0, "{took:?}");
-        assert!(took[1] < 4.0 * took[0] + 0.5, "{took:?}");
+        // Twice the depth: about twice the time (four times would be
+        // quadratic).
+        assert!(took[1] < 3.0 * took[0] + 0.5, "{took:?}");
     }
 }

@@ -595,7 +595,7 @@ fn ts_facts_of_2000_read_in_time() {
         took.push(fastest);
     }
     assert!(
-        took[1] < 4.0 * took[0] + 1.0,
+        took[1] < 3.0 * took[0] + 1.0,
         "n=2000 {:.2}s, n=4000 {:.2}s",
         took[0],
         took[1]
@@ -623,7 +623,7 @@ fn ts_suggest_of_2000_functions_runs_in_time() {
         took.push(elapsed);
     }
     assert!(
-        took[1] < 4.0 * took[0] + 2.0,
+        took[1] < 3.0 * took[0] + 2.0,
         "n=2000 {:.2}s, n=4000 {:.2}s",
         took[0],
         took[1]
@@ -663,7 +663,7 @@ fn linking_2000_ts_functions_runs_in_time() {
         took.push(elapsed);
     }
     assert!(
-        took[1] < 4.0 * took[0] + 1.0,
+        took[1] < 3.0 * took[0] + 1.0,
         "n=2000 {:.2}s, n=4000 {:.2}s",
         took[0],
         took[1]
