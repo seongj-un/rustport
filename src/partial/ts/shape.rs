@@ -11,12 +11,13 @@
 //!   Rust `String` and goes back (`surrogate`).
 //! - `boolean`, `T | null`, `T | undefined` (and `x?: T`), `T[]`, a
 //!   declared interface or object type alias (a plain object with exactly
-//!   those properties, made back in declaration order), `Map<string, T>`.
+//!   those properties, made back in declaration order), `Map<string, T>`,
+//!   and `Map<number, T>` as `IndexMap<js::NumKey, T>`: the runtime's key
+//!   compares as `Map` does (SameValueZero: `-0` is `+0`, `NaN` is one
+//!   key), keys keep their bits and the map its insertion order.
 //! - Nothing else crosses: class instances, tuples, `Record`, unions
-//!   besides the nullable ones, functions, `Set`, literal types. A
-//!   `Map` keyed by numbers does not either: the rules give `Map<number,
-//!   T>` no Rust type (an `f64` key has no `Hash`), so its functions have
-//!   no core signature.
+//!   besides the nullable ones, functions, `Set`, literal types, a `Map`
+//!   with other keys.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -50,8 +51,11 @@ pub enum Shape {
     Array {
         item: Box<Shape>,
     },
-    /// `Map<string, T>`.
+    /// `Map<string, T>`, or `Map<number, T>` (`key: number`; plans of
+    /// string maps read and write as before).
     Map {
+        #[serde(default, skip_serializing_if = "MapKey::is_string")]
+        key: MapKey,
         value: Box<Shape>,
     },
     /// A declared interface or object type: `rust` is the core struct's
@@ -61,6 +65,31 @@ pub enum Shape {
         rust: String,
         fields: Vec<ShapeField>,
     },
+}
+
+/// The key of a `Map` that crosses.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MapKey {
+    /// `String` in the core.
+    #[default]
+    String,
+    /// `js::NumKey` in the core (the runtime's SameValueZero key).
+    Number,
+}
+
+impl MapKey {
+    fn is_string(&self) -> bool {
+        *self == MapKey::String
+    }
+
+    /// The key type in the bind crate.
+    fn owned(self) -> String {
+        match self {
+            MapKey::String => "String".into(),
+            MapKey::Number => format!("{CORE_LIB}::js::NumKey"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -99,7 +128,9 @@ impl Shape {
             Shape::Unit => "()".into(),
             Shape::Option { inner, .. } => format!("Option<{}>", inner.owned()),
             Shape::Array { item } => format!("Vec<{}>", item.owned()),
-            Shape::Map { value } => format!("indexmap::IndexMap<String, {}>", value.owned()),
+            Shape::Map { key, value } => {
+                format!("indexmap::IndexMap<{}, {}>", key.owned(), value.owned())
+            }
             Shape::Object { rust, .. } => rust.clone(),
         }
     }
@@ -121,7 +152,14 @@ impl Shape {
                 }
             ),
             Shape::Array { item } => format!("{}[]", item.ts()),
-            Shape::Map { value } => format!("Map<string, {}>", value.ts()),
+            Shape::Map { key, value } => format!(
+                "Map<{}, {}>",
+                match key {
+                    MapKey::String => "string",
+                    MapKey::Number => "number",
+                },
+                value.ts()
+            ),
             Shape::Object { ts, .. } => ts.clone(),
         }
     }
@@ -249,17 +287,13 @@ impl<'a> Reader<'a> {
             Type::Array { element } => Shape::Array {
                 item: Box::new(self.shape(element, depth + 1, seen)?),
             },
-            Type::Map { key, value } => match key.as_ref() {
-                Type::String => Shape::Map {
-                    value: Box::new(self.shape(value, depth + 1, seen)?),
+            Type::Map { key, value } => Shape::Map {
+                key: match key.as_ref() {
+                    Type::String => MapKey::String,
+                    Type::Number => MapKey::Number,
+                    _ => return Err("문자열·숫자 키가 아닌 Map".into()),
                 },
-                Type::Number => {
-                    return Err(
-                        "숫자 키 Map(core 규칙이 Map<number, T>에 Rust 타입을 정하지 않습니다: f64 키는 Hash가 없습니다)"
-                            .into(),
-                    );
-                }
-                _ => return Err("문자열 키가 아닌 Map".into()),
+                value: Box::new(self.shape(value, depth + 1, seen)?),
             },
             Type::Union { types } => {
                 let null = types.iter().any(|t| matches!(t, Type::Null));
@@ -548,10 +582,14 @@ fn owned_matches(shape: &Shape, ty: &syn::Type, module: &str) -> bool {
         Shape::Array { item } => {
             name == "Vec" && args.len() == 1 && owned_matches(item, args[0], module)
         }
-        Shape::Map { value } => {
+        Shape::Map { key, value } => {
+            let key_name = match key {
+                MapKey::String => "String",
+                MapKey::Number => "NumKey",
+            };
             name == "IndexMap"
                 && args.len() == 2
-                && path_of(args[0]).is_some_and(|(k, a)| k == "String" && a.is_empty())
+                && path_of(args[0]).is_some_and(|(k, a)| k == key_name && a.is_empty())
                 && owned_matches(value, args[1], module)
         }
         Shape::Unit | Shape::Object { .. } => false,
@@ -633,11 +671,13 @@ pub fn accepts(expected: &Shape, observed: &Value) -> bool {
         Shape::Array { item } => {
             head == Some("array") && list.is_some_and(|l| l.len() == 2 && all(&l[1], item))
         }
-        Shape::Map { value } => {
+        Shape::Map { key, value } => {
+            let key_shape = match key {
+                MapKey::String => Shape::String,
+                MapKey::Number => Shape::Number,
+            };
             head == Some("map")
-                && list.is_some_and(|l| {
-                    l.len() == 3 && all(&l[1], &Shape::String) && all(&l[2], value)
-                })
+                && list.is_some_and(|l| l.len() == 3 && all(&l[1], &key_shape) && all(&l[2], value))
         }
         Shape::Object { fields, .. } => {
             if head != Some("object") {
@@ -709,22 +749,41 @@ mod tests {
         }
     }
 
-    /// A Map crosses with string keys only: the rules give a number key
-    /// no Rust type (an `f64` key has no `Hash`).
+    /// A Map crosses with string or number keys (`js::NumKey` in the
+    /// core); a string map's plan reads and writes as before.
     #[test]
-    fn maps_cross_with_string_keys_only() {
+    fn maps_cross_with_string_and_number_keys() {
         assert_eq!(
             shape_of(&map(Type::String)),
             Ok(Shape::Map {
+                key: MapKey::String,
                 value: Box::new(Shape::Number)
             })
         );
-        assert!(
-            shape_of(&map(Type::Number))
-                .unwrap_err()
-                .contains("숫자 키 Map")
+        let numbers = shape_of(&map(Type::Number)).unwrap();
+        assert_eq!(
+            numbers,
+            Shape::Map {
+                key: MapKey::Number,
+                value: Box::new(Shape::Number)
+            }
         );
+        assert_eq!(
+            numbers.owned(),
+            format!("indexmap::IndexMap<{CORE_LIB}::js::NumKey, f64>")
+        );
+        assert_eq!(numbers.ts(), "Map<number, number>");
         assert!(shape_of(&map(Type::Boolean)).is_err());
+        let plain = serde_json::to_value(shape_of(&map(Type::String)).unwrap()).unwrap();
+        assert_eq!(plain, json!({"kind": "map", "value": {"kind": "number"}}));
+        let back: Shape = serde_json::from_value(plain).unwrap();
+        assert_eq!(back, shape_of(&map(Type::String)).unwrap());
+        let keyed = serde_json::to_value(&numbers).unwrap();
+        assert_eq!(
+            keyed,
+            json!({"kind": "map", "key": "number", "value": {"kind": "number"}})
+        );
+        assert_eq!(serde_json::from_value::<Shape>(keyed).unwrap(), numbers);
     }
 
     /// Types with no boundary shape say which kind they are.
@@ -743,10 +802,21 @@ mod tests {
     #[test]
     fn observed_shapes_cross_as_declared() {
         let map = Shape::Map {
+            key: MapKey::String,
             value: Box::new(Shape::Number),
         };
         assert!(accepts(&map, &json!(["map", ["string"], ["number"]])));
         assert!(!accepts(&map, &json!(["map", ["number"], ["number"]])));
+        let keyed = Shape::Map {
+            key: MapKey::Number,
+            value: Box::new(Shape::Number),
+        };
+        assert!(accepts(&keyed, &json!(["map", ["number"], ["number"]])));
+        assert!(!accepts(&keyed, &json!(["map", ["string"], ["number"]])));
+        assert!(!accepts(
+            &keyed,
+            &json!(["map", ["number", "string"], ["number"]])
+        ));
         let nullable = Shape::Option {
             inner: Box::new(Shape::Number),
             none: NoneKind::Null,

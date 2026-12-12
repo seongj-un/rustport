@@ -363,6 +363,19 @@ pub fn reorder(p: &Point) -> Point {{
 pub fn total(xs: &[f64]) -> f64 {{
     xs.iter().fold(0.0, |t, x| t + x)
 }}
+
+pub fn keyed(m: &IndexMap<js::NumKey, String>) -> IndexMap<js::NumKey, String> {{
+    let mut out = IndexMap::new();
+    for (k, v) in m {{
+        out.insert(*k, format!("{{v}}@{{}}", js::number_to_string(k.value())));
+    }}
+    let again = out.contains_key(&js::NumKey::new(0.0));
+    out.insert(
+        js::NumKey::new(-0.0),
+        if again {{ "zero again" }} else {{ "zero" }}.to_string(),
+    );
+    out
+}}
 "#
     ));
     text
@@ -407,8 +420,10 @@ fn edge_with_abort(dir: &Path) -> PathBuf {
 }
 
 /// Edge values cross bit for bit (-0, NaN, integers past 2^53, a
-/// subnormal), a lone surrogate, an object with another property, a class
-/// instance, a map keyed by numbers and an array with a hole go back to
+/// subnormal), and so do number keys of a Map, compared as `Map` does
+/// (-0 is +0, NaN is one key) in insertion order; a lone surrogate, an
+/// object with another property, a class instance, a map whose key is not
+/// the declared kind and an array with a hole go back to
 /// the original without failing the core, the RangeError's name and
 /// message match, and the program replacing the globals the linking code
 /// uses changes nothing. A case ending with `process.abort()` writes no
@@ -423,7 +438,7 @@ fn the_ts_boundary_keeps_values_and_judges_each_call() {
     let selection = dir.path().join("selection.toml");
     write(
         &selection,
-        "functions = [\"edge.ts:same\", \"edge.ts:mark\", \"edge.ts:shift\", \"edge.ts:sums\", \"edge.ts:check\", \"edge.ts:reorder\", \"edge.ts:total\"]\n",
+        "functions = [\"edge.ts:same\", \"edge.ts:mark\", \"edge.ts:shift\", \"edge.ts:sums\", \"edge.ts:check\", \"edge.ts:reorder\", \"edge.ts:total\", \"edge.ts:keyed\"]\n",
     );
     let out_dir = dir.path().join("out");
     let out = convert(&sample, &selection, &out_dir);
@@ -448,18 +463,23 @@ fn the_ts_boundary_keeps_values_and_judges_each_call() {
     }
     // What went back, by function: none is the core's fault. `shift`: an
     // undeclared property, a class instance, a proxy, a getter, a symbol
-    // property (an object with a null prototype crosses).
+    // property (an object with a null prototype crosses). `keyed`: the map
+    // with a string key (the number keys crossed).
     let plain = case("plain");
     assert_eq!(
         plain["fallbacks"],
         serde_json::json!({
             "edge.ts:check": {"exception": 1},
+            "edge.ts:keyed": {"type": 1},
             "edge.ts:mark": {"surrogate": 2},
             "edge.ts:shift": {"type": 5},
             "edge.ts:sums": {"type": 2}
         }),
         "{plain}"
     );
+    let keyed = &report["functions"]["edge.ts:keyed"];
+    assert!(keyed["calls"].as_u64().unwrap() >= 3, "{keyed}");
+    assert_eq!(keyed["same"], keyed["calls"], "{keyed}");
     assert_eq!(case("tamper")["fallbacks"], plain["fallbacks"]);
     assert_eq!(report["core_failed"], serde_json::json!({}), "{report}");
     // An array of length 2^32-1 goes back to the original (its TypeError)
@@ -540,17 +560,17 @@ fn the_ts_boundary_keeps_values_and_judges_each_call() {
     );
 }
 
-/// The map keyed by numbers stays in TypeScript and says why; the many
+/// The map keyed by numbers crosses (`js::NumKey`, issue #94): its
+/// function is a candidate, though one call passed a string key; the many
 /// calls of `many` are checked until the hooks' limit, and say so.
 #[test]
-fn ts_suggest_leaves_out_number_keys_and_bounds_the_argument_check() {
+fn ts_suggest_takes_number_keys_and_bounds_the_argument_check() {
     let dir = tempfile::tempdir().unwrap();
     let started = Instant::now();
     let report = suggest(&edge(), dir.path());
     assert!(started.elapsed().as_secs() < 120, "{:?}", started.elapsed());
     let keyed = entry(&report, "edge.ts:keyed");
-    assert!(codes(keyed).contains(&"boundary".to_string()), "{keyed}");
-    assert!(details(keyed).contains("f64"), "{}", details(keyed));
+    assert!(codes(keyed).is_empty(), "{keyed}");
     assert_eq!(report["partly_checked_cases"], serde_json::json!(["many"]));
     let total = entry(&report, "edge.ts:total");
     assert!(codes(total).is_empty(), "{total}");

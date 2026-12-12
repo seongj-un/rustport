@@ -1025,7 +1025,23 @@ impl<'p> Types<'p> {
                     .collect::<Result<_, _>>()?,
             ),
             Type::Map { key, value } | Type::Record { key, value } => {
-                let k = self.value(key, file, module, &format!("{hint}Key"))?;
+                // A `Map<number, T>` key is `js::NumKey` (SameValueZero, as
+                // `Map` compares keys); an `f64` has no `Hash`. A `Record`'s
+                // number key is a property name, a string, so it is not.
+                let k = if matches!(ty, Type::Map { .. })
+                    && matches!(**key, Type::Number)
+                    && !self.python
+                {
+                    RTy::Runtime {
+                        path: "js::NumKey".into(),
+                        copy: true,
+                        plain: true,
+                        hashable: true,
+                        stateful: false,
+                    }
+                } else {
+                    self.value(key, file, module, &format!("{hint}Key"))?
+                };
                 if !k.is_hashable() {
                     return Err(format!("키가 {}인 Map/Record", k.owned()));
                 }

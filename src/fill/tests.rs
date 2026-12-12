@@ -112,7 +112,7 @@ fn answers_are_recorded_for_replay() {
 fn the_system_prompt_has_the_include_rule_and_no_code() {
     assert!(prompt::SYSTEM.contains("include_str!"));
     assert!(prompt::SYSTEM.contains("relative string literals"));
-    let outline = prompt::runtime_outline();
+    let outline = prompt::runtime_outline("");
     for name in [
         "pub fn number_to_string(n: f64) -> String;",
         "pub fn console_log(s: &str);",
@@ -121,6 +121,16 @@ fn the_system_prompt_has_the_include_rule_and_no_code() {
         assert!(outline.contains(name), "{name}\n{outline}");
     }
     assert!(!outline.contains("fn decode"), "private items stay out");
+    // `NumKey` shows only where the crate uses it: the other prompts, and
+    // the recordings keyed by them, stay as they were (issue #94).
+    assert!(!outline.contains("NumKey"), "{outline}");
+    let keyed = prompt::runtime_outline("pub fn tally(m: &IndexMap<js::NumKey, f64>) -> f64;");
+    assert!(keyed.contains("pub struct NumKey"), "{keyed}");
+    assert!(
+        keyed.contains("impl NumKey { pub fn new(n: f64) -> NumKey; }"),
+        "{keyed}"
+    );
+    assert!(keyed.contains("SameValueZero"), "{keyed}");
 }
 
 #[test]

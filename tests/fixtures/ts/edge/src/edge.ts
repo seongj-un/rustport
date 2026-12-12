@@ -61,7 +61,12 @@ export function total(xs: number[]): number {
   return t;
 }
 
-/** A map keyed by numbers: no Rust type, so it stays in TypeScript. */
-export function keyed(m: Map<number, string>): number {
-  return m.size;
+/** Each value with its key, in the map's order, then a value set at `-0`:
+ * the keys cross as `Map` compares them (SameValueZero: -0 is +0, NaN is
+ * one key) and keep their bits, past 2^53 too. */
+export function keyed(m: Map<number, string>): Map<number, string> {
+  const out = new Map<number, string>();
+  for (const [k, v] of m) out.set(k, `${v}@${k}`);
+  out.set(-0, out.has(0) ? "zero again" : "zero");
+  return out;
 }

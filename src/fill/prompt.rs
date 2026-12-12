@@ -538,14 +538,29 @@ fn outline_items(items: &[syn::Item], module: &str, out: &mut String) {
     }
 }
 
+/// Runtime types shown only in the prompts of a crate whose outline
+/// (`crate_outline`) names them: every other crate's prompt stays as it
+/// was, and recordings are keyed by the prompt.
+const RUNTIME_JS_ON_USE: &[&str] = &["NumKey"];
+
 /// Signatures (with their documentation) of the public items of the
-/// runtime `crate::js`.
-pub fn runtime_outline() -> String {
+/// runtime `crate::js`, for a crate whose outline is `crate_outline`.
+pub fn runtime_outline(crate_outline: &str) -> String {
     let Ok(file) = syn::parse_file(RUNTIME_JS) else {
         return String::new();
     };
+    let hidden = |name: &str| {
+        RUNTIME_JS_ON_USE.contains(&name) && !crate_outline.contains(&format!("js::{name}"))
+    };
     let mut out = String::new();
     for item in &file.items {
+        match item {
+            syn::Item::Struct(s) if hidden(&s.ident.to_string()) => continue,
+            syn::Item::Impl(imp) if hidden(&squash(&imp.self_ty.to_token_stream().to_string())) => {
+                continue;
+            }
+            _ => {}
+        }
         let (attrs, text) = match item {
             syn::Item::Fn(f) if matches!(f.vis, syn::Visibility::Public(_)) => (
                 f.attrs.clone(),
@@ -715,9 +730,10 @@ fn push_context(out: &mut String, skeleton: &Skeleton, filled: &Filled) {
         return;
     }
     out.push_str("The crate: every module with its types, constants and function signatures (bodies left out).\n\n```rust\n");
-    out.push_str(&skeleton.outline(filled));
+    let outline = skeleton.outline(filled);
+    out.push_str(&outline);
     out.push_str("```\n\nThe runtime module `crate::js` (src/js.rs), imported in every module as `js`:\n\n```rust\n");
-    out.push_str(&runtime_outline());
+    out.push_str(&runtime_outline(&outline));
     out.push_str("```\n\n");
 }
 
