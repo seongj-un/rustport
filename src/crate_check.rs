@@ -804,17 +804,24 @@ impl Scan<'_> {
         // `.name(..)` or `.name::<T>(..)`.
         let called = matches!(tokens.get(i + 1), Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis);
         let method = i > 0 && punct_at(i - 1, '.') && (called || before_path);
-        let what = if PARTIAL_REFUSED_MACROS.contains(&name) && (bang || named) {
-            format!("{name}!")
-        } else if runtime.refuses(name) && (named || method) {
-            name.to_string()
+        // One message per kind, so a fix aims at what was refused (issue
+        // #99, Momus on PR #100: `use crate::env::{..}` read as `env!`).
+        let (kind, shown) = if bang && PARTIAL_REFUSED_MACROS.contains(&name) {
+            ("매크로", format!("{name}!"))
+        } else if method && runtime.refuses(name) {
+            ("메서드", format!(".{name}()"))
+        } else if named && runtime.refuses(name) {
+            ("모듈 경로·use 이름", name.to_string())
+        } else if named && PARTIAL_REFUSED_MACROS.contains(&name) {
+            // `use std::println as say;`
+            ("매크로", format!("{name}!"))
         } else if in_attribute && PARTIAL_REFUSED_ATTRIBUTES.contains(&name) {
-            format!("#[{name}]")
+            ("속성", format!("#[{name}]"))
         } else {
             return;
         };
         self.problems.push(format!(
-            "{}: 부분 변환 core에서 쓸 수 없는 이름입니다: {what} (core는 원본 프로세스 안에서 돌므로 프로세스, 환경, 표준 입출력, 파일에 닿지 않습니다)",
+            "{}: 부분 변환 core에서 쓸 수 없는 {kind}입니다: {shown} (core는 원본 프로세스 안에서 돌므로 프로세스, 환경, 표준 입출력, 파일에 닿지 않습니다)",
             self.file
         ));
     }
@@ -1331,6 +1338,63 @@ mod tests {
                 check(dir.path(), Origin::Converted)
             );
         }
+    }
+
+    /// Each refusal says what it refused (issue #99, Momus on PR #100: the
+    /// rules' `use crate::env::{..}` was reported as the macro `env!`).
+    #[test]
+    fn each_partial_core_refusal_names_its_kind() {
+        for (main_rs, want) in [
+            (
+                "use crate::env::{clamp};\n",
+                "모듈 경로·use 이름입니다: env ",
+            ),
+            (
+                "pub fn f() -> &'static str { env!(\"HOME\") }\n",
+                "매크로입니다: env! ",
+            ),
+            ("use std::println as say;\n", "매크로입니다: println! "),
+            (
+                "pub fn f() -> bool { std::path::Path::new(\"x\").metadata().is_ok() }\n",
+                "메서드입니다: .metadata() ",
+            ),
+            (
+                "#[no_mangle]\npub extern \"C\" fn w() {}\n",
+                "속성입니다: #[no_mangle] ",
+            ),
+        ] {
+            let dir = krate(PACKAGE, main_rs);
+            let found = check(dir.path(), Origin::PartialCore(CoreRuntime::Js))
+                .unwrap_err()
+                .join("\n");
+            assert!(
+                found.contains(&format!(
+                    "src/main.rs: 부분 변환 core에서 쓸 수 없는 {want}"
+                )),
+                "{main_rs}: {found}"
+            );
+        }
+        let dir = krate(PACKAGE, "use crate::env::{clamp};\n");
+        let found = check(dir.path(), Origin::PartialCore(CoreRuntime::Js))
+            .unwrap_err()
+            .join("\n");
+        assert!(!found.contains("매크로"), "{found}");
+    }
+
+    /// The rules give no module or module-level item a name the partial
+    /// core check refuses in a `use` they write: `env` (`env.ts`) and a
+    /// project function `exists` take other names, by the language's
+    /// runtime (issue #99, Momus on PR #100).
+    #[test]
+    fn a_core_runtime_reserves_what_it_refuses() {
+        for runtime in RUNTIMES {
+            for name in ["env", "stdout", "exists", "metadata", "println", "rt_x"] {
+                assert!(runtime.reserves(name), "{runtime} {name}");
+            }
+            assert!(!runtime.reserves("clamp"), "{runtime}");
+        }
+        assert!(CoreRuntime::Py.reserves("print") && !CoreRuntime::Js.reserves("argparse"));
+        assert!(CoreRuntime::C.reserves("fopen") && !CoreRuntime::Py.reserves("fopen"));
     }
 
     /// A partial core holds its own runtime's files only (issue #99,

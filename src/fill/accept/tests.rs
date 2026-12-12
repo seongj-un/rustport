@@ -1216,9 +1216,10 @@ fn slot_answer(s: &Skeleton, module: &str, id: &str, class: Option<&str>, body: 
 }
 
 /// Only an `open` after `TextIO` is the runtime's: a classmethod
-/// `Ledger::open`, a module function `storage::open` and `Self::open` in a
-/// project type's `impl` are taken in functions that write nothing, and so
-/// is a type alias of the project class `File`.
+/// `Ledger::open` and `Self::open` in a project type's `impl` are taken in
+/// functions that write nothing, and so is a type alias of the project
+/// class `File`. The module function `open` is `storage::open2`: a module-
+/// level name the partial core check refuses is never given (issue #99).
 #[test]
 fn python_open_of_a_project_type_or_module_is_taken() {
     let s = opens_skeleton();
@@ -1227,9 +1228,9 @@ fn python_open_of_a_project_type_or_module_is_taken() {
             "main_py",
             "main_py::load",
             None,
-            "let book = Ledger::open(path); let other = storage::open(path); (book.entries.len() + other.reopen().entries.len()) as i64",
+            "let book = Ledger::open(path); let other = storage::open2(path); (book.entries.len() + other.reopen().entries.len()) as i64",
         ),
-        ("storage", "storage::open", None, "Ledger::open(path)"),
+        ("storage", "storage::open2", None, "Ledger::open(path)"),
         (
             "ledger",
             "ledger::Ledger::reopen",

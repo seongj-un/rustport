@@ -122,6 +122,20 @@ const RESERVED_MODULES: &[&str] = &[
 /// a dependency or a module Rust code commonly names (`py`, `regex`).
 const RESERVED_PY_MODULES: &[&str] = &["py", "indexmap", "serde", "serde_json", "regex"];
 
+/// The runtime of a TS or Python crate, whose partial core check refuses
+/// some names in a path or a `use` (issue #99). Modules and module-level
+/// items take no such name ([`crate::crate_check::CoreRuntime::reserves`]):
+/// the `use crate::env::{..}` the rules write for `env.ts` would stop a
+/// partial conversion, and the model cannot change it. A whole conversion
+/// gets the same names, so one project's names do not depend on the mode.
+fn core_runtime(python: bool) -> crate::crate_check::CoreRuntime {
+    if python {
+        crate::crate_check::CoreRuntime::Py
+    } else {
+        crate::crate_check::CoreRuntime::Js
+    }
+}
+
 /// What kind of code a slot holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -441,6 +455,7 @@ pub fn generate(program: &Program, package: &str) -> Skeleton {
         let mut name = names::snake_plain(&stem);
         if RESERVED_MODULES.contains(&name.as_str())
             || (python && RESERVED_PY_MODULES.contains(&name.as_str()))
+            || core_runtime(python).reserves(&name)
             || !names::is_plain_ident(&name)
         {
             name = format!("{name}{suffix}");
@@ -776,8 +791,12 @@ impl Gen<'_> {
                     _ => continue,
                 };
                 let python = self.python;
+                let runtime = core_runtime(python);
                 let name = names::unique(name, |n| {
-                    taken.contains(n) || n == "module_init" || (python && n == "main_guard")
+                    taken.contains(n)
+                        || n == "module_init"
+                        || (python && n == "main_guard")
+                        || runtime.reserves(n)
                 });
                 taken.insert(name.clone());
                 self.fn_names

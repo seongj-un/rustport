@@ -314,6 +314,7 @@ impl<'p> Gen<'p> {
             let mut name = names::snake_plain(&base);
             if RESERVED_MODULES.contains(&name.as_str())
                 || RESERVED_GO_MODULES.contains(&name.as_str())
+                || crate::crate_check::CoreRuntime::Go.reserves(&name)
                 || !names::is_plain_ident(&name)
             {
                 name = format!("{name}_go");

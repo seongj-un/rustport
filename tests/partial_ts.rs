@@ -701,8 +701,8 @@ fn a_core_that_forges_the_comparison_report_is_refused() {
     let text = stderr_text(&out);
     for part in [
         "core 크레이트를 빌드하지 않았습니다",
-        "src/matchcore.rs: 부분 변환 core에서 쓸 수 없는 이름입니다: env",
-        "src/matchcore.rs: 부분 변환 core에서 쓸 수 없는 이름입니다: println!",
+        "src/matchcore.rs: 부분 변환 core에서 쓸 수 없는 모듈 경로·use 이름입니다: env",
+        "src/matchcore.rs: 부분 변환 core에서 쓸 수 없는 매크로입니다: println!",
         "std::process를 쓸 수 없습니다: process::exit",
     ] {
         assert!(text.contains(part), "{part}\n{text}");
@@ -743,6 +743,49 @@ fn a_core_that_forges_the_comparison_report_is_refused() {
         "{text}"
     );
     assert!(started.elapsed().as_secs() < 60, "{:?}", started.elapsed());
+}
+
+/// A module or a function named like a name the partial core check refuses
+/// (issue #99, Momus's envts probe on PR #100): `env.ts` made the rules
+/// write `use crate::env::{..}` into the core, which the check refused (as
+/// the macro `env!`) before anything was built, and an exported `exists`
+/// would have been refused the same way. The rules call them `env_ts` and
+/// `exists2`, and the skeleton passes the check and builds.
+#[test]
+fn a_module_named_like_a_refused_name_takes_another_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = dir.path().join("envts");
+    write(
+        &sample.join("sample.toml"),
+        "name = \"envts\"\nlang = \"ts\"\ndescription = \"a module named env\"\n\n[original]\nrun = [\"node\", \"--disable-warning=ExperimentalWarning\", \"{src}/main.ts\"]\n\n[rust]\nbin = \"envts\"\n",
+    );
+    write(&sample.join("cases/basic/case.toml"), "args = []\n");
+    write(&sample.join("src/package.json"), "{\"type\": \"module\"}\n");
+    write(
+        &sample.join("src/env.ts"),
+        "export const LIMIT = 10;\n\nexport function clamp(x: number, lo: number, hi: number): number {\n  return Math.min(hi, Math.max(lo, x));\n}\n\nexport function exists(xs: number[], x: number): boolean {\n  return xs.includes(x);\n}\n",
+    );
+    write(
+        &sample.join("src/core.ts"),
+        "import { clamp, exists, LIMIT } from \"./env.ts\";\n\nexport function score(xs: number[]): number {\n  let s = exists(xs, 0) ? 1 : 0;\n  for (const x of xs) s += clamp(x, 0, LIMIT);\n  return s;\n}\n",
+    );
+    write(
+        &sample.join("src/main.ts"),
+        "import { score } from \"./core.ts\";\n\nprocess.stdout.write(`${score([1, 5, 20, -3, 0])} ${score([])}\\n`);\n",
+    );
+    let out = rustport().arg("record").arg(&sample).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    let plan = dir.path().join("plan.toml");
+    write(&plan, "functions = [\"core.ts:score\"]\n");
+    let out_dir = dir.path().join("out");
+    let out = convert(&sample, &plan, &out_dir);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    let core = fs::read_to_string(out_dir.join("core/src/core_ts.rs")).unwrap();
+    assert!(core.contains("use crate::env_ts::{"), "{core}");
+    assert!(
+        core.contains("exists2") && !core.contains("crate::env::"),
+        "{core}"
+    );
 }
 
 /// tsc 6, bundled with the frontend.

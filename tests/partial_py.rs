@@ -1285,9 +1285,9 @@ fn a_core_that_forges_the_comparison_report_is_refused() {
     let text = stderr_text(&out);
     for part in [
         "core 크레이트를 빌드하지 않았습니다",
-        "src/textcore.rs: 부분 변환 core에서 쓸 수 없는 이름입니다: env",
-        "src/textcore.rs: 부분 변환 core에서 쓸 수 없는 이름입니다: rt_write_text",
-        "src/textcore.rs: 부분 변환 core에서 쓸 수 없는 이름입니다: println!",
+        "src/textcore.rs: 부분 변환 core에서 쓸 수 없는 모듈 경로·use 이름입니다: env",
+        "src/textcore.rs: 부분 변환 core에서 쓸 수 없는 메서드입니다: .rt_write_text()",
+        "src/textcore.rs: 부분 변환 core에서 쓸 수 없는 매크로입니다: println!",
         "std::process를 쓸 수 없습니다: process::exit",
     ] {
         assert!(text.contains(part), "{part}\n{text}");
@@ -2593,6 +2593,70 @@ fn convert_partial_plans_keyword_only_parameters() {
         linked.contains("= _rustport_ext.scaled(x, factor)\n")
             && linked.contains("_rustport_result = _rustport_orig_scaled(x, factor=factor)\n"),
         "{linked}"
+    );
+}
+
+/// A module or a function named like a name the partial core check refuses
+/// (issue #99, Momus's envpy probe on PR #100): `env.py` made the rules
+/// write `use crate::env::{..}` into the core, which the check refused
+/// before anything was built, and so would a project function `exists`
+/// imported from another module. The rules call them `env_py` and
+/// `exists2`, and the skeleton passes the check and builds.
+#[test]
+fn a_module_named_like_a_refused_name_takes_another_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("envpy");
+    let files = [
+        (
+            "sample.toml",
+            "name = \"envpy\"\nlang = \"python\"\ndescription = \"a module named env\"\n\n[original]\nrun = [\"python3\", \"-B\", \"{src}/main.py\"]\n\n[rust]\nbin = \"envpy\"\n",
+        ),
+        ("cases/basic/case.toml", "args = []\n"),
+        (
+            "src/env.py",
+            "LIMIT = 10\n\n\ndef clamp(x: int, lo: int, hi: int) -> int:\n    return min(hi, max(lo, x))\n\n\ndef exists(xs: list[int], x: int) -> bool:\n    return x in xs\n",
+        ),
+        (
+            "src/core.py",
+            "from env import LIMIT, clamp, exists\n\n\ndef score(xs: list[int]) -> int:\n    s = 1 if exists(xs, 0) else 0\n    for x in xs:\n        s += clamp(x, 0, LIMIT)\n    return s\n",
+        ),
+        (
+            "src/main.py",
+            "from core import score\n\nif __name__ == \"__main__\":\n    print(score([1, 5, 20, -3, 0]), score([]))\n",
+        ),
+    ];
+    for (rel, text) in files {
+        let path = project.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    let out = rustport().arg("record").arg(&project).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    let out_dir = dir.path().join("out");
+    let out = rustport()
+        .arg("convert")
+        .arg(&project)
+        .arg("--partial")
+        .arg("core.py:score")
+        .arg("--skeleton-only")
+        .arg("--out")
+        .arg(&out_dir)
+        .arg("--target-dir")
+        .arg(shared_target("partial"))
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}{}",
+        stdout_text(&out),
+        stderr_text(&out)
+    );
+    let core = fs::read_to_string(out_dir.join("core/src/core_py.rs")).unwrap();
+    assert!(core.contains("use crate::env_py::{"), "{core}");
+    assert!(
+        core.contains("exists2") && !core.contains("crate::env::"),
+        "{core}"
     );
 }
 

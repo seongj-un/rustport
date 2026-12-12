@@ -59,6 +59,7 @@ pub(super) fn generate(program: &Program, package: &str) -> Skeleton {
         let mut name = names::snake_plain(&stem);
         if RESERVED_MODULES.contains(&name.as_str())
             || RESERVED_C_MODULES.contains(&name.as_str())
+            || crate::crate_check::CoreRuntime::C.reserves(&name)
             || !names::is_plain_ident(&name)
         {
             name = format!("{name}_c");
