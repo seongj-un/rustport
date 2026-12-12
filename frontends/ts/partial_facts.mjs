@@ -517,11 +517,17 @@ function importedModule(identifier) {
 function kindOf(identifier) {
   const outside = importedModule(identifier);
   if (outside !== undefined) return { kind: "external", name: outside };
-  const symbol = resolved(identifier);
+  return symbolKind(resolved(identifier), identifier.text);
+}
+
+/** What a symbol (`text`: the name it was reached by) refers to. A project
+ * module's namespace (`import * as o`) is `namespace` (issue #99). */
+function symbolKind(symbol, text) {
   const decl = symbol?.valueDeclaration ?? symbol?.declarations?.[0];
-  if (!decl) return { kind: "global", name: identifier.text };
+  if (!decl) return { kind: "global", name: text };
   const sf = decl.getSourceFile();
-  if (!isProjectFile(sf)) return { kind: "global", name: identifier.text };
+  if (!isProjectFile(sf)) return { kind: "global", name: text };
+  if (ts.isSourceFile(decl)) return { kind: "namespace", symbol };
   if (functionIds.has(decl)) return { kind: "function", id: functionIds.get(decl) };
   if (classIds.has(decl)) return { kind: "class", id: classIds.get(decl) };
   if (stateIds.has(decl)) return { kind: "state", decl, ...stateIds.get(decl) };
@@ -529,6 +535,79 @@ function kindOf(identifier) {
   const alias = aliasOf(decl);
   if (alias !== undefined) return { kind: "alias", name: alias };
   return { kind: "local", decl };
+}
+
+// A project module's namespace (`import * as o from "./other.ts"`, issue
+// #99, Argus on PR #100): `o.name` and `o["name"]` are uses of that
+// export, as if it were imported by name; any other use of `o` (handed on,
+// a computed key, spread) may reach every export. Its exports by name,
+// once per module.
+const exportsMemo = new Map();
+function exportsOf(moduleSymbol) {
+  let byName = exportsMemo.get(moduleSymbol);
+  if (byName) return byName;
+  byName = new Map();
+  let list = [];
+  try {
+    list = checker.getExportsOfModule(moduleSymbol);
+  } catch (err) {
+    if (!(err instanceof RangeError)) throw err;
+  }
+  for (const s of list) {
+    let target = s;
+    if (s.flags & ts.SymbolFlags.Alias) {
+      try {
+        target = checker.getAliasedSymbol(s);
+      } catch {
+        target = undefined;
+      }
+    }
+    byName.set(s.name, target);
+  }
+  exportsMemo.set(moduleSymbol, byName);
+  return byName;
+}
+
+/** The member read `o.name` or `o["name"]` a namespace identifier starts
+ * (through parentheses and type assertions), as { node, name }, or
+ * undefined for any other use. */
+function namespaceRead(n) {
+  let e = n;
+  for (;;) {
+    const p = e.parent;
+    if ((ts.isParenthesizedExpression(p) || ts.isNonNullExpression(p) || ts.isAsExpression(p)
+      || ts.isSatisfiesExpression(p) || ts.isTypeAssertionExpression(p)) && p.expression === e) {
+      e = p;
+      continue;
+    }
+    if (ts.isPropertyAccessExpression(p) && p.expression === e) return { node: p, name: p.name.text };
+    if (ts.isElementAccessExpression(p) && p.expression === e) {
+      const k = bare(p.argumentExpression);
+      if (ts.isStringLiteral(k) || ts.isNoSubstitutionTemplateLiteral(k)) return { node: p, name: k.text };
+    }
+    return undefined;
+  }
+}
+
+// The modules some function uses as a whole namespace.
+const wholesale = new Set();
+
+/** The opaque module bindings a namespace used as a whole reaches: its
+ * exports, through re-exports and namespaces it exports. */
+function wholesaleStates(changed) {
+  const seen = new Set();
+  const todo = [...wholesale];
+  while (todo.length > 0) {
+    const m = todo.pop();
+    if (seen.has(m)) continue;
+    seen.add(m);
+    for (const [name, target] of exportsOf(m)) {
+      if (target === undefined) continue;
+      const k = symbolKind(target, name);
+      if (k.kind === "state" && k.opaque) changed.add(k.id);
+      else if (k.kind === "namespace") todo.push(k.symbol);
+    }
+  }
 }
 
 // A variable that holds a global (`const out = console`, `const m = Math`,
@@ -1323,51 +1402,69 @@ function factsOf(entry) {
       written(e);
     }
   };
+  // A use of what `k` names at `n`: an identifier, or a namespace's member
+  // read (`o.name`).
+  const use = (n, k, name) => {
+    if (k.kind === "function") calls.add(k.id);
+    else if (k.kind === "class") classes.add(k.id);
+    else if (k.kind === "external") external.add(k.name);
+    else if (k.kind === "state") {
+      readsState.add(k.id);
+      // Its initializer's globals (`const NOW = Date.now()`; through
+      // a property, `let m = Math` then `m.random` is `Math.random`); a
+      // call through what it holds may change it (`nextId()`,
+      // `re.test(s)`).
+      const p = n.parent;
+      const prop = ts.isPropertyAccessExpression(p) && p.expression === n ? p.name.text : undefined;
+      for (const g of initGlobals(k.decl)) {
+        builtins.add(g);
+        if (prop !== undefined && !g.includes(".")) builtins.add(`${g}.${prop}`);
+      }
+      // What the function does with it (issue #99, above `harmless`).
+      if (k.opaque) {
+        const hold = (decl, part) => holdInto(decl, part, k.id);
+        const handed = (fn) => handedTo.add(`${k.id}\0${fn}`);
+        if (useWrites(n, ownPart(k), true, hold, handed)) writesState.add(k.id);
+      }
+    } else if ((k.kind === "local" || k.kind === "param") && k.decl && ts.isIdentifier(n)) {
+      let uses = localUses.get(k.decl);
+      if (!uses) localUses.set(k.decl, (uses = []));
+      uses.push(n);
+    } else if (k.kind === "alias") {
+      // `out.log(..)` with `const out = console`: `console.log`.
+      builtins.add(k.name);
+      const p = n.parent;
+      if (!k.name.includes(".") && ts.isPropertyAccessExpression(p) && p.expression === n) {
+        builtins.add(`${k.name}.${p.name.text}`);
+      }
+    } else if (k.kind === "namespace") {
+      const read = namespaceRead(n);
+      const exports = exportsOf(k.symbol);
+      if (read && exports.has(read.name) && exports.get(read.name) !== undefined) {
+        use(read.node, symbolKind(exports.get(read.name), read.name), read.name);
+      } else {
+        // Handed on, a computed key, spread, a name it does not export:
+        // any of its exports may run or change. The function writes
+        // `<module>:*` (so it is left out), and every opaque binding the
+        // module exports is changed for its readers (below `changed`).
+        // One entry per use, not one per export: n functions handing on
+        // a module of n exports stay linear.
+        const sf = k.symbol.valueDeclaration;
+        writesState.add(`${relOf(sf)}:*`);
+        wholesale.add(k.symbol);
+      }
+    } else if (k.kind === "global") {
+      builtins.add(name);
+      const p = n.parent;
+      if (QUALIFIED_GLOBALS.has(name) && ts.isPropertyAccessExpression(p) && p.expression === n) {
+        builtins.add(`${name}.${p.name.text}`);
+      }
+    }
+  };
   const visit = (n, depth, ownThis) => {
     if (ts.isIdentifier(n)) {
       if (n.text === "arguments" && ownThis && !isNameOnly(n)) builtins.add("arguments");
-      if (!isNameOnly(n) && !isTypePosition(n)) {
-        const k = kindOf(n);
-        if (k.kind === "function") calls.add(k.id);
-        else if (k.kind === "class") classes.add(k.id);
-        else if (k.kind === "external") external.add(k.name);
-        else if (k.kind === "state") {
-          readsState.add(k.id);
-          // Its initializer's globals (`const NOW = Date.now()`; through
-          // a property, `let m = Math` then `m.random` is `Math.random`); a
-          // call through what it holds may change it (`nextId()`,
-          // `re.test(s)`).
-          const p = n.parent;
-          const prop = ts.isPropertyAccessExpression(p) && p.expression === n ? p.name.text : undefined;
-          for (const g of initGlobals(k.decl)) {
-            builtins.add(g);
-            if (prop !== undefined && !g.includes(".")) builtins.add(`${g}.${prop}`);
-          }
-          // What the function does with it (issue #99, above `harmless`).
-          if (k.opaque) {
-            const hold = (decl, part) => holdInto(decl, part, k.id);
-            const handed = (fn) => handedTo.add(`${k.id}\0${fn}`);
-            if (useWrites(n, ownPart(k), true, hold, handed)) writesState.add(k.id);
-          }
-        } else if ((k.kind === "local" || k.kind === "param") && k.decl) {
-          let uses = localUses.get(k.decl);
-          if (!uses) localUses.set(k.decl, (uses = []));
-          uses.push(n);
-        } else if (k.kind === "alias") {
-          // `out.log(..)` with `const out = console`: `console.log`.
-          builtins.add(k.name);
-          const p = n.parent;
-          if (!k.name.includes(".") && ts.isPropertyAccessExpression(p) && p.expression === n) {
-            builtins.add(`${k.name}.${p.name.text}`);
-          }
-        } else if (k.kind === "global") {
-          builtins.add(n.text);
-          const p = n.parent;
-          if (QUALIFIED_GLOBALS.has(n.text) && ts.isPropertyAccessExpression(p) && p.expression === n) {
-            builtins.add(`${n.text}.${p.name.text}`);
-          }
-        }
-      }
+      if (!isNameOnly(n) && !isTypePosition(n)) use(n, kindOf(n), n.text);
       return;
     }
     if (n.kind === ts.SyntaxKind.ThisKeyword && ownThis) builtins.add("this");
@@ -1590,6 +1687,7 @@ for (const f of out) {
 }
 const changed = new Set();
 for (const f of out) for (const s of f.writes_state) changed.add(s);
+wholesaleStates(changed);
 const runsAt = {};
 for (const sf of program.getSourceFiles()) {
   if (!isProjectFile(sf)) continue;

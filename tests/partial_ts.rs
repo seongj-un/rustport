@@ -1078,7 +1078,9 @@ process.stdout.write(`${JSON.stringify(rows)} ${t}\n`);
 /// `const h = handlers.onItem`, a callback's or loop's parameter) and parts
 /// changed through a name, a method or a function are writes of it; the
 /// standard container methods, property reads and what they hand to names
-/// stay reads, and `const sq = square` is a call of `square`.
+/// stay reads, and `const sq = square` is a call of `square`. Through a
+/// namespace import (`ns.ts`, Argus on PR #100) `o.name` is that export;
+/// the namespace handed on or read with a computed key is all of it.
 #[test]
 fn ts_facts_count_every_use_that_may_run_or_let_out_module_state() {
     let src = repo().join("tests/fixtures/ts/opaquestate/src");
@@ -1148,13 +1150,46 @@ fn ts_facts_count_every_use_that_may_run_or_let_out_module_state() {
         .find(|f| f.id == "opaque.ts:rAlias")
         .unwrap();
     assert_eq!(alias.calls, ["opaque.ts:square"]);
+
+    // Through a namespace import (issue #99, Argus on PR #100).
+    let function = |id: &str| {
+        facts
+            .facts
+            .functions
+            .iter()
+            .find(|f| f.id == id)
+            .unwrap_or_else(|| panic!("{id}"))
+    };
+    for (name, states) in [
+        ("wNsMethod", &["other.ts:otherStore"][..]),
+        ("wNsHanded", &["other.ts:otherLog"][..]),
+        ("wNsElement", &["other.ts:otherStore"][..]),
+        // Handed on or read with a computed key: all of it, as one entry.
+        ("wNsComputed", &["other.ts:*"][..]),
+        ("wNsWhole", &["other.ts:*"][..]),
+        ("wSelf", &["ns.ts:nsLog"][..]),
+    ] {
+        let f = function(&format!("ns.ts:{name}"));
+        assert_eq!(f.writes_state, states, "{name}");
+    }
+    assert_eq!(function("ns.ts:cNsCall").calls, ["other.ts:bumpAll"]);
+    // LIMITS is read here; a function hands the namespace on, so it may
+    // change.
+    let table = function("ns.ts:rNsTable");
+    assert!(table.writes_state.is_empty(), "{:?}", table.writes_state);
+    assert_eq!(table.reads_state, ["other.ts:LIMITS"]);
+    assert_eq!(table.reads_changing_state, ["other.ts:LIMITS"]);
+    let pure = function("ns.ts:rNsPure");
+    assert!(pure.writes_state.is_empty() && pure.reads_state.is_empty());
+    assert_eq!(pure.calls, ["other.ts:twice"]);
 }
 
 /// The worst shapes of the lookups of issue #99: n functions each reading
 /// one of n properties of one table, a chain of n locals each handed the
 /// one before (the last called), n functions each finding a name in a
 /// typed table of functions, n bindings each made by a function returning
-/// the next one's call, and n callbacks each handed a table's rows.
+/// the next one's call, n callbacks each handed a table's rows, and a
+/// namespace of n exports read by name and handed on n times each.
 fn opaque_shapes(src: &Path, n: usize) {
     write(&src.join("package.json"), "{\"type\": \"module\"}\n");
     let mut table = String::from("const T = {\n");
@@ -1203,6 +1238,21 @@ fn opaque_shapes(src: &Path, n: usize) {
         ));
     }
     write(&src.join("rows.ts"), &rows);
+    // A module of n exports reached through a namespace: n functions each
+    // reading one by name, n each handing the namespace on (issue #99,
+    // Argus on PR #100).
+    let mut exported = String::new();
+    for i in 0..n {
+        exported.push_str(&format!("export const b{i} = {{ n: [{i}] }};\n"));
+    }
+    write(&src.join("exported.ts"), &exported);
+    let mut ns = String::from("import * as o from \"./exported.ts\";\n");
+    for i in 0..n {
+        ns.push_str(&format!(
+            "export function u{i}(): number {{\n  return o.b{i}.n.length;\n}}\nexport function h{i}(f: (m: unknown) => void): void {{\n  f(o);\n}}\n"
+        ));
+    }
+    write(&src.join("ns.ts"), &ns);
 }
 
 /// The facts of `opaque_shapes`, n = 2000 and 4000, in linear time (4000
@@ -1236,6 +1286,10 @@ fn ts_facts_of_2000_opaque_uses_read_in_time() {
             // However deep the chain of calls, a0 gets a class: a read or,
             // past the stack, a write of what is not known.
             assert!(f("made.ts:last").writes_state.len() <= 1);
+            let u = f(&format!("ns.ts:u{last}"));
+            assert_eq!(u.reads_state, [format!("exported.ts:b{last}")]);
+            assert_eq!(u.reads_changing_state, u.reads_state);
+            assert_eq!(f(&format!("ns.ts:h{last}")).writes_state, ["exported.ts:*"]);
             fastest = fastest.min(elapsed);
         }
         took.push(fastest);
