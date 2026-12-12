@@ -882,11 +882,58 @@ fn ints_writes_calls_returns_and_aliased_results() {
     }
 }
 
+/// `ints` keeps each thread's open functions apart (Momus's review of PR
+/// #95, issue #96): `outer1` waits in a thread while another thread runs
+/// `outer2`, which calls `inner2`. One list for the whole process made
+/// `outer2` a call of `outer1`.
+#[test]
+fn ints_keeps_the_calls_of_each_thread_apart() {
+    let script = concat!(
+        "import threading\n\ninside = threading.Event()\ngo = threading.Event()\n\n\n",
+        "def helper1():\n    return 1\n\n\n",
+        "def outer1():\n    inside.set()\n    go.wait()\n    return helper1()\n\n\n",
+        "def inner2():\n    return 2\n\n\n",
+        "def outer2():\n    return inner2()\n\n\n",
+        "t1 = threading.Thread(target=outer1)\nt1.start()\ninside.wait()\n",
+        "t2 = threading.Thread(target=outer2)\nt2.start()\nt2.join()\ngo.set()\nt1.join()\n",
+    );
+    let line = |name: &str| {
+        let at = script
+            .lines()
+            .position(|l| l.starts_with(&format!("def {name}(")))
+            .unwrap();
+        format!("main.py:{}", at + 1)
+    };
+    let dir = tempfile::tempdir().unwrap();
+    write(&dir.path().join("src/main.py"), script);
+    let out = Run::new("python3")
+        .args(["-I", "-B"])
+        .arg(repo().join("frontends/python/partial_hooks.py"))
+        .arg("ints")
+        .arg(dir.path().join("src"))
+        .arg("record.json")
+        .arg("-")
+        .arg(dir.path().join("src/main.py"))
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    let record: Value =
+        serde_json::from_slice(&fs::read(dir.path().join("record.json")).unwrap()).unwrap();
+    let mut expected = vec![
+        serde_json::json!([line("outer1"), line("helper1")]),
+        serde_json::json!([line("outer2"), line("inner2")]),
+    ];
+    expected.sort_by_key(|e| e.to_string());
+    assert_eq!(record["edges"], serde_json::json!(expected), "{record}");
+}
+
 /// `ints` on worst shapes of 2000 and 4000 (4000 must take less than three
 /// times 2000 plus half a second): a call chain 2000 deep, 2000
 /// generators resumed in turn, 2000 functions each handed one list of n
 /// lists (each checked for returning one of them, within the run's
-/// values limit) and returning it.
+/// values limit) and returning it, and 2000 more returning a new list
+/// (each check walks the whole argument, issue #96).
 #[test]
 fn ints_writes_calls_and_aliases_of_2000_in_time() {
     let mut took = Vec::new();

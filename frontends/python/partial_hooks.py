@@ -51,6 +51,8 @@ import runpy
 import sys
 import time
 import types
+# Already loaded at startup (the import system uses it): no cost of its own.
+from _thread import get_ident
 
 MAX_CALLS = 64
 MAX_ITEMS = 100_000
@@ -501,13 +503,15 @@ def monitored(project, record_path, selected, mode):
     # `ints`: the calls between project functions the run made, (caller,
     # callee) by key (Momus's review of PR #90, issue #92: a method called
     # through a field's field, a local record or an unannotated argument is
-    # in no static fact). `active` holds the open project functions,
-    # innermost last, as (key, frame id); a nested function or lambda is
-    # not one (what it calls counts for the function around it, as the
-    # static facts count it), and a module's code is a barrier (None): its
-    # calls at import are no function's.
+    # in no static fact). `actives` holds per thread the open project
+    # functions, innermost last, as (key, frame id): threads take turns,
+    # and one list made calls across them and dropped another thread's
+    # open functions (Momus's review of PR #95, issue #96). A nested
+    # function or lambda is not one (what it calls counts for the function
+    # around it, as the static facts count it), and a module's code is a
+    # barrier (None): its calls at import are no function's.
     edges = set()
-    active = []
+    actives = {}
     # `ints`: the functions that returned an object their arguments reach
     # and the caller could change (`aliased`, checked on each function's
     # first MAX_CALLS calls; Argus's review of PR #90, issue #92: the core
@@ -637,11 +641,15 @@ def monitored(project, record_path, selected, mode):
 
     def enter(key, code, frame):
         """A project function starts or resumes in `frame`: the call is an
-        edge from the innermost open function."""
+        edge from the innermost open function of its thread."""
+        if "<" in code.co_qualname and code.co_name != "<module>":
+            return
+        thread = get_ident()
+        active = actives.get(thread)
+        if active is None:
+            active = actives[thread] = []
         if code.co_name == "<module>":
             active.append((None, id(frame)))
-            return
-        if "<" in code.co_qualname:
             return
         if active and active[-1][0] is not None and len(edges) < MAX_EDGES:
             edges.add((active[-1][0], key))
@@ -649,9 +657,12 @@ def monitored(project, record_path, selected, mode):
 
     def leave(code, frame):
         """The function of `frame` returned, raised or yielded: it is the
-        innermost open one, unless a frame above it ended unseen (then
-        those go too)."""
+        innermost open one of its thread, unless a frame above it ended
+        unseen (then those go too)."""
         if "<" in code.co_qualname and code.co_name != "<module>":
+            return
+        active = actives.get(get_ident())
+        if not active:
             return
         fid = id(frame)
         if active and active[-1][1] == fid:
