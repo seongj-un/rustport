@@ -915,6 +915,60 @@ fn ts_suggest_of_2000_functions_runs_in_time() {
     );
 }
 
+/// `suggest`'s observe run on n functions that each get one array of n
+/// arrays (issue #94's checks: what the arguments reach, what the result
+/// holds, the values and properties counted per call): half return one of
+/// the inner arrays, half a new one. n = 2000 and 4000, 4000 within three
+/// times 2000 plus two seconds: the run's values budget ends the checks
+/// (the case is partly checked), the first calls still tell the returned
+/// arguments apart.
+#[test]
+fn ts_observe_of_2000_functions_runs_in_time() {
+    let mut took = Vec::new();
+    for n in [2000usize, 4000] {
+        let dir = tempfile::tempdir().unwrap();
+        let sample = dir.path().join("many");
+        write(
+            &sample.join("sample.toml"),
+            "name = \"many\"\nlang = \"ts\"\ndescription = \"many functions\"\n\n[original]\nrun = [\"node\", \"--disable-warning=ExperimentalWarning\", \"{src}/main.ts\"]\n\n[rust]\nbin = \"many\"\n",
+        );
+        write(&sample.join("cases/plain/case.toml"), "args = []\n");
+        write(&sample.join("src/package.json"), "{\"type\": \"module\"}\n");
+        let mut core = String::new();
+        for i in 0..n {
+            core.push_str(&format!(
+                "export function f{i}(xs: number[][]): number[] {{\n  return xs[{}];\n}}\n\nexport function g{i}(xs: number[][]): number[] {{\n  return [xs.length + {i}];\n}}\n\n",
+                i % 7
+            ));
+        }
+        write(&sample.join("src/core.ts"), &core);
+        write(
+            &sample.join("src/main.ts"),
+            &format!(
+                "import * as core from \"./core.ts\";\n\nconst data: number[][] = [];\nfor (let i = 0; i < {n}; i++) data.push([i]);\nconst table = core as unknown as Record<string, (xs: number[][]) => number[]>;\nlet t = 0;\nfor (let i = 0; i < {n}; i++) {{\n  t += table[`f${{i}}`](data)[0] + table[`g${{i}}`](data)[0];\n}}\nconsole.log(t);\n"
+            ),
+        );
+        let out = rustport().arg("record").arg(&sample).output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+        let started = Instant::now();
+        let report = suggest(&sample, dir.path());
+        let elapsed = started.elapsed().as_secs_f64();
+        assert!(elapsed < 120.0, "n={n}: {elapsed:.2}s");
+        assert_eq!(report["partly_checked_cases"], serde_json::json!(["plain"]));
+        let f0 = entry(&report, "core.ts:f0");
+        assert!(codes(f0).contains(&"returns_argument".to_string()), "{f0}");
+        let g0 = entry(&report, "core.ts:g0");
+        assert!(codes(g0).is_empty(), "{g0}");
+        took.push(elapsed);
+    }
+    assert!(
+        took[1] < 3.0 * took[0] + 2.0,
+        "n=2000 {:.2}s, n=4000 {:.2}s",
+        took[0],
+        took[1]
+    );
+}
+
 /// Linking n functions of one module (declarations and arrows), n = 2000
 /// and 4000: every stub written, in linear time. Linking is fast (about
 /// 0.6 s and 1.3 s), so the bound is tight, 2.5 times plus 0.5 s, and each
