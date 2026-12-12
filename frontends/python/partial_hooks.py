@@ -17,7 +17,13 @@ folder, the working folder stays) and, at exit, writes a JSON record to
   function's first MAX_CALLS calls), and the distinct combinations of
   argument types (`types`: one shape per parameter, `"int"`,
   `["list", ["float"]]`, ...) with how many calls the function had and
-  how many of them were written (all, unless one could not be).
+  how many of them were written (all, unless one could not be), the same
+  for what the calls returned (`returns`, one shape per call), the
+  functions that returned an object their arguments reach and the caller
+  could change (`aliased`: a list, dict, set or record that is not
+  frozen, on each function's first MAX_CALLS calls), and the calls
+  between project functions the run made (`edges`: [caller, callee] keys;
+  a nested function or lambda counts as the function around it).
 - `capture`: for the functions <ids> names (`file.py:qualname`, comma
   separated), the arguments of each call and its result or exception, as
   typed values (`["int", "12"]`, `["str", "a"]`, `["list", [...]]`; a
@@ -54,6 +60,9 @@ MAX_ITEMS = 100_000
 # stops and says so (`stopped`); compare's capture still checks the chosen
 # functions.
 MAX_CHECKED_VALUES = 4_000_000
+# `ints` keeps at most this many distinct calls between project functions
+# (`edges`); past it the run says it stopped.
+MAX_EDGES = 200_000
 MAX_DEPTH = 32
 I64_MIN = -(1 << 63)
 I64_MAX = (1 << 63) - 1
@@ -335,6 +344,48 @@ def has_wide_int(value, budget, depth=0):
     return False
 
 
+def frozen_record(kind):
+    """Whether instances of a record class cannot change: a NamedTuple, or
+    a dataclass made with `frozen=True`."""
+    if kind.__bases__ == (tuple,):
+        return True
+    params = kind.__dict__.get("__dataclass_params__")
+    try:
+        return object.__getattribute__(params, "frozen") is True
+    except AttributeError:
+        return False
+
+
+def mutable_parts(value, budget, found, depth=0):
+    """Adds the objects reachable from `value` that the caller could
+    change and the bind crate would hand back as new ones (lists, dicts,
+    sets, records that are not frozen) to `found`, by id. Raises
+    Unencodable past `budget` or MAX_DEPTH."""
+    budget[0] -= 1
+    if budget[0] < 0 or depth > MAX_DEPTH:
+        raise Unencodable("too large")
+    kind = type(value)
+    if value is None or kind in SCALAR_SHAPES:
+        return
+    if kind in (list, set, dict):
+        found[id(value)] = value
+    if kind in (list, tuple, set, frozenset):
+        for item in value:
+            mutable_parts(item, budget, found, depth + 1)
+        return
+    if kind is dict:
+        for k, v in value.items():
+            mutable_parts(k, budget, found, depth + 1)
+            mutable_parts(v, budget, found, depth + 1)
+        return
+    items = record_items(value, kind)
+    if items is not None:
+        if not frozen_record(kind):
+            found[id(value)] = value
+        for _, item in items:
+            mutable_parts(item, budget, found, depth + 1)
+
+
 class Project:
     def __init__(self, src):
         self.src = src
@@ -417,6 +468,28 @@ def monitored(project, record_path, selected, mode):
     types_left = [MAX_CHECKED_VALUES]
     left = [MAX_CHECKED_VALUES]
     stopped = [False]
+    # `ints`: the calls between project functions the run made, (caller,
+    # callee) by key (Momus's review of PR #90, issue #92: a method called
+    # through a field's field, a local record or an unannotated argument is
+    # in no static fact). `active` holds the open project functions,
+    # innermost last, as (key, frame id); a nested function or lambda is
+    # not one (what it calls counts for the function around it, as the
+    # static facts count it), and a module's code is a barrier (None): its
+    # calls at import are no function's.
+    edges = set()
+    active = []
+    # `ints`: the functions that returned an object their arguments reach
+    # and the caller could change (`aliased`, checked on each function's
+    # first MAX_CALLS calls; Argus's review of PR #90, issue #92: the core
+    # hands back a new one, so `bag.view().append(3)` no longer changes
+    # `bag`); the open checks by frame, with those objects (kept, so their
+    # ids stay theirs); and the shapes of what each call returned
+    # (`returns`, as `types` writes the arguments').
+    aliased = set()
+    alias_checked = {}
+    open_alias = {}
+    returns = {}
+    returns_left = [MAX_CHECKED_VALUES]
 
     def walk_budget():
         """A budget for one walk out of what the run has left, or None."""
@@ -450,7 +523,27 @@ def monitored(project, record_path, selected, mode):
         if names:
             mutated[key] = sorted(set(mutated.get(key, ())) | set(names))
 
-    def write_types(key, values):
+    def check_alias(key, frame, value):
+        """Whether the call of `frame` returned an object its arguments
+        reached that the caller could change (`mutable_parts`)."""
+        item = open_alias.pop(id(frame), None)
+        if item is None or item[0] != key or key in aliased:
+            return
+        budget = walk_budget()
+        if budget is None:
+            return
+        given = budget[0]
+        found = {}
+        try:
+            mutable_parts(value, budget, found)
+        except Unencodable:
+            stopped[0] = True
+        spend(budget, given)
+        reach = item[1]
+        if any(reach.get(i) is obj for i, obj in found.items()):
+            aliased.add(key)
+
+    def write_types(key, values, store=types, store_left=types_left):
         """Writes the argument types of one call of `key`, on every call,
         not only the first MAX_CALLS: suggest leaves a function out when no
         call's types fit the core, which only every call can say (issue
@@ -459,10 +552,11 @@ def monitored(project, record_path, selected, mode):
         once those types were written. The first call that cannot be
         written (too large, past the types' own limit, a new combination
         past MAX_CALLS distinct) ends the writing for that function, which
-        suggest then does not judge."""
-        seen = types.get(key)
+        suggest then does not judge. With `returns` and its own limit, the
+        same for what the calls returned (issue #92)."""
+        seen = store.get(key)
         if seen is None:
-            seen = types[key] = [0, 0, {}, set()]
+            seen = store[key] = [0, 0, {}, set()]
         seen[0] += 1
         if seen[1] + 1 != seen[0]:
             return
@@ -470,13 +564,13 @@ def monitored(project, record_path, selected, mode):
         if kinds in seen[3]:
             seen[1] += 1
             return
-        budget = [min(MAX_ITEMS, types_left[0])]
+        budget = [min(MAX_ITEMS, store_left[0])]
         given = budget[0]
         try:
             combo = [shape(v, budget) for v in values]
         except Unencodable:
             combo = None
-        types_left[0] -= given - max(budget[0], 0)
+        store_left[0] -= given - max(budget[0], 0)
         if combo is None:
             return
         text = json.dumps(combo)
@@ -490,6 +584,33 @@ def monitored(project, record_path, selected, mode):
         seen[1] += 1
         if all(kind in SCALAR_SHAPES or kind is NONE_TYPE for kind in kinds):
             seen[3].add(kinds)
+
+    def enter(key, code, frame):
+        """A project function starts or resumes in `frame`: the call is an
+        edge from the innermost open function."""
+        if code.co_name == "<module>":
+            active.append((None, id(frame)))
+            return
+        if "<" in code.co_qualname:
+            return
+        if active and active[-1][0] is not None and len(edges) < MAX_EDGES:
+            edges.add((active[-1][0], key))
+        active.append((key, id(frame)))
+
+    def leave(code, frame):
+        """The function of `frame` returned, raised or yielded: it is the
+        innermost open one, unless a frame above it ended unseen (then
+        those go too)."""
+        if "<" in code.co_qualname and code.co_name != "<module>":
+            return
+        fid = id(frame)
+        if active and active[-1][1] == fid:
+            active.pop()
+            return
+        for i in range(len(active) - 1, -1, -1):
+            if active[i][1] == fid:
+                del active[i:]
+                return
 
     def key_of(code):
         found = keys.get(code, False)
@@ -513,6 +634,7 @@ def monitored(project, record_path, selected, mode):
         frame = sys._getframe(1)
         values = arguments(code, frame)
         if mode == "ints":
+            enter(key, code, frame)
             wide_walk(key, values)
             if key not in mutated and checked.get(key, 0) < MAX_CALLS:
                 budget = walk_budget()
@@ -527,6 +649,21 @@ def monitored(project, record_path, selected, mode):
             # defined there; it has no arguments to write.
             if code.co_name != "<module>":
                 write_types(key, values)
+                if key not in aliased and alias_checked.get(key, 0) < MAX_CALLS:
+                    budget = walk_budget()
+                    if budget is not None:
+                        given = budget[0]
+                        reach = {}
+                        try:
+                            for v in values:
+                                mutable_parts(v, budget, reach)
+                        except Unencodable:
+                            reach = None
+                        spend(budget, given)
+                        if reach is not None:
+                            alias_checked[key] = alias_checked.get(key, 0) + 1
+                            if reach:
+                                open_alias[id(frame)] = (key, reach)
             return None
         entries = calls.setdefault(key, [])
         stack = pending.setdefault(code, [])
@@ -557,8 +694,13 @@ def monitored(project, record_path, selected, mode):
         if key is None:
             return monitoring.DISABLE
         if mode == "ints":
+            frame = sys._getframe(1)
+            leave(code, frame)
             wide_walk(key, value)
-            check_end(key, sys._getframe(1))
+            check_end(key, frame)
+            check_alias(key, frame, value)
+            if code.co_name != "<module>":
+                write_types(key, [value], returns, returns_left)
             return None
         stack = pending.get(code)
         entry = stack.pop() if stack else None
@@ -575,7 +717,10 @@ def monitored(project, record_path, selected, mode):
         if not key:
             return None
         if mode == "ints":
-            check_end(key, sys._getframe(1))
+            frame = sys._getframe(1)
+            leave(code, frame)
+            check_end(key, frame)
+            open_alias.pop(id(frame), None)
             return None
         stack = pending.get(code)
         entry = stack.pop() if stack else None
@@ -584,13 +729,40 @@ def monitored(project, record_path, selected, mode):
             calls[key].append(ended(entry))
         return None
 
+    # `ints`: a generator leaves the open functions when it yields and
+    # comes back when it resumes (also by `throw()`), under whoever
+    # resumed it.
+    def on_yield(code, offset, value):
+        if key_of(code) is None:
+            return monitoring.DISABLE
+        leave(code, sys._getframe(1))
+        return None
+
+    def on_resume(code, offset):
+        key = key_of(code)
+        if key is None:
+            return monitoring.DISABLE
+        enter(key, code, sys._getframe(1))
+        return None
+
+    # PY_THROW cannot be disabled (returning DISABLE raises ValueError in
+    # the program and drops the callback): it only reads, like on_unwind.
+    def on_throw(code, offset, exception):
+        key = keys.get(code)
+        if key:
+            enter(key, code, sys._getframe(1))
+        return None
+
     def finish():
         monitoring.set_events(tool, 0)
         if mode == "ints":
-            written = {key: {"calls": n, "written": w, "combos": [combos[text] for text in sorted(combos)]}
-                       for key, (n, w, combos, _) in types.items() if n}
+            def written(store):
+                return {key: {"calls": n, "written": w, "combos": [combos[text] for text in sorted(combos)]}
+                        for key, (n, w, combos, _) in store.items() if n}
             write(record_path, {"python": python_version(), "wide": sorted(wide),
-                                "mutated": mutated, "stopped": stopped[0], "types": written})
+                                "mutated": mutated, "stopped": stopped[0] or len(edges) >= MAX_EDGES,
+                                "types": written(types), "returns": written(returns),
+                                "aliased": sorted(aliased), "edges": sorted([a, b] for a, b in edges)})
         else:
             write(record_path, {"python": python_version(), "calls": calls})
 
@@ -598,7 +770,13 @@ def monitored(project, record_path, selected, mode):
     monitoring.register_callback(tool, events.PY_START, on_start)
     monitoring.register_callback(tool, events.PY_RETURN, on_return)
     monitoring.register_callback(tool, events.PY_UNWIND, on_unwind)
-    monitoring.set_events(tool, events.PY_START | events.PY_RETURN | events.PY_UNWIND)
+    wanted = events.PY_START | events.PY_RETURN | events.PY_UNWIND
+    if mode == "ints":
+        monitoring.register_callback(tool, events.PY_YIELD, on_yield)
+        monitoring.register_callback(tool, events.PY_RESUME, on_resume)
+        monitoring.register_callback(tool, events.PY_THROW, on_throw)
+        wanted |= events.PY_YIELD | events.PY_RESUME | events.PY_THROW
+    monitoring.set_events(tool, wanted)
 
 
 def python_version():

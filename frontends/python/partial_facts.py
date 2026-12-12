@@ -438,12 +438,18 @@ class Facts:
                     found.add(cls)
         return found
 
-    def method_calls(self, seeds, attrs):
+    def method_calls(self, seeds, attrs, far):
         """The methods a function may call or read (`x.m(..)`, `x.prop`):
         every attribute name it uses that is a method of a class near one
         of `seeds` (its own class, its parameters' and return's annotated
-        classes, `near`), as ids; and whether it ran out of
-        MAX_METHOD_CHECKS looking (then the answer is incomplete)."""
+        classes, `near`), as ids; and whether the answer is incomplete. It
+        is when looking took more than MAX_METHOD_CHECKS, or when a name in
+        `far` (used on an object these classes do not settle: past one
+        field of `self` or an annotated parameter, a call's result, a
+        local, an unannotated parameter) is also a method of a class
+        outside them (`self.mid.leaf.touch()`, `Leaf(n).touch()`,
+        `x.touch()`): the function may call that one, which no static fact
+        shows (Momus's review of PR #90, issue #92)."""
         reach = set()
         for seed in seeds:
             reach |= self.near(seed)
@@ -471,6 +477,14 @@ class Facts:
                 for owner in self.methods_by_name.get(attr, ()):
                     if owner in reach:
                         out.add(f"{owner[0]}:{owner[1]}.{attr}")
+        # A far name some class outside them defines. Each name stops at
+        # its first such class, so this costs at most one check per class
+        # defining a name used, or per near class and name (both checked
+        # against MAX_METHOD_CHECKS above).
+        for attr in far:
+            if any(owner not in reach for owner in self.methods_by_name.get(attr, ())):
+                cut = True
+                break
         return out, cut
 
     def method_of(self, owner, name):
@@ -974,12 +988,38 @@ class Facts:
         for a in args.posonlyargs + args.args + args.kwonlyargs:
             seeds |= self.annotation_classes(module, a.annotation)
         seeds |= self.annotation_classes(module, func.returns)
+        # The objects whose class these settle: the own object and the
+        # annotated parameters, one field down (`self.prev.m()`), and a
+        # class or module named outright (`Point.parse`). A method name used
+        # on anything else is `far` (`method_calls`).
+        rooted = {a.arg for a in args.posonlyargs + args.args + args.kwonlyargs
+                  if a.annotation is not None}
+        if own is not None:
+            rooted.add(own)
+        every_param = {p["name"] for p in params}
+
+        def settled(receiver):
+            if isinstance(receiver, ast.Attribute):
+                return isinstance(receiver.value, ast.Name) and receiver.value.id in rooted
+            if not isinstance(receiver, ast.Name):
+                return False
+            if receiver.id in rooted:
+                return True
+            if receiver.id in every_param or receiver.id in local:
+                return False
+            named, _ = self.resolve_chain(module, receiver.id, [])
+            return named is not None and named[0] in ("class", "module", "external")
+
         attrs = set()
+        far = set()
         seen = set()
         for stmt in func.body:
             for node in ast.walk(stmt):
                 if isinstance(node, ast.Attribute):
                     attrs.add(node.attr)
+                    if node.attr in self.methods_by_name and node.attr not in far \
+                            and not settled(node.value):
+                        far.add(node.attr)
                 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)):
                     nested = True
                 elif isinstance(node, (ast.Yield, ast.YieldFrom)):
@@ -1059,7 +1099,7 @@ class Facts:
                         external.add(found[1])
                     elif found[0] == "class":
                         classes.add(f"{found[1]}:{found[2]}")
-        found, unresolved = self.method_calls(seeds, attrs)
+        found, unresolved = self.method_calls(seeds, attrs, far)
         calls |= found
         return {
             "id": f"{module.rel}:{qualname}",

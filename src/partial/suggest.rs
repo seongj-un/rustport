@@ -242,6 +242,18 @@ pub struct Measured {
     pub partly_checked: Vec<String>,
     /// Per function, the argument types of the cases' calls.
     pub types: BTreeMap<(String, u32), ArgTypes>,
+    /// The calls between project functions the cases made, (caller,
+    /// callee) by (file, first line): added to the static calls, so a
+    /// method reached through a field's field, a local record or an
+    /// unannotated argument is in the bundle and its reasons spread
+    /// (issue #92).
+    pub edges: BTreeSet<((String, u32), (String, u32))>,
+    /// Per function, the shapes of what the cases' calls returned (one
+    /// per combination).
+    pub returns: BTreeMap<(String, u32), ArgTypes>,
+    /// The functions that returned an object their arguments reach and
+    /// the caller could change.
+    pub aliased: BTreeSet<(String, u32)>,
     pub wall_s: f64,
     pub cases: usize,
     pub missing: Vec<String>,
@@ -535,7 +547,7 @@ fn own_reasons(
     if f.methods_unresolved {
         reasons.push(Reason::new(
             "method_calls",
-            "부를 수 있는 메서드를 모두 정하지 못했습니다(같은 이름의 메서드를 가진 클래스나 필드가 너무 많습니다)",
+            "부를 수 있는 메서드를 모두 정하지 못했습니다(쓰는 이름이 자기 클래스, 매개변수·반환 힌트의 클래스와 그 필드의 클래스 밖에서도 메서드 이름이거나, 같은 이름의 메서드를 가진 클래스가 너무 많습니다)",
         ));
     }
     if f.is_async {
@@ -687,6 +699,43 @@ fn no_call_crosses(
     ))
 }
 
+/// Why no call of the cases could pass through the core, when every
+/// returned value the cases saw has a type the core's return type does not
+/// take (`()` takes only None); None when one has, a returned value was
+/// not written or none returned.
+fn no_return_fits(
+    boundary: &bind_py::Boundary,
+    returned: &ArgTypes,
+    records: &BTreeMap<String, bind_py::BoundRecord>,
+) -> Option<String> {
+    if returned.calls == 0 || returned.written != returned.calls {
+        return None;
+    }
+    let mut first: Option<Value> = None;
+    for text in &returned.combos {
+        let combo: Vec<Value> = serde_json::from_str(text).ok()?;
+        let [shape] = combo.as_slice() else {
+            return None;
+        };
+        let fits = if boundary.returns == "()" {
+            shape == "none"
+        } else {
+            bind_py::accepts(&boundary.returns, shape, records)
+        };
+        if fits {
+            return None;
+        }
+        first.get_or_insert_with(|| shape.clone());
+    }
+    let shape = first?;
+    Some(format!(
+        "케이스의 호출 {}번 모두 돌려준 값의 타입이 core 반환 타입과 정확히 맞지 않습니다(core {}, 케이스의 값 {}). core는 자기 타입으로 돌려주므로 함수 대조에서 모두 다릅니다. 힌트를 실제 값에 맞추거나, 그 타입으로 돌려주게 해 주세요",
+        returned.calls,
+        boundary.returns,
+        escape_controls(&bind_py::shape_text(&shape))
+    ))
+}
+
 /// Judges every function of `facts`. `measured` is the sample's profile,
 /// when there is one; `entry` its entry script ([`entry_script`]).
 pub fn analyze(
@@ -715,7 +764,7 @@ pub fn analyze(
         .map(|(i, f)| (f.id.as_str(), i))
         .collect();
     let n = facts.functions.len();
-    let callees: Vec<Vec<usize>> = facts
+    let mut callees: Vec<Vec<usize>> = facts
         .functions
         .iter()
         .map(|f| {
@@ -725,6 +774,31 @@ pub fn analyze(
                 .collect()
         })
         .collect();
+    // The calls the cases made, which no static fact may show (issue
+    // #92), by each function's first line as the hooks key it.
+    if let Some(m) = &measured {
+        let by_line: BTreeMap<(&str, u32), usize> = facts
+            .functions
+            .iter()
+            .enumerate()
+            .map(|(i, f)| ((f.file.as_str(), f.code_line), i))
+            .collect();
+        let mut present: BTreeSet<(usize, usize)> = callees
+            .iter()
+            .enumerate()
+            .flat_map(|(i, list)| list.iter().map(move |&c| (i, c)))
+            .collect();
+        for ((from_file, from_line), (to_file, to_line)) in &m.edges {
+            if let (Some(&from), Some(&to)) = (
+                by_line.get(&(from_file.as_str(), *from_line)),
+                by_line.get(&(to_file.as_str(), *to_line)),
+            ) && from != to
+                && present.insert((from, to))
+            {
+                callees[from].push(to);
+            }
+        }
+    }
     let mut judged: Vec<Judged> = Vec::with_capacity(n);
     for f in &facts.functions {
         let wide = measured
@@ -788,14 +862,39 @@ pub fn analyze(
         // back to the original for a value of another type, a boundary
         // mismatch no core can fix (Momus's third review of PR #84: a
         // `float` parameter given `int`s, as JSON's `50` reads).
-        if let Some(sig) = signatures.get(&f.id)
-            && let Some(Ok(boundary)) = sig.boundary(&records)
-            && let Some(types) = measured
-                .as_ref()
-                .and_then(|m| m.types.get(&(f.file.clone(), f.code_line)))
-            && let Some(detail) = no_call_crosses(&boundary, f, types, &by_path)
+        let key = (f.file.clone(), f.code_line);
+        let boundary = signatures
+            .get(&f.id)
+            .and_then(|sig| sig.boundary(&records))
+            .and_then(Result::ok);
+        let mut no_args_cross = false;
+        if let Some(boundary) = &boundary
+            && let Some(types) = measured.as_ref().and_then(|m| m.types.get(&key))
+            && let Some(detail) = no_call_crosses(boundary, f, types, &by_path)
         {
             reasons.push(Reason::new("arg_types", detail));
+            no_args_cross = true;
+        }
+        // No call of the cases returned a value of the core's return type:
+        // the core hands back its own, so every call differs (Argus's
+        // review of PR #90, issue #92: `Point.origin` returns `cls(0, 0)`
+        // where the fields are `float`, and the core's f64 fields give
+        // `0.0`). Not said again when no call crosses at all.
+        if !no_args_cross
+            && let Some(boundary) = &boundary
+            && let Some(returned) = measured.as_ref().and_then(|m| m.returns.get(&key))
+            && let Some(detail) = no_return_fits(boundary, returned, &by_path)
+        {
+            reasons.push(Reason::new("return_types", detail));
+        }
+        // A returned object the arguments reach: the core hands back a new
+        // one, so a caller changing it no longer changes its argument
+        // (Argus's review of PR #90, issue #92: `return self.items`).
+        if measured.as_ref().is_some_and(|m| m.aliased.contains(&key)) {
+            reasons.push(Reason::new(
+                "returns_argument",
+                "케이스를 실행해 보니 인자에서 닿는 객체(list, dict, set, frozen이 아닌 레코드)를 그대로 돌려줍니다. 경계를 넘으면 새 객체가 되어, 호출한 쪽이 돌려받은 값을 바꿔도 인자는 바뀌지 않습니다",
+            ));
         }
         // The function comparison imports the module of a chosen function;
         // an entry script that runs code at import would run the program
@@ -1036,22 +1135,44 @@ pub fn measure(sample: &Sample, isolation: crate::sandbox::Isolation) -> Result<
                 if one["stopped"].as_bool() == Some(true) {
                     measured.partly_checked.push(case.name.clone());
                 }
-                for (key, seen) in one["types"].as_object().into_iter().flatten() {
-                    if let Some((file, line)) = key.rsplit_once(':')
-                        && let Ok(line) = line.parse()
-                    {
-                        let entry = measured.types.entry((file.to_string(), line)).or_default();
-                        // A record without the numbers is not judged
-                        // (written stays below calls).
-                        entry.calls = entry
-                            .calls
-                            .saturating_add(seen["calls"].as_u64().unwrap_or(u64::MAX));
-                        entry.written = entry
-                            .written
-                            .saturating_add(seen["written"].as_u64().unwrap_or(0));
-                        for combo in seen["combos"].as_array().into_iter().flatten() {
-                            entry.combos.insert(combo.to_string());
+                for (field, store) in [
+                    ("types", &mut measured.types),
+                    ("returns", &mut measured.returns),
+                ] {
+                    for (key, seen) in one[field].as_object().into_iter().flatten() {
+                        if let Some((file, line)) = key.rsplit_once(':')
+                            && let Ok(line) = line.parse()
+                        {
+                            let entry = store.entry((file.to_string(), line)).or_default();
+                            // A record without the numbers is not judged
+                            // (written stays below calls).
+                            entry.calls = entry
+                                .calls
+                                .saturating_add(seen["calls"].as_u64().unwrap_or(u64::MAX));
+                            entry.written = entry
+                                .written
+                                .saturating_add(seen["written"].as_u64().unwrap_or(0));
+                            for combo in seen["combos"].as_array().into_iter().flatten() {
+                                entry.combos.insert(combo.to_string());
+                            }
                         }
+                    }
+                }
+                let key_of = |v: &Value| -> Option<(String, u32)> {
+                    let (file, line) = v.as_str()?.rsplit_once(':')?;
+                    Some((file.to_string(), line.parse().ok()?))
+                };
+                for key in one["aliased"].as_array().into_iter().flatten() {
+                    if let Some(key) = key_of(key) {
+                        measured.aliased.insert(key);
+                    }
+                }
+                for pair in one["edges"].as_array().into_iter().flatten() {
+                    if let Some(pair) = pair.as_array()
+                        && let [from, to] = pair.as_slice()
+                        && let (Some(from), Some(to)) = (key_of(from), key_of(to))
+                    {
+                        measured.edges.insert((from, to));
                     }
                 }
                 for (key, names) in one["mutated"].as_object().into_iter().flatten() {
