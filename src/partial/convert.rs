@@ -28,7 +28,7 @@ pub const PLAN_SCHEMA_VERSION: u32 = 3;
 /// Makes `out` ready: a new or empty folder, or an earlier partial output
 /// (it has [`PLAN_FILE`]), whose parts are removed. Any other folder is
 /// refused.
-fn prepare_out(out: &Path) -> Result<(), Error> {
+pub(crate) fn prepare_out(out: &Path) -> Result<(), Error> {
     let fail = |e: std::io::Error| {
         Error::failed(format!(
             "--out 폴더를 준비하지 못했습니다: {}: {e}",
