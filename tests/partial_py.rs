@@ -452,16 +452,18 @@ fn suggest_leaves_out_functions_no_call_could_cross_into() {
     assert_eq!(near["rank"], 1, "{near}");
 }
 
-/// Methods reached where no static fact looks (Momus's review of PR #90,
-/// issue #92): through a field's field (`self.mid.leaf.touch()`), a local
-/// record (`Leaf(n).touch()`) and an unannotated argument (`x.touch()`);
-/// `Leaf.touch` changes module state and `Leaf.shout` prints, so none of
-/// their callers is a candidate. Two judges: the static facts call a
-/// method name that a class outside the function's classes also defines
-/// unresolved (`Top.never`, which no case runs, shows that judge alone),
-/// and the cases' run adds the calls it saw (`apply(f, x)` calls
-/// `Leaf.touch` through a parameter, which no static fact shows: that
-/// judge alone).
+/// Methods reached past the function's own classes (Momus's review of PR
+/// #90, issue #92): through a field's field (`self.mid.leaf.touch()`), a
+/// local record (`Leaf(n).touch()`) and an unannotated argument
+/// (`x.touch()`); `Leaf.touch` changes module state and `Leaf.shout`
+/// prints, so none of their callers is a candidate. Three judges: the
+/// static facts follow the field annotations to the field's field's class
+/// and call its method (issue #96; `Top.never`, which no case runs, shows
+/// that judge alone), call a method name used on an object nothing
+/// settles unresolved when a class outside the function's classes also
+/// defines it (`Top.never_local`, also never run), and the cases' run adds
+/// the calls it saw (`apply(f, x)` calls `Leaf.touch` through a
+/// parameter, which no static fact shows: that judge alone).
 #[test]
 fn suggest_follows_methods_through_fields_locals_and_arguments() {
     let dir = tempfile::tempdir().unwrap();
@@ -483,7 +485,8 @@ fn suggest_follows_methods_through_fields_locals_and_arguments() {
         "    def loud(self) -> int:\n        return self.mid.leaf.shout()\n\n",
         "    def logged(self) -> int:\n        return self.mid.leaf.touch()\n\n",
         "    def via_local(self) -> int:\n        return Leaf(self.n).touch()\n\n",
-        "    def never(self) -> int:\n        return self.mid.leaf.touch() + 1\n\n\n",
+        "    def never(self) -> int:\n        return self.mid.leaf.touch() + 1\n\n",
+        "    def never_local(self) -> int:\n        return Leaf(self.n).touch() + 1\n\n\n",
         "def sum_touch(leaves) -> int:\n    t = 0\n    for x in leaves:\n        t += x.touch()\n    return t\n\n\n",
         "def apply(f, x) -> int:\n    return f(x)\n\n\n",
         "def scale(n: int) -> int:\n    return n * 3\n",
@@ -507,12 +510,24 @@ fn suggest_follows_methods_through_fields_locals_and_arguments() {
         !codes(entry(&report, "textcore.py:Leaf.touch")).is_empty(),
         "{report}"
     );
+    // The field's field's class, from the annotations: its method is a
+    // call, whose reason spreads.
+    for (id, callee) in [
+        ("textcore.py:Top.loud", "textcore.py:Leaf.shout"),
+        ("textcore.py:Top.logged", "textcore.py:Leaf.touch"),
+        ("textcore.py:Top.never", "textcore.py:Leaf.touch"),
+    ] {
+        let found = entry(&report, id);
+        assert!(
+            codes(found).contains(&"bundle".to_string()),
+            "{id}: {found}"
+        );
+        assert!(details(found).contains(callee), "{id}: {found}");
+    }
     for id in [
-        "textcore.py:Top.loud",
-        "textcore.py:Top.logged",
         "textcore.py:Top.via_local",
         "textcore.py:sum_touch",
-        "textcore.py:Top.never",
+        "textcore.py:Top.never_local",
     ] {
         let found = entry(&report, id);
         assert!(
@@ -532,6 +547,101 @@ fn suggest_follows_methods_through_fields_locals_and_arguments() {
     // A function with nothing against it stays a candidate.
     let scale = entry(&report, "textcore.py:scale");
     assert!(codes(scale).is_empty(), "{scale}");
+    let near = entry(&report, "textcore.py:near_pairs");
+    assert_eq!(near["rank"], 1, "{near}");
+}
+
+/// Method names a builtin value has too, beside classes that define them
+/// (Momus's review of PR #95, issue #96): `", ".join(parts)`, a local
+/// dict's `.get`, `w.strip()` over `words: list[str]`, `c.items()` of a
+/// local dict, `x.upper()` on an unannotated parameter's items. A class
+/// that is no record (`Router`) defines `get`, `join`, `items`, `strip`
+/// and `upper`, and a record (`Word`) defines `strip`, `get` and `join`
+/// that print. The functions stay candidates: a builtin value's
+/// attributes are no project methods (so `Word`'s own methods using them
+/// do not call its printing ones), and a name a builtin value has, used
+/// on an object nothing settles, is left to the cases' calls. `summary`,
+/// which calls two of them, stays too. A name no builtin value has, used
+/// on an unannotated parameter (`poke`), is still unresolved.
+#[test]
+fn suggest_keeps_functions_using_builtin_method_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("dupfind");
+    for (rel, bytes) in tree(&dupfind()) {
+        let path = project.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+    let core = project.join("src/textcore.py");
+    let mut text = fs::read_to_string(&core).unwrap();
+    text.push_str(concat!(
+        "\n\nfrom dataclasses import dataclass\n\n\n",
+        "class Router:\n",
+        "    def get(self, key):\n        print(\"get\", key)\n        return key\n\n",
+        "    def join(self, other):\n        print(\"join\", other)\n        return other\n\n",
+        "    def items(self):\n        print(\"items\")\n        return []\n\n",
+        "    def strip(self):\n        print(\"strip\")\n        return self\n\n",
+        "    def upper(self):\n        print(\"upper\")\n        return self\n\n",
+        "    def touch(self):\n        print(\"touch\")\n        return 1\n\n\n",
+        "@dataclass\nclass Word:\n    n: int\n\n",
+        "    def strip(self) -> int:\n        print(\"strip\", self.n)\n        return self.n\n\n",
+        "    def get(self) -> int:\n        print(\"get\", self.n)\n        return self.n\n\n",
+        "    def join(self) -> int:\n        print(\"join\", self.n)\n        return self.n\n\n",
+        "    def label(self, parts: list[str]) -> str:\n        return \", \".join(parts)\n\n",
+        "    def trimmed(self, others: list[str]) -> list[str]:\n        return [w.strip() for w in others]\n\n",
+        "    def total_len(self, others: list[str]) -> int:\n        n = 0\n        for w in others:\n            n += len(w.strip())\n        return n\n\n",
+        "    def counted(self, items: list[str]) -> dict[str, int]:\n        seen = {}\n        for w in items:\n            seen[w] = seen.get(w, 0) + 1\n        return seen\n\n",
+        "    def first(self, text: str) -> str:\n        return text.strip()\n\n",
+        "    def numbered(self, others: list[str]) -> list[str]:\n        return [f\"{i}:{w.strip()}\" for i, w in enumerate(others)]\n\n\n",
+        "def tally(words: list[str]) -> dict[str, int]:\n    counts = {}\n    for w in words:\n        counts[w] = counts.get(w, 0) + 1\n    return counts\n\n\n",
+        "def label(parts: list[str]) -> str:\n    return \", \".join(parts)\n\n\n",
+        "def top_pairs(words: list[str]) -> list[tuple[str, int]]:\n    c = {}\n    for w in words:\n        c[w] = c.get(w, 0) + 1\n    return sorted(c.items())\n\n\n",
+        "def cleaned(words: list[str]) -> list[str]:\n    return [w.strip() for w in words]\n\n\n",
+        "def summary(words: list[str]) -> str:\n    return label(sorted(tally(words)))\n\n\n",
+        "def shout_all(lines) -> list[str]:\n    return [x.upper() for x in lines]\n\n\n",
+        "def poke(x) -> int:\n    return x.touch()\n",
+    ));
+    fs::write(&core, text).unwrap();
+    let handlers = project.join("src/handlers.py");
+    let text = fs::read_to_string(&handlers)
+        .unwrap()
+        .replace(
+            "from textcore import fingerprint, group_pairs, near_pairs",
+            "from textcore import Word, cleaned, fingerprint, group_pairs, label, near_pairs, shout_all, summary, tally, top_pairs",
+        )
+        .replace(
+            "    max_distance = int(request.param(\"max\", \"2\"))\n",
+            concat!(
+                "    w = Word(1)\n    w.label([\"a\", \"b\"])\n    w.trimmed([\" a \"])\n    w.total_len([\" a \"])\n",
+                "    w.counted([\"a\", \"a\"])\n    w.first(\" x \")\n    w.numbered([\"a\"])\n",
+                "    tally([\"a\", \"b\", \"a\"])\n    label([\"a\"])\n    top_pairs([\"a\", \"b\"])\n",
+                "    cleaned([\" a \"])\n    summary([\"b\", \"a\"])\n    shout_all([\"a\"])\n",
+                "    max_distance = int(request.param(\"max\", \"2\"))\n",
+            ),
+        );
+    assert!(text.contains("shout_all([\"a\"])"));
+    fs::write(&handlers, text).unwrap();
+    let report = suggest(&project, false, dir.path());
+    for id in [
+        "textcore.py:Word.label",
+        "textcore.py:Word.trimmed",
+        "textcore.py:Word.total_len",
+        "textcore.py:Word.counted",
+        "textcore.py:Word.first",
+        "textcore.py:Word.numbered",
+        "textcore.py:tally",
+        "textcore.py:label",
+        "textcore.py:top_pairs",
+        "textcore.py:cleaned",
+        "textcore.py:summary",
+        "textcore.py:shout_all",
+    ] {
+        let found = entry(&report, id);
+        assert!(codes(found).is_empty(), "{id}: {found}");
+    }
+    assert!(!codes(entry(&report, "textcore.py:Word.strip")).is_empty());
+    let poke = entry(&report, "textcore.py:poke");
+    assert!(codes(poke).contains(&"method_calls".to_string()), "{poke}");
     let near = entry(&report, "textcore.py:near_pairs");
     assert_eq!(near["rank"], 1, "{near}");
 }
@@ -1582,7 +1692,9 @@ fn the_reference_partial_conversion_passes_every_case() {
 /// method through a field, a method name 2000 classes define and 2000
 /// functions call, a dataclass of 2000 fields each of another class (the
 /// classes near it are cut at 64, so its users' methods are not known),
-/// and a parameter annotated with a union of 300 classes.
+/// a parameter annotated with a union of 300 classes, class attributes
+/// changed by class methods, and the builtin values and field chains of
+/// issue #96.
 #[test]
 fn facts_read_records_and_methods_of_2000_in_time() {
     let mut took = Vec::new();
@@ -1653,6 +1765,51 @@ fn facts_read_records_and_methods_of_2000_in_time() {
             ),
         );
         let last_file = format!("attrs{}.py", (n - 1) / per_file);
+        // Builtin values (issue #96): n functions using `get`, `join` and
+        // `strip` (which a class defines) on a local dict, a literal, loop
+        // and comprehension names over `list[str]`; a function of n locals
+        // each a list it appends to; n dataclasses whose method calls a
+        // method three fields down (`self.nxt.nxt.nxt.v()`). A thousand a
+        // file.
+        let mut uses: Vec<String> = Vec::new();
+        let mut fields: Vec<String> = Vec::new();
+        for i in 0..n {
+            if i % per_file == 0 {
+                uses.push(
+                    "class Gets:\n    def get(self):\n        return 0\n\n    def join(self):\n        return 0\n\n    def strip(self):\n        return 0\n\n    def append(self):\n        return 0\n\n\n"
+                        .to_string(),
+                );
+                fields.push("from dataclasses import dataclass\n\n\n".to_string());
+            }
+            uses.last_mut().unwrap().push_str(&format!(
+                "def b{i}(words: list[str], d: dict[str, int]) -> int:\n    seen = {{}}\n    for w in words:\n        seen[w] = d.get(w, 0)\n    return len(\", \".join([w.strip() for w in words])) + len(seen)\n\n\n"
+            ));
+            let next = if (i + 1) % per_file == 0 {
+                "int".to_string()
+            } else {
+                format!("\"F{}\"", i + 1)
+            };
+            fields.last_mut().unwrap().push_str(&format!(
+                "@dataclass\nclass F{i}:\n    nxt: {next}\n\n    def v(self) -> int:\n        return {i}\n\n    def far(self) -> int:\n        return self.nxt.nxt.nxt.v()\n\n\n"
+            ));
+        }
+        for (k, text) in uses.iter().enumerate() {
+            write(&src.join(format!("uses{k}.py")), text);
+        }
+        for (k, text) in fields.iter().enumerate() {
+            write(&src.join(format!("fields{k}.py")), text);
+        }
+        let mut many = String::from(
+            "class Gets:\n    def append(self):\n        return 0\n\n\ndef many() -> int:\n",
+        );
+        for i in 0..n {
+            many.push_str(&format!("    v{i} = []\n    v{i}.append({i})\n"));
+        }
+        many.push_str("    return 0\n");
+        write(&src.join("many.py"), &many);
+        let uses_last = format!("uses{}.py:b{}", (n - 1) / per_file, n - 1);
+        let far_first = (n - 1) / per_file * per_file;
+        let far_file = format!("fields{}.py", (n - 1) / per_file);
         write(&src.join("chain.py"), &chain);
         write(
             &src.join("same.py"),
@@ -1707,6 +1864,19 @@ fn facts_read_records_and_methods_of_2000_in_time() {
             let total = function("attrs_total.py:total");
             assert_eq!(total.reads_changing_state.len(), n);
             assert!(total.reads_changing_state.contains(&last));
+            let used = function(&uses_last);
+            assert!(!used.methods_unresolved, "{uses_last}");
+            assert!(used.calls.is_empty(), "{:?}", used.calls);
+            assert!(!function("many.py:many").methods_unresolved);
+            assert!(function("many.py:many").calls.is_empty());
+            let far = function(&format!("{far_file}:F{far_first}.far"));
+            assert!(
+                far.calls
+                    .contains(&format!("{far_file}:F{}.v", far_first + 3)),
+                "{:?}",
+                far.calls
+            );
+            assert!(!far.methods_unresolved);
         }
         took.push(fastest);
     }

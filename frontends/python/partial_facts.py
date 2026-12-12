@@ -79,6 +79,62 @@ MAX_NEAR_CLASSES = 64
 # past them its methods are not known, and suggest leaves it out. 2000
 # classes with a method of one name, each called, stay linear.
 MAX_METHOD_CHECKS = 256
+# The attribute names a value of a builtin type has. A method name used on
+# an object no static fact settles counts against the function only when
+# no builtin value has it: `counts.get`, `w.strip()`, `", ".join` are left
+# to the cases' calls (`edges`). Counting them made a function unresolved
+# wherever any project class defined `get` or `join` (Momus's review of
+# PR #95, issue #96: 35% of a real project's functions).
+BUILTIN_VALUE_TYPES = (str, bytes, bytearray, list, dict, set, frozenset, tuple, int, float, complex,
+                       bool, range, memoryview, slice)
+BUILTIN_ATTRS = frozenset(name for kind in BUILTIN_VALUE_TYPES for name in dir(kind))
+# Annotation names whose values are builtin values (a subscript's
+# arguments read the same way), and those whose iteration gives values
+# of the subscript's first argument.
+BUILTIN_HINTS = frozenset({"str", "bytes", "bytearray", "int", "float", "complex", "bool", "list", "dict",
+                           "set", "frozenset", "tuple", "None", "List", "Dict", "Set", "FrozenSet", "Tuple",
+                           "Optional", "Union"})
+ITEM_HINTS = frozenset({"list", "set", "frozenset", "List", "Set", "FrozenSet", "Sequence",
+                        "MutableSequence", "Iterable", "Iterator", "Collection", "AbstractSet",
+                        "MutableSet", "dict", "Dict", "Mapping", "MutableMapping"})
+# Builtins whose call makes a value of a builtin type, whatever they are
+# given (`dict(..)`, `sorted(..)`, `len(..)`).
+BUILTIN_MAKERS = frozenset({"str", "bytes", "bytearray", "list", "dict", "set", "frozenset", "tuple", "int",
+                            "float", "complex", "bool", "sorted", "range", "len", "repr", "ascii", "chr",
+                            "ord", "hex", "oct", "bin", "format"})
+# Values of these expressions are builtin values.
+BUILTIN_VALUE_NODES = (ast.Constant, ast.JoinedStr, ast.List, ast.Tuple, ast.Set, ast.Dict, ast.ListComp,
+                       ast.SetComp, ast.DictComp, ast.GeneratorExp)
+# Field annotations followed from an own object or annotated parameter
+# (`self.mid.leaf.touch()`), at most.
+MAX_FIELD_DEPTH = 8
+# Modules whose type names an annotation may use (`typing.List`).
+TYPING_MODULES = frozenset({"typing", "collections.abc"})
+# What `Facts.hint_kind` and a receiver's kind say for a builtin value.
+BUILTIN = "builtin"
+
+
+def parsed_hint(annotation):
+    """A string annotation (`"list[str]"`) parsed, others as they are;
+    None for none or one that does not parse."""
+    if isinstance(annotation, ast.Constant) and isinstance(annotation.value, str):
+        if len(annotation.value) > MAX_STRING_ANNOTATION:
+            return None
+        try:
+            return ast.parse(annotation.value, mode="eval").body
+        except SyntaxError:
+            return None
+    return annotation
+
+
+def hint_args(subscript):
+    """The arguments of a subscript annotation (`dict[str, int]`)."""
+    inner = subscript.slice
+    return list(inner.elts) if isinstance(inner, ast.Tuple) else [inner]
+
+
+def is_ellipsis(node):
+    return isinstance(node, ast.Constant) and node.value is Ellipsis
 
 
 def method_kind(func):
@@ -396,6 +452,8 @@ class Facts:
         # with more than MAX_NEAR_CLASSES of them.
         self.near_classes = {}
         self.near_cut = set()
+        # (rel, class) -> its annotated class-level names (`field_hints`).
+        self.field_hint_table = {}
         # (rel, class) -> its class-level names, made when first asked; the
         # class attributes some code changes (`rel:Class.attr`, also in
         # `changed_state`) and their bare names (a quick test before
@@ -521,6 +579,233 @@ class Facts:
         if found and found[0] == "class" and used == len(chain[1]):
             return (found[1], found[2])
         return None
+
+    # ---- builtin values: what no project class's method can be called on
+
+    def hint_name(self, module, node):
+        """The type name an annotation part uses when it is not the
+        project's own: `list`, `typing.List`, `List` imported from typing;
+        else None."""
+        if isinstance(node, ast.Name):
+            if node.id in module.classes or node.id in module.functions or node.id in module.state:
+                return None
+            if node.id not in module.bindings:
+                return node.id
+            found = module.imported.get(node.id)
+            return found[1] if found and found[1] and found[0] in TYPING_MODULES else None
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+            found = module.imported.get(node.value.id)
+            if found and found[1] is None and found[0] in TYPING_MODULES:
+                return node.attr
+        return None
+
+    def builtin_hint(self, module, annotation, depth=0):
+        """Whether a value of `annotation` is a builtin value (`str`,
+        `list[str]`, `dict[str, int] | None`, `Optional[List[int]]`)."""
+        annotation = parsed_hint(annotation)
+        if annotation is None or depth > MAX_FIELD_DEPTH:
+            return False
+        if isinstance(annotation, ast.Constant):
+            return annotation.value is None
+        if isinstance(annotation, ast.BinOp) and isinstance(annotation.op, ast.BitOr):
+            return self.builtin_hint(module, annotation.left, depth + 1) \
+                and self.builtin_hint(module, annotation.right, depth + 1)
+        if isinstance(annotation, ast.Subscript):
+            return self.hint_name(module, annotation.value) in BUILTIN_HINTS \
+                and all(self.builtin_hint(module, part, depth + 1)
+                        for part in hint_args(annotation) if not is_ellipsis(part))
+        name = self.hint_name(module, annotation)
+        return name in BUILTIN_HINTS and name not in ("Optional", "Union")
+
+    def item_hint(self, module, annotation, depth=0):
+        """Whether iterating a value of `annotation` gives builtin values:
+        `list[str]`, `Iterable[int]`, `tuple[int, ...]`, a dict's keys,
+        `str`."""
+        annotation = parsed_hint(annotation)
+        if annotation is None or depth > MAX_FIELD_DEPTH:
+            return False
+        if isinstance(annotation, ast.BinOp) and isinstance(annotation.op, ast.BitOr):
+            sides = [s for s in (annotation.left, annotation.right)
+                     if not (isinstance(s, ast.Constant) and s.value is None)]
+            return bool(sides) and all(self.item_hint(module, s, depth + 1) for s in sides)
+        if isinstance(annotation, ast.Subscript):
+            head = self.hint_name(module, annotation.value)
+            args = hint_args(annotation)
+            if head in ("tuple", "Tuple"):
+                return all(self.builtin_hint(module, a, depth + 1) for a in args if not is_ellipsis(a))
+            if head == "Optional":
+                return bool(args) and self.item_hint(module, args[0], depth + 1)
+            return head in ITEM_HINTS and bool(args) and self.builtin_hint(module, args[0], depth + 1)
+        return self.hint_name(module, annotation) in ("str", "bytes", "bytearray")
+
+    def dict_hints(self, module, annotation):
+        """The key and value annotations of `dict[K, V]` (`Dict`,
+        `Mapping`), else None."""
+        annotation = parsed_hint(annotation)
+        if isinstance(annotation, ast.Subscript) \
+                and self.hint_name(module, annotation.value) in ("dict", "Dict", "Mapping", "MutableMapping"):
+            args = hint_args(annotation)
+            if len(args) == 2:
+                return args
+        return None
+
+    def hint_kind(self, module, annotation):
+        """The project class (rel, name) `annotation` names, BUILTIN when
+        its values are builtin values, else None."""
+        found = self.annotated_class(module, annotation)
+        if found is not None:
+            return found
+        return BUILTIN if self.builtin_hint(module, annotation) else None
+
+    def field_hints(self, owner):
+        """The annotated class-level names of class `owner` ((rel, name)),
+        name -> annotation; made when first asked."""
+        found = self.field_hint_table.get(owner)
+        if found is None:
+            found = {}
+            module = self.modules.get(owner[0])
+            node = module.classes.get(owner[1]) if module else None
+            for member in node.body if node is not None else ():
+                if isinstance(member, ast.AnnAssign) and isinstance(member.target, ast.Name):
+                    found[member.target.id] = member.annotation
+            self.field_hint_table[owner] = found
+        return found
+
+    def is_builtin(self, module, name, local):
+        """Whether `name` in a function is the builtin of that name."""
+        return name in BUILTIN_NAMES and name not in local and name not in module.bindings \
+            and name not in module.functions and name not in module.classes and name not in module.state
+
+    def builtin_value(self, module, node, local):
+        """Whether `node`'s value is a builtin value: a literal, an
+        f-string, a comprehension, a call of a builtin that makes one
+        (`dict()`, `sorted(..)`)."""
+        if isinstance(node, BUILTIN_VALUE_NODES):
+            return True
+        return isinstance(node, ast.Call) and isinstance(node.func, ast.Name) \
+            and node.func.id in BUILTIN_MAKERS and self.is_builtin(module, node.func.id, local)
+
+    def items_builtin(self, module, node, hints, local):
+        """Whether iterating `node` gives builtin values: a name annotated
+        `list[str]` (`hints`: the annotated parameters and locals), a
+        string or a literal of builtin values, `range(..)`, `sorted(xs)`
+        and the like of one, `d.keys()`/`d.values()` of `d: dict[str,
+        int]`."""
+        if isinstance(node, ast.Name):
+            return node.id in hints and self.item_hint(module, hints[node.id])
+        if isinstance(node, ast.Constant):
+            return isinstance(node.value, (str, bytes))
+        if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+            return all(self.builtin_value(module, e, local) for e in node.elts)
+        if not isinstance(node, ast.Call):
+            return False
+        func = node.func
+        if isinstance(func, ast.Name) and self.is_builtin(module, func.id, local):
+            if func.id == "range":
+                return True
+            if func.id in ("sorted", "reversed", "list", "set", "tuple", "frozenset") and len(node.args) == 1:
+                return self.items_builtin(module, node.args[0], hints, local)
+            return False
+        if isinstance(func, ast.Attribute) and func.attr in ("keys", "values") and not node.args \
+                and isinstance(func.value, ast.Name) and func.value.id in hints:
+            pair = self.dict_hints(module, hints[func.value.id])
+            return pair is not None and self.builtin_hint(module, pair[0 if func.attr == "keys" else 1])
+        return False
+
+    def loop_names(self, module, target, iterable, hints, local):
+        """(name, bound to builtin values) for each name a `for` target or
+        a comprehension's binds over `iterable`: `w` over `words:
+        list[str]`; `i, w` over `enumerate(words)`; `k, v` over `d.items()`
+        with `d: dict[str, int]`."""
+        if isinstance(target, ast.Name):
+            return [(target.id, self.items_builtin(module, iterable, hints, local))]
+        names = [part.id for part in ast.walk(target) if isinstance(part, ast.Name)]
+        if isinstance(target, ast.Tuple) and len(target.elts) == 2 \
+                and all(isinstance(e, ast.Name) for e in target.elts) and isinstance(iterable, ast.Call):
+            first, second = target.elts
+            func = iterable.func
+            if isinstance(func, ast.Name) and func.id == "enumerate" and len(iterable.args) == 1 \
+                    and self.is_builtin(module, "enumerate", local):
+                return [(first.id, True), (second.id, self.items_builtin(module, iterable.args[0], hints, local))]
+            if isinstance(func, ast.Attribute) and func.attr == "items" and not iterable.args \
+                    and isinstance(func.value, ast.Name) and func.value.id in hints:
+                pair = self.dict_hints(module, hints[func.value.id])
+                if pair is not None:
+                    return [(first.id, self.builtin_hint(module, pair[0])),
+                            (second.id, self.builtin_hint(module, pair[1]))]
+        return [(name, False) for name in names]
+
+    def builtin_names(self, module, func, params, every_param, local):
+        """The names in `func` that hold builtin values: the local names
+        every binding of which gives one (a literal, a comprehension,
+        `dict()`, a builtin annotation, a loop over `list[str]`), and per
+        name node a comprehension binds, whether it binds it to builtin
+        values (`[w.strip() for w in words]`). `params`: the annotated
+        parameters' annotations; `every_param`: all parameter names. One
+        walk of the body, then one of each comprehension (nested ones
+        again inside their outer one's)."""
+        hints = dict(params)
+        stores, good, bad = {}, {}, set()
+        comps, comp_targets, bindings = [], set(), []
+        for stmt in func.body:
+            for node in ast.walk(stmt):
+                if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+                    comps.append(node)
+                    for gen in node.generators:
+                        comp_targets.update(id(p) for p in ast.walk(gen.target) if isinstance(p, ast.Name))
+                elif isinstance(node, ast.Name):
+                    if isinstance(node.ctx, (ast.Store, ast.Del)) and id(node) not in comp_targets:
+                        stores[node.id] = stores.get(node.id, 0) + 1
+                        if isinstance(node.ctx, ast.Del):
+                            bad.add(node.id)
+                elif isinstance(node, ast.AnnAssign):
+                    if isinstance(node.target, ast.Name):
+                        hints.setdefault(node.target.id, node.annotation)
+                    bindings.append(node)
+                elif isinstance(node, (ast.Assign, ast.AugAssign, ast.NamedExpr, ast.For, ast.AsyncFor)):
+                    bindings.append(node)
+                elif isinstance(node, (ast.Import, ast.ImportFrom)):
+                    bad.update((a.asname or a.name).split(".")[0] for a in node.names)
+                elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    bad.add(node.name)
+                elif isinstance(node, ast.arg):
+                    bad.add(node.arg)
+                elif isinstance(node, ast.ExceptHandler) and node.name:
+                    bad.add(node.name)
+                elif isinstance(node, (ast.Global, ast.Nonlocal)):
+                    bad.update(node.names)
+                elif isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name:
+                    bad.add(node.name)
+                elif isinstance(node, ast.MatchMapping) and node.rest:
+                    bad.add(node.rest)
+        for node in bindings:
+            if isinstance(node, ast.Assign):
+                found = [(t.id, self.builtin_value(module, node.value, local))
+                         for t in node.targets if isinstance(t, ast.Name)]
+            elif isinstance(node, ast.AnnAssign):
+                found = [(node.target.id, self.builtin_hint(module, node.annotation)
+                          or (node.value is not None and self.builtin_value(module, node.value, local)))] \
+                    if isinstance(node.target, ast.Name) else []
+            elif isinstance(node, (ast.AugAssign, ast.NamedExpr)):
+                found = [(node.target.id, self.builtin_value(module, node.value, local))] \
+                    if isinstance(node.target, ast.Name) else []
+            else:
+                found = self.loop_names(module, node.target, node.iter, hints, local)
+            for name, ok in found:
+                if ok:
+                    good[name] = good.get(name, 0) + 1
+        names = {name for name, count in good.items()
+                 if name not in bad and name not in every_param and count == stores.get(name)}
+        per_node = {}
+        for comp in comps:
+            bound = {}
+            for gen in comp.generators:
+                for name, ok in self.loop_names(module, gen.target, gen.iter, hints, local):
+                    bound[name] = ok
+            for part in ast.walk(comp):
+                if isinstance(part, ast.Name) and isinstance(part.ctx, ast.Load) and part.id in bound:
+                    per_node[id(part)] = bound[part.id]
+        return names, per_node
 
     def outside_name(self, module, node):
         """(module, name) when `node` names what an outside module defines:
@@ -997,6 +1282,46 @@ class Facts:
         if own is not None:
             rooted.add(own)
         every_param = {p["name"] for p in params}
+        # What a receiver holds when the source says (issue #96): BUILTIN
+        # for a builtin value (a literal, `dict()`, a local only ever bound
+        # to such, a loop or comprehension name over `list[str]`, a
+        # parameter or field annotated with builtin types), whose
+        # attributes are no project methods; a project class for the own
+        # object, an annotated parameter and the fields their annotations
+        # lead to (`self.mid.leaf`, at most MAX_FIELD_DEPTH), whose methods
+        # it may call; else None.
+        hints = {a.arg: a.annotation for a in args.posonlyargs + args.args + args.kwonlyargs
+                 if a.annotation is not None}
+        builtin_locals, comp_names = self.builtin_names(module, func, hints, every_param, local)
+        kinds = {}
+
+        def receiver_kind(receiver, depth=0):
+            key = id(receiver)
+            if key in kinds:
+                return kinds[key]
+            kind = None
+            if self.builtin_value(module, receiver, local):
+                kind = BUILTIN
+            elif isinstance(receiver, ast.Name):
+                bound = comp_names.get(key)
+                if bound is not None:
+                    kind = BUILTIN if bound else None
+                elif receiver.id == own:
+                    kind = owner
+                elif receiver.id in builtin_locals:
+                    kind = BUILTIN
+                elif receiver.id in hints:
+                    kind = self.hint_kind(module, hints[receiver.id])
+            elif isinstance(receiver, ast.Attribute) and depth < MAX_FIELD_DEPTH:
+                base = receiver_kind(receiver.value, depth + 1)
+                if base == BUILTIN:
+                    kind = BUILTIN
+                elif base is not None:
+                    hint = self.field_hints(base).get(receiver.attr)
+                    if hint is not None:
+                        kind = self.hint_kind(self.modules[base[0]], hint)
+            kinds[key] = kind
+            return kind
 
         def settled(receiver):
             if isinstance(receiver, ast.Attribute):
@@ -1012,14 +1337,23 @@ class Facts:
 
         attrs = set()
         far = set()
+        settled_classes = set()
         seen = set()
         for stmt in func.body:
             for node in ast.walk(stmt):
-                if isinstance(node, ast.Attribute):
-                    attrs.add(node.attr)
-                    if node.attr in self.methods_by_name and node.attr not in far \
-                            and not settled(node.value):
-                        far.add(node.attr)
+                # A method name: none on a builtin value; on an object a
+                # field chain settles, that class's; on one nothing settles,
+                # unresolved only when no builtin value has the name (the
+                # cases' calls say the rest).
+                if isinstance(node, ast.Attribute) and node.attr in self.methods_by_name:
+                    held = receiver_kind(node.value)
+                    if held != BUILTIN:
+                        attrs.add(node.attr)
+                        if held is not None:
+                            settled_classes.add(held)
+                        elif node.attr not in far and node.attr not in BUILTIN_ATTRS \
+                                and not settled(node.value):
+                            far.add(node.attr)
                 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)):
                     nested = True
                 elif isinstance(node, (ast.Yield, ast.YieldFrom)):
@@ -1099,7 +1433,7 @@ class Facts:
                         external.add(found[1])
                     elif found[0] == "class":
                         classes.add(f"{found[1]}:{found[2]}")
-        found, unresolved = self.method_calls(seeds, attrs, far)
+        found, unresolved = self.method_calls(seeds | settled_classes, attrs, far)
         calls |= found
         return {
             "id": f"{module.rel}:{qualname}",
