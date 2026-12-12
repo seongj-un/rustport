@@ -14,9 +14,11 @@
 //   `__rustport_link.cjs`), and the original body stays below as the
 //   function `__rustport_orig_<name>`, which the call goes back to when a
 //   value cannot cross or the Rust code ends in an exception or a panic.
-//   The module's first statement imports the helper (ESM) or requires it
-//   (CommonJS), as Node runs the file; the module registers each linked
-//   function with the helper at its end for the function comparison.
+//   The module's first statement imports the helper's namespace (ESM) or
+//   requires it (CommonJS), as Node runs the file, and each stub takes its
+//   `default` or, when there is none, the module itself (`LINK`); the
+//   module registers each linked function with the helper at its end for
+//   the function comparison.
 // - watch: the body calls `partial_hooks.mjs`'s watch with the original
 //   (suggest's argument types and changed arguments, the comparison's
 //   capture). Only rustport runs a watched copy.
@@ -45,6 +47,15 @@ const copy = realpathSync(args[0]);
 const plan = JSON.parse(readFileSync(args[1], "utf8"));
 if (plan.mode !== "link" && plan.mode !== "watch") fail("the plan's mode is link or watch", 2);
 const IDENT = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+
+// The helper's `module.exports`, however the module was compiled: Node's
+// ES import of a CommonJS file and tsc's `esModuleInterop` put it under
+// `default`; `require` and tsc's CommonJS without `esModuleInterop` give it
+// as it is (a default import would read an absent `.default` there: issue
+// #94). Read in each stub, not once at the top: a module cycle can call a
+// linked function before this module's own statements ran, and the
+// namespace binding is set by then.
+const LINK = "(__rp_link_ns as any).default ?? __rp_link_ns";
 
 /** Whether Node runs `rel` (in the copy) as an ES module. */
 function isModule(rel, sf) {
@@ -130,6 +141,7 @@ function rewrite(module) {
       const list = passed.join(", ");
       stub = [
         "{",
+        `  const __rp_link = ${LINK};`,
         `  const __rp_answer = __rp_link.ext.${f.export}(${list});`,
         "  if (__rp_answer[0] === 0) return __rp_answer[1];",
         "  let __rp_result;",
@@ -161,7 +173,10 @@ function rewrite(module) {
   }
   // The original functions go at the end (declarations are hoisted), then
   // the registrations.
-  edits.push([text.length, text.length, originals.join("") + (registers.length ? `\n${registers.join("\n")}\n` : "")]);
+  const registered = registers.length
+    ? `\n{\n  const __rp_link = ${LINK};\n  ${registers.join("\n  ")}\n}\n`
+    : "";
+  edits.push([text.length, text.length, originals.join("") + registered]);
   if (plan.mode === "link") {
     // The helper is the module's first import, after a `#!` line and any
     // directive prologue.
@@ -174,8 +189,8 @@ function rewrite(module) {
     const depth = rel.split("/").length - 1;
     const helper = depth === 0 ? `./${HELPER}` : `${"../".repeat(depth)}${HELPER}`;
     const line = isModule(rel, sf)
-      ? `import __rp_link from ${JSON.stringify(helper)}; // rustport partial conversion (docs/partial.md)\n`
-      : `const __rp_link = require(${JSON.stringify(helper)}); // rustport partial conversion (docs/partial.md)\n`;
+      ? `import * as __rp_link_ns from ${JSON.stringify(helper)}; // rustport partial conversion (docs/partial.md)\n`
+      : `const __rp_link_ns = require(${JSON.stringify(helper)}); // rustport partial conversion (docs/partial.md)\n`;
     edits.push([at, at, (at > 0 ? "\n" : "") + line]);
   }
   edits.sort((a, b) => a[0] - b[0] || a[1] - b[1]);

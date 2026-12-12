@@ -208,9 +208,9 @@ fn the_reference_ts_partial_conversion_passes_every_case() {
     }
     let linked = fs::read_to_string(out_dir.join("ts/matchcore.ts")).unwrap();
     // The declaration and its types stay; the body calls the addon.
-    assert!(linked.starts_with("import __rp_link from \"./__rustport_link.cjs\";"));
+    assert!(linked.starts_with("import * as __rp_link_ns from \"./__rustport_link.cjs\";"));
     assert!(linked.contains(
-        "export function rank(catalog: string[], query: string, limit: number): Match[] {\n  const __rp_answer = __rp_link.ext.f1(catalog, query, limit);"
+        "export function rank(catalog: string[], query: string, limit: number): Match[] {\n  const __rp_link = (__rp_link_ns as any).default ?? __rp_link_ns;\n  const __rp_answer = __rp_link.ext.f1(catalog, query, limit);"
     ));
     assert!(linked.contains(
         "function __rustport_orig_rank(catalog: string[], query: string, limit: number): Match[] {"
@@ -666,6 +666,122 @@ fn ts_values_tell_a_null_prototype_apart() {
     let out = Run::new("node").arg(&script).output().unwrap();
     assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
     assert_eq!(stdout_text(&out).trim(), "[false,true,1,true]");
+}
+
+/// tsc 6, bundled with the frontend.
+fn tsc() -> PathBuf {
+    repo().join("frontends/ts/node_modules/typescript/bin/tsc")
+}
+
+/// A linked module compiled by tsc loads and calls its stubs under every
+/// module setting (issue #94): ES modules (`nodenext`), CommonJS with
+/// `esModuleInterop`, and CommonJS without it, where a default import of
+/// the helper read an absent `.default` (TS1259, then a TypeError at
+/// load). The original and the linked copy compile with no error and
+/// print the same; a stand-in helper answers "go back" to every call and
+/// counts the stubs' calls and registrations. A module cycle calls a
+/// linked function before the module's own statements run.
+#[test]
+fn linked_code_loads_under_every_tsc_module_setting() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("p");
+    write(&project.join("package.json"), "{\"type\": \"module\"}\n");
+    write(
+        &project.join("core.ts"),
+        "import { early } from \"./cycle.js\";\n\nexport function twice(n: number): number {\n  return n * 2;\n}\n\nexport const label = (s: string): string => `<${s}>`;\n\nexport const seen = early;\n",
+    );
+    write(
+        &project.join("cycle.ts"),
+        "import { twice } from \"./core.js\";\n\nexport const early = twice(21);\n",
+    );
+    write(
+        &project.join("main.ts"),
+        "import { label, seen, twice } from \"./core.js\";\n\nconsole.log(twice(4), label(\"x\"), seen);\n",
+    );
+    let original = dir.path().join("original");
+    copy_tree(&project, &original);
+    let plan = dir.path().join("plan.json");
+    write(
+        &plan,
+        "{\"mode\": \"link\", \"modules\": [{\"file\": \"core.ts\", \"functions\": [{\"id\": \"core.ts:twice\", \"name\": \"twice\", \"export\": \"f0\"}, {\"id\": \"core.ts:label\", \"name\": \"label\", \"export\": \"f1\"}]}]}\n",
+    );
+    let out = Run::new("node")
+        .arg(repo().join("frontends/ts/partial_link.mjs"))
+        .arg(&project)
+        .arg(&plan)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    let helper = project.join("__rustport_link.cjs");
+    let stand_in = "\"use strict\";\nlet calls = 0;\nlet registered = 0;\nmodule.exports = {\n  ext: new Proxy({}, { get: () => () => (calls++, [2, \"type\"]) }),\n  back() {},\n  register() {\n    registered++;\n  },\n  lookup() {},\n};\nprocess.on(\"exit\", () => process.stderr.write(`stubs ${calls} registered ${registered}\\n`));\n";
+    let settings = [
+        (
+            "nodenext",
+            "\"module\": \"nodenext\", \"moduleResolution\": \"nodenext\"",
+            "module",
+        ),
+        (
+            "commonjs-interop",
+            "\"module\": \"commonjs\", \"moduleResolution\": \"node10\", \"esModuleInterop\": true, \"ignoreDeprecations\": \"6.0\"",
+            "commonjs",
+        ),
+        (
+            "commonjs",
+            "\"module\": \"commonjs\", \"moduleResolution\": \"node10\", \"esModuleInterop\": false, \"ignoreDeprecations\": \"6.0\"",
+            "commonjs",
+        ),
+    ];
+    for (name, options, kind) in settings {
+        let mut printed = Vec::new();
+        for root in [&original, &project] {
+            let out_dir = root.join(format!("out-{name}"));
+            write(
+                &root.join(format!("tsconfig-{name}.json")),
+                &format!(
+                    "{{\"compilerOptions\": {{{options}, \"target\": \"es2022\", \"strict\": true, \"types\": [], \"rootDir\": \".\", \"outDir\": \"out-{name}\"}}, \"include\": [\"*.ts\"]}}\n"
+                ),
+            );
+            let out = Run::new("node")
+                .arg(tsc())
+                .arg("-p")
+                .arg(root.join(format!("tsconfig-{name}.json")))
+                .current_dir(root)
+                .output()
+                .unwrap();
+            assert_eq!(
+                out.status.code(),
+                Some(0),
+                "{name} {}: {}{}",
+                root.display(),
+                stdout_text(&out),
+                stderr_text(&out)
+            );
+            write(
+                &out_dir.join("package.json"),
+                &format!("{{\"type\": \"{kind}\"}}\n"),
+            );
+            if root == &project {
+                write(&out_dir.join("__rustport_link.cjs"), stand_in);
+                assert!(helper.is_file());
+            }
+            let run = Run::new("node")
+                .arg(out_dir.join("main.js"))
+                .output()
+                .unwrap();
+            assert_eq!(run.status.code(), Some(0), "{name}: {}", stderr_text(&run));
+            if root == &project {
+                // `early`, `twice(4)` and `label("x")`, then two registrations.
+                assert!(
+                    stderr_text(&run).contains("stubs 3 registered 2"),
+                    "{name}: {}",
+                    stderr_text(&run)
+                );
+            }
+            printed.push(stdout_text(&run));
+        }
+        assert_eq!(printed[0], "8 <x> 42\n", "{name}");
+        assert_eq!(printed[1], printed[0], "{name}");
+    }
 }
 
 fn url_of(path: &Path) -> String {

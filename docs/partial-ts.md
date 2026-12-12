@@ -85,11 +85,15 @@ target/debug/rustport compare samples/ts/namematch --partial /tmp/namematch-part
 `frontends/ts/partial_link.mjs`가 원본 복사본(`ts/`)을 고칩니다.
 
 - 고른 함수의 선언, 타입 매개변수, 매개변수, 반환 타입은 그대로 두고 본문만 애드온 호출로 바꿉니다. 원래 본문은 같은 시그니처의 `__rustport_orig_<이름>`으로 파일 끝에 둡니다.
-- 모듈의 첫 문장이 `__rustport_link.cjs`를 엽니다. Node가 그 파일을 ES 모듈로 실행하면 `import`, CommonJS면 `require`입니다(`.mts`/`.cts`, 가장 가까운 `package.json`의 `type`, 없으면 구문으로 판단). tsc용 타입 선언 `__rustport_link.d.cts`도 함께 둡니다.
+- 모듈의 첫 문장이 `__rustport_link.cjs`를 엽니다. Node가 그 파일을 ES 모듈로 실행하면 `import * as __rp_link_ns`, CommonJS면 `require`입니다(`.mts`/`.cts`, 가장 가까운 `package.json`의 `type`, 없으면 구문으로 판단). tsc용 타입 선언 `__rustport_link.d.cts`도 함께 둡니다.
+  - 스텁과 끝의 등록은 `__rp_link_ns.default`를 쓰고, 없으면 모듈 자체를 씁니다(issue #94). Node의 ES import와 tsc의 `esModuleInterop`은 `module.exports`를 `default`에 두고, `require`와 `esModuleInterop` 없는 tsc CommonJS 출력은 그대로 줍니다. 전에는 default import라서, tsc를 `module: commonjs`, `esModuleInterop: false`로 쓰면 없는 `.default`를 읽어 로드할 때 TypeError가 났습니다.
+  - 꺼내는 일은 맨 위에서 한 번이 아니라 스텁마다 합니다. 모듈 순환에서는 이 모듈의 문장이 돌기 전에 다른 모듈이 연결된 함수를 부를 수 있는데, 그때도 namespace 바인딩은 이미 정해져 있기 때문입니다.
 - **전역 묶기**: `__rustport_link.cjs`는 처음 로드될 때 `Object.prototype`, `Array.prototype`, `Map`, `Map.prototype.forEach/set/size`, `Object.getOwnPropertyDescriptor`, `util.types.isProxy`를 잡아 애드온의 `init`에 넘기고(Node 환경별 instance data), 그 뒤로는 전역을 찾지 않습니다. 프로그램이 이 전역들과 `JSON.stringify`, `Array.isArray`, `Reflect.apply`를 바꿔도 결과가 같은지 `tests/fixtures/ts/edge`의 `tamper` 케이스로 확인합니다. 연결 코드보다 먼저 평가되는 모듈이 전역을 바꾸는 경우는 막지 못합니다.
 - **판정**: 스텁은 애드온 답이 값이 아니면 원본을 실행합니다. rustport가 지켜보는 실행(`compare`의 케이스, 함수 대조)에서만 이유를 세고, 호출마다 core 실패를 판정합니다. 원본은 값을 냈는데 core가 예외나 패닉을 낸 경우, 예외 이름이나 메시지가 다른 경우, `bind`가 core 실패입니다. `type`과 `surrogate`는 core에 닿지 않은 호출로 따로 셉니다.
 - `compare`는 폴더의 `ts/`를 실행하지 않고, 샘플 원본에서 다시 연결하고 빌드한 애드온을 `rustport.node`로 옆에 둡니다.
 - tsc로 컴파일하는 프로젝트는 tsc 출력 폴더에 `__rustport_link.cjs`와 `rustport.node`를 함께 두면 됩니다. namematch에서 원본과 연결된 복사본의 tsc 오류가 같고(@types/node가 없어 생기는 12개), 컴파일한 JS가 케이스 4개에서 같은 출력을 내는 것을 확인했습니다.
+  - 시험 `linked_code_loads_under_every_tsc_module_setting`이 모듈 설정 세 가지를 확인합니다: `module: nodenext`, `module: commonjs` + `esModuleInterop: true`, `module: commonjs` + `esModuleInterop: false`(TS 6에서는 `ignoreDeprecations: "6.0"`이 필요).
+  - 세 설정 모두에서 원본과 연결된 복사본이 tsc 오류 없이 컴파일되고 같은 출력을 냅니다. 모든 호출에 "되돌아감"으로 답하는 대역 helper로 스텁 호출 3번과 등록 2번을 셉니다. 모듈 순환으로 모듈 문장보다 먼저 부르는 호출도 들어 있습니다.
 
 ## compare --partial
 
