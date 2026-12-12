@@ -502,6 +502,8 @@ class Facts:
         self.changed_any_attrs = set()
         self.attr_index = None
         self.changed_by_attr = {}
+        # `class_scope` per function (by id: the trees live until the end).
+        self.class_scopes = {}
 
     def near(self, owner):
         """`owner` and the project classes its fields' annotations name, at
@@ -1139,7 +1141,7 @@ class Facts:
         `self.__class__.MODE`, and `self.MODE` for a class-level name of
         its class (through the instance: storing to it binds the
         instance's own, changing what it holds changes the class's). With
-        `scope` (`class_scope`), also through a local holding a class and
+        `scope` (`scope_getter`), also through a local holding a class and
         `type(x)` of another object."""
         base = node.value
         if me is not None and me[1] is not None:
@@ -1156,14 +1158,16 @@ class Facts:
         # A local holding an object's class (`cls = type(self)`) and the
         # class of another object (`type(t)`), through `scope` (Momus's
         # review of PR #95, issue #96): the class when known, else
-        # UNKNOWN_CLASS (some class having that class-level name).
+        # UNKNOWN_CLASS (some class having that class-level name). `scope`
+        # gives it when first asked: most functions never ask.
         if scope is not None:
-            aliases, hinted = scope
-            if isinstance(base, ast.Name) and base.id in aliases:
-                return aliases[base.id] + (node.attr, False)
             of = class_of(base)
-            if of is not None:
-                return object_class(of, me, hinted) + (node.attr, False)
+            if of is not None or isinstance(base, ast.Name):
+                aliases, hinted = scope()
+                if isinstance(base, ast.Name) and base.id in aliases:
+                    return aliases[base.id] + (node.attr, False)
+                if of is not None:
+                    return object_class(of, me, hinted) + (node.attr, False)
         chain = dotted_chain(base)
         if chain is None or chain[0] in local:
             return None
@@ -1222,6 +1226,18 @@ class Facts:
             aliases[name] = found[0] if same else UNKNOWN_CLASS
         return aliases, hinted
 
+    def scope_getter(self, module, func, me):
+        """`scope` for `class_attr_of`: gives `class_scope` of `func`,
+        walking the body on the first call only, once per function across
+        `collect_class_changes` and `functions` (two more walks of every
+        body made the facts of 8000 functions 20% slower)."""
+        def get():
+            found = self.class_scopes.get(id(func))
+            if found is None:
+                found = self.class_scopes[id(func)] = self.class_scope(module, func, me)
+            return found
+        return get
+
     def class_attr_index(self):
         """Class-level name -> the classes ((rel, name)) having it; made
         when first asked."""
@@ -1260,7 +1276,7 @@ class Facts:
                         self.class_changed(self.class_change(module, target, receiver, None, set()))
         for func, me in scopes:
             _, local = scope_names(func)
-            scope = self.class_scope(module, func, me)
+            scope = self.scope_getter(module, func, me)
             for stmt in func.body:
                 for inner in ast.walk(stmt):
                     for target, receiver in self.changes(module, inner, local):
@@ -1408,7 +1424,7 @@ class Facts:
         hints = {a.arg: a.annotation for a in args.posonlyargs + args.args + args.kwonlyargs
                  if a.annotation is not None}
         builtin_locals, comp_names = self.builtin_names(module, func, hints, every_param, local)
-        class_scope = self.class_scope(module, func, me)
+        class_scope = self.scope_getter(module, func, me)
         kinds = {}
 
         def receiver_kind(receiver, depth=0):
