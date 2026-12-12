@@ -72,6 +72,8 @@ I64_MAX = (1 << 63) - 1
 # as crossing: suggest leaves a function out only on what it saw).
 MAX_SHAPE_CHARS = 4000
 SCALAR_SHAPES = {bool: "bool", int: "int", float: "float", str: "str", bytes: "bytes"}
+# The containers `reaches` walks (records too).
+WALKED_KINDS = frozenset({list, tuple, set, frozenset, dict})
 NONE_TYPE = type(None)
 MANY_SHAPES = {list: "list", tuple: "tuple*", set: "set", frozenset: "frozenset"}
 
@@ -572,6 +574,11 @@ def monitored(project, record_path, selected, mode):
         item = open_alias.pop(id(frame), None)
         if item is None or item[0] != key or key in aliased:
             return
+        # A scalar or None is no argument's object: checked, before asking
+        # the run's limit (Momus's review of PR #97: past the limit an
+        # `int` result left the function unchecked).
+        if value is None or type(value) in SCALAR_SHAPES:
+            return
         found = {}
         for walk in (0, 1):
             budget = walk_budget()
@@ -710,9 +717,17 @@ def monitored(project, record_path, selected, mode):
             # defined there; it has no arguments to write.
             if code.co_name != "<module>":
                 write_types(key, values)
-                if values and key not in aliased and alias_checked.get(key, 0) < MAX_CALLS:
-                    alias_checked[key] = alias_checked.get(key, 0) + 1
-                    open_alias[id(frame)] = (key, values)
+                if key not in aliased and alias_checked.get(key, 0) < MAX_CALLS:
+                    # Only arguments `reaches` walks can hold an object to
+                    # hand back, and only they are kept until the return
+                    # (Momus's and Argus's reviews of PR #97: scalar
+                    # arguments with a large result were unchecked, and a
+                    # class instance was held past where the program
+                    # dropped it).
+                    held = [v for v in values if type(v) in WALKED_KINDS or record_fields(type(v)) is not None]
+                    if held:
+                        alias_checked[key] = alias_checked.get(key, 0) + 1
+                        open_alias[id(frame)] = (key, held)
             return None
         entries = calls.setdefault(key, [])
         stack = pending.setdefault(code, [])

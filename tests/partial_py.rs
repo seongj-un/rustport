@@ -960,6 +960,56 @@ fn ints_writes_calls_returns_and_aliased_results() {
     }
 }
 
+/// A call with nothing to check is not left unchecked (Momus's review of
+/// PR #97): scalar arguments with a large list returned (`table` gives
+/// 150,000 ints, `tokenize` 120,000 words), and, once the run's values
+/// limit is spent, an `int` returned by a function given scalars
+/// (`double`) or a list (`count`). Only a call with a container on both
+/// sides can stay unchecked (`late_first` after the limit).
+#[test]
+fn ints_leaves_no_call_with_nothing_to_check_unchecked() {
+    let script = concat!(
+        "def table(n: int) -> list[int]:\n    return list(range(n))\n\n\n",
+        "def tokenize(text: str) -> list[str]:\n    return text.split()\n\n\n",
+        "def eat(xs) -> int:\n    return len(xs)\n\n\n",
+        "def double(n: int) -> int:\n    return n * 2\n\n\n",
+        "def count(xs) -> int:\n    return len(xs)\n\n\n",
+        "def late_first(rows):\n    return rows[-1]\n\n\n",
+        "table(150000)\ntokenize(\"w \" * 120000)\nbig = list(range(200000))\nfor _ in range(64):\n    eat(big)\n",
+        "double(3)\ncount([1, 2])\nlate_first([[1], [2]])\n",
+    );
+    let line = |name: &str| {
+        let at = script
+            .lines()
+            .position(|l| l.starts_with(&format!("def {name}(")))
+            .unwrap();
+        format!("main.py:{}", at + 1)
+    };
+    let dir = tempfile::tempdir().unwrap();
+    write(&dir.path().join("src/main.py"), script);
+    let out = Run::new("python3")
+        .args(["-I", "-B"])
+        .arg(repo().join("frontends/python/partial_hooks.py"))
+        .arg("ints")
+        .arg(dir.path().join("src"))
+        .arg("record.json")
+        .arg("-")
+        .arg(dir.path().join("src/main.py"))
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    let record: Value =
+        serde_json::from_slice(&fs::read(dir.path().join("record.json")).unwrap()).unwrap();
+    assert_eq!(record["stopped"], true, "{record}");
+    assert_eq!(
+        record["alias_unchecked"],
+        serde_json::json!([line("late_first")]),
+        "{record}"
+    );
+    assert_eq!(record["aliased"], serde_json::json!([]), "{record}");
+}
+
 /// `ints` keeps each thread's open functions apart (Momus's review of PR
 /// #95, issue #96): `outer1` waits in a thread while another thread runs
 /// `outer2`, which calls `inner2`. One list for the whole process made
