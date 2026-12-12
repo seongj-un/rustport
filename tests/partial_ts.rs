@@ -358,13 +358,28 @@ pub fn total(xs: &[f64]) -> f64 {{
     text
 }
 
-/// The edge fixture with a fourth case that ends with `process.abort()`.
+/// The edge fixture with a case that ends with `process.abort()` and a
+/// case passing `total` an array of length 2^32-1 with no item but a
+/// getter at index 0 that throws a TypeError (the original's `for .. of`
+/// reads it at once).
 fn edge_with_abort(dir: &Path) -> PathBuf {
     let sample = dir.join("edge");
     copy_tree(&edge(), &sample);
     write(
         &sample.join("cases/abort/case.toml"),
         "args = [\"abort\"]\n",
+    );
+    write(&sample.join("cases/huge/case.toml"), "args = [\"huge\"]\n");
+    let main = sample.join("src/main.ts");
+    let text = fs::read_to_string(&main).unwrap();
+    let branch = "} else if (mode === \"order\") {";
+    assert_eq!(text.matches(branch).count(), 1);
+    write(
+        &main,
+        &text.replace(
+            branch,
+            &format!("}} else if (mode === \"huge\") {{\n  const huge: number[] = [];\n  huge.length = 2 ** 32 - 1;\n  Object.defineProperty(huge, 0, {{\n    get: () => {{\n      throw new TypeError(\"hole\");\n    }},\n  }});\n  console.log(`total ${{attempt(() => String(total(huge)))}}`);\n{branch}"),
+        ),
     );
     let out = rustport().arg("record").arg(&sample).output().unwrap();
     assert_eq!(
@@ -433,6 +448,15 @@ fn the_ts_boundary_keeps_values_and_judges_each_call() {
     );
     assert_eq!(case("tamper")["fallbacks"], plain["fallbacks"]);
     assert_eq!(report["core_failed"], serde_json::json!({}), "{report}");
+    // An array of length 2^32-1 goes back to the original (its TypeError)
+    // instead of reserving 34 GB and aborting the process.
+    let huge = case("huge");
+    assert_eq!(huge["status"], "pass", "{huge}");
+    assert_eq!(
+        huge["fallbacks"]["edge.ts:total"],
+        serde_json::json!({"type": 1}),
+        "{huge}"
+    );
     // No exit event, no record: the case fails, and its calls were not
     // compared.
     let abort = case("abort");

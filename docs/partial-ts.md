@@ -50,7 +50,7 @@ target/debug/rustport compare samples/ts/namematch --partial /tmp/namematch-part
 | `boolean` | `bool` | |
 | `T \| null` | `Option<T>`(None은 `null`) | |
 | `T \| undefined`, `x?: T` | `Option<T>`(None은 `undefined`, 선택 속성은 없음) | |
-| `T[]` | `Vec<T>`(인자는 `&[T]`) | 구멍, 하위 클래스, 프록시 |
+| `T[]` | `Vec<T>`(인자는 `&[T]`) | 구멍, 하위 클래스, 프록시. 미리 잡는 자리는 4096개까지라, 길이만 큰 구멍 난 배열(길이 2^32-1)도 프로세스를 멈추지 않고 원본으로 돌아갑니다(`edge`의 `huge` 케이스, issue #94) |
 | 선언된 `interface`, 객체 `type` | core의 구조체(선언 순서) | 다른 프로토타입, 프록시, 선언에 없는 속성, getter·숨은·심벌 속성, 빠진 필수 속성 |
 | `Map<string, T>` | `IndexMap<String, T>`(삽입 순서) | 하위 클래스, 프록시, 문자열이 아닌 키 |
 
