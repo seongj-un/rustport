@@ -55,11 +55,11 @@ pub const TS_FIELD_SECONDS: f64 = 1.7e-6;
 /// Each UTF-16 unit of a string or property name crossing, on top of its
 /// value: the addon transcodes a string whole (issue #99, Momus's note 1: a
 /// 1 MiB text counted as one value). Measured through namematch's `rank`
-/// core export with an empty catalog (it reads and folds the query): 5.4-5.6
-/// ns a unit of ASCII text from 1 KiB to 1 MiB, the fold included; with
-/// `matchAll` writing the query back too, 7.0-7.6 ns for both ways. Hangul
-/// (three UTF-8 bytes a unit) costs 15 ns one way, so this undercounts
-/// text outside ASCII.
+/// core export with an empty catalog (it reads and folds the query), the
+/// difference between 1 KiB and 1 MiB of ASCII text: 5.5-6.0 ns a unit, the
+/// fold included; with `matchAll` writing the query back too, 6.8-7.2 ns
+/// for both ways. Hangul (three UTF-8 bytes a unit) costs 14.5-15.8 ns one
+/// way and 32-34 ns both, so this undercounts text outside ASCII.
 pub const TS_UNIT_SECONDS: f64 = 6e-9;
 
 /// Version of `rustport-suggest.json` for TypeScript.
