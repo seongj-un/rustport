@@ -1858,10 +1858,7 @@ fn the_reference_partial_conversion_passes_every_case() {
 /// method through a field, a method name 2000 classes define and 2000
 /// functions call, a dataclass of 2000 fields each of another class (the
 /// classes near it are cut at 64, so its users' methods are not known),
-/// a parameter annotated with a union of 300 classes, class attributes
-/// changed by class methods, and the builtin values and field chains of
-/// issue #96 (its class aliases: `facts_follow_class_aliases_of_2000_in_time`,
-/// as the facts of both would pass the 64 MiB the frontend may print).
+/// and a parameter annotated with a union of 300 classes.
 #[test]
 fn facts_read_records_and_methods_of_2000_in_time() {
     let mut took = Vec::new();
@@ -1932,51 +1929,6 @@ fn facts_read_records_and_methods_of_2000_in_time() {
             ),
         );
         let last_file = format!("attrs{}.py", (n - 1) / per_file);
-        // Builtin values (issue #96): n functions using `get`, `join` and
-        // `strip` (which a class defines) on a local dict, a literal, loop
-        // and comprehension names over `list[str]`; a function of n locals
-        // each a list it appends to; n dataclasses whose method calls a
-        // method three fields down (`self.nxt.nxt.nxt.v()`). A thousand a
-        // file.
-        let mut uses: Vec<String> = Vec::new();
-        let mut fields: Vec<String> = Vec::new();
-        for i in 0..n {
-            if i % per_file == 0 {
-                uses.push(
-                    "class Gets:\n    def get(self):\n        return 0\n\n    def join(self):\n        return 0\n\n    def strip(self):\n        return 0\n\n    def append(self):\n        return 0\n\n\n"
-                        .to_string(),
-                );
-                fields.push("from dataclasses import dataclass\n\n\n".to_string());
-            }
-            uses.last_mut().unwrap().push_str(&format!(
-                "def b{i}(words: list[str], d: dict[str, int]) -> int:\n    seen = {{}}\n    for w in words:\n        seen[w] = d.get(w, 0)\n    return len(\", \".join([w.strip() for w in words])) + len(seen)\n\n\n"
-            ));
-            let next = if (i + 1) % per_file == 0 {
-                "int".to_string()
-            } else {
-                format!("\"F{}\"", i + 1)
-            };
-            fields.last_mut().unwrap().push_str(&format!(
-                "@dataclass\nclass F{i}:\n    nxt: {next}\n\n    def v(self) -> int:\n        return {i}\n\n    def far(self) -> int:\n        return self.nxt.nxt.nxt.v()\n\n\n"
-            ));
-        }
-        for (k, text) in uses.iter().enumerate() {
-            write(&src.join(format!("uses{k}.py")), text);
-        }
-        for (k, text) in fields.iter().enumerate() {
-            write(&src.join(format!("fields{k}.py")), text);
-        }
-        let mut many = String::from(
-            "class Gets:\n    def append(self):\n        return 0\n\n\ndef many() -> int:\n",
-        );
-        for i in 0..n {
-            many.push_str(&format!("    v{i} = []\n    v{i}.append({i})\n"));
-        }
-        many.push_str("    return 0\n");
-        write(&src.join("many.py"), &many);
-        let uses_last = format!("uses{}.py:b{}", (n - 1) / per_file, n - 1);
-        let far_first = (n - 1) / per_file * per_file;
-        let far_file = format!("fields{}.py", (n - 1) / per_file);
         write(&src.join("chain.py"), &chain);
         write(
             &src.join("same.py"),
@@ -2031,6 +1983,85 @@ fn facts_read_records_and_methods_of_2000_in_time() {
             let total = function("attrs_total.py:total");
             assert_eq!(total.reads_changing_state.len(), n);
             assert!(total.reads_changing_state.contains(&last));
+        }
+        took.push(fastest);
+    }
+    assert!(
+        took[1] < 4.0 * took[0] + 1.0,
+        "n=2000 {:.2}s, n=8000 {:.2}s",
+        took[0],
+        took[1]
+    );
+}
+
+/// The builtin values and field chains of issue #96, n = 2000 and 8000
+/// (8000 within four times 2000 plus a second): n functions using `get`,
+/// `join` and `strip` (which a class defines) on a local dict, a literal,
+/// loop and comprehension names over `list[str]`; a function of n locals
+/// each a list it appends to; n dataclasses whose method calls a method
+/// three fields down (`self.nxt.nxt.nxt.v()`). A thousand a file. Apart
+/// from `facts_read_records_and_methods_of_2000_in_time`: in one test the
+/// base doubled to 7.5 s and the second the bound allows was within the
+/// server's noise (4.2 times once, 3.8 to 3.9 alone).
+#[test]
+fn facts_read_builtin_values_and_field_chains_of_2000_in_time() {
+    let mut took = Vec::new();
+    for n in [2000usize, 8000] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        let per_file = 1000;
+        let mut uses: Vec<String> = Vec::new();
+        let mut fields: Vec<String> = Vec::new();
+        for i in 0..n {
+            if i % per_file == 0 {
+                uses.push(
+                    "class Gets:\n    def get(self):\n        return 0\n\n    def join(self):\n        return 0\n\n    def strip(self):\n        return 0\n\n    def append(self):\n        return 0\n\n\n"
+                        .to_string(),
+                );
+                fields.push("from dataclasses import dataclass\n\n\n".to_string());
+            }
+            uses.last_mut().unwrap().push_str(&format!(
+                "def b{i}(words: list[str], d: dict[str, int]) -> int:\n    seen = {{}}\n    for w in words:\n        seen[w] = d.get(w, 0)\n    return len(\", \".join([w.strip() for w in words])) + len(seen)\n\n\n"
+            ));
+            let next = if (i + 1) % per_file == 0 {
+                "int".to_string()
+            } else {
+                format!("\"F{}\"", i + 1)
+            };
+            fields.last_mut().unwrap().push_str(&format!(
+                "@dataclass\nclass F{i}:\n    nxt: {next}\n\n    def v(self) -> int:\n        return {i}\n\n    def far(self) -> int:\n        return self.nxt.nxt.nxt.v()\n\n\n"
+            ));
+        }
+        for (k, text) in uses.iter().enumerate() {
+            write(&src.join(format!("uses{k}.py")), text);
+        }
+        for (k, text) in fields.iter().enumerate() {
+            write(&src.join(format!("fields{k}.py")), text);
+        }
+        let mut many = String::from(
+            "class Gets:\n    def append(self):\n        return 0\n\n\ndef many() -> int:\n",
+        );
+        for i in 0..n {
+            many.push_str(&format!("    v{i} = []\n    v{i}.append({i})\n"));
+        }
+        many.push_str("    return 0\n");
+        write(&src.join("many.py"), &many);
+        let uses_last = format!("uses{}.py:b{}", (n - 1) / per_file, n - 1);
+        let far_first = (n - 1) / per_file * per_file;
+        let far_file = format!("fields{}.py", (n - 1) / per_file);
+        let mut fastest = f64::MAX;
+        for _ in 0..2 {
+            let started = Instant::now();
+            let facts = rustport::partial::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+            let elapsed = started.elapsed();
+            assert!(elapsed.as_secs() < 60, "n={n}: {elapsed:?}");
+            let function = |id: &str| {
+                facts
+                    .functions
+                    .iter()
+                    .find(|f| f.id == id)
+                    .unwrap_or_else(|| panic!("{id}"))
+            };
             let used = function(&uses_last);
             assert!(!used.methods_unresolved, "{uses_last}");
             assert!(used.calls.is_empty(), "{:?}", used.calls);
@@ -2044,6 +2075,7 @@ fn facts_read_records_and_methods_of_2000_in_time() {
                 far.calls
             );
             assert!(!far.methods_unresolved);
+            fastest = fastest.min(elapsed.as_secs_f64());
         }
         took.push(fastest);
     }
