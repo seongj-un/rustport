@@ -862,6 +862,183 @@ fn ts_suggest_sees_state_output_and_randomness_behind_module_names() {
     }
 }
 
+/// What a function does with a module binding (issue #99, Argus's review of
+/// PR #98): the getters, `valueOf`, iterators, standard functions handed
+/// it, functions let out or called by other names (`[x].forEach(log)`,
+/// `const f = nextId`, `(.., nextId)()`, `const { bump } = store`,
+/// `const h = handlers.onItem`, a callback's or loop's parameter) and parts
+/// changed through a name, a method or a function are writes of it; the
+/// standard container methods, property reads and what they hand to names
+/// stay reads, and `const sq = square` is a call of `square`.
+#[test]
+fn ts_facts_count_every_use_that_may_run_or_let_out_module_state() {
+    let src = repo().join("tests/fixtures/ts/opaquestate/src");
+    let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+    let writes = |name: &str| {
+        let id = format!("opaque.ts:{name}");
+        facts
+            .facts
+            .functions
+            .iter()
+            .find(|f| f.id == id)
+            .unwrap_or_else(|| panic!("{id}"))
+            .writes_state
+            .clone()
+    };
+    for (name, state) in [
+        ("wGetter", "CFG"),
+        ("wClassGetter", "C"),
+        ("wDefined", "D"),
+        ("wPushCall", "ARR"),
+        ("wAssign", "OBJ"),
+        ("wValueOf", "COIN"),
+        ("wSpread", "ITER"),
+        ("wProto", "PROTO"),
+        ("wForEach", "log"),
+        ("wLocalAlias", "nextId"),
+        ("wComma", "nextId"),
+        ("wDestructure", "store"),
+        ("wTaken", "handlers"),
+        ("wFound", "COMMANDS"),
+        ("wCallback", "FNS"),
+        ("wLoop", "FNS"),
+        ("wLetOut", "FNS"),
+        ("wReturned", "ARR"),
+        ("wRowLocal", "ROWS"),
+        ("wRowFound", "ROWS"),
+        ("wRowGot", "BY_ROW"),
+        ("wRowHanded", "ROWS"),
+    ] {
+        let w = writes(name);
+        assert!(
+            w.contains(&format!("opaque.ts:{state}")),
+            "{name} should write {state}: {w:?}"
+        );
+    }
+    for name in [
+        "rTable",
+        "rNames",
+        "rMap",
+        "rFrozen",
+        "rKeys",
+        "rLoop",
+        "rRegex",
+        "rPrimitives",
+        "rAlias",
+        "rName",
+        "rReduce",
+        "rRowRead",
+        "rRowShown",
+    ] {
+        assert_eq!(writes(name), Vec::<String>::new(), "{name}");
+    }
+    let alias = facts
+        .facts
+        .functions
+        .iter()
+        .find(|f| f.id == "opaque.ts:rAlias")
+        .unwrap();
+    assert_eq!(alias.calls, ["opaque.ts:square"]);
+}
+
+/// The worst shapes of the lookups of issue #99: n functions each reading
+/// one of n properties of one table, a chain of n locals each handed the
+/// one before (the last called), n functions each finding a name in a
+/// typed table of functions, n bindings each made by a function returning
+/// the next one's call, and n callbacks each handed a table's rows.
+fn opaque_shapes(src: &Path, n: usize) {
+    write(&src.join("package.json"), "{\"type\": \"module\"}\n");
+    let mut table = String::from("const T = {\n");
+    for i in 0..n {
+        table.push_str(&format!("  p{i}: {i},\n"));
+    }
+    table.push_str("};\n");
+    for i in 0..n {
+        table.push_str(&format!(
+            "export function f{i}(x: number): number {{\n  return x + T.p{i};\n}}\n"
+        ));
+    }
+    write(&src.join("table.ts"), &table);
+    let mut chain = String::from(
+        "const H = { run: (x: number): number => x + 1 };\nexport function run(x: number): number {\n  const h0 = H.run;\n",
+    );
+    for i in 1..n {
+        chain.push_str(&format!("  const h{i} = h{};\n", i - 1));
+    }
+    chain.push_str(&format!("  return h{}(x);\n}}\n", n - 1));
+    write(&src.join("chain.ts"), &chain);
+    let mut found = String::from(
+        "interface Command {\n  name: string;\n  run: () => number;\n}\nconst COMMANDS: Command[] = [{ name: \"a\", run: () => 1 }];\n",
+    );
+    for i in 0..n {
+        found.push_str(&format!(
+            "export function g{i}(): string {{\n  return COMMANDS.find((c) => c.name === \"k{i}\")?.name ?? \"\";\n}}\n"
+        ));
+    }
+    write(&src.join("found.ts"), &found);
+    let mut made = String::new();
+    for i in 0..n {
+        made.push_str(&format!(
+            "function mk{i}(): {{ v: number }} {{\n  return mk{}();\n}}\nconst a{i} = mk{i}();\n",
+            i + 1
+        ));
+    }
+    made.push_str(&format!(
+        "function mk{n}(): {{ v: number }} {{\n  return {{ v: 1 }};\n}}\nexport function last(): number {{\n  return a0.v;\n}}\n"
+    ));
+    write(&src.join("made.ts"), &made);
+    let mut rows = String::from("const ROWS = [{ n: 1, tags: [\"x\"] }];\n");
+    for i in 0..n {
+        rows.push_str(&format!(
+            "export function r{i}(): number[] {{\n  return ROWS.map((r) => r.n + {i}).filter((v) => v > 0);\n}}\n"
+        ));
+    }
+    write(&src.join("rows.ts"), &rows);
+}
+
+/// The facts of `opaque_shapes`, n = 2000 and 4000, in linear time (4000
+/// within three times 2000 plus a second), with what each shape must find.
+#[test]
+fn ts_facts_of_2000_opaque_uses_read_in_time() {
+    let mut took = Vec::new();
+    for n in [2000usize, 4000] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        opaque_shapes(&src, n);
+        let mut fastest = f64::MAX;
+        for _ in 0..2 {
+            let started = Instant::now();
+            let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+            let elapsed = started.elapsed().as_secs_f64();
+            assert!(elapsed < 60.0, "n={n}: {elapsed:.2}s");
+            let f = |id: &str| {
+                facts
+                    .facts
+                    .functions
+                    .iter()
+                    .find(|f| f.id == id)
+                    .unwrap_or_else(|| panic!("{id}"))
+            };
+            let last = n - 1;
+            assert!(f(&format!("table.ts:f{last}")).writes_state.is_empty());
+            assert_eq!(f("chain.ts:run").writes_state, ["chain.ts:H"]);
+            assert!(f(&format!("found.ts:g{last}")).writes_state.is_empty());
+            assert!(f(&format!("rows.ts:r{last}")).writes_state.is_empty());
+            // However deep the chain of calls, a0 gets a class: a read or,
+            // past the stack, a write of what is not known.
+            assert!(f("made.ts:last").writes_state.len() <= 1);
+            fastest = fastest.min(elapsed);
+        }
+        took.push(fastest);
+    }
+    assert!(
+        took[1] < 3.0 * took[0] + 1.0,
+        "n=2000 {:.2}s, n=4000 {:.2}s",
+        took[0],
+        took[1]
+    );
+}
+
 /// The worst shapes of the module-binding lookups (issue #94): a chain of n
 /// aliases of `console` used by n functions, a chain of n constants each
 /// naming the next one declared after it (ending in `Math`), a chain of n

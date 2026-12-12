@@ -33,10 +33,19 @@ target/debug/rustport compare samples/ts/namematch --partial /tmp/namematch-part
   - 모듈 수준 바인딩은 모두 상태입니다. 원시 리터럴로 초기화한 `const`(숫자, 문자열, 치환 없는 템플릿, 불리언, `null`, `undefined`), 함수, 전역의 별칭만 뺍니다.
   - **전역 별칭**: 초기값이 전역이나 그 속성(`const out = console`, `const m = Math`, `const { random } = Math`, 별칭의 별칭)이면 상태가 아니라 별칭입니다. 함수 안의 지역 별칭도 같습니다. 쓰는 곳에서 그 전역 이름을 `builtins`에 더하므로(`out.log`는 `console.log`, `m.random()`은 `Math.random`) 위의 `io`·`nondeterministic`이 그대로 붙습니다. 별칭을 64단계 넘게 거치면 상태로 남습니다.
   - **초기값의 전역**: 상태를 읽는 함수에는 그 초기값이 부른 전역도 더합니다(`const NOW = Date.now()`를 읽으면 `Date`). 초기값이 읽는 다른 모듈 상태의 전역도 따라갑니다. 초기값 안 함수의 본문은 보지 않습니다. 호출될 때만 실행되고, 그런 값을 거친 호출은 아래처럼 상태 쓰기입니다.
-  - **읽기만 하는 표**: 상태를 읽기만 하는 함수는 그 상태를 바꾸지 않습니다. 대입, 바꾸는 메서드(`push`, `set` 등), `delete` 말고도 그 이름을 호출하거나 그 이름을 거쳐 코드를 호출하면(`log(..)`, `nextId()`, `HAS_A.test(s)`, `COMMANDS[0].run()`) 상태를 쓴 것으로 봅니다. 표준 라이브러리가 Array, Map, Set, String, Object에 선언한 메서드(`byName.get(k)`, `NAMES.map(f)`)와 `g`·`y` 플래그가 없는 정규식은 빼고 봅니다. `lastIndex`를 남기는 정규식은 이 둘뿐입니다.
-  - 픽스처 `tests/fixtures/ts/modulestate`에 PR #93 리뷰의 8개 모양과 그 옆의 순수 함수가 있습니다.
-  - hermes-agent의 TS 코드(함수 3,229개)에서 main보다 117개(3.6%)를 더 뺍니다. 대부분 nanostores 아톰을 `.get()`/`.set()`하는 함수입니다. main에서 빠지던 함수가 후보로 돌아온 경우는 없습니다.
-  - 모듈 바인딩의 타입은 checker에 묻지 않습니다. 물으면 checker가 바인딩마다 모듈의 흐름을 거슬러 걸어(n=2000→4000에 2.5배) 역순 사슬에서는 스택을 넘깁니다. 표준 메서드인지는 함수 안 호출의 심벌로 보고, 그 조회가 스택을 넘기면 상태 쓰기로 봅니다.
+  - **읽기만 하는 표**: 상태를 읽기만 하는 함수는 그 상태를 바꾸지 않습니다. 대입, 바꾸는 메서드(`push`, `set` 등), `delete`는 상태 쓰기입니다. `g`·`y` 플래그가 없는 정규식(`lastIndex`를 남기지 않음)과 원시값이 되는 초기값(`2 * Math.PI`, `` `${a}` ``, `String.fromCharCode(27)`, `"-".repeat(4)`, 원시값만 돌려주는 프로젝트 함수의 호출)은 상태로 보지 않습니다.
+  - **불투명 바인딩은 실패로 닫습니다**(issue #99, PR #98 Argus 리뷰). 그 밖의 바인딩을 함수가 쓰는 방법 중 읽기는 두 가지뿐입니다.
+    - 표준 라이브러리가 Array, Map, Set, String, Object에 선언한 메서드 호출(`byName.get(k)`, `NAMES.map(f)`)
+    - 결과를 부르지 않는 속성 읽기(`TABLE[k]`, `LIMITS.max`)
+    - 나머지는 모두 쓰기입니다. 그 이름을 부르거나 그 이름을 거쳐 코드를 부르는 것(`log(..)`, `COMMANDS[0].run()`), 인자로 넘김(`[x].forEach(log)`, `Array.prototype.push.call(ARR, x)`), 이름에 묶음(`const f = nextId`, `const { bump } = store`, 기본 인자값), 쉼표·조건식의 결과, 전개, 산술·템플릿 강제 변환, 돌려줌, 다른 객체나 배열에 넣음이 여기에 들어갑니다. 값만 확인하는 것(`if (X)`, `!X`, `X === y`, `typeof X`)은 읽기입니다.
+  - **값 등급**: 초기값으로 바인딩마다 등급을 정합니다. 원시값, 데이터(원시값으로 된 배열·객체 리터럴, `JSON.parse`, 그것을 담은 표준 Map·Set), 평범한 값(접근자 없이 함수나 정규식을 담음), 코드(getter, setter, `valueOf`, `toString`, `toJSON`, 계산된 멤버(`[Symbol.iterator]`), `__proto__`, 프로젝트 클래스의 인스턴스, `Object.create`, 모르는 호출의 결과, 모듈 수준에서 `Object.defineProperty`·`setPrototypeOf`로 바꾼 것)입니다. 프로젝트 함수 호출은 그 함수가 돌려주는 것의 등급이고, `const sq = square`는 상태가 아니라 `square`의 호출입니다(Momus 참고 2).
+    - 코드 등급은 속성 읽기도 쓰기입니다. 리터럴 안에서 읽는 속성이 이름으로 정해지면 그 값의 등급을 씁니다(같은 객체의 다른 getter는 읽기를 막지 않음).
+    - 데이터 등급은 반복(`for .. of`), 읽기만 하는 표준 함수(`Object.keys(T)`, `JSON.stringify`), 전역 함수 호출 안의 전개(`Math.max(...XS)`), 연산자와 `in`의 오른쪽에도 씁니다. `g`(`y` 없음) 정규식은 `replace`·`replaceAll`·`match`·`matchAll`·`split`·`search`에 넘겨도 됩니다(시작할 때 `lastIndex`를 0으로 두거나 되돌림).
+    - 평범한 값의 일부를 넘기면, checker가 그 식의 타입을 원시값으로 볼 때만 읽기입니다(`COMMANDS.find(..)?.name`). 함수일 수 있는 값이 나가면 받은 쪽이 부를 수 있기 때문입니다.
+  - **넘겨받은 이름을 따라갑니다**: 속성 읽기나 표준 메서드의 결과를 받은 지역 이름(`const h = handlers.onItem`, `const row = ROWS.get(k)`), `for .. of` 변수, 콜백의 매개변수(`FNS.forEach((f) => ..)`)는 그 바인딩의 일부를 담습니다. 그 이름을 부르거나, 부를 수 있는 메서드에 넘기거나, 그 이름을 거쳐 바꾸면(`row.n += 1`, `ROWS.find(..)!.tags.push(x)`, `BY_ROW.get(k)!.n = x`) 바인딩 쓰기입니다. 데이터 일부를 프로젝트 함수에 넘기면, 그 함수가 매개변수를 바꿀 때 쓰기입니다(`bump(ROWS[1])`). `reduce`의 누적값은 콜백이 누적값만 돌려줄 때 시작값으로 봅니다.
+  - 픽스처: `tests/fixtures/ts/modulestate`에 PR #93 리뷰의 8개 모양과 그 옆의 순수 함수가 있습니다. `tests/fixtures/ts/opaquestate`에 쓰기 모양 22개(PR #98 Argus 리뷰 `tsbypass`·`tsbypass2`의 12개와 `__proto__`, 찾은 것·콜백·반복 변수를 거친 호출, 돌려줌, 일부를 거친 변경 10개)와 읽기 모양 13개가 있습니다(main은 쓰기 22개 중 1개만 잡았습니다).
+  - hermes-agent의 TS 코드(함수 3,229개): issue #94는 그 전 main보다 117개(3.6%)를 더 뺐습니다. 대부분 nanostores 아톰을 `.get()`/`.set()`하는 함수입니다. issue #99는 main(`fb27ba8`)보다 97개(3.0%)를 더 뺍니다. 대부분 모듈 수준 객체를 돌려주거나 다른 객체에 넣는 함수(`return EMPTY`, `style.width = AUTO_VALUE`, `codes.push(INVERSE_CODE)`)입니다. 받은 쪽이 그 객체를 바꾸면 모듈 상태가 바뀌므로 빼는 쪽이 맞습니다. 두 번 모두 main에서 빠지던 함수가 후보로 돌아온 경우는 없습니다.
+  - 모듈 바인딩의 타입은 checker에 묻지 않습니다. 물으면 checker가 바인딩마다 모듈의 흐름을 거슬러 걸어(n=2000→4000에 2.5배) 역순 사슬에서는 스택을 넘깁니다. 표준 메서드인지는 함수 안 호출의 심벌로 보고, 그 조회가 스택을 넘기면 상태 쓰기로 봅니다. 등급 계산이 스택을 넘기면 코드 등급입니다.
 - **프로파일**: 샘플이면 케이스를 격리 안에서 원본 그대로 `node --cpu-prof --cpu-prof-interval=100`으로 돌립니다(`[original] run`이 `node`로 시작해야 함). 함수의 시간은 가장 바깥 프레임과 그 아래 전부입니다(재귀는 한 번만 셈). V8은 함수를 매개변수 목록의 줄·열로 부르므로, 분석 스크립트가 낸 같은 위치로 맞춥니다.
 - **호출 수와 인자 모양**: 같은 케이스를 후보 함수만 감싼 복사본(`partial_link.mjs`의 `watch` 모드)으로 한 번 더 돌립니다. `partial_hooks.mjs`(`node --import`)가 호출 수, 인자 모양, 호출 전후로 달라진 인자를 적습니다. 값은 실행 시점에 확인하고, 한 실행에서 살펴보는 값이 상한을 넘으면 그 뒤 호출은 확인하지 않고 `partly_checked_cases`에 적습니다.
 - **점수**: `함수와 그 아래 시간 - 호출 수 x (경계 1회 + 호출당 값 수 x 값 1개 + 호출당 객체 속성 수 x 속성 1개)`. 경계 1회는 `TS_BOUNDARY_SECONDS`(0.6µs)입니다. namematch에서 compare가 잰 값(0.45~0.47µs)을 넉넉히 올렸습니다. 값 1개는 `TS_VALUE_SECONDS`(0.3µs), 객체 속성 하나는 그 위에 `TS_FIELD_SECONDS`(1.7µs)입니다. 호출당 값 수와 속성 수는 `partial_hooks.mjs`가 함수마다 처음 200번의 호출에서 인자와 결과가 담은 값(배열·객체·Map 자신, 항목, 필드, 키 하나하나)과 객체 속성을 센 평균입니다(issue #94). 인자를 값 성질까지 확인하며 읽고 결과를 새로 만드는 비용이라, 큰 값을 받는 짧은 함수는 점수가 음수가 됩니다.
@@ -126,6 +135,7 @@ Python과 같은 판정입니다.
 - 화살표 함수 n개
 - 한 모듈에서 함수 2n개 연결하기
 - 모듈 이름 조회(issue #94): `console` 별칭 사슬 n과 그것을 쓰는 함수 n개, 뒤에 선언된 이름을 가리키는 역순 사슬 n(`Math`로 끝남), `[Date.now()]`에서 시작하는 배열 사슬 n, 호출로 만든 카운터와 `Math`에서 구조 분해한 이름 n개씩, 메서드를 가진 객체와 배열 n개씩. 각 모양이 찾아야 할 사실(`console.log`, `Math.random`, `Date`, 상태 쓰기)도 확인합니다.
+- 불투명 바인딩의 쓰임(issue #99, `ts_facts_of_2000_opaque_uses_read_in_time`): 속성 n개인 표의 속성을 하나씩 읽는 함수 n개, 앞 이름을 넘겨받는 지역 이름 n개의 사슬(마지막을 부름), 타입이 붙은 함수 표에서 이름을 찾는 함수 n개, 다음 함수의 호출을 돌려주는 함수로 만든 바인딩 n개, 표의 행을 콜백에 넘기는 함수 n개. 사슬은 쓰기, 나머지는 읽기인지도 확인합니다.
 - observe 실행의 호출별 확인(issue #94: 인자에서 닿는 객체, 값 수와 속성 수): 함수 2n개가 저마다 배열 n개를 담은 배열을 받고, 절반은 그 안의 배열을, 절반은 새 배열을 돌려줍니다(`ts_observe_of_2000_functions_runs_in_time`). 실행 전체의 값 예산이 확인을 끝내므로 케이스는 일부만 확인한 것으로 남고, 처음 호출은 돌려준 인자를 가려냅니다.
 
 `tests/fixtures/ts/edge`의 `many` 케이스는 숫자 2000개 배열로 2000번 부르는 호출을 기록기가 상한 안에서 확인하는지 봅니다. 프로파일 트리는 깊이 20000의 재귀로 단위 시험합니다.
