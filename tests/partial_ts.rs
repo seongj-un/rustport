@@ -631,14 +631,14 @@ fn ts_suggest_of_2000_functions_runs_in_time() {
 }
 
 /// Linking n functions of one module (declarations and arrows), n = 2000
-/// and 4000: every stub written, in linear time.
+/// and 4000: every stub written, in linear time. Linking is fast (about
+/// 0.6 s and 1.3 s), so the bound is tight, 2.5 times plus 0.5 s, and each
+/// size keeps the faster of two runs: one scan of the module's functions
+/// per chosen function costs 1 s and 3.9 s more and must not pass.
 #[test]
 fn linking_2000_ts_functions_runs_in_time() {
     let mut took = Vec::new();
     for n in [2000usize, 4000] {
-        let dir = tempfile::tempdir().unwrap();
-        let src = dir.path().join("src");
-        worst_shapes(&src, n);
         let mut functions = Vec::new();
         for i in 0..n {
             functions.push((format!("same.ts:g{i}"), format!("g{i}")));
@@ -652,18 +652,25 @@ fn linking_2000_ts_functions_runs_in_time() {
                 .zip(&exports)
                 .map(|((id, name), e)| (id.as_str(), "same.ts", name.as_str(), Some(e.as_str()))),
         );
-        let started = Instant::now();
-        rustport::partial::ts::link(&src, &json).unwrap_or_else(|e| panic!("{e:?}"));
-        let elapsed = started.elapsed().as_secs_f64();
-        assert!(elapsed < 60.0, "n={n}: {elapsed:.2}s");
-        let text = fs::read_to_string(src.join("same.ts")).unwrap();
-        assert_eq!(text.matches("__rp_link.ext.f").count(), 2 * n);
-        assert_eq!(text.matches("__rp_link.register(").count(), 2 * n);
-        assert!(src.join("__rustport_link.cjs").is_file());
-        took.push(elapsed);
+        let mut fastest = f64::MAX;
+        for _ in 0..2 {
+            let dir = tempfile::tempdir().unwrap();
+            let src = dir.path().join("src");
+            worst_shapes(&src, n);
+            let started = Instant::now();
+            rustport::partial::ts::link(&src, &json).unwrap_or_else(|e| panic!("{e:?}"));
+            let elapsed = started.elapsed().as_secs_f64();
+            assert!(elapsed < 60.0, "n={n}: {elapsed:.2}s");
+            let text = fs::read_to_string(src.join("same.ts")).unwrap();
+            assert_eq!(text.matches("__rp_link.ext.f").count(), 2 * n);
+            assert_eq!(text.matches("__rp_link.register(").count(), 2 * n);
+            assert!(src.join("__rustport_link.cjs").is_file());
+            fastest = fastest.min(elapsed);
+        }
+        took.push(fastest);
     }
     assert!(
-        took[1] < 3.0 * took[0] + 1.0,
+        took[1] < 2.5 * took[0] + 0.5,
         "n=2000 {:.2}s, n=4000 {:.2}s",
         took[0],
         took[1]
