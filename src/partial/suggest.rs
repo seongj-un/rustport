@@ -166,7 +166,7 @@ pub struct Reason {
     /// `method_calls`, `async`, `generator`, `variadic`, `one_line`,
     /// `mutates_args`, `boundary`, `int_range`, `arg_types`,
     /// `return_types`, `returns_argument`, `returns_unchecked`,
-    /// `entry_script`, `bundle`.
+    /// `entry_script`, `unmeasured`, `bundle`.
     pub code: &'static str,
     pub detail: String,
 }
@@ -261,6 +261,9 @@ pub struct Measured {
     /// Per file, the call sites of project code the cases reached, by
     /// where the call ends (line, column).
     pub sites: BTreeMap<String, BTreeSet<(u32, u32)>>,
+    /// Cases whose `ints` run left no record (timed out, failed): nothing
+    /// the run checks is known, so no function is judged.
+    pub ints_missing: Vec<String>,
     pub wall_s: f64,
     pub cases: usize,
     pub missing: Vec<String>,
@@ -950,6 +953,28 @@ pub fn analyze(
         });
     }
     deferred_reasons(&mut judged, &facts.functions, &callees, measured.as_ref());
+    // A case whose `ints` run left no record: what that run checks
+    // (changed arguments, returned arguments, the calls each site made) is
+    // not known for any function, so none is judged (Momus's review of PR
+    // #97: a run that timed out left every function a candidate).
+    if let Some(m) = &measured
+        && !m.ints_missing.is_empty()
+    {
+        let cases = m
+            .ints_missing
+            .iter()
+            .map(|c| escape_controls(c))
+            .collect::<Vec<_>>()
+            .join(", ");
+        for j in &mut judged {
+            j.reasons.push(Reason::new(
+                "unmeasured",
+                format!(
+                    "케이스의 기록 실행이 기록 없이 끝나(시간 초과나 실패) 인자 변경, 돌려준 값, 호출 자리를 판정하지 못했습니다: {cases}"
+                ),
+            ));
+        }
+    }
     let keys: Vec<(String, u32)> = facts
         .functions
         .iter()
@@ -1242,6 +1267,9 @@ pub fn measure(sample: &Sample, isolation: crate::sandbox::Isolation) -> Result<
                         measured
                             .missing
                             .push(format!("{} ({mode}): 기록이 없습니다", case.name));
+                        if mode == "ints" {
+                            measured.ints_missing.push(case.name.clone());
+                        }
                         continue;
                     }
                 },
@@ -1249,6 +1277,9 @@ pub fn measure(sample: &Sample, isolation: crate::sandbox::Isolation) -> Result<
                     measured
                         .missing
                         .push(format!("{} ({mode}): {e}", case.name));
+                    if mode == "ints" {
+                        measured.ints_missing.push(case.name.clone());
+                    }
                     continue;
                 }
             };
@@ -1405,6 +1436,20 @@ pub fn suggest(options: &SuggestOptions) -> Result<bool, Error> {
             for why in &measured.missing {
                 progress(options.json, &format!("  프로파일 없음  {why}"));
             }
+            if !measured.ints_missing.is_empty() {
+                progress(
+                    options.json,
+                    &format!(
+                        "  판정 안 됨  기록 실행이 기록 없이 끝난 케이스가 있어 어느 함수도 후보로 두지 않습니다: {}",
+                        measured
+                            .ints_missing
+                            .iter()
+                            .map(|c| escape_controls(c))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                );
+            }
             for case in &measured.partly_checked {
                 progress(
                     options.json,
@@ -1455,6 +1500,7 @@ pub fn report_json(analysis: &Analysis, facts: &Facts) -> Value {
         "boundary_cost_us": PY_BOUNDARY_SECONDS * 1e6,
         "profiled_cases": analysis.measured.as_ref().map(|m| m.cases),
         "partly_checked_cases": analysis.measured.as_ref().map(|m| &m.partly_checked),
+        "unmeasured_cases": analysis.measured.as_ref().map(|m| &m.ints_missing),
         "wall_s": analysis.measured.as_ref().map(|m| m.wall_s),
         "candidates": candidates,
         "excluded": excluded,

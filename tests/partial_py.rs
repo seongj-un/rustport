@@ -811,6 +811,34 @@ fn suggest_judges_call_sites_of_2000_in_time() {
     );
 }
 
+/// A case whose recording run leaves no record (it ends with
+/// `os._exit`, as a timeout or a crash would) leaves every function
+/// unjudged and names the case (Momus's review of PR #97: the functions
+/// stayed candidates with nothing checked).
+#[test]
+fn suggest_judges_nothing_when_a_recording_run_left_no_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = py_sample(
+        dir.path(),
+        "cut",
+        &[(
+            "main.py",
+            concat!(
+                "import os\nimport sys\n\n\n",
+                "def double(n: int) -> int:\n    return n * 2\n\n\n",
+                "if __name__ == \"__main__\":\n    print(double(int(sys.argv[1])))\n",
+                "    if sys.argv[2:] == [\"cut\"]:\n        sys.stdout.flush()\n        os._exit(0)\n",
+            ),
+        )],
+        &[("plain", "[\"3\"]"), ("cut", "[\"4\", \"cut\"]")],
+    );
+    let report = suggest(&sample, false, dir.path());
+    assert_eq!(report["unmeasured_cases"], serde_json::json!(["cut"]));
+    let double = entry(&report, "main.py:double");
+    assert_eq!(codes(double), ["unmeasured"], "{double}");
+    assert!(details(double).contains("cut"), "{double}");
+}
+
 /// Class attributes changed through a local bound to a class named
 /// outright (`k = Ticket`) or a loop over a tuple of classes (`for k in
 /// (Badge,)`) are changing state, and so are their readers (Momus's review
