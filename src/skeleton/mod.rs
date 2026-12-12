@@ -240,6 +240,10 @@ pub struct Skeleton {
     /// Issue #72: why a cap was lifted ([`Skeleton::widen_mode_caps`]),
     /// one line per kind, for the report. Empty when none was.
     pub mode_caps_widened: Vec<String>,
+    /// Every class the rules declared a struct for: (file, class name) to
+    /// (Rust module, struct name). Partial conversion reads its records'
+    /// fields there. Empty for C and Go.
+    pub classes: BTreeMap<(String, String), (String, String)>,
 }
 
 /// How a C crate starts (see [`Skeleton::main_rs`]).
@@ -483,6 +487,19 @@ pub fn generate(program: &Program, package: &str) -> Skeleton {
         ));
     }
     let python = python.then(|| builder.python_entry(&order));
+    let mut classes = BTreeMap::new();
+    for module in &program.modules {
+        for item in &module.items {
+            if let ir::Item::Class(class) = item {
+                let key = (module.file.clone(), class.name.clone());
+                if let Some(declared) = builder.types.declared.get(&key)
+                    && matches!(declared.result, Some(Ok(_)))
+                {
+                    classes.insert(key, (declared.module.clone(), declared.name.clone()));
+                }
+            }
+        }
+    }
     Skeleton {
         package: package.to_string(),
         modules,
@@ -497,6 +514,7 @@ pub fn generate(program: &Program, package: &str) -> Skeleton {
         includes: BTreeMap::new(),
         mode_caps: mode_caps(program),
         mode_caps_widened: Vec::new(),
+        classes,
     }
 }
 
@@ -1104,7 +1122,7 @@ impl Gen<'_> {
         // gives it the class's own snippet) unless `__post_init__` runs
         // after it; a dataclass's own `__init__` is an ordinary constructor.
         let dataclass = self.python
-            && class.decorators.iter().any(|d| d == "dataclass")
+            && (class.named_tuple || class.decorators.iter().any(|d| d == "dataclass"))
             && class
                 .constructor
                 .as_ref()

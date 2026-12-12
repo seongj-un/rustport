@@ -282,6 +282,12 @@ pub struct Class {
     /// with the field's default.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub decorators: Vec<String>,
+    /// Python: a `typing.NamedTuple` class (`class Pair(NamedTuple)`):
+    /// its fields are the annotated names, and its `constructor` is the
+    /// generated one, one parameter per field with the field's default,
+    /// as for a dataclass.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub named_tuple: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

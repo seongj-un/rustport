@@ -16,13 +16,14 @@ use crate::partial::bind_py::{self, BoundFn, BoundParam, ParamKind};
 use crate::partial::suggest::{self, Analysis};
 use crate::partial::{
     FunctionFacts, PLAN_FILE, Plan, REPORT_FILE, SELECTION_FILE, core_crate, read_selection,
-    selection_toml,
+    records, selection_toml,
 };
 use crate::skeleton::{self, Skeleton, SlotKind};
 use crate::text::{escape_controls, show_path};
 
-/// Version of `rustport-partial.json` (2: each parameter's kind).
-pub const PLAN_SCHEMA_VERSION: u32 = 2;
+/// Version of `rustport-partial.json` (2: each parameter's kind; 3:
+/// records, and methods with their class and kind).
+pub const PLAN_SCHEMA_VERSION: u32 = 3;
 
 /// Makes `out` ready: a new or empty folder, or an earlier partial output
 /// (it has [`PLAN_FILE`]), whose parts are removed. Any other folder is
@@ -84,7 +85,7 @@ pub fn bundle_of(
     for id in selected {
         let Some(judged) = analysis.get(id) else {
             return Err(Error::usage(format!(
-                "--partial의 함수가 프로젝트에 없습니다(모듈 수준 함수만, 파일.py:이름): {}",
+                "--partial의 함수가 프로젝트에 없습니다(모듈 수준 함수는 파일.py:이름, 레코드의 메서드는 파일.py:클래스.메서드): {}",
                 escape_controls(id)
             )));
         };
@@ -129,7 +130,10 @@ pub fn convert_partial(options: &ConvertOptions, partial: &str) -> Result<bool, 
     prepare_out(&options.out)?;
     let out = &options.out;
     convert::write_crate(&out.join("core"), &core_crate::library_files(&core))?;
-    convert::write_crate(&out.join("bind"), &bind_py::files(&plan.functions))?;
+    convert::write_crate(
+        &out.join("bind"),
+        &bind_py::files(&plan.functions, &plan.records),
+    )?;
     let plan_text = serde_json::to_string_pretty(&plan)
         .map_err(|e| Error::failed(format!("JSON을 만들지 못했습니다: {e}")))?;
     convert::write_crate(
@@ -194,17 +198,32 @@ pub fn plan_for(
                 .insert(name.to_string());
         }
     }
-    let pruned = core_crate::prune(&input.program, &keep);
+    // Every record class stays in the core (its struct and its rule-written
+    // constructor; only the bundle's methods), so a function's types and a
+    // record's fields find it.
+    let record_classes: BTreeSet<(String, String)> = facts
+        .classes
+        .iter()
+        .filter(|c| c.is_record())
+        .map(|c| (c.file.clone(), c.name.clone()))
+        .collect();
+    let pruned = core_crate::prune(&input.program, &keep, &record_classes);
     let core = skeleton::generate(&pruned, bind_py::CORE_LIB);
+    let records = records::records(&facts, &core);
     let slots: BTreeMap<(&str, &str), &skeleton::Slot> = core
         .slots
         .iter()
-        .filter(|s| s.kind == SlotKind::Function && s.owner.is_none())
+        .filter(|s| match s.kind {
+            SlotKind::Function => s.owner.is_none(),
+            SlotKind::Method => true,
+            _ => false,
+        })
         .map(|s| ((s.ts_file.as_str(), s.ts_name.as_str()), s))
         .collect();
     let mut functions = Vec::new();
     for id in &selected {
         let (file, name) = id.split_once(':').expect("checked ids");
+        let f = by_id[id.as_str()];
         let slot = slots.get(&(file, name)).copied().ok_or_else(|| {
             Error::failed(format!(
                 "core 뼈대에 함수 자리가 없습니다: {}",
@@ -217,25 +236,76 @@ pub fn plan_for(
                 escape_controls(id)
             ))
         })?;
+        let kind = bind_py::FnKind::of_method(f.method_kind.as_deref()).ok_or_else(|| {
+            Error::usage(format!(
+                "경계를 넘을 수 없는 메서드 종류입니다: {}",
+                escape_controls(id)
+            ))
+        })?;
+        let record = match &f.owner {
+            Some(owner) => Some(records.records.get(owner).ok_or_else(|| {
+                Error::usage(format!(
+                    "레코드(필드만으로 정해지는 dataclass·NamedTuple)가 아닌 클래스의 메서드입니다: {}",
+                    escape_controls(id)
+                ))
+            })?),
+            None => None,
+        };
+        let resolver = records.resolver(&slot.module, slot.owner.as_deref());
         let bind_py::Boundary {
+            receiver,
             params,
             returns,
             throws,
-        } = bind_py::boundary_of(signature).map_err(|why| {
+        } = bind_py::boundary_of(signature, &resolver).map_err(|why| {
             Error::usage(format!(
                 "경계를 넘을 수 없는 타입입니다: {}: {why}",
                 escape_controls(id)
             ))
         })?;
-        let facts_params = &by_id[id.as_str()].params;
+        let mut facts_params = f.params.iter();
+        let mut bound = Vec::with_capacity(params.len() + 1);
+        // A method's `self`, a class method's `cls`: the first Python
+        // parameter, not one of the core function's.
+        let first = match (kind, receiver, record) {
+            (bind_py::FnKind::Method | bind_py::FnKind::Property, Some((owned, pass)), Some(_)) => {
+                Some((ParamKind::Receiver, owned, pass))
+            }
+            (bind_py::FnKind::Class, None, Some(record)) => Some((
+                ParamKind::Cls,
+                record.rust_path.clone(),
+                bind_py::Pass::Value,
+            )),
+            (bind_py::FnKind::Function | bind_py::FnKind::Static, None, _) => None,
+            _ => {
+                return Err(Error::failed(format!(
+                    "메서드 종류와 core 시그니처의 self가 맞지 않습니다: {}",
+                    escape_controls(id)
+                )));
+            }
+        };
+        if let Some((kind, owned, pass)) = first {
+            let p = facts_params.next().ok_or_else(|| {
+                Error::failed(format!(
+                    "메서드에 self(또는 cls) 매개변수가 없습니다: {}",
+                    escape_controls(id)
+                ))
+            })?;
+            bound.push(BoundParam {
+                name: p.name.clone(),
+                kind,
+                owned,
+                pass,
+            });
+        }
+        let facts_params: Vec<_> = facts_params.collect();
         if facts_params.len() != params.len() {
             return Err(Error::failed(format!(
                 "Python 매개변수와 core 시그니처의 매개변수 수가 다릅니다: {}",
                 escape_controls(id)
             )));
         }
-        let mut bound = Vec::with_capacity(params.len());
-        for (p, (owned, pass)) in facts_params.iter().zip(params) {
+        for (p, (owned, pass)) in facts_params.into_iter().zip(params) {
             let kind = match p.kind.as_str() {
                 "positional" => ParamKind::Positional,
                 "keyword_only" => ParamKind::KeywordOnly,
@@ -256,15 +326,26 @@ pub fn plan_for(
                 pass,
             });
         }
+        let rust_path = match &slot.owner {
+            Some(owner) => format!(
+                "{}::{}::{owner}::{}",
+                bind_py::CORE_LIB,
+                slot.module,
+                slot.name
+            ),
+            None => format!("{}::{}::{}", bind_py::CORE_LIB, slot.module, slot.name),
+        };
         functions.push(BoundFn {
             id: id.clone(),
             file: file.to_string(),
-            name: name.to_string(),
+            name: f.name.clone(),
             extension: bind_py::extension_of(file),
-            rust_path: format!("{}::{}::{}", bind_py::CORE_LIB, slot.module, slot.name),
+            rust_path,
             params: bound,
             returns,
             throws,
+            owner: f.owner.clone(),
+            kind,
         });
     }
     let chosen: BTreeSet<&String> = selected.iter().collect();
@@ -279,6 +360,7 @@ pub fn plan_for(
         selected,
         bundle,
         functions,
+        records: records.records.into_values().collect(),
     };
     Ok(Planned { plan, core, others })
 }

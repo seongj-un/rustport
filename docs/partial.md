@@ -1,11 +1,11 @@
-# 부분 변환(5단계, 5A-py)
+# 부분 변환(5단계, 5A-py, 5A-py2)
 
 프로젝트 전체가 아니라 사용자가 고른 함수만 Rust로 옮기고, 나머지 원본 코드가 그 Rust 함수를 부르게 하는 경로입니다. 웹 프레임워크, ORM, 입출력처럼 옮기기 어려운 바깥층은 원본에 두고, 시간이 많이 드는 계산 핵심만 옮기는 것이 목적입니다. 원칙은 전체 변환과 같이 "모르면 멈춤"입니다. 옮길 수 없는 함수는 이유와 함께 후보에서 빼고, 경계를 넘을 수 없는 값은 조용히 바꾸지 않고 원본 함수로 되돌립니다.
 
-이 문서는 5A-py(Python, 규칙이 쓰는 부분까지)를 적습니다. 순서는 이렇습니다.
+이 문서는 5A-py와 5A-py2(Python, 규칙이 쓰는 부분까지)를 적습니다. 순서는 이렇습니다.
 
-- **5A-py**(이 문서): 모듈 수준 함수만 옮깁니다. 후보 추천, 경계 크레이트, 연결 코드, 비교를 다룹니다.
-- **5A-py2**(바로 다음 PR, 5A-ts 전): dataclass·NamedTuple 경계와, 필드가 경계 타입인 클래스의 메서드를 옮깁니다. 실제 코드는 계산을 이런 메서드에 두는 경우가 많아서 5단계 안에서 바로 다룹니다.
+- **5A-py**: 모듈 수준 함수를 옮깁니다. 후보 추천, 경계 크레이트, 연결 코드, 비교를 다룹니다.
+- **5A-py2**: 레코드(필드가 경계 타입인 dataclass·NamedTuple) 경계와, 레코드의 메서드(일반, `staticmethod`, `classmethod`, `property`)를 옮깁니다. 아래 "레코드와 메서드"에 적습니다.
 - **5A-ts, 5A-c**: TypeScript와 C의 경계입니다.
 - **5B**: 모델이 core 본문을 채웁니다. 지금은 `--skeleton-only`만 받습니다.
 
@@ -33,15 +33,17 @@ target/debug/rustport compare samples/python/dupfind --partial /tmp/dupfind-part
 
 - `io`(파일·출력·`sys`·`os` 등), `framework`(웹 프레임워크, ORM, 네트워크, `asyncio`, `pydantic`), `nondeterministic`(시각, 난수, 로캘, `id`, `hash`), `dynamic`(`eval`, `setattr` 등)
 - `state`: 다른 코드가 바꾸는 모듈 상태를 읽거나 씁니다. `heapq.heappush(QUEUE, x)`처럼 표준 함수로 바꾸는 것과, 전체 변환의 분석이 바뀐다고 본 모듈 상수(뼈대의 `_STATE`. `table = REGISTRY; table[k] = v`처럼 다른 이름으로 바꾸는 경우 포함)도 셉니다.
-- `project_class`: 프로젝트 클래스를 씁니다(예외 클래스는 경계를 넘으므로 제외하지 않음). 5A-py2에서 다룹니다.
-- `method`: 메서드입니다. 경계 타입 필드를 가진 클래스의 메서드는 5A-py2에서 다룹니다.
+- `project_class`: 레코드가 아닌 프로젝트 클래스를 씁니다(예외 클래스는 경계를 넘으므로 제외하지 않음). 클래스마다 레코드가 아닌 이유를 함께 적습니다.
+- `method`: 레코드가 아닌 클래스의 메서드, 프로퍼티의 setter·deleter, `__`로 시작하는(이름이 바뀌는) 메서드, 클래스가 같은 이름을 두 번 정의한 메서드입니다.
+- `mutates_self`: 메서드가 자기 객체를 바꿉니다(`self.x = ..`, `self.items.append(..)`, 뼈대 규칙이 `&mut self`로 본 것). 샘플이면 케이스를 실행해 호출 전후로 `self`가 달라진 메서드도 셉니다(`stops = self.stops; stops.sort()`처럼 다른 이름을 거친 변경). 경계를 넘으면 core는 사본을 바꾸므로 뺍니다. 부르는 쪽으로 번집니다.
+- `method_calls`: 함수가 부를 수 있는 메서드를 한도 안에서 모두 정하지 못했습니다(아래 "레코드와 메서드"의 조회 한도). 묶음을 모르므로 뺍니다. 부르는 쪽으로 번집니다.
 - `unsupported`(전체 변환의 범위 밖 구문), `async`, `generator`, `variadic`(`*args`, `**kwargs`), `one_line`(`def f(): return 1`처럼 한 줄 정의, 연결 코드가 본문을 바꿀 수 없음)
 - `mutates_args`: 인자를 제자리에서 바꿉니다. 경계를 넘으면 사본이 바뀌므로 원본과 달라집니다. 메서드의 첫 매개변수(`self`)는 세지 않습니다. 바꾸는 메서드 호출과 첨자·속성 대입 외에 `xs += [x]` 같은 증강 대입(힌트가 `int`·`str`·`tuple[..]`처럼 불변이면 새 값을 묶는 것이라 세지 않음, 가변 기본값 포함), `heapq.heappush/heappop/heapify/heapreplace/heappushpop`, `bisect.insort*`, `random.shuffle`의 첫 인자도 셉니다. 샘플이면 케이스를 실행해 호출 전후로 인자가 달라진 매개변수도 셉니다(정적 분석이 놓치는 다른 이름, 도우미, 라이브러리를 거친 변경). 이 이유는 부르는 쪽으로 번집니다. 부르는 쪽이 자기 인자를 넘길 수 있기 때문입니다. 지역 리스트를 넘기는 경우는 괜찮지만, 단순하게 함께 뺍니다.
 - `entry_script`: 샘플의 진입 스크립트가 import될 때 프로그램을 실행합니다(예: 끝의 `sys.exit(main())`, `CONFIG = load_config()`). 함수 대조는 고른 함수의 모듈을 import하므로, 이 파일의 함수는 줄 번호와 함께 뺍니다. 함수를 다른 모듈로 옮기거나 그 코드를 가드 안에 넣으면 됩니다.
-- `boundary`: core 시그니처에 경계를 넘을 수 없는 타입이 있습니다. 프로젝트 타입이면 5A-py2를 안내합니다. 반환 힌트 어디에든 `tuple[T, ...]`나 `frozenset`이 있으면(힌트가 없으면 `return tuple(..)`·`frozenset(..)`) 돌아올 때 list·set이 되므로 같은 이유로 뺍니다. 고정 길이 튜플은 튜플로 돌아옵니다.
+- `boundary`: core 시그니처에 경계를 넘을 수 없는 타입이 있습니다(레코드가 아닌 프로젝트 타입, `&mut self` 등). 반환 힌트 어디에든 `tuple[T, ...]`나 `frozenset`이 있으면(힌트가 없으면 `return tuple(..)`·`frozenset(..)`) 돌아올 때 list·set이 되므로 같은 이유로 뺍니다. 고정 길이 튜플은 튜플로 돌아옵니다.
 - `int_range`: 케이스에서 i64 밖 `int`가 오갔습니다.
 - `arg_types`: 케이스의 호출 중 인자 타입이 core 시그니처와 정확히 맞는 호출이 하나도 없습니다(예: `float` 힌트에 JSON의 `50`처럼 `int`만 옴). 모든 호출이 `type`으로 원본에 되돌아가므로 core가 쓰이지 않고, core를 고쳐도 나아지지 않습니다. 매개변수 이름, core 타입, 케이스의 값 타입을 적습니다. 케이스의 모든 호출의 타입을 적었을 때만 판정합니다. 맞는 호출이 하나라도 있거나, 타입을 적지 못한 호출이 하나라도 있으면 빼지 않습니다.
-- `bundle`: 같이 옮겨질 함수에 위 이유(`io`부터 `method`까지, 그리고 `mutates_args`. 번지는 이유)가 있습니다. 호출 그래프를 거꾸로 한 번 걸어 퍼뜨리므로 시간은 호출 수에 비례합니다.
+- `bundle`: 같이 옮겨질 함수에 위 이유(`io`부터 `method`까지, 그리고 `mutates_args`, `mutates_self`, `method_calls`. 번지는 이유)가 있습니다. 호출 그래프를 거꾸로 한 번 걸어 퍼뜨리므로 시간은 호출 수에 비례합니다.
 
 **묶음**: 후보마다 직접·간접으로 부르는 프로젝트 함수가 같이 옮겨집니다. 후보마다 따로 걷기 때문에 상한(`BUNDLE_WALK`, 500개)을 두었습니다. 넘으면 `bundle_complete: false`로 적고 표에는 "501개 넘는 함수"로 보입니다. 그런 함수는 부분 변환 후보로 좋지 않습니다. JSON의 `bundle`에는 앞의 50개만 적고, 개수(`bundle_size`)는 항상 적습니다.
 
@@ -59,24 +61,24 @@ target/debug/rustport compare samples/python/dupfind --partial /tmp/dupfind-part
 
 `rustport convert <프로젝트> --partial <id,id,..|rustport-partial.toml> --skeleton-only --out <폴더>`
 
-- id는 `파일.py:함수`입니다(`src/` 기준 경로). `suggest`가 제외한 함수를 고르면 그 이유를 적고 사용 오류(종료 코드 2)로 멈춥니다. 아무것도 쓰지 않습니다.
+- id는 `파일.py:함수`이고, 레코드의 메서드는 `파일.py:클래스.메서드`입니다(`src/` 기준 경로). `suggest`가 제외한 함수를 고르면 그 이유를 적고 사용 오류(종료 코드 2)로 멈춥니다. 아무것도 쓰지 않습니다.
 - 5A는 `--skeleton-only`만 받습니다. `--record-llm`, `--replay`도 받지 않습니다.
 
 **출력 폴더**
 
-- `core/`: 고른 함수와 그 묶음만 남긴 프로그램(모듈 상수, 타입 별칭, 같은 모듈의 예외 클래스 포함)을 전체 변환의 뼈대 규칙으로 쓴 라이브러리 크레이트입니다(`partial_core`). 본문은 모두 `todo!()`이고, `src/lib.rs`에 `#![forbid(unsafe_code)]`가 있습니다. 5B에서 모델이 채울 자리이고, 1-4단계의 응답 검사가 그대로 적용됩니다.
+- `core/`: 고른 함수와 그 묶음만 남긴 프로그램(모듈 상수, 타입 별칭, 같은 모듈의 예외 클래스, 프로그램의 모든 레코드 구조체와 규칙이 쓴 생성자, 묶음에 든 메서드만 포함)을 전체 변환의 뼈대 규칙으로 쓴 라이브러리 크레이트입니다(`partial_core`). 본문은 모두 `todo!()`이고, `src/lib.rs`에 `#![forbid(unsafe_code)]`가 있습니다. 5B에서 모델이 채울 자리이고, 1-4단계의 응답 검사가 그대로 적용됩니다.
 - `bind/`: 규칙이 쓰는 PyO3 확장 크레이트입니다(아래 "경계"). 의존성을 고정한 `Cargo.lock`도 들어 있습니다. 사람도 모델도 고치지 않습니다.
 - `python/`: 원본 `src/`의 사본에 연결 코드를 넣은 것입니다. 읽기용이고, `compare`는 이것을 실행하지 않습니다.
-- `rustport-partial.toml`(고른 함수와 같이 옮겨지는 함수 목록), `rustport-partial.json`(계획, `schema_version` 2: 고른 함수, 묶음, 함수마다 확장 모듈 이름, core 경로, 매개변수마다 종류(`positional`, `keyword_only`)와 경계 타입)
+- `rustport-partial.toml`(고른 함수와 같이 옮겨지는 함수 목록), `rustport-partial.json`(계획, `schema_version` 3: 고른 함수, 묶음, 함수마다 확장 모듈 이름, core 경로, 메서드의 클래스(`owner`)와 종류(`kind`: `function`, `method`, `static`, `class`, `property`), 매개변수마다 종류(`positional`, `keyword_only`, `receiver`, `cls`)와 경계 타입, 그리고 레코드 목록(`records`: id, Python 타입 이름, core 경로, `dataclass`·`named_tuple`, 필드마다 Python 이름, Rust 이름, 경계 타입))
 - 마지막에 core와 bind를 격리 안에서 `cargo check`합니다.
 
 ## 경계
 
 - **PyO3 `=0.30.1`**, `abi3-py312`, `extension-module`, `default-features = false`(`macros`만). 빌드할 때 `PYO3_NO_PYTHON=1`이므로 격리된 cargo 안에서 Python 인터프리터를 실행하지 않습니다. 결과는 Python 3.12 이상에서 import됩니다.
 - **확장 모듈 이름은 경로를 따릅니다.** `pkg/text.py`는 `_rustport_pkg_text`입니다. cdylib 하나가 모듈마다 `PyInit_`을 내보내고, `compare`가 `.abi3.so`로 각 파일 옆에 둡니다.
-- **경계를 넘는 타입**(core 시그니처 기준): `bool`, `i64`(`int`), `f64`(`float`), `py::Num`(`int | float`), `String`/`&str`(`str`), `()`(`None` 반환), 그리고 이들로 만든 `Vec`/`&[T]`(`list`), 6개까지의 튜플(`tuple`), `IndexMap`(`dict`, 키는 `str`·`int`·`bool`과 그 튜플), `IndexSet`(`set`), `Option`입니다. 프로젝트 클래스, `&mut`, 콜백(`&dyn Fn`), 제네릭, `self`는 넘지 않습니다.
+- **경계를 넘는 타입**(core 시그니처 기준): `bool`, `i64`(`int`), `f64`(`float`), `py::Num`(`int | float`), `String`/`&str`(`str`), `()`(`None` 반환), 그리고 이들로 만든 `Vec`/`&[T]`(`list`), 6개까지의 튜플(`tuple`), `IndexMap`(`dict`, 키는 `str`·`int`·`bool`과 그 튜플), `IndexSet`(`set`), `Option`, 그리고 레코드(아래 "레코드와 메서드")입니다. 레코드가 아닌 프로젝트 클래스, `&mut`, `&mut self`, 콜백(`&dyn Fn`), 제네릭은 넘지 않습니다. 레코드는 `dict`의 키나 `set`의 항목이 되지 못합니다(core 구조체에 `Hash`가 없음).
 - **타입이 정확히 같을 때만 Rust로 넘깁니다.** 하위 클래스(`str`의 하위 클래스 등), `float` 자리의 `int`, `int` 자리의 `bool`은 원본 함수로 되돌아갑니다(이유 `type`). 그대로 넘기면 `str(3)`과 `str(3.0)`처럼 결과가 조용히 달라지기 때문입니다. i64 밖 `int`도 되돌아가고(이유 `int-range`), 계산 중에 런타임이 넘침으로 멈춘 경우도 같습니다(`INT_OVERFLOW` 패닉을 잡음). bind는 `[profile.release] overflow-checks = true`로 빌드하므로(core도 같이), core가 평범한 i64 `+`·`*`를 써서 넘친 경우(`attempt to ... with overflow` 패닉)도 조용히 wrap되지 않고 `int-range`로 되돌아갑니다.
-- **답은 상태 튜플입니다.** `(0, 값)` 성공, `(1, (클래스, 메시지))` 예외, `(2, 이유)` 경계를 넘지 못함, `(3, 메시지)` 그 밖의 패닉입니다. 패닉 메시지는 stderr에 쓰지 않습니다(케이스의 stderr 비교가 깨지지 않게).
+- **답은 상태 튜플입니다.** `(0, 값)` 성공, `(1, (클래스, 메시지))` 예외, `(2, 이유)` 경계를 넘지 못함, `(3, 메시지)` 그 밖의 패닉입니다. `(2, "record")`는 레코드 클래스가 등록되지 않았거나 인스턴스를 만들지 못한 경우로, rustport 자신의 실패입니다. 원본이 무엇을 했든 연결 코드가 core 실패(`record`)로 셉니다. rustport의 Python 예외가 프로그램으로 새지 않습니다. 패닉 메시지는 stderr에 쓰지 않습니다(케이스의 stderr 비교가 깨지지 않게).
 - **0이 아니면 원본 함수를 다시 실행합니다.** 연결 코드는 이유(`type`, `int-range`, `exception`, `panic`)를 세고 원본을 부릅니다. 고른 함수는 바깥을 바꾸지 않으므로, 예외가 나는 경로에서는 원본 자신의 예외가 클래스, `args`, 속성까지 그대로 나옵니다(다른 모듈의 예외, `KeyError`의 키, `raise` 없이 나는 `ZeroDivisionError`를 바깥 `except Exception`이 잡는 경우 포함). Rust가 준 클래스 이름과 메시지는 찾거나 import하지 않습니다. 예외가 난 호출에만 원본 실행 비용이 듭니다.
 - **되돌아간 그 자리에서 core를 판정합니다.** rustport가 지켜볼 때(`compare`의 케이스와 함수 대조) 연결 코드는 원본을 실행한 뒤, 표본이 아니라 되돌아간 모든 호출마다 판정해 `core_failed`에 함수별, 종류별로 셉니다.
   - `panic`·`exception`: core가 패닉이나 예외를 냈는데 원본은 값을 돌려주었습니다.
@@ -86,9 +88,32 @@ target/debug/rustport compare samples/python/dupfind --partial /tmp/dupfind-part
   - 이렇게 하면 상태를 가진 core(첫 호출에서 패닉하고 원본으로 넘기는 core)나 넘치는 core가 원본 덕분에 통과하지 못합니다. 기록 수(함수마다 64·200개)와 기록할 수 없는 값과도 상관없습니다.
 - **unsafe는 bind에만 있습니다**(PyO3 매크로). core는 `#![forbid(unsafe_code)]`이고 unsafe가 0개여야 빌드합니다.
 
+## 레코드와 메서드(5A-py2)
+
+**레코드**는 인스턴스가 필드만으로 다시 만들어지는 클래스입니다. 정적 사실(`partial_facts.py`의 `classes`)과 규칙이 쓴 core 구조체로 정합니다.
+
+- 모듈 수준의 `@dataclass`(옵션은 상수. `frozen`, `slots`, `order` 등. `eq=False`, `init=False`, `repr=False`는 아님) 또는 `typing.NamedTuple`만 바탕으로 둔 클래스입니다.
+- 다음이 있으면 레코드가 아닙니다(이유를 `suggest`가 적음): 자기 `__init__`·`__post_init__`·`__new__`, `__setattr__`·`__getattr__`·`__getattribute__`·`__delattr__`·`__eq__`·`__repr__` 같은 훅, `InitVar`, 직접 쓴 `__slots__`, 다른 바탕 클래스나 데코레이터.
+- 규칙이 쓴 구조체의 필드가 클래스의 필드와 이름·순서까지 같고(`#[serde(rename)]`로 Python 이름을 읽음), 필드마다 경계 타입이어야 합니다. 다른 레코드도 되고(중첩), 레코드가 아닌 클래스를 담거나 필드가 돌고 돌아 자기 클래스를 담는(재귀) 클래스는 아닙니다. 판정은 클래스와 필드 수에 비례합니다(구조체를 한 번에 색인, 실패를 거꾸로 한 번 퍼뜨림, 의존 순서로 한 번 걸음).
+- NamedTuple은 생성자를 규칙이 쓰고(dataclass와 같음), `json.dumps`처럼 리스트로 직렬화합니다. Rust 필드 이름이 Python 이름과 달라지는 NamedTuple(예약어 등)은 이름을 대조할 수 없어 레코드가 아닙니다.
+
+**경계를 넘는 방법**
+
+- Python → Rust: 인스턴스의 타입이 등록된 클래스와 정확히 같아야 합니다(`type(o) is cls`). 하위 클래스는 `type`으로 되돌아갑니다. 필드는 Python 이름으로 읽어 각각 경계 규칙대로 바꾸고, 필드 하나라도 맞지 않으면(`float` 자리의 `int` 등) 그 호출이 `type`(i64 밖이면 `int-range`)으로 되돌아갑니다. 값의 성질은 실행할 때 매번 검사합니다.
+- Rust → Python: 원본 클래스의 인스턴스를 새로 만듭니다. dataclass는 `copy.copy`처럼 `object.__new__(cls)` 뒤에 필드마다 `object.__setattr__`(frozen·slots 포함, `__init__`은 돌지 않고 레코드에는 자기 `__init__`이 없음), NamedTuple은 필드 순서대로 클래스를 부릅니다. 그래서 `==`, `repr`, 필드 순서가 원본과 같습니다.
+- 클래스는 연결 코드가 클래스 문 바로 뒤에서 `sys._rustport_classes["geom.py:Point"]`에 등록합니다. bind는 이 등록부에서만 클래스를 찾고, 이름으로 import하지 않습니다.
+
+**메서드**: 레코드의 일반 메서드(`&self`), `staticmethod`, `classmethod`, `property`(getter)를 옮깁니다. id는 `파일.py:클래스.메서드`이고, 확장 모듈 이름은 `_rustport_m<클래스 이름 길이>_<클래스>_<메서드>`입니다(`_`가 든 이름끼리 겹치지 않음). 확장은 `self`(또는 `cls`)를 첫 인자로 받습니다. `cls`는 등록된 클래스 그 자체인지만 검사하고 core에는 넘기지 않습니다(하위 클래스에서 부르면 `type`으로 되돌아감). `&mut self` 메서드, setter·deleter, 이름이 바뀌는 `__x` 메서드, 같은 이름을 두 번 정의한 메서드는 옮기지 않습니다.
+
+**자기 객체 변경**: 정적으로 보이는 변경은 `suggest`가 `mutates_self`로 뺍니다. 다른 이름을 거친 변경은 케이스를 실행할 때 `self`를 호출 전후로 써서 비교해 찾습니다(`suggest`는 `mutates_self`로 뺌). `convert`는 정적 사실만 보므로 그런 메서드를 고를 수 있지만, `compare`의 capture가 같은 비교로 `args_changed`를 세어 실패로 닫습니다.
+
+**메서드 호출 조회**: `self.m()`, `cls.m()`, `Point.parse(..)`, 레코드로 힌트한 매개변수의 `p.m()`, `x.prop` 읽기를 묶음에 넣습니다. 이름으로 찾되, 함수 하나가 살펴보는 메서드는 256개, 가까운 클래스는 64개까지입니다(같은 이름 메서드가 수천 개인 최악 모양에서 n²을 피함). 넘으면 `method_calls`로 뺍니다.
+
+**hooks**: `partial_hooks.py`와 `partial_calls.py`는 레코드 인스턴스를 `["object", "geom.Point", [["x", ..], ..]]`, 레코드 클래스를 `["class", "geom.Point"]`로 적고 다시 만듭니다. 인스턴스의 상태가 정확히 필드뿐일 때만(그 밖의 `__dict__` 항목 없음) 레코드로 적고, 읽을 때 프로그램 코드를 실행하지 않습니다(슬롯 디스크립터, 인스턴스 `__dict__`, `tuple.__getitem__`). 연결 코드의 `int-range` 판정도 등록부의 필드 이름으로 레코드 안까지 걷습니다.
+
 ## 연결 코드
 
-`frontends/python/partial_link.py`가 사본의 각 모듈에서 고른 함수의 본문을 확장 호출로 바꿉니다(값이면 돌려주고, 아니면 원본을 스텁 안에서 직접 부른 뒤 이유를 세고 판정함. 원본의 값이나 예외는 그대로 나감). 데코레이터, 시그니처, 독스트링은 그대로 두고, 원래 함수는 `_rustport_orig_<이름>`으로 바로 아래에 남깁니다. 되돌아갈 때와 함수 대조가 그것을 씁니다. 확장은 모든 인자를 위치로 받고, 원본에는 키워드 전용 매개변수를 이름으로 넘깁니다. 원본 사본은 기본값 식을 `None`으로 바꿔 쓰고 import할 때 연결된 함수의 `__defaults__`·`__kwdefaults__`를 받으므로, 기본값 식은 원본처럼 한 번만 실행됩니다. 줄을 위에서 아래로 한 번만 지나므로 시간은 파일 크기에 비례합니다. `_rustport_`로 시작하는 이름이 이미 있거나, 한 줄 정의이면 멈춥니다.
+`frontends/python/partial_link.py`가 사본의 각 모듈에서 고른 함수의 본문을 확장 호출로 바꿉니다(값이면 돌려주고, 아니면 원본을 스텁 안에서 직접 부른 뒤 이유를 세고 판정함. 원본의 값이나 예외는 그대로 나감). 데코레이터, 시그니처, 독스트링은 그대로 두고, 원래 함수는 `_rustport_orig_<이름>`으로 바로 아래에 남깁니다. 메서드의 원래 함수는 클래스 본문 안에 같은 이름으로 쓴 뒤(본문이 클래스 안에서처럼 읽히도록: `super()`, `__class__`, 이름 바뀜), 클래스 문이 끝나면 꺼내 모듈 전역 `_rustport_morig_<길이>_<클래스>_<메서드>`에 둡니다. 클래스에는 프로그램이 쓴 것만 남습니다. 되돌아갈 때와 함수 대조가 그것을 씁니다. 확장은 모든 인자를 위치로 받고, 원본에는 키워드 전용 매개변수를 이름으로 넘깁니다. 원본 사본은 기본값 식을 `None`으로 바꿔 쓰고 import할 때 연결된 함수의 `__defaults__`·`__kwdefaults__`를 받으므로, 기본값 식은 원본처럼 한 번만 실행됩니다. 줄을 위에서 아래로 한 번만 지나므로 시간은 파일 크기에 비례합니다. `_rustport_`로 시작하는 이름이 이미 있거나, 한 줄 정의이면 멈춥니다.
 
 연결 코드는 사용자 모듈 안에 들어가므로, 모듈이 `type`, `set`, `len` 같은 내장 이름을 자기 함수로 정의하면(lexer의 `def type(token)`, 설정 저장소의 `def set(key, value)`) 그 이름은 모듈의 것이 됩니다. 그래서 연결 코드 맨 위에서 `builtins` 모듈의 `type`, `int`, `list`, `tuple`, `set`, `frozenset`, `dict`, `len`, `getattr`, `range`, `BaseException`을 `_rustport_` 이름에 묶고, 판정·기본값 복사·스텁은 그 이름만 씁니다. 이름으로 찾지 않고 `builtins`에서 꺼내므로, 연결 코드보다 위에 있는 정의도 섞이지 않습니다.
 
@@ -127,6 +152,17 @@ target/debug/rustport compare samples/python/dupfind --partial /tmp/dupfind-part
 - `reference-partial/`: 고른 함수(`near_pairs`, `group_pairs`, `fingerprint`, `normalize`)와 손으로 쓴 core `textcore.rs`입니다. `fingerprint`는 Python처럼 값을 구하려고 곱을 i128로 계산합니다. `tests/partial_py.rs`와 CI가 이것으로 `convert --partial`과 `compare --partial`을 돌립니다. 시험은 이어서 같은 core를 모델이 쓸 법한 평범한 i64 `*`·`+`로 바꿔 다시 비교합니다. 넘침 검사 덕분에 출력은 원본과 같지만, 연결 코드가 되돌아간 그 호출을 i64 안의 core 실패로 판정해 그 케이스와 함수 대조가 실패하는 것을 끝까지 확인합니다. 상태를 가진 core(`near_pairs`가 같은 인자의 첫 호출에서 패닉하고 다음 호출에서 빈 목록을 돌려줌)도 같은 방식으로 실패하는 것을 확인합니다. 끝을 "출력 flush 뒤 `os._exit(code)`"로 바꾼 사본에서는 맞는 core로도 모든 케이스가 "판정하지 못함"으로, 함수 대조가 기록 없음으로 실패하는 것을 확인합니다.
 
 서버(2 vCPU)에서 reference로 잰 값(리뷰 1차 수정 전): 15/15 통과, 함수 대조 차이 0, 되돌아간 호출 `int-range 2, type 5`, 벤치 케이스 원본 1207ms, 부분 변환 120ms, `near_pairs` 호출당 29배였습니다. 리뷰 1차 뒤에는 core 예외 2건이 `exception`으로 더 셉니다. 리뷰 2차 뒤에는 곱이 i64를 넘는 케이스를 core가 계산하므로 `int-range`가 1입니다.
+
+## 샘플 depots(5A-py2)
+
+`samples/python/depots`는 계산 핵심이 레코드의 메서드에 있는 부분 변환 샘플입니다. 배송 정류장을 가장 가까운 거점에 배정하고, 거점을 정류장 무게 중심으로 옮깁니다.
+
+- `depots.py`: `Point`(frozen·slots dataclass, `dist2`, property `manhattan`, staticmethod `parse`, classmethod `origin`), `Stop`(NamedTuple, `Point` 필드), `Assignment`(NamedTuple), `Plan`(dataclass, `assign`, `cost`, `refine`)이 계산 핵심입니다. 옮길 수 없는 예로 자기 객체를 바꾸는 `add_stop`, 다른 이름을 거쳐 자기 리스트를 정렬하는 `heaviest_first`, 자기 `__init__`이 있는 `Ledger`가 있습니다.
+- `main.py`: 인자, 파일·stdin 읽기, JSON 출력입니다. 정수로 쓴 거점(`--depot 3,4`, `Point` 필드가 `int`)과 `Point`의 하위 클래스 `Hub`(`--hub`)는 core로 넘지 않고 `type`으로 되돌아갑니다.
+- 케이스 12개: 한글, stdin, 결과 파일, 생성한 정류장 1500곳의 벤치, 정수 거점, `Hub`, 사용 오류 2개(종료 코드 2, `Point.parse`의 core 예외 포함), 없는 파일·잘못된 줄·음수 rounds(종료 코드 1, `refine`의 core 예외 포함), rounds 0입니다.
+- `reference-partial/`: `Plan.refine`, `Plan.assign`, `Plan.cost`, `Point.dist2`, `Point.manhattan`, `Point.parse`, `Point.origin`과 손으로 쓴 core `depots.rs`입니다. `suggest`의 상위 3개는 `Plan.assign`, `Plan.refine`, `Plan.cost`입니다.
+
+서버(2 vCPU)에서 reference로 잰 값: 12/12 통과, 함수 대조 차이 0, core 실패 0, 되돌아간 호출 `exception 2, type 52`, 호출당 `refine` 6.2배, `assign` 4.8배. `dist2`처럼 짧고 잦은 메서드는 경계 비용 때문에 느려지고(0.1배), `suggest`가 "손해"로 표시합니다.
 
 ## 시간 상한 시험
 

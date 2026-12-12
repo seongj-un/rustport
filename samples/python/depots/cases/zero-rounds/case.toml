@@ -1,0 +1,2 @@
+# No round: the depots stay where they were given.
+args = ["stops.txt", "--depot", "25.0,25.0", "--depot", "75.0,75.0", "--rounds", "0"]

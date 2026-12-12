@@ -1,0 +1,3 @@
+# Stops from stdin (file argument -), three rounds.
+args = ["-", "--depot", "10.0,10.0", "--depot", "80.0,60.0", "--rounds", "3"]
+stdin = "stdin.txt"

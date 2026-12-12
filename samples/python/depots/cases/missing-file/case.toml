@@ -1,0 +1,2 @@
+# The stops file is not there: a runtime error.
+args = ["nowhere.txt", "--depot", "1.0,1.0"]

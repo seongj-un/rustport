@@ -1,0 +1,653 @@
+{
+  "schema_version": 2,
+  "lang": "python",
+  "frontend": "python",
+  "modules": [
+    {
+      "file": "geom.py",
+      "imports": [
+        {
+          "from": "dataclasses",
+          "file": null,
+          "names": [
+            {
+              "name": "dataclass",
+              "alias": "dataclass",
+              "type_only": false
+            },
+            {
+              "name": "field",
+              "alias": "field",
+              "type_only": false
+            }
+          ]
+        },
+        {
+          "from": "typing",
+          "file": null,
+          "names": [
+            {
+              "name": "NamedTuple",
+              "alias": "NamedTuple",
+              "type_only": false
+            }
+          ]
+        }
+      ],
+      "items": [
+        {
+          "item": "class",
+          "name": "Pair",
+          "exported": true,
+          "type_params": [],
+          "extends": null,
+          "error_chain": [],
+          "fields": [
+            {
+              "name": "i",
+              "ty": {
+                "kind": "int"
+              },
+              "optional": false,
+              "readonly": false,
+              "is_static": false,
+              "private": false,
+              "initializer": null
+            },
+            {
+              "name": "j",
+              "ty": {
+                "kind": "int"
+              },
+              "optional": false,
+              "readonly": false,
+              "is_static": false,
+              "private": false,
+              "initializer": null
+            },
+            {
+              "name": "d2",
+              "ty": {
+                "kind": "float"
+              },
+              "optional": false,
+              "readonly": false,
+              "is_static": false,
+              "private": false,
+              "initializer": "0.0"
+            }
+          ],
+          "constructor": {
+            "name": "constructor",
+            "exported": true,
+            "type_params": [],
+            "params": [
+              {
+                "name": "i",
+                "ty": {
+                  "kind": "int"
+                },
+                "optional": false,
+                "rest": false,
+                "default": null,
+                "pattern": null,
+                "mutated": false
+              },
+              {
+                "name": "j",
+                "ty": {
+                  "kind": "int"
+                },
+                "optional": false,
+                "rest": false,
+                "default": null,
+                "pattern": null,
+                "mutated": false
+              },
+              {
+                "name": "d2",
+                "ty": {
+                  "kind": "float"
+                },
+                "optional": true,
+                "rest": false,
+                "default": "0.0",
+                "pattern": null,
+                "mutated": false
+              }
+            ],
+            "returns": {
+              "kind": "void"
+            },
+            "generator": false,
+            "is_async": false,
+            "arrow": false,
+            "throws": false,
+            "snippet": {
+              "span": {
+                "line": 8,
+                "column": 1,
+                "end_line": 14
+              },
+              "source": "class Pair(NamedTuple):\n    i: int\n    j: int\n    d2: float = 0.0\n\n    def key(self) -> tuple[int, int]:\n        return (self.i, self.j)"
+            }
+          },
+          "methods": [
+            {
+              "function": {
+                "name": "key",
+                "exported": true,
+                "type_params": [],
+                "params": [],
+                "returns": {
+                  "kind": "tuple",
+                  "elements": [
+                    {
+                      "kind": "int"
+                    },
+                    {
+                      "kind": "int"
+                    }
+                  ]
+                },
+                "generator": false,
+                "is_async": false,
+                "arrow": false,
+                "throws": false,
+                "snippet": {
+                  "span": {
+                    "line": 13,
+                    "column": 5,
+                    "end_line": 14
+                  },
+                  "source": "    def key(self) -> tuple[int, int]:\n        return (self.i, self.j)"
+                }
+              },
+              "is_static": false,
+              "private": false,
+              "mutates_this": false
+            }
+          ],
+          "snippet": {
+            "span": {
+              "line": 8,
+              "column": 1,
+              "end_line": 14
+            },
+            "source": "class Pair(NamedTuple):\n    i: int\n    j: int\n    d2: float = 0.0\n\n    def key(self) -> tuple[int, int]:\n        return (self.i, self.j)"
+          },
+          "named_tuple": true
+        },
+        {
+          "item": "class",
+          "name": "Point",
+          "exported": true,
+          "type_params": [],
+          "extends": null,
+          "error_chain": [],
+          "fields": [
+            {
+              "name": "x",
+              "ty": {
+                "kind": "float"
+              },
+              "optional": false,
+              "readonly": false,
+              "is_static": false,
+              "private": false,
+              "initializer": null
+            },
+            {
+              "name": "y",
+              "ty": {
+                "kind": "float"
+              },
+              "optional": false,
+              "readonly": false,
+              "is_static": false,
+              "private": false,
+              "initializer": null
+            }
+          ],
+          "constructor": {
+            "name": "constructor",
+            "exported": true,
+            "type_params": [],
+            "params": [
+              {
+                "name": "x",
+                "ty": {
+                  "kind": "float"
+                },
+                "optional": false,
+                "rest": false,
+                "default": null,
+                "pattern": null,
+                "mutated": false
+              },
+              {
+                "name": "y",
+                "ty": {
+                  "kind": "float"
+                },
+                "optional": false,
+                "rest": false,
+                "default": null,
+                "pattern": null,
+                "mutated": false
+              }
+            ],
+            "returns": {
+              "kind": "void"
+            },
+            "generator": false,
+            "is_async": false,
+            "arrow": false,
+            "throws": false,
+            "snippet": {
+              "span": {
+                "line": 17,
+                "column": 1,
+                "end_line": 38
+              },
+              "source": "@dataclass(frozen=True, slots=True)\nclass Point:\n    x: float\n    y: float\n\n    def dist2(self, other: \"Point\") -> float:\n        dx = self.x - other.x\n        dy = self.y - other.y\n        return dx * dx + dy * dy\n\n    @property\n    def norm2(self) -> float:\n        return self.x * self.x + self.y * self.y\n\n    @staticmethod\n    def parse(text: str) -> \"Point\":\n        a, b = text.split(\",\")\n        return Point(float(a), float(b))\n\n    @classmethod\n    def origin(cls) -> \"Point\":\n        return cls(0.0, 0.0)"
+            }
+          },
+          "methods": [
+            {
+              "function": {
+                "name": "dist2",
+                "exported": true,
+                "type_params": [],
+                "params": [
+                  {
+                    "name": "other",
+                    "ty": {
+                      "kind": "named",
+                      "name": "Point",
+                      "file": "geom.py",
+                      "args": []
+                    },
+                    "optional": false,
+                    "rest": false,
+                    "default": null,
+                    "pattern": null,
+                    "mutated": false
+                  }
+                ],
+                "returns": {
+                  "kind": "float"
+                },
+                "generator": false,
+                "is_async": false,
+                "arrow": false,
+                "throws": false,
+                "snippet": {
+                  "span": {
+                    "line": 22,
+                    "column": 5,
+                    "end_line": 25
+                  },
+                  "source": "    def dist2(self, other: \"Point\") -> float:\n        dx = self.x - other.x\n        dy = self.y - other.y\n        return dx * dx + dy * dy"
+                }
+              },
+              "is_static": false,
+              "private": false,
+              "mutates_this": false
+            },
+            {
+              "function": {
+                "name": "norm2",
+                "exported": true,
+                "type_params": [],
+                "params": [],
+                "returns": {
+                  "kind": "float"
+                },
+                "generator": false,
+                "is_async": false,
+                "arrow": false,
+                "throws": false,
+                "snippet": {
+                  "span": {
+                    "line": 27,
+                    "column": 1,
+                    "end_line": 29
+                  },
+                  "source": "    @property\n    def norm2(self) -> float:\n        return self.x * self.x + self.y * self.y"
+                }
+              },
+              "is_static": false,
+              "private": false,
+              "mutates_this": false,
+              "decorators": [
+                "property"
+              ]
+            },
+            {
+              "function": {
+                "name": "parse",
+                "exported": true,
+                "type_params": [],
+                "params": [
+                  {
+                    "name": "text",
+                    "ty": {
+                      "kind": "string"
+                    },
+                    "optional": false,
+                    "rest": false,
+                    "default": null,
+                    "pattern": null,
+                    "mutated": false
+                  }
+                ],
+                "returns": {
+                  "kind": "named",
+                  "name": "Point",
+                  "file": "geom.py",
+                  "args": []
+                },
+                "generator": false,
+                "is_async": false,
+                "arrow": false,
+                "throws": true,
+                "snippet": {
+                  "span": {
+                    "line": 31,
+                    "column": 1,
+                    "end_line": 34
+                  },
+                  "source": "    @staticmethod\n    def parse(text: str) -> \"Point\":\n        a, b = text.split(\",\")\n        return Point(float(a), float(b))"
+                },
+                "raises": [
+                  "ValueError"
+                ],
+                "throws_because": [
+                  "float() raises ValueError (line 34)"
+                ]
+              },
+              "is_static": true,
+              "private": false,
+              "mutates_this": false,
+              "decorators": [
+                "staticmethod"
+              ]
+            },
+            {
+              "function": {
+                "name": "origin",
+                "exported": true,
+                "type_params": [],
+                "params": [],
+                "returns": {
+                  "kind": "named",
+                  "name": "Point",
+                  "file": "geom.py",
+                  "args": []
+                },
+                "generator": false,
+                "is_async": false,
+                "arrow": false,
+                "throws": false,
+                "snippet": {
+                  "span": {
+                    "line": 36,
+                    "column": 1,
+                    "end_line": 38
+                  },
+                  "source": "    @classmethod\n    def origin(cls) -> \"Point\":\n        return cls(0.0, 0.0)"
+                }
+              },
+              "is_static": true,
+              "private": false,
+              "mutates_this": false,
+              "decorators": [
+                "classmethod"
+              ]
+            }
+          ],
+          "snippet": {
+            "span": {
+              "line": 17,
+              "column": 1,
+              "end_line": 38
+            },
+            "source": "@dataclass(frozen=True, slots=True)\nclass Point:\n    x: float\n    y: float\n\n    def dist2(self, other: \"Point\") -> float:\n        dx = self.x - other.x\n        dy = self.y - other.y\n        return dx * dx + dy * dy\n\n    @property\n    def norm2(self) -> float:\n        return self.x * self.x + self.y * self.y\n\n    @staticmethod\n    def parse(text: str) -> \"Point\":\n        a, b = text.split(\",\")\n        return Point(float(a), float(b))\n\n    @classmethod\n    def origin(cls) -> \"Point\":\n        return cls(0.0, 0.0)"
+          },
+          "decorators": [
+            "dataclass"
+          ]
+        },
+        {
+          "item": "class",
+          "name": "Cloud",
+          "exported": true,
+          "type_params": [],
+          "extends": null,
+          "error_chain": [],
+          "fields": [
+            {
+              "name": "label",
+              "ty": {
+                "kind": "string"
+              },
+              "optional": false,
+              "readonly": false,
+              "is_static": false,
+              "private": false,
+              "initializer": null
+            },
+            {
+              "name": "points",
+              "ty": {
+                "kind": "array",
+                "element": {
+                  "kind": "named",
+                  "name": "Point",
+                  "file": "geom.py",
+                  "args": []
+                }
+              },
+              "optional": false,
+              "readonly": false,
+              "is_static": false,
+              "private": false,
+              "initializer": "field(default_factory=list)"
+            }
+          ],
+          "constructor": {
+            "name": "constructor",
+            "exported": true,
+            "type_params": [],
+            "params": [
+              {
+                "name": "label",
+                "ty": {
+                  "kind": "string"
+                },
+                "optional": false,
+                "rest": false,
+                "default": null,
+                "pattern": null,
+                "mutated": false
+              },
+              {
+                "name": "points",
+                "ty": {
+                  "kind": "array",
+                  "element": {
+                    "kind": "named",
+                    "name": "Point",
+                    "file": "geom.py",
+                    "args": []
+                  }
+                },
+                "optional": true,
+                "rest": false,
+                "default": "field(default_factory=list)",
+                "pattern": null,
+                "mutated": false
+              }
+            ],
+            "returns": {
+              "kind": "void"
+            },
+            "generator": false,
+            "is_async": false,
+            "arrow": false,
+            "throws": false,
+            "snippet": {
+              "span": {
+                "line": 41,
+                "column": 1,
+                "end_line": 55
+              },
+              "source": "@dataclass\nclass Cloud:\n    label: str\n    points: list[Point] = field(default_factory=list)\n\n    def add(self, p: Point) -> None:\n        self.points.append(p)\n\n    def closest(self, k: int) -> list[Pair]:\n        out = []\n        for i in range(len(self.points)):\n            for j in range(i + 1, len(self.points)):\n                out.append(Pair(i, j, self.points[i].dist2(self.points[j])))\n        out.sort(key=lambda p: (p.d2, p.i, p.j))\n        return out[:k]"
+            }
+          },
+          "methods": [
+            {
+              "function": {
+                "name": "add",
+                "exported": true,
+                "type_params": [],
+                "params": [
+                  {
+                    "name": "p",
+                    "ty": {
+                      "kind": "named",
+                      "name": "Point",
+                      "file": "geom.py",
+                      "args": []
+                    },
+                    "optional": false,
+                    "rest": false,
+                    "default": null,
+                    "pattern": null,
+                    "mutated": false
+                  }
+                ],
+                "returns": {
+                  "kind": "void"
+                },
+                "generator": false,
+                "is_async": false,
+                "arrow": false,
+                "throws": false,
+                "snippet": {
+                  "span": {
+                    "line": 46,
+                    "column": 5,
+                    "end_line": 47
+                  },
+                  "source": "    def add(self, p: Point) -> None:\n        self.points.append(p)"
+                }
+              },
+              "is_static": false,
+              "private": false,
+              "mutates_this": true
+            },
+            {
+              "function": {
+                "name": "closest",
+                "exported": true,
+                "type_params": [],
+                "params": [
+                  {
+                    "name": "k",
+                    "ty": {
+                      "kind": "int"
+                    },
+                    "optional": false,
+                    "rest": false,
+                    "default": null,
+                    "pattern": null,
+                    "mutated": false
+                  }
+                ],
+                "returns": {
+                  "kind": "array",
+                  "element": {
+                    "kind": "named",
+                    "name": "Pair",
+                    "file": "geom.py",
+                    "args": []
+                  }
+                },
+                "generator": false,
+                "is_async": false,
+                "arrow": false,
+                "throws": false,
+                "snippet": {
+                  "span": {
+                    "line": 49,
+                    "column": 5,
+                    "end_line": 55
+                  },
+                  "source": "    def closest(self, k: int) -> list[Pair]:\n        out = []\n        for i in range(len(self.points)):\n            for j in range(i + 1, len(self.points)):\n                out.append(Pair(i, j, self.points[i].dist2(self.points[j])))\n        out.sort(key=lambda p: (p.d2, p.i, p.j))\n        return out[:k]"
+                }
+              },
+              "is_static": false,
+              "private": false,
+              "mutates_this": false
+            }
+          ],
+          "snippet": {
+            "span": {
+              "line": 41,
+              "column": 1,
+              "end_line": 55
+            },
+            "source": "@dataclass\nclass Cloud:\n    label: str\n    points: list[Point] = field(default_factory=list)\n\n    def add(self, p: Point) -> None:\n        self.points.append(p)\n\n    def closest(self, k: int) -> list[Pair]:\n        out = []\n        for i in range(len(self.points)):\n            for j in range(i + 1, len(self.points)):\n                out.append(Pair(i, j, self.points[i].dist2(self.points[j])))\n        out.sort(key=lambda p: (p.d2, p.i, p.j))\n        return out[:k]"
+          },
+          "decorators": [
+            "dataclass"
+          ]
+        },
+        {
+          "item": "function",
+          "name": "total",
+          "exported": true,
+          "type_params": [],
+          "params": [
+            {
+              "name": "points",
+              "ty": {
+                "kind": "array",
+                "element": {
+                  "kind": "named",
+                  "name": "Point",
+                  "file": "geom.py",
+                  "args": []
+                }
+              },
+              "optional": false,
+              "rest": false,
+              "default": null,
+              "pattern": null,
+              "mutated": false
+            }
+          ],
+          "returns": {
+            "kind": "float"
+          },
+          "generator": false,
+          "is_async": false,
+          "arrow": false,
+          "throws": false,
+          "snippet": {
+            "span": {
+              "line": 58,
+              "column": 1,
+              "end_line": 59
+            },
+            "source": "def total(points: list[Point]) -> float:\n    return sum(p.norm2 for p in points)"
+          }
+        }
+      ],
+      "statements": []
+    }
+  ],
+  "unsupported": []
+}

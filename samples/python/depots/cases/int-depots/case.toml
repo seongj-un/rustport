@@ -1,0 +1,3 @@
+# Depots written as ints ("0,0"): their Point fields are ints, which the
+# core's f64 fields do not take, so those calls go back to Python.
+args = ["stops.txt", "--depot", "0,0", "--depot", "100,100"]

@@ -1,0 +1,3 @@
+# One depot is a Hub, a subclass of Point: a plan holding it is no Plan of
+# Points to the core, so those calls go back to Python.
+args = ["stops.txt", "--depot", "10.0,10.0", "--hub", "90.0,90.0"]

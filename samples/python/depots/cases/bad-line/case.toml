@@ -1,0 +1,2 @@
+# A line without its weight: a runtime error naming the line.
+args = ["stops.txt", "--depot", "1.0,1.0"]

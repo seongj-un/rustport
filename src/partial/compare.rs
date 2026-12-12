@@ -77,31 +77,101 @@ pub fn read_plan(partial: &Path) -> Result<Plan, Error> {
 /// types. The bind crate is made from it, so nothing else reaches Rust.
 fn validate(plan: &Plan) -> Result<(), Error> {
     let ident = |s: &str| {
+        let s = s.strip_prefix("r#").unwrap_or(s);
         !s.is_empty()
             && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
             && !s.starts_with(|c: char| c.is_ascii_digit())
     };
+    let core_path = |path: &str| {
+        path.strip_prefix(&format!("{}::", bind_py::CORE_LIB))
+            .is_some_and(|rest| rest.split("::").all(ident))
+    };
+    // The records' structs, as a signature names them (`crate::geom::Point`).
+    let paths: BTreeMap<String, String> = plan
+        .records
+        .iter()
+        .filter_map(|r| {
+            let rest = r
+                .rust_path
+                .strip_prefix(&format!("{}::", bind_py::CORE_LIB))?;
+            Some((rest.to_string(), r.rust_path.clone()))
+        })
+        .collect();
+    let records: BTreeMap<&str, &bind_py::BoundRecord> =
+        plan.records.iter().map(|r| (r.id.as_str(), r)).collect();
+    // A Python field name may be any identifier (`이름`).
+    let py_ident = |s: &str| {
+        !s.is_empty()
+            && s.chars().all(|c| c.is_alphanumeric() || c == '_')
+            && !s.starts_with(|c: char| c.is_numeric())
+    };
+    for r in &plan.records {
+        let fields_ok = r
+            .fields
+            .iter()
+            .all(|f| py_ident(&f.name) && ident(&f.rust_name) && reparses(&f.owned, &paths));
+        if !ident(&r.name)
+            || !core_path(&r.rust_path)
+            || r.rust_path.matches("::").count() != 2
+            || !fields_ok
+            || r.id != format!("{}:{}", r.file, r.name)
+            || r.python_type != crate::partial::records::python_type(&r.file, &r.name)
+        {
+            return Err(Error::usage(format!(
+                "{PLAN_FILE}의 레코드 항목이 규칙이 쓰는 모양이 아닙니다: {}",
+                escape_controls(&r.id)
+            )));
+        }
+    }
     for f in &plan.functions {
-        let path_ok = f
-            .rust_path
-            .strip_prefix(&format!("{}::", bind_py::CORE_LIB))
-            .is_some_and(|rest| rest.split("::").all(ident));
         let types_ok = f
             .params
             .iter()
-            .all(|p| ident(&p.name) && reparses(&p.owned))
-            && reparses(&f.returns);
-        // Keyword-only parameters come last, as Python writes them.
+            .all(|p| ident(&p.name) && reparses(&p.owned, &paths))
+            && reparses(&f.returns, &paths);
+        // Keyword-only parameters come last, as Python writes them; a
+        // method's own object or class first, of its record.
         let kinds_ok = f
             .params
             .windows(2)
-            .all(|w| !(w[0].kind == ParamKind::KeywordOnly && w[1].kind == ParamKind::Positional));
+            .all(|w| !(w[0].kind == ParamKind::KeywordOnly && w[1].kind == ParamKind::Positional))
+            && f.params
+                .iter()
+                .enumerate()
+                .all(|(i, p)| !matches!(p.kind, ParamKind::Receiver | ParamKind::Cls) || i == 0);
+        let owner = f.owner.as_deref().and_then(|o| records.get(o));
+        let method_ok = match (f.kind, owner) {
+            (bind_py::FnKind::Function, None) => {
+                f.owner.is_none() && f.id == format!("{}:{}", f.file, f.name)
+            }
+            (bind_py::FnKind::Function, Some(_)) => false,
+            (kind, Some(record)) => {
+                let first = f.params.first().map(|p| (p.kind, p.owned.as_str()));
+                let receiver_ok = match kind {
+                    bind_py::FnKind::Method | bind_py::FnKind::Property => {
+                        first == Some((ParamKind::Receiver, record.rust_path.as_str()))
+                    }
+                    bind_py::FnKind::Class => {
+                        first == Some((ParamKind::Cls, record.rust_path.as_str()))
+                    }
+                    _ => !f
+                        .params
+                        .iter()
+                        .any(|p| matches!(p.kind, ParamKind::Receiver | ParamKind::Cls)),
+                };
+                receiver_ok
+                    && record.file == f.file
+                    && f.id == format!("{}:{}.{}", f.file, record.name, f.name)
+                    && f.rust_path.starts_with(&format!("{}::", record.rust_path))
+            }
+            (_, None) => false,
+        };
         if !ident(&f.name)
-            || !path_ok
+            || !core_path(&f.rust_path)
             || !types_ok
             || !kinds_ok
+            || !method_ok
             || f.extension != bind_py::extension_of(&f.file)
-            || f.id != format!("{}:{}", f.file, f.name)
         {
             return Err(Error::usage(format!(
                 "{PLAN_FILE}의 함수 항목이 규칙이 쓰는 모양이 아닙니다: {}",
@@ -112,12 +182,20 @@ fn validate(plan: &Plan) -> Result<(), Error> {
     Ok(())
 }
 
-/// Whether `owned` is a boundary type in the bind crate's spelling.
-fn reparses(owned: &str) -> bool {
+/// Whether `owned` is a boundary type in the bind crate's spelling; a
+/// record by the plan's records (`paths`: `geom::Point` to its bind path).
+fn reparses(owned: &str, paths: &BTreeMap<String, String>) -> bool {
+    let core = format!("{}::", bind_py::CORE_LIB);
     let local = owned
         .replace("indexmap::", "")
-        .replace(&format!("{}::py::", bind_py::CORE_LIB), "py::");
-    bind_py::boundary_of(&format!("fn f(x: {local}) -> {local}"))
+        .replace(&format!("{core}py::"), "py::")
+        .replace(&core, "crate::");
+    let types = bind_py::Resolver {
+        module: "",
+        owner: None,
+        records: paths,
+    };
+    bind_py::boundary_of(&format!("fn f(x: {local}) -> {local}"), &types)
         .is_ok_and(|b| b.params.len() == 1 && b.params[0].0 == owned && b.returns == owned)
 }
 
@@ -212,7 +290,7 @@ pub fn build(
     // workspace in the folders above the copy.
     commands::make_workspace_root(&core.join("Cargo.toml"))?;
     let bind = work.path().join("bind");
-    let expected = bind_py::files(&plan.functions);
+    let expected = bind_py::files(&plan.functions, &plan.records);
     let actual = fsutil::read_tree(&bind, TREE_LIMITS)
         .map_err(|e| Error::failed(format!("bind 크레이트를 읽지 못했습니다: {e}")))?;
     let mut differs: Vec<String> = expected
@@ -401,6 +479,10 @@ pub fn compare_partial(options: &PartialCompareOptions) -> Result<bool, Error> {
         .map_err(|e| Error::failed(format!("원본 소스를 복사하지 못했습니다: {e}")))?;
     link(&linked, &plan)?;
     for module in plan.link_modules() {
+        // A file that only defines records imports no extension.
+        if module.functions.is_empty() {
+            continue;
+        }
         let dir = Path::new(&module.file).parent().unwrap_or(Path::new(""));
         let to = linked
             .join(dir)
@@ -437,12 +519,7 @@ pub fn compare_partial(options: &PartialCompareOptions) -> Result<bool, Error> {
         .filter(|id| calls.get(*id).is_none_or(Vec::is_empty))
         .cloned()
         .collect();
-    let keyword_only: BTreeMap<String, Vec<String>> = plan
-        .functions
-        .iter()
-        .map(|f| (f.id.clone(), f.keyword_only()))
-        .collect();
-    let functions = compare_calls(&linked, &hooks_dir, &calls, &keyword_only, isolation)?;
+    let functions = compare_calls(&linked, &hooks_dir, &calls, &plan, isolation)?;
     let passed = results.iter().filter(|r| r.status == Status::Pass).count();
     // The linked function against the original, and the core judged on
     // every recorded call (the linking code hides a wrong core by going
@@ -685,20 +762,45 @@ fn capture(
 /// Runs `partial_calls.py` on the linked copy, confined as a case of the
 /// original runs (`original_jail`, `Stage::Case`), not as one of
 /// rustport's own tools: it imports the project's code and loads the
-/// built extension (Argus's review of PR #84). `keyword_only`: per
-/// function, the parameters the original takes only by name.
+/// built extension (Argus's review of PR #84). Per function of `plan`:
+/// the parameters the original takes only by name (`keyword_only`), and
+/// how to reach it (`functions`: its extension name, the module global of
+/// the original, a method's class and kind).
 fn compare_calls(
     linked: &Path,
     hooks_dir: &Path,
     calls: &BTreeMap<String, Vec<Value>>,
-    keyword_only: &BTreeMap<String, Vec<String>>,
+    plan: &Plan,
     isolation: Isolation,
 ) -> Result<BTreeMap<String, Value>, Error> {
     if calls.is_empty() {
         return Ok(BTreeMap::new());
     }
-    let input = serde_json::to_string(&json!({"calls": calls, "keyword_only": keyword_only}))
-        .map_err(|e| Error::failed(format!("JSON을 만들지 못했습니다: {e}")))?;
+    let keyword_only: BTreeMap<&str, Vec<String>> = plan
+        .functions
+        .iter()
+        .map(|f| (f.id.as_str(), f.keyword_only()))
+        .collect();
+    let functions: BTreeMap<&str, Value> = plan
+        .functions
+        .iter()
+        .map(|f| {
+            (
+                f.id.as_str(),
+                json!({
+                    "name": f.name,
+                    "ext_name": f.ext_name(),
+                    "original": f.original_name(),
+                    "class": f.class_name(),
+                    "kind": f.kind,
+                }),
+            )
+        })
+        .collect();
+    let input = serde_json::to_string(
+        &json!({"calls": calls, "keyword_only": keyword_only, "functions": functions}),
+    )
+    .map_err(|e| Error::failed(format!("JSON을 만들지 못했습니다: {e}")))?;
     let dir = fsutil::temp_dir("rustport-calls-")
         .map_err(|e| Error::failed(format!("임시 폴더를 만들지 못했습니다: {e}")))?;
     let input_dir = dir.path().join("input");
@@ -939,5 +1041,86 @@ mod tests {
             function_failures(&json!({"error": "main import: SystemExit: 0"})),
             1
         );
+    }
+
+    /// A method's entry names its record the way the rules write it: its
+    /// own object (or class) first and of that record, its id and core path
+    /// under the record, a record of the plan. Each entry changed alone is
+    /// refused before anything reaches Rust (stage 5A-py2).
+    #[test]
+    fn a_method_entry_is_checked_against_its_record() {
+        let param = |name: &str, kind: &str, owned: &str, pass: &str| json!({"name": name, "kind": kind, "owned": owned, "pass": pass});
+        let point = "partial_core::geom::Point";
+        let method = |id: &str, name: &str, kind: &str, params: Value| {
+            json!({
+                "id": id, "file": "geom.py", "name": name, "extension": "_rustport_geom",
+                "rust_path": format!("{point}::{name}"), "params": params,
+                "returns": "f64", "throws": false, "owner": "geom.py:Point", "kind": kind,
+            })
+        };
+        let plan = json!({
+            "schema_version": 3, "lang": "python",
+            "selected": ["geom.py:Point.dist2"], "bundle": ["geom.py:Point.dist2"],
+            "functions": [method(
+                "geom.py:Point.dist2", "dist2", "method",
+                json!([param("self", "receiver", point, "ref"), param("other", "positional", point, "ref")]),
+            )],
+            "records": [{
+                "id": "geom.py:Point", "file": "geom.py", "name": "Point",
+                "python_type": "geom.Point", "rust_path": point, "kind": "dataclass",
+                "fields": [
+                    {"name": "x", "rust_name": "x", "owned": "f64"},
+                    {"name": "y", "rust_name": "y", "owned": "f64"},
+                ],
+            }],
+        });
+        let check = |plan: &Value| validate(&serde_json::from_value::<Plan>(plan.clone()).unwrap());
+        assert!(check(&plan).is_ok(), "{:?}", check(&plan).err());
+        let changed = |at: &str, value: Value| {
+            let mut plan = plan.clone();
+            *plan.pointer_mut(at).unwrap() = value;
+            plan
+        };
+        for (what, bad) in [
+            (
+                "a method as a function",
+                changed("/functions/0/kind", json!("function")),
+            ),
+            (
+                "a class method with self",
+                changed("/functions/0/kind", json!("class")),
+            ),
+            (
+                "a method of no record",
+                changed("/functions/0/owner", json!("geom.py:Cloud")),
+            ),
+            (
+                "another class's id",
+                changed("/functions/0/id", json!("geom.py:Line.dist2")),
+            ),
+            (
+                "a path outside the record",
+                changed("/functions/0/rust_path", json!("partial_core::geom::dist2")),
+            ),
+            (
+                "self of another type",
+                changed("/functions/0/params/0/owned", json!("f64")),
+            ),
+            (
+                "self as an argument",
+                changed("/functions/0/params/0/kind", json!("positional")),
+            ),
+            (
+                "a static method with self",
+                changed("/functions/0/kind", json!("static")),
+            ),
+        ] {
+            let err = check(&bad).expect_err(what);
+            assert!(
+                err.to_string()
+                    .contains("함수 항목이 규칙이 쓰는 모양이 아닙니다"),
+                "{what}: {err}"
+            );
+        }
     }
 }

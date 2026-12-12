@@ -13,29 +13,54 @@ use std::fmt::Write as _;
 use crate::ir::{Item, Program};
 use crate::skeleton::Skeleton;
 
-/// `program` with only the functions in `keep` (file to names), their
+/// `program` with only the functions in `keep` (file to names; a method
+/// as `Class.name`), the record classes in `records` ((file, class): the
+/// struct, its constructor and only the methods in `keep`), their
 /// modules' constants, type aliases, enums and exception classes; no
 /// top-level statements, no entry point, and imports cut to what is left.
-pub fn prune(program: &Program, keep: &BTreeMap<String, BTreeSet<String>>) -> Program {
+pub fn prune(
+    program: &Program,
+    keep: &BTreeMap<String, BTreeSet<String>>,
+    records: &BTreeSet<(String, String)>,
+) -> Program {
+    let none = BTreeSet::new();
     let mut pruned = program.clone();
-    pruned.modules.retain(|m| keep.contains_key(&m.file));
+    pruned.modules.retain(|m| {
+        keep.contains_key(&m.file)
+            || m.items.iter().any(|item| {
+                matches!(item, Item::Class(c) if records.contains(&(m.file.clone(), c.name.clone())))
+            })
+    });
     let kept_items: BTreeMap<String, BTreeSet<String>> = pruned
         .modules
         .iter()
         .map(|m| {
-            let names = &keep[&m.file];
+            let names = keep.get(&m.file).unwrap_or(&none);
             let items = m
                 .items
                 .iter()
-                .filter(|item| keeps(item, names))
+                .filter(|item| keeps(item, names, &m.file, records))
                 .map(|item| item.name().to_string())
                 .collect();
             (m.file.clone(), items)
         })
         .collect();
     for module in &mut pruned.modules {
-        let names = &keep[&module.file];
-        module.items.retain(|item| keeps(item, names));
+        let names = keep.get(&module.file).unwrap_or(&none);
+        let file = module.file.clone();
+        module
+            .items
+            .retain(|item| keeps(item, names, &file, records));
+        for item in &mut module.items {
+            if let Item::Class(class) = item
+                && class.error_chain.is_empty()
+            {
+                let name = class.name.clone();
+                class
+                    .methods
+                    .retain(|m| names.contains(&format!("{name}.{}", m.function.name)));
+            }
+        }
         module.statements.clear();
         module.main_guard = None;
         module.imports.retain_mut(|import| match &import.file {
@@ -59,10 +84,17 @@ pub fn prune(program: &Program, keep: &BTreeMap<String, BTreeSet<String>>) -> Pr
     pruned
 }
 
-fn keeps(item: &Item, functions: &BTreeSet<String>) -> bool {
+fn keeps(
+    item: &Item,
+    functions: &BTreeSet<String>,
+    file: &str,
+    records: &BTreeSet<(String, String)>,
+) -> bool {
     match item {
         Item::Function(f) => functions.contains(&f.name),
-        Item::Class(c) => !c.error_chain.is_empty(),
+        Item::Class(c) => {
+            !c.error_chain.is_empty() || records.contains(&(file.to_string(), c.name.clone()))
+        }
         Item::Const(_) | Item::TypeAlias(_) | Item::Enum(_) | Item::Interface(_) => true,
     }
 }

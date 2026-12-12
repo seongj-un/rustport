@@ -19,11 +19,15 @@ use partial_core::py::Num;
 /// (`src/py.rs`); the original Python computes those.
 pub const INT_OVERFLOW: &str = "integer overflow (Python int beyond 64 bits is outside rustport v1)";
 
-/// Why a value did not cross: an `int` beyond i64, or another type.
+/// Why a value did not cross: an `int` beyond i64, another type, or a
+/// record whose class the linking code did not register (or that could
+/// not be made again): rustport's own failure, which `compare` counts as
+/// one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Why {
     IntRange,
     Type,
+    Record,
 }
 
 impl Why {
@@ -31,8 +35,73 @@ impl Why {
         match self {
             Why::IntRange => "int-range",
             Why::Type => "type",
+            Why::Record => "record",
         }
     }
+}
+
+/// The class the linking code registered for a record
+/// (`sys._rustport_classes["geom.py:Point"]`, set right after the class
+/// statement).
+fn registered<'py>(py: Python<'py>, key: &str) -> Option<Bound<'py, PyAny>> {
+    let classes = py.import("sys").ok()?.getattr("_rustport_classes").ok()?;
+    classes.get_item(key).ok()
+}
+
+/// Whether `o` is an instance of exactly the record's class (a subclass
+/// goes back to the original).
+pub fn record_of(o: &Bound<'_, PyAny>, key: &str) -> Result<(), Why> {
+    let class = registered(o.py(), key).ok_or(Why::Record)?;
+    if o.get_type().as_ptr() == class.as_ptr() {
+        Ok(())
+    } else {
+        Err(Why::Type)
+    }
+}
+
+/// Whether `o` is the record's class itself (a class method's `cls`).
+pub fn is_class(o: &Bound<'_, PyAny>, key: &str) -> Result<(), Why> {
+    let class = registered(o.py(), key).ok_or(Why::Record)?;
+    if o.as_ptr() == class.as_ptr() {
+        Ok(())
+    } else {
+        Err(Why::Type)
+    }
+}
+
+/// A record's field, by its Python name.
+pub fn field<'py>(o: &Bound<'py, PyAny>, name: &str) -> Result<Bound<'py, PyAny>, Why> {
+    o.getattr(name).map_err(|_| Why::Type)
+}
+
+/// A dataclass instance of these fields, made as `copy.copy` makes one:
+/// `object.__new__(cls)`, then `object.__setattr__` per field (a frozen or
+/// slots class too; `__init__` does not run, and the record has none of
+/// its own).
+pub fn dataclass<'py>(
+    py: Python<'py>,
+    key: &str,
+    fields: &[(&str, Bound<'py, PyAny>)],
+) -> PyResult<Bound<'py, PyAny>> {
+    let class = registered(py, key)
+        .ok_or_else(|| pyo3::exceptions::PyLookupError::new_err(key.to_string()))?;
+    let object = py.import("builtins")?.getattr("object")?;
+    let made = object.call_method1("__new__", (&class,))?;
+    for (name, value) in fields {
+        object.call_method1("__setattr__", (&made, *name, value))?;
+    }
+    Ok(made)
+}
+
+/// A NamedTuple instance: the class called with the fields in order.
+pub fn named_tuple<'py>(
+    py: Python<'py>,
+    key: &str,
+    values: Vec<Bound<'py, PyAny>>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let class = registered(py, key)
+        .ok_or_else(|| pyo3::exceptions::PyLookupError::new_err(key.to_string()))?;
+    class.call1(PyTuple::new(py, values)?)
 }
 
 /// A Python value as the Rust value of the core function's parameter.
@@ -299,14 +368,20 @@ pub fn back<'py>(py: Python<'py>, why: Why) -> PyResult<Bound<'py, PyAny>> {
 
 /// Runs the core function: `(0, value)` for its value, `(1, (class,
 /// message))` for an exception it ended in, `(2, "int-range")` when an
-/// `int` left i64 on the way, `(3, message)` for any other panic.
+/// `int` left i64 on the way, `(3, message)` for any other panic, and
+/// `(2, "record")` when its value could not become a Python value (a
+/// record's class not registered): never a Python exception of rustport's
+/// own into the program.
 pub fn call<'py, T: ToPy>(
     py: Python<'py>,
     run: impl FnOnce() -> Result<T, (String, String)>,
 ) -> PyResult<Bound<'py, PyAny>> {
     LAST_PANIC.with(|last| *last.borrow_mut() = None);
     match panic::catch_unwind(AssertUnwindSafe(run)) {
-        Ok(Ok(value)) => answer(py, 0, value.to_py(py)?),
+        Ok(Ok(value)) => match value.to_py(py) {
+            Ok(value) => answer(py, 0, value),
+            Err(_) => back(py, Why::Record),
+        },
         Ok(Err((class, message))) => {
             let pair = PyTuple::new(
                 py,
