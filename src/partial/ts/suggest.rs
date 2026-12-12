@@ -52,6 +52,16 @@ pub const TS_VALUE_SECONDS: f64 = 0.3e-6;
 /// about 1.7 µs a property.
 pub const TS_FIELD_SECONDS: f64 = 1.7e-6;
 
+/// Each UTF-16 unit of a string or property name crossing, on top of its
+/// value: the addon transcodes a string whole (issue #99, Momus's note 1: a
+/// 1 MiB text counted as one value). Measured through namematch's `rank`
+/// core export with an empty catalog (it reads and folds the query): 5.4-5.6
+/// ns a unit of ASCII text from 1 KiB to 1 MiB, the fold included; with
+/// `matchAll` writing the query back too, 7.0-7.6 ns for both ways. Hangul
+/// (three UTF-8 bytes a unit) costs 15 ns one way, so this undercounts
+/// text outside ASCII.
+pub const TS_UNIT_SECONDS: f64 = 6e-9;
+
 /// Version of `rustport-suggest.json` for TypeScript.
 pub const TS_SCHEMA_VERSION: u32 = 1;
 
@@ -535,6 +545,29 @@ pub fn analyze(
                 "returns_argument",
                 "케이스를 실행해 보니 인자에서 닿는 객체(배열, 객체, Map)를 그대로 돌려줍니다. 경계를 넘으면 새 객체가 되어, 돌려받은 값이 인자 안의 객체와 같지 않고(===), 호출한 쪽이 그 값을 바꿔도 인자는 바뀌지 않습니다",
             ));
+        } else if measured
+            .as_ref()
+            .is_some_and(|m| m.alias_unchecked.contains(&key))
+        {
+            // Not checked is not judged (issue #99, Momus's review of PR
+            // #98: `firstLate`, called after the run's limit, returned
+            // `rows[0]` and stayed first).
+            reasons.push(Reason::new(
+                "returns_unchecked",
+                "케이스의 호출 가운데 돌려준 값이 인자에서 닿는 객체인지 끝까지 확인하지 못한 호출이 있습니다(인자나 돌려준 값이 값 10만 개를 넘었거나, 실행의 확인 한도에 닿음). 확인하지 못한 함수는 뺍니다",
+            ));
+        }
+        // A crossing cost not known is not judged (issue #99: calls past
+        // the run's limit counted no values, so the same function scored
+        // -435 ms or +14 ms by where it was called).
+        if measured
+            .as_ref()
+            .is_some_and(|m| m.values_unchecked.contains(&key))
+        {
+            reasons.push(Reason::new(
+                "cost_unchecked",
+                "케이스의 호출 가운데 경계를 넘는 값의 수를 세지 못한 호출이 있습니다(실행의 확인 한도에 닿은 뒤 배열·객체·Map을 주고받음). 경계 비용을 모르므로 뺍니다",
+            ));
         }
         if entry == Some(f.file.as_str())
             && let Some(line) = facts_.runs_at_import.get(&f.file)
@@ -585,6 +618,7 @@ pub fn analyze(
             call_seconds: TS_BOUNDARY_SECONDS,
             value_seconds: TS_VALUE_SECONDS,
             field_seconds: TS_FIELD_SECONDS,
+            unit_seconds: TS_UNIT_SECONDS,
         },
         Records::default(),
     )
@@ -830,6 +864,14 @@ pub fn measure(
             counted.fields = counted
                 .fields
                 .saturating_add(seen["fields"].as_u64().unwrap_or(0));
+            counted.units = counted
+                .units
+                .saturating_add(seen["units"].as_u64().unwrap_or(0));
+            // Not known is not judged: a record without the flag is not
+            // trusted either.
+            if seen["uncounted"].as_bool() != Some(false) {
+                measured.values_unchecked.insert(key.clone());
+            }
             let entry = measured.types.entry(key.clone()).or_default();
             entry.calls = entry.calls.saturating_add(calls);
             entry.written = entry
@@ -854,6 +896,11 @@ pub fn measure(
         for id in one["aliased"].as_array().into_iter().flatten() {
             if let Some(key) = id.as_str().and_then(|id| by_id.get(id)) {
                 measured.aliased.insert(key.clone());
+            }
+        }
+        for id in one["alias_unchecked"].as_array().into_iter().flatten() {
+            if let Some(key) = id.as_str().and_then(|id| by_id.get(id)) {
+                measured.alias_unchecked.insert(key.clone());
             }
         }
     }
@@ -884,7 +931,7 @@ pub fn suggest(options: &SuggestOptions) -> Result<bool, Error> {
                 progress(
                     options.json,
                     &format!(
-                        "  일부만 확인  {}: 값을 너무 많이 살펴 뒤의 호출은 인자 변경과 인자 모양을 보지 않았습니다(고른 함수는 compare가 다시 확인합니다)",
+                        "  일부만 확인  {}: 값을 너무 많이 살펴 뒤의 호출은 인자 변경, 인자 모양, 돌려준 인자, 경계를 넘는 값의 수를 보지 않았습니다. 돌려준 인자나 값의 수를 확인하지 못한 함수는 뺍니다(returns_unchecked, cost_unchecked). 인자 변경은 고른 함수를 compare가 다시 확인합니다",
                         escape_controls(case)
                     ),
                 );

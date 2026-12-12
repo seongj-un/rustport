@@ -165,6 +165,7 @@ pub struct Reason {
     /// `project_class`, `unsupported`, `method`, `mutates_self`,
     /// `method_calls`, `async`, `generator`, `variadic`, `one_line`,
     /// `mutates_args`, `boundary`, `int_range`, `arg_types`,
+    /// `returns_argument`, `returns_unchecked`, `cost_unchecked`,
     /// `entry_script`, `bundle`.
     pub code: &'static str,
     pub detail: String,
@@ -235,15 +236,18 @@ pub struct CrossingValues {
     pub calls: u64,
     pub values: u64,
     pub fields: u64,
+    /// UTF-16 units of the strings and property names (issue #99).
+    pub units: u64,
 }
 
-/// The cost of one crossing, of each value that crosses it and of each
-/// object property on top, by language.
+/// The cost of one crossing, of each value that crosses it, of each
+/// object property and each string unit on top, by language.
 #[derive(Debug, Clone, Copy)]
 pub struct BoundaryCost {
     pub call_seconds: f64,
     pub value_seconds: f64,
     pub field_seconds: f64,
+    pub unit_seconds: f64,
 }
 
 /// What the sample's cases showed: cProfile per (file, first line), the
@@ -272,10 +276,16 @@ pub struct Measured {
     /// The functions that returned an object their arguments reach and
     /// the caller could change.
     pub aliased: BTreeSet<(String, u32)>,
+    /// The functions for which a call's check of that could not finish
+    /// (its argument or value too large, the run's limit reached).
+    pub alias_unchecked: BTreeSet<(String, u32)>,
     /// Per function, the calls whose values were counted and the values
     /// their arguments and results held (each item, field and key one):
     /// what crosses the boundary, for its cost (TypeScript, issue #94).
     pub values: BTreeMap<(String, u32), CrossingValues>,
+    /// The functions with a counted call whose values the run's limit left
+    /// unknown (TypeScript, issue #99): their crossing cost is not known.
+    pub values_unchecked: BTreeSet<(String, u32)>,
     pub wall_s: f64,
     pub cases: usize,
     pub missing: Vec<String>,
@@ -968,6 +978,7 @@ pub fn analyze(
             call_seconds: PY_BOUNDARY_SECONDS,
             value_seconds: 0.0,
             field_seconds: 0.0,
+            unit_seconds: 0.0,
         },
         records,
     )
@@ -1062,7 +1073,9 @@ pub fn finish(
         for (j, key) in judged.iter_mut().zip(keys) {
             let profile = m.profile.get(key).copied().unwrap_or_default();
             let per_call = m.values.get(key).filter(|v| v.calls > 0).map_or(0.0, |v| {
-                (v.values as f64 * cost.value_seconds + v.fields as f64 * cost.field_seconds)
+                (v.values as f64 * cost.value_seconds
+                    + v.fields as f64 * cost.field_seconds
+                    + v.units as f64 * cost.unit_seconds)
                     / v.calls as f64
             });
             let boundary = profile.calls as f64 * (cost.call_seconds + per_call);

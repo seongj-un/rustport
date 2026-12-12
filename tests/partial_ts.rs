@@ -862,6 +862,122 @@ fn ts_suggest_sees_state_output_and_randomness_behind_module_names() {
     }
 }
 
+/// The crossing cost and the returned-argument check past the observe run's
+/// limits (issue #99, Momus's review of PR #98, his `costs`, `late` and
+/// `strcost` probes): a call too large to write counts at least 100,000
+/// values (it counted none, so `sumBig` cost nothing); a function with a
+/// call whose values or returned argument the run's budget left unknown is
+/// left out (`heavy` straddles the budget's end, `sumLate` and `firstLate`
+/// come after it: `firstLate` returned `rows[0]` and stayed a candidate);
+/// primitives after it are still counted (`addLate`, `lettersLate`); a
+/// string's UTF-16 units cost on top of its value (`lettersFrom` takes a 1
+/// MiB text and counted two values).
+#[test]
+fn ts_suggest_counts_what_crosses_past_the_limits() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = dir.path().join("late");
+    write(
+        &sample.join("sample.toml"),
+        "name = \"late\"\nlang = \"ts\"\ndescription = \"past the limits\"\n\n[original]\nrun = [\"node\", \"--disable-warning=ExperimentalWarning\", \"{src}/main.ts\"]\n\n[rust]\nbin = \"late\"\n",
+    );
+    write(&sample.join("cases/plain/case.toml"), "args = []\n");
+    write(&sample.join("src/package.json"), "{\"type\": \"module\"}\n");
+    let letters = |name: &str| {
+        format!(
+            "export function {name}(src: string, start: number): number {{\n  let n = 0;\n  const end = Math.min(src.length, start + 2000);\n  for (let i = start; i < end; i++) {{\n    const c = src.charCodeAt(i);\n    if ((c >= 65 && c <= 90) || (c >= 97 && c <= 122)) n++;\n  }}\n  return n;\n}}\n\n"
+        )
+    };
+    let sum = |name: &str| {
+        format!(
+            "export function {name}(xs: number[]): number {{\n  let s = 0;\n  for (let r = 0; r < 4; r++) for (let i = 0; i < xs.length; i++) s += (xs[i] * r) % 7;\n  return s;\n}}\n\n"
+        )
+    };
+    let first = |name: &str| {
+        format!("export function {name}(rows: number[][]): number[] {{\n  return rows[0];\n}}\n\n")
+    };
+    let add = |name: &str| {
+        format!(
+            "export function {name}(a: number, b: number): number {{\n  return a * 2 + b;\n}}\n\n"
+        )
+    };
+    let core = [
+        letters("lettersFrom"),
+        first("firstEarly"),
+        add("addEarly"),
+        sum("sumBig"),
+        sum("heavy"),
+        sum("sumLate"),
+        first("firstLate"),
+        add("addLate"),
+        letters("lettersLate"),
+    ]
+    .concat();
+    write(&sample.join("src/core.ts"), &core);
+    write(
+        &sample.join("src/main.ts"),
+        r#"import { addEarly, addLate, firstEarly, firstLate, heavy, lettersFrom, lettersLate, sumBig, sumLate } from "./core.ts";
+
+const text = "abc de-f ".repeat(116509).slice(0, 1 << 20);
+let t = 0;
+for (let k = 0; k < 20; k++) t += lettersFrom(text, k * 2000);
+const rows = [[1, 2], [3, 4]];
+const a = firstEarly(rows);
+a.push(9);
+t += addEarly(1, 2);
+const big = Array.from({ length: 150000 }, (_, i) => i % 13);
+for (let k = 0; k < 3; k++) t += sumBig(big);
+const mid = Array.from({ length: 50000 }, (_, i) => i % 13);
+for (let k = 0; k < 60; k++) t += heavy(mid);
+for (let k = 0; k < 5; k++) t += sumLate(mid);
+const b = firstLate(rows);
+b.push(8);
+t += addLate(3, 4);
+for (let k = 0; k < 20; k++) t += lettersLate(text, k * 100);
+process.stdout.write(`${JSON.stringify(rows)} ${t}\n`);
+"#,
+    );
+    let out = rustport().arg("record").arg(&sample).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    let report = suggest(&sample, dir.path());
+    assert_eq!(report["partly_checked_cases"], serde_json::json!(["plain"]));
+    let boundary = |id: &str| {
+        let e = entry(&report, &format!("core.ts:{id}"));
+        e["boundary_s"]
+            .as_f64()
+            .unwrap_or_else(|| panic!("{id}: {e}"))
+    };
+    // 3 calls of at least 100,000 values at 0.3 µs.
+    assert!(boundary("sumBig") > 0.085, "{}", boundary("sumBig"));
+    // 20 calls of 1 MiB of text at 6 ns a unit.
+    for id in ["lettersFrom", "lettersLate"] {
+        assert!(boundary(id) > 0.12, "{id}: {}", boundary(id));
+    }
+    for id in ["heavy", "sumLate", "firstLate"] {
+        let e = entry(&report, &format!("core.ts:{id}"));
+        assert!(codes(e).contains(&"cost_unchecked".to_string()), "{e}");
+    }
+    let late = entry(&report, "core.ts:firstLate");
+    assert!(
+        codes(late).contains(&"returns_unchecked".to_string()),
+        "{late}"
+    );
+    let early = entry(&report, "core.ts:firstEarly");
+    assert!(
+        codes(early).contains(&"returns_argument".to_string()),
+        "{early}"
+    );
+    for id in [
+        "addEarly",
+        "addLate",
+        "lettersFrom",
+        "lettersLate",
+        "sumBig",
+    ] {
+        let e = entry(&report, &format!("core.ts:{id}"));
+        assert!(codes(e).is_empty(), "{e}");
+    }
+}
+
 /// What a function does with a module binding (issue #99, Argus's review of
 /// PR #98): the getters, `valueOf`, iterators, standard functions handed
 /// it, functions let out or called by other names (`[x].forEach(log)`,
@@ -1312,6 +1428,12 @@ fn ts_observe_of_2000_functions_runs_in_time() {
         assert!(codes(f0).contains(&"returns_argument".to_string()), "{f0}");
         let g0 = entry(&report, "core.ts:g0");
         assert!(codes(g0).is_empty(), "{g0}");
+        // Past the budget nothing is known about the last ones (issue #99).
+        let last = entry(&report, &format!("core.ts:g{}", n - 1));
+        assert!(
+            codes(last).contains(&"cost_unchecked".to_string()),
+            "{last}"
+        );
         took.push(elapsed);
     }
     assert!(
