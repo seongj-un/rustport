@@ -685,3 +685,78 @@ pub fn shape_text(observed: &Value) -> String {
         _ => "?".into(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn shape_of(ty: &Type) -> Result<Shape, String> {
+        let modules = BTreeMap::new();
+        let structs = BTreeMap::new();
+        let reader = Reader {
+            items: BTreeMap::new(),
+            modules: &modules,
+            structs: &structs,
+        };
+        reader.shape(ty, 0, &mut BTreeSet::new())
+    }
+
+    fn map(key: Type) -> Type {
+        Type::Map {
+            key: Box::new(key),
+            value: Box::new(Type::Number),
+        }
+    }
+
+    /// A Map crosses with string keys only: the rules give a number key
+    /// no Rust type (an `f64` key has no `Hash`).
+    #[test]
+    fn maps_cross_with_string_keys_only() {
+        assert_eq!(
+            shape_of(&map(Type::String)),
+            Ok(Shape::Map {
+                value: Box::new(Shape::Number)
+            })
+        );
+        assert!(
+            shape_of(&map(Type::Number))
+                .unwrap_err()
+                .contains("숫자 키 Map")
+        );
+        assert!(shape_of(&map(Type::Boolean)).is_err());
+    }
+
+    /// Types with no boundary shape say which kind they are.
+    #[test]
+    fn other_types_do_not_cross() {
+        for ty in [Type::Any, Type::Unknown, Type::Never, Type::Bigint] {
+            assert!(shape_of(&ty).is_err(), "{ty:?}");
+        }
+        let nested = (0..=MAX_DEPTH + 1).fold(Type::Number, |t, _| Type::Array {
+            element: Box::new(t),
+        });
+        assert!(shape_of(&nested).is_err());
+    }
+
+    /// An observed value crosses as its declared shape only.
+    #[test]
+    fn observed_shapes_cross_as_declared() {
+        let map = Shape::Map {
+            value: Box::new(Shape::Number),
+        };
+        assert!(accepts(&map, &json!(["map", ["string"], ["number"]])));
+        assert!(!accepts(&map, &json!(["map", ["number"], ["number"]])));
+        let nullable = Shape::Option {
+            inner: Box::new(Shape::Number),
+            none: NoneKind::Null,
+        };
+        assert!(accepts(&nullable, &json!("null")));
+        assert!(!accepts(&nullable, &json!("undefined")));
+        let numbers = Shape::Array {
+            item: Box::new(Shape::Number),
+        };
+        assert!(accepts(&numbers, &json!(["array", ["number"]])));
+        assert!(!accepts(&numbers, &json!(["array-holes"])));
+    }
+}
