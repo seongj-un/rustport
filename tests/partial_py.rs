@@ -1261,8 +1261,11 @@ fn ints_writes_calls_returns_and_aliased_results() {
 /// PR #97): scalar arguments with a large list returned (`table` gives
 /// 150,000 ints, `tokenize` 120,000 words), and, once the run's values
 /// limit is spent, an `int` returned by a function given scalars
-/// (`double`) or a list (`count`). Only a call with a container on both
-/// sides can stay unchecked (`late_first` after the limit).
+/// (`double`) or a list (`count`), and, before the limit is spent, a value
+/// holding no mutable object returned from a list too large to walk
+/// (`span`: the arguments are not walked). Only a call that returns a
+/// container and takes one can stay unchecked (`late_first` after the
+/// limit).
 #[test]
 fn ints_leaves_no_call_with_nothing_to_check_unchecked() {
     let script = concat!(
@@ -1272,7 +1275,8 @@ fn ints_leaves_no_call_with_nothing_to_check_unchecked() {
         "def double(n: int) -> int:\n    return n * 2\n\n\n",
         "def count(xs) -> int:\n    return len(xs)\n\n\n",
         "def late_first(rows):\n    return rows[-1]\n\n\n",
-        "table(150000)\ntokenize(\"w \" * 120000)\nbig = list(range(200000))\nfor _ in range(64):\n    eat(big)\n",
+        "def span(xs) -> tuple[int, int]:\n    return (xs[0], xs[-1])\n\n\n",
+        "table(150000)\ntokenize(\"w \" * 120000)\nbig = list(range(200000))\nspan(big)\nfor _ in range(64):\n    eat(big)\n",
         "double(3)\ncount([1, 2])\nlate_first([[1], [2]])\n",
     );
     let line = |name: &str| {
