@@ -1,0 +1,27 @@
+same 1.5
+same -0
+same 0
+same NaN
+same Infinity
+same -Infinity
+same 9007199254740994
+same 1152921504606847000
+same -1.1805916207174113e+21
+same 5e-324
+mark abc!
+mark !
+mark 한글!
+mark 😀!
+mark a�b!
+mark �!
+shift {x=2 (no y) label=a keys=x,label}
+shift {x=1.5 y=0.5 label=b keys=x,y,label}
+shift {x=3 (no y) label=c keys=x,label}
+shift {x=2 (no y) label=class keys=x,label}
+shift {x=5 (no y) label=d keys=x,label}
+sums Map(a=3.5 b=0 c=0)
+sums Map(1=2)
+sums Map(h=NaN)
+check RangeError: empty name
+check true
+keyed 1

@@ -1,0 +1,59 @@
+// Boundary values of the TypeScript partial conversion (tests/partial_ts.rs).
+
+export interface Point {
+  x: number;
+  y?: number;
+  label: string;
+}
+
+/** The number back as it came: -0, NaN, Infinity, integers past 2^53. */
+export function same(x: number): number {
+  return x;
+}
+
+/** The text with a mark; a lone surrogate cannot cross. */
+export function mark(s: string): string {
+  return s + "!";
+}
+
+/** The point moved by `by` (1 when null); `y` stays absent when absent. */
+export function shift(p: Point, by: number | null): Point {
+  const d = by === null ? 1 : by;
+  if (p.y === undefined) return { x: p.x + d, label: p.label };
+  return { x: p.x + d, y: p.y + d, label: p.label };
+}
+
+/** A point built in another order than declared: the core's object has
+ * the declared order, and the comparison catches the difference. */
+export function reorder(p: Point): Point {
+  return { label: p.label, x: p.x };
+}
+
+/** The sum of each key's numbers, in the map's order. */
+export function sums(m: Map<string, number[]>): Map<string, number> {
+  const out = new Map<string, number>();
+  for (const [k, xs] of m) {
+    let t = 0;
+    for (const x of xs) t += x;
+    out.set(k, t);
+  }
+  return out;
+}
+
+/** A RangeError for an empty name. */
+export function check(name: string): boolean {
+  if (name.length === 0) throw new RangeError("empty name");
+  return name.length > 3;
+}
+
+/** The sum of the numbers (called many times by the `many` case). */
+export function total(xs: number[]): number {
+  let t = 0;
+  for (const x of xs) t += x;
+  return t;
+}
+
+/** A map keyed by numbers: no Rust type, so it stays in TypeScript. */
+export function keyed(m: Map<number, string>): number {
+  return m.size;
+}
