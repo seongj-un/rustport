@@ -675,9 +675,11 @@ fn py_sample(dir: &Path, name: &str, files: &[(&str, &str)], cases: &[(&str, &st
 /// the case does not take; `rare_lookup`: `d.get` likewise), one reached
 /// stays when it called the builtin (`lookup` with a dict, `Store.get`
 /// printing beside it) and goes with the method's reasons when it called
-/// that (`priced`). `start`, `release` and `close` are no builtin
-/// container's names: unresolved as before (`boot`, `unlock`, `shut`). A
-/// name no method with an effect has stays (`quiet`).
+/// that (`priced`). An effect through a function the method calls counts
+/// (`listing`). `start`, `release` and `close` are no builtin container's
+/// names: unresolved as before (`boot`, `unlock`, `shut`). A name no
+/// method with an effect has stays (`quiet`), and so does a name on a
+/// comprehension's builtin loop value (`grid`).
 #[test]
 fn suggest_judges_builtin_method_names_at_each_call_site() {
     let dir = tempfile::tempdir().unwrap();
@@ -687,14 +689,17 @@ fn suggest_judges_builtin_method_names_at_each_call_site() {
         "    def start(self):\n        print(\"start\")\n        return 1\n\n",
         "    def release(self):\n        print(\"release\")\n        return 2\n\n",
         "    def close(self):\n        print(\"close\")\n        return 3\n\n",
-        "    def count(self, x):\n        return 0\n\n\n",
+        "    def count(self, x):\n        return 0\n\n",
+        "    def items(self):\n        return log()\n\n\n",
+        "def log():\n    print(\"log\")\n    return []\n\n\n",
         "STORE = Store()\n\n\n",
         "def store():\n    return STORE\n",
     );
     let main = concat!(
-        "import sys\n\nfrom calc import boot, lookup, price, priced, quiet, rare_lookup, shut, unlock\n\n",
+        "import sys\n\nfrom calc import boot, grid, listing, lookup, price, priced, quiet, rare_lookup, shut, unlock\n\n",
         "if __name__ == \"__main__\":\n    n = int(sys.argv[1])\n",
         "    print(price(n), boot(n), unlock(n), shut(n), priced(n), lookup(\"a\"), rare_lookup(\"a\", False), quiet(n))\n",
+        "    print(listing(n), grid([{\"a\": 1}], [\"a\"], False))\n",
     );
     let sample = py_sample(
         dir.path(),
@@ -715,28 +720,44 @@ fn suggest_judges_builtin_method_names_at_each_call_site() {
                     "def items():\n    return [1]\n\n\n",
                     "def lookup(k: str) -> int:\n    d = table()\n    return d.get(k, 0)\n\n\n",
                     "def rare_lookup(k: str, rare: bool) -> int:\n    d = table()\n    if rare:\n        return d.get(k, 0)\n    return 0\n\n\n",
-                    "def quiet(n: int) -> int:\n    xs = items()\n    if n > 100:\n        return xs.count(1)\n    return 0\n",
+                    "def quiet(n: int) -> int:\n    xs = items()\n    if n > 100:\n        return xs.count(1)\n    return 0\n\n\n",
+                    "def listing(n: int) -> int:\n    if n > 100:\n        return len(store().items())\n    return n\n\n\n",
+                    "def grid(rows: list[dict[str, int]], keys: list[str], rare: bool) -> list[list[int]]:\n",
+                    "    if rare:\n        return [[r.get(k, 0) for k in keys] for r in rows]\n    return []\n",
                 ),
             ),
         ],
         &[("plain", "[\"3\"]")],
     );
     let report = suggest(&sample, false, dir.path());
-    for id in ["price", "rare_lookup"] {
+    // `listing`: `Store.items` has its effect through `log`.
+    for (id, name) in [
+        ("price", "get"),
+        ("rare_lookup", "get"),
+        ("listing", "items"),
+    ] {
         let e = entry(&report, &format!("calc.py:{id}"));
         assert_eq!(codes(e), ["method_calls"], "{id}: {e}");
         assert!(
-            details(e).contains("케이스가 지나지 않은 호출") && details(e).contains(".get()"),
+            details(e).contains("케이스가 지나지 않은 호출")
+                && details(e).contains(&format!(".{name}()")),
             "{id}: {e}"
         );
     }
+    // Counted statically, not as a call the cases did not reach.
     for id in ["boot", "unlock", "shut"] {
         let e = entry(&report, &format!("calc.py:{id}"));
         assert!(codes(e).contains(&"method_calls".to_string()), "{id}: {e}");
+        assert!(
+            !details(e).contains("케이스가 지나지 않은 호출"),
+            "{id}: {e}"
+        );
     }
     let priced = entry(&report, "calc.py:priced");
     assert!(codes(priced).contains(&"bundle".to_string()), "{priced}");
-    for id in ["lookup", "quiet"] {
+    // `grid`: `r` is bound by the outer comprehension over a hinted
+    // `list[dict[str, int]]`, also inside the inner one.
+    for id in ["lookup", "quiet", "grid"] {
         let e = entry(&report, &format!("calc.py:{id}"));
         assert!(codes(e).is_empty(), "{id}: {e}");
     }
