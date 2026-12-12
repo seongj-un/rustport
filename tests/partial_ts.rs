@@ -1225,6 +1225,8 @@ fn ts_facts_count_module_data_let_out_by_a_part_or_a_call() {
         "rSortedLetters",
         "rowsLen",
         "isKeyword",
+        "rEdge",
+        "rSide",
     ] {
         assert_eq!(writes(name), Vec::<String>::new(), "{name}");
     }
@@ -1232,8 +1234,10 @@ fn ts_facts_count_module_data_let_out_by_a_part_or_a_call() {
 
 /// A standard method the project replaces runs project code (issue #99,
 /// Argus on PR #100): with `Map.prototype.get` assigned, `.get` on a module
-/// Map is a write and `.has` stays a read; with `Array.prototype` handed to
-/// `Object.defineProperty`, every standard method is.
+/// Map is a write and `.has` stays a read. `Object.defineProperty` with a
+/// literal key and the `spyOn` of a test library (outside the project)
+/// change that member only; a prototype handed to any other call, or with a
+/// key not written out, may change every standard method.
 #[test]
 fn ts_facts_take_a_replaced_standard_method_as_a_write() {
     let lib = "const BY = new Map<string, number>([[\"a\", 1]]);\nconst NAMES = [\"a\", \"b\"];\nexport function rGet(k: string): number {\n  return BY.get(k) ?? 0;\n}\nexport function rHas(k: string): boolean {\n  return BY.has(k);\n}\nexport function rNames(): string {\n  return NAMES.join(\",\");\n}\n";
@@ -1244,6 +1248,22 @@ fn ts_facts_take_a_replaced_standard_method_as_a_write() {
         ),
         (
             "Object.defineProperty(Array.prototype, \"join\", { value: () => \"\" });\n",
+            &["rNames"][..],
+        ),
+        (
+            "import { vi } from \"vitest\";\nvi.spyOn(Map.prototype, \"get\");\n",
+            &["rGet"][..],
+        ),
+        (
+            "Object.defineProperties(Map.prototype, { has: { value: () => true } });\n",
+            &["rGet", "rHas", "rNames"][..],
+        ),
+        (
+            "const k = \"join\";\nObject.defineProperty(Array.prototype, k, { value: () => \"\" });\n",
+            &["rGet", "rHas", "rNames"][..],
+        ),
+        (
+            "const t = {\n  spyOn(o: object, k: string): void {\n    Object.assign(o, { [k]: null, get: null });\n  },\n};\nt.spyOn(Map.prototype, \"has\");\n",
             &["rGet", "rHas", "rNames"][..],
         ),
         // A name for the prototype itself: any member may be set through
@@ -1366,6 +1386,9 @@ fn copies_shapes(src: &Path, n: usize) {
         copies.push_str(&format!("  m{i}: {i},\n"));
     }
     copies.push_str("};\nconst R = { rows: [1, 2] };\nconst B = [1, 2, 3];\nexport function j(): number {\n  return B.indexOf(2);\n}\n");
+    // A member of D (n of them, past the parts followed) put in another
+    // object, and the names of D (`Object.keys`) each put in a new array.
+    copies.push_str("export function big(k: string, o: { v: number }): void {\n  o.v = D[k as keyof typeof D];\n}\nconst KEYS = Object.keys(D);\nexport function keys(): string[][] {\n  return KEYS.map((k) => [k]);\n}\n");
     for i in 0..n {
         copies.push_str(&format!(
             "export function s{i}(): number {{\n  return {{ ...D, m{i}: 0 }}.m0;\n}}\nfunction c{i}(a: number[]): number {{\n  return c{}(a) + 1;\n}}\nexport function k{i}(): number {{\n  return c{i}(R.rows);\n}}\nArray.prototype.x{i} = function (): number {{\n  return {i};\n}};\n",
@@ -1458,6 +1481,9 @@ fn ts_facts_of_2000_copies_read_in_time() {
             );
             // The replaced methods are not `indexOf`.
             assert!(f("copies.ts:j").writes_state.is_empty());
+            // Primitives, however many members.
+            assert!(f("copies.ts:big").writes_state.is_empty());
+            assert!(f("copies.ts:keys").writes_state.is_empty());
             fastest = fastest.min(elapsed);
         }
         took.push(fastest);

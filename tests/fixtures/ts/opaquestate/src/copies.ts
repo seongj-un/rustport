@@ -65,6 +65,22 @@ export function isKeyword(s: string): boolean {
   return KEYWORDS.includes(s);
 }
 
+// An enum's member is a primitive: a part handed to any call is a read.
+enum Edge {
+  Left,
+  Right,
+}
+const EDGES: Record<string, Edge> = { l: Edge.Left, r: Edge.Right };
+export function rEdge(k: string, sink: { put(e: number): void }): void {
+  sink.put(EDGES[k]);
+}
+// So is a primitive member of a constant object (yoga's `Edge.All`).
+const Side = { L: 0, R: 1 } as const;
+const SIDES: Record<string, number> = { l: Side.L, r: Side.R };
+export function rSide(k: string, sink: { put(e: number): void }): void {
+  sink.put(SIDES[k]);
+}
+
 // Arrays spread: the copy shares them.
 const NESTED = [[1], [2]];
 export function wNestedCopy(): number[][] {

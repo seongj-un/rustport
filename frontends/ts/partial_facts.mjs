@@ -321,6 +321,22 @@ function classOfInner(e, env) {
     return CODE;
   }
   if (ts.isPropertyAccessExpression(e) || ts.isElementAccessExpression(e)) {
+    // An enum's member is a number or a string (`Edge.Left` in a table
+    // handed to a call: PR #100 review round 1, yoga's EDGE_MAP).
+    if (ts.isIdentifier(bare(e.expression))) {
+      const symbol = resolved(bare(e.expression));
+      const decl = symbol?.valueDeclaration ?? symbol?.declarations?.[0];
+      if (decl && ts.isEnumDeclaration(decl)) return PRIM;
+    }
+    // A member written out of the object literal it is made of (`Edge.All`
+    // with `const Edge = { All: 8 } as const`, the same table): that
+    // member's class.
+    const key = keyOf(e);
+    const made = key !== undefined ? madeOf(e.expression) : undefined;
+    if (made && ts.isObjectLiteralExpression(made) && !literalInfo(made).spread) {
+      const members = literalInfo(made).byName.get(String(key)) ?? [];
+      if (members.length === 1 && ts.isPropertyAssignment(members[0])) return classOf(members[0].initializer, env);
+    }
     // A part of a value holds no more than the value; a global's member
     // (`Math.PI` is an alias, not here) is not known.
     return classOf(e.expression, env);
@@ -787,10 +803,31 @@ for (const sf of program.getSourceFiles()) {
           patchedMethods.add(typeof key === "string" ? key : "*");
         }
       } else {
-        patchedMethods.add("*");
+        patchedMethods.add(definedKey(e) ?? "*");
       }
     }
   }
+}
+
+/** The member a call that is known to change one member of what it is
+ * handed changes, the prototype `e` being that: `Object.defineProperty`
+ * and `Reflect.defineProperty` with a literal key, and `spyOn` of a module
+ * outside the project or a global (`vi.spyOn(String.prototype, "repeat")`
+ * in a test, PR #100 review round 1: as `*` it made every standard method
+ * of ui-tui a write). Any other call may change any member: undefined. */
+function definedKey(e) {
+  const p = e.parent;
+  if (!ts.isCallExpression(p) || p.arguments.length < 2 || p.arguments[0] !== e) return undefined;
+  const key = bare(p.arguments[1]);
+  if (!ts.isStringLiteral(key) && !ts.isNoSubstitutionTemplateLiteral(key)) return undefined;
+  const callee = bare(p.expression);
+  const name = globalCallee(callee);
+  if (name === "Object.defineProperty" || name === "Reflect.defineProperty") return key.text;
+  if (ts.isPropertyAccessExpression(callee) && callee.name.text === "spyOn" && ts.isIdentifier(callee.expression)) {
+    const k = kindOf(callee.expression).kind;
+    if (k === "external" || k === "global") return key.text;
+  }
+  return undefined;
 }
 
 // ------------------------------------------------------------ opaque bindings
@@ -956,6 +993,9 @@ function stepPart(part, key) {
       if (key === "length") out.push(null);
       else if (typeof key === "number" && !spread) out.push(n.elements[key] ?? null);
       else if (key === undefined && !spread && n.elements.length <= MAX_PARTS) out.push(...n.elements);
+      // Past MAX_PARTS, a literal of primitives gives a primitive (the
+      // corpus' 100-name `keyName` table).
+      else if (key === undefined && primitiveMembers(partOf([n], DATA))) out.push(null);
       else return unknownPart(whole);
       if (out.length > MAX_PARTS) return unknownPart(whole);
       continue;
@@ -963,6 +1003,10 @@ function stepPart(part, key) {
     if (ts.isObjectLiteralExpression(n)) {
       const { spread, byName } = literalInfo(n);
       if (spread) return whole === CODE ? undefined : unknownPart(whole);
+      if (key === undefined && n.properties.length > MAX_PARTS && primitiveMembers(partOf([n], DATA))) {
+        out.push(null);
+        continue;
+      }
       const members = key === undefined ? n.properties : byName.get(String(key)) ?? [];
       if (members.length > MAX_PARTS) return unknownPart(whole);
       for (const p of members) {
@@ -998,6 +1042,12 @@ function elementsOf(part) {
       out.push(null);
     } else if (ts.isArrayLiteralExpression(n) && !literalInfo(n).spread && n.elements.length <= MAX_PARTS) {
       out.push(...n.elements);
+    } else if (ts.isArrayLiteralExpression(n) && primitiveMembers(partOf([n], DATA))) {
+      out.push(null);
+    } else if (ts.isCallExpression(n) && n.arguments.length === 1
+      && (globalCallee(n.expression) === "Object.keys" || globalCallee(n.expression) === "Object.getOwnPropertyNames")) {
+      // Its elements are strings.
+      out.push(null);
     } else if (ts.isNewExpression(n) && ts.isIdentifier(n.expression) && (n.arguments ?? []).length <= 1
       && (n.expression.text === "Map" || n.expression.text === "Set") && kindOf(n.expression).kind === "global") {
       const arg = n.arguments?.[0] ? madeOf(n.arguments[0]) : undefined;
@@ -1197,6 +1247,8 @@ function primitiveMembers(part) {
             : ts.isShorthandPropertyAssignment(m) ? m.name : undefined;
           if (value === undefined || classOf(value, undefined) !== PRIM) only = false;
         }
+      } else if (ts.isArrayLiteralExpression(n)) {
+        only = !literalInfo(n).spread && n.elements.every((x) => classOf(x, undefined) === PRIM);
       } else {
         only = partClass(elementsOf(partOf([n], DATA))) === PRIM;
       }
