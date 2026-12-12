@@ -1267,6 +1267,21 @@ fn facts_read_records_and_methods_of_2000_in_time() {
             same.push_str(&format!("    f{i}: K{i}\n"));
         }
         same.push_str("\n\ndef wide(b: Big) -> int:\n    return b.f0.run()\n");
+        // Class attributes changed by class methods (issue #92): n classes
+        // each changing its own `c`, n methods reading it and a function
+        // reading every class's.
+        let mut attrs = String::from("from typing import ClassVar\n\n\n");
+        for i in 0..n {
+            attrs.push_str(&format!(
+                "class A{i}:\n    c: ClassVar[int] = 0\n\n    @classmethod\n    def bump(cls) -> None:\n        cls.c += 1\n\n    @classmethod\n    def get(cls) -> int:\n        return cls.c\n\n\n"
+            ));
+        }
+        let reads: Vec<String> = (0..n).map(|i| format!("A{i}.c")).collect();
+        attrs.push_str(&format!(
+            "def total() -> int:\n    return sum([{}])\n",
+            reads.join(", ")
+        ));
+        write(&src.join("attrs.py"), &attrs);
         write(&src.join("chain.py"), &chain);
         write(
             &src.join("same.py"),
@@ -1308,6 +1323,18 @@ fn facts_read_records_and_methods_of_2000_in_time() {
             assert_eq!(class("same.py:Big").fields.len(), n);
             assert!(!class("same.py:K0").is_record());
             fastest = fastest.min(elapsed.as_secs_f64());
+            let last = format!("attrs.py:A{}.c", n - 1);
+            assert_eq!(
+                function(&format!("attrs.py:A{}.get", n - 1)).reads_changing_state,
+                std::slice::from_ref(&last)
+            );
+            assert_eq!(
+                function(&format!("attrs.py:A{}.bump", n - 1)).writes_state,
+                std::slice::from_ref(&last)
+            );
+            let total = function("attrs.py:total");
+            assert_eq!(total.reads_changing_state.len(), n);
+            assert!(total.reads_changing_state.contains(&last));
         }
         took.push(fastest);
     }
