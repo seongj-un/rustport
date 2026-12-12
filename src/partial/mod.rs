@@ -143,6 +143,12 @@ pub struct FunctionFacts {
     /// The methods it calls could not all be told (`calls` may miss some).
     #[serde(default)]
     pub methods_unresolved: bool,
+    /// Uses of a method name a builtin value has on an object no static
+    /// fact settles (`entry.get(k)`): (end line, end column, name, a call
+    /// rather than the name taken), judged by what the cases called there
+    /// (`suggest::deferred_reasons`).
+    #[serde(default)]
+    pub deferred: Vec<(u32, u32, String, bool)>,
 }
 
 /// A parameter: `positional`, `keyword_only`, `var_positional` or

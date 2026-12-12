@@ -65,6 +65,9 @@ MAX_CHECKED_VALUES = 4_000_000
 # `ints` keeps at most this many distinct calls between project functions
 # (`edges`); past it the run says it stopped.
 MAX_EDGES = 200_000
+# Call sites of project code an `ints` run writes, at most (then it is
+# `stopped`, and sites past it count as not reached).
+MAX_SITES = 200_000
 MAX_DEPTH = 32
 I64_MIN = -(1 << 63)
 I64_MAX = (1 << 63) - 1
@@ -114,6 +117,8 @@ RECORD_FIELDS = {}
 BUILTIN_KINDS = frozenset(id(k) for k in (bool, int, float, str, bytes, list, tuple, set,
                                           frozenset, dict))
 MEMBER_DESCRIPTOR = types.MemberDescriptorType
+METHOD_TYPE = types.MethodType
+FUNCTION_TYPE = types.FunctionType
 
 
 def record_fields(kind):
@@ -529,6 +534,56 @@ def monitored(project, record_path, selected, mode):
     open_alias = {}
     returns = {}
     returns_left = [MAX_CHECKED_VALUES]
+    # `ints`: the call sites of project code the run reached, per code
+    # object by instruction offset, with what the first call there called
+    # (`project`: a project function or method, else `other`): suggest
+    # judges a method name a builtin value has, on an object no static
+    # fact settles, at each call by this (PR #97 review); a site the cases
+    # never reached is not known. The CALL event of a site is disabled
+    # after its first call, and of code outside the project at once: one
+    # callback per call site.
+    sites = {}
+    site_count = [0]
+
+    def callee_kind(target):
+        kind = type(target)
+        if kind is METHOD_TYPE:
+            target = target.__func__
+            kind = type(target)
+        if kind is FUNCTION_TYPE and project.rel(target.__code__) is not None:
+            return "project"
+        return "other"
+
+    def on_call(code, offset, target, arg0):
+        if key_of(code) is None:
+            return monitoring.DISABLE
+        if site_count[0] < MAX_SITES:
+            site_count[0] += 1
+            offsets = sites.get(code)
+            if offsets is None:
+                offsets = sites[code] = {}
+            offsets[offset] = callee_kind(target)
+        else:
+            stopped[0] = True
+        return monitoring.DISABLE
+
+    def written_sites():
+        """{file: [[end line, end column, kind], ...]} of the sites
+        reached: where the call instruction's expression ends, as the
+        static facts name a call."""
+        out = {}
+        for code, offsets in sites.items():
+            positions = list(code.co_positions())
+            rows = out.setdefault(project.rel(code), [])
+            for offset, kind in offsets.items():
+                at = offset // 2
+                if at < len(positions):
+                    _, end_line, _, end_col = positions[at]
+                    if end_line is not None and end_col is not None:
+                        rows.append([end_line, end_col, kind])
+        for rows in out.values():
+            rows.sort()
+        return out
 
     def walk_budget():
         """A budget for one walk out of what the run has left, or None."""
@@ -828,7 +883,8 @@ def monitored(project, record_path, selected, mode):
                                 "types": written(types), "returns": written(returns),
                                 "aliased": sorted(aliased),
                                 "alias_unchecked": sorted(alias_unchecked - aliased),
-                                "edges": sorted([a, b] for a, b in edges)})
+                                "edges": sorted([a, b] for a, b in edges),
+                                "sites": written_sites()})
         else:
             write(record_path, {"python": python_version(), "calls": calls})
 
@@ -841,7 +897,8 @@ def monitored(project, record_path, selected, mode):
         monitoring.register_callback(tool, events.PY_YIELD, on_yield)
         monitoring.register_callback(tool, events.PY_RESUME, on_resume)
         monitoring.register_callback(tool, events.PY_THROW, on_throw)
-        wanted |= events.PY_YIELD | events.PY_RESUME | events.PY_THROW
+        monitoring.register_callback(tool, events.CALL, on_call)
+        wanted |= events.PY_YIELD | events.PY_RESUME | events.PY_THROW | events.CALL
     monitoring.set_events(tool, wanted)
 
 

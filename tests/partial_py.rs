@@ -646,6 +646,171 @@ fn suggest_keeps_functions_using_builtin_method_names() {
     assert_eq!(near["rank"], 1, "{near}");
 }
 
+/// A Python sample at `dir/name` with the `(file, text)` sources (run
+/// through `main.py`) and one case per `(name, args)`.
+fn py_sample(dir: &Path, name: &str, files: &[(&str, &str)], cases: &[(&str, &str)]) -> PathBuf {
+    let sample = dir.join(name);
+    write(
+        &sample.join("sample.toml"),
+        &format!(
+            "name = \"{name}\"\nlang = \"python\"\ndescription = \"test\"\n\n[original]\nrun = [\"python3\", \"-B\", \"{{src}}/main.py\"]\n\n[rust]\nbin = \"{name}\"\n"
+        ),
+    );
+    for (file, text) in files {
+        write(&sample.join("src").join(file), text);
+    }
+    for (case, args) in cases {
+        write(
+            &sample.join(format!("cases/{case}/case.toml")),
+            &format!("args = {args}\n"),
+        );
+    }
+    sample
+}
+
+/// A method name a builtin value has, used on an object no static fact
+/// settles, is judged at each call by what the cases called there (PR #97
+/// review): a call the cases never reached is left out when a project
+/// method of that name has an effect (`price`: `STORE.get` in a branch
+/// the case does not take; `rare_lookup`: `d.get` likewise), one reached
+/// stays when it called the builtin (`lookup` with a dict, `Store.get`
+/// printing beside it) and goes with the method's reasons when it called
+/// that (`priced`). `start`, `release` and `close` are no builtin
+/// container's names: unresolved as before (`boot`, `unlock`, `shut`). A
+/// name no method with an effect has stays (`quiet`).
+#[test]
+fn suggest_judges_builtin_method_names_at_each_call_site() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = concat!(
+        "class Store:\n",
+        "    def get(self, k):\n        print(\"get\", k)\n        return k\n\n",
+        "    def start(self):\n        print(\"start\")\n        return 1\n\n",
+        "    def release(self):\n        print(\"release\")\n        return 2\n\n",
+        "    def close(self):\n        print(\"close\")\n        return 3\n\n",
+        "    def count(self, x):\n        return 0\n\n\n",
+        "STORE = Store()\n\n\n",
+        "def store():\n    return STORE\n",
+    );
+    let main = concat!(
+        "import sys\n\nfrom calc import boot, lookup, price, priced, quiet, rare_lookup, shut, unlock\n\n",
+        "if __name__ == \"__main__\":\n    n = int(sys.argv[1])\n",
+        "    print(price(n), boot(n), unlock(n), shut(n), priced(n), lookup(\"a\"), rare_lookup(\"a\", False), quiet(n))\n",
+    );
+    let sample = py_sample(
+        dir.path(),
+        "blind",
+        &[
+            ("store.py", store),
+            ("main.py", main),
+            (
+                "calc.py",
+                concat!(
+                    "from store import STORE, store\n\n\n",
+                    "def price(n: int) -> int:\n    if n > 100:\n        return STORE.get(n)\n    return n\n\n\n",
+                    "def boot(n: int) -> int:\n    if n < 0:\n        return store().start()\n    return n\n\n\n",
+                    "def unlock(n: int) -> int:\n    s = store()\n    if n > 100:\n        return s.release()\n    return n\n\n\n",
+                    "def shut(n: int) -> int:\n    s = store()\n    if n > 100:\n        return s.close()\n    return n\n\n\n",
+                    "def priced(n: int) -> int:\n    return STORE.get(n)\n\n\n",
+                    "def table():\n    return {\"a\": 1}\n\n\n",
+                    "def items():\n    return [1]\n\n\n",
+                    "def lookup(k: str) -> int:\n    d = table()\n    return d.get(k, 0)\n\n\n",
+                    "def rare_lookup(k: str, rare: bool) -> int:\n    d = table()\n    if rare:\n        return d.get(k, 0)\n    return 0\n\n\n",
+                    "def quiet(n: int) -> int:\n    xs = items()\n    if n > 100:\n        return xs.count(1)\n    return 0\n",
+                ),
+            ),
+        ],
+        &[("plain", "[\"3\"]")],
+    );
+    let report = suggest(&sample, false, dir.path());
+    for id in ["price", "rare_lookup"] {
+        let e = entry(&report, &format!("calc.py:{id}"));
+        assert_eq!(codes(e), ["method_calls"], "{id}: {e}");
+        assert!(
+            details(e).contains("케이스가 지나지 않은 호출") && details(e).contains(".get()"),
+            "{id}: {e}"
+        );
+    }
+    for id in ["boot", "unlock", "shut"] {
+        let e = entry(&report, &format!("calc.py:{id}"));
+        assert!(codes(e).contains(&"method_calls".to_string()), "{id}: {e}");
+    }
+    let priced = entry(&report, "calc.py:priced");
+    assert!(codes(priced).contains(&"bundle".to_string()), "{priced}");
+    for id in ["lookup", "quiet"] {
+        let e = entry(&report, &format!("calc.py:{id}"));
+        assert!(codes(e).is_empty(), "{id}: {e}");
+    }
+}
+
+/// `suggest` judging call sites on worst shapes of 2000 and 4000 (4000
+/// must take less than four times 2000 plus a second): n functions each
+/// with a `.get` call on a module object in a branch the case does not
+/// take (left out: `Store.get` prints) and one on a dict argument it
+/// takes, and n more with only the taken one (kept). The recording run
+/// writes every call site once, the facts list each function's uses and
+/// suggest looks each up.
+#[test]
+fn suggest_judges_call_sites_of_2000_in_time() {
+    let mut took = Vec::new();
+    for n in [2000usize, 4000] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = "class Store:\n    def get(self, k):\n        print(k)\n        return k\n\n\nSTORE = Store()\n";
+        let mut calc = String::from("from store import STORE\n\n\n");
+        for i in 0..n {
+            calc.push_str(&format!(
+                "def f{i}(n: int, d) -> int:\n    if n < 0:\n        return STORE.get(n)\n    return d.get(n, {i})\n\n\n"
+            ));
+            calc.push_str(&format!(
+                "def g{i}(n: int, d) -> int:\n    return d.get(n, {i})\n\n\n"
+            ));
+        }
+        calc.push_str(&format!(
+            "ALL = [{}]\n",
+            (0..n)
+                .flat_map(|i| [format!("f{i}"), format!("g{i}")])
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+        let main = "from calc import ALL\n\nif __name__ == \"__main__\":\n    t = 0\n    for f in ALL:\n        t += f(1, {1: 2})\n    print(t)\n";
+        let sample = py_sample(
+            dir.path(),
+            "sites",
+            &[("store.py", store), ("calc.py", &calc), ("main.py", main)],
+            &[("plain", "[]")],
+        );
+        let mut fastest = f64::MAX;
+        for _ in 0..2 {
+            let started = Instant::now();
+            let report = suggest(&sample, false, dir.path());
+            let elapsed = started.elapsed().as_secs_f64();
+            let excluded = report["excluded"].as_array().unwrap();
+            let left_out = excluded
+                .iter()
+                .filter(|e| {
+                    e["id"].as_str().unwrap().starts_with("calc.py:f")
+                        && details(e).contains("케이스가 지나지 않은 호출")
+                })
+                .count();
+            assert_eq!(left_out, n, "{n}");
+            let kept = report["candidates"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|e| e["id"].as_str().unwrap().starts_with("calc.py:g"))
+                .count();
+            assert_eq!(kept, n, "{n}");
+            fastest = fastest.min(elapsed);
+        }
+        took.push(fastest);
+    }
+    assert!(
+        took[1] < 4.0 * took[0] + 1.0,
+        "n=2000 {:.2}s, n=4000 {:.2}s",
+        took[0],
+        took[1]
+    );
+}
+
 /// Class attributes changed through a local bound to a class named
 /// outright (`k = Ticket`) or a loop over a tuple of classes (`for k in
 /// (Badge,)`) are changing state, and so are their readers (Momus's review

@@ -165,6 +165,7 @@ pub struct Reason {
     /// `project_class`, `unsupported`, `method`, `mutates_self`,
     /// `method_calls`, `async`, `generator`, `variadic`, `one_line`,
     /// `mutates_args`, `boundary`, `int_range`, `arg_types`,
+    /// `return_types`, `returns_argument`, `returns_unchecked`,
     /// `entry_script`, `bundle`.
     pub code: &'static str,
     pub detail: String,
@@ -257,6 +258,9 @@ pub struct Measured {
     /// The functions for which a call's check of that could not finish
     /// (its argument or value too large, the run's limit reached).
     pub alias_unchecked: BTreeSet<(String, u32)>,
+    /// Per file, the call sites of project code the cases reached, by
+    /// where the call ends (line, column).
+    pub sites: BTreeMap<String, BTreeSet<(u32, u32)>>,
     pub wall_s: f64,
     pub cases: usize,
     pub missing: Vec<String>,
@@ -945,6 +949,7 @@ pub fn analyze(
             loop_depth: f.loop_depth,
         });
     }
+    deferred_reasons(&mut judged, &facts.functions, &callees, measured.as_ref());
     let keys: Vec<(String, u32)> = facts
         .functions
         .iter()
@@ -958,6 +963,104 @@ pub fn analyze(
         PY_BOUNDARY_SECONDS,
         records,
     )
+}
+
+/// Own reasons that are an effect a caller sees, or may be one: what a
+/// project method of a deferred name must not have for a call site the
+/// cases never reached to stay unjudged. `method_calls`: a method whose
+/// calls are not all known is not known to be free of effects.
+const EFFECT_CODES: &[&str] = &[
+    "io",
+    "framework",
+    "nondeterministic",
+    "dynamic",
+    "state",
+    "mutates_self",
+    "mutates_args",
+    "method_calls",
+];
+
+/// `method_calls` for each use of a method name a builtin value has, on
+/// an object no static fact settles (`FunctionFacts::deferred`), that a
+/// project method with an effect also has (its own, or one of a function
+/// it calls, `callees` with the cases' calls) and the cases never reached
+/// as a call (a name taken without a call is never reached): nothing says
+/// whether that call is the builtin's or the method's (PR #97 review: a
+/// branch the cases do not take hid `STORE.get` printing). A site the
+/// cases reached is judged by what it called: a project method is in the
+/// bundle through the cases' calls, a builtin's is no project call.
+/// Without a sample nothing is reached, so `convert --partial` refuses
+/// such a function.
+fn deferred_reasons(
+    judged: &mut [Judged],
+    functions: &[FunctionFacts],
+    callees: &[Vec<usize>],
+    measured: Option<&Measured>,
+) {
+    if functions.iter().all(|f| f.deferred.is_empty()) {
+        return;
+    }
+    let n = judged.len();
+    let mut callers: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (i, list) in callees.iter().enumerate() {
+        for &c in list {
+            callers[c].push(i);
+        }
+    }
+    let mut effect = vec![false; n];
+    let mut queue: Vec<usize> = (0..n)
+        .filter(|&i| {
+            judged[i]
+                .reasons
+                .iter()
+                .any(|r| EFFECT_CODES.contains(&r.code))
+        })
+        .collect();
+    for &i in &queue {
+        effect[i] = true;
+    }
+    while let Some(i) = queue.pop() {
+        for &c in &callers[i] {
+            if !effect[c] {
+                effect[c] = true;
+                queue.push(c);
+            }
+        }
+    }
+    let names: BTreeSet<&str> = functions
+        .iter()
+        .zip(&effect)
+        .filter(|(f, e)| f.method && **e)
+        .map(|(f, _)| f.name.as_str())
+        .collect();
+    for (i, f) in functions.iter().enumerate() {
+        let reached = measured.and_then(|m| m.sites.get(&f.file));
+        let open: Vec<String> = f
+            .deferred
+            .iter()
+            .filter(|(line, col, name, call)| {
+                names.contains(name.as_str())
+                    && !(*call && reached.is_some_and(|r| r.contains(&(*line, *col))))
+            })
+            .map(|(line, _, name, call)| {
+                let name = escape_controls(name);
+                if *call {
+                    format!("{line}행 .{name}()")
+                } else {
+                    format!("{line}행 .{name}(호출하지 않고 꺼냄)")
+                }
+            })
+            .collect();
+        if !open.is_empty() {
+            judged[i].reasons.push(Reason::new(
+                "method_calls",
+                format!(
+                    "케이스가 지나지 않은 호출: {}. 클래스를 정할 수 없는 객체에 쓴 이름이고, 같은 이름의 프로젝트 메서드가 입출력·상태 변경 같은 효과를 냅니다. 케이스가 그 호출을 지나야 무엇을 불렀는지 알 수 있어 뺍니다",
+                    open.join(", ")
+                ),
+            ));
+        }
+    }
 }
 
 /// The judging every language shares, once each function has its own
@@ -1218,6 +1321,16 @@ pub fn measure(sample: &Sample, isolation: crate::sandbox::Isolation) -> Result<
                         && let (Some(from), Some(to)) = (key_of(from), key_of(to))
                     {
                         measured.edges.insert((from, to));
+                    }
+                }
+                for (file, rows) in one["sites"].as_object().into_iter().flatten() {
+                    let reached = measured.sites.entry(file.clone()).or_default();
+                    for row in rows.as_array().into_iter().flatten() {
+                        if let (Some(line), Some(col)) = (row[0].as_u64(), row[1].as_u64())
+                            && let (Ok(line), Ok(col)) = (u32::try_from(line), u32::try_from(col))
+                        {
+                            reached.insert((line, col));
+                        }
                     }
                 }
                 for (key, names) in one["mutated"].as_object().into_iter().flatten() {

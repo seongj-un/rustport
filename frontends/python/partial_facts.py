@@ -79,14 +79,16 @@ MAX_NEAR_CLASSES = 64
 # past them its methods are not known, and suggest leaves it out. 2000
 # classes with a method of one name, each called, stay linear.
 MAX_METHOD_CHECKS = 256
-# The attribute names a value of a builtin type has. A method name used on
-# an object no static fact settles counts against the function only when
-# no builtin value has it: `counts.get`, `w.strip()`, `", ".join` are left
-# to the cases' calls (`edges`). Counting them made a function unresolved
-# wherever any project class defined `get` or `join` (Momus's review of
-# PR #95, issue #96: 35% of a real project's functions).
-BUILTIN_VALUE_TYPES = (str, bytes, bytearray, list, dict, set, frozenset, tuple, int, float, complex,
-                       bool, range, memoryview, slice)
+# The attribute names a value of a builtin container or text type has. A
+# method name used on an object no static fact settles counts against the
+# function only when no such value has it: `counts.get`, `w.strip()`,
+# `", ".join` are judged at each call by what the cases called there
+# (`deferred`). Counting them made a function unresolved wherever any
+# project class defined `get` or `join` (Momus's review of PR #95, issue
+# #96: 35% of a real project's functions). Numbers, `range`, `slice` and
+# `memoryview` are left out: their `start`, `stop`, `release` are common
+# names of project methods with effects (Momus's review of PR #97).
+BUILTIN_VALUE_TYPES = (str, bytes, bytearray, list, dict, set, frozenset, tuple)
 BUILTIN_ATTRS = frozenset(name for kind in BUILTIN_VALUE_TYPES for name in dir(kind))
 # Annotation names whose values are builtin values (a subscript's
 # arguments read the same way), and those whose iteration gives values
@@ -1507,21 +1509,34 @@ class Facts:
         far = set()
         settled_classes = set()
         seen = set()
+        # The calls of a method name a builtin value has on an object
+        # nothing settles (`entry.get(k)`), by where the call ends (line,
+        # column: what the hooks' CALL event gives back), and such a name
+        # taken without a call (`key=entry.get`): suggest judges each by
+        # what the cases called there (PR #97 review).
+        deferred = set()
+        call_of = {}
         for stmt in func.body:
             for node in ast.walk(stmt):
+                if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+                    call_of[id(node.func)] = node
                 # A method name: none on a builtin value; on an object a
                 # field chain settles, that class's; on one nothing settles,
-                # unresolved only when no builtin value has the name (the
-                # cases' calls say the rest).
+                # unresolved when no builtin value has the name, else
+                # deferred to the cases' calls at that place.
                 if isinstance(node, ast.Attribute) and node.attr in self.methods_by_name:
                     held = receiver_kind(node.value)
                     if held != BUILTIN:
                         attrs.add(node.attr)
                         if held is not None:
                             settled_classes.add(held)
-                        elif node.attr not in far and node.attr not in BUILTIN_ATTRS \
-                                and not settled(node.value):
-                            far.add(node.attr)
+                        elif not settled(node.value):
+                            if node.attr in BUILTIN_ATTRS:
+                                call = call_of.get(id(node))
+                                end = call if call is not None else node
+                                deferred.add((end.end_lineno, end.end_col_offset, node.attr, call is not None))
+                            else:
+                                far.add(node.attr)
                 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)):
                     nested = True
                 elif isinstance(node, (ast.Yield, ast.YieldFrom)):
@@ -1642,6 +1657,8 @@ class Facts:
             "mangled": method and func.name.startswith("__") and not func.name.endswith("__"),
             "mutates_self": mutates_self,
             "methods_unresolved": unresolved,
+            # [end line, end column, name, a call]: see `deferred` above.
+            "deferred": [list(d) for d in sorted(deferred)],
         }
 
 
