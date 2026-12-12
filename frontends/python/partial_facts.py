@@ -1205,12 +1205,14 @@ class Facts:
 
     def class_scope(self, module, func, me):
         """`scope` for `class_attr_of` in `func`: its local names bound
-        only to an object's class (`cls = type(self)`, `k = t.__class__`),
-        name -> the class ((rel, name): the own object's, a parameter
-        hinted with a project class) or UNKNOWN_CLASS (another object, a
-        name also bound otherwise, a parameter: before the binding it
-        holds what the caller gave); and the parameters hinted with a
-        project class. One walk of the body."""
+        only to an object's class (`cls = type(self)`, `k = t.__class__`)
+        or to a project class (`k = Ticket`, `for k in (Ticket,):`), name
+        -> the class ((rel, name): the own object's, a parameter hinted
+        with a project class, the class named) or UNKNOWN_CLASS (another
+        object, more than one class, a name also bound otherwise, a
+        parameter: before the binding it holds what the caller gave); and
+        the parameters hinted with a project class. One walk of the
+        body."""
         hinted = {}
         args = func.args
         params = {a.arg for a in args.posonlyargs + args.args + args.kwonlyargs}
@@ -1220,6 +1222,11 @@ class Facts:
             if found is not None:
                 hinted[a.arg] = found
         bound, stores = {}, {}
+        # A name bound to a class named outright (`k = Ticket`), or a loop
+        # over a tuple or list of such (`for k in (Ticket, Other):`),
+        # resolved once the walk knows the function's own names (Momus's
+        # review of PR #97).
+        named = []
         for stmt in func.body:
             for node in ast.walk(stmt):
                 if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
@@ -1229,6 +1236,25 @@ class Facts:
                     of = class_of(node.value)
                     if of is not None:
                         bound.setdefault(node.targets[0].id, []).append(object_class(of, me, hinted))
+                    elif isinstance(node.value, (ast.Name, ast.Attribute)):
+                        named.append((node.targets[0].id, [node.value]))
+                elif isinstance(node, (ast.For, ast.AsyncFor)) and isinstance(node.target, ast.Name) \
+                        and isinstance(node.iter, (ast.Tuple, ast.List)) and node.iter.elts:
+                    named.append((node.target.id, node.iter.elts))
+        for name, values in named:
+            classes = set()
+            for value in values:
+                chain = dotted_chain(value)
+                if chain is None or chain[0] in stores or chain[0] in params:
+                    classes = None
+                    break
+                found, used = self.resolve_chain(module, chain[0], chain[1])
+                if found is None or found[0] != "class" or used != len(chain[1]):
+                    classes = None
+                    break
+                classes.add((found[1], found[2]))
+            if classes is not None:
+                bound.setdefault(name, []).append(classes.pop() if len(classes) == 1 else UNKNOWN_CLASS)
         aliases = {}
         for name, found in bound.items():
             same = all(f == found[0] for f in found) and stores.get(name) == len(found) \

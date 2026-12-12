@@ -646,6 +646,45 @@ fn suggest_keeps_functions_using_builtin_method_names() {
     assert_eq!(near["rank"], 1, "{near}");
 }
 
+/// Class attributes changed through a local bound to a class named
+/// outright (`k = Ticket`) or a loop over a tuple of classes (`for k in
+/// (Badge,)`) are changing state, and so are their readers (Momus's review
+/// of PR #97); a local only read through (`peek`) changes nothing.
+#[test]
+fn facts_follow_classes_bound_to_names_and_loops() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    write(
+        &src.join("m.py"),
+        concat!(
+            "from typing import ClassVar\n\n\n",
+            "class Ticket:\n    made: ClassVar[int] = 0\n\n\n",
+            "class Badge:\n    made: ClassVar[int] = 0\n\n\n",
+            "class Calm:\n    made: ClassVar[int] = 0\n\n\n",
+            "def bump_named() -> int:\n    k = Ticket\n    k.made += 1\n    return 0\n\n\n",
+            "def bump_loop() -> int:\n    for k in (Badge,):\n        k.made += 1\n    return 0\n\n\n",
+            "def peek() -> int:\n    k = Calm\n    return k.made\n\n\n",
+            "def count_t() -> int:\n    return Ticket.made\n\n\n",
+            "def count_b() -> int:\n    return Badge.made\n\n\n",
+            "def count_c() -> int:\n    return Calm.made\n",
+        ),
+    );
+    let facts = rustport::partial::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+    let f = |name: &str| {
+        facts
+            .functions
+            .iter()
+            .find(|f| f.id == format!("m.py:{name}"))
+            .unwrap_or_else(|| panic!("{name}"))
+    };
+    assert_eq!(f("bump_named").writes_state, ["m.py:Ticket.made"]);
+    assert_eq!(f("bump_loop").writes_state, ["m.py:Badge.made"]);
+    assert_eq!(f("count_t").reads_changing_state, ["m.py:Ticket.made"]);
+    assert_eq!(f("count_b").reads_changing_state, ["m.py:Badge.made"]);
+    assert!(f("peek").writes_state.is_empty());
+    assert!(f("count_c").reads_changing_state.is_empty());
+}
+
 /// Comprehensions nested 40 and 160 deep around a list of 20,000 items
 /// (Momus's review of PR #97): each is walked on its own turn, so the
 /// deeper one takes less than twice the time plus half a second (walking
