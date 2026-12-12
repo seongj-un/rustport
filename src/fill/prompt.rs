@@ -539,18 +539,46 @@ fn outline_items(items: &[syn::Item], module: &str, out: &mut String) {
 }
 
 /// Runtime types shown only in the prompts of a crate whose outline
-/// (`crate_outline`) names them: every other crate's prompt stays as it
-/// was, and recordings are keyed by the prompt.
+/// (`crate_outline`) names them, or whose TypeScript the prompt shows uses
+/// the type they stand for: every other crate's prompt stays as it was, and
+/// recordings are keyed by the prompt.
 const RUNTIME_JS_ON_USE: &[&str] = &["NumKey"];
 
+/// A `Map` (or `ReadonlyMap`) with `number` keys written in TypeScript
+/// (`new Map<number, T>()`, `let m: Map<number, T>`): a function that keeps
+/// one only in its body has no `js::NumKey` in the crate's outline, yet its
+/// Rust needs the key (issue #99, Momus's note 3 on PR #98).
+/// One pass: the white space after each `Map` is its own.
+fn names_number_map(ts: &str) -> bool {
+    let ident = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    ts.match_indices("Map").any(|(at, _)| {
+        let before = &ts[..at];
+        let head = before.strip_suffix("Readonly").unwrap_or(before);
+        if head.chars().next_back().is_some_and(ident) {
+            return false;
+        }
+        let Some(rest) = ts[at + 3..].trim_start().strip_prefix('<') else {
+            return false;
+        };
+        rest.trim_start()
+            .strip_prefix("number")
+            .is_some_and(|after| !after.chars().next().is_some_and(ident))
+    })
+}
+
 /// Signatures (with their documentation) of the public items of the
-/// runtime `crate::js`, for a crate whose outline is `crate_outline`.
-pub fn runtime_outline(crate_outline: &str) -> String {
+/// runtime `crate::js`, for a crate whose outline is `crate_outline`, in a
+/// prompt that shows the TypeScript `ts_shown` (the functions to write or
+/// the modules shown).
+pub fn runtime_outline(crate_outline: &str, ts_shown: &str) -> String {
     let Ok(file) = syn::parse_file(RUNTIME_JS) else {
         return String::new();
     };
+    let number_map = names_number_map(ts_shown);
     let hidden = |name: &str| {
-        RUNTIME_JS_ON_USE.contains(&name) && !crate_outline.contains(&format!("js::{name}"))
+        RUNTIME_JS_ON_USE.contains(&name)
+            && !crate_outline.contains(&format!("js::{name}"))
+            && !(name == "NumKey" && number_map)
     };
     let mut out = String::new();
     for item in &file.items {
@@ -700,7 +728,8 @@ fn describe(slot: &Slot, words: &Words) -> String {
     }
 }
 
-fn push_context(out: &mut String, skeleton: &Skeleton, filled: &Filled) {
+/// `ts_shown`: the TypeScript the prompt shows (see `runtime_outline`).
+fn push_context(out: &mut String, skeleton: &Skeleton, filled: &Filled, ts_shown: &str) {
     if skeleton.is_c() {
         // The runtime first: the same in every prompt of a conversion.
         out.push_str("The runtime module `crate::c` (src/c.rs), imported in every module as `c` (and its `Arg` as `Arg`):\n\n```rust\n");
@@ -733,7 +762,7 @@ fn push_context(out: &mut String, skeleton: &Skeleton, filled: &Filled) {
     let outline = skeleton.outline(filled);
     out.push_str(&outline);
     out.push_str("```\n\nThe runtime module `crate::js` (src/js.rs), imported in every module as `js`:\n\n```rust\n");
-    out.push_str(&runtime_outline(&outline));
+    out.push_str(&runtime_outline(&outline, ts_shown));
     out.push_str("```\n\n");
 }
 
@@ -841,7 +870,9 @@ pub fn fill(
     problems: &[Problem],
 ) -> String {
     let mut out = String::new();
-    push_context(&mut out, skeleton, filled);
+    // The functions to write.
+    let shown: String = slots.iter().map(|s| s.ts_source.as_str()).collect();
+    push_context(&mut out, skeleton, filled, &shown);
     let ts_file = skeleton
         .modules
         .iter()
@@ -941,13 +972,15 @@ pub fn compile_fix(
     problems: &[Problem],
 ) -> String {
     let mut out = String::new();
-    push_context(&mut out, skeleton, filled);
     let ts_file = skeleton
         .modules
         .iter()
         .find(|m| m.name == module)
         .map(|m| m.ts_file.as_str())
         .unwrap_or_default();
+    // The module's source, which the prompt shows.
+    let shown = sources.get(ts_file).map_or("", String::as_str);
+    push_context(&mut out, skeleton, filled, shown);
     push_module_source(&mut out, skeleton, sources, module, ts_file);
     let _ = write!(
         out,
@@ -994,7 +1027,9 @@ pub fn case_fix(
     problems: &[Problem],
 ) -> String {
     let mut out = String::new();
-    push_context(&mut out, skeleton, filled);
+    // Every source, which the prompt shows.
+    let shown: String = sources.values().map(String::as_str).collect();
+    push_context(&mut out, skeleton, filled, &shown);
     for (file, source) in sources {
         push_source(&mut out, words(skeleton), file, source);
     }

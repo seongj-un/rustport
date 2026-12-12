@@ -78,7 +78,7 @@ target/debug/rustport compare samples/ts/namematch --partial /tmp/namematch-part
   - 순서는 넣은 순서입니다. 경계를 넘을 때 키는 이미 SameValueZero로 서로 다르므로 합쳐지는 키가 없습니다.
   - core는 `js::NumKey::new(n)`으로 키를 만들고 `.value()`로 수를 읽습니다. JSON에서 키는 `String(n)`으로 씁니다.
   - `Record<number, T>`의 키는 속성 이름(문자열)이라 여기에 들지 않습니다. `Set<number>`도 경계 타입이 아니므로 그대로입니다.
-  - 프롬프트: 런타임 개요의 `NumKey`는 crate 개요에 `js::NumKey`가 나올 때만 보입니다. 다른 변환의 프롬프트와 그 녹화는 바뀌지 않습니다.
+  - 프롬프트: 런타임 개요의 `NumKey`는 crate 개요에 `js::NumKey`가 나오거나, 프롬프트가 보여 주는 TypeScript(채울 함수, 고칠 모듈의 원문, 케이스 고치기의 모든 원문)에 `Map<number`나 `ReadonlyMap<number`(사이 공백 허용)가 있을 때만 보입니다. 뒤의 것은 함수 본문에서만 숫자 키 Map을 쓰는 경우입니다(issue #99, PR #98 Momus 참고 3). 시그니처에 `NumKey`가 없어도 Rust 본문에는 그 키가 필요합니다. 다른 변환의 프롬프트와 그 녹화는 바뀌지 않습니다. 녹화된 샘플(ts-ledger 등)의 원문에는 숫자 키 Map이 없습니다.
   - 시험: 런타임의 `number_keys_compare_as_map_does`, `edge`의 `keyed`(-0/+0, NaN 두 개, 2^53과 2^53+2, -2^70, 1e300, 비정규 수, 빈 Map, 문자열 키는 `type`으로 되돌아감)
 - **예외**: core가 `Exception`을 돌려주면 애드온이 `[1, [name, message]]`로 답하고, 스텁이 원본을 실행해 원본의 예외를 던집니다. 이름이나 메시지가 원본과 다르면 core 실패입니다.
 - 그 밖의 타입(클래스 인스턴스, 튜플, `Record`, 다른 유니온, 함수, `Set`, 리터럴 타입, `any`, `unknown`)은 경계를 넘지 않습니다.
