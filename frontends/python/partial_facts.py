@@ -137,6 +137,40 @@ def is_ellipsis(node):
     return isinstance(node, ast.Constant) and node.value is Ellipsis
 
 
+# The class of an object no static fact names (`type(t)` of an unhinted
+# parameter): some class having the attribute as a class-level name.
+UNKNOWN_CLASS = ("*", "*")
+
+
+def class_of(node):
+    """The object whose class `node` is (`type(x)`, `x.__class__`), else
+    None."""
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "type" \
+            and len(node.args) == 1 and not node.keywords:
+        return node.args[0]
+    if isinstance(node, ast.Attribute) and node.attr == "__class__":
+        return node.value
+    return None
+
+
+def short_text(node):
+    """`node`'s source, at most 80 characters."""
+    text = ast.unparse(node)
+    return text if len(text) <= 80 else text[:77] + "..."
+
+
+def object_class(node, me, hinted):
+    """The class of object `node` in a function: its own object's (`me`),
+    a parameter hinted with a project class (`hinted`), else
+    UNKNOWN_CLASS."""
+    if isinstance(node, ast.Name):
+        if me is not None and me[1] is not None and node.id == me[1]:
+            return me[0]
+        if node.id in hinted:
+            return hinted[node.id]
+    return UNKNOWN_CLASS
+
+
 def method_kind(func):
     """`method`, `static`, `class`, `property` or `setter` (a property's
     setter or deleter) by the method's decorators."""
@@ -461,6 +495,13 @@ class Facts:
         self.class_attr_names = {}
         self.changed_class_attrs = set()
         self.changed_attr_names = set()
+        # Names changed on an object of no known class (`type(t).n += 1`),
+        # the classes having each class-level name (`class_attr_index`),
+        # and per changed name one changed `rel:Class.attr` (what a read
+        # through an unknown class names).
+        self.changed_any_attrs = set()
+        self.attr_index = None
+        self.changed_by_attr = {}
 
     def near(self, owner):
         """`owner` and the project classes its fields' annotations name, at
@@ -1090,14 +1131,16 @@ class Facts:
         self.class_attr_names[owner] = found
         return found
 
-    def class_attr_of(self, module, node, me, local):
+    def class_attr_of(self, module, node, me, local, scope=None):
         """The attribute of a project class that `node` (`<x>.attr`)
         names, as (rel, class, attr, through an instance): `Config.MODE`
         (also through modules), and in a method (`me`: its class, its own
         object's name, its kind) `cls.MODE`, `type(self).MODE`,
         `self.__class__.MODE`, and `self.MODE` for a class-level name of
         its class (through the instance: storing to it binds the
-        instance's own, changing what it holds changes the class's)."""
+        instance's own, changing what it holds changes the class's). With
+        `scope` (`class_scope`), also through a local holding a class and
+        `type(x)` of another object."""
         base = node.value
         if me is not None and me[1] is not None:
             owner, own, kind = me
@@ -1107,12 +1150,20 @@ class Facts:
                 if node.attr in self.class_attrs(owner):
                     return owner + (node.attr, True)
                 return None
-            if isinstance(base, ast.Call) and isinstance(base.func, ast.Name) and base.func.id == "type" \
-                    and len(base.args) == 1 and isinstance(base.args[0], ast.Name) and base.args[0].id == own:
+            of = class_of(base)
+            if isinstance(of, ast.Name) and of.id == own:
                 return owner + (node.attr, False)
-            if isinstance(base, ast.Attribute) and base.attr == "__class__" \
-                    and isinstance(base.value, ast.Name) and base.value.id == own:
-                return owner + (node.attr, False)
+        # A local holding an object's class (`cls = type(self)`) and the
+        # class of another object (`type(t)`), through `scope` (Momus's
+        # review of PR #95, issue #96): the class when known, else
+        # UNKNOWN_CLASS (some class having that class-level name).
+        if scope is not None:
+            aliases, hinted = scope
+            if isinstance(base, ast.Name) and base.id in aliases:
+                return aliases[base.id] + (node.attr, False)
+            of = class_of(base)
+            if of is not None:
+                return object_class(of, me, hinted) + (node.attr, False)
         chain = dotted_chain(base)
         if chain is None or chain[0] in local:
             return None
@@ -1121,20 +1172,66 @@ class Facts:
             return (found[1], found[2], node.attr, False)
         return None
 
-    def class_change(self, module, target, receiver, me, local):
+    def class_change(self, module, target, receiver, me, local, scope=None):
         """The project class attribute a change (`changes`) makes, as
-        `rel:Class.attr`: storing to it outside the class body, or
-        changing what it holds (`cls.seen.append(x)`, `Rates.table[k] =
-        v`, `self.SHARED.add(x)`)."""
+        (rel, class, attr, the attribute node): storing to it outside the
+        class body, or changing what it holds (`cls.seen.append(x)`,
+        `Rates.table[k] = v`, `self.SHARED.add(x)`). The class is
+        UNKNOWN_CLASS when the object's class is not known (`type(t).n +=
+        1`)."""
         node, inner = target, receiver
         while isinstance(node, (ast.Attribute, ast.Subscript)):
             if isinstance(node, ast.Attribute):
-                found = self.class_attr_of(module, node, me, local)
+                found = self.class_attr_of(module, node, me, local, scope)
                 if found is not None and (inner or not found[3]):
-                    return f"{found[0]}:{found[1]}.{found[2]}"
+                    return found[:3] + (node,)
             node = node.value
             inner = True
         return None
+
+    def class_scope(self, module, func, me):
+        """`scope` for `class_attr_of` in `func`: its local names bound
+        only to an object's class (`cls = type(self)`, `k = t.__class__`),
+        name -> the class ((rel, name): the own object's, a parameter
+        hinted with a project class) or UNKNOWN_CLASS (another object, a
+        name also bound otherwise, a parameter: before the binding it
+        holds what the caller gave); and the parameters hinted with a
+        project class. One walk of the body."""
+        hinted = {}
+        args = func.args
+        params = {a.arg for a in args.posonlyargs + args.args + args.kwonlyargs}
+        params.update(a.arg for a in (args.vararg, args.kwarg) if a is not None)
+        for a in args.posonlyargs + args.args + args.kwonlyargs:
+            found = self.annotated_class(module, a.annotation)
+            if found is not None:
+                hinted[a.arg] = found
+        bound, stores = {}, {}
+        for stmt in func.body:
+            for node in ast.walk(stmt):
+                if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+                    stores[node.id] = stores.get(node.id, 0) + 1
+                elif isinstance(node, ast.Assign) and len(node.targets) == 1 \
+                        and isinstance(node.targets[0], ast.Name):
+                    of = class_of(node.value)
+                    if of is not None:
+                        bound.setdefault(node.targets[0].id, []).append(object_class(of, me, hinted))
+        aliases = {}
+        for name, found in bound.items():
+            same = all(f == found[0] for f in found) and stores.get(name) == len(found) \
+                and name not in params
+            aliases[name] = found[0] if same else UNKNOWN_CLASS
+        return aliases, hinted
+
+    def class_attr_index(self):
+        """Class-level name -> the classes ((rel, name)) having it; made
+        when first asked."""
+        if self.attr_index is None:
+            self.attr_index = {}
+            for rel, module in self.modules.items():
+                for name in module.classes:
+                    for attr in self.class_attrs((rel, name)):
+                        self.attr_index.setdefault(attr, []).append((rel, name))
+        return self.attr_index
 
     def method_context(self, owner, func):
         """`me` for `class_attr_of`: a method's class, own object's name
@@ -1160,25 +1257,43 @@ class Facts:
             else:
                 for inner in ast.walk(node):
                     for target, receiver in self.changes(module, inner, set()):
-                        found = self.class_change(module, target, receiver, None, set())
-                        if found:
-                            self.changed_class_attrs.add(found)
+                        self.class_changed(self.class_change(module, target, receiver, None, set()))
         for func, me in scopes:
             _, local = scope_names(func)
+            scope = self.class_scope(module, func, me)
             for stmt in func.body:
                 for inner in ast.walk(stmt):
                     for target, receiver in self.changes(module, inner, local):
-                        found = self.class_change(module, target, receiver, me, local)
-                        if found:
-                            self.changed_class_attrs.add(found)
+                        self.class_changed(self.class_change(module, target, receiver, me, local, scope))
+
+    def class_changed(self, found):
+        """Notes a change `class_change` found: a known class's attribute,
+        or the name changed on an object of no known class."""
+        if found is None:
+            return
+        if found[:2] == UNKNOWN_CLASS:
+            self.changed_any_attrs.add(found[2])
+        else:
+            self.changed_class_attrs.add(f"{found[0]}:{found[1]}.{found[2]}")
 
     def collect_changes(self):
         for module in self.modules.values():
             self.collect_class_changes(module)
+        # A name changed on an object of no known class (`type(t).n += 1`):
+        # every class having it as a class-level name (issue #96). Once
+        # per name, so n such changes of one name cost n, not n * classes.
+        index = self.class_attr_index() if self.changed_any_attrs else {}
+        for attr in self.changed_any_attrs:
+            for owner in index.get(attr, ()):
+                self.changed_class_attrs.add(f"{owner[0]}:{owner[1]}.{attr}")
         for rel_attr in self.changed_class_attrs:
             rel, name = rel_attr.split(":", 1)
             self.changed_state.add((rel, name))
-            self.changed_attr_names.add(name.rsplit(".", 1)[1])
+            attr = name.rsplit(".", 1)[1]
+            self.changed_attr_names.add(attr)
+            known = self.changed_by_attr.get(attr)
+            if known is None or rel_attr < known:
+                self.changed_by_attr[attr] = rel_attr
         for module in self.modules.values():
             for name, count in module.state.items():
                 if count > 1:
@@ -1293,6 +1408,7 @@ class Facts:
         hints = {a.arg: a.annotation for a in args.posonlyargs + args.args + args.kwonlyargs
                  if a.annotation is not None}
         builtin_locals, comp_names = self.builtin_names(module, func, hints, every_param, local)
+        class_scope = self.class_scope(module, func, me)
         kinds = {}
 
         def receiver_kind(receiver, depth=0):
@@ -1364,9 +1480,12 @@ class Facts:
                 # A class attribute some code changes (`cls.made` where a
                 # class method does `cls.made += 1`): changing state.
                 if isinstance(node, ast.Attribute) and node.attr in self.changed_attr_names:
-                    found = self.class_attr_of(module, node, me, local)
+                    found = self.class_attr_of(module, node, me, local, class_scope)
                     if found is not None:
-                        name = f"{found[0]}:{found[1]}.{found[2]}"
+                        # Through an object of no known class: one class's
+                        # changed attribute of that name stands for them.
+                        name = self.changed_by_attr[found[2]] if found[:2] == UNKNOWN_CLASS \
+                            else f"{found[0]}:{found[1]}.{found[2]}"
                         if name in self.changed_class_attrs:
                             reads_state.add(name)
                 for target, receiver in self.changes(module, node, local):
@@ -1383,9 +1502,12 @@ class Facts:
                     found = self.changed_through(module, target, receiver, local)
                     if found:
                         writes_state.add(f"{found[0]}:{found[1]}")
-                    found = self.class_change(module, target, receiver, me, local)
-                    if found:
-                        writes_state.add(found)
+                    found = self.class_change(module, target, receiver, me, local, class_scope)
+                    if found is not None:
+                        # `type(t).n += 1`: named as written, the class
+                        # not being known.
+                        writes_state.add(f"{module.rel}:{short_text(found[3])}" if found[:2] == UNKNOWN_CLASS
+                                         else f"{found[0]}:{found[1]}.{found[2]}")
                 if isinstance(node, ast.Call):
                     chain = dotted_chain(node.func, seen)
                     if isinstance(node.func, ast.Attribute):

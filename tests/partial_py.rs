@@ -646,6 +646,84 @@ fn suggest_keeps_functions_using_builtin_method_names() {
     assert_eq!(near["rank"], 1, "{near}");
 }
 
+/// Class attributes changed through a local holding a class or the class
+/// of another object (Momus's review of PR #95, issue #96): `cls =
+/// type(self); cls.made += 1`, `k = t.__class__; k.other += 1` with `t:
+/// Ticket`, and `type(t).hits += 1` with `t` unhinted (then every class
+/// having a class-level `hits` counts as changed; also for a parameter
+/// later bound to a class). Their readers read changing state, also
+/// through `type(t).hits`; a field and an unchanged class attribute do
+/// not.
+#[test]
+fn facts_follow_class_aliases_and_classes_of_objects() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    write(
+        &src.join("tickets.py"),
+        concat!(
+            "from dataclasses import dataclass\nfrom typing import ClassVar\n\n\n",
+            "@dataclass(frozen=True)\nclass Ticket:\n    n: int\n    made: ClassVar[int] = 0\n",
+            "    other: ClassVar[int] = 0\n    still: ClassVar[int] = 0\n\n",
+            "    def stamp(self) -> int:\n        cls = type(self)\n        cls.made += 1\n        return self.n\n\n",
+            "    def seen(self) -> int:\n        return Ticket.made + self.n\n\n",
+            "    @classmethod\n    def count(cls) -> int:\n        return cls.made\n\n",
+            "    def plain(self) -> int:\n        return self.n * Ticket.still\n\n",
+            "    def other_read(self) -> int:\n        return Ticket.other\n\n\n",
+            "@dataclass(frozen=True)\nclass Badge:\n    n: int\n    hits: ClassVar[int] = 0\n\n",
+            "    def read_hits(self) -> int:\n        return Badge.hits\n\n\n",
+            "def bump(t) -> int:\n    type(t).hits += 1\n    return 0\n\n\n",
+            "def hinted(t: Ticket) -> int:\n    k = t.__class__\n    k.other += 1\n    return 0\n\n\n",
+            "def via_type(t) -> int:\n    return type(t).hits\n\n\n",
+            "class Gauge:\n    level: ClassVar[int] = 0\n\n    @staticmethod\n    def peek() -> int:\n        return Gauge.level\n\n\n",
+            "def rebound(k, t: Ticket) -> int:\n    k.level += 1\n    k = type(t)\n    return 0\n",
+        ),
+    );
+    let facts = rustport::partial::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+    let function = |id: &str| {
+        facts
+            .functions
+            .iter()
+            .find(|f| f.id == id)
+            .unwrap_or_else(|| panic!("{id}"))
+    };
+    let made = ["tickets.py:Ticket.made"];
+    let other = ["tickets.py:Ticket.other"];
+    let hits = ["tickets.py:Badge.hits"];
+    assert_eq!(function("tickets.py:Ticket.stamp").writes_state, made);
+    for id in ["tickets.py:Ticket.seen", "tickets.py:Ticket.count"] {
+        assert_eq!(function(id).reads_changing_state, made, "{id}");
+    }
+    assert_eq!(function("tickets.py:hinted").writes_state, other);
+    assert_eq!(
+        function("tickets.py:Ticket.other_read").reads_changing_state,
+        other
+    );
+    assert_eq!(
+        function("tickets.py:bump").writes_state,
+        ["tickets.py:type(t).hits"]
+    );
+    for id in ["tickets.py:Badge.read_hits", "tickets.py:via_type"] {
+        assert_eq!(function(id).reads_changing_state, hits, "{id}");
+    }
+    // `k` is a parameter before it holds `type(t)`: its class is not
+    // known, so every class-level `level` counts as changed.
+    assert_eq!(
+        function("tickets.py:rebound").writes_state,
+        ["tickets.py:k.level"]
+    );
+    assert_eq!(
+        function("tickets.py:Gauge.peek").reads_changing_state,
+        ["tickets.py:Gauge.level"]
+    );
+    let plain = function("tickets.py:Ticket.plain");
+    assert!(
+        plain.reads_changing_state.is_empty(),
+        "{:?}",
+        plain.reads_changing_state
+    );
+    assert!(plain.writes_state.is_empty());
+}
+
 /// Three more shapes from the reviews of PR #90 (issue #92), each left out
 /// by suggest and each beside one that stays: a method returning its own
 /// object or a list it holds, and a function returning a list its
@@ -1782,7 +1860,8 @@ fn the_reference_partial_conversion_passes_every_case() {
 /// classes near it are cut at 64, so its users' methods are not known),
 /// a parameter annotated with a union of 300 classes, class attributes
 /// changed by class methods, and the builtin values and field chains of
-/// issue #96.
+/// issue #96 (its class aliases: `facts_follow_class_aliases_of_2000_in_time`,
+/// as the facts of both would pass the 64 MiB the frontend may print).
 #[test]
 fn facts_read_records_and_methods_of_2000_in_time() {
     let mut took = Vec::new();
@@ -1965,6 +2044,76 @@ fn facts_read_records_and_methods_of_2000_in_time() {
                 far.calls
             );
             assert!(!far.methods_unresolved);
+        }
+        took.push(fastest);
+    }
+    assert!(
+        took[1] < 4.0 * took[0] + 1.0,
+        "n=2000 {:.2}s, n=8000 {:.2}s",
+        took[0],
+        took[1]
+    );
+}
+
+/// Class attributes changed through a local holding a class and through
+/// the class of an unhinted object (issue #96), n = 2000 and 8000 (8000
+/// within four times 2000 plus a second): n classes each changing its own
+/// `made` through `cls = type(self)` and read by its own reader; n
+/// functions changing `type(t).hits`, n classes having a class-level
+/// `hits` (each counted once, not once per change) and n readers. A
+/// thousand classes a file (the facts read files up to 1 MiB).
+#[test]
+fn facts_follow_class_aliases_of_2000_in_time() {
+    let mut took = Vec::new();
+    for n in [2000usize, 8000] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        let per_file = 1000;
+        let mut files: Vec<String> = Vec::new();
+        for i in 0..n {
+            if i % per_file == 0 {
+                files.push("from typing import ClassVar\n\n\n".to_string());
+            }
+            files.last_mut().unwrap().push_str(&format!(
+                "class D{i}:\n    made: ClassVar[int] = 0\n\n    def stamp(self) -> int:\n        cls = type(self)\n        cls.made += 1\n        return 0\n\n    def seen(self) -> int:\n        return D{i}.made\n\n\nclass H{i}:\n    hits: ClassVar[int] = 0\n\n\ndef bump{i}(t) -> int:\n    type(t).hits += 1\n    return 0\n\n\ndef hits{i}() -> int:\n    return H{i}.hits\n\n\n"
+            ));
+        }
+        for (k, text) in files.iter().enumerate() {
+            write(&src.join(format!("aliased{k}.py")), text);
+        }
+        let file = format!("aliased{}.py", (n - 1) / per_file);
+        let mut fastest = f64::MAX;
+        for _ in 0..2 {
+            let started = Instant::now();
+            let facts = rustport::partial::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+            let elapsed = started.elapsed();
+            assert!(elapsed.as_secs() < 60, "n={n}: {elapsed:?}");
+            let function = |id: &str| {
+                facts
+                    .functions
+                    .iter()
+                    .find(|f| f.id == id)
+                    .unwrap_or_else(|| panic!("{id}"))
+            };
+            let made = [format!("{file}:D{}.made", n - 1)];
+            let last = n - 1;
+            assert_eq!(
+                function(&format!("{file}:D{last}.seen")).reads_changing_state,
+                made
+            );
+            assert_eq!(
+                function(&format!("{file}:D{last}.stamp")).writes_state,
+                made
+            );
+            assert_eq!(
+                function(&format!("{file}:hits{last}")).reads_changing_state,
+                [format!("{file}:H{last}.hits")]
+            );
+            assert_eq!(
+                function(&format!("{file}:bump{last}")).writes_state,
+                [format!("{file}:type(t).hits")]
+            );
+            fastest = fastest.min(elapsed.as_secs_f64());
         }
         took.push(fastest);
     }
