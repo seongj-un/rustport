@@ -1,0 +1,106 @@
+# 부분 변환: TypeScript(5A-ts)
+
+[docs/partial.md](partial.md)의 부분 변환을 TypeScript 프로젝트에 씁니다. 후보 판정, `core` 크레이트, 계획, 판정 구조는 Python과 같고, 도구가 Node의 것으로 바뀝니다. `bind` 크레이트는 napi-rs 네이티브 애드온이고, 연결된 원본 복사본이 `require("./rustport.node")`로 그 애드온을 부릅니다. 모델은 부르지 않습니다(`--skeleton-only`).
+
+```sh
+target/debug/rustport suggest samples/ts/namematch
+target/debug/rustport convert samples/ts/namematch \
+    --partial samples/ts/namematch/reference-partial/rustport-partial.toml \
+    --skeleton-only --out /tmp/namematch-partial --target-dir target/partial-ts
+cp samples/ts/namematch/reference-partial/core/src/matchcore.rs /tmp/namematch-partial/core/src/
+target/debug/rustport compare samples/ts/namematch --partial /tmp/namematch-partial --target-dir target/partial-ts
+```
+
+언어는 `convert`와 같이 고릅니다(`--lang`, `sample.toml`의 `lang`, 없으면 파일 확장자). 함수 ID는 `파일.ts:이름`입니다.
+
+## suggest
+
+- **정적 분석**: `frontends/ts/partial_facts.mjs`가 TypeScript 컴파일러로 함수마다 위치, 크기, 매개변수, 부르는 프로젝트 함수, 쓰는 바깥 모듈과 전역, 읽고 쓰는 모듈 상태, 제자리에서 바꾸는 매개변수, 반복문 깊이를 냅니다. 프로젝트 코드는 실행하지 않습니다. 조회는 모두 checker의 심벌이나 파일마다 한 번 만든 표로 하고, 속성 사슬은 쓰기 자리(대입, 바꾸는 메서드의 대상)에서만 뿌리까지 올라갑니다.
+- **옮기는 함수**: 모듈 수준 `function`과 `const`에 묶인 화살표·함수 표현식입니다.
+- **제외 이유**(코드는 Python과 같음):
+  - `io`: `console`, `process`, `require`, `fetch`, `Buffer`, 타이머, `fs`·`net`·`http`·`child_process` 같은 Node 모듈
+  - `nondeterministic`: `Math.random`, `Date`, `performance`, `crypto`, `Intl`, 로캘 메서드(`localeCompare`, `toLocale*`)
+  - `dynamic`: `eval`, `Function`, `globalThis`, `Proxy`, `Reflect`, `import()`, `import.meta`, `arguments`, `this`, `vm`·`module` 모듈
+  - `framework`: 그 밖의 프로젝트 밖 모듈
+  - `state`, `project_class`(Error를 잇는 클래스는 예외로 넘으니 제외하지 않음), `unsupported`, `method`, `async`, `generator`
+  - `variadic`: 나머지 매개변수, 구조 분해 매개변수
+  - `mutates_args`: 정적으로, 또는 실행 시점 비교로 찾은 제자리 변경
+  - `boundary`: 아래 경계 모양에 없는 타입, 규칙이 시그니처를 정하지 못한 함수
+  - `arg_types`: 케이스의 모든 호출이 경계 타입과 맞지 않음
+  - `entry_script`: 진입 파일이 import 때 코드를 실행함
+  - `bundle`: 함께 옮길 함수의 이유가 퍼진 것
+- **프로파일**: 샘플이면 케이스를 격리 안에서 원본 그대로 `node --cpu-prof --cpu-prof-interval=100`으로 돌립니다(`[original] run`이 `node`로 시작해야 함). 함수의 시간은 가장 바깥 프레임과 그 아래 전부입니다(재귀는 한 번만 셈). V8은 함수를 매개변수 목록의 줄·열로 부르므로, 분석 스크립트가 낸 같은 위치로 맞춥니다.
+- **호출 수와 인자 모양**: 같은 케이스를 후보 함수만 감싼 복사본(`partial_link.mjs`의 `watch` 모드)으로 한 번 더 돌립니다. `partial_hooks.mjs`(`node --import`)가 호출 수, 인자 모양, 호출 전후로 달라진 인자를 적습니다. 값은 실행 시점에 확인하고, 한 실행에서 살펴보는 값이 상한을 넘으면 그 뒤 호출은 확인하지 않고 `partly_checked_cases`에 적습니다.
+- **점수**: `함수와 그 아래 시간 - 호출 수 x 경계 1회`. 경계 1회는 `TS_BOUNDARY_SECONDS`(0.6µs)입니다. namematch에서 compare가 잰 값(0.45~0.47µs)을 넉넉히 올렸습니다.
+
+## 경계
+
+| TypeScript | Rust | 넘지 않는 값(원본으로 되돌아감) |
+|---|---|---|
+| `number` | `f64` | 없음. -0, NaN, ±Infinity, 2^53 밖 정수, 비정규 수까지 비트 그대로 |
+| `string` | `String`(인자는 `&str`) | 짝 없는 대리 문자(`surrogate`) |
+| `boolean` | `bool` | |
+| `T \| null` | `Option<T>`(None은 `null`) | |
+| `T \| undefined`, `x?: T` | `Option<T>`(None은 `undefined`, 선택 속성은 없음) | |
+| `T[]` | `Vec<T>`(인자는 `&[T]`) | 구멍, 하위 클래스, 프록시 |
+| 선언된 `interface`, 객체 `type` | core의 구조체(선언 순서) | 다른 프로토타입, 프록시, 선언에 없는 속성, getter·숨은·심벌 속성, 빠진 필수 속성 |
+| `Map<string, T>` | `IndexMap<String, T>`(삽입 순서) | 하위 클래스, 프록시, 문자열이 아닌 키 |
+
+- **number를 정수와 실수로 나누지 않는 이유**: JavaScript의 수 타입은 하나이고, 지금 core 규칙도 TS의 `number`를 언제나 `f64`로 씁니다. 값만 보고 `1`과 `1.0`을 가를 근거가 없고, 2^53 밖 정수는 JS에서도 이미 근삿값이라 정수로 바꾸면 오히려 값이 달라집니다.
+- **객체와 배열은 새로 만들어 돌려줍니다**: core가 돌려준 객체의 속성은 선언 순서로 들어갑니다. 원본이 다른 순서로 객체를 만들면(`{ label, x }`, 만든 뒤에 선택 속성을 더하는 코드) `Object.keys`나 `JSON.stringify`에 차이가 보입니다. 이때 케이스와 함수 대조가 다름으로 잡아 실패로 닫습니다(`edge`의 `order` 케이스). 원본이 인자를 그대로 돌려주는 경우의 객체 동일성(`===`)도 지켜지지 않습니다.
+- **숫자 키 Map은 넘지 않습니다**: core 규칙이 `Map<number, T>`에 Rust 타입을 정하지 않습니다(`f64` 키는 `Hash`가 없음). 그런 함수는 `suggest`가 이유와 함께 뺍니다.
+- **예외**: core가 `Exception`을 돌려주면 애드온이 `[1, [name, message]]`로 답하고, 스텁이 원본을 실행해 원본의 예외를 던집니다. 이름이나 메시지가 원본과 다르면 core 실패입니다.
+- 그 밖의 타입(클래스 인스턴스, 튜플, `Record`, 다른 유니온, 함수, `Set`, 리터럴 타입, `any`, `unknown`)은 경계를 넘지 않습니다.
+
+값은 napi의 변환 대신 원시 N-API 호출로 읽고 만듭니다(`src/partial/ts/bind/conv.rs`). napi의 변환은 문자열을 UTF-8로 읽어 짝 없는 대리 문자를 U+FFFD로 바꾸고, 선언된 타입에 아무 객체나 받고, getter와 프록시 트랩을 실행하기 때문입니다.
+
+## bind 크레이트
+
+- `Cargo.toml`: `napi =3.17.0`(`default-features = false`, `napi6`), `napi-derive =3.8.0`, 빌드 의존성 `napi-build =2.7.0`, `overflow-checks = true`.
+- `Cargo.lock`: 규칙의 템플릿(`src/partial/ts/bind/Cargo.lock`, 패키지 48개와 체크섬)입니다. `compare`가 `cargo fetch --locked`로 내려받고 격리 안에서 `cargo build --release --frozen`으로 빌드합니다.
+- `build.rs`: napi-build의 링크 설정 한 줄입니다. 빌드 때 실행되는 코드라 다른 파일처럼 바이트 비교한 뒤, 템플릿의 SHA-256(`BUILD_RS_SHA256`)과도 대조합니다.
+- `src/conv.rs`: 고정 변환입니다. `src/lib.rs`: 함수마다 `fN` 래퍼(인자 읽기, core 호출, 답 만들기)와 모듈 등록(`napi-derive`의 `module_exports`)입니다. `unsafe`는 이 두 파일에만 있고 core는 `#![forbid(unsafe_code)]`입니다.
+- 애드온의 답은 `[0, 값]`, `[1, [이름, 메시지]]`(core 예외), `[2, 이유]`(넘지 않은 값: `type`, `surrogate`, 바인딩 자체 실패 `bind`), `[3, 메시지]`(패닉)입니다. 패닉 메시지는 출력하지 않습니다.
+
+## 연결 코드
+
+`frontends/ts/partial_link.mjs`가 원본 복사본(`ts/`)을 고칩니다.
+
+- 고른 함수의 선언, 타입 매개변수, 매개변수, 반환 타입은 그대로 두고 본문만 애드온 호출로 바꿉니다. 원래 본문은 같은 시그니처의 `__rustport_orig_<이름>`으로 파일 끝에 둡니다.
+- 모듈의 첫 문장이 `__rustport_link.cjs`를 엽니다. Node가 그 파일을 ES 모듈로 실행하면 `import`, CommonJS면 `require`입니다(`.mts`/`.cts`, 가장 가까운 `package.json`의 `type`, 없으면 구문으로 판단). tsc용 타입 선언 `__rustport_link.d.cts`도 함께 둡니다.
+- **전역 묶기**: `__rustport_link.cjs`는 처음 로드될 때 `Object.prototype`, `Array.prototype`, `Map`, `Map.prototype.forEach/set/size`, `Object.getOwnPropertyDescriptor`, `util.types.isProxy`를 잡아 애드온의 `init`에 넘기고(Node 환경별 instance data), 그 뒤로는 전역을 찾지 않습니다. 프로그램이 이 전역들과 `JSON.stringify`, `Array.isArray`, `Reflect.apply`를 바꿔도 결과가 같은지 `tests/fixtures/ts/edge`의 `tamper` 케이스로 확인합니다. 연결 코드보다 먼저 평가되는 모듈이 전역을 바꾸는 경우는 막지 못합니다.
+- **판정**: 스텁은 애드온 답이 값이 아니면 원본을 실행합니다. rustport가 지켜보는 실행(`compare`의 케이스, 함수 대조)에서만 이유를 세고, 호출마다 core 실패를 판정합니다. 원본은 값을 냈는데 core가 예외나 패닉을 낸 경우, 예외 이름이나 메시지가 다른 경우, `bind`가 core 실패입니다. `type`과 `surrogate`는 core에 닿지 않은 호출로 따로 셉니다.
+- `compare`는 폴더의 `ts/`를 실행하지 않고, 샘플 원본에서 다시 연결하고 빌드한 애드온을 `rustport.node`로 옆에 둡니다.
+- tsc로 컴파일하는 프로젝트는 tsc 출력 폴더에 `__rustport_link.cjs`와 `rustport.node`를 함께 두면 됩니다. namematch에서 원본과 연결된 복사본의 tsc 오류가 같고(@types/node가 없어 생기는 12개), 컴파일한 JS가 케이스 4개에서 같은 출력을 내는 것을 확인했습니다.
+
+## compare --partial
+
+Python과 같은 판정입니다.
+
+- 케이스를 연결된 복사본으로 돌립니다(`node --import=partial_hooks.mjs?mode=run`). 판정 기록은 `process.on("exit")`에서 쓰므로, 시그널이나 `process.abort()`로 끝난 케이스는 기록이 없어 실패로 닫습니다.
+- 고른 함수만 감싼 복사본(`capture`)으로 케이스가 준 인자와 결과를 적고, 호출 전후로 인자가 달라졌으면 실패로 셉니다.
+- `frontends/ts/partial_calls.mjs`가 기록된 호출마다 원본, 연결된 함수, core 단독을 돌려 비교하고 시간을 잽니다. 원본을 잴 때는 원본이 부르는 다른 고른 함수도 원본으로 돌게 해, 원본 시간에 Rust가 섞이지 않게 합니다. 마지막으로 애드온의 고정 함수 `rustportEcho`를 스텁 모양으로 감싸 경계 1회를 잽니다(보고서의 `boundary_us`).
+
+## 샘플 namematch
+
+`samples/ts/namematch`는 제품명 목록에서 오타가 섞인 검색어와 가장 가까운 이름을 찾는 CLI입니다.
+
+- `minihttp.ts`(Express를 흉내 낸 라우터, `HttpError`), `handlers.ts`(요청 해석과 응답), `store.ts`(파일 읽기·쓰기, 이름 생성), `main.ts`(인자)가 바깥층입니다.
+- `matchcore.ts`가 계산 핵심입니다: `fold`, UTF-16 단위 편집 거리 `distance`, `similarity`, `rank`, `matchAll`, `summarize`.
+- 케이스 14개: 기본, stdin 목록, 한 검색어, 한글과 이모지, 결과 파일, 문턱 미달, 반복 검색어, 일치 없음, limit 0·2.5(core의 `RangeError`), 숫자 아닌 limit, 없는 파일, 사용 오류, 이름 2500개를 만드는 벤치입니다.
+- `reference-partial/`: `matchAll`, `rank`, `summarize`를 고르고(함께 옮길 함수 `distance`, `fold`, `similarity`), 손으로 쓴 core `matchcore.rs`를 둡니다.
+
+서버(2 vCPU)에서 reference로 잰 값: 14/14 통과, 함수 대조 차이 0, core 실패 0, 되돌아간 호출 `exception 3`, 경계 1회 0.47µs. 벤치 케이스는 원본 473.5ms, 부분 변환 225.0ms입니다. 호출당 `matchAll` 2.9배, `rank` 3.0배 빨라졌습니다. `summarize`는 원본이 짧은 반복문(0.3µs)이라, 인자의 Match 객체 약 60개를 값 성질까지 확인하며 읽는 비용(96.5µs) 때문에 느려집니다. `suggest`도 이 함수를 6위로 둡니다. 샘플에 넣은 것은 Map, 객체, 선택 속성, `null` 경계를 실제로 지나게 하려는 것입니다. `suggest`의 상위 3개는 `matchAll`, `rank`, `distance`입니다.
+
+## 시간 상한 시험
+
+`tests/partial_ts.rs`가 n=2000과 4000의 최악 모양으로 새 조회를 잽니다. 두 배의 n이 네 배 시간 안이어야 하고, 한 번에 60초(suggest는 120초) 안이어야 합니다. 모양은 다음과 같습니다.
+
+- 호출 사슬 n
+- 같은 이름 메서드를 가진 클래스 n개
+- 저마다 interface를 매개변수로 받는 함수 n개(경계 모양 조회)
+- 매개변수를 n번 바꾸는 함수
+- 화살표 함수 n개
+- 한 모듈에서 함수 2n개 연결하기
+
+`tests/fixtures/ts/edge`의 `many` 케이스는 숫자 2000개 배열로 2000번 부르는 호출을 기록기가 상한 안에서 확인하는지 봅니다. 프로파일 트리는 깊이 20000의 재귀로 단위 시험합니다.
