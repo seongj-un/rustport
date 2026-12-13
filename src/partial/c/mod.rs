@@ -7,7 +7,9 @@
 //! chosen function keeps its signature and calls Rust, the original body
 //! stays beside it under another name ([`link`]).
 
+pub mod bind;
 pub mod facts;
+pub mod link;
 pub mod profile;
 pub mod shape;
 pub mod suggest;
