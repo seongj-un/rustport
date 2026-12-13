@@ -14,12 +14,18 @@
 // went back and hid it). A call whose original changed an argument in
 // place fails (`args_changed`: the core would change a copy). Then each
 // side is timed for about <bench seconds>, and `rustportEcho` once more,
-// as one crossing of the boundary (`boundary_us`). Prints one JSON
-// document; nothing else goes to stdout: what the project writes there
-// (a module printing when it is imported, a function logging) goes to
-// stderr. Output written straight to file descriptor 1 is not caught.
+// as one crossing of the boundary (`boundary_us`). Writes one JSON
+// document to `calls-report.json` in the working folder, which must not
+// exist yet; rustport reads that file and never stdout (issue #99): the
+// core runs in this process and could print a report of its own, but the
+// partial core check leaves it no way to make a file. `calls.json` holds
+// the original's answers, so it is removed as soon as it is read, before
+// the project or the core loads (Argus, PR #100: a core that could read it
+// answered with the recorded results). What the project
+// writes to stdout (a module printing when it is imported, a function
+// logging) goes to stderr, where a failed comparison shows it.
 
-import { readFileSync } from "node:fs";
+import { readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -35,10 +41,11 @@ if (!linked || !callsFile || !(benchSeconds > 0)) {
 }
 const SHOWN = 3;
 
-// stdout's own write, taken before any project code runs; from here on
-// `process.stdout.write` (and so `console.log`) writes to stderr. The
-// report goes out through the kept write, whatever the project replaced.
-const stdoutWrite = process.stdout.write.bind(process.stdout);
+// The report's file and its writer, taken before any project code runs.
+const REPORT = "calls-report.json";
+const writeReport = writeFileSync;
+// From here on `process.stdout.write` (and so `console.log`) writes to
+// stderr.
 const stderrWrite = process.stderr.write.bind(process.stderr);
 Object.defineProperty(process.stdout, "write", {
   value: (...args) => stderrWrite(...args),
@@ -50,6 +57,9 @@ Object.defineProperty(process.stdout, "write", {
 const judge = { fallbacks: {}, core_failed: {} };
 Object.defineProperty(globalThis, Symbol.for("rustport.judge"), { value: judge, enumerable: false });
 const input = JSON.parse(readFileSync(callsFile, "utf8"));
+// Gone before any project code or the core runs; a failure ends the
+// comparison with no report.
+unlinkSync(callsFile);
 const require = createRequire(path.join(linked, "__rustport_link.cjs"));
 const link = require("./__rustport_link.cjs");
 
@@ -249,4 +259,6 @@ const stub = (x) => {
 time(stub, [[1]], 0.05);
 const boundaryUs = time(stub, [[1], [2.5], [-0]], Math.min(benchSeconds, 0.3));
 
-stdoutWrite(JSONStringify({ functions, boundary_us: boundaryUs }) + "\n");
+// `wx`: a file already there (made by anything that ran before) fails the
+// comparison instead of being taken as the report.
+writeReport(REPORT, JSONStringify({ functions, boundary_us: boundaryUs }) + "\n", { flag: "wx" });

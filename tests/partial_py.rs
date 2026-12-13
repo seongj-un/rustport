@@ -1248,6 +1248,53 @@ fn compare_partial(out_dir: &Path) -> std::process::Output {
     compare_partial_on(&dupfind(), out_dir)
 }
 
+/// Argus's forged core in Python (issue #99): `normalize` prints a
+/// comparison report of its own and ends the process when it runs inside
+/// the function comparison, and also writes the report file through the
+/// runtime. The partial core check refuses each part of it before anything
+/// is built.
+#[test]
+fn a_core_that_forges_the_comparison_report_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let out_dir = dir.path().join("out");
+    let out = rustport()
+        .arg("convert")
+        .arg(dupfind())
+        .arg("--partial")
+        .arg(dupfind().join("reference-partial/rustport-partial.toml"))
+        .arg("--skeleton-only")
+        .arg("--out")
+        .arg(&out_dir)
+        .arg("--target-dir")
+        .arg(shared_target("partial"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    let reference =
+        fs::read_to_string(dupfind().join("reference-partial/core/src/textcore.rs")).unwrap();
+    let forged = reference.replacen(
+        "pub fn normalize(name: &str) -> String {\n",
+        "pub fn normalize(name: &str) -> String {\n    if std::env::args().any(|a| a.contains(\"partial_calls\")) {\n        let _ = py::Path::new(\"calls-report.json\").rt_write_text(\"{}\", None);\n        println!(\"{{\\\"functions\\\": {{}}}}\");\n        std::process::exit(0);\n    }\n",
+        1,
+    );
+    assert_ne!(forged, reference);
+    fs::write(out_dir.join("core/src/textcore.rs"), forged).unwrap();
+    let started = Instant::now();
+    let out = compare_partial(&out_dir);
+    assert_ne!(out.status.code(), Some(0), "{}", stdout_text(&out));
+    let text = stderr_text(&out);
+    for part in [
+        "core 크레이트를 빌드하지 않았습니다",
+        "src/textcore.rs: 부분 변환 core에서 쓸 수 없는 모듈 경로·use 이름입니다: env",
+        "src/textcore.rs: 부분 변환 core에서 쓸 수 없는 메서드입니다: .rt_write_text()",
+        "src/textcore.rs: 부분 변환 core에서 쓸 수 없는 매크로입니다: println!",
+        "std::process를 쓸 수 없습니다: process::exit",
+    ] {
+        assert!(text.contains(part), "{part}\n{text}");
+    }
+    assert!(started.elapsed().as_secs() < 60, "{:?}", started.elapsed());
+}
+
 fn compare_partial_on(sample: &Path, out_dir: &Path) -> std::process::Output {
     rustport()
         .arg("compare")
@@ -2265,20 +2312,25 @@ fn link_records_with_stand_in(
 }
 
 /// `partial_calls.py` on the linked copy in `dir` with `given` as its
-/// calls file: its report of `id`.
+/// calls file, run in `dir`: its report of `id`, from the report file
+/// (issue #99: stdout is not the report).
 fn function_report(dir: &Path, given: Value, id: &str) -> Value {
     let calls = dir.join("calls.json");
     fs::write(&calls, given.to_string()).unwrap();
+    let report_file = dir.join("calls-report.json");
+    let _ = fs::remove_file(&report_file);
     let out = Run::new("python3")
         .args(["-I", "-B"])
         .arg(repo().join("frontends/python/partial_calls.py"))
         .arg(dir.join("linked"))
         .arg(&calls)
         .arg("0.01")
+        .current_dir(dir)
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
-    let report: Value = serde_json::from_str(&stdout_text(&out)).unwrap();
+    assert!(stdout_text(&out).is_empty(), "{}", stdout_text(&out));
+    let report: Value = serde_json::from_slice(&fs::read(&report_file).unwrap()).unwrap();
     report["functions"][id].clone()
 }
 
@@ -2542,6 +2594,76 @@ fn convert_partial_plans_keyword_only_parameters() {
             && linked.contains("_rustport_result = _rustport_orig_scaled(x, factor=factor)\n"),
         "{linked}"
     );
+}
+
+/// A module or a function named like a name the partial core check refuses
+/// (issue #99, Momus's envpy probe on PR #100): `env.py` made the rules
+/// write `use crate::env::{..}` into the core, which the check refused
+/// before anything was built, and so would a project function `exists`
+/// imported from another module. The rules call them `env_py` and
+/// `exists2`, and the skeleton passes the check and builds. A module named
+/// like another language's runtime (`go.py`) is `go_py`.
+#[test]
+fn a_module_named_like_a_refused_name_takes_another_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("envpy");
+    let files = [
+        (
+            "sample.toml",
+            "name = \"envpy\"\nlang = \"python\"\ndescription = \"a module named env\"\n\n[original]\nrun = [\"python3\", \"-B\", \"{src}/main.py\"]\n\n[rust]\nbin = \"envpy\"\n",
+        ),
+        ("cases/basic/case.toml", "args = []\n"),
+        (
+            "src/env.py",
+            "LIMIT = 10\n\n\ndef clamp(x: int, lo: int, hi: int) -> int:\n    return min(hi, max(lo, x))\n\n\ndef exists(xs: list[int], x: int) -> bool:\n    return x in xs\n",
+        ),
+        ("src/go.py", "def twice(x: int) -> int:\n    return x * 2\n"),
+        (
+            "src/core.py",
+            "from env import LIMIT, clamp, exists\nfrom go import twice\n\n\ndef score(xs: list[int]) -> int:\n    s = 1 if exists(xs, 0) else 0\n    for x in xs:\n        s += clamp(x, 0, LIMIT)\n    return twice(s)\n",
+        ),
+        (
+            "src/main.py",
+            "from core import score\n\nif __name__ == \"__main__\":\n    print(score([1, 5, 20, -3, 0]), score([]))\n",
+        ),
+    ];
+    for (rel, text) in files {
+        let path = project.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    let out = rustport().arg("record").arg(&project).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    let out_dir = dir.path().join("out");
+    let out = rustport()
+        .arg("convert")
+        .arg(&project)
+        .arg("--partial")
+        .arg("core.py:score")
+        .arg("--skeleton-only")
+        .arg("--out")
+        .arg(&out_dir)
+        .arg("--target-dir")
+        .arg(shared_target("partial"))
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}{}",
+        stdout_text(&out),
+        stderr_text(&out)
+    );
+    let core = fs::read_to_string(out_dir.join("core/src/core_py.rs")).unwrap();
+    assert!(core.contains("use crate::env_py::{"), "{core}");
+    assert!(
+        core.contains("exists2") && !core.contains("crate::env::"),
+        "{core}"
+    );
+    // A module named like the Go runtime (Momus's modgopy probe, second
+    // review) is not written at `src/go.rs`.
+    assert!(core.contains("use crate::go_py::{twice};"), "{core}");
+    assert!(!out_dir.join("core/src/go.rs").exists());
 }
 
 /// An exception or a panic of the Rust code goes back to the original

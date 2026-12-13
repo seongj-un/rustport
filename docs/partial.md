@@ -129,12 +129,13 @@ target/debug/rustport compare samples/python/dupfind --partial /tmp/dupfind-part
 
 1. 폴더의 계획을 읽고 모양을 검사합니다(식별자, `partial_core::` 경로, 파일마다 정해진 확장 이름, 경계 타입).
 2. 같은 선택으로 샘플에서 계획을 다시 만들어, 폴더의 계획과 같아야 합니다. 다르면 빌드하지 않고 멈춥니다.
-3. core를 전체 변환과 같은 규칙으로 검사합니다(`fs`, `process`, 허용 목록 밖 의존성 거절, unsafe 0개, `#![forbid(unsafe_code)]`). 레코드 구조체는 계획과 대조합니다. 구조체가 모두 있고, 필드가 계획과 같은 이름만 있고, 필드마다 타입이 계획의 경계 타입과 같아야 합니다(`Point`와 `crate::depots::Point`처럼 같은 타입을 다르게 쓴 것은 같음). 다르면 빌드하지 않고 레코드와 필드, 두 타입을 적고 멈춥니다. 되돌아감이 core 잘못을 감추는 입구이므로 실패로 닫습니다(PR #84의 결정). 모듈 파일마다 한 번 읽습니다. bind는 계획으로 템플릿을 다시 만들어 바이트 단위로 대조합니다.
+3. core를 부분 변환 core 규칙(아래 "core가 닿지 않는 것")으로 검사합니다. 전체 변환 규칙(`fs`, 허용 목록 밖 의존성 거절, unsafe 0개, `#![forbid(unsafe_code)]`)에 더해 프로세스, 환경, 표준 입출력, 파일에 닿는 이름을 거절합니다. 레코드 구조체는 계획과 대조합니다. 구조체가 모두 있고, 필드가 계획과 같은 이름만 있고, 필드마다 타입이 계획의 경계 타입과 같아야 합니다(`Point`와 `crate::depots::Point`처럼 같은 타입을 다르게 쓴 것은 같음). 다르면 빌드하지 않고 레코드와 필드, 두 타입을 적고 멈춥니다. 되돌아감이 core 잘못을 감추는 입구이므로 실패로 닫습니다(PR #84의 결정). 모듈 파일마다 한 번 읽습니다. bind는 계획으로 템플릿을 다시 만들어 바이트 단위로 대조합니다.
 4. bind의 `Cargo.lock`은 규칙의 템플릿(`src/partial/bind_py/Cargo.lock`)입니다. bind와 core의 규칙 의존성(pyo3와 그 build script·proc-macro 의존성 포함)을 버전과 검사합(checksum)까지 고정하고, 3번의 바이트 대조에 들어갑니다. 실행할 때마다 다시 만들지 않으므로 pyo3의 하위 의존성이 그때그때 바뀌지 않습니다(issue #86). 내려받기(`cargo fetch --locked`)는 격리 밖에서 하고(크레이트 코드는 실행하지 않음), `cargo build --release --frozen`은 격리 안에서 합니다. core의 `Cargo.toml`이 규칙과 다른 의존성을 적으면 잠금 파일과 맞지 않아 내려받기에서 멈춥니다. 템플릿은 bind의 `Cargo.toml`이나 core의 규칙 의존성을 바꿀 때 `convert --partial`이 쓴 bind 폴더에서 `cargo generate-lockfile`로 다시 만듭니다.
 5. 샘플의 `src/`를 새로 복사해 연결 코드를 넣고 확장 모듈을 둡니다. 폴더의 `python/`은 쓰지 않습니다.
 6. 세 가지로 판정합니다.
    - **케이스**: 연결된 프로그램을 케이스마다 실행해 `expected/`와 비교합니다. 케이스마다 원본으로 되돌아간 호출을 함수별, 이유별로 셉니다. 연결 코드가 판정한 `core_failed`가 하나라도 있으면 출력이 같아도 실패입니다. 출력이 같은 것은 원본이 대신 답했기 때문입니다. `type`으로 되돌아간 호출은 "경계 타입 불일치: core에 닿지 않음"으로 따로 보여 줍니다.
    - **함수 대조**: 원본을 `partial_hooks.py capture`로 실행해 고른 함수의 인자와 결과(또는 예외)를 함수마다 200개까지 기록하고, 같은 인자로 두 가지를 비교합니다(`partial_calls.py`, 케이스와 같은 `original_jail` 격리 안, 제한 600초). 기록할 수 없는 값(파일 객체 등)은 `unusable`로 셉니다.
+     - 보고서는 작업 폴더의 `calls-report.json` 파일로만 받습니다(issue #99). 표준 출력은 읽지 않고, 파일이 없거나 읽을 수 없으면 종료 코드와 상관없이 실패입니다. 대조는 이 파일이 이미 있으면 만들지 않고 실패합니다(`O_EXCL`).
      - 연결된 함수 대 원본: 프로그램이 부르는 그대로입니다. 예외는 클래스(모듈과 정규 이름), `str()`, `args`까지 같아야 합니다. 원본으로 되돌아간 호출은 이유별로 `fallbacks`에 셉니다. 진입 스크립트에 정의한 클래스는 기록할 때 `__main__`이 아니라 스크립트의 모듈 이름(`main.BadInput`)으로 적으므로, 대조가 그 스크립트를 import해 얻는 이름과 같습니다.
      - core 판정: 연결된 함수를 부를 때 연결 코드가 판정한 것(위 "경계")과, 같은 인자로 core를 직접 부른 답을 원본과 비교한 것을 합칩니다. core 직접 호출은 상태 0의 값도 원본 결과와 비교하므로(`value`), 같은 인자의 두 번째 호출에 다른 값을 내는 상태 core도 잡힙니다. 둘 중 하나라도 실패인 호출을 한 번만 `core_failed`로 세고, 종류별 수(`core_failed_kinds`)와 인자(`core_failed_shown`)를 보여 줍니다. 5B에서 모델에게 돌려줄 자리입니다.
      - core 직접 호출이 i64 밖 `int`로 되돌아간 호출은 `core_int_range`로 따로 세고 인자를 보여 줍니다. 그중 인자와 원본 결과가 모두 i64 안인 호출은 core가 계산할 수 있었던 값이므로 `core_failed`(`int-range`)입니다. 인자나 결과가 이미 i64 밖이면 표시만 합니다.
@@ -143,7 +144,37 @@ target/debug/rustport compare samples/python/dupfind --partial /tmp/dupfind-part
      - 함수 대조 차이는 `different`, `core_failed`, `args_changed`의 합에 `error`인 함수를 하나씩 더한 것입니다. 모든 호출이 `type`으로 되돌아간 함수는 core를 쓰지 않았지만 core 잘못이 아니므로 실패로 세지 않습니다. `suggest`가 `arg_types`로 미리 뺍니다.
    - **기록이 없으면 실패**: 연결 코드의 판정 기록과 capture 기록은 프로그램이 끝날 때(`atexit`) 파일로 씁니다. 원본이 `atexit` 없이 끝나면(`os._exit`, 시그널, `exec`) 기록이 남지 않고, 빈 기록은 "되돌아간 호출 없음"과 구별되지 않습니다. 그래서 판정 기록이 없거나 읽을 수 없는 케이스는 출력이 같아도 "판정하지 못함"으로 실패합니다(`judged: false`). capture 기록을 남기지 못한 케이스(`unrecorded_cases`)가 있거나, 기록된 호출이 하나도 없는 고른 함수(`unchecked_functions`)가 있으면 함수 대조도 실패입니다. 판정할 때마다 파일에 덧붙이지는 않습니다. 되돌아가는 호출마다 파일을 쓰면 뜨거운 반복문에서 느려지고 파일 크기를 묶기 어렵기 때문이고, 기록이 없을 때 실패로 닫으므로 통과로 새지 않습니다. `os._exit`로 끝나는 프로그램은 끝을 `sys.exit`로 바꾸어야 부분 변환을 확인할 수 있습니다.
    - **시간**: 케이스마다 원본과 부분 변환의 실행 시간, 함수마다 호출당 시간(원본, Rust, 배수)입니다. 원본도 부분 변환과 같은 감싸기(`partial_hooks.py run`) 아래에서 잽니다. 감싸기의 고정 비용(import, 기록 쓰기)이 양쪽에 똑같이 들어가므로, 케이스 시간의 차이는 연결 코드와 확장 모듈과 core에서 생긴 것입니다(issue #92 이전에는 부분 변환 쪽에만 들어가 케이스마다 약 6ms 느리게 보였음).
-7. 보고서는 표준 출력과 `<폴더>/rustport-partial-report.json`입니다. 원본으로 되돌아간 호출은 케이스 합계를 이유별로 `fallback_reasons`에 적습니다(예: `{"exception": 2, "int-range": 1, "type": 5}`). 연결 코드가 판정한 core 실패는 케이스 합계를 종류별로 `core_failed`에 적습니다. 모든 케이스가 통과하고(core 실패 0, 판정 기록 있음 포함) 함수 대조 차이가 0이며, 기록하지 못한 케이스와 기록된 호출이 없는 고른 함수가 없으면 종료 코드 0입니다.
+7. 보고서는 표준 출력과 `<폴더>/rustport-partial-report.json`입니다(rustport 자신의 보고서이고, 위 함수 대조 보고서와 다릅니다). 원본으로 되돌아간 호출은 케이스 합계를 이유별로 `fallback_reasons`에 적습니다(예: `{"exception": 2, "int-range": 1, "type": 5}`). 연결 코드가 판정한 core 실패는 케이스 합계를 종류별로 `core_failed`에 적습니다. 모든 케이스가 통과하고(core 실패 0, 판정 기록 있음 포함) 함수 대조 차이가 0이며, 기록하지 못한 케이스와 기록된 호출이 없는 고른 함수가 없으면 종료 코드 0입니다.
+
+## core가 닿지 않는 것(issue #99)
+
+core는 원본 프로세스 안에서 돕니다. 케이스 실행, capture, 함수 대조가 모두 그렇습니다. 그래서 core가 그 프로세스의 출력이나 끝을 마음대로 하면 판정을 바꿀 수 있습니다. PR #98 리뷰에서 Argus가 이를 재현했습니다. namematch reference core의 `fold`에 "함수 대조 중이면 `println!`으로 가짜 보고서를 내고 `std::process::exit(0)`"을 넣었더니 `compare --partial`이 "호출 777개 중 같음 777"로 통과했습니다. 5B의 수락 조건이 compare 통과이므로 모델이 직접 닿는 길입니다. 두 겹으로 막습니다.
+
+1. **보고서는 파일로만 받습니다.**
+   - 함수 대조(`partial_calls.py`, `partial_calls.mjs`)는 보고서를 작업 폴더의 `calls-report.json`에 씁니다. 파일이 이미 있으면 실패합니다(`O_EXCL`, `wx`).
+   - rustport는 그 파일만 읽습니다. 표준 출력은 읽지 않고, 파일이 없거나 읽을 수 없으면 종료 코드와 상관없이 실패입니다. 가짜 보고서를 표준 출력에 내고 0으로 끝내면 파일이 없으므로 실패합니다.
+   - 판정 기록(`run`, `capture`)은 처음부터 파일이고, 없으면 실패로 닫습니다.
+   - **파일 이름은 숨기지 않습니다.** 이름은 정해져 있고 argv나 환경 변수로 넘기지 않습니다. 이름을 알아도 core가 파일을 만들 길이 없기 때문입니다(2번). 파일을 쓸 수 있는 core라면 대조 입력(`calls.json`)도 읽을 수 있으므로, 이름을 그 안에 숨겨도 막는 것이 없습니다.
+   - **대조 입력은 읽자마자 지웁니다**(PR #100 Argus 권장 1). `calls.json`에는 호출마다 원본의 답이 있습니다. 대조 스크립트는 이 파일을 읽은 직후, 프로젝트 코드와 core를 불러오기 전에 지웁니다. 지우지 못하면 보고서 없이 끝나므로 실패입니다. 그래서 core가 어떤 읽기 수단을 얻어도 기록된 답에는 닿지 못합니다. 시험 `the_comparison_input_is_gone_before_the_project_loads`가 두 언어에서, 프로젝트 모듈(Python)과 연결 helper(TS)가 불러올 때 이 파일을 열 수 없는지 봅니다.
+2. **부분 변환 core 규칙**(`crate_check::Origin::PartialCore(CoreRuntime)`, `convert --partial`과 `compare --partial`이 빌드 전에 검사): 전체 변환 규칙(`fs`, 의존성 허용 목록, unsafe 0개)에 더해, 런타임 파일 밖에서 다음을 거절합니다.
+   - `std::process`의 모든 항목(전체 변환은 `exit`, `abort`, `ExitCode`를 허용)
+   - 경로, `use`, 메서드 호출로 쓴 이름
+     - 모든 언어(`PARTIAL_REFUSED_STD`): `env`, `stdout`, `stderr`, `stdin`, 그리고 `Path`가 파일 시스템에 묻는 메서드 `exists`, `try_exists`, `is_file`, `is_dir`, `is_symlink`, `metadata`, `symlink_metadata`, `read_dir`, `read_link`, `canonicalize`(PR #100 Argus 참고 1: 파일 내용은 못 읽어도 `calls.json`이 있는지로 함수 대조 중인지 알 수 있음)
+     - 계획한 언어의 런타임에서 프로세스·환경·표준 입출력·파일에 닿는 함수(`CoreRuntime::refused_names`): TS `js::console_log`, `js::exit`, `js::argv` 등, Python `py::print`, `py::sys`, `py::argparse`, `read_text` 등, C `fopen`, `fread`, `printf`, `args` 등, Go `os::getenv`, `os::args`, `os::read_file` 등
+     - `rt_`로 시작하는 이름(런타임의 파일 쓰기, issue #19)
+     - 필드(`.stdout`), 지역 변수, core 자신의 함수를 그냥 부르는 것은 거절하지 않습니다.
+   - 매크로 `print!`, `println!`, `eprint!`, `eprintln!`, `dbg!`, `env!`, `option_env!`, `asm!`, `global_asm!`, `naked_asm!`, `macro_rules!`(본문에서 `$m::$f`처럼 경로를 만들 수 있음)
+   - glob import(`use ...::*`, 이름을 쓰지 않고 `stdout`을 들여옴)
+   - 속성 `no_mangle`, `export_name`, `link_section`, `link_name`, `link`
+   - 런타임 파일은 검사하지 않으므로, 계획한 언어의 것(TS `src/js.rs`, Python `src/py.rs`와 `src/py/*.rs`)만 둘 수 있고 rustport의 런타임과 바이트 단위로 같아야 합니다. 다른 언어의 런타임 파일은 그대로 넣어도 거절합니다. PR #100에서 Argus가 TS core에 C 런타임(`src/c.rs`)을 그대로 넣고 `fopen`·`fread`로 `calls.json`의 기록된 답을 읽어 돌려주자, 틀린 core가 함수 대조를 "같음 7"로 통과했습니다. TS 목록에는 C 함수 이름이 없기 때문입니다.
+   - 패닉은 지금처럼 bind가 잡습니다. 무한 재귀(스택 넘침)나 무한 반복으로 프로세스가 죽거나 시간을 넘기면 보고서나 기록이 없으므로 실패입니다.
+   - 시험 `a_partial_core_reaches_no_runtime_io`가 TS·Python·C·Go 런타임 소스를 하나씩 읽어, 프로세스·환경·표준 입출력·파일에 직접 또는 같은 런타임의 다른 함수를 거쳐 닿는 공개 함수를 모두 찾습니다. 그 함수가 그 런타임의 core에서 이름이나 모듈로 거절되지 않으면 실패합니다. 런타임이 정적 변수에만 쓰는 함수(`js::set_exit_code`)는 이 시험이 보지 못하므로, 목록과 따로 둔 거절 사례 시험으로 붙잡습니다. 직접 닿음은 `fs`·`env`·`process` 경로와 그 다른 이름(Go 런타임의 `use std::fs as sfs`), `File::open`·`create`·`options`, `OpenOptions`, 표준 스트림, 출력 매크로, 경로의 파일 조회로 봅니다(PR #100 Argus 2차 참고 2: 전에는 `fs`라는 단어만 봐서, Go 런타임의 `os::open`·`os::read_file`을 거절 목록에서 빼도 시험이 실패하지 않았습니다). 예외는 `TextIO`의 읽기·쓰기 메서드입니다. 파일이나 표준 스트림에 연결된 `TextIO`는 거절된 함수(`open`, `rt_open_write`, `stdin` 등)로만 만들 수 있고, `from_text`는 메모리에서 만듭니다.
+   - 규칙이 쓰는 이름은 이 검사에 걸리지 않습니다(PR #100 Momus 권장 1). 최상위 `env.ts`가 있으면 규칙이 core에 `use crate::env::{..}`를 써서, 모델이 고칠 수 없는 줄 때문에 변환이 첫 단계에서 멈췄습니다. 이제 모듈과 모듈 수준 항목(함수, 상수)의 이름이 그 언어의 거절 이름이나 거절 매크로 이름과 같으면 규칙이 다른 이름을 붙입니다(`CoreRuntime::reserves`). 모듈은 `env_ts`·`env_py`, 함수는 `exists2`처럼 됩니다. 전체 변환도 같은 이름을 써서, 한 프로젝트의 이름이 변환 방식에 따라 달라지지 않습니다. 녹화된 샘플에는 이런 이름이 없어 녹화가 그대로입니다. 클래스 메서드 이름(`self.open()` 등)은 바꾸지 않으므로, 그런 메서드를 부르는 함수는 여전히 거절됩니다.
+   - 네 언어의 런타임 모듈 이름(`js`, `py`, `c`, `go`)도 네 생성기 모두에서 예약합니다(PR #100 Momus 2차 권장 1). crate check는 런타임 파일을 경로로만 알아보므로, 프로젝트 모듈 `c.ts`가 `src/c.rs`에 쓰이면 부분 변환에서는 다른 언어의 런타임 파일로 거절됐고, 전체 변환에서는 런타임 파일로 취급돼 `std::fs` 거절이 꺼졌습니다. 이제 `c.ts`는 `c_ts`, `go.py`는 `go_py`, C의 `py.c`는 `py_c`, Go의 패키지 `js`는 `js_go`가 됩니다. 시험 `every_runtime_module_name_is_reserved`가 런타임 파일 목록의 최상위 모듈이 모두 예약됐는지 확인하므로, 런타임이 늘어도 빠지지 않습니다.
+   - 거절 메시지는 종류를 나눠 적습니다: 모듈 경로·use 이름, 메서드, 매크로, 속성. 전에는 `use crate::env::{..}`가 `env!` 매크로로 나와, 5B에서 모델이 없는 매크로를 지우려 재시도를 쓸 수 있었습니다.
+   - 5B의 답 검사(`fill::accept`)도 부분 변환 core에는 같은 규칙을 써야 합니다. 빌드 전 검사는 마지막 관문입니다.
+
+**5A-c도 이 구조를 따릅니다.** C의 부분 변환도 core가 원본 프로세스 안에서 돌므로, 함수 대조 보고서는 rustport가 정한 파일로만 받고(표준 출력 무시, 없으면 실패), 대조 입력은 읽자마자 지우며, core는 `Origin::PartialCore(CoreRuntime::C)`로 검사합니다. C 런타임(`src/c.rs`)의 I/O 함수 목록(`PARTIAL_REFUSED_C`)과 전수 시험의 C·Go 대상은 이번에 넣었습니다. 5A-c는 C 런타임이 새로 얻는 함수를 이 목록에 더하면 됩니다.
 
 ## 샘플 dupfind
 

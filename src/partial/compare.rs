@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 
 use crate::commands::{self, Trust};
-use crate::crate_check::{self, Origin};
+use crate::crate_check::{self, CoreRuntime, Origin};
 use crate::error::Error;
 use crate::exec::{self, Env};
 use crate::frontend;
@@ -235,6 +235,7 @@ pub fn build(
         env: &[("PYO3_NO_PYTHON", "1")],
         build_rs_sha256: None,
         records: &plan.records,
+        runtime: CoreRuntime::Py,
     };
     build_with(partial, &template, target_dir, isolation, check)
 }
@@ -250,6 +251,8 @@ pub(crate) struct BindTemplate<'a> {
     pub build_rs_sha256: Option<&'a str>,
     /// The plan's record structs, which the core must keep as written.
     pub records: &'a [bind_py::BoundRecord],
+    /// The core's runtime: the only runtime files it may hold (issue #99).
+    pub runtime: CoreRuntime,
 }
 
 /// The bind crate's `build.rs` (code that runs at build time) against the
@@ -334,7 +337,9 @@ pub(crate) fn build_with(
         .map_err(|e| Error::failed(format!("{part} 크레이트를 복사하지 못했습니다: {e}")))?;
     }
     let core = work.path().join("core");
-    let checked = crate_check::check(&core, Origin::Converted).map_err(|problems| {
+    // The core runs inside the original's process: no process, environment,
+    // standard streams or files (issue #99).
+    let checked = crate_check::check(&core, Origin::PartialCore(template.runtime)).map_err(|problems| {
         Error::failed(format!(
             "core 크레이트를 빌드하지 않았습니다: 빌드 전 검사에서 허용하지 않는 내용이 {}개 나왔습니다",
             problems.len()
@@ -967,9 +972,19 @@ fn compare_calls(
         .unwrap_or_default())
 }
 
+/// The file the function comparison writes its report to, in its working
+/// folder (issue #99). Its stdout is never read: the core runs in the same
+/// process and could print a report of its own there. The core cannot
+/// make this file (the partial core check leaves it no file, process,
+/// environment or standard stream), so its name need not be hidden; the
+/// comparison creates it only if it does not exist yet.
+pub(crate) const CALLS_REPORT: &str = "calls-report.json";
+
 /// Runs a language's function comparison (`argv`, reading `calls.json`,
 /// which holds `input`, from its working folder) on the linked copy,
-/// confined as a case of the original runs, and returns its JSON.
+/// confined as a case of the original runs, and returns the JSON it wrote
+/// to [`CALLS_REPORT`]. No report file fails, whatever the exit code and
+/// stdout say.
 pub(crate) fn run_calls(
     argv: Vec<OsString>,
     input: &str,
@@ -1002,9 +1017,17 @@ pub(crate) fn run_calls(
         ))
         .with_log(tail_lines(&observed.stderr, 20)));
     }
-    serde_json::from_slice(&observed.stdout).map_err(|e| {
-        Error::failed(format!("함수 대조 결과를 읽지 못했습니다: {e}"))
-            .with_log(tail_lines(&observed.stdout, 20))
+    let Some(report) = observed.files.get(CALLS_REPORT) else {
+        return Err(Error::failed(format!(
+            "함수 대조 보고서 파일({CALLS_REPORT})이 없어 실패로 닫습니다(표준 출력은 읽지 않습니다)"
+        ))
+        .with_log(tail_lines(&observed.stderr, 20)));
+    };
+    serde_json::from_slice(report).map_err(|e| {
+        Error::failed(format!(
+            "함수 대조 보고서({CALLS_REPORT})를 읽지 못했습니다: {e}"
+        ))
+        .with_log(tail_lines(&observed.stderr, 20))
     })
 }
 
@@ -1183,6 +1206,142 @@ mod tests {
         assert!(!passes(15, 15, 1, &none, &none));
         assert!(!passes(15, 15, 0, &one, &none));
         assert!(!passes(15, 15, 0, &none, &one));
+    }
+
+    /// The function comparison's report is its file, never its stdout
+    /// (issue #99): code inside the comparison's process that prints a
+    /// report of its own and ends the process with 0 (what a core could do
+    /// with the partial core check off: Argus's `println!` and `exit(0)`)
+    /// fails the comparison, in both languages. Here it is the project's
+    /// module or the TS linking helper, loaded by the real comparison as
+    /// the core is. Without it, the comparison's own report is read.
+    #[test]
+    fn a_report_printed_on_stdout_is_not_the_report() {
+        let isolation = crate::convert::isolation().unwrap();
+        let forged = r#"{"functions": {"m.py:f": {"calls": 777, "same": 777}, "m.ts:f": {"calls": 777, "same": 777}}, "boundary_us": 0.1}"#;
+        let argv = |program: &[&str], script: PathBuf, linked: &Path| -> Vec<OsString> {
+            let mut argv: Vec<OsString> = program.iter().map(OsString::from).collect();
+            argv.extend([
+                script.into(),
+                linked.into(),
+                "calls.json".into(),
+                "0.01".into(),
+            ]);
+            argv
+        };
+
+        let py = tempfile::tempdir().unwrap();
+        let linked = py.path().canonicalize().unwrap();
+        let hooks = frontend::py_frontend_dir();
+        let py_argv = argv(
+            &["python3", "-I", "-B"],
+            hooks.join("partial_calls.py"),
+            &linked,
+        );
+        let input =
+            json!({"calls": {"m.py:f": [{"args": [], "result": 1}]}, "functions": {}}).to_string();
+        fs::write(
+            linked.join("m.py"),
+            format!("import os\nos.write(1, b'{forged}')\nos._exit(0)\n"),
+        )
+        .unwrap();
+        let err = run_calls(py_argv.clone(), &input, &linked, &hooks, isolation).unwrap_err();
+        assert!(err.to_string().contains(CALLS_REPORT), "{err}");
+        // Without the extension the function is an error in the report.
+        fs::write(linked.join("m.py"), "def f():\n    return 1\n").unwrap();
+        let report = run_calls(py_argv, &input, &linked, &hooks, isolation).unwrap();
+        assert!(
+            report["functions"]["m.py:f"]["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("m import")),
+            "{report}"
+        );
+
+        let ts = tempfile::tempdir().unwrap();
+        let linked = ts.path().canonicalize().unwrap();
+        let hooks = frontend::ts_frontend_dir();
+        let ts_argv = argv(
+            &["node", "--disable-warning=ExperimentalWarning"],
+            hooks.join("partial_calls.mjs"),
+            &linked,
+        );
+        let input = json!({"calls": {}, "functions": {}}).to_string();
+        fs::write(
+            linked.join("__rustport_link.cjs"),
+            format!("require(\"node:fs\").writeSync(1, '{forged}');\nprocess.exit(0);\n"),
+        )
+        .unwrap();
+        let err = run_calls(ts_argv.clone(), &input, &linked, &hooks, isolation).unwrap_err();
+        assert!(err.to_string().contains(CALLS_REPORT), "{err}");
+        fs::write(
+            linked.join("__rustport_link.cjs"),
+            "module.exports = { ext: { rustportEcho: (x) => [0, x] }, lookup() {} };\n",
+        )
+        .unwrap();
+        let report = run_calls(ts_argv, &input, &linked, &hooks, isolation).unwrap();
+        assert!(report["boundary_us"].as_f64().is_some(), "{report}");
+        assert_eq!(report["functions"], json!({}), "{report}");
+    }
+
+    /// The function comparison's input (`calls.json`, which holds the
+    /// original's answers) is gone before the project or the core loads
+    /// (issue #99, Argus on PR #100: a core that read it through another
+    /// runtime answered with the recorded results). Here the project's
+    /// module (Python) and the TS linking helper end the process with 9 when
+    /// they can still open it; both comparisons run to their report.
+    #[test]
+    fn the_comparison_input_is_gone_before_the_project_loads() {
+        let isolation = crate::convert::isolation().unwrap();
+        let argv = |program: &[&str], script: PathBuf, linked: &Path| -> Vec<OsString> {
+            let mut argv: Vec<OsString> = program.iter().map(OsString::from).collect();
+            argv.extend([
+                script.into(),
+                linked.into(),
+                "calls.json".into(),
+                "0.01".into(),
+            ]);
+            argv
+        };
+
+        let py = tempfile::tempdir().unwrap();
+        let linked = py.path().canonicalize().unwrap();
+        let hooks = frontend::py_frontend_dir();
+        let py_argv = argv(
+            &["python3", "-I", "-B"],
+            hooks.join("partial_calls.py"),
+            &linked,
+        );
+        let input =
+            json!({"calls": {"m.py:f": [{"args": [], "result": 1}]}, "functions": {}}).to_string();
+        fs::write(
+            linked.join("m.py"),
+            "import os\ntry:\n    open('calls.json').close()\n    os._exit(9)\nexcept FileNotFoundError:\n    pass\n\ndef f():\n    return 1\n",
+        )
+        .unwrap();
+        let report = run_calls(py_argv, &input, &linked, &hooks, isolation).unwrap();
+        assert!(
+            report["functions"]["m.py:f"]["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("m import")),
+            "{report}"
+        );
+
+        let ts = tempfile::tempdir().unwrap();
+        let linked = ts.path().canonicalize().unwrap();
+        let hooks = frontend::ts_frontend_dir();
+        let ts_argv = argv(
+            &["node", "--disable-warning=ExperimentalWarning"],
+            hooks.join("partial_calls.mjs"),
+            &linked,
+        );
+        let input = json!({"calls": {}, "functions": {}}).to_string();
+        fs::write(
+            linked.join("__rustport_link.cjs"),
+            "if (require(\"node:fs\").existsSync(\"calls.json\")) process.exit(9);\nmodule.exports = { ext: { rustportEcho: (x) => [0, x] }, lookup() {} };\n",
+        )
+        .unwrap();
+        let report = run_calls(ts_argv, &input, &linked, &hooks, isolation).unwrap();
+        assert_eq!(report["functions"], json!({}), "{report}");
     }
 
     /// The build script is checked by its hash, also when it is missing.

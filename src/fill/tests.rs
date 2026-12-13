@@ -112,7 +112,8 @@ fn answers_are_recorded_for_replay() {
 fn the_system_prompt_has_the_include_rule_and_no_code() {
     assert!(prompt::SYSTEM.contains("include_str!"));
     assert!(prompt::SYSTEM.contains("relative string literals"));
-    let outline = prompt::runtime_outline("");
+    let outline =
+        prompt::runtime_outline("", "export function f(m: Map<string, number>): number {}");
     for name in [
         "pub fn number_to_string(n: f64) -> String;",
         "pub fn console_log(s: &str);",
@@ -124,13 +125,59 @@ fn the_system_prompt_has_the_include_rule_and_no_code() {
     // `NumKey` shows only where the crate uses it: the other prompts, and
     // the recordings keyed by them, stay as they were (issue #94).
     assert!(!outline.contains("NumKey"), "{outline}");
-    let keyed = prompt::runtime_outline("pub fn tally(m: &IndexMap<js::NumKey, f64>) -> f64;");
+    let keyed = prompt::runtime_outline("pub fn tally(m: &IndexMap<js::NumKey, f64>) -> f64;", "");
     assert!(keyed.contains("pub struct NumKey"), "{keyed}");
     assert!(
         keyed.contains("impl NumKey { pub fn new(n: f64) -> NumKey; }"),
         "{keyed}"
     );
     assert!(keyed.contains("SameValueZero"), "{keyed}");
+    // A function that keeps a number-keyed Map only in its body (issue
+    // #99, Momus's note 3 on PR #98): its signature names no NumKey.
+    for ts in [
+        "function count(xs: number[]): number {\n  const seen = new Map<number, number>();\n  return seen.size;\n}",
+        "let byId: ReadonlyMap< number , string>;",
+    ] {
+        let shown = prompt::runtime_outline("pub fn count(xs: &[f64]) -> f64;", ts);
+        assert_eq!(shown, keyed, "{ts}");
+    }
+    for ts in [
+        "const m = new Map<string, number>();",
+        "type NumberMap = Map<numbers, T>;",
+        "const h = new HashMap<number, T>();",
+        "const r: XReadonlyMap<number, T>;",
+        "// Map\n",
+    ] {
+        assert_eq!(prompt::runtime_outline("", ts), outline, "{ts}");
+    }
+}
+
+/// The number-keyed Map lookup over the TypeScript a prompt shows (issue
+/// #99), n = 2000 and 4000 functions of near misses (`Map  <  numbers`,
+/// `Map<string`) and one hit at the end: 4000 within four times 2000 plus a
+/// second.
+#[test]
+fn the_number_map_lookup_of_2000_functions_runs_in_time() {
+    let mut took = Vec::new();
+    for n in [2000usize, 4000] {
+        let mut ts = String::new();
+        for i in 0..n {
+            ts.push_str(&format!(
+                "function f{i}(): number {{\n  const a = new Map  <  numbers{i}, T>();\n  const b = new Map<string, number>();\n  return a.size + b.size;\n}}\n"
+            ));
+        }
+        ts.push_str("const last = new Map<number, string>();\n");
+        let started = std::time::Instant::now();
+        let shown = prompt::runtime_outline("", &ts);
+        took.push(started.elapsed().as_secs_f64());
+        assert!(shown.contains("pub struct NumKey"));
+    }
+    assert!(
+        took[1] < 4.0 * took[0] + 1.0,
+        "n=2000 {:.3}s, n=4000 {:.3}s",
+        took[0],
+        took[1]
+    );
 }
 
 #[test]

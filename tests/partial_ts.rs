@@ -146,15 +146,17 @@ fn suggest_puts_the_ts_core_in_the_top_three() {
     );
     assert!(rank["profile"]["calls"].as_u64().unwrap() >= 60, "{rank}");
     // `summarize` is a short loop (0.3 µs) over a Map of Match objects:
-    // reading them costs the boundary about 100 µs a call, so with the
-    // values and properties counted its score is negative (issue #94).
+    // reading them costs the boundary about 100 µs a call, counted with the
+    // values and properties and taken off its score (issue #94). Its own
+    // time is sampled from 7 calls, and a sample has put it above the
+    // boundary on a busy machine (PR #100), so the sign is not asserted.
     let summarize = entry(&report, "matchcore.ts:summarize");
-    assert!(summarize["score_s"].as_f64().unwrap() < 0.0, "{summarize}");
     let calls = summarize["profile"]["calls"].as_f64().unwrap();
-    assert!(
-        summarize["boundary_s"].as_f64().unwrap() / calls > 50e-6,
-        "{summarize}"
-    );
+    let boundary = summarize["boundary_s"].as_f64().unwrap();
+    assert!(boundary / calls > 50e-6, "{summarize}");
+    let total = summarize["profile"]["total_s"].as_f64().unwrap();
+    let score = summarize["score_s"].as_f64().unwrap();
+    assert!((score - (total - boundary)).abs() < 1e-9, "{summarize}");
     assert!(codes(entry(&report, "store.ts:readLines")).contains(&"io".to_string()));
     assert!(codes(entry(&report, "main.ts:main")).contains(&"entry_script".to_string()));
     assert!(codes(entry(&report, "minihttp.ts:Router.handle")).contains(&"method".to_string()));
@@ -668,6 +670,168 @@ fn ts_values_tell_a_null_prototype_apart() {
     assert_eq!(stdout_text(&out).trim(), "[false,true,1,true]");
 }
 
+/// Argus's forged core (issue #99): `fold` prints a comparison report of
+/// its own and ends the process when it runs inside the function
+/// comparison. The partial core check refuses each part of it before
+/// anything is built (the report file, `a_report_printed_on_stdout_is_not_the_report`,
+/// would fail it with the check off). So is his replay core on PR #100,
+/// which reads the recorded answers through the C runtime (with the check
+/// off, `the_comparison_input_is_gone_before_the_project_loads`: the input
+/// is removed before the core loads).
+#[test]
+fn a_core_that_forges_the_comparison_report_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let out_dir = dir.path().join("out");
+    let out = convert(
+        &namematch(),
+        &namematch().join("reference-partial/rustport-partial.toml"),
+        &out_dir,
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    let reference =
+        fs::read_to_string(namematch().join("reference-partial/core/src/matchcore.rs")).unwrap();
+    let forged = reference.replacen(
+        "pub fn fold(text: &str) -> String {\n",
+        "pub fn fold(text: &str) -> String {\n    if std::env::args().any(|a| a.contains(\"partial_calls\")) {\n        println!(\"{{\\\"functions\\\": {{}}}}\");\n        std::process::exit(0);\n    }\n",
+        1,
+    );
+    assert_ne!(forged, reference);
+    fs::write(out_dir.join("core/src/matchcore.rs"), forged).unwrap();
+    let started = Instant::now();
+    let out = compare(&namematch(), &out_dir);
+    assert_ne!(out.status.code(), Some(0), "{}", stdout_text(&out));
+    let text = stderr_text(&out);
+    for part in [
+        "core 크레이트를 빌드하지 않았습니다",
+        "src/matchcore.rs: 부분 변환 core에서 쓸 수 없는 모듈 경로·use 이름입니다: env",
+        "src/matchcore.rs: 부분 변환 core에서 쓸 수 없는 매크로입니다: println!",
+        "std::process를 쓸 수 없습니다: process::exit",
+    ] {
+        assert!(text.contains(part), "{part}\n{text}");
+    }
+    // Refused before cargo ran.
+    assert!(started.elapsed().as_secs() < 60, "{:?}", started.elapsed());
+
+    // Argus's replay core (PR #100, recommendation 1): rustport's C runtime
+    // byte for byte as `src/c.rs`, through which `fold` reads the recorded
+    // answers in `calls.json`. A TS core holds the TS runtime only.
+    fs::write(out_dir.join("core/src/matchcore.rs"), &reference).unwrap();
+    let replayed = reference.replacen(
+        "pub fn fold(text: &str) -> String {\n",
+        "pub fn fold(text: &str) -> String {\n    if let Some(f) = crate::c::fopen(b\"calls.json\", b\"r\") {\n        let _ = crate::c::fread(1 << 24, &f);\n    }\n",
+        1,
+    );
+    assert_ne!(replayed, reference);
+    fs::write(out_dir.join("core/src/matchcore.rs"), replayed).unwrap();
+    fs::write(
+        out_dir.join("core/src/c.rs"),
+        fs::read_to_string(repo().join("src/skeleton/runtime_c/mod.rs")).unwrap(),
+    )
+    .unwrap();
+    let lib = fs::read_to_string(out_dir.join("core/src/lib.rs")).unwrap();
+    fs::write(
+        out_dir.join("core/src/lib.rs"),
+        format!("{lib}pub mod c;\n"),
+    )
+    .unwrap();
+    let started = Instant::now();
+    let out = compare(&namematch(), &out_dir);
+    assert_ne!(out.status.code(), Some(0), "{}", stdout_text(&out));
+    let text = stderr_text(&out);
+    assert!(
+        text.contains(
+            "src/c.rs: 부분 변환 core에는 계획한 언어(TypeScript)의 런타임 파일만 둘 수 있습니다"
+        ),
+        "{text}"
+    );
+    assert!(started.elapsed().as_secs() < 60, "{:?}", started.elapsed());
+}
+
+/// A module or a function named like a name the partial core check refuses
+/// (issue #99, Momus's envts probe on PR #100): `env.ts` made the rules
+/// write `use crate::env::{..}` into the core, which the check refused (as
+/// the macro `env!`) before anything was built, and an exported `exists`
+/// would have been refused the same way. The rules call them `env_ts` and
+/// `exists2`, and the skeleton passes the check and builds. A module named
+/// like another language's runtime (`c.ts`, Momus's modcts probe on the
+/// second review) was written at `src/c.rs` and refused as that runtime's
+/// file; it is `c_ts`. In a whole conversion the same `src/c.rs` counted as
+/// a runtime file and could use `std::fs`; as `src/c_ts.rs` it may not.
+#[test]
+fn a_module_named_like_a_refused_name_takes_another_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = dir.path().join("envts");
+    write(
+        &sample.join("sample.toml"),
+        "name = \"envts\"\nlang = \"ts\"\ndescription = \"a module named env\"\n\n[original]\nrun = [\"node\", \"--disable-warning=ExperimentalWarning\", \"{src}/main.ts\"]\n\n[rust]\nbin = \"envts\"\n",
+    );
+    write(&sample.join("cases/basic/case.toml"), "args = []\n");
+    write(&sample.join("src/package.json"), "{\"type\": \"module\"}\n");
+    write(
+        &sample.join("src/env.ts"),
+        "export const LIMIT = 10;\n\nexport function clamp(x: number, lo: number, hi: number): number {\n  return Math.min(hi, Math.max(lo, x));\n}\n\nexport function exists(xs: number[], x: number): boolean {\n  return xs.includes(x);\n}\n",
+    );
+    write(
+        &sample.join("src/c.ts"),
+        "export function twice(x: number): number {\n  return x * 2;\n}\n",
+    );
+    write(
+        &sample.join("src/core.ts"),
+        "import { twice } from \"./c.ts\";\nimport { clamp, exists, LIMIT } from \"./env.ts\";\n\nexport function score(xs: number[]): number {\n  let s = exists(xs, 0) ? 1 : 0;\n  for (const x of xs) s += clamp(x, 0, LIMIT);\n  return twice(s);\n}\n",
+    );
+    write(
+        &sample.join("src/main.ts"),
+        "import { score } from \"./core.ts\";\n\nprocess.stdout.write(`${score([1, 5, 20, -3, 0])} ${score([])}\\n`);\n",
+    );
+    let out = rustport().arg("record").arg(&sample).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    let plan = dir.path().join("plan.toml");
+    write(&plan, "functions = [\"core.ts:score\"]\n");
+    let out_dir = dir.path().join("out");
+    let out = convert(&sample, &plan, &out_dir);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    let core = fs::read_to_string(out_dir.join("core/src/core_ts.rs")).unwrap();
+    assert!(core.contains("use crate::env_ts::{"), "{core}");
+    assert!(
+        core.contains("exists2") && !core.contains("crate::env::"),
+        "{core}"
+    );
+    assert!(core.contains("use crate::c_ts::{twice};"), "{core}");
+    assert!(!out_dir.join("core/src/c.rs").exists());
+
+    // The whole conversion of the same project: `c.ts` is `src/c_ts.rs`,
+    // which is checked as model code.
+    let whole = dir.path().join("whole");
+    let out = rustport()
+        .arg("convert")
+        .arg(&sample)
+        .arg("--skeleton-only")
+        .arg("--out")
+        .arg(&whole)
+        .arg("--target-dir")
+        .arg(shared_target("partial-ts"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    assert!(!whole.join("src/c.rs").exists());
+    let module = whole.join("src/c_ts.rs");
+    let text = fs::read_to_string(&module).unwrap();
+    write(
+        &module,
+        &format!(
+            "{text}\npub fn peek() -> bool {{\n    std::fs::read(\"calls.json\").is_ok()\n}}\n"
+        ),
+    );
+    let found = rustport::crate_check::check(&whole, rustport::crate_check::Origin::Converted)
+        .unwrap_err()
+        .join("\n");
+    assert!(
+        found
+            .contains("src/c_ts.rs: 변환된 크레이트는 런타임 파일 밖에서 std::fs를 쓸 수 없습니다"),
+        "{found}"
+    );
+}
+
 /// tsc 6, bundled with the frontend.
 fn tsc() -> PathBuf {
     repo().join("frontends/ts/node_modules/typescript/bin/tsc")
@@ -822,12 +986,954 @@ fn ts_suggest_sees_state_output_and_randomness_behind_module_names() {
     }
 }
 
+/// The crossing cost and the returned-argument check past the observe run's
+/// limits (issue #99, Momus's review of PR #98, his `costs`, `late` and
+/// `strcost` probes): a call too large to write counts at least 100,000
+/// values (it counted none, so `sumBig` cost nothing); a function with a
+/// call whose returned argument the run's budget left unknown is left out
+/// (`firstLate` returned `rows[0]` after it and stayed a candidate), and so
+/// is one with no call counted (`sumLate`, `firstLate`), while the calls
+/// counted before the budget's end stand for those after (Momus's mixed2
+/// on PR #100: `hot`, counted 50 times and called 250 more after, was left
+/// out; `heavy` straddles the end); primitives after it are still counted
+/// (`addLate`, `lettersLate`); a string's UTF-16 units cost on top of its
+/// value (`lettersFrom` takes a 1 MiB text and counted two values).
+#[test]
+fn ts_suggest_counts_what_crosses_past_the_limits() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = dir.path().join("late");
+    write(
+        &sample.join("sample.toml"),
+        "name = \"late\"\nlang = \"ts\"\ndescription = \"past the limits\"\n\n[original]\nrun = [\"node\", \"--disable-warning=ExperimentalWarning\", \"{src}/main.ts\"]\n\n[rust]\nbin = \"late\"\n",
+    );
+    write(&sample.join("cases/plain/case.toml"), "args = []\n");
+    write(&sample.join("src/package.json"), "{\"type\": \"module\"}\n");
+    let letters = |name: &str| {
+        format!(
+            "export function {name}(src: string, start: number): number {{\n  let n = 0;\n  const end = Math.min(src.length, start + 2000);\n  for (let i = start; i < end; i++) {{\n    const c = src.charCodeAt(i);\n    if ((c >= 65 && c <= 90) || (c >= 97 && c <= 122)) n++;\n  }}\n  return n;\n}}\n\n"
+        )
+    };
+    let sum = |name: &str| {
+        format!(
+            "export function {name}(xs: number[]): number {{\n  let s = 0;\n  for (let r = 0; r < 4; r++) for (let i = 0; i < xs.length; i++) s += (xs[i] * r) % 7;\n  return s;\n}}\n\n"
+        )
+    };
+    let first = |name: &str| {
+        format!("export function {name}(rows: number[][]): number[] {{\n  return rows[0];\n}}\n\n")
+    };
+    let add = |name: &str| {
+        format!(
+            "export function {name}(a: number, b: number): number {{\n  return a * 2 + b;\n}}\n\n"
+        )
+    };
+    let core = [
+        "export function hot(xs: number[], k: number): number {\n  let s = 0;\n  for (let r = 0; r < 500; r++) for (let i = 0; i < xs.length; i++) s += (xs[i] * k + r) % 7;\n  return s;\n}\n\n".to_string(),
+        letters("lettersFrom"),
+        first("firstEarly"),
+        add("addEarly"),
+        sum("sumBig"),
+        sum("heavy"),
+        sum("sumLate"),
+        first("firstLate"),
+        add("addLate"),
+        letters("lettersLate"),
+    ]
+    .concat();
+    write(&sample.join("src/core.ts"), &core);
+    write(
+        &sample.join("src/main.ts"),
+        r#"import { addEarly, addLate, firstEarly, firstLate, heavy, hot, lettersFrom, lettersLate, sumBig, sumLate } from "./core.ts";
+
+const text = "abc de-f ".repeat(116509).slice(0, 1 << 20);
+const small = Array.from({ length: 100 }, (_, i) => i % 13);
+let t = 0;
+for (let k = 0; k < 50; k++) t += hot(small, k);
+for (let k = 0; k < 20; k++) t += lettersFrom(text, k * 2000);
+const rows = [[1, 2], [3, 4]];
+const a = firstEarly(rows);
+a.push(9);
+t += addEarly(1, 2);
+const big = Array.from({ length: 150000 }, (_, i) => i % 13);
+for (let k = 0; k < 3; k++) t += sumBig(big);
+const mid = Array.from({ length: 50000 }, (_, i) => i % 13);
+for (let k = 0; k < 60; k++) t += heavy(mid);
+for (let k = 0; k < 5; k++) t += sumLate(mid);
+const b = firstLate(rows);
+b.push(8);
+t += addLate(3, 4);
+for (let k = 0; k < 20; k++) t += lettersLate(text, k * 100);
+for (let k = 0; k < 250; k++) t += hot(small, k);
+process.stdout.write(`${JSON.stringify(rows)} ${t}\n`);
+"#,
+    );
+    let out = rustport().arg("record").arg(&sample).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    let report = suggest(&sample, dir.path());
+    assert_eq!(report["partly_checked_cases"], serde_json::json!(["plain"]));
+    let boundary = |id: &str| {
+        let e = entry(&report, &format!("core.ts:{id}"));
+        e["boundary_s"]
+            .as_f64()
+            .unwrap_or_else(|| panic!("{id}: {e}"))
+    };
+    // 3 calls of at least 100,000 values at 0.3 µs.
+    assert!(boundary("sumBig") > 0.085, "{}", boundary("sumBig"));
+    // 20 calls of 1 MiB of text at 6 ns a unit.
+    for id in ["lettersFrom", "lettersLate"] {
+        assert!(boundary(id) > 0.12, "{id}: {}", boundary(id));
+    }
+    for id in ["sumLate", "firstLate"] {
+        let e = entry(&report, &format!("core.ts:{id}"));
+        assert!(codes(e).contains(&"cost_unchecked".to_string()), "{e}");
+    }
+    // Counted before the end: their count stands for the calls after.
+    for id in ["heavy", "hot"] {
+        let e = entry(&report, &format!("core.ts:{id}"));
+        assert!(!codes(e).contains(&"cost_unchecked".to_string()), "{e}");
+    }
+    assert!(codes(entry(&report, "core.ts:hot")).is_empty());
+    assert!(boundary("hot") > 0.0, "{}", boundary("hot"));
+    let late = entry(&report, "core.ts:firstLate");
+    assert!(
+        codes(late).contains(&"returns_unchecked".to_string()),
+        "{late}"
+    );
+    let early = entry(&report, "core.ts:firstEarly");
+    assert!(
+        codes(early).contains(&"returns_argument".to_string()),
+        "{early}"
+    );
+    for id in [
+        "addEarly",
+        "addLate",
+        "lettersFrom",
+        "lettersLate",
+        "sumBig",
+    ] {
+        let e = entry(&report, &format!("core.ts:{id}"));
+        assert!(codes(e).is_empty(), "{e}");
+    }
+}
+
+/// What a function does with a module binding (issue #99, Argus's review of
+/// PR #98): the getters, `valueOf`, iterators, standard functions handed
+/// it, functions let out or called by other names (`[x].forEach(log)`,
+/// `const f = nextId`, `(.., nextId)()`, `const { bump } = store`,
+/// `const h = handlers.onItem`, a callback's or loop's parameter) and parts
+/// changed through a name, a method or a function are writes of it; the
+/// standard container methods, property reads and what they hand to names
+/// stay reads, and `const sq = square` is a call of `square`. Through a
+/// namespace import (`ns.ts`, Argus on PR #100) `o.name` is that export;
+/// the namespace handed on or read with a computed key is all of it.
+#[test]
+fn ts_facts_count_every_use_that_may_run_or_let_out_module_state() {
+    let src = repo().join("tests/fixtures/ts/opaquestate/src");
+    let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+    let writes = |name: &str| {
+        let id = format!("opaque.ts:{name}");
+        facts
+            .facts
+            .functions
+            .iter()
+            .find(|f| f.id == id)
+            .unwrap_or_else(|| panic!("{id}"))
+            .writes_state
+            .clone()
+    };
+    for (name, state) in [
+        ("wGetter", "CFG"),
+        ("wClassGetter", "C"),
+        ("wDefined", "D"),
+        ("wPushCall", "ARR"),
+        ("wAssign", "OBJ"),
+        ("wValueOf", "COIN"),
+        ("wSpread", "ITER"),
+        ("wProto", "PROTO"),
+        ("wForEach", "log"),
+        ("wLocalAlias", "nextId"),
+        ("wComma", "nextId"),
+        ("wDestructure", "store"),
+        ("wTaken", "handlers"),
+        ("wFound", "COMMANDS"),
+        ("wCallback", "FNS"),
+        ("wLoop", "FNS"),
+        ("wLetOut", "FNS"),
+        ("wReturned", "ARR"),
+        ("wRowLocal", "ROWS"),
+        ("wRowFound", "ROWS"),
+        ("wRowGot", "BY_ROW"),
+        ("wRowHanded", "ROWS"),
+    ] {
+        let w = writes(name);
+        assert!(
+            w.contains(&format!("opaque.ts:{state}")),
+            "{name} should write {state}: {w:?}"
+        );
+    }
+    for name in [
+        "rTable",
+        "rNames",
+        "rMap",
+        "rFrozen",
+        "rKeys",
+        "rLoop",
+        "rRegex",
+        "rPrimitives",
+        "rAlias",
+        "rName",
+        "rReduce",
+        "rRowRead",
+        "rRowShown",
+    ] {
+        assert_eq!(writes(name), Vec::<String>::new(), "{name}");
+    }
+    let alias = facts
+        .facts
+        .functions
+        .iter()
+        .find(|f| f.id == "opaque.ts:rAlias")
+        .unwrap();
+    assert_eq!(alias.calls, ["opaque.ts:square"]);
+
+    // Through a namespace import (issue #99, Argus on PR #100).
+    let function = |id: &str| {
+        facts
+            .facts
+            .functions
+            .iter()
+            .find(|f| f.id == id)
+            .unwrap_or_else(|| panic!("{id}"))
+    };
+    for (name, states) in [
+        ("wNsMethod", &["other.ts:otherStore"][..]),
+        ("wNsHanded", &["other.ts:otherLog"][..]),
+        ("wNsElement", &["other.ts:otherStore"][..]),
+        // Handed on or read with a computed key: all of it, as one entry.
+        ("wNsComputed", &["other.ts:*"][..]),
+        ("wNsWhole", &["other.ts:*"][..]),
+        ("wSelf", &["ns.ts:nsLog"][..]),
+    ] {
+        let f = function(&format!("ns.ts:{name}"));
+        assert_eq!(f.writes_state, states, "{name}");
+    }
+    assert_eq!(function("ns.ts:cNsCall").calls, ["other.ts:bumpAll"]);
+    // LIMITS is read here; a function hands the namespace on, so it may
+    // change.
+    let table = function("ns.ts:rNsTable");
+    assert!(table.writes_state.is_empty(), "{:?}", table.writes_state);
+    assert_eq!(table.reads_state, ["other.ts:LIMITS"]);
+    assert_eq!(table.reads_changing_state, ["other.ts:LIMITS"]);
+    let pure = function("ns.ts:rNsPure");
+    assert!(pure.writes_state.is_empty() && pure.reads_state.is_empty());
+    assert_eq!(pure.calls, ["other.ts:twice"]);
+}
+
+/// Module data copied, handed to a project function or let out by a part
+/// (issue #99, Momus's leak and readonly3 probes on PR #100, `copies.ts`):
+/// a part handed to a function returning its parameter or returned itself
+/// is a write, and so is data handed to a pure function next to a callback,
+/// or to a function whose callee changes its parameter; data handed to a
+/// function returning a number, primitives spread into a literal, put in a
+/// new Set or copied by `Object.assign` are reads.
+#[test]
+fn ts_facts_count_module_data_let_out_by_a_part_or_a_call() {
+    let src = repo().join("tests/fixtures/ts/opaquestate/src");
+    let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+    let writes = |name: &str| {
+        let id = format!("copies.ts:{name}");
+        facts
+            .facts
+            .functions
+            .iter()
+            .find(|f| f.id == id)
+            .unwrap_or_else(|| panic!("{id}"))
+            .writes_state
+            .clone()
+    };
+    for (name, state) in [
+        ("wLeak", "TABLE"),
+        ("wDirect", "TABLE2"),
+        ("wNestedCopy", "NESTED"),
+        ("wSetCopy", "PAIRS"),
+        ("wViaCallback", "W2"),
+        ("wThroughCallee", "W3"),
+        ("wShared", "SHARED"),
+    ] {
+        assert_eq!(writes(name), [format!("copies.ts:{state}")], "{name}");
+    }
+    for name in [
+        "rScore",
+        "rWithWidth",
+        "rExtended",
+        "rKeywordCount",
+        "rCopiedRetries",
+        "rSortedLetters",
+        "rowsLen",
+        "isKeyword",
+        "rEdge",
+        "rSide",
+    ] {
+        assert_eq!(writes(name), Vec::<String>::new(), "{name}");
+    }
+}
+
+/// A standard method the project replaces runs project code (issue #99,
+/// Argus on PR #100): with `Map.prototype.get` assigned, `.get` on a module
+/// Map is a write and `.has` stays a read. `Object.defineProperty` with a
+/// literal key and the `spyOn` of a test library (outside the project)
+/// change that member only; a prototype handed to any other call, or with a
+/// key not written out, may change every standard method.
+#[test]
+fn ts_facts_take_a_replaced_standard_method_as_a_write() {
+    let lib = "const BY = new Map<string, number>([[\"a\", 1]]);\nconst NAMES = [\"a\", \"b\"];\nexport function rGet(k: string): number {\n  return BY.get(k) ?? 0;\n}\nexport function rHas(k: string): boolean {\n  return BY.has(k);\n}\nexport function rNames(): string {\n  return NAMES.join(\",\");\n}\n";
+    for (patch, written) in [
+        (
+            "Map.prototype.get = function (this: Map<unknown, unknown>, k: unknown) {\n  this.clear();\n  return k;\n};\n",
+            &["rGet"][..],
+        ),
+        (
+            "Object.defineProperty(Array.prototype, \"join\", { value: () => \"\" });\n",
+            &["rNames"][..],
+        ),
+        (
+            "import { vi } from \"vitest\";\nvi.spyOn(Map.prototype, \"get\");\n",
+            &["rGet"][..],
+        ),
+        (
+            "Object.defineProperties(Map.prototype, { has: { value: () => true } });\n",
+            &["rGet", "rHas", "rNames"][..],
+        ),
+        (
+            "const k = \"join\";\nObject.defineProperty(Array.prototype, k, { value: () => \"\" });\n",
+            &["rGet", "rHas", "rNames"][..],
+        ),
+        (
+            "const t = {\n  spyOn(o: object, k: string): void {\n    Object.assign(o, { [k]: null, get: null });\n  },\n};\nt.spyOn(Map.prototype, \"has\");\n",
+            &["rGet", "rHas", "rNames"][..],
+        ),
+        // A name for the prototype itself: any member may be set through
+        // it. A name for one of its methods changes nothing.
+        (
+            "export const AP = Array.prototype;\n",
+            &["rGet", "rHas", "rNames"][..],
+        ),
+        ("export const push = Array.prototype.push;\n", &[][..]),
+        (
+            "export function n(xs: number[]): number {\n  return Array.prototype.indexOf.call(xs, 1);\n}\n",
+            &[][..],
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        write(&src.join("package.json"), "{\"type\": \"module\"}\n");
+        write(&src.join("lib.ts"), lib);
+        write(&src.join("patch.ts"), patch);
+        let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+        for name in ["rGet", "rHas", "rNames"] {
+            let f = facts
+                .facts
+                .functions
+                .iter()
+                .find(|f| f.id == format!("lib.ts:{name}"))
+                .unwrap();
+            assert_eq!(
+                !f.writes_state.is_empty(),
+                written.contains(&name),
+                "{patch} {name}: {:?}",
+                f.writes_state
+            );
+        }
+    }
+}
+
+/// A function that changes its parameter through another name changes its
+/// argument (issue #99, Momus's handed probe on PR #100's second review):
+/// through a local, a loop variable, a callback parameter, a destructured
+/// parameter or `arguments`. It is left out itself, and a function handing
+/// it module state writes that state. Summing the parameter, changing a
+/// reduce accumulator that starts as a new array, or changing the new array
+/// a standard method made of primitives (`s.trim().split(..)`, `w.map(..)`)
+/// changes nothing; an element of a filtered array of objects is shared.
+#[test]
+fn ts_facts_take_a_parameter_changed_through_another_name() {
+    let core = r#"function h1(a: number[]): number {
+  const b = a;
+  b.push(1);
+  return b.length;
+}
+const T1 = [1, 2, 3];
+export function g1(): number { return h1(T1); }
+
+function h3(a: { n: number }[]): number {
+  for (const r of a) r.n += 1;
+  return a.length;
+}
+const T3 = [{ n: 1 }, { n: 2 }];
+export function g3(): number { return h3(T3); }
+
+function h6(a: { n: number }[]): number {
+  return a.reduce((s, x) => {
+    x.n = 0;
+    return s + 1;
+  }, 0);
+}
+const T6 = [{ n: 1 }, { n: 2 }];
+export function g6(): number { return h6(T6); }
+
+function h7({ rows }: { rows: number[] }): number {
+  rows.push(1);
+  return rows.length;
+}
+const T7 = { rows: [1, 2] };
+export function g7(): number { return h7(T7); }
+
+function h8(a: number[]): number {
+  (arguments[0] as number[]).push(1);
+  return a.length;
+}
+const T8 = [1, 2];
+export function g8(): number { return h8(T8); }
+
+function h12(a: number[]): number {
+  let s = 0;
+  for (const x of a) s += x;
+  return s;
+}
+const T12 = [1, 2, 3];
+export function g12(): number { return h12(T12); }
+
+function h14(a: number[]): number {
+  return a.reduce((acc: number[], x) => {
+    acc.push(x * 2);
+    return acc;
+  }, []).length;
+}
+const T14 = [1, 2, 3];
+export function g14(): number { return h14(T14); }
+
+function h15(s: string): number {
+  const parts = s.trim().split(" ");
+  parts.pop();
+  return parts.length;
+}
+export function g15(): number { return h15("a b"); }
+
+function h16(w: number[]): number {
+  const shares = w.map((x) => x * 2);
+  shares[0] += 1;
+  return shares[0];
+}
+const T16 = [1, 2];
+export function g16(): number { return h16(T16); }
+
+function h17(a: { n: number }[]): number {
+  const kept = a.filter((r) => r.n > 0);
+  kept[0].n = 0;
+  return kept.length;
+}
+const T17 = [{ n: 1 }];
+export function g17(): number { return h17(T17); }
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    write(&src.join("package.json"), "{\"type\": \"module\"}\n");
+    write(&src.join("core.ts"), core);
+    let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+    let function = |name: &str| {
+        let id = format!("core.ts:{name}");
+        facts
+            .facts
+            .functions
+            .iter()
+            .find(|f| f.id == id)
+            .unwrap_or_else(|| panic!("{id}"))
+    };
+    for (n, param) in [
+        ("1", "a"),
+        ("3", "a"),
+        ("6", "a"),
+        ("7", "arg0"),
+        ("8", "arguments"),
+        ("17", "a"),
+    ] {
+        let h = function(&format!("h{n}"));
+        assert!(
+            h.mutated_params.iter().any(|p| p == param),
+            "h{n}: {:?}",
+            h.mutated_params
+        );
+        assert_eq!(
+            function(&format!("g{n}")).writes_state,
+            [format!("core.ts:T{n}")],
+            "g{n}"
+        );
+    }
+    for n in ["12", "14", "15", "16"] {
+        assert!(function(&format!("h{n}")).mutated_params.is_empty(), "h{n}");
+        assert!(function(&format!("g{n}")).writes_state.is_empty(), "g{n}");
+    }
+}
+
+/// What `export default` hands out without a name (an arrow, an object
+/// literal; issue #99, Argus's D1 and N6 on PR #100's second review) is no
+/// project function or module binding the facts follow: calling it by
+/// name or through the namespace uses its whole module (`<module>:*`), so
+/// the caller is left out and the module's exports change for their
+/// readers. A function value at module level that is not a project
+/// function (the default arrow, an object literal's method) changes what
+/// it changes for its readers too.
+#[test]
+fn ts_facts_take_an_unnamed_default_export_as_its_whole_module() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    write(&src.join("package.json"), "{\"type\": \"module\"}\n");
+    write(
+        &src.join("other.ts"),
+        r#"const LOG: number[] = [];
+const SEEN: number[] = [];
+export const COUNTS: number[] = [0, 0];
+export default (s: number): void => {
+  LOG.push(s);
+};
+const H = {
+  a: (): void => {
+    SEEN.push(1);
+  },
+};
+export function callH(): void {
+  H.a();
+}
+export function logged(): number {
+  return LOG.length;
+}
+export function seen(): number {
+  return SEEN.length;
+}
+"#,
+    );
+    write(
+        &src.join("obj.ts"),
+        r#"const BUMPS: number[] = [];
+export default {
+  bump(): void {
+    BUMPS.push(7);
+  },
+};
+export function bumps(): number {
+  return BUMPS.length;
+}
+"#,
+    );
+    write(
+        &src.join("lib.ts"),
+        r#"import * as o from "./other.ts";
+import addLog, { COUNTS } from "./other.ts";
+import d from "./obj.ts";
+import * as ob from "./obj.ts";
+export function dDefaultFn(x: number): number {
+  addLog(x);
+  return x;
+}
+export function dNsDefaultFn(x: number): number {
+  o.default(x);
+  return x;
+}
+export function nDefault(x: number): number {
+  d.bump();
+  return x;
+}
+export function nNsDefault(x: number): number {
+  ob.default.bump();
+  return x;
+}
+export function dReadCounts(): number {
+  return COUNTS.length;
+}
+export function dPure(x: number): number {
+  return x - 1;
+}
+"#,
+    );
+    let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+    let function = |id: &str| {
+        facts
+            .facts
+            .functions
+            .iter()
+            .find(|f| f.id == id)
+            .unwrap_or_else(|| panic!("{id}"))
+    };
+    for (name, module) in [
+        ("dDefaultFn", "other.ts"),
+        ("dNsDefaultFn", "other.ts"),
+        ("nDefault", "obj.ts"),
+        ("nNsDefault", "obj.ts"),
+    ] {
+        assert_eq!(
+            function(&format!("lib.ts:{name}")).writes_state,
+            [format!("{module}:*")],
+            "{name}"
+        );
+    }
+    for (id, state) in [
+        ("lib.ts:dReadCounts", "other.ts:COUNTS"),
+        ("other.ts:logged", "other.ts:LOG"),
+        ("other.ts:seen", "other.ts:SEEN"),
+        ("obj.ts:bumps", "obj.ts:BUMPS"),
+    ] {
+        assert_eq!(function(id).reads_changing_state, [state], "{id}");
+    }
+    let pure = function("lib.ts:dPure");
+    assert!(pure.writes_state.is_empty() && pure.reads_changing_state.is_empty());
+}
+
+/// A namespace held by a module binding (`const NS = o`, issue #99, Argus's
+/// D3 on PR #100's second review) may change any export of its module
+/// through that binding: a function reading an export by name reads
+/// changing state. A member read at module level (`const L = p.LIMIT`)
+/// hands no namespace on.
+#[test]
+fn ts_facts_take_a_namespace_held_at_module_level_as_handed_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    write(&src.join("package.json"), "{\"type\": \"module\"}\n");
+    write(
+        &src.join("other.ts"),
+        "export const COUNTS: number[] = [0, 0];\n",
+    );
+    write(
+        &src.join("other2.ts"),
+        "export const ROWS: number[] = [1, 2];\nexport const LIMIT = 3;\n",
+    );
+    write(
+        &src.join("lib.ts"),
+        r#"import * as o from "./other.ts";
+import { COUNTS } from "./other.ts";
+import * as p from "./other2.ts";
+import { ROWS } from "./other2.ts";
+const NS = o;
+export const L = p.LIMIT;
+export function dAliasPush(x: number): number {
+  NS.COUNTS.push(x);
+  return x;
+}
+export function dReadCounts(): number {
+  return COUNTS.length;
+}
+export function dReadRows(): number {
+  return ROWS.length;
+}
+"#,
+    );
+    let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+    let function = |id: &str| {
+        facts
+            .facts
+            .functions
+            .iter()
+            .find(|f| f.id == id)
+            .unwrap_or_else(|| panic!("{id}"))
+    };
+    assert_eq!(
+        function("lib.ts:dReadCounts").reads_changing_state,
+        ["other.ts:COUNTS"]
+    );
+    assert!(function("lib.ts:dReadRows").reads_changing_state.is_empty());
+    assert_eq!(function("lib.ts:dAliasPush").writes_state, ["lib.ts:NS"]);
+}
+
+/// The worst shapes of the lookups of issue #99: n functions each reading
+/// one of n properties of one table, a chain of n locals each handed the
+/// one before (the last called), n functions each finding a name in a
+/// typed table of functions, n bindings each made by a function returning
+/// the next one's call, n callbacks each handed a table's rows, and a
+/// namespace of n exports read by name and handed on n times each.
+fn opaque_shapes(src: &Path, n: usize) {
+    write(&src.join("package.json"), "{\"type\": \"module\"}\n");
+    let mut table = String::from("const T = {\n");
+    for i in 0..n {
+        table.push_str(&format!("  p{i}: {i},\n"));
+    }
+    table.push_str("};\n");
+    for i in 0..n {
+        table.push_str(&format!(
+            "export function f{i}(x: number): number {{\n  return x + T.p{i};\n}}\n"
+        ));
+    }
+    write(&src.join("table.ts"), &table);
+    let mut chain = String::from(
+        "const H = { run: (x: number): number => x + 1 };\nexport function run(x: number): number {\n  const h0 = H.run;\n",
+    );
+    for i in 1..n {
+        chain.push_str(&format!("  const h{i} = h{};\n", i - 1));
+    }
+    chain.push_str(&format!("  return h{}(x);\n}}\n", n - 1));
+    write(&src.join("chain.ts"), &chain);
+    let mut found = String::from(
+        "interface Command {\n  name: string;\n  run: () => number;\n}\nconst COMMANDS: Command[] = [{ name: \"a\", run: () => 1 }];\n",
+    );
+    for i in 0..n {
+        found.push_str(&format!(
+            "export function g{i}(): string {{\n  return COMMANDS.find((c) => c.name === \"k{i}\")?.name ?? \"\";\n}}\n"
+        ));
+    }
+    write(&src.join("found.ts"), &found);
+    let mut made = String::new();
+    for i in 0..n {
+        made.push_str(&format!(
+            "function mk{i}(): {{ v: number }} {{\n  return mk{}();\n}}\nconst a{i} = mk{i}();\n",
+            i + 1
+        ));
+    }
+    made.push_str(&format!(
+        "function mk{n}(): {{ v: number }} {{\n  return {{ v: 1 }};\n}}\nexport function last(): number {{\n  return a0.v;\n}}\n"
+    ));
+    write(&src.join("made.ts"), &made);
+    let mut rows = String::from("const ROWS = [{ n: 1, tags: [\"x\"] }];\n");
+    for i in 0..n {
+        rows.push_str(&format!(
+            "export function r{i}(): number[] {{\n  return ROWS.map((r) => r.n + {i}).filter((v) => v > 0);\n}}\n"
+        ));
+    }
+    write(&src.join("rows.ts"), &rows);
+    // A module of n exports reached through a namespace: n functions each
+    // reading one by name, n each handing the namespace on (issue #99,
+    // Argus on PR #100).
+    let mut exported = String::new();
+    for i in 0..n {
+        exported.push_str(&format!("export const b{i} = {{ n: [{i}] }};\n"));
+    }
+    write(&src.join("exported.ts"), &exported);
+    let mut ns = String::from("import * as o from \"./exported.ts\";\n");
+    for i in 0..n {
+        ns.push_str(&format!(
+            "export function u{i}(): number {{\n  return o.b{i}.n.length;\n}}\nexport function h{i}(f: (m: unknown) => void): void {{\n  f(o);\n}}\n"
+        ));
+    }
+    write(&src.join("ns.ts"), &ns);
+}
+
+/// The worst shapes of the copy and handing rules (issue #99, Momus on PR
+/// #100): an object of n primitives spread by n functions; a chain of n
+/// functions each handing its parameter to the next, the last changing
+/// it, each handed a table's rows by its own function; n standard methods
+/// replaced, next to a standard method that is not. A program of its own:
+/// with `opaque_shapes` the n=4000 one went past the frontend's 1 GiB data
+/// limit (the same before these rules, measured on each part).
+fn copies_shapes(src: &Path, n: usize) {
+    write(&src.join("package.json"), "{\"type\": \"module\"}\n");
+    let mut copies = String::from("const D = {\n");
+    for i in 0..n {
+        copies.push_str(&format!("  m{i}: {i},\n"));
+    }
+    copies.push_str("};\nconst R = { rows: [1, 2] };\nconst B = [1, 2, 3];\nexport function j(): number {\n  return B.indexOf(2);\n}\n");
+    // A member of D (n of them, past the parts followed) put in another
+    // object, and the names of D (`Object.keys`) each put in a new array.
+    copies.push_str("export function big(k: string, o: { v: number }): void {\n  o.v = D[k as keyof typeof D];\n}\nconst KEYS = Object.keys(D);\nexport function keys(): string[][] {\n  return KEYS.map((k) => [k]);\n}\n");
+    for i in 0..n {
+        copies.push_str(&format!(
+            "export function s{i}(): number {{\n  return {{ ...D, m{i}: 0 }}.m0;\n}}\nfunction c{i}(a: number[]): number {{\n  return c{}(a) + 1;\n}}\nexport function k{i}(): number {{\n  return c{i}(R.rows);\n}}\nArray.prototype.x{i} = function (): number {{\n  return {i};\n}};\n",
+            i + 1
+        ));
+    }
+    copies.push_str(&format!(
+        "function c{n}(a: number[]): number {{\n  a[0] = 1;\n  return 0;\n}}\n"
+    ));
+    write(&src.join("copies.ts"), &copies);
+}
+
+/// The facts of `opaque_shapes`, n = 2000 and 4000, in linear time (4000
+/// within three times 2000 plus a second), with what each shape must find.
+#[test]
+fn ts_facts_of_2000_opaque_uses_read_in_time() {
+    let mut took = Vec::new();
+    for n in [2000usize, 4000] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        opaque_shapes(&src, n);
+        let mut fastest = f64::MAX;
+        for _ in 0..2 {
+            let started = Instant::now();
+            let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+            let elapsed = started.elapsed().as_secs_f64();
+            assert!(elapsed < 60.0, "n={n}: {elapsed:.2}s");
+            let f = |id: &str| {
+                facts
+                    .facts
+                    .functions
+                    .iter()
+                    .find(|f| f.id == id)
+                    .unwrap_or_else(|| panic!("{id}"))
+            };
+            let last = n - 1;
+            assert!(f(&format!("table.ts:f{last}")).writes_state.is_empty());
+            assert_eq!(f("chain.ts:run").writes_state, ["chain.ts:H"]);
+            assert!(f(&format!("found.ts:g{last}")).writes_state.is_empty());
+            assert!(f(&format!("rows.ts:r{last}")).writes_state.is_empty());
+            // However deep the chain of calls, a0 gets a class: a read or,
+            // past the stack, a write of what is not known.
+            assert!(f("made.ts:last").writes_state.len() <= 1);
+            let u = f(&format!("ns.ts:u{last}"));
+            assert_eq!(u.reads_state, [format!("exported.ts:b{last}")]);
+            assert_eq!(u.reads_changing_state, u.reads_state);
+            assert_eq!(f(&format!("ns.ts:h{last}")).writes_state, ["exported.ts:*"]);
+            fastest = fastest.min(elapsed);
+        }
+        took.push(fastest);
+    }
+    assert!(
+        took[1] < 3.0 * took[0] + 1.0,
+        "n=2000 {:.2}s, n=4000 {:.2}s",
+        took[0],
+        took[1]
+    );
+}
+
+/// The facts of `copies_shapes`, n = 2000 and 4000, in linear time (4000
+/// within three times 2000 plus a second), with what each shape must find.
+#[test]
+fn ts_facts_of_2000_copies_read_in_time() {
+    let mut took = Vec::new();
+    for n in [2000usize, 4000] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        copies_shapes(&src, n);
+        let mut fastest = f64::MAX;
+        for _ in 0..2 {
+            let started = Instant::now();
+            let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+            let elapsed = started.elapsed().as_secs_f64();
+            assert!(elapsed < 60.0, "n={n}: {elapsed:.2}s");
+            let f = |id: &str| {
+                facts
+                    .facts
+                    .functions
+                    .iter()
+                    .find(|f| f.id == id)
+                    .unwrap_or_else(|| panic!("{id}"))
+            };
+            let last = n - 1;
+            assert!(f(&format!("copies.ts:s{last}")).writes_state.is_empty());
+            // However far the change, the rows are let out.
+            assert_eq!(f("copies.ts:k0").writes_state, ["copies.ts:R"]);
+            assert_eq!(
+                f(&format!("copies.ts:k{last}")).writes_state,
+                ["copies.ts:R"]
+            );
+            // The replaced methods are not `indexOf`.
+            assert!(f("copies.ts:j").writes_state.is_empty());
+            // Primitives, however many members.
+            assert!(f("copies.ts:big").writes_state.is_empty());
+            assert!(f("copies.ts:keys").writes_state.is_empty());
+            fastest = fastest.min(elapsed);
+        }
+        took.push(fastest);
+    }
+    assert!(
+        took[1] < 3.0 * took[0] + 1.0,
+        "n=2000 {:.2}s, n=4000 {:.2}s",
+        took[0],
+        took[1]
+    );
+}
+
+/// n functions each handing a module array to a project function with one
+/// object of n members (`argument`: `CFG`), four times (Momus's objargs
+/// probe on PR #100's second review), and one object with a function
+/// member. With `argument` a number, the same program hands no object.
+fn object_argument_shapes(src: &Path, n: usize, argument: &str) {
+    write(&src.join("package.json"), "{\"type\": \"module\"}\n");
+    let members: Vec<String> = (0..n).map(|i| format!("k{i}: {i}")).collect();
+    let mut text = format!(
+        "export function dot(a: number[], c: {{ k0: number }} | number): number {{\n  return a.length + (typeof c === \"number\" ? c : c.k0);\n}}\nconst TABLE = [1, 2, 3];\nexport const CFG = {{ {} }};\nconst RUN = {{ k0: 1, run: () => 1 }};\nexport function g(): number {{\n  return dot(TABLE, RUN);\n}}\n",
+        members.join(", ")
+    );
+    let calls = vec![format!("dot(TABLE, {argument})"); 4].join(" + ");
+    for i in 0..n {
+        text.push_str(&format!(
+            "export function f{i}(): number {{\n  return {calls} + {i};\n}}\n"
+        ));
+    }
+    write(&src.join("core.ts"), &text);
+}
+
+/// The facts of `object_argument_shapes`, n = 2000 and 4000, in linear
+/// time (4000 within three times 2000 plus a second): an object of plain
+/// members is no function to hand the array to, one with an arrow member
+/// is. Reading the object's members at each call took 4000 to only 2.3
+/// to 2.9 times 2000 (5.8 s and 16.9 s here), within that bound, so n =
+/// 4000 is also held to twice the same program handing a number plus a
+/// second.
+#[test]
+fn ts_facts_of_2000_object_arguments_read_in_time() {
+    let fastest_of = |src: &Path| {
+        let mut fastest = f64::MAX;
+        for _ in 0..2 {
+            let started = Instant::now();
+            rustport::partial::ts::read_facts(src).unwrap_or_else(|e| panic!("{e:?}"));
+            fastest = fastest.min(started.elapsed().as_secs_f64());
+        }
+        fastest
+    };
+    let control = {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        object_argument_shapes(&src, 4000, "1");
+        fastest_of(&src)
+    };
+    let mut took = Vec::new();
+    for n in [2000usize, 4000] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        object_argument_shapes(&src, n, "CFG");
+        let mut fastest = f64::MAX;
+        for _ in 0..2 {
+            let started = Instant::now();
+            let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+            let elapsed = started.elapsed().as_secs_f64();
+            assert!(elapsed < 60.0, "n={n}: {elapsed:.2}s");
+            let f = |id: &str| {
+                facts
+                    .facts
+                    .functions
+                    .iter()
+                    .find(|f| f.id == id)
+                    .unwrap_or_else(|| panic!("{id}"))
+            };
+            assert!(f("core.ts:f0").writes_state.is_empty());
+            assert!(f(&format!("core.ts:f{}", n - 1)).writes_state.is_empty());
+            assert!(
+                f("core.ts:g")
+                    .writes_state
+                    .contains(&"core.ts:TABLE".to_string()),
+                "{:?}",
+                f("core.ts:g").writes_state
+            );
+            fastest = fastest.min(elapsed);
+        }
+        took.push(fastest);
+    }
+    assert!(
+        took[1] < 3.0 * took[0] + 1.0,
+        "n=2000 {:.2}s, n=4000 {:.2}s",
+        took[0],
+        took[1]
+    );
+    assert!(
+        took[1] < 2.0 * control + 1.0,
+        "n=4000 {:.2}s, handing a number {control:.2}s",
+        took[1]
+    );
+}
+
 /// The worst shapes of the module-binding lookups (issue #94): a chain of n
 /// aliases of `console` used by n functions, a chain of n constants each
 /// naming the next one declared after it (ending in `Math`), a chain of n
 /// arrays from `[Date.now()]`, n counters a call made and n names
 /// destructured from `Math` called by n functions, n objects with a method
-/// and n arrays called through by n functions.
+/// and n arrays called through by n functions, and (issue #99) n object
+/// literals whose arrow changes an array that n functions read and n
+/// module bindings holding one namespace.
 fn module_name_shapes(src: &Path, n: usize) {
     write(&src.join("package.json"), "{\"type\": \"module\"}\n");
     let mut aliases = String::from("const a0 = console;\n");
@@ -884,6 +1990,26 @@ fn module_name_shapes(src: &Path, n: usize) {
         ));
     }
     write(&src.join("methods.ts"), &methods);
+    // n object literals each with an arrow changing its own array, n
+    // readers, and a default-exported arrow (issue #99): module-level
+    // function values the facts do not follow as functions.
+    // n module bindings each holding a namespace.
+    let mut closures = String::from("import * as m from \"./methods.ts\";\n");
+    for i in 0..n {
+        closures.push_str(&format!("const ns{i} = m;\n"));
+    }
+    for i in 0..n {
+        closures.push_str(&format!(
+            "const s{i}: number[] = [];\nconst h{i} = {{ a: (): void => {{ s{i}.push(1); }} }};\n"
+        ));
+    }
+    closures.push_str("export default (x: number): void => {\n  s0.push(x);\n};\n");
+    for i in 0..n {
+        closures.push_str(&format!(
+            "export function r{i}(): number {{\n  h{i}.a();\n  return s{i}.length;\n}}\n"
+        ));
+    }
+    write(&src.join("closures.ts"), &closures);
 }
 
 /// The facts of `module_name_shapes`, n = 2000 and 4000, in linear time
@@ -931,6 +2057,13 @@ fn ts_facts_of_2000_module_names_read_in_time() {
             assert_eq!(
                 f(&format!("methods.ts:u{last}")).writes_state,
                 [format!("methods.ts:o{last}")]
+            );
+            assert_eq!(
+                f(&format!("closures.ts:r{last}")).reads_changing_state,
+                [
+                    format!("closures.ts:h{last}"),
+                    format!("closures.ts:s{last}")
+                ]
             );
             fastest = fastest.min(elapsed);
         }
@@ -1095,6 +2228,12 @@ fn ts_observe_of_2000_functions_runs_in_time() {
         assert!(codes(f0).contains(&"returns_argument".to_string()), "{f0}");
         let g0 = entry(&report, "core.ts:g0");
         assert!(codes(g0).is_empty(), "{g0}");
+        // Past the budget nothing is known about the last ones (issue #99).
+        let last = entry(&report, &format!("core.ts:g{}", n - 1));
+        assert!(
+            codes(last).contains(&"cost_unchecked".to_string()),
+            "{last}"
+        );
         took.push(elapsed);
     }
     assert!(
