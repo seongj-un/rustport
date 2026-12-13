@@ -1588,6 +1588,26 @@ mod tests {
         }
     }
 
+    /// The I/O sweep finds a function using another name for `std::fs` (the
+    /// Go runtime's `use std::fs as sfs`), `File::open` and a renamed
+    /// `OpenOptions` (issue #99, Argus on PR #100's second review); not one
+    /// doing none of them. Before, the sweep saw `fs` only by that word, so
+    /// the Go runtime's `os::open` and `os::read_file` were covered by the
+    /// refused list alone.
+    #[test]
+    fn the_runtime_io_sweep_sees_renamed_io_modules_and_file_types() {
+        let text = "use std::fs as sfs;\nuse std::fs::File;\nuse std::fs::OpenOptions as Opts;\n\
+                    pub fn a(p: &str) -> bool { sfs::read(p).is_ok() }\n\
+                    pub fn b(p: &str) -> bool { File::open(p).is_ok() }\n\
+                    pub fn c(p: &str) -> bool { Opts::new().read(true).open(p).is_ok() }\n\
+                    pub fn e(x: i64) -> i64 { x + 1 }\n";
+        let found: Vec<String> = runtime_io(&[(String::from("os"), text)], &[])
+            .into_iter()
+            .map(|item| item.name)
+            .collect();
+        assert_eq!(found, ["a", "b", "c"]);
+    }
+
     /// The partial core check on n functions, each naming a field, a local,
     /// a bare call and a path with refused names around it, in a module of
     /// n `use` items: n = 2000 and 4000, 4000 within four times 2000 plus a
@@ -1626,8 +1646,10 @@ mod tests {
     }
 
     /// The public functions and methods of `sources` ((module, text)) that
-    /// reach I/O: a path through `fs`, `env` or `process`, a standard
-    /// stream, a printing macro, a file query on a path (`.exists()`), or
+    /// reach I/O: a path through `fs`, `env` or `process` (or another name
+    /// for one, `use std::fs as sfs`), `File::open`, `create` or `options`,
+    /// `OpenOptions`, a standard stream, a printing macro, a file query on
+    /// a path (`.exists()`), or
     /// a call of another such function of the same sources (a method by
     /// `.name(` or `Type::name(`, any other by name). Calling one of the
     /// `inert` functions ((type, name) for a method, (module, name) for a
@@ -1702,19 +1724,45 @@ mod tests {
             owner: None,
             fns: Vec::new(),
         };
+        // Other names for the I/O modules and file types (`use std::fs as
+        // sfs;` in the Go runtime, at any level), so `sfs::File::open`
+        // counts as `fs` (issue #99, Argus on PR #100's second review).
+        let mut aliases: std::collections::BTreeMap<String, String> = Default::default();
         for (module, text) in sources {
             walk.modules = if module.is_empty() {
                 Vec::new()
             } else {
                 vec![module.clone()]
             };
-            walk.visit_file(&syn::parse_file(text).unwrap());
+            let file = syn::parse_file(text).unwrap();
+            let tokens: Vec<String> = file
+                .to_token_stream()
+                .to_string()
+                .split_whitespace()
+                .map(str::to_string)
+                .collect();
+            for w in tokens.windows(3) {
+                if w[1] == "as"
+                    && matches!(
+                        w[0].as_str(),
+                        "fs" | "env" | "process" | "File" | "OpenOptions"
+                    )
+                {
+                    aliases.insert(w[2].clone(), w[0].clone());
+                }
+            }
+            walk.visit_file(&file);
         }
         let direct = |t: &[String], i: usize| {
-            let word = t[i].as_str();
+            let word = aliases.get(&t[i]).map_or(t[i].as_str(), String::as_str);
             let prev = i.checked_sub(1).map(|j| t[j].as_str());
             let next = t.get(i + 1).map(String::as_str);
+            let after = t.get(i + 2).map(String::as_str);
             (matches!(word, "fs" | "env" | "process") && (prev == Some("::") || next == Some("::")))
+                || (word == "File"
+                    && next == Some("::")
+                    && matches!(after, Some("open" | "create" | "create_new" | "options")))
+                || word == "OpenOptions"
                 || (matches!(word, "stdout" | "stderr" | "stdin") && prev == Some("::"))
                 || (matches!(word, "print" | "println" | "eprint" | "eprintln" | "dbg")
                     && next == Some("!"))
