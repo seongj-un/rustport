@@ -1,0 +1,2 @@
+# A block size of zero.
+args = ["-b", "0", "pack", "x"]

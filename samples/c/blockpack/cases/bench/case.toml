@@ -1,0 +1,3 @@
+# The benchmark case: 32 MiB of generated run-heavy bytes packed in 4 KiB blocks (8192 calls of pack_block).
+args = ["bench", "32"]
+timeout_secs = 120

@@ -1,0 +1,2 @@
+# Statistics of an empty file.
+args = ["stats", "empty.txt"]

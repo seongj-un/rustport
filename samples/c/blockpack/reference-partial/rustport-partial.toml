@@ -1,0 +1,16 @@
+# The reference selection of blockpack's partial conversion
+# (docs/partial.md "C"): the computing core of pack.c. The core these
+# functions need is core/src/pack.rs beside this file.
+# Moved with them (they call these):
+#   pack.c:adler32
+#   pack.c:get_le32
+#   pack.c:put_le32
+#   pack.c:rle_decode
+#   pack.c:rle_encode
+functions = [
+    "pack.c:pack_block",
+    "pack.c:unpack_block",
+    "pack.c:block_stats",
+    "pack.c:minmax",
+    "pack.c:count_fields",
+]

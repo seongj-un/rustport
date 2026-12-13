@@ -1,0 +1,2 @@
+# Run, byte and checksum statistics per 512-byte block.
+args = ["-b", "512", "stats", "runs.bin"]

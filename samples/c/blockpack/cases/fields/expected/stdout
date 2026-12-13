@@ -1,0 +1,7 @@
+   3  name,qty,price
+   3  apple,3,1.20
+   3  pear,,0.80
+   1  
+   6  last,1,2,3,4,5
+   1  no delimiter here
+lines 6, fields 17, widest 6

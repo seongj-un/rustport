@@ -1,0 +1,2 @@
+# Unpacks blocks the original packed and writes the bytes back.
+args = ["-o", "plain.bin", "unpack", "runs.bpk"]

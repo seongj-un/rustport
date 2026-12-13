@@ -1,0 +1,2 @@
+# An empty file: no block.
+args = ["pack", "empty.txt"]
