@@ -543,11 +543,20 @@ function symbolKind(symbol, text) {
   if (!decl) return { kind: "global", name: text };
   const sf = decl.getSourceFile();
   if (!isProjectFile(sf)) return { kind: "global", name: text };
-  if (ts.isSourceFile(decl)) return { kind: "namespace", symbol };
+  if (ts.isSourceFile(decl)) return { kind: "namespace", symbol, file: relOf(sf) };
   if (functionIds.has(decl)) return { kind: "function", id: functionIds.get(decl) };
   if (classIds.has(decl)) return { kind: "class", id: classIds.get(decl) };
   if (stateIds.has(decl)) return { kind: "state", decl, ...stateIds.get(decl) };
   if (ts.isParameter(decl)) return { kind: "param", decl };
+  // An export no kind above names (issue #99, Argus on PR #100's second
+  // review): `export default <expression>` (an arrow, a function
+  // expression, an object literal) and an anonymous default function or
+  // class. What it runs or changes is not followed, so a use of it is a
+  // use of its whole module (below `use`), as a namespace handed on.
+  if (ts.isExportAssignment(decl)
+    || ((ts.isFunctionDeclaration(decl) || ts.isClassDeclaration(decl)) && !decl.name)) {
+    return { kind: "unknown", symbol: checker.getSymbolAtLocation(sf) ?? sf.symbol, file: relOf(sf) };
+  }
   const alias = aliasOf(decl);
   if (alias !== undefined) return { kind: "alias", name: alias };
   return { kind: "local", decl };
@@ -1669,21 +1678,20 @@ function factsOf(entry) {
       if (!k.name.includes(".") && ts.isPropertyAccessExpression(p) && p.expression === n) {
         builtins.add(`${k.name}.${p.name.text}`);
       }
-    } else if (k.kind === "namespace") {
-      const read = namespaceRead(n);
-      const exports = exportsOf(k.symbol);
+    } else if (k.kind === "namespace" || k.kind === "unknown") {
+      const read = k.kind === "namespace" ? namespaceRead(n) : undefined;
+      const exports = read ? exportsOf(k.symbol) : undefined;
       if (read && exports.has(read.name) && exports.get(read.name) !== undefined) {
         use(read.node, symbolKind(exports.get(read.name), read.name), read.name);
       } else {
-        // Handed on, a computed key, spread, a name it does not export:
-        // any of its exports may run or change. The function writes
-        // `<module>:*` (so it is left out), and every opaque binding the
-        // module exports is changed for its readers (below `changed`).
-        // One entry per use, not one per export: n functions handing on
-        // a module of n exports stay linear.
-        const sf = k.symbol.valueDeclaration;
-        writesState.add(`${relOf(sf)}:*`);
-        wholesale.add(k.symbol);
+        // Handed on, a computed key, spread, a name it does not export, an
+        // export of unknown kind: any of its exports may run or change.
+        // The function writes `<module>:*` (so it is left out), and every
+        // opaque binding the module exports is changed for its readers
+        // (below `changed`). One entry per use, not one per export: n
+        // functions handing on a module of n exports stay linear.
+        writesState.add(`${k.file}:*`);
+        if (k.symbol) wholesale.add(k.symbol);
       }
     } else if (k.kind === "global") {
       builtins.add(name);
@@ -1981,21 +1989,27 @@ function topLevelWrites(sf, into) {
     const k = kindOf(r);
     if (k.kind === "state") into.add(k.id);
   };
+  // A project function's changes are its own facts. Any other function at
+  // module level may run later and is not followed as a function: an
+  // `export default` arrow or anonymous function, an object literal's
+  // method, a constructor, a callback handed at import. Its changes count
+  // as the module's (issue #99, Argus on PR #100's second review): a
+  // reader of what it changes reads changing state.
   const walk = (n) => {
-    if (isFunctionLike(n) || ts.isClassDeclaration(n) || ts.isClassExpression(n)) return;
+    if (functionIds.has(n)) return;
     if (ts.isBinaryExpression(n) && n.operatorToken.kind >= ts.SyntaxKind.FirstAssignment
       && n.operatorToken.kind <= ts.SyntaxKind.LastAssignment) note(n.left);
     if ((ts.isPrefixUnaryExpression(n) || ts.isPostfixUnaryExpression(n))
       && (n.operator === ts.SyntaxKind.PlusPlusToken || n.operator === ts.SyntaxKind.MinusMinusToken)) note(n.operand);
     if (ts.isDeleteExpression(n)) note(n.expression);
-    if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression) && MUTATING_METHODS.has(n.expression.name.text)) {
-      note(n.expression.expression);
+    if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression)) {
+      if (MUTATING_METHODS.has(n.expression.name.text)) note(n.expression.expression);
+      const full = ts.isIdentifier(n.expression.expression) ? `${n.expression.expression.text}.${n.expression.name.text}` : "";
+      if (MUTATING_FUNCTIONS.has(full) && n.arguments.length > 0) note(n.arguments[0]);
     }
     ts.forEachChild(n, walk);
   };
-  for (const s of sf.statements) {
-    if (!ts.isFunctionDeclaration(s) && !ts.isClassDeclaration(s)) walk(s);
-  }
+  for (const s of sf.statements) walk(s);
 }
 
 const out = [];

@@ -1474,6 +1474,119 @@ export function g17(): number { return h17(T17); }
     }
 }
 
+/// What `export default` hands out without a name (an arrow, an object
+/// literal; issue #99, Argus's D1 and N6 on PR #100's second review) is no
+/// project function or module binding the facts follow: calling it by
+/// name or through the namespace uses its whole module (`<module>:*`), so
+/// the caller is left out and the module's exports change for their
+/// readers. A function value at module level that is not a project
+/// function (the default arrow, an object literal's method) changes what
+/// it changes for its readers too.
+#[test]
+fn ts_facts_take_an_unnamed_default_export_as_its_whole_module() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    write(&src.join("package.json"), "{\"type\": \"module\"}\n");
+    write(
+        &src.join("other.ts"),
+        r#"const LOG: number[] = [];
+const SEEN: number[] = [];
+export const COUNTS: number[] = [0, 0];
+export default (s: number): void => {
+  LOG.push(s);
+};
+const H = {
+  a: (): void => {
+    SEEN.push(1);
+  },
+};
+export function callH(): void {
+  H.a();
+}
+export function logged(): number {
+  return LOG.length;
+}
+export function seen(): number {
+  return SEEN.length;
+}
+"#,
+    );
+    write(
+        &src.join("obj.ts"),
+        r#"const BUMPS: number[] = [];
+export default {
+  bump(): void {
+    BUMPS.push(7);
+  },
+};
+export function bumps(): number {
+  return BUMPS.length;
+}
+"#,
+    );
+    write(
+        &src.join("lib.ts"),
+        r#"import * as o from "./other.ts";
+import addLog, { COUNTS } from "./other.ts";
+import d from "./obj.ts";
+import * as ob from "./obj.ts";
+export function dDefaultFn(x: number): number {
+  addLog(x);
+  return x;
+}
+export function dNsDefaultFn(x: number): number {
+  o.default(x);
+  return x;
+}
+export function nDefault(x: number): number {
+  d.bump();
+  return x;
+}
+export function nNsDefault(x: number): number {
+  ob.default.bump();
+  return x;
+}
+export function dReadCounts(): number {
+  return COUNTS.length;
+}
+export function dPure(x: number): number {
+  return x - 1;
+}
+"#,
+    );
+    let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+    let function = |id: &str| {
+        facts
+            .facts
+            .functions
+            .iter()
+            .find(|f| f.id == id)
+            .unwrap_or_else(|| panic!("{id}"))
+    };
+    for (name, module) in [
+        ("dDefaultFn", "other.ts"),
+        ("dNsDefaultFn", "other.ts"),
+        ("nDefault", "obj.ts"),
+        ("nNsDefault", "obj.ts"),
+    ] {
+        assert_eq!(
+            function(&format!("lib.ts:{name}")).writes_state,
+            [format!("{module}:*")],
+            "{name}"
+        );
+    }
+    for (id, state) in [
+        ("lib.ts:dReadCounts", "other.ts:COUNTS"),
+        ("other.ts:logged", "other.ts:LOG"),
+        ("other.ts:seen", "other.ts:SEEN"),
+        ("obj.ts:bumps", "obj.ts:BUMPS"),
+    ] {
+        assert_eq!(function(id).reads_changing_state, [state], "{id}");
+    }
+    let pure = function("lib.ts:dPure");
+    assert!(pure.writes_state.is_empty() && pure.reads_changing_state.is_empty());
+}
+
 /// The worst shapes of the lookups of issue #99: n functions each reading
 /// one of n properties of one table, a chain of n locals each handed the
 /// one before (the last called), n functions each finding a name in a
@@ -1763,7 +1876,8 @@ fn ts_facts_of_2000_object_arguments_read_in_time() {
 /// naming the next one declared after it (ending in `Math`), a chain of n
 /// arrays from `[Date.now()]`, n counters a call made and n names
 /// destructured from `Math` called by n functions, n objects with a method
-/// and n arrays called through by n functions.
+/// and n arrays called through by n functions, and (issue #99) n object
+/// literals whose arrow changes an array that n functions read.
 fn module_name_shapes(src: &Path, n: usize) {
     write(&src.join("package.json"), "{\"type\": \"module\"}\n");
     let mut aliases = String::from("const a0 = console;\n");
@@ -1820,6 +1934,22 @@ fn module_name_shapes(src: &Path, n: usize) {
         ));
     }
     write(&src.join("methods.ts"), &methods);
+    // n object literals each with an arrow changing its own array, n
+    // readers, and a default-exported arrow (issue #99): module-level
+    // function values the facts do not follow as functions.
+    let mut closures = String::new();
+    for i in 0..n {
+        closures.push_str(&format!(
+            "const s{i}: number[] = [];\nconst h{i} = {{ a: (): void => {{ s{i}.push(1); }} }};\n"
+        ));
+    }
+    closures.push_str("export default (x: number): void => {\n  s0.push(x);\n};\n");
+    for i in 0..n {
+        closures.push_str(&format!(
+            "export function r{i}(): number {{\n  h{i}.a();\n  return s{i}.length;\n}}\n"
+        ));
+    }
+    write(&src.join("closures.ts"), &closures);
 }
 
 /// The facts of `module_name_shapes`, n = 2000 and 4000, in linear time
@@ -1867,6 +1997,13 @@ fn ts_facts_of_2000_module_names_read_in_time() {
             assert_eq!(
                 f(&format!("methods.ts:u{last}")).writes_state,
                 [format!("methods.ts:o{last}")]
+            );
+            assert_eq!(
+                f(&format!("closures.ts:r{last}")).reads_changing_state,
+                [
+                    format!("closures.ts:h{last}"),
+                    format!("closures.ts:s{last}")
+                ]
             );
             fastest = fastest.min(elapsed);
         }
