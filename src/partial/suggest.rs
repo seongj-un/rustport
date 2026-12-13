@@ -1380,7 +1380,11 @@ pub fn progress(stdout_is_json: bool, line: &str) {
 
 /// `rustport suggest`.
 pub fn suggest(options: &SuggestOptions) -> Result<bool, Error> {
-    if crate::partial::ts::suggest::project_lang(&options.project, options.lang)? == Lang::Ts {
+    let lang = crate::partial::ts::suggest::project_lang(&options.project, options.lang)?;
+    if lang == Lang::C {
+        return crate::partial::c::suggest::suggest(options);
+    }
+    if lang == Lang::Ts {
         return crate::partial::ts::suggest::suggest(options);
     }
     let isolation = convert::isolation()?;

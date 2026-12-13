@@ -1,0 +1,732 @@
+//! What `suggest` reads about the functions of a C project (docs/partial.md
+//! "C"): from the same clang syntax trees the C frontend reads, one walk
+//! over each definition's body with an explicit stack. Per function: where
+//! it is (file, byte range, the name's offset) for the linking code, the
+//! project functions it calls or names, the other functions it calls by
+//! name, the mutable global and `static` state it names, whether a `FILE`
+//! appears, and what the safety score counts (pointer arithmetic, reads
+//! and writes through pointers, buffer copies, memory management).
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::Serialize;
+use serde_json::Value;
+
+use crate::frontend_c::build::{Unit, module_of};
+use crate::frontend_c::clang;
+use crate::partial::suggest::SafetyCounts;
+
+/// What [`facts`] found.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct CFacts {
+    pub functions: Vec<CFunction>,
+    /// Per `.c` file of the build, the function definitions its unit holds
+    /// (its own and those of project headers it includes), by id: the
+    /// profile build registers each of them in that unit.
+    pub units: Vec<UnitFunctions>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UnitFunctions {
+    pub file: String,
+    /// (id, C name).
+    pub defined: Vec<(String, String)>,
+}
+
+/// One function definition.
+#[derive(Debug, Clone, Serialize)]
+pub struct CFunction {
+    /// `pack.c:rle_encode`: the module (the `.c` file a header's items go
+    /// to) and the C name, as the rules' slots name it.
+    pub id: String,
+    pub module: String,
+    /// The file the definition is in.
+    pub file: String,
+    pub name: String,
+    pub line: u32,
+    pub end_line: u32,
+    pub lines: u32,
+    /// The definition's bytes in `file`, and the name's offset; None when
+    /// a macro writes them (the linking code cannot rewrite it).
+    pub span: Option<(usize, usize)>,
+    pub name_at: Option<usize>,
+    pub storage: Option<String>,
+    pub is_inline: bool,
+    pub variadic: bool,
+    /// The return type as clang spells it (`size_t`, `struct stats`).
+    pub returns: String,
+    pub params: Vec<CParamFacts>,
+    /// Project functions it calls or names (a pointer to one), by id.
+    pub calls: Vec<String>,
+    /// Other functions it calls or names, by name.
+    pub std_calls: BTreeSet<String>,
+    /// Mutable file-scope variables it names: (name, `project` or
+    /// `system`).
+    pub globals: BTreeSet<(String, String)>,
+    /// Its mutable `static` (or `extern`) locals.
+    pub statics: BTreeSet<String>,
+    /// A `FILE` type appears in it.
+    pub file_type: bool,
+    pub safety: SafetyCounts,
+    pub loop_depth: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CParamFacts {
+    pub name: String,
+    /// As clang spells it (`const unsigned char *`).
+    pub c_type: String,
+}
+
+/// Functions that copy or fill buffers.
+pub const BUFFER_COPIES: &[&str] = &[
+    "memcpy",
+    "memmove",
+    "memset",
+    "memccpy",
+    "strcpy",
+    "strncpy",
+    "stpcpy",
+    "stpncpy",
+    "strcat",
+    "strncat",
+    "sprintf",
+    "snprintf",
+    "vsprintf",
+    "vsnprintf",
+    "strdup",
+    "strndup",
+    "bcopy",
+];
+
+/// Functions that manage memory.
+pub const MEMORY: &[&str] = &[
+    "malloc",
+    "calloc",
+    "realloc",
+    "reallocarray",
+    "free",
+    "aligned_alloc",
+    "posix_memalign",
+];
+
+/// The facts of every function definition in `units`. `sources` holds the
+/// project's `.c` and `.h` files; `c_files` are the build's `.c` files.
+pub fn facts(units: &[Unit], sources: &BTreeMap<String, String>, c_files: &[String]) -> CFacts {
+    // Project function names with a definition: a call of one is a call
+    // edge; any other name is a library function.
+    let mut defined: BTreeMap<String, Vec<(String, bool)>> = BTreeMap::new();
+    for unit in units {
+        for (file, node) in &unit.decls {
+            if is_definition(node)
+                && let Some(name) = clang::name(node)
+            {
+                let entry = defined.entry(name.to_string()).or_default();
+                let is_static = storage(node).as_deref() == Some("static");
+                if !entry.iter().any(|(f, _)| f == file) {
+                    entry.push((file.clone(), is_static));
+                }
+            }
+        }
+    }
+    let mut lines: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    let mut out = CFacts::default();
+    let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
+    for unit in units {
+        // File-scope variables of the project: clang node id to (name,
+        // mutable). Ids are per unit.
+        let mut globals: BTreeMap<&str, (&str, bool)> = BTreeMap::new();
+        for (_, node) in &unit.decls {
+            if clang::kind(node) == "VarDecl"
+                && let (Some(id), Some(name)) = (node_id(node), clang::name(node))
+            {
+                globals.insert(id, (name, !const_object(type_text(node))));
+            }
+        }
+        let mut here = UnitFunctions {
+            file: unit.file.clone(),
+            defined: Vec::new(),
+        };
+        for (file, node) in &unit.decls {
+            if !is_definition(node) {
+                continue;
+            }
+            let Some(name) = clang::name(node) else {
+                continue;
+            };
+            let module = module_of(file, c_files);
+            let id = format!("{module}:{name}");
+            here.defined.push((id.clone(), name.to_string()));
+            if !seen.insert((file.clone(), name.to_string())) {
+                continue;
+            }
+            let text = sources.get(file).map_or("", String::as_str);
+            let starts = lines
+                .entry(file.as_str())
+                .or_insert_with(|| line_starts(text));
+            let f = function(
+                node,
+                Place {
+                    id,
+                    module: module.clone(),
+                    file: file.clone(),
+                    name: name.to_string(),
+                },
+                text,
+                starts,
+                &globals,
+                &defined,
+                c_files,
+            );
+            out.functions.push(f);
+        }
+        out.units.push(here);
+    }
+    out
+}
+
+struct Place {
+    id: String,
+    module: String,
+    file: String,
+    name: String,
+}
+
+fn is_definition(node: &Value) -> bool {
+    clang::kind(node) == "FunctionDecl"
+        && clang::children(node)
+            .iter()
+            .any(|c| clang::kind(c) == "CompoundStmt")
+}
+
+fn storage(node: &Value) -> Option<String> {
+    node.get("storageClass")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
+fn node_id(node: &Value) -> Option<&str> {
+    node.get("id").and_then(Value::as_str)
+}
+
+/// The type as written (`qualType`).
+fn type_text(node: &Value) -> &str {
+    clang::qual_type(node).map_or("", |(q, _)| q)
+}
+
+/// The type as written, or its desugared form when there is one (a
+/// typedef of a pointer).
+fn plain_type(node: &Value) -> &str {
+    clang::qual_type(node).map_or("", |(q, d)| d.unwrap_or(q))
+}
+
+/// Whether a variable of this type can never change: its base is `const`
+/// and every pointer level is `const` too (`const char *const NAMES[]`),
+/// so nothing it holds or points to is written through it.
+pub fn const_object(ty: &str) -> bool {
+    let words: Vec<&str> = ty
+        .split(|c: char| c.is_whitespace() || c == '[' || c == ']')
+        .filter(|w| !w.is_empty())
+        .collect();
+    let mut base_const = false;
+    let mut stars = 0usize;
+    let mut const_stars = 0usize;
+    for (i, w) in words.iter().enumerate() {
+        let w = w.trim_end_matches(|c: char| c.is_ascii_digit());
+        if w.chars().all(|c| c == '*') && !w.is_empty() {
+            stars += w.len();
+            if words.get(i + 1) == Some(&"const") {
+                const_stars += 1;
+            }
+            continue;
+        }
+        if w == "const" && stars == 0 {
+            base_const = true;
+        }
+        if let Some(rest) = w.strip_prefix('*') {
+            // `*const` written together.
+            stars += 1;
+            if rest == "const" {
+                const_stars += 1;
+            }
+        }
+    }
+    base_const && stars == const_stars
+}
+
+fn line_starts(text: &str) -> Vec<usize> {
+    let mut starts = vec![0];
+    for (i, b) in text.bytes().enumerate() {
+        if b == b'\n' {
+            starts.push(i + 1);
+        }
+    }
+    starts
+}
+
+fn line_of(starts: &[usize], offset: usize) -> u32 {
+    let i = match starts.binary_search(&offset) {
+        Ok(i) => i,
+        Err(i) => i.saturating_sub(1),
+    };
+    u32::try_from(i + 1).unwrap_or(u32::MAX)
+}
+
+/// The offset of a plain location (not in a macro), when the text there is
+/// `want`.
+fn plain_offset(loc: &Value, text: &str, want: &str) -> Option<usize> {
+    if loc.get("spellingLoc").is_some() || loc.get("expansionLoc").is_some() {
+        return None;
+    }
+    let at = usize::try_from(loc.get("offset")?.as_u64()?).ok()?;
+    (text.get(at..at.checked_add(want.len())?) == Some(want)).then_some(at)
+}
+
+/// Functions whose call reads or writes outside the program's memory.
+pub const IO_FUNCTIONS: &[&str] = &[
+    "printf",
+    "fprintf",
+    "vprintf",
+    "vfprintf",
+    "dprintf",
+    "puts",
+    "fputs",
+    "putchar",
+    "fputc",
+    "putc",
+    "fwrite",
+    "fread",
+    "fgets",
+    "fgetc",
+    "getc",
+    "getchar",
+    "gets",
+    "ungetc",
+    "scanf",
+    "fscanf",
+    "vscanf",
+    "vfscanf",
+    "getline",
+    "getdelim",
+    "fopen",
+    "fdopen",
+    "freopen",
+    "fclose",
+    "fflush",
+    "fseek",
+    "fseeko",
+    "ftell",
+    "ftello",
+    "rewind",
+    "fgetpos",
+    "fsetpos",
+    "feof",
+    "ferror",
+    "clearerr",
+    "perror",
+    "remove",
+    "rename",
+    "tmpfile",
+    "tmpnam",
+    "setvbuf",
+    "setbuf",
+    "fileno",
+    "popen",
+    "pclose",
+    "open",
+    "openat",
+    "creat",
+    "close",
+    "read",
+    "write",
+    "pread",
+    "pwrite",
+    "lseek",
+    "stat",
+    "fstat",
+    "lstat",
+    "unlink",
+    "mkdir",
+    "rmdir",
+    "opendir",
+    "readdir",
+    "closedir",
+    "chdir",
+    "getcwd",
+    "access",
+    "socket",
+    "connect",
+    "bind",
+    "listen",
+    "accept",
+    "send",
+    "recv",
+    "sendto",
+    "recvfrom",
+    "select",
+    "poll",
+    "ioctl",
+    "fcntl",
+    "dup",
+    "dup2",
+    "pipe",
+    "fork",
+    "execv",
+    "execve",
+    "execvp",
+    "execl",
+    "execlp",
+    "system",
+    "wait",
+    "waitpid",
+    "getpid",
+    "getppid",
+    "getenv",
+    "secure_getenv",
+    "setenv",
+    "putenv",
+    "unsetenv",
+    "exit",
+    "_exit",
+    "_Exit",
+    "abort",
+    "atexit",
+    "at_quick_exit",
+    "quick_exit",
+    "mmap",
+    "munmap",
+    "sleep",
+    "usleep",
+    "nanosleep",
+    "__errno_location",
+    "__assert_fail",
+    "isatty",
+];
+
+/// Functions whose result changes from run to run or with the locale.
+pub const NONDETERMINISTIC_FUNCTIONS: &[&str] = &[
+    "time",
+    "clock",
+    "clock_gettime",
+    "gettimeofday",
+    "timespec_get",
+    "difftime",
+    "mktime",
+    "localtime",
+    "gmtime",
+    "localtime_r",
+    "gmtime_r",
+    "strftime",
+    "asctime",
+    "ctime",
+    "rand",
+    "srand",
+    "rand_r",
+    "random",
+    "srandom",
+    "drand48",
+    "erand48",
+    "lrand48",
+    "mrand48",
+    "srand48",
+    "arc4random",
+    "getrandom",
+    "setlocale",
+    "localeconv",
+    "nl_langinfo",
+];
+
+/// Non-local jumps and signals.
+pub const DYNAMIC_FUNCTIONS: &[&str] = &[
+    "setjmp",
+    "_setjmp",
+    "sigsetjmp",
+    "__sigsetjmp",
+    "longjmp",
+    "_longjmp",
+    "siglongjmp",
+    "signal",
+    "raise",
+    "sigaction",
+    "sigprocmask",
+    "alarm",
+    "pause",
+    "kill",
+    "dlopen",
+    "dlsym",
+];
+
+/// The standard streams, which C code names as variables.
+const STREAMS: &[&str] = &["stdin", "stdout", "stderr"];
+
+#[allow(clippy::too_many_arguments)]
+fn function(
+    node: &Value,
+    place: Place,
+    text: &str,
+    starts: &[usize],
+    globals: &BTreeMap<&str, (&str, bool)>,
+    defined: &BTreeMap<String, Vec<(String, bool)>>,
+    c_files: &[String],
+) -> CFunction {
+    let span = clang::byte_range(node).filter(|&(s, e)| e <= text.len() && s < e);
+    // A definition a macro writes has its range in the expansion: the
+    // bytes there are the macro's name, not the definition.
+    let span = span.filter(|&(s, _)| {
+        node.get("range")
+            .and_then(|r| r.get("begin"))
+            .is_some_and(|b| b.get("expansionLoc").is_none() && b.get("spellingLoc").is_none())
+            && text.is_char_boundary(s)
+    });
+    let name_at = node
+        .get("loc")
+        .and_then(|loc| plain_offset(loc, text, &place.name));
+    let (line, end_line) = match span {
+        Some((s, e)) => (line_of(starts, s), line_of(starts, e.saturating_sub(1))),
+        None => {
+            let at = node
+                .get("loc")
+                .and_then(|l| l.get("offset"))
+                .and_then(Value::as_u64)
+                .and_then(|o| usize::try_from(o).ok())
+                .unwrap_or(0);
+            (line_of(starts, at), line_of(starts, at))
+        }
+    };
+    let returns = type_text(node)
+        .split_once('(')
+        .map_or("", |(ret, _)| ret)
+        .trim()
+        .to_string();
+    let mut params = Vec::new();
+    let mut locals: BTreeSet<&str> = BTreeSet::new();
+    for child in clang::children(node) {
+        if clang::kind(child) == "ParmVarDecl" {
+            params.push(CParamFacts {
+                name: clang::name(child).unwrap_or("").to_string(),
+                c_type: type_text(child).to_string(),
+            });
+            if let Some(id) = node_id(child) {
+                locals.insert(id);
+            }
+        }
+    }
+    let mut f = CFunction {
+        id: place.id,
+        module: place.module,
+        file: place.file.clone(),
+        name: place.name,
+        line,
+        end_line,
+        lines: end_line.saturating_sub(line) + 1,
+        span,
+        name_at,
+        storage: storage(node),
+        is_inline: node.get("inline").and_then(Value::as_bool) == Some(true),
+        variadic: node.get("variadic").and_then(Value::as_bool) == Some(true),
+        returns,
+        params,
+        calls: Vec::new(),
+        std_calls: BTreeSet::new(),
+        globals: BTreeSet::new(),
+        statics: BTreeSet::new(),
+        file_type: mentions_file(plain_type(node)) || mentions_file(type_text(node)),
+        safety: SafetyCounts::default(),
+        loop_depth: 0,
+    };
+    let mut calls: BTreeSet<String> = BTreeSet::new();
+    let mut statics: BTreeSet<&str> = BTreeSet::new();
+    let mut stack: Vec<(&Value, u32)> = clang::children(node)
+        .iter()
+        .filter(|c| clang::kind(c) == "CompoundStmt")
+        .map(|c| (c, 0))
+        .collect();
+    while let Some((n, depth)) = stack.pop() {
+        let kind = clang::kind(n);
+        if mentions_file(plain_type(n)) {
+            f.file_type = true;
+        }
+        let opcode = n.get("opcode").and_then(Value::as_str).unwrap_or("");
+        let children = clang::children(n);
+        match kind {
+            "VarDecl" => {
+                let id = node_id(n).unwrap_or("");
+                match n.get("storageClass").and_then(Value::as_str) {
+                    Some("static") | Some("extern") => {
+                        if !const_object(type_text(n)) {
+                            f.statics.insert(clang::name(n).unwrap_or("").to_string());
+                        }
+                        statics.insert(id);
+                    }
+                    _ => {
+                        locals.insert(id);
+                    }
+                }
+            }
+            "DeclRefExpr" => {
+                if let Some(target) = n.get("referencedDecl") {
+                    let target_kind = target.get("kind").and_then(Value::as_str).unwrap_or("");
+                    let target_id = target.get("id").and_then(Value::as_str).unwrap_or("");
+                    let target_name = target.get("name").and_then(Value::as_str).unwrap_or("");
+                    match target_kind {
+                        "FunctionDecl" => match resolve(target_name, &place.file, defined) {
+                            Some(file) => {
+                                calls
+                                    .insert(format!("{}:{target_name}", module_of(&file, c_files)));
+                            }
+                            None => {
+                                // Each place a copying or allocating
+                                // function is named counts.
+                                if BUFFER_COPIES.contains(&target_name)
+                                    || target_name.starts_with("__builtin___mem")
+                                {
+                                    f.safety.buffer_copies += 1;
+                                } else if MEMORY.contains(&target_name) {
+                                    f.safety.memory += 1;
+                                }
+                                f.std_calls.insert(target_name.to_string());
+                            }
+                        },
+                        "VarDecl"
+                            if !locals.contains(target_id) && !statics.contains(target_id) =>
+                        {
+                            match globals.get(target_id) {
+                                Some((name, true)) => {
+                                    f.globals.insert((name.to_string(), "project".into()));
+                                }
+                                Some((_, false)) => {}
+                                None => {
+                                    if STREAMS.contains(&target_name) {
+                                        f.file_type = true;
+                                    }
+                                    f.globals.insert((target_name.to_string(), "system".into()));
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            "BinaryOperator" if matches!(opcode, "+" | "-") => {
+                if children.iter().any(|c| is_pointer_type(plain_type(c))) {
+                    f.safety.pointer_arith += 1;
+                }
+            }
+            "CompoundAssignOperator" if matches!(opcode, "+=" | "-=") => {
+                if children
+                    .first()
+                    .is_some_and(|c| is_pointer_type(plain_type(c)))
+                {
+                    f.safety.pointer_arith += 1;
+                }
+            }
+            "UnaryOperator" => {
+                let operand = children.first().map_or("", |c| plain_type(c));
+                if matches!(opcode, "++" | "--") && is_pointer_type(plain_type(n)) {
+                    f.safety.pointer_arith += 1;
+                } else if opcode == "*" && is_pointer_type(operand) {
+                    f.safety.pointer_access += 1;
+                }
+            }
+            "ArraySubscriptExpr" => {
+                let decayed = children.first().is_some_and(|base| {
+                    clang::kind(base) == "ImplicitCastExpr"
+                        && base.get("castKind").and_then(Value::as_str)
+                            == Some("ArrayToPointerDecay")
+                });
+                if !decayed {
+                    f.safety.pointer_access += 1;
+                }
+            }
+            "MemberExpr" if n.get("isArrow").and_then(Value::as_bool) == Some(true) => {
+                f.safety.pointer_access += 1;
+            }
+            _ => {}
+        }
+        let inner = if matches!(kind, "ForStmt" | "WhileStmt" | "DoStmt") {
+            depth + 1
+        } else {
+            depth
+        };
+        f.loop_depth = f.loop_depth.max(inner);
+        for child in children.iter().rev() {
+            stack.push((child, inner));
+        }
+    }
+    f.calls = calls.into_iter().collect();
+    f
+}
+
+/// Where a called project function is defined: a `static` one in the
+/// caller's file first, then the one with outside linkage, then any.
+fn resolve(
+    name: &str,
+    caller_file: &str,
+    defined: &BTreeMap<String, Vec<(String, bool)>>,
+) -> Option<String> {
+    let found = defined.get(name)?;
+    found
+        .iter()
+        .find(|(file, is_static)| *is_static && file == caller_file)
+        .or_else(|| found.iter().find(|(_, is_static)| !is_static))
+        .or_else(|| found.first())
+        .map(|(file, _)| file.clone())
+}
+
+fn is_pointer_type(ty: &str) -> bool {
+    ty.contains('*')
+}
+
+/// `FILE`, `FILE *`, `const FILE *` (the word, not `PROFILE`).
+fn mentions_file(ty: &str) -> bool {
+    ty.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .any(|w| w == "FILE" || w == "_IO_FILE")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn constant_objects_are_const_at_every_level() {
+        for ty in [
+            "const int",
+            "const unsigned char[256]",
+            "const char *const[3]",
+            "const struct entry",
+        ] {
+            assert!(const_object(ty), "{ty}");
+        }
+        for ty in [
+            "int",
+            "const char *[3]",
+            "char *const",
+            "struct config",
+            "unsigned char[4]",
+            "int *",
+        ] {
+            assert!(!const_object(ty), "{ty}");
+        }
+    }
+
+    #[test]
+    fn file_is_a_whole_word() {
+        assert!(mentions_file("FILE *"));
+        assert!(mentions_file("const FILE *"));
+        assert!(mentions_file("struct _IO_FILE *"));
+        assert!(!mentions_file("PROFILE"));
+        assert!(!mentions_file("int"));
+    }
+
+    #[test]
+    fn points_count_each_kind_up_to_its_cap() {
+        use crate::partial::suggest::SAFETY_CAP;
+        let s = SafetyCounts {
+            pointer_arith: 2,
+            pointer_access: 30,
+            buffer_copies: 1,
+            memory: 2,
+        };
+        assert_eq!(s.points(), 3 + 6 + 4 + SAFETY_CAP);
+    }
+}

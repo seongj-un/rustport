@@ -80,6 +80,34 @@ pub fn read_input_with(
     lang: Option<Lang>,
     stdout_is_json: bool,
 ) -> Result<Input, Error> {
+    read_input_inner(project, lang, stdout_is_json, None)
+}
+
+/// [`read_input_with`] for a C project's partial conversion: the input
+/// (without c2rust's translations) and the facts `suggest` reads, from one
+/// clang run per file.
+pub fn read_input_c_partial(
+    project: &Path,
+    lang: Option<Lang>,
+    stdout_is_json: bool,
+) -> Result<(Input, crate::partial::c::facts::CFacts), Error> {
+    let mut facts = None;
+    let input = read_input_inner(project, lang, stdout_is_json, Some(&mut facts))?;
+    match facts {
+        Some(facts) => Ok((input, facts)),
+        None => Err(Error::usage(format!(
+            "C 프로젝트가 아닙니다: {}",
+            input.program.lang
+        ))),
+    }
+}
+
+fn read_input_inner(
+    project: &Path,
+    lang: Option<Lang>,
+    stdout_is_json: bool,
+    c_facts: Option<&mut Option<crate::partial::c::facts::CFacts>>,
+) -> Result<Input, Error> {
     let progress = |line: String| {
         if stdout_is_json {
             note!("{line}");
@@ -136,7 +164,17 @@ pub fn read_input_with(
             program.entry = sample.as_ref().and_then(|s| python_entry(&s.run));
             program
         }
-        Lang::C => frontend_c::extract_c(&src, sample.as_ref().and_then(|s| s.build.as_deref()))?,
+        Lang::C => {
+            let build = sample.as_ref().and_then(|s| s.build.as_deref());
+            match c_facts {
+                Some(slot) => {
+                    let (program, facts) = frontend_c::extract_c_partial(&src, build)?;
+                    *slot = Some(facts);
+                    program
+                }
+                None => frontend_c::extract_c(&src, build)?,
+            }
+        }
         Lang::Ts => {
             let program = frontend::extract_ts(&src)?;
             unresolved_imports(&program)?;
