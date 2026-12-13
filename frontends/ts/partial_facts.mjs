@@ -1740,6 +1740,9 @@ function factsOf(entry) {
     if (h.writes || localWrites.has(decl)) for (const id of h.ids) writesState.add(id);
     for (const fn of h.handed) for (const id of h.ids) handedTo.add(`${id}\0${fn}`);
   }
+  for (const name of paramsChangedThroughOtherNames(node, params, localWrites, builtins)) {
+    mutatedParams.add(name);
+  }
   const isAsync = hasModifier(node, ts.SyntaxKind.AsyncKeyword);
   const start = coverageStart(node, sf);
   const line = lineOf(sf, start);
@@ -1774,6 +1777,115 @@ function factsOf(entry) {
     // functions, a write when the function changes its parameter.
     handed_state: [...handedTo].map((s) => s.split("\0")),
   };
+}
+
+// How many locals a parameter is followed through (`const b = a; const c =
+// b`), and how many parts and method calls of one expression (`a.x[0]`):
+// each written declaration costs at most their product, so a function's
+// facts stay linear in its size.
+const PARAM_ORIGIN_DEPTH = 8;
+const PARAM_ORIGIN_CHAIN = 64;
+const REDUCE_METHODS = new Set(["reduce", "reduceRight"]);
+// Array methods that hand back the array they were called on.
+const RETURNS_RECEIVER = new Set(["sort", "reverse", "fill", "copyWithin"]);
+
+/** Whether a method call makes a new value that shares nothing with what
+ * it was called on: a method of a primitive (`arg.trim().split(..)`), or a
+ * method of an array, other than one handing the array back, whose result
+ * the checker types as primitives or an array of them (`weights.map(..)`,
+ * `a.slice()` of numbers). Changing such a result changes no parameter
+ * (the corpus's `modelPayload`, `distributeByWeight`). A project method
+ * (`box.rows()`) is followed: it may hand back what it holds. */
+function freshStandardResult(call) {
+  const method = bare(call.expression);
+  if (primitiveTyped(method.expression)) return true;
+  if (RETURNS_RECEIVER.has(method.name.text)) return false;
+  let receiver;
+  let result;
+  try {
+    receiver = checker.getTypeAtLocation(method.expression);
+    result = checker.getTypeAtLocation(call);
+  } catch (err) {
+    if (err instanceof RangeError) return false;
+    throw err;
+  }
+  if (!checker.isArrayType(receiver)) return false;
+  const primitives = (t) => (t.isUnion() ? t.types : [t]).every((y) => (y.flags & PRIMITIVE_TYPES) !== 0);
+  if (primitives(result)) return true;
+  return checker.isArrayType(result) && primitives(checker.getTypeArguments(result)[0]);
+}
+
+/** The parameters of `node` changed through another name (issue #99,
+ * Momus on PR #100's second review): a written local or loop variable
+ * that holds (a part of) one (`const b = a; b.push(1)`, `for (const r of a)
+ * r.n = 1`), a written parameter of a callback handed to a method of one
+ * (`a.reduce((s, x) => { x.n = 0; ... })`), a written destructured
+ * parameter (`({ rows }) => rows.push(1)`), or `arguments`. A function
+ * that changes its argument is left out (`mutates_args`), and so is one
+ * that hands it module state. A local that may hold a copy (`a.slice()`)
+ * still counts: failing closed costs nothing in the corpus. */
+function paramsChangedThroughOtherNames(node, params, localWrites, builtins) {
+  const names = new Set();
+  if (builtins.has("arguments")) names.add("arguments");
+  const nameOf = (parameter) => params[node.parameters.indexOf(parameter)]?.name;
+  // The parameter of `node` an expression's root holds a part of.
+  const rootIn = (e, depth) => {
+    let x = e;
+    for (let step = 0; step < PARAM_ORIGIN_CHAIN && x; step++) {
+      if (ts.isPropertyAccessExpression(x) || ts.isElementAccessExpression(x) || ts.isNonNullExpression(x)
+        || ts.isParenthesizedExpression(x) || ts.isAsExpression(x) || ts.isSatisfiesExpression(x)
+        || ts.isTypeAssertionExpression(x)) {
+        x = x.expression;
+      } else if (ts.isCallExpression(x) && ts.isPropertyAccessExpression(bare(x.expression))) {
+        if (freshStandardResult(x)) return undefined;
+        x = bare(x.expression).expression;
+      } else {
+        break;
+      }
+    }
+    if (!x || !ts.isIdentifier(x)) return undefined;
+    const k = kindOf(x);
+    if ((k.kind === "local" || k.kind === "param") && k.decl) return origin(k.decl, depth + 1);
+    return undefined;
+  };
+  // The parameter of `node` a declaration holds a part of.
+  const origin = (d, depth) => {
+    if (depth > PARAM_ORIGIN_DEPTH) return undefined;
+    let decl = d;
+    while (decl && (ts.isBindingElement(decl) || ts.isObjectBindingPattern(decl) || ts.isArrayBindingPattern(decl))) {
+      decl = decl.parent;
+    }
+    if (!decl) return undefined;
+    if (ts.isParameter(decl)) {
+      if (decl.parent === node) return nameOf(decl);
+      const fn = decl.parent;
+      const call = fn?.parent;
+      if (call && ts.isCallExpression(call) && call.arguments.includes(fn)
+        && ts.isPropertyAccessExpression(bare(call.expression))) {
+        const method = bare(call.expression);
+        // A reduce callback's accumulator starts as the initial value, or
+        // as the first element when there is none.
+        if (REDUCE_METHODS.has(method.name.text) && fn.parameters[0] === decl && call.arguments.length > 1) {
+          return rootIn(call.arguments[1], depth);
+        }
+        return rootIn(method.expression, depth);
+      }
+      return undefined;
+    }
+    if (ts.isVariableDeclaration(decl)) {
+      const statement = decl.parent?.parent;
+      if (statement && ts.isForOfStatement(statement) && statement.initializer === decl.parent) {
+        return rootIn(statement.expression, depth);
+      }
+      return decl.initializer ? rootIn(decl.initializer, depth) : undefined;
+    }
+    return undefined;
+  };
+  for (const decl of localWrites) {
+    const name = origin(decl, 0);
+    if (name !== undefined) names.add(name);
+  }
+  return names;
 }
 
 /** Where V8's coverage starts a function: its `function` (or `async`)

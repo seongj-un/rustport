@@ -1344,6 +1344,134 @@ fn ts_facts_take_a_replaced_standard_method_as_a_write() {
     }
 }
 
+/// A function that changes its parameter through another name changes its
+/// argument (issue #99, Momus's handed probe on PR #100's second review):
+/// through a local, a loop variable, a callback parameter, a destructured
+/// parameter or `arguments`. It is left out itself, and a function handing
+/// it module state writes that state. Summing the parameter, changing a
+/// reduce accumulator that starts as a new array, or changing the new array
+/// a standard method made of primitives (`s.trim().split(..)`, `w.map(..)`)
+/// changes nothing; an element of a filtered array of objects is shared.
+#[test]
+fn ts_facts_take_a_parameter_changed_through_another_name() {
+    let core = r#"function h1(a: number[]): number {
+  const b = a;
+  b.push(1);
+  return b.length;
+}
+const T1 = [1, 2, 3];
+export function g1(): number { return h1(T1); }
+
+function h3(a: { n: number }[]): number {
+  for (const r of a) r.n += 1;
+  return a.length;
+}
+const T3 = [{ n: 1 }, { n: 2 }];
+export function g3(): number { return h3(T3); }
+
+function h6(a: { n: number }[]): number {
+  return a.reduce((s, x) => {
+    x.n = 0;
+    return s + 1;
+  }, 0);
+}
+const T6 = [{ n: 1 }, { n: 2 }];
+export function g6(): number { return h6(T6); }
+
+function h7({ rows }: { rows: number[] }): number {
+  rows.push(1);
+  return rows.length;
+}
+const T7 = { rows: [1, 2] };
+export function g7(): number { return h7(T7); }
+
+function h8(a: number[]): number {
+  (arguments[0] as number[]).push(1);
+  return a.length;
+}
+const T8 = [1, 2];
+export function g8(): number { return h8(T8); }
+
+function h12(a: number[]): number {
+  let s = 0;
+  for (const x of a) s += x;
+  return s;
+}
+const T12 = [1, 2, 3];
+export function g12(): number { return h12(T12); }
+
+function h14(a: number[]): number {
+  return a.reduce((acc: number[], x) => {
+    acc.push(x * 2);
+    return acc;
+  }, []).length;
+}
+const T14 = [1, 2, 3];
+export function g14(): number { return h14(T14); }
+
+function h15(s: string): number {
+  const parts = s.trim().split(" ");
+  parts.pop();
+  return parts.length;
+}
+export function g15(): number { return h15("a b"); }
+
+function h16(w: number[]): number {
+  const shares = w.map((x) => x * 2);
+  shares[0] += 1;
+  return shares[0];
+}
+const T16 = [1, 2];
+export function g16(): number { return h16(T16); }
+
+function h17(a: { n: number }[]): number {
+  const kept = a.filter((r) => r.n > 0);
+  kept[0].n = 0;
+  return kept.length;
+}
+const T17 = [{ n: 1 }];
+export function g17(): number { return h17(T17); }
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    write(&src.join("package.json"), "{\"type\": \"module\"}\n");
+    write(&src.join("core.ts"), core);
+    let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+    let function = |name: &str| {
+        let id = format!("core.ts:{name}");
+        facts
+            .facts
+            .functions
+            .iter()
+            .find(|f| f.id == id)
+            .unwrap_or_else(|| panic!("{id}"))
+    };
+    for (n, param) in [
+        ("1", "a"),
+        ("3", "a"),
+        ("6", "a"),
+        ("7", "arg0"),
+        ("8", "arguments"),
+        ("17", "a"),
+    ] {
+        let h = function(&format!("h{n}"));
+        assert!(
+            h.mutated_params.iter().any(|p| p == param),
+            "h{n}: {:?}",
+            h.mutated_params
+        );
+        assert_eq!(
+            function(&format!("g{n}")).writes_state,
+            [format!("core.ts:T{n}")],
+            "g{n}"
+        );
+    }
+    for n in ["12", "14", "15", "16"] {
+        assert!(function(&format!("h{n}")).mutated_params.is_empty(), "h{n}");
+        assert!(function(&format!("g{n}")).writes_state.is_empty(), "g{n}");
+    }
+}
+
 /// The worst shapes of the lookups of issue #99: n functions each reading
 /// one of n properties of one table, a chain of n locals each handed the
 /// one before (the last called), n functions each finding a name in a
