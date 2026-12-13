@@ -1587,6 +1587,61 @@ export function dPure(x: number): number {
     assert!(pure.writes_state.is_empty() && pure.reads_changing_state.is_empty());
 }
 
+/// A namespace held by a module binding (`const NS = o`, issue #99, Argus's
+/// D3 on PR #100's second review) may change any export of its module
+/// through that binding: a function reading an export by name reads
+/// changing state. A member read at module level (`const L = p.LIMIT`)
+/// hands no namespace on.
+#[test]
+fn ts_facts_take_a_namespace_held_at_module_level_as_handed_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    write(&src.join("package.json"), "{\"type\": \"module\"}\n");
+    write(
+        &src.join("other.ts"),
+        "export const COUNTS: number[] = [0, 0];\n",
+    );
+    write(
+        &src.join("other2.ts"),
+        "export const ROWS: number[] = [1, 2];\nexport const LIMIT = 3;\n",
+    );
+    write(
+        &src.join("lib.ts"),
+        r#"import * as o from "./other.ts";
+import { COUNTS } from "./other.ts";
+import * as p from "./other2.ts";
+import { ROWS } from "./other2.ts";
+const NS = o;
+export const L = p.LIMIT;
+export function dAliasPush(x: number): number {
+  NS.COUNTS.push(x);
+  return x;
+}
+export function dReadCounts(): number {
+  return COUNTS.length;
+}
+export function dReadRows(): number {
+  return ROWS.length;
+}
+"#,
+    );
+    let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+    let function = |id: &str| {
+        facts
+            .facts
+            .functions
+            .iter()
+            .find(|f| f.id == id)
+            .unwrap_or_else(|| panic!("{id}"))
+    };
+    assert_eq!(
+        function("lib.ts:dReadCounts").reads_changing_state,
+        ["other.ts:COUNTS"]
+    );
+    assert!(function("lib.ts:dReadRows").reads_changing_state.is_empty());
+    assert_eq!(function("lib.ts:dAliasPush").writes_state, ["lib.ts:NS"]);
+}
+
 /// The worst shapes of the lookups of issue #99: n functions each reading
 /// one of n properties of one table, a chain of n locals each handed the
 /// one before (the last called), n functions each finding a name in a
@@ -1877,7 +1932,8 @@ fn ts_facts_of_2000_object_arguments_read_in_time() {
 /// arrays from `[Date.now()]`, n counters a call made and n names
 /// destructured from `Math` called by n functions, n objects with a method
 /// and n arrays called through by n functions, and (issue #99) n object
-/// literals whose arrow changes an array that n functions read.
+/// literals whose arrow changes an array that n functions read and n
+/// module bindings holding one namespace.
 fn module_name_shapes(src: &Path, n: usize) {
     write(&src.join("package.json"), "{\"type\": \"module\"}\n");
     let mut aliases = String::from("const a0 = console;\n");
@@ -1937,7 +1993,11 @@ fn module_name_shapes(src: &Path, n: usize) {
     // n object literals each with an arrow changing its own array, n
     // readers, and a default-exported arrow (issue #99): module-level
     // function values the facts do not follow as functions.
-    let mut closures = String::new();
+    // n module bindings each holding a namespace.
+    let mut closures = String::from("import * as m from \"./methods.ts\";\n");
+    for i in 0..n {
+        closures.push_str(&format!("const ns{i} = m;\n"));
+    }
     for i in 0..n {
         closures.push_str(&format!(
             "const s{i}: number[] = [];\nconst h{i} = {{ a: (): void => {{ s{i}.push(1); }} }};\n"

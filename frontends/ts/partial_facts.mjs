@@ -1997,6 +1997,19 @@ function topLevelWrites(sf, into) {
   // reader of what it changes reads changing state.
   const walk = (n) => {
     if (functionIds.has(n)) return;
+    // A namespace (or an export of unknown kind) held, handed on or spread
+    // at module level (`const NS = o`, Argus's D3 on PR #100's second
+    // review): any of its module's exports may change through it, as when
+    // a function hands it on. A member read (`o.COUNTS`) is not.
+    if (ts.isIdentifier(n)) {
+      if (!isNameOnly(n) && !isTypePosition(n) && !ts.isNamespaceExport(n.parent)) {
+        const k = kindOf(n);
+        if (((k.kind === "namespace" && !namespaceRead(n)) || k.kind === "unknown") && k.symbol) {
+          wholesale.add(k.symbol);
+        }
+      }
+      return;
+    }
     if (ts.isBinaryExpression(n) && n.operatorToken.kind >= ts.SyntaxKind.FirstAssignment
       && n.operatorToken.kind <= ts.SyntaxKind.LastAssignment) note(n.left);
     if ((ts.isPrefixUnaryExpression(n) || ts.isPostfixUnaryExpression(n))
@@ -2075,7 +2088,6 @@ for (const f of out) {
 }
 const changed = new Set();
 for (const f of out) for (const s of f.writes_state) changed.add(s);
-wholesaleStates(changed);
 const runsAt = {};
 for (const sf of program.getSourceFiles()) {
   if (!isProjectFile(sf)) continue;
@@ -2083,6 +2095,8 @@ for (const sf of program.getSourceFiles()) {
   const line = runsAtImport(sf);
   if (line !== undefined) runsAt[relOf(sf)] = line;
 }
+// After the module-level walk, which adds the namespaces it hands on.
+wholesaleStates(changed);
 for (const f of out) f.reads_changing_state = f.reads_state.filter((s) => changed.has(s));
 out.sort((a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : a.line - b.line));
 
