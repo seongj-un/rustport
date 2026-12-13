@@ -236,6 +236,7 @@ pub fn build(
         build_rs_sha256: None,
         records: &plan.records,
         runtime: CoreRuntime::Py,
+        library: "librustport_bind.so",
     };
     build_with(partial, &template, target_dir, isolation, check)
 }
@@ -253,6 +254,8 @@ pub(crate) struct BindTemplate<'a> {
     pub records: &'a [bind_py::BoundRecord],
     /// The core's runtime: the only runtime files it may hold (issue #99).
     pub runtime: CoreRuntime,
+    /// The library `cargo build` makes in `release/`.
+    pub library: &'a str,
 }
 
 /// The bind crate's `build.rs` (code that runs at build time) against the
@@ -429,7 +432,7 @@ pub(crate) fn build_with(
             vars.push(((*name).into(), (*value).into()));
         }
     }
-    let library = target.join("release").join("librustport_bind.so");
+    let library = target.join("release").join(template.library);
     if !check {
         let _ = fs::remove_file(&library);
     }
