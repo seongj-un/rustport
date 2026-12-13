@@ -111,16 +111,23 @@ serde_json = { version = \"1\", features = [\"preserve_order\"] }\n";
 
 /// Module names the skeleton itself uses or Rust reserves.
 const RESERVED_MODULES: &[&str] = &[
-    "main", "js", "thrown", "lib", "std", "core", "alloc", "crate",
+    "main", "thrown", "lib", "std", "core", "alloc", "crate",
     // The safety checks read `process::` anywhere as `std::process`, so
     // `use crate::process::{..}` would stop the whole conversion; `fs::`
     // anywhere is `std::fs`, which model code may not use.
     "process", "fs",
+    // Every language's runtime module, in every language's crate (issue
+    // #99, Momus on PR #100): the crate check knows a runtime file by its
+    // path alone, so a project module `c.ts` written as `src/c.rs` was
+    // refused in a partial core as another language's runtime, and in a
+    // whole conversion was let use `std::fs` as a runtime file.
+    "js", "py", "c", "go",
 ];
 
-/// Python files that would name a module the same as the Python runtime,
-/// a dependency or a module Rust code commonly names (`py`, `regex`).
-const RESERVED_PY_MODULES: &[&str] = &["py", "indexmap", "serde", "serde_json", "regex"];
+/// Python files that would name a module the same as a dependency or a
+/// module Rust code commonly names (`regex`); the runtimes' names are in
+/// [`RESERVED_MODULES`].
+const RESERVED_PY_MODULES: &[&str] = &["indexmap", "serde", "serde_json", "regex"];
 
 /// The runtime of a TS or Python crate, whose partial core check refuses
 /// some names in a path or a `use` (issue #99). Modules and module-level

@@ -22,9 +22,6 @@ use std::fmt::Write as _;
 use super::{CEntry, RESERVED_MODULES, RustModule, Skeleton, Slot, SlotKind, module_order, names};
 use crate::ir::{self, Item, Param, Program, Type, is_length_name};
 
-/// Module names of the C crate's own files (`src/c.rs`).
-const RESERVED_C_MODULES: &[&str] = &["c"];
-
 /// A type the rules declare: its Rust name, and whether it has a
 /// `Default` (zero) value.
 #[derive(Debug, Clone)]
@@ -58,7 +55,6 @@ pub(super) fn generate(program: &Program, package: &str) -> Skeleton {
             .replace('/', "_");
         let mut name = names::snake_plain(&stem);
         if RESERVED_MODULES.contains(&name.as_str())
-            || RESERVED_C_MODULES.contains(&name.as_str())
             || crate::crate_check::CoreRuntime::C.reserves(&name)
             || !names::is_plain_ident(&name)
         {

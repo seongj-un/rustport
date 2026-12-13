@@ -2601,7 +2601,8 @@ fn convert_partial_plans_keyword_only_parameters() {
 /// write `use crate::env::{..}` into the core, which the check refused
 /// before anything was built, and so would a project function `exists`
 /// imported from another module. The rules call them `env_py` and
-/// `exists2`, and the skeleton passes the check and builds.
+/// `exists2`, and the skeleton passes the check and builds. A module named
+/// like another language's runtime (`go.py`) is `go_py`.
 #[test]
 fn a_module_named_like_a_refused_name_takes_another_name() {
     let dir = tempfile::tempdir().unwrap();
@@ -2616,9 +2617,10 @@ fn a_module_named_like_a_refused_name_takes_another_name() {
             "src/env.py",
             "LIMIT = 10\n\n\ndef clamp(x: int, lo: int, hi: int) -> int:\n    return min(hi, max(lo, x))\n\n\ndef exists(xs: list[int], x: int) -> bool:\n    return x in xs\n",
         ),
+        ("src/go.py", "def twice(x: int) -> int:\n    return x * 2\n"),
         (
             "src/core.py",
-            "from env import LIMIT, clamp, exists\n\n\ndef score(xs: list[int]) -> int:\n    s = 1 if exists(xs, 0) else 0\n    for x in xs:\n        s += clamp(x, 0, LIMIT)\n    return s\n",
+            "from env import LIMIT, clamp, exists\nfrom go import twice\n\n\ndef score(xs: list[int]) -> int:\n    s = 1 if exists(xs, 0) else 0\n    for x in xs:\n        s += clamp(x, 0, LIMIT)\n    return twice(s)\n",
         ),
         (
             "src/main.py",
@@ -2658,6 +2660,10 @@ fn a_module_named_like_a_refused_name_takes_another_name() {
         core.contains("exists2") && !core.contains("crate::env::"),
         "{core}"
     );
+    // A module named like the Go runtime (Momus's modgopy probe, second
+    // review) is not written at `src/go.rs`.
+    assert!(core.contains("use crate::go_py::{twice};"), "{core}");
+    assert!(!out_dir.join("core/src/go.rs").exists());
 }
 
 /// An exception or a panic of the Rust code goes back to the original

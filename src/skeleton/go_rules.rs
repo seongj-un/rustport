@@ -48,9 +48,6 @@ use super::{
 };
 use crate::ir::{self, Item, Method, Param, Program, Type};
 
-/// Module names of the Go crate's own files (`src/go.rs`).
-const RESERVED_GO_MODULES: &[&str] = &["go"];
-
 /// Methods that implement the runtime's traits (`fmt`'s printing,
 /// `errors`) take `&self` whatever their receiver.
 const SHARED_RECEIVER: &[&str] = &["Error", "String", "Unwrap", "Is"];
@@ -313,7 +310,6 @@ impl<'p> Gen<'p> {
             };
             let mut name = names::snake_plain(&base);
             if RESERVED_MODULES.contains(&name.as_str())
-                || RESERVED_GO_MODULES.contains(&name.as_str())
                 || crate::crate_check::CoreRuntime::Go.reserves(&name)
                 || !names::is_plain_ident(&name)
             {

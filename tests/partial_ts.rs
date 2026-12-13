@@ -750,7 +750,11 @@ fn a_core_that_forges_the_comparison_report_is_refused() {
 /// write `use crate::env::{..}` into the core, which the check refused (as
 /// the macro `env!`) before anything was built, and an exported `exists`
 /// would have been refused the same way. The rules call them `env_ts` and
-/// `exists2`, and the skeleton passes the check and builds.
+/// `exists2`, and the skeleton passes the check and builds. A module named
+/// like another language's runtime (`c.ts`, Momus's modcts probe on the
+/// second review) was written at `src/c.rs` and refused as that runtime's
+/// file; it is `c_ts`. In a whole conversion the same `src/c.rs` counted as
+/// a runtime file and could use `std::fs`; as `src/c_ts.rs` it may not.
 #[test]
 fn a_module_named_like_a_refused_name_takes_another_name() {
     let dir = tempfile::tempdir().unwrap();
@@ -766,8 +770,12 @@ fn a_module_named_like_a_refused_name_takes_another_name() {
         "export const LIMIT = 10;\n\nexport function clamp(x: number, lo: number, hi: number): number {\n  return Math.min(hi, Math.max(lo, x));\n}\n\nexport function exists(xs: number[], x: number): boolean {\n  return xs.includes(x);\n}\n",
     );
     write(
+        &sample.join("src/c.ts"),
+        "export function twice(x: number): number {\n  return x * 2;\n}\n",
+    );
+    write(
         &sample.join("src/core.ts"),
-        "import { clamp, exists, LIMIT } from \"./env.ts\";\n\nexport function score(xs: number[]): number {\n  let s = exists(xs, 0) ? 1 : 0;\n  for (const x of xs) s += clamp(x, 0, LIMIT);\n  return s;\n}\n",
+        "import { twice } from \"./c.ts\";\nimport { clamp, exists, LIMIT } from \"./env.ts\";\n\nexport function score(xs: number[]): number {\n  let s = exists(xs, 0) ? 1 : 0;\n  for (const x of xs) s += clamp(x, 0, LIMIT);\n  return twice(s);\n}\n",
     );
     write(
         &sample.join("src/main.ts"),
@@ -785,6 +793,40 @@ fn a_module_named_like_a_refused_name_takes_another_name() {
     assert!(
         core.contains("exists2") && !core.contains("crate::env::"),
         "{core}"
+    );
+    assert!(core.contains("use crate::c_ts::{twice};"), "{core}");
+    assert!(!out_dir.join("core/src/c.rs").exists());
+
+    // The whole conversion of the same project: `c.ts` is `src/c_ts.rs`,
+    // which is checked as model code.
+    let whole = dir.path().join("whole");
+    let out = rustport()
+        .arg("convert")
+        .arg(&sample)
+        .arg("--skeleton-only")
+        .arg("--out")
+        .arg(&whole)
+        .arg("--target-dir")
+        .arg(shared_target("partial-ts"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    assert!(!whole.join("src/c.rs").exists());
+    let module = whole.join("src/c_ts.rs");
+    let text = fs::read_to_string(&module).unwrap();
+    write(
+        &module,
+        &format!(
+            "{text}\npub fn peek() -> bool {{\n    std::fs::read(\"calls.json\").is_ok()\n}}\n"
+        ),
+    );
+    let found = rustport::crate_check::check(&whole, rustport::crate_check::Origin::Converted)
+        .unwrap_err()
+        .join("\n");
+    assert!(
+        found
+            .contains("src/c_ts.rs: 변환된 크레이트는 런타임 파일 밖에서 std::fs를 쓸 수 없습니다"),
+        "{found}"
     );
 }
 
