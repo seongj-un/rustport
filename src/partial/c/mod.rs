@@ -8,6 +8,8 @@
 //! stays beside it under another name ([`link`]).
 
 pub mod bind;
+pub mod compare;
+pub mod convert;
 pub mod facts;
 pub mod link;
 pub mod profile;

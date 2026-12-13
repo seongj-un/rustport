@@ -527,6 +527,9 @@ pub fn compare_partial(options: &PartialCompareOptions) -> Result<bool, Error> {
     if sample.lang == crate::lang::Lang::Ts {
         return crate::partial::ts::compare::compare_partial(options, &sample, isolation);
     }
+    if sample.lang == crate::lang::Lang::C {
+        return crate::partial::c::compare::compare_partial(options, &sample, isolation);
+    }
     let plan = read_plan(&options.partial)?;
     if !options.json {
         say!(
