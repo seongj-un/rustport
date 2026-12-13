@@ -1669,6 +1669,95 @@ fn ts_facts_of_2000_copies_read_in_time() {
     );
 }
 
+/// n functions each handing a module array to a project function with one
+/// object of n members (`argument`: `CFG`), four times (Momus's objargs
+/// probe on PR #100's second review), and one object with a function
+/// member. With `argument` a number, the same program hands no object.
+fn object_argument_shapes(src: &Path, n: usize, argument: &str) {
+    write(&src.join("package.json"), "{\"type\": \"module\"}\n");
+    let members: Vec<String> = (0..n).map(|i| format!("k{i}: {i}")).collect();
+    let mut text = format!(
+        "export function dot(a: number[], c: {{ k0: number }} | number): number {{\n  return a.length + (typeof c === \"number\" ? c : c.k0);\n}}\nconst TABLE = [1, 2, 3];\nexport const CFG = {{ {} }};\nconst RUN = {{ k0: 1, run: () => 1 }};\nexport function g(): number {{\n  return dot(TABLE, RUN);\n}}\n",
+        members.join(", ")
+    );
+    let calls = vec![format!("dot(TABLE, {argument})"); 4].join(" + ");
+    for i in 0..n {
+        text.push_str(&format!(
+            "export function f{i}(): number {{\n  return {calls} + {i};\n}}\n"
+        ));
+    }
+    write(&src.join("core.ts"), &text);
+}
+
+/// The facts of `object_argument_shapes`, n = 2000 and 4000, in linear
+/// time (4000 within three times 2000 plus a second): an object of plain
+/// members is no function to hand the array to, one with an arrow member
+/// is. Reading the object's members at each call took 4000 to only 2.3
+/// to 2.9 times 2000 (5.8 s and 16.9 s here), within that bound, so n =
+/// 4000 is also held to twice the same program handing a number plus a
+/// second.
+#[test]
+fn ts_facts_of_2000_object_arguments_read_in_time() {
+    let fastest_of = |src: &Path| {
+        let mut fastest = f64::MAX;
+        for _ in 0..2 {
+            let started = Instant::now();
+            rustport::partial::ts::read_facts(src).unwrap_or_else(|e| panic!("{e:?}"));
+            fastest = fastest.min(started.elapsed().as_secs_f64());
+        }
+        fastest
+    };
+    let control = {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        object_argument_shapes(&src, 4000, "1");
+        fastest_of(&src)
+    };
+    let mut took = Vec::new();
+    for n in [2000usize, 4000] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        object_argument_shapes(&src, n, "CFG");
+        let mut fastest = f64::MAX;
+        for _ in 0..2 {
+            let started = Instant::now();
+            let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+            let elapsed = started.elapsed().as_secs_f64();
+            assert!(elapsed < 60.0, "n={n}: {elapsed:.2}s");
+            let f = |id: &str| {
+                facts
+                    .facts
+                    .functions
+                    .iter()
+                    .find(|f| f.id == id)
+                    .unwrap_or_else(|| panic!("{id}"))
+            };
+            assert!(f("core.ts:f0").writes_state.is_empty());
+            assert!(f(&format!("core.ts:f{}", n - 1)).writes_state.is_empty());
+            assert!(
+                f("core.ts:g")
+                    .writes_state
+                    .contains(&"core.ts:TABLE".to_string()),
+                "{:?}",
+                f("core.ts:g").writes_state
+            );
+            fastest = fastest.min(elapsed);
+        }
+        took.push(fastest);
+    }
+    assert!(
+        took[1] < 3.0 * took[0] + 1.0,
+        "n=2000 {:.2}s, n=4000 {:.2}s",
+        took[0],
+        took[1]
+    );
+    assert!(
+        took[1] < 2.0 * control + 1.0,
+        "n=4000 {:.2}s, handing a number {control:.2}s",
+        took[1]
+    );
+}
+
 /// The worst shapes of the module-binding lookups (issue #94): a chain of n
 /// aliases of `console` used by n functions, a chain of n constants each
 /// naming the next one declared after it (ending in `Math`), a chain of n

@@ -1287,16 +1287,42 @@ function mayBeFunction(a) {
     if (err instanceof RangeError) return true;
     throw err;
   }
+  return typeMayBeFunction(t);
+}
+
+/** `mayBeFunction` of a type, once per type (Momus on PR #100's second
+ * review): n calls each handed one object of n members read its members
+ * n times. The checker gives one type object per type. */
+const typeMayBeFunctionMemo = new Map();
+function typeMayBeFunction(t) {
+  let found = typeMayBeFunctionMemo.get(t);
+  if (found !== undefined) return found;
   const types = t.isUnion() ? t.types : [t];
-  return types.some((y) => (y.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.TypeParameter)) !== 0
+  found = types.some((y) => (y.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.TypeParameter)) !== 0
     || y.getCallSignatures().length > 0
     || ((y.flags & ts.TypeFlags.Object) !== 0 && !checker.isArrayType(y) && (y.flags & PRIMITIVE_TYPES) === 0
-      && y.getProperties().some((s) => {
-        const d = s.valueDeclaration;
-        return d !== undefined && (ts.isMethodDeclaration(d) || ts.isMethodSignature(d) || isFunctionLike(d)
-          || ((ts.isPropertySignature(d) || ts.isPropertyDeclaration(d)) && d.type !== undefined
-            && ts.isFunctionTypeNode(d.type)));
-      })));
+      && y.getProperties().some(memberMayBeFunction)));
+  typeMayBeFunctionMemo.set(t, found);
+  return found;
+}
+
+/** Whether an object's member may be a function: a method, or a member
+ * the checker types with call signatures, `any` or `unknown` (an arrow in
+ * an object literal, `{ run: () => 1 }`, which the declaration alone did
+ * not show). */
+function memberMayBeFunction(s) {
+  const d = s.valueDeclaration;
+  if (d === undefined) return false;
+  if (ts.isMethodDeclaration(d) || ts.isMethodSignature(d) || isFunctionLike(d)) return true;
+  let m;
+  try {
+    m = checker.getTypeOfSymbolAtLocation(s, d);
+  } catch (err) {
+    if (err instanceof RangeError) return true;
+    throw err;
+  }
+  return (m.isUnion() ? m.types : [m]).some((z) => z.getCallSignatures().length > 0
+    || (z.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0);
 }
 
 /** Whether a project function's return type is a primitive (or a union of
