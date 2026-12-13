@@ -7,11 +7,13 @@
 //! - A struct whose fields are numbers, `bool` or such structs crosses by
 //!   value as a `#[repr(C)]` mirror whose layout rustport computes and the
 //!   linking code checks against the compiler (`_Static_assert`).
-//! - `const T *` + length is `&[T]`, `T *` + length `&mut [T]` (an output
-//!   or in-out buffer, the program's own memory), `const char *` without a
-//!   length a NUL-terminated string read as `&[u8]` without the NUL, a
-//!   pointer to one number `&T` or `&mut T`, a `const` pointer to one
-//!   such struct `&S`.
+//! - `const T *` + length is `&[T]`, `T *` + length `&mut [T]` (the
+//!   program's own memory), `const char *` without a length a
+//!   NUL-terminated string read as `&[u8]` without the NUL, a pointer to
+//!   one number `&T` or `&mut T`, a `const` pointer to one such struct
+//!   `&S`. What the rules wrote as `&mut` reaches a chosen function as
+//!   `MaybeUninit` (`convert::uninit_outputs`): the program's memory may
+//!   not be initialized, so the core only writes it.
 //! - Everything else is left out of the candidates, with the reason:
 //!   pointers to pointers, unions, function pointers, enums, a returned
 //!   pointer (owned or not), a struct reached through a `T *`, arrays of

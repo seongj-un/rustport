@@ -2,6 +2,12 @@
 //! computing functions written by hand in safe Rust, with the signatures
 //! the rules gave them (docs/partial.md "C"). Each one does what the C
 //! function does, byte for byte, failures included (`PACK_FAILED`).
+//!
+//! What a chosen function writes through a pointer is `MaybeUninit` (the
+//! program's `malloc`ed memory): written with `write`, never read. A
+//! function that reads back what it wrote keeps its own copy.
+
+use std::mem::MaybeUninit;
 
 /// C `struct block_stats_struct`.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -50,23 +56,37 @@ pub fn rle_encode(src: &[u8], src_len: usize, dst: &mut [u8], dst_size: usize) -
 }
 
 pub fn rle_decode(src: &[u8], src_len: usize, dst: &mut [u8], dst_size: usize) -> usize {
+    let mut plain = Vec::new();
+    let got = decode_runs(src, src_len, &mut plain, dst_size);
+    dst[..plain.len()].copy_from_slice(&plain);
+    got
+}
+
+/// `rle_decode` appending to `plain`: on failure `plain` holds the runs C
+/// wrote before it stopped.
+fn decode_runs(src: &[u8], src_len: usize, plain: &mut Vec<u8>, dst_size: usize) -> usize {
     if src_len % 2 != 0 {
         return PACK_FAILED;
     }
     let mut p = 0;
-    let mut o = 0;
     let mut room = dst_size;
     while p < src_len {
         let count = usize::from(src[p]);
         if count == 0 || count > room {
             return PACK_FAILED;
         }
-        dst[o..o + count].fill(src[p + 1]);
-        o += count;
+        plain.resize(plain.len() + count, src[p + 1]);
         room -= count;
         p += 2;
     }
-    o
+    plain.len()
+}
+
+/// Writes `from` to the start of `to`.
+fn write_all(to: &mut [MaybeUninit<u8>], from: &[u8]) {
+    for (slot, &b) in to.iter_mut().zip(from) {
+        slot.write(b);
+    }
 }
 
 fn put_le32(at: &mut [u8], at_size: usize, v: u32) {
@@ -83,7 +103,12 @@ fn get_le32(at: &[u8], at_size: usize) -> u32 {
     v
 }
 
-pub fn pack_block(src: &[u8], src_len: usize, dst: &mut [u8], dst_size: usize) -> usize {
+pub fn pack_block(
+    src: &[u8],
+    src_len: usize,
+    dst: &mut [MaybeUninit<u8>],
+    dst_size: usize,
+) -> usize {
     if dst_size < PACK_HEADER || src_len > 0xffff_ffff {
         return PACK_FAILED;
     }
@@ -99,12 +124,17 @@ pub fn pack_block(src: &[u8], src_len: usize, dst: &mut [u8], dst_size: usize) -
     header[..4].copy_from_slice(b"BPK1");
     put_le32(&mut header[4..], 4, src_len as u32);
     put_le32(&mut header[8..], 4, adler32(src, src_len));
-    dst[..PACK_HEADER].copy_from_slice(&header);
-    dst[PACK_HEADER..PACK_HEADER + used].copy_from_slice(&body[..used]);
+    write_all(&mut dst[..PACK_HEADER], &header);
+    write_all(&mut dst[PACK_HEADER..PACK_HEADER + used], &body[..used]);
     PACK_HEADER + used
 }
 
-pub fn unpack_block(src: &[u8], src_len: usize, dst: &mut [u8], dst_size: usize) -> usize {
+pub fn unpack_block(
+    src: &[u8],
+    src_len: usize,
+    dst: &mut [MaybeUninit<u8>],
+    dst_size: usize,
+) -> usize {
     if src_len < PACK_HEADER || &src[..4] != b"BPK1" {
         return PACK_FAILED;
     }
@@ -112,8 +142,13 @@ pub fn unpack_block(src: &[u8], src_len: usize, dst: &mut [u8], dst_size: usize)
     if want > dst_size {
         return PACK_FAILED;
     }
-    let got = rle_decode(&src[PACK_HEADER..], src_len - PACK_HEADER, dst, want);
-    if got != want || adler32(dst, got) != get_le32(&src[8..], 4) {
+    // C decodes into `dst` and reads it back for the checksum: the bytes
+    // go to a buffer of our own, and to `dst` as far as C wrote them
+    // (failure or not).
+    let mut plain = Vec::new();
+    let got = decode_runs(&src[PACK_HEADER..], src_len - PACK_HEADER, &mut plain, want);
+    write_all(dst, &plain);
+    if got != want || adler32(&plain, got) != get_le32(&src[8..], 4) {
         return PACK_FAILED;
     }
     got
@@ -145,7 +180,12 @@ pub fn block_stats(buf: &[u8], len: usize) -> BlockStatsStruct {
     s
 }
 
-pub fn minmax(vals: &[i32], count: usize, lo: &mut i32, hi: &mut i32) {
+pub fn minmax(
+    vals: &[i32],
+    count: usize,
+    lo: &mut MaybeUninit<i32>,
+    hi: &mut MaybeUninit<i32>,
+) {
     let mut a = 0;
     let mut b = 0;
     for (i, &v) in vals[..count].iter().enumerate() {
@@ -156,8 +196,8 @@ pub fn minmax(vals: &[i32], count: usize, lo: &mut i32, hi: &mut i32) {
             b = v;
         }
     }
-    *lo = a;
-    *hi = b;
+    lo.write(a);
+    hi.write(b);
 }
 
 /// `line` is the C string without its NUL.

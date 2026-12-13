@@ -15,6 +15,13 @@
 //! The checks run on the raw pointers before any reference is made, so a
 //! refused call never touches the program's memory. A length of 0 is an
 //! empty slice whatever the pointer.
+//!
+//! What the function writes through a pointer (`T *` + length, `T *`)
+//! reaches the core as `&mut [MaybeUninit<T>]` / `&mut MaybeUninit<T>`,
+//! over the program's own memory: it may be uninitialized (`malloc`),
+//! which a `&mut [T]` may not hold, and the core can write it but not
+//! read it. Nothing is copied, and the bytes the core does not write are
+//! left as the program had them.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -82,6 +89,7 @@ const HEAD: &str = r#"//! Written by rustport (docs/partial.md "C"); do not edit
     dead_code
 )]
 
+use std::mem::MaybeUninit;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 const OK: i32 = 0;
@@ -174,13 +182,18 @@ unsafe fn items<'a, T>(p: *const T, n: usize) -> &'a [T] {
     }
 }
 
+/// Items the function writes: the program's memory there may not be
+/// initialized (`malloc`), so they are `MaybeUninit` (any bytes are
+/// valid) and the core can only write them, never read them. Bytes it
+/// does not write keep whatever the program had.
+///
 /// # Safety
 /// [`span`] accepted `(p, n)` and [`apart`] the regions.
-unsafe fn items_mut<'a, T>(p: *mut T, n: usize) -> &'a mut [T] {
+unsafe fn items_out<'a, T>(p: *mut T, n: usize) -> &'a mut [MaybeUninit<T>] {
     if n == 0 {
         &mut []
     } else {
-        unsafe { std::slice::from_raw_parts_mut(p, n) }
+        unsafe { std::slice::from_raw_parts_mut(p.cast::<MaybeUninit<T>>(), n) }
     }
 }
 "#;
@@ -298,7 +311,7 @@ impl Gen<'_> {
                 if *mutable {
                     let _ = writeln!(
                         out,
-                        "    let v{i} = unsafe {{ items_mut(a{i} as *mut {}, {n}) }};",
+                        "    let v{i} = unsafe {{ items_out(a{i} as *mut {}, {n}) }};",
                         core.rust()
                     );
                 } else {
@@ -321,7 +334,7 @@ impl Gen<'_> {
                 if *mutable {
                     let _ = writeln!(
                         out,
-                        "    let v{i} = unsafe {{ &mut *(a{i} as *mut {}) }};",
+                        "    let v{i} = unsafe {{ &mut *(a{i} as *mut MaybeUninit<{}>) }};",
                         core.rust()
                     );
                 } else {

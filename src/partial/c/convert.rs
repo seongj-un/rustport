@@ -12,7 +12,7 @@ use crate::partial::bind_py::CORE_LIB;
 use crate::partial::c::facts::{CFacts, CFunction};
 use crate::partial::c::link::{self, LINK_FILE, Mode};
 use crate::partial::c::suggest::{analyze, boundaries, read_c, read_sources, source_copy};
-use crate::partial::c::{C_PLAN_SCHEMA_VERSION, CBoundFn, CParam, CPlan, bind, export_name};
+use crate::partial::c::{C_PLAN_SCHEMA_VERSION, CBoundFn, CParam, CPass, CPlan, bind, export_name};
 use crate::partial::convert::prepare_out;
 use crate::partial::suggest::Analysis;
 use crate::partial::{PLAN_FILE, SELECTION_FILE, core_crate, selection_toml};
@@ -92,7 +92,7 @@ pub fn plan_for(
         }
     }
     let pruned = core_crate::prune(&input.program, &keep, &BTreeSet::new());
-    let core = skeleton::generate(&pruned, CORE_LIB);
+    let mut core = skeleton::generate(&pruned, CORE_LIB);
     // The boundary read again on the core the bind crate calls: its
     // structs and signatures are the ones that will be built.
     let found = boundaries(&pruned, &core, &facts);
@@ -104,6 +104,7 @@ pub fn plan_for(
         .collect();
     let mut structs = Vec::new();
     let mut functions = Vec::with_capacity(selected.len());
+    let mut signatures: BTreeMap<String, String> = BTreeMap::new();
     for (i, id) in selected.iter().enumerate() {
         let (file, name) = id.split_once(':').expect("checked ids");
         let missing = || {
@@ -125,6 +126,17 @@ pub fn plan_for(
             }
             None => return Err(missing()),
         };
+        let signature = slot
+            .signature
+            .as_deref()
+            .and_then(|s| uninit_outputs(s, &boundary.params))
+            .ok_or_else(|| {
+                Error::failed(format!(
+                    "core 뼈대의 시그니처를 고치지 못했습니다: {}",
+                    escape_controls(id)
+                ))
+            })?;
+        signatures.insert(slot.id.clone(), signature);
         let params = boundary
             .params
             .into_iter()
@@ -147,6 +159,11 @@ pub fn plan_for(
             returns: boundary.returns,
         });
     }
+    for slot in &mut core.slots {
+        if let Some(signature) = signatures.remove(&slot.id) {
+            slot.signature = Some(signature);
+        }
+    }
     let chosen: BTreeSet<&String> = selected.iter().collect();
     let others: Vec<String> = bundle
         .iter()
@@ -168,6 +185,53 @@ pub fn plan_for(
         others,
         facts,
     })
+}
+
+/// The core type of what a function writes through a pointer.
+const UNINIT: &str = "std::mem::MaybeUninit";
+
+/// The rules' `signature` of a chosen function with what it writes
+/// through a pointer as `MaybeUninit` (`&mut [T]` to `&mut
+/// [MaybeUninit<T>]`, `&mut T` to `&mut MaybeUninit<T>`): the bind hands
+/// over the program's memory, which may be uninitialized (`malloc`), and
+/// the core can write it but not read what it did not write. None when
+/// the text is not the rules' (`mut name: type`, joined by `, `) or the
+/// result does not parse.
+fn uninit_outputs(signature: &str, params: &[(String, CPass)]) -> Option<String> {
+    let open = signature.find('(')?;
+    let close = signature.rfind(')')?;
+    let inner = signature.get(open + 1..close)?;
+    let parts: Vec<&str> = if inner.is_empty() {
+        Vec::new()
+    } else {
+        inner.split(", ").collect()
+    };
+    if parts.len() != params.len() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(parts.len());
+    for (part, (_, pass)) in parts.iter().zip(params) {
+        let (pat, ty) = part.split_once(": ")?;
+        let ty = match pass {
+            CPass::Slice { mutable: true, .. } => {
+                let item = ty.strip_prefix("&mut [")?.strip_suffix(']')?;
+                format!("&mut [{UNINIT}<{item}>]")
+            }
+            CPass::Ref { mutable: true, .. } => {
+                format!("&mut {UNINIT}<{}>", ty.strip_prefix("&mut ")?)
+            }
+            _ => ty.to_string(),
+        };
+        out.push(format!("{pat}: {ty}"));
+    }
+    let new = format!(
+        "{}({}){}",
+        &signature[..open],
+        out.join(", "),
+        &signature[close + 1..]
+    );
+    syn::parse_str::<syn::ItemFn>(&format!("{new} {{}}")).ok()?;
+    Some(new)
 }
 
 /// The run build's sources for `plan`: the rewritten files and the
@@ -254,4 +318,67 @@ pub fn convert_partial(options: &ConvertOptions, selected: Vec<String>) -> Resul
         );
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::partial::c::Scalar;
+
+    fn slice(mutable: bool) -> (String, CPass) {
+        (
+            "p".into(),
+            CPass::Slice {
+                c: Scalar::U8,
+                core: Scalar::U8,
+                len: 0,
+                mutable,
+            },
+        )
+    }
+
+    fn value() -> (String, CPass) {
+        (
+            "n".into(),
+            CPass::Value {
+                c: Scalar::U64,
+                core: Scalar::Usize,
+            },
+        )
+    }
+
+    #[test]
+    fn written_buffers_and_values_become_maybe_uninit() {
+        let sig = "pub fn pack_block(mut src: &[u8], mut src_len: usize, mut dst: &mut [u8], mut dst_size: usize) -> usize";
+        let params = [slice(false), value(), slice(true), value()];
+        assert_eq!(
+            uninit_outputs(sig, &params).as_deref(),
+            Some(
+                "pub fn pack_block(mut src: &[u8], mut src_len: usize, mut dst: &mut [std::mem::MaybeUninit<u8>], mut dst_size: usize) -> usize"
+            )
+        );
+        let sig = "pub fn minmax(mut lo: &mut i32)";
+        let lo = (
+            "lo".into(),
+            CPass::Ref {
+                c: Scalar::I32,
+                core: Scalar::I32,
+                mutable: true,
+            },
+        );
+        assert_eq!(
+            uninit_outputs(sig, &[lo]).as_deref(),
+            Some("pub fn minmax(mut lo: &mut std::mem::MaybeUninit<i32>)")
+        );
+        assert_eq!(
+            uninit_outputs("pub fn f()", &[]).as_deref(),
+            Some("pub fn f()")
+        );
+        // Not the rules' text: refused, not guessed.
+        assert_eq!(uninit_outputs(sig, &[]), None);
+        assert_eq!(
+            uninit_outputs("pub fn f(mut p: Vec<u8>)", &[slice(true)]),
+            None
+        );
+    }
 }
