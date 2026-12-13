@@ -146,15 +146,17 @@ fn suggest_puts_the_ts_core_in_the_top_three() {
     );
     assert!(rank["profile"]["calls"].as_u64().unwrap() >= 60, "{rank}");
     // `summarize` is a short loop (0.3 µs) over a Map of Match objects:
-    // reading them costs the boundary about 100 µs a call, so with the
-    // values and properties counted its score is negative (issue #94).
+    // reading them costs the boundary about 100 µs a call, counted with the
+    // values and properties and taken off its score (issue #94). Its own
+    // time is sampled from 7 calls, and a sample has put it above the
+    // boundary on a busy machine (PR #100), so the sign is not asserted.
     let summarize = entry(&report, "matchcore.ts:summarize");
-    assert!(summarize["score_s"].as_f64().unwrap() < 0.0, "{summarize}");
     let calls = summarize["profile"]["calls"].as_f64().unwrap();
-    assert!(
-        summarize["boundary_s"].as_f64().unwrap() / calls > 50e-6,
-        "{summarize}"
-    );
+    let boundary = summarize["boundary_s"].as_f64().unwrap();
+    assert!(boundary / calls > 50e-6, "{summarize}");
+    let total = summarize["profile"]["total_s"].as_f64().unwrap();
+    let score = summarize["score_s"].as_f64().unwrap();
+    assert!((score - (total - boundary)).abs() < 1e-9, "{summarize}");
     assert!(codes(entry(&report, "store.ts:readLines")).contains(&"io".to_string()));
     assert!(codes(entry(&report, "main.ts:main")).contains(&"entry_script".to_string()));
     assert!(codes(entry(&report, "minihttp.ts:Router.handle")).contains(&"method".to_string()));
