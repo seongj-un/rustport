@@ -180,12 +180,7 @@ pub fn block_stats(buf: &[u8], len: usize) -> BlockStatsStruct {
     s
 }
 
-pub fn minmax(
-    vals: &[i32],
-    count: usize,
-    lo: &mut MaybeUninit<i32>,
-    hi: &mut MaybeUninit<i32>,
-) {
+pub fn minmax(vals: &[i32], count: usize, lo: &mut MaybeUninit<i32>, hi: &mut MaybeUninit<i32>) {
     let mut a = 0;
     let mut b = 0;
     for (i, &v) in vals[..count].iter().enumerate() {
