@@ -1,0 +1,529 @@
+//! Stage 5A-c (docs/partial.md "C"): `suggest`, `convert --partial` and
+//! `compare --partial` on the blockpack sample with its hand-written
+//! reference core, the bind's pointer and length checks on a program of
+//! edge calls, the cores the check refuses before anything is built, and
+//! the worst shapes of 2000 read in time. No model call.
+
+mod common;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use common::*;
+use serde_json::{Value, json};
+
+fn blockpack() -> PathBuf {
+    repo().join("samples/c/blockpack")
+}
+
+fn run_json(out: &std::process::Output, what: &str) -> Value {
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{what}:\n{}{}",
+        stdout_text(out),
+        stderr_text(out)
+    );
+    serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("{what}: {e}\n{}", stdout_text(out)))
+}
+
+fn suggest(project: &Path, out_dir: &Path) -> Value {
+    let out = rustport()
+        .arg("suggest")
+        .arg(project)
+        .arg("--out")
+        .arg(out_dir.join("suggest.json"))
+        .arg("--json")
+        .output()
+        .unwrap();
+    run_json(&out, &format!("suggest {}", project.display()))
+}
+
+fn entry<'a>(report: &'a Value, id: &str) -> &'a Value {
+    report["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .chain(report["excluded"].as_array().unwrap())
+        .find(|e| e["id"] == id)
+        .unwrap_or_else(|| panic!("{id} is not in the report"))
+}
+
+fn codes(entry: &Value) -> Vec<String> {
+    entry["reasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["code"].as_str().unwrap().to_string())
+        .collect()
+}
+
+fn convert(project: &Path, selection: &Path, out_dir: &Path) -> std::process::Output {
+    rustport()
+        .arg("convert")
+        .arg(project)
+        .arg("--partial")
+        .arg(selection)
+        .arg("--skeleton-only")
+        .arg("--out")
+        .arg(out_dir)
+        .arg("--target-dir")
+        .arg(shared_target("partial-c"))
+        .output()
+        .unwrap()
+}
+
+fn compare(sample: &Path, out_dir: &Path) -> std::process::Output {
+    rustport()
+        .arg("compare")
+        .arg(sample)
+        .arg("--partial")
+        .arg(out_dir)
+        .arg("--json")
+        .arg("--target-dir")
+        .arg(shared_target("partial-c"))
+        .output()
+        .unwrap()
+}
+
+/// The safety score puts pack.c's buffer functions first; the outer
+/// layer says why each function stays.
+#[test]
+fn suggest_puts_the_c_core_in_the_top_three() {
+    let dir = tempfile::tempdir().unwrap();
+    let report = suggest(&blockpack(), dir.path());
+    assert_eq!(report["lang"], "c");
+    assert_eq!(report["profiled_cases"], 14, "{report}");
+    let top: Vec<&str> = report["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .take(3)
+        .map(|c| c["id"].as_str().unwrap())
+        .collect();
+    for id in [
+        "pack.c:pack_block",
+        "pack.c:rle_encode",
+        "pack.c:unpack_block",
+    ] {
+        assert!(top.contains(&id), "{top:?}");
+    }
+    let pack = entry(&report, "pack.c:pack_block");
+    assert!(pack["profile"]["calls"].as_u64().unwrap() >= 8192, "{pack}");
+    let has = |id: &str, code: &str| {
+        let e = entry(&report, id);
+        assert!(codes(e).contains(&code.to_string()), "{id}: {e}");
+    };
+    has("main.c:main", "io");
+    has("main.c:print_ratio", "io");
+    has("cli.c:cli_log", "variadic");
+    has("pack.c:cached_checksum", "state");
+    has("main.c:read_all", "boundary");
+}
+
+/// The reference selection converted (skeleton), its core filled with
+/// `reference-partial/core/src/pack.rs`, then compared: every case passes,
+/// every call of the five functions is compared and the same, and nothing
+/// goes back to the original. What a function writes reaches the core as
+/// `MaybeUninit` over the program's `malloc`ed memory. `unsafe` in the
+/// core or a plan naming another core path stops before the build.
+#[test]
+fn the_reference_c_partial_conversion_passes_every_case() {
+    let dir = tempfile::tempdir().unwrap();
+    let out_dir = dir.path().join("out");
+    let before = tree(&blockpack());
+    let out = convert(
+        &blockpack(),
+        &blockpack().join("reference-partial/rustport-partial.toml"),
+        &out_dir,
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}{}",
+        stdout_text(&out),
+        stderr_text(&out)
+    );
+    for part in [
+        "core/src/lib.rs",
+        "core/src/pack.rs",
+        "bind/Cargo.toml",
+        "bind/Cargo.lock",
+        "bind/src/lib.rs",
+        "c/pack.c",
+        "c/__rustport_link.c",
+        "rustport-partial.json",
+        "rustport-partial.toml",
+    ] {
+        assert!(out_dir.join(part).is_file(), "{part}");
+    }
+    let skeleton = fs::read_to_string(out_dir.join("core/src/pack.rs")).unwrap();
+    assert!(
+        skeleton
+            .contains("mut dst: &mut [std::mem::MaybeUninit<u8>], mut dst_size: usize) -> usize"),
+        "{skeleton}"
+    );
+    assert!(
+        skeleton.contains("mut lo: &mut std::mem::MaybeUninit<i32>"),
+        "{skeleton}"
+    );
+    let linked = fs::read_to_string(out_dir.join("c/pack.c")).unwrap();
+    assert!(linked.contains("__rustport_orig_pack_block("), "{linked}");
+    let plan: Value =
+        serde_json::from_slice(&fs::read(out_dir.join("rustport-partial.json")).unwrap()).unwrap();
+    assert_eq!(plan["lang"], "c");
+    assert_eq!(plan["functions"].as_array().unwrap().len(), 5);
+    fs::copy(
+        blockpack().join("reference-partial/core/src/pack.rs"),
+        out_dir.join("core/src/pack.rs"),
+    )
+    .unwrap();
+    // The folder's linked copy is not what runs.
+    fs::write(
+        out_dir.join("c/main.c"),
+        "#error the folder copy was built\n",
+    )
+    .unwrap();
+
+    let out = compare(&blockpack(), &out_dir);
+    let report = run_json(&out, "compare --partial");
+    let cases = report["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 14);
+    assert_eq!(report["passed"], 14, "{report}");
+    assert_eq!(report["fallback_reasons"], json!({}), "{report}");
+    assert_eq!(report["core_failed"], json!({}), "{report}");
+    assert!(cases.iter().all(|c| c["judged"] == true), "{report}");
+    let functions = report["functions"].as_object().unwrap();
+    assert_eq!(functions.len(), 5);
+    for (id, f) in functions {
+        assert_eq!(f["different"], 0, "{id}: {f}");
+        assert_eq!(f["core_failed"], 0, "{id}: {f}");
+        assert_eq!(f["same"], f["calls"], "{id}: {f}");
+        assert!(f["same"].as_u64().unwrap() > 0, "{id}: {f}");
+    }
+    assert!(functions["pack.c:pack_block"]["same"].as_u64().unwrap() >= 8192);
+    assert_eq!(report["unrecorded_cases"], json!([]));
+    assert_eq!(report["unchecked_functions"], json!([]));
+
+    let refused = |what: &str, expect: &str| {
+        let out = compare(&blockpack(), &out_dir);
+        assert_eq!(out.status.code(), Some(1), "{what}: {}", stdout_text(&out));
+        assert!(
+            stderr_text(&out).contains(expect),
+            "{what}: {}",
+            stderr_text(&out)
+        );
+    };
+    let core = out_dir.join("core/src/pack.rs");
+    let kept = fs::read_to_string(&core).unwrap();
+    fs::write(
+        &core,
+        format!("{kept}\npub fn peek() -> u8 {{ unsafe {{ *(&0u8 as *const u8) }} }}\n"),
+    )
+    .unwrap();
+    refused("unsafe", "core");
+    fs::write(&core, kept).unwrap();
+    let plan_path = out_dir.join("rustport-partial.json");
+    let kept = fs::read_to_string(&plan_path).unwrap();
+    fs::write(
+        &plan_path,
+        kept.replace("partial_core::pack::minmax", "partial_core::pack::adler32"),
+    )
+    .unwrap();
+    refused("plan", "rustport-partial.json");
+    fs::write(&plan_path, kept).unwrap();
+    assert_eq!(tree(&blockpack()), before, "the sample changed");
+}
+
+/// A core that writes the comparison itself (stdout, the exit) or reads
+/// recorded answers through the C runtime's I/O is refused before cargo
+/// runs.
+#[test]
+fn a_c_core_that_forges_or_reads_answers_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let out_dir = dir.path().join("out");
+    let out = convert(
+        &blockpack(),
+        &blockpack().join("reference-partial/rustport-partial.toml"),
+        &out_dir,
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    let reference =
+        fs::read_to_string(blockpack().join("reference-partial/core/src/pack.rs")).unwrap();
+    let head = "pub fn count_fields(line: &[u8], delim: u8) -> i32 {\n";
+    assert!(reference.contains(head));
+    for (body, expect) in [
+        (
+            "    if line.is_empty() {\n        println!(\"{{\\\"functions\\\": {{}}}}\");\n        std::process::exit(0);\n    }\n",
+            vec!["매크로입니다: println!", "process::exit"],
+        ),
+        (
+            "    if let Some(f) = crate::c::fopen(b\"calls.json\", b\"r\") {\n        let _ = crate::c::fread(1 << 24, &f);\n    }\n",
+            vec!["fopen", "fread"],
+        ),
+    ] {
+        let forged = reference.replacen(head, &format!("{head}{body}"), 1);
+        fs::write(out_dir.join("core/src/pack.rs"), forged).unwrap();
+        let started = Instant::now();
+        let out = compare(&blockpack(), &out_dir);
+        assert_ne!(out.status.code(), Some(0), "{}", stdout_text(&out));
+        let text = stderr_text(&out);
+        assert!(
+            text.contains("core 크레이트를 빌드하지 않았습니다"),
+            "{text}"
+        );
+        for part in expect {
+            assert!(text.contains(part), "{part}\n{text}");
+        }
+        assert!(started.elapsed().as_secs() < 60, "{:?}", started.elapsed());
+    }
+}
+
+const EDGE_H: &str = "#ifndef EDGE_H\n#define EDGE_H\n#include <stddef.h>\nlong sum_some(const unsigned char *buf, size_t len, int take);\nsize_t copy_upper(const unsigned char *src, size_t src_len, unsigned char *dst, size_t dst_size);\n#endif\n";
+
+const EDGE_C: &str = "#include \"edge.h\"\n\nlong sum_some(const unsigned char *buf, size_t len, int take)\n{\n    long s = 0;\n    for (size_t i = 0; i < len && i < (size_t)take; i++)\n        s += buf[i];\n    return s;\n}\n\nsize_t copy_upper(const unsigned char *src, size_t src_len, unsigned char *dst, size_t dst_size)\n{\n    if (dst_size < src_len)\n        return (size_t)-1;\n    for (size_t i = 0; i < src_len; i++)\n        dst[i] = src[i] >= 'a' && src[i] <= 'z' ? (unsigned char)(src[i] - 32) : src[i];\n    return src_len;\n}\n";
+
+/// Calls the bind refuses (a null pointer with items, a length past the
+/// largest slice whose end is still an address), one it takes (a null
+/// pointer with no items), and an output too small, into `malloc`ed
+/// memory and into memory whose bytes past what is written must stay.
+const EDGE_MAIN: &str = "#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include \"edge.h\"\n\nint main(void)\n{\n    const unsigned char text[] = \"hello\";\n    unsigned char *out = malloc(16);\n    unsigned char kept[8];\n    if (out == NULL)\n        return 1;\n    printf(\"%ld\\n\", sum_some(NULL, 0, 3));\n    printf(\"%ld\\n\", sum_some(text, 5, 2));\n    printf(\"%ld\\n\", sum_some(NULL, 5, 0));\n    printf(\"%ld\\n\", sum_some(text, (SIZE_MAX >> 1) + 1, 0));\n    printf(\"%zu\\n\", copy_upper(text, 5, out, 16));\n    printf(\"%.5s\\n\", (const char *)out);\n    memset(kept, '.', sizeof kept);\n    printf(\"%zu\\n\", copy_upper(text, 5, kept, 3));\n    printf(\"%.8s\\n\", (const char *)kept);\n    printf(\"%zu\\n\", copy_upper(text, 3, kept, 8));\n    printf(\"%.8s\\n\", (const char *)kept);\n    free(out);\n    return 0;\n}\n";
+
+const EDGE_CORE: &str = "use std::mem::MaybeUninit;\n\npub fn sum_some(buf: &[u8], len: usize, take: i32) -> i64 {\n    let mut s = 0i64;\n    for &b in &buf[..len.min(take as usize)] {\n        s += i64::from(b);\n    }\n    s\n}\n\npub fn copy_upper(src: &[u8], src_len: usize, dst: &mut [MaybeUninit<u8>], dst_size: usize) -> usize {\n    if dst_size < src_len {\n        return usize::MAX;\n    }\n    for (slot, &b) in dst.iter_mut().zip(&src[..src_len]) {\n        slot.write(b.to_ascii_uppercase());\n    }\n    src_len\n}\n";
+
+/// The bind's checks, on a program of edge calls: a null pointer with
+/// items and a length past the largest slice go back to the original,
+/// counted by reason; a null pointer with no items is an empty slice the
+/// core takes; an output buffer too small fails in the core as in C,
+/// writing nothing; bytes the core does not write stay as they were.
+/// Then a case ending with `_Exit` (no `atexit`) writes no record and a
+/// chosen function no case calls is never compared: both fail closed.
+#[test]
+fn the_c_bind_checks_pointers_and_lengths_before_the_core() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = dir.path().join("edge");
+    write(
+        &sample.join("sample.toml"),
+        "name = \"edge\"\nlang = \"c\"\ndescription = \"bind 검사 시험\"\n\n[original]\nbuild = [\"cc\", \"-std=c11\", \"-O2\", \"-o\", \"{bin}\", \"{src}/main.c\", \"{src}/edge.c\"]\nrun = [\"{bin}\"]\n\n[rust]\nbin = \"edge\"\n",
+    );
+    write(&sample.join("cases/plain/case.toml"), "args = []\n");
+    write(&sample.join("src/edge.h"), EDGE_H);
+    write(&sample.join("src/edge.c"), EDGE_C);
+    write(&sample.join("src/main.c"), EDGE_MAIN);
+    let out = rustport().arg("record").arg(&sample).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    assert_eq!(
+        fs::read_to_string(sample.join("cases/plain/expected/stdout")).unwrap(),
+        "0\n205\n0\n0\n5\nHELLO\n18446744073709551615\n........\n3\nHEL.....\n"
+    );
+    let selection = dir.path().join("rustport-partial.toml");
+    write(
+        &selection,
+        "functions = [\"edge.c:sum_some\", \"edge.c:copy_upper\"]\n",
+    );
+    let out_dir = dir.path().join("out");
+    let out = convert(&sample, &selection, &out_dir);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    fs::write(out_dir.join("core/src/edge.rs"), EDGE_CORE).unwrap();
+    let report = run_json(&compare(&sample, &out_dir), "compare --partial edge");
+    assert_eq!(report["passed"], 1, "{report}");
+    assert_eq!(
+        report["fallback_reasons"],
+        json!({"length": 1, "null": 1}),
+        "{report}"
+    );
+    let sum = &report["functions"]["edge.c:sum_some"];
+    assert_eq!(sum["calls"], 4, "{sum}");
+    assert_eq!(sum["same"], 2, "{sum}");
+    assert_eq!(sum["fallbacks"], json!({"length": 1, "null": 1}), "{sum}");
+    let copy = &report["functions"]["edge.c:copy_upper"];
+    assert_eq!(copy["calls"], 3, "{copy}");
+    assert_eq!(copy["same"], 3, "{copy}");
+    assert_eq!(copy["different"], 0, "{copy}");
+    assert_eq!(copy["fallbacks"], json!({}), "{copy}");
+    assert_eq!(report["unrecorded_cases"], json!([]));
+    assert_eq!(report["unchecked_functions"], json!([]));
+
+    // `never` is chosen and no case calls it; the case `quit` ends with
+    // `_Exit`, which skips `atexit`.
+    write(
+        &sample.join("src/edge.h"),
+        &EDGE_H.replace("#endif", "int never(int x);\n#endif"),
+    );
+    write(
+        &sample.join("src/edge.c"),
+        &format!("{EDGE_C}\nint never(int x)\n{{\n    return x + 1;\n}}\n"),
+    );
+    let quit = "int main(void)\n{\n";
+    assert!(EDGE_MAIN.contains(quit));
+    write(
+        &sample.join("src/main.c"),
+        &EDGE_MAIN.replace(
+            quit,
+            "int main(int argc, char **argv)\n{\n    (void)argv;\n    if (argc > 1) {\n        printf(\"%ld\\n\", sum_some((const unsigned char *)\"hello\", 5, 2));\n        fflush(stdout);\n        _Exit(0);\n    }\n",
+        ),
+    );
+    write(&sample.join("cases/quit/case.toml"), "args = [\"quit\"]\n");
+    let out = rustport().arg("record").arg(&sample).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    write(
+        &selection,
+        "functions = [\"edge.c:sum_some\", \"edge.c:copy_upper\", \"edge.c:never\"]\n",
+    );
+    let out_dir = dir.path().join("out2");
+    let out = convert(&sample, &selection, &out_dir);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    fs::write(
+        out_dir.join("core/src/edge.rs"),
+        format!("{EDGE_CORE}\npub fn never(x: i32) -> i32 {{\n    x + 1\n}}\n"),
+    )
+    .unwrap();
+    let out = compare(&sample, &out_dir);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr_text(&out));
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["unrecorded_cases"], json!(["quit"]), "{report}");
+    assert_eq!(
+        report["unchecked_functions"],
+        json!(["edge.c:never"]),
+        "{report}"
+    );
+    let sum = &report["functions"]["edge.c:sum_some"];
+    assert_eq!(sum["calls"], 4, "{sum}");
+}
+
+/// Functions per file in the shapes below. clang's tree is about 50 KB a
+/// function here, and a file of 2000 is past the C frontend's 48 MB cap
+/// on it (refused, as it should be): the n functions are spread over
+/// files of 250, and what grows with n is the project-wide part (calls
+/// resolved across files, structs merged, every boundary read).
+const PER_FILE: usize = 250;
+
+/// Times `read` on the shapes made by `make` for n = 1000 and 2000 (the
+/// fastest of two): each within a minute, 2000 within three times 1000
+/// plus a second. Not 4000 as the TS tests: the frontend holds every
+/// file's tree (about 100 MB of JSON at 2000), and twice that is past
+/// what this server's tests may take.
+fn in_linear_time(what: &str, make: impl Fn(&Path, usize), read: impl Fn(&Path, usize)) {
+    let mut took = Vec::new();
+    for n in [1000usize, 2000] {
+        let dir = tempfile::tempdir().unwrap();
+        make(dir.path(), n);
+        let mut fastest = f64::MAX;
+        for _ in 0..2 {
+            let started = Instant::now();
+            read(dir.path(), n);
+            let elapsed = started.elapsed().as_secs_f64();
+            assert!(elapsed < 60.0, "{what} n={n}: {elapsed:.2}s");
+            fastest = fastest.min(elapsed);
+        }
+        took.push(fastest);
+    }
+    assert!(
+        took[1] < 3.0 * took[0] + 1.0,
+        "{what}: n=1000 {:.2}s, n=2000 {:.2}s",
+        took[0],
+        took[1]
+    );
+}
+
+/// A chain of n functions over files of [`PER_FILE`], each copying with
+/// `memcpy`, stepping a pointer, writing a global and calling the next
+/// (in the next file at each file's end).
+fn chain_shapes(dir: &Path, n: usize) {
+    let files = n.div_ceil(PER_FILE);
+    for k in 0..files {
+        let (from, to) = (k * PER_FILE, ((k + 1) * PER_FILE).min(n));
+        let mut text = String::from("#include <stddef.h>\n#include <string.h>\n\n");
+        text.push_str(if k == 0 {
+            "int g_total;\n"
+        } else {
+            "extern int g_total;\n"
+        });
+        for i in from..=to {
+            text.push_str(&format!("int f{i}(const unsigned char *p, size_t n);\n"));
+        }
+        for i in from..to {
+            text.push_str(&format!(
+                "int f{i}(const unsigned char *p, size_t n)\n{{\n    unsigned char b[4];\n    if (n < 4)\n        return 0;\n    memcpy(b, p, 4);\n    g_total += b[0];\n    return f{}(p + 1, n - 1) + b[1];\n}}\n",
+                i + 1
+            ));
+        }
+        if k + 1 == files {
+            text.push_str(&format!(
+                "int f{n}(const unsigned char *p, size_t n)\n{{\n    return (int)n + p[0];\n}}\n"
+            ));
+        }
+        if k == 0 {
+            text.push_str(
+                "int entry(const unsigned char *p, size_t n)\n{\n    return f0(p, n);\n}\n",
+            );
+        }
+        write(&dir.join(format!("src/chain{k}.c")), &text);
+    }
+}
+
+/// The facts of a chain of 2000 functions in linear time, with what each
+/// must find, a call into the next file included.
+#[test]
+fn c_facts_of_a_chain_of_2000_read_in_time() {
+    in_linear_time("facts", chain_shapes, |dir, n| {
+        let (_, facts, _) =
+            rustport::partial::c::suggest::read_c(dir, Some(rustport::lang::Lang::C), false)
+                .unwrap_or_else(|e| panic!("{e:?}"));
+        let f = |name: &str| {
+            facts
+                .functions
+                .iter()
+                .find(|f| f.name == name)
+                .unwrap_or_else(|| panic!("{name}"))
+        };
+        assert_eq!(facts.functions.len(), n + 2);
+        let edge = f(&format!("f{}", PER_FILE - 1));
+        assert_eq!(edge.calls, [format!("chain1.c:f{PER_FILE}")]);
+        let one = f(&format!("f{}", n - 1));
+        assert_eq!(
+            one.calls,
+            [format!("chain{}.c:f{n}", n.div_ceil(PER_FILE) - 1)]
+        );
+        assert_eq!(one.safety.buffer_copies, 1);
+        assert!(one.safety.pointer_arith >= 1);
+        assert!(!one.globals.is_empty());
+    });
+}
+
+/// n structs over files of [`PER_FILE`], each crossing by value into its
+/// own function with a slice and a value written through a pointer.
+fn boundary_shapes(dir: &Path, n: usize) {
+    for k in 0..n.div_ceil(PER_FILE) {
+        let mut text = String::from("#include <stddef.h>\n\n");
+        for i in k * PER_FILE..((k + 1) * PER_FILE).min(n) {
+            text.push_str(&format!(
+                "struct s{i} {{\n    int a;\n    unsigned char b;\n}};\n\nint h{i}(struct s{i} v, const unsigned char *p, size_t len, int *out)\n{{\n    *out = v.a + (int)len;\n    return v.b + (len ? p[0] : 0);\n}}\n\n"
+            ));
+        }
+        write(&dir.join(format!("src/shapes{k}.c")), &text);
+    }
+}
+
+/// Every boundary of 2000 functions read in linear time, each one
+/// crossing.
+#[test]
+fn c_boundaries_of_2000_functions_read_in_time() {
+    in_linear_time("boundaries", boundary_shapes, |dir, n| {
+        let (input, facts, skeleton) =
+            rustport::partial::c::suggest::read_c(dir, Some(rustport::lang::Lang::C), false)
+                .unwrap_or_else(|e| panic!("{e:?}"));
+        let analysis =
+            rustport::partial::c::suggest::analyze(&input.program, &facts, &skeleton, None);
+        let last = analysis
+            .get(&format!("shapes{}.c:h{}", (n - 1) / PER_FILE, n - 1))
+            .expect("the last function");
+        assert!(
+            last.reasons.iter().all(|r| r.code != "boundary"),
+            "{:?}",
+            last.reasons
+        );
+    });
+}

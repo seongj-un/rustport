@@ -488,9 +488,9 @@ mod tests {
         assert_eq!(apply(text, vec![edit(0, 6, "x"), edit(4, 5, "g")]), None);
     }
 
-    /// n edits in one file of n definitions take linear time: the same
-    /// pattern 2000 times against 500 times, scaled (replacing in place
-    /// from the end moved the rest of the file per edit).
+    /// n edits in one file of n definitions take linear time: 4000 within
+    /// three times 2000 plus a second (replacing in place from the end
+    /// moved the rest of the file per edit).
     #[test]
     fn edits_of_2000_definitions_in_one_file_apply_in_time() {
         let run = |n: usize| {
@@ -511,11 +511,11 @@ mod tests {
             start.elapsed()
         };
         run(50);
-        let small = run(500);
-        let large = run(2000);
+        let small = run(2000).min(run(2000));
+        let large = run(4000).min(run(4000));
         assert!(
-            large <= small * 3 * 4 + std::time::Duration::from_secs(1),
-            "500: {small:?}, 2000: {large:?}"
+            large < small * 3 + std::time::Duration::from_secs(1),
+            "2000: {small:?}, 4000: {large:?}"
         );
     }
 }
