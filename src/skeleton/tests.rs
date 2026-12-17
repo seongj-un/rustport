@@ -133,6 +133,46 @@ fn signature(s: &Skeleton, id: &str) -> Option<String> {
         .clone()
 }
 
+/// `Map<number, T>` is `IndexMap<js::NumKey, T>` in a signature and in a
+/// field, and compiles (issue #94; an `f64` key has no `Hash`). A `Set`
+/// of numbers still has no Rust type.
+#[test]
+fn number_keyed_maps_take_the_runtime_key() {
+    let program = r#"{
+  "schema_version": 2, "lang": "typescript", "frontend": "typescript 6.0.3",
+  "modules": [
+    {"file": "a.ts", "imports": [], "statements": [], "items": [
+      {"item": "interface", "name": "Seen", "exported": true, "type_params": [],
+       "fields": [
+         {"name": "byId", "ty": {"kind": "map", "key": {"kind": "number"}, "value": {"kind": "string"}}, "optional": false, "readonly": false}
+       ],
+       "snippet": {"span": {"line": 1, "column": 1, "end_line": 1}, "source": "interface Seen {}"}},
+      {"item": "function", "name": "tally", "exported": true, "type_params": [],
+       "params": [{"name": "m", "ty": {"kind": "map", "key": {"kind": "number"}, "value": {"kind": "string"}}, "optional": false, "rest": false, "default": null, "pattern": null, "mutated": false}],
+       "returns": {"kind": "map", "key": {"kind": "number"}, "value": {"kind": "number"}}, "generator": false, "is_async": false, "arrow": false, "throws": false,
+       "snippet": {"span": {"line": 2, "column": 1, "end_line": 2}, "source": "function tally(m: Map<number, string>): Map<number, number> {}"}},
+      {"item": "function", "name": "ids", "exported": true, "type_params": [],
+       "params": [{"name": "s", "ty": {"kind": "set", "element": {"kind": "number"}}, "optional": false, "rest": false, "default": null, "pattern": null, "mutated": false}],
+       "returns": {"kind": "number"}, "generator": false, "is_async": false, "arrow": false, "throws": false,
+       "snippet": {"span": {"line": 3, "column": 1, "end_line": 3}, "source": "function ids(s: Set<number>): number {}"}}
+    ]}
+  ],
+  "unsupported": []
+}"#;
+    let s = generate(&Program::from_json(program).unwrap(), "demo");
+    let tally = signature(&s, "a::tally").unwrap();
+    assert!(
+        tally.contains("m: &IndexMap<js::NumKey, String>")
+            && tally.ends_with("-> IndexMap<js::NumKey, f64>"),
+        "{tally}"
+    );
+    let a = &s.modules.iter().find(|m| m.name == "a").unwrap().header;
+    assert!(a.contains("IndexMap<js::NumKey, String>,"), "{a}");
+    assert!(signature(&s, "a::ids").is_none());
+    let (passed, report) = cargo_check(&s);
+    assert!(passed, "{report}");
+}
+
 #[test]
 fn types_map_to_rust_declarations() {
     let s = skeleton();
@@ -696,6 +736,79 @@ fn runtime_functions_that_change_files_are_the_listed_rt_names() {
             rt,
             list.iter().map(|s| s.to_string()).collect::<BTreeSet<_>>()
         );
+    }
+}
+
+/// The top-level module of every runtime file (`src/js.rs`, `src/py.rs`,
+/// `src/c.rs`, `src/go.rs`; not `src/py/csv.rs`) is a reserved module name,
+/// so no project module of any language is written at a runtime file's
+/// path (issue #99, Momus on PR #100), whichever runtimes come later.
+#[test]
+fn every_runtime_module_name_is_reserved() {
+    let paths: Vec<&str> = [RUNTIME_JS_PATH, RUNTIME_C_PATH]
+        .into_iter()
+        .chain(RUNTIME_PY.iter().map(|(path, _)| *path))
+        .chain(RUNTIME_GO.iter().map(|(path, _)| *path))
+        .collect();
+    let mut top = Vec::new();
+    for path in paths {
+        let module = path
+            .strip_prefix("src/")
+            .unwrap()
+            .strip_suffix(".rs")
+            .unwrap();
+        if !module.contains('/') {
+            top.push(module);
+            assert!(RESERVED_MODULES.contains(&module), "{path}");
+        }
+    }
+    top.sort();
+    assert_eq!(top, ["c", "go", "js", "py"]);
+}
+
+/// A project module named like any language's runtime module takes the
+/// language's suffix in each of the four generators: `c.ts` is `c_ts`,
+/// `go.py` is `go_py`, `py.c` is `py_c`, a package `js` is `js_go`.
+#[test]
+fn modules_named_like_a_runtime_take_another_name() {
+    let module = |file: &str, package: Option<&str>| {
+        let mut m = serde_json::json!({"file": file, "imports": [], "statements": [], "items": []});
+        if let Some(dir) = package {
+            m["package"] =
+                serde_json::json!({"dir": dir, "name": dir, "path": format!("demo/{dir}")});
+        }
+        m
+    };
+    for (lang, frontend, ext, suffix) in [
+        ("typescript", "typescript 6.0.3", "ts", "_ts"),
+        ("python", "python 3.12.3", "py", "_py"),
+        ("c", "clang 18.1.3, c2rust 0.22.1", "c", "_c"),
+        ("go", "go 1.27.5", "go", "_go"),
+    ] {
+        let go = lang == "go";
+        let modules: Vec<serde_json::Value> = ["js", "py", "c", "go"]
+            .iter()
+            .map(|name| {
+                if go {
+                    module(&format!("{name}/a.go"), Some(name))
+                } else {
+                    module(&format!("{name}.{ext}"), None)
+                }
+            })
+            .collect();
+        let program = serde_json::json!({
+            "schema_version": 2, "lang": lang, "frontend": frontend,
+            "modules": modules, "unsupported": []
+        });
+        let s = generate(&Program::from_json(&program.to_string()).unwrap(), "demo");
+        let names: BTreeSet<&str> = s.modules.iter().map(|m| m.name.as_str()).collect();
+        for runtime in ["js", "py", "c", "go"] {
+            assert!(!names.contains(runtime), "{lang}: {names:?}");
+            assert!(
+                names.contains(format!("{runtime}{suffix}").as_str()),
+                "{lang}: {names:?}"
+            );
+        }
     }
 }
 

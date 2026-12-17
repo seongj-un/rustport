@@ -29,9 +29,43 @@ target/debug/rustport compare samples/ts/namematch --partial /tmp/namematch-part
   - `arg_types`: 케이스의 모든 호출이 경계 타입과 맞지 않음
   - `entry_script`: 진입 파일이 import 때 코드를 실행함
   - `bundle`: 함께 옮길 함수의 이유가 퍼진 것
+- **모듈 상태와 전역 별칭**(issue #94)
+  - 모듈 수준 바인딩은 모두 상태입니다. 원시 리터럴로 초기화한 `const`(숫자, 문자열, 치환 없는 템플릿, 불리언, `null`, `undefined`), 함수, 전역의 별칭만 뺍니다.
+  - **전역 별칭**: 초기값이 전역이나 그 속성(`const out = console`, `const m = Math`, `const { random } = Math`, 별칭의 별칭)이면 상태가 아니라 별칭입니다. 함수 안의 지역 별칭도 같습니다. 쓰는 곳에서 그 전역 이름을 `builtins`에 더하므로(`out.log`는 `console.log`, `m.random()`은 `Math.random`) 위의 `io`·`nondeterministic`이 그대로 붙습니다. 별칭을 64단계 넘게 거치면 상태로 남습니다.
+  - **초기값의 전역**: 상태를 읽는 함수에는 그 초기값이 부른 전역도 더합니다(`const NOW = Date.now()`를 읽으면 `Date`). 초기값이 읽는 다른 모듈 상태의 전역도 따라갑니다. 초기값 안 함수의 본문은 보지 않습니다. 호출될 때만 실행되고, 그런 값을 거친 호출은 아래처럼 상태 쓰기입니다.
+  - **읽기만 하는 표**: 상태를 읽기만 하는 함수는 그 상태를 바꾸지 않습니다. 대입, 바꾸는 메서드(`push`, `set` 등), `delete`는 상태 쓰기입니다. `g`·`y` 플래그가 없는 정규식(`lastIndex`를 남기지 않음)과 원시값이 되는 초기값(`2 * Math.PI`, `` `${a}` ``, `String.fromCharCode(27)`, `"-".repeat(4)`, 원시값만 돌려주는 프로젝트 함수의 호출)은 상태로 보지 않습니다.
+  - **불투명 바인딩은 실패로 닫습니다**(issue #99, PR #98 Argus 리뷰). 그 밖의 바인딩을 함수가 쓰는 방법 중 읽기는 두 가지뿐입니다.
+    - 표준 라이브러리가 Array, Map, Set, String, Object에 선언한 메서드 호출(`byName.get(k)`, `NAMES.map(f)`)
+    - 결과를 부르지 않는 속성 읽기(`TABLE[k]`, `LIMITS.max`)
+    - 나머지는 모두 쓰기입니다. 그 이름을 부르거나 그 이름을 거쳐 코드를 부르는 것(`log(..)`, `COMMANDS[0].run()`), 인자로 넘김(`[x].forEach(log)`, `Array.prototype.push.call(ARR, x)`), 이름에 묶음(`const f = nextId`, `const { bump } = store`, 기본 인자값), 쉼표·조건식의 결과, 전개, 산술·템플릿 강제 변환, 돌려줌, 다른 객체나 배열에 넣음이 여기에 들어갑니다. 값만 확인하는 것(`if (X)`, `!X`, `X === y`, `typeof X`)은 읽기입니다.
+  - **값 등급**: 초기값으로 바인딩마다 등급을 정합니다. 원시값, 데이터(원시값으로 된 배열·객체 리터럴, `JSON.parse`, 그것을 담은 표준 Map·Set), 평범한 값(접근자 없이 함수나 정규식을 담음), 코드(getter, setter, `valueOf`, `toString`, `toJSON`, 계산된 멤버(`[Symbol.iterator]`), `__proto__`, 프로젝트 클래스의 인스턴스, `Object.create`, 모르는 호출의 결과, 모듈 수준에서 `Object.defineProperty`·`setPrototypeOf`로 바꾼 것)입니다. 프로젝트 함수 호출은 그 함수가 돌려주는 것의 등급이고, `const sq = square`는 상태가 아니라 `square`의 호출입니다(Momus 참고 2).
+    - 코드 등급은 속성 읽기도 쓰기입니다. 리터럴 안에서 읽는 속성이 이름으로 정해지면 그 값의 등급을 씁니다(같은 객체의 다른 getter는 읽기를 막지 않음).
+    - 데이터 등급은 반복(`for .. of`), 읽기만 하는 표준 함수(`Object.keys(T)`, `JSON.stringify`), 전역 함수 호출 안의 전개(`Math.max(...XS)`), 연산자와 `in`의 오른쪽에도 씁니다. `g`(`y` 없음) 정규식은 `replace`·`replaceAll`·`match`·`matchAll`·`split`·`search`에 넘겨도 됩니다(시작할 때 `lastIndex`를 0으로 두거나 되돌림).
+    - 평범한 값의 일부를 넘기면, checker가 그 식의 타입을 원시값으로 볼 때만 읽기입니다(`COMMANDS.find(..)?.name`). 함수일 수 있는 값이 나가면 받은 쪽이 부를 수 있기 때문입니다.
+  - **넘겨받은 이름을 따라갑니다**: 속성 읽기나 표준 메서드의 결과를 받은 지역 이름(`const h = handlers.onItem`, `const row = ROWS.get(k)`), `for .. of` 변수, 콜백의 매개변수(`FNS.forEach((f) => ..)`)는 그 바인딩의 일부를 담습니다. 그 이름을 부르거나, 부를 수 있는 메서드에 넘기거나, 그 이름을 거쳐 바꾸면(`row.n += 1`, `ROWS.find(..)!.tags.push(x)`, `BY_ROW.get(k)!.n = x`) 바인딩 쓰기입니다. 데이터 일부를 프로젝트 함수에 넘기면, 그 함수가 매개변수를 바꿀 때 쓰기입니다(`bump(ROWS[1])`, 아래 "데이터의 일부와 복사"에서 넓힘). `reduce`의 누적값은 콜백이 누적값만 돌려줄 때 시작값으로 봅니다.
+  - **데이터의 일부와 복사**(PR #100 Momus 참고 3·4): 데이터 등급의 일부(`TABLE.rows`)도 바인딩 자체와 같은 규칙으로 봅니다. 원시값이 아닌 일부를 돌려주거나 다른 객체에 넣으면 쓰기입니다. 전에는 일부를 어디에 써도 읽기여서, `return TABLE.rows`를 받은 쪽이 바꿀 수 있는데도 후보로 남았습니다. 원시값만 담은 데이터(원시값 배열·Set, 멤버가 원시값인 객체 리터럴)를 배열·객체 리터럴에 전개하거나(`[...BASE, x]`, `{ ...DEFAULTS }`), `new Set(KEYWORDS)`에 넣거나, `Object.assign`의 원본으로 주는 것은 읽기입니다. 복사본은 바인딩의 어떤 부분도 나눠 갖지 않기 때문입니다. 원소가 배열이면 복사본이 같은 배열을 담으므로 쓰기입니다. 여기에 쓴 콜백을 받은 `map`·`flatMap`·`reduce`(시작값 있음)의 결과와 원시값 배열의 `filter`·`slice` 등의 결과는 새 배열이라 그 뒤 쓰임은 바인딩과 상관없습니다. 콜백이 일부를 돌려주거나 어딘가에 넣으면 그 자리에서 이미 쓰기입니다.
+    - 바인딩이나 그 일부를 프로젝트 함수에 넘기면, 다음을 모두 만족할 때만 읽기입니다. 그 함수의 반환 타입이 checker로 원시값이고(인자를 돌려줄 수 없음), 그 함수와 그 함수가 직접·간접으로 부르는 함수 중 어느 것도 매개변수를 바꾸거나 모듈 상태를 쓰거나 프로젝트 클래스나 프로젝트 밖 모듈에 닿지 않고, 같은 호출의 다른 인자가 함수일 수 없어야 합니다(함수 리터럴, 호출 시그니처나 함수 멤버가 있는 타입, `any`·`unknown`). 전에는 일부를 넘기면 그 함수가 매개변수를 직접 바꿀 때만 쓰기여서, 인자를 그대로 돌려주는 `pick(TABLE.rows)`가 후보로 남았습니다. 바인딩 전체는 넘기기만 해도 쓰기였는데, 이제 같은 규칙이라 원시값을 돌려주는 순수 함수에 넘기는 `dot(x, WEIGHTS)`는 읽기입니다. 콜백으로 넘긴 프로젝트 함수(`NAMES.map(capitalize)`)는 결과를 따로 따라가므로 반환 타입은 보지 않습니다.
+    - 매개변수를 다른 이름으로 바꾸는 것도 매개변수를 바꾸는 것입니다(PR #100 Momus 2차 참고 2). 매개변수(의 일부)를 받은 지역 이름(`const b = a; b.push(1)`), `for .. of` 변수(`for (const r of a) r.n += 1`), 매개변수의 메서드에 넘긴 콜백의 매개변수(`a.reduce((s, x) => { x.n = 0; .. })`), 구조 분해 매개변수(`({ rows }) => rows.push(1)`), `arguments`를 거쳐 바꾸면, 그 함수는 `mutates_args`로 빠지고 그 함수에 모듈 상태를 넘기는 함수는 쓰기가 됩니다. 전에는 이름이 매개변수 자체일 때만 보아서, 이런 함수는 후보로 남고 넘기는 쪽도 읽기였습니다. 지역 이름은 8단계까지, 식 하나의 속성·메서드 호출은 64개까지 거슬러 올라가므로 쓴 이름 하나에 드는 일이 정해져 있습니다. `reduce`의 누산기는 초기값을 따라갑니다(`[]`면 새 배열). 원시값의 메서드 결과(`arg.trim().split(..)`)와, 배열을 돌려주지 않는 배열 메서드가 원시값이나 원시값 배열로 만든 결과(`weights.map(..)`, 숫자 배열의 `slice()`)는 새 값이라 따라가지 않습니다. 객체 배열의 `filter`·`slice` 결과는 원소를 나눠 가지므로 바꾸면 매개변수를 바꾼 것으로 봅니다. `sort`·`reverse`·`fill`·`copyWithin`은 받은 배열을 돌려주므로 따라갑니다. 프로젝트 메서드의 결과도 따라갑니다. hermes-agent 코퍼스(함수 3,229개)에서 상태 판정은 하나도 바뀌지 않았고, 15개가 새로 `mutates_args`로 빠집니다. 모두 넘겨받은 객체를 실제로 바꾸는 함수입니다(`zeroLayoutRecursive`의 `c.layout.left = 0`, `editItem`의 `item.text = ..`, 구조 분해한 `expose.current`). 처음에는 `arg.trim().split(..)`과 `weights.map(..)`이 만든 새 배열을 바꾸는 함수 3개도 빠져서, 표준 메서드의 새 결과는 따라가지 않게 했습니다.
+    - 원시값인 일부: enum의 멤버(`Edge.Left`), 상수 객체 리터럴에 글자로 적은 원시값 멤버(`const Edge = { All: 8 } as const`의 `Edge.All`), 원시값만 담은 리터럴의 멤버는 따라가는 개수(64)를 넘어도(100개 이름의 `keyName` 표), `Object.keys`·`Object.getOwnPropertyNames`의 원소는 원시값입니다. 처음에는 이것들이 데이터 등급이라, yoga의 `EDGE_MAP[edge]`를 바깥 메서드에 넘기는 함수 14개가 새로 빠졌습니다.
+    - 한계: 바인딩 일부가 다른 바인딩을 담으면(`const BOX = { inner: NESTED.a }`) 그 일부를 내보낸 함수는 `BOX`만 씁니다. `NESTED`를 읽는 함수는 그대로 후보입니다. 이 PR 전부터 있던 별칭 문제라 고치지 않았습니다.
+    - 한계: 프로젝트 함수가 넘겨받은 값을 `throw`하거나, 부른 함수의 결과를 거쳐 바꾸는 것(`f(a).push(x)`)은 보지 못합니다. `Object.freeze`로 얼린 원시값 배열을 돌려주는 것도 쓰기로 봅니다(Momus 참고: 코퍼스의 파일 1개).
+  - **표준 prototype 바꾸기**(PR #100 Argus 참고 2): 프로젝트 어디서든 `Map.prototype.get = ..`처럼 Array·Map·Set·String·Object의 prototype 멤버에 대입하거나 `delete`하면, 그 이름의 메서드는 표준 컨테이너 메서드로 보지 않습니다(부르면 쓰기). `Object.defineProperty`·`Reflect.defineProperty`에 키를 글자로 적어 넘기거나, 프로젝트 밖 모듈이나 전역의 `spyOn`(`vi.spyOn(String.prototype, "repeat")`)에 넘기면 그 키의 메서드만 그렇게 봅니다. 그 밖에 prototype을 넘기거나 이름에 묶는 등 멤버 읽기(`Array.prototype.push.call(..)`)가 아닌 쓰임이 하나라도 있으면 모든 표준 메서드를 그렇게 봅니다. 분석 전에 파일마다 한 번 훑습니다. 처음에는 넘기는 쓰임을 모두 "모든 메서드"로 봤는데, ui-tui의 시험 파일 하나가 `vi.spyOn(String.prototype, "repeat")`를 써서 ui-tui의 `Set.has`·정규식 `replace`가 모두 쓰기가 되었습니다(코퍼스에서 main 대비 180개). 시험 파일도 프로젝트 파일이라 그 키는 여전히 막습니다. `const AP = Array.prototype` 같은 별칭은 그 자체가 멤버 읽기가 아니라 모든 메서드를 막습니다. `Object.getPrototypeOf([])`로 얻은 prototype은 보지 못합니다.
+  - **이름공간 import**(PR #100 Argus 권장 2): `import * as o from "./other.ts"`의 `o.name`과 `o["name"]`은 checker로 그 export를 풀어, 이름으로 가져와 쓴 것과 똑같이 봅니다(`o.store.bump()`는 `store` 쓰기, `o.bumpAll()`은 `bumpAll` 호출, `[x].forEach(o.log)`는 `log` 쓰기). 다시 내보낸 이름(barrel)과 이름공간 안의 이름공간도 같습니다. 전에는 이름공간을 거친 쓰임을 하나도 보지 않아, 상태를 바꾸는 `o.bumpAll()`이 호출 목록에도 없었습니다. 이름공간 자체를 넘기거나(`f(o)`), 계산된 키로 읽거나(`o[k]`), 내보내지 않은 이름을 읽으면 그 모듈의 무엇이든 부르거나 바꿀 수 있으므로, 그 함수는 `other.ts:*`를 씁니다(상태 이유로 빠짐). 그 모듈이 내보낸 불투명 바인딩은 모두 바뀌는 상태가 되어, 그것을 읽는 다른 함수도 빠집니다. export마다 적지 않고 한 줄로 적어, export n개인 모듈을 넘기는 함수 n개도 선형입니다.
+  - **이름 없는 default export**(PR #100 Argus 2차 권장 1): `export default`로 내보낸 화살표 함수·함수 식·객체 리터럴과 이름 없는 default 함수·클래스는 프로젝트 함수도 모듈 바인딩도 아니어서, 이름으로 가져와 부르든(`import addLog from ..`) `o.default(..)`로 부르든 지역 이름처럼 아무것도 적히지 않았습니다. 이제 이런 export는 종류를 모르는 것(`unknown`)으로 보고, 그것을 쓰면 이름공간을 넘긴 것과 같이 그 모듈 전체를 쓴 것(`other.ts:*`)입니다. 그 모듈이 내보낸 불투명 바인딩을 읽는 함수도 빠집니다.
+  - **프로젝트 함수가 아닌 모듈 수준 함수 값**: 위 default 화살표, 객체 리터럴의 메서드나 화살표 멤버(`const H = { a: () => SEEN.push(1) }`), 생성자처럼 함수로 따라가지 않는 함수 값이 모듈 상태를 바꾸면, 그 바꿈을 모듈 수준 코드의 바꿈으로 셉니다. 그래서 그 상태를 읽는 함수(`return SEEN.length`)는 바뀌는 상태를 읽는 것으로 빠집니다. 전에는 모듈 수준 코드를 볼 때 함수 값 안으로 들어가지 않아 이런 읽기가 후보로 남았습니다. hermes-agent 코퍼스에서 이 규칙과 위 default 규칙으로 새로 빠진 함수는 0개입니다.
+  - **모듈 수준에서 담은 이름공간**(PR #100 Argus 2차 참고 1): 모듈 수준 코드(위 함수 값 안 포함)에서 이름공간이나 종류를 모르는 export를 멤버 읽기 말고 다르게 쓰면(`const NS = o`, 넘기기, 전개), 함수가 이름공간을 넘긴 것과 같이 그 모듈이 내보낸 불투명 바인딩을 모두 바뀌는 상태로 봅니다. 전에는 `NS.COUNTS.push(x)`를 하는 함수 자신만 `NS`를 써서 빠지고, `COUNTS`를 이름으로 읽는 함수는 후보로 남았습니다. 멤버 읽기(`const L = p.LIMIT`)는 그대로 그 export의 쓰임입니다. 코퍼스에서 새로 빠진 함수는 0개입니다.
+  - 픽스처: `tests/fixtures/ts/modulestate`에 PR #93 리뷰의 8개 모양과 그 옆의 순수 함수가 있습니다. `tests/fixtures/ts/opaquestate`에 쓰기 모양 22개(PR #98 Argus 리뷰 `tsbypass`·`tsbypass2`의 12개와 `__proto__`, 찾은 것·콜백·반복 변수를 거친 호출, 돌려줌, 일부를 거친 변경 10개)와 읽기 모양 13개가 있습니다(main은 쓰기 22개 중 1개만 잡았습니다). 같은 폴더의 `ns.ts`에는 PR #100 Argus 리뷰 `opq`·`opq2`의 이름공간 모양(쓰기 6개, 호출 1개, 읽기 2개)이 있습니다.
+  - hermes-agent의 TS 코드(함수 3,229개): issue #94는 그 전 main보다 117개(3.6%)를 더 뺐습니다. 대부분 nanostores 아톰을 `.get()`/`.set()`하는 함수입니다. issue #99는 main(`fb27ba8`)보다 97개(3.0%)를 더 뺐고, PR #100 리뷰 1차 수정 뒤에는 100개(3.1%)입니다(PR 때보다 10개가 더 빠지고 7개가 돌아옴: 객체를 돌려주는 `return BILLING_REFUSAL_POLICY[code]`류는 빠지고, 원시값 데이터를 복사하거나 순수 함수에 넘기는 함수는 돌아옴. 이름공간 규칙은 이 코퍼스에서 0개). 대부분 모듈 수준 객체를 돌려주거나 다른 객체에 넣는 함수(`return EMPTY`, `style.width = AUTO_VALUE`, `codes.push(INVERSE_CODE)`)입니다. 받은 쪽이 그 객체를 바꾸면 모듈 상태가 바뀌므로 빼는 쪽이 맞습니다. 두 번 모두 main에서 빠지던 함수가 후보로 돌아온 경우는 없습니다.
+  - 모듈 바인딩의 타입은 checker에 묻지 않습니다. 물으면 checker가 바인딩마다 모듈의 흐름을 거슬러 걸어(n=2000→4000에 2.5배) 역순 사슬에서는 스택을 넘깁니다. 표준 메서드인지는 함수 안 호출의 심벌로 보고, 그 조회가 스택을 넘기면 상태 쓰기로 봅니다. 등급 계산이 스택을 넘기면 코드 등급입니다.
 - **프로파일**: 샘플이면 케이스를 격리 안에서 원본 그대로 `node --cpu-prof --cpu-prof-interval=100`으로 돌립니다(`[original] run`이 `node`로 시작해야 함). 함수의 시간은 가장 바깥 프레임과 그 아래 전부입니다(재귀는 한 번만 셈). V8은 함수를 매개변수 목록의 줄·열로 부르므로, 분석 스크립트가 낸 같은 위치로 맞춥니다.
 - **호출 수와 인자 모양**: 같은 케이스를 후보 함수만 감싼 복사본(`partial_link.mjs`의 `watch` 모드)으로 한 번 더 돌립니다. `partial_hooks.mjs`(`node --import`)가 호출 수, 인자 모양, 호출 전후로 달라진 인자를 적습니다. 값은 실행 시점에 확인하고, 한 실행에서 살펴보는 값이 상한을 넘으면 그 뒤 호출은 확인하지 않고 `partly_checked_cases`에 적습니다.
-- **점수**: `함수와 그 아래 시간 - 호출 수 x 경계 1회`. 경계 1회는 `TS_BOUNDARY_SECONDS`(0.6µs)입니다. namematch에서 compare가 잰 값(0.45~0.47µs)을 넉넉히 올렸습니다.
+- **점수**: `함수와 그 아래 시간 - 호출 수 x (경계 1회 + 호출당 값 수 x 값 1개 + 호출당 객체 속성 수 x 속성 1개 + 호출당 문자열 길이 x UTF-16 단위 1개)`. 경계 1회는 `TS_BOUNDARY_SECONDS`(0.6µs)입니다. namematch에서 compare가 잰 값(0.45~0.47µs)을 넉넉히 올렸습니다. 값 1개는 `TS_VALUE_SECONDS`(0.3µs), 객체 속성 하나는 그 위에 `TS_FIELD_SECONDS`(1.7µs)입니다. 호출당 값 수와 속성 수는 `partial_hooks.mjs`가 함수마다 처음 200번의 호출에서 인자와 결과가 담은 값(배열·객체·Map 자신, 항목, 필드, 키 하나하나)과 객체 속성을 센 평균입니다(issue #94). 인자를 값 성질까지 확인하며 읽고 결과를 새로 만드는 비용이라, 큰 값을 받는 짧은 함수는 점수가 음수가 됩니다.
+  - 두 값은 namematch의 `summarize` core export를 애드온으로 직접 불러 쟀습니다. 빈 배열을 담은 Map 키가 하나 늘 때(값 2개) 0.48~0.52µs, `Match` 객체(속성 3개, 값 4개)가 하나 늘 때 4.7~6.1µs였습니다. 그래서 값 하나 약 0.25µs, 속성 하나 약 1.7µs입니다. 이 값으로 `summarize`는 호출당 148µs를 매기고, compare가 잰 실제 값은 98µs(원본 0.26µs)입니다. `distance`처럼 짧은 문자열 둘을 받는 함수는 호출당 1.5µs입니다.
+  - **문자열 길이**(issue #99, PR #98 Momus 참고 1): 문자열과 객체 속성 이름은 값 하나 위에 UTF-16 단위마다 `TS_UNIT_SECONDS`(6ns)를 더합니다. 애드온은 문자열을 통째로 옮겨 쓰므로, 1 MiB 글과 위치를 받아 2,000자만 보는 함수가 값 2개로 세어져 후보 1위에 올랐습니다. namematch의 `rank` export에 빈 목록과 긴 질의를 넣어, 1 KiB와 1 MiB의 차이로 쟀습니다. ASCII는 단위당 5.5~6.0ns(질의를 접는 시간 포함)이고, `matchAll`로 질의를 되돌려 받으면 두 방향에 6.8~7.2ns입니다. 한글(UTF-8 3바이트)은 한 방향에 14.5~15.8ns, 두 방향에 32~34ns라 ASCII 밖 글은 덜 셉니다.
+  - **한도 밖의 호출**(issue #99, PR #98 Momus 권장): 한 호출의 값이 10만 개를 넘어 쓸 수 없으면 그쪽(인자나 결과)을 적어도 10만 개로 셉니다. 전에는 세지 않아 가장 큰 호출의 비용이 0이었습니다. 실행 전체의 값 예산을 다 쓴 뒤의 호출은 원시값(숫자, 문자열, 불리언 등)만 주고받으면 걷지 않고 그대로 셉니다. 배열·객체·Map을 주고받으면 셀 수 없으므로, 그 함수는 거기서 세기를 멈춥니다. 그 앞에서 센 호출이 하나도 없으면 `cost_unchecked`로 뺍니다. 전에는 같은 함수라도 예산 앞에서 부르면 -435ms, 뒤에서 부르면 +14ms였습니다. 앞에서 센 호출이 있으면 그 평균을 모든 호출에 씁니다. 처음 200번의 평균을 나머지 호출에 쓰는 것과 같습니다(PR #100 Momus 권장 2: 100개 배열로 50번 세고 예산 뒤에 250번 더 불린 `hot`이 빠졌는데, 예산이 남은 실행에서는 +216ms로 1위였습니다). 쓰다 실패한 값도 예산에서 뺍니다. 전에는 10만 개를 넘는 인자가 매번 10만 개를 걷고도 예산을 쓰지 않았습니다.
+- **인자에서 닿는 객체를 돌려주는 함수**(`returns_argument`, issue #94): 같은 실행에서 함수마다 처음 200번의 호출에 대해 결과(또는 결과 안)의 배열·객체·Map을 모으고, 인자를 걸으며 그중 하나를 처음 만나면 멈춥니다. 만나면 뺍니다. core는 새 객체를 돌려주므로 `===`가 달라지고, 호출한 쪽이 돌려받은 값을 바꿔도 인자는 바뀌지 않습니다. Python의 `aliased`와 같은 규칙입니다. 결과나 인자가 모두 원시값이면 걷지 않고 확인한 것으로 봅니다.
+  - **확인하지 못한 함수**(`returns_unchecked`, issue #99): 결과나 인자가 10만 개를 넘거나 실행의 값 예산을 다 써서 끝까지 걷지 못한 호출이 하나라도 있으면 뺍니다. 전에는 그런 호출을 건너뛰어, 예산 뒤에 `rows[0]`을 돌려준 `firstLate`가 후보 1위에 남았습니다. Python의 issue #96 규칙과 같습니다.
+  - 일부만 확인한 케이스의 안내는 뒤의 호출에서 보지 않은 것(인자 변경, 인자 모양, 돌려준 인자, 경계를 넘는 값의 수)과 그 때문에 빠지는 이유(`returns_unchecked`, `cost_unchecked`)를 적습니다.
 
 ## 경계
 
@@ -42,13 +76,21 @@ target/debug/rustport compare samples/ts/namematch --partial /tmp/namematch-part
 | `boolean` | `bool` | |
 | `T \| null` | `Option<T>`(None은 `null`) | |
 | `T \| undefined`, `x?: T` | `Option<T>`(None은 `undefined`, 선택 속성은 없음) | |
-| `T[]` | `Vec<T>`(인자는 `&[T]`) | 구멍, 하위 클래스, 프록시 |
+| `T[]` | `Vec<T>`(인자는 `&[T]`) | 구멍, 하위 클래스, 프록시. 미리 잡는 자리는 4096개까지라, 길이만 큰 구멍 난 배열(길이 2^32-1)도 프로세스를 멈추지 않고 원본으로 돌아갑니다(`edge`의 `huge` 케이스, issue #94) |
 | 선언된 `interface`, 객체 `type` | core의 구조체(선언 순서) | 다른 프로토타입, 프록시, 선언에 없는 속성, getter·숨은·심벌 속성, 빠진 필수 속성 |
 | `Map<string, T>` | `IndexMap<String, T>`(삽입 순서) | 하위 클래스, 프록시, 문자열이 아닌 키 |
+| `Map<number, T>` | `IndexMap<js::NumKey, T>`(삽입 순서) | 하위 클래스, 프록시, 수가 아닌 키 |
 
 - **number를 정수와 실수로 나누지 않는 이유**: JavaScript의 수 타입은 하나이고, 지금 core 규칙도 TS의 `number`를 언제나 `f64`로 씁니다. 값만 보고 `1`과 `1.0`을 가를 근거가 없고, 2^53 밖 정수는 JS에서도 이미 근삿값이라 정수로 바꾸면 오히려 값이 달라집니다.
-- **객체와 배열은 새로 만들어 돌려줍니다**: core가 돌려준 객체의 속성은 선언 순서로 들어갑니다. 원본이 다른 순서로 객체를 만들면(`{ label, x }`, 만든 뒤에 선택 속성을 더하는 코드) `Object.keys`나 `JSON.stringify`에 차이가 보입니다. 이때 케이스와 함수 대조가 다름으로 잡아 실패로 닫습니다(`edge`의 `order` 케이스). 원본이 인자를 그대로 돌려주는 경우의 객체 동일성(`===`)도 지켜지지 않습니다.
-- **숫자 키 Map은 넘지 않습니다**: core 규칙이 `Map<number, T>`에 Rust 타입을 정하지 않습니다(`f64` 키는 `Hash`가 없음). 그런 함수는 `suggest`가 이유와 함께 뺍니다.
+- **객체와 배열은 새로 만들어 돌려줍니다**: core가 돌려준 객체의 속성은 선언 순서로 들어갑니다. 원본이 다른 순서로 객체를 만들면(`{ label, x }`, 만든 뒤에 선택 속성을 더하는 코드) `Object.keys`나 `JSON.stringify`에 차이가 보입니다. 이때 케이스와 함수 대조가 다름으로 잡아 실패로 닫습니다(`edge`의 `order` 케이스). 원본이 인자를 그대로 돌려주는 경우의 객체 동일성(`===`)은 지켜지지 않으므로, `suggest`가 그런 함수를 `returns_argument`로 뺍니다. core의 객체는 프로토타입이 `Object.prototype`입니다. 원본이 null 프로토타입 객체를 돌려주면 함수 대조의 값 기록(`partial_values.mjs`의 `nullobject`)이 둘을 다르게 적어 다름으로 잡습니다.
+- **숫자 키 Map**(issue #94): core 규칙이 `Map<number, T>`를 `IndexMap<js::NumKey, T>`로 씁니다. 전체 변환도 같습니다. `f64`에는 `Hash`가 없어서, 런타임의 `js::NumKey`가 JS `Map`처럼 SameValueZero로 키를 비교합니다.
+  - -0과 +0은 같은 키이고 +0으로 남습니다(`m.set(-0, v)`가 +0으로 넣는 것과 같음). NaN끼리도 같은 키입니다.
+  - 그 밖의 수는 비트 그대로 다른 키입니다. 2^53 밖 정수도 정수 타입으로 바꾸지 않습니다. 그래서 2^53과 2^53+2는 다른 키이고, 2^53+1은 JS에서도 2^53입니다.
+  - 순서는 넣은 순서입니다. 경계를 넘을 때 키는 이미 SameValueZero로 서로 다르므로 합쳐지는 키가 없습니다.
+  - core는 `js::NumKey::new(n)`으로 키를 만들고 `.value()`로 수를 읽습니다. JSON에서 키는 `String(n)`으로 씁니다.
+  - `Record<number, T>`의 키는 속성 이름(문자열)이라 여기에 들지 않습니다. `Set<number>`도 경계 타입이 아니므로 그대로입니다.
+  - 프롬프트: 런타임 개요의 `NumKey`는 crate 개요에 `js::NumKey`가 나오거나, 프롬프트가 보여 주는 TypeScript(채울 함수, 고칠 모듈의 원문, 케이스 고치기의 모든 원문)에 `Map<number`나 `ReadonlyMap<number`(사이 공백 허용)가 있을 때만 보입니다. 뒤의 것은 함수 본문에서만 숫자 키 Map을 쓰는 경우입니다(issue #99, PR #98 Momus 참고 3). 시그니처에 `NumKey`가 없어도 Rust 본문에는 그 키가 필요합니다. 다른 변환의 프롬프트와 그 녹화는 바뀌지 않습니다. 녹화된 샘플(ts-ledger 등)의 원문에는 숫자 키 Map이 없습니다.
+  - 시험: 런타임의 `number_keys_compare_as_map_does`, `edge`의 `keyed`(-0/+0, NaN 두 개, 2^53과 2^53+2, -2^70, 1e300, 비정규 수, 빈 Map, 문자열 키는 `type`으로 되돌아감)
 - **예외**: core가 `Exception`을 돌려주면 애드온이 `[1, [name, message]]`로 답하고, 스텁이 원본을 실행해 원본의 예외를 던집니다. 이름이나 메시지가 원본과 다르면 core 실패입니다.
 - 그 밖의 타입(클래스 인스턴스, 튜플, `Record`, 다른 유니온, 함수, `Set`, 리터럴 타입, `any`, `unknown`)은 경계를 넘지 않습니다.
 
@@ -67,11 +109,15 @@ target/debug/rustport compare samples/ts/namematch --partial /tmp/namematch-part
 `frontends/ts/partial_link.mjs`가 원본 복사본(`ts/`)을 고칩니다.
 
 - 고른 함수의 선언, 타입 매개변수, 매개변수, 반환 타입은 그대로 두고 본문만 애드온 호출로 바꿉니다. 원래 본문은 같은 시그니처의 `__rustport_orig_<이름>`으로 파일 끝에 둡니다.
-- 모듈의 첫 문장이 `__rustport_link.cjs`를 엽니다. Node가 그 파일을 ES 모듈로 실행하면 `import`, CommonJS면 `require`입니다(`.mts`/`.cts`, 가장 가까운 `package.json`의 `type`, 없으면 구문으로 판단). tsc용 타입 선언 `__rustport_link.d.cts`도 함께 둡니다.
+- 모듈의 첫 문장이 `__rustport_link.cjs`를 엽니다. Node가 그 파일을 ES 모듈로 실행하면 `import * as __rp_link_ns`, CommonJS면 `require`입니다(`.mts`/`.cts`, 가장 가까운 `package.json`의 `type`, 없으면 구문으로 판단). tsc용 타입 선언 `__rustport_link.d.cts`도 함께 둡니다.
+  - 스텁과 끝의 등록은 `__rp_link_ns.default`를 쓰고, 없으면 모듈 자체를 씁니다(issue #94). Node의 ES import와 tsc의 `esModuleInterop`은 `module.exports`를 `default`에 두고, `require`와 `esModuleInterop` 없는 tsc CommonJS 출력은 그대로 줍니다. 전에는 default import라서, tsc를 `module: commonjs`, `esModuleInterop: false`로 쓰면 없는 `.default`를 읽어 로드할 때 TypeError가 났습니다.
+  - 꺼내는 일은 맨 위에서 한 번이 아니라 스텁마다 합니다. 모듈 순환에서는 이 모듈의 문장이 돌기 전에 다른 모듈이 연결된 함수를 부를 수 있는데, 그때도 namespace 바인딩은 이미 정해져 있기 때문입니다.
 - **전역 묶기**: `__rustport_link.cjs`는 처음 로드될 때 `Object.prototype`, `Array.prototype`, `Map`, `Map.prototype.forEach/set/size`, `Object.getOwnPropertyDescriptor`, `util.types.isProxy`를 잡아 애드온의 `init`에 넘기고(Node 환경별 instance data), 그 뒤로는 전역을 찾지 않습니다. 프로그램이 이 전역들과 `JSON.stringify`, `Array.isArray`, `Reflect.apply`를 바꿔도 결과가 같은지 `tests/fixtures/ts/edge`의 `tamper` 케이스로 확인합니다. 연결 코드보다 먼저 평가되는 모듈이 전역을 바꾸는 경우는 막지 못합니다.
 - **판정**: 스텁은 애드온 답이 값이 아니면 원본을 실행합니다. rustport가 지켜보는 실행(`compare`의 케이스, 함수 대조)에서만 이유를 세고, 호출마다 core 실패를 판정합니다. 원본은 값을 냈는데 core가 예외나 패닉을 낸 경우, 예외 이름이나 메시지가 다른 경우, `bind`가 core 실패입니다. `type`과 `surrogate`는 core에 닿지 않은 호출로 따로 셉니다.
 - `compare`는 폴더의 `ts/`를 실행하지 않고, 샘플 원본에서 다시 연결하고 빌드한 애드온을 `rustport.node`로 옆에 둡니다.
 - tsc로 컴파일하는 프로젝트는 tsc 출력 폴더에 `__rustport_link.cjs`와 `rustport.node`를 함께 두면 됩니다. namematch에서 원본과 연결된 복사본의 tsc 오류가 같고(@types/node가 없어 생기는 12개), 컴파일한 JS가 케이스 4개에서 같은 출력을 내는 것을 확인했습니다.
+  - 시험 `linked_code_loads_under_every_tsc_module_setting`이 모듈 설정 세 가지를 확인합니다: `module: nodenext`, `module: commonjs` + `esModuleInterop: true`, `module: commonjs` + `esModuleInterop: false`(TS 6에서는 `ignoreDeprecations: "6.0"`이 필요).
+  - 세 설정 모두에서 원본과 연결된 복사본이 tsc 오류 없이 컴파일되고 같은 출력을 냅니다. 모든 호출에 "되돌아감"으로 답하는 대역 helper로 스텁 호출 3번과 등록 2번을 셉니다. 모듈 순환으로 모듈 문장보다 먼저 부르는 호출도 들어 있습니다.
 
 ## compare --partial
 
@@ -80,7 +126,7 @@ Python과 같은 판정입니다.
 - 케이스를 연결된 복사본으로 돌립니다(`node --import=partial_hooks.mjs?mode=run`). 판정 기록은 `process.on("exit")`에서 쓰므로, 시그널이나 `process.abort()`로 끝난 케이스는 기록이 없어 실패로 닫습니다.
 - 케이스의 원본 시간도 같은 hooks(`mode=run`) 아래에서 샘플의 원본 소스로 잽니다. hooks를 읽고 기록을 쓰는 고정 비용이 양쪽에 똑같이 들어가므로, 케이스 시간의 차이는 연결 코드와 애드온과 core에서 생긴 것입니다(issue #92. Python과 같은 공용 `run_linked`).
 - 고른 함수만 감싼 복사본(`capture`)으로 케이스가 준 인자와 결과를 적고, 호출 전후로 인자가 달라졌으면 실패로 셉니다.
-- `frontends/ts/partial_calls.mjs`가 기록된 호출마다 원본, 연결된 함수, core 단독을 돌려 비교하고 시간을 잽니다. 원본을 잴 때는 원본이 부르는 다른 고른 함수도 원본으로 돌게 해, 원본 시간에 Rust가 섞이지 않게 합니다. 마지막으로 애드온의 고정 함수 `rustportEcho`를 스텁 모양으로 감싸 경계 1회를 잽니다(보고서의 `boundary_us`).
+- `frontends/ts/partial_calls.mjs`가 기록된 호출마다 원본, 연결된 함수, core 단독을 돌려 비교하고 시간을 잽니다. 보고서는 작업 폴더의 `calls-report.json`에 쓰고(이미 있으면 실패), rustport는 표준 출력을 읽지 않습니다(issue #99, [docs/partial.md](partial.md)의 "core가 닿지 않는 것"). core는 같은 프로세스에 실리므로, 표준 출력에 가짜 보고서를 내고 끝내도 파일이 없어 실패합니다. core에는 Python과 같은 부분 변환 core 규칙을 씁니다(`js::console_log`, `js::exit`, `js::argv`, `js::rt_write_file` 등 거절). 실행하는 동안 프로젝트가 `process.stdout.write`나 `console.log`로 쓰는 출력(import할 때 출력하는 모듈 등)은 stderr로 돌려, 실패한 대조의 로그에 나오게 합니다(issue #94, `edge` 시험의 `edge.ts`가 import될 때 한 줄을 씁니다). 원본을 잴 때는 원본이 부르는 다른 고른 함수도 원본으로 돌게 해, 원본 시간에 Rust가 섞이지 않게 합니다. 마지막으로 애드온의 고정 함수 `rustportEcho`를 스텁 모양으로 감싸 경계 1회를 잽니다(보고서의 `boundary_us`).
 
 ## 샘플 namematch
 
@@ -103,5 +149,10 @@ Python과 같은 판정입니다.
 - 매개변수를 n번 바꾸는 함수
 - 화살표 함수 n개
 - 한 모듈에서 함수 2n개 연결하기
+- 모듈 이름 조회(issue #94): `console` 별칭 사슬 n과 그것을 쓰는 함수 n개, 뒤에 선언된 이름을 가리키는 역순 사슬 n(`Math`로 끝남), `[Date.now()]`에서 시작하는 배열 사슬 n, 호출로 만든 카운터와 `Math`에서 구조 분해한 이름 n개씩, 메서드를 가진 객체와 배열 n개씩. 각 모양이 찾아야 할 사실(`console.log`, `Math.random`, `Date`, 상태 쓰기)도 확인합니다.
+- 불투명 바인딩의 쓰임(issue #99, `ts_facts_of_2000_opaque_uses_read_in_time`): 속성 n개인 표의 속성을 하나씩 읽는 함수 n개, 앞 이름을 넘겨받는 지역 이름 n개의 사슬(마지막을 부름), 타입이 붙은 함수 표에서 이름을 찾는 함수 n개, 다음 함수의 호출을 돌려주는 함수로 만든 바인딩 n개, 표의 행을 콜백에 넘기는 함수 n개, export n개인 모듈의 이름공간에서 하나씩 읽는 함수 n개와 이름공간을 넘기는 함수 n개. 사슬과 이름공간을 넘기는 것은 쓰기, 나머지는 읽기인지도 확인합니다.
+- 복사와 넘기기(PR #100 리뷰 1차, `ts_facts_of_2000_copies_read_in_time`): 원시값 멤버 n개인 객체를 전개하는 함수 n개, 매개변수를 다음 함수에 넘기는 n단계 사슬(마지막이 바꿈)과 그 사슬의 각 단계에 표의 행을 넘기는 함수 n개, 바꾼 표준 메서드 n개와 바뀌지 않은 표준 메서드를 부르는 함수. 바뀌는 사슬에 넘기는 것은 쓰기, 나머지는 읽기인지도 확인합니다. 위 불투명 바인딩 모양과 한 프로그램에 넣으면 n=4000에서 프런트엔드의 데이터 한도 1 GiB를 넘어서 따로 둡니다. 부분마다 이 규칙 전(`d8d2ba9`)과 후의 최대 메모리를 재 보니 같았습니다(n=4000에서 18만~28만 kB).
+- 객체 인자(PR #100 Momus 2차 참고 4, `ts_facts_of_2000_object_arguments_read_in_time`): 멤버 n개인 객체 하나와 모듈 배열을 같은 프로젝트 함수에 넘기는 호출 4개씩을 가진 함수 n개, 화살표 멤버가 있는 객체와 배열을 넘기는 함수 하나. 다른 인자가 함수일 수 있는지 보려고 그 객체의 멤버를 호출마다 훑어 n²였습니다(Momus의 호출 1개 모양에서 n=2000/4000/8000에 2.7/6.2/19.3초, 이 시험 모양에서 5.8/16.9초). 이제 타입마다 한 번만 봅니다(같은 모양 2.3/3.6초). 이전 비율 2.3~2.9배는 3배 + 1초 한도 안이라서, n=4000은 객체 대신 숫자를 넘기는 같은 크기 프로그램의 2배 + 1초 안이어야 한다는 단언도 둡니다. 평범한 멤버의 객체와 같이 넘긴 배열은 읽기, 화살표 멤버가 있는 객체와 같이 넘긴 배열은 쓰기인지도 확인합니다. 화살표 멤버(`{ run: () => 1 }`)는 이 시험을 만들며 찾은 구멍입니다. 전에는 멤버의 선언 모양만 보아서 함수로 보지 못했고, 이제 checker로 멤버 타입을 봅니다(호출 시그니처, `any`, `unknown`). 코퍼스의 판정은 바뀌지 않았습니다.
+- observe 실행의 호출별 확인(issue #94: 인자에서 닿는 객체, 값 수와 속성 수): 함수 2n개가 저마다 배열 n개를 담은 배열을 받고, 절반은 그 안의 배열을, 절반은 새 배열을 돌려줍니다(`ts_observe_of_2000_functions_runs_in_time`). 실행 전체의 값 예산이 확인을 끝내므로 케이스는 일부만 확인한 것으로 남고, 처음 호출은 돌려준 인자를 가려냅니다. 예산 뒤의 마지막 함수는 `cost_unchecked`로 빠집니다(issue #99).
 
 `tests/fixtures/ts/edge`의 `many` 케이스는 숫자 2000개 배열로 2000번 부르는 호출을 기록기가 상한 안에서 확인하는지 봅니다. 프로파일 트리는 깊이 20000의 재귀로 단위 시험합니다.

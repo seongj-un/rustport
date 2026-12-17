@@ -111,16 +111,37 @@ serde_json = { version = \"1\", features = [\"preserve_order\"] }\n";
 
 /// Module names the skeleton itself uses or Rust reserves.
 const RESERVED_MODULES: &[&str] = &[
-    "main", "js", "thrown", "lib", "std", "core", "alloc", "crate",
+    "main", "thrown", "lib", "std", "core", "alloc", "crate",
     // The safety checks read `process::` anywhere as `std::process`, so
     // `use crate::process::{..}` would stop the whole conversion; `fs::`
     // anywhere is `std::fs`, which model code may not use.
     "process", "fs",
+    // Every language's runtime module, in every language's crate (issue
+    // #99, Momus on PR #100): the crate check knows a runtime file by its
+    // path alone, so a project module `c.ts` written as `src/c.rs` was
+    // refused in a partial core as another language's runtime, and in a
+    // whole conversion was let use `std::fs` as a runtime file.
+    "js", "py", "c", "go",
 ];
 
-/// Python files that would name a module the same as the Python runtime,
-/// a dependency or a module Rust code commonly names (`py`, `regex`).
-const RESERVED_PY_MODULES: &[&str] = &["py", "indexmap", "serde", "serde_json", "regex"];
+/// Python files that would name a module the same as a dependency or a
+/// module Rust code commonly names (`regex`); the runtimes' names are in
+/// [`RESERVED_MODULES`].
+const RESERVED_PY_MODULES: &[&str] = &["indexmap", "serde", "serde_json", "regex"];
+
+/// The runtime of a TS or Python crate, whose partial core check refuses
+/// some names in a path or a `use` (issue #99). Modules and module-level
+/// items take no such name ([`crate::crate_check::CoreRuntime::reserves`]):
+/// the `use crate::env::{..}` the rules write for `env.ts` would stop a
+/// partial conversion, and the model cannot change it. A whole conversion
+/// gets the same names, so one project's names do not depend on the mode.
+fn core_runtime(python: bool) -> crate::crate_check::CoreRuntime {
+    if python {
+        crate::crate_check::CoreRuntime::Py
+    } else {
+        crate::crate_check::CoreRuntime::Js
+    }
+}
 
 /// What kind of code a slot holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -441,6 +462,7 @@ pub fn generate(program: &Program, package: &str) -> Skeleton {
         let mut name = names::snake_plain(&stem);
         if RESERVED_MODULES.contains(&name.as_str())
             || (python && RESERVED_PY_MODULES.contains(&name.as_str()))
+            || core_runtime(python).reserves(&name)
             || !names::is_plain_ident(&name)
         {
             name = format!("{name}{suffix}");
@@ -776,8 +798,12 @@ impl Gen<'_> {
                     _ => continue,
                 };
                 let python = self.python;
+                let runtime = core_runtime(python);
                 let name = names::unique(name, |n| {
-                    taken.contains(n) || n == "module_init" || (python && n == "main_guard")
+                    taken.contains(n)
+                        || n == "module_init"
+                        || (python && n == "main_guard")
+                        || runtime.reserves(n)
                 });
                 taken.insert(name.clone());
                 self.fn_names

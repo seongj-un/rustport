@@ -132,18 +132,321 @@ const isFunctionLike = (n) => ts.isFunctionDeclaration(n) || ts.isFunctionExpres
 /** What a project declaration is: by declaration node. */
 const functionIds = new Map(); // declaration node -> function id
 const classIds = new Map(); // class declaration -> "file:Name"
-const stateIds = new Map(); // module-level variable declaration -> { id, mutable }
+// Module-level variable declaration (or binding element) -> { id, mutable,
+// opaque, init }. Every module-level binding is state (issue #94) but a
+// constant primitive, a function and a global's alias: a call result, a
+// regular expression or an alias of `console` hid state, output and
+// randomness behind a name. `opaque`: what it holds is not a plain
+// container, so calling it or a method through it (`log(..)`,
+// `HAS_A.test(..)`, `store.bump()`) may change it; `init`: the expression
+// whose globals its readers name (`const NOW = Date.now()`).
+const stateIds = new Map();
 const functions = []; // { id, node, sf, owner, name, arrow }
 
-function isMutableContainer(init) {
-  if (init === undefined) return false;
-  let e = init;
-  while (ts.isAsExpression(e) || ts.isSatisfiesExpression(e) || ts.isParenthesizedExpression(e) || ts.isTypeAssertionExpression(e)) {
-    e = e.expression;
-  }
-  return ts.isObjectLiteralExpression(e) || ts.isArrayLiteralExpression(e) || ts.isNewExpression(e);
+/** `e` without parentheses, `as`, `satisfies`, `<T>` and `!`. */
+function bare(e) {
+  while (e && (ts.isAsExpression(e) || ts.isSatisfiesExpression(e) || ts.isParenthesizedExpression(e)
+    || ts.isTypeAssertionExpression(e) || ts.isNonNullExpression(e))) e = e.expression;
+  return e;
 }
 
+/** A number, string, template without substitutions, boolean, `null`,
+ * `undefined` or signed number: a constant of it is no state. */
+function isPrimitiveLiteral(init) {
+  const e = bare(init);
+  if (!e) return false;
+  if (ts.isNumericLiteral(e) || ts.isBigIntLiteral(e) || ts.isStringLiteral(e) || ts.isNoSubstitutionTemplateLiteral(e)) return true;
+  if (e.kind === ts.SyntaxKind.TrueKeyword || e.kind === ts.SyntaxKind.FalseKeyword || e.kind === ts.SyntaxKind.NullKeyword) return true;
+  if (ts.isIdentifier(e) && e.text === "undefined") return kindOf(e).kind === "global";
+  return ts.isPrefixUnaryExpression(e) && (e.operator === ts.SyntaxKind.MinusToken || e.operator === ts.SyntaxKind.PlusToken)
+    && (ts.isNumericLiteral(bare(e.operand)) || ts.isBigIntLiteral(bare(e.operand)));
+}
+
+/** Whether what `init` makes may change or run code it holds: anything but
+ * a primitive or a regular expression without the `g` or `y` flag (only
+ * those keep `lastIndex` between calls). What a function does with an
+ * opaque binding is judged by `useWrites` (issue #99); a read-only table
+ * stays a read. Not by the checker's type: asking it for the type of
+ * module bindings walks the module's control flow, n times n for n
+ * bindings. */
+function isOpaque(init) {
+  const e = bare(init);
+  if (e && ts.isRegularExpressionLiteral(e)) return /\/[a-z]*[gy][a-z]*$/.test(e.text);
+  if (e && (ts.isNewExpression(e) || ts.isCallExpression(e)) && ts.isIdentifier(e.expression)
+    && e.expression.text === "RegExp" && kindOf(e.expression).kind === "global") {
+    const flags = e.arguments?.[1];
+    if (flags === undefined) return false;
+    const text = bare(flags);
+    return !(ts.isStringLiteral(text) || ts.isNoSubstitutionTemplateLiteral(text)) || /[gy]/.test(text.text);
+  }
+  return !isPrimitiveLiteral(e) && !makesPrimitive(e);
+}
+
+const PRIMITIVE_OPERATORS = new Set([
+  ts.SyntaxKind.PlusToken, ts.SyntaxKind.MinusToken, ts.SyntaxKind.AsteriskToken, ts.SyntaxKind.SlashToken,
+  ts.SyntaxKind.PercentToken, ts.SyntaxKind.AsteriskAsteriskToken, ts.SyntaxKind.LessThanLessThanToken,
+  ts.SyntaxKind.GreaterThanGreaterThanToken, ts.SyntaxKind.GreaterThanGreaterThanGreaterThanToken,
+  ts.SyntaxKind.AmpersandToken, ts.SyntaxKind.BarToken, ts.SyntaxKind.CaretToken, ts.SyntaxKind.LessThanToken,
+  ts.SyntaxKind.GreaterThanToken, ts.SyntaxKind.LessThanEqualsToken, ts.SyntaxKind.GreaterThanEqualsToken,
+  ts.SyntaxKind.EqualsEqualsToken, ts.SyntaxKind.ExclamationEqualsToken, ts.SyntaxKind.EqualsEqualsEqualsToken,
+  ts.SyntaxKind.ExclamationEqualsEqualsToken, ts.SyntaxKind.InKeyword, ts.SyntaxKind.InstanceOfKeyword,
+]);
+
+/** Globals whose call makes a primitive whatever the arguments are. */
+const PRIMITIVE_CALLS = new Set(["Date.now", "Number", "String", "Boolean", "parseInt", "parseFloat",
+  "Number.parseInt", "Number.parseFloat", "Number.isInteger", "Number.isFinite", "Number.isNaN", "isNaN", "isFinite",
+  "encodeURIComponent", "decodeURIComponent", "encodeURI", "decodeURI", "BigInt", "String.fromCharCode",
+  "String.fromCodePoint"]);
+/** String methods whose result is not a primitive. */
+const NON_PRIMITIVE_STRING_METHODS = new Set(["split", "match", "matchAll"]);
+
+/** An expression whose value is a primitive whatever its operands are
+ * (`2 * Math.PI`, `` `${a}-${b}` ``, `typeof x`, `!x`, `Date.now()`,
+ * `Math.max(..)`, `"-".repeat(20)`): nothing runs when it is read later
+ * (issue #99). */
+function makesPrimitive(e) {
+  if (!e) return false;
+  if (ts.isBinaryExpression(e)) return PRIMITIVE_OPERATORS.has(e.operatorToken.kind);
+  if (ts.isCallExpression(e)) {
+    const name = globalCallee(e.expression);
+    if (PRIMITIVE_CALLS.has(name) || name.startsWith("Math.")) return true;
+    // A string method called on a string written out.
+    const callee = bare(e.expression);
+    if (!ts.isPropertyAccessExpression(callee) || NON_PRIMITIVE_STRING_METHODS.has(callee.name.text)) return false;
+    const receiver = bare(callee.expression);
+    return (ts.isStringLiteral(receiver) || ts.isNoSubstitutionTemplateLiteral(receiver)
+      || ts.isTemplateExpression(receiver)) && containerMethod(callee);
+  }
+  return ts.isPrefixUnaryExpression(e) || ts.isTypeOfExpression(e) || ts.isVoidExpression(e)
+    || ts.isTemplateExpression(e);
+}
+
+/** The `Name.member` of a callee that is a global (`Object.keys`), or "". */
+function globalCallee(callee) {
+  const c = bare(callee);
+  if (ts.isIdentifier(c)) return kindOf(c).kind === "global" ? c.text : "";
+  if (ts.isPropertyAccessExpression(c) && ts.isIdentifier(c.expression) && kindOf(c.expression).kind === "global") {
+    return `${c.expression.text}.${c.name.text}`;
+  }
+  return "";
+}
+
+// ------------------------------------------------------------ value classes
+//
+// What a module binding holds, from its initializer (issue #99): PRIM is a
+// primitive (a binding of one is no opaque state); DATA holds no code at
+// all (array and object literals of primitives, `JSON.parse(..)`, a
+// standard Map or Set of them); PLAIN holds no accessor but may hold
+// functions or regular expressions; CODE: reading a property of it may run
+// code (a getter, a setter, `valueOf`, `toString`, `toJSON`, a computed
+// member such as `[Symbol.iterator]`, `__proto__`, a project class's
+// instance, `Object.create`, a proxy) or it is not known (a call of the
+// outside world). A project function's call has the class of what it
+// returns.
+const PRIM = 0;
+const DATA = 1;
+const PLAIN = 2;
+const CODE = 3;
+const SPECIAL_MEMBERS = new Set(["valueOf", "toString", "toJSON", "toLocaleString", "__proto__", "constructor"]);
+/** Globals whose result has the class of their arguments. */
+const KEEPING_CALLS = new Set(["Object.freeze", "Object.values", "Object.entries", "Object.fromEntries",
+  "structuredClone", "Array.of"]);
+/** Globals whose result is strings or primitives. */
+const DATA_RESULT_CALLS = new Set(["JSON.parse", "Object.keys", "Object.getOwnPropertyNames"]);
+/** Standard constructors whose instances run no project code when read
+ * and hold what they are given. */
+const DATA_CLASSES = new Set(["Map", "Set", "Array", "Date", "WeakMap", "WeakSet", "URLSearchParams"]);
+/** Standard functions that read a DATA argument without changing it. */
+const READING_CALLS = new Set(["Object.keys", "Object.values", "Object.entries", "Object.hasOwn",
+  "Object.getOwnPropertyNames", "Array.isArray", "JSON.stringify", "structuredClone"]);
+/** Standard container methods that call a function argument with parts of
+ * the receiver. */
+const CALLBACK_METHODS = new Set(["map", "forEach", "filter", "find", "findIndex", "findLast", "findLastIndex",
+  "some", "every", "reduce", "reduceRight", "flatMap", "sort", "toSorted"]);
+/** Of those, the ones whose result holds what the callback returns. */
+const RESULT_FROM_CALLBACK = new Set(["map", "flatMap", "reduce", "reduceRight"]);
+const returnClassMemo = new Map();
+/** An `env` key: the function's locals are followed (see classOfInner). */
+const LOCALS_FOLLOWED = Symbol("locals followed");
+const isConstDeclaration = (d) => ts.isVariableDeclarationList(d.parent)
+  && (d.parent.flags & ts.NodeFlags.Const) !== 0;
+
+/** The class of what `init` makes; `env` maps a callback's parameter
+ * declarations to the class of the receiver's parts. Without the checker's
+ * types: see `isOpaque`. */
+function classOf(init, env) {
+  const e = bare(init);
+  if (!env && e && classMemo.has(e)) return classMemo.get(e);
+  let c;
+  try {
+    c = classOfInner(e, env);
+  } catch (err) {
+    // A literal nested thousands deep or a long chain of calls ran the
+    // recursion out of stack: not known.
+    if (err instanceof RangeError) return CODE;
+    throw err;
+  }
+  // Not before every module binding has its class: one read earlier is
+  // CODE until then.
+  if (!env && e && classesKnown) classMemo.set(e, c);
+  return c;
+}
+const classMemo = new Map();
+let classesKnown = false;
+
+function classOfInner(e, env) {
+  if (!e) return CODE;
+  if (isPrimitiveLiteral(e) || makesPrimitive(e)) return PRIM;
+  if (ts.isRegularExpressionLiteral(e) || isFunctionLike(e)) return PLAIN;
+  const most = (items, f) => items.reduce((c, x) => (c === CODE ? c : Math.max(c, f(x))), DATA);
+  if (ts.isArrayLiteralExpression(e)) {
+    return most(e.elements, (x) => classOf(ts.isSpreadElement(x) ? x.expression : x, env));
+  }
+  if (ts.isObjectLiteralExpression(e)) {
+    return most(e.properties, (p) => {
+      if (ts.isSpreadAssignment(p)) return classOf(p.expression, env);
+      if (!p.name || ts.isComputedPropertyName(p.name) || ts.isGetAccessorDeclaration(p)
+        || ts.isSetAccessorDeclaration(p)) return CODE;
+      if ((ts.isIdentifier(p.name) || ts.isStringLiteral(p.name)) && SPECIAL_MEMBERS.has(p.name.text)) return CODE;
+      if (ts.isMethodDeclaration(p)) return PLAIN;
+      if (ts.isShorthandPropertyAssignment(p)) return classOf(p.name, env);
+      return ts.isPropertyAssignment(p) ? classOf(p.initializer, env) : CODE;
+    });
+  }
+  if (ts.isConditionalExpression(e)) return Math.max(classOf(e.whenTrue, env), classOf(e.whenFalse, env));
+  if (ts.isBinaryExpression(e)) {
+    const op = e.operatorToken.kind;
+    if (op === ts.SyntaxKind.BarBarToken || op === ts.SyntaxKind.QuestionQuestionToken
+      || op === ts.SyntaxKind.AmpersandAmpersandToken) return Math.max(classOf(e.left, env), classOf(e.right, env));
+    return CODE;
+  }
+  if (ts.isPropertyAccessExpression(e) || ts.isElementAccessExpression(e)) {
+    // An enum's member is a number or a string (`Edge.Left` in a table
+    // handed to a call: PR #100 review round 1, yoga's EDGE_MAP).
+    if (ts.isIdentifier(bare(e.expression))) {
+      const symbol = resolved(bare(e.expression));
+      const decl = symbol?.valueDeclaration ?? symbol?.declarations?.[0];
+      if (decl && ts.isEnumDeclaration(decl)) return PRIM;
+    }
+    // A member written out of the object literal it is made of (`Edge.All`
+    // with `const Edge = { All: 8 } as const`, the same table): that
+    // member's class.
+    const key = keyOf(e);
+    const made = key !== undefined ? madeOf(e.expression) : undefined;
+    if (made && ts.isObjectLiteralExpression(made) && !literalInfo(made).spread) {
+      const members = literalInfo(made).byName.get(String(key)) ?? [];
+      if (members.length === 1 && ts.isPropertyAssignment(members[0])) return classOf(members[0].initializer, env);
+    }
+    // A part of a value holds no more than the value; a global's member
+    // (`Math.PI` is an alias, not here) is not known.
+    return classOf(e.expression, env);
+  }
+  if (ts.isIdentifier(e)) {
+    const symbol = resolved(e);
+    const decl = symbol?.valueDeclaration ?? symbol?.declarations?.[0];
+    if (env && decl && env.has(decl)) return env.get(decl);
+    // An enum: its members are numbers and strings.
+    if (decl && ts.isEnumDeclaration(decl)) return DATA;
+    if (e.text === "undefined" || e.text === "NaN" || e.text === "Infinity") {
+      if (kindOf(e).kind === "global") return PRIM;
+    }
+    const k = kindOf(e);
+    if (k.kind === "state") return stateClass(k.decl);
+    if (k.kind === "function") return PLAIN;
+    // A constant primitive (not state).
+    if (k.kind === "local" && ts.isVariableDeclaration(k.decl) && isConstDeclaration(k.decl)
+      && isPrimitiveLiteral(k.decl.initializer)) return PRIM;
+    // In a callback whose parameters are followed (`useWrites`): a local or
+    // parameter of the function holds a part only when it was handed one,
+    // and then its own uses are judged.
+    if (env?.get(LOCALS_FOLLOWED) && (k.kind === "local" || k.kind === "param")) return DATA;
+    return CODE;
+  }
+  const callee = ts.isCallExpression(e) || ts.isNewExpression(e) ? bare(e.expression) : undefined;
+  const container = callee !== undefined && ts.isCallExpression(e) && ts.isPropertyAccessExpression(callee)
+    && containerMethod(callee);
+  // In a followed callback (see LOCALS_FOLLOWED), what a call or `new`
+  // makes holds a part only through its arguments: a part it reaches
+  // otherwise is a use of that binding or held name, judged there.
+  if (callee !== undefined && !container && env?.get(LOCALS_FOLLOWED)) {
+    return most(e.arguments ?? [], (a) => classOf(ts.isSpreadElement(a) ? a.expression : a, env));
+  }
+  if (ts.isNewExpression(e)) {
+    const name = globalCallee(e.expression);
+    if (name === "RegExp") return PLAIN;
+    return DATA_CLASSES.has(name) ? most(e.arguments ?? [], (a) => classOf(a, env)) : CODE;
+  }
+  if (!ts.isCallExpression(e)) return CODE;
+  const name = globalCallee(e.expression);
+  if (name === "RegExp") return PLAIN;
+  if (DATA_RESULT_CALLS.has(name)) return DATA;
+  if (KEEPING_CALLS.has(name)) return most(e.arguments, (a) => classOf(a, env));
+  if (name === "Array.from") return e.arguments.length === 1 ? classOf(e.arguments[0], env) : CODE;
+  if (ts.isIdentifier(callee) && kindOf(callee).kind === "function") return returnClass(functionNode(callee));
+  if (container) {
+    // `ROWS.map((r) => [r.name, r])`: the receiver's parts, what the
+    // callbacks make of them, and the other arguments.
+    const receiver = classOf(callee.expression, env);
+    if (receiver === CODE) return CODE;
+    if (PRIMITIVE_METHODS.has(callee.name.text)) return PRIM;
+    const fromCallback = RESULT_FROM_CALLBACK.has(callee.name.text);
+    return Math.max(receiver, most(e.arguments, (a) => {
+      const f = bare(a);
+      if (!isFunctionLike(f)) return classOf(f, env);
+      if (!fromCallback) return DATA;
+      const inner = new Map(env ?? []);
+      for (const p of f.parameters) {
+        if (ts.isIdentifier(p.name)) inner.set(p, receiver);
+        else for (const b of bindingNames(p.name)) inner.set(b, receiver);
+      }
+      return returnClassOf(f, inner);
+    }));
+  }
+  return CODE;
+}
+
+/** The function-like node a project function's name declares. */
+function functionNode(identifier) {
+  const symbol = resolved(identifier);
+  const decl = symbol?.valueDeclaration ?? symbol?.declarations?.[0];
+  if (!decl) return undefined;
+  if (isFunctionLike(decl)) return decl;
+  return ts.isVariableDeclaration(decl) && isFunctionLike(bare(decl.initializer)) ? bare(decl.initializer) : undefined;
+}
+
+/** The class of what a project function returns, once per function. */
+function returnClass(fn) {
+  if (!fn) return CODE;
+  if (returnClassMemo.has(fn)) return returnClassMemo.get(fn);
+  // A function returning its own call (directly or through others) is
+  // not known while it is being worked out.
+  returnClassMemo.set(fn, CODE);
+  const c = returnClassOf(fn, undefined);
+  returnClassMemo.set(fn, c);
+  return c;
+}
+
+/** The class of what `fn` returns: its returns, not those of the
+ * functions inside it. A promise or a generator is not known. */
+function returnClassOf(fn, env) {
+  if (hasModifier(fn, ts.SyntaxKind.AsyncKeyword) || fn.asteriskToken !== undefined) return CODE;
+  if (!fn.body) return CODE;
+  if (!ts.isBlock(fn.body)) return classOf(fn.body, env);
+  let c = PRIM; // `undefined` without a return
+  const walk = (n) => {
+    if (c === CODE || isFunctionLike(n) || ts.isClassDeclaration(n) || ts.isClassExpression(n)) return;
+    if (ts.isReturnStatement(n)) {
+      if (n.expression) c = Math.max(c, classOf(n.expression, env));
+      return;
+    }
+    ts.forEachChild(n, walk);
+  };
+  ts.forEachChild(fn.body, walk);
+  return c;
+}
+
+// Functions and classes first: a binding's kind may name them.
+const moduleBindings = [];
 for (const sf of program.getSourceFiles()) {
   if (!isProjectFile(sf)) continue;
   const file = relOf(sf);
@@ -155,18 +458,14 @@ for (const sf of program.getSourceFiles()) {
     } else if (ts.isVariableStatement(statement)) {
       const isConst = (statement.declarationList.flags & ts.NodeFlags.Const) !== 0;
       for (const d of statement.declarationList.declarations) {
-        if (!ts.isIdentifier(d.name)) {
-          for (const e of bindingNames(d.name)) stateIds.set(e, { id: `${file}:${e.name.text}`, mutable: !isConst });
-          continue;
-        }
         const init = d.initializer;
-        if (isConst && init && (ts.isArrowFunction(init) || ts.isFunctionExpression(init))) {
+        if (ts.isIdentifier(d.name) && isConst && init && (ts.isArrowFunction(init) || ts.isFunctionExpression(init))) {
           const id = `${file}:${d.name.text}`;
           functionIds.set(d, id);
           functionIds.set(init, id);
           functions.push({ id, node: init, sf, owner: null, name: d.name.text, arrow: true, declaration: d });
-        } else if (!isConst || isMutableContainer(init)) {
-          stateIds.set(d, { id: `${file}:${d.name.text}`, mutable: !isConst });
+        } else {
+          moduleBindings.push({ file, d, isConst });
         }
       }
     } else if (ts.isClassDeclaration(statement) && statement.name) {
@@ -234,16 +533,946 @@ function importedModule(identifier) {
 function kindOf(identifier) {
   const outside = importedModule(identifier);
   if (outside !== undefined) return { kind: "external", name: outside };
-  const symbol = resolved(identifier);
+  return symbolKind(resolved(identifier), identifier.text);
+}
+
+/** What a symbol (`text`: the name it was reached by) refers to. A project
+ * module's namespace (`import * as o`) is `namespace` (issue #99). */
+function symbolKind(symbol, text) {
   const decl = symbol?.valueDeclaration ?? symbol?.declarations?.[0];
-  if (!decl) return { kind: "global", name: identifier.text };
+  if (!decl) return { kind: "global", name: text };
   const sf = decl.getSourceFile();
-  if (!isProjectFile(sf)) return { kind: "global", name: identifier.text };
+  if (!isProjectFile(sf)) return { kind: "global", name: text };
+  if (ts.isSourceFile(decl)) return { kind: "namespace", symbol, file: relOf(sf) };
   if (functionIds.has(decl)) return { kind: "function", id: functionIds.get(decl) };
   if (classIds.has(decl)) return { kind: "class", id: classIds.get(decl) };
-  if (stateIds.has(decl)) return { kind: "state", ...stateIds.get(decl) };
+  if (stateIds.has(decl)) return { kind: "state", decl, ...stateIds.get(decl) };
   if (ts.isParameter(decl)) return { kind: "param", decl };
-  return { kind: "local" };
+  // An export no kind above names (issue #99, Argus on PR #100's second
+  // review): `export default <expression>` (an arrow, a function
+  // expression, an object literal) and an anonymous default function or
+  // class. What it runs or changes is not followed, so a use of it is a
+  // use of its whole module (below `use`), as a namespace handed on.
+  if (ts.isExportAssignment(decl)
+    || ((ts.isFunctionDeclaration(decl) || ts.isClassDeclaration(decl)) && !decl.name)) {
+    return { kind: "unknown", symbol: checker.getSymbolAtLocation(sf) ?? sf.symbol, file: relOf(sf) };
+  }
+  const alias = aliasOf(decl);
+  if (alias !== undefined) return { kind: "alias", name: alias };
+  return { kind: "local", decl };
+}
+
+// A project module's namespace (`import * as o from "./other.ts"`, issue
+// #99, Argus on PR #100): `o.name` and `o["name"]` are uses of that
+// export, as if it were imported by name; any other use of `o` (handed on,
+// a computed key, spread) may reach every export. Its exports by name,
+// once per module.
+const exportsMemo = new Map();
+function exportsOf(moduleSymbol) {
+  let byName = exportsMemo.get(moduleSymbol);
+  if (byName) return byName;
+  byName = new Map();
+  let list = [];
+  try {
+    list = checker.getExportsOfModule(moduleSymbol);
+  } catch (err) {
+    if (!(err instanceof RangeError)) throw err;
+  }
+  for (const s of list) {
+    let target = s;
+    if (s.flags & ts.SymbolFlags.Alias) {
+      try {
+        target = checker.getAliasedSymbol(s);
+      } catch {
+        target = undefined;
+      }
+    }
+    byName.set(s.name, target);
+  }
+  exportsMemo.set(moduleSymbol, byName);
+  return byName;
+}
+
+/** The member read `o.name` or `o["name"]` a namespace identifier starts
+ * (through parentheses and type assertions), as { node, name }, or
+ * undefined for any other use. */
+function namespaceRead(n) {
+  let e = n;
+  for (;;) {
+    const p = e.parent;
+    if ((ts.isParenthesizedExpression(p) || ts.isNonNullExpression(p) || ts.isAsExpression(p)
+      || ts.isSatisfiesExpression(p) || ts.isTypeAssertionExpression(p)) && p.expression === e) {
+      e = p;
+      continue;
+    }
+    if (ts.isPropertyAccessExpression(p) && p.expression === e) return { node: p, name: p.name.text };
+    if (ts.isElementAccessExpression(p) && p.expression === e) {
+      const k = bare(p.argumentExpression);
+      if (ts.isStringLiteral(k) || ts.isNoSubstitutionTemplateLiteral(k)) return { node: p, name: k.text };
+    }
+    return undefined;
+  }
+}
+
+// The modules some function uses as a whole namespace.
+const wholesale = new Set();
+
+/** The opaque module bindings a namespace used as a whole reaches: its
+ * exports, through re-exports and namespaces it exports. */
+function wholesaleStates(changed) {
+  const seen = new Set();
+  const todo = [...wholesale];
+  while (todo.length > 0) {
+    const m = todo.pop();
+    if (seen.has(m)) continue;
+    seen.add(m);
+    for (const [name, target] of exportsOf(m)) {
+      if (target === undefined) continue;
+      const k = symbolKind(target, name);
+      if (k.kind === "state" && k.opaque) changed.add(k.id);
+      else if (k.kind === "namespace") todo.push(k.symbol);
+    }
+  }
+}
+
+// A variable that holds a global (`const out = console`, `const m = Math`,
+// `const { random } = Math`, `let say = console.log`), at any level, as
+// the global's name (`console`, `Math.random`): its uses name that global
+// (issue #94). By declaration, once each; a declaration is resolved before
+// one naming it in the usual order, so a chain of n aliases is n steps.
+const aliasMemo = new Map();
+const MAX_ALIAS_DEPTH = 64;
+let aliasDepth = 0;
+
+function aliasOf(decl) {
+  if (aliasMemo.has(decl)) return aliasMemo.get(decl);
+  if (aliasDepth >= MAX_ALIAS_DEPTH) return undefined;
+  aliasMemo.set(decl, undefined);
+  aliasDepth += 1;
+  let name;
+  try {
+    if (ts.isVariableDeclaration(decl) && ts.isIdentifier(decl.name) && decl.initializer) {
+      name = aliasText(decl.initializer);
+    } else if (ts.isBindingElement(decl) && ts.isIdentifier(decl.name) && !decl.dotDotDotToken
+      && ts.isObjectBindingPattern(decl.parent) && ts.isVariableDeclaration(decl.parent.parent)
+      && decl.parent.parent.initializer) {
+      const base = aliasText(decl.parent.parent.initializer);
+      const key = decl.propertyName ?? decl.name;
+      if (base !== undefined && !base.includes(".") && (ts.isIdentifier(key) || ts.isStringLiteral(key))) {
+        name = `${base}.${key.text}`;
+      }
+    }
+  } finally {
+    aliasDepth -= 1;
+  }
+  aliasMemo.set(decl, name);
+  return name;
+}
+
+/** The global an expression is (`console`, `Math.random`, an alias of
+ * one), else undefined. */
+function aliasText(init) {
+  const e = bare(init);
+  if (!e) return undefined;
+  if (ts.isIdentifier(e)) {
+    const k = kindOf(e);
+    return k.kind === "global" ? e.text : k.kind === "alias" ? k.name : undefined;
+  }
+  if (ts.isPropertyAccessExpression(e)) {
+    const base = aliasText(e.expression);
+    if (base === undefined) return undefined;
+    return base.includes(".") ? base : `${base}.${e.name.text}`;
+  }
+  return undefined;
+}
+
+/** The globals a module binding's initializer names, as a function names
+ * them (`Date`, `Date.now`), with those of the bindings it reads: its
+ * readers name them too. Not inside a function it holds: that runs only
+ * when called, and calling through such a binding (opaque by its type)
+ * counts as changing it. Once per declaration. */
+const initGlobalsMemo = new Map();
+const directInitMemo = new Map();
+
+/** The globals `decl`'s initializer names itself and the module bindings
+ * it reads, once per declaration. */
+function directInit(decl) {
+  let info = directInitMemo.get(decl);
+  if (info) return info;
+  info = { globals: new Set(), deps: [] };
+  directInitMemo.set(decl, info);
+  const walk = (n) => {
+    if (ts.isIdentifier(n)) {
+      if (isNameOnly(n) || isTypePosition(n)) return;
+      const k = kindOf(n);
+      if (k.kind === "global" || k.kind === "alias") {
+        const name = k.kind === "global" ? n.text : k.name;
+        info.globals.add(name);
+        const p = n.parent;
+        if (!name.includes(".") && ts.isPropertyAccessExpression(p) && p.expression === n) info.globals.add(`${name}.${p.name.text}`);
+      } else if (k.kind === "state" && k.decl !== decl) {
+        info.deps.push(k.decl);
+      }
+      return;
+    }
+    if (ts.isTypeNode(n) && !ts.isExpressionWithTypeArguments(n)) return;
+    if (isFunctionLike(n) || ts.isClassExpression(n)) return;
+    ts.forEachChild(n, walk);
+  };
+  const init = stateIds.get(decl)?.init;
+  if (init) walk(init);
+  return info;
+}
+
+function initGlobals(decl) {
+  const known = initGlobalsMemo.get(decl);
+  if (known) return known;
+  // Without recursion: a chain of n bindings, each reading the next one
+  // declared after it, is n deep.
+  const stack = [[decl, false]];
+  const open = new Set();
+  while (stack.length > 0) {
+    const [d, done] = stack.pop();
+    if (initGlobalsMemo.has(d)) continue;
+    const info = directInit(d);
+    if (!done) {
+      open.add(d);
+      stack.push([d, true]);
+      for (const dep of info.deps) if (!initGlobalsMemo.has(dep) && !open.has(dep)) stack.push([dep, false]);
+      continue;
+    }
+    const found = new Set(info.globals);
+    for (const dep of info.deps) for (const g of initGlobalsMemo.get(dep) ?? []) found.add(g);
+    initGlobalsMemo.set(d, found);
+  }
+  return initGlobalsMemo.get(decl);
+}
+
+const CONTAINER_INTERFACES = new Set(["Array", "ReadonlyArray", "Map", "ReadonlyMap", "Set", "ReadonlySet", "String",
+  "Object"]);
+
+/** Whether `callee` (`x.get`, `table.hasOwnProperty`) is a method the
+ * standard library declares on Array, Map, Set, String or Object: an own
+ * method of the value (`{ toString() {..} }`) is declared in the project. */
+function containerMethod(callee) {
+  if (!ts.isPropertyAccessExpression(callee)) return false;
+  let decl;
+  try {
+    decl = checker.getSymbolAtLocation(callee.name)?.declarations?.[0];
+  } catch (err) {
+    // The checker resolves the receiver's type through the bindings it
+    // names, recursively: a chain of 1000 constants each naming the next
+    // one declared after it ran it out of stack. Not known: a change.
+    if (err instanceof RangeError) return false;
+    throw err;
+  }
+  if (!decl || isProjectFile(decl.getSourceFile())) return false;
+  if (patchedMethods.has("*") || patchedMethods.has(callee.name.text)) return false;
+  const owner = decl.parent;
+  return owner !== undefined && ts.isInterfaceDeclaration(owner) && CONTAINER_INTERFACES.has(owner.name.text);
+}
+
+// Standard prototypes the project changes (issue #99, Argus on PR #100):
+// once `Map.prototype.get` is replaced, calling `.get` runs project code.
+// Anywhere in the project, `Array.prototype.x = ..` (any assignment,
+// `++`, `delete`) changes `x`; `Array.prototype` used any other way
+// (`Object.defineProperty(Map.prototype, ..)`, handed to a function,
+// bound to a name) may change any method, `*`, except reading one of its
+// members (`Array.prototype.push.call(..)`). One walk of every file, before
+// any value's class or function's facts.
+const patchedMethods = new Set();
+const PROTOTYPE_OWNERS = new Set(["Array", "Map", "Set", "String", "Object"]);
+for (const sf of program.getSourceFiles()) {
+  if (!isProjectFile(sf)) continue;
+  // An explicit stack: a literal nested thousands deep is no recursion.
+  const stack = [sf];
+  while (stack.length > 0) {
+    const n = stack.pop();
+    ts.forEachChild(n, (c) => {
+      stack.push(c);
+    });
+    if (ts.isPropertyAccessExpression(n) && n.name.text === "prototype" && ts.isIdentifier(n.expression)
+      && PROTOTYPE_OWNERS.has(n.expression.text)) {
+      let e = n;
+      while (ts.isParenthesizedExpression(e.parent) || ts.isNonNullExpression(e.parent) || ts.isAsExpression(e.parent)) {
+        e = e.parent;
+      }
+      const p = e.parent;
+      if ((ts.isPropertyAccessExpression(p) || ts.isElementAccessExpression(p)) && p.expression === e) {
+        let target = p;
+        while (ts.isParenthesizedExpression(target.parent) || ts.isNonNullExpression(target.parent)) target = target.parent;
+        const q = target.parent;
+        const assigned = (ts.isBinaryExpression(q) && q.left === target
+          && q.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && q.operatorToken.kind <= ts.SyntaxKind.LastAssignment)
+          || ts.isDeleteExpression(q)
+          || ((ts.isPrefixUnaryExpression(q) || ts.isPostfixUnaryExpression(q))
+            && (q.operator === ts.SyntaxKind.PlusPlusToken || q.operator === ts.SyntaxKind.MinusMinusToken));
+        if (assigned) {
+          const key = keyOf(p);
+          patchedMethods.add(typeof key === "string" ? key : "*");
+        }
+      } else {
+        patchedMethods.add(definedKey(e) ?? "*");
+      }
+    }
+  }
+}
+
+/** The member a call that is known to change one member of what it is
+ * handed changes, the prototype `e` being that: `Object.defineProperty`
+ * and `Reflect.defineProperty` with a literal key, and `spyOn` of a module
+ * outside the project or a global (`vi.spyOn(String.prototype, "repeat")`
+ * in a test, PR #100 review round 1: as `*` it made every standard method
+ * of ui-tui a write). Any other call may change any member: undefined. */
+function definedKey(e) {
+  const p = e.parent;
+  if (!ts.isCallExpression(p) || p.arguments.length < 2 || p.arguments[0] !== e) return undefined;
+  const key = bare(p.arguments[1]);
+  if (!ts.isStringLiteral(key) && !ts.isNoSubstitutionTemplateLiteral(key)) return undefined;
+  const callee = bare(p.expression);
+  const name = globalCallee(callee);
+  if (name === "Object.defineProperty" || name === "Reflect.defineProperty") return key.text;
+  if (ts.isPropertyAccessExpression(callee) && callee.name.text === "spyOn" && ts.isIdentifier(callee.expression)) {
+    const k = kindOf(callee.expression).kind;
+    if (k === "external" || k === "global") return key.text;
+  }
+  return undefined;
+}
+
+// ------------------------------------------------------------ opaque bindings
+//
+// Issue #99 (Argus's review of PR #98): what a function does with an
+// opaque module binding is a write unless it is one of two reads:
+//
+// - a standard container method called through it (`NAMES.map(f)`,
+//   `BY_NAME.get(k)`); on one that holds functions (not DATA), what the
+//   method hands out is followed (`COMMANDS.find(..).run()` calls through
+//   it) and a method calling a function argument with its parts
+//   (`FNS.forEach(..)`) is a write unless the argument is a function
+//   written there, whose parameters are followed;
+// - a property read whose result is not called (`TABLE[k]`, `LIMITS.max`)
+//   on a binding that is not CODE (no read runs code through it).
+//
+// Everything else may run code it holds or let it out to code that does: a
+// call through it, handing it to a call (`[x].forEach(log)`,
+// `Array.prototype.push.call(ARR, x)`), binding it to a name
+// (`const f = nextId`, `const { bump } = store`), a comma or `?:` result,
+// a spread, arithmetic or a template (`valueOf`, `toString`), returning
+// it. Only testing it (`if (X)`, `!X`, `X === y`, `typeof X`) reads it. A
+// DATA one may also be iterated, handed to a reading standard function
+// (`Object.keys(TABLE)`), spread into a global's call (`Math.max(...XS)`),
+// used with an operator or the right of `in`. What a read hands to a local
+// (`const h = handlers.onItem`, `const row = ROWS.get(k)`, a `for .. of`
+// variable, a callback's parameter) is followed: calling it or handing
+// it to a method that calls it is a write, and so is changing it
+// (`row.n += 1`, `row.items.push(x)`).
+
+function isCallee(e) {
+  const p = e.parent;
+  return ((ts.isCallExpression(p) || ts.isNewExpression(p)) && p.expression === e)
+    || (ts.isTaggedTemplateExpression(p) && p.tag === e);
+}
+
+/** Whether `e`'s value is only tested: a condition, `!`, `typeof`,
+ * `void`, `===`/`!==` (no conversion), the left of `&&`, or the left of
+ * `||`/`??` that is itself only tested. */
+function onlyTested(e) {
+  const p = e.parent;
+  if (!p) return false;
+  if ((ts.isIfStatement(p) || ts.isWhileStatement(p) || ts.isDoStatement(p)) && p.expression === e) return true;
+  if ((ts.isForStatement(p) || ts.isConditionalExpression(p)) && p.condition === e) return true;
+  if (ts.isPrefixUnaryExpression(p) && p.operator === ts.SyntaxKind.ExclamationToken) return true;
+  if (ts.isTypeOfExpression(p) || ts.isVoidExpression(p)) return true;
+  if (ts.isBinaryExpression(p)) {
+    const op = p.operatorToken.kind;
+    if (op === ts.SyntaxKind.EqualsEqualsEqualsToken || op === ts.SyntaxKind.ExclamationEqualsEqualsToken) return true;
+    if (p.left !== e) return false;
+    if (op === ts.SyntaxKind.AmpersandAmpersandToken) return true;
+    if (op === ts.SyntaxKind.BarBarToken || op === ts.SyntaxKind.QuestionQuestionToken) return onlyTested(p);
+  }
+  return false;
+}
+
+/** Whether `e`'s value only meets an operator or a key: `a + X`,
+ * `` `${X}` ``, `T[X]`, `-X`, `switch (X)`. On a value that is not CODE
+ * none of them runs project code. */
+function harmless(e) {
+  const p = e.parent;
+  if (!p) return false;
+  if (ts.isBinaryExpression(p)) {
+    return PRIMITIVE_OPERATORS.has(p.operatorToken.kind)
+      && !(p.operatorToken.kind === ts.SyntaxKind.InstanceOfKeyword && p.right === e);
+  }
+  if (ts.isTemplateSpan(p) && p.expression === e) return true;
+  if (ts.isElementAccessExpression(p) && p.argumentExpression === e) return true;
+  if (ts.isPrefixUnaryExpression(p)) {
+    return p.operator !== ts.SyntaxKind.PlusPlusToken && p.operator !== ts.SyntaxKind.MinusMinusToken;
+  }
+  return (ts.isSwitchStatement(p) || ts.isCaseClause(p)) && p.expression === e;
+}
+
+// A part of a module binding: the initializer expressions it is (`nodes`,
+// at most MAX_PARTS, `null` for a primitive) when they are known, else
+// only the class it is at most (`cls`).
+const MAX_PARTS = 64;
+/** Container methods whose result is a part of the receiver. */
+const ELEMENT_METHODS = new Set(["find", "findLast", "at", "get", "pop", "shift"]);
+/** Container methods whose result is a primitive. */
+const PRIMITIVE_METHODS = new Set(["includes", "indexOf", "lastIndexOf", "has", "join", "some", "every",
+  "findIndex", "findLastIndex", "startsWith", "endsWith", "charAt", "charCodeAt", "codePointAt", "localeCompare",
+  "toUpperCase", "toLowerCase", "trim", "trimStart", "trimEnd", "padStart", "padEnd", "repeat", "toFixed"]);
+
+/** The expression a value is made of: `Object.freeze(x)` is `x`, a module
+ * binding is its initializer (a binding changed anywhere makes its readers
+ * read changing state, so its initializer is what a candidate sees). */
+function madeOf(e, depth = 0) {
+  const x = bare(e);
+  if (!x || depth > 16) return undefined;
+  if (ts.isCallExpression(x) && x.arguments.length === 1 && globalCallee(x.expression) === "Object.freeze") {
+    return madeOf(x.arguments[0], depth + 1);
+  }
+  if (ts.isIdentifier(x)) {
+    const k = kindOf(x);
+    if (k.kind !== "state" || k.redefined || !ts.isVariableDeclaration(k.decl)) return undefined;
+    return k.decl.initializer ? madeOf(k.decl.initializer, depth + 1) : undefined;
+  }
+  return x;
+}
+
+const partOf = (nodes, cls) => ({ nodes, cls });
+const unknownPart = (cls) => ({ nodes: undefined, cls });
+
+/** The class a part is at most. */
+function partClass(part) {
+  if (!part.nodes) return part.cls;
+  let c = PRIM; // `null`: a primitive
+  for (const n of part.nodes) if (n !== null) c = Math.max(c, classOf(n, undefined));
+  return c;
+}
+
+/** A part from expressions: each made of what it names. */
+function partFrom(exprs, fallback) {
+  const nodes = [];
+  for (const x of exprs) {
+    const made = x === null ? null : madeOf(x);
+    if (made === undefined || nodes.length >= MAX_PARTS) return unknownPart(fallback);
+    nodes.push(made);
+  }
+  return partOf(nodes, fallback);
+}
+
+/** An array or object literal's members, once per literal: `spread`, a
+ * spread or computed member (its members are not all written out);
+ * `byName`, an object's members by name. */
+const literalMemo = new Map();
+function literalInfo(n) {
+  let info = literalMemo.get(n);
+  if (info) return info;
+  if (ts.isArrayLiteralExpression(n)) {
+    info = { spread: n.elements.some(ts.isSpreadElement) };
+  } else {
+    const byName = new Map();
+    let spread = false;
+    for (const p of n.properties) {
+      if (ts.isSpreadAssignment(p) || !p.name || ts.isComputedPropertyName(p.name)) {
+        spread = true;
+        continue;
+      }
+      const name = p.name.text;
+      if (!byName.has(name)) byName.set(name, []);
+      byName.get(name).push(p);
+    }
+    info = { spread, byName };
+  }
+  literalMemo.set(n, info);
+  return info;
+}
+
+/** The part a property read of `part` gives (`key`: a name, an index, or
+ * undefined for a key not known), or undefined when the read may run code
+ * (a getter, a CODE value). */
+function stepPart(part, key) {
+  const whole = partClass(part);
+  if (!part.nodes) return whole === CODE ? undefined : unknownPart(whole);
+  const out = [];
+  for (const n of part.nodes) {
+    if (n === null) continue; // a primitive's property: a primitive or a method
+    if (ts.isArrayLiteralExpression(n)) {
+      const { spread } = literalInfo(n);
+      if (key === "length") out.push(null);
+      else if (typeof key === "number" && !spread) out.push(n.elements[key] ?? null);
+      else if (key === undefined && !spread && n.elements.length <= MAX_PARTS) out.push(...n.elements);
+      // Past MAX_PARTS, a literal of primitives gives a primitive (the
+      // corpus' 100-name `keyName` table).
+      else if (key === undefined && primitiveMembers(partOf([n], DATA))) out.push(null);
+      else return unknownPart(whole);
+      if (out.length > MAX_PARTS) return unknownPart(whole);
+      continue;
+    }
+    if (ts.isObjectLiteralExpression(n)) {
+      const { spread, byName } = literalInfo(n);
+      if (spread) return whole === CODE ? undefined : unknownPart(whole);
+      if (key === undefined && n.properties.length > MAX_PARTS && primitiveMembers(partOf([n], DATA))) {
+        out.push(null);
+        continue;
+      }
+      const members = key === undefined ? n.properties : byName.get(String(key)) ?? [];
+      if (members.length > MAX_PARTS) return unknownPart(whole);
+      for (const p of members) {
+        if (ts.isGetAccessorDeclaration(p) || ts.isSetAccessorDeclaration(p)) return undefined;
+        if (ts.isPropertyAssignment(p)) out.push(p.initializer);
+        else if (ts.isShorthandPropertyAssignment(p)) out.push(p.name);
+        else out.push(p);
+      }
+      // Not its own: from its prototype (a `__proto__` member is CODE).
+      if (key !== undefined && members.length === 0) {
+        if (classOf(n, undefined) === CODE) return undefined;
+        out.push(null);
+      }
+      if (out.length > MAX_PARTS) return unknownPart(whole);
+      continue;
+    }
+    const c = classOf(n, undefined);
+    if (c === CODE) return undefined;
+    return unknownPart(whole);
+  }
+  return partFrom(out, whole);
+}
+
+/** The part its elements are (`for (const r of ROWS)`, a callback's
+ * parameter, `ROWS.find(..)`, `BY_NAME.get(k)`). */
+function elementsOf(part) {
+  const whole = partClass(part);
+  if (!part.nodes) return unknownPart(whole);
+  const out = [];
+  for (const n of part.nodes) {
+    if (out.length > MAX_PARTS) return unknownPart(whole);
+    if (n === null) {
+      out.push(null);
+    } else if (ts.isArrayLiteralExpression(n) && !literalInfo(n).spread && n.elements.length <= MAX_PARTS) {
+      out.push(...n.elements);
+    } else if (ts.isArrayLiteralExpression(n) && primitiveMembers(partOf([n], DATA))) {
+      out.push(null);
+    } else if (ts.isCallExpression(n) && n.arguments.length === 1
+      && (globalCallee(n.expression) === "Object.keys" || globalCallee(n.expression) === "Object.getOwnPropertyNames")) {
+      // Its elements are strings.
+      out.push(null);
+    } else if (ts.isNewExpression(n) && ts.isIdentifier(n.expression) && (n.arguments ?? []).length <= 1
+      && (n.expression.text === "Map" || n.expression.text === "Set") && kindOf(n.expression).kind === "global") {
+      const arg = n.arguments?.[0] ? madeOf(n.arguments[0]) : undefined;
+      if (!n.arguments?.length) continue;
+      if (!arg || !ts.isArrayLiteralExpression(arg) || literalInfo(arg).spread || arg.elements.length > MAX_PARTS) {
+        return unknownPart(whole);
+      }
+      for (const x of arg.elements) {
+        if (n.expression.text === "Set") out.push(x);
+        else if (ts.isArrayLiteralExpression(bare(x)) && bare(x).elements.length === 2) out.push(bare(x).elements[1]);
+        else return unknownPart(whole);
+      }
+    } else {
+      return unknownPart(whole);
+    }
+  }
+  return partFrom(out, whole);
+}
+
+/** The key of a property read when it is written out (`.name`,
+ * `["name"]`, `[0]`). */
+function keyOf(access) {
+  if (ts.isPropertyAccessExpression(access)) return access.name.text;
+  const k = bare(access.argumentExpression);
+  if (ts.isStringLiteral(k) || ts.isNoSubstitutionTemplateLiteral(k)) return k.text;
+  if (ts.isNumericLiteral(k) && Number.isInteger(Number(k.text))) return Number(k.text);
+  return undefined;
+}
+
+const PRIMITIVE_TYPES = ts.TypeFlags.StringLike | ts.TypeFlags.NumberLike | ts.TypeFlags.BooleanLike
+  | ts.TypeFlags.BigIntLike | ts.TypeFlags.EnumLike | ts.TypeFlags.Undefined | ts.TypeFlags.Null | ts.TypeFlags.Void;
+
+/** Whether the checker types `e` as a primitive (or a union of them). Asked
+ * only for a part that may hold a function and is handed on. */
+function primitiveTyped(e) {
+  let t;
+  try {
+    t = checker.getTypeAtLocation(e);
+  } catch (err) {
+    if (err instanceof RangeError) return false;
+    throw err;
+  }
+  const types = t.isUnion() ? t.types : [t];
+  return types.every((x) => (x.flags & PRIMITIVE_TYPES) !== 0);
+}
+
+/** Whether a callback argument is a global function (`String`,
+ * `Number.isFinite`): it runs no project code. */
+function isGlobalFunction(a) {
+  const x = bare(a);
+  if (ts.isIdentifier(x)) {
+    const k = kindOf(x);
+    return k.kind === "global" || k.kind === "alias";
+  }
+  return ts.isPropertyAccessExpression(x) && globalCallee(x) !== "";
+}
+
+/** Whether this use of a module binding (`own`) or of a local holding a
+ * part of one counts as a write of it (the rules above). `hold(decl,
+ * part)` follows a local, loop variable or callback parameter that is
+ * handed a part; `handed(fn)` notes a part handed to a project function,
+ * a write when that function changes its parameter. */
+function useWrites(n, part, own, hold, handed) {
+  let e = n;
+  let accessed = !own;
+  let receiver = part;
+  for (;;) {
+    const p = e.parent;
+    if (!p) break;
+    if ((ts.isNonNullExpression(p) || ts.isParenthesizedExpression(p) || ts.isAsExpression(p)
+      || ts.isSatisfiesExpression(p) || ts.isTypeAssertionExpression(p)) && p.expression === e) {
+      e = p;
+      continue;
+    }
+    if ((ts.isPropertyAccessExpression(p) || ts.isElementAccessExpression(p)) && p.expression === e) {
+      receiver = part;
+      part = stepPart(part, keyOf(p));
+      if (part === undefined) return true;
+      accessed = true;
+      e = p;
+      continue;
+    }
+    if (!isCallee(e)) break;
+    // Called through: only a standard container method reads it.
+    if (!accessed || !ts.isCallExpression(p) || !ts.isPropertyAccessExpression(bare(e)) || !containerMethod(bare(e))) {
+      return true;
+    }
+    const method = bare(e).name.text;
+    const recvClass = partClass(receiver);
+    let made = recvClass;
+    if (CALLBACK_METHODS.has(method) && p.arguments.length > 0) {
+      // The callback is the first argument: its parameters get the
+      // receiver's parts (`reduce`'s accumulator too, at most).
+      const fromCallback = RESULT_FROM_CALLBACK.has(method);
+      const f = bare(p.arguments[0]);
+      let returned = DATA;
+      if (isFunctionLike(f)) {
+        const each = elementsOf(receiver);
+        const env = new Map([[LOCALS_FOLLOWED, true]]);
+        f.parameters.forEach((param, i) => {
+          // `ROWS.reduce((acc, r) => { acc.push(r.n); return acc }, [])`:
+          // the accumulator is the start value when nothing else is
+          // returned (a module binding as the start value is its own use).
+          if (i === 0 && REDUCERS.has(method) && p.arguments.length > 1 && returnsOnly(f, param)) {
+            env.set(param, classOf(p.arguments[1], undefined));
+            return;
+          }
+          for (const d of ts.isIdentifier(param.name) ? [param] : bindingNames(param.name)) {
+            hold(d, each);
+            env.set(d, partClass(each));
+          }
+        });
+        if (fromCallback) returned = returnClassOf(f, env);
+      } else if (isGlobalFunction(f) && recvClass <= DATA) {
+        // `NAMES.map(String)`
+        const name = ts.isIdentifier(f) ? f.text : globalCallee(f);
+        returned = !fromCallback || PRIMITIVE_CALLS.has(name) || name.startsWith("Math.") ? DATA : CODE;
+      } else if (ts.isIdentifier(f) && kindOf(f).kind === "function" && recvClass <= DATA) {
+        // `NAMES.map(capitalize)`: a write if it may change its parameter
+        // (what it returns is followed here, `each`).
+        handed(`${kindOf(f).id}\0each`);
+        if (fromCallback) returned = returnClass(functionNode(f));
+      } else {
+        return true;
+      }
+      made = Math.max(made, returned);
+    }
+    // A new array that holds no part of the binding (issue #99): what a
+    // callback written here returns (one returning a part, or putting one
+    // anywhere, is a write of it), or a copy of primitives. Its uses
+    // after are its own.
+    const fresh = (RESULT_FROM_CALLBACK.has(method) && p.arguments.length > 0 && isFunctionLike(bare(p.arguments[0]))
+        && (!REDUCERS.has(method) || p.arguments.length > 1))
+      || (COPY_METHODS.has(method) && primitiveMembers(receiver));
+    if (PRIMITIVE_METHODS.has(method) || fresh) part = partOf([null], PRIM);
+    else if (ELEMENT_METHODS.has(method)) part = elementsOf(receiver);
+    else part = unknownPart(made);
+    receiver = part;
+    accessed = true;
+    e = p;
+  }
+  if (onlyTested(e) || bindPart(e, part, own && !accessed, hold)) return false;
+  const cls = partClass(part);
+  const p = e.parent;
+  // A part that may be a function, handed on: a read when its type is a
+  // primitive (`COMMANDS.find(..)?.name`).
+  if (accessed && cls > DATA) return !(cls === PLAIN && (harmless(e) || primitiveTyped(e)));
+  // A DATA part is judged as the DATA binding itself (issue #99, Momus on
+  // PR #100: `return TABLE.rows` let the rows out to a caller who may
+  // change them, and stayed a candidate).
+  if (cls === PRIM) return false;
+  if (cls === CODE) return true;
+  if (ts.isBinaryExpression(p) && p.right === e && p.operatorToken.kind === ts.SyntaxKind.InKeyword) return false;
+  if (ts.isForInStatement(p) && p.expression === e) return false;
+  // A `g` regular expression (not `y`) handed to a string method:
+  // `replace`, `replaceAll`, `match` and `split` start at 0 and leave
+  // `lastIndex` at 0, `search` puts it back; `matchAll` starts at
+  // `lastIndex`, which only a function changing it moves (a write, so its
+  // readers read changing state).
+  if (ts.isCallExpression(p) && p.arguments[0] === e && globalRegex(part)) {
+    const callee = bare(p.expression);
+    if (ts.isPropertyAccessExpression(callee) && REGEX_STRING_METHODS.has(callee.name.text)
+      && containerMethod(callee)) return false;
+  }
+  if (cls > DATA) return true;
+  if (harmless(e)) return false;
+  if (ts.isSpreadElement(p) && ts.isCallExpression(p.parent) && isGlobalFunction(p.parent.expression)) return false;
+  if (copiedOnly(e, part)) return false;
+  // Handed to a project function: a read when no other argument may be a
+  // function it could hand it to, and the function lets none of it out
+  // (judged when every function's facts are known, `handed`).
+  const callee = ts.isCallExpression(p) && p.arguments.includes(e) ? bare(p.expression) : undefined;
+  if (callee && ts.isIdentifier(callee) && kindOf(callee).kind === "function") {
+    if (p.arguments.some((a) => a !== e && mayBeFunction(a))) return true;
+    handed(kindOf(callee).id);
+    return false;
+  }
+  return !(ts.isCallExpression(p) && p.arguments.includes(e) && READING_CALLS.has(globalCallee(p.expression)));
+}
+
+/** Whether a known part holds only primitives one level down: an array or
+ * Set of primitives, an object literal whose members are primitives. Once
+ * per literal: n functions spreading one object of n members stay linear. */
+const primitiveMembersMemo = new Map();
+function primitiveMembers(part) {
+  if (!part.nodes) return false;
+  for (const n of part.nodes) {
+    if (n === null) continue;
+    let only = primitiveMembersMemo.get(n);
+    if (only === undefined) {
+      only = true;
+      if (ts.isObjectLiteralExpression(n)) {
+        if (literalInfo(n).spread) only = false;
+        for (const m of n.properties) {
+          if (!only) break;
+          const value = ts.isPropertyAssignment(m) ? m.initializer
+            : ts.isShorthandPropertyAssignment(m) ? m.name : undefined;
+          if (value === undefined || classOf(value, undefined) !== PRIM) only = false;
+        }
+      } else if (ts.isArrayLiteralExpression(n)) {
+        only = !literalInfo(n).spread && n.elements.every((x) => classOf(x, undefined) === PRIM);
+      } else {
+        only = partClass(elementsOf(partOf([n], DATA))) === PRIM;
+      }
+      primitiveMembersMemo.set(n, only);
+    }
+    if (!only) return false;
+  }
+  return true;
+}
+
+/** Whether `e` (a DATA value) is only copied, and holds only primitives,
+ * so the copy shares no part of it (issue #99, Momus on PR #100): spread
+ * into an array or object literal (`[...BASE, x]`, `{ ...DEFAULTS }`),
+ * `new Set(KEYWORDS)`, a source of `Object.assign`. */
+function copiedOnly(e, part) {
+  const p = e.parent;
+  const copy = (ts.isSpreadElement(p) && ts.isArrayLiteralExpression(p.parent))
+    || ts.isSpreadAssignment(p)
+    || (ts.isNewExpression(p) && p.arguments?.length === 1 && p.arguments[0] === e
+      && ts.isIdentifier(p.expression) && p.expression.text === "Set" && kindOf(p.expression).kind === "global")
+    || (ts.isCallExpression(p) && p.arguments.indexOf(e) > 0 && globalCallee(p.expression) === "Object.assign");
+  return copy && primitiveMembers(part);
+}
+
+/** Whether an argument may be a function (or a value holding one): a
+ * function written there, or a type with call signatures, `any` or
+ * `unknown`. */
+function mayBeFunction(a) {
+  const x = bare(a);
+  if (isFunctionLike(x)) return true;
+  if (isPrimitiveLiteral(x)) return false;
+  let t;
+  try {
+    t = checker.getTypeAtLocation(x);
+  } catch (err) {
+    if (err instanceof RangeError) return true;
+    throw err;
+  }
+  return typeMayBeFunction(t);
+}
+
+/** `mayBeFunction` of a type, once per type (Momus on PR #100's second
+ * review): n calls each handed one object of n members read its members
+ * n times. The checker gives one type object per type. */
+const typeMayBeFunctionMemo = new Map();
+function typeMayBeFunction(t) {
+  let found = typeMayBeFunctionMemo.get(t);
+  if (found !== undefined) return found;
+  const types = t.isUnion() ? t.types : [t];
+  found = types.some((y) => (y.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.TypeParameter)) !== 0
+    || y.getCallSignatures().length > 0
+    || ((y.flags & ts.TypeFlags.Object) !== 0 && !checker.isArrayType(y) && (y.flags & PRIMITIVE_TYPES) === 0
+      && y.getProperties().some(memberMayBeFunction)));
+  typeMayBeFunctionMemo.set(t, found);
+  return found;
+}
+
+/** Whether an object's member may be a function: a method, or a member
+ * the checker types with call signatures, `any` or `unknown` (an arrow in
+ * an object literal, `{ run: () => 1 }`, which the declaration alone did
+ * not show). */
+function memberMayBeFunction(s) {
+  const d = s.valueDeclaration;
+  if (d === undefined) return false;
+  if (ts.isMethodDeclaration(d) || ts.isMethodSignature(d) || isFunctionLike(d)) return true;
+  let m;
+  try {
+    m = checker.getTypeOfSymbolAtLocation(s, d);
+  } catch (err) {
+    if (err instanceof RangeError) return true;
+    throw err;
+  }
+  return (m.isUnion() ? m.types : [m]).some((z) => z.getCallSignatures().length > 0
+    || (z.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0);
+}
+
+/** Whether a project function's return type is a primitive (or a union of
+ * them), by the checker, once per function: it returns no part of what it
+ * is handed. */
+const returnsPrimitiveMemo = new Map();
+function returnsPrimitive(fn) {
+  if (!fn) return false;
+  if (returnsPrimitiveMemo.has(fn)) return returnsPrimitiveMemo.get(fn);
+  let only = false;
+  try {
+    const signature = checker.getSignatureFromDeclaration(fn);
+    if (signature) {
+      const t = checker.getReturnTypeOfSignature(signature);
+      const types = t.isUnion() ? t.types : [t];
+      only = types.every((x) => (x.flags & PRIMITIVE_TYPES) !== 0);
+    }
+  } catch (err) {
+    if (!(err instanceof RangeError)) throw err;
+  }
+  returnsPrimitiveMemo.set(fn, only);
+  return only;
+}
+
+const REGEX_STRING_METHODS = new Set(["replace", "replaceAll", "match", "matchAll", "split", "search"]);
+const REDUCERS = new Set(["reduce", "reduceRight"]);
+/** Container methods returning a new array of the receiver's elements. */
+const COPY_METHODS = new Set(["filter", "slice", "concat", "toSorted", "toReversed", "toSpliced", "with"]);
+
+/** Whether every value `fn` returns is its parameter `param` (a named
+ * one). */
+function returnsOnly(fn, param) {
+  if (!ts.isIdentifier(param.name) || !fn.body) return false;
+  const isParam = (x) => {
+    const e = x ? bare(x) : undefined;
+    if (!e || !ts.isIdentifier(e)) return false;
+    const symbol = resolved(e);
+    return (symbol?.valueDeclaration ?? symbol?.declarations?.[0]) === param;
+  };
+  if (!ts.isBlock(fn.body)) return isParam(fn.body);
+  let only = true;
+  let any = false;
+  const walk = (n) => {
+    if (!only || isFunctionLike(n) || ts.isClassDeclaration(n) || ts.isClassExpression(n)) return;
+    if (ts.isReturnStatement(n)) {
+      any = true;
+      if (!isParam(n.expression)) only = false;
+      return;
+    }
+    ts.forEachChild(n, walk);
+  };
+  ts.forEachChild(fn.body, walk);
+  return only && any;
+}
+
+/** The flags a regular expression literal or `new RegExp(.., "flags")`
+ * has, or undefined. */
+function regexFlags(n) {
+  if (ts.isRegularExpressionLiteral(n)) return n.text.slice(n.text.lastIndexOf("/") + 1);
+  if ((ts.isNewExpression(n) || ts.isCallExpression(n)) && ts.isIdentifier(n.expression)
+    && n.expression.text === "RegExp" && kindOf(n.expression).kind === "global") {
+    const flags = n.arguments?.[1] ? bare(n.arguments[1]) : undefined;
+    if (!flags) return "";
+    return ts.isStringLiteral(flags) || ts.isNoSubstitutionTemplateLiteral(flags) ? flags.text : undefined;
+  }
+  return undefined;
+}
+
+/** Whether a part is only regular expressions with `g` and without `y`. */
+function globalRegex(part) {
+  return part.nodes !== undefined && part.nodes.length > 0 && part.nodes.every((n) => {
+    const flags = n === null ? undefined : regexFlags(n);
+    return flags !== undefined && flags.includes("g") && !flags.includes("y");
+  });
+}
+
+/** The part a module binding is: its initializer, unless something gave it
+ * accessors after (`redefined`) or it is a destructured name. */
+function ownPart(k) {
+  const made = !k.redefined && ts.isVariableDeclaration(k.decl) && k.decl.initializer
+    ? madeOf(k.decl.initializer) : undefined;
+  return made ? partOf([made], k.cls ?? CODE) : unknownPart(k.cls ?? CODE);
+}
+
+/** Two parts one name may hold: the same object when `b` adds nothing. */
+function mergeParts(a, b) {
+  if (a.nodes && b.nodes) {
+    const added = b.nodes.filter((n) => !a.nodes.includes(n));
+    if (added.length === 0) return a;
+    if (a.nodes.length + added.length <= MAX_PARTS) return partOf([...a.nodes, ...added], Math.max(a.cls, b.cls));
+  }
+  const cls = Math.max(partClass(a), partClass(b));
+  return !a.nodes && a.cls === cls ? a : unknownPart(cls);
+}
+
+/** The identifier a written chain starts from, through the standard
+ * container methods that hand out a part of their receiver
+ * (`ROWS.find(..).n = 1`, `BY_NAME.get(k).push(x)`), or undefined. */
+function writeRoot(expression) {
+  let e = expression;
+  for (;;) {
+    if (ts.isPropertyAccessExpression(e) || ts.isElementAccessExpression(e) || ts.isNonNullExpression(e)
+      || ts.isParenthesizedExpression(e) || ts.isAsExpression(e) || ts.isSatisfiesExpression(e)) {
+      e = e.expression;
+    } else if (ts.isCallExpression(e) && ts.isPropertyAccessExpression(bare(e.expression))
+      && ELEMENT_METHODS.has(bare(e.expression).name.text) && containerMethod(bare(e.expression))) {
+      e = bare(e.expression).expression;
+    } else {
+      return ts.isIdentifier(e) ? e : undefined;
+    }
+  }
+}
+
+/** Follows a part handed to a name: a `for .. of` variable gets its
+ * elements; a read part bound to a local (`const h = T.f`, `h = T.f`,
+ * `const { f } = T.g`) is that part. The binding itself bound to a name
+ * is not followed: a write. */
+function bindPart(e, part, own, hold) {
+  const p = e.parent;
+  const each = (decl, value) => {
+    for (const d of ts.isIdentifier(decl.name) ? [decl] : bindingNames(decl.name)) hold(d, d === decl ? value : unknownPart(partClass(value)));
+  };
+  if (ts.isForOfStatement(p) && p.expression === e) {
+    if (partClass(part) === CODE || !ts.isVariableDeclarationList(p.initializer)) return false;
+    for (const d of p.initializer.declarations) each(d, elementsOf(part));
+    return true;
+  }
+  if (own) return false;
+  if (ts.isVariableDeclaration(p) && p.initializer === e) {
+    each(p, part);
+    return true;
+  }
+  if (ts.isBinaryExpression(p) && p.right === e && p.operatorToken.kind === ts.SyntaxKind.EqualsToken
+    && ts.isIdentifier(bare(p.left))) {
+    const k = kindOf(bare(p.left));
+    if ((k.kind === "local" || k.kind === "param") && k.decl) {
+      hold(k.decl, part);
+      return true;
+    }
+  }
+  return false;
 }
 
 /** The identifier a property chain starts from (`a` of `a.b[c].d`), or undefined. */
@@ -277,6 +1506,77 @@ function isNameOnly(node) {
   return false;
 }
 
+// ------------------------------------------------------------ module bindings
+
+// Every module-level binding but a function: an alias of a global (no
+// state; its uses name the global), a constant primitive (nothing), else
+// state. In declaration order, so an alias of an alias resolves in one step.
+for (const { file, d, isConst } of moduleBindings) {
+  const names = ts.isIdentifier(d.name) ? [d] : bindingNames(d.name);
+  for (const e of names) {
+    if (isConst && aliasOf(e) !== undefined) continue;
+    const init = e === d ? d.initializer : undefined;
+    if (isConst && e === d && isPrimitiveLiteral(init)) continue;
+    // `const sq = square`: calling it calls the project function (issue
+    // #99, Momus's note 2), no state.
+    const target = isConst && e === d && init && ts.isIdentifier(bare(init)) ? kindOf(bare(init)) : undefined;
+    if (target?.kind === "function") {
+      functionIds.set(d, target.id);
+      continue;
+    }
+    // `cls`: the value class of what it holds (issue #99), below.
+    stateIds.set(e, {
+      id: `${file}:${e.name.text}`,
+      mutable: !isConst,
+      // A destructured name holds a part of what the initializer makes.
+      opaque: e === d ? isOpaque(init) : true,
+      cls: undefined,
+      redefined: false,
+      init: d.initializer,
+    });
+  }
+}
+
+// A getter or prototype put on a module binding at module level
+// (`Object.defineProperty(D, "v", { get() {..} })`): its property reads run
+// code too.
+const ACCESSOR_CALLS = new Set(["Object.defineProperty", "Object.defineProperties", "Object.setPrototypeOf",
+  "Reflect.defineProperty", "Reflect.setPrototypeOf"]);
+for (const sf of program.getSourceFiles()) {
+  if (!isProjectFile(sf)) continue;
+  for (const statement of sf.statements) {
+    const call = ts.isExpressionStatement(statement) ? bare(statement.expression) : undefined;
+    if (!call || !ts.isCallExpression(call) || call.arguments.length === 0) continue;
+    const callee = bare(call.expression);
+    const setsAccessor = ACCESSOR_CALLS.has(globalCallee(callee))
+      || (ts.isPropertyAccessExpression(callee) && /^__define[GS]etter__$/.test(callee.name.text));
+    if (!setsAccessor) continue;
+    const target = ACCESSOR_CALLS.has(globalCallee(callee)) ? call.arguments[0] : callee.expression;
+    const root = rootOf(bare(target));
+    const k = root ? kindOf(root) : undefined;
+    if (k?.kind === "state") stateIds.get(k.decl).redefined = true;
+  }
+}
+
+/** A module binding's class, worked out when first asked (a binding may
+ * name one declared later or in another file); one that names itself
+ * through others is CODE. */
+function stateClass(decl) {
+  const entry = stateIds.get(decl);
+  if (entry.cls !== undefined) return entry.cls;
+  if (entry.computing) return CODE;
+  entry.computing = true;
+  try {
+    entry.cls = entry.redefined || !ts.isVariableDeclaration(decl) ? CODE : classOf(decl.initializer, undefined);
+  } finally {
+    entry.computing = false;
+  }
+  return entry.cls;
+}
+
+for (const decl of stateIds.keys()) stateClass(decl);
+classesKnown = true;
+
 // ------------------------------------------------------------ one function
 
 function factsOf(entry) {
@@ -299,13 +1599,39 @@ function factsOf(entry) {
   });
   const paramDecls = new Set(node.parameters.filter((p) => ts.isIdentifier(p.name)));
   let loopDepth = 0;
-  // A written chain's root: a parameter (changed in place) or module state.
+  // Locals, loop variables and callback parameters handed a part of an
+  // opaque module binding (issue #99): declaration -> { part, ids, next,
+  // writes, handed }. `next`: the locals its uses hand it on to.
+  const held = new Map();
+  const pending = [];
+  const localUses = new Map(); // local or parameter declaration -> its uses
+  const localWrites = new Set(); // declarations a written chain starts from
+  const handedTo = new Set(); // "state id\0function id"
+  const holdInto = (decl, part, from) => {
+    let h = held.get(decl);
+    if (!h) {
+      h = { part, ids: new Set(), next: new Set(), writes: false, handed: new Set() };
+      held.set(decl, h);
+      pending.push(decl);
+    } else {
+      const merged = mergeParts(h.part, part);
+      if (merged !== h.part) {
+        h.part = merged;
+        pending.push(decl);
+      }
+    }
+    if (typeof from === "string") h.ids.add(from);
+    else from.next.add(decl);
+  };
+  // A written chain's root: a parameter (changed in place), module state,
+  // or a local holding a part of it.
   const written = (target) => {
-    const r = rootOf(target);
+    const r = writeRoot(target);
     if (!r) return;
     const k = kindOf(r);
     if (k.kind === "param" && paramDecls.has(k.decl)) mutatedParams.add(k.decl.name.text);
     else if (k.kind === "state") writesState.add(k.id);
+    if ((k.kind === "local" || k.kind === "param") && k.decl) localWrites.add(k.decl);
   };
   const assignedName = (target) => {
     let e = target;
@@ -317,23 +1643,68 @@ function factsOf(entry) {
       written(e);
     }
   };
+  // A use of what `k` names at `n`: an identifier, or a namespace's member
+  // read (`o.name`).
+  const use = (n, k, name) => {
+    if (k.kind === "function") calls.add(k.id);
+    else if (k.kind === "class") classes.add(k.id);
+    else if (k.kind === "external") external.add(k.name);
+    else if (k.kind === "state") {
+      readsState.add(k.id);
+      // Its initializer's globals (`const NOW = Date.now()`; through
+      // a property, `let m = Math` then `m.random` is `Math.random`); a
+      // call through what it holds may change it (`nextId()`,
+      // `re.test(s)`).
+      const p = n.parent;
+      const prop = ts.isPropertyAccessExpression(p) && p.expression === n ? p.name.text : undefined;
+      for (const g of initGlobals(k.decl)) {
+        builtins.add(g);
+        if (prop !== undefined && !g.includes(".")) builtins.add(`${g}.${prop}`);
+      }
+      // What the function does with it (issue #99, above `harmless`).
+      if (k.opaque) {
+        const hold = (decl, part) => holdInto(decl, part, k.id);
+        const handed = (fn) => handedTo.add(`${k.id}\0${fn}`);
+        if (useWrites(n, ownPart(k), true, hold, handed)) writesState.add(k.id);
+      }
+    } else if ((k.kind === "local" || k.kind === "param") && k.decl && ts.isIdentifier(n)) {
+      let uses = localUses.get(k.decl);
+      if (!uses) localUses.set(k.decl, (uses = []));
+      uses.push(n);
+    } else if (k.kind === "alias") {
+      // `out.log(..)` with `const out = console`: `console.log`.
+      builtins.add(k.name);
+      const p = n.parent;
+      if (!k.name.includes(".") && ts.isPropertyAccessExpression(p) && p.expression === n) {
+        builtins.add(`${k.name}.${p.name.text}`);
+      }
+    } else if (k.kind === "namespace" || k.kind === "unknown") {
+      const read = k.kind === "namespace" ? namespaceRead(n) : undefined;
+      const exports = read ? exportsOf(k.symbol) : undefined;
+      if (read && exports.has(read.name) && exports.get(read.name) !== undefined) {
+        use(read.node, symbolKind(exports.get(read.name), read.name), read.name);
+      } else {
+        // Handed on, a computed key, spread, a name it does not export, an
+        // export of unknown kind: any of its exports may run or change.
+        // The function writes `<module>:*` (so it is left out), and every
+        // opaque binding the module exports is changed for its readers
+        // (below `changed`). One entry per use, not one per export: n
+        // functions handing on a module of n exports stay linear.
+        writesState.add(`${k.file}:*`);
+        if (k.symbol) wholesale.add(k.symbol);
+      }
+    } else if (k.kind === "global") {
+      builtins.add(name);
+      const p = n.parent;
+      if (QUALIFIED_GLOBALS.has(name) && ts.isPropertyAccessExpression(p) && p.expression === n) {
+        builtins.add(`${name}.${p.name.text}`);
+      }
+    }
+  };
   const visit = (n, depth, ownThis) => {
     if (ts.isIdentifier(n)) {
       if (n.text === "arguments" && ownThis && !isNameOnly(n)) builtins.add("arguments");
-      if (!isNameOnly(n) && !isTypePosition(n)) {
-        const k = kindOf(n);
-        if (k.kind === "function") calls.add(k.id);
-        else if (k.kind === "class") classes.add(k.id);
-        else if (k.kind === "external") external.add(k.name);
-        else if (k.kind === "state") readsState.add(k.id);
-        else if (k.kind === "global") {
-          builtins.add(n.text);
-          const p = n.parent;
-          if (QUALIFIED_GLOBALS.has(n.text) && ts.isPropertyAccessExpression(p) && p.expression === n) {
-            builtins.add(`${n.text}.${p.name.text}`);
-          }
-        }
-      }
+      if (!isNameOnly(n) && !isTypePosition(n)) use(n, kindOf(n), n.text);
       return;
     }
     if (n.kind === ts.SyntaxKind.ThisKeyword && ownThis) builtins.add("this");
@@ -377,6 +1748,35 @@ function factsOf(entry) {
   if (node.body) ts.forEachChild(node, (c) => {
     if (c === node.body || node.parameters.includes(c)) visit(c, 0, ownThis);
   });
+  // The uses of what was handed a part, until no part grows; a part only
+  // grows (at most MAX_PARTS nodes, then its class), so this ends.
+  while (pending.length > 0) {
+    const decl = pending.pop();
+    const h = held.get(decl);
+    for (const n of localUses.get(decl) ?? []) {
+      const hold = (d, part) => holdInto(d, part, h);
+      const handed = (fn) => h.handed.add(fn);
+      if (useWrites(n, h.part, false, hold, handed)) h.writes = true;
+    }
+  }
+  // Which bindings each one holds a part of, along `next`.
+  const reach = [...held.keys()];
+  while (reach.length > 0) {
+    const h = held.get(reach.pop());
+    for (const d of h.next) {
+      const t = held.get(d);
+      const before = t.ids.size;
+      for (const id of h.ids) t.ids.add(id);
+      if (t.ids.size !== before) reach.push(d);
+    }
+  }
+  for (const [decl, h] of held) {
+    if (h.writes || localWrites.has(decl)) for (const id of h.ids) writesState.add(id);
+    for (const fn of h.handed) for (const id of h.ids) handedTo.add(`${id}\0${fn}`);
+  }
+  for (const name of paramsChangedThroughOtherNames(node, params, localWrites, builtins)) {
+    mutatedParams.add(name);
+  }
   const isAsync = hasModifier(node, ts.SyntaxKind.AsyncKeyword);
   const start = coverageStart(node, sf);
   const line = lineOf(sf, start);
@@ -407,7 +1807,119 @@ function factsOf(entry) {
     mutated_params: [...mutatedParams].sort(),
     reads_changing_state: [],
     return_shapes: [],
+    // Dropped before output: parts of module bindings handed to project
+    // functions, a write when the function changes its parameter.
+    handed_state: [...handedTo].map((s) => s.split("\0")),
   };
+}
+
+// How many locals a parameter is followed through (`const b = a; const c =
+// b`), and how many parts and method calls of one expression (`a.x[0]`):
+// each written declaration costs at most their product, so a function's
+// facts stay linear in its size.
+const PARAM_ORIGIN_DEPTH = 8;
+const PARAM_ORIGIN_CHAIN = 64;
+const REDUCE_METHODS = new Set(["reduce", "reduceRight"]);
+// Array methods that hand back the array they were called on.
+const RETURNS_RECEIVER = new Set(["sort", "reverse", "fill", "copyWithin"]);
+
+/** Whether a method call makes a new value that shares nothing with what
+ * it was called on: a method of a primitive (`arg.trim().split(..)`), or a
+ * method of an array, other than one handing the array back, whose result
+ * the checker types as primitives or an array of them (`weights.map(..)`,
+ * `a.slice()` of numbers). Changing such a result changes no parameter
+ * (the corpus's `modelPayload`, `distributeByWeight`). A project method
+ * (`box.rows()`) is followed: it may hand back what it holds. */
+function freshStandardResult(call) {
+  const method = bare(call.expression);
+  if (primitiveTyped(method.expression)) return true;
+  if (RETURNS_RECEIVER.has(method.name.text)) return false;
+  let receiver;
+  let result;
+  try {
+    receiver = checker.getTypeAtLocation(method.expression);
+    result = checker.getTypeAtLocation(call);
+  } catch (err) {
+    if (err instanceof RangeError) return false;
+    throw err;
+  }
+  if (!checker.isArrayType(receiver)) return false;
+  const primitives = (t) => (t.isUnion() ? t.types : [t]).every((y) => (y.flags & PRIMITIVE_TYPES) !== 0);
+  if (primitives(result)) return true;
+  return checker.isArrayType(result) && primitives(checker.getTypeArguments(result)[0]);
+}
+
+/** The parameters of `node` changed through another name (issue #99,
+ * Momus on PR #100's second review): a written local or loop variable
+ * that holds (a part of) one (`const b = a; b.push(1)`, `for (const r of a)
+ * r.n = 1`), a written parameter of a callback handed to a method of one
+ * (`a.reduce((s, x) => { x.n = 0; ... })`), a written destructured
+ * parameter (`({ rows }) => rows.push(1)`), or `arguments`. A function
+ * that changes its argument is left out (`mutates_args`), and so is one
+ * that hands it module state. A local that may hold a copy (`a.slice()`)
+ * still counts: failing closed costs nothing in the corpus. */
+function paramsChangedThroughOtherNames(node, params, localWrites, builtins) {
+  const names = new Set();
+  if (builtins.has("arguments")) names.add("arguments");
+  const nameOf = (parameter) => params[node.parameters.indexOf(parameter)]?.name;
+  // The parameter of `node` an expression's root holds a part of.
+  const rootIn = (e, depth) => {
+    let x = e;
+    for (let step = 0; step < PARAM_ORIGIN_CHAIN && x; step++) {
+      if (ts.isPropertyAccessExpression(x) || ts.isElementAccessExpression(x) || ts.isNonNullExpression(x)
+        || ts.isParenthesizedExpression(x) || ts.isAsExpression(x) || ts.isSatisfiesExpression(x)
+        || ts.isTypeAssertionExpression(x)) {
+        x = x.expression;
+      } else if (ts.isCallExpression(x) && ts.isPropertyAccessExpression(bare(x.expression))) {
+        if (freshStandardResult(x)) return undefined;
+        x = bare(x.expression).expression;
+      } else {
+        break;
+      }
+    }
+    if (!x || !ts.isIdentifier(x)) return undefined;
+    const k = kindOf(x);
+    if ((k.kind === "local" || k.kind === "param") && k.decl) return origin(k.decl, depth + 1);
+    return undefined;
+  };
+  // The parameter of `node` a declaration holds a part of.
+  const origin = (d, depth) => {
+    if (depth > PARAM_ORIGIN_DEPTH) return undefined;
+    let decl = d;
+    while (decl && (ts.isBindingElement(decl) || ts.isObjectBindingPattern(decl) || ts.isArrayBindingPattern(decl))) {
+      decl = decl.parent;
+    }
+    if (!decl) return undefined;
+    if (ts.isParameter(decl)) {
+      if (decl.parent === node) return nameOf(decl);
+      const fn = decl.parent;
+      const call = fn?.parent;
+      if (call && ts.isCallExpression(call) && call.arguments.includes(fn)
+        && ts.isPropertyAccessExpression(bare(call.expression))) {
+        const method = bare(call.expression);
+        // A reduce callback's accumulator starts as the initial value, or
+        // as the first element when there is none.
+        if (REDUCE_METHODS.has(method.name.text) && fn.parameters[0] === decl && call.arguments.length > 1) {
+          return rootIn(call.arguments[1], depth);
+        }
+        return rootIn(method.expression, depth);
+      }
+      return undefined;
+    }
+    if (ts.isVariableDeclaration(decl)) {
+      const statement = decl.parent?.parent;
+      if (statement && ts.isForOfStatement(statement) && statement.initializer === decl.parent) {
+        return rootIn(statement.expression, depth);
+      }
+      return decl.initializer ? rootIn(decl.initializer, depth) : undefined;
+    }
+    return undefined;
+  };
+  for (const decl of localWrites) {
+    const name = origin(decl, 0);
+    if (name !== undefined) names.add(name);
+  }
+  return names;
 }
 
 /** Where V8's coverage starts a function: its `function` (or `async`)
@@ -477,21 +1989,40 @@ function topLevelWrites(sf, into) {
     const k = kindOf(r);
     if (k.kind === "state") into.add(k.id);
   };
+  // A project function's changes are its own facts. Any other function at
+  // module level may run later and is not followed as a function: an
+  // `export default` arrow or anonymous function, an object literal's
+  // method, a constructor, a callback handed at import. Its changes count
+  // as the module's (issue #99, Argus on PR #100's second review): a
+  // reader of what it changes reads changing state.
   const walk = (n) => {
-    if (isFunctionLike(n) || ts.isClassDeclaration(n) || ts.isClassExpression(n)) return;
+    if (functionIds.has(n)) return;
+    // A namespace (or an export of unknown kind) held, handed on or spread
+    // at module level (`const NS = o`, Argus's D3 on PR #100's second
+    // review): any of its module's exports may change through it, as when
+    // a function hands it on. A member read (`o.COUNTS`) is not.
+    if (ts.isIdentifier(n)) {
+      if (!isNameOnly(n) && !isTypePosition(n) && !ts.isNamespaceExport(n.parent)) {
+        const k = kindOf(n);
+        if (((k.kind === "namespace" && !namespaceRead(n)) || k.kind === "unknown") && k.symbol) {
+          wholesale.add(k.symbol);
+        }
+      }
+      return;
+    }
     if (ts.isBinaryExpression(n) && n.operatorToken.kind >= ts.SyntaxKind.FirstAssignment
       && n.operatorToken.kind <= ts.SyntaxKind.LastAssignment) note(n.left);
     if ((ts.isPrefixUnaryExpression(n) || ts.isPostfixUnaryExpression(n))
       && (n.operator === ts.SyntaxKind.PlusPlusToken || n.operator === ts.SyntaxKind.MinusMinusToken)) note(n.operand);
     if (ts.isDeleteExpression(n)) note(n.expression);
-    if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression) && MUTATING_METHODS.has(n.expression.name.text)) {
-      note(n.expression.expression);
+    if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression)) {
+      if (MUTATING_METHODS.has(n.expression.name.text)) note(n.expression.expression);
+      const full = ts.isIdentifier(n.expression.expression) ? `${n.expression.expression.text}.${n.expression.name.text}` : "";
+      if (MUTATING_FUNCTIONS.has(full) && n.arguments.length > 0) note(n.arguments[0]);
     }
     ts.forEachChild(n, walk);
   };
-  for (const s of sf.statements) {
-    if (!ts.isFunctionDeclaration(s) && !ts.isClassDeclaration(s)) walk(s);
-  }
+  for (const s of sf.statements) walk(s);
 }
 
 const out = [];
@@ -513,6 +2044,48 @@ for (const entry of functions) {
     startLines.set(key, f.id);
   }
 }
+// A module binding or a part of one handed to a project function that may
+// let it out is written by the hander (issue #99): the function returns
+// what is not a primitive (Momus on PR #100: `pick(TABLE.rows)` returning
+// its parameter), or it or a function it calls, directly or not, changes
+// a parameter, writes module state, makes or calls a project class, or
+// reaches a module outside the project.
+const mayChange = new Set();
+{
+  const callers = new Map();
+  for (const f of out) {
+    for (const c of f.calls) {
+      if (!callers.has(c)) callers.set(c, []);
+      callers.get(c).push(f.id);
+    }
+  }
+  const queue = out
+    .filter((f) => f.writes_state.length > 0 || f.mutated_params.length > 0 || f.classes.length > 0
+      || f.external.length > 0)
+    .map((f) => f.id);
+  for (const id of queue) mayChange.add(id);
+  for (let i = 0; i < queue.length; i++) {
+    for (const c of callers.get(queue[i]) ?? []) {
+      if (!mayChange.has(c)) {
+        mayChange.add(c);
+        queue.push(c);
+      }
+    }
+  }
+}
+const nodeById = new Map(functions.map((entry, i) => [out[i].id, entry.node]));
+// `each`: a callback of a standard method, whose result is followed there.
+const letsOut = (fn, how) => !nodeById.has(fn) || mayChange.has(fn)
+  || (how !== "each" && !returnsPrimitive(nodeById.get(fn)));
+for (const f of out) {
+  for (const [state, fn, how] of f.handed_state) {
+    if (letsOut(fn, how) && !f.writes_state.includes(state)) {
+      f.writes_state.push(state);
+      f.writes_state.sort();
+    }
+  }
+  delete f.handed_state;
+}
 const changed = new Set();
 for (const f of out) for (const s of f.writes_state) changed.add(s);
 const runsAt = {};
@@ -522,6 +2095,8 @@ for (const sf of program.getSourceFiles()) {
   const line = runsAtImport(sf);
   if (line !== undefined) runsAt[relOf(sf)] = line;
 }
+// After the module-level walk, which adds the namespaces it hands on.
+wholesaleStates(changed);
 for (const f of out) f.reads_changing_state = f.reads_state.filter((s) => changed.has(s));
 out.sort((a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : a.line - b.line));
 

@@ -27,7 +27,12 @@ that changed its arguments counts in `args_changed`.
 Last it times the original
 function (`_rustport_orig_<name>`, the same code as before) and the linked
 function on the recorded calls, each for about <seconds>. The answer is one
-JSON object on stdout; what the project prints goes to stderr.
+JSON object in `calls-report.json` in the working folder, which must not
+exist yet; rustport reads that file and never stdout (issue #99): the core
+runs in this process and could print a report of its own, but the partial
+core check leaves it no way to make a file. <calls.json> holds the
+original's answers, so it is removed as soon as it is read, before any
+project module or the core loads. What the project prints goes to stderr.
 """
 
 import dataclasses
@@ -42,6 +47,25 @@ import types
 SHOWN = 3
 I64_MIN = -(1 << 63)
 I64_MAX = (1 << 63) - 1
+
+# The report's file and what writes it, taken before any project code runs.
+REPORT = "calls-report.json"
+_OPEN, _WRITE, _CLOSE = os.open, os.write, os.close
+_REPORT_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+_DUMPS = json.dumps
+
+
+def write_report(out):
+    """`out` as JSON in REPORT. O_EXCL: a file already there (made by
+    anything that ran before) fails the comparison instead of being taken
+    as the report."""
+    data = memoryview((_DUMPS(out, sort_keys=True) + "\n").encode("utf-8"))
+    fd = _OPEN(REPORT, _REPORT_FLAGS, 0o644)
+    try:
+        while data:
+            data = data[_WRITE(fd, data):]
+    finally:
+        _CLOSE(fd)
 
 
 BUILTIN_KINDS = frozenset(id(k) for k in (bool, int, float, str, bytes, list, tuple, set,
@@ -351,11 +375,14 @@ def main(argv):
     copy = os.path.realpath(argv[1])
     with open(argv[2], encoding="utf-8") as handle:
         given = json.load(handle)
+    # It holds the original's answers: gone before any project module or
+    # the core loads (issue #99, Argus on PR #100). A failure ends the
+    # comparison with no report.
+    os.unlink(argv[2])
     recorded = given["calls"]
     seconds = float(argv[3])
-    # What the project prints while it loads or runs goes to stderr; stdout
-    # carries the answer only.
-    answer = sys.stdout
+    # What the project prints while it loads or runs goes to stderr; the
+    # answer goes to REPORT.
     sys.stdout = sys.stderr
     sys.path.insert(0, copy)
     out = {"python": ".".join(str(p) for p in sys.version_info[:3]), "functions": {}}
@@ -451,9 +478,7 @@ def main(argv):
                 "rounds": [original_rounds, linked_rounds],
             }
         out["functions"][key] = report
-    json.dump(out, answer, sort_keys=True)
-    answer.write("\n")
-    answer.flush()
+    write_report(out)
     return 0
 
 

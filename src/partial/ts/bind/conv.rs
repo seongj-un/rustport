@@ -416,6 +416,9 @@ unsafe fn plain_object(env: Env, v: Raw, expected: Option<sys::napi_ref>) -> Res
     }
 }
 
+/// Items an array conversion reserves before reading them.
+const MAX_RESERVED: usize = 4096;
+
 /// The items of an array whose prototype is `Array.prototype`, every
 /// index present (`i in xs`: a hole does not cross). An index is read as
 /// the original's `xs[i]` reads it (through a getter, once); a getter that
@@ -429,7 +432,10 @@ pub unsafe fn array_items(env: Env, v: Raw) -> Result<Vec<Raw>, Why> {
     plain_object(env, v, Some(intrinsics(env)?.array_prototype))?;
     let mut len = 0u32;
     ok(sys::napi_get_array_length(env, v, &mut len))?;
-    let mut items = Vec::with_capacity(len as usize);
+    // At most MAX_RESERVED items reserved up front: a holey array
+    // (`xs.length = 2 ** 32 - 1`) has a length but no items, and reserving
+    // its length (34 GB) aborts the process, which nothing catches.
+    let mut items = Vec::with_capacity((len as usize).min(MAX_RESERVED));
     for i in 0..len {
         let mut has = false;
         checked(env, sys::napi_has_element(env, v, i, &mut has))?;

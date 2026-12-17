@@ -166,7 +166,7 @@ pub struct Reason {
     /// `method_calls`, `async`, `generator`, `variadic`, `one_line`,
     /// `mutates_args`, `boundary`, `int_range`, `arg_types`,
     /// `return_types`, `returns_argument`, `returns_unchecked`,
-    /// `entry_script`, `unmeasured`, `bundle`.
+    /// `cost_unchecked`, `entry_script`, `unmeasured`, `bundle`.
     pub code: &'static str,
     pub detail: String,
 }
@@ -229,6 +229,27 @@ pub struct ArgTypes {
     pub combos: BTreeSet<String>,
 }
 
+/// The values the counted calls of one function passed and returned, and
+/// how many of them were properties of objects.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CrossingValues {
+    pub calls: u64,
+    pub values: u64,
+    pub fields: u64,
+    /// UTF-16 units of the strings and property names (issue #99).
+    pub units: u64,
+}
+
+/// The cost of one crossing, of each value that crosses it, of each
+/// object property and each string unit on top, by language.
+#[derive(Debug, Clone, Copy)]
+pub struct BoundaryCost {
+    pub call_seconds: f64,
+    pub value_seconds: f64,
+    pub field_seconds: f64,
+    pub unit_seconds: f64,
+}
+
 /// What the sample's cases showed: cProfile per (file, first line), the
 /// functions that saw an `int` beyond i64, the cases' wall time.
 #[derive(Debug, Clone, Default)]
@@ -264,6 +285,14 @@ pub struct Measured {
     /// Cases whose `ints` run left no record (timed out, failed): nothing
     /// the run checks is known, so no function is judged.
     pub ints_missing: Vec<String>,
+    /// Per function, the calls whose values were counted and the values
+    /// their arguments and results held (each item, field and key one):
+    /// what crosses the boundary, for its cost (TypeScript, issue #94).
+    pub values: BTreeMap<(String, u32), CrossingValues>,
+    /// The functions with a call whose values the run's limit left unknown
+    /// (TypeScript, issue #99): with no call counted in [`Self::values`],
+    /// their crossing cost is not known.
+    pub values_unchecked: BTreeSet<(String, u32)>,
     pub wall_s: f64,
     pub cases: usize,
     pub missing: Vec<String>,
@@ -985,7 +1014,12 @@ pub fn analyze(
         &callees,
         &keys,
         measured,
-        PY_BOUNDARY_SECONDS,
+        BoundaryCost {
+            call_seconds: PY_BOUNDARY_SECONDS,
+            value_seconds: 0.0,
+            field_seconds: 0.0,
+            unit_seconds: 0.0,
+        },
         records,
     )
 }
@@ -1091,14 +1125,16 @@ fn deferred_reasons(
 /// The judging every language shares, once each function has its own
 /// reasons: the reasons that spread to the callers, each candidate's
 /// bundle, the score from the profile (`keys[i]` is function `i`'s
-/// profile key; `boundary_seconds` one crossing's cost), the ranking.
+/// profile key; `cost`: a function's calls times one crossing's cost and,
+/// where its values were counted, times the cost of the values and object
+/// properties of an average counted call), the ranking.
 /// `callees[i]`: the functions `i` calls, by index into `judged`.
 pub fn finish(
     mut judged: Vec<Judged>,
     callees: &[Vec<usize>],
     keys: &[(String, u32)],
     measured: Option<Measured>,
-    boundary_seconds: f64,
+    cost: BoundaryCost,
     records: Records,
 ) -> Analysis {
     let n = judged.len();
@@ -1174,7 +1210,13 @@ pub fn finish(
     if let Some(m) = &measured {
         for (j, key) in judged.iter_mut().zip(keys) {
             let profile = m.profile.get(key).copied().unwrap_or_default();
-            let boundary = profile.calls as f64 * boundary_seconds;
+            let per_call = m.values.get(key).filter(|v| v.calls > 0).map_or(0.0, |v| {
+                (v.values as f64 * cost.value_seconds
+                    + v.fields as f64 * cost.field_seconds
+                    + v.units as f64 * cost.unit_seconds)
+                    / v.calls as f64
+            });
+            let boundary = profile.calls as f64 * (cost.call_seconds + per_call);
             j.profile = Some(profile);
             j.boundary_s = Some(boundary);
             j.score_s = Some(profile.total_s - boundary);

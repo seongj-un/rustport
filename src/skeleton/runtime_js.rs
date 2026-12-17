@@ -896,6 +896,65 @@ impl serde::Serialize for Object {
     }
 }
 
+// ----------------------------------------------------------------- NumKey
+
+/// A key of a `Map<number, T>` (`IndexMap<js::NumKey, T>`), compared as
+/// `Map` compares keys (SameValueZero): `-0` and `+0` are one key (`+0`,
+/// as `m.set(-0, v)` stores it), every `NaN` is one key, and every other
+/// number is its own key, integers past 2^53 included (nothing is rounded
+/// to an integer type). Make one with `js::NumKey::new(n)` (or `n.into()`)
+/// and read the number back with `.value()`; the map keeps insertion order,
+/// as `Map` does (`shift_remove` for `m.delete(k)`). In JSON a key is
+/// written as `String(n)`.
+#[derive(Debug, Clone, Copy)]
+pub struct NumKey(f64);
+
+impl NumKey {
+    /// The key of `n`: `-0` becomes `+0`, any `NaN` the one `NaN`.
+    pub fn new(n: f64) -> NumKey {
+        if n == 0.0 {
+            NumKey(0.0)
+        } else if n.is_nan() {
+            NumKey(f64::NAN)
+        } else {
+            NumKey(n)
+        }
+    }
+
+    /// The number (`+0` for a key made from `-0`).
+    pub fn value(self) -> f64 {
+        self.0
+    }
+}
+
+impl From<f64> for NumKey {
+    fn from(n: f64) -> NumKey {
+        NumKey::new(n)
+    }
+}
+
+// `new` leaves one bit pattern per SameValueZero class, so equal bits are
+// equal keys.
+impl PartialEq for NumKey {
+    fn eq(&self, other: &NumKey) -> bool {
+        self.0.to_bits() == other.0.to_bits()
+    }
+}
+
+impl Eq for NumKey {}
+
+impl std::hash::Hash for NumKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.to_bits().hash(state);
+    }
+}
+
+impl serde::Serialize for NumKey {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&number_to_string(self.0))
+    }
+}
+
 // ------------------------------------------------------------------- Date
 
 const MS_PER_DAY: f64 = 86_400_000.0;
@@ -1293,6 +1352,44 @@ pub fn exists(path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Number keys compare as `Map`'s SameValueZero and keep insertion
+    /// order: `-0` is `+0`, `NaN` is one key, integers past 2^53 stay
+    /// apart where the numbers do.
+    #[test]
+    fn number_keys_compare_as_map_does() {
+        let mut m: indexmap::IndexMap<NumKey, &str> = indexmap::IndexMap::new();
+        for (k, v) in [
+            (3.0, "three"),
+            (-0.0, "minus zero"),
+            (f64::NAN, "nan"),
+            (9007199254740994.0, "2^53+2"),
+            (1e300, "big"),
+            (-f64::INFINITY, "-inf"),
+        ] {
+            m.insert(NumKey::new(k), v);
+        }
+        m.insert(NumKey::new(0.0), "zero");
+        m.insert(NumKey::new(-f64::NAN), "nan again");
+        m.insert(NumKey::new(9007199254740992.0), "2^53");
+        let keys: Vec<f64> = m.keys().map(|k| k.value()).collect();
+        assert_eq!(keys.len(), 7);
+        assert_eq!(keys[0], 3.0);
+        assert_eq!(keys[1].to_bits(), 0.0f64.to_bits(), "+0, not -0");
+        assert!(keys[2].is_nan());
+        assert_eq!(keys[3], 9007199254740994.0);
+        assert_eq!(keys[4], 1e300);
+        assert_eq!(keys[5], f64::NEG_INFINITY);
+        assert_eq!(keys[6], 9007199254740992.0);
+        assert_eq!(m[&NumKey::new(0.0)], "zero");
+        assert_eq!(m[&NumKey::from(f64::NAN)], "nan again");
+        // 2^53 + 1 is the number 2^53 in JavaScript too.
+        assert_eq!(m[&NumKey::new(9007199254740993.0)], "2^53");
+        assert_eq!(
+            serde_json::to_string(&m).unwrap(),
+            "{\"3\":\"three\",\"0\":\"zero\",\"NaN\":\"nan again\",\"9007199254740994\":\"2^53+2\",\"1e+300\":\"big\",\"-Infinity\":\"-inf\",\"9007199254740992\":\"2^53\"}"
+        );
+    }
 
     #[test]
     fn errors_read_like_node() {

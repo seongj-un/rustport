@@ -51,6 +51,7 @@ pub fn build(
         build_rs_sha256: Some(bind::BUILD_RS_SHA256),
         // The TS plan has no record structs (stage 5A-ts).
         records: &[],
+        runtime: crate::crate_check::CoreRuntime::Js,
     };
     build_with(partial, &template, target_dir, isolation, check)
 }

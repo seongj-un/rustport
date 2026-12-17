@@ -162,7 +162,7 @@ fn shape_ok(shape: &Shape, depth: usize) -> bool {
                 && shape_ok(inner, depth + 1)
         }
         Shape::Array { item } => shape_ok(item, depth + 1),
-        Shape::Map { value } => shape_ok(value, depth + 1),
+        Shape::Map { value, .. } => shape_ok(value, depth + 1),
         Shape::Object { ts, rust, fields } => {
             js_ident(ts)
                 && core_path(rust)
