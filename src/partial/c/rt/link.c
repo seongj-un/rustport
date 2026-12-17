@@ -80,23 +80,50 @@ unsigned long long __rustport_now(void)
 }
 
 /* A copy the core writes into while the original writes the program's own
- * buffer (a new one per call: a recursive call makes its own). */
+ * buffer: one per call (a recursive call takes its own), the last one
+ * dropped kept for the thread's next call. A program that hands the same
+ * large buffer on every call (blockpack's 64 MiB unpack buffer, 90 calls)
+ * would otherwise map and fault in fresh pages each time, seconds in all
+ * against the case's time limit. The copy's size sits in front of it. */
+#define RUSTPORT_HEAD 16
+static __thread unsigned char *rustport_spare;
+static __thread __SIZE_TYPE__ rustport_spare_bytes;
+
 void *__rustport_copy(const void *p, __SIZE_TYPE__ bytes)
 {
-    void *copy;
+    unsigned char *block;
     if (bytes == 0 || p == NULL)
         return (void *)p;
-    copy = malloc(bytes);
-    if (copy == NULL)
-        abort();
-    memcpy(copy, p, bytes);
-    return copy;
+    if (rustport_spare != NULL && rustport_spare_bytes >= bytes) {
+        block = rustport_spare;
+        rustport_spare = NULL;
+    } else {
+        if (bytes > (__SIZE_TYPE__)-1 - RUSTPORT_HEAD)
+            abort();
+        block = malloc(RUSTPORT_HEAD + bytes);
+        if (block == NULL)
+            abort();
+        memcpy(block, &bytes, sizeof bytes);
+    }
+    memcpy(block + RUSTPORT_HEAD, p, bytes);
+    return block + RUSTPORT_HEAD;
 }
 
 void __rustport_drop(void *copy, const void *p)
 {
-    if (copy != p)
-        free(copy);
+    unsigned char *block;
+    __SIZE_TYPE__ bytes;
+    if (copy == p)
+        return;
+    block = (unsigned char *)copy - RUSTPORT_HEAD;
+    memcpy(&bytes, block, sizeof bytes);
+    if (rustport_spare == NULL || rustport_spare_bytes < bytes) {
+        free(rustport_spare);
+        rustport_spare = block;
+        rustport_spare_bytes = bytes;
+    } else {
+        free(block);
+    }
 }
 
 int __rustport_eq(const void *a, const void *b, __SIZE_TYPE__ bytes)
