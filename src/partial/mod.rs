@@ -162,6 +162,19 @@ pub struct FunctionFacts {
     /// lists above (Momus's second review of PR #97).
     #[serde(default)]
     pub made_unknown: Vec<String>,
+    /// Calls of what no static fact settles, (line, callee text): a
+    /// parameter or other local called by its bare name (`out(k)`, with a
+    /// default `print`), a call's result, an item or a lambda (`fs[0](k)`),
+    /// a name nothing binds. What they call is not known (Argus's third
+    /// review of PR #97).
+    #[serde(default)]
+    pub unknown_calls: Vec<(u32, String)>,
+    /// The project functions making the classes it makes runs (`Tally()`:
+    /// `__new__`, `__init__`, `__post_init__` of the class and its project
+    /// bases), by id; `*` when the bases were too many to walk (Argus's
+    /// third review of PR #97).
+    #[serde(default)]
+    pub makes: Vec<String>,
 }
 
 /// A parameter: `positional`, `keyword_only`, `var_positional` or

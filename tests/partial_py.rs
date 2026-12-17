@@ -2803,6 +2803,82 @@ fn facts_follow_made_names_and_attached_methods_of_2000_in_time() {
     );
 }
 
+/// The facts of Argus's third review of PR #97 on worst shapes, n = 2000
+/// and 4000 (4000 within three times 2000 plus a second): n functions,
+/// a thousand a file, each importing a module in its body and calling
+/// it, defining a
+/// helper and a lambda it calls (known), calling its parameter `out`
+/// whose default is the end of a chain of module-level names (`S1 = S0`,
+/// .., `S0 = print`, followed once a name), handing a project function to
+/// `map` (a call of it), calling an item (unknown) and raising its error
+/// class, the end of a chain of a thousand classes each deriving from
+/// the one before and defining `__init__` (`makes`: each class's bases
+/// walked once, at most 64). Each body is walked once for its definitions
+/// and once for its imports.
+#[test]
+fn facts_read_unknown_calls_defaults_and_local_imports_of_2000_in_time() {
+    let mut took = Vec::new();
+    for n in [2000usize, 4000] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        let per_file = 1000;
+        for k in 0..n / per_file {
+            let mut text = String::new();
+            if k == 0 {
+                text.push_str("S_start = print\n\n\n");
+            } else {
+                text.push_str(&format!(
+                    "from calls{} import S{} as S_start\n\n\n",
+                    k - 1,
+                    k * per_file - 1
+                ));
+            }
+            for i in k * per_file..(k + 1) * per_file {
+                let (before, base) = if i == k * per_file {
+                    ("S_start".to_string(), "Exception".to_string())
+                } else {
+                    (format!("S{}", i - 1), format!("E{}", i - 1))
+                };
+                text.push_str(&format!(
+                    "S{i} = {before}\n\n\nclass E{i}({base}):\n    def __init__(self, k):\n        super().__init__(k)\n\n\ndef g{i}(x):\n    return x\n\n\ndef f{i}(k: int, fs, out=S{i}) -> int:\n    import subprocess\n    def inner(v):\n        return v + {i}\n    twice = lambda v: v * 2\n    out(k)\n    if k < 0:\n        subprocess.run([])\n    if k < -1:\n        raise E{i}(k)\n    return inner(k) + twice(k) + list(map(g{i}, [k]))[0] + fs[0](k)\n\n\n"
+                ));
+            }
+            write(&src.join(format!("calls{k}.py")), &text);
+        }
+        let file = format!("calls{}.py", (n - 1) / per_file);
+        let last = n - 1;
+        let mut fastest = f64::MAX;
+        for _ in 0..2 {
+            let started = Instant::now();
+            let facts = rustport::partial::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+            let elapsed = started.elapsed();
+            assert!(elapsed.as_secs() < 60, "n={n}: {elapsed:?}");
+            let f = facts
+                .functions
+                .iter()
+                .find(|f| f.id == format!("{file}:f{last}"))
+                .unwrap_or_else(|| panic!("f{last}"));
+            assert!(f.builtins.contains(&"print".to_string()), "{f:?}");
+            assert!(f.external.contains(&"subprocess".to_string()), "{f:?}");
+            assert!(f.calls.contains(&format!("{file}:g{last}")), "{f:?}");
+            let unknown: Vec<&str> = f.unknown_calls.iter().map(|(_, c)| c.as_str()).collect();
+            assert_eq!(unknown, ["out", "fs[0]"], "{f:?}");
+            // The bases walked stop at 64 classes, the rest not known.
+            assert_eq!(f.makes.len(), 65, "{f:?}");
+            assert!(f.makes.contains(&format!("{file}:E{last}.__init__")));
+            assert!(f.makes.contains(&"*".to_string()), "{f:?}");
+            fastest = fastest.min(elapsed.as_secs_f64());
+        }
+        took.push(fastest);
+    }
+    assert!(
+        took[1] < 3.0 * took[0] + 1.0,
+        "n=2000 {:.2}s, n=4000 {:.2}s",
+        took[0],
+        took[1]
+    );
+}
+
 /// The record lookups (stage 5A-py2) on worst shapes, n = 2000 and 4000:
 /// `records` reads every struct of a module once (n records in one
 /// module), walks a chain of n records each holding the one before (the
