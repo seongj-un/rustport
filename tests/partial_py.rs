@@ -2723,6 +2723,80 @@ fn facts_follow_class_aliases_of_2000_in_time() {
     );
 }
 
+/// The facts of review round 2 of PR #97 on worst shapes, n = 2000 and
+/// 4000 (4000 within three times 2000 plus a second): a chain of n
+/// module-level names each made by a method of the one before, across
+/// files (`V0 = logging.getLogger(..)`, `V1 = V0.getChild(..)`, ..), each
+/// read by its own function, which reads logging through all of them
+/// without recursion; n classes each given `get` and `index` from outside
+/// (one name, n classes), n functions using `get` on an unknown object
+/// and n using `index` on a hinted one (the smaller side is walked). A
+/// thousand of each a file.
+#[test]
+fn facts_follow_made_names_and_attached_methods_of_2000_in_time() {
+    let mut took = Vec::new();
+    for n in [2000usize, 4000] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        let per_file = 1000;
+        for k in 0..n / per_file {
+            let mut text = String::from("import logging\n\n\n");
+            if k == 0 {
+                text.push_str("V_start = logging.getLogger(\"a\")\n\n\n");
+            } else {
+                text.push_str(&format!(
+                    "from made{} import V{} as V_start\n\n\n",
+                    k - 1,
+                    k * per_file - 1
+                ));
+            }
+            text.push_str("def log_get(self, k):\n    print(k)\n    return k\n\n\n");
+            for i in k * per_file..(k + 1) * per_file {
+                let before = if i == k * per_file {
+                    "V_start".to_string()
+                } else {
+                    format!("V{}", i - 1)
+                };
+                text.push_str(&format!(
+                    "V{i} = {before}.getChild(\"c\")\n\n\nclass C{i}:\n    base: int = 0\n\n\nsetattr(C{i}, \"get\", log_get)\nC{i}.index = log_get\n\n\ndef r{i}() -> int:\n    return len(V{i}.name)\n\n\ndef q{i}(t, rare: bool) -> int:\n    if rare:\n        return t.get(1)\n    return 0\n\n\ndef s{i}(t: C{i}) -> int:\n    return t.index(1)\n\n\n"
+                ));
+            }
+            write(&src.join(format!("made{k}.py")), &text);
+        }
+        let file = format!("made{}.py", (n - 1) / per_file);
+        let last = n - 1;
+        let mut fastest = f64::MAX;
+        for _ in 0..2 {
+            let started = Instant::now();
+            let facts = rustport::partial::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+            let elapsed = started.elapsed();
+            assert!(elapsed.as_secs() < 60, "n={n}: {elapsed:?}");
+            let function = |id: &str| {
+                facts
+                    .functions
+                    .iter()
+                    .find(|f| f.id == id)
+                    .unwrap_or_else(|| panic!("{id}"))
+            };
+            assert_eq!(facts.attached_methods, ["get", "index"]);
+            let r = function(&format!("{file}:r{last}"));
+            assert!(r.external.contains(&"logging".to_string()), "{r:?}");
+            assert!(r.made_unknown.is_empty(), "{r:?}");
+            let q = function(&format!("{file}:q{last}"));
+            assert_eq!(q.deferred.len(), 1, "{q:?}");
+            assert!(function(&format!("{file}:s{last}")).methods_unresolved);
+            fastest = fastest.min(elapsed.as_secs_f64());
+        }
+        took.push(fastest);
+    }
+    assert!(
+        took[1] < 3.0 * took[0] + 1.0,
+        "n=2000 {:.2}s, n=4000 {:.2}s",
+        took[0],
+        took[1]
+    );
+}
+
 /// The record lookups (stage 5A-py2) on worst shapes, n = 2000 and 4000:
 /// `records` reads every struct of a module once (n records in one
 /// module), walks a chain of n records each holding the one before (the
