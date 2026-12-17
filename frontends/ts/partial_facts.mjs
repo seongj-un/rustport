@@ -1445,6 +1445,29 @@ function writeRoot(expression) {
   }
 }
 
+/** The names a written target reaches through `eitherSide` where
+ * `writeRoot` stops (`(a ?? []).push(1)`, `(first ? a : b).n = 0`, issue
+ * #101), along what `writeRoot` follows; at most PARAM_ORIGIN_CHAIN steps. */
+function eitherSideRoots(expression) {
+  const found = [];
+  const stack = [expression];
+  for (let step = 0; step < PARAM_ORIGIN_CHAIN && stack.length > 0; step++) {
+    const e = stack.pop();
+    if (ts.isPropertyAccessExpression(e) || ts.isElementAccessExpression(e) || ts.isNonNullExpression(e)
+      || ts.isParenthesizedExpression(e) || ts.isAsExpression(e) || ts.isSatisfiesExpression(e)) {
+      stack.push(e.expression);
+    } else if (ts.isCallExpression(e) && ts.isPropertyAccessExpression(bare(e.expression))
+      && ELEMENT_METHODS.has(bare(e.expression).name.text) && containerMethod(bare(e.expression))) {
+      stack.push(bare(e.expression).expression);
+    } else if (eitherSide(e)) {
+      stack.push(...eitherSide(e));
+    } else if (ts.isIdentifier(e)) {
+      found.push(e);
+    }
+  }
+  return found;
+}
+
 /** Follows a part handed to a name: a `for .. of` variable gets its
  * elements; a read part bound to a local (`const h = T.f`, `h = T.f`,
  * `const { f } = T.g`) is that part. The binding itself bound to a name
@@ -1627,7 +1650,16 @@ function factsOf(entry) {
   // or a local holding a part of it.
   const written = (target) => {
     const r = writeRoot(target);
-    if (!r) return;
+    if (!r) {
+      // Either side of `??`, `||`, `&&` or `?:` (issue #101): a local or
+      // parameter there is written; module state there is judged by its
+      // use (a `?:` result is a write already).
+      for (const x of eitherSideRoots(target)) {
+        const k = kindOf(x);
+        if ((k.kind === "local" || k.kind === "param") && k.decl) localWrites.add(k.decl);
+      }
+      return;
+    }
     const k = kindOf(r);
     if (k.kind === "param" && paramDecls.has(k.decl)) mutatedParams.add(k.decl.name.text);
     else if (k.kind === "state") writesState.add(k.id);
@@ -1814,14 +1846,27 @@ function factsOf(entry) {
 }
 
 // How many locals a parameter is followed through (`const b = a; const c =
-// b`), and how many parts and method calls of one expression (`a.x[0]`):
-// each written declaration costs at most their product, so a function's
-// facts stay linear in its size.
+// b`), and how many steps a written target is followed through in place
+// (`(a ?? []).push(1)`). Each declaration and each expression it came from
+// is looked at once per function, so a function's facts stay linear in
+// its size.
 const PARAM_ORIGIN_DEPTH = 8;
 const PARAM_ORIGIN_CHAIN = 64;
 const REDUCE_METHODS = new Set(["reduce", "reduceRight"]);
 // Array methods that hand back the array they were called on.
 const RETURNS_RECEIVER = new Set(["sort", "reverse", "fill", "copyWithin"]);
+// Operators whose result is one of their sides (issue #101).
+const EITHER_SIDE = new Set([ts.SyntaxKind.QuestionQuestionToken, ts.SyntaxKind.BarBarToken,
+  ts.SyntaxKind.AmpersandAmpersandToken]);
+
+/** What an expression's result may be when it is one of its parts (issue
+ * #101): both sides of `??`, `||` and `&&`, both branches of `?:` (not its
+ * condition, which is only tested). */
+function eitherSide(e) {
+  if (ts.isBinaryExpression(e) && EITHER_SIDE.has(e.operatorToken.kind)) return [e.left, e.right];
+  if (ts.isConditionalExpression(e)) return [e.whenTrue, e.whenFalse];
+  return undefined;
+}
 
 /** Whether a method call makes a new value that shares nothing with what
  * it was called on: a method of a primitive (`arg.trim().split(..)`), or a
@@ -1857,34 +1902,43 @@ function freshStandardResult(call) {
  * parameter (`({ rows }) => rows.push(1)`), or `arguments`. A function
  * that changes its argument is left out (`mutates_args`), and so is one
  * that hands it module state. A local that may hold a copy (`a.slice()`)
- * still counts: failing closed costs nothing in the corpus. */
+ * still counts: failing closed costs nothing in the corpus. Either side of
+ * `??`, `||`, `&&` and either branch of `?:` may be the value (issue #101,
+ * `const elem = own ? node : node.parentNode`). */
 function paramsChangedThroughOtherNames(node, params, localWrites, builtins) {
   const names = new Set();
   if (builtins.has("arguments")) names.add("arguments");
   const nameOf = (parameter) => params[node.parameters.indexOf(parameter)]?.name;
-  // The parameter of `node` an expression's root holds a part of.
-  const rootIn = (e, depth) => {
-    let x = e;
-    for (let step = 0; step < PARAM_ORIGIN_CHAIN && x; step++) {
+  // The locals and parameters an expression's value may be (a part of):
+  // through parts, assertions, method calls other than a fresh standard
+  // result, and `eitherSide`. Each expression once.
+  const rootsMemo = new Map();
+  const rootsIn = (e) => {
+    let found = rootsMemo.get(e);
+    if (found) return found;
+    found = [];
+    rootsMemo.set(e, found);
+    const stack = [e];
+    while (stack.length > 0) {
+      const x = stack.pop();
       if (ts.isPropertyAccessExpression(x) || ts.isElementAccessExpression(x) || ts.isNonNullExpression(x)
         || ts.isParenthesizedExpression(x) || ts.isAsExpression(x) || ts.isSatisfiesExpression(x)
         || ts.isTypeAssertionExpression(x)) {
-        x = x.expression;
+        stack.push(x.expression);
       } else if (ts.isCallExpression(x) && ts.isPropertyAccessExpression(bare(x.expression))) {
-        if (freshStandardResult(x)) return undefined;
-        x = bare(x.expression).expression;
-      } else {
-        break;
+        if (!freshStandardResult(x)) stack.push(bare(x.expression).expression);
+      } else if (eitherSide(x)) {
+        stack.push(...eitherSide(x));
+      } else if (ts.isIdentifier(x)) {
+        const k = kindOf(x);
+        if ((k.kind === "local" || k.kind === "param") && k.decl) found.push(k.decl);
       }
     }
-    if (!x || !ts.isIdentifier(x)) return undefined;
-    const k = kindOf(x);
-    if ((k.kind === "local" || k.kind === "param") && k.decl) return origin(k.decl, depth + 1);
-    return undefined;
+    return found;
   };
-  // The parameter of `node` a declaration holds a part of.
-  const origin = (d, depth) => {
-    if (depth > PARAM_ORIGIN_DEPTH) return undefined;
+  // What a declaration holds a part of: the name of a parameter of `node`,
+  // or the expression its value came from.
+  const sourceOf = (d) => {
     let decl = d;
     while (decl && (ts.isBindingElement(decl) || ts.isObjectBindingPattern(decl) || ts.isArrayBindingPattern(decl))) {
       decl = decl.parent;
@@ -1900,24 +1954,41 @@ function paramsChangedThroughOtherNames(node, params, localWrites, builtins) {
         // A reduce callback's accumulator starts as the initial value, or
         // as the first element when there is none.
         if (REDUCE_METHODS.has(method.name.text) && fn.parameters[0] === decl && call.arguments.length > 1) {
-          return rootIn(call.arguments[1], depth);
+          return call.arguments[1];
         }
-        return rootIn(method.expression, depth);
+        return method.expression;
       }
       return undefined;
     }
     if (ts.isVariableDeclaration(decl)) {
       const statement = decl.parent?.parent;
       if (statement && ts.isForOfStatement(statement) && statement.initializer === decl.parent) {
-        return rootIn(statement.expression, depth);
+        return statement.expression;
       }
-      return decl.initializer ? rootIn(decl.initializer, depth) : undefined;
+      return decl.initializer;
     }
     return undefined;
   };
-  for (const decl of localWrites) {
-    const name = origin(decl, 0);
-    if (name !== undefined) names.add(name);
+  // From every written declaration at once, nearest first: each
+  // declaration once, at most PARAM_ORIGIN_DEPTH locals away.
+  const seen = new Set(localWrites);
+  let level = [...localWrites];
+  for (let depth = 0; depth <= PARAM_ORIGIN_DEPTH && level.length > 0; depth++) {
+    const next = [];
+    for (const decl of level) {
+      const source = sourceOf(decl);
+      if (typeof source === "string") {
+        names.add(source);
+      } else if (source) {
+        for (const d of rootsIn(source)) {
+          if (!seen.has(d)) {
+            seen.add(d);
+            next.push(d);
+          }
+        }
+      }
+    }
+    level = next;
   }
   return names;
 }

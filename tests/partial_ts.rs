@@ -1474,6 +1474,145 @@ export function g17(): number { return h17(T17); }
     }
 }
 
+/// Either side of `??`, `||` and `&&` and either branch of `?:` may be the
+/// value a function changes (issue #101, Momus's handed2 h3 to h5 on PR
+/// #100's third review): through a local (`const xs = a ?? []`, the
+/// corpus's `measureTextNode` with `own ? node : node.parentNode`), in
+/// place (`(a ?? []).push(1)`, `(first ? a : b).n = 0`) or as a callback's
+/// receiver. The condition of `?:` is only tested, and a count read through
+/// `??` changes nothing.
+#[test]
+fn ts_facts_take_a_parameter_changed_through_either_side() {
+    let core = r#"type Row = { n: number };
+type Node = { parentNode: Node | null; cache?: number };
+function h3(a?: number[]): number {
+  const xs = a ?? [];
+  xs.push(1);
+  return xs.length;
+}
+const T3 = [1, 2];
+export function g3(): number { return h3(T3); }
+function h4(a: number[] | undefined): number {
+  const xs = a || [];
+  xs.push(1);
+  return xs.length;
+}
+const T4 = [1, 2];
+export function g4(): number { return h4(T4); }
+function h5(a: number[], use: boolean): number {
+  const xs = use ? a : [];
+  xs.push(1);
+  return xs.length;
+}
+const T5 = [1, 2];
+export function g5(): number { return h5(T5, true); }
+function h6(a: number[], ok: boolean): number {
+  const xs = ok && a;
+  if (xs) xs.push(1);
+  return a.length;
+}
+const T6 = [1, 2];
+export function g6(): number { return h6(T6, true); }
+function h7(node: Node, own: boolean): number {
+  const elem = own ? node : node.parentNode;
+  if (elem) elem.cache = 1;
+  return 0;
+}
+const T7: Node = { parentNode: null };
+export function g7(): number { return h7(T7, true); }
+function h8(a: Row, b: Row, first: boolean): number {
+  const r = first ? a : b;
+  r.n = 0;
+  return 0;
+}
+const T8: Row = { n: 1 };
+export function g8(): number { return h8({ n: 2 }, T8, false); }
+function h9(a?: number[]): number {
+  (a ?? []).push(1);
+  return 0;
+}
+const T9 = [1, 2];
+export function g9(): number { return h9(T9); }
+function h10(a: Row, b: Row, first: boolean): number {
+  (first ? a : b).n = 0;
+  return 0;
+}
+const T10: Row = { n: 1 };
+export function g10(): number { return h10(T10, { n: 2 }, true); }
+function h11(a?: Row[]): number {
+  (a ?? []).forEach((r) => {
+    r.n = 0;
+  });
+  return 0;
+}
+const T11: Row[] = [{ n: 1 }];
+export function g11(): number { return h11(T11); }
+function h12(a: number[] | null, b: number[] | null): number {
+  const first = a ?? b;
+  const xs = first || [];
+  xs.push(1);
+  return xs.length;
+}
+const T12 = [1, 2];
+export function g12(): number { return h12(null, T12); }
+function c1(a: number[] | undefined): number {
+  const xs = a ? [0] : [];
+  xs.push(1);
+  return xs.length;
+}
+function c2(a?: number[]): number {
+  const n = (a ?? []).length;
+  return n + 1;
+}
+function c3(a: number[], ok: boolean): number {
+  const xs = ok ? [0] : [];
+  xs.push(a.length);
+  return xs.length;
+}
+const C = [1, 2];
+export function gc1(): number { return c1(C); }
+export function gc2(): number { return c2(C); }
+export function gc3(): number { return c3(C, true); }
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    write(&src.join("package.json"), "{\"type\": \"module\"}\n");
+    write(&src.join("core.ts"), core);
+    let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+    let function = |name: &str| {
+        let id = format!("core.ts:{name}");
+        facts
+            .facts
+            .functions
+            .iter()
+            .find(|f| f.id == id)
+            .unwrap_or_else(|| panic!("{id}"))
+    };
+    for (n, params) in [
+        ("3", &["a"][..]),
+        ("4", &["a"]),
+        ("5", &["a"]),
+        ("6", &["a", "ok"]),
+        ("7", &["node"]),
+        ("8", &["a", "b"]),
+        ("9", &["a"]),
+        ("10", &["a", "b"]),
+        ("11", &["a"]),
+        ("12", &["a", "b"]),
+    ] {
+        assert_eq!(function(&format!("h{n}")).mutated_params, params, "h{n}");
+        assert_eq!(
+            function(&format!("g{n}")).writes_state,
+            [format!("core.ts:T{n}")],
+            "g{n}"
+        );
+    }
+    for n in ["1", "2", "3"] {
+        assert!(function(&format!("c{n}")).mutated_params.is_empty(), "c{n}");
+        assert!(function(&format!("gc{n}")).writes_state.is_empty(), "gc{n}");
+    }
+}
+
 /// What `export default` hands out without a name (an arrow, an object
 /// literal; issue #99, Argus's D1 and N6 on PR #100's second review) is no
 /// project function or module binding the facts follow: calling it by
@@ -1922,6 +2061,91 @@ fn ts_facts_of_2000_object_arguments_read_in_time() {
     assert!(
         took[1] < 2.0 * control + 1.0,
         "n=4000 {:.2}s, handing a number {control:.2}s",
+        took[1]
+    );
+}
+
+/// A balanced `??` tree of `y{lo}` .. `y{hi - 1}`: wide but shallow, so no
+/// tree walk of the frontend or of TypeScript nests n deep.
+fn either_tree(lo: usize, hi: usize) -> String {
+    if hi - lo == 1 {
+        format!("y{lo}")
+    } else {
+        let mid = (lo + hi) / 2;
+        format!("({} ?? {})", either_tree(lo, mid), either_tree(mid, hi))
+    }
+}
+
+/// The worst shapes of following a parameter through either side of `??`,
+/// `||`, `&&` or `?:` (issue #101): one function whose n written locals
+/// each come from either of the two before it (`(c ? y1 : y0) ?? y1`, paths
+/// doubling with every local), one `??` tree of all n read by n more written
+/// locals, and n functions changing a parameter in place through `?:` and
+/// through a local made by `??`.
+fn either_side_shapes(src: &Path, n: usize) {
+    write(&src.join("package.json"), "{\"type\": \"module\"}\n");
+    let mut text = String::from(
+        "export function wide(p: number[], q: number[], c: boolean): number {\n  const y0 = p;\n  const y1 = c ? y0 : q;\n",
+    );
+    for i in 2..n {
+        text.push_str(&format!(
+            "  const y{i} = (c ? y{} : y{}) ?? y{};\n  y{i}.push({i});\n",
+            i - 1,
+            i - 2,
+            i - 1
+        ));
+    }
+    text.push_str(&format!("  const hub = {};\n", either_tree(0, n)));
+    for i in 0..n {
+        text.push_str(&format!("  const z{i} = hub || y{i};\n  z{i}.push({i});\n"));
+    }
+    text.push_str("  return 0;\n}\n");
+    for i in 0..n {
+        text.push_str(&format!(
+            "export function e{i}(a: number[], b: number[], d: number[] | null, k: boolean): number {{\n  (k ? a : b).push({i});\n  const xs = d ?? [];\n  xs.push(1);\n  return xs.length;\n}}\n"
+        ));
+    }
+    write(&src.join("core.ts"), &text);
+}
+
+/// The facts of `either_side_shapes`, n = 2000 and 4000, in linear time
+/// (4000 within three times 2000 plus a second), with what each shape must
+/// find.
+#[test]
+fn ts_facts_of_2000_either_sides_read_in_time() {
+    let mut took = Vec::new();
+    for n in [2000usize, 4000] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        either_side_shapes(&src, n);
+        let mut fastest = f64::MAX;
+        for _ in 0..2 {
+            let started = Instant::now();
+            let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+            let elapsed = started.elapsed().as_secs_f64();
+            assert!(elapsed < 60.0, "n={n}: {elapsed:.2}s");
+            let f = |id: &str| {
+                facts
+                    .facts
+                    .functions
+                    .iter()
+                    .find(|f| f.id == id)
+                    .unwrap_or_else(|| panic!("{id}"))
+            };
+            assert_eq!(f("core.ts:wide").mutated_params, ["p", "q"]);
+            assert_eq!(f("core.ts:e0").mutated_params, ["a", "b", "d"]);
+            assert_eq!(
+                f(&format!("core.ts:e{}", n - 1)).mutated_params,
+                ["a", "b", "d"]
+            );
+            fastest = fastest.min(elapsed);
+        }
+        took.push(fastest);
+    }
+    assert!(
+        took[1] < 3.0 * took[0] + 1.0,
+        "n=2000 {:.2}s, n=4000 {:.2}s",
+        took[0],
         took[1]
     );
 }
