@@ -15,6 +15,7 @@ pub mod link;
 pub mod profile;
 pub mod shape;
 pub mod suggest;
+pub mod uses;
 
 use std::collections::BTreeSet;
 use std::path::Path;

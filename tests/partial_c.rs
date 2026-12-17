@@ -450,9 +450,11 @@ fn chain_shapes(dir: &Path, n: usize) {
                 i + 1
             ));
         }
+        // The only body that shows `n` is the length of `p`: every caller
+        // up the chain learns it from the next.
         if k + 1 == files {
             text.push_str(&format!(
-                "int f{n}(const unsigned char *p, size_t n)\n{{\n    return (int)n + p[0];\n}}\n"
+                "int f{n}(const unsigned char *p, size_t n)\n{{\n    return n ? p[n - 1] : 0;\n}}\n"
             ));
         }
         if k == 0 {
@@ -490,6 +492,46 @@ fn c_facts_of_a_chain_of_2000_read_in_time() {
         assert_eq!(one.safety.buffer_copies, 1);
         assert!(one.safety.pointer_arith >= 1);
         assert!(!one.globals.is_empty());
+        // Lengths followed from the last body to the first caller.
+        for name in ["entry", "f0", &format!("f{}", PER_FILE), &format!("f{n}")] {
+            let p = &f(name).params[0];
+            assert!(p.length && !p.string && !p.writable, "{name}: {p:?}");
+        }
+    });
+}
+
+/// One function of n locals, each bound to the one before: the first
+/// stands for a string parameter, the second for a pointer with a length.
+fn alias_shapes(dir: &Path, n: usize) {
+    let mut text = String::from(
+        "#include <stddef.h>\n\nint walk(const char *s, const unsigned char *p, size_t len)\n{\n    const char *a0 = s;\n    const unsigned char *b0 = p;\n    int k = 0;\n",
+    );
+    for i in 1..n {
+        text.push_str(&format!(
+            "    const char *a{i} = a{};\n    const unsigned char *b{i} = b{};\n",
+            i - 1,
+            i - 1
+        ));
+    }
+    text.push_str(&format!(
+        "    while (*a{last})\n        k += *a{last}++;\n    for (size_t i = 0; i < len; i++)\n        k += b{last}[i];\n    return k;\n}}\n",
+        last = n - 1
+    ));
+    write(&dir.join("src/alias.c"), &text);
+}
+
+/// What a chain of n locals stands for, read in linear time.
+#[test]
+fn c_uses_through_2000_locals_read_in_time() {
+    in_linear_time("uses", alias_shapes, |dir, _| {
+        let (_, facts, _) =
+            rustport::partial::c::suggest::read_c(dir, Some(rustport::lang::Lang::C), false)
+                .unwrap_or_else(|e| panic!("{e:?}"));
+        let walk = &facts.functions[0];
+        assert_eq!(walk.name, "walk");
+        assert!(walk.params[0].string, "{:?}", walk.params);
+        assert!(walk.params[1].length, "{:?}", walk.params);
+        assert!(!walk.params[1].string, "{:?}", walk.params);
     });
 }
 

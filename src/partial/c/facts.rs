@@ -14,6 +14,7 @@ use serde_json::Value;
 
 use crate::frontend_c::build::{Unit, module_of};
 use crate::frontend_c::clang;
+use crate::partial::c::uses::{self, Uses};
 use crate::partial::suggest::SafetyCounts;
 
 /// What [`facts`] found.
@@ -69,13 +70,30 @@ pub struct CFunction {
     pub file_type: bool,
     pub safety: SafetyCounts,
     pub loop_depth: u32,
+    /// A pointer parameter's next is its length when a project function
+    /// has one there: (the pointer's index, the callee's id, the argument
+    /// index); [`facts`] follows them.
+    #[serde(skip)]
+    pub length_if: Vec<(usize, String, usize)>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+/// One parameter, and how the body uses it ([`crate::partial::c::uses`]).
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct CParamFacts {
     pub name: String,
     /// As clang spells it (`const unsigned char *`).
     pub c_type: String,
+    /// A pointer the function may write through (its items are not
+    /// `const`).
+    pub writable: bool,
+    /// The body reads it as a NUL-terminated string.
+    pub string: bool,
+    /// The next parameter is its length (the body uses it as one, or hands
+    /// both to a project function that does).
+    pub length: bool,
+    /// The body reads what it points to (a value read, a compound
+    /// assignment, `++`/`--`).
+    pub reads_through: bool,
 }
 
 /// Functions that copy or fill buffers.
@@ -182,7 +200,44 @@ pub fn facts(units: &[Unit], sources: &BTreeMap<String, String>, c_files: &[Stri
         }
         out.units.push(here);
     }
+    follow_lengths(&mut out.functions);
     out
+}
+
+/// A pointer's next parameter is its length when the function hands both
+/// to a project function's pointer and length (`rle_encode(src, src_len,
+/// ..)`): from the lengths each body shows, one walk along the waiting
+/// callers, so a chain of n functions is n steps.
+fn follow_lengths(functions: &mut [CFunction]) {
+    let index: BTreeMap<String, usize> = functions
+        .iter()
+        .enumerate()
+        .map(|(i, f)| (f.id.clone(), i))
+        .collect();
+    let mut waiting: BTreeMap<(usize, usize), Vec<(usize, usize)>> = BTreeMap::new();
+    let mut queue: Vec<(usize, usize)> = Vec::new();
+    for (fi, f) in functions.iter().enumerate() {
+        for (i, p) in f.params.iter().enumerate() {
+            if p.length {
+                queue.push((fi, i));
+            }
+        }
+        for (i, callee, k) in &f.length_if {
+            if let Some(&ci) = index.get(callee) {
+                waiting.entry((ci, *k)).or_default().push((fi, *i));
+            }
+        }
+    }
+    while let Some(done) = queue.pop() {
+        for (fi, i) in waiting.remove(&done).unwrap_or_default() {
+            if let Some(p) = functions[fi].params.get_mut(i)
+                && !p.length
+            {
+                p.length = true;
+                queue.push((fi, i));
+            }
+        }
+    }
 }
 
 struct Place {
@@ -499,12 +554,21 @@ fn function(
         .trim()
         .to_string();
     let mut params = Vec::new();
+    let mut shapes = Vec::new();
     let mut locals: BTreeSet<&str> = BTreeSet::new();
     for child in clang::children(node) {
         if clang::kind(child) == "ParmVarDecl" {
+            let plain = plain_type(child);
             params.push(CParamFacts {
                 name: clang::name(child).unwrap_or("").to_string(),
                 c_type: type_text(child).to_string(),
+                writable: uses::writable(plain),
+                ..CParamFacts::default()
+            });
+            shapes.push(uses::Param {
+                id: node_id(child).unwrap_or(""),
+                pointer: is_pointer_type(plain),
+                pointee: uses::pointee(plain),
             });
             if let Some(id) = node_id(child) {
                 locals.insert(id);
@@ -533,15 +597,18 @@ fn function(
         file_type: mentions_file(plain_type(node)) || mentions_file(type_text(node)),
         safety: SafetyCounts::default(),
         loop_depth: 0,
+        length_if: Vec::new(),
     };
     let mut calls: BTreeSet<String> = BTreeSet::new();
     let mut statics: BTreeSet<&str> = BTreeSet::new();
+    let mut param_uses = Uses::new(defined);
     let mut stack: Vec<(&Value, u32)> = clang::children(node)
         .iter()
         .filter(|c| clang::kind(c) == "CompoundStmt")
         .map(|c| (c, 0))
         .collect();
     while let Some((n, depth)) = stack.pop() {
+        param_uses.visit(n);
         let kind = clang::kind(n);
         if mentions_file(plain_type(n)) {
             f.file_type = true;
@@ -654,6 +721,21 @@ fn function(
         }
     }
     f.calls = calls.into_iter().collect();
+    let found = param_uses.finish(&shapes);
+    for (i, u) in found.into_iter().enumerate() {
+        let Some(p) = f.params.get_mut(i) else {
+            break;
+        };
+        p.string = u.string;
+        p.reads_through = u.reads_through;
+        p.length = u.length;
+        for (callee, k) in u.length_if {
+            if let Some(file) = resolve(&callee, &f.file, defined) {
+                f.length_if
+                    .push((i, format!("{}:{callee}", module_of(&file, c_files)), k));
+            }
+        }
+    }
     f
 }
 
