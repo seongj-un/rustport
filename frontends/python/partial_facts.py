@@ -1012,13 +1012,21 @@ class Facts:
         (`LOG = logging.getLogger(..)`): (outside modules, builtins,
         project functions, unknown, the module-level names they use). A
         method of another call's result or of a literal is that call's or
-        a builtin value's; a callee that is none of an outside module's, a
-        builtin, a project function, class or module-level name is
-        unknown (a lambda called, a name a star import brought)."""
+        a builtin value's; so is one of a name a comprehension or `:=` in
+        the value binds (an item of what the value's own calls made). A
+        callee that is none of an outside module's, a builtin, a project
+        function, class or module-level name is unknown (a lambda called,
+        a lambda's parameter, a name a star import brought)."""
         module = self.modules.get(rel)
         external, builtins_used, calls, deps = set(), set(), set(), set()
         unknown = False
         for value in module.values.get(name, ()) if module is not None else ():
+            items = set()
+            for node in ast.walk(value):
+                if isinstance(node, ast.comprehension):
+                    items.update(stored_names(node.target))
+                elif isinstance(node, ast.NamedExpr):
+                    items.update(stored_names(node.target))
             for node in ast.walk(value):
                 if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
                     found, _ = self.resolve_chain(module, node.id, [])
@@ -1035,6 +1043,8 @@ class Facts:
                     continue
                 if not isinstance(root, ast.Name):
                     unknown = True
+                    continue
+                if root.id in items and root is not node.func:
                     continue
                 chain = dotted_chain(node.func)
                 attrs = chain[1] if chain is not None else []

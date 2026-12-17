@@ -939,13 +939,17 @@ fn suggest_counts_methods_put_on_a_class_from_outside() {
 /// `warn` first): logging is I/O (`warn`, through another name `alias`,
 /// imported into another module `note`), a project function's call is in
 /// the bundle (`conf`: `build` prints), a callee nothing settles leaves
-/// it out (`shout`), and a pure module's object stays (`words`).
+/// it out (`shout`), and a pure module's object stays (`words`), as does
+/// a tuple whose items a comprehension made from a literal's (`cols`:
+/// `c.strip()` is a method of an item, not an unknown callee).
 #[test]
 fn suggest_counts_what_made_a_module_level_name() {
     let dir = tempfile::tempdir().unwrap();
     let logs = concat!(
         "import logging\nimport re\n\n",
-        "LOG = logging.getLogger(\"gaps\")\nWORD = re.compile(r\"\\w+\")\nSHOUT = (lambda: print)()\nALIAS = LOG\n\n\n",
+        "LOG = logging.getLogger(\"gaps\")\nWORD = re.compile(r\"\\w+\")\nSHOUT = (lambda: print)()\nALIAS = LOG\n",
+        "COLS = tuple(c.strip() for c in \"a, b\".split(\",\"))\n\n\n",
+        "def cols(k: int) -> int:\n    return len(COLS) + k\n\n\n",
         "def build():\n    print(\"build\")\n    return {\"a\": 1}\n\n\n",
         "CONF = build()\n\n\n",
         "def warn(n: int) -> int:\n    if n > 100:\n        LOG.warning(\"big %d\", n)\n    return n\n\n\n",
@@ -956,9 +960,9 @@ fn suggest_counts_what_made_a_module_level_name() {
     );
     let other = "from logs import LOG\n\n\ndef note(n: int) -> int:\n    if n > 100:\n        LOG.info(\"n\")\n    return n\n";
     let main = concat!(
-        "import sys\n\nfrom logs import alias, conf, shout, warn, words\nfrom other import note\n\n",
+        "import sys\n\nfrom logs import alias, cols, conf, shout, warn, words\nfrom other import note\n\n",
         "if __name__ == \"__main__\":\n    n = int(sys.argv[1])\n",
-        "    print(warn(n), alias(n), words(\"a b\"), shout(n), conf(\"a\"), note(n))\n",
+        "    print(warn(n), alias(n), words(\"a b\"), shout(n), conf(\"a\"), note(n), cols(n))\n",
     );
     let sample = py_sample(
         dir.path(),
@@ -979,6 +983,8 @@ fn suggest_counts_what_made_a_module_level_name() {
     assert!(codes(conf).contains(&"bundle".to_string()), "{conf}");
     let words = entry(&report, "logs.py:words");
     assert!(codes(words).is_empty(), "{words}");
+    let cols = entry(&report, "logs.py:cols");
+    assert!(codes(cols).is_empty(), "{cols}");
 }
 
 /// A case whose recording run leaves no record (it ends with
