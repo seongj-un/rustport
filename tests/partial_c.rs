@@ -283,7 +283,7 @@ fn a_c_core_that_forges_or_reads_answers_is_refused() {
 
 const EDGE_H: &str = "#ifndef EDGE_H\n#define EDGE_H\n#include <stddef.h>\nlong sum_some(const unsigned char *buf, size_t len, int take);\nsize_t copy_upper(const unsigned char *src, size_t src_len, unsigned char *dst, size_t dst_size);\n#endif\n";
 
-const EDGE_C: &str = "#include \"edge.h\"\n\nlong sum_some(const unsigned char *buf, size_t len, int take)\n{\n    long s = 0;\n    for (size_t i = 0; i < len && i < (size_t)take; i++)\n        s += buf[i];\n    return s;\n}\n\nsize_t copy_upper(const unsigned char *src, size_t src_len, unsigned char *dst, size_t dst_size)\n{\n    if (dst_size < src_len)\n        return (size_t)-1;\n    for (size_t i = 0; i < src_len; i++)\n        dst[i] = src[i] >= 'a' && src[i] <= 'z' ? (unsigned char)(src[i] - 32) : src[i];\n    return src_len;\n}\n";
+const EDGE_C: &str = "#include \"edge.h\"\n\nlong sum_some(const unsigned char *buf, size_t len, int take)\n{\n    long s = 0;\n    for (size_t i = 0; i < len && i < (size_t)take; i++)\n        s += buf[i];\n    return s;\n}\n\nsize_t copy_upper(const unsigned char *src, size_t src_len, unsigned char *dst, size_t dst_size)\n{\n    if (dst_size < src_len)\n        return (size_t)-1;\n    for (size_t i = 0; i < src_len && i < dst_size; i++)\n        dst[i] = src[i] >= 'a' && src[i] <= 'z' ? (unsigned char)(src[i] - 32) : src[i];\n    return src_len;\n}\n";
 
 /// Calls the bind refuses (a null pointer with items, a length past the
 /// largest slice whose end is still an address), one it takes (a null
@@ -542,7 +542,7 @@ fn boundary_shapes(dir: &Path, n: usize) {
         let mut text = String::from("#include <stddef.h>\n\n");
         for i in k * PER_FILE..((k + 1) * PER_FILE).min(n) {
             text.push_str(&format!(
-                "struct s{i} {{\n    int a;\n    unsigned char b;\n}};\n\nint h{i}(struct s{i} v, const unsigned char *p, size_t len, int *out)\n{{\n    *out = v.a + (int)len;\n    return v.b + (len ? p[0] : 0);\n}}\n\n"
+                "struct s{i} {{\n    int a;\n    unsigned char b;\n}};\n\nint h{i}(struct s{i} v, const unsigned char *p, size_t len, int *out)\n{{\n    *out = v.a + (int)len;\n    return v.b + (len ? p[len - 1] : 0);\n}}\n\n"
             ));
         }
         write(&dir.join(format!("src/shapes{k}.c")), &text);

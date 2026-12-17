@@ -101,13 +101,16 @@ pub fn boundaries(
             (Some(_), None, _) | (Some(_), _, None) => {
                 Err("프로그램에서 이 함수의 정의를 찾지 못했습니다".to_string())
             }
-            (Some(signature), Some(function), Some(facts)) => {
-                let c_types: Vec<String> = facts.params.iter().map(|p| p.c_type.clone()).collect();
-                reader
-                    .boundary(function, &c_types, &facts.returns, signature, &slot.module)
-                    .map(|b| (signature.clone(), slot.module.clone(), b))
-                    .map_err(|why| format!("경계를 넘을 수 없는 타입입니다: {why}"))
-            }
+            (Some(signature), Some(function), Some(facts)) => reader
+                .boundary(
+                    function,
+                    &facts.params,
+                    &facts.returns,
+                    signature,
+                    &slot.module,
+                )
+                .map(|b| (signature.clone(), slot.module.clone(), b))
+                .map_err(|why| format!("경계를 넘을 수 없는 타입입니다: {why}")),
         };
         out.insert(id, found);
     }

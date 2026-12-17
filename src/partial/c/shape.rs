@@ -25,6 +25,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::ir::{self, Item, Program, Type};
 use crate::partial::bind_py::CORE_LIB;
+use crate::partial::c::facts::CParamFacts;
+use crate::partial::c::uses;
 
 /// A C number or `bool` as the ABI passes it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -474,37 +476,74 @@ pub struct Reader<'a> {
     pub core_structs: &'a BTreeMap<String, Vec<(String, FieldList)>>,
 }
 
+/// What the body shows about a pointer parameter ([`crate::partial::c::uses`]).
+struct PointerUse<'a> {
+    /// The next parameter is an integer named like a length.
+    next_is_len: bool,
+    /// The body uses it as this pointer's length.
+    length: bool,
+    next_name: &'a str,
+    /// The body reads the pointer as a NUL-terminated string.
+    string: bool,
+}
+
+/// Why the parameter after a pointer is not taken as its length.
+fn unproven_length(next: &str) -> String {
+    format!(
+        "다음 매개변수 {next}을 본문이 이 포인터의 길이로 쓰는지 확인하지 못했습니다(첨자 상한 i < n, 끝 포인터 p + n, memcpy·memset 류의 크기, 길이를 받는 프로젝트 함수에 함께 넘김). 이름만으로는 단위(비트, 바이트, 횟수)를 알 수 없고, 버퍼보다 긴 슬라이스는 그 끝을 넘어 읽고 씁니다"
+    )
+}
+
+/// A name that may count bytes (`nbytes`, `size`, `buf_size`): after a
+/// pointer to wider items its unit is not clear from the name.
+fn byte_unit(next: &str) -> bool {
+    let name = next.to_ascii_lowercase();
+    name.contains("byte") || name.contains("size")
+}
+
+/// A pointer spelled `char` (not `unsigned char`, `uint8_t`, `int8_t` or
+/// `signed char`): only it may be a string.
+fn plain_char(c_type: &str) -> bool {
+    uses::pointee(c_type) == "char"
+}
+
 impl Reader<'_> {
-    /// `f` (its IR), `c_types`: each parameter's C spelling and
+    /// `f` (its IR), `c_params`: each parameter's C spelling and uses and
     /// `c_return` the return's, from the facts; `signature`: the rules'
     /// Rust signature; `rust_module`: the core module the function is in.
     pub fn boundary(
         &self,
         f: &ir::Function,
-        c_types: &[String],
+        c_params: &[CParamFacts],
         c_return: &str,
         signature: &str,
         rust_module: &str,
     ) -> Result<Boundary, String> {
         let (rust_params, rust_ret) =
             signature_types(signature).ok_or("규칙의 시그니처를 읽지 못했습니다")?;
-        if rust_params.len() != f.params.len() || c_types.len() != f.params.len() {
+        if rust_params.len() != f.params.len() || c_params.len() != f.params.len() {
             return Err("규칙의 시그니처와 C 매개변수의 수가 다릅니다".into());
         }
         let mut structs: Vec<CStruct> = Vec::new();
         let mut params = Vec::new();
         for (i, (p, rust)) in f.params.iter().zip(&rust_params).enumerate() {
-            let next_is_len =
-                f.params.get(i + 1).is_some_and(|n| {
-                    matches!(n.ty, Type::CInt { .. }) && ir::is_length_name(&n.name)
-                }) && !p.deref_only;
+            let next = f.params.get(i + 1);
+            let next_is_len = next
+                .is_some_and(|n| matches!(n.ty, Type::CInt { .. }) && ir::is_length_name(&n.name))
+                && !p.deref_only;
+            let uses = PointerUse {
+                next_is_len,
+                length: c_params[i].length,
+                next_name: next.map_or("", |n| n.name.as_str()),
+                string: c_params[i].string,
+            };
             let pass = self
                 .param(
                     &p.ty,
                     rust,
-                    next_is_len,
+                    &uses,
                     rust_module,
-                    &c_types[i],
+                    &c_params[i].c_type,
                     &mut structs,
                 )
                 .map_err(|why| format!("매개변수 {}: {why}", p.name))?;
@@ -552,11 +591,25 @@ impl Reader<'_> {
         &self,
         ty: &Type,
         rust: &str,
-        next_is_len: bool,
+        uses: &PointerUse,
         rust_module: &str,
         c_type: &str,
         structs: &mut Vec<CStruct>,
     ) -> Result<CPass, String> {
+        // A slice's length must be one by the body, in items.
+        let length = |c: Scalar| -> Result<(), String> {
+            if !uses.length {
+                return Err(unproven_length(uses.next_name));
+            }
+            if c.size() > 1 && byte_unit(uses.next_name) {
+                return Err(format!(
+                    "원소가 {}바이트인 포인터 뒤의 {}은 바이트 수일 수 있어 원소 수와 단위가 다를 수 있습니다",
+                    c.size(),
+                    uses.next_name
+                ));
+            }
+            Ok(())
+        };
         if let (Some(c), Some(core)) = (scalar_of(ty), Scalar::from_rust(rust)) {
             return if c.converts_to(core) {
                 Ok(CPass::Value { c, core })
@@ -579,18 +632,21 @@ impl Reader<'_> {
                 if !c.converts_to(core) || !*const_target {
                     return Err("배열의 타입이 맞지 않습니다".into());
                 }
-                return Ok(if next_is_len {
-                    CPass::Slice {
+                return if uses.next_is_len {
+                    length(c)?;
+                    Ok(CPass::Slice {
                         c,
                         core,
                         len: 0,
                         mutable: false,
-                    }
+                    })
+                } else if c.size() == 1 && plain_char(c_type) && uses.string {
+                    Ok(CPass::Str)
                 } else if c.size() == 1 {
-                    CPass::Str
+                    Err("길이 매개변수가 없는 바이트 포인터입니다. unsigned char·uint8_t·int8_t·signed char 포인터와, 문자열로 쓴다는 근거(NUL과 비교, NUL까지 도는 반복, strlen·strcmp 류에 넘김)가 없는 char 포인터는 버퍼 끝을 알 수 없어 넘기지 않습니다".into())
                 } else {
-                    return Err("길이 매개변수가 뒤따르지 않는 배열".into());
-                });
+                    Err("길이 매개변수가 뒤따르지 않는 배열".into())
+                };
             }
             if let Some(elem) = inner("&mut[").and_then(|r| r.strip_suffix(']')) {
                 let c = scalar_of(target).ok_or("숫자가 아닌 배열(구조체 배열 등)")?;
@@ -598,9 +654,10 @@ impl Reader<'_> {
                 if c == Scalar::Bool {
                     return Err("bool 배열(C의 바이트가 0·1이 아닐 수 있음)".into());
                 }
-                if !c.converts_to(core) || !next_is_len {
+                if !c.converts_to(core) || !uses.next_is_len {
                     return Err("배열의 타입이나 길이가 맞지 않습니다".into());
                 }
+                length(c)?;
                 return Ok(CPass::Slice {
                     c,
                     core,

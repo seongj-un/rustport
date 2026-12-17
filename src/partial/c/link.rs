@@ -176,11 +176,8 @@ fn type_asserts(plan: &CPlan, f: &CBoundFn, ret: Option<&str>) -> String {
             CPass::Slice { c, .. } | CPass::Ref { c, .. } => {
                 out.push_str(&type_assert(&format!("*{a}"), c_types_of(*c), &p.name));
             }
-            CPass::Str => out.push_str(&type_assert(
-                &format!("*{a}"),
-                &["char", "signed char", "unsigned char"],
-                &p.name,
-            )),
+            // Only a `char` pointer is a string (shape.rs).
+            CPass::Str => out.push_str(&type_assert(&format!("*{a}"), &["char"], &p.name)),
             CPass::Struct { index } => out.push_str(&type_assert(&a, &[&spelled(*index)], &p.name)),
             CPass::StructRef { index } => {
                 out.push_str(&type_assert(&format!("*{a}"), &[&spelled(*index)], &p.name));
