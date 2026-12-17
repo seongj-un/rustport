@@ -2006,9 +2006,12 @@ function interfaceItem(node) {
 }
 
 function errorChain(node) {
-  const symbol = checker.getSymbolAtLocation(node.name);
-  let type = checker.getDeclaredTypeOfSymbol(symbol);
-  const chain = [node.name.text];
+  // An unnamed default class (`export default class {..}`, issue #101) has
+  // no name to ask the checker about; its declaration gives the same type.
+  let type = node.name
+    ? checker.getDeclaredTypeOfSymbol(checker.getSymbolAtLocation(node.name))
+    : checker.getTypeAtLocation(node);
+  const chain = [node.name?.text ?? "default"];
   for (let i = 0; i < 32; i++) {
     const base = checker.getBaseTypes(type)?.[0];
     if (base === undefined) return [];
@@ -2189,7 +2192,9 @@ function moduleOf(rel) {
         continue;
       }
       if (hasModifier(statement, ts.SyntaxKind.DefaultKeyword)) markUnsupported(statement, "export default");
-      module.items.push(functionOf(statement, statement.name.text, isExported(statement), undefined, true));
+      // `export default function () {..}` has no name (issue #101): it is
+      // `default`, as the class beside it.
+      module.items.push(functionOf(statement, statement.name?.text ?? "default", isExported(statement), undefined, true));
     } else if (ts.isVariableStatement(statement)) {
       const isConst = (statement.declarationList.flags & ts.NodeFlags.Const) !== 0;
       for (const decl of statement.declarationList.declarations) {

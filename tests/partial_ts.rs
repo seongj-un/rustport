@@ -1613,6 +1613,92 @@ export function gc3(): number { return c3(C, true); }
     }
 }
 
+/// `suggest` on a project with an unnamed default function and class
+/// (issue #101, Argus's note 2 on PR #100's third review): the extractor no
+/// longer stops it, and the facts' rule for such an export (no project
+/// function or class, its whole module) decides. Calling the default
+/// function by name or through the namespace, or making the default class,
+/// writes `<module>:*`; reading an export of that module, or what the
+/// default changes, reads changing state; a pure function stays a
+/// candidate.
+#[test]
+fn ts_suggest_takes_an_unnamed_default_function_or_class_as_its_whole_module() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("anon");
+    let src = project.join("src");
+    write(&src.join("package.json"), "{\"type\": \"module\"}\n");
+    write(
+        &src.join("other.ts"),
+        r#"const LOG: number[] = [];
+export const COUNTS: number[] = [0, 0];
+export default function (s: number): void {
+  LOG.push(s);
+  COUNTS[0] += 1;
+}
+export function logged(): number {
+  return LOG.length;
+}
+"#,
+    );
+    write(
+        &src.join("klass.ts"),
+        r#"const MADE: number[] = [];
+export default class {
+  n: number;
+  constructor(n: number) {
+    this.n = n;
+    MADE.push(n);
+  }
+  twice(): number {
+    return this.n * 2;
+  }
+}
+export function made(): number {
+  return MADE.length;
+}
+"#,
+    );
+    write(
+        &src.join("lib.ts"),
+        r#"import addLog, { COUNTS } from "./other.ts";
+import * as o from "./other.ts";
+import Box from "./klass.ts";
+export function callsDefault(x: number): number {
+  addLog(x);
+  return x;
+}
+export function callsNsDefault(x: number): number {
+  o.default(x);
+  return x;
+}
+export function makesDefault(x: number): number {
+  return new Box(x).twice();
+}
+export function readsCounts(): number {
+  return COUNTS.length;
+}
+export function pure(x: number): number {
+  return x - 1;
+}
+"#,
+    );
+    let report = suggest(&project, dir.path());
+    for (id, state) in [
+        ("lib.ts:callsDefault", "other.ts:*"),
+        ("lib.ts:callsNsDefault", "other.ts:*"),
+        ("lib.ts:makesDefault", "klass.ts:*"),
+        ("lib.ts:readsCounts", "other.ts:COUNTS"),
+        ("other.ts:logged", "other.ts:LOG"),
+        ("klass.ts:made", "klass.ts:MADE"),
+    ] {
+        let e = entry(&report, id);
+        assert!(codes(e).contains(&"state".to_string()), "{id}: {e}");
+        assert!(details(e).contains(state), "{id}: {e}");
+    }
+    let pure = entry(&report, "lib.ts:pure");
+    assert!(codes(pure).is_empty(), "{pure}");
+}
+
 /// What `export default` hands out without a name (an arrow, an object
 /// literal; issue #99, Argus's D1 and N6 on PR #100's second review) is no
 /// project function or module binding the facts follow: calling it by
