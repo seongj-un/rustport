@@ -1625,7 +1625,9 @@ export function gc3(): number { return c3(C, true); }
 /// through the copy (`xs[0].n = 0`, a loop variable, a callback parameter,
 /// a found element, an element array's `push`, a part of a mapped object)
 /// still changes it, and so does changing the array itself through no
-/// copy, or through the `slice()` of a type that is no array (`m11`).
+/// copy, or through the `slice()` of a type that is no array (`m11`). Each
+/// copy method added for this (`map`, `flat`, `flatMap`) has a function
+/// whose only copy it is (`k10` to `k12`).
 #[test]
 fn ts_facts_take_a_changed_copy_as_no_changed_parameter() {
     let core = r#"type Row = { n: number };
@@ -1748,6 +1750,26 @@ function m11(a: Box): number {
   b.n = 0;
   return 0;
 }
+function k10(a: Row[]): number {
+  const xs = a.map((r) => r);
+  xs.push({ n: 1 });
+  return xs.length;
+}
+function k11(a: Row[][]): number {
+  const xs = a.flat();
+  xs.push({ n: 1 });
+  return xs.length;
+}
+function k12(a: Row[]): number {
+  const xs = a.flatMap((r) => [r]);
+  xs.push({ n: 1 });
+  return xs.length;
+}
+function m12(a: Row[]): number {
+  const xs = a.map((r) => r);
+  xs[0].n = 0;
+  return 0;
+}
 const TM1: Row[] = [{ n: 1 }];
 const TM2: Row[] = [{ n: 1 }];
 const TM3: Row[] = [{ n: 1 }];
@@ -1792,6 +1814,11 @@ export function gm10(): number { return m10(TM10); }
     }
     // A `slice` that is no array's: what it returns may be the parameter.
     assert_eq!(function("m11").mutated_params, ["a"]);
+    // The copies `map`, `flat` and `flatMap` alone (`k1` also filters).
+    for k in ["k10", "k11", "k12"] {
+        assert!(function(k).mutated_params.is_empty(), "{k}");
+    }
+    assert_eq!(function("m12").mutated_params, ["a"]);
     for n in 1..=10 {
         let param = if n == 6 { "entries" } else { "a" };
         assert_eq!(function(&format!("m{n}")).mutated_params, [param], "m{n}");
