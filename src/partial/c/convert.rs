@@ -29,6 +29,9 @@ pub struct Planned {
     pub core: Skeleton,
     pub others: Vec<String>,
     pub facts: CFacts,
+    /// The project's sample, read with the facts (no second clang run and
+    /// no c2rust: `convert --partial` translates nothing).
+    pub sample: Option<crate::sample::Sample>,
 }
 
 /// The selected functions and every project function they call, directly
@@ -185,6 +188,7 @@ pub fn plan_for(
         core,
         others,
         facts,
+        sample: input.sample,
     })
 }
 
@@ -278,9 +282,9 @@ pub fn convert_partial(options: &ConvertOptions, selected: Vec<String>) -> Resul
         core,
         others,
         facts,
+        sample,
     } = plan_for(&options.project, options.lang, selected, false)?;
-    let input = convert::read_input_with(&options.project, options.lang, false)?;
-    let sample = input.sample.as_ref();
+    let sample = sample.as_ref();
     prepare_out(&options.out)?;
     let out = &options.out;
     convert::write_crate(&out.join("core"), &core_crate::library_files(&core))?;
