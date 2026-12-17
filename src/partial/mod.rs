@@ -155,6 +155,13 @@ pub struct FunctionFacts {
     /// (`suggest::deferred_reasons`).
     #[serde(default)]
     pub deferred: Vec<(u32, u32, String, bool)>,
+    /// The module-level names it reads that a call made whose callee no
+    /// static fact settles (`X = (lambda: f)()`): what reading them uses
+    /// is not known. A name an outside module's, a builtin's or a project
+    /// function's call made adds that module, builtin or call to the
+    /// lists above (Momus's second review of PR #97).
+    #[serde(default)]
+    pub made_unknown: Vec<String>,
 }
 
 /// A parameter: `positional`, `keyword_only`, `var_positional` or

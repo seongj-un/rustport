@@ -278,6 +278,7 @@ class Module:
         self.functions = {}   # name -> node
         self.classes = {}     # name -> node
         self.state = {}       # module-level variable -> times bound at top level
+        self.values = {}      # module-level variable -> the expressions bound to it
         self.bindings = {}    # local -> ("module", dotted) | ("from", dotted, name) | ("external", root)
         # local -> (dotted module, None) for `import x [as y]`, (module, name)
         # for `from x import name [as y]` of outside modules.
@@ -315,6 +316,8 @@ class Module:
             for target in targets:
                 for name in stored_names(target):
                     self.state[name] = self.state.get(name, 0) + (2 if isinstance(node, ast.AugAssign) else 1)
+                    if node.value is not None:
+                        self.values.setdefault(name, []).append(node.value)
         elif isinstance(node, (ast.If, ast.Try, ast.With, ast.For, ast.While)):
             # Names bound under a top-level `if` or `try` (fallback imports,
             # `if TYPE_CHECKING:`) are module names too.
@@ -1004,6 +1007,99 @@ class Facts:
             return (self.member(rel, attr, 0) if rel else None), i + 1
         return ("module", dotted), len(attrs)
 
+    def made_direct(self, rel, name):
+        """What the expressions bound to module-level `name` of `rel` call
+        (`LOG = logging.getLogger(..)`): (outside modules, builtins,
+        project functions, unknown, the module-level names they use). A
+        method of another call's result or of a literal is that call's or
+        a builtin value's; a callee that is none of an outside module's, a
+        builtin, a project function, class or module-level name is
+        unknown (a lambda called, a name a star import brought)."""
+        module = self.modules.get(rel)
+        external, builtins_used, calls, deps = set(), set(), set(), set()
+        unknown = False
+        for value in module.values.get(name, ()) if module is not None else ():
+            for node in ast.walk(value):
+                if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+                    found, _ = self.resolve_chain(module, node.id, [])
+                    if found is not None and found[0] == "state":
+                        deps.add((found[1], found[2]))
+                    elif found is not None and found[0] == "external":
+                        external.add(found[1])
+                if not isinstance(node, ast.Call):
+                    continue
+                root = node.func
+                while isinstance(root, (ast.Attribute, ast.Subscript)):
+                    root = root.value
+                if isinstance(root, (ast.Call,) + LITERAL_NODES):
+                    continue
+                if not isinstance(root, ast.Name):
+                    unknown = True
+                    continue
+                chain = dotted_chain(node.func)
+                attrs = chain[1] if chain is not None else []
+                found, used = self.resolve_chain(module, root.id, attrs)
+                if found is None:
+                    if root.id in BUILTIN_NAMES:
+                        builtins_used.add(root.id)
+                    else:
+                        unknown = True
+                elif found[0] == "function":
+                    calls.add(f"{found[1]}:{found[2]}")
+                elif found[0] == "class":
+                    if used < len(attrs):
+                        named = self.method_of((found[1], found[2]), attrs[used])
+                        if named is not None:
+                            calls.add(named)
+                elif found[0] == "module":
+                    unknown = True
+                # "external" and "state" are counted by the names above.
+        deps.discard((rel, name))
+        return external, builtins_used, calls, unknown, deps
+
+    def made_by(self, rel, name):
+        """What made module-level `name` of `rel`, with what made the
+        module-level names its value uses (Momus's second review of PR
+        #97: `LOG = logging.getLogger(..)` read by a function hid its
+        `LOG.warning(..)`): (outside modules, builtins, project functions,
+        unknown). A function reading the name uses them. Each name is read
+        once, without recursion (a chain of n names is n steps); past
+        MAX_MADE of them the answer is unknown. A cycle (no program runs
+        one at import) adds nothing."""
+        key = (rel, name)
+        done = self.made.get(key)
+        if done is not None:
+            return done
+        opened = {}
+        stack = [key]
+        while stack:
+            k = stack[-1]
+            if k in self.made:
+                stack.pop()
+                continue
+            info = opened.get(k)
+            if info is None:
+                info = self.made_direct(*k)
+                opened[k] = info
+                waiting = [d for d in info[4] if d not in self.made and d not in opened]
+                if waiting:
+                    stack.extend(waiting)
+                    continue
+            external, builtins_used, calls, unknown, deps = info
+            external, builtins_used, calls = set(external), set(builtins_used), set(calls)
+            for d in deps:
+                got = self.made.get(d)
+                if got is not None:
+                    external |= got[0]
+                    builtins_used |= got[1]
+                    calls |= got[2]
+                    unknown = unknown or got[3]
+            if len(external) + len(builtins_used) + len(calls) > MAX_MADE:
+                external, builtins_used, calls, unknown = set(), set(), set(), True
+            self.made[k] = (frozenset(external), frozenset(builtins_used), frozenset(calls), unknown)
+            stack.pop()
+        return self.made[key]
+
     def member(self, rel, name, depth):
         target = self.modules.get(rel)
         if target is None:
@@ -1677,6 +1773,19 @@ class Facts:
                         external.add(found[1])
                     elif found[0] == "class":
                         classes.add(f"{found[1]}:{found[2]}")
+        # A module-level name a call made: reading it uses what made it
+        # (`LOG.warning(..)` on `LOG = logging.getLogger(..)` is logging's).
+        made_unknown = set()
+        for state in reads_state:
+            rel, name = state.split(":", 1)
+            if "." in name:
+                continue
+            made_external, made_builtins, made_calls, unknown = self.made_by(rel, name)
+            external |= made_external
+            builtins_used |= made_builtins
+            calls |= made_calls
+            if unknown:
+                made_unknown.add(state)
         found, unresolved = self.method_calls(seeds | settled_classes, attrs, far)
         calls |= found
         return {
@@ -1714,6 +1823,9 @@ class Facts:
             "methods_unresolved": unresolved,
             # [end line, end column, name, a call]: see `deferred` above.
             "deferred": [list(d) for d in sorted(deferred)],
+            # The module-level names it reads that a call nothing settles
+            # made (`made_by`).
+            "made_unknown": sorted(made_unknown),
         }
 
 

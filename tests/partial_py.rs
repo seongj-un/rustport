@@ -933,6 +933,54 @@ fn suggest_counts_methods_put_on_a_class_from_outside() {
     assert!(codes(p9).is_empty(), "{p9}");
 }
 
+/// A function reading a module-level name uses what made it (Momus's
+/// second review of PR #97: `LOG.warning(..)` on `LOG =
+/// logging.getLogger(..)`, in a branch the case does not take, left
+/// `warn` first): logging is I/O (`warn`, through another name `alias`,
+/// imported into another module `note`), a project function's call is in
+/// the bundle (`conf`: `build` prints), a callee nothing settles leaves
+/// it out (`shout`), and a pure module's object stays (`words`).
+#[test]
+fn suggest_counts_what_made_a_module_level_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let logs = concat!(
+        "import logging\nimport re\n\n",
+        "LOG = logging.getLogger(\"gaps\")\nWORD = re.compile(r\"\\w+\")\nSHOUT = (lambda: print)()\nALIAS = LOG\n\n\n",
+        "def build():\n    print(\"build\")\n    return {\"a\": 1}\n\n\n",
+        "CONF = build()\n\n\n",
+        "def warn(n: int) -> int:\n    if n > 100:\n        LOG.warning(\"big %d\", n)\n    return n\n\n\n",
+        "def alias(n: int) -> int:\n    if n > 100:\n        ALIAS.info(\"n\")\n    return n\n\n\n",
+        "def words(text: str) -> int:\n    return len(WORD.findall(text))\n\n\n",
+        "def shout(n: int) -> int:\n    if n > 100:\n        SHOUT(n)\n    return n\n\n\n",
+        "def conf(k: str) -> int:\n    return CONF.get(k, 0)\n",
+    );
+    let other = "from logs import LOG\n\n\ndef note(n: int) -> int:\n    if n > 100:\n        LOG.info(\"n\")\n    return n\n";
+    let main = concat!(
+        "import sys\n\nfrom logs import alias, conf, shout, warn, words\nfrom other import note\n\n",
+        "if __name__ == \"__main__\":\n    n = int(sys.argv[1])\n",
+        "    print(warn(n), alias(n), words(\"a b\"), shout(n), conf(\"a\"), note(n))\n",
+    );
+    let sample = py_sample(
+        dir.path(),
+        "gaps4",
+        &[("logs.py", logs), ("other.py", other), ("main.py", main)],
+        &[("plain", "[\"3\"]")],
+    );
+    let report = suggest(&sample, false, dir.path());
+    for id in ["logs.py:warn", "logs.py:alias", "other.py:note"] {
+        let e = entry(&report, id);
+        assert!(codes(e).contains(&"io".to_string()), "{id}: {e}");
+        assert!(details(e).contains("logging"), "{id}: {e}");
+    }
+    let shout = entry(&report, "logs.py:shout");
+    assert!(codes(shout).contains(&"dynamic".to_string()), "{shout}");
+    assert!(details(shout).contains("logs.py:SHOUT"), "{shout}");
+    let conf = entry(&report, "logs.py:conf");
+    assert!(codes(conf).contains(&"bundle".to_string()), "{conf}");
+    let words = entry(&report, "logs.py:words");
+    assert!(codes(words).is_empty(), "{words}");
+}
+
 /// A case whose recording run leaves no record (it ends with
 /// `os._exit`, as a timeout or a crash would) leaves every function
 /// unjudged and names the case (Momus's review of PR #97: the functions

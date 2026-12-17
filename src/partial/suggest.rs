@@ -502,6 +502,16 @@ fn own_reasons(
             ),
         ));
     }
+    if !f.made_unknown.is_empty() {
+        let names: Vec<String> = f.made_unknown.iter().map(|n| escape_controls(n)).collect();
+        reasons.push(Reason::new(
+            "dynamic",
+            format!(
+                "무엇이 만들었는지 정할 수 없는 모듈 수준 이름을 읽습니다: {}. 그 객체가 무엇에 닿는지 알 수 없어 뺍니다",
+                names.join(", ")
+            ),
+        ));
+    }
     let state: BTreeSet<&String> = f
         .reads_changing_state
         .iter()
