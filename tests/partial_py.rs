@@ -832,6 +832,55 @@ fn suggest_judges_call_sites_of_2000_in_time() {
     );
 }
 
+/// What a method does counts as an effect unless its own reasons and its
+/// callees' say only that it cannot cross the boundary (Argus's second
+/// review of PR #97): `A3.index` does nothing in its body, but its project
+/// decorator appends to a module list, which the facts do not read
+/// (`unsupported`), so `p3`'s call in a branch the case does not take is
+/// left out, as `p0`'s `.clear()` on `A0`, whose body changes its own
+/// object. `A1.count` only adds: `p1` stays.
+#[test]
+fn suggest_counts_what_it_cannot_read_in_a_method_as_an_effect() {
+    let dir = tempfile::tempdir().unwrap();
+    let m3 = concat!(
+        "from dataclasses import dataclass\n\nLOG = []\n\n\n",
+        "def logged(f):\n    def wrap(*args):\n        LOG.append(f.__name__)\n        return f(*args)\n    return wrap\n\n\n",
+        "@dataclass\nclass A3:\n    base: int\n\n    @logged\n    def index(self, k: int) -> int:\n        return self.base + k\n\n\n",
+        "@dataclass\nclass A0:\n    items: list[int]\n\n    def clear(self) -> int:\n        self.items.clear()\n        return 0\n\n\n",
+        "@dataclass\nclass A1:\n    base: int\n\n    def count(self, k: int) -> int:\n        return self.base + k\n\n\n",
+        "def p3(t, k: int, rare: bool) -> int:\n    if rare:\n        return t.index(k)\n    return k\n\n\n",
+        "def p0(t, rare: bool) -> int:\n    if rare:\n        return t.clear()\n    return 0\n\n\n",
+        "def p1(t, k: int, rare: bool) -> int:\n    if rare:\n        return t.count(k)\n    return k\n",
+    );
+    let main = concat!(
+        "import sys\n\nfrom m3 import LOG, A0, A1, A3, p0, p1, p3\n\n",
+        "if __name__ == \"__main__\":\n    rare = len(sys.argv) > 1\n",
+        "    print(p3(A3(1), 2, rare), p0(A0([1]), rare), p1(A1(1), 2, rare), len(LOG))\n",
+    );
+    let sample = py_sample(
+        dir.path(),
+        "m3",
+        &[("m3.py", m3), ("main.py", main)],
+        &[("plain", "[]")],
+    );
+    let report = suggest(&sample, false, dir.path());
+    assert!(
+        codes(entry(&report, "m3.py:A3.index")).contains(&"unsupported".to_string()),
+        "{report}"
+    );
+    for (id, name) in [("p3", "index"), ("p0", "clear")] {
+        let e = entry(&report, &format!("m3.py:{id}"));
+        assert!(codes(e).contains(&"method_calls".to_string()), "{id}: {e}");
+        assert!(
+            details(e).contains("케이스가 지나지 않은 호출")
+                && details(e).contains(&format!(".{name}()")),
+            "{id}: {e}"
+        );
+    }
+    let p1 = entry(&report, "m3.py:p1");
+    assert!(codes(p1).is_empty(), "{p1}");
+}
+
 /// A case whose recording run leaves no record (it ends with
 /// `os._exit`, as a timeout or a crash would) leaves every function
 /// unjudged and names the case (Momus's review of PR #97: the functions

@@ -1024,20 +1024,29 @@ pub fn analyze(
     )
 }
 
-/// Own reasons that are an effect a caller sees, or may be one: what a
-/// project method of a deferred name must not have for a call site the
-/// cases never reached to stay unjudged. `method_calls`: a method whose
-/// calls are not all known is not known to be free of effects.
-const EFFECT_CODES: &[&str] = &[
-    "io",
-    "framework",
-    "nondeterministic",
-    "dynamic",
-    "state",
-    "mutates_self",
-    "mutates_args",
-    "method_calls",
+/// Own reasons that say only that a method cannot cross the boundary,
+/// not that calling it does anything a caller sees: a project method of a
+/// deferred name with no other reason is free of effects, and a call site
+/// the cases never reached may stay unjudged beside it. Every other
+/// reason counts as an effect, or one not known: `unsupported` (what the
+/// facts do not read, a decorator's wrapper: Argus's second review of PR
+/// #97), `method_calls`, `async`, `generator`, a returned argument and
+/// what a new code may mean (an allow list fails closed).
+const NO_EFFECT_CODES: &[&str] = &[
+    "boundary",
+    "project_class",
+    "method",
+    "arg_types",
+    "return_types",
+    "int_range",
+    "one_line",
+    "variadic",
 ];
+
+/// Whether `reasons` (a method's own) say it may have an effect.
+fn has_effect(reasons: &[Reason]) -> bool {
+    reasons.iter().any(|r| !NO_EFFECT_CODES.contains(&r.code))
+}
 
 /// `method_calls` for each use of a method name a builtin value has, on
 /// an object no static fact settles (`FunctionFacts::deferred`), that a
@@ -1067,14 +1076,7 @@ fn deferred_reasons(
         }
     }
     let mut effect = vec![false; n];
-    let mut queue: Vec<usize> = (0..n)
-        .filter(|&i| {
-            judged[i]
-                .reasons
-                .iter()
-                .any(|r| EFFECT_CODES.contains(&r.code))
-        })
-        .collect();
+    let mut queue: Vec<usize> = (0..n).filter(|&i| has_effect(&judged[i].reasons)).collect();
     for &i in &queue {
         effect[i] = true;
     }
