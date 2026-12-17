@@ -1477,12 +1477,14 @@ export function g17(): number { return h17(T17); }
     }
 }
 
-/// Either side of `??`, `||` and `&&` and either branch of `?:` may be the
-/// value a function changes (issue #101, Momus's handed2 h3 to h5 on PR
-/// #100's third review): through a local (`const xs = a ?? []`, the
-/// corpus's `measureTextNode` with `own ? node : node.parentNode`), in
+/// Either side of `??` and `||`, the right of `&&` and either branch of `?:`
+/// may be the value a function changes (issue #101, Momus's handed2 h3 to
+/// h5 on PR #100's third review): through a local (`const xs = a ?? []`,
+/// the corpus's `measureTextNode` with `own ? node : node.parentNode`), in
 /// place (`(a ?? []).push(1)`, `(first ? a : b).n = 0`) or as a callback's
-/// receiver. The condition of `?:` is only tested, and a count read through
+/// receiver. The condition of `?:` is only tested, the left of `&&` is the
+/// value only when falsy (`ok && a` changes `a` alone, and `flag && [n]`
+/// nothing handed: Momus's note 1 on PR #105), and a count read through
 /// `??` changes nothing.
 #[test]
 fn ts_facts_take_a_parameter_changed_through_either_side() {
@@ -1572,6 +1574,11 @@ function c3(a: number[], ok: boolean): number {
   xs.push(a.length);
   return xs.length;
 }
+function c4(flag: boolean, n: number): number {
+  const xs = flag && [n];
+  if (xs) xs.push(n + 1);
+  return xs ? xs.length : 0;
+}
 const C = [1, 2];
 export function gc1(): number { return c1(C); }
 export function gc2(): number { return c2(C); }
@@ -1595,7 +1602,7 @@ export function gc3(): number { return c3(C, true); }
         ("3", &["a"][..]),
         ("4", &["a"]),
         ("5", &["a"]),
-        ("6", &["a", "ok"]),
+        ("6", &["a"]),
         ("7", &["node"]),
         ("8", &["a", "b"]),
         ("9", &["a"]),
@@ -1614,6 +1621,8 @@ export function gc3(): number { return c3(C, true); }
         assert!(function(&format!("c{n}")).mutated_params.is_empty(), "c{n}");
         assert!(function(&format!("gc{n}")).writes_state.is_empty(), "gc{n}");
     }
+    // The left of `&&` is no array (Momus's a8 on PR #105).
+    assert!(function("c4").mutated_params.is_empty());
 }
 
 /// A copy of a parameter's array (`a.slice()`, `entries.map(..)`,

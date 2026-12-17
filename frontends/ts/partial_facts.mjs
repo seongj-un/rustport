@@ -1672,9 +1672,9 @@ function factsOf(entry) {
   const written = (target, owner = false) => {
     const { root: r, parts } = writeRoot(target);
     if (!r) {
-      // Either side of `??`, `||`, `&&` or `?:` (issue #101): a local or
-      // parameter there is written; module state there is judged by its
-      // use (a `?:` result is a write already).
+      // Either side of `??`, `||` or `?:`, or the right of `&&` (issue
+      // #101): a local or parameter there is written; module state there is
+      // judged by its use (a `?:` result is a write already).
       for (const { root: x, parts: p } of eitherSideRoots(target)) {
         const k = kindOf(x);
         if ((k.kind === "local" || k.kind === "param") && k.decl) noteWrite(k.decl, p, owner);
@@ -1893,15 +1893,18 @@ function arrayCopy(call) {
     throw err;
   }
 }
-// Operators whose result is one of their sides (issue #101).
-const EITHER_SIDE = new Set([ts.SyntaxKind.QuestionQuestionToken, ts.SyntaxKind.BarBarToken,
-  ts.SyntaxKind.AmpersandAmpersandToken]);
+// Operators whose result may be either of their sides (issue #101). `&&`
+// is not one: its left is the result only when falsy (`false`, `0`, `""`,
+// `null`, `undefined`), never an object a write could change (Momus's
+// note 1 on PR #105).
+const EITHER_SIDE = new Set([ts.SyntaxKind.QuestionQuestionToken, ts.SyntaxKind.BarBarToken]);
 
 /** What an expression's result may be when it is one of its parts (issue
- * #101): both sides of `??`, `||` and `&&`, both branches of `?:` (not its
- * condition, which is only tested). */
+ * #101): both sides of `??` and `||`, the right of `&&`, both branches of
+ * `?:` (not its condition, which is only tested). */
 function eitherSide(e) {
   if (ts.isBinaryExpression(e) && EITHER_SIDE.has(e.operatorToken.kind)) return [e.left, e.right];
+  if (ts.isBinaryExpression(e) && e.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken) return [e.right];
   if (ts.isConditionalExpression(e)) return [e.whenTrue, e.whenFalse];
   return undefined;
 }
@@ -1939,9 +1942,9 @@ function freshStandardResult(call) {
  * (`a.reduce((s, x) => { x.n = 0; ... })`), a written destructured
  * parameter (`({ rows }) => rows.push(1)`), or `arguments`. A function
  * that changes its argument is left out (`mutates_args`), and so is one
- * that hands it module state. Either side of `??`, `||`, `&&` and either
- * branch of `?:` may be the value (issue #101, `const elem = own ? node :
- * node.parentNode`). A copy of an array (`NEW_ARRAY_METHODS`: `a.slice()`,
+ * that hands it module state. Either side of `??` and `||`, the right of
+ * `&&` and either branch of `?:` may be the value (issue #101, `const elem
+ * = own ? node : node.parentNode`). A copy of an array (`NEW_ARRAY_METHODS`: `a.slice()`,
  * `entries.map(..)`) shares at most its elements: changing the copy itself
  * (`xs.push(1)`, `xs.sort()`, `xs[0] = v`) changes no parameter, changing
  * an element of it (`xs[0].n = 1`, `for (const r of xs) r.n = 1`) does
