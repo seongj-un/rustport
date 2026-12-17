@@ -947,7 +947,10 @@ fn suggest_counts_methods_put_on_a_class_from_outside() {
 /// calls `self.sink`, which its constructor bound to `print` and no method
 /// is), even on a list argument (`q10`). Making an error class runs its hooks and those
 /// of its project bases (`A12.title` raises `Sub`, whose base `Boom`
-/// appends in `__init__`: `q11`). Controls stay: a record method calling
+/// appends in `__init__`: `q11`). A class that is no record is an effect
+/// by itself, also when no project hook shows what making it runs
+/// (`Worker` derives from `threading.Thread`: `q12`), and so is an error
+/// class whose bases are too many to walk (`q13`). Controls stay: a record method calling
 /// a helper and a lambda it defines, a class method making its own record
 /// (`cls(x)`) and a default string (`c1`), one whose only reason is its
 /// unhinted parameter (`c2`), and one raising an error class with no
@@ -955,8 +958,10 @@ fn suggest_counts_methods_put_on_a_class_from_outside() {
 #[test]
 fn suggest_counts_effects_behind_a_constructor_or_a_called_parameter() {
     let dir = tempfile::tempdir().unwrap();
-    let m9 = concat!(
-        "from dataclasses import dataclass\n\nTALLY = []\nSINK = print\n\n\n",
+    let mut m9 = String::from(concat!(
+        "import threading\nfrom dataclasses import dataclass\n\nTALLY = []\nSINK = print\n\n\n",
+        "class Worker(threading.Thread):\n    pass\n\n\n",
+        "@dataclass\nclass A13:\n    base: int\n\n    def find(self, k):\n        Worker()\n        return self.base + k\n\n\n",
         "class Tally:\n    def __init__(self):\n        TALLY.append(1)\n\n\n",
         "@dataclass\nclass A9:\n    base: int\n\n    def startswith(self, k):\n        Tally()\n        return self.base + k\n\n\n",
         "@dataclass\nclass A10:\n    base: int\n\n    def split(self, k, out=print):\n        out(k)\n        return self.base\n\n\n",
@@ -977,19 +982,29 @@ fn suggest_counts_effects_behind_a_constructor_or_a_called_parameter() {
         "def c1(t, k: int, rare: bool) -> int:\n    if rare:\n        return t.strip(k)\n    return k\n\n\n",
         "def c2(t, k: int, rare: bool) -> int:\n    if rare:\n        return t.lower(k)\n    return k\n\n\n",
         "def q11(t, k: int, rare: bool) -> int:\n    if rare:\n        return t.title(k)\n    return k\n\n\n",
-        "def c3(t, k: int, rare: bool) -> int:\n    if rare:\n        return t.upper(k)\n    return k\n",
+        "def c3(t, k: int, rare: bool) -> int:\n    if rare:\n        return t.upper(k)\n    return k\n\n\n",
+        "def q12(t, k: int, rare: bool) -> int:\n    if rare:\n        return t.find(k)\n    return k\n\n\n",
+        "def q13(t, k: int, rare: bool) -> int:\n    if rare:\n        return t.rfind(k)\n    return k\n\n\n",
+    ));
+    // Error classes deriving one from another past the bases walked (64).
+    m9.push_str("class D0(Exception):\n    pass\n\n\n");
+    for i in 1..=65 {
+        m9.push_str(&format!("class D{i}(D{}):\n    pass\n\n\n", i - 1));
+    }
+    m9.push_str(
+        "@dataclass\nclass A14:\n    base: int\n\n    def rfind(self, k):\n        if k < 0:\n            raise D65(k)\n        return self.base + k\n",
     );
     let main = concat!(
-        "import sys\n\nfrom m9 import A9, A10, A11, A12, B1, q7, q8, q9, q10, q11, c1, c2, c3\n\n",
+        "import sys\n\nfrom m9 import A9, A10, A11, A12, A13, A14, B1, q7, q8, q9, q10, q11, q12, q13, c1, c2, c3\n\n",
         "if __name__ == \"__main__\":\n    rare = len(sys.argv) > 1\n",
         "    print(q7(A9(1), 2, rare), q8(A10(1), 2, rare), q9(A11(1), 2, rare))\n",
         "    print(q10([1, 2], 2, rare), c1(B1(1), 2, rare), c2(B1(1), 2, rare))\n",
-        "    print(q11(A12(1), 2, rare), c3(A12(1), 2, rare))\n",
+        "    print(q11(A12(1), 2, rare), c3(A12(1), 2, rare), q12(A13(1), 2, rare), q13(A14(1), 2, rare))\n",
     );
     let sample = py_sample(
         dir.path(),
         "m9",
-        &[("m9.py", m9), ("main.py", main)],
+        &[("m9.py", m9.as_str()), ("main.py", main)],
         &[("plain", "[]")],
     );
     let facts =
@@ -1030,6 +1045,9 @@ fn suggest_counts_effects_behind_a_constructor_or_a_called_parameter() {
     );
     assert_eq!(function("m9.py:A12.title").makes, ["m9.py:Boom.__init__"]);
     assert!(function("m9.py:A12.upper").makes.is_empty());
+    // A base outside the project adds no hook; too many bases, `*`.
+    assert!(function("m9.py:A13.find").makes.is_empty());
+    assert_eq!(function("m9.py:A14.rfind").makes, ["*"]);
     let report = suggest(&sample, false, dir.path());
     assert!(
         codes(entry(&report, "m9.py:A9.startswith")).contains(&"project_class".to_string()),
@@ -1046,6 +1064,8 @@ fn suggest_counts_effects_behind_a_constructor_or_a_called_parameter() {
         ("q9", "rsplit"),
         ("q10", "count"),
         ("q11", "title"),
+        ("q12", "find"),
+        ("q13", "rfind"),
     ] {
         let e = entry(&report, &format!("m9.py:{id}"));
         assert!(codes(e).contains(&"method_calls".to_string()), "{id}: {e}");
