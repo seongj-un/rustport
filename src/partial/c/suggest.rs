@@ -154,6 +154,21 @@ fn own_reasons(
             ),
         ));
     }
+    let inout: Vec<String> = f
+        .params
+        .iter()
+        .filter(|p| p.writable && p.reads_through)
+        .map(|p| escape_controls(&p.name))
+        .collect();
+    if !inout.is_empty() {
+        reasons.push(Reason::new(
+            "inout",
+            format!(
+                "쓰는 포인터를 통해 읽습니다({}: 값 읽기, 복합 대입, ++·--, 쓰기만 한다고 알려지지 않은 라이브러리 함수에 넘기기). core는 쓰는 버퍼를 MaybeUninit으로 받아 호출한 쪽이 넣어 둔 값을 읽을 수 없습니다",
+                inout.join(", ")
+            ),
+        ));
+    }
     let nondet = named(NONDETERMINISTIC_FUNCTIONS, &f.std_calls);
     if !nondet.is_empty() {
         reasons.push(Reason::new(
