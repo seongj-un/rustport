@@ -1412,12 +1412,24 @@ fn ints_writes_calls_returns_and_aliased_results() {
 /// limit is spent, an `int` returned by a function given scalars
 /// (`double`) or a list (`count`), and, before the limit is spent, a value
 /// holding no mutable object returned from a list too large to walk
-/// (`span`: the arguments are not walked). Only a call that returns a
-/// container and takes one can stay unchecked (`late_first` after the
-/// limit).
+/// (`span`: the arguments are not walked). Past the limit too, a tuple,
+/// a NamedTuple or a frozen dataclass of scalars and None (`stats`,
+/// `pair`, `first_point`; Momus's second review of PR #97). Only a call
+/// that returns a container, a record that can change or one holding a
+/// container, and takes one, can stay unchecked (`late_first`, `cell`,
+/// `boxed` after the limit).
 #[test]
 fn ints_leaves_no_call_with_nothing_to_check_unchecked() {
     let script = concat!(
+        "from dataclasses import dataclass\nfrom typing import NamedTuple\n\n\n",
+        "@dataclass(frozen=True)\nclass Point:\n    x: int\n    y: int | None\n\n\n",
+        "@dataclass\nclass Cell:\n    x: int\n\n\n",
+        "class Pair(NamedTuple):\n    a: int\n    b: str\n\n\n",
+        "def stats(xs) -> tuple[int, int]:\n    return (len(xs), 0)\n\n\n",
+        "def first_point(ps) -> Point:\n    return Point(ps[0], None)\n\n\n",
+        "def pair(xs) -> Pair:\n    return Pair(len(xs), \"a\")\n\n\n",
+        "def cell(xs) -> Cell:\n    return Cell(len(xs))\n\n\n",
+        "def boxed(xs) -> tuple[list[int], int]:\n    return ([1], 0)\n\n\n",
         "def table(n: int) -> list[int]:\n    return list(range(n))\n\n\n",
         "def tokenize(text: str) -> list[str]:\n    return text.split()\n\n\n",
         "def eat(xs) -> int:\n    return len(xs)\n\n\n",
@@ -1427,6 +1439,7 @@ fn ints_leaves_no_call_with_nothing_to_check_unchecked() {
         "def span(xs) -> tuple[int, int]:\n    return (xs[0], xs[-1])\n\n\n",
         "table(150000)\ntokenize(\"w \" * 120000)\nbig = list(range(200000))\nspan(big)\nfor _ in range(64):\n    eat(big)\n",
         "double(3)\ncount([1, 2])\nlate_first([[1], [2]])\n",
+        "stats([1, 2])\nfirst_point([1])\npair([1])\ncell([1])\nboxed([1])\n",
     );
     let line = |name: &str| {
         let at = script
@@ -1452,9 +1465,15 @@ fn ints_leaves_no_call_with_nothing_to_check_unchecked() {
     let record: Value =
         serde_json::from_slice(&fs::read(dir.path().join("record.json")).unwrap()).unwrap();
     assert_eq!(record["stopped"], true, "{record}");
+    let unchecked: std::collections::BTreeSet<String> = record["alias_unchecked"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
     assert_eq!(
-        record["alias_unchecked"],
-        serde_json::json!([line("late_first")]),
+        unchecked,
+        ["late_first", "cell", "boxed"].map(line).into(),
         "{record}"
     );
     assert_eq!(record["aliased"], serde_json::json!([]), "{record}");

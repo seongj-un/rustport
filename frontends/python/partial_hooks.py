@@ -166,6 +166,39 @@ def dataclass_fields(table):
     return tuple(names)
 
 
+def frozen_dataclass(kind):
+    """Whether a record class (`record_fields`) is a dataclass made with
+    `frozen=True`, read from its own `__dataclass_params__` without
+    running the program's code."""
+    params = kind.__dict__.get("__dataclass_params__")
+    if params is None or type(params).__module__ != "dataclasses":
+        return False
+    try:
+        return object.__getattribute__(params, "frozen") is True
+    except AttributeError:
+        return False
+
+
+def scalars_only(value):
+    """Whether `value` is a tuple, a NamedTuple or a frozen dataclass whose
+    items or fields are all scalars (`SCALAR_SHAPES`) or None, and so
+    holds no object anyone could change: at most MAX_ITEMS items, one
+    level."""
+    kind = type(value)
+    if kind is tuple:
+        if tuple.__len__(value) > MAX_ITEMS:
+            return False
+        items = tuple.__iter__(value)
+    else:
+        if record_fields(kind) is None or not (kind.__bases__ == (tuple,) or frozen_dataclass(kind)):
+            return False
+        pairs = record_items(value, kind)
+        if pairs is None or len(pairs) > MAX_ITEMS:
+            return False
+        items = (item for _, item in pairs)
+    return all(item is None or type(item) in SCALAR_SHAPES for item in items)
+
+
 def record_items(value, kind):
     """A record's fields and values, in order, when the instance's state is
     exactly its fields (nothing more in its `__dict__`, no field unset);
@@ -633,6 +666,12 @@ def monitored(project, record_path, selected, mode):
         # the run's limit (Momus's review of PR #97: past the limit an
         # `int` result left the function unchecked).
         if value is None or type(value) in SCALAR_SHAPES:
+            return
+        # Nor is a tuple, NamedTuple or frozen dataclass of scalars and
+        # None: nothing in it can change (Momus's second review of PR #97:
+        # past the limit `tuple[int, int]` and a frozen `Point` stayed
+        # unchecked). One level, so as many reads as items.
+        if scalars_only(value):
             return
         found = {}
         for walk in (0, 1):
