@@ -431,6 +431,396 @@ fn the_c_bind_checks_pointers_and_lengths_before_the_core() {
     assert_eq!(sum["calls"], 4, "{sum}");
 }
 
+const USES_H: &str = r#"#ifndef USES_H
+#define USES_H
+#include <stddef.h>
+#include <stdint.h>
+void set_bits(uint8_t *map, size_t nbits);
+uint32_t load_be32(const uint8_t *p);
+uint32_t sum16(const unsigned char *block);
+int first_two(const char *p);
+int count_upper(const char *s);
+size_t name_len(const char *s);
+void upcase(char *s, size_t n);
+void add_total(const unsigned char *p, size_t n, unsigned long *total);
+long sum_ints(const int *v, size_t count);
+void zero_ints(int *v, size_t size);
+void clear_bytes(unsigned char *dst, size_t n);
+void clear_ints(int *v, size_t count);
+void clear_ints_sized(int *v, size_t count);
+size_t copy_out(unsigned char *dst, size_t dst_size, const unsigned char *src, size_t src_len);
+int parse_num(const char *s);
+double root(double x);
+int after_reset(const char *s);
+long sum_reset(const int *v, size_t count);
+int ucount(const unsigned char *s);
+void append_bang(char *s, size_t n);
+#endif
+"#;
+
+/// Pointer parameters the bind may and may not take: Argus' and Momus'
+/// shapes (a length counting bits, byte pointers without a length that
+/// are not strings, a fixed block, in-out buffers) beside strings and
+/// lengths the body shows.
+const USES_C: &str = r#"#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+#include "uses.h"
+
+void set_bits(uint8_t *map, size_t nbits)
+{
+    for (size_t i = 0; i < nbits / 8; i++)
+        map[i] = 0xff;
+}
+
+uint32_t load_be32(const uint8_t *p)
+{
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+uint32_t sum16(const unsigned char *block)
+{
+    uint32_t s = 0;
+    for (int i = 0; i < 16; i++)
+        s += block[i];
+    return s;
+}
+
+int first_two(const char *p)
+{
+    return p[0] + p[1];
+}
+
+int count_upper(const char *s)
+{
+    int k = 0;
+    for (const char *p = s; *p; p++)
+        k += *p >= 'A' && *p <= 'Z';
+    return k;
+}
+
+size_t name_len(const char *s)
+{
+    return strlen(s);
+}
+
+void upcase(char *s, size_t n)
+{
+    for (size_t i = 0; i < n; i++) {
+        if (s[i] >= 'a' && s[i] <= 'z')
+            s[i] = (char)(s[i] - 32);
+    }
+}
+
+void add_total(const unsigned char *p, size_t n, unsigned long *total)
+{
+    for (size_t i = 0; i < n; i++)
+        *total += p[i];
+}
+
+long sum_ints(const int *v, size_t count)
+{
+    long s = 0;
+    for (size_t i = 0; i < count; i++)
+        s += v[i];
+    return s;
+}
+
+void zero_ints(int *v, size_t size)
+{
+    for (size_t i = 0; i < size; i++)
+        v[i] = 0;
+}
+
+void clear_bytes(unsigned char *dst, size_t n)
+{
+    memset(dst, 0, n);
+}
+
+void clear_ints(int *v, size_t count)
+{
+    memset(v, 0, count);
+}
+
+void clear_ints_sized(int *v, size_t count)
+{
+    memset(v, 0, count * sizeof *v);
+}
+
+static size_t copy_in(unsigned char *dst, size_t dst_size, const unsigned char *src, size_t src_len)
+{
+    size_t n = src_len < dst_size ? src_len : dst_size;
+    memcpy(dst, src, n);
+    return n;
+}
+
+size_t copy_out(unsigned char *dst, size_t dst_size, const unsigned char *src, size_t src_len)
+{
+    return copy_in(dst, dst_size, src, src_len);
+}
+
+int parse_num(const char *s)
+{
+    return (int)strtol(s, NULL, 10);
+}
+
+double root(double x)
+{
+    return sqrt(x);
+}
+
+int after_reset(const char *s)
+{
+    int k = 0;
+    s = "fixed";
+    while (*s)
+        k += *s++;
+    return k;
+}
+
+long sum_reset(const int *v, size_t count)
+{
+    long s = 0;
+    count = 2;
+    for (size_t i = 0; i < count; i++)
+        s += v[i];
+    return s;
+}
+
+int ucount(const unsigned char *s)
+{
+    int k = 0;
+    while (*s++)
+        k++;
+    return k;
+}
+
+void append_bang(char *s, size_t n)
+{
+    if (n > 1)
+        strcat(s, "!");
+}
+"#;
+
+const USES_UTIL_H: &str = r#"#ifndef UTIL_H
+#define UTIL_H
+static inline int clamp8(int x)
+{
+    return x < 0 ? 0 : x > 255 ? 255 : x;
+}
+#endif
+"#;
+
+/// `lpage`: a string whose NUL is the last byte before an unmapped page;
+/// `text`: a long one; `bin`: bytes with a NUL inside; `plain` calls
+/// the rest and reads `errno`.
+const USES_MAIN: &str = r#"#define _DEFAULT_SOURCE
+#include <errno.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include "uses.h"
+#include "util.h"
+
+static char *page_end(size_t room)
+{
+    unsigned char *base = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (base == MAP_FAILED || mprotect(base + 4096, 4096, PROT_NONE) != 0)
+        exit(3);
+    return (char *)base + 4096 - room;
+}
+
+int main(int argc, char **argv)
+{
+    const char *mode = argc > 1 ? argv[1] : "";
+    unsigned char out[8];
+    memset(out, '.', sizeof out);
+    if (strcmp(mode, "lpage") == 0) {
+        char *p = page_end(4);
+        memcpy(p, "AbC", 4);
+        printf("%d %zu\n", count_upper(p), name_len(p));
+    } else if (strcmp(mode, "text") == 0) {
+        size_t n = 4096;
+        char *buf = malloc(n + 1);
+        if (buf == NULL)
+            return 3;
+        for (size_t i = 0; i < n; i++)
+            buf[i] = (char)((i % 7 == 0 ? 'A' : 'a') + i % 26);
+        buf[n] = 0;
+        printf("%d %zu\n", count_upper(buf), name_len(buf));
+        free(buf);
+    } else if (strcmp(mode, "bin") == 0) {
+        const char bin[8] = {'A', 0, 'B', 'C', 0, 'D', 'E', 'F'};
+        int v[4] = {1, -2, 3, 4};
+        printf("%d %zu %ld\n", count_upper(bin), name_len(bin), sum_ints(v, 4));
+        printf("%zu %.8s\n", copy_out(out, 8, (const unsigned char *)"xyz", 3), (const char *)out);
+        printf("%zu %.8s\n", copy_out(out, 2, (const unsigned char *)"klmn", 4), (const char *)out);
+    } else {
+        uint8_t map[4];
+        unsigned long total = 7;
+        char word[] = "abc";
+        int ints[4] = {1, 2, 3, 4};
+        set_bits(map, 32);
+        upcase(word, 3);
+        add_total((const unsigned char *)"\x01\x02", 2, &total);
+        zero_ints(ints, 2);
+        clear_bytes(out, 2);
+        clear_ints(ints, 4);
+        clear_ints_sized(ints, 1);
+        printf("%02x %u %u %d %s %lu %d %d\n", map[0], load_be32(map), sum16((const unsigned char *)"0123456789abcdef"),
+               first_two("hi"), word, total, ints[3], clamp8(300));
+        char bang[4] = "ab";
+        append_bang(bang, sizeof bang);
+        printf("%d %.1f %d %ld %d %s\n", parse_num("99999999999999999999"), root(2.0), after_reset("ab"), sum_reset(ints, 4),
+               ucount((const unsigned char *)"xyz"), bang);
+        if (errno == ERANGE)
+            perror("parse_num");
+    }
+    return 0;
+}
+"#;
+
+fn uses_sample(dir: &Path) -> PathBuf {
+    let sample = dir.join("uses");
+    write(
+        &sample.join("sample.toml"),
+        "name = \"uses\"\nlang = \"c\"\ndescription = \"포인터 근거 시험\"\n\n[original]\nbuild = [\"cc\", \"-std=c11\", \"-O2\", \"-o\", \"{bin}\", \"{src}/main.c\", \"{src}/uses.c\", \"-lm\"]\nrun = [\"{bin}\"]\n\n[rust]\nbin = \"uses\"\n",
+    );
+    for case in ["lpage", "text", "bin", "plain"] {
+        write(
+            &sample.join(format!("cases/{case}/case.toml")),
+            &format!("args = [\"{case}\"]\n"),
+        );
+    }
+    write(&sample.join("src/uses.h"), USES_H);
+    write(&sample.join("src/uses.c"), USES_C);
+    write(&sample.join("src/util.h"), USES_UTIL_H);
+    write(&sample.join("src/main.c"), USES_MAIN);
+    sample
+}
+
+/// The bind gets a string, a length or an output only on what the body
+/// shows (docs/partial-c.md "경계"): byte pointers without a length that
+/// are not strings, a length counting bits and a byte count after wider
+/// items stay in C as `boundary`; reading through a pointer the function
+/// writes is `inout`; a header `static inline` without a `.c` is
+/// `header`; a call setting `errno` is `io` only when the program reads
+/// `errno`. Then the strings and lengths it takes run through compare,
+/// the string's NUL the last byte before an unmapped page included.
+#[test]
+fn c_pointers_cross_only_on_what_the_body_shows() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = uses_sample(dir.path());
+    let report = suggest(&sample, dir.path());
+    let has = |id: &str, code: &str, text: &str| {
+        let e = entry(&report, id);
+        let found = e["reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["code"] == code && r["detail"].as_str().unwrap().contains(text));
+        assert!(found, "{id} {code} {text}: {e}");
+    };
+    has("uses.c:load_be32", "boundary", "바이트 포인터");
+    has("uses.c:sum16", "boundary", "바이트 포인터");
+    has("uses.c:first_two", "boundary", "char 포인터");
+    has("uses.c:set_bits", "boundary", "nbits");
+    has("uses.c:zero_ints", "boundary", "size");
+    has("uses.c:clear_ints", "boundary", "count");
+    has("uses.c:upcase", "inout", "s:");
+    has("uses.c:add_total", "inout", "total");
+    has("uses.c:parse_num", "io", "strtol");
+    has("uses.c:root", "io", "sqrt");
+    // Evidence about what a parameter was bound to again is not about
+    // the caller's buffer.
+    has("uses.c:after_reset", "boundary", "char 포인터");
+    has("uses.c:sum_reset", "boundary", "count");
+    // A string by the body, but not spelled char.
+    has("uses.c:ucount", "boundary", "바이트 포인터");
+    // strcat reads what `s` holds.
+    has("uses.c:append_bang", "inout", "s:");
+    let clamp = report["excluded"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["id"].as_str().unwrap().ends_with(":clamp8"))
+        .unwrap_or_else(|| panic!("clamp8: {report}"));
+    assert!(codes(clamp).contains(&"header".to_string()), "{clamp}");
+    for id in [
+        "uses.c:count_upper",
+        "uses.c:name_len",
+        "uses.c:sum_ints",
+        "uses.c:clear_bytes",
+        "uses.c:clear_ints_sized",
+        "uses.c:copy_out",
+    ] {
+        let e = entry(&report, id);
+        assert!(
+            !codes(e).iter().any(|c| c == "boundary" || c == "inout"),
+            "{id}: {e}"
+        );
+    }
+
+    // No one reads errno: the same calls are no reason.
+    let quiet = USES_MAIN.replace(
+        "        if (errno == ERANGE)\n            perror(\"parse_num\");\n",
+        "",
+    );
+    assert_ne!(quiet, USES_MAIN);
+    write(&sample.join("src/main.c"), &quiet);
+    let report = suggest(&sample, dir.path());
+    for id in ["uses.c:parse_num", "uses.c:root"] {
+        let e = entry(&report, id);
+        assert!(!codes(e).contains(&"io".to_string()), "{id}: {e}");
+    }
+    write(&sample.join("src/main.c"), USES_MAIN);
+
+    let out = rustport().arg("record").arg(&sample).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    let selection = dir.path().join("rustport-partial.toml");
+    for (id, expect) in [
+        ("uses.c:load_be32", "바이트 포인터"),
+        ("uses.c:set_bits", "nbits"),
+        ("uses.c:upcase", "쓰는 포인터를 통해 읽습니다"),
+    ] {
+        write(&selection, &format!("functions = [\"{id}\"]\n"));
+        let out = convert(&sample, &selection, &dir.path().join("refused"));
+        assert_eq!(out.status.code(), Some(2), "{id}: {}", stdout_text(&out));
+        assert!(
+            stderr_text(&out).contains(expect),
+            "{id}: {}",
+            stderr_text(&out)
+        );
+    }
+
+    write(
+        &selection,
+        "functions = [\"uses.c:count_upper\", \"uses.c:name_len\", \"uses.c:sum_ints\", \"uses.c:copy_out\"]\n",
+    );
+    let out_dir = dir.path().join("out");
+    let out = convert(&sample, &selection, &out_dir);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    fs::write(out_dir.join("core/src/uses.rs"), USES_CORE).unwrap();
+    let report = run_json(&compare(&sample, &out_dir), "compare --partial uses");
+    assert_eq!(report["passed"], 4, "{report}");
+    assert_eq!(report["fallback_reasons"], json!({}), "{report}");
+    assert_eq!(report["core_failed"], json!({}), "{report}");
+    for (id, calls) in [
+        ("uses.c:count_upper", 3),
+        ("uses.c:name_len", 3),
+        ("uses.c:sum_ints", 1),
+        ("uses.c:copy_out", 2),
+    ] {
+        let f = &report["functions"][id];
+        assert_eq!(f["calls"], calls, "{id}: {f}");
+        assert_eq!(f["same"], calls, "{id}: {f}");
+    }
+}
+
+const USES_CORE: &str = "use std::mem::MaybeUninit;\n\npub fn count_upper(s: &[u8]) -> i32 {\n    s.iter().filter(|b| b.is_ascii_uppercase()).count() as i32\n}\n\npub fn name_len(s: &[u8]) -> usize {\n    s.len()\n}\n\npub fn sum_ints(v: &[i32], count: usize) -> i64 {\n    v[..count].iter().map(|&x| i64::from(x)).sum()\n}\n\nfn copy_in(dst: &mut [MaybeUninit<u8>], dst_size: usize, src: &[u8], src_len: usize) -> usize {\n    let n = src_len.min(dst_size);\n    for (slot, &b) in dst.iter_mut().zip(&src[..n]) {\n        slot.write(b);\n    }\n    n\n}\n\npub fn copy_out(dst: &mut [MaybeUninit<u8>], dst_size: usize, src: &[u8], src_len: usize) -> usize {\n    copy_in(dst, dst_size, src, src_len)\n}\n";
+
 /// Functions per file in the shapes below. clang's tree is about 50 KB a
 /// function here, and a file of 2000 is past the C frontend's 48 MB cap
 /// on it (refused, as it should be): the n functions are spread over
