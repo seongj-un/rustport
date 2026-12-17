@@ -166,19 +166,6 @@ def dataclass_fields(table):
     return tuple(names)
 
 
-def frozen_dataclass(kind):
-    """Whether a record class (`record_fields`) is a dataclass made with
-    `frozen=True`, read from its own `__dataclass_params__` without
-    running the program's code."""
-    params = kind.__dict__.get("__dataclass_params__")
-    if params is None or type(params).__module__ != "dataclasses":
-        return False
-    try:
-        return object.__getattribute__(params, "frozen") is True
-    except AttributeError:
-        return False
-
-
 def scalars_only(value):
     """Whether `value` is a tuple, a NamedTuple or a frozen dataclass whose
     items or fields are all scalars (`SCALAR_SHAPES`) or None, and so
@@ -190,7 +177,7 @@ def scalars_only(value):
             return False
         items = tuple.__iter__(value)
     else:
-        if record_fields(kind) is None or not (kind.__bases__ == (tuple,) or frozen_dataclass(kind)):
+        if record_fields(kind) is None or not frozen_record(kind):
             return False
         pairs = record_items(value, kind)
         if pairs is None or len(pairs) > MAX_ITEMS:
