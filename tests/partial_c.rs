@@ -237,6 +237,44 @@ fn the_reference_c_partial_conversion_passes_every_case() {
     assert_eq!(tree(&blockpack()), before, "the sample changed");
 }
 
+/// A chosen `static` function (`get_le32`, private to pack.c) is `pub` in
+/// the core the bind crate calls, and runs from convert to compare.
+#[test]
+fn a_chosen_static_c_function_is_public_in_the_core() {
+    let dir = tempfile::tempdir().unwrap();
+    let selection = dir.path().join("rustport-partial.toml");
+    write(&selection, "functions = [\"pack.c:get_le32\"]\n");
+    let out_dir = dir.path().join("out");
+    let out = convert(&blockpack(), &selection, &out_dir);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    let skeleton = fs::read_to_string(out_dir.join("core/src/pack.rs")).unwrap();
+    assert!(skeleton.contains("pub fn get_le32("), "{skeleton}");
+    let linked = fs::read_to_string(out_dir.join("c/pack.c")).unwrap();
+    assert!(
+        linked.contains("static uint32_t __rustport_orig_get_le32("),
+        "{linked}"
+    );
+    let reference =
+        fs::read_to_string(blockpack().join("reference-partial/core/src/pack.rs")).unwrap();
+    let private = "\nfn get_le32(";
+    assert!(reference.contains(private));
+    fs::write(
+        out_dir.join("core/src/pack.rs"),
+        reference.replace(private, "\npub fn get_le32("),
+    )
+    .unwrap();
+    let report = run_json(
+        &compare(&blockpack(), &out_dir),
+        "compare --partial get_le32",
+    );
+    assert_eq!(report["passed"], 14, "{report}");
+    assert_eq!(report["fallback_reasons"], json!({}), "{report}");
+    let f = &report["functions"]["pack.c:get_le32"];
+    assert!(f["calls"].as_u64().unwrap() > 0, "{f}");
+    assert_eq!(f["same"], f["calls"], "{f}");
+    assert_eq!(f["core_failed"], 0, "{f}");
+}
+
 /// A core that writes the comparison itself (stdout, the exit) or reads
 /// recorded answers through the C runtime's I/O is refused before cargo
 /// runs.

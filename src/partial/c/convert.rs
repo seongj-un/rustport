@@ -130,6 +130,7 @@ pub fn plan_for(
             .signature
             .as_deref()
             .and_then(|s| uninit_outputs(s, &boundary.params))
+            .and_then(|s| public(&s))
             .ok_or_else(|| {
                 Error::failed(format!(
                     "core 뼈대의 시그니처를 고치지 못했습니다: {}",
@@ -232,6 +233,17 @@ fn uninit_outputs(signature: &str, params: &[(String, CPass)]) -> Option<String>
     );
     syn::parse_str::<syn::ItemFn>(&format!("{new} {{}}")).ok()?;
     Some(new)
+}
+
+/// `signature` made `pub`: the bind crate calls a chosen function from
+/// outside the core crate, and the rules write a `static` C function's as
+/// private (`fn`) or, in a header, crate-wide (`pub(crate) fn`). None for
+/// any other start.
+fn public(signature: &str) -> Option<String> {
+    let rest = ["pub fn ", "pub(crate) fn ", "fn "]
+        .iter()
+        .find_map(|start| signature.strip_prefix(start))?;
+    Some(format!("pub fn {rest}"))
 }
 
 /// The run build's sources for `plan`: the rewritten files and the
@@ -380,5 +392,20 @@ mod tests {
             uninit_outputs("pub fn f(mut p: Vec<u8>)", &[slice(true)]),
             None
         );
+    }
+
+    #[test]
+    fn chosen_functions_are_public_in_the_core() {
+        for sig in [
+            "fn get_le32(mut at: &[u8], mut at_size: usize) -> u32",
+            "pub(crate) fn get_le32(mut at: &[u8], mut at_size: usize) -> u32",
+            "pub fn get_le32(mut at: &[u8], mut at_size: usize) -> u32",
+        ] {
+            assert_eq!(
+                public(sig).as_deref(),
+                Some("pub fn get_le32(mut at: &[u8], mut at_size: usize) -> u32")
+            );
+        }
+        assert_eq!(public("unsafe fn f()"), None);
     }
 }
