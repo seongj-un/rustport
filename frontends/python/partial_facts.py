@@ -90,6 +90,13 @@ MAX_METHOD_CHECKS = 256
 # names of project methods with effects (Momus's review of PR #97).
 BUILTIN_VALUE_TYPES = (str, bytes, bytearray, list, dict, set, frozenset, tuple)
 BUILTIN_ATTRS = frozenset(name for kind in BUILTIN_VALUE_TYPES for name in dir(kind))
+# Expressions whose value is a literal or a builtin container the
+# expression makes itself (no call of anything but builtin values').
+LITERAL_NODES = (ast.Constant, ast.JoinedStr, ast.List, ast.Tuple, ast.Dict, ast.Set, ast.ListComp,
+                 ast.SetComp, ast.DictComp, ast.GeneratorExp)
+# Past this many outside modules, builtins and project functions behind
+# one module-level name (`made_by`), what made it is not followed.
+MAX_MADE = 64
 # Annotation names whose values are builtin values (a subscript's
 # arguments read the same way), and those whose iteration gives values
 # of the subscript's first argument.
@@ -506,6 +513,11 @@ class Facts:
         self.changed_by_attr = {}
         # `class_scope` per function (by id: the trees live until the end).
         self.class_scopes = {}
+        # Method names module-level code puts on a project class from
+        # outside its body (`attach`) -> those classes.
+        self.attached = {}
+        # (rel, name) of a module-level name -> what made it (`made_by`).
+        self.made = {}
 
     def near(self, owner):
         """`owner` and the project classes its fields' annotations name, at
@@ -585,7 +597,18 @@ class Facts:
         # defining a name used, or per near class and name (both checked
         # against MAX_METHOD_CHECKS above).
         for attr in far:
-            if any(owner not in reach for owner in self.methods_by_name.get(attr, ())):
+            if any(owner not in reach for owner in self.methods_by_name.get(attr, ())) \
+                    or attr in self.attached:
+                cut = True
+                break
+        # A name put on a class from outside its body (`attach`): no
+        # definition says what that method calls. The smaller side is
+        # walked: near classes (MAX_NEAR_CLASSES a seed) or the classes
+        # having that name.
+        for attr in attrs:
+            owners = self.attached.get(attr)
+            if owners and (any(o in reach for o in owners) if len(owners) <= len(reach)
+                           else any(o in owners for o in reach)):
                 cut = True
                 break
         return out, cut
@@ -1312,6 +1335,7 @@ class Facts:
                 for inner in ast.walk(node):
                     for target, receiver in self.changes(module, inner, set()):
                         self.class_changed(self.class_change(module, target, receiver, None, set()))
+                    self.attach(module, inner)
         for func, me in scopes:
             _, local = scope_names(func)
             scope = self.scope_getter(module, func, me)
@@ -1319,6 +1343,36 @@ class Facts:
                 for inner in ast.walk(stmt):
                     for target, receiver in self.changes(module, inner, local):
                         self.class_changed(self.class_change(module, target, receiver, me, local, scope))
+
+    def attach(self, module, node):
+        """A name module-level code binds on a project class from outside
+        its body (`Cls.name = f`, `setattr(Cls, "name", f)` with a
+        constant name; Argus's second review of PR #97): in `attached`, a
+        method of that name whose effects are not known. A literal value
+        (`Cls.LIMIT = 3`) is no method. `setattr` changes the class
+        attribute as a store does."""
+        if isinstance(node, (ast.Assign, ast.AnnAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            value = node.value
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "setattr" \
+                and self.resolve_chain(module, "setattr", [])[0] is None \
+                and len(node.args) == 3 and not node.keywords \
+                and isinstance(node.args[1], ast.Constant) and type(node.args[1].value) is str:
+            targets = [ast.Attribute(value=node.args[0], attr=node.args[1].value, ctx=ast.Store())]
+            value = node.args[2]
+        else:
+            return
+        if value is None or isinstance(value, LITERAL_NODES):
+            return
+        for target in targets:
+            if not isinstance(target, ast.Attribute):
+                continue
+            found = self.class_attr_of(module, target, None, set())
+            if found is None or found[3]:
+                continue
+            self.attached.setdefault(found[2], set()).add(found[:2])
+            if not isinstance(node, (ast.Assign, ast.AnnAssign)):
+                self.class_changed(found[:3] + (target,))
 
     def class_changed(self, found):
         """Notes a change `class_change` found: a known class's attribute,
@@ -1524,7 +1578,8 @@ class Facts:
                 # field chain settles, that class's; on one nothing settles,
                 # unresolved when no builtin value has the name, else
                 # deferred to the cases' calls at that place.
-                if isinstance(node, ast.Attribute) and node.attr in self.methods_by_name:
+                if isinstance(node, ast.Attribute) \
+                        and (node.attr in self.methods_by_name or node.attr in self.attached):
                     held = receiver_kind(node.value)
                     if held != BUILTIN:
                         attrs.add(node.attr)
@@ -1708,6 +1763,7 @@ def main(argv):
     out = {
         "python": ".".join(str(p) for p in sys.version_info[:3]),
         "modules": sorted(project.files),
+        "attached_methods": sorted(facts.attached),
         # Per module, the first line that runs code at import (suggest
         # leaves out the functions of an entry script with one: the
         # function comparison imports the script).

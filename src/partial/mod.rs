@@ -53,6 +53,12 @@ pub struct Facts {
     /// Every module-level class.
     #[serde(default)]
     pub classes: Vec<ClassFacts>,
+    /// The names module-level code binds on a project class
+    /// (`Cls.name = f`, `setattr(Cls, "name", f)`): methods put on it from
+    /// outside its body, what they do not known (Argus's second review of
+    /// PR #97).
+    #[serde(default)]
+    pub attached_methods: Vec<String>,
     pub errors: Vec<String>,
 }
 

@@ -881,6 +881,58 @@ fn suggest_counts_what_it_cannot_read_in_a_method_as_an_effect() {
     assert!(codes(p1).is_empty(), "{p1}");
 }
 
+/// A method put on a project class from outside its body at module level
+/// (`setattr(A6, "get", log_get)`, `A7.index = log_get`; Argus's second
+/// review of PR #97) is one of that name whose effects are not known: a
+/// call of the name in a branch the case does not take is left out (`p6`,
+/// `p7`), and so is one on an object of that class (`p8`, statically). A
+/// literal put on a class is no method (`A8.LIMIT`), and a name no class
+/// has stays (`p9`).
+#[test]
+fn suggest_counts_methods_put_on_a_class_from_outside() {
+    let dir = tempfile::tempdir().unwrap();
+    let m6 = concat!(
+        "from dataclasses import dataclass\n\n\n",
+        "def log_get(self, k):\n    print(\"get\", k)\n    return k\n\n\n",
+        "@dataclass\nclass A6:\n    base: int\n\n\n",
+        "@dataclass\nclass A7:\n    base: int\n\n\n",
+        "@dataclass\nclass A8:\n    base: int\n\n\n",
+        "setattr(A6, \"get\", log_get)\nA7.index = log_get\nA8.LIMIT = 3\n\n\n",
+        "def p6(t, k: int, rare: bool) -> int:\n    if rare:\n        return t.get(k)\n    return k\n\n\n",
+        "def p7(t, k: int, rare: bool) -> int:\n    if rare:\n        return t.index(k)\n    return k\n\n\n",
+        "def p8(t: A7, k: int) -> int:\n    if k < 0:\n        return t.index(k)\n    return k\n\n\n",
+        "def p9(t, k: int, rare: bool) -> int:\n    if rare:\n        return t.count(k)\n    return k\n",
+    );
+    let main = concat!(
+        "import sys\n\nfrom m6 import A6, A7, p6, p7, p8, p9\n\n",
+        "if __name__ == \"__main__\":\n    rare = len(sys.argv) > 1\n",
+        "    print(p6(A6(1), 2, rare), p7(A7(1), 2, rare), p8(A7(1), 2), p9([1, 2], 2, rare))\n",
+    );
+    let sample = py_sample(
+        dir.path(),
+        "m6",
+        &[("m6.py", m6), ("main.py", main)],
+        &[("plain", "[]")],
+    );
+    let facts =
+        rustport::partial::read_facts(&sample.join("src")).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(facts.attached_methods, ["get", "index"]);
+    let report = suggest(&sample, false, dir.path());
+    for (id, name) in [("p6", "get"), ("p7", "index")] {
+        let e = entry(&report, &format!("m6.py:{id}"));
+        assert!(codes(e).contains(&"method_calls".to_string()), "{id}: {e}");
+        assert!(
+            details(e).contains("케이스가 지나지 않은 호출")
+                && details(e).contains(&format!(".{name}()")),
+            "{id}: {e}"
+        );
+    }
+    let p8 = entry(&report, "m6.py:p8");
+    assert!(codes(p8).contains(&"method_calls".to_string()), "{p8}");
+    let p9 = entry(&report, "m6.py:p9");
+    assert!(codes(p9).is_empty(), "{p9}");
+}
+
 /// A case whose recording run leaves no record (it ends with
 /// `os._exit`, as a timeout or a crash would) leaves every function
 /// unjudged and names the case (Momus's review of PR #97: the functions

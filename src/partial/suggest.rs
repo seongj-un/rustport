@@ -981,7 +981,13 @@ pub fn analyze(
             loop_depth: f.loop_depth,
         });
     }
-    deferred_reasons(&mut judged, &facts.functions, &callees, measured.as_ref());
+    deferred_reasons(
+        &mut judged,
+        &facts.functions,
+        &facts.attached_methods,
+        &callees,
+        measured.as_ref(),
+    );
     // A case whose `ints` run left no record: what that run checks
     // (changed arguments, returned arguments, the calls each site made) is
     // not known for any function, so none is judged (Momus's review of PR
@@ -1058,10 +1064,14 @@ fn has_effect(reasons: &[Reason]) -> bool {
 /// cases reached is judged by what it called: a project method is in the
 /// bundle through the cases' calls, a builtin's is no project call.
 /// Without a sample nothing is reached, so `convert --partial` refuses
-/// such a function.
+/// such a function. A method is free of effects only when its own
+/// reasons and those of what it calls are all [`NO_EFFECT_CODES`]; a
+/// name put on a project class from outside its body (`attached`) is a
+/// method whose effects are not known.
 fn deferred_reasons(
     judged: &mut [Judged],
     functions: &[FunctionFacts],
+    attached: &[String],
     callees: &[Vec<usize>],
     measured: Option<&Measured>,
 ) {
@@ -1093,6 +1103,7 @@ fn deferred_reasons(
         .zip(&effect)
         .filter(|(f, e)| f.method && **e)
         .map(|(f, _)| f.name.as_str())
+        .chain(attached.iter().map(String::as_str))
         .collect();
     for (i, f) in functions.iter().enumerate() {
         let reached = measured.and_then(|m| m.sites.get(&f.file));
@@ -1116,7 +1127,7 @@ fn deferred_reasons(
             judged[i].reasons.push(Reason::new(
                 "method_calls",
                 format!(
-                    "케이스가 지나지 않은 호출: {}. 클래스를 정할 수 없는 객체에 쓴 이름이고, 같은 이름의 프로젝트 메서드가 입출력·상태 변경 같은 효과를 냅니다. 케이스가 그 호출을 지나야 무엇을 불렀는지 알 수 있어 뺍니다",
+                    "케이스가 지나지 않은 호출: {}. 클래스를 정할 수 없는 객체에 쓴 이름이고, 같은 이름의 프로젝트 메서드가 입출력·상태 변경 같은 효과를 내거나 효과를 알 수 없습니다(데코레이터, 클래스 밖에서 붙인 메서드). 케이스가 그 호출을 지나야 무엇을 불렀는지 알 수 있어 뺍니다",
                     open.join(", ")
                 ),
             ));
