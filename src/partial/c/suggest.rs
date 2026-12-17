@@ -24,7 +24,8 @@ use crate::lang::Lang;
 use crate::partial::SUGGEST_FILE;
 use crate::partial::c::c_file;
 use crate::partial::c::facts::{
-    CFacts, CFunction, DYNAMIC_FUNCTIONS, IO_FUNCTIONS, NONDETERMINISTIC_FUNCTIONS,
+    CFacts, CFunction, DYNAMIC_FUNCTIONS, ERRNO_READERS, ERRNO_SETTING, IO_FUNCTIONS,
+    NONDETERMINISTIC_FUNCTIONS,
 };
 use crate::partial::c::profile::{self, PROF_FILE};
 use crate::partial::c::shape::{self, Boundary, Reader};
@@ -126,12 +127,14 @@ fn named(list: &[&str], used: &BTreeSet<String>) -> Vec<String> {
         .collect()
 }
 
-/// The reasons of one function that are its own.
+/// The reasons of one function that are its own. `reads_errno`: a
+/// function of the project that reads `errno`, if any.
 fn own_reasons(
     f: &CFunction,
     entry: bool,
     unsupported: &[(u32, String)],
     boundary: Option<&Found>,
+    reads_errno: Option<&str>,
 ) -> Vec<Reason> {
     let mut reasons = Vec::new();
     if entry {
@@ -151,6 +154,19 @@ fn own_reasons(
             format!(
                 "입출력, 프로세스, errno를 다룹니다({}). core는 원본 프로세스 안에서 돌므로 파일·표준 스트림·종료를 쓰지 않습니다",
                 what.join(", ")
+            ),
+        ));
+    }
+    let sets_errno = named(ERRNO_SETTING, &f.std_calls);
+    if let Some(reader) = reads_errno
+        && !sets_errno.is_empty()
+    {
+        reasons.push(Reason::new(
+            "io",
+            format!(
+                "errno를 바꾸는 C 라이브러리 함수를 부릅니다({}). 프로그램이 errno를 읽으므로({}) 원본과 같아야 하는데, core는 C 프로그램의 errno를 바꿀 수 없습니다",
+                sets_errno.join(", "),
+                escape_controls(reader)
             ),
         ));
     }
@@ -302,6 +318,15 @@ pub fn analyze(
                 .collect()
         })
         .collect();
+    let reads_errno = facts
+        .functions
+        .iter()
+        .find(|f| {
+            f.std_calls
+                .iter()
+                .any(|c| ERRNO_READERS.contains(&c.as_str()))
+        })
+        .map(|f| f.id.as_str());
     let mut judged = Vec::with_capacity(facts.functions.len());
     for f in &facts.functions {
         let entry = f.name == "main" && program.entry.as_deref() == Some(f.module.as_str());
@@ -310,6 +335,7 @@ pub fn analyze(
             entry,
             unsupported.get(f.file.as_str()).map_or(&[], Vec::as_slice),
             boundaries.get(&f.id),
+            reads_errno,
         );
         judged.push(Judged {
             id: f.id.clone(),

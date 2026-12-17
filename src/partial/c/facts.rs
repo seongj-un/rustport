@@ -458,6 +458,87 @@ pub const IO_FUNCTIONS: &[&str] = &[
     "isatty",
 ];
 
+/// C library functions that set `errno` on an error (a number out of
+/// range, a domain error). The core cannot set the program's `errno`, so
+/// a function calling one stays in C when the program reads `errno`
+/// anywhere ([`ERRNO_READERS`]). `malloc` and the like set it only when
+/// memory runs out and are not listed.
+pub const ERRNO_SETTING: &[&str] = &[
+    "strtol",
+    "strtoul",
+    "strtoll",
+    "strtoull",
+    "strtoimax",
+    "strtoumax",
+    "strtod",
+    "strtof",
+    "strtold",
+    "atoi",
+    "atol",
+    "atoll",
+    "atof",
+    "wcstol",
+    "wcstoul",
+    "wcstod",
+    "mbstowcs",
+    "wcstombs",
+    "mbrtowc",
+    "mbtowc",
+    "wcrtomb",
+    "sqrt",
+    "sqrtf",
+    "sqrtl",
+    "pow",
+    "powf",
+    "powl",
+    "exp",
+    "expf",
+    "expl",
+    "exp2",
+    "expm1",
+    "log",
+    "logf",
+    "logl",
+    "log10",
+    "log10f",
+    "log2",
+    "log2f",
+    "log1p",
+    "acos",
+    "acosf",
+    "asin",
+    "asinf",
+    "acosh",
+    "atanh",
+    "cosh",
+    "sinh",
+    "fmod",
+    "fmodf",
+    "remainder",
+    "ldexp",
+    "scalbn",
+    "hypot",
+    "lgamma",
+    "tgamma",
+    "lround",
+    "llround",
+    "lrint",
+    "llrint",
+];
+
+/// What reads `errno`: naming it (`__errno_location`) and the functions
+/// that print it.
+pub const ERRNO_READERS: &[&str] = &[
+    "__errno_location",
+    "perror",
+    "strerror",
+    "strerror_r",
+    "err",
+    "verr",
+    "warn",
+    "vwarn",
+];
+
 /// Functions whose result changes from run to run or with the locale.
 pub const NONDETERMINISTIC_FUNCTIONS: &[&str] = &[
     "time",
