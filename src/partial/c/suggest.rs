@@ -22,6 +22,7 @@ use crate::fsutil::{self, TREE_LIMITS};
 use crate::ir::{self, Item, Program};
 use crate::lang::Lang;
 use crate::partial::SUGGEST_FILE;
+use crate::partial::c::c_file;
 use crate::partial::c::facts::{
     CFacts, CFunction, DYNAMIC_FUNCTIONS, IO_FUNCTIONS, NONDETERMINISTIC_FUNCTIONS,
 };
@@ -217,7 +218,9 @@ fn own_reasons(
             "매크로가 쓴 정의입니다(연결 코드가 원본 정의를 고칠 수 없습니다)",
         ));
     }
-    if f.file != f.module {
+    // A header without a `.c` beside it is its own module, and still not
+    // a file the linking code can rewrite.
+    if f.file != f.module || !c_file(&f.file) {
         reasons.push(Reason::new(
             "header",
             format!(
