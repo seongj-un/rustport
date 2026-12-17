@@ -680,9 +680,13 @@ pub(crate) fn check_skeleton(
         .as_deref()
         .map(commands::prepare_target_dir)
         .transpose()?;
-    let prepared =
-        commands::prepare_converted_build(&options.out, target_dir.as_deref(), isolation)
-            .map_err(|f| f.error)?;
+    let prepared = commands::prepare_converted_build(
+        &options.out,
+        target_dir.as_deref(),
+        isolation,
+        skeleton.runtime(),
+    )
+    .map_err(|f| f.error)?;
     match prepared.build(
         &options.out,
         &skeleton.package,

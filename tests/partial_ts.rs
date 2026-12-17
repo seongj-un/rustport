@@ -822,9 +822,12 @@ fn a_module_named_like_a_refused_name_takes_another_name() {
             "{text}\npub fn peek() -> bool {{\n    std::fs::read(\"calls.json\").is_ok()\n}}\n"
         ),
     );
-    let found = rustport::crate_check::check(&whole, rustport::crate_check::Origin::Converted)
-        .unwrap_err()
-        .join("\n");
+    let found = rustport::crate_check::check(
+        &whole,
+        rustport::crate_check::Origin::Converted(rustport::crate_check::CoreRuntime::Js),
+    )
+    .unwrap_err()
+    .join("\n");
     assert!(
         found
             .contains("src/c_ts.rs: 변환된 크레이트는 런타임 파일 밖에서 std::fs를 쓸 수 없습니다"),

@@ -122,9 +122,10 @@ pub const PARTIAL_REFUSED_GO: &[&str] = &[
     "flag",
 ];
 
-/// The runtime a partial core is planned with: the only runtime files it
-/// may hold (issue #99: the C runtime in a TS core read the function
-/// comparison's input) and the runtime functions it may not name.
+/// The runtime of a crate's language: the only runtime files it may hold
+/// (issue #99: the C runtime in a TS core read the function comparison's
+/// input; issue #101: the same for a whole conversion), and the runtime
+/// functions a partial core planned with it may not name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CoreRuntime {
     /// TypeScript: `src/js.rs`.
@@ -138,6 +139,17 @@ pub enum CoreRuntime {
 }
 
 impl CoreRuntime {
+    /// Its runtime files as rustport writes them, (path, text): what
+    /// [`crate::skeleton::Skeleton::render`] puts in a converted crate.
+    pub fn files(self) -> Vec<(&'static str, &'static str)> {
+        match self {
+            CoreRuntime::Js => vec![(RUNTIME_JS_PATH, RUNTIME_JS)],
+            CoreRuntime::C => vec![(RUNTIME_C_PATH, RUNTIME_C)],
+            CoreRuntime::Py => RUNTIME_PY.to_vec(),
+            CoreRuntime::Go => RUNTIME_GO.to_vec(),
+        }
+    }
+
     /// Whether `rel` is one of its runtime files.
     fn owns(self, rel: &str) -> bool {
         match self {
@@ -244,12 +256,18 @@ pub enum Origin {
     /// A crate a person gives (`compare --rust`). It may use `std::fs`:
     /// it is the user's own code, and inside rustport it runs confined.
     Given,
-    /// A crate `convert` wrote. Outside its runtime files (`src/js.rs`,
-    /// `src/py.rs`, `src/py/`) only the rules and the model wrote it, and
-    /// it may not name a `fs` module: files go through the runtime, so
-    /// the answer check sees every write of the program that later runs
-    /// unconfined (`docs/sandbox.md`).
-    Converted,
+    /// A crate `convert` wrote from a program in the given runtime's
+    /// language. Outside its runtime files (`src/js.rs`, `src/py.rs` and
+    /// `src/py/`, `src/c.rs`, `src/go.rs` and `src/go/`) only the rules and
+    /// the model wrote it, and it may not name a `fs` module: files go
+    /// through the runtime, so the answer check sees every write of the
+    /// program that later runs unconfined (`docs/sandbox.md`). Its runtime
+    /// files are its language's only and rustport's byte for byte (issue
+    /// #101, as [`Origin::PartialCore`]), since they are not scanned:
+    /// another language's runtime path holds no file, so a project module
+    /// written there (`c.ts` as `src/c.rs`) is refused, not taken for the
+    /// runtime, whatever names the rules reserve.
+    Converted(CoreRuntime),
     /// The core crate of a partial conversion (`docs/partial.md`, issue
     /// #99), planned with the given runtime. It runs inside the original's
     /// process, also during the function comparison whose report decides
@@ -339,6 +357,21 @@ pub fn check(dir: &Path, origin: Origin) -> Result<Checked, Vec<String>> {
             if runtime_text(rel) != Some(text.as_str()) {
                 problems.push(format!(
                     "{rel}: 부분 변환 core의 런타임 파일은 rustport의 런타임과 같아야 합니다(런타임 파일은 검사하지 않으므로 고칠 수 없습니다)"
+                ));
+            }
+        }
+        if let Origin::Converted(language) = origin
+            && runtime
+        {
+            if !language.owns(rel) {
+                problems.push(format!(
+                    "{rel}: 변환한 크레이트에는 그 언어({language})의 런타임 파일만 둘 수 있습니다(이 경로는 다른 언어의 런타임 자리라 검사하지 않는 파일로 보이므로, 프로젝트 모듈도 여기에 둘 수 없습니다)"
+                ));
+                continue;
+            }
+            if runtime_text(rel) != Some(text.as_str()) {
+                problems.push(format!(
+                    "{rel}: 변환한 크레이트의 런타임 파일은 rustport의 런타임과 같아야 합니다(런타임 파일은 std::fs 검사를 하지 않으므로 고칠 수 없습니다)"
                 ));
             }
         }
@@ -897,7 +930,9 @@ mod tests {
 
     /// A converted crate may not name a `fs` module outside its runtime
     /// files (files go through the runtime); a given crate may, and so may
-    /// the runtime files themselves.
+    /// the runtime files themselves, as rustport writes them for the
+    /// crate's language (issue #101: before, any text at any language's
+    /// runtime path was taken for the runtime).
     #[test]
     fn a_converted_crate_uses_fs_only_in_its_runtime_files() {
         let forms = [
@@ -912,7 +947,9 @@ mod tests {
         ];
         for main_rs in forms {
             let dir = krate(PACKAGE, main_rs);
-            let found = check(dir.path(), Origin::Converted).unwrap_err().join("\n");
+            let found = check(dir.path(), Origin::Converted(CoreRuntime::Js))
+                .unwrap_err()
+                .join("\n");
             assert!(
                 found.contains(
                     "src/main.rs: 변환된 크레이트는 런타임 파일 밖에서 std::fs를 쓸 수 없습니다"
@@ -921,33 +958,122 @@ mod tests {
             );
             assert!(check(dir.path(), Origin::Given).is_ok(), "{main_rs}");
         }
-        // The runtime files, and a field, method or local named fs.
-        let dir = krate(
-            PACKAGE,
-            "use std::collections::HashMap;\nmod py;\nmod js;\nstruct S { fs: u8 }\nfn main() { let fs = S { fs: 1 }; let _ = (fs.fs, HashMap::<u8, u8>::new()); }\n",
+        // Each language's runtime files as rustport writes them (they use
+        // `std::fs`), and a field, method or local named fs.
+        for language in RUNTIMES {
+            let dir = krate(
+                PACKAGE,
+                "use std::collections::HashMap;\nstruct S { fs: u8 }\nfn main() { let fs = S { fs: 1 }; let _ = (fs.fs, HashMap::<u8, u8>::new()); }\n",
+            );
+            let files = language.files();
+            assert!(
+                files.iter().any(|(_, text)| text.contains("fs::")),
+                "{language}"
+            );
+            for (path, text) in files {
+                let file = dir.path().join(path);
+                fs::create_dir_all(file.parent().unwrap()).unwrap();
+                fs::write(file, text).unwrap();
+            }
+            let checked = check(dir.path(), Origin::Converted(language));
+            assert!(checked.is_ok(), "{language}: {checked:?}");
+        }
+    }
+
+    /// A converted crate holds its own language's runtime files only, each
+    /// as rustport wrote it (issue #101, Argus's note 1 on PR #100's third
+    /// review). Another language's runtime path is refused whatever it
+    /// holds: that runtime byte for byte, or a project module written
+    /// there (`c.ts` as `src/c.rs`) that uses `std::fs`, which used to pass
+    /// as a runtime file. Its own runtime changed by a line is refused.
+    #[test]
+    fn a_converted_crate_holds_only_its_own_runtime_as_written() {
+        let mut files: Vec<(CoreRuntime, &str, &str)> = vec![
+            (CoreRuntime::Js, RUNTIME_JS_PATH, RUNTIME_JS),
+            (CoreRuntime::C, RUNTIME_C_PATH, RUNTIME_C),
+        ];
+        files.extend(RUNTIME_PY.iter().map(|(p, t)| (CoreRuntime::Py, *p, *t)));
+        files.extend(RUNTIME_GO.iter().map(|(p, t)| (CoreRuntime::Go, *p, *t)));
+        let module = "pub fn r() -> usize { std::fs::read(\"x\").map(|b| b.len()).unwrap_or(0) }\n";
+        for language in RUNTIMES {
+            for (owner, path, text) in &files {
+                for (what, content) in [("runtime", *text), ("module", module)] {
+                    let dir = krate(PACKAGE, "fn main() {}\n");
+                    let file = dir.path().join(path);
+                    fs::create_dir_all(file.parent().unwrap()).unwrap();
+                    fs::write(file, content).unwrap();
+                    let checked = check(dir.path(), Origin::Converted(language));
+                    if *owner == language && what == "runtime" {
+                        assert!(checked.is_ok(), "{language} {path}: {checked:?}");
+                        continue;
+                    }
+                    let found = checked.unwrap_err().join("\n");
+                    let expected = if *owner == language {
+                        format!(
+                            "{path}: 변환한 크레이트의 런타임 파일은 rustport의 런타임과 같아야"
+                        )
+                    } else {
+                        format!("{path}: 변환한 크레이트에는 그 언어({language})의 런타임 파일만")
+                    };
+                    assert!(
+                        found.contains(&expected),
+                        "{language} {path} {what}: {found}"
+                    );
+                }
+            }
+        }
+        // One line added to the crate's own runtime.
+        let dir = krate(PACKAGE, "fn main() {}\n");
+        fs::write(
+            dir.path().join(RUNTIME_JS_PATH),
+            format!("{RUNTIME_JS}\npub fn w() {{ let _ = std::fs::write(\"x\", \"y\"); }}\n"),
+        )
+        .unwrap();
+        let found = check(dir.path(), Origin::Converted(CoreRuntime::Js))
+            .unwrap_err()
+            .join("\n");
+        assert!(
+            found.contains("src/js.rs: 변환한 크레이트의 런타임 파일은 rustport의 런타임과 같아야"),
+            "{found}"
         );
-        fs::write(
-            dir.path().join("src/js.rs"),
-            "pub fn r() { let _ = std::fs::read(\"x\"); }\n",
-        )
-        .unwrap();
-        fs::write(
-            dir.path().join("src/py.rs"),
-            "pub mod csv;\npub fn r() { let _ = std::fs::read(\"x\"); }\n",
-        )
-        .unwrap();
-        fs::create_dir_all(dir.path().join("src/py")).unwrap();
-        fs::write(
-            dir.path().join("src/py/csv.rs"),
-            "use std::fs::File;\npub fn r() { let _ = File::open(\"x\"); }\n",
-        )
-        .unwrap();
-        assert_eq!(
-            check(dir.path(), Origin::Converted),
-            Ok(Checked {
-                dependencies: vec![],
-                unsafe_count: 0
-            })
+    }
+
+    /// The converted crate check of n modules beside the Go runtime (the
+    /// one with the most runtime files): n = 2000 and 4000, 4000 within four
+    /// times 2000 plus a second (each file is looked up in a fixed list once
+    /// and the runtime compared once).
+    #[test]
+    fn a_converted_crate_check_of_2000_modules_runs_in_time() {
+        let mut took = Vec::new();
+        for n in [2000usize, 4000] {
+            let mut main_rs = String::new();
+            for i in 0..n {
+                main_rs.push_str(&format!("mod m{i};\n"));
+            }
+            main_rs.push_str("fn main() {}\n");
+            let dir = krate(PACKAGE, &main_rs);
+            for i in 0..n {
+                fs::write(
+                    dir.path().join(format!("src/m{i}.rs")),
+                    format!("pub fn f{i}(x: i64) -> i64 {{ x + {i} }}\n"),
+                )
+                .unwrap();
+            }
+            for (path, text) in RUNTIME_GO {
+                let file = dir.path().join(path);
+                fs::create_dir_all(file.parent().unwrap()).unwrap();
+                fs::write(file, text).unwrap();
+            }
+            let started = std::time::Instant::now();
+            let checked = check(dir.path(), Origin::Converted(CoreRuntime::Go));
+            took.push(started.elapsed().as_secs_f64());
+            assert!(checked.is_ok(), "{checked:?}");
+        }
+        assert!(
+            took[1] < 4.0 * took[0] + 1.0,
+            "n=2000 {:.3}s, n=4000 {:.3}s",
+            took[0],
+            took[1]
         );
     }
 
@@ -1332,11 +1458,8 @@ mod tests {
                 found.contains("부분 변환 core"),
                 "{runtime}: {main_rs}: {found}"
             );
-            assert!(
-                check(dir.path(), Origin::Converted).is_ok(),
-                "{main_rs}: {:?}",
-                check(dir.path(), Origin::Converted)
-            );
+            let converted = check(dir.path(), Origin::Converted(runtime));
+            assert!(converted.is_ok(), "{main_rs}: {converted:?}");
         }
     }
 
@@ -1460,7 +1583,7 @@ mod tests {
             let origin = Origin::PartialCore(runtime);
             assert_eq!(
                 check(dir.path(), origin),
-                check(dir.path(), Origin::Converted)
+                check(dir.path(), Origin::Converted(runtime))
             );
             assert!(check(dir.path(), origin).is_ok(), "{runtime}");
             let (first, text) = files[0];
@@ -1470,7 +1593,15 @@ mod tests {
                 found.contains(&format!("{first}: 부분 변환 core의 런타임 파일은")),
                 "{found}"
             );
-            assert!(check(dir.path(), Origin::Converted).is_ok());
+            // A whole conversion's runtime is held to the same bytes
+            // (issue #101).
+            let found = check(dir.path(), Origin::Converted(runtime))
+                .unwrap_err()
+                .join("\n");
+            assert!(
+                found.contains(&format!("{first}: 변환한 크레이트의 런타임 파일은")),
+                "{found}"
+            );
         }
     }
 
