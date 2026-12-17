@@ -1882,16 +1882,36 @@ const RETURNS_RECEIVER = new Set(["sort", "reverse", "fill", "copyWithin"]);
 const NEW_ARRAY_METHODS = new Set([...COPY_METHODS, "map", "flat", "flatMap"]);
 
 /** Whether a method call makes a new array (`NEW_ARRAY_METHODS` of a
- * receiver the checker types as an array). */
+ * receiver the checker types as an array, `arrayTyped`). */
 function arrayCopy(call) {
   const method = bare(call.expression);
   if (!NEW_ARRAY_METHODS.has(method.name.text)) return false;
   try {
-    return checker.isArrayType(checker.getTypeAtLocation(method.expression));
+    return arrayTyped(checker.getNonNullableType(checker.getTypeAtLocation(method.expression)), 0);
   } catch (err) {
     if (err instanceof RangeError) return false;
     throw err;
   }
+}
+
+/** Whether every member of a type is an array, a readonly array or a
+ * tuple (Momus's note 2 on PR #105): a union of them (`Row[] | Row2[]`),
+ * the receiver of `a?.slice()` without `null` and `undefined`, a type
+ * parameter by its constraint (`T extends Row[]`; the checker already
+ * gives the constraint where `a?.slice()` reads it). Not `any` (anything
+ * may be under it), and not a class extending `Array` by its declared
+ * type, whose `slice` may hand back the receiver itself
+ * (`checker.isArrayLikeType` takes that class). */
+function arrayTyped(type, depth) {
+  const members = type.isUnion() ? type.types : [type];
+  return members.length > 0 && members.every((t) => {
+    if (t.flags & ts.TypeFlags.TypeParameter) {
+      const constraint = checker.getBaseConstraintOfType(t);
+      return depth === 0 && constraint !== undefined
+        && arrayTyped(checker.getNonNullableType(constraint), depth + 1);
+    }
+    return checker.isArrayType(t) || checker.isTupleType(t);
+  });
 }
 // Operators whose result may be either of their sides (issue #101). `&&`
 // is not one: its left is the result only when falsy (`false`, `0`, `""`,

@@ -1839,6 +1839,73 @@ export function gm10(): number { return m10(TM10); }
     }
 }
 
+/// What a copy is made from (Momus's note 2 on PR #105): an array, a
+/// readonly array, a tuple, a union of them or a type parameter bound to
+/// one, seen without `null` and `undefined` (`a?.slice()`, also when the
+/// type parameter's bound holds `undefined`). Changing only such a copy
+/// changes no parameter, so a function handing the copying function module
+/// state writes nothing.
+#[test]
+fn ts_facts_take_a_copy_of_unions_tuples_and_type_parameters() {
+    let core = r#"type Row = { n: number };
+type Row2 = { n: number; tag: string };
+function c1(a?: Row[]): number {
+  const xs = a?.slice() ?? [];
+  xs.sort((p, q) => p.n - q.n);
+  return xs.length;
+}
+function c2(a: Row[] | Row2[]): number {
+  const xs = a.slice();
+  xs.reverse();
+  return xs.length;
+}
+function c3(a: [Row, Row]): number {
+  const xs = a.slice();
+  xs.reverse();
+  return xs.length;
+}
+function c4<T extends Row[]>(a: T): number {
+  const xs = a.slice();
+  xs.reverse();
+  return xs.length;
+}
+function c5<T extends Row[] | undefined>(a: T): number {
+  const xs = a?.slice() ?? [];
+  xs.reverse();
+  return xs.length;
+}
+const TC1: Row[] = [{ n: 1 }];
+const TC4: Row[] = [{ n: 1 }];
+export function gc1(): number { return c1(TC1); }
+export function gc4(): number { return c4(TC4); }
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    write(&src.join("package.json"), "{\"type\": \"module\"}\n");
+    write(&src.join("core.ts"), core);
+    let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+    let function = |name: &str| {
+        let id = format!("core.ts:{name}");
+        facts
+            .facts
+            .functions
+            .iter()
+            .find(|f| f.id == id)
+            .unwrap_or_else(|| panic!("{id}"))
+    };
+    for name in ["c1", "c2", "c3", "c4", "c5"] {
+        let f = function(name);
+        assert!(
+            f.mutated_params.is_empty(),
+            "{name}: {:?}",
+            f.mutated_params
+        );
+    }
+    for name in ["gc1", "gc4"] {
+        assert!(function(name).writes_state.is_empty(), "{name}");
+    }
+}
+
 /// `suggest` on a project with an unnamed default function and class
 /// (issue #101, Argus's note 2 on PR #100's third review): the extractor no
 /// longer stops it, and the facts' rule for such an export (no project
