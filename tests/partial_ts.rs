@@ -1906,6 +1906,157 @@ export function gc4(): number { return c4(TC4); }
     }
 }
 
+/// An element of a copy changed in place, with no local name, is an
+/// element of the receiver (Argus's note 1 (1) and Momus's note 3 on PR
+/// #105): `a.slice()[0].n = 1`, the `filter`, `find`, `map` and `toSorted`
+/// element writes, through a copy of a copy and through either side, also
+/// on module state. Changing such a copy itself in place changes no
+/// parameter (`p1` to `p5`), unless its type shows no copy (`any`, a class
+/// extending `Array` whose `slice` hands back itself), as a local name
+/// holding it is judged (`e11`).
+#[test]
+fn ts_facts_take_an_element_changed_through_an_unnamed_copy() {
+    let core = r#"type Row = { n: number };
+class Bag extends Array<Row> {
+  override slice(): this {
+    return this;
+  }
+}
+function p1(a: Row[]): number {
+  a.slice()[0] = { n: 1 };
+  return 0;
+}
+function p2(a: Row[]): number {
+  a.filter((r) => r.n > 0).push({ n: 2 });
+  return 0;
+}
+function p3(a: Row[], b: Row[], f: boolean): number {
+  (f ? a : b).slice()[0] = { n: 1 };
+  return 0;
+}
+function p4(a: Row[]): number {
+  delete a.slice()[0];
+  return 0;
+}
+function p5(a: [Row, Row], r: readonly Row[]): number {
+  a.slice().reverse();
+  r.filter((x) => x.n > 0).push({ n: 1 });
+  return 0;
+}
+function e1(a: Row[]): number {
+  a.slice()[0].n = 1;
+  return 0;
+}
+function e2(a: Row[]): number {
+  a.filter((r) => r.n > 0)[0].n = 0;
+  return 0;
+}
+function e3(a: Row[]): number {
+  a.slice().at(0)!.n = 1;
+  return 0;
+}
+function e4(a: Row[]): number {
+  a.slice().find((r) => r.n > 0)!.n = 1;
+  return 0;
+}
+function e5(a: Row[]): number {
+  a.map((r) => r)[0].n = 1;
+  return 0;
+}
+function e6(a: Row[]): number {
+  a.toSorted((p, q) => p.n - q.n).at(0)!.n = 1;
+  return 0;
+}
+function e7(a: Row[][]): number {
+  a.slice().filter((r) => r.length > 0)[0].push({ n: 1 });
+  return 0;
+}
+function e8(a: Row[], b: Row[], f: boolean): number {
+  (f ? a : b).slice()[0].n = 1;
+  return 0;
+}
+function e9(b: Bag): number {
+  b.slice().push({ n: 1 });
+  return 0;
+}
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function e10(a: any): number {
+  a.slice().push(1);
+  return 0;
+}
+function e11(b: Bag): number {
+  const xs = b.slice();
+  xs.push({ n: 1 });
+  return xs.length;
+}
+const TP1: Row[] = [{ n: 1 }];
+const TP2: Row[] = [{ n: 1 }];
+const TE1: Row[] = [{ n: 1 }];
+const TE2: Row[] = [{ n: 1 }];
+const TE4: Row[] = [{ n: 1 }];
+const TE6: Row[] = [{ n: 1 }];
+const TS1: Row[] = [{ n: 1 }];
+export function gp1(): number { return p1(TP1); }
+export function gp2(): number { return p2(TP2); }
+export function ge1(): number { return e1(TE1); }
+export function ge2(): number { return e2(TE2); }
+export function ge4(): number { return e4(TE4); }
+export function ge6(): number { return e6(TE6); }
+export function s1(): number {
+  TS1.slice()[0].n = 2;
+  return 0;
+}
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    write(&src.join("package.json"), "{\"type\": \"module\"}\n");
+    write(&src.join("core.ts"), core);
+    let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+    let function = |name: &str| {
+        let id = format!("core.ts:{name}");
+        facts
+            .facts
+            .functions
+            .iter()
+            .find(|f| f.id == id)
+            .unwrap_or_else(|| panic!("{id}"))
+    };
+    for name in ["p1", "p2", "p3", "p4", "p5"] {
+        let f = function(name);
+        assert!(
+            f.mutated_params.is_empty(),
+            "{name}: {:?}",
+            f.mutated_params
+        );
+    }
+    for (name, params) in [
+        ("e1", &["a"][..]),
+        ("e2", &["a"]),
+        ("e3", &["a"]),
+        ("e4", &["a"]),
+        ("e5", &["a"]),
+        ("e6", &["a"]),
+        ("e7", &["a"]),
+        ("e8", &["a", "b"]),
+        ("e9", &["b"]),
+        ("e10", &["a"]),
+        ("e11", &["b"]),
+    ] {
+        assert_eq!(function(name).mutated_params, params, "{name}");
+    }
+    for name in ["gp1", "gp2"] {
+        assert!(function(name).writes_state.is_empty(), "{name}");
+    }
+    for n in ["1", "2", "4", "6"] {
+        assert_eq!(
+            function(&format!("ge{n}")).writes_state,
+            [format!("core.ts:TE{n}")],
+            "ge{n}"
+        );
+    }
+    assert_eq!(function("s1").writes_state, ["core.ts:TS1"]);
+}
+
 /// `suggest` on a project with an unnamed default function and class
 /// (issue #101, Argus's note 2 on PR #100's third review): the extractor no
 /// longer stops it, and the facts' rule for such an export (no project
@@ -2606,6 +2757,84 @@ fn ts_facts_of_2000_changed_copies_read_in_time() {
                     "k{i}"
                 );
                 assert_eq!(f(&format!("core.ts:m{i}")).mutated_params, ["a"], "m{i}");
+            }
+            fastest = fastest.min(elapsed);
+        }
+        took.push(fastest);
+    }
+    assert!(
+        took[1] < 3.0 * took[0] + 1.0,
+        "n=2000 {:.2}s, n=4000 {:.2}s",
+        took[0],
+        took[1]
+    );
+}
+
+/// Writes through unnamed copies (PR #105's first review), n of each: one
+/// function per 100 links of `.slice()[0].xs.pop()!.xs` (every `pop`
+/// writes, walking back through the copies and pops before it; a link
+/// longer than about 200 stops TypeScript's own binder first), a write to
+/// an element of a `filter` copy, and a write through `?:`, `??`, two
+/// copies and `find`.
+fn in_place_copy_shapes(src: &Path, n: usize) {
+    write(&src.join("package.json"), "{\"type\": \"module\"}\n");
+    let mut text = String::from("type Box = { n: number; xs: Box[] };\n");
+    for c in 0..n / 100 {
+        text.push_str(&format!(
+            "export function chain{c}(a: Box[]): number {{\n  a{}.push({{ n: 0, xs: [] }});\n  return 0;\n}}\n",
+            ".slice()[0].xs.pop()!.xs".repeat(100)
+        ));
+    }
+    for i in 0..n {
+        text.push_str(&format!(
+            "export function wide{i}(a: Box[]): number {{\n  a.filter((r) => r.n > {i})[0].n = {i};\n  return 0;\n}}\nexport function either{i}(a: Box[], b: Box[], f: boolean): number {{\n  (f ? a : b ?? a).slice().find((r) => r.n === {i})!.xs.slice()[0].n = 1;\n  return 0;\n}}\n"
+        ));
+    }
+    write(&src.join("core.ts"), &text);
+}
+
+/// The facts of `in_place_copy_shapes`, n = 2000 and 4000, in linear time
+/// (4000 within three times 2000 plus a second), with every function
+/// changing what it was handed.
+#[test]
+fn ts_facts_of_2000_writes_through_unnamed_copies_read_in_time() {
+    let mut took = Vec::new();
+    for n in [2000usize, 4000] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        in_place_copy_shapes(&src, n);
+        let mut fastest = f64::MAX;
+        for _ in 0..2 {
+            let started = Instant::now();
+            let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+            let elapsed = started.elapsed().as_secs_f64();
+            assert!(elapsed < 60.0, "n={n}: {elapsed:.2}s");
+            let f = |id: &str| {
+                facts
+                    .facts
+                    .functions
+                    .iter()
+                    .find(|f| f.id == id)
+                    .unwrap_or_else(|| panic!("{id}"))
+            };
+            for c in [0, n / 100 - 1] {
+                assert_eq!(
+                    f(&format!("core.ts:chain{c}")).mutated_params,
+                    ["a"],
+                    "chain{c}"
+                );
+            }
+            for i in [0, n - 1] {
+                assert_eq!(
+                    f(&format!("core.ts:wide{i}")).mutated_params,
+                    ["a"],
+                    "wide{i}"
+                );
+                assert_eq!(
+                    f(&format!("core.ts:either{i}")).mutated_params,
+                    ["a", "b"],
+                    "either{i}"
+                );
             }
             fastest = fastest.min(elapsed);
         }

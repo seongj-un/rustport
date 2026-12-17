@@ -1427,15 +1427,55 @@ function mergeParts(a, b) {
   return !a.nodes && a.cls === cls ? a : unknownPart(cls);
 }
 
+/** Whether a write `parts` deep in a value lands inside one of its
+ * elements, not on the value itself (`owner`: the target's owner changes,
+ * as in `written`): through a copy of an array, only such a write reaches
+ * the receiver's elements (`a.slice()[0].n = 1`), while `a.slice()[0] =
+ * v` or `a.filter(..).push(x)` change the copy alone (issue #101, Argus's
+ * note 1 and Momus's note 3 on PR #105). */
+function insideElement(parts, owner) {
+  return (owner ? parts - 1 : parts) >= 1;
+}
+
+/** Whether a written chain goes on from `e`, a call of a
+ * `NEW_ARRAY_METHODS` method, to its receiver: always when the write lands
+ * inside an element (a copy shares the receiver's elements, and anything
+ * else under that name may be the receiver itself), and on the copy
+ * itself only when the checker does not show a copy (`any`, a class
+ * extending `Array` whose `slice` may hand back the receiver), as a local
+ * name holding that call is judged (`const xs = a.slice(); xs.push(1)`). */
+function throughNewArray(e, parts, owner) {
+  return ts.isCallExpression(e) && ts.isPropertyAccessExpression(bare(e.expression))
+    && NEW_ARRAY_METHODS.has(bare(e.expression).name.text)
+    && (insideElement(parts, owner) || !arrayCopy(e));
+}
+
+// Where a written chain walked inside an element (`insideElement`) ends,
+// per node it passed: the root and the parts from that node on. Walks from
+// such a node no longer depend on the write, so each node is walked once
+// however many writes share it (`a.slice()[0].xs.pop()!.xs.pop()!..`).
+const insideRoots = new Map();
+
 /** The identifier a written chain starts from, through the standard
  * container methods that hand out a part of their receiver
- * (`ROWS.find(..).n = 1`, `BY_NAME.get(k).push(x)`), or undefined; and
- * how many parts (properties, elements, those methods' results) lie
- * between it and the expression (issue #101). */
-function writeRoot(expression) {
+ * (`ROWS.find(..).n = 1`, `BY_NAME.get(k).push(x)`) and through new
+ * arrays where `throughNewArray` says so, or undefined; and how many parts
+ * (properties, elements, those methods' results) lie between it and the
+ * expression (issue #101). */
+function writeRoot(expression, owner) {
   let e = expression;
   let parts = 0;
+  const passed = [];
+  let found;
   for (;;) {
+    if (insideElement(parts, owner)) {
+      const known = insideRoots.get(e);
+      if (known) {
+        found = { root: known.root, parts: parts + known.parts };
+        break;
+      }
+      passed.push([e, parts]);
+    }
     if (ts.isPropertyAccessExpression(e) || ts.isElementAccessExpression(e)) {
       parts += 1;
       e = e.expression;
@@ -1446,17 +1486,22 @@ function writeRoot(expression) {
       && ELEMENT_METHODS.has(bare(e.expression).name.text) && containerMethod(bare(e.expression))) {
       parts += 1;
       e = bare(e.expression).expression;
+    } else if (throughNewArray(e, parts, owner)) {
+      e = bare(e.expression).expression;
     } else {
-      return { root: ts.isIdentifier(e) ? e : undefined, parts };
+      found = { root: ts.isIdentifier(e) ? e : undefined, parts };
+      break;
     }
   }
+  for (const [node, at] of passed) insideRoots.set(node, { root: found.root, parts: found.parts - at });
+  return found;
 }
 
 /** The names a written target reaches through `eitherSide` where
  * `writeRoot` stops (`(a ?? []).push(1)`, `(first ? a : b).n = 0`, issue
  * #101), along what `writeRoot` follows, with the parts between; at most
  * PARAM_ORIGIN_CHAIN steps. */
-function eitherSideRoots(expression) {
+function eitherSideRoots(expression, owner) {
   const found = [];
   const stack = [[expression, 0]];
   for (let step = 0; step < PARAM_ORIGIN_CHAIN && stack.length > 0; step++) {
@@ -1469,6 +1514,8 @@ function eitherSideRoots(expression) {
     } else if (ts.isCallExpression(e) && ts.isPropertyAccessExpression(bare(e.expression))
       && ELEMENT_METHODS.has(bare(e.expression).name.text) && containerMethod(bare(e.expression))) {
       stack.push([bare(e.expression).expression, parts + 1]);
+    } else if (throughNewArray(e, parts, owner)) {
+      stack.push([bare(e.expression).expression, parts]);
     } else if (eitherSide(e)) {
       for (const side of eitherSide(e)) stack.push([side, parts]);
     } else if (ts.isIdentifier(e)) {
@@ -1670,12 +1717,12 @@ function factsOf(entry) {
   // `owner`: the target's owner changes (an assignment or `delete` of
   // `xs[0]` changes `xs`), not the target's value (`xs.push(1)`).
   const written = (target, owner = false) => {
-    const { root: r, parts } = writeRoot(target);
+    const { root: r, parts } = writeRoot(target, owner);
     if (!r) {
       // Either side of `??`, `||` or `?:`, or the right of `&&` (issue
       // #101): a local or parameter there is written; module state there is
       // judged by its use (a `?:` result is a write already).
-      for (const { root: x, parts: p } of eitherSideRoots(target)) {
+      for (const { root: x, parts: p } of eitherSideRoots(target, owner)) {
         const k = kindOf(x);
         if ((k.kind === "local" || k.kind === "param") && k.decl) noteWrite(k.decl, p, owner);
       }
