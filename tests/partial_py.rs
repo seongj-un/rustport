@@ -461,9 +461,9 @@ fn suggest_leaves_out_functions_no_call_could_cross_into() {
 /// and call its method (issue #96; `Top.never`, which no case runs, shows
 /// that judge alone), call a method name used on an object nothing
 /// settles unresolved when a class outside the function's classes also
-/// defines it (`Top.never_local`, also never run), and the cases' run adds
-/// the calls it saw (`apply(f, x)` calls `Leaf.touch` through a
-/// parameter, which no static fact shows: that judge alone).
+/// defines it (`Top.never_local`, also never run), and a call of a
+/// parameter is not known (`apply(f, x)`, which the run saw call
+/// `Leaf.touch`).
 #[test]
 fn suggest_follows_methods_through_fields_locals_and_arguments() {
     let dir = tempfile::tempdir().unwrap();
@@ -535,15 +535,17 @@ fn suggest_follows_methods_through_fields_locals_and_arguments() {
             "{id}: {found}"
         );
     }
-    // The run's calls alone: `apply` uses no attribute and calls only its
-    // parameter, yet it called `Leaf.touch`, whose reason spreads to it.
+    // `apply` uses no attribute and calls only its parameter: what it
+    // calls is not known statically (`dynamic`, Argus's third review of
+    // PR #97), whatever the run saw it call (`Leaf.touch`, whose reason
+    // was the only one against it before).
     let apply = entry(&report, "textcore.py:apply");
-    assert!(codes(apply).contains(&"bundle".to_string()), "{apply}");
+    assert!(codes(apply).contains(&"dynamic".to_string()), "{apply}");
     assert!(
         !codes(apply).contains(&"method_calls".to_string()),
         "{apply}"
     );
-    assert!(details(apply).contains("textcore.py:Leaf.touch"), "{apply}");
+    assert!(details(apply).contains("f(..)"), "{apply}");
     // A function with nothing against it stays a candidate.
     let scale = entry(&report, "textcore.py:scale");
     assert!(codes(scale).is_empty(), "{scale}");
@@ -931,6 +933,132 @@ fn suggest_counts_methods_put_on_a_class_from_outside() {
     assert!(codes(p8).contains(&"method_calls".to_string()), "{p8}");
     let p9 = entry(&report, "m6.py:p9");
     assert!(codes(p9).is_empty(), "{p9}");
+}
+
+/// What a method does behind a reason that only says how it crosses the
+/// boundary counts as an effect (Argus's third review of PR #97: `q7`, `q8`
+/// and `q9` stayed candidates though their calls in a branch the case does
+/// not take run a method that appends to a module list or prints). A
+/// method naming a class that is no record (`A9.startswith` makes
+/// `Tally`, whose constructor appends) has an effect; so has one calling
+/// what no static fact settles (`A10.split` calls its parameter `out`,
+/// whose default is `print`; `A11.rsplit` the same through `SINK =
+/// print`), and a method calling what its object holds (`Store.count`
+/// calls `self.sink`, which its constructor bound to `print` and no method
+/// is), even on a list argument (`q10`). Making an error class runs its hooks and those
+/// of its project bases (`A12.title` raises `Sub`, whose base `Boom`
+/// appends in `__init__`: `q11`). Controls stay: a record method calling
+/// a helper and a lambda it defines, a class method making its own record
+/// (`cls(x)`) and a default string (`c1`), one whose only reason is its
+/// unhinted parameter (`c2`), and one raising an error class with no
+/// hook (`c3`).
+#[test]
+fn suggest_counts_effects_behind_a_constructor_or_a_called_parameter() {
+    let dir = tempfile::tempdir().unwrap();
+    let m9 = concat!(
+        "from dataclasses import dataclass\n\nTALLY = []\nSINK = print\n\n\n",
+        "class Tally:\n    def __init__(self):\n        TALLY.append(1)\n\n\n",
+        "@dataclass\nclass A9:\n    base: int\n\n    def startswith(self, k):\n        Tally()\n        return self.base + k\n\n\n",
+        "@dataclass\nclass A10:\n    base: int\n\n    def split(self, k, out=print):\n        out(k)\n        return self.base\n\n\n",
+        "@dataclass\nclass A11:\n    base: int\n\n    def rsplit(self, k, out=SINK):\n        out(k)\n        return self.base\n\n\n",
+        "class Store:\n    def __init__(self):\n        self.sink = print\n\n    def count(self, k):\n        self.sink(k)\n        return k\n\n\n",
+        "@dataclass\nclass P:\n    x: int\n\n    @classmethod\n    def make(cls, x: int) -> \"P\":\n        return cls(x)\n\n\n",
+        "class Boom(Exception):\n    def __init__(self, k):\n        TALLY.append(k)\n        super().__init__(k)\n\n\n",
+        "class Sub(Boom):\n    pass\n\n\nclass Quiet(Exception):\n    pass\n\n\n",
+        "@dataclass\nclass A12:\n    base: int\n\n    def title(self, k):\n        if k < 0:\n            raise Sub(k)\n        return self.base + k\n\n",
+        "    def upper(self, k):\n        if k < 0:\n            raise Quiet(k)\n        return self.base + k\n\n\n",
+        "@dataclass\nclass B1:\n    base: int\n\n",
+        "    def strip(self, k, sep=\",\"):\n        def inner(v):\n            return v + 1\n        twice = lambda v: v * 2\n        return inner(k) + twice(k) + len(sep) + P.make(k).x\n\n",
+        "    def lower(self, k):\n        return self.base + k\n\n\n",
+        "def q7(t, k: int, rare: bool) -> int:\n    if rare:\n        return t.startswith(k)\n    return k\n\n\n",
+        "def q8(t, k: int, rare: bool) -> int:\n    if rare:\n        return t.split(k)\n    return k\n\n\n",
+        "def q9(t, k: int, rare: bool) -> int:\n    if rare:\n        return t.rsplit(k)\n    return k\n\n\n",
+        "def q10(t, k: int, rare: bool) -> int:\n    if rare:\n        return t.count(k)\n    return k\n\n\n",
+        "def c1(t, k: int, rare: bool) -> int:\n    if rare:\n        return t.strip(k)\n    return k\n\n\n",
+        "def c2(t, k: int, rare: bool) -> int:\n    if rare:\n        return t.lower(k)\n    return k\n\n\n",
+        "def q11(t, k: int, rare: bool) -> int:\n    if rare:\n        return t.title(k)\n    return k\n\n\n",
+        "def c3(t, k: int, rare: bool) -> int:\n    if rare:\n        return t.upper(k)\n    return k\n",
+    );
+    let main = concat!(
+        "import sys\n\nfrom m9 import A9, A10, A11, A12, B1, q7, q8, q9, q10, q11, c1, c2, c3\n\n",
+        "if __name__ == \"__main__\":\n    rare = len(sys.argv) > 1\n",
+        "    print(q7(A9(1), 2, rare), q8(A10(1), 2, rare), q9(A11(1), 2, rare))\n",
+        "    print(q10([1, 2], 2, rare), c1(B1(1), 2, rare), c2(B1(1), 2, rare))\n",
+        "    print(q11(A12(1), 2, rare), c3(A12(1), 2, rare))\n",
+    );
+    let sample = py_sample(
+        dir.path(),
+        "m9",
+        &[("m9.py", m9), ("main.py", main)],
+        &[("plain", "[]")],
+    );
+    let facts =
+        rustport::partial::read_facts(&sample.join("src")).unwrap_or_else(|e| panic!("{e:?}"));
+    let function = |id: &str| {
+        facts
+            .functions
+            .iter()
+            .find(|f| f.id == id)
+            .unwrap_or_else(|| panic!("{id}"))
+    };
+    for id in ["m9.py:A10.split", "m9.py:A11.rsplit"] {
+        let f = function(id);
+        let unknown: Vec<&str> = f.unknown_calls.iter().map(|(_, c)| c.as_str()).collect();
+        assert_eq!(unknown, ["out"], "{id}: {f:?}");
+        assert!(f.builtins.contains(&"print".to_string()), "{id}: {f:?}");
+    }
+    let count = function("m9.py:Store.count");
+    let unknown: Vec<&str> = count
+        .unknown_calls
+        .iter()
+        .map(|(_, c)| c.as_str())
+        .collect();
+    assert_eq!(unknown, ["self.sink"], "{count:?}");
+    let strip = function("m9.py:B1.strip");
+    assert!(strip.unknown_calls.is_empty(), "{strip:?}");
+    assert!(
+        strip.calls.contains(&"m9.py:P.make".to_string()),
+        "{strip:?}"
+    );
+    let make = function("m9.py:P.make");
+    assert!(make.unknown_calls.is_empty(), "{make:?}");
+    assert_eq!(make.classes, ["m9.py:P"]);
+    assert!(make.makes.is_empty(), "{make:?}");
+    assert_eq!(
+        function("m9.py:A9.startswith").makes,
+        ["m9.py:Tally.__init__"]
+    );
+    assert_eq!(function("m9.py:A12.title").makes, ["m9.py:Boom.__init__"]);
+    assert!(function("m9.py:A12.upper").makes.is_empty());
+    let report = suggest(&sample, false, dir.path());
+    assert!(
+        codes(entry(&report, "m9.py:A9.startswith")).contains(&"project_class".to_string()),
+        "{report}"
+    );
+    for id in ["A10.split", "A11.rsplit"] {
+        let e = entry(&report, &format!("m9.py:{id}"));
+        assert!(codes(e).contains(&"dynamic".to_string()), "{id}: {e}");
+        assert!(codes(e).contains(&"io".to_string()), "{id}: {e}");
+    }
+    for (id, name) in [
+        ("q7", "startswith"),
+        ("q8", "split"),
+        ("q9", "rsplit"),
+        ("q10", "count"),
+        ("q11", "title"),
+    ] {
+        let e = entry(&report, &format!("m9.py:{id}"));
+        assert!(codes(e).contains(&"method_calls".to_string()), "{id}: {e}");
+        assert!(
+            details(e).contains("케이스가 지나지 않은 호출")
+                && details(e).contains(&format!(".{name}()")),
+            "{id}: {e}"
+        );
+    }
+    for id in ["c1", "c2", "c3"] {
+        let e = entry(&report, &format!("m9.py:{id}"));
+        assert!(codes(e).is_empty(), "{id}: {e}");
+    }
 }
 
 /// A function reading a module-level name uses what made it (Momus's

@@ -8,7 +8,7 @@
 //! leaves it out; its score is the time the cases spent in it (with what
 //! it calls) less the boundary's cost for each call.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -509,6 +509,24 @@ fn own_reasons(
             format!(
                 "무엇이 만들었는지 정할 수 없는 모듈 수준 이름을 읽습니다: {}. 그 객체가 무엇에 닿는지 알 수 없어 뺍니다",
                 names.join(", ")
+            ),
+        ));
+    }
+    if !f.unknown_calls.is_empty() {
+        let mut shown: Vec<String> = f
+            .unknown_calls
+            .iter()
+            .take(MAX_SHOWN_CALLS)
+            .map(|(line, callee)| format!("{line}행 {}(..)", escape_controls(callee)))
+            .collect();
+        if f.unknown_calls.len() > MAX_SHOWN_CALLS {
+            shown.push(format!("외 {}개", f.unknown_calls.len() - MAX_SHOWN_CALLS));
+        }
+        reasons.push(Reason::new(
+            "dynamic",
+            format!(
+                "무엇을 부르는지 정할 수 없는 호출이 있습니다(매개변수나 지역 이름, 호출 결과, 항목, 람다를 부름): {}. 부르는 것이 무엇을 하는지 알 수 없어 뺍니다",
+                shown.join(", ")
             ),
         ));
     }
@@ -1040,17 +1058,26 @@ pub fn analyze(
     )
 }
 
-/// Own reasons that say only that a method cannot cross the boundary,
-/// not that calling it does anything a caller sees: a project method of a
+/// Own reasons proven to say only how a method's values or shape cross
+/// the boundary, never what calling it does: a project method of a
 /// deferred name with no other reason is free of effects, and a call site
-/// the cases never reached may stay unjudged beside it. Every other
-/// reason counts as an effect, or one not known: `unsupported` (what the
-/// facts do not read, a decorator's wrapper: Argus's second review of PR
-/// #97), `method_calls`, `async`, `generator`, a returned argument and
-/// what a new code may mean (an allow list fails closed).
+/// the cases never reached may stay unjudged beside it. Each one names
+/// the signature or the observed values (`boundary`, `arg_types`,
+/// `return_types`, `int_range`), the kind of method (`method`: of a class
+/// that is no record, a setter, which only an assignment runs, a mangled
+/// or doubled name) or of definition (`one_line`, `variadic`); whatever
+/// the body does is in the facts beside it, calls of what no static fact
+/// settles included (`dynamic`, Argus's third review of PR #97: a
+/// parameter's default `print` called as `out(k)`, `self.sink(k)`), and
+/// so are the constructors of what it makes (`makes`). Every other reason
+/// counts as an effect, or one not known: `project_class` (a class that is
+/// no record may do anything when made or used: Argus's third review, a
+/// constructor appending to a module list), `unsupported` (what the facts
+/// do not read, a decorator's wrapper: Argus's second review),
+/// `method_calls`, `async`, `generator`, a returned argument and what a
+/// new code may mean (an allow list fails closed).
 const NO_EFFECT_CODES: &[&str] = &[
     "boundary",
-    "project_class",
     "method",
     "arg_types",
     "return_types",
@@ -1058,6 +1085,9 @@ const NO_EFFECT_CODES: &[&str] = &[
     "one_line",
     "variadic",
 ];
+
+/// Unknown calls a `dynamic` reason lists before "외 N개".
+const MAX_SHOWN_CALLS: usize = 5;
 
 /// Whether `reasons` (a method's own) say it may have an effect.
 fn has_effect(reasons: &[Reason]) -> bool {
@@ -1075,9 +1105,11 @@ fn has_effect(reasons: &[Reason]) -> bool {
 /// bundle through the cases' calls, a builtin's is no project call.
 /// Without a sample nothing is reached, so `convert --partial` refuses
 /// such a function. A method is free of effects only when its own
-/// reasons and those of what it calls are all [`NO_EFFECT_CODES`]; a
-/// name put on a project class from outside its body (`attached`) is a
-/// method whose effects are not known.
+/// reasons, those of what it calls and those of the constructor hooks of
+/// what it makes (`makes`) are all [`NO_EFFECT_CODES`]; calling what its
+/// object holds (`self.sink(k)`, `self.log.info(..)`) is `dynamic`
+/// (Argus's third review of PR #97). A name put on a project class from
+/// outside its body (`attached`) is a method whose effects are not known.
 fn deferred_reasons(
     judged: &mut [Judged],
     functions: &[FunctionFacts],
@@ -1095,8 +1127,29 @@ fn deferred_reasons(
             callers[c].push(i);
         }
     }
+    // Making a class runs its constructor hooks (`makes`): an edge for
+    // this judging only. Making an error class, which crosses the
+    // boundary, is no `project_class`; its hooks still run (Argus's third
+    // review of PR #97). A hook no function is (`*`, too many bases) is
+    // an effect not known. An id defined twice in one class is both
+    // definitions.
+    let mut index: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (i, f) in functions.iter().enumerate() {
+        index.entry(f.id.as_str()).or_default().push(i);
+    }
+    let mut makes_unknown = vec![false; n];
+    for (i, f) in functions.iter().enumerate() {
+        for hook in &f.makes {
+            match index.get(hook.as_str()) {
+                Some(hooks) => hooks.iter().for_each(|&h| callers[h].push(i)),
+                None => makes_unknown[i] = true,
+            }
+        }
+    }
     let mut effect = vec![false; n];
-    let mut queue: Vec<usize> = (0..n).filter(|&i| has_effect(&judged[i].reasons)).collect();
+    let mut queue: Vec<usize> = (0..n)
+        .filter(|&i| has_effect(&judged[i].reasons) || makes_unknown[i])
+        .collect();
     for &i in &queue {
         effect[i] = true;
     }
