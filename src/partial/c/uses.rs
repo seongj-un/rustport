@@ -1002,7 +1002,9 @@ impl<'a> Uses<'a> {
         }
         // A count-down loop: n's own `n--` its only change, the pointer
         // stepped by one `++` every turn and changed no other way in it
-        // (through any local that may hold it): the loop ends at `p + n`.
+        // (through any local that may hold it), by a variable that holds
+        // the pointer as it is and nothing else (`reaches`): the loop ends
+        // at `p + n`.
         for step in &self.steps {
             let counted = through(&[step.count], &inexact);
             let Some(&n) = counted.iter().next().filter(|_| counted.len() == 1) else {
@@ -1017,7 +1019,9 @@ impl<'a> Uses<'a> {
                 .iter()
                 .filter(|(v, _, _)| may(&[*v]).contains(&i))
                 .collect();
-            if matches!(moves.as_slice(), [(_, true, true)]) {
+            if let [(v, true, true)] = moves.as_slice()
+                && through(&[*v], &inexact) == BTreeSet::from([i])
+            {
                 reached.insert(i);
             }
         }
