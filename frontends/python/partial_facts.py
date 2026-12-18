@@ -79,6 +79,22 @@ CONSTRUCTOR_HOOKS = ("__new__", "__init__", "__post_init__")
 # holds MAKES_UNKNOWN, which no function is (its effects not known).
 MAX_MADE_BASES = 64
 MAKES_UNKNOWN = "*"
+# Builtins and outside functions that call what they are handed, by the
+# name called, with the argument positions and keywords holding it
+# (`map(f, xs)`, `sorted(xs, key=f)`, `functools.reduce(f, xs)`); `sort`
+# is any object's (`xs.sort(key=f)`). Argus's fourth review of PR #97:
+# `map(self.emit, [k])` called `print` where no fact looked.
+CALLING_ARGS = {
+    "map": ((0,), ()), "filter": ((0,), ()), "iter": ((0,), ()),
+    "sorted": ((), ("key",)), "min": ((), ("key",)), "max": ((), ("key",)),
+    "reduce": ((0,), ("function",)), "starmap": ((0,), ()), "filterfalse": ((0,), ()),
+    "takewhile": ((0,), ()), "dropwhile": ((0,), ()), "groupby": ((1,), ("key",)),
+    "accumulate": ((1,), ("func",)), "defaultdict": ((0,), ()),
+    "nsmallest": ((2,), ("key",)), "nlargest": ((2,), ("key",)), "merge": ((), ("key",)),
+    "bisect": ((), ("key",)), "bisect_left": ((), ("key",)), "bisect_right": ((), ("key",)),
+    "insort": ((), ("key",)), "insort_left": ((), ("key",)), "insort_right": ((), ("key",)),
+    "sort": ((), ("key",)),
+}
 # Longest string annotation read as a type (`"Point"`).
 MAX_STRING_ANNOTATION = 200
 # A class and the classes its fields name, at most (`Facts.near`).
@@ -666,6 +682,48 @@ class Facts:
                 cut = True
                 break
         return out, cut
+
+    def called_args(self, scope, call, local, imports):
+        """The arguments `call` hands to what calls them (CALLING_ARGS): a
+        builtin's or an outside module's function of such a name, or any
+        object's `sort`. Past a `*` argument the positions are not known,
+        so that argument is one; so is a `**` argument when a keyword is."""
+        func = call.func
+        if isinstance(func, ast.Name):
+            name = func.id
+            if name not in CALLING_ARGS or (name in local and name not in imports.names):
+                return []
+            found, _ = self.resolve_chain(scope, name, [])
+            if found is None and name not in BUILTIN_NAMES or found is not None and found[0] != "external":
+                return []
+        elif isinstance(func, ast.Attribute):
+            name = func.attr
+            if name not in CALLING_ARGS:
+                return []
+            if name != "sort":
+                chain = dotted_chain(func)
+                if chain is None or (chain[0] in local and chain[0] not in imports.names):
+                    return []
+                found, _ = self.resolve_chain(scope, chain[0], chain[1])
+                if found is None or found[0] != "external":
+                    return []
+        else:
+            return []
+        positions, keywords = CALLING_ARGS[name]
+        if name == "iter" and len(call.args) < 2:
+            return []
+        out = []
+        for i, arg in enumerate(call.args):
+            if isinstance(arg, ast.Starred):
+                if any(p >= i for p in positions):
+                    out.append(arg.value)
+                break
+            if i in positions:
+                out.append(arg)
+        for keyword in call.keywords:
+            if keyword.arg in keywords or (keyword.arg is None and keywords):
+                out.append(keyword.value)
+        return out
 
     def method_of(self, owner, name):
         """The id of method `name` of class `owner` ((rel, class)), or
@@ -1882,6 +1940,48 @@ class Facts:
             while isinstance(receiver, ast.Attribute):
                 receiver = receiver.value
             return isinstance(receiver, ast.Name) and receiver.id == own
+
+        # A value handed to a builtin that calls it (`called_args`) is known
+        # only as a project function or builtin (Argus's fourth review of
+        # PR #97): a lambda or a constant (read here), a function or class
+        # defined in the body, a project function (`rank`, `mod.rank`), a
+        # module-level name holding one (`holds_function`), a project
+        # class's method (`Point.parse`) or the own object's (`self.rank`;
+        # those are calls), a builtin (`str`, `str.lower`). The own object
+        # (`map(self, ..)`, its `__call__`), what it holds (`self.emit`),
+        # parameters, other locals, classes and outside modules' values are
+        # not known.
+        def known_callable(value):
+            if isinstance(value, (ast.Lambda, ast.Constant)):
+                return True
+            chain = dotted_chain(value)
+            if chain is None:
+                return False
+            root, names = chain
+            if root == own:
+                known = self.lineage_methods(owner)
+                if len(names) != 1 or known is None or names[0] not in known:
+                    return False
+                for c in self.lineage(owner)[0]:
+                    named = self.method_of(c, names[0])
+                    if named is not None:
+                        calls.add(named)
+                return True
+            if root in local and root not in imports.names:
+                return not names and root in defined
+            found, used = self.resolve_chain(scope, root, names)
+            if found is None:
+                return root in BUILTIN_NAMES
+            if found[0] == "function":
+                return used == len(names)
+            if found[0] == "state":
+                return used == len(names) and self.holds_function(found[1], found[2])
+            if found[0] == "class" and used == len(names) - 1:
+                named = self.method_of((found[1], found[2]), names[used])
+                if named is not None:
+                    calls.add(named)
+                    return True
+            return False
         # What the classes the body makes run (`constructor_hooks`).
         makes = set()
         for stmt in func.body:
@@ -1909,6 +2009,9 @@ class Facts:
                             # method name (unresolved, or at each call
                             # site), and so is a builtin value's.
                             unknown_calls.add((node.lineno, short_text(callee)))
+                    for value in self.called_args(scope, node, local, imports):
+                        if not known_callable(value):
+                            unknown_calls.add((node.lineno, short_text(value)))
                 # A method name: none on a builtin value; on an object a
                 # field chain settles, that class's; on one nothing settles,
                 # unresolved when no builtin value has the name, else
