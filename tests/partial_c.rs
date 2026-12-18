@@ -473,6 +473,15 @@ int count_spaces(const char *s);
 long sum_less(const int *a, size_t n);
 long sum_even(const int *a, size_t n);
 long first_ints(const int *a, size_t n);
+long sum_default(const int *p, size_t n, int use_table);
+long sum_pick(const int *p, size_t n, int use_local);
+long sum_default_idx(const int *p, size_t n, int use_table);
+size_t back_len(const char *p);
+size_t back_idx(const char *s);
+long sum_prev(const int *p, size_t n);
+long sum_moved_back(const int *p, size_t n);
+long sum_from(const int *p, size_t n, int off);
+int count_vowels(const char *s);
 #endif
 "#;
 
@@ -777,6 +786,95 @@ long first_ints(const int *a, size_t n)
         s += a[i];
     return s;
 }
+
+static const int TABLE[4] = {1, 2, 3, 4};
+
+long sum_default(const int *p, size_t n, int use_table)
+{
+    long h = 0;
+    if (use_table)
+        p = TABLE;
+    while (n--)
+        h += *p++;
+    return h;
+}
+
+long sum_pick(const int *p, size_t n, int use_local)
+{
+    int local[4] = {1, 2, 3, 4};
+    const int *q = use_local ? local : p;
+    long h = 0;
+    while (n--)
+        h += *q++;
+    return h;
+}
+
+long sum_default_idx(const int *p, size_t n, int use_table)
+{
+    long h = 0;
+    if (use_table)
+        p = TABLE;
+    for (size_t i = 0; i < n; i++)
+        h += p[i];
+    return h;
+}
+
+size_t back_len(const char *p)
+{
+    size_t k = 0;
+    while (*p) {
+        k++;
+        p--;
+    }
+    return k;
+}
+
+size_t back_idx(const char *s)
+{
+    long i = 0;
+    size_t k = 0;
+    while (s[i]) {
+        k++;
+        i--;
+    }
+    return k;
+}
+
+long sum_prev(const int *p, size_t n)
+{
+    const int *q = p - 1;
+    long s = 0;
+    for (size_t i = 0; i < n; i++)
+        s += q[i];
+    return s;
+}
+
+long sum_moved_back(const int *p, size_t n)
+{
+    long s = 0;
+    p--;
+    for (size_t i = 0; i < n; i++)
+        s += p[i];
+    return s;
+}
+
+long sum_from(const int *p, size_t n, int off)
+{
+    const int *q = p + off;
+    long s = 0;
+    for (size_t i = 0; i < n; i++)
+        s += q[i];
+    return s;
+}
+
+int count_vowels(const char *s)
+{
+    int k = 0;
+    char c;
+    while ((c = *s++) != '\0')
+        k += c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u';
+    return k;
+}
 "#;
 
 const USES_UTIL_H: &str = r#"#ifndef UTIL_H
@@ -931,6 +1029,29 @@ fn c_pointers_cross_only_on_what_the_body_shows() {
     has("uses.c:sum_even", "boundary", "매개변수 n을");
     // n beside another bound: the loop may stop at 8 (Argus's shapes).
     has("uses.c:first_ints", "boundary", "매개변수 n을");
+    // A count-down loop stepping a variable that may hold another buffer
+    // on a path, as a bounded index through it does (Argus's cscan2 on
+    // the third review).
+    for id in [
+        "uses.c:sum_default",
+        "uses.c:sum_pick",
+        "uses.c:sum_default_idx",
+    ] {
+        has(id, "boundary", "매개변수 n을");
+    }
+    // A pointer or index moving back reaches what lies before the
+    // parameter, and the bind reads forward (Argus's and Momus's shapes
+    // on the third review): a NUL loop stepping back, a pointer minus k,
+    // moved back in place, or plus a value that may be negative.
+    has("uses.c:back_len", "boundary", "char 포인터");
+    has("uses.c:back_idx", "boundary", "char 포인터");
+    for id in [
+        "uses.c:sum_prev",
+        "uses.c:sum_moved_back",
+        "uses.c:sum_from",
+    ] {
+        has(id, "boundary", "매개변수 n을");
+    }
     has("uses.c:upcase", "inout", "s:");
     has("uses.c:add_total", "inout", "total");
     has("uses.c:parse_num", "io", "strtol");
@@ -968,6 +1089,8 @@ fn c_pointers_cross_only_on_what_the_body_shows() {
         "uses.c:sum_dec",
         // A `break` of a `switch` inside the loop does not leave it.
         "uses.c:count_spaces",
+        // The pointer steps forward in the condition.
+        "uses.c:count_vowels",
     ] {
         let e = entry(&report, id);
         assert!(
@@ -988,14 +1111,16 @@ fn c_pointers_cross_only_on_what_the_body_shows() {
         let e = entry(&report, id);
         assert!(!codes(e).contains(&"io".to_string()), "{id}: {e}");
     }
-    // Printing errno after a failure checks nothing a core changes; storing
-    // to it before a call does (Momus's errmath on the second review).
-    for (line, io) in [
-        (
-            "        fprintf(stderr, \"%s\\n\", strerror(errno));\n",
-            false,
-        ),
-        ("        errno = 0;\n", true),
+    // Reading errno anywhere keeps them in C, printing it included: a
+    // program that learns of a failure from the value (a NaN) prints what
+    // that very call left, and the core leaves errno as it was (Momus's
+    // errmath3 on the third review). Storing to it reads it too, and
+    // `perror` reads it without naming it.
+    for line in [
+        "        fprintf(stderr, \"%s\\n\", strerror(errno));\n",
+        "        perror(\"parse_num\");\n",
+        "        double r = root(-1.0);\n        if (r != r)\n            fprintf(stderr, \"root: %s\\n\", strerror(errno));\n",
+        "        errno = 0;\n",
     ] {
         let main = USES_MAIN.replace(
             "        if (errno == ERANGE)\n            perror(\"parse_num\");\n",
@@ -1006,7 +1131,7 @@ fn c_pointers_cross_only_on_what_the_body_shows() {
         let report = suggest(&sample, dir.path());
         for id in ["uses.c:parse_num", "uses.c:root"] {
             let e = entry(&report, id);
-            assert_eq!(codes(e).contains(&"io".to_string()), io, "{line}{id}: {e}");
+            assert!(codes(e).contains(&"io".to_string()), "{line}{id}: {e}");
         }
     }
     write(&sample.join("src/main.c"), USES_MAIN);
