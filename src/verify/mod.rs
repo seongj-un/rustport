@@ -285,9 +285,12 @@ pub fn run_with(
     // failed build without one leaves the last attempt).
     let rendered = skeleton.render(&state.filled);
     write_crate(&options.out, &rendered.files)?;
-    let unsafe_count = crate_check::check(&options.out, crate_check::Origin::Converted)
-        .ok()
-        .map(|c| c.unsafe_count);
+    let unsafe_count = crate_check::check(
+        &options.out,
+        crate_check::Origin::Converted(skeleton.runtime()),
+    )
+    .ok()
+    .map(|c| c.unsafe_count);
     let times = match (&input.sample, &cases) {
         (Some(sample), Some(runs)) => Some(time_original(sample, isolation, runs)),
         _ => None,
@@ -438,17 +441,21 @@ fn build_until_ok(
         let rendered = ctx.skeleton.render(&state.filled);
         write_crate(ctx.out, &rendered.files)?;
         state.builds += 1;
-        let prepared =
-            match commands::prepare_converted_build(ctx.out, Some(ctx.target), ctx.isolation) {
-                Ok(prepared) => prepared,
-                Err(failure) => {
-                    state.stopped = Some(format!(
-                        "빌드 준비(크레이트 검사)에서 멈췄습니다: {}",
-                        failure.error.message()
-                    ));
-                    return Ok(None);
-                }
-            };
+        let prepared = match commands::prepare_converted_build(
+            ctx.out,
+            Some(ctx.target),
+            ctx.isolation,
+            ctx.skeleton.runtime(),
+        ) {
+            Ok(prepared) => prepared,
+            Err(failure) => {
+                state.stopped = Some(format!(
+                    "빌드 준비(크레이트 검사)에서 멈췄습니다: {}",
+                    failure.error.message()
+                ));
+                return Ok(None);
+            }
+        };
         let failure = match prepared.build(
             ctx.out,
             &ctx.skeleton.package,
@@ -683,9 +690,13 @@ fn skeleton_alone_builds(ctx: &Ctx<'_>) -> Alone {
         let rendered = ctx.skeleton.render_alone();
         write_crate(dir.path(), &rendered.files)
             .map_err(|e| Alone::Unknown(format!("크레이트 쓰기: {e}")))?;
-        let prepared =
-            commands::prepare_converted_build(dir.path(), Some(ctx.target), ctx.isolation)
-                .map_err(|f| Alone::Unknown(format!("빌드 준비: {}", f.error)))?;
+        let prepared = commands::prepare_converted_build(
+            dir.path(),
+            Some(ctx.target),
+            ctx.isolation,
+            ctx.skeleton.runtime(),
+        )
+        .map_err(|f| Alone::Unknown(format!("빌드 준비: {}", f.error)))?;
         let built = prepared.build(
             dir.path(),
             &ctx.skeleton.package,

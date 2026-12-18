@@ -822,9 +822,12 @@ fn a_module_named_like_a_refused_name_takes_another_name() {
             "{text}\npub fn peek() -> bool {{\n    std::fs::read(\"calls.json\").is_ok()\n}}\n"
         ),
     );
-    let found = rustport::crate_check::check(&whole, rustport::crate_check::Origin::Converted)
-        .unwrap_err()
-        .join("\n");
+    let found = rustport::crate_check::check(
+        &whole,
+        rustport::crate_check::Origin::Converted(rustport::crate_check::CoreRuntime::Js),
+    )
+    .unwrap_err()
+    .join("\n");
     assert!(
         found
             .contains("src/c_ts.rs: 변환된 크레이트는 런타임 파일 밖에서 std::fs를 쓸 수 없습니다"),
@@ -1474,6 +1477,672 @@ export function g17(): number { return h17(T17); }
     }
 }
 
+/// Either side of `??` and `||`, the right of `&&` and either branch of `?:`
+/// may be the value a function changes (issue #101, Momus's handed2 h3 to
+/// h5 on PR #100's third review): through a local (`const xs = a ?? []`,
+/// the corpus's `measureTextNode` with `own ? node : node.parentNode`), in
+/// place (`(a ?? []).push(1)`, `(first ? a : b).n = 0`) or as a callback's
+/// receiver. The condition of `?:` is only tested, the left of `&&` is the
+/// value only when falsy (`ok && a` changes `a` alone, and `flag && [n]`
+/// nothing handed: Momus's note 1 on PR #105), and a count read through
+/// `??` changes nothing.
+#[test]
+fn ts_facts_take_a_parameter_changed_through_either_side() {
+    let core = r#"type Row = { n: number };
+type Node = { parentNode: Node | null; cache?: number };
+function h3(a?: number[]): number {
+  const xs = a ?? [];
+  xs.push(1);
+  return xs.length;
+}
+const T3 = [1, 2];
+export function g3(): number { return h3(T3); }
+function h4(a: number[] | undefined): number {
+  const xs = a || [];
+  xs.push(1);
+  return xs.length;
+}
+const T4 = [1, 2];
+export function g4(): number { return h4(T4); }
+function h5(a: number[], use: boolean): number {
+  const xs = use ? a : [];
+  xs.push(1);
+  return xs.length;
+}
+const T5 = [1, 2];
+export function g5(): number { return h5(T5, true); }
+function h6(a: number[], ok: boolean): number {
+  const xs = ok && a;
+  if (xs) xs.push(1);
+  return a.length;
+}
+const T6 = [1, 2];
+export function g6(): number { return h6(T6, true); }
+function h7(node: Node, own: boolean): number {
+  const elem = own ? node : node.parentNode;
+  if (elem) elem.cache = 1;
+  return 0;
+}
+const T7: Node = { parentNode: null };
+export function g7(): number { return h7(T7, true); }
+function h8(a: Row, b: Row, first: boolean): number {
+  const r = first ? a : b;
+  r.n = 0;
+  return 0;
+}
+const T8: Row = { n: 1 };
+export function g8(): number { return h8({ n: 2 }, T8, false); }
+function h9(a?: number[]): number {
+  (a ?? []).push(1);
+  return 0;
+}
+const T9 = [1, 2];
+export function g9(): number { return h9(T9); }
+function h10(a: Row, b: Row, first: boolean): number {
+  (first ? a : b).n = 0;
+  return 0;
+}
+const T10: Row = { n: 1 };
+export function g10(): number { return h10(T10, { n: 2 }, true); }
+function h11(a?: Row[]): number {
+  (a ?? []).forEach((r) => {
+    r.n = 0;
+  });
+  return 0;
+}
+const T11: Row[] = [{ n: 1 }];
+export function g11(): number { return h11(T11); }
+function h12(a: number[] | null, b: number[] | null): number {
+  const first = a ?? b;
+  const xs = first || [];
+  xs.push(1);
+  return xs.length;
+}
+const T12 = [1, 2];
+export function g12(): number { return h12(null, T12); }
+function c1(a: number[] | undefined): number {
+  const xs = a ? [0] : [];
+  xs.push(1);
+  return xs.length;
+}
+function c2(a?: number[]): number {
+  const n = (a ?? []).length;
+  return n + 1;
+}
+function c3(a: number[], ok: boolean): number {
+  const xs = ok ? [0] : [];
+  xs.push(a.length);
+  return xs.length;
+}
+function c4(flag: boolean, n: number): number {
+  const xs = flag && [n];
+  if (xs) xs.push(n + 1);
+  return xs ? xs.length : 0;
+}
+const C = [1, 2];
+export function gc1(): number { return c1(C); }
+export function gc2(): number { return c2(C); }
+export function gc3(): number { return c3(C, true); }
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    write(&src.join("package.json"), "{\"type\": \"module\"}\n");
+    write(&src.join("core.ts"), core);
+    let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+    let function = |name: &str| {
+        let id = format!("core.ts:{name}");
+        facts
+            .facts
+            .functions
+            .iter()
+            .find(|f| f.id == id)
+            .unwrap_or_else(|| panic!("{id}"))
+    };
+    for (n, params) in [
+        ("3", &["a"][..]),
+        ("4", &["a"]),
+        ("5", &["a"]),
+        ("6", &["a"]),
+        ("7", &["node"]),
+        ("8", &["a", "b"]),
+        ("9", &["a"]),
+        ("10", &["a", "b"]),
+        ("11", &["a"]),
+        ("12", &["a", "b"]),
+    ] {
+        assert_eq!(function(&format!("h{n}")).mutated_params, params, "h{n}");
+        assert_eq!(
+            function(&format!("g{n}")).writes_state,
+            [format!("core.ts:T{n}")],
+            "g{n}"
+        );
+    }
+    for n in ["1", "2", "3"] {
+        assert!(function(&format!("c{n}")).mutated_params.is_empty(), "c{n}");
+        assert!(function(&format!("gc{n}")).writes_state.is_empty(), "gc{n}");
+    }
+    // The left of `&&` is no array (Momus's a8 on PR #105).
+    assert!(function("c4").mutated_params.is_empty());
+}
+
+/// A copy of a parameter's array (`a.slice()`, `entries.map(..)`,
+/// `a.filter(..)`) shares at most its elements (issue #101, Momus's note 2
+/// on PR #100's third review): changing the copy itself (`push`, `sort`,
+/// `pop`, `xs[0] = v`, `xs.length = 0`, `delete xs[0]`) changes no
+/// parameter, as in the corpus's `featuredPicks` (`k1`), so a function
+/// handing it module state writes nothing. Changing an element reached
+/// through the copy (`xs[0].n = 0`, a loop variable, a callback parameter,
+/// a found element, an element array's `push`, a part of a mapped object)
+/// still changes it, and so does changing the array itself through no
+/// copy, or through the `slice()` of a type that is no array (`m11`). Each
+/// copy method added for this (`map`, `flat`, `flatMap`) has a function
+/// whose only copy it is (`k10` to `k12`).
+#[test]
+fn ts_facts_take_a_changed_copy_as_no_changed_parameter() {
+    let core = r#"type Row = { n: number };
+function k1(entries: readonly Row[]): Row[] {
+  const rows = entries.map((entry) => ({ entry, value: entry.n }));
+  const official = rows.filter((row) => row.value > 0);
+  official.sort((a, b) => a.value - b.value);
+  return official.map((row) => row.entry);
+}
+function k2(a: Row[]): number {
+  const xs = a.slice();
+  xs.push({ n: 1 });
+  return xs.length;
+}
+function k3(a: Row[]): number {
+  const xs = a.filter((r) => r.n > 0);
+  xs.sort((p, q) => p.n - q.n);
+  return xs.length;
+}
+function k4(a: Row[]): number {
+  const next = a.slice();
+  next[0] = { n: 0 };
+  return next.length;
+}
+function k5(a: Row[]): number {
+  const xs = a.concat([]);
+  xs.length = 0;
+  return a.length;
+}
+function k6(a: Row[]): number {
+  const xs = a.slice().reverse();
+  xs.pop();
+  return xs.length;
+}
+function k7(a: Row[]): number {
+  const xs = a.slice();
+  delete xs[0];
+  return xs.length;
+}
+function k8(a: { rows: Row[] }): number {
+  const rows = a.rows.slice();
+  rows.push({ n: 1 });
+  return rows.length;
+}
+function k9(a?: Row[]): number {
+  const xs = (a ?? []).slice();
+  xs.push({ n: 1 });
+  return xs.length;
+}
+const TK2: Row[] = [{ n: 1 }];
+const TK3: Row[] = [{ n: 1 }];
+const TK4: Row[] = [{ n: 1 }];
+const TK5: Row[] = [{ n: 1 }];
+const TK6: Row[] = [{ n: 1 }];
+const TK7: Row[] = [{ n: 1 }];
+const TK8 = { rows: [{ n: 1 }] };
+const TK9: Row[] = [{ n: 1 }];
+export function gk2(): number { return k2(TK2); }
+export function gk3(): number { return k3(TK3); }
+export function gk4(): number { return k4(TK4); }
+export function gk5(): number { return k5(TK5); }
+export function gk6(): number { return k6(TK6); }
+export function gk7(): number { return k7(TK7); }
+export function gk8(): number { return k8(TK8); }
+export function gk9(): number { return k9(TK9); }
+function m1(a: Row[]): number {
+  const xs = a.slice();
+  xs[0].n = 0;
+  return 0;
+}
+function m2(a: Row[]): number {
+  const kept = a.filter((r) => r.n > 0);
+  kept[0].n = 0;
+  return kept.length;
+}
+function m3(a: Row[]): number {
+  for (const r of a.slice()) r.n = 0;
+  return 0;
+}
+function m4(a: Row[]): number {
+  a.filter((r) => r.n > 0).forEach((r) => {
+    r.n = 0;
+  });
+  return 0;
+}
+function m5(a: Row[][]): number {
+  const xs = a.slice();
+  xs[0].push({ n: 1 });
+  return 0;
+}
+function m6(entries: Row[]): number {
+  const rows = entries.map((entry) => ({ entry }));
+  rows[0].entry.n = 0;
+  return 0;
+}
+function m7(a: Row[]): number {
+  const xs = a.slice();
+  const first = xs.find((r) => r.n > 0);
+  if (first) first.n = 0;
+  return 0;
+}
+function m8(a: Row[]): number {
+  const xs = a;
+  xs.sort((p, q) => p.n - q.n);
+  return 0;
+}
+function m9(a: Row[]): number {
+  const xs = a.sort((p, q) => p.n - q.n);
+  xs.push({ n: 1 });
+  return 0;
+}
+function m10(a: { rows: Row[] }): number {
+  const rows = a.rows;
+  rows.push({ n: 1 });
+  return 0;
+}
+type Box = { n: number; slice(): Box };
+function m11(a: Box): number {
+  const b = a.slice();
+  b.n = 0;
+  return 0;
+}
+function k10(a: Row[]): number {
+  const xs = a.map((r) => r);
+  xs.push({ n: 1 });
+  return xs.length;
+}
+function k11(a: Row[][]): number {
+  const xs = a.flat();
+  xs.push({ n: 1 });
+  return xs.length;
+}
+function k12(a: Row[]): number {
+  const xs = a.flatMap((r) => [r]);
+  xs.push({ n: 1 });
+  return xs.length;
+}
+function m12(a: Row[]): number {
+  const xs = a.map((r) => r);
+  xs[0].n = 0;
+  return 0;
+}
+const TM1: Row[] = [{ n: 1 }];
+const TM2: Row[] = [{ n: 1 }];
+const TM3: Row[] = [{ n: 1 }];
+const TM4: Row[] = [{ n: 1 }];
+const TM5: Row[][] = [[{ n: 1 }]];
+const TM6: Row[] = [{ n: 1 }];
+const TM7: Row[] = [{ n: 1 }];
+const TM8: Row[] = [{ n: 1 }];
+const TM9: Row[] = [{ n: 1 }];
+const TM10 = { rows: [{ n: 1 }] };
+export function gm1(): number { return m1(TM1); }
+export function gm2(): number { return m2(TM2); }
+export function gm3(): number { return m3(TM3); }
+export function gm4(): number { return m4(TM4); }
+export function gm5(): number { return m5(TM5); }
+export function gm6(): number { return m6(TM6); }
+export function gm7(): number { return m7(TM7); }
+export function gm8(): number { return m8(TM8); }
+export function gm9(): number { return m9(TM9); }
+export function gm10(): number { return m10(TM10); }
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    write(&src.join("package.json"), "{\"type\": \"module\"}\n");
+    write(&src.join("core.ts"), core);
+    let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+    let function = |name: &str| {
+        let id = format!("core.ts:{name}");
+        facts
+            .facts
+            .functions
+            .iter()
+            .find(|f| f.id == id)
+            .unwrap_or_else(|| panic!("{id}"))
+    };
+    for n in 1..=9 {
+        let k = function(&format!("k{n}"));
+        assert!(k.mutated_params.is_empty(), "k{n}: {:?}", k.mutated_params);
+        if n > 1 {
+            assert!(function(&format!("gk{n}")).writes_state.is_empty(), "gk{n}");
+        }
+    }
+    // A `slice` that is no array's: what it returns may be the parameter.
+    assert_eq!(function("m11").mutated_params, ["a"]);
+    // The copies `map`, `flat` and `flatMap` alone (`k1` also filters).
+    for k in ["k10", "k11", "k12"] {
+        assert!(function(k).mutated_params.is_empty(), "{k}");
+    }
+    assert_eq!(function("m12").mutated_params, ["a"]);
+    for n in 1..=10 {
+        let param = if n == 6 { "entries" } else { "a" };
+        assert_eq!(function(&format!("m{n}")).mutated_params, [param], "m{n}");
+        assert_eq!(
+            function(&format!("gm{n}")).writes_state,
+            [format!("core.ts:TM{n}")],
+            "gm{n}"
+        );
+    }
+}
+
+/// What a copy is made from (Momus's note 2 on PR #105): an array, a
+/// readonly array, a tuple, a union of them or a type parameter bound to
+/// one, seen without `null` and `undefined` (`a?.slice()`, also when the
+/// type parameter's bound holds `undefined`). Changing only such a copy
+/// changes no parameter, so a function handing the copying function module
+/// state writes nothing.
+#[test]
+fn ts_facts_take_a_copy_of_unions_tuples_and_type_parameters() {
+    let core = r#"type Row = { n: number };
+type Row2 = { n: number; tag: string };
+function c1(a?: Row[]): number {
+  const xs = a?.slice() ?? [];
+  xs.sort((p, q) => p.n - q.n);
+  return xs.length;
+}
+function c2(a: Row[] | Row2[]): number {
+  const xs = a.slice();
+  xs.reverse();
+  return xs.length;
+}
+function c3(a: [Row, Row]): number {
+  const xs = a.slice();
+  xs.reverse();
+  return xs.length;
+}
+function c4<T extends Row[]>(a: T): number {
+  const xs = a.slice();
+  xs.reverse();
+  return xs.length;
+}
+function c5<T extends Row[] | undefined>(a: T): number {
+  const xs = a?.slice() ?? [];
+  xs.reverse();
+  return xs.length;
+}
+const TC1: Row[] = [{ n: 1 }];
+const TC4: Row[] = [{ n: 1 }];
+export function gc1(): number { return c1(TC1); }
+export function gc4(): number { return c4(TC4); }
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    write(&src.join("package.json"), "{\"type\": \"module\"}\n");
+    write(&src.join("core.ts"), core);
+    let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+    let function = |name: &str| {
+        let id = format!("core.ts:{name}");
+        facts
+            .facts
+            .functions
+            .iter()
+            .find(|f| f.id == id)
+            .unwrap_or_else(|| panic!("{id}"))
+    };
+    for name in ["c1", "c2", "c3", "c4", "c5"] {
+        let f = function(name);
+        assert!(
+            f.mutated_params.is_empty(),
+            "{name}: {:?}",
+            f.mutated_params
+        );
+    }
+    for name in ["gc1", "gc4"] {
+        assert!(function(name).writes_state.is_empty(), "{name}");
+    }
+}
+
+/// An element of a copy changed in place, with no local name, is an
+/// element of the receiver (Argus's note 1 (1) and Momus's note 3 on PR
+/// #105): `a.slice()[0].n = 1`, the `filter`, `find`, `map` and `toSorted`
+/// element writes, through a copy of a copy and through either side, also
+/// on module state. Changing such a copy itself in place changes no
+/// parameter (`p1` to `p5`), unless its type shows no copy (`any`, a class
+/// extending `Array` whose `slice` hands back itself), as a local name
+/// holding it is judged (`e11`).
+#[test]
+fn ts_facts_take_an_element_changed_through_an_unnamed_copy() {
+    let core = r#"type Row = { n: number };
+class Bag extends Array<Row> {
+  override slice(): this {
+    return this;
+  }
+}
+function p1(a: Row[]): number {
+  a.slice()[0] = { n: 1 };
+  return 0;
+}
+function p2(a: Row[]): number {
+  a.filter((r) => r.n > 0).push({ n: 2 });
+  return 0;
+}
+function p3(a: Row[], b: Row[], f: boolean): number {
+  (f ? a : b).slice()[0] = { n: 1 };
+  return 0;
+}
+function p4(a: Row[]): number {
+  delete a.slice()[0];
+  return 0;
+}
+function p5(a: [Row, Row], r: readonly Row[]): number {
+  a.slice().reverse();
+  r.filter((x) => x.n > 0).push({ n: 1 });
+  return 0;
+}
+function e1(a: Row[]): number {
+  a.slice()[0].n = 1;
+  return 0;
+}
+function e2(a: Row[]): number {
+  a.filter((r) => r.n > 0)[0].n = 0;
+  return 0;
+}
+function e3(a: Row[]): number {
+  a.slice().at(0)!.n = 1;
+  return 0;
+}
+function e4(a: Row[]): number {
+  a.slice().find((r) => r.n > 0)!.n = 1;
+  return 0;
+}
+function e5(a: Row[]): number {
+  a.map((r) => r)[0].n = 1;
+  return 0;
+}
+function e6(a: Row[]): number {
+  a.toSorted((p, q) => p.n - q.n).at(0)!.n = 1;
+  return 0;
+}
+function e7(a: Row[][]): number {
+  a.slice().filter((r) => r.length > 0)[0].push({ n: 1 });
+  return 0;
+}
+function e8(a: Row[], b: Row[], f: boolean): number {
+  (f ? a : b).slice()[0].n = 1;
+  return 0;
+}
+function e9(b: Bag): number {
+  b.slice().push({ n: 1 });
+  return 0;
+}
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function e10(a: any): number {
+  a.slice().push(1);
+  return 0;
+}
+function e11(b: Bag): number {
+  const xs = b.slice();
+  xs.push({ n: 1 });
+  return xs.length;
+}
+const TP1: Row[] = [{ n: 1 }];
+const TP2: Row[] = [{ n: 1 }];
+const TE1: Row[] = [{ n: 1 }];
+const TE2: Row[] = [{ n: 1 }];
+const TE4: Row[] = [{ n: 1 }];
+const TE6: Row[] = [{ n: 1 }];
+const TS1: Row[] = [{ n: 1 }];
+export function gp1(): number { return p1(TP1); }
+export function gp2(): number { return p2(TP2); }
+export function ge1(): number { return e1(TE1); }
+export function ge2(): number { return e2(TE2); }
+export function ge4(): number { return e4(TE4); }
+export function ge6(): number { return e6(TE6); }
+export function s1(): number {
+  TS1.slice()[0].n = 2;
+  return 0;
+}
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    write(&src.join("package.json"), "{\"type\": \"module\"}\n");
+    write(&src.join("core.ts"), core);
+    let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+    let function = |name: &str| {
+        let id = format!("core.ts:{name}");
+        facts
+            .facts
+            .functions
+            .iter()
+            .find(|f| f.id == id)
+            .unwrap_or_else(|| panic!("{id}"))
+    };
+    for name in ["p1", "p2", "p3", "p4", "p5"] {
+        let f = function(name);
+        assert!(
+            f.mutated_params.is_empty(),
+            "{name}: {:?}",
+            f.mutated_params
+        );
+    }
+    for (name, params) in [
+        ("e1", &["a"][..]),
+        ("e2", &["a"]),
+        ("e3", &["a"]),
+        ("e4", &["a"]),
+        ("e5", &["a"]),
+        ("e6", &["a"]),
+        ("e7", &["a"]),
+        ("e8", &["a", "b"]),
+        ("e9", &["b"]),
+        ("e10", &["a"]),
+        ("e11", &["b"]),
+    ] {
+        assert_eq!(function(name).mutated_params, params, "{name}");
+    }
+    for name in ["gp1", "gp2"] {
+        assert!(function(name).writes_state.is_empty(), "{name}");
+    }
+    for n in ["1", "2", "4", "6"] {
+        assert_eq!(
+            function(&format!("ge{n}")).writes_state,
+            [format!("core.ts:TE{n}")],
+            "ge{n}"
+        );
+    }
+    assert_eq!(function("s1").writes_state, ["core.ts:TS1"]);
+}
+
+/// `suggest` on a project with an unnamed default function and class
+/// (issue #101, Argus's note 2 on PR #100's third review): the extractor no
+/// longer stops it, and the facts' rule for such an export (no project
+/// function or class, its whole module) decides. Calling the default
+/// function by name or through the namespace, or making the default class,
+/// writes `<module>:*`; reading an export of that module, or what the
+/// default changes, reads changing state; a pure function stays a
+/// candidate.
+#[test]
+fn ts_suggest_takes_an_unnamed_default_function_or_class_as_its_whole_module() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("anon");
+    let src = project.join("src");
+    write(&src.join("package.json"), "{\"type\": \"module\"}\n");
+    write(
+        &src.join("other.ts"),
+        r#"const LOG: number[] = [];
+export const COUNTS: number[] = [0, 0];
+export default function (s: number): void {
+  LOG.push(s);
+  COUNTS[0] += 1;
+}
+export function logged(): number {
+  return LOG.length;
+}
+"#,
+    );
+    write(
+        &src.join("klass.ts"),
+        r#"const MADE: number[] = [];
+export default class {
+  n: number;
+  constructor(n: number) {
+    this.n = n;
+    MADE.push(n);
+  }
+  twice(): number {
+    return this.n * 2;
+  }
+}
+export function made(): number {
+  return MADE.length;
+}
+"#,
+    );
+    write(
+        &src.join("lib.ts"),
+        r#"import addLog, { COUNTS } from "./other.ts";
+import * as o from "./other.ts";
+import Box from "./klass.ts";
+export function callsDefault(x: number): number {
+  addLog(x);
+  return x;
+}
+export function callsNsDefault(x: number): number {
+  o.default(x);
+  return x;
+}
+export function makesDefault(x: number): number {
+  return new Box(x).twice();
+}
+export function readsCounts(): number {
+  return COUNTS.length;
+}
+export function pure(x: number): number {
+  return x - 1;
+}
+"#,
+    );
+    let report = suggest(&project, dir.path());
+    for (id, state) in [
+        ("lib.ts:callsDefault", "other.ts:*"),
+        ("lib.ts:callsNsDefault", "other.ts:*"),
+        ("lib.ts:makesDefault", "klass.ts:*"),
+        ("lib.ts:readsCounts", "other.ts:COUNTS"),
+        ("other.ts:logged", "other.ts:LOG"),
+        ("klass.ts:made", "klass.ts:MADE"),
+    ] {
+        let e = entry(&report, id);
+        assert!(codes(e).contains(&"state".to_string()), "{id}: {e}");
+        assert!(details(e).contains(state), "{id}: {e}");
+    }
+    let pure = entry(&report, "lib.ts:pure");
+    assert!(codes(pure).is_empty(), "{pure}");
+}
+
 /// What `export default` hands out without a name (an arrow, an object
 /// literal; issue #99, Argus's D1 and N6 on PR #100's second review) is no
 /// project function or module binding the facts follow: calling it by
@@ -1922,6 +2591,259 @@ fn ts_facts_of_2000_object_arguments_read_in_time() {
     assert!(
         took[1] < 2.0 * control + 1.0,
         "n=4000 {:.2}s, handing a number {control:.2}s",
+        took[1]
+    );
+}
+
+/// A balanced `??` tree of `y{lo}` .. `y{hi - 1}`: wide but shallow, so no
+/// tree walk of the frontend or of TypeScript nests n deep.
+fn either_tree(lo: usize, hi: usize) -> String {
+    if hi - lo == 1 {
+        format!("y{lo}")
+    } else {
+        let mid = (lo + hi) / 2;
+        format!("({} ?? {})", either_tree(lo, mid), either_tree(mid, hi))
+    }
+}
+
+/// The worst shapes of following a parameter through either side of `??`,
+/// `||`, `&&` or `?:` (issue #101): one function whose n written locals
+/// each come from either of the two before it (`(c ? y1 : y0) ?? y1`, paths
+/// doubling with every local), one `??` tree of all n read by n more written
+/// locals, and n functions changing a parameter in place through `?:` and
+/// through a local made by `??`.
+fn either_side_shapes(src: &Path, n: usize) {
+    write(&src.join("package.json"), "{\"type\": \"module\"}\n");
+    let mut text = String::from(
+        "export function wide(p: number[], q: number[], c: boolean): number {\n  const y0 = p;\n  const y1 = c ? y0 : q;\n",
+    );
+    for i in 2..n {
+        text.push_str(&format!(
+            "  const y{i} = (c ? y{} : y{}) ?? y{};\n  y{i}.push({i});\n",
+            i - 1,
+            i - 2,
+            i - 1
+        ));
+    }
+    text.push_str(&format!("  const hub = {};\n", either_tree(0, n)));
+    for i in 0..n {
+        text.push_str(&format!("  const z{i} = hub || y{i};\n  z{i}.push({i});\n"));
+    }
+    text.push_str("  return 0;\n}\n");
+    for i in 0..n {
+        text.push_str(&format!(
+            "export function e{i}(a: number[], b: number[], d: number[] | null, k: boolean): number {{\n  (k ? a : b).push({i});\n  const xs = d ?? [];\n  xs.push(1);\n  return xs.length;\n}}\n"
+        ));
+    }
+    write(&src.join("core.ts"), &text);
+}
+
+/// The facts of `either_side_shapes`, n = 2000 and 4000, in linear time
+/// (4000 within three times 2000 plus a second), with what each shape must
+/// find.
+#[test]
+fn ts_facts_of_2000_either_sides_read_in_time() {
+    let mut took = Vec::new();
+    for n in [2000usize, 4000] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        either_side_shapes(&src, n);
+        let mut fastest = f64::MAX;
+        for _ in 0..2 {
+            let started = Instant::now();
+            let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+            let elapsed = started.elapsed().as_secs_f64();
+            assert!(elapsed < 60.0, "n={n}: {elapsed:.2}s");
+            let f = |id: &str| {
+                facts
+                    .facts
+                    .functions
+                    .iter()
+                    .find(|f| f.id == id)
+                    .unwrap_or_else(|| panic!("{id}"))
+            };
+            assert_eq!(f("core.ts:wide").mutated_params, ["p", "q"]);
+            assert_eq!(f("core.ts:e0").mutated_params, ["a", "b", "d"]);
+            assert_eq!(
+                f(&format!("core.ts:e{}", n - 1)).mutated_params,
+                ["a", "b", "d"]
+            );
+            fastest = fastest.min(elapsed);
+        }
+        took.push(fastest);
+    }
+    assert!(
+        took[1] < 3.0 * took[0] + 1.0,
+        "n=2000 {:.2}s, n=4000 {:.2}s",
+        took[0],
+        took[1]
+    );
+}
+
+/// The worst shapes of telling a changed copy from a changed element
+/// (issue #101): one function whose n locals are each a copy of the one
+/// before (`x1 = x0.slice()`), each pushed to and each with an element
+/// changed (every local reached at both levels), one function destructuring
+/// a `??` tree of n locals into n names and pushing to each (every name's
+/// source is that one tree: 157 s at n = 2000 without the walk's memo per
+/// expression, 2 s with it), n functions changing only a mapped copy of
+/// their parameter and n changing its elements through a filtered copy.
+fn copy_level_shapes(src: &Path, n: usize) {
+    write(&src.join("package.json"), "{\"type\": \"module\"}\n");
+    let mut text = String::from(
+        "type Row = { n: number };\nexport function chain(a: Row[]): number {\n  const x0 = a.slice();\n  x0.push({ n: 0 });\n",
+    );
+    for i in 1..n {
+        text.push_str(&format!(
+            "  const x{i} = x{}.slice();\n  x{i}.push({{ n: {i} }});\n  x{i}[0].n = {i};\n",
+            i - 1
+        ));
+    }
+    text.push_str(
+        "  return 0;\n}\nexport function spread(p: number[][], q: number[][]): number {\n",
+    );
+    for i in 0..n {
+        let from = if i % 2 == 0 { "p" } else { "q" };
+        text.push_str(&format!("  const y{i} = {from};\n"));
+    }
+    let names: Vec<String> = (0..n).map(|i| format!("d{i}")).collect();
+    text.push_str(&format!(
+        "  const [{}] = {};\n",
+        names.join(", "),
+        either_tree(0, n)
+    ));
+    for i in 0..n {
+        text.push_str(&format!("  d{i}.push({i});\n"));
+    }
+    text.push_str("  return 0;\n}\n");
+    for i in 0..n {
+        text.push_str(&format!(
+            "export function k{i}(a: Row[]): number {{\n  const rows = a.map((r) => ({{ r, v: r.n + {i} }}));\n  rows.sort((p, q) => p.v - q.v);\n  return rows.length;\n}}\nexport function m{i}(a: Row[]): number {{\n  const rows = a.filter((r) => r.n > {i});\n  rows.forEach((r) => {{\n    r.n = 0;\n  }});\n  return rows.length;\n}}\n"
+        ));
+    }
+    write(&src.join("core.ts"), &text);
+}
+
+/// The facts of `copy_level_shapes`, n = 2000 and 4000, in linear time
+/// (4000 within three times 2000 plus a second), with what each shape must
+/// find.
+#[test]
+fn ts_facts_of_2000_changed_copies_read_in_time() {
+    let mut took = Vec::new();
+    for n in [2000usize, 4000] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        copy_level_shapes(&src, n);
+        let mut fastest = f64::MAX;
+        for _ in 0..2 {
+            let started = Instant::now();
+            let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+            let elapsed = started.elapsed().as_secs_f64();
+            assert!(elapsed < 60.0, "n={n}: {elapsed:.2}s");
+            let f = |id: &str| {
+                facts
+                    .facts
+                    .functions
+                    .iter()
+                    .find(|f| f.id == id)
+                    .unwrap_or_else(|| panic!("{id}"))
+            };
+            let last = n - 1;
+            assert_eq!(f("core.ts:chain").mutated_params, ["a"]);
+            assert_eq!(f("core.ts:spread").mutated_params, ["p", "q"]);
+            for i in [0, last] {
+                assert!(
+                    f(&format!("core.ts:k{i}")).mutated_params.is_empty(),
+                    "k{i}"
+                );
+                assert_eq!(f(&format!("core.ts:m{i}")).mutated_params, ["a"], "m{i}");
+            }
+            fastest = fastest.min(elapsed);
+        }
+        took.push(fastest);
+    }
+    assert!(
+        took[1] < 3.0 * took[0] + 1.0,
+        "n=2000 {:.2}s, n=4000 {:.2}s",
+        took[0],
+        took[1]
+    );
+}
+
+/// Writes through unnamed copies (PR #105's first review), n of each: one
+/// function per 100 links of `.slice()[0].xs.pop()!.xs` (every `pop`
+/// writes, walking back through the copies and pops before it; a link
+/// longer than about 200 stops TypeScript's own binder first), a write to
+/// an element of a `filter` copy, and a write through `?:`, `??`, two
+/// copies and `find`.
+fn in_place_copy_shapes(src: &Path, n: usize) {
+    write(&src.join("package.json"), "{\"type\": \"module\"}\n");
+    let mut text = String::from("type Box = { n: number; xs: Box[] };\n");
+    for c in 0..n / 100 {
+        text.push_str(&format!(
+            "export function chain{c}(a: Box[]): number {{\n  a{}.push({{ n: 0, xs: [] }});\n  return 0;\n}}\n",
+            ".slice()[0].xs.pop()!.xs".repeat(100)
+        ));
+    }
+    for i in 0..n {
+        text.push_str(&format!(
+            "export function wide{i}(a: Box[]): number {{\n  a.filter((r) => r.n > {i})[0].n = {i};\n  return 0;\n}}\nexport function either{i}(a: Box[], b: Box[], f: boolean): number {{\n  (f ? a : b ?? a).slice().find((r) => r.n === {i})!.xs.slice()[0].n = 1;\n  return 0;\n}}\n"
+        ));
+    }
+    write(&src.join("core.ts"), &text);
+}
+
+/// The facts of `in_place_copy_shapes`, n = 2000 and 4000, in linear time
+/// (4000 within three times 2000 plus a second), with every function
+/// changing what it was handed.
+#[test]
+fn ts_facts_of_2000_writes_through_unnamed_copies_read_in_time() {
+    let mut took = Vec::new();
+    for n in [2000usize, 4000] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        in_place_copy_shapes(&src, n);
+        let mut fastest = f64::MAX;
+        for _ in 0..2 {
+            let started = Instant::now();
+            let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+            let elapsed = started.elapsed().as_secs_f64();
+            assert!(elapsed < 60.0, "n={n}: {elapsed:.2}s");
+            let f = |id: &str| {
+                facts
+                    .facts
+                    .functions
+                    .iter()
+                    .find(|f| f.id == id)
+                    .unwrap_or_else(|| panic!("{id}"))
+            };
+            for c in [0, n / 100 - 1] {
+                assert_eq!(
+                    f(&format!("core.ts:chain{c}")).mutated_params,
+                    ["a"],
+                    "chain{c}"
+                );
+            }
+            for i in [0, n - 1] {
+                assert_eq!(
+                    f(&format!("core.ts:wide{i}")).mutated_params,
+                    ["a"],
+                    "wide{i}"
+                );
+                assert_eq!(
+                    f(&format!("core.ts:either{i}")).mutated_params,
+                    ["a", "b"],
+                    "either{i}"
+                );
+            }
+            fastest = fastest.min(elapsed);
+        }
+        took.push(fastest);
+    }
+    assert!(
+        took[1] < 3.0 * took[0] + 1.0,
+        "n=2000 {:.2}s, n=4000 {:.2}s",
+        took[0],
         took[1]
     );
 }

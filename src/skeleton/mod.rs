@@ -1857,6 +1857,20 @@ impl Skeleton {
         self.go.is_some()
     }
 
+    /// The runtime of the crate's language: the runtime files
+    /// [`Skeleton::render`] writes, and the only ones the crate check of
+    /// every build takes as such (issue #101,
+    /// [`crate::crate_check::Origin::Converted`]).
+    pub fn runtime(&self) -> crate::crate_check::CoreRuntime {
+        if self.is_c() {
+            crate::crate_check::CoreRuntime::C
+        } else if self.is_go() {
+            crate::crate_check::CoreRuntime::Go
+        } else {
+            core_runtime(self.is_python())
+        }
+    }
+
     /// Whether `owner` in `module` is a generic class (its methods go in
     /// an `impl<T: ...> Owner<T>` block).
     pub fn generic_owner(&self, module: &str, owner: &str) -> bool {
@@ -2052,21 +2066,12 @@ impl Skeleton {
         let mut placed = Vec::new();
         files.insert("Cargo.toml".to_string(), self.cargo_toml());
         files.insert("src/main.rs".to_string(), self.main_rs());
-        if self.c.is_some() {
-            // C has no exceptions: no `thrown.rs`.
-            files.insert(RUNTIME_C_PATH.to_string(), RUNTIME_C.to_string());
-        } else if self.go.is_some() {
-            // Go's errors are values: no `thrown.rs`.
-            for (path, text) in RUNTIME_GO {
-                files.insert(path.to_string(), text.to_string());
-            }
-        } else if self.python.is_some() {
-            for (path, text) in RUNTIME_PY {
-                files.insert(path.to_string(), text.to_string());
-            }
-            files.insert("src/thrown.rs".to_string(), self.thrown.clone());
-        } else {
-            files.insert(RUNTIME_JS_PATH.to_string(), RUNTIME_JS.to_string());
+        // The crate check takes these, and only these, as the runtime.
+        for (path, text) in self.runtime().files() {
+            files.insert(path.to_string(), text.to_string());
+        }
+        // C has no exceptions and Go's errors are values: no `thrown.rs`.
+        if !self.is_c() && !self.is_go() {
             files.insert("src/thrown.rs".to_string(), self.thrown.clone());
         }
         for module in &self.modules {

@@ -235,7 +235,7 @@ JavaScript와 같은 결과를 내야 하는 동작을 모은 고정 모듈입�
   - C와 Go의 표준 출력 검사는 `use`로 출력 매크로 이름을 가져오는 것(`use std::println as say;`)과 `std`, `core`, `alloc`을 다른 이름으로 가져오는 것(`use std as s;`)도 받지 않습니다. Go 런타임 매크로로 보는 것은 `go::println!`처럼 경로가 `go`에서 끝나는 것뿐입니다(issue #69).
   - 응답 읽기는 모듈마다 자리 표를 한 번 만들어 항목을 찾고, 줄 시작 위치 표로 원문을 자릅니다. 항목 수에 선형입니다(issue #69, `an_answer_reads_in_time_linear_in_its_items`).
   - 규칙이 쓴 함수, 이번에 묻지 않은 함수, `mod`, `extern crate`, `static mut`, 뼈대 타입의 트레이트 구현은 받지 않습니다. 보조 함수, 보조 타입, 상수, 뼈대 타입에 더하는 메서드, `use`는 같은 검사를 거쳐 받습니다. 다만 모듈에 이미 있는 이름(뼈대의 리터럴 상수 `pub const LIMIT: f64`, 타입 별칭 `pub type Pair = (...)`, 타입, 함수, import)으로 쓴 보조 항목은 다시 묻지 않고 빼고 `notes`에 남깁니다. 두 번째 정의는 이름 충돌(E0428)이 되는데, 모델은 뼈대를 고칠 수 없어서 같은 컴파일 수정 요청만 되풀이되기 때문입니다.
-- 빌드 전에는 크레이트 전체를 `docs/sandbox.md`의 신뢰하지 않는 크레이트 검사(허용 목록 밖 의존성, `build.rs`, `std::process` 등)로 한 번 더 검사합니다. 변환된 크레이트는 여기서도 런타임 파일(`src/js.rs`, `src/py.rs`, `src/py/`) 밖의 `fs` 모듈을 거절합니다. 변환의 모든 빌드(뼈대 확인, 검증 루프의 빌드, 뼈대만 빌드)는 `commands::prepare_converted_build` 하나를 거쳐 이 규칙으로 검사합니다.
+- 빌드 전에는 크레이트 전체를 `docs/sandbox.md`의 신뢰하지 않는 크레이트 검사(허용 목록 밖 의존성, `build.rs`, `std::process` 등)로 한 번 더 검사합니다. 변환된 크레이트는 여기서도 런타임 파일 밖의 `fs` 모듈을 거절하고, 런타임 파일은 그 크레이트 언어의 것만 rustport가 쓴 그대로 둘 수 있습니다(issue #101, `docs/sandbox.md`). 변환의 모든 빌드(뼈대 확인, 검증 루프의 빌드, 뼈대만 빌드)는 `commands::prepare_converted_build` 하나를 거쳐 이 규칙으로 검사합니다.
 
 ## 검증 루프
 

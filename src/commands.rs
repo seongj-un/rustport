@@ -10,7 +10,7 @@ use std::time::Duration;
 use serde::Serialize;
 use tempfile::TempDir;
 
-use crate::crate_check::{self, Origin};
+use crate::crate_check::{self, CoreRuntime, Origin};
 use crate::error::Error;
 use crate::exec::{self, CaseError, Env, Jail, RunError, Spec, Stdin};
 use crate::fsutil::{self, TREE_LIMITS};
@@ -417,15 +417,18 @@ pub struct PreparedBuild {
     pub unsafe_count: usize,
 }
 
-/// [`prepare_build`] for a crate `convert` wrote: every build of a
-/// conversion goes through here, so the crate check applies the rules for
-/// converted crates (no `fs` outside the runtime files).
+/// [`prepare_build`] for a crate `convert` wrote from a program whose
+/// language has `runtime` ([`crate::skeleton::Skeleton::runtime`]): every
+/// build of a conversion goes through here, so the crate check applies the
+/// rules for converted crates (no `fs` outside the runtime files, which are
+/// that language's only and as rustport writes them, issue #101).
 pub fn prepare_converted_build(
     crate_dir: &Path,
     target_dir: Option<&Path>,
     isolation: Isolation,
+    runtime: CoreRuntime,
 ) -> Result<PreparedBuild, BuildFailure> {
-    prepare_build(crate_dir, target_dir, isolation, Origin::Converted)
+    prepare_build(crate_dir, target_dir, isolation, Origin::Converted(runtime))
 }
 
 /// Copies the crate, checks the copy (by the rules for `origin`), writes
@@ -1303,10 +1306,11 @@ mod tests {
             "fn main() { let _ = std::fs::write(\"x\", \"y\"); }\n",
         )
         .unwrap();
-        let failure = match prepare_converted_build(dir.path(), None, Isolation::Off) {
-            Err(failure) => failure,
-            Ok(_) => panic!("a converted crate with std::fs was prepared"),
-        };
+        let failure =
+            match prepare_converted_build(dir.path(), None, Isolation::Off, CoreRuntime::Js) {
+                Err(failure) => failure,
+                Ok(_) => panic!("a converted crate with std::fs was prepared"),
+            };
         assert!(matches!(failure.reason, ErrorReason::CrateRefused));
         let log = failure.error.log().unwrap_or_default();
         assert!(

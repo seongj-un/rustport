@@ -321,6 +321,54 @@ fn unsupported_constructs_are_listed_not_dropped() {
     }
 }
 
+/// An unnamed default function or class (`export default function () {}`,
+/// `export default class {}`; issue #101, Argus's note 2 on PR #100's third
+/// review) is listed as `export default` like a named one, not a crash of
+/// the frontend: it is the item `default`, and a default class extending
+/// `Error` keeps its error chain.
+#[test]
+fn an_unnamed_default_function_or_class_is_listed_not_a_crash() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir(&src).unwrap();
+    for (file, text) in [
+        (
+            "other.ts",
+            "export default function (s: number): number {\n  return s + 1;\n}\n",
+        ),
+        (
+            "klass.ts",
+            "export default class {\n  n: number;\n  constructor(n: number) {\n    this.n = n;\n  }\n}\n",
+        ),
+        (
+            "errk.ts",
+            "export default class extends Error {\n  constructor(m: string) {\n    super(m);\n  }\n}\n",
+        ),
+    ] {
+        fs::write(src.join(file), text).unwrap();
+    }
+    let program = extract_ts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+    let defaults: Vec<(&str, u32)> = program
+        .unsupported
+        .iter()
+        .filter(|u| u.construct == "export default")
+        .map(|u| (u.file.as_str(), u.line))
+        .collect();
+    assert_eq!(
+        defaults,
+        [("errk.ts", 1), ("klass.ts", 1), ("other.ts", 1)],
+        "{:?}",
+        program.unsupported
+    );
+    assert_eq!(function(&program, "other.ts", "default").params.len(), 1);
+    for (file, chain) in [("klass.ts", &[][..]), ("errk.ts", &["default", "Error"])] {
+        match program.item(file, "default") {
+            Some(Item::Class(c)) => assert_eq!(c.error_chain, chain, "{file}"),
+            other => panic!("{file}: {other:?}"),
+        }
+    }
+}
+
 #[test]
 fn the_frontend_reads_nothing_outside_the_source_folder() {
     let dir = tempfile::tempdir().unwrap();

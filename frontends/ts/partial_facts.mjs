@@ -1427,22 +1427,102 @@ function mergeParts(a, b) {
   return !a.nodes && a.cls === cls ? a : unknownPart(cls);
 }
 
+/** Whether a write `parts` deep in a value lands inside one of its
+ * elements, not on the value itself (`owner`: the target's owner changes,
+ * as in `written`): through a copy of an array, only such a write reaches
+ * the receiver's elements (`a.slice()[0].n = 1`), while `a.slice()[0] =
+ * v` or `a.filter(..).push(x)` change the copy alone (issue #101, Argus's
+ * note 1 and Momus's note 3 on PR #105). */
+function insideElement(parts, owner) {
+  return (owner ? parts - 1 : parts) >= 1;
+}
+
+/** Whether a written chain goes on from `e`, a call of a
+ * `NEW_ARRAY_METHODS` method, to its receiver: always when the write lands
+ * inside an element (a copy shares the receiver's elements, and anything
+ * else under that name may be the receiver itself), and on the copy
+ * itself only when the checker does not show a copy (`any`, a class
+ * extending `Array` whose `slice` may hand back the receiver), as a local
+ * name holding that call is judged (`const xs = a.slice(); xs.push(1)`). */
+function throughNewArray(e, parts, owner) {
+  return ts.isCallExpression(e) && ts.isPropertyAccessExpression(bare(e.expression))
+    && NEW_ARRAY_METHODS.has(bare(e.expression).name.text)
+    && (insideElement(parts, owner) || !arrayCopy(e));
+}
+
+// Where a written chain walked inside an element (`insideElement`) ends,
+// per node it passed: the root and the parts from that node on. Walks from
+// such a node no longer depend on the write, so each node is walked once
+// however many writes share it (`a.slice()[0].xs.pop()!.xs.pop()!..`).
+const insideRoots = new Map();
+
 /** The identifier a written chain starts from, through the standard
  * container methods that hand out a part of their receiver
- * (`ROWS.find(..).n = 1`, `BY_NAME.get(k).push(x)`), or undefined. */
-function writeRoot(expression) {
+ * (`ROWS.find(..).n = 1`, `BY_NAME.get(k).push(x)`) and through new
+ * arrays where `throughNewArray` says so, or undefined; and how many parts
+ * (properties, elements, those methods' results) lie between it and the
+ * expression (issue #101). */
+function writeRoot(expression, owner) {
   let e = expression;
+  let parts = 0;
+  const passed = [];
+  let found;
   for (;;) {
-    if (ts.isPropertyAccessExpression(e) || ts.isElementAccessExpression(e) || ts.isNonNullExpression(e)
-      || ts.isParenthesizedExpression(e) || ts.isAsExpression(e) || ts.isSatisfiesExpression(e)) {
+    if (insideElement(parts, owner)) {
+      const known = insideRoots.get(e);
+      if (known) {
+        found = { root: known.root, parts: parts + known.parts };
+        break;
+      }
+      passed.push([e, parts]);
+    }
+    if (ts.isPropertyAccessExpression(e) || ts.isElementAccessExpression(e)) {
+      parts += 1;
+      e = e.expression;
+    } else if (ts.isNonNullExpression(e) || ts.isParenthesizedExpression(e) || ts.isAsExpression(e)
+      || ts.isSatisfiesExpression(e)) {
       e = e.expression;
     } else if (ts.isCallExpression(e) && ts.isPropertyAccessExpression(bare(e.expression))
       && ELEMENT_METHODS.has(bare(e.expression).name.text) && containerMethod(bare(e.expression))) {
+      parts += 1;
+      e = bare(e.expression).expression;
+    } else if (throughNewArray(e, parts, owner)) {
       e = bare(e.expression).expression;
     } else {
-      return ts.isIdentifier(e) ? e : undefined;
+      found = { root: ts.isIdentifier(e) ? e : undefined, parts };
+      break;
     }
   }
+  for (const [node, at] of passed) insideRoots.set(node, { root: found.root, parts: found.parts - at });
+  return found;
+}
+
+/** The names a written target reaches through `eitherSide` where
+ * `writeRoot` stops (`(a ?? []).push(1)`, `(first ? a : b).n = 0`, issue
+ * #101), along what `writeRoot` follows, with the parts between; at most
+ * PARAM_ORIGIN_CHAIN steps. */
+function eitherSideRoots(expression, owner) {
+  const found = [];
+  const stack = [[expression, 0]];
+  for (let step = 0; step < PARAM_ORIGIN_CHAIN && stack.length > 0; step++) {
+    const [e, parts] = stack.pop();
+    if (ts.isPropertyAccessExpression(e) || ts.isElementAccessExpression(e)) {
+      stack.push([e.expression, parts + 1]);
+    } else if (ts.isNonNullExpression(e) || ts.isParenthesizedExpression(e) || ts.isAsExpression(e)
+      || ts.isSatisfiesExpression(e)) {
+      stack.push([e.expression, parts]);
+    } else if (ts.isCallExpression(e) && ts.isPropertyAccessExpression(bare(e.expression))
+      && ELEMENT_METHODS.has(bare(e.expression).name.text) && containerMethod(bare(e.expression))) {
+      stack.push([bare(e.expression).expression, parts + 1]);
+    } else if (throughNewArray(e, parts, owner)) {
+      stack.push([bare(e.expression).expression, parts]);
+    } else if (eitherSide(e)) {
+      for (const side of eitherSide(e)) stack.push([side, parts]);
+    } else if (ts.isIdentifier(e)) {
+      found.push({ root: e, parts });
+    }
+  }
+  return found;
 }
 
 /** Follows a part handed to a name: a `for .. of` variable gets its
@@ -1605,7 +1685,16 @@ function factsOf(entry) {
   const held = new Map();
   const pending = [];
   const localUses = new Map(); // local or parameter declaration -> its uses
-  const localWrites = new Set(); // declarations a written chain starts from
+  // Declarations a written chain starts from, with how deep in the value
+  // the write lands (issue #101): 0 when it changes the value itself
+  // (`xs.push(1)`, `xs[0] = v`, `r.n = 1`), 1 when it changes something
+  // inside it (`xs[0].n = 1`). Through a copy of a parameter's array
+  // (`a.slice()`), only the latter changes the parameter.
+  const localWrites = new Map();
+  const noteWrite = (decl, parts, owner) => {
+    const level = Math.min(1, Math.max(0, owner ? parts - 1 : parts));
+    localWrites.set(decl, Math.max(localWrites.get(decl) ?? 0, level));
+  };
   const handedTo = new Set(); // "state id\0function id"
   const holdInto = (decl, part, from) => {
     let h = held.get(decl);
@@ -1625,13 +1714,24 @@ function factsOf(entry) {
   };
   // A written chain's root: a parameter (changed in place), module state,
   // or a local holding a part of it.
-  const written = (target) => {
-    const r = writeRoot(target);
-    if (!r) return;
+  // `owner`: the target's owner changes (an assignment or `delete` of
+  // `xs[0]` changes `xs`), not the target's value (`xs.push(1)`).
+  const written = (target, owner = false) => {
+    const { root: r, parts } = writeRoot(target, owner);
+    if (!r) {
+      // Either side of `??`, `||` or `?:`, or the right of `&&` (issue
+      // #101): a local or parameter there is written; module state there is
+      // judged by its use (a `?:` result is a write already).
+      for (const { root: x, parts: p } of eitherSideRoots(target, owner)) {
+        const k = kindOf(x);
+        if ((k.kind === "local" || k.kind === "param") && k.decl) noteWrite(k.decl, p, owner);
+      }
+      return;
+    }
     const k = kindOf(r);
     if (k.kind === "param" && paramDecls.has(k.decl)) mutatedParams.add(k.decl.name.text);
     else if (k.kind === "state") writesState.add(k.id);
-    if ((k.kind === "local" || k.kind === "param") && k.decl) localWrites.add(k.decl);
+    if ((k.kind === "local" || k.kind === "param") && k.decl) noteWrite(k.decl, parts, owner);
   };
   const assignedName = (target) => {
     let e = target;
@@ -1640,7 +1740,7 @@ function factsOf(entry) {
       const k = kindOf(e);
       if (k.kind === "state") writesState.add(k.id);
     } else {
-      written(e);
+      written(e, true);
     }
   };
   // A use of what `k` names at `n`: an identifier, or a namespace's member
@@ -1715,7 +1815,7 @@ function factsOf(entry) {
       && n.operatorToken.kind <= ts.SyntaxKind.LastAssignment) assignedName(n.left);
     if ((ts.isPrefixUnaryExpression(n) || ts.isPostfixUnaryExpression(n))
       && (n.operator === ts.SyntaxKind.PlusPlusToken || n.operator === ts.SyntaxKind.MinusMinusToken)) assignedName(n.operand);
-    if (ts.isDeleteExpression(n)) written(n.expression);
+    if (ts.isDeleteExpression(n)) written(n.expression, true);
     if (ts.isCallExpression(n)) {
       const callee = n.expression;
       if (ts.isPropertyAccessExpression(callee)) {
@@ -1814,14 +1914,67 @@ function factsOf(entry) {
 }
 
 // How many locals a parameter is followed through (`const b = a; const c =
-// b`), and how many parts and method calls of one expression (`a.x[0]`):
-// each written declaration costs at most their product, so a function's
-// facts stay linear in its size.
+// b`), and how many steps a written target is followed through in place
+// (`(a ?? []).push(1)`). Each declaration and each expression it came from
+// is looked at once per function, so a function's facts stay linear in
+// its size.
 const PARAM_ORIGIN_DEPTH = 8;
 const PARAM_ORIGIN_CHAIN = 64;
 const REDUCE_METHODS = new Set(["reduce", "reduceRight"]);
 // Array methods that hand back the array they were called on.
 const RETURNS_RECEIVER = new Set(["sort", "reverse", "fill", "copyWithin"]);
+// Array methods that make a new array of the receiver's elements
+// (`COPY_METHODS`) or of values made from them (issue #101): changing that
+// array changes no parameter, changing one of its elements may.
+const NEW_ARRAY_METHODS = new Set([...COPY_METHODS, "map", "flat", "flatMap"]);
+
+/** Whether a method call makes a new array (`NEW_ARRAY_METHODS` of a
+ * receiver the checker types as an array, `arrayTyped`). */
+function arrayCopy(call) {
+  const method = bare(call.expression);
+  if (!NEW_ARRAY_METHODS.has(method.name.text)) return false;
+  try {
+    return arrayTyped(checker.getNonNullableType(checker.getTypeAtLocation(method.expression)), 0);
+  } catch (err) {
+    if (err instanceof RangeError) return false;
+    throw err;
+  }
+}
+
+/** Whether every member of a type is an array, a readonly array or a
+ * tuple (Momus's note 2 on PR #105): a union of them (`Row[] | Row2[]`),
+ * the receiver of `a?.slice()` without `null` and `undefined`, a type
+ * parameter by its constraint (`T extends Row[]`; the checker already
+ * gives the constraint where `a?.slice()` reads it). Not `any` (anything
+ * may be under it), and not a class extending `Array` by its declared
+ * type, whose `slice` may hand back the receiver itself
+ * (`checker.isArrayLikeType` takes that class). */
+function arrayTyped(type, depth) {
+  const members = type.isUnion() ? type.types : [type];
+  return members.length > 0 && members.every((t) => {
+    if (t.flags & ts.TypeFlags.TypeParameter) {
+      const constraint = checker.getBaseConstraintOfType(t);
+      return depth === 0 && constraint !== undefined
+        && arrayTyped(checker.getNonNullableType(constraint), depth + 1);
+    }
+    return checker.isArrayType(t) || checker.isTupleType(t);
+  });
+}
+// Operators whose result may be either of their sides (issue #101). `&&`
+// is not one: its left is the result only when falsy (`false`, `0`, `""`,
+// `null`, `undefined`), never an object a write could change (Momus's
+// note 1 on PR #105).
+const EITHER_SIDE = new Set([ts.SyntaxKind.QuestionQuestionToken, ts.SyntaxKind.BarBarToken]);
+
+/** What an expression's result may be when it is one of its parts (issue
+ * #101): both sides of `??` and `||`, the right of `&&`, both branches of
+ * `?:` (not its condition, which is only tested). */
+function eitherSide(e) {
+  if (ts.isBinaryExpression(e) && EITHER_SIDE.has(e.operatorToken.kind)) return [e.left, e.right];
+  if (ts.isBinaryExpression(e) && e.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken) return [e.right];
+  if (ts.isConditionalExpression(e)) return [e.whenTrue, e.whenFalse];
+  return undefined;
+}
 
 /** Whether a method call makes a new value that shares nothing with what
  * it was called on: a method of a primitive (`arg.trim().split(..)`), or a
@@ -1856,37 +2009,63 @@ function freshStandardResult(call) {
  * (`a.reduce((s, x) => { x.n = 0; ... })`), a written destructured
  * parameter (`({ rows }) => rows.push(1)`), or `arguments`. A function
  * that changes its argument is left out (`mutates_args`), and so is one
- * that hands it module state. A local that may hold a copy (`a.slice()`)
- * still counts: failing closed costs nothing in the corpus. */
+ * that hands it module state. Either side of `??` and `||`, the right of
+ * `&&` and either branch of `?:` may be the value (issue #101, `const elem
+ * = own ? node : node.parentNode`). A copy of an array (`NEW_ARRAY_METHODS`: `a.slice()`,
+ * `entries.map(..)`) shares at most its elements: changing the copy itself
+ * (`xs.push(1)`, `xs.sort()`, `xs[0] = v`) changes no parameter, changing
+ * an element of it (`xs[0].n = 1`, `for (const r of xs) r.n = 1`) does
+ * (issue #101, the corpus's `featuredPicks`). */
 function paramsChangedThroughOtherNames(node, params, localWrites, builtins) {
   const names = new Set();
   if (builtins.has("arguments")) names.add("arguments");
   const nameOf = (parameter) => params[node.parameters.indexOf(parameter)]?.name;
-  // The parameter of `node` an expression's root holds a part of.
-  const rootIn = (e, depth) => {
-    let x = e;
-    for (let step = 0; step < PARAM_ORIGIN_CHAIN && x; step++) {
-      if (ts.isPropertyAccessExpression(x) || ts.isElementAccessExpression(x) || ts.isNonNullExpression(x)
-        || ts.isParenthesizedExpression(x) || ts.isAsExpression(x) || ts.isSatisfiesExpression(x)
-        || ts.isTypeAssertionExpression(x)) {
-        x = x.expression;
+  // The locals and parameters an expression's value may be (a part of),
+  // each with the level the write lands on in it: 0 the value itself, 1
+  // something inside. Through parts (level 1), assertions, `eitherSide`,
+  // and method calls other than a fresh standard result: a method handing
+  // back its receiver keeps the level, a copy stops a write of level 0,
+  // any other gives a part. Each expression once per level.
+  const rootsMemo = [new Map(), new Map()];
+  const rootsIn = (e, level) => {
+    let found = rootsMemo[level].get(e);
+    if (found) return found;
+    found = [];
+    rootsMemo[level].set(e, found);
+    const stack = [[e, level]];
+    while (stack.length > 0) {
+      const [x, l] = stack.pop();
+      if (ts.isPropertyAccessExpression(x) || ts.isElementAccessExpression(x)) {
+        stack.push([x.expression, 1]);
+      } else if (ts.isNonNullExpression(x) || ts.isParenthesizedExpression(x) || ts.isAsExpression(x)
+        || ts.isSatisfiesExpression(x) || ts.isTypeAssertionExpression(x)) {
+        stack.push([x.expression, l]);
       } else if (ts.isCallExpression(x) && ts.isPropertyAccessExpression(bare(x.expression))) {
-        if (freshStandardResult(x)) return undefined;
-        x = bare(x.expression).expression;
-      } else {
-        break;
+        const method = bare(x.expression);
+        if (freshStandardResult(x)) continue;
+        if (arrayCopy(x)) {
+          if (l > 0) stack.push([method.expression, l]);
+        } else {
+          stack.push([method.expression, RETURNS_RECEIVER.has(method.name.text) ? l : 1]);
+        }
+      } else if (eitherSide(x)) {
+        for (const side of eitherSide(x)) stack.push([side, l]);
+      } else if (ts.isIdentifier(x)) {
+        const k = kindOf(x);
+        if ((k.kind === "local" || k.kind === "param") && k.decl) found.push([k.decl, l]);
       }
     }
-    if (!x || !ts.isIdentifier(x)) return undefined;
-    const k = kindOf(x);
-    if ((k.kind === "local" || k.kind === "param") && k.decl) return origin(k.decl, depth + 1);
-    return undefined;
+    return found;
   };
-  // The parameter of `node` a declaration holds a part of.
-  const origin = (d, depth) => {
-    if (depth > PARAM_ORIGIN_DEPTH) return undefined;
+  // What a declaration at `level` holds a part of: the name of a parameter
+  // of `node`, or the expression its value came from with the level there
+  // (a destructured name, a loop variable and a callback parameter are
+  // parts of it).
+  const sourceOf = (d, level) => {
     let decl = d;
+    let l = level;
     while (decl && (ts.isBindingElement(decl) || ts.isObjectBindingPattern(decl) || ts.isArrayBindingPattern(decl))) {
+      if (ts.isBindingElement(decl)) l = 1;
       decl = decl.parent;
     }
     if (!decl) return undefined;
@@ -1900,24 +2079,42 @@ function paramsChangedThroughOtherNames(node, params, localWrites, builtins) {
         // A reduce callback's accumulator starts as the initial value, or
         // as the first element when there is none.
         if (REDUCE_METHODS.has(method.name.text) && fn.parameters[0] === decl && call.arguments.length > 1) {
-          return rootIn(call.arguments[1], depth);
+          return [call.arguments[1], l];
         }
-        return rootIn(method.expression, depth);
+        return [method.expression, 1];
       }
       return undefined;
     }
     if (ts.isVariableDeclaration(decl)) {
       const statement = decl.parent?.parent;
       if (statement && ts.isForOfStatement(statement) && statement.initializer === decl.parent) {
-        return rootIn(statement.expression, depth);
+        return [statement.expression, 1];
       }
-      return decl.initializer ? rootIn(decl.initializer, depth) : undefined;
+      return decl.initializer ? [decl.initializer, l] : undefined;
     }
     return undefined;
   };
-  for (const decl of localWrites) {
-    const name = origin(decl, 0);
-    if (name !== undefined) names.add(name);
+  // From every written declaration at once, nearest first: each
+  // declaration at most once per level, at most PARAM_ORIGIN_DEPTH locals
+  // away.
+  const levelOf = new Map(localWrites);
+  let frontier = new Set(localWrites.keys());
+  for (let depth = 0; depth <= PARAM_ORIGIN_DEPTH && frontier.size > 0; depth++) {
+    const next = new Set();
+    for (const decl of frontier) {
+      const source = sourceOf(decl, levelOf.get(decl));
+      if (typeof source === "string") {
+        names.add(source);
+      } else if (source) {
+        for (const [d, l] of rootsIn(source[0], source[1])) {
+          if ((levelOf.get(d) ?? -1) < l) {
+            levelOf.set(d, l);
+            next.add(d);
+          }
+        }
+      }
+    }
+    frontier = next;
   }
   return names;
 }
