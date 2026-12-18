@@ -124,8 +124,10 @@ pub fn convert_partial(options: &ConvertOptions, partial: &str) -> Result<bool, 
         ));
     }
     let selected = read_selection(partial)?;
-    if crate::partial::ts::suggest::project_lang(&options.project, options.lang)? == Lang::Ts {
-        return crate::partial::ts::convert::convert_partial(options, selected);
+    match crate::partial::ts::suggest::project_lang(&options.project, options.lang)? {
+        Lang::Ts => return crate::partial::ts::convert::convert_partial(options, selected),
+        Lang::C => return crate::partial::c::convert::convert_partial(options, selected),
+        _ => {}
     }
     let isolation = convert::isolation()?;
     let Planned { plan, core, others } = plan_for(&options.project, options.lang, selected, false)?;

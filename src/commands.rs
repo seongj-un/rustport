@@ -122,7 +122,20 @@ pub(crate) fn original_jail(
 /// temporary folder, with the same clean environment cases get, the build
 /// resource limits and write access to that folder only.
 pub fn prepare_original(sample: &Sample, isolation: Isolation) -> Result<Original, Error> {
-    let src = sample.src_dir();
+    build_original(sample, isolation, &sample.src_dir(), &[])
+}
+
+/// [`prepare_original`] from the source folder `src` (`{src}` in the
+/// commands), with `extra` after the build command's arguments: the C
+/// partial conversion builds a rewritten copy so (docs/partial.md "C").
+/// A file `extra` names must be in `src` (the build reads only it).
+pub fn build_original(
+    sample: &Sample,
+    isolation: Isolation,
+    src: &Path,
+    extra: &[OsString],
+) -> Result<Original, Error> {
+    let src = src.to_path_buf();
     let Some(build) = &sample.build else {
         let argv = sample::expand(&sample.run, &src, None);
         return Ok(Original {
@@ -140,7 +153,8 @@ pub fn prepare_original(sample: &Sample, isolation: Isolation) -> Result<Origina
             .map_err(|e| Error::failed(format!("임시 폴더를 만들지 못했습니다: {e}")))?;
     }
     let bin = bin_dir.join(&sample.name);
-    let argv = sample::expand(build, &src, Some(&bin));
+    let mut argv = sample::expand(build, &src, Some(&bin));
+    argv.extend(extra.iter().cloned());
     let confine = original_jail(isolation, &argv, &src, None, None)
         .confine(&[dir.path()])
         .map_err(|e| Error::failed(e.to_string()))?;

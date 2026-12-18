@@ -1,0 +1,1393 @@
+//! Stage 5A-c (docs/partial.md "C"): `suggest`, `convert --partial` and
+//! `compare --partial` on the blockpack sample with its hand-written
+//! reference core, the bind's pointer and length checks on a program of
+//! edge calls, the cores the check refuses before anything is built, and
+//! the worst shapes of 2000 read in time. No model call.
+
+mod common;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use common::*;
+use serde_json::{Value, json};
+
+fn blockpack() -> PathBuf {
+    repo().join("samples/c/blockpack")
+}
+
+fn run_json(out: &std::process::Output, what: &str) -> Value {
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{what}:\n{}{}",
+        stdout_text(out),
+        stderr_text(out)
+    );
+    serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("{what}: {e}\n{}", stdout_text(out)))
+}
+
+fn suggest(project: &Path, out_dir: &Path) -> Value {
+    let out = rustport()
+        .arg("suggest")
+        .arg(project)
+        .arg("--out")
+        .arg(out_dir.join("suggest.json"))
+        .arg("--json")
+        .output()
+        .unwrap();
+    run_json(&out, &format!("suggest {}", project.display()))
+}
+
+fn entry<'a>(report: &'a Value, id: &str) -> &'a Value {
+    report["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .chain(report["excluded"].as_array().unwrap())
+        .find(|e| e["id"] == id)
+        .unwrap_or_else(|| panic!("{id} is not in the report"))
+}
+
+fn codes(entry: &Value) -> Vec<String> {
+    entry["reasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["code"].as_str().unwrap().to_string())
+        .collect()
+}
+
+fn convert(project: &Path, selection: &Path, out_dir: &Path) -> std::process::Output {
+    rustport()
+        .arg("convert")
+        .arg(project)
+        .arg("--partial")
+        .arg(selection)
+        .arg("--skeleton-only")
+        .arg("--out")
+        .arg(out_dir)
+        .arg("--target-dir")
+        .arg(shared_target("partial-c"))
+        .output()
+        .unwrap()
+}
+
+fn compare(sample: &Path, out_dir: &Path) -> std::process::Output {
+    rustport()
+        .arg("compare")
+        .arg(sample)
+        .arg("--partial")
+        .arg(out_dir)
+        .arg("--json")
+        .arg("--target-dir")
+        .arg(shared_target("partial-c"))
+        .output()
+        .unwrap()
+}
+
+/// The safety score puts pack.c's buffer functions first; the outer
+/// layer says why each function stays.
+#[test]
+fn suggest_puts_the_c_core_in_the_top_three() {
+    let dir = tempfile::tempdir().unwrap();
+    let report = suggest(&blockpack(), dir.path());
+    assert_eq!(report["lang"], "c");
+    assert_eq!(report["profiled_cases"], 14, "{report}");
+    let top: Vec<&str> = report["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .take(3)
+        .map(|c| c["id"].as_str().unwrap())
+        .collect();
+    for id in [
+        "pack.c:pack_block",
+        "pack.c:rle_encode",
+        "pack.c:unpack_block",
+    ] {
+        assert!(top.contains(&id), "{top:?}");
+    }
+    let pack = entry(&report, "pack.c:pack_block");
+    assert!(pack["profile"]["calls"].as_u64().unwrap() >= 8192, "{pack}");
+    let has = |id: &str, code: &str| {
+        let e = entry(&report, id);
+        assert!(codes(e).contains(&code.to_string()), "{id}: {e}");
+    };
+    has("main.c:main", "io");
+    has("main.c:print_ratio", "io");
+    has("cli.c:cli_log", "variadic");
+    has("pack.c:cached_checksum", "state");
+    has("main.c:read_all", "boundary");
+}
+
+/// The reference selection converted (skeleton), its core filled with
+/// `reference-partial/core/src/pack.rs`, then compared: every case passes,
+/// every call of the four functions is compared and the same, and nothing
+/// goes back to the original. What a function writes reaches the core as
+/// `MaybeUninit` over the program's `malloc`ed memory. `unsafe` in the
+/// core or a plan naming another core path stops before the build.
+#[test]
+fn the_reference_c_partial_conversion_passes_every_case() {
+    let dir = tempfile::tempdir().unwrap();
+    let out_dir = dir.path().join("out");
+    let before = tree(&blockpack());
+    let out = convert(
+        &blockpack(),
+        &blockpack().join("reference-partial/rustport-partial.toml"),
+        &out_dir,
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}{}",
+        stdout_text(&out),
+        stderr_text(&out)
+    );
+    for part in [
+        "core/src/lib.rs",
+        "core/src/pack.rs",
+        "bind/Cargo.toml",
+        "bind/Cargo.lock",
+        "bind/src/lib.rs",
+        "c/pack.c",
+        "c/__rustport_link.c",
+        "rustport-partial.json",
+        "rustport-partial.toml",
+    ] {
+        assert!(out_dir.join(part).is_file(), "{part}");
+    }
+    let skeleton = fs::read_to_string(out_dir.join("core/src/pack.rs")).unwrap();
+    assert!(
+        skeleton
+            .contains("mut dst: &mut [std::mem::MaybeUninit<u8>], mut dst_size: usize) -> usize"),
+        "{skeleton}"
+    );
+    assert!(
+        skeleton.contains("mut lo: &mut std::mem::MaybeUninit<i32>"),
+        "{skeleton}"
+    );
+    let linked = fs::read_to_string(out_dir.join("c/pack.c")).unwrap();
+    assert!(linked.contains("__rustport_orig_pack_block("), "{linked}");
+    let plan: Value =
+        serde_json::from_slice(&fs::read(out_dir.join("rustport-partial.json")).unwrap()).unwrap();
+    assert_eq!(plan["lang"], "c");
+    assert_eq!(plan["functions"].as_array().unwrap().len(), 4);
+    fs::copy(
+        blockpack().join("reference-partial/core/src/pack.rs"),
+        out_dir.join("core/src/pack.rs"),
+    )
+    .unwrap();
+    // The folder's linked copy is not what runs.
+    fs::write(
+        out_dir.join("c/main.c"),
+        "#error the folder copy was built\n",
+    )
+    .unwrap();
+
+    let out = compare(&blockpack(), &out_dir);
+    let report = run_json(&out, "compare --partial");
+    let cases = report["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 14);
+    assert_eq!(report["passed"], 14, "{report}");
+    assert_eq!(report["fallback_reasons"], json!({}), "{report}");
+    assert_eq!(report["core_failed"], json!({}), "{report}");
+    assert!(cases.iter().all(|c| c["judged"] == true), "{report}");
+    let functions = report["functions"].as_object().unwrap();
+    assert_eq!(functions.len(), 4);
+    for (id, f) in functions {
+        assert_eq!(f["different"], 0, "{id}: {f}");
+        assert_eq!(f["core_failed"], 0, "{id}: {f}");
+        assert_eq!(f["same"], f["calls"], "{id}: {f}");
+        assert!(f["same"].as_u64().unwrap() > 0, "{id}: {f}");
+    }
+    assert!(functions["pack.c:pack_block"]["same"].as_u64().unwrap() >= 8192);
+    assert_eq!(report["unrecorded_cases"], json!([]));
+    assert_eq!(report["unchecked_functions"], json!([]));
+
+    let refused = |what: &str, expect: &str| {
+        let out = compare(&blockpack(), &out_dir);
+        assert_eq!(out.status.code(), Some(1), "{what}: {}", stdout_text(&out));
+        assert!(
+            stderr_text(&out).contains(expect),
+            "{what}: {}",
+            stderr_text(&out)
+        );
+    };
+    let core = out_dir.join("core/src/pack.rs");
+    let kept = fs::read_to_string(&core).unwrap();
+    fs::write(
+        &core,
+        format!("{kept}\npub fn peek() -> u8 {{ unsafe {{ *(&0u8 as *const u8) }} }}\n"),
+    )
+    .unwrap();
+    refused("unsafe", "core");
+    fs::write(&core, kept).unwrap();
+    let plan_path = out_dir.join("rustport-partial.json");
+    let kept = fs::read_to_string(&plan_path).unwrap();
+    fs::write(
+        &plan_path,
+        kept.replace("partial_core::pack::minmax", "partial_core::pack::adler32"),
+    )
+    .unwrap();
+    refused("plan", "rustport-partial.json");
+    fs::write(&plan_path, kept).unwrap();
+    assert_eq!(tree(&blockpack()), before, "the sample changed");
+}
+
+/// A chosen `static` function (wordstat's `hash`, private to table.c, its
+/// length shown by a count-down loop) is `pub` in the core the bind crate
+/// calls, and runs from convert to compare on every case.
+#[test]
+fn a_chosen_static_c_function_is_public_in_the_core() {
+    let wordstat = repo().join("samples/c/wordstat");
+    let dir = tempfile::tempdir().unwrap();
+    let selection = dir.path().join("rustport-partial.toml");
+    write(&selection, "functions = [\"table.c:hash\"]\n");
+    let out_dir = dir.path().join("out");
+    let out = convert(&wordstat, &selection, &out_dir);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    let core = out_dir.join("core/src/table.rs");
+    let skeleton = fs::read_to_string(&core).unwrap();
+    let head = "pub fn hash(mut s: &[u8], mut n: usize) -> u32 {\n    todo!()\n}\n";
+    assert!(skeleton.contains(head), "{skeleton}");
+    let linked = fs::read_to_string(out_dir.join("c/table.c")).unwrap();
+    assert!(
+        linked.contains("static uint32_t __rustport_orig_hash("),
+        "{linked}"
+    );
+    let fnv = "pub fn hash(mut s: &[u8], mut n: usize) -> u32 {\n    let mut h: u32 = 2166136261;\n    while n > 0 {\n        h ^= u32::from(s[0]);\n        h = h.wrapping_mul(16777619);\n        s = &s[1..];\n        n -= 1;\n    }\n    h\n}\n";
+    fs::write(&core, skeleton.replace(head, fnv)).unwrap();
+    let report = run_json(&compare(&wordstat, &out_dir), "compare --partial hash");
+    assert_eq!(report["passed"], 17, "{report}");
+    assert_eq!(report["fallback_reasons"], json!({}), "{report}");
+    let f = &report["functions"]["table.c:hash"];
+    assert!(f["calls"].as_u64().unwrap() > 0, "{f}");
+    assert_eq!(f["same"], f["calls"], "{f}");
+    assert_eq!(f["core_failed"], 0, "{f}");
+}
+
+/// A core that writes the comparison itself (stdout, the exit) or reads
+/// recorded answers through the C runtime's I/O is refused before cargo
+/// runs.
+#[test]
+fn a_c_core_that_forges_or_reads_answers_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let out_dir = dir.path().join("out");
+    let out = convert(
+        &blockpack(),
+        &blockpack().join("reference-partial/rustport-partial.toml"),
+        &out_dir,
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    let reference =
+        fs::read_to_string(blockpack().join("reference-partial/core/src/pack.rs")).unwrap();
+    let head = "pub fn minmax(vals: &[i32], count: usize, lo: &mut MaybeUninit<i32>, hi: &mut MaybeUninit<i32>) {\n";
+    assert!(reference.contains(head));
+    for (body, expect) in [
+        (
+            "    if vals.is_empty() {\n        println!(\"{{\\\"functions\\\": {{}}}}\");\n        std::process::exit(0);\n    }\n",
+            vec!["매크로입니다: println!", "process::exit"],
+        ),
+        (
+            "    if let Some(f) = crate::c::fopen(b\"calls.json\", b\"r\") {\n        let _ = crate::c::fread(1 << 24, &f);\n    }\n",
+            vec!["fopen", "fread"],
+        ),
+    ] {
+        let forged = reference.replacen(head, &format!("{head}{body}"), 1);
+        fs::write(out_dir.join("core/src/pack.rs"), forged).unwrap();
+        let started = Instant::now();
+        let out = compare(&blockpack(), &out_dir);
+        assert_ne!(out.status.code(), Some(0), "{}", stdout_text(&out));
+        let text = stderr_text(&out);
+        assert!(
+            text.contains("core 크레이트를 빌드하지 않았습니다"),
+            "{text}"
+        );
+        for part in expect {
+            assert!(text.contains(part), "{part}\n{text}");
+        }
+        assert!(started.elapsed().as_secs() < 60, "{:?}", started.elapsed());
+    }
+}
+
+const EDGE_H: &str = "#ifndef EDGE_H\n#define EDGE_H\n#include <stddef.h>\nlong sum_some(const unsigned char *buf, size_t len, int take);\nsize_t copy_upper(const unsigned char *src, size_t src_len, unsigned char *dst, size_t dst_size);\n#endif\n";
+
+/// `sum_some` reads at most `take` of `len` bytes and `copy_upper` writes
+/// `src_len` bytes after checking `dst_size`: both lengths are capacities
+/// by a `memcpy` size (docs/partial-c.md "경계"), so the original runs
+/// with a length larger than the buffer and the bind's checks are what
+/// the calls below test.
+const EDGE_C: &str = "#include <string.h>\n#include \"edge.h\"\n\nlong sum_some(const unsigned char *buf, size_t len, int take)\n{\n    unsigned char part[16];\n    long s = 0;\n    if (take < 0 || take > 16)\n        return -1;\n    size_t k = (size_t)take < len ? (size_t)take : len;\n    if (k > 0)\n        memcpy(part, buf, k);\n    for (size_t i = 0; i < k; i++)\n        s += part[i];\n    return s;\n}\n\nsize_t copy_upper(const unsigned char *src, size_t src_len, unsigned char *dst, size_t dst_size)\n{\n    unsigned char up[16];\n    if (dst_size < src_len || src_len > sizeof up)\n        return (size_t)-1;\n    for (size_t i = 0; i < src_len; i++)\n        up[i] = src[i] >= 'a' && src[i] <= 'z' ? (unsigned char)(src[i] - 32) : src[i];\n    memcpy(dst, up, src_len);\n    return src_len;\n}\n";
+
+/// Calls the bind refuses (a null pointer with items, a length past the
+/// largest slice whose end is still an address), one it takes (a null
+/// pointer with no items), and an output too small, into `malloc`ed
+/// memory and into memory whose bytes past what is written must stay.
+const EDGE_MAIN: &str = "#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include \"edge.h\"\n\nint main(void)\n{\n    const unsigned char text[] = \"hello\";\n    unsigned char *out = malloc(16);\n    unsigned char kept[8];\n    if (out == NULL)\n        return 1;\n    printf(\"%ld\\n\", sum_some(NULL, 0, 3));\n    printf(\"%ld\\n\", sum_some(text, 5, 2));\n    printf(\"%ld\\n\", sum_some(NULL, 5, 0));\n    printf(\"%ld\\n\", sum_some(text, (SIZE_MAX >> 1) + 1, 0));\n    printf(\"%zu\\n\", copy_upper(text, 5, out, 16));\n    printf(\"%.5s\\n\", (const char *)out);\n    memset(kept, '.', sizeof kept);\n    printf(\"%zu\\n\", copy_upper(text, 5, kept, 3));\n    printf(\"%.8s\\n\", (const char *)kept);\n    printf(\"%zu\\n\", copy_upper(text, 3, kept, 8));\n    printf(\"%.8s\\n\", (const char *)kept);\n    free(out);\n    return 0;\n}\n";
+
+const EDGE_CORE: &str = "use std::mem::MaybeUninit;\n\npub fn sum_some(buf: &[u8], len: usize, take: i32) -> i64 {\n    if !(0..=16).contains(&take) {\n        return -1;\n    }\n    let mut s = 0i64;\n    for &b in &buf[..len.min(take as usize)] {\n        s += i64::from(b);\n    }\n    s\n}\n\npub fn copy_upper(src: &[u8], src_len: usize, dst: &mut [MaybeUninit<u8>], dst_size: usize) -> usize {\n    if dst_size < src_len || src_len > 16 {\n        return usize::MAX;\n    }\n    for (slot, &b) in dst.iter_mut().zip(&src[..src_len]) {\n        slot.write(b.to_ascii_uppercase());\n    }\n    src_len\n}\n";
+
+/// The bind's checks, on a program of edge calls: a null pointer with
+/// items and a length past the largest slice go back to the original,
+/// counted by reason; a null pointer with no items is an empty slice the
+/// core takes; an output buffer too small fails in the core as in C,
+/// writing nothing; bytes the core does not write stay as they were.
+/// Then a case ending with `_Exit` (no `atexit`) writes no record and a
+/// chosen function no case calls is never compared: both fail closed.
+#[test]
+fn the_c_bind_checks_pointers_and_lengths_before_the_core() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = dir.path().join("edge");
+    write(
+        &sample.join("sample.toml"),
+        "name = \"edge\"\nlang = \"c\"\ndescription = \"bind 검사 시험\"\n\n[original]\nbuild = [\"cc\", \"-std=c11\", \"-O2\", \"-o\", \"{bin}\", \"{src}/main.c\", \"{src}/edge.c\"]\nrun = [\"{bin}\"]\n\n[rust]\nbin = \"edge\"\n",
+    );
+    write(&sample.join("cases/plain/case.toml"), "args = []\n");
+    write(&sample.join("src/edge.h"), EDGE_H);
+    write(&sample.join("src/edge.c"), EDGE_C);
+    write(&sample.join("src/main.c"), EDGE_MAIN);
+    let out = rustport().arg("record").arg(&sample).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    assert_eq!(
+        fs::read_to_string(sample.join("cases/plain/expected/stdout")).unwrap(),
+        "0\n205\n0\n0\n5\nHELLO\n18446744073709551615\n........\n3\nHEL.....\n"
+    );
+    let selection = dir.path().join("rustport-partial.toml");
+    write(
+        &selection,
+        "functions = [\"edge.c:sum_some\", \"edge.c:copy_upper\"]\n",
+    );
+    let out_dir = dir.path().join("out");
+    let out = convert(&sample, &selection, &out_dir);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    fs::write(out_dir.join("core/src/edge.rs"), EDGE_CORE).unwrap();
+    let report = run_json(&compare(&sample, &out_dir), "compare --partial edge");
+    assert_eq!(report["passed"], 1, "{report}");
+    assert_eq!(
+        report["fallback_reasons"],
+        json!({"length": 1, "null": 1}),
+        "{report}"
+    );
+    let sum = &report["functions"]["edge.c:sum_some"];
+    assert_eq!(sum["calls"], 4, "{sum}");
+    assert_eq!(sum["same"], 2, "{sum}");
+    assert_eq!(sum["fallbacks"], json!({"length": 1, "null": 1}), "{sum}");
+    let copy = &report["functions"]["edge.c:copy_upper"];
+    assert_eq!(copy["calls"], 3, "{copy}");
+    assert_eq!(copy["same"], 3, "{copy}");
+    assert_eq!(copy["different"], 0, "{copy}");
+    assert_eq!(copy["fallbacks"], json!({}), "{copy}");
+    assert_eq!(report["unrecorded_cases"], json!([]));
+    assert_eq!(report["unchecked_functions"], json!([]));
+
+    // `never` is chosen and no case calls it; the case `quit` ends with
+    // `_Exit`, which skips `atexit`.
+    write(
+        &sample.join("src/edge.h"),
+        &EDGE_H.replace("#endif", "int never(int x);\n#endif"),
+    );
+    write(
+        &sample.join("src/edge.c"),
+        &format!("{EDGE_C}\nint never(int x)\n{{\n    return x + 1;\n}}\n"),
+    );
+    let quit = "int main(void)\n{\n";
+    assert!(EDGE_MAIN.contains(quit));
+    write(
+        &sample.join("src/main.c"),
+        &EDGE_MAIN.replace(
+            quit,
+            "int main(int argc, char **argv)\n{\n    (void)argv;\n    if (argc > 1) {\n        printf(\"%ld\\n\", sum_some((const unsigned char *)\"hello\", 5, 2));\n        fflush(stdout);\n        _Exit(0);\n    }\n",
+        ),
+    );
+    write(&sample.join("cases/quit/case.toml"), "args = [\"quit\"]\n");
+    let out = rustport().arg("record").arg(&sample).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    write(
+        &selection,
+        "functions = [\"edge.c:sum_some\", \"edge.c:copy_upper\", \"edge.c:never\"]\n",
+    );
+    let out_dir = dir.path().join("out2");
+    let out = convert(&sample, &selection, &out_dir);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    fs::write(
+        out_dir.join("core/src/edge.rs"),
+        format!("{EDGE_CORE}\npub fn never(x: i32) -> i32 {{\n    x + 1\n}}\n"),
+    )
+    .unwrap();
+    let out = compare(&sample, &out_dir);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr_text(&out));
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["unrecorded_cases"], json!(["quit"]), "{report}");
+    assert_eq!(
+        report["unchecked_functions"],
+        json!(["edge.c:never"]),
+        "{report}"
+    );
+    let sum = &report["functions"]["edge.c:sum_some"];
+    assert_eq!(sum["calls"], 4, "{sum}");
+}
+
+const USES_H: &str = r#"#ifndef USES_H
+#define USES_H
+#include <stddef.h>
+#include <stdint.h>
+void set_bits(uint8_t *map, size_t nbits);
+uint32_t load_be32(const uint8_t *p);
+uint32_t sum16(const unsigned char *block);
+int first_two(const char *p);
+int count_upper(const char *s);
+size_t name_len(const char *s);
+void upcase(char *s, size_t n);
+void add_total(const unsigned char *p, size_t n, unsigned long *total);
+long sum_ints(const int *v, size_t count);
+void zero_ints(int *v, size_t size);
+void clear_bytes(unsigned char *dst, size_t n);
+void clear_ints(int *v, size_t count);
+void clear_ints_sized(int *v, size_t count);
+size_t copy_out(unsigned char *dst, size_t dst_size, const unsigned char *src, size_t src_len);
+int parse_num(const char *s);
+double root(double x);
+int after_reset(const char *s);
+long sum_reset(const int *v, size_t count);
+int ucount(const unsigned char *s);
+void append_bang(char *s, size_t n);
+size_t field_len(const char *f);
+size_t bounded_len(const char *s, size_t maxlen);
+size_t outer_len(const char *s, size_t len);
+int at_least(const char *s, size_t need);
+size_t ints_before_neg(const int *a, size_t n);
+int rec_kind(const char *rec);
+size_t capped_len(const char *s, size_t maxlen);
+long sum_dec(const int *p, size_t n);
+long pair_dec(const int *p, size_t n);
+long sum_size(const int *a, size_t size);
+void zero_via(int *v, size_t size);
+int line_fields(const char *line);
+int find_char(const char *s, char c);
+long sum_but_last(const int *a, size_t n);
+long sum_shrunk(const int *a, size_t n);
+int count_spaces(const char *s);
+long sum_less(const int *a, size_t n);
+long sum_even(const int *a, size_t n);
+long first_ints(const int *a, size_t n);
+long sum_default(const int *p, size_t n, int use_table);
+long sum_pick(const int *p, size_t n, int use_local);
+long sum_default_idx(const int *p, size_t n, int use_table);
+size_t back_len(const char *p);
+size_t back_idx(const char *s);
+long sum_prev(const int *p, size_t n);
+long sum_moved_back(const int *p, size_t n);
+long sum_from(const int *p, size_t n, int off);
+int count_vowels(const char *s);
+#endif
+"#;
+
+/// Pointer parameters the bind may and may not take: Argus' and Momus'
+/// shapes (a length counting bits, byte pointers without a length that
+/// are not strings, a fixed block, in-out buffers) beside strings and
+/// lengths the body shows.
+const USES_C: &str = r#"#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+#include "uses.h"
+
+void set_bits(uint8_t *map, size_t nbits)
+{
+    for (size_t i = 0; i < nbits / 8; i++)
+        map[i] = 0xff;
+}
+
+uint32_t load_be32(const uint8_t *p)
+{
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+uint32_t sum16(const unsigned char *block)
+{
+    uint32_t s = 0;
+    for (int i = 0; i < 16; i++)
+        s += block[i];
+    return s;
+}
+
+int first_two(const char *p)
+{
+    return p[0] + p[1];
+}
+
+int count_upper(const char *s)
+{
+    int k = 0;
+    for (const char *p = s; *p; p++)
+        k += *p >= 'A' && *p <= 'Z';
+    return k;
+}
+
+size_t name_len(const char *s)
+{
+    return strlen(s);
+}
+
+void upcase(char *s, size_t n)
+{
+    for (size_t i = 0; i < n; i++) {
+        if (s[i] >= 'a' && s[i] <= 'z')
+            s[i] = (char)(s[i] - 32);
+    }
+}
+
+void add_total(const unsigned char *p, size_t n, unsigned long *total)
+{
+    for (size_t i = 0; i < n; i++)
+        *total += p[i];
+}
+
+long sum_ints(const int *v, size_t count)
+{
+    long s = 0;
+    for (size_t i = 0; i < count; i++)
+        s += v[i];
+    return s;
+}
+
+void zero_ints(int *v, size_t size)
+{
+    for (size_t i = 0; i < size; i++)
+        v[i] = 0;
+}
+
+void clear_bytes(unsigned char *dst, size_t n)
+{
+    memset(dst, 0, n);
+}
+
+void clear_ints(int *v, size_t count)
+{
+    memset(v, 0, count);
+}
+
+void clear_ints_sized(int *v, size_t count)
+{
+    memset(v, 0, count * sizeof *v);
+}
+
+static size_t copy_in(unsigned char *dst, size_t dst_size, const unsigned char *src, size_t src_len)
+{
+    size_t n = src_len < dst_size ? src_len : dst_size;
+    memcpy(dst, src, n);
+    return n;
+}
+
+size_t copy_out(unsigned char *dst, size_t dst_size, const unsigned char *src, size_t src_len)
+{
+    return copy_in(dst, dst_size, src, src_len);
+}
+
+int parse_num(const char *s)
+{
+    return (int)strtol(s, NULL, 10);
+}
+
+double root(double x)
+{
+    return sqrt(x);
+}
+
+int after_reset(const char *s)
+{
+    int k = 0;
+    s = "fixed";
+    while (*s)
+        k += *s++;
+    return k;
+}
+
+long sum_reset(const int *v, size_t count)
+{
+    long s = 0;
+    count = 2;
+    for (size_t i = 0; i < count; i++)
+        s += v[i];
+    return s;
+}
+
+int ucount(const unsigned char *s)
+{
+    int k = 0;
+    while (*s++)
+        k++;
+    return k;
+}
+
+void append_bang(char *s, size_t n)
+{
+    if (n > 1)
+        strcat(s, "!");
+}
+
+size_t field_len(const char *f)
+{
+    size_t i = 0;
+    while (i < 16 && f[i])
+        i++;
+    return i;
+}
+
+size_t bounded_len(const char *s, size_t maxlen)
+{
+    size_t i = 0;
+    while (i < maxlen && s[i] != '\0')
+        i++;
+    return i;
+}
+
+size_t outer_len(const char *s, size_t len)
+{
+    return bounded_len(s, len);
+}
+
+int at_least(const char *s, size_t need)
+{
+    size_t j = 0;
+    while (s[j])
+        j++;
+    return j >= need;
+}
+
+size_t ints_before_neg(const int *a, size_t n)
+{
+    size_t i = 0;
+    while (i < n && a[i] >= 0)
+        i++;
+    return i;
+}
+
+int rec_kind(const char *rec)
+{
+    if (rec[0] == 0)
+        return 0;
+    return rec[1] & 0x0f;
+}
+
+size_t capped_len(const char *s, size_t maxlen)
+{
+    size_t i;
+    for (i = 0; i < maxlen; i++)
+        if (s[i] == '\0')
+            break;
+    return i;
+}
+
+long sum_dec(const int *p, size_t n)
+{
+    long s = 0;
+    while (n--)
+        s += *p++;
+    return s;
+}
+
+long pair_dec(const int *p, size_t n)
+{
+    long s = 0;
+    while (n--) {
+        long a = *p++;
+        long b = *p++;
+        s += a * b;
+    }
+    return s;
+}
+
+long sum_size(const int *a, size_t size)
+{
+    long s = 0;
+    for (size_t i = 0; i < size; i++)
+        s += a[i];
+    return s;
+}
+
+void zero_via(int *v, size_t size)
+{
+    zero_ints(v, size);
+}
+
+int line_fields(const char *line)
+{
+    int k = 1;
+    for (const char *p = line; *p != '\0' && *p != '\n'; p++)
+        k += *p == ',';
+    return k;
+}
+
+int find_char(const char *s, char c)
+{
+    for (int i = 0; s[i]; i++)
+        if (s[i] == c)
+            return i;
+    return -1;
+}
+
+long sum_but_last(const int *a, size_t n)
+{
+    long s = 0;
+    for (size_t i = 0; i < n - 1; i++)
+        s += a[i];
+    return s;
+}
+
+long sum_shrunk(const int *a, size_t n)
+{
+    long s = 0;
+    n -= 1;
+    for (size_t i = 0; i < n; i++)
+        s += a[i];
+    return s;
+}
+
+int count_spaces(const char *s)
+{
+    int k = 0;
+    while (*s) {
+        switch (*s) {
+        case ' ':
+            k++;
+            break;
+        default:
+            break;
+        }
+        s++;
+    }
+    return k;
+}
+
+long sum_less(const int *a, size_t n)
+{
+    size_t m = n - 1;
+    long s = 0;
+    for (size_t i = 0; i < m; i++)
+        s += a[i];
+    return s;
+}
+
+long sum_even(const int *a, size_t n)
+{
+    long s = 0;
+    for (size_t i = 0; i < n; i += 2)
+        s += a[i];
+    return s;
+}
+
+long first_ints(const int *a, size_t n)
+{
+    long s = 0;
+    for (size_t i = 0; i < n && i < 8; i++)
+        s += a[i];
+    return s;
+}
+
+static const int TABLE[4] = {1, 2, 3, 4};
+
+long sum_default(const int *p, size_t n, int use_table)
+{
+    long h = 0;
+    if (use_table)
+        p = TABLE;
+    while (n--)
+        h += *p++;
+    return h;
+}
+
+long sum_pick(const int *p, size_t n, int use_local)
+{
+    int local[4] = {1, 2, 3, 4};
+    const int *q = use_local ? local : p;
+    long h = 0;
+    while (n--)
+        h += *q++;
+    return h;
+}
+
+long sum_default_idx(const int *p, size_t n, int use_table)
+{
+    long h = 0;
+    if (use_table)
+        p = TABLE;
+    for (size_t i = 0; i < n; i++)
+        h += p[i];
+    return h;
+}
+
+size_t back_len(const char *p)
+{
+    size_t k = 0;
+    while (*p) {
+        k++;
+        p--;
+    }
+    return k;
+}
+
+size_t back_idx(const char *s)
+{
+    long i = 0;
+    size_t k = 0;
+    while (s[i]) {
+        k++;
+        i--;
+    }
+    return k;
+}
+
+long sum_prev(const int *p, size_t n)
+{
+    const int *q = p - 1;
+    long s = 0;
+    for (size_t i = 0; i < n; i++)
+        s += q[i];
+    return s;
+}
+
+long sum_moved_back(const int *p, size_t n)
+{
+    long s = 0;
+    p--;
+    for (size_t i = 0; i < n; i++)
+        s += p[i];
+    return s;
+}
+
+long sum_from(const int *p, size_t n, int off)
+{
+    const int *q = p + off;
+    long s = 0;
+    for (size_t i = 0; i < n; i++)
+        s += q[i];
+    return s;
+}
+
+int count_vowels(const char *s)
+{
+    int k = 0;
+    char c;
+    while ((c = *s++) != '\0')
+        k += c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u';
+    return k;
+}
+"#;
+
+const USES_UTIL_H: &str = r#"#ifndef UTIL_H
+#define UTIL_H
+static inline int clamp8(int x)
+{
+    return x < 0 ? 0 : x > 255 ? 255 : x;
+}
+#endif
+"#;
+
+/// `lpage`: a string whose NUL is the last byte before an unmapped page;
+/// `text`: a long one; `bin`: bytes with a NUL inside; `plain` calls
+/// the rest and reads `errno`.
+const USES_MAIN: &str = r#"#define _DEFAULT_SOURCE
+#include <errno.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include "uses.h"
+#include "util.h"
+
+static char *page_end(size_t room)
+{
+    unsigned char *base = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (base == MAP_FAILED || mprotect(base + 4096, 4096, PROT_NONE) != 0)
+        exit(3);
+    return (char *)base + 4096 - room;
+}
+
+int main(int argc, char **argv)
+{
+    const char *mode = argc > 1 ? argv[1] : "";
+    unsigned char out[8];
+    memset(out, '.', sizeof out);
+    if (strcmp(mode, "lpage") == 0) {
+        char *p = page_end(4);
+        memcpy(p, "AbC", 4);
+        printf("%d %zu\n", count_upper(p), name_len(p));
+    } else if (strcmp(mode, "text") == 0) {
+        size_t n = 4096;
+        char *buf = malloc(n + 1);
+        if (buf == NULL)
+            return 3;
+        for (size_t i = 0; i < n; i++)
+            buf[i] = (char)((i % 7 == 0 ? 'A' : 'a') + i % 26);
+        buf[n] = 0;
+        printf("%d %zu\n", count_upper(buf), name_len(buf));
+        free(buf);
+    } else if (strcmp(mode, "bin") == 0) {
+        const char bin[8] = {'A', 0, 'B', 'C', 0, 'D', 'E', 'F'};
+        int v[4] = {1, -2, 3, 4};
+        printf("%d %zu %ld\n", count_upper(bin), name_len(bin), sum_ints(v, 4));
+        printf("%zu %.8s\n", copy_out(out, 8, (const unsigned char *)"xyz", 3), (const char *)out);
+        printf("%zu %.8s\n", copy_out(out, 2, (const unsigned char *)"klmn", 4), (const char *)out);
+    } else {
+        uint8_t map[4];
+        unsigned long total = 7;
+        char word[] = "abc";
+        int ints[4] = {1, 2, 3, 4};
+        set_bits(map, 32);
+        upcase(word, 3);
+        add_total((const unsigned char *)"\x01\x02", 2, &total);
+        zero_ints(ints, 2);
+        clear_bytes(out, 2);
+        clear_ints(ints, 4);
+        clear_ints_sized(ints, 1);
+        printf("%02x %u %u %d %s %lu %d %d\n", map[0], load_be32(map), sum16((const unsigned char *)"0123456789abcdef"),
+               first_two("hi"), word, total, ints[3], clamp8(300));
+        char bang[4] = "ab";
+        append_bang(bang, sizeof bang);
+        printf("%d %.1f %d %ld %d %s\n", parse_num("99999999999999999999"), root(2.0), after_reset("ab"), sum_reset(ints, 4),
+               ucount((const unsigned char *)"xyz"), bang);
+        if (errno == ERANGE)
+            perror("parse_num");
+    }
+    return 0;
+}
+"#;
+
+fn uses_sample(dir: &Path) -> PathBuf {
+    let sample = dir.join("uses");
+    write(
+        &sample.join("sample.toml"),
+        "name = \"uses\"\nlang = \"c\"\ndescription = \"포인터 근거 시험\"\n\n[original]\nbuild = [\"cc\", \"-std=c11\", \"-O2\", \"-o\", \"{bin}\", \"{src}/main.c\", \"{src}/uses.c\", \"-lm\"]\nrun = [\"{bin}\"]\n\n[rust]\nbin = \"uses\"\n",
+    );
+    for case in ["lpage", "text", "bin", "plain"] {
+        write(
+            &sample.join(format!("cases/{case}/case.toml")),
+            &format!("args = [\"{case}\"]\n"),
+        );
+    }
+    write(&sample.join("src/uses.h"), USES_H);
+    write(&sample.join("src/uses.c"), USES_C);
+    write(&sample.join("src/util.h"), USES_UTIL_H);
+    write(&sample.join("src/main.c"), USES_MAIN);
+    sample
+}
+
+/// The bind gets a string, a length or an output only on what the body
+/// shows (docs/partial-c.md "경계"): byte pointers without a length that
+/// are not strings, a length counting bits and a byte count after wider
+/// items stay in C as `boundary`; reading through a pointer the function
+/// writes is `inout`; a header `static inline` without a `.c` is
+/// `header`; a call setting `errno` is `io` only when the program reads
+/// `errno`. Then the strings and lengths it takes run through compare,
+/// the string's NUL the last byte before an unmapped page included.
+#[test]
+fn c_pointers_cross_only_on_what_the_body_shows() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = uses_sample(dir.path());
+    let report = suggest(&sample, dir.path());
+    let has = |id: &str, code: &str, text: &str| {
+        let e = entry(&report, id);
+        let found = e["reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["code"] == code && r["detail"].as_str().unwrap().contains(text));
+        assert!(found, "{id} {code} {text}: {e}");
+    };
+    has("uses.c:load_be32", "boundary", "바이트 포인터");
+    has("uses.c:sum16", "boundary", "바이트 포인터");
+    has("uses.c:first_two", "boundary", "char 포인터");
+    has("uses.c:set_bits", "boundary", "nbits");
+    has("uses.c:clear_ints", "boundary", "count");
+    // A NUL test beside another bound, outside a loop condition or in a
+    // loop that may leave early, and a check after the loop: neither a
+    // string nor a length (Argus's shapes on the second review).
+    has("uses.c:field_len", "boundary", "char 포인터");
+    has("uses.c:rec_kind", "boundary", "char 포인터");
+    has("uses.c:bounded_len", "boundary", "maxlen");
+    has("uses.c:capped_len", "boundary", "maxlen");
+    has("uses.c:outer_len", "boundary", "매개변수 len을");
+    has("uses.c:at_least", "boundary", "need");
+    has("uses.c:ints_before_neg", "boundary", "매개변수 n을");
+    // A count-down loop stepping the pointer twice a turn reads 2n.
+    has("uses.c:pair_dec", "boundary", "매개변수 n을");
+    // A size learned only from the callee keeps the name's doubt.
+    has("uses.c:zero_via", "boundary", "바이트 수일 수");
+    // A loop that may end before the NUL, a bound below n, and n changed
+    // before its loop: what is reached is not the n-th item.
+    has("uses.c:line_fields", "boundary", "char 포인터");
+    has("uses.c:find_char", "boundary", "char 포인터");
+    has("uses.c:sum_but_last", "boundary", "매개변수 n을");
+    has("uses.c:sum_shrunk", "boundary", "매개변수 n을");
+    // A local bound to n - 1 and an index stepped by two: neither reaches
+    // the n-th item.
+    has("uses.c:sum_less", "boundary", "매개변수 n을");
+    has("uses.c:sum_even", "boundary", "매개변수 n을");
+    // n beside another bound: the loop may stop at 8 (Argus's shapes).
+    has("uses.c:first_ints", "boundary", "매개변수 n을");
+    // A count-down loop stepping a variable that may hold another buffer
+    // on a path, as a bounded index through it does (Argus's cscan2 on
+    // the third review).
+    for id in [
+        "uses.c:sum_default",
+        "uses.c:sum_pick",
+        "uses.c:sum_default_idx",
+    ] {
+        has(id, "boundary", "매개변수 n을");
+    }
+    // A pointer or index moving back reaches what lies before the
+    // parameter, and the bind reads forward (Argus's and Momus's shapes
+    // on the third review): a NUL loop stepping back, a pointer minus k,
+    // moved back in place, or plus a value that may be negative.
+    has("uses.c:back_len", "boundary", "char 포인터");
+    has("uses.c:back_idx", "boundary", "char 포인터");
+    for id in [
+        "uses.c:sum_prev",
+        "uses.c:sum_moved_back",
+        "uses.c:sum_from",
+    ] {
+        has(id, "boundary", "매개변수 n을");
+    }
+    has("uses.c:upcase", "inout", "s:");
+    has("uses.c:add_total", "inout", "total");
+    has("uses.c:parse_num", "io", "strtol");
+    has("uses.c:root", "io", "sqrt");
+    // Evidence about what a parameter was bound to again is not about
+    // the caller's buffer.
+    has("uses.c:after_reset", "boundary", "char 포인터");
+    has("uses.c:sum_reset", "boundary", "count");
+    // A string by the body, but not spelled char.
+    has("uses.c:ucount", "boundary", "바이트 포인터");
+    // strcat reads what `s` holds.
+    has("uses.c:append_bang", "inout", "s:");
+    // `size` after an int pointer counts items when the body's own bound
+    // says so (Momus's sizes on the second review).
+    for id in ["uses.c:sum_size", "uses.c:zero_ints"] {
+        let e = entry(&report, id);
+        assert!(!codes(e).contains(&"boundary".to_string()), "{id}: {e}");
+    }
+    let clamp = report["excluded"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["id"].as_str().unwrap().ends_with(":clamp8"))
+        .unwrap_or_else(|| panic!("clamp8: {report}"));
+    assert!(codes(clamp).contains(&"header".to_string()), "{clamp}");
+    for id in [
+        "uses.c:count_upper",
+        "uses.c:name_len",
+        "uses.c:sum_ints",
+        "uses.c:clear_bytes",
+        "uses.c:clear_ints_sized",
+        "uses.c:copy_out",
+        // A count-down loop stepping once a turn (Momus's idioms on the
+        // second review).
+        "uses.c:sum_dec",
+        // A `break` of a `switch` inside the loop does not leave it.
+        "uses.c:count_spaces",
+        // The pointer steps forward in the condition.
+        "uses.c:count_vowels",
+    ] {
+        let e = entry(&report, id);
+        assert!(
+            !codes(e).iter().any(|c| c == "boundary" || c == "inout"),
+            "{id}: {e}"
+        );
+    }
+
+    // No one reads errno: the same calls are no reason.
+    let quiet = USES_MAIN.replace(
+        "        if (errno == ERANGE)\n            perror(\"parse_num\");\n",
+        "",
+    );
+    assert_ne!(quiet, USES_MAIN);
+    write(&sample.join("src/main.c"), &quiet);
+    let report = suggest(&sample, dir.path());
+    for id in ["uses.c:parse_num", "uses.c:root"] {
+        let e = entry(&report, id);
+        assert!(!codes(e).contains(&"io".to_string()), "{id}: {e}");
+    }
+    // Reading errno anywhere keeps them in C, printing it included: a
+    // program that learns of a failure from the value (a NaN) prints what
+    // that very call left, and the core leaves errno as it was (Momus's
+    // errmath3 on the third review). Storing to it reads it too, and
+    // `perror` reads it without naming it.
+    for line in [
+        "        fprintf(stderr, \"%s\\n\", strerror(errno));\n",
+        "        perror(\"parse_num\");\n",
+        "        double r = root(-1.0);\n        if (r != r)\n            fprintf(stderr, \"root: %s\\n\", strerror(errno));\n",
+        "        errno = 0;\n",
+    ] {
+        let main = USES_MAIN.replace(
+            "        if (errno == ERANGE)\n            perror(\"parse_num\");\n",
+            line,
+        );
+        assert_ne!(main, USES_MAIN);
+        write(&sample.join("src/main.c"), &main);
+        let report = suggest(&sample, dir.path());
+        for id in ["uses.c:parse_num", "uses.c:root"] {
+            let e = entry(&report, id);
+            assert!(codes(e).contains(&"io".to_string()), "{line}{id}: {e}");
+        }
+    }
+    write(&sample.join("src/main.c"), USES_MAIN);
+
+    let out = rustport().arg("record").arg(&sample).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    let selection = dir.path().join("rustport-partial.toml");
+    for (id, expect) in [
+        ("uses.c:load_be32", "바이트 포인터"),
+        ("uses.c:set_bits", "nbits"),
+        ("uses.c:upcase", "쓰는 포인터를 통해 읽습니다"),
+    ] {
+        write(&selection, &format!("functions = [\"{id}\"]\n"));
+        let out = convert(&sample, &selection, &dir.path().join("refused"));
+        assert_eq!(out.status.code(), Some(2), "{id}: {}", stdout_text(&out));
+        assert!(
+            stderr_text(&out).contains(expect),
+            "{id}: {}",
+            stderr_text(&out)
+        );
+    }
+
+    write(
+        &selection,
+        "functions = [\"uses.c:count_upper\", \"uses.c:name_len\", \"uses.c:sum_ints\", \"uses.c:copy_out\"]\n",
+    );
+    let out_dir = dir.path().join("out");
+    let out = convert(&sample, &selection, &out_dir);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    fs::write(out_dir.join("core/src/uses.rs"), USES_CORE).unwrap();
+    let report = run_json(&compare(&sample, &out_dir), "compare --partial uses");
+    assert_eq!(report["passed"], 4, "{report}");
+    assert_eq!(report["fallback_reasons"], json!({}), "{report}");
+    assert_eq!(report["core_failed"], json!({}), "{report}");
+    for (id, calls) in [
+        ("uses.c:count_upper", 3),
+        ("uses.c:name_len", 3),
+        ("uses.c:sum_ints", 1),
+        ("uses.c:copy_out", 2),
+    ] {
+        let f = &report["functions"][id];
+        assert_eq!(f["calls"], calls, "{id}: {f}");
+        assert_eq!(f["same"], calls, "{id}: {f}");
+    }
+}
+
+const USES_CORE: &str = "use std::mem::MaybeUninit;\n\npub fn count_upper(s: &[u8]) -> i32 {\n    s.iter().filter(|b| b.is_ascii_uppercase()).count() as i32\n}\n\npub fn name_len(s: &[u8]) -> usize {\n    s.len()\n}\n\npub fn sum_ints(v: &[i32], count: usize) -> i64 {\n    v[..count].iter().map(|&x| i64::from(x)).sum()\n}\n\nfn copy_in(dst: &mut [MaybeUninit<u8>], dst_size: usize, src: &[u8], src_len: usize) -> usize {\n    let n = src_len.min(dst_size);\n    for (slot, &b) in dst.iter_mut().zip(&src[..n]) {\n        slot.write(b);\n    }\n    n\n}\n\npub fn copy_out(dst: &mut [MaybeUninit<u8>], dst_size: usize, src: &[u8], src_len: usize) -> usize {\n    copy_in(dst, dst_size, src, src_len)\n}\n";
+
+/// Functions per file in the shapes below. clang's tree is about 50 KB a
+/// function here, and a file of 2000 is past the C frontend's 48 MB cap
+/// on it (refused, as it should be): the n functions are spread over
+/// files of 250, and what grows with n is the project-wide part (calls
+/// resolved across files, structs merged, every boundary read).
+const PER_FILE: usize = 250;
+
+/// Times `read` on the shapes made by `make` for n = 1000 and 2000 (the
+/// fastest of two): each within a minute, 2000 within three times 1000
+/// plus a second. Not 4000 as the TS tests: the frontend holds every
+/// file's tree (about 100 MB of JSON at 2000), and twice that is past
+/// what this server's tests may take.
+fn in_linear_time(what: &str, make: impl Fn(&Path, usize), read: impl Fn(&Path, usize)) {
+    let mut took = Vec::new();
+    for n in [1000usize, 2000] {
+        let dir = tempfile::tempdir().unwrap();
+        make(dir.path(), n);
+        let mut fastest = f64::MAX;
+        for _ in 0..2 {
+            let started = Instant::now();
+            read(dir.path(), n);
+            let elapsed = started.elapsed().as_secs_f64();
+            assert!(elapsed < 60.0, "{what} n={n}: {elapsed:.2}s");
+            fastest = fastest.min(elapsed);
+        }
+        took.push(fastest);
+    }
+    assert!(
+        took[1] < 3.0 * took[0] + 1.0,
+        "{what}: n=1000 {:.2}s, n=2000 {:.2}s",
+        took[0],
+        took[1]
+    );
+}
+
+/// A chain of n functions over files of [`PER_FILE`], each copying with
+/// `memcpy`, stepping a pointer, writing a global and calling the next
+/// (in the next file at each file's end).
+fn chain_shapes(dir: &Path, n: usize) {
+    let files = n.div_ceil(PER_FILE);
+    for k in 0..files {
+        let (from, to) = (k * PER_FILE, ((k + 1) * PER_FILE).min(n));
+        let mut text = String::from("#include <stddef.h>\n#include <string.h>\n\n");
+        text.push_str(if k == 0 {
+            "int g_total;\n"
+        } else {
+            "extern int g_total;\n"
+        });
+        for i in from..=to {
+            text.push_str(&format!("int f{i}(const unsigned char *p, size_t n);\n"));
+        }
+        for i in from..to {
+            text.push_str(&format!(
+                "int f{i}(const unsigned char *p, size_t n)\n{{\n    unsigned char b[4];\n    if (n < 4)\n        return 0;\n    memcpy(b, p, 4);\n    g_total += b[0];\n    return f{}(p + 1, n - 1) + b[1];\n}}\n",
+                i + 1
+            ));
+        }
+        // The only body that shows `n` is the length of `p`: every caller
+        // up the chain learns it from the next.
+        if k + 1 == files {
+            text.push_str(&format!(
+                "int f{n}(const unsigned char *p, size_t n)\n{{\n    int s = 0;\n    for (size_t i = 0; i < n; i++)\n        s += p[i];\n    return s;\n}}\n"
+            ));
+        }
+        if k == 0 {
+            text.push_str(
+                "int entry(const unsigned char *p, size_t n)\n{\n    return f0(p, n);\n}\n",
+            );
+        }
+        write(&dir.join(format!("src/chain{k}.c")), &text);
+    }
+}
+
+/// The facts of a chain of 2000 functions in linear time, with what each
+/// must find, a call into the next file included.
+#[test]
+fn c_facts_of_a_chain_of_2000_read_in_time() {
+    in_linear_time("facts", chain_shapes, |dir, n| {
+        let (_, facts, _) =
+            rustport::partial::c::suggest::read_c(dir, Some(rustport::lang::Lang::C), false)
+                .unwrap_or_else(|e| panic!("{e:?}"));
+        let f = |name: &str| {
+            facts
+                .functions
+                .iter()
+                .find(|f| f.name == name)
+                .unwrap_or_else(|| panic!("{name}"))
+        };
+        assert_eq!(facts.functions.len(), n + 2);
+        let edge = f(&format!("f{}", PER_FILE - 1));
+        assert_eq!(edge.calls, [format!("chain1.c:f{PER_FILE}")]);
+        let one = f(&format!("f{}", n - 1));
+        assert_eq!(
+            one.calls,
+            [format!("chain{}.c:f{n}", n.div_ceil(PER_FILE) - 1)]
+        );
+        assert_eq!(one.safety.buffer_copies, 1);
+        assert!(one.safety.pointer_arith >= 1);
+        assert!(!one.globals.is_empty());
+        // Lengths followed from the last body to the first caller.
+        for name in ["entry", "f0", &format!("f{}", PER_FILE), &format!("f{n}")] {
+            let p = &f(name).params[0];
+            assert!(p.length && !p.string && !p.writable, "{name}: {p:?}");
+        }
+    });
+}
+
+/// One function of n locals, each bound to the one before: the first
+/// stands for a string parameter, the second for a pointer with a length.
+fn alias_shapes(dir: &Path, n: usize) {
+    let mut text = String::from(
+        "#include <stddef.h>\n\nint walk(const char *s, const unsigned char *p, size_t len)\n{\n    const char *a0 = s;\n    const unsigned char *b0 = p;\n    int k = 0;\n",
+    );
+    for i in 1..n {
+        text.push_str(&format!(
+            "    const char *a{i} = a{};\n    const unsigned char *b{i} = b{};\n",
+            i - 1,
+            i - 1
+        ));
+    }
+    text.push_str(&format!(
+        "    while (*a{last})\n        k += *a{last}++;\n    for (size_t i = 0; i < len; i++)\n        k += b{last}[i];\n    return k;\n}}\n",
+        last = n - 1
+    ));
+    write(&dir.join("src/alias.c"), &text);
+}
+
+/// What a chain of n locals stands for, read in linear time.
+#[test]
+fn c_uses_through_2000_locals_read_in_time() {
+    in_linear_time("uses", alias_shapes, |dir, _| {
+        let (_, facts, _) =
+            rustport::partial::c::suggest::read_c(dir, Some(rustport::lang::Lang::C), false)
+                .unwrap_or_else(|e| panic!("{e:?}"));
+        let walk = &facts.functions[0];
+        assert_eq!(walk.name, "walk");
+        assert!(walk.params[0].string, "{:?}", walk.params);
+        assert!(walk.params[1].length, "{:?}", walk.params);
+        assert!(!walk.params[1].string, "{:?}", walk.params);
+    });
+}
+
+/// n functions over files of [`PER_FILE`], each with the loops that give
+/// evidence (a NUL test, an index bound with a `switch` that breaks, a
+/// count-down) nested in an outer loop that reads them all again.
+fn loop_shapes(dir: &Path, n: usize) {
+    for k in 0..n.div_ceil(PER_FILE) {
+        let mut text = String::from("#include <stddef.h>\n\n");
+        for i in k * PER_FILE..((k + 1) * PER_FILE).min(n) {
+            text.push_str(&format!(
+                "size_t g{i}(const char *s, const int *p, size_t n, const unsigned char *q, size_t m)\n{{\n    size_t k = 0;\n    for (size_t r = 0; r < 2; r++) {{\n        const char *t = s;\n        while (*t)\n            k += (size_t)*t++;\n        for (size_t j = 0; j < n; j++) {{\n            switch (p[j]) {{\n            case 0:\n                break;\n            default:\n                k++;\n            }}\n        }}\n        size_t left = m;\n        const unsigned char *u = q;\n        while (left--)\n            k += *u++;\n    }}\n    return k;\n}}\n\n"
+            ));
+        }
+        write(&dir.join(format!("src/loops{k}.c")), &text);
+    }
+}
+
+/// The loops of 2000 functions read in linear time, each giving its
+/// evidence.
+#[test]
+fn c_loops_of_2000_functions_read_in_time() {
+    in_linear_time("loops", loop_shapes, |dir, n| {
+        let (_, facts, _) =
+            rustport::partial::c::suggest::read_c(dir, Some(rustport::lang::Lang::C), false)
+                .unwrap_or_else(|e| panic!("{e:?}"));
+        assert_eq!(facts.functions.len(), n);
+        for f in &facts.functions {
+            let p = &f.params;
+            assert!(
+                p[0].string && p[1].length && p[3].length,
+                "{}: {p:?}",
+                f.name
+            );
+        }
+    });
+}
+
+/// n structs over files of [`PER_FILE`], each crossing by value into its
+/// own function with a slice and a value written through a pointer.
+fn boundary_shapes(dir: &Path, n: usize) {
+    for k in 0..n.div_ceil(PER_FILE) {
+        let mut text = String::from("#include <stddef.h>\n\n");
+        for i in k * PER_FILE..((k + 1) * PER_FILE).min(n) {
+            text.push_str(&format!(
+                "struct s{i} {{\n    int a;\n    unsigned char b;\n}};\n\nint h{i}(struct s{i} v, const unsigned char *p, size_t len, int *out)\n{{\n    int s = v.b;\n    for (size_t j = 0; j < len; j++)\n        s += p[j];\n    *out = v.a + (int)len;\n    return s;\n}}\n\n"
+            ));
+        }
+        write(&dir.join(format!("src/shapes{k}.c")), &text);
+    }
+}
+
+/// Every boundary of 2000 functions read in linear time, each one
+/// crossing.
+#[test]
+fn c_boundaries_of_2000_functions_read_in_time() {
+    in_linear_time("boundaries", boundary_shapes, |dir, n| {
+        let (input, facts, skeleton) =
+            rustport::partial::c::suggest::read_c(dir, Some(rustport::lang::Lang::C), false)
+                .unwrap_or_else(|e| panic!("{e:?}"));
+        let analysis =
+            rustport::partial::c::suggest::analyze(&input.program, &facts, &skeleton, None);
+        let last = analysis
+            .get(&format!("shapes{}.c:h{}", (n - 1) / PER_FILE, n - 1))
+            .expect("the last function");
+        assert!(
+            last.reasons.iter().all(|r| r.code != "boundary"),
+            "{:?}",
+            last.reasons
+        );
+    });
+}

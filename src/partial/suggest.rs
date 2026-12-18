@@ -330,7 +330,59 @@ pub struct Judged {
     pub rank: Option<usize>,
     /// The loop nesting depth (the order without a profile).
     pub loop_depth: u32,
+    /// C: the safety score (docs/partial.md "C"), its own and, for a
+    /// candidate, its bundle's; ranks C candidates before the time does.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub safety: Option<Safety>,
 }
+
+/// What a C function gains in memory safety when it moves to Rust.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct Safety {
+    /// [`SafetyCounts::points`] of `counts`.
+    pub points: u32,
+    /// Its own and its bundle's counts.
+    pub counts: SafetyCounts,
+    /// Its own.
+    #[serde(skip)]
+    pub own: SafetyCounts,
+}
+
+/// What the safety score counts in one C function (docs/partial.md "C").
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct SafetyCounts {
+    /// `p + n`, `p - q`, `p++`, `p += n` on pointers.
+    pub pointer_arith: u32,
+    /// `p[i]` on a pointer (not an array), `*p`, `p->field`.
+    pub pointer_access: u32,
+    /// `memcpy`, `memmove`, `memset`, `strcpy`, `strcat`, `sprintf` ...
+    pub buffer_copies: u32,
+    /// `malloc`, `calloc`, `realloc`, `free` ...
+    pub memory: u32,
+}
+
+impl SafetyCounts {
+    /// Points per kind, each kind counted up to [`SAFETY_CAP`] times:
+    /// buffer copies and memory management 3, pointer arithmetic 2, a read
+    /// or write through a pointer 1.
+    pub fn points(&self) -> u32 {
+        let c = |n: u32| n.min(SAFETY_CAP);
+        3 * c(self.buffer_copies)
+            + 3 * c(self.memory)
+            + 2 * c(self.pointer_arith)
+            + c(self.pointer_access)
+    }
+
+    pub fn add(&mut self, other: &SafetyCounts) {
+        self.pointer_arith = self.pointer_arith.saturating_add(other.pointer_arith);
+        self.pointer_access = self.pointer_access.saturating_add(other.pointer_access);
+        self.buffer_copies = self.buffer_copies.saturating_add(other.buffer_copies);
+        self.memory = self.memory.saturating_add(other.memory);
+    }
+}
+
+/// How many of one kind the score counts in a function.
+pub const SAFETY_CAP: u32 = 20;
 
 /// Every function judged, candidates first by rank.
 #[derive(Debug, Clone)]
@@ -963,6 +1015,7 @@ pub fn analyze(
             costly: false,
             rank: None,
             loop_depth: f.loop_depth,
+            safety: None,
         });
     }
     let keys: Vec<(String, u32)> = facts
@@ -1061,6 +1114,17 @@ pub fn finish(
             .iter()
             .map(|&c| u64::from(judged[c].lines))
             .sum::<u64>();
+        if let Some(mut safety) = judged[i].safety {
+            let mut counts = safety.own;
+            for &c in &members {
+                if let Some(other) = judged[c].safety {
+                    counts.add(&other.own);
+                }
+            }
+            safety.counts = counts;
+            safety.points = counts.points();
+            judged[i].safety = Some(safety);
+        }
         let shown = members
             .iter()
             .take(BUNDLE_SHOWN)
@@ -1095,14 +1159,21 @@ pub fn finish(
     let mut order: Vec<usize> = (0..n).filter(|&i| judged[i].reasons.is_empty()).collect();
     order.sort_by(|&a, &b| {
         let (x, y) = (&judged[a], &judged[b]);
-        match (x.score_s, y.score_s) {
-            (Some(p), Some(q)) => q.total_cmp(&p),
-            _ => y
-                .loop_depth
-                .cmp(&x.loop_depth)
-                .then(y.bundle_lines.cmp(&x.bundle_lines)),
-        }
-        .then_with(|| x.id.cmp(&y.id))
+        // C: memory safety first, the time only to see that it does not
+        // get slower (a costly boundary goes last).
+        let safety = match (x.safety, y.safety) {
+            (Some(p), Some(q)) => x.costly.cmp(&y.costly).then(q.points.cmp(&p.points)),
+            _ => std::cmp::Ordering::Equal,
+        };
+        safety
+            .then_with(|| match (x.score_s, y.score_s) {
+                (Some(p), Some(q)) => q.total_cmp(&p),
+                _ => y
+                    .loop_depth
+                    .cmp(&x.loop_depth)
+                    .then(y.bundle_lines.cmp(&x.bundle_lines)),
+            })
+            .then_with(|| x.id.cmp(&y.id))
     });
     for (rank, &i) in order.iter().enumerate() {
         judged[i].rank = Some(rank + 1);
@@ -1309,7 +1380,11 @@ pub fn progress(stdout_is_json: bool, line: &str) {
 
 /// `rustport suggest`.
 pub fn suggest(options: &SuggestOptions) -> Result<bool, Error> {
-    if crate::partial::ts::suggest::project_lang(&options.project, options.lang)? == Lang::Ts {
+    let lang = crate::partial::ts::suggest::project_lang(&options.project, options.lang)?;
+    if lang == Lang::C {
+        return crate::partial::c::suggest::suggest(options);
+    }
+    if lang == Lang::Ts {
         return crate::partial::ts::suggest::suggest(options);
     }
     let isolation = convert::isolation()?;

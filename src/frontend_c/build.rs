@@ -545,7 +545,7 @@ fn project_includes(
 }
 
 /// The module a file's declarations go to.
-fn module_of(file: &str, c_files: &[String]) -> String {
+pub fn module_of(file: &str, c_files: &[String]) -> String {
     if let Some(stem) = file.strip_suffix(".h") {
         let c = format!("{stem}.c");
         if c_files.contains(&c) {

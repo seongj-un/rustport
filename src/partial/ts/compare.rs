@@ -52,6 +52,7 @@ pub fn build(
         // The TS plan has no record structs (stage 5A-ts).
         records: &[],
         runtime: crate::crate_check::CoreRuntime::Js,
+        library: "librustport_bind.so",
     };
     build_with(partial, &template, target_dir, isolation, check)
 }

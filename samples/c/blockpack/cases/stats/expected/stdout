@@ -1,0 +1,19 @@
+block   0  run    78  distinct   5  zeros     0  adler32 52ca85b1
+block   1  run   113  distinct   5  zeros     0  adler32 f55685de
+block   2  run   141  distinct   5  zeros     0  adler32 90f88645
+block   3  run   162  distinct   4  zeros     0  adler32 229686f4
+block   4  run   183  distinct   4  zeros     0  adler32 14078484
+block   5  run   201  distinct   3  zeros     0  adler32 d25f8858
+block   6  run   218  distinct   4  zeros     0  adler32 1d508387
+block   7  run   232  distinct   3  zeros     0  adler32 788d87f7
+block   8  run   246  distinct   3  zeros     0  adler32 6aae8443
+block   9  run   260  distinct   3  zeros     0  adler32 d9bb8647
+block  10  run   274  distinct   3  zeros     0  adler32 079c8787
+block  11  run   288  distinct   3  zeros     0  adler32 57e183b7
+block  12  run   220  distinct   5  zeros     0  adler32 452285bb
+block  13  run   100  distinct   5  zeros     0  adler32 aa1a8605
+block  14  run   128  distinct   5  zeros     0  adler32 dd1685b7
+block  15  run   156  distinct   5  zeros     0  adler32 d0388676
+block  16  run   177  distinct   4  zeros     0  adler32 90db8634
+block  17  run   171  distinct   2  zeros     0  adler32 d0434dd5
+blocks 18, longest run from 78 to 288

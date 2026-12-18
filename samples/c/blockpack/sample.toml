@@ -1,0 +1,10 @@
+name = "blockpack"
+lang = "c"
+description = "파일을 블록으로 나눠 RLE로 압축하고 Adler-32 체크섬을 붙이거나 되돌리며 블록 통계를 내는 CLI. 명령 등록·전역 설정·입출력 바깥층과 버퍼를 다루는 계산 핵심으로 나뉩니다(부분 변환 샘플)"
+
+[original]
+build = ["cc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-o", "{bin}", "{src}/main.c", "{src}/cli.c", "{src}/pack.c"]
+run = ["{bin}"]
+
+[rust]
+bin = "blockpack"

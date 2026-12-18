@@ -1,0 +1,3 @@
+# Semicolon-separated fields of Hangul text: the bytes pass through as
+# they are.
+args = ["-d", ";", "fields", "목록.csv"]

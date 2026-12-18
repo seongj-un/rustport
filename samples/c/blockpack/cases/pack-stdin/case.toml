@@ -1,0 +1,3 @@
+# Packs standard input in 300-byte blocks.
+args = ["-b", "300", "pack", "-"]
+stdin = "stdin.bin"

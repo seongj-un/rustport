@@ -14,6 +14,7 @@
 //!   functions on the arguments the cases gave them, and the timings.
 
 pub mod bind_py;
+pub mod c;
 pub mod compare;
 pub mod convert;
 pub mod core_crate;
@@ -213,14 +214,14 @@ pub fn read_selection(value: &str) -> Result<Vec<String>, Error> {
     let mut seen = std::collections::BTreeSet::new();
     for id in &ids {
         let valid = id.split_once(':').is_some_and(|(file, name)| {
-            (file.ends_with(".py") || ts::ts_file(file))
+            (file.ends_with(".py") || ts::ts_file(file) || c::c_file(file))
                 && !name.is_empty()
                 && !file.starts_with('/')
         }) && id.len() <= 300
             && !id.chars().any(char::is_control);
         if !valid {
             return Err(Error::usage(format!(
-                "--partial의 ID 형식이 아닙니다(파일.py:함수, 파일.py:클래스.메서드, 파일.ts:함수): {}",
+                "--partial의 ID 형식이 아닙니다(파일.py:함수, 파일.py:클래스.메서드, 파일.ts:함수, 파일.c:함수): {}",
                 escape_controls(id)
             )));
         }
