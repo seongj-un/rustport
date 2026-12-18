@@ -1494,8 +1494,10 @@ function writeRoot(expression, owner) {
       parts += 1;
       e = e.expression;
     } else if (ts.isNonNullExpression(e) || ts.isParenthesizedExpression(e) || ts.isAsExpression(e)
-      || ts.isSatisfiesExpression(e)) {
+      || ts.isSatisfiesExpression(e) || ts.isTypeAssertionExpression(e)) {
       e = e.expression;
+    } else if (ts.isBinaryExpression(e) && e.operatorToken.kind === ts.SyntaxKind.CommaToken) {
+      e = e.right;
     } else if (ts.isCallExpression(e) && ts.isPropertyAccessExpression(bare(e.expression))
       && ELEMENT_METHODS.has(bare(e.expression).name.text) && containerMethod(bare(e.expression))) {
       parts += 1;
@@ -1523,7 +1525,7 @@ function eitherSideRoots(expression, owner) {
     if (ts.isPropertyAccessExpression(e) || ts.isElementAccessExpression(e)) {
       stack.push([e.expression, parts + 1]);
     } else if (ts.isNonNullExpression(e) || ts.isParenthesizedExpression(e) || ts.isAsExpression(e)
-      || ts.isSatisfiesExpression(e)) {
+      || ts.isSatisfiesExpression(e) || ts.isTypeAssertionExpression(e)) {
       stack.push([e.expression, parts]);
     } else if (ts.isCallExpression(e) && ts.isPropertyAccessExpression(bare(e.expression))
       && ELEMENT_METHODS.has(bare(e.expression).name.text) && containerMethod(bare(e.expression))) {
@@ -1569,13 +1571,17 @@ function bindPart(e, part, own, hold) {
   return false;
 }
 
-/** The identifier a property chain starts from (`a` of `a.b[c].d`), or undefined. */
+/** The identifier a property chain starts from (`a` of `a.b[c].d`, also
+ * through `<T>x` and the right of a comma, issue #107), or undefined. */
 function rootOf(expression) {
   let e = expression;
   for (;;) {
     if (ts.isPropertyAccessExpression(e) || ts.isElementAccessExpression(e) || ts.isNonNullExpression(e)
-      || ts.isParenthesizedExpression(e) || ts.isAsExpression(e) || ts.isSatisfiesExpression(e)) {
+      || ts.isParenthesizedExpression(e) || ts.isAsExpression(e) || ts.isSatisfiesExpression(e)
+      || ts.isTypeAssertionExpression(e)) {
       e = e.expression;
+    } else if (ts.isBinaryExpression(e) && e.operatorToken.kind === ts.SyntaxKind.CommaToken) {
+      e = e.right;
     } else {
       return ts.isIdentifier(e) ? e : undefined;
     }
@@ -1981,11 +1987,13 @@ function arrayTyped(type, depth) {
 const EITHER_SIDE = new Set([ts.SyntaxKind.QuestionQuestionToken, ts.SyntaxKind.BarBarToken]);
 
 /** What an expression's result may be when it is one of its parts (issue
- * #101): both sides of `??` and `||`, the right of `&&`, both branches of
+ * #101): both sides of `??` and `||`, the right of `&&` and of a comma
+ * (issue #107: `(0, a)[0].n = 1`, `const c = (0, a)`), both branches of
  * `?:` (not its condition, which is only tested). */
 function eitherSide(e) {
   if (ts.isBinaryExpression(e) && EITHER_SIDE.has(e.operatorToken.kind)) return [e.left, e.right];
-  if (ts.isBinaryExpression(e) && e.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken) return [e.right];
+  if (ts.isBinaryExpression(e) && (e.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken
+    || e.operatorToken.kind === ts.SyntaxKind.CommaToken)) return [e.right];
   if (ts.isConditionalExpression(e)) return [e.whenTrue, e.whenFalse];
   return undefined;
 }

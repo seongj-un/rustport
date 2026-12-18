@@ -2160,6 +2160,135 @@ export function c1(a: Row[]): number {
     assert!(params("c1").is_empty(), "c1: {:?}", params("c1"));
 }
 
+/// A written target behind a `<T>x` type assertion or a comma expression
+/// (issue #107: PR #105's second review, Argus's note 2 and Momus's item
+/// 2): the walks pass the assertion and the comma's right, its value, in
+/// place (`t1` to `t7`, also on `any[]` module state, `w1`), behind either
+/// side (`t5`, `t6`), through a local name (`t8`), past the 64 steps of the
+/// either-side walk (`t9`, `t10`) and in module-level code (`TOP`, `TOP2`,
+/// whose readers then read changing state). The comma's left is no value
+/// (`u1`, `u4`), and a copy itself stays a copy (`u2`, `u3`).
+#[test]
+fn ts_facts_follow_type_assertions_and_commas_to_a_written_root() {
+    let core = r#"type Row = { n: number };
+type Box = { n: number; xs: Box[] };
+function t1(a: Row[]): number {
+  (<Row[]>a)[0].n = 1;
+  return 0;
+}
+function t2(a: Row[]): number {
+  (<Row[]>a.slice())[0].n = 1;
+  return 0;
+}
+function t3(a: Row[]): number {
+  (0, a)[0].n = 1;
+  return 0;
+}
+function t4(a: Row[]): number {
+  (0, a.slice())[0].n = 1;
+  return 0;
+}
+function t5(a: Row[], b: Row[], f: boolean): number {
+  (<Row[]>(f ? a : b))[0].n = 1;
+  return 0;
+}
+function t6(a: Row[], b: Row[], f: boolean): number {
+  (0, f ? a : b)[0].n = 1;
+  return 0;
+}
+function t7(a: Row[], x: Row): number {
+  (0, a).push(x);
+  return 0;
+}
+function t8(a: Row[]): number {
+  const c = (0, a);
+  c[0].n = 1;
+  return 0;
+}
+function t9(a: Box[]): number {
+  (0, a)[0]{}.n = 1;
+  return 0;
+}
+function t10(a: Box[]): number {
+  (<Box[]>a)[0]{}.n = 1;
+  return 0;
+}
+function u1(a: Row[], x: Row): number {
+  (a, [x]).push(x);
+  return 0;
+}
+function u2(a: Row[], x: Row): number {
+  (0, a.slice()).push(x);
+  return 0;
+}
+function u3(a: Row[], x: Row): number {
+  (<Row[]>a.slice()).push(x);
+  return 0;
+}
+function u4(a: Row[], x: Row): number {
+  const c = (a, [x]);
+  c.push(x);
+  return 0;
+}
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+const LOOSE: any[] = [{ n: 1 }];
+export function w1(): number {
+  (<Row[]>LOOSE)[0].n = 0;
+  return 0;
+}
+const TOP: Row[] = [{ n: 1 }];
+const TOP2: Row[] = [{ n: 1 }];
+(<Row[]>TOP)[0].n = 2;
+(0, TOP2)[0].n = 2;
+export function r1(): number {
+  return TOP[0].n;
+}
+export function r2(): number {
+  return TOP2[0].n;
+}
+"#
+    .replace("{}", &".xs.pop()!".repeat(25));
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    write(&src.join("package.json"), "{\"type\": \"module\"}\n");
+    write(&src.join("core.ts"), &core);
+    let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+    let function = |name: &str| {
+        let id = format!("core.ts:{name}");
+        facts
+            .facts
+            .functions
+            .iter()
+            .find(|f| f.id == id)
+            .unwrap_or_else(|| panic!("{id}"))
+    };
+    for (name, params) in [
+        ("t1", &["a"][..]),
+        ("t2", &["a"]),
+        ("t3", &["a"]),
+        ("t4", &["a"]),
+        ("t5", &["a", "b"]),
+        ("t6", &["a", "b"]),
+        ("t7", &["a"]),
+        ("t8", &["a"]),
+        ("t9", &["a"]),
+        ("t10", &["a"]),
+    ] {
+        assert_eq!(function(name).mutated_params, params, "{name}");
+    }
+    for name in ["u1", "u2", "u3", "u4"] {
+        let f = function(name);
+        assert!(
+            f.mutated_params.is_empty(),
+            "{name}: {:?}",
+            f.mutated_params
+        );
+    }
+    assert_eq!(function("w1").writes_state, ["core.ts:LOOSE"]);
+    assert_eq!(function("r1").reads_changing_state, ["core.ts:TOP"]);
+    assert_eq!(function("r2").reads_changing_state, ["core.ts:TOP2"]);
+}
+
 /// `suggest` on a project with an unnamed default function and class
 /// (issue #101, Argus's note 2 on PR #100's third review): the extractor no
 /// longer stops it, and the facts' rule for such an export (no project
@@ -2955,8 +3084,9 @@ fn ts_facts_of_2000_writes_through_unnamed_copies_read_in_time() {
 /// each: one function per 100 links of `.reverse()` after a copy, ending in
 /// an element write (every `reverse` writes the chain before it, and that
 /// walk now goes back through every earlier link to the copy), a write to
-/// an element of a sorted `filter` copy, and a write through `?:`, a copy,
-/// a `sort` and a `reverse`.
+/// an element of a sorted `filter` copy, a write through `?:`, a copy, a
+/// `sort` and a `reverse`, and (also issue #107) one through a type
+/// assertion, a comma, `?:`, a copy and a `reverse`.
 fn sorted_copy_shapes(src: &Path, n: usize) {
     write(&src.join("package.json"), "{\"type\": \"module\"}\n");
     let mut text = String::from(
@@ -2970,7 +3100,7 @@ fn sorted_copy_shapes(src: &Path, n: usize) {
     }
     for i in 0..n {
         text.push_str(&format!(
-            "export function wide{i}(a: Box[]): number {{\n  a.filter((r) => r.n > {i}).sort(by)[0].n = {i};\n  return 0;\n}}\nexport function either{i}(a: Box[], b: Box[], f: boolean): number {{\n  (f ? a : b).slice().sort(by).reverse()[0].xs.push(a[{i}]);\n  return 0;\n}}\n"
+            "export function wide{i}(a: Box[]): number {{\n  a.filter((r) => r.n > {i}).sort(by)[0].n = {i};\n  return 0;\n}}\nexport function either{i}(a: Box[], b: Box[], f: boolean): number {{\n  (f ? a : b).slice().sort(by).reverse()[0].xs.push(a[{i}]);\n  return 0;\n}}\nexport function asserted{i}(a: Box[], b: Box[], f: boolean): number {{\n  (<Box[]>(0, f ? a : b)).slice().reverse()[0].n = {i};\n  return 0;\n}}\n"
         ));
     }
     write(&src.join("core.ts"), &text);
@@ -3017,6 +3147,11 @@ fn ts_facts_of_2000_writes_through_sorted_copies_read_in_time() {
                     f(&format!("core.ts:either{i}")).mutated_params,
                     ["a", "b"],
                     "either{i}"
+                );
+                assert_eq!(
+                    f(&format!("core.ts:asserted{i}")).mutated_params,
+                    ["a", "b"],
+                    "asserted{i}"
                 );
             }
             fastest = fastest.min(elapsed);
