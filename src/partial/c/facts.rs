@@ -75,6 +75,10 @@ pub struct CFunction {
     /// index); [`facts`] follows them.
     #[serde(skip)]
     pub length_if: Vec<(usize, String, usize)>,
+    /// It stores to `errno` or compares it with `ERANGE` or `EDOM`
+    /// ([`checks_errno`]).
+    #[serde(skip)]
+    pub checks_errno: bool,
 }
 
 /// One parameter, and how the body uses it ([`crate::partial::c::uses`]).
@@ -460,9 +464,9 @@ pub const IO_FUNCTIONS: &[&str] = &[
 
 /// C library functions that set `errno` on an error (a number out of
 /// range, a domain error). The core cannot set the program's `errno`, so
-/// a function calling one stays in C when the program reads `errno`
-/// anywhere ([`ERRNO_READERS`]). `malloc` and the like set it only when
-/// memory runs out and are not listed.
+/// a function calling one stays in C when the program checks what such a
+/// call left there ([`checks_errno`]). `malloc` and the like set it only
+/// when memory runs out and are not listed.
 pub const ERRNO_SETTING: &[&str] = &[
     "strtol",
     "strtoul",
@@ -526,18 +530,74 @@ pub const ERRNO_SETTING: &[&str] = &[
     "llrint",
 ];
 
-/// What reads `errno`: naming it (`__errno_location`) and the functions
-/// that print it.
-pub const ERRNO_READERS: &[&str] = &[
-    "__errno_location",
-    "perror",
-    "strerror",
-    "strerror_r",
-    "err",
-    "verr",
-    "warn",
-    "vwarn",
-];
+/// What `errno` is under its macro: `*__errno_location()` (glibc),
+/// `*__error()` (BSD and macOS), `*_errno()` (Windows C runtimes).
+const ERRNO_FUNCTIONS: &[&str] = &["__errno_location", "__error", "_errno"];
+
+/// `ERANGE` and `EDOM` (Linux, BSD and macOS alike): what `strtol` and
+/// the math functions leave in `errno`.
+const ERRNO_CODES: &[&str] = &["33", "34"];
+
+/// `e` without parentheses and casts.
+fn uncast(mut e: &Value) -> &Value {
+    for _ in 0..16 {
+        if !matches!(
+            clang::kind(e),
+            "ParenExpr" | "ImplicitCastExpr" | "CStyleCastExpr"
+        ) {
+            break;
+        }
+        match clang::children(e).first() {
+            Some(inner) => e = inner,
+            None => break,
+        }
+    }
+    e
+}
+
+/// `errno` itself: `*f()` for one of [`ERRNO_FUNCTIONS`].
+fn is_errno(e: &Value) -> bool {
+    let e = uncast(e);
+    if clang::kind(e) != "UnaryOperator" || e.get("opcode").and_then(Value::as_str) != Some("*") {
+        return false;
+    }
+    let Some(call) = clang::children(e).first().map(uncast) else {
+        return false;
+    };
+    clang::kind(call) == "CallExpr"
+        && clang::children(call).first().map(uncast).is_some_and(|f| {
+            f.get("referencedDecl")
+                .and_then(|d| d.get("name"))
+                .and_then(Value::as_str)
+                .is_some_and(|name| ERRNO_FUNCTIONS.contains(&name))
+        })
+}
+
+/// A node by which a program checks what a library call left in `errno`:
+/// a store to it (`errno = 0` before the call, without which a call that
+/// succeeds leaves the old value) or a comparison of it with `ERANGE` or
+/// `EDOM`. Printing it (`strerror(errno)`, `perror`) after an I/O failure
+/// is not such a check: a core that leaves `errno` alone prints the same.
+pub fn checks_errno(n: &Value) -> bool {
+    let children = clang::children(n);
+    let opcode = n.get("opcode").and_then(Value::as_str).unwrap_or("");
+    match clang::kind(n) {
+        "CompoundAssignOperator" => children.first().is_some_and(is_errno),
+        "BinaryOperator" if opcode == "=" => children.first().is_some_and(is_errno),
+        "BinaryOperator" if matches!(opcode, "==" | "!=") && children.len() == 2 => {
+            let code = |e: &Value| {
+                let e = uncast(e);
+                clang::kind(e) == "IntegerLiteral"
+                    && e.get("value")
+                        .and_then(Value::as_str)
+                        .is_some_and(|v| ERRNO_CODES.contains(&v))
+            };
+            (is_errno(&children[0]) && code(&children[1]))
+                || (is_errno(&children[1]) && code(&children[0]))
+        }
+        _ => false,
+    }
+}
 
 /// Functions whose result changes from run to run or with the locale.
 pub const NONDETERMINISTIC_FUNCTIONS: &[&str] = &[
@@ -679,6 +739,7 @@ fn function(
         safety: SafetyCounts::default(),
         loop_depth: 0,
         length_if: Vec::new(),
+        checks_errno: false,
     };
     let mut calls: BTreeSet<String> = BTreeSet::new();
     let mut statics: BTreeSet<&str> = BTreeSet::new();
@@ -690,6 +751,9 @@ fn function(
         .collect();
     while let Some((n, depth)) = stack.pop() {
         param_uses.visit(n);
+        if checks_errno(n) {
+            f.checks_errno = true;
+        }
         let kind = clang::kind(n);
         if mentions_file(plain_type(n)) {
             f.file_type = true;
