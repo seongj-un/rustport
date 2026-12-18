@@ -50,6 +50,7 @@ target/debug/rustport compare samples/ts/namematch --partial /tmp/namematch-part
       - 사본 자체만 바꾸면 매개변수를 바꾼 것이 아닙니다: `a.slice()[0] = v`, `a.filter(..).push(x)`, `delete a.slice()[0]`.
       - checker가 사본으로 확인하지 못한 값(`any`나 `Array`를 상속한 클래스의 `slice()`)을 그 자리에서 바꾸면 받는 쪽을 바꾼 것으로 봅니다. 지역 이름에 담았을 때와 같은 판정입니다.
       - 전에는 이런 식을 사본에서 멈추고 뿌리를 잃어서, 원소를 바꾸는 함수가 후보로 남았습니다.
+      - 사본과 원소 쓰기 사이에 받은 배열을 그대로 돌려주는 표준 메서드(`sort`·`reverse`·`fill`·`copyWithin`)가 끼어도 단계를 그대로 두고 받는 쪽으로 걷습니다(issue #107, PR #105 2차 리뷰 Argus 권장 1·Momus 1번): `a.filter(..).sort(by)[0].n = 1`, `a.slice().reverse()[0].n = 1`, `a.slice().sort(by).at(0)!.n = 1`, `a.toSorted(..).reverse()[0].n = 1`은 매개변수를 바꾼 것입니다. 지역 이름에 담았을 때(`const xs = a.slice().sort(by); xs[0].n = 1`)와 같은 판정입니다. 사본 자체만 바꾸는 `a.slice().sort(by).push(x)`, `a.slice().sort(by)[0] = v`, `a.slice().reverse()`, `a.slice().fill(a[0])`은 그대로 매개변수를 바꾼 것이 아닙니다. 이 네 메서드는 표준 메서드인지 묻지 않고 이름으로 따라갑니다(지역 이름 쪽과 같음). 이 이름의 호출은 이미 이름만으로 받는 쪽을 바꾸는 것으로 세고, 프로젝트가 `Array.prototype.sort`를 `return this`로 끝나는 함수로 바꿔도 받는 쪽을 돌려주기 때문입니다. 리뷰가 제안한 대로 표준 메서드(`containerMethod`)일 때만 따라가면 그런 프로젝트에서 이 쓰기를 다시 놓칩니다(`ts_facts_follow_a_replaced_sort_to_its_receiver`). 전에는 이 호출에서 뿌리를 잃어 원소를 바꾸는 함수가 후보로 남았습니다(main부터 있던 빈틈). 모듈 상태는 main에서도 쓰임으로 이미 쓰기였습니다(`TABLE.slice().sort(by)[0].n = 0`).
       - 쓴 식을 거슬러 걷는 길이 원소 안에 닿은 뒤에는 노드마다 결과를 기억합니다. 그래서 `a.slice()[0].xs.pop()!.xs.pop()!..`처럼 쓰기마다 앞의 사슬을 다시 걷는 모양도 노드마다 한 번만 걷습니다.
     - 원시값인 일부: enum의 멤버(`Edge.Left`), 상수 객체 리터럴에 글자로 적은 원시값 멤버(`const Edge = { All: 8 } as const`의 `Edge.All`), 원시값만 담은 리터럴의 멤버는 따라가는 개수(64)를 넘어도(100개 이름의 `keyName` 표), `Object.keys`·`Object.getOwnPropertyNames`의 원소는 원시값입니다. 처음에는 이것들이 데이터 등급이라, yoga의 `EDGE_MAP[edge]`를 바깥 메서드에 넘기는 함수 14개가 새로 빠졌습니다.
     - 한계: 바인딩 일부가 다른 바인딩을 담으면(`const BOX = { inner: NESTED.a }`) 그 일부를 내보낸 함수는 `BOX`만 씁니다. `NESTED`를 읽는 함수는 그대로 후보입니다. 이 PR 전부터 있던 별칭 문제라 고치지 않았습니다.
@@ -165,6 +166,7 @@ Python과 같은 판정입니다.
   - 첫째 모양은 `.slice()[0].xs.pop()!.xs`를 100번 이은 식 하나를 가진 함수 n/100개입니다. 이 식에서는 `pop`마다 쓰기이므로, 앞의 사본과 `pop`을 모두 거슬러 걷습니다. 사슬 하나를 200번 넘게 이으면 우리 코드보다 TypeScript binder가 먼저 스택을 넘기므로, 사슬 하나의 길이는 100으로 둡니다.
   - 둘째는 `filter` 사본의 원소에 쓰는 함수 n개, 셋째는 `?:`·`??`·사본 두 번·`find`를 거쳐 쓰는 함수 n개입니다.
   - 모든 함수가 받은 매개변수를 바꾸는 것으로 나오는지 확인합니다.
+- 정렬·뒤집은 사본을 거친 쓰기(issue #107, `ts_facts_of_2000_writes_through_sorted_copies_read_in_time`): `a.slice()` 뒤에 `.reverse()`를 100번 이어 원소에 쓰는 함수 n/100개(`reverse`마다 앞 사슬을 쓰므로, 그 쓰기마다 앞의 링크를 사본까지 거슬러 걷습니다), 정렬한 `filter` 사본의 원소에 쓰는 함수 n개, `?:`·사본·`sort`·`reverse`를 거쳐 원소 배열에 넣는 함수 n개입니다. 모든 함수가 받은 매개변수를 바꾸는 것으로 나오는지 확인합니다.
 - observe 실행의 호출별 확인(issue #94: 인자에서 닿는 객체, 값 수와 속성 수): 함수 2n개가 저마다 배열 n개를 담은 배열을 받고, 절반은 그 안의 배열을, 절반은 새 배열을 돌려줍니다(`ts_observe_of_2000_functions_runs_in_time`). 실행 전체의 값 예산이 확인을 끝내므로 케이스는 일부만 확인한 것으로 남고, 처음 호출은 돌려준 인자를 가려냅니다. 예산 뒤의 마지막 함수는 `cost_unchecked`로 빠집니다(issue #99).
 
 `tests/fixtures/ts/edge`의 `many` 케이스는 숫자 2000개 배열로 2000번 부르는 호출을 기록기가 상한 안에서 확인하는지 봅니다. 프로파일 트리는 깊이 20000의 재귀로 단위 시험합니다.

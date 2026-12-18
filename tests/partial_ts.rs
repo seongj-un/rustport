@@ -1913,7 +1913,13 @@ export function gc4(): number { return c4(TC4); }
 /// on module state. Changing such a copy itself in place changes no
 /// parameter (`p1` to `p5`), unless its type shows no copy (`any`, a class
 /// extending `Array` whose `slice` hands back itself), as a local name
-/// holding it is judged (`e11`).
+/// holding it is judged (`e11`). A `sort`, `reverse`, `fill` or
+/// `copyWithin` between the copy and the element write hands back the copy
+/// (`e12` to `e17`, issue #107: PR #105's second review, Argus's
+/// recommendation 1 and Momus's item 1), while one that changes only the
+/// copy changes no parameter (`p6` to `p8`). `e18` writes 25 `pop` links
+/// past a `reverse`, beyond the 64 steps of the either-side walk, so only
+/// the single walk (`writeRoot`) reaches its root.
 #[test]
 fn ts_facts_take_an_element_changed_through_an_unnamed_copy() {
     let core = r#"type Row = { n: number };
@@ -1989,6 +1995,44 @@ function e11(b: Bag): number {
   xs.push({ n: 1 });
   return xs.length;
 }
+function e12(a: Row[]): number {
+  a.filter((r) => r.n > 0).sort((p, q) => p.n - q.n)[0].n = 1;
+  return 0;
+}
+function e13(a: Row[]): number {
+  a.slice().reverse()[0].n = 1;
+  return 0;
+}
+function e14(a: Row[]): number {
+  a.slice().sort((p, q) => p.n - q.n).at(0)!.n = 1;
+  return 0;
+}
+function e15(a: Row[]): number {
+  a.toSorted((p, q) => p.n - q.n).reverse()[0].n = 1;
+  return 0;
+}
+function e16(a: Row[]): number {
+  a.slice().fill(a[0]).copyWithin(0, 1)[0].n = 1;
+  return 0;
+}
+function e17(a: Row[], b: Row[], f: boolean): number {
+  (f ? a : b).slice().sort((p, q) => p.n - q.n)[0].n = 1;
+  return 0;
+}
+function p6(a: Row[]): number {
+  a.slice().sort((p, q) => p.n - q.n).push({ n: 1 });
+  return 0;
+}
+function p7(a: Row[]): number {
+  a.slice().sort((p, q) => p.n - q.n)[0] = { n: 1 };
+  a.slice().reverse();
+  a.slice().fill(a[0]);
+  return 0;
+}
+function p8(a: Row[], b: Row[], f: boolean): number {
+  (f ? a : b).slice().reverse()[0] = { n: 1 };
+  return 0;
+}
 const TP1: Row[] = [{ n: 1 }];
 const TP2: Row[] = [{ n: 1 }];
 const TE1: Row[] = [{ n: 1 }];
@@ -2006,11 +2050,17 @@ export function s1(): number {
   TS1.slice()[0].n = 2;
   return 0;
 }
-"#;
+type Box = { n: number; xs: Box[] };
+function e18(a: Box[]): number {
+  a.slice().reverse()[0]{}.n = 1;
+  return 0;
+}
+"#
+    .replace("{}", &".xs.pop()!".repeat(25));
     let dir = tempfile::tempdir().unwrap();
     let src = dir.path().join("src");
     write(&src.join("package.json"), "{\"type\": \"module\"}\n");
-    write(&src.join("core.ts"), core);
+    write(&src.join("core.ts"), &core);
     let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
     let function = |name: &str| {
         let id = format!("core.ts:{name}");
@@ -2021,7 +2071,7 @@ export function s1(): number {
             .find(|f| f.id == id)
             .unwrap_or_else(|| panic!("{id}"))
     };
-    for name in ["p1", "p2", "p3", "p4", "p5"] {
+    for name in ["p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8"] {
         let f = function(name);
         assert!(
             f.mutated_params.is_empty(),
@@ -2041,6 +2091,13 @@ export function s1(): number {
         ("e9", &["b"]),
         ("e10", &["a"]),
         ("e11", &["b"]),
+        ("e12", &["a"]),
+        ("e13", &["a"]),
+        ("e14", &["a"]),
+        ("e15", &["a"]),
+        ("e16", &["a"]),
+        ("e17", &["a", "b"]),
+        ("e18", &["a"]),
     ] {
         assert_eq!(function(name).mutated_params, params, "{name}");
     }
@@ -2055,6 +2112,52 @@ export function s1(): number {
         );
     }
     assert_eq!(function("s1").writes_state, ["core.ts:TS1"]);
+}
+
+/// A `sort` the project replaces with a polyfill handing back its receiver
+/// still hands it back (issue #107): an element written through a copy
+/// sorted by it changes the parameter in place (`e1`) as through a local
+/// name (`e2`), so the walk follows these methods by name, not only the
+/// standard ones; changing the sorted copy itself changes no parameter.
+#[test]
+fn ts_facts_follow_a_replaced_sort_to_its_receiver() {
+    let core = r#"type Row = { n: number };
+Array.prototype.sort = function <T>(this: T[]): T[] {
+  return this;
+};
+export function e1(a: Row[]): number {
+  a.slice().sort((p, q) => p.n - q.n)[0].n = 1;
+  return 0;
+}
+export function e2(a: Row[]): number {
+  const xs = a.slice().sort((p, q) => p.n - q.n);
+  xs[0].n = 1;
+  return 0;
+}
+export function c1(a: Row[]): number {
+  a.slice().sort((p, q) => p.n - q.n).push({ n: 0 });
+  return 0;
+}
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    write(&src.join("package.json"), "{\"type\": \"module\"}\n");
+    write(&src.join("core.ts"), core);
+    let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+    let params = |name: &str| {
+        let id = format!("core.ts:{name}");
+        facts
+            .facts
+            .functions
+            .iter()
+            .find(|f| f.id == id)
+            .unwrap_or_else(|| panic!("{id}"))
+            .mutated_params
+            .clone()
+    };
+    assert_eq!(params("e1"), ["a"]);
+    assert_eq!(params("e2"), ["a"]);
+    assert!(params("c1").is_empty(), "c1: {:?}", params("c1"));
 }
 
 /// `suggest` on a project with an unnamed default function and class
@@ -2803,6 +2906,86 @@ fn ts_facts_of_2000_writes_through_unnamed_copies_read_in_time() {
         let dir = tempfile::tempdir().unwrap();
         let src = dir.path().join("src");
         in_place_copy_shapes(&src, n);
+        let mut fastest = f64::MAX;
+        for _ in 0..2 {
+            let started = Instant::now();
+            let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+            let elapsed = started.elapsed().as_secs_f64();
+            assert!(elapsed < 60.0, "n={n}: {elapsed:.2}s");
+            let f = |id: &str| {
+                facts
+                    .facts
+                    .functions
+                    .iter()
+                    .find(|f| f.id == id)
+                    .unwrap_or_else(|| panic!("{id}"))
+            };
+            for c in [0, n / 100 - 1] {
+                assert_eq!(
+                    f(&format!("core.ts:chain{c}")).mutated_params,
+                    ["a"],
+                    "chain{c}"
+                );
+            }
+            for i in [0, n - 1] {
+                assert_eq!(
+                    f(&format!("core.ts:wide{i}")).mutated_params,
+                    ["a"],
+                    "wide{i}"
+                );
+                assert_eq!(
+                    f(&format!("core.ts:either{i}")).mutated_params,
+                    ["a", "b"],
+                    "either{i}"
+                );
+            }
+            fastest = fastest.min(elapsed);
+        }
+        took.push(fastest);
+    }
+    assert!(
+        took[1] < 3.0 * took[0] + 1.0,
+        "n=2000 {:.2}s, n=4000 {:.2}s",
+        took[0],
+        took[1]
+    );
+}
+
+/// Writes through copies sorted or reversed in place (issue #107), n of
+/// each: one function per 100 links of `.reverse()` after a copy, ending in
+/// an element write (every `reverse` writes the chain before it, and that
+/// walk now goes back through every earlier link to the copy), a write to
+/// an element of a sorted `filter` copy, and a write through `?:`, a copy,
+/// a `sort` and a `reverse`.
+fn sorted_copy_shapes(src: &Path, n: usize) {
+    write(&src.join("package.json"), "{\"type\": \"module\"}\n");
+    let mut text = String::from(
+        "type Box = { n: number; xs: Box[] };\nconst by = (p: Box, q: Box): number => p.n - q.n;\n",
+    );
+    for c in 0..n / 100 {
+        text.push_str(&format!(
+            "export function chain{c}(a: Box[]): number {{\n  a.slice(){}[0].n = 1;\n  return 0;\n}}\n",
+            ".reverse()".repeat(100)
+        ));
+    }
+    for i in 0..n {
+        text.push_str(&format!(
+            "export function wide{i}(a: Box[]): number {{\n  a.filter((r) => r.n > {i}).sort(by)[0].n = {i};\n  return 0;\n}}\nexport function either{i}(a: Box[], b: Box[], f: boolean): number {{\n  (f ? a : b).slice().sort(by).reverse()[0].xs.push(a[{i}]);\n  return 0;\n}}\n"
+        ));
+    }
+    write(&src.join("core.ts"), &text);
+}
+
+/// The facts of `sorted_copy_shapes`, n = 2000 and 4000, in linear time
+/// (4000 within three times 2000 plus a second), with every function
+/// changing what it was handed.
+#[test]
+fn ts_facts_of_2000_writes_through_sorted_copies_read_in_time() {
+    let mut took = Vec::new();
+    for n in [2000usize, 4000] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        sorted_copy_shapes(&src, n);
         let mut fastest = f64::MAX;
         for _ in 0..2 {
             let started = Instant::now();

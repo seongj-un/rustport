@@ -1450,6 +1450,19 @@ function throughNewArray(e, parts, owner) {
     && (insideElement(parts, owner) || !arrayCopy(e));
 }
 
+/** Whether `e` calls a method that hands back its receiver by name
+ * (`RETURNS_RECEIVER`: `a.slice().sort(by)`, `.reverse()`): a written chain
+ * goes on to the receiver at the same parts, as `rootsIn` follows a local
+ * name holding it (issue #107, PR #105's second review:
+ * `a.filter(..).sort(by)[0].n = 1` changes an element of `a`). By name,
+ * not only the standard method: such a call already writes its receiver by
+ * name (`MUTATING_METHODS`), and a project's own `sort` (a polyfill on
+ * `Array.prototype` ending in `return this`) hands it back as well. */
+function handsBackReceiver(e) {
+  return ts.isCallExpression(e) && ts.isPropertyAccessExpression(bare(e.expression))
+    && RETURNS_RECEIVER.has(bare(e.expression).name.text);
+}
+
 // Where a written chain walked inside an element (`insideElement`) ends,
 // per node it passed: the root and the parts from that node on. Walks from
 // such a node no longer depend on the write, so each node is walked once
@@ -1458,10 +1471,11 @@ const insideRoots = new Map();
 
 /** The identifier a written chain starts from, through the standard
  * container methods that hand out a part of their receiver
- * (`ROWS.find(..).n = 1`, `BY_NAME.get(k).push(x)`) and through new
- * arrays where `throughNewArray` says so, or undefined; and how many parts
- * (properties, elements, those methods' results) lie between it and the
- * expression (issue #101). */
+ * (`ROWS.find(..).n = 1`, `BY_NAME.get(k).push(x)`), through new arrays
+ * where `throughNewArray` says so and through the methods handing back
+ * their receiver (`handsBackReceiver`, issue #107), or undefined; and how
+ * many parts (properties, elements, those methods' results) lie between it
+ * and the expression (issue #101). */
 function writeRoot(expression, owner) {
   let e = expression;
   let parts = 0;
@@ -1486,7 +1500,7 @@ function writeRoot(expression, owner) {
       && ELEMENT_METHODS.has(bare(e.expression).name.text) && containerMethod(bare(e.expression))) {
       parts += 1;
       e = bare(e.expression).expression;
-    } else if (throughNewArray(e, parts, owner)) {
+    } else if (throughNewArray(e, parts, owner) || handsBackReceiver(e)) {
       e = bare(e.expression).expression;
     } else {
       found = { root: ts.isIdentifier(e) ? e : undefined, parts };
@@ -1514,7 +1528,7 @@ function eitherSideRoots(expression, owner) {
     } else if (ts.isCallExpression(e) && ts.isPropertyAccessExpression(bare(e.expression))
       && ELEMENT_METHODS.has(bare(e.expression).name.text) && containerMethod(bare(e.expression))) {
       stack.push([bare(e.expression).expression, parts + 1]);
-    } else if (throughNewArray(e, parts, owner)) {
+    } else if (throughNewArray(e, parts, owner) || handsBackReceiver(e)) {
       stack.push([bare(e.expression).expression, parts]);
     } else if (eitherSide(e)) {
       for (const side of eitherSide(e)) stack.push([side, parts]);
