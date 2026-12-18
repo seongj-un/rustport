@@ -1136,16 +1136,22 @@ fn suggest_counts_effects_behind_module_names_passed_values_and_class_bodies() {
         "def q23(t, k: int, rare: bool) -> int:\n    if rare:\n        return t.expandtabs(k)\n    return k\n\n\n",
         "def q24(t, k: int, rare: bool) -> int:\n    if rare:\n        return t.center(k)\n    return k\n\n\n",
         "def c1(t, k: int, rare: bool) -> int:\n    if rare:\n        return t.strip(k)\n    return k\n\n\n",
-        "def c2(t, k: int, rare: bool) -> int:\n    if rare:\n        return t.lower(k)\n    return k\n",
+        "def c2(t, k: int, rare: bool) -> int:\n    if rare:\n        return t.lower(k)\n    return k\n\n\n",
+        "class G1:\n    def __init__(self):\n        self.emit = print\n\n",
+        "    def lstrip(self, k):\n        import re\n        return re.sub(\"a\", self.emit, str(k))\n\n\n",
+        "def q25(t, k: int, rare: bool) -> int:\n    if rare:\n        return t.lstrip(k)\n    return k\n\n\n",
+        "def enc(x, f, p, s, t: str):\n    import json\n    import re\n    a = json.dumps(x, default=f)\n",
+        "    b = json.dumps(x, default=str)\n    c = re.sub(\"a\", f, s)\n    d = p.sub(f, s)\n",
+        "    e = p.sub(s) + re.sub(\"a\", t, s)\n    return a + b + c + d + e\n",
     );
     // `R2` keeps a class-level value the boundary does not take (`SCALE`),
     // so `c2` gets a record that crosses it; its call is still judged by
     // the project methods named `lower`.
     let main = concat!(
-        "import sys\n\nfrom m10 import B4, B7, B14, B15, R1, q12, q13, q14, q16, q21, q23, q24, c1, c2\n\n",
+        "import sys\n\nfrom m10 import B4, B7, B14, B15, R1, q12, q13, q14, q16, q21, q23, q24, q25, c1, c2\n\n",
         "if __name__ == \"__main__\":\n    rare = len(sys.argv) > 1\n",
         "    print(q12(B4(1), 2, rare), q13(B4(1), 2, rare), q14(B4(1), 2, rare), q16(B7(1), 2, rare))\n",
-        "    print(q21(B4(1), 2, rare), q23(B14(1), 2, rare), q24(B15(1), 2, rare))\n",
+        "    print(q21(B4(1), 2, rare), q23(B14(1), 2, rare), q24(B15(1), 2, rare), q25(B4(1), 2, rare))\n",
         "    print(c1(R1(1), 2, rare), c2(B4(1), 2, rare))\n",
     );
     let sample = py_sample(
@@ -1184,9 +1190,22 @@ fn suggest_counts_effects_behind_module_names_passed_values_and_class_bodies() {
         ("C12.splitlines", "self.emit"),
         ("B14.expandtabs", "HOOK"),
         ("B15.center", "EMIT2"),
+        ("G1.lstrip", "self.emit"),
     ] {
         assert_eq!(unknown(&format!("m10.py:{id}")), [callee], "{id}");
     }
+    // `json.dumps(default=f)`, `re.sub("a", f, s)` and a pattern's
+    // `p.sub(f, s)` call `f`; `default=str`, `p.sub(s)` and a `str`
+    // handed as `repl` call nothing.
+    let lines: Vec<u32> = function("m10.py:enc")
+        .unknown_calls
+        .iter()
+        .map(|(line, c)| {
+            assert_eq!(c, "f");
+            *line
+        })
+        .collect();
+    assert_eq!(lines, [205, 207, 208]);
     assert_eq!(values("m10.py:B3.rsplit"), ["m10.py:B3.EMIT"]);
     assert_eq!(values("m10.py:B5.count"), ["m10.py:B5.d"]);
     assert!(unknown("m10.py:B5.count").is_empty());
@@ -1210,6 +1229,7 @@ fn suggest_counts_effects_behind_module_names_passed_values_and_class_bodies() {
         ("q21", "splitlines"),
         ("q23", "expandtabs"),
         ("q24", "center"),
+        ("q25", "lstrip"),
     ] {
         let e = entry(&report, &format!("m10.py:{id}"));
         assert!(codes(e).contains(&"method_calls".to_string()), "{id}: {e}");

@@ -79,6 +79,8 @@ CONSTRUCTOR_HOOKS = ("__new__", "__init__", "__post_init__")
 # holds MAKES_UNKNOWN, which no function is (its effects not known).
 MAX_MADE_BASES = 64
 MAKES_UNKNOWN = "*"
+# The keywords of `json.load`/`loads` and `JSONDecoder` that it calls.
+JSON_HOOKS = ("object_hook", "object_pairs_hook", "parse_float", "parse_int", "parse_constant", "cls")
 # Builtins and outside functions that call what they are handed, by the
 # name called, with the argument positions and keywords holding it
 # (`map(f, xs)`, `sorted(xs, key=f)`, `functools.reduce(f, xs)`); `sort`
@@ -94,7 +96,17 @@ CALLING_ARGS = {
     "bisect": ((), ("key",)), "bisect_left": ((), ("key",)), "bisect_right": ((), ("key",)),
     "insort": ((), ("key",)), "insort_left": ((), ("key",)), "insort_right": ((), ("key",)),
     "sort": ((), ("key",)),
+    # `re.sub(pattern, repl, s)` calls `repl` for each match; `json` calls
+    # its hooks for each value.
+    "sub": ((1,), ("repl",)), "subn": ((1,), ("repl",)),
+    "dump": ((), ("default", "cls")), "dumps": ((), ("default", "cls")),
+    "load": ((), JSON_HOOKS), "loads": ((), JSON_HOOKS),
+    "JSONEncoder": ((), ("default",)), "JSONDecoder": ((), JSON_HOOKS),
 }
+# The same for a method of these names on an object no import names, with
+# at least this many positional arguments: a compiled pattern's
+# `p.sub(repl, s)` (a project `v.sub(w)` passes one).
+CALLING_METHOD_ARGS = {"sub": ((0,), ("repl",), 2), "subn": ((0,), ("repl",), 2)}
 # Longest string annotation read as a type (`"Point"`).
 MAX_STRING_ANNOTATION = 200
 # A class and the classes its fields name, at most (`Facts.near`).
@@ -698,9 +710,11 @@ class Facts:
 
     def called_args(self, scope, call, local, imports):
         """The arguments `call` hands to what calls them (CALLING_ARGS): a
-        builtin's or an outside module's function of such a name, or any
-        object's `sort`. Past a `*` argument the positions are not known,
-        so that argument is one; so is a `**` argument when a keyword is."""
+        builtin's or an outside module's function of such a name, any
+        object's `sort`, or a method of CALLING_METHOD_ARGS on an object no
+        import names (`p.sub(repl, s)`). Past a `*` argument the positions
+        are not known, so that argument is one; so is a `**` argument when
+        a keyword is."""
         func = call.func
         if isinstance(func, ast.Name):
             name = func.id
@@ -709,20 +723,26 @@ class Facts:
             found, _ = self.resolve_chain(scope, name, [])
             if found is None and name not in BUILTIN_NAMES or found is not None and found[0] != "external":
                 return []
+            positions, keywords = CALLING_ARGS[name]
         elif isinstance(func, ast.Attribute):
             name = func.attr
-            if name not in CALLING_ARGS:
+            if name not in CALLING_ARGS and name not in CALLING_METHOD_ARGS:
                 return []
-            if name != "sort":
-                chain = dotted_chain(func)
-                if chain is None or (chain[0] in local and chain[0] not in imports.names):
-                    return []
+            chain = dotted_chain(func)
+            found = None
+            if chain is not None and not (chain[0] in local and chain[0] not in imports.names):
                 found, _ = self.resolve_chain(scope, chain[0], chain[1])
-                if found is None or found[0] != "external":
-                    return []
+            if found is not None and found[0] == "external" and name in CALLING_ARGS:
+                positions, keywords = CALLING_ARGS[name]
+            elif name == "sort":
+                positions, keywords = CALLING_ARGS[name]
+            elif name in CALLING_METHOD_ARGS and (found is None or found[0] not in ("module", "external")) \
+                    and len(call.args) >= CALLING_METHOD_ARGS[name][2]:
+                positions, keywords, _ = CALLING_METHOD_ARGS[name]
+            else:
+                return []
         else:
             return []
-        positions, keywords = CALLING_ARGS[name]
         if name == "iter" and len(call.args) < 2:
             return []
         out = []
@@ -2039,9 +2059,10 @@ class Facts:
         # those are calls), a builtin (`str`, `str.lower`). The own object
         # (`map(self, ..)`, its `__call__`), what it holds (`self.emit`),
         # parameters, other locals, classes and outside modules' values are
-        # not known.
+        # not known. A value the source says is a builtin value (`repl: str`
+        # handed to `re.sub`) is no callable: calling it runs no code.
         def known_callable(value):
-            if isinstance(value, (ast.Lambda, ast.Constant)):
+            if isinstance(value, (ast.Lambda, ast.Constant)) or receiver_kind(value) == BUILTIN:
                 return True
             chain = dotted_chain(value)
             if chain is None:
