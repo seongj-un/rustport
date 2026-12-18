@@ -452,16 +452,18 @@ fn suggest_leaves_out_functions_no_call_could_cross_into() {
     assert_eq!(near["rank"], 1, "{near}");
 }
 
-/// Methods reached where no static fact looks (Momus's review of PR #90,
-/// issue #92): through a field's field (`self.mid.leaf.touch()`), a local
-/// record (`Leaf(n).touch()`) and an unannotated argument (`x.touch()`);
-/// `Leaf.touch` changes module state and `Leaf.shout` prints, so none of
-/// their callers is a candidate. Two judges: the static facts call a
-/// method name that a class outside the function's classes also defines
-/// unresolved (`Top.never`, which no case runs, shows that judge alone),
-/// and the cases' run adds the calls it saw (`apply(f, x)` calls
-/// `Leaf.touch` through a parameter, which no static fact shows: that
-/// judge alone).
+/// Methods reached past the function's own classes (Momus's review of PR
+/// #90, issue #92): through a field's field (`self.mid.leaf.touch()`), a
+/// local record (`Leaf(n).touch()`) and an unannotated argument
+/// (`x.touch()`); `Leaf.touch` changes module state and `Leaf.shout`
+/// prints, so none of their callers is a candidate. Three judges: the
+/// static facts follow the field annotations to the field's field's class
+/// and call its method (issue #96; `Top.never`, which no case runs, shows
+/// that judge alone), call a method name used on an object nothing
+/// settles unresolved when a class outside the function's classes also
+/// defines it (`Top.never_local`, also never run), and a call of a
+/// parameter is not known (`apply(f, x)`, which the run saw call
+/// `Leaf.touch`).
 #[test]
 fn suggest_follows_methods_through_fields_locals_and_arguments() {
     let dir = tempfile::tempdir().unwrap();
@@ -483,7 +485,8 @@ fn suggest_follows_methods_through_fields_locals_and_arguments() {
         "    def loud(self) -> int:\n        return self.mid.leaf.shout()\n\n",
         "    def logged(self) -> int:\n        return self.mid.leaf.touch()\n\n",
         "    def via_local(self) -> int:\n        return Leaf(self.n).touch()\n\n",
-        "    def never(self) -> int:\n        return self.mid.leaf.touch() + 1\n\n\n",
+        "    def never(self) -> int:\n        return self.mid.leaf.touch() + 1\n\n",
+        "    def never_local(self) -> int:\n        return Leaf(self.n).touch() + 1\n\n\n",
         "def sum_touch(leaves) -> int:\n    t = 0\n    for x in leaves:\n        t += x.touch()\n    return t\n\n\n",
         "def apply(f, x) -> int:\n    return f(x)\n\n\n",
         "def scale(n: int) -> int:\n    return n * 3\n",
@@ -507,12 +510,24 @@ fn suggest_follows_methods_through_fields_locals_and_arguments() {
         !codes(entry(&report, "textcore.py:Leaf.touch")).is_empty(),
         "{report}"
     );
+    // The field's field's class, from the annotations: its method is a
+    // call, whose reason spreads.
+    for (id, callee) in [
+        ("textcore.py:Top.loud", "textcore.py:Leaf.shout"),
+        ("textcore.py:Top.logged", "textcore.py:Leaf.touch"),
+        ("textcore.py:Top.never", "textcore.py:Leaf.touch"),
+    ] {
+        let found = entry(&report, id);
+        assert!(
+            codes(found).contains(&"bundle".to_string()),
+            "{id}: {found}"
+        );
+        assert!(details(found).contains(callee), "{id}: {found}");
+    }
     for id in [
-        "textcore.py:Top.loud",
-        "textcore.py:Top.logged",
         "textcore.py:Top.via_local",
         "textcore.py:sum_touch",
-        "textcore.py:Top.never",
+        "textcore.py:Top.never_local",
     ] {
         let found = entry(&report, id);
         assert!(
@@ -520,20 +535,961 @@ fn suggest_follows_methods_through_fields_locals_and_arguments() {
             "{id}: {found}"
         );
     }
-    // The run's calls alone: `apply` uses no attribute and calls only its
-    // parameter, yet it called `Leaf.touch`, whose reason spreads to it.
+    // `apply` uses no attribute and calls only its parameter: what it
+    // calls is not known statically (`dynamic`, Argus's third review of
+    // PR #97), whatever the run saw it call (`Leaf.touch`, whose reason
+    // was the only one against it before).
     let apply = entry(&report, "textcore.py:apply");
-    assert!(codes(apply).contains(&"bundle".to_string()), "{apply}");
+    assert!(codes(apply).contains(&"dynamic".to_string()), "{apply}");
     assert!(
         !codes(apply).contains(&"method_calls".to_string()),
         "{apply}"
     );
-    assert!(details(apply).contains("textcore.py:Leaf.touch"), "{apply}");
+    assert!(details(apply).contains("f(..)"), "{apply}");
     // A function with nothing against it stays a candidate.
     let scale = entry(&report, "textcore.py:scale");
     assert!(codes(scale).is_empty(), "{scale}");
     let near = entry(&report, "textcore.py:near_pairs");
     assert_eq!(near["rank"], 1, "{near}");
+}
+
+/// Method names a builtin value has too, beside classes that define them
+/// (Momus's review of PR #95, issue #96): `", ".join(parts)`, a local
+/// dict's `.get`, `w.strip()` over `words: list[str]`, `c.items()` of a
+/// local dict, `x.upper()` on an unannotated parameter's items. A class
+/// that is no record (`Router`) defines `get`, `join`, `items`, `strip`
+/// and `upper`, and a record (`Word`) defines `strip`, `get` and `join`
+/// that print. The functions stay candidates: a builtin value's
+/// attributes are no project methods (so `Word`'s own methods using them
+/// do not call its printing ones), and a name a builtin value has, used
+/// on an object nothing settles, is left to the cases' calls. `summary`,
+/// which calls two of them, stays too. A name no builtin value has, used
+/// on an unannotated parameter (`poke`), is still unresolved.
+#[test]
+fn suggest_keeps_functions_using_builtin_method_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("dupfind");
+    for (rel, bytes) in tree(&dupfind()) {
+        let path = project.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+    let core = project.join("src/textcore.py");
+    let mut text = fs::read_to_string(&core).unwrap();
+    text.push_str(concat!(
+        "\n\nfrom dataclasses import dataclass\n\n\n",
+        "class Router:\n",
+        "    def get(self, key):\n        print(\"get\", key)\n        return key\n\n",
+        "    def join(self, other):\n        print(\"join\", other)\n        return other\n\n",
+        "    def items(self):\n        print(\"items\")\n        return []\n\n",
+        "    def strip(self):\n        print(\"strip\")\n        return self\n\n",
+        "    def upper(self):\n        print(\"upper\")\n        return self\n\n",
+        "    def touch(self):\n        print(\"touch\")\n        return 1\n\n\n",
+        "@dataclass\nclass Word:\n    n: int\n\n",
+        "    def strip(self) -> int:\n        print(\"strip\", self.n)\n        return self.n\n\n",
+        "    def get(self) -> int:\n        print(\"get\", self.n)\n        return self.n\n\n",
+        "    def join(self) -> int:\n        print(\"join\", self.n)\n        return self.n\n\n",
+        "    def label(self, parts: list[str]) -> str:\n        return \", \".join(parts)\n\n",
+        "    def trimmed(self, others: list[str]) -> list[str]:\n        return [w.strip() for w in others]\n\n",
+        "    def total_len(self, others: list[str]) -> int:\n        n = 0\n        for w in others:\n            n += len(w.strip())\n        return n\n\n",
+        "    def counted(self, items: list[str]) -> dict[str, int]:\n        seen = {}\n        for w in items:\n            seen[w] = seen.get(w, 0) + 1\n        return seen\n\n",
+        "    def first(self, text: str) -> str:\n        return text.strip()\n\n",
+        "    def numbered(self, others: list[str]) -> list[str]:\n        return [f\"{i}:{w.strip()}\" for i, w in enumerate(others)]\n\n\n",
+        "def tally(words: list[str]) -> dict[str, int]:\n    counts = {}\n    for w in words:\n        counts[w] = counts.get(w, 0) + 1\n    return counts\n\n\n",
+        "def label(parts: list[str]) -> str:\n    return \", \".join(parts)\n\n\n",
+        "def top_pairs(words: list[str]) -> list[tuple[str, int]]:\n    c = {}\n    for w in words:\n        c[w] = c.get(w, 0) + 1\n    return sorted(c.items())\n\n\n",
+        "def cleaned(words: list[str]) -> list[str]:\n    return [w.strip() for w in words]\n\n\n",
+        "def summary(words: list[str]) -> str:\n    return label(sorted(tally(words)))\n\n\n",
+        "def shout_all(lines) -> list[str]:\n    return [x.upper() for x in lines]\n\n\n",
+        "def poke(x) -> int:\n    return x.touch()\n",
+    ));
+    fs::write(&core, text).unwrap();
+    let handlers = project.join("src/handlers.py");
+    let text = fs::read_to_string(&handlers)
+        .unwrap()
+        .replace(
+            "from textcore import fingerprint, group_pairs, near_pairs",
+            "from textcore import Word, cleaned, fingerprint, group_pairs, label, near_pairs, shout_all, summary, tally, top_pairs",
+        )
+        .replace(
+            "    max_distance = int(request.param(\"max\", \"2\"))\n",
+            concat!(
+                "    w = Word(1)\n    w.label([\"a\", \"b\"])\n    w.trimmed([\" a \"])\n    w.total_len([\" a \"])\n",
+                "    w.counted([\"a\", \"a\"])\n    w.first(\" x \")\n    w.numbered([\"a\"])\n",
+                "    tally([\"a\", \"b\", \"a\"])\n    label([\"a\"])\n    top_pairs([\"a\", \"b\"])\n",
+                "    cleaned([\" a \"])\n    summary([\"b\", \"a\"])\n    shout_all([\"a\"])\n",
+                "    max_distance = int(request.param(\"max\", \"2\"))\n",
+            ),
+        );
+    assert!(text.contains("shout_all([\"a\"])"));
+    fs::write(&handlers, text).unwrap();
+    let report = suggest(&project, false, dir.path());
+    for id in [
+        "textcore.py:Word.label",
+        "textcore.py:Word.trimmed",
+        "textcore.py:Word.total_len",
+        "textcore.py:Word.counted",
+        "textcore.py:Word.first",
+        "textcore.py:Word.numbered",
+        "textcore.py:tally",
+        "textcore.py:label",
+        "textcore.py:top_pairs",
+        "textcore.py:cleaned",
+        "textcore.py:summary",
+        "textcore.py:shout_all",
+    ] {
+        let found = entry(&report, id);
+        assert!(codes(found).is_empty(), "{id}: {found}");
+    }
+    assert!(!codes(entry(&report, "textcore.py:Word.strip")).is_empty());
+    let poke = entry(&report, "textcore.py:poke");
+    assert!(codes(poke).contains(&"method_calls".to_string()), "{poke}");
+    let near = entry(&report, "textcore.py:near_pairs");
+    assert_eq!(near["rank"], 1, "{near}");
+}
+
+/// A Python sample at `dir/name` with the `(file, text)` sources (run
+/// through `main.py`) and one case per `(name, args)`.
+fn py_sample(dir: &Path, name: &str, files: &[(&str, &str)], cases: &[(&str, &str)]) -> PathBuf {
+    let sample = dir.join(name);
+    write(
+        &sample.join("sample.toml"),
+        &format!(
+            "name = \"{name}\"\nlang = \"python\"\ndescription = \"test\"\n\n[original]\nrun = [\"python3\", \"-B\", \"{{src}}/main.py\"]\n\n[rust]\nbin = \"{name}\"\n"
+        ),
+    );
+    for (file, text) in files {
+        write(&sample.join("src").join(file), text);
+    }
+    for (case, args) in cases {
+        write(
+            &sample.join(format!("cases/{case}/case.toml")),
+            &format!("args = {args}\n"),
+        );
+    }
+    sample
+}
+
+/// A method name a builtin value has, used on an object no static fact
+/// settles, is judged at each call by what the cases called there (PR #97
+/// review): a call the cases never reached is left out when a project
+/// method of that name has an effect (`price`: `STORE.get` in a branch
+/// the case does not take; `rare_lookup`: `d.get` likewise), one reached
+/// stays when it called the builtin (`lookup` with a dict, `Store.get`
+/// printing beside it) and goes with the method's reasons when it called
+/// that (`priced`). An effect through a function the method calls counts
+/// (`listing`). `start`, `release` and `close` are no builtin container's
+/// names: unresolved as before (`boot`, `unlock`, `shut`). A name no
+/// method with an effect has stays (`quiet`), and so does a name on a
+/// comprehension's builtin loop value (`grid`).
+#[test]
+fn suggest_judges_builtin_method_names_at_each_call_site() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = concat!(
+        "class Store:\n",
+        "    def get(self, k):\n        print(\"get\", k)\n        return k\n\n",
+        "    def start(self):\n        print(\"start\")\n        return 1\n\n",
+        "    def release(self):\n        print(\"release\")\n        return 2\n\n",
+        "    def close(self):\n        print(\"close\")\n        return 3\n\n",
+        "    def count(self, x):\n        return 0\n\n",
+        "    def items(self):\n        return log()\n\n\n",
+        "def log():\n    print(\"log\")\n    return []\n\n\n",
+        "STORE = Store()\n\n\n",
+        "def store():\n    return STORE\n",
+    );
+    let main = concat!(
+        "import sys\n\nfrom calc import boot, grid, listing, lookup, price, priced, quiet, rare_lookup, shut, unlock\n\n",
+        "if __name__ == \"__main__\":\n    n = int(sys.argv[1])\n",
+        "    print(price(n), boot(n), unlock(n), shut(n), priced(n), lookup(\"a\"), rare_lookup(\"a\", False), quiet(n))\n",
+        "    print(listing(n), grid([{\"a\": 1}], [\"a\"], False))\n",
+    );
+    let sample = py_sample(
+        dir.path(),
+        "blind",
+        &[
+            ("store.py", store),
+            ("main.py", main),
+            (
+                "calc.py",
+                concat!(
+                    "from store import STORE, store\n\n\n",
+                    "def price(n: int) -> int:\n    if n > 100:\n        return STORE.get(n)\n    return n\n\n\n",
+                    "def boot(n: int) -> int:\n    if n < 0:\n        return store().start()\n    return n\n\n\n",
+                    "def unlock(n: int) -> int:\n    s = store()\n    if n > 100:\n        return s.release()\n    return n\n\n\n",
+                    "def shut(n: int) -> int:\n    s = store()\n    if n > 100:\n        return s.close()\n    return n\n\n\n",
+                    "def priced(n: int) -> int:\n    return STORE.get(n)\n\n\n",
+                    "def table():\n    return {\"a\": 1}\n\n\n",
+                    "def items():\n    return [1]\n\n\n",
+                    "def lookup(k: str) -> int:\n    d = table()\n    return d.get(k, 0)\n\n\n",
+                    "def rare_lookup(k: str, rare: bool) -> int:\n    d = table()\n    if rare:\n        return d.get(k, 0)\n    return 0\n\n\n",
+                    "def quiet(n: int) -> int:\n    xs = items()\n    if n > 100:\n        return xs.count(1)\n    return 0\n\n\n",
+                    "def listing(n: int) -> int:\n    if n > 100:\n        return len(store().items())\n    return n\n\n\n",
+                    "def grid(rows: list[dict[str, int]], keys: list[str], rare: bool) -> list[list[int]]:\n",
+                    "    if rare:\n        return [[r.get(k, 0) for k in keys] for r in rows]\n    return []\n",
+                ),
+            ),
+        ],
+        &[("plain", "[\"3\"]")],
+    );
+    let report = suggest(&sample, false, dir.path());
+    // `listing`: `Store.items` has its effect through `log`.
+    for (id, name) in [
+        ("price", "get"),
+        ("rare_lookup", "get"),
+        ("listing", "items"),
+    ] {
+        let e = entry(&report, &format!("calc.py:{id}"));
+        assert_eq!(codes(e), ["method_calls"], "{id}: {e}");
+        assert!(
+            details(e).contains("케이스가 지나지 않은 호출")
+                && details(e).contains(&format!(".{name}()")),
+            "{id}: {e}"
+        );
+    }
+    // Counted statically, not as a call the cases did not reach.
+    for id in ["boot", "unlock", "shut"] {
+        let e = entry(&report, &format!("calc.py:{id}"));
+        assert!(codes(e).contains(&"method_calls".to_string()), "{id}: {e}");
+        assert!(
+            !details(e).contains("케이스가 지나지 않은 호출"),
+            "{id}: {e}"
+        );
+    }
+    let priced = entry(&report, "calc.py:priced");
+    assert!(codes(priced).contains(&"bundle".to_string()), "{priced}");
+    // `grid`: `r` is bound by the outer comprehension over a hinted
+    // `list[dict[str, int]]`, also inside the inner one.
+    for id in ["lookup", "quiet", "grid"] {
+        let e = entry(&report, &format!("calc.py:{id}"));
+        assert!(codes(e).is_empty(), "{id}: {e}");
+    }
+}
+
+/// `suggest` judging call sites on worst shapes of 2000 and 4000 (4000
+/// must take less than four times 2000 plus a second): n functions each
+/// with a `.get` call on a module object in a branch the case does not
+/// take (left out: `Store.get` prints) and one on a dict argument it
+/// takes, and n more with only the taken one (kept). The recording run
+/// writes every call site once, the facts list each function's uses and
+/// suggest looks each up.
+#[test]
+fn suggest_judges_call_sites_of_2000_in_time() {
+    let mut took = Vec::new();
+    for n in [2000usize, 4000] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = "class Store:\n    def get(self, k):\n        print(k)\n        return k\n\n\nSTORE = Store()\n";
+        let mut calc = String::from("from store import STORE\n\n\n");
+        for i in 0..n {
+            calc.push_str(&format!(
+                "def f{i}(n: int, d) -> int:\n    if n < 0:\n        return STORE.get(n)\n    return d.get(n, {i})\n\n\n"
+            ));
+            calc.push_str(&format!(
+                "def g{i}(n: int, d) -> int:\n    return d.get(n, {i})\n\n\n"
+            ));
+        }
+        calc.push_str(&format!(
+            "ALL = [{}]\n",
+            (0..n)
+                .flat_map(|i| [format!("f{i}"), format!("g{i}")])
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+        let main = "from calc import ALL\n\nif __name__ == \"__main__\":\n    t = 0\n    for f in ALL:\n        t += f(1, {1: 2})\n    print(t)\n";
+        let sample = py_sample(
+            dir.path(),
+            "sites",
+            &[("store.py", store), ("calc.py", &calc), ("main.py", main)],
+            &[("plain", "[]")],
+        );
+        let mut fastest = f64::MAX;
+        for _ in 0..2 {
+            let started = Instant::now();
+            let report = suggest(&sample, false, dir.path());
+            let elapsed = started.elapsed().as_secs_f64();
+            let excluded = report["excluded"].as_array().unwrap();
+            let left_out = excluded
+                .iter()
+                .filter(|e| {
+                    e["id"].as_str().unwrap().starts_with("calc.py:f")
+                        && details(e).contains("케이스가 지나지 않은 호출")
+                })
+                .count();
+            assert_eq!(left_out, n, "{n}");
+            let kept = report["candidates"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|e| e["id"].as_str().unwrap().starts_with("calc.py:g"))
+                .count();
+            assert_eq!(kept, n, "{n}");
+            fastest = fastest.min(elapsed);
+        }
+        took.push(fastest);
+    }
+    assert!(
+        took[1] < 4.0 * took[0] + 1.0,
+        "n=2000 {:.2}s, n=4000 {:.2}s",
+        took[0],
+        took[1]
+    );
+}
+
+/// What a method does counts as an effect unless its own reasons and its
+/// callees' say only that it cannot cross the boundary (Argus's second
+/// review of PR #97): `A3.index` does nothing in its body, but its project
+/// decorator appends to a module list, which the facts do not read
+/// (`unsupported`), so `p3`'s call in a branch the case does not take is
+/// left out, as `p0`'s `.clear()` on `A0`, whose body changes its own
+/// object. `A1.count` only adds: `p1` stays.
+#[test]
+fn suggest_counts_what_it_cannot_read_in_a_method_as_an_effect() {
+    let dir = tempfile::tempdir().unwrap();
+    let m3 = concat!(
+        "from dataclasses import dataclass\n\nLOG = []\n\n\n",
+        "def logged(f):\n    def wrap(*args):\n        LOG.append(f.__name__)\n        return f(*args)\n    return wrap\n\n\n",
+        "@dataclass\nclass A3:\n    base: int\n\n    @logged\n    def index(self, k: int) -> int:\n        return self.base + k\n\n\n",
+        "@dataclass\nclass A0:\n    items: list[int]\n\n    def clear(self) -> int:\n        self.items.clear()\n        return 0\n\n\n",
+        "@dataclass\nclass A1:\n    base: int\n\n    def count(self, k: int) -> int:\n        return self.base + k\n\n\n",
+        "def p3(t, k: int, rare: bool) -> int:\n    if rare:\n        return t.index(k)\n    return k\n\n\n",
+        "def p0(t, rare: bool) -> int:\n    if rare:\n        return t.clear()\n    return 0\n\n\n",
+        "def p1(t, k: int, rare: bool) -> int:\n    if rare:\n        return t.count(k)\n    return k\n",
+    );
+    let main = concat!(
+        "import sys\n\nfrom m3 import LOG, A0, A1, A3, p0, p1, p3\n\n",
+        "if __name__ == \"__main__\":\n    rare = len(sys.argv) > 1\n",
+        "    print(p3(A3(1), 2, rare), p0(A0([1]), rare), p1(A1(1), 2, rare), len(LOG))\n",
+    );
+    let sample = py_sample(
+        dir.path(),
+        "m3",
+        &[("m3.py", m3), ("main.py", main)],
+        &[("plain", "[]")],
+    );
+    let report = suggest(&sample, false, dir.path());
+    assert!(
+        codes(entry(&report, "m3.py:A3.index")).contains(&"unsupported".to_string()),
+        "{report}"
+    );
+    for (id, name) in [("p3", "index"), ("p0", "clear")] {
+        let e = entry(&report, &format!("m3.py:{id}"));
+        assert!(codes(e).contains(&"method_calls".to_string()), "{id}: {e}");
+        assert!(
+            details(e).contains("케이스가 지나지 않은 호출")
+                && details(e).contains(&format!(".{name}()")),
+            "{id}: {e}"
+        );
+    }
+    let p1 = entry(&report, "m3.py:p1");
+    assert!(codes(p1).is_empty(), "{p1}");
+}
+
+/// A method put on a project class from outside its body at module level
+/// (`setattr(A6, "get", log_get)`, `A7.index = log_get`; Argus's second
+/// review of PR #97) is one of that name whose effects are not known: a
+/// call of the name in a branch the case does not take is left out (`p6`,
+/// `p7`), and so is one on an object of that class (`p8`, statically). A
+/// literal put on a class is no method (`A8.LIMIT`), and a name no class
+/// has stays (`p9`).
+#[test]
+fn suggest_counts_methods_put_on_a_class_from_outside() {
+    let dir = tempfile::tempdir().unwrap();
+    let m6 = concat!(
+        "from dataclasses import dataclass\n\n\n",
+        "def log_get(self, k):\n    print(\"get\", k)\n    return k\n\n\n",
+        "@dataclass\nclass A6:\n    base: int\n\n\n",
+        "@dataclass\nclass A7:\n    base: int\n\n\n",
+        "@dataclass\nclass A8:\n    base: int\n\n\n",
+        "setattr(A6, \"get\", log_get)\nA7.index = log_get\nA8.LIMIT = 3\n\n\n",
+        "def p6(t, k: int, rare: bool) -> int:\n    if rare:\n        return t.get(k)\n    return k\n\n\n",
+        "def p7(t, k: int, rare: bool) -> int:\n    if rare:\n        return t.index(k)\n    return k\n\n\n",
+        "def p8(t: A7, k: int) -> int:\n    if k < 0:\n        return t.index(k)\n    return k\n\n\n",
+        "def p9(t, k: int, rare: bool) -> int:\n    if rare:\n        return t.count(k)\n    return k\n",
+    );
+    let main = concat!(
+        "import sys\n\nfrom m6 import A6, A7, p6, p7, p8, p9\n\n",
+        "if __name__ == \"__main__\":\n    rare = len(sys.argv) > 1\n",
+        "    print(p6(A6(1), 2, rare), p7(A7(1), 2, rare), p8(A7(1), 2), p9([1, 2], 2, rare))\n",
+    );
+    let sample = py_sample(
+        dir.path(),
+        "m6",
+        &[("m6.py", m6), ("main.py", main)],
+        &[("plain", "[]")],
+    );
+    let facts =
+        rustport::partial::read_facts(&sample.join("src")).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(facts.attached_methods, ["get", "index"]);
+    let report = suggest(&sample, false, dir.path());
+    for (id, name) in [("p6", "get"), ("p7", "index")] {
+        let e = entry(&report, &format!("m6.py:{id}"));
+        assert!(codes(e).contains(&"method_calls".to_string()), "{id}: {e}");
+        assert!(
+            details(e).contains("케이스가 지나지 않은 호출")
+                && details(e).contains(&format!(".{name}()")),
+            "{id}: {e}"
+        );
+    }
+    let p8 = entry(&report, "m6.py:p8");
+    assert!(codes(p8).contains(&"method_calls".to_string()), "{p8}");
+    let p9 = entry(&report, "m6.py:p9");
+    assert!(codes(p9).is_empty(), "{p9}");
+}
+
+/// What a method does behind a reason that only says how it crosses the
+/// boundary counts as an effect (Argus's third review of PR #97: `q7`, `q8`
+/// and `q9` stayed candidates though their calls in a branch the case does
+/// not take run a method that appends to a module list or prints). A
+/// method naming a class that is no record (`A9.startswith` makes
+/// `Tally`, whose constructor appends) has an effect; so has one calling
+/// what no static fact settles (`A10.split` calls its parameter `out`,
+/// whose default is `print`; `A11.rsplit` the same through `SINK =
+/// print`), and a method calling what its object holds (`Store.count`
+/// calls `self.sink`, which its constructor bound to `print` and no method
+/// is), even on a list argument (`q10`). Making an error class runs its hooks and those
+/// of its project bases (`A12.title` raises `Sub`, whose base `Boom`
+/// appends in `__init__`: `q11`). A class that is no record is an effect
+/// by itself, also when no project hook shows what making it runs
+/// (`Worker` derives from `threading.Thread`: `q12`), and so is an error
+/// class whose bases are too many to walk (`q13`). Controls stay: a record method calling
+/// a helper and a lambda it defines, a class method making its own record
+/// (`cls(x)`) and a default string (`c1`), one whose only reason is its
+/// unhinted parameter (`c2`), and one raising an error class with no
+/// hook (`c3`).
+#[test]
+fn suggest_counts_effects_behind_a_constructor_or_a_called_parameter() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut m9 = String::from(concat!(
+        "import logging\nimport threading\nfrom dataclasses import dataclass\n\nTALLY = []\nSINK = print\n\n\n",
+        "class Worker(threading.Thread):\n    pass\n\n\n",
+        "@dataclass\nclass A13:\n    base: int\n\n    def find(self, k):\n        Worker()\n        return self.base + k\n\n\n",
+        "class Tally:\n    def __init__(self):\n        TALLY.append(1)\n\n\n",
+        "@dataclass\nclass A9:\n    base: int\n\n    def startswith(self, k):\n        Tally()\n        return self.base + k\n\n\n",
+        "@dataclass\nclass A10:\n    base: int\n\n    def split(self, k, out=print):\n        out(k)\n        return self.base\n\n\n",
+        "@dataclass\nclass A11:\n    base: int\n\n    def rsplit(self, k, out=SINK):\n        out(k)\n        return self.base\n\n\n",
+        "class Store:\n    def __init__(self):\n        self.sink = print\n        self.log = logging.getLogger(\"m9\")\n        self.cache = {}\n\n",
+        "    def count(self, k):\n        self.sink(k)\n        return k\n\n",
+        "    def lookup(self, k):\n        self.log.info(k)\n        return self.cache.get(k, 0) + len(self.cache.items())\n\n\n",
+        "@dataclass\nclass P:\n    x: int\n\n    @classmethod\n    def make(cls, x: int) -> \"P\":\n        return cls(x)\n\n\n",
+        "class Boom(Exception):\n    def __init__(self, k):\n        TALLY.append(k)\n        super().__init__(k)\n\n\n",
+        "class Sub(Boom):\n    pass\n\n\nclass Quiet(Exception):\n    pass\n\n\n",
+        "@dataclass\nclass A12:\n    base: int\n\n    def title(self, k):\n        if k < 0:\n            raise Sub(k)\n        return self.base + k\n\n",
+        "    def upper(self, k):\n        if k < 0:\n            raise Quiet(k)\n        return self.base + k\n\n\n",
+        "@dataclass\nclass B1:\n    base: int\n\n",
+        "    def strip(self, k, sep=\",\"):\n        def inner(v):\n            return v + 1\n        twice = lambda v: v * 2\n        return inner(k) + twice(k) + len(sep) + P.make(k).x\n\n",
+        "    def lower(self, k):\n        return self.base + k\n\n\n",
+        "def q7(t, k: int, rare: bool) -> int:\n    if rare:\n        return t.startswith(k)\n    return k\n\n\n",
+        "def q8(t, k: int, rare: bool) -> int:\n    if rare:\n        return t.split(k)\n    return k\n\n\n",
+        "def q9(t, k: int, rare: bool) -> int:\n    if rare:\n        return t.rsplit(k)\n    return k\n\n\n",
+        "def q10(t, k: int, rare: bool) -> int:\n    if rare:\n        return t.count(k)\n    return k\n\n\n",
+        "def c1(t, k: int, rare: bool) -> int:\n    if rare:\n        return t.strip(k)\n    return k\n\n\n",
+        "def c2(t, k: int, rare: bool) -> int:\n    if rare:\n        return t.lower(k)\n    return k\n\n\n",
+        "def q11(t, k: int, rare: bool) -> int:\n    if rare:\n        return t.title(k)\n    return k\n\n\n",
+        "def c3(t, k: int, rare: bool) -> int:\n    if rare:\n        return t.upper(k)\n    return k\n\n\n",
+        "def q12(t, k: int, rare: bool) -> int:\n    if rare:\n        return t.find(k)\n    return k\n\n\n",
+        "def q13(t, k: int, rare: bool) -> int:\n    if rare:\n        return t.rfind(k)\n    return k\n\n\n",
+    ));
+    // Error classes deriving one from another past the bases walked (64).
+    m9.push_str("class D0(Exception):\n    pass\n\n\n");
+    for i in 1..=65 {
+        m9.push_str(&format!("class D{i}(D{}):\n    pass\n\n\n", i - 1));
+    }
+    m9.push_str(
+        "@dataclass\nclass A14:\n    base: int\n\n    def rfind(self, k):\n        if k < 0:\n            raise D65(k)\n        return self.base + k\n",
+    );
+    let main = concat!(
+        "import sys\n\nfrom m9 import A9, A10, A11, A12, A13, A14, B1, q7, q8, q9, q10, q11, q12, q13, c1, c2, c3\n\n",
+        "if __name__ == \"__main__\":\n    rare = len(sys.argv) > 1\n",
+        "    print(q7(A9(1), 2, rare), q8(A10(1), 2, rare), q9(A11(1), 2, rare))\n",
+        "    print(q10([1, 2], 2, rare), c1(B1(1), 2, rare), c2(B1(1), 2, rare))\n",
+        "    print(q11(A12(1), 2, rare), c3(A12(1), 2, rare), q12(A13(1), 2, rare), q13(A14(1), 2, rare))\n",
+    );
+    let sample = py_sample(
+        dir.path(),
+        "m9",
+        &[("m9.py", m9.as_str()), ("main.py", main)],
+        &[("plain", "[]")],
+    );
+    let facts =
+        rustport::partial::read_facts(&sample.join("src")).unwrap_or_else(|e| panic!("{e:?}"));
+    let function = |id: &str| {
+        facts
+            .functions
+            .iter()
+            .find(|f| f.id == id)
+            .unwrap_or_else(|| panic!("{id}"))
+    };
+    for id in ["m9.py:A10.split", "m9.py:A11.rsplit"] {
+        let f = function(id);
+        let unknown: Vec<&str> = f.unknown_calls.iter().map(|(_, c)| c.as_str()).collect();
+        assert_eq!(unknown, ["out"], "{id}: {f:?}");
+        assert!(f.builtins.contains(&"print".to_string()), "{id}: {f:?}");
+    }
+    let count = function("m9.py:Store.count");
+    let unknown: Vec<&str> = count
+        .unknown_calls
+        .iter()
+        .map(|(_, c)| c.as_str())
+        .collect();
+    assert_eq!(unknown, ["self.sink"], "{count:?}");
+    // A field no annotation settles: a name only it may have is not known;
+    // a builtin value's (`get`, `items`) is judged as a method name.
+    let lookup = function("m9.py:Store.lookup");
+    let unknown: Vec<&str> = lookup
+        .unknown_calls
+        .iter()
+        .map(|(_, c)| c.as_str())
+        .collect();
+    assert_eq!(unknown, ["self.log.info"], "{lookup:?}");
+    let strip = function("m9.py:B1.strip");
+    assert!(strip.unknown_calls.is_empty(), "{strip:?}");
+    assert!(
+        strip.calls.contains(&"m9.py:P.make".to_string()),
+        "{strip:?}"
+    );
+    let make = function("m9.py:P.make");
+    assert!(make.unknown_calls.is_empty(), "{make:?}");
+    assert_eq!(make.classes, ["m9.py:P"]);
+    assert!(make.makes.is_empty(), "{make:?}");
+    assert_eq!(
+        function("m9.py:A9.startswith").makes,
+        ["m9.py:Tally.__init__"]
+    );
+    assert_eq!(function("m9.py:A12.title").makes, ["m9.py:Boom.__init__"]);
+    assert!(function("m9.py:A12.upper").makes.is_empty());
+    // A base outside the project adds no hook; too many bases, `*`.
+    assert!(function("m9.py:A13.find").makes.is_empty());
+    assert_eq!(function("m9.py:A14.rfind").makes, ["*"]);
+    let report = suggest(&sample, false, dir.path());
+    assert!(
+        codes(entry(&report, "m9.py:A9.startswith")).contains(&"project_class".to_string()),
+        "{report}"
+    );
+    for id in ["A10.split", "A11.rsplit"] {
+        let e = entry(&report, &format!("m9.py:{id}"));
+        assert!(codes(e).contains(&"dynamic".to_string()), "{id}: {e}");
+        assert!(codes(e).contains(&"io".to_string()), "{id}: {e}");
+    }
+    for (id, name) in [
+        ("q7", "startswith"),
+        ("q8", "split"),
+        ("q9", "rsplit"),
+        ("q10", "count"),
+        ("q11", "title"),
+        ("q12", "find"),
+        ("q13", "rfind"),
+    ] {
+        let e = entry(&report, &format!("m9.py:{id}"));
+        assert!(codes(e).contains(&"method_calls".to_string()), "{id}: {e}");
+        assert!(
+            details(e).contains("케이스가 지나지 않은 호출")
+                && details(e).contains(&format!(".{name}()")),
+            "{id}: {e}"
+        );
+    }
+    for id in ["c1", "c2", "c3"] {
+        let e = entry(&report, &format!("m9.py:{id}"));
+        assert!(codes(e).is_empty(), "{id}: {e}");
+    }
+}
+
+/// Argus's fourth review of PR #97 (probes shapes5, shapes6): a method
+/// whose effect goes through a module-level name it calls (`MakeT()`,
+/// `HOOK(k)`, `EMIT2(k)`), through what it hands to a builtin that calls
+/// it (`map(self, ..)`, `map(self.EMIT, ..)`, `map(self.emit, ..)`) or
+/// through a value in its class body (`d = Desc()`) has an effect, so the
+/// functions calling it by a builtin's method name on a branch the cases
+/// never take are left out. Controls: module-level names holding project
+/// functions, project functions, own methods and builtins handed to
+/// builtins, and class bodies of fields, constants and docstrings only.
+#[test]
+fn suggest_counts_effects_behind_module_names_passed_values_and_class_bodies() {
+    let dir = tempfile::tempdir().unwrap();
+    let m10 = concat!(
+        "from dataclasses import dataclass, field\n\nTALLY = []\n\n\n",
+        "def _pure(x):\n    return x\n\n\nPICK = _pure\nALIAS = PICK\n\n\n",
+        "class Tally:\n    def __init__(self):\n        TALLY.append(1)\n\n\nMakeT = Tally\n\n\n",
+        "class Desc:\n    def __get__(self, obj, owner):\n        TALLY.append(1)\n        return 1\n\n\n",
+        "class Hook:\n    def __call__(self, k):\n        TALLY.append(k)\n        return k\n\n\n",
+        "HOOK = Hook()\nEMIT2 = lambda k: TALLY.append(k)  # noqa: E731\n\n\n",
+        "@dataclass\nclass B3:\n    base: int\n    EMIT = print\n\n",
+        "    def rsplit(self, k):\n        list(map(self.EMIT, [k]))\n        return self.base\n\n\n",
+        "@dataclass\nclass B4:\n    base: int\n\n    def index(self, k):\n        MakeT()\n        return self.base + k\n\n\n",
+        "@dataclass\nclass B5:\n    base: int\n    d = Desc()\n\n    def count(self, k):\n        return self.d + k\n\n\n",
+        "@dataclass\nclass B7:\n    base: int\n\n    def __call__(self, k):\n        TALLY.append(k)\n        return k\n\n",
+        "    def upper(self, k):\n        return list(map(self, [k]))[0]\n\n\n",
+        "class C12:\n    def __init__(self, base):\n        self.base = base\n        self.emit = print\n\n",
+        "    def splitlines(self, k):\n        list(map(self.emit, [k]))\n        return self.base\n\n\n",
+        "@dataclass\nclass B14:\n    base: int\n\n    def expandtabs(self, k):\n        HOOK(k)\n        return self.base\n\n\n",
+        "@dataclass\nclass B15:\n    base: int\n\n    def center(self, k):\n        EMIT2(k)\n        return self.base\n\n\n",
+        "@dataclass\nclass R1:\n    \"\"\"No effect.\"\"\"\n\n    base: int\n    extra: int = field(default=0)\n    LIMIT = 3\n\n",
+        "    def helper(self, v):\n        return v + self.LIMIT\n\n",
+        "    def strip(self, k):\n        total = PICK(k) + ALIAS(k) + sorted([k], key=_pure)[0] + len(max([str(k)], key=len))\n",
+        "        total += sum(map(int, [k])) + list(map(lambda v: v, [k]))[0] + list(map(self.helper, [k]))[0]\n",
+        "        return total + self.base + self.extra + list(map(PICK, [k]))[0]\n\n\n",
+        "@dataclass\nclass R2:\n    base: int\n    SCALE = 2 * 3\n    NAMES = (\"a\", \"b\")\n\n",
+        "    def lower(self, k):\n        return self.base * self.SCALE + len(self.NAMES) + k\n\n\n",
+        "def q12(t, k: int, rare: bool) -> int:\n    if rare:\n        return t.rsplit(k)\n    return k\n\n\n",
+        "def q13(t, k: int, rare: bool) -> int:\n    if rare:\n        return t.index(k)\n    return k\n\n\n",
+        "def q14(t, k: int, rare: bool) -> int:\n    if rare:\n        return t.count(k)\n    return k\n\n\n",
+        "def q16(t, k: int, rare: bool) -> int:\n    if rare:\n        return t.upper(k)\n    return k\n\n\n",
+        "def q21(t, k: int, rare: bool) -> int:\n    if rare:\n        return t.splitlines(k)\n    return k\n\n\n",
+        "def q23(t, k: int, rare: bool) -> int:\n    if rare:\n        return t.expandtabs(k)\n    return k\n\n\n",
+        "def q24(t, k: int, rare: bool) -> int:\n    if rare:\n        return t.center(k)\n    return k\n\n\n",
+        "def c1(t, k: int, rare: bool) -> int:\n    if rare:\n        return t.strip(k)\n    return k\n\n\n",
+        "def c2(t, k: int, rare: bool) -> int:\n    if rare:\n        return t.lower(k)\n    return k\n\n\n",
+        "class G1:\n    def __init__(self):\n        self.emit = print\n\n",
+        "    def lstrip(self, k):\n        import re\n        return re.sub(\"a\", self.emit, str(k))\n\n\n",
+        "def q25(t, k: int, rare: bool) -> int:\n    if rare:\n        return t.lstrip(k)\n    return k\n\n\n",
+        "def enc(x, f, p, s, t: str):\n    import json\n    import re\n    a = json.dumps(x, default=f)\n",
+        "    b = json.dumps(x, default=str)\n    c = re.sub(\"a\", f, s)\n    d = p.sub(f, s)\n",
+        "    e = p.sub(s) + re.sub(\"a\", t, s)\n    return a + b + c + d + e\n",
+    );
+    // `R2` keeps a class-level value the boundary does not take (`SCALE`),
+    // so `c2` gets a record that crosses it; its call is still judged by
+    // the project methods named `lower`.
+    let main = concat!(
+        "import sys\n\nfrom m10 import B4, B7, B14, B15, R1, q12, q13, q14, q16, q21, q23, q24, q25, c1, c2\n\n",
+        "if __name__ == \"__main__\":\n    rare = len(sys.argv) > 1\n",
+        "    print(q12(B4(1), 2, rare), q13(B4(1), 2, rare), q14(B4(1), 2, rare), q16(B7(1), 2, rare))\n",
+        "    print(q21(B4(1), 2, rare), q23(B14(1), 2, rare), q24(B15(1), 2, rare), q25(B4(1), 2, rare))\n",
+        "    print(c1(R1(1), 2, rare), c2(B4(1), 2, rare))\n",
+    );
+    let sample = py_sample(
+        dir.path(),
+        "m10",
+        &[("m10.py", m10), ("main.py", main)],
+        &[("plain", "[]")],
+    );
+    let facts =
+        rustport::partial::read_facts(&sample.join("src")).unwrap_or_else(|e| panic!("{e:?}"));
+    let function = |id: &str| {
+        facts
+            .functions
+            .iter()
+            .find(|f| f.id == id)
+            .unwrap_or_else(|| panic!("{id}"))
+    };
+    let unknown = |id: &str| -> Vec<String> {
+        function(id)
+            .unknown_calls
+            .iter()
+            .map(|(_, c)| c.clone())
+            .collect()
+    };
+    let values = |id: &str| -> Vec<String> {
+        function(id)
+            .class_values
+            .iter()
+            .map(|(_, c)| c.clone())
+            .collect()
+    };
+    for (id, callee) in [
+        ("B3.rsplit", "self.EMIT"),
+        ("B4.index", "MakeT"),
+        ("B7.upper", "self"),
+        ("C12.splitlines", "self.emit"),
+        ("B14.expandtabs", "HOOK"),
+        ("B15.center", "EMIT2"),
+        ("G1.lstrip", "self.emit"),
+    ] {
+        assert_eq!(unknown(&format!("m10.py:{id}")), [callee], "{id}");
+    }
+    // `json.dumps(default=f)`, `re.sub("a", f, s)` and a pattern's
+    // `p.sub(f, s)` call `f`; `default=str`, `p.sub(s)` and a `str`
+    // handed as `repl` call nothing.
+    let lines: Vec<u32> = function("m10.py:enc")
+        .unknown_calls
+        .iter()
+        .map(|(line, c)| {
+            assert_eq!(c, "f");
+            *line
+        })
+        .collect();
+    assert_eq!(lines, [205, 207, 208]);
+    assert_eq!(values("m10.py:B3.rsplit"), ["m10.py:B3.EMIT"]);
+    assert_eq!(values("m10.py:B5.count"), ["m10.py:B5.d"]);
+    assert!(unknown("m10.py:B5.count").is_empty());
+    for id in ["m10.py:R1.strip", "m10.py:R2.lower", "m10.py:B4.index"] {
+        assert!(values(id).is_empty(), "{id}: {:?}", function(id));
+    }
+    let strip = function("m10.py:R1.strip");
+    assert!(strip.unknown_calls.is_empty(), "{strip:?}");
+    for callee in ["m10.py:_pure", "m10.py:R1.helper"] {
+        assert!(strip.calls.contains(&callee.to_string()), "{strip:?}");
+    }
+    let report = suggest(&sample, false, dir.path());
+    let count = entry(&report, "m10.py:B5.count");
+    assert!(codes(count).contains(&"dynamic".to_string()), "{count}");
+    assert!(details(count).contains("m10.py:B5.d (60행)"), "{count}");
+    for (id, name) in [
+        ("q12", "rsplit"),
+        ("q13", "index"),
+        ("q14", "count"),
+        ("q16", "upper"),
+        ("q21", "splitlines"),
+        ("q23", "expandtabs"),
+        ("q24", "center"),
+        ("q25", "lstrip"),
+    ] {
+        let e = entry(&report, &format!("m10.py:{id}"));
+        assert!(codes(e).contains(&"method_calls".to_string()), "{id}: {e}");
+        assert!(
+            details(e).contains("케이스가 지나지 않은 호출")
+                && details(e).contains(&format!(".{name}()")),
+            "{id}: {e}"
+        );
+    }
+    for id in ["c1", "c2"] {
+        let e = entry(&report, &format!("m10.py:{id}"));
+        assert!(codes(e).is_empty(), "{id}: {e}");
+    }
+    for id in ["R1.strip", "R2.lower"] {
+        let e = entry(&report, &format!("m10.py:{id}"));
+        assert!(!codes(e).contains(&"dynamic".to_string()), "{id}: {e}");
+    }
+}
+
+/// A function reading a module-level name uses what made it (Momus's
+/// second review of PR #97: `LOG.warning(..)` on `LOG =
+/// logging.getLogger(..)`, in a branch the case does not take, left
+/// `warn` first): logging is I/O (`warn`, through another name `alias`,
+/// imported into another module `note`), a project function's call is in
+/// the bundle (`conf`: `build` prints), a callee nothing settles leaves
+/// it out (`shout`), and a pure module's object stays (`words`), as does
+/// a tuple whose items a comprehension made from a literal's (`cols`:
+/// `c.strip()` is a method of an item, not an unknown callee).
+#[test]
+fn suggest_counts_what_made_a_module_level_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let logs = concat!(
+        "import logging\nimport re\n\n",
+        "LOG = logging.getLogger(\"gaps\")\nWORD = re.compile(r\"\\w+\")\nSHOUT = (lambda: print)()\nALIAS = LOG\n",
+        "COLS = tuple(c.strip() for c in \"a, b\".split(\",\"))\n\n\n",
+        "def cols(k: int) -> int:\n    return len(COLS) + k\n\n\n",
+        "def build():\n    print(\"build\")\n    return {\"a\": 1}\n\n\n",
+        "CONF = build()\n\n\n",
+        "def warn(n: int) -> int:\n    if n > 100:\n        LOG.warning(\"big %d\", n)\n    return n\n\n\n",
+        "def alias(n: int) -> int:\n    if n > 100:\n        ALIAS.info(\"n\")\n    return n\n\n\n",
+        "def words(text: str) -> int:\n    return len(WORD.findall(text))\n\n\n",
+        "def shout(n: int) -> int:\n    if n > 100:\n        SHOUT(n)\n    return n\n\n\n",
+        "def conf(k: str) -> int:\n    return CONF.get(k, 0)\n",
+    );
+    let other = "from logs import LOG\n\n\ndef note(n: int) -> int:\n    if n > 100:\n        LOG.info(\"n\")\n    return n\n";
+    let main = concat!(
+        "import sys\n\nfrom logs import alias, cols, conf, shout, warn, words\nfrom other import note\n\n",
+        "if __name__ == \"__main__\":\n    n = int(sys.argv[1])\n",
+        "    print(warn(n), alias(n), words(\"a b\"), shout(n), conf(\"a\"), note(n), cols(n))\n",
+    );
+    let sample = py_sample(
+        dir.path(),
+        "gaps4",
+        &[("logs.py", logs), ("other.py", other), ("main.py", main)],
+        &[("plain", "[\"3\"]")],
+    );
+    let report = suggest(&sample, false, dir.path());
+    for id in ["logs.py:warn", "logs.py:alias", "other.py:note"] {
+        let e = entry(&report, id);
+        assert!(codes(e).contains(&"io".to_string()), "{id}: {e}");
+        assert!(details(e).contains("logging"), "{id}: {e}");
+    }
+    let shout = entry(&report, "logs.py:shout");
+    assert!(codes(shout).contains(&"dynamic".to_string()), "{shout}");
+    assert!(details(shout).contains("logs.py:SHOUT"), "{shout}");
+    let conf = entry(&report, "logs.py:conf");
+    assert!(codes(conf).contains(&"bundle".to_string()), "{conf}");
+    let words = entry(&report, "logs.py:words");
+    assert!(codes(words).is_empty(), "{words}");
+    let cols = entry(&report, "logs.py:cols");
+    assert!(codes(cols).is_empty(), "{cols}");
+}
+
+/// A case whose recording run leaves no record (it ends with
+/// `os._exit`, as a timeout or a crash would) leaves every function
+/// unjudged and names the case (Momus's review of PR #97: the functions
+/// stayed candidates with nothing checked).
+#[test]
+fn suggest_judges_nothing_when_a_recording_run_left_no_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = py_sample(
+        dir.path(),
+        "cut",
+        &[(
+            "main.py",
+            concat!(
+                "import os\nimport sys\n\n\n",
+                "def double(n: int) -> int:\n    return n * 2\n\n\n",
+                "if __name__ == \"__main__\":\n    print(double(int(sys.argv[1])))\n",
+                "    if sys.argv[2:] == [\"cut\"]:\n        sys.stdout.flush()\n        os._exit(0)\n",
+            ),
+        )],
+        &[("plain", "[\"3\"]"), ("cut", "[\"4\", \"cut\"]")],
+    );
+    let report = suggest(&sample, false, dir.path());
+    assert_eq!(report["unmeasured_cases"], serde_json::json!(["cut"]));
+    let double = entry(&report, "main.py:double");
+    assert_eq!(codes(double), ["unmeasured"], "{double}");
+    assert!(details(double).contains("cut"), "{double}");
+}
+
+/// Class attributes changed through a local bound to a class named
+/// outright (`k = Ticket`) or a loop over a tuple of classes (`for k in
+/// (Badge,)`) are changing state, and so are their readers (Momus's review
+/// of PR #97); a local only read through (`peek`) changes nothing.
+#[test]
+fn facts_follow_classes_bound_to_names_and_loops() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    write(
+        &src.join("m.py"),
+        concat!(
+            "from typing import ClassVar\n\n\n",
+            "class Ticket:\n    made: ClassVar[int] = 0\n\n\n",
+            "class Badge:\n    made: ClassVar[int] = 0\n\n\n",
+            "class Calm:\n    made: ClassVar[int] = 0\n\n\n",
+            "def bump_named() -> int:\n    k = Ticket\n    k.made += 1\n    return 0\n\n\n",
+            "def bump_loop() -> int:\n    for k in (Badge,):\n        k.made += 1\n    return 0\n\n\n",
+            "def peek() -> int:\n    k = Calm\n    return k.made\n\n\n",
+            "def count_t() -> int:\n    return Ticket.made\n\n\n",
+            "def count_b() -> int:\n    return Badge.made\n\n\n",
+            "def count_c() -> int:\n    return Calm.made\n",
+        ),
+    );
+    let facts = rustport::partial::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+    let f = |name: &str| {
+        facts
+            .functions
+            .iter()
+            .find(|f| f.id == format!("m.py:{name}"))
+            .unwrap_or_else(|| panic!("{name}"))
+    };
+    assert_eq!(f("bump_named").writes_state, ["m.py:Ticket.made"]);
+    assert_eq!(f("bump_loop").writes_state, ["m.py:Badge.made"]);
+    assert_eq!(f("count_t").reads_changing_state, ["m.py:Ticket.made"]);
+    assert_eq!(f("count_b").reads_changing_state, ["m.py:Badge.made"]);
+    assert!(f("peek").writes_state.is_empty());
+    assert!(f("count_c").reads_changing_state.is_empty());
+}
+
+/// Comprehensions nested 40 and 160 deep around a list of 20,000 items
+/// (Momus's review of PR #97): each is walked on its own turn, so the
+/// deeper one takes less than twice the time plus half a second (walking
+/// each whole walked the inner ones again inside every outer one: four
+/// times the time).
+#[test]
+fn facts_read_nested_comprehensions_in_time() {
+    let mut took = Vec::new();
+    for depth in [40usize, 160] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        let mut expr = format!(
+            "[{}]",
+            (0..20000)
+                .map(|i| i.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        for d in 0..depth {
+            expr = format!("[x{d}.real for x{d} in {expr}]");
+        }
+        write(
+            &src.join("nest.py"),
+            &format!("def f(words: list[str]):\n    return {expr}\n"),
+        );
+        let mut fastest = f64::MAX;
+        for _ in 0..2 {
+            let started = Instant::now();
+            let facts = rustport::partial::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+            let elapsed = started.elapsed().as_secs_f64();
+            assert!(elapsed < 60.0, "depth {depth}: {elapsed:.2}s");
+            assert!(facts.functions.iter().any(|f| f.id == "nest.py:f"));
+            fastest = fastest.min(elapsed);
+        }
+        took.push(fastest);
+    }
+    assert!(
+        took[1] < 2.0 * took[0] + 0.5,
+        "depth 40 {:.2}s, depth 160 {:.2}s",
+        took[0],
+        took[1]
+    );
+}
+
+/// Class attributes changed through a local holding a class or the class
+/// of another object (Momus's review of PR #95, issue #96): `cls =
+/// type(self); cls.made += 1`, `k = t.__class__; k.other += 1` with `t:
+/// Ticket`, and `type(t).hits += 1` with `t` unhinted (then every class
+/// having a class-level `hits` counts as changed; also for a parameter
+/// later bound to a class). Their readers read changing state, also
+/// through `type(t).hits`; a field and an unchanged class attribute do
+/// not.
+#[test]
+fn facts_follow_class_aliases_and_classes_of_objects() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    write(
+        &src.join("tickets.py"),
+        concat!(
+            "from dataclasses import dataclass\nfrom typing import ClassVar\n\n\n",
+            "@dataclass(frozen=True)\nclass Ticket:\n    n: int\n    made: ClassVar[int] = 0\n",
+            "    other: ClassVar[int] = 0\n    still: ClassVar[int] = 0\n\n",
+            "    def stamp(self) -> int:\n        cls = type(self)\n        cls.made += 1\n        return self.n\n\n",
+            "    def seen(self) -> int:\n        return Ticket.made + self.n\n\n",
+            "    @classmethod\n    def count(cls) -> int:\n        return cls.made\n\n",
+            "    def plain(self) -> int:\n        return self.n * Ticket.still\n\n",
+            "    def other_read(self) -> int:\n        return Ticket.other\n\n\n",
+            "@dataclass(frozen=True)\nclass Badge:\n    n: int\n    hits: ClassVar[int] = 0\n\n",
+            "    def read_hits(self) -> int:\n        return Badge.hits\n\n\n",
+            "def bump(t) -> int:\n    type(t).hits += 1\n    return 0\n\n\n",
+            "def hinted(t: Ticket) -> int:\n    k = t.__class__\n    k.other += 1\n    return 0\n\n\n",
+            "def via_type(t) -> int:\n    return type(t).hits\n\n\n",
+            "class Gauge:\n    level: ClassVar[int] = 0\n\n    @staticmethod\n    def peek() -> int:\n        return Gauge.level\n\n\n",
+            "def rebound(k, t: Ticket) -> int:\n    k.level += 1\n    k = type(t)\n    return 0\n",
+        ),
+    );
+    let facts = rustport::partial::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+    let function = |id: &str| {
+        facts
+            .functions
+            .iter()
+            .find(|f| f.id == id)
+            .unwrap_or_else(|| panic!("{id}"))
+    };
+    let made = ["tickets.py:Ticket.made"];
+    let other = ["tickets.py:Ticket.other"];
+    let hits = ["tickets.py:Badge.hits"];
+    assert_eq!(function("tickets.py:Ticket.stamp").writes_state, made);
+    for id in ["tickets.py:Ticket.seen", "tickets.py:Ticket.count"] {
+        assert_eq!(function(id).reads_changing_state, made, "{id}");
+    }
+    assert_eq!(function("tickets.py:hinted").writes_state, other);
+    assert_eq!(
+        function("tickets.py:Ticket.other_read").reads_changing_state,
+        other
+    );
+    assert_eq!(
+        function("tickets.py:bump").writes_state,
+        ["tickets.py:type(t).hits"]
+    );
+    for id in ["tickets.py:Badge.read_hits", "tickets.py:via_type"] {
+        assert_eq!(function(id).reads_changing_state, hits, "{id}");
+    }
+    // `k` is a parameter before it holds `type(t)`: its class is not
+    // known, so every class-level `level` counts as changed.
+    assert_eq!(
+        function("tickets.py:rebound").writes_state,
+        ["tickets.py:k.level"]
+    );
+    assert_eq!(
+        function("tickets.py:Gauge.peek").reads_changing_state,
+        ["tickets.py:Gauge.level"]
+    );
+    let plain = function("tickets.py:Ticket.plain");
+    assert!(
+        plain.reads_changing_state.is_empty(),
+        "{:?}",
+        plain.reads_changing_state
+    );
+    assert!(plain.writes_state.is_empty());
 }
 
 /// Three more shapes from the reviews of PR #90 (issue #92), each left out
@@ -572,6 +1528,7 @@ fn suggest_leaves_out_aliased_returns_other_return_types_and_changed_class_vars(
         "    def seen(self) -> int:\n        return Ticket.made + self.n\n\n",
         "    def plain(self) -> int:\n        return self.n * 2\n\n\n",
         "def first_row(rows: list[list[int]]) -> list[int]:\n    return rows[0]\n\n\n",
+        "def last_row(rows: list[list[int]]) -> list[int]:\n    return rows[-1]\n\n\n",
         "def scaled(xs: list[int]) -> list[int]:\n    return [x * 2 for x in xs]\n\n\n",
         "def positive(n: int) -> int:\n    return n > 0\n",
     ));
@@ -581,7 +1538,7 @@ fn suggest_leaves_out_aliased_returns_other_return_types_and_changed_class_vars(
         .unwrap()
         .replace(
             "from textcore import fingerprint, group_pairs, near_pairs",
-            "from textcore import Bag, Spot, Ticket, fingerprint, first_row, group_pairs, near_pairs, positive, scaled",
+            "from textcore import Bag, Spot, Ticket, fingerprint, first_row, group_pairs, last_row, near_pairs, positive, scaled",
         )
         .replace(
             "    max_distance = int(request.param(\"max\", \"2\"))\n",
@@ -590,6 +1547,7 @@ fn suggest_leaves_out_aliased_returns_other_return_types_and_changed_class_vars(
                 "    Spot.centroid([])\n    Spot.unit()\n    Spot(1.0, 2.0).nearest([Spot(0.5, 0.5), Spot(3.0, 1.0)])\n",
                 "    t = Ticket.issue(1)\n    Ticket.count()\n    t.seen()\n    t.plain()\n",
                 "    first_row([[1], [2]])\n    scaled([1, 2])\n    positive(3)\n",
+                "    last_row([[j] for j in range(120000)])\n",
                 "    max_distance = int(request.param(\"max\", \"2\"))\n",
             ),
         );
@@ -604,6 +1562,10 @@ fn suggest_leaves_out_aliased_returns_other_return_types_and_changed_class_vars(
         let found = entry(&report, id);
         assert_eq!(codes(found), ["returns_argument"], "{id}: {found}");
     }
+    // 120,000 rows, past what one check walks: not checked, not judged
+    // (issue #96; it stayed a candidate without a word).
+    let last_row = entry(&report, "textcore.py:last_row");
+    assert_eq!(codes(last_row), ["returns_unchecked"], "{last_row}");
     // A `bool` where the core returns `i64`: the core gives back `1`.
     let positive = entry(&report, "textcore.py:positive");
     assert_eq!(codes(positive), ["return_types"], "{positive}");
@@ -641,7 +1603,8 @@ fn suggest_leaves_out_aliased_returns_other_return_types_and_changed_class_vars(
 /// whoever resumed it; a nested function's and a comprehension's as the
 /// function around it's), what each call returned, and the functions
 /// that returned an object their arguments reach and the caller could
-/// change; the hooks import no `dataclasses` of their own (issue #92).
+/// change, or whose check could not finish (issue #96); the hooks import
+/// no `dataclasses` of their own (issue #92).
 #[test]
 fn ints_writes_calls_returns_and_aliased_results() {
     let script = concat!(
@@ -656,7 +1619,12 @@ fn ints_writes_calls_returns_and_aliased_results() {
         "def inner(xs):\n    return len(xs)\n\n\n",
         "def helper(xs):\n    return sum(inner([x]) for x in xs)\n\n\n",
         "def gen(n):\n    for i in range(n):\n        yield inner([i])\n\n\n",
+        "def big_first(rows):\n    return rows[0]\n\n\n",
+        "def big_last(rows):\n    return rows[-1]\n\n\n",
+        "def big_new(xs):\n    return [x * 2 for x in xs]\n\n\n",
+        "def big_len(xs):\n    return len(xs)\n\n\n",
         "Bag([1]).view()\nfirst([[1], [2]])\npick([P(1.0)])\nfresh([1, 2])\ninside({\"k\": [1]})\nouter([1, 2])\nlist(gen(2))\n",
+        "rows = [[j] for j in range(120000)]\nbig_first(rows)\nbig_last(rows)\nbig_new(list(range(120000)))\nbig_len(rows)\n",
     );
     let line = |name: &str| {
         let at = script
@@ -703,7 +1671,26 @@ fn ints_writes_calls_returns_and_aliased_results() {
     assert_eq!(
         record["aliased"],
         serde_json::json!(
-            [line("view"), line("first"), line("inside")]
+            [
+                line("view"),
+                line("first"),
+                line("inside"),
+                line("big_first")
+            ]
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>()
+        ),
+        "{record}"
+    );
+    // 120,000 rows (issue #96): the returned row is found at once; a walk
+    // that cannot reach the last row, or the 120,000 items behind a new
+    // list, within the 100,000 values of one walk leaves the function
+    // unchecked (it was skipped without a word); a value holding no list,
+    // dict, set or record needs no walk of the arguments.
+    assert_eq!(
+        record["alias_unchecked"],
+        serde_json::json!(
+            [line("big_last"), line("big_new")]
                 .into_iter()
                 .collect::<std::collections::BTreeSet<_>>()
         ),
@@ -741,11 +1728,131 @@ fn ints_writes_calls_returns_and_aliased_results() {
     }
 }
 
+/// A call with nothing to check is not left unchecked (Momus's review of
+/// PR #97): scalar arguments with a large list returned (`table` gives
+/// 150,000 ints, `tokenize` 120,000 words), and, once the run's values
+/// limit is spent, an `int` returned by a function given scalars
+/// (`double`) or a list (`count`), and, before the limit is spent, a value
+/// holding no mutable object returned from a list too large to walk
+/// (`span`: the arguments are not walked). Past the limit too, a tuple,
+/// a NamedTuple or a frozen dataclass of scalars and None (`stats`,
+/// `pair`, `first_point`; Momus's second review of PR #97). Only a call
+/// that returns a container, a record that can change or one holding a
+/// container, and takes one, can stay unchecked (`late_first`, `cell`,
+/// `boxed` after the limit).
+#[test]
+fn ints_leaves_no_call_with_nothing_to_check_unchecked() {
+    let script = concat!(
+        "from dataclasses import dataclass\nfrom typing import NamedTuple\n\n\n",
+        "@dataclass(frozen=True)\nclass Point:\n    x: int\n    y: int | None\n\n\n",
+        "@dataclass\nclass Cell:\n    x: int\n\n\n",
+        "class Pair(NamedTuple):\n    a: int\n    b: str\n\n\n",
+        "def stats(xs) -> tuple[int, int]:\n    return (len(xs), 0)\n\n\n",
+        "def first_point(ps) -> Point:\n    return Point(ps[0], None)\n\n\n",
+        "def pair(xs) -> Pair:\n    return Pair(len(xs), \"a\")\n\n\n",
+        "def cell(xs) -> Cell:\n    return Cell(len(xs))\n\n\n",
+        "def boxed(xs) -> tuple[list[int], int]:\n    return ([1], 0)\n\n\n",
+        "def table(n: int) -> list[int]:\n    return list(range(n))\n\n\n",
+        "def tokenize(text: str) -> list[str]:\n    return text.split()\n\n\n",
+        "def eat(xs) -> int:\n    return len(xs)\n\n\n",
+        "def double(n: int) -> int:\n    return n * 2\n\n\n",
+        "def count(xs) -> int:\n    return len(xs)\n\n\n",
+        "def late_first(rows):\n    return rows[-1]\n\n\n",
+        "def span(xs) -> tuple[int, int]:\n    return (xs[0], xs[-1])\n\n\n",
+        "table(150000)\ntokenize(\"w \" * 120000)\nbig = list(range(200000))\nspan(big)\nfor _ in range(64):\n    eat(big)\n",
+        "double(3)\ncount([1, 2])\nlate_first([[1], [2]])\n",
+        "stats([1, 2])\nfirst_point([1])\npair([1])\ncell([1])\nboxed([1])\n",
+    );
+    let line = |name: &str| {
+        let at = script
+            .lines()
+            .position(|l| l.starts_with(&format!("def {name}(")))
+            .unwrap();
+        format!("main.py:{}", at + 1)
+    };
+    let dir = tempfile::tempdir().unwrap();
+    write(&dir.path().join("src/main.py"), script);
+    let out = Run::new("python3")
+        .args(["-I", "-B"])
+        .arg(repo().join("frontends/python/partial_hooks.py"))
+        .arg("ints")
+        .arg(dir.path().join("src"))
+        .arg("record.json")
+        .arg("-")
+        .arg(dir.path().join("src/main.py"))
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    let record: Value =
+        serde_json::from_slice(&fs::read(dir.path().join("record.json")).unwrap()).unwrap();
+    assert_eq!(record["stopped"], true, "{record}");
+    let unchecked: std::collections::BTreeSet<String> = record["alias_unchecked"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        unchecked,
+        ["late_first", "cell", "boxed"].map(line).into(),
+        "{record}"
+    );
+    assert_eq!(record["aliased"], serde_json::json!([]), "{record}");
+}
+
+/// `ints` keeps each thread's open functions apart (Momus's review of PR
+/// #95, issue #96): `outer1` waits in a thread while another thread runs
+/// `outer2`, which calls `inner2`. One list for the whole process made
+/// `outer2` a call of `outer1`.
+#[test]
+fn ints_keeps_the_calls_of_each_thread_apart() {
+    let script = concat!(
+        "import threading\n\ninside = threading.Event()\ngo = threading.Event()\n\n\n",
+        "def helper1():\n    return 1\n\n\n",
+        "def outer1():\n    inside.set()\n    go.wait()\n    return helper1()\n\n\n",
+        "def inner2():\n    return 2\n\n\n",
+        "def outer2():\n    return inner2()\n\n\n",
+        "t1 = threading.Thread(target=outer1)\nt1.start()\ninside.wait()\n",
+        "t2 = threading.Thread(target=outer2)\nt2.start()\nt2.join()\ngo.set()\nt1.join()\n",
+    );
+    let line = |name: &str| {
+        let at = script
+            .lines()
+            .position(|l| l.starts_with(&format!("def {name}(")))
+            .unwrap();
+        format!("main.py:{}", at + 1)
+    };
+    let dir = tempfile::tempdir().unwrap();
+    write(&dir.path().join("src/main.py"), script);
+    let out = Run::new("python3")
+        .args(["-I", "-B"])
+        .arg(repo().join("frontends/python/partial_hooks.py"))
+        .arg("ints")
+        .arg(dir.path().join("src"))
+        .arg("record.json")
+        .arg("-")
+        .arg(dir.path().join("src/main.py"))
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    let record: Value =
+        serde_json::from_slice(&fs::read(dir.path().join("record.json")).unwrap()).unwrap();
+    let mut expected = vec![
+        serde_json::json!([line("outer1"), line("helper1")]),
+        serde_json::json!([line("outer2"), line("inner2")]),
+    ];
+    expected.sort_by_key(|e| e.to_string());
+    assert_eq!(record["edges"], serde_json::json!(expected), "{record}");
+}
+
 /// `ints` on worst shapes of 2000 and 4000 (4000 must take less than three
 /// times 2000 plus half a second): a call chain 2000 deep, 2000
 /// generators resumed in turn, 2000 functions each handed one list of n
 /// lists (each checked for returning one of them, within the run's
-/// values limit) and returning it.
+/// values limit) and returning it, and 2000 more returning a new list
+/// (each check walks the whole argument, issue #96).
 #[test]
 fn ints_writes_calls_and_aliases_of_2000_in_time() {
     let mut took = Vec::new();
@@ -756,10 +1863,12 @@ fn ints_writes_calls_and_aliases_of_2000_in_time() {
         );
         for i in 0..n {
             script.push_str(&format!("def f{i}(xs):\n    return xs[{}]\n\n\n", i % 7));
+            script.push_str(&format!("def g{i}(xs):\n    return [len(xs)]\n\n\n"));
         }
         script.push_str(&format!(
-            "deep({n})\ngens = [ticker(i) for i in range({n})]\nfor _ in range(3):\n    for g in gens:\n        next(g)\ndata = [[j] for j in range({n})]\nfor f in [{}]:\n    f(data)\n",
-            (0..n).map(|i| format!("f{i}")).collect::<Vec<_>>().join(", ")
+            "deep({n})\ngens = [ticker(i) for i in range({n})]\nfor _ in range(3):\n    for g in gens:\n        next(g)\ndata = [[j] for j in range({n})]\nfor f in [{}]:\n    f(data)\nfor f in [{}]:\n    f(data)\n",
+            (0..n).map(|i| format!("f{i}")).collect::<Vec<_>>().join(", "),
+            (0..n).map(|i| format!("g{i}")).collect::<Vec<_>>().join(", ")
         ));
         write(&dir.path().join("src/main.py"), &script);
         let mut fastest = f64::MAX;
@@ -794,6 +1903,14 @@ fn ints_writes_calls_and_aliases_of_2000_in_time() {
                 "{n}"
             );
             assert!(!record["aliased"].as_array().unwrap().is_empty(), "{n}");
+            // Each `g` returns a new list: its check walks the whole of
+            // `data`, until the run's values limit leaves the rest
+            // unchecked (issue #96).
+            assert!(
+                !record["alias_unchecked"].as_array().unwrap().is_empty(),
+                "{n}"
+            );
+            assert_eq!(record["stopped"], true, "{n}");
             fastest = fastest.min(elapsed);
         }
         took.push(fastest);
@@ -1760,6 +2877,397 @@ fn facts_read_records_and_methods_of_2000_in_time() {
     assert!(
         took[1] < 4.0 * took[0] + 1.0,
         "n=2000 {:.2}s, n=8000 {:.2}s",
+        took[0],
+        took[1]
+    );
+}
+
+/// The builtin values and field chains of issue #96, n = 2000 and 8000
+/// (8000 within four times 2000 plus a second): n functions using `get`,
+/// `join` and `strip` (which a class defines) on a local dict, a literal,
+/// loop and comprehension names over `list[str]`; a function of n locals
+/// each a list it appends to; n dataclasses whose method calls a method
+/// three fields down (`self.nxt.nxt.nxt.v()`). A thousand a file. Apart
+/// from `facts_read_records_and_methods_of_2000_in_time`: in one test the
+/// base doubled to 7.5 s and the second the bound allows was within the
+/// server's noise (4.2 times once, 3.8 to 3.9 alone).
+#[test]
+fn facts_read_builtin_values_and_field_chains_of_2000_in_time() {
+    let mut took = Vec::new();
+    for n in [2000usize, 8000] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        let per_file = 1000;
+        let mut uses: Vec<String> = Vec::new();
+        let mut fields: Vec<String> = Vec::new();
+        for i in 0..n {
+            if i % per_file == 0 {
+                uses.push(
+                    "class Gets:\n    def get(self):\n        return 0\n\n    def join(self):\n        return 0\n\n    def strip(self):\n        return 0\n\n    def append(self):\n        return 0\n\n\n"
+                        .to_string(),
+                );
+                fields.push("from dataclasses import dataclass\n\n\n".to_string());
+            }
+            uses.last_mut().unwrap().push_str(&format!(
+                "def b{i}(words: list[str], d: dict[str, int]) -> int:\n    seen = {{}}\n    for w in words:\n        seen[w] = d.get(w, 0)\n    return len(\", \".join([w.strip() for w in words])) + len(seen)\n\n\n"
+            ));
+            let next = if (i + 1) % per_file == 0 {
+                "int".to_string()
+            } else {
+                format!("\"F{}\"", i + 1)
+            };
+            fields.last_mut().unwrap().push_str(&format!(
+                "@dataclass\nclass F{i}:\n    nxt: {next}\n\n    def v(self) -> int:\n        return {i}\n\n    def far(self) -> int:\n        return self.nxt.nxt.nxt.v()\n\n\n"
+            ));
+        }
+        for (k, text) in uses.iter().enumerate() {
+            write(&src.join(format!("uses{k}.py")), text);
+        }
+        for (k, text) in fields.iter().enumerate() {
+            write(&src.join(format!("fields{k}.py")), text);
+        }
+        let mut many = String::from(
+            "class Gets:\n    def append(self):\n        return 0\n\n\ndef many() -> int:\n",
+        );
+        for i in 0..n {
+            many.push_str(&format!("    v{i} = []\n    v{i}.append({i})\n"));
+        }
+        many.push_str("    return 0\n");
+        write(&src.join("many.py"), &many);
+        let uses_last = format!("uses{}.py:b{}", (n - 1) / per_file, n - 1);
+        let far_first = (n - 1) / per_file * per_file;
+        let far_file = format!("fields{}.py", (n - 1) / per_file);
+        let mut fastest = f64::MAX;
+        for _ in 0..2 {
+            let started = Instant::now();
+            let facts = rustport::partial::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+            let elapsed = started.elapsed();
+            assert!(elapsed.as_secs() < 60, "n={n}: {elapsed:?}");
+            let function = |id: &str| {
+                facts
+                    .functions
+                    .iter()
+                    .find(|f| f.id == id)
+                    .unwrap_or_else(|| panic!("{id}"))
+            };
+            let used = function(&uses_last);
+            assert!(!used.methods_unresolved, "{uses_last}");
+            assert!(used.calls.is_empty(), "{:?}", used.calls);
+            assert!(!function("many.py:many").methods_unresolved);
+            assert!(function("many.py:many").calls.is_empty());
+            let far = function(&format!("{far_file}:F{far_first}.far"));
+            assert!(
+                far.calls
+                    .contains(&format!("{far_file}:F{}.v", far_first + 3)),
+                "{:?}",
+                far.calls
+            );
+            assert!(!far.methods_unresolved);
+            fastest = fastest.min(elapsed.as_secs_f64());
+        }
+        took.push(fastest);
+    }
+    assert!(
+        took[1] < 4.0 * took[0] + 1.0,
+        "n=2000 {:.2}s, n=8000 {:.2}s",
+        took[0],
+        took[1]
+    );
+}
+
+/// Class attributes changed through a local holding a class and through
+/// the class of an unhinted object (issue #96), n = 2000 and 8000 (8000
+/// within four times 2000 plus a second): n classes each changing its own
+/// `made` through `cls = type(self)` and read by its own reader; n
+/// functions changing `type(t).hits`, n classes having a class-level
+/// `hits` (each counted once, not once per change) and n readers. A
+/// thousand classes a file (the facts read files up to 1 MiB).
+#[test]
+fn facts_follow_class_aliases_of_2000_in_time() {
+    let mut took = Vec::new();
+    for n in [2000usize, 8000] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        let per_file = 1000;
+        let mut files: Vec<String> = Vec::new();
+        for i in 0..n {
+            if i % per_file == 0 {
+                files.push("from typing import ClassVar\n\n\n".to_string());
+            }
+            files.last_mut().unwrap().push_str(&format!(
+                "class D{i}:\n    made: ClassVar[int] = 0\n\n    def stamp(self) -> int:\n        cls = type(self)\n        cls.made += 1\n        return 0\n\n    def seen(self) -> int:\n        return D{i}.made\n\n\nclass H{i}:\n    hits: ClassVar[int] = 0\n\n\ndef bump{i}(t) -> int:\n    type(t).hits += 1\n    return 0\n\n\ndef hits{i}() -> int:\n    return H{i}.hits\n\n\n"
+            ));
+        }
+        for (k, text) in files.iter().enumerate() {
+            write(&src.join(format!("aliased{k}.py")), text);
+        }
+        let file = format!("aliased{}.py", (n - 1) / per_file);
+        let mut fastest = f64::MAX;
+        for _ in 0..2 {
+            let started = Instant::now();
+            let facts = rustport::partial::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+            let elapsed = started.elapsed();
+            assert!(elapsed.as_secs() < 60, "n={n}: {elapsed:?}");
+            let function = |id: &str| {
+                facts
+                    .functions
+                    .iter()
+                    .find(|f| f.id == id)
+                    .unwrap_or_else(|| panic!("{id}"))
+            };
+            let made = [format!("{file}:D{}.made", n - 1)];
+            let last = n - 1;
+            assert_eq!(
+                function(&format!("{file}:D{last}.seen")).reads_changing_state,
+                made
+            );
+            assert_eq!(
+                function(&format!("{file}:D{last}.stamp")).writes_state,
+                made
+            );
+            assert_eq!(
+                function(&format!("{file}:hits{last}")).reads_changing_state,
+                [format!("{file}:H{last}.hits")]
+            );
+            assert_eq!(
+                function(&format!("{file}:bump{last}")).writes_state,
+                [format!("{file}:type(t).hits")]
+            );
+            fastest = fastest.min(elapsed.as_secs_f64());
+        }
+        took.push(fastest);
+    }
+    assert!(
+        took[1] < 4.0 * took[0] + 1.0,
+        "n=2000 {:.2}s, n=8000 {:.2}s",
+        took[0],
+        took[1]
+    );
+}
+
+/// The facts of review round 2 of PR #97 on worst shapes, n = 2000 and
+/// 4000 (4000 within three times 2000 plus a second): a chain of n
+/// module-level names each made by a method of the one before, across
+/// files (`V0 = logging.getLogger(..)`, `V1 = V0.getChild(..)`, ..), each
+/// read by its own function, which reads logging through all of them
+/// without recursion; n classes each given `get` and `index` from outside
+/// (one name, n classes), n functions using `get` on an unknown object
+/// and n using `index` on a hinted one (the smaller side is walked). A
+/// thousand of each a file.
+#[test]
+fn facts_follow_made_names_and_attached_methods_of_2000_in_time() {
+    let mut took = Vec::new();
+    for n in [2000usize, 4000] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        let per_file = 1000;
+        for k in 0..n / per_file {
+            let mut text = String::from("import logging\n\n\n");
+            if k == 0 {
+                text.push_str("V_start = logging.getLogger(\"a\")\n\n\n");
+            } else {
+                text.push_str(&format!(
+                    "from made{} import V{} as V_start\n\n\n",
+                    k - 1,
+                    k * per_file - 1
+                ));
+            }
+            text.push_str("def log_get(self, k):\n    print(k)\n    return k\n\n\n");
+            for i in k * per_file..(k + 1) * per_file {
+                let before = if i == k * per_file {
+                    "V_start".to_string()
+                } else {
+                    format!("V{}", i - 1)
+                };
+                text.push_str(&format!(
+                    "V{i} = {before}.getChild(\"c\")\n\n\nclass C{i}:\n    base: int = 0\n\n\nsetattr(C{i}, \"get\", log_get)\nC{i}.index = log_get\n\n\ndef r{i}() -> int:\n    return len(V{i}.name)\n\n\ndef q{i}(t, rare: bool) -> int:\n    if rare:\n        return t.get(1)\n    return 0\n\n\ndef s{i}(t: C{i}) -> int:\n    return t.index(1)\n\n\n"
+                ));
+            }
+            write(&src.join(format!("made{k}.py")), &text);
+        }
+        let file = format!("made{}.py", (n - 1) / per_file);
+        let last = n - 1;
+        let mut fastest = f64::MAX;
+        for _ in 0..2 {
+            let started = Instant::now();
+            let facts = rustport::partial::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+            let elapsed = started.elapsed();
+            assert!(elapsed.as_secs() < 60, "n={n}: {elapsed:?}");
+            let function = |id: &str| {
+                facts
+                    .functions
+                    .iter()
+                    .find(|f| f.id == id)
+                    .unwrap_or_else(|| panic!("{id}"))
+            };
+            assert_eq!(facts.attached_methods, ["get", "index"]);
+            let r = function(&format!("{file}:r{last}"));
+            assert!(r.external.contains(&"logging".to_string()), "{r:?}");
+            assert!(r.made_unknown.is_empty(), "{r:?}");
+            let q = function(&format!("{file}:q{last}"));
+            assert_eq!(q.deferred.len(), 1, "{q:?}");
+            assert!(function(&format!("{file}:s{last}")).methods_unresolved);
+            fastest = fastest.min(elapsed.as_secs_f64());
+        }
+        took.push(fastest);
+    }
+    assert!(
+        took[1] < 3.0 * took[0] + 1.0,
+        "n=2000 {:.2}s, n=4000 {:.2}s",
+        took[0],
+        took[1]
+    );
+}
+
+/// The facts of Argus's third review of PR #97 on worst shapes, n = 2000
+/// and 4000 (4000 within three times 2000 plus a second): n functions,
+/// a thousand a file, each importing a module in its body and calling
+/// it, defining a
+/// helper and a lambda it calls (known), calling its parameter `out`
+/// whose default is the end of a chain of module-level names (`S1 = S0`,
+/// .., `S0 = print`, followed once a name), handing a project function to
+/// `map` (a call of it), calling an item (unknown) and raising its error
+/// class, the end of a chain of a thousand classes each deriving from
+/// the one before and defining `__init__` (`makes`: each class's bases
+/// walked once, at most 64). Each body is walked once for its definitions
+/// and once for its imports.
+#[test]
+fn facts_read_unknown_calls_defaults_and_local_imports_of_2000_in_time() {
+    let mut took = Vec::new();
+    for n in [2000usize, 4000] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        let per_file = 1000;
+        for k in 0..n / per_file {
+            let mut text = String::new();
+            if k == 0 {
+                text.push_str("S_start = print\n\n\n");
+            } else {
+                text.push_str(&format!(
+                    "from calls{} import S{} as S_start\n\n\n",
+                    k - 1,
+                    k * per_file - 1
+                ));
+            }
+            for i in k * per_file..(k + 1) * per_file {
+                let (before, base) = if i == k * per_file {
+                    ("S_start".to_string(), "Exception".to_string())
+                } else {
+                    (format!("S{}", i - 1), format!("E{}", i - 1))
+                };
+                text.push_str(&format!(
+                    "S{i} = {before}\n\n\nclass E{i}({base}):\n    def __init__(self, k):\n        super().__init__(k)\n\n\ndef g{i}(x):\n    return x\n\n\ndef f{i}(k: int, fs, out=S{i}) -> int:\n    import subprocess\n    def inner(v):\n        return v + {i}\n    twice = lambda v: v * 2\n    out(k)\n    if k < 0:\n        subprocess.run([])\n    if k < -1:\n        raise E{i}(k)\n    return inner(k) + twice(k) + list(map(g{i}, [k]))[0] + fs[0](k)\n\n\n"
+                ));
+            }
+            write(&src.join(format!("calls{k}.py")), &text);
+        }
+        let file = format!("calls{}.py", (n - 1) / per_file);
+        let last = n - 1;
+        let mut fastest = f64::MAX;
+        for _ in 0..2 {
+            let started = Instant::now();
+            let facts = rustport::partial::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+            let elapsed = started.elapsed();
+            assert!(elapsed.as_secs() < 60, "n={n}: {elapsed:?}");
+            let f = facts
+                .functions
+                .iter()
+                .find(|f| f.id == format!("{file}:f{last}"))
+                .unwrap_or_else(|| panic!("f{last}"));
+            assert!(f.builtins.contains(&"print".to_string()), "{f:?}");
+            assert!(f.external.contains(&"subprocess".to_string()), "{f:?}");
+            assert!(f.calls.contains(&format!("{file}:g{last}")), "{f:?}");
+            let unknown: Vec<&str> = f.unknown_calls.iter().map(|(_, c)| c.as_str()).collect();
+            assert_eq!(unknown, ["out", "fs[0]"], "{f:?}");
+            // The bases walked stop at 64 classes, the rest not known.
+            assert_eq!(f.makes.len(), 65, "{f:?}");
+            assert!(f.makes.contains(&format!("{file}:E{last}.__init__")));
+            assert!(f.makes.contains(&"*".to_string()), "{f:?}");
+            fastest = fastest.min(elapsed.as_secs_f64());
+        }
+        took.push(fastest);
+    }
+    assert!(
+        took[1] < 3.0 * took[0] + 1.0,
+        "n=2000 {:.2}s, n=4000 {:.2}s",
+        took[0],
+        took[1]
+    );
+}
+
+/// The facts of Argus's fourth review of PR #97 on worst shapes, n = 2000
+/// and 4000 (4000 within three times 2000 plus a second): n methods, a
+/// thousand a file, each calling a module-level name at the end of a
+/// chain of n names (`H1 = H0`, .., `H0 = print`, across the files; each
+/// name followed once) and one holding its class (`MK1 = C1`, unknown),
+/// handing both kinds to `map`, and handing what its object holds
+/// (unknown); its class is the end of a chain of a thousand classes each
+/// deriving from the one before, holding a constant and a callable in its
+/// body (`class_values`: each class's bases walked once, at most 64).
+#[test]
+fn facts_read_module_names_passed_values_and_class_bodies_of_2000_in_time() {
+    let mut took = Vec::new();
+    for n in [2000usize, 4000] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        let per_file = 1000;
+        for k in 0..n / per_file {
+            let mut text = String::new();
+            if k == 0 {
+                text.push_str("H_start = print\n\n\n");
+            } else {
+                text.push_str(&format!(
+                    "from names{} import H{} as H_start\n\n\n",
+                    k - 1,
+                    k * per_file - 1
+                ));
+            }
+            for i in k * per_file..(k + 1) * per_file {
+                let (before, base) = if i == k * per_file {
+                    ("H_start".to_string(), "object".to_string())
+                } else {
+                    (format!("H{}", i - 1), format!("C{}", i - 1))
+                };
+                text.push_str(&format!(
+                    "H{i} = {before}\n\n\nclass C{i}({base}):\n    LIMIT = {i}\n    EMIT = H{i}\n\n    def m{i}(self, k):\n        H{i}(k)\n        MK{i}()\n        list(map(H{i}, [k]))\n        list(map(MK{i}, [k]))\n        list(map(self.emit, [k]))\n        return k + self.LIMIT\n\n\nMK{i} = C{i}\n\n\n"
+                ));
+            }
+            write(&src.join(format!("names{k}.py")), &text);
+        }
+        let file = format!("names{}.py", (n - 1) / per_file);
+        let last = n - 1;
+        let mut fastest = f64::MAX;
+        for _ in 0..2 {
+            let started = Instant::now();
+            let facts = rustport::partial::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+            let elapsed = started.elapsed();
+            assert!(elapsed.as_secs() < 60, "n={n}: {elapsed:?}");
+            let f = facts
+                .functions
+                .iter()
+                .find(|f| f.id == format!("{file}:C{last}.m{last}"))
+                .unwrap_or_else(|| panic!("m{last}"));
+            let unknown: Vec<String> = f.unknown_calls.iter().map(|(_, c)| c.clone()).collect();
+            // `MK{last}()` and `map(MK{last}, ..)`, then `map(self.emit, ..)`.
+            let mk = format!("MK{last}");
+            assert_eq!(unknown, [mk.as_str(), mk.as_str(), "self.emit"], "{f:?}");
+            assert!(f.builtins.contains(&"print".to_string()), "{f:?}");
+            // The bases walked stop at 64 classes, the rest not known.
+            assert_eq!(f.class_values.len(), 65, "{f:?}");
+            assert!(f.class_values.iter().any(|(_, v)| v == "*"), "{f:?}");
+            assert!(
+                f.class_values
+                    .iter()
+                    .any(|(_, v)| *v == format!("{file}:C{last}.EMIT")),
+                "{f:?}"
+            );
+            fastest = fastest.min(elapsed.as_secs_f64());
+        }
+        took.push(fastest);
+    }
+    assert!(
+        took[1] < 3.0 * took[0] + 1.0,
+        "n=2000 {:.2}s, n=4000 {:.2}s",
         took[0],
         took[1]
     );

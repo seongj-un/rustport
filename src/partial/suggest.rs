@@ -8,7 +8,7 @@
 //! leaves it out; its score is the time the cases spent in it (with what
 //! it calls) less the boundary's cost for each call.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -165,8 +165,8 @@ pub struct Reason {
     /// `project_class`, `unsupported`, `method`, `mutates_self`,
     /// `method_calls`, `async`, `generator`, `variadic`, `one_line`,
     /// `mutates_args`, `boundary`, `int_range`, `arg_types`,
-    /// `returns_argument`, `returns_unchecked`, `cost_unchecked`,
-    /// `entry_script`, `bundle`.
+    /// `return_types`, `returns_argument`, `returns_unchecked`,
+    /// `cost_unchecked`, `entry_script`, `unmeasured`, `bundle`.
     pub code: &'static str,
     pub detail: String,
 }
@@ -279,6 +279,12 @@ pub struct Measured {
     /// The functions for which a call's check of that could not finish
     /// (its argument or value too large, the run's limit reached).
     pub alias_unchecked: BTreeSet<(String, u32)>,
+    /// Per file, the call sites of project code the cases reached, by
+    /// where the call ends (line, column).
+    pub sites: BTreeMap<String, BTreeSet<(u32, u32)>>,
+    /// Cases whose `ints` run left no record (timed out, failed): nothing
+    /// the run checks is known, so no function is judged.
+    pub ints_missing: Vec<String>,
     /// Per function, the calls whose values were counted and the values
     /// their arguments and results held (each item, field and key one):
     /// what crosses the boundary, for its cost (TypeScript, issue #94).
@@ -545,6 +551,58 @@ fn own_reasons(
             format!(
                 "이름을 실행 중에 찾거나 코드를 실행합니다: {}",
                 dynamic.join(", ")
+            ),
+        ));
+    }
+    if !f.class_values.is_empty() {
+        let mut shown: Vec<String> = f
+            .class_values
+            .iter()
+            .take(MAX_SHOWN_CALLS)
+            .map(|(line, name)| {
+                if name == "*" {
+                    "기반 클래스가 64개를 넘어 다 보지 못함".to_string()
+                } else {
+                    format!("{} ({line}행)", escape_controls(name))
+                }
+            })
+            .collect();
+        if f.class_values.len() > MAX_SHOWN_CALLS {
+            shown.push(format!("외 {}개", f.class_values.len() - MAX_SHOWN_CALLS));
+        }
+        reasons.push(Reason::new(
+            "dynamic",
+            format!(
+                "클래스나 그 기반 클래스의 본문에 필드·메서드·상수가 아닌 값이 있습니다: {}. 그 값을 읽거나 부를 때 무엇이 도는지(디스크립터, 호출 가능한 값) 알 수 없어 뺍니다",
+                shown.join(", ")
+            ),
+        ));
+    }
+    if !f.made_unknown.is_empty() {
+        let names: Vec<String> = f.made_unknown.iter().map(|n| escape_controls(n)).collect();
+        reasons.push(Reason::new(
+            "dynamic",
+            format!(
+                "무엇이 만들었는지 정할 수 없는 모듈 수준 이름을 읽습니다: {}. 그 객체가 무엇에 닿는지 알 수 없어 뺍니다",
+                names.join(", ")
+            ),
+        ));
+    }
+    if !f.unknown_calls.is_empty() {
+        let mut shown: Vec<String> = f
+            .unknown_calls
+            .iter()
+            .take(MAX_SHOWN_CALLS)
+            .map(|(line, callee)| format!("{line}행 {}(..)", escape_controls(callee)))
+            .collect();
+        if f.unknown_calls.len() > MAX_SHOWN_CALLS {
+            shown.push(format!("외 {}개", f.unknown_calls.len() - MAX_SHOWN_CALLS));
+        }
+        reasons.push(Reason::new(
+            "dynamic",
+            format!(
+                "무엇을 부르는지 정할 수 없는 호출이 있습니다(매개변수나 지역 이름, 프로젝트 함수나 builtin이 아닌 값을 담은 모듈 수준 이름, 호출 결과, 항목, 람다를 부르거나, 인자를 부르는 builtin(map, sorted의 key 등)에 그런 값이나 자기 객체를 넘김): {}. 부르는 것이 무엇을 하는지 알 수 없어 뺍니다",
+                shown.join(", ")
             ),
         ));
     }
@@ -980,6 +1038,16 @@ pub fn analyze(
                 "returns_argument",
                 "케이스를 실행해 보니 인자에서 닿는 객체(list, dict, set, frozen이 아닌 레코드)를 그대로 돌려줍니다. 경계를 넘으면 새 객체가 되어, 호출한 쪽이 돌려받은 값을 바꿔도 인자는 바뀌지 않습니다",
             ));
+        } else if measured
+            .as_ref()
+            .is_some_and(|m| m.alias_unchecked.contains(&key))
+        {
+            // Not checked is not judged (Momus's review of PR #95, issue
+            // #96: a large argument skipped the check without a word).
+            reasons.push(Reason::new(
+                "returns_unchecked",
+                "케이스의 호출 가운데 돌려준 값이 인자에서 닿는 객체인지 끝까지 확인하지 못한 호출이 있습니다(인자나 돌려준 값이 값 10만 개나 깊이 32를 넘었거나, 실행의 확인 한도에 닿음). 확인하지 못한 함수는 뺍니다",
+            ));
         }
         // The function comparison imports the module of a chosen function;
         // an entry script that runs code at import would run the program
@@ -1018,6 +1086,35 @@ pub fn analyze(
             safety: None,
         });
     }
+    deferred_reasons(
+        &mut judged,
+        &facts.functions,
+        &facts.attached_methods,
+        &callees,
+        measured.as_ref(),
+    );
+    // A case whose `ints` run left no record: what that run checks
+    // (changed arguments, returned arguments, the calls each site made) is
+    // not known for any function, so none is judged (Momus's review of PR
+    // #97: a run that timed out left every function a candidate).
+    if let Some(m) = &measured
+        && !m.ints_missing.is_empty()
+    {
+        let cases = m
+            .ints_missing
+            .iter()
+            .map(|c| escape_controls(c))
+            .collect::<Vec<_>>()
+            .join(", ");
+        for j in &mut judged {
+            j.reasons.push(Reason::new(
+                "unmeasured",
+                format!(
+                    "케이스의 기록 실행이 기록 없이 끝나(시간 초과나 실패) 인자 변경, 돌려준 값, 호출 자리를 판정하지 못했습니다: {cases}"
+                ),
+            ));
+        }
+    }
     let keys: Vec<(String, u32)> = facts
         .functions
         .iter()
@@ -1036,6 +1133,151 @@ pub fn analyze(
         },
         records,
     )
+}
+
+/// Own reasons proven to say only how a method's values or shape cross
+/// the boundary, never what calling it does: a project method of a
+/// deferred name with no other reason is free of effects, and a call site
+/// the cases never reached may stay unjudged beside it. Each one names
+/// the signature or the observed values (`boundary`, `arg_types`,
+/// `return_types`, `int_range`), the kind of method (`method`: of a class
+/// that is no record, a setter, which only an assignment runs, a mangled
+/// or doubled name) or of definition (`one_line`, `variadic`); whatever
+/// the body does is in the facts beside it, calls of what no static fact
+/// settles included (`dynamic`, Argus's third review of PR #97: a
+/// parameter's default `print` called as `out(k)`, `self.sink(k)`), and
+/// so are the constructors of what it makes (`makes`). Every other reason
+/// counts as an effect, or one not known: `project_class` (a class that is
+/// no record may do anything when made or used: Argus's third review, a
+/// constructor appending to a module list), `unsupported` (what the facts
+/// do not read, a decorator's wrapper: Argus's second review),
+/// `method_calls`, `async`, `generator`, a returned argument and what a
+/// new code may mean (an allow list fails closed).
+const NO_EFFECT_CODES: &[&str] = &[
+    "boundary",
+    "method",
+    "arg_types",
+    "return_types",
+    "int_range",
+    "one_line",
+    "variadic",
+];
+
+/// Unknown calls a `dynamic` reason lists before "외 N개".
+const MAX_SHOWN_CALLS: usize = 5;
+
+/// Whether `reasons` (a method's own) say it may have an effect.
+fn has_effect(reasons: &[Reason]) -> bool {
+    reasons.iter().any(|r| !NO_EFFECT_CODES.contains(&r.code))
+}
+
+/// `method_calls` for each use of a method name a builtin value has, on
+/// an object no static fact settles (`FunctionFacts::deferred`), that a
+/// project method with an effect also has (its own, or one of a function
+/// it calls, `callees` with the cases' calls) and the cases never reached
+/// as a call (a name taken without a call is never reached): nothing says
+/// whether that call is the builtin's or the method's (PR #97 review: a
+/// branch the cases do not take hid `STORE.get` printing). A site the
+/// cases reached is judged by what it called: a project method is in the
+/// bundle through the cases' calls, a builtin's is no project call.
+/// Without a sample nothing is reached, so `convert --partial` refuses
+/// such a function. A method is free of effects only when its own
+/// reasons, those of what it calls and those of the constructor hooks of
+/// what it makes (`makes`) are all [`NO_EFFECT_CODES`]; calling what its
+/// object holds (`self.sink(k)`, `self.log.info(..)`) is `dynamic`
+/// (Argus's third review of PR #97), and so are calling a module-level
+/// name that holds no project function or builtin (`HOOK(k)`), handing
+/// the own object or what it holds to a builtin that calls it
+/// (`map(self.emit, ..)`) and a method of a class whose body holds more
+/// than fields, methods and constants (`d = Desc()`, `class_values`;
+/// Argus's fourth review). A name put on a project class from
+/// outside its body (`attached`) is a method whose effects are not known.
+fn deferred_reasons(
+    judged: &mut [Judged],
+    functions: &[FunctionFacts],
+    attached: &[String],
+    callees: &[Vec<usize>],
+    measured: Option<&Measured>,
+) {
+    if functions.iter().all(|f| f.deferred.is_empty()) {
+        return;
+    }
+    let n = judged.len();
+    let mut callers: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (i, list) in callees.iter().enumerate() {
+        for &c in list {
+            callers[c].push(i);
+        }
+    }
+    // Making a class runs its constructor hooks (`makes`): an edge for
+    // this judging only. Making an error class, which crosses the
+    // boundary, is no `project_class`; its hooks still run (Argus's third
+    // review of PR #97). A hook no function is (`*`, too many bases) is
+    // an effect not known. An id defined twice in one class is both
+    // definitions.
+    let mut index: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (i, f) in functions.iter().enumerate() {
+        index.entry(f.id.as_str()).or_default().push(i);
+    }
+    let mut makes_unknown = vec![false; n];
+    for (i, f) in functions.iter().enumerate() {
+        for hook in &f.makes {
+            match index.get(hook.as_str()) {
+                Some(hooks) => hooks.iter().for_each(|&h| callers[h].push(i)),
+                None => makes_unknown[i] = true,
+            }
+        }
+    }
+    let mut effect = vec![false; n];
+    let mut queue: Vec<usize> = (0..n)
+        .filter(|&i| has_effect(&judged[i].reasons) || makes_unknown[i])
+        .collect();
+    for &i in &queue {
+        effect[i] = true;
+    }
+    while let Some(i) = queue.pop() {
+        for &c in &callers[i] {
+            if !effect[c] {
+                effect[c] = true;
+                queue.push(c);
+            }
+        }
+    }
+    let names: BTreeSet<&str> = functions
+        .iter()
+        .zip(&effect)
+        .filter(|(f, e)| f.method && **e)
+        .map(|(f, _)| f.name.as_str())
+        .chain(attached.iter().map(String::as_str))
+        .collect();
+    for (i, f) in functions.iter().enumerate() {
+        let reached = measured.and_then(|m| m.sites.get(&f.file));
+        let open: Vec<String> = f
+            .deferred
+            .iter()
+            .filter(|(line, col, name, call)| {
+                names.contains(name.as_str())
+                    && !(*call && reached.is_some_and(|r| r.contains(&(*line, *col))))
+            })
+            .map(|(line, _, name, call)| {
+                let name = escape_controls(name);
+                if *call {
+                    format!("{line}행 .{name}()")
+                } else {
+                    format!("{line}행 .{name}(호출하지 않고 꺼냄)")
+                }
+            })
+            .collect();
+        if !open.is_empty() {
+            judged[i].reasons.push(Reason::new(
+                "method_calls",
+                format!(
+                    "케이스가 지나지 않은 호출: {}. 클래스를 정할 수 없는 객체에 쓴 이름이고, 같은 이름의 프로젝트 메서드가 입출력·상태 변경 같은 효과를 내거나 효과를 알 수 없습니다(데코레이터, 클래스 밖에서 붙인 메서드). 케이스가 그 호출을 지나야 무엇을 불렀는지 알 수 있어 뺍니다",
+                    open.join(", ")
+                ),
+            ));
+        }
+    }
 }
 
 /// The judging every language shares, once each function has its own
@@ -1243,6 +1485,9 @@ pub fn measure(sample: &Sample, isolation: crate::sandbox::Isolation) -> Result<
                         measured
                             .missing
                             .push(format!("{} ({mode}): 기록이 없습니다", case.name));
+                        if mode == "ints" {
+                            measured.ints_missing.push(case.name.clone());
+                        }
                         continue;
                     }
                 },
@@ -1250,6 +1495,9 @@ pub fn measure(sample: &Sample, isolation: crate::sandbox::Isolation) -> Result<
                     measured
                         .missing
                         .push(format!("{} ({mode}): {e}", case.name));
+                    if mode == "ints" {
+                        measured.ints_missing.push(case.name.clone());
+                    }
                     continue;
                 }
             };
@@ -1311,12 +1559,27 @@ pub fn measure(sample: &Sample, isolation: crate::sandbox::Isolation) -> Result<
                         measured.aliased.insert(key);
                     }
                 }
+                for key in one["alias_unchecked"].as_array().into_iter().flatten() {
+                    if let Some(key) = key_of(key) {
+                        measured.alias_unchecked.insert(key);
+                    }
+                }
                 for pair in one["edges"].as_array().into_iter().flatten() {
                     if let Some(pair) = pair.as_array()
                         && let [from, to] = pair.as_slice()
                         && let (Some(from), Some(to)) = (key_of(from), key_of(to))
                     {
                         measured.edges.insert((from, to));
+                    }
+                }
+                for (file, rows) in one["sites"].as_object().into_iter().flatten() {
+                    let reached = measured.sites.entry(file.clone()).or_default();
+                    for row in rows.as_array().into_iter().flatten() {
+                        if let (Some(line), Some(col)) = (row[0].as_u64(), row[1].as_u64())
+                            && let (Ok(line), Ok(col)) = (u32::try_from(line), u32::try_from(col))
+                        {
+                            reached.insert((line, col));
+                        }
                     }
                 }
                 for (key, names) in one["mutated"].as_object().into_iter().flatten() {
@@ -1395,6 +1658,20 @@ pub fn suggest(options: &SuggestOptions) -> Result<bool, Error> {
             for why in &measured.missing {
                 progress(options.json, &format!("  프로파일 없음  {why}"));
             }
+            if !measured.ints_missing.is_empty() {
+                progress(
+                    options.json,
+                    &format!(
+                        "  판정 안 됨  기록 실행이 기록 없이 끝난 케이스가 있어 어느 함수도 후보로 두지 않습니다: {}",
+                        measured
+                            .ints_missing
+                            .iter()
+                            .map(|c| escape_controls(c))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                );
+            }
             for case in &measured.partly_checked {
                 progress(
                     options.json,
@@ -1445,6 +1722,7 @@ pub fn report_json(analysis: &Analysis, facts: &Facts) -> Value {
         "boundary_cost_us": PY_BOUNDARY_SECONDS * 1e6,
         "profiled_cases": analysis.measured.as_ref().map(|m| m.cases),
         "partly_checked_cases": analysis.measured.as_ref().map(|m| &m.partly_checked),
+        "unmeasured_cases": analysis.measured.as_ref().map(|m| &m.ints_missing),
         "wall_s": analysis.measured.as_ref().map(|m| m.wall_s),
         "candidates": candidates,
         "excluded": excluded,
