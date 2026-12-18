@@ -1092,6 +1092,143 @@ fn suggest_counts_effects_behind_a_constructor_or_a_called_parameter() {
     }
 }
 
+/// Argus's fourth review of PR #97 (probes shapes5, shapes6): a method
+/// whose effect goes through a module-level name it calls (`MakeT()`,
+/// `HOOK(k)`, `EMIT2(k)`), through what it hands to a builtin that calls
+/// it (`map(self, ..)`, `map(self.EMIT, ..)`, `map(self.emit, ..)`) or
+/// through a value in its class body (`d = Desc()`) has an effect, so the
+/// functions calling it by a builtin's method name on a branch the cases
+/// never take are left out. Controls: module-level names holding project
+/// functions, project functions, own methods and builtins handed to
+/// builtins, and class bodies of fields, constants and docstrings only.
+#[test]
+fn suggest_counts_effects_behind_module_names_passed_values_and_class_bodies() {
+    let dir = tempfile::tempdir().unwrap();
+    let m10 = concat!(
+        "from dataclasses import dataclass, field\n\nTALLY = []\n\n\n",
+        "def _pure(x):\n    return x\n\n\nPICK = _pure\nALIAS = PICK\n\n\n",
+        "class Tally:\n    def __init__(self):\n        TALLY.append(1)\n\n\nMakeT = Tally\n\n\n",
+        "class Desc:\n    def __get__(self, obj, owner):\n        TALLY.append(1)\n        return 1\n\n\n",
+        "class Hook:\n    def __call__(self, k):\n        TALLY.append(k)\n        return k\n\n\n",
+        "HOOK = Hook()\nEMIT2 = lambda k: TALLY.append(k)  # noqa: E731\n\n\n",
+        "@dataclass\nclass B3:\n    base: int\n    EMIT = print\n\n",
+        "    def rsplit(self, k):\n        list(map(self.EMIT, [k]))\n        return self.base\n\n\n",
+        "@dataclass\nclass B4:\n    base: int\n\n    def index(self, k):\n        MakeT()\n        return self.base + k\n\n\n",
+        "@dataclass\nclass B5:\n    base: int\n    d = Desc()\n\n    def count(self, k):\n        return self.d + k\n\n\n",
+        "@dataclass\nclass B7:\n    base: int\n\n    def __call__(self, k):\n        TALLY.append(k)\n        return k\n\n",
+        "    def upper(self, k):\n        return list(map(self, [k]))[0]\n\n\n",
+        "class C12:\n    def __init__(self, base):\n        self.base = base\n        self.emit = print\n\n",
+        "    def splitlines(self, k):\n        list(map(self.emit, [k]))\n        return self.base\n\n\n",
+        "@dataclass\nclass B14:\n    base: int\n\n    def expandtabs(self, k):\n        HOOK(k)\n        return self.base\n\n\n",
+        "@dataclass\nclass B15:\n    base: int\n\n    def center(self, k):\n        EMIT2(k)\n        return self.base\n\n\n",
+        "@dataclass\nclass R1:\n    \"\"\"No effect.\"\"\"\n\n    base: int\n    extra: int = field(default=0)\n    LIMIT = 3\n\n",
+        "    def helper(self, v):\n        return v + self.LIMIT\n\n",
+        "    def strip(self, k):\n        total = PICK(k) + ALIAS(k) + sorted([k], key=_pure)[0] + len(max([str(k)], key=len))\n",
+        "        total += sum(map(int, [k])) + list(map(lambda v: v, [k]))[0] + list(map(self.helper, [k]))[0]\n",
+        "        return total + self.base + self.extra + list(map(PICK, [k]))[0]\n\n\n",
+        "@dataclass\nclass R2:\n    base: int\n    SCALE = 2 * 3\n    NAMES = (\"a\", \"b\")\n\n",
+        "    def lower(self, k):\n        return self.base * self.SCALE + len(self.NAMES) + k\n\n\n",
+        "def q12(t, k: int, rare: bool) -> int:\n    if rare:\n        return t.rsplit(k)\n    return k\n\n\n",
+        "def q13(t, k: int, rare: bool) -> int:\n    if rare:\n        return t.index(k)\n    return k\n\n\n",
+        "def q14(t, k: int, rare: bool) -> int:\n    if rare:\n        return t.count(k)\n    return k\n\n\n",
+        "def q16(t, k: int, rare: bool) -> int:\n    if rare:\n        return t.upper(k)\n    return k\n\n\n",
+        "def q21(t, k: int, rare: bool) -> int:\n    if rare:\n        return t.splitlines(k)\n    return k\n\n\n",
+        "def q23(t, k: int, rare: bool) -> int:\n    if rare:\n        return t.expandtabs(k)\n    return k\n\n\n",
+        "def q24(t, k: int, rare: bool) -> int:\n    if rare:\n        return t.center(k)\n    return k\n\n\n",
+        "def c1(t, k: int, rare: bool) -> int:\n    if rare:\n        return t.strip(k)\n    return k\n\n\n",
+        "def c2(t, k: int, rare: bool) -> int:\n    if rare:\n        return t.lower(k)\n    return k\n",
+    );
+    // `R2` keeps a class-level value the boundary does not take (`SCALE`),
+    // so `c2` gets a record that crosses it; its call is still judged by
+    // the project methods named `lower`.
+    let main = concat!(
+        "import sys\n\nfrom m10 import B4, B7, B14, B15, R1, q12, q13, q14, q16, q21, q23, q24, c1, c2\n\n",
+        "if __name__ == \"__main__\":\n    rare = len(sys.argv) > 1\n",
+        "    print(q12(B4(1), 2, rare), q13(B4(1), 2, rare), q14(B4(1), 2, rare), q16(B7(1), 2, rare))\n",
+        "    print(q21(B4(1), 2, rare), q23(B14(1), 2, rare), q24(B15(1), 2, rare))\n",
+        "    print(c1(R1(1), 2, rare), c2(B4(1), 2, rare))\n",
+    );
+    let sample = py_sample(
+        dir.path(),
+        "m10",
+        &[("m10.py", m10), ("main.py", main)],
+        &[("plain", "[]")],
+    );
+    let facts =
+        rustport::partial::read_facts(&sample.join("src")).unwrap_or_else(|e| panic!("{e:?}"));
+    let function = |id: &str| {
+        facts
+            .functions
+            .iter()
+            .find(|f| f.id == id)
+            .unwrap_or_else(|| panic!("{id}"))
+    };
+    let unknown = |id: &str| -> Vec<String> {
+        function(id)
+            .unknown_calls
+            .iter()
+            .map(|(_, c)| c.clone())
+            .collect()
+    };
+    let values = |id: &str| -> Vec<String> {
+        function(id)
+            .class_values
+            .iter()
+            .map(|(_, c)| c.clone())
+            .collect()
+    };
+    for (id, callee) in [
+        ("B3.rsplit", "self.EMIT"),
+        ("B4.index", "MakeT"),
+        ("B7.upper", "self"),
+        ("C12.splitlines", "self.emit"),
+        ("B14.expandtabs", "HOOK"),
+        ("B15.center", "EMIT2"),
+    ] {
+        assert_eq!(unknown(&format!("m10.py:{id}")), [callee], "{id}");
+    }
+    assert_eq!(values("m10.py:B3.rsplit"), ["m10.py:B3.EMIT"]);
+    assert_eq!(values("m10.py:B5.count"), ["m10.py:B5.d"]);
+    assert!(unknown("m10.py:B5.count").is_empty());
+    for id in ["m10.py:R1.strip", "m10.py:R2.lower", "m10.py:B4.index"] {
+        assert!(values(id).is_empty(), "{id}: {:?}", function(id));
+    }
+    let strip = function("m10.py:R1.strip");
+    assert!(strip.unknown_calls.is_empty(), "{strip:?}");
+    for callee in ["m10.py:_pure", "m10.py:R1.helper"] {
+        assert!(strip.calls.contains(&callee.to_string()), "{strip:?}");
+    }
+    let report = suggest(&sample, false, dir.path());
+    let count = entry(&report, "m10.py:B5.count");
+    assert!(codes(count).contains(&"dynamic".to_string()), "{count}");
+    assert!(details(count).contains("m10.py:B5.d (60행)"), "{count}");
+    for (id, name) in [
+        ("q12", "rsplit"),
+        ("q13", "index"),
+        ("q14", "count"),
+        ("q16", "upper"),
+        ("q21", "splitlines"),
+        ("q23", "expandtabs"),
+        ("q24", "center"),
+    ] {
+        let e = entry(&report, &format!("m10.py:{id}"));
+        assert!(codes(e).contains(&"method_calls".to_string()), "{id}: {e}");
+        assert!(
+            details(e).contains("케이스가 지나지 않은 호출")
+                && details(e).contains(&format!(".{name}()")),
+            "{id}: {e}"
+        );
+    }
+    for id in ["c1", "c2"] {
+        let e = entry(&report, &format!("m10.py:{id}"));
+        assert!(codes(e).is_empty(), "{id}: {e}");
+    }
+    for id in ["R1.strip", "R2.lower"] {
+        let e = entry(&report, &format!("m10.py:{id}"));
+        assert!(!codes(e).contains(&"dynamic".to_string()), "{id}: {e}");
+    }
+}
+
 /// A function reading a module-level name uses what made it (Momus's
 /// second review of PR #97: `LOG.warning(..)` on `LOG =
 /// logging.getLogger(..)`, in a branch the case does not take, left
@@ -3026,6 +3163,84 @@ fn facts_read_unknown_calls_defaults_and_local_imports_of_2000_in_time() {
             assert_eq!(f.makes.len(), 65, "{f:?}");
             assert!(f.makes.contains(&format!("{file}:E{last}.__init__")));
             assert!(f.makes.contains(&"*".to_string()), "{f:?}");
+            fastest = fastest.min(elapsed.as_secs_f64());
+        }
+        took.push(fastest);
+    }
+    assert!(
+        took[1] < 3.0 * took[0] + 1.0,
+        "n=2000 {:.2}s, n=4000 {:.2}s",
+        took[0],
+        took[1]
+    );
+}
+
+/// The facts of Argus's fourth review of PR #97 on worst shapes, n = 2000
+/// and 4000 (4000 within three times 2000 plus a second): n methods, a
+/// thousand a file, each calling a module-level name at the end of a
+/// chain of n names (`H1 = H0`, .., `H0 = print`, across the files; each
+/// name followed once) and one holding its class (`MK1 = C1`, unknown),
+/// handing both kinds to `map`, and handing what its object holds
+/// (unknown); its class is the end of a chain of a thousand classes each
+/// deriving from the one before, holding a constant and a callable in its
+/// body (`class_values`: each class's bases walked once, at most 64).
+#[test]
+fn facts_read_module_names_passed_values_and_class_bodies_of_2000_in_time() {
+    let mut took = Vec::new();
+    for n in [2000usize, 4000] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        let per_file = 1000;
+        for k in 0..n / per_file {
+            let mut text = String::new();
+            if k == 0 {
+                text.push_str("H_start = print\n\n\n");
+            } else {
+                text.push_str(&format!(
+                    "from names{} import H{} as H_start\n\n\n",
+                    k - 1,
+                    k * per_file - 1
+                ));
+            }
+            for i in k * per_file..(k + 1) * per_file {
+                let (before, base) = if i == k * per_file {
+                    ("H_start".to_string(), "object".to_string())
+                } else {
+                    (format!("H{}", i - 1), format!("C{}", i - 1))
+                };
+                text.push_str(&format!(
+                    "H{i} = {before}\n\n\nclass C{i}({base}):\n    LIMIT = {i}\n    EMIT = H{i}\n\n    def m{i}(self, k):\n        H{i}(k)\n        MK{i}()\n        list(map(H{i}, [k]))\n        list(map(MK{i}, [k]))\n        list(map(self.emit, [k]))\n        return k + self.LIMIT\n\n\nMK{i} = C{i}\n\n\n"
+                ));
+            }
+            write(&src.join(format!("names{k}.py")), &text);
+        }
+        let file = format!("names{}.py", (n - 1) / per_file);
+        let last = n - 1;
+        let mut fastest = f64::MAX;
+        for _ in 0..2 {
+            let started = Instant::now();
+            let facts = rustport::partial::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+            let elapsed = started.elapsed();
+            assert!(elapsed.as_secs() < 60, "n={n}: {elapsed:?}");
+            let f = facts
+                .functions
+                .iter()
+                .find(|f| f.id == format!("{file}:C{last}.m{last}"))
+                .unwrap_or_else(|| panic!("m{last}"));
+            let unknown: Vec<String> = f.unknown_calls.iter().map(|(_, c)| c.clone()).collect();
+            // `MK{last}()` and `map(MK{last}, ..)`, then `map(self.emit, ..)`.
+            let mk = format!("MK{last}");
+            assert_eq!(unknown, [mk.as_str(), mk.as_str(), "self.emit"], "{f:?}");
+            assert!(f.builtins.contains(&"print".to_string()), "{f:?}");
+            // The bases walked stop at 64 classes, the rest not known.
+            assert_eq!(f.class_values.len(), 65, "{f:?}");
+            assert!(f.class_values.iter().any(|(_, v)| v == "*"), "{f:?}");
+            assert!(
+                f.class_values
+                    .iter()
+                    .any(|(_, v)| *v == format!("{file}:C{last}.EMIT")),
+                "{f:?}"
+            );
             fastest = fastest.min(elapsed.as_secs_f64());
         }
         took.push(fastest);
