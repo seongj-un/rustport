@@ -959,14 +959,16 @@ fn suggest_counts_methods_put_on_a_class_from_outside() {
 fn suggest_counts_effects_behind_a_constructor_or_a_called_parameter() {
     let dir = tempfile::tempdir().unwrap();
     let mut m9 = String::from(concat!(
-        "import threading\nfrom dataclasses import dataclass\n\nTALLY = []\nSINK = print\n\n\n",
+        "import logging\nimport threading\nfrom dataclasses import dataclass\n\nTALLY = []\nSINK = print\n\n\n",
         "class Worker(threading.Thread):\n    pass\n\n\n",
         "@dataclass\nclass A13:\n    base: int\n\n    def find(self, k):\n        Worker()\n        return self.base + k\n\n\n",
         "class Tally:\n    def __init__(self):\n        TALLY.append(1)\n\n\n",
         "@dataclass\nclass A9:\n    base: int\n\n    def startswith(self, k):\n        Tally()\n        return self.base + k\n\n\n",
         "@dataclass\nclass A10:\n    base: int\n\n    def split(self, k, out=print):\n        out(k)\n        return self.base\n\n\n",
         "@dataclass\nclass A11:\n    base: int\n\n    def rsplit(self, k, out=SINK):\n        out(k)\n        return self.base\n\n\n",
-        "class Store:\n    def __init__(self):\n        self.sink = print\n\n    def count(self, k):\n        self.sink(k)\n        return k\n\n\n",
+        "class Store:\n    def __init__(self):\n        self.sink = print\n        self.log = logging.getLogger(\"m9\")\n        self.cache = {}\n\n",
+        "    def count(self, k):\n        self.sink(k)\n        return k\n\n",
+        "    def lookup(self, k):\n        self.log.info(k)\n        return self.cache.get(k, 0) + len(self.cache.items())\n\n\n",
         "@dataclass\nclass P:\n    x: int\n\n    @classmethod\n    def make(cls, x: int) -> \"P\":\n        return cls(x)\n\n\n",
         "class Boom(Exception):\n    def __init__(self, k):\n        TALLY.append(k)\n        super().__init__(k)\n\n\n",
         "class Sub(Boom):\n    pass\n\n\nclass Quiet(Exception):\n    pass\n\n\n",
@@ -1029,6 +1031,15 @@ fn suggest_counts_effects_behind_a_constructor_or_a_called_parameter() {
         .map(|(_, c)| c.as_str())
         .collect();
     assert_eq!(unknown, ["self.sink"], "{count:?}");
+    // A field no annotation settles: a name only it may have is not known;
+    // a builtin value's (`get`, `items`) is judged as a method name.
+    let lookup = function("m9.py:Store.lookup");
+    let unknown: Vec<&str> = lookup
+        .unknown_calls
+        .iter()
+        .map(|(_, c)| c.as_str())
+        .collect();
+    assert_eq!(unknown, ["self.log.info"], "{lookup:?}");
     let strip = function("m9.py:B1.strip");
     assert!(strip.unknown_calls.is_empty(), "{strip:?}");
     assert!(

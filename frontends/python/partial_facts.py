@@ -1812,7 +1812,8 @@ class Facts:
         # what its object holds is one too: a name no method of its class
         # or project bases is (`self.sink(k)` with `self.sink = print`),
         # or a method of a field no annotation settles (`self.log.info(..)`
-        # with `self.log = logging.getLogger(..)`).
+        # with `self.log = logging.getLogger(..)`) whose name no project
+        # method and no builtin value has.
         unknown_calls = set()
 
         def own_rooted(receiver):
@@ -1840,7 +1841,11 @@ class Facts:
                             known = self.lineage_methods(owner)
                             if known is None or callee.attr not in known:
                                 unknown_calls.add((node.lineno, short_text(callee)))
-                        elif receiver_kind(callee.value) is None:
+                        elif receiver_kind(callee.value) is None and callee.attr not in BUILTIN_ATTRS \
+                                and callee.attr not in self.methods_by_name and callee.attr not in self.attached:
+                            # A project method's name is judged as a
+                            # method name (unresolved, or at each call
+                            # site), and so is a builtin value's.
                             unknown_calls.add((node.lineno, short_text(callee)))
                 # A method name: none on a builtin value; on an object a
                 # field chain settles, that class's; on one nothing settles,
