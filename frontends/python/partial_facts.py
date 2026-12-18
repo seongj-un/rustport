@@ -570,6 +570,8 @@ class Facts:
         self.attached = {}
         # (rel, name) of a module-level name -> what made it (`made_by`).
         self.made = {}
+        # (rel, name) of a module-level name -> `holds_function`.
+        self.holds = {}
 
     def near(self, owner):
         """`owner` and the project classes its fields' annotations name, at
@@ -1229,6 +1231,66 @@ class Facts:
             self.made[k] = (frozenset(external), frozenset(builtins_used), frozenset(calls), unknown)
             stack.pop()
         return self.made[key]
+
+    def holds_function(self, rel, name):
+        """Whether module-level `name` of `rel` holds a project function or
+        a builtin: each value bound to it at the top level is one (`SINK =
+        print`, `PICK = rank`) or a module-level name that holds one (`OUT
+        = SINK`), as `made_direct` names it. Calling it calls that. A class,
+        an object, a lambda, a call's result, a name bound otherwise or
+        anything else is not known (Argus's fourth review of PR #97:
+        `MakeT = Tally`, `HOOK = Hook()` and `EMIT2 = lambda k: ..` called by
+        name ran code no fact named). A chain of n names takes n steps; a
+        cycle holds nothing known."""
+        key = (rel, name)
+        done = self.holds.get(key)
+        if done is not None:
+            return done
+        opened = {}
+        stack = [key]
+        while stack:
+            k = stack[-1]
+            if k in self.holds:
+                stack.pop()
+                continue
+            if k not in opened:
+                follow = self.held_names(*k)
+                opened[k] = follow
+                waiting = [d for d in follow or () if d not in self.holds and d not in opened]
+                if waiting:
+                    stack.extend(waiting)
+                    continue
+            follow = opened[k]
+            # A name still open here is on a cycle: not known.
+            self.holds[k] = follow is not None and all(self.holds.get(d, False) for d in follow)
+            stack.pop()
+        return self.holds[key]
+
+    def held_names(self, rel, name):
+        """For `holds_function`: None when a value bound to module-level
+        `name` of `rel` is no project function, builtin or module-level
+        name (or a binding has no value), else the module-level names
+        (rel, name) its values are."""
+        module = self.modules.get(rel)
+        values = module.values.get(name, []) if module is not None else []
+        if not values or module.state.get(name) != len(values):
+            return None
+        follow = []
+        for value in values:
+            chain = dotted_chain(value)
+            if chain is None:
+                return None
+            found, used = self.resolve_chain(module, chain[0], chain[1])
+            if found is None:
+                if chain[1] or chain[0] not in BUILTIN_NAMES:
+                    return None
+            elif found[0] == "function" and used == len(chain[1]):
+                continue
+            elif found[0] == "state" and used == len(chain[1]):
+                follow.append((found[1], found[2]))
+            else:
+                return None
+        return follow
 
     def member(self, rel, name, depth):
         target = self.modules.get(rel)
@@ -1930,6 +1992,12 @@ class Facts:
                         external.add(found[1])
                     elif found[0] == "state":
                         reads_state.add(f"{found[1]}:{found[2]}")
+                        # Calling a module-level name calls what it holds
+                        # (`HOOK(k)` with `HOOK = Hook()`): known only as a
+                        # project function or builtin (Argus's fourth
+                        # review of PR #97).
+                        if used == len(chain[1]) and not self.holds_function(found[1], found[2]):
+                            unknown_calls.add((node.lineno, short_text(node.func)))
                 elif isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Load):
                     if id(node) in seen:
                         continue
