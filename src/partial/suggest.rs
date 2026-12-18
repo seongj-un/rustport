@@ -502,6 +502,30 @@ fn own_reasons(
             ),
         ));
     }
+    if !f.class_values.is_empty() {
+        let mut shown: Vec<String> = f
+            .class_values
+            .iter()
+            .take(MAX_SHOWN_CALLS)
+            .map(|(line, name)| {
+                if name == "*" {
+                    "기반 클래스가 64개를 넘어 다 보지 못함".to_string()
+                } else {
+                    format!("{} ({line}행)", escape_controls(name))
+                }
+            })
+            .collect();
+        if f.class_values.len() > MAX_SHOWN_CALLS {
+            shown.push(format!("외 {}개", f.class_values.len() - MAX_SHOWN_CALLS));
+        }
+        reasons.push(Reason::new(
+            "dynamic",
+            format!(
+                "클래스나 그 기반 클래스의 본문에 필드·메서드·상수가 아닌 값이 있습니다: {}. 그 값을 읽거나 부를 때 무엇이 도는지(디스크립터, 호출 가능한 값) 알 수 없어 뺍니다",
+                shown.join(", ")
+            ),
+        ));
+    }
     if !f.made_unknown.is_empty() {
         let names: Vec<String> = f.made_unknown.iter().map(|n| escape_controls(n)).collect();
         reasons.push(Reason::new(
@@ -1108,7 +1132,12 @@ fn has_effect(reasons: &[Reason]) -> bool {
 /// reasons, those of what it calls and those of the constructor hooks of
 /// what it makes (`makes`) are all [`NO_EFFECT_CODES`]; calling what its
 /// object holds (`self.sink(k)`, `self.log.info(..)`) is `dynamic`
-/// (Argus's third review of PR #97). A name put on a project class from
+/// (Argus's third review of PR #97), and so are calling a module-level
+/// name that holds no project function or builtin (`HOOK(k)`), handing
+/// the own object or what it holds to a builtin that calls it
+/// (`map(self.emit, ..)`) and a method of a class whose body holds more
+/// than fields, methods and constants (`d = Desc()`, `class_values`;
+/// Argus's fourth review). A name put on a project class from
 /// outside its body (`attached`) is a method whose effects are not known.
 fn deferred_reasons(
     judged: &mut [Judged],

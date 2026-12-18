@@ -175,6 +175,14 @@ pub struct FunctionFacts {
     /// third review of PR #97).
     #[serde(default)]
     pub makes: Vec<String>,
+    /// For a method: what the bodies of its class and of the project
+    /// classes it derives from hold besides fields, methods, class-level
+    /// constants and docstrings (`d = Desc()`, `EMIT = print`), (line,
+    /// `rel:Class.name`); `*` when the bases were too many to walk. Reading
+    /// or calling one through the object runs code no fact names (Argus's
+    /// fourth review of PR #97).
+    #[serde(default)]
+    pub class_values: Vec<(u32, String)>,
 }
 
 /// A parameter: `positional`, `keyword_only`, `var_positional` or

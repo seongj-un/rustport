@@ -118,6 +118,10 @@ BUILTIN_ATTRS = frozenset(name for kind in BUILTIN_VALUE_TYPES for name in dir(k
 # expression makes itself (no call of anything but builtin values').
 LITERAL_NODES = (ast.Constant, ast.JoinedStr, ast.List, ast.Tuple, ast.Dict, ast.Set, ast.ListComp,
                  ast.SetComp, ast.DictComp, ast.GeneratorExp)
+# What a value made of constants alone is built from (`30`, `("a", "b")`,
+# `-1`, `60 * 5`): reading it runs no code.
+PLAIN_NODES = (ast.Constant, ast.Tuple, ast.List, ast.Set, ast.Dict, ast.UnaryOp, ast.BinOp,
+               ast.expr_context, ast.operator, ast.unaryop)
 # Past this many outside modules, builtins and project functions behind
 # one module-level name (`made_by`), what made it is not followed.
 MAX_MADE = 64
@@ -190,6 +194,11 @@ def short_text(node):
     """`node`'s source, at most 80 characters."""
     text = ast.unparse(node)
     return text if len(text) <= 80 else text[:77] + "..."
+
+
+def plain_value(node):
+    """Whether `node` is made of constants alone (PLAIN_NODES)."""
+    return all(isinstance(n, PLAIN_NODES) for n in ast.walk(node))
 
 
 def object_class(node, me, hinted):
@@ -551,6 +560,10 @@ class Facts:
         self.hook_table = {}
         self.lineage_table = {}
         self.lineage_names = {}
+        # (rel, class) -> `body_values`, `class_values`, made when first
+        # asked.
+        self.body_table = {}
+        self.values_table = {}
         for rel, module in self.modules.items():
             for name, node in module.classes.items():
                 methods = {m.name: method_kind(m) for m in node.body
@@ -1146,6 +1159,82 @@ class Facts:
         names = None if cut else {m for c in classes for m in self.class_methods.get(c, {})}
         self.lineage_names[key] = names
         return names
+
+    def class_values(self, key):
+        """What the bodies of class `key` (rel, name) and of its project
+        bases (`lineage`) hold besides fields and methods (`body_values`),
+        [(line, "rel:Class.name")], and (line, MAKES_UNKNOWN) when the
+        bases were cut. Reading or calling one through the object (a
+        descriptor's `__get__`, `EMIT = print`) runs code no fact names, so
+        the methods of such a class have effects not known (Argus's fourth
+        review of PR #97: `self.d` ran `Desc.__get__`)."""
+        found = self.values_table.get(key)
+        if found is not None:
+            return found
+        classes, cut = self.lineage(key)
+        out = [value for c in classes for value in self.body_values(c)]
+        if cut:
+            out.append((self.modules[key[0]].classes[key[1]].lineno, MAKES_UNKNOWN))
+        self.values_table[key] = out
+        return out
+
+    def body_values(self, key):
+        """The statements of class `key`'s own body that are no method
+        (`def`), no field (`x: int`, its default made of constants or a
+        `dataclasses.field(..)` of constants and builtins), no class-level
+        constant (`LIMIT = 3`), no docstring and no `pass`: [(line,
+        "rel:Class.name")], the name being what the statement binds or its
+        kind (`If`)."""
+        found = self.body_table.get(key)
+        if found is not None:
+            return found
+        rel, name = key
+        module = self.modules.get(rel)
+        node = module.classes.get(name) if module is not None else None
+        out = []
+        for member in node.body if node is not None else ():
+            if isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Pass)):
+                continue
+            if isinstance(member, ast.Expr) and isinstance(member.value, ast.Constant):
+                continue
+            if isinstance(member, ast.AnnAssign) and isinstance(member.target, ast.Name) \
+                    and (member.value is None or plain_value(member.value)
+                         or self.field_call(module, member.value)):
+                continue
+            if isinstance(member, ast.Assign) and all(isinstance(t, ast.Name) for t in member.targets) \
+                    and plain_value(member.value):
+                continue
+            if isinstance(member, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+                targets = member.targets if isinstance(member, ast.Assign) else [member.target]
+                bound = [n for t in targets for n in stored_names(t)] or [short_text(targets[0])]
+            elif isinstance(member, ast.ClassDef):
+                bound = [member.name]
+            else:
+                bound = [type(member).__name__]
+            out.append((member.lineno, f"{rel}:{name}.{'/'.join(bound)}"))
+        self.body_table[key] = out
+        return out
+
+    def field_call(self, module, value):
+        """Whether `value` is `dataclasses.field(..)` (or `field` imported
+        from it) whose arguments are constants or builtins
+        (`default_factory=list`)."""
+        if not isinstance(value, ast.Call):
+            return False
+        chain = dotted_chain(value.func)
+        if chain is None or (chain[1] or [chain[0]])[-1] != "field":
+            return False
+        found, _ = self.resolve_chain(module, chain[0], chain[1])
+        if found is None or found[0] != "external" or found[1] != "dataclasses":
+            return False
+        for arg in [*value.args, *(k.value for k in value.keywords)]:
+            if plain_value(arg):
+                continue
+            if isinstance(arg, ast.Name) and arg.id in BUILTIN_NAMES \
+                    and self.resolve_chain(module, arg.id, [])[0] is None:
+                continue
+            return False
+        return True
 
     def resolve_chain(self, module, root, attrs):
         """What `root.attrs...` names in `module`: ("function", rel, name),
@@ -2171,6 +2260,9 @@ class Facts:
                 made_unknown.add(state)
         found, unresolved = self.method_calls(seeds | settled_classes, attrs, far)
         calls |= found
+        # A method of a class whose body holds more than fields and methods
+        # (`class_values`).
+        class_values = sorted(set(self.class_values(owner))) if method else []
         return {
             "id": f"{module.rel}:{qualname}",
             "file": module.rel,
@@ -2213,6 +2305,8 @@ class Facts:
             # The module-level names it reads that a call nothing settles
             # made (`made_by`).
             "made_unknown": sorted(made_unknown),
+            # [line, "rel:Class.name"]: see `class_values`.
+            "class_values": [list(v) for v in class_values],
         }
 
 
