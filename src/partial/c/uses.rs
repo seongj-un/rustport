@@ -8,8 +8,10 @@
 //! - **string**: a `char` pointer without a length is read up to its NUL.
 //!   Evidence: a loop whose condition is one test of an item of that
 //!   pointer that ends at the NUL and nowhere else (`while (*p)`,
-//!   `for (; s[i]; i++)`, `while ((c = *s++) != '\0')`), the body never
-//!   leaving the loop early; or the pointer handed to a library function
+//!   `for (; s[i]; i++)`, `while ((c = *s++) != '\0')`), what walks to
+//!   the item (the pointer or the index) changed by one `++` every turn
+//!   and no other way, the body never leaving the loop early; or the
+//!   pointer handed to a library function
 //!   the C standard says reads a string ([`STRING_ARGS`]). A test beside
 //!   another (`i < 16 && f[i]`: a fixed-width field; `*p && *p != '\n'`),
 //!   or outside a loop condition (`if (rec[0] == 0)`), does not say the
@@ -36,7 +38,11 @@
 //!
 //! Locals bound to a parameter (`const char *p = line`, `size_t room =
 //! dst_size`) stand for it; for the evidence that n is reached only locals
-//! bound to it as it is (`size_t m = n`, not `n - 1`). Each expression is
+//! bound to it as it is (`size_t m = n`, not `n - 1`), and the pointer a
+//! count-down loop steps likewise. Pointers count forward only: the bind
+//! reads from where the parameter points, so no evidence comes through a
+//! pointer that may point before it (`p - k`, `p + off` for an `int off`,
+//! a variable bound to one or moved back by `--` or `-=`). Each expression is
 //! read with an explicit stack up to [`MAX_EXPR_NODES`] nodes and each loop
 //! body up to [`MAX_LOOP_NODES`]; past that there is no evidence, and a
 //! read counts for every pointer (failing closed).
@@ -150,8 +156,11 @@ enum Unit {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum As {
     /// A pointer: through `p + k`, `p++`, `?:` and casts that keep the
-    /// item type (`BitCast` too when the callee takes `void *`).
-    Pointer { bitcast: bool },
+    /// item type (`BitCast` too when the callee takes `void *`). Read as
+    /// it is, also through `p - k` and `p--`; `forward` (for evidence),
+    /// nothing at all once it may move back: `p - k`, `--p`, `p--`, or `p
+    /// + k` for a `k` that may be negative ([`nonnegative`]).
+    Pointer { bitcast: bool, forward: bool },
     /// A count: through `n - k`, `++`, `?:` and integer casts, not `n +
     /// k`, `n / 8` or `n * k` (larger or another unit).
     Count,
@@ -232,6 +241,11 @@ pub struct Uses<'a> {
     steps: Vec<Step<'a>>,
     /// Variables changed in place (`++`, `--`, `op=`, `&`), once per place.
     mutated: Vec<&'a str>,
+    /// Pointer variables that may move back: changed by `--`, `-=` or `+=`
+    /// a value that may be negative, or bound to a pointer read forward to
+    /// nothing ([`As::Pointer`]: `q = p - 1`). No evidence comes through
+    /// them, as through a variable bound to something else.
+    backs: Vec<&'a str>,
     /// Pointers read as strings.
     strings: Vec<Vec<&'a str>>,
     /// Pointers read through: every variable of the pointer expression;
@@ -313,7 +327,7 @@ fn roots(e: &Value, how: As) -> Option<Vec<&str>> {
             "ParenExpr" => stack.extend(children.first()),
             "ImplicitCastExpr" => {
                 let follow = match how {
-                    As::Pointer { bitcast } => {
+                    As::Pointer { bitcast, .. } => {
                         matches!(
                             cast_kind(n),
                             "LValueToRValue" | "NoOp" | "ArrayToPointerDecay"
@@ -335,11 +349,20 @@ fn roots(e: &Value, how: As) -> Option<Vec<&str>> {
                     out.push(id);
                 }
             }
-            "UnaryOperator" if matches!(opcode(n), "++" | "--") => stack.extend(children.first()),
+            "UnaryOperator" if matches!(opcode(n), "++" | "--") => {
+                if opcode(n) == "--" && matches!(how, As::Pointer { forward: true, .. }) {
+                    return None;
+                }
+                stack.extend(children.first());
+            }
             "BinaryOperator" => match (how, opcode(n)) {
-                (As::Pointer { .. }, "+") => {
+                (As::Pointer { forward, .. }, "+") => {
+                    if forward && children.iter().any(|c| !is_pointer(c) && !nonnegative(c)) {
+                        return None;
+                    }
                     stack.extend(children.iter().filter(|c| is_pointer(c)));
                 }
+                (As::Pointer { forward: true, .. }, "-") if is_pointer(n) => return None,
                 (As::Pointer { .. }, "-") if is_pointer(n) => stack.extend(children.first()),
                 (As::Count, "-") => stack.extend(children.first()),
                 _ => {}
@@ -350,6 +373,22 @@ fn roots(e: &Value, how: As) -> Option<Vec<&str>> {
     }
     Some(out)
 }
+
+/// An integer added to a pointer that cannot be negative: a literal, or a
+/// value of an unsigned type (`size_t`). `p + off` for an `int off` may
+/// point before `p`.
+fn nonnegative(e: &Value) -> bool {
+    let e = bare(e);
+    clang::kind(e) == "IntegerLiteral"
+        || type_of(e).starts_with("unsigned ")
+        || type_of(e) == "_Bool"
+}
+
+/// A pointer read for evidence: forward only ([`As::Pointer`]).
+const FORWARD: As = As::Pointer {
+    bitcast: false,
+    forward: true,
+};
 
 /// Every variable `e` names; None past [`MAX_EXPR_NODES`] nodes.
 fn all_refs(e: &Value) -> Option<Vec<&str>> {
@@ -483,24 +522,29 @@ fn count_of(size: &Value) -> Option<(Vec<&str>, Unit)> {
     Some((roots(size, As::Count)?, Unit::Bytes))
 }
 
-/// The pointer an item read names: `*p`, `p[i]`, `p->x`, or the item
-/// stored on the way (`(c = *s++)`).
-fn item_of(e: &Value) -> Option<Vec<&str>> {
+/// The item an item read names, read forward ([`FORWARD`]): the pointer's
+/// variables and the index of a subscript by one variable (`*p`, `p[0]`,
+/// `p->x`; `s[i]`, `*(s + i)`), through the item stored on the way
+/// (`(c = *s++)`).
+fn item_of(e: &Value) -> Option<(Vec<&str>, Option<&str>)> {
     let e = if clang::kind(e) == "BinaryOperator" && opcode(e) == "=" {
         bare(clang::children(e).get(1)?)
     } else {
         e
     };
-    roots(deref_base(e)?, As::Pointer { bitcast: false })
+    if let Some((p, i)) = subscript(e) {
+        return Some((p, Some(i)));
+    }
+    Some((roots(deref_base(e)?, FORWARD)?, None))
 }
 
 /// A loop condition that ends at a string's NUL and nowhere else: an item
 /// of one pointer tested alone (`*p`, `s[i]`, `(c = *s++)`) or compared
-/// unequal to zero (`*p != '\0'`). The pointer's variables.
-fn nul_test(cond: &Value) -> Option<Vec<&str>> {
+/// unequal to zero (`*p != '\0'`). The item ([`item_of`]).
+fn nul_test(cond: &Value) -> Option<(Vec<&str>, Option<&str>)> {
     let e = bare(cond);
-    if let Some(p) = item_of(e) {
-        return Some(p);
+    if let Some(item) = item_of(e) {
+        return Some(item);
     }
     let children = clang::children(e);
     if clang::kind(e) != "BinaryOperator" || opcode(e) != "!=" {
@@ -533,10 +577,7 @@ fn subscript(n: &Value) -> Option<(Vec<&str>, &str)> {
     };
     let at = parts.iter().position(is_pointer)?;
     let index = parts.get(1 - at.min(1))?;
-    Some((
-        roots(&parts[at], As::Pointer { bitcast: false })?,
-        exact_var(index)?,
-    ))
+    Some((roots(&parts[at], FORWARD)?, exact_var(index)?))
 }
 
 /// The variable a loop condition counts down by one a turn until zero:
@@ -660,13 +701,7 @@ impl<'a> Uses<'a> {
                     && let (Some(id), Some(init)) =
                         (n.get("id").and_then(Value::as_str), children.first())
                 {
-                    let how = if is_pointer(n) {
-                        As::Pointer { bitcast: false }
-                    } else {
-                        As::Count
-                    };
-                    self.aliases
-                        .push((id, roots(init, how), exact_var(init).is_some()));
+                    self.bind(id, is_pointer(n), init);
                 }
             }
             "BinaryOperator" => self.binary(n, children),
@@ -676,6 +711,9 @@ impl<'a> Uses<'a> {
                     && let Some(v) = operand.and_then(stored)
                 {
                     self.mutated.push(v);
+                    if opcode(n) == "--" && operand.is_some_and(is_pointer) {
+                        self.backs.push(v);
+                    }
                 }
                 if matches!(opcode(n), "++" | "--")
                     && let Some(base) = operand.and_then(|o| deref_base(bare(o)))
@@ -686,6 +724,14 @@ impl<'a> Uses<'a> {
             "CompoundAssignOperator" => {
                 if let Some(v) = children.first().and_then(stored) {
                     self.mutated.push(v);
+                    let back = match opcode(n) {
+                        "-=" => true,
+                        "+=" => !children.get(1).is_some_and(nonnegative),
+                        _ => false,
+                    };
+                    if back && children.first().is_some_and(is_pointer) {
+                        self.backs.push(v);
+                    }
                 }
                 if let Some(base) = children.first().and_then(|o| deref_base(bare(o))) {
                     self.reads.push(all_refs(base));
@@ -706,6 +752,25 @@ impl<'a> Uses<'a> {
         }
     }
 
+    /// A variable bound to `e` (a declaration or a store): it stands for
+    /// `e`'s variables, and a pointer that may point before them is a
+    /// [`Uses::backs`].
+    fn bind(&mut self, id: &'a str, pointer: bool, e: &'a Value) {
+        let how = if pointer {
+            As::Pointer {
+                bitcast: false,
+                forward: false,
+            }
+        } else {
+            As::Count
+        };
+        let from = roots(e, how);
+        if pointer && from.is_some() && roots(e, FORWARD).is_none() {
+            self.backs.push(id);
+        }
+        self.aliases.push((id, from, exact_var(e).is_some()));
+    }
+
     fn binary(&mut self, n: &'a Value, children: &'a [Value]) {
         let (Some(lhs), Some(rhs)) = (children.first(), children.get(1)) else {
             return;
@@ -713,13 +778,7 @@ impl<'a> Uses<'a> {
         match opcode(n) {
             "=" => {
                 if let Some(id) = stored(lhs) {
-                    let how = if is_pointer(lhs) {
-                        As::Pointer { bitcast: false }
-                    } else {
-                        As::Count
-                    };
-                    self.aliases
-                        .push((id, roots(rhs, how), exact_var(rhs).is_some()));
+                    self.bind(id, is_pointer(lhs), rhs);
                 }
             }
             "+" if is_pointer(n) => {
@@ -728,8 +787,7 @@ impl<'a> Uses<'a> {
                 } else {
                     (rhs, lhs)
                 };
-                if let (Some(p), Some(k)) = (roots(p, As::Pointer { bitcast: false }), exact_var(k))
-                {
+                if let (Some(p), Some(k)) = (roots(p, FORWARD), exact_var(k)) {
                     self.ends.push((p, k));
                 }
             }
@@ -779,8 +837,22 @@ impl<'a> Uses<'a> {
             });
             return;
         }
-        if let Some(p) = nul_test(cond) {
-            self.strings.push(p);
+        if let Some((p, index)) = nul_test(cond) {
+            // The item moves forward one at a time: what walks to it (the
+            // pointer, or the index) changes by one `++` every turn, in the
+            // condition (`*s++`) or the body, and no other way.
+            let Some(tested) = scan_body(&[cond]) else {
+                return;
+            };
+            let walks: Vec<_> = tested
+                .changes
+                .iter()
+                .chain(&body.changes)
+                .filter(|(v, _, _)| p.contains(v) || index == Some(*v))
+                .collect();
+            if matches!(walks.as_slice(), [(_, true, true)]) {
+                self.strings.push(p);
+            }
             return;
         }
         let c = bare(cond);
@@ -835,18 +907,23 @@ impl<'a> Uses<'a> {
                 .iter()
                 .find(|(f, _)| *f == name)
                 .map_or(&[][..], |(_, at)| *at);
+            let read = As::Pointer {
+                bitcast: true,
+                forward: false,
+            };
             for (i, a) in args.iter().enumerate() {
                 if is_pointer(a) && !write_only.contains(&i) {
-                    self.reads.push(roots(a, As::Pointer { bitcast: true }));
+                    self.reads.push(roots(a, read));
                 }
             }
         }
+        let library = As::Pointer {
+            bitcast: true,
+            forward: true,
+        };
         if let Some((_, at)) = STRING_ARGS.iter().find(|(f, _)| *f == name) {
             for &i in *at {
-                if let Some(p) = args
-                    .get(i)
-                    .and_then(|a| roots(a, As::Pointer { bitcast: true }))
-                {
+                if let Some(p) = args.get(i).and_then(|a| roots(a, library)) {
                     self.strings.push(p);
                 }
             }
@@ -855,10 +932,7 @@ impl<'a> Uses<'a> {
         if let Some((_, pointers, size)) = SIZED_ARGS.iter().find(|(f, _, _)| *f == name) {
             if let Some((count, unit)) = args.get(*size).and_then(count_of) {
                 for &i in *pointers {
-                    if let Some(p) = args
-                        .get(i)
-                        .and_then(|a| roots(a, As::Pointer { bitcast: true }))
-                    {
+                    if let Some(p) = args.get(i).and_then(|a| roots(a, library)) {
                         self.counts.push((p, count.clone(), unit.clone()));
                     }
                 }
@@ -868,10 +942,7 @@ impl<'a> Uses<'a> {
         for (k, pair) in args.windows(2).enumerate() {
             if is_pointer(&pair[0])
                 && !is_pointer(&pair[1])
-                && let (Some(p), Some(c)) = (
-                    roots(&pair[0], As::Pointer { bitcast: false }),
-                    roots(&pair[1], As::Count),
-                )
+                && let (Some(p), Some(c)) = (roots(&pair[0], FORWARD), roots(&pair[1], As::Count))
             {
                 self.pairs.push((name, k, p, c));
             }
@@ -1082,9 +1153,10 @@ impl<'a> Uses<'a> {
     /// The variables that may hold something other than a parameter: one
     /// bound to an expression with no variable in it (`s = "fixed"`,
     /// `count = 2`), to one too large to read, or to a variable nothing
-    /// binds (a global), and every variable bound to those; with `exact`,
-    /// also one bound to anything but one variable as it is (`n - 1`). One
-    /// walk along `bound_by` (variable to the variables bound to it).
+    /// binds (a global), a pointer that may move back ([`Uses::backs`]),
+    /// and every variable bound to those; with `exact`, also one bound to
+    /// anything but one variable as it is (`n - 1`). One walk along
+    /// `bound_by` (variable to the variables bound to it).
     fn tainted(
         &self,
         params: &[Param<'a>],
@@ -1108,6 +1180,7 @@ impl<'a> Uses<'a> {
                     }
             })
             .map(|(v, _, _)| *v)
+            .chain(self.backs.iter().copied())
             .collect();
         let mut tainted: BTreeSet<&'a str> = BTreeSet::new();
         while let Some(v) = queue.pop() {
