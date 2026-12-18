@@ -95,6 +95,11 @@ pub struct CParamFacts {
     /// The next parameter is its length (the body uses it as one, or hands
     /// both to a project function that does).
     pub length: bool,
+    /// The body's own evidence shows the length (which fixes its unit:
+    /// items, or bytes of a byte pointer); not one learned only from a
+    /// project function the pair is handed to.
+    #[serde(skip)]
+    pub length_in_items: bool,
     /// The body reads what it points to (a value read, a compound
     /// assignment, `++`/`--`).
     pub reads_through: bool,
@@ -874,6 +879,7 @@ fn function(
         p.string = u.string;
         p.reads_through = u.reads_through;
         p.length = u.length;
+        p.length_in_items = u.length;
         for (callee, k) in u.length_if {
             if let Some(file) = resolve(&callee, &f.file, defined) {
                 f.length_if

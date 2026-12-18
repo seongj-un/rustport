@@ -482,6 +482,9 @@ struct PointerUse<'a> {
     next_is_len: bool,
     /// The body uses it as this pointer's length.
     length: bool,
+    /// The body's own evidence shows it, which fixes its unit (not only a
+    /// project function the pair is handed to).
+    in_items: bool,
     next_name: &'a str,
     /// The body reads the pointer as a NUL-terminated string.
     string: bool,
@@ -534,6 +537,7 @@ impl Reader<'_> {
             let uses = PointerUse {
                 next_is_len,
                 length: c_params[i].length,
+                in_items: c_params[i].length_in_items,
                 next_name: next.map_or("", |n| n.name.as_str()),
                 string: c_params[i].string,
             };
@@ -596,12 +600,13 @@ impl Reader<'_> {
         c_type: &str,
         structs: &mut Vec<CStruct>,
     ) -> Result<CPass, String> {
-        // A slice's length must be one by the body, in items.
+        // A slice's length must be one by the body, in items. Only a length
+        // learned from a callee leaves the unit to the name.
         let length = |c: Scalar| -> Result<(), String> {
             if !uses.length {
                 return Err(unproven_length(uses.next_name));
             }
-            if c.size() > 1 && byte_unit(uses.next_name) {
+            if !uses.in_items && c.size() > 1 && byte_unit(uses.next_name) {
                 return Err(format!(
                     "원소가 {}바이트인 포인터 뒤의 {}은 바이트 수일 수 있어 원소 수와 단위가 다를 수 있습니다",
                     c.size(),
