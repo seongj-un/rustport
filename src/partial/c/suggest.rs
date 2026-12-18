@@ -24,7 +24,8 @@ use crate::lang::Lang;
 use crate::partial::SUGGEST_FILE;
 use crate::partial::c::c_file;
 use crate::partial::c::facts::{
-    CFacts, CFunction, DYNAMIC_FUNCTIONS, ERRNO_SETTING, IO_FUNCTIONS, NONDETERMINISTIC_FUNCTIONS,
+    CFacts, CFunction, DYNAMIC_FUNCTIONS, ERRNO_READERS, ERRNO_SETTING, IO_FUNCTIONS,
+    NONDETERMINISTIC_FUNCTIONS,
 };
 use crate::partial::c::profile::{self, PROF_FILE};
 use crate::partial::c::shape::{self, Boundary, Reader};
@@ -127,8 +128,7 @@ fn named(list: &[&str], used: &BTreeSet<String>) -> Vec<String> {
 }
 
 /// The reasons of one function that are its own. `reads_errno`: a
-/// function of the project that checks what a call left in `errno`
-/// ([`crate::partial::c::facts::checks_errno`]), if any.
+/// function of the project that reads `errno`, if any.
 fn own_reasons(
     f: &CFunction,
     entry: bool,
@@ -164,7 +164,7 @@ fn own_reasons(
         reasons.push(Reason::new(
             "io",
             format!(
-                "errno를 바꾸는 C 라이브러리 함수를 부릅니다({}). 프로그램이 errno를 0으로 두거나 ERANGE·EDOM과 비교해 그 값을 확인하므로({}) 원본과 같아야 하는데, core는 C 프로그램의 errno를 바꿀 수 없습니다",
+                "errno를 바꾸는 C 라이브러리 함수를 부릅니다({}). 프로그램이 errno를 읽으므로({}) 원본과 같아야 하는데, core는 C 프로그램의 errno를 바꿀 수 없습니다",
                 sets_errno.join(", "),
                 escape_controls(reader)
             ),
@@ -321,7 +321,11 @@ pub fn analyze(
     let reads_errno = facts
         .functions
         .iter()
-        .find(|f| f.checks_errno)
+        .find(|f| {
+            f.std_calls
+                .iter()
+                .any(|c| ERRNO_READERS.contains(&c.as_str()))
+        })
         .map(|f| f.id.as_str());
     let mut judged = Vec::with_capacity(facts.functions.len());
     for f in &facts.functions {
