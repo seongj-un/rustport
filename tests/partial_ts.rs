@@ -1920,9 +1920,11 @@ export function gc4(): number { return c4(TC4); }
 /// write hands back the copy
 /// (`e12` to `e17`, issue #107: PR #105's second review, Argus's
 /// recommendation 1 and Momus's item 1), while one that changes only the
-/// copy changes no parameter (`p6` to `p8`). `e18` writes 25 `pop` links
-/// past a `reverse`, beyond the 64 steps of the either-side walk, so only
-/// the single walk (`writeRoot`) reaches its root.
+/// copy changes no parameter (`p6` to `p8`). `e18` writes 70 `.next`
+/// links past a `reverse` and a copy, beyond the 64 steps of the
+/// either-side walk, so only the single walk (`writeRoot`) reaches its
+/// root: a link that writes itself (`.xs.pop()!`) would let the either-side
+/// walk reach it from the first `pop`.
 #[test]
 fn ts_facts_take_an_element_changed_through_an_unnamed_copy() {
     let core = r#"type Row = { n: number };
@@ -2049,13 +2051,13 @@ export function s1(): number {
   TS1.slice()[0].n = 2;
   return 0;
 }
-type Box = { n: number; xs: Box[] };
+type Box = { n: number; next: Box };
 function e18(a: Box[]): number {
   a.slice().reverse()[0]/*CHAIN*/.n = 1;
   return 0;
 }
 "#
-    .replace("/*CHAIN*/", &".xs.pop()!".repeat(25));
+    .replace("/*CHAIN*/", &".next".repeat(70));
     let dir = tempfile::tempdir().unwrap();
     let src = dir.path().join("src");
     write(&src.join("package.json"), "{\"type\": \"module\"}\n");
@@ -2162,15 +2164,16 @@ export function c1(a: Row[]): number {
 /// A written target behind a `<T>x` type assertion or a comma expression
 /// (issue #107: PR #105's second review, Argus's note 2 and Momus's item
 /// 2): the walks pass the assertion and the comma's right, its value, in
-/// place (`t1` to `t7`, also on `any[]` module state, `w1`), behind either
-/// side (`t5`, `t6`), through a local name (`t8`), past the 64 steps of the
-/// either-side walk (`t9`, `t10`) and in module-level code (`TOP`, `TOP2`,
+/// place (`t1` to `t7`, also on `any[]` module state, `w1`, `w2`), behind
+/// either side (`t5`, `t6`), through a local name (`t8`), past the 64 steps
+/// of the either-side walk (`t9`, `t10`: 70 `.next` links, none a write of
+/// its own) and in module-level code (`TOP`, `TOP2`,
 /// whose readers then read changing state). The comma's left is no value
 /// (`u1`, `u4`), and a copy itself stays a copy (`u2`, `u3`).
 #[test]
 fn ts_facts_follow_type_assertions_and_commas_to_a_written_root() {
     let core = r#"type Row = { n: number };
-type Box = { n: number; xs: Box[] };
+type Box = { n: number; next: Box };
 function t1(a: Row[]): number {
   (<Row[]>a)[0].n = 1;
   return 0;
@@ -2205,11 +2208,11 @@ function t8(a: Row[]): number {
   return 0;
 }
 function t9(a: Box[]): number {
-  (0, a)[0]{}.n = 1;
+  (0, a)[0]/*CHAIN*/.n = 1;
   return 0;
 }
 function t10(a: Box[]): number {
-  (<Box[]>a)[0]{}.n = 1;
+  (<Box[]>a)[0]/*CHAIN*/.n = 1;
   return 0;
 }
 function u1(a: Row[], x: Row): number {
@@ -2235,6 +2238,10 @@ export function w1(): number {
   (<Row[]>LOOSE)[0].n = 0;
   return 0;
 }
+export function w2(): number {
+  (0, LOOSE)[0].n = 0;
+  return 0;
+}
 const TOP: Row[] = [{ n: 1 }];
 const TOP2: Row[] = [{ n: 1 }];
 (<Row[]>TOP)[0].n = 2;
@@ -2246,7 +2253,7 @@ export function r2(): number {
   return TOP2[0].n;
 }
 "#
-    .replace("{}", &".xs.pop()!".repeat(25));
+    .replace("/*CHAIN*/", &".next".repeat(70));
     let dir = tempfile::tempdir().unwrap();
     let src = dir.path().join("src");
     write(&src.join("package.json"), "{\"type\": \"module\"}\n");
@@ -2284,6 +2291,7 @@ export function r2(): number {
         );
     }
     assert_eq!(function("w1").writes_state, ["core.ts:LOOSE"]);
+    assert_eq!(function("w2").writes_state, ["core.ts:LOOSE"]);
     assert_eq!(function("r1").reads_changing_state, ["core.ts:TOP"]);
     assert_eq!(function("r2").reads_changing_state, ["core.ts:TOP2"]);
 }
