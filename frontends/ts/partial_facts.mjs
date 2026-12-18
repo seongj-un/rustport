@@ -782,6 +782,14 @@ function containerMethod(callee) {
 // any value's class or function's facts.
 const patchedMethods = new Set();
 const PROTOTYPE_OWNERS = new Set(["Array", "Map", "Set", "String", "Object"]);
+// The same walk collects where a project class may replace an array copy
+// method (issue #107, Argus's note 1 on PR #105's second review): a class
+// with an `extends` clause and the members it declares (a computed name,
+// such as `static get [Symbol.species]` that `slice`, `map` and `filter`
+// build their result with, may be any of them: `*`), and any other
+// prototype changed as above (`Shared.prototype.slice = ..`). Judged on
+// first use, by `copyOverridden`.
+const copyOverrideCandidates = [];
 for (const sf of program.getSourceFiles()) {
   if (!isProjectFile(sf)) continue;
   // An explicit stack: a literal nested thousands deep is no recursion.
@@ -791,8 +799,21 @@ for (const sf of program.getSourceFiles()) {
     ts.forEachChild(n, (c) => {
       stack.push(c);
     });
-    if (ts.isPropertyAccessExpression(n) && n.name.text === "prototype" && ts.isIdentifier(n.expression)
-      && PROTOTYPE_OWNERS.has(n.expression.text)) {
+    if (ts.isClassLike(n) && n.heritageClauses?.some((h) => h.token === ts.SyntaxKind.ExtendsKeyword)) {
+      const keys = [];
+      for (const m of n.members) {
+        if (!m.name || ts.isPrivateIdentifier(m.name)) continue;
+        if (ts.isComputedPropertyName(m.name)) keys.push("*");
+        else if (!m.modifiers?.some((x) => x.kind === ts.SyntaxKind.StaticKeyword)) keys.push(m.name.text);
+      }
+      if (keys.length > 0) copyOverrideCandidates.push([n, keys]);
+    }
+    if (ts.isPropertyAccessExpression(n) && n.name.text === "prototype") {
+      const standard = ts.isIdentifier(n.expression) && PROTOTYPE_OWNERS.has(n.expression.text);
+      const patched = (key) => {
+        if (standard) patchedMethods.add(key);
+        else copyOverrideCandidates.push([n, [key]]);
+      };
       let e = n;
       while (ts.isParenthesizedExpression(e.parent) || ts.isNonNullExpression(e.parent) || ts.isAsExpression(e.parent)) {
         e = e.parent;
@@ -809,13 +830,57 @@ for (const sf of program.getSourceFiles()) {
             && (q.operator === ts.SyntaxKind.PlusPlusToken || q.operator === ts.SyntaxKind.MinusMinusToken));
         if (assigned) {
           const key = keyOf(p);
-          patchedMethods.add(typeof key === "string" ? key : "*");
+          patched(typeof key === "string" ? key : "*");
         }
       } else {
-        patchedMethods.add(definedKey(e) ?? "*");
+        patched(definedKey(e) ?? "*");
       }
     }
   }
+}
+
+let overriddenCopies;
+
+/** Whether a project class whose instances are arrays may replace the
+ * array method `name` (`copyOverrideCandidates`): such an instance may be
+ * handed where an array is declared (`function f(a: Row[])`), so its
+ * `slice` is no copy there either. Worked out once, on first use. */
+function copyOverridden(name) {
+  if (!overriddenCopies) {
+    overriddenCopies = new Set();
+    for (const [node, keys] of copyOverrideCandidates) {
+      const wanted = keys.filter((k) => (k === "*" || NEW_ARRAY_METHODS.has(k)) && !overriddenCopies.has(k));
+      if (wanted.length > 0 && arrayInstances(node)) for (const k of wanted) overriddenCopies.add(k);
+    }
+  }
+  return overriddenCopies.has("*") || overriddenCopies.has(name);
+}
+
+/** Whether the checker types the instances of a class (by its `extends`
+ * clause) or a prototype (`X.prototype`) as arrays: `any` says nothing
+ * (a function's `prototype`), and a checker out of stack says yes. */
+function arrayInstances(node) {
+  try {
+    let type;
+    if (ts.isClassLike(node)) {
+      const base = node.heritageClauses.find((h) => h.token === ts.SyntaxKind.ExtendsKeyword)?.types[0];
+      if (!base) return false;
+      type = checker.getTypeAtLocation(base);
+    } else {
+      type = checker.getTypeAtLocation(node);
+    }
+    return (type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) === 0 && checker.isArrayLikeType(type);
+  } catch (err) {
+    if (err instanceof RangeError) return true;
+    throw err;
+  }
+}
+
+/** Whether the project may replace the array method `name` (issue #107):
+ * on `Array.prototype` or another standard prototype (`patchedMethods`),
+ * or in a class of its own extending `Array` (`copyOverridden`). */
+function replacedArrayMethod(name) {
+  return patchedMethods.has("*") || patchedMethods.has(name) || copyOverridden(name);
 }
 
 /** The member a call that is known to change one member of what it is
@@ -1952,7 +2017,7 @@ const NEW_ARRAY_METHODS = new Set([...COPY_METHODS, "map", "flat", "flatMap"]);
  * receiver the checker types as an array, `arrayTyped`). */
 function arrayCopy(call) {
   const method = bare(call.expression);
-  if (!NEW_ARRAY_METHODS.has(method.name.text)) return false;
+  if (!NEW_ARRAY_METHODS.has(method.name.text) || replacedArrayMethod(method.name.text)) return false;
   try {
     return arrayTyped(checker.getNonNullableType(checker.getTypeAtLocation(method.expression)), 0);
   } catch (err) {
@@ -2008,7 +2073,7 @@ function eitherSide(e) {
 function freshStandardResult(call) {
   const method = bare(call.expression);
   if (primitiveTyped(method.expression)) return true;
-  if (RETURNS_RECEIVER.has(method.name.text)) return false;
+  if (RETURNS_RECEIVER.has(method.name.text) || replacedArrayMethod(method.name.text)) return false;
   let receiver;
   let result;
   try {
