@@ -490,7 +490,7 @@ struct PointerUse<'a> {
 /// Why the parameter after a pointer is not taken as its length.
 fn unproven_length(next: &str) -> String {
     format!(
-        "다음 매개변수 {next}을 본문이 이 포인터의 길이로 쓰는지 확인하지 못했습니다(첨자 상한 i < n, 끝 포인터 p + n, memcpy·memset 류의 크기, 길이를 받는 프로젝트 함수에 함께 넘김). 이름만으로는 단위(비트, 바이트, 횟수)를 알 수 없고, 버퍼보다 긴 슬라이스는 그 끝을 넘어 읽고 씁니다"
+        "다음 매개변수 {next}을 본문이 이 포인터의 길이로 쓰는지 확인하지 못했습니다(받는 모양: 원소를 검사하지 않는 반복 조건의 첨자 상한 i < n, 끝 포인터 p + n, n을 하나씩 줄이며 포인터를 한 번씩 넘기는 반복, memcpy·memset 류의 크기, 길이를 받는 프로젝트 함수에 함께 넘김). 이름만으로는 단위(비트, 바이트, 횟수)를 알 수 없고, 버퍼보다 긴 슬라이스는 그 끝을 넘어 읽고 씁니다"
     )
 }
 
@@ -643,7 +643,7 @@ impl Reader<'_> {
                 } else if c.size() == 1 && plain_char(c_type) && uses.string {
                     Ok(CPass::Str)
                 } else if c.size() == 1 {
-                    Err("길이 매개변수가 없는 바이트 포인터입니다. unsigned char·uint8_t·int8_t·signed char 포인터와, 문자열로 쓴다는 근거(NUL과 비교, NUL까지 도는 반복, strlen·strcmp 류에 넘김)가 없는 char 포인터는 버퍼 끝을 알 수 없어 넘기지 않습니다".into())
+                    Err("길이 매개변수가 없는 바이트 포인터입니다. unsigned char·uint8_t·int8_t·signed char 포인터와, 문자열로 쓴다는 근거(그 포인터의 원소 검사만으로 NUL에서 끝나는 반복 조건, strlen·strcmp 류에 넘김)가 없는 char 포인터는 버퍼 끝을 알 수 없어 넘기지 않습니다".into())
                 } else {
                     Err("길이 매개변수가 뒤따르지 않는 배열".into())
                 };

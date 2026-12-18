@@ -1,32 +1,45 @@
 //! How a C function uses its pointer parameters (docs/partial-c.md "경계"),
 //! read in the same walk as the rest of the facts ([`Uses::visit`] per
-//! node). The bind trusts three things a parameter's type does not say:
+//! node). The bind trusts three things a parameter's type does not say,
+//! and takes each only from the shapes listed here (the table in the
+//! docs): anything else is no evidence, and the parameter stays in C
+//! (`boundary`).
 //!
-//! - **string**: a byte pointer without a length is read up to its NUL.
-//!   That holds only when the body treats it as a string: compares what
-//!   it points to with zero, tests it as a loop or `if` condition, or hands
-//!   it to a library function the C standard says reads a string
-//!   (`strlen`, `strcmp`, `strtol`). A fixed-size block (`load_be32(const
-//!   uint8_t *p)`) has no NUL, so reading up to one runs past the buffer.
-//! - **length**: the parameter after a pointer counts its items. A name
-//!   (`nbits`, `nrounds`, `size`) says nothing of the unit, and a slice
-//!   longer than the C buffer lets the bind's copies and a wrong core
-//!   reach past it. The body must use the parameter as one: the bound a
-//!   subscript's index is compared with (`i < n` beside `p[i]`), the end
-//!   of the buffer (`p + n`), the byte count of `memcpy`/`memset` and the
-//!   like (an item count times the item's `sizeof` for wider items), or
-//!   handed on with the pointer to a project function whose pair is a
-//!   length ([`Uses::finish`] gives these; [`crate::partial::c::facts`]
-//!   follows them across functions).
+//! - **string**: a `char` pointer without a length is read up to its NUL.
+//!   Evidence: a loop whose condition is one test of an item of that
+//!   pointer that ends at the NUL and nowhere else (`while (*p)`,
+//!   `for (; s[i]; i++)`, `while ((c = *s++) != '\0')`), the body never
+//!   leaving the loop early; or the pointer handed to a library function
+//!   the C standard says reads a string ([`STRING_ARGS`]). A test beside
+//!   another (`i < 16 && f[i]`: a fixed-width field; `*p && *p != '\n'`),
+//!   or outside a loop condition (`if (rec[0] == 0)`), does not say the
+//!   buffer has a NUL.
+//! - **length**: the parameter after a pointer counts its items. Evidence
+//!   that the body reaches the n-th item, n unchanged: a loop whose
+//!   condition is one comparison bounding an index by n (`i < n`), the
+//!   index stepped by one `++` every turn and an item `p[i]` in its body
+//!   (paths are not told apart: a subscript under an `if` counts, as a
+//!   loop after an early `return` does); the end pointer `p + n`; a loop
+//!   counting n down (`while (n--)`) that steps the pointer by one `++`
+//!   every turn. Or a capacity: the byte
+//!   count of `memcpy`/`memset` and the like (an item count times `sizeof`
+//!   for wider items) being n or compared with it (`used > dst_size - 12`
+//!   before the copy); or the pair handed on to a project function whose
+//!   pair is a length ([`Uses::finish`] gives these;
+//!   [`crate::partial::c::facts`] follows them across functions). A bound
+//!   beside a test of an item (`i < maxlen && s[i]`) or another bound, and
+//!   a comparison after the loop (`j >= need`), are no evidence.
 //! - **reads_through**: the body reads what a pointer it may write points
 //!   to (a value read, a compound assignment, `++`/`--`). The core gets
 //!   such a buffer as `MaybeUninit` and cannot read what the caller put
 //!   there.
 //!
 //! Locals bound to a parameter (`const char *p = line`, `size_t room =
-//! dst_size`) stand for it. Each expression is read with an explicit stack
-//! up to [`MAX_EXPR_NODES`] nodes; past that a string or a length has no
-//! evidence, and a read counts for every pointer (failing closed).
+//! dst_size`) stand for it; for the evidence that n is reached only locals
+//! bound to it as it is (`size_t m = n`, not `n - 1`). Each expression is
+//! read with an explicit stack up to [`MAX_EXPR_NODES`] nodes and each loop
+//! body up to [`MAX_LOOP_NODES`]; past that there is no evidence, and a
+//! read counts for every pointer (failing closed).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -115,16 +128,19 @@ pub const WRITE_ONLY_ARGS: &[(&str, &[usize])] = &[
 /// The nodes one expression is read through.
 pub const MAX_EXPR_NODES: usize = 64;
 
+/// The nodes one loop body (with a `for` loop's step) is read through:
+/// past that the loop is no evidence. Each loop reads its own body, so a
+/// node inside loops nested k deep is read k times at most.
+pub const MAX_LOOP_NODES: usize = 4096;
+
 /// The parameters whose uses are followed: each is followed through the
 /// locals bound to it, so the work is this many times the body.
 pub const MAX_PARAMS: usize = 64;
 
-/// What a count of a pointer measures.
+/// What a library function's count of a pointer measures.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Unit {
-    /// Items: a subscript's index, a pointer offset.
-    Items,
-    /// Bytes: a library function's count.
+    /// Bytes.
     Bytes,
     /// Items times `sizeof` of this type (unqualified, desugared).
     TimesSizeOf(String),
@@ -155,7 +171,8 @@ pub struct Param<'a> {
 pub struct ParamUse {
     pub string: bool,
     pub reads_through: bool,
-    /// The next parameter is this pointer's length by the body alone.
+    /// The next parameter is this pointer's length by the body alone (its
+    /// evidence also fixes the unit: items, or bytes of a byte pointer).
     pub length: bool,
     /// Or it is when the project function named here has a length at that
     /// pointer argument: (callee name, argument index).
@@ -165,19 +182,56 @@ pub struct ParamUse {
 /// The functions the project defines, by name.
 pub type Defined = BTreeMap<String, Vec<(String, bool)>>;
 
+/// A variable changed in a loop: (variable, at a place every turn
+/// reaches, by `++`).
+type Change<'a> = (&'a str, bool, bool);
+
+/// What a loop body does (a `for` loop's step included).
+#[derive(Default)]
+struct Body<'a> {
+    /// `break` of this loop, `return` or `goto`: the loop may end before
+    /// its condition says.
+    leaves: bool,
+    /// `continue` of this loop: a turn may skip the rest of the body.
+    skips: bool,
+    /// Variables a store, `++`, `--` or `&` changes.
+    changes: Vec<Change<'a>>,
+    /// Items reached through a subscript by one variable (`p[i]`,
+    /// `*(p + i)`), anywhere in the body: (pointer variables, index).
+    subscripts: Vec<(Vec<&'a str>, &'a str)>,
+}
+
+/// A loop counting a variable down (`while (n--)`): the variable and what
+/// its body changes.
+struct Step<'a> {
+    count: &'a str,
+    changes: Vec<Change<'a>>,
+}
+
 /// What one function's body does with its variables, gathered per node.
 #[derive(Default)]
 pub struct Uses<'a> {
     /// The project's functions: a call to any other is a library call.
     /// None: every call is.
     pub project: Option<&'a Defined>,
-    /// A local bound to an expression: (its id, the expression's variables;
-    /// None when the expression was too large to read).
-    aliases: Vec<(&'a str, Option<Vec<&'a str>>)>,
-    /// A count of a pointer: (pointer variables, count variables, unit).
+    /// A local bound to an expression: (its id, the expression's variables
+    /// (None when the expression was too large to read), the expression
+    /// is one variable as it is).
+    aliases: Vec<(&'a str, Option<Vec<&'a str>>, bool)>,
+    /// A library function's count of a pointer: (pointer variables, count
+    /// variables, unit).
     counts: Vec<(Vec<&'a str>, Vec<&'a str>, Unit)>,
-    /// A comparison of two counts.
+    /// An end pointer `p + k`: (pointer variables, k).
+    ends: Vec<(Vec<&'a str>, &'a str)>,
+    /// A comparison of two counts anywhere (a capacity check).
     comparisons: Vec<(Vec<&'a str>, Vec<&'a str>)>,
+    /// A loop bounding an index by a variable, an item through the index
+    /// reached every turn: (pointer variables, bound).
+    bounded: Vec<(Vec<&'a str>, &'a str)>,
+    /// Loops counting a variable down.
+    steps: Vec<Step<'a>>,
+    /// Variables changed in place (`++`, `--`, `op=`, `&`), once per place.
+    mutated: Vec<&'a str>,
     /// Pointers read as strings.
     strings: Vec<Vec<&'a str>>,
     /// Pointers read through: every variable of the pointer expression;
@@ -334,6 +388,21 @@ fn deref_base(lvalue: &Value) -> Option<&Value> {
     }
 }
 
+/// `e` reads an item through a pointer somewhere (or is too large to
+/// tell).
+fn reads_item(e: &Value) -> bool {
+    let mut stack = vec![e];
+    let mut nodes = 0usize;
+    while let Some(n) = stack.pop() {
+        nodes += 1;
+        if nodes > MAX_EXPR_NODES || deref_base(n).is_some() {
+            return true;
+        }
+        stack.extend(clang::children(n));
+    }
+    false
+}
+
 /// A zero literal (`0`, `'\0'`), through casts.
 fn is_zero(e: &Value) -> bool {
     let mut e = e;
@@ -370,6 +439,22 @@ fn stored(lhs: &Value) -> Option<&str> {
         .flatten()
 }
 
+/// One variable as it is, through parentheses and casts (`n`,
+/// `(size_t)n`), not `n - 1`.
+fn exact_var(e: &Value) -> Option<&str> {
+    let mut e = e;
+    for _ in 0..MAX_EXPR_NODES {
+        if !matches!(
+            clang::kind(e),
+            "ParenExpr" | "ImplicitCastExpr" | "CStyleCastExpr"
+        ) {
+            break;
+        }
+        e = clang::children(e).first()?;
+    }
+    stored(e)
+}
+
 /// A library count: `n` in bytes, or `n * sizeof(T)` (either order).
 fn count_of(size: &Value) -> Option<(Vec<&str>, Unit)> {
     let size = bare(size);
@@ -396,6 +481,160 @@ fn count_of(size: &Value) -> Option<(Vec<&str>, Unit)> {
         return None;
     }
     Some((roots(size, As::Count)?, Unit::Bytes))
+}
+
+/// The pointer an item read names: `*p`, `p[i]`, `p->x`, or the item
+/// stored on the way (`(c = *s++)`).
+fn item_of(e: &Value) -> Option<Vec<&str>> {
+    let e = if clang::kind(e) == "BinaryOperator" && opcode(e) == "=" {
+        bare(clang::children(e).get(1)?)
+    } else {
+        e
+    };
+    roots(deref_base(e)?, As::Pointer { bitcast: false })
+}
+
+/// A loop condition that ends at a string's NUL and nowhere else: an item
+/// of one pointer tested alone (`*p`, `s[i]`, `(c = *s++)`) or compared
+/// unequal to zero (`*p != '\0'`). The pointer's variables.
+fn nul_test(cond: &Value) -> Option<Vec<&str>> {
+    let e = bare(cond);
+    if let Some(p) = item_of(e) {
+        return Some(p);
+    }
+    let children = clang::children(e);
+    if clang::kind(e) != "BinaryOperator" || opcode(e) != "!=" {
+        return None;
+    }
+    let (lhs, rhs) = (children.first()?, children.get(1)?);
+    if is_zero(rhs) {
+        item_of(bare(lhs))
+    } else if is_zero(lhs) {
+        item_of(bare(rhs))
+    } else {
+        None
+    }
+}
+
+/// An item reached through a subscript by one variable: `p[i]`, `i[p]`,
+/// `*(p + i)`. The pointer's variables and the index.
+fn subscript(n: &Value) -> Option<(Vec<&str>, &str)> {
+    let children = clang::children(n);
+    let parts = match clang::kind(n) {
+        "ArraySubscriptExpr" => children,
+        "UnaryOperator" if opcode(n) == "*" => {
+            let sum = bare(children.first()?);
+            if clang::kind(sum) != "BinaryOperator" || opcode(sum) != "+" {
+                return None;
+            }
+            clang::children(sum)
+        }
+        _ => return None,
+    };
+    let at = parts.iter().position(is_pointer)?;
+    let index = parts.get(1 - at.min(1))?;
+    Some((
+        roots(&parts[at], As::Pointer { bitcast: false })?,
+        exact_var(index)?,
+    ))
+}
+
+/// The variable a loop condition counts down by one a turn until zero:
+/// `n--`, `n-- > 0`, `n-- != 0`, and in a `do` loop also `--n` (a
+/// `while (--n)` loop turns n - 1 times).
+fn count_down(cond: &Value, do_loop: bool) -> Option<&str> {
+    let e = bare(cond);
+    if let Some(v) = decrement(e, do_loop) {
+        return Some(v);
+    }
+    let children = clang::children(e);
+    let (lhs, rhs) = (children.first()?, children.get(1)?);
+    match (clang::kind(e), opcode(e)) {
+        ("BinaryOperator", ">") if is_zero(rhs) => decrement(lhs, do_loop),
+        ("BinaryOperator", "<") if is_zero(lhs) => decrement(rhs, do_loop),
+        ("BinaryOperator", "!=") if is_zero(rhs) => decrement(lhs, do_loop),
+        ("BinaryOperator", "!=") if is_zero(lhs) => decrement(rhs, do_loop),
+        _ => None,
+    }
+}
+
+/// The variable `n--` (or, in a `do` loop, `--n`) counts down.
+fn decrement(e: &Value, do_loop: bool) -> Option<&str> {
+    let e = bare(e);
+    let postfix = e.get("isPostfix").and_then(Value::as_bool) == Some(true);
+    if clang::kind(e) == "UnaryOperator" && opcode(e) == "--" && (postfix || do_loop) {
+        stored(clang::children(e).first()?)
+    } else {
+        None
+    }
+}
+
+/// What a loop body does ([`Body`]), read up to [`MAX_LOOP_NODES`] nodes
+/// (None past that). Every turn reaches the body outside a branch, and in
+/// a branch only its condition: an `if`, `switch`, `while`, `?:`, the left
+/// of `&&`/`||`, and a `for` loop's start and condition. A `break` inside
+/// an inner loop or `switch`, or a `continue` inside an inner loop, does
+/// not leave this one.
+fn scan_body<'a>(parts: &[&'a Value]) -> Option<Body<'a>> {
+    let mut body = Body::default();
+    // (node, reached every turn, inside an inner loop, inside a switch)
+    let mut stack: Vec<(&'a Value, bool, bool, bool)> =
+        parts.iter().map(|p| (*p, true, false, false)).collect();
+    let mut nodes = 0usize;
+    while let Some((n, every, in_loop, in_switch)) = stack.pop() {
+        nodes += 1;
+        if nodes > MAX_LOOP_NODES {
+            return None;
+        }
+        let kind = clang::kind(n);
+        let children = clang::children(n);
+        match kind {
+            "ReturnStmt" | "GotoStmt" | "IndirectGotoStmt" => body.leaves = true,
+            "BreakStmt" if !in_loop && !in_switch => body.leaves = true,
+            "ContinueStmt" if !in_loop => body.skips = true,
+            "UnaryOperator" if matches!(opcode(n), "++" | "--" | "&") => {
+                if let Some(v) = children.first().and_then(stored) {
+                    body.changes.push((v, every, opcode(n) == "++"));
+                }
+            }
+            "CompoundAssignOperator" => {
+                if let Some(v) = children.first().and_then(stored) {
+                    body.changes.push((v, every, false));
+                }
+            }
+            "BinaryOperator" if opcode(n) == "=" => {
+                if let Some(v) = children.first().and_then(stored) {
+                    body.changes.push((v, every, false));
+                }
+            }
+            _ => {}
+        }
+        if let Some(s) = subscript(n) {
+            body.subscripts.push(s);
+        }
+        let condition_first = matches!(
+            kind,
+            "IfStmt" | "SwitchStmt" | "WhileStmt" | "ConditionalOperator"
+        ) || (kind == "BinaryOperator" && matches!(opcode(n), "&&" | "||"));
+        let is_loop = matches!(kind, "WhileStmt" | "ForStmt" | "DoStmt");
+        for (k, child) in children.iter().enumerate() {
+            let reached = every
+                && if condition_first {
+                    k == 0
+                } else if kind == "ForStmt" {
+                    k <= 2
+                } else {
+                    kind != "DoStmt"
+                };
+            stack.push((
+                child,
+                reached,
+                in_loop || is_loop,
+                in_switch || kind == "SwitchStmt",
+            ));
+        }
+    }
+    Some(body)
 }
 
 impl<'a> Uses<'a> {
@@ -426,16 +665,17 @@ impl<'a> Uses<'a> {
                     } else {
                         As::Count
                     };
-                    self.aliases.push((id, roots(init, how)));
+                    self.aliases
+                        .push((id, roots(init, how), exact_var(init).is_some()));
                 }
             }
             "BinaryOperator" => self.binary(n, children),
             "UnaryOperator" => {
                 let operand = children.first();
-                if opcode(n) == "!"
-                    && let Some(operand) = operand
+                if matches!(opcode(n), "++" | "--" | "&")
+                    && let Some(v) = operand.and_then(stored)
                 {
-                    self.condition(operand);
+                    self.mutated.push(v);
                 }
                 if matches!(opcode(n), "++" | "--")
                     && let Some(base) = operand.and_then(|o| deref_base(bare(o)))
@@ -444,6 +684,9 @@ impl<'a> Uses<'a> {
                 }
             }
             "CompoundAssignOperator" => {
+                if let Some(v) = children.first().and_then(stored) {
+                    self.mutated.push(v);
+                }
                 if let Some(base) = children.first().and_then(|o| deref_base(bare(o))) {
                     self.reads.push(all_refs(base));
                 }
@@ -457,33 +700,7 @@ impl<'a> Uses<'a> {
                     self.reads.push(all_refs(base));
                 }
             }
-            "WhileStmt" | "IfStmt" | "ConditionalOperator" => {
-                if let Some(c) = children.first() {
-                    self.condition(c);
-                }
-            }
-            "DoStmt" => {
-                if let Some(c) = children.get(1) {
-                    self.condition(c);
-                }
-            }
-            "ForStmt" => {
-                if let Some(c) = children.get(2) {
-                    self.condition(c);
-                }
-            }
-            "ArraySubscriptExpr" => {
-                let base = children.iter().position(is_pointer);
-                if let Some(at) = base
-                    && let Some(index) = children.get(1 - at.min(1))
-                    && let (Some(p), Some(i)) = (
-                        roots(&children[at], As::Pointer { bitcast: false }),
-                        roots(index, As::Count),
-                    )
-                {
-                    self.counts.push((p, i, Unit::Items));
-                }
-            }
+            "WhileStmt" | "DoStmt" | "ForStmt" => self.loop_stmt(clang::kind(n), children),
             "CallExpr" => self.call(children),
             _ => {}
         }
@@ -501,7 +718,8 @@ impl<'a> Uses<'a> {
                     } else {
                         As::Count
                     };
-                    self.aliases.push((id, roots(rhs, how)));
+                    self.aliases
+                        .push((id, roots(rhs, how), exact_var(rhs).is_some()));
                 }
             }
             "+" if is_pointer(n) => {
@@ -510,11 +728,9 @@ impl<'a> Uses<'a> {
                 } else {
                     (rhs, lhs)
                 };
-                if let (Some(p), Some(k)) = (
-                    roots(p, As::Pointer { bitcast: false }),
-                    roots(k, As::Count),
-                ) {
-                    self.counts.push((p, k, Unit::Items));
+                if let (Some(p), Some(k)) = (roots(p, As::Pointer { bitcast: false }), exact_var(k))
+                {
+                    self.ends.push((p, k));
                 }
             }
             "<" | "<=" | ">" | ">=" | "==" | "!=" => {
@@ -524,32 +740,78 @@ impl<'a> Uses<'a> {
                 {
                     self.comparisons.push((a, b));
                 }
-                if matches!(opcode(n), "==" | "!=") {
-                    for (tested, other) in [(lhs, rhs), (rhs, lhs)] {
-                        if is_zero(other)
-                            && let Some(base) = deref_base(bare(tested))
-                            && let Some(p) = roots(base, As::Pointer { bitcast: false })
-                        {
-                            self.strings.push(p);
-                        }
-                    }
-                }
-            }
-            "&&" | "||" => {
-                self.condition(lhs);
-                self.condition(rhs);
             }
             _ => {}
         }
     }
 
-    /// `e` is tested as a condition: what a pointer points to, tested so,
-    /// is a string's NUL (`while (*p)`, `for (; s[i]; i++)`).
-    fn condition(&mut self, e: &'a Value) {
-        if let Some(base) = deref_base(bare(e))
-            && let Some(p) = roots(base, As::Pointer { bitcast: false })
-        {
+    /// A loop: its condition and its body (a `for` loop's step with it).
+    /// Nothing comes from a loop whose body may leave it early, skip the
+    /// rest of a turn, or is too large to read. A condition counting down
+    /// ([`count_down`]) gives a [`Step`]; one ending at a NUL
+    /// ([`nul_test`]), a string; one comparison of an index with a
+    /// variable, testing no item, a bound of the items the body reaches
+    /// through that index when it steps the index by one `++` every turn
+    /// and changes it no other way.
+    fn loop_stmt(&mut self, kind: &str, children: &'a [Value]) {
+        let (cond, parts): (Option<&'a Value>, Vec<&'a Value>) = match kind {
+            "DoStmt" => (children.get(1), children.first().into_iter().collect()),
+            "ForStmt" if children.len() > 4 => (
+                children.get(2),
+                children.get(3).into_iter().chain(children.last()).collect(),
+            ),
+            "ForStmt" => (None, Vec::new()),
+            _ => (children.first(), children.last().into_iter().collect()),
+        };
+        let Some(cond) = cond.filter(|c| !clang::kind(c).is_empty()) else {
+            return;
+        };
+        let Some(body) = scan_body(&parts) else {
+            return;
+        };
+        if body.leaves || body.skips {
+            return;
+        }
+        if let Some(count) = count_down(cond, kind == "DoStmt") {
+            self.steps.push(Step {
+                count,
+                changes: body.changes,
+            });
+            return;
+        }
+        if let Some(p) = nul_test(cond) {
             self.strings.push(p);
+            return;
+        }
+        let c = bare(cond);
+        let sides = clang::children(c);
+        let (Some(lhs), Some(rhs)) = (sides.first(), sides.get(1)) else {
+            return;
+        };
+        if clang::kind(c) != "BinaryOperator" || is_pointer(lhs) || is_pointer(rhs) || reads_item(c)
+        {
+            return;
+        }
+        // The index is the side that stays below the bound.
+        let pairs = match opcode(c) {
+            "<" | "<=" => vec![(lhs, rhs)],
+            ">" | ">=" => vec![(rhs, lhs)],
+            "!=" => vec![(lhs, rhs), (rhs, lhs)],
+            _ => return,
+        };
+        for (index, bound) in pairs {
+            let (Some(i), Some(limit)) = (exact_var(index), exact_var(bound)) else {
+                continue;
+            };
+            let stepped: Vec<_> = body.changes.iter().filter(|(v, _, _)| *v == i).collect();
+            if !matches!(stepped.as_slice(), [(_, true, true)]) {
+                continue;
+            }
+            for (p, at) in &body.subscripts {
+                if *at == i {
+                    self.bounded.push((p.clone(), limit));
+                }
+            }
         }
     }
 
@@ -636,7 +898,7 @@ impl<'a> Uses<'a> {
         const UNKNOWN: usize = usize::MAX;
         let mut bound_by: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
         let mut unknown_locals: Vec<&str> = Vec::new();
-        for (local, from) in &self.aliases {
+        for (local, from, _) in &self.aliases {
             match from {
                 Some(from) => {
                     for f in from {
@@ -667,7 +929,8 @@ impl<'a> Uses<'a> {
         }
         // A read counts for every parameter a variable may hold; evidence
         // (a string, a length) only through variables that hold nothing
-        // but parameters.
+        // but parameters, and that n is reached only through variables
+        // bound to one as it is.
         let may = |vars: &[&str]| -> BTreeSet<usize> {
             vars.iter()
                 .filter_map(|v| stands_for.get(v))
@@ -675,15 +938,29 @@ impl<'a> Uses<'a> {
                 .copied()
                 .collect()
         };
-        let tainted = self.tainted(params, &bound_by);
-        let resolve = |vars: &[&str]| -> BTreeSet<usize> {
+        let tainted = self.tainted(params, &bound_by, false);
+        let inexact = self.tainted(params, &bound_by, true);
+        let through = |vars: &[&str], skip: &BTreeSet<&str>| -> BTreeSet<usize> {
             vars.iter()
-                .filter(|v| !tainted.contains(*v))
+                .filter(|v| !skip.contains(*v))
                 .filter_map(|v| stands_for.get(v))
                 .flatten()
                 .copied()
                 .filter(|&i| i != UNKNOWN)
                 .collect()
+        };
+        let resolve = |vars: &[&str]| through(vars, &tainted);
+        let mut mutations: BTreeMap<usize, usize> = BTreeMap::new();
+        for v in &self.mutated {
+            for i in may(&[*v]) {
+                *mutations.entry(i).or_default() += 1;
+            }
+        }
+        // `v` stands for parameter n as it is, and n changes in place at
+        // most `allowed` times.
+        let reaches = |v: &str, n: usize, allowed: usize| {
+            through(&[v], &inexact) == BTreeSet::from([n])
+                && mutations.get(&n).copied().unwrap_or(0) <= allowed
         };
         let mut out = vec![ParamUse::default(); params.len()];
         for p in &self.strings {
@@ -705,12 +982,43 @@ impl<'a> Uses<'a> {
                 }
             }
         }
-        // Lengths: per pointer, its counts; per count parameter, what it
-        // is compared with.
+        // Lengths: per pointer, what reaches its n-th item (an end, a
+        // bounded index, a count-down loop) and its library counts; per
+        // count parameter, what it is compared with anywhere (a capacity
+        // check).
         let mut counts_of: BTreeMap<usize, Vec<(&[&str], &Unit)>> = BTreeMap::new();
         for (p, c, unit) in &self.counts {
             for i in resolve(p) {
                 counts_of.entry(i).or_default().push((c.as_slice(), unit));
+            }
+        }
+        let mut reached: BTreeSet<usize> = BTreeSet::new();
+        for (p, k) in self.ends.iter().chain(&self.bounded) {
+            for i in resolve(p) {
+                if params.get(i + 1).is_some_and(|n| !n.pointer) && reaches(k, i + 1, 0) {
+                    reached.insert(i);
+                }
+            }
+        }
+        // A count-down loop: n's own `n--` its only change, the pointer
+        // stepped by one `++` every turn and changed no other way in it
+        // (through any local that may hold it): the loop ends at `p + n`.
+        for step in &self.steps {
+            let counted = through(&[step.count], &inexact);
+            let Some(&n) = counted.iter().next().filter(|_| counted.len() == 1) else {
+                continue;
+            };
+            if n == 0 || params[n].pointer || !params[n - 1].pointer || !reaches(step.count, n, 1) {
+                continue;
+            }
+            let i = n - 1;
+            let moves: Vec<_> = step
+                .changes
+                .iter()
+                .filter(|(v, _, _)| may(&[*v]).contains(&i))
+                .collect();
+            if matches!(moves.as_slice(), [(_, true, true)]) {
+                reached.insert(i);
             }
         }
         let mut pairs_of: BTreeMap<usize, Vec<Pair>> = BTreeMap::new();
@@ -737,25 +1045,26 @@ impl<'a> Uses<'a> {
             }
             let empty = BTreeSet::new();
             let with_n = partners.get(&n).unwrap_or(&empty);
-            let hit = |c: &[&str]| resolve(c).contains(&n) || c.iter().any(|v| with_n.contains(v));
+            let capped =
+                |c: &[&str]| resolve(c).contains(&n) || c.iter().any(|v| with_n.contains(v));
             let byte = matches!(
                 params[i].pointee.as_str(),
                 "char" | "signed char" | "unsigned char"
             );
-            let unit_fits = |unit: &Unit| match unit {
-                Unit::Items => true,
-                Unit::Bytes => byte,
-                Unit::TimesSizeOf(ty) => !byte && *ty == params[i].pointee,
+            let shows = |c: &[&str], unit: &Unit| match unit {
+                Unit::Bytes => byte && capped(c),
+                Unit::TimesSizeOf(ty) => !byte && *ty == params[i].pointee && capped(c),
             };
-            out[i].length = counts_of
-                .get(&i)
-                .is_some_and(|cs| cs.iter().any(|(c, unit)| unit_fits(unit) && hit(c)));
+            out[i].length = reached.contains(&i)
+                || counts_of
+                    .get(&i)
+                    .is_some_and(|cs| cs.iter().any(|(c, unit)| shows(c, unit)));
             if !out[i].length {
                 let mut deps: Vec<(String, usize)> = pairs_of
                     .get(&i)
                     .into_iter()
                     .flatten()
-                    .filter(|(_, _, c)| hit(c))
+                    .filter(|(_, _, c)| capped(c))
                     .map(|(callee, k, _)| (callee.to_string(), *k))
                     .collect();
                 deps.sort();
@@ -769,27 +1078,32 @@ impl<'a> Uses<'a> {
     /// The variables that may hold something other than a parameter: one
     /// bound to an expression with no variable in it (`s = "fixed"`,
     /// `count = 2`), to one too large to read, or to a variable nothing
-    /// binds (a global), and every variable bound to those. One walk along
-    /// `bound_by` (variable to the variables bound to it).
+    /// binds (a global), and every variable bound to those; with `exact`,
+    /// also one bound to anything but one variable as it is (`n - 1`). One
+    /// walk along `bound_by` (variable to the variables bound to it).
     fn tainted(
         &self,
         params: &[Param<'a>],
         bound_by: &BTreeMap<&'a str, Vec<&'a str>>,
+        exact: bool,
     ) -> BTreeSet<&'a str> {
         let bound: BTreeSet<&str> = self
             .aliases
             .iter()
-            .map(|(v, _)| *v)
+            .map(|(v, _, _)| *v)
             .chain(params.iter().map(|p| p.id))
             .collect();
         let mut queue: Vec<&'a str> = self
             .aliases
             .iter()
-            .filter(|(_, from)| match from {
-                Some(from) => from.is_empty() || from.iter().any(|f| !bound.contains(f)),
-                None => true,
+            .filter(|(_, from, one)| {
+                (exact && !one)
+                    || match from {
+                        Some(from) => from.is_empty() || from.iter().any(|f| !bound.contains(f)),
+                        None => true,
+                    }
             })
-            .map(|(v, _)| *v)
+            .map(|(v, _, _)| *v)
             .collect();
         let mut tainted: BTreeSet<&'a str> = BTreeSet::new();
         while let Some(v) = queue.pop() {

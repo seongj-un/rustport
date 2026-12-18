@@ -12,5 +12,7 @@ functions = [
     "pack.c:unpack_block",
     "pack.c:block_stats",
     "pack.c:minmax",
-    "pack.c:count_fields",
 ]
+# pack.c:count_fields stays in C: its loop ends at '\n' as well as at the
+# NUL, so a line without a NUL is a correct call the bind's string would
+# read past (docs/partial-c.md "경계").

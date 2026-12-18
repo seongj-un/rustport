@@ -194,17 +194,3 @@ pub fn minmax(vals: &[i32], count: usize, lo: &mut MaybeUninit<i32>, hi: &mut Ma
     lo.write(a);
     hi.write(b);
 }
-
-/// `line` is the C string without its NUL.
-pub fn count_fields(line: &[u8], delim: u8) -> i32 {
-    let mut fields = 1i32;
-    for &c in line {
-        if c == b'\n' {
-            break;
-        }
-        if c == delim {
-            fields += 1;
-        }
-    }
-    fields
-}
