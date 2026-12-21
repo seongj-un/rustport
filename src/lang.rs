@@ -7,7 +7,7 @@ use std::path::Path;
 use serde::Deserialize;
 
 use crate::error::Error;
-use crate::sample::{parse_toml, read_toml};
+use crate::sample::{parse_toml, read_toml_below};
 use crate::text::show_path;
 
 /// A language rustport converts from.
@@ -94,7 +94,7 @@ pub fn detect(dir: &Path) -> Result<Lang, Error> {
         struct LangOnly {
             lang: String,
         }
-        let text = read_toml(&manifest, "sample.toml")?;
+        let text = read_toml_below(dir, "sample.toml")?;
         let parsed: LangOnly = parse_toml(&manifest, &text, "sample.toml")?;
         return Lang::parse(&parsed.lang).ok_or_else(|| {
             Error::usage(format!(

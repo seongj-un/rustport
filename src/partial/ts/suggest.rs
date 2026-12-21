@@ -604,6 +604,7 @@ pub fn analyze(
             costly: false,
             rank: None,
             loop_depth: f.loop_depth,
+            safety: None,
         });
     }
     let keys: Vec<(String, u32)> = facts_

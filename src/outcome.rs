@@ -290,9 +290,8 @@ pub fn read_expected(case: &Case) -> Result<Observed, ExpectedError> {
         Err(e) => return Err(ExpectedError::Invalid(format!("{}: {e}", show_path(&dir)))),
     }
     let read = |name: &str| {
-        let path = dir.join(name);
-        fsutil::read_capped(&path, MAX_OUTPUT_BYTES as u64)
-            .map_err(|e| ExpectedError::Invalid(format!("{}: {e}", show_path(&path))))
+        read_expected_file(case, name)
+            .map_err(|e| ExpectedError::Invalid(format!("{}: {e}", show_path(&dir.join(name)))))
     };
     let stdout = read("stdout")?;
     let stderr = read("stderr")?;
@@ -314,7 +313,7 @@ pub fn read_expected(case: &Case) -> Result<Observed, ExpectedError> {
         BTreeMap::new()
     };
     let deleted_path = dir.join("deleted");
-    let deleted = match fsutil::read_capped(&deleted_path, MAX_OUTPUT_BYTES as u64) {
+    let deleted = match read_expected_file(case, "deleted") {
         Ok(bytes) => String::from_utf8(bytes)
             .map_err(|_| {
                 ExpectedError::Invalid(format!("UTF-8이 아닙니다: {}", show_path(&deleted_path)))
@@ -331,7 +330,7 @@ pub fn read_expected(case: &Case) -> Result<Observed, ExpectedError> {
             )));
         }
     };
-    let modes = read_modes(&dir.join(MODES_FILE))?;
+    let modes = read_modes(case, MODES_FILE)?;
     Ok(Observed {
         stdout,
         stderr,
@@ -340,6 +339,18 @@ pub fn read_expected(case: &Case) -> Result<Observed, ExpectedError> {
         deleted,
         modes,
     })
+}
+
+/// One file directly in a case's `expected/`, read from the case folder
+/// down without following a link: `expected/` comes with the sample, and a
+/// `stdout` there that is a link to a file outside it would be quoted in
+/// the report and in the prompt.
+fn read_expected_file(case: &Case, name: &str) -> io::Result<Vec<u8>> {
+    fsutil::read_capped_below(
+        &case.dir,
+        &format!("expected/{name}"),
+        MAX_OUTPUT_BYTES as u64,
+    )
 }
 
 /// The file of `expected/` that holds [`Observed::modes`]: a JSON object
@@ -356,7 +367,7 @@ pub const REQUESTED_MODES_FILE: &str = "requested_modes.json";
 /// A case's [`REQUESTED_MODES_FILE`], `None` when there is none (recorded
 /// before it was).
 pub fn read_requested_modes(case: &Case) -> Result<Option<BTreeMap<String, u32>>, ExpectedError> {
-    read_modes(&case.expected_dir().join(REQUESTED_MODES_FILE))
+    read_modes(case, REQUESTED_MODES_FILE)
 }
 
 /// Modes as [`MODES_FILE`] holds them: pretty JSON, octal strings.
@@ -371,10 +382,11 @@ fn modes_text(modes: &BTreeMap<String, u32>) -> String {
 }
 
 /// [`MODES_FILE`], `None` when there is none (recorded before modes were).
-fn read_modes(path: &std::path::Path) -> Result<Option<BTreeMap<String, u32>>, ExpectedError> {
+fn read_modes(case: &Case, name: &str) -> Result<Option<BTreeMap<String, u32>>, ExpectedError> {
+    let path = case.expected_dir().join(name);
     let invalid =
-        |why: &dyn fmt::Display| ExpectedError::Invalid(format!("{}: {why}", show_path(path)));
-    let bytes = match fsutil::read_capped(path, MAX_OUTPUT_BYTES as u64) {
+        |why: &dyn fmt::Display| ExpectedError::Invalid(format!("{}: {why}", show_path(&path)));
+    let bytes = match read_expected_file(case, name) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(invalid(&e)),
@@ -664,6 +676,37 @@ mod tests {
             );
         }
         fs::remove_file(dir.path().join("expected/modes.json")).unwrap();
+        // A file of `expected/` that is a link is not followed: its target
+        // would end up in the report and in the prompt.
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("secret"), "SECRET\n").unwrap();
+        for name in [
+            "stdout",
+            "stderr",
+            "exit_code",
+            "deleted",
+            MODES_FILE,
+            REQUESTED_MODES_FILE,
+        ] {
+            let path = dir.path().join("expected").join(name);
+            let kept = fs::read(&path).ok();
+            let _ = fs::remove_file(&path);
+            std::os::unix::fs::symlink(outside.path().join("secret"), &path).unwrap();
+            let message = match (name, read_expected(&case), read_requested_modes(&case)) {
+                (REQUESTED_MODES_FILE, _, Err(ExpectedError::Invalid(message)))
+                | (_, Err(ExpectedError::Invalid(message)), _) => message,
+                (_, expected, requested) => {
+                    panic!("{name}: a link was read: {expected:?} {requested:?}")
+                }
+            };
+            assert!(message.contains("link: "), "{name}: {message}");
+            assert!(!message.contains("SECRET"), "{name}: {message}");
+            fs::remove_file(&path).unwrap();
+            if let Some(bytes) = kept {
+                fs::write(&path, bytes).unwrap();
+            }
+        }
+        assert_eq!(read_expected(&case).unwrap(), plain);
         let leftovers: Vec<_> = fs::read_dir(dir.path())
             .unwrap()
             .map(|e| e.unwrap().file_name())

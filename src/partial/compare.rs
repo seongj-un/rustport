@@ -236,6 +236,7 @@ pub fn build(
         build_rs_sha256: None,
         records: &plan.records,
         runtime: CoreRuntime::Py,
+        library: "librustport_bind.so",
     };
     build_with(partial, &template, target_dir, isolation, check)
 }
@@ -253,6 +254,8 @@ pub(crate) struct BindTemplate<'a> {
     pub records: &'a [bind_py::BoundRecord],
     /// The core's runtime: the only runtime files it may hold (issue #99).
     pub runtime: CoreRuntime,
+    /// The library `cargo build` makes in `release/`.
+    pub library: &'a str,
 }
 
 /// The bind crate's `build.rs` (code that runs at build time) against the
@@ -298,18 +301,8 @@ pub(crate) fn build_with(
     let (target, target_tmp, lock) = match target_dir {
         Some(dir) => {
             let dir = commands::prepare_target_dir(dir)?;
-            let lock = File::options()
-                .create(true)
-                .truncate(false)
-                .write(true)
-                .open(dir.join(".rustport.lock"))
-                .and_then(|f| f.lock().map(|()| f))
-                .map_err(|e| {
-                    Error::failed(format!(
-                        "--target-dir 폴더를 잠그지 못했습니다: {}: {e}",
-                        show_path(&dir)
-                    ))
-                })?;
+            // The same lock as `compare --rust`: never through a link.
+            let lock = commands::lock_target_dir(&dir)?;
             (dir, None, Some(lock))
         }
         None => {
@@ -429,9 +422,9 @@ pub(crate) fn build_with(
             vars.push(((*name).into(), (*value).into()));
         }
     }
-    let library = target.join("release").join("librustport_bind.so");
+    let library = target.join("release").join(template.library);
     if !check {
-        let _ = fs::remove_file(&library);
+        commands::remove_built(&target, template.library)?;
     }
     commands::cargo_step(&spec, if check { "cargo check" } else { "cargo build" })?;
     if !check && !library.is_file() {
@@ -523,6 +516,9 @@ pub fn compare_partial(options: &PartialCompareOptions) -> Result<bool, Error> {
     }
     if sample.lang == crate::lang::Lang::Ts {
         return crate::partial::ts::compare::compare_partial(options, &sample, isolation);
+    }
+    if sample.lang == crate::lang::Lang::C {
+        return crate::partial::c::compare::compare_partial(options, &sample, isolation);
     }
     let plan = read_plan(&options.partial)?;
     if !options.json {
@@ -1193,6 +1189,38 @@ fn print_report(results: &[CaseResult], functions: &BTreeMap<String, Value>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `compare --partial` takes the `--target-dir` lock as `compare
+    /// --rust` does: a `.rustport.lock` that is a link is an error, and
+    /// nothing is made where it points.
+    #[test]
+    fn the_target_dir_lock_goes_through_no_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = commands::prepare_target_dir(&tmp.path().join("t")).unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("made"), target.join(".rustport.lock")).unwrap();
+        let template = BindTemplate {
+            files: BTreeMap::new(),
+            env: &[],
+            build_rs_sha256: None,
+            records: &[],
+            runtime: CoreRuntime::Py,
+            library: "x.so",
+        };
+        let result = build_with(
+            &tmp.path().join("no-partial"),
+            &template,
+            Some(&target),
+            Isolation::Off,
+            true,
+        );
+        let message = result
+            .err()
+            .expect("the lock is refused")
+            .message()
+            .to_string();
+        assert!(message.contains("잠그지 못했습니다"), "{message}");
+        assert!(!tmp.path().join("made").exists());
+    }
 
     /// Each part of the verdict fails the comparison on its own (issue
     /// #87): a case left without its capture record and a chosen function

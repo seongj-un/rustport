@@ -1,0 +1,7 @@
+usage: blockpack [-v] [-b SIZE] [-d DELIM] [-o FILE] COMMAND [ARG...]
+  pack     pack FILE (- for standard input) into blocks
+  unpack   unpack FILE made by pack
+  stats    run, byte and checksum statistics per block
+  fields   count DELIM-separated fields per line
+  bench    pack MIB mebibytes of generated data
+blockpack: usage error

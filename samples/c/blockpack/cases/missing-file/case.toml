@@ -1,0 +1,2 @@
+# A file that does not exist.
+args = ["pack", "nope.txt"]

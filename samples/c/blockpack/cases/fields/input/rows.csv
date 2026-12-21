@@ -1,0 +1,6 @@
+name,qty,price
+apple,3,1.20
+pear,,0.80
+
+last,1,2,3,4,5
+no delimiter here

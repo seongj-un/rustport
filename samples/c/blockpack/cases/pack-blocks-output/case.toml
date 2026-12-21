@@ -1,0 +1,2 @@
+# Packs run-heavy bytes into 1 KiB blocks, writes them and logs each block.
+args = ["-v", "-b", "1k", "-o", "out.bpk", "pack", "runs.bin"]

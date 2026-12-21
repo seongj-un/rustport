@@ -14,6 +14,7 @@
 //!   functions on the arguments the cases gave them, and the timings.
 
 pub mod bind_py;
+pub mod c;
 pub mod compare;
 pub mod convert;
 pub mod core_crate;
@@ -53,6 +54,12 @@ pub struct Facts {
     /// Every module-level class.
     #[serde(default)]
     pub classes: Vec<ClassFacts>,
+    /// The names module-level code binds on a project class
+    /// (`Cls.name = f`, `setattr(Cls, "name", f)`): methods put on it from
+    /// outside its body, what they do not known (Argus's second review of
+    /// PR #97).
+    #[serde(default)]
+    pub attached_methods: Vec<String>,
     pub errors: Vec<String>,
 }
 
@@ -143,6 +150,40 @@ pub struct FunctionFacts {
     /// The methods it calls could not all be told (`calls` may miss some).
     #[serde(default)]
     pub methods_unresolved: bool,
+    /// Uses of a method name a builtin value has on an object no static
+    /// fact settles (`entry.get(k)`): (end line, end column, name, a call
+    /// rather than the name taken), judged by what the cases called there
+    /// (`suggest::deferred_reasons`).
+    #[serde(default)]
+    pub deferred: Vec<(u32, u32, String, bool)>,
+    /// The module-level names it reads that a call made whose callee no
+    /// static fact settles (`X = (lambda: f)()`): what reading them uses
+    /// is not known. A name an outside module's, a builtin's or a project
+    /// function's call made adds that module, builtin or call to the
+    /// lists above (Momus's second review of PR #97).
+    #[serde(default)]
+    pub made_unknown: Vec<String>,
+    /// Calls of what no static fact settles, (line, callee text): a
+    /// parameter or other local called by its bare name (`out(k)`, with a
+    /// default `print`), a call's result, an item or a lambda (`fs[0](k)`),
+    /// a name nothing binds. What they call is not known (Argus's third
+    /// review of PR #97).
+    #[serde(default)]
+    pub unknown_calls: Vec<(u32, String)>,
+    /// The project functions making the classes it makes runs (`Tally()`:
+    /// `__new__`, `__init__`, `__post_init__` of the class and its project
+    /// bases), by id; `*` when the bases were too many to walk (Argus's
+    /// third review of PR #97).
+    #[serde(default)]
+    pub makes: Vec<String>,
+    /// For a method: what the bodies of its class and of the project
+    /// classes it derives from hold besides fields, methods, class-level
+    /// constants and docstrings (`d = Desc()`, `EMIT = print`), (line,
+    /// `rel:Class.name`); `*` when the bases were too many to walk. Reading
+    /// or calling one through the object runs code no fact names (Argus's
+    /// fourth review of PR #97).
+    #[serde(default)]
+    pub class_values: Vec<(u32, String)>,
 }
 
 /// A parameter: `positional`, `keyword_only`, `var_positional` or
@@ -213,14 +254,14 @@ pub fn read_selection(value: &str) -> Result<Vec<String>, Error> {
     let mut seen = std::collections::BTreeSet::new();
     for id in &ids {
         let valid = id.split_once(':').is_some_and(|(file, name)| {
-            (file.ends_with(".py") || ts::ts_file(file))
+            (file.ends_with(".py") || ts::ts_file(file) || c::c_file(file))
                 && !name.is_empty()
                 && !file.starts_with('/')
         }) && id.len() <= 300
             && !id.chars().any(char::is_control);
         if !valid {
             return Err(Error::usage(format!(
-                "--partial의 ID 형식이 아닙니다(파일.py:함수, 파일.py:클래스.메서드, 파일.ts:함수): {}",
+                "--partial의 ID 형식이 아닙니다(파일.py:함수, 파일.py:클래스.메서드, 파일.ts:함수, 파일.c:함수): {}",
                 escape_controls(id)
             )));
         }

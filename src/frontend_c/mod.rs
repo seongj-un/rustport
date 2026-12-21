@@ -367,6 +367,24 @@ impl Runner {
 /// Reads the C project in `src` into the intermediate representation.
 /// `build` is the sample's `[original] build` command, when it has one.
 pub fn extract_c(src: &Path, build: Option<&[String]>) -> Result<Program, Error> {
+    extract(src, build, true).map(|(program, _)| program)
+}
+
+/// [`extract_c`] for the partial conversion: the program, without c2rust's
+/// translations (they are for the model's prompts, stage 5B), and the
+/// facts `suggest` reads, from the same syntax trees.
+pub fn extract_c_partial(
+    src: &Path,
+    build: Option<&[String]>,
+) -> Result<(Program, crate::partial::c::facts::CFacts), Error> {
+    extract(src, build, false).map(|(program, facts)| (program, facts.unwrap_or_default()))
+}
+
+fn extract(
+    src: &Path,
+    build: Option<&[String]>,
+    translate: bool,
+) -> Result<(Program, Option<crate::partial::c::facts::CFacts>), Error> {
     let src = frontend::source_folder(src)?;
     let flags = flags(build, &src)?;
     let clang = clang_program().ok_or_else(|| {
@@ -424,6 +442,12 @@ pub fn extract_c(src: &Path, build: Option<&[String]>) -> Result<Program, Error>
     }
     let clang_version = runner.version(&clang, &src).unwrap_or_else(|| "?".into());
     let mut program = build::program(&units, &sources, &flags.files);
+    if !translate {
+        let facts = crate::partial::c::facts::facts(&units, &sources, &flags.files);
+        drop(units);
+        program.frontend = format!("clang {clang_version}");
+        return Ok((program, Some(facts)));
+    }
     drop(units);
     let c2rust = match c2rust_program() {
         Some(tool) => {
@@ -450,7 +474,7 @@ pub fn extract_c(src: &Path, build: Option<&[String]>) -> Result<Program, Error>
         }
     };
     program.frontend = format!("clang {clang_version}, {c2rust}");
-    Ok(program)
+    Ok((program, None))
 }
 
 /// Runs c2rust on the files with the same flags and cuts its output per

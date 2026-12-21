@@ -1,0 +1,1206 @@
+//! How a C function uses its pointer parameters (docs/partial-c.md "경계"),
+//! read in the same walk as the rest of the facts ([`Uses::visit`] per
+//! node). The bind trusts three things a parameter's type does not say,
+//! and takes each only from the shapes listed here (the table in the
+//! docs): anything else is no evidence, and the parameter stays in C
+//! (`boundary`).
+//!
+//! - **string**: a `char` pointer without a length is read up to its NUL.
+//!   Evidence: a loop whose condition is one test of an item of that
+//!   pointer that ends at the NUL and nowhere else (`while (*p)`,
+//!   `for (; s[i]; i++)`, `while ((c = *s++) != '\0')`), what walks to
+//!   the item (the pointer or the index) changed by one `++` every turn
+//!   and no other way, the body never leaving the loop early; or the
+//!   pointer handed to a library function
+//!   the C standard says reads a string ([`STRING_ARGS`]). A test beside
+//!   another (`i < 16 && f[i]`: a fixed-width field; `*p && *p != '\n'`),
+//!   or outside a loop condition (`if (rec[0] == 0)`), does not say the
+//!   buffer has a NUL.
+//! - **length**: the parameter after a pointer counts its items. Evidence
+//!   that the body reaches the n-th item, n unchanged: a loop whose
+//!   condition is one comparison bounding an index by n (`i < n`), the
+//!   index stepped by one `++` every turn and an item `p[i]` in its body
+//!   (paths are not told apart: a subscript under an `if` counts, as a
+//!   loop after an early `return` does); the end pointer `p + n`; a loop
+//!   counting n down (`while (n--)`) that steps the pointer by one `++`
+//!   every turn. Or a capacity: the byte
+//!   count of `memcpy`/`memset` and the like (an item count times `sizeof`
+//!   for wider items) being n or compared with it (`used > dst_size - 12`
+//!   before the copy); or the pair handed on to a project function whose
+//!   pair is a length ([`Uses::finish`] gives these;
+//!   [`crate::partial::c::facts`] follows them across functions). A bound
+//!   beside a test of an item (`i < maxlen && s[i]`) or another bound, and
+//!   a comparison after the loop (`j >= need`), are no evidence.
+//! - **reads_through**: the body reads what a pointer it may write points
+//!   to (a value read, a compound assignment, `++`/`--`). The core gets
+//!   such a buffer as `MaybeUninit` and cannot read what the caller put
+//!   there.
+//!
+//! Locals bound to a parameter (`const char *p = line`, `size_t room =
+//! dst_size`) stand for it; for the evidence that n is reached only locals
+//! bound to it as it is (`size_t m = n`, not `n - 1`), and the pointer a
+//! count-down loop steps likewise. Pointers count forward only: the bind
+//! reads from where the parameter points, so no evidence comes through a
+//! pointer that may point before it (`p - k`, `p + off` for an `int off`,
+//! a variable bound to one or moved back by `--` or `-=`). Each expression is
+//! read with an explicit stack up to [`MAX_EXPR_NODES`] nodes and each loop
+//! body up to [`MAX_LOOP_NODES`]; past that there is no evidence, and a
+//! read counts for every pointer (failing closed).
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde_json::Value;
+
+use crate::frontend_c::clang;
+
+/// Library functions that read the argument at each index as a
+/// NUL-terminated string (where the C standard calls it a string).
+pub const STRING_ARGS: &[(&str, &[usize])] = &[
+    ("strlen", &[0]),
+    ("strcmp", &[0, 1]),
+    ("strcoll", &[0, 1]),
+    ("strcasecmp", &[0, 1]),
+    ("strcpy", &[1]),
+    ("stpcpy", &[1]),
+    ("strcat", &[0, 1]),
+    ("strchr", &[0]),
+    ("strrchr", &[0]),
+    ("strstr", &[0, 1]),
+    ("strspn", &[0, 1]),
+    ("strcspn", &[0, 1]),
+    ("strpbrk", &[0, 1]),
+    ("strdup", &[0]),
+    ("atoi", &[0]),
+    ("atol", &[0]),
+    ("atoll", &[0]),
+    ("atof", &[0]),
+    ("strtol", &[0]),
+    ("strtoul", &[0]),
+    ("strtoll", &[0]),
+    ("strtoull", &[0]),
+    ("strtod", &[0]),
+    ("strtof", &[0]),
+    ("strtold", &[0]),
+    ("strtoimax", &[0]),
+    ("strtoumax", &[0]),
+];
+
+/// Library functions that touch every byte of a count: the pointer
+/// arguments it measures and the count's index. `strncmp`, `strnlen` and
+/// `memchr` may stop early, so their count can be larger than the buffer
+/// and is no evidence.
+pub const SIZED_ARGS: &[(&str, &[usize], usize)] = &[
+    ("memcpy", &[0, 1], 2),
+    ("memmove", &[0, 1], 2),
+    ("memset", &[0], 2),
+    ("memcmp", &[0, 1], 2),
+    ("bcmp", &[0, 1], 2),
+    ("bcopy", &[0, 1], 2),
+    ("bzero", &[0], 1),
+    ("explicit_bzero", &[0], 1),
+    ("__builtin_memcpy", &[0, 1], 2),
+    ("__builtin_memmove", &[0, 1], 2),
+    ("__builtin_memset", &[0], 2),
+    ("__builtin___memcpy_chk", &[0, 1], 2),
+    ("__builtin___memmove_chk", &[0, 1], 2),
+    ("__builtin___memset_chk", &[0], 2),
+];
+
+/// Library functions and the pointer arguments they only write: every
+/// other pointer handed to a function outside the project counts as read
+/// through (`qsort(p, ..)` sorts in place, `strcat(d, ..)` reads `d`).
+pub const WRITE_ONLY_ARGS: &[(&str, &[usize])] = &[
+    ("memset", &[0]),
+    ("memcpy", &[0]),
+    ("memmove", &[0]),
+    ("bzero", &[0]),
+    ("explicit_bzero", &[0]),
+    ("bcopy", &[1]),
+    ("strcpy", &[0]),
+    ("stpcpy", &[0]),
+    ("strncpy", &[0]),
+    ("sprintf", &[0]),
+    ("snprintf", &[0]),
+    ("vsprintf", &[0]),
+    ("vsnprintf", &[0]),
+    ("__builtin_memcpy", &[0]),
+    ("__builtin_memmove", &[0]),
+    ("__builtin_memset", &[0]),
+    ("__builtin___memcpy_chk", &[0]),
+    ("__builtin___memmove_chk", &[0]),
+    ("__builtin___memset_chk", &[0]),
+];
+
+/// The nodes one expression is read through.
+pub const MAX_EXPR_NODES: usize = 64;
+
+/// The nodes one loop body (with a `for` loop's step) is read through:
+/// past that the loop is no evidence. Each loop reads its own body, so a
+/// node inside loops nested k deep is read k times at most.
+pub const MAX_LOOP_NODES: usize = 4096;
+
+/// The parameters whose uses are followed: each is followed through the
+/// locals bound to it, so the work is this many times the body.
+pub const MAX_PARAMS: usize = 64;
+
+/// What a library function's count of a pointer measures.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Unit {
+    /// Bytes.
+    Bytes,
+    /// Items times `sizeof` of this type (unqualified, desugared).
+    TimesSizeOf(String),
+}
+
+/// How an expression's variables are read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum As {
+    /// A pointer: through `p + k`, `p++`, `?:` and casts that keep the
+    /// item type (`BitCast` too when the callee takes `void *`). Read as
+    /// it is, also through `p - k` and `p--`; `forward` (for evidence),
+    /// nothing at all once it may move back: `p - k`, `--p`, `p--`, or `p
+    /// + k` for a `k` that may be negative ([`nonnegative`]).
+    Pointer { bitcast: bool, forward: bool },
+    /// A count: through `n - k`, `++`, `?:` and integer casts, not `n +
+    /// k`, `n / 8` or `n * k` (larger or another unit).
+    Count,
+}
+
+/// One parameter, as [`Uses::finish`] needs it.
+pub struct Param<'a> {
+    /// clang's node id.
+    pub id: &'a str,
+    pub pointer: bool,
+    /// What it points to, unqualified (`unsigned char`).
+    pub pointee: String,
+}
+
+/// What [`Uses::finish`] found for one parameter.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ParamUse {
+    pub string: bool,
+    pub reads_through: bool,
+    /// The next parameter is this pointer's length by the body alone (its
+    /// evidence also fixes the unit: items, or bytes of a byte pointer).
+    pub length: bool,
+    /// Or it is when the project function named here has a length at that
+    /// pointer argument: (callee name, argument index).
+    pub length_if: Vec<(String, usize)>,
+}
+
+/// The functions the project defines, by name.
+pub type Defined = BTreeMap<String, Vec<(String, bool)>>;
+
+/// A variable changed in a loop: (variable, at a place every turn
+/// reaches, by `++`).
+type Change<'a> = (&'a str, bool, bool);
+
+/// What a loop body does (a `for` loop's step included).
+#[derive(Default)]
+struct Body<'a> {
+    /// `break` of this loop, `return` or `goto`: the loop may end before
+    /// its condition says.
+    leaves: bool,
+    /// `continue` of this loop: a turn may skip the rest of the body.
+    skips: bool,
+    /// Variables a store, `++`, `--` or `&` changes.
+    changes: Vec<Change<'a>>,
+    /// Items reached through a subscript by one variable (`p[i]`,
+    /// `*(p + i)`), anywhere in the body: (pointer variables, index).
+    subscripts: Vec<(Vec<&'a str>, &'a str)>,
+}
+
+/// A loop counting a variable down (`while (n--)`): the variable and what
+/// its body changes.
+struct Step<'a> {
+    count: &'a str,
+    changes: Vec<Change<'a>>,
+}
+
+/// What one function's body does with its variables, gathered per node.
+#[derive(Default)]
+pub struct Uses<'a> {
+    /// The project's functions: a call to any other is a library call.
+    /// None: every call is.
+    pub project: Option<&'a Defined>,
+    /// A local bound to an expression: (its id, the expression's variables
+    /// (None when the expression was too large to read), the expression
+    /// is one variable as it is).
+    aliases: Vec<(&'a str, Option<Vec<&'a str>>, bool)>,
+    /// A library function's count of a pointer: (pointer variables, count
+    /// variables, unit).
+    counts: Vec<(Vec<&'a str>, Vec<&'a str>, Unit)>,
+    /// An end pointer `p + k`: (pointer variables, k).
+    ends: Vec<(Vec<&'a str>, &'a str)>,
+    /// A comparison of two counts anywhere (a capacity check).
+    comparisons: Vec<(Vec<&'a str>, Vec<&'a str>)>,
+    /// A loop bounding an index by a variable, an item through the index
+    /// reached every turn: (pointer variables, bound).
+    bounded: Vec<(Vec<&'a str>, &'a str)>,
+    /// Loops counting a variable down.
+    steps: Vec<Step<'a>>,
+    /// Variables changed in place (`++`, `--`, `op=`, `&`), once per place.
+    mutated: Vec<&'a str>,
+    /// Pointer variables that may move back: changed by `--`, `-=` or `+=`
+    /// a value that may be negative, or bound to a pointer read forward to
+    /// nothing ([`As::Pointer`]: `q = p - 1`). No evidence comes through
+    /// them, as through a variable bound to something else.
+    backs: Vec<&'a str>,
+    /// Pointers read as strings.
+    strings: Vec<Vec<&'a str>>,
+    /// Pointers read through: every variable of the pointer expression;
+    /// None when it was too large to read.
+    reads: Vec<Option<Vec<&'a str>>>,
+    /// A pointer and the count after it handed to a function: (callee,
+    /// argument index, pointer variables, count variables).
+    pairs: Vec<(&'a str, usize, Vec<&'a str>, Vec<&'a str>)>,
+}
+
+/// A pointer handed to a project function with a count after it: the
+/// callee, the pointer's argument index and the count's variables.
+type Pair<'s> = (&'s str, usize, &'s [&'s str]);
+
+fn opcode(n: &Value) -> &str {
+    n.get("opcode").and_then(Value::as_str).unwrap_or("")
+}
+
+fn cast_kind(n: &Value) -> &str {
+    n.get("castKind").and_then(Value::as_str).unwrap_or("")
+}
+
+/// The type as written, or its desugared form when there is one.
+fn type_of(n: &Value) -> &str {
+    clang::qual_type(n).map_or("", |(q, d)| d.unwrap_or(q))
+}
+
+fn is_pointer(n: &Value) -> bool {
+    type_of(n).contains('*')
+}
+
+/// A type without `const`, `volatile` and `restrict`, words joined by one
+/// space (`const unsigned char` → `unsigned char`).
+pub fn unqualified(ty: &str) -> String {
+    ty.split_whitespace()
+        .filter(|w| !matches!(*w, "const" | "volatile" | "restrict" | "__restrict"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// What a pointer type points to, unqualified (`const int *` → `int`).
+pub fn pointee(ty: &str) -> String {
+    unqualified(ty.split_once('*').map_or("", |(base, _)| base))
+}
+
+/// A pointer type whose items are not `const` (`char *`, `int *const`):
+/// the function may write through it.
+pub fn writable(ty: &str) -> bool {
+    ty.split_once('*')
+        .is_some_and(|(base, _)| !base.split_whitespace().any(|w| w == "const"))
+}
+
+/// `e` without parentheses and implicit casts.
+fn bare(mut e: &Value) -> &Value {
+    let mut steps = 0;
+    while matches!(clang::kind(e), "ParenExpr" | "ImplicitCastExpr") && steps < MAX_EXPR_NODES {
+        match clang::children(e).first() {
+            Some(inner) => e = inner,
+            None => break,
+        }
+        steps += 1;
+    }
+    e
+}
+
+/// The variables `e` is made of, read as `how`; None past
+/// [`MAX_EXPR_NODES`] nodes.
+fn roots(e: &Value, how: As) -> Option<Vec<&str>> {
+    let mut out = Vec::new();
+    let mut stack = vec![e];
+    let mut nodes = 0usize;
+    while let Some(n) = stack.pop() {
+        nodes += 1;
+        if nodes > MAX_EXPR_NODES {
+            return None;
+        }
+        let children = clang::children(n);
+        match clang::kind(n) {
+            "ParenExpr" => stack.extend(children.first()),
+            "ImplicitCastExpr" => {
+                let follow = match how {
+                    As::Pointer { bitcast, .. } => {
+                        matches!(
+                            cast_kind(n),
+                            "LValueToRValue" | "NoOp" | "ArrayToPointerDecay"
+                        ) || (bitcast && cast_kind(n) == "BitCast")
+                    }
+                    As::Count => true,
+                };
+                if follow {
+                    stack.extend(children.first());
+                }
+            }
+            // An explicit pointer cast may change the item's size.
+            "CStyleCastExpr" if how == As::Count => stack.extend(children.first()),
+            "DeclRefExpr" => {
+                if let Some(target) = n.get("referencedDecl")
+                    && matches!(clang::kind(target), "VarDecl" | "ParmVarDecl")
+                    && let Some(id) = target.get("id").and_then(Value::as_str)
+                {
+                    out.push(id);
+                }
+            }
+            "UnaryOperator" if matches!(opcode(n), "++" | "--") => {
+                if opcode(n) == "--" && matches!(how, As::Pointer { forward: true, .. }) {
+                    return None;
+                }
+                stack.extend(children.first());
+            }
+            "BinaryOperator" => match (how, opcode(n)) {
+                (As::Pointer { forward, .. }, "+") => {
+                    if forward && children.iter().any(|c| !is_pointer(c) && !nonnegative(c)) {
+                        return None;
+                    }
+                    stack.extend(children.iter().filter(|c| is_pointer(c)));
+                }
+                (As::Pointer { forward: true, .. }, "-") if is_pointer(n) => return None,
+                (As::Pointer { .. }, "-") if is_pointer(n) => stack.extend(children.first()),
+                (As::Count, "-") => stack.extend(children.first()),
+                _ => {}
+            },
+            "ConditionalOperator" => stack.extend(children.iter().skip(1)),
+            _ => {}
+        }
+    }
+    Some(out)
+}
+
+/// An integer added to a pointer that cannot be negative: a literal, or a
+/// value of an unsigned type (`size_t`). `p + off` for an `int off` may
+/// point before `p`.
+fn nonnegative(e: &Value) -> bool {
+    let e = bare(e);
+    clang::kind(e) == "IntegerLiteral"
+        || type_of(e).starts_with("unsigned ")
+        || type_of(e) == "_Bool"
+}
+
+/// A pointer read for evidence: forward only ([`As::Pointer`]).
+const FORWARD: As = As::Pointer {
+    bitcast: false,
+    forward: true,
+};
+
+/// Every variable `e` names; None past [`MAX_EXPR_NODES`] nodes.
+fn all_refs(e: &Value) -> Option<Vec<&str>> {
+    let mut out = Vec::new();
+    let mut stack = vec![e];
+    let mut nodes = 0usize;
+    while let Some(n) = stack.pop() {
+        nodes += 1;
+        if nodes > MAX_EXPR_NODES {
+            return None;
+        }
+        if clang::kind(n) == "DeclRefExpr"
+            && let Some(id) = n
+                .get("referencedDecl")
+                .filter(|t| matches!(clang::kind(t), "VarDecl" | "ParmVarDecl"))
+                .and_then(|t| t.get("id"))
+                .and_then(Value::as_str)
+        {
+            out.push(id);
+        }
+        stack.extend(clang::children(n));
+    }
+    Some(out)
+}
+
+/// The pointer an lvalue reads through: `*p`, `p[i]` (either side), `p->x`.
+fn deref_base(lvalue: &Value) -> Option<&Value> {
+    let children = clang::children(lvalue);
+    match clang::kind(lvalue) {
+        "UnaryOperator" if opcode(lvalue) == "*" => children.first(),
+        "ArraySubscriptExpr" => children.iter().find(|c| is_pointer(c)).or(children.first()),
+        "MemberExpr" if lvalue.get("isArrow").and_then(Value::as_bool) == Some(true) => {
+            children.first()
+        }
+        _ => None,
+    }
+}
+
+/// `e` reads an item through a pointer somewhere (or is too large to
+/// tell).
+fn reads_item(e: &Value) -> bool {
+    let mut stack = vec![e];
+    let mut nodes = 0usize;
+    while let Some(n) = stack.pop() {
+        nodes += 1;
+        if nodes > MAX_EXPR_NODES || deref_base(n).is_some() {
+            return true;
+        }
+        stack.extend(clang::children(n));
+    }
+    false
+}
+
+/// A zero literal (`0`, `'\0'`), through casts.
+fn is_zero(e: &Value) -> bool {
+    let mut e = e;
+    for _ in 0..MAX_EXPR_NODES {
+        if matches!(
+            clang::kind(e),
+            "ParenExpr" | "ImplicitCastExpr" | "CStyleCastExpr"
+        ) {
+            match clang::children(e).first() {
+                Some(inner) => e = inner,
+                None => return false,
+            }
+        } else {
+            break;
+        }
+    }
+    match clang::kind(e) {
+        "IntegerLiteral" => e.get("value").and_then(Value::as_str) == Some("0"),
+        "CharacterLiteral" => e.get("value").and_then(Value::as_u64) == Some(0),
+        _ => false,
+    }
+}
+
+/// The variable a store binds: a local or a parameter (`p = q` makes `p`
+/// stand for `q` from there on).
+fn stored(lhs: &Value) -> Option<&str> {
+    let lhs = bare(lhs);
+    if clang::kind(lhs) != "DeclRefExpr" {
+        return None;
+    }
+    let target = lhs.get("referencedDecl")?;
+    matches!(clang::kind(target), "VarDecl" | "ParmVarDecl")
+        .then(|| target.get("id").and_then(Value::as_str))
+        .flatten()
+}
+
+/// One variable as it is, through parentheses and casts (`n`,
+/// `(size_t)n`), not `n - 1`.
+fn exact_var(e: &Value) -> Option<&str> {
+    let mut e = e;
+    for _ in 0..MAX_EXPR_NODES {
+        if !matches!(
+            clang::kind(e),
+            "ParenExpr" | "ImplicitCastExpr" | "CStyleCastExpr"
+        ) {
+            break;
+        }
+        e = clang::children(e).first()?;
+    }
+    stored(e)
+}
+
+/// A library count: `n` in bytes, or `n * sizeof(T)` (either order).
+fn count_of(size: &Value) -> Option<(Vec<&str>, Unit)> {
+    let size = bare(size);
+    if clang::kind(size) == "BinaryOperator" && opcode(size) == "*" {
+        let children = clang::children(size);
+        let sizeof = children
+            .iter()
+            .position(|c| clang::kind(bare(c)) == "UnaryExprOrTypeTraitExpr");
+        if let Some(at) = sizeof {
+            let of = bare(&children[at]);
+            let ty = of
+                .get("argType")
+                .map(|t| {
+                    t.get("desugaredQualType")
+                        .or_else(|| t.get("qualType"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                })
+                .or_else(|| clang::children(of).first().map(type_of))
+                .unwrap_or("");
+            let other = children.get(1 - at.min(1))?;
+            return Some((roots(other, As::Count)?, Unit::TimesSizeOf(unqualified(ty))));
+        }
+        return None;
+    }
+    Some((roots(size, As::Count)?, Unit::Bytes))
+}
+
+/// The item an item read names, read forward ([`FORWARD`]): the pointer's
+/// variables and the index of a subscript by one variable (`*p`, `p[0]`,
+/// `p->x`; `s[i]`, `*(s + i)`), through the item stored on the way
+/// (`(c = *s++)`).
+fn item_of(e: &Value) -> Option<(Vec<&str>, Option<&str>)> {
+    let e = if clang::kind(e) == "BinaryOperator" && opcode(e) == "=" {
+        bare(clang::children(e).get(1)?)
+    } else {
+        e
+    };
+    if let Some((p, i)) = subscript(e) {
+        return Some((p, Some(i)));
+    }
+    Some((roots(deref_base(e)?, FORWARD)?, None))
+}
+
+/// A loop condition that ends at a string's NUL and nowhere else: an item
+/// of one pointer tested alone (`*p`, `s[i]`, `(c = *s++)`) or compared
+/// unequal to zero (`*p != '\0'`). The item ([`item_of`]).
+fn nul_test(cond: &Value) -> Option<(Vec<&str>, Option<&str>)> {
+    let e = bare(cond);
+    if let Some(item) = item_of(e) {
+        return Some(item);
+    }
+    let children = clang::children(e);
+    if clang::kind(e) != "BinaryOperator" || opcode(e) != "!=" {
+        return None;
+    }
+    let (lhs, rhs) = (children.first()?, children.get(1)?);
+    if is_zero(rhs) {
+        item_of(bare(lhs))
+    } else if is_zero(lhs) {
+        item_of(bare(rhs))
+    } else {
+        None
+    }
+}
+
+/// An item reached through a subscript by one variable: `p[i]`, `i[p]`,
+/// `*(p + i)`. The pointer's variables and the index.
+fn subscript(n: &Value) -> Option<(Vec<&str>, &str)> {
+    let children = clang::children(n);
+    let parts = match clang::kind(n) {
+        "ArraySubscriptExpr" => children,
+        "UnaryOperator" if opcode(n) == "*" => {
+            let sum = bare(children.first()?);
+            if clang::kind(sum) != "BinaryOperator" || opcode(sum) != "+" {
+                return None;
+            }
+            clang::children(sum)
+        }
+        _ => return None,
+    };
+    let at = parts.iter().position(is_pointer)?;
+    let index = parts.get(1 - at.min(1))?;
+    Some((roots(&parts[at], FORWARD)?, exact_var(index)?))
+}
+
+/// The variable a loop condition counts down by one a turn until zero:
+/// `n--`, `n-- > 0`, `n-- != 0`, and in a `do` loop also `--n` (a
+/// `while (--n)` loop turns n - 1 times).
+fn count_down(cond: &Value, do_loop: bool) -> Option<&str> {
+    let e = bare(cond);
+    if let Some(v) = decrement(e, do_loop) {
+        return Some(v);
+    }
+    let children = clang::children(e);
+    let (lhs, rhs) = (children.first()?, children.get(1)?);
+    match (clang::kind(e), opcode(e)) {
+        ("BinaryOperator", ">") if is_zero(rhs) => decrement(lhs, do_loop),
+        ("BinaryOperator", "<") if is_zero(lhs) => decrement(rhs, do_loop),
+        ("BinaryOperator", "!=") if is_zero(rhs) => decrement(lhs, do_loop),
+        ("BinaryOperator", "!=") if is_zero(lhs) => decrement(rhs, do_loop),
+        _ => None,
+    }
+}
+
+/// The variable `n--` (or, in a `do` loop, `--n`) counts down.
+fn decrement(e: &Value, do_loop: bool) -> Option<&str> {
+    let e = bare(e);
+    let postfix = e.get("isPostfix").and_then(Value::as_bool) == Some(true);
+    if clang::kind(e) == "UnaryOperator" && opcode(e) == "--" && (postfix || do_loop) {
+        stored(clang::children(e).first()?)
+    } else {
+        None
+    }
+}
+
+/// What a loop body does ([`Body`]), read up to [`MAX_LOOP_NODES`] nodes
+/// (None past that). Every turn reaches the body outside a branch, and in
+/// a branch only its condition: an `if`, `switch`, `while`, `?:`, the left
+/// of `&&`/`||`, and a `for` loop's start and condition. A `break` inside
+/// an inner loop or `switch`, or a `continue` inside an inner loop, does
+/// not leave this one.
+fn scan_body<'a>(parts: &[&'a Value]) -> Option<Body<'a>> {
+    let mut body = Body::default();
+    // (node, reached every turn, inside an inner loop, inside a switch)
+    let mut stack: Vec<(&'a Value, bool, bool, bool)> =
+        parts.iter().map(|p| (*p, true, false, false)).collect();
+    let mut nodes = 0usize;
+    while let Some((n, every, in_loop, in_switch)) = stack.pop() {
+        nodes += 1;
+        if nodes > MAX_LOOP_NODES {
+            return None;
+        }
+        let kind = clang::kind(n);
+        let children = clang::children(n);
+        match kind {
+            "ReturnStmt" | "GotoStmt" | "IndirectGotoStmt" => body.leaves = true,
+            "BreakStmt" if !in_loop && !in_switch => body.leaves = true,
+            "ContinueStmt" if !in_loop => body.skips = true,
+            "UnaryOperator" if matches!(opcode(n), "++" | "--" | "&") => {
+                if let Some(v) = children.first().and_then(stored) {
+                    body.changes.push((v, every, opcode(n) == "++"));
+                }
+            }
+            "CompoundAssignOperator" => {
+                if let Some(v) = children.first().and_then(stored) {
+                    body.changes.push((v, every, false));
+                }
+            }
+            "BinaryOperator" if opcode(n) == "=" => {
+                if let Some(v) = children.first().and_then(stored) {
+                    body.changes.push((v, every, false));
+                }
+            }
+            _ => {}
+        }
+        if let Some(s) = subscript(n) {
+            body.subscripts.push(s);
+        }
+        let condition_first = matches!(
+            kind,
+            "IfStmt" | "SwitchStmt" | "WhileStmt" | "ConditionalOperator"
+        ) || (kind == "BinaryOperator" && matches!(opcode(n), "&&" | "||"));
+        let is_loop = matches!(kind, "WhileStmt" | "ForStmt" | "DoStmt");
+        for (k, child) in children.iter().enumerate() {
+            let reached = every
+                && if condition_first {
+                    k == 0
+                } else if kind == "ForStmt" {
+                    k <= 2
+                } else {
+                    kind != "DoStmt"
+                };
+            stack.push((
+                child,
+                reached,
+                in_loop || is_loop,
+                in_switch || kind == "SwitchStmt",
+            ));
+        }
+    }
+    Some(body)
+}
+
+impl<'a> Uses<'a> {
+    /// The uses of one body of a project defining `project`.
+    pub fn new(project: &'a Defined) -> Self {
+        Self {
+            project: Some(project),
+            ..Self::default()
+        }
+    }
+
+    /// Reads one node of the body (every node, in any order).
+    pub fn visit(&mut self, n: &'a Value) {
+        let children = clang::children(n);
+        match clang::kind(n) {
+            "VarDecl" => {
+                let local = !matches!(
+                    n.get("storageClass").and_then(Value::as_str),
+                    Some("static" | "extern")
+                );
+                if local
+                    && n.get("init").is_some()
+                    && let (Some(id), Some(init)) =
+                        (n.get("id").and_then(Value::as_str), children.first())
+                {
+                    self.bind(id, is_pointer(n), init);
+                }
+            }
+            "BinaryOperator" => self.binary(n, children),
+            "UnaryOperator" => {
+                let operand = children.first();
+                if matches!(opcode(n), "++" | "--" | "&")
+                    && let Some(v) = operand.and_then(stored)
+                {
+                    self.mutated.push(v);
+                    if opcode(n) == "--" && operand.is_some_and(is_pointer) {
+                        self.backs.push(v);
+                    }
+                }
+                if matches!(opcode(n), "++" | "--")
+                    && let Some(base) = operand.and_then(|o| deref_base(bare(o)))
+                {
+                    self.reads.push(all_refs(base));
+                }
+            }
+            "CompoundAssignOperator" => {
+                if let Some(v) = children.first().and_then(stored) {
+                    self.mutated.push(v);
+                    let back = match opcode(n) {
+                        "-=" => true,
+                        "+=" => !children.get(1).is_some_and(nonnegative),
+                        _ => false,
+                    };
+                    if back && children.first().is_some_and(is_pointer) {
+                        self.backs.push(v);
+                    }
+                }
+                if let Some(base) = children.first().and_then(|o| deref_base(bare(o))) {
+                    self.reads.push(all_refs(base));
+                }
+            }
+            "ImplicitCastExpr" if cast_kind(n) == "LValueToRValue" => {
+                let mut inner = children.first();
+                while let Some(e) = inner.filter(|e| clang::kind(e) == "ParenExpr") {
+                    inner = clang::children(e).first();
+                }
+                if let Some(base) = inner.and_then(deref_base) {
+                    self.reads.push(all_refs(base));
+                }
+            }
+            "WhileStmt" | "DoStmt" | "ForStmt" => self.loop_stmt(clang::kind(n), children),
+            "CallExpr" => self.call(children),
+            _ => {}
+        }
+    }
+
+    /// A variable bound to `e` (a declaration or a store): it stands for
+    /// `e`'s variables, and a pointer that may point before them is a
+    /// [`Uses::backs`].
+    fn bind(&mut self, id: &'a str, pointer: bool, e: &'a Value) {
+        let how = if pointer {
+            As::Pointer {
+                bitcast: false,
+                forward: false,
+            }
+        } else {
+            As::Count
+        };
+        let from = roots(e, how);
+        if pointer && from.is_some() && roots(e, FORWARD).is_none() {
+            self.backs.push(id);
+        }
+        self.aliases.push((id, from, exact_var(e).is_some()));
+    }
+
+    fn binary(&mut self, n: &'a Value, children: &'a [Value]) {
+        let (Some(lhs), Some(rhs)) = (children.first(), children.get(1)) else {
+            return;
+        };
+        match opcode(n) {
+            "=" => {
+                if let Some(id) = stored(lhs) {
+                    self.bind(id, is_pointer(lhs), rhs);
+                }
+            }
+            "+" if is_pointer(n) => {
+                let (p, k) = if is_pointer(lhs) {
+                    (lhs, rhs)
+                } else {
+                    (rhs, lhs)
+                };
+                if let (Some(p), Some(k)) = (roots(p, FORWARD), exact_var(k)) {
+                    self.ends.push((p, k));
+                }
+            }
+            "<" | "<=" | ">" | ">=" | "==" | "!=" => {
+                if !is_pointer(lhs)
+                    && !is_pointer(rhs)
+                    && let (Some(a), Some(b)) = (roots(lhs, As::Count), roots(rhs, As::Count))
+                {
+                    self.comparisons.push((a, b));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// A loop: its condition and its body (a `for` loop's step with it).
+    /// Nothing comes from a loop whose body may leave it early, skip the
+    /// rest of a turn, or is too large to read. A condition counting down
+    /// ([`count_down`]) gives a [`Step`]; one ending at a NUL
+    /// ([`nul_test`]), a string; one comparison of an index with a
+    /// variable, testing no item, a bound of the items the body reaches
+    /// through that index when it steps the index by one `++` every turn
+    /// and changes it no other way.
+    fn loop_stmt(&mut self, kind: &str, children: &'a [Value]) {
+        let (cond, parts): (Option<&'a Value>, Vec<&'a Value>) = match kind {
+            "DoStmt" => (children.get(1), children.first().into_iter().collect()),
+            "ForStmt" if children.len() > 4 => (
+                children.get(2),
+                children.get(3).into_iter().chain(children.last()).collect(),
+            ),
+            "ForStmt" => (None, Vec::new()),
+            _ => (children.first(), children.last().into_iter().collect()),
+        };
+        let Some(cond) = cond.filter(|c| !clang::kind(c).is_empty()) else {
+            return;
+        };
+        let Some(body) = scan_body(&parts) else {
+            return;
+        };
+        if body.leaves || body.skips {
+            return;
+        }
+        if let Some(count) = count_down(cond, kind == "DoStmt") {
+            self.steps.push(Step {
+                count,
+                changes: body.changes,
+            });
+            return;
+        }
+        if let Some((p, index)) = nul_test(cond) {
+            // The item moves forward one at a time: what walks to it (the
+            // pointer, or the index) changes by one `++` every turn, in the
+            // condition (`*s++`) or the body, and no other way.
+            let Some(tested) = scan_body(&[cond]) else {
+                return;
+            };
+            let walks: Vec<_> = tested
+                .changes
+                .iter()
+                .chain(&body.changes)
+                .filter(|(v, _, _)| p.contains(v) || index == Some(*v))
+                .collect();
+            if matches!(walks.as_slice(), [(_, true, true)]) {
+                self.strings.push(p);
+            }
+            return;
+        }
+        let c = bare(cond);
+        let sides = clang::children(c);
+        let (Some(lhs), Some(rhs)) = (sides.first(), sides.get(1)) else {
+            return;
+        };
+        if clang::kind(c) != "BinaryOperator" || is_pointer(lhs) || is_pointer(rhs) || reads_item(c)
+        {
+            return;
+        }
+        // The index is the side that stays below the bound.
+        let pairs = match opcode(c) {
+            "<" | "<=" => vec![(lhs, rhs)],
+            ">" | ">=" => vec![(rhs, lhs)],
+            "!=" => vec![(lhs, rhs), (rhs, lhs)],
+            _ => return,
+        };
+        for (index, bound) in pairs {
+            let (Some(i), Some(limit)) = (exact_var(index), exact_var(bound)) else {
+                continue;
+            };
+            let stepped: Vec<_> = body.changes.iter().filter(|(v, _, _)| *v == i).collect();
+            if !matches!(stepped.as_slice(), [(_, true, true)]) {
+                continue;
+            }
+            for (p, at) in &body.subscripts {
+                if *at == i {
+                    self.bounded.push((p.clone(), limit));
+                }
+            }
+        }
+    }
+
+    fn call(&mut self, children: &'a [Value]) {
+        let Some(callee) = children.first().map(bare) else {
+            return;
+        };
+        let Some(name) = callee
+            .get("referencedDecl")
+            .filter(|t| clang::kind(t) == "FunctionDecl")
+            .and_then(|t| t.get("name"))
+            .and_then(Value::as_str)
+        else {
+            return;
+        };
+        let args = &children[1..];
+        // A function of the project reads what its own body shows; one
+        // outside reads every pointer it is not known only to write.
+        if !self.project.is_some_and(|p| p.contains_key(name)) {
+            let write_only = WRITE_ONLY_ARGS
+                .iter()
+                .find(|(f, _)| *f == name)
+                .map_or(&[][..], |(_, at)| *at);
+            let read = As::Pointer {
+                bitcast: true,
+                forward: false,
+            };
+            for (i, a) in args.iter().enumerate() {
+                if is_pointer(a) && !write_only.contains(&i) {
+                    self.reads.push(roots(a, read));
+                }
+            }
+        }
+        let library = As::Pointer {
+            bitcast: true,
+            forward: true,
+        };
+        if let Some((_, at)) = STRING_ARGS.iter().find(|(f, _)| *f == name) {
+            for &i in *at {
+                if let Some(p) = args.get(i).and_then(|a| roots(a, library)) {
+                    self.strings.push(p);
+                }
+            }
+            return;
+        }
+        if let Some((_, pointers, size)) = SIZED_ARGS.iter().find(|(f, _, _)| *f == name) {
+            if let Some((count, unit)) = args.get(*size).and_then(count_of) {
+                for &i in *pointers {
+                    if let Some(p) = args.get(i).and_then(|a| roots(a, library)) {
+                        self.counts.push((p, count.clone(), unit.clone()));
+                    }
+                }
+            }
+            return;
+        }
+        for (k, pair) in args.windows(2).enumerate() {
+            if is_pointer(&pair[0])
+                && !is_pointer(&pair[1])
+                && let (Some(p), Some(c)) = (roots(&pair[0], FORWARD), roots(&pair[1], As::Count))
+            {
+                self.pairs.push((name, k, p, c));
+            }
+        }
+    }
+
+    /// What the body does with each parameter. Past [`MAX_PARAMS`]
+    /// parameters nothing is followed: no string or length, and every
+    /// pointer read through (failing closed).
+    pub fn finish(&self, params: &[Param<'a>]) -> Vec<ParamUse> {
+        if params.len() > MAX_PARAMS {
+            return params
+                .iter()
+                .map(|p| ParamUse {
+                    reads_through: p.pointer,
+                    ..ParamUse::default()
+                })
+                .collect();
+        }
+        // Which parameters each variable stands for: a parameter for itself,
+        // a local for what it was bound to (followed backwards from each
+        // parameter). `UNKNOWN` marks a local bound to what could not be
+        // read.
+        const UNKNOWN: usize = usize::MAX;
+        let mut bound_by: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        let mut unknown_locals: Vec<&str> = Vec::new();
+        for (local, from, _) in &self.aliases {
+            match from {
+                Some(from) => {
+                    for f in from {
+                        bound_by.entry(f).or_default().push(local);
+                    }
+                }
+                None => unknown_locals.push(local),
+            }
+        }
+        let mut stands_for: BTreeMap<&str, BTreeSet<usize>> = BTreeMap::new();
+        let starts = params
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (i, vec![p.id]))
+            .chain(std::iter::once((UNKNOWN, unknown_locals)));
+        for (i, start) in starts {
+            let mut seen: BTreeSet<&str> = BTreeSet::new();
+            let mut queue = start;
+            while let Some(v) = queue.pop() {
+                if !seen.insert(v) {
+                    continue;
+                }
+                stands_for.entry(v).or_default().insert(i);
+                if let Some(next) = bound_by.get(v) {
+                    queue.extend(next.iter().copied());
+                }
+            }
+        }
+        // A read counts for every parameter a variable may hold; evidence
+        // (a string, a length) only through variables that hold nothing
+        // but parameters, and that n is reached only through variables
+        // bound to one as it is.
+        let may = |vars: &[&str]| -> BTreeSet<usize> {
+            vars.iter()
+                .filter_map(|v| stands_for.get(v))
+                .flatten()
+                .copied()
+                .collect()
+        };
+        let tainted = self.tainted(params, &bound_by, false);
+        let inexact = self.tainted(params, &bound_by, true);
+        let through = |vars: &[&str], skip: &BTreeSet<&str>| -> BTreeSet<usize> {
+            vars.iter()
+                .filter(|v| !skip.contains(*v))
+                .filter_map(|v| stands_for.get(v))
+                .flatten()
+                .copied()
+                .filter(|&i| i != UNKNOWN)
+                .collect()
+        };
+        let resolve = |vars: &[&str]| through(vars, &tainted);
+        let mut mutations: BTreeMap<usize, usize> = BTreeMap::new();
+        for v in &self.mutated {
+            for i in may(&[*v]) {
+                *mutations.entry(i).or_default() += 1;
+            }
+        }
+        // `v` stands for parameter n as it is, and n changes in place at
+        // most `allowed` times.
+        let reaches = |v: &str, n: usize, allowed: usize| {
+            through(&[v], &inexact) == BTreeSet::from([n])
+                && mutations.get(&n).copied().unwrap_or(0) <= allowed
+        };
+        let mut out = vec![ParamUse::default(); params.len()];
+        for p in &self.strings {
+            for i in resolve(p) {
+                if let Some(u) = out.get_mut(i) {
+                    u.string = true;
+                }
+            }
+        }
+        for r in &self.reads {
+            let hit = match r {
+                Some(vars) => may(vars),
+                None => [UNKNOWN].into(),
+            };
+            let everyone = hit.contains(&UNKNOWN);
+            for (i, u) in out.iter_mut().enumerate() {
+                if params[i].pointer && (everyone || hit.contains(&i)) {
+                    u.reads_through = true;
+                }
+            }
+        }
+        // Lengths: per pointer, what reaches its n-th item (an end, a
+        // bounded index, a count-down loop) and its library counts; per
+        // count parameter, what it is compared with anywhere (a capacity
+        // check).
+        let mut counts_of: BTreeMap<usize, Vec<(&[&str], &Unit)>> = BTreeMap::new();
+        for (p, c, unit) in &self.counts {
+            for i in resolve(p) {
+                counts_of.entry(i).or_default().push((c.as_slice(), unit));
+            }
+        }
+        let mut reached: BTreeSet<usize> = BTreeSet::new();
+        for (p, k) in self.ends.iter().chain(&self.bounded) {
+            for i in resolve(p) {
+                if params.get(i + 1).is_some_and(|n| !n.pointer) && reaches(k, i + 1, 0) {
+                    reached.insert(i);
+                }
+            }
+        }
+        // A count-down loop: n's own `n--` its only change, the pointer
+        // stepped by one `++` every turn and changed no other way in it
+        // (through any local that may hold it), by a variable that holds
+        // the pointer as it is and nothing else (`reaches`): the loop ends
+        // at `p + n`.
+        for step in &self.steps {
+            let counted = through(&[step.count], &inexact);
+            let Some(&n) = counted.iter().next().filter(|_| counted.len() == 1) else {
+                continue;
+            };
+            if n == 0 || params[n].pointer || !params[n - 1].pointer || !reaches(step.count, n, 1) {
+                continue;
+            }
+            let i = n - 1;
+            let moves: Vec<_> = step
+                .changes
+                .iter()
+                .filter(|(v, _, _)| may(&[*v]).contains(&i))
+                .collect();
+            if let [(v, true, true)] = moves.as_slice()
+                && through(&[*v], &inexact) == BTreeSet::from([i])
+            {
+                reached.insert(i);
+            }
+        }
+        let mut pairs_of: BTreeMap<usize, Vec<Pair>> = BTreeMap::new();
+        for (callee, k, p, c) in &self.pairs {
+            for i in resolve(p) {
+                pairs_of
+                    .entry(i)
+                    .or_default()
+                    .push((callee, *k, c.as_slice()));
+            }
+        }
+        let mut partners: BTreeMap<usize, BTreeSet<&str>> = BTreeMap::new();
+        for (a, b) in &self.comparisons {
+            for (side, other) in [(a, b), (b, a)] {
+                for n in resolve(side) {
+                    partners.entry(n).or_default().extend(other.iter().copied());
+                }
+            }
+        }
+        for i in 0..params.len().saturating_sub(1) {
+            let n = i + 1;
+            if !params[i].pointer || params[n].pointer {
+                continue;
+            }
+            let empty = BTreeSet::new();
+            let with_n = partners.get(&n).unwrap_or(&empty);
+            let capped =
+                |c: &[&str]| resolve(c).contains(&n) || c.iter().any(|v| with_n.contains(v));
+            let byte = matches!(
+                params[i].pointee.as_str(),
+                "char" | "signed char" | "unsigned char"
+            );
+            let shows = |c: &[&str], unit: &Unit| match unit {
+                Unit::Bytes => byte && capped(c),
+                Unit::TimesSizeOf(ty) => !byte && *ty == params[i].pointee && capped(c),
+            };
+            out[i].length = reached.contains(&i)
+                || counts_of
+                    .get(&i)
+                    .is_some_and(|cs| cs.iter().any(|(c, unit)| shows(c, unit)));
+            if !out[i].length {
+                let mut deps: Vec<(String, usize)> = pairs_of
+                    .get(&i)
+                    .into_iter()
+                    .flatten()
+                    .filter(|(_, _, c)| capped(c))
+                    .map(|(callee, k, _)| (callee.to_string(), *k))
+                    .collect();
+                deps.sort();
+                deps.dedup();
+                out[i].length_if = deps;
+            }
+        }
+        out
+    }
+
+    /// The variables that may hold something other than a parameter: one
+    /// bound to an expression with no variable in it (`s = "fixed"`,
+    /// `count = 2`), to one too large to read, or to a variable nothing
+    /// binds (a global), a pointer that may move back ([`Uses::backs`]),
+    /// and every variable bound to those; with `exact`, also one bound to
+    /// anything but one variable as it is (`n - 1`). One walk along
+    /// `bound_by` (variable to the variables bound to it).
+    fn tainted(
+        &self,
+        params: &[Param<'a>],
+        bound_by: &BTreeMap<&'a str, Vec<&'a str>>,
+        exact: bool,
+    ) -> BTreeSet<&'a str> {
+        let bound: BTreeSet<&str> = self
+            .aliases
+            .iter()
+            .map(|(v, _, _)| *v)
+            .chain(params.iter().map(|p| p.id))
+            .collect();
+        let mut queue: Vec<&'a str> = self
+            .aliases
+            .iter()
+            .filter(|(_, from, one)| {
+                (exact && !one)
+                    || match from {
+                        Some(from) => from.is_empty() || from.iter().any(|f| !bound.contains(f)),
+                        None => true,
+                    }
+            })
+            .map(|(v, _, _)| *v)
+            .chain(self.backs.iter().copied())
+            .collect();
+        let mut tainted: BTreeSet<&'a str> = BTreeSet::new();
+        while let Some(v) = queue.pop() {
+            if tainted.insert(v) {
+                queue.extend(bound_by.get(v).into_iter().flatten().copied());
+            }
+        }
+        tainted
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn types_lose_their_qualifiers() {
+        assert_eq!(pointee("const unsigned char *"), "unsigned char");
+        assert_eq!(pointee("int *const"), "int");
+        assert_eq!(pointee("char *"), "char");
+        assert_eq!(unqualified("const  volatile int"), "int");
+    }
+}

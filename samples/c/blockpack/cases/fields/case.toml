@@ -1,0 +1,2 @@
+# Comma-separated fields per line.
+args = ["-d", ",", "fields", "rows.csv"]
