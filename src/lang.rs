@@ -219,6 +219,24 @@ mod tests {
         assert_eq!(detect(dir.path()).unwrap(), Lang::C);
     }
 
+    /// A `sample.toml` that is a link is not read for its `lang`: what it
+    /// points to is outside what the sample's author gave.
+    #[test]
+    fn detect_reads_no_linked_sample_toml() {
+        let dir = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        fs::write(elsewhere.path().join("real.toml"), "lang = \"c\"\n").unwrap();
+        std::os::unix::fs::symlink(
+            elsewhere.path().join("real.toml"),
+            dir.path().join("sample.toml"),
+        )
+        .unwrap();
+        touch(dir.path(), "src/main.py");
+        let err = detect(dir.path()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Usage, "{}", err.message());
+        assert!(err.message().contains("링크가 아닌"), "{}", err.message());
+    }
+
     #[test]
     fn detect_counts_extensions_and_ignores_declarations_and_dependencies() {
         let dir = tempfile::tempdir().unwrap();
