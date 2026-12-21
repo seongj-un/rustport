@@ -318,7 +318,9 @@ pub fn analyze(
                 .collect()
         })
         .collect();
-    let reads_errno = facts
+    // What reads `errno`, for the reason's text: a function naming it or
+    // one that prints it, else a `%m` format (in a function, then outside).
+    let reads_errno: Option<String> = facts
         .functions
         .iter()
         .find(|f| {
@@ -326,7 +328,14 @@ pub fn analyze(
                 .iter()
                 .any(|c| ERRNO_READERS.contains(&c.as_str()))
         })
-        .map(|f| f.id.as_str());
+        .map(|f| f.id.clone())
+        .or_else(|| {
+            let function = facts.functions.iter().find(|f| f.errno_format);
+            let place = function
+                .map(|f| &f.id)
+                .or_else(|| facts.errno_formats.iter().next())?;
+            Some(format!("{place}의 문자열 리터럴에 있는 %m"))
+        });
     let mut judged = Vec::with_capacity(facts.functions.len());
     for f in &facts.functions {
         let entry = f.name == "main" && program.entry.as_deref() == Some(f.module.as_str());
@@ -335,7 +344,7 @@ pub fn analyze(
             entry,
             unsupported.get(f.file.as_str()).map_or(&[], Vec::as_slice),
             boundaries.get(&f.id),
-            reads_errno,
+            reads_errno.as_deref(),
         );
         judged.push(Judged {
             id: f.id.clone(),

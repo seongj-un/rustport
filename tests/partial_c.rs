@@ -1180,6 +1180,240 @@ fn c_pointers_cross_only_on_what_the_body_shows() {
 
 const USES_CORE: &str = "use std::mem::MaybeUninit;\n\npub fn count_upper(s: &[u8]) -> i32 {\n    s.iter().filter(|b| b.is_ascii_uppercase()).count() as i32\n}\n\npub fn name_len(s: &[u8]) -> usize {\n    s.len()\n}\n\npub fn sum_ints(v: &[i32], count: usize) -> i64 {\n    v[..count].iter().map(|&x| i64::from(x)).sum()\n}\n\nfn copy_in(dst: &mut [MaybeUninit<u8>], dst_size: usize, src: &[u8], src_len: usize) -> usize {\n    let n = src_len.min(dst_size);\n    for (slot, &b) in dst.iter_mut().zip(&src[..n]) {\n        slot.write(b);\n    }\n    n\n}\n\npub fn copy_out(dst: &mut [MaybeUninit<u8>], dst_size: usize, src: &[u8], src_len: usize) -> usize {\n    copy_in(dst, dst_size, src, src_len)\n}\n";
 
+/// A sample of one unit beside `main.c`, built with libm, one case.
+fn probe_sample(dir: &Path, name: &str, files: &[(&str, &str)]) -> PathBuf {
+    let sample = dir.join(name);
+    write(
+        &sample.join("sample.toml"),
+        &format!(
+            "name = \"{name}\"\nlang = \"c\"\ndescription = \"부분 변환 빈틈 시험\"\n\n[original]\nbuild = [\"cc\", \"-std=c11\", \"-O2\", \"-o\", \"{{bin}}\", \"{{src}}/main.c\", \"{{src}}/{name}.c\", \"-lm\"]\nrun = [\"{{bin}}\"]\n\n[rust]\nbin = \"{name}\"\n"
+        ),
+    );
+    write(&sample.join("cases/plain/case.toml"), "args = []\n");
+    for (file, text) in files {
+        write(&sample.join("src").join(file), text);
+    }
+    sample
+}
+
+/// The reasons of `id` with `code` whose detail holds `text`.
+fn reason_with(report: &Value, id: &str, code: &str, text: &str) -> bool {
+    entry(report, id)["reasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["code"] == code && r["detail"].as_str().unwrap().contains(text))
+}
+
+/// `convert --partial` choosing `id` alone stops (exit 2) with `expect`.
+fn refused(sample: &Path, dir: &Path, id: &str, expect: &str) {
+    let selection = dir.join("rustport-partial.toml");
+    write(&selection, &format!("functions = [\"{id}\"]\n"));
+    let out = convert(sample, &selection, &dir.join("refused"));
+    assert_eq!(out.status.code(), Some(2), "{id}: {}", stdout_text(&out));
+    assert!(
+        stderr_text(&out).contains(expect),
+        "{id}: {}",
+        stderr_text(&out)
+    );
+}
+
+const ERRM_H: &str = "#ifndef CALC_H\n#define CALC_H\ndouble root(double x);\nint parse_num(const char *s);\nint twice(int x);\n#endif\n";
+
+/// Two functions that call what sets `errno`, and one that does not.
+const ERRM_C: &str = r#"#include <math.h>
+#include <stdlib.h>
+#include "errm.h"
+
+double root(double x)
+{
+    return sqrt(x);
+}
+
+int parse_num(const char *s)
+{
+    return (int)strtol(s, NULL, 10);
+}
+
+int twice(int x)
+{
+    return 2 * x;
+}
+"#;
+
+/// Never names `errno` nor a function that prints it: `/*FILE*/` and
+/// `/*REPORT*/` are where each shape below puts its code.
+const ERRM_MAIN: &str = r#"#define _DEFAULT_SOURCE
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <syslog.h>
+#include <time.h>
+#include "errm.h"
+
+/*FILE*/
+
+int main(int argc, char **argv)
+{
+    double r = root(argc > 2 ? -1.0 : 4.0);
+    int v = parse_num(argc > 1 ? argv[1] : "12");
+    printf("%.1f %d %d\n", r, v, twice(v));
+/*REPORT*/
+    return 0;
+}
+"#;
+
+/// A program that prints `errno` only through `%m` reads it (issue #114,
+/// Momus's errmath5 and Argus's cerrm on PR #102's last review): glibc and
+/// musl print `strerror(errno)` there, so a `sqrt` moved to the core, which
+/// leaves `errno` as it was, would make the error path print "Success"
+/// where C prints the domain error. A `%m` conversion in any string
+/// literal of the program counts (handed to `printf`, `syslog` or the
+/// program's own wrapper, kept in a variable or a table), the function
+/// calling what sets `errno` stays in C as `io`, and `convert --partial`
+/// refuses it. `%%m`, and a `%m` handed to `strftime` (the month) or
+/// `sscanf` (an allocated string), are no reads.
+#[test]
+fn a_c_format_printing_errno_reads_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let main_with = |file: &str, report: &str| {
+        let text = ERRM_MAIN
+            .replace("/*FILE*/\n", file)
+            .replace("/*REPORT*/\n", report);
+        assert_ne!(text, ERRM_MAIN, "{file}{report}");
+        text
+    };
+    let sample = probe_sample(
+        dir.path(),
+        "errm",
+        &[
+            ("errm.h", ERRM_H),
+            ("errm.c", ERRM_C),
+            ("main.c", ERRM_MAIN),
+        ],
+    );
+    let complain = "static void complain(const char *fmt, ...)\n{\n    va_list ap;\n    va_start(ap, fmt);\n    vfprintf(stderr, fmt, ap);\n    va_end(ap);\n}\n";
+    let mut missed = Vec::new();
+    // The reason names where the format is: the function, or the file of
+    // a format outside every function.
+    let in_main = "errno를 읽으므로(main.c:main의 문자열 리터럴에 있는 %m)";
+    let in_file = "errno를 읽으므로(main.c의 문자열 리터럴에 있는 %m)";
+    for (file, report, place) in [
+        (
+            "",
+            "    if (r != r)\n        fprintf(stderr, \"root: %m\\n\");\n",
+            in_main,
+        ),
+        ("", "    if (r != r)\n        printf(\"%m\\n\");\n", in_main),
+        (
+            "",
+            "    if (r != r)\n        syslog(LOG_ERR, \"root failed: %m\");\n",
+            in_main,
+        ),
+        (
+            "",
+            "    if (r != r)\n        dprintf(2, \"%s: %m\\n\", \"root\");\n",
+            in_main,
+        ),
+        // Flags and a width.
+        (
+            "",
+            "    char why[64];\n    snprintf(why, sizeof why, \"%-20m|\");\n    puts(why);\n",
+            in_main,
+        ),
+        // Written by a macro, joined to its neighbours.
+        (
+            "#define WHY \"%m\"\n",
+            "    if (r != r)\n        fprintf(stderr, \"root: \" WHY \"\\n\");\n",
+            in_main,
+        ),
+        // Through the program's own wrapper.
+        (
+            complain,
+            "    if (r != r)\n        complain(\"root: %m\\n\");\n",
+            in_main,
+        ),
+        // Kept in a variable, and in a table at file scope.
+        (
+            "",
+            "    const char *fmt = \"root: %m\\n\";\n    if (r != r)\n        fprintf(stderr, fmt);\n",
+            in_main,
+        ),
+        (
+            "static const char *const MESSAGES[] = {\"\", \"root: %m\\n\"};\n",
+            "    fprintf(stderr, MESSAGES[r != r]);\n",
+            in_file,
+        ),
+        // A month to one call is no cover for the next.
+        (
+            "",
+            "    char day[16];\n    time_t t = 0;\n    strftime(day, sizeof day, \"%Y-%m-%d\", gmtime(&t));\n    fprintf(stderr, \"%s: %m\\n\", day);\n",
+            in_main,
+        ),
+    ] {
+        write(&sample.join("src/main.c"), &main_with(file, report));
+        let found = suggest(&sample, dir.path());
+        for id in ["errm.c:root", "errm.c:parse_num"] {
+            if !reason_with(&found, id, "io", place) {
+                missed.push(format!(
+                    "{id} is not io: {}\n{file}{report}",
+                    entry(&found, id)
+                ));
+            }
+        }
+        // What sets no errno is no part of this.
+        let twice = entry(&found, "errm.c:twice");
+        assert_eq!(twice["reasons"], json!([]), "{twice}");
+    }
+    assert!(
+        missed.is_empty(),
+        "{} missed:\n{}",
+        missed.len(),
+        missed.join("\n")
+    );
+
+    // No read: a percent sign, a month, an allocated string, and nothing.
+    for (file, report) in [
+        ("", ""),
+        ("", "    printf(\"100%%m\\n\");\n"),
+        ("", "    printf(\"%d%% m\\n\", v);\n"),
+        (
+            "",
+            "    char day[16];\n    time_t t = 0;\n    strftime(day, sizeof day, \"%Y-%m-%d\", gmtime(&t));\n    puts(day);\n",
+        ),
+        // Through parentheses and a choice of two.
+        (
+            "",
+            "    char day[16];\n    time_t t = 0;\n    strftime(day, sizeof day, argc > 3 ? \"%m/%d\" : (\"%Y-%m-%d\"), gmtime(&t));\n    puts(day);\n",
+        ),
+        (
+            "",
+            "    char *word = NULL;\n    if (sscanf(\"ab cd\", \"%ms\", &word) == 1) {\n        puts(word);\n        free(word);\n    }\n",
+        ),
+    ] {
+        let text = ERRM_MAIN
+            .replace("/*FILE*/\n", file)
+            .replace("/*REPORT*/\n", report);
+        write(&sample.join("src/main.c"), &text);
+        let found = suggest(&sample, dir.path());
+        for id in ["errm.c:root", "errm.c:parse_num", "errm.c:twice"] {
+            let e = entry(&found, id);
+            assert_eq!(e["reasons"], json!([]), "{report}{id}: {e}");
+        }
+    }
+
+    write(
+        &sample.join("src/main.c"),
+        &main_with(
+            "",
+            "    if (r != r)\n        fprintf(stderr, \"root: %m\\n\");\n",
+        ),
+    );
+    let out = rustport().arg("record").arg(&sample).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    refused(&sample, dir.path(), "errm.c:root", "errno를 바꾸는");
+}
+
 /// Functions per file in the shapes below. clang's tree is about 50 KB a
 /// function here, and a file of 2000 is past the C frontend's 48 MB cap
 /// on it (refused, as it should be): the n functions are spread over
@@ -1388,6 +1622,51 @@ fn c_boundaries_of_2000_functions_read_in_time() {
             last.reasons.iter().all(|r| r.code != "boundary"),
             "{:?}",
             last.reasons
+        );
+    });
+}
+
+/// n functions over files of [`PER_FILE`], each printing through a format
+/// of several conversions, beside a table of two formats at file scope.
+/// Nothing reads `errno` but the `%m` in the last table of the last file.
+fn format_shapes(dir: &Path, n: usize) {
+    for k in 0..n.div_ceil(PER_FILE) {
+        let mut text = String::from("#include <math.h>\n#include <stdio.h>\n\n");
+        if k == 0 {
+            text.push_str("double root(double x)\n{\n    return sqrt(x);\n}\n\n");
+        }
+        for i in k * PER_FILE..((k + 1) * PER_FILE).min(n) {
+            let second = if i + 1 == n {
+                "why: %m\\n"
+            } else {
+                "%s: %zu items\\n"
+            };
+            text.push_str(&format!(
+                "static const char *const T{i}[] = {{\"t{i}: %d of %5.2f%%\\n\", \"{second}\"}};\n\nvoid r{i}(int v, double x)\n{{\n    fprintf(stderr, \"r{i}: %-8s %ld%% done, %5.1f left (%d)\\n\", T{i}[0], (long)v, x, v);\n}}\n\n"
+            ));
+        }
+        write(&dir.join(format!("src/formats{k}.c")), &text);
+    }
+}
+
+/// The formats of 2000 functions and 2000 tables read in linear time, the
+/// one `%m` among them found: the function calling `sqrt` stays in C.
+#[test]
+fn c_formats_of_2000_functions_read_in_time() {
+    in_linear_time("formats", format_shapes, |dir, n| {
+        let (input, facts, skeleton) =
+            rustport::partial::c::suggest::read_c(dir, Some(rustport::lang::Lang::C), false)
+                .unwrap_or_else(|e| panic!("{e:?}"));
+        assert_eq!(facts.functions.len(), n + 1);
+        let analysis =
+            rustport::partial::c::suggest::analyze(&input.program, &facts, &skeleton, None);
+        let root = analysis.get("formats0.c:root").expect("root");
+        assert!(
+            root.reasons
+                .iter()
+                .any(|r| r.code == "io" && r.detail.contains("errno")),
+            "{:?}",
+            root.reasons
         );
     });
 }
