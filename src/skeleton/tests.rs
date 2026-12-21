@@ -930,3 +930,230 @@ fn rt_invariant(sources: &[&str]) -> (Vec<String>, BTreeSet<String>) {
     }
     (problems, rt)
 }
+
+/// `n` types `E0`..`E<n-1>` in one file, every one named before its
+/// declaration. `"chain"`: each holds the next one, the last a number;
+/// `"cycle"`: the last holds the first; `"fan"`: a first type `Hub` holds
+/// all of them, a field each. Interfaces for TypeScript, classes for
+/// Python.
+fn forward_types(lang: &str, n: usize, shape: &str) -> Program {
+    let python = lang == "python";
+    let file = if python { "chain.py" } else { "chain.ts" };
+    let named = |i: usize| serde_json::json!({"kind": "named", "name": format!("E{i}"), "file": file, "args": []});
+    let number = || {
+        if python {
+            serde_json::json!({"kind": "float"})
+        } else {
+            serde_json::json!({"kind": "number"})
+        }
+    };
+    let declare = |name: String, line: usize, fields: Vec<(String, serde_json::Value)>| {
+        let snippet = serde_json::json!({
+            "span": {"line": line, "column": 1, "end_line": line}, "source": name
+        });
+        if python {
+            let fields: Vec<serde_json::Value> = fields
+                .into_iter()
+                .map(|(name, ty)| {
+                    serde_json::json!({"name": name, "ty": ty, "optional": false, "readonly": false,
+                        "is_static": false, "private": false, "initializer": null})
+                })
+                .collect();
+            serde_json::json!({
+                "item": "class", "name": name, "exported": true, "type_params": [],
+                "extends": null, "error_chain": [], "fields": fields,
+                "constructor": null, "methods": [], "snippet": snippet
+            })
+        } else {
+            let fields: Vec<serde_json::Value> = fields
+                .into_iter()
+                .map(|(name, ty)| serde_json::json!({"name": name, "ty": ty, "optional": false, "readonly": false}))
+                .collect();
+            serde_json::json!({
+                "item": "interface", "name": name, "exported": true, "type_params": [],
+                "fields": fields, "snippet": snippet
+            })
+        }
+    };
+    let mut items = Vec::new();
+    if shape == "fan" {
+        let fields = (0..n).map(|i| (format!("f{i}"), named(i))).collect();
+        items.push(declare("Hub".to_string(), 1, fields));
+    }
+    for i in 0..n {
+        let ty = match shape {
+            "chain" if i + 1 < n => named(i + 1),
+            "cycle" => named((i + 1) % n),
+            _ => number(),
+        };
+        items.push(declare(
+            format!("E{i}"),
+            i + 2,
+            vec![("next".to_string(), ty)],
+        ));
+    }
+    let program = serde_json::json!({
+        "schema_version": 2, "lang": lang, "frontend": lang,
+        "modules": [{"file": file, "imports": [], "statements": [], "items": items}],
+        "unsupported": []
+    });
+    Program::from_json(&program.to_string()).unwrap()
+}
+
+/// The numbers of the `pub struct E<i>` declarations of a header, in the
+/// order they are printed.
+fn declared_order(header: &str) -> Vec<usize> {
+    header
+        .lines()
+        .filter_map(|l| {
+            l.strip_prefix("pub struct E")?
+                .strip_suffix(" {")?
+                .parse()
+                .ok()
+        })
+        .collect()
+}
+
+/// Issue #91: a type is declared the first time another needs it, so a
+/// chain of types each naming one declared later is declared from its far
+/// end. The rules did that by calling themselves once per type, and a
+/// chain or cycle of about a thousand ran out of stack (the process
+/// aborted). Now a declaration that needs another waits in a list. Its
+/// worst shapes at n = 2000, 4000 and 8000, interfaces and classes, on
+/// this test thread's 2 MiB stack (a quarter of the main thread's): a
+/// chain and a cycle (the list is n long) and a fan (one declaration
+/// waits n times). Every type is declared, the far end of a chain first,
+/// and in linear time: twice the types take at most three times as long
+/// plus a second.
+#[test]
+fn chains_cycles_and_fans_of_8000_types_are_declared_in_time() {
+    for lang in ["typescript", "python"] {
+        for shape in ["fan", "chain", "cycle"] {
+            let mut took = Vec::new();
+            for n in [2000usize, 4000, 8000] {
+                let program = forward_types(lang, n, shape);
+                let mut fastest = f64::MAX;
+                for _ in 0..2 {
+                    let started = std::time::Instant::now();
+                    let s = generate(&program, "demo");
+                    fastest = fastest.min(started.elapsed().as_secs_f64());
+                    assert!(s.notes.is_empty(), "{lang} {shape} {n}: {}", s.notes[0]);
+                    let header = &s.modules[0].header;
+                    // A fan's types are declared as the hub's fields
+                    // name them; a chain's from its far end.
+                    let expected: Vec<usize> = if shape == "fan" {
+                        (0..n).collect()
+                    } else {
+                        (0..n).rev().collect()
+                    };
+                    assert_eq!(declared_order(header), expected, "{lang} {shape} {n}");
+                    let far = match shape {
+                        // Declared while the first type is still open:
+                        // the cycle closes on its name.
+                        "cycle" => format!("pub struct E{} {{\n    pub next: E0,\n}}", n - 1),
+                        "chain" => format!("pub struct E{} {{\n    pub next: f64,\n}}", n - 1),
+                        _ => format!("    pub f{}: E{},\n}}", n - 1, n - 1),
+                    };
+                    assert!(header.contains(&far), "{lang} {shape} {n}");
+                }
+                took.push(fastest);
+            }
+            eprintln!(
+                "{lang} {shape}: n=2000 {:.3}s, n=4000 {:.3}s, n=8000 {:.3}s",
+                took[0], took[1], took[2]
+            );
+            for pair in took.windows(2) {
+                assert!(
+                    pair[1] < 3.0 * pair[0] + 1.0,
+                    "{lang} {shape}: n=2000 {:.2}s, n=4000 {:.2}s, n=8000 {:.2}s",
+                    took[0],
+                    took[1],
+                    took[2]
+                );
+            }
+        }
+    }
+}
+
+/// What a declaration does before and after it needs another one keeps
+/// its place (issue #91 changed how the rules wait, not the order; the
+/// crate outline in the prompts is these declarations in this order).
+/// `First` names its anonymous `own` type, then needs `Far` (another
+/// file) and `Later`, then names `tail`: `FirstOwn` is printed before
+/// `Later` and `FirstTail` after it. `Later` is declared while `First` is
+/// open, so it takes `First` for an ordinary struct; its function field
+/// leaves both without `Debug`. `Bad` stops at its `bigint` field before
+/// it reaches `Unused`, which is then declared in its own turn, after
+/// `Mid`.
+#[test]
+fn a_declaration_waiting_for_another_keeps_its_order() {
+    let named = |name: &str, file: &str| serde_json::json!({"kind": "named", "name": name, "file": file, "args": []});
+    let field = |name: &str, ty: serde_json::Value| serde_json::json!({"name": name, "ty": ty, "optional": false, "readonly": false});
+    let snippet = |line: usize| serde_json::json!({"span": {"line": line, "column": 1, "end_line": line}, "source": "..."});
+    let interface = |name: &str, line: usize, fields: Vec<serde_json::Value>| serde_json::json!({"item": "interface", "name": name, "exported": true, "type_params": [], "fields": fields, "snippet": snippet(line)});
+    let object =
+        |fields: Vec<serde_json::Value>| serde_json::json!({"kind": "object", "fields": fields});
+    let number = || serde_json::json!({"kind": "number"});
+    let program = serde_json::json!({
+        "schema_version": 2, "lang": "typescript", "frontend": "typescript 6.0.3",
+        "modules": [
+            {"file": "a.ts", "imports": [], "statements": [], "items": [
+                interface("First", 1, vec![
+                    field("own", object(vec![field("p", number())])),
+                    field("far", named("Far", "b.ts")),
+                    field("later", named("Later", "a.ts")),
+                    field("tail", object(vec![field("q", serde_json::json!({"kind": "string"}))])),
+                ]),
+                interface("Later", 2, vec![
+                    field("back", named("First", "a.ts")),
+                    field("f", serde_json::json!({"kind": "function", "params": [], "returns": {"kind": "number"}})),
+                ]),
+                {"item": "type_alias", "name": "Bad", "exported": true, "type_params": [],
+                 "ty": object(vec![field("k", serde_json::json!({"kind": "bigint"})), field("after", named("Unused", "a.ts"))]),
+                 "snippet": snippet(3)},
+                interface("Mid", 4, vec![field("v", number())]),
+                interface("Unused", 5, vec![field("v", number())]),
+            ]},
+            {"file": "b.ts", "imports": [], "statements": [], "items": [
+                interface("Far", 1, vec![field("back", named("Later", "a.ts"))]),
+            ]},
+        ],
+        "unsupported": []
+    });
+    let s = generate(&Program::from_json(&program.to_string()).unwrap(), "demo");
+    let header = |name: &str| {
+        s.modules
+            .iter()
+            .find(|m| m.name == name)
+            .unwrap()
+            .header
+            .clone()
+    };
+    let types = |header: &str| -> String {
+        header
+            .lines()
+            .filter(|l| {
+                l.starts_with("#[derive") || l.starts_with("pub ") || l.starts_with("    pub ")
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert_eq!(
+        types(&header("a")),
+        "#[derive(Debug, Clone, PartialEq, serde::Serialize)]\npub struct FirstOwn {\n    pub p: f64,\n\
+         #[derive(Clone)]\npub struct Later {\n    pub back: First,\n    pub f: Rc<dyn Fn() -> f64>,\n\
+         #[derive(Debug, Clone, PartialEq, serde::Serialize)]\npub struct FirstTail {\n    pub q: String,\n\
+         #[derive(Clone)]\npub struct First {\n    pub own: FirstOwn,\n    pub far: crate::b::Far,\n    pub later: Later,\n    pub tail: FirstTail,\n\
+         #[derive(Debug, Clone, PartialEq, serde::Serialize)]\npub struct Mid {\n    pub v: f64,\n\
+         #[derive(Debug, Clone, PartialEq, serde::Serialize)]\npub struct Unused {\n    pub v: f64,",
+        "{}",
+        header("a")
+    );
+    assert_eq!(
+        types(&header("b")),
+        "#[derive(Clone)]\npub struct Far {\n    pub back: crate::a::Later,",
+        "{}",
+        header("b")
+    );
+    assert_eq!(s.notes, ["a.ts: Bad: 필드 k: bigint"]);
+}
