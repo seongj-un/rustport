@@ -813,12 +813,16 @@ for (const sf of program.getSourceFiles()) {
       }
       if (keys.length > 0) copyOverrideCandidates.push([n, keys]);
     }
-    if (ts.isPropertyAccessExpression(n) && n.name.text === "prototype") {
-      const standard = ts.isIdentifier(n.expression) && PROTOTYPE_OWNERS.has(n.expression.text);
+    // `X.prototype` and `X["prototype"]`, the owner behind a cast too
+    // (`(Array as any).prototype.slice = ..`, PR #109's first review,
+    // Argus's item 2).
+    if ((ts.isPropertyAccessExpression(n) || ts.isElementAccessExpression(n)) && keyOf(n) === "prototype") {
+      const owner = bare(n.expression);
+      const standard = ts.isIdentifier(owner) && PROTOTYPE_OWNERS.has(owner.text);
       const patched = (key) => {
         if (standard) {
           patchedMethods.add(key);
-          if (n.expression.text === "Array") patchedArrayMethods.add(key);
+          if (owner.text === "Array") patchedArrayMethods.add(key);
         } else {
           copyOverrideCandidates.push([n, [key]]);
         }
@@ -849,6 +853,8 @@ for (const sf of program.getSourceFiles()) {
 }
 
 let overriddenCopies;
+const arrayLike = (type) => (type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) === 0
+  && checker.isArrayLikeType(type);
 
 /** Whether a project class whose instances are arrays may replace the
  * array method `name` (`copyOverrideCandidates`): such an instance may be
@@ -867,7 +873,9 @@ function copyOverridden(name) {
 
 /** Whether the checker types the instances of a class (by its `extends`
  * clause) or a prototype (`X.prototype`) as arrays: `any` says nothing
- * (a function's `prototype`), and a checker out of stack says yes. */
+ * (a function's `prototype`) unless it comes from a cast of the owner
+ * (`(Shared as any).prototype`), where what the owner constructs without
+ * the cast decides; a checker out of stack says yes. */
 function arrayInstances(node) {
   try {
     let type;
@@ -877,8 +885,12 @@ function arrayInstances(node) {
       type = checker.getTypeAtLocation(base);
     } else {
       type = checker.getTypeAtLocation(node);
+      if (type.flags & ts.TypeFlags.Any) {
+        return checker.getTypeAtLocation(bare(node.expression)).getConstructSignatures()
+          .some((made) => arrayLike(made.getReturnType()));
+      }
     }
-    return (type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) === 0 && checker.isArrayLikeType(type);
+    return arrayLike(type);
   } catch (err) {
     if (err instanceof RangeError) return true;
     throw err;

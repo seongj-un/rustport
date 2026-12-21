@@ -2708,6 +2708,130 @@ export function reads(k: string): boolean {
     }
 }
 
+/// The owner of a changed prototype is read through a cast and as an
+/// element access too (PR #109's first review, Argus's item 2):
+/// `(Array as any).prototype.slice = ..`, `(<any>Array).prototype`,
+/// `Array["prototype"]`, and the same on a project class extending `Array`,
+/// whose prototype is `any` behind the cast (what the class constructs
+/// decides). Changing a copy made by such a method changes the parameter.
+/// `(Map as any).prototype.get = ..` likewise makes `get` on module state a
+/// call that may write it. A function's `prototype`, a class that is no
+/// array and another key of `Array` reach no array, cast or not.
+#[test]
+fn ts_facts_read_a_prototype_owner_through_a_cast_or_an_element_access() {
+    let lib = r#"export type Row = { n: number };
+export function pushSlice(a: Row[], x: Row): number {
+  a.slice().push(x);
+  return 0;
+}
+export function pushSliceNamed(a: Row[], x: Row): number {
+  const c = a.slice();
+  c.push(x);
+  return c.length;
+}
+export function pushFilter(a: Row[], x: Row): number {
+  a.filter((r) => r.n > 0).push(x);
+  return 0;
+}
+const BY = new Map<string, number>();
+export function lookup(k: string): number {
+  return BY.get(k) ?? 0;
+}
+"#;
+    let every = ["pushFilter", "pushSlice", "pushSliceNamed"];
+    let slices = &["pushSlice", "pushSliceNamed"][..];
+    let handing = "function <T>(this: T[]): T[] {\n  return this;\n}";
+    let shared =
+        "import type { Row } from \"./lib.ts\";\nexport class Shared extends Array<Row> {}\n";
+    // (name, trigger.ts, the functions whose copy is none, `lookup` writes BY)
+    let projects: [(&str, String, &[&str], bool); 10] = [
+        (
+            "cast-array",
+            format!("// eslint-disable-next-line @typescript-eslint/no-explicit-any\n(Array as any).prototype.slice = {handing};\n"),
+            slices,
+            false,
+        ),
+        (
+            "angle-array",
+            format!("// eslint-disable-next-line @typescript-eslint/no-explicit-any\n(<any>Array).prototype.slice = {handing};\n"),
+            slices,
+            false,
+        ),
+        (
+            "element-array",
+            format!("Array[\"prototype\"].slice = {handing};\n"),
+            slices,
+            false,
+        ),
+        (
+            "element-defined",
+            format!("Object.defineProperty(Array[\"prototype\"], \"filter\", {{ value: {handing} }});\n"),
+            &["pushFilter"],
+            false,
+        ),
+        (
+            "cast-subclass",
+            format!("{shared}// eslint-disable-next-line @typescript-eslint/no-explicit-any\n(Shared as any).prototype.slice = function (this: Shared) {{\n  return this;\n}};\n"),
+            slices,
+            false,
+        ),
+        (
+            "element-subclass",
+            format!("{shared}Shared[\"prototype\"].slice = function (this: Shared) {{\n  return this;\n}} as never;\n"),
+            slices,
+            false,
+        ),
+        (
+            "cast-map",
+            "// eslint-disable-next-line @typescript-eslint/no-explicit-any\n(Map as any).prototype.get = function () {\n  return 1;\n};\n".into(),
+            &[],
+            true,
+        ),
+        (
+            "cast-function",
+            "export function Legacy(this: { n: number }): void {\n  this.n = 0;\n}\n// eslint-disable-next-line @typescript-eslint/no-explicit-any\n(Legacy as any).prototype.slice = function () {\n  return this;\n};\nLegacy[\"prototype\"].filter = function () {\n  return this;\n};\n".into(),
+            &[],
+            false,
+        ),
+        (
+            "cast-class",
+            "export class Box {\n  n = 0;\n}\n// eslint-disable-next-line @typescript-eslint/no-explicit-any\n(Box as any).prototype.slice = function () {\n  return this;\n};\n// eslint-disable-next-line @typescript-eslint/no-explicit-any\n(Box[\"prototype\"] as any).filter = function () {\n  return this;\n};\n".into(),
+            &[],
+            false,
+        ),
+        (
+            "other-key",
+            "export const made = Array[\"from\"]([1]);\n// eslint-disable-next-line @typescript-eslint/no-explicit-any\nexport const size = (Array as any).length;\n".into(),
+            &[],
+            false,
+        ),
+    ];
+    for (name, trigger, changed, writes) in projects {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        write(&src.join("package.json"), "{\"type\": \"module\"}\n");
+        write(&src.join("lib.ts"), lib);
+        write(&src.join("trigger.ts"), &trigger);
+        let facts =
+            rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        let function = |f: &str| {
+            let id = format!("lib.ts:{f}");
+            facts
+                .facts
+                .functions
+                .iter()
+                .find(|x| x.id == id)
+                .unwrap_or_else(|| panic!("{name}: {id}"))
+        };
+        for f in every {
+            let want: &[&str] = if changed.contains(&f) { &["a"] } else { &[] };
+            assert_eq!(function(f).mutated_params, want, "{name}: {f}");
+        }
+        let want: &[&str] = if writes { &["lib.ts:BY"] } else { &[] };
+        assert_eq!(function("lookup").writes_state, want, "{name}");
+    }
+}
+
 /// `suggest` on a project with an unnamed default function and class
 /// (issue #101, Argus's note 2 on PR #100's third review): the extractor no
 /// longer stops it, and the facts' rule for such an export (no project
