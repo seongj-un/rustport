@@ -2243,7 +2243,12 @@ class Extractor:
         class outside its class body (`Config.MODE = ..` after `from
         app.klass import Config`, `app.klass.Config.MODE = ..`, `cls.MODE
         = ..` in a classmethod) is outside the supported range: the rules
-        make class attributes constants."""
+        make class attributes constants.
+
+        Issue #89: so is a store through a name given an object's class
+        (`cls = type(self)` then `cls.count += 1`, `k = self.__class__`,
+        a name assigned such a name), in any file. Names are classes by
+        where they are assigned one, not by flow."""
         program = self.program
         by_module = program.by_module
         packages = set()
@@ -2362,12 +2367,22 @@ class Extractor:
                             class_bound[a.asname or a.name] = class_in(source, a.name)
             # A store to an object's class, whichever it is (issue #86):
             # `type(self).count += 1`, `obj.__class__.MODE = 3`. In any
-            # file, also one that names no project class.
+            # file, also one that names no project class. A name given an
+            # object's class (`cls = type(self)`, issue #89) is followed
+            # below, so a file with one is read on.
+            through = "class attribute set through type(..) or __class__ (the rules make class attributes constants)"
+            gives_objects_class = False
             for node in ast.walk(tree):
                 if (isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del))
                         and objects_class(node.value)):
-                    program.mark_unsupported(rel, node, "class attribute set through type(..) or __class__ (the rules make class attributes constants)")
-            if not bound and not class_bound:
+                    program.mark_unsupported(rel, node, through)
+                elif (isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None
+                        and objects_class(node.value)):
+                    gives_objects_class = True
+            # Whether the file names a project module or class: only then
+            # can a store name one (`names_class`, the module chains).
+            named = bool(bound or class_bound)
+            if not named and not gives_objects_class:
                 continue
 
             def chain(node):
@@ -2450,8 +2465,18 @@ class Extractor:
 
             # The aliases: names assigned a class directly, then the names
             # assigned one of those (`b = a`), followed once each in any
-            # order of the source, so a chain of n costs n.
+            # order of the source, so a chain of n costs n. The same for
+            # names given an object's class (`cls = type(self)`,
+            # `k = self.__class__`, issue #89), kept apart: those stop
+            # whichever class it is, with the reason of the direct store.
+            # Both go by where a name is assigned, not by which assignment
+            # reaches a store: a name also assigned something else
+            # (`made = Config; made = made(); made.MODE = 8`) still counts
+            # as the class in its whole function, which only stops a
+            # conversion that would have been right.
             seeds = []
+            object_seeds = []
+            object_aliases = set()
             assigned_from = {}
             for node in ast.walk(tree):
                 if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
@@ -2461,20 +2486,28 @@ class Extractor:
                             continue
                         if names_class(node.value):
                             seeds.append(name_key(target))
+                        elif objects_class(node.value):
+                            object_seeds.append(name_key(target))
                         elif isinstance(node.value, ast.Name):
                             for key in read_keys(node.value):
                                 assigned_from.setdefault(key, []).append(name_key(target))
-            while seeds:
-                key = seeds.pop()
-                if key not in class_aliases:
-                    class_aliases.add(key)
-                    seeds.extend(assigned_from.get(key, ()))
+            for pending, reached in ((seeds, class_aliases), (object_seeds, object_aliases)):
+                while pending:
+                    key = pending.pop()
+                    if key not in reached:
+                        reached.add(key)
+                        pending.extend(assigned_from.get(key, ()))
 
             for node in ast.walk(tree):
                 if isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del)):
-                    if names_class(node.value):
+                    if named and names_class(node.value):
                         program.mark_unsupported(rel, node, "class attribute set outside its class body (the rules make class attributes constants)")
                         continue
+                    # Marked and read on: a name that is also a module's
+                    # still counts as its rebind below, as before.
+                    if (object_aliases and isinstance(node.value, ast.Name)
+                            and any(key in object_aliases for key in read_keys(node.value))):
+                        program.mark_unsupported(rel, node, through)
                     found_chain = chain(node.value)
                     if found_chain is None:
                         continue
