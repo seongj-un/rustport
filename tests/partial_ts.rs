@@ -2573,6 +2573,141 @@ export function pushSliceNums(a: number[]): number {
     }
 }
 
+/// Only `Array.prototype` holds an array's copy methods (PR #109's first
+/// review, Momus's item 1): a project that merely reads another standard
+/// prototype (`p === Object.prototype`, `Object.create(Object.prototype)`,
+/// `const { hasOwnProperty } = Object.prototype`), hands one on
+/// (`Object.freeze(Map.prototype)`) or puts a `slice` on `Object.prototype`
+/// or `String.prototype`, which `Array.prototype`'s own member shadows,
+/// keeps its copies: a function changing only a copy changes no parameter,
+/// as on main. Such a use still makes every standard method of module state
+/// a call that may write it (`reads`, main's rule). `Array.prototype`
+/// itself used any other way than reading a member still replaces every
+/// copy method: handed to `Object.assign`, `Reflect.set` or
+/// `Object.setPrototypeOf`, or compared.
+#[test]
+fn ts_facts_keep_array_copies_when_another_prototype_is_used() {
+    let lib = r#"export type Row = { n: number };
+export function sortSlice(a: Row[]): Row[] {
+  const c = a.slice();
+  c.sort((p, q) => p.n - q.n);
+  return c;
+}
+export function pushFilter(a: Row[], x: Row): number {
+  a.filter((r) => r.n > 0).push(x);
+  return 0;
+}
+export function reverseMap(a: number[]): number[] {
+  const c = a.map((v) => v * 2);
+  c.reverse();
+  return c;
+}
+export function pushSlice(a: Row[], x: Row): number {
+  a.slice().push(x);
+  return 0;
+}
+export function direct(a: Row[], x: Row): number {
+  a.push(x);
+  return 0;
+}
+const NAMES: string[] = ["a"];
+export function reads(k: string): boolean {
+  return NAMES.includes(k);
+}
+"#;
+    let copies = ["sortSlice", "pushFilter", "reverseMap", "pushSlice"];
+    let handing = "function <T>(this: T[]): T[] {\n  return this;\n}";
+    // (name, trigger.ts, the copies are still copies, `reads` writes NAMES)
+    let projects: [(&str, String, bool, bool); 11] = [
+        ("nothing", "export const nothing = 1;\n".into(), true, false),
+        (
+            "compared",
+            "export function isPlain(v: unknown): boolean {\n  const p = Object.getPrototypeOf(v);\n  return p === null || p === Object.prototype;\n}\n".into(),
+            true,
+            true,
+        ),
+        (
+            "created",
+            "export function blank(): object {\n  return Object.create(Object.prototype);\n}\n".into(),
+            true,
+            true,
+        ),
+        (
+            "destructured",
+            "const { hasOwnProperty } = Object.prototype;\nexport function has(o: object, k: string): boolean {\n  return hasOwnProperty.call(o, k);\n}\n".into(),
+            true,
+            true,
+        ),
+        (
+            "others",
+            "Object.freeze(Map.prototype);\nconst SP = String.prototype;\nexport const kept = [SP, Set.prototype];\n".into(),
+            true,
+            true,
+        ),
+        (
+            "object-slice",
+            "(Object.prototype as { slice?: unknown }).slice = function (this: unknown) {\n  return this;\n};\n(String.prototype as { slice: unknown }).slice = function (this: unknown) {\n  return this;\n};\n".into(),
+            true,
+            false,
+        ),
+        (
+            "member-read",
+            "export function has(o: object, k: string): boolean {\n  return Object.prototype.hasOwnProperty.call(o, k) && Array.prototype.slice.call([o]).length > 0;\n}\n".into(),
+            true,
+            false,
+        ),
+        (
+            "array-assigned",
+            format!("Object.assign(Array.prototype, {{ slice: {handing} }});\n"),
+            false,
+            true,
+        ),
+        (
+            "array-set",
+            format!("Reflect.set(Array.prototype, \"slice\", {handing});\n"),
+            false,
+            true,
+        ),
+        (
+            "array-reparented",
+            "Object.setPrototypeOf(Array.prototype, { slice() { return this; } });\n".into(),
+            false,
+            true,
+        ),
+        (
+            "array-compared",
+            "export function isArray(v: unknown): boolean {\n  return Object.getPrototypeOf(v) === Array.prototype;\n}\n".into(),
+            false,
+            true,
+        ),
+    ];
+    for (name, trigger, kept, writes) in projects {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        write(&src.join("package.json"), "{\"type\": \"module\"}\n");
+        write(&src.join("lib.ts"), lib);
+        write(&src.join("trigger.ts"), &trigger);
+        let facts =
+            rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        let function = |f: &str| {
+            let id = format!("lib.ts:{f}");
+            facts
+                .facts
+                .functions
+                .iter()
+                .find(|x| x.id == id)
+                .unwrap_or_else(|| panic!("{name}: {id}"))
+        };
+        for f in copies {
+            let want: &[&str] = if kept { &[] } else { &["a"] };
+            assert_eq!(function(f).mutated_params, want, "{name}: {f}");
+        }
+        assert_eq!(function("direct").mutated_params, ["a"], "{name}");
+        let want: &[&str] = if writes { &["lib.ts:NAMES"] } else { &[] };
+        assert_eq!(function("reads").writes_state, want, "{name}");
+    }
+}
+
 /// `suggest` on a project with an unnamed default function and class
 /// (issue #101, Argus's note 2 on PR #100's third review): the extractor no
 /// longer stops it, and the facts' rule for such an export (no project

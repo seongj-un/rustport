@@ -782,6 +782,11 @@ function containerMethod(callee) {
 // any value's class or function's facts.
 const patchedMethods = new Set();
 const PROTOTYPE_OWNERS = new Set(["Array", "Map", "Set", "String", "Object"]);
+// Those of them changed on `Array.prototype` itself: an array's copy
+// methods are its own members, so no use of another prototype replaces
+// one (PR #109's first review, Momus's item 1: `p === Object.prototype`
+// in one file turned every `a.slice()` of the project into no copy).
+const patchedArrayMethods = new Set();
 // The same walk collects where a project class may replace an array copy
 // method (issue #107, Argus's note 1 on PR #105's second review): a class
 // with an `extends` clause and the members it declares (a computed name,
@@ -811,8 +816,12 @@ for (const sf of program.getSourceFiles()) {
     if (ts.isPropertyAccessExpression(n) && n.name.text === "prototype") {
       const standard = ts.isIdentifier(n.expression) && PROTOTYPE_OWNERS.has(n.expression.text);
       const patched = (key) => {
-        if (standard) patchedMethods.add(key);
-        else copyOverrideCandidates.push([n, [key]]);
+        if (standard) {
+          patchedMethods.add(key);
+          if (n.expression.text === "Array") patchedArrayMethods.add(key);
+        } else {
+          copyOverrideCandidates.push([n, [key]]);
+        }
       };
       let e = n;
       while (ts.isParenthesizedExpression(e.parent) || ts.isNonNullExpression(e.parent) || ts.isAsExpression(e.parent)) {
@@ -877,10 +886,11 @@ function arrayInstances(node) {
 }
 
 /** Whether the project may replace the array method `name` (issue #107):
- * on `Array.prototype` or another standard prototype (`patchedMethods`),
- * or in a class of its own extending `Array` (`copyOverridden`). */
+ * on `Array.prototype` (`patchedArrayMethods`; another standard prototype
+ * is not an array's), or in a class of its own extending `Array`
+ * (`copyOverridden`). */
 function replacedArrayMethod(name) {
-  return patchedMethods.has("*") || patchedMethods.has(name) || copyOverridden(name);
+  return patchedArrayMethods.has("*") || patchedArrayMethods.has(name) || copyOverridden(name);
 }
 
 /** The member a call that is known to change one member of what it is
