@@ -82,11 +82,13 @@ pub fn read_capped(path: &Path, cap: u64) -> io::Result<Vec<u8>> {
 /// Opens the regular file `root/rel` (`rel` `/`-separated) for reading
 /// without following a link anywhere below `root`. The walk goes folder by
 /// folder through descriptors opened with `O_NOFOLLOW`, so swapping a
-/// folder for a link between a check and the open changes nothing. A link
+/// folder for a link between a check and the open changes nothing. The
+/// folders are opened with `O_PATH`: as with a plain path, passing through
+/// one needs search permission only, not read permission. A link
 /// is `ErrorKind::InvalidInput` (`link: ...`), as is anything at the end
 /// that is not a regular file (a folder, a FIFO, a device).
 pub fn open_below(root: &Path, rel: &str) -> io::Result<File> {
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::ffi::OsStrExt;
     let invalid = |what: &str, path: &Path| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -116,36 +118,43 @@ pub fn open_below(root: &Path, rel: &str) -> io::Result<File> {
         }
     };
     let mut path = root.to_path_buf();
-    let mut dir = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY)
-        .open(root)?;
+    // `root` itself is the caller's and may be reached through links.
+    let folder = libc::O_PATH | libc::O_DIRECTORY;
+    let mut dir = open_at(None, root.as_os_str().as_bytes(), folder)?;
     let (last, folders) = parts.split_last().expect("split gives one part at least");
     for part in folders {
         path.push(part);
-        dir = open_at(&dir, part, libc::O_DIRECTORY).map_err(|e| refused(e, &path, true))?;
+        dir = open_at(Some(&dir), part.as_bytes(), folder | libc::O_NOFOLLOW)
+            .map_err(|e| refused(e, &path, true))?;
     }
     path.push(last);
     // Non-blocking: opening a FIFO must not wait for a writer.
-    let file = open_at(&dir, last, libc::O_NONBLOCK).map_err(|e| refused(e, &path, false))?;
+    let file = open_at(
+        Some(&dir),
+        last.as_bytes(),
+        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+    )
+    .map_err(|e| refused(e, &path, false))?;
     if !file.metadata()?.is_file() {
         return Err(invalid("not a regular file", &path));
     }
     Ok(file)
 }
 
-/// `openat(dir, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | flags)`.
-fn open_at(dir: &File, name: &str, flags: libc::c_int) -> io::Result<File> {
+/// `openat(dir, name, flags | O_CLOEXEC)`; without `dir`, `name` is a path
+/// from the current folder (or an absolute one).
+fn open_at(dir: Option<&File>, name: &[u8], flags: libc::c_int) -> io::Result<File> {
     use std::os::fd::{AsRawFd, FromRawFd};
     let name = std::ffi::CString::new(name)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in a path"))?;
-    // SAFETY: `dir` is an open descriptor and `name` a NUL-terminated
-    // string, both alive for the call; no other memory is passed.
+    // SAFETY: `dir`, when given, is an open descriptor and `name` a
+    // NUL-terminated string, both alive for the call; no other memory is
+    // passed.
     let fd = unsafe {
         libc::openat(
-            dir.as_raw_fd(),
+            dir.map_or(libc::AT_FDCWD, |dir| dir.as_raw_fd()),
             name.as_ptr(),
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | flags,
+            flags | libc::O_CLOEXEC,
         )
     };
     if fd < 0 {
@@ -504,6 +513,13 @@ mod tests {
             open_below(&root, "a/none").unwrap_err().kind(),
             io::ErrorKind::NotFound
         );
+        // A folder that may only be passed through (no read permission) is
+        // passed through, as a plain path would. Root passes any folder, so
+        // this bites only where the tests run as an ordinary user.
+        fs::set_permissions(root.join("a"), fs::Permissions::from_mode(0o111)).unwrap();
+        let opened = open_below(&root, "a/in.txt").map(|_| ());
+        fs::set_permissions(root.join("a"), fs::Permissions::from_mode(0o755)).unwrap();
+        opened.unwrap();
     }
 
     #[test]

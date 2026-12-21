@@ -346,7 +346,12 @@ fn load_case(dir: PathBuf, name: String) -> Result<Case, Error> {
                         "stdin 파일은 링크가 아닌 일반 파일이어야 합니다(경로 중간의 폴더도 링크 불가): {rel:?}"
                     )));
                 }
-                Err(_) => return Err(bad(format!("stdin 파일이 없습니다: {rel:?}"))),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    return Err(bad(format!("stdin 파일이 없습니다: {rel:?}")));
+                }
+                Err(e) => {
+                    return Err(bad(format!("stdin 파일을 열지 못했습니다: {rel:?}: {e}")));
+                }
             }
             Some(dir.join(rel_path))
         }

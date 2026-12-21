@@ -470,12 +470,9 @@ pub fn prepare_converted_build(
     prepare_build(crate_dir, target_dir, isolation, Origin::Converted(runtime))
 }
 
-/// Copies the crate, checks the copy (by the rules for `origin`), writes
-/// `Cargo.lock` and downloads the dependencies outside the sandbox (no
-/// crate code runs), and prepares the confinement of the build (see
-/// [`build_rust`]).
 /// Takes the lock of a `--target-dir` folder: one build at a time in it.
-fn lock_target_dir(dir: &Path) -> Result<File, Error> {
+/// Every command that builds in such a folder locks it through here.
+pub(crate) fn lock_target_dir(dir: &Path) -> Result<File, Error> {
     let fail = |e: std::io::Error| {
         Error::failed(format!(
             "--target-dir 폴더를 잠그지 못했습니다: {}: {e}",
@@ -495,6 +492,10 @@ fn lock_target_dir(dir: &Path) -> Result<File, Error> {
     Ok(lock)
 }
 
+/// Copies the crate, checks the copy (by the rules for `origin`), writes
+/// `Cargo.lock` and downloads the dependencies outside the sandbox (no
+/// crate code runs), and prepares the confinement of the build (see
+/// [`build_rust`]).
 pub fn prepare_build(
     crate_dir: &Path,
     target_dir: Option<&Path>,

@@ -1437,6 +1437,37 @@ mod tests {
         }
     }
 
+    /// The stdin excerpt of the prompt is read without following a link.
+    #[test]
+    fn the_stdin_excerpt_follows_no_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("case");
+        std::fs::create_dir_all(dir.join("d")).unwrap();
+        std::fs::create_dir_all(tmp.path().join("out")).unwrap();
+        std::fs::write(dir.join("d/in.txt"), "hello\n").unwrap();
+        std::fs::write(tmp.path().join("out/in.txt"), "SECRET\n").unwrap();
+        let case = Case {
+            name: "t".into(),
+            dir: dir.clone(),
+            args: Vec::new(),
+            stdin: Some(dir.join("d/in.txt")),
+            env: std::collections::BTreeMap::new(),
+            stderr: crate::sample::StderrMode::Exact,
+            timeout: std::time::Duration::from_secs(1),
+        };
+        let seen = Observed::default();
+        assert_eq!(
+            feedback(&case, &seen, &seen, &[]).stdin.as_deref(),
+            Some("hello\n")
+        );
+        std::fs::rename(dir.join("d"), dir.join("d-real")).unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("out"), dir.join("d")).unwrap();
+        assert_eq!(
+            feedback(&case, &seen, &seen, &[]).stdin.as_deref(),
+            Some("")
+        );
+    }
+
     #[test]
     fn only_compile_errors_make_the_skeleton_alone_fail() {
         let error = r#"{"reason":"compiler-message","message":{"message":"cannot find type `X`","level":"error","code":{"code":"E0412"},"spans":[{"file_name":"src/main_ts.rs","line_start":3,"column_start":9,"is_primary":true}]}}"#;

@@ -301,18 +301,8 @@ pub(crate) fn build_with(
     let (target, target_tmp, lock) = match target_dir {
         Some(dir) => {
             let dir = commands::prepare_target_dir(dir)?;
-            let lock = File::options()
-                .create(true)
-                .truncate(false)
-                .write(true)
-                .open(dir.join(".rustport.lock"))
-                .and_then(|f| f.lock().map(|()| f))
-                .map_err(|e| {
-                    Error::failed(format!(
-                        "--target-dir 폴더를 잠그지 못했습니다: {}: {e}",
-                        show_path(&dir)
-                    ))
-                })?;
+            // The same lock as `compare --rust`: never through a link.
+            let lock = commands::lock_target_dir(&dir)?;
             (dir, None, Some(lock))
         }
         None => {
