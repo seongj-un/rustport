@@ -1414,6 +1414,596 @@ fn a_c_format_printing_errno_reads_it() {
     refused(&sample, dir.path(), "errm.c:root", "errno를 바꾸는");
 }
 
+const GAPS_H: &str = r#"#ifndef GAPS_H
+#define GAPS_H
+#include <stddef.h>
+size_t prev_len(const char *q);
+size_t next_len(const char *q);
+size_t from_len(const char *s, int from);
+size_t from_len_for(const char *s, int from);
+size_t neg_len(const char *s);
+size_t wrapped_len(const char *s, int from);
+size_t cast_len(const char *s, int at);
+size_t lowered_len(const char *s, int back);
+size_t taken_len(const char *s, int back);
+size_t added_len(const char *s, int back);
+size_t dec_len(const char *s);
+size_t global_len(const char *s);
+size_t static_len(const char *s);
+size_t explicit_len(const char *s, int from);
+size_t narrowed_len(const char *s, unsigned from);
+size_t grown_len(const char *s, unsigned from);
+size_t signed_cast_len(const char *s, size_t at);
+size_t at_len(const char *s, int at);
+size_t mixed_len(const char *s, int from);
+size_t big_len(const char *s);
+size_t deref_next_len(const char *q);
+size_t idx_len(const char *s);
+size_t while_len(const char *s);
+size_t late_len(const char *s);
+size_t zero_len(const char *q);
+size_t size_len(const char *s, size_t from);
+size_t param_len(const char *s, size_t at);
+size_t reset_len(const char *s, int back);
+size_t body_len(const char *s);
+size_t wide_len(const char *s, unsigned from);
+size_t grown_size_len(const char *s, size_t from);
+size_t far_len(const char *s);
+size_t deref_idx_len(const char *s);
+long sum_addr_dec(const unsigned char *p, size_t n, int use_table);
+long sum_addr_idx(const unsigned char *p, size_t n, int use_table);
+long sum_addr_end(const unsigned char *p, size_t n, int use_table);
+long sum_addr_alias(const unsigned char *p, size_t n, int use_table);
+void clear_addr(unsigned char *dst, size_t n, int own);
+size_t len_addr(const char *s, int fixed);
+long sum_other_addr(const unsigned char *p, size_t n, int use_table);
+long sum_item_addr(const unsigned char *p, size_t n);
+size_t len_other_addr(const char *s, int fixed);
+#endif
+"#;
+
+/// Argus's cscan3 on PR #102's last review (issue #114) beside the
+/// closest shapes that stay: NUL loops whose first item may lie before
+/// the pointer, and pointers bound again through their address.
+const GAPS_C: &str = r#"#include <string.h>
+#include "gaps.h"
+
+size_t prev_len(const char *q)
+{
+    size_t k = 0;
+    while (q[-1]) {
+        q++;
+        k++;
+    }
+    return k;
+}
+
+size_t next_len(const char *q)
+{
+    size_t k = 0;
+    while (q[1]) {
+        q++;
+        k++;
+    }
+    return k;
+}
+
+size_t from_len(const char *s, int from)
+{
+    int i = from;
+    while (s[i])
+        i++;
+    return (size_t)i;
+}
+
+size_t from_len_for(const char *s, int from)
+{
+    size_t k = 0;
+    for (int i = from; s[i]; i++)
+        k++;
+    return k;
+}
+
+size_t neg_len(const char *s)
+{
+    long i = -2;
+    size_t k = 0;
+    while (s[i]) {
+        i++;
+        k++;
+    }
+    return k;
+}
+
+size_t wrapped_len(const char *s, int from)
+{
+    size_t i = from;
+    while (s[i])
+        i++;
+    return i;
+}
+
+size_t cast_len(const char *s, int at)
+{
+    size_t k = 0;
+    while (s[(size_t)at]) {
+        at++;
+        k++;
+    }
+    return k;
+}
+
+size_t lowered_len(const char *s, int back)
+{
+    int i = 0;
+    i -= back;
+    while (s[i])
+        i++;
+    return (size_t)i;
+}
+
+static void rewind_to(int *i, int back)
+{
+    *i = -back;
+}
+
+size_t taken_len(const char *s, int back)
+{
+    int i = 0;
+    rewind_to(&i, back);
+    while (s[i])
+        i++;
+    return (size_t)i;
+}
+
+size_t added_len(const char *s, int back)
+{
+    int i = 0;
+    i += back;
+    while (s[i])
+        i++;
+    return (size_t)i;
+}
+
+size_t dec_len(const char *s)
+{
+    int i = 1;
+    i--;
+    while (s[i])
+        i++;
+    return (size_t)i;
+}
+
+static int g_at;
+
+size_t global_len(const char *s)
+{
+    g_at = 0;
+    while (s[g_at])
+        g_at++;
+    return (size_t)g_at;
+}
+
+size_t static_len(const char *s)
+{
+    static int at;
+    at = 0;
+    while (s[at])
+        at++;
+    return (size_t)at;
+}
+
+size_t explicit_len(const char *s, int from)
+{
+    size_t i = (size_t)from;
+    while (s[i])
+        i++;
+    return i;
+}
+
+size_t narrowed_len(const char *s, unsigned from)
+{
+    int i = from;
+    while (s[i])
+        i++;
+    return (size_t)i;
+}
+
+size_t grown_len(const char *s, unsigned from)
+{
+    int i = 0;
+    i += from;
+    while (s[i])
+        i++;
+    return (size_t)i;
+}
+
+size_t signed_cast_len(const char *s, size_t at)
+{
+    while (s[(int)at])
+        at++;
+    return at;
+}
+
+size_t at_len(const char *s, int at)
+{
+    while (s[at])
+        at++;
+    return (size_t)at;
+}
+
+size_t mixed_len(const char *s, int from)
+{
+    int i = 0;
+    if (from < 0)
+        i = from;
+    while (s[i])
+        i++;
+    return (size_t)i;
+}
+
+size_t big_len(const char *s)
+{
+    signed char i = 200;
+    while (s[i])
+        i++;
+    return (size_t)i;
+}
+
+size_t deref_next_len(const char *q)
+{
+    size_t k = 0;
+    while (*(q + 1)) {
+        q++;
+        k++;
+    }
+    return k;
+}
+
+size_t idx_len(const char *s)
+{
+    size_t k = 0;
+    for (int i = 0; s[i]; i++)
+        k++;
+    return k;
+}
+
+size_t while_len(const char *s)
+{
+    int i = 0;
+    while (s[i])
+        i++;
+    return (size_t)i;
+}
+
+size_t late_len(const char *s)
+{
+    int i;
+    size_t k = 0;
+    for (i = 0; s[i] != '\0'; i++)
+        k++;
+    return k;
+}
+
+size_t zero_len(const char *q)
+{
+    size_t k = 0;
+    while (q[0]) {
+        q++;
+        k++;
+    }
+    return k;
+}
+
+size_t size_len(const char *s, size_t from)
+{
+    size_t i = from;
+    while (s[i])
+        i++;
+    return i;
+}
+
+size_t param_len(const char *s, size_t at)
+{
+    size_t k = 0;
+    while (s[at]) {
+        at++;
+        k++;
+    }
+    return k;
+}
+
+size_t reset_len(const char *s, int back)
+{
+    int i = -back;
+    size_t k = 0;
+    if (i < 0 && s[0] == ' ')
+        k++;
+    for (i = 0; s[i]; i++)
+        k++;
+    return k;
+}
+
+size_t body_len(const char *s)
+{
+    int i = 0;
+    i += 2;
+    while (s[i])
+        i++;
+    return (size_t)i - 2;
+}
+
+size_t wide_len(const char *s, unsigned from)
+{
+    size_t i = from;
+    while (s[i])
+        i++;
+    return i;
+}
+
+size_t grown_size_len(const char *s, size_t from)
+{
+    size_t i = 0;
+    i += from;
+    while (s[i])
+        i++;
+    return i;
+}
+
+size_t far_len(const char *s)
+{
+    int i = 300;
+    while (s[i])
+        i++;
+    return (size_t)i;
+}
+
+size_t deref_idx_len(const char *s)
+{
+    size_t k = 0;
+    for (int i = 0; *(s + i); i++)
+        k++;
+    return k;
+}
+
+static const unsigned char TABLE3[3] = {1, 2, 3};
+
+long sum_addr_dec(const unsigned char *p, size_t n, int use_table)
+{
+    const unsigned char **pp = &p;
+    long s = 0;
+    if (use_table)
+        *pp = TABLE3;
+    while (n--)
+        s += *p++;
+    return s;
+}
+
+long sum_addr_idx(const unsigned char *p, size_t n, int use_table)
+{
+    const unsigned char **pp = &p;
+    long s = 0;
+    if (use_table)
+        *pp = TABLE3;
+    for (size_t i = 0; i < n; i++)
+        s += p[i];
+    return s;
+}
+
+long sum_addr_end(const unsigned char *p, size_t n, int use_table)
+{
+    const unsigned char **pp = &p;
+    long s = 0;
+    if (use_table)
+        *pp = TABLE3;
+    for (const unsigned char *end = p + n; p < end; p++)
+        s += *p;
+    return s;
+}
+
+long sum_addr_alias(const unsigned char *p, size_t n, int use_table)
+{
+    const unsigned char *q = p;
+    const unsigned char **pq = &q;
+    long s = 0;
+    if (use_table)
+        *pq = TABLE3;
+    for (size_t i = 0; i < n; i++)
+        s += q[i];
+    return s;
+}
+
+void clear_addr(unsigned char *dst, size_t n, int own)
+{
+    unsigned char scratch[64];
+    unsigned char **pd = &dst;
+    if (own)
+        *pd = scratch;
+    memset(dst, 0, n);
+}
+
+size_t len_addr(const char *s, int fixed)
+{
+    const char **ps = &s;
+    size_t k = 0;
+    if (fixed)
+        *ps = "fixed";
+    while (*s) {
+        s++;
+        k++;
+    }
+    return k;
+}
+
+long sum_other_addr(const unsigned char *p, size_t n, int use_table)
+{
+    const unsigned char *t = TABLE3;
+    const unsigned char **pt = &t;
+    long s = 0;
+    if (use_table)
+        *pt = TABLE3 + 1;
+    s += **pt;
+    for (size_t i = 0; i < n; i++)
+        s += p[i];
+    return s;
+}
+
+long sum_item_addr(const unsigned char *p, size_t n)
+{
+    const unsigned char *first = &p[0];
+    long s = 0;
+    for (size_t i = 0; i < n; i++)
+        s += p[i] ^ *first;
+    return s;
+}
+
+size_t len_other_addr(const char *s, int fixed)
+{
+    const char *t = "fixed";
+    const char **pt = &t;
+    size_t k = 0;
+    if (fixed)
+        *pt = "other";
+    while (*s) {
+        s++;
+        k++;
+    }
+    return k + (size_t)(**pt == 'o');
+}
+"#;
+
+/// Every call is one C allows: `mid` points inside `text`, so the items
+/// before it are the program's own.
+const GAPS_MAIN: &str = r#"#include <stdio.h>
+#include "gaps.h"
+
+/* Never set: the calls under it are for the profile build only. */
+static int never;
+
+int main(void)
+{
+    const char text[] = "ab\0cd";
+    const char *mid = text + 1;
+    const unsigned char bytes[4] = {4, 5, 6, 7};
+    unsigned char out[4] = {9, 9, 9, 9};
+    printf("%zu %zu %zu %zu %zu %zu %zu %zu %zu\n", prev_len(mid), next_len(text), from_len(mid, -1), from_len_for(mid, -1),
+           neg_len(text + 2), wrapped_len(text, 0), cast_len(text, 0), lowered_len(mid, 1), taken_len(mid, 1));
+    printf("%zu %zu %zu %zu\n", added_len(mid, -1), dec_len(mid), global_len(text), static_len(text));
+    printf("%zu %zu %zu %zu %zu %zu\n", explicit_len(text, 0), narrowed_len(text, 0), grown_len(text, 0), signed_cast_len(text, 0),
+           wide_len(text, 1), grown_size_len(text, 1));
+    printf("%zu %zu %zu %zu %zu %zu\n", at_len(text, 0), mixed_len(text, 0), never ? big_len(text) : 0, deref_next_len(text),
+           never ? far_len(text) : 0, deref_idx_len(text));
+    printf("%zu %zu %zu %zu %zu %zu %zu %zu\n", idx_len(text), while_len(text), late_len(text), zero_len(text), size_len(text, 1),
+           param_len(text, 1), reset_len(text, 1), body_len(text));
+    printf("%ld %ld %ld %ld %ld %ld\n", sum_addr_dec(bytes, 4, 0), sum_addr_dec(bytes, 3, 1), sum_addr_idx(bytes, 3, 1),
+           sum_addr_end(bytes, 3, 1), sum_addr_alias(bytes, 3, 1), sum_other_addr(bytes, 4, 1));
+    clear_addr(out, 2, 0);
+    clear_addr(out, 64, 1);
+    printf("%d %d %zu %zu %ld %zu\n", out[0], out[3], len_addr(text, 0), len_addr(text, 1), sum_item_addr(bytes, 4),
+           len_other_addr(text, 1));
+    return 0;
+}
+"#;
+
+fn gaps_sample(dir: &Path) -> PathBuf {
+    probe_sample(
+        dir,
+        "gaps",
+        &[
+            ("gaps.h", GAPS_H),
+            ("gaps.c", GAPS_C),
+            ("main.c", GAPS_MAIN),
+        ],
+    )
+}
+
+/// The functions of `ids` that are not as `want` says, each with its
+/// entry: `want` is whether the function has a `boundary` reason holding
+/// `text`.
+fn boundary_misses(report: &Value, ids: &[&str], text: &str, want: bool) -> Vec<String> {
+    ids.iter()
+        .filter(|id| reason_with(report, &format!("gaps.c:{id}"), "boundary", text) != want)
+        .map(|id| format!("{id}: {}", entry(report, &format!("gaps.c:{id}"))))
+        .collect()
+}
+
+/// A NUL loop is a string's only when its first item is the one the
+/// pointer is at or a later one (issue #114, Argus's cscan3): the bind
+/// reads forward from the pointer to the first NUL, and a loop that starts
+/// before it (`q[-1]`, an index that may be negative at the loop) may end
+/// at a NUL before the pointer, the next NUL lying past the buffer. The
+/// index has to start at zero or above: in the `for` loop's own start, or
+/// in a local every store to which is a value that cannot be negative (a
+/// literal only when its type holds it) and that nothing lowers (`-=`,
+/// `+=` of an `int`, `--`) or takes the address of; a parameter only when
+/// it is unsigned, a global or a `static` local never (their functions
+/// are out for the state as well). A cast does not make a value one that
+/// cannot be negative, in either direction (`(size_t)from`, `int i = from`
+/// for an unsigned `from`). `for (int i = 0; s[i]; i++)` and the like
+/// stay, a `+=` of a literal before the loop too.
+#[test]
+fn a_c_nul_loop_from_before_the_pointer_is_no_string() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = gaps_sample(dir.path());
+    let report = suggest(&sample, dir.path());
+    let missed = boundary_misses(
+        &report,
+        &[
+            "prev_len",
+            "next_len",
+            "from_len",
+            "from_len_for",
+            "neg_len",
+            "wrapped_len",
+            "cast_len",
+            "lowered_len",
+            "taken_len",
+            "added_len",
+            "dec_len",
+            "global_len",
+            "static_len",
+            "explicit_len",
+            "narrowed_len",
+            "grown_len",
+            "signed_cast_len",
+            "at_len",
+            "mixed_len",
+            "big_len",
+            "deref_next_len",
+        ],
+        "char 포인터",
+        true,
+    );
+    assert!(
+        missed.is_empty(),
+        "{} still cross:\n{}",
+        missed.len(),
+        missed.join("\n")
+    );
+    for id in [
+        "idx_len",
+        "while_len",
+        "late_len",
+        "zero_len",
+        "size_len",
+        "param_len",
+        "reset_len",
+        "body_len",
+        "wide_len",
+        "grown_size_len",
+        "far_len",
+        "deref_idx_len",
+    ] {
+        let e = entry(&report, &format!("gaps.c:{id}"));
+        assert_eq!(e["reasons"], json!([]), "{id}: {e}");
+    }
+    let out = rustport().arg("record").arg(&sample).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    for id in ["gaps.c:prev_len", "gaps.c:from_len"] {
+        refused(&sample, dir.path(), id, "char 포인터");
+    }
+}
+
 /// Functions per file in the shapes below. clang's tree is about 50 KB a
 /// function here, and a file of 2000 is past the C frontend's 48 MB cap
 /// on it (refused, as it should be): the n functions are spread over
