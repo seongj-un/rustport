@@ -1180,6 +1180,876 @@ fn c_pointers_cross_only_on_what_the_body_shows() {
 
 const USES_CORE: &str = "use std::mem::MaybeUninit;\n\npub fn count_upper(s: &[u8]) -> i32 {\n    s.iter().filter(|b| b.is_ascii_uppercase()).count() as i32\n}\n\npub fn name_len(s: &[u8]) -> usize {\n    s.len()\n}\n\npub fn sum_ints(v: &[i32], count: usize) -> i64 {\n    v[..count].iter().map(|&x| i64::from(x)).sum()\n}\n\nfn copy_in(dst: &mut [MaybeUninit<u8>], dst_size: usize, src: &[u8], src_len: usize) -> usize {\n    let n = src_len.min(dst_size);\n    for (slot, &b) in dst.iter_mut().zip(&src[..n]) {\n        slot.write(b);\n    }\n    n\n}\n\npub fn copy_out(dst: &mut [MaybeUninit<u8>], dst_size: usize, src: &[u8], src_len: usize) -> usize {\n    copy_in(dst, dst_size, src, src_len)\n}\n";
 
+/// A sample of one unit beside `main.c`, built with libm, one case.
+fn probe_sample(dir: &Path, name: &str, files: &[(&str, &str)]) -> PathBuf {
+    let sample = dir.join(name);
+    write(
+        &sample.join("sample.toml"),
+        &format!(
+            "name = \"{name}\"\nlang = \"c\"\ndescription = \"부분 변환 빈틈 시험\"\n\n[original]\nbuild = [\"cc\", \"-std=c11\", \"-O2\", \"-o\", \"{{bin}}\", \"{{src}}/main.c\", \"{{src}}/{name}.c\", \"-lm\"]\nrun = [\"{{bin}}\"]\n\n[rust]\nbin = \"{name}\"\n"
+        ),
+    );
+    write(&sample.join("cases/plain/case.toml"), "args = []\n");
+    for (file, text) in files {
+        write(&sample.join("src").join(file), text);
+    }
+    sample
+}
+
+/// The reasons of `id` with `code` whose detail holds `text`.
+fn reason_with(report: &Value, id: &str, code: &str, text: &str) -> bool {
+    entry(report, id)["reasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["code"] == code && r["detail"].as_str().unwrap().contains(text))
+}
+
+/// `convert --partial` choosing `id` alone stops (exit 2) with `expect`.
+fn refused(sample: &Path, dir: &Path, id: &str, expect: &str) {
+    let selection = dir.join("rustport-partial.toml");
+    write(&selection, &format!("functions = [\"{id}\"]\n"));
+    let out = convert(sample, &selection, &dir.join("refused"));
+    assert_eq!(out.status.code(), Some(2), "{id}: {}", stdout_text(&out));
+    assert!(
+        stderr_text(&out).contains(expect),
+        "{id}: {}",
+        stderr_text(&out)
+    );
+}
+
+const ERRM_H: &str = "#ifndef CALC_H\n#define CALC_H\ndouble root(double x);\nint parse_num(const char *s);\nint twice(int x);\n#endif\n";
+
+/// Two functions that call what sets `errno`, and one that does not.
+const ERRM_C: &str = r#"#include <math.h>
+#include <stdlib.h>
+#include "errm.h"
+
+double root(double x)
+{
+    return sqrt(x);
+}
+
+int parse_num(const char *s)
+{
+    return (int)strtol(s, NULL, 10);
+}
+
+int twice(int x)
+{
+    return 2 * x;
+}
+"#;
+
+/// Never names `errno` nor a function that prints it: `/*FILE*/` and
+/// `/*REPORT*/` are where each shape below puts its code.
+const ERRM_MAIN: &str = r#"#define _DEFAULT_SOURCE
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <syslog.h>
+#include <time.h>
+#include "errm.h"
+
+/*FILE*/
+
+int main(int argc, char **argv)
+{
+    double r = root(argc > 2 ? -1.0 : 4.0);
+    int v = parse_num(argc > 1 ? argv[1] : "12");
+    printf("%.1f %d %d\n", r, v, twice(v));
+/*REPORT*/
+    return 0;
+}
+"#;
+
+/// A program that prints `errno` only through `%m` reads it (issue #114,
+/// Momus's errmath5 and Argus's cerrm on PR #102's last review): glibc and
+/// musl print `strerror(errno)` there, so a `sqrt` moved to the core, which
+/// leaves `errno` as it was, would make the error path print "Success"
+/// where C prints the domain error. A `%m` conversion in any string
+/// literal of the program counts (handed to `printf`, `syslog` or the
+/// program's own wrapper, kept in a variable or a table), the function
+/// calling what sets `errno` stays in C as `io`, and `convert --partial`
+/// refuses it. `%%m`, and a `%m` handed to `strftime` (the month) or
+/// `sscanf` (an allocated string), are no reads.
+#[test]
+fn a_c_format_printing_errno_reads_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let main_with = |file: &str, report: &str| {
+        let text = ERRM_MAIN
+            .replace("/*FILE*/\n", file)
+            .replace("/*REPORT*/\n", report);
+        assert_ne!(text, ERRM_MAIN, "{file}{report}");
+        text
+    };
+    let sample = probe_sample(
+        dir.path(),
+        "errm",
+        &[
+            ("errm.h", ERRM_H),
+            ("errm.c", ERRM_C),
+            ("main.c", ERRM_MAIN),
+        ],
+    );
+    let complain = "static void complain(const char *fmt, ...)\n{\n    va_list ap;\n    va_start(ap, fmt);\n    vfprintf(stderr, fmt, ap);\n    va_end(ap);\n}\n";
+    let mut missed = Vec::new();
+    // The reason names where the format is: the function, or the file of
+    // a format outside every function.
+    let in_main = "errno를 읽으므로(main.c:main의 문자열 리터럴에 있는 %m)";
+    let in_file = "errno를 읽으므로(main.c의 문자열 리터럴에 있는 %m)";
+    for (file, report, place) in [
+        (
+            "",
+            "    if (r != r)\n        fprintf(stderr, \"root: %m\\n\");\n",
+            in_main,
+        ),
+        ("", "    if (r != r)\n        printf(\"%m\\n\");\n", in_main),
+        (
+            "",
+            "    if (r != r)\n        syslog(LOG_ERR, \"root failed: %m\");\n",
+            in_main,
+        ),
+        (
+            "",
+            "    if (r != r)\n        dprintf(2, \"%s: %m\\n\", \"root\");\n",
+            in_main,
+        ),
+        // Flags and a width.
+        (
+            "",
+            "    char why[64];\n    snprintf(why, sizeof why, \"%-20m|\");\n    puts(why);\n",
+            in_main,
+        ),
+        // Written by a macro, joined to its neighbours.
+        (
+            "#define WHY \"%m\"\n",
+            "    if (r != r)\n        fprintf(stderr, \"root: \" WHY \"\\n\");\n",
+            in_main,
+        ),
+        // Through the program's own wrapper.
+        (
+            complain,
+            "    if (r != r)\n        complain(\"root: %m\\n\");\n",
+            in_main,
+        ),
+        // Kept in a variable, and in a table at file scope.
+        (
+            "",
+            "    const char *fmt = \"root: %m\\n\";\n    if (r != r)\n        fprintf(stderr, fmt);\n",
+            in_main,
+        ),
+        (
+            "static const char *const MESSAGES[] = {\"\", \"root: %m\\n\"};\n",
+            "    fprintf(stderr, MESSAGES[r != r]);\n",
+            in_file,
+        ),
+        // A month to one call is no cover for the next.
+        (
+            "",
+            "    char day[16];\n    time_t t = 0;\n    strftime(day, sizeof day, \"%Y-%m-%d\", gmtime(&t));\n    fprintf(stderr, \"%s: %m\\n\", day);\n",
+            in_main,
+        ),
+    ] {
+        write(&sample.join("src/main.c"), &main_with(file, report));
+        let found = suggest(&sample, dir.path());
+        for id in ["errm.c:root", "errm.c:parse_num"] {
+            if !reason_with(&found, id, "io", place) {
+                missed.push(format!(
+                    "{id} is not io: {}\n{file}{report}",
+                    entry(&found, id)
+                ));
+            }
+        }
+        // What sets no errno is no part of this.
+        let twice = entry(&found, "errm.c:twice");
+        assert_eq!(twice["reasons"], json!([]), "{twice}");
+    }
+    assert!(
+        missed.is_empty(),
+        "{} missed:\n{}",
+        missed.len(),
+        missed.join("\n")
+    );
+
+    // No read: a percent sign, a month, an allocated string, and nothing.
+    for (file, report) in [
+        ("", ""),
+        ("", "    printf(\"100%%m\\n\");\n"),
+        ("", "    printf(\"%d%% m\\n\", v);\n"),
+        (
+            "",
+            "    char day[16];\n    time_t t = 0;\n    strftime(day, sizeof day, \"%Y-%m-%d\", gmtime(&t));\n    puts(day);\n",
+        ),
+        // Through parentheses and a choice of two.
+        (
+            "",
+            "    char day[16];\n    time_t t = 0;\n    strftime(day, sizeof day, argc > 3 ? \"%m/%d\" : (\"%Y-%m-%d\"), gmtime(&t));\n    puts(day);\n",
+        ),
+        (
+            "",
+            "    char *word = NULL;\n    if (sscanf(\"ab cd\", \"%ms\", &word) == 1) {\n        puts(word);\n        free(word);\n    }\n",
+        ),
+    ] {
+        let text = ERRM_MAIN
+            .replace("/*FILE*/\n", file)
+            .replace("/*REPORT*/\n", report);
+        write(&sample.join("src/main.c"), &text);
+        let found = suggest(&sample, dir.path());
+        for id in ["errm.c:root", "errm.c:parse_num", "errm.c:twice"] {
+            let e = entry(&found, id);
+            assert_eq!(e["reasons"], json!([]), "{report}{id}: {e}");
+        }
+    }
+
+    write(
+        &sample.join("src/main.c"),
+        &main_with(
+            "",
+            "    if (r != r)\n        fprintf(stderr, \"root: %m\\n\");\n",
+        ),
+    );
+    let out = rustport().arg("record").arg(&sample).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    refused(&sample, dir.path(), "errm.c:root", "errno를 바꾸는");
+}
+
+const GAPS_H: &str = r#"#ifndef GAPS_H
+#define GAPS_H
+#include <stddef.h>
+size_t prev_len(const char *q);
+size_t next_len(const char *q);
+size_t from_len(const char *s, int from);
+size_t from_len_for(const char *s, int from);
+size_t neg_len(const char *s);
+size_t wrapped_len(const char *s, int from);
+size_t cast_len(const char *s, int at);
+size_t lowered_len(const char *s, int back);
+size_t taken_len(const char *s, int back);
+size_t added_len(const char *s, int back);
+size_t dec_len(const char *s);
+size_t global_len(const char *s);
+size_t static_len(const char *s);
+size_t explicit_len(const char *s, int from);
+size_t narrowed_len(const char *s, unsigned from);
+size_t grown_len(const char *s, unsigned from);
+size_t signed_cast_len(const char *s, size_t at);
+size_t at_len(const char *s, int at);
+size_t mixed_len(const char *s, int from);
+size_t big_len(const char *s);
+size_t deref_next_len(const char *q);
+size_t idx_len(const char *s);
+size_t while_len(const char *s);
+size_t late_len(const char *s);
+size_t zero_len(const char *q);
+size_t size_len(const char *s, size_t from);
+size_t param_len(const char *s, size_t at);
+size_t reset_len(const char *s, int back);
+size_t body_len(const char *s);
+size_t wide_len(const char *s, unsigned from);
+size_t grown_size_len(const char *s, size_t from);
+size_t far_len(const char *s);
+size_t deref_idx_len(const char *s);
+long sum_addr_dec(const unsigned char *p, size_t n, int use_table);
+long sum_addr_idx(const unsigned char *p, size_t n, int use_table);
+long sum_addr_end(const unsigned char *p, size_t n, int use_table);
+long sum_addr_alias(const unsigned char *p, size_t n, int use_table);
+void clear_addr(unsigned char *dst, size_t n, int own);
+size_t len_addr(const char *s, int fixed);
+long sum_other_addr(const unsigned char *p, size_t n, int use_table);
+long sum_item_addr(const unsigned char *p, size_t n);
+size_t len_other_addr(const char *s, int fixed);
+#endif
+"#;
+
+/// Argus's cscan3 on PR #102's last review (issue #114) beside the
+/// closest shapes that stay: NUL loops whose first item may lie before
+/// the pointer, and pointers bound again through their address.
+const GAPS_C: &str = r#"#include <string.h>
+#include "gaps.h"
+
+size_t prev_len(const char *q)
+{
+    size_t k = 0;
+    while (q[-1]) {
+        q++;
+        k++;
+    }
+    return k;
+}
+
+size_t next_len(const char *q)
+{
+    size_t k = 0;
+    while (q[1]) {
+        q++;
+        k++;
+    }
+    return k;
+}
+
+size_t from_len(const char *s, int from)
+{
+    int i = from;
+    while (s[i])
+        i++;
+    return (size_t)i;
+}
+
+size_t from_len_for(const char *s, int from)
+{
+    size_t k = 0;
+    for (int i = from; s[i]; i++)
+        k++;
+    return k;
+}
+
+size_t neg_len(const char *s)
+{
+    long i = -2;
+    size_t k = 0;
+    while (s[i]) {
+        i++;
+        k++;
+    }
+    return k;
+}
+
+size_t wrapped_len(const char *s, int from)
+{
+    size_t i = from;
+    while (s[i])
+        i++;
+    return i;
+}
+
+size_t cast_len(const char *s, int at)
+{
+    size_t k = 0;
+    while (s[(size_t)at]) {
+        at++;
+        k++;
+    }
+    return k;
+}
+
+size_t lowered_len(const char *s, int back)
+{
+    int i = 0;
+    i -= back;
+    while (s[i])
+        i++;
+    return (size_t)i;
+}
+
+static void rewind_to(int *i, int back)
+{
+    *i = -back;
+}
+
+size_t taken_len(const char *s, int back)
+{
+    int i = 0;
+    rewind_to(&i, back);
+    while (s[i])
+        i++;
+    return (size_t)i;
+}
+
+size_t added_len(const char *s, int back)
+{
+    int i = 0;
+    i += back;
+    while (s[i])
+        i++;
+    return (size_t)i;
+}
+
+size_t dec_len(const char *s)
+{
+    int i = 1;
+    i--;
+    while (s[i])
+        i++;
+    return (size_t)i;
+}
+
+static int g_at;
+
+size_t global_len(const char *s)
+{
+    g_at = 0;
+    while (s[g_at])
+        g_at++;
+    return (size_t)g_at;
+}
+
+size_t static_len(const char *s)
+{
+    static int at;
+    at = 0;
+    while (s[at])
+        at++;
+    return (size_t)at;
+}
+
+size_t explicit_len(const char *s, int from)
+{
+    size_t i = (size_t)from;
+    while (s[i])
+        i++;
+    return i;
+}
+
+size_t narrowed_len(const char *s, unsigned from)
+{
+    int i = from;
+    while (s[i])
+        i++;
+    return (size_t)i;
+}
+
+size_t grown_len(const char *s, unsigned from)
+{
+    int i = 0;
+    i += from;
+    while (s[i])
+        i++;
+    return (size_t)i;
+}
+
+size_t signed_cast_len(const char *s, size_t at)
+{
+    while (s[(int)at])
+        at++;
+    return at;
+}
+
+size_t at_len(const char *s, int at)
+{
+    while (s[at])
+        at++;
+    return (size_t)at;
+}
+
+size_t mixed_len(const char *s, int from)
+{
+    int i = 0;
+    if (from < 0)
+        i = from;
+    while (s[i])
+        i++;
+    return (size_t)i;
+}
+
+size_t big_len(const char *s)
+{
+    signed char i = 200;
+    while (s[i])
+        i++;
+    return (size_t)i;
+}
+
+size_t deref_next_len(const char *q)
+{
+    size_t k = 0;
+    while (*(q + 1)) {
+        q++;
+        k++;
+    }
+    return k;
+}
+
+size_t idx_len(const char *s)
+{
+    size_t k = 0;
+    for (int i = 0; s[i]; i++)
+        k++;
+    return k;
+}
+
+size_t while_len(const char *s)
+{
+    int i = 0;
+    while (s[i])
+        i++;
+    return (size_t)i;
+}
+
+size_t late_len(const char *s)
+{
+    int i;
+    size_t k = 0;
+    for (i = 0; s[i] != '\0'; i++)
+        k++;
+    return k;
+}
+
+size_t zero_len(const char *q)
+{
+    size_t k = 0;
+    while (q[0]) {
+        q++;
+        k++;
+    }
+    return k;
+}
+
+size_t size_len(const char *s, size_t from)
+{
+    size_t i = from;
+    while (s[i])
+        i++;
+    return i;
+}
+
+size_t param_len(const char *s, size_t at)
+{
+    size_t k = 0;
+    while (s[at]) {
+        at++;
+        k++;
+    }
+    return k;
+}
+
+size_t reset_len(const char *s, int back)
+{
+    int i = -back;
+    size_t k = 0;
+    if (i < 0 && s[0] == ' ')
+        k++;
+    for (i = 0; s[i]; i++)
+        k++;
+    return k;
+}
+
+size_t body_len(const char *s)
+{
+    int i = 0;
+    i += 2;
+    while (s[i])
+        i++;
+    return (size_t)i - 2;
+}
+
+size_t wide_len(const char *s, unsigned from)
+{
+    size_t i = from;
+    while (s[i])
+        i++;
+    return i;
+}
+
+size_t grown_size_len(const char *s, size_t from)
+{
+    size_t i = 0;
+    i += from;
+    while (s[i])
+        i++;
+    return i;
+}
+
+size_t far_len(const char *s)
+{
+    int i = 300;
+    while (s[i])
+        i++;
+    return (size_t)i;
+}
+
+size_t deref_idx_len(const char *s)
+{
+    size_t k = 0;
+    for (int i = 0; *(s + i); i++)
+        k++;
+    return k;
+}
+
+static const unsigned char TABLE3[3] = {1, 2, 3};
+
+long sum_addr_dec(const unsigned char *p, size_t n, int use_table)
+{
+    const unsigned char **pp = &p;
+    long s = 0;
+    if (use_table)
+        *pp = TABLE3;
+    while (n--)
+        s += *p++;
+    return s;
+}
+
+long sum_addr_idx(const unsigned char *p, size_t n, int use_table)
+{
+    const unsigned char **pp = &p;
+    long s = 0;
+    if (use_table)
+        *pp = TABLE3;
+    for (size_t i = 0; i < n; i++)
+        s += p[i];
+    return s;
+}
+
+long sum_addr_end(const unsigned char *p, size_t n, int use_table)
+{
+    const unsigned char **pp = &p;
+    long s = 0;
+    if (use_table)
+        *pp = TABLE3;
+    for (const unsigned char *end = p + n; p < end; p++)
+        s += *p;
+    return s;
+}
+
+long sum_addr_alias(const unsigned char *p, size_t n, int use_table)
+{
+    const unsigned char *q = p;
+    const unsigned char **pq = &q;
+    long s = 0;
+    if (use_table)
+        *pq = TABLE3;
+    for (size_t i = 0; i < n; i++)
+        s += q[i];
+    return s;
+}
+
+void clear_addr(unsigned char *dst, size_t n, int own)
+{
+    unsigned char scratch[64];
+    unsigned char **pd = &dst;
+    if (own)
+        *pd = scratch;
+    memset(dst, 0, n);
+}
+
+size_t len_addr(const char *s, int fixed)
+{
+    const char **ps = &s;
+    size_t k = 0;
+    if (fixed)
+        *ps = "fixed";
+    while (*s) {
+        s++;
+        k++;
+    }
+    return k;
+}
+
+long sum_other_addr(const unsigned char *p, size_t n, int use_table)
+{
+    const unsigned char *t = TABLE3;
+    const unsigned char **pt = &t;
+    long s = 0;
+    if (use_table)
+        *pt = TABLE3 + 1;
+    s += **pt;
+    for (size_t i = 0; i < n; i++)
+        s += p[i];
+    return s;
+}
+
+long sum_item_addr(const unsigned char *p, size_t n)
+{
+    const unsigned char *first = &p[0];
+    long s = 0;
+    for (size_t i = 0; i < n; i++)
+        s += p[i] ^ *first;
+    return s;
+}
+
+size_t len_other_addr(const char *s, int fixed)
+{
+    const char *t = "fixed";
+    const char **pt = &t;
+    size_t k = 0;
+    if (fixed)
+        *pt = "other";
+    while (*s) {
+        s++;
+        k++;
+    }
+    return k + (size_t)(**pt == 'o');
+}
+"#;
+
+/// Every call is one C allows: `mid` points inside `text`, so the items
+/// before it are the program's own.
+const GAPS_MAIN: &str = r#"#include <stdio.h>
+#include "gaps.h"
+
+/* Never set: the calls under it are for the profile build only. */
+static int never;
+
+int main(void)
+{
+    const char text[] = "ab\0cd";
+    const char *mid = text + 1;
+    const unsigned char bytes[4] = {4, 5, 6, 7};
+    unsigned char out[4] = {9, 9, 9, 9};
+    printf("%zu %zu %zu %zu %zu %zu %zu %zu %zu\n", prev_len(mid), next_len(text), from_len(mid, -1), from_len_for(mid, -1),
+           neg_len(text + 2), wrapped_len(text, 0), cast_len(text, 0), lowered_len(mid, 1), taken_len(mid, 1));
+    printf("%zu %zu %zu %zu\n", added_len(mid, -1), dec_len(mid), global_len(text), static_len(text));
+    printf("%zu %zu %zu %zu %zu %zu\n", explicit_len(text, 0), narrowed_len(text, 0), grown_len(text, 0), signed_cast_len(text, 0),
+           wide_len(text, 1), grown_size_len(text, 1));
+    printf("%zu %zu %zu %zu %zu %zu\n", at_len(text, 0), mixed_len(text, 0), never ? big_len(text) : 0, deref_next_len(text),
+           never ? far_len(text) : 0, deref_idx_len(text));
+    printf("%zu %zu %zu %zu %zu %zu %zu %zu\n", idx_len(text), while_len(text), late_len(text), zero_len(text), size_len(text, 1),
+           param_len(text, 1), reset_len(text, 1), body_len(text));
+    printf("%ld %ld %ld %ld %ld %ld\n", sum_addr_dec(bytes, 4, 0), sum_addr_dec(bytes, 3, 1), sum_addr_idx(bytes, 3, 1),
+           sum_addr_end(bytes, 3, 1), sum_addr_alias(bytes, 3, 1), sum_other_addr(bytes, 4, 1));
+    clear_addr(out, 2, 0);
+    clear_addr(out, 64, 1);
+    printf("%d %d %zu %zu %ld %zu\n", out[0], out[3], len_addr(text, 0), len_addr(text, 1), sum_item_addr(bytes, 4),
+           len_other_addr(text, 1));
+    return 0;
+}
+"#;
+
+fn gaps_sample(dir: &Path) -> PathBuf {
+    probe_sample(
+        dir,
+        "gaps",
+        &[
+            ("gaps.h", GAPS_H),
+            ("gaps.c", GAPS_C),
+            ("main.c", GAPS_MAIN),
+        ],
+    )
+}
+
+/// The functions of `ids` that are not as `want` says, each with its
+/// entry: `want` is whether the function has a `boundary` reason holding
+/// `text`.
+fn boundary_misses(report: &Value, ids: &[&str], text: &str, want: bool) -> Vec<String> {
+    ids.iter()
+        .filter(|id| reason_with(report, &format!("gaps.c:{id}"), "boundary", text) != want)
+        .map(|id| format!("{id}: {}", entry(report, &format!("gaps.c:{id}"))))
+        .collect()
+}
+
+/// A NUL loop is a string's only when its first item is the one the
+/// pointer is at or a later one (issue #114, Argus's cscan3): the bind
+/// reads forward from the pointer to the first NUL, and a loop that starts
+/// before it (`q[-1]`, an index that may be negative at the loop) may end
+/// at a NUL before the pointer, the next NUL lying past the buffer. The
+/// index has to start at zero or above: in the `for` loop's own start, or
+/// in a local every store to which is a value that cannot be negative (a
+/// literal only when its type holds it) and that nothing lowers (`-=`,
+/// `+=` of an `int`, `--`) or takes the address of; a parameter only when
+/// it is unsigned, a global or a `static` local never (their functions
+/// are out for the state as well). A cast does not make a value one that
+/// cannot be negative, in either direction (`(size_t)from`, `int i = from`
+/// for an unsigned `from`). `for (int i = 0; s[i]; i++)` and the like
+/// stay, a `+=` of a literal before the loop too.
+#[test]
+fn a_c_nul_loop_from_before_the_pointer_is_no_string() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = gaps_sample(dir.path());
+    let report = suggest(&sample, dir.path());
+    let missed = boundary_misses(
+        &report,
+        &[
+            "prev_len",
+            "next_len",
+            "from_len",
+            "from_len_for",
+            "neg_len",
+            "wrapped_len",
+            "cast_len",
+            "lowered_len",
+            "taken_len",
+            "added_len",
+            "dec_len",
+            "global_len",
+            "static_len",
+            "explicit_len",
+            "narrowed_len",
+            "grown_len",
+            "signed_cast_len",
+            "at_len",
+            "mixed_len",
+            "big_len",
+            "deref_next_len",
+        ],
+        "char 포인터",
+        true,
+    );
+    assert!(
+        missed.is_empty(),
+        "{} still cross:\n{}",
+        missed.len(),
+        missed.join("\n")
+    );
+    for id in [
+        "idx_len",
+        "while_len",
+        "late_len",
+        "zero_len",
+        "size_len",
+        "param_len",
+        "reset_len",
+        "body_len",
+        "wide_len",
+        "grown_size_len",
+        "far_len",
+        "deref_idx_len",
+    ] {
+        let e = entry(&report, &format!("gaps.c:{id}"));
+        assert_eq!(e["reasons"], json!([]), "{id}: {e}");
+    }
+    let out = rustport().arg("record").arg(&sample).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    for id in ["gaps.c:prev_len", "gaps.c:from_len"] {
+        refused(&sample, dir.path(), id, "char 포인터");
+    }
+}
+
+/// A pointer whose address is taken gives no evidence (issue #114, Argus's
+/// cscan3): a store through the address (`pp = &p; *pp = TABLE3`) binds it
+/// to another buffer without naming it, so the loop that reaches n items
+/// or the NUL may be reading that buffer, and the bind would make an
+/// n-item slice (or a string) of the caller's. The same holds for a local
+/// bound to the parameter, for every kind of evidence (a count-down loop,
+/// an index bound, an end pointer, a `memset` size, a NUL loop). The
+/// address of another variable, or of an item (`&p[0]`), changes nothing.
+#[test]
+fn a_c_pointer_whose_address_is_taken_gives_no_evidence() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = gaps_sample(dir.path());
+    let report = suggest(&sample, dir.path());
+    let mut missed = boundary_misses(
+        &report,
+        &[
+            "sum_addr_dec",
+            "sum_addr_idx",
+            "sum_addr_end",
+            "sum_addr_alias",
+            "clear_addr",
+        ],
+        "매개변수 n을",
+        true,
+    );
+    missed.extend(boundary_misses(&report, &["len_addr"], "char 포인터", true));
+    assert!(
+        missed.is_empty(),
+        "{} still cross:\n{}",
+        missed.len(),
+        missed.join("\n")
+    );
+    for id in ["sum_other_addr", "sum_item_addr", "len_other_addr"] {
+        let e = entry(&report, &format!("gaps.c:{id}"));
+        assert_eq!(e["reasons"], json!([]), "{id}: {e}");
+    }
+    let out = rustport().arg("record").arg(&sample).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    for (id, expect) in [
+        ("gaps.c:sum_addr_dec", "매개변수 n을"),
+        ("gaps.c:len_addr", "char 포인터"),
+    ] {
+        refused(&sample, dir.path(), id, expect);
+    }
+}
+
 /// Functions per file in the shapes below. clang's tree is about 50 KB a
 /// function here, and a file of 2000 is past the C frontend's 48 MB cap
 /// on it (refused, as it should be): the n functions are spread over
@@ -1388,6 +2258,91 @@ fn c_boundaries_of_2000_functions_read_in_time() {
             last.reasons.iter().all(|r| r.code != "boundary"),
             "{:?}",
             last.reasons
+        );
+    });
+}
+
+/// One function of n NUL loops, each walking its own index from zero, and
+/// n locals bound to the second pointer with their address taken; at the
+/// end a loop over the fourth parameter walks an index lowered before it,
+/// and one reads the fifth through a local whose address is taken. About
+/// 16 KB of clang's tree a turn: 2000 stay under the frontend's cap on one
+/// file's tree.
+fn start_shapes(dir: &Path, n: usize) {
+    let mut text = String::from(
+        "#include <stddef.h>\n\nsize_t walk(const char *s, const unsigned char *p, size_t len, const char *t, const unsigned char *u, size_t ulen)\n{\n    size_t k = 0;\n",
+    );
+    for i in 0..n {
+        text.push_str(&format!(
+            "    int i{i} = 0;\n    const unsigned char *b{i} = p;\n    (void)&b{i};\n    while (s[i{i}])\n        i{i}++;\n"
+        ));
+    }
+    text.push_str(
+        "    int back = 0;\n    back--;\n    while (t[back])\n        back++;\n    for (size_t j = 0; j < len; j++)\n        k += p[j];\n    const unsigned char *last = u;\n    (void)&last;\n    for (size_t j = 0; j < ulen; j++)\n        k += last[j];\n    return k;\n}\n",
+    );
+    write(&dir.join("src/starts.c"), &text);
+}
+
+/// Where n indexes start and which of n pointers had their address taken,
+/// read in linear time: the string and the length the body shows stay, the
+/// loop over a lowered index gives no string, and the reads through the
+/// local whose address is taken no length.
+#[test]
+fn c_index_starts_and_addresses_of_2000_read_in_time() {
+    in_linear_time("starts", start_shapes, |dir, _| {
+        let (_, facts, _) =
+            rustport::partial::c::suggest::read_c(dir, Some(rustport::lang::Lang::C), false)
+                .unwrap_or_else(|e| panic!("{e:?}"));
+        let walk = &facts.functions[0];
+        assert_eq!(walk.name, "walk");
+        assert!(walk.params[0].string, "{:?}", walk.params);
+        assert!(walk.params[1].length, "{:?}", walk.params);
+        assert!(!walk.params[3].string, "{:?}", walk.params);
+        assert!(!walk.params[4].length, "{:?}", walk.params);
+    });
+}
+
+/// n functions over files of [`PER_FILE`], each printing through a format
+/// of several conversions, beside a table of two formats at file scope.
+/// Nothing reads `errno` but the `%m` in the last table of the last file.
+fn format_shapes(dir: &Path, n: usize) {
+    for k in 0..n.div_ceil(PER_FILE) {
+        let mut text = String::from("#include <math.h>\n#include <stdio.h>\n\n");
+        if k == 0 {
+            text.push_str("double root(double x)\n{\n    return sqrt(x);\n}\n\n");
+        }
+        for i in k * PER_FILE..((k + 1) * PER_FILE).min(n) {
+            let second = if i + 1 == n {
+                "why: %m\\n"
+            } else {
+                "%s: %zu items\\n"
+            };
+            text.push_str(&format!(
+                "static const char *const T{i}[] = {{\"t{i}: %d of %5.2f%%\\n\", \"{second}\"}};\n\nvoid r{i}(int v, double x)\n{{\n    fprintf(stderr, \"r{i}: %-8s %ld%% done, %5.1f left (%d)\\n\", T{i}[0], (long)v, x, v);\n}}\n\n"
+            ));
+        }
+        write(&dir.join(format!("src/formats{k}.c")), &text);
+    }
+}
+
+/// The formats of 2000 functions and 2000 tables read in linear time, the
+/// one `%m` among them found: the function calling `sqrt` stays in C.
+#[test]
+fn c_formats_of_2000_functions_read_in_time() {
+    in_linear_time("formats", format_shapes, |dir, n| {
+        let (input, facts, skeleton) =
+            rustport::partial::c::suggest::read_c(dir, Some(rustport::lang::Lang::C), false)
+                .unwrap_or_else(|e| panic!("{e:?}"));
+        assert_eq!(facts.functions.len(), n + 1);
+        let analysis =
+            rustport::partial::c::suggest::analyze(&input.program, &facts, &skeleton, None);
+        let root = analysis.get("formats0.c:root").expect("root");
+        assert!(
+            root.reasons
+                .iter()
+                .any(|r| r.code == "io" && r.detail.contains("errno")),
+            "{:?}",
+            root.reasons
         );
     });
 }

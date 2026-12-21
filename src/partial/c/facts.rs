@@ -4,8 +4,9 @@
 //! it is (file, byte range, the name's offset) for the linking code, the
 //! project functions it calls or names, the other functions it calls by
 //! name, the mutable global and `static` state it names, whether a `FILE`
-//! appears, and what the safety score counts (pointer arithmetic, reads
-//! and writes through pointers, buffer copies, memory management).
+//! appears, whether a string literal in it prints `errno` (`%m`), and what
+//! the safety score counts (pointer arithmetic, reads and writes through
+//! pointers, buffer copies, memory management).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -25,6 +26,9 @@ pub struct CFacts {
     /// (its own and those of project headers it includes), by id: the
     /// profile build registers each of them in that unit.
     pub units: Vec<UnitFunctions>,
+    /// The files with a string literal outside any function (a variable's
+    /// initializer) that holds a `%m` conversion ([`prints_errno`]).
+    pub errno_formats: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -68,6 +72,10 @@ pub struct CFunction {
     pub statics: BTreeSet<String>,
     /// A `FILE` type appears in it.
     pub file_type: bool,
+    /// A string literal in it holds a `%m` conversion ([`prints_errno`]),
+    /// other than one handed straight to a function that reads `%m`
+    /// another way ([`OTHER_FORMATS`]).
+    pub errno_format: bool,
     pub safety: SafetyCounts,
     pub loop_depth: u32,
     /// A pointer parameter's next is its length when a project function
@@ -164,6 +172,17 @@ pub fn facts(units: &[Unit], sources: &BTreeMap<String, String>, c_files: &[Stri
                 && let (Some(id), Some(name)) = (node_id(node), clang::name(node))
             {
                 globals.insert(id, (name, !const_object(type_text(node))));
+            }
+        }
+        // A format kept outside the functions (`static const char *const
+        // MESSAGES[] = {.., "%s: %m\n"}`): each variable's initializer is
+        // walked once per unit that holds it, until its file is known.
+        for (file, node) in &unit.decls {
+            if clang::kind(node) == "VarDecl"
+                && !out.errno_formats.contains(file)
+                && holds_errno_format(node)
+            {
+                out.errno_formats.insert(file.clone());
             }
         }
         let mut here = UnitFunctions {
@@ -536,7 +555,8 @@ pub const ERRNO_SETTING: &[&str] = &[
 /// Windows C runtimes) and the functions that print it. Any of them
 /// anywhere counts: a program that learns of a failure from a return
 /// value (a NaN, `LONG_MAX`) and then prints `strerror(errno)` reads what
-/// that very call left, without storing to `errno` first.
+/// that very call left, without storing to `errno` first. A `%m` in a
+/// format prints it with none of these names ([`prints_errno`]).
 pub const ERRNO_READERS: &[&str] = &[
     "__errno_location",
     "__error",
@@ -549,6 +569,105 @@ pub const ERRNO_READERS: &[&str] = &[
     "warn",
     "vwarn",
 ];
+
+/// Functions whose format gives `%m` another meaning: the month of the
+/// time functions, an allocated string (`%ms`) of the scanning ones. A
+/// string literal handed straight to one of them does not print `errno`.
+pub const OTHER_FORMATS: &[&str] = &[
+    "strftime",
+    "strftime_l",
+    "wcsftime",
+    "wcsftime_l",
+    "strptime",
+    "strptime_l",
+    "scanf",
+    "fscanf",
+    "sscanf",
+    "vscanf",
+    "vfscanf",
+    "vsscanf",
+    "wscanf",
+    "fwscanf",
+    "swscanf",
+    "__isoc99_scanf",
+    "__isoc99_fscanf",
+    "__isoc99_sscanf",
+    "__isoc99_vscanf",
+    "__isoc99_vfscanf",
+    "__isoc99_vsscanf",
+    "__isoc23_scanf",
+    "__isoc23_fscanf",
+    "__isoc23_sscanf",
+    "__isoc23_vscanf",
+    "__isoc23_vfscanf",
+    "__isoc23_vsscanf",
+];
+
+/// A format that prints `errno`: a `%m` conversion, which glibc and musl
+/// print as `strerror(errno)` in `printf`, `syslog` and their kin, read
+/// from a string literal as clang prints it. After the `%`, flags, a
+/// width, a precision and length modifiers may come before the `m`
+/// (`%-20m`, `%#m`); `%%` is a percent sign. Every string literal of a
+/// program is read as a format: one kept in a variable or handed to the
+/// program's own wrapper reaches `printf` unseen.
+pub fn prints_errno(literal: &str) -> bool {
+    let bytes = literal.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'%' {
+            i += 1;
+            continue;
+        }
+        i += 1;
+        while bytes
+            .get(i)
+            .is_some_and(|b| b.is_ascii_digit() || b"-+ #'*.$IhlLqjzt".contains(b))
+        {
+            i += 1;
+        }
+        match bytes.get(i) {
+            Some(b'm') => return true,
+            Some(_) => i += 1,
+            None => {}
+        }
+    }
+    false
+}
+
+/// The text of a string literal as clang prints it (quoted, escapes kept).
+fn literal_text(node: &Value) -> Option<&str> {
+    (clang::kind(node) == "StringLiteral")
+        .then(|| node.get("value").and_then(Value::as_str))
+        .flatten()
+}
+
+/// A string literal under `root` holds a `%m` conversion: one walk with
+/// an explicit stack.
+fn holds_errno_format(root: &Value) -> bool {
+    let mut stack = vec![root];
+    while let Some(n) = stack.pop() {
+        if literal_text(n).is_some_and(prints_errno) {
+            return true;
+        }
+        stack.extend(clang::children(n));
+    }
+    false
+}
+
+/// The function a call names (`f(..)`, `(f)(..)`).
+fn callee(call: &[Value]) -> Option<&str> {
+    let mut e = call.first()?;
+    for _ in 0..uses::MAX_EXPR_NODES {
+        if !matches!(clang::kind(e), "ParenExpr" | "ImplicitCastExpr") {
+            break;
+        }
+        e = clang::children(e).first()?;
+    }
+    e.get("referencedDecl")
+        .filter(|t| clang::kind(t) == "FunctionDecl")
+        .and_then(|t| t.get("name"))
+        .and_then(Value::as_str)
+}
 
 /// Functions whose result changes from run to run or with the locale.
 pub const NONDETERMINISTIC_FUNCTIONS: &[&str] = &[
@@ -687,6 +806,7 @@ fn function(
         globals: BTreeSet::new(),
         statics: BTreeSet::new(),
         file_type: mentions_file(plain_type(node)) || mentions_file(type_text(node)),
+        errno_format: false,
         safety: SafetyCounts::default(),
         loop_depth: 0,
         length_if: Vec::new(),
@@ -694,12 +814,15 @@ fn function(
     let mut calls: BTreeSet<String> = BTreeSet::new();
     let mut statics: BTreeSet<&str> = BTreeSet::new();
     let mut param_uses = Uses::new(defined);
-    let mut stack: Vec<(&Value, u32)> = clang::children(node)
+    // (node, loop depth, a literal here is another function's format:
+    // an argument of one of `OTHER_FORMATS`, through parentheses, casts
+    // and `?:`)
+    let mut stack: Vec<(&Value, u32, bool)> = clang::children(node)
         .iter()
         .filter(|c| clang::kind(c) == "CompoundStmt")
-        .map(|c| (c, 0))
+        .map(|c| (c, 0, false))
         .collect();
-    while let Some((n, depth)) = stack.pop() {
+    while let Some((n, depth, other_format)) = stack.pop() {
         param_uses.visit(n);
         let kind = clang::kind(n);
         if mentions_file(plain_type(n)) {
@@ -800,6 +923,9 @@ fn function(
             "MemberExpr" if n.get("isArrow").and_then(Value::as_bool) == Some(true) => {
                 f.safety.pointer_access += 1;
             }
+            "StringLiteral" if !other_format && literal_text(n).is_some_and(prints_errno) => {
+                f.errno_format = true;
+            }
             _ => {}
         }
         let inner = if matches!(kind, "ForStmt" | "WhileStmt" | "DoStmt") {
@@ -808,8 +934,15 @@ fn function(
             depth
         };
         f.loop_depth = f.loop_depth.max(inner);
+        let other_format = match kind {
+            "CallExpr" => callee(children).is_some_and(|name| OTHER_FORMATS.contains(&name)),
+            "ParenExpr" | "ImplicitCastExpr" | "CStyleCastExpr" | "ConditionalOperator" => {
+                other_format
+            }
+            _ => false,
+        };
         for child in children.iter().rev() {
-            stack.push((child, inner));
+            stack.push((child, inner, other_format));
         }
     }
     f.calls = calls.into_iter().collect();
@@ -881,6 +1014,40 @@ mod tests {
             "int *",
         ] {
             assert!(!const_object(ty), "{ty}");
+        }
+    }
+
+    #[test]
+    fn a_format_prints_errno_at_a_percent_m() {
+        for literal in [
+            r#""%m""#,
+            r#""root: %m\n""#,
+            r#""%s: %m""#,
+            r#""%-20m|""#,
+            r#""%#m""#,
+            r#""%5.3m""#,
+            r#""%*m""#,
+            r#""%1$m""#,
+            r#""%lm""#,
+            r#""100%%%m""#,
+            r#""100% m""#,
+            r#"L"wide: %m""#,
+        ] {
+            assert!(prints_errno(literal), "{literal}");
+        }
+        for literal in [
+            r#""""#,
+            r#""m""#,
+            r#""%""#,
+            r#""%%m""#,
+            r#""100%%m\n""#,
+            r#""%d%% m""#,
+            r#""%d m""#,
+            r#""%s: %zu items, %5.1f%% more""#,
+            r#""%lu ms""#,
+            r#""%\nm""#,
+        ] {
+            assert!(!prints_errno(literal), "{literal}");
         }
     }
 
