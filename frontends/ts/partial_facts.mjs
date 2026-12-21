@@ -1555,6 +1555,12 @@ function handsBackReceiver(e) {
 // such a node no longer depend on the write, so each node is walked once
 // however many writes share it (`a.slice()[0].xs.pop()!.xs.pop()!..`).
 const insideRoots = new Map();
+// The same for a walk still on the value itself that is no owner's (the
+// receiver of a writing call: `a.slice().reverse().reverse()..`, where
+// every `reverse` writes the chain before it): from such a node the walk
+// depends on nothing but the node either (PR #109's first review, Momus's
+// item 5: a chain's cost grew with the square of its length).
+const valueRoots = new Map();
 
 /** The identifier a written chain starts from, through the standard
  * container methods that hand out a part of their receiver
@@ -1567,6 +1573,7 @@ function writeRoot(expression, owner) {
   let e = expression;
   let parts = 0;
   const passed = [];
+  const passedValue = [];
   let found;
   for (;;) {
     if (insideElement(parts, owner)) {
@@ -1576,6 +1583,10 @@ function writeRoot(expression, owner) {
         break;
       }
       passed.push([e, parts]);
+    } else if (!owner && parts === 0) {
+      found = valueRoots.get(e);
+      if (found) break;
+      passedValue.push(e);
     }
     if (ts.isPropertyAccessExpression(e) || ts.isElementAccessExpression(e)) {
       parts += 1;
@@ -1597,6 +1608,7 @@ function writeRoot(expression, owner) {
     }
   }
   for (const [node, at] of passed) insideRoots.set(node, { root: found.root, parts: found.parts - at });
+  for (const node of passedValue) valueRoots.set(node, found);
   return found;
 }
 
@@ -1807,6 +1819,16 @@ function factsOf(entry) {
   };
   // A written target whose either-side walk was cut (`eitherSideRoots`).
   let cutWrite = false;
+  // What the name a written chain starts from is, once per name: resolving
+  // it climbs from the name to its scope, through every link of the chain
+  // around it, and every writing link of `a.reverse().reverse()..` ends at
+  // the same `a`.
+  const rootKinds = new Map();
+  const rootKind = (identifier) => {
+    let k = rootKinds.get(identifier);
+    if (!k) rootKinds.set(identifier, (k = kindOf(identifier)));
+    return k;
+  };
   const handedTo = new Set(); // "state id\0function id"
   const holdInto = (decl, part, from) => {
     let h = held.get(decl);
@@ -1836,7 +1858,7 @@ function factsOf(entry) {
       // judged by its use (a `?:` result is a write already).
       const { roots, cut } = eitherSideRoots(target, owner);
       for (const { root: x, parts: p } of roots) {
-        const k = kindOf(x);
+        const k = rootKind(x);
         if ((k.kind === "local" || k.kind === "param") && k.decl) noteWrite(k.decl, p, owner);
       }
       // Sides left unread (`cut`): which name is written is not known, so
@@ -1850,7 +1872,7 @@ function factsOf(entry) {
       }
       return;
     }
-    const k = kindOf(r);
+    const k = rootKind(r);
     if (k.kind === "param" && paramDecls.has(k.decl)) mutatedParams.add(k.decl.name.text);
     else if (k.kind === "state") writesState.add(k.id);
     if ((k.kind === "local" || k.kind === "param") && k.decl) noteWrite(k.decl, parts, owner);

@@ -3709,6 +3709,66 @@ fn ts_facts_of_2000_writes_through_sorted_copies_read_in_time() {
     );
 }
 
+/// Chains of calls handing back their receiver (issue #107), `links` calls
+/// in chains of `length`: one function per chain, in turn after a copy
+/// (`a.slice().reverse()..[0].n = 1`) and on the parameter itself
+/// (`a.reverse()..[0].n = 1`). Every `reverse` writes the chain before it,
+/// a walk back through every earlier link to the copy or to `a`.
+fn chain_length_shapes(src: &Path, links: usize, length: usize) {
+    write(&src.join("package.json"), "{\"type\": \"module\"}\n");
+    let mut text = String::from("type Box = { n: number; xs: Box[] };\n");
+    for c in 0..links / length {
+        text.push_str(&format!(
+            "export function chain{c}(a: Box[]): number {{\n  a{}{}[0].n = 1;\n  return 0;\n}}\n",
+            if c % 2 == 0 { ".slice()" } else { "" },
+            ".reverse()".repeat(length)
+        ));
+    }
+    write(&src.join("core.ts"), &text);
+}
+
+/// The facts of `chain_length_shapes`, 60,000 links in chains of 20 and of
+/// 600 (a chain of 1000 overflows the stack in TypeScript's own binder,
+/// whatever this script does; 800 is still read), in time that
+/// does not grow with the chain: the long chains within three times the
+/// short ones plus a second, with every function changing what it was
+/// handed (PR #109's first review, Momus's item 5: `n` in the test above
+/// only adds functions, its chains stay 100 long). Each link walked back
+/// through the whole chain before it and resolved the name at its start
+/// anew: 13.9 s against 1.1 s before the walks on the value itself and the
+/// kind of the root were remembered, 1.2 s against 0.7 s with both, about
+/// 7.5 s against 0.9 s with either one alone.
+#[test]
+fn ts_facts_of_longer_written_chains_read_in_time() {
+    let links = 60_000usize;
+    let mut took = Vec::new();
+    for length in [20usize, 600] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        chain_length_shapes(&src, links, length);
+        let mut fastest = f64::MAX;
+        for _ in 0..2 {
+            let started = Instant::now();
+            let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+            let elapsed = started.elapsed().as_secs_f64();
+            assert!(elapsed < 60.0, "length={length}: {elapsed:.2}s");
+            let functions = &facts.facts.functions;
+            assert_eq!(functions.len(), links / length, "length={length}");
+            for f in functions {
+                assert_eq!(f.mutated_params, ["a"], "length={length}: {}", f.id);
+            }
+            fastest = fastest.min(elapsed);
+        }
+        took.push(fastest);
+    }
+    assert!(
+        took[1] < 3.0 * took[0] + 1.0,
+        "chains of 20 {:.2}s, chains of 600 {:.2}s",
+        took[0],
+        took[1]
+    );
+}
+
 /// Copy methods a project may replace (issue #107), n of each: classes
 /// that are no arrays declaring `slice` and `map` (each one checker call)
 /// and assigning `map` on their prototype (another), one `Array` subclass
