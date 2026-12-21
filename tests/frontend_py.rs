@@ -949,6 +949,249 @@ fn class_body_comprehension_and_alias_lookups_of_2000_read_in_time() {
     }
 }
 
+/// Issue #89 item 1: a store to a class's attribute through a name given
+/// an object's class stops like the direct store does: `cls = type(self)`
+/// then `cls.count += 1`, `k = self.__class__` then a name assigned `k`,
+/// `del k.count`, an annotated assignment read by an inner function, and a
+/// file that names no project class. The class attribute was a constant
+/// keeping its first value. Not the class: a name given a new object of
+/// that class (`type(obj)()`), a name assigned something else, a name
+/// given the class and only read, and `self.count = ..`. The direct store
+/// `type(c).count = 3` keeps its result. A file that names no project
+/// module or class is read on for these names only: the `cls` store of a
+/// class made inside a function, which it did not list before, it still
+/// does not.
+#[test]
+fn class_attribute_stores_through_a_name_given_the_objects_class_stop() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("helper.py"),
+        r#"def reset(obj):
+    kind = type(obj)
+    kind.MODE = 0
+
+
+def rename(obj):
+    made = type(obj)()
+    made.MODE = 1
+    kind = obj
+    kind.MODE = 2
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("nested.py"),
+        r#"def make() -> type:
+    class Inner:
+        count = 0
+
+        @classmethod
+        def bump(cls) -> None:
+            cls.count += 1
+
+    return Inner
+
+
+def reset(obj: object) -> None:
+    kind = type(obj)
+    kind.MODE = 0
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("main.py"),
+        r#"class Local:
+    count = 0
+
+    def bump3(self) -> None:
+        cls = type(self)
+        cls.count += 1
+
+    def bump4(self) -> None:
+        k = self.__class__
+        again = k
+        again.count += 1
+        del k.count
+
+    def bump5(self) -> None:
+        kept: type = type(self)
+
+        def inner() -> None:
+            kept.count += 1
+
+        inner()
+
+    def reads(self) -> str:
+        cls = type(self)
+        name = cls.__name__
+        self.count = 2
+        other = self
+        other.count = 3
+        return name
+
+
+def direct(c: Local) -> None:
+    type(c).count = 3
+"#,
+    )
+    .unwrap();
+    let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+    let through = "class attribute set through type(..) or __class__ (the rules make class attributes constants)";
+    let mut stops: Vec<(&str, u32, &str)> = program
+        .unsupported
+        .iter()
+        .filter(|u| u.construct.starts_with("class attribute set"))
+        .map(|u| (u.file.as_str(), u.line, u.construct.as_str()))
+        .collect();
+    stops.sort_unstable();
+    assert_eq!(
+        stops,
+        [
+            ("helper.py", 3, through),
+            ("main.py", 6, through),
+            ("main.py", 11, through),
+            ("main.py", 12, through),
+            ("main.py", 18, through),
+            ("main.py", 32, through),
+            ("nested.py", 14, through),
+        ]
+    );
+}
+
+/// Issue #89 item 2: a name is a class by where it is assigned one, not by
+/// which assignment reaches the store. `made = Config; made = made();
+/// made.MODE = 8` stops though `made` is an object there (the safe side:
+/// a conversion that would have been right is not made), and so does a
+/// store written before the assignment of the class in the same function.
+/// The same holds for a name given an object's class (item 1). A name
+/// only ever assigned an object (`made = Config()`, `k = type(self)()`) is
+/// not the class.
+#[test]
+fn class_aliases_go_by_assignment_not_by_flow() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("klass.py"), "class Config:\n    MODE = 0\n").unwrap();
+    fs::write(
+        dir.path().join("main.py"),
+        r#"from klass import Config
+
+
+def rebound() -> None:
+    made = Config
+    made = made()
+    made.MODE = 8
+
+
+def instance() -> None:
+    made = Config()
+    made.MODE = 8
+
+
+def before(other: object) -> None:
+    held = other
+    held.MODE = 9
+    held = Config
+
+
+class Local:
+    count = 0
+
+    def rebound(self) -> None:
+        k = type(self)
+        k = k()
+        k.count = 1
+
+    def instance(self) -> None:
+        k = type(self)()
+        k.count = 1
+
+    def before(self, other: object) -> None:
+        k = other
+        k.count = 1
+        k = type(self)
+"#,
+    )
+    .unwrap();
+    let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+    let class_store =
+        "class attribute set outside its class body (the rules make class attributes constants)";
+    let through = "class attribute set through type(..) or __class__ (the rules make class attributes constants)";
+    let mut stops: Vec<(&str, u32, &str)> = program
+        .unsupported
+        .iter()
+        .filter(|u| u.construct.starts_with("class attribute set"))
+        .map(|u| (u.file.as_str(), u.line, u.construct.as_str()))
+        .collect();
+    stops.sort_unstable();
+    assert_eq!(
+        stops,
+        [
+            ("main.py", 7, class_store),
+            ("main.py", 17, class_store),
+            ("main.py", 27, through),
+            ("main.py", 35, through),
+        ]
+    );
+}
+
+/// Issue #89: following names given an object's class costs their number.
+/// Two shapes in a file that names no project class (it was not read
+/// further before): a chain of n names from `a0 = type(self)` written in
+/// reverse order with a store through each, and n functions each with
+/// `k = type(obj)` and a store through `k`. Every store is listed once.
+/// n=2000 and 4000, each run twice keeping the faster: twice the names
+/// take under three times as long plus a second (measured: about 2x).
+/// That refuses a walk of the file at each store. It does not refuse a
+/// scan of the names at each store, which is too cheap to tell from a
+/// busy machine at these sizes.
+#[test]
+fn object_class_alias_lookups_cost_their_number() {
+    for shape in ["chain", "functions"] {
+        let mut took = Vec::new();
+        for n in [2000usize, 4000] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut main = String::new();
+            if shape == "chain" {
+                main.push_str("class T:\n    def f(self) -> None:\n");
+                for i in (1..n).rev() {
+                    main.push_str(&format!("        a{i} = a{}\n", i - 1));
+                }
+                main.push_str("        a0 = type(self)\n");
+                for i in 0..n {
+                    main.push_str(&format!("        a{i}.count = {i}\n"));
+                }
+            } else {
+                for i in 0..n {
+                    main.push_str(&format!(
+                        "def f{i}(obj: object) -> None:\n    k = type(obj)\n    k.count = {i}\n\n\n"
+                    ));
+                }
+            }
+            fs::write(dir.path().join("main.py"), main).unwrap();
+            let mut fastest = f64::MAX;
+            for _ in 0..2 {
+                let started = std::time::Instant::now();
+                let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+                let elapsed = started.elapsed();
+                assert!(elapsed.as_secs() < 60, "{shape} n={n}: {elapsed:?}");
+                let stops = program
+                    .unsupported
+                    .iter()
+                    .filter(|u| u.construct.starts_with("class attribute set through"))
+                    .count();
+                assert_eq!(stops, n, "{shape} n={n}");
+                fastest = fastest.min(elapsed.as_secs_f64());
+            }
+            took.push(fastest);
+        }
+        assert!(
+            took[1] < 3.0 * took[0] + 1.0,
+            "{shape}: n=2000 {:.2}s, n=4000 {:.2}s",
+            took[0],
+            took[1]
+        );
+    }
+}
+
 /// Issue #83 (Momus's review of PR #81): two top-level module imports
 /// that bind one name (`import app` and `import app.klass` both bind
 /// `app`) stop: their two `use .. as app;` lines would not compile
