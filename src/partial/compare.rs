@@ -313,7 +313,8 @@ pub(crate) fn build_with(
     };
     // An earlier library under this name must not pass for this build's.
     // Removed as soon as the folder is ours, through no link, and a
-    // removal that fails stops the build.
+    // removal that fails stops the build. Done again right before
+    // `cargo build`, for a `release` that became a link since.
     if !check {
         commands::remove_built(&target, template.library)?;
     }
@@ -429,6 +430,9 @@ pub(crate) fn build_with(
         }
     }
     let library = target.join("release").join(template.library);
+    if !check {
+        commands::remove_built(&target, template.library)?;
+    }
     commands::cargo_step(&spec, if check { "cargo check" } else { "cargo build" })?;
     if !check && !library.is_file() {
         return Err(Error::failed(format!(

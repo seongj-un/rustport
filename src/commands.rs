@@ -660,7 +660,8 @@ impl PreparedBuild {
         // given the folder: this removal goes through no link, so a
         // `release` that became a link since `prepare_target_dir` looked
         // stops the build here, and `cargo clean` below, which would
-        // follow it, does not run.
+        // follow it, does not run. Done again right before `cargo build`,
+        // for a `release` that became a link while `cargo clean` ran.
         remove_built(&target, bin)?;
         if target_tmp.is_none() {
             let mut args: Vec<OsString> =
@@ -689,6 +690,7 @@ impl PreparedBuild {
             args.push("--message-format=json".into());
         }
         let spec = cargo_spec(args, &copy, &tmp, confine);
+        remove_built(&target, bin)?;
         let path = target.join("release").join(bin);
         let what = if options.check {
             "cargo check"
@@ -1537,11 +1539,14 @@ mod tests {
             Err(failure) => failure,
             Ok(_) => panic!("built through a release folder that is a link"),
         };
+        // The removal's failure, not a failed `cargo clean`, whose message
+        // starts with the same words.
         let message = failure.error.message();
         assert!(
-            message.contains("이전 빌드 결과를 지우지 못했습니다"),
+            message.contains("이전 빌드 결과를 지우지 못했습니다") && message.contains("link"),
             "{message}"
         );
+        assert!(matches!(failure.reason, ErrorReason::SetupFailed));
         let mut left: Vec<OsString> = fs::read_dir(&outside)
             .unwrap()
             .map(|entry| entry.unwrap().file_name())
