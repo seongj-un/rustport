@@ -988,8 +988,10 @@ fn feedback(
     actual: &Observed,
     mismatches: &[Mismatch],
 ) -> CaseFeedback {
-    let stdin = case.stdin.as_ref().map(|path| {
-        let bytes = fsutil::read_capped(path, 1024 * 1024).unwrap_or_default();
+    // Read without following a link, like the copy the case ran with: a
+    // file outside the sample never reaches the prompt.
+    let stdin = case.stdin_rel().ok().flatten().map(|rel| {
+        let bytes = fsutil::read_capped_below(&case.dir, &rel, 1024 * 1024).unwrap_or_default();
         clip(&String::from_utf8_lossy(&bytes), FEEDBACK_STDIN_CHARS)
     });
     let input_files = fsutil::read_tree(&case.input_dir(), TREE_LIMITS)
@@ -1433,6 +1435,37 @@ mod tests {
             error: Error::failed("cargo check이(가) 끝나지 않았습니다"),
             messages: messages.as_bytes().to_vec(),
         }
+    }
+
+    /// The stdin excerpt of the prompt is read without following a link.
+    #[test]
+    fn the_stdin_excerpt_follows_no_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("case");
+        std::fs::create_dir_all(dir.join("d")).unwrap();
+        std::fs::create_dir_all(tmp.path().join("out")).unwrap();
+        std::fs::write(dir.join("d/in.txt"), "hello\n").unwrap();
+        std::fs::write(tmp.path().join("out/in.txt"), "SECRET\n").unwrap();
+        let case = Case {
+            name: "t".into(),
+            dir: dir.clone(),
+            args: Vec::new(),
+            stdin: Some(dir.join("d/in.txt")),
+            env: std::collections::BTreeMap::new(),
+            stderr: crate::sample::StderrMode::Exact,
+            timeout: std::time::Duration::from_secs(1),
+        };
+        let seen = Observed::default();
+        assert_eq!(
+            feedback(&case, &seen, &seen, &[]).stdin.as_deref(),
+            Some("hello\n")
+        );
+        std::fs::rename(dir.join("d"), dir.join("d-real")).unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("out"), dir.join("d")).unwrap();
+        assert_eq!(
+            feedback(&case, &seen, &seen, &[]).stdin.as_deref(),
+            Some("")
+        );
     }
 
     #[test]

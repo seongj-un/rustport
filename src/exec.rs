@@ -755,11 +755,21 @@ fn run_case_in(
     // allows that only for this file, read only (the case folder, with
     // `expected/`, stays out of reach). It is copied before the rules are
     // made: they skip paths that do not exist.
-    let stdin = match &case.stdin {
-        Some(path) => {
+    // The case was checked when it was loaded, but the copy happens out
+    // here, unconfined: the file is opened again without following a link
+    // (a folder of the case swapped for one since then is refused).
+    let copy_failed =
+        |e: io::Error| CaseError::Setup(format!("stdin 파일을 복사하지 못했습니다: {e}"));
+    let stdin = match case.stdin_rel().map_err(copy_failed)? {
+        Some(rel) => {
             let copy = root.join("stdin");
-            fs::copy(path, &copy)
-                .map_err(|e| CaseError::Setup(format!("stdin 파일을 복사하지 못했습니다: {e}")))?;
+            let mut from = fsutil::open_below(&case.dir, &rel).map_err(copy_failed)?;
+            let mut to = File::options()
+                .write(true)
+                .create_new(true)
+                .open(&copy)
+                .map_err(copy_failed)?;
+            io::copy(&mut from, &mut to).map_err(copy_failed)?;
             Stdin::File(copy)
         }
         None => Stdin::Null,
@@ -886,6 +896,39 @@ mod tests {
             stderr: StderrMode::Exact,
             timeout: Duration::from_secs(10),
         }
+    }
+
+    /// The stdin file is opened again for every run without following a
+    /// link: a folder of the case that became a link after the case was
+    /// loaded is refused, not read through.
+    #[test]
+    fn a_case_folder_swapped_for_a_link_is_not_read_as_stdin() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("case");
+        fs::create_dir_all(dir.join("d")).unwrap();
+        fs::create_dir_all(tmp.path().join("out")).unwrap();
+        fs::write(dir.join("d/in.txt"), "hello\n").unwrap();
+        fs::write(tmp.path().join("out/in.txt"), "SECRET\n").unwrap();
+        let mut case = case(&dir, &[]);
+        case.stdin = Some(dir.join("d/in.txt"));
+        let argv = vec![OsString::from("/bin/cat")];
+        let (observed, _) = run_case(&argv, &case, &Jail::open()).unwrap();
+        assert_eq!(observed.stdout, b"hello\n");
+
+        fs::rename(dir.join("d"), dir.join("d-real")).unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("out"), dir.join("d")).unwrap();
+        let message = match run_case(&argv, &case, &Jail::open()) {
+            Err(CaseError::Setup(message)) => message,
+            other => panic!("the link was followed: {:?}", other.map(|(o, _)| o.stdout)),
+        };
+        assert!(message.contains("link: "), "{message}");
+
+        // A stdin path outside the case folder is not opened at all.
+        case.stdin = Some(tmp.path().join("out/in.txt"));
+        assert!(matches!(
+            run_case(&argv, &case, &Jail::open()),
+            Err(CaseError::Setup(_))
+        ));
     }
 
     #[test]

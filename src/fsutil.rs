@@ -79,50 +79,96 @@ pub fn read_capped(path: &Path, cap: u64) -> io::Result<Vec<u8>> {
     Ok(buf)
 }
 
-/// Like [`read_capped`] for `root/rel` (`rel` `/`-separated), without
-/// following a link anywhere below `root`: every folder on the way must be
-/// a real folder and the file is opened with `O_NOFOLLOW`. A link is
-/// `ErrorKind::InvalidInput`.
-pub fn read_capped_below(root: &Path, rel: &str, cap: u64) -> io::Result<Vec<u8>> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let link = |path: &Path| {
+/// Opens the regular file `root/rel` (`rel` `/`-separated) for reading
+/// without following a link anywhere below `root`. The walk goes folder by
+/// folder through descriptors opened with `O_NOFOLLOW`, so swapping a
+/// folder for a link between a check and the open changes nothing. The
+/// folders are opened with `O_PATH`: as with a plain path, passing through
+/// one needs search permission only, not read permission. A link
+/// is `ErrorKind::InvalidInput` (`link: ...`), as is anything at the end
+/// that is not a regular file (a folder, a FIFO, a device).
+pub fn open_below(root: &Path, rel: &str) -> io::Result<File> {
+    use std::os::unix::ffi::OsStrExt;
+    let invalid = |what: &str, path: &Path| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("link: {}", path.display()),
+            format!("{what}: {}", path.display()),
         )
     };
-    let mut path = root.to_path_buf();
     let parts: Vec<&str> = rel.split('/').collect();
-    for (i, part) in parts.iter().enumerate() {
-        if part.is_empty() || *part == "." || *part == ".." {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("not a plain relative path: {rel}"),
-            ));
-        }
-        path.push(part);
-        let meta = fs::symlink_metadata(&path)?;
-        if meta.file_type().is_symlink() {
-            return Err(link(&path));
-        }
-        if i + 1 < parts.len() && !meta.is_dir() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("not a folder: {}", path.display()),
-            ));
-        }
+    if parts
+        .iter()
+        .any(|part| part.is_empty() || *part == "." || *part == "..")
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("not a plain relative path: {rel}"),
+        ));
     }
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&path)
-        .map_err(|e| {
-            if e.raw_os_error() == Some(libc::ELOOP) {
-                link(&path)
-            } else {
-                e
-            }
-        })?;
+    // What an open refused: a link, or (for a folder on the way) something
+    // that is not a folder. Asked only to word the error.
+    let refused = |e: io::Error, path: &Path, folder: bool| {
+        if !matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) {
+            return e;
+        }
+        match fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_symlink() => invalid("link", path),
+            Ok(_) if folder => invalid("not a folder", path),
+            _ => e,
+        }
+    };
+    let mut path = root.to_path_buf();
+    // `root` itself is the caller's and may be reached through links.
+    let folder = libc::O_PATH | libc::O_DIRECTORY;
+    let mut dir = open_at(None, root.as_os_str().as_bytes(), folder)?;
+    let (last, folders) = parts.split_last().expect("split gives one part at least");
+    for part in folders {
+        path.push(part);
+        dir = open_at(Some(&dir), part.as_bytes(), folder | libc::O_NOFOLLOW)
+            .map_err(|e| refused(e, &path, true))?;
+    }
+    path.push(last);
+    // Non-blocking: opening a FIFO must not wait for a writer.
+    let file = open_at(
+        Some(&dir),
+        last.as_bytes(),
+        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+    )
+    .map_err(|e| refused(e, &path, false))?;
+    if !file.metadata()?.is_file() {
+        return Err(invalid("not a regular file", &path));
+    }
+    Ok(file)
+}
+
+/// `openat(dir, name, flags | O_CLOEXEC)`; without `dir`, `name` is a path
+/// from the current folder (or an absolute one).
+fn open_at(dir: Option<&File>, name: &[u8], flags: libc::c_int) -> io::Result<File> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    let name = std::ffi::CString::new(name)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in a path"))?;
+    // SAFETY: `dir`, when given, is an open descriptor and `name` a
+    // NUL-terminated string, both alive for the call; no other memory is
+    // passed.
+    let fd = unsafe {
+        libc::openat(
+            dir.map_or(libc::AT_FDCWD, |dir| dir.as_raw_fd()),
+            name.as_ptr(),
+            flags | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `openat` returned a new descriptor that nothing else owns.
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+/// Like [`read_capped`] for `root/rel` (`rel` `/`-separated), without
+/// following a link anywhere below `root` ([`open_below`]). A link is
+/// `ErrorKind::InvalidInput`.
+pub fn read_capped_below(root: &Path, rel: &str, cap: u64) -> io::Result<Vec<u8>> {
+    let file = open_below(root, rel)?;
     let mut buf = Vec::new();
     file.take(cap.saturating_add(1)).read_to_end(&mut buf)?;
     if buf.len() as u64 > cap {
@@ -438,6 +484,42 @@ mod tests {
             read_capped_below(&root, "a/b.py", 0).unwrap_err().kind(),
             io::ErrorKind::FileTooLarge
         );
+    }
+
+    #[test]
+    fn open_below_opens_regular_files_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("case");
+        write(&root.join("a/in.txt"), "in");
+        write(&dir.path().join("out/secret"), "SECRET");
+        let mut text = String::new();
+        open_below(&root, "a/in.txt")
+            .unwrap()
+            .read_to_string(&mut text)
+            .unwrap();
+        assert_eq!(text, "in");
+        // A folder link on the way, a file link at the end, a folder and a
+        // FIFO (which a plain open would wait on) are all refused.
+        std::os::unix::fs::symlink(dir.path().join("out"), root.join("d")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("out/secret"), root.join("l")).unwrap();
+        let fifo = std::ffi::CString::new(root.join("fifo").to_str().unwrap()).unwrap();
+        // SAFETY: a plain system call on a NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        for rel in ["d/secret", "l", "a", "fifo", "a/in.txt/x"] {
+            let err = open_below(&root, rel).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{rel}: {err}");
+        }
+        assert_eq!(
+            open_below(&root, "a/none").unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        // A folder that may only be passed through (no read permission) is
+        // passed through, as a plain path would. Root passes any folder, so
+        // this bites only where the tests run as an ordinary user.
+        fs::set_permissions(root.join("a"), fs::Permissions::from_mode(0o111)).unwrap();
+        let opened = open_below(&root, "a/in.txt").map(|_| ());
+        fs::set_permissions(root.join("a"), fs::Permissions::from_mode(0o755)).unwrap();
+        opened.unwrap();
     }
 
     #[test]
