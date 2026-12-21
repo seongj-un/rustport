@@ -3277,15 +3277,14 @@ fn facts_read_module_names_passed_values_and_class_bodies_of_2000_in_time() {
 /// `records` reads every struct of a module once (n records in one
 /// module), walks a chain of n records each holding the one before (the
 /// dependency order), spreads a failure up a chain of n (the first record
-/// of a second chain holds a class that is no record) and drops a cycle.
-/// Linear: twice n takes well under four times as long. The cycle is 50
-/// long: the skeleton's rules declare a class on first use, so a cycle of
-/// a thousand classes (each naming one declared later) runs out of stack
-/// before `records` is reached (a limit of the rules, not of this lookup).
+/// of a second chain holds a class that is no record) and drops a cycle
+/// of n classes, each naming one declared later (the skeleton's rules ran
+/// out of stack on such a cycle of a thousand before `records` was
+/// reached, so it was 50 long until issue #91). Linear: twice n takes
+/// well under four times as long.
 #[test]
 fn records_of_2000_read_in_time() {
     let mut took = Vec::new();
-    let cycle = 50;
     for n in [2000usize, 4000] {
         let dir = tempfile::tempdir().unwrap();
         let mut text = String::from(
@@ -3298,11 +3297,11 @@ fn records_of_2000_read_in_time() {
                 i - 1
             ));
         }
-        // E0 holds E1 ... holds E49, which holds E0.
-        for i in 0..cycle {
+        // E0 holds E1 ... holds the last E, which holds E0.
+        for i in 0..n {
             text.push_str(&format!(
                 "\n\n@dataclass(frozen=True)\nclass E{i}:\n    next: \"E{}\"\n",
-                (i + 1) % cycle
+                (i + 1) % n
             ));
         }
         write(&dir.path().join("src/chain.py"), &text);
@@ -3322,11 +3321,10 @@ fn records_of_2000_read_in_time() {
             found.records[&last].fields[0].owned,
             format!("partial_core::chain::C{}", n - 2)
         );
-        for id in [format!("chain.py:D{}", n - 1), "chain.py:E0".to_string()] {
-            assert!(found.not.contains_key(&id), "{id}");
-        }
         assert!(found.not[&format!("chain.py:D{}", n - 1)].contains("경계를 넘지 않는 클래스"));
-        assert!(found.not["chain.py:E0"].contains("재귀"));
+        for id in ["chain.py:E0".to_string(), format!("chain.py:E{}", n - 1)] {
+            assert!(found.not[&id].contains("재귀"), "{id}");
+        }
         assert_eq!(found.records.len(), n);
         took.push(elapsed);
     }

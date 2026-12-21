@@ -702,6 +702,189 @@ fn every_fixture_skeleton_passes_cargo_check() {
     assert!(main.contains("first_of"), "{main}");
 }
 
+/// A project of `n` types `E0`..`E<n-1>`, each naming the next one, which
+/// is declared after it; with `cycle` the last names the first, else it
+/// holds a number. `holds`: the next one is a field; else the field is a
+/// function taking it. Dataclasses for Python, interfaces for TypeScript.
+fn forward_types(
+    dir: &Path,
+    python: bool,
+    holds: bool,
+    cycle: bool,
+    n: usize,
+) -> std::path::PathBuf {
+    let project = dir.join(format!(
+        "{}-{}-{}-{n}",
+        if python { "py" } else { "ts" },
+        if holds { "holds" } else { "calls" },
+        if cycle { "cycle" } else { "chain" }
+    ));
+    let mut text = String::new();
+    if python {
+        text.push_str("from dataclasses import dataclass\nfrom typing import Callable\n");
+    }
+    for i in 0..n {
+        let next = (i + 1) % n;
+        let field = match (python, i + 1 < n || cycle, holds) {
+            (true, false, _) => "v: float".to_string(),
+            (true, true, true) => format!("next: \"E{next}\""),
+            (true, true, false) => format!("f: Callable[[\"E{next}\"], int]"),
+            (false, false, _) => "v: number".to_string(),
+            (false, true, true) => format!("next: E{next}"),
+            (false, true, false) => format!("f: (x: E{next}) => number"),
+        };
+        if python {
+            text.push_str(&format!("\n\n@dataclass\nclass E{i}:\n    {field}\n"));
+        } else {
+            text.push_str(&format!("export interface E{i} {{\n  {field};\n}}\n\n"));
+        }
+    }
+    if python {
+        text.push_str("\n\ndef main() -> None:\n    print(\"ok\")\n\n\nif __name__ == \"__main__\":\n    main()\n");
+        common::write(&project.join("src/main.py"), &text);
+    } else {
+        text.push_str("console.log(\"ok\");\n");
+        common::write(&project.join("src/main.ts"), &text);
+    }
+    project
+}
+
+/// Issue #91: the rules declare a type the first time another names it,
+/// and did so by calling themselves, once per type of a chain: on a cycle
+/// of 1000 classes each naming one declared later, `suggest` and `convert
+/// --skeleton-only` ran out of stack and the process aborted (SIGABRT).
+/// Through the binary, whose main thread has the stack users have, for
+/// Python and TypeScript:
+/// - `suggest` reads the cycle of 1000 and writes its report;
+/// - a cycle of 1000 and a chain of 2000 whose fields are functions
+///   taking the next type are a skeleton that passes `cargo check`, every
+///   type declared, the far end of the chain first;
+/// - the cycle whose fields are the next type itself is no Rust type (a
+///   struct holding itself has no size): the conversion ends as it does
+///   for a cycle of three, with cargo's report and exit status 1;
+/// - a type nested 150 deep ends both commands with a reason and exit
+///   status 1 (Python; the TypeScript frontend cuts a type off sooner).
+#[test]
+fn chains_and_cycles_of_thousands_of_types_do_not_run_out_of_stack() {
+    use std::os::unix::process::ExitStatusExt;
+
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let code = |run: &std::process::Output, what: &str| {
+        assert!(
+            run.status.signal().is_none(),
+            "{what} was ended by a signal ({}):\n{}{}",
+            run.status,
+            stdout_text(run),
+            stderr_text(run)
+        );
+        run.status.code()
+    };
+    let skeleton = |project: &Path| {
+        let out = project.with_extension("out");
+        let run = rustport()
+            .arg("convert")
+            .arg(project)
+            .arg("--skeleton-only")
+            .arg("--out")
+            .arg(&out)
+            .arg("--target-dir")
+            .arg(shared_target("skeletons"))
+            .output()
+            .unwrap();
+        (run, out)
+    };
+    for python in [true, false] {
+        let module = if python {
+            "src/main_py.rs"
+        } else {
+            "src/main_ts.rs"
+        };
+        let cycle = forward_types(dir.path(), python, true, true, 1000);
+        let run = rustport()
+            .arg("suggest")
+            .arg(&cycle)
+            .arg("--out")
+            .arg(cycle.with_extension("json"))
+            .arg("--json")
+            .output()
+            .unwrap();
+        let what = format!("suggest {}", cycle.display());
+        assert_eq!(code(&run, &what), Some(0), "{what}:\n{}", stderr_text(&run));
+        let report: serde_json::Value = serde_json::from_slice(&run.stdout).unwrap();
+        assert!(report["excluded"].is_array(), "{report}");
+
+        for (cycle, n) in [(true, 1000usize), (false, 2000)] {
+            let project = forward_types(dir.path(), python, false, cycle, n);
+            let (run, out) = skeleton(&project);
+            let what = format!("convert {}", project.display());
+            assert_eq!(code(&run, &what), Some(0), "{what}:\n{}", stderr_text(&run));
+            let text = fs::read_to_string(out.join(module)).unwrap();
+            let order: Vec<usize> = text
+                .lines()
+                .filter_map(|l| {
+                    l.strip_prefix("pub struct E")?
+                        .strip_suffix(" {")?
+                        .parse()
+                        .ok()
+                })
+                .collect();
+            let expected: Vec<usize> = (0..n).rev().collect();
+            assert_eq!(order, expected, "{what}");
+        }
+
+        for n in [3usize, 1000] {
+            let project = forward_types(dir.path(), python, true, true, n);
+            let (run, out) = skeleton(&project);
+            let what = format!("convert {}", project.display());
+            assert_eq!(code(&run, &what), Some(1), "{what}:\n{}", stderr_text(&run));
+            let stderr = stderr_text(&run);
+            assert!(
+                stderr.contains("Rust 크레이트 빌드에 실패했습니다") && stderr.contains("E0072"),
+                "{what}:\n{stderr}"
+            );
+            let text = fs::read_to_string(out.join(module)).unwrap();
+            assert!(
+                text.contains(&format!("pub struct E{} {{", n - 1)),
+                "{what}"
+            );
+        }
+    }
+
+    // What the rules still follow on the stack is the nesting inside one
+    // type. That depth is bounded before they run: a type nested deeper
+    // than the intermediate representation is read (serde_json stops at
+    // 128 levels) ends both commands with the reason, not with a signal.
+    let deep = dir.path().join("py-nested-150");
+    common::write(
+        &deep.join("src/main.py"),
+        &format!(
+            "from dataclasses import dataclass\n\n\n@dataclass\nclass Deep:\n    v: {}int{}\n\n\n\
+             def main() -> None:\n    print(\"ok\")\n\n\nif __name__ == \"__main__\":\n    main()\n",
+            "list[".repeat(150),
+            "]".repeat(150)
+        ),
+    );
+    let suggest = rustport()
+        .arg("suggest")
+        .arg(&deep)
+        .arg("--out")
+        .arg(deep.with_extension("json"))
+        .arg("--json")
+        .output()
+        .unwrap();
+    let (convert, _) = skeleton(&deep);
+    for (run, what) in [(&suggest, "suggest"), (&convert, "convert")] {
+        let what = format!("{what} {}", deep.display());
+        let stderr = stderr_text(run);
+        assert_eq!(code(run, &what), Some(1), "{what}:\n{stderr}");
+        assert!(
+            stderr.starts_with("rustport: ") && stderr.contains("읽지 못했습니다"),
+            "{what}:\n{stderr}"
+        );
+    }
+}
+
 /// A string that must never reach a prompt.
 const MARKER: &str = "RUSTPORT-REFERENCE-MARKER-7f3c2a";
 
