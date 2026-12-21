@@ -2296,6 +2296,166 @@ export function r2(): number {
     assert_eq!(function("r2").reads_changing_state, ["core.ts:TOP2"]);
 }
 
+/// The either-side walk reads at most 64 steps and used to drop the sides
+/// it had not reached (PR #109's first review, Argus's item 1): a long side
+/// read first (`?:`'s second branch, the right of `??` and `||`) hid the
+/// parameter on the other side, which main still found while that side
+/// was a dead end (`sorted`, `commas`, `asserted`, `nullish`, `either`,
+/// `pushed`). Main lost it too behind a long chain after either side
+/// (`after`) and with a long chain of properties in one (`props`).
+/// A walk cut with sides left now writes every parameter, and every local
+/// holding a part of module state (`heldSorted`, `heldProps`). A walk that
+/// ends within the steps keeps its exact names (`inside`: 64 steps,
+/// `insidePairs`, `heldInside`) and a fresh local's copy stays unwritten
+/// up to 63 calls behind it (`insideFresh`); one call more is past the
+/// steps and counts as a write of every parameter (`pastFresh`: the
+/// cost of failing closed).
+#[test]
+fn ts_facts_take_a_cut_either_side_walk_as_a_write_of_every_parameter() {
+    let pairs = |n: usize| ".reverse().sort(by)".repeat(n);
+    let core = r#"type Row = { n: number };
+type Box = { n: number; next: Box; xs: Row[] };
+const by = (p: Row, q: Row): number => p.n - q.n;
+function sorted(a: Row[], b: Row[], f: boolean): number {
+  (f ? a : b.slice()/*PAIRS30*/)[0].n = 1;
+  return 0;
+}
+function commas(a: Row[], b: Row[], f: boolean): number {
+  (f ? a : /*COMMAS30*/b/*CLOSE30*/)[0].n = 1;
+  return 0;
+}
+function asserted(a: Row[], b: Row[], f: boolean): number {
+  (f ? a : /*ASSERT60*/b)[0].n = 1;
+  return 0;
+}
+function nullish(a: Row[] | undefined, b: Row[]): number {
+  (a ?? b.slice()/*REVERSE70*/)[0].n = 1;
+  return 0;
+}
+function either(a: Row[] | undefined, b: Row[]): number {
+  (a || /*COMMAS40*/b/*CLOSE40*/)[0].n = 1;
+  return 0;
+}
+function pushed(a: Row[], b: Row[], f: boolean, x: Row): number {
+  (f ? a : /*ASSERT70*/b).push(x);
+  return 0;
+}
+function after(a: Row[], b: Row[], f: boolean): number {
+  (f ? a : b).slice()/*PAIRS50*/[0].n = 1;
+  return 0;
+}
+function props(a: Row[], b: Box, f: boolean): number {
+  (f ? a : b/*NEXT58*/.xs)[0].n = 1;
+  return 0;
+}
+function inside(a: Row[], b: Box, f: boolean): number {
+  (f ? a : b/*NEXT57*/.xs)[0].n = 1;
+  return 0;
+}
+function insidePairs(a: Row[], b: Row[], f: boolean): number {
+  (f ? a : b.slice()/*PAIRS28*/)[0].n = 1;
+  return 0;
+}
+function insideFresh(a: Row[], x: Row): number {
+  const c: Row[] = [{ n: a.length }];
+  c.slice()/*REVERSE63*/.push(x);
+  return 0;
+}
+function pastFresh(a: Row[], x: Row): number {
+  const c: Row[] = [{ n: a.length }];
+  c.slice()/*REVERSE64*/.push(x);
+  return 0;
+}
+const TABLE: Box[] = [];
+const TABLE2: Box[] = [];
+const TABLE3: Box[] = [];
+export function heldSorted(f: boolean): number {
+  const d: Row[] = [];
+  const row = TABLE[0];
+  (f ? row.xs : d.slice()/*PAIRS30*/)[0].n = 1;
+  return 0;
+}
+export function heldProps(f: boolean): number {
+  const d: Row[] = [];
+  const row = TABLE2[0];
+  (f ? d : row/*NEXT70*/.xs)[0].n = 1;
+  return 0;
+}
+export function heldInside(f: boolean): number {
+  const d: Row[] = [];
+  const row = TABLE3[0];
+  (f ? d : row.next.xs)[0].n = 1;
+  return 0;
+}
+export function reader(): number {
+  return TABLE.length + TABLE2.length + TABLE3.length;
+}
+"#
+    .replace("/*PAIRS30*/", &pairs(30))
+    .replace("/*PAIRS50*/", &pairs(50))
+    .replace("/*PAIRS28*/", &pairs(28))
+    .replace("/*COMMAS30*/", &"(0, ".repeat(30))
+    .replace("/*CLOSE30*/", &")".repeat(30))
+    .replace("/*COMMAS40*/", &"(0, ".repeat(40))
+    .replace("/*CLOSE40*/", &")".repeat(40))
+    .replace("/*ASSERT60*/", &"<Row[]>".repeat(60))
+    .replace("/*ASSERT70*/", &"<Row[]>".repeat(70))
+    .replace("/*REVERSE70*/", &".reverse()".repeat(70))
+    .replace("/*REVERSE63*/", &".reverse()".repeat(63))
+    .replace("/*REVERSE64*/", &".reverse()".repeat(64))
+    .replace("/*NEXT58*/", &".next".repeat(58))
+    .replace("/*NEXT57*/", &".next".repeat(57))
+    .replace("/*NEXT70*/", &".next".repeat(70));
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    write(&src.join("package.json"), "{\"type\": \"module\"}\n");
+    write(&src.join("core.ts"), &core);
+    let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+    let function = |name: &str| {
+        let id = format!("core.ts:{name}");
+        facts
+            .facts
+            .functions
+            .iter()
+            .find(|f| f.id == id)
+            .unwrap_or_else(|| panic!("{id}"))
+    };
+    for (name, params) in [
+        ("sorted", &["a", "b", "f"][..]),
+        ("commas", &["a", "b", "f"]),
+        ("asserted", &["a", "b", "f"]),
+        ("nullish", &["a", "b"]),
+        ("either", &["a", "b"]),
+        ("pushed", &["a", "b", "f", "x"]),
+        ("after", &["a", "b", "f"]),
+        ("props", &["a", "b", "f"]),
+        ("inside", &["a", "b"]),
+        ("insidePairs", &["a", "b"]),
+        ("insideFresh", &[]),
+        ("pastFresh", &["a", "x"]),
+        ("heldSorted", &["f"]),
+        ("heldProps", &["f"]),
+        ("heldInside", &[]),
+    ] {
+        assert_eq!(function(name).mutated_params, params, "{name}");
+    }
+    for (name, table) in [
+        ("heldSorted", "TABLE"),
+        ("heldProps", "TABLE2"),
+        ("heldInside", "TABLE3"),
+    ] {
+        assert_eq!(
+            function(name).writes_state,
+            [format!("core.ts:{table}")],
+            "{name}"
+        );
+    }
+    assert_eq!(
+        function("reader").reads_changing_state,
+        ["core.ts:TABLE", "core.ts:TABLE2", "core.ts:TABLE3"]
+    );
+}
+
 /// A copy method the project may replace is no copy (issue #107: PR #105's
 /// second review, Argus's note 1). Each project holds the same functions
 /// that change only a copy of their array parameter, and one file that

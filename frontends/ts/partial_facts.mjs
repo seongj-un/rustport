@@ -1581,9 +1581,12 @@ function writeRoot(expression, owner) {
 /** The names a written target reaches through `eitherSide` where
  * `writeRoot` stops (`(a ?? []).push(1)`, `(first ? a : b).n = 0`, issue
  * #101), along what `writeRoot` follows, with the parts between; at most
- * PARAM_ORIGIN_CHAIN steps. */
+ * PARAM_ORIGIN_CHAIN steps. `cut`: the steps ran out with sides still to
+ * read, so the target may be a name that is not among `roots` (PR #109's
+ * review, Argus's item 1: `(f ? a : b.slice().reverse()..)[0].n = 1` spent
+ * every step on `b`'s side and never read `a`). */
 function eitherSideRoots(expression, owner) {
-  const found = [];
+  const roots = [];
   const stack = [[expression, 0]];
   for (let step = 0; step < PARAM_ORIGIN_CHAIN && stack.length > 0; step++) {
     const [e, parts] = stack.pop();
@@ -1600,10 +1603,10 @@ function eitherSideRoots(expression, owner) {
     } else if (eitherSide(e)) {
       for (const side of eitherSide(e)) stack.push([side, parts]);
     } else if (ts.isIdentifier(e)) {
-      found.push({ root: e, parts });
+      roots.push({ root: e, parts });
     }
   }
-  return found;
+  return { roots, cut: stack.length > 0 };
 }
 
 /** Follows a part handed to a name: a `for .. of` variable gets its
@@ -1780,6 +1783,8 @@ function factsOf(entry) {
     const level = Math.min(1, Math.max(0, owner ? parts - 1 : parts));
     localWrites.set(decl, Math.max(localWrites.get(decl) ?? 0, level));
   };
+  // A written target whose either-side walk was cut (`eitherSideRoots`).
+  let cutWrite = false;
   const handedTo = new Set(); // "state id\0function id"
   const holdInto = (decl, part, from) => {
     let h = held.get(decl);
@@ -1807,9 +1812,19 @@ function factsOf(entry) {
       // Either side of `??`, `||` or `?:`, or the right of `&&` (issue
       // #101): a local or parameter there is written; module state there is
       // judged by its use (a `?:` result is a write already).
-      for (const { root: x, parts: p } of eitherSideRoots(target, owner)) {
+      const { roots, cut } = eitherSideRoots(target, owner);
+      for (const { root: x, parts: p } of roots) {
         const k = kindOf(x);
         if ((k.kind === "local" || k.kind === "param") && k.decl) noteWrite(k.decl, p, owner);
+      }
+      // Sides left unread (`cut`): which name is written is not known, so
+      // every name this walk could have noted is written: each parameter
+      // (a local holding a part of one adds nothing to that), and each
+      // local holding a part of module state (`cutWrite`). Module state
+      // named there itself is judged by its use, cut or not.
+      if (cut) {
+        cutWrite = true;
+        for (const param of params) mutatedParams.add(param.name);
       }
       return;
     }
@@ -1956,7 +1971,7 @@ function factsOf(entry) {
     }
   }
   for (const [decl, h] of held) {
-    if (h.writes || localWrites.has(decl)) for (const id of h.ids) writesState.add(id);
+    if (h.writes || localWrites.has(decl) || cutWrite) for (const id of h.ids) writesState.add(id);
     for (const fn of h.handed) for (const id of h.ids) handedTo.add(`${id}\0${fn}`);
   }
   for (const name of paramsChangedThroughOtherNames(node, params, localWrites, builtins)) {
