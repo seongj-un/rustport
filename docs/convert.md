@@ -66,6 +66,10 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
 
 - 필드 이름이 바뀌면 `#[serde(rename = "...")]`로 JSON 이름을 지킵니다. `undefined`가 될 수 있는 선택 필드는 `skip_serializing_if`로 JSON에서 빠지고, `null`이 될 수 있는 필드는 `null`로 나옵니다.
 - 모든 타입은 `Debug`, `Clone`을 받고, 가능한 경우 `PartialEq`, `serde::Serialize`, `Copy`, `Eq`, `Hash`를 받습니다.
+- 타입은 프로그램에 나온 순서로 선언하되, 필드가 아직 선언하지 않은 타입을 가리키면 그 타입을 먼저 선언합니다. 그래서 타입마다 뒤에 나오는 타입을 가리키는 사슬은 끝에서부터 출력됩니다. 이 순서는 호출 스택이 아니라 작업 목록으로 따라갑니다(issue #91, `src/skeleton/types.rs`의 `Pass::run`). 전에는 타입마다 규칙이 자기를 다시 불러서, 뒤의 클래스를 차례로 가리키는 클래스 1000개에서 `suggest`와 `convert --skeleton-only`가 스택 넘침으로 abort했습니다(Python과 TypeScript 모두). 사슬, 순환, 한 타입이 n개를 가리키는 모양을 n=2000/4000/8000으로 시간 시험에 고정했습니다(`chains_cycles_and_fans_of_8000_types_are_declared_in_time`. 실행 파일로는 `chains_and_cycles_of_thousands_of_types_do_not_run_out_of_stack`).
+  - 타입을 값으로 담는 순환(`A`의 필드가 `B`, `B`의 필드가 `A`)은 크기가 없어 Rust 타입이 아닙니다. 뼈대는 그대로 쓰고, `cargo check`가 E0072로 거절해서 변환은 "Rust 크레이트 빌드에 실패했습니다"와 종료 코드 1로 끝납니다. 길이 3인 순환과 1000인 순환이 같습니다. 필드가 다음 타입을 받는 함수(`Rc<dyn Fn(&B) -> R>`)인 순환과 사슬은 8000개에서도 `cargo check`를 통과합니다.
+  - 값으로 이어진 긴 사슬은 rustc가 거절합니다(rustc 1.100.0에서 Python dataclass 사슬 100개는 통과, 200개는 빌드 실패와 종료 코드 1).
+  - 한 타입 안의 중첩은 지금도 스택으로 따라가지만 깊이가 정해져 있습니다. 중간 표현을 읽는 serde_json이 128단에서 멈추므로, Python의 `list[list[...]]`는 60단이면 읽고 120단이면 "중간 표현 JSON을 읽지 못했습니다"와 종료 코드 1로 끝납니다. TypeScript 프런트엔드는 checker가 준 타입을 24단에서 자릅니다(`MAX_TYPE_DEPTH`).
 - 매개변수는 `Copy`가 아닌 값을 빌립니다(`&str`, `&[T]`, `&T`). 함수 안에서 바꾸는 매개변수는 `&mut`입니다. 선택 매개변수와 기본값이 있는 매개변수는 `Option`입니다.
 - 던질 수 있는 함수(본문에 `throw`가 있거나, 던질 수 있는 함수를 부르는 함수)는 `Result<T, Exception>`을 돌려줍니다.
 - 메서드는 `this`를 바꾸면 `&mut self`, 아니면 `&self`, `static`이면 받는 값이 없습니다. `this`를 바꾸는 메서드가 클래스 인스턴스를 돌려주면 `&mut T`를 돌려줍니다(JavaScript에서는 저장된 객체 자체가 나가므로).
