@@ -77,6 +77,22 @@ impl Case {
         self.dir.join("input")
     }
 
+    /// The `input` folder when the case has one. Looked at again at every
+    /// use, without following a link: an `input` that became a link after
+    /// the case was loaded is `ErrorKind::InvalidInput`, not the folder it
+    /// points at.
+    pub fn real_input_dir(&self) -> io::Result<Option<PathBuf>> {
+        let dir = self.input_dir();
+        match fs::symlink_metadata(&dir) {
+            Ok(meta) if meta.file_type().is_symlink() => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("link: {}", dir.display()),
+            )),
+            Ok(meta) if meta.is_dir() => Ok(Some(dir)),
+            _ => Ok(None),
+        }
+    }
+
     /// The stdin file as a `/`-separated path below the case folder, for
     /// [`fsutil::open_below`]: the file is opened without following a link
     /// each time it is read, not only when the case is loaded.
@@ -173,7 +189,7 @@ pub fn load(dir: &Path) -> Result<Sample, Error> {
         )));
     }
     let manifest = dir.join("sample.toml");
-    let text = read_toml(&manifest, "sample.toml")?;
+    let text = read_toml_below(&dir, "sample.toml")?;
     let file: SampleFile = parse_toml(&manifest, &text, "sample.toml")?;
     let bad = |what: String| {
         Error::usage(format!(
@@ -236,6 +252,14 @@ pub fn load(dir: &Path) -> Result<Sample, Error> {
 
 fn load_cases(dir: &Path) -> Result<Vec<Case>, Error> {
     let cases_dir = dir.join("cases");
+    // A linked `cases` would load the folders of wherever it points as this
+    // sample's cases.
+    if fs::symlink_metadata(&cases_dir).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(Error::usage(format!(
+            "cases 폴더가 링크입니다. 링크는 따라가지 않으니 진짜 폴더를 주세요: {}",
+            show_path(&cases_dir)
+        )));
+    }
     let entries = match fs::read_dir(&cases_dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -307,7 +331,7 @@ fn load_cases(dir: &Path) -> Result<Vec<Case>, Error> {
 
 fn load_case(dir: PathBuf, name: String) -> Result<Case, Error> {
     let manifest = dir.join("case.toml");
-    let text = read_toml(&manifest, "case.toml")?;
+    let text = read_toml_below(&dir, "case.toml")?;
     let file: CaseFile = parse_toml(&manifest, &text, "case.toml")?;
     let bad = |what: String| {
         Error::usage(format!(
@@ -430,9 +454,28 @@ fn is_case_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
+/// Reads the TOML file `name` directly in `dir`, as [`read_toml`] does, but
+/// only when it is a regular file: a `sample.toml` or `case.toml` that is a
+/// link (they come with the sample) is a usage error, not a read of what
+/// the link points at.
+pub(crate) fn read_toml_below(dir: &Path, name: &str) -> Result<String, Error> {
+    let path = dir.join(name);
+    match fsutil::read_capped_below(dir, name, MAX_TOML_BYTES) {
+        Err(e) if e.kind() == io::ErrorKind::InvalidInput => Err(Error::usage(format!(
+            "{name} 파일은 링크가 아닌 일반 파일이어야 합니다: {}",
+            show_path(&path)
+        ))),
+        read => toml_text(read, &path, name),
+    }
+}
+
 /// Reads a TOML file as UTF-8 text, up to 1 MiB.
 pub(crate) fn read_toml(path: &Path, what: &str) -> Result<String, Error> {
-    match fsutil::read_capped(path, MAX_TOML_BYTES) {
+    toml_text(fsutil::read_capped(path, MAX_TOML_BYTES), path, what)
+}
+
+fn toml_text(read: io::Result<Vec<u8>>, path: &Path, what: &str) -> Result<String, Error> {
+    match read {
         Ok(bytes) => String::from_utf8(bytes).map_err(|_| {
             Error::usage(format!(
                 "{what} 파일이 UTF-8이 아닙니다: {}",
@@ -681,6 +724,76 @@ mod tests {
         assert_eq!(load(dir.path()).unwrap().cases.len(), 1);
         write(&dir.path().join("src/main.py"), "print(1)\n");
         assert_eq!(load(dir.path()).unwrap().cases.len(), 1);
+    }
+
+    /// A stdin file that is there but cannot be opened is reported as
+    /// that, with the cause, not as missing.
+    #[test]
+    fn load_tells_an_unopenable_stdin_file_from_a_missing_one() {
+        let dir = sample_with(SAMPLE_TOML, &[("a", "stdin = \"in.sock\"\n")]);
+        let message = usage_message(load(dir.path()));
+        assert!(message.contains("stdin 파일이 없습니다"), "{message}");
+        // Opening a socket file fails for every user, root included.
+        let _socket =
+            std::os::unix::net::UnixListener::bind(dir.path().join("cases/a/in.sock")).unwrap();
+        let message = usage_message(load(dir.path()));
+        assert!(
+            message.contains("stdin 파일을 열지 못했습니다"),
+            "{message}"
+        );
+    }
+
+    /// What comes with a sample is read where it is: a `sample.toml`,
+    /// `case.toml`, `cases` or `input` that is a link is a usage error, not
+    /// a read of what the link points at.
+    #[test]
+    fn load_refuses_linked_manifests_and_folders() {
+        let elsewhere = tempfile::tempdir().unwrap();
+        let out = elsewhere.path();
+        write(&out.join("in/secret.txt"), "SECRET");
+
+        let dir = sample_with(SAMPLE_TOML, &[("a", "")]);
+        fs::rename(dir.path().join("sample.toml"), out.join("sample.toml")).unwrap();
+        std::os::unix::fs::symlink(out.join("sample.toml"), dir.path().join("sample.toml"))
+            .unwrap();
+        let message = usage_message(load(dir.path()));
+        assert!(message.contains("sample.toml"), "{message}");
+        assert!(message.contains("링크"), "{message}");
+
+        let dir = sample_with(SAMPLE_TOML, &[("a", "")]);
+        let case_toml = dir.path().join("cases/a/case.toml");
+        fs::rename(&case_toml, out.join("case.toml")).unwrap();
+        std::os::unix::fs::symlink(out.join("case.toml"), &case_toml).unwrap();
+        let message = usage_message(load(dir.path()));
+        assert!(message.contains("case.toml"), "{message}");
+        assert!(message.contains("링크"), "{message}");
+
+        let dir = sample_with(SAMPLE_TOML, &[("a", "")]);
+        fs::rename(dir.path().join("cases"), out.join("cases")).unwrap();
+        std::os::unix::fs::symlink(out.join("cases"), dir.path().join("cases")).unwrap();
+        let message = usage_message(load(dir.path()));
+        assert!(message.contains("cases 폴더가 링크입니다"), "{message}");
+
+        let dir = sample_with(SAMPLE_TOML, &[("a", "")]);
+        std::os::unix::fs::symlink(out.join("in"), dir.path().join("cases/a/input")).unwrap();
+        let message = usage_message(load(dir.path()));
+        assert!(message.contains("input은 폴더여야 합니다"), "{message}");
+
+        // A real input folder loads, and is the one a run copies.
+        fs::remove_file(dir.path().join("cases/a/input")).unwrap();
+        write(&dir.path().join("cases/a/input/in.txt"), "in");
+        let sample = load(dir.path()).unwrap();
+        assert_eq!(
+            sample.cases[0].real_input_dir().unwrap(),
+            Some(sample.cases[0].input_dir())
+        );
+        // Swapped for a link after the load: an error at the next use.
+        fs::rename(sample.cases[0].input_dir(), out.join("moved")).unwrap();
+        std::os::unix::fs::symlink(out.join("in"), sample.cases[0].input_dir()).unwrap();
+        let err = sample.cases[0].real_input_dir().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{err}");
+        fs::remove_file(sample.cases[0].input_dir()).unwrap();
+        assert_eq!(sample.cases[0].real_input_dir().unwrap(), None);
     }
 
     #[test]

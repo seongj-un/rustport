@@ -739,12 +739,14 @@ fn run_case_in(
         fs::create_dir(dir)
             .map_err(|e| CaseError::Setup(format!("임시 폴더를 만들지 못했습니다: {e}")))?;
     }
-    let input_dir = case.input_dir();
-    let inputs = if input_dir.is_dir() {
-        fsutil::copy_tree(&input_dir, &work, TREE_LIMITS, &[])
-            .map_err(|e| CaseError::Setup(format!("input 폴더를 복사하지 못했습니다: {e}")))?
-    } else {
-        BTreeMap::new()
+    let copy_failed = |e: &dyn std::fmt::Display| {
+        CaseError::Setup(format!("input 폴더를 복사하지 못했습니다: {e}"))
+    };
+    let inputs = match case.real_input_dir().map_err(|e| copy_failed(&e))? {
+        Some(input_dir) => {
+            fsutil::copy_tree(&input_dir, &work, TREE_LIMITS, &[]).map_err(|e| copy_failed(&e))?
+        }
+        None => BTreeMap::new(),
     };
     // The modes a case compares must not depend on the checkout's umask:
     // inputs are 0o644 (0o755 with an execute bit) and folders 0o755.
@@ -929,6 +931,30 @@ mod tests {
             run_case(&argv, &case, &Jail::open()),
             Err(CaseError::Setup(_))
         ));
+    }
+
+    /// The input folder is looked at again for every run: one that became
+    /// a link after the case was loaded is refused, not copied through.
+    #[test]
+    fn an_input_folder_swapped_for_a_link_is_not_copied() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("case");
+        fs::create_dir_all(dir.join("input")).unwrap();
+        fs::create_dir_all(tmp.path().join("out")).unwrap();
+        fs::write(dir.join("input/in.txt"), "hello\n").unwrap();
+        fs::write(tmp.path().join("out/in.txt"), "SECRET\n").unwrap();
+        let case = case(&dir, &[]);
+        let argv = vec![OsString::from("/bin/cat"), OsString::from("in.txt")];
+        let (observed, _) = run_case(&argv, &case, &Jail::open()).unwrap();
+        assert_eq!(observed.stdout, b"hello\n");
+
+        fs::rename(dir.join("input"), dir.join("input-real")).unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("out"), dir.join("input")).unwrap();
+        let message = match run_case(&argv, &case, &Jail::open()) {
+            Err(CaseError::Setup(message)) => message,
+            other => panic!("the link was followed: {:?}", other.map(|(o, _)| o.stdout)),
+        };
+        assert!(message.contains("link: "), "{message}");
     }
 
     #[test]

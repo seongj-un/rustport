@@ -424,7 +424,7 @@ pub(crate) fn build_with(
     }
     let library = target.join("release").join(template.library);
     if !check {
-        let _ = fs::remove_file(&library);
+        commands::remove_built(&target, template.library)?;
     }
     commands::cargo_step(&spec, if check { "cargo check" } else { "cargo build" })?;
     if !check && !library.is_file() {
@@ -1189,6 +1189,38 @@ fn print_report(results: &[CaseResult], functions: &BTreeMap<String, Value>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `compare --partial` takes the `--target-dir` lock as `compare
+    /// --rust` does: a `.rustport.lock` that is a link is an error, and
+    /// nothing is made where it points.
+    #[test]
+    fn the_target_dir_lock_goes_through_no_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = commands::prepare_target_dir(&tmp.path().join("t")).unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("made"), target.join(".rustport.lock")).unwrap();
+        let template = BindTemplate {
+            files: BTreeMap::new(),
+            env: &[],
+            build_rs_sha256: None,
+            records: &[],
+            runtime: CoreRuntime::Py,
+            library: "x.so",
+        };
+        let result = build_with(
+            &tmp.path().join("no-partial"),
+            &template,
+            Some(&target),
+            Isolation::Off,
+            true,
+        );
+        let message = result
+            .err()
+            .expect("the lock is refused")
+            .message()
+            .to_string();
+        assert!(message.contains("잠그지 못했습니다"), "{message}");
+        assert!(!tmp.path().join("made").exists());
+    }
 
     /// Each part of the verdict fails the comparison on its own (issue
     /// #87): a case left without its capture record and a chosen function
