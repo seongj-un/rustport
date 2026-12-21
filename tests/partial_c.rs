@@ -2004,6 +2004,52 @@ fn a_c_nul_loop_from_before_the_pointer_is_no_string() {
     }
 }
 
+/// A pointer whose address is taken gives no evidence (issue #114, Argus's
+/// cscan3): a store through the address (`pp = &p; *pp = TABLE3`) binds it
+/// to another buffer without naming it, so the loop that reaches n items
+/// or the NUL may be reading that buffer, and the bind would make an
+/// n-item slice (or a string) of the caller's. The same holds for a local
+/// bound to the parameter, for every kind of evidence (a count-down loop,
+/// an index bound, an end pointer, a `memset` size, a NUL loop). The
+/// address of another variable, or of an item (`&p[0]`), changes nothing.
+#[test]
+fn a_c_pointer_whose_address_is_taken_gives_no_evidence() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = gaps_sample(dir.path());
+    let report = suggest(&sample, dir.path());
+    let mut missed = boundary_misses(
+        &report,
+        &[
+            "sum_addr_dec",
+            "sum_addr_idx",
+            "sum_addr_end",
+            "sum_addr_alias",
+            "clear_addr",
+        ],
+        "매개변수 n을",
+        true,
+    );
+    missed.extend(boundary_misses(&report, &["len_addr"], "char 포인터", true));
+    assert!(
+        missed.is_empty(),
+        "{} still cross:\n{}",
+        missed.len(),
+        missed.join("\n")
+    );
+    for id in ["sum_other_addr", "sum_item_addr", "len_other_addr"] {
+        let e = entry(&report, &format!("gaps.c:{id}"));
+        assert_eq!(e["reasons"], json!([]), "{id}: {e}");
+    }
+    let out = rustport().arg("record").arg(&sample).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    for (id, expect) in [
+        ("gaps.c:sum_addr_dec", "매개변수 n을"),
+        ("gaps.c:len_addr", "char 포인터"),
+    ] {
+        refused(&sample, dir.path(), id, expect);
+    }
+}
+
 /// Functions per file in the shapes below. clang's tree is about 50 KB a
 /// function here, and a file of 2000 is past the C frontend's 48 MB cap
 /// on it (refused, as it should be): the n functions are spread over
@@ -2213,6 +2259,46 @@ fn c_boundaries_of_2000_functions_read_in_time() {
             "{:?}",
             last.reasons
         );
+    });
+}
+
+/// One function of n NUL loops, each walking its own index from zero, and
+/// n locals bound to the second pointer with their address taken; at the
+/// end a loop over the fourth parameter walks an index lowered before it,
+/// and one reads the fifth through a local whose address is taken. About
+/// 16 KB of clang's tree a turn: 2000 stay under the frontend's cap on one
+/// file's tree.
+fn start_shapes(dir: &Path, n: usize) {
+    let mut text = String::from(
+        "#include <stddef.h>\n\nsize_t walk(const char *s, const unsigned char *p, size_t len, const char *t, const unsigned char *u, size_t ulen)\n{\n    size_t k = 0;\n",
+    );
+    for i in 0..n {
+        text.push_str(&format!(
+            "    int i{i} = 0;\n    const unsigned char *b{i} = p;\n    (void)&b{i};\n    while (s[i{i}])\n        i{i}++;\n"
+        ));
+    }
+    text.push_str(
+        "    int back = 0;\n    back--;\n    while (t[back])\n        back++;\n    for (size_t j = 0; j < len; j++)\n        k += p[j];\n    const unsigned char *last = u;\n    (void)&last;\n    for (size_t j = 0; j < ulen; j++)\n        k += last[j];\n    return k;\n}\n",
+    );
+    write(&dir.join("src/starts.c"), &text);
+}
+
+/// Where n indexes start and which of n pointers had their address taken,
+/// read in linear time: the string and the length the body shows stay, the
+/// loop over a lowered index gives no string, and the reads through the
+/// local whose address is taken no length.
+#[test]
+fn c_index_starts_and_addresses_of_2000_read_in_time() {
+    in_linear_time("starts", start_shapes, |dir, _| {
+        let (_, facts, _) =
+            rustport::partial::c::suggest::read_c(dir, Some(rustport::lang::Lang::C), false)
+                .unwrap_or_else(|e| panic!("{e:?}"));
+        let walk = &facts.functions[0];
+        assert_eq!(walk.name, "walk");
+        assert!(walk.params[0].string, "{:?}", walk.params);
+        assert!(walk.params[1].length, "{:?}", walk.params);
+        assert!(!walk.params[3].string, "{:?}", walk.params);
+        assert!(!walk.params[4].length, "{:?}", walk.params);
     });
 }
 
