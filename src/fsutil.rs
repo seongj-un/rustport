@@ -66,10 +66,12 @@ impl std::error::Error for WalkError {}
 
 /// Reads a whole file, failing with `ErrorKind::FileTooLarge` past `cap` bytes.
 pub fn read_capped(path: &Path, cap: u64) -> io::Result<Vec<u8>> {
+    read_capped_from(File::open(path)?, cap)
+}
+
+fn read_capped_from(file: File, cap: u64) -> io::Result<Vec<u8>> {
     let mut buf = Vec::new();
-    File::open(path)?
-        .take(cap.saturating_add(1))
-        .read_to_end(&mut buf)?;
+    file.take(cap.saturating_add(1)).read_to_end(&mut buf)?;
     if buf.len() as u64 > cap {
         return Err(io::Error::new(
             io::ErrorKind::FileTooLarge,
@@ -88,46 +90,7 @@ pub fn read_capped(path: &Path, cap: u64) -> io::Result<Vec<u8>> {
 /// is `ErrorKind::InvalidInput` (`link: ...`), as is anything at the end
 /// that is not a regular file (a folder, a FIFO, a device).
 pub fn open_below(root: &Path, rel: &str) -> io::Result<File> {
-    use std::os::unix::ffi::OsStrExt;
-    let invalid = |what: &str, path: &Path| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("{what}: {}", path.display()),
-        )
-    };
-    let parts: Vec<&str> = rel.split('/').collect();
-    if parts
-        .iter()
-        .any(|part| part.is_empty() || *part == "." || *part == "..")
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("not a plain relative path: {rel}"),
-        ));
-    }
-    // What an open refused: a link, or (for a folder on the way) something
-    // that is not a folder. Asked only to word the error.
-    let refused = |e: io::Error, path: &Path, folder: bool| {
-        if !matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) {
-            return e;
-        }
-        match fs::symlink_metadata(path) {
-            Ok(meta) if meta.file_type().is_symlink() => invalid("link", path),
-            Ok(_) if folder => invalid("not a folder", path),
-            _ => e,
-        }
-    };
-    let mut path = root.to_path_buf();
-    // `root` itself is the caller's and may be reached through links.
-    let folder = libc::O_PATH | libc::O_DIRECTORY;
-    let mut dir = open_at(None, root.as_os_str().as_bytes(), folder)?;
-    let (last, folders) = parts.split_last().expect("split gives one part at least");
-    for part in folders {
-        path.push(part);
-        dir = open_at(Some(&dir), part.as_bytes(), folder | libc::O_NOFOLLOW)
-            .map_err(|e| refused(e, &path, true))?;
-    }
-    path.push(last);
+    let (dir, last, path) = walk_below(root, rel)?;
     // Non-blocking: opening a FIFO must not wait for a writer.
     let file = open_at(
         Some(&dir),
@@ -139,6 +102,55 @@ pub fn open_below(root: &Path, rel: &str) -> io::Result<File> {
         return Err(invalid("not a regular file", &path));
     }
     Ok(file)
+}
+
+fn invalid(what: &str, path: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("{what}: {}", path.display()),
+    )
+}
+
+/// What an open refused: a link, or (for a folder on the way) something
+/// that is not a folder. Asked only to word the error.
+fn refused(e: io::Error, path: &Path, folder: bool) -> io::Error {
+    if !matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) {
+        return e;
+    }
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => invalid("link", path),
+        Ok(_) if folder => invalid("not a folder", path),
+        _ => e,
+    }
+}
+
+/// The walk of [`open_below`] up to the folder that holds the last part of
+/// `rel`: that folder (an `O_PATH` descriptor), the last part, and the
+/// whole path for messages.
+fn walk_below<'a>(root: &Path, rel: &'a str) -> io::Result<(File, &'a str, PathBuf)> {
+    use std::os::unix::ffi::OsStrExt;
+    let parts: Vec<&str> = rel.split('/').collect();
+    if parts
+        .iter()
+        .any(|part| part.is_empty() || *part == "." || *part == "..")
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("not a plain relative path: {rel}"),
+        ));
+    }
+    let mut path = root.to_path_buf();
+    // `root` itself is the caller's and may be reached through links.
+    let folder = libc::O_PATH | libc::O_DIRECTORY;
+    let mut dir = open_at(None, root.as_os_str().as_bytes(), folder)?;
+    let (last, folders) = parts.split_last().expect("split gives one part at least");
+    for part in folders {
+        path.push(part);
+        dir = open_at(Some(&dir), part.as_bytes(), folder | libc::O_NOFOLLOW)
+            .map_err(|e| refused(e, &path, true))?;
+    }
+    path.push(last);
+    Ok((dir, last, path))
 }
 
 /// `openat(dir, name, flags | O_CLOEXEC)`; without `dir`, `name` is a path
@@ -164,20 +176,36 @@ fn open_at(dir: Option<&File>, name: &[u8], flags: libc::c_int) -> io::Result<Fi
     Ok(unsafe { File::from_raw_fd(fd) })
 }
 
+/// Removes the file `root/rel` (`rel` `/`-separated) without following a
+/// link anywhere below `root`: the folders on the way are walked as in
+/// [`open_below`] (a link there is `ErrorKind::InvalidInput`), and a link at
+/// the end is removed itself, not what it points at. `Ok(false)`: nothing
+/// was there (the file, or a folder on the way).
+pub fn remove_file_below(root: &Path, rel: &str) -> io::Result<bool> {
+    use std::os::fd::AsRawFd;
+    let (dir, last, _) = match walk_below(root, rel) {
+        Ok(found) => found,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    let name = std::ffi::CString::new(last)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in a path"))?;
+    // SAFETY: `dir` is an open descriptor and `name` a NUL-terminated
+    // string, both alive for the call; no other memory is passed.
+    if unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) } == 0 {
+        return Ok(true);
+    }
+    match io::Error::last_os_error() {
+        e if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        e => Err(e),
+    }
+}
+
 /// Like [`read_capped`] for `root/rel` (`rel` `/`-separated), without
 /// following a link anywhere below `root` ([`open_below`]). A link is
 /// `ErrorKind::InvalidInput`.
 pub fn read_capped_below(root: &Path, rel: &str, cap: u64) -> io::Result<Vec<u8>> {
-    let file = open_below(root, rel)?;
-    let mut buf = Vec::new();
-    file.take(cap.saturating_add(1)).read_to_end(&mut buf)?;
-    if buf.len() as u64 > cap {
-        return Err(io::Error::new(
-            io::ErrorKind::FileTooLarge,
-            format!("larger than {cap} bytes"),
-        ));
-    }
-    Ok(buf)
+    read_capped_from(open_below(root, rel)?, cap)
 }
 
 /// Regular files under `root` as `/`-separated relative paths with their full
@@ -291,12 +319,15 @@ pub fn entry_modes(root: &Path, limits: Limits) -> Result<BTreeMap<String, u32>,
     Ok(out)
 }
 
-/// Contents of every regular file under `root`, by relative path.
+/// Contents of every regular file under `root`, by relative path. Each file
+/// is opened from `root` without following a link ([`open_below`]): a
+/// folder or file swapped for a link after the listing is an error, not a
+/// read of what the link points at.
 pub fn read_tree(root: &Path, limits: Limits) -> Result<BTreeMap<String, Vec<u8>>, WalkError> {
     let mut total = 0u64;
     let mut out = BTreeMap::new();
-    for (rel, path) in list_files(root, limits, &[])? {
-        let content = read_within(&path, &rel, limits, total)?;
+    for (rel, _) in list_files(root, limits, &[])? {
+        let (content, _) = read_within(root, &rel, limits, total)?;
         total += content.len() as u64;
         out.insert(rel, content);
     }
@@ -313,34 +344,40 @@ pub fn copy_tree(
 ) -> Result<BTreeMap<String, Vec<u8>>, WalkError> {
     let mut total = 0u64;
     let mut out = BTreeMap::new();
-    for (rel, path) in list_files(src, limits, skip_top)? {
-        let content = read_within(&path, &rel, limits, total)?;
+    for (rel, _) in list_files(src, limits, skip_top)? {
+        let (content, mode) = read_within(src, &rel, limits, total)?;
         total += content.len() as u64;
         let target = dst.join(&rel);
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent).map_err(|e| WalkError::Io(rel.clone(), e))?;
         }
         fs::write(&target, &content).map_err(|e| WalkError::Io(rel.clone(), e))?;
-        let mode = fs::metadata(&path)
-            .map_err(|e| WalkError::Io(rel.clone(), e))?
-            .permissions()
-            .mode()
-            & 0o777;
-        fs::set_permissions(&target, fs::Permissions::from_mode(mode))
+        fs::set_permissions(&target, fs::Permissions::from_mode(mode & 0o777))
             .map_err(|e| WalkError::Io(rel.clone(), e))?;
         out.insert(rel, content);
     }
     Ok(out)
 }
 
-fn read_within(path: &Path, rel: &str, limits: Limits, used: u64) -> Result<Vec<u8>, WalkError> {
-    read_capped(path, limits.max_bytes.saturating_sub(used)).map_err(|e| {
+/// The content and permission bits of the file `root/rel` of a walk, both
+/// taken from one descriptor opened without following a link below `root`.
+fn read_within(
+    root: &Path,
+    rel: &str,
+    limits: Limits,
+    used: u64,
+) -> Result<(Vec<u8>, u32), WalkError> {
+    let failed = |e: io::Error| WalkError::Io(rel.to_string(), e);
+    let file = open_below(root, rel).map_err(failed)?;
+    let mode = file.metadata().map_err(failed)?.permissions().mode();
+    let content = read_capped_from(file, limits.max_bytes.saturating_sub(used)).map_err(|e| {
         if e.kind() == io::ErrorKind::FileTooLarge {
             WalkError::TooLarge(limits.max_bytes)
         } else {
-            WalkError::Io(rel.to_string(), e)
+            failed(e)
         }
-    })
+    })?;
+    Ok((content, mode))
 }
 
 /// The folder every temporary folder of rustport goes under:
@@ -484,6 +521,95 @@ mod tests {
             read_capped_below(&root, "a/b.py", 0).unwrap_err().kind(),
             io::ErrorKind::FileTooLarge
         );
+    }
+
+    /// What rustport removes under a folder someone else may have made
+    /// (`--target-dir`) is removed there, never where a link points.
+    #[test]
+    fn remove_file_below_follows_no_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("target");
+        write(&root.join("release/bin"), "old");
+        write(&dir.path().join("out/bin"), "KEEP");
+        write(&dir.path().join("victim"), "KEEP");
+        assert!(remove_file_below(&root, "release/bin").unwrap());
+        assert!(!root.join("release/bin").exists());
+        // Nothing there: the file, or a folder on the way.
+        assert!(!remove_file_below(&root, "release/bin").unwrap());
+        assert!(!remove_file_below(&root, "debug/bin").unwrap());
+
+        // A link at the end is removed itself, not what it points at.
+        std::os::unix::fs::symlink(dir.path().join("victim"), root.join("release/bin")).unwrap();
+        assert!(remove_file_below(&root, "release/bin").unwrap());
+        assert!(fs::symlink_metadata(root.join("release/bin")).is_err());
+        assert_eq!(
+            fs::read_to_string(dir.path().join("victim")).unwrap(),
+            "KEEP"
+        );
+
+        // A folder on the way that is a link is refused, the file kept.
+        fs::remove_dir(root.join("release")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("out"), root.join("release")).unwrap();
+        let err = remove_file_below(&root, "release/bin").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{err}");
+        assert!(err.to_string().contains("link: "), "{err}");
+        assert_eq!(
+            fs::read_to_string(dir.path().join("out/bin")).unwrap(),
+            "KEEP"
+        );
+        for rel in ["../victim", "release/../../victim", "", "/victim"] {
+            assert!(remove_file_below(&root, rel).is_err(), "{rel}");
+        }
+        assert!(dir.path().join("victim").exists());
+    }
+
+    /// The files of a walk are read through descriptors from the root of
+    /// the walk: a folder that became a link after it was listed is
+    /// refused, not read through.
+    #[test]
+    fn tree_reads_follow_no_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("tree");
+        write(&root.join("a/f.txt"), "f");
+        write(&dir.path().join("out/secret.txt"), "SECRET");
+        fs::set_permissions(root.join("a/f.txt"), fs::Permissions::from_mode(0o640)).unwrap();
+        let (content, mode) = read_within(&root, "a/f.txt", TREE_LIMITS, 0).unwrap();
+        assert_eq!((content.as_slice(), mode & 0o777), (&b"f"[..], 0o640));
+
+        std::os::unix::fs::symlink(dir.path().join("out"), root.join("d")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("out/secret.txt"), root.join("a/l.txt"))
+            .unwrap();
+        for rel in ["d/secret.txt", "a/l.txt"] {
+            match read_within(&root, rel, TREE_LIMITS, 0) {
+                Err(WalkError::Io(shown, e)) => {
+                    assert_eq!(shown, rel);
+                    assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{rel}: {e}");
+                }
+                other => panic!("{rel}: the link was followed: {other:?}"),
+            }
+        }
+        // The cap of a walk still applies.
+        let small = Limits {
+            max_entries: 10,
+            max_bytes: 3,
+        };
+        assert!(matches!(
+            read_within(&root, "a/f.txt", small, 3),
+            Err(WalkError::TooLarge(3))
+        ));
+
+        // Whole walks behave as before: contents, and modes for a copy.
+        fs::remove_file(root.join("d")).unwrap();
+        fs::remove_file(root.join("a/l.txt")).unwrap();
+        let copy = dir.path().join("copy");
+        fs::create_dir(&copy).unwrap();
+        let copied = copy_tree(&root, &copy, TREE_LIMITS, &[]).unwrap();
+        assert_eq!(copied, read_tree(&root, TREE_LIMITS).unwrap());
+        let mode = fs::metadata(copy.join("a/f.txt"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o640);
     }
 
     #[test]

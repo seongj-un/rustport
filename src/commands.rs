@@ -232,6 +232,8 @@ const CACHEDIR_TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n\
 /// other folders) to a folder marked with `CACHEDIR.TAG`. A new or empty folder
 /// gets the tag, as does one cargo already built in (`.rustc_info.json`); any
 /// other non-empty folder is refused, so a wrong path never gets cleaned.
+/// A `release` in it that is not a real folder is refused too: cargo would
+/// write, and rustport would delete and run, wherever a link there points.
 pub fn prepare_target_dir(dir: &Path) -> Result<PathBuf, Error> {
     let fail = |e: std::io::Error| {
         Error::failed(format!(
@@ -240,6 +242,12 @@ pub fn prepare_target_dir(dir: &Path) -> Result<PathBuf, Error> {
         ))
     };
     let dir = std::path::absolute(dir).map_err(fail)?;
+    if fs::symlink_metadata(dir.join("release")).is_ok_and(|meta| !meta.is_dir()) {
+        return Err(Error::usage(format!(
+            "--target-dir 폴더의 release가 폴더가 아닙니다(링크 불가). 새 경로나 빈 폴더를 주세요: {}",
+            show_path(&dir)
+        )));
+    }
     let tag = dir.join("CACHEDIR.TAG");
     let tag_refused = || {
         Error::usage(format!(
@@ -274,7 +282,13 @@ pub fn prepare_target_dir(dir: &Path) -> Result<PathBuf, Error> {
                 .filter_map(|entry| entry.ok().map(|e| e.file_name()))
                 .filter(|name| name != ".rustport.lock")
                 .collect();
-            if !names.is_empty() && !names.iter().any(|name| name == ".rustc_info.json") {
+            // Another rustport given the same new folder at the same moment
+            // may have tagged it since the look above: then the folder is
+            // what that look accepts.
+            if !names.is_empty()
+                && !names.iter().any(|name| name == ".rustc_info.json")
+                && !fs::symlink_metadata(&tag).is_ok_and(|m| m.is_file())
+            {
                 return Err(Error::usage(format!(
                     "--target-dir 폴더가 비어 있지 않은데 cargo 빌드 폴더도 아닙니다(CACHEDIR.TAG 없음). 새 경로나 빈 폴더를 주세요: {}",
                     show_path(&dir)
@@ -470,6 +484,19 @@ pub fn prepare_converted_build(
     prepare_build(crate_dir, target_dir, isolation, Origin::Converted(runtime))
 }
 
+/// Removes `release/<name>` of an earlier build from the build folder,
+/// through no link: a `release` put there as a link is an error, and
+/// nothing is removed where it points.
+pub(crate) fn remove_built(target: &Path, name: &str) -> Result<(), Error> {
+    match fsutil::remove_file_below(target, &format!("release/{name}")) {
+        Ok(_) => Ok(()),
+        Err(e) => Err(Error::failed(format!(
+            "이전 빌드 결과를 지우지 못했습니다: {}: {e}",
+            show_path(&target.join("release").join(name))
+        ))),
+    }
+}
+
 /// Takes the lock of a `--target-dir` folder: one build at a time in it.
 /// Every command that builds in such a folder locks it through here.
 pub(crate) fn lock_target_dir(dir: &Path) -> Result<File, Error> {
@@ -651,18 +678,8 @@ impl PreparedBuild {
         let spec = cargo_spec(args, &copy, &tmp, confine);
         // A crate whose binary has another name must not find an earlier
         // crate's binary under this name.
+        remove_built(&target, bin)?;
         let path = target.join("release").join(bin);
-        match fs::remove_file(&path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
-                return Err(Error::failed(format!(
-                    "이전 빌드 결과를 지우지 못했습니다: {}: {e}",
-                    show_path(&path)
-                ))
-                .into());
-            }
-        }
         let what = if options.check {
             "cargo check"
         } else {
@@ -1378,6 +1395,74 @@ mod tests {
         assert!(!tmp.path().join("locked").exists());
         fs::remove_file(dir.join(".rustport.lock")).unwrap();
         assert!(lock_target_dir(&dir).is_ok());
+    }
+
+    /// A `release` in `--target-dir` that is a link would send cargo's
+    /// output, and what rustport deletes and runs, where it points.
+    #[test]
+    fn target_dir_refuses_a_linked_release_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path().join("out");
+        fs::create_dir_all(&out).unwrap();
+        fs::write(out.join("demo"), "KEEP").unwrap();
+
+        // Tagged like a cargo build folder, as someone else's tree may be.
+        let target = tmp.path().join("target");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("CACHEDIR.TAG"), CACHEDIR_TAG).unwrap();
+        std::os::unix::fs::symlink(&out, target.join("release")).unwrap();
+        let err = prepare_target_dir(&target).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Usage, "{}", err.message());
+        assert!(err.message().contains("release"), "{}", err.message());
+
+        // Not tagged yet: the same answer, and no tag is written first.
+        let untagged = tmp.path().join("untagged");
+        fs::create_dir_all(&untagged).unwrap();
+        fs::write(untagged.join(".rustc_info.json"), "{}").unwrap();
+        std::os::unix::fs::symlink(&out, untagged.join("release")).unwrap();
+        let err = prepare_target_dir(&untagged).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Usage, "{}", err.message());
+        assert!(!untagged.join("CACHEDIR.TAG").exists());
+
+        // The removal itself goes through no link either.
+        assert!(remove_built(&target, "demo").is_err());
+        assert_eq!(fs::read_to_string(out.join("demo")).unwrap(), "KEEP");
+
+        // A real release folder is used as before.
+        fs::remove_file(target.join("release")).unwrap();
+        fs::create_dir(target.join("release")).unwrap();
+        fs::write(target.join("release/demo"), "old").unwrap();
+        prepare_target_dir(&target).unwrap();
+        remove_built(&target, "demo").unwrap();
+        assert!(!target.join("release/demo").exists());
+        remove_built(&target, "demo").unwrap();
+    }
+
+    /// Two rustport runs given the same new `--target-dir` at the same
+    /// moment both get it: the one that comes second finds the first one's
+    /// tag, not a "folder that is not a cargo build folder".
+    #[test]
+    fn target_dir_prepares_under_concurrent_starts() {
+        let tmp = tempfile::tempdir().unwrap();
+        for round in 0..300 {
+            let dir = tmp.path().join(format!("t{round}"));
+            let barrier = std::sync::Barrier::new(8);
+            std::thread::scope(|scope| {
+                let runs: Vec<_> = (0..8)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            barrier.wait();
+                            prepare_target_dir(&dir).map(|_| ())
+                        })
+                    })
+                    .collect();
+                for run in runs {
+                    if let Err(e) = run.join().unwrap() {
+                        panic!("round {round}: {}", e.message());
+                    }
+                }
+            });
+        }
     }
 
     /// Every build of a conversion goes through `prepare_converted_build`,

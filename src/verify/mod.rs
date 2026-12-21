@@ -994,7 +994,12 @@ fn feedback(
         let bytes = fsutil::read_capped_below(&case.dir, &rel, 1024 * 1024).unwrap_or_default();
         clip(&String::from_utf8_lossy(&bytes), FEEDBACK_STDIN_CHARS)
     });
-    let input_files = fsutil::read_tree(&case.input_dir(), TREE_LIMITS)
+    // The same input folder a run copies: never a link's target.
+    let input_files = case
+        .real_input_dir()
+        .ok()
+        .flatten()
+        .and_then(|dir| fsutil::read_tree(&dir, TREE_LIMITS).ok())
         .map(|tree| tree.into_keys().collect())
         .unwrap_or_default();
     let mut differences = Vec::new();
@@ -1435,6 +1440,32 @@ mod tests {
             error: Error::failed("cargo check이(가) 끝나지 않았습니다"),
             messages: messages.as_bytes().to_vec(),
         }
+    }
+
+    /// The input file names of the prompt come from the case's own input
+    /// folder, not from where a link put in its place points.
+    #[test]
+    fn the_input_listing_follows_no_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("case");
+        std::fs::create_dir_all(dir.join("input")).unwrap();
+        std::fs::create_dir_all(tmp.path().join("out")).unwrap();
+        std::fs::write(dir.join("input/in.txt"), "hello\n").unwrap();
+        std::fs::write(tmp.path().join("out/SECRET.txt"), "x\n").unwrap();
+        let case = Case {
+            name: "t".into(),
+            dir: dir.clone(),
+            args: Vec::new(),
+            stdin: None,
+            env: std::collections::BTreeMap::new(),
+            stderr: crate::sample::StderrMode::Exact,
+            timeout: std::time::Duration::from_secs(1),
+        };
+        let seen = Observed::default();
+        assert_eq!(feedback(&case, &seen, &seen, &[]).input_files, ["in.txt"]);
+        std::fs::rename(dir.join("input"), dir.join("input-real")).unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("out"), dir.join("input")).unwrap();
+        assert!(feedback(&case, &seen, &seen, &[]).input_files.is_empty());
     }
 
     /// The stdin excerpt of the prompt is read without following a link.
