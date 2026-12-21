@@ -77,6 +77,34 @@ impl Case {
         self.dir.join("input")
     }
 
+    /// The stdin file as a `/`-separated path below the case folder, for
+    /// [`fsutil::open_below`]: the file is opened without following a link
+    /// each time it is read, not only when the case is loaded.
+    pub fn stdin_rel(&self) -> io::Result<Option<String>> {
+        let Some(path) = &self.stdin else {
+            return Ok(None);
+        };
+        let rel = path
+            .strip_prefix(&self.dir)
+            .ok()
+            .and_then(|rel| {
+                rel.components()
+                    .map(|part| match part {
+                        Component::Normal(name) => name.to_str(),
+                        _ => None,
+                    })
+                    .collect::<Option<Vec<&str>>>()
+            })
+            .filter(|parts| !parts.is_empty())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("not below the case folder: {}", path.display()),
+                )
+            })?;
+        Ok(Some(rel.join("/")))
+    }
+
     /// Where `record` stores the original's results.
     pub fn expected_dir(&self) -> PathBuf {
         self.dir.join("expected")
@@ -304,11 +332,23 @@ fn load_case(dir: PathBuf, name: String) -> Result<Case, Error> {
                     "stdin 값은 케이스 폴더 안의 상대 경로여야 합니다: {rel:?}"
                 )));
             }
-            let path = dir.join(rel_path);
-            if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
-                return Err(bad(format!("stdin 파일이 없습니다: {rel:?}")));
+            // Every part is a plain name (checked above), so joining them
+            // with `/` names the same file for `open_below`, which follows
+            // no link on the way or at the end.
+            let parts: Vec<&str> = rel_path
+                .components()
+                .filter_map(|part| part.as_os_str().to_str())
+                .collect();
+            match fsutil::open_below(&dir, &parts.join("/")) {
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::InvalidInput => {
+                    return Err(bad(format!(
+                        "stdin 파일은 링크가 아닌 일반 파일이어야 합니다(경로 중간의 폴더도 링크 불가): {rel:?}"
+                    )));
+                }
+                Err(_) => return Err(bad(format!("stdin 파일이 없습니다: {rel:?}"))),
             }
-            Some(path)
+            Some(dir.join(rel_path))
         }
     };
     for (key, value) in &file.env {
@@ -569,6 +609,35 @@ mod tests {
             let message = usage_message(load(dir.path()));
             assert!(message.contains(expect), "{toml}: {message}");
         }
+    }
+
+    #[test]
+    fn load_refuses_a_stdin_path_through_a_link() {
+        // A folder link on the way to the stdin file would feed a file
+        // outside the sample to the program, and to the prompt.
+        let outside = tempfile::tempdir().unwrap();
+        write(&outside.path().join("secret"), "SECRET");
+        for (link, target, stdin) in [
+            ("d", outside.path().to_path_buf(), "d/secret"),
+            ("l", outside.path().join("secret"), "l"),
+        ] {
+            let toml = format!("stdin = \"{stdin}\"\n");
+            let dir = sample_with(SAMPLE_TOML, &[("a", &toml)]);
+            std::os::unix::fs::symlink(&target, dir.path().join("cases/a").join(link)).unwrap();
+            let message = usage_message(load(dir.path()));
+            assert!(
+                message.contains("stdin 파일은 링크가 아닌 일반 파일이어야 합니다"),
+                "{stdin}: {message}"
+            );
+        }
+        // The same file in a real folder of the case is fine.
+        let dir = sample_with(SAMPLE_TOML, &[("a", "stdin = \"d/in.txt\"\n")]);
+        write(&dir.path().join("cases/a/d/in.txt"), "hello");
+        let sample = load(dir.path()).unwrap();
+        assert_eq!(
+            sample.cases[0].stdin_rel().unwrap().as_deref(),
+            Some("d/in.txt")
+        );
     }
 
     #[test]

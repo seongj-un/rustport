@@ -3,6 +3,8 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs::{self, File};
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -239,8 +241,21 @@ pub fn prepare_target_dir(dir: &Path) -> Result<PathBuf, Error> {
     };
     let dir = std::path::absolute(dir).map_err(fail)?;
     let tag = dir.join("CACHEDIR.TAG");
-    if fs::symlink_metadata(&tag).is_ok_and(|m| m.is_file()) {
-        return Ok(dir);
+    let tag_refused = || {
+        Error::usage(format!(
+            "--target-dir 폴더의 CACHEDIR.TAG가 일반 파일이 아닙니다(링크 불가). 새 경로나 빈 폴더를 주세요: {}",
+            show_path(&dir)
+        ))
+    };
+    match fs::symlink_metadata(&tag) {
+        Ok(meta) if meta.is_file() => return Ok(dir),
+        Ok(_) => return Err(tag_refused()),
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) => {}
+        Err(e) => return Err(fail(e)),
     }
     match fs::symlink_metadata(&dir) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -267,7 +282,17 @@ pub fn prepare_target_dir(dir: &Path) -> Result<PathBuf, Error> {
             }
         }
     }
-    fs::write(&tag, CACHEDIR_TAG).map_err(fail)?;
+    // `create_new` never writes through a link put there meanwhile; a tag
+    // another rustport wrote at the same moment is as good as ours.
+    match File::options().write(true).create_new(true).open(&tag) {
+        Ok(mut file) => file.write_all(CACHEDIR_TAG.as_bytes()).map_err(fail)?,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            if !fs::symlink_metadata(&tag).is_ok_and(|m| m.is_file()) {
+                return Err(tag_refused());
+            }
+        }
+        Err(e) => return Err(fail(e)),
+    }
     Ok(dir)
 }
 
@@ -449,6 +474,27 @@ pub fn prepare_converted_build(
 /// `Cargo.lock` and downloads the dependencies outside the sandbox (no
 /// crate code runs), and prepares the confinement of the build (see
 /// [`build_rust`]).
+/// Takes the lock of a `--target-dir` folder: one build at a time in it.
+fn lock_target_dir(dir: &Path) -> Result<File, Error> {
+    let fail = |e: std::io::Error| {
+        Error::failed(format!(
+            "--target-dir 폴더를 잠그지 못했습니다: {}: {e}",
+            show_path(dir)
+        ))
+    };
+    // `O_NOFOLLOW`: a lock name that is a link is an error, not a file
+    // made or locked wherever it points.
+    let lock = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(dir.join(".rustport.lock"))
+        .map_err(fail)?;
+    lock.lock().map_err(fail)?;
+    Ok(lock)
+}
+
 pub fn prepare_build(
     crate_dir: &Path,
     target_dir: Option<&Path>,
@@ -457,19 +503,7 @@ pub fn prepare_build(
 ) -> Result<PreparedBuild, BuildFailure> {
     let (target, target_tmp, lock) = match target_dir {
         Some(dir) => {
-            let fail = |e: std::io::Error| {
-                Error::failed(format!(
-                    "--target-dir 폴더를 잠그지 못했습니다: {}: {e}",
-                    show_path(dir)
-                ))
-            };
-            let lock = File::options()
-                .create(true)
-                .truncate(false)
-                .write(true)
-                .open(dir.join(".rustport.lock"))
-                .map_err(fail)?;
-            lock.lock().map_err(fail)?;
+            let lock = lock_target_dir(dir)?;
             (dir.to_path_buf(), None, Some(lock))
         }
         None => {
@@ -1301,6 +1335,49 @@ fn print_json(sample: &Sample, reports: &[CaseReport], passed: usize) -> Result<
 mod tests {
     use super::*;
     use crate::error::ErrorKind;
+
+    /// `--target-dir` may sit in a tree someone else made: a `CACHEDIR.TAG`
+    /// or `.rustport.lock` there that is a link must not be written through.
+    #[test]
+    fn target_dir_writes_through_no_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let victim = tmp.path().join("victim");
+        fs::write(&victim, "KEEP").unwrap();
+
+        // A cargo build folder whose tag is a link is refused, target kept.
+        let linked = tmp.path().join("linked");
+        fs::create_dir_all(&linked).unwrap();
+        fs::write(linked.join(".rustc_info.json"), "{}").unwrap();
+        std::os::unix::fs::symlink(&victim, linked.join("CACHEDIR.TAG")).unwrap();
+        let err = prepare_target_dir(&linked).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Usage, "{}", err.message());
+        assert!(err.message().contains("CACHEDIR.TAG"), "{}", err.message());
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "KEEP");
+
+        // A link to nothing is not created through either.
+        let dangling = tmp.path().join("dangling");
+        fs::create_dir_all(&dangling).unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("made"), dangling.join("CACHEDIR.TAG")).unwrap();
+        assert!(prepare_target_dir(&dangling).is_err());
+        assert!(!tmp.path().join("made").exists());
+
+        // New, empty and already tagged folders work as before.
+        let fresh = tmp.path().join("fresh");
+        let dir = prepare_target_dir(&fresh).unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.join("CACHEDIR.TAG")).unwrap(),
+            CACHEDIR_TAG
+        );
+        assert_eq!(prepare_target_dir(&fresh).unwrap(), dir);
+
+        // The lock file: a link there is an error, and nothing is made
+        // where it points.
+        std::os::unix::fs::symlink(tmp.path().join("locked"), dir.join(".rustport.lock")).unwrap();
+        assert!(lock_target_dir(&dir).is_err());
+        assert!(!tmp.path().join("locked").exists());
+        fs::remove_file(dir.join(".rustport.lock")).unwrap();
+        assert!(lock_target_dir(&dir).is_ok());
+    }
 
     /// Every build of a conversion goes through `prepare_converted_build`,
     /// which checks by the rules for converted crates: `std::fs` outside

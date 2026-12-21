@@ -988,8 +988,10 @@ fn feedback(
     actual: &Observed,
     mismatches: &[Mismatch],
 ) -> CaseFeedback {
-    let stdin = case.stdin.as_ref().map(|path| {
-        let bytes = fsutil::read_capped(path, 1024 * 1024).unwrap_or_default();
+    // Read without following a link, like the copy the case ran with: a
+    // file outside the sample never reaches the prompt.
+    let stdin = case.stdin_rel().ok().flatten().map(|rel| {
+        let bytes = fsutil::read_capped_below(&case.dir, &rel, 1024 * 1024).unwrap_or_default();
         clip(&String::from_utf8_lossy(&bytes), FEEDBACK_STDIN_CHARS)
     });
     let input_files = fsutil::read_tree(&case.input_dir(), TREE_LIMITS)

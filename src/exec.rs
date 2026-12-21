@@ -755,11 +755,21 @@ fn run_case_in(
     // allows that only for this file, read only (the case folder, with
     // `expected/`, stays out of reach). It is copied before the rules are
     // made: they skip paths that do not exist.
-    let stdin = match &case.stdin {
-        Some(path) => {
+    // The case was checked when it was loaded, but the copy happens out
+    // here, unconfined: the file is opened again without following a link
+    // (a folder of the case swapped for one since then is refused).
+    let copy_failed =
+        |e: io::Error| CaseError::Setup(format!("stdin 파일을 복사하지 못했습니다: {e}"));
+    let stdin = match case.stdin_rel().map_err(copy_failed)? {
+        Some(rel) => {
             let copy = root.join("stdin");
-            fs::copy(path, &copy)
-                .map_err(|e| CaseError::Setup(format!("stdin 파일을 복사하지 못했습니다: {e}")))?;
+            let mut from = fsutil::open_below(&case.dir, &rel).map_err(copy_failed)?;
+            let mut to = File::options()
+                .write(true)
+                .create_new(true)
+                .open(&copy)
+                .map_err(copy_failed)?;
+            io::copy(&mut from, &mut to).map_err(copy_failed)?;
             Stdin::File(copy)
         }
         None => Stdin::Null,
