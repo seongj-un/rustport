@@ -282,13 +282,7 @@ pub fn prepare_target_dir(dir: &Path) -> Result<PathBuf, Error> {
                 .filter_map(|entry| entry.ok().map(|e| e.file_name()))
                 .filter(|name| name != ".rustport.lock")
                 .collect();
-            // Another rustport given the same new folder at the same moment
-            // may have tagged it since the look above: then the folder is
-            // what that look accepts.
-            if !names.is_empty()
-                && !names.iter().any(|name| name == ".rustc_info.json")
-                && !fs::symlink_metadata(&tag).is_ok_and(|m| m.is_file())
-            {
+            if !may_become_target_dir(&names, &tag) {
                 return Err(Error::usage(format!(
                     "--target-dir 폴더가 비어 있지 않은데 cargo 빌드 폴더도 아닙니다(CACHEDIR.TAG 없음). 새 경로나 빈 폴더를 주세요: {}",
                     show_path(&dir)
@@ -308,6 +302,17 @@ pub fn prepare_target_dir(dir: &Path) -> Result<PathBuf, Error> {
         Err(e) => return Err(fail(e)),
     }
     Ok(dir)
+}
+
+/// Whether a folder with these entries (the lock file left out) may become
+/// a build folder: it is empty, it is a cargo build folder already, or it
+/// has been tagged since the caller looked for the tag. The last is another
+/// rustport given the same new folder at the same moment: the folder is
+/// then what that first look accepts.
+fn may_become_target_dir(names: &[OsString], tag: &Path) -> bool {
+    names.is_empty()
+        || names.iter().any(|name| name == ".rustc_info.json")
+        || fs::symlink_metadata(tag).is_ok_and(|m| m.is_file())
 }
 
 /// Host variables cargo gets: only those that locate the Rust installation
@@ -620,8 +625,9 @@ pub fn prepare_build(
 }
 
 impl PreparedBuild {
-    /// Cleans the package's earlier outputs (with a given target folder) and
-    /// runs `cargo build --release` (or `cargo check`) confined.
+    /// Removes the earlier binary, cleans the package's earlier outputs
+    /// (with a given target folder) and runs `cargo build --release` (or
+    /// `cargo check`) confined.
     pub fn build(
         self,
         crate_dir: &Path,
@@ -649,6 +655,13 @@ impl PreparedBuild {
             manifest.clone().into(),
         ]);
         common.extend(["--target-dir".into(), target.clone().into()]);
+        // A crate whose binary has another name must not find an earlier
+        // crate's binary under this name. First of all, before cargo is
+        // given the folder: this removal goes through no link, so a
+        // `release` that became a link since `prepare_target_dir` looked
+        // stops the build here, and `cargo clean` below, which would
+        // follow it, does not run.
+        remove_built(&target, bin)?;
         if target_tmp.is_none() {
             let mut args: Vec<OsString> =
                 vec!["clean".into(), "-p".into(), package_name(&manifest)?.into()];
@@ -676,9 +689,6 @@ impl PreparedBuild {
             args.push("--message-format=json".into());
         }
         let spec = cargo_spec(args, &copy, &tmp, confine);
-        // A crate whose binary has another name must not find an earlier
-        // crate's binary under this name.
-        remove_built(&target, bin)?;
         let path = target.join("release").join(bin);
         let what = if options.check {
             "cargo check"
@@ -1463,6 +1473,82 @@ mod tests {
                 }
             });
         }
+    }
+
+    /// The judgement the concurrent starts above depend on, without the
+    /// race: a folder that holds only a tag written after the first look
+    /// is accepted, and nothing else about the judgement moves.
+    #[test]
+    fn a_folder_tagged_since_the_first_look_may_become_a_target_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tag = tmp.path().join("CACHEDIR.TAG");
+        let names = |names: &[&str]| -> Vec<OsString> { names.iter().map(Into::into).collect() };
+        assert!(may_become_target_dir(&names(&[]), &tag));
+        assert!(!may_become_target_dir(&names(&["notes.txt"]), &tag));
+        assert!(may_become_target_dir(
+            &names(&["notes.txt", ".rustc_info.json"]),
+            &tag
+        ));
+
+        // What the second of two starts sees: the first one's tag.
+        fs::write(&tag, CACHEDIR_TAG).unwrap();
+        assert!(may_become_target_dir(&names(&["CACHEDIR.TAG"]), &tag));
+
+        // A tag that is not a regular file is nobody's tag.
+        fs::remove_file(&tag).unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("elsewhere"), &tag).unwrap();
+        assert!(!may_become_target_dir(&names(&["CACHEDIR.TAG"]), &tag));
+        fs::write(tmp.path().join("elsewhere"), CACHEDIR_TAG).unwrap();
+        assert!(!may_become_target_dir(&names(&["CACHEDIR.TAG"]), &tag));
+    }
+
+    /// `release` is looked at once per command (`prepare_target_dir`). When
+    /// it becomes a link after that look, the build stops at the removal of
+    /// the earlier binary, before any cargo command is given the folder:
+    /// nothing where the link points is removed, locked or built.
+    #[test]
+    fn a_release_folder_swapped_for_a_link_stops_the_build_before_cargo() {
+        let tmp = tempfile::tempdir().unwrap();
+        let krate = tmp.path().join("crate");
+        fs::create_dir_all(krate.join("src")).unwrap();
+        fs::write(
+            krate.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        // With its lock file and no dependency, preparing runs no cargo.
+        fs::write(
+            krate.join("Cargo.lock"),
+            "version = 4\n\n[[package]]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::write(krate.join("src/main.rs"), "fn main() {}\n").unwrap();
+        let outside = tmp.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("demo"), "KEEP").unwrap();
+
+        let target = prepare_target_dir(&tmp.path().join("target")).unwrap();
+        let prepared = match prepare_build(&krate, Some(&target), Isolation::Off, Origin::Given) {
+            Ok(prepared) => prepared,
+            Err(failure) => panic!("not prepared: {}", failure.error.message()),
+        };
+        std::os::unix::fs::symlink(&outside, target.join("release")).unwrap();
+        let failure = match prepared.build(&krate, "demo", BuildOptions::default()) {
+            Err(failure) => failure,
+            Ok(_) => panic!("built through a release folder that is a link"),
+        };
+        let message = failure.error.message();
+        assert!(
+            message.contains("이전 빌드 결과를 지우지 못했습니다"),
+            "{message}"
+        );
+        let mut left: Vec<OsString> = fs::read_dir(&outside)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        left.sort();
+        assert_eq!(left, [OsString::from("demo")]);
+        assert_eq!(fs::read_to_string(outside.join("demo")).unwrap(), "KEEP");
     }
 
     /// Every build of a conversion goes through `prepare_converted_build`,

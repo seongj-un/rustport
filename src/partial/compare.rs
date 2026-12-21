@@ -311,6 +311,12 @@ pub(crate) fn build_with(
             (tmp.path().to_path_buf(), Some(tmp), None)
         }
     };
+    // An earlier library under this name must not pass for this build's.
+    // Removed as soon as the folder is ours, through no link, and a
+    // removal that fails stops the build.
+    if !check {
+        commands::remove_built(&target, template.library)?;
+    }
     let work = fsutil::temp_dir("rustport-partial-")
         .map_err(|e| Error::failed(format!("임시 폴더를 만들지 못했습니다: {e}")))?;
     let tmp = work.path().join("tmp");
@@ -423,9 +429,6 @@ pub(crate) fn build_with(
         }
     }
     let library = target.join("release").join(template.library);
-    if !check {
-        commands::remove_built(&target, template.library)?;
-    }
     commands::cargo_step(&spec, if check { "cargo check" } else { "cargo build" })?;
     if !check && !library.is_file() {
         return Err(Error::failed(format!(
@@ -1220,6 +1223,59 @@ mod tests {
             .to_string();
         assert!(message.contains("잠그지 못했습니다"), "{message}");
         assert!(!tmp.path().join("made").exists());
+    }
+
+    /// The earlier library is removed as soon as the build folder is
+    /// locked, before anything is copied or run, and a removal that fails
+    /// stops the build: a library that could not be removed would pass for
+    /// this build's.
+    #[test]
+    fn an_earlier_library_is_removed_before_anything_else() {
+        let tmp = tempfile::tempdir().unwrap();
+        let template = BindTemplate {
+            files: BTreeMap::new(),
+            env: &[],
+            build_rs_sha256: None,
+            records: &[],
+            runtime: CoreRuntime::Py,
+            library: "x.so",
+        };
+        let build = |target: &Path, check: bool| -> String {
+            build_with(
+                &tmp.path().join("no-partial"),
+                &template,
+                Some(target),
+                Isolation::Off,
+                check,
+            )
+            .err()
+            .expect("there is no partial folder to build")
+            .message()
+            .to_string()
+        };
+
+        // Removed, then the build goes on to its next step and fails there.
+        let target = commands::prepare_target_dir(&tmp.path().join("t")).unwrap();
+        fs::create_dir(target.join("release")).unwrap();
+        fs::write(target.join("release/x.so"), "old").unwrap();
+        let message = build(&target, false);
+        assert!(message.contains("복사하지 못했습니다"), "{message}");
+        assert!(!target.join("release/x.so").exists());
+
+        // `--check` builds no library and removes none.
+        fs::write(target.join("release/x.so"), "old").unwrap();
+        let message = build(&target, true);
+        assert!(message.contains("복사하지 못했습니다"), "{message}");
+        assert!(target.join("release/x.so").exists());
+
+        // What cannot be removed stops the build with that as the reason.
+        fs::remove_file(target.join("release/x.so")).unwrap();
+        fs::create_dir(target.join("release/x.so")).unwrap();
+        let message = build(&target, false);
+        assert!(
+            message.contains("이전 빌드 결과를 지우지 못했습니다"),
+            "{message}"
+        );
     }
 
     /// Each part of the verdict fails the comparison on its own (issue
