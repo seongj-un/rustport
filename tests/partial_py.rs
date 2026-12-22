@@ -1250,6 +1250,182 @@ fn suggest_counts_effects_behind_module_names_passed_values_and_class_bodies() {
     }
 }
 
+/// For each method name in `names`, a function of `module` calling it on
+/// an unhinted parameter in a branch the case does not take
+/// (`q_strip(t, k, rare)`), and a script passing each of them the object
+/// `make` makes.
+fn rare_callers(module: &str, names: &[&str], make: &str) -> (String, String) {
+    let mut callers = String::new();
+    let mut main = format!(
+        "import sys\n\nimport {module}\n\nif __name__ == \"__main__\":\n    rare = len(sys.argv) > 1\n    c = {module}.{make}\n"
+    );
+    for name in names {
+        callers.push_str(&format!(
+            "\n\ndef q_{name}(t, k: int, rare: bool) -> int:\n    if rare:\n        return t.{name}(k)\n    return k\n"
+        ));
+        main.push_str(&format!("    print({module}.q_{name}(c, 2, rare))\n"));
+    }
+    (callers, main)
+}
+
+/// Issue #108: what a builtin that calls its arguments is handed counts
+/// also when the code calls that builtin by another name (an import's `as`,
+/// also in a function and through a project module; a module-level name
+/// holding it, or one of two), when a `*` or `**` argument may hold it (a
+/// literal's items and a local dict's values included) and when it is
+/// `operator.call`; an outside function under the name of such a builtin
+/// is read as one, as before. Each method of `Loud` hands `print` so, and a function
+/// calling it by a builtin's method name on a branch the case never takes
+/// is left out. The same calls handed project functions, own methods and
+/// builtins stay (`Calm`), and so do a `*` argument past the callable, a
+/// `**` argument of a function that takes no callable by keyword and
+/// `iter` of one argument, which calls nothing it is handed.
+#[test]
+fn suggest_counts_what_a_renamed_builtin_or_a_spread_argument_is_handed() {
+    let loud = [
+        ("strip", "return fold(self.emit, [k])", "self.emit"),
+        (
+            "lstrip",
+            "return list(apply_each(self.emit, [k]))",
+            "self.emit",
+        ),
+        ("rstrip", "return list(APPLY(self.emit, [k]))", "self.emit"),
+        ("lower", "return list(CHAIN(self.emit, [k]))", "self.emit"),
+        (
+            "upper",
+            "return list(tools.USE(self.emit, [k]))",
+            "self.emit",
+        ),
+        ("title", "return far_fold(self.emit, [k])", "self.emit"),
+        ("format", "return tools.fold(self.emit, [k])", "self.emit"),
+        (
+            "split",
+            "from functools import reduce as inner\n        return inner(self.emit, [k])",
+            "self.emit",
+        ),
+        ("rsplit", "return EITHER([k], key=self.emit)", "self.emit"),
+        ("splitlines", "return EITHER(self.emit, [k])", "self.emit"),
+        (
+            "count",
+            "return sorted([k], **{\"key\": self.emit})",
+            "**{'key': self.emit}",
+        ),
+        (
+            "index",
+            "return list(map(*[self.emit, [k]]))",
+            "*[self.emit, [k]]",
+        ),
+        (
+            "find",
+            "opts = {\"key\": self.emit}\n        return max([k], **opts)",
+            "**opts",
+        ),
+        (
+            "rfind",
+            "return next(iter(*[self.emit, None]))",
+            "*[self.emit, None]",
+        ),
+        (
+            "center",
+            "return re.compile(\"a\").sub(*[self.emit, str(k)])",
+            "*[self.emit, str(k)]",
+        ),
+        ("ljust", "return operator.call(self.emit, k)", "self.emit"),
+        ("rjust", "return invoke(self.emit, k)", "self.emit"),
+        (
+            "expandtabs",
+            "return list(takewhile(self.emit, [k]))",
+            "self.emit",
+        ),
+    ];
+    let calm = [
+        (
+            "zfill",
+            "return fold(_add, [k, 1]) + far_fold(lambda a, b: a + b, [k, 1]) + next(iter(k))",
+        ),
+        (
+            "swapcase",
+            "return list(apply_each(self.rank, [k]))[0] + list(APPLY(_pure, [k]))[0] + list(CHAIN(int, [k]))[0]",
+        ),
+        (
+            "casefold",
+            "return operator.call(_pure, k) + list(map(_pure, *[[k]]))[0] + operator.add(k, 1)",
+        ),
+        (
+            "capitalize",
+            "return ORDER([k], key=_pure)[0] + max(*[k, 2]) + KEEP(k) + len(defaultdict(int, **{\"a\": k}))",
+        ),
+    ];
+    let mut text = String::from(concat!(
+        "import operator\nimport re\nfrom builtins import map as apply_each\nfrom collections import defaultdict\n",
+        "from dataclasses import dataclass\nfrom functools import reduce as fold\n",
+        "from itertools import compress as takewhile\nfrom operator import call as invoke\n\n",
+        "import tools\nfrom tools import fold as far_fold\n\n\n",
+        "def _pure(x):\n    return x\n\n\ndef _add(a, b):\n    return a + b\n\n\n",
+        "APPLY = map\nCHAIN = APPLY\nORDER = sorted\nKEEP = _pure\n",
+        "if len(\"ab\") > 1:\n    EITHER = filter\nelse:\n    EITHER = sorted\n\n\n",
+        "class Loud:\n    def __init__(self):\n        self.emit = print\n",
+    ));
+    for (name, body, _) in &loud {
+        text.push_str(&format!("\n    def {name}(self, k):\n        {body}\n"));
+    }
+    text.push_str("\n\n@dataclass\nclass Calm:\n    base: int\n\n    def rank(self, v):\n        return v + self.base\n");
+    for (name, body) in &calm {
+        text.push_str(&format!("\n    def {name}(self, k):\n        {body}\n"));
+    }
+    let names: Vec<&str> = loud
+        .iter()
+        .map(|(name, ..)| *name)
+        .chain(calm.iter().map(|(name, _)| *name))
+        .collect();
+    let (callers, main) = rare_callers("m11", &names, "Calm(1)");
+    text.push_str(&callers);
+    let dir = tempfile::tempdir().unwrap();
+    let sample = py_sample(
+        dir.path(),
+        "m11",
+        &[
+            ("m11.py", text.as_str()),
+            (
+                "tools.py",
+                "from functools import reduce as fold\n\nUSE = map\n",
+            ),
+            ("main.py", main.as_str()),
+        ],
+        &[("plain", "[]")],
+    );
+    let facts =
+        rustport::partial::read_facts(&sample.join("src")).unwrap_or_else(|e| panic!("{e:?}"));
+    let unknown = |id: &str| -> Vec<String> {
+        let found = facts.functions.iter().find(|f| f.id == id);
+        found
+            .unwrap_or_else(|| panic!("{id}"))
+            .unknown_calls
+            .iter()
+            .map(|(_, c)| c.clone())
+            .collect()
+    };
+    for (name, _, callee) in &loud {
+        assert_eq!(unknown(&format!("m11.py:Loud.{name}")), [*callee], "{name}");
+    }
+    for (name, _) in &calm {
+        let found = unknown(&format!("m11.py:Calm.{name}"));
+        assert!(found.is_empty(), "{name}: {found:?}");
+    }
+    let report = suggest(&sample, false, dir.path());
+    for (name, ..) in &loud {
+        let method = entry(&report, &format!("m11.py:Loud.{name}"));
+        assert!(codes(method).contains(&"dynamic".to_string()), "{method}");
+        let e = entry(&report, &format!("m11.py:q_{name}"));
+        assert_eq!(codes(e), ["method_calls"], "{name}: {e}");
+        assert!(details(e).contains(&format!(".{name}()")), "{name}: {e}");
+    }
+    for (name, _) in &calm {
+        let e = entry(&report, &format!("m11.py:q_{name}"));
+        assert!(codes(e).is_empty(), "{name}: {e}");
+    }
+}
+
 /// A function reading a module-level name uses what made it (Momus's
 /// second review of PR #97: `LOG.warning(..)` on `LOG =
 /// logging.getLogger(..)`, in a branch the case does not take, left
@@ -3265,6 +3441,79 @@ fn facts_read_module_names_passed_values_and_class_bodies_of_2000_in_time() {
                 .map(|i| format!("{file}:C{i}.EMIT"))
                 .collect();
             assert_eq!(named, oldest);
+            fastest = fastest.min(elapsed.as_secs_f64());
+        }
+        took.push(fastest);
+    }
+    assert!(
+        took[1] < 3.0 * took[0] + 1.0,
+        "n=2000 {:.2}s, n=4000 {:.2}s",
+        took[0],
+        took[1]
+    );
+}
+
+/// Following a called name to the builtin it is (issue #108) on worst
+/// shapes, n = 2000 and 4000 (4000 within three times 2000 plus a second):
+/// n functions, a thousand a file, each calling the end of a chain of n
+/// module-level names (`A1 = A0`, .., `A0 = map`, across the files; each
+/// name followed once), a name its own body imports, and a builtin with a
+/// `*` and a `**` argument; and one function of n such calls.
+#[test]
+fn facts_follow_renamed_builtins_of_2000_in_time() {
+    let mut took = Vec::new();
+    for n in [2000usize, 4000] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        let per_file = 1000;
+        for k in 0..n / per_file {
+            let mut text = if k == 0 {
+                "A_start = map\n".to_string()
+            } else {
+                format!(
+                    "from renamed{} import A{} as A_start\n",
+                    k - 1,
+                    k * per_file - 1
+                )
+            };
+            for i in k * per_file..(k + 1) * per_file {
+                let before = if i == k * per_file {
+                    "A_start".to_string()
+                } else {
+                    format!("A{}", i - 1)
+                };
+                text.push_str(&format!(
+                    "\n\nA{i} = {before}\n\n\ndef f{i}(k: int, emit) -> int:\n    from functools import reduce as fold{i}\n    list(A{i}(emit, [k]))\n    fold{i}(emit, [k])\n    list(map(*[emit, [k]]))\n    return sorted([k], **{{\"key\": emit}})[0]\n"
+                ));
+            }
+            write(&src.join(format!("renamed{k}.py")), &text);
+        }
+        let last = n - 1;
+        let file = format!("renamed{}", (n - 1) / per_file);
+        let calls: String = (0..n)
+            .map(|i| format!("    list(USE(emit, [{i}]))\n"))
+            .collect();
+        write(
+            &src.join("many.py"),
+            &format!(
+                "from {file} import A{last} as USE\n\n\ndef many(emit) -> int:\n{calls}    return 1\n"
+            ),
+        );
+        let mut fastest = f64::MAX;
+        for _ in 0..2 {
+            let started = Instant::now();
+            let facts = rustport::partial::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+            let elapsed = started.elapsed();
+            assert!(elapsed.as_secs() < 60, "n={n}: {elapsed:?}");
+            let unknown = |id: &str| -> Vec<&str> {
+                let f = facts.functions.iter().find(|f| f.id == id).unwrap();
+                f.unknown_calls.iter().map(|(_, c)| c.as_str()).collect()
+            };
+            assert_eq!(
+                unknown(&format!("{file}.py:f{last}")),
+                ["emit", "emit", "*[emit, [k]]", "**{'key': emit}"]
+            );
+            assert_eq!(unknown("many.py:many").len(), n);
             fastest = fastest.min(elapsed.as_secs_f64());
         }
         took.push(fastest);

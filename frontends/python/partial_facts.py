@@ -81,11 +81,12 @@ MAX_MADE_BASES = 64
 MAKES_UNKNOWN = "*"
 # The keywords of `json.load`/`loads` and `JSONDecoder` that it calls.
 JSON_HOOKS = ("object_hook", "object_pairs_hook", "parse_float", "parse_int", "parse_constant", "cls")
-# Builtins and outside functions that call what they are handed, by the
-# name called, with the argument positions and keywords holding it
-# (`map(f, xs)`, `sorted(xs, key=f)`, `functools.reduce(f, xs)`); `sort`
-# is any object's (`xs.sort(key=f)`). Argus's fourth review of PR #97:
-# `map(self.emit, [k])` called `print` where no fact looked.
+# Builtins and outside functions that call what they are handed, by their
+# own name (`called_args` follows the name the code calls them by to it),
+# with the argument positions and keywords holding it (`map(f, xs)`,
+# `sorted(xs, key=f)`, `functools.reduce(f, xs)`, `operator.call(f, x)`);
+# `sort` is any object's (`xs.sort(key=f)`). Argus's fourth review of PR
+# #97: `map(self.emit, [k])` called `print` where no fact looked.
 CALLING_ARGS = {
     "map": ((0,), ()), "filter": ((0,), ()), "iter": ((0,), ()),
     "sorted": ((), ("key",)), "min": ((), ("key",)), "max": ((), ("key",)),
@@ -96,6 +97,7 @@ CALLING_ARGS = {
     "bisect": ((), ("key",)), "bisect_left": ((), ("key",)), "bisect_right": ((), ("key",)),
     "insort": ((), ("key",)), "insort_left": ((), ("key",)), "insort_right": ((), ("key",)),
     "sort": ((), ("key",)),
+    "call": ((0,), ()),
     # `re.sub(pattern, repl, s)` calls `repl` for each match; `json` calls
     # its hooks for each value.
     "sub": ((1,), ("repl",)), "subn": ((1,), ("repl",)),
@@ -331,7 +333,10 @@ class Module:
         self.classes = {}     # name -> node
         self.state = {}       # module-level variable -> times bound at top level
         self.values = {}      # module-level variable -> the expressions bound to it
-        self.bindings = {}    # local -> ("module", dotted) | ("from", dotted, name) | ("external", root)
+        # local -> ("module", dotted) | ("from", dotted, name) of the
+        # project | ("external", root, name) of an outside module, the name
+        # None for the module itself (`import x as y`).
+        self.bindings = {}
         # local -> (dotted module, None) for `import x [as y]`, (module, name)
         # for `from x import name [as y]` of outside modules.
         self.imported = {}
@@ -361,7 +366,7 @@ class Module:
                 if dotted is not None and (node.level > 0 or dotted in project.packages):
                     self.bindings[local] = ("from", dotted, alias.name)
                 else:
-                    self.bindings[local] = ("external", (node.module or "").split(".")[0])
+                    self.bindings[local] = ("external", (node.module or "").split(".")[0], alias.name)
                     self.imported[local] = (node.module or "", alias.name)
         elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
@@ -384,7 +389,7 @@ class Module:
         if dotted in project.packages:
             self.bindings[local] = ("module", dotted)
         else:
-            self.bindings[local] = ("external", dotted.split(".")[0])
+            self.bindings[local] = ("external", dotted.split(".")[0], None)
 
 
 class ImportScope:
@@ -408,7 +413,7 @@ class ImportScope:
                     local = alias.asname or alias.name.split(".")[0]
                     dotted = alias.name if alias.asname else local
                     self.bindings[local] = ("module", dotted) if dotted in project.packages \
-                        else ("external", dotted.split(".")[0])
+                        else ("external", dotted.split(".")[0], None)
                     self.names.add(local)
             else:
                 dotted = project.resolve(module.rel, node.module, node.level)
@@ -419,7 +424,7 @@ class ImportScope:
                     if dotted is not None and (node.level > 0 or dotted in project.packages):
                         self.bindings[local] = ("from", dotted, alias.name)
                     else:
-                        self.bindings[local] = ("external", (node.module or "").split(".")[0])
+                        self.bindings[local] = ("external", (node.module or "").split(".")[0], alias.name)
                     self.names.add(local)
 
 
@@ -717,53 +722,73 @@ class Facts:
 
     def called_args(self, scope, call, local, imports):
         """The arguments `call` hands to what calls them (CALLING_ARGS): a
-        builtin's or an outside module's function of such a name, any
-        object's `sort`, or a method of CALLING_METHOD_ARGS on an object no
-        import names (`p.sub(repl, s)`). Past a `*` argument the positions
-        are not known, so that argument is one; so is a `**` argument when
-        a keyword is."""
+        builtin's or an outside module's function of such a name, by
+        whatever name the code calls it (`called_names`), any object's
+        `sort`, or a method of CALLING_METHOD_ARGS on an object no import
+        names (`p.sub(repl, s)`). Past a `*` argument the positions are not
+        known, so that argument is one, as it stands (`ast.Starred`), and so
+        is a `**` argument (`ast.keyword`) when a keyword is: neither is a
+        value, so what it holds is never known, a literal's items included
+        (issue #108: `map(*[self.emit, [k]])`)."""
         func = call.func
-        if isinstance(func, ast.Name):
-            name = func.id
-            if name not in CALLING_ARGS or (name in local and name not in imports.names):
-                return []
-            found, _ = self.resolve_chain(scope, name, [])
-            if found is None and name not in BUILTIN_NAMES or found is not None and found[0] != "external":
-                return []
-            positions, keywords = CALLING_ARGS[name]
-        elif isinstance(func, ast.Attribute):
-            name = func.attr
-            if name not in CALLING_ARGS and name not in CALLING_METHOD_ARGS:
-                return []
-            chain = dotted_chain(func)
-            found = None
-            if chain is not None and not (chain[0] in local and chain[0] not in imports.names):
-                found, _ = self.resolve_chain(scope, chain[0], chain[1])
-            if found is not None and found[0] == "external" and name in CALLING_ARGS:
-                positions, keywords = CALLING_ARGS[name]
-            elif name == "sort":
-                positions, keywords = CALLING_ARGS[name]
-            elif name in CALLING_METHOD_ARGS and (found is None or found[0] not in ("module", "external")) \
-                    and len(call.args) >= CALLING_METHOD_ARGS[name][2]:
-                positions, keywords, _ = CALLING_METHOD_ARGS[name]
-            else:
-                return []
-        else:
+        if not isinstance(func, (ast.Name, ast.Attribute)):
             return []
-        if name == "iter" and len(call.args) < 2:
+        chain = dotted_chain(func)
+        if chain is not None and chain[0] in local and chain[0] not in imports.names:
+            chain = None
+        if chain is None and isinstance(func, ast.Name):
+            # A local called by its name is an unknown call itself.
             return []
+        found, used = self.resolve_chain(scope, *chain) if chain is not None else (None, 0)
+        spread = any(isinstance(arg, ast.Starred) for arg in call.args)
+        rules = []
+        for name in self.called_names(func, chain, found, used):
+            if name in CALLING_ARGS and (name != "iter" or spread or len(call.args) >= 2):
+                rules.append(CALLING_ARGS[name])
+        if isinstance(func, ast.Attribute):
+            if func.attr == "sort":
+                rules.append(CALLING_ARGS["sort"])
+            elif func.attr in CALLING_METHOD_ARGS and (found is None or found[0] not in ("module", "external")):
+                positions, keywords, least = CALLING_METHOD_ARGS[func.attr]
+                if spread or len(call.args) >= least:
+                    rules.append((positions, keywords))
+        if not rules:
+            return []
+        positions = {p for rule in rules for p in rule[0]}
+        keywords = {k for rule in rules for k in rule[1]}
         out = []
         for i, arg in enumerate(call.args):
             if isinstance(arg, ast.Starred):
                 if any(p >= i for p in positions):
-                    out.append(arg.value)
+                    out.append(arg)
                 break
             if i in positions:
                 out.append(arg)
         for keyword in call.keywords:
-            if keyword.arg in keywords or (keyword.arg is None and keywords):
+            if keyword.arg is None:
+                if keywords:
+                    out.append(keyword)
+            elif keyword.arg in keywords:
                 out.append(keyword.value)
         return out
+
+    def called_names(self, func, chain, found, used):
+        """The names a called name or attribute (`func`, its `chain`
+        resolved to `found`, `used`; `resolve_chain`) may go by where it is
+        defined, a builtin's or an outside module's function's: the name as
+        written (`map`, `itertools.starmap`), the one an import renamed,
+        also in another project module (`from functools import reduce as
+        fold`), and the builtins a module-level name holds (`APPLY = map`,
+        `made_by`). A module-level name holding anything else is an unknown
+        call itself (`holds_function`)."""
+        if found is None:
+            return {func.id} if isinstance(func, ast.Name) and func.id in BUILTIN_NAMES else set()
+        whole = used == len(chain[1])
+        if found[0] == "external":
+            return {func.id if isinstance(func, ast.Name) else func.attr} | ({found[2]} if whole else set())
+        if found[0] == "state" and whole and self.holds_function(found[1], found[2]):
+            return self.made_by(found[1], found[2])[1]
+        return set()
 
     def method_of(self, owner, name):
         """The id of method `name` of class `owner` ((rel, class)), or
@@ -1284,7 +1309,8 @@ class Facts:
     def resolve_chain(self, module, root, attrs):
         """What `root.attrs...` names in `module`: ("function", rel, name),
         ("class", rel, name), ("state", rel, name), ("module", dotted),
-        ("external", root) or None, and how many attributes that took."""
+        ("external", root, the name imported or None for the module) or
+        None, and how many attributes that took."""
         binding = module.bindings.get(root)
         if binding is None:
             if root in module.functions:
@@ -1295,7 +1321,7 @@ class Facts:
                 return ("state", module.rel, root), 0
             return None, 0
         if binding[0] == "external":
-            return ("external", binding[1]), 0
+            return binding, 0
         if binding[0] == "module":
             dotted = binding[1]
         else:
@@ -1504,7 +1530,7 @@ class Facts:
                 return self.member(base_rel, binding[2], depth + 1) if base_rel else None
             if binding[0] == "module":
                 return ("module", binding[1])
-            return ("external", binding[1])
+            return binding
         return None
 
     def changed_through(self, module, target, receiver, local):
@@ -2084,8 +2110,9 @@ class Facts:
         # those are calls), a builtin (`str`, `str.lower`). The own object
         # (`map(self, ..)`, its `__call__`), what it holds (`self.emit`),
         # parameters, other locals, classes and outside modules' values are
-        # not known. A value the source says is a builtin value (`repl: str`
-        # handed to `re.sub`) is no callable: calling it runs no code.
+        # not known, nor is a `*` or `**` argument that may hold it. A value
+        # the source says is a builtin value (`repl: str` handed to
+        # `re.sub`) is no callable: calling it runs no code.
         def known_callable(value):
             if isinstance(value, (ast.Lambda, ast.Constant)) or receiver_kind(value) == BUILTIN:
                 return True
