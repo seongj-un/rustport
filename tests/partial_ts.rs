@@ -1291,6 +1291,294 @@ fn ts_facts_count_module_data_let_out_by_a_part_or_a_call() {
     }
 }
 
+/// The name in `{ cur }` is a use of the variable `cur`, as in `{ cur: cur
+/// }` (issue #131): module state, a constant, a function, a class, an
+/// import, a global and another module's namespace, in the function and in
+/// a closure of it. A parameter named like module state is the parameter.
+#[test]
+fn ts_facts_read_the_variable_of_a_shorthand_member() {
+    let mut lib = String::from(
+        r#"import { readFileSync } from "node:fs";
+import * as other from "./other.ts";
+const TABLE = [1, 2];
+let cur = 0;
+export class Row { n = 0; }
+export function helper(): void { cur += 1; }
+export function hidden(cur: number): object { return { cur }; }
+"#,
+    );
+    // `{ X }` and `{ X: X }` of every name, each in its own function.
+    let names = [
+        "TABLE",
+        "cur",
+        "Row",
+        "helper",
+        "readFileSync",
+        "console",
+        "other",
+    ];
+    for name in names {
+        for (kind, member) in [("s", name.to_string()), ("l", format!("{name}: {name}"))] {
+            lib.push_str(&format!(
+                "export function {name}_{kind}(): object {{ return {{ {member} }}; }}\n\
+                 export function {name}In_{kind}(): object {{ return () => ({{ {member} }}); }}\n"
+            ));
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    write(&src.join("package.json"), "{\"type\": \"module\"}\n");
+    write(&src.join("lib.ts"), &lib);
+    write(
+        &src.join("other.ts"),
+        "export const LIMITS = [1];\nexport function limit(): number { return LIMITS[0]; }\n",
+    );
+    let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+    // What a function uses, by field.
+    let uses = |name: &str| {
+        let id = format!("lib.ts:{name}");
+        let f = facts.facts.functions.iter().find(|f| f.id == id);
+        let f = f.unwrap_or_else(|| panic!("{id}"));
+        [
+            &f.calls,
+            &f.classes,
+            &f.external,
+            &f.builtins,
+            &f.reads_state,
+            &f.writes_state,
+            &f.reads_changing_state,
+        ]
+        .map(|v| v.join(","))
+    };
+    let expected = [
+        [
+            "",
+            "",
+            "",
+            "",
+            "lib.ts:TABLE",
+            "lib.ts:TABLE",
+            "lib.ts:TABLE",
+        ],
+        ["", "", "", "", "lib.ts:cur", "", "lib.ts:cur"],
+        ["", "lib.ts:Row", "", "", "", "", ""],
+        ["lib.ts:helper", "", "", "", "", "", ""],
+        ["", "", "fs", "", "", "", ""],
+        ["", "", "", "console", "", "", ""],
+        ["", "", "", "", "", "other.ts:*", ""],
+    ];
+    for (name, expected) in names.iter().zip(expected) {
+        for name in [format!("{name}_"), format!("{name}In_")] {
+            assert_eq!(uses(&format!("{name}s")), expected, "{name}s");
+            assert_eq!(uses(&format!("{name}l")), expected, "{name}l");
+        }
+    }
+    assert_eq!(uses("hidden"), [""; 7]);
+}
+
+/// What a table holds changes with it: a function reading `API.cache`
+/// reads what `cache.push(1)` changed (PR #132's security review).
+#[test]
+fn ts_facts_change_a_table_with_the_module_state_it_holds() {
+    let mut lib = String::from(
+        r#"import { shared } from "./other.ts";
+const cache: number[] = [];
+let level = [0];
+let on = false;
+const FIXED = [1, 2];
+function make() { return { cache }; }
+const again = () => { if (level.length > 5) { return null; } return [make()]; };
+function row(n: number) { return { n, cache }; }
+function plain() { const size = () => { return cache; }; size(); return { rows: [1] }; }
+export function add(n: number): void { cache.push(n); }
+export function raise(): void { level = [level[0] + 1]; }
+export function flip(): void { on = !on; }
+"#,
+    );
+    let changing = [
+        ("SHORT", "{ cache }"),
+        ("LONG", "{ cache: cache }"),
+        ("LIST", "[cache]"),
+        ("SAME", "cache"),
+        ("SPREAD", "{ ...{ cache }, n: 1 }"),
+        ("FROZEN", "Object.freeze({ rows: { cache } })"),
+        ("MAP", "new Map([[1, cache]])"),
+        ("EITHER", "FIXED.length > 1 ? { cache } : null"),
+        ("LEVEL", "{ level }"),
+        ("SHARED", "{ shared }"),
+        ("HOLDER", "{ SHORT }"),
+        ("MADE", "make()"),
+        ("MADETWICE", "{ rows: again() }"),
+        ("FROM", "Array.from([{ cache }])"),
+        ("MAPPED", "FIXED.map((n) => ({ n, cache }))"),
+        ("BYNAME", "[1, 2].map(row)"),
+        (
+            "PAIRS",
+            "new Map(FIXED.map((n) => [n, { cache }] as const))",
+        ),
+        ("FOUND", "LIST.find((x) => x.length > 5)"),
+        ("GOT", "MAP.get(1)"),
+        ("COPIED", "[{ cache }].slice()"),
+        ("JOINED", "[{ rows: FIXED }].concat([{ rows: cache }])"),
+    ];
+    let fixed = [
+        ("TABLE", "{ FIXED }"),
+        ("COUNT", "{ n: 2 * FIXED.length }"),
+        ("LATER", "{ size: () => cache.length }"),
+        ("NAMES", "{ cache: 1, level: \"x\" }"),
+        ("FLAG", "{ on }"),
+        ("CLONE", "structuredClone({ cache })"),
+        ("PLAIN", "plain()"),
+        ("ROWS", "FIXED.map((n) => ({ n }))"),
+        ("HAS", "{ some: LIST.some((x) => x === cache) }"),
+    ];
+    for (name, value) in changing.iter().chain(&fixed) {
+        lib.push_str(&format!(
+            "const {name} = {value};\nexport function read{name}(): unknown {{ return {name} === null; }}\n"
+        ));
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    write(&src.join("package.json"), "{\"type\": \"module\"}\n");
+    write(&src.join("lib.ts"), &lib);
+    write(
+        &src.join("other.ts"),
+        "export const shared = new Set<number>();\nexport function put(n: number): void { shared.add(n); }\n",
+    );
+    let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+    let changing_reads = |name: &str| {
+        let id = format!("lib.ts:read{name}");
+        let f = facts.facts.functions.iter().find(|f| f.id == id);
+        let f = f.unwrap_or_else(|| panic!("{id}"));
+        assert_eq!(f.reads_state, [format!("lib.ts:{name}")], "{id}");
+        assert_eq!(f.writes_state, [""; 0], "{id}");
+        f.reads_changing_state.clone()
+    };
+    for (name, _) in changing {
+        assert_eq!(changing_reads(name), [format!("lib.ts:{name}")], "{name}");
+    }
+    for (name, _) in fixed {
+        assert_eq!(changing_reads(name), [""; 0], "{name}");
+    }
+}
+
+/// A `map` callback may hand on the elements it is given, and with them the
+/// module state they hold; and a binding is a copied primitive by what it
+/// starts with, not by its type alone (PR #132's third security review).
+#[test]
+fn ts_facts_change_a_table_with_the_elements_a_callback_is_handed() {
+    let mut lib = String::from(
+        r#"const cache: number[] = [];
+const TABLES = [{ id: 1, cache }];
+const GROWING = [1];
+let rows: any[] = [1];
+export let empty = null;
+let limit: number = 3;
+const same = (t: unknown) => t;
+export function add(n: number): void { cache.push(n); }
+export function grow(n: number): void { GROWING.push(n); }
+export function swap(): void { rows = [{ cache }]; }
+export function fill(): void { empty = [1] as any; }
+export function raise(): void { limit += 1; }
+"#,
+    );
+    let changing = [
+        (
+            "ELEMENTS",
+            "[{ id: 1, cache }].map((t) => ({ ...t, n: 2 }))",
+        ),
+        ("NAMED", "[{ id: 1, cache }].map(same)"),
+        (
+            "REDUCED",
+            "[{ id: 1, cache }].reduce((all, t) => ({ ...all, ...t }))",
+        ),
+        ("CONSTANT", "TABLES.map((t) => t)"),
+        (
+            "FILTERED",
+            "TABLES.filter((t) => t.id > 0).map((t) => ({ t }))",
+        ),
+        (
+            "ENTRIES",
+            "Object.fromEntries(TABLES.map((t) => [t.id, t]))",
+        ),
+        // A `let` may hold other elements later: it counts itself.
+        ("SWAPPED", "rows.map((t) => t)"),
+        ("EMPTY", "{ empty }"),
+    ];
+    let fixed = [
+        // Its own elements are numbers: `GROWING.push` adds none to it.
+        ("GROWN", "GROWING.map((n) => ({ n }))"),
+        ("LIMIT", "{ limit }"),
+    ];
+    for (name, value) in changing.iter().chain(&fixed) {
+        lib.push_str(&format!(
+            "const {name} = {value};\nexport function read{name}(): unknown {{ return {name} === null; }}\n"
+        ));
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    write(&src.join("package.json"), "{\"type\": \"module\"}\n");
+    write(&src.join("lib.ts"), &lib);
+    let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+    let changing_reads = |name: &str| {
+        let id = format!("lib.ts:read{name}");
+        let f = facts.facts.functions.iter().find(|f| f.id == id);
+        let f = f.unwrap_or_else(|| panic!("{id}"));
+        assert_eq!(f.reads_state, [format!("lib.ts:{name}")], "{id}");
+        assert_eq!(f.writes_state, [""; 0], "{id}");
+        f.reads_changing_state.clone()
+    };
+    for (name, _) in changing {
+        assert_eq!(changing_reads(name), [format!("lib.ts:{name}")], "{name}");
+    }
+    for (name, _) in fixed {
+        assert_eq!(changing_reads(name), [""; 0], "{name}");
+    }
+}
+
+/// n tables holding one `let` that is assigned once before them: asked for
+/// each table's type, the checker went back over the statements before it,
+/// 1.1 s for 4000 and 14 to 22 s for 16000 (PR #132's third security
+/// review). Four times the tables take at most four times as long and a
+/// second.
+#[test]
+fn ts_facts_of_16000_tables_holding_one_variable_read_in_time() {
+    let time = |n: usize| {
+        let mut lib = String::from(
+            "function note(n: number): number { return n; }\nlet s: number[] | null = [1];\ns = [2];\n",
+        );
+        for i in 0..n {
+            lib.push_str(&format!(
+                "note({i}); const t{i} = {{ s }}; const u{i} = {{ t{i} }};\n"
+            ));
+        }
+        let last = n - 1;
+        lib.push_str(&format!(
+            "export function add(): void {{ s!.push(1); }}\nexport function f(): unknown {{ return u{last} === null; }}\n"
+        ));
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        write(&src.join("package.json"), "{\"type\": \"module\"}\n");
+        write(&src.join("lib.ts"), &lib);
+        let start = std::time::Instant::now();
+        let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+        let took = start.elapsed();
+        let f = facts.facts.functions.iter().find(|f| f.id == "lib.ts:f");
+        assert_eq!(
+            f.unwrap().reads_changing_state,
+            [format!("lib.ts:u{last}")],
+            "{n}"
+        );
+        took
+    };
+    let (small, large) = (time(4000), time(16000));
+    println!("tables holding one variable: 4000 {small:?}, 16000 {large:?}");
+    assert!(
+        large <= small * 4 + std::time::Duration::from_secs(1),
+        "4000: {small:?}, 16000: {large:?}"
+    );
+}
+
 /// A standard method the project replaces runs project code (issue #99,
 /// Argus on PR #100): with `Map.prototype.get` assigned, `.get` on a module
 /// Map is a write and `.has` stays a read. `Object.defineProperty` with a
