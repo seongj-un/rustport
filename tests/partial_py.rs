@@ -1750,6 +1750,58 @@ fn suggest_takes_a_dataclass_given_an_instance_hook_from_outside_as_no_record() 
     }
 }
 
+/// Review of PR #130: a base written `Base[int]` is that base: its
+/// `__getattribute__` runs for the subclass's objects too. A method the
+/// class only inherits, by either spelling, is called where the class
+/// calls it on its own object (`self.emit(k)`), so one that prints counts
+/// against the method calling it and one without effects does not.
+#[test]
+fn suggest_follows_subscripted_bases_and_inherited_methods() {
+    let text = String::from(concat!(
+        "from dataclasses import dataclass\nfrom typing import Generic, TypeVar\n\nT = TypeVar(\"T\")\n",
+        "\n\nclass Hooked(Generic[T]):\n    def __getattribute__(self, name):\n        print(name)\n        return object.__getattribute__(self, name)\n",
+        "\n\nclass Loud(Generic[T]):\n    def emit(self, k):\n        print(k)\n        return k\n",
+        "\n\nclass Quiet(Generic[T]):\n    def rank(self, k):\n        return k + 1\n",
+        "\n\nclass A(Hooked[int]):\n    def strip(self, k):\n        return k\n",
+        "\n\nclass B(Loud[int]):\n    def lstrip(self, k):\n        return self.emit(k)\n",
+        "\n\nclass C(Loud):\n    def rstrip(self, k):\n        return self.emit(k)\n",
+        "\n\nclass D(Quiet[int]):\n    def zfill(self, k):\n        return self.rank(k)\n",
+        "\n\nclass E(Loud[int]):\n    def emit(self, k):\n        return k\n\n    def swapcase(self, k):\n        return self.emit(k)\n",
+        "\n\n@dataclass\nclass Plain:\n    base: int\n",
+    ));
+    let names = ["strip", "lstrip", "rstrip", "zfill", "swapcase"];
+    let (callers, main) = rare_callers("m15", &names, "Plain(1)");
+    let dir = tempfile::tempdir().unwrap();
+    let sample = py_sample(
+        dir.path(),
+        "m15",
+        &[
+            ("m15.py", (text + &callers).as_str()),
+            ("main.py", main.as_str()),
+        ],
+        &[("plain", "[]")],
+    );
+    let facts =
+        rustport::partial::read_facts(&sample.join("src")).unwrap_or_else(|e| panic!("{e:?}"));
+    let calls = |id: &str| {
+        let found = facts.functions.iter().find(|f| f.id == id);
+        found.unwrap_or_else(|| panic!("{id}")).calls.clone()
+    };
+    assert_eq!(calls("m15.py:B.lstrip"), ["m15.py:Loud.emit"]);
+    assert_eq!(calls("m15.py:C.rstrip"), ["m15.py:Loud.emit"]);
+    assert_eq!(calls("m15.py:D.zfill"), ["m15.py:Quiet.rank"]);
+    assert_eq!(calls("m15.py:E.swapcase"), ["m15.py:E.emit"]);
+    let report = suggest(&sample, false, dir.path());
+    for name in ["strip", "lstrip", "rstrip"] {
+        let e = entry(&report, &format!("m15.py:q_{name}"));
+        assert_eq!(codes(e), ["method_calls"], "{name}: {e}");
+    }
+    for name in ["zfill", "swapcase"] {
+        let e = entry(&report, &format!("m15.py:q_{name}"));
+        assert!(codes(e).is_empty(), "{name}: {e}");
+    }
+}
+
 /// Security review of PR #130: a module-level name holding another
 /// project module's name (`OUT = helpers.SINK`) holds what that name does,
 /// a builtin (`print`), a function or a builtin that calls what it is

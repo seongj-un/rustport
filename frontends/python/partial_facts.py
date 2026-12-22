@@ -1237,8 +1237,9 @@ class Facts:
 
     def lineage(self, key):
         """Class `key` (rel, name) and the project classes it derives from,
-        directly or not, at most MAX_MADE_BASES of them, and whether more
-        were cut. A base outside the project or not resolved adds nothing."""
+        directly or not (also as `Base[int]`), at most MAX_MADE_BASES of
+        them, and whether more were cut. A base outside the project or not
+        resolved adds nothing."""
         found = self.lineage_table.get(key)
         if found is not None:
             return found
@@ -1249,6 +1250,8 @@ class Facts:
             module = self.modules.get(rel)
             node = module.classes.get(name) if module else None
             for base in node.bases if node is not None else ():
+                while isinstance(base, ast.Subscript):
+                    base = base.value
                 chain = dotted_chain(base)
                 if chain is None:
                     continue
@@ -2278,6 +2281,12 @@ class Facts:
                         attrs.add(node.attr)
                         if held is not None:
                             settled_classes.add(held)
+                            # A method its class only inherits: the bases'.
+                            if node.attr not in self.class_methods.get(held, {}):
+                                for base in self.lineage(held)[0]:
+                                    named = self.method_of(base, node.attr)
+                                    if named is not None:
+                                        calls.add(named)
                         elif not settled(node.value):
                             if node.attr in BUILTIN_ATTRS:
                                 call = call_of.get(id(node))
