@@ -468,7 +468,8 @@ fn wide(ty: &str) -> bool {
 /// What a value says of its sign where it is stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Sign {
-    /// An integer literal every type on the way holds as it is.
+    /// An integer literal still zero or above after every store and cast
+    /// on the way.
     Literal,
     /// A value of an unsigned type that no cast on the way turns signed.
     Unsigned,
@@ -476,21 +477,34 @@ enum Sign {
     Unknown,
 }
 
+/// An integer type narrower than `int` that turns no value up to 127
+/// negative (`_Bool` makes it 1).
+fn narrow(ty: &str) -> bool {
+    matches!(
+        ty,
+        "char" | "signed char" | "unsigned char" | "short" | "unsigned short" | "_Bool"
+    )
+}
+
 /// The sign of a value stored to an index of type `to` ([`Sign`]), read
 /// through parentheses and every cast on the way, written or not:
 /// `(size_t)from` for an `int from` is a negative number made large, and
 /// `int i = n` for a `size_t n` a large one made negative. An assignment
 /// is on the way as a cast to the type of its left side is, its value the
-/// one it stores (`i = j = 0`). A literal counts up to 127, or up to
-/// `INT_MAX` when no type on the way is narrower than `int`; one stored
-/// through an assignment only to an unsigned index or a [`wide`] one, so
-/// that the chain brings back no `signed char` index, which may come
-/// round below zero (one started by a literal alone counts all the same:
-/// a limit the docs name).
+/// one it stores (`i = j = 0`). A literal 0 counts whatever it goes
+/// through. Another counts when every type on the way is one known here,
+/// up to 127, or up to `INT_MAX` when all are [`wide`], and every
+/// assignment stores to a variable: a bit field holds less than its type
+/// says and clang does not show it where it is used (`i = f.on = 1` for
+/// an `int on : 1` is -1), and an enum or a `_BitInt(4)` may hold less
+/// than an `int`. One stored through an assignment counts only for an
+/// unsigned index or a [`wide`] one, so that the chain brings back no
+/// `signed char` index, which may come round below zero (one started by a
+/// literal alone counts all the same: a limit the docs name).
 fn sign_of(e: &Value, to: &str) -> Sign {
     let mut e = e;
     let mut chained = false;
-    let (mut unsigned_way, mut wide_way) = (true, true);
+    let (mut unsigned_way, mut wide_way, mut kept) = (true, true, true);
     let mut steps = 0;
     loop {
         let assignment = clang::kind(e) == "BinaryOperator" && opcode(e) == "=";
@@ -503,14 +517,13 @@ fn sign_of(e: &Value, to: &str) -> Sign {
             break;
         }
         chained |= assignment;
+        let children = clang::children(e);
         let ty = unqualified(type_of(e));
         unsigned_way &= unsigned(&ty);
-        wide_way &= !matches!(
-            ty.as_str(),
-            "char" | "signed char" | "unsigned char" | "short" | "unsigned short" | "_Bool"
-        );
+        wide_way &= wide(&ty);
+        kept &= (wide(&ty) || narrow(&ty))
+            && (!assignment || children.first().and_then(stored).is_some());
         steps += 1;
-        let children = clang::children(e);
         let inner = if assignment {
             children.get(1)
         } else {
@@ -527,8 +540,9 @@ fn sign_of(e: &Value, to: &str) -> Sign {
             .and_then(Value::as_str)
             .and_then(|v| v.parse::<u64>().ok());
         let counts = !chained || unsigned(to) || wide(to);
+        let held = |v: u64| v == 0 || (kept && (v <= 127 || (wide_way && v <= i32::MAX as u64)));
         return match value {
-            Some(v) if counts && (v <= 127 || (wide_way && v <= i32::MAX as u64)) => Sign::Literal,
+            Some(v) if counts && held(v) => Sign::Literal,
             _ => Sign::Unknown,
         };
     }

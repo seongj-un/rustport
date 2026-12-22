@@ -2226,6 +2226,320 @@ fn a_c_index_started_by_an_assignment_chain_is_a_start() {
     refused(&sample, dir.path(), "chain.c:chain_wrap", "char 포인터");
 }
 
+const WAY_H: &str = r#"#ifndef WAY_H
+#define WAY_H
+#include <stddef.h>
+size_t bit_for(const char *s);
+size_t bit_before(const char *s);
+size_t bit_add(const char *s);
+size_t bit_pointer(const char *s, int turn);
+size_t enum_for(const char *s);
+size_t enum_cast(const char *s);
+size_t field_one(const char *s);
+size_t float_one(const char *s);
+size_t bit_zero(const char *s);
+size_t enum_zero(const char *s);
+size_t field_zero(const char *s, int *seen);
+size_t float_zero(const char *s);
+size_t plain_zero(const char *s);
+size_t plain_one(const char *s);
+size_t long_way(const char *s);
+size_t size_way(const char *s);
+size_t uchar_way(const char *s);
+#endif
+"#;
+
+/// Chains through a store that may keep less than the value: a bit field
+/// (`int on : 1` holds 1 as -1), an enum of one byte, a bit-precise
+/// integer. clang writes the type of the first as `int`. gcc reads
+/// `_BitInt` from version 14 on, so only clang is shown those three.
+const WAY_C: &str = r#"#include "way.h"
+
+struct bits {
+    int on : 1;
+    int low : 4;
+    int seen;
+};
+
+enum __attribute__((packed)) tiny { TINY_NEG = -1, TINY_ZERO = 0 };
+
+enum mode { MODE_OFF, MODE_ON };
+
+size_t bit_for(const char *s)
+{
+    struct bits f = {0};
+    int i;
+    size_t k = 0;
+    for (i = f.on = 1; s[i]; i++)
+        k++;
+    return k + (size_t)f.seen;
+}
+
+size_t bit_before(const char *s)
+{
+    struct bits f = {0};
+    int i;
+    i = f.low = 9;
+    while (s[i])
+        i++;
+    i--;
+    return (size_t)(i + f.seen);
+}
+
+size_t bit_add(const char *s)
+{
+    struct bits f = {0};
+    int i = 0;
+    i += f.on = 1;
+    while (s[i])
+        i++;
+    return (size_t)(i + f.seen);
+}
+
+size_t bit_pointer(const char *s, int turn)
+{
+    struct bits two[2] = {{0}, {0}}, *f = &two[turn & 1];
+    size_t i, k = 0;
+    for (i = f->on = 1; s[i]; i++)
+        k++;
+    return k;
+}
+
+size_t enum_for(const char *s)
+{
+    enum tiny e;
+    int i;
+    size_t k = 0;
+    for (i = e = 200; s[i]; i++)
+        k++;
+    return k + (size_t)(e == TINY_ZERO);
+}
+
+size_t enum_cast(const char *s)
+{
+    int i;
+    size_t k = 0;
+    for (i = (enum tiny)200; s[i]; i++)
+        k++;
+    return k;
+}
+
+size_t field_one(const char *s)
+{
+    struct bits f = {0};
+    int i;
+    for (i = f.seen = 1; s[i]; i++)
+        f.seen++;
+    return (size_t)f.seen;
+}
+
+size_t float_one(const char *s)
+{
+    float x;
+    int i;
+    for (i = x = 1; s[i]; i++)
+        x += 1;
+    return (size_t)x;
+}
+
+size_t bit_zero(const char *s)
+{
+    struct bits f = {0};
+    int i;
+    size_t k = 0;
+    for (i = f.on = 0; s[i]; i++)
+        k++;
+    return k + (size_t)f.seen;
+}
+
+size_t enum_zero(const char *s)
+{
+    enum mode m;
+    int i;
+    for (i = m = 0; s[i]; i++)
+        if (s[i] == ' ')
+            m = MODE_ON;
+    return (size_t)(m == MODE_OFF);
+}
+
+size_t field_zero(const char *s, int *seen)
+{
+    int i;
+    i = *seen = 0;
+    while (s[i])
+        i++;
+    i--;
+    return (size_t)i;
+}
+
+size_t float_zero(const char *s)
+{
+    double x;
+    int i;
+    for (i = x = 0; s[i]; i++)
+        x += 0.5;
+    return (size_t)x;
+}
+
+size_t plain_zero(const char *s)
+{
+    int i, j;
+    i = j = 0;
+    while (s[i])
+        i++;
+    i--;
+    return (size_t)(i + j);
+}
+
+size_t plain_one(const char *s)
+{
+    int i, j;
+    i = j = 1;
+    while (s[i])
+        i++;
+    i--;
+    return (size_t)(i + j);
+}
+
+size_t long_way(const char *s)
+{
+    int i;
+    long j;
+    for (i = j = 150; s[i]; i++)
+        j++;
+    return (size_t)j;
+}
+
+size_t size_way(const char *s)
+{
+    size_t i, j;
+    for (i = j = 150; s[i]; i++)
+        j++;
+    return j;
+}
+
+size_t uchar_way(const char *s)
+{
+    int i;
+    unsigned char c;
+    for (i = c = 100; s[i]; i++)
+        c++;
+    return c;
+}
+
+#ifdef __clang__
+size_t bitint_way(const char *s)
+{
+    _BitInt(4) b;
+    int i;
+    size_t k = 0;
+    for (i = b = 15; s[i]; i++)
+        k++;
+    return k + (size_t)(b == 0);
+}
+
+size_t bitint_cast(const char *s)
+{
+    int i;
+    size_t k = 0;
+    for (i = (_BitInt(4))15; s[i]; i++)
+        k++;
+    return k;
+}
+
+size_t bitint_zero(const char *s)
+{
+    _BitInt(4) b;
+    int i;
+    size_t k = 0;
+    for (i = b = 0; s[i]; i++)
+        k++;
+    return k + (size_t)(b == 0);
+}
+#endif
+"#;
+
+/// The text lies in the middle of its line: a start before it (-1, -7,
+/// -56) and one of 200 after it stay inside.
+const WAY_MAIN: &str = r#"#include <stdio.h>
+#include <string.h>
+#include "way.h"
+
+int main(void)
+{
+    char line[400];
+    int seen = 0;
+    memset(line, 'x', sizeof line);
+    line[sizeof line - 1] = '\0';
+    const char *text = line + 100;
+    printf("%zu %zu %zu %zu\n", bit_for(text), bit_before(text), bit_add(text), bit_pointer(text, 1));
+    printf("%zu %zu %zu %zu\n", enum_for(text), enum_cast(text), field_one(text), float_one(text));
+    printf("%zu %zu %zu %zu %zu\n", bit_zero(text), enum_zero(text), field_zero(text, &seen), float_zero(text), plain_zero(text));
+    printf("%zu %zu %zu %zu\n", plain_one(text), long_way(text), size_way(text), uchar_way(text));
+    return 0;
+}
+"#;
+
+/// A literal other than 0 is what the index starts at only when every
+/// store on the way keeps it (both reviews of PR #127): `i = f.on = 1`
+/// for an `int on : 1` starts at -1, `i = f.low = 9` for four bits at -7,
+/// `i = e = 200` through an enum of one byte at -56, `i = b = 15` through
+/// a `_BitInt(4)` at -1, the same behind a cast, in the statement before
+/// the loop and added by `+=`. So it counts through plain variables of
+/// the integer types the code knows only: through a field of any width
+/// (clang shows no width at its use), an element, `*p`, an enum or a
+/// `float` it does not, right or not (`field_one`, `float_one`). A 0
+/// stays 0 whatever it is stored to.
+#[test]
+fn a_c_literal_counts_only_through_stores_that_keep_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = probe_sample(
+        dir.path(),
+        "way",
+        &[("way.h", WAY_H), ("way.c", WAY_C), ("main.c", WAY_MAIN)],
+    );
+    let report = suggest(&sample, dir.path());
+    let wrong = not_as_expected(
+        &report,
+        "way.c",
+        &[
+            ("bit_for", "char 포인터"),
+            ("bit_before", "char 포인터"),
+            ("bit_add", "char 포인터"),
+            ("bit_pointer", "char 포인터"),
+            ("enum_for", "char 포인터"),
+            ("enum_cast", "char 포인터"),
+            ("bitint_way", "char 포인터"),
+            ("bitint_cast", "char 포인터"),
+            ("field_one", "char 포인터"),
+            ("float_one", "char 포인터"),
+        ],
+        &[
+            "bit_zero",
+            "enum_zero",
+            "bitint_zero",
+            "field_zero",
+            "float_zero",
+            "plain_zero",
+            "plain_one",
+            "long_way",
+            "size_way",
+            "uchar_way",
+        ],
+    );
+    assert!(
+        wrong.is_empty(),
+        "{} not as expected:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+    let out = rustport().arg("record").arg(&sample).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    for id in ["way.c:bit_for", "way.c:bit_before"] {
+        refused(&sample, dir.path(), id, "char 포인터");
+    }
+}
+
 const ENTER_H: &str = r#"#ifndef ENTER_H
 #define ENTER_H
 #include <stddef.h>
