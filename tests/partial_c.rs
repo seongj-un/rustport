@@ -4707,6 +4707,58 @@ fn a_c_callee_behind_a_typeof_may_print_a_date_format() {
     );
 }
 
+/// The functions known by name to read `%m` another way or to print text
+/// as it is are the library's (the security review of PR #127): under
+/// such a name the program's own function may print the literal as a
+/// format. And the text of an `assert` is no format (the code review of
+/// PR #127): glibc hands `"v % m == 0"` to `__assert_fail`, which prints
+/// it as it is.
+#[test]
+fn a_c_text_function_of_the_program_may_print_a_format() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut wrong = errno_reads_missed(
+        dir.path(),
+        &[(
+            "static int strptime(const char *fmt)\n{\n    return printf(fmt);\n}\n",
+            "    if (r != r)\n        strptime(\"root: %m\\n\");\n",
+            "main",
+        )],
+        &[
+            (
+                "#include <assert.h>\n",
+                "    int m = 4;\n    assert(v % m == 0);\n",
+            ),
+            ("", "    puts(\"root: %m\");\n"),
+        ],
+    );
+    // `puts` and `fputs` of its own: `<stdio.h>` declares others.
+    for (name, more) in [("puts", ""), ("fputs", ", int level")] {
+        let sample = probe_sample(
+            dir.path(),
+            "errm",
+            &[(
+                "main.c",
+                &format!(
+                    "#include \"errm.h\"\n\nint printf(const char *, ...);\n\nstatic int {name}(const char *fmt{more})\n{{\n    return printf(fmt);\n}}\n\nint main(void)\n{{\n    double r = root(4.0);\n    if (r != r)\n        {name}(\"root: %m\\n\"{});\n    return parse_num(\"12\") != 12;\n}}\n",
+                    if more.is_empty() { "" } else { ", 1" }
+                ),
+            )],
+        );
+        let report = suggest(&sample, dir.path());
+        for id in ["errm.c:root", "errm.c:parse_num"] {
+            if !reason_with(&report, id, "io", "main.c:main의 문자열 리터럴에 있는 %m") {
+                wrong.push(format!("{id} is not io ({name}): {}", entry(&report, id)));
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} not as expected:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
 /// glibc prints `errno` at a `%m` behind the length modifiers `Z` (its
 /// old name of `z`) and `wN`, `wfN` (C23) too (issue #121; glibc 2.41,
 /// run). Those of another conversion are none, `%w` alone is a weekday,

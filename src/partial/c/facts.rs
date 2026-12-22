@@ -575,7 +575,8 @@ pub const ERRNO_READERS: &[&str] = &[
 
 /// Functions whose format gives `%m` another meaning: the month of the
 /// time functions, an allocated string (`%ms`) of the scanning ones. A
-/// string literal handed straight to one of them does not print `errno`.
+/// string literal handed straight to one of them does not print `errno`,
+/// unless the project defines a function of that name ([`taker`]).
 pub const OTHER_FORMATS: &[&str] = &[
     "strftime",
     "strftime_l",
@@ -607,8 +608,10 @@ pub const OTHER_FORMATS: &[&str] = &[
 ];
 
 /// Functions that print a string as it is: a string literal handed
-/// straight to one of them is no format.
-pub const PLAIN_TEXT: &[&str] = &["puts", "fputs"];
+/// straight to one of them is no format, unless the project defines a
+/// function of that name ([`taker`]). `__assert_fail` is what glibc's and
+/// musl's `assert` hands the text of its expression to (`"n % m == 0"`).
+pub const PLAIN_TEXT: &[&str] = &["puts", "fputs", "__assert_fail"];
 
 /// Functions that print a `printf` format with a `va_list`: a string
 /// literal handed straight to one of them, as to any variadic function
@@ -678,10 +681,13 @@ fn fixed_arguments(ty: &str) -> bool {
 }
 
 /// What a call hands its arguments to ([`Taker`]): by the callee's name,
-/// then by its type.
-fn taker(call: &[Value]) -> Taker {
+/// then by its type. A name a file of the project defines says nothing of
+/// what the function does: the project's own `puts` may print a format.
+fn taker(call: &[Value], defined: &uses::Defined) -> Taker {
     let name = callee(call);
-    if name.is_some_and(|n| OTHER_FORMATS.contains(&n) || PLAIN_TEXT.contains(&n)) {
+    if name.is_some_and(|n| {
+        (OTHER_FORMATS.contains(&n) || PLAIN_TEXT.contains(&n)) && !defined.contains_key(n)
+    }) {
         Taker::Other
     } else if name.is_none_or(|n| !VA_FORMATS.contains(&n))
         && call.first().is_some_and(|c| fixed_arguments(plain_type(c)))
@@ -1068,7 +1074,7 @@ fn function(
         };
         f.loop_depth = f.loop_depth.max(inner);
         let handed = match kind {
-            "CallExpr" => taker(children),
+            "CallExpr" => taker(children, defined),
             "ParenExpr" | "ImplicitCastExpr" | "CStyleCastExpr" | "ConditionalOperator" => handed,
             // Anywhere else in an argument (`"%Y-%m-%d" + 0`, `f ?: ".."`,
             // a statement expression) it may still be what is printed.
