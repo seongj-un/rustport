@@ -2942,6 +2942,108 @@ export function split(a: string[]): string[] {
     }
 }
 
+/// A method a declaration file adds to `Array` is not the library's either
+/// (PR #126, both first reviews): `tap` declared in the project's own
+/// `globals.d.ts` or in a package's `index.d.ts` may hand back the array it
+/// was called on. The array's own `slice` stays fresh beside it.
+#[test]
+fn ts_facts_follow_an_array_method_a_declaration_file_adds() {
+    let lib = r#"export function inherited(a: number[]): number {
+  const c = a.tap();
+  c.push(1);
+  return c.length;
+}
+export function sliced(a: number[]): number {
+  const c = a.slice();
+  c.push(1);
+  return c.length;
+}
+"#;
+    let member = "interface Array<T> {\n  tap(): T[];\n}\n";
+    let patch = r#"Object.defineProperty(Object.prototype, "tap", {
+  value: function <T>(this: T): T {
+    return this;
+  },
+});
+export {};
+"#;
+    let referenced = format!("/// <reference path=\"./globals.d.ts\" />\n{lib}");
+    let imported = format!("import \"array-tap\";\n{lib}");
+    let package = format!("declare global {{\n{member}}}\nexport {{}};\n");
+    let projects: [(&str, Vec<(&str, &str)>); 2] = [
+        (
+            "referenced",
+            vec![("lib.ts", &referenced), ("globals.d.ts", member)],
+        ),
+        (
+            "package",
+            vec![
+                ("lib.ts", &imported),
+                (
+                    "node_modules/array-tap/package.json",
+                    "{\"name\": \"array-tap\", \"types\": \"index.d.ts\"}\n",
+                ),
+                ("node_modules/array-tap/index.d.ts", &package),
+            ],
+        ),
+    ];
+    for (name, mut files) in projects {
+        files.push(("patch.ts", patch));
+        let params = params_changed(&files, name);
+        assert_eq!(params["lib.ts:inherited"], ["a"], "{name}");
+        let sliced = &params["lib.ts:sliced"];
+        assert!(sliced.is_empty(), "{name}: {sliced:?}");
+    }
+}
+
+/// `reduce` and `reduceRight` of an array of arrays may hand back one of
+/// its elements (PR #126, first security review): `const c = a.reduce((x,
+/// y) => (x.length > y.length ? x : y)); c.push(1)` changes a row of `a`,
+/// although the result is typed `number[]` like a fresh one. Rows joined
+/// into a new array count as well (`joined`: the callback is not read). A
+/// `reduce` of numbers has no element to hand back, a sum is no array, and
+/// `flat()` makes a new one.
+#[test]
+fn ts_facts_follow_a_row_reduce_hands_back() {
+    let lib = r#"export function longest(a: number[][]): void {
+  const c = a.reduce((x, y) => (x.length > y.length ? x : y));
+  c.push(1);
+}
+export function longestRight(a: number[][]): void {
+  const c = a.reduceRight((x, y) => (x.length > y.length ? x : y));
+  c.push(1);
+}
+export function joined(a: number[][]): number[] {
+  const c = a.reduce<number[]>((s, r) => s.concat(r), []);
+  c.push(1);
+  return c;
+}
+export function gathered(a: number[]): number[] {
+  const c = a.reduce<number[]>((s, x) => s.concat(x), []);
+  c.push(1);
+  return c;
+}
+export function total(a: number[][]): number {
+  let n = a.reduce((s, r) => s + r.length, 0);
+  n += 1;
+  return n;
+}
+export function flat(a: number[][]): number[] {
+  const c = a.flat();
+  c.push(1);
+  return c;
+}
+"#;
+    let params = params_changed(&[("lib.ts", lib)], "reduce");
+    for f in ["longest", "longestRight", "joined"] {
+        assert_eq!(params[&format!("lib.ts:{f}")], ["a"], "{f}");
+    }
+    for f in ["gathered", "total", "flat"] {
+        let params = &params[&format!("lib.ts:{f}")];
+        assert!(params.is_empty(), "{f}: {params:?}");
+    }
+}
+
 /// An array method replaced behind a cast of the member itself (issue
 /// #124, item 2): `(Array.prototype.slice as unknown) = ..`, `(<unknown>..)
 /// = ..`, `(.. satisfies unknown) = ..` and `delete (.. as any)` change
@@ -3025,6 +3127,44 @@ fn ts_facts_follow_a_parameter_through_any_number_of_names() {
         let copy = &params[&format!("lib.ts:copy{n}")];
         assert!(copy.is_empty(), "copy{n}: {copy:?}");
     }
+}
+
+/// 2000 functions each writing the end of a chain of 2000 names outside
+/// them (a `var` of a module-level block, no module state) take about as
+/// long as 2000 functions writing its first name (PR #126, first security
+/// review): walking the chain again for every function took 12 s and more
+/// where this takes under one. Each keeps the faster of two runs.
+#[test]
+fn ts_facts_of_2000_writes_to_a_chain_outside_read_in_time() {
+    let n = 2000;
+    let mut took = Vec::new();
+    for end in [1, n] {
+        let mut lib = String::from("if (true) {\n  var v0: number[] = [];\n");
+        for i in 1..=n {
+            lib.push_str(&format!("  var v{i}: number[] = v{};\n", i - 1));
+        }
+        lib.push_str("}\n");
+        for i in 0..n {
+            lib.push_str(&format!(
+                "export function f{i}(a: number[]): void {{\n  v{end}.push(a.length);\n}}\n"
+            ));
+        }
+        let mut fastest = f64::MAX;
+        for _ in 0..2 {
+            let started = Instant::now();
+            let params = params_changed(&[("lib.ts", &lib)], "outside");
+            fastest = fastest.min(started.elapsed().as_secs_f64());
+            assert_eq!(params.len(), n);
+            assert!(params.values().all(Vec::is_empty), "v{end}");
+        }
+        took.push(fastest);
+    }
+    assert!(
+        took[1] < 2.0 * took[0] + 2.0,
+        "first name {:.2}s, last name {:.2}s",
+        took[0],
+        took[1]
+    );
 }
 
 /// `suggest` on a project with an unnamed default function and class

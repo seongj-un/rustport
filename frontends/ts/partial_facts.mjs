@@ -121,6 +121,7 @@ function relOf(sourceFile) {
 }
 
 const isProjectFile = (sf) => sf !== undefined && !sf.isDeclarationFile && inside(sf.fileName, root);
+const isLibFile = (sf) => sf !== undefined && inside(sf.fileName, libDir);
 const hasModifier = (node, kind) => (ts.canHaveModifiers(node) ? ts.getModifiers(node) ?? [] : []).some((m) => m.kind === kind);
 const lineOf = (sf, pos) => sf.getLineAndCharacterOfPosition(pos).line + 1;
 const isFunctionLike = (n) => ts.isFunctionDeclaration(n) || ts.isFunctionExpression(n) || ts.isArrowFunction(n)
@@ -2063,9 +2064,11 @@ function factsOf(entry) {
 
 // How many steps a written target is followed through in place (`(a ??
 // []).push(1)`). The locals a parameter is followed through (`const b = a;
-// const c = b`) have no such limit: each declaration and each expression
-// it came from is looked at once per level and function, so a function's
-// facts stay linear in its size however long the chain is.
+// const c = b`) have no such limit: each declaration of the function and
+// each expression it came from is looked at once per level, so the walk
+// stays linear in the function's size however long the chain is. (What the
+// checker takes to type each name is its own: more for names used before
+// they are declared.)
 const PARAM_ORIGIN_CHAIN = 64;
 const REDUCE_METHODS = new Set(["reduce", "reduceRight"]);
 // Array methods that hand back the array they were called on.
@@ -2126,12 +2129,13 @@ function eitherSide(e) {
 }
 
 /** Whether a declaration is a member of the standard library's `Array` or
- * `ReadonlyArray`: not one the project adds to them (`declare global {
- * interface Array<T> { tap(): T[] } }`), nor one of `Object`. */
+ * `ReadonlyArray`: not one the project or a package adds to them (`declare
+ * global { interface Array<T> { tap(): T[] } }`, in a `.ts` or a `.d.ts`
+ * file), nor one of `Object`. */
 function standardArrayMember(decl) {
   const owner = decl.parent;
   return ts.isInterfaceDeclaration(owner) && (owner.name.text === "Array" || owner.name.text === "ReadonlyArray")
-    && !isProjectFile(decl.getSourceFile());
+    && isLibFile(decl.getSourceFile());
 }
 
 /** Whether a method call makes a new value that shares nothing with what
@@ -2143,7 +2147,9 @@ function standardArrayMember(decl) {
  * (`box.rows()`) is followed: it may hand back what it holds, also one an
  * array inherits (`Object.prototype.tap = function () { return this; }`,
  * `a.tap()`, issue #124): only a method the standard library declares on
- * the array itself, which hides one of that name further up, is fresh. */
+ * the array itself, which hides one of that name further up, is fresh. A
+ * `reduce` of an array of arrays or objects may hand back one of them
+ * (`rows.reduce((x, y) => (x.length > y.length ? x : y))`). */
 function freshStandardResult(call) {
   const method = bare(call.expression);
   if (primitiveTyped(method.expression)) return true;
@@ -2162,6 +2168,7 @@ function freshStandardResult(call) {
   if (!checker.isArrayType(receiver) || !declared?.some(standardArrayMember)) return false;
   const primitives = (t) => (t.isUnion() ? t.types : [t]).every((y) => (y.flags & PRIMITIVE_TYPES) !== 0);
   if (primitives(result)) return true;
+  if (REDUCE_METHODS.has(method.name.text) && !primitives(checker.getTypeArguments(receiver)[0])) return false;
   return checker.isArrayType(result) && primitives(checker.getTypeArguments(result)[0]);
 }
 
@@ -2260,12 +2267,17 @@ function paramsChangedThroughOtherNames(node, params, localWrites, builtins) {
   // From every written declaration at once, nearest first: each
   // declaration at most once per level, which ends the walk. (It used to
   // end 8 locals away and drop what was left without a word: a parameter
-  // changed through 9 names was none, issue #124.)
+  // changed through 9 names was none, issue #124.) A declaration outside
+  // the function holds none of its parameters: a chain of them is not
+  // walked again for every function that writes its end.
+  const sf = node.getSourceFile();
+  const outside = (d) => d.pos < node.pos || d.end > node.end || d.getSourceFile() !== sf;
   const levelOf = new Map(localWrites);
   let frontier = new Set(localWrites.keys());
   while (frontier.size > 0) {
     const next = new Set();
     for (const decl of frontier) {
+      if (outside(decl)) continue;
       const source = sourceOf(decl, levelOf.get(decl));
       if (typeof source === "string") {
         names.add(source);
