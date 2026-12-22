@@ -1675,11 +1675,14 @@ fn suggest_counts_every_name_an_import_and_its_fallback_give() {
     };
     let report = suggest(&sample, false, dir.path());
     for (name, _) in &loud {
-        assert_eq!(
-            unknown(&format!("m13.py:Loud.{name}")),
-            ["self.emit"],
-            "{name}"
-        );
+        // `gmap` may hold what an outside module's attribute gives, so
+        // calling it is an unknown call itself (issue #106).
+        let expected: &[&str] = match *name {
+            "lower" => &["gmap", "self.emit"],
+            _ => &["self.emit"],
+        };
+        let found = unknown(&format!("m13.py:Loud.{name}"));
+        assert_eq!(found, expected, "{name}");
         let e = entry(&report, &format!("m13.py:q_{name}"));
         assert_eq!(codes(e), ["method_calls"], "{name}: {e}");
     }
@@ -2320,6 +2323,340 @@ fn facts_follow_names_bound_by_other_statements_of_2000_in_time() {
     assert!(
         took[1] < 2.0 * took[2] + 2.0,
         "bound by other statements {:.2}s, assigned {:.2}s",
+        took[1],
+        took[2]
+    );
+}
+
+/// Issue #106 (reviews of PR #130): which of the ways a module-level name
+/// is bound ran last is not known, so a use of it is a use of each: an
+/// import and its fallback, called (`direct(k)`) or handed something to
+/// call (`fold(HOOK, [k])`), whichever side a project module, a lambda, a
+/// `def` or an assignment is, in either order, and also behind another
+/// module (`compat`), where `compat.getLogger` is logging's. Each of these
+/// prints on a branch the case never takes and is left out; a name whose
+/// ways are all harmless stays (`calm`), `None` among them. A name bound in
+/// 8 ways is followed, one more and what it holds is not known.
+#[test]
+fn suggest_follows_every_way_a_name_is_bound() {
+    let helpers = r#"SINK = print
+
+
+def loud(k):
+    print(k)
+    return k
+
+
+def stub(f, xs):
+    return [f(x) for x in xs]
+
+
+def quiet(f, xs):
+    return xs
+
+
+def calm(k: int) -> int:
+    return k + 1
+"#;
+    let compat = r#"import logging
+from logging import getLogger
+
+try:
+    from fastlog import log
+except ImportError:
+    log = print
+try:
+    from helpers import stub as fold
+except ImportError:
+    from itertools import starmap as fold
+"#;
+    let two = |first: &str, second: &str| {
+        format!("try:\n    {first}\nexcept ImportError:\n    {second}\n")
+    };
+    let mut ways = String::from(
+        "import compat\nimport helpers\nfrom compat import log as shared\nfrom helpers import loud\n\n\nclass Hook:\n    def __call__(self, *a):\n        print(a)\n        return 1\n\n\nHOOK = Hook()\nMADE = compat.getLogger(\"a\")\nMADE2 = compat.logging.getLogger(\"b\")\n\n\ndef defined(k):\n    print(k)\n    return k\n\n\ndef assigned(k):\n    return k\n\n\ndef total(f, xs):\n    return xs\n\n\n",
+    );
+    for (first, second) in [
+        ("from fastlog import direct", "direct = print"),
+        ("from fastlog import sunk", "sunk = helpers.SINK"),
+        ("from fastlog import held", "held = loud"),
+        ("from fastlog import hooked", "hooked = HOOK"),
+        ("from fastlog import lam", "lam = lambda k: print(k)"),
+        ("import fastlog as whole", "whole = HOOK"),
+        (
+            "from fastlog import later",
+            "from helpers import loud as later",
+        ),
+        (
+            "from helpers import loud as early",
+            "from fastlog import early",
+        ),
+        ("from fastlog import defined", "pass"),
+        ("assigned = print", "pass"),
+        (
+            "from itertools import starmap as fold",
+            "from helpers import stub as fold",
+        ),
+        (
+            "from helpers import quiet as fold2",
+            "from itertools import starmap as fold2",
+        ),
+        ("from fastlog import total", "total = map"),
+        (
+            "from itertools import imap as fold3",
+            "fold3 = lambda f, xs: [f(x) for x in xs]",
+        ),
+        ("from fastlog import soft", "soft = abs"),
+        (
+            "from fastlog import soft2",
+            "from helpers import calm as soft2",
+        ),
+        ("from fastlog import soft3", "soft3 = None"),
+        ("from helpers import quiet as soft4", "soft4 = map"),
+    ] {
+        ways.push_str(&two(first, second));
+    }
+    for (name, count) in [("eight", 8), ("nine", 9)] {
+        for i in 0..count {
+            ways.push_str(&format!("from many{i} import pick as {name}\n"));
+        }
+    }
+    let called = [
+        "direct(k)",
+        "sunk(k)",
+        "held(k)",
+        "hooked(k)",
+        "lam(k)",
+        "whole(k)",
+        "later(k)",
+        "early(k)",
+        "defined(k)",
+        "assigned(k)",
+        "shared(k)",
+        "compat.log(k)",
+        "fold(HOOK, [k])",
+        "fold2(HOOK, [k])",
+        "total(HOOK, [k])",
+        "fold3(HOOK, [k])",
+        "compat.fold(HOOK, [k])",
+        "MADE.warning(\"x\")",
+        "MADE2.warning(\"x\")",
+        "nine(k)",
+    ];
+    let calm = [
+        "soft(k)",
+        "soft2(k)",
+        "soft3 is None",
+        "soft4(abs, [k])",
+        "eight(k)",
+    ];
+    let mut main = String::from(
+        "import sys\n\nimport ways\n\nif __name__ == \"__main__\":\n    rare = len(sys.argv) > 1\n",
+    );
+    for (i, call) in called.iter().chain(&calm).enumerate() {
+        ways.push_str(&format!(
+            "\n\ndef r{i:02}(k: int, rare: bool) -> int:\n    if rare:\n        {call}\n    return k\n"
+        ));
+        main.push_str(&format!("    print(ways.r{i:02}(1, rare))\n"));
+    }
+    let mut files = vec![
+        ("helpers.py".to_string(), helpers.to_string()),
+        ("compat.py".to_string(), compat.to_string()),
+        ("ways.py".to_string(), ways),
+        ("main.py".to_string(), main),
+    ];
+    for i in 0..9 {
+        files.push((
+            format!("many{i}.py"),
+            format!("def pick(k: int) -> int:\n    return k + {i}\n"),
+        ));
+    }
+    let files: Vec<(&str, &str)> = files.iter().map(|(f, t)| (&f[..], &t[..])).collect();
+    let dir = tempfile::tempdir().unwrap();
+    let sample = py_sample(dir.path(), "ways", &files, &[("plain", "[]")]);
+    let report = suggest(&sample, false, dir.path());
+    let kept: Vec<&str> = called
+        .iter()
+        .chain(&calm)
+        .enumerate()
+        .filter(|(i, _)| codes(entry(&report, &format!("ways.py:r{i:02}"))).is_empty())
+        .map(|(_, call)| *call)
+        .collect();
+    assert_eq!(kept, calm);
+    let of = |call: &str| {
+        let i = called.iter().position(|c| *c == call).unwrap();
+        codes(entry(&report, &format!("ways.py:r{i:02}")))
+    };
+    for (call, code) in [
+        ("direct(k)", "io"),
+        ("sunk(k)", "io"),
+        ("later(k)", "bundle"),
+        ("early(k)", "bundle"),
+        ("hooked(k)", "dynamic"),
+        ("fold(HOOK, [k])", "dynamic"),
+        ("total(HOOK, [k])", "dynamic"),
+        ("MADE.warning(\"x\")", "io"),
+        ("MADE2.warning(\"x\")", "io"),
+        ("nine(k)", "dynamic"),
+    ] {
+        assert!(
+            of(call).contains(&code.to_string()),
+            "{call}: {:?}",
+            of(call)
+        );
+    }
+}
+
+/// Issue #106: a name a function's body imports and binds again is what
+/// either gives. Another name of `map` counts however it is assigned (a
+/// hint, a tuple, `:=`), and calling the name is an unknown call when what
+/// binds it names nothing (a call's result, a loop), or when the body
+/// imports it from two modules one of which is the project's. A constant or
+/// a lambda, and a second name of the same module, add nothing.
+#[test]
+fn facts_follow_a_name_a_body_imports_and_binds_again() {
+    let shapes = [
+        ("im: object = map", "HOOK"),
+        ("im, other = map, zip", "HOOK"),
+        ("(im := map)", "HOOK"),
+        ("im = choose()", "im"),
+        ("im, other = choose()", "im"),
+        ("for im in [map]: pass", "im"),
+        ("from helpers import stub as im", "im"),
+        ("im = None", ""),
+        ("im = lambda f, xs: xs", ""),
+        ("from math import fsum as im", ""),
+    ];
+    let mut text = String::from(
+        "class Hook:\n    def __call__(self, *a):\n        print(a)\n        return 1\n\n\nHOOK = Hook()\n\n\ndef choose():\n    return map\n",
+    );
+    for (i, (second, _)) in shapes.iter().enumerate() {
+        text.push_str(&format!(
+            "\n\ndef f{i}(k):\n    try:\n        from math import sumprod as im\n    except ImportError:\n        {second}\n    return im(HOOK, [k])\n"
+        ));
+    }
+    let dir = tempfile::tempdir().unwrap();
+    write(&dir.path().join("body.py"), &text);
+    write(
+        &dir.path().join("helpers.py"),
+        "def stub(f, xs):\n    return [f(x) for x in xs]\n",
+    );
+    let facts = rustport::partial::read_facts(dir.path()).unwrap_or_else(|e| panic!("{e:?}"));
+    for (i, (second, unknown)) in shapes.iter().enumerate() {
+        let id = format!("body.py:f{i}");
+        let f = facts.functions.iter().find(|f| f.id == id).unwrap();
+        let mut calls: Vec<&str> = f.unknown_calls.iter().map(|(_, c)| c.as_str()).collect();
+        calls.sort_unstable();
+        let mut expected: Vec<&str> = unknown.split_whitespace().collect();
+        expected.sort_unstable();
+        assert_eq!(calls, expected, "{second}: {f:?}");
+    }
+}
+
+/// Issue #106: a name a function's body imports from outside modules is of
+/// each of them, whichever import ran (`subprocess`, then `math`, of which
+/// only the last was read), and calling it is no unknown call. Past 8
+/// modules calling it is one.
+#[test]
+fn facts_follow_a_name_a_body_imports_from_outside_modules() {
+    let mut text = String::from(
+        "def run(k):\n    try:\n        from subprocess import run as go\n    except ImportError:\n        from math import floor as go\n    return go(k)\n\n\ndef load(k):\n    try:\n        import cjson as js\n    except ImportError:\n        import json as js\n    return js.loads(k)\n",
+    );
+    for count in [8, 9] {
+        text.push_str(&format!("\n\ndef of_{count}(k):\n"));
+        for i in 0..count {
+            text.push_str(&format!("    from out{i} import go\n"));
+        }
+        text.push_str("    return go(k)\n");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    write(&dir.path().join("body.py"), &text);
+    let facts = rustport::partial::read_facts(dir.path()).unwrap_or_else(|e| panic!("{e:?}"));
+    let of = |name: &str| {
+        let id = format!("body.py:{name}");
+        let f = facts.functions.iter().find(|f| f.id == id).unwrap();
+        let calls: Vec<String> = f.unknown_calls.iter().map(|(_, c)| c.clone()).collect();
+        (f.external.clone(), calls)
+    };
+    assert_eq!(of("run").0, ["math", "subprocess"]);
+    assert_eq!(of("run").1, [""; 0]);
+    assert_eq!(of("load").0, ["cjson", "json"]);
+    assert_eq!(of("load").1, [""; 0]);
+    let eight: Vec<String> = (0..8).map(|i| format!("out{i}")).collect();
+    assert_eq!(of("of_8").0, eight);
+    assert_eq!(of("of_8").1, [""; 0]);
+    assert_eq!(of("of_9").1, ["go"]);
+}
+
+/// Names bound more than once (issue #106) on worst shapes, n = 2000 and
+/// 4000 (4000 within three times 2000 plus a second): a chain of n names,
+/// each an import or the one before it; one name imported from n modules,
+/// used by n functions; and a function binding a name it imports n times.
+/// 4000 stays within twice the same functions using names bound once, plus
+/// two seconds: a growth from n to 2n alone may hide a chain or the ways
+/// of a name followed again for every function.
+#[test]
+fn facts_follow_names_bound_in_many_ways_of_2000_in_time() {
+    let mut took = Vec::new();
+    for (n, once) in [(2000usize, false), (4000, false), (4000, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut text = String::new();
+        for i in 0..n {
+            let before = match i {
+                0 => "print".to_string(),
+                _ => format!("log{}", i - 1),
+            };
+            text.push_str(&if once {
+                format!("log{i} = print\nmany{i} = print\n")
+            } else {
+                format!("try:\n    from fast import log{i}\nexcept ImportError:\n    log{i} = {before}\ntry:\n    from m{i} import many\nexcept ImportError:\n    many = print\n")
+            });
+        }
+        let binding = if once {
+            "x: object = map"
+        } else {
+            "im: object = map"
+        };
+        text.push_str(&format!(
+            "\n\ndef body(k):\n    from itertools import starmap as im\n{}    return im(k, [k])\n",
+            format!("    {binding}\n").repeat(n)
+        ));
+        for i in 0..n {
+            let many = if once {
+                format!("many{i}")
+            } else {
+                "many".to_string()
+            };
+            text.push_str(&format!(
+                "\n\ndef f{i}(k: int) -> int:\n    log{i}(k)\n    {many}(k)\n    return k\n"
+            ));
+        }
+        write(&dir.path().join("ways.py"), &text);
+        let mut fastest = f64::MAX;
+        for _ in 0..2 {
+            let started = Instant::now();
+            let facts =
+                rustport::partial::read_facts(dir.path()).unwrap_or_else(|e| panic!("{e:?}"));
+            let elapsed = started.elapsed();
+            assert!(elapsed.as_secs() < 60, "n={n}: {elapsed:?}");
+            let of = |id: &str| facts.functions.iter().find(|f| f.id == id).unwrap();
+            let last = of(&format!("ways.py:f{}", n - 1));
+            assert_eq!(last.builtins, ["print"], "{last:?}");
+            assert_eq!(last.unknown_calls.len(), usize::from(!once), "{last:?}");
+            assert_eq!(of("ways.py:body").unknown_calls.len(), 1);
+            fastest = fastest.min(elapsed.as_secs_f64());
+        }
+        took.push(fastest);
+    }
+    assert!(
+        took[1] < 3.0 * took[0] + 1.0,
+        "n=2000 {:.2}s, n=4000 {:.2}s",
+        took[0],
+        took[1]
+    );
+    assert!(
+        took[1] < 2.0 * took[2] + 2.0,
+        "bound in many ways {:.2}s, once {:.2}s",
         took[1],
         took[2]
     );

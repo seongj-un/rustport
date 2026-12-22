@@ -150,6 +150,10 @@ MAX_CLASS_VALUES = 5
 # Past this many outside modules, builtins and project functions behind
 # one module-level name (`made_by`), what made it is not followed.
 MAX_MADE = 64
+# Past this many ways a module-level name is bound, what it holds is not
+# followed (`Facts.all_ways`).
+MAX_WAYS = 8
+TOO_MANY_WAYS = ("many", None, None)
 # Annotation names whose values are builtin values (a subscript's
 # arguments read the same way), and those whose iteration gives values
 # of the subscript's first argument.
@@ -367,6 +371,9 @@ class Module:
         # the name None for the module itself (`import x as y`), `names`
         # those of CALLING_ARGS its imports give it (`outside_binding`).
         self.bindings = {}
+        # local -> each different one an import of the module gives it
+        # (`Facts.ways`).
+        self.given = {}
         # local -> (dotted module, None) for `import x [as y]`, (module, name)
         # for `from x import name [as y]` of outside modules.
         self.imported = {}
@@ -394,9 +401,9 @@ class Module:
                     continue
                 local = alias.asname or alias.name
                 if dotted is not None and (node.level > 0 or dotted in project.packages):
-                    self.bindings[local] = ("from", dotted, alias.name)
+                    self.give(local, ("from", dotted, alias.name))
                 else:
-                    self.bindings[local] = outside_binding(self.bindings.get(local), node.module, alias.name)
+                    self.give(local, outside_binding(self.bindings.get(local), node.module, alias.name))
                     self.imported[local] = (node.module or "", alias.name)
         elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
@@ -436,9 +443,15 @@ class Module:
 
     def bind_module(self, project, local, dotted):
         if dotted in project.packages:
-            self.bindings[local] = ("module", dotted)
+            self.give(local, ("module", dotted))
         else:
-            self.bindings[local] = ("external", dotted.split(".")[0], None, set())
+            self.give(local, ("external", dotted.split(".")[0], None, set()))
+
+    def give(self, local, binding):
+        self.bindings[local] = binding
+        given = self.given.setdefault(local, {})
+        if len(given) <= MAX_WAYS:
+            given.setdefault(binding[:3], binding)
 
 
 def outside_binding(before, module, name):
@@ -458,10 +471,11 @@ class ImportScope:
     os import system`), the module's names for the rest. What
     `Facts.resolve_chain` reads of a module."""
 
-    def __init__(self, project, module, nodes, held):
+    def __init__(self, project, module, nodes, held, loose):
         """`nodes`: the body's import statements, `held`: the names of
         CALLING_ARGS its assignments give a local (`local_definitions`;
-        `except ImportError: imap = map`)."""
+        `except ImportError: imap = map`), `loose`: the locals it binds to
+        what no fact names."""
         self.rel = module.rel
         self.functions = module.functions
         self.classes = module.classes
@@ -469,14 +483,30 @@ class ImportScope:
         own = {}
         self.bindings = collections.ChainMap(own, module.bindings)
         self.names = set()
+        # The imported names that may hold something else when called: ones
+        # in `loose`, ones a project module's import and another bind.
+        self.loose = set()
+        # What the earlier imports of a name from other outside modules
+        # gave it; past MAX_WAYS modules it is in `self.loose`.
+        self.others = {}
+
+        def give(local, binding):
+            before = own.get(local)
+            if before is not None and before[:2] != binding[:2]:
+                others = self.others.setdefault(local, {})
+                if before[0] == binding[0] == "external" and len(others) < MAX_WAYS - 1:
+                    others.setdefault(before[:2], before)
+                else:
+                    self.loose.add(local)
+            own[local] = binding
+            self.names.add(local)
         for node in nodes:
             if isinstance(node, ast.Import):
                 for alias in node.names:
                     local = alias.asname or alias.name.split(".")[0]
                     dotted = alias.name if alias.asname else local
-                    self.bindings[local] = ("module", dotted) if dotted in project.packages \
-                        else ("external", dotted.split(".")[0], None, set())
-                    self.names.add(local)
+                    give(local, ("module", dotted) if dotted in project.packages
+                         else ("external", dotted.split(".")[0], None, set()))
             else:
                 dotted = project.resolve(module.rel, node.module, node.level)
                 for alias in node.names:
@@ -484,13 +514,15 @@ class ImportScope:
                         continue
                     local = alias.asname or alias.name
                     if dotted is not None and (node.level > 0 or dotted in project.packages):
-                        self.bindings[local] = ("from", dotted, alias.name)
+                        give(local, ("from", dotted, alias.name))
                     else:
-                        self.bindings[local] = outside_binding(own.get(local), node.module, alias.name)
-                    self.names.add(local)
+                        give(local, outside_binding(own.get(local), node.module, alias.name))
+        self.loose |= self.names & loose
         for local in self.names & held.keys():
             if own[local][0] == "external":
                 own[local][3].update(held[local])
+            else:
+                self.loose.add(local)
 
 
 def stored_names(target):
@@ -695,6 +727,8 @@ class Facts:
         # `outside_names`.
         self.holds = {}
         self.outside_table = {}
+        # (rel, name) -> `ways`.
+        self.ways_table = {}
         # rel -> `rebound_names`, and class -> `bound_names`, made when first
         # asked.
         self.rebound_table, self.bound_table = {}, {}
@@ -812,10 +846,11 @@ class Facts:
         if chain is None and isinstance(func, ast.Name):
             # A local called by its name is an unknown call itself.
             return []
-        found, used = self.resolve_chain(scope, *chain) if chain is not None else (None, 0)
+        ways = self.all_ways(scope, *chain) if chain is not None else [(None, 0)]
+        found = ways[0][0]
         spread = any(isinstance(arg, ast.Starred) for arg in call.args)
         rules = []
-        for name in self.called_names(scope, imports, func, chain, found, used):
+        for name in {n for way in ways for n in self.called_names(scope, imports, func, chain, *way)}:
             if name in CALLING_ARGS and (name != "iter" or spread or len(call.args) >= 2):
                 rules.append(CALLING_ARGS[name])
         if isinstance(func, ast.Attribute):
@@ -1482,6 +1517,78 @@ class Facts:
             dotted = found[1]
         return ("module", dotted), len(attrs)
 
+    def all_ways(self, scope, root, attrs):
+        """What `root.attrs..` may name: `resolve_chain`'s answer first,
+        then the other ways the module, or one it goes through, binds a
+        name on the way (`try: from fastlog import log`, `except
+        ImportError: log = print`; `def log`, then an import of it; two
+        imports), since which statement ran last is not known (issue #106).
+        Past MAX_WAYS of them the last is TOO_MANY_WAYS."""
+        first = self.resolve_chain(scope, root, attrs)
+        if root in getattr(scope, "names", ()):
+            return [first] + [(way, 0) for way in scope.others.get(root, {}).values()]
+        out, seen = [first], {self.way_key(first)}
+        work = [(way, 0) for way in self.ways(scope.rel, root)]
+        steps = 0
+        while work:
+            way, used = work.pop(0)
+            while way is not None and way[0] == "module" and used < len(attrs):
+                if f"{way[1]}.{attrs[used]}" in self.project.packages:
+                    way, used = ("module", f"{way[1]}.{attrs[used]}"), used + 1
+                    continue
+                rel = self.project.by_module.get(way[1])
+                nexts = self.ways(rel, attrs[used]) if rel else ()
+                used += 1
+                way = nexts[0] if nexts else None
+                work.extend((n, used) for n in nexts[1:])
+            key = self.way_key((way, used))
+            if key not in seen:
+                seen.add(key)
+                out.append((way, used))
+            steps += 1
+            if way == TOO_MANY_WAYS or steps > MAX_WAYS:
+                return [first, (TOO_MANY_WAYS, 0)]
+        return out
+
+    @staticmethod
+    def way_key(found):
+        way, used = found
+        return (way[:3] if way is not None else None, used)
+
+    def ways(self, rel, name):
+        """What name `name` of module `rel` may hold, through the project
+        modules it is imported from: `resolve_chain`'s kinds, one for each
+        way it is bound (its `def`, its class, its assignments, each
+        import). A name of one way has one. (None,) when nothing binds it."""
+        key = (rel, name)
+        found = self.ways_table.get(key)
+        if found is not None:
+            return found
+        out, seen, work = {}, {key}, [key]
+        while work:
+            r, n = work.pop()
+            module = self.modules[r]
+            for kind, table in (("function", module.functions), ("class", module.classes), ("state", module.state)):
+                if n in table:
+                    out.setdefault((kind, r, n), (kind, r, n))
+            given = module.given.get(n, {})
+            for binding in given.values():
+                if binding[0] != "from":
+                    out.setdefault(binding[:3], binding)
+                elif f"{binding[1]}.{binding[2]}" in self.project.packages:
+                    way = ("module", f"{binding[1]}.{binding[2]}")
+                    out.setdefault(way, way)
+                else:
+                    nxt = (self.project.by_module.get(binding[1]), binding[2])
+                    if nxt[0] in self.modules and nxt not in seen:
+                        seen.add(nxt)
+                        work.append(nxt)
+            if len(out) + len(work) > MAX_WAYS or len(given) > MAX_WAYS or len(seen) > MAX_MADE:
+                out = {TOO_MANY_WAYS: TOO_MANY_WAYS}
+                break
+        found = self.ways_table[key] = tuple(out.values())
+        return found
+
     def unbound_name(self, module, root, attrs, used):
         """`root` (or `root.attrs..`, through a project module), when no
         statement the facts read binds it, as `rel:name`; None for a
@@ -1533,7 +1640,17 @@ class Facts:
                     seen.add(id(inner))
                     if root in items or root in params:
                         continue
-                    found, used = self.resolve_chain(module, root, attrs)
+                    ways = self.all_ways(module, root, attrs)
+                    for way, _ in ways[1:]:
+                        if way is None or way[0] in ("many", "class"):
+                            unknown = True
+                        elif way[0] == "state":
+                            deps.add((way[1], way[2]))
+                        elif way[0] == "external":
+                            external.add(way[1])
+                        elif way[0] == "function":
+                            calls.add(f"{way[1]}:{way[2]}")
+                    found, used = ways[0]
                     if found is None:
                         if root in BUILTIN_NAMES and root not in module.bindings:
                             # A builtin the name holds (`SINK = print`).
@@ -1790,20 +1907,24 @@ class Facts:
         if not values or module.state.get(name) != len(values):
             return None
         follow = []
+        others = len(self.ways(rel, name)) > 1
         for value in values:
+            if others and isinstance(value, ast.Constant):
+                # Calling it runs no code.
+                continue
             chain = dotted_chain(value)
             if chain is None:
                 return None
-            found, used = self.resolve_chain(module, chain[0], chain[1])
-            if found is None:
-                if chain[1] or chain[0] not in BUILTIN_NAMES:
+            for found, used in self.all_ways(module, *chain):
+                if found is None:
+                    if chain[1] or chain[0] not in BUILTIN_NAMES:
+                        return None
+                elif found[0] == "function" and used == len(chain[1]):
+                    continue
+                elif found[0] == "state" and used == len(chain[1]):
+                    follow.append((found[1], found[2]))
+                else:
                     return None
-            elif found[0] == "function" and used == len(chain[1]):
-                continue
-            elif found[0] == "state" and used == len(chain[1]):
-                follow.append((found[1], found[2]))
-            else:
-                return None
         return follow
 
     def member(self, rel, name, depth):
@@ -2289,8 +2410,8 @@ class Facts:
         # Names the body imports are read as the module's imports would be
         # (`import subprocess` in a function is subprocess's), not as
         # locals no fact settles.
-        defined, import_nodes, held = local_definitions(func)
-        imports = ImportScope(self.project, module, import_nodes, held)
+        defined, import_nodes, held, loose = local_definitions(func)
+        imports = ImportScope(self.project, module, import_nodes, held, loose)
         scope = imports if imports.names else module
         nested = generator = mutates_self = False
         calls, classes, external, builtins_used = set(), set(), set(), set()
@@ -2424,9 +2545,13 @@ class Facts:
                 # Counted as a call where the walk reads it as an attribute.
                 known = self.lineage_methods(owner)
                 return len(names) == 1 and known is not None and names[0] in known
+            if root in imports.loose:
+                return False
             if root in local and root not in imports.names:
                 return not names and root in defined
-            found, used = self.resolve_chain(scope, root, names)
+            return all([known_way(root, names, *way) for way in self.all_ways(scope, root, names)])
+
+        def known_way(root, names, found, used):
             if found is None:
                 return root in BUILTIN_NAMES
             if found[0] == "function":
@@ -2556,74 +2681,85 @@ class Facts:
                         seen.add(id(node.func))
                     if chain is None or (chain[0] in local and chain[0] not in imports.names):
                         continue
-                    found, used = self.resolve_chain(scope, chain[0], chain[1])
-                    if found is None:
-                        if not chain[1] and chain[0] in BUILTIN_NAMES:
-                            builtins_used.add(chain[0])
-                        elif not chain[1]:
-                            unknown_calls.add((node.lineno, chain[0]))
-                        elif chain[0] in scope.bindings:
-                            made_unknown.add(self.unbound_name(scope, *chain, used))
-                    elif found[0] == "function" and used == len(chain[1]):
-                        calls.add(f"{found[1]}:{found[2]}")
-                    elif found[0] == "class":
-                        classes.add(f"{found[1]}:{found[2]}")
-                        # `Point.parse(..)`: a static or class method.
-                        if used < len(chain[1]):
-                            named = self.method_of((found[1], found[2]), chain[1][used])
-                            if named is not None:
-                                calls.add(named)
-                        else:
-                            makes.update(self.constructor_hooks((found[1], found[2])))
-                    elif found[0] == "external":
-                        external.add(found[1])
-                    elif found[0] == "state":
-                        reads_state.add(f"{found[1]}:{found[2]}")
-                        # Calling a module-level name calls what it holds
-                        # (`HOOK(k)` with `HOOK = Hook()`): known only as a
-                        # project function or builtin (Argus's fourth
-                        # review of PR #97).
-                        if used == len(chain[1]) and not self.holds_function(found[1], found[2]):
-                            unknown_calls.add((node.lineno, short_text(node.func)))
+                    if chain[0] in imports.loose:
+                        unknown_calls.add((node.lineno, short_text(node.func)))
+                    for found, used in self.all_ways(scope, *chain):
+                        if found is not None and found[0] == "many":
+                            made_unknown.add(f"{module.rel}:{short_text(node.func)}")
+                            continue
+                        if found is None:
+                            if not chain[1] and chain[0] in BUILTIN_NAMES:
+                                builtins_used.add(chain[0])
+                            elif not chain[1]:
+                                unknown_calls.add((node.lineno, chain[0]))
+                            elif chain[0] in scope.bindings:
+                                made_unknown.add(self.unbound_name(scope, *chain, used))
+                        elif found[0] == "function" and used == len(chain[1]):
+                            calls.add(f"{found[1]}:{found[2]}")
+                        elif found[0] == "class":
+                            classes.add(f"{found[1]}:{found[2]}")
+                            # `Point.parse(..)`: a static or class method.
+                            if used < len(chain[1]):
+                                named = self.method_of((found[1], found[2]), chain[1][used])
+                                if named is not None:
+                                    calls.add(named)
+                            else:
+                                makes.update(self.constructor_hooks((found[1], found[2])))
+                        elif found[0] == "external":
+                            external.add(found[1])
+                        elif found[0] == "state":
+                            reads_state.add(f"{found[1]}:{found[2]}")
+                            # Calling a module-level name calls what it holds
+                            # (`HOOK(k)` with `HOOK = Hook()`): known only as a
+                            # project function or builtin (Argus's fourth
+                            # review of PR #97).
+                            if used == len(chain[1]) and not self.holds_function(found[1], found[2]):
+                                unknown_calls.add((node.lineno, short_text(node.func)))
                 elif isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Load):
                     if id(node) in seen:
                         continue
                     chain = dotted_chain(node, seen)
                     if chain is None or (chain[0] in local and chain[0] not in imports.names):
                         continue
-                    found, used = self.resolve_chain(scope, chain[0], chain[1])
-                    if found is None and chain[0] in scope.bindings:
-                        made_unknown.add(self.unbound_name(scope, *chain, used))
-                    elif found and found[0] == "state":
-                        reads_state.add(f"{found[1]}:{found[2]}")
-                    elif found and found[0] == "external":
-                        external.add(found[1])
-                    elif found and found[0] == "class":
-                        classes.add(f"{found[1]}:{found[2]}")
-                    elif found and found[0] == "function" and used == len(chain[1]):
-                        # A project function taken as a value (`key=mod.f`)
-                        # is called where it goes.
-                        calls.add(f"{found[1]}:{found[2]}")
+                    for found, used in self.all_ways(scope, *chain):
+                        if found is not None and found[0] == "many":
+                            made_unknown.add(f"{module.rel}:{short_text(node)}")
+                            continue
+                        if found is None and chain[0] in scope.bindings:
+                            made_unknown.add(self.unbound_name(scope, *chain, used))
+                        elif found and found[0] == "state":
+                            reads_state.add(f"{found[1]}:{found[2]}")
+                        elif found and found[0] == "external":
+                            external.add(found[1])
+                        elif found and found[0] == "class":
+                            classes.add(f"{found[1]}:{found[2]}")
+                        elif found and found[0] == "function" and used == len(chain[1]):
+                            # A project function taken as a value (`key=mod.f`)
+                            # is called where it goes.
+                            calls.add(f"{found[1]}:{found[2]}")
                 elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) \
                         and (node.id not in local or node.id in imports.names):
-                    found, _ = self.resolve_chain(scope, node.id, [])
-                    if found is None:
-                        if node.id in BUILTIN_NAMES and node.id not in scope.bindings:
-                            builtins_used.add(node.id)
-                        elif id(node) not in called and node.id not in scope.bindings:
-                            # A name nothing binds, called: an unknown call.
-                            made_unknown.add(self.unbound_name(scope, node.id, [], 0))
-                        elif id(node) not in called and scope.bindings[node.id][0] == "from":
-                            made_unknown.add(self.unbound_name(scope, node.id, [], 0))
-                    elif found[0] == "state":
-                        reads_state.add(f"{found[1]}:{found[2]}")
-                    elif found[0] == "external":
-                        external.add(found[1])
-                    elif found[0] == "class":
-                        classes.add(f"{found[1]}:{found[2]}")
-                    elif found[0] == "function":
-                        # `map(emit, xs)`, `sorted(xs, key=rank)`.
-                        calls.add(f"{found[1]}:{found[2]}")
+                    for found, _ in self.all_ways(scope, node.id, []):
+                        if found is not None and found[0] == "many":
+                            made_unknown.add(f"{module.rel}:{node.id}")
+                            continue
+                        if found is None:
+                            if node.id in BUILTIN_NAMES and node.id not in scope.bindings:
+                                builtins_used.add(node.id)
+                            elif id(node) not in called and node.id not in scope.bindings:
+                                # A name nothing binds, called: an unknown call.
+                                made_unknown.add(self.unbound_name(scope, node.id, [], 0))
+                            elif id(node) not in called and scope.bindings[node.id][0] == "from":
+                                made_unknown.add(self.unbound_name(scope, node.id, [], 0))
+                        elif found[0] == "state":
+                            reads_state.add(f"{found[1]}:{found[2]}")
+                        elif found[0] == "external":
+                            external.add(found[1])
+                        elif found[0] == "class":
+                            classes.add(f"{found[1]}:{found[2]}")
+                        elif found[0] == "function":
+                            # `map(emit, xs)`, `sorted(xs, key=rank)`.
+                            calls.add(f"{found[1]}:{found[2]}")
         # A parameter's default is what the function calls or reads when
         # the caller gives nothing (`out=print`, `out=SINK`, `key=rank`),
         # named in the module's scope: what it names counts as used here.
@@ -2635,20 +2771,23 @@ class Facts:
                 chain = dotted_chain(node, seen)
                 if chain is None:
                     continue
-                found, used = self.resolve_chain(module, chain[0], chain[1])
-                if found is None:
-                    if not chain[1] and chain[0] in BUILTIN_NAMES:
-                        builtins_used.add(chain[0])
-                    else:
-                        made_unknown.add(self.unbound_name(module, *chain, used))
-                elif found[0] == "state":
-                    reads_state.add(f"{found[1]}:{found[2]}")
-                elif found[0] == "external":
-                    external.add(found[1])
-                elif found[0] == "class":
-                    classes.add(f"{found[1]}:{found[2]}")
-                elif found[0] == "function" and used == len(chain[1]):
-                    calls.add(f"{found[1]}:{found[2]}")
+                for found, used in self.all_ways(module, *chain):
+                    if found is not None and found[0] == "many":
+                        made_unknown.add(f"{module.rel}:{short_text(node)}")
+                        continue
+                    if found is None:
+                        if not chain[1] and chain[0] in BUILTIN_NAMES:
+                            builtins_used.add(chain[0])
+                        else:
+                            made_unknown.add(self.unbound_name(module, *chain, used))
+                    elif found[0] == "state":
+                        reads_state.add(f"{found[1]}:{found[2]}")
+                    elif found[0] == "external":
+                        external.add(found[1])
+                    elif found[0] == "class":
+                        classes.add(f"{found[1]}:{found[2]}")
+                    elif found[0] == "function" and used == len(chain[1]):
+                        calls.add(f"{found[1]}:{found[2]}")
         # A module-level name a call made: reading it uses what made it
         # (`LOG.warning(..)` on `LOG = logging.getLogger(..)` is logging's).
         made_unknown.discard(None)
@@ -2723,9 +2862,20 @@ def local_definitions(func):
     ..`). Calling one runs code whose effects are already this function's
     (the body walk reads nested code). Also the body's import statements
     and, by local, the names of CALLING_ARGS its assignments give it (`im =
-    map`, `im = six.moves.map`), for `ImportScope`: one walk for all."""
+    map`, `im = six.moves.map`, `im, n = map, 1`), and the locals it binds
+    to what is neither a name, a constant nor a lambda (`im = choose()`,
+    `for im in ..`), for `ImportScope`: one walk for all."""
     defined = set()
-    held = {}
+    held, loose, paired = {}, set(), set()
+
+    def bind(target, value):
+        for leaf, given in assigned_pairs(target, value):
+            paired.add(id(leaf))
+            name = getattr(given, "attr", getattr(given, "id", None))
+            if name in CALLING_ARGS:
+                held.setdefault(leaf.id, set()).add(name)
+            elif not isinstance(given, (ast.Name, ast.Attribute, ast.Constant, ast.Lambda)):
+                loose.add(leaf.id)
     # The name nodes a lambda assignment binds; any other binding of a
     # name (an assignment of something else, a loop, `with`, `:=`, an
     # import, an `except` name) may hold anything when called.
@@ -2734,6 +2884,14 @@ def local_definitions(func):
     imports = []
     for stmt in func.body:
         for node in ast.walk(stmt):
+            if isinstance(node, ast.Assign):
+                for target in node.targets:
+                    bind(target, node.value)
+            elif isinstance(node, (ast.AnnAssign, ast.NamedExpr)):
+                if node.value is not None:
+                    bind(node.target, node.value)
+                elif isinstance(node.target, ast.Name):
+                    paired.add(id(node.target))
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 defined.add(node.name)
             elif isinstance(node, ast.Assign) and isinstance(node.value, ast.Lambda) \
@@ -2741,20 +2899,33 @@ def local_definitions(func):
                 for target in node.targets:
                     defined.add(target.id)
                     lambda_targets.add(id(target))
-            elif isinstance(node, ast.Assign) and isinstance(node.value, (ast.Name, ast.Attribute)):
-                name = node.value.id if isinstance(node.value, ast.Name) else node.value.attr
-                for target in node.targets if name in CALLING_ARGS else ():
-                    if isinstance(target, ast.Name):
-                        held.setdefault(target.id, set()).add(name)
             elif isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)) \
                     and id(node) not in lambda_targets:
                 other.add(node.id)
+                if id(node) not in paired and isinstance(node.ctx, ast.Store):
+                    loose.add(node.id)
             elif isinstance(node, (ast.Import, ast.ImportFrom)):
                 other.update((a.asname or a.name).split(".")[0] for a in node.names)
                 imports.append(node)
             elif isinstance(node, ast.ExceptHandler) and node.name:
                 other.add(node.name)
-    return defined - other, imports, held
+    return defined - other, imports, held, loose
+
+
+def assigned_pairs(target, value):
+    """The name nodes an assignment of `value` to `target` binds, each with
+    the expression it gets (`a, b = map, zip`); with None where the two
+    sides do not pair (`a, b = pair()`)."""
+    if isinstance(target, ast.Name):
+        yield target, value
+    elif isinstance(target, (ast.Tuple, ast.List)):
+        sides = value.elts if isinstance(value, (ast.Tuple, ast.List)) else []
+        if len(sides) != len(target.elts) or any(isinstance(n, ast.Starred) for n in target.elts + sides):
+            sides = [None] * len(target.elts)
+        for t, v in zip(target.elts, sides):
+            yield from assigned_pairs(t, v)
+    elif isinstance(target, ast.Starred):
+        yield from assigned_pairs(target.value, None)
 
 
 def scope_names(func):
