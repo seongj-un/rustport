@@ -1202,6 +1202,9 @@ class Facts:
             elif isinstance(member, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "__slots__"
                                                         for t in member.targets):
                 why.append("__slots__를 직접 정합니다")
+        for name in sorted(INSTANCE_HOOKS & self.attached.keys()):
+            if (module.rel, node.name) in self.attached[name]:
+                why.append(f"인스턴스를 만들거나 읽는 방식을 바꾸는 메서드를 클래스 밖에서 붙입니다: {name}")
         return {
             "id": f"{module.rel}:{node.name}",
             "file": module.rel,

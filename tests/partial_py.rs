@@ -1691,6 +1691,65 @@ fn suggest_counts_every_name_an_import_and_its_fallback_give() {
     }
 }
 
+/// Review of PR #130: a dataclass that code outside its body gives a
+/// method that changes how its objects are made, stored or read
+/// (`Spied.__getattribute__ = spy`) is no record, as when its body defines
+/// it, so a function reading or making one is left out though no case ran
+/// the method. One given another method from outside stays a record.
+#[test]
+fn suggest_takes_a_dataclass_given_an_instance_hook_from_outside_as_no_record() {
+    let class = |name: &str| format!("\n\n@dataclass\nclass {name}:\n    base: int\n");
+    let mut text = String::from("from dataclasses import dataclass\n");
+    for name in ["Spied", "Stored", "Made", "Plain"] {
+        text.push_str(&class(name));
+    }
+    text.push_str(concat!(
+        "\n\ndef spy(self, name):\n    print(name)\n    return object.__getattribute__(self, name)\n",
+        "\n\ndef store(self, name, value):\n    print(name)\n    object.__setattr__(self, name, value)\n",
+        "\n\ndef make(self, base):\n    print(base)\n    self.base = base\n",
+        "\n\nSpied.__getattribute__ = spy\nStored.__setattr__ = store\nsetattr(Made, \"__init__\", make)\nPlain.label = make\n",
+        "\n\ndef reads_spied(p: Spied) -> int:\n    return p.base + 1\n",
+        "\n\ndef makes_stored(k: int) -> int:\n    return Stored(k).base + 1\n",
+        "\n\ndef makes_made(k: int) -> int:\n    return Made(k).base + 1\n",
+        "\n\ndef reads_plain(p: Plain) -> int:\n    return p.base + 1\n",
+        "\n\ndef makes_plain(k: int) -> int:\n    return Plain(k).base + 1\n",
+    ));
+    let dir = tempfile::tempdir().unwrap();
+    write(&dir.path().join("src/m14.py"), &text);
+    let facts =
+        rustport::partial::read_facts(&dir.path().join("src")).unwrap_or_else(|e| panic!("{e:?}"));
+    let why = |name: &str| {
+        let found = facts.classes.iter().find(|c| c.name == name);
+        found.unwrap_or_else(|| panic!("{name}")).why_not.clone()
+    };
+    for (class, hook) in [
+        ("Spied", "__getattribute__"),
+        ("Stored", "__setattr__"),
+        ("Made", "__init__"),
+    ] {
+        assert_eq!(
+            why(class),
+            [format!(
+                "인스턴스를 만들거나 읽는 방식을 바꾸는 메서드를 클래스 밖에서 붙입니다: {hook}"
+            )]
+        );
+    }
+    assert!(why("Plain").is_empty(), "{:?}", why("Plain"));
+    let report = suggest(dir.path(), true, dir.path());
+    for (function, code) in [
+        ("reads_spied", "boundary"),
+        ("makes_stored", "project_class"),
+        ("makes_made", "project_class"),
+    ] {
+        let e = entry(&report, &format!("m14.py:{function}"));
+        assert!(codes(e).contains(&code.to_string()), "{e}");
+    }
+    for function in ["reads_plain", "makes_plain"] {
+        let e = entry(&report, &format!("m14.py:{function}"));
+        assert!(codes(e).is_empty(), "{e}");
+    }
+}
+
 /// Security review of PR #130: a module-level name holding another
 /// project module's name (`OUT = helpers.SINK`) holds what that name does,
 /// a builtin (`print`), a function or a builtin that calls what it is
