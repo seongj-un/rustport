@@ -610,9 +610,10 @@ class Facts:
         self.class_methods = {}
         # method name -> the classes defining it, [(rel, class)].
         self.methods_by_name = {}
-        # (rel, class) -> `constructor_hooks`, `lineage` and
-        # `lineage_methods`, made when first asked.
+        # (rel, class) -> `constructor_hooks`, `named_bases`, `lineage` (by
+        # class and `plain`) and `lineage_methods`, made when first asked.
         self.hook_table = {}
+        self.bases_table = {}
         self.lineage_table = {}
         self.lineage_names = {}
         # (rel, class) -> `body_values`, `class_values`, made when first
@@ -1235,31 +1236,18 @@ class Facts:
         self.hook_table[key] = out
         return out
 
-    def lineage(self, key):
+    def lineage(self, key, plain=False):
         """Class `key` (rel, name) and the project classes it derives from,
-        directly or not (also as `Base[int]`), at most MAX_MADE_BASES of
-        them, and whether more were cut. A base outside the project or not
-        resolved adds nothing."""
-        found = self.lineage_table.get(key)
+        directly or not (also as `Base[int]`, unless `plain`), at most
+        MAX_MADE_BASES of them, and whether more were cut."""
+        found = self.lineage_table.get((key, plain))
         if found is not None:
             return found
         stack, walked = [key], [key]
         seen, cut = {key}, False
         while stack and not cut:
-            rel, name = stack.pop()
-            module = self.modules.get(rel)
-            node = module.classes.get(name) if module else None
-            for base in node.bases if node is not None else ():
-                while isinstance(base, ast.Subscript):
-                    base = base.value
-                chain = dotted_chain(base)
-                if chain is None:
-                    continue
-                base_found, used = self.resolve_chain(module, chain[0], chain[1])
-                if base_found is None or base_found[0] != "class" or used != len(chain[1]):
-                    continue
-                nxt = (base_found[1], base_found[2])
-                if nxt in seen:
+            for nxt, subscripted in self.named_bases(stack.pop()):
+                if nxt in seen or subscripted and plain:
                     continue
                 if len(walked) >= MAX_MADE_BASES:
                     cut = True
@@ -1268,16 +1256,44 @@ class Facts:
                 walked.append(nxt)
                 stack.append(nxt)
         found = (walked, cut)
-        self.lineage_table[key] = found
+        self.lineage_table[(key, plain)] = found
+        return found
+
+    def named_bases(self, key):
+        """The project classes the `class` line of `key` (rel, name) names
+        as bases, in order, each with whether it is written `Base[int]`. A
+        base outside the project or not resolved is left out."""
+        found = self.bases_table.get(key)
+        if found is not None:
+            return found
+        module = self.modules.get(key[0])
+        node = module.classes.get(key[1]) if module else None
+        named = {}
+        for base in node.bases if node is not None else ():
+            subscripted = isinstance(base, ast.Subscript)
+            while isinstance(base, ast.Subscript):
+                base = base.value
+            chain = dotted_chain(base)
+            if chain is None:
+                continue
+            base_found, used = self.resolve_chain(module, chain[0], chain[1])
+            if base_found is not None and base_found[0] == "class" and used == len(chain[1]):
+                named[((base_found[1], base_found[2]), subscripted)] = None
+        found = self.bases_table[key] = list(named)
         return found
 
     def lineage_methods(self, key):
         """The method names class `key` and its project bases define
-        (`lineage`), or None when the bases were cut."""
+        (`lineage`), or None when the bases were cut. A name only a base
+        written `Base[int]` brings is left out, so a call of it on the own
+        object is an unknown call: the class may define again what that
+        method calls, which no fact names (security review of PR #130:
+        `self.run` of `Base[int]` ran the subclass's own `step`). With a
+        plain base the same is missed (issue #108)."""
         found = self.lineage_names.get(key, False)
         if found is not False:
             return found
-        classes, cut = self.lineage(key)
+        classes, cut = self.lineage(key, plain=True)
         names = None if cut else {m for c in classes for m in self.class_methods.get(c, {})}
         self.lineage_names[key] = names
         return names
@@ -2186,7 +2202,8 @@ class Facts:
         # function's) or a lambda bound to a local is known; a class
         # method's own class (`cls(..)`) makes that class. A method calling
         # what its object holds is one too: a name no method of its class
-        # or project bases is (`self.sink(k)` with `self.sink = print`),
+        # or project bases is (`self.sink(k)` with `self.sink = print`) or
+        # only a base written `Base[int]` brings (`lineage_methods`),
         # or a method of a field no annotation settles (`self.log.info(..)`
         # with `self.log = logging.getLogger(..)`) whose name no project
         # method and no builtin value has.

@@ -1754,7 +1754,9 @@ fn suggest_takes_a_dataclass_given_an_instance_hook_from_outside_as_no_record() 
 /// `__getattribute__` runs for the subclass's objects too. A method the
 /// class only inherits, by either spelling, is called where the class
 /// calls it on its own object (`self.emit(k)`), so one that prints counts
-/// against the method calling it and one without effects does not.
+/// against the method calling it. One without effects does not when the
+/// base is written plain (`F`); behind `Base[int]` alone it is an unknown
+/// call (`D`), since what it calls may be defined again by the class.
 #[test]
 fn suggest_follows_subscripted_bases_and_inherited_methods() {
     let text = String::from(concat!(
@@ -1767,9 +1769,10 @@ fn suggest_follows_subscripted_bases_and_inherited_methods() {
         "\n\nclass C(Loud):\n    def rstrip(self, k):\n        return self.emit(k)\n",
         "\n\nclass D(Quiet[int]):\n    def zfill(self, k):\n        return self.rank(k)\n",
         "\n\nclass E(Loud[int]):\n    def emit(self, k):\n        return k\n\n    def swapcase(self, k):\n        return self.emit(k)\n",
+        "\n\nclass F(Quiet):\n    def title(self, k):\n        return self.rank(k)\n",
         "\n\n@dataclass\nclass Plain:\n    base: int\n",
     ));
-    let names = ["strip", "lstrip", "rstrip", "zfill", "swapcase"];
+    let names = ["strip", "lstrip", "rstrip", "zfill", "swapcase", "title"];
     let (callers, main) = rare_callers("m15", &names, "Plain(1)");
     let dir = tempfile::tempdir().unwrap();
     let sample = py_sample(
@@ -1791,14 +1794,75 @@ fn suggest_follows_subscripted_bases_and_inherited_methods() {
     assert_eq!(calls("m15.py:C.rstrip"), ["m15.py:Loud.emit"]);
     assert_eq!(calls("m15.py:D.zfill"), ["m15.py:Quiet.rank"]);
     assert_eq!(calls("m15.py:E.swapcase"), ["m15.py:E.emit"]);
+    assert_eq!(calls("m15.py:F.title"), ["m15.py:Quiet.rank"]);
     let report = suggest(&sample, false, dir.path());
-    for name in ["strip", "lstrip", "rstrip"] {
+    for name in ["strip", "lstrip", "rstrip", "zfill"] {
         let e = entry(&report, &format!("m15.py:q_{name}"));
         assert_eq!(codes(e), ["method_calls"], "{name}: {e}");
     }
-    for name in ["zfill", "swapcase"] {
+    for name in ["swapcase", "title"] {
         let e = entry(&report, &format!("m15.py:q_{name}"));
         assert!(codes(e).is_empty(), "{name}: {e}");
+    }
+}
+
+/// Second review of PR #130: what a method behind `Base[int]` runs may not
+/// be what its class says. The class or one below it defines again what it
+/// calls (`strip`, handed on in `lstrip`, `title`, `upper`), code outside
+/// the class put another function in its place (`rstrip`, `swapcase`), or
+/// the base's `__init__` put a value there (`zfill`); each of these prints.
+/// `lower` has the subscript one class further up. A function calling one
+/// on a branch the case never takes is left out. The class's own method
+/// (`casefold`) and one of a plain base stay, also with a subscripted base
+/// beside it (`removesuffix`) or as the same class (`removeprefix`).
+#[test]
+fn suggest_leaves_out_calls_of_methods_only_a_subscripted_base_brings() {
+    let text = String::from(concat!(
+        "from dataclasses import dataclass\nfrom typing import Generic, TypeVar\n\nT = TypeVar(\"T\")\n",
+        "\n\ndef spy(self, k):\n    print(k)\n    return k\n",
+        "\n\nclass Base(Generic[T]):\n    def run(self, k):\n        return self.step(k)\n\n    def step(self, k):\n        return k\n",
+        "\n\nclass Sub(Base[int]):\n    def step(self, k):\n        print(k)\n        return k\n\n    def strip(self, k):\n        return self.run(k)\n\n    def lstrip(self, k):\n        return list(map(self.run, [k]))\n",
+        "\n\nclass Put(Generic[T]):\n    def emit(self, k):\n        return k\n\n\nPut.emit = spy\n",
+        "\n\nclass PutSub(Put[int]):\n    def rstrip(self, k):\n        return self.emit(k)\n",
+        "\n\nclass Ranked(Generic[T]):\n    def __init__(self):\n        self.rank = print\n\n    def rank(self, k):\n        return k\n",
+        "\n\nclass RankSub(Ranked[int]):\n    def zfill(self, k):\n        return self.rank(k)\n",
+        "\n\nclass GBase(Generic[T]):\n    def hook(self, k):\n        return k\n\n    def patched(self, k):\n        return k\n\n\nGBase.patched = spy\n",
+        "\n\nclass GMid(GBase[int]):\n    def title(self, k):\n        return self.hook(k)\n\n    def swapcase(self, k):\n        return self.patched(k)\n",
+        "\n\nclass GLeaf(GMid):\n    def hook(self, k):\n        print(k)\n        return k\n\n    def upper(self, k):\n        return self.title(k)\n",
+        "\n\nclass GFar(GMid):\n    def lower(self, k):\n        return self.hook(k)\n",
+        "\n\nclass Own(Base[int]):\n    def step(self, k):\n        return k + 1\n\n    def casefold(self, k):\n        return self.step(k)\n",
+        "\n\nclass Calm(Generic[T]):\n    def calm(self, k):\n        return k + 1\n",
+        "\n\nclass Again(Calm[int]):\n    pass\n",
+        "\n\nclass Both(Again, Calm):\n    def removeprefix(self, k):\n        return self.calm(k)\n",
+        "\n\nclass Mixed(Base[int], Calm):\n    def removesuffix(self, k):\n        return self.calm(k)\n",
+        "\n\n@dataclass\nclass Plain:\n    base: int\n",
+    ));
+    let left_out = [
+        "strip", "lstrip", "rstrip", "zfill", "title", "swapcase", "upper", "lower",
+    ];
+    let stay = ["casefold", "removeprefix", "removesuffix"];
+    let names = [&left_out[..], &stay[..]].concat();
+    let (callers, main) = rare_callers("m17", &names, "Plain(1)");
+    let dir = tempfile::tempdir().unwrap();
+    let sample = py_sample(
+        dir.path(),
+        "m17",
+        &[
+            ("m17.py", (text + &callers).as_str()),
+            ("main.py", main.as_str()),
+        ],
+        &[("plain", "[]")],
+    );
+    let report = suggest(&sample, false, dir.path());
+    let kept: Vec<&str> = names
+        .iter()
+        .copied()
+        .filter(|name| codes(entry(&report, &format!("m17.py:q_{name}"))).is_empty())
+        .collect();
+    assert_eq!(kept, stay);
+    for name in left_out {
+        let e = entry(&report, &format!("m17.py:q_{name}"));
+        assert_eq!(codes(e), ["method_calls"], "{name}: {e}");
     }
 }
 
