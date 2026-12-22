@@ -194,11 +194,12 @@ pub struct Declared {
 }
 
 /// A field of an object type after flattening intersections and named
-/// interfaces.
+/// interfaces. Its type is the program's own (or the caller's, in
+/// [`Types::value`]), borrowed.
 #[derive(Debug, Clone)]
-struct FlatField {
+struct FlatField<'a> {
     name: String,
-    ty: Type,
+    ty: &'a Type,
     optional: bool,
 }
 
@@ -301,7 +302,7 @@ const RESERVED_TYPE_NAMES: &[&str] = &[
 
 /// The tag field of a tagged union and, per member, its tag values and
 /// fields.
-type TaggedMembers = (String, Vec<(Vec<String>, Vec<FlatField>)>);
+type TaggedMembers<'a> = (String, Vec<(Vec<String>, Vec<FlatField<'a>>)>);
 
 /// Where a chain of aliases of aliases (`type A = B; type B = C; ...`)
 /// ends.
@@ -316,15 +317,19 @@ enum AliasEnd<'p> {
 
 /// What a step of a [`Pass`] stops for: [`Pass::run`] does it and then
 /// continues the step.
-enum Wanted {
+enum Wanted<'c> {
     /// The declaration of the item (file, name).
     Declaration(String, String),
     /// The Rust type of the item (file, name): the first step of
     /// [`Types::resolve`].
     Item(String, String),
-    /// The Rust type of a type ([`Pass::value`]'s arguments).
+    /// The Rust type of a type ([`Pass::value`]'s arguments), borrowed
+    /// for the whole call. A copy here was held while the types
+    /// inside it were found: a type nested a hundred deep was held a
+    /// hundred times over, each copy with all that is inside its
+    /// level (review of PR #122).
     Value {
-        ty: Type,
+        ty: &'c Type,
         file: String,
         module: String,
         hint: String,
@@ -412,15 +417,18 @@ impl<'p> Types<'p> {
 
     /// The owned Rust type of `ty` as used in `module` (of TypeScript file
     /// `file`); `hint` names anonymous object types declared on the way.
-    pub fn value(
+    pub fn value<'c>(
         &mut self,
-        ty: &Type,
+        ty: &'c Type,
         file: &str,
         module: &str,
         hint: &str,
-    ) -> Result<RTy, String> {
+    ) -> Result<RTy, String>
+    where
+        'p: 'c,
+    {
         Pass::new(self).run(Wanted::Value {
-            ty: ty.clone(),
+            ty,
             file: file.to_string(),
             module: module.to_string(),
             hint: hint.to_string(),
@@ -444,16 +452,20 @@ type Step<'w> = Pin<Box<dyn Future<Output = ()> + 'w>>;
 /// [`Pass::run`], a loop over the list of steps begun, does that step and
 /// continues the stopped one where it was. However many types hold each
 /// other, the stack holds one step; what still takes a level of stack
-/// per level is one type as it was read (copying it, printing it), and
-/// the reader of the intermediate representation stops at 128 levels of
-/// JSON. The order of everything a step does (names claimed,
-/// declarations printed) is the order of the calls as written. Nothing
-/// here waits for anything outside: no executor, no I/O.
-struct Pass<'t, 'p> {
+/// per level is going through one type as it was read (printing it,
+/// for one), and the reader of the intermediate representation stops
+/// at 128 levels of JSON. The order of everything a step does (names
+/// claimed, declarations printed) is the order of the calls as
+/// written. Nothing here waits for anything outside: no executor, no
+/// I/O.
+///
+/// `'c` is how long the type [`Types::value`] was called with lives;
+/// the program's types (`'p`) live at least as long.
+struct Pass<'t, 'p, 'c> {
     types: RefCell<&'t mut Types<'p>>,
     python: bool,
     /// What the step that just stopped waits for.
-    wanted: RefCell<Option<Wanted>>,
+    wanted: RefCell<Option<Wanted<'c>>>,
     /// The type the step that just ended found (`Wanted::Value`,
     /// `Wanted::Item`), for the step that waited for it.
     found: RefCell<Option<Result<RTy, String>>>,
@@ -464,8 +476,8 @@ struct Pass<'t, 'p> {
     unnamed: RefCell<Vec<BTreeMap<String, String>>>,
 }
 
-impl<'t, 'p> Pass<'t, 'p> {
-    fn new(types: &'t mut Types<'p>) -> Pass<'t, 'p> {
+impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
+    fn new(types: &'t mut Types<'p>) -> Pass<'t, 'p, 'c> {
         Pass {
             python: types.python,
             types: RefCell::new(types),
@@ -490,7 +502,7 @@ impl<'t, 'p> Pass<'t, 'p> {
     /// the steps begun and not ended, each waiting for the one after it.
     /// A chain of n types is n entries of this list, not n levels of the
     /// stack.
-    fn run(&self, first: Wanted) -> Result<RTy, String> {
+    fn run(&self, first: Wanted<'c>) -> Result<RTy, String> {
         let mut open: Vec<Step<'_>> = vec![self.step(first)];
         let mut context = Context::from_waker(Waker::noop());
         while let Some(step) = open.last_mut() {
@@ -508,7 +520,7 @@ impl<'t, 'p> Pass<'t, 'p> {
     }
 
     /// The step that does what another one waits for.
-    fn step(&self, wanted: Wanted) -> Step<'_> {
+    fn step(&self, wanted: Wanted<'c>) -> Step<'_> {
         match wanted {
             Wanted::Declaration(file, name) => Box::pin(self.declare(file, name)),
             Wanted::Item(file, name) => Box::pin(async move {
@@ -521,14 +533,14 @@ impl<'t, 'p> Pass<'t, 'p> {
                 module,
                 hint,
             } => Box::pin(async move {
-                let found = self.value_of(&ty, &file, &module, &hint).await;
+                let found = self.value_of(ty, &file, &module, &hint).await;
                 self.found.replace(Some(found));
             }),
         }
     }
 
     /// Stops this step until [`Pass::run`] has done `wanted`.
-    async fn wait(&self, wanted: Wanted) {
+    async fn wait(&self, wanted: Wanted<'c>) {
         self.wanted.replace(Some(wanted));
         let mut asked = false;
         std::future::poll_fn(|_| {
@@ -631,7 +643,7 @@ impl<'t, 'p> Pass<'t, 'p> {
                     .iter()
                     .map(|f| FlatField {
                         name: f.name.clone(),
-                        ty: f.ty.clone(),
+                        ty: &f.ty,
                         optional: f.optional,
                     })
                     .collect();
@@ -684,7 +696,7 @@ impl<'t, 'p> Pass<'t, 'p> {
         &self,
         module: &str,
         rust_name: &str,
-        alias: &ir::TypeAlias,
+        alias: &'c ir::TypeAlias,
         file: &str,
     ) -> (DeclKind, Result<RTy, String>) {
         let generics = Self::generics(&alias.type_params);
@@ -813,7 +825,7 @@ impl<'t, 'p> Pass<'t, 'p> {
     ///
     /// A loop over the parts still to read, not a function calling itself
     /// per alias: a chain of aliases is as long as the program makes it.
-    fn object_fields<'a>(&self, ty: &'a Type) -> Result<Option<Vec<FlatField>>, String>
+    fn object_fields<'a>(&self, ty: &'a Type) -> Result<Option<Vec<FlatField<'a>>>, String>
     where
         'p: 'a,
     {
@@ -822,7 +834,7 @@ impl<'t, 'p> Pass<'t, 'p> {
             /// The type of this alias has been read.
             Left((&'p str, &'p str)),
         }
-        let mut all: Vec<FlatField> = Vec::new();
+        let mut all: Vec<FlatField<'a>> = Vec::new();
         // A field of a later part of an intersection replaces an earlier
         // one of its name; an object type alone is taken as it is.
         let mut merging = false;
@@ -872,7 +884,7 @@ impl<'t, 'p> Pass<'t, 'p> {
                 }
                 all.push(FlatField {
                     name: field.name.clone(),
-                    ty: field.ty.clone(),
+                    ty: &field.ty,
                     optional: field.optional,
                 });
             }
@@ -882,8 +894,14 @@ impl<'t, 'p> Pass<'t, 'p> {
 
     /// The members of a union of object types with a field whose literal
     /// values tell them apart: (field, members as (values, other fields)).
-    fn union_members(&self, types: &[Type]) -> Result<Option<TaggedMembers>, String> {
-        let mut members: Vec<Vec<FlatField>> = Vec::new();
+    fn union_members<'a>(
+        &self,
+        types: impl IntoIterator<Item = &'a Type>,
+    ) -> Result<Option<TaggedMembers<'a>>, String>
+    where
+        'p: 'a,
+    {
+        let mut members: Vec<Vec<FlatField<'a>>> = Vec::new();
         for ty in types {
             match self.object_fields(ty)? {
                 Some(fields) => members.push(fields),
@@ -901,7 +919,7 @@ impl<'t, 'p> Pass<'t, 'p> {
                 let Some(field) = fields.iter().find(|f| f.name == tag && !f.optional) else {
                     continue 'field;
                 };
-                let Some(values) = string_literals(&field.ty) else {
+                let Some(values) = string_literals(field.ty) else {
                     continue 'field;
                 };
                 for v in &values {
@@ -919,7 +937,7 @@ impl<'t, 'p> Pass<'t, 'p> {
 
     async fn fields_code(
         &self,
-        fields: &[FlatField],
+        fields: &[FlatField<'c>],
         file: &str,
         module: &str,
         owner: &str,
@@ -928,7 +946,7 @@ impl<'t, 'p> Pass<'t, 'p> {
         for f in fields {
             let hint = format!("{owner}{}", names::pascal(&f.name));
             let ty = self
-                .value(&f.ty, file, module, &hint)
+                .value(f.ty, file, module, &hint)
                 .await
                 .map_err(|reason| on_the_way(&format!("필드 {}", f.name), &reason))?;
             let (ty, skip_none) = match ty {
@@ -959,7 +977,7 @@ impl<'t, 'p> Pass<'t, 'p> {
         module: &str,
         rust_name: &str,
         type_params: &[String],
-        fields: Vec<FlatField>,
+        fields: Vec<FlatField<'c>>,
         file: &str,
     ) -> Result<RTy, String> {
         let generics = Self::generics(type_params);
@@ -983,7 +1001,7 @@ impl<'t, 'p> Pass<'t, 'p> {
         module: &str,
         rust_name: &str,
         generics: &str,
-        (tag, members): TaggedMembers,
+        (tag, members): TaggedMembers<'c>,
         file: &str,
     ) -> Result<RTy, String> {
         let mut variants: Vec<(String, String, Vec<FieldCode>)> = Vec::new();
@@ -1053,7 +1071,7 @@ impl<'t, 'p> Pass<'t, 'p> {
         &self,
         module: &str,
         rust_name: &str,
-        class: &ir::Class,
+        class: &'c ir::Class,
         file: &str,
     ) -> Result<RTy, String> {
         // A Python class that extends a runtime class (`class
@@ -1108,7 +1126,7 @@ impl<'t, 'p> Pass<'t, 'p> {
                 if !class.fields.iter().any(|f| f.name == name) {
                     flat.push(FlatField {
                         name: name.into(),
-                        ty: Type::String,
+                        ty: &Type::String,
                         optional: false,
                     });
                 }
@@ -1121,7 +1139,7 @@ impl<'t, 'p> Pass<'t, 'p> {
                 .filter(|f| !f.is_static)
                 .map(|f| FlatField {
                     name: f.name.clone(),
-                    ty: f.ty.clone(),
+                    ty: &f.ty,
                     optional: f.optional,
                 }),
         );
@@ -1261,7 +1279,7 @@ impl<'t, 'p> Pass<'t, 'p> {
     /// The Python-only kinds of [`Type`].
     async fn python_value(
         &self,
-        ty: &Type,
+        ty: &'c Type,
         file: &str,
         module: &str,
         hint: &str,
@@ -1306,9 +1324,15 @@ impl<'t, 'p> Pass<'t, 'p> {
     /// step stops here, and [`Pass::run`] finds the type in a step of its
     /// own ([`Pass::value_of`]), so a type inside a type inside a type
     /// is three entries of the work list.
-    async fn value(&self, ty: &Type, file: &str, module: &str, hint: &str) -> Result<RTy, String> {
+    async fn value(
+        &self,
+        ty: &'c Type,
+        file: &str,
+        module: &str,
+        hint: &str,
+    ) -> Result<RTy, String> {
         self.wait(Wanted::Value {
-            ty: ty.clone(),
+            ty,
             file: file.to_string(),
             module: module.to_string(),
             hint: hint.to_string(),
@@ -1319,7 +1343,7 @@ impl<'t, 'p> Pass<'t, 'p> {
 
     async fn value_of(
         &self,
-        ty: &Type,
+        ty: &'c Type,
         file: &str,
         module: &str,
         hint: &str,
@@ -1501,7 +1525,7 @@ impl<'t, 'p> Pass<'t, 'p> {
 
     async fn union(
         &self,
-        types: &[Type],
+        types: &'c [Type],
         file: &str,
         module: &str,
         hint: &str,
@@ -1510,10 +1534,9 @@ impl<'t, 'p> Pass<'t, 'p> {
         let has_undefined = types
             .iter()
             .any(|t| matches!(t, Type::Undefined | Type::Void));
-        let rest: Vec<Type> = types
+        let rest: Vec<&'c Type> = types
             .iter()
             .filter(|t| !matches!(t, Type::Null | Type::Undefined | Type::Void))
-            .cloned()
             .collect();
         // Python: `py::Value` holds `None` itself (`{"top": None}`).
         if self.python && rest.len() > 1 && has_null && types.iter().all(json_like) {
@@ -1541,7 +1564,7 @@ impl<'t, 'p> Pass<'t, 'p> {
 
     async fn union_rest(
         &self,
-        types: &[Type],
+        types: &[&'c Type],
         file: &str,
         module: &str,
         hint: &str,
@@ -1552,18 +1575,19 @@ impl<'t, 'p> Pass<'t, 'p> {
             let number = |t: &Type| {
                 matches!(t, Type::Int | Type::Float | Type::Num) || literal(t, |v| v.is_number())
             };
-            if types.iter().all(number) {
+            if types.iter().copied().all(number) {
                 let all_int = types
                     .iter()
+                    .copied()
                     .all(|t| matches!(t, Type::Int) || literal(t, |v| v.is_i64() || v.is_u64()));
                 return Ok(if all_int { RTy::I64 } else { RTy::Num });
             }
             // Mixed JSON-like values (`{"count": 3, "top": "x"}`).
-            if types.iter().all(json_like) {
+            if types.iter().copied().all(json_like) {
                 return Ok(RTy::PyValue);
             }
         }
-        if types.iter().all(|t| literal(t, |v| v.is_string())) {
+        if types.iter().copied().all(|t| literal(t, |v| v.is_string())) {
             let values: Vec<String> = types
                 .iter()
                 .filter_map(|t| match t {
@@ -1586,17 +1610,19 @@ impl<'t, 'p> Pass<'t, 'p> {
         }
         if types
             .iter()
+            .copied()
             .all(|t| literal(t, |v| v.is_number()) || matches!(t, Type::Number))
         {
             return Ok(RTy::F64);
         }
         if types
             .iter()
+            .copied()
             .all(|t| literal(t, |v| v.is_boolean()) || matches!(t, Type::Boolean))
         {
             return Ok(RTy::Bool);
         }
-        if let Some(members) = self.union_members(types)? {
+        if let Some(members) = self.union_members(types.iter().copied())? {
             let key = format!("tagged:{module}:{hint}:{types:?}");
             let found = self.t().anon.get(&key).cloned();
             if let Some(found) = found {
@@ -1614,13 +1640,13 @@ impl<'t, 'p> Pass<'t, 'p> {
             self.t().anon.insert(key, ty.clone());
             return Ok(ty);
         }
-        let shown: Vec<String> = types.iter().map(describe).collect();
+        let shown: Vec<String> = types.iter().copied().map(describe).collect();
         Err(format!("유니언 타입 {}", shown.join(" | ")))
     }
 
     async fn anonymous_struct(
         &self,
-        fields: Vec<FlatField>,
+        fields: Vec<FlatField<'c>>,
         file: &str,
         module: &str,
         hint: &str,
