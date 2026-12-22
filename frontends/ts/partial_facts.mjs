@@ -833,8 +833,12 @@ for (const sf of program.getSourceFiles()) {
       }
       const p = e.parent;
       if ((ts.isPropertyAccessExpression(p) || ts.isElementAccessExpression(p)) && p.expression === e) {
+        // The member itself may be behind a cast where it is assigned:
+        // `(Array.prototype.slice as unknown) = ..` (issue #124).
         let target = p;
-        while (ts.isParenthesizedExpression(target.parent) || ts.isNonNullExpression(target.parent)) target = target.parent;
+        while (ts.isParenthesizedExpression(target.parent) || ts.isNonNullExpression(target.parent)
+          || ts.isAsExpression(target.parent) || ts.isSatisfiesExpression(target.parent)
+          || ts.isTypeAssertionExpression(target.parent)) target = target.parent;
         const q = target.parent;
         const assigned = (ts.isBinaryExpression(q) && q.left === target
           && q.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && q.operatorToken.kind <= ts.SyntaxKind.LastAssignment)
@@ -2057,12 +2061,11 @@ function factsOf(entry) {
   };
 }
 
-// How many locals a parameter is followed through (`const b = a; const c =
-// b`), and how many steps a written target is followed through in place
-// (`(a ?? []).push(1)`). Each declaration and each expression it came from
-// is looked at once per function, so a function's facts stay linear in
-// its size.
-const PARAM_ORIGIN_DEPTH = 8;
+// How many steps a written target is followed through in place (`(a ??
+// []).push(1)`). The locals a parameter is followed through (`const b = a;
+// const c = b`) have no such limit: each declaration and each expression
+// it came from is looked at once per level and function, so a function's
+// facts stay linear in its size however long the chain is.
 const PARAM_ORIGIN_CHAIN = 64;
 const REDUCE_METHODS = new Set(["reduce", "reduceRight"]);
 // Array methods that hand back the array they were called on.
@@ -2122,27 +2125,41 @@ function eitherSide(e) {
   return undefined;
 }
 
+/** Whether a declaration is a member of the standard library's `Array` or
+ * `ReadonlyArray`: not one the project adds to them (`declare global {
+ * interface Array<T> { tap(): T[] } }`), nor one of `Object`. */
+function standardArrayMember(decl) {
+  const owner = decl.parent;
+  return ts.isInterfaceDeclaration(owner) && (owner.name.text === "Array" || owner.name.text === "ReadonlyArray")
+    && !isProjectFile(decl.getSourceFile());
+}
+
 /** Whether a method call makes a new value that shares nothing with what
  * it was called on: a method of a primitive (`arg.trim().split(..)`), or a
  * method of an array, other than one handing the array back, whose result
  * the checker types as primitives or an array of them (`weights.map(..)`,
  * `a.slice()` of numbers). Changing such a result changes no parameter
  * (the corpus's `modelPayload`, `distributeByWeight`). A project method
- * (`box.rows()`) is followed: it may hand back what it holds. */
+ * (`box.rows()`) is followed: it may hand back what it holds, also one an
+ * array inherits (`Object.prototype.tap = function () { return this; }`,
+ * `a.tap()`, issue #124): only a method the standard library declares on
+ * the array itself, which hides one of that name further up, is fresh. */
 function freshStandardResult(call) {
   const method = bare(call.expression);
   if (primitiveTyped(method.expression)) return true;
   if (RETURNS_RECEIVER.has(method.name.text) || replacedArrayMethod(method.name.text)) return false;
   let receiver;
   let result;
+  let declared;
   try {
     receiver = checker.getTypeAtLocation(method.expression);
     result = checker.getTypeAtLocation(call);
+    declared = checker.getSymbolAtLocation(method.name)?.declarations;
   } catch (err) {
     if (err instanceof RangeError) return false;
     throw err;
   }
-  if (!checker.isArrayType(receiver)) return false;
+  if (!checker.isArrayType(receiver) || !declared?.some(standardArrayMember)) return false;
   const primitives = (t) => (t.isUnion() ? t.types : [t]).every((y) => (y.flags & PRIMITIVE_TYPES) !== 0);
   if (primitives(result)) return true;
   return checker.isArrayType(result) && primitives(checker.getTypeArguments(result)[0]);
@@ -2241,11 +2258,12 @@ function paramsChangedThroughOtherNames(node, params, localWrites, builtins) {
     return undefined;
   };
   // From every written declaration at once, nearest first: each
-  // declaration at most once per level, at most PARAM_ORIGIN_DEPTH locals
-  // away.
+  // declaration at most once per level, which ends the walk. (It used to
+  // end 8 locals away and drop what was left without a word: a parameter
+  // changed through 9 names was none, issue #124.)
   const levelOf = new Map(localWrites);
   let frontier = new Set(localWrites.keys());
-  for (let depth = 0; depth <= PARAM_ORIGIN_DEPTH && frontier.size > 0; depth++) {
+  while (frontier.size > 0) {
     const next = new Set();
     for (const decl of frontier) {
       const source = sourceOf(decl, levelOf.get(decl));

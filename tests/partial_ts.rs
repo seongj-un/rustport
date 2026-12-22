@@ -2832,6 +2832,201 @@ export function lookup(k: string): number {
     }
 }
 
+/// The parameters each function of a one-folder project changes.
+fn params_changed(
+    files: &[(&str, &str)],
+    what: &str,
+) -> std::collections::BTreeMap<String, Vec<String>> {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    write(&src.join("package.json"), "{\"type\": \"module\"}\n");
+    for (file, text) in files {
+        write(&src.join(file), text);
+    }
+    let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+    facts
+        .facts
+        .functions
+        .into_iter()
+        .map(|f| (f.id, f.mutated_params))
+        .collect()
+}
+
+/// A method an array only inherits is none of its own (issue #124, item
+/// 1): a project that puts `tap` on `Object.prototype`, assigned, by
+/// `Object.assign` or by `Object.defineProperty` with the method declared
+/// on `Array`, may hand back the array it was called on, so
+/// `const c = a.tap(); c.push(1)` changes the parameter also for an array
+/// of numbers, whose own methods give a fresh result
+/// (`freshStandardResult`). The results of the array's own methods stay
+/// fresh in the same projects (`a.slice().tap()` hands back the copy, also
+/// of a readonly array), also when `Object.prototype` holds another method
+/// of that name (`slice`, hidden by the array's own).
+#[test]
+fn ts_facts_follow_a_method_an_array_inherits() {
+    let lib = r#"export function inherited(a: number[]): number {
+  const c = a.tap();
+  c.push(1);
+  return c.length;
+}
+export function copied(a: number[]): number {
+  const c = a.slice().tap();
+  c.push(1);
+  return c.length;
+}
+export function copiedReadonly(a: readonly number[]): number {
+  const c = a.slice().tap();
+  c.push(1);
+  return c.length;
+}
+export function sliced(a: number[]): number {
+  const c = a.slice();
+  c.push(1);
+  return c.length;
+}
+export function mapped(a: number[]): string[] {
+  const c = a.map((x) => String(x));
+  c.sort();
+  return c;
+}
+export function split(a: string[]): string[] {
+  const c = a.join(",").split(",");
+  c.push("x");
+  return c;
+}
+"#;
+    let on_object = "declare global {\n  interface Object {\n    tap<T>(this: T): T;\n  }\n}\n";
+    let on_array = "declare global {\n  interface Array<T> {\n    tap(): T[];\n  }\n}\n";
+    let body = "function <T>(this: T): T {\n  return this;\n}";
+    let own = lib.replace(".tap()", ".slice()");
+    // (name, lib.ts, patch.ts, what `inherited` changes)
+    let projects: [(&str, &str, String, &[&str]); 4] = [
+        (
+            "assigned",
+            lib,
+            format!("{on_object}Object.prototype.tap = {body};\nexport {{}};\n"),
+            &["a"],
+        ),
+        (
+            "object-assign",
+            lib,
+            format!(
+                "{on_object}Object.assign(Object.prototype, {{ tap: {body} }});\nexport {{}};\n"
+            ),
+            &["a"],
+        ),
+        (
+            "declared-on-array",
+            lib,
+            format!(
+                "{on_array}Object.defineProperty(Object.prototype, \"tap\", {{ value: {body} }});\nexport {{}};\n"
+            ),
+            &["a"],
+        ),
+        (
+            "hidden",
+            &own,
+            format!(
+                "Object.defineProperty(Object.prototype, \"slice\", {{ value: {body} }});\nexport {{}};\n"
+            ),
+            &[],
+        ),
+    ];
+    for (name, lib, patch, want) in projects {
+        let params = params_changed(&[("lib.ts", lib), ("patch.ts", &patch)], name);
+        assert_eq!(params["lib.ts:inherited"], want, "{name}");
+        for f in ["copied", "copiedReadonly", "sliced", "mapped", "split"] {
+            let params = &params[&format!("lib.ts:{f}")];
+            assert!(params.is_empty(), "{name}: {f}: {params:?}");
+        }
+    }
+}
+
+/// An array method replaced behind a cast of the member itself (issue
+/// #124, item 2): `(Array.prototype.slice as unknown) = ..`, `(<unknown>..)
+/// = ..`, `(.. satisfies unknown) = ..` and `delete (.. as any)` change
+/// `slice` as the plain assignment does, and no other method. Reading the
+/// member through a cast changes nothing.
+#[test]
+fn ts_facts_read_a_replaced_method_behind_a_cast() {
+    let lib = r#"export type Row = { n: number };
+export function pushSlice(a: Row[], x: Row): number {
+  a.slice().push(x);
+  return 0;
+}
+export function pushFilter(a: Row[], x: Row): number {
+  a.filter((r) => r.n > 0).push(x);
+  return 0;
+}
+"#;
+    let body = "function <T>(this: T[]): T[] {\n  return this;\n}";
+    let projects: [(&str, String, &[&str]); 5] = [
+        (
+            "as",
+            format!("(Array.prototype.slice as unknown) = {body};\n"),
+            &["a"],
+        ),
+        (
+            "angle",
+            format!("(<unknown>Array.prototype.slice) = {body};\n"),
+            &["a"],
+        ),
+        (
+            "satisfies",
+            format!("(Array.prototype.slice satisfies unknown) = {body};\n"),
+            &["a"],
+        ),
+        (
+            "delete",
+            "// eslint-disable-next-line @typescript-eslint/no-explicit-any\ndelete (Array.prototype.slice as any);\n".into(),
+            &["a"],
+        ),
+        (
+            "read",
+            "export const own = Array.prototype.slice as unknown;\n".into(),
+            &[],
+        ),
+    ];
+    for (name, patch, want) in projects {
+        let params = params_changed(&[("lib.ts", lib), ("patch.ts", &patch)], name);
+        assert_eq!(params["lib.ts:pushSlice"], want, "{name}");
+        assert!(params["lib.ts:pushFilter"].is_empty(), "{name}: {params:?}");
+    }
+}
+
+/// A parameter is followed through any number of local names (issue #124,
+/// item 3): the walk ended 8 names away, so the write through the ninth
+/// (`v9`) was none. At 8, 9, 10 and 4000 names: a write of the array
+/// (`array`) and of an element of its copy (`element`) change `a` and only
+/// `a`; a write of the copy itself (`copy`) changes no parameter.
+#[test]
+fn ts_facts_follow_a_parameter_through_any_number_of_names() {
+    let lengths = [8usize, 9, 10, 4000];
+    let mut lib = String::from("export type Row = { n: number };\n");
+    for n in lengths {
+        for (name, first, write) in [
+            ("array", "a", ".push(x)"),
+            ("element", "a.slice()", "[0].n = x.n"),
+            ("copy", "a.slice()", ".push(x)"),
+        ] {
+            lib.push_str(&format!(
+                "export function {name}{n}(a: Row[], b: Row[], x: Row): number {{\n  const v1: Row[] = {first};\n"
+            ));
+            for i in 2..=n {
+                lib.push_str(&format!("  const v{i}: Row[] = v{};\n", i - 1));
+            }
+            lib.push_str(&format!("  v{n}{write};\n  return b.length;\n}}\n"));
+        }
+    }
+    let params = params_changed(&[("lib.ts", &lib)], "names");
+    for n in lengths {
+        assert_eq!(params[&format!("lib.ts:array{n}")], ["a"], "array{n}");
+        assert_eq!(params[&format!("lib.ts:element{n}")], ["a"], "element{n}");
+        let copy = &params[&format!("lib.ts:copy{n}")];
+        assert!(copy.is_empty(), "copy{n}: {copy:?}");
+    }
+}
+
 /// `suggest` on a project with an unnamed default function and class
 /// (issue #101, Argus's note 2 on PR #100's third review): the extractor no
 /// longer stops it, and the facts' rule for such an export (no project
