@@ -1592,6 +1592,64 @@ fn suggest_counts_code_that_runs_when_an_object_is_touched() {
     }
 }
 
+/// Security review of PR #130: one expression nested too deep to write
+/// out (a sum of 400 terms) in a class decorator or in a `*` or `**`
+/// argument ended the reading of the whole project with a
+/// `RecursionError`. It is named by its kind, the class and the call are
+/// as unknown as with a short one, and the other functions are read.
+#[test]
+fn suggest_reads_past_an_expression_too_deep_to_write_out() {
+    for (terms, decorator, starred, keyword) in [
+        (
+            3,
+            "doc('a' + 'a' + 'a')",
+            "*[str, ['a' + 'a' + 'a']]",
+            "**{'key': 'a' + 'a' + 'a'}",
+        ),
+        (400, "Call", "Starred", "keyword"),
+    ] {
+        let deep = vec!["\"a\""; terms].join(" + ");
+        let text = format!(
+            "def doc(text):\n    def wrap(cls):\n        return cls\n\n    return wrap\n\n\n@doc({deep})\nclass C:\n    def m(self, k):\n        return k\n\n\ndef spread():\n    return list(map(*[str, [{deep}]]))\n\n\ndef keyed(xs):\n    return sorted(xs, **{{\"key\": {deep}}})\n\n\n@doc({deep})\ndef wrapped(k: int) -> int:\n    return k\n\n\ndef plain(k: int) -> int:\n    return k + 1\n"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        write(&dir.path().join("src/m.py"), &text);
+        let facts = rustport::partial::read_facts(&dir.path().join("src"))
+            .unwrap_or_else(|e| panic!("{terms} terms: {e:?}"));
+        let function = |id: &str| {
+            let found = facts.functions.iter().find(|f| f.id == id);
+            found.unwrap_or_else(|| panic!("{id}"))
+        };
+        assert_eq!(function("m.py:C.m").class_values.as_deref(), Some("m.py:C"));
+        let values = &facts.class_values["m.py:C"];
+        assert_eq!(values.first, [(8, format!("m.py:C @{decorator}"))]);
+        assert_eq!(
+            function("m.py:spread").unknown_calls,
+            [(15, starred.to_string())]
+        );
+        assert_eq!(
+            function("m.py:keyed").unknown_calls,
+            [(19, keyword.to_string())]
+        );
+        assert_eq!(function("m.py:wrapped").decorators, [decorator]);
+        let report = suggest(dir.path(), true, dir.path());
+        for id in ["m.py:C.m", "m.py:spread", "m.py:keyed"] {
+            let e = entry(&report, id);
+            assert!(
+                codes(e).contains(&"dynamic".to_string()),
+                "{terms} terms: {e}"
+            );
+        }
+        let e = entry(&report, "m.py:wrapped");
+        assert!(
+            codes(e).contains(&"unsupported".to_string()),
+            "{terms} terms: {e}"
+        );
+        let e = entry(&report, "m.py:plain");
+        assert!(codes(e).is_empty(), "{terms} terms: {e}");
+    }
+}
+
 /// A function reading a module-level name uses what made it (Momus's
 /// second review of PR #97: `LOG.warning(..)` on `LOG =
 /// logging.getLogger(..)`, in a branch the case does not take, left

@@ -216,9 +216,19 @@ def cut_text(text):
     return text if len(text) <= 80 else text[:77] + "..."
 
 
+def source_text(node):
+    """`node`'s source; of one nested too deep to write out (a sum of 400
+    terms), its kind (`BinOp`), so that one such expression does not stop
+    the reading of the whole project."""
+    try:
+        return ast.unparse(node)
+    except RecursionError:
+        return type(node).__name__
+
+
 def short_text(node):
-    """`node`'s source, at most 80 characters."""
-    return cut_text(ast.unparse(node))
+    """`node`'s source (`source_text`), at most 80 characters."""
+    return cut_text(source_text(node))
 
 
 def plain_value(node):
@@ -1274,7 +1284,7 @@ class Facts:
         for d in node.decorator_list if node is not None else ():
             if self.outside_name(module, d.func if isinstance(d, ast.Call) else d) \
                     != ("dataclasses", "dataclass"):
-                out.add((d.lineno, f"{rel}:{name} @", ast.unparse(d)))
+                out.add((d.lineno, f"{rel}:{name} @", source_text(d)))
         for member in node.body if node is not None else ():
             if isinstance(member, ast.Pass):
                 continue
@@ -1898,7 +1908,7 @@ class Facts:
             self.attached.setdefault(found[2], set()).add(found[:2])
             if found[2] in ACCESS_HOOKS:
                 self.attached_hooks.setdefault(found[:2], set()).add(
-                    (node.lineno, f"{module.rel}:", ast.unparse(target)))
+                    (node.lineno, f"{module.rel}:", source_text(target)))
             if not isinstance(node, (ast.Assign, ast.AnnAssign)):
                 self.class_changed(found[:3] + (target,))
 
@@ -2368,7 +2378,7 @@ class Facts:
             "code_line": code_line,
             "end_line": func.end_lineno,
             "lines": func.end_lineno - code_line + 1,
-            "decorators": [ast.unparse(d) for d in func.decorator_list],
+            "decorators": [source_text(d) for d in func.decorator_list],
             "params": params,
             "method": method,
             "is_async": isinstance(func, ast.AsyncFunctionDef),
