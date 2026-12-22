@@ -1280,6 +1280,91 @@ fn ts_facts_count_module_data_let_out_by_a_part_or_a_call() {
     }
 }
 
+/// The name in `{ cur }` is a use of the variable `cur`, as in `{ cur: cur
+/// }` (issue #131): module state, a constant, a function, a class, an
+/// import, a global and another module's namespace, in the function and in
+/// a closure of it. A parameter named like module state is the parameter.
+#[test]
+fn ts_facts_read_the_variable_of_a_shorthand_member() {
+    let mut lib = String::from(
+        r#"import { readFileSync } from "node:fs";
+import * as other from "./other.ts";
+const TABLE = [1, 2];
+let cur = 0;
+export class Row { n = 0; }
+export function helper(): void { cur += 1; }
+export function hidden(cur: number): object { return { cur }; }
+"#,
+    );
+    // `{ X }` and `{ X: X }` of every name, each in its own function.
+    let names = [
+        "TABLE",
+        "cur",
+        "Row",
+        "helper",
+        "readFileSync",
+        "console",
+        "other",
+    ];
+    for name in names {
+        for (kind, member) in [("s", name.to_string()), ("l", format!("{name}: {name}"))] {
+            lib.push_str(&format!(
+                "export function {name}_{kind}(): object {{ return {{ {member} }}; }}\n\
+                 export function {name}In_{kind}(): object {{ return () => ({{ {member} }}); }}\n"
+            ));
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    write(&src.join("package.json"), "{\"type\": \"module\"}\n");
+    write(&src.join("lib.ts"), &lib);
+    write(
+        &src.join("other.ts"),
+        "export const LIMITS = [1];\nexport function limit(): number { return LIMITS[0]; }\n",
+    );
+    let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+    // What a function uses, by field.
+    let uses = |name: &str| {
+        let id = format!("lib.ts:{name}");
+        let f = facts.facts.functions.iter().find(|f| f.id == id);
+        let f = f.unwrap_or_else(|| panic!("{id}"));
+        [
+            &f.calls,
+            &f.classes,
+            &f.external,
+            &f.builtins,
+            &f.reads_state,
+            &f.writes_state,
+            &f.reads_changing_state,
+        ]
+        .map(|v| v.join(","))
+    };
+    let expected = [
+        [
+            "",
+            "",
+            "",
+            "",
+            "lib.ts:TABLE",
+            "lib.ts:TABLE",
+            "lib.ts:TABLE",
+        ],
+        ["", "", "", "", "lib.ts:cur", "", "lib.ts:cur"],
+        ["", "lib.ts:Row", "", "", "", "", ""],
+        ["lib.ts:helper", "", "", "", "", "", ""],
+        ["", "", "fs", "", "", "", ""],
+        ["", "", "", "console", "", "", ""],
+        ["", "", "", "", "", "other.ts:*", ""],
+    ];
+    for (name, expected) in names.iter().zip(expected) {
+        for name in [format!("{name}_"), format!("{name}In_")] {
+            assert_eq!(uses(&format!("{name}s")), expected, "{name}s");
+            assert_eq!(uses(&format!("{name}l")), expected, "{name}l");
+        }
+    }
+    assert_eq!(uses("hidden"), [""; 7]);
+}
+
 /// A standard method the project replaces runs project code (issue #99,
 /// Argus on PR #100): with `Map.prototype.get` assigned, `.get` on a module
 /// Map is a write and `.has` stays a read. `Object.defineProperty` with a
