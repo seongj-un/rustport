@@ -24,10 +24,10 @@ export function shift(p: Point, by: number | null): Point {
 }
 
 /** Changes its argument through an expression the static facts do not
- * follow to a parameter: only the run-time comparison of the argument
- * sees it. */
+ * follow to a parameter (what `Object.freeze` hands back): only the
+ * run-time comparison of the argument sees it. */
 export function grow(xs: number[]): number {
-  [xs][0].push(0);
+  Object.freeze({ xs }).xs.push(0);
   return xs.length;
 }
 
