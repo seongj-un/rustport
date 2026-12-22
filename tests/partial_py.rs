@@ -2236,7 +2236,7 @@ Late.LOG = logging.getLogger("late")
         ("n1.py:r_walrus", "io"),
         ("n1.py:r_inif", "io"),
         ("n1.py:r_incomp", "io"),
-        ("n1.py:r_captured", "dynamic"),
+        ("n1.py:r_captured", "io"),
         ("n1.py:r_declared", "dynamic"),
         ("n1.py:r_star", "dynamic"),
         ("n2.py:r_plain", "dynamic"),
@@ -3074,6 +3074,15 @@ fn facts_follow_methods_put_on_classes_of_2000_in_time() {
     );
 }
 
+/// The facts of a project of `files`.
+fn facts_of(files: &[(&str, &str)]) -> rustport::partial::Facts {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, text) in files {
+        write(&dir.path().join(name), text);
+    }
+    rustport::partial::read_facts(dir.path()).unwrap_or_else(|e| panic!("{files:?}: {e:?}"))
+}
+
 /// Reviews of PR #134: the `for` of a comprehension has no line in
 /// Python's tree, and one storing to an attribute (`[0 for Loud.size in
 /// (1, 2)]`) ended the reading of the whole project. What it puts on a
@@ -3137,6 +3146,114 @@ CALMER = lambda LOG: 1
     for name in ["calm", "calmer"] {
         let e = entry(&report, &format!("named.py:r_{name}"));
         assert!(codes(e).is_empty(), "{e}");
+    }
+}
+
+/// Reviews of PR #134: a method called on a field nothing says the class of
+/// (`self.log.info(..)`) is an unknown call, also when some other class is
+/// given a method of that name from outside, whatever the statement.
+#[test]
+fn facts_count_an_unhinted_fields_method_other_classes_are_given() {
+    for install in [
+        "",
+        "Other.info = plain",
+        "Other.info, _ = plain, 1",
+        "def install():\n    Other.info = plain\n\n\ninstall()",
+        "def install(cls):\n    cls.info = plain\n\n\ninstall(Other)",
+        "type.__setattr__(Other, \"info\", plain)",
+        "setattr(Other, \"in\" + \"fo\", plain)",
+    ] {
+        let text = format!(
+            "import logging\n\n\ndef plain(self, k):\n    return k\n\n\nclass Other:\n    pass\n\n\nclass Store:\n    def __init__(self):\n        self.log = logging.getLogger(\"a\")\n\n    def get(self, k: int) -> int:\n        self.log.info(\"x\")\n        return k\n\n\n{install}\n"
+        );
+        let facts = facts_of(&[("app.py", &text)]);
+        let get = facts.functions.iter().find(|f| f.id == "app.py:Store.get");
+        let calls: Vec<&str> = get
+            .unwrap()
+            .unknown_calls
+            .iter()
+            .map(|(_, c)| c.as_str())
+            .collect();
+        assert_eq!(calls, ["self.log.info"], "{install}");
+    }
+}
+
+/// Reviews of PR #134: a name a function's body imports from a project
+/// module is each thing that module may bind it to, as when the module
+/// imports it at the top level (`by_name`) or the body names it by the
+/// module (`by_module`): a `match` block, `:=`, a loop or a `with` binding
+/// it hides no import or assignment.
+#[test]
+fn facts_follow_every_way_of_a_name_a_body_imports_from_a_module() {
+    let of_logging = "from logging import warning as log\n";
+    for (compat, external, builtins) in [
+        ("log = str\n".to_string(), vec![], vec!["str"]),
+        (
+            format!(
+                "{of_logging}match 1:\n    case 2:\n        def log(x):\n            return x\n"
+            ),
+            vec!["logging"],
+            vec![],
+        ),
+        (
+            format!("{of_logging}match 1:\n    case 2:\n        log = str\n"),
+            vec!["logging"],
+            vec!["str"],
+        ),
+        (
+            format!("{of_logging}(log := str)\n"),
+            vec!["logging"],
+            vec!["str"],
+        ),
+        (
+            format!("{of_logging}for log in [str]:\n    pass\n"),
+            vec!["logging"],
+            vec!["str"],
+        ),
+        (
+            "def log(x):\n    return x\n\n\nif len(__name__) > 1:\n    log = print\n".to_string(),
+            vec![],
+            vec!["print"],
+        ),
+    ] {
+        let facts = facts_of(&[
+            ("compat.py", &compat),
+            (
+                "app.py",
+                "import compat as c\nfrom compat import log as outer\n\n\ndef by_name(k):\n    return outer(k)\n\n\ndef by_module(k):\n    return c.log(k)\n\n\ndef in_body(k):\n    from compat import log\n\n    return log(k)\n",
+            ),
+        ]);
+        for name in ["by_name", "by_module", "in_body"] {
+            let id = format!("app.py:{name}");
+            let f = facts.functions.iter().find(|f| f.id == id).unwrap();
+            assert_eq!(f.external, external, "{name}: {compat}");
+            assert_eq!(f.builtins, builtins, "{name}: {compat}");
+        }
+    }
+}
+
+/// Reviews of PR #134: a star import may bind any name, so calling a name
+/// only a `match` block defines beside one stays an unknown call. Reading a
+/// name a loop or `:=` binds there is reading what those give: a function
+/// using such a constant stays.
+#[test]
+fn facts_count_a_call_of_a_name_bound_beside_a_star_import() {
+    let text = "for WIDTH in [3]:\n    pass\n(HEIGHT := 4)\nmatch 1:\n    case 2:\n        def log(x):\n            return x\n\n\ndef calls(k):\n    return log(k)\n\n\ndef reads(k):\n    return WIDTH + HEIGHT + k\n";
+    for (star, unknown) in [("", &[][..]), ("from stars import *\n", &["log"])] {
+        let facts = facts_of(&[
+            ("stars.py", "OUT = 1\n"),
+            ("app.py", &format!("{star}{text}")),
+        ]);
+        let of = |id: &str| facts.functions.iter().find(|f| f.id == id).unwrap();
+        let calls: Vec<&str> = of("app.py:calls")
+            .unknown_calls
+            .iter()
+            .map(|(_, c)| c.as_str())
+            .collect();
+        assert_eq!(calls, unknown, "{star}");
+        assert_eq!(of("app.py:calls").calls, ["app.py:log"], "{star}");
+        let reads = of("app.py:reads");
+        assert!(reads.made_unknown.is_empty(), "{star}{reads:?}");
     }
 }
 
