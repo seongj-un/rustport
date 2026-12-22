@@ -3044,6 +3044,180 @@ export function flat(a: number[][]): number[] {
     }
 }
 
+/// A parameter handed to a function written inside the function and changed
+/// there (issue #124): called by its own name or by the local it is bound
+/// or assigned to, before or after it is declared, at once (`((b) =>
+/// ..)(a)`), through `.call`, with a spread, through a default, and handed
+/// to a method by name. The recursive helper that fills its last argument
+/// (`walk(n - 1, out)`) is the common one.
+#[test]
+fn ts_facts_follow_a_parameter_into_an_inner_function() {
+    let lib = r#"export function walked(a: number[]): void {
+  const walk = (n: number, out: number[]): void => { out.push(n); if (n > 0) walk(n - 1, out); };
+  walk(2, a);
+}
+export function declared(a: number[]): void {
+  function add(list: number[]): void { list.push(1); }
+  add(a);
+}
+export function before(a: number[]): void {
+  add(a);
+  function add(list: number[]): void { list.push(1); }
+}
+export function overloaded(a: number[]): void {
+  function add(list: number[]): void;
+  function add(list: string[]): void;
+  function add(list: any): void { list.push(1); }
+  add(a);
+}
+export function expression(a: number[]): void {
+  const g = function (b: number[]): void { b.push(1); };
+  g(a);
+}
+export function byItsOwnName(a: number[][]): void {
+  const g = function down(b: number[][], n: number): void { if (n > 0) down(a, n - 1); else b.push([]); };
+  g([], 1);
+}
+export function defaulted(a: number[]): void {
+  const g = (b = a): void => { b.push(1); };
+  g();
+}
+export function patternDefault(a: number[], o: { xs?: number[] }): void {
+  const g = ({ xs = a }: { xs?: number[] }): void => { xs.push(1); };
+  g({});
+}
+export function calledAtOnce(a: number[]): void {
+  ((b: number[]) => { b.push(1); })(a);
+}
+export function calledWithThis(a: number[]): void {
+  function add(this: unknown, b: number[]): void { b.push(1); }
+  add.call(null, a);
+}
+export function thisParameter(a: number[]): void {
+  function add(this: void, n: number, b: number[]): void { b.push(n); }
+  add(1, a);
+}
+export function assignedLater(a: number[]): void {
+  let g: (b: number[]) => void;
+  g = (b) => { b.push(1); };
+  g(a);
+}
+export function byName(a: number[][]): void {
+  const add = (b: number[]): void => { b.push(1); };
+  a.forEach(add);
+}
+export function reducedByName(a: number[], b: number[]): number[] {
+  const step = (s: number[], x: number): number[] => { s.push(x); return s; };
+  return b.reduce(step, a);
+}
+export function spread(a: [number, number[]]): void {
+  const g = (n: number, b: number[]): void => { b.push(n); };
+  g(...a);
+}
+export function rest(a: number[]): void {
+  const g = (...all: number[][]): void => { all[1].push(1); };
+  g([], a);
+}
+export function row(a: { rows: number[][] }): void {
+  const g = (b: number[]): void => { b.push(1); };
+  g(a.rows[0]);
+}
+export function twoDeep(a: number[]): void {
+  const inner = (b: number[]): void => { b.push(1); };
+  const outer = (c: number[]): void => { inner(c); };
+  outer(a);
+}
+export function local(a: number[]): void {
+  const b = a;
+  const g = (c: number[]): void => { const d = c; d.push(1); };
+  g(b);
+}
+export function copiedRow(a: number[][]): void {
+  const g = (b: number[][]): void => { b[0].push(1); };
+  g(a.slice());
+}
+export function secondWritesDeeper(a: number[][]): void {
+  let g = (b: number[][]): void => { b.push([]); };
+  g(a.slice());
+  g = (b) => { b[0].push(1); };
+}
+export function firstWritesDeeper(a: number[][]): void {
+  let g = (b: number[][]): void => { b[0].push(1); };
+  g(a.slice());
+  g = (b) => { b.push([]); };
+}
+export function afterSpread(a: number[], n: []): void {
+  const g = (x: number, b: number[]): void => { b.push(x); };
+  g(...n, 1, a);
+}
+export function restOfReduce(a: { n: number }[]): void {
+  a.reduce((...xs: any[]) => { xs[1].n = 1; return xs[0]; }, 0);
+}
+"#;
+    let params = params_changed(&[("lib.ts", lib)], "inner functions");
+    assert_eq!(params.len(), 24);
+    for (f, params) in &params {
+        // What the spread holds may be the second argument as well.
+        let expected: &[&str] = match f.as_str() {
+            "lib.ts:afterSpread" => &["a", "n"],
+            _ => &["a"],
+        };
+        assert_eq!(*params, expected, "{f}");
+    }
+}
+
+/// An inner function that changes what it is handed changes no parameter it
+/// is not handed (issue #124): a new array, a copy, an argument at another
+/// position, the array of a rest parameter, a function never called.
+#[test]
+fn ts_facts_keep_a_parameter_an_inner_function_does_not_change() {
+    let lib = r#"export function collected(a: number[]): number[] {
+  const out: number[] = [];
+  const walk = (n: number, xs: number[]): void => { xs.push(n); if (n > 0) walk(n - 1, xs); };
+  walk(a.length, out);
+  return out;
+}
+export function otherPosition(a: number[]): number[] {
+  const g = (n: number[], xs: number[]): number[] => { xs.push(n.length); return xs; };
+  return g(a, []);
+}
+export function copied(a: number[]): number[] {
+  const g = (b: number[]): number[] => { b.push(1); return b; };
+  return g(a.slice());
+}
+export function onlyRead(a: number[]): number {
+  const g = (b: number[]): number => b.length;
+  return g(a);
+}
+export function restItself(a: number[]): number {
+  const g = (...all: number[][]): number => { all.push([]); return all.length; };
+  return g(a);
+}
+export function beforeSpread(a: number[], n: number[][]): void {
+  const g = (b: number[], c: number[], d: number[]): void => { c.length = 0; d.push(b.length); };
+  g(a, [], []);
+}
+export function neverCalled(a: number[]): number {
+  const g = (b: number[]): void => { b.push(1); };
+  return a.length + (g ? 1 : 0);
+}
+export function another(a: number[]): number {
+  const g = (b: number[]): void => { b.push(1); };
+  const h = (b: number[]): number => b.length;
+  g([]);
+  return h(a);
+}
+export function restOfCallback(a: number[][]): void {
+  a.forEach((...xs) => { xs.push(1); });
+}
+"#;
+    let params = params_changed(&[("lib.ts", lib)], "inner functions, unchanged");
+    assert_eq!(params.len(), 9);
+    for (f, params) in &params {
+        assert!(params.is_empty(), "{f}: {params:?}");
+    }
+}
+
 /// An array method replaced behind a cast of the member itself (issue
 /// #124, item 2): `(Array.prototype.slice as unknown) = ..`, `(<unknown>..)
 /// = ..`, `(.. satisfies unknown) = ..` and `delete (.. as any)` change

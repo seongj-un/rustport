@@ -2023,7 +2023,7 @@ function factsOf(entry) {
     if (h.writes || localWrites.has(decl) || cutWrite) for (const id of h.ids) writesState.add(id);
     for (const fn of h.handed) for (const id of h.ids) handedTo.add(`${id}\0${fn}`);
   }
-  for (const name of paramsChangedThroughOtherNames(node, params, localWrites, builtins)) {
+  for (const name of paramsChangedThroughOtherNames(node, params, localWrites, localUses, builtins)) {
     mutatedParams.add(name);
   }
   const isAsync = hasModifier(node, ts.SyntaxKind.AsyncKeyword);
@@ -2172,12 +2172,111 @@ function freshStandardResult(call) {
   return checker.isArrayType(result) && primitives(checker.getTypeArguments(result)[0]);
 }
 
+/** What the calls of a function written inside another one hand its
+ * parameters (issue #124: `const walk = (n, out) => { out.push(n); .. };
+ * walk(2, a)`), as `(parameter, level) => [expression, level][]` for a
+ * parameter written at `level`. Its calls are those of the function itself
+ * (`((b) => ..)(a)`), of its own name and of the local it is bound or
+ * assigned to, also through `.call`; handed to a method, inline or by name
+ * (`a.forEach(add)`), it gets parts of what the method was called on. The
+ * calls of a name are read once, and each argument is handed out once per
+ * level, however many functions and parameters the name stands for. */
+function innerCalls(localUses) {
+  const outermost = (n) => {
+    let e = n;
+    while (ts.isParenthesizedExpression(e.parent) || ts.isNonNullExpression(e.parent) || ts.isAsExpression(e.parent)
+      || ts.isSatisfiesExpression(e.parent) || ts.isTypeAssertionExpression(e.parent)) e = e.parent;
+    return e;
+  };
+  // `at`: position -> what the parameter there gets; `open`: position ->
+  // what any parameter from there on may get. `items` as [expression,
+  // level], no level for the written parameter's own.
+  const put = (parts, i, item) => {
+    if (!parts.has(i)) parts.set(i, { items: [], taken: -1 });
+    parts.get(i).items.push(item);
+  };
+  const callsAt = (uses) => {
+    const at = new Map();
+    const open = new Map();
+    // `skip`: the arguments before the function's own (`this` in `.call`).
+    const called = (args, skip) => {
+      let spread;
+      args.forEach((arg, i) => {
+        if (ts.isSpreadElement(arg)) spread ??= Math.max(0, i - skip);
+        const item = ts.isSpreadElement(arg) ? [arg.expression, 1] : [arg];
+        if (spread !== undefined) put(open, spread, item);
+        else if (i >= skip) put(at, i - skip, item);
+      });
+    };
+    for (const use of uses) {
+      const e = outermost(use);
+      const p = e.parent;
+      if (ts.isPropertyAccessExpression(p) && p.expression === e && p.name.text === "call"
+        && ts.isCallExpression(p.parent) && p.parent.expression === p) {
+        called(p.parent.arguments, 1);
+      } else if (ts.isCallExpression(p) && p.expression === e) {
+        called(p.arguments, 0);
+      } else if (ts.isCallExpression(p) && ts.isPropertyAccessExpression(bare(p.expression))) {
+        const method = bare(p.expression);
+        // A reduce callback's accumulator starts as the initial value, or
+        // as the first element when there is none.
+        const start = REDUCE_METHODS.has(method.name.text) ? p.arguments[1] : undefined;
+        if (start) put(at, 0, [start]);
+        put(open, start ? 1 : 0, [method.expression, 1]);
+      }
+    }
+    return { at, open };
+  };
+  const byName = new Map();
+  const byFunction = new Map();
+  const callsOf = (fn) => {
+    let calls = byFunction.get(fn);
+    if (calls) return calls;
+    byFunction.set(fn, (calls = [callsAt([fn])]));
+    const names = (ts.isFunctionDeclaration(fn) || ts.isFunctionExpression(fn)) && fn.name ? [fn.name] : [];
+    const e = outermost(fn);
+    const p = e.parent;
+    if (ts.isVariableDeclaration(p)) names.push(p.name);
+    if (ts.isBinaryExpression(p) && p.operatorToken.kind === ts.SyntaxKind.EqualsToken) names.push(bare(p.left));
+    for (const name of names) {
+      const decl = ts.isIdentifier(name) ? kindOf(name).decl : undefined;
+      if (!decl) continue;
+      if (!byName.has(decl)) byName.set(decl, callsAt(localUses.get(decl) ?? []));
+      calls.push(byName.get(decl));
+    }
+    return calls;
+  };
+  return (parameter, level) => {
+    const fn = parameter.parent;
+    const rest = parameter.dotDotDotToken !== undefined;
+    const found = [];
+    // The rest array is the call's own: only its elements are arguments.
+    if (rest && level === 0) return found;
+    // TypeScript's `this` parameter takes no argument.
+    const [head] = fn.parameters;
+    const i = fn.parameters.indexOf(parameter) - (ts.isIdentifier(head.name) && head.name.text === "this" ? 1 : 0);
+    const take = (part) => {
+      if (!part || part.taken >= level) return;
+      part.taken = level;
+      for (const [e, l] of part.items) found.push([e, l ?? level]);
+    };
+    if (parameter.initializer) found.push([parameter.initializer, level]);
+    for (const { at, open } of callsOf(fn)) {
+      if (!rest) take(at.get(i));
+      else for (const [j, part] of at) if (j >= i) take(part);
+      for (const [j, part] of open) if (rest || j <= i) take(part);
+    }
+    return found;
+  };
+}
+
 /** The parameters of `node` changed through another name (issue #99,
  * Momus on PR #100's second review): a written local or loop variable
  * that holds (a part of) one (`const b = a; b.push(1)`, `for (const r of a)
  * r.n = 1`), a written parameter of a callback handed to a method of one
- * (`a.reduce((s, x) => { x.n = 0; ... })`), a written destructured
- * parameter (`({ rows }) => rows.push(1)`), or `arguments`. A function
+ * (`a.reduce((s, x) => { x.n = 0; ... })`), a written parameter of an
+ * inner function called with one (`innerCalls`, issue #124), a written
+ * destructured parameter (`({ rows }) => rows.push(1)`), or `arguments`. A function
  * that changes its argument is left out (`mutates_args`), and so is one
  * that hands it module state. Either side of `??` and `||`, the right of
  * `&&` and either branch of `?:` may be the value (issue #101, `const elem
@@ -2186,7 +2285,7 @@ function freshStandardResult(call) {
  * (`xs.push(1)`, `xs.sort()`, `xs[0] = v`) changes no parameter, changing
  * an element of it (`xs[0].n = 1`, `for (const r of xs) r.n = 1`) does
  * (issue #101, the corpus's `featuredPicks`). */
-function paramsChangedThroughOtherNames(node, params, localWrites, builtins) {
+function paramsChangedThroughOtherNames(node, params, localWrites, localUses, builtins) {
   const names = new Set();
   if (builtins.has("arguments")) names.add("arguments");
   const nameOf = (parameter) => params[node.parameters.indexOf(parameter)]?.name;
@@ -2227,42 +2326,35 @@ function paramsChangedThroughOtherNames(node, params, localWrites, builtins) {
     }
     return found;
   };
-  // What a declaration at `level` holds a part of: the name of a parameter
-  // of `node`, or the expression its value came from with the level there
-  // (a destructured name, a loop variable and a callback parameter are
-  // parts of it).
-  const sourceOf = (d, level) => {
+  const handed = innerCalls(localUses);
+  // What a declaration at `level` holds a part of: the names of `node`'s
+  // parameters, and the expressions its value may come from with the level
+  // there (a destructured name, a loop variable and a callback parameter
+  // are parts of it).
+  const sourcesOf = (d, level) => {
+    const found = [];
     let decl = d;
     let l = level;
     while (decl && (ts.isBindingElement(decl) || ts.isObjectBindingPattern(decl) || ts.isArrayBindingPattern(decl))) {
-      if (ts.isBindingElement(decl)) l = 1;
+      if (ts.isBindingElement(decl)) {
+        if (decl.initializer) found.push([decl.initializer, l]);
+        l = 1;
+      }
       decl = decl.parent;
     }
-    if (!decl) return undefined;
+    if (!decl) return found;
     if (ts.isParameter(decl)) {
-      if (decl.parent === node) return nameOf(decl);
-      const fn = decl.parent;
-      const call = fn?.parent;
-      if (call && ts.isCallExpression(call) && call.arguments.includes(fn)
-        && ts.isPropertyAccessExpression(bare(call.expression))) {
-        const method = bare(call.expression);
-        // A reduce callback's accumulator starts as the initial value, or
-        // as the first element when there is none.
-        if (REDUCE_METHODS.has(method.name.text) && fn.parameters[0] === decl && call.arguments.length > 1) {
-          return [call.arguments[1], l];
-        }
-        return [method.expression, 1];
-      }
-      return undefined;
-    }
-    if (ts.isVariableDeclaration(decl)) {
+      if (decl.parent === node) found.push(nameOf(decl));
+      else for (const source of handed(decl, l)) found.push(source);
+    } else if (ts.isVariableDeclaration(decl)) {
       const statement = decl.parent?.parent;
       if (statement && ts.isForOfStatement(statement) && statement.initializer === decl.parent) {
-        return [statement.expression, 1];
+        found.push([statement.expression, 1]);
+      } else if (decl.initializer) {
+        found.push([decl.initializer, l]);
       }
-      return decl.initializer ? [decl.initializer, l] : undefined;
     }
-    return undefined;
+    return found;
   };
   // From every written declaration at once, nearest first: each
   // declaration at most once per level, which ends the walk. (It used to
@@ -2278,10 +2370,11 @@ function paramsChangedThroughOtherNames(node, params, localWrites, builtins) {
     const next = new Set();
     for (const decl of frontier) {
       if (outside(decl)) continue;
-      const source = sourceOf(decl, levelOf.get(decl));
-      if (typeof source === "string") {
-        names.add(source);
-      } else if (source) {
+      for (const source of sourcesOf(decl, levelOf.get(decl))) {
+        if (typeof source === "string") {
+          names.add(source);
+          continue;
+        }
         for (const [d, l] of rootsIn(source[0], source[1])) {
           if ((levelOf.get(d) ?? -1) < l) {
             levelOf.set(d, l);
