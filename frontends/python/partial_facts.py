@@ -72,6 +72,10 @@ INSTANCE_HOOKS = frozenset({"__init__", "__post_init__", "__new__", "__setattr__
                             "__getattr__", "__getattribute__", "__init_subclass__", "__set_name__",
                             "__getstate__", "__setstate__", "__reduce__", "__reduce_ex__", "__copy__",
                             "__deepcopy__"})
+# Methods Python runs when an object's attribute is read, stored to or
+# deleted: a method of a class with one runs it wherever it touches its
+# object (`self.base`), which no fact names (issue #108).
+ACCESS_HOOKS = frozenset({"__getattribute__", "__getattr__", "__setattr__", "__delattr__"})
 # What making an instance runs (`Tally()` runs `Tally.__init__`), as
 # `makes` lists them.
 CONSTRUCTOR_HOOKS = ("__new__", "__init__", "__post_init__")
@@ -81,11 +85,12 @@ MAX_MADE_BASES = 64
 MAKES_UNKNOWN = "*"
 # The keywords of `json.load`/`loads` and `JSONDecoder` that it calls.
 JSON_HOOKS = ("object_hook", "object_pairs_hook", "parse_float", "parse_int", "parse_constant", "cls")
-# Builtins and outside functions that call what they are handed, by the
-# name called, with the argument positions and keywords holding it
-# (`map(f, xs)`, `sorted(xs, key=f)`, `functools.reduce(f, xs)`); `sort`
-# is any object's (`xs.sort(key=f)`). Argus's fourth review of PR #97:
-# `map(self.emit, [k])` called `print` where no fact looked.
+# Builtins and outside functions that call what they are handed, by their
+# own name (`called_args` follows the name the code calls them by to it),
+# with the argument positions and keywords holding it (`map(f, xs)`,
+# `sorted(xs, key=f)`, `functools.reduce(f, xs)`, `operator.call(f, x)`);
+# `sort` is any object's (`xs.sort(key=f)`). Argus's fourth review of PR
+# #97: `map(self.emit, [k])` called `print` where no fact looked.
 CALLING_ARGS = {
     "map": ((0,), ()), "filter": ((0,), ()), "iter": ((0,), ()),
     "sorted": ((), ("key",)), "min": ((), ("key",)), "max": ((), ("key",)),
@@ -96,6 +101,7 @@ CALLING_ARGS = {
     "bisect": ((), ("key",)), "bisect_left": ((), ("key",)), "bisect_right": ((), ("key",)),
     "insort": ((), ("key",)), "insort_left": ((), ("key",)), "insort_right": ((), ("key",)),
     "sort": ((), ("key",)),
+    "call": ((0,), ()),
     # `re.sub(pattern, repl, s)` calls `repl` for each match; `json` calls
     # its hooks for each value.
     "sub": ((1,), ("repl",)), "subn": ((1,), ("repl",)),
@@ -115,6 +121,10 @@ MAX_NEAR_CLASSES = 64
 # past them its methods are not known, and suggest leaves it out. 2000
 # classes with a method of one name, each called, stay linear.
 MAX_METHOD_CHECKS = 256
+# Methods of base classes one function's calls list (`self.emit(k)` with
+# `emit` only in the bases), at most: 7 is the most in 16968 functions of
+# the standard library and pip's packages.
+MAX_INHERITED_CALLS = 32
 # The attribute names a value of a builtin container or text type has. A
 # method name used on an object no static fact settles counts against the
 # function only when no such value has it: `counts.get`, `w.strip()`,
@@ -134,6 +144,9 @@ LITERAL_NODES = (ast.Constant, ast.JoinedStr, ast.List, ast.Tuple, ast.Dict, ast
 # `-1`, `60 * 5`): reading it runs no code.
 PLAIN_NODES = (ast.Constant, ast.Tuple, ast.List, ast.Set, ast.Dict, ast.UnaryOp, ast.BinOp,
                ast.expr_context, ast.operator, ast.unaryop)
+# The values of a class body (`Facts.class_values`) listed by name, the
+# rest counted: suggest shows these.
+MAX_CLASS_VALUES = 5
 # Past this many outside modules, builtins and project functions behind
 # one module-level name (`made_by`), what made it is not followed.
 MAX_MADE = 64
@@ -202,10 +215,24 @@ def class_of(node):
     return None
 
 
-def short_text(node):
-    """`node`'s source, at most 80 characters."""
-    text = ast.unparse(node)
+def cut_text(text):
+    """`text`, at most 80 characters."""
     return text if len(text) <= 80 else text[:77] + "..."
+
+
+def source_text(node):
+    """`node`'s source; of one nested too deep to write out (a sum of 400
+    terms), its kind (`BinOp`), so that one such expression does not stop
+    the reading of the whole project."""
+    try:
+        return ast.unparse(node)
+    except RecursionError:
+        return type(node).__name__
+
+
+def short_text(node):
+    """`node`'s source (`source_text`), at most 80 characters."""
+    return cut_text(source_text(node))
 
 
 def plain_value(node):
@@ -324,7 +351,11 @@ class Module:
         self.classes = {}     # name -> node
         self.state = {}       # module-level variable -> times bound at top level
         self.values = {}      # module-level variable -> the expressions bound to it
-        self.bindings = {}    # local -> ("module", dotted) | ("from", dotted, name) | ("external", root)
+        # local -> ("module", dotted) | ("from", dotted, name) of the
+        # project | ("external", root, name, names) of an outside module,
+        # the name None for the module itself (`import x as y`), `names`
+        # those of CALLING_ARGS its imports give it (`outside_binding`).
+        self.bindings = {}
         # local -> (dotted module, None) for `import x [as y]`, (module, name)
         # for `from x import name [as y]` of outside modules.
         self.imported = {}
@@ -354,7 +385,7 @@ class Module:
                 if dotted is not None and (node.level > 0 or dotted in project.packages):
                     self.bindings[local] = ("from", dotted, alias.name)
                 else:
-                    self.bindings[local] = ("external", (node.module or "").split(".")[0])
+                    self.bindings[local] = outside_binding(self.bindings.get(local), node.module, alias.name)
                     self.imported[local] = (node.module or "", alias.name)
         elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
@@ -377,7 +408,18 @@ class Module:
         if dotted in project.packages:
             self.bindings[local] = ("module", dotted)
         else:
-            self.bindings[local] = ("external", dotted.split(".")[0])
+            self.bindings[local] = ("external", dotted.split(".")[0], None, set())
+
+
+def outside_binding(before, module, name):
+    """The binding `from module import name` of an outside module gives a
+    local that had `before`: with every name of CALLING_ARGS an import gave
+    it (`try: from functools import reduce as fold`, `except ImportError:
+    from six import reduce_ as fold`), since which one ran is not known."""
+    names = before[3] if before is not None and before[0] == "external" else set()
+    if name in CALLING_ARGS:
+        names.add(name)
+    return ("external", (module or "").split(".")[0], name, names)
 
 
 class ImportScope:
@@ -386,8 +428,10 @@ class ImportScope:
     os import system`), the module's names for the rest. What
     `Facts.resolve_chain` reads of a module."""
 
-    def __init__(self, project, module, nodes):
-        """`nodes`: the body's import statements (`local_definitions`)."""
+    def __init__(self, project, module, nodes, held):
+        """`nodes`: the body's import statements, `held`: the names of
+        CALLING_ARGS its assignments give a local (`local_definitions`;
+        `except ImportError: imap = map`)."""
         self.rel = module.rel
         self.functions = module.functions
         self.classes = module.classes
@@ -401,7 +445,7 @@ class ImportScope:
                     local = alias.asname or alias.name.split(".")[0]
                     dotted = alias.name if alias.asname else local
                     self.bindings[local] = ("module", dotted) if dotted in project.packages \
-                        else ("external", dotted.split(".")[0])
+                        else ("external", dotted.split(".")[0], None, set())
                     self.names.add(local)
             else:
                 dotted = project.resolve(module.rel, node.module, node.level)
@@ -412,8 +456,11 @@ class ImportScope:
                     if dotted is not None and (node.level > 0 or dotted in project.packages):
                         self.bindings[local] = ("from", dotted, alias.name)
                     else:
-                        self.bindings[local] = ("external", (node.module or "").split(".")[0])
+                        self.bindings[local] = outside_binding(own.get(local), node.module, alias.name)
                     self.names.add(local)
+        for local in self.names & held.keys():
+            if own[local][0] == "external":
+                own[local][3].update(held[local])
 
 
 def stored_names(target):
@@ -567,9 +614,10 @@ class Facts:
         self.class_methods = {}
         # method name -> the classes defining it, [(rel, class)].
         self.methods_by_name = {}
-        # (rel, class) -> `constructor_hooks`, `lineage` and
-        # `lineage_methods`, made when first asked.
+        # (rel, class) -> `constructor_hooks`, `named_bases`, `lineage` (by
+        # class and `plain`) and `lineage_methods`, made when first asked.
         self.hook_table = {}
+        self.bases_table = {}
         self.lineage_table = {}
         self.lineage_names = {}
         # (rel, class) -> `body_values`, `class_values`, made when first
@@ -607,12 +655,16 @@ class Facts:
         # `class_scope` per function (by id: the trees live until the end).
         self.class_scopes = {}
         # Method names module-level code puts on a project class from
-        # outside its body (`attach`) -> those classes.
+        # outside its body (`attach`) -> those classes; and per class the
+        # ACCESS_HOOKS put on it so, as `body_values` lists them.
         self.attached = {}
+        self.attached_hooks = {}
         # (rel, name) of a module-level name -> what made it (`made_by`).
         self.made = {}
-        # (rel, name) of a module-level name -> `holds_function`.
+        # (rel, name) of a module-level name -> `holds_function`,
+        # `outside_names`.
         self.holds = {}
+        self.outside_table = {}
 
     def near(self, owner):
         """`owner` and the project classes its fields' annotations name, at
@@ -710,53 +762,102 @@ class Facts:
 
     def called_args(self, scope, call, local, imports):
         """The arguments `call` hands to what calls them (CALLING_ARGS): a
-        builtin's or an outside module's function of such a name, any
-        object's `sort`, or a method of CALLING_METHOD_ARGS on an object no
-        import names (`p.sub(repl, s)`). Past a `*` argument the positions
-        are not known, so that argument is one; so is a `**` argument when
-        a keyword is."""
+        builtin's or an outside module's function of such a name, by
+        whatever name the code calls it (`called_names`), any object's
+        `sort`, or a method of CALLING_METHOD_ARGS on an object no import
+        names (`p.sub(repl, s)`). Past a `*` argument the positions are not
+        known, so that argument is one, as it stands (`ast.Starred`), and so
+        is a `**` argument (`ast.keyword`) when a keyword is: neither is a
+        value, so what it holds is never known, a literal's items included
+        (issue #108: `map(*[self.emit, [k]])`)."""
         func = call.func
-        if isinstance(func, ast.Name):
-            name = func.id
-            if name not in CALLING_ARGS or (name in local and name not in imports.names):
-                return []
-            found, _ = self.resolve_chain(scope, name, [])
-            if found is None and name not in BUILTIN_NAMES or found is not None and found[0] != "external":
-                return []
-            positions, keywords = CALLING_ARGS[name]
-        elif isinstance(func, ast.Attribute):
-            name = func.attr
-            if name not in CALLING_ARGS and name not in CALLING_METHOD_ARGS:
-                return []
-            chain = dotted_chain(func)
-            found = None
-            if chain is not None and not (chain[0] in local and chain[0] not in imports.names):
-                found, _ = self.resolve_chain(scope, chain[0], chain[1])
-            if found is not None and found[0] == "external" and name in CALLING_ARGS:
-                positions, keywords = CALLING_ARGS[name]
-            elif name == "sort":
-                positions, keywords = CALLING_ARGS[name]
-            elif name in CALLING_METHOD_ARGS and (found is None or found[0] not in ("module", "external")) \
-                    and len(call.args) >= CALLING_METHOD_ARGS[name][2]:
-                positions, keywords, _ = CALLING_METHOD_ARGS[name]
-            else:
-                return []
-        else:
+        if not isinstance(func, (ast.Name, ast.Attribute)):
             return []
-        if name == "iter" and len(call.args) < 2:
+        chain = dotted_chain(func)
+        if chain is not None and chain[0] in local and chain[0] not in imports.names:
+            chain = None
+        if chain is None and isinstance(func, ast.Name):
+            # A local called by its name is an unknown call itself.
             return []
+        found, used = self.resolve_chain(scope, *chain) if chain is not None else (None, 0)
+        spread = any(isinstance(arg, ast.Starred) for arg in call.args)
+        rules = []
+        for name in self.called_names(scope, imports, func, chain, found, used):
+            if name in CALLING_ARGS and (name != "iter" or spread or len(call.args) >= 2):
+                rules.append(CALLING_ARGS[name])
+        if isinstance(func, ast.Attribute):
+            if func.attr == "sort":
+                rules.append(CALLING_ARGS["sort"])
+            elif func.attr in CALLING_METHOD_ARGS and (found is None or found[0] not in ("module", "external")):
+                positions, keywords, least = CALLING_METHOD_ARGS[func.attr]
+                if spread or len(call.args) >= least:
+                    rules.append((positions, keywords))
+        if not rules:
+            return []
+        positions = {p for rule in rules for p in rule[0]}
+        keywords = {k for rule in rules for k in rule[1]}
         out = []
         for i, arg in enumerate(call.args):
             if isinstance(arg, ast.Starred):
                 if any(p >= i for p in positions):
-                    out.append(arg.value)
+                    out.append(arg)
                 break
             if i in positions:
                 out.append(arg)
         for keyword in call.keywords:
-            if keyword.arg in keywords or (keyword.arg is None and keywords):
+            if keyword.arg is None:
+                if keywords:
+                    out.append(keyword)
+            elif keyword.arg in keywords:
                 out.append(keyword.value)
         return out
+
+    def called_names(self, scope, imports, func, chain, found, used):
+        """The names a called name or attribute (`func`, its `chain`
+        resolved to `found`, `used` in `scope`; `resolve_chain`) may go by
+        where it is defined, a builtin's or an outside module's function's:
+        the name as written (`map`, `itertools.starmap`), those of
+        CALLING_ARGS its imports renamed, also in another project module
+        (`from functools import reduce as fold`), and the builtins a
+        module-level name holds (`APPLY = map`, `made_by`). A name both
+        imported and assigned (`try: from itertools import imap`, `except
+        ImportError: imap = map`) goes by both. A module-level name holding
+        anything else is an unknown call itself (`holds_function`)."""
+        if found is None:
+            return {func.id} if isinstance(func, ast.Name) and func.id in BUILTIN_NAMES else set()
+        whole = used == len(chain[1])
+        if found[0] == "external":
+            if not isinstance(func, ast.Name):
+                return {func.attr} | (found[3] if whole else set())
+            if func.id in scope.state and func.id not in imports.names:
+                return {func.id} | self.outside_names(scope.rel, func.id)
+            return {func.id} | found[3]
+        if found[0] == "state" and whole and self.holds_function(found[1], found[2]):
+            return self.outside_names(found[1], found[2])
+        return set()
+
+    def outside_names(self, rel, name):
+        """The builtins and the outside functions of CALLING_ARGS that the
+        imports and assignments binding module-level `name` of `rel` give
+        it, by name (`map` for `imap = map`, also through another name, and
+        for `imap = six.moves.map`)."""
+        key = (rel, name)
+        found = self.outside_table.get(key)
+        if found is None:
+            module = self.modules[rel]
+            binding = module.bindings.get(name)
+            found = set(self.made_by(rel, name)[1])
+            if binding is not None and binding[0] == "external":
+                found |= binding[3]
+            for value in module.values.get(name, ()):
+                chain = dotted_chain(value)
+                last = (chain[1] or [chain[0]])[-1] if chain is not None else None
+                if last in CALLING_ARGS:
+                    held = self.resolve_chain(module, *chain)[0]
+                    if held is not None and held[0] == "external":
+                        found.add(last)
+            self.outside_table[key] = found
+        return found
 
     def method_of(self, owner, name):
         """The id of method `name` of class `owner` ((rel, class)), or
@@ -1106,6 +1207,9 @@ class Facts:
             elif isinstance(member, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "__slots__"
                                                         for t in member.targets):
                 why.append("__slots__를 직접 정합니다")
+        for name in sorted(INSTANCE_HOOKS & self.attached.keys()):
+            if (module.rel, node.name) in self.attached[name]:
+                why.append(f"인스턴스를 만들거나 읽는 방식을 바꾸는 메서드를 클래스 밖에서 붙입니다: {name}")
         return {
             "id": f"{module.rel}:{node.name}",
             "file": module.rel,
@@ -1136,28 +1240,18 @@ class Facts:
         self.hook_table[key] = out
         return out
 
-    def lineage(self, key):
+    def lineage(self, key, plain=False):
         """Class `key` (rel, name) and the project classes it derives from,
-        directly or not, at most MAX_MADE_BASES of them, and whether more
-        were cut. A base outside the project or not resolved adds nothing."""
-        found = self.lineage_table.get(key)
+        directly or not (also as `Base[int]`, unless `plain`), at most
+        MAX_MADE_BASES of them, and whether more were cut."""
+        found = self.lineage_table.get((key, plain))
         if found is not None:
             return found
         stack, walked = [key], [key]
         seen, cut = {key}, False
         while stack and not cut:
-            rel, name = stack.pop()
-            module = self.modules.get(rel)
-            node = module.classes.get(name) if module else None
-            for base in node.bases if node is not None else ():
-                chain = dotted_chain(base)
-                if chain is None:
-                    continue
-                base_found, used = self.resolve_chain(module, chain[0], chain[1])
-                if base_found is None or base_found[0] != "class" or used != len(chain[1]):
-                    continue
-                nxt = (base_found[1], base_found[2])
-                if nxt in seen:
+            for nxt, subscripted in self.named_bases(stack.pop()):
+                if nxt in seen or subscripted and plain:
                     continue
                 if len(walked) >= MAX_MADE_BASES:
                     cut = True
@@ -1166,54 +1260,111 @@ class Facts:
                 walked.append(nxt)
                 stack.append(nxt)
         found = (walked, cut)
-        self.lineage_table[key] = found
+        self.lineage_table[(key, plain)] = found
+        return found
+
+    def named_bases(self, key):
+        """The project classes the `class` line of `key` (rel, name) names
+        as bases, in order, each with whether it is written `Base[int]`. A
+        base outside the project or not resolved is left out."""
+        found = self.bases_table.get(key)
+        if found is not None:
+            return found
+        module = self.modules.get(key[0])
+        node = module.classes.get(key[1]) if module else None
+        named = {}
+        for base in node.bases if node is not None else ():
+            subscripted = isinstance(base, ast.Subscript)
+            while isinstance(base, ast.Subscript):
+                base = base.value
+            chain = dotted_chain(base)
+            if chain is None:
+                continue
+            base_found, used = self.resolve_chain(module, chain[0], chain[1])
+            if base_found is not None and base_found[0] == "class" and used == len(chain[1]):
+                named[((base_found[1], base_found[2]), subscripted)] = None
+        found = self.bases_table[key] = list(named)
         return found
 
     def lineage_methods(self, key):
         """The method names class `key` and its project bases define
-        (`lineage`), or None when the bases were cut."""
+        (`lineage`), or None when the bases were cut. A name only a base
+        written `Base[int]` brings is left out, so a call of it on the own
+        object is an unknown call: the class may define again what that
+        method calls, which no fact names (security review of PR #130:
+        `self.run` of `Base[int]` ran the subclass's own `step`). With a
+        plain base the same is missed (issue #108)."""
         found = self.lineage_names.get(key, False)
         if found is not False:
             return found
-        classes, cut = self.lineage(key)
+        classes, cut = self.lineage(key, plain=True)
         names = None if cut else {m for c in classes for m in self.class_methods.get(c, {})}
         self.lineage_names[key] = names
         return names
 
     def class_values(self, key):
         """What the bodies of class `key` (rel, name) and of its project
-        bases (`lineage`) hold besides fields and methods (`body_values`),
-        [(line, "rel:Class.name")], and (line, MAKES_UNKNOWN) when the
-        bases were cut. Reading or calling one through the object (a
-        descriptor's `__get__`, `EMIT = print`) runs code no fact names, so
-        the methods of such a class have effects not known (Argus's fourth
-        review of PR #97: `self.d` ran `Desc.__get__`)."""
+        bases (`lineage`) hold besides fields and methods, and what runs
+        when their objects are read or changed (`body_values`): the first
+        MAX_CLASS_VALUES by line, [(line, "rel:Class.name")], and how many
+        there are, (line, MAKES_UNKNOWN) one of them when the bases were
+        cut. Reading or calling one through the object (a descriptor's
+        `__get__`, `EMIT = print`) runs code no fact names, so the methods of
+        such a class have effects not known (Argus's fourth review of PR
+        #97: `self.d` ran `Desc.__get__`). Neither a class's values nor its
+        bases' are listed again for each method or subclass (issue #108:
+        2000 values and 2000 methods made 113 MB of facts)."""
         found = self.values_table.get(key)
         if found is not None:
             return found
         classes, cut = self.lineage(key)
-        out = [value for c in classes for value in self.body_values(c)]
+        first, count = [], 0
+        for c in classes:
+            listed, held = self.body_values(c)
+            first += listed
+            count += held
         if cut:
-            out.append((self.modules[key[0]].classes[key[1]].lineno, MAKES_UNKNOWN))
-        self.values_table[key] = out
-        return out
+            first.append((self.modules[key[0]].classes[key[1]].lineno, MAKES_UNKNOWN))
+            count += 1
+        found = (sorted(first)[:MAX_CLASS_VALUES], count)
+        self.values_table[key] = found
+        return found
+
+    def class_values_table(self):
+        """`class_values` of the classes asked for that hold any, by id:
+        written once, the methods name the class."""
+        return {f"{rel}:{name}": {"first": [list(v) for v in first], "count": count}
+                for (rel, name), (first, count) in self.values_table.items() if count}
 
     def body_values(self, key):
         """The statements of class `key`'s own body that are no method
         (`def`), no field (`x: int`, its default made of constants or a
         `dataclasses.field(..)` of constants and builtins), no class-level
-        constant (`LIMIT = 3`), no docstring and no `pass`: [(line,
-        "rel:Class.name")], the name being what the statement binds or its
-        kind (`If`)."""
+        constant (`LIMIT = 3`), no docstring and no `pass`; its methods of
+        ACCESS_HOOKS, those put on it from outside the body too (`attach`:
+        `Cls.__getattr__ = f`); and its decorators but
+        `dataclasses.dataclass`, which may put anything on the class or
+        another object in its place: the first MAX_CLASS_VALUES by line,
+        [(line, "rel:Class.name")] ("rel:Class @decorator"), and how many
+        there are, the name being what the statement binds (`cut_text`) or
+        its kind (`If`)."""
         found = self.body_table.get(key)
         if found is not None:
             return found
         rel, name = key
         module = self.modules.get(rel)
         node = module.classes.get(name) if module is not None else None
-        out = []
+        out = set(self.attached_hooks.get(key, ()))
+        for d in node.decorator_list if node is not None else ():
+            if self.outside_name(module, d.func if isinstance(d, ast.Call) else d) \
+                    != ("dataclasses", "dataclass"):
+                out.add((d.lineno, f"{rel}:{name} @", source_text(d)))
         for member in node.body if node is not None else ():
-            if isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Pass)):
+            if isinstance(member, ast.Pass):
+                continue
+            if isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if member.name in ACCESS_HOOKS:
+                    out.add((member.lineno, f"{rel}:{name}.", member.name))
                 continue
             if isinstance(member, ast.Expr) and isinstance(member.value, ast.Constant):
                 continue
@@ -1231,9 +1382,11 @@ class Facts:
                 bound = [member.name]
             else:
                 bound = [type(member).__name__]
-            out.append((member.lineno, f"{rel}:{name}.{'/'.join(bound)}"))
-        self.body_table[key] = out
-        return out
+            out.add((member.lineno, f"{rel}:{name}.", "/".join(bound)))
+        found = ([(line, place + cut_text(bound)) for line, place, bound in sorted(out)[:MAX_CLASS_VALUES]],
+                 len(out))
+        self.body_table[key] = found
+        return found
 
     def field_call(self, module, value):
         """Whether `value` is `dataclasses.field(..)` (or `field` imported
@@ -1259,7 +1412,8 @@ class Facts:
     def resolve_chain(self, module, root, attrs):
         """What `root.attrs...` names in `module`: ("function", rel, name),
         ("class", rel, name), ("state", rel, name), ("module", dotted),
-        ("external", root) or None, and how many attributes that took."""
+        ("external", root, the name imported or None for the module) or
+        None, and how many attributes that took."""
         binding = module.bindings.get(root)
         if binding is None:
             if root in module.functions:
@@ -1270,7 +1424,7 @@ class Facts:
                 return ("state", module.rel, root), 0
             return None, 0
         if binding[0] == "external":
-            return ("external", binding[1]), 0
+            return binding, 0
         if binding[0] == "module":
             dotted = binding[1]
         else:
@@ -1302,13 +1456,23 @@ class Facts:
         external, builtins_used, calls, deps = set(), set(), set(), set()
         unknown = False
         for value in module.values.get(name, ()) if module is not None else ():
-            items = set()
+            items, seen = set(), set()
             for node in ast.walk(value):
                 if isinstance(node, ast.comprehension):
                     items.update(stored_names(node.target))
                 elif isinstance(node, ast.NamedExpr):
                     items.update(stored_names(node.target))
             for node in ast.walk(value):
+                if isinstance(node, ast.Attribute) and id(node) not in seen:
+                    # What another project module's name holds or defines
+                    # (`OUT = helpers.SINK`); an outside module is counted
+                    # by its name below.
+                    chain = dotted_chain(node, seen)
+                    found = self.resolve_chain(module, *chain)[0] if chain is not None else None
+                    if found is not None and found[0] == "state":
+                        deps.add((found[1], found[2]))
+                    elif found is not None and found[0] == "function":
+                        calls.add(f"{found[1]}:{found[2]}")
                 if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
                     found, _ = self.resolve_chain(module, node.id, [])
                     if found is not None and found[0] == "state":
@@ -1479,7 +1643,7 @@ class Facts:
                 return self.member(base_rel, binding[2], depth + 1) if base_rel else None
             if binding[0] == "module":
                 return ("module", binding[1])
-            return ("external", binding[1])
+            return binding
         return None
 
     def changed_through(self, module, target, receiver, local):
@@ -1826,6 +1990,9 @@ class Facts:
             if found is None or found[3]:
                 continue
             self.attached.setdefault(found[2], set()).add(found[:2])
+            if found[2] in ACCESS_HOOKS:
+                self.attached_hooks.setdefault(found[:2], set()).add(
+                    (node.lineno, f"{module.rel}:", source_text(target)))
             if not isinstance(node, (ast.Assign, ast.AnnAssign)):
                 self.class_changed(found[:3] + (target,))
 
@@ -1939,8 +2106,8 @@ class Facts:
         # Names the body imports are read as the module's imports would be
         # (`import subprocess` in a function is subprocess's), not as
         # locals no fact settles.
-        defined, import_nodes = local_definitions(func)
-        imports = ImportScope(self.project, module, import_nodes)
+        defined, import_nodes, held = local_definitions(func)
+        imports = ImportScope(self.project, module, import_nodes, held)
         scope = imports if imports.names else module
         nested = generator = mutates_self = False
         calls, classes, external, builtins_used = set(), set(), set(), set()
@@ -2039,7 +2206,8 @@ class Facts:
         # function's) or a lambda bound to a local is known; a class
         # method's own class (`cls(..)`) makes that class. A method calling
         # what its object holds is one too: a name no method of its class
-        # or project bases is (`self.sink(k)` with `self.sink = print`),
+        # or project bases is (`self.sink(k)` with `self.sink = print`) or
+        # only a base written `Base[int]` brings (`lineage_methods`),
         # or a method of a field no annotation settles (`self.log.info(..)`
         # with `self.log = logging.getLogger(..)`) whose name no project
         # method and no builtin value has.
@@ -2059,8 +2227,9 @@ class Facts:
         # those are calls), a builtin (`str`, `str.lower`). The own object
         # (`map(self, ..)`, its `__call__`), what it holds (`self.emit`),
         # parameters, other locals, classes and outside modules' values are
-        # not known. A value the source says is a builtin value (`repl: str`
-        # handed to `re.sub`) is no callable: calling it runs no code.
+        # not known, nor is a `*` or `**` argument that may hold it. A value
+        # the source says is a builtin value (`repl: str` handed to
+        # `re.sub`) is no callable: calling it runs no code.
         def known_callable(value):
             if isinstance(value, (ast.Lambda, ast.Constant)) or receiver_kind(value) == BUILTIN:
                 return True
@@ -2069,14 +2238,9 @@ class Facts:
                 return False
             root, names = chain
             if root == own:
+                # Counted as a call where the walk reads it as an attribute.
                 known = self.lineage_methods(owner)
-                if len(names) != 1 or known is None or names[0] not in known:
-                    return False
-                for c in self.lineage(owner)[0]:
-                    named = self.method_of(c, names[0])
-                    if named is not None:
-                        calls.add(named)
-                return True
+                return len(names) == 1 and known is not None and names[0] in known
             if root in local and root not in imports.names:
                 return not names and root in defined
             found, used = self.resolve_chain(scope, root, names)
@@ -2092,6 +2256,24 @@ class Facts:
                     calls.add(named)
                     return True
             return False
+        # Methods used on an object of a known class that its class only
+        # inherits: the bases', by id. Past MAX_INHERITED_CALLS of them the
+        # name that went over is one unknown call instead (security review
+        # of PR #130: 60 names of 63 bases in each of 1150 methods made 72
+        # MB of facts).
+        inherited, inheriting = set(), set()
+
+        def inherit(cls, node):
+            if (cls, node.attr) in inheriting or len(inherited) > MAX_INHERITED_CALLS \
+                    or node.attr in self.class_methods.get(cls, {}):
+                return
+            inheriting.add((cls, node.attr))
+            for base in self.lineage(cls)[0]:
+                named = self.method_of(base, node.attr)
+                if named is not None:
+                    inherited.add(named)
+            if len(inherited) > MAX_INHERITED_CALLS:
+                unknown_calls.add((node.lineno, short_text(node)))
         # What the classes the body makes run (`constructor_hooks`).
         makes = set()
         for stmt in func.body:
@@ -2133,6 +2315,7 @@ class Facts:
                         attrs.add(node.attr)
                         if held is not None:
                             settled_classes.add(held)
+                            inherit(held, node)
                         elif not settled(node.value):
                             if node.attr in BUILTIN_ATTRS:
                                 call = call_of.get(id(node))
@@ -2281,9 +2464,12 @@ class Facts:
                 made_unknown.add(state)
         found, unresolved = self.method_calls(seeds | settled_classes, attrs, far)
         calls |= found
-        # A method of a class whose body holds more than fields and methods
-        # (`class_values`).
-        class_values = sorted(set(self.class_values(owner))) if method else []
+        if len(inherited) <= MAX_INHERITED_CALLS:
+            calls |= inherited
+        # A method of a class that holds more than fields and methods, or
+        # code run when its object is touched (`class_values`), names that
+        # class.
+        class_values = f"{owner[0]}:{owner[1]}" if method and self.class_values(owner)[1] else None
         return {
             "id": f"{module.rel}:{qualname}",
             "file": module.rel,
@@ -2293,7 +2479,7 @@ class Facts:
             "code_line": code_line,
             "end_line": func.end_lineno,
             "lines": func.end_lineno - code_line + 1,
-            "decorators": [ast.unparse(d) for d in func.decorator_list],
+            "decorators": [source_text(d) for d in func.decorator_list],
             "params": params,
             "method": method,
             "is_async": isinstance(func, ast.AsyncFunctionDef),
@@ -2326,8 +2512,8 @@ class Facts:
             # The module-level names it reads that a call nothing settles
             # made (`made_by`).
             "made_unknown": sorted(made_unknown),
-            # [line, "rel:Class.name"]: see `class_values`.
-            "class_values": [list(v) for v in class_values],
+            # Its class's id when `class_values_table` has it, else None.
+            "class_values": class_values,
         }
 
 
@@ -2336,8 +2522,10 @@ def local_definitions(func):
     `def` or `class`, and a local bound only to lambdas (`f = lambda x:
     ..`). Calling one runs code whose effects are already this function's
     (the body walk reads nested code). Also the body's import statements
-    (for `ImportScope`): one walk for both."""
+    and, by local, the names of CALLING_ARGS its assignments give it (`im =
+    map`, `im = six.moves.map`), for `ImportScope`: one walk for all."""
     defined = set()
+    held = {}
     # The name nodes a lambda assignment binds; any other binding of a
     # name (an assignment of something else, a loop, `with`, `:=`, an
     # import, an `except` name) may hold anything when called.
@@ -2353,6 +2541,11 @@ def local_definitions(func):
                 for target in node.targets:
                     defined.add(target.id)
                     lambda_targets.add(id(target))
+            elif isinstance(node, ast.Assign) and isinstance(node.value, (ast.Name, ast.Attribute)):
+                name = node.value.id if isinstance(node.value, ast.Name) else node.value.attr
+                for target in node.targets if name in CALLING_ARGS else ():
+                    if isinstance(target, ast.Name):
+                        held.setdefault(target.id, set()).add(name)
             elif isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)) \
                     and id(node) not in lambda_targets:
                 other.add(node.id)
@@ -2361,7 +2554,7 @@ def local_definitions(func):
                 imports.append(node)
             elif isinstance(node, ast.ExceptHandler) and node.name:
                 other.add(node.name)
-    return defined - other, imports
+    return defined - other, imports, held
 
 
 def scope_names(func):
@@ -2417,6 +2610,7 @@ def main(argv):
         "runs_at_import": {rel: line for rel, tree in sorted(project.files.items())
                            if (line := facts.runs_at_import(facts.modules[rel], tree.body)) is not None},
         "functions": functions,
+        "class_values": facts.class_values_table(),
         "classes": facts.classes(),
         "errors": project.errors,
     }
