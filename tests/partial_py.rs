@@ -3267,6 +3267,72 @@ fn facts_count_a_call_of_a_name_bound_beside_a_star_import() {
     }
 }
 
+/// Reviews of PR #134: a `def`, a `class` or an import is what its name
+/// gives only until something else binds the name: the module's dict or
+/// object, a `match` pattern, `:=` or another function's `global`. It may
+/// then be what is not known (`dynamic`), or what is bound (`print`: `io`).
+/// A module only reading its dict changes nothing, and neither does
+/// another name bound so.
+#[test]
+fn suggest_counts_a_def_or_an_import_something_else_binds_again() {
+    let defined = "def log(x):\n    return x\n";
+    let imported = "from math import floor as log\n";
+    let used = "\n\ndef f(k: int) -> int:\n    if k > 5:\n        log(\"x\")\n    return k\n";
+    for (again, code) in [
+        ("globals()[\"log\"] = print", "dynamic"),
+        ("import sys\n\nsys.modules[__name__].log = print", "dynamic"),
+        (
+            "def setup():\n    global log\n    log = print\n\n\nsetup()",
+            "dynamic",
+        ),
+        ("match print:\n    case log:\n        pass", "io"),
+        ("(log := print)", "io"),
+    ] {
+        for first in [defined, imported] {
+            let codes = codes_of(
+                &[("app.py", &format!("{first}\n\n{again}\n{used}"))],
+                "app.py:f",
+            );
+            assert!(
+                codes.contains(&code.to_string()),
+                "{first}{again}: {codes:?}"
+            );
+        }
+    }
+    for other in [
+        "KEYS = sorted(globals())",
+        "globals()[\"other\"] = print",
+        "def setup():\n    global other\n    other = print",
+        "match print:\n    case other:\n        pass",
+    ] {
+        for first in [defined, imported] {
+            let codes = codes_of(
+                &[("app.py", &format!("{first}\n\n{other}\n{used}"))],
+                "app.py:f",
+            );
+            assert!(codes.is_empty(), "{first}{other}: {codes:?}");
+        }
+    }
+    // A way to a name its module has by a star import only is unknown.
+    for (fast, stays) in [("from helpers import *\n", false), ("log = str\n", true)] {
+        let codes = codes_of(
+            &[
+                ("helpers.py", "log = print\n"),
+                ("fast.py", fast),
+                ("slow.py", "def log(x):\n    return x\n"),
+                (
+                    "app.py",
+                    &format!(
+                        "try:\n    from fast import log\nexcept ImportError:\n    from slow import log\n{used}"
+                    ),
+                ),
+            ],
+            "app.py:f",
+        );
+        assert_eq!(codes.is_empty(), stays, "{fast}: {codes:?}");
+    }
+}
+
 /// Reviews of PR #134: what entering or going through an object of a
 /// project class gives is not known (`Session.__enter__` returns a
 /// logger), so a function using the name bound to it is left out. A
@@ -3397,6 +3463,54 @@ fn suggest_counts_methods_put_on_an_unknown_class_on_a_hinted_object() {
         assert!(kept.is_empty(), "{install}: {kept:?}");
         let e = entry(&report, "app.py:grows");
         assert!(codes(e).is_empty(), "{install}: {e}");
+    }
+}
+
+/// Reviews of PR #134: the words a computed name is split from are found
+/// wherever the module spells them: a string split by another name, at
+/// another mark or in a loop's iterable. A part cut from a function's name
+/// may be any name. `setattr` handed to `map` puts what the lists beside it
+/// hold. Words the module does not spell are not put.
+#[test]
+fn facts_follow_split_words_and_setattr_handed_to_map() {
+    for (names, body, expected) in [
+        (
+            "\"lower x\"",
+            "for n in NAMES.split():\n    setattr(Loud, n, shout)",
+            vec!["lower"],
+        ),
+        (
+            "\"x:lower\"",
+            "for n in NAMES.split(\":\"):\n    setattr(Loud, n, shout)",
+            vec!["lower"],
+        ),
+        (
+            "[]",
+            "for n in sorted(\"x,lower\".split(\",\")):\n    setattr(Loud, n, shout)",
+            vec!["lower"],
+        ),
+        (
+            "[]",
+            "def method(f):\n    setattr(Loud, f.__name__.split(\"_\", 1)[1], f)\n    return f\n\n\n@method\ndef loud_lower(self, k):\n    print(k)\n    return k",
+            vec!["lower", "zfill"],
+        ),
+        (
+            "[]",
+            "list(map(setattr, [Loud], [\"lower\"], [shout]))",
+            vec!["lower"],
+        ),
+        (
+            "\"x y\"",
+            "for n in NAMES.split():\n    setattr(Loud, n, shout)",
+            vec![],
+        ),
+        ("[]", "list(map(setattr, [Loud], [\"x\"], [shout]))", vec![]),
+    ] {
+        let put: Vec<String> = put_names(names, body)
+            .into_iter()
+            .filter(|name| name == "lower" || name == "zfill")
+            .collect();
+        assert_eq!(put, expected, "{names} {body}");
     }
 }
 

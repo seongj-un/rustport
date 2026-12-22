@@ -873,7 +873,7 @@ class Facts:
         # What those names may be (`name_source`), per name whether it may
         # (`may_put`), `spelled_names` and, by function, `listed_objects`.
         self.put_any, self.put_methods, self.put_parts = False, False, set()
-        self.put_cases = set()
+        self.put_cases, self.put_words, self.read_names = set(), False, set()
         self.put_table, self.spelled, self.listed = {}, None, {}
         # Per class the others a hint naming it may name.
         self.twins = {}
@@ -1963,9 +1963,10 @@ class Facts:
     def rebound(self, rel, name):
         """Whether code of `rel` binds module-level `name` through the
         module's own dict or object (`globals()["X"] = f()`,
-        `sys.modules[__name__].X = f()`), under a constant name, or binds
-        any name so: a computed name, or the dict handed on (`exec(code,
-        globals())`), where what stores to it is not read."""
+        `sys.modules[__name__].X = f()`), under a constant name, or in a
+        function (`global X`), or binds any name so: a computed name, or
+        the dict handed on (`exec(code, globals())`), where what stores to
+        it is not read."""
         found = self.rebound_table.get(rel)
         if found is None:
             found = self.rebound_table[rel] = self.rebound_names(self.modules[rel])
@@ -1998,7 +1999,9 @@ class Facts:
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)) \
                     and id(node) not in inner:
                 inner.update(id(n) for n in ast.walk(node))
-            if isinstance(node, ast.Subscript) and namespace(node.value):
+            if isinstance(node, ast.Global):
+                names.update(node.names)
+            elif isinstance(node, ast.Subscript) and namespace(node.value):
                 fine.add(id(node.value))
                 if not isinstance(node.ctx, ast.Load):
                     names.add(constant(node.slice))
@@ -2025,6 +2028,9 @@ class Facts:
                             names.add(None)
                     else:
                         names.add(constant(node.args[0]) if node.args else None)
+                elif isinstance(func, ast.Name) and func.id == "exec" and len(node.args) == 1 and id(node) not in inner:
+                    # Code run at the module's top level binds its names.
+                    names.add(None)
                 elif isinstance(func, ast.Name) and func.id in NAMESPACE_READERS:
                     fine.update(id(a) for a in node.args)
                 elif isinstance(func, ast.Name) and func.id == "setattr" and len(node.args) == 3 \
@@ -2651,7 +2657,15 @@ class Facts:
         self.put_any = self.put_any or len(listed) > int(own)
         # What makes a name is read the first time it is put on something.
         for value in made.pop(name.id, []) if isinstance(name, ast.Name) else [name]:
+            if id(value) in self.read_names:
+                # `a, b = f(..)`: read with the first of them.
+                continue
+            self.read_names.add(id(value))
             parts = name_parts(value)
+            inner = value.value if isinstance(value, ast.Subscript) else value
+            self.put_words = self.put_words or any(split_call(n) for n in ast.walk(value))
+            if split_call(inner) and (isinstance(inner.func.value, ast.Constant) or name_parts(inner.func.value) is None):
+                continue
             if parts == ("", "") and isinstance(value, ast.Call) and isinstance(value.func, ast.Attribute) \
                     and value.func.attr in ("lower", "upper") and name_parts(value.func.value) is None:
                 self.put_cases.add(value.func.attr)
@@ -2696,7 +2710,10 @@ class Facts:
                 if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant):
                     continue
                 if isinstance(node, ast.Constant) and type(node.value) is str:
-                    if node.value.isidentifier():
+                    if self.put_words:
+                        # A string some code cuts into names.
+                        out.update("".join(c if c == "_" or c.isalnum() else " " for c in node.value).split())
+                    elif node.value.isidentifier():
                         out.add(node.value)
                 elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) \
                         and node.func.attr == "split" and isinstance(node.func.value, ast.Constant) \
@@ -3572,6 +3589,9 @@ def name_parts(node):
         return text(left), text(node.right)
     if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "format":
         return text(node.func.value).split("{")[0], ""
+    if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Call):
+        # An item of what a call made is that call's.
+        node = node.value
     if isinstance(node, (ast.Call, ast.IfExp, ast.BoolOp)) or isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Slice):
         return "", ""
     return None
@@ -3590,13 +3610,27 @@ def made_names(code):
             pairs = [(node.target, ast.BinOp(node.target, node.op, node.value))]
         elif isinstance(node, (ast.For, ast.AsyncFor, ast.comprehension)):
             made = node.iter
+            cut = next((c for c in ast.walk(made) if split_call(c)), None)
+            if cut is not None:
+                # `for n in sorted(NAMES.split())`.
+                yield from ((n, cut) for n in stored_names(node.target))
             if isinstance(made, ast.Call) and isinstance(made.func, ast.Name) and made.func.id == "map":
                 yield from ((n, made) for n in stored_names(node.target))
             pairs = [(node.target, getattr(made, "elt", getattr(made, "key", None)))]
         else:
             continue
         for target, value in pairs:
-            yield from ((n.id, v) for n, v in assigned_pairs(target, value) if v is not None)
+            whole = value if isinstance(value, ast.Call) else None
+            yield from ((n.id, v or whole) for n, v in assigned_pairs(target, value) if v or whole)
+
+
+def split_call(node):
+    """Whether `node` cuts a string at spaces or lines, or at constant text
+    no name has (`NAMES.split()`, `NAMES.split(":")`)."""
+    return isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and not node.keywords \
+        and node.func.attr in ("split", "rsplit", "splitlines", "partition", "rpartition") \
+        and all(isinstance(a, ast.Constant) and not (type(a.value) is str and any(c == "_" or c.isalnum() for c in a.value))
+                for a in node.args)
 
 
 def object_key(node):
