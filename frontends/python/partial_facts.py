@@ -1382,13 +1382,23 @@ class Facts:
         external, builtins_used, calls, deps = set(), set(), set(), set()
         unknown = False
         for value in module.values.get(name, ()) if module is not None else ():
-            items = set()
+            items, seen = set(), set()
             for node in ast.walk(value):
                 if isinstance(node, ast.comprehension):
                     items.update(stored_names(node.target))
                 elif isinstance(node, ast.NamedExpr):
                     items.update(stored_names(node.target))
             for node in ast.walk(value):
+                if isinstance(node, ast.Attribute) and id(node) not in seen:
+                    # What another project module's name holds or defines
+                    # (`OUT = helpers.SINK`); an outside module is counted
+                    # by its name below.
+                    chain = dotted_chain(node, seen)
+                    found = self.resolve_chain(module, *chain)[0] if chain is not None else None
+                    if found is not None and found[0] == "state":
+                        deps.add((found[1], found[2]))
+                    elif found is not None and found[0] == "function":
+                        calls.add(f"{found[1]}:{found[2]}")
                 if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
                     found, _ = self.resolve_chain(module, node.id, [])
                     if found is not None and found[0] == "state":

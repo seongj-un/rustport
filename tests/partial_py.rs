@@ -1592,6 +1592,64 @@ fn suggest_counts_code_that_runs_when_an_object_is_touched() {
     }
 }
 
+/// Security review of PR #130: a module-level name holding another
+/// project module's name (`OUT = helpers.SINK`) holds what that name does,
+/// a builtin (`print`), a function or a builtin that calls what it is
+/// handed (`RUN = helpers.APPLY`), as `from helpers import SINK` does. A
+/// function using it on a branch the case never takes is left out. Names
+/// holding a pure function or a constant of the module so stay.
+#[test]
+fn suggest_follows_module_names_holding_another_modules_name() {
+    let helpers = "SINK = print\nAPPLY = map\nLIMIT = 3\n\n\ndef loud(k):\n    print(k)\n    return k\n\n\ndef pure(k: int) -> int:\n    return k + 1\n";
+    let text = concat!(
+        "import helpers\n\nOUT = helpers.SINK\nOUT2 = OUT\nCALL = helpers.loud\nRUN = helpers.APPLY\nKEEP = helpers.pure\nLIM = helpers.LIMIT\n",
+        "\n\nclass Hook:\n    def __call__(self, k):\n        print(k)\n        return k\n",
+        "\n\nHOOK = Hook()\n",
+        "\n\ndef r_out(k: int, rare: bool) -> int:\n    if rare:\n        OUT(k)\n    return k\n",
+        "\n\ndef r_out2(k: int, rare: bool) -> int:\n    if rare:\n        OUT2(k)\n    return k\n",
+        "\n\ndef r_call(k: int, rare: bool) -> int:\n    if rare:\n        CALL(k)\n    return k\n",
+        "\n\ndef r_run(k: int, rare: bool) -> int:\n    if rare:\n        return sum(RUN(HOOK, [k]))\n    return k\n",
+        "\n\ndef keeps(k: int) -> int:\n    return KEEP(k) + LIM\n",
+        "\n\ndef runs(k: int) -> int:\n    return sum(RUN(KEEP, [k]))\n",
+    );
+    let main = "import sys\n\nimport m16\n\nif __name__ == \"__main__\":\n    rare = len(sys.argv) > 1\n    print(m16.r_out(1, rare), m16.r_out2(1, rare), m16.r_call(1, rare), m16.r_run(1, rare), m16.keeps(1), m16.runs(1))\n";
+    let dir = tempfile::tempdir().unwrap();
+    let sample = py_sample(
+        dir.path(),
+        "m16",
+        &[("m16.py", text), ("helpers.py", helpers), ("main.py", main)],
+        &[("plain", "[]")],
+    );
+    let facts =
+        rustport::partial::read_facts(&sample.join("src")).unwrap_or_else(|e| panic!("{e:?}"));
+    let function = |id: &str| {
+        let found = facts.functions.iter().find(|f| f.id == id);
+        found.unwrap_or_else(|| panic!("{id}"))
+    };
+    assert_eq!(function("m16.py:r_out").builtins, ["print"]);
+    assert_eq!(function("m16.py:r_out2").builtins, ["print"]);
+    assert_eq!(function("m16.py:r_call").calls, ["helpers.py:loud"]);
+    let run = function("m16.py:r_run");
+    assert_eq!(run.builtins, ["map", "sum"]);
+    assert_eq!(run.unknown_calls.len(), 1, "{run:?}");
+    assert_eq!(run.unknown_calls[0].1, "HOOK");
+    assert_eq!(function("m16.py:runs").calls, ["helpers.py:pure"]);
+    let report = suggest(&sample, false, dir.path());
+    for (id, code) in [
+        ("m16.py:r_out", "io"),
+        ("m16.py:r_out2", "io"),
+        ("m16.py:r_call", "bundle"),
+        ("m16.py:r_run", "dynamic"),
+    ] {
+        let e = entry(&report, id);
+        assert!(codes(e).contains(&code.to_string()), "{e}");
+    }
+    for id in ["m16.py:keeps", "m16.py:runs"] {
+        let e = entry(&report, id);
+        assert!(codes(e).is_empty(), "{e}");
+    }
+}
+
 /// Security review of PR #130: one expression nested too deep to write
 /// out (a sum of 400 terms) in a class decorator or in a `*` or `**`
 /// argument ended the reading of the whole project with a
