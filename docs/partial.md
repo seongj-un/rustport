@@ -186,6 +186,16 @@ core는 원본 프로세스 안에서 돕니다. 케이스 실행, capture, 함�
 
 **5A-c도 이 구조를 따릅니다.** C의 부분 변환도 core가 원본 프로세스 안에서 돌므로, 함수 대조 보고서는 rustport가 정한 파일로만 받고(표준 출력 무시, 없으면 실패), 대조 입력은 읽자마자 지우며, core는 `Origin::PartialCore(CoreRuntime::C)`로 검사합니다. C 런타임(`src/c.rs`)의 I/O 함수 목록(`PARTIAL_REFUSED_C`)과 전수 시험의 C·Go 대상은 이번에 넣었습니다. 5A-c는 C 런타임이 새로 얻는 함수를 이 목록에 더하면 됩니다.
 
+## 옛 바이너리와 비교해 잴 때
+
+rustport 바이너리에는 Python 프런트엔드가 들어 있지 않습니다. `RUSTPORT_PY_FRONTEND`(절대 경로)가 없으면 바이너리를 빌드한 소스 트리의 `frontends/python`을 실행할 때 읽습니다. 그래서 브랜치를 바꾼 뒤 옛 바이너리를 다시 돌리면 옛 바이너리가 새 facts를 읽습니다. 두 버전의 `suggest`를 비교할 때는 바이너리마다 그 커밋의 프런트엔드를 고정하고, 결과에도 어느 커밋의 것을 썼는지 적습니다.
+
+```sh
+git worktree add /tmp/rustport-old <옛 커밋>
+RUSTPORT_PY_FRONTEND=/tmp/rustport-old/frontends/python <옛 바이너리> suggest <프로젝트> --out old.json
+RUSTPORT_PY_FRONTEND="$PWD/frontends/python" target/debug/rustport suggest <프로젝트> --out new.json
+```
+
 ## 샘플 dupfind
 
 `samples/python/dupfind`는 부분 변환용 샘플입니다(전체 변환용 `reference-rust`는 없음).
