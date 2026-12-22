@@ -740,7 +740,8 @@ function returnedExpressions(fn) {
  * constructor keeps, what a container method hands on of its receiver, and
  * what a callback returns (`map`). A callback may return what it is handed,
  * the elements of the receiver: of a constant those its initializer names,
- * not the constant (`ROWS.push(..)` leaves `ROWS.map((r) => r)` alone). */
+ * not the constant (`ROWS.push(..)` leaves `ROWS.map((r) => r)` alone),
+ * unless it is handed the receiver as well (`handedWhole`). */
 function heldValues(source) {
   const held = new Set();
   const stack = isFunctionLike(source) ? returnedExpressions(source) : [source];
@@ -777,51 +778,86 @@ function heldValues(source) {
       const called = (f) => {
         const fn = ts.isIdentifier(f) && kindOf(f).kind === "function" ? functionNode(f) : undefined;
         if (fn) held.add(fn);
-        return fn !== undefined;
+        return fn;
       };
       if (name === "structuredClone") continue; // shares nothing with its argument
       if (KEEPING_CALLS.has(name) || name === "Array.from") {
         for (const a of e.arguments) stack.push(a);
       } else if (!called(callee) && containerMethod(callee) && !PRIMITIVE_METHODS.has(callee.name.text)) {
         const returned = RESULT_FROM_CALLBACK.has(callee.name.text);
+        let whole = false;
         for (const a of e.arguments) {
           const f = bare(a);
-          if (isFunctionLike(f)) {
-            if (returned) for (const r of returnedExpressions(f)) stack.push(r);
-          } else if (!returned || !called(f)) {
-            stack.push(a);
-          }
+          const fn = isFunctionLike(f) ? f : returned ? called(f) : undefined;
+          if (!fn) stack.push(a);
+          if (!fn || !returned) continue;
+          if (fn === f) for (const r of returnedExpressions(f)) stack.push(r);
+          whole ||= handedWhole(fn, callee.name.text);
         }
         stack.push(callee.expression);
-        if (returned || elements) elementsOf = callee.expression;
+        if (!whole && (returned || elements)) elementsOf = callee.expression;
       }
     }
   }
   return held;
 }
 
-/** Whether an initializer gives nothing: none, `null` or `undefined`. */
-function isNothing(init) {
-  const e = bare(init);
-  return !e || e.kind === ts.SyntaxKind.NullKeyword || ts.isVoidExpression(e)
-    || (ts.isIdentifier(e) && e.text === "undefined");
+/** Whether the callback `fn` of `method` (`map`, `reduce`) takes its last
+ * argument, the array it runs over. */
+function handedWhole(fn, method) {
+  const before = method.startsWith("reduce") ? 3 : 2;
+  return fn.parameters.length > before || fn.parameters.some((p) => p.dotDotDotToken);
+}
+
+/** Whether a binding that starts with `init`, no type written on it, stays
+ * a primitive: `init` is written as one (`0`, `"a"`, `n + 1`, `String(x)`,
+ * an enum's member, a constant of one, either of two). `null` and
+ * `undefined` are none, and an assertion, a call or another binding may
+ * give it a wider type (`0 as number | number[]`, PR #132's fourth
+ * reviews). Not by the checker: see `changedHolders`. */
+function writtenPrimitive(init) {
+  const written = (e) => {
+    while (e && ts.isParenthesizedExpression(e)) e = e.expression;
+    return e;
+  };
+  const stack = [init];
+  while (stack.length > 0) {
+    let e = written(stack.pop());
+    if (e && ts.isConditionalExpression(e)) {
+      stack.push(e.whenTrue, e.whenFalse);
+      continue;
+    }
+    if (e && ts.isPropertyAccessExpression(e) && ts.isIdentifier(e.expression)
+      && resolved(e.expression)?.declarations?.some(ts.isEnumDeclaration)
+      && (symbolAt(e.name)?.flags & ts.SymbolFlags.EnumMember) !== 0) continue;
+    if (e && ts.isIdentifier(e)) {
+      const k = kindOf(e);
+      if (k.kind === "global" && (e.text === "NaN" || e.text === "Infinity")) continue;
+      if (k.kind !== "local" || k.decl.type) return false;
+      e = written(k.decl.initializer);
+    }
+    if (!e || e !== bare(e) || e.kind === ts.SyntaxKind.NullKeyword || ts.isVoidExpression(e)
+      || ts.isIdentifier(e) || !(isPrimitiveLiteral(e) || makesPrimitive(e))) return false;
+  }
+  return true;
 }
 
 /** Adds the bindings that hold one of `changed` (`const API = { cache }`
  * where `cache.push(1)` runs), at any distance: what is read through them
  * changes too (PR #132's security review). A binding of a primitive is
  * copied where it is named, not held (`let on = false; const O = { on }`):
- * by what it starts with, and by the type written on it, if any. `let c =
- * null` may hold a table later, and the checker infers a table's type from
- * the assignments before it, n of them for each of n tables. Each
+ * by the type written on it, asked for only where it changes and is held,
+ * or by what it starts with. `let c = null` may hold a table later, and
+ * the checker infers a type not written out from the assignments before
+ * it, n of them for each of n tables. Each
  * initializer and function is read once and marks what it makes once,
  * however many names one pattern declares and however many changed bindings
  * it holds. */
 function changedHolders(changed) {
   const madeBy = new Map(); // initializer -> the bindings it makes
-  const copied = new Set(); // bindings of a primitive
+  const primitives = new Map(); // bindings that start as a primitive
   for (const [decl, s] of stateIds) {
-    if (s.cls === PRIM && (decl.type ? primitiveTyped(decl.name) : !isNothing(s.init))) copied.add(s.id);
+    if (s.cls === PRIM) primitives.set(s.id, decl);
     if (!s.opaque || !s.init) continue;
     if (!madeBy.has(s.init)) madeBy.set(s.init, []);
     madeBy.get(s.init).push(s.id);
@@ -838,7 +874,9 @@ function changedHolders(changed) {
   const todo = [...changed];
   while (todo.length > 0) {
     const value = todo.pop();
-    if (!heldIn.has(value) || copied.has(value)) continue;
+    if (!heldIn.has(value)) continue;
+    const decl = primitives.get(value);
+    if (decl && (decl.type ? primitiveTyped(decl.name) : writtenPrimitive(stateIds.get(decl).init))) continue;
     for (const source of heldIn.get(value)) {
       if (!sources.delete(source)) continue;
       todo.push(source);

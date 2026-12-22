@@ -1537,6 +1537,124 @@ export function raise(): void { limit += 1; }
     }
 }
 
+/// A `let` that starts as a primitive may hold a table later when what it
+/// starts with is not written as one: an assertion, a call or another
+/// binding may give it a wider type. One written as a primitive is copied
+/// where it is named. A `map` or `reduce` callback may also hand on the
+/// array itself, its last argument (PR #132's fourth reviews).
+#[test]
+fn ts_facts_change_a_table_holding_what_may_become_a_table() {
+    let mut lib = String::from(
+        r#"enum Level { Info, Warn }
+const LIMIT = 3;
+const cache: number[] = [];
+const GROWING = [1];
+const none = (): number[] | null => null;
+const row = (n: number, i: number, all: number[]) => ({ n, i, all });
+let current: number[] | null = null;
+current = cache;
+const active = current;
+let asserted = 0 as number | number[];
+let loose = (0 as any);
+let called = none();
+let either = LIMIT > 2 ? null : [1];
+let level = Level.Info;
+let count = LIMIT;
+let text = String(LIMIT);
+let sum = (LIMIT + 1);
+let mode = LIMIT > 2 ? "a" : "b";
+let least = Infinity;
+let typed: string | null = null;
+export function add(n: number): void { cache.push(n); }
+export function grow(n: number): void { GROWING.push(n); }
+export function fill(): void { asserted = [1]; loose = [1]; called = [1]; either = [2]; }
+export function raise(): void { level = Level.Warn; count += 1; text = "b"; sum += 1; mode = "b"; least = 1; typed = "c"; }
+"#,
+    );
+    let changing = [
+        ("ACTIVE", "{ active }"),
+        ("ASSERTED", "{ asserted }"),
+        ("LOOSE", "{ loose }"),
+        ("CALLED", "{ called }"),
+        ("EITHER", "{ either }"),
+        ("MAPPED", "GROWING.map((_n, _i, all) => ({ all }))"),
+        ("NAMED", "GROWING.map(row)"),
+        ("RESTED", "GROWING.map((...given) => given)"),
+        (
+            "REDUCED",
+            "GROWING.reduce((_o: unknown, _n, _i, all) => ({ all }), {})",
+        ),
+    ];
+    let fixed = [
+        ("LEVEL", "{ level }"),
+        ("COUNT", "{ count }"),
+        ("TEXT", "{ text }"),
+        ("SUM", "{ sum }"),
+        ("MODE", "{ mode }"),
+        ("LEAST", "{ least }"),
+        ("TYPED", "{ typed }"),
+        ("INDEXED", "GROWING.map((n, i) => ({ n, i }))"),
+        ("ADDED", "GROWING.reduce((o, n, i) => ({ ...o, n, i }), {})"),
+    ];
+    for (name, value) in changing.iter().chain(&fixed) {
+        lib.push_str(&format!(
+            "const {name} = {value};\nexport function read{name}(): unknown {{ return {name} === null; }}\n"
+        ));
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    write(&src.join("package.json"), "{\"type\": \"module\"}\n");
+    write(&src.join("lib.ts"), &lib);
+    let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+    let changes = |name: &str| {
+        let id = format!("lib.ts:read{name}");
+        let f = facts.facts.functions.iter().find(|f| f.id == id);
+        let f = f.unwrap_or_else(|| panic!("{id}"));
+        assert_eq!(f.reads_state, [format!("lib.ts:{name}")], "{id}");
+        assert_eq!(f.writes_state, [""; 0], "{id}");
+        !f.reads_changing_state.is_empty()
+    };
+    let names = changing.iter().chain(&fixed).map(|(name, _)| *name);
+    let changed: Vec<&str> = names.filter(|name| changes(name)).collect();
+    assert_eq!(changed, changing.map(|(name, _)| name));
+}
+
+/// The type written on a primitive binding is asked for only where a table
+/// holds it and it changes: asked for each of n bindings written `typeof
+/// s`, the checker went back over the statements before each (PR #132's
+/// fourth security review: 6.6 s for 16000). They take at most twice as
+/// long as with the type written out, and a second.
+#[test]
+fn ts_facts_of_16000_bindings_typed_by_another_read_in_time() {
+    let time = |written: &str| {
+        let mut lib = String::from(
+            "function note(n: number): number { return n; }\nlet s: number | null = 0;\n",
+        );
+        for i in 0..16000 {
+            lib.push_str(&format!("note({i}); let t{i}: {written} = null;\n"));
+        }
+        lib.push_str("const cache: number[] = [];\nconst API = { cache, t0 };\n");
+        lib.push_str("export function add(): void { s = 1; t0 = 1; cache.push(1); }\n");
+        lib.push_str("export function f(): unknown { return API === null; }\n");
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        write(&src.join("package.json"), "{\"type\": \"module\"}\n");
+        write(&src.join("lib.ts"), &lib);
+        let start = std::time::Instant::now();
+        let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+        let took = start.elapsed();
+        let f = facts.facts.functions.iter().find(|f| f.id == "lib.ts:f");
+        assert_eq!(f.unwrap().reads_changing_state, ["lib.ts:API"], "{written}");
+        took
+    };
+    let (plain, by_name) = (time("number | null"), time("typeof s"));
+    println!("16000 bindings: number | null {plain:?}, typeof s {by_name:?}");
+    assert!(
+        by_name <= plain * 2 + std::time::Duration::from_secs(1),
+        "number | null: {plain:?}, typeof s: {by_name:?}"
+    );
+}
+
 /// n tables holding one `let` that is assigned once before them: asked for
 /// each table's type, the checker went back over the statements before it,
 /// 1.1 s for 4000 and 14 to 22 s for 16000 (PR #132's third security
