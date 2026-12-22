@@ -4204,7 +4204,7 @@ fn opaque_shapes(src: &Path, n: usize) {
 /// reading one by name, n each handing the namespace on (issue #99, Argus
 /// on PR #100). A program of its own: with `opaque_shapes` the n=4000 one
 /// took 730 MiB of the frontend's 1 GiB data limit, and a CI runner once
-/// ended it with `std::bad_alloc` (issue #123). Apart they take 600 and
+/// ended it with `std::bad_alloc` (issue #123). Apart they take 520 and
 /// 640 MiB (measured on aarch64).
 fn namespace_shapes(src: &Path, n: usize) {
     write(&src.join("package.json"), "{\"type\": \"module\"}\n");
