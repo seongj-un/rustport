@@ -1366,6 +1366,92 @@ export function hidden(cur: number): object { return { cur }; }
     assert_eq!(uses("hidden"), [""; 7]);
 }
 
+/// What a table holds changes with it: a function reading `API.cache`
+/// reads what `cache.push(1)` changed (PR #132's security review).
+#[test]
+fn ts_facts_change_a_table_with_the_module_state_it_holds() {
+    let mut lib = String::from(
+        r#"import { shared } from "./other.ts";
+const cache: number[] = [];
+let level = [0];
+let on = false;
+const FIXED = [1, 2];
+function make() { return { cache }; }
+const again = () => { if (level.length > 5) { return null; } return [make()]; };
+function row(n: number) { return { n, cache }; }
+function plain() { const size = () => { return cache; }; size(); return { rows: [1] }; }
+export function add(n: number): void { cache.push(n); }
+export function raise(): void { level = [level[0] + 1]; }
+export function flip(): void { on = !on; }
+"#,
+    );
+    let changing = [
+        ("SHORT", "{ cache }"),
+        ("LONG", "{ cache: cache }"),
+        ("LIST", "[cache]"),
+        ("SAME", "cache"),
+        ("SPREAD", "{ ...{ cache }, n: 1 }"),
+        ("FROZEN", "Object.freeze({ rows: { cache } })"),
+        ("MAP", "new Map([[1, cache]])"),
+        ("EITHER", "FIXED.length > 1 ? { cache } : null"),
+        ("LEVEL", "{ level }"),
+        ("SHARED", "{ shared }"),
+        ("HOLDER", "{ SHORT }"),
+        ("MADE", "make()"),
+        ("MADETWICE", "{ rows: again() }"),
+        ("FROM", "Array.from([{ cache }])"),
+        ("MAPPED", "FIXED.map((n) => ({ n, cache }))"),
+        ("BYNAME", "[1, 2].map(row)"),
+        (
+            "PAIRS",
+            "new Map(FIXED.map((n) => [n, { cache }] as const))",
+        ),
+        ("FOUND", "LIST.find((x) => x.length > 5)"),
+        ("GOT", "MAP.get(1)"),
+        ("COPIED", "[{ cache }].slice()"),
+        ("JOINED", "[{ rows: FIXED }].concat([{ rows: cache }])"),
+    ];
+    let fixed = [
+        ("TABLE", "{ FIXED }"),
+        ("COUNT", "{ n: 2 * FIXED.length }"),
+        ("LATER", "{ size: () => cache.length }"),
+        ("NAMES", "{ cache: 1, level: \"x\" }"),
+        ("FLAG", "{ on }"),
+        ("CLONE", "structuredClone({ cache })"),
+        ("PLAIN", "plain()"),
+        ("ROWS", "FIXED.map((n) => ({ n }))"),
+        ("HAS", "{ some: LIST.some((x) => x === cache) }"),
+    ];
+    for (name, value) in changing.iter().chain(&fixed) {
+        lib.push_str(&format!(
+            "const {name} = {value};\nexport function read{name}(): unknown {{ return {name} === null; }}\n"
+        ));
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    write(&src.join("package.json"), "{\"type\": \"module\"}\n");
+    write(&src.join("lib.ts"), &lib);
+    write(
+        &src.join("other.ts"),
+        "export const shared = new Set<number>();\nexport function put(n: number): void { shared.add(n); }\n",
+    );
+    let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+    let changing_reads = |name: &str| {
+        let id = format!("lib.ts:read{name}");
+        let f = facts.facts.functions.iter().find(|f| f.id == id);
+        let f = f.unwrap_or_else(|| panic!("{id}"));
+        assert_eq!(f.reads_state, [format!("lib.ts:{name}")], "{id}");
+        assert_eq!(f.writes_state, [""; 0], "{id}");
+        f.reads_changing_state.clone()
+    };
+    for (name, _) in changing {
+        assert_eq!(changing_reads(name), [format!("lib.ts:{name}")], "{name}");
+    }
+    for (name, _) in fixed {
+        assert_eq!(changing_reads(name), [""; 0], "{name}");
+    }
+}
+
 /// A standard method the project replaces runs project code (issue #99,
 /// Argus on PR #100): with `Map.prototype.get` assigned, `.get` on a module
 /// Map is a write and `.has` stays a read. `Object.defineProperty` with a
