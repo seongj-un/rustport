@@ -1451,6 +1451,123 @@ export function flip(): void { on = !on; }
     }
 }
 
+/// A `map` callback may hand on the elements it is given, and with them the
+/// module state they hold; and a binding is a copied primitive by what it
+/// starts with, not by its type alone (PR #132's third security review).
+#[test]
+fn ts_facts_change_a_table_with_the_elements_a_callback_is_handed() {
+    let mut lib = String::from(
+        r#"const cache: number[] = [];
+const TABLES = [{ id: 1, cache }];
+const GROWING = [1];
+let rows: any[] = [1];
+export let empty = null;
+let limit: number = 3;
+const same = (t: unknown) => t;
+export function add(n: number): void { cache.push(n); }
+export function grow(n: number): void { GROWING.push(n); }
+export function swap(): void { rows = [{ cache }]; }
+export function fill(): void { empty = [1] as any; }
+export function raise(): void { limit += 1; }
+"#,
+    );
+    let changing = [
+        (
+            "ELEMENTS",
+            "[{ id: 1, cache }].map((t) => ({ ...t, n: 2 }))",
+        ),
+        ("NAMED", "[{ id: 1, cache }].map(same)"),
+        (
+            "REDUCED",
+            "[{ id: 1, cache }].reduce((all, t) => ({ ...all, ...t }))",
+        ),
+        ("CONSTANT", "TABLES.map((t) => t)"),
+        (
+            "FILTERED",
+            "TABLES.filter((t) => t.id > 0).map((t) => ({ t }))",
+        ),
+        (
+            "ENTRIES",
+            "Object.fromEntries(TABLES.map((t) => [t.id, t]))",
+        ),
+        // A `let` may hold other elements later: it counts itself.
+        ("SWAPPED", "rows.map((t) => t)"),
+        ("EMPTY", "{ empty }"),
+    ];
+    let fixed = [
+        // Its own elements are numbers: `GROWING.push` adds none to it.
+        ("GROWN", "GROWING.map((n) => ({ n }))"),
+        ("LIMIT", "{ limit }"),
+    ];
+    for (name, value) in changing.iter().chain(&fixed) {
+        lib.push_str(&format!(
+            "const {name} = {value};\nexport function read{name}(): unknown {{ return {name} === null; }}\n"
+        ));
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    write(&src.join("package.json"), "{\"type\": \"module\"}\n");
+    write(&src.join("lib.ts"), &lib);
+    let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+    let changing_reads = |name: &str| {
+        let id = format!("lib.ts:read{name}");
+        let f = facts.facts.functions.iter().find(|f| f.id == id);
+        let f = f.unwrap_or_else(|| panic!("{id}"));
+        assert_eq!(f.reads_state, [format!("lib.ts:{name}")], "{id}");
+        assert_eq!(f.writes_state, [""; 0], "{id}");
+        f.reads_changing_state.clone()
+    };
+    for (name, _) in changing {
+        assert_eq!(changing_reads(name), [format!("lib.ts:{name}")], "{name}");
+    }
+    for (name, _) in fixed {
+        assert_eq!(changing_reads(name), [""; 0], "{name}");
+    }
+}
+
+/// n tables holding one `let` that is assigned once before them: asked for
+/// each table's type, the checker went back over the statements before it,
+/// 1.1 s for 4000 and 14 to 22 s for 16000 (PR #132's third security
+/// review). Four times the tables take at most four times as long and a
+/// second.
+#[test]
+fn ts_facts_of_16000_tables_holding_one_variable_read_in_time() {
+    let time = |n: usize| {
+        let mut lib = String::from(
+            "function note(n: number): number { return n; }\nlet s: number[] | null = [1];\ns = [2];\n",
+        );
+        for i in 0..n {
+            lib.push_str(&format!(
+                "note({i}); const t{i} = {{ s }}; const u{i} = {{ t{i} }};\n"
+            ));
+        }
+        let last = n - 1;
+        lib.push_str(&format!(
+            "export function add(): void {{ s!.push(1); }}\nexport function f(): unknown {{ return u{last} === null; }}\n"
+        ));
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        write(&src.join("package.json"), "{\"type\": \"module\"}\n");
+        write(&src.join("lib.ts"), &lib);
+        let start = std::time::Instant::now();
+        let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+        let took = start.elapsed();
+        let f = facts.facts.functions.iter().find(|f| f.id == "lib.ts:f");
+        assert_eq!(
+            f.unwrap().reads_changing_state,
+            [format!("lib.ts:u{last}")],
+            "{n}"
+        );
+        took
+    };
+    let (small, large) = (time(4000), time(16000));
+    println!("tables holding one variable: 4000 {small:?}, 16000 {large:?}");
+    assert!(
+        large <= small * 4 + std::time::Duration::from_secs(1),
+        "4000: {small:?}, 16000: {large:?}"
+    );
+}
+
 /// A standard method the project replaces runs project code (issue #99,
 /// Argus on PR #100): with `Map.prototype.get` assigned, `.get` on a module
 /// Map is a write and `.has` stays a read. `Object.defineProperty` with a
