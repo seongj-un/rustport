@@ -3624,11 +3624,14 @@ fn facts_read_module_names_passed_values_and_class_bodies_of_2000_in_time() {
 /// n functions, a thousand a file, each calling the end of a chain of n
 /// module-level names (`A1 = A0`, .., `A0 = map`, across the files; each
 /// name followed once), a name its own body imports, and a builtin with a
-/// `*` and a `**` argument; and one function of n such calls.
+/// `*` and a `**` argument; and one function of n such calls. The chain of
+/// 4000 stays within twice the same functions with names that each hold the
+/// builtin themselves, plus two seconds: a growth from n to 2n alone may
+/// hide a chain walked again for every function.
 #[test]
 fn facts_follow_renamed_builtins_of_2000_in_time() {
     let mut took = Vec::new();
-    for n in [2000usize, 4000] {
+    for (n, chained) in [(2000usize, true), (4000, true), (4000, false)] {
         let dir = tempfile::tempdir().unwrap();
         let src = dir.path().join("src");
         let per_file = 1000;
@@ -3643,7 +3646,9 @@ fn facts_follow_renamed_builtins_of_2000_in_time() {
                 )
             };
             for i in k * per_file..(k + 1) * per_file {
-                let before = if i == k * per_file {
+                let before = if !chained {
+                    "map".to_string()
+                } else if i == k * per_file {
                     "A_start".to_string()
                 } else {
                     format!("A{}", i - 1)
@@ -3689,6 +3694,12 @@ fn facts_follow_renamed_builtins_of_2000_in_time() {
         "n=2000 {:.2}s, n=4000 {:.2}s",
         took[0],
         took[1]
+    );
+    assert!(
+        took[1] < 2.0 * took[2] + 2.0,
+        "a chain {:.2}s, names without one {:.2}s",
+        took[1],
+        took[2]
     );
 }
 
