@@ -2713,6 +2713,653 @@ fn a_c_count_whose_address_is_taken_counts_nothing() {
     refused(&sample, dir.path(), "counts.c:count_grow", "매개변수 n을");
 }
 
+const BEFORE_H: &str = r#"#ifndef BEFORE_H
+#define BEFORE_H
+#include <stddef.h>
+int rtrim_len(const char *s);
+int last_char(const char *s);
+int is_palindrome(const char *s);
+unsigned long hash_backwards(const char *s);
+int len_plus(const char *s, int k);
+size_t trailing_spaces(const char *s);
+int last_dot(const char *s);
+int len_do(const char *s);
+int twice_len_minus(const char *s);
+size_t start_param(const char *s, int at);
+size_t start_paren(const char *s, int from);
+size_t start_void(const char *s, int from);
+size_t start_comma(const char *s, int from);
+size_t start_chain(const char *s, int from);
+size_t start_unsigned(const char *s, size_t from);
+size_t for_empty(const char *s, int from);
+size_t for_other(const char *s, int from);
+size_t inner_block(const char *s, int flag);
+size_t start_each_turn(const char *s);
+size_t skip_label(const char *s, int from, int flag);
+size_t skip_case(const char *s, int from, int flag);
+size_t skip_body_label(const char *s, int from, int flag);
+size_t skip_body_case(const char *s, int from, int flag);
+size_t outer_start(const char *s);
+size_t lowered_between(const char *s, int back);
+size_t start_and(const char *s, int from, int flag);
+size_t start_cond(const char *s, int from, int flag);
+size_t start_sizeof(const char *s, int from);
+size_t start_if(const char *s, int from, int flag);
+size_t start_block(const char *s, int from, int flag);
+size_t start_again(const char *s, int from);
+size_t start_twice(const char *s, int from);
+size_t start_other(const char *s, int from);
+size_t start_narrow(const char *s);
+size_t start_global(const char *s);
+size_t start_static(const char *s);
+size_t addr_in_body(const char *s, int back);
+size_t addr_in_start(const char *s, int from);
+size_t for_start_after(const char *s, int from);
+size_t for_start_inside(const char *s, int from);
+size_t param_if(const char *s, int at, int flag);
+#endif
+"#;
+
+/// NUL loops whose index gets its start in the statement right before
+/// them and is lowered later (a right trim, the last character, a
+/// palindrome, reading backwards), then the shapes where that statement
+/// does not decide what the loop enters with: a jump past it, a start
+/// that may not run, a store between, an index something else reaches.
+const BEFORE_C: &str = r#"#include "before.h"
+
+int rtrim_len(const char *s)
+{
+    int n = 0;
+    while (s[n])
+        n++;
+    while (n > 0 && (s[n - 1] == ' ' || s[n - 1] == '\n'))
+        n--;
+    return n;
+}
+
+int last_char(const char *s)
+{
+    int i = 0;
+    while (s[i])
+        i++;
+    if (i > 0)
+        i--;
+    return s[i];
+}
+
+int is_palindrome(const char *s)
+{
+    int i = 0, j = 0;
+    while (s[j])
+        j++;
+    j--;
+    while (i < j) {
+        if (s[i] != s[j])
+            return 0;
+        i++;
+        j--;
+    }
+    return 1;
+}
+
+unsigned long hash_backwards(const char *s)
+{
+    unsigned long h = 0;
+    int i = 0;
+    while (s[i])
+        i++;
+    while (i > 0) {
+        i--;
+        h = h * 31 + (unsigned char)s[i];
+    }
+    return h;
+}
+
+int len_plus(const char *s, int k)
+{
+    int i = 0;
+    while (s[i])
+        i++;
+    i += k;
+    return i;
+}
+
+size_t trailing_spaces(const char *s)
+{
+    size_t n = 0, k = 0;
+    while (s[n])
+        n++;
+    while (n > 0 && s[n - 1] == ' ') {
+        n--;
+        k++;
+    }
+    return k;
+}
+
+int last_dot(const char *s)
+{
+    int i = 0;
+    while (s[i])
+        i++;
+    for (i--; i >= 0; i--)
+        if (s[i] == '.')
+            break;
+    return i;
+}
+
+int len_do(const char *s)
+{
+    if (!s[0])
+        return 0;
+    int i = 0;
+    do {
+        i++;
+    } while (s[i]);
+    i--;
+    return i + 1;
+}
+
+int twice_len_minus(const char *s)
+{
+    int total = 0, i;
+    for (int r = 0; r < 2; r++) {
+        i = 0;
+        while (s[i])
+            i++;
+        i -= 1;
+        total += i;
+    }
+    return total;
+}
+
+size_t start_param(const char *s, int at)
+{
+    at = 0;
+    while (s[at])
+        at++;
+    at--;
+    return (size_t)at;
+}
+
+size_t start_paren(const char *s, int from)
+{
+    int i = from;
+    (i = 0);
+    while (s[i])
+        i++;
+    i--;
+    return (size_t)i;
+}
+
+size_t start_void(const char *s, int from)
+{
+    int i = from;
+    (void)(i = 0);
+    while (s[i])
+        i++;
+    i--;
+    return (size_t)i;
+}
+
+size_t start_comma(const char *s, int from)
+{
+    int i = from, k;
+    i = 0, k = 1;
+    while (s[i])
+        i++;
+    i--;
+    return (size_t)(i + k);
+}
+
+size_t start_chain(const char *s, int from)
+{
+    int i = from, j;
+    i = j = 0;
+    while (s[i])
+        i++;
+    i--;
+    return (size_t)(i + j);
+}
+
+size_t start_unsigned(const char *s, size_t from)
+{
+    size_t i = from;
+    while (s[i])
+        i++;
+    i--;
+    return i;
+}
+
+size_t for_empty(const char *s, int from)
+{
+    int i = from;
+    size_t k = 0;
+    i = 0;
+    for (; s[i]; i++)
+        k++;
+    i--;
+    return k;
+}
+
+size_t for_other(const char *s, int from)
+{
+    int i = from;
+    size_t k;
+    i = 0;
+    for (k = 0; s[i]; i++)
+        k++;
+    i--;
+    return k;
+}
+
+size_t inner_block(const char *s, int flag)
+{
+    size_t k = 0;
+    if (flag) {
+        int i = 0;
+        while (s[i])
+            i++;
+        i--;
+        k = (size_t)i;
+    }
+    return k;
+}
+
+size_t start_each_turn(const char *s)
+{
+    int i = 0;
+    size_t k = 0;
+    for (int r = 0; r < 3; r++) {
+        if (r == 1) {
+            i = -3;
+            continue;
+        }
+        i = 0;
+        while (s[i])
+            i++;
+        k += (size_t)i;
+    }
+    return k;
+}
+
+static int g_index;
+
+static void poke(int *ip, int v)
+{
+    *ip = v;
+}
+
+size_t skip_label(const char *s, int from, int flag)
+{
+    int i = from;
+    if (flag)
+        goto in;
+    i = 0;
+in:
+    while (s[i])
+        i++;
+    i--;
+    return (size_t)i;
+}
+
+size_t skip_case(const char *s, int from, int flag)
+{
+    int i = from;
+    switch (flag) {
+    default:
+        i = 0;
+    case 1:
+        while (s[i])
+            i++;
+    }
+    i--;
+    return (size_t)i;
+}
+
+size_t skip_body_label(const char *s, int from, int flag)
+{
+    int i = from;
+    size_t k = 0;
+    if (flag)
+        goto in;
+    i = 0;
+    while (s[i]) {
+    in:
+        k++;
+        i++;
+    }
+    i--;
+    return k;
+}
+
+size_t skip_body_case(const char *s, int from, int flag)
+{
+    int i = from;
+    size_t k = 0;
+    switch (flag) {
+    case 0:
+        k = 1;
+        i = 0;
+        while (s[i]) {
+    case 1:
+            k++;
+            i++;
+        }
+    }
+    i--;
+    return k;
+}
+
+size_t outer_start(const char *s)
+{
+    int i = 0;
+    size_t k = 0;
+    for (int r = 0; r < 2; r++) {
+        while (s[i])
+            i++;
+        k += (size_t)i;
+        i -= 5;
+    }
+    return k;
+}
+
+size_t lowered_between(const char *s, int back)
+{
+    int i;
+    size_t k = 0;
+    for (int r = 0; r < 2; r++) {
+        i = 0;
+        i -= back;
+        while (s[i])
+            i++;
+        k += (size_t)i;
+    }
+    return k;
+}
+
+size_t start_and(const char *s, int from, int flag)
+{
+    int i = from;
+    flag && (i = 0);
+    while (s[i])
+        i++;
+    i--;
+    return (size_t)i;
+}
+
+size_t start_cond(const char *s, int from, int flag)
+{
+    int i = from;
+    flag ? (i = 0) : 0;
+    while (s[i])
+        i++;
+    i--;
+    return (size_t)i;
+}
+
+size_t start_sizeof(const char *s, int from)
+{
+    int i = from;
+    (void)sizeof(i = 0);
+    while (s[i])
+        i++;
+    i--;
+    return (size_t)i;
+}
+
+size_t start_if(const char *s, int from, int flag)
+{
+    int i = from;
+    if (flag)
+        i = 0;
+    while (s[i])
+        i++;
+    i--;
+    return (size_t)i;
+}
+
+size_t start_block(const char *s, int from, int flag)
+{
+    int i = from;
+    {
+        if (flag)
+            i = 0;
+    }
+    while (s[i])
+        i++;
+    i--;
+    return (size_t)i;
+}
+
+size_t start_again(const char *s, int from)
+{
+    int i = 0;
+    i = from;
+    while (s[i])
+        i++;
+    i--;
+    return (size_t)i;
+}
+
+size_t start_twice(const char *s, int from)
+{
+    int i;
+    i = 0, i = from;
+    while (s[i])
+        i++;
+    i--;
+    return (size_t)i;
+}
+
+size_t start_other(const char *s, int from)
+{
+    int i = from;
+    int k = 0;
+    while (s[i])
+        i++;
+    i--;
+    return (size_t)(i + k);
+}
+
+size_t start_narrow(const char *s)
+{
+    signed char i = 200;
+    while (s[i])
+        i++;
+    i--;
+    return (size_t)i;
+}
+
+size_t start_global(const char *s)
+{
+    g_index = 0;
+    while (s[g_index])
+        g_index++;
+    g_index--;
+    return (size_t)g_index;
+}
+
+size_t start_static(const char *s)
+{
+    static int at;
+    at = 0;
+    while (s[at])
+        at++;
+    at--;
+    return (size_t)at;
+}
+
+size_t addr_in_body(const char *s, int back)
+{
+    int i;
+    int *ip = &i;
+    size_t k = 0;
+    i = 0;
+    while (s[i]) {
+        i++;
+        *ip -= back;
+        k++;
+    }
+    return k;
+}
+
+size_t addr_in_start(const char *s, int from)
+{
+    int i;
+    int *ip = &i;
+    i = 0, poke(ip, from);
+    while (s[i])
+        i++;
+    return (size_t)i;
+}
+
+size_t for_start_after(const char *s, int from)
+{
+    int i;
+    size_t k = 0;
+    i = 0;
+    for (i = from; s[i]; i++)
+        k++;
+    i--;
+    return k;
+}
+
+size_t for_start_inside(const char *s, int from)
+{
+    int i, j;
+    size_t k = 0;
+    i = 0;
+    for (j = (i = from, 0); s[i]; i++)
+        k++;
+    i--;
+    return k + (size_t)j;
+}
+
+size_t param_if(const char *s, int at, int flag)
+{
+    if (flag)
+        at = 0;
+    while (s[at])
+        at++;
+    at--;
+    return (size_t)at;
+}
+"#;
+
+/// Every call takes the path C allows: the dangerous shapes get the
+/// value that keeps them at or after the pointer, and `start_narrow` is
+/// never called. `outer_start` needs a text longer than five.
+const BEFORE_MAIN: &str = r#"#include <stdio.h>
+#include "before.h"
+
+static int never;
+
+int main(void)
+{
+    const char text[] = "level one.c  ";
+    printf("%d %d %d %lu %d %zu %d %d %d\n", rtrim_len(text), last_char(text), is_palindrome("level"), hash_backwards(text), len_plus(text, 2),
+           trailing_spaces(text), last_dot(text), len_do(text), twice_len_minus(text));
+    printf("%zu %zu %zu %zu %zu %zu %zu %zu %zu %zu\n", start_param(text, -4), start_paren(text, -4), start_void(text, -4), start_comma(text, -4),
+           start_chain(text, -4), start_unsigned(text, 2), for_empty(text, -4), for_other(text, -4), inner_block(text, 1), start_each_turn(text));
+    printf("%zu %zu %zu %zu %zu %zu\n", skip_label(text, 0, 0), skip_case(text, 0, 0), skip_body_label(text, 0, 0), skip_body_case(text, 0, 0),
+           outer_start(text), lowered_between(text, 0));
+    printf("%zu %zu %zu %zu %zu %zu %zu %zu\n", start_and(text, 0, 1), start_cond(text, 0, 1), start_sizeof(text, 0), start_if(text, 0, 1),
+           start_block(text, 0, 1), start_again(text, 0), start_twice(text, 0), start_other(text, 0));
+    printf("%zu %zu %zu %zu %zu %zu %zu %zu\n", never ? start_narrow(text) : 0, start_global(text), start_static(text), addr_in_body(text, 0),
+           addr_in_start(text, 0), for_start_after(text, 0), for_start_inside(text, 0), param_if(text, 0, 1));
+    return 0;
+}
+"#;
+
+/// The statement right before a NUL loop starts its index as a `for`
+/// start does (issue #121, the code review of PR #119: a right trim, the
+/// last character, a palindrome and reading backwards all lower the
+/// index after the loop, and lost the string to the rule that looks at
+/// the whole body). The loop walks from that value to the NUL, so what
+/// matters is the index when the loop is entered: the statement gives it
+/// a value that cannot be negative at a place it always runs, the loop
+/// is the next statement of the same block (a label or a `case` on the
+/// loop, or in its body, lets a jump skip the start), a `for` start of
+/// its own does nothing to the index, and the index is a parameter or a
+/// local whose address is never taken (nothing else can change it
+/// between the two, or in the loop unseen). An outer loop coming round
+/// passes the statement again. Without all of that the whole body
+/// decides, as before.
+#[test]
+fn a_c_nul_loop_started_right_before_it_is_a_string() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = probe_sample(
+        dir.path(),
+        "before",
+        &[
+            ("before.h", BEFORE_H),
+            ("before.c", BEFORE_C),
+            ("main.c", BEFORE_MAIN),
+        ],
+    );
+    let report = suggest(&sample, dir.path());
+    let wrong = not_as_expected(
+        &report,
+        "before.c",
+        &[
+            ("skip_label", "char 포인터"),
+            ("skip_case", "char 포인터"),
+            ("skip_body_label", "char 포인터"),
+            ("skip_body_case", "char 포인터"),
+            ("outer_start", "char 포인터"),
+            ("lowered_between", "char 포인터"),
+            ("start_and", "char 포인터"),
+            ("start_cond", "char 포인터"),
+            ("start_sizeof", "char 포인터"),
+            ("start_if", "char 포인터"),
+            ("start_block", "char 포인터"),
+            ("start_again", "char 포인터"),
+            ("start_twice", "char 포인터"),
+            ("start_other", "char 포인터"),
+            ("start_narrow", "char 포인터"),
+            ("start_global", "char 포인터"),
+            ("start_static", "char 포인터"),
+            ("addr_in_body", "char 포인터"),
+            ("addr_in_start", "char 포인터"),
+            ("for_start_after", "char 포인터"),
+            ("for_start_inside", "char 포인터"),
+            ("param_if", "char 포인터"),
+        ],
+        &[
+            "rtrim_len",
+            "last_char",
+            "is_palindrome",
+            "hash_backwards",
+            "len_plus",
+            "trailing_spaces",
+            "last_dot",
+            "len_do",
+            "twice_len_minus",
+            "start_param",
+            "start_paren",
+            "start_void",
+            "start_comma",
+            "start_chain",
+            "start_unsigned",
+            "for_empty",
+            "for_other",
+            "inner_block",
+            "start_each_turn",
+        ],
+    );
+    assert!(
+        wrong.is_empty(),
+        "{} not as expected:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+    let out = rustport().arg("record").arg(&sample).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    for id in ["before.c:skip_body_label", "before.c:start_and"] {
+        refused(&sample, dir.path(), id, "char 포인터");
+    }
+}
+
 /// Functions per file in the shapes below. clang's tree is about 50 KB a
 /// function here, and a file of 2000 is past the C frontend's 48 MB cap
 /// on it (refused, as it should be): the n functions are spread over
@@ -3007,5 +3654,38 @@ fn c_formats_of_2000_functions_read_in_time() {
             "{:?}",
             root.reasons
         );
+    });
+}
+
+/// One function of n NUL loops over the first parameter, each started by
+/// the statement right before it and its index lowered after it; at the
+/// end a loop over the second parameter with another statement between
+/// its start and the loop.
+fn before_shapes(dir: &Path, n: usize) {
+    let mut text = String::from(
+        "#include <stddef.h>\n\nsize_t walk(const char *s, const char *t)\n{\n    size_t k = 0;\n    int i;\n",
+    );
+    for _ in 0..n {
+        text.push_str(
+            "    i = 0;\n    while (s[i])\n        i++;\n    i--;\n    k += (size_t)i;\n",
+        );
+    }
+    text.push_str("    i = 0;\n    k++;\n    while (t[i])\n        i++;\n    return k;\n}\n");
+    write(&dir.join("src/before.c"), &text);
+}
+
+/// The statement before each of n loops read in linear time: the loops
+/// started right before them give the string, the one with a statement
+/// between none (its index is lowered elsewhere).
+#[test]
+fn c_starts_before_2000_loops_read_in_time() {
+    in_linear_time("before", before_shapes, |dir, _| {
+        let (_, facts, _) =
+            rustport::partial::c::suggest::read_c(dir, Some(rustport::lang::Lang::C), false)
+                .unwrap_or_else(|e| panic!("{e:?}"));
+        let walk = &facts.functions[0];
+        assert_eq!(walk.name, "walk");
+        assert!(walk.params[0].string, "{:?}", walk.params);
+        assert!(!walk.params[1].string, "{:?}", walk.params);
     });
 }

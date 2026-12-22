@@ -14,7 +14,9 @@
 //!   entering it (a label, a `case` of a `switch` around the loop: true
 //!   of every loop that gives evidence here). The item is
 //!   the one the pointer is at (`*p`, `p[0]`) or the one at an index that
-//!   cannot be negative when the loop starts ([`Uses::starts_at_or_above`]):
+//!   cannot be negative when the loop starts (its `for` start or the
+//!   statement right before it says so, [`Uses::started_before`], or the
+//!   whole body, [`Uses::starts_at_or_above`]):
 //!   `q[-1]`, `q[1]` and `s[i]` for an `int i = from` are no evidence. Or
 //!   the pointer handed to a library function
 //!   the C standard says reads a string ([`STRING_ARGS`]). A test beside
@@ -211,6 +213,25 @@ struct Index<'a> {
     unsigned: bool,
 }
 
+/// What a statement does to an index a loop after it reads
+/// ([`start_in`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Start {
+    /// Gives it a value that cannot be negative, at a place the statement
+    /// always runs, and does nothing else to it.
+    Given,
+    /// Does nothing to it.
+    Untouched,
+    /// Anything else: what it holds after the statement is not known.
+    Unknown,
+}
+
+/// The index of a NUL loop that the loop's own start gives no value, and
+/// the loop when a `for` start does nothing to that index (always, for a
+/// `while` or a `do`): the statement before the loop may start it
+/// ([`Uses::started_before`]).
+type Walk<'a> = (Index<'a>, Option<&'a Value>);
+
 /// What a loop body does (a `for` loop's step included).
 #[derive(Default)]
 struct Body<'a> {
@@ -281,9 +302,12 @@ pub struct Uses<'a> {
     /// them, as through a variable bound to something else.
     backs: Vec<&'a str>,
     /// Pointers read as strings, and the index of the item the loop
-    /// tested when nothing at the loop says where it starts
-    /// ([`Uses::starts_at_or_above`] decides).
-    strings: Vec<(Vec<&'a str>, Option<Index<'a>>)>,
+    /// tested when the loop's own start does not say where it starts
+    /// ([`Uses::started_before`] and [`Uses::starts_at_or_above`] decide).
+    strings: Vec<(Vec<&'a str>, Option<Walk<'a>>)>,
+    /// A loop that is a statement of a block, and the statement before it
+    /// in that block: (loop, statement).
+    before: Vec<(&'a Value, &'a Value)>,
     /// Pointers read through: every variable of the pointer expression;
     /// None when it was too large to read.
     reads: Vec<Option<Vec<&'a str>>>,
@@ -721,22 +745,26 @@ fn subscript(n: &Value) -> Option<(Vec<&str>, &str)> {
     Some((roots(pointer, FORWARD)?, exact_var(index)?))
 }
 
-/// A `for` loop's start gives `var` a value that cannot be negative
-/// ([`sign_of`]) and does nothing else to it (`for (int i = 0; ..)`,
-/// `for (i = 0, k = 1; ..)`), read up to [`MAX_EXPR_NODES`] nodes. One
-/// store at least is at a place the start always runs: reached from the
-/// start through declarations, parentheses, casts, `,` and `=` only. A
-/// store under `&&`, `||` or `?:` may not run and one inside `sizeof`
-/// never does (`for (flag && (i = 0); ..)`): the index keeps what it had.
-fn started_by(init: &Value, var: &str) -> bool {
-    let mut sets = 0usize;
-    // (node, every node from the start down to it always runs its parts)
-    let mut stack = vec![(init, true)];
+/// What a statement (a `for` loop's start, the statement before a loop)
+/// does to `var` ([`Start`]), read up to [`MAX_EXPR_NODES`] nodes. It
+/// gives a start when every store to `var` is of a value that cannot be
+/// negative ([`sign_of`]), nothing else changes it there (`++`, `--`, a
+/// compound assignment, `&`), and one store at least is at a place the
+/// statement always runs: reached from it through declarations,
+/// parentheses, casts, `,` and `=` only (`int i = 0`, `i = 0, k = 1`,
+/// `i = j = 0`). A store under `&&`, `||` or `?:` may not run and one
+/// inside `sizeof` never does (`flag && (i = 0)`): the index keeps what
+/// it had.
+fn start_in(stmt: &Value, var: &str) -> Start {
+    let (mut given, mut touched) = (false, false);
+    // (node, every node from the statement down to it always runs its
+    // parts)
+    let mut stack = vec![(stmt, true)];
     let mut nodes = 0usize;
     while let Some((n, always)) = stack.pop() {
         nodes += 1;
         if nodes > MAX_EXPR_NODES {
-            return false;
+            return Start::Unknown;
         }
         let children = clang::children(n);
         let to_var = |e: Option<&Value>| e.and_then(stored) == Some(var);
@@ -747,19 +775,20 @@ fn started_by(init: &Value, var: &str) -> bool {
             "BinaryOperator" if opcode(n) == "=" && to_var(children.first()) => {
                 Some(children.get(1))
             }
-            "CompoundAssignOperator" if to_var(children.first()) => return false,
+            "CompoundAssignOperator" if to_var(children.first()) => return Start::Unknown,
             "UnaryOperator"
                 if matches!(opcode(n), "++" | "--" | "&") && to_var(children.first()) =>
             {
-                return false;
+                return Start::Unknown;
             }
             _ => None,
         };
         if let Some(value) = value {
             if !value.is_some_and(|v| sign_of(v) != Sign::Unknown) {
-                return false;
+                return Start::Unknown;
             }
-            sets += usize::from(always);
+            touched = true;
+            given |= always;
         }
         let always = always
             && match clang::kind(n) {
@@ -771,7 +800,11 @@ fn started_by(init: &Value, var: &str) -> bool {
             };
         stack.extend(children.iter().map(|c| (c, always)));
     }
-    sets > 0
+    match (given, touched) {
+        (true, _) => Start::Given,
+        (false, false) => Start::Untouched,
+        (false, true) => Start::Unknown,
+    }
 }
 
 /// The variable a loop condition counts down by one a turn until zero:
@@ -966,7 +999,14 @@ impl<'a> Uses<'a> {
                     self.reads.push(all_refs(base));
                 }
             }
-            "WhileStmt" | "DoStmt" | "ForStmt" => self.loop_stmt(clang::kind(n), children),
+            "WhileStmt" | "DoStmt" | "ForStmt" => self.loop_stmt(n, children),
+            "CompoundStmt" => {
+                for pair in children.windows(2) {
+                    if matches!(clang::kind(&pair[1]), "WhileStmt" | "DoStmt" | "ForStmt") {
+                        self.before.push((&pair[1], &pair[0]));
+                    }
+                }
+            }
             "CallExpr" => self.call(children),
             _ => {}
         }
@@ -1034,11 +1074,13 @@ impl<'a> Uses<'a> {
     /// ([`count_down`]) gives a [`Step`]; one ending at a NUL
     /// ([`nul_test`]), a string (when the item is at an index, one that
     /// starts at zero or above: here in a `for` loop's own start, or as
-    /// [`Uses::starts_at_or_above`] finds); one comparison of an index with a
+    /// [`Uses::started_before`] and [`Uses::starts_at_or_above`] find);
+    /// one comparison of an index with a
     /// variable, testing no item, a bound of the items the body reaches
     /// through that index when it steps the index by one `++` every turn
     /// and changes it no other way.
-    fn loop_stmt(&mut self, kind: &str, children: &'a [Value]) {
+    fn loop_stmt(&mut self, n: &'a Value, children: &'a [Value]) {
+        let kind = clang::kind(n);
         let (cond, parts): (Option<&'a Value>, Vec<&'a Value>) = match kind {
             "DoStmt" => (children.get(1), children.first().into_iter().collect()),
             "ForStmt" if children.len() > 4 => (
@@ -1078,12 +1120,21 @@ impl<'a> Uses<'a> {
                 .filter(|(v, _, _)| p.contains(v) || index.is_some_and(|i| i.var == *v))
                 .collect();
             if matches!(walks.as_slice(), [(_, true, true)]) {
-                // An index the loop itself starts needs nothing more; any
-                // other is judged from the whole body.
-                let started = |i: &Index| {
-                    kind == "ForStmt" && children.first().is_some_and(|c| started_by(c, i.var))
-                };
-                self.strings.push((p, index.filter(|i| !started(i))));
+                // An index the loop itself starts needs nothing more; one
+                // its start leaves alone may get its start right before
+                // the loop; any other is judged from the whole body.
+                let walk = index.and_then(|i| {
+                    let own = match children.first() {
+                        Some(init) if kind == "ForStmt" => start_in(init, i.var),
+                        _ => Start::Untouched,
+                    };
+                    match own {
+                        Start::Given => None,
+                        Start::Untouched => Some((i, Some(n))),
+                        Start::Unknown => Some((i, None)),
+                    }
+                });
+                self.strings.push((p, walk));
             }
             return;
         }
@@ -1266,9 +1317,13 @@ impl<'a> Uses<'a> {
                 && mutations.get(&n).copied().unwrap_or(0) <= allowed
         };
         let above = self.starts_at_or_above(params);
+        let before = self.started_before(params);
         let mut out = vec![ParamUse::default(); params.len()];
-        for (p, index) in &self.strings {
-            if index.is_some_and(|i| !above(&i)) {
+        for (p, walk) in &self.strings {
+            if let Some((index, at)) = walk
+                && !at.is_some_and(|l| before(index, l))
+                && !above(index)
+            {
                 continue;
             }
             for i in resolve(p) {
@@ -1410,6 +1465,41 @@ impl<'a> Uses<'a> {
                 declared.contains(index.var) && stored == Some(true)
             };
             known && !lowered.contains(index.var)
+        }
+    }
+
+    /// Whether the statement right before a loop starts its index at zero
+    /// or above, whatever the body does to the index elsewhere (`i--`
+    /// after the loop): the loop is a statement of a block, the one
+    /// before it in that block gives the index a start
+    /// ([`Start::Given`]), and the index is a parameter or a local the
+    /// body declares, its address never taken. Control comes to the
+    /// loop's start from that statement only: a label or a `case` on the
+    /// loop makes it no statement of the block, a jump into its body
+    /// gives no evidence at all ([`Uses::loop_stmt`]), and an outer loop
+    /// coming round passes the statement again. Between the two, and in
+    /// the loop beyond what its body shows, nothing changes a variable no
+    /// pointer reaches. One pass over the loops; each answer is a lookup
+    /// and one statement read.
+    fn started_before(&self, params: &[Param<'a>]) -> impl Fn(&Index<'a>, &'a Value) -> bool {
+        let own: BTreeSet<&str> = self
+            .declared
+            .iter()
+            .copied()
+            .chain(params.iter().map(|p| p.id))
+            .collect();
+        let addressed: BTreeSet<&str> = self.addressed.iter().copied().collect();
+        let before: BTreeMap<*const Value, &'a Value> = self
+            .before
+            .iter()
+            .map(|(l, s)| (std::ptr::from_ref::<Value>(l), *s))
+            .collect();
+        move |index: &Index<'a>, at: &'a Value| {
+            own.contains(index.var)
+                && !addressed.contains(index.var)
+                && before
+                    .get(&std::ptr::from_ref::<Value>(at))
+                    .is_some_and(|s| start_in(s, index.var) == Start::Given)
         }
     }
 
