@@ -76,8 +76,8 @@ pub struct CFunction {
     /// A string literal in it holds a `%m` conversion that prints `errno`
     /// ([`prints_errno`]), other than one handed straight to a function
     /// that reads `%m` another way ([`OTHER_FORMATS`]) or prints the text
-    /// as it is ([`PLAIN_TEXT`]); one handed straight to what prints
-    /// formats (a variadic function, [`VA_FORMATS`]) is no date format.
+    /// as it is ([`PLAIN_TEXT`]); one handed straight to what may print
+    /// formats ([`Taker::Printf`]) is no date format.
     pub errno_format: bool,
     pub safety: SafetyCounts,
     pub loop_depth: u32,
@@ -650,31 +650,44 @@ pub const VA_FORMATS: &[&str] = &[
 /// What a string literal is handed to, for the `%m` in it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Taker {
-    /// Nothing the walk knows: a variable, a function of the program
-    /// with a fixed list of arguments.
+    /// No call, or one of a function with a fixed list of arguments
+    /// ([`fixed_arguments`]): a variable, the program's own wrapper of
+    /// `strftime`.
     Unseen,
     /// A function of [`OTHER_FORMATS`] or [`PLAIN_TEXT`]: the literal is
     /// no format of `printf`.
     Other,
-    /// A function that prints formats: a variadic one, or one of
-    /// [`VA_FORMATS`]. The literal is printed as a format whatever else
-    /// is in it.
+    /// A function that may print a format: one of [`VA_FORMATS`], or one
+    /// whose type shows no fixed list of arguments. The literal is
+    /// printed as a format whatever else is in it.
     Printf,
 }
 
+/// The type of what a call calls (`int (*)(const char *, ...)`, of a
+/// function's name and of a pointer alike) shows a fixed list of
+/// arguments. Not so with a `...` or a `va_list` anywhere in it (one of
+/// a parameter's own type counts too), without a prototype (`int (*)()`:
+/// the function may be variadic), and where clang prints a `typedef`'s
+/// name for the function type (`printer *`).
+fn fixed_arguments(ty: &str) -> bool {
+    ty.contains('(')
+        && !["...", "()", "va_list"]
+            .iter()
+            .any(|open| ty.contains(open))
+}
+
 /// What a call hands its arguments to ([`Taker`]): by the callee's name,
-/// then by its type (`int (*)(const char *, ...)`, also of a pointer to a
-/// function).
+/// then by its type.
 fn taker(call: &[Value]) -> Taker {
     let name = callee(call);
     if name.is_some_and(|n| OTHER_FORMATS.contains(&n) || PLAIN_TEXT.contains(&n)) {
         Taker::Other
-    } else if name.is_some_and(|n| VA_FORMATS.contains(&n))
-        || call.first().is_some_and(|c| plain_type(c).contains("..."))
+    } else if name.is_none_or(|n| !VA_FORMATS.contains(&n))
+        && call.first().is_some_and(|c| fixed_arguments(plain_type(c)))
     {
-        Taker::Printf
-    } else {
         Taker::Unseen
+    } else {
+        Taker::Printf
     }
 }
 
@@ -693,10 +706,9 @@ fn taker(call: &[Value]) -> Taker {
 /// takes (`%H` is left out: C23 makes `H` a length modifier). With a
 /// `%%` it may be a format of two passes, `strftime` turning `%%m` into
 /// the `%m` that `printf` prints. A literal that is `printed`, handed
-/// straight to what prints formats (a variadic function or one of
-/// [`VA_FORMATS`]), is no date format: `printf("%Y-%m-%d")` is not what
-/// the standard defines, and glibc prints the `%Y` back as written and
-/// `errno` at the `%m`.
+/// straight to what may print formats ([`Taker::Printf`]), is no date
+/// format: `printf("%Y-%m-%d")` is not what the standard defines, and
+/// glibc prints the `%Y` back as written and `errno` at the `%m`.
 pub fn prints_errno(literal: &str, printed: bool) -> bool {
     let bytes = literal.as_bytes();
     let (mut errno, mut date, mut percent) = (false, false, false);
@@ -904,8 +916,9 @@ fn function(
     let mut calls: BTreeSet<String> = BTreeSet::new();
     let mut statics: BTreeSet<&str> = BTreeSet::new();
     let mut param_uses = Uses::new(defined);
-    // (node, loop depth, what a literal here is handed to: the call it
-    // is an argument of, through parentheses, casts and `?:`)
+    // (node, loop depth, what a literal here is handed to: the call it is
+    // an argument of; for a function of `OTHER_FORMATS` or `PLAIN_TEXT`
+    // through parentheses, casts and `?:` only)
     let mut stack: Vec<(&Value, u32, Taker)> = clang::children(node)
         .iter()
         .filter(|c| clang::kind(c) == "CompoundStmt")
@@ -1030,6 +1043,9 @@ fn function(
         let handed = match kind {
             "CallExpr" => taker(children),
             "ParenExpr" | "ImplicitCastExpr" | "CStyleCastExpr" | "ConditionalOperator" => handed,
+            // Anywhere else in an argument (`"%Y-%m-%d" + 0`, `f ?: ".."`,
+            // a statement expression) it may still be what is printed.
+            _ if handed == Taker::Printf => handed,
             _ => Taker::Unseen,
         };
         for child in children.iter().rev() {

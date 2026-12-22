@@ -3923,6 +3923,143 @@ fn a_c_month_in_a_date_format_reads_no_errno() {
     );
 }
 
+/// What the program does with a literal in `main.c` of the `errm` sample
+/// (`/*FILE*/` and `/*REPORT*/` of [`ERRM_MAIN`]), each shape in turn:
+/// the shapes of `reads` where `root` or `parse_num` is no `io` naming
+/// the place, and those of `none` where either is no candidate.
+fn errno_reads_missed(
+    dir: &Path,
+    reads: &[(&str, &str, &str)],
+    none: &[(&str, &str)],
+) -> Vec<String> {
+    let sample = probe_sample(
+        dir,
+        "errm",
+        &[
+            ("errm.h", ERRM_H),
+            ("errm.c", ERRM_C),
+            ("main.c", ERRM_MAIN),
+        ],
+    );
+    let found = |file: &str, report: &str| {
+        let text = ERRM_MAIN
+            .replace("/*FILE*/\n", file)
+            .replace("/*REPORT*/\n", report);
+        assert_ne!(text, ERRM_MAIN, "{file}{report}");
+        write(&sample.join("src/main.c"), &text);
+        suggest(&sample, dir)
+    };
+    let mut wrong = Vec::new();
+    for (file, report, place) in reads {
+        let text = format!("errno를 읽으므로(main.c:{place}의 문자열 리터럴에 있는 %m)");
+        let r = found(file, report);
+        for id in ["errm.c:root", "errm.c:parse_num"] {
+            if !reason_with(&r, id, "io", &text) {
+                wrong.push(format!("{id} is not io: {}\n{file}{report}", entry(&r, id)));
+            }
+        }
+    }
+    for (file, report) in none {
+        let r = found(file, report);
+        for id in ["errm.c:root", "errm.c:parse_num"] {
+            let e = entry(&r, id);
+            if e["reasons"] != json!([]) {
+                wrong.push(format!("{id} stays in C: {e}\n{file}{report}"));
+            }
+        }
+    }
+    wrong
+}
+
+/// A date format handed to what may print formats is printed, however the
+/// call or the literal is written (issue #121): the date rule is for a
+/// callee whose type shows a fixed list of arguments. One declared
+/// without a prototype, one behind a pointer to a function `typedef`
+/// (clang prints the `typedef`'s name, not its arguments) and one taking
+/// a `va_list` may print it, and so may a variadic function given the
+/// literal through `+ 0`, a comma, `?:` without its middle, a statement
+/// expression, `_Generic`, `&..[0]` or a compound literal. A literal in
+/// a call of its own inside the arguments is that call's.
+#[test]
+fn a_c_date_format_that_may_be_printed_reads_errno() {
+    let dir = tempfile::tempdir().unwrap();
+    let stamp = "static const char *stamp(char *out, size_t size, const char *fmt)\n{\n    time_t t = 0;\n    strftime(out, size, fmt, gmtime(&t));\n    return out;\n}\n";
+    let wrong = errno_reads_missed(
+        dir.path(),
+        &[
+            // The callee's type shows no argument list, or an open one.
+            ("", "    ((int (*)())printf)(\"%Y-%m-%d\\n\");\n", "main"),
+            (
+                "static int say(fmt)\n    const char *fmt;\n{\n    return printf(fmt);\n}\n",
+                "    say(\"%Y-%m-%d\\n\");\n",
+                "main",
+            ),
+            (
+                "typedef int printer(const char *, ...);\n",
+                "    printer *out = printf;\n    out(\"%Y-%m-%d\\n\");\n",
+                "main",
+            ),
+            (
+                "typedef int printer(const char *, ...);\nstruct ops {\n    printer *log;\n};\n",
+                "    struct ops ops = {printf};\n    ops.log(\"%Y-%m-%d\\n\");\n",
+                "main",
+            ),
+            (
+                "static void vsay(const char *fmt, va_list ap)\n{\n    vprintf(fmt, ap);\n}\nstatic void say(int n, ...)\n{\n    va_list ap;\n    va_start(ap, n);\n    vsay(\"%Y-%m-%d\\n\", ap);\n    va_end(ap);\n}\n",
+                "    say(1);\n",
+                "say",
+            ),
+            // The callee in parentheses, through `*`, chosen, cast.
+            ("", "    (printf)(\"%Y-%m-%d\\n\");\n", "main"),
+            ("", "    (*printf)(\"%Y-%m-%d\\n\");\n", "main"),
+            (
+                "static int quiet(const char *fmt, ...)\n{\n    return fmt == NULL;\n}\n",
+                "    (argc > 3 ? quiet : printf)(\"%Y-%m-%d\\n\");\n",
+                "main",
+            ),
+            (
+                "",
+                "    void *any = (void *)printf;\n    ((int (*)(const char *, ...))any)(\"%Y-%m-%d\\n\");\n",
+                "main",
+            ),
+            // The literal inside an expression.
+            ("", "    printf(\"%Y-%m-%d\\n\" + 0);\n", "main"),
+            ("", "    printf((v++, \"%Y-%m-%d\\n\"));\n", "main"),
+            (
+                "",
+                "    const char *fmt = argc > 3 ? \"x\" : NULL;\n    printf(fmt ?: \"%Y-%m-%d\\n\");\n",
+                "main",
+            ),
+            ("", "    printf(({ v++; \"%Y-%m-%d\\n\"; }));\n", "main"),
+            (
+                "",
+                "    printf(_Generic(v, int: \"%Y-%m-%d\\n\", default: \"x\"));\n",
+                "main",
+            ),
+            ("", "    printf(&\"%Y-%m-%d\\n\"[0]);\n", "main"),
+            ("", "    printf((const char[]){\"%Y-%m-%d\\n\"});\n", "main"),
+        ],
+        &[
+            // A fixed list of arguments, by name and through a pointer.
+            (
+                stamp,
+                "    char day[32];\n    const char *(*fill)(char *, size_t, const char *) = stamp;\n    puts(fill(day, sizeof day, \"%Y-%m-%d\"));\n",
+            ),
+            // Inside the arguments of `printf`, but another call's.
+            (
+                stamp,
+                "    char day[32];\n    printf(\"%s\\n\", stamp(day, sizeof day, \"%Y-%m-%d\"));\n",
+            ),
+        ],
+    );
+    assert!(
+        wrong.is_empty(),
+        "{} not as expected:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
 /// Functions per file in the shapes below. clang's tree is about 50 KB a
 /// function here, and a file of 2000 is past the C frontend's 48 MB cap
 /// on it (refused, as it should be): the n functions are spread over
