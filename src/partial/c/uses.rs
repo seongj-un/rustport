@@ -48,8 +48,9 @@
 //! reads from where the parameter points, so no evidence comes through a
 //! pointer that may point before it (`p - k`, `p + off` for an `int off`,
 //! a variable bound to one or moved back by `--` or `-=`), and none through
-//! a pointer whose address is taken (`pp = &p`): a store through the
-//! address binds it to another buffer unseen. Each expression is
+//! a pointer or a count whose address is taken (`pp = &p`, `grow(&n)`): a
+//! store through the address binds the pointer to another buffer and
+//! changes the count, unseen. Each expression is
 //! read with an explicit stack up to [`MAX_EXPR_NODES`] nodes and each loop
 //! body up to [`MAX_LOOP_NODES`]; past that there is no evidence, and a
 //! read counts for every pointer (failing closed).
@@ -269,10 +270,10 @@ pub struct Uses<'a> {
     /// cannot be negative there ([`sign_of`]), or with their address
     /// taken (a store through it is unseen).
     lowered: Vec<&'a str>,
-    /// Pointer variables whose address is taken (`&p`): a store through
-    /// the address (`*pp = TABLE`) binds them to anything, unseen. No
-    /// evidence comes through them, as through a variable bound to
-    /// something else.
+    /// Variables whose address is taken (`&p`, `&n`): a store through the
+    /// address (`*pp = TABLE`, `grow(&n)`) binds a pointer to anything and
+    /// changes a count, unseen. No evidence comes through them, as
+    /// through a variable bound to something else.
     addressed: Vec<&'a str>,
     /// Pointer variables that may move back: changed by `--`, `-=` or `+=`
     /// a value that may be negative, or bound to a pointer read forward to
@@ -913,7 +914,7 @@ impl<'a> Uses<'a> {
                     if opcode(n) == "--" && operand.is_some_and(is_pointer) {
                         self.backs.push(v);
                     }
-                    if opcode(n) == "&" && operand.is_some_and(is_pointer) {
+                    if opcode(n) == "&" {
                         self.addressed.push(v);
                     }
                     if opcode(n) != "++" {
@@ -1415,8 +1416,8 @@ impl<'a> Uses<'a> {
     /// The variables that may hold something other than a parameter: one
     /// bound to an expression with no variable in it (`s = "fixed"`,
     /// `count = 2`), to one too large to read, or to a variable nothing
-    /// binds (a global), a pointer that may move back ([`Uses::backs`]) or
-    /// whose address is taken ([`Uses::addressed`]),
+    /// binds (a global), a pointer that may move back ([`Uses::backs`]), a
+    /// variable whose address is taken ([`Uses::addressed`]),
     /// and every variable bound to those; with `exact`, also one bound to
     /// anything but one variable as it is (`n - 1`). One walk along
     /// `bound_by` (variable to the variables bound to it).

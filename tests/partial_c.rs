@@ -2543,6 +2543,176 @@ fn a_c_loop_entered_past_its_start_gives_no_evidence() {
     }
 }
 
+const COUNTS_H: &str = r#"#ifndef COUNTS_H
+#define COUNTS_H
+#include <stddef.h>
+void count_store(unsigned char *dst, size_t n);
+void count_grow(unsigned char *dst, size_t n);
+void count_alias(unsigned char *dst, size_t n);
+void count_local(unsigned char *dst, size_t n, const unsigned char *src, size_t src_len);
+void count_other_addr(unsigned char *dst, size_t n);
+void count_fetched(unsigned char *dst, size_t n);
+void count_min(unsigned char *dst, size_t n, const unsigned char *src, size_t src_len);
+long count_parsed(const unsigned char *p, size_t n, const char *s);
+#endif
+"#;
+
+/// A count changed through its address before it sizes a `memset` or a
+/// `memcpy` (the security review of PR #119), beside counts that stay
+/// what the parameter says.
+const COUNTS_C: &str = r#"#include <stdlib.h>
+#include <string.h>
+#include "counts.h"
+
+static void grow(size_t *n)
+{
+    *n += 64;
+}
+
+static void fetch(size_t *out)
+{
+    *out = 3;
+}
+
+void count_store(unsigned char *dst, size_t n)
+{
+    size_t *np = &n;
+    *np = 4;
+    memset(dst, 0, n);
+}
+
+void count_grow(unsigned char *dst, size_t n)
+{
+    grow(&n);
+    memset(dst, 0, n);
+}
+
+void count_alias(unsigned char *dst, size_t n)
+{
+    size_t m = n;
+    grow(&m);
+    memset(dst, 0, m);
+}
+
+void count_local(unsigned char *dst, size_t n, const unsigned char *src, size_t src_len)
+{
+    size_t k = src_len;
+    grow(&k);
+    if (k > n)
+        return;
+    memcpy(dst, src, k);
+}
+
+void count_other_addr(unsigned char *dst, size_t n)
+{
+    size_t extra = 0;
+    fetch(&extra);
+    memset(dst, 0, n);
+    if (extra < n)
+        dst[extra] = 1;
+}
+
+void count_fetched(unsigned char *dst, size_t n)
+{
+    size_t want = 0;
+    fetch(&want);
+    if (want > n)
+        return;
+    memset(dst, 0, want);
+}
+
+void count_min(unsigned char *dst, size_t n, const unsigned char *src, size_t src_len)
+{
+    size_t k = src_len;
+    if (k > n)
+        k = n;
+    memcpy(dst, src, k);
+}
+
+long count_parsed(const unsigned char *p, size_t n, const char *s)
+{
+    char *end;
+    long sum = strtol(s, &end, 10);
+    for (size_t i = 0; i < n; i++)
+        sum += p[i];
+    return sum + (*end != '\0');
+}
+"#;
+
+/// Every buffer is as large as the grown count: the calls are ones C
+/// allows.
+const COUNTS_MAIN: &str = r#"#include <stdio.h>
+#include <string.h>
+#include "counts.h"
+
+int main(void)
+{
+    unsigned char big[160];
+    unsigned char from[160];
+    memset(big, 7, sizeof big);
+    memset(from, 5, sizeof from);
+    count_store(big, 2);
+    count_grow(big + 8, 8);
+    count_alias(big + 80, 8);
+    count_local(big, 160, from, 8);
+    printf("%d %d %d %d %d\n", big[3], big[4], big[79], big[151], big[152]);
+    count_other_addr(big, 8);
+    count_fetched(big + 16, 8);
+    count_min(big, 4, from, 8);
+    printf("%d %d %d %d %ld\n", big[3], big[4], big[18], big[19], count_parsed(from, 4, "12"));
+    return 0;
+}
+"#;
+
+/// A count whose address is taken counts nothing (issue #121, the
+/// security review of PR #119): a store through the address
+/// (`np = &n; *np = 4`, `grow(&n)`) changes it without naming it, so the
+/// `memset` or `memcpy` it sizes may touch more than the parameter says
+/// and the bind would hand over a slice of the parameter's length. The
+/// same holds for a local bound to the count (`size_t k = src_len;
+/// grow(&k);`). The address of another variable changes nothing, a value
+/// fetched through an address and compared with the count before use is
+/// still a capacity, and a count stored by name was never evidence.
+#[test]
+fn a_c_count_whose_address_is_taken_counts_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = probe_sample(
+        dir.path(),
+        "counts",
+        &[
+            ("counts.h", COUNTS_H),
+            ("counts.c", COUNTS_C),
+            ("main.c", COUNTS_MAIN),
+        ],
+    );
+    let report = suggest(&sample, dir.path());
+    let wrong = not_as_expected(
+        &report,
+        "counts.c",
+        &[
+            ("count_store", "매개변수 n을"),
+            ("count_grow", "매개변수 n을"),
+            ("count_alias", "매개변수 n을"),
+            ("count_local", "매개변수 src_len을"),
+        ],
+        &[
+            "count_other_addr",
+            "count_fetched",
+            "count_min",
+            "count_parsed",
+        ],
+    );
+    assert!(
+        wrong.is_empty(),
+        "{} not as expected:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+    let out = rustport().arg("record").arg(&sample).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    refused(&sample, dir.path(), "counts.c:count_grow", "매개변수 n을");
+}
+
 /// Functions per file in the shapes below. clang's tree is about 50 KB a
 /// function here, and a file of 2000 is past the C frontend's 48 MB cap
 /// on it (refused, as it should be): the n functions are spread over
