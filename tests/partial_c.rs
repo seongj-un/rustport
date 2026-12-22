@@ -4484,6 +4484,51 @@ fn a_c_month_in_a_date_format_reads_no_errno() {
     );
 }
 
+/// A percent sign in a sentence is no date conversion (both reviews of
+/// PR #127): `"100% yield: %m\n"` kept in a variable, in a table or
+/// handed to the program's own wrapper reaches `printf`, which prints
+/// `errno` at the `%m`. A blank, a quote, a star, a point or a length
+/// between the `%` and the `Y`, `y` or `M` is nothing `strftime` reads,
+/// so only its own flags and a width (`%-m`, `%04Y`) leave the literal a
+/// date format. A sentence with none of them between (`"used 50%MB:
+/// %m"`) still looks like one: a limit the docs name.
+#[test]
+fn a_c_percent_sign_in_a_sentence_is_no_date() {
+    let dir = tempfile::tempdir().unwrap();
+    let say = "static int say(const char *fmt)\n{\n    return printf(fmt);\n}\n";
+    let day = "    char day[32];\n    time_t t = 0;\n";
+    let padded = format!(
+        "{day}    const char *fmt = \"%-m/%-d %04Y\";\n    strftime(day, sizeof day, fmt, gmtime(&t));\n    puts(day);\n"
+    );
+    let wrong = errno_reads_missed(
+        dir.path(),
+        &[
+            (
+                "",
+                "    const char *fmt = \"100% yield: %m\\n\";\n    if (r != r)\n        fprintf(stderr, fmt);\n",
+                "main",
+            ),
+            (
+                say,
+                "    if (r != r)\n        say(\"swap at 100% Memory: %m\\n\");\n",
+                "main",
+            ),
+            (
+                say,
+                "    if (r != r)\n        say(\"grew 5%.Yet: %m\\n\");\n",
+                "main",
+            ),
+        ],
+        &[("", &padded)],
+    );
+    assert!(
+        wrong.is_empty(),
+        "{} not as expected:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
 /// What the program does with a literal in `main.c` of the `errm` sample
 /// (`/*FILE*/` and `/*REPORT*/` of [`ERRM_MAIN`]), each shape in turn:
 /// the shapes of `reads` where `root` or `parse_num` is no `io` naming

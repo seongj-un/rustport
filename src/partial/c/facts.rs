@@ -704,7 +704,10 @@ fn taker(call: &[Value]) -> Taker {
 /// `%Y`, `%y` or `%M` conversion (the year and the minute of `strftime`)
 /// and no `%%`. None of the three is a conversion or a length modifier
 /// of `printf`, in C23 or in glibc, so the literal is no format `printf`
-/// takes (`%H` is left out: C23 makes `H` a length modifier). With a
+/// takes (`%H` is left out: C23 makes `H` a length modifier). Only what
+/// `strftime` reads between the two, a flag or a width (`%-y`, `%04Y`),
+/// leaves the letter a conversion: a blank, a `.` or a length is a percent
+/// sign in a sentence (`"100% yield: %m"`), which `printf` prints. With a
 /// `%%` it may be a format of two passes, `strftime` turning `%%m` into
 /// the `%m` that `printf` prints. A literal that is `printed`, handed
 /// straight to what may print formats ([`Taker::Printf`]), is no date
@@ -720,15 +723,19 @@ pub fn prints_errno(literal: &str, printed: bool) -> bool {
             continue;
         }
         i += 1;
+        let from = i;
         while bytes
             .get(i)
             .is_some_and(|b| b.is_ascii_digit() || b"-+ #'*.$IhlLqjzt".contains(b))
         {
             i += 1;
         }
+        let dated = bytes[from..i]
+            .iter()
+            .all(|b| b.is_ascii_digit() || b"-+#".contains(b));
         match bytes.get(i) {
             Some(b'm') => errno = true,
-            Some(b'Y' | b'y' | b'M') => date = true,
+            Some(b'Y' | b'y' | b'M') if dated => date = true,
             Some(b'%') => percent = true,
             Some(b'Z' | b'w') if glibc_length_m(&bytes[i..]) => errno = true,
             _ => {}
@@ -1171,6 +1178,13 @@ mod tests {
             r#""%EY %m""#,
             r#""%Y-%m-%d %%m""#,
             r#""%y%m%d %%s""#,
+            // A percent sign in a sentence.
+            r#""100% yield: %m\n""#,
+            r#""swap at 100% Memory: %m""#,
+            r#""5%.Yet: %m""#,
+            r#""5%'Y: %m""#,
+            r#""%*M %m""#,
+            r#""(%ttyle) %m""#,
         ] {
             assert!(prints_errno(literal, false), "{literal}");
             assert!(prints_errno(literal, true), "{literal}");
@@ -1204,6 +1218,10 @@ mod tests {
             r#""%m-%d %H:%M""#,
             r#""%m%Y""#,
             r#""%-m/%-d/%Y""#,
+            r#""%m %-y""#,
+            r#""%m/%04Y""#,
+            r#""%m %+4Y""#,
+            r#""%m %#M""#,
         ] {
             assert!(!prints_errno(literal, false), "{literal}");
             assert!(prints_errno(literal, true), "{literal}");
