@@ -173,15 +173,8 @@ pub fn frontend_binary(go: &GoInstall) -> Result<PathBuf, Error> {
         .map_err(|e| Error::failed(format!("캐시 폴더를 만들지 못했습니다: {e}")))?;
     let slot = cache.join(&key);
     let binary = slot.join("extract");
-    if let Ok(meta) = fs::symlink_metadata(&binary) {
-        let mine = meta.uid() == rustix::process::geteuid().as_raw();
-        if meta.is_file() && mine && meta.mode() & 0o022 == 0 {
-            return Ok(binary);
-        }
-        return Err(Error::failed(format!(
-            "캐시의 Go 프런트엔드가 이 사용자의 일반 파일이 아닙니다: {}",
-            show_path(&binary)
-        )));
+    if in_cache(&binary)? {
+        return Ok(binary);
     }
     let run = go_run("rustport-go-frontend-", &[])?;
     let out = run.work.path().join("extract");
@@ -224,8 +217,9 @@ pub fn frontend_binary(go: &GoInstall) -> Result<PathBuf, Error> {
         ))
         .with_log(tail_lines(&log, LOG_LINES)));
     }
-    // Into the cache under a temporary name, then renamed: a reader never
-    // sees half a binary, and two builds at once both end in a whole one.
+    // Into the cache under a temporary name, then given its own: a reader
+    // never sees half a binary, and two builds at once both end in the
+    // one that was there first.
     let failed = |e: std::io::Error| {
         Error::failed(format!(
             "Go 프런트엔드를 캐시에 넣지 못했습니다: {}: {e}",
@@ -249,8 +243,45 @@ pub fn frontend_binary(go: &GoInstall) -> Result<PathBuf, Error> {
     file.sync_all().map_err(failed)?;
     drop(file);
     fs::set_permissions(&partial, fs::Permissions::from_mode(0o700)).map_err(failed)?;
-    fs::rename(&partial, &binary).map_err(failed)?;
-    Ok(binary)
+    publish(&partial, &binary).map_err(failed)?;
+    if in_cache(&binary)? {
+        return Ok(binary);
+    }
+    Err(failed(std::io::ErrorKind::NotFound.into()))
+}
+
+/// Whether the cache holds the frontend binary. Something else under its
+/// name (a link, another user's file, one others may write) is an error.
+fn in_cache(binary: &Path) -> Result<bool, Error> {
+    let Ok(meta) = fs::symlink_metadata(binary) else {
+        return Ok(false);
+    };
+    let mine = meta.uid() == rustix::process::geteuid().as_raw();
+    if meta.is_file() && mine && meta.mode() & 0o022 == 0 {
+        return Ok(true);
+    }
+    Err(Error::failed(format!(
+        "캐시의 Go 프런트엔드가 이 사용자의 일반 파일이 아닙니다: {}",
+        show_path(binary)
+    )))
+}
+
+/// Gives the finished file `partial` the name `binary`, unless another
+/// build got there first: then that one stays and `partial` is removed.
+///
+/// A rename would put a new file in the place of the old one. A run that
+/// found the old one builds its Landlock rules on that file, not on its
+/// name, so with the file replaced before the run starts, the kernel
+/// refuses to execute what is now under the name ("Permission denied",
+/// issue #123: parallel tests on a runner whose cache is empty). On a
+/// file system without hard links the rename is still what happens.
+fn publish(partial: &Path, binary: &Path) -> std::io::Result<()> {
+    match fs::hard_link(partial, binary) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(_) => return fs::rename(partial, binary),
+    }
+    fs::remove_file(partial)
 }
 
 /// The name of the frontend binary on its way into the cache, new on every
@@ -333,6 +364,55 @@ pub fn extract_go_within(src: &Path, data: u64) -> Result<Program, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Issue #123: a build that ends second leaves the binary of the
+    /// first in place, the same file (inode), so the rules a run has
+    /// built on it still name what it executes.
+    #[test]
+    fn a_second_build_leaves_the_cached_binary_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("extract");
+        let add = |name: &str, text: &str| {
+            let partial = dir.path().join(name);
+            fs::write(&partial, text).unwrap();
+            fs::set_permissions(&partial, fs::Permissions::from_mode(0o700)).unwrap();
+            publish(&partial, &binary).unwrap();
+        };
+        assert!(!in_cache(&binary).unwrap());
+        add("extract.1.0.partial", "first");
+        assert!(in_cache(&binary).unwrap());
+        let first = fs::symlink_metadata(&binary).unwrap();
+
+        add("extract.1.1.partial", "second");
+        assert!(in_cache(&binary).unwrap());
+        let second = fs::symlink_metadata(&binary).unwrap();
+        assert_eq!(second.ino(), first.ino(), "the cached file was replaced");
+        assert_eq!(fs::read_to_string(&binary).unwrap(), "first");
+        assert_eq!(second.nlink(), 1);
+        let left: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["extract"]);
+    }
+
+    /// What is under the binary's name and is not this user's own regular
+    /// file is refused, also when it appears while a build runs.
+    #[test]
+    fn a_cached_name_that_is_a_link_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("extract");
+        let target = dir.path().join("elsewhere");
+        fs::write(&target, "kept").unwrap();
+        std::os::unix::fs::symlink(&target, &binary).unwrap();
+        let partial = dir.path().join("extract.1.0.partial");
+        fs::write(&partial, "built").unwrap();
+
+        publish(&partial, &binary).unwrap();
+        let error = in_cache(&binary).unwrap_err().to_string();
+        assert!(error.contains("일반 파일이 아닙니다"), "{error}");
+        assert_eq!(fs::read_to_string(&target).unwrap(), "kept");
+    }
 
     #[test]
     fn partial_names_differ_across_threads_of_one_process() {
