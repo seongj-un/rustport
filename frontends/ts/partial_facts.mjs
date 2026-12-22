@@ -733,23 +733,28 @@ function returnedExpressions(fn) {
 }
 
 /** What `source` (an initializer, or a function for what it hands back)
- * makes part of its value: module bindings by id, and the project functions
- * it calls for a part, as nodes. It follows what `classOf` does: a
- * literal's members, a member read, either side of an operator, the
- * arguments a standard function or constructor keeps, what a container
- * method hands on of its receiver, and what a callback returns (`map`; not
- * the parts of the receiver it is handed). */
+ * makes part of its value: module bindings by id, and as nodes the project
+ * functions it calls for a part and the initializers whose parts it takes.
+ * It follows what `classOf` does: a literal's members, a member read,
+ * either side of an operator, the arguments a standard function or
+ * constructor keeps, what a container method hands on of its receiver, and
+ * what a callback returns (`map`). A callback may return what it is handed,
+ * the elements of the receiver: of a constant those its initializer names,
+ * not the constant (`ROWS.push(..)` leaves `ROWS.map((r) => r)` alone). */
 function heldValues(source) {
   const held = new Set();
   const stack = isFunctionLike(source) ? returnedExpressions(source) : [source];
+  let elementsOf; // the receiver on the top of the stack, asked for its elements
   while (stack.length > 0) {
     let e = stack.pop();
+    const elements = e === elementsOf;
+    elementsOf = undefined;
     if (ts.isSpreadElement(e)) e = e.expression;
     e = bare(e);
     if (!e || isPrimitiveLiteral(e) || makesPrimitive(e)) continue;
     if (ts.isIdentifier(e)) {
       const k = kindOf(e);
-      if (k.kind === "state") held.add(k.id);
+      if (k.kind === "state") held.add(elements && k.init && !k.mutable ? k.init : k.id);
     } else if (ts.isObjectLiteralExpression(e)) {
       for (const p of e.properties) {
         if (ts.isShorthandPropertyAssignment(p)) stack.push(p.name);
@@ -779,7 +784,6 @@ function heldValues(source) {
         for (const a of e.arguments) stack.push(a);
       } else if (!called(callee) && containerMethod(callee) && !PRIMITIVE_METHODS.has(callee.name.text)) {
         const returned = RESULT_FROM_CALLBACK.has(callee.name.text);
-        if (!returned) stack.push(callee.expression);
         for (const a of e.arguments) {
           const f = bare(a);
           if (isFunctionLike(f)) {
@@ -788,29 +792,41 @@ function heldValues(source) {
             stack.push(a);
           }
         }
+        stack.push(callee.expression);
+        if (returned || elements) elementsOf = callee.expression;
       }
     }
   }
   return held;
 }
 
+/** Whether an initializer gives nothing: none, `null` or `undefined`. */
+function isNothing(init) {
+  const e = bare(init);
+  return !e || e.kind === ts.SyntaxKind.NullKeyword || ts.isVoidExpression(e)
+    || (ts.isIdentifier(e) && e.text === "undefined");
+}
+
 /** Adds the bindings that hold one of `changed` (`const API = { cache }`
  * where `cache.push(1)` runs), at any distance: what is read through them
  * changes too (PR #132's security review). A binding of a primitive is
- * copied where it is named, not held (`let on = false; const O = { on }`).
- * Each initializer and function is read once and marks what it makes once,
+ * copied where it is named, not held (`let on = false; const O = { on }`):
+ * by what it starts with, and by the type written on it, if any. `let c =
+ * null` may hold a table later, and the checker infers a table's type from
+ * the assignments before it, n of them for each of n tables. Each
+ * initializer and function is read once and marks what it makes once,
  * however many names one pattern declares and however many changed bindings
  * it holds. */
 function changedHolders(changed) {
   const madeBy = new Map(); // initializer -> the bindings it makes
-  const names = new Map(); // binding -> its name where it is declared
+  const copied = new Set(); // bindings of a primitive
   for (const [decl, s] of stateIds) {
-    names.set(s.id, decl.name);
+    if (s.cls === PRIM && (decl.type ? primitiveTyped(decl.name) : !isNothing(s.init))) copied.add(s.id);
     if (!s.opaque || !s.init) continue;
     if (!madeBy.has(s.init)) madeBy.set(s.init, []);
     madeBy.get(s.init).push(s.id);
   }
-  const heldIn = new Map(); // binding or function -> what holds it
+  const heldIn = new Map(); // binding, function or initializer -> what holds it
   const sources = new Set(madeBy.keys());
   for (const source of sources) {
     for (const value of heldValues(source)) {
@@ -822,12 +838,11 @@ function changedHolders(changed) {
   const todo = [...changed];
   while (todo.length > 0) {
     const value = todo.pop();
-    if (!heldIn.has(value) || (names.has(value) && primitiveTyped(names.get(value)))) continue;
+    if (!heldIn.has(value) || copied.has(value)) continue;
     for (const source of heldIn.get(value)) {
       if (!sources.delete(source)) continue;
-      const holders = madeBy.get(source);
-      if (!holders) todo.push(source);
-      for (const id of holders ?? []) {
+      todo.push(source);
+      for (const id of madeBy.get(source) ?? []) {
         if (changed.has(id)) continue;
         changed.add(id);
         todo.push(id);
