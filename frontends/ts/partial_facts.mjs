@@ -949,6 +949,7 @@ function aliasText(init) {
  * counts as changing it. Once per declaration. */
 const initGlobalsMemo = new Map();
 const directInitMemo = new Map();
+const membersOfAnyKey = new Map(); // type -> what `x[k]` may read from it
 
 /** The globals `decl`'s initializer names itself and the module bindings
  * it reads, once per declaration. */
@@ -2628,7 +2629,7 @@ function standardArrayMember(decl) {
  * (`rows.reduce((x, y) => (x.length > y.length ? x : y))`). */
 function freshStandardResult(call) {
   const method = bare(call.expression);
-  const whole = declaredType(bare(method.expression));
+  const whole = declaredType(method.expression);
   if (whole && (whole.flags & ts.TypeFlags.Object) !== 0 && !checker.isArrayType(whole)) return false;
   if (primitiveTyped(method.expression)) return true;
   if (RETURNS_RECEIVER.has(method.name.text) || replacedArrayMethod(method.name.text)) return false;
@@ -2924,24 +2925,27 @@ function primitiveValue(e) {
   while (ts.isPropertyAccessExpression(root) || ts.isElementAccessExpression(root)) root = bare(root.expression);
   if (ts.isArrayLiteralExpression(root) || ts.isObjectLiteralExpression(root)) return false;
   const type = declaredType(e);
-  if (!type) return primitiveTyped(e);
+  return type ? primitiveType(type) : primitiveTyped(e);
+}
+function primitiveType(type) {
   return (type.isUnion() ? type.types : [type]).every((x) => (x.flags & PRIMITIVE_TYPES) !== 0);
 }
 /** The type a name, its members and what its methods give (`s`, `s.row`,
- * `s.rows[0]`, `s.at(0)`) are declared with; none for any other expression.
- * The type one has at its place is worked out from every statement before
- * it (16,000 locals each holding one `let` took 10 seconds, PR #133's
- * review). */
+ * `s.rows[0]`, `s.at(0)`) are declared with, from the type written in an
+ * assertion on the way (`(s as T).row`); none for any other expression. The
+ * type one has at its place is worked out from every statement before it
+ * (16,000 locals each holding one `let` took 10 seconds, PR #133's review). */
 function declaredType(e) {
   const steps = [];
   let root = e;
-  while (ts.isPropertyAccessExpression(root) || ts.isElementAccessExpression(root) || ts.isCallExpression(root)) {
-    steps.push(root);
-    root = bare(root.expression);
+  for (;;) {
+    if (ts.isPropertyAccessExpression(root) || ts.isElementAccessExpression(root) || ts.isCallExpression(root)) steps.push(root);
+    else if (bare(root) === root || (assertedType(root) && !ts.isConstTypeReference(assertedType(root)))) break;
+    root = root.expression;
   }
   try {
     const name = ts.isIdentifier(root) ? symbolAt(root) : undefined;
-    let type = name && checker.getTypeOfSymbol(name);
+    let type = assertedType(root) ? checker.getTypeFromTypeNode(assertedType(root)) : name && checker.getTypeOfSymbol(name);
     while (type && steps.length > 0 && (type.flags & ts.TypeFlags.Any) === 0) {
       const step = steps.pop();
       const owner = checker.getNonNullableType(type);
@@ -2949,18 +2953,38 @@ function declaredType(e) {
         const signatures = checker.getSignaturesOfType(owner, ts.SignatureKind.Call);
         type = signatures.length === 1 && !signatures[0].typeParameters
           ? checker.getReturnTypeOfSignature(signatures[0]) : undefined;
-        continue;
+      } else {
+        type = memberType(owner, keyOf(step));
       }
-      const key = keyOf(step);
-      const member = key === undefined ? undefined : checker.getPropertyOfType(owner, String(key));
-      type = member ? checker.getTypeOfSymbol(member)
-        : checker.getIndexTypeOfType(owner, ts.IndexKind.String) ?? checker.getIndexTypeOfType(owner, ts.IndexKind.Number);
     }
     return type;
   } catch (err) {
     if (err instanceof RangeError) return undefined;
     throw err;
   }
+}
+function assertedType(e) {
+  return ts.isAsExpression(e) || ts.isTypeAssertionExpression(e) ? e.type : undefined;
+}
+/** The type a member is declared with. A key that is not written out
+ * (`c[k]`) may read any named member besides what the index signatures give,
+ * so `{ [k: string]: string } & { row: Row }` gives `any` for it: judged by
+ * the signature alone, the `Row` counted as a string (PR #133's third
+ * review). */
+function memberType(owner, key) {
+  const member = key === undefined ? undefined : checker.getPropertyOfType(owner, String(key));
+  if (member) return checker.getTypeOfSymbol(member);
+  if (key === undefined && membersOfAnyKey.has(owner)) return membersOfAnyKey.get(owner);
+  const held = new Set(checker.getIndexInfosOfType(owner)
+    .filter((info) => typeof key !== "string" || (info.keyType.flags & ts.TypeFlags.Number) === 0).map((info) => info.type));
+  if (key === undefined && !checker.isArrayType(owner) && !checker.isTupleType(owner) && (owner.flags & PRIMITIVE_TYPES) === 0) {
+    if ((owner.flags & ts.TypeFlags.Instantiable) !== 0) held.add(checker.getAnyType());
+    for (const p of checker.getPropertiesOfType(owner)) held.add(checker.getTypeOfSymbol(p));
+  }
+  const types = [...held];
+  const type = types.length < 2 || types.every(primitiveType) ? types[0] : checker.getAnyType();
+  if (key === undefined) membersOfAnyKey.set(owner, type);
+  return type;
 }
 
 /** Where V8's coverage starts a function: its `function` (or `async`)

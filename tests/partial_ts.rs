@@ -4007,7 +4007,7 @@ export function appended(ks: string[], m: Rows): void { const p = ks.map((k) => 
 export function replaced(ks: string[], m: Rows): void { const p = ks.map((k) => [{ n: 0, xs: [] } as Row].with(0, m[k])); p[0][0].n = 1; }
 export function filled(ks: string[], m: Rows): void { const p = ks.map((k) => new Array<Row>(1).fill(m[k])); p[0][0].n = 1; }
 export function wrapped(ks: string[], m: Rows): void { const p = ks.map((k) => [{ k }].map((x) => m[x.k])); p[0][0].n = 1; }
-export function pushed(ks: string[], m: Rows): void { const p = ks.map((k) => [[] as Row[]].filter((o) => o.push(m[k]))[0]); p[0].n = 1; }
+export function pushed(ks: string[], m: Rows): void { const p = ks.map((k) => [[] as Row[]].filter((o) => o.push(m[k]))[0]); p[0][0].n = 1; }
 export function walked(ks: string[], root: any): void { const p = ks.map((k) => k.split(".").reduce((o, j) => o[j], root)); p[0].n = 1; }
 export function handed(ks: string[], m: Rows): void { withMap(m, (mm) => { const rows = ks.map((k) => mm[k]); rows[0].n = 1; }); }
 export function pairs(ks: string[]): unknown { const g = ks.map((k): [string, number[]] => [k, []]); g[0][1].push(1); return g; }
@@ -4030,6 +4030,47 @@ export function onlyRead(ks: string[], m: Rows): number { const rows = ks.map((k
             "pairs" | "objects" | "sets" | "arrays" => &[],
             "elementInPlace" | "onlyRead" | "lookup" | "withMap" => &[],
             _ => &["m"],
+        };
+        assert_eq!(*params, expected, "{f}");
+    }
+}
+
+/// A held value is no object only when all its declaration lets it be is a
+/// primitive (PR #133's third review): a key that is not written out may
+/// read a named member next to an index signature of strings, and an
+/// assertion gives the type written in it.
+#[test]
+fn ts_facts_judge_held_members_by_all_a_key_may_read() {
+    let lib = r#"type Row = { n: number; xs: number[] };
+type Mixed = { [k: string]: string } & { row: Row };
+interface Tagged extends Array<string> { meta: Row }
+interface Num { [i: number]: string; row: Row }
+declare const TAG: unique symbol;
+type Marked = { [k: string]: string; [TAG]: Row };
+export function mixed(ks: "row"[], c: Mixed): void { const p = ks.map((k) => ({ k, v: c[k] })); p[0].v.n = 1; }
+export function extended(ks: "meta"[], c: Tagged): void { const p = ks.map((k) => ({ k, v: c[k] })); p[0].v.n = 1; }
+export function numbered(ks: "row"[], c: Num): void { const p = ks.map((k) => ({ k, v: c[k] })); p[0].v.n = 1; }
+export function constantKey(ks: string[], c: Mixed): void { const f = "row" as const; const p = ks.map((k) => ({ k, v: c[f] })); p[0].v.n = 1; }
+export function symbolKey(ks: string[], c: Marked): void { const p = ks.map((k) => ({ k, v: c[TAG] })); p[0].v.n = 1; }
+export function castMember(ks: string[], c: string[]): void { const p = ks.map((k) => ({ k, v: (c as any).meta })); p[0].v.n = 1; }
+export function castElement(ks: string[], c: Record<string, string>): void { const p = ks.map((k) => ({ k, v: (c as any)[k] })); p[0].v.n = 1; }
+export function castTagged(ks: string[], c: string[]): void { const p = ks.map((k) => ({ k, v: (c as Tagged).meta })); p[0].v.n = 1; }
+export function anyKeyOf<T extends { a: string }>(ks: (keyof T)[], c: T): void { const p = ks.map((k) => ({ k, v: c[k] })); (p[0].v as any).n = 1; }
+export function inArray(k: "row", c: Mixed): void { const h = [c[k]]; h[0].n = 1; }
+export function strings(ks: string[], c: Record<string, string>): unknown { const p = ks.map((k) => ({ k, v: c[k] })); p[0].v = "x"; return p; }
+export function items(ks: number[], c: string[]): unknown { const p = ks.map((k) => ({ k, v: c[k] })); p[0].v = "x"; return p; }
+export function named(ks: ("a" | "b")[], c: { a: string; b: number }): unknown { const p = ks.map((k) => ({ k, v: c[k] })); p[0].v = "x"; return p; }
+export function castReduce(c: Iterable<number>): unknown { const o = (c as number[]).reduce((o, v) => [...o, v], [] as number[]); o.push(1); return o; }
+export function heldRow(ks: string[], c: Record<string, Row>): unknown { const p = ks.map((k) => ({ k, v: c[k] })); p[0].v = { n: 1, xs: [] }; return p; }
+"#;
+    let params = params_changed(&[("lib.ts", lib)], "held members");
+    assert_eq!(params.len(), 15);
+    for (f, params) in &params {
+        let expected: &[&str] = match f.strip_prefix("lib.ts:").unwrap() {
+            "strings" | "items" | "named" | "castReduce" => &[],
+            // The key of a type parameter: not followed.
+            "anyKeyOf" => &["ks"],
+            _ => &["c"],
         };
         assert_eq!(*params, expected, "{f}");
     }
