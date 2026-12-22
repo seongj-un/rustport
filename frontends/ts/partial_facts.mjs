@@ -2449,6 +2449,10 @@ process.stdout.write(JSON.stringify({
     modules: files,
     runs_at_import: runsAt,
     functions: out,
+    // Python's table of what class bodies hold (`Facts::class_values` in
+    // src/partial/mod.rs): nothing is judged by it here, but facts without
+    // it are refused.
+    class_values: {},
     errors,
   },
   node: process.versions.node,

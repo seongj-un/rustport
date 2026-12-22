@@ -41,7 +41,8 @@ pub const SUGGEST_FILE: &str = "rustport-suggest.json";
 /// `compare --partial`'s report, in the partial folder.
 pub const REPORT_FILE: &str = "rustport-partial-report.json";
 
-/// What `partial_facts.py` says about a project.
+/// What `partial_facts.py` (and, in the same shape, `partial_facts.mjs`)
+/// says about a project.
 #[derive(Debug, Clone, Deserialize)]
 pub struct Facts {
     pub python: String,
@@ -64,7 +65,7 @@ pub struct Facts {
     /// id: once for the class, its methods name it
     /// ([`FunctionFacts::class_values`]; issue #108). Facts without the
     /// table are of another version and are refused: read as empty, every
-    /// such class would hold nothing.
+    /// such class would hold nothing. TypeScript's is always empty.
     pub class_values: BTreeMap<String, ClassValues>,
     pub errors: Vec<String>,
 }
