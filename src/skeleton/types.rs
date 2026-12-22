@@ -707,7 +707,7 @@ impl<'t, 'p> Pass<'t, 'p> {
         let refused = |reason: String| {
             (
                 DeclKind::Alias,
-                Err(format!("타입 {}: {reason}", alias.name)),
+                Err(on_the_way(&format!("타입 {}", alias.name), &reason)),
             )
         };
         // An object type, or an intersection of object types, is a struct.
@@ -930,7 +930,7 @@ impl<'t, 'p> Pass<'t, 'p> {
             let ty = self
                 .value(&f.ty, file, module, &hint)
                 .await
-                .map_err(|reason| format!("필드 {}: {reason}", f.name))?;
+                .map_err(|reason| on_the_way(&format!("필드 {}", f.name), &reason))?;
             let (ty, skip_none) = match ty {
                 RTy::Option(inner, skip) => {
                     (RTy::Option(inner, skip || f.optional), skip || f.optional)
@@ -1647,6 +1647,26 @@ impl<'t, 'p> Pass<'t, 'p> {
         self.t().anon.insert(key, ty.clone());
         Ok(ty)
     }
+}
+
+/// `step: reason`: why a declaration or a field was refused, the reason
+/// of the type it holds with its own name in front. A chain of refused
+/// types adds a step per type and every type keeps its own reason, so
+/// whole reasons took the square of a chain's length (review of PR
+/// #122). Of a way longer than 2000 bytes the middle is left out: the
+/// step, `...` and the last 500 bytes, where the type that could not be
+/// moved is named.
+fn on_the_way(step: &str, reason: &str) -> String {
+    const MOST: usize = 2000;
+    if step.len() + reason.len() <= MOST {
+        return format!("{step}: {reason}");
+    }
+    let mut from = reason.len().saturating_sub(MOST / 4);
+    while !reason.is_char_boundary(from) {
+        from += 1;
+    }
+    let head: String = step.chars().take(100).collect();
+    format!("{head}: ... {}", &reason[from..])
 }
 
 /// A Python class attribute with a literal value as an associated
