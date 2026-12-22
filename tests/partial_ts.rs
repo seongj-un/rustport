@@ -1373,9 +1373,15 @@ fn ts_facts_change_a_table_with_the_module_state_it_holds() {
         r#"import { shared } from "./other.ts";
 const cache: number[] = [];
 let level = [0];
+let on = false;
 const FIXED = [1, 2];
+function make() { return { cache }; }
+const again = () => { if (level.length > 5) { return null; } return [make()]; };
+function row(n: number) { return { n, cache }; }
+function plain() { const size = () => { return cache; }; size(); return { rows: [1] }; }
 export function add(n: number): void { cache.push(n); }
 export function raise(): void { level = [level[0] + 1]; }
+export function flip(): void { on = !on; }
 "#,
     );
     let changing = [
@@ -1390,12 +1396,30 @@ export function raise(): void { level = [level[0] + 1]; }
         ("LEVEL", "{ level }"),
         ("SHARED", "{ shared }"),
         ("HOLDER", "{ SHORT }"),
+        ("MADE", "make()"),
+        ("MADETWICE", "{ rows: again() }"),
+        ("FROM", "Array.from([{ cache }])"),
+        ("MAPPED", "FIXED.map((n) => ({ n, cache }))"),
+        ("BYNAME", "[1, 2].map(row)"),
+        (
+            "PAIRS",
+            "new Map(FIXED.map((n) => [n, { cache }] as const))",
+        ),
+        ("FOUND", "LIST.find((x) => x.length > 5)"),
+        ("GOT", "MAP.get(1)"),
+        ("COPIED", "[{ cache }].slice()"),
+        ("JOINED", "[{ rows: FIXED }].concat([{ rows: cache }])"),
     ];
     let fixed = [
         ("TABLE", "{ FIXED }"),
         ("COUNT", "{ n: 2 * FIXED.length }"),
         ("LATER", "{ size: () => cache.length }"),
         ("NAMES", "{ cache: 1, level: \"x\" }"),
+        ("FLAG", "{ on }"),
+        ("CLONE", "structuredClone({ cache })"),
+        ("PLAIN", "plain()"),
+        ("ROWS", "FIXED.map((n) => ({ n }))"),
+        ("HAS", "{ some: LIST.some((x) => x === cache) }"),
     ];
     for (name, value) in changing.iter().chain(&fixed) {
         lib.push_str(&format!(

@@ -647,14 +647,35 @@ function wholesaleStates(changed) {
   }
 }
 
-/** The module bindings whose value `init` makes part of its own: in a
- * literal, behind a member read, as either side of an operator, and handed
- * to a standard function or constructor that keeps its arguments. */
-function heldStates(init) {
+/** The expressions `fn` hands back: its returns, not those of the functions
+ * inside it. */
+function returnedExpressions(fn) {
+  if (!fn.body) return [];
+  if (!ts.isBlock(fn.body)) return [fn.body];
+  const found = [];
+  const walk = (n) => {
+    if (isFunctionLike(n) || ts.isClassDeclaration(n) || ts.isClassExpression(n)) return;
+    if (ts.isReturnStatement(n) && n.expression) found.push(n.expression);
+    else ts.forEachChild(n, walk);
+  };
+  ts.forEachChild(fn.body, walk);
+  return found;
+}
+
+/** What `source` (an initializer, or a function for what it hands back)
+ * makes part of its value: module bindings by id, and the project functions
+ * it calls for a part, as nodes. It follows what `classOf` does: a
+ * literal's members, a member read, either side of an operator, the
+ * arguments a standard function or constructor keeps, what a container
+ * method hands on of its receiver, and what a callback returns (`map`; not
+ * the parts of the receiver it is handed). */
+function heldValues(source) {
   const held = new Set();
-  const stack = [init];
+  const stack = isFunctionLike(source) ? returnedExpressions(source) : [source];
   while (stack.length > 0) {
-    const e = bare(stack.pop());
+    let e = stack.pop();
+    if (ts.isSpreadElement(e)) e = e.expression;
+    e = bare(e);
     if (!e || isPrimitiveLiteral(e) || makesPrimitive(e)) continue;
     if (ts.isIdentifier(e)) {
       const k = kindOf(e);
@@ -666,15 +687,38 @@ function heldStates(init) {
         else if (ts.isSpreadAssignment(p)) stack.push(p.expression);
       }
     } else if (ts.isArrayLiteralExpression(e)) {
-      for (const x of e.elements) stack.push(ts.isSpreadElement(x) ? x.expression : x);
+      for (const x of e.elements) stack.push(x);
     } else if (ts.isPropertyAccessExpression(e) || ts.isElementAccessExpression(e)) {
       stack.push(e.expression);
     } else if (ts.isConditionalExpression(e)) {
       stack.push(e.whenTrue, e.whenFalse);
     } else if (ts.isBinaryExpression(e)) {
       stack.push(e.left, e.right);
-    } else if (ts.isNewExpression(e) || (ts.isCallExpression(e) && KEEPING_CALLS.has(globalCallee(e.expression)))) {
-      for (const a of e.arguments ?? []) stack.push(ts.isSpreadElement(a) ? a.expression : a);
+    } else if (ts.isNewExpression(e)) {
+      for (const a of e.arguments ?? []) stack.push(a);
+    } else if (ts.isCallExpression(e)) {
+      const callee = bare(e.expression);
+      const name = globalCallee(callee);
+      const called = (f) => {
+        const fn = ts.isIdentifier(f) && kindOf(f).kind === "function" ? functionNode(f) : undefined;
+        if (fn) held.add(fn);
+        return fn !== undefined;
+      };
+      if (name === "structuredClone") continue; // shares nothing with its argument
+      if (KEEPING_CALLS.has(name) || name === "Array.from") {
+        for (const a of e.arguments) stack.push(a);
+      } else if (!called(callee) && containerMethod(callee) && !PRIMITIVE_METHODS.has(callee.name.text)) {
+        const returned = RESULT_FROM_CALLBACK.has(callee.name.text);
+        if (!returned) stack.push(callee.expression);
+        for (const a of e.arguments) {
+          const f = bare(a);
+          if (isFunctionLike(f)) {
+            if (returned) for (const r of returnedExpressions(f)) stack.push(r);
+          } else if (!returned || !called(f)) {
+            stack.push(a);
+          }
+        }
+      }
     }
   }
   return held;
@@ -682,33 +726,43 @@ function heldStates(init) {
 
 /** Adds the bindings that hold one of `changed` (`const API = { cache }`
  * where `cache.push(1)` runs), at any distance: what is read through them
- * changes too (PR #132's security review). The names one pattern declares
- * share its initializer, which is read once. */
+ * changes too (PR #132's security review). A binding of a primitive is
+ * copied where it is named, not held (`let on = false; const O = { on }`).
+ * Each initializer and function is read once and marks what it makes once,
+ * however many names one pattern declares and however many changed bindings
+ * it holds. */
 function changedHolders(changed) {
   const madeBy = new Map(); // initializer -> the bindings it makes
-  for (const s of stateIds.values()) {
+  const names = new Map(); // binding -> its name where it is declared
+  for (const [decl, s] of stateIds) {
+    names.set(s.id, decl.name);
     if (!s.opaque || !s.init) continue;
     if (!madeBy.has(s.init)) madeBy.set(s.init, []);
     madeBy.get(s.init).push(s.id);
   }
-  const heldIn = new Map(); // binding -> the initializers holding it
-  for (const init of madeBy.keys()) {
-    for (const id of heldStates(init)) {
-      if (!heldIn.has(id)) heldIn.set(id, []);
-      heldIn.get(id).push(init);
+  const heldIn = new Map(); // binding or function -> what holds it
+  const sources = new Set(madeBy.keys());
+  for (const source of sources) {
+    for (const value of heldValues(source)) {
+      if (!heldIn.has(value)) heldIn.set(value, []);
+      heldIn.get(value).push(source);
+      if (typeof value !== "string") sources.add(value);
     }
   }
   const todo = [...changed];
   while (todo.length > 0) {
-    const id = todo.pop();
-    for (const init of heldIn.get(id) ?? []) {
-      for (const holder of madeBy.get(init)) {
-        if (changed.has(holder)) continue;
-        changed.add(holder);
-        todo.push(holder);
+    const value = todo.pop();
+    if (!heldIn.has(value) || (names.has(value) && primitiveTyped(names.get(value)))) continue;
+    for (const source of heldIn.get(value)) {
+      if (!sources.delete(source)) continue;
+      const holders = madeBy.get(source);
+      if (!holders) todo.push(source);
+      for (const id of holders ?? []) {
+        if (changed.has(id)) continue;
+        changed.add(id);
+        todo.push(id);
       }
     }
-    heldIn.delete(id);
   }
 }
 
