@@ -502,9 +502,20 @@ function bindingNames(pattern) {
 
 // ------------------------------------------------------------ resolving names
 
+/** The symbol at an identifier. The name in `{ rows }` is a property and a
+ * use of the variable `rows` at once, and the checker gives the property
+ * there: the variable is the one that is read (`{ rows: rows }`), or
+ * written where the literal is a pattern (`({ rows } = o)`). */
+function symbolAt(identifier) {
+  const p = identifier.parent;
+  return p && ts.isShorthandPropertyAssignment(p) && p.name === identifier
+    ? checker.getShorthandAssignmentValueSymbol(p)
+    : checker.getSymbolAtLocation(identifier);
+}
+
 /** The symbol an identifier stands for, imports followed to what they name. */
 function resolved(identifier) {
-  let symbol = checker.getSymbolAtLocation(identifier);
+  let symbol = symbolAt(identifier);
   if (symbol && symbol.flags & ts.SymbolFlags.Alias) {
     try {
       symbol = checker.getAliasedSymbol(symbol);
@@ -517,7 +528,7 @@ function resolved(identifier) {
 
 /** The outside module an imported name comes from (`fs` for `node:fs`), or undefined. */
 function importedModule(identifier) {
-  const symbol = checker.getSymbolAtLocation(identifier);
+  const symbol = symbolAt(identifier);
   if (!symbol || !(symbol.flags & ts.SymbolFlags.Alias)) return undefined;
   let decl = symbol.declarations?.[0];
   while (decl && !ts.isImportDeclaration(decl) && !ts.isImportEqualsDeclaration(decl)) decl = decl.parent;
