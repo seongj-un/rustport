@@ -2740,9 +2740,38 @@ fn the_reference_partial_conversion_passes_every_case() {
     assert_eq!(tree(&dupfind()), before, "a run changed the sample");
 }
 
+/// The facts of the project in `dirs[1]`, four times the size of the one in
+/// `dirs[0]`, must be read in less than four times as long plus a second.
+/// `took` holds the fastest read of each so far. Past the bound both are
+/// read again, up to four times, and the fastest counts: a CI runner has
+/// timed 3.47 s and 15.50 s (issue #123), and a slower rule stays past the
+/// bound however often it is read (PR #90's frontend before `gc.freeze()`
+/// takes 5.1 to 6.1 times as long, which a wider bound would let through).
+fn assert_in_proportion(dirs: &[tempfile::TempDir], mut took: Vec<f64>) {
+    let within = |took: &[f64]| took[1] < 4.0 * took[0] + 1.0;
+    for _ in 0..4 {
+        if within(&took) {
+            break;
+        }
+        for (dir, fastest) in dirs.iter().zip(&mut took) {
+            let started = Instant::now();
+            let facts = rustport::partial::read_facts(&dir.path().join("src"));
+            assert!(facts.is_ok(), "{:?}", facts.err());
+            *fastest = fastest.min(started.elapsed().as_secs_f64());
+        }
+    }
+    assert!(
+        within(&took),
+        "n=2000 {:.2}s, n=8000 {:.2}s",
+        took[0],
+        took[1]
+    );
+}
+
 /// The classes and methods `partial_facts.py` reads for 5A-py2, on worst
 /// shapes of 2000 and 8000 (n=8000 must take less than four times n=2000
-/// plus a second): a chain of dataclasses each calling the previous one's
+/// plus a second, `assert_in_proportion`; quadratic work takes sixteen
+/// times as long): a chain of dataclasses each calling the previous one's
 /// method through a field, a method name 2000 classes define and 2000
 /// functions call, a dataclass of 2000 fields each of another class (the
 /// classes near it are cut at 64, so its users' methods are not known),
@@ -2750,6 +2779,7 @@ fn the_reference_partial_conversion_passes_every_case() {
 #[test]
 fn facts_read_records_and_methods_of_2000_in_time() {
     let mut took = Vec::new();
+    let mut dirs = Vec::new();
     for n in [2000usize, 8000] {
         let dir = tempfile::tempdir().unwrap();
         let src = dir.path().join("src");
@@ -2873,13 +2903,9 @@ fn facts_read_records_and_methods_of_2000_in_time() {
             assert!(total.reads_changing_state.contains(&last));
         }
         took.push(fastest);
+        dirs.push(dir);
     }
-    assert!(
-        took[1] < 4.0 * took[0] + 1.0,
-        "n=2000 {:.2}s, n=8000 {:.2}s",
-        took[0],
-        took[1]
-    );
+    assert_in_proportion(&dirs, took);
 }
 
 /// The builtin values and field chains of issue #96, n = 2000 and 8000
@@ -2889,11 +2915,11 @@ fn facts_read_records_and_methods_of_2000_in_time() {
 /// each a list it appends to; n dataclasses whose method calls a method
 /// three fields down (`self.nxt.nxt.nxt.v()`). A thousand a file. Apart
 /// from `facts_read_records_and_methods_of_2000_in_time`: in one test the
-/// base doubled to 7.5 s and the second the bound allows was within the
-/// server's noise (4.2 times once, 3.8 to 3.9 alone).
+/// base doubled to 7.5 s.
 #[test]
 fn facts_read_builtin_values_and_field_chains_of_2000_in_time() {
     let mut took = Vec::new();
+    let mut dirs = Vec::new();
     for n in [2000usize, 8000] {
         let dir = tempfile::tempdir().unwrap();
         let src = dir.path().join("src");
@@ -2966,13 +2992,9 @@ fn facts_read_builtin_values_and_field_chains_of_2000_in_time() {
             fastest = fastest.min(elapsed.as_secs_f64());
         }
         took.push(fastest);
+        dirs.push(dir);
     }
-    assert!(
-        took[1] < 4.0 * took[0] + 1.0,
-        "n=2000 {:.2}s, n=8000 {:.2}s",
-        took[0],
-        took[1]
-    );
+    assert_in_proportion(&dirs, took);
 }
 
 /// Class attributes changed through a local holding a class and through
@@ -2985,6 +3007,7 @@ fn facts_read_builtin_values_and_field_chains_of_2000_in_time() {
 #[test]
 fn facts_follow_class_aliases_of_2000_in_time() {
     let mut took = Vec::new();
+    let mut dirs = Vec::new();
     for n in [2000usize, 8000] {
         let dir = tempfile::tempdir().unwrap();
         let src = dir.path().join("src");
@@ -3036,13 +3059,9 @@ fn facts_follow_class_aliases_of_2000_in_time() {
             fastest = fastest.min(elapsed.as_secs_f64());
         }
         took.push(fastest);
+        dirs.push(dir);
     }
-    assert!(
-        took[1] < 4.0 * took[0] + 1.0,
-        "n=2000 {:.2}s, n=8000 {:.2}s",
-        took[0],
-        took[1]
-    );
+    assert_in_proportion(&dirs, took);
 }
 
 /// The facts of review round 2 of PR #97 on worst shapes, n = 2000 and
