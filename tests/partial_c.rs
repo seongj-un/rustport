@@ -2050,6 +2050,2763 @@ fn a_c_pointer_whose_address_is_taken_gives_no_evidence() {
     }
 }
 
+/// What `out` and `stay` expect of the functions of `file` and the report
+/// does not show, each with its entry: every function of `out` has a
+/// `boundary` reason holding its text, and none of `stay` any reason.
+fn not_as_expected(report: &Value, file: &str, out: &[(&str, &str)], stay: &[&str]) -> Vec<String> {
+    let mut wrong = Vec::new();
+    for (name, text) in out {
+        let id = format!("{file}:{name}");
+        if !reason_with(report, &id, "boundary", text) {
+            wrong.push(format!("{name} crosses: {}", entry(report, &id)));
+        }
+    }
+    for name in stay {
+        let e = entry(report, &format!("{file}:{name}"));
+        if e["reasons"] != json!([]) {
+            wrong.push(format!("{name} stays in C: {e}"));
+        }
+    }
+    wrong
+}
+
+const CHAIN_H: &str = r#"#ifndef CHAIN_H
+#define CHAIN_H
+#include <stddef.h>
+int kept_for(const char *s, int c);
+int kept_while(const char *s, int c);
+size_t chain_three(const char *s);
+size_t chain_size(const char *s);
+size_t chain_unknown(const char *s, int from);
+size_t chain_narrow(const char *s);
+size_t chain_wrap(const char *s, int from);
+size_t chain_signed(const char *s, size_t from);
+#endif
+"#;
+
+/// An index started by an assignment in a chain (K&R's `squeeze` starts
+/// `i = j = 0`), and chains whose value may be negative at the index.
+const CHAIN_C: &str = r#"#include "chain.h"
+
+int kept_for(const char *s, int c)
+{
+    int i, j;
+    for (i = j = 0; s[i] != '\0'; i++)
+        if (s[i] != c)
+            j++;
+    return j;
+}
+
+int kept_while(const char *s, int c)
+{
+    int i, j;
+    i = j = 0;
+    while (s[i]) {
+        if (s[i] != c)
+            j++;
+        i++;
+    }
+    return j;
+}
+
+size_t chain_three(const char *s)
+{
+    int i, j, k;
+    for (i = j = k = 0; s[i]; i++)
+        k += j;
+    return (size_t)(i + k);
+}
+
+size_t chain_size(const char *s)
+{
+    size_t i;
+    unsigned j;
+    i = j = 0;
+    while (s[i])
+        i++;
+    return i + j;
+}
+
+size_t chain_unknown(const char *s, int from)
+{
+    int i, j;
+    size_t k = 0;
+    for (i = j = from; s[i]; i++)
+        k++;
+    return k + (size_t)j;
+}
+
+size_t chain_narrow(const char *s)
+{
+    int i;
+    signed char c;
+    size_t k = 0;
+    for (i = c = 200; s[i]; i++)
+        k++;
+    return k + (size_t)c;
+}
+
+size_t chain_wrap(const char *s, int from)
+{
+    size_t i;
+    unsigned u;
+    size_t k = 0;
+    for (i = u = from; s[i]; i++)
+        k++;
+    return k + u;
+}
+
+size_t chain_signed(const char *s, size_t from)
+{
+    size_t i;
+    int j;
+    size_t k = 0;
+    for (i = j = from; s[i]; i++)
+        k++;
+    return k + (size_t)j;
+}
+"#;
+
+/// `chain_narrow` starts before its pointer whatever it is given: never
+/// called.
+const CHAIN_MAIN: &str = r#"#include <stdio.h>
+#include "chain.h"
+
+static int never;
+
+int main(void)
+{
+    const char text[] = "a-b-c";
+    printf("%d %d %zu %zu\n", kept_for(text, '-'), kept_while(text, '-'), chain_three(text), chain_size(text));
+    printf("%zu %zu %zu %zu\n", chain_unknown(text, 1), never ? chain_narrow(text) : 0, chain_wrap(text, 2), chain_signed(text, 3));
+    return 0;
+}
+"#;
+
+/// The value of an assignment is the value it stores (issue #121, the
+/// code review of PR #119): `for (i = j = 0; s[i]; i++)` and `i = j = 0;`
+/// before a `while` start the index at zero as `i = 0` does, so the loop
+/// is a string's. The chain is read as the casts on the way are: one
+/// that stores a value that may be negative (`i = j = from`), narrows a
+/// literal (`i = c = 200` through a `signed char`) or changes the sign on
+/// the way (`size_t i = u = from` for an `int from`, `i = j = from` for a
+/// `size_t from` through an `int`) is no start.
+#[test]
+fn a_c_index_started_by_an_assignment_chain_is_a_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = probe_sample(
+        dir.path(),
+        "chain",
+        &[
+            ("chain.h", CHAIN_H),
+            ("chain.c", CHAIN_C),
+            ("main.c", CHAIN_MAIN),
+        ],
+    );
+    let report = suggest(&sample, dir.path());
+    let wrong = not_as_expected(
+        &report,
+        "chain.c",
+        &[
+            ("chain_unknown", "char 포인터"),
+            ("chain_narrow", "char 포인터"),
+            ("chain_wrap", "char 포인터"),
+            ("chain_signed", "char 포인터"),
+        ],
+        &["kept_for", "kept_while", "chain_three", "chain_size"],
+    );
+    assert!(
+        wrong.is_empty(),
+        "{} not as expected:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+    let out = rustport().arg("record").arg(&sample).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    refused(&sample, dir.path(), "chain.c:chain_wrap", "char 포인터");
+}
+
+const WAY_H: &str = r#"#ifndef WAY_H
+#define WAY_H
+#include <stddef.h>
+size_t bit_for(const char *s);
+size_t bit_before(const char *s);
+size_t bit_add(const char *s);
+size_t bit_pointer(const char *s, int turn);
+size_t enum_for(const char *s);
+size_t enum_cast(const char *s);
+size_t field_one(const char *s);
+size_t float_one(const char *s);
+size_t bit_zero(const char *s);
+size_t enum_zero(const char *s);
+size_t field_zero(const char *s, int *seen);
+size_t float_zero(const char *s);
+size_t plain_zero(const char *s);
+size_t plain_one(const char *s);
+size_t long_way(const char *s);
+size_t size_way(const char *s);
+size_t uchar_way(const char *s);
+#endif
+"#;
+
+/// Chains through a store that may keep less than the value: a bit field
+/// (`int on : 1` holds 1 as -1), an enum of one byte, a bit-precise
+/// integer. clang writes the type of the first as `int`. gcc reads
+/// `_BitInt` from version 14 on, so only clang is shown those three.
+const WAY_C: &str = r#"#include "way.h"
+
+struct bits {
+    int on : 1;
+    int low : 4;
+    int seen;
+};
+
+enum __attribute__((packed)) tiny { TINY_NEG = -1, TINY_ZERO = 0 };
+
+enum mode { MODE_OFF, MODE_ON };
+
+size_t bit_for(const char *s)
+{
+    struct bits f = {0};
+    int i;
+    size_t k = 0;
+    for (i = f.on = 1; s[i]; i++)
+        k++;
+    return k + (size_t)f.seen;
+}
+
+size_t bit_before(const char *s)
+{
+    struct bits f = {0};
+    int i;
+    i = f.low = 9;
+    while (s[i])
+        i++;
+    i--;
+    return (size_t)(i + f.seen);
+}
+
+size_t bit_add(const char *s)
+{
+    struct bits f = {0};
+    int i = 0;
+    i += f.on = 1;
+    while (s[i])
+        i++;
+    return (size_t)(i + f.seen);
+}
+
+size_t bit_pointer(const char *s, int turn)
+{
+    struct bits two[2] = {{0}, {0}}, *f = &two[turn & 1];
+    size_t i, k = 0;
+    for (i = f->on = 1; s[i]; i++)
+        k++;
+    return k;
+}
+
+size_t enum_for(const char *s)
+{
+    enum tiny e;
+    int i;
+    size_t k = 0;
+    for (i = e = 200; s[i]; i++)
+        k++;
+    return k + (size_t)(e == TINY_ZERO);
+}
+
+size_t enum_cast(const char *s)
+{
+    int i;
+    size_t k = 0;
+    for (i = (enum tiny)200; s[i]; i++)
+        k++;
+    return k;
+}
+
+size_t field_one(const char *s)
+{
+    struct bits f = {0};
+    int i;
+    for (i = f.seen = 1; s[i]; i++)
+        f.seen++;
+    return (size_t)f.seen;
+}
+
+size_t float_one(const char *s)
+{
+    float x;
+    int i;
+    for (i = x = 1; s[i]; i++)
+        x += 1;
+    return (size_t)x;
+}
+
+size_t bit_zero(const char *s)
+{
+    struct bits f = {0};
+    int i;
+    size_t k = 0;
+    for (i = f.on = 0; s[i]; i++)
+        k++;
+    return k + (size_t)f.seen;
+}
+
+size_t enum_zero(const char *s)
+{
+    enum mode m;
+    int i;
+    for (i = m = 0; s[i]; i++)
+        if (s[i] == ' ')
+            m = MODE_ON;
+    return (size_t)(m == MODE_OFF);
+}
+
+size_t field_zero(const char *s, int *seen)
+{
+    int i;
+    i = *seen = 0;
+    while (s[i])
+        i++;
+    i--;
+    return (size_t)i;
+}
+
+size_t float_zero(const char *s)
+{
+    double x;
+    int i;
+    for (i = x = 0; s[i]; i++)
+        x += 0.5;
+    return (size_t)x;
+}
+
+size_t plain_zero(const char *s)
+{
+    int i, j;
+    i = j = 0;
+    while (s[i])
+        i++;
+    i--;
+    return (size_t)(i + j);
+}
+
+size_t plain_one(const char *s)
+{
+    int i, j;
+    i = j = 1;
+    while (s[i])
+        i++;
+    i--;
+    return (size_t)(i + j);
+}
+
+size_t long_way(const char *s)
+{
+    int i;
+    long j;
+    for (i = j = 150; s[i]; i++)
+        j++;
+    return (size_t)j;
+}
+
+size_t size_way(const char *s)
+{
+    size_t i, j;
+    for (i = j = 150; s[i]; i++)
+        j++;
+    return j;
+}
+
+size_t uchar_way(const char *s)
+{
+    int i;
+    unsigned char c;
+    for (i = c = 100; s[i]; i++)
+        c++;
+    return c;
+}
+
+#ifdef __clang__
+size_t bitint_way(const char *s)
+{
+    _BitInt(4) b;
+    int i;
+    size_t k = 0;
+    for (i = b = 15; s[i]; i++)
+        k++;
+    return k + (size_t)(b == 0);
+}
+
+size_t bitint_cast(const char *s)
+{
+    int i;
+    size_t k = 0;
+    for (i = (_BitInt(4))15; s[i]; i++)
+        k++;
+    return k;
+}
+
+size_t bitint_zero(const char *s)
+{
+    _BitInt(4) b;
+    int i;
+    size_t k = 0;
+    for (i = b = 0; s[i]; i++)
+        k++;
+    return k + (size_t)(b == 0);
+}
+#endif
+"#;
+
+/// The text lies in the middle of its line: a start before it (-1, -7,
+/// -56) and one of 200 after it stay inside.
+const WAY_MAIN: &str = r#"#include <stdio.h>
+#include <string.h>
+#include "way.h"
+
+int main(void)
+{
+    char line[400];
+    int seen = 0;
+    memset(line, 'x', sizeof line);
+    line[sizeof line - 1] = '\0';
+    const char *text = line + 100;
+    printf("%zu %zu %zu %zu\n", bit_for(text), bit_before(text), bit_add(text), bit_pointer(text, 1));
+    printf("%zu %zu %zu %zu\n", enum_for(text), enum_cast(text), field_one(text), float_one(text));
+    printf("%zu %zu %zu %zu %zu\n", bit_zero(text), enum_zero(text), field_zero(text, &seen), float_zero(text), plain_zero(text));
+    printf("%zu %zu %zu %zu\n", plain_one(text), long_way(text), size_way(text), uchar_way(text));
+    return 0;
+}
+"#;
+
+/// A literal other than 0 is what the index starts at only when every
+/// store on the way keeps it (both reviews of PR #127): `i = f.on = 1`
+/// for an `int on : 1` starts at -1, `i = f.low = 9` for four bits at -7,
+/// `i = e = 200` through an enum of one byte at -56, `i = b = 15` through
+/// a `_BitInt(4)` at -1, the same behind a cast, in the statement before
+/// the loop and added by `+=`. So it counts through plain variables of
+/// the integer types the code knows only: through a field of any width
+/// (clang shows no width at its use), an element, `*p`, an enum or a
+/// `float` it does not, right or not (`field_one`, `float_one`). A 0
+/// stays 0 whatever it is stored to.
+#[test]
+fn a_c_literal_counts_only_through_stores_that_keep_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = probe_sample(
+        dir.path(),
+        "way",
+        &[("way.h", WAY_H), ("way.c", WAY_C), ("main.c", WAY_MAIN)],
+    );
+    let report = suggest(&sample, dir.path());
+    let wrong = not_as_expected(
+        &report,
+        "way.c",
+        &[
+            ("bit_for", "char 포인터"),
+            ("bit_before", "char 포인터"),
+            ("bit_add", "char 포인터"),
+            ("bit_pointer", "char 포인터"),
+            ("enum_for", "char 포인터"),
+            ("enum_cast", "char 포인터"),
+            ("bitint_way", "char 포인터"),
+            ("bitint_cast", "char 포인터"),
+            ("field_one", "char 포인터"),
+            ("float_one", "char 포인터"),
+        ],
+        &[
+            "bit_zero",
+            "enum_zero",
+            "bitint_zero",
+            "field_zero",
+            "float_zero",
+            "plain_zero",
+            "plain_one",
+            "long_way",
+            "size_way",
+            "uchar_way",
+        ],
+    );
+    assert!(
+        wrong.is_empty(),
+        "{} not as expected:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+    let out = rustport().arg("record").arg(&sample).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    for id in ["way.c:bit_for", "way.c:bit_before"] {
+        refused(&sample, dir.path(), id, "char 포인터");
+    }
+}
+
+const ENTER_H: &str = r#"#ifndef ENTER_H
+#define ENTER_H
+#include <stddef.h>
+size_t for_and(const char *s, int from, int flag);
+size_t for_or(const char *s, int from, int flag);
+size_t for_cond(const char *s, int from, int flag);
+size_t for_cond_else(const char *s, int from, int flag);
+size_t for_sizeof(const char *s, int from);
+size_t goto_in(const char *s, int from);
+size_t case_in(const char *s, int from, int flag);
+size_t goto_while(const char *s, int flag);
+long goto_bounded(const unsigned char *p, size_t n, int from);
+long goto_down(const unsigned char *p, size_t n, int flag);
+size_t for_choice(const char *s, int flag);
+size_t for_comma(const char *s);
+size_t for_void(const char *s);
+size_t for_decl_two(const char *s);
+size_t switch_inside(const char *s);
+size_t label_after(const char *s, int flag);
+long switch_bounded(const unsigned char *p, size_t n);
+long switch_down(const unsigned char *p, size_t n);
+#endif
+"#;
+
+/// Loops whose start may not have run when the condition is first read:
+/// a `for` start under `&&`, `||`, `?:` or `sizeof`, and a body a `goto`
+/// or an outer `switch` jumps into. Beside them the closest shapes that
+/// stay.
+const ENTER_C: &str = r#"#include "enter.h"
+
+size_t for_and(const char *s, int from, int flag)
+{
+    int i = from;
+    size_t k = 0;
+    for (flag && (i = 0); s[i]; i++)
+        k++;
+    return k;
+}
+
+size_t for_or(const char *s, int from, int flag)
+{
+    int i = from;
+    size_t k = 0;
+    for (flag || (i = 0); s[i]; i++)
+        k++;
+    return k;
+}
+
+size_t for_cond(const char *s, int from, int flag)
+{
+    int i = from;
+    size_t k = 0;
+    for (flag ? (i = 0) : 0; s[i]; i++)
+        k++;
+    return k;
+}
+
+size_t for_cond_else(const char *s, int from, int flag)
+{
+    int i = from;
+    size_t k = 0;
+    for (flag ? 0 : (i = 0); s[i]; i++)
+        k++;
+    return k;
+}
+
+size_t for_sizeof(const char *s, int from)
+{
+    int i = from;
+    size_t k = 0;
+    for ((void)sizeof(i = 0); s[i]; i++)
+        k++;
+    return k;
+}
+
+size_t goto_in(const char *s, int from)
+{
+    int i = from;
+    size_t k = 0;
+    if (from < 0)
+        goto in;
+    for (i = 0; s[i]; i++) {
+    in:
+        k++;
+    }
+    return k;
+}
+
+size_t case_in(const char *s, int from, int flag)
+{
+    int i = from;
+    size_t k = 0;
+    switch (flag) {
+    case 0:
+        for (i = 0; s[i]; i++) {
+    case 1:
+            k++;
+        }
+    }
+    return k;
+}
+
+size_t goto_while(const char *s, int flag)
+{
+    size_t k = 0;
+    if (flag)
+        goto in;
+    while (*s) {
+    in:
+        s++;
+        k++;
+    }
+    return k;
+}
+
+long goto_bounded(const unsigned char *p, size_t n, int from)
+{
+    long sum = 0;
+    size_t i = (size_t)from;
+    if (from)
+        goto in;
+    for (i = 0; i < n; i++) {
+    in:
+        sum += p[i];
+    }
+    return sum;
+}
+
+long goto_down(const unsigned char *p, size_t n, int flag)
+{
+    long sum = 0;
+    if (flag)
+        goto in;
+    while (n--) {
+    in:
+        sum += *p++;
+    }
+    return sum;
+}
+
+size_t for_choice(const char *s, int flag)
+{
+    int i, j;
+    size_t k = 0;
+    for (i = 0, j = flag ? 1 : 2; s[i]; i++)
+        k += (size_t)j;
+    return k;
+}
+
+size_t for_comma(const char *s)
+{
+    int i;
+    size_t k;
+    for (i = 0, k = 1; s[i]; i++)
+        k++;
+    return k;
+}
+
+size_t for_void(const char *s)
+{
+    int i;
+    size_t k = 0;
+    for ((void)(i = 0); s[i]; i++)
+        k++;
+    return k;
+}
+
+size_t for_decl_two(const char *s)
+{
+    size_t k = 0;
+    for (int j = 2, i = 0; s[i]; i++)
+        k += (size_t)j;
+    return k;
+}
+
+size_t switch_inside(const char *s)
+{
+    size_t k = 0;
+    for (int i = 0; s[i]; i++) {
+        switch (s[i]) {
+        case ' ':
+            k += 2;
+            break;
+        default:
+            k++;
+        }
+    }
+    return k;
+}
+
+size_t label_after(const char *s, int flag)
+{
+    size_t k = 0;
+    if (flag)
+        goto done;
+    for (int i = 0; s[i]; i++)
+        k++;
+done:
+    return k;
+}
+
+long switch_bounded(const unsigned char *p, size_t n)
+{
+    long sum = 0;
+    for (size_t i = 0; i < n; i++) {
+        switch (p[i]) {
+        case 0:
+            break;
+        default:
+            sum += p[i];
+        }
+    }
+    return sum;
+}
+
+long switch_down(const unsigned char *p, size_t n)
+{
+    long sum = 0;
+    while (n--) {
+        switch (n & 1) {
+        case 0:
+            sum += 2;
+            break;
+        default:
+            sum++;
+        }
+        sum += *p++;
+    }
+    return sum;
+}
+"#;
+
+/// Every call takes the path C allows: the starts run and no jump enters
+/// a loop.
+const ENTER_MAIN: &str = r#"#include <stdio.h>
+#include "enter.h"
+
+int main(void)
+{
+    const char text[] = "a b";
+    const unsigned char bytes[4] = {4, 0, 6, 7};
+    printf("%zu %zu %zu %zu %zu\n", for_and(text, 0, 1), for_or(text, 0, 0), for_cond(text, 0, 1), for_cond_else(text, 0, 0),
+           for_sizeof(text, 0));
+    printf("%zu %zu %zu %ld %ld\n", goto_in(text, 0), case_in(text, 0, 0), goto_while(text, 0), goto_bounded(bytes, 4, 0),
+           goto_down(bytes, 4, 0));
+    printf("%zu %zu %zu %zu %zu %zu %ld %ld\n", for_choice(text, 1), for_comma(text), for_void(text), for_decl_two(text),
+           switch_inside(text), label_after(text, 0), switch_bounded(bytes, 4), switch_down(bytes, 4));
+    return 0;
+}
+"#;
+
+/// A loop gives evidence only when its start has run by the time its
+/// condition is first read (issue #121, both reviews of PR #119). A `for`
+/// start that stores to the index under `&&`, `||`, `?:` or inside a
+/// `sizeof` may not run, the index keeping the value it had
+/// (`for (flag && (i = 0); s[i]; i++)` after `int i = from`): it is no
+/// start. A body holding a label, or a `case` of a `switch` around the
+/// loop, may be entered past the start and the first test, so such a
+/// loop shows nothing: no string, no reached n-th item, no count-down. A
+/// choice beside the start (`i = 0, j = flag ? 1 : 2`), a `switch` wholly
+/// inside the body and a label after the loop change nothing.
+#[test]
+fn a_c_loop_entered_past_its_start_gives_no_evidence() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = probe_sample(
+        dir.path(),
+        "enter",
+        &[
+            ("enter.h", ENTER_H),
+            ("enter.c", ENTER_C),
+            ("main.c", ENTER_MAIN),
+        ],
+    );
+    let report = suggest(&sample, dir.path());
+    let wrong = not_as_expected(
+        &report,
+        "enter.c",
+        &[
+            ("for_and", "char 포인터"),
+            ("for_or", "char 포인터"),
+            ("for_cond", "char 포인터"),
+            ("for_cond_else", "char 포인터"),
+            ("for_sizeof", "char 포인터"),
+            ("goto_in", "char 포인터"),
+            ("case_in", "char 포인터"),
+            ("goto_while", "char 포인터"),
+            ("goto_bounded", "매개변수 n을"),
+            ("goto_down", "매개변수 n을"),
+        ],
+        &[
+            "for_choice",
+            "for_comma",
+            "for_void",
+            "for_decl_two",
+            "switch_inside",
+            "label_after",
+            "switch_bounded",
+            "switch_down",
+        ],
+    );
+    assert!(
+        wrong.is_empty(),
+        "{} not as expected:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+    let out = rustport().arg("record").arg(&sample).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    for (id, expect) in [
+        ("enter.c:for_and", "char 포인터"),
+        ("enter.c:goto_in", "char 포인터"),
+        ("enter.c:goto_down", "매개변수 n을"),
+    ] {
+        refused(&sample, dir.path(), id, expect);
+    }
+}
+
+const COUNTS_H: &str = r#"#ifndef COUNTS_H
+#define COUNTS_H
+#include <stddef.h>
+void count_store(unsigned char *dst, size_t n);
+void count_grow(unsigned char *dst, size_t n);
+void count_alias(unsigned char *dst, size_t n);
+void count_local(unsigned char *dst, size_t n, const unsigned char *src, size_t src_len);
+void count_other_addr(unsigned char *dst, size_t n);
+void count_fetched(unsigned char *dst, size_t n);
+void count_min(unsigned char *dst, size_t n, const unsigned char *src, size_t src_len);
+long count_parsed(const unsigned char *p, size_t n, const char *s);
+#endif
+"#;
+
+/// A count changed through its address before it sizes a `memset` or a
+/// `memcpy` (the security review of PR #119), beside counts that stay
+/// what the parameter says.
+const COUNTS_C: &str = r#"#include <stdlib.h>
+#include <string.h>
+#include "counts.h"
+
+static void grow(size_t *n)
+{
+    *n += 64;
+}
+
+static void fetch(size_t *out)
+{
+    *out = 3;
+}
+
+void count_store(unsigned char *dst, size_t n)
+{
+    size_t *np = &n;
+    *np = 4;
+    memset(dst, 0, n);
+}
+
+void count_grow(unsigned char *dst, size_t n)
+{
+    grow(&n);
+    memset(dst, 0, n);
+}
+
+void count_alias(unsigned char *dst, size_t n)
+{
+    size_t m = n;
+    grow(&m);
+    memset(dst, 0, m);
+}
+
+void count_local(unsigned char *dst, size_t n, const unsigned char *src, size_t src_len)
+{
+    size_t k = src_len;
+    grow(&k);
+    if (k > n)
+        return;
+    memcpy(dst, src, k);
+}
+
+void count_other_addr(unsigned char *dst, size_t n)
+{
+    size_t extra = 0;
+    fetch(&extra);
+    memset(dst, 0, n);
+    if (extra < n)
+        dst[extra] = 1;
+}
+
+void count_fetched(unsigned char *dst, size_t n)
+{
+    size_t want = 0;
+    fetch(&want);
+    if (want > n)
+        return;
+    memset(dst, 0, want);
+}
+
+void count_min(unsigned char *dst, size_t n, const unsigned char *src, size_t src_len)
+{
+    size_t k = src_len;
+    if (k > n)
+        k = n;
+    memcpy(dst, src, k);
+}
+
+long count_parsed(const unsigned char *p, size_t n, const char *s)
+{
+    char *end;
+    long sum = strtol(s, &end, 10);
+    for (size_t i = 0; i < n; i++)
+        sum += p[i];
+    return sum + (*end != '\0');
+}
+"#;
+
+/// Every buffer is as large as the grown count: the calls are ones C
+/// allows.
+const COUNTS_MAIN: &str = r#"#include <stdio.h>
+#include <string.h>
+#include "counts.h"
+
+int main(void)
+{
+    unsigned char big[160];
+    unsigned char from[160];
+    memset(big, 7, sizeof big);
+    memset(from, 5, sizeof from);
+    count_store(big, 2);
+    count_grow(big + 8, 8);
+    count_alias(big + 80, 8);
+    count_local(big, 160, from, 8);
+    printf("%d %d %d %d %d\n", big[3], big[4], big[79], big[151], big[152]);
+    count_other_addr(big, 8);
+    count_fetched(big + 16, 8);
+    count_min(big, 4, from, 8);
+    printf("%d %d %d %d %ld\n", big[3], big[4], big[18], big[19], count_parsed(from, 4, "12"));
+    return 0;
+}
+"#;
+
+/// A count whose address is taken counts nothing (issue #121, the
+/// security review of PR #119): a store through the address
+/// (`np = &n; *np = 4`, `grow(&n)`) changes it without naming it, so the
+/// `memset` or `memcpy` it sizes may touch more than the parameter says
+/// and the bind would hand over a slice of the parameter's length. The
+/// same holds for a local bound to the count (`size_t k = src_len;
+/// grow(&k);`). The address of another variable changes nothing, a value
+/// fetched through an address and compared with the count before use is
+/// still a capacity, and a count stored by name was never evidence.
+#[test]
+fn a_c_count_whose_address_is_taken_counts_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = probe_sample(
+        dir.path(),
+        "counts",
+        &[
+            ("counts.h", COUNTS_H),
+            ("counts.c", COUNTS_C),
+            ("main.c", COUNTS_MAIN),
+        ],
+    );
+    let report = suggest(&sample, dir.path());
+    let wrong = not_as_expected(
+        &report,
+        "counts.c",
+        &[
+            ("count_store", "매개변수 n을"),
+            ("count_grow", "매개변수 n을"),
+            ("count_alias", "매개변수 n을"),
+            ("count_local", "매개변수 src_len을"),
+        ],
+        &[
+            "count_other_addr",
+            "count_fetched",
+            "count_min",
+            "count_parsed",
+        ],
+    );
+    assert!(
+        wrong.is_empty(),
+        "{} not as expected:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+    let out = rustport().arg("record").arg(&sample).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    refused(&sample, dir.path(), "counts.c:count_grow", "매개변수 n을");
+}
+
+const LENS_H: &str = r#"#ifndef LENS_H
+#define LENS_H
+#include <stddef.h>
+size_t frame_copy(unsigned char *dst, size_t dst_size, const unsigned char *src, size_t src_len);
+size_t frame_move(unsigned char *dst, size_t dst_size, const unsigned char *src, size_t src_len);
+int same_bytes(const unsigned char *a, size_t a_len, const unsigned char *b, size_t b_len);
+size_t len_kept(const char *s);
+size_t read_then_grow(unsigned char *dst, size_t dst_size, const unsigned char *src, size_t src_len);
+void count_filled(unsigned char *dst, size_t n, const unsigned char *head);
+void count_moved(unsigned char *dst, size_t n, size_t m);
+void count_through(unsigned char *dst, size_t n);
+void count_part(unsigned char *dst, size_t n);
+unsigned len_hashed(const unsigned char *src, size_t src_len);
+long text_kept(const char *s);
+#endif
+"#;
+
+/// A count written in front of the bytes it counts, or compared, by the
+/// library function that only reads it there; then the same call beside a
+/// change of the count, or with the count where the function writes.
+const LENS_C: &str = r#"#include <string.h>
+#include "lens.h"
+
+static void grow(size_t *n)
+{
+    *n += 64;
+}
+
+static unsigned mix(unsigned h, const unsigned char *p, size_t n)
+{
+    for (size_t i = 0; i < n; i++)
+        h = h * 31 + p[i];
+    return h;
+}
+
+size_t frame_copy(unsigned char *dst, size_t dst_size, const unsigned char *src, size_t src_len)
+{
+    if (dst_size < 8 || src_len > dst_size - 8)
+        return 0;
+    memcpy(dst, &src_len, sizeof src_len);
+    memcpy(dst + 8, src, src_len);
+    return src_len + 8;
+}
+
+size_t frame_move(unsigned char *dst, size_t dst_size, const unsigned char *src, size_t src_len)
+{
+    if (dst_size < 8 || src_len > dst_size - 8)
+        return 0;
+    memmove(dst + 8, src, src_len);
+    memmove(dst, (const unsigned char *)(&src_len), sizeof src_len);
+    return src_len + 8;
+}
+
+int same_bytes(const unsigned char *a, size_t a_len, const unsigned char *b, size_t b_len)
+{
+    if (memcmp(&a_len, &b_len, sizeof a_len) != 0)
+        return 0;
+    return memcmp(a, b, a_len) == 0 && memcmp(a, b, b_len) == 0;
+}
+
+size_t len_kept(const char *s)
+{
+    unsigned char head[sizeof(int)];
+    int n = 0;
+    while (s[n])
+        n++;
+    memcpy(head, &n, sizeof n);
+    n--;
+    return head[0] + (size_t)n;
+}
+
+size_t read_then_grow(unsigned char *dst, size_t dst_size, const unsigned char *src, size_t src_len)
+{
+    memcpy(dst, &src_len, sizeof src_len);
+    grow(&src_len);
+    if (src_len > dst_size)
+        return 0;
+    memcpy(dst, src, src_len);
+    return src_len;
+}
+
+void count_filled(unsigned char *dst, size_t n, const unsigned char *head)
+{
+    memcpy(&n, head, sizeof n);
+    memset(dst, 0, n);
+}
+
+void count_moved(unsigned char *dst, size_t n, size_t m)
+{
+    memmove(&n, &m, sizeof n);
+    memset(dst, 0, n);
+}
+
+void count_through(unsigned char *dst, size_t n)
+{
+    size_t *np = &n;
+    unsigned char head[sizeof n];
+    memcpy(head, &n, sizeof n);
+    *np += head[0] ? 4 : 0;
+    memset(dst, 0, n);
+}
+
+void count_part(unsigned char *dst, size_t n)
+{
+    unsigned char head[4];
+    memcpy(head, (const unsigned char *)&n + 1, sizeof head);
+    memset(dst, head[0], n);
+}
+
+unsigned len_hashed(const unsigned char *src, size_t src_len)
+{
+    unsigned h = mix(7, (const unsigned char *)&src_len, sizeof src_len);
+    return mix(h, src, src_len);
+}
+
+long text_kept(const char *s)
+{
+    char kept[sizeof s];
+    long k = 0;
+    memcpy(kept, &s, sizeof s);
+    while (*s) {
+        s++;
+        k++;
+    }
+    return k + (kept[0] == 0);
+}
+"#;
+
+/// Every buffer is as large as the changed count: the calls are ones C
+/// allows.
+const LENS_MAIN: &str = r#"#include <stdio.h>
+#include <string.h>
+#include "lens.h"
+
+int main(void)
+{
+    unsigned char big[160];
+    unsigned char from[160];
+    size_t three = 3;
+    memset(big, 7, sizeof big);
+    memset(from, 5, sizeof from);
+    printf("%zu %zu %d %zu\n", frame_copy(big, 64, from, 9), frame_move(big, 64, from, 9), same_bytes(big, 8, from, 8), len_kept("four"));
+    printf("%zu %u %d\n", read_then_grow(big, 160, from, 8), len_hashed(from, 8), text_kept("abc") >= 3);
+    count_filled(big, 4, (const unsigned char *)&three);
+    count_moved(big + 16, 4, 6);
+    count_through(big + 32, 4);
+    count_part(big + 48, 4);
+    printf("%d %d %d %d\n", big[2], big[21], big[35], big[51]);
+    return 0;
+}
+"#;
+
+/// The project's own `memcmp`, under the library's name, changes the
+/// count it is handed the address of.
+const LENS_OWN_C: &str = r#"#include "lens_own.h"
+
+static int memcmp(const void *a, const void *b, size_t n)
+{
+    size_t *at = (size_t *)a;
+    if (n == sizeof *at && a != b)
+        *at += 64;
+    return 0;
+}
+
+int own_same(const unsigned char *p, size_t n, size_t m)
+{
+    return memcmp(&n, &m, sizeof n) == 0 && memcmp(p, p, n) == 0;
+}
+"#;
+
+/// Reading a count through its address leaves it what it was (the code
+/// review of PR #127): a length written in front of the bytes it counts
+/// (`memcpy(dst, &src_len, sizeof src_len)`), moved there or compared
+/// with another is no change, so the function's sizes still count. This
+/// holds for the argument the library's `memcpy`, `memmove` and `memcmp`
+/// only read, handed `&n` as it is (through casts), and for an index
+/// (`len_kept`). It takes nothing from the shapes of issue #121's item 6:
+/// a change beside such a read, `&n` where the function writes, and a
+/// function of the project under one of those names still make it count
+/// nothing. So do, as before, an address inside the count, a project
+/// function that only reads it (what it does is not followed) and the
+/// address of a pointer.
+#[test]
+fn a_c_count_only_read_through_its_address_still_counts() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = probe_sample(
+        dir.path(),
+        "lens",
+        &[
+            ("lens.h", LENS_H),
+            ("lens.c", LENS_C),
+            ("main.c", LENS_MAIN),
+        ],
+    );
+    let report = suggest(&sample, dir.path());
+    let mut wrong = not_as_expected(
+        &report,
+        "lens.c",
+        &[
+            ("read_then_grow", "매개변수 src_len을"),
+            ("count_filled", "매개변수 n을"),
+            ("count_moved", "매개변수 n을"),
+            ("count_through", "매개변수 n을"),
+            ("count_part", "매개변수 n을"),
+            ("len_hashed", "매개변수 src_len을"),
+            ("text_kept", "char 포인터"),
+        ],
+        &["frame_copy", "frame_move", "same_bytes", "len_kept"],
+    );
+    let own = probe_sample(
+        dir.path(),
+        "lens_own",
+        &[
+            (
+                "lens_own.h",
+                "#ifndef LENS_OWN_H\n#define LENS_OWN_H\n#include <stddef.h>\nint own_same(const unsigned char *p, size_t n, size_t m);\n#endif\n",
+            ),
+            ("lens_own.c", LENS_OWN_C),
+            (
+                "main.c",
+                "#include <stdio.h>\n#include \"lens_own.h\"\n\nint main(void)\n{\n    static const unsigned char big[96];\n    printf(\"%d\\n\", own_same(big, 8, 4));\n    return 0;\n}\n",
+            ),
+        ],
+    );
+    let own_report = suggest(&own, dir.path());
+    wrong.extend(not_as_expected(
+        &own_report,
+        "lens_own.c",
+        &[("own_same", "매개변수 n을")],
+        &[],
+    ));
+    assert!(
+        wrong.is_empty(),
+        "{} not as expected:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+    let out = rustport().arg("record").arg(&sample).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    refused(
+        &sample,
+        dir.path(),
+        "lens.c:read_then_grow",
+        "매개변수 src_len을",
+    );
+}
+
+const BEFORE_H: &str = r#"#ifndef BEFORE_H
+#define BEFORE_H
+#include <stddef.h>
+int rtrim_len(const char *s);
+int last_char(const char *s);
+int is_palindrome(const char *s);
+unsigned long hash_backwards(const char *s);
+int len_plus(const char *s, int k);
+size_t trailing_spaces(const char *s);
+int last_dot(const char *s);
+int len_do(const char *s);
+int twice_len_minus(const char *s);
+size_t start_param(const char *s, int at);
+size_t start_paren(const char *s, int from);
+size_t start_void(const char *s, int from);
+size_t start_comma(const char *s, int from);
+size_t start_chain(const char *s, int from);
+size_t start_unsigned(const char *s, size_t from);
+size_t for_empty(const char *s, int from);
+size_t for_other(const char *s, int from);
+size_t inner_block(const char *s, int flag);
+size_t start_each_turn(const char *s);
+size_t skip_label(const char *s, int from, int flag);
+size_t skip_case(const char *s, int from, int flag);
+size_t skip_body_label(const char *s, int from, int flag);
+size_t skip_body_case(const char *s, int from, int flag);
+size_t outer_start(const char *s);
+size_t lowered_between(const char *s, int back);
+size_t start_and(const char *s, int from, int flag);
+size_t start_cond(const char *s, int from, int flag);
+size_t start_sizeof(const char *s, int from);
+size_t start_if(const char *s, int from, int flag);
+size_t start_block(const char *s, int from, int flag);
+size_t start_again(const char *s, int from);
+size_t start_twice(const char *s, int from);
+size_t start_other(const char *s, int from);
+size_t start_narrow(const char *s);
+size_t start_global(const char *s);
+size_t start_static(const char *s);
+size_t addr_in_body(const char *s, int back);
+size_t addr_in_start(const char *s, int from);
+size_t for_start_after(const char *s, int from);
+size_t for_start_inside(const char *s, int from);
+size_t param_if(const char *s, int at, int flag);
+#endif
+"#;
+
+/// NUL loops whose index gets its start in the statement right before
+/// them and is lowered later (a right trim, the last character, a
+/// palindrome, reading backwards), then the shapes where that statement
+/// does not decide what the loop enters with: a jump past it, a start
+/// that may not run, a store between, an index something else reaches.
+const BEFORE_C: &str = r#"#include "before.h"
+
+int rtrim_len(const char *s)
+{
+    int n = 0;
+    while (s[n])
+        n++;
+    while (n > 0 && (s[n - 1] == ' ' || s[n - 1] == '\n'))
+        n--;
+    return n;
+}
+
+int last_char(const char *s)
+{
+    int i = 0;
+    while (s[i])
+        i++;
+    if (i > 0)
+        i--;
+    return s[i];
+}
+
+int is_palindrome(const char *s)
+{
+    int i = 0, j = 0;
+    while (s[j])
+        j++;
+    j--;
+    while (i < j) {
+        if (s[i] != s[j])
+            return 0;
+        i++;
+        j--;
+    }
+    return 1;
+}
+
+unsigned long hash_backwards(const char *s)
+{
+    unsigned long h = 0;
+    int i = 0;
+    while (s[i])
+        i++;
+    while (i > 0) {
+        i--;
+        h = h * 31 + (unsigned char)s[i];
+    }
+    return h;
+}
+
+int len_plus(const char *s, int k)
+{
+    int i = 0;
+    while (s[i])
+        i++;
+    i += k;
+    return i;
+}
+
+size_t trailing_spaces(const char *s)
+{
+    size_t n = 0, k = 0;
+    while (s[n])
+        n++;
+    while (n > 0 && s[n - 1] == ' ') {
+        n--;
+        k++;
+    }
+    return k;
+}
+
+int last_dot(const char *s)
+{
+    int i = 0;
+    while (s[i])
+        i++;
+    for (i--; i >= 0; i--)
+        if (s[i] == '.')
+            break;
+    return i;
+}
+
+int len_do(const char *s)
+{
+    if (!s[0])
+        return 0;
+    int i = 0;
+    do {
+        i++;
+    } while (s[i]);
+    i--;
+    return i + 1;
+}
+
+int twice_len_minus(const char *s)
+{
+    int total = 0, i;
+    for (int r = 0; r < 2; r++) {
+        i = 0;
+        while (s[i])
+            i++;
+        i -= 1;
+        total += i;
+    }
+    return total;
+}
+
+size_t start_param(const char *s, int at)
+{
+    at = 0;
+    while (s[at])
+        at++;
+    at--;
+    return (size_t)at;
+}
+
+size_t start_paren(const char *s, int from)
+{
+    int i = from;
+    (i = 0);
+    while (s[i])
+        i++;
+    i--;
+    return (size_t)i;
+}
+
+size_t start_void(const char *s, int from)
+{
+    int i = from;
+    (void)(i = 0);
+    while (s[i])
+        i++;
+    i--;
+    return (size_t)i;
+}
+
+size_t start_comma(const char *s, int from)
+{
+    int i = from, k;
+    i = 0, k = 1;
+    while (s[i])
+        i++;
+    i--;
+    return (size_t)(i + k);
+}
+
+size_t start_chain(const char *s, int from)
+{
+    int i = from, j;
+    i = j = 0;
+    while (s[i])
+        i++;
+    i--;
+    return (size_t)(i + j);
+}
+
+size_t start_unsigned(const char *s, size_t from)
+{
+    size_t i = from;
+    while (s[i])
+        i++;
+    i--;
+    return i;
+}
+
+size_t for_empty(const char *s, int from)
+{
+    int i = from;
+    size_t k = 0;
+    i = 0;
+    for (; s[i]; i++)
+        k++;
+    i--;
+    return k;
+}
+
+size_t for_other(const char *s, int from)
+{
+    int i = from;
+    size_t k;
+    i = 0;
+    for (k = 0; s[i]; i++)
+        k++;
+    i--;
+    return k;
+}
+
+size_t inner_block(const char *s, int flag)
+{
+    size_t k = 0;
+    if (flag) {
+        int i = 0;
+        while (s[i])
+            i++;
+        i--;
+        k = (size_t)i;
+    }
+    return k;
+}
+
+size_t start_each_turn(const char *s)
+{
+    int i = 0;
+    size_t k = 0;
+    for (int r = 0; r < 3; r++) {
+        if (r == 1) {
+            i = -3;
+            continue;
+        }
+        i = 0;
+        while (s[i])
+            i++;
+        k += (size_t)i;
+    }
+    return k;
+}
+
+static int g_index;
+
+static void poke(int *ip, int v)
+{
+    *ip = v;
+}
+
+size_t skip_label(const char *s, int from, int flag)
+{
+    int i = from;
+    if (flag)
+        goto in;
+    i = 0;
+in:
+    while (s[i])
+        i++;
+    i--;
+    return (size_t)i;
+}
+
+size_t skip_case(const char *s, int from, int flag)
+{
+    int i = from;
+    switch (flag) {
+    default:
+        i = 0;
+    case 1:
+        while (s[i])
+            i++;
+    }
+    i--;
+    return (size_t)i;
+}
+
+size_t skip_body_label(const char *s, int from, int flag)
+{
+    int i = from;
+    size_t k = 0;
+    if (flag)
+        goto in;
+    i = 0;
+    while (s[i]) {
+    in:
+        k++;
+        i++;
+    }
+    i--;
+    return k;
+}
+
+size_t skip_body_case(const char *s, int from, int flag)
+{
+    int i = from;
+    size_t k = 0;
+    switch (flag) {
+    case 0:
+        k = 1;
+        i = 0;
+        while (s[i]) {
+    case 1:
+            k++;
+            i++;
+        }
+    }
+    i--;
+    return k;
+}
+
+size_t outer_start(const char *s)
+{
+    int i = 0;
+    size_t k = 0;
+    for (int r = 0; r < 2; r++) {
+        while (s[i])
+            i++;
+        k += (size_t)i;
+        i -= 5;
+    }
+    return k;
+}
+
+size_t lowered_between(const char *s, int back)
+{
+    int i;
+    size_t k = 0;
+    for (int r = 0; r < 2; r++) {
+        i = 0;
+        i -= back;
+        while (s[i])
+            i++;
+        k += (size_t)i;
+    }
+    return k;
+}
+
+size_t start_and(const char *s, int from, int flag)
+{
+    int i = from;
+    flag && (i = 0);
+    while (s[i])
+        i++;
+    i--;
+    return (size_t)i;
+}
+
+size_t start_cond(const char *s, int from, int flag)
+{
+    int i = from;
+    flag ? (i = 0) : 0;
+    while (s[i])
+        i++;
+    i--;
+    return (size_t)i;
+}
+
+size_t start_sizeof(const char *s, int from)
+{
+    int i = from;
+    (void)sizeof(i = 0);
+    while (s[i])
+        i++;
+    i--;
+    return (size_t)i;
+}
+
+size_t start_if(const char *s, int from, int flag)
+{
+    int i = from;
+    if (flag)
+        i = 0;
+    while (s[i])
+        i++;
+    i--;
+    return (size_t)i;
+}
+
+size_t start_block(const char *s, int from, int flag)
+{
+    int i = from;
+    {
+        if (flag)
+            i = 0;
+    }
+    while (s[i])
+        i++;
+    i--;
+    return (size_t)i;
+}
+
+size_t start_again(const char *s, int from)
+{
+    int i = 0;
+    i = from;
+    while (s[i])
+        i++;
+    i--;
+    return (size_t)i;
+}
+
+size_t start_twice(const char *s, int from)
+{
+    int i;
+    i = 0, i = from;
+    while (s[i])
+        i++;
+    i--;
+    return (size_t)i;
+}
+
+size_t start_other(const char *s, int from)
+{
+    int i = from;
+    int k = 0;
+    while (s[i])
+        i++;
+    i--;
+    return (size_t)(i + k);
+}
+
+size_t start_narrow(const char *s)
+{
+    signed char i = 200;
+    while (s[i])
+        i++;
+    i--;
+    return (size_t)i;
+}
+
+size_t start_global(const char *s)
+{
+    g_index = 0;
+    while (s[g_index])
+        g_index++;
+    g_index--;
+    return (size_t)g_index;
+}
+
+size_t start_static(const char *s)
+{
+    static int at;
+    at = 0;
+    while (s[at])
+        at++;
+    at--;
+    return (size_t)at;
+}
+
+size_t addr_in_body(const char *s, int back)
+{
+    int i;
+    int *ip = &i;
+    size_t k = 0;
+    i = 0;
+    while (s[i]) {
+        i++;
+        *ip -= back;
+        k++;
+    }
+    return k;
+}
+
+size_t addr_in_start(const char *s, int from)
+{
+    int i;
+    int *ip = &i;
+    i = 0, poke(ip, from);
+    while (s[i])
+        i++;
+    return (size_t)i;
+}
+
+size_t for_start_after(const char *s, int from)
+{
+    int i;
+    size_t k = 0;
+    i = 0;
+    for (i = from; s[i]; i++)
+        k++;
+    i--;
+    return k;
+}
+
+size_t for_start_inside(const char *s, int from)
+{
+    int i, j;
+    size_t k = 0;
+    i = 0;
+    for (j = (i = from, 0); s[i]; i++)
+        k++;
+    i--;
+    return k + (size_t)j;
+}
+
+size_t param_if(const char *s, int at, int flag)
+{
+    if (flag)
+        at = 0;
+    while (s[at])
+        at++;
+    at--;
+    return (size_t)at;
+}
+"#;
+
+/// Every call takes the path C allows: the dangerous shapes get the
+/// value that keeps them at or after the pointer, and `start_narrow` is
+/// never called. `outer_start` needs a text longer than five.
+const BEFORE_MAIN: &str = r#"#include <stdio.h>
+#include "before.h"
+
+static int never;
+
+int main(void)
+{
+    const char text[] = "level one.c  ";
+    printf("%d %d %d %lu %d %zu %d %d %d\n", rtrim_len(text), last_char(text), is_palindrome("level"), hash_backwards(text), len_plus(text, 2),
+           trailing_spaces(text), last_dot(text), len_do(text), twice_len_minus(text));
+    printf("%zu %zu %zu %zu %zu %zu %zu %zu %zu %zu\n", start_param(text, -4), start_paren(text, -4), start_void(text, -4), start_comma(text, -4),
+           start_chain(text, -4), start_unsigned(text, 2), for_empty(text, -4), for_other(text, -4), inner_block(text, 1), start_each_turn(text));
+    printf("%zu %zu %zu %zu %zu %zu\n", skip_label(text, 0, 0), skip_case(text, 0, 0), skip_body_label(text, 0, 0), skip_body_case(text, 0, 0),
+           outer_start(text), lowered_between(text, 0));
+    printf("%zu %zu %zu %zu %zu %zu %zu %zu\n", start_and(text, 0, 1), start_cond(text, 0, 1), start_sizeof(text, 0), start_if(text, 0, 1),
+           start_block(text, 0, 1), start_again(text, 0), start_twice(text, 0), start_other(text, 0));
+    printf("%zu %zu %zu %zu %zu %zu %zu %zu\n", never ? start_narrow(text) : 0, start_global(text), start_static(text), addr_in_body(text, 0),
+           addr_in_start(text, 0), for_start_after(text, 0), for_start_inside(text, 0), param_if(text, 0, 1));
+    return 0;
+}
+"#;
+
+/// The statement right before a NUL loop starts its index as a `for`
+/// start does (issue #121, the code review of PR #119: a right trim, the
+/// last character, a palindrome and reading backwards all lower the
+/// index after the loop, and lost the string to the rule that looks at
+/// the whole body). The loop walks from that value to the NUL, so what
+/// matters is the index when the loop is entered: the statement gives it
+/// an integer literal at a place it always runs, the loop
+/// is the next statement of the same block (a label or a `case` on the
+/// loop, or in its body, lets a jump skip the start), a `for` start of
+/// its own does nothing to the index, and the index is a parameter or a
+/// local whose address is never taken (nothing else can change it
+/// between the two, or in the loop unseen). An outer loop coming round
+/// passes the statement again. Without all of that the whole body
+/// decides, as before.
+#[test]
+fn a_c_nul_loop_started_right_before_it_is_a_string() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = probe_sample(
+        dir.path(),
+        "before",
+        &[
+            ("before.h", BEFORE_H),
+            ("before.c", BEFORE_C),
+            ("main.c", BEFORE_MAIN),
+        ],
+    );
+    let report = suggest(&sample, dir.path());
+    let wrong = not_as_expected(
+        &report,
+        "before.c",
+        &[
+            ("skip_label", "char 포인터"),
+            ("skip_case", "char 포인터"),
+            ("skip_body_label", "char 포인터"),
+            ("skip_body_case", "char 포인터"),
+            ("outer_start", "char 포인터"),
+            ("lowered_between", "char 포인터"),
+            ("start_and", "char 포인터"),
+            ("start_cond", "char 포인터"),
+            ("start_sizeof", "char 포인터"),
+            ("start_if", "char 포인터"),
+            ("start_block", "char 포인터"),
+            ("start_again", "char 포인터"),
+            ("start_twice", "char 포인터"),
+            ("start_other", "char 포인터"),
+            ("start_narrow", "char 포인터"),
+            ("start_global", "char 포인터"),
+            ("start_static", "char 포인터"),
+            ("addr_in_body", "char 포인터"),
+            ("addr_in_start", "char 포인터"),
+            ("for_start_after", "char 포인터"),
+            ("for_start_inside", "char 포인터"),
+            ("param_if", "char 포인터"),
+            // An unsigned value is what the caller made it, no literal.
+            ("start_unsigned", "char 포인터"),
+        ],
+        &[
+            "rtrim_len",
+            "last_char",
+            "is_palindrome",
+            "hash_backwards",
+            "len_plus",
+            "trailing_spaces",
+            "last_dot",
+            "len_do",
+            "twice_len_minus",
+            "start_param",
+            "start_paren",
+            "start_void",
+            "start_comma",
+            "start_chain",
+            "for_empty",
+            "for_other",
+            "inner_block",
+            "start_each_turn",
+        ],
+    );
+    assert!(
+        wrong.is_empty(),
+        "{} not as expected:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+    let out = rustport().arg("record").arg(&sample).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    for id in ["before.c:skip_body_label", "before.c:start_and"] {
+        refused(&sample, dir.path(), id, "char 포인터");
+    }
+}
+
+const SIGNS_H: &str = r#"#ifndef SIGNS_H
+#define SIGNS_H
+#include <stddef.h>
+size_t sum_lowered(const char *s, size_t base, int from);
+size_t local_lowered(const char *s, int from);
+size_t minus_lowered(const char *s, size_t off);
+size_t literal_lowered(const char *s);
+size_t call_lowered(const char *s);
+size_t param_lowered(const char *s, size_t from);
+size_t chain_lowered(const char *s, size_t base, int from);
+size_t mixed_lowered(const char *s, size_t from);
+size_t for_sum_lowered(const char *s, size_t base, int from);
+size_t schar_lowered(const char *s);
+size_t short_lowered(const char *s);
+size_t char_lowered(const char *s);
+size_t enum_lowered(const char *s);
+size_t schar_for_chain(const char *s);
+size_t short_chain(const char *s);
+size_t schar_gap_chain(const char *s);
+size_t schar_add_chain(const char *s);
+size_t size_zero(const char *s);
+size_t unsigned_zero(const char *s);
+size_t long_five(const char *s);
+size_t typedef_zero(const char *s);
+size_t narrow_on_the_way(const char *s);
+size_t uchar_chain(const char *s);
+size_t int_add_chain(const char *s);
+#endif
+"#;
+
+/// NUL loops whose index only looks as if it started at zero or above:
+/// an unsigned value that may be a negative one made large, and a signed
+/// index narrower than `int`, which comes round below zero. Each is
+/// lowered after the loop or started by an assignment chain, the two
+/// things that kept it in C before issue #121. Then the same forms with a
+/// literal in an index of `int` or wider.
+const SIGNS_C: &str = r#"#include "signs.h"
+
+enum __attribute__((packed)) tiny { TINY_BELOW = -1, TINY_ZERO };
+typedef ptrdiff_t at_t;
+
+static size_t back_two(void)
+{
+    return (size_t)-2;
+}
+
+size_t sum_lowered(const char *s, size_t base, int from)
+{
+    size_t i = base + from;
+    while (s[i])
+        i++;
+    i--;
+    return i;
+}
+
+size_t local_lowered(const char *s, int from)
+{
+    size_t k = (size_t)from;
+    size_t i = k;
+    while (s[i])
+        i++;
+    i--;
+    return i;
+}
+
+size_t minus_lowered(const char *s, size_t off)
+{
+    size_t i;
+    i = off - 1;
+    while (s[i])
+        i++;
+    i--;
+    return i;
+}
+
+size_t literal_lowered(const char *s)
+{
+    size_t i = -1UL;
+    while (s[i])
+        i++;
+    i--;
+    return i;
+}
+
+size_t call_lowered(const char *s)
+{
+    size_t i = back_two();
+    while (s[i])
+        i++;
+    i--;
+    return i;
+}
+
+size_t param_lowered(const char *s, size_t from)
+{
+    size_t i = from;
+    while (s[i])
+        i++;
+    i--;
+    return i;
+}
+
+size_t chain_lowered(const char *s, size_t base, int from)
+{
+    size_t i, j;
+    i = j = base + from;
+    while (s[i])
+        i++;
+    i--;
+    return i + j;
+}
+
+size_t mixed_lowered(const char *s, size_t from)
+{
+    size_t i;
+    i = 0, i = from;
+    while (s[i])
+        i++;
+    i--;
+    return i;
+}
+
+size_t for_sum_lowered(const char *s, size_t base, int from)
+{
+    size_t i, k = 0;
+    i = base + from;
+    for (; s[i]; i++)
+        k++;
+    i--;
+    return k;
+}
+
+size_t schar_lowered(const char *s)
+{
+    signed char i = 0;
+    while (s[i])
+        i++;
+    i--;
+    return (size_t)i;
+}
+
+size_t short_lowered(const char *s)
+{
+    short i = 0;
+    while (s[i])
+        i++;
+    i--;
+    return (size_t)i;
+}
+
+size_t char_lowered(const char *s)
+{
+    char i = 0;
+    while (s[(i)])
+        i++;
+    i--;
+    return (size_t)i;
+}
+
+size_t enum_lowered(const char *s)
+{
+    enum tiny i = 0;
+    while (s[i])
+        i++;
+    i--;
+    return (size_t)i;
+}
+
+size_t schar_for_chain(const char *s)
+{
+    signed char i, j;
+    size_t k = 0;
+    for (i = j = 0; s[i]; i++)
+        k++;
+    return k + (size_t)j;
+}
+
+size_t short_chain(const char *s)
+{
+    short i;
+    int j;
+    i = j = 0;
+    while (s[i])
+        i++;
+    return (size_t)(i + j);
+}
+
+size_t schar_gap_chain(const char *s)
+{
+    signed char i, j;
+    size_t k;
+    i = j = 0;
+    k = 1;
+    while (s[i])
+        i++;
+    return k + (size_t)(i + j);
+}
+
+size_t schar_add_chain(const char *s)
+{
+    signed char i = 0;
+    int j;
+    while (s[i])
+        i++;
+    i += j = 1;
+    return (size_t)(i + j);
+}
+
+size_t size_zero(const char *s)
+{
+    size_t i = 0;
+    while (s[i])
+        i++;
+    i--;
+    return i;
+}
+
+size_t unsigned_zero(const char *s)
+{
+    unsigned i, k = 0;
+    i = 0;
+    for (; s[i]; i++)
+        k++;
+    i--;
+    return k + i;
+}
+
+size_t long_five(const char *s)
+{
+    long i = 5;
+    while (s[i])
+        i++;
+    i--;
+    return (size_t)i;
+}
+
+size_t typedef_zero(const char *s)
+{
+    at_t i = 0;
+    while (s[i])
+        i++;
+    i--;
+    return (size_t)i;
+}
+
+size_t narrow_on_the_way(const char *s)
+{
+    int i;
+    signed char c;
+    i = c = 0;
+    while (s[i])
+        i++;
+    i--;
+    return (size_t)(i + c);
+}
+
+size_t uchar_chain(const char *s)
+{
+    unsigned char i, j;
+    size_t k = 0;
+    for (i = j = 0; s[i]; i++)
+        k++;
+    return k + j;
+}
+
+size_t int_add_chain(const char *s)
+{
+    int i = 0, j;
+    while (s[i])
+        i++;
+    i += j = 1;
+    return (size_t)(i + j);
+}
+"#;
+
+/// `literal_lowered` and `call_lowered` start before their pointer
+/// whatever they are given: never called.
+const SIGNS_MAIN: &str = r#"#include <stdio.h>
+#include "signs.h"
+
+static int never;
+
+int main(void)
+{
+    const char text[] = "level one";
+    printf("%zu %zu %zu %zu %zu\n", sum_lowered(text, 2, -1), local_lowered(text, 2), minus_lowered(text, 1), never ? literal_lowered(text) : 0,
+           never ? call_lowered(text) : 0);
+    printf("%zu %zu %zu %zu\n", param_lowered(text, 2), chain_lowered(text, 2, -1), mixed_lowered(text, 2), for_sum_lowered(text, 2, -1));
+    printf("%zu %zu %zu %zu\n", schar_lowered(text), short_lowered(text), char_lowered(text), enum_lowered(text));
+    printf("%zu %zu %zu %zu\n", schar_for_chain(text), short_chain(text), schar_gap_chain(text), schar_add_chain(text));
+    printf("%zu %zu %zu %zu %zu %zu %zu\n", size_zero(text), unsigned_zero(text), long_five(text), typedef_zero(text), narrow_on_the_way(text),
+           uchar_chain(text), int_add_chain(text));
+    return 0;
+}
+"#;
+
+/// What brings a function back (the statement right before the loop, the
+/// value of an assignment chain: issue #121) counts no start that only
+/// looks as if it could not be negative. The statement before the loop
+/// must store integer literals only, to an index of `int` or wider: an
+/// unsigned value may be a negative one made large (`base + from` for an
+/// `int from`, an unsigned local, `off - 1`, `-1UL`, a function's
+/// result, an unsigned parameter as the caller made it), and a `signed
+/// char` or `short` index comes round below zero. A literal through a
+/// chain counts for an unsigned index or one of `int` or wider. Main
+/// keeps every function of the first list in C for its index.
+#[test]
+fn a_c_start_that_only_looks_nonnegative_brings_nothing_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = probe_sample(
+        dir.path(),
+        "signs",
+        &[
+            ("signs.h", SIGNS_H),
+            ("signs.c", SIGNS_C),
+            ("main.c", SIGNS_MAIN),
+        ],
+    );
+    let report = suggest(&sample, dir.path());
+    let wrong = not_as_expected(
+        &report,
+        "signs.c",
+        &[
+            ("sum_lowered", "char 포인터"),
+            ("local_lowered", "char 포인터"),
+            ("minus_lowered", "char 포인터"),
+            ("literal_lowered", "char 포인터"),
+            ("call_lowered", "char 포인터"),
+            ("param_lowered", "char 포인터"),
+            ("chain_lowered", "char 포인터"),
+            ("mixed_lowered", "char 포인터"),
+            ("for_sum_lowered", "char 포인터"),
+            ("schar_lowered", "char 포인터"),
+            ("short_lowered", "char 포인터"),
+            ("char_lowered", "char 포인터"),
+            ("enum_lowered", "char 포인터"),
+            ("schar_for_chain", "char 포인터"),
+            ("short_chain", "char 포인터"),
+            ("schar_gap_chain", "char 포인터"),
+            ("schar_add_chain", "char 포인터"),
+        ],
+        &[
+            "size_zero",
+            "unsigned_zero",
+            "long_five",
+            "typedef_zero",
+            "narrow_on_the_way",
+            "uchar_chain",
+            "int_add_chain",
+        ],
+    );
+    assert!(
+        wrong.is_empty(),
+        "{} not as expected:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+    let out = rustport().arg("record").arg(&sample).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    for id in ["signs.c:sum_lowered", "signs.c:schar_for_chain"] {
+        refused(&sample, dir.path(), id, "char 포인터");
+    }
+}
+
+/// A `%m` beside a year or a minute is a month (issue #121, the code
+/// review of PR #119): `%Y`, `%y` and `%M` are no conversions of `printf`
+/// (C23 has none, glibc prints them back as written), so a literal
+/// holding one is a date format for `strftime` wherever it is kept (a
+/// variable, a table at file scope, a macro in a struct, the program's
+/// own wrapper), and the functions calling what sets `errno` are
+/// candidates again. Text handed straight to `puts` or `fputs` is no
+/// format either. What may still reach `printf` reads `errno` as before:
+/// a `%m` beside `%d` or `%H` only, a date format with a `%%` in it (a
+/// format of two passes: `strftime` leaves `%m` for `printf`), a `%Y`
+/// that is a percent sign and a `Y` (`5%%YoY`), text kept in a variable
+/// before it is printed, and a date format handed straight to what
+/// prints formats (`printf`, `syslog`, a variadic function of the
+/// program or a pointer to one, `vprintf`): glibc prints the `%Y` back
+/// as written and `errno` at the `%m`.
+#[test]
+fn a_c_month_in_a_date_format_reads_no_errno() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = probe_sample(
+        dir.path(),
+        "errm",
+        &[
+            ("errm.h", ERRM_H),
+            ("errm.c", ERRM_C),
+            ("main.c", ERRM_MAIN),
+        ],
+    );
+    let main_with = |file: &str, report: &str| {
+        let text = ERRM_MAIN
+            .replace("/*FILE*/\n", file)
+            .replace("/*REPORT*/\n", report);
+        assert_ne!(text, ERRM_MAIN, "{file}{report}");
+        text
+    };
+    let day = "    char day[32];\n    time_t t = 0;\n";
+    let stamp = "static void stamp(char *out, size_t size, const char *fmt)\n{\n    time_t t = 0;\n    strftime(out, size, fmt, gmtime(&t));\n}\n";
+    let mut wrong = Vec::new();
+    for (file, report) in [
+        // Kept in a variable.
+        (
+            "",
+            format!(
+                "{day}    const char *fmt = \"%Y-%m-%d\";\n    strftime(day, sizeof day, fmt, gmtime(&t));\n    puts(day);\n"
+            ),
+        ),
+        // In a table at file scope, a two-digit year in the second.
+        (
+            "static const char *const DATE_FORMATS[] = {\"%Y-%m-%d\", \"%d/%m/%y\"};\n",
+            format!(
+                "{day}    strftime(day, sizeof day, DATE_FORMATS[argc > 3], gmtime(&t));\n    puts(day);\n"
+            ),
+        ),
+        // Through the program's own wrapper.
+        (
+            stamp,
+            "    char day[32];\n    stamp(day, sizeof day, \"%m/%d/%Y\");\n    puts(day);\n"
+                .to_string(),
+        ),
+        // A macro in a struct.
+        (
+            "#define STAMP_FMT \"%Y%m%d-%H%M\"\nstruct style {\n    const char *fmt;\n    int utc;\n};\nstatic const struct style STYLE = {STAMP_FMT, 1};\n",
+            format!("{day}    strftime(day, sizeof day, STYLE.fmt, gmtime(&t));\n    puts(day);\n"),
+        ),
+        // The minute is its only letter `printf` has no use for.
+        (
+            "",
+            format!(
+                "{day}    const char *fmt = \"%m-%d %H:%M\";\n    strftime(day, sizeof day, fmt, gmtime(&t));\n    puts(day);\n"
+            ),
+        ),
+        // Text printed as it is.
+        ("", "    puts(\"100%match\");\n".to_string()),
+        ("", "    fputs(\"save 50% more\\n\", stdout);\n".to_string()),
+        (
+            "",
+            "    puts(argc > 3 ? \"50% more\" : (\"100%match\"));\n".to_string(),
+        ),
+    ] {
+        write(&sample.join("src/main.c"), &main_with(file, &report));
+        let found = suggest(&sample, dir.path());
+        for id in ["errm.c:root", "errm.c:parse_num", "errm.c:twice"] {
+            let e = entry(&found, id);
+            if e["reasons"] != json!([]) {
+                wrong.push(format!("{id} stays in C: {e}\n{file}{report}"));
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} not as expected:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+
+    // Still a read: nothing in the literal says it cannot reach `printf`.
+    let in_main = "errno를 읽으므로(main.c:main의 문자열 리터럴에 있는 %m)";
+    let in_file = "errno를 읽으므로(main.c의 문자열 리터럴에 있는 %m)";
+    let mut missed = Vec::new();
+    for (file, report, place) in [
+        // A month and a day only, an hour only.
+        (
+            "",
+            format!("{day}    const char *fmt = \"%m/%d\";\n    strftime(day, sizeof day, fmt, gmtime(&t));\n    puts(day);\n"),
+            in_main,
+        ),
+        (
+            "",
+            format!("{day}    const char *fmt = \"%H: %m\";\n    strftime(day, sizeof day, fmt, gmtime(&t));\n    puts(day);\n"),
+            in_main,
+        ),
+        // Two passes: `strftime` turns `%%m` into the `%m` `fprintf` prints.
+        (
+            "",
+            format!("{day}    const char *two = \"%Y-%m-%d %%s: %%m\\n\";\n    strftime(day, sizeof day, two, gmtime(&t));\n    fprintf(stderr, day, \"root\");\n"),
+            in_main,
+        ),
+        (
+            "static const char *const TWO = \"%y%m%d %%m\\n\";\n",
+            format!("{day}    strftime(day, sizeof day, TWO, gmtime(&t));\n    fprintf(stderr, day);\n"),
+            in_file,
+        ),
+        // A percent sign and a `Y`: a format `printf` takes.
+        (
+            "",
+            "    if (r != r)\n        printf(\"growth 5%%YoY: %m\\n\");\n".to_string(),
+            in_main,
+        ),
+        // A date format handed straight to what prints formats: glibc
+        // prints `%Y` back as written and `errno` at the `%m`.
+        (
+            "",
+            "    if (r != r)\n        printf(\"%Y-%m-%d\\n\");\n".to_string(),
+            in_main,
+        ),
+        (
+            "",
+            "    if (r != r)\n        fprintf(stderr, argc > 3 ? \"%d/%m/%y\\n\" : (\"%m-%d %H:%M\\n\"));\n".to_string(),
+            in_main,
+        ),
+        (
+            "",
+            "    if (r != r)\n        syslog(LOG_ERR, \"%Y root: %m\");\n".to_string(),
+            in_main,
+        ),
+        // The program's own variadic function, a pointer to one, and a
+        // `va_list` printer.
+        (
+            "static void complain(const char *fmt, ...)\n{\n    va_list ap;\n    va_start(ap, fmt);\n    vfprintf(stderr, fmt, ap);\n    va_end(ap);\n}\n",
+            "    if (r != r)\n        complain(\"%y%m%d root\\n\");\n".to_string(),
+            in_main,
+        ),
+        (
+            "",
+            "    int (*out)(const char *, ...) = printf;\n    if (r != r)\n        out(\"%M: %m\\n\");\n".to_string(),
+            in_main,
+        ),
+        (
+            "static void say(int n, ...)\n{\n    va_list ap;\n    va_start(ap, n);\n    vprintf(\"%Y-%m-%d\\n\", ap);\n    va_end(ap);\n}\n",
+            "    if (r != r)\n        say(1);\n".to_string(),
+            "errno를 읽으므로(main.c:say의 문자열 리터럴에 있는 %m)",
+        ),
+        // Not `puts`: the same text as a format, and kept in a variable.
+        (
+            "",
+            "    if (r != r)\n        printf(\"100%match\\n\");\n".to_string(),
+            in_main,
+        ),
+        (
+            "",
+            "    const char *text = \"100%match\";\n    puts(text);\n".to_string(),
+            in_main,
+        ),
+        // The stream of `fputs` is no text.
+        (
+            "",
+            "    const char *fmt = argc > 3 ? \"%s\" : \"root: %m\\n\";\n    fputs(\"done\\n\", stdout);\n    if (r != r)\n        fprintf(stderr, fmt, \"x\");\n".to_string(),
+            in_main,
+        ),
+    ] {
+        write(&sample.join("src/main.c"), &main_with(file, &report));
+        let found = suggest(&sample, dir.path());
+        for id in ["errm.c:root", "errm.c:parse_num"] {
+            if !reason_with(&found, id, "io", place) {
+                missed.push(format!(
+                    "{id} is not io: {}\n{file}{report}",
+                    entry(&found, id)
+                ));
+            }
+        }
+    }
+    assert!(
+        missed.is_empty(),
+        "{} missed:\n{}",
+        missed.len(),
+        missed.join("\n")
+    );
+}
+
+/// A percent sign in a sentence is no date conversion (both reviews of
+/// PR #127): `"100% yield: %m\n"` kept in a variable, in a table or
+/// handed to the program's own wrapper reaches `printf`, which prints
+/// `errno` at the `%m`. A blank, a quote, a star, a point or a length
+/// between the `%` and the `Y`, `y` or `M` is nothing `strftime` reads,
+/// so only its own flags and a width (`%-m`, `%04Y`) leave the literal a
+/// date format. A sentence with none of them between (`"used 50%MB:
+/// %m"`) still looks like one: a limit the docs name.
+#[test]
+fn a_c_percent_sign_in_a_sentence_is_no_date() {
+    let dir = tempfile::tempdir().unwrap();
+    let say = "static int say(const char *fmt)\n{\n    return printf(fmt);\n}\n";
+    let day = "    char day[32];\n    time_t t = 0;\n";
+    let padded = format!(
+        "{day}    const char *fmt = \"%-m/%-d %04Y\";\n    strftime(day, sizeof day, fmt, gmtime(&t));\n    puts(day);\n"
+    );
+    let wrong = errno_reads_missed(
+        dir.path(),
+        &[
+            (
+                "",
+                "    const char *fmt = \"100% yield: %m\\n\";\n    if (r != r)\n        fprintf(stderr, fmt);\n",
+                "main",
+            ),
+            (
+                say,
+                "    if (r != r)\n        say(\"swap at 100% Memory: %m\\n\");\n",
+                "main",
+            ),
+            (
+                say,
+                "    if (r != r)\n        say(\"grew 5%.Yet: %m\\n\");\n",
+                "main",
+            ),
+        ],
+        &[("", &padded)],
+    );
+    assert!(
+        wrong.is_empty(),
+        "{} not as expected:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+/// What the program does with a literal in `main.c` of the `errm` sample
+/// (`/*FILE*/` and `/*REPORT*/` of [`ERRM_MAIN`]), each shape in turn:
+/// the shapes of `reads` where `root` or `parse_num` is no `io` naming
+/// the place, and those of `none` where either is no candidate.
+fn errno_reads_missed(
+    dir: &Path,
+    reads: &[(&str, &str, &str)],
+    none: &[(&str, &str)],
+) -> Vec<String> {
+    let sample = probe_sample(
+        dir,
+        "errm",
+        &[
+            ("errm.h", ERRM_H),
+            ("errm.c", ERRM_C),
+            ("main.c", ERRM_MAIN),
+        ],
+    );
+    let found = |file: &str, report: &str| {
+        let text = ERRM_MAIN
+            .replace("/*FILE*/\n", file)
+            .replace("/*REPORT*/\n", report);
+        assert_ne!(text, ERRM_MAIN, "{file}{report}");
+        write(&sample.join("src/main.c"), &text);
+        suggest(&sample, dir)
+    };
+    let mut wrong = Vec::new();
+    for (file, report, place) in reads {
+        let text = format!("errno를 읽으므로(main.c:{place}의 문자열 리터럴에 있는 %m)");
+        let r = found(file, report);
+        for id in ["errm.c:root", "errm.c:parse_num"] {
+            if !reason_with(&r, id, "io", &text) {
+                wrong.push(format!("{id} is not io: {}\n{file}{report}", entry(&r, id)));
+            }
+        }
+    }
+    for (file, report) in none {
+        let r = found(file, report);
+        for id in ["errm.c:root", "errm.c:parse_num"] {
+            let e = entry(&r, id);
+            if e["reasons"] != json!([]) {
+                wrong.push(format!("{id} stays in C: {e}\n{file}{report}"));
+            }
+        }
+    }
+    wrong
+}
+
+/// A date format handed to what may print formats is printed, however the
+/// call or the literal is written (issue #121): the date rule is for a
+/// callee whose type shows a fixed list of arguments. One declared
+/// without a prototype, one behind a pointer to a function `typedef`
+/// (clang prints the `typedef`'s name, not its arguments) and one taking
+/// a `va_list` may print it, and so may a variadic function given the
+/// literal through `+ 0`, a comma, `?:` without its middle, a statement
+/// expression, `_Generic`, `&..[0]` or a compound literal. A literal in
+/// a call of its own inside the arguments is that call's.
+#[test]
+fn a_c_date_format_that_may_be_printed_reads_errno() {
+    let dir = tempfile::tempdir().unwrap();
+    let stamp = "static const char *stamp(char *out, size_t size, const char *fmt)\n{\n    time_t t = 0;\n    strftime(out, size, fmt, gmtime(&t));\n    return out;\n}\n";
+    let wrong = errno_reads_missed(
+        dir.path(),
+        &[
+            // The callee's type shows no argument list, or an open one.
+            ("", "    ((int (*)())printf)(\"%Y-%m-%d\\n\");\n", "main"),
+            (
+                "static int say(fmt)\n    const char *fmt;\n{\n    return printf(fmt);\n}\n",
+                "    say(\"%Y-%m-%d\\n\");\n",
+                "main",
+            ),
+            (
+                "typedef int printer(const char *, ...);\n",
+                "    printer *out = printf;\n    out(\"%Y-%m-%d\\n\");\n",
+                "main",
+            ),
+            (
+                "typedef int printer(const char *, ...);\nstruct ops {\n    printer *log;\n};\n",
+                "    struct ops ops = {printf};\n    ops.log(\"%Y-%m-%d\\n\");\n",
+                "main",
+            ),
+            (
+                "static void vsay(const char *fmt, va_list ap)\n{\n    vprintf(fmt, ap);\n}\nstatic void say(int n, ...)\n{\n    va_list ap;\n    va_start(ap, n);\n    vsay(\"%Y-%m-%d\\n\", ap);\n    va_end(ap);\n}\n",
+                "    say(1);\n",
+                "say",
+            ),
+            // The callee in parentheses, through `*`, chosen, cast.
+            ("", "    (printf)(\"%Y-%m-%d\\n\");\n", "main"),
+            ("", "    (*printf)(\"%Y-%m-%d\\n\");\n", "main"),
+            (
+                "static int quiet(const char *fmt, ...)\n{\n    return fmt == NULL;\n}\n",
+                "    (argc > 3 ? quiet : printf)(\"%Y-%m-%d\\n\");\n",
+                "main",
+            ),
+            (
+                "",
+                "    void *any = (void *)printf;\n    ((int (*)(const char *, ...))any)(\"%Y-%m-%d\\n\");\n",
+                "main",
+            ),
+            // The literal inside an expression.
+            ("", "    printf(\"%Y-%m-%d\\n\" + 0);\n", "main"),
+            ("", "    printf((v++, \"%Y-%m-%d\\n\"));\n", "main"),
+            (
+                "",
+                "    const char *fmt = argc > 3 ? \"x\" : NULL;\n    printf(fmt ?: \"%Y-%m-%d\\n\");\n",
+                "main",
+            ),
+            ("", "    printf(({ v++; \"%Y-%m-%d\\n\"; }));\n", "main"),
+            (
+                "",
+                "    printf(_Generic(v, int: \"%Y-%m-%d\\n\", default: \"x\"));\n",
+                "main",
+            ),
+            ("", "    printf(&\"%Y-%m-%d\\n\"[0]);\n", "main"),
+            ("", "    printf((const char[]){\"%Y-%m-%d\\n\"});\n", "main"),
+        ],
+        &[
+            // A fixed list of arguments, by name and through a pointer.
+            (
+                stamp,
+                "    char day[32];\n    const char *(*fill)(char *, size_t, const char *) = stamp;\n    puts(fill(day, sizeof day, \"%Y-%m-%d\"));\n",
+            ),
+            // Inside the arguments of `printf`, but another call's.
+            (
+                stamp,
+                "    char day[32];\n    printf(\"%s\\n\", stamp(day, sizeof day, \"%Y-%m-%d\"));\n",
+            ),
+        ],
+    );
+    assert!(
+        wrong.is_empty(),
+        "{} not as expected:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+/// A callee whose type clang writes as `typeof (printf) *` shows no list
+/// of arguments (the security review of PR #127): the parentheses are
+/// `typeof`'s own. A local, a file-scope one and a field may all print
+/// the date format they are handed. One with a list, through `typeof` of
+/// a pointer (clang resolves it) or written out, is read by its list.
+#[test]
+fn a_c_callee_behind_a_typeof_may_print_a_date_format() {
+    let dir = tempfile::tempdir().unwrap();
+    let stamp = "static const char *stamp(char *out, size_t size, const char *fmt)\n{\n    time_t t = 0;\n    strftime(out, size, fmt, gmtime(&t));\n    return out;\n}\n";
+    let wrong = errno_reads_missed(
+        dir.path(),
+        &[
+            (
+                "",
+                "    __typeof__(printf) *say = printf;\n    say(\"%Y-%m-%d\\n\");\n",
+                "main",
+            ),
+            (
+                "static __typeof__(printf) *real_printf = printf;\n",
+                "    real_printf(\"%Y-%m-%d\\n\");\n",
+                "main",
+            ),
+            (
+                "struct ops {\n    __typeof__(printf) *log;\n};\n",
+                "    struct ops ops = {printf};\n    ops.log(\"%Y-%m-%d\\n\");\n",
+                "main",
+            ),
+        ],
+        &[(
+            stamp,
+            "    char day[32];\n    __typeof__(&stamp) fill = stamp;\n    puts(fill(day, sizeof day, \"%Y-%m-%d\"));\n",
+        )],
+    );
+    assert!(
+        wrong.is_empty(),
+        "{} not as expected:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+/// The functions known by name to read `%m` another way or to print text
+/// as it is are the library's (the security review of PR #127): under
+/// such a name the program's own function may print the literal as a
+/// format. And the text of an `assert` is no format (the code review of
+/// PR #127): glibc hands `"v % m == 0"` to `__assert_fail`, which prints
+/// it as it is.
+#[test]
+fn a_c_text_function_of_the_program_may_print_a_format() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut wrong = errno_reads_missed(
+        dir.path(),
+        &[(
+            "static int strptime(const char *fmt)\n{\n    return printf(fmt);\n}\n",
+            "    if (r != r)\n        strptime(\"root: %m\\n\");\n",
+            "main",
+        )],
+        &[
+            (
+                "#include <assert.h>\n",
+                "    int m = 4;\n    assert(v % m == 0);\n",
+            ),
+            ("", "    puts(\"root: %m\");\n"),
+        ],
+    );
+    // `puts` and `fputs` of its own: `<stdio.h>` declares others.
+    for (name, more) in [("puts", ""), ("fputs", ", int level")] {
+        let sample = probe_sample(
+            dir.path(),
+            "errm",
+            &[(
+                "main.c",
+                &format!(
+                    "#include \"errm.h\"\n\nint printf(const char *, ...);\n\nstatic int {name}(const char *fmt{more})\n{{\n    return printf(fmt);\n}}\n\nint main(void)\n{{\n    double r = root(4.0);\n    if (r != r)\n        {name}(\"root: %m\\n\"{});\n    return parse_num(\"12\") != 12;\n}}\n",
+                    if more.is_empty() { "" } else { ", 1" }
+                ),
+            )],
+        );
+        let report = suggest(&sample, dir.path());
+        for id in ["errm.c:root", "errm.c:parse_num"] {
+            if !reason_with(&report, id, "io", "main.c:main의 문자열 리터럴에 있는 %m") {
+                wrong.push(format!("{id} is not io ({name}): {}", entry(&report, id)));
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} not as expected:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+/// glibc prints `errno` at a `%m` behind the length modifiers `Z` (its
+/// old name of `z`) and `wN`, `wfN` (C23) too (issue #121; glibc 2.41,
+/// run). Those of another conversion are none, `%w` alone is a weekday,
+/// and a `%m` that comes after a `%Z` is a `%m` of its own, as before.
+#[test]
+fn a_c_errno_behind_a_z_or_a_bit_width_is_a_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let wrong = errno_reads_missed(
+        dir.path(),
+        &[
+            (
+                "",
+                "    if (r != r)\n        fprintf(stderr, \"root: %Zm\\n\");\n",
+                "main",
+            ),
+            (
+                "",
+                "    const char *fmt = \"root: %w8m\\n\";\n    if (r != r)\n        fprintf(stderr, fmt);\n",
+                "main",
+            ),
+            (
+                "",
+                "    if (r != r)\n        syslog(LOG_ERR, \"root: %-20wf64m\");\n",
+                "main",
+            ),
+            (
+                "",
+                "    char day[32];\n    time_t t = 0;\n    const char *fmt = \"%Z%m\";\n    strftime(day, sizeof day, fmt, gmtime(&t));\n    puts(day);\n",
+                "main",
+            ),
+        ],
+        &[
+            ("", "    printf(\"%Zu m\\n\", sizeof v);\n"),
+            ("", "    printf(\"%w8d m\\n\", v);\n"),
+            (
+                "",
+                "    char day[32];\n    time_t t = 0;\n    const char *fmt = \"%wm\";\n    strftime(day, sizeof day, fmt, gmtime(&t));\n    puts(day);\n",
+            ),
+        ],
+    );
+    assert!(
+        wrong.is_empty(),
+        "{} not as expected:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
 /// Functions per file in the shapes below. clang's tree is about 50 KB a
 /// function here, and a file of 2000 is past the C frontend's 48 MB cap
 /// on it (refused, as it should be): the n functions are spread over
@@ -2302,6 +5059,34 @@ fn c_index_starts_and_addresses_of_2000_read_in_time() {
     });
 }
 
+/// One function that writes each of its two counts out n times through
+/// their addresses (`memcpy(out, &n, sizeof n)`) and then copies that
+/// much, the second count also handed to a function that may change it.
+fn lens_shapes(dir: &Path, n: usize) {
+    let mut text = String::from(
+        "#include <string.h>\n\nvoid grow(size_t *n);\n\nvoid pack(unsigned char *out, const unsigned char *a, size_t n, const unsigned char *b, size_t m)\n{\n",
+    );
+    for _ in 0..n {
+        text.push_str("    memcpy(out, &n, sizeof n);\n    memcpy(out, &m, sizeof m);\n");
+    }
+    text.push_str("    grow(&m);\n    memcpy(out, a, n);\n    memcpy(out, b, m);\n}\n");
+    write(&dir.join("src/lens.c"), &text);
+}
+
+/// The addresses of two counts taken 2000 times each, read in linear
+/// time: the one only read keeps its evidence, the other has none.
+#[test]
+fn c_counts_read_through_2000_addresses_read_in_time() {
+    in_linear_time("lens", lens_shapes, |dir, _| {
+        let (_, facts, _) =
+            rustport::partial::c::suggest::read_c(dir, Some(rustport::lang::Lang::C), false)
+                .unwrap_or_else(|e| panic!("{e:?}"));
+        let pack = facts.functions.iter().find(|f| f.name == "pack").unwrap();
+        assert!(pack.params[1].length, "{:?}", pack.params);
+        assert!(!pack.params[3].length, "{:?}", pack.params);
+    });
+}
+
 /// n functions over files of [`PER_FILE`], each printing through a format
 /// of several conversions, beside a table of two formats at file scope.
 /// Nothing reads `errno` but the `%m` in the last table of the last file.
@@ -2344,5 +5129,38 @@ fn c_formats_of_2000_functions_read_in_time() {
             "{:?}",
             root.reasons
         );
+    });
+}
+
+/// One function of n NUL loops over the first parameter, each started by
+/// the statement right before it and its index lowered after it; at the
+/// end a loop over the second parameter with another statement between
+/// its start and the loop.
+fn before_shapes(dir: &Path, n: usize) {
+    let mut text = String::from(
+        "#include <stddef.h>\n\nsize_t walk(const char *s, const char *t)\n{\n    size_t k = 0;\n    int i;\n",
+    );
+    for _ in 0..n {
+        text.push_str(
+            "    i = 0;\n    while (s[i])\n        i++;\n    i--;\n    k += (size_t)i;\n",
+        );
+    }
+    text.push_str("    i = 0;\n    k++;\n    while (t[i])\n        i++;\n    return k;\n}\n");
+    write(&dir.join("src/before.c"), &text);
+}
+
+/// The statement before each of n loops read in linear time: the loops
+/// started right before them give the string, the one with a statement
+/// between none (its index is lowered elsewhere).
+#[test]
+fn c_starts_before_2000_loops_read_in_time() {
+    in_linear_time("before", before_shapes, |dir, _| {
+        let (_, facts, _) =
+            rustport::partial::c::suggest::read_c(dir, Some(rustport::lang::Lang::C), false)
+                .unwrap_or_else(|e| panic!("{e:?}"));
+        let walk = &facts.functions[0];
+        assert_eq!(walk.name, "walk");
+        assert!(walk.params[0].string, "{:?}", walk.params);
+        assert!(!walk.params[1].string, "{:?}", walk.params);
     });
 }
