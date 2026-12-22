@@ -142,6 +142,12 @@ pub const WRITE_ONLY_ARGS: &[(&str, &[usize])] = &[
     ("__builtin___memset_chk", &[0]),
 ];
 
+/// Library functions that only read what these pointer arguments point
+/// to: the address of a count handed there as it is (`memcpy(dst, &n,
+/// sizeof n)`) changes no count ([`Uses::addressed`]).
+pub const READ_ONLY_ARGS: &[(&str, &[usize])] =
+    &[("memcpy", &[1]), ("memmove", &[1]), ("memcmp", &[0, 1])];
+
 /// The nodes one expression is read through.
 pub const MAX_EXPR_NODES: usize = 64;
 
@@ -296,11 +302,16 @@ pub struct Uses<'a> {
     /// cannot be negative there ([`sign_of`]), or with their address
     /// taken (a store through it is unseen).
     lowered: Vec<&'a str>,
-    /// Variables whose address is taken (`&p`, `&n`): a store through the
-    /// address (`*pp = TABLE`, `grow(&n)`) binds a pointer to anything and
-    /// changes a count, unseen. No evidence comes through them, as
-    /// through a variable bound to something else.
-    addressed: Vec<&'a str>,
+    /// Variables whose address is taken (`&p`, `&n`), with the node that
+    /// takes it: a store through the address (`*pp = TABLE`, `grow(&n)`)
+    /// binds a pointer to anything and changes a count, unseen. No
+    /// evidence comes through them, as through a variable bound to
+    /// something else, unless every such node of a count is one of
+    /// [`Uses::only_read`] ([`Uses::open_to_stores`]).
+    addressed: Vec<(&'a str, &'a Value)>,
+    /// The arguments library functions only read ([`READ_ONLY_ARGS`]),
+    /// without parentheses and casts.
+    only_read: Vec<&'a Value>,
     /// Pointer variables that may move back: changed by `--`, `-=` or `+=`
     /// a value that may be negative, or bound to a pointer read forward to
     /// nothing ([`As::Pointer`]: `q = p - 1`). No evidence comes through
@@ -372,6 +383,18 @@ fn bare(mut e: &Value) -> &Value {
             None => break,
         }
         steps += 1;
+    }
+    e
+}
+
+/// `e` without parentheses and any cast, written or not.
+fn uncast(mut e: &Value) -> &Value {
+    for _ in 0..MAX_EXPR_NODES {
+        e = bare(e);
+        match clang::children(e).first() {
+            Some(inner) if clang::kind(e) == "CStyleCastExpr" => e = inner,
+            _ => break,
+        }
     }
     e
 }
@@ -990,7 +1013,7 @@ impl<'a> Uses<'a> {
                         self.backs.push(v);
                     }
                     if opcode(n) == "&" {
-                        self.addressed.push(v);
+                        self.addressed.push((v, n));
                     }
                     if opcode(n) != "++" {
                         self.lowered.push(v);
@@ -1241,6 +1264,10 @@ impl<'a> Uses<'a> {
                 if is_pointer(a) && !write_only.contains(&i) {
                     self.reads.push(roots(a, read));
                 }
+            }
+            if let Some((_, at)) = READ_ONLY_ARGS.iter().find(|(f, _)| *f == name) {
+                self.only_read
+                    .extend(at.iter().filter_map(|&i| args.get(i)).map(uncast));
             }
         }
         let library = As::Pointer {
@@ -1516,7 +1543,8 @@ impl<'a> Uses<'a> {
     /// after the loop): the loop is a statement of a block, the one
     /// before it in that block gives the index an integer literal
     /// ([`Start::Literal`]), and the index is a parameter or a local the
-    /// body declares, `int` or wider ([`wide`]), its address never taken.
+    /// body declares, `int` or wider ([`wide`]), its address never taken
+    /// but to be read ([`Uses::open_to_stores`]).
     /// An unsigned value is no start here, though a `for` start and the
     /// whole body ([`Uses::starts_at_or_above`]) take one: it may be a
     /// negative made large (`base + from` for an `int from`, an unsigned
@@ -1536,7 +1564,7 @@ impl<'a> Uses<'a> {
             .copied()
             .chain(params.iter().map(|p| p.id))
             .collect();
-        let addressed: BTreeSet<&str> = self.addressed.iter().copied().collect();
+        let addressed: BTreeSet<&str> = self.open_to_stores().into_iter().collect();
         let before: BTreeMap<*const Value, &'a Value> = self
             .before
             .iter()
@@ -1552,11 +1580,31 @@ impl<'a> Uses<'a> {
         }
     }
 
+    /// The variables whose address is taken where a store through it may
+    /// follow ([`Uses::addressed`]): anywhere for a pointer, and for a
+    /// count at any place but an argument only read ([`READ_ONLY_ARGS`]).
+    /// One lookup a place.
+    fn open_to_stores(&self) -> Vec<&'a str> {
+        let only_read: BTreeSet<*const Value> = self
+            .only_read
+            .iter()
+            .map(|n| std::ptr::from_ref::<Value>(n))
+            .collect();
+        self.addressed
+            .iter()
+            .filter(|(_, n)| {
+                clang::children(n).first().is_some_and(is_pointer)
+                    || !only_read.contains(&std::ptr::from_ref::<Value>(n))
+            })
+            .map(|(v, _)| *v)
+            .collect()
+    }
+
     /// The variables that may hold something other than a parameter: one
     /// bound to an expression with no variable in it (`s = "fixed"`,
     /// `count = 2`), to one too large to read, or to a variable nothing
     /// binds (a global), a pointer that may move back ([`Uses::backs`]), a
-    /// variable whose address is taken ([`Uses::addressed`]),
+    /// variable whose address is taken ([`Uses::open_to_stores`]),
     /// and every variable bound to those; with `exact`, also one bound to
     /// anything but one variable as it is (`n - 1`). One walk along
     /// `bound_by` (variable to the variables bound to it).
@@ -1584,7 +1632,7 @@ impl<'a> Uses<'a> {
             })
             .map(|(v, _, _)| *v)
             .chain(self.backs.iter().copied())
-            .chain(self.addressed.iter().copied())
+            .chain(self.open_to_stores())
             .collect();
         let mut tainted: BTreeSet<&'a str> = BTreeSet::new();
         while let Some(v) = queue.pop() {

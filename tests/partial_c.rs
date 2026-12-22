@@ -3027,6 +3027,253 @@ fn a_c_count_whose_address_is_taken_counts_nothing() {
     refused(&sample, dir.path(), "counts.c:count_grow", "매개변수 n을");
 }
 
+const LENS_H: &str = r#"#ifndef LENS_H
+#define LENS_H
+#include <stddef.h>
+size_t frame_copy(unsigned char *dst, size_t dst_size, const unsigned char *src, size_t src_len);
+size_t frame_move(unsigned char *dst, size_t dst_size, const unsigned char *src, size_t src_len);
+int same_bytes(const unsigned char *a, size_t a_len, const unsigned char *b, size_t b_len);
+size_t len_kept(const char *s);
+size_t read_then_grow(unsigned char *dst, size_t dst_size, const unsigned char *src, size_t src_len);
+void count_filled(unsigned char *dst, size_t n, const unsigned char *head);
+void count_moved(unsigned char *dst, size_t n, size_t m);
+void count_through(unsigned char *dst, size_t n);
+void count_part(unsigned char *dst, size_t n);
+unsigned len_hashed(const unsigned char *src, size_t src_len);
+long text_kept(const char *s);
+#endif
+"#;
+
+/// A count written in front of the bytes it counts, or compared, by the
+/// library function that only reads it there; then the same call beside a
+/// change of the count, or with the count where the function writes.
+const LENS_C: &str = r#"#include <string.h>
+#include "lens.h"
+
+static void grow(size_t *n)
+{
+    *n += 64;
+}
+
+static unsigned mix(unsigned h, const unsigned char *p, size_t n)
+{
+    for (size_t i = 0; i < n; i++)
+        h = h * 31 + p[i];
+    return h;
+}
+
+size_t frame_copy(unsigned char *dst, size_t dst_size, const unsigned char *src, size_t src_len)
+{
+    if (dst_size < 8 || src_len > dst_size - 8)
+        return 0;
+    memcpy(dst, &src_len, sizeof src_len);
+    memcpy(dst + 8, src, src_len);
+    return src_len + 8;
+}
+
+size_t frame_move(unsigned char *dst, size_t dst_size, const unsigned char *src, size_t src_len)
+{
+    if (dst_size < 8 || src_len > dst_size - 8)
+        return 0;
+    memmove(dst + 8, src, src_len);
+    memmove(dst, (const unsigned char *)(&src_len), sizeof src_len);
+    return src_len + 8;
+}
+
+int same_bytes(const unsigned char *a, size_t a_len, const unsigned char *b, size_t b_len)
+{
+    if (memcmp(&a_len, &b_len, sizeof a_len) != 0)
+        return 0;
+    return memcmp(a, b, a_len) == 0 && memcmp(a, b, b_len) == 0;
+}
+
+size_t len_kept(const char *s)
+{
+    unsigned char head[sizeof(int)];
+    int n = 0;
+    while (s[n])
+        n++;
+    memcpy(head, &n, sizeof n);
+    n--;
+    return head[0] + (size_t)n;
+}
+
+size_t read_then_grow(unsigned char *dst, size_t dst_size, const unsigned char *src, size_t src_len)
+{
+    memcpy(dst, &src_len, sizeof src_len);
+    grow(&src_len);
+    if (src_len > dst_size)
+        return 0;
+    memcpy(dst, src, src_len);
+    return src_len;
+}
+
+void count_filled(unsigned char *dst, size_t n, const unsigned char *head)
+{
+    memcpy(&n, head, sizeof n);
+    memset(dst, 0, n);
+}
+
+void count_moved(unsigned char *dst, size_t n, size_t m)
+{
+    memmove(&n, &m, sizeof n);
+    memset(dst, 0, n);
+}
+
+void count_through(unsigned char *dst, size_t n)
+{
+    size_t *np = &n;
+    unsigned char head[sizeof n];
+    memcpy(head, &n, sizeof n);
+    *np += head[0] ? 4 : 0;
+    memset(dst, 0, n);
+}
+
+void count_part(unsigned char *dst, size_t n)
+{
+    unsigned char head[4];
+    memcpy(head, (const unsigned char *)&n + 1, sizeof head);
+    memset(dst, head[0], n);
+}
+
+unsigned len_hashed(const unsigned char *src, size_t src_len)
+{
+    unsigned h = mix(7, (const unsigned char *)&src_len, sizeof src_len);
+    return mix(h, src, src_len);
+}
+
+long text_kept(const char *s)
+{
+    char kept[sizeof s];
+    long k = 0;
+    memcpy(kept, &s, sizeof s);
+    while (*s) {
+        s++;
+        k++;
+    }
+    return k + (kept[0] == 0);
+}
+"#;
+
+/// Every buffer is as large as the changed count: the calls are ones C
+/// allows.
+const LENS_MAIN: &str = r#"#include <stdio.h>
+#include <string.h>
+#include "lens.h"
+
+int main(void)
+{
+    unsigned char big[160];
+    unsigned char from[160];
+    size_t three = 3;
+    memset(big, 7, sizeof big);
+    memset(from, 5, sizeof from);
+    printf("%zu %zu %d %zu\n", frame_copy(big, 64, from, 9), frame_move(big, 64, from, 9), same_bytes(big, 8, from, 8), len_kept("four"));
+    printf("%zu %u %d\n", read_then_grow(big, 160, from, 8), len_hashed(from, 8), text_kept("abc") >= 3);
+    count_filled(big, 4, (const unsigned char *)&three);
+    count_moved(big + 16, 4, 6);
+    count_through(big + 32, 4);
+    count_part(big + 48, 4);
+    printf("%d %d %d %d\n", big[2], big[21], big[35], big[51]);
+    return 0;
+}
+"#;
+
+/// The project's own `memcmp`, under the library's name, changes the
+/// count it is handed the address of.
+const LENS_OWN_C: &str = r#"#include "lens_own.h"
+
+static int memcmp(const void *a, const void *b, size_t n)
+{
+    size_t *at = (size_t *)a;
+    if (n == sizeof *at && a != b)
+        *at += 64;
+    return 0;
+}
+
+int own_same(const unsigned char *p, size_t n, size_t m)
+{
+    return memcmp(&n, &m, sizeof n) == 0 && memcmp(p, p, n) == 0;
+}
+"#;
+
+/// Reading a count through its address leaves it what it was (the code
+/// review of PR #127): a length written in front of the bytes it counts
+/// (`memcpy(dst, &src_len, sizeof src_len)`), moved there or compared
+/// with another is no change, so the function's sizes still count. This
+/// holds for the argument the library's `memcpy`, `memmove` and `memcmp`
+/// only read, handed `&n` as it is (through casts), and for an index
+/// (`len_kept`). It takes nothing from the shapes of issue #121's item 6:
+/// a change beside such a read, `&n` where the function writes, and a
+/// function of the project under one of those names still make it count
+/// nothing. So do, as before, an address inside the count, a project
+/// function that only reads it (what it does is not followed) and the
+/// address of a pointer.
+#[test]
+fn a_c_count_only_read_through_its_address_still_counts() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = probe_sample(
+        dir.path(),
+        "lens",
+        &[
+            ("lens.h", LENS_H),
+            ("lens.c", LENS_C),
+            ("main.c", LENS_MAIN),
+        ],
+    );
+    let report = suggest(&sample, dir.path());
+    let mut wrong = not_as_expected(
+        &report,
+        "lens.c",
+        &[
+            ("read_then_grow", "매개변수 src_len을"),
+            ("count_filled", "매개변수 n을"),
+            ("count_moved", "매개변수 n을"),
+            ("count_through", "매개변수 n을"),
+            ("count_part", "매개변수 n을"),
+            ("len_hashed", "매개변수 src_len을"),
+            ("text_kept", "char 포인터"),
+        ],
+        &["frame_copy", "frame_move", "same_bytes", "len_kept"],
+    );
+    let own = probe_sample(
+        dir.path(),
+        "lens_own",
+        &[
+            (
+                "lens_own.h",
+                "#ifndef LENS_OWN_H\n#define LENS_OWN_H\n#include <stddef.h>\nint own_same(const unsigned char *p, size_t n, size_t m);\n#endif\n",
+            ),
+            ("lens_own.c", LENS_OWN_C),
+            (
+                "main.c",
+                "#include <stdio.h>\n#include \"lens_own.h\"\n\nint main(void)\n{\n    static const unsigned char big[96];\n    printf(\"%d\\n\", own_same(big, 8, 4));\n    return 0;\n}\n",
+            ),
+        ],
+    );
+    let own_report = suggest(&own, dir.path());
+    wrong.extend(not_as_expected(
+        &own_report,
+        "lens_own.c",
+        &[("own_same", "매개변수 n을")],
+        &[],
+    ));
+    assert!(
+        wrong.is_empty(),
+        "{} not as expected:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+    let out = rustport().arg("record").arg(&sample).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    refused(
+        &sample,
+        dir.path(),
+        "lens.c:read_then_grow",
+        "매개변수 src_len을",
+    );
+}
+
 const BEFORE_H: &str = r#"#ifndef BEFORE_H
 #define BEFORE_H
 #include <stddef.h>
@@ -4671,6 +4918,34 @@ fn c_index_starts_and_addresses_of_2000_read_in_time() {
         assert!(walk.params[1].length, "{:?}", walk.params);
         assert!(!walk.params[3].string, "{:?}", walk.params);
         assert!(!walk.params[4].length, "{:?}", walk.params);
+    });
+}
+
+/// One function that writes each of its two counts out n times through
+/// their addresses (`memcpy(out, &n, sizeof n)`) and then copies that
+/// much, the second count also handed to a function that may change it.
+fn lens_shapes(dir: &Path, n: usize) {
+    let mut text = String::from(
+        "#include <string.h>\n\nvoid grow(size_t *n);\n\nvoid pack(unsigned char *out, const unsigned char *a, size_t n, const unsigned char *b, size_t m)\n{\n",
+    );
+    for _ in 0..n {
+        text.push_str("    memcpy(out, &n, sizeof n);\n    memcpy(out, &m, sizeof m);\n");
+    }
+    text.push_str("    grow(&m);\n    memcpy(out, a, n);\n    memcpy(out, b, m);\n}\n");
+    write(&dir.join("src/lens.c"), &text);
+}
+
+/// The addresses of two counts taken 2000 times each, read in linear
+/// time: the one only read keeps its evidence, the other has none.
+#[test]
+fn c_counts_read_through_2000_addresses_read_in_time() {
+    in_linear_time("lens", lens_shapes, |dir, _| {
+        let (_, facts, _) =
+            rustport::partial::c::suggest::read_c(dir, Some(rustport::lang::Lang::C), false)
+                .unwrap_or_else(|e| panic!("{e:?}"));
+        let pack = facts.functions.iter().find(|f| f.name == "pack").unwrap();
+        assert!(pack.params[1].length, "{:?}", pack.params);
+        assert!(!pack.params[3].length, "{:?}", pack.params);
     });
 }
 
