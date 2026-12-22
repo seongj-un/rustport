@@ -462,12 +462,13 @@ class Module:
             self.bind([node.name.id], ast.Constant(value=None))
         # Names bound under a top-level `if` or `try` (fallback imports,
         # `if TYPE_CHECKING:`) are module names too, and so are those `:=`
-        # binds in a statement's own expressions (a comprehension's too; a
-        # lambda's are its own) and those a `case` pattern takes from what
-        # is matched. The `except` blocks come last, as what a name holds
-        # is the `else` block's only where none ran.
-        stack = [] if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) \
-            else list(ast.iter_child_nodes(node))[::-1]
+        # binds in a statement's own expressions (a comprehension's too; of a
+        # lambda, a `def` or a `class` those in `run_outside`) and those a
+        # `case` pattern takes from what is matched. The `except` blocks
+        # come last, as what a name holds is the `else` block's only where
+        # none ran.
+        stack = (run_outside(node) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+                 else list(ast.iter_child_nodes(node)))[::-1]
         late = isinstance(node, (ast.Match, ast.TryStar, ast.AsyncFor, ast.AsyncWith))
         handlers = []
         while stack or handlers:
@@ -482,7 +483,9 @@ class Module:
                     self.top(project, child)
             elif isinstance(child, ast.ExceptHandler):
                 handlers.append(child)
-            elif not isinstance(child, ast.Lambda):
+            elif isinstance(child, ast.Lambda):
+                stack.extend(run_outside(child)[::-1])
+            else:
                 if isinstance(child, ast.NamedExpr):
                     self.late.append((list(stored_names(child.target)), child.value))
                 elif isinstance(child, (ast.MatchAs, ast.MatchStar, ast.MatchMapping)):
@@ -668,6 +671,15 @@ def dotted_chain(node, seen=None):
         attrs.reverse()
         return node.id, attrs
     return None
+
+
+def run_outside(node):
+    """The expressions of a `def`, a `class` or a lambda that run where it
+    is written, not in its own body: decorators, defaults and bases."""
+    if isinstance(node, ast.ClassDef):
+        return [*node.decorator_list, *node.bases, *node.keywords]
+    defaults = [*node.args.defaults, *(d for d in node.args.kw_defaults if d is not None)]
+    return defaults if isinstance(node, ast.Lambda) else [*node.decorator_list, *defaults]
 
 
 def all_args(args):
@@ -1885,7 +1897,10 @@ class Facts:
             elif found[0] == "function":
                 calls.add(f"{found[1]}:{found[2]}")
             elif found[0] == "class":
-                if used < len(attrs):
+                if node is value and id(node) in module.entered:
+                    # What its `__iter__` or `__enter__` gives.
+                    unknown = True
+                elif used < len(attrs):
                     named = self.method_of((found[1], found[2]), attrs[used])
                     if named is not None:
                         calls.add(named)

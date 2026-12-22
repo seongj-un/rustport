@@ -3267,6 +3267,47 @@ fn facts_count_a_call_of_a_name_bound_beside_a_star_import() {
     }
 }
 
+/// Reviews of PR #134: what entering or going through an object of a
+/// project class gives is not known (`Session.__enter__` returns a
+/// logger), so a function using the name bound to it is left out. A
+/// literal's items and a class's own constant are.
+#[test]
+fn suggest_counts_names_bound_by_entering_or_going_through_an_object() {
+    let text = r#"import logging
+
+
+class Session:
+    SIZE = 3
+
+    def __enter__(self):
+        return logging.getLogger("a")
+
+    def __exit__(self, *exc):
+        return None
+
+    def __iter__(self):
+        return iter([logging.getLogger("b")])
+
+
+with Session() as ENTERED:
+    pass
+for ITEM in Session():
+    pass
+for LISTED in [Session.SIZE, 4]:
+    pass
+"#;
+    let names = ["ENTERED", "ITEM", "LISTED"];
+    let app = text.to_string() + &rare_readers(&names);
+    let kept: Vec<&str> = names
+        .into_iter()
+        .filter(|name| {
+            let id = format!("app.py:r_{}", name.to_lowercase());
+            codes_of(&[("app.py", &app)], &id).is_empty()
+        })
+        .collect();
+    assert_eq!(kept, ["LISTED"]);
+}
+
 /// Reviews of PR #134: a hint naming a class two statements bind
 /// (`except ImportError: from slow import Box`, `else: from fast import
 /// Box`) is each of them, whichever comes last in the file, so a call of a
