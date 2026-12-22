@@ -2226,6 +2226,323 @@ fn a_c_index_started_by_an_assignment_chain_is_a_start() {
     refused(&sample, dir.path(), "chain.c:chain_wrap", "char 포인터");
 }
 
+const ENTER_H: &str = r#"#ifndef ENTER_H
+#define ENTER_H
+#include <stddef.h>
+size_t for_and(const char *s, int from, int flag);
+size_t for_or(const char *s, int from, int flag);
+size_t for_cond(const char *s, int from, int flag);
+size_t for_cond_else(const char *s, int from, int flag);
+size_t for_sizeof(const char *s, int from);
+size_t goto_in(const char *s, int from);
+size_t case_in(const char *s, int from, int flag);
+size_t goto_while(const char *s, int flag);
+long goto_bounded(const unsigned char *p, size_t n, int from);
+long goto_down(const unsigned char *p, size_t n, int flag);
+size_t for_choice(const char *s, int flag);
+size_t for_comma(const char *s);
+size_t for_void(const char *s);
+size_t for_decl_two(const char *s);
+size_t switch_inside(const char *s);
+size_t label_after(const char *s, int flag);
+long switch_bounded(const unsigned char *p, size_t n);
+long switch_down(const unsigned char *p, size_t n);
+#endif
+"#;
+
+/// Loops whose start may not have run when the condition is first read:
+/// a `for` start under `&&`, `||`, `?:` or `sizeof`, and a body a `goto`
+/// or an outer `switch` jumps into. Beside them the closest shapes that
+/// stay.
+const ENTER_C: &str = r#"#include "enter.h"
+
+size_t for_and(const char *s, int from, int flag)
+{
+    int i = from;
+    size_t k = 0;
+    for (flag && (i = 0); s[i]; i++)
+        k++;
+    return k;
+}
+
+size_t for_or(const char *s, int from, int flag)
+{
+    int i = from;
+    size_t k = 0;
+    for (flag || (i = 0); s[i]; i++)
+        k++;
+    return k;
+}
+
+size_t for_cond(const char *s, int from, int flag)
+{
+    int i = from;
+    size_t k = 0;
+    for (flag ? (i = 0) : 0; s[i]; i++)
+        k++;
+    return k;
+}
+
+size_t for_cond_else(const char *s, int from, int flag)
+{
+    int i = from;
+    size_t k = 0;
+    for (flag ? 0 : (i = 0); s[i]; i++)
+        k++;
+    return k;
+}
+
+size_t for_sizeof(const char *s, int from)
+{
+    int i = from;
+    size_t k = 0;
+    for ((void)sizeof(i = 0); s[i]; i++)
+        k++;
+    return k;
+}
+
+size_t goto_in(const char *s, int from)
+{
+    int i = from;
+    size_t k = 0;
+    if (from < 0)
+        goto in;
+    for (i = 0; s[i]; i++) {
+    in:
+        k++;
+    }
+    return k;
+}
+
+size_t case_in(const char *s, int from, int flag)
+{
+    int i = from;
+    size_t k = 0;
+    switch (flag) {
+    case 0:
+        for (i = 0; s[i]; i++) {
+    case 1:
+            k++;
+        }
+    }
+    return k;
+}
+
+size_t goto_while(const char *s, int flag)
+{
+    size_t k = 0;
+    if (flag)
+        goto in;
+    while (*s) {
+    in:
+        s++;
+        k++;
+    }
+    return k;
+}
+
+long goto_bounded(const unsigned char *p, size_t n, int from)
+{
+    long sum = 0;
+    size_t i = (size_t)from;
+    if (from)
+        goto in;
+    for (i = 0; i < n; i++) {
+    in:
+        sum += p[i];
+    }
+    return sum;
+}
+
+long goto_down(const unsigned char *p, size_t n, int flag)
+{
+    long sum = 0;
+    if (flag)
+        goto in;
+    while (n--) {
+    in:
+        sum += *p++;
+    }
+    return sum;
+}
+
+size_t for_choice(const char *s, int flag)
+{
+    int i, j;
+    size_t k = 0;
+    for (i = 0, j = flag ? 1 : 2; s[i]; i++)
+        k += (size_t)j;
+    return k;
+}
+
+size_t for_comma(const char *s)
+{
+    int i;
+    size_t k;
+    for (i = 0, k = 1; s[i]; i++)
+        k++;
+    return k;
+}
+
+size_t for_void(const char *s)
+{
+    int i;
+    size_t k = 0;
+    for ((void)(i = 0); s[i]; i++)
+        k++;
+    return k;
+}
+
+size_t for_decl_two(const char *s)
+{
+    size_t k = 0;
+    for (int j = 2, i = 0; s[i]; i++)
+        k += (size_t)j;
+    return k;
+}
+
+size_t switch_inside(const char *s)
+{
+    size_t k = 0;
+    for (int i = 0; s[i]; i++) {
+        switch (s[i]) {
+        case ' ':
+            k += 2;
+            break;
+        default:
+            k++;
+        }
+    }
+    return k;
+}
+
+size_t label_after(const char *s, int flag)
+{
+    size_t k = 0;
+    if (flag)
+        goto done;
+    for (int i = 0; s[i]; i++)
+        k++;
+done:
+    return k;
+}
+
+long switch_bounded(const unsigned char *p, size_t n)
+{
+    long sum = 0;
+    for (size_t i = 0; i < n; i++) {
+        switch (p[i]) {
+        case 0:
+            break;
+        default:
+            sum += p[i];
+        }
+    }
+    return sum;
+}
+
+long switch_down(const unsigned char *p, size_t n)
+{
+    long sum = 0;
+    while (n--) {
+        switch (n & 1) {
+        case 0:
+            sum += 2;
+            break;
+        default:
+            sum++;
+        }
+        sum += *p++;
+    }
+    return sum;
+}
+"#;
+
+/// Every call takes the path C allows: the starts run and no jump enters
+/// a loop.
+const ENTER_MAIN: &str = r#"#include <stdio.h>
+#include "enter.h"
+
+int main(void)
+{
+    const char text[] = "a b";
+    const unsigned char bytes[4] = {4, 0, 6, 7};
+    printf("%zu %zu %zu %zu %zu\n", for_and(text, 0, 1), for_or(text, 0, 0), for_cond(text, 0, 1), for_cond_else(text, 0, 0),
+           for_sizeof(text, 0));
+    printf("%zu %zu %zu %ld %ld\n", goto_in(text, 0), case_in(text, 0, 0), goto_while(text, 0), goto_bounded(bytes, 4, 0),
+           goto_down(bytes, 4, 0));
+    printf("%zu %zu %zu %zu %zu %zu %ld %ld\n", for_choice(text, 1), for_comma(text), for_void(text), for_decl_two(text),
+           switch_inside(text), label_after(text, 0), switch_bounded(bytes, 4), switch_down(bytes, 4));
+    return 0;
+}
+"#;
+
+/// A loop gives evidence only when its start has run by the time its
+/// condition is first read (issue #121, both reviews of PR #119). A `for`
+/// start that stores to the index under `&&`, `||`, `?:` or inside a
+/// `sizeof` may not run, the index keeping the value it had
+/// (`for (flag && (i = 0); s[i]; i++)` after `int i = from`): it is no
+/// start. A body holding a label, or a `case` of a `switch` around the
+/// loop, may be entered past the start and the first test, so such a
+/// loop shows nothing: no string, no reached n-th item, no count-down. A
+/// choice beside the start (`i = 0, j = flag ? 1 : 2`), a `switch` wholly
+/// inside the body and a label after the loop change nothing.
+#[test]
+fn a_c_loop_entered_past_its_start_gives_no_evidence() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = probe_sample(
+        dir.path(),
+        "enter",
+        &[
+            ("enter.h", ENTER_H),
+            ("enter.c", ENTER_C),
+            ("main.c", ENTER_MAIN),
+        ],
+    );
+    let report = suggest(&sample, dir.path());
+    let wrong = not_as_expected(
+        &report,
+        "enter.c",
+        &[
+            ("for_and", "char 포인터"),
+            ("for_or", "char 포인터"),
+            ("for_cond", "char 포인터"),
+            ("for_cond_else", "char 포인터"),
+            ("for_sizeof", "char 포인터"),
+            ("goto_in", "char 포인터"),
+            ("case_in", "char 포인터"),
+            ("goto_while", "char 포인터"),
+            ("goto_bounded", "매개변수 n을"),
+            ("goto_down", "매개변수 n을"),
+        ],
+        &[
+            "for_choice",
+            "for_comma",
+            "for_void",
+            "for_decl_two",
+            "switch_inside",
+            "label_after",
+            "switch_bounded",
+            "switch_down",
+        ],
+    );
+    assert!(
+        wrong.is_empty(),
+        "{} not as expected:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+    let out = rustport().arg("record").arg(&sample).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    for (id, expect) in [
+        ("enter.c:for_and", "char 포인터"),
+        ("enter.c:goto_in", "char 포인터"),
+        ("enter.c:goto_down", "매개변수 n을"),
+    ] {
+        refused(&sample, dir.path(), id, expect);
+    }
+}
+
 /// Functions per file in the shapes below. clang's tree is about 50 KB a
 /// function here, and a file of 2000 is past the C frontend's 48 MB cap
 /// on it (refused, as it should be): the n functions are spread over

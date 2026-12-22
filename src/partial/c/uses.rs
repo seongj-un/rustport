@@ -10,7 +10,9 @@
 //!   pointer that ends at the NUL and nowhere else (`while (*p)`,
 //!   `for (; s[i]; i++)`, `while ((c = *s++) != '\0')`), what walks to
 //!   the item (the pointer or the index) changed by one `++` every turn
-//!   and no other way, the body never leaving the loop early. The item is
+//!   and no other way, the body never leaving the loop early and no jump
+//!   entering it (a label, a `case` of a `switch` around the loop: true
+//!   of every loop that gives evidence here). The item is
 //!   the one the pointer is at (`*p`, `p[0]`) or the one at an index that
 //!   cannot be negative when the loop starts ([`Uses::starts_at_or_above`]):
 //!   `q[-1]`, `q[1]` and `s[i]` for an `int i = from` are no evidence. Or
@@ -216,6 +218,9 @@ struct Body<'a> {
     leaves: bool,
     /// `continue` of this loop: a turn may skip the rest of the body.
     skips: bool,
+    /// A label, or a `case` of a `switch` around this loop: a jump may
+    /// enter the body past the loop's start and its first test.
+    enters: bool,
     /// Variables a store, `++`, `--` or `&` changes.
     changes: Vec<Change<'a>>,
     /// Items reached through a subscript by one variable (`p[i]`,
@@ -717,12 +722,17 @@ fn subscript(n: &Value) -> Option<(Vec<&str>, &str)> {
 
 /// A `for` loop's start gives `var` a value that cannot be negative
 /// ([`sign_of`]) and does nothing else to it (`for (int i = 0; ..)`,
-/// `for (i = 0, k = 1; ..)`), read up to [`MAX_EXPR_NODES`] nodes.
+/// `for (i = 0, k = 1; ..)`), read up to [`MAX_EXPR_NODES`] nodes. One
+/// store at least is at a place the start always runs: reached from the
+/// start through declarations, parentheses, casts, `,` and `=` only. A
+/// store under `&&`, `||` or `?:` may not run and one inside `sizeof`
+/// never does (`for (flag && (i = 0); ..)`): the index keeps what it had.
 fn started_by(init: &Value, var: &str) -> bool {
     let mut sets = 0usize;
-    let mut stack = vec![init];
+    // (node, every node from the start down to it always runs its parts)
+    let mut stack = vec![(init, true)];
     let mut nodes = 0usize;
-    while let Some(n) = stack.pop() {
+    while let Some((n, always)) = stack.pop() {
         nodes += 1;
         if nodes > MAX_EXPR_NODES {
             return false;
@@ -748,9 +758,17 @@ fn started_by(init: &Value, var: &str) -> bool {
             if !value.is_some_and(|v| sign_of(v) != Sign::Unknown) {
                 return false;
             }
-            sets += 1;
+            sets += usize::from(always);
         }
-        stack.extend(children);
+        let always = always
+            && match clang::kind(n) {
+                "DeclStmt" | "VarDecl" | "ParenExpr" | "ImplicitCastExpr" | "CStyleCastExpr" => {
+                    true
+                }
+                "BinaryOperator" => matches!(opcode(n), "=" | ","),
+                _ => false,
+            };
+        stack.extend(children.iter().map(|c| (c, always)));
     }
     sets > 0
 }
@@ -790,7 +808,8 @@ fn decrement(e: &Value, do_loop: bool) -> Option<&str> {
 /// a branch only its condition: an `if`, `switch`, `while`, `?:`, the left
 /// of `&&`/`||`, and a `for` loop's start and condition. A `break` inside
 /// an inner loop or `switch`, or a `continue` inside an inner loop, does
-/// not leave this one.
+/// not leave this one; a `case` inside a `switch` of the body does not
+/// enter it from outside.
 fn scan_body<'a>(parts: &[&'a Value]) -> Option<Body<'a>> {
     let mut body = Body::default();
     // (node, reached every turn, inside an inner loop, inside a switch)
@@ -808,6 +827,8 @@ fn scan_body<'a>(parts: &[&'a Value]) -> Option<Body<'a>> {
             "ReturnStmt" | "GotoStmt" | "IndirectGotoStmt" => body.leaves = true,
             "BreakStmt" if !in_loop && !in_switch => body.leaves = true,
             "ContinueStmt" if !in_loop => body.skips = true,
+            "LabelStmt" => body.enters = true,
+            "CaseStmt" | "DefaultStmt" if !in_switch => body.enters = true,
             "UnaryOperator" if matches!(opcode(n), "++" | "--" | "&") => {
                 if let Some(v) = children.first().and_then(stored) {
                     body.changes.push((v, every, opcode(n) == "++"));
@@ -1006,7 +1027,9 @@ impl<'a> Uses<'a> {
 
     /// A loop: its condition and its body (a `for` loop's step with it).
     /// Nothing comes from a loop whose body may leave it early, skip the
-    /// rest of a turn, or is too large to read. A condition counting down
+    /// rest of a turn, be entered by a jump past the loop's start (a label
+    /// in it, a `case` of a `switch` around the loop), or is too large to
+    /// read. A condition counting down
     /// ([`count_down`]) gives a [`Step`]; one ending at a NUL
     /// ([`nul_test`]), a string (when the item is at an index, one that
     /// starts at zero or above: here in a `for` loop's own start, or as
@@ -1030,7 +1053,7 @@ impl<'a> Uses<'a> {
         let Some(body) = scan_body(&parts) else {
             return;
         };
-        if body.leaves || body.skips {
+        if body.leaves || body.skips || body.enters {
             return;
         }
         if let Some(count) = count_down(cond, kind == "DoStmt") {
