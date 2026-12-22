@@ -665,12 +665,13 @@ enum Taker {
 
 /// The type of what a call calls (`int (*)(const char *, ...)`, of a
 /// function's name and of a pointer alike) shows a fixed list of
-/// arguments. Not so with a `...` or a `va_list` anywhere in it (one of
-/// a parameter's own type counts too), without a prototype (`int (*)()`:
-/// the function may be variadic), and where clang prints a `typedef`'s
-/// name for the function type (`printer *`).
+/// arguments, the one behind its `(*)`. Not so with a `...` or a
+/// `va_list` anywhere in it (one of a parameter's own type counts too),
+/// without a prototype (`int (*)()`: the function may be variadic), and
+/// where clang prints a `typedef`'s name (`printer *`) or a `typeof`
+/// (`typeof (printf) *`) for the function type.
 fn fixed_arguments(ty: &str) -> bool {
-    ty.contains('(')
+    ty.contains("(*)(")
         && !["...", "()", "va_list"]
             .iter()
             .any(|open| ty.contains(open))
@@ -1227,6 +1228,28 @@ mod tests {
             assert!(prints_errno(literal, true), "{literal}");
         }
         assert!(!prints_errno(r#""%Y""#, true));
+    }
+
+    #[test]
+    fn only_a_list_behind_the_star_is_a_fixed_one() {
+        for ty in [
+            "int (*)(const char *)",
+            "size_t (*)(char *, size_t, const char *, const struct tm *)",
+            "void (*(*)(int, void (*)(int)))(int)",
+            "int (*)(void)",
+        ] {
+            assert!(fixed_arguments(ty), "{ty}");
+        }
+        for ty in [
+            "int (*)(const char *, ...)",
+            "int (*)()",
+            "void (*)(const char *, va_list)",
+            "printer *",
+            "typeof (printf) *",
+            "typeof (printer) *",
+        ] {
+            assert!(!fixed_arguments(ty), "{ty}");
+        }
     }
 
     #[test]

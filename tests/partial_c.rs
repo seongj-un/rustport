@@ -4666,6 +4666,47 @@ fn a_c_date_format_that_may_be_printed_reads_errno() {
     );
 }
 
+/// A callee whose type clang writes as `typeof (printf) *` shows no list
+/// of arguments (the security review of PR #127): the parentheses are
+/// `typeof`'s own. A local, a file-scope one and a field may all print
+/// the date format they are handed. One with a list, through `typeof` of
+/// a pointer (clang resolves it) or written out, is read by its list.
+#[test]
+fn a_c_callee_behind_a_typeof_may_print_a_date_format() {
+    let dir = tempfile::tempdir().unwrap();
+    let stamp = "static const char *stamp(char *out, size_t size, const char *fmt)\n{\n    time_t t = 0;\n    strftime(out, size, fmt, gmtime(&t));\n    return out;\n}\n";
+    let wrong = errno_reads_missed(
+        dir.path(),
+        &[
+            (
+                "",
+                "    __typeof__(printf) *say = printf;\n    say(\"%Y-%m-%d\\n\");\n",
+                "main",
+            ),
+            (
+                "static __typeof__(printf) *real_printf = printf;\n",
+                "    real_printf(\"%Y-%m-%d\\n\");\n",
+                "main",
+            ),
+            (
+                "struct ops {\n    __typeof__(printf) *log;\n};\n",
+                "    struct ops ops = {printf};\n    ops.log(\"%Y-%m-%d\\n\");\n",
+                "main",
+            ),
+        ],
+        &[(
+            stamp,
+            "    char day[32];\n    __typeof__(&stamp) fill = stamp;\n    puts(fill(day, sizeof day, \"%Y-%m-%d\"));\n",
+        )],
+    );
+    assert!(
+        wrong.is_empty(),
+        "{} not as expected:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
 /// glibc prints `errno` at a `%m` behind the length modifiers `Z` (its
 /// old name of `z`) and `wN`, `wfN` (C23) too (issue #121; glibc 2.41,
 /// run). Those of another conversion are none, `%w` alone is a weekday,
