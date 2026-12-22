@@ -3844,7 +3844,9 @@ fn facts_write_the_values_of_a_class_body_once_of_2000_in_time() {
 /// Facts of another version are refused, or read as holding something: a
 /// frontend that writes no table of class values (`RUSTPORT_PY_FRONTEND` at
 /// an older one) would make every class hold none, and `m` a method
-/// without effects. A class the table does not have is named by its id.
+/// without effects. So are facts with the table whose functions do not say
+/// which class's values they have (security review of PR #130). A class
+/// the table does not have is named by its id.
 #[test]
 fn suggest_refuses_facts_without_the_class_values() {
     let dir = tempfile::tempdir().unwrap();
@@ -3854,7 +3856,7 @@ fn suggest_refuses_facts_without_the_class_values() {
         "class C:\n    EMIT = print\n\n    def m(self, k):\n        return k\n",
     );
     let real = repo().join("frontends/python");
-    let with = |table: &str| {
+    let with = |line: &str, instead: &str| {
         let frontend = dir.path().join("frontend");
         for file in fs::read_dir(&real).unwrap() {
             let path = file.unwrap().path();
@@ -3865,9 +3867,8 @@ fn suggest_refuses_facts_without_the_class_values() {
         }
         let script = frontend.join("partial_facts.py");
         let text = fs::read_to_string(&script).unwrap();
-        let line = "        \"class_values\": facts.class_values_table(),\n";
         assert_eq!(text.matches(line).count(), 1);
-        write(&script, &text.replace(line, table));
+        write(&script, &text.replace(line, instead));
         rustport()
             .arg("suggest")
             .arg(dir.path())
@@ -3877,14 +3878,22 @@ fn suggest_refuses_facts_without_the_class_values() {
             .output()
             .unwrap()
     };
-    let out = with("");
-    assert_ne!(out.status.code(), Some(0), "{}", stdout_text(&out));
-    assert!(
-        stderr_text(&out).contains("부분 변환 분석 결과를 읽지 못했습니다"),
-        "{}",
-        stderr_text(&out)
+    let table = "        \"class_values\": facts.class_values_table(),\n";
+    let key = "            \"class_values\": class_values,\n";
+    for line in [table, key] {
+        let out = with(line, "");
+        assert_ne!(out.status.code(), Some(0), "{line}: {}", stdout_text(&out));
+        let said = stderr_text(&out);
+        assert!(
+            said.contains("부분 변환 분석 결과를 읽지 못했습니다"),
+            "{said}"
+        );
+        assert!(said.contains("missing field `class_values`"), "{said}");
+    }
+    let report = run_json(
+        &with(table, "        \"class_values\": {},\n"),
+        "an empty table",
     );
-    let report = run_json(&with("        \"class_values\": {},\n"), "an empty table");
     let e = entry(&report, "m.py:C.m");
     assert!(codes(e).contains(&"dynamic".to_string()), "{e}");
     assert!(details(e).contains("m.py:C. "), "{e}");

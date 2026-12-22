@@ -2051,6 +2051,7 @@ function factsOf(entry) {
     mutated_params: [...mutatedParams].sort(),
     reads_changing_state: [],
     return_shapes: [],
+    class_values: null,
     // Dropped before output: parts of module bindings handed to project
     // functions, a write when the function changes its parameter.
     handed_state: [...handedTo].map((s) => s.split("\0")),

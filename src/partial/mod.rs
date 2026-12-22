@@ -198,7 +198,11 @@ pub struct FunctionFacts {
     /// third review of PR #97).
     #[serde(default)]
     pub makes: Vec<String>,
-    /// For a method of a class in [`Facts::class_values`]: that class's id.
+    /// For a method of a class in [`Facts::class_values`]: that class's id,
+    /// else null. Without the key the facts are refused (serde alone reads
+    /// a missing `Option` as `None`): the method would lose its class's
+    /// values unseen (security review of PR #130).
+    #[serde(deserialize_with = "Option::deserialize")]
     pub class_values: Option<String>,
 }
 
