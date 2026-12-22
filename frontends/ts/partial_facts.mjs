@@ -151,6 +151,76 @@ function bare(e) {
   return e;
 }
 
+/** The outermost expression that is only `n` behind parentheses, casts and
+ * `!`: `bare` the other way round. */
+function wrapped(n) {
+  let e = n;
+  while (ts.isParenthesizedExpression(e.parent) || ts.isNonNullExpression(e.parent) || ts.isAsExpression(e.parent)
+    || ts.isSatisfiesExpression(e.parent) || ts.isTypeAssertionExpression(e.parent)) e = e.parent;
+  return e;
+}
+
+const isAssignment = (n) => ts.isBinaryExpression(n) && n.operatorToken.kind >= ts.SyntaxKind.FirstAssignment
+  && n.operatorToken.kind <= ts.SyntaxKind.LastAssignment;
+
+// `assignedTo` of the expressions it passed: the members of one literal
+// climb the literals around it once.
+const assignedNodes = new Map();
+
+/** Whether `n` is assigned to: the left of an assignment, the target of
+ * `for .. of` or `for .. in`, or a target in an array or object pattern
+ * there (`[Array.prototype.slice] = [fn]`, issue #124). */
+function assignedTo(n) {
+  const passed = [];
+  let found;
+  for (let e = wrapped(n); found === undefined; e = wrapped(e.parent)) {
+    const p = e.parent;
+    found = assignedNodes.get(e);
+    passed.push(e);
+    if (found !== undefined) break;
+    if (isAssignment(p)) found = p.left === e;
+    else if (ts.isForOfStatement(p) || ts.isForInStatement(p)) found = p.initializer === e;
+    else if (!(ts.isArrayLiteralExpression(p) || ts.isObjectLiteralExpression(p) || ts.isSpreadElement(p)
+      || ts.isSpreadAssignment(p) || (ts.isPropertyAssignment(p) && p.initializer === e))) found = false;
+  }
+  for (const e of passed) assignedNodes.set(e, found);
+  return found;
+}
+
+/** Every name and member an assignment to `target` changes, with the
+ * values it may get: `target` itself, or each target of an array or object
+ * pattern (`[a[i], { n: b.n }] = ..`, issue #124). `each(written, slot,
+ * whole)`: `slot.from` is the value (`whole`) or holds it, and so do the
+ * `from` of `slot.up`, .. (a default in a pattern stands before what the
+ * pattern is assigned). Defaults (`[x = 1]`) look like assignments of
+ * their own: they are added to `defaults`. */
+function assignedTargets(target, slot, whole, defaults, each) {
+  const stack = [[target, slot, whole]];
+  while (stack.length > 0) {
+    const [written, at, all] = stack.pop();
+    const e = bare(written);
+    if (ts.isArrayLiteralExpression(e)) {
+      for (const x of e.elements) {
+        if (!ts.isOmittedExpression(x)) stack.push([ts.isSpreadElement(x) ? x.expression : x, at, false]);
+      }
+    } else if (ts.isObjectLiteralExpression(e)) {
+      for (const x of e.properties) {
+        if (ts.isPropertyAssignment(x)) stack.push([x.initializer, at, false]);
+        else if (ts.isSpreadAssignment(x)) stack.push([x.expression, at, false]);
+        else if (ts.isShorthandPropertyAssignment(x)) {
+          const init = x.objectAssignmentInitializer;
+          stack.push([x.name, init ? { from: init, up: at, taken: -1 } : at, init !== undefined]);
+        }
+      }
+    } else if (e !== target && ts.isBinaryExpression(e) && e.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+      defaults.add(e);
+      stack.push([e.left, { from: e.right, up: at, taken: -1 }, true]);
+    } else {
+      each(written, at, all);
+    }
+  }
+}
+
 /** A number, string, template without substitutions, boolean, `null`,
  * `undefined` or signed number: a constant of it is no state. */
 function isPrimitiveLiteral(init) {
@@ -839,22 +909,14 @@ for (const sf of program.getSourceFiles()) {
           copyOverrideCandidates.push([n, [key]]);
         }
       };
-      let e = n;
-      while (ts.isParenthesizedExpression(e.parent) || ts.isNonNullExpression(e.parent) || ts.isAsExpression(e.parent)) {
-        e = e.parent;
-      }
+      const e = wrapped(n);
       const p = e.parent;
       if ((ts.isPropertyAccessExpression(p) || ts.isElementAccessExpression(p)) && p.expression === e) {
-        // The member itself may be behind a cast where it is assigned:
-        // `(Array.prototype.slice as unknown) = ..` (issue #124).
-        let target = p;
-        while (ts.isParenthesizedExpression(target.parent) || ts.isNonNullExpression(target.parent)
-          || ts.isAsExpression(target.parent) || ts.isSatisfiesExpression(target.parent)
-          || ts.isTypeAssertionExpression(target.parent)) target = target.parent;
-        const q = target.parent;
-        const assigned = (ts.isBinaryExpression(q) && q.left === target
-          && q.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && q.operatorToken.kind <= ts.SyntaxKind.LastAssignment)
-          || ts.isDeleteExpression(q)
+        // The member itself may be behind a cast where it is assigned
+        // (`(Array.prototype.slice as unknown) = ..`) and in a pattern
+        // (issue #124).
+        const q = wrapped(p).parent;
+        const assigned = assignedTo(p) || ts.isDeleteExpression(q)
           || ((ts.isPrefixUnaryExpression(q) || ts.isPostfixUnaryExpression(q))
             && (q.operator === ts.SyntaxKind.PlusPlusToken || q.operator === ts.SyntaxKind.MinusMinusToken));
         if (assigned) {
@@ -1540,6 +1602,38 @@ function insideElement(parts, owner) {
   return (owner ? parts - 1 : parts) >= 1;
 }
 
+/** Whether `e` takes an element out of its receiver (`ROWS.find(..)`,
+ * `queue.shift()`): by a standard container method, or by a method of that
+ * name on an `any`, which may be one (`const g = (...xs: any) => {
+ * xs.shift().push(9); }`, PR #128's second review). */
+function takesElement(e) {
+  if (!ts.isCallExpression(e) || !ts.isPropertyAccessExpression(bare(e.expression))) return false;
+  const method = bare(e.expression);
+  if (!ELEMENT_METHODS.has(method.name.text)) return false;
+  return containerMethod(method) || anyTyped(method.expression);
+}
+
+/** Whether the checker types `e` as `any`. */
+function anyTyped(e) {
+  try {
+    return (checker.getTypeAtLocation(e).flags & ts.TypeFlags.Any) !== 0;
+  } catch (err) {
+    if (err instanceof RangeError) return true;
+    throw err;
+  }
+}
+
+/** The arguments whose elements or values a standard function or
+ * constructor puts in the new object it makes (`Object.values(a)`, `new
+ * Map([[1, a]])`, `Object.assign({}, a)`), else undefined. */
+function copiedElements(e) {
+  if (ts.isNewExpression(e)) return HOLDING_CLASSES.has(globalCallee(e.expression)) ? e.arguments ?? [] : undefined;
+  if (!ts.isCallExpression(e)) return undefined;
+  const name = globalCallee(e.expression);
+  if (HOLDING_CALLS.has(name)) return e.arguments;
+  return ELEMENT_COPIES.has(name) ? e.arguments.slice(0, 1) : undefined;
+}
+
 /** Whether a written chain goes on from `e`, a call of a
  * `NEW_ARRAY_METHODS` method, to its receiver: always when the write lands
  * inside an element (a copy shares the receiver's elements, and anything
@@ -1612,8 +1706,7 @@ function writeRoot(expression, owner) {
       e = e.expression;
     } else if (ts.isBinaryExpression(e) && e.operatorToken.kind === ts.SyntaxKind.CommaToken) {
       e = e.right;
-    } else if (ts.isCallExpression(e) && ts.isPropertyAccessExpression(bare(e.expression))
-      && ELEMENT_METHODS.has(bare(e.expression).name.text) && containerMethod(bare(e.expression))) {
+    } else if (takesElement(e)) {
       parts += 1;
       e = bare(e.expression).expression;
     } else if (throughNewArray(e, parts, owner) || handsBackReceiver(e)) {
@@ -1645,13 +1738,20 @@ function eitherSideRoots(expression, owner) {
     } else if (ts.isNonNullExpression(e) || ts.isParenthesizedExpression(e) || ts.isAsExpression(e)
       || ts.isSatisfiesExpression(e) || ts.isTypeAssertionExpression(e)) {
       stack.push([e.expression, parts]);
-    } else if (ts.isCallExpression(e) && ts.isPropertyAccessExpression(bare(e.expression))
-      && ELEMENT_METHODS.has(bare(e.expression).name.text) && containerMethod(bare(e.expression))) {
+    } else if (takesElement(e)) {
       stack.push([bare(e.expression).expression, parts + 1]);
     } else if (throughNewArray(e, parts, owner) || handsBackReceiver(e)) {
       stack.push([bare(e.expression).expression, parts]);
     } else if (eitherSide(e)) {
       for (const side of eitherSide(e)) stack.push([side, parts]);
+    } else if (ts.isArrayLiteralExpression(e) || ts.isObjectLiteralExpression(e)) {
+      // `[...a][0].n = 1`, `({ out: a }).out.push(1)`: not the literal
+      // itself, what it holds.
+      if (insideElement(parts, owner)) {
+        for (const [v, spread] of literalValues(e)) stack.push([v, spread ? parts : parts - 1]);
+      }
+    } else if (copiedElements(e)) {
+      if (insideElement(parts, owner)) for (const a of copiedElements(e)) stack.push([ts.isSpreadElement(a) ? a.expression : a, parts]);
     } else if (ts.isIdentifier(e)) {
       roots.push({ root: e, parts });
     }
@@ -1893,15 +1993,23 @@ function factsOf(entry) {
     else if (k.kind === "state") writesState.add(k.id);
     if ((k.kind === "local" || k.kind === "param") && k.decl) noteWrite(k.decl, parts, owner);
   };
-  const assignedName = (target) => {
-    let e = target;
-    while (ts.isParenthesizedExpression(e) || ts.isNonNullExpression(e)) e = e.expression;
-    if (ts.isIdentifier(e)) {
-      const k = kindOf(e);
-      if (k.kind === "state") writesState.add(k.id);
-    } else {
-      written(e, true);
-    }
+  // Local or parameter declaration -> the slots of the values assigned to
+  // it after it is declared, with `whole` (`assignedTargets`).
+  const assignedValues = new Map();
+  const patternDefaults = new Set();
+  // `from`: the value, or for a loop's target (not `whole`) what holds it.
+  const assignedName = (target, from, whole = true) => {
+    assignedTargets(target, { from, up: undefined, taken: -1 }, whole, patternDefaults, (t, slot, all) => {
+      let e = t;
+      while (ts.isParenthesizedExpression(e) || ts.isNonNullExpression(e)) e = e.expression;
+      const name = bare(e);
+      const k = ts.isIdentifier(name) ? kindOf(name) : undefined;
+      if (e !== name || !k) written(e, true);
+      else if (k.kind === "state") writesState.add(k.id);
+      if (!slot.from || !k || (k.kind !== "local" && k.kind !== "param") || !k.decl) return;
+      if (!assignedValues.has(k.decl)) assignedValues.set(k.decl, []);
+      assignedValues.get(k.decl).push([slot, all]);
+    });
   };
   // A use of what `k` names at `n`: an identifier, or a namespace's member
   // read (`o.name`).
@@ -1971,8 +2079,9 @@ function factsOf(entry) {
     if (ts.isTypeNode(n) && !ts.isExpressionWithTypeArguments(n)) return;
     if (ts.isCallExpression(n) && n.expression.kind === ts.SyntaxKind.ImportKeyword) builtins.add("import()");
     if (ts.isMetaProperty(n)) builtins.add(n.getText(sf));
-    if (ts.isBinaryExpression(n) && n.operatorToken.kind >= ts.SyntaxKind.FirstAssignment
-      && n.operatorToken.kind <= ts.SyntaxKind.LastAssignment) assignedName(n.left);
+    if (isAssignment(n) && !patternDefaults.has(n)) {
+      assignedName(n.left, VALUE_ASSIGNMENTS.has(n.operatorToken.kind) ? n.right : undefined);
+    }
     if ((ts.isPrefixUnaryExpression(n) || ts.isPostfixUnaryExpression(n))
       && (n.operator === ts.SyntaxKind.PlusPlusToken || n.operator === ts.SyntaxKind.MinusMinusToken)) assignedName(n.operand);
     if (ts.isDeleteExpression(n)) written(n.expression, true);
@@ -1989,6 +2098,9 @@ function factsOf(entry) {
     if (ts.isForStatement(n) || ts.isForInStatement(n) || ts.isForOfStatement(n) || ts.isWhileStatement(n)
       || ts.isDoStatement(n)) {
       loopDepth = Math.max(loopDepth, depth + 1);
+      if ((ts.isForInStatement(n) || ts.isForOfStatement(n)) && !ts.isVariableDeclarationList(n.initializer)) {
+        assignedName(n.initializer, ts.isForOfStatement(n) ? n.expression : undefined, false);
+      }
       ts.forEachChild(n, (c) => visit(c, depth + 1, ownThis));
       return;
     }
@@ -2034,7 +2146,7 @@ function factsOf(entry) {
     if (h.writes || localWrites.has(decl) || cutWrite) for (const id of h.ids) writesState.add(id);
     for (const fn of h.handed) for (const id of h.ids) handedTo.add(`${id}\0${fn}`);
   }
-  for (const name of paramsChangedThroughOtherNames(node, params, localWrites, localUses, builtins)) {
+  for (const name of paramsChangedThroughOtherNames(node, params, localWrites, localUses, assignedValues, builtins)) {
     mutatedParams.add(name);
   }
   const isAsync = hasModifier(node, ts.SyntaxKind.AsyncKeyword);
@@ -2104,6 +2216,21 @@ function arrayCopy(call) {
   }
 }
 
+/** Whether an array (`arrayCopy` asked first) holds only primitives: what
+ * is written inside an element of a copy of it is then none of its own
+ * (`names.map((k) => [k, []])`, issue #124). */
+function primitiveElements(e) {
+  let type;
+  try {
+    type = checker.getNonNullableType(checker.getTypeAtLocation(e));
+  } catch (err) {
+    if (err instanceof RangeError) return false;
+    throw err;
+  }
+  return (type.isUnion() ? type.types : [type]).every((t) => (checker.isArrayType(t) || checker.isTupleType(t))
+    && checker.getTypeArguments(t).every((x) => (x.isUnion() ? x.types : [x]).every((y) => (y.flags & PRIMITIVE_TYPES) !== 0)));
+}
+
 /** Whether every member of a type is an array, a readonly array or a
  * tuple (Momus's note 2 on PR #105): a union of them (`Row[] | Row2[]`),
  * the receiver of `a?.slice()` without `null` and `undefined`, a type
@@ -2128,12 +2255,29 @@ function arrayTyped(type, depth) {
 // `null`, `undefined`), never an object a write could change (Momus's
 // note 1 on PR #105).
 const EITHER_SIDE = new Set([ts.SyntaxKind.QuestionQuestionToken, ts.SyntaxKind.BarBarToken]);
+// Standard functions whose result is a new array of their first argument's
+// elements or values (issue #124).
+const ELEMENT_COPIES = new Set(["Array.from", "Object.values", "Object.entries", "Object.fromEntries"]);
+// Those that put every argument, or its elements, in what they hand back.
+const HOLDING_CALLS = new Set(["Array.of", "Object.assign"]);
+const HOLDING_CLASSES = new Set(["Array", "Map", "Set", "WeakMap"]);
+// Assignments after which the left may be the right's value.
+const VALUE_ASSIGNMENTS = new Set([ts.SyntaxKind.EqualsToken, ts.SyntaxKind.QuestionQuestionEqualsToken,
+  ts.SyntaxKind.BarBarEqualsToken, ts.SyntaxKind.AmpersandAmpersandEqualsToken]);
 
 /** What an expression's result may be when it is one of its parts (issue
  * #101): both sides of `??` and `||`, the right of `&&` and of a comma
  * (issue #107: `(0, a)[0].n = 1`, `const c = (0, a)`), both branches of
- * `?:` (not its condition, which is only tested). */
+ * `?:` (not its condition, which is only tested). An assignment (`b = (c =
+ * a)`, issue #124) is the local it assigns, which holds the value and is
+ * followed from there, or else its right. */
 function eitherSide(e) {
+  if (isAssignment(e) && VALUE_ASSIGNMENTS.has(e.operatorToken.kind)) {
+    const name = bare(e.left);
+    const k = ts.isIdentifier(name) ? kindOf(name) : undefined;
+    if (k && (k.kind === "local" || k.kind === "param") && k.decl) return [e.left];
+    return e.operatorToken.kind === ts.SyntaxKind.EqualsToken ? [e.right] : [e.left, e.right];
+  }
   if (ts.isBinaryExpression(e) && EITHER_SIDE.has(e.operatorToken.kind)) return [e.left, e.right];
   if (ts.isBinaryExpression(e) && (e.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken
     || e.operatorToken.kind === ts.SyntaxKind.CommaToken)) return [e.right];
@@ -2195,12 +2339,6 @@ function freshStandardResult(call) {
  * calls of a name are read once, and each argument is handed out once per
  * level, however many functions and parameters the name stands for. */
 function innerCalls(localUses) {
-  const outermost = (n) => {
-    let e = n;
-    while (ts.isParenthesizedExpression(e.parent) || ts.isNonNullExpression(e.parent) || ts.isAsExpression(e.parent)
-      || ts.isSatisfiesExpression(e.parent) || ts.isTypeAssertionExpression(e.parent)) e = e.parent;
-    return e;
-  };
   // `at`: position -> what the parameter there gets, no position left out;
   // `open`: position -> what any parameter from there on may get; `handed`:
   // what the callback of a method gets, for a rest parameter counted whole.
@@ -2225,7 +2363,7 @@ function innerCalls(localUses) {
       });
     };
     for (const use of uses) {
-      const e = outermost(use);
+      const e = wrapped(use);
       const p = e.parent;
       if (ts.isPropertyAccessExpression(p) && p.expression === e && p.name.text === "call"
         && ts.isCallExpression(p.parent) && p.parent.expression === p) {
@@ -2252,7 +2390,7 @@ function innerCalls(localUses) {
     if (calls) return calls;
     byFunction.set(fn, (calls = [callsAt([fn])]));
     const names = (ts.isFunctionDeclaration(fn) || ts.isFunctionExpression(fn)) && fn.name ? [fn.name] : [];
-    const e = outermost(fn);
+    const e = wrapped(fn);
     const p = e.parent;
     if (ts.isVariableDeclaration(p)) names.push(p.name);
     if (ts.isBinaryExpression(p) && p.operatorToken.kind === ts.SyntaxKind.EqualsToken) names.push(bare(p.left));
@@ -2313,7 +2451,7 @@ function innerCalls(localUses) {
  * (`xs.push(1)`, `xs.sort()`, `xs[0] = v`) changes no parameter, changing
  * an element of it (`xs[0].n = 1`, `for (const r of xs) r.n = 1`) does
  * (issue #101, the corpus's `featuredPicks`). */
-function paramsChangedThroughOtherNames(node, params, localWrites, localUses, builtins) {
+function paramsChangedThroughOtherNames(node, params, localWrites, localUses, assignedValues, builtins) {
   const names = new Set();
   if (builtins.has("arguments")) names.add("arguments");
   const nameOf = (parameter) => params[node.parameters.indexOf(parameter)]?.name;
@@ -2337,16 +2475,20 @@ function paramsChangedThroughOtherNames(node, params, localWrites, localUses, bu
       } else if (ts.isNonNullExpression(x) || ts.isParenthesizedExpression(x) || ts.isAsExpression(x)
         || ts.isSatisfiesExpression(x) || ts.isTypeAssertionExpression(x)) {
         stack.push([x.expression, l]);
+      } else if (copiedElements(x)) {
+        if (l > 0) for (const a of copiedElements(x)) stack.push([ts.isSpreadElement(a) ? a.expression : a, 1]);
       } else if (ts.isCallExpression(x) && ts.isPropertyAccessExpression(bare(x.expression))) {
         const method = bare(x.expression);
         if (freshStandardResult(x)) continue;
         if (arrayCopy(x)) {
-          if (l > 0) stack.push([method.expression, l]);
+          if (l > 0 && !primitiveElements(method.expression)) stack.push([method.expression, l]);
         } else {
           stack.push([method.expression, RETURNS_RECEIVER.has(method.name.text) ? l : 1]);
         }
       } else if (eitherSide(x)) {
         for (const side of eitherSide(x)) stack.push([side, l]);
+      } else if (ts.isArrayLiteralExpression(x) || ts.isObjectLiteralExpression(x)) {
+        if (l > 0) for (const [v] of literalValues(x)) stack.push([v, 1]);
       } else if (ts.isIdentifier(x)) {
         const k = kindOf(x);
         if ((k.kind === "local" || k.kind === "param") && k.decl) found.push([k.decl, l]);
@@ -2369,6 +2511,17 @@ function paramsChangedThroughOtherNames(node, params, localWrites, localUses, bu
         l = 1;
       }
       decl = decl.parent;
+    }
+    // What it was assigned later (`let b; b = a`, `[b] = a`, `for (b of
+    // a)`, issue #124). Each slot is handed out once per level, whatever
+    // number of names a pattern has.
+    for (const [first, whole] of assignedValues.get(d) ?? []) {
+      let at = whole ? level : 1;
+      for (let slot = first; slot && slot.taken < at; slot = slot.up) {
+        slot.taken = at;
+        if (slot.from) found.push([slot.from, at]);
+        at = 1;
+      }
     }
     if (!decl) return found;
     if (ts.isParameter(decl)) {
@@ -2414,6 +2567,32 @@ function paramsChangedThroughOtherNames(node, params, localWrites, localUses, bu
     frontier = next;
   }
   return names;
+}
+
+/** The values an array or object literal holds that a write may reach
+ * (issue #124: `walk({ out: a })`, `for (const c of [a.x, a.y]) c.n = 1`,
+ * `[...a][0].n = 1`), each with whether it is spread, so that the literal
+ * holds its parts: not what the checker types as primitives. It is
+ * asked about neither a literal nor an expression with sides, only about
+ * the sides: for one inside n others it reads the n around it, again for
+ * each of them. */
+function literalValues(literal) {
+  const stack = [];
+  for (const x of ts.isArrayLiteralExpression(literal) ? literal.elements : literal.properties) {
+    if (ts.isSpreadElement(x) || ts.isSpreadAssignment(x)) stack.push([x.expression, true]);
+    else if (ts.isPropertyAssignment(x)) stack.push([x.initializer, false]);
+    else if (ts.isShorthandPropertyAssignment(x)) stack.push([x.name, false]);
+    else if (ts.isExpression(x) && !ts.isOmittedExpression(x)) stack.push([x, false]);
+  }
+  const found = [];
+  while (stack.length > 0) {
+    const [value, spread] = stack.pop();
+    const e = bare(value);
+    const sides = eitherSide(e);
+    if (sides) for (const side of sides) stack.push([side, spread]);
+    else if (ts.isArrayLiteralExpression(e) || ts.isObjectLiteralExpression(e) || !primitiveTyped(e)) found.push([e, spread]);
+  }
+  return found;
 }
 
 /** Where V8's coverage starts a function: its `function` (or `async`)
@@ -2483,6 +2662,8 @@ function topLevelWrites(sf, into) {
     const k = kindOf(r);
     if (k.kind === "state") into.add(k.id);
   };
+  const patternDefaults = new Set();
+  const noteAssigned = (target) => assignedTargets(target, undefined, true, patternDefaults, note);
   // A project function's changes are its own facts. Any other function at
   // module level may run later and is not followed as a function: an
   // `export default` arrow or anonymous function, an object literal's
@@ -2504,8 +2685,10 @@ function topLevelWrites(sf, into) {
       }
       return;
     }
-    if (ts.isBinaryExpression(n) && n.operatorToken.kind >= ts.SyntaxKind.FirstAssignment
-      && n.operatorToken.kind <= ts.SyntaxKind.LastAssignment) note(n.left);
+    if (isAssignment(n) && !patternDefaults.has(n)) noteAssigned(n.left);
+    if ((ts.isForInStatement(n) || ts.isForOfStatement(n)) && !ts.isVariableDeclarationList(n.initializer)) {
+      noteAssigned(n.initializer);
+    }
     if ((ts.isPrefixUnaryExpression(n) || ts.isPostfixUnaryExpression(n))
       && (n.operator === ts.SyntaxKind.PlusPlusToken || n.operator === ts.SyntaxKind.MinusMinusToken)) note(n.operand);
     if (ts.isDeleteExpression(n)) note(n.expression);

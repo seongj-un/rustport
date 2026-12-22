@@ -577,7 +577,8 @@ fn ts_suggest_takes_number_keys_and_bounds_the_argument_check() {
     let total = entry(&report, "edge.ts:total");
     assert!(codes(total).is_empty(), "{total}");
     assert_eq!(total["profile"]["calls"], 2000, "{total}");
-    // Changed through `[xs][0]`: only the run-time comparison sees it.
+    // Changed through what a callback hands back: only the run-time
+    // comparison sees it.
     let grow = entry(&report, "edge.ts:grow");
     assert_eq!(codes(grow), ["mutates_args"], "{grow}");
     assert!(details(grow).contains("케이스를 실행해 보니"), "{grow}");
@@ -3390,6 +3391,280 @@ fn ts_facts_of_16000_rest_parameters_of_one_name_read_in_time() {
             let params = params_changed(&[("lib.ts", &lib)], parameter);
             fastest = fastest.min(start.elapsed().as_secs_f64());
             assert_eq!(params["lib.ts:f"], ["a"], "{parameter}");
+        }
+        took.push(fastest);
+    }
+    assert!(took[1] < 3.0 * took[0] + 1.0, "{took:?}");
+}
+
+/// An assignment to a pattern changes every name and member in it, and so
+/// does `for (.. of ..)` over a target declared outside (issue #124):
+/// `[a[i], a[j]] = [a[j], a[i]]` was read as changing nothing.
+#[test]
+fn ts_facts_follow_the_targets_of_a_pattern() {
+    let lib = r#"type Bag = { n: number; k: number; rows: number[]; rest: unknown };
+export function swap(a: number[], i: number, j: number): void { [a[i], a[j]] = [a[j], a[i]]; }
+export function property(a: Bag, o: { n: number }): void { ({ n: a.n } = o); }
+export function defaulted(a: Bag, o: { n?: number }): void { ({ n: a.n = 1 } = o); }
+export function nested(a: number[], o: { x: number[][] }): void { ({ x: [[, a[0]]] } = o); }
+export function restOfArray(a: Bag, o: number[]): void { [, ...a.rows] = o; }
+export function restOfObject(a: Bag, o: Bag): void { ({ ...a.rest } = o); }
+export function cast(a: number[], o: unknown[]): void { [(a[0] as unknown)] = o; }
+export function forOf(a: number[], xs: number[]): void { for (a[0] of xs) { /* the target */ } }
+export function forIn(a: string[], o: object): void { for (a[0] in o) { /* the target */ } }
+export function forOfPattern(a: number[], xs: number[][]): void { for ([a[0]] of xs) { /* the target */ } }
+export function inner(a: number[]): void {
+  const flip = (v: number[], i: number, j: number): void => { [v[i], v[j]] = [v[j], v[i]]; };
+  flip(a, 0, 1);
+}
+export function local(a: number[], xs: number[]): void { const b = a; [b[0]] = xs; }
+export function onlyRead(a: number[]): number { let x = 0; let y = 0; [x, y] = [a[0], a[1]]; return x + y; }
+export function ownName(a: number[]): number[] { [a] = [[1]]; return a; }
+export function copied(a: number[]): number[] { const c = a.slice(); [c[0], c[1]] = [c[1], c[0]]; return c; }
+"#;
+    let params = params_changed(&[("lib.ts", lib)], "patterns");
+    assert_eq!(params.len(), 15);
+    for (f, params) in &params {
+        let expected: &[&str] = match f.as_str() {
+            "lib.ts:onlyRead" | "lib.ts:ownName" | "lib.ts:copied" => &[],
+            _ => &["a"],
+        };
+        assert_eq!(*params, expected, "{f}");
+    }
+}
+
+/// The same for module state: a pattern or a loop's target writes it, in a
+/// function and at module level, and its readers read what changes.
+#[test]
+fn ts_facts_follow_the_targets_of_a_pattern_into_module_state() {
+    let mut lib = String::from(
+        r#"const TABLE = [1, 2];
+let cur = 0;
+let short = 0;
+let filled = 0;
+let looped = 0;
+let key = "";
+let level = 0;
+let turn = 0;
+let fixed = 0;
+[level] = [2];
+for (turn of [1, 2]) { /* the target is module state */ }
+export function setTABLE(): void { [TABLE[0], TABLE[1]] = [TABLE[1], TABLE[0]]; }
+export function setcur(): void { [cur] = [1]; }
+export function setshort(o: { short: number }): void { ({ short } = o); }
+export function setfilled(o: { filled?: number }): void { ({ filled = 1 } = o); }
+export function setlooped(xs: number[]): void { for (looped of xs) { /* as above */ } }
+export function setkey(o: object): void { for (key in o) { /* as above */ } }
+"#,
+    );
+    let written = ["TABLE", "cur", "short", "filled", "looped", "key"];
+    for name in written.iter().chain(&["level", "turn", "fixed"]) {
+        lib.push_str(&format!(
+            "export function read{name}(): unknown {{ return {name} === null; }}\n"
+        ));
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    write(&src.join("package.json"), "{\"type\": \"module\"}\n");
+    write(&src.join("lib.ts"), &lib);
+    let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+    let function = |name: &str| {
+        let id = format!("lib.ts:{name}");
+        let f = facts.facts.functions.iter().find(|f| f.id == id);
+        f.unwrap_or_else(|| panic!("{id}"))
+    };
+    for name in written {
+        let state = [format!("lib.ts:{name}")];
+        assert_eq!(function(&format!("set{name}")).writes_state, state);
+        assert_eq!(function(&format!("read{name}")).reads_changing_state, state);
+    }
+    for name in ["level", "turn"] {
+        let f = function(&format!("read{name}"));
+        assert_eq!(f.reads_changing_state, [format!("lib.ts:{name}")]);
+    }
+    let fixed = function("readfixed");
+    assert_eq!(fixed.reads_state, ["lib.ts:fixed"]);
+    assert_eq!(fixed.reads_changing_state, [""; 0]);
+}
+
+/// A name declared first and given a parameter (or a part of one) later
+/// holds it like one that is declared with it (issue #124).
+#[test]
+fn ts_facts_follow_a_value_assigned_after_the_declaration() {
+    let lib = r#"type Row = { n: number; rows: number[] };
+export function assigned(a: number[]): void { let b: number[]; b = a; b.push(1); }
+export function again(a: number[]): void { let b: number[] = []; b = a; b.push(1); }
+export function property(a: Row): void { let b: number[]; ({ rows: b } = a); b.push(1); }
+export function element(a: number[][]): void { let b: number[]; [b] = a; b.push(1); }
+export function fallback(a: number[], o: { b?: number[] }): void { let b: number[]; ({ b = a } = o); b.push(1); }
+export function loop(a: Row[]): void { let r: Row; for (r of a) r.n = 1; }
+export function chained(a: number[]): void { let c: number[]; const b = (c = a); b.push(1); }
+export function direct(a: number[]): void { let b: number[]; (b = a).push(1); }
+export function nullish(a: number[]): void { let b: number[] | undefined; b ??= a; b.push(1); }
+export function either(a: number[]): void { let b: number[] | undefined; b ||= a; b.push(1); }
+export function both(a: number[]): void { let b: number[] | undefined = []; b &&= a; b.push(1); }
+export function cursor(a: { next: any; n: number }): void { let p = a; while (p.next) p = p.next; p.n = 1; }
+export function best(a: Row[]): void { let b: any = null; for (const r of a) if (!b || r.n > b.n) b = r; b.n = 0; }
+export function own(a: Row[]): Row[] { let b: Row[]; b = []; for (const r of a) b.push(r); return b; }
+export function copy(a: number[]): number[] { let b: number[]; b = a.slice(); b.push(1); return b; }
+export function counted(a: number[]): number { let n = 0; n += a.length; n += 1; return n; }
+export function found(a: Row[]): number { let b: any = null; for (const r of a) if (!b || r.n > b.n) b = r; return b.n; }
+"#;
+    let params = params_changed(&[("lib.ts", lib)], "assigned later");
+    assert_eq!(params.len(), 17);
+    for (f, params) in &params {
+        let expected: &[&str] = match f.as_str() {
+            "lib.ts:own" | "lib.ts:copy" | "lib.ts:counted" | "lib.ts:found" => &[],
+            // The other value `b` may get is a part of `o`.
+            "lib.ts:fallback" => &["a", "o"],
+            _ => &["a"],
+        };
+        assert_eq!(*params, expected, "{f}");
+    }
+}
+
+/// A write into an array or object literal, or into what a standard
+/// function or constructor makes of an array's elements, reaches what it
+/// holds (issue #124). A write to the literal or the copy itself does not.
+#[test]
+fn ts_facts_follow_a_value_a_literal_holds() {
+    let lib = r#"type Row = { n: number };
+export function pattern(a: number[]): void { const [b] = [a]; b.push(1); }
+export function member(a: number[]): void { const o = { out: a }; o.out.push(1); }
+export function loop(a: Row): void { for (const r of [a]) r.n = 1; }
+export function callback(a: Row): void { [a].forEach((r) => { r.n = 1; }); }
+export function argument(a: Row[]): void {
+  const walk = (o: { n: number; out: Row[] }): void => { o.out.push({ n: o.n }); };
+  walk({ n: 1, out: a });
+}
+export function spread(a: Row[]): void { const c = [...a]; c[0].n = 1; }
+export function members(a: { rows: Row[] }): void { const c = { ...a }; c.rows.push({ n: 1 }); }
+export function nested(a: Row): void { const o = [{ x: [a] }]; o[0].x[0].n = 1; }
+export function values(a: Record<string, Row>): void { for (const r of Object.values(a)) r.n = 0; }
+export function entries(a: Record<string, Row>): void { for (const [, r] of Object.entries(a)) r.n = 0; }
+export function from(a: Row[]): void { const c = Array.from(a); c[0].n = 1; }
+export function map(a: number[]): void { const m = new Map([[1, a]]); m.get(1)!.push(1); }
+export function byName(a: Row[]): void { const m = new Map(a.map((r) => [r.n, r] as const)); m.get(1)!.n = 2; }
+export function setOf(a: Row[]): void { for (const r of new Set(a)) r.n = 1; }
+export function assign(a: { rows: Row[] }): void { const c = Object.assign({}, a); c.rows.push({ n: 1 }); }
+export function assignInPlace(a: { rows: Row[] }): void { Object.assign({}, a).rows.push({ n: 1 }); }
+export function mapOnly(a: number[]): object { const m = new Map([[1, a]]); m.set(2, []); return m; }
+export function assignOnly(a: Row): Row { const c = Object.assign({}, a); c.n = 1; return c; }
+export function groups(a: string[]): object {
+  const m = new Map(a.map((k) => [k, [] as string[]] as const));
+  for (const k of a) m.get(k)!.push(k);
+  return m;
+}
+export function inPlace(a: Row): void { [a][0].n = 1; }
+export function memberInPlace(a: number[]): void { ({ out: a }).out.push(1); }
+export function spreadInPlace(a: Row[]): void { [...a].sort((x, y) => x.n - y.n)[0].n = 1; }
+export function copyInPlace(a: Row[]): void { const c = a.slice(); [...c][0].n = 1; }
+export function valuesInPlace(a: Record<string, Row>): void { Object.values(a)[0].n = 1; }
+export function literalOnly(a: Row): unknown[] { const c: unknown[] = [a]; c.push(1); return c; }
+export function memberOnly(a: number[]): object { const o = { n: a.length, xs: [] as number[] }; o.xs.push(1); return o; }
+export function copyOnly(a: Row[]): Row[] { const c = [...a]; c.push({ n: 1 }); return c; }
+export function fromOnly(a: Row[]): Row[] { const c = Array.from(a); c.push({ n: 1 }); return c; }
+export function elementInPlace(a: Row): void { [a][0] = { n: 1 }; }
+export function pushInPlace(a: Row[]): number { return [...a].push({ n: 1 }); }
+export function shadowed(a: Row[]): void {
+  const Object = { values: (x: Row[]): Row[] => x.map(() => ({ n: 1 })) };
+  for (const r of Object.values(a)) r.n = 0;
+}
+"#;
+    let params = params_changed(&[("lib.ts", lib)], "literals");
+    assert_eq!(params.len(), 31);
+    for (f, params) in &params {
+        let expected: &[&str] = match f.as_str() {
+            "lib.ts:literalOnly"
+            | "lib.ts:memberOnly"
+            | "lib.ts:copyOnly"
+            | "lib.ts:fromOnly"
+            | "lib.ts:mapOnly"
+            | "lib.ts:assignOnly"
+            | "lib.ts:groups"
+            | "lib.ts:elementInPlace"
+            | "lib.ts:pushInPlace"
+            | "lib.ts:shadowed" => &[],
+            _ => &["a"],
+        };
+        assert_eq!(*params, expected, "{f}");
+    }
+}
+
+/// An element taken out of an `any` (`shift`, `at`) and changed at once is
+/// one of the array it may be (PR #128's second review); one only read
+/// changes nothing.
+#[test]
+fn ts_facts_follow_an_element_taken_out_of_an_any() {
+    let lib = r#"type Row = { n: number };
+export function called(a: number[]): void { const g = (...xs: any): void => { xs.shift().push(9); }; g(a); }
+export function spliced(a: Row[]): void { const c = a.slice(); const d: any = c.splice(0, 1); d.shift().n = 9; }
+export function direct(a: any): void { a.at(0).push(1); }
+export function drained(a: Row[]): void {
+  const queue = a.slice();
+  const taken = queue.splice(0, 2);
+  let r: Row | undefined;
+  while ((r = taken.shift())) r.n = 0;
+}
+export function read(a: any): number { return a.at(0).n; }
+"#;
+    let params = params_changed(&[("lib.ts", lib)], "taken out of an any");
+    assert_eq!(params.len(), 5);
+    for (f, params) in &params {
+        let expected: &[&str] = if f == "lib.ts:read" { &[] } else { &["a"] };
+        assert_eq!(*params, expected, "{f}");
+    }
+}
+
+/// A standard method replaced in a pattern or by a loop's target (issue
+/// #124) is no copy any more; one only put in a literal still is.
+#[test]
+fn ts_facts_read_a_method_replaced_in_a_pattern() {
+    let lib = "export function f(a: number[]): void { const c = a.slice(); c.push(1); }\n";
+    let body = "function (this: any[]) { return this; }";
+    let projects: [(String, &[&str]); 5] = [
+        (format!("[Array.prototype.slice] = [{body}];\n"), &["a"]),
+        (
+            format!("({{ x: [(Array.prototype.slice as any)] }} = {{ x: [{body}] }});\n"),
+            &["a"],
+        ),
+        (
+            format!("for (Array.prototype.slice of [{body}]) {{ /* the target */ }}\n"),
+            &["a"],
+        ),
+        (
+            "export const all = [Array.prototype.slice, { s: Array.prototype.slice }];\n".into(),
+            &[],
+        ),
+        (
+            "export const own = (<any>Array.prototype).slice;\n".into(),
+            &[],
+        ),
+    ];
+    for (setup, expected) in projects {
+        let params = params_changed(&[("lib.ts", lib), ("setup.ts", &setup)], &setup);
+        assert_eq!(params["lib.ts:f"], expected, "{setup}");
+    }
+}
+
+/// Literals 300 deep, written through, take about as long as ones not
+/// written through: asking the checker for the type of each literal inside
+/// took 67 s where this takes 0.4.
+#[test]
+fn ts_facts_of_300_literals_inside_one_another_read_in_time() {
+    let mut took = Vec::new();
+    for (written, expected) in [("t", &[] as &[&str]), ("t.x", &["a"])] {
+        let lib = format!(
+            "export function f(a: number[]): void {{\n  const t: any = {}a{};\n  {written}.n = 1;\n}}\n",
+            "{ x: ".repeat(300),
+            " }".repeat(300)
+        );
+        let mut fastest = f64::MAX;
+        for _ in 0..2 {
+            let start = std::time::Instant::now();
+            let params = params_changed(&[("lib.ts", &lib)], written);
+            fastest = fastest.min(start.elapsed().as_secs_f64());
+            assert_eq!(params["lib.ts:f"], expected, "{written}");
         }
         took.push(fastest);
     }

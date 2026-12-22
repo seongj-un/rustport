@@ -24,10 +24,10 @@ export function shift(p: Point, by: number | null): Point {
 }
 
 /** Changes its argument through an expression the static facts do not
- * follow to a parameter: only the run-time comparison of the argument
- * sees it. */
+ * follow to a parameter (what a callback hands back): only the run-time
+ * comparison of the argument sees it. */
 export function grow(xs: number[]): number {
-  [xs][0].push(0);
+  [0].map(() => xs)[0].push(0);
   return xs.length;
 }
 
