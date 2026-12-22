@@ -2050,6 +2050,182 @@ fn a_c_pointer_whose_address_is_taken_gives_no_evidence() {
     }
 }
 
+/// What `out` and `stay` expect of the functions of `file` and the report
+/// does not show, each with its entry: every function of `out` has a
+/// `boundary` reason holding its text, and none of `stay` any reason.
+fn not_as_expected(report: &Value, file: &str, out: &[(&str, &str)], stay: &[&str]) -> Vec<String> {
+    let mut wrong = Vec::new();
+    for (name, text) in out {
+        let id = format!("{file}:{name}");
+        if !reason_with(report, &id, "boundary", text) {
+            wrong.push(format!("{name} crosses: {}", entry(report, &id)));
+        }
+    }
+    for name in stay {
+        let e = entry(report, &format!("{file}:{name}"));
+        if e["reasons"] != json!([]) {
+            wrong.push(format!("{name} stays in C: {e}"));
+        }
+    }
+    wrong
+}
+
+const CHAIN_H: &str = r#"#ifndef CHAIN_H
+#define CHAIN_H
+#include <stddef.h>
+int kept_for(const char *s, int c);
+int kept_while(const char *s, int c);
+size_t chain_three(const char *s);
+size_t chain_size(const char *s);
+size_t chain_unknown(const char *s, int from);
+size_t chain_narrow(const char *s);
+size_t chain_wrap(const char *s, int from);
+size_t chain_signed(const char *s, size_t from);
+#endif
+"#;
+
+/// An index started by an assignment in a chain (K&R's `squeeze` starts
+/// `i = j = 0`), and chains whose value may be negative at the index.
+const CHAIN_C: &str = r#"#include "chain.h"
+
+int kept_for(const char *s, int c)
+{
+    int i, j;
+    for (i = j = 0; s[i] != '\0'; i++)
+        if (s[i] != c)
+            j++;
+    return j;
+}
+
+int kept_while(const char *s, int c)
+{
+    int i, j;
+    i = j = 0;
+    while (s[i]) {
+        if (s[i] != c)
+            j++;
+        i++;
+    }
+    return j;
+}
+
+size_t chain_three(const char *s)
+{
+    int i, j, k;
+    for (i = j = k = 0; s[i]; i++)
+        k += j;
+    return (size_t)(i + k);
+}
+
+size_t chain_size(const char *s)
+{
+    size_t i;
+    unsigned j;
+    i = j = 0;
+    while (s[i])
+        i++;
+    return i + j;
+}
+
+size_t chain_unknown(const char *s, int from)
+{
+    int i, j;
+    size_t k = 0;
+    for (i = j = from; s[i]; i++)
+        k++;
+    return k + (size_t)j;
+}
+
+size_t chain_narrow(const char *s)
+{
+    int i;
+    signed char c;
+    size_t k = 0;
+    for (i = c = 200; s[i]; i++)
+        k++;
+    return k + (size_t)c;
+}
+
+size_t chain_wrap(const char *s, int from)
+{
+    size_t i;
+    unsigned u;
+    size_t k = 0;
+    for (i = u = from; s[i]; i++)
+        k++;
+    return k + u;
+}
+
+size_t chain_signed(const char *s, size_t from)
+{
+    size_t i;
+    int j;
+    size_t k = 0;
+    for (i = j = from; s[i]; i++)
+        k++;
+    return k + (size_t)j;
+}
+"#;
+
+/// `chain_narrow` starts before its pointer whatever it is given: never
+/// called.
+const CHAIN_MAIN: &str = r#"#include <stdio.h>
+#include "chain.h"
+
+static int never;
+
+int main(void)
+{
+    const char text[] = "a-b-c";
+    printf("%d %d %zu %zu\n", kept_for(text, '-'), kept_while(text, '-'), chain_three(text), chain_size(text));
+    printf("%zu %zu %zu %zu\n", chain_unknown(text, 1), never ? chain_narrow(text) : 0, chain_wrap(text, 2), chain_signed(text, 3));
+    return 0;
+}
+"#;
+
+/// The value of an assignment is the value it stores (issue #121, the
+/// code review of PR #119): `for (i = j = 0; s[i]; i++)` and `i = j = 0;`
+/// before a `while` start the index at zero as `i = 0` does, so the loop
+/// is a string's. The chain is read as the casts on the way are: one
+/// that stores a value that may be negative (`i = j = from`), narrows a
+/// literal (`i = c = 200` through a `signed char`) or changes the sign on
+/// the way (`size_t i = u = from` for an `int from`, `i = j = from` for a
+/// `size_t from` through an `int`) is no start.
+#[test]
+fn a_c_index_started_by_an_assignment_chain_is_a_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = probe_sample(
+        dir.path(),
+        "chain",
+        &[
+            ("chain.h", CHAIN_H),
+            ("chain.c", CHAIN_C),
+            ("main.c", CHAIN_MAIN),
+        ],
+    );
+    let report = suggest(&sample, dir.path());
+    let wrong = not_as_expected(
+        &report,
+        "chain.c",
+        &[
+            ("chain_unknown", "char 포인터"),
+            ("chain_narrow", "char 포인터"),
+            ("chain_wrap", "char 포인터"),
+            ("chain_signed", "char 포인터"),
+        ],
+        &["kept_for", "kept_while", "chain_three", "chain_size"],
+    );
+    assert!(
+        wrong.is_empty(),
+        "{} not as expected:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+    let out = rustport().arg("record").arg(&sample).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    refused(&sample, dir.path(), "chain.c:chain_wrap", "char 포인터");
+}
+
 /// Functions per file in the shapes below. clang's tree is about 50 KB a
 /// function here, and a file of 2000 is past the C frontend's 48 MB cap
 /// on it (refused, as it should be): the n functions are spread over

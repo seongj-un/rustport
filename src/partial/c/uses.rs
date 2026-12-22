@@ -434,16 +434,24 @@ enum Sign {
 /// The sign of a value stored to an index ([`Sign`]), read through
 /// parentheses and every cast on the way, written or not: `(size_t)from`
 /// for an `int from` is a negative number made large, and `int i = n` for
-/// a `size_t n` a large one made negative. A literal counts up to 127, or
-/// up to `INT_MAX` when no type on the way is narrower than `int`.
+/// a `size_t n` a large one made negative. An assignment is on the way
+/// as a cast to the type of its left side is, its value the one it
+/// stores (`i = j = 0`). A literal counts up to 127, or up to `INT_MAX`
+/// when no type on the way is narrower than `int`.
 fn sign_of(e: &Value) -> Sign {
     let mut e = e;
     let (mut unsigned_way, mut wide_way) = (true, true);
     let mut steps = 0;
-    while matches!(
-        clang::kind(e),
-        "ParenExpr" | "ImplicitCastExpr" | "CStyleCastExpr"
-    ) {
+    loop {
+        let assignment = clang::kind(e) == "BinaryOperator" && opcode(e) == "=";
+        if !assignment
+            && !matches!(
+                clang::kind(e),
+                "ParenExpr" | "ImplicitCastExpr" | "CStyleCastExpr"
+            )
+        {
+            break;
+        }
         let ty = unqualified(type_of(e));
         unsigned_way &= unsigned(&ty);
         wide_way &= !matches!(
@@ -451,7 +459,13 @@ fn sign_of(e: &Value) -> Sign {
             "char" | "signed char" | "unsigned char" | "short" | "unsigned short" | "_Bool"
         );
         steps += 1;
-        match clang::children(e).first() {
+        let children = clang::children(e);
+        let inner = if assignment {
+            children.get(1)
+        } else {
+            children.first()
+        };
+        match inner {
             Some(inner) if steps < MAX_EXPR_NODES => e = inner,
             _ => return Sign::Unknown,
         }
