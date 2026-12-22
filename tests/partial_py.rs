@@ -1973,6 +1973,358 @@ fn suggest_follows_module_names_holding_another_modules_name() {
     }
 }
 
+/// For each name in `names`, a function reading that module-level name on
+/// a branch the case does not take (`r_loop` reads `LOOP`).
+fn rare_readers(names: &[&str]) -> String {
+    let mut text = String::new();
+    for name in names {
+        text.push_str(&format!(
+            "\n\ndef r_{}(k: int, rare: bool) -> int:\n    if rare:\n        {name}.warning(\"x\")\n    return k\n",
+            name.to_lowercase()
+        ));
+    }
+    text
+}
+
+/// Issue #106: a module-level name is also bound by what is no assignment
+/// (`n1`: `for`, `with`, `:=`, a `match` pattern, `global` in a function,
+/// a star import), through the module's dict or object under a constant
+/// name (`n2`), and to what an attribute of another module or of a class
+/// holds (`n4`). Each name here is a logger, and a function using it on a
+/// branch the case never takes is left out, as input or output when the
+/// facts see what made the logger, else as one nothing settles. Constants
+/// bound the same ways stay (`width`, `height`), and so do names of a
+/// module that only reads its dict (`keep`), a module's constant and pure
+/// function, an enum-like constant and a class's name (`n4`). A class's
+/// value is no constant when the body binds it again (`TWICE`, `INBODY`)
+/// or code outside puts another there (`LATER`, `INHERITED`). A module
+/// that stores to its dict under a computed name (`n3`) or hands it on
+/// (`n5`) may bind any of its names: its constant is left out too.
+#[test]
+fn suggest_counts_names_bound_by_other_statements() {
+    let n1 = r#"import contextlib
+import logging
+
+from stars import *
+
+
+@contextlib.contextmanager
+def hold():
+    yield logging.getLogger("held")
+
+
+def declare():
+    global DECLARED
+    DECLARED = logging.getLogger("declared")
+
+
+declare()
+for LOOP in [logging.getLogger("loop")]:
+    pass
+for FIRST, (SECOND, *REST) in [(1, (logging.getLogger("second"), 2))]:
+    pass
+with hold() as HELD:
+    pass
+(WALRUS := logging.getLogger("walrus"))
+if (INIF := logging.getLogger("if")) is None:
+    pass
+ITEMS = [(INCOMP := logging.getLogger("comp")) for _ in (1,)]
+match logging.getLogger("match"):
+    case CAPTURED:
+        pass
+for WIDTH in [3]:
+    pass
+(HEIGHT := 4)
+
+
+def width(k: int) -> int:
+    return k + WIDTH
+
+
+def height(k: int) -> int:
+    return k + HEIGHT
+"#;
+    let n2 = r#"import logging
+import sys
+
+LOG = logging.getLogger("d")
+REPLACED = None
+KEEP = 3
+globals()["PLAIN"] = LOG
+globals()["REPLACED"] = LOG
+globals().update(UPDATED=LOG)
+globals().setdefault("DEFAULT", LOG)
+vars()["INVARS"] = LOG
+locals()["INLOCALS"] = LOG
+sys.modules[__name__].OFMODULE = LOG
+setattr(sys.modules[__name__], "BYSETATTR", LOG)
+NAMES = sorted(globals())
+HAS = "KEEP" in globals()
+TEXT = "{KEEP}".format(**globals())
+GOT = globals().get("KEEP")
+
+
+def keep(k: int) -> int:
+    return k + KEEP
+"#;
+    let n3 = r#"import logging
+
+LIMIT = 3
+for _name in ("COMPUTED",):
+    globals()[_name] = logging.getLogger("c")
+
+
+def limit(k: int) -> int:
+    return k + LIMIT
+"#;
+    let n4 = r#"import mod
+
+CHILD = mod.LOG.getChild("a")
+NESTED = [mod.LOG][0]
+OFCLASS = mod.Holder.LOG
+DEEP = mod.deep.LOG
+LATER = mod.Late.LOG
+INHERITED = mod.Below.LOG
+TWICE = mod.Twice.LOG
+INBODY = mod.Twice.INBODY
+LIM = mod.LIMIT + mod.Below.SIZE
+PURE = mod.pure
+RED = mod.Color.RED
+TITLE = mod.Holder.__name__
+
+
+def r_direct(k: int, rare: bool) -> int:
+    if rare:
+        mod.deep.LOG.warning("x")
+    return k
+
+
+def calm(k: int) -> int:
+    return PURE(k) + LIM + RED + len(TITLE)
+"#;
+    let n5 = r#"import logging
+
+LIMIT = 3
+
+
+def fill(names):
+    names["HANDED"] = logging.getLogger("h")
+
+
+fill(globals())
+
+
+def limit(k: int) -> int:
+    return k + LIMIT
+"#;
+    let module = r#"import logging
+
+import deep
+
+LOG = logging.getLogger("m")
+LIMIT = 3
+
+
+def pure(k: int) -> int:
+    return k + 1
+
+
+class Holder:
+    LOG = logging.getLogger("h")
+
+
+class Color:
+    RED = 1
+
+    def shade(self) -> int:
+        return self.RED
+
+
+class Late:
+    LOG = None
+    SIZE = 1
+
+
+class Below(Late):
+    pass
+
+
+class Twice:
+    LOG = None
+    LOG = logging.getLogger("t")
+    INBODY = None
+    if INBODY is None:
+        INBODY = logging.getLogger("b")
+
+
+Late.LOG = logging.getLogger("late")
+"#;
+    let logger = "import logging\n\nLOG = STAR = logging.getLogger(\"deep\")\n";
+    let of_n1 = [
+        "LOOP", "SECOND", "HELD", "WALRUS", "INIF", "INCOMP", "CAPTURED", "DECLARED", "STAR",
+    ];
+    let of_n2 = [
+        "PLAIN",
+        "REPLACED",
+        "UPDATED",
+        "DEFAULT",
+        "INVARS",
+        "INLOCALS",
+        "OFMODULE",
+        "BYSETATTR",
+    ];
+    let of_n4 = [
+        "CHILD",
+        "NESTED",
+        "OFCLASS",
+        "DEEP",
+        "LATER",
+        "INHERITED",
+        "TWICE",
+        "INBODY",
+    ];
+    let sources = [
+        ("n1", n1, &of_n1[..], "n1.width(1), n1.height(1)"),
+        ("n2", n2, &of_n2[..], "n2.keep(1)"),
+        ("n3", n3, &["COMPUTED"][..], "n3.limit(1)"),
+        ("n4", n4, &of_n4[..], "n4.r_direct(1, rare), n4.calm(1)"),
+        ("n5", n5, &["HANDED"][..], "n5.limit(1)"),
+    ];
+    let mut main = String::from(
+        "import sys\n\nimport n1\nimport n2\nimport n3\nimport n4\nimport n5\n\nif __name__ == \"__main__\":\n    rare = len(sys.argv) > 1\n",
+    );
+    let mut files = vec![
+        ("mod.py".to_string(), module.to_string()),
+        ("deep.py".to_string(), logger.to_string()),
+        ("stars.py".to_string(), logger.to_string()),
+    ];
+    for (file, text, names, calls) in sources {
+        files.push((
+            format!("{file}.py"),
+            text.to_string() + &rare_readers(names),
+        ));
+        main.push_str(&format!("    print({calls})\n"));
+        for name in names {
+            main.push_str(&format!("    {file}.r_{}(1, rare)\n", name.to_lowercase()));
+        }
+    }
+    files.push(("main.py".to_string(), main));
+    let files: Vec<(&str, &str)> = files.iter().map(|(f, t)| (&f[..], &t[..])).collect();
+    let dir = tempfile::tempdir().unwrap();
+    let sample = py_sample(dir.path(), "binds", &files, &[("plain", "[]")]);
+    let report = suggest(&sample, false, dir.path());
+    let kept: Vec<&str> = report["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["id"].as_str().unwrap())
+        .filter(|id| id.starts_with('n'))
+        .collect();
+    let mut sorted = kept.clone();
+    sorted.sort_unstable();
+    assert_eq!(
+        sorted,
+        ["n1.py:height", "n1.py:width", "n2.py:keep", "n4.py:calm"]
+    );
+    for (id, code) in [
+        ("n1.py:r_loop", "io"),
+        ("n1.py:r_second", "io"),
+        ("n1.py:r_held", "bundle"),
+        ("n1.py:r_walrus", "io"),
+        ("n1.py:r_inif", "io"),
+        ("n1.py:r_incomp", "io"),
+        ("n1.py:r_captured", "dynamic"),
+        ("n1.py:r_declared", "dynamic"),
+        ("n1.py:r_star", "dynamic"),
+        ("n2.py:r_plain", "dynamic"),
+        ("n2.py:r_replaced", "dynamic"),
+        ("n2.py:r_ofmodule", "dynamic"),
+        ("n3.py:limit", "dynamic"),
+        ("n4.py:r_child", "io"),
+        ("n4.py:r_ofclass", "dynamic"),
+        ("n4.py:r_later", "dynamic"),
+        ("n4.py:r_inherited", "dynamic"),
+        ("n4.py:r_twice", "dynamic"),
+        ("n4.py:r_inbody", "dynamic"),
+        ("n4.py:r_deep", "io"),
+        ("n4.py:r_direct", "io"),
+        ("n5.py:limit", "dynamic"),
+    ] {
+        let e = entry(&report, id);
+        assert!(codes(e).contains(&code.to_string()), "{id}: {e}");
+    }
+}
+
+/// Names bound by more than assignments (issue #106) on worst shapes,
+/// n = 2000 and 4000 (4000 within three times 2000 plus a second): n names
+/// bound through the module's dict, n by `:=` in a comprehension, n to the
+/// end of a chain of module attributes and n to a constant of one class,
+/// each used by a function of its own. 4000 stays within twice the same functions using names assigned
+/// one by one, plus two seconds: a growth from n to 2n alone may hide a
+/// module read again for every name.
+#[test]
+fn facts_follow_names_bound_by_other_statements_of_2000_in_time() {
+    let mut took = Vec::new();
+    for (n, plain) in [(2000usize, false), (4000, false), (4000, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        write(&dir.path().join("deep.py"), "OUT = print\n");
+        write(&dir.path().join("mod.py"), "import deep\n");
+        let mut text = String::from("import mod\n\n\nclass Of:\n");
+        for i in 0..n {
+            text.push_str(&format!("    N{i} = {i}\n"));
+        }
+        for i in 0..n {
+            text.push_str(&if plain {
+                format!("A{i} = print\nB{i} = print\nC{i} = print\nD{i} = {i}\n")
+            } else {
+                format!("globals()[\"A{i}\"] = print\n[(B{i} := print) for _ in (1,)]\nC{i} = mod.deep.OUT\nD{i} = Of.N{i}\n")
+            });
+        }
+        for i in 0..n {
+            text.push_str(&format!(
+                "\n\ndef f{i}(k: int) -> int:\n    A{i}(k)\n    B{i}(k)\n    C{i}(k)\n    return k + D{i}\n"
+            ));
+        }
+        write(&dir.path().join("names.py"), &text);
+        let mut fastest = f64::MAX;
+        for _ in 0..2 {
+            let started = Instant::now();
+            let facts =
+                rustport::partial::read_facts(dir.path()).unwrap_or_else(|e| panic!("{e:?}"));
+            let elapsed = started.elapsed();
+            assert!(elapsed.as_secs() < 60, "n={n}: {elapsed:?}");
+            assert_eq!(facts.functions.len(), n);
+            for i in [0, n - 1] {
+                let id = format!("names.py:f{i}");
+                let f = facts.functions.iter().find(|f| f.id == id).unwrap();
+                assert_eq!(f.builtins, ["print"], "{id}");
+                assert!(f.made_unknown.is_empty(), "{id}: {f:?}");
+                let unknown: Vec<&str> = f.unknown_calls.iter().map(|(_, c)| c.as_str()).collect();
+                let expected = if plain {
+                    Vec::new()
+                } else {
+                    vec![format!("A{i}")]
+                };
+                assert_eq!(unknown, expected, "{id}");
+            }
+            fastest = fastest.min(elapsed.as_secs_f64());
+        }
+        took.push(fastest);
+    }
+    assert!(
+        took[1] < 3.0 * took[0] + 1.0,
+        "n=2000 {:.2}s, n=4000 {:.2}s",
+        took[0],
+        took[1]
+    );
+    assert!(
+        took[1] < 2.0 * took[2] + 2.0,
+        "bound by other statements {:.2}s, assigned {:.2}s",
+        took[1],
+        took[2]
+    );
+}
+
 /// Security review of PR #130: one expression nested too deep to write
 /// out (a sum of 400 terms) in a class decorator or in a `*` or `**`
 /// argument ended the reading of the whole project with a
