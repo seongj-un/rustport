@@ -647,6 +647,71 @@ function wholesaleStates(changed) {
   }
 }
 
+/** The module bindings whose value `init` makes part of its own: in a
+ * literal, behind a member read, as either side of an operator, and handed
+ * to a standard function or constructor that keeps its arguments. */
+function heldStates(init) {
+  const held = new Set();
+  const stack = [init];
+  while (stack.length > 0) {
+    const e = bare(stack.pop());
+    if (!e || isPrimitiveLiteral(e) || makesPrimitive(e)) continue;
+    if (ts.isIdentifier(e)) {
+      const k = kindOf(e);
+      if (k.kind === "state") held.add(k.id);
+    } else if (ts.isObjectLiteralExpression(e)) {
+      for (const p of e.properties) {
+        if (ts.isShorthandPropertyAssignment(p)) stack.push(p.name);
+        else if (ts.isPropertyAssignment(p)) stack.push(p.initializer);
+        else if (ts.isSpreadAssignment(p)) stack.push(p.expression);
+      }
+    } else if (ts.isArrayLiteralExpression(e)) {
+      for (const x of e.elements) stack.push(ts.isSpreadElement(x) ? x.expression : x);
+    } else if (ts.isPropertyAccessExpression(e) || ts.isElementAccessExpression(e)) {
+      stack.push(e.expression);
+    } else if (ts.isConditionalExpression(e)) {
+      stack.push(e.whenTrue, e.whenFalse);
+    } else if (ts.isBinaryExpression(e)) {
+      stack.push(e.left, e.right);
+    } else if (ts.isNewExpression(e) || (ts.isCallExpression(e) && KEEPING_CALLS.has(globalCallee(e.expression)))) {
+      for (const a of e.arguments ?? []) stack.push(ts.isSpreadElement(a) ? a.expression : a);
+    }
+  }
+  return held;
+}
+
+/** Adds the bindings that hold one of `changed` (`const API = { cache }`
+ * where `cache.push(1)` runs), at any distance: what is read through them
+ * changes too (PR #132's security review). The names one pattern declares
+ * share its initializer, which is read once. */
+function changedHolders(changed) {
+  const madeBy = new Map(); // initializer -> the bindings it makes
+  for (const s of stateIds.values()) {
+    if (!s.opaque || !s.init) continue;
+    if (!madeBy.has(s.init)) madeBy.set(s.init, []);
+    madeBy.get(s.init).push(s.id);
+  }
+  const heldIn = new Map(); // binding -> the initializers holding it
+  for (const init of madeBy.keys()) {
+    for (const id of heldStates(init)) {
+      if (!heldIn.has(id)) heldIn.set(id, []);
+      heldIn.get(id).push(init);
+    }
+  }
+  const todo = [...changed];
+  while (todo.length > 0) {
+    const id = todo.pop();
+    for (const init of heldIn.get(id) ?? []) {
+      for (const holder of madeBy.get(init)) {
+        if (changed.has(holder)) continue;
+        changed.add(holder);
+        todo.push(holder);
+      }
+    }
+    heldIn.delete(id);
+  }
+}
+
 // A variable that holds a global (`const out = console`, `const m = Math`,
 // `const { random } = Math`, `let say = console.log`), at any level, as
 // the global's name (`console`, `Math.random`): its uses name that global
@@ -2481,6 +2546,7 @@ for (const sf of program.getSourceFiles()) {
 }
 // After the module-level walk, which adds the namespaces it hands on.
 wholesaleStates(changed);
+changedHolders(changed);
 for (const f of out) f.reads_changing_state = f.reads_state.filter((s) => changed.has(s));
 out.sort((a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : a.line - b.line));
 
