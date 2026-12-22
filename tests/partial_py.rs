@@ -2741,8 +2741,10 @@ fn the_reference_partial_conversion_passes_every_case() {
 }
 
 /// The classes and methods `partial_facts.py` reads for 5A-py2, on worst
-/// shapes of 2000 and 8000 (n=8000 must take less than four times n=2000
-/// plus a second): a chain of dataclasses each calling the previous one's
+/// shapes of 2000 and 8000 (n=8000 must take less than six times n=2000
+/// plus a second: linear work takes four times as long, and a CI runner
+/// has timed 3.47 s and 15.50 s, issue #123; quadratic work takes
+/// sixteen): a chain of dataclasses each calling the previous one's
 /// method through a field, a method name 2000 classes define and 2000
 /// functions call, a dataclass of 2000 fields each of another class (the
 /// classes near it are cut at 64, so its users' methods are not known),
@@ -2875,7 +2877,7 @@ fn facts_read_records_and_methods_of_2000_in_time() {
         took.push(fastest);
     }
     assert!(
-        took[1] < 4.0 * took[0] + 1.0,
+        took[1] < 6.0 * took[0] + 1.0,
         "n=2000 {:.2}s, n=8000 {:.2}s",
         took[0],
         took[1]
@@ -2883,14 +2885,13 @@ fn facts_read_records_and_methods_of_2000_in_time() {
 }
 
 /// The builtin values and field chains of issue #96, n = 2000 and 8000
-/// (8000 within four times 2000 plus a second): n functions using `get`,
+/// (8000 within six times 2000 plus a second): n functions using `get`,
 /// `join` and `strip` (which a class defines) on a local dict, a literal,
 /// loop and comprehension names over `list[str]`; a function of n locals
 /// each a list it appends to; n dataclasses whose method calls a method
 /// three fields down (`self.nxt.nxt.nxt.v()`). A thousand a file. Apart
-/// from `facts_read_records_and_methods_of_2000_in_time`: in one test the
-/// base doubled to 7.5 s and the second the bound allows was within the
-/// server's noise (4.2 times once, 3.8 to 3.9 alone).
+/// from `facts_read_records_and_methods_of_2000_in_time`, which has the
+/// reason for the six: in one test the base doubled to 7.5 s.
 #[test]
 fn facts_read_builtin_values_and_field_chains_of_2000_in_time() {
     let mut took = Vec::new();
@@ -2968,7 +2969,7 @@ fn facts_read_builtin_values_and_field_chains_of_2000_in_time() {
         took.push(fastest);
     }
     assert!(
-        took[1] < 4.0 * took[0] + 1.0,
+        took[1] < 6.0 * took[0] + 1.0,
         "n=2000 {:.2}s, n=8000 {:.2}s",
         took[0],
         took[1]
@@ -2977,7 +2978,7 @@ fn facts_read_builtin_values_and_field_chains_of_2000_in_time() {
 
 /// Class attributes changed through a local holding a class and through
 /// the class of an unhinted object (issue #96), n = 2000 and 8000 (8000
-/// within four times 2000 plus a second): n classes each changing its own
+/// within six times 2000 plus a second): n classes each changing its own
 /// `made` through `cls = type(self)` and read by its own reader; n
 /// functions changing `type(t).hits`, n classes having a class-level
 /// `hits` (each counted once, not once per change) and n readers. A
@@ -3038,7 +3039,7 @@ fn facts_follow_class_aliases_of_2000_in_time() {
         took.push(fastest);
     }
     assert!(
-        took[1] < 4.0 * took[0] + 1.0,
+        took[1] < 6.0 * took[0] + 1.0,
         "n=2000 {:.2}s, n=8000 {:.2}s",
         took[0],
         took[1]

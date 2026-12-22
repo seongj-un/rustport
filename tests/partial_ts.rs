@@ -114,7 +114,11 @@ fn copy_tree(from: &Path, to: &Path) {
 }
 
 /// The profile puts the matching core in the top three; the framework
-/// layer, the I/O and the entry file each say why they stay.
+/// layer, the I/O and the entry file each say why they stay. The third is
+/// `similarity`, a call of which takes about as long as the boundary costs
+/// (0.6 µs): on a fast machine it is timed below that (0.47 to 0.52 µs,
+/// issue #123) and its score is no gain, so only then may another
+/// function stand there.
 #[test]
 fn suggest_puts_the_ts_core_in_the_top_three() {
     let dir = tempfile::tempdir().unwrap();
@@ -130,9 +134,10 @@ fn suggest_puts_the_ts_core_in_the_top_three() {
         .collect();
     assert!(top.contains(&"matchcore.ts:matchAll"), "{top:?}");
     assert!(top.contains(&"matchcore.ts:rank"), "{top:?}");
+    let similarity = entry(&report, "matchcore.ts:similarity");
     assert!(
-        top.iter().all(|id| id.starts_with("matchcore.ts:")),
-        "{top:?}"
+        top.contains(&"matchcore.ts:similarity") || similarity["score_s"].as_f64().unwrap() <= 0.0,
+        "{top:?} {similarity}"
     );
     // The bundle in source order.
     let rank = entry(&report, "matchcore.ts:rank");
@@ -3425,8 +3430,7 @@ export function dReadRows(): number {
 /// one of n properties of one table, a chain of n locals each handed the
 /// one before (the last called), n functions each finding a name in a
 /// typed table of functions, n bindings each made by a function returning
-/// the next one's call, n callbacks each handed a table's rows, and a
-/// namespace of n exports read by name and handed on n times each.
+/// the next one's call, and n callbacks each handed a table's rows.
 fn opaque_shapes(src: &Path, n: usize) {
     write(&src.join("package.json"), "{\"type\": \"module\"}\n");
     let mut table = String::from("const T = {\n");
@@ -3475,9 +3479,16 @@ fn opaque_shapes(src: &Path, n: usize) {
         ));
     }
     write(&src.join("rows.ts"), &rows);
-    // A module of n exports reached through a namespace: n functions each
-    // reading one by name, n each handing the namespace on (issue #99,
-    // Argus on PR #100).
+}
+
+/// A module of n exports reached through a namespace: n functions each
+/// reading one by name, n each handing the namespace on (issue #99, Argus
+/// on PR #100). A program of its own: with `opaque_shapes` the n=4000 one
+/// took 839 MiB of the frontend's 1 GiB data limit, and a CI runner once
+/// ended it with `std::bad_alloc` (issue #123). Apart they take 600 and
+/// 699 MiB (measured on aarch64).
+fn namespace_shapes(src: &Path, n: usize) {
+    write(&src.join("package.json"), "{\"type\": \"module\"}\n");
     let mut exported = String::new();
     for i in 0..n {
         exported.push_str(&format!("export const b{i} = {{ n: [{i}] }};\n"));
@@ -3552,6 +3563,42 @@ fn ts_facts_of_2000_opaque_uses_read_in_time() {
             // However deep the chain of calls, a0 gets a class: a read or,
             // past the stack, a write of what is not known.
             assert!(f("made.ts:last").writes_state.len() <= 1);
+            fastest = fastest.min(elapsed);
+        }
+        took.push(fastest);
+    }
+    assert!(
+        took[1] < 3.0 * took[0] + 1.0,
+        "n=2000 {:.2}s, n=4000 {:.2}s",
+        took[0],
+        took[1]
+    );
+}
+
+/// The facts of `namespace_shapes`, n = 2000 and 4000, in linear time (4000
+/// within three times 2000 plus a second), with what each shape must find.
+#[test]
+fn ts_facts_of_2000_namespace_uses_read_in_time() {
+    let mut took = Vec::new();
+    for n in [2000usize, 4000] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        namespace_shapes(&src, n);
+        let mut fastest = f64::MAX;
+        for _ in 0..2 {
+            let started = Instant::now();
+            let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+            let elapsed = started.elapsed().as_secs_f64();
+            assert!(elapsed < 60.0, "n={n}: {elapsed:.2}s");
+            let f = |id: &str| {
+                facts
+                    .facts
+                    .functions
+                    .iter()
+                    .find(|f| f.id == id)
+                    .unwrap_or_else(|| panic!("{id}"))
+            };
+            let last = n - 1;
             let u = f(&format!("ns.ts:u{last}"));
             assert_eq!(u.reads_state, [format!("exported.ts:b{last}")]);
             assert_eq!(u.reads_changing_state, u.reads_state);
