@@ -24,7 +24,7 @@ use crate::frontend;
 use crate::ir::{Item, Program};
 use crate::lang::Lang;
 use crate::partial::records::{self, Records};
-use crate::partial::{Facts, FunctionFacts, SUGGEST_FILE, bind_py, read_facts};
+use crate::partial::{ClassValues, Facts, FunctionFacts, SUGGEST_FILE, bind_py, read_facts};
 use crate::sample::{self, Sample};
 use crate::skeleton::{self, Skeleton, SlotKind};
 use crate::text::{escape_controls, show_path};
@@ -493,7 +493,8 @@ fn shared_state(program: &Program) -> BTreeSet<String> {
 }
 
 /// The reasons of one function that are its own. `shared`: see
-/// [`shared_state`].
+/// [`shared_state`]; `class_values`: [`Facts::class_values`].
+#[allow(clippy::too_many_arguments)]
 fn own_reasons(
     f: &FunctionFacts,
     errors: &BTreeSet<String>,
@@ -501,6 +502,7 @@ fn own_reasons(
     signature: Option<&Sig>,
     wide: bool,
     shared: &BTreeSet<String>,
+    class_values: &BTreeMap<String, ClassValues>,
     records: &Records,
 ) -> Vec<Reason> {
     let mut reasons = Vec::new();
@@ -554,21 +556,23 @@ fn own_reasons(
             ),
         ));
     }
-    if !f.class_values.is_empty() {
-        let mut shown: Vec<String> = f
-            .class_values
-            .iter()
-            .take(MAX_SHOWN_CALLS)
-            .map(|(line, name)| {
-                if name == "*" {
-                    "기반 클래스가 64개를 넘어 다 보지 못함".to_string()
-                } else {
-                    format!("{} ({line}행)", escape_controls(name))
+    if let Some(class) = &f.class_values {
+        let mut shown: Vec<String> = Vec::new();
+        match class_values.get(class) {
+            Some(values) => {
+                shown.extend(values.first.iter().map(|(line, name)| {
+                    if name == "*" {
+                        "기반 클래스가 64개를 넘어 다 보지 못함".to_string()
+                    } else {
+                        format!("{} ({line}행)", escape_controls(name))
+                    }
+                }));
+                if values.count > values.first.len() {
+                    shown.push(format!("외 {}개", values.count - values.first.len()));
                 }
-            })
-            .collect();
-        if f.class_values.len() > MAX_SHOWN_CALLS {
-            shown.push(format!("외 {}개", f.class_values.len() - MAX_SHOWN_CALLS));
+            }
+            // Not in the table: what it holds is not known either.
+            None => shown.push(escape_controls(class)),
         }
         reasons.push(Reason::new(
             "dynamic",
@@ -954,6 +958,7 @@ pub fn analyze(
             signatures.get(&f.id),
             wide,
             &shared,
+            &facts.class_values,
             &records,
         );
         // An argument the cases saw changed by a call, where the static

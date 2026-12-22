@@ -60,7 +60,26 @@ pub struct Facts {
     /// PR #97).
     #[serde(default)]
     pub attached_methods: Vec<String>,
+    /// What the bodies of classes hold besides fields and methods, by class
+    /// id: once for the class, its methods name it
+    /// ([`FunctionFacts::class_values`]; issue #108). Facts without the
+    /// table are of another version and are refused: read as empty, every
+    /// such class would hold nothing.
+    pub class_values: BTreeMap<String, ClassValues>,
     pub errors: Vec<String>,
+}
+
+/// What the bodies of a class and of the project classes it derives from
+/// hold besides fields, methods, class-level constants and docstrings
+/// (`d = Desc()`, `EMIT = print`). Reading or calling one through the
+/// object runs code no fact names (Argus's fourth review of PR #97).
+#[derive(Debug, Clone, Deserialize)]
+pub struct ClassValues {
+    /// The first few by line, (line, `rel:Class.name`); `*` when the bases
+    /// were too many to walk.
+    pub first: Vec<(u32, String)>,
+    /// How many there are, those in `first` included.
+    pub count: usize,
 }
 
 /// One module-level class, as `partial_facts.py` reads it: whether its
@@ -176,14 +195,8 @@ pub struct FunctionFacts {
     /// third review of PR #97).
     #[serde(default)]
     pub makes: Vec<String>,
-    /// For a method: what the bodies of its class and of the project
-    /// classes it derives from hold besides fields, methods, class-level
-    /// constants and docstrings (`d = Desc()`, `EMIT = print`), (line,
-    /// `rel:Class.name`); `*` when the bases were too many to walk. Reading
-    /// or calling one through the object runs code no fact names (Argus's
-    /// fourth review of PR #97).
-    #[serde(default)]
-    pub class_values: Vec<(u32, String)>,
+    /// For a method of a class in [`Facts::class_values`]: that class's id.
+    pub class_values: Option<String>,
 }
 
 /// A parameter: `positional`, `keyword_only`, `var_positional` or

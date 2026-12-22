@@ -134,6 +134,9 @@ LITERAL_NODES = (ast.Constant, ast.JoinedStr, ast.List, ast.Tuple, ast.Dict, ast
 # `-1`, `60 * 5`): reading it runs no code.
 PLAIN_NODES = (ast.Constant, ast.Tuple, ast.List, ast.Set, ast.Dict, ast.UnaryOp, ast.BinOp,
                ast.expr_context, ast.operator, ast.unaryop)
+# The values of a class body (`Facts.class_values`) listed by name, the
+# rest counted: suggest shows these.
+MAX_CLASS_VALUES = 5
 # Past this many outside modules, builtins and project functions behind
 # one module-level name (`made_by`), what made it is not followed.
 MAX_MADE = 64
@@ -202,10 +205,14 @@ def class_of(node):
     return None
 
 
+def cut_text(text):
+    """`text`, at most 80 characters."""
+    return text if len(text) <= 80 else text[:77] + "..."
+
+
 def short_text(node):
     """`node`'s source, at most 80 characters."""
-    text = ast.unparse(node)
-    return text if len(text) <= 80 else text[:77] + "..."
+    return cut_text(ast.unparse(node))
 
 
 def plain_value(node):
@@ -1182,36 +1189,52 @@ class Facts:
 
     def class_values(self, key):
         """What the bodies of class `key` (rel, name) and of its project
-        bases (`lineage`) hold besides fields and methods (`body_values`),
-        [(line, "rel:Class.name")], and (line, MAKES_UNKNOWN) when the
-        bases were cut. Reading or calling one through the object (a
-        descriptor's `__get__`, `EMIT = print`) runs code no fact names, so
-        the methods of such a class have effects not known (Argus's fourth
-        review of PR #97: `self.d` ran `Desc.__get__`)."""
+        bases (`lineage`) hold besides fields and methods (`body_values`):
+        the first MAX_CLASS_VALUES by line, [(line, "rel:Class.name")], and
+        how many there are, (line, MAKES_UNKNOWN) one of them when the bases
+        were cut. Reading or calling one through the object (a descriptor's
+        `__get__`, `EMIT = print`) runs code no fact names, so the methods of
+        such a class have effects not known (Argus's fourth review of PR
+        #97: `self.d` ran `Desc.__get__`). Neither a class's values nor its
+        bases' are listed again for each method or subclass (issue #108:
+        2000 values and 2000 methods made 113 MB of facts)."""
         found = self.values_table.get(key)
         if found is not None:
             return found
         classes, cut = self.lineage(key)
-        out = [value for c in classes for value in self.body_values(c)]
+        first, count = [], 0
+        for c in classes:
+            listed, held = self.body_values(c)
+            first += listed
+            count += held
         if cut:
-            out.append((self.modules[key[0]].classes[key[1]].lineno, MAKES_UNKNOWN))
-        self.values_table[key] = out
-        return out
+            first.append((self.modules[key[0]].classes[key[1]].lineno, MAKES_UNKNOWN))
+            count += 1
+        found = (sorted(first)[:MAX_CLASS_VALUES], count)
+        self.values_table[key] = found
+        return found
+
+    def class_values_table(self):
+        """`class_values` of the classes asked for that hold any, by id:
+        written once, the methods name the class."""
+        return {f"{rel}:{name}": {"first": [list(v) for v in first], "count": count}
+                for (rel, name), (first, count) in self.values_table.items() if count}
 
     def body_values(self, key):
         """The statements of class `key`'s own body that are no method
         (`def`), no field (`x: int`, its default made of constants or a
         `dataclasses.field(..)` of constants and builtins), no class-level
-        constant (`LIMIT = 3`), no docstring and no `pass`: [(line,
-        "rel:Class.name")], the name being what the statement binds or its
-        kind (`If`)."""
+        constant (`LIMIT = 3`), no docstring and no `pass`: the first
+        MAX_CLASS_VALUES by line, [(line, "rel:Class.name")], and how many
+        there are, the name being what the statement binds (`cut_text`) or
+        its kind (`If`)."""
         found = self.body_table.get(key)
         if found is not None:
             return found
         rel, name = key
         module = self.modules.get(rel)
         node = module.classes.get(name) if module is not None else None
-        out = []
+        out = set()
         for member in node.body if node is not None else ():
             if isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Pass)):
                 continue
@@ -1231,9 +1254,11 @@ class Facts:
                 bound = [member.name]
             else:
                 bound = [type(member).__name__]
-            out.append((member.lineno, f"{rel}:{name}.{'/'.join(bound)}"))
-        self.body_table[key] = out
-        return out
+            out.add((member.lineno, "/".join(bound)))
+        found = ([(line, f"{rel}:{name}.{cut_text(bound)}") for line, bound in sorted(out)[:MAX_CLASS_VALUES]],
+                 len(out))
+        self.body_table[key] = found
+        return found
 
     def field_call(self, module, value):
         """Whether `value` is `dataclasses.field(..)` (or `field` imported
@@ -2282,8 +2307,8 @@ class Facts:
         found, unresolved = self.method_calls(seeds | settled_classes, attrs, far)
         calls |= found
         # A method of a class whose body holds more than fields and methods
-        # (`class_values`).
-        class_values = sorted(set(self.class_values(owner))) if method else []
+        # (`class_values`) names that class.
+        class_values = f"{owner[0]}:{owner[1]}" if method and self.class_values(owner)[1] else None
         return {
             "id": f"{module.rel}:{qualname}",
             "file": module.rel,
@@ -2326,8 +2351,8 @@ class Facts:
             # The module-level names it reads that a call nothing settles
             # made (`made_by`).
             "made_unknown": sorted(made_unknown),
-            # [line, "rel:Class.name"]: see `class_values`.
-            "class_values": [list(v) for v in class_values],
+            # Its class's id when `class_values_table` has it, else None.
+            "class_values": class_values,
         }
 
 
@@ -2417,6 +2442,7 @@ def main(argv):
         "runs_at_import": {rel: line for rel, tree in sorted(project.files.items())
                            if (line := facts.runs_at_import(facts.modules[rel], tree.body)) is not None},
         "functions": functions,
+        "class_values": facts.class_values_table(),
         "classes": facts.classes(),
         "errors": project.errors,
     }

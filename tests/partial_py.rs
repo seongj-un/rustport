@@ -1177,11 +1177,12 @@ fn suggest_counts_effects_behind_module_names_passed_values_and_class_bodies() {
             .collect()
     };
     let values = |id: &str| -> Vec<String> {
-        function(id)
-            .class_values
-            .iter()
-            .map(|(_, c)| c.clone())
-            .collect()
+        let Some(class) = &function(id).class_values else {
+            return Vec::new();
+        };
+        let found = &facts.class_values[class];
+        assert_eq!(found.count, found.first.len(), "{id}: {found:?}");
+        found.first.iter().map(|(_, c)| c.clone()).collect()
     };
     for (id, callee) in [
         ("B3.rsplit", "self.EMIT"),
@@ -3252,15 +3253,18 @@ fn facts_read_module_names_passed_values_and_class_bodies_of_2000_in_time() {
             let mk = format!("MK{last}");
             assert_eq!(unknown, [mk.as_str(), mk.as_str(), "self.emit"], "{f:?}");
             assert!(f.builtins.contains(&"print".to_string()), "{f:?}");
-            // The bases walked stop at 64 classes, the rest not known.
-            assert_eq!(f.class_values.len(), 65, "{f:?}");
-            assert!(f.class_values.iter().any(|(_, v)| v == "*"), "{f:?}");
-            assert!(
-                f.class_values
-                    .iter()
-                    .any(|(_, v)| *v == format!("{file}:C{last}.EMIT")),
-                "{f:?}"
-            );
+            // The bases walked stop at 64 classes, the rest not known: 64
+            // values and the mark for the rest, the first five by line
+            // listed (the oldest of the 64 bases').
+            let class = f.class_values.as_deref().unwrap();
+            assert_eq!(class, format!("{file}:C{last}"));
+            let values = &facts.class_values[class];
+            assert_eq!(values.count, 65, "{values:?}");
+            let named: Vec<&str> = values.first.iter().map(|(_, v)| v.as_str()).collect();
+            let oldest: Vec<String> = (last - 63..last - 58)
+                .map(|i| format!("{file}:C{i}.EMIT"))
+                .collect();
+            assert_eq!(named, oldest);
             fastest = fastest.min(elapsed.as_secs_f64());
         }
         took.push(fastest);
@@ -3271,6 +3275,174 @@ fn facts_read_module_names_passed_values_and_class_bodies_of_2000_in_time() {
         took[0],
         took[1]
     );
+}
+
+/// What a class body holds besides fields and methods is written once,
+/// not again for each method (issue #108: a class of 2000 such values and
+/// 2000 methods wrote 113 MB of facts, past the 64 MiB read, so `suggest`
+/// failed), n = 1000 and 2000 (2000 within three times 1000 plus a second,
+/// its facts within 2.5 times the size): n values and n methods in one
+/// class, n subclasses with a method each of a class of n values, one
+/// value binding n names in a class of n methods. The first five values by
+/// line and how many there are reach each method's reason, as before. A
+/// class past the 64 bases walked and no value of its own holds the mark
+/// alone.
+#[test]
+fn facts_write_the_values_of_a_class_body_once_of_2000_in_time() {
+    let mut took = Vec::new();
+    let mut sizes = Vec::new();
+    for n in [1000usize, 2000] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        let values: String = (0..n).map(|i| format!("    v{i} = print\n")).collect();
+        let methods: String = (0..n)
+            .map(|i| format!("\n    def m{i}(self, k):\n        return k + {i}\n"))
+            .collect();
+        write(
+            &src.join("one.py"),
+            &format!("class One:\n{values}{methods}"),
+        );
+        let subclasses: String = (0..n)
+            .map(|i| {
+                format!("\n\nclass S{i}(Base):\n    def m(self, k):\n        return k + {i}\n")
+            })
+            .collect();
+        write(
+            &src.join("subs.py"),
+            &format!("class Base:\n{values}{subclasses}"),
+        );
+        let names: String = (0..n).map(|i| format!("name_{i} = ")).collect();
+        write(
+            &src.join("names.py"),
+            &format!("class Names:\n    {names}print\n{methods}"),
+        );
+        let bases: String = (1..=63)
+            .map(|i| format!("\n\nclass D{i}(D{}):\n    pass\n", i - 1))
+            .collect();
+        write(
+            &src.join("deep.py"),
+            &format!(
+                "class D0:\n    pass\n{bases}\n\nclass Under(D62):\n    def m(self, k):\n        return k\n\n\nclass Past(D63):\n    def m(self, k):\n        return k\n"
+            ),
+        );
+        let started = Instant::now();
+        let facts = rustport::partial::read_facts(&src).unwrap_or_else(|e| panic!("n={n}: {e:?}"));
+        took.push(started.elapsed().as_secs_f64());
+        let of = |id: String| {
+            let f = facts.functions.iter().find(|f| f.id == id).unwrap();
+            f.class_values.as_ref().map(|c| &facts.class_values[c])
+        };
+        let last = n - 1;
+        for (id, class) in [
+            (format!("one.py:One.m{last}"), "one.py:One"),
+            (format!("subs.py:S{last}.m"), "subs.py:Base"),
+        ] {
+            let found = of(id).unwrap();
+            assert_eq!(found.count, n, "{found:?}");
+            let expected: Vec<(u32, String)> =
+                (0..5).map(|i| (i + 2, format!("{class}.v{i}"))).collect();
+            assert_eq!(found.first, expected);
+        }
+        // A list of names is cut as other source text in the facts is.
+        let found = of(format!("names.py:Names.m{last}")).unwrap();
+        assert_eq!(found.count, 1, "{found:?}");
+        let (line, name) = &found.first[0];
+        assert_eq!(*line, 2);
+        assert!(
+            name.starts_with("names.py:Names.name_0/name_1/") && name.ends_with("..."),
+            "{name}"
+        );
+        assert_eq!(name.len(), "names.py:Names.".len() + 80, "{name}");
+        // At most 64 classes are walked: `Under` and its 63 bases are, the
+        // last of the 64 bases of `Past` is not.
+        assert!(of("deep.py:Under.m".to_string()).is_none());
+        let past = of("deep.py:Past.m".to_string()).unwrap();
+        assert_eq!(past.count, 1, "{past:?}");
+        assert_eq!(past.first[0].1, "*");
+        let out = Run::new("python3")
+            .args(["-I", "-B"])
+            .arg(repo().join("frontends/python/partial_facts.py"))
+            .arg(&src)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+        sizes.push(out.stdout.len());
+        if n == 2000 {
+            let report = suggest(dir.path(), true, dir.path());
+            for (id, class) in [
+                ("one.py:One.m1999", "one.py:One"),
+                ("subs.py:S1999.m", "subs.py:Base"),
+            ] {
+                let e = entry(&report, id);
+                assert!(codes(e).contains(&"dynamic".to_string()), "{e}");
+                assert!(
+                    details(e).contains(&format!("{class}.v4 (6행), 외 1995개")),
+                    "{e}"
+                );
+            }
+        }
+    }
+    assert!(
+        took[1] < 3.0 * took[0] + 1.0,
+        "n=1000 {:.2}s, n=2000 {:.2}s",
+        took[0],
+        took[1]
+    );
+    assert!(
+        2 * sizes[1] < 5 * sizes[0],
+        "n=1000 {} bytes, n=2000 {} bytes",
+        sizes[0],
+        sizes[1]
+    );
+}
+
+/// Facts of another version are refused, or read as holding something: a
+/// frontend that writes no table of class values (`RUSTPORT_PY_FRONTEND` at
+/// an older one) would make every class hold none, and `m` a method
+/// without effects. A class the table does not have is named by its id.
+#[test]
+fn suggest_refuses_facts_without_the_class_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    write(
+        &src.join("m.py"),
+        "class C:\n    EMIT = print\n\n    def m(self, k):\n        return k\n",
+    );
+    let real = repo().join("frontends/python");
+    let with = |table: &str| {
+        let frontend = dir.path().join("frontend");
+        for file in fs::read_dir(&real).unwrap() {
+            let path = file.unwrap().path();
+            if path.extension().is_some_and(|e| e == "py") {
+                let text = fs::read_to_string(&path).unwrap();
+                write(&frontend.join(path.file_name().unwrap()), &text);
+            }
+        }
+        let script = frontend.join("partial_facts.py");
+        let text = fs::read_to_string(&script).unwrap();
+        let line = "        \"class_values\": facts.class_values_table(),\n";
+        assert_eq!(text.matches(line).count(), 1);
+        write(&script, &text.replace(line, table));
+        rustport()
+            .arg("suggest")
+            .arg(dir.path())
+            .args(["--lang", "python", "--json", "--out"])
+            .arg(dir.path().join("suggest.json"))
+            .env("RUSTPORT_PY_FRONTEND", &frontend)
+            .output()
+            .unwrap()
+    };
+    let out = with("");
+    assert_ne!(out.status.code(), Some(0), "{}", stdout_text(&out));
+    assert!(
+        stderr_text(&out).contains("부분 변환 분석 결과를 읽지 못했습니다"),
+        "{}",
+        stderr_text(&out)
+    );
+    let report = run_json(&with("        \"class_values\": {},\n"), "an empty table");
+    let e = entry(&report, "m.py:C.m");
+    assert!(codes(e).contains(&"dynamic".to_string()), "{e}");
+    assert!(details(e).contains("m.py:C. "), "{e}");
 }
 
 /// The record lookups (stage 5A-py2) on worst shapes, n = 2000 and 4000:
