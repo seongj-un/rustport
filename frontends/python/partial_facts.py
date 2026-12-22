@@ -864,6 +864,7 @@ class Facts:
         # such store on what may be a class, on some object's class
         # (`settle_attached`).
         self.loose_names = set()
+        self.loose_hooks, self.any_hooks = {}, set()
         self.attached_any = {}
         # Names given a literal that holds more than constants
         # (`Holder.LOGS = [LOG]`; None: a computed name) -> those classes,
@@ -1451,9 +1452,10 @@ class Facts:
             elif isinstance(member, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "__slots__"
                                                         for t in member.targets):
                 why.append("__slots__를 직접 정합니다")
-        for name in sorted(INSTANCE_HOOKS & self.attached.keys()):
-            if (module.rel, node.name) in self.attached[name]:
-                why.append(f"인스턴스를 만들거나 읽는 방식을 바꾸는 메서드를 클래스 밖에서 붙입니다: {name}")
+        key = (module.rel, node.name)
+        hooks = {name for name in INSTANCE_HOOKS & self.attached.keys() if key in self.attached[name]}
+        for name in sorted(hooks | (self.any_hooks if key in self.attached_any else set())):
+            why.append(f"인스턴스를 만들거나 읽는 방식을 바꾸는 메서드를 클래스 밖에서 붙입니다: {name}")
         return {
             "id": f"{module.rel}:{node.name}",
             "file": module.rel,
@@ -2559,6 +2561,8 @@ class Facts:
             return
         if name is not None and owner in (SOME_CLASS, UNKNOWN_CLASS):
             self.loose_names.add(name)
+            if name in INSTANCE_HOOKS or name in ACCESS_HOOKS:
+                self.loose_hooks.setdefault((name, owner == UNKNOWN_CLASS), where)
         elif owner == SOME_CLASS:
             self.some_any = self.some_any or where
         elif owner == UNKNOWN_CLASS:
@@ -2843,8 +2847,10 @@ class Facts:
     def settle_attached(self):
         """After every module: the classes a store under a computed name
         may be on when its object is not known."""
+        def all_classes():
+            return [(rel, name) for rel, m in self.modules.items() for name in m.classes]
         if self.every_any:
-            owners, where = [(rel, name) for rel, m in self.modules.items() for name in m.classes], self.every_any
+            owners, where = all_classes(), self.every_any
         elif self.some_any:
             owners, where = sorted(self.value_classes()), self.some_any
         else:
@@ -2854,6 +2860,14 @@ class Facts:
         if self.attached_any and any(self.may_put(hook) for hook in ACCESS_HOOKS):
             for owner, found in self.attached_any.items():
                 self.attached_hooks.setdefault(owner, set()).add(found)
+        # What changes how an instance is made or read (`cls.__init__ = f`)
+        # on a class not known: on each class used as a value, or on every
+        # one (`type(x).__init__ = f`).
+        for (hook, every), where in sorted(self.loose_hooks.items(), key=lambda h: h[0]):
+            for owner in all_classes() if every else sorted(self.value_classes()):
+                self.attach_to(owner, hook, where)
+        if self.attached_any:
+            self.any_hooks = {hook for hook in INSTANCE_HOOKS if self.may_put(hook)}
         # `is_setattr` asked before every store was known (`plain_attr`).
         self.made.clear()
 

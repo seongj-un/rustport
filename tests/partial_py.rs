@@ -3466,6 +3466,38 @@ fn suggest_counts_methods_put_on_an_unknown_class_on_a_hinted_object() {
     }
 }
 
+/// Reviews of PR #134: how an instance is made or read put on a class the
+/// code does not know (`cls.__init__ = init`) makes no class used as a
+/// value a record, as put on a class by its name: making one and reading
+/// its field run it. A plain attribute put so changes nothing.
+#[test]
+fn suggest_takes_a_class_given_a_hook_where_it_is_not_known_as_no_record() {
+    let text = |install: &str| {
+        format!(
+            "from dataclasses import dataclass\n\n\n@dataclass\nclass Box:\n    width: int\n\n\ndef hook(self, *a):\n    print(1)\n\n\n{install}\n\n\ndef makes(k: int) -> int:\n    return Box(k).width if k > 5 else k\n\n\ndef reads(b: Box) -> int:\n    return b.width\n"
+        )
+    };
+    for name in ["__init__", "__getattribute__", "__setattr__"] {
+        for install in [
+            format!("Box.{name} = hook"),
+            format!("def install(cls):\n    cls.{name} = hook\n\n\ninstall(Box)"),
+            format!(
+                "def install(cls, name):\n    setattr(cls, name, hook)\n\n\ninstall(Box, \"{name}\")"
+            ),
+        ] {
+            for id in ["app.py:makes", "app.py:reads"] {
+                let codes = codes_of(&[("app.py", &text(&install))], id);
+                assert!(!codes.is_empty(), "{id}: {install}");
+            }
+        }
+    }
+    let plain = text("def install(cls):\n    cls.label = 3\n\n\ninstall(Box)");
+    for id in ["app.py:makes", "app.py:reads"] {
+        let codes = codes_of(&[("app.py", &plain)], id);
+        assert!(codes.is_empty(), "{id}: {codes:?}");
+    }
+}
+
 /// Reviews of PR #134: the words a computed name is split from are found
 /// wherever the module spells them: a string split by another name, at
 /// another mark or in a loop's iterable. A part cut from a function's name
