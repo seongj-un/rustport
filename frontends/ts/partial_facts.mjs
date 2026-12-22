@@ -2313,6 +2313,7 @@ function factsOf(entry) {
     mutated_params: [...mutatedParams].sort(),
     reads_changing_state: [],
     return_shapes: [],
+    class_values: null,
     // Dropped before output: parts of module bindings handed to project
     // functions, a write when the function changes its parameter.
     handed_state: [...handedTo].map((s) => s.split("\0")),
@@ -2918,6 +2919,10 @@ process.stdout.write(JSON.stringify({
     modules: files,
     runs_at_import: runsAt,
     functions: out,
+    // Python's table of what class bodies hold (`Facts::class_values` in
+    // src/partial/mod.rs): nothing is judged by it here, but facts without
+    // it are refused.
+    class_values: {},
     errors,
   },
   node: process.versions.node,

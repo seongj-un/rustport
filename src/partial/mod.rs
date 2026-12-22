@@ -41,7 +41,8 @@ pub const SUGGEST_FILE: &str = "rustport-suggest.json";
 /// `compare --partial`'s report, in the partial folder.
 pub const REPORT_FILE: &str = "rustport-partial-report.json";
 
-/// What `partial_facts.py` says about a project.
+/// What `partial_facts.py` (and, in the same shape, `partial_facts.mjs`)
+/// says about a project.
 #[derive(Debug, Clone, Deserialize)]
 pub struct Facts {
     pub python: String,
@@ -60,7 +61,28 @@ pub struct Facts {
     /// PR #97).
     #[serde(default)]
     pub attached_methods: Vec<String>,
+    /// What the bodies of classes hold besides fields and methods, by class
+    /// id: once for the class, its methods name it
+    /// ([`FunctionFacts::class_values`]; issue #108). Facts without the
+    /// table are of another version and are refused: read as empty, every
+    /// such class would hold nothing. TypeScript's is always empty.
+    pub class_values: BTreeMap<String, ClassValues>,
     pub errors: Vec<String>,
+}
+
+/// What the bodies of a class and of the project classes it derives from
+/// hold besides fields, methods, class-level constants and docstrings
+/// (`d = Desc()`, `EMIT = print`), and what runs when their objects are
+/// read or changed (`__getattr__` and its like, a class decorator but
+/// `dataclass`; issue #108). Reading, changing or calling through the
+/// object runs code no fact names (Argus's fourth review of PR #97).
+#[derive(Debug, Clone, Deserialize)]
+pub struct ClassValues {
+    /// The first few by line, (line, `rel:Class.name`, `rel:Class
+    /// @decorator`); `*` when the bases were too many to walk.
+    pub first: Vec<(u32, String)>,
+    /// How many there are, those in `first` included.
+    pub count: usize,
 }
 
 /// One module-level class, as `partial_facts.py` reads it: whether its
@@ -176,14 +198,12 @@ pub struct FunctionFacts {
     /// third review of PR #97).
     #[serde(default)]
     pub makes: Vec<String>,
-    /// For a method: what the bodies of its class and of the project
-    /// classes it derives from hold besides fields, methods, class-level
-    /// constants and docstrings (`d = Desc()`, `EMIT = print`), (line,
-    /// `rel:Class.name`); `*` when the bases were too many to walk. Reading
-    /// or calling one through the object runs code no fact names (Argus's
-    /// fourth review of PR #97).
-    #[serde(default)]
-    pub class_values: Vec<(u32, String)>,
+    /// For a method of a class in [`Facts::class_values`]: that class's id,
+    /// else null. Without the key the facts are refused (serde alone reads
+    /// a missing `Option` as `None`): the method would lose its class's
+    /// values unseen (security review of PR #130).
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub class_values: Option<String>,
 }
 
 /// A parameter: `positional`, `keyword_only`, `var_positional` or
