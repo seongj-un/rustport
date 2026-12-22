@@ -15,6 +15,7 @@
 //! system never gets a bit the original could not give.
 
 use crate::ir::{self, Item, Program};
+use crate::text::escape_controls;
 
 /// The most permission bits the converted program may give a file and a
 /// folder it makes; `None`: no cap.
@@ -151,7 +152,9 @@ pub(super) fn widen(caps: &mut ModeCaps, made: &[&(String, String, u32)]) -> Vec
             && bits & !c != 0
         {
             notes.push(format!(
-                "케이스 {case}에서 원본이 {path}에 요청한 권한 {bits:04o}가 규칙이 계산한 {kind} 권한 상한 {c:04o}보다 넓어 {kind}에는 상한을 두지 않습니다(issue #72)"
+                "케이스 {}에서 원본이 {}에 요청한 권한 {bits:04o}가 규칙이 계산한 {kind} 권한 상한 {c:04o}보다 넓어 {kind}에는 상한을 두지 않습니다(issue #72)",
+                escape_controls(case),
+                escape_controls(path)
             ));
             *cap = None;
         }
