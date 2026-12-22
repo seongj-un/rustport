@@ -2074,9 +2074,11 @@ const REDUCE_METHODS = new Set(["reduce", "reduceRight"]);
 // Array methods that hand back the array they were called on.
 const RETURNS_RECEIVER = new Set(["sort", "reverse", "fill", "copyWithin"]);
 // Array methods that make a new array of the receiver's elements
-// (`COPY_METHODS`) or of values made from them (issue #101): changing that
-// array changes no parameter, changing one of its elements may.
-const NEW_ARRAY_METHODS = new Set([...COPY_METHODS, "map", "flat", "flatMap"]);
+// (`COPY_METHODS`, and what `splice` takes out) or of values made from them
+// (issue #101): changing that array changes no parameter, changing one of
+// its elements may. (That `splice` changes its receiver is
+// `MUTATING_METHODS`' to say.)
+const NEW_ARRAY_METHODS = new Set([...COPY_METHODS, "splice", "map", "flat", "flatMap"]);
 
 /** Whether a method call makes a new array (`NEW_ARRAY_METHODS` of a
  * receiver the checker types as an array, `arrayTyped`). */
@@ -2188,9 +2190,11 @@ function innerCalls(localUses) {
       || ts.isSatisfiesExpression(e.parent) || ts.isTypeAssertionExpression(e.parent)) e = e.parent;
     return e;
   };
-  // `at`: position -> what the parameter there gets; `open`: position ->
-  // what any parameter from there on may get. `items` as [expression,
-  // level], no level for the written parameter's own.
+  // `at`: position -> what the parameter there gets, no position left out;
+  // `open`: position -> what any parameter from there on may get; `handed`:
+  // what the callback of a method gets, for a rest parameter counted whole.
+  // `items` as [expression, level], no level for the written parameter's
+  // own. `restFrom`: from there on a rest parameter has been handed `at`.
   const put = (parts, i, item) => {
     if (!parts.has(i)) parts.set(i, { items: [], taken: -1 });
     parts.get(i).items.push(item);
@@ -2198,6 +2202,7 @@ function innerCalls(localUses) {
   const callsAt = (uses) => {
     const at = new Map();
     const open = new Map();
+    const handed = { items: [], taken: -1 };
     // `skip`: the arguments before the function's own (`this` in `.call`).
     const called = (args, skip) => {
       let spread;
@@ -2223,9 +2228,11 @@ function innerCalls(localUses) {
         const start = REDUCE_METHODS.has(method.name.text) ? p.arguments[1] : undefined;
         if (start) put(at, 0, [start]);
         put(open, start ? 1 : 0, [method.expression, 1]);
+        if (start) handed.items.push([start]);
+        handed.items.push([method.expression, 1]);
       }
     }
-    return { at, open };
+    return { at, open, handed, restFrom: at.size };
   };
   const byName = new Map();
   const byFunction = new Map();
@@ -2250,8 +2257,6 @@ function innerCalls(localUses) {
     const fn = parameter.parent;
     const rest = parameter.dotDotDotToken !== undefined;
     const found = [];
-    // The rest array is the call's own: only its elements are arguments.
-    if (rest && level === 0) return found;
     // TypeScript's `this` parameter takes no argument.
     const [head] = fn.parameters;
     const i = fn.parameters.indexOf(parameter) - (ts.isIdentifier(head.name) && head.name.text === "this" ? 1 : 0);
@@ -2261,10 +2266,22 @@ function innerCalls(localUses) {
       for (const [e, l] of part.items) found.push([e, l ?? level]);
     };
     if (parameter.initializer) found.push([parameter.initializer, level]);
-    for (const { at, open } of callsOf(fn)) {
-      if (!rest) take(at.get(i));
-      else for (const [j, part] of at) if (j >= i) take(part);
-      for (const [j, part] of open) if (rest || j <= i) take(part);
+    for (const calls of callsOf(fn)) {
+      // A rest array is the call's own: called here, only its elements are
+      // arguments. The callback of a method counts it whole, since an
+      // element may leave it in a way no chain is followed through
+      // (`(...xs: any) => { xs.shift().push(1); }`).
+      if (rest && level === 0) {
+        take(calls.handed);
+        continue;
+      }
+      if (rest) {
+        for (let j = i; j < calls.restFrom; j += 1) take(calls.at.get(j));
+        calls.restFrom = Math.min(calls.restFrom, i);
+      } else {
+        take(calls.at.get(i));
+      }
+      for (const [j, part] of calls.open) if (rest || j <= i) take(part);
     }
     return found;
   };
