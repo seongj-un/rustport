@@ -76,7 +76,8 @@ pub struct CFunction {
     /// A string literal in it holds a `%m` conversion that prints `errno`
     /// ([`prints_errno`]), other than one handed straight to a function
     /// that reads `%m` another way ([`OTHER_FORMATS`]) or prints the text
-    /// as it is ([`PLAIN_TEXT`]).
+    /// as it is ([`PLAIN_TEXT`]); one handed straight to what prints
+    /// formats (a variadic function, [`VA_FORMATS`]) is no date format.
     pub errno_format: bool,
     pub safety: SafetyCounts,
     pub loop_depth: u32,
@@ -609,6 +610,74 @@ pub const OTHER_FORMATS: &[&str] = &[
 /// straight to one of them is no format.
 pub const PLAIN_TEXT: &[&str] = &["puts", "fputs"];
 
+/// Functions that print a `printf` format with a `va_list`: a string
+/// literal handed straight to one of them, as to any variadic function
+/// (`printf`, `syslog`, `errx`, the program's own `die(fmt, ...)`), is a
+/// format that gets printed.
+pub const VA_FORMATS: &[&str] = &[
+    "vprintf",
+    "vfprintf",
+    "vdprintf",
+    "vsprintf",
+    "vsnprintf",
+    "vasprintf",
+    "vsyslog",
+    "verr",
+    "verrx",
+    "vwarn",
+    "vwarnx",
+    "vwprintf",
+    "vfwprintf",
+    "vswprintf",
+    "obstack_vprintf",
+    "__vprintf_chk",
+    "__vfprintf_chk",
+    "__vdprintf_chk",
+    "__vsprintf_chk",
+    "__vsnprintf_chk",
+    "__vasprintf_chk",
+    "__vsyslog_chk",
+    "__vwprintf_chk",
+    "__vfwprintf_chk",
+    "__vswprintf_chk",
+    "__obstack_vprintf_chk",
+    "__builtin_vprintf",
+    "__builtin_vfprintf",
+    "__builtin_vsprintf",
+    "__builtin_vsnprintf",
+];
+
+/// What a string literal is handed to, for the `%m` in it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Taker {
+    /// Nothing the walk knows: a variable, a function of the program
+    /// with a fixed list of arguments.
+    Unseen,
+    /// A function of [`OTHER_FORMATS`] or [`PLAIN_TEXT`]: the literal is
+    /// no format of `printf`.
+    Other,
+    /// A function that prints formats: a variadic one, or one of
+    /// [`VA_FORMATS`]. The literal is printed as a format whatever else
+    /// is in it.
+    Printf,
+}
+
+/// What a call hands its arguments to ([`Taker`]): by the callee's name,
+/// then by its type (`int (*)(const char *, ...)`, also of a pointer to a
+/// function).
+fn taker(call: &[Value]) -> Taker {
+    let name = callee(call);
+    if name.is_some_and(|n| OTHER_FORMATS.contains(&n) || PLAIN_TEXT.contains(&n)) {
+        Taker::Other
+    } else if name.is_some_and(|n| VA_FORMATS.contains(&n))
+        || call.first().is_some_and(|c| plain_type(c).contains("..."))
+    {
+        Taker::Printf
+    } else {
+        Taker::Unseen
+    }
+}
+
 /// A format that prints `errno`: a `%m` conversion, which glibc and musl
 /// print as `strerror(errno)` in `printf`, `syslog` and their kin, read
 /// from a string literal as clang prints it. After the `%`, flags, a
@@ -623,8 +692,12 @@ pub const PLAIN_TEXT: &[&str] = &["puts", "fputs"];
 /// of `printf`, in C23 or in glibc, so the literal is no format `printf`
 /// takes (`%H` is left out: C23 makes `H` a length modifier). With a
 /// `%%` it may be a format of two passes, `strftime` turning `%%m` into
-/// the `%m` that `printf` prints.
-pub fn prints_errno(literal: &str) -> bool {
+/// the `%m` that `printf` prints. A literal that is `printed`, handed
+/// straight to what prints formats (a variadic function or one of
+/// [`VA_FORMATS`]), is no date format: `printf("%Y-%m-%d")` is not what
+/// the standard defines, and glibc prints the `%Y` back as written and
+/// `errno` at the `%m`.
+pub fn prints_errno(literal: &str, printed: bool) -> bool {
     let bytes = literal.as_bytes();
     let (mut errno, mut date, mut percent) = (false, false, false);
     let mut i = 0;
@@ -648,7 +721,7 @@ pub fn prints_errno(literal: &str) -> bool {
         }
         i += 1;
     }
-    errno && (!date || percent)
+    errno && (printed || !date || percent)
 }
 
 /// The text of a string literal as clang prints it (quoted, escapes kept).
@@ -663,7 +736,7 @@ fn literal_text(node: &Value) -> Option<&str> {
 fn holds_errno_format(root: &Value) -> bool {
     let mut stack = vec![root];
     while let Some(n) = stack.pop() {
-        if literal_text(n).is_some_and(prints_errno) {
+        if literal_text(n).is_some_and(|text| prints_errno(text, false)) {
             return true;
         }
         stack.extend(clang::children(n));
@@ -831,15 +904,14 @@ fn function(
     let mut calls: BTreeSet<String> = BTreeSet::new();
     let mut statics: BTreeSet<&str> = BTreeSet::new();
     let mut param_uses = Uses::new(defined);
-    // (node, loop depth, a literal here is no format of `printf`: an
-    // argument of one of `OTHER_FORMATS` or `PLAIN_TEXT`, through
-    // parentheses, casts and `?:`)
-    let mut stack: Vec<(&Value, u32, bool)> = clang::children(node)
+    // (node, loop depth, what a literal here is handed to: the call it
+    // is an argument of, through parentheses, casts and `?:`)
+    let mut stack: Vec<(&Value, u32, Taker)> = clang::children(node)
         .iter()
         .filter(|c| clang::kind(c) == "CompoundStmt")
-        .map(|c| (c, 0, false))
+        .map(|c| (c, 0, Taker::Unseen))
         .collect();
-    while let Some((n, depth, other_format)) = stack.pop() {
+    while let Some((n, depth, handed)) = stack.pop() {
         param_uses.visit(n);
         let kind = clang::kind(n);
         if mentions_file(plain_type(n)) {
@@ -940,7 +1012,11 @@ fn function(
             "MemberExpr" if n.get("isArrow").and_then(Value::as_bool) == Some(true) => {
                 f.safety.pointer_access += 1;
             }
-            "StringLiteral" if !other_format && literal_text(n).is_some_and(prints_errno) => {
+            "StringLiteral"
+                if handed != Taker::Other
+                    && literal_text(n)
+                        .is_some_and(|text| prints_errno(text, handed == Taker::Printf)) =>
+            {
                 f.errno_format = true;
             }
             _ => {}
@@ -951,16 +1027,13 @@ fn function(
             depth
         };
         f.loop_depth = f.loop_depth.max(inner);
-        let other_format = match kind {
-            "CallExpr" => callee(children)
-                .is_some_and(|name| OTHER_FORMATS.contains(&name) || PLAIN_TEXT.contains(&name)),
-            "ParenExpr" | "ImplicitCastExpr" | "CStyleCastExpr" | "ConditionalOperator" => {
-                other_format
-            }
-            _ => false,
+        let handed = match kind {
+            "CallExpr" => taker(children),
+            "ParenExpr" | "ImplicitCastExpr" | "CStyleCastExpr" | "ConditionalOperator" => handed,
+            _ => Taker::Unseen,
         };
         for child in children.iter().rev() {
-            stack.push((child, inner, other_format));
+            stack.push((child, inner, handed));
         }
     }
     f.calls = calls.into_iter().collect();
@@ -1059,7 +1132,8 @@ mod tests {
             r#""%Y-%m-%d %%m""#,
             r#""%y%m%d %%s""#,
         ] {
-            assert!(prints_errno(literal), "{literal}");
+            assert!(prints_errno(literal, false), "{literal}");
+            assert!(prints_errno(literal, true), "{literal}");
         }
         for literal in [
             r#""""#,
@@ -1072,16 +1146,23 @@ mod tests {
             r#""%s: %zu items, %5.1f%% more""#,
             r#""%lu ms""#,
             r#""%\nm""#,
-            // A month beside a year or a minute.
+        ] {
+            assert!(!prints_errno(literal, false), "{literal}");
+            assert!(!prints_errno(literal, true), "{literal}");
+        }
+        // A month beside a year or a minute: a date format, unless it is
+        // handed straight to what prints formats.
+        for literal in [
             r#""%Y-%m-%d""#,
             r#""%d/%m/%y""#,
             r#""%m-%d %H:%M""#,
             r#""%m%Y""#,
             r#""%-m/%-d/%Y""#,
-            r#""%Y""#,
         ] {
-            assert!(!prints_errno(literal), "{literal}");
+            assert!(!prints_errno(literal, false), "{literal}");
+            assert!(prints_errno(literal, true), "{literal}");
         }
+        assert!(!prints_errno(r#""%Y""#, true));
     }
 
     #[test]

@@ -3370,8 +3370,11 @@ fn a_c_nul_loop_started_right_before_it_is_a_string() {
 /// format either. What may still reach `printf` reads `errno` as before:
 /// a `%m` beside `%d` or `%H` only, a date format with a `%%` in it (a
 /// format of two passes: `strftime` leaves `%m` for `printf`), a `%Y`
-/// that is a percent sign and a `Y` (`5%%YoY`), and text kept in a
-/// variable before it is printed.
+/// that is a percent sign and a `Y` (`5%%YoY`), text kept in a variable
+/// before it is printed, and a date format handed straight to what
+/// prints formats (`printf`, `syslog`, a variadic function of the
+/// program or a pointer to one, `vprintf`): glibc prints the `%Y` back
+/// as written and `errno` at the `%m`.
 #[test]
 fn a_c_month_in_a_date_format_reads_no_errno() {
     let dir = tempfile::tempdir().unwrap();
@@ -3483,6 +3486,40 @@ fn a_c_month_in_a_date_format_reads_no_errno() {
             "",
             "    if (r != r)\n        printf(\"growth 5%%YoY: %m\\n\");\n".to_string(),
             in_main,
+        ),
+        // A date format handed straight to what prints formats: glibc
+        // prints `%Y` back as written and `errno` at the `%m`.
+        (
+            "",
+            "    if (r != r)\n        printf(\"%Y-%m-%d\\n\");\n".to_string(),
+            in_main,
+        ),
+        (
+            "",
+            "    if (r != r)\n        fprintf(stderr, argc > 3 ? \"%d/%m/%y\\n\" : (\"%m-%d %H:%M\\n\"));\n".to_string(),
+            in_main,
+        ),
+        (
+            "",
+            "    if (r != r)\n        syslog(LOG_ERR, \"%Y root: %m\");\n".to_string(),
+            in_main,
+        ),
+        // The program's own variadic function, a pointer to one, and a
+        // `va_list` printer.
+        (
+            "static void complain(const char *fmt, ...)\n{\n    va_list ap;\n    va_start(ap, fmt);\n    vfprintf(stderr, fmt, ap);\n    va_end(ap);\n}\n",
+            "    if (r != r)\n        complain(\"%y%m%d root\\n\");\n".to_string(),
+            in_main,
+        ),
+        (
+            "",
+            "    int (*out)(const char *, ...) = printf;\n    if (r != r)\n        out(\"%M: %m\\n\");\n".to_string(),
+            in_main,
+        ),
+        (
+            "static void say(int n, ...)\n{\n    va_list ap;\n    va_start(ap, n);\n    vprintf(\"%Y-%m-%d\\n\", ap);\n    va_end(ap);\n}\n",
+            "    if (r != r)\n        say(1);\n".to_string(),
+            "errno를 읽으므로(main.c:say의 문자열 리터럴에 있는 %m)",
         ),
         // Not `puts`: the same text as a format, and kept in a variable.
         (
