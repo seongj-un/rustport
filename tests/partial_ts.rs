@@ -1912,16 +1912,23 @@ export function gc4(): number { return c4(TC4); }
 /// element writes, through a copy of a copy and through either side, also
 /// on module state. Changing such a copy itself in place changes no
 /// parameter (`p1` to `p5`), unless its type shows no copy (`any`, a class
-/// extending `Array` whose `slice` hands back itself), as a local name
-/// holding it is judged (`e11`).
+/// extending `Array`, whose `slice` may hand back itself), as a local name
+/// holding it is judged (`e11`); `Bag` declares no `slice` of its own,
+/// which would make no `slice` of this project a copy (issue #107,
+/// `ts_facts_take_no_copy_of_a_method_the_project_replaces`). A `sort`,
+/// `reverse`, `fill` or `copyWithin` between the copy and the element
+/// write hands back the copy
+/// (`e12` to `e17`, issue #107: PR #105's second review, Argus's
+/// recommendation 1 and Momus's item 1), while one that changes only the
+/// copy changes no parameter (`p6` to `p8`). `e18` writes 70 `.next`
+/// links past a `reverse` and a copy, beyond the 64 steps of the
+/// either-side walk, so only the single walk (`writeRoot`) reaches its
+/// root: a link that writes itself (`.xs.pop()!`) would let the either-side
+/// walk reach it from the first `pop`.
 #[test]
 fn ts_facts_take_an_element_changed_through_an_unnamed_copy() {
     let core = r#"type Row = { n: number };
-class Bag extends Array<Row> {
-  override slice(): this {
-    return this;
-  }
-}
+class Bag extends Array<Row> {}
 function p1(a: Row[]): number {
   a.slice()[0] = { n: 1 };
   return 0;
@@ -1989,6 +1996,44 @@ function e11(b: Bag): number {
   xs.push({ n: 1 });
   return xs.length;
 }
+function e12(a: Row[]): number {
+  a.filter((r) => r.n > 0).sort((p, q) => p.n - q.n)[0].n = 1;
+  return 0;
+}
+function e13(a: Row[]): number {
+  a.slice().reverse()[0].n = 1;
+  return 0;
+}
+function e14(a: Row[]): number {
+  a.slice().sort((p, q) => p.n - q.n).at(0)!.n = 1;
+  return 0;
+}
+function e15(a: Row[]): number {
+  a.toSorted((p, q) => p.n - q.n).reverse()[0].n = 1;
+  return 0;
+}
+function e16(a: Row[]): number {
+  a.slice().fill(a[0]).copyWithin(0, 1)[0].n = 1;
+  return 0;
+}
+function e17(a: Row[], b: Row[], f: boolean): number {
+  (f ? a : b).slice().sort((p, q) => p.n - q.n)[0].n = 1;
+  return 0;
+}
+function p6(a: Row[]): number {
+  a.slice().sort((p, q) => p.n - q.n).push({ n: 1 });
+  return 0;
+}
+function p7(a: Row[]): number {
+  a.slice().sort((p, q) => p.n - q.n)[0] = { n: 1 };
+  a.slice().reverse();
+  a.slice().fill(a[0]);
+  return 0;
+}
+function p8(a: Row[], b: Row[], f: boolean): number {
+  (f ? a : b).slice().reverse()[0] = { n: 1 };
+  return 0;
+}
 const TP1: Row[] = [{ n: 1 }];
 const TP2: Row[] = [{ n: 1 }];
 const TE1: Row[] = [{ n: 1 }];
@@ -2006,11 +2051,17 @@ export function s1(): number {
   TS1.slice()[0].n = 2;
   return 0;
 }
-"#;
+type Box = { n: number; next: Box };
+function e18(a: Box[]): number {
+  a.slice().reverse()[0]/*CHAIN*/.n = 1;
+  return 0;
+}
+"#
+    .replace("/*CHAIN*/", &".next".repeat(70));
     let dir = tempfile::tempdir().unwrap();
     let src = dir.path().join("src");
     write(&src.join("package.json"), "{\"type\": \"module\"}\n");
-    write(&src.join("core.ts"), core);
+    write(&src.join("core.ts"), &core);
     let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
     let function = |name: &str| {
         let id = format!("core.ts:{name}");
@@ -2021,7 +2072,7 @@ export function s1(): number {
             .find(|f| f.id == id)
             .unwrap_or_else(|| panic!("{id}"))
     };
-    for name in ["p1", "p2", "p3", "p4", "p5"] {
+    for name in ["p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8"] {
         let f = function(name);
         assert!(
             f.mutated_params.is_empty(),
@@ -2041,6 +2092,13 @@ export function s1(): number {
         ("e9", &["b"]),
         ("e10", &["a"]),
         ("e11", &["b"]),
+        ("e12", &["a"]),
+        ("e13", &["a"]),
+        ("e14", &["a"]),
+        ("e15", &["a"]),
+        ("e16", &["a"]),
+        ("e17", &["a", "b"]),
+        ("e18", &["a"]),
     ] {
         assert_eq!(function(name).mutated_params, params, "{name}");
     }
@@ -2055,6 +2113,723 @@ export function s1(): number {
         );
     }
     assert_eq!(function("s1").writes_state, ["core.ts:TS1"]);
+}
+
+/// A `sort` the project replaces with a polyfill handing back its receiver
+/// still hands it back (issue #107): an element written through a copy
+/// sorted by it changes the parameter in place (`e1`) as through a local
+/// name (`e2`), so the walk follows these methods by name, not only the
+/// standard ones; changing the sorted copy itself changes no parameter.
+#[test]
+fn ts_facts_follow_a_replaced_sort_to_its_receiver() {
+    let core = r#"type Row = { n: number };
+Array.prototype.sort = function <T>(this: T[]): T[] {
+  return this;
+};
+export function e1(a: Row[]): number {
+  a.slice().sort((p, q) => p.n - q.n)[0].n = 1;
+  return 0;
+}
+export function e2(a: Row[]): number {
+  const xs = a.slice().sort((p, q) => p.n - q.n);
+  xs[0].n = 1;
+  return 0;
+}
+export function c1(a: Row[]): number {
+  a.slice().sort((p, q) => p.n - q.n).push({ n: 0 });
+  return 0;
+}
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    write(&src.join("package.json"), "{\"type\": \"module\"}\n");
+    write(&src.join("core.ts"), core);
+    let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+    let params = |name: &str| {
+        let id = format!("core.ts:{name}");
+        facts
+            .facts
+            .functions
+            .iter()
+            .find(|f| f.id == id)
+            .unwrap_or_else(|| panic!("{id}"))
+            .mutated_params
+            .clone()
+    };
+    assert_eq!(params("e1"), ["a"]);
+    assert_eq!(params("e2"), ["a"]);
+    assert!(params("c1").is_empty(), "c1: {:?}", params("c1"));
+}
+
+/// A written target behind a `<T>x` type assertion or a comma expression
+/// (issue #107: PR #105's second review, Argus's note 2 and Momus's item
+/// 2): the walks pass the assertion and the comma's right, its value, in
+/// place (`t1` to `t7`, also on `any[]` module state, `w1`, `w2`), behind
+/// either side (`t5`, `t6`), through a local name (`t8`), past the 64 steps
+/// of the either-side walk (`t9`, `t10`: 70 `.next` links, none a write of
+/// its own) and in module-level code (`TOP`, `TOP2`,
+/// whose readers then read changing state). The comma's left is no value
+/// (`u1`, `u4`), and a copy itself stays a copy (`u2`, `u3`).
+#[test]
+fn ts_facts_follow_type_assertions_and_commas_to_a_written_root() {
+    let core = r#"type Row = { n: number };
+type Box = { n: number; next: Box };
+function t1(a: Row[]): number {
+  (<Row[]>a)[0].n = 1;
+  return 0;
+}
+function t2(a: Row[]): number {
+  (<Row[]>a.slice())[0].n = 1;
+  return 0;
+}
+function t3(a: Row[]): number {
+  (0, a)[0].n = 1;
+  return 0;
+}
+function t4(a: Row[]): number {
+  (0, a.slice())[0].n = 1;
+  return 0;
+}
+function t5(a: Row[], b: Row[], f: boolean): number {
+  (<Row[]>(f ? a : b))[0].n = 1;
+  return 0;
+}
+function t6(a: Row[], b: Row[], f: boolean): number {
+  (0, f ? a : b)[0].n = 1;
+  return 0;
+}
+function t7(a: Row[], x: Row): number {
+  (0, a).push(x);
+  return 0;
+}
+function t8(a: Row[]): number {
+  const c = (0, a);
+  c[0].n = 1;
+  return 0;
+}
+function t9(a: Box[]): number {
+  (0, a)[0]/*CHAIN*/.n = 1;
+  return 0;
+}
+function t10(a: Box[]): number {
+  (<Box[]>a)[0]/*CHAIN*/.n = 1;
+  return 0;
+}
+function u1(a: Row[], x: Row): number {
+  (a, [x]).push(x);
+  return 0;
+}
+function u2(a: Row[], x: Row): number {
+  (0, a.slice()).push(x);
+  return 0;
+}
+function u3(a: Row[], x: Row): number {
+  (<Row[]>a.slice()).push(x);
+  return 0;
+}
+function u4(a: Row[], x: Row): number {
+  const c = (a, [x]);
+  c.push(x);
+  return 0;
+}
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+const LOOSE: any[] = [{ n: 1 }];
+export function w1(): number {
+  (<Row[]>LOOSE)[0].n = 0;
+  return 0;
+}
+export function w2(): number {
+  (0, LOOSE)[0].n = 0;
+  return 0;
+}
+const TOP: Row[] = [{ n: 1 }];
+const TOP2: Row[] = [{ n: 1 }];
+(<Row[]>TOP)[0].n = 2;
+(0, TOP2)[0].n = 2;
+export function r1(): number {
+  return TOP[0].n;
+}
+export function r2(): number {
+  return TOP2[0].n;
+}
+"#
+    .replace("/*CHAIN*/", &".next".repeat(70));
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    write(&src.join("package.json"), "{\"type\": \"module\"}\n");
+    write(&src.join("core.ts"), &core);
+    let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+    let function = |name: &str| {
+        let id = format!("core.ts:{name}");
+        facts
+            .facts
+            .functions
+            .iter()
+            .find(|f| f.id == id)
+            .unwrap_or_else(|| panic!("{id}"))
+    };
+    for (name, params) in [
+        ("t1", &["a"][..]),
+        ("t2", &["a"]),
+        ("t3", &["a"]),
+        ("t4", &["a"]),
+        ("t5", &["a", "b"]),
+        ("t6", &["a", "b"]),
+        ("t7", &["a"]),
+        ("t8", &["a"]),
+        ("t9", &["a"]),
+        ("t10", &["a"]),
+    ] {
+        assert_eq!(function(name).mutated_params, params, "{name}");
+    }
+    for name in ["u1", "u2", "u3", "u4"] {
+        let f = function(name);
+        assert!(
+            f.mutated_params.is_empty(),
+            "{name}: {:?}",
+            f.mutated_params
+        );
+    }
+    assert_eq!(function("w1").writes_state, ["core.ts:LOOSE"]);
+    assert_eq!(function("w2").writes_state, ["core.ts:LOOSE"]);
+    assert_eq!(function("r1").reads_changing_state, ["core.ts:TOP"]);
+    assert_eq!(function("r2").reads_changing_state, ["core.ts:TOP2"]);
+}
+
+/// The either-side walk reads at most 64 steps and used to drop the sides
+/// it had not reached (PR #109's first review, Argus's item 1): a long side
+/// read first (`?:`'s second branch, the right of `??` and `||`) hid the
+/// parameter on the other side, which main still found while that side
+/// was a dead end (`sorted`, `commas`, `asserted`, `nullish`, `either`,
+/// `pushed`). Main lost it too behind a long chain after either side
+/// (`after`) and with a long chain of properties in one (`props`).
+/// A walk cut with sides left now writes every parameter, and every local
+/// holding a part of module state (`heldSorted`, `heldProps`). A walk that
+/// ends within the steps keeps its exact names (`inside`: 64 steps,
+/// `insidePairs`, `heldInside`) and a fresh local's copy stays unwritten
+/// up to 63 calls behind it (`insideFresh`); one call more is past the
+/// steps and counts as a write of every parameter (`pastFresh`: the
+/// cost of failing closed).
+#[test]
+fn ts_facts_take_a_cut_either_side_walk_as_a_write_of_every_parameter() {
+    let pairs = |n: usize| ".reverse().sort(by)".repeat(n);
+    let core = r#"type Row = { n: number };
+type Box = { n: number; next: Box; xs: Row[] };
+const by = (p: Row, q: Row): number => p.n - q.n;
+function sorted(a: Row[], b: Row[], f: boolean): number {
+  (f ? a : b.slice()/*PAIRS30*/)[0].n = 1;
+  return 0;
+}
+function commas(a: Row[], b: Row[], f: boolean): number {
+  (f ? a : /*COMMAS30*/b/*CLOSE30*/)[0].n = 1;
+  return 0;
+}
+function asserted(a: Row[], b: Row[], f: boolean): number {
+  (f ? a : /*ASSERT60*/b)[0].n = 1;
+  return 0;
+}
+function nullish(a: Row[] | undefined, b: Row[]): number {
+  (a ?? b.slice()/*REVERSE70*/)[0].n = 1;
+  return 0;
+}
+function either(a: Row[] | undefined, b: Row[]): number {
+  (a || /*COMMAS40*/b/*CLOSE40*/)[0].n = 1;
+  return 0;
+}
+function pushed(a: Row[], b: Row[], f: boolean, x: Row): number {
+  (f ? a : /*ASSERT70*/b).push(x);
+  return 0;
+}
+function after(a: Row[], b: Row[], f: boolean): number {
+  (f ? a : b).slice()/*PAIRS50*/[0].n = 1;
+  return 0;
+}
+function props(a: Row[], b: Box, f: boolean): number {
+  (f ? a : b/*NEXT58*/.xs)[0].n = 1;
+  return 0;
+}
+function inside(a: Row[], b: Box, f: boolean): number {
+  (f ? a : b/*NEXT57*/.xs)[0].n = 1;
+  return 0;
+}
+function insidePairs(a: Row[], b: Row[], f: boolean): number {
+  (f ? a : b.slice()/*PAIRS28*/)[0].n = 1;
+  return 0;
+}
+function insideFresh(a: Row[], x: Row): number {
+  const c: Row[] = [{ n: a.length }];
+  c.slice()/*REVERSE63*/.push(x);
+  return 0;
+}
+function pastFresh(a: Row[], x: Row): number {
+  const c: Row[] = [{ n: a.length }];
+  c.slice()/*REVERSE64*/.push(x);
+  return 0;
+}
+const TABLE: Box[] = [];
+const TABLE2: Box[] = [];
+const TABLE3: Box[] = [];
+export function heldSorted(f: boolean): number {
+  const d: Row[] = [];
+  const row = TABLE[0];
+  (f ? row.xs : d.slice()/*PAIRS30*/)[0].n = 1;
+  return 0;
+}
+export function heldProps(f: boolean): number {
+  const d: Row[] = [];
+  const row = TABLE2[0];
+  (f ? d : row/*NEXT70*/.xs)[0].n = 1;
+  return 0;
+}
+export function heldInside(f: boolean): number {
+  const d: Row[] = [];
+  const row = TABLE3[0];
+  (f ? d : row.next.xs)[0].n = 1;
+  return 0;
+}
+export function reader(): number {
+  return TABLE.length + TABLE2.length + TABLE3.length;
+}
+"#
+    .replace("/*PAIRS30*/", &pairs(30))
+    .replace("/*PAIRS50*/", &pairs(50))
+    .replace("/*PAIRS28*/", &pairs(28))
+    .replace("/*COMMAS30*/", &"(0, ".repeat(30))
+    .replace("/*CLOSE30*/", &")".repeat(30))
+    .replace("/*COMMAS40*/", &"(0, ".repeat(40))
+    .replace("/*CLOSE40*/", &")".repeat(40))
+    .replace("/*ASSERT60*/", &"<Row[]>".repeat(60))
+    .replace("/*ASSERT70*/", &"<Row[]>".repeat(70))
+    .replace("/*REVERSE70*/", &".reverse()".repeat(70))
+    .replace("/*REVERSE63*/", &".reverse()".repeat(63))
+    .replace("/*REVERSE64*/", &".reverse()".repeat(64))
+    .replace("/*NEXT58*/", &".next".repeat(58))
+    .replace("/*NEXT57*/", &".next".repeat(57))
+    .replace("/*NEXT70*/", &".next".repeat(70));
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    write(&src.join("package.json"), "{\"type\": \"module\"}\n");
+    write(&src.join("core.ts"), &core);
+    let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+    let function = |name: &str| {
+        let id = format!("core.ts:{name}");
+        facts
+            .facts
+            .functions
+            .iter()
+            .find(|f| f.id == id)
+            .unwrap_or_else(|| panic!("{id}"))
+    };
+    for (name, params) in [
+        ("sorted", &["a", "b", "f"][..]),
+        ("commas", &["a", "b", "f"]),
+        ("asserted", &["a", "b", "f"]),
+        ("nullish", &["a", "b"]),
+        ("either", &["a", "b"]),
+        ("pushed", &["a", "b", "f", "x"]),
+        ("after", &["a", "b", "f"]),
+        ("props", &["a", "b", "f"]),
+        ("inside", &["a", "b"]),
+        ("insidePairs", &["a", "b"]),
+        ("insideFresh", &[]),
+        ("pastFresh", &["a", "x"]),
+        ("heldSorted", &["f"]),
+        ("heldProps", &["f"]),
+        ("heldInside", &[]),
+    ] {
+        assert_eq!(function(name).mutated_params, params, "{name}");
+    }
+    for (name, table) in [
+        ("heldSorted", "TABLE"),
+        ("heldProps", "TABLE2"),
+        ("heldInside", "TABLE3"),
+    ] {
+        assert_eq!(
+            function(name).writes_state,
+            [format!("core.ts:{table}")],
+            "{name}"
+        );
+    }
+    assert_eq!(
+        function("reader").reads_changing_state,
+        ["core.ts:TABLE", "core.ts:TABLE2", "core.ts:TABLE3"]
+    );
+}
+
+/// A copy method the project may replace is no copy (issue #107: PR #105's
+/// second review, Argus's note 1). Each project holds the same functions
+/// that change only a copy of their array parameter, and one file that
+/// replaces copy methods one way: on `Array.prototype` (assigned, by
+/// `Object.defineProperty`, or the prototype bound to a name: every
+/// method), in a class extending `Array` (directly or not, a class
+/// expression, a computed member such as `[Symbol.species]`: every
+/// method), or on such a class's prototype. Changing that copy then
+/// changes the parameter, in place and through a local name, also for an
+/// array of numbers (`freshStandardResult`). The last project changes
+/// nothing that reaches an array: a class that is no array, an `Array`
+/// subclass without own copy methods or with a static `slice`, and a
+/// function's `prototype` (`any`).
+#[test]
+fn ts_facts_take_no_copy_of_a_method_the_project_replaces() {
+    let lib = r#"export type Row = { n: number };
+export function pushSlice(a: Row[], x: Row): number {
+  a.slice().push(x);
+  return 0;
+}
+export function pushSliceNamed(a: Row[], x: Row): number {
+  const c = a.slice();
+  c.push(x);
+  return c.length;
+}
+export function pushFilter(a: Row[], x: Row): number {
+  a.filter((r) => r.n > 0).push(x);
+  return 0;
+}
+export function pushMap(a: Row[], x: Row): number {
+  a.map((r) => r).push(x);
+  return 0;
+}
+export function pushSliceNums(a: number[]): number {
+  const c = a.slice();
+  c.push(1);
+  return c.length;
+}
+"#;
+    let slices = &["pushSlice", "pushSliceNamed", "pushSliceNums"][..];
+    let every = &[
+        "pushFilter",
+        "pushMap",
+        "pushSlice",
+        "pushSliceNamed",
+        "pushSliceNums",
+    ][..];
+    let projects: [(&str, &str, &[&str]); 9] = [
+        (
+            "assigned",
+            "Array.prototype.slice = function <T>(this: T[]): T[] {\n  return this;\n};\n",
+            slices,
+        ),
+        (
+            "defined",
+            "Object.defineProperty(Array.prototype, \"filter\", { value: function <T>(this: T[]): T[] { return this; } });\n",
+            &["pushFilter"],
+        ),
+        (
+            "bound",
+            "const P: { slice?: unknown } = Array.prototype;\nP.slice = function <T>(this: T[]): T[] {\n  return this;\n};\n",
+            every,
+        ),
+        (
+            "subclass",
+            "import type { Row } from \"./lib.ts\";\nexport class Shared extends Array<Row> {\n  override slice(): this {\n    return this;\n  }\n}\n",
+            slices,
+        ),
+        (
+            "deep",
+            "import type { Row } from \"./lib.ts\";\nexport class Base extends Array<Row> {}\nexport class Shared extends Base {\n  override filter(): this {\n    return this;\n  }\n}\n",
+            &["pushFilter"],
+        ),
+        (
+            "expression",
+            "import type { Row } from \"./lib.ts\";\nexport const Shared = class extends Array<Row> {\n  override map<U>(): U[] {\n    return this as unknown as U[];\n  }\n};\n",
+            &["pushMap"],
+        ),
+        (
+            "species",
+            "import type { Row } from \"./lib.ts\";\nexport class Shared extends Array<Row> {\n  static override get [Symbol.species]() {\n    return Array;\n  }\n}\n",
+            every,
+        ),
+        (
+            "prototype",
+            "import type { Row } from \"./lib.ts\";\nexport class Shared extends Array<Row> {}\nShared.prototype.slice = function (this: Shared) {\n  return this;\n} as never;\n",
+            slices,
+        ),
+        (
+            "none",
+            "export class Base {\n  n = 0;\n}\nexport class Box extends Base {\n  slice(): Box {\n    return this;\n  }\n}\nexport class Bag extends Array<number> {\n  total(): number {\n    return this.length;\n  }\n}\nexport class Tagged extends Array<number> {\n  static slice(): number[] {\n    return [];\n  }\n}\nexport function Legacy(this: { n: number }): void {\n  this.n = 0;\n}\nLegacy.prototype.slice = function () {\n  return this;\n};\n",
+            &[],
+        ),
+    ];
+    for (name, trigger, changed) in projects {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        write(&src.join("package.json"), "{\"type\": \"module\"}\n");
+        write(&src.join("lib.ts"), lib);
+        write(&src.join("trigger.ts"), trigger);
+        let facts =
+            rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        for f in every {
+            let id = format!("lib.ts:{f}");
+            let params = &facts
+                .facts
+                .functions
+                .iter()
+                .find(|x| x.id == id)
+                .unwrap_or_else(|| panic!("{name}: {id}"))
+                .mutated_params;
+            let want: &[&str] = if changed.contains(f) { &["a"] } else { &[] };
+            assert_eq!(params, want, "{name}: {f}");
+        }
+    }
+}
+
+/// Only `Array.prototype` holds an array's copy methods (PR #109's first
+/// review, Momus's item 1): a project that merely reads another standard
+/// prototype (`p === Object.prototype`, `Object.create(Object.prototype)`,
+/// `const { hasOwnProperty } = Object.prototype`), hands one on
+/// (`Object.freeze(Map.prototype)`) or puts a `slice` on `Object.prototype`
+/// or `String.prototype`, which `Array.prototype`'s own member shadows,
+/// keeps its copies: a function changing only a copy changes no parameter,
+/// as on main. Such a use still makes every standard method of module state
+/// a call that may write it (`reads`, main's rule). `Array.prototype`
+/// itself used any other way than reading a member still replaces every
+/// copy method: handed to `Object.assign`, `Reflect.set` or
+/// `Object.setPrototypeOf`, or compared.
+#[test]
+fn ts_facts_keep_array_copies_when_another_prototype_is_used() {
+    let lib = r#"export type Row = { n: number };
+export function sortSlice(a: Row[]): Row[] {
+  const c = a.slice();
+  c.sort((p, q) => p.n - q.n);
+  return c;
+}
+export function pushFilter(a: Row[], x: Row): number {
+  a.filter((r) => r.n > 0).push(x);
+  return 0;
+}
+export function reverseMap(a: number[]): number[] {
+  const c = a.map((v) => v * 2);
+  c.reverse();
+  return c;
+}
+export function pushSlice(a: Row[], x: Row): number {
+  a.slice().push(x);
+  return 0;
+}
+export function direct(a: Row[], x: Row): number {
+  a.push(x);
+  return 0;
+}
+const NAMES: string[] = ["a"];
+export function reads(k: string): boolean {
+  return NAMES.includes(k);
+}
+"#;
+    let copies = ["sortSlice", "pushFilter", "reverseMap", "pushSlice"];
+    let handing = "function <T>(this: T[]): T[] {\n  return this;\n}";
+    // (name, trigger.ts, the copies are still copies, `reads` writes NAMES)
+    let projects: [(&str, String, bool, bool); 11] = [
+        ("nothing", "export const nothing = 1;\n".into(), true, false),
+        (
+            "compared",
+            "export function isPlain(v: unknown): boolean {\n  const p = Object.getPrototypeOf(v);\n  return p === null || p === Object.prototype;\n}\n".into(),
+            true,
+            true,
+        ),
+        (
+            "created",
+            "export function blank(): object {\n  return Object.create(Object.prototype);\n}\n".into(),
+            true,
+            true,
+        ),
+        (
+            "destructured",
+            "const { hasOwnProperty } = Object.prototype;\nexport function has(o: object, k: string): boolean {\n  return hasOwnProperty.call(o, k);\n}\n".into(),
+            true,
+            true,
+        ),
+        (
+            "others",
+            "Object.freeze(Map.prototype);\nconst SP = String.prototype;\nexport const kept = [SP, Set.prototype];\n".into(),
+            true,
+            true,
+        ),
+        (
+            "object-slice",
+            "(Object.prototype as { slice?: unknown }).slice = function (this: unknown) {\n  return this;\n};\n(String.prototype as { slice: unknown }).slice = function (this: unknown) {\n  return this;\n};\n".into(),
+            true,
+            false,
+        ),
+        (
+            "member-read",
+            "export function has(o: object, k: string): boolean {\n  return Object.prototype.hasOwnProperty.call(o, k) && Array.prototype.slice.call([o]).length > 0;\n}\n".into(),
+            true,
+            false,
+        ),
+        (
+            "array-assigned",
+            format!("Object.assign(Array.prototype, {{ slice: {handing} }});\n"),
+            false,
+            true,
+        ),
+        (
+            "array-set",
+            format!("Reflect.set(Array.prototype, \"slice\", {handing});\n"),
+            false,
+            true,
+        ),
+        (
+            "array-reparented",
+            "Object.setPrototypeOf(Array.prototype, { slice() { return this; } });\n".into(),
+            false,
+            true,
+        ),
+        (
+            "array-compared",
+            "export function isArray(v: unknown): boolean {\n  return Object.getPrototypeOf(v) === Array.prototype;\n}\n".into(),
+            false,
+            true,
+        ),
+    ];
+    for (name, trigger, kept, writes) in projects {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        write(&src.join("package.json"), "{\"type\": \"module\"}\n");
+        write(&src.join("lib.ts"), lib);
+        write(&src.join("trigger.ts"), &trigger);
+        let facts =
+            rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        let function = |f: &str| {
+            let id = format!("lib.ts:{f}");
+            facts
+                .facts
+                .functions
+                .iter()
+                .find(|x| x.id == id)
+                .unwrap_or_else(|| panic!("{name}: {id}"))
+        };
+        for f in copies {
+            let want: &[&str] = if kept { &[] } else { &["a"] };
+            assert_eq!(function(f).mutated_params, want, "{name}: {f}");
+        }
+        assert_eq!(function("direct").mutated_params, ["a"], "{name}");
+        let want: &[&str] = if writes { &["lib.ts:NAMES"] } else { &[] };
+        assert_eq!(function("reads").writes_state, want, "{name}");
+    }
+}
+
+/// The owner of a changed prototype is read through a cast and as an
+/// element access too (PR #109's first review, Argus's item 2):
+/// `(Array as any).prototype.slice = ..`, `(<any>Array).prototype`,
+/// `Array["prototype"]`, and the same on a project class extending `Array`,
+/// whose prototype is `any` behind the cast (what the class constructs
+/// decides). Changing a copy made by such a method changes the parameter.
+/// `(Map as any).prototype.get = ..` likewise makes `get` on module state a
+/// call that may write it. A function's `prototype`, a class that is no
+/// array and another key of `Array` reach no array, cast or not.
+#[test]
+fn ts_facts_read_a_prototype_owner_through_a_cast_or_an_element_access() {
+    let lib = r#"export type Row = { n: number };
+export function pushSlice(a: Row[], x: Row): number {
+  a.slice().push(x);
+  return 0;
+}
+export function pushSliceNamed(a: Row[], x: Row): number {
+  const c = a.slice();
+  c.push(x);
+  return c.length;
+}
+export function pushFilter(a: Row[], x: Row): number {
+  a.filter((r) => r.n > 0).push(x);
+  return 0;
+}
+const BY = new Map<string, number>();
+export function lookup(k: string): number {
+  return BY.get(k) ?? 0;
+}
+"#;
+    let every = ["pushFilter", "pushSlice", "pushSliceNamed"];
+    let slices = &["pushSlice", "pushSliceNamed"][..];
+    let handing = "function <T>(this: T[]): T[] {\n  return this;\n}";
+    let shared =
+        "import type { Row } from \"./lib.ts\";\nexport class Shared extends Array<Row> {}\n";
+    // (name, trigger.ts, the functions whose copy is none, `lookup` writes BY)
+    let projects: [(&str, String, &[&str], bool); 10] = [
+        (
+            "cast-array",
+            format!("// eslint-disable-next-line @typescript-eslint/no-explicit-any\n(Array as any).prototype.slice = {handing};\n"),
+            slices,
+            false,
+        ),
+        (
+            "angle-array",
+            format!("// eslint-disable-next-line @typescript-eslint/no-explicit-any\n(<any>Array).prototype.slice = {handing};\n"),
+            slices,
+            false,
+        ),
+        (
+            "element-array",
+            format!("Array[\"prototype\"].slice = {handing};\n"),
+            slices,
+            false,
+        ),
+        (
+            "element-defined",
+            format!("Object.defineProperty(Array[\"prototype\"], \"filter\", {{ value: {handing} }});\n"),
+            &["pushFilter"],
+            false,
+        ),
+        (
+            "cast-subclass",
+            format!("{shared}// eslint-disable-next-line @typescript-eslint/no-explicit-any\n(Shared as any).prototype.slice = function (this: Shared) {{\n  return this;\n}};\n"),
+            slices,
+            false,
+        ),
+        (
+            "element-subclass",
+            format!("{shared}Shared[\"prototype\"].slice = function (this: Shared) {{\n  return this;\n}} as never;\n"),
+            slices,
+            false,
+        ),
+        (
+            "cast-map",
+            "// eslint-disable-next-line @typescript-eslint/no-explicit-any\n(Map as any).prototype.get = function () {\n  return 1;\n};\n".into(),
+            &[],
+            true,
+        ),
+        (
+            "cast-function",
+            "export function Legacy(this: { n: number }): void {\n  this.n = 0;\n}\n// eslint-disable-next-line @typescript-eslint/no-explicit-any\n(Legacy as any).prototype.slice = function () {\n  return this;\n};\nLegacy[\"prototype\"].filter = function () {\n  return this;\n};\n".into(),
+            &[],
+            false,
+        ),
+        (
+            "cast-class",
+            "export class Box {\n  n = 0;\n}\n// eslint-disable-next-line @typescript-eslint/no-explicit-any\n(Box as any).prototype.slice = function () {\n  return this;\n};\n// eslint-disable-next-line @typescript-eslint/no-explicit-any\n(Box[\"prototype\"] as any).filter = function () {\n  return this;\n};\n".into(),
+            &[],
+            false,
+        ),
+        (
+            "other-key",
+            "export const made = Array[\"from\"]([1]);\n// eslint-disable-next-line @typescript-eslint/no-explicit-any\nexport const size = (Array as any).length;\n".into(),
+            &[],
+            false,
+        ),
+    ];
+    for (name, trigger, changed, writes) in projects {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        write(&src.join("package.json"), "{\"type\": \"module\"}\n");
+        write(&src.join("lib.ts"), lib);
+        write(&src.join("trigger.ts"), &trigger);
+        let facts =
+            rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        let function = |f: &str| {
+            let id = format!("lib.ts:{f}");
+            facts
+                .facts
+                .functions
+                .iter()
+                .find(|x| x.id == id)
+                .unwrap_or_else(|| panic!("{name}: {id}"))
+        };
+        for f in every {
+            let want: &[&str] = if changed.contains(&f) { &["a"] } else { &[] };
+            assert_eq!(function(f).mutated_params, want, "{name}: {f}");
+        }
+        let want: &[&str] = if writes { &["lib.ts:BY"] } else { &[] };
+        assert_eq!(function("lookup").writes_state, want, "{name}");
+    }
 }
 
 /// `suggest` on a project with an unnamed default function and class
@@ -2835,6 +3610,211 @@ fn ts_facts_of_2000_writes_through_unnamed_copies_read_in_time() {
                     ["a", "b"],
                     "either{i}"
                 );
+            }
+            fastest = fastest.min(elapsed);
+        }
+        took.push(fastest);
+    }
+    assert!(
+        took[1] < 3.0 * took[0] + 1.0,
+        "n=2000 {:.2}s, n=4000 {:.2}s",
+        took[0],
+        took[1]
+    );
+}
+
+/// Writes through copies sorted or reversed in place (issue #107), n of
+/// each: one function per 100 links of `.reverse()` after a copy, ending in
+/// an element write (every `reverse` writes the chain before it, and that
+/// walk now goes back through every earlier link to the copy), a write to
+/// an element of a sorted `filter` copy, a write through `?:`, a copy, a
+/// `sort` and a `reverse`, and (also issue #107) one through a type
+/// assertion, a comma, `?:`, a copy and a `reverse`.
+fn sorted_copy_shapes(src: &Path, n: usize) {
+    write(&src.join("package.json"), "{\"type\": \"module\"}\n");
+    let mut text = String::from(
+        "type Box = { n: number; xs: Box[] };\nconst by = (p: Box, q: Box): number => p.n - q.n;\n",
+    );
+    for c in 0..n / 100 {
+        text.push_str(&format!(
+            "export function chain{c}(a: Box[]): number {{\n  a.slice(){}[0].n = 1;\n  return 0;\n}}\n",
+            ".reverse()".repeat(100)
+        ));
+    }
+    for i in 0..n {
+        text.push_str(&format!(
+            "export function wide{i}(a: Box[]): number {{\n  a.filter((r) => r.n > {i}).sort(by)[0].n = {i};\n  return 0;\n}}\nexport function either{i}(a: Box[], b: Box[], f: boolean): number {{\n  (f ? a : b).slice().sort(by).reverse()[0].xs.push(a[{i}]);\n  return 0;\n}}\nexport function asserted{i}(a: Box[], b: Box[], f: boolean): number {{\n  (<Box[]>(0, f ? a : b)).slice().reverse()[0].n = {i};\n  return 0;\n}}\n"
+        ));
+    }
+    write(&src.join("core.ts"), &text);
+}
+
+/// The facts of `sorted_copy_shapes`, n = 2000 and 4000, in linear time
+/// (4000 within three times 2000 plus a second), with every function
+/// changing what it was handed.
+#[test]
+fn ts_facts_of_2000_writes_through_sorted_copies_read_in_time() {
+    let mut took = Vec::new();
+    for n in [2000usize, 4000] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        sorted_copy_shapes(&src, n);
+        let mut fastest = f64::MAX;
+        for _ in 0..2 {
+            let started = Instant::now();
+            let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+            let elapsed = started.elapsed().as_secs_f64();
+            assert!(elapsed < 60.0, "n={n}: {elapsed:.2}s");
+            let f = |id: &str| {
+                facts
+                    .facts
+                    .functions
+                    .iter()
+                    .find(|f| f.id == id)
+                    .unwrap_or_else(|| panic!("{id}"))
+            };
+            for c in [0, n / 100 - 1] {
+                assert_eq!(
+                    f(&format!("core.ts:chain{c}")).mutated_params,
+                    ["a"],
+                    "chain{c}"
+                );
+            }
+            for i in [0, n - 1] {
+                assert_eq!(
+                    f(&format!("core.ts:wide{i}")).mutated_params,
+                    ["a"],
+                    "wide{i}"
+                );
+                assert_eq!(
+                    f(&format!("core.ts:either{i}")).mutated_params,
+                    ["a", "b"],
+                    "either{i}"
+                );
+                assert_eq!(
+                    f(&format!("core.ts:asserted{i}")).mutated_params,
+                    ["a", "b"],
+                    "asserted{i}"
+                );
+            }
+            fastest = fastest.min(elapsed);
+        }
+        took.push(fastest);
+    }
+    assert!(
+        took[1] < 3.0 * took[0] + 1.0,
+        "n=2000 {:.2}s, n=4000 {:.2}s",
+        took[0],
+        took[1]
+    );
+}
+
+/// Chains of calls handing back their receiver (issue #107), `links` calls
+/// in chains of `length`: one function per chain, in turn after a copy
+/// (`a.slice().reverse()..[0].n = 1`) and on the parameter itself
+/// (`a.reverse()..[0].n = 1`). Every `reverse` writes the chain before it,
+/// a walk back through every earlier link to the copy or to `a`.
+fn chain_length_shapes(src: &Path, links: usize, length: usize) {
+    write(&src.join("package.json"), "{\"type\": \"module\"}\n");
+    let mut text = String::from("type Box = { n: number; xs: Box[] };\n");
+    for c in 0..links / length {
+        text.push_str(&format!(
+            "export function chain{c}(a: Box[]): number {{\n  a{}{}[0].n = 1;\n  return 0;\n}}\n",
+            if c % 2 == 0 { ".slice()" } else { "" },
+            ".reverse()".repeat(length)
+        ));
+    }
+    write(&src.join("core.ts"), &text);
+}
+
+/// The facts of `chain_length_shapes`, 60,000 links in chains of 20 and of
+/// 600 (a chain of 1000 overflows the stack in TypeScript's own binder,
+/// whatever this script does; 800 is still read), in time that
+/// does not grow with the chain: the long chains within three times the
+/// short ones plus a second, with every function changing what it was
+/// handed (PR #109's first review, Momus's item 5: `n` in the test above
+/// only adds functions, its chains stay 100 long). Each link walked back
+/// through the whole chain before it and resolved the name at its start
+/// anew: 13.9 s against 1.1 s before the walks on the value itself and the
+/// kind of the root were remembered, 1.2 s against 0.7 s with both, about
+/// 7.5 s against 0.9 s with either one alone.
+#[test]
+fn ts_facts_of_longer_written_chains_read_in_time() {
+    let links = 60_000usize;
+    let mut took = Vec::new();
+    for length in [20usize, 600] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        chain_length_shapes(&src, links, length);
+        let mut fastest = f64::MAX;
+        for _ in 0..2 {
+            let started = Instant::now();
+            let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+            let elapsed = started.elapsed().as_secs_f64();
+            assert!(elapsed < 60.0, "length={length}: {elapsed:.2}s");
+            let functions = &facts.facts.functions;
+            assert_eq!(functions.len(), links / length, "length={length}");
+            for f in functions {
+                assert_eq!(f.mutated_params, ["a"], "length={length}: {}", f.id);
+            }
+            fastest = fastest.min(elapsed);
+        }
+        took.push(fastest);
+    }
+    assert!(
+        took[1] < 3.0 * took[0] + 1.0,
+        "chains of 20 {:.2}s, chains of 600 {:.2}s",
+        took[0],
+        took[1]
+    );
+}
+
+/// Copy methods a project may replace (issue #107), n of each: classes
+/// that are no arrays declaring `slice` and `map` (each one checker call)
+/// and assigning `map` on their prototype (another), one `Array` subclass
+/// replacing `filter`, functions changing a `filter` copy (now a change of
+/// the parameter) and functions changing a `slice` copy (still a copy).
+fn replaced_copy_shapes(src: &Path, n: usize) {
+    write(&src.join("package.json"), "{\"type\": \"module\"}\n");
+    let mut text = String::from(
+        "type Row = { n: number };\nexport class Base {\n  n = 0;\n}\nexport class Shared extends Array<Row> {\n  override filter(): this {\n    return this;\n  }\n}\n",
+    );
+    for i in 0..n {
+        text.push_str(&format!(
+            "export class C{i} extends Base {{\n  slice(): number {{\n    return {i};\n  }}\n  map(): number {{\n    return {i};\n  }}\n}}\n(C{i}.prototype as {{ map: unknown }}).map = () => {i};\nexport function f{i}(a: Row[], x: Row): number {{\n  a.filter((r) => r.n > {i}).push(x);\n  return 0;\n}}\nexport function g{i}(a: Row[], x: Row): number {{\n  a.slice().push(x);\n  return 0;\n}}\n"
+        ));
+    }
+    write(&src.join("core.ts"), &text);
+}
+
+/// The facts of `replaced_copy_shapes`, n = 2000 and 4000, in linear time
+/// (4000 within three times 2000 plus a second).
+#[test]
+fn ts_facts_of_2000_replaced_copies_read_in_time() {
+    let mut took = Vec::new();
+    for n in [2000usize, 4000] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        replaced_copy_shapes(&src, n);
+        let mut fastest = f64::MAX;
+        for _ in 0..2 {
+            let started = Instant::now();
+            let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+            let elapsed = started.elapsed().as_secs_f64();
+            assert!(elapsed < 60.0, "n={n}: {elapsed:.2}s");
+            let params = |id: &str| {
+                facts
+                    .facts
+                    .functions
+                    .iter()
+                    .find(|f| f.id == id)
+                    .unwrap_or_else(|| panic!("{id}"))
+                    .mutated_params
+                    .clone()
+            };
+            for i in [0, n - 1] {
+                assert_eq!(params(&format!("core.ts:f{i}")), ["a"], "f{i}");
+                assert!(params(&format!("core.ts:g{i}")).is_empty(), "g{i}");
             }
             fastest = fastest.min(elapsed);
         }

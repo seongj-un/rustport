@@ -782,6 +782,19 @@ function containerMethod(callee) {
 // any value's class or function's facts.
 const patchedMethods = new Set();
 const PROTOTYPE_OWNERS = new Set(["Array", "Map", "Set", "String", "Object"]);
+// Those of them changed on `Array.prototype` itself: an array's copy
+// methods are its own members, so no use of another prototype replaces
+// one (PR #109's first review, Momus's item 1: `p === Object.prototype`
+// in one file turned every `a.slice()` of the project into no copy).
+const patchedArrayMethods = new Set();
+// The same walk collects where a project class may replace an array copy
+// method (issue #107, Argus's note 1 on PR #105's second review): a class
+// with an `extends` clause and the members it declares (a computed name,
+// such as `static get [Symbol.species]` that `slice`, `map` and `filter`
+// build their result with, may be any of them: `*`), and any other
+// prototype changed as above (`Shared.prototype.slice = ..`). Judged on
+// first use, by `copyOverridden`.
+const copyOverrideCandidates = [];
 for (const sf of program.getSourceFiles()) {
   if (!isProjectFile(sf)) continue;
   // An explicit stack: a literal nested thousands deep is no recursion.
@@ -791,8 +804,29 @@ for (const sf of program.getSourceFiles()) {
     ts.forEachChild(n, (c) => {
       stack.push(c);
     });
-    if (ts.isPropertyAccessExpression(n) && n.name.text === "prototype" && ts.isIdentifier(n.expression)
-      && PROTOTYPE_OWNERS.has(n.expression.text)) {
+    if (ts.isClassLike(n) && n.heritageClauses?.some((h) => h.token === ts.SyntaxKind.ExtendsKeyword)) {
+      const keys = [];
+      for (const m of n.members) {
+        if (!m.name || ts.isPrivateIdentifier(m.name)) continue;
+        if (ts.isComputedPropertyName(m.name)) keys.push("*");
+        else if (!m.modifiers?.some((x) => x.kind === ts.SyntaxKind.StaticKeyword)) keys.push(m.name.text);
+      }
+      if (keys.length > 0) copyOverrideCandidates.push([n, keys]);
+    }
+    // `X.prototype` and `X["prototype"]`, the owner behind a cast too
+    // (`(Array as any).prototype.slice = ..`, PR #109's first review,
+    // Argus's item 2).
+    if ((ts.isPropertyAccessExpression(n) || ts.isElementAccessExpression(n)) && keyOf(n) === "prototype") {
+      const owner = bare(n.expression);
+      const standard = ts.isIdentifier(owner) && PROTOTYPE_OWNERS.has(owner.text);
+      const patched = (key) => {
+        if (standard) {
+          patchedMethods.add(key);
+          if (owner.text === "Array") patchedArrayMethods.add(key);
+        } else {
+          copyOverrideCandidates.push([n, [key]]);
+        }
+      };
       let e = n;
       while (ts.isParenthesizedExpression(e.parent) || ts.isNonNullExpression(e.parent) || ts.isAsExpression(e.parent)) {
         e = e.parent;
@@ -809,13 +843,66 @@ for (const sf of program.getSourceFiles()) {
             && (q.operator === ts.SyntaxKind.PlusPlusToken || q.operator === ts.SyntaxKind.MinusMinusToken));
         if (assigned) {
           const key = keyOf(p);
-          patchedMethods.add(typeof key === "string" ? key : "*");
+          patched(typeof key === "string" ? key : "*");
         }
       } else {
-        patchedMethods.add(definedKey(e) ?? "*");
+        patched(definedKey(e) ?? "*");
       }
     }
   }
+}
+
+let overriddenCopies;
+const arrayLike = (type) => (type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) === 0
+  && checker.isArrayLikeType(type);
+
+/** Whether a project class whose instances are arrays may replace the
+ * array method `name` (`copyOverrideCandidates`): such an instance may be
+ * handed where an array is declared (`function f(a: Row[])`), so its
+ * `slice` is no copy there either. Worked out once, on first use. */
+function copyOverridden(name) {
+  if (!overriddenCopies) {
+    overriddenCopies = new Set();
+    for (const [node, keys] of copyOverrideCandidates) {
+      const wanted = keys.filter((k) => (k === "*" || NEW_ARRAY_METHODS.has(k)) && !overriddenCopies.has(k));
+      if (wanted.length > 0 && arrayInstances(node)) for (const k of wanted) overriddenCopies.add(k);
+    }
+  }
+  return overriddenCopies.has("*") || overriddenCopies.has(name);
+}
+
+/** Whether the checker types the instances of a class (by its `extends`
+ * clause) or a prototype (`X.prototype`) as arrays: `any` says nothing
+ * (a function's `prototype`) unless it comes from a cast of the owner
+ * (`(Shared as any).prototype`), where what the owner constructs without
+ * the cast decides; a checker out of stack says yes. */
+function arrayInstances(node) {
+  try {
+    let type;
+    if (ts.isClassLike(node)) {
+      const base = node.heritageClauses.find((h) => h.token === ts.SyntaxKind.ExtendsKeyword)?.types[0];
+      if (!base) return false;
+      type = checker.getTypeAtLocation(base);
+    } else {
+      type = checker.getTypeAtLocation(node);
+      if (type.flags & ts.TypeFlags.Any) {
+        return checker.getTypeAtLocation(bare(node.expression)).getConstructSignatures()
+          .some((made) => arrayLike(made.getReturnType()));
+      }
+    }
+    return arrayLike(type);
+  } catch (err) {
+    if (err instanceof RangeError) return true;
+    throw err;
+  }
+}
+
+/** Whether the project may replace the array method `name` (issue #107):
+ * on `Array.prototype` (`patchedArrayMethods`; another standard prototype
+ * is not an array's), or in a class of its own extending `Array`
+ * (`copyOverridden`). */
+function replacedArrayMethod(name) {
+  return patchedArrayMethods.has("*") || patchedArrayMethods.has(name) || copyOverridden(name);
 }
 
 /** The member a call that is known to change one member of what it is
@@ -1450,22 +1537,43 @@ function throughNewArray(e, parts, owner) {
     && (insideElement(parts, owner) || !arrayCopy(e));
 }
 
+/** Whether `e` calls a method that hands back its receiver by name
+ * (`RETURNS_RECEIVER`: `a.slice().sort(by)`, `.reverse()`): a written chain
+ * goes on to the receiver at the same parts, as `rootsIn` follows a local
+ * name holding it (issue #107, PR #105's second review:
+ * `a.filter(..).sort(by)[0].n = 1` changes an element of `a`). By name,
+ * not only the standard method: such a call already writes its receiver by
+ * name (`MUTATING_METHODS`), and a project's own `sort` (a polyfill on
+ * `Array.prototype` ending in `return this`) hands it back as well. */
+function handsBackReceiver(e) {
+  return ts.isCallExpression(e) && ts.isPropertyAccessExpression(bare(e.expression))
+    && RETURNS_RECEIVER.has(bare(e.expression).name.text);
+}
+
 // Where a written chain walked inside an element (`insideElement`) ends,
 // per node it passed: the root and the parts from that node on. Walks from
 // such a node no longer depend on the write, so each node is walked once
 // however many writes share it (`a.slice()[0].xs.pop()!.xs.pop()!..`).
 const insideRoots = new Map();
+// The same for a walk still on the value itself that is no owner's (the
+// receiver of a writing call: `a.slice().reverse().reverse()..`, where
+// every `reverse` writes the chain before it): from such a node the walk
+// depends on nothing but the node either (PR #109's first review, Momus's
+// item 5: a chain's cost grew with the square of its length).
+const valueRoots = new Map();
 
 /** The identifier a written chain starts from, through the standard
  * container methods that hand out a part of their receiver
- * (`ROWS.find(..).n = 1`, `BY_NAME.get(k).push(x)`) and through new
- * arrays where `throughNewArray` says so, or undefined; and how many parts
- * (properties, elements, those methods' results) lie between it and the
- * expression (issue #101). */
+ * (`ROWS.find(..).n = 1`, `BY_NAME.get(k).push(x)`), through new arrays
+ * where `throughNewArray` says so and through the methods handing back
+ * their receiver (`handsBackReceiver`, issue #107), or undefined; and how
+ * many parts (properties, elements, those methods' results) lie between it
+ * and the expression (issue #101). */
 function writeRoot(expression, owner) {
   let e = expression;
   let parts = 0;
   const passed = [];
+  const passedValue = [];
   let found;
   for (;;) {
     if (insideElement(parts, owner)) {
@@ -1475,18 +1583,24 @@ function writeRoot(expression, owner) {
         break;
       }
       passed.push([e, parts]);
+    } else if (!owner && parts === 0) {
+      found = valueRoots.get(e);
+      if (found) break;
+      passedValue.push(e);
     }
     if (ts.isPropertyAccessExpression(e) || ts.isElementAccessExpression(e)) {
       parts += 1;
       e = e.expression;
     } else if (ts.isNonNullExpression(e) || ts.isParenthesizedExpression(e) || ts.isAsExpression(e)
-      || ts.isSatisfiesExpression(e)) {
+      || ts.isSatisfiesExpression(e) || ts.isTypeAssertionExpression(e)) {
       e = e.expression;
+    } else if (ts.isBinaryExpression(e) && e.operatorToken.kind === ts.SyntaxKind.CommaToken) {
+      e = e.right;
     } else if (ts.isCallExpression(e) && ts.isPropertyAccessExpression(bare(e.expression))
       && ELEMENT_METHODS.has(bare(e.expression).name.text) && containerMethod(bare(e.expression))) {
       parts += 1;
       e = bare(e.expression).expression;
-    } else if (throughNewArray(e, parts, owner)) {
+    } else if (throughNewArray(e, parts, owner) || handsBackReceiver(e)) {
       e = bare(e.expression).expression;
     } else {
       found = { root: ts.isIdentifier(e) ? e : undefined, parts };
@@ -1494,35 +1608,39 @@ function writeRoot(expression, owner) {
     }
   }
   for (const [node, at] of passed) insideRoots.set(node, { root: found.root, parts: found.parts - at });
+  for (const node of passedValue) valueRoots.set(node, found);
   return found;
 }
 
 /** The names a written target reaches through `eitherSide` where
  * `writeRoot` stops (`(a ?? []).push(1)`, `(first ? a : b).n = 0`, issue
  * #101), along what `writeRoot` follows, with the parts between; at most
- * PARAM_ORIGIN_CHAIN steps. */
+ * PARAM_ORIGIN_CHAIN steps. `cut`: the steps ran out with sides still to
+ * read, so the target may be a name that is not among `roots` (PR #109's
+ * review, Argus's item 1: `(f ? a : b.slice().reverse()..)[0].n = 1` spent
+ * every step on `b`'s side and never read `a`). */
 function eitherSideRoots(expression, owner) {
-  const found = [];
+  const roots = [];
   const stack = [[expression, 0]];
   for (let step = 0; step < PARAM_ORIGIN_CHAIN && stack.length > 0; step++) {
     const [e, parts] = stack.pop();
     if (ts.isPropertyAccessExpression(e) || ts.isElementAccessExpression(e)) {
       stack.push([e.expression, parts + 1]);
     } else if (ts.isNonNullExpression(e) || ts.isParenthesizedExpression(e) || ts.isAsExpression(e)
-      || ts.isSatisfiesExpression(e)) {
+      || ts.isSatisfiesExpression(e) || ts.isTypeAssertionExpression(e)) {
       stack.push([e.expression, parts]);
     } else if (ts.isCallExpression(e) && ts.isPropertyAccessExpression(bare(e.expression))
       && ELEMENT_METHODS.has(bare(e.expression).name.text) && containerMethod(bare(e.expression))) {
       stack.push([bare(e.expression).expression, parts + 1]);
-    } else if (throughNewArray(e, parts, owner)) {
+    } else if (throughNewArray(e, parts, owner) || handsBackReceiver(e)) {
       stack.push([bare(e.expression).expression, parts]);
     } else if (eitherSide(e)) {
       for (const side of eitherSide(e)) stack.push([side, parts]);
     } else if (ts.isIdentifier(e)) {
-      found.push({ root: e, parts });
+      roots.push({ root: e, parts });
     }
   }
-  return found;
+  return { roots, cut: stack.length > 0 };
 }
 
 /** Follows a part handed to a name: a `for .. of` variable gets its
@@ -1555,13 +1673,17 @@ function bindPart(e, part, own, hold) {
   return false;
 }
 
-/** The identifier a property chain starts from (`a` of `a.b[c].d`), or undefined. */
+/** The identifier a property chain starts from (`a` of `a.b[c].d`, also
+ * through `<T>x` and the right of a comma, issue #107), or undefined. */
 function rootOf(expression) {
   let e = expression;
   for (;;) {
     if (ts.isPropertyAccessExpression(e) || ts.isElementAccessExpression(e) || ts.isNonNullExpression(e)
-      || ts.isParenthesizedExpression(e) || ts.isAsExpression(e) || ts.isSatisfiesExpression(e)) {
+      || ts.isParenthesizedExpression(e) || ts.isAsExpression(e) || ts.isSatisfiesExpression(e)
+      || ts.isTypeAssertionExpression(e)) {
       e = e.expression;
+    } else if (ts.isBinaryExpression(e) && e.operatorToken.kind === ts.SyntaxKind.CommaToken) {
+      e = e.right;
     } else {
       return ts.isIdentifier(e) ? e : undefined;
     }
@@ -1695,6 +1817,18 @@ function factsOf(entry) {
     const level = Math.min(1, Math.max(0, owner ? parts - 1 : parts));
     localWrites.set(decl, Math.max(localWrites.get(decl) ?? 0, level));
   };
+  // A written target whose either-side walk was cut (`eitherSideRoots`).
+  let cutWrite = false;
+  // What the name a written chain starts from is, once per name: resolving
+  // it climbs from the name to its scope, through every link of the chain
+  // around it, and every writing link of `a.reverse().reverse()..` ends at
+  // the same `a`.
+  const rootKinds = new Map();
+  const rootKind = (identifier) => {
+    let k = rootKinds.get(identifier);
+    if (!k) rootKinds.set(identifier, (k = kindOf(identifier)));
+    return k;
+  };
   const handedTo = new Set(); // "state id\0function id"
   const holdInto = (decl, part, from) => {
     let h = held.get(decl);
@@ -1722,13 +1856,23 @@ function factsOf(entry) {
       // Either side of `??`, `||` or `?:`, or the right of `&&` (issue
       // #101): a local or parameter there is written; module state there is
       // judged by its use (a `?:` result is a write already).
-      for (const { root: x, parts: p } of eitherSideRoots(target, owner)) {
-        const k = kindOf(x);
+      const { roots, cut } = eitherSideRoots(target, owner);
+      for (const { root: x, parts: p } of roots) {
+        const k = rootKind(x);
         if ((k.kind === "local" || k.kind === "param") && k.decl) noteWrite(k.decl, p, owner);
+      }
+      // Sides left unread (`cut`): which name is written is not known, so
+      // every name this walk could have noted is written: each parameter
+      // (a local holding a part of one adds nothing to that), and each
+      // local holding a part of module state (`cutWrite`). Module state
+      // named there itself is judged by its use, cut or not.
+      if (cut) {
+        cutWrite = true;
+        for (const param of params) mutatedParams.add(param.name);
       }
       return;
     }
-    const k = kindOf(r);
+    const k = rootKind(r);
     if (k.kind === "param" && paramDecls.has(k.decl)) mutatedParams.add(k.decl.name.text);
     else if (k.kind === "state") writesState.add(k.id);
     if ((k.kind === "local" || k.kind === "param") && k.decl) noteWrite(k.decl, parts, owner);
@@ -1871,7 +2015,7 @@ function factsOf(entry) {
     }
   }
   for (const [decl, h] of held) {
-    if (h.writes || localWrites.has(decl)) for (const id of h.ids) writesState.add(id);
+    if (h.writes || localWrites.has(decl) || cutWrite) for (const id of h.ids) writesState.add(id);
     for (const fn of h.handed) for (const id of h.ids) handedTo.add(`${id}\0${fn}`);
   }
   for (const name of paramsChangedThroughOtherNames(node, params, localWrites, builtins)) {
@@ -1932,7 +2076,7 @@ const NEW_ARRAY_METHODS = new Set([...COPY_METHODS, "map", "flat", "flatMap"]);
  * receiver the checker types as an array, `arrayTyped`). */
 function arrayCopy(call) {
   const method = bare(call.expression);
-  if (!NEW_ARRAY_METHODS.has(method.name.text)) return false;
+  if (!NEW_ARRAY_METHODS.has(method.name.text) || replacedArrayMethod(method.name.text)) return false;
   try {
     return arrayTyped(checker.getNonNullableType(checker.getTypeAtLocation(method.expression)), 0);
   } catch (err) {
@@ -1967,11 +2111,13 @@ function arrayTyped(type, depth) {
 const EITHER_SIDE = new Set([ts.SyntaxKind.QuestionQuestionToken, ts.SyntaxKind.BarBarToken]);
 
 /** What an expression's result may be when it is one of its parts (issue
- * #101): both sides of `??` and `||`, the right of `&&`, both branches of
+ * #101): both sides of `??` and `||`, the right of `&&` and of a comma
+ * (issue #107: `(0, a)[0].n = 1`, `const c = (0, a)`), both branches of
  * `?:` (not its condition, which is only tested). */
 function eitherSide(e) {
   if (ts.isBinaryExpression(e) && EITHER_SIDE.has(e.operatorToken.kind)) return [e.left, e.right];
-  if (ts.isBinaryExpression(e) && e.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken) return [e.right];
+  if (ts.isBinaryExpression(e) && (e.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken
+    || e.operatorToken.kind === ts.SyntaxKind.CommaToken)) return [e.right];
   if (ts.isConditionalExpression(e)) return [e.whenTrue, e.whenFalse];
   return undefined;
 }
@@ -1986,7 +2132,7 @@ function eitherSide(e) {
 function freshStandardResult(call) {
   const method = bare(call.expression);
   if (primitiveTyped(method.expression)) return true;
-  if (RETURNS_RECEIVER.has(method.name.text)) return false;
+  if (RETURNS_RECEIVER.has(method.name.text) || replacedArrayMethod(method.name.text)) return false;
   let receiver;
   let result;
   try {
