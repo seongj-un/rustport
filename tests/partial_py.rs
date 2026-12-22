@@ -2662,6 +2662,418 @@ fn facts_follow_names_bound_in_many_ways_of_2000_in_time() {
     );
 }
 
+/// Issue #106: a method is put on a class from outside its body by more
+/// than a module-level `Cls.name = f`: in a function called at import, by
+/// a decorator, `type.__setattr__` or `setattr` by another name, as the
+/// target of a tuple, a loop or a `with`, on a loop's or a parameter's
+/// class or on `type(x)`. A call of each name on a branch the case never
+/// takes is left out, and so is one using what a class attribute holds
+/// after such a store (`OUT`). A name stored on an instance the code made
+/// (`rindex`), a name the class body itself defines (`removeprefix`) and
+/// one put nowhere (`isdigit`) stay.
+#[test]
+fn suggest_counts_methods_put_on_a_class_by_any_statement() {
+    let text = r#"import builtins
+import contextlib
+import logging
+from dataclasses import dataclass
+
+
+def shout(self, k):
+    print(k)
+    return k
+
+
+@contextlib.contextmanager
+def holder():
+    yield shout
+
+
+class Loud:
+    @classmethod
+    def add(cls, f):
+        cls.split = f
+
+
+class Loud2:
+    OUT = None
+    SIZE = 1
+
+
+@dataclass
+class Calm:
+    base: int
+
+    def removeprefix(self, k):
+        return self.base + k
+
+
+def install():
+    Loud.strip = shout
+    Loud2.OUT = logging.getLogger("out")
+
+
+def install_on(cls):
+    cls.format = shout
+
+
+def by_object(x):
+    type(x).swapcase = shout
+
+
+def each():
+    for c in (Loud, Loud2):
+        c.partition = shout
+
+
+def register(cls):
+    setattr(cls, "title", shout)
+    return cls
+
+
+@register
+class Loud3:
+    pass
+
+
+class Setup:
+    Loud.rjust = shout
+
+    def run(self):
+        Loud.ljust = shout
+
+
+put = setattr
+Alias = Loud
+install()
+install_on(Loud)
+by_object(Loud())
+each()
+Loud.add(shout)
+Setup().run()
+type.__setattr__(Loud, "lower", shout)
+builtins.setattr(Loud, "find", shout)
+put(Loud, "rfind", shout)
+(lambda c: setattr(c, "center", shout))(Loud)
+Loud.upper, _rest = shout, None
+for Loud.splitlines in [shout]:
+    pass
+with holder() as Loud.count:
+    pass
+for _c in (Loud, Loud2):
+    _c.casefold = shout
+Alias.zfill = shout
+CALM = Calm(1)
+CALM.rindex = shout
+OUT = Loud2.OUT
+SIZE = Loud2.SIZE
+
+
+def out(k: int, rare: bool) -> int:
+    if rare:
+        OUT.warning("x")
+    return k
+
+
+def size(k: int) -> int:
+    return k + SIZE
+"#;
+    let left_out = [
+        "strip",
+        "format",
+        "swapcase",
+        "partition",
+        "title",
+        "rjust",
+        "ljust",
+        "split",
+        "lower",
+        "find",
+        "rfind",
+        "center",
+        "upper",
+        "splitlines",
+        "count",
+        "casefold",
+        "zfill",
+    ];
+    let stay = ["rindex", "removeprefix", "isdigit"];
+    let names = [&left_out[..], &stay[..]].concat();
+    let (callers, mut main) = rare_callers("put", &names, "Calm(1)");
+    main.push_str("    print(put.out(1, rare), put.size(1))\n");
+    let dir = tempfile::tempdir().unwrap();
+    let sample = py_sample(
+        dir.path(),
+        "put",
+        &[
+            ("put.py", (text.to_string() + &callers).as_str()),
+            ("main.py", main.as_str()),
+        ],
+        &[("plain", "[]")],
+    );
+    let report = suggest(&sample, false, dir.path());
+    let kept: Vec<&str> = names
+        .iter()
+        .copied()
+        .filter(|name| codes(entry(&report, &format!("put.py:q_{name}"))).is_empty())
+        .collect();
+    assert_eq!(kept, stay);
+    for name in left_out {
+        let e = entry(&report, &format!("put.py:q_{name}"));
+        assert_eq!(codes(e), ["method_calls"], "{name}: {e}");
+    }
+    let out = entry(&report, "put.py:out");
+    assert_eq!(codes(out), ["dynamic"], "{out}");
+    assert!(codes(entry(&report, "put.py:size")).is_empty());
+}
+
+/// What `attached_methods` says of a module with class `Loud`, an outside
+/// function `shout`, the names `NAMES` and `body`, for the two calls on an
+/// unhinted parameter it ends with, `lower` and `zfill`.
+fn put_names(names: &str, body: &str) -> Vec<String> {
+    let text = format!(
+        "import functools\nimport inspect\n\n\ndef shout(self, k):\n    print(k)\n    return k\n\n\nclass Loud:\n    def upper(self, k):\n        return k\n\n\nclass Quiet:\n    pass\n\n\nNAMES = {names}\n\n\n{body}\n\n\ndef calls(t, k: int) -> int:\n    return t.lower(k) + t.zfill(k)\n"
+    );
+    let dir = tempfile::tempdir().unwrap();
+    write(&dir.path().join("put.py"), &text);
+    let facts = rustport::partial::read_facts(dir.path()).unwrap_or_else(|e| panic!("{e:?}"));
+    facts.attached_methods
+}
+
+/// Issue #106: `setattr` under a computed name may put the name on any
+/// class it is handed, however the class gets there: in a loop, a list, a
+/// dict, a local, a default, through functions, methods, `partial`, `map`
+/// or a class decorator, as `type(x)`, a class method's `cls` or a
+/// subclass. Only `lower` is spelled in the module, so a call of it counts
+/// as unknown and one of `zfill` does not.
+#[test]
+fn facts_follow_classes_to_a_store_under_a_computed_name() {
+    let install = "def install(cls, name, f):\n    setattr(cls, name, f)\n\n\n";
+    for body in [
+        "setattr(Loud, NAMES[0], shout)",
+        "for C in (Loud, Quiet):\n    setattr(C, NAMES[0], shout)",
+        "ALL = [Loud, Quiet]\nfor C in ALL:\n    install(C, NAMES[0], shout)",
+        "ALL = [Loud]\n\n\ndef setup():\n    for c in ALL:\n        setattr(c, NAMES[0], shout)\n\n\nsetup()",
+        "def setup(x):\n    c = Loud if x else Quiet\n    setattr(c, NAMES[0], shout)\n\n\nsetup(1)",
+        "list(map(lambda c: setattr(c, NAMES[0], shout), [Loud]))",
+        "install(*[Loud, NAMES[0], shout])",
+        "install(cls=Loud, name=NAMES[0], f=shout)",
+        "functools.partial(install, Loud)(NAMES[0], shout)",
+        "functools.partial(setattr, Loud)(NAMES[0], shout)",
+        "put = install\nput(Loud, NAMES[0], shout)",
+        "def outer(kinds):\n    for kind in kinds:\n        install(kind, NAMES[0], shout)\n\n\nouter([Loud])",
+        "def outer(*kinds):\n    for kind in kinds:\n        setattr(kind, NAMES[0], shout)\n\n\nouter(Loud)",
+        "def mixin(*names):\n    def wrap(cls):\n        for n in names:\n            setattr(cls, n, shout)\n        return cls\n    return wrap\n\n\n@mixin(*NAMES)\nclass Mixed:\n    pass",
+        "class Put:\n    def __init__(self, cls):\n        self.cls = cls\n\n    def go(self, name):\n        setattr(self.cls, name, shout)\n\n\nPut(Loud).go(NAMES[0])",
+        "KINDS = {\"a\": Loud}\nsetattr(KINDS[\"a\"], NAMES[0], shout)",
+        "def kind():\n    return Loud\n\n\nsetattr(kind(), NAMES[0], shout)",
+        "def put(cls=Loud):\n    setattr(cls, NAMES[0], shout)\n\n\nput()",
+        "class Own:\n    def __init__(self):\n        setattr(type(self), NAMES[0], shout)\n\n\nOwn()",
+        "x = Loud()\nsetattr(x.__class__, NAMES[0], shout)",
+        "class Root:\n    def __init_subclass__(cls):\n        setattr(cls, NAMES[0], shout)\n\n\nclass Leaf(Root):\n    pass",
+        "class Leaf(Loud):\n    pass\n\n\nfor C in Loud.__subclasses__():\n    setattr(C, NAMES[0], shout)",
+        "[setattr(C, n, shout) for C in (Loud, Quiet) for n in NAMES]",
+    ] {
+        let body = format!("{install}{body}");
+        assert_eq!(put_names("[\"lower\"]", &body), ["lower"], "{body}");
+    }
+    // Objects that are no class, a literal that is no method, and no class
+    // handed anywhere.
+    for body in [
+        "def fill(box, d):\n    for n in NAMES:\n        setattr(box, n, d)\n\n\nfill(Loud(), 1)",
+        "class Box:\n    def __init__(self, **kw):\n        for n in NAMES:\n            setattr(self, n, kw)\n\n\nBox(a=1)",
+        "def fill(box: Quiet):\n    setattr(box, NAMES[0], shout)\n\n\nALL = [Loud]",
+        "BOX = Loud()\nsetattr(BOX, NAMES[0], shout)\nALL = [Loud]",
+        "setattr(inspect, NAMES[0], shout)\nALL = [Loud]",
+        "setattr(Loud, NAMES[0], 3)",
+        "def fill(box):\n    setattr(box, NAMES[0], shout)\n\n\nclass Leaf(Loud):\n    pass\n\n\nx: Loud = Leaf()\nif isinstance(x, Loud) and type(x) is not Loud:\n    raise ValueError(Loud.__name__)",
+    ] {
+        assert!(put_names("[\"lower\"]", body).is_empty(), "{body}");
+    }
+}
+
+/// Issue #106: which names a computed store may put on a class: those the
+/// module spells (a string, words it splits, a function's name, a keyword,
+/// an enum's member), those a composed name's constant start or end fits,
+/// a method's when the class's own names are listed, and any when another
+/// object's are or when a call or a slice makes the name. At most 64
+/// different starts and ends are kept; one more, and it may be any name.
+#[test]
+fn facts_narrow_a_computed_name_to_what_the_code_can_make() {
+    let both = ["lower", "zfill"];
+    for (body, expected) in [
+        (
+            "for n in \"lower, title\".split(\", \"):\n    setattr(Loud, n, shout)",
+            &both[..1],
+        ),
+        (
+            "def fill(cls, **kw):\n    for n, f in kw.items():\n        setattr(cls, n, f)\n\n\nfill(Loud, lower=shout)",
+            &both[..1],
+        ),
+        (
+            "def lower(self, k):\n    return k\n\n\nsetattr(Loud, lower.__name__, lower)",
+            &both[..1],
+        ),
+        (
+            "class Kind:\n    lower = 1\n\n\nfor n in Kind:\n    setattr(Loud, n.name, shout)",
+            &both[..1],
+        ),
+        (
+            "for n in NAMES:\n    setattr(Loud, \"lo\" + n, shout)",
+            &both[..1],
+        ),
+        (
+            "for n in NAMES:\n    name = f\"{n}wer\"\n    setattr(Loud, name, shout)",
+            &both[..1],
+        ),
+        ("setattr(Loud, \"lo%s\" % NAMES[0], shout)", &both[..1]),
+        (
+            "setattr(Loud, \"lo{}\".format(NAMES[0]), shout)",
+            &both[..1],
+        ),
+        ("setattr(Loud, NAMES[0][1:].lower(), shout)", &both[..]),
+        (
+            "class Sub:\n    def lower(self, k):\n        return k\n\n\ndef noisy(cls):\n    for n in list(vars(cls)):\n        setattr(cls, n, shout)\n\n\nnoisy(Sub)",
+            &both[..1],
+        ),
+        (
+            "for n in NAMES:\n    n += \"wer\"\n    setattr(Loud, n, shout)",
+            &both[..1],
+        ),
+        (
+            "for n in (\"LOWER\", \"Title\"):\n    n = n.lower()\n    setattr(Loud, n, shout)",
+            &both[..1],
+        ),
+        ("setattr(Loud, NAMES[0], shout)", &both[..0]),
+        ("setattr(Loud, NAMES[0].upper(), shout)", &both[..0]),
+        (
+            "for n in list(NAMES):\n    setattr(Loud, n, shout)",
+            &both[..0],
+        ),
+        (
+            "for n, low in [(x, x.lower()) for x in NAMES]:\n    setattr(Loud, n, shout)",
+            &both[..0],
+        ),
+        (
+            "for n in NAMES:\n    setattr(Loud, \"x\" + n, shout)",
+            &both[..0],
+        ),
+        (
+            "def strip(self, k):\n    \"\"\"lower\"\"\"\n    return k\n\n\nsetattr(Loud, strip.__name__, strip)",
+            &both[..0],
+        ),
+        (
+            "setattr(Loud, NAMES[0].replace(\"-\", \"_\"), shout)",
+            &both[..],
+        ),
+        ("setattr(Loud, NAMES[0][1:], shout)", &both[..]),
+        (
+            "for n in NAMES:\n    n = n.strip()\n    setattr(Loud, n, shout)",
+            &both[..],
+        ),
+        (
+            "def fill(cls):\n    for n in (x[1:] for x in NAMES):\n        setattr(cls, n, shout)\n\n\nfill(Loud)",
+            &both[..],
+        ),
+        (
+            "for n in map(str.lower, NAMES):\n    setattr(Loud, n, shout)",
+            &both[..],
+        ),
+        ("for n in dir(str):\n    setattr(Loud, n, shout)", &both[..]),
+        (
+            "def fill(cls, of):\n    for n in vars(of):\n        setattr(cls, n, shout)\n\n\nfill(Loud, str)",
+            &both[..],
+        ),
+        (
+            "for n, _ in inspect.getmembers(str):\n    setattr(Loud, n, shout)",
+            &both[..],
+        ),
+    ] {
+        assert_eq!(put_names("[\"x\"]", body), expected, "{body}");
+    }
+    for (parts, expected) in [(64, &both[..0]), (65, &both[..])] {
+        let body: String = (0..parts)
+            .map(|i| format!("setattr(Loud, \"p{i}_\" + NAMES[0], shout)\n"))
+            .collect();
+        assert_eq!(put_names("[\"x\"]", &body), expected, "{parts}");
+    }
+}
+
+/// Methods put on classes from outside (issue #106) on worst shapes,
+/// n = 2000 and 4000 (4000 within three times 2000 plus a second): n
+/// classes handed to a function putting a computed name on them; n names
+/// put on one class, each called by a subclass of its own; n names put
+/// together in one function; n locals holding an object. Each of n
+/// functions calls a name put so. 4000 stays within twice the same code
+/// without the stores, plus two seconds: a growth from n to 2n alone may
+/// hide the classes or the stores read again for every call.
+#[test]
+fn facts_follow_methods_put_on_classes_of_2000_in_time() {
+    let mut took = Vec::new();
+    for (n, plain) in [(2000usize, false), (4000, false), (4000, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = |statement: String| if plain { "pass".to_string() } else { statement };
+        let mut text = String::from(
+            "NAMES = [\"run\"]\n\n\ndef shout(self):\n    print(1)\n\n\nclass Base:\n    pass\n",
+        );
+        for i in 0..n {
+            text.push_str(&format!(
+                "\n\nclass C{i}(Base):\n    def go(self):\n        return self.m{i}()\n\n\nif True:\n    {}\n",
+                store(format!("Base.m{i} = shout"))
+            ));
+        }
+        text.push_str(&format!(
+            "\n\ndef put(cls, name):\n    {}\n",
+            store("setattr(cls, name, shout)".to_string())
+        ));
+        for i in 0..n {
+            text.push_str(&format!("\n\nput(C{i}, NAMES[0])"));
+        }
+        text.push_str("\n\n\ndef composed(cls, name):\n    pass\n");
+        for i in 0..n {
+            text.push_str(&format!(
+                "    {}\n    x{i} = C{i}()\n    {}\n",
+                store(format!("setattr(cls, \"p{i}_\" + name, shout)")),
+                store(format!("setattr(x{i}, name, 1)"))
+            ));
+        }
+        text.push_str("\n\ncomposed(Base, \"x\")\n");
+        write(&dir.path().join("put.py"), &text);
+        let calls: String = (0..n)
+            .map(|i| {
+                format!("\n\ndef f{i}(t, k: int) -> int:\n    return t.run(k) + t.p{i}_x(k)\n")
+            })
+            .collect();
+        write(&dir.path().join("calls.py"), &calls);
+        let mut fastest = f64::MAX;
+        for _ in 0..2 {
+            let started = Instant::now();
+            let facts =
+                rustport::partial::read_facts(dir.path()).unwrap_or_else(|e| panic!("{e:?}"));
+            let elapsed = started.elapsed();
+            assert!(elapsed.as_secs() < 60, "n={n}: {elapsed:?}");
+            let has = |name: &str| facts.attached_methods.iter().any(|m| m == name);
+            assert_eq!(has("run"), !plain);
+            assert_eq!(has(&format!("p{}_x", n - 1)), !plain);
+            assert_eq!(has(&format!("m{}", n - 1)), !plain);
+            fastest = fastest.min(elapsed.as_secs_f64());
+        }
+        took.push(fastest);
+    }
+    assert!(
+        took[1] < 3.0 * took[0] + 1.0,
+        "n=2000 {:.2}s, n=4000 {:.2}s",
+        took[0],
+        took[1]
+    );
+    assert!(
+        took[1] < 2.0 * took[2] + 2.0,
+        "with the stores {:.2}s, without {:.2}s",
+        took[1],
+        took[2]
+    );
+}
+
 /// Security review of PR #130: one expression nested too deep to write
 /// out (a sum of 400 terms) in a class decorator or in a `*` or `**`
 /// argument ended the reading of the whole project with a
