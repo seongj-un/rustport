@@ -21,6 +21,7 @@ import ast
 import builtins
 import collections
 import gc
+import itertools
 import json
 import os
 import sys
@@ -157,6 +158,9 @@ TOO_MANY_WAYS = ("many", None, None)
 # Past this many different starts and ends of names put together
 # (`Facts.name_source`), any name may be put on a class.
 MAX_PARTS = 64
+# Nodes of an expression naming an object whose names are listed
+# (`dir(self.kind)`) up to which it is told from another's (`object_key`).
+MAX_KEY_NODES = 32
 # Annotation names whose values are builtin values (a subscript's
 # arguments read the same way), and those whose iteration gives values
 # of the subscript's first argument.
@@ -756,6 +760,9 @@ class Facts:
         self.put_any, self.put_methods, self.put_parts = False, False, set()
         self.put_cases = set()
         self.put_table, self.spelled, self.listed = {}, None, {}
+        # `all_objects`, by function (its id) or module and name; and
+        # `held_values`, by module.
+        self.object_names, self.held_table = {}, {}
         # `local_values` per function (by id).
         self.local_table = {}
         # (rel, name) of a module-level name -> what made it (`made_by`).
@@ -1645,110 +1652,114 @@ class Facts:
         return f"{module.rel}:{'.'.join([root, *named])}"
 
     def made_direct(self, rel, name):
-        """What the expressions bound to module-level `name` of `rel` call
-        (`LOG = logging.getLogger(..)`): (outside modules, builtins,
-        project functions, unknown, the module-level names they use). A
-        method of another call's result or of a literal is that call's or
-        a builtin value's; so is one of a name a comprehension or `:=` in
-        the value binds (an item of what the value's own calls made). A
-        callee that is none of an outside module's, a builtin, a project
-        function, class or module-level name is unknown (a lambda called,
-        a lambda's parameter, a name a star import brought)."""
+        """What makes module-level `name` of `rel` by itself: nothing but
+        the values bound to it, each as (rel, its node), or not known
+        (`rebound`). Or, for such a node as `name`, `made_value`."""
         module = self.modules.get(rel)
+        if isinstance(name, ast.AST):
+            return self.made_value(module, name)
+        values = module.values.get(name, ()) if module is not None else ()
+        return (), (), (), self.rebound(rel, name), [(rel, value) for value in values]
+
+    def made_value(self, module, value):
+        """What the expression `value` at the top level of `module` calls
+        (`logging.getLogger(..)`): (outside modules, builtins, project
+        functions, unknown, the module-level names it uses). A method of
+        another call's result or of a literal is that call's or a builtin
+        value's; so is one of a name a comprehension in the value binds (an
+        item of what the value's own calls made). A callee that is none of
+        an outside module's, a builtin, a project function, class or
+        module-level name is unknown (a lambda called, a lambda's
+        parameter, a name a star import brought). A name is the module's
+        unless a comprehension or a lambda around it binds it
+        (`inner_names`)."""
         external, builtins_used, calls, deps = set(), set(), set(), set()
-        unknown = self.rebound(rel, name)
-        for value in module.values.get(name, ()) if module is not None else ():
-            items, params, seen = set(), set(), set()
-            for node in ast.walk(value):
-                if isinstance(node, ast.comprehension):
-                    items.update(stored_names(node.target))
-                elif isinstance(node, ast.NamedExpr):
-                    items.update(stored_names(node.target))
-                elif isinstance(node, ast.arg):
-                    params.add(node.arg)
-            for node in ast.walk(value):
-                if isinstance(node, (ast.Name, ast.Attribute)) and isinstance(node.ctx, ast.Load) \
-                        and id(node) not in seen:
-                    # A whole chain at once (`helpers.SINK`,
-                    # `mod.LOG.getChild`), as in a function's body: its
-                    # root alone names nothing.
-                    chain = dotted_chain(node, seen)
-                    if chain is None:
-                        continue
-                    root, attrs = chain
-                    inner = node
-                    while isinstance(inner, ast.Attribute):
-                        inner = inner.value
-                    seen.add(id(inner))
-                    if root in items or root in params:
-                        continue
-                    ways = self.all_ways(module, root, attrs)
-                    for way, _ in ways[1:]:
-                        if way is None or way[0] in ("many", "class"):
-                            unknown = True
-                        elif way[0] == "state":
-                            deps.add((way[1], way[2]))
-                        elif way[0] == "external":
-                            external.add(way[1])
-                        elif way[0] == "function":
-                            calls.add(f"{way[1]}:{way[2]}")
-                    found, used = ways[0]
-                    if found is None:
-                        if root in BUILTIN_NAMES and root not in module.bindings:
-                            # A builtin the name holds (`SINK = print`).
-                            builtins_used.add(root)
-                        elif self.unbound_name(module, root, attrs, used):
-                            unknown = True
-                    elif found[0] == "state":
-                        deps.add((found[1], found[2]))
-                    elif found[0] == "external":
-                        external.add(found[1])
-                    elif found[0] == "function":
-                        # A function held by the name (`SINK = emit`) is
-                        # called by whoever calls the name (Argus's third
-                        # review of PR #97).
-                        calls.add(f"{found[1]}:{found[2]}")
-                    elif found[0] == "module":
+        unknown = False
+        inner, seen = inner_names(value), set()
+        for node in ast.walk(value):
+            if isinstance(node, (ast.Name, ast.Attribute)) and isinstance(node.ctx, ast.Load) \
+                    and id(node) not in seen:
+                # A whole chain at once (`helpers.SINK`,
+                # `mod.LOG.getChild`), as in a function's body: its
+                # root alone names nothing.
+                chain = dotted_chain(node, seen)
+                if chain is None:
+                    continue
+                root, attrs = chain
+                first = node
+                while isinstance(first, ast.Attribute):
+                    first = first.value
+                seen.add(id(first))
+                if id(first) in inner:
+                    continue
+                ways = self.all_ways(module, root, attrs)
+                for way, _ in ways[1:]:
+                    if way is None or way[0] in ("many", "class"):
                         unknown = True
-                    elif used < len(attrs) and not self.plain_attr((found[1], found[2]), attrs[used]):
-                        # What a class holds (`Holder.LOG`): a method, or a
-                        # value nothing settles.
-                        named = self.method_of((found[1], found[2]), attrs[used])
-                        if named is not None:
-                            calls.add(named)
-                        else:
-                            unknown = True
-                if not isinstance(node, ast.Call):
-                    continue
-                root = node.func
-                while isinstance(root, (ast.Attribute, ast.Subscript)):
-                    root = root.value
-                if isinstance(root, (ast.Call,) + LITERAL_NODES):
-                    continue
-                if not isinstance(root, ast.Name):
-                    unknown = True
-                    continue
-                if root.id in items and root is not node.func:
-                    continue
-                chain = dotted_chain(node.func)
-                attrs = chain[1] if chain is not None else []
-                found, used = self.resolve_chain(module, root.id, attrs)
+                    elif way[0] == "state":
+                        deps.add((way[1], way[2]))
+                    elif way[0] == "external":
+                        external.add(way[1])
+                    elif way[0] == "function":
+                        calls.add(f"{way[1]}:{way[2]}")
+                found, used = ways[0]
                 if found is None:
-                    if root.id in BUILTIN_NAMES:
-                        builtins_used.add(root.id)
-                    else:
+                    if root in BUILTIN_NAMES and root not in module.bindings:
+                        # A builtin the name holds (`SINK = print`).
+                        builtins_used.add(root)
+                    elif self.unbound_name(module, root, attrs, used):
                         unknown = True
+                elif found[0] == "state":
+                    deps.add((found[1], found[2]))
+                elif found[0] == "external":
+                    external.add(found[1])
                 elif found[0] == "function":
+                    # A function held by the name (`SINK = emit`) is
+                    # called by whoever calls the name (Argus's third
+                    # review of PR #97).
                     calls.add(f"{found[1]}:{found[2]}")
-                elif found[0] == "class":
-                    if used < len(attrs):
-                        named = self.method_of((found[1], found[2]), attrs[used])
-                        if named is not None:
-                            calls.add(named)
                 elif found[0] == "module":
                     unknown = True
-                # "external" and "state" are counted by the names above.
-        deps.discard((rel, name))
+                elif used < len(attrs) and not self.plain_attr((found[1], found[2]), attrs[used]):
+                    # What a class holds (`Holder.LOG`): a method, or a
+                    # value nothing settles.
+                    named = self.method_of((found[1], found[2]), attrs[used])
+                    if named is not None:
+                        calls.add(named)
+                    else:
+                        unknown = True
+            if not isinstance(node, ast.Call):
+                continue
+            root = node.func
+            while isinstance(root, (ast.Attribute, ast.Subscript)):
+                root = root.value
+            if isinstance(root, (ast.Call,) + LITERAL_NODES):
+                continue
+            if not isinstance(root, ast.Name):
+                unknown = True
+                continue
+            if id(root) in inner:
+                # An item's method; an item or a lambda's own name called.
+                unknown = unknown or root is node.func or inner[id(root)] == "param"
+                continue
+            chain = dotted_chain(node.func)
+            attrs = chain[1] if chain is not None else []
+            found, used = self.resolve_chain(module, root.id, attrs)
+            if found is None:
+                if root.id in BUILTIN_NAMES:
+                    builtins_used.add(root.id)
+                else:
+                    unknown = True
+            elif found[0] == "function":
+                calls.add(f"{found[1]}:{found[2]}")
+            elif found[0] == "class":
+                if used < len(attrs):
+                    named = self.method_of((found[1], found[2]), attrs[used])
+                    if named is not None:
+                        calls.add(named)
+            elif found[0] == "module":
+                unknown = True
+            # "external" and "state" are counted by the names above.
         return external, builtins_used, calls, unknown, deps
 
     def plain_attr(self, owner, attr):
@@ -1868,43 +1879,60 @@ class Facts:
         module-level names its value uses (Momus's second review of PR
         #97: `LOG = logging.getLogger(..)` read by a function hid its
         `LOG.warning(..)`): (outside modules, builtins, project functions,
-        unknown). A function reading the name uses them. Each name is read
+        unknown). A function reading the name uses them. Each name and each
+        value, which many names may share (`for a, b in ROWS`), is read
         once, without recursion (a chain of n names is n steps); past
-        MAX_MADE of them the answer is unknown. A cycle (no program runs
-        one at import) adds nothing."""
+        MAX_MADE of them the answer is unknown. Names on a cycle (`A = [B,
+        LOG]`, then `B = A`) have one answer, what made any of them
+        (Tarjan's components)."""
         key = (rel, name)
-        done = self.made.get(key)
-        if done is not None:
-            return done
-        opened = {}
-        stack = [key]
+        if key in self.made:
+            return self.made[key]
+        order, low, direct = {}, {}, {}
+        entered, stack = [], []
+
+        def enter(k):
+            order[k] = low[k] = len(order)
+            direct[k] = self.made_direct(*k)
+            entered.append(k)
+            stack.append((k, iter(direct[k][4])))
+        enter(key)
         while stack:
-            k = stack[-1]
-            if k in self.made:
-                stack.pop()
-                continue
-            info = opened.get(k)
-            if info is None:
-                info = self.made_direct(*k)
-                opened[k] = info
-                waiting = [d for d in info[4] if d not in self.made and d not in opened]
-                if waiting:
-                    stack.extend(waiting)
+            k, rest = stack[-1]
+            for d in rest:
+                if d in self.made:
                     continue
-            external, builtins_used, calls, unknown, deps = info
-            external, builtins_used, calls = set(external), set(builtins_used), set(calls)
-            for d in deps:
-                got = self.made.get(d)
-                if got is not None:
-                    external |= got[0]
-                    builtins_used |= got[1]
-                    calls |= got[2]
-                    unknown = unknown or got[3]
-            if len(external) + len(builtins_used) + len(calls) > MAX_MADE:
-                external, builtins_used, calls, unknown = set(), set(), set(), True
-            self.made[k] = (frozenset(external), frozenset(builtins_used), frozenset(calls), unknown)
-            stack.pop()
+                if d not in order:
+                    enter(d)
+                    break
+                low[k] = min(low[k], order[d])
+            else:
+                stack.pop()
+                if stack:
+                    low[stack[-1][0]] = min(low[stack[-1][0]], low[k])
+                if low[k] == order[k]:
+                    self.close_made(k, entered, direct)
         return self.made[key]
+
+    def close_made(self, key, entered, direct):
+        """Sets `made_by` of the names and values entered since `key`, all
+        on a cycle with it (or `key` alone), and takes them off `entered`."""
+        ring = [entered.pop()]
+        while ring[-1] != key:
+            ring.append(entered.pop())
+        parts, unknown = (set(), set(), set()), False
+        for k in ring:
+            for d in [None, *direct[k][4]]:
+                # What a name of the ring gives is in its own `direct`.
+                got = direct[k] if d is None else self.made.get(d)
+                if got is not None:
+                    unknown = unknown or got[3]
+                    for part, more in zip(parts, got):
+                        part.update(more)
+        if sum(map(len, parts)) > MAX_MADE:
+            parts, unknown = ((), (), ()), True
+        found = (*map(frozenset, parts), unknown)
+        self.made.update((k, found) for k in ring)
 
     def holds_function(self, rel, name):
         """Whether module-level `name` of `rel` holds a project function or
@@ -2322,13 +2350,18 @@ class Facts:
         a class and a constant name, else in `loose_names` or for
         `settle_attached`. A literal value (`Cls.LIMIT = 3`) is no method.
         `setattr` changes the class attribute as a store does."""
+        where = None
         for target, name, value in self.attr_stores(module, node, local):
             if isinstance(value, LITERAL_NODES):
                 continue
             owner = self.stored_class(module, target, func, me, local, scope)
             if owner is None:
                 continue
-            where = (node.lineno, f"{module.rel}:", source_text(node))
+            # A comprehension has no line of its own.
+            line = getattr(node, "lineno", None) or target.lineno
+            if type(name) is not str and where is None:
+                # The whole statement, written out once for all it binds.
+                where = (line, f"{module.rel}:", source_text(node).strip())
             if name is not None and type(name) is not str:
                 self.name_source(module, target, name, func)
                 name = None
@@ -2344,7 +2377,7 @@ class Facts:
                 self.attached.setdefault(name, set()).add(owner)
                 if name in ACCESS_HOOKS:
                     self.attached_hooks.setdefault(owner, set()).add(
-                        (node.lineno, f"{module.rel}:", f"{source_text(target)}.{name}"))
+                        (line, f"{module.rel}:", f"{source_text(target)}.{name}"))
                 if isinstance(node, ast.Call):
                     self.class_changed(owner + (name,))
 
@@ -2357,9 +2390,7 @@ class Facts:
         anything on what goes with it."""
         if isinstance(node, (ast.Assign, ast.AnnAssign)):
             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-            if isinstance(node.value, (ast.Name, ast.Attribute)) \
-                    and any(v is node.value for t in targets if isinstance(t, ast.Name)
-                            for v in module.values.get(t.id, ())):
+            if isinstance(node.value, (ast.Name, ast.Attribute)) and id(node.value) in self.held_values(module):
                 # `put = setattr` of the module: read where `put` is.
                 self.setattr_called.add(id(node.value))
             for target in targets if node.value is not None else ():
@@ -2389,14 +2420,21 @@ class Facts:
                 # Handed on (`partial(setattr, Loud, "strip")`): it may
                 # store on what goes with it.
                 args = node.args + [k.value for k in node.keywords]
-                given = [a for a in args if self.is_setattr(module, a, local)]
-                self.setattr_called.update(id(a) for a in given)
+                given = {id(a) for a in args if self.is_setattr(module, a, local)}
+                self.setattr_called |= given
                 for a in args if given else ():
-                    if a not in given and isinstance(a, (ast.Name, ast.Attribute)):
+                    if id(a) not in given and isinstance(a, (ast.Name, ast.Attribute)):
                         yield a, None, None
         elif isinstance(node, (ast.Name, ast.Attribute)) and isinstance(node.ctx, ast.Load) \
                 and id(node) not in self.setattr_called and self.is_setattr(module, node, local):
             yield None, None, None
+
+    def held_values(self, module):
+        """The ids of the values the module-level names of `module` get."""
+        found = self.held_table.get(module.rel)
+        if found is None:
+            found = self.held_table[module.rel] = {id(v) for values in module.values.values() for v in values}
+        return found
 
     def name_source(self, module, target, name, func):
         """Notes what a computed name `name` put on `target` in `func` (None:
@@ -2415,12 +2453,13 @@ class Facts:
             made = {}
             for bound, value in (pair for s in code for pair in made_names(s)):
                 made.setdefault(bound, []).append(value)
-            listed = self.listed[key] = {ast.dump(x) for s in code for x in listed_objects(s)}, made
+            listed = self.listed[key] = {object_key(x) for s in code for x in listed_objects(s)}, made
         listed, made = listed
-        own = {ast.dump(target)} & listed
-        self.put_methods = self.put_methods or bool(own)
-        self.put_any = self.put_any or bool(listed - own)
-        for value in made.get(name.id, []) if isinstance(name, ast.Name) else [name]:
+        own = object_key(target) in listed
+        self.put_methods = self.put_methods or own
+        self.put_any = self.put_any or len(listed) > int(own)
+        # What makes a name is read the first time it is put on something.
+        for value in made.pop(name.id, []) if isinstance(name, ast.Name) else [name]:
             parts = name_parts(value)
             if parts == ("", "") and isinstance(value, ast.Call) and isinstance(value.func, ast.Attribute) \
                     and value.func.attr in ("lower", "upper") and name_parts(value.func.value) is None:
@@ -2521,7 +2560,7 @@ class Facts:
             if me is not None and root == me[1] or root in scope()[1]:
                 return None
             values = self.local_values(func).get(root)
-            return None if values and all(self.is_object(module, v, local) for v in values) else SOME_CLASS
+            return None if values and self.all_objects((id(func), root), module, values, local) else SOME_CLASS
         found, used = self.resolve_chain(module, root, attrs)
         if found is None or found[0] == "class" or used < len(attrs):
             return SOME_CLASS
@@ -2530,8 +2569,16 @@ class Facts:
         other = self.modules[found[1]]
         values = other.values.get(found[2], ())
         made = values and len(values) == other.state.get(found[2]) == other.plain.get(found[2]) \
-            and all(self.is_object(other, v, ()) for v in values)
+            and self.all_objects(found[1:3], other, values, ())
         return None if made else SOME_CLASS
+
+    def all_objects(self, key, module, values, local):
+        """Whether each of `values`, those of the name `key`, gives an
+        instance (`is_object`)."""
+        found = self.object_names.get(key)
+        if found is None:
+            found = self.object_names[key] = all(self.is_object(module, v, local) for v in values)
+        return found
 
     def is_object(self, module, value, local):
         """Whether expression `value` gives an instance: a literal, a
@@ -3209,6 +3256,56 @@ class Facts:
         }
 
 
+def inner_names(value):
+    """The names in expression `value` that a comprehension or a lambda
+    around them binds, by id, as "item" or "param" (a lambda's parameter).
+    The rest are the module's: a comprehension's first iterable and a
+    lambda's defaults are read outside it, and `:=` binds the module's name
+    unless it is in a lambda. Each node is read once: a name's binders are
+    kept as a stack while the walk is inside them."""
+    out, bound = {}, {}
+    stack = [value]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, tuple):
+            enter, names, kind = node
+            for name in names:
+                if enter:
+                    bound.setdefault(name, []).append(kind)
+                else:
+                    bound[name].pop()
+        elif isinstance(node, ast.Name):
+            if bound.get(node.id):
+                out[id(node)] = bound[node.id][-1]
+        elif isinstance(node, ast.Lambda):
+            params = {a.arg for a in all_args(node.args)}
+            own = lambda_stores(node) - params
+            stack += [(False, params, "param"), (False, own, "item"), node.body, (True, own, "item"), (True, params, "param")]
+            stack += [d for d in node.args.defaults + node.args.kw_defaults if d is not None]
+        elif isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            names = {n for g in node.generators for n in stored_names(g.target)}
+            stack.append((False, names, "item"))
+            stack += [n for n in ast.iter_child_nodes(node) if not isinstance(n, ast.comprehension)]
+            for i, made in enumerate(node.generators):
+                stack += [made.target, *made.ifs] + ([made.iter] if i else [])
+            stack += [(True, names, "item"), node.generators[0].iter]
+        else:
+            stack.extend(ast.iter_child_nodes(node))
+    return out
+
+
+def lambda_stores(node):
+    """The names `:=` binds in the body of lambda `node`, but not in a
+    lambda inside it."""
+    out, stack = set(), [node.body]
+    while stack:
+        inner = stack.pop()
+        if isinstance(inner, ast.NamedExpr):
+            out.update(stored_names(inner.target))
+        stack.extend(n for n in ast.iter_child_nodes(inner) if not isinstance(n, ast.Lambda))
+    return out
+
+
 def name_parts(node):
     """The constant start and end of the string an expression puts together
     (`f"on_{n}"`, `"visit_" + n`, `n + "_all"`, `"is_%s" % n`), both empty
@@ -3252,6 +3349,13 @@ def made_names(code):
             continue
         for target, value in pairs:
             yield from ((n.id, v) for n, v in assigned_pairs(target, value) if v is not None)
+
+
+def object_key(node):
+    """What tells the object `node` from another: its shape, up to
+    MAX_KEY_NODES nodes. A larger one is like no other."""
+    size = sum(1 for _ in itertools.islice(ast.walk(node), MAX_KEY_NODES + 1))
+    return ast.dump(node) if size <= MAX_KEY_NODES else id(node)
 
 
 def listed_objects(code):

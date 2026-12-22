@@ -3074,6 +3074,166 @@ fn facts_follow_methods_put_on_classes_of_2000_in_time() {
     );
 }
 
+/// Reviews of PR #134: the `for` of a comprehension has no line in
+/// Python's tree, and one storing to an attribute (`[0 for Loud.size in
+/// (1, 2)]`) ended the reading of the whole project. What it puts on a
+/// class counts as any other statement's.
+#[test]
+fn facts_read_an_attribute_the_for_of_a_comprehension_stores_to() {
+    for (body, expected) in [
+        ("[0 for Loud.size in (1, 2)]", vec!["size"]),
+        ("[0 for Loud.lower in [shout]]", vec!["lower"]),
+        (
+            "PAIRS = {k: 1 for k, Loud.zfill in [(1, shout)]}",
+            vec!["zfill"],
+        ),
+        (
+            "def put():\n    return {0 for Loud.lower in [shout]}",
+            vec!["lower"],
+        ),
+    ] {
+        assert_eq!(put_names("[\"x\"]", body), expected, "{body}");
+    }
+}
+
+/// Reviews of PR #134: what a comprehension or a lambda in a value binds is
+/// its own only inside it. A module-level name of the same spelling
+/// elsewhere in the value (`COMP`, `LAMBDA`), in the first iterable (`OWN`)
+/// or in a lambda's default (`DEFAULT`) is the module's, and `:=` binds the
+/// module's (`CHILD`), so a function using the value uses the logger. The
+/// items a comprehension goes through stay apart from a logger of the same
+/// name (`CALM`), and so does a lambda's parameter (`CALMER`).
+#[test]
+fn suggest_tells_a_name_a_comprehension_binds_from_the_modules() {
+    let text = r#"import logging
+
+LOG = logging.getLogger("a")
+SUB = logging.getLogger("s")
+COMP = {"main": LOG, "names": [LOG for LOG in ("x",)]}
+OWN = {"a": LOG for LOG in [LOG]}
+LAMBDA = (LOG, lambda LOG: LOG)
+DEFAULT = lambda LOG=LOG: LOG
+CHILD = (SUB := SUB.getChild("b"))
+CALM = [LOG.strip() for LOG in ("a ", "b ")]
+CALMER = lambda LOG: 1
+"#;
+    let left_out = ["COMP", "OWN", "LAMBDA", "DEFAULT", "CHILD"];
+    let names = [&left_out[..], &["CALM", "CALMER"]].concat();
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        &dir.path().join("src/named.py"),
+        &(text.to_string() + &rare_readers(&names)),
+    );
+    let report = suggest(dir.path(), true, dir.path());
+    let with_io: Vec<&str> = names
+        .iter()
+        .copied()
+        .filter(|name| {
+            let e = entry(&report, &format!("named.py:r_{}", name.to_lowercase()));
+            codes(e).contains(&"io".to_string())
+        })
+        .collect();
+    assert_eq!(with_io, left_out);
+    for name in ["calm", "calmer"] {
+        let e = entry(&report, &format!("named.py:r_{name}"));
+        assert!(codes(e).is_empty(), "{e}");
+    }
+}
+
+/// Reviews of PR #134: names listed from an object written as a sum of
+/// 1500 terms ended the reading with a `RecursionError`. As with a short
+/// one, any name may be among them.
+#[test]
+fn facts_read_names_listed_from_an_expression_too_deep_to_write_out() {
+    for terms in [3, 1500] {
+        let deep = vec!["NAMES"; terms].join(" + ");
+        let body = format!("for n in dir({deep}):\n    setattr(Loud, n, shout)");
+        assert_eq!(put_names("[\"x\"]", &body), ["lower", "zfill"], "{terms}");
+    }
+}
+
+/// Reviews of PR #134: one name bound or used n times, and n targets of one
+/// statement, each read again for every other. n = 4000 of each shape
+/// stays within twice the same number of statements binding names of their
+/// own, plus two seconds; the first reading took 5 to 60 seconds.
+#[test]
+fn facts_follow_one_name_or_statement_of_4000_in_time() {
+    let n = 4000;
+    let seq = |item: &dyn Fn(usize) -> String, by: &str| -> String {
+        (0..n).map(item).collect::<Vec<_>>().join(by)
+    };
+    let names = seq(&|i| format!("a{i}"), ", ");
+    let attrs = seq(&|i| format!("Loud.a{i}"), ", ");
+    let values = seq(&|i| format!("shout({i})"), ", ");
+    let head = "import functools\n\n\ndef shout(x):\n    print(x)\n    return x\n\n\nclass Loud:\n    pass\n\n\n";
+    let uses = format!("\n\ndef g(x):\n    return ({names})\n");
+    let shapes = [
+        (
+            "one name of the module",
+            seq(&|_| "x = Loud()".to_string(), "\n")
+                + "\n"
+                + &seq(&|i| format!("x.a{i} = shout"), "\n"),
+        ),
+        (
+            "one name of a body",
+            format!(
+                "def body():\n    {}\n    {}",
+                seq(&|_| "x = Loud()".to_string(), "\n    "),
+                seq(&|i| format!("x.a{i} = shout"), "\n    ")
+            ),
+        ),
+        (
+            "one name made from itself",
+            format!(
+                "def put(c, n):\n    {}\n    {}",
+                seq(&|_| "n = n.lower()".to_string(), "\n    "),
+                seq(&|_| "setattr(c, n, shout)".to_string(), "\n    ")
+            ),
+        ),
+        ("targets of a tuple", format!("{attrs} = {values}")),
+        (
+            "targets in a row",
+            format!("{} = shout", attrs.replace(", ", " = ")),
+        ),
+        (
+            "targets of a loop",
+            format!("for {names} in [({values})]:\n    pass{uses}"),
+        ),
+        (
+            "attributes of a loop",
+            format!("for {attrs} in [({values})]:\n    pass"),
+        ),
+        (
+            "arguments of one call",
+            format!("def put({names}):\n    functools.partial(setattr, {names})"),
+        ),
+    ];
+    let read = |text: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        write(&dir.path().join("app.py"), &format!("{head}{text}\n"));
+        let mut fastest = f64::MAX;
+        for _ in 0..2 {
+            let started = Instant::now();
+            let facts = rustport::partial::read_facts(dir.path());
+            assert!(facts.is_ok(), "{:?}", facts.err());
+            fastest = fastest.min(started.elapsed().as_secs_f64());
+        }
+        fastest
+    };
+    let own = read(
+        &(seq(&|i| format!("x{i} = Loud()"), "\n")
+            + "\n"
+            + &seq(&|i| format!("x{i}.a{i} = shout"), "\n")),
+    );
+    let slow: Vec<String> = shapes
+        .iter()
+        .map(|(shape, text)| (shape, read(text)))
+        .filter(|(_, took)| *took >= 2.0 * own + 2.0)
+        .map(|(shape, took)| format!("{shape} {took:.2}s, names of their own {own:.2}s"))
+        .collect();
+    assert!(slow.is_empty(), "{slow:?}");
+}
+
 /// Security review of PR #130: one expression nested too deep to write
 /// out (a sum of 400 terms) in a class decorator or in a `*` or `**`
 /// argument ended the reading of the whole project with a
