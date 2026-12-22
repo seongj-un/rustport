@@ -4,8 +4,9 @@
 //! it is (file, byte range, the name's offset) for the linking code, the
 //! project functions it calls or names, the other functions it calls by
 //! name, the mutable global and `static` state it names, whether a `FILE`
-//! appears, and what the safety score counts (pointer arithmetic, reads
-//! and writes through pointers, buffer copies, memory management).
+//! appears, whether a string literal in it prints `errno` (`%m`), and what
+//! the safety score counts (pointer arithmetic, reads and writes through
+//! pointers, buffer copies, memory management).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -25,6 +26,10 @@ pub struct CFacts {
     /// (its own and those of project headers it includes), by id: the
     /// profile build registers each of them in that unit.
     pub units: Vec<UnitFunctions>,
+    /// The files with a string literal outside any function (a variable's
+    /// initializer) that holds a `%m` conversion printing `errno`
+    /// ([`prints_errno`]).
+    pub errno_formats: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -68,6 +73,12 @@ pub struct CFunction {
     pub statics: BTreeSet<String>,
     /// A `FILE` type appears in it.
     pub file_type: bool,
+    /// A string literal in it holds a `%m` conversion that prints `errno`
+    /// ([`prints_errno`]), other than one handed straight to a function
+    /// that reads `%m` another way ([`OTHER_FORMATS`]) or prints the text
+    /// as it is ([`PLAIN_TEXT`]); one handed straight to what may print
+    /// formats ([`Taker::Printf`]) is no date format.
+    pub errno_format: bool,
     pub safety: SafetyCounts,
     pub loop_depth: u32,
     /// A pointer parameter's next is its length when a project function
@@ -164,6 +175,17 @@ pub fn facts(units: &[Unit], sources: &BTreeMap<String, String>, c_files: &[Stri
                 && let (Some(id), Some(name)) = (node_id(node), clang::name(node))
             {
                 globals.insert(id, (name, !const_object(type_text(node))));
+            }
+        }
+        // A format kept outside the functions (`static const char *const
+        // MESSAGES[] = {.., "%s: %m\n"}`): each variable's initializer is
+        // walked once per unit that holds it, until its file is known.
+        for (file, node) in &unit.decls {
+            if clang::kind(node) == "VarDecl"
+                && !out.errno_formats.contains(file)
+                && holds_errno_format(node)
+            {
+                out.errno_formats.insert(file.clone());
             }
         }
         let mut here = UnitFunctions {
@@ -536,7 +558,8 @@ pub const ERRNO_SETTING: &[&str] = &[
 /// Windows C runtimes) and the functions that print it. Any of them
 /// anywhere counts: a program that learns of a failure from a return
 /// value (a NaN, `LONG_MAX`) and then prints `strerror(errno)` reads what
-/// that very call left, without storing to `errno` first.
+/// that very call left, without storing to `errno` first. A `%m` in a
+/// format prints it with none of these names ([`prints_errno`]).
 pub const ERRNO_READERS: &[&str] = &[
     "__errno_location",
     "__error",
@@ -549,6 +572,237 @@ pub const ERRNO_READERS: &[&str] = &[
     "warn",
     "vwarn",
 ];
+
+/// Functions whose format gives `%m` another meaning: the month of the
+/// time functions, an allocated string (`%ms`) of the scanning ones. A
+/// string literal handed straight to one of them does not print `errno`,
+/// unless the project defines a function of that name ([`taker`]).
+pub const OTHER_FORMATS: &[&str] = &[
+    "strftime",
+    "strftime_l",
+    "wcsftime",
+    "wcsftime_l",
+    "strptime",
+    "strptime_l",
+    "scanf",
+    "fscanf",
+    "sscanf",
+    "vscanf",
+    "vfscanf",
+    "vsscanf",
+    "wscanf",
+    "fwscanf",
+    "swscanf",
+    "__isoc99_scanf",
+    "__isoc99_fscanf",
+    "__isoc99_sscanf",
+    "__isoc99_vscanf",
+    "__isoc99_vfscanf",
+    "__isoc99_vsscanf",
+    "__isoc23_scanf",
+    "__isoc23_fscanf",
+    "__isoc23_sscanf",
+    "__isoc23_vscanf",
+    "__isoc23_vfscanf",
+    "__isoc23_vsscanf",
+];
+
+/// Functions that print a string as it is: a string literal handed
+/// straight to one of them is no format, unless the project defines a
+/// function of that name ([`taker`]). `__assert_fail` is what glibc's and
+/// musl's `assert` hands the text of its expression to (`"n % m == 0"`).
+pub const PLAIN_TEXT: &[&str] = &["puts", "fputs", "__assert_fail"];
+
+/// Functions that print a `printf` format with a `va_list`: a string
+/// literal handed straight to one of them, as to any variadic function
+/// (`printf`, `syslog`, `errx`, the program's own `die(fmt, ...)`), is a
+/// format that gets printed.
+pub const VA_FORMATS: &[&str] = &[
+    "vprintf",
+    "vfprintf",
+    "vdprintf",
+    "vsprintf",
+    "vsnprintf",
+    "vasprintf",
+    "vsyslog",
+    "verr",
+    "verrx",
+    "vwarn",
+    "vwarnx",
+    "vwprintf",
+    "vfwprintf",
+    "vswprintf",
+    "obstack_vprintf",
+    "__vprintf_chk",
+    "__vfprintf_chk",
+    "__vdprintf_chk",
+    "__vsprintf_chk",
+    "__vsnprintf_chk",
+    "__vasprintf_chk",
+    "__vsyslog_chk",
+    "__vwprintf_chk",
+    "__vfwprintf_chk",
+    "__vswprintf_chk",
+    "__obstack_vprintf_chk",
+    "__builtin_vprintf",
+    "__builtin_vfprintf",
+    "__builtin_vsprintf",
+    "__builtin_vsnprintf",
+];
+
+/// What a string literal is handed to, for the `%m` in it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Taker {
+    /// No call, or one of a function with a fixed list of arguments
+    /// ([`fixed_arguments`]): a variable, the program's own wrapper of
+    /// `strftime`.
+    Unseen,
+    /// A function of [`OTHER_FORMATS`] or [`PLAIN_TEXT`]: the literal is
+    /// no format of `printf`.
+    Other,
+    /// A function that may print a format: one of [`VA_FORMATS`], or one
+    /// whose type shows no fixed list of arguments. The literal is
+    /// printed as a format whatever else is in it.
+    Printf,
+}
+
+/// The type of what a call calls (`int (*)(const char *, ...)`, of a
+/// function's name and of a pointer alike) shows a fixed list of
+/// arguments, the one behind its `(*)`. Not so with a `...` or a
+/// `va_list` anywhere in it (one of a parameter's own type counts too),
+/// without a prototype (`int (*)()`: the function may be variadic), and
+/// where clang prints a `typedef`'s name (`printer *`) or a `typeof`
+/// (`typeof (printf) *`) for the function type.
+fn fixed_arguments(ty: &str) -> bool {
+    ty.contains("(*)(")
+        && !["...", "()", "va_list"]
+            .iter()
+            .any(|open| ty.contains(open))
+}
+
+/// What a call hands its arguments to ([`Taker`]): by the callee's name,
+/// then by its type. A name a file of the project defines says nothing of
+/// what the function does: the project's own `puts` may print a format.
+fn taker(call: &[Value], defined: &uses::Defined) -> Taker {
+    let name = callee(call);
+    if name.is_some_and(|n| {
+        (OTHER_FORMATS.contains(&n) || PLAIN_TEXT.contains(&n)) && !defined.contains_key(n)
+    }) {
+        Taker::Other
+    } else if name.is_none_or(|n| !VA_FORMATS.contains(&n))
+        && call.first().is_some_and(|c| fixed_arguments(plain_type(c)))
+    {
+        Taker::Unseen
+    } else {
+        Taker::Printf
+    }
+}
+
+/// A format that prints `errno`: a `%m` conversion, which glibc and musl
+/// print as `strerror(errno)` in `printf`, `syslog` and their kin, read
+/// from a string literal as clang prints it. After the `%`, flags, a
+/// width, a precision and length modifiers may come before the `m`
+/// (`%-20m`, `%#m`; `%Zm`, `%w8m`: [`glibc_length_m`]); `%%` is a percent
+/// sign. Every string literal of a
+/// program is read as a format: one kept in a variable or handed to the
+/// program's own wrapper reaches `printf` unseen.
+///
+/// But for a date format, whose `%m` is the month: a literal holding a
+/// `%Y`, `%y` or `%M` conversion (the year and the minute of `strftime`)
+/// and no `%%`. None of the three is a conversion or a length modifier
+/// of `printf`, in C23 or in glibc, so the literal is no format `printf`
+/// takes (`%H` is left out: C23 makes `H` a length modifier). Only what
+/// `strftime` reads between the two, a flag or a width (`%-y`, `%04Y`),
+/// leaves the letter a conversion: a blank, a `.` or a length is a percent
+/// sign in a sentence (`"100% yield: %m"`), which `printf` prints. With a
+/// `%%` it may be a format of two passes, `strftime` turning `%%m` into
+/// the `%m` that `printf` prints. A literal that is `printed`, handed
+/// straight to what may print formats ([`Taker::Printf`]), is no date
+/// format: `printf("%Y-%m-%d")` is not what the standard defines, and
+/// glibc prints the `%Y` back as written and `errno` at the `%m`.
+pub fn prints_errno(literal: &str, printed: bool) -> bool {
+    let bytes = literal.as_bytes();
+    let (mut errno, mut date, mut percent) = (false, false, false);
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'%' {
+            i += 1;
+            continue;
+        }
+        i += 1;
+        let from = i;
+        while bytes
+            .get(i)
+            .is_some_and(|b| b.is_ascii_digit() || b"-+ #'*.$IhlLqjzt".contains(b))
+        {
+            i += 1;
+        }
+        let dated = bytes[from..i]
+            .iter()
+            .all(|b| b.is_ascii_digit() || b"-+#".contains(b));
+        match bytes.get(i) {
+            Some(b'm') => errno = true,
+            Some(b'Y' | b'y' | b'M') if dated => date = true,
+            Some(b'%') => percent = true,
+            Some(b'Z' | b'w') if glibc_length_m(&bytes[i..]) => errno = true,
+            _ => {}
+        }
+        i += 1;
+    }
+    errno && (printed || !date || percent)
+}
+
+/// `Zm`, `wNm` or `wfNm`: an `m` behind a length modifier `printf` shares
+/// a letter of with `strftime` (`%Z` the time zone, `%w` the weekday), so
+/// only the whole of it is read. `Z` is glibc's old name of `z`, `wN` and
+/// `wfN` are C23's bit widths (7.23.6.1, `%w32d`); glibc 2.41 prints
+/// `errno` at `%Zm`, `%w8m` and `%wf64m`. Any number counts as a width.
+fn glibc_length_m(conversion: &[u8]) -> bool {
+    match conversion {
+        [b'Z', b'm', ..] => true,
+        [b'w', rest @ ..] => {
+            let rest = rest.strip_prefix(b"f").unwrap_or(rest);
+            let width = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+            width > 0 && rest.get(width) == Some(&b'm')
+        }
+        _ => false,
+    }
+}
+
+/// The text of a string literal as clang prints it (quoted, escapes kept).
+fn literal_text(node: &Value) -> Option<&str> {
+    (clang::kind(node) == "StringLiteral")
+        .then(|| node.get("value").and_then(Value::as_str))
+        .flatten()
+}
+
+/// A string literal under `root` holds a `%m` conversion: one walk with
+/// an explicit stack.
+fn holds_errno_format(root: &Value) -> bool {
+    let mut stack = vec![root];
+    while let Some(n) = stack.pop() {
+        if literal_text(n).is_some_and(|text| prints_errno(text, false)) {
+            return true;
+        }
+        stack.extend(clang::children(n));
+    }
+    false
+}
+
+/// The function a call names (`f(..)`, `(f)(..)`).
+fn callee(call: &[Value]) -> Option<&str> {
+    let mut e = call.first()?;
+    for _ in 0..uses::MAX_EXPR_NODES {
+        if !matches!(clang::kind(e), "ParenExpr" | "ImplicitCastExpr") {
+            break;
+        }
+        e = clang::children(e).first()?;
+    }
+    e.get("referencedDecl")
+        .filter(|t| clang::kind(t) == "FunctionDecl")
+        .and_then(|t| t.get("name"))
+        .and_then(Value::as_str)
+}
 
 /// Functions whose result changes from run to run or with the locale.
 pub const NONDETERMINISTIC_FUNCTIONS: &[&str] = &[
@@ -687,6 +941,7 @@ fn function(
         globals: BTreeSet::new(),
         statics: BTreeSet::new(),
         file_type: mentions_file(plain_type(node)) || mentions_file(type_text(node)),
+        errno_format: false,
         safety: SafetyCounts::default(),
         loop_depth: 0,
         length_if: Vec::new(),
@@ -694,12 +949,15 @@ fn function(
     let mut calls: BTreeSet<String> = BTreeSet::new();
     let mut statics: BTreeSet<&str> = BTreeSet::new();
     let mut param_uses = Uses::new(defined);
-    let mut stack: Vec<(&Value, u32)> = clang::children(node)
+    // (node, loop depth, what a literal here is handed to: the call it is
+    // an argument of; for a function of `OTHER_FORMATS` or `PLAIN_TEXT`
+    // through parentheses, casts and `?:` only)
+    let mut stack: Vec<(&Value, u32, Taker)> = clang::children(node)
         .iter()
         .filter(|c| clang::kind(c) == "CompoundStmt")
-        .map(|c| (c, 0))
+        .map(|c| (c, 0, Taker::Unseen))
         .collect();
-    while let Some((n, depth)) = stack.pop() {
+    while let Some((n, depth, handed)) = stack.pop() {
         param_uses.visit(n);
         let kind = clang::kind(n);
         if mentions_file(plain_type(n)) {
@@ -800,6 +1058,13 @@ fn function(
             "MemberExpr" if n.get("isArrow").and_then(Value::as_bool) == Some(true) => {
                 f.safety.pointer_access += 1;
             }
+            "StringLiteral"
+                if handed != Taker::Other
+                    && literal_text(n)
+                        .is_some_and(|text| prints_errno(text, handed == Taker::Printf)) =>
+            {
+                f.errno_format = true;
+            }
             _ => {}
         }
         let inner = if matches!(kind, "ForStmt" | "WhileStmt" | "DoStmt") {
@@ -808,8 +1073,16 @@ fn function(
             depth
         };
         f.loop_depth = f.loop_depth.max(inner);
+        let handed = match kind {
+            "CallExpr" => taker(children, defined),
+            "ParenExpr" | "ImplicitCastExpr" | "CStyleCastExpr" | "ConditionalOperator" => handed,
+            // Anywhere else in an argument (`"%Y-%m-%d" + 0`, `f ?: ".."`,
+            // a statement expression) it may still be what is printed.
+            _ if handed == Taker::Printf => handed,
+            _ => Taker::Unseen,
+        };
         for child in children.iter().rev() {
-            stack.push((child, inner));
+            stack.push((child, inner, handed));
         }
     }
     f.calls = calls.into_iter().collect();
@@ -881,6 +1154,107 @@ mod tests {
             "int *",
         ] {
             assert!(!const_object(ty), "{ty}");
+        }
+    }
+
+    #[test]
+    fn a_format_prints_errno_at_a_percent_m() {
+        for literal in [
+            r#""%m""#,
+            r#""root: %m\n""#,
+            r#""%s: %m""#,
+            r#""%-20m|""#,
+            r#""%#m""#,
+            r#""%5.3m""#,
+            r#""%*m""#,
+            r#""%1$m""#,
+            r#""%lm""#,
+            r#""%Zm""#,
+            r#""%w8m""#,
+            r#""%-20wf64m|""#,
+            r#""%Z%m""#,
+            r#""%w8%m""#,
+            r#""100%%%m""#,
+            r#""100% m""#,
+            r#"L"wide: %m""#,
+            // No date format: a month beside a day or an hour only, a
+            // `Y` after a percent sign or a conversion, two passes.
+            r#""%m/%d""#,
+            r#""%H: %m""#,
+            r#""5%%YoY: %m""#,
+            r#""%EY %m""#,
+            r#""%Y-%m-%d %%m""#,
+            r#""%y%m%d %%s""#,
+            // A percent sign in a sentence.
+            r#""100% yield: %m\n""#,
+            r#""swap at 100% Memory: %m""#,
+            r#""5%.Yet: %m""#,
+            r#""5%'Y: %m""#,
+            r#""%*M %m""#,
+            r#""(%ttyle) %m""#,
+        ] {
+            assert!(prints_errno(literal, false), "{literal}");
+            assert!(prints_errno(literal, true), "{literal}");
+        }
+        for literal in [
+            r#""""#,
+            r#""m""#,
+            r#""%""#,
+            r#""%%m""#,
+            r#""100%%m\n""#,
+            r#""%d%% m""#,
+            r#""%d m""#,
+            r#""%s: %zu items, %5.1f%% more""#,
+            r#""%lu ms""#,
+            r#""%\nm""#,
+            r#""%Zu m""#,
+            r#""%w8d m""#,
+            r#""%wm""#,
+            r#""%wfm""#,
+            r#""%w8 m""#,
+            r#""%w""#,
+        ] {
+            assert!(!prints_errno(literal, false), "{literal}");
+            assert!(!prints_errno(literal, true), "{literal}");
+        }
+        // A month beside a year or a minute: a date format, unless it is
+        // handed straight to what prints formats.
+        for literal in [
+            r#""%Y-%m-%d""#,
+            r#""%d/%m/%y""#,
+            r#""%m-%d %H:%M""#,
+            r#""%m%Y""#,
+            r#""%-m/%-d/%Y""#,
+            r#""%m %-y""#,
+            r#""%m/%04Y""#,
+            r#""%m %+4Y""#,
+            r#""%m %#M""#,
+        ] {
+            assert!(!prints_errno(literal, false), "{literal}");
+            assert!(prints_errno(literal, true), "{literal}");
+        }
+        assert!(!prints_errno(r#""%Y""#, true));
+    }
+
+    #[test]
+    fn only_a_list_behind_the_star_is_a_fixed_one() {
+        for ty in [
+            "int (*)(const char *)",
+            "size_t (*)(char *, size_t, const char *, const struct tm *)",
+            "void (*(*)(int, void (*)(int)))(int)",
+            "int (*)(void)",
+        ] {
+            assert!(fixed_arguments(ty), "{ty}");
+        }
+        for ty in [
+            "int (*)(const char *, ...)",
+            "int (*)()",
+            "void (*)(const char *, va_list)",
+            "printer *",
+            "typeof (printf) *",
+            "typeof (printer) *",
+        ] {
+            assert!(!fixed_arguments(ty), "{ty}");
         }
     }
 

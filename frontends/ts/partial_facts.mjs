@@ -121,6 +121,7 @@ function relOf(sourceFile) {
 }
 
 const isProjectFile = (sf) => sf !== undefined && !sf.isDeclarationFile && inside(sf.fileName, root);
+const isLibFile = (sf) => sf !== undefined && inside(sf.fileName, libDir);
 const hasModifier = (node, kind) => (ts.canHaveModifiers(node) ? ts.getModifiers(node) ?? [] : []).some((m) => m.kind === kind);
 const lineOf = (sf, pos) => sf.getLineAndCharacterOfPosition(pos).line + 1;
 const isFunctionLike = (n) => ts.isFunctionDeclaration(n) || ts.isFunctionExpression(n) || ts.isArrowFunction(n)
@@ -148,6 +149,76 @@ function bare(e) {
   while (e && (ts.isAsExpression(e) || ts.isSatisfiesExpression(e) || ts.isParenthesizedExpression(e)
     || ts.isTypeAssertionExpression(e) || ts.isNonNullExpression(e))) e = e.expression;
   return e;
+}
+
+/** The outermost expression that is only `n` behind parentheses, casts and
+ * `!`: `bare` the other way round. */
+function wrapped(n) {
+  let e = n;
+  while (ts.isParenthesizedExpression(e.parent) || ts.isNonNullExpression(e.parent) || ts.isAsExpression(e.parent)
+    || ts.isSatisfiesExpression(e.parent) || ts.isTypeAssertionExpression(e.parent)) e = e.parent;
+  return e;
+}
+
+const isAssignment = (n) => ts.isBinaryExpression(n) && n.operatorToken.kind >= ts.SyntaxKind.FirstAssignment
+  && n.operatorToken.kind <= ts.SyntaxKind.LastAssignment;
+
+// `assignedTo` of the expressions it passed: the members of one literal
+// climb the literals around it once.
+const assignedNodes = new Map();
+
+/** Whether `n` is assigned to: the left of an assignment, the target of
+ * `for .. of` or `for .. in`, or a target in an array or object pattern
+ * there (`[Array.prototype.slice] = [fn]`, issue #124). */
+function assignedTo(n) {
+  const passed = [];
+  let found;
+  for (let e = wrapped(n); found === undefined; e = wrapped(e.parent)) {
+    const p = e.parent;
+    found = assignedNodes.get(e);
+    passed.push(e);
+    if (found !== undefined) break;
+    if (isAssignment(p)) found = p.left === e;
+    else if (ts.isForOfStatement(p) || ts.isForInStatement(p)) found = p.initializer === e;
+    else if (!(ts.isArrayLiteralExpression(p) || ts.isObjectLiteralExpression(p) || ts.isSpreadElement(p)
+      || ts.isSpreadAssignment(p) || (ts.isPropertyAssignment(p) && p.initializer === e))) found = false;
+  }
+  for (const e of passed) assignedNodes.set(e, found);
+  return found;
+}
+
+/** Every name and member an assignment to `target` changes, with the
+ * values it may get: `target` itself, or each target of an array or object
+ * pattern (`[a[i], { n: b.n }] = ..`, issue #124). `each(written, slot,
+ * whole)`: `slot.from` is the value (`whole`) or holds it, and so do the
+ * `from` of `slot.up`, .. (a default in a pattern stands before what the
+ * pattern is assigned). Defaults (`[x = 1]`) look like assignments of
+ * their own: they are added to `defaults`. */
+function assignedTargets(target, slot, whole, defaults, each) {
+  const stack = [[target, slot, whole]];
+  while (stack.length > 0) {
+    const [written, at, all] = stack.pop();
+    const e = bare(written);
+    if (ts.isArrayLiteralExpression(e)) {
+      for (const x of e.elements) {
+        if (!ts.isOmittedExpression(x)) stack.push([ts.isSpreadElement(x) ? x.expression : x, at, false]);
+      }
+    } else if (ts.isObjectLiteralExpression(e)) {
+      for (const x of e.properties) {
+        if (ts.isPropertyAssignment(x)) stack.push([x.initializer, at, false]);
+        else if (ts.isSpreadAssignment(x)) stack.push([x.expression, at, false]);
+        else if (ts.isShorthandPropertyAssignment(x)) {
+          const init = x.objectAssignmentInitializer;
+          stack.push([x.name, init ? { from: init, up: at, taken: -1 } : at, init !== undefined]);
+        }
+      }
+    } else if (e !== target && ts.isBinaryExpression(e) && e.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+      defaults.add(e);
+      stack.push([e.left, { from: e.right, up: at, taken: -1 }, true]);
+    } else {
+      each(written, at, all);
+    }
+  }
 }
 
 /** A number, string, template without substitutions, boolean, `null`,
@@ -259,6 +330,8 @@ const DATA_CLASSES = new Set(["Map", "Set", "Array", "Date", "WeakMap", "WeakSet
 /** Standard functions that read a DATA argument without changing it. */
 const READING_CALLS = new Set(["Object.keys", "Object.values", "Object.entries", "Object.hasOwn",
   "Object.getOwnPropertyNames", "Array.isArray", "JSON.stringify", "structuredClone"]);
+/** Of those, the ones whose result holds the argument's parts. */
+const VALUES_CALLS = new Set(["Object.values", "Object.entries"]);
 /** Standard container methods that call a function argument with parts of
  * the receiver. */
 const CALLBACK_METHODS = new Set(["map", "forEach", "filter", "find", "findIndex", "findLast", "findLastIndex",
@@ -501,9 +574,20 @@ function bindingNames(pattern) {
 
 // ------------------------------------------------------------ resolving names
 
+/** The symbol at an identifier. The name in `{ rows }` is a property and a
+ * use of the variable `rows` at once, and the checker gives the property
+ * there: the variable is the one that is read (`{ rows: rows }`), or
+ * written where the literal is a pattern (`({ rows } = o)`). */
+function symbolAt(identifier) {
+  const p = identifier.parent;
+  return p && ts.isShorthandPropertyAssignment(p) && p.name === identifier
+    ? checker.getShorthandAssignmentValueSymbol(p)
+    : checker.getSymbolAtLocation(identifier);
+}
+
 /** The symbol an identifier stands for, imports followed to what they name. */
 function resolved(identifier) {
-  let symbol = checker.getSymbolAtLocation(identifier);
+  let symbol = symbolAt(identifier);
   if (symbol && symbol.flags & ts.SymbolFlags.Alias) {
     try {
       symbol = checker.getAliasedSymbol(symbol);
@@ -516,7 +600,7 @@ function resolved(identifier) {
 
 /** The outside module an imported name comes from (`fs` for `node:fs`), or undefined. */
 function importedModule(identifier) {
-  const symbol = checker.getSymbolAtLocation(identifier);
+  const symbol = symbolAt(identifier);
   if (!symbol || !(symbol.flags & ts.SymbolFlags.Alias)) return undefined;
   let decl = symbol.declarations?.[0];
   while (decl && !ts.isImportDeclaration(decl) && !ts.isImportEqualsDeclaration(decl)) decl = decl.parent;
@@ -635,6 +719,178 @@ function wholesaleStates(changed) {
   }
 }
 
+/** The expressions `fn` hands back: its returns, not those of the functions
+ * inside it. */
+function returnedExpressions(fn) {
+  if (!fn.body) return [];
+  if (!ts.isBlock(fn.body)) return [fn.body];
+  const found = [];
+  const walk = (n) => {
+    if (isFunctionLike(n) || ts.isClassDeclaration(n) || ts.isClassExpression(n)) return;
+    if (ts.isReturnStatement(n) && n.expression) found.push(n.expression);
+    else ts.forEachChild(n, walk);
+  };
+  ts.forEachChild(fn.body, walk);
+  return found;
+}
+
+/** What `source` (an initializer, or a function for what it hands back)
+ * makes part of its value: module bindings by id, and as nodes the project
+ * functions it calls for a part and the initializers whose parts it takes.
+ * It follows what `classOf` does: a literal's members, a member read,
+ * either side of an operator, the arguments a standard function or
+ * constructor keeps, what a container method hands on of its receiver, and
+ * what a callback returns (`map`). A callback may return what it is handed,
+ * the elements of the receiver: of a constant those its initializer names,
+ * not the constant (`ROWS.push(..)` leaves `ROWS.map((r) => r)` alone),
+ * unless it is handed the receiver as well (`handedWhole`). */
+function heldValues(source) {
+  const held = new Set();
+  const stack = isFunctionLike(source) ? returnedExpressions(source) : [source];
+  let elementsOf; // the receiver on the top of the stack, asked for its elements
+  while (stack.length > 0) {
+    let e = stack.pop();
+    const elements = e === elementsOf;
+    elementsOf = undefined;
+    if (ts.isSpreadElement(e)) e = e.expression;
+    e = bare(e);
+    if (!e || isPrimitiveLiteral(e) || makesPrimitive(e)) continue;
+    if (ts.isIdentifier(e)) {
+      const k = kindOf(e);
+      if (k.kind === "state") held.add(elements && k.init && !k.mutable ? k.init : k.id);
+    } else if (ts.isObjectLiteralExpression(e)) {
+      for (const p of e.properties) {
+        if (ts.isShorthandPropertyAssignment(p)) stack.push(p.name);
+        else if (ts.isPropertyAssignment(p)) stack.push(p.initializer);
+        else if (ts.isSpreadAssignment(p)) stack.push(p.expression);
+      }
+    } else if (ts.isArrayLiteralExpression(e)) {
+      for (const x of e.elements) stack.push(x);
+    } else if (ts.isPropertyAccessExpression(e) || ts.isElementAccessExpression(e)) {
+      stack.push(e.expression);
+    } else if (ts.isConditionalExpression(e)) {
+      stack.push(e.whenTrue, e.whenFalse);
+    } else if (ts.isBinaryExpression(e)) {
+      stack.push(e.left, e.right);
+    } else if (ts.isNewExpression(e)) {
+      for (const a of e.arguments ?? []) stack.push(a);
+    } else if (ts.isCallExpression(e)) {
+      const callee = bare(e.expression);
+      const name = globalCallee(callee);
+      const called = (f) => {
+        const fn = ts.isIdentifier(f) && kindOf(f).kind === "function" ? functionNode(f) : undefined;
+        if (fn) held.add(fn);
+        return fn;
+      };
+      if (name === "structuredClone") continue; // shares nothing with its argument
+      if (KEEPING_CALLS.has(name) || name === "Array.from") {
+        for (const a of e.arguments) stack.push(a);
+      } else if (!called(callee) && containerMethod(callee) && !PRIMITIVE_METHODS.has(callee.name.text)) {
+        const returned = RESULT_FROM_CALLBACK.has(callee.name.text);
+        let whole = false;
+        for (const a of e.arguments) {
+          const f = bare(a);
+          const fn = isFunctionLike(f) ? f : returned ? called(f) : undefined;
+          if (!fn) stack.push(a);
+          if (!fn || !returned) continue;
+          if (fn === f) for (const r of returnedExpressions(f)) stack.push(r);
+          whole ||= handedWhole(fn, callee.name.text);
+        }
+        stack.push(callee.expression);
+        if (!whole && (returned || elements)) elementsOf = callee.expression;
+      }
+    }
+  }
+  return held;
+}
+
+/** Whether the callback `fn` of `method` (`map`, `reduce`) takes its last
+ * argument, the array it runs over. */
+function handedWhole(fn, method) {
+  const before = method.startsWith("reduce") ? 3 : 2;
+  return fn.parameters.length > before || fn.parameters.some((p) => p.dotDotDotToken);
+}
+
+/** Whether a binding that starts with `init`, no type written on it, stays
+ * a primitive: `init` is written as one (`0`, `"a"`, `n + 1`, `String(x)`,
+ * an enum's member, a constant of one, either of two). `null` and
+ * `undefined` are none, and an assertion, a call or another binding may
+ * give it a wider type (`0 as number | number[]`, PR #132's fourth
+ * reviews). Not by the checker: see `changedHolders`. */
+function writtenPrimitive(init) {
+  const written = (e) => {
+    while (e && ts.isParenthesizedExpression(e)) e = e.expression;
+    return e;
+  };
+  const stack = [init];
+  while (stack.length > 0) {
+    let e = written(stack.pop());
+    if (e && ts.isConditionalExpression(e)) {
+      stack.push(e.whenTrue, e.whenFalse);
+      continue;
+    }
+    if (e && ts.isPropertyAccessExpression(e) && ts.isIdentifier(e.expression)
+      && resolved(e.expression)?.declarations?.some(ts.isEnumDeclaration)
+      && (symbolAt(e.name)?.flags & ts.SymbolFlags.EnumMember) !== 0) continue;
+    if (e && ts.isIdentifier(e)) {
+      const k = kindOf(e);
+      if (k.kind === "global" && (e.text === "NaN" || e.text === "Infinity")) continue;
+      if (k.kind !== "local" || k.decl.type) return false;
+      e = written(k.decl.initializer);
+    }
+    if (!e || e !== bare(e) || e.kind === ts.SyntaxKind.NullKeyword || ts.isVoidExpression(e)
+      || ts.isIdentifier(e) || !(isPrimitiveLiteral(e) || makesPrimitive(e))) return false;
+  }
+  return true;
+}
+
+/** Adds the bindings that hold one of `changed` (`const API = { cache }`
+ * where `cache.push(1)` runs), at any distance: what is read through them
+ * changes too (PR #132's security review). A binding of a primitive is
+ * copied where it is named, not held (`let on = false; const O = { on }`):
+ * by the type written on it, asked for only where it changes and is held,
+ * or by what it starts with. `let c = null` may hold a table later, and
+ * the checker infers a type not written out from the assignments before
+ * it, n of them for each of n tables. Each
+ * initializer and function is read once and marks what it makes once,
+ * however many names one pattern declares and however many changed bindings
+ * it holds. */
+function changedHolders(changed) {
+  const madeBy = new Map(); // initializer -> the bindings it makes
+  const primitives = new Map(); // bindings that start as a primitive
+  for (const [decl, s] of stateIds) {
+    if (s.cls === PRIM) primitives.set(s.id, decl);
+    if (!s.opaque || !s.init) continue;
+    if (!madeBy.has(s.init)) madeBy.set(s.init, []);
+    madeBy.get(s.init).push(s.id);
+  }
+  const heldIn = new Map(); // binding, function or initializer -> what holds it
+  const sources = new Set(madeBy.keys());
+  for (const source of sources) {
+    for (const value of heldValues(source)) {
+      if (!heldIn.has(value)) heldIn.set(value, []);
+      heldIn.get(value).push(source);
+      if (typeof value !== "string") sources.add(value);
+    }
+  }
+  const todo = [...changed];
+  while (todo.length > 0) {
+    const value = todo.pop();
+    if (!heldIn.has(value)) continue;
+    const decl = primitives.get(value);
+    if (decl && (decl.type ? primitiveTyped(decl.name) : writtenPrimitive(stateIds.get(decl).init))) continue;
+    for (const source of heldIn.get(value)) {
+      if (!sources.delete(source)) continue;
+      todo.push(source);
+      for (const id of madeBy.get(source) ?? []) {
+        if (changed.has(id)) continue;
+        changed.add(id);
+        todo.push(id);
+      }
+    }
+  }
+}
+
 // A variable that holds a global (`const out = console`, `const m = Math`,
 // `const { random } = Math`, `let say = console.log`), at any level, as
 // the global's name (`console`, `Math.random`): its uses name that global
@@ -693,6 +949,7 @@ function aliasText(init) {
  * counts as changing it. Once per declaration. */
 const initGlobalsMemo = new Map();
 const directInitMemo = new Map();
+const membersOfAnyKey = new Map(); // type -> what `x[k]` may read from it
 
 /** The globals `decl`'s initializer names itself and the module bindings
  * it reads, once per declaration. */
@@ -782,6 +1039,19 @@ function containerMethod(callee) {
 // any value's class or function's facts.
 const patchedMethods = new Set();
 const PROTOTYPE_OWNERS = new Set(["Array", "Map", "Set", "String", "Object"]);
+// Those of them changed on `Array.prototype` itself: an array's copy
+// methods are its own members, so no use of another prototype replaces
+// one (PR #109's first review, Momus's item 1: `p === Object.prototype`
+// in one file turned every `a.slice()` of the project into no copy).
+const patchedArrayMethods = new Set();
+// The same walk collects where a project class may replace an array copy
+// method (issue #107, Argus's note 1 on PR #105's second review): a class
+// with an `extends` clause and the members it declares (a computed name,
+// such as `static get [Symbol.species]` that `slice`, `map` and `filter`
+// build their result with, may be any of them: `*`), and any other
+// prototype changed as above (`Shared.prototype.slice = ..`). Judged on
+// first use, by `copyOverridden`.
+const copyOverrideCandidates = [];
 for (const sf of program.getSourceFiles()) {
   if (!isProjectFile(sf)) continue;
   // An explicit stack: a literal nested thousands deep is no recursion.
@@ -791,31 +1061,101 @@ for (const sf of program.getSourceFiles()) {
     ts.forEachChild(n, (c) => {
       stack.push(c);
     });
-    if (ts.isPropertyAccessExpression(n) && n.name.text === "prototype" && ts.isIdentifier(n.expression)
-      && PROTOTYPE_OWNERS.has(n.expression.text)) {
-      let e = n;
-      while (ts.isParenthesizedExpression(e.parent) || ts.isNonNullExpression(e.parent) || ts.isAsExpression(e.parent)) {
-        e = e.parent;
+    if (ts.isClassLike(n) && n.heritageClauses?.some((h) => h.token === ts.SyntaxKind.ExtendsKeyword)) {
+      const keys = [];
+      for (const m of n.members) {
+        if (!m.name || ts.isPrivateIdentifier(m.name)) continue;
+        if (ts.isComputedPropertyName(m.name)) keys.push("*");
+        else if (!m.modifiers?.some((x) => x.kind === ts.SyntaxKind.StaticKeyword)) keys.push(m.name.text);
       }
+      if (keys.length > 0) copyOverrideCandidates.push([n, keys]);
+    }
+    // `X.prototype` and `X["prototype"]`, the owner behind a cast too
+    // (`(Array as any).prototype.slice = ..`, PR #109's first review,
+    // Argus's item 2).
+    if ((ts.isPropertyAccessExpression(n) || ts.isElementAccessExpression(n)) && keyOf(n) === "prototype") {
+      const owner = bare(n.expression);
+      const standard = ts.isIdentifier(owner) && PROTOTYPE_OWNERS.has(owner.text);
+      const patched = (key) => {
+        if (standard) {
+          patchedMethods.add(key);
+          if (owner.text === "Array") patchedArrayMethods.add(key);
+        } else {
+          copyOverrideCandidates.push([n, [key]]);
+        }
+      };
+      const e = wrapped(n);
       const p = e.parent;
       if ((ts.isPropertyAccessExpression(p) || ts.isElementAccessExpression(p)) && p.expression === e) {
-        let target = p;
-        while (ts.isParenthesizedExpression(target.parent) || ts.isNonNullExpression(target.parent)) target = target.parent;
-        const q = target.parent;
-        const assigned = (ts.isBinaryExpression(q) && q.left === target
-          && q.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && q.operatorToken.kind <= ts.SyntaxKind.LastAssignment)
-          || ts.isDeleteExpression(q)
+        // The member itself may be behind a cast where it is assigned
+        // (`(Array.prototype.slice as unknown) = ..`) and in a pattern
+        // (issue #124).
+        const q = wrapped(p).parent;
+        const assigned = assignedTo(p) || ts.isDeleteExpression(q)
           || ((ts.isPrefixUnaryExpression(q) || ts.isPostfixUnaryExpression(q))
             && (q.operator === ts.SyntaxKind.PlusPlusToken || q.operator === ts.SyntaxKind.MinusMinusToken));
         if (assigned) {
           const key = keyOf(p);
-          patchedMethods.add(typeof key === "string" ? key : "*");
+          patched(typeof key === "string" ? key : "*");
         }
       } else {
-        patchedMethods.add(definedKey(e) ?? "*");
+        patched(definedKey(e) ?? "*");
       }
     }
   }
+}
+
+let overriddenCopies;
+const arrayLike = (type) => (type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) === 0
+  && checker.isArrayLikeType(type);
+
+/** Whether a project class whose instances are arrays may replace the
+ * array method `name` (`copyOverrideCandidates`): such an instance may be
+ * handed where an array is declared (`function f(a: Row[])`), so its
+ * `slice` is no copy there either. Worked out once, on first use. */
+function copyOverridden(name) {
+  if (!overriddenCopies) {
+    overriddenCopies = new Set();
+    for (const [node, keys] of copyOverrideCandidates) {
+      const wanted = keys.filter((k) => (k === "*" || NEW_ARRAY_METHODS.has(k)) && !overriddenCopies.has(k));
+      if (wanted.length > 0 && arrayInstances(node)) for (const k of wanted) overriddenCopies.add(k);
+    }
+  }
+  return overriddenCopies.has("*") || overriddenCopies.has(name);
+}
+
+/** Whether the checker types the instances of a class (by its `extends`
+ * clause) or a prototype (`X.prototype`) as arrays: `any` says nothing
+ * (a function's `prototype`) unless it comes from a cast of the owner
+ * (`(Shared as any).prototype`), where what the owner constructs without
+ * the cast decides; a checker out of stack says yes. */
+function arrayInstances(node) {
+  try {
+    let type;
+    if (ts.isClassLike(node)) {
+      const base = node.heritageClauses.find((h) => h.token === ts.SyntaxKind.ExtendsKeyword)?.types[0];
+      if (!base) return false;
+      type = checker.getTypeAtLocation(base);
+    } else {
+      type = checker.getTypeAtLocation(node);
+      if (type.flags & ts.TypeFlags.Any) {
+        return checker.getTypeAtLocation(bare(node.expression)).getConstructSignatures()
+          .some((made) => arrayLike(made.getReturnType()));
+      }
+    }
+    return arrayLike(type);
+  } catch (err) {
+    if (err instanceof RangeError) return true;
+    throw err;
+  }
+}
+
+/** Whether the project may replace the array method `name` (issue #107):
+ * on `Array.prototype` (`patchedArrayMethods`; another standard prototype
+ * is not an array's), or in a class of its own extending `Array`
+ * (`copyOverridden`). */
+function replacedArrayMethod(name) {
+  return patchedArrayMethods.has("*") || patchedArrayMethods.has(name) || copyOverridden(name);
 }
 
 /** The member a call that is known to change one member of what it is
@@ -941,6 +1281,9 @@ function madeOf(e, depth = 0) {
 
 const partOf = (nodes, cls) => ({ nodes, cls });
 const unknownPart = (cls) => ({ nodes: undefined, cls });
+/** A new array of parts (`Object.values(T)`): a write of the array itself
+ * changes none of them. `pair`: a `[key, value]` of `Object.entries(T)`. */
+const newArrayPart = (elements, pair = false) => ({ nodes: undefined, cls: DATA, elements, pair });
 
 /** The class a part is at most. */
 function partClass(part) {
@@ -993,6 +1336,10 @@ function literalInfo(n) {
  * (a getter, a CODE value). */
 function stepPart(part, key) {
   const whole = partClass(part);
+  if (part.elements) {
+    if (key === "length" || (part.pair && key === 0)) return partOf([null], PRIM);
+    return key === undefined || typeof key === "number" ? part.elements : unknownPart(whole);
+  }
   if (!part.nodes) return whole === CODE ? undefined : unknownPart(whole);
   const out = [];
   for (const n of part.nodes) {
@@ -1042,6 +1389,7 @@ function stepPart(part, key) {
 /** The part its elements are (`for (const r of ROWS)`, a callback's
  * parameter, `ROWS.find(..)`, `BY_NAME.get(k)`). */
 function elementsOf(part) {
+  if (part.elements) return part.elements;
   const whole = partClass(part);
   if (!part.nodes) return unknownPart(whole);
   const out = [];
@@ -1074,6 +1422,23 @@ function elementsOf(part) {
     }
   }
   return partFrom(out, whole);
+}
+
+/** What a name in a pattern gets of `part` when it is one of
+ * `newArrayPart` (`const [, r] of Object.entries(T)`), undefined when it
+ * is not, or the pattern has a default or a rest there. */
+function boundPart(name, part) {
+  if (!part.elements) return undefined;
+  const path = [];
+  for (let d = name; ts.isBindingElement(d); d = d.parent.parent) {
+    if (d.initializer || d.dotDotDotToken) return undefined;
+    const key = d.propertyName ?? d.name;
+    path.push(ts.isArrayBindingPattern(d.parent) ? d.parent.elements.indexOf(d)
+      : ts.isIdentifier(key) ? key.text : undefined);
+  }
+  let bound = part;
+  while (path.length > 0 && bound) bound = stepPart(bound, path.pop());
+  return bound;
 }
 
 /** The key of a property read when it is written out (`.name`,
@@ -1139,6 +1504,19 @@ function useWrites(n, part, own, hold, handed) {
       e = p;
       continue;
     }
+    // Its values, in a new array (PR #133's review: `for (const r of
+    // Object.values(TABLE)) r.n += 1` wrote nothing). One of primitives
+    // shares nothing with it.
+    if (ts.isCallExpression(p) && p.arguments[0] === e && VALUES_CALLS.has(globalCallee(p.expression))
+      && partClass(part) === DATA) {
+      if (primitiveMembers(part)) return false;
+      const values = stepPart(part, undefined) ?? unknownPart(DATA);
+      part = newArrayPart(globalCallee(p.expression) === "Object.entries" ? newArrayPart(values, true) : values);
+      receiver = part;
+      accessed = true;
+      e = p;
+      continue;
+    }
     if (!isCallee(e)) break;
     // Called through: only a standard container method reads it.
     if (!accessed || !ts.isCallExpression(p) || !ts.isPropertyAccessExpression(bare(e)) || !containerMethod(bare(e))) {
@@ -1165,8 +1543,9 @@ function useWrites(n, part, own, hold, handed) {
             return;
           }
           for (const d of ts.isIdentifier(param.name) ? [param] : bindingNames(param.name)) {
-            hold(d, each);
-            env.set(d, partClass(each));
+            const bound = d === param ? each : boundPart(d, each) ?? each;
+            hold(d, bound);
+            env.set(d, partClass(bound));
           }
         });
         if (fromCallback) returned = returnClassOf(f, env);
@@ -1184,6 +1563,8 @@ function useWrites(n, part, own, hold, handed) {
       }
       made = Math.max(made, returned);
     }
+    // `rows.sort(by);` on an array of its own: the result is dropped.
+    if (receiver.elements && ts.isExpressionStatement(p.parent)) return false;
     // A new array that holds no part of the binding (issue #99): what a
     // callback written here returns (one returning a part, or putting one
     // anywhere, is a write of it), or a copy of primitives. Its uses
@@ -1193,6 +1574,7 @@ function useWrites(n, part, own, hold, handed) {
       || (COPY_METHODS.has(method) && primitiveMembers(receiver));
     if (PRIMITIVE_METHODS.has(method) || fresh) part = partOf([null], PRIM);
     else if (ELEMENT_METHODS.has(method)) part = elementsOf(receiver);
+    else if (receiver.elements && (COPY_METHODS.has(method) || method === "sort" || method === "reverse")) part = newArrayPart(receiver.elements);
     else part = unknownPart(made);
     receiver = part;
     accessed = true;
@@ -1423,8 +1805,12 @@ function mergeParts(a, b) {
     if (added.length === 0) return a;
     if (a.nodes.length + added.length <= MAX_PARTS) return partOf([...a.nodes, ...added], Math.max(a.cls, b.cls));
   }
+  if (a.elements && b.elements && a.pair === b.pair) {
+    const elements = mergeParts(a.elements, b.elements);
+    return elements === a.elements ? a : newArrayPart(elements, a.pair);
+  }
   const cls = Math.max(partClass(a), partClass(b));
-  return !a.nodes && a.cls === cls ? a : unknownPart(cls);
+  return !a.nodes && !a.elements && a.cls === cls ? a : unknownPart(cls);
 }
 
 /** Whether a write `parts` deep in a value lands inside one of its
@@ -1435,6 +1821,38 @@ function mergeParts(a, b) {
  * note 1 and Momus's note 3 on PR #105). */
 function insideElement(parts, owner) {
   return (owner ? parts - 1 : parts) >= 1;
+}
+
+/** Whether `e` takes an element out of its receiver (`ROWS.find(..)`,
+ * `queue.shift()`): by a standard container method, or by a method of that
+ * name on an `any`, which may be one (`const g = (...xs: any) => {
+ * xs.shift().push(9); }`, PR #128's second review). */
+function takesElement(e) {
+  if (!ts.isCallExpression(e) || !ts.isPropertyAccessExpression(bare(e.expression))) return false;
+  const method = bare(e.expression);
+  if (!ELEMENT_METHODS.has(method.name.text)) return false;
+  return containerMethod(method) || anyTyped(method.expression);
+}
+
+/** Whether the checker types `e` as `any`. */
+function anyTyped(e) {
+  try {
+    return (checker.getTypeAtLocation(e).flags & ts.TypeFlags.Any) !== 0;
+  } catch (err) {
+    if (err instanceof RangeError) return true;
+    throw err;
+  }
+}
+
+/** The arguments whose elements or values a standard function or
+ * constructor puts in the new object it makes (`Object.values(a)`, `new
+ * Map([[1, a]])`, `Object.assign({}, a)`), else undefined. */
+function copiedElements(e) {
+  if (ts.isNewExpression(e)) return HOLDING_CLASSES.has(globalCallee(e.expression)) ? e.arguments ?? [] : undefined;
+  if (!ts.isCallExpression(e)) return undefined;
+  const name = globalCallee(e.expression);
+  if (HOLDING_CALLS.has(name)) return e.arguments;
+  return ELEMENT_COPIES.has(name) ? e.arguments.slice(0, 1) : undefined;
 }
 
 /** Whether a written chain goes on from `e`, a call of a
@@ -1450,22 +1868,43 @@ function throughNewArray(e, parts, owner) {
     && (insideElement(parts, owner) || !arrayCopy(e));
 }
 
+/** Whether `e` calls a method that hands back its receiver by name
+ * (`RETURNS_RECEIVER`: `a.slice().sort(by)`, `.reverse()`): a written chain
+ * goes on to the receiver at the same parts, as `rootsIn` follows a local
+ * name holding it (issue #107, PR #105's second review:
+ * `a.filter(..).sort(by)[0].n = 1` changes an element of `a`). By name,
+ * not only the standard method: such a call already writes its receiver by
+ * name (`MUTATING_METHODS`), and a project's own `sort` (a polyfill on
+ * `Array.prototype` ending in `return this`) hands it back as well. */
+function handsBackReceiver(e) {
+  return ts.isCallExpression(e) && ts.isPropertyAccessExpression(bare(e.expression))
+    && RETURNS_RECEIVER.has(bare(e.expression).name.text);
+}
+
 // Where a written chain walked inside an element (`insideElement`) ends,
 // per node it passed: the root and the parts from that node on. Walks from
 // such a node no longer depend on the write, so each node is walked once
 // however many writes share it (`a.slice()[0].xs.pop()!.xs.pop()!..`).
 const insideRoots = new Map();
+// The same for a walk still on the value itself that is no owner's (the
+// receiver of a writing call: `a.slice().reverse().reverse()..`, where
+// every `reverse` writes the chain before it): from such a node the walk
+// depends on nothing but the node either (PR #109's first review, Momus's
+// item 5: a chain's cost grew with the square of its length).
+const valueRoots = new Map();
 
 /** The identifier a written chain starts from, through the standard
  * container methods that hand out a part of their receiver
- * (`ROWS.find(..).n = 1`, `BY_NAME.get(k).push(x)`) and through new
- * arrays where `throughNewArray` says so, or undefined; and how many parts
- * (properties, elements, those methods' results) lie between it and the
- * expression (issue #101). */
+ * (`ROWS.find(..).n = 1`, `BY_NAME.get(k).push(x)`), through new arrays
+ * where `throughNewArray` says so and through the methods handing back
+ * their receiver (`handsBackReceiver`, issue #107), or undefined; and how
+ * many parts (properties, elements, those methods' results) lie between it
+ * and the expression (issue #101). */
 function writeRoot(expression, owner) {
   let e = expression;
   let parts = 0;
   const passed = [];
+  const passedValue = [];
   let found;
   for (;;) {
     if (insideElement(parts, owner)) {
@@ -1475,18 +1914,23 @@ function writeRoot(expression, owner) {
         break;
       }
       passed.push([e, parts]);
+    } else if (!owner && parts === 0) {
+      found = valueRoots.get(e);
+      if (found) break;
+      passedValue.push(e);
     }
     if (ts.isPropertyAccessExpression(e) || ts.isElementAccessExpression(e)) {
       parts += 1;
       e = e.expression;
     } else if (ts.isNonNullExpression(e) || ts.isParenthesizedExpression(e) || ts.isAsExpression(e)
-      || ts.isSatisfiesExpression(e)) {
+      || ts.isSatisfiesExpression(e) || ts.isTypeAssertionExpression(e)) {
       e = e.expression;
-    } else if (ts.isCallExpression(e) && ts.isPropertyAccessExpression(bare(e.expression))
-      && ELEMENT_METHODS.has(bare(e.expression).name.text) && containerMethod(bare(e.expression))) {
+    } else if (ts.isBinaryExpression(e) && e.operatorToken.kind === ts.SyntaxKind.CommaToken) {
+      e = e.right;
+    } else if (takesElement(e)) {
       parts += 1;
       e = bare(e.expression).expression;
-    } else if (throughNewArray(e, parts, owner)) {
+    } else if (throughNewArray(e, parts, owner) || handsBackReceiver(e)) {
       e = bare(e.expression).expression;
     } else {
       found = { root: ts.isIdentifier(e) ? e : undefined, parts };
@@ -1494,35 +1938,56 @@ function writeRoot(expression, owner) {
     }
   }
   for (const [node, at] of passed) insideRoots.set(node, { root: found.root, parts: found.parts - at });
+  for (const node of passedValue) valueRoots.set(node, found);
   return found;
 }
 
 /** The names a written target reaches through `eitherSide` where
  * `writeRoot` stops (`(a ?? []).push(1)`, `(first ? a : b).n = 0`, issue
  * #101), along what `writeRoot` follows, with the parts between; at most
- * PARAM_ORIGIN_CHAIN steps. */
+ * PARAM_ORIGIN_CHAIN steps. `cut`: the steps ran out with sides still to
+ * read, so the target may be a name that is not among `roots` (PR #109's
+ * review, Argus's item 1: `(f ? a : b.slice().reverse()..)[0].n = 1` spent
+ * every step on `b`'s side and never read `a`). */
 function eitherSideRoots(expression, owner) {
-  const found = [];
+  const roots = [];
   const stack = [[expression, 0]];
   for (let step = 0; step < PARAM_ORIGIN_CHAIN && stack.length > 0; step++) {
     const [e, parts] = stack.pop();
     if (ts.isPropertyAccessExpression(e) || ts.isElementAccessExpression(e)) {
       stack.push([e.expression, parts + 1]);
     } else if (ts.isNonNullExpression(e) || ts.isParenthesizedExpression(e) || ts.isAsExpression(e)
-      || ts.isSatisfiesExpression(e)) {
+      || ts.isSatisfiesExpression(e) || ts.isTypeAssertionExpression(e)) {
       stack.push([e.expression, parts]);
-    } else if (ts.isCallExpression(e) && ts.isPropertyAccessExpression(bare(e.expression))
-      && ELEMENT_METHODS.has(bare(e.expression).name.text) && containerMethod(bare(e.expression))) {
+    } else if (takesElement(e)) {
       stack.push([bare(e.expression).expression, parts + 1]);
     } else if (throughNewArray(e, parts, owner)) {
+      // An element of a `map` is what its callback hands back. This walk
+      // follows less of that than `rootsIn`, so the receiver stays.
+      const { expression: receiver, name } = bare(e.expression);
+      stack.push([receiver, parts]);
+      for (const x of arrayCopy(e) ? copySources(e) : []) {
+        if (x !== receiver) stack.push([x, name.text === "flatMap" ? parts : parts - 1]);
+      }
+    } else if (handsBackReceiver(e)) {
       stack.push([bare(e.expression).expression, parts]);
     } else if (eitherSide(e)) {
       for (const side of eitherSide(e)) stack.push([side, parts]);
+    } else if (ts.isArrayLiteralExpression(e) || ts.isObjectLiteralExpression(e)) {
+      // `[...a][0].n = 1`, `({ out: a }).out.push(1)`: not the literal
+      // itself, what it holds.
+      if (insideElement(parts, owner)) {
+        for (const [v, spread] of literalValues(e)) stack.push([v, spread ? parts : parts - 1]);
+      }
+    } else if (copiedElements(e)) {
+      // A value of a Map or of `Object.fromEntries` was in a pair.
+      const from = PAIR_CALLS.has(globalCallee(e.expression)) ? parts + 1 : parts;
+      if (insideElement(parts, owner)) for (const a of copiedElements(e)) stack.push([ts.isSpreadElement(a) ? a.expression : a, from]);
     } else if (ts.isIdentifier(e)) {
-      found.push({ root: e, parts });
+      roots.push({ root: e, parts });
     }
   }
-  return found;
+  return { roots, cut: stack.length > 0 };
 }
 
 /** Follows a part handed to a name: a `for .. of` variable gets its
@@ -1532,7 +1997,7 @@ function eitherSideRoots(expression, owner) {
 function bindPart(e, part, own, hold) {
   const p = e.parent;
   const each = (decl, value) => {
-    for (const d of ts.isIdentifier(decl.name) ? [decl] : bindingNames(decl.name)) hold(d, d === decl ? value : unknownPart(partClass(value)));
+    for (const d of ts.isIdentifier(decl.name) ? [decl] : bindingNames(decl.name)) hold(d, d === decl ? value : boundPart(d, value) ?? unknownPart(partClass(value)));
   };
   if (ts.isForOfStatement(p) && p.expression === e) {
     if (partClass(part) === CODE || !ts.isVariableDeclarationList(p.initializer)) return false;
@@ -1555,13 +2020,17 @@ function bindPart(e, part, own, hold) {
   return false;
 }
 
-/** The identifier a property chain starts from (`a` of `a.b[c].d`), or undefined. */
+/** The identifier a property chain starts from (`a` of `a.b[c].d`, also
+ * through `<T>x` and the right of a comma, issue #107), or undefined. */
 function rootOf(expression) {
   let e = expression;
   for (;;) {
     if (ts.isPropertyAccessExpression(e) || ts.isElementAccessExpression(e) || ts.isNonNullExpression(e)
-      || ts.isParenthesizedExpression(e) || ts.isAsExpression(e) || ts.isSatisfiesExpression(e)) {
+      || ts.isParenthesizedExpression(e) || ts.isAsExpression(e) || ts.isSatisfiesExpression(e)
+      || ts.isTypeAssertionExpression(e)) {
       e = e.expression;
+    } else if (ts.isBinaryExpression(e) && e.operatorToken.kind === ts.SyntaxKind.CommaToken) {
+      e = e.right;
     } else {
       return ts.isIdentifier(e) ? e : undefined;
     }
@@ -1695,6 +2164,18 @@ function factsOf(entry) {
     const level = Math.min(1, Math.max(0, owner ? parts - 1 : parts));
     localWrites.set(decl, Math.max(localWrites.get(decl) ?? 0, level));
   };
+  // A written target whose either-side walk was cut (`eitherSideRoots`).
+  let cutWrite = false;
+  // What the name a written chain starts from is, once per name: resolving
+  // it climbs from the name to its scope, through every link of the chain
+  // around it, and every writing link of `a.reverse().reverse()..` ends at
+  // the same `a`.
+  const rootKinds = new Map();
+  const rootKind = (identifier) => {
+    let k = rootKinds.get(identifier);
+    if (!k) rootKinds.set(identifier, (k = kindOf(identifier)));
+    return k;
+  };
   const handedTo = new Set(); // "state id\0function id"
   const holdInto = (decl, part, from) => {
     let h = held.get(decl);
@@ -1720,28 +2201,47 @@ function factsOf(entry) {
     const { root: r, parts } = writeRoot(target, owner);
     if (!r) {
       // Either side of `??`, `||` or `?:`, or the right of `&&` (issue
-      // #101): a local or parameter there is written; module state there is
-      // judged by its use (a `?:` result is a write already).
-      for (const { root: x, parts: p } of eitherSideRoots(target, owner)) {
-        const k = kindOf(x);
+      // #101), or what a literal or a new array holds (issue #124,
+      // `Object.values(TABLE)[0].n = 1`): what is named there is written.
+      const { roots, cut } = eitherSideRoots(target, owner);
+      for (const { root: x, parts: p } of roots) {
+        const k = rootKind(x);
         if ((k.kind === "local" || k.kind === "param") && k.decl) noteWrite(k.decl, p, owner);
+        else if (k.kind === "state") writesState.add(k.id);
+      }
+      // Sides left unread (`cut`): which name is written is not known, so
+      // every name this walk could have noted is written: each parameter
+      // (a local holding a part of one adds nothing to that), and each
+      // local holding a part of module state (`cutWrite`). Module state
+      // named there itself is judged by its use when the walk is cut.
+      if (cut) {
+        cutWrite = true;
+        for (const param of params) mutatedParams.add(param.name);
       }
       return;
     }
-    const k = kindOf(r);
+    const k = rootKind(r);
     if (k.kind === "param" && paramDecls.has(k.decl)) mutatedParams.add(k.decl.name.text);
     else if (k.kind === "state") writesState.add(k.id);
     if ((k.kind === "local" || k.kind === "param") && k.decl) noteWrite(k.decl, parts, owner);
   };
-  const assignedName = (target) => {
-    let e = target;
-    while (ts.isParenthesizedExpression(e) || ts.isNonNullExpression(e)) e = e.expression;
-    if (ts.isIdentifier(e)) {
-      const k = kindOf(e);
-      if (k.kind === "state") writesState.add(k.id);
-    } else {
-      written(e, true);
-    }
+  // Local or parameter declaration -> the slots of the values assigned to
+  // it after it is declared, with `whole` (`assignedTargets`).
+  const assignedValues = new Map();
+  const patternDefaults = new Set();
+  // `from`: the value, or for a loop's target (not `whole`) what holds it.
+  const assignedName = (target, from, whole = true) => {
+    assignedTargets(target, { from, up: undefined, taken: -1 }, whole, patternDefaults, (t, slot, all) => {
+      let e = t;
+      while (ts.isParenthesizedExpression(e) || ts.isNonNullExpression(e)) e = e.expression;
+      const name = bare(e);
+      const k = ts.isIdentifier(name) ? kindOf(name) : undefined;
+      if (e !== name || !k) written(e, true);
+      else if (k.kind === "state") writesState.add(k.id);
+      if (!slot.from || !k || (k.kind !== "local" && k.kind !== "param") || !k.decl) return;
+      if (!assignedValues.has(k.decl)) assignedValues.set(k.decl, []);
+      assignedValues.get(k.decl).push([slot, all]);
+    });
   };
   // A use of what `k` names at `n`: an identifier, or a namespace's member
   // read (`o.name`).
@@ -1811,8 +2311,9 @@ function factsOf(entry) {
     if (ts.isTypeNode(n) && !ts.isExpressionWithTypeArguments(n)) return;
     if (ts.isCallExpression(n) && n.expression.kind === ts.SyntaxKind.ImportKeyword) builtins.add("import()");
     if (ts.isMetaProperty(n)) builtins.add(n.getText(sf));
-    if (ts.isBinaryExpression(n) && n.operatorToken.kind >= ts.SyntaxKind.FirstAssignment
-      && n.operatorToken.kind <= ts.SyntaxKind.LastAssignment) assignedName(n.left);
+    if (isAssignment(n) && !patternDefaults.has(n)) {
+      assignedName(n.left, VALUE_ASSIGNMENTS.has(n.operatorToken.kind) ? n.right : undefined);
+    }
     if ((ts.isPrefixUnaryExpression(n) || ts.isPostfixUnaryExpression(n))
       && (n.operator === ts.SyntaxKind.PlusPlusToken || n.operator === ts.SyntaxKind.MinusMinusToken)) assignedName(n.operand);
     if (ts.isDeleteExpression(n)) written(n.expression, true);
@@ -1829,6 +2330,9 @@ function factsOf(entry) {
     if (ts.isForStatement(n) || ts.isForInStatement(n) || ts.isForOfStatement(n) || ts.isWhileStatement(n)
       || ts.isDoStatement(n)) {
       loopDepth = Math.max(loopDepth, depth + 1);
+      if ((ts.isForInStatement(n) || ts.isForOfStatement(n)) && !ts.isVariableDeclarationList(n.initializer)) {
+        assignedName(n.initializer, ts.isForOfStatement(n) ? n.expression : undefined, false);
+      }
       ts.forEachChild(n, (c) => visit(c, depth + 1, ownThis));
       return;
     }
@@ -1871,10 +2375,13 @@ function factsOf(entry) {
     }
   }
   for (const [decl, h] of held) {
-    if (h.writes || localWrites.has(decl)) for (const id of h.ids) writesState.add(id);
+    // Sorting or adding to an array made for the name changes nothing else,
+    // but the key of a pair may no longer come first (`p.reverse()`).
+    const changed = h.part.elements && !h.part.pair ? localWrites.get(decl) > 0 : localWrites.has(decl);
+    if (h.writes || changed || cutWrite) for (const id of h.ids) writesState.add(id);
     for (const fn of h.handed) for (const id of h.ids) handedTo.add(`${id}\0${fn}`);
   }
-  for (const name of paramsChangedThroughOtherNames(node, params, localWrites, builtins)) {
+  for (const name of paramsChangedThroughOtherNames(node, params, localWrites, localUses, assignedValues, builtins)) {
     mutatedParams.add(name);
   }
   const isAsync = hasModifier(node, ts.SyntaxKind.AsyncKeyword);
@@ -1907,38 +2414,139 @@ function factsOf(entry) {
     mutated_params: [...mutatedParams].sort(),
     reads_changing_state: [],
     return_shapes: [],
+    class_values: null,
     // Dropped before output: parts of module bindings handed to project
     // functions, a write when the function changes its parameter.
     handed_state: [...handedTo].map((s) => s.split("\0")),
   };
 }
 
-// How many locals a parameter is followed through (`const b = a; const c =
-// b`), and how many steps a written target is followed through in place
-// (`(a ?? []).push(1)`). Each declaration and each expression it came from
-// is looked at once per function, so a function's facts stay linear in
-// its size.
-const PARAM_ORIGIN_DEPTH = 8;
+// How many steps a written target is followed through in place (`(a ??
+// []).push(1)`). The locals a parameter is followed through (`const b = a;
+// const c = b`) have no such limit: each declaration of the function and
+// each expression it came from is looked at once per level, so the walk
+// stays linear in the function's size however long the chain is. (What the
+// checker takes to type each name is its own: more for names used before
+// they are declared.)
 const PARAM_ORIGIN_CHAIN = 64;
 const REDUCE_METHODS = new Set(["reduce", "reduceRight"]);
 // Array methods that hand back the array they were called on.
 const RETURNS_RECEIVER = new Set(["sort", "reverse", "fill", "copyWithin"]);
 // Array methods that make a new array of the receiver's elements
-// (`COPY_METHODS`) or of values made from them (issue #101): changing that
-// array changes no parameter, changing one of its elements may.
-const NEW_ARRAY_METHODS = new Set([...COPY_METHODS, "map", "flat", "flatMap"]);
+// (`COPY_METHODS`, and what `splice` takes out) or of values made from them
+// (issue #101): changing that array changes no parameter, changing one of
+// its elements may. (That `splice` changes its receiver is
+// `MUTATING_METHODS`' to say.)
+const NEW_ARRAY_METHODS = new Set([...COPY_METHODS, "splice", "map", "flat", "flatMap"]);
 
 /** Whether a method call makes a new array (`NEW_ARRAY_METHODS` of a
  * receiver the checker types as an array, `arrayTyped`). */
 function arrayCopy(call) {
   const method = bare(call.expression);
-  if (!NEW_ARRAY_METHODS.has(method.name.text)) return false;
+  if (!NEW_ARRAY_METHODS.has(method.name.text) || replacedArrayMethod(method.name.text)) return false;
   try {
     return arrayTyped(checker.getNonNullableType(checker.getTypeAtLocation(method.expression)), 0);
   } catch (err) {
     if (err instanceof RangeError) return false;
     throw err;
   }
+}
+
+/** The expressions an element of the new array `call` makes (`arrayCopy`
+ * asked first) may be a part of: its receiver, but for a `map` or `flatMap`
+ * of an array of primitives what the callback written there hands back
+ * (`ks.map((k) => m[k])`, `names.map((k) => [k, []])`, issue #124). With
+ * the receiver as well when that is not all followed (`ks.map((k) =>
+ * lookup(m, k))`, PR #133's review): the function is then left out, by the
+ * wrong name. */
+const copySourcesMemo = new Map();
+function copySources(call) {
+  let sources = copySourcesMemo.get(call);
+  if (sources) return sources;
+  const method = bare(call.expression);
+  sources = [method.expression];
+  const fn = call.arguments.length > 0 ? bare(call.arguments[0]) : undefined;
+  if (fn && isFunctionLike(fn) && RESULT_FROM_CALLBACK.has(method.name.text) && primitiveElements(method.expression)) {
+    const returned = returnedExpressions(fn);
+    sources = !fn.asteriskToken && returned.every(followedToParameters) ? returned : [...sources, ...returned];
+  }
+  copySourcesMemo.set(call, sources);
+  return sources;
+}
+
+/** Whether all `value` may hold is new, a primitive, or a part of a
+ * parameter of the function that `rootsIn` finds. Yes only for what is
+ * listed here: not what a function returns, a local or a callback's own
+ * parameter holds, an accessor or a method of a literal hands back, or an
+ * argument brings in (`argumentsStayOut`). */
+function followedToParameters(value) {
+  const stack = [value];
+  while (stack.length > 0) {
+    const e = bare(stack.pop());
+    const sides = eitherSide(e);
+    if (sides) {
+      stack.push(...sides);
+    } else if (ts.isArrayLiteralExpression(e) || ts.isObjectLiteralExpression(e)) {
+      if (e.properties?.some((m) => ts.isMethodDeclaration(m) || ts.isAccessor(m))) return false;
+      for (const [v] of literalValues(e)) stack.push(v);
+    } else if (primitiveValue(e)) {
+      continue;
+    } else if (copiedElements(e)) {
+      // `Array.from(x, f)` holds what `f` returns.
+      if (ts.isCallExpression(e) && globalCallee(e.expression) === "Array.from" && e.arguments.length > 1) return false;
+      for (const x of copiedElements(e)) stack.push(ts.isSpreadElement(x) ? x.expression : x);
+    } else if (ts.isPropertyAccessExpression(e) || ts.isElementAccessExpression(e)) {
+      stack.push(e.expression);
+    } else if (ts.isCallExpression(e) && ts.isPropertyAccessExpression(bare(e.expression))) {
+      const sources = arrayCopy(e) ? copySources(e) : [bare(e.expression).expression];
+      if (!argumentsStayOut(e, sources)) return false;
+      for (const x of sources) stack.push(x);
+    } else if (!ts.isIdentifier(e) || !ownParameter(e)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** Whether a name is a parameter of a function facts are made for, not of
+ * a callback in it: what a callback is called with is not known here. */
+function ownParameter(identifier) {
+  const k = kindOf(identifier);
+  return k.kind === "param" && functionIds.has(k.decl.parent);
+}
+
+/** Whether the result of a method call holds nothing its arguments bring
+ * in, given where its elements come from (`copySources`): each argument
+ * is a primitive, or a callback that a standard method only asks about the
+ * elements (`filter`, `sort`), or one whose results are all followed. A
+ * callback given new objects to hold things in (`[[]].filter((o) =>
+ * o.push(m[k]))`) is none of these. */
+function argumentsStayOut(call, sources) {
+  const { expression: receiver, name } = bare(call.expression);
+  return call.arguments.every((argument) => {
+    const x = bare(argument);
+    if (!isFunctionLike(x)) return primitiveValue(x);
+    if (RESULT_FROM_CALLBACK.has(name.text)) return !sources.includes(receiver);
+    if (!CALLBACK_METHODS.has(name.text)) return false;
+    let root = bare(receiver);
+    while (ts.isPropertyAccessExpression(root) || ts.isElementAccessExpression(root) || ts.isCallExpression(root)) {
+      root = bare(root.expression);
+    }
+    return (ts.isIdentifier(root) && ownParameter(root)) || primitiveElements(receiver);
+  });
+}
+
+/** Whether an array (`arrayCopy` asked first) holds only primitives. */
+function primitiveElements(e) {
+  let type;
+  try {
+    type = checker.getNonNullableType(checker.getTypeAtLocation(e));
+  } catch (err) {
+    if (err instanceof RangeError) return false;
+    throw err;
+  }
+  return (type.isUnion() ? type.types : [type]).every((t) => (checker.isArrayType(t) || checker.isTupleType(t))
+    && checker.getTypeArguments(t).every((x) => (x.isUnion() ? x.types : [x]).every((y) => (y.flags & PRIMITIVE_TYPES) !== 0)));
 }
 
 /** Whether every member of a type is an array, a readonly array or a
@@ -1965,15 +2573,46 @@ function arrayTyped(type, depth) {
 // `null`, `undefined`), never an object a write could change (Momus's
 // note 1 on PR #105).
 const EITHER_SIDE = new Set([ts.SyntaxKind.QuestionQuestionToken, ts.SyntaxKind.BarBarToken]);
+// Standard functions whose result is a new array of their first argument's
+// elements or values (issue #124).
+const ELEMENT_COPIES = new Set(["Array.from", "Object.values", "Object.entries", "Object.fromEntries"]);
+// Those that put every argument, or its elements, in what they hand back.
+const HOLDING_CALLS = new Set(["Array.of", "Object.assign"]);
+const HOLDING_CLASSES = new Set(["Array", "Map", "Set", "WeakMap"]);
+// Those that take what they hold in `[key, value]` pairs.
+const PAIR_CALLS = new Set(["Map", "WeakMap", "Object.fromEntries"]);
+// Assignments after which the left may be the right's value.
+const VALUE_ASSIGNMENTS = new Set([ts.SyntaxKind.EqualsToken, ts.SyntaxKind.QuestionQuestionEqualsToken,
+  ts.SyntaxKind.BarBarEqualsToken, ts.SyntaxKind.AmpersandAmpersandEqualsToken]);
 
 /** What an expression's result may be when it is one of its parts (issue
- * #101): both sides of `??` and `||`, the right of `&&`, both branches of
- * `?:` (not its condition, which is only tested). */
+ * #101): both sides of `??` and `||`, the right of `&&` and of a comma
+ * (issue #107: `(0, a)[0].n = 1`, `const c = (0, a)`), both branches of
+ * `?:` (not its condition, which is only tested). An assignment (`b = (c =
+ * a)`, issue #124) is the local it assigns, which holds the value and is
+ * followed from there, or else its right. */
 function eitherSide(e) {
+  if (isAssignment(e) && VALUE_ASSIGNMENTS.has(e.operatorToken.kind)) {
+    const name = bare(e.left);
+    const k = ts.isIdentifier(name) ? kindOf(name) : undefined;
+    if (k && (k.kind === "local" || k.kind === "param") && k.decl) return [e.left];
+    return e.operatorToken.kind === ts.SyntaxKind.EqualsToken ? [e.right] : [e.left, e.right];
+  }
   if (ts.isBinaryExpression(e) && EITHER_SIDE.has(e.operatorToken.kind)) return [e.left, e.right];
-  if (ts.isBinaryExpression(e) && e.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken) return [e.right];
+  if (ts.isBinaryExpression(e) && (e.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken
+    || e.operatorToken.kind === ts.SyntaxKind.CommaToken)) return [e.right];
   if (ts.isConditionalExpression(e)) return [e.whenTrue, e.whenFalse];
   return undefined;
+}
+
+/** Whether a declaration is a member of the standard library's `Array` or
+ * `ReadonlyArray`: not one the project or a package adds to them (`declare
+ * global { interface Array<T> { tap(): T[] } }`, in a `.ts` or a `.d.ts`
+ * file), nor one of `Object`. */
+function standardArrayMember(decl) {
+  const owner = decl.parent;
+  return ts.isInterfaceDeclaration(owner) && (owner.name.text === "Array" || owner.name.text === "ReadonlyArray")
+    && isLibFile(decl.getSourceFile());
 }
 
 /** Whether a method call makes a new value that shares nothing with what
@@ -1982,32 +2621,150 @@ function eitherSide(e) {
  * the checker types as primitives or an array of them (`weights.map(..)`,
  * `a.slice()` of numbers). Changing such a result changes no parameter
  * (the corpus's `modelPayload`, `distributeByWeight`). A project method
- * (`box.rows()`) is followed: it may hand back what it holds. */
+ * (`box.rows()`) is followed: it may hand back what it holds, also one an
+ * array inherits (`Object.prototype.tap = function () { return this; }`,
+ * `a.tap()`, issue #124): only a method the standard library declares on
+ * the array itself, which hides one of that name further up, is fresh. A
+ * `reduce` of an array of arrays or objects may hand back one of them
+ * (`rows.reduce((x, y) => (x.length > y.length ? x : y))`). */
 function freshStandardResult(call) {
   const method = bare(call.expression);
+  const whole = declaredType(method.expression);
+  if (whole && (whole.flags & ts.TypeFlags.Object) !== 0 && !checker.isArrayType(whole)) return false;
   if (primitiveTyped(method.expression)) return true;
-  if (RETURNS_RECEIVER.has(method.name.text)) return false;
+  if (RETURNS_RECEIVER.has(method.name.text) || replacedArrayMethod(method.name.text)) return false;
   let receiver;
   let result;
+  let declared;
   try {
     receiver = checker.getTypeAtLocation(method.expression);
     result = checker.getTypeAtLocation(call);
+    declared = checker.getSymbolAtLocation(method.name)?.declarations;
   } catch (err) {
     if (err instanceof RangeError) return false;
     throw err;
   }
-  if (!checker.isArrayType(receiver)) return false;
+  if (!checker.isArrayType(receiver) || !declared?.some(standardArrayMember)) return false;
   const primitives = (t) => (t.isUnion() ? t.types : [t]).every((y) => (y.flags & PRIMITIVE_TYPES) !== 0);
   if (primitives(result)) return true;
+  if (REDUCE_METHODS.has(method.name.text) && !primitives(checker.getTypeArguments(receiver)[0])) return false;
   return checker.isArrayType(result) && primitives(checker.getTypeArguments(result)[0]);
+}
+
+/** What the calls of a function written inside another one hand its
+ * parameters (issue #124: `const walk = (n, out) => { out.push(n); .. };
+ * walk(2, a)`), as `(parameter, level) => [expression, level][]` for a
+ * parameter written at `level`. Its calls are those of the function itself
+ * (`((b) => ..)(a)`), of its own name and of the local it is bound or
+ * assigned to, also through `.call`; handed to a method, inline or by name
+ * (`a.forEach(add)`), it gets parts of what the method was called on. The
+ * calls of a name are read once, and each argument is handed out once per
+ * level, however many functions and parameters the name stands for. */
+function innerCalls(localUses) {
+  // `at`: position -> what the parameter there gets, no position left out;
+  // `open`: position -> what any parameter from there on may get; `handed`:
+  // what the callback of a method gets, for a rest parameter counted whole.
+  // `items` as [expression, level], no level for the written parameter's
+  // own. `restFrom`: from there on a rest parameter has been handed `at`.
+  const put = (parts, i, item) => {
+    if (!parts.has(i)) parts.set(i, { items: [], taken: -1 });
+    parts.get(i).items.push(item);
+  };
+  const callsAt = (uses) => {
+    const at = new Map();
+    const open = new Map();
+    const handed = { items: [], taken: -1 };
+    // `skip`: the arguments before the function's own (`this` in `.call`).
+    const called = (args, skip) => {
+      let spread;
+      args.forEach((arg, i) => {
+        if (ts.isSpreadElement(arg)) spread ??= Math.max(0, i - skip);
+        const item = ts.isSpreadElement(arg) ? [arg.expression, 1] : [arg];
+        if (spread !== undefined) put(open, spread, item);
+        else if (i >= skip) put(at, i - skip, item);
+      });
+    };
+    for (const use of uses) {
+      const e = wrapped(use);
+      const p = e.parent;
+      if (ts.isPropertyAccessExpression(p) && p.expression === e && p.name.text === "call"
+        && ts.isCallExpression(p.parent) && p.parent.expression === p) {
+        called(p.parent.arguments, 1);
+      } else if (ts.isCallExpression(p) && p.expression === e) {
+        called(p.arguments, 0);
+      } else if (ts.isCallExpression(p) && ts.isPropertyAccessExpression(bare(p.expression))) {
+        const method = bare(p.expression);
+        // A reduce callback's accumulator starts as the initial value, or
+        // as the first element when there is none.
+        const start = REDUCE_METHODS.has(method.name.text) ? p.arguments[1] : undefined;
+        if (start) put(at, 0, [start]);
+        put(open, start ? 1 : 0, [method.expression, 1]);
+        if (start) handed.items.push([start]);
+        handed.items.push([method.expression, 1]);
+      }
+    }
+    return { at, open, handed, restFrom: at.size };
+  };
+  const byName = new Map();
+  const byFunction = new Map();
+  const callsOf = (fn) => {
+    let calls = byFunction.get(fn);
+    if (calls) return calls;
+    byFunction.set(fn, (calls = [callsAt([fn])]));
+    const names = (ts.isFunctionDeclaration(fn) || ts.isFunctionExpression(fn)) && fn.name ? [fn.name] : [];
+    const e = wrapped(fn);
+    const p = e.parent;
+    if (ts.isVariableDeclaration(p)) names.push(p.name);
+    if (ts.isBinaryExpression(p) && p.operatorToken.kind === ts.SyntaxKind.EqualsToken) names.push(bare(p.left));
+    for (const name of names) {
+      const decl = ts.isIdentifier(name) ? kindOf(name).decl : undefined;
+      if (!decl) continue;
+      if (!byName.has(decl)) byName.set(decl, callsAt(localUses.get(decl) ?? []));
+      calls.push(byName.get(decl));
+    }
+    return calls;
+  };
+  return (parameter, level) => {
+    const fn = parameter.parent;
+    const rest = parameter.dotDotDotToken !== undefined;
+    const found = [];
+    // TypeScript's `this` parameter takes no argument.
+    const [head] = fn.parameters;
+    const i = fn.parameters.indexOf(parameter) - (ts.isIdentifier(head.name) && head.name.text === "this" ? 1 : 0);
+    const take = (part) => {
+      if (!part || part.taken >= level) return;
+      part.taken = level;
+      for (const [e, l] of part.items) found.push([e, l ?? level]);
+    };
+    if (parameter.initializer) found.push([parameter.initializer, level]);
+    for (const calls of callsOf(fn)) {
+      // A rest array is the call's own: called here, only its elements are
+      // arguments. The callback of a method counts it whole, since an
+      // element may leave it in a way no chain is followed through
+      // (`(...xs: any) => { xs.shift().push(1); }`).
+      if (rest && level === 0) {
+        take(calls.handed);
+        continue;
+      }
+      if (rest) {
+        for (let j = i; j < calls.restFrom; j += 1) take(calls.at.get(j));
+        calls.restFrom = Math.min(calls.restFrom, i);
+      } else {
+        take(calls.at.get(i));
+      }
+      for (const [j, part] of calls.open) if (rest || j <= i) take(part);
+    }
+    return found;
+  };
 }
 
 /** The parameters of `node` changed through another name (issue #99,
  * Momus on PR #100's second review): a written local or loop variable
  * that holds (a part of) one (`const b = a; b.push(1)`, `for (const r of a)
  * r.n = 1`), a written parameter of a callback handed to a method of one
- * (`a.reduce((s, x) => { x.n = 0; ... })`), a written destructured
- * parameter (`({ rows }) => rows.push(1)`), or `arguments`. A function
+ * (`a.reduce((s, x) => { x.n = 0; ... })`), a written parameter of an
+ * inner function called with one (`innerCalls`, issue #124), a written
+ * destructured parameter (`({ rows }) => rows.push(1)`), or `arguments`. A function
  * that changes its argument is left out (`mutates_args`), and so is one
  * that hands it module state. Either side of `??` and `||`, the right of
  * `&&` and either branch of `?:` may be the value (issue #101, `const elem
@@ -2016,7 +2773,7 @@ function freshStandardResult(call) {
  * (`xs.push(1)`, `xs.sort()`, `xs[0] = v`) changes no parameter, changing
  * an element of it (`xs[0].n = 1`, `for (const r of xs) r.n = 1`) does
  * (issue #101, the corpus's `featuredPicks`). */
-function paramsChangedThroughOtherNames(node, params, localWrites, builtins) {
+function paramsChangedThroughOtherNames(node, params, localWrites, localUses, assignedValues, builtins) {
   const names = new Set();
   if (builtins.has("arguments")) names.add("arguments");
   const nameOf = (parameter) => params[node.parameters.indexOf(parameter)]?.name;
@@ -2040,16 +2797,20 @@ function paramsChangedThroughOtherNames(node, params, localWrites, builtins) {
       } else if (ts.isNonNullExpression(x) || ts.isParenthesizedExpression(x) || ts.isAsExpression(x)
         || ts.isSatisfiesExpression(x) || ts.isTypeAssertionExpression(x)) {
         stack.push([x.expression, l]);
+      } else if (copiedElements(x)) {
+        if (l > 0) for (const a of copiedElements(x)) stack.push([ts.isSpreadElement(a) ? a.expression : a, 1]);
       } else if (ts.isCallExpression(x) && ts.isPropertyAccessExpression(bare(x.expression))) {
         const method = bare(x.expression);
         if (freshStandardResult(x)) continue;
         if (arrayCopy(x)) {
-          if (l > 0) stack.push([method.expression, l]);
+          if (l > 0) for (const from of copySources(x)) stack.push([from, 1]);
         } else {
           stack.push([method.expression, RETURNS_RECEIVER.has(method.name.text) ? l : 1]);
         }
       } else if (eitherSide(x)) {
         for (const side of eitherSide(x)) stack.push([side, l]);
+      } else if (ts.isArrayLiteralExpression(x) || ts.isObjectLiteralExpression(x)) {
+        if (l > 0) for (const [v] of literalValues(x)) stack.push([v, 1]);
       } else if (ts.isIdentifier(x)) {
         const k = kindOf(x);
         if ((k.kind === "local" || k.kind === "param") && k.decl) found.push([k.decl, l]);
@@ -2057,55 +2818,66 @@ function paramsChangedThroughOtherNames(node, params, localWrites, builtins) {
     }
     return found;
   };
-  // What a declaration at `level` holds a part of: the name of a parameter
-  // of `node`, or the expression its value came from with the level there
-  // (a destructured name, a loop variable and a callback parameter are
-  // parts of it).
-  const sourceOf = (d, level) => {
+  const handed = innerCalls(localUses);
+  // What a declaration at `level` holds a part of: the names of `node`'s
+  // parameters, and the expressions its value may come from with the level
+  // there (a destructured name, a loop variable and a callback parameter
+  // are parts of it).
+  const sourcesOf = (d, level) => {
+    const found = [];
     let decl = d;
     let l = level;
     while (decl && (ts.isBindingElement(decl) || ts.isObjectBindingPattern(decl) || ts.isArrayBindingPattern(decl))) {
-      if (ts.isBindingElement(decl)) l = 1;
+      if (ts.isBindingElement(decl)) {
+        if (decl.initializer) found.push([decl.initializer, l]);
+        l = 1;
+      }
       decl = decl.parent;
     }
-    if (!decl) return undefined;
-    if (ts.isParameter(decl)) {
-      if (decl.parent === node) return nameOf(decl);
-      const fn = decl.parent;
-      const call = fn?.parent;
-      if (call && ts.isCallExpression(call) && call.arguments.includes(fn)
-        && ts.isPropertyAccessExpression(bare(call.expression))) {
-        const method = bare(call.expression);
-        // A reduce callback's accumulator starts as the initial value, or
-        // as the first element when there is none.
-        if (REDUCE_METHODS.has(method.name.text) && fn.parameters[0] === decl && call.arguments.length > 1) {
-          return [call.arguments[1], l];
-        }
-        return [method.expression, 1];
+    // What it was assigned later (`let b; b = a`, `[b] = a`, `for (b of
+    // a)`, issue #124). Each slot is handed out once per level, whatever
+    // number of names a pattern has.
+    for (const [first, whole] of assignedValues.get(d) ?? []) {
+      let at = whole ? level : 1;
+      for (let slot = first; slot && slot.taken < at; slot = slot.up) {
+        slot.taken = at;
+        if (slot.from) found.push([slot.from, at]);
+        at = 1;
       }
-      return undefined;
     }
-    if (ts.isVariableDeclaration(decl)) {
+    if (!decl) return found;
+    if (ts.isParameter(decl)) {
+      if (decl.parent === node) found.push(nameOf(decl));
+      else for (const source of handed(decl, l)) found.push(source);
+    } else if (ts.isVariableDeclaration(decl)) {
       const statement = decl.parent?.parent;
       if (statement && ts.isForOfStatement(statement) && statement.initializer === decl.parent) {
-        return [statement.expression, 1];
+        found.push([statement.expression, 1]);
+      } else if (decl.initializer) {
+        found.push([decl.initializer, l]);
       }
-      return decl.initializer ? [decl.initializer, l] : undefined;
     }
-    return undefined;
+    return found;
   };
   // From every written declaration at once, nearest first: each
-  // declaration at most once per level, at most PARAM_ORIGIN_DEPTH locals
-  // away.
+  // declaration at most once per level, which ends the walk. (It used to
+  // end 8 locals away and drop what was left without a word: a parameter
+  // changed through 9 names was none, issue #124.) A declaration outside
+  // the function holds none of its parameters: a chain of them is not
+  // walked again for every function that writes its end.
+  const sf = node.getSourceFile();
+  const outside = (d) => d.pos < node.pos || d.end > node.end || d.getSourceFile() !== sf;
   const levelOf = new Map(localWrites);
   let frontier = new Set(localWrites.keys());
-  for (let depth = 0; depth <= PARAM_ORIGIN_DEPTH && frontier.size > 0; depth++) {
+  while (frontier.size > 0) {
     const next = new Set();
     for (const decl of frontier) {
-      const source = sourceOf(decl, levelOf.get(decl));
-      if (typeof source === "string") {
-        names.add(source);
-      } else if (source) {
+      if (outside(decl)) continue;
+      for (const source of sourcesOf(decl, levelOf.get(decl))) {
+        if (typeof source === "string") {
+          names.add(source);
+          continue;
+        }
         for (const [d, l] of rootsIn(source[0], source[1])) {
           if ((levelOf.get(d) ?? -1) < l) {
             levelOf.set(d, l);
@@ -2117,6 +2889,119 @@ function paramsChangedThroughOtherNames(node, params, localWrites, builtins) {
     frontier = next;
   }
   return names;
+}
+
+/** The values an array or object literal holds that a write may reach
+ * (issue #124: `walk({ out: a })`, `for (const c of [a.x, a.y]) c.n = 1`,
+ * `[...a][0].n = 1`), each with whether it is spread, so that the literal
+ * holds its parts: not what the checker types as primitives. It is
+ * asked about neither a literal nor an expression with sides, only about
+ * the sides: for one inside n others it reads the n around it, again for
+ * each of them. */
+function literalValues(literal) {
+  const stack = [];
+  for (const x of ts.isArrayLiteralExpression(literal) ? literal.elements : literal.properties) {
+    if (ts.isSpreadElement(x) || ts.isSpreadAssignment(x)) stack.push([x.expression, true]);
+    else if (ts.isPropertyAssignment(x)) stack.push([x.initializer, false]);
+    else if (ts.isShorthandPropertyAssignment(x)) stack.push([x.name, false]);
+    else if (ts.isExpression(x) && !ts.isOmittedExpression(x)) stack.push([x, false]);
+  }
+  const found = [];
+  while (stack.length > 0) {
+    const [value, spread] = stack.pop();
+    const e = bare(value);
+    const sides = eitherSide(e);
+    if (sides) for (const side of sides) stack.push([side, spread]);
+    else if (ts.isArrayLiteralExpression(e) || ts.isObjectLiteralExpression(e) || !primitiveValue(e)) found.push([e, spread]);
+  }
+  return found;
+}
+
+/** Whether a value put in a literal is a primitive by its type, the declared
+ * one where there is one. A member of another literal is not asked about:
+ * that reads the literal again. */
+function primitiveValue(e) {
+  let root = e;
+  while (ts.isPropertyAccessExpression(root) || ts.isElementAccessExpression(root)) root = bare(root.expression);
+  if (ts.isArrayLiteralExpression(root) || ts.isObjectLiteralExpression(root)) return false;
+  const type = declaredType(e);
+  return type ? primitiveType(type) : primitiveTyped(e);
+}
+function primitiveType(type) {
+  return (type.isUnion() ? type.types : [type]).every((x) => (x.flags & PRIMITIVE_TYPES) !== 0);
+}
+/** The type a name, its members and what its methods give (`s`, `s.row`,
+ * `s.rows[0]`, `s.at(0)`) are declared with, from the type written in an
+ * assertion on the way (`(s as T).row`); none for any other expression. The
+ * type one has at its place is worked out from every statement before it
+ * (16,000 locals each holding one `let` took 10 seconds, PR #133's review).
+ * A guard may have added members since (`"row" in c`, one arm of a union),
+ * so `c[k]` counts as a primitive only when `k` names declared members
+ * alone, and is `any` otherwise. */
+function declaredType(e) {
+  const steps = [];
+  let root = e;
+  for (;;) {
+    if (ts.isPropertyAccessExpression(root) || ts.isElementAccessExpression(root) || ts.isCallExpression(root)) steps.push(root);
+    else if (bare(root) === root || (assertedType(root) && !ts.isConstTypeReference(assertedType(root)))) break;
+    root = root.expression;
+  }
+  try {
+    const name = ts.isIdentifier(root) ? symbolAt(root) : undefined;
+    let type = assertedType(root) ? checker.getTypeFromTypeNode(assertedType(root)) : name && checker.getTypeOfSymbol(name);
+    while (type && steps.length > 0 && (type.flags & ts.TypeFlags.Any) === 0) {
+      const step = steps.pop();
+      const owner = checker.getNonNullableType(type);
+      if (ts.isCallExpression(step)) {
+        const signatures = checker.getSignaturesOfType(owner, ts.SignatureKind.Call);
+        type = signatures.length === 1 && !signatures[0].typeParameters
+          ? checker.getReturnTypeOfSignature(signatures[0]) : undefined;
+      } else {
+        type = memberType(owner, keyOf(step));
+        if (type && keyOf(step) === undefined && primitiveType(type) && !keysDeclared(owner, step.argumentExpression)) {
+          type = checker.getAnyType();
+        }
+      }
+    }
+    return type;
+  } catch (err) {
+    if (err instanceof RangeError) return undefined;
+    throw err;
+  }
+}
+function assertedType(e) {
+  return ts.isAsExpression(e) || ts.isTypeAssertionExpression(e) ? e.type : undefined;
+}
+/** Whether every key `argument` may be is one `owner` declares, so no guard
+ * makes `owner[argument]` read a member the declared type leaves out: in one
+ * arm of a union `e[k]` may read what the arms do not share. An index
+ * signature covers any key; a type parameter may hold more than it says. */
+function keysDeclared(owner, argument) {
+  if ((owner.flags & PRIMITIVE_TYPES) !== 0 || checker.isArrayType(owner) || checker.isTupleType(owner)) return true;
+  if ((owner.isIntersection() ? owner.types : [owner]).some((t) => (t.flags & ts.TypeFlags.Instantiable) !== 0)) return false;
+  if (checker.getIndexInfosOfType(owner).length > 0) return true;
+  const key = declaredType(argument);
+  return key !== undefined && (key.isUnion() ? key.types : [key]).every((t) =>
+    (t.isStringLiteral() || t.isNumberLiteral()) && checker.getPropertyOfType(owner, String(t.value)) !== undefined);
+}
+/** The type a member is declared with. A key that is not written out
+ * (`c[k]`) may read any named member besides what the index signatures give,
+ * so `{ [k: string]: string } & { row: Row }` gives `any` for it: judged by
+ * the signature alone, the `Row` counted as a string (PR #133's third
+ * review). */
+function memberType(owner, key) {
+  const member = key === undefined ? undefined : checker.getPropertyOfType(owner, String(key));
+  if (member) return checker.getTypeOfSymbol(member);
+  if (key === undefined && membersOfAnyKey.has(owner)) return membersOfAnyKey.get(owner);
+  const held = new Set(checker.getIndexInfosOfType(owner)
+    .filter((info) => typeof key !== "string" || (info.keyType.flags & ts.TypeFlags.Number) === 0).map((info) => info.type));
+  if (key === undefined && !checker.isArrayType(owner) && !checker.isTupleType(owner) && (owner.flags & PRIMITIVE_TYPES) === 0) {
+    for (const p of checker.getPropertiesOfType(owner)) held.add(checker.getTypeOfSymbol(p));
+  }
+  const types = [...held];
+  const type = types.length < 2 || types.every(primitiveType) ? types[0] : checker.getAnyType();
+  if (key === undefined) membersOfAnyKey.set(owner, type);
+  return type;
 }
 
 /** Where V8's coverage starts a function: its `function` (or `async`)
@@ -2186,6 +3071,8 @@ function topLevelWrites(sf, into) {
     const k = kindOf(r);
     if (k.kind === "state") into.add(k.id);
   };
+  const patternDefaults = new Set();
+  const noteAssigned = (target) => assignedTargets(target, undefined, true, patternDefaults, note);
   // A project function's changes are its own facts. Any other function at
   // module level may run later and is not followed as a function: an
   // `export default` arrow or anonymous function, an object literal's
@@ -2207,8 +3094,10 @@ function topLevelWrites(sf, into) {
       }
       return;
     }
-    if (ts.isBinaryExpression(n) && n.operatorToken.kind >= ts.SyntaxKind.FirstAssignment
-      && n.operatorToken.kind <= ts.SyntaxKind.LastAssignment) note(n.left);
+    if (isAssignment(n) && !patternDefaults.has(n)) noteAssigned(n.left);
+    if ((ts.isForInStatement(n) || ts.isForOfStatement(n)) && !ts.isVariableDeclarationList(n.initializer)) {
+      noteAssigned(n.initializer);
+    }
     if ((ts.isPrefixUnaryExpression(n) || ts.isPostfixUnaryExpression(n))
       && (n.operator === ts.SyntaxKind.PlusPlusToken || n.operator === ts.SyntaxKind.MinusMinusToken)) note(n.operand);
     if (ts.isDeleteExpression(n)) note(n.expression);
@@ -2294,6 +3183,7 @@ for (const sf of program.getSourceFiles()) {
 }
 // After the module-level walk, which adds the namespaces it hands on.
 wholesaleStates(changed);
+changedHolders(changed);
 for (const f of out) f.reads_changing_state = f.reads_state.filter((s) => changed.has(s));
 out.sort((a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : a.line - b.line));
 
@@ -2303,6 +3193,10 @@ process.stdout.write(JSON.stringify({
     modules: files,
     runs_at_import: runsAt,
     functions: out,
+    // Python's table of what class bodies hold (`Facts::class_values` in
+    // src/partial/mod.rs): nothing is judged by it here, but facts without
+    // it are refused.
+    class_values: {},
     errors,
   },
   node: process.versions.node,

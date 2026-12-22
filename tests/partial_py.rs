@@ -1177,11 +1177,12 @@ fn suggest_counts_effects_behind_module_names_passed_values_and_class_bodies() {
             .collect()
     };
     let values = |id: &str| -> Vec<String> {
-        function(id)
-            .class_values
-            .iter()
-            .map(|(_, c)| c.clone())
-            .collect()
+        let Some(class) = &function(id).class_values else {
+            return Vec::new();
+        };
+        let found = &facts.class_values[class];
+        assert_eq!(found.count, found.first.len(), "{id}: {found:?}");
+        found.first.iter().map(|(_, c)| c.clone()).collect()
     };
     for (id, callee) in [
         ("B3.rsplit", "self.EMIT"),
@@ -1246,6 +1247,787 @@ fn suggest_counts_effects_behind_module_names_passed_values_and_class_bodies() {
     for id in ["R1.strip", "R2.lower"] {
         let e = entry(&report, &format!("m10.py:{id}"));
         assert!(!codes(e).contains(&"dynamic".to_string()), "{id}: {e}");
+    }
+}
+
+/// For each method name in `names`, a function of `module` calling it on
+/// an unhinted parameter in a branch the case does not take
+/// (`q_strip(t, k, rare)`), and a script passing each of them the object
+/// `make` makes.
+fn rare_callers(module: &str, names: &[&str], make: &str) -> (String, String) {
+    let mut callers = String::new();
+    let mut main = format!(
+        "import sys\n\nimport {module}\n\nif __name__ == \"__main__\":\n    rare = len(sys.argv) > 1\n    c = {module}.{make}\n"
+    );
+    for name in names {
+        callers.push_str(&format!(
+            "\n\ndef q_{name}(t, k: int, rare: bool) -> int:\n    if rare:\n        return t.{name}(k)\n    return k\n"
+        ));
+        main.push_str(&format!("    print({module}.q_{name}(c, 2, rare))\n"));
+    }
+    (callers, main)
+}
+
+/// Issue #108: what a builtin that calls its arguments is handed counts
+/// also when the code calls that builtin by another name (an import's `as`,
+/// also in a function and through a project module; a module-level name
+/// holding it, or one of two), when a `*` or `**` argument may hold it (a
+/// literal's items and a local dict's values included) and when it is
+/// `operator.call`; an outside function under the name of such a builtin
+/// is read as one, as before. Each method of `Loud` hands `print` so, and a function
+/// calling it by a builtin's method name on a branch the case never takes
+/// is left out. The same calls handed project functions, own methods and
+/// builtins stay (`Calm`), and so do a `*` argument past the callable, a
+/// `**` argument of a function that takes no callable by keyword and
+/// `iter` of one argument, which calls nothing it is handed.
+#[test]
+fn suggest_counts_what_a_renamed_builtin_or_a_spread_argument_is_handed() {
+    let loud = [
+        ("strip", "return fold(self.emit, [k])", "self.emit"),
+        (
+            "lstrip",
+            "return list(apply_each(self.emit, [k]))",
+            "self.emit",
+        ),
+        ("rstrip", "return list(APPLY(self.emit, [k]))", "self.emit"),
+        ("lower", "return list(CHAIN(self.emit, [k]))", "self.emit"),
+        (
+            "upper",
+            "return list(tools.USE(self.emit, [k]))",
+            "self.emit",
+        ),
+        ("title", "return far_fold(self.emit, [k])", "self.emit"),
+        ("format", "return tools.fold(self.emit, [k])", "self.emit"),
+        (
+            "split",
+            "from functools import reduce as inner\n        return inner(self.emit, [k])",
+            "self.emit",
+        ),
+        ("rsplit", "return EITHER([k], key=self.emit)", "self.emit"),
+        ("splitlines", "return EITHER(self.emit, [k])", "self.emit"),
+        (
+            "count",
+            "return sorted([k], **{\"key\": self.emit})",
+            "**{'key': self.emit}",
+        ),
+        (
+            "index",
+            "return list(map(*[self.emit, [k]]))",
+            "*[self.emit, [k]]",
+        ),
+        (
+            "find",
+            "opts = {\"key\": self.emit}\n        return max([k], **opts)",
+            "**opts",
+        ),
+        (
+            "rfind",
+            "return next(iter(*[self.emit, None]))",
+            "*[self.emit, None]",
+        ),
+        (
+            "center",
+            "return re.compile(\"a\").sub(*[self.emit, str(k)])",
+            "*[self.emit, str(k)]",
+        ),
+        ("ljust", "return operator.call(self.emit, k)", "self.emit"),
+        ("rjust", "return invoke(self.emit, k)", "self.emit"),
+        (
+            "expandtabs",
+            "return list(takewhile(self.emit, [k]))",
+            "self.emit",
+        ),
+    ];
+    let calm = [
+        (
+            "zfill",
+            "return fold(_add, [k, 1]) + far_fold(lambda a, b: a + b, [k, 1]) + next(iter(k))",
+        ),
+        (
+            "swapcase",
+            "return list(apply_each(self.rank, [k]))[0] + list(APPLY(_pure, [k]))[0] + list(CHAIN(int, [k]))[0]",
+        ),
+        (
+            "casefold",
+            "return operator.call(_pure, k) + list(map(_pure, *[[k]]))[0] + operator.add(k, 1)",
+        ),
+        (
+            "capitalize",
+            "return ORDER([k], key=_pure)[0] + max(*[k, 2]) + KEEP(k) + len(defaultdict(int, **{\"a\": k}))",
+        ),
+    ];
+    let mut text = String::from(concat!(
+        "import operator\nimport re\nfrom builtins import map as apply_each\nfrom collections import defaultdict\n",
+        "from dataclasses import dataclass\nfrom functools import reduce as fold\n",
+        "from itertools import compress as takewhile\nfrom operator import call as invoke\n\n",
+        "import tools\nfrom tools import fold as far_fold\n\n\n",
+        "def _pure(x):\n    return x\n\n\ndef _add(a, b):\n    return a + b\n\n\n",
+        "APPLY = map\nCHAIN = APPLY\nORDER = sorted\nKEEP = _pure\n",
+        "if len(\"ab\") > 1:\n    EITHER = filter\nelse:\n    EITHER = sorted\n\n\n",
+        "class Loud:\n    def __init__(self):\n        self.emit = print\n",
+    ));
+    for (name, body, _) in &loud {
+        text.push_str(&format!("\n    def {name}(self, k):\n        {body}\n"));
+    }
+    text.push_str("\n\n@dataclass\nclass Calm:\n    base: int\n\n    def rank(self, v):\n        return v + self.base\n");
+    for (name, body) in &calm {
+        text.push_str(&format!("\n    def {name}(self, k):\n        {body}\n"));
+    }
+    let names: Vec<&str> = loud
+        .iter()
+        .map(|(name, ..)| *name)
+        .chain(calm.iter().map(|(name, _)| *name))
+        .collect();
+    let (callers, main) = rare_callers("m11", &names, "Calm(1)");
+    text.push_str(&callers);
+    let dir = tempfile::tempdir().unwrap();
+    let sample = py_sample(
+        dir.path(),
+        "m11",
+        &[
+            ("m11.py", text.as_str()),
+            (
+                "tools.py",
+                "from functools import reduce as fold\n\nUSE = map\n",
+            ),
+            ("main.py", main.as_str()),
+        ],
+        &[("plain", "[]")],
+    );
+    let facts =
+        rustport::partial::read_facts(&sample.join("src")).unwrap_or_else(|e| panic!("{e:?}"));
+    let unknown = |id: &str| -> Vec<String> {
+        let found = facts.functions.iter().find(|f| f.id == id);
+        found
+            .unwrap_or_else(|| panic!("{id}"))
+            .unknown_calls
+            .iter()
+            .map(|(_, c)| c.clone())
+            .collect()
+    };
+    for (name, _, callee) in &loud {
+        assert_eq!(unknown(&format!("m11.py:Loud.{name}")), [*callee], "{name}");
+    }
+    for (name, _) in &calm {
+        let found = unknown(&format!("m11.py:Calm.{name}"));
+        assert!(found.is_empty(), "{name}: {found:?}");
+    }
+    let report = suggest(&sample, false, dir.path());
+    for (name, ..) in &loud {
+        let method = entry(&report, &format!("m11.py:Loud.{name}"));
+        assert!(codes(method).contains(&"dynamic".to_string()), "{method}");
+        let e = entry(&report, &format!("m11.py:q_{name}"));
+        assert_eq!(codes(e), ["method_calls"], "{name}: {e}");
+        assert!(details(e).contains(&format!(".{name}()")), "{name}: {e}");
+    }
+    for (name, _) in &calm {
+        let e = entry(&report, &format!("m11.py:q_{name}"));
+        assert!(codes(e).is_empty(), "{name}: {e}");
+    }
+}
+
+/// Issue #108: a method of a class whose object runs code when it is read
+/// or changed (`__getattribute__`, `__getattr__`, `__setattr__`,
+/// `__delattr__`: its own, a project base's or put on it from outside its
+/// body) or that a decorator but `dataclass` may have changed has effects
+/// not known, though its body only reads `self.base`; a function calling it
+/// by a builtin's method name on a branch the case never takes is left
+/// out, and the reason names the hook or decorator. Dataclasses by any
+/// spelling of the import, other special methods and another method put on
+/// the class from outside stay.
+#[test]
+fn suggest_counts_code_that_runs_when_an_object_is_touched() {
+    let head = concat!(
+        "import dataclasses\nimport functools\nfrom dataclasses import dataclass\nfrom dataclasses import dataclass as dc\n\n\n",
+        "def traced(cls):\n    return cls\n\n\ndef spy(self, *args):\n    print(args)\n    return 1\n",
+    );
+    // The class (decorators, name and bases), the method put in it, its
+    // hook, code after it, and what the reason names.
+    let hook = |name: &str| format!("    def {name}(self, *args):\n        print(args)\n\n");
+    let loud = [
+        (
+            "@dataclass\nclass Read",
+            "strip",
+            hook("__getattribute__"),
+            "",
+            "Read.__getattribute__",
+        ),
+        (
+            "@dataclass\nclass Missing",
+            "lstrip",
+            hook("__getattr__"),
+            "",
+            "Missing.__getattr__",
+        ),
+        (
+            "@dataclass\nclass Stored",
+            "rstrip",
+            hook("__setattr__"),
+            "",
+            "Stored.__setattr__",
+        ),
+        (
+            "@dataclass\nclass Deleted",
+            "lower",
+            hook("__delattr__"),
+            "",
+            "Deleted.__delattr__",
+        ),
+        (
+            "@dataclass\nclass Under(Read)",
+            "upper",
+            String::new(),
+            "",
+            "Read.__getattribute__",
+        ),
+        (
+            "@traced\n@dataclass\nclass Traced",
+            "title",
+            String::new(),
+            "",
+            "Traced @traced",
+        ),
+        (
+            "class TracedUnder(Traced)",
+            "split",
+            String::new(),
+            "",
+            "Traced @traced",
+        ),
+        (
+            "@functools.lru_cache(maxsize=2)\n@dataclass\nclass Cached",
+            "count",
+            String::new(),
+            "",
+            "Cached @functools.lru_cache(maxsize=2)",
+        ),
+        (
+            "@dataclass\nclass Patched",
+            "index",
+            String::new(),
+            "\n\nPatched.__getattr__ = spy\n",
+            "Patched.__getattr__",
+        ),
+        (
+            "@dataclass\nclass Put",
+            "find",
+            String::new(),
+            "\n\nsetattr(Put, \"__setattr__\", spy)\n",
+            "Put.__setattr__",
+        ),
+    ];
+    let calm = [
+        ("@dataclass\nclass Plain", "zfill", "    LIMIT = 3\n\n"),
+        ("@dc(frozen=True)\nclass Frozen", "swapcase", ""),
+        (
+            "@dataclasses.dataclass(order=True)\nclass Ordered",
+            "casefold",
+            "    def __repr__(self):\n        return \"Ordered\"\n\n",
+        ),
+        ("class PlainUnder(Plain)", "capitalize", ""),
+    ];
+    let mut text = String::from(head);
+    let class = |head: &str, hook: &str, method: &str| {
+        format!(
+            "\n\n{head}:\n    base: int\n\n{hook}    def {method}(self, k):\n        return self.base + k\n"
+        )
+    };
+    for (head, method, hook, after, _) in &loud {
+        text.push_str(&class(head, hook, method));
+        text.push_str(after);
+    }
+    for (head, method, hook) in &calm {
+        text.push_str(&class(head, hook, method));
+    }
+    // Another method put on it from outside runs only when called.
+    text.push_str("\n\nPlain.extra = spy\n");
+    let names: Vec<&str> = loud
+        .iter()
+        .map(|(_, method, ..)| *method)
+        .chain(calm.iter().map(|(_, method, _)| *method))
+        .collect();
+    let (callers, main) = rare_callers("m12", &names, "Plain(1)");
+    text.push_str(&callers);
+    let dir = tempfile::tempdir().unwrap();
+    let sample = py_sample(
+        dir.path(),
+        "m12",
+        &[("m12.py", text.as_str()), ("main.py", main.as_str())],
+        &[("plain", "[]")],
+    );
+    let facts =
+        rustport::partial::read_facts(&sample.join("src")).unwrap_or_else(|e| panic!("{e:?}"));
+    let method_of = |name: &str| {
+        facts
+            .functions
+            .iter()
+            .find(|f| f.name == name && f.method)
+            .unwrap_or_else(|| panic!("{name}"))
+    };
+    let report = suggest(&sample, false, dir.path());
+    for (_, method, _, _, named) in &loud {
+        let f = method_of(method);
+        let values = &facts.class_values[f.class_values.as_deref().unwrap()];
+        assert_eq!(values.count, 1, "{method}: {values:?}");
+        let (line, name) = &values.first[0];
+        assert_eq!(*name, format!("m12.py:{named}"));
+        let e = entry(&report, &f.id);
+        assert!(codes(e).contains(&"dynamic".to_string()), "{e}");
+        assert!(
+            details(e).contains(&format!("m12.py:{named} ({line}행)")),
+            "{e}"
+        );
+        let e = entry(&report, &format!("m12.py:q_{method}"));
+        assert_eq!(codes(e), ["method_calls"], "{method}: {e}");
+        assert!(
+            details(e).contains(&format!(".{method}()")),
+            "{method}: {e}"
+        );
+    }
+    for (_, method, _) in &calm {
+        let f = method_of(method);
+        assert_eq!(f.class_values, None, "{f:?}");
+        let e = entry(&report, &format!("m12.py:q_{method}"));
+        assert!(codes(e).is_empty(), "{method}: {e}");
+    }
+}
+
+/// Review of PR #130: a name an import and its fallback both bind goes by
+/// every name they give it, since which one ran is not known: `try: from
+/// itertools import imap`, `except ImportError: imap = map` (also through
+/// another name, for `six.moves.map` and in a function's body) and two
+/// imports of one name (also through a project module). What it is handed
+/// then counts as `map`'s does. Project functions handed to the same
+/// names, and a function that calls nothing it is handed under its import
+/// or its fallback, stay.
+#[test]
+fn suggest_counts_every_name_an_import_and_its_fallback_give() {
+    let loud = [
+        ("strip", "return sum(imap(self.emit, [k]))"),
+        ("lstrip", "return fold(self.emit, [k])"),
+        ("rstrip", "return list(ifilter(self.emit, [k]))"),
+        ("lower", "return list(gmap(self.emit, [k]))"),
+        ("upper", "return far_fold(self.emit, [k])"),
+        ("title", "return compat.pick(self.emit, [k])"),
+        (
+            "format",
+            "try:\n            from itertools import imap as im\n        except ImportError:\n            im = map\n        return sum(im(self.emit, [k]))",
+        ),
+        (
+            "split",
+            "try:\n            from functools import reduce as inner\n        except ImportError:\n            from six_like import reduce_ as inner\n        return inner(self.emit, [k])",
+        ),
+    ];
+    let calm = [
+        ("zfill", "return sum(imap(_pure, [k]))"),
+        ("swapcase", "return loads(str(k))"),
+        (
+            "casefold",
+            "try:\n            from json import loads as read\n        except ImportError:\n            read = None\n        return read(str(k))",
+        ),
+    ];
+    let mut text = String::from(concat!(
+        "from dataclasses import dataclass\n\nimport compat\nfrom compat import fold as far_fold\n\n",
+        "try:\n    import six_like\nexcept ImportError:\n    six_like = None\n",
+        "try:\n    from itertools import imap\nexcept ImportError:\n    imap = map\n",
+        "try:\n    from functools import reduce as fold\nexcept ImportError:\n    from six_like import reduce_ as fold\n",
+        "KEEP = filter\n",
+        "try:\n    from itertools import ifilter_ as ifilter\nexcept ImportError:\n    ifilter = KEEP\n",
+        "try:\n    from functools import cache as gmap\nexcept ImportError:\n    gmap = six_like.moves.map\n",
+        "try:\n    from json import loads\nexcept ImportError:\n    loads = None\n\n\n",
+        "def _pure(x):\n    return x\n\n\n",
+        "class Loud:\n    def __init__(self):\n        self.emit = print\n",
+    ));
+    for (name, body) in &loud {
+        text.push_str(&format!("\n    def {name}(self, k):\n        {body}\n"));
+    }
+    text.push_str("\n\n@dataclass\nclass Calm:\n    base: int\n");
+    for (name, body) in &calm {
+        text.push_str(&format!("\n    def {name}(self, k):\n        {body}\n"));
+    }
+    let names: Vec<&str> = loud.iter().chain(&calm).map(|(name, _)| *name).collect();
+    let (callers, main) = rare_callers("m13", &names, "Calm(1)");
+    text.push_str(&callers);
+    let dir = tempfile::tempdir().unwrap();
+    let sample = py_sample(
+        dir.path(),
+        "m13",
+        &[
+            ("m13.py", text.as_str()),
+            (
+                "compat.py",
+                "def _keep(f, xs):\n    return len(xs)\n\n\ntry:\n    from functools import reduce as fold\nexcept ImportError:\n    from six_like import reduce_ as fold\ntry:\n    from functools import reduce as pick\nexcept ImportError:\n    pick = _keep\n",
+            ),
+            ("main.py", main.as_str()),
+        ],
+        &[("plain", "[]")],
+    );
+    let facts =
+        rustport::partial::read_facts(&sample.join("src")).unwrap_or_else(|e| panic!("{e:?}"));
+    let unknown = |id: &str| -> Vec<String> {
+        let found = facts.functions.iter().find(|f| f.id == id);
+        found
+            .unwrap_or_else(|| panic!("{id}"))
+            .unknown_calls
+            .iter()
+            .map(|(_, c)| c.clone())
+            .collect()
+    };
+    let report = suggest(&sample, false, dir.path());
+    for (name, _) in &loud {
+        assert_eq!(
+            unknown(&format!("m13.py:Loud.{name}")),
+            ["self.emit"],
+            "{name}"
+        );
+        let e = entry(&report, &format!("m13.py:q_{name}"));
+        assert_eq!(codes(e), ["method_calls"], "{name}: {e}");
+    }
+    for (name, _) in &calm {
+        let found = unknown(&format!("m13.py:Calm.{name}"));
+        assert!(found.is_empty(), "{name}: {found:?}");
+        let e = entry(&report, &format!("m13.py:q_{name}"));
+        assert!(codes(e).is_empty(), "{name}: {e}");
+    }
+}
+
+/// Review of PR #130: a dataclass that code outside its body gives a
+/// method that changes how its objects are made, stored or read
+/// (`Spied.__getattribute__ = spy`) is no record, as when its body defines
+/// it, so a function reading or making one is left out though no case ran
+/// the method. One given another method from outside stays a record.
+#[test]
+fn suggest_takes_a_dataclass_given_an_instance_hook_from_outside_as_no_record() {
+    let class = |name: &str| format!("\n\n@dataclass\nclass {name}:\n    base: int\n");
+    let mut text = String::from("from dataclasses import dataclass\n");
+    for name in ["Spied", "Stored", "Made", "Plain"] {
+        text.push_str(&class(name));
+    }
+    text.push_str(concat!(
+        "\n\ndef spy(self, name):\n    print(name)\n    return object.__getattribute__(self, name)\n",
+        "\n\ndef store(self, name, value):\n    print(name)\n    object.__setattr__(self, name, value)\n",
+        "\n\ndef make(self, base):\n    print(base)\n    self.base = base\n",
+        "\n\nSpied.__getattribute__ = spy\nStored.__setattr__ = store\nsetattr(Made, \"__init__\", make)\nPlain.label = make\n",
+        "\n\ndef reads_spied(p: Spied) -> int:\n    return p.base + 1\n",
+        "\n\ndef makes_stored(k: int) -> int:\n    return Stored(k).base + 1\n",
+        "\n\ndef makes_made(k: int) -> int:\n    return Made(k).base + 1\n",
+        "\n\ndef reads_plain(p: Plain) -> int:\n    return p.base + 1\n",
+        "\n\ndef makes_plain(k: int) -> int:\n    return Plain(k).base + 1\n",
+    ));
+    let dir = tempfile::tempdir().unwrap();
+    write(&dir.path().join("src/m14.py"), &text);
+    let facts =
+        rustport::partial::read_facts(&dir.path().join("src")).unwrap_or_else(|e| panic!("{e:?}"));
+    let why = |name: &str| {
+        let found = facts.classes.iter().find(|c| c.name == name);
+        found.unwrap_or_else(|| panic!("{name}")).why_not.clone()
+    };
+    for (class, hook) in [
+        ("Spied", "__getattribute__"),
+        ("Stored", "__setattr__"),
+        ("Made", "__init__"),
+    ] {
+        assert_eq!(
+            why(class),
+            [format!(
+                "인스턴스를 만들거나 읽는 방식을 바꾸는 메서드를 클래스 밖에서 붙입니다: {hook}"
+            )]
+        );
+    }
+    assert!(why("Plain").is_empty(), "{:?}", why("Plain"));
+    let report = suggest(dir.path(), true, dir.path());
+    for (function, code) in [
+        ("reads_spied", "boundary"),
+        ("makes_stored", "project_class"),
+        ("makes_made", "project_class"),
+    ] {
+        let e = entry(&report, &format!("m14.py:{function}"));
+        assert!(codes(e).contains(&code.to_string()), "{e}");
+    }
+    for function in ["reads_plain", "makes_plain"] {
+        let e = entry(&report, &format!("m14.py:{function}"));
+        assert!(codes(e).is_empty(), "{e}");
+    }
+}
+
+/// Review of PR #130: a base written `Base[int]` is that base: its
+/// `__getattribute__` runs for the subclass's objects too. A method the
+/// class only inherits, by either spelling, is called where the class
+/// calls it on its own object (`self.emit(k)`), so one that prints counts
+/// against the method calling it. One without effects does not when the
+/// base is written plain (`F`); behind `Base[int]` alone it is an unknown
+/// call (`D`), since what it calls may be defined again by the class.
+#[test]
+fn suggest_follows_subscripted_bases_and_inherited_methods() {
+    let text = String::from(concat!(
+        "from dataclasses import dataclass\nfrom typing import Generic, TypeVar\n\nT = TypeVar(\"T\")\n",
+        "\n\nclass Hooked(Generic[T]):\n    def __getattribute__(self, name):\n        print(name)\n        return object.__getattribute__(self, name)\n",
+        "\n\nclass Loud(Generic[T]):\n    def emit(self, k):\n        print(k)\n        return k\n",
+        "\n\nclass Quiet(Generic[T]):\n    def rank(self, k):\n        return k + 1\n",
+        "\n\nclass A(Hooked[int]):\n    def strip(self, k):\n        return k\n",
+        "\n\nclass B(Loud[int]):\n    def lstrip(self, k):\n        return self.emit(k)\n",
+        "\n\nclass C(Loud):\n    def rstrip(self, k):\n        return self.emit(k)\n",
+        "\n\nclass D(Quiet[int]):\n    def zfill(self, k):\n        return self.rank(k)\n",
+        "\n\nclass E(Loud[int]):\n    def emit(self, k):\n        return k\n\n    def swapcase(self, k):\n        return self.emit(k)\n",
+        "\n\nclass F(Quiet):\n    def title(self, k):\n        return self.rank(k)\n",
+        "\n\n@dataclass\nclass Plain:\n    base: int\n",
+    ));
+    let names = ["strip", "lstrip", "rstrip", "zfill", "swapcase", "title"];
+    let (callers, main) = rare_callers("m15", &names, "Plain(1)");
+    let dir = tempfile::tempdir().unwrap();
+    let sample = py_sample(
+        dir.path(),
+        "m15",
+        &[
+            ("m15.py", (text + &callers).as_str()),
+            ("main.py", main.as_str()),
+        ],
+        &[("plain", "[]")],
+    );
+    let facts =
+        rustport::partial::read_facts(&sample.join("src")).unwrap_or_else(|e| panic!("{e:?}"));
+    let calls = |id: &str| {
+        let found = facts.functions.iter().find(|f| f.id == id);
+        found.unwrap_or_else(|| panic!("{id}")).calls.clone()
+    };
+    assert_eq!(calls("m15.py:B.lstrip"), ["m15.py:Loud.emit"]);
+    assert_eq!(calls("m15.py:C.rstrip"), ["m15.py:Loud.emit"]);
+    assert_eq!(calls("m15.py:D.zfill"), ["m15.py:Quiet.rank"]);
+    assert_eq!(calls("m15.py:E.swapcase"), ["m15.py:E.emit"]);
+    assert_eq!(calls("m15.py:F.title"), ["m15.py:Quiet.rank"]);
+    let report = suggest(&sample, false, dir.path());
+    for name in ["strip", "lstrip", "rstrip", "zfill"] {
+        let e = entry(&report, &format!("m15.py:q_{name}"));
+        assert_eq!(codes(e), ["method_calls"], "{name}: {e}");
+    }
+    for name in ["swapcase", "title"] {
+        let e = entry(&report, &format!("m15.py:q_{name}"));
+        assert!(codes(e).is_empty(), "{name}: {e}");
+    }
+}
+
+/// Second review of PR #130: what a method behind `Base[int]` runs may not
+/// be what its class says. The class or one below it defines again what it
+/// calls (`strip`, handed on in `lstrip`, `title`, `upper`), code outside
+/// the class put another function in its place (`rstrip`, `swapcase`), or
+/// the base's `__init__` put a value there (`zfill`); each of these prints.
+/// `lower` has the subscript one class further up. A function calling one
+/// on a branch the case never takes is left out. The class's own method
+/// (`casefold`) and one of a plain base stay, also with a subscripted base
+/// beside it (`removesuffix`) or as the same class (`removeprefix`).
+#[test]
+fn suggest_leaves_out_calls_of_methods_only_a_subscripted_base_brings() {
+    let text = String::from(concat!(
+        "from dataclasses import dataclass\nfrom typing import Generic, TypeVar\n\nT = TypeVar(\"T\")\n",
+        "\n\ndef spy(self, k):\n    print(k)\n    return k\n",
+        "\n\nclass Base(Generic[T]):\n    def run(self, k):\n        return self.step(k)\n\n    def step(self, k):\n        return k\n",
+        "\n\nclass Sub(Base[int]):\n    def step(self, k):\n        print(k)\n        return k\n\n    def strip(self, k):\n        return self.run(k)\n\n    def lstrip(self, k):\n        return list(map(self.run, [k]))\n",
+        "\n\nclass Put(Generic[T]):\n    def emit(self, k):\n        return k\n\n\nPut.emit = spy\n",
+        "\n\nclass PutSub(Put[int]):\n    def rstrip(self, k):\n        return self.emit(k)\n",
+        "\n\nclass Ranked(Generic[T]):\n    def __init__(self):\n        self.rank = print\n\n    def rank(self, k):\n        return k\n",
+        "\n\nclass RankSub(Ranked[int]):\n    def zfill(self, k):\n        return self.rank(k)\n",
+        "\n\nclass GBase(Generic[T]):\n    def hook(self, k):\n        return k\n\n    def patched(self, k):\n        return k\n\n\nGBase.patched = spy\n",
+        "\n\nclass GMid(GBase[int]):\n    def title(self, k):\n        return self.hook(k)\n\n    def swapcase(self, k):\n        return self.patched(k)\n",
+        "\n\nclass GLeaf(GMid):\n    def hook(self, k):\n        print(k)\n        return k\n\n    def upper(self, k):\n        return self.title(k)\n",
+        "\n\nclass GFar(GMid):\n    def lower(self, k):\n        return self.hook(k)\n",
+        "\n\nclass Own(Base[int]):\n    def step(self, k):\n        return k + 1\n\n    def casefold(self, k):\n        return self.step(k)\n",
+        "\n\nclass Calm(Generic[T]):\n    def calm(self, k):\n        return k + 1\n",
+        "\n\nclass Again(Calm[int]):\n    pass\n",
+        "\n\nclass Both(Again, Calm):\n    def removeprefix(self, k):\n        return self.calm(k)\n",
+        "\n\nclass Mixed(Base[int], Calm):\n    def removesuffix(self, k):\n        return self.calm(k)\n",
+        "\n\n@dataclass\nclass Plain:\n    base: int\n",
+    ));
+    let left_out = [
+        "strip", "lstrip", "rstrip", "zfill", "title", "swapcase", "upper", "lower",
+    ];
+    let stay = ["casefold", "removeprefix", "removesuffix"];
+    let names = [&left_out[..], &stay[..]].concat();
+    let (callers, main) = rare_callers("m17", &names, "Plain(1)");
+    let dir = tempfile::tempdir().unwrap();
+    let sample = py_sample(
+        dir.path(),
+        "m17",
+        &[
+            ("m17.py", (text + &callers).as_str()),
+            ("main.py", main.as_str()),
+        ],
+        &[("plain", "[]")],
+    );
+    let report = suggest(&sample, false, dir.path());
+    let kept: Vec<&str> = names
+        .iter()
+        .copied()
+        .filter(|name| codes(entry(&report, &format!("m17.py:q_{name}"))).is_empty())
+        .collect();
+    assert_eq!(kept, stay);
+    for name in left_out {
+        let e = entry(&report, &format!("m17.py:q_{name}"));
+        assert_eq!(codes(e), ["method_calls"], "{name}: {e}");
+    }
+}
+
+/// Second review of PR #130: a function's calls list at most 32 methods
+/// its class only inherits (each project base defining the name counts, a
+/// name used twice once). One more, here by another name, and it lists
+/// none of them but one unknown call, the use that went over, so a class
+/// with many bases does not multiply the facts by them.
+#[test]
+fn facts_list_at_most_32_inherited_methods_a_function() {
+    let bases: Vec<String> = (0..32).map(|i| format!("B{i}")).collect();
+    let mut text = String::from("from dataclasses import dataclass\n");
+    for base in &bases {
+        text.push_str(&format!(
+            "\n\nclass {base}:\n    def emit(self, k):\n        return k\n"
+        ));
+    }
+    text.push_str("\n    def extra(self, k):\n        return k\n");
+    let bases = bases.join(", ");
+    text.push_str(&format!(
+        "\n\nclass At({bases}):\n    def strip(self, k):\n        return self.emit(k) + self.emit(k)\n\n\nclass Over({bases}):\n    def lstrip(self, k):\n        return self.emit(k) + self.extra(k)\n\n\n@dataclass\nclass Plain:\n    base: int\n"
+    ));
+    let (callers, main) = rare_callers("m18", &["strip", "lstrip"], "Plain(1)");
+    let dir = tempfile::tempdir().unwrap();
+    let sample = py_sample(
+        dir.path(),
+        "m18",
+        &[
+            ("m18.py", (text + &callers).as_str()),
+            ("main.py", main.as_str()),
+        ],
+        &[("plain", "[]")],
+    );
+    let facts =
+        rustport::partial::read_facts(&sample.join("src")).unwrap_or_else(|e| panic!("{e:?}"));
+    let listed = |id: &str| {
+        let f = facts.functions.iter().find(|f| f.id == id);
+        let f = f.unwrap_or_else(|| panic!("{id}"));
+        let unknown: Vec<&str> = f.unknown_calls.iter().map(|(_, c)| c.as_str()).collect();
+        (f.calls.len(), unknown.join(" "))
+    };
+    assert_eq!(listed("m18.py:At.strip"), (32, String::new()));
+    assert_eq!(
+        listed("m18.py:Over.lstrip"),
+        (0, String::from("self.extra"))
+    );
+    let report = suggest(&sample, false, dir.path());
+    let codes_of = |name: &str| codes(entry(&report, &format!("m18.py:q_{name}")));
+    assert!(codes_of("strip").is_empty());
+    assert_eq!(codes_of("lstrip"), ["method_calls"]);
+}
+
+/// Security review of PR #130: a module-level name holding another
+/// project module's name (`OUT = helpers.SINK`) holds what that name does,
+/// a builtin (`print`), a function or a builtin that calls what it is
+/// handed (`RUN = helpers.APPLY`), as `from helpers import SINK` does. A
+/// function using it on a branch the case never takes is left out. Names
+/// holding a pure function or a constant of the module so stay.
+#[test]
+fn suggest_follows_module_names_holding_another_modules_name() {
+    let helpers = "SINK = print\nAPPLY = map\nLIMIT = 3\n\n\ndef loud(k):\n    print(k)\n    return k\n\n\ndef pure(k: int) -> int:\n    return k + 1\n";
+    let text = concat!(
+        "import helpers\n\nOUT = helpers.SINK\nOUT2 = OUT\nCALL = helpers.loud\nRUN = helpers.APPLY\nKEEP = helpers.pure\nLIM = helpers.LIMIT\n",
+        "\n\nclass Hook:\n    def __call__(self, k):\n        print(k)\n        return k\n",
+        "\n\nHOOK = Hook()\n",
+        "\n\ndef r_out(k: int, rare: bool) -> int:\n    if rare:\n        OUT(k)\n    return k\n",
+        "\n\ndef r_out2(k: int, rare: bool) -> int:\n    if rare:\n        OUT2(k)\n    return k\n",
+        "\n\ndef r_call(k: int, rare: bool) -> int:\n    if rare:\n        CALL(k)\n    return k\n",
+        "\n\ndef r_run(k: int, rare: bool) -> int:\n    if rare:\n        return sum(RUN(HOOK, [k]))\n    return k\n",
+        "\n\ndef keeps(k: int) -> int:\n    return KEEP(k) + LIM\n",
+        "\n\ndef runs(k: int) -> int:\n    return sum(RUN(KEEP, [k]))\n",
+    );
+    let main = "import sys\n\nimport m16\n\nif __name__ == \"__main__\":\n    rare = len(sys.argv) > 1\n    print(m16.r_out(1, rare), m16.r_out2(1, rare), m16.r_call(1, rare), m16.r_run(1, rare), m16.keeps(1), m16.runs(1))\n";
+    let dir = tempfile::tempdir().unwrap();
+    let sample = py_sample(
+        dir.path(),
+        "m16",
+        &[("m16.py", text), ("helpers.py", helpers), ("main.py", main)],
+        &[("plain", "[]")],
+    );
+    let facts =
+        rustport::partial::read_facts(&sample.join("src")).unwrap_or_else(|e| panic!("{e:?}"));
+    let function = |id: &str| {
+        let found = facts.functions.iter().find(|f| f.id == id);
+        found.unwrap_or_else(|| panic!("{id}"))
+    };
+    assert_eq!(function("m16.py:r_out").builtins, ["print"]);
+    assert_eq!(function("m16.py:r_out2").builtins, ["print"]);
+    assert_eq!(function("m16.py:r_call").calls, ["helpers.py:loud"]);
+    let run = function("m16.py:r_run");
+    assert_eq!(run.builtins, ["map", "sum"]);
+    assert_eq!(run.unknown_calls.len(), 1, "{run:?}");
+    assert_eq!(run.unknown_calls[0].1, "HOOK");
+    assert_eq!(function("m16.py:runs").calls, ["helpers.py:pure"]);
+    let report = suggest(&sample, false, dir.path());
+    for (id, code) in [
+        ("m16.py:r_out", "io"),
+        ("m16.py:r_out2", "io"),
+        ("m16.py:r_call", "bundle"),
+        ("m16.py:r_run", "dynamic"),
+    ] {
+        let e = entry(&report, id);
+        assert!(codes(e).contains(&code.to_string()), "{e}");
+    }
+    for id in ["m16.py:keeps", "m16.py:runs"] {
+        let e = entry(&report, id);
+        assert!(codes(e).is_empty(), "{e}");
+    }
+}
+
+/// Security review of PR #130: one expression nested too deep to write
+/// out (a sum of 400 terms) in a class decorator or in a `*` or `**`
+/// argument ended the reading of the whole project with a
+/// `RecursionError`. It is named by its kind, the class and the call are
+/// as unknown as with a short one, and the other functions are read.
+#[test]
+fn suggest_reads_past_an_expression_too_deep_to_write_out() {
+    for (terms, decorator, starred, keyword) in [
+        (
+            3,
+            "doc('a' + 'a' + 'a')",
+            "*[str, ['a' + 'a' + 'a']]",
+            "**{'key': 'a' + 'a' + 'a'}",
+        ),
+        (400, "Call", "Starred", "keyword"),
+    ] {
+        let deep = vec!["\"a\""; terms].join(" + ");
+        let text = format!(
+            "def doc(text):\n    def wrap(cls):\n        return cls\n\n    return wrap\n\n\n@doc({deep})\nclass C:\n    def m(self, k):\n        return k\n\n\ndef spread():\n    return list(map(*[str, [{deep}]]))\n\n\ndef keyed(xs):\n    return sorted(xs, **{{\"key\": {deep}}})\n\n\n@doc({deep})\ndef wrapped(k: int) -> int:\n    return k\n\n\ndef plain(k: int) -> int:\n    return k + 1\n"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        write(&dir.path().join("src/m.py"), &text);
+        let facts = rustport::partial::read_facts(&dir.path().join("src"))
+            .unwrap_or_else(|e| panic!("{terms} terms: {e:?}"));
+        let function = |id: &str| {
+            let found = facts.functions.iter().find(|f| f.id == id);
+            found.unwrap_or_else(|| panic!("{id}"))
+        };
+        assert_eq!(function("m.py:C.m").class_values.as_deref(), Some("m.py:C"));
+        let values = &facts.class_values["m.py:C"];
+        assert_eq!(values.first, [(8, format!("m.py:C @{decorator}"))]);
+        assert_eq!(
+            function("m.py:spread").unknown_calls,
+            [(15, starred.to_string())]
+        );
+        assert_eq!(
+            function("m.py:keyed").unknown_calls,
+            [(19, keyword.to_string())]
+        );
+        assert_eq!(function("m.py:wrapped").decorators, [decorator]);
+        let report = suggest(dir.path(), true, dir.path());
+        for id in ["m.py:C.m", "m.py:spread", "m.py:keyed"] {
+            let e = entry(&report, id);
+            assert!(
+                codes(e).contains(&"dynamic".to_string()),
+                "{terms} terms: {e}"
+            );
+        }
+        let e = entry(&report, "m.py:wrapped");
+        assert!(
+            codes(e).contains(&"unsupported".to_string()),
+            "{terms} terms: {e}"
+        );
+        let e = entry(&report, "m.py:plain");
+        assert!(codes(e).is_empty(), "{terms} terms: {e}");
     }
 }
 
@@ -2740,9 +3522,38 @@ fn the_reference_partial_conversion_passes_every_case() {
     assert_eq!(tree(&dupfind()), before, "a run changed the sample");
 }
 
+/// The facts of the project in `dirs[1]`, four times the size of the one in
+/// `dirs[0]`, must be read in less than four times as long plus a second.
+/// `took` holds the fastest read of each so far. Past the bound both are
+/// read again, up to four times, and the fastest counts: a CI runner has
+/// timed 3.47 s and 15.50 s (issue #123), and a slower rule stays past the
+/// bound however often it is read (PR #90's frontend before `gc.freeze()`
+/// takes 5.1 to 6.1 times as long, which a wider bound would let through).
+fn assert_in_proportion(dirs: &[tempfile::TempDir], mut took: Vec<f64>) {
+    let within = |took: &[f64]| took[1] < 4.0 * took[0] + 1.0;
+    for _ in 0..4 {
+        if within(&took) {
+            break;
+        }
+        for (dir, fastest) in dirs.iter().zip(&mut took) {
+            let started = Instant::now();
+            let facts = rustport::partial::read_facts(&dir.path().join("src"));
+            assert!(facts.is_ok(), "{:?}", facts.err());
+            *fastest = fastest.min(started.elapsed().as_secs_f64());
+        }
+    }
+    assert!(
+        within(&took),
+        "n=2000 {:.2}s, n=8000 {:.2}s",
+        took[0],
+        took[1]
+    );
+}
+
 /// The classes and methods `partial_facts.py` reads for 5A-py2, on worst
 /// shapes of 2000 and 8000 (n=8000 must take less than four times n=2000
-/// plus a second): a chain of dataclasses each calling the previous one's
+/// plus a second, `assert_in_proportion`; quadratic work takes sixteen
+/// times as long): a chain of dataclasses each calling the previous one's
 /// method through a field, a method name 2000 classes define and 2000
 /// functions call, a dataclass of 2000 fields each of another class (the
 /// classes near it are cut at 64, so its users' methods are not known),
@@ -2750,6 +3561,7 @@ fn the_reference_partial_conversion_passes_every_case() {
 #[test]
 fn facts_read_records_and_methods_of_2000_in_time() {
     let mut took = Vec::new();
+    let mut dirs = Vec::new();
     for n in [2000usize, 8000] {
         let dir = tempfile::tempdir().unwrap();
         let src = dir.path().join("src");
@@ -2873,13 +3685,9 @@ fn facts_read_records_and_methods_of_2000_in_time() {
             assert!(total.reads_changing_state.contains(&last));
         }
         took.push(fastest);
+        dirs.push(dir);
     }
-    assert!(
-        took[1] < 4.0 * took[0] + 1.0,
-        "n=2000 {:.2}s, n=8000 {:.2}s",
-        took[0],
-        took[1]
-    );
+    assert_in_proportion(&dirs, took);
 }
 
 /// The builtin values and field chains of issue #96, n = 2000 and 8000
@@ -2889,11 +3697,11 @@ fn facts_read_records_and_methods_of_2000_in_time() {
 /// each a list it appends to; n dataclasses whose method calls a method
 /// three fields down (`self.nxt.nxt.nxt.v()`). A thousand a file. Apart
 /// from `facts_read_records_and_methods_of_2000_in_time`: in one test the
-/// base doubled to 7.5 s and the second the bound allows was within the
-/// server's noise (4.2 times once, 3.8 to 3.9 alone).
+/// base doubled to 7.5 s.
 #[test]
 fn facts_read_builtin_values_and_field_chains_of_2000_in_time() {
     let mut took = Vec::new();
+    let mut dirs = Vec::new();
     for n in [2000usize, 8000] {
         let dir = tempfile::tempdir().unwrap();
         let src = dir.path().join("src");
@@ -2966,13 +3774,9 @@ fn facts_read_builtin_values_and_field_chains_of_2000_in_time() {
             fastest = fastest.min(elapsed.as_secs_f64());
         }
         took.push(fastest);
+        dirs.push(dir);
     }
-    assert!(
-        took[1] < 4.0 * took[0] + 1.0,
-        "n=2000 {:.2}s, n=8000 {:.2}s",
-        took[0],
-        took[1]
-    );
+    assert_in_proportion(&dirs, took);
 }
 
 /// Class attributes changed through a local holding a class and through
@@ -2985,6 +3789,7 @@ fn facts_read_builtin_values_and_field_chains_of_2000_in_time() {
 #[test]
 fn facts_follow_class_aliases_of_2000_in_time() {
     let mut took = Vec::new();
+    let mut dirs = Vec::new();
     for n in [2000usize, 8000] {
         let dir = tempfile::tempdir().unwrap();
         let src = dir.path().join("src");
@@ -3036,13 +3841,9 @@ fn facts_follow_class_aliases_of_2000_in_time() {
             fastest = fastest.min(elapsed.as_secs_f64());
         }
         took.push(fastest);
+        dirs.push(dir);
     }
-    assert!(
-        took[1] < 4.0 * took[0] + 1.0,
-        "n=2000 {:.2}s, n=8000 {:.2}s",
-        took[0],
-        took[1]
-    );
+    assert_in_proportion(&dirs, took);
 }
 
 /// The facts of review round 2 of PR #97 on worst shapes, n = 2000 and
@@ -3252,15 +4053,18 @@ fn facts_read_module_names_passed_values_and_class_bodies_of_2000_in_time() {
             let mk = format!("MK{last}");
             assert_eq!(unknown, [mk.as_str(), mk.as_str(), "self.emit"], "{f:?}");
             assert!(f.builtins.contains(&"print".to_string()), "{f:?}");
-            // The bases walked stop at 64 classes, the rest not known.
-            assert_eq!(f.class_values.len(), 65, "{f:?}");
-            assert!(f.class_values.iter().any(|(_, v)| v == "*"), "{f:?}");
-            assert!(
-                f.class_values
-                    .iter()
-                    .any(|(_, v)| *v == format!("{file}:C{last}.EMIT")),
-                "{f:?}"
-            );
+            // The bases walked stop at 64 classes, the rest not known: 64
+            // values and the mark for the rest, the first five by line
+            // listed (the oldest of the 64 bases').
+            let class = f.class_values.as_deref().unwrap();
+            assert_eq!(class, format!("{file}:C{last}"));
+            let values = &facts.class_values[class];
+            assert_eq!(values.count, 65, "{values:?}");
+            let named: Vec<&str> = values.first.iter().map(|(_, v)| v.as_str()).collect();
+            let oldest: Vec<String> = (last - 63..last - 58)
+                .map(|i| format!("{file}:C{i}.EMIT"))
+                .collect();
+            assert_eq!(named, oldest);
             fastest = fastest.min(elapsed.as_secs_f64());
         }
         took.push(fastest);
@@ -3271,6 +4075,286 @@ fn facts_read_module_names_passed_values_and_class_bodies_of_2000_in_time() {
         took[0],
         took[1]
     );
+}
+
+/// Following a called name to the builtin it is (issue #108) on worst
+/// shapes, n = 2000 and 4000 (4000 within three times 2000 plus a second):
+/// n functions, a thousand a file, each calling the end of a chain of n
+/// module-level names (`A1 = A0`, .., `A0 = map`, across the files; each
+/// name followed once), a name its own body imports, and a builtin with a
+/// `*` and a `**` argument; and one function of n such calls. The chain of
+/// 4000 stays within twice the same functions with names that each hold the
+/// builtin themselves, plus two seconds: a growth from n to 2n alone may
+/// hide a chain walked again for every function.
+#[test]
+fn facts_follow_renamed_builtins_of_2000_in_time() {
+    let mut took = Vec::new();
+    for (n, chained) in [(2000usize, true), (4000, true), (4000, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        let per_file = 1000;
+        for k in 0..n / per_file {
+            let mut text = if k == 0 {
+                "A_start = map\n".to_string()
+            } else {
+                format!(
+                    "from renamed{} import A{} as A_start\n",
+                    k - 1,
+                    k * per_file - 1
+                )
+            };
+            for i in k * per_file..(k + 1) * per_file {
+                let before = if !chained {
+                    "map".to_string()
+                } else if i == k * per_file {
+                    "A_start".to_string()
+                } else {
+                    format!("A{}", i - 1)
+                };
+                text.push_str(&format!(
+                    "\n\nA{i} = {before}\n\n\ndef f{i}(k: int, emit) -> int:\n    from functools import reduce as fold{i}\n    list(A{i}(emit, [k]))\n    fold{i}(emit, [k])\n    list(map(*[emit, [k]]))\n    return sorted([k], **{{\"key\": emit}})[0]\n"
+                ));
+            }
+            write(&src.join(format!("renamed{k}.py")), &text);
+        }
+        let last = n - 1;
+        let file = format!("renamed{}", (n - 1) / per_file);
+        let calls: String = (0..n)
+            .map(|i| format!("    list(USE(emit, [{i}]))\n"))
+            .collect();
+        write(
+            &src.join("many.py"),
+            &format!(
+                "from {file} import A{last} as USE\n\n\ndef many(emit) -> int:\n{calls}    return 1\n"
+            ),
+        );
+        let mut fastest = f64::MAX;
+        for _ in 0..2 {
+            let started = Instant::now();
+            let facts = rustport::partial::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+            let elapsed = started.elapsed();
+            assert!(elapsed.as_secs() < 60, "n={n}: {elapsed:?}");
+            let unknown = |id: &str| -> Vec<&str> {
+                let f = facts.functions.iter().find(|f| f.id == id).unwrap();
+                f.unknown_calls.iter().map(|(_, c)| c.as_str()).collect()
+            };
+            assert_eq!(
+                unknown(&format!("{file}.py:f{last}")),
+                ["emit", "emit", "*[emit, [k]]", "**{'key': emit}"]
+            );
+            assert_eq!(unknown("many.py:many").len(), n);
+            fastest = fastest.min(elapsed.as_secs_f64());
+        }
+        took.push(fastest);
+    }
+    assert!(
+        took[1] < 3.0 * took[0] + 1.0,
+        "n=2000 {:.2}s, n=4000 {:.2}s",
+        took[0],
+        took[1]
+    );
+    assert!(
+        took[1] < 2.0 * took[2] + 2.0,
+        "a chain {:.2}s, names without one {:.2}s",
+        took[1],
+        took[2]
+    );
+}
+
+/// What a class body holds besides fields and methods is written once,
+/// not again for each method (issue #108: a class of 2000 such values and
+/// 2000 methods wrote 113 MB of facts, past the 64 MiB read, so `suggest`
+/// failed), n = 1000 and 2000 (2000 within three times 1000 plus a second,
+/// its facts within 2.5 times the size): n values and n methods in one
+/// class, n subclasses with a method each of a class of n values, one
+/// value binding n names in a class of n methods. The first five values by
+/// line and how many there are reach each method's reason, as before. A
+/// class past the 64 bases walked and no value of its own holds the mark
+/// alone. So are the hooks and decorators of a class: a chain of n
+/// decorated classes, each with `__getattr__` and another hook put on it
+/// from outside.
+#[test]
+fn facts_write_the_values_of_a_class_body_once_of_2000_in_time() {
+    let mut took = Vec::new();
+    let mut sizes = Vec::new();
+    for n in [1000usize, 2000] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        let values: String = (0..n).map(|i| format!("    v{i} = print\n")).collect();
+        let methods: String = (0..n)
+            .map(|i| format!("\n    def m{i}(self, k):\n        return k + {i}\n"))
+            .collect();
+        write(
+            &src.join("one.py"),
+            &format!("class One:\n{values}{methods}"),
+        );
+        let subclasses: String = (0..n)
+            .map(|i| {
+                format!("\n\nclass S{i}(Base):\n    def m(self, k):\n        return k + {i}\n")
+            })
+            .collect();
+        write(
+            &src.join("subs.py"),
+            &format!("class Base:\n{values}{subclasses}"),
+        );
+        let names: String = (0..n).map(|i| format!("name_{i} = ")).collect();
+        write(
+            &src.join("names.py"),
+            &format!("class Names:\n    {names}print\n{methods}"),
+        );
+        let hooked: String = (0..n)
+            .map(|i| {
+                let base = if i == 0 { "object".to_string() } else { format!("H{}", i - 1) };
+                format!(
+                    "\n\n@traced\nclass H{i}({base}):\n    def __getattr__(self, name):\n        return name\n\n    def m(self, k):\n        return k\n\n\nH{i}.__setattr__ = spy\n"
+                )
+            })
+            .collect();
+        write(
+            &src.join("hooked.py"),
+            &format!(
+                "def traced(cls):\n    return cls\n\n\ndef spy(self, *args):\n    return 1\n{hooked}"
+            ),
+        );
+        let bases: String = (1..=63)
+            .map(|i| format!("\n\nclass D{i}(D{}):\n    pass\n", i - 1))
+            .collect();
+        write(
+            &src.join("deep.py"),
+            &format!(
+                "class D0:\n    pass\n{bases}\n\nclass Under(D62):\n    def m(self, k):\n        return k\n\n\nclass Past(D63):\n    def m(self, k):\n        return k\n"
+            ),
+        );
+        let started = Instant::now();
+        let facts = rustport::partial::read_facts(&src).unwrap_or_else(|e| panic!("n={n}: {e:?}"));
+        took.push(started.elapsed().as_secs_f64());
+        let of = |id: String| {
+            let f = facts.functions.iter().find(|f| f.id == id).unwrap();
+            f.class_values.as_ref().map(|c| &facts.class_values[c])
+        };
+        let last = n - 1;
+        for (id, class) in [
+            (format!("one.py:One.m{last}"), "one.py:One"),
+            (format!("subs.py:S{last}.m"), "subs.py:Base"),
+        ] {
+            let found = of(id).unwrap();
+            assert_eq!(found.count, n, "{found:?}");
+            let expected: Vec<(u32, String)> =
+                (0..5).map(|i| (i + 2, format!("{class}.v{i}"))).collect();
+            assert_eq!(found.first, expected);
+        }
+        // A list of names is cut as other source text in the facts is.
+        let found = of(format!("names.py:Names.m{last}")).unwrap();
+        assert_eq!(found.count, 1, "{found:?}");
+        let (line, name) = &found.first[0];
+        assert_eq!(*line, 2);
+        assert!(
+            name.starts_with("names.py:Names.name_0/name_1/") && name.ends_with("..."),
+            "{name}"
+        );
+        assert_eq!(name.len(), "names.py:Names.".len() + 80, "{name}");
+        // Three for each of the 64 classes walked, and the mark.
+        let found = of(format!("hooked.py:H{last}.m")).unwrap();
+        assert_eq!(found.count, 3 * 64 + 1, "{found:?}");
+        // At most 64 classes are walked: `Under` and its 63 bases are, the
+        // last of the 64 bases of `Past` is not.
+        assert!(of("deep.py:Under.m".to_string()).is_none());
+        let past = of("deep.py:Past.m".to_string()).unwrap();
+        assert_eq!(past.count, 1, "{past:?}");
+        assert_eq!(past.first[0].1, "*");
+        let out = Run::new("python3")
+            .args(["-I", "-B"])
+            .arg(repo().join("frontends/python/partial_facts.py"))
+            .arg(&src)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+        sizes.push(out.stdout.len());
+        if n == 2000 {
+            let report = suggest(dir.path(), true, dir.path());
+            for (id, class) in [
+                ("one.py:One.m1999", "one.py:One"),
+                ("subs.py:S1999.m", "subs.py:Base"),
+            ] {
+                let e = entry(&report, id);
+                assert!(codes(e).contains(&"dynamic".to_string()), "{e}");
+                assert!(
+                    details(e).contains(&format!("{class}.v4 (6행), 외 1995개")),
+                    "{e}"
+                );
+            }
+        }
+    }
+    assert!(
+        took[1] < 3.0 * took[0] + 1.0,
+        "n=1000 {:.2}s, n=2000 {:.2}s",
+        took[0],
+        took[1]
+    );
+    assert!(
+        2 * sizes[1] < 5 * sizes[0],
+        "n=1000 {} bytes, n=2000 {} bytes",
+        sizes[0],
+        sizes[1]
+    );
+}
+
+/// Facts of another version are refused, or read as holding something: a
+/// frontend that writes no table of class values (`RUSTPORT_PY_FRONTEND` at
+/// an older one) would make every class hold none, and `m` a method
+/// without effects. So are facts with the table whose functions do not say
+/// which class's values they have (security review of PR #130). A class
+/// the table does not have is named by its id.
+#[test]
+fn suggest_refuses_facts_without_the_class_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    write(
+        &src.join("m.py"),
+        "class C:\n    EMIT = print\n\n    def m(self, k):\n        return k\n",
+    );
+    let real = repo().join("frontends/python");
+    let with = |line: &str, instead: &str| {
+        let frontend = dir.path().join("frontend");
+        for file in fs::read_dir(&real).unwrap() {
+            let path = file.unwrap().path();
+            if path.extension().is_some_and(|e| e == "py") {
+                let text = fs::read_to_string(&path).unwrap();
+                write(&frontend.join(path.file_name().unwrap()), &text);
+            }
+        }
+        let script = frontend.join("partial_facts.py");
+        let text = fs::read_to_string(&script).unwrap();
+        assert_eq!(text.matches(line).count(), 1);
+        write(&script, &text.replace(line, instead));
+        rustport()
+            .arg("suggest")
+            .arg(dir.path())
+            .args(["--lang", "python", "--json", "--out"])
+            .arg(dir.path().join("suggest.json"))
+            .env("RUSTPORT_PY_FRONTEND", &frontend)
+            .output()
+            .unwrap()
+    };
+    let table = "        \"class_values\": facts.class_values_table(),\n";
+    let key = "            \"class_values\": class_values,\n";
+    for line in [table, key] {
+        let out = with(line, "");
+        assert_ne!(out.status.code(), Some(0), "{line}: {}", stdout_text(&out));
+        let said = stderr_text(&out);
+        assert!(
+            said.contains("부분 변환 분석 결과를 읽지 못했습니다"),
+            "{said}"
+        );
+        assert!(said.contains("missing field `class_values`"), "{said}");
+    }
+    let report = run_json(
+        &with(table, "        \"class_values\": {},\n"),
+        "an empty table",
+    );
+    let e = entry(&report, "m.py:C.m");
+    assert!(codes(e).contains(&"dynamic".to_string()), "{e}");
+    assert!(details(e).contains("m.py:C. "), "{e}");
 }
 
 /// The record lookups (stage 5A-py2) on worst shapes: `records` reads

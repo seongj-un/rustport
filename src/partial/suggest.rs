@@ -24,7 +24,7 @@ use crate::frontend;
 use crate::ir::{Item, Program};
 use crate::lang::Lang;
 use crate::partial::records::{self, Records};
-use crate::partial::{Facts, FunctionFacts, SUGGEST_FILE, bind_py, read_facts};
+use crate::partial::{ClassValues, Facts, FunctionFacts, SUGGEST_FILE, bind_py, read_facts};
 use crate::sample::{self, Sample};
 use crate::skeleton::{self, Skeleton, SlotKind};
 use crate::text::{escape_controls, show_path};
@@ -493,7 +493,8 @@ fn shared_state(program: &Program) -> BTreeSet<String> {
 }
 
 /// The reasons of one function that are its own. `shared`: see
-/// [`shared_state`].
+/// [`shared_state`]; `class_values`: [`Facts::class_values`].
+#[allow(clippy::too_many_arguments)]
 fn own_reasons(
     f: &FunctionFacts,
     errors: &BTreeSet<String>,
@@ -501,6 +502,7 @@ fn own_reasons(
     signature: Option<&Sig>,
     wide: bool,
     shared: &BTreeSet<String>,
+    class_values: &BTreeMap<String, ClassValues>,
     records: &Records,
 ) -> Vec<Reason> {
     let mut reasons = Vec::new();
@@ -554,26 +556,28 @@ fn own_reasons(
             ),
         ));
     }
-    if !f.class_values.is_empty() {
-        let mut shown: Vec<String> = f
-            .class_values
-            .iter()
-            .take(MAX_SHOWN_CALLS)
-            .map(|(line, name)| {
-                if name == "*" {
-                    "기반 클래스가 64개를 넘어 다 보지 못함".to_string()
-                } else {
-                    format!("{} ({line}행)", escape_controls(name))
+    if let Some(class) = &f.class_values {
+        let mut shown: Vec<String> = Vec::new();
+        match class_values.get(class) {
+            Some(values) => {
+                shown.extend(values.first.iter().map(|(line, name)| {
+                    if name == "*" {
+                        "기반 클래스가 64개를 넘어 다 보지 못함".to_string()
+                    } else {
+                        format!("{} ({line}행)", escape_controls(name))
+                    }
+                }));
+                if values.count > values.first.len() {
+                    shown.push(format!("외 {}개", values.count - values.first.len()));
                 }
-            })
-            .collect();
-        if f.class_values.len() > MAX_SHOWN_CALLS {
-            shown.push(format!("외 {}개", f.class_values.len() - MAX_SHOWN_CALLS));
+            }
+            // Not in the table: what it holds is not known either.
+            None => shown.push(escape_controls(class)),
         }
         reasons.push(Reason::new(
             "dynamic",
             format!(
-                "클래스나 그 기반 클래스의 본문에 필드·메서드·상수가 아닌 값이 있습니다: {}. 그 값을 읽거나 부를 때 무엇이 도는지(디스크립터, 호출 가능한 값) 알 수 없어 뺍니다",
+                "클래스나 그 기반 클래스에 필드·메서드·상수가 아닌 값, 속성을 읽거나 바꿀 때 도는 메서드(__getattr__ 등), dataclass가 아닌 데코레이터가 있습니다: {}. 객체를 읽거나 바꾸거나 부를 때 무엇이 도는지 알 수 없어 뺍니다",
                 shown.join(", ")
             ),
         ));
@@ -954,6 +958,7 @@ pub fn analyze(
             signatures.get(&f.id),
             wide,
             &shared,
+            &facts.class_values,
             &records,
         );
         // An argument the cases saw changed by a call, where the static
@@ -1190,8 +1195,10 @@ fn has_effect(reasons: &[Reason]) -> bool {
 /// the own object or what it holds to a builtin that calls it
 /// (`map(self.emit, ..)`) and a method of a class whose body holds more
 /// than fields, methods and constants (`d = Desc()`, `class_values`;
-/// Argus's fourth review). A name put on a project class from
-/// outside its body (`attached`) is a method whose effects are not known.
+/// Argus's fourth review) or that runs code when its object is touched
+/// (`__getattr__`, a decorator but `dataclass`; issue #108). A name put on
+/// a project class from outside its body (`attached`) is a method whose
+/// effects are not known.
 fn deferred_reasons(
     judged: &mut [Judged],
     functions: &[FunctionFacts],
