@@ -302,6 +302,95 @@ fn modules_import_entry_runs_last_and_exceptions_cover_error_classes() {
     assert_eq!(lines[placed.last_line - 1], "}");
 }
 
+/// `render` writes one `impl` block per owner: the owners in the order of
+/// their first slot, each with its slots in the module's order and then
+/// the methods the model added, and after them the owners that have only
+/// such methods, by name. The blocks were gathered by a look through all
+/// the slots of the module for every owner (the square of a module's
+/// classes; review of PR #122); this is what that wrote, to the byte.
+#[test]
+fn impl_blocks_follow_the_first_slot_of_each_owner() {
+    let mut s = skeleton();
+    let free = s.slot("a::describe").expect("a function").clone();
+    s.slots.retain(|slot| slot.owner.is_none());
+    let owned = [
+        ("Zed", "one"),
+        ("Book", "two"),
+        ("Zed", "three"),
+        ("Entry", "four"),
+        ("Book", "five"),
+    ];
+    for (owner, name) in owned {
+        s.slots.push(Slot {
+            id: format!("a::{owner}::{name}"),
+            owner: Some(owner.to_string()),
+            name: name.to_string(),
+            signature: Some(format!("pub fn {name}(&self)")),
+            rule_body: None,
+            ..free.clone()
+        });
+    }
+    let mut filled = Filled::default();
+    filled.functions.insert(
+        "a::Zed::three".to_string(),
+        "pub fn three(&self) {\n    3;\n}".to_string(),
+    );
+    let added = [
+        ("a", "Oops", "late"),
+        ("a", "Book", "more"),
+        ("a", "Alone", "only"),
+        ("main_ts", "Other", "there"),
+    ];
+    for (module, owner, name) in added {
+        filled.set_method(module, owner, name, format!("fn {name}(&self) {{}}"));
+    }
+    let rendered = s.render(&filled);
+    let a = &rendered.files["src/a.rs"];
+    let blocks = &a[a.find("\nimpl Zed {").expect("the first block")..];
+    assert_eq!(
+        blocks,
+        "\nimpl Zed {\n\n    pub fn one(&self) {\n        todo!()\n    }\n\n    pub fn three(&self) {\n        3;\n    }\n}\n\
+         \nimpl Book {\n\n    pub fn two(&self) {\n        todo!()\n    }\n\n    pub fn five(&self) {\n        todo!()\n    }\n\n    fn more(&self) {}\n}\n\
+         \nimpl Entry {\n\n    pub fn four(&self) {\n        todo!()\n    }\n}\n\
+         \nimpl Alone {\n\n    fn only(&self) {}\n}\n\
+         \nimpl Oops {\n\n    fn late(&self) {}\n}\n"
+    );
+    let main_ts = &rendered.files["src/main_ts.rs"];
+    assert!(
+        main_ts.ends_with("\nimpl Other {\n\n    fn there(&self) {}\n}\n"),
+        "{main_ts}"
+    );
+    // Each is placed where it was written.
+    let lines: Vec<&str> = a.lines().collect();
+    let placed: Vec<&Placed> = rendered
+        .placed
+        .iter()
+        .filter(|p| p.file == "src/a.rs" && p.id.matches("::").count() == 2)
+        .collect();
+    let ids: Vec<&str> = placed.iter().map(|p| p.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        [
+            "a::Zed::one",
+            "a::Zed::three",
+            "a::Book::two",
+            "a::Book::five",
+            "a::Book::more",
+            "a::Entry::four",
+            "a::Alone::only",
+            "a::Oops::late",
+        ]
+    );
+    for p in placed {
+        let name = p.id.rsplit("::").next().expect("a name");
+        let first = lines[p.first_line - 1].trim_start();
+        let first = first.strip_prefix("pub ").unwrap_or(first);
+        assert!(first.starts_with(&format!("fn {name}(&self)")), "{p:?}");
+        assert!(lines[p.last_line - 1].ends_with('}'), "{p:?}");
+        assert!(p.first_line <= p.last_line, "{p:?}");
+    }
+}
+
 #[test]
 fn signature_text_comes_from_the_code() {
     assert_eq!(
@@ -1244,8 +1333,9 @@ fn declarations(s: &Skeleton) -> String {
 /// 1 MiB), and one type as deep as the reader of the intermediate
 /// representation takes, 128 levels of JSON: 119 arrays, map values or
 /// function returns and 59 tuples (needed more than 512 KiB) and 39
-/// unnamed objects. What is left on the stack per level is copying and
-/// printing one type as it was read, under 256 KiB for all of these.
+/// unnamed objects. What is left on the stack per level is going through
+/// one type as it was read (printing it, for one), under 256 KiB for
+/// all of these.
 #[test]
 fn types_written_out_inside_each_other_stay_off_the_stack() {
     let number = || serde_json::json!({"kind": "number"});
@@ -1648,7 +1738,10 @@ fn unnamed_types_that_come_back_to_a_declared_type_are_written_once() {
 /// the type stops where it meets itself as it stops at a field the rules
 /// cannot move, and what it wrote and named until then stays. Every
 /// program here is run a second time with `T`'s own part of the
-/// intersection written out and `bigint` for the field that leads back.
+/// intersection written out and `bigint` where the type meets itself
+/// again. In these programs that is the whole type of the field that
+/// leads back; [`the_way_back_is_cut_where_a_type_meets_itself_again`]
+/// has a field that holds more.
 #[test]
 fn a_type_that_holds_itself_stops_before_a_struct_left_behind_carries_it_on() {
     let number = || serde_json::json!({"kind": "number"});
@@ -2171,4 +2264,224 @@ fn a_declaration_waiting_for_another_keeps_its_order() {
         header("b")
     );
     assert_eq!(s.notes, ["a.ts: Bad: 필드 k: bigint"]);
+}
+
+/// Review of PR #122 (second round): the way back is cut where the type
+/// meets itself again, not at the field that leads there. Between the
+/// two the rules may write a type out: `interface T { wrap: (o: { depth:
+/// number }) => T & { i: number } }` reads the argument of `wrap` for `T`
+/// and again inside the unnamed result, before the result meets itself
+/// in its own `wrap`. With `bigint` for what that second `wrap` gives,
+/// the rules write the same two structs; with `bigint` for the whole
+/// field they write one. (The rules before the issue followed `T` until
+/// the stack ran out.)
+#[test]
+fn the_way_back_is_cut_where_a_type_meets_itself_again() {
+    let number = || serde_json::json!({"kind": "number"});
+    let bigint = || serde_json::json!({"kind": "bigint"});
+    let object = |name: &str, ty: serde_json::Value| ir_object(vec![ir_field(name, ty)]);
+    // `(o: { depth: number }) => returns`
+    let wrap = |returns: serde_json::Value| {
+        serde_json::json!({"kind": "function", "returns": returns, "params": [{
+            "name": "o", "ty": object("depth", number()), "optional": false, "rest": false,
+            "default": null, "pattern": null, "mutated": false}]})
+    };
+    let and_i = |ty: serde_json::Value| {
+        let i = object("i", number());
+        serde_json::json!({"kind": "intersection", "types": [ty, i]})
+    };
+    let of = |field: serde_json::Value| {
+        let t = ir_interface("T", 1, vec![ir_field("wrap", field)]);
+        generate(&ir_program("typescript", "a.ts", vec![t]), "demo")
+    };
+    let itself = of(wrap(and_i(ir_named("a.ts", "T"))));
+    let at_the_place = of(wrap(and_i(object("wrap", wrap(bigint())))));
+    let at_the_field = of(wrap(and_i(object("wrap", bigint()))));
+
+    let derive = "#[derive(Debug, Clone, PartialEq, serde::Serialize)]";
+    let depth = |name: &str| format!("{derive}\npub struct {name} {{\n    pub depth: f64,\n}}");
+    let both = [depth("TWrapArg"), depth("TWrapResultWrapArg")].join("\n\n");
+    assert_eq!(declarations(&itself), both);
+    assert_eq!(
+        itself.notes,
+        ["a.ts: T: 필드 wrap: 필드 wrap: 자기 자신을 담는 이름 없는 객체 타입 TWrapResult"]
+    );
+    assert_eq!(declarations(&at_the_place), both);
+    assert_eq!(
+        at_the_place.notes,
+        ["a.ts: T: 필드 wrap: 필드 wrap: bigint"]
+    );
+    assert_eq!(declarations(&at_the_field), depth("TWrapArg"));
+    assert_eq!(at_the_field.notes, at_the_place.notes);
+}
+
+/// A chain of `n` interfaces in a TypeScript file, each holding the next
+/// in its field `field` and the last a `bigint`, which the rules do not
+/// move: every one is refused, with the way to that `bigint` as its
+/// reason.
+fn refused_chain(n: usize, field: &str) -> Vec<serde_json::Value> {
+    let mut items: Vec<serde_json::Value> = (0..n - 1)
+        .map(|i| {
+            let next = ir_named("a.ts", &format!("E{}", i + 1));
+            ir_interface(&format!("E{i}"), i + 1, vec![ir_field(field, next)])
+        })
+        .collect();
+    let bigint = serde_json::json!({"kind": "bigint"});
+    let last = vec![ir_field("v", bigint)];
+    items.push(ir_interface(&format!("E{}", n - 1), n, last));
+    items
+}
+
+/// The reasons in the notes of `s` (`a.ts: E7: reason`), by the name of
+/// what was refused.
+fn reasons(s: &Skeleton) -> BTreeMap<String, String> {
+    s.notes
+        .iter()
+        .map(|note| {
+            let rest = note.strip_prefix("a.ts: ").expect("a note of a.ts");
+            let (name, reason) = rest.split_once(": ").expect("a name and a reason");
+            (name.to_string(), reason.to_string())
+        })
+        .collect()
+}
+
+/// Why a type is refused names every step of the way to what the rules do
+/// not move: a field, or an alias, in front of the reason of the type it
+/// holds. Short ways are written whole, word for word as before long ones
+/// lost their middle ([`the_reason_of_a_long_way_leaves_out_its_middle`]):
+/// this test passes on the code before that too.
+#[test]
+fn the_reason_of_a_short_way_names_every_step() {
+    let chain = ir_program("typescript", "a.ts", refused_chain(3, "f"));
+    assert_eq!(
+        generate(&chain, "demo").notes,
+        [
+            "a.ts: E0: 필드 f: 필드 f: 필드 v: bigint",
+            "a.ts: E1: 필드 f: 필드 v: bigint",
+            "a.ts: E2: 필드 v: bigint",
+        ]
+    );
+    // Aliases, each of the next, and a field that holds the first.
+    let held = vec![ir_field("held", ir_named("a.ts", "A0"))];
+    let aliases = ir_program(
+        "typescript",
+        "a.ts",
+        vec![
+            ir_alias("A0", 1, ir_named("a.ts", "A1")),
+            ir_alias("A1", 2, ir_named("a.ts", "A2")),
+            ir_alias("A2", 3, serde_json::json!({"kind": "bigint"})),
+            ir_interface("Holds", 4, held),
+        ],
+    );
+    assert_eq!(
+        generate(&aliases, "demo").notes,
+        [
+            "a.ts: A0: 타입 A0: 타입 A1: 타입 A2: bigint",
+            "a.ts: A1: 타입 A1: 타입 A2: bigint",
+            "a.ts: A2: 타입 A2: bigint",
+            "a.ts: Holds: 필드 held: 타입 A0: 타입 A1: 타입 A2: bigint",
+        ]
+    );
+}
+
+/// Review of PR #122 (security): every type on a chain of refused types
+/// keeps its own reason, and each was the reason of the next with a step
+/// in front, whole, so the reasons of a chain of n took the square of n
+/// in memory and on the screen: 637 MB for 8000 interfaces through
+/// `suggest` and none left for 16000 (before issue #91 such a chain ran
+/// out of stack at a thousand). Now a step and a reason of more than
+/// 2000 bytes together leave out the middle: the step (its first 100
+/// characters), `...` and the last 500 bytes of the reason, from where a
+/// character starts. No reason is longer than a step and 2000 bytes.
+#[test]
+fn the_reason_of_a_long_way_leaves_out_its_middle() {
+    let n = 2000;
+    let named = |name: &str| ir_named("a.ts", name);
+    let a = |count: usize| "a".repeat(count);
+    let step = "필드 f: ";
+    let end = "필드 v: bigint";
+    // `E1801` is 198 fields above the `bigint`: 1996 bytes, the longest
+    // reason of this chain that is written whole.
+    let (last, long) = (format!("E{}", n - 1), format!("E{}", n - 199));
+    let mut items = refused_chain(n, "f");
+    // A step and a reason of 2000 bytes together (`필드 ` is 7 bytes,
+    // the reason of the last interface 16) and of 2001; a step of 100
+    // characters and one of 101, in front of the long reason.
+    let limits = [
+        ("Whole", a(1977), &last),
+        ("Cut", a(1978), &last),
+        ("Head100", a(97), &long),
+        ("Head101", a(98), &long),
+    ];
+    for (at, (name, field, holds)) in limits.into_iter().enumerate() {
+        let field = vec![ir_field(&field, named(holds))];
+        items.push(ir_interface(name, n + 1 + at, field));
+    }
+    let s = generate(&ir_program("typescript", "a.ts", items), "demo");
+    let found = reasons(&s);
+    assert_eq!(found.len(), n + 4);
+    let longest = found
+        .iter()
+        .max_by_key(|(_, reason)| reason.len())
+        .expect("a reason");
+    assert_eq!((longest.0.as_str(), longest.1.len()), ("Whole", 2002));
+
+    // `k` fields above the `bigint`: whole up to 198 of them (1996
+    // bytes); then the field, `...` and the last 500 bytes of the reason
+    // below, which begin in the middle of a step; and 149 fields further
+    // up (1994 bytes) the same again.
+    let tail = format!(" f: {}{end}", step.repeat(48));
+    let way = |k: usize| match k.checked_sub(199) {
+        None => format!("{}{end}", step.repeat(k)),
+        Some(more) => format!("{}필드 f: ... {tail}", step.repeat(more % 149)),
+    };
+    assert_eq!(
+        [198, 199, 347, 348].map(|k| way(k).len()),
+        [1996, 514, 1994, 514]
+    );
+    for i in 0..n {
+        assert_eq!(found[&format!("E{i}")], way(n - 1 - i), "E{i}");
+    }
+    assert_eq!(found["Whole"], format!("필드 {}: {end}", a(1977)));
+    assert_eq!(found["Cut"], format!("필드 {}: ... {end}", a(97)));
+    assert_eq!(found["Head100"], format!("필드 {}: ... {tail}", a(97)));
+    assert_eq!(found["Head101"], found["Head100"]);
+
+    // Where the last 500 bytes would begin inside a character they begin
+    // after it: `가` is three bytes, and 166 fields above the `bigint`
+    // the 500th byte from the end is its second.
+    let wide = ir_program("typescript", "a.ts", refused_chain(167, "가"));
+    let found = reasons(&generate(&wide, "demo"));
+    let step = "필드 가: ";
+    assert_eq!(found["E1"], format!("{}{end}", step.repeat(165)));
+    assert_eq!(found["E1"].len(), 1996);
+    assert_eq!(
+        found["E0"],
+        format!("필드 가: ... : {}{end}", step.repeat(40))
+    );
+
+    // Aliases, each of the next and the last of a `bigint`: a step per
+    // alias. `A1858` is the last one written whole (1994 bytes), and the
+    // 500 bytes kept of it begin inside the name `A1964`.
+    let mut items: Vec<serde_json::Value> = (0..n - 1)
+        .map(|i| ir_alias(&format!("A{i}"), i + 1, named(&format!("A{}", i + 1))))
+        .collect();
+    let bigint = serde_json::json!({"kind": "bigint"});
+    items.push(ir_alias(&format!("A{}", n - 1), n, bigint));
+    let s = generate(&ir_program("typescript", "a.ts", items), "demo");
+    let found = reasons(&s);
+    assert_eq!(found.len(), n);
+    for (name, reason) in &found {
+        assert!(reason.len() <= 2002, "{name}: {} bytes", reason.len());
+        assert!(reason.starts_with(&format!("타입 {name}: ")), "{name}");
+        assert!(reason.ends_with("타입 A1999: bigint"), "{name}");
+    }
+    let steps =
+        |from: usize| -> String { (from..n - 1).map(|i| format!("타입 A{i}: ")).collect() };
+    assert_eq!(found["A1858"], format!("{}타입 A1999: bigint", steps(1858)));
+    assert_eq!(found["A1858"].len(), 1994);
+    assert_eq!(
+        found["A1857"],
+        format!("타입 A1857: ... 64: {}타입 A1999: bigint", steps(1965))
+    );
 }

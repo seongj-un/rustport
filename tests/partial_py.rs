@@ -3273,19 +3273,33 @@ fn facts_read_module_names_passed_values_and_class_bodies_of_2000_in_time() {
     );
 }
 
-/// The record lookups (stage 5A-py2) on worst shapes, n = 2000 and 4000:
-/// `records` reads every struct of a module once (n records in one
-/// module), walks a chain of n records each holding the one before (the
-/// dependency order), spreads a failure up a chain of n (the first record
-/// of a second chain holds a class that is no record) and drops a cycle
-/// of n classes, each naming one declared later (the skeleton's rules ran
-/// out of stack on such a cycle of a thousand before `records` was
-/// reached, so it was 50 long until issue #91). Linear: twice n takes
-/// well under four times as long.
+/// The record lookups (stage 5A-py2) on worst shapes: `records` reads
+/// every struct of a module once (n records in one module), walks a chain
+/// of n records each holding the one before (the dependency order),
+/// spreads a failure up a chain of n (the first record of a second chain
+/// holds a class that is no record) and drops a cycle of n classes, each
+/// naming one declared later (the skeleton's rules ran out of stack on
+/// such a cycle of a thousand before `records` was reached, so it was 50
+/// long until issue #91).
+///
+/// In time that goes with the number of classes, which one size shows
+/// next to the same classes in short pieces: a module of the three
+/// families at n = 4000 (12001 classes) takes less than twice as long as
+/// 16 programs of them at n = 250 (751 classes each), the fastest of
+/// three rounds a side, taken in turn. Measured: 0.9 and 1.0 times as
+/// long in two runs. While `Skeleton::render`, which `records` reads the
+/// structs from, looked through all the slots of a module once per owner
+/// (a constructor slot per dataclass: the square of a module's classes,
+/// whatever they hold), it was 2.8, 3.3 and 5.9 times in three runs;
+/// review of PR #122. Two sizes held to "twice n in under three times as
+/// long and a second" said less: that passed or failed with the machine
+/// (0.95 s and 3.8 s here, 3.6 s and 12.3 s on the CI runner).
 #[test]
 fn records_of_2000_read_in_time() {
-    let mut took = Vec::new();
-    for n in [2000usize, 4000] {
+    // A module of a chain of `n` records, a chain of `n` that are none and
+    // a cycle of `n` classes, read up to the skeleton (and its folder, kept
+    // until the end).
+    let read = |n: usize| {
         let dir = tempfile::tempdir().unwrap();
         let mut text = String::from(
             "from dataclasses import dataclass\n\n\nclass Opaque:\n    def __init__(self) -> None:\n        self.v = 1\n\n\n@dataclass(frozen=True)\nclass C0:\n    v: float\n\n\n@dataclass(frozen=True)\nclass D0:\n    o: Opaque\n",
@@ -3307,33 +3321,52 @@ fn records_of_2000_read_in_time() {
         write(&dir.path().join("src/chain.py"), &text);
         let (_, facts, skeleton) = rustport::partial::suggest::read_python(dir.path(), None, false)
             .unwrap_or_else(|e| panic!("{e:?}"));
-        let started = Instant::now();
-        let found = rustport::partial::records::records(&facts, &skeleton);
-        let elapsed = started.elapsed().as_secs_f64();
-        assert!(elapsed < 60.0, "n={n}: {elapsed:.2}s");
-        let last = format!("chain.py:C{}", n - 1);
-        assert!(
-            found.records.contains_key(&last),
-            "{:?}",
-            found.not.get(&last)
-        );
-        assert_eq!(
-            found.records[&last].fields[0].owned,
-            format!("partial_core::chain::C{}", n - 2)
-        );
-        assert!(found.not[&format!("chain.py:D{}", n - 1)].contains("경계를 넘지 않는 클래스"));
-        for id in ["chain.py:E0".to_string(), format!("chain.py:E{}", n - 1)] {
-            assert!(found.not[&id].contains("재귀"), "{id}");
+        (dir, n, facts, skeleton)
+    };
+    let (n, pieces) = (4000usize, 16usize);
+    let whole = read(n);
+    let parts: Vec<_> = (0..pieces).map(|_| read(n / pieces)).collect();
+    let mut fastest = (f64::MAX, f64::MAX);
+    for _ in 0..3 {
+        let mut took = (0.0, 0.0);
+        for (i, (_, n, facts, skeleton)) in std::iter::once(&whole).chain(&parts).enumerate() {
+            let n = *n;
+            let started = Instant::now();
+            let found = rustport::partial::records::records(facts, skeleton);
+            let elapsed = started.elapsed().as_secs_f64();
+            assert!(elapsed < 60.0, "n={n}: {elapsed:.2}s");
+            let last = format!("chain.py:C{}", n - 1);
+            assert!(
+                found.records.contains_key(&last),
+                "{:?}",
+                found.not.get(&last)
+            );
+            assert_eq!(
+                found.records[&last].fields[0].owned,
+                format!("partial_core::chain::C{}", n - 2)
+            );
+            let none = format!("chain.py:D{}", n - 1);
+            assert!(found.not[&none].contains("경계를 넘지 않는 클래스"));
+            for id in ["chain.py:E0".to_string(), format!("chain.py:E{}", n - 1)] {
+                assert!(found.not[&id].contains("재귀"), "{id}");
+            }
+            assert_eq!(found.records.len(), n);
+            if i == 0 {
+                took.0 = elapsed;
+            } else {
+                took.1 += elapsed;
+            }
         }
-        assert_eq!(found.records.len(), n);
-        took.push(elapsed);
+        fastest = (fastest.0.min(took.0), fastest.1.min(took.1));
     }
-    assert!(
-        took[1] < 3.0 * took[0] + 1.0,
-        "n=2000 {:.2}s, n=4000 {:.2}s",
-        took[0],
-        took[1]
+    let times = format!(
+        "records: one module at n={n} {:.2}s, {pieces} programs at n={} {:.2}s",
+        fastest.0,
+        n / pieces,
+        fastest.1
     );
+    eprintln!("{times}");
+    assert!(fastest.0 < 2.0 * fastest.1, "{times}");
 }
 
 /// Linking a record class of n chosen methods and n registered records in
