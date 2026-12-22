@@ -32,6 +32,9 @@ type extractor struct {
 	methods map[*types.TypeName][]*Method
 	// seenStd keeps one unsupported entry per file and name.
 	seenStd map[string]bool
+	// lossy holds what the program turns outside bytes into text with
+	// (lossyText, and "string([]byte)" for a conversion): lossyNotes.
+	lossy map[string]bool
 	// called holds, for each file, the expressions a call calls (built
 	// once per file: calledHere).
 	called map[*file]map[ast.Expr]bool
@@ -78,6 +81,7 @@ func extract(src, goroot string) (*Program, error) {
 		funcs:      map[*ast.FuncDecl]*Function{},
 		methods:    map[*types.TypeName][]*Method{},
 		seenStd:    map[string]bool{},
+		lossy:      map[string]bool{},
 		called:     map[*file]map[ast.Expr]bool{},
 		written:    map[*types.Var]bool{},
 		keeps:      map[*types.Var]bool{},
@@ -127,8 +131,22 @@ func extract(src, goroot string) (*Program, error) {
 	if prog.Unsupported == nil {
 		prog.Unsupported = []Unsupported{}
 	}
-	prog.Notes = append(m.notes, m.unsupportedNotes()...)
+	prog.Notes = append(append(m.notes, x.lossyNotes()...), m.unsupportedNotes()...)
 	return prog, nil
+}
+
+// lossyNotes is one note naming what x.lossy holds, or none.
+func (x *extractor) lossyNotes() []string {
+	if len(x.lossy) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(x.lossy))
+	for name := range x.lossy {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return []string{"UTF-8이 아닌 입력은 원본과 다르게 읽습니다(" + strings.Join(names, ", ") +
+		"): 문자열이 그 바이트를 담지 못하므로 출력이 달라질 수 있습니다(docs/convert-go.md의 알려진 한계)"}
 }
 
 // index records where every package-level object is declared.

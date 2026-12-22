@@ -88,6 +88,15 @@ var fileOutside = map[string]bool{
 	"os.File.Chown": true, "os.File.Truncate": true, "os.File.Chdir": true,
 }
 
+// lossyText are the runtime's functions that turn bytes from outside into
+// text. A Go string keeps bytes that are not UTF-8; the runtime's String
+// cannot (issue #103, "알려진 한계" in docs/convert-go.md), so a program that
+// uses one gets a note (lossyNotes).
+var lossyText = map[string]bool{
+	"bufio.Reader.ReadString": true, "bufio.Scanner.Text": true,
+	"flag.Parse": true, "os.Args": true, "os.Getenv": true, "os.LookupEnv": true,
+}
+
 // localTime are the names that read the local or current time.
 var localTime = map[string]bool{
 	"time.Now": true, "time.Since": true, "time.Until": true, "time.Local": true, "time.Time.Local": true,

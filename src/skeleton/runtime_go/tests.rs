@@ -622,6 +622,29 @@ fn os_matches_go() {
     compare_pairs(kv, OS);
 }
 
+/// Issue #103, a known difference (docs/convert-go.md): Go's strings keep
+/// bytes that are not UTF-8, the runtime's hold U+FFFD in their place. What
+/// stays bytes keeps them. The Go values beside each line are what the original
+/// gives.
+#[test]
+fn text_that_is_not_utf8_is_read_with_replacement_characters() {
+    use go::{bufio, utf8};
+    let input = || Chunks(b"caf\xe9 3\nbolt\n".to_vec(), 0);
+    let mut s = bufio::new_scanner(input());
+    assert!(s.scan());
+    let line = s.text();
+    assert_eq!(line, "caf\u{fffd} 3"); // Go: "caf\xe9 3"
+    assert_eq!(line.len(), 8); // Go: 6
+    assert!(utf8::valid_string(&line)); // Go: false
+    assert_eq!(s.bytes(), b"caf\xe9 3"); // the same in Go
+    assert!(!utf8::valid(&s.bytes())); // the same in Go
+    assert!(s.scan());
+    assert_eq!(s.text(), "bolt"); // the same in Go: only the bad byte changes
+    let (line, err) = bufio::new_reader(input()).read_string(b'\n');
+    assert_eq!(line, "caf\u{fffd} 3\n"); // Go: "caf\xe9 3\n"
+    assert!(err.is_none());
+}
+
 /// Issue #79: the caps the rules seal are Unix bits (sticky 0o1000, as the
 /// recordings), and a mode is compared as the system gets it: Go's
 /// `ModeSticky|0o755` is within a 0o1755 cap, a Unix 0o1000 written as a
