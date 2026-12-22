@@ -695,7 +695,8 @@ fn taker(call: &[Value]) -> Taker {
 /// print as `strerror(errno)` in `printf`, `syslog` and their kin, read
 /// from a string literal as clang prints it. After the `%`, flags, a
 /// width, a precision and length modifiers may come before the `m`
-/// (`%-20m`, `%#m`); `%%` is a percent sign. Every string literal of a
+/// (`%-20m`, `%#m`; `%Zm`, `%w8m`: [`glibc_length_m`]); `%%` is a percent
+/// sign. Every string literal of a
 /// program is read as a format: one kept in a variable or handed to the
 /// program's own wrapper reaches `printf` unseen.
 ///
@@ -729,11 +730,29 @@ pub fn prints_errno(literal: &str, printed: bool) -> bool {
             Some(b'm') => errno = true,
             Some(b'Y' | b'y' | b'M') => date = true,
             Some(b'%') => percent = true,
+            Some(b'Z' | b'w') if glibc_length_m(&bytes[i..]) => errno = true,
             _ => {}
         }
         i += 1;
     }
     errno && (printed || !date || percent)
+}
+
+/// `Zm`, `wNm` or `wfNm`: an `m` behind a length modifier `printf` shares
+/// a letter of with `strftime` (`%Z` the time zone, `%w` the weekday), so
+/// only the whole of it is read. `Z` is glibc's old name of `z`, `wN` and
+/// `wfN` are C23's bit widths (7.23.6.1, `%w32d`); glibc 2.41 prints
+/// `errno` at `%Zm`, `%w8m` and `%wf64m`. Any number counts as a width.
+fn glibc_length_m(conversion: &[u8]) -> bool {
+    match conversion {
+        [b'Z', b'm', ..] => true,
+        [b'w', rest @ ..] => {
+            let rest = rest.strip_prefix(b"f").unwrap_or(rest);
+            let width = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+            width > 0 && rest.get(width) == Some(&b'm')
+        }
+        _ => false,
+    }
 }
 
 /// The text of a string literal as clang prints it (quoted, escapes kept).
@@ -1136,6 +1155,11 @@ mod tests {
             r#""%*m""#,
             r#""%1$m""#,
             r#""%lm""#,
+            r#""%Zm""#,
+            r#""%w8m""#,
+            r#""%-20wf64m|""#,
+            r#""%Z%m""#,
+            r#""%w8%m""#,
             r#""100%%%m""#,
             r#""100% m""#,
             r#"L"wide: %m""#,
@@ -1162,6 +1186,12 @@ mod tests {
             r#""%s: %zu items, %5.1f%% more""#,
             r#""%lu ms""#,
             r#""%\nm""#,
+            r#""%Zu m""#,
+            r#""%w8d m""#,
+            r#""%wm""#,
+            r#""%wfm""#,
+            r#""%w8 m""#,
+            r#""%w""#,
         ] {
             assert!(!prints_errno(literal, false), "{literal}");
             assert!(!prints_errno(literal, true), "{literal}");

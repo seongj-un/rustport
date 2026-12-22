@@ -4060,6 +4060,54 @@ fn a_c_date_format_that_may_be_printed_reads_errno() {
     );
 }
 
+/// glibc prints `errno` at a `%m` behind the length modifiers `Z` (its
+/// old name of `z`) and `wN`, `wfN` (C23) too (issue #121; glibc 2.41,
+/// run). Those of another conversion are none, `%w` alone is a weekday,
+/// and a `%m` that comes after a `%Z` is a `%m` of its own, as before.
+#[test]
+fn a_c_errno_behind_a_z_or_a_bit_width_is_a_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let wrong = errno_reads_missed(
+        dir.path(),
+        &[
+            (
+                "",
+                "    if (r != r)\n        fprintf(stderr, \"root: %Zm\\n\");\n",
+                "main",
+            ),
+            (
+                "",
+                "    const char *fmt = \"root: %w8m\\n\";\n    if (r != r)\n        fprintf(stderr, fmt);\n",
+                "main",
+            ),
+            (
+                "",
+                "    if (r != r)\n        syslog(LOG_ERR, \"root: %-20wf64m\");\n",
+                "main",
+            ),
+            (
+                "",
+                "    char day[32];\n    time_t t = 0;\n    const char *fmt = \"%Z%m\";\n    strftime(day, sizeof day, fmt, gmtime(&t));\n    puts(day);\n",
+                "main",
+            ),
+        ],
+        &[
+            ("", "    printf(\"%Zu m\\n\", sizeof v);\n"),
+            ("", "    printf(\"%w8d m\\n\", v);\n"),
+            (
+                "",
+                "    char day[32];\n    time_t t = 0;\n    const char *fmt = \"%wm\";\n    strftime(day, sizeof day, fmt, gmtime(&t));\n    puts(day);\n",
+            ),
+        ],
+    );
+    assert!(
+        wrong.is_empty(),
+        "{} not as expected:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
 /// Functions per file in the shapes below. clang's tree is about 50 KB a
 /// function here, and a file of 2000 is past the C frontend's 48 MB cap
 /// on it (refused, as it should be): the n functions are spread over
