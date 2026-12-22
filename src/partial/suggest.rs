@@ -577,7 +577,7 @@ fn own_reasons(
         reasons.push(Reason::new(
             "dynamic",
             format!(
-                "클래스나 그 기반 클래스의 본문에 필드·메서드·상수가 아닌 값이 있습니다: {}. 그 값을 읽거나 부를 때 무엇이 도는지(디스크립터, 호출 가능한 값) 알 수 없어 뺍니다",
+                "클래스나 그 기반 클래스에 필드·메서드·상수가 아닌 값, 속성을 읽거나 바꿀 때 도는 메서드(__getattr__ 등), dataclass가 아닌 데코레이터가 있습니다: {}. 객체를 읽거나 바꾸거나 부를 때 무엇이 도는지 알 수 없어 뺍니다",
                 shown.join(", ")
             ),
         ));
@@ -1195,8 +1195,10 @@ fn has_effect(reasons: &[Reason]) -> bool {
 /// the own object or what it holds to a builtin that calls it
 /// (`map(self.emit, ..)`) and a method of a class whose body holds more
 /// than fields, methods and constants (`d = Desc()`, `class_values`;
-/// Argus's fourth review). A name put on a project class from
-/// outside its body (`attached`) is a method whose effects are not known.
+/// Argus's fourth review) or that runs code when its object is touched
+/// (`__getattr__`, a decorator but `dataclass`; issue #108). A name put on
+/// a project class from outside its body (`attached`) is a method whose
+/// effects are not known.
 fn deferred_reasons(
     judged: &mut [Judged],
     functions: &[FunctionFacts],

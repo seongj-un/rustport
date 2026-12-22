@@ -72,6 +72,10 @@ INSTANCE_HOOKS = frozenset({"__init__", "__post_init__", "__new__", "__setattr__
                             "__getattr__", "__getattribute__", "__init_subclass__", "__set_name__",
                             "__getstate__", "__setstate__", "__reduce__", "__reduce_ex__", "__copy__",
                             "__deepcopy__"})
+# Methods Python runs when an object's attribute is read, stored to or
+# deleted: a method of a class with one runs it wherever it touches its
+# object (`self.base`), which no fact names (issue #108).
+ACCESS_HOOKS = frozenset({"__getattribute__", "__getattr__", "__setattr__", "__delattr__"})
 # What making an instance runs (`Tally()` runs `Tally.__init__`), as
 # `makes` lists them.
 CONSTRUCTOR_HOOKS = ("__new__", "__init__", "__post_init__")
@@ -619,8 +623,10 @@ class Facts:
         # `class_scope` per function (by id: the trees live until the end).
         self.class_scopes = {}
         # Method names module-level code puts on a project class from
-        # outside its body (`attach`) -> those classes.
+        # outside its body (`attach`) -> those classes; and per class the
+        # ACCESS_HOOKS put on it so, as `body_values` lists them.
         self.attached = {}
+        self.attached_hooks = {}
         # (rel, name) of a module-level name -> what made it (`made_by`).
         self.made = {}
         # (rel, name) of a module-level name -> `holds_function`.
@@ -1214,10 +1220,11 @@ class Facts:
 
     def class_values(self, key):
         """What the bodies of class `key` (rel, name) and of its project
-        bases (`lineage`) hold besides fields and methods (`body_values`):
-        the first MAX_CLASS_VALUES by line, [(line, "rel:Class.name")], and
-        how many there are, (line, MAKES_UNKNOWN) one of them when the bases
-        were cut. Reading or calling one through the object (a descriptor's
+        bases (`lineage`) hold besides fields and methods, and what runs
+        when their objects are read or changed (`body_values`): the first
+        MAX_CLASS_VALUES by line, [(line, "rel:Class.name")], and how many
+        there are, (line, MAKES_UNKNOWN) one of them when the bases were
+        cut. Reading or calling one through the object (a descriptor's
         `__get__`, `EMIT = print`) runs code no fact names, so the methods of
         such a class have effects not known (Argus's fourth review of PR
         #97: `self.d` ran `Desc.__get__`). Neither a class's values nor its
@@ -1249,8 +1256,12 @@ class Facts:
         """The statements of class `key`'s own body that are no method
         (`def`), no field (`x: int`, its default made of constants or a
         `dataclasses.field(..)` of constants and builtins), no class-level
-        constant (`LIMIT = 3`), no docstring and no `pass`: the first
-        MAX_CLASS_VALUES by line, [(line, "rel:Class.name")], and how many
+        constant (`LIMIT = 3`), no docstring and no `pass`; its methods of
+        ACCESS_HOOKS, those put on it from outside the body too (`attach`:
+        `Cls.__getattr__ = f`); and its decorators but
+        `dataclasses.dataclass`, which may put anything on the class or
+        another object in its place: the first MAX_CLASS_VALUES by line,
+        [(line, "rel:Class.name")] ("rel:Class @decorator"), and how many
         there are, the name being what the statement binds (`cut_text`) or
         its kind (`If`)."""
         found = self.body_table.get(key)
@@ -1259,9 +1270,17 @@ class Facts:
         rel, name = key
         module = self.modules.get(rel)
         node = module.classes.get(name) if module is not None else None
-        out = set()
+        out = set(self.attached_hooks.get(key, ()))
+        for d in node.decorator_list if node is not None else ():
+            if self.outside_name(module, d.func if isinstance(d, ast.Call) else d) \
+                    != ("dataclasses", "dataclass"):
+                out.add((d.lineno, f"{rel}:{name} @", ast.unparse(d)))
         for member in node.body if node is not None else ():
-            if isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Pass)):
+            if isinstance(member, ast.Pass):
+                continue
+            if isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if member.name in ACCESS_HOOKS:
+                    out.add((member.lineno, f"{rel}:{name}.", member.name))
                 continue
             if isinstance(member, ast.Expr) and isinstance(member.value, ast.Constant):
                 continue
@@ -1279,8 +1298,8 @@ class Facts:
                 bound = [member.name]
             else:
                 bound = [type(member).__name__]
-            out.add((member.lineno, "/".join(bound)))
-        found = ([(line, f"{rel}:{name}.{cut_text(bound)}") for line, bound in sorted(out)[:MAX_CLASS_VALUES]],
+            out.add((member.lineno, f"{rel}:{name}.", "/".join(bound)))
+        found = ([(line, place + cut_text(bound)) for line, place, bound in sorted(out)[:MAX_CLASS_VALUES]],
                  len(out))
         self.body_table[key] = found
         return found
@@ -1877,6 +1896,9 @@ class Facts:
             if found is None or found[3]:
                 continue
             self.attached.setdefault(found[2], set()).add(found[:2])
+            if found[2] in ACCESS_HOOKS:
+                self.attached_hooks.setdefault(found[:2], set()).add(
+                    (node.lineno, f"{module.rel}:", ast.unparse(target)))
             if not isinstance(node, (ast.Assign, ast.AnnAssign)):
                 self.class_changed(found[:3] + (target,))
 
@@ -2333,8 +2355,9 @@ class Facts:
                 made_unknown.add(state)
         found, unresolved = self.method_calls(seeds | settled_classes, attrs, far)
         calls |= found
-        # A method of a class whose body holds more than fields and methods
-        # (`class_values`) names that class.
+        # A method of a class that holds more than fields and methods, or
+        # code run when its object is touched (`class_values`), names that
+        # class.
         class_values = f"{owner[0]}:{owner[1]}" if method and self.class_values(owner)[1] else None
         return {
             "id": f"{module.rel}:{qualname}",

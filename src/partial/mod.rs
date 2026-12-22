@@ -71,12 +71,14 @@ pub struct Facts {
 
 /// What the bodies of a class and of the project classes it derives from
 /// hold besides fields, methods, class-level constants and docstrings
-/// (`d = Desc()`, `EMIT = print`). Reading or calling one through the
+/// (`d = Desc()`, `EMIT = print`), and what runs when their objects are
+/// read or changed (`__getattr__` and its like, a class decorator but
+/// `dataclass`; issue #108). Reading, changing or calling through the
 /// object runs code no fact names (Argus's fourth review of PR #97).
 #[derive(Debug, Clone, Deserialize)]
 pub struct ClassValues {
-    /// The first few by line, (line, `rel:Class.name`); `*` when the bases
-    /// were too many to walk.
+    /// The first few by line, (line, `rel:Class.name`, `rel:Class
+    /// @decorator`); `*` when the bases were too many to walk.
     pub first: Vec<(u32, String)>,
     /// How many there are, those in `first` included.
     pub count: usize,

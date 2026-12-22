@@ -1426,6 +1426,172 @@ fn suggest_counts_what_a_renamed_builtin_or_a_spread_argument_is_handed() {
     }
 }
 
+/// Issue #108: a method of a class whose object runs code when it is read
+/// or changed (`__getattribute__`, `__getattr__`, `__setattr__`,
+/// `__delattr__`: its own, a project base's or put on it from outside its
+/// body) or that a decorator but `dataclass` may have changed has effects
+/// not known, though its body only reads `self.base`; a function calling it
+/// by a builtin's method name on a branch the case never takes is left
+/// out, and the reason names the hook or decorator. Dataclasses by any
+/// spelling of the import, other special methods and another method put on
+/// the class from outside stay.
+#[test]
+fn suggest_counts_code_that_runs_when_an_object_is_touched() {
+    let head = concat!(
+        "import dataclasses\nimport functools\nfrom dataclasses import dataclass\nfrom dataclasses import dataclass as dc\n\n\n",
+        "def traced(cls):\n    return cls\n\n\ndef spy(self, *args):\n    print(args)\n    return 1\n",
+    );
+    // The class (decorators, name and bases), the method put in it, its
+    // hook, code after it, and what the reason names.
+    let hook = |name: &str| format!("    def {name}(self, *args):\n        print(args)\n\n");
+    let loud = [
+        (
+            "@dataclass\nclass Read",
+            "strip",
+            hook("__getattribute__"),
+            "",
+            "Read.__getattribute__",
+        ),
+        (
+            "@dataclass\nclass Missing",
+            "lstrip",
+            hook("__getattr__"),
+            "",
+            "Missing.__getattr__",
+        ),
+        (
+            "@dataclass\nclass Stored",
+            "rstrip",
+            hook("__setattr__"),
+            "",
+            "Stored.__setattr__",
+        ),
+        (
+            "@dataclass\nclass Deleted",
+            "lower",
+            hook("__delattr__"),
+            "",
+            "Deleted.__delattr__",
+        ),
+        (
+            "@dataclass\nclass Under(Read)",
+            "upper",
+            String::new(),
+            "",
+            "Read.__getattribute__",
+        ),
+        (
+            "@traced\n@dataclass\nclass Traced",
+            "title",
+            String::new(),
+            "",
+            "Traced @traced",
+        ),
+        (
+            "class TracedUnder(Traced)",
+            "split",
+            String::new(),
+            "",
+            "Traced @traced",
+        ),
+        (
+            "@functools.lru_cache(maxsize=2)\n@dataclass\nclass Cached",
+            "count",
+            String::new(),
+            "",
+            "Cached @functools.lru_cache(maxsize=2)",
+        ),
+        (
+            "@dataclass\nclass Patched",
+            "index",
+            String::new(),
+            "\n\nPatched.__getattr__ = spy\n",
+            "Patched.__getattr__",
+        ),
+        (
+            "@dataclass\nclass Put",
+            "find",
+            String::new(),
+            "\n\nsetattr(Put, \"__setattr__\", spy)\n",
+            "Put.__setattr__",
+        ),
+    ];
+    let calm = [
+        ("@dataclass\nclass Plain", "zfill", "    LIMIT = 3\n\n"),
+        ("@dc(frozen=True)\nclass Frozen", "swapcase", ""),
+        (
+            "@dataclasses.dataclass(order=True)\nclass Ordered",
+            "casefold",
+            "    def __repr__(self):\n        return \"Ordered\"\n\n",
+        ),
+        ("class PlainUnder(Plain)", "capitalize", ""),
+    ];
+    let mut text = String::from(head);
+    let class = |head: &str, hook: &str, method: &str| {
+        format!(
+            "\n\n{head}:\n    base: int\n\n{hook}    def {method}(self, k):\n        return self.base + k\n"
+        )
+    };
+    for (head, method, hook, after, _) in &loud {
+        text.push_str(&class(head, hook, method));
+        text.push_str(after);
+    }
+    for (head, method, hook) in &calm {
+        text.push_str(&class(head, hook, method));
+    }
+    // Another method put on it from outside runs only when called.
+    text.push_str("\n\nPlain.extra = spy\n");
+    let names: Vec<&str> = loud
+        .iter()
+        .map(|(_, method, ..)| *method)
+        .chain(calm.iter().map(|(_, method, _)| *method))
+        .collect();
+    let (callers, main) = rare_callers("m12", &names, "Plain(1)");
+    text.push_str(&callers);
+    let dir = tempfile::tempdir().unwrap();
+    let sample = py_sample(
+        dir.path(),
+        "m12",
+        &[("m12.py", text.as_str()), ("main.py", main.as_str())],
+        &[("plain", "[]")],
+    );
+    let facts =
+        rustport::partial::read_facts(&sample.join("src")).unwrap_or_else(|e| panic!("{e:?}"));
+    let method_of = |name: &str| {
+        facts
+            .functions
+            .iter()
+            .find(|f| f.name == name && f.method)
+            .unwrap_or_else(|| panic!("{name}"))
+    };
+    let report = suggest(&sample, false, dir.path());
+    for (_, method, _, _, named) in &loud {
+        let f = method_of(method);
+        let values = &facts.class_values[f.class_values.as_deref().unwrap()];
+        assert_eq!(values.count, 1, "{method}: {values:?}");
+        let (line, name) = &values.first[0];
+        assert_eq!(*name, format!("m12.py:{named}"));
+        let e = entry(&report, &f.id);
+        assert!(codes(e).contains(&"dynamic".to_string()), "{e}");
+        assert!(
+            details(e).contains(&format!("m12.py:{named} ({line}행)")),
+            "{e}"
+        );
+        let e = entry(&report, &format!("m12.py:q_{method}"));
+        assert_eq!(codes(e), ["method_calls"], "{method}: {e}");
+        assert!(
+            details(e).contains(&format!(".{method}()")),
+            "{method}: {e}"
+        );
+    }
+    for (_, method, _) in &calm {
+        let f = method_of(method);
+        assert_eq!(f.class_values, None, "{f:?}");
+        let e = entry(&report, &format!("m12.py:q_{method}"));
+        assert!(codes(e).is_empty(), "{method}: {e}");
+    }
+}
+
 /// A function reading a module-level name uses what made it (Momus's
 /// second review of PR #97: `LOG.warning(..)` on `LOG =
 /// logging.getLogger(..)`, in a branch the case does not take, left
@@ -3535,7 +3701,9 @@ fn facts_follow_renamed_builtins_of_2000_in_time() {
 /// value binding n names in a class of n methods. The first five values by
 /// line and how many there are reach each method's reason, as before. A
 /// class past the 64 bases walked and no value of its own holds the mark
-/// alone.
+/// alone. So are the hooks and decorators of a class: a chain of n
+/// decorated classes, each with `__getattr__` and another hook put on it
+/// from outside.
 #[test]
 fn facts_write_the_values_of_a_class_body_once_of_2000_in_time() {
     let mut took = Vec::new();
@@ -3564,6 +3732,20 @@ fn facts_write_the_values_of_a_class_body_once_of_2000_in_time() {
         write(
             &src.join("names.py"),
             &format!("class Names:\n    {names}print\n{methods}"),
+        );
+        let hooked: String = (0..n)
+            .map(|i| {
+                let base = if i == 0 { "object".to_string() } else { format!("H{}", i - 1) };
+                format!(
+                    "\n\n@traced\nclass H{i}({base}):\n    def __getattr__(self, name):\n        return name\n\n    def m(self, k):\n        return k\n\n\nH{i}.__setattr__ = spy\n"
+                )
+            })
+            .collect();
+        write(
+            &src.join("hooked.py"),
+            &format!(
+                "def traced(cls):\n    return cls\n\n\ndef spy(self, *args):\n    return 1\n{hooked}"
+            ),
         );
         let bases: String = (1..=63)
             .map(|i| format!("\n\nclass D{i}(D{}):\n    pass\n", i - 1))
@@ -3602,6 +3784,9 @@ fn facts_write_the_values_of_a_class_body_once_of_2000_in_time() {
             "{name}"
         );
         assert_eq!(name.len(), "names.py:Names.".len() + 80, "{name}");
+        // Three for each of the 64 classes walked, and the mark.
+        let found = of(format!("hooked.py:H{last}.m")).unwrap();
+        assert_eq!(found.count, 3 * 64 + 1, "{found:?}");
         // At most 64 classes are walked: `Under` and its 63 bases are, the
         // last of the 64 bases of `Past` is not.
         assert!(of("deep.py:Under.m".to_string()).is_none());
