@@ -3966,6 +3966,7 @@ fn ts_facts_follow_what_a_map_callback_hands_back() {
     let lib = r#"type Row = { n: number; xs: number[] };
 type Rows = Record<string, Row>;
 function lookup(m: Rows, k: string): Row { return m[k]; }
+function withMap(m: Rows, f: (m: Rows) => void): void { f(m); }
 export function byKey(ks: string[], m: Rows): void { const rows = ks.map((k) => m[k]); rows[0].n = 1; }
 export function byGet(ks: string[], m: Map<string, Row>): void { for (const r of ks.map((k) => m.get(k)!)) r.n = 1; }
 export function flat(ks: string[], m: Record<string, Row[]>): void { for (const r of ks.flatMap((k) => m[k])) r.n = 1; }
@@ -3981,6 +3982,16 @@ export function called(ks: string[], m: Rows): void { const rows = ks.map((k) =>
 export function named(ks: string[], m: Rows): void { const pick = (k: string): Row => m[k]; const rows = ks.map(pick); rows[0].n = 1; }
 export function accessor(ks: string[], m: Rows): void { const rows = ks.map((k) => ({ get row() { return m[k]; } })); rows[0].row.n = 1; }
 export function yielded(ks: string[], m: Rows): void { for (const g of ks.map(function* (k) { yield m[k]; })) for (const r of g) r.n = 1; }
+export function sorted(ks: string[], m: Record<string, Row[]>): void { const rows = ks.map((k) => m[k].filter((r) => r.n > 0).sort((a, b) => a.n - b.n)); rows[0][0].n = 1; }
+export function collected(gs: string[], m: Rows): void { const p = gs.map((g) => g.split(",").reduce((o, k) => o.concat(m[k]), [] as Row[])); p[0][0].n = 1; }
+export function grid(ys: number[], cells: Row[], w: number): void { const g = ys.map((y) => Array.from({ length: w }, (_, x) => cells[y * w + x])); g[0][0].n = 1; }
+export function appended(ks: string[], m: Rows): void { const p = ks.map((k) => ([] as Row[]).concat(m[k])); p[0][0].n = 1; }
+export function replaced(ks: string[], m: Rows): void { const p = ks.map((k) => [{ n: 0, xs: [] } as Row].with(0, m[k])); p[0][0].n = 1; }
+export function filled(ks: string[], m: Rows): void { const p = ks.map((k) => new Array<Row>(1).fill(m[k])); p[0][0].n = 1; }
+export function wrapped(ks: string[], m: Rows): void { const p = ks.map((k) => [{ k }].map((x) => m[x.k])); p[0][0].n = 1; }
+export function pushed(ks: string[], m: Rows): void { const p = ks.map((k) => [[] as Row[]].filter((o) => o.push(m[k]))[0]); p[0].n = 1; }
+export function walked(ks: string[], root: any): void { const p = ks.map((k) => k.split(".").reduce((o, j) => o[j], root)); p[0].n = 1; }
+export function handed(ks: string[], m: Rows): void { withMap(m, (mm) => { const rows = ks.map((k) => mm[k]); rows[0].n = 1; }); }
 export function pairs(ks: string[]): unknown { const g = ks.map((k): [string, number[]] => [k, []]); g[0][1].push(1); return g; }
 export function objects(ks: string[]): unknown { const g = ks.map((k) => ({ k, n: 0, xs: [1] })); g[0].n = 1; g[0].xs.push(2); return g; }
 export function sets(ks: string[]): unknown { const g = ks.map((k) => ({ k, seen: new Set<string>() })); g[0].seen.add("a"); return g; }
@@ -3989,12 +4000,17 @@ export function elementInPlace(m: Rows): void { Object.keys(m).map((k) => m[k])[
 export function onlyRead(ks: string[], m: Rows): number { const rows = ks.map((k) => m[k]); rows.reverse(); return rows[0].n; }
 "#;
     let params = params_changed(&[("lib.ts", lib)], "map callbacks");
-    assert_eq!(params.len(), 22);
+    assert_eq!(params.len(), 33);
     for (f, params) in &params {
         let expected: &[&str] = match f.strip_prefix("lib.ts:").unwrap() {
             "called" | "named" | "accessor" | "yielded" => &["ks"],
+            // Not followed: what an argument or an inner callback brings in.
+            "appended" | "replaced" | "filled" | "wrapped" => &["ks"],
+            "pushed" | "walked" | "handed" => &["ks"],
+            "collected" => &["gs"],
+            "grid" => &["ys"],
             "pairs" | "objects" | "sets" | "arrays" => &[],
-            "elementInPlace" | "onlyRead" | "lookup" => &[],
+            "elementInPlace" | "onlyRead" | "lookup" | "withMap" => &[],
             _ => &["m"],
         };
         assert_eq!(*params, expected, "{f}");

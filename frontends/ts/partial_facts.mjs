@@ -2474,8 +2474,10 @@ function copySources(call) {
 }
 
 /** Whether all `value` may hold is new, a primitive, or a part of a
- * parameter that `rootsIn` finds. Not what a function returns, a local
- * holds, or an accessor or a method of a literal hands back. */
+ * parameter of the function that `rootsIn` finds. Yes only for what is
+ * listed here: not what a function returns, a local or a callback's own
+ * parameter holds, an accessor or a method of a literal hands back, or an
+ * argument brings in (`argumentsStayOut`). */
 function followedToParameters(value) {
   const stack = [value];
   while (stack.length > 0) {
@@ -2489,16 +2491,48 @@ function followedToParameters(value) {
     } else if (primitiveValue(e)) {
       continue;
     } else if (copiedElements(e)) {
+      // `Array.from(x, f)` holds what `f` returns.
+      if (ts.isCallExpression(e) && globalCallee(e.expression) === "Array.from" && e.arguments.length > 1) return false;
       for (const x of copiedElements(e)) stack.push(ts.isSpreadElement(x) ? x.expression : x);
     } else if (ts.isPropertyAccessExpression(e) || ts.isElementAccessExpression(e)) {
       stack.push(e.expression);
     } else if (ts.isCallExpression(e) && ts.isPropertyAccessExpression(bare(e.expression))) {
-      stack.push(...(arrayCopy(e) ? copySources(e) : [bare(e.expression).expression]));
-    } else if (!ts.isIdentifier(e) || kindOf(e).kind !== "param") {
+      const sources = arrayCopy(e) ? copySources(e) : [bare(e.expression).expression];
+      if (!argumentsStayOut(e, sources)) return false;
+      stack.push(...sources);
+    } else if (!ts.isIdentifier(e) || !ownParameter(e)) {
       return false;
     }
   }
   return true;
+}
+
+/** Whether a name is a parameter of a function facts are made for, not of
+ * a callback in it: what a callback is called with is not known here. */
+function ownParameter(identifier) {
+  const k = kindOf(identifier);
+  return k.kind === "param" && functionIds.has(k.decl.parent);
+}
+
+/** Whether the result of a method call holds nothing its arguments bring
+ * in, given where its elements come from (`copySources`): each argument
+ * is a primitive, or a callback that a standard method only asks about the
+ * elements (`filter`, `sort`), or one whose results are all followed. A
+ * callback given new objects to hold things in (`[[]].filter((o) =>
+ * o.push(m[k]))`) is none of these. */
+function argumentsStayOut(call, sources) {
+  const { expression: receiver, name } = bare(call.expression);
+  return call.arguments.every((argument) => {
+    const x = bare(argument);
+    if (!isFunctionLike(x)) return primitiveValue(x);
+    if (RESULT_FROM_CALLBACK.has(name.text)) return !sources.includes(receiver);
+    if (!CALLBACK_METHODS.has(name.text)) return false;
+    let root = bare(receiver);
+    while (ts.isPropertyAccessExpression(root) || ts.isElementAccessExpression(root) || ts.isCallExpression(root)) {
+      root = bare(root.expression);
+    }
+    return (ts.isIdentifier(root) && ownParameter(root)) || primitiveElements(receiver);
+  });
 }
 
 /** Whether an array (`arrayCopy` asked first) holds only primitives. */
