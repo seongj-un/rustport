@@ -114,7 +114,12 @@ fn copy_tree(from: &Path, to: &Path) {
 }
 
 /// The profile puts the matching core in the top three; the framework
-/// layer, the I/O and the entry file each say why they stay.
+/// layer, the I/O and the entry file each say why they stay. Which of the
+/// core is third depends on the machine (issue #123): `similarity`, or
+/// `distance` it calls. The boundary costs a call of `similarity` 1.66 µs
+/// (its values and strings counted), about what the call takes: timed
+/// below that (0.5 µs on a fast machine) its score is no gain, and only
+/// then may a function outside the core be third.
 #[test]
 fn suggest_puts_the_ts_core_in_the_top_three() {
     let dir = tempfile::tempdir().unwrap();
@@ -130,10 +135,16 @@ fn suggest_puts_the_ts_core_in_the_top_three() {
         .collect();
     assert!(top.contains(&"matchcore.ts:matchAll"), "{top:?}");
     assert!(top.contains(&"matchcore.ts:rank"), "{top:?}");
+    let similarity = entry(&report, "matchcore.ts:similarity");
     assert!(
-        top.iter().all(|id| id.starts_with("matchcore.ts:")),
-        "{top:?}"
+        top.iter().all(|id| id.starts_with("matchcore.ts:"))
+            || similarity["score_s"].as_f64().unwrap() <= 0.0,
+        "{top:?} {similarity}"
     );
+    // Not because the boundary is counted too high.
+    let calls = similarity["profile"]["calls"].as_f64().unwrap();
+    let boundary = similarity["boundary_s"].as_f64().unwrap();
+    assert!(boundary / calls < 2e-6, "{similarity}");
     // The bundle in source order.
     let rank = entry(&report, "matchcore.ts:rank");
     assert_eq!(
@@ -1278,6 +1289,294 @@ fn ts_facts_count_module_data_let_out_by_a_part_or_a_call() {
     ] {
         assert_eq!(writes(name), Vec::<String>::new(), "{name}");
     }
+}
+
+/// The name in `{ cur }` is a use of the variable `cur`, as in `{ cur: cur
+/// }` (issue #131): module state, a constant, a function, a class, an
+/// import, a global and another module's namespace, in the function and in
+/// a closure of it. A parameter named like module state is the parameter.
+#[test]
+fn ts_facts_read_the_variable_of_a_shorthand_member() {
+    let mut lib = String::from(
+        r#"import { readFileSync } from "node:fs";
+import * as other from "./other.ts";
+const TABLE = [1, 2];
+let cur = 0;
+export class Row { n = 0; }
+export function helper(): void { cur += 1; }
+export function hidden(cur: number): object { return { cur }; }
+"#,
+    );
+    // `{ X }` and `{ X: X }` of every name, each in its own function.
+    let names = [
+        "TABLE",
+        "cur",
+        "Row",
+        "helper",
+        "readFileSync",
+        "console",
+        "other",
+    ];
+    for name in names {
+        for (kind, member) in [("s", name.to_string()), ("l", format!("{name}: {name}"))] {
+            lib.push_str(&format!(
+                "export function {name}_{kind}(): object {{ return {{ {member} }}; }}\n\
+                 export function {name}In_{kind}(): object {{ return () => ({{ {member} }}); }}\n"
+            ));
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    write(&src.join("package.json"), "{\"type\": \"module\"}\n");
+    write(&src.join("lib.ts"), &lib);
+    write(
+        &src.join("other.ts"),
+        "export const LIMITS = [1];\nexport function limit(): number { return LIMITS[0]; }\n",
+    );
+    let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+    // What a function uses, by field.
+    let uses = |name: &str| {
+        let id = format!("lib.ts:{name}");
+        let f = facts.facts.functions.iter().find(|f| f.id == id);
+        let f = f.unwrap_or_else(|| panic!("{id}"));
+        [
+            &f.calls,
+            &f.classes,
+            &f.external,
+            &f.builtins,
+            &f.reads_state,
+            &f.writes_state,
+            &f.reads_changing_state,
+        ]
+        .map(|v| v.join(","))
+    };
+    let expected = [
+        [
+            "",
+            "",
+            "",
+            "",
+            "lib.ts:TABLE",
+            "lib.ts:TABLE",
+            "lib.ts:TABLE",
+        ],
+        ["", "", "", "", "lib.ts:cur", "", "lib.ts:cur"],
+        ["", "lib.ts:Row", "", "", "", "", ""],
+        ["lib.ts:helper", "", "", "", "", "", ""],
+        ["", "", "fs", "", "", "", ""],
+        ["", "", "", "console", "", "", ""],
+        ["", "", "", "", "", "other.ts:*", ""],
+    ];
+    for (name, expected) in names.iter().zip(expected) {
+        for name in [format!("{name}_"), format!("{name}In_")] {
+            assert_eq!(uses(&format!("{name}s")), expected, "{name}s");
+            assert_eq!(uses(&format!("{name}l")), expected, "{name}l");
+        }
+    }
+    assert_eq!(uses("hidden"), [""; 7]);
+}
+
+/// What a table holds changes with it: a function reading `API.cache`
+/// reads what `cache.push(1)` changed (PR #132's security review).
+#[test]
+fn ts_facts_change_a_table_with_the_module_state_it_holds() {
+    let mut lib = String::from(
+        r#"import { shared } from "./other.ts";
+const cache: number[] = [];
+let level = [0];
+let on = false;
+const FIXED = [1, 2];
+function make() { return { cache }; }
+const again = () => { if (level.length > 5) { return null; } return [make()]; };
+function row(n: number) { return { n, cache }; }
+function plain() { const size = () => { return cache; }; size(); return { rows: [1] }; }
+export function add(n: number): void { cache.push(n); }
+export function raise(): void { level = [level[0] + 1]; }
+export function flip(): void { on = !on; }
+"#,
+    );
+    let changing = [
+        ("SHORT", "{ cache }"),
+        ("LONG", "{ cache: cache }"),
+        ("LIST", "[cache]"),
+        ("SAME", "cache"),
+        ("SPREAD", "{ ...{ cache }, n: 1 }"),
+        ("FROZEN", "Object.freeze({ rows: { cache } })"),
+        ("MAP", "new Map([[1, cache]])"),
+        ("EITHER", "FIXED.length > 1 ? { cache } : null"),
+        ("LEVEL", "{ level }"),
+        ("SHARED", "{ shared }"),
+        ("HOLDER", "{ SHORT }"),
+        ("MADE", "make()"),
+        ("MADETWICE", "{ rows: again() }"),
+        ("FROM", "Array.from([{ cache }])"),
+        ("MAPPED", "FIXED.map((n) => ({ n, cache }))"),
+        ("BYNAME", "[1, 2].map(row)"),
+        (
+            "PAIRS",
+            "new Map(FIXED.map((n) => [n, { cache }] as const))",
+        ),
+        ("FOUND", "LIST.find((x) => x.length > 5)"),
+        ("GOT", "MAP.get(1)"),
+        ("COPIED", "[{ cache }].slice()"),
+        ("JOINED", "[{ rows: FIXED }].concat([{ rows: cache }])"),
+    ];
+    let fixed = [
+        ("TABLE", "{ FIXED }"),
+        ("COUNT", "{ n: 2 * FIXED.length }"),
+        ("LATER", "{ size: () => cache.length }"),
+        ("NAMES", "{ cache: 1, level: \"x\" }"),
+        ("FLAG", "{ on }"),
+        ("CLONE", "structuredClone({ cache })"),
+        ("PLAIN", "plain()"),
+        ("ROWS", "FIXED.map((n) => ({ n }))"),
+        ("HAS", "{ some: LIST.some((x) => x === cache) }"),
+    ];
+    for (name, value) in changing.iter().chain(&fixed) {
+        lib.push_str(&format!(
+            "const {name} = {value};\nexport function read{name}(): unknown {{ return {name} === null; }}\n"
+        ));
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    write(&src.join("package.json"), "{\"type\": \"module\"}\n");
+    write(&src.join("lib.ts"), &lib);
+    write(
+        &src.join("other.ts"),
+        "export const shared = new Set<number>();\nexport function put(n: number): void { shared.add(n); }\n",
+    );
+    let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+    let changing_reads = |name: &str| {
+        let id = format!("lib.ts:read{name}");
+        let f = facts.facts.functions.iter().find(|f| f.id == id);
+        let f = f.unwrap_or_else(|| panic!("{id}"));
+        assert_eq!(f.reads_state, [format!("lib.ts:{name}")], "{id}");
+        assert_eq!(f.writes_state, [""; 0], "{id}");
+        f.reads_changing_state.clone()
+    };
+    for (name, _) in changing {
+        assert_eq!(changing_reads(name), [format!("lib.ts:{name}")], "{name}");
+    }
+    for (name, _) in fixed {
+        assert_eq!(changing_reads(name), [""; 0], "{name}");
+    }
+}
+
+/// A `map` callback may hand on the elements it is given, and with them the
+/// module state they hold; and a binding is a copied primitive by what it
+/// starts with, not by its type alone (PR #132's third security review).
+#[test]
+fn ts_facts_change_a_table_with_the_elements_a_callback_is_handed() {
+    let mut lib = String::from(
+        r#"const cache: number[] = [];
+const TABLES = [{ id: 1, cache }];
+const GROWING = [1];
+let rows: any[] = [1];
+export let empty = null;
+let limit: number = 3;
+const same = (t: unknown) => t;
+export function add(n: number): void { cache.push(n); }
+export function grow(n: number): void { GROWING.push(n); }
+export function swap(): void { rows = [{ cache }]; }
+export function fill(): void { empty = [1] as any; }
+export function raise(): void { limit += 1; }
+"#,
+    );
+    let changing = [
+        (
+            "ELEMENTS",
+            "[{ id: 1, cache }].map((t) => ({ ...t, n: 2 }))",
+        ),
+        ("NAMED", "[{ id: 1, cache }].map(same)"),
+        (
+            "REDUCED",
+            "[{ id: 1, cache }].reduce((all, t) => ({ ...all, ...t }))",
+        ),
+        ("CONSTANT", "TABLES.map((t) => t)"),
+        (
+            "FILTERED",
+            "TABLES.filter((t) => t.id > 0).map((t) => ({ t }))",
+        ),
+        (
+            "ENTRIES",
+            "Object.fromEntries(TABLES.map((t) => [t.id, t]))",
+        ),
+        // A `let` may hold other elements later: it counts itself.
+        ("SWAPPED", "rows.map((t) => t)"),
+        ("EMPTY", "{ empty }"),
+    ];
+    let fixed = [
+        // Its own elements are numbers: `GROWING.push` adds none to it.
+        ("GROWN", "GROWING.map((n) => ({ n }))"),
+        ("LIMIT", "{ limit }"),
+    ];
+    for (name, value) in changing.iter().chain(&fixed) {
+        lib.push_str(&format!(
+            "const {name} = {value};\nexport function read{name}(): unknown {{ return {name} === null; }}\n"
+        ));
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    write(&src.join("package.json"), "{\"type\": \"module\"}\n");
+    write(&src.join("lib.ts"), &lib);
+    let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+    let changing_reads = |name: &str| {
+        let id = format!("lib.ts:read{name}");
+        let f = facts.facts.functions.iter().find(|f| f.id == id);
+        let f = f.unwrap_or_else(|| panic!("{id}"));
+        assert_eq!(f.reads_state, [format!("lib.ts:{name}")], "{id}");
+        assert_eq!(f.writes_state, [""; 0], "{id}");
+        f.reads_changing_state.clone()
+    };
+    for (name, _) in changing {
+        assert_eq!(changing_reads(name), [format!("lib.ts:{name}")], "{name}");
+    }
+    for (name, _) in fixed {
+        assert_eq!(changing_reads(name), [""; 0], "{name}");
+    }
+}
+
+/// n tables holding one `let` that is assigned once before them: asked for
+/// each table's type, the checker went back over the statements before it,
+/// 1.1 s for 4000 and 14 to 22 s for 16000 (PR #132's third security
+/// review). Four times the tables take at most four times as long and a
+/// second.
+#[test]
+fn ts_facts_of_16000_tables_holding_one_variable_read_in_time() {
+    let time = |n: usize| {
+        let mut lib = String::from(
+            "function note(n: number): number { return n; }\nlet s: number[] | null = [1];\ns = [2];\n",
+        );
+        for i in 0..n {
+            lib.push_str(&format!(
+                "note({i}); const t{i} = {{ s }}; const u{i} = {{ t{i} }};\n"
+            ));
+        }
+        let last = n - 1;
+        lib.push_str(&format!(
+            "export function add(): void {{ s!.push(1); }}\nexport function f(): unknown {{ return u{last} === null; }}\n"
+        ));
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        write(&src.join("package.json"), "{\"type\": \"module\"}\n");
+        write(&src.join("lib.ts"), &lib);
+        let start = std::time::Instant::now();
+        let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+        let took = start.elapsed();
+        let f = facts.facts.functions.iter().find(|f| f.id == "lib.ts:f");
+        assert_eq!(
+            f.unwrap().reads_changing_state,
+            [format!("lib.ts:u{last}")],
+            "{n}"
+        );
+        took
+    };
+    let (small, large) = (time(4000), time(16000));
+    println!("tables holding one variable: 4000 {small:?}, 16000 {large:?}");
+    assert!(
+        large <= small * 4 + std::time::Duration::from_secs(1),
+        "4000: {small:?}, 16000: {large:?}"
+    );
 }
 
 /// A standard method the project replaces runs project code (issue #99,
@@ -2832,6 +3131,608 @@ export function lookup(k: string): number {
     }
 }
 
+/// The parameters each function of a one-folder project changes.
+fn params_changed(
+    files: &[(&str, &str)],
+    what: &str,
+) -> std::collections::BTreeMap<String, Vec<String>> {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    write(&src.join("package.json"), "{\"type\": \"module\"}\n");
+    for (file, text) in files {
+        write(&src.join(file), text);
+    }
+    let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+    facts
+        .facts
+        .functions
+        .into_iter()
+        .map(|f| (f.id, f.mutated_params))
+        .collect()
+}
+
+/// A method an array only inherits is none of its own (issue #124, item
+/// 1): a project that puts `tap` on `Object.prototype`, assigned, by
+/// `Object.assign` or by `Object.defineProperty` with the method declared
+/// on `Array`, may hand back the array it was called on, so
+/// `const c = a.tap(); c.push(1)` changes the parameter also for an array
+/// of numbers, whose own methods give a fresh result
+/// (`freshStandardResult`). The results of the array's own methods stay
+/// fresh in the same projects (`a.slice().tap()` hands back the copy, also
+/// of a readonly array), also when `Object.prototype` holds another method
+/// of that name (`slice`, hidden by the array's own).
+#[test]
+fn ts_facts_follow_a_method_an_array_inherits() {
+    let lib = r#"export function inherited(a: number[]): number {
+  const c = a.tap();
+  c.push(1);
+  return c.length;
+}
+export function copied(a: number[]): number {
+  const c = a.slice().tap();
+  c.push(1);
+  return c.length;
+}
+export function copiedReadonly(a: readonly number[]): number {
+  const c = a.slice().tap();
+  c.push(1);
+  return c.length;
+}
+export function sliced(a: number[]): number {
+  const c = a.slice();
+  c.push(1);
+  return c.length;
+}
+export function mapped(a: number[]): string[] {
+  const c = a.map((x) => String(x));
+  c.sort();
+  return c;
+}
+export function split(a: string[]): string[] {
+  const c = a.join(",").split(",");
+  c.push("x");
+  return c;
+}
+"#;
+    let on_object = "declare global {\n  interface Object {\n    tap<T>(this: T): T;\n  }\n}\n";
+    let on_array = "declare global {\n  interface Array<T> {\n    tap(): T[];\n  }\n}\n";
+    let body = "function <T>(this: T): T {\n  return this;\n}";
+    let own = lib.replace(".tap()", ".slice()");
+    // (name, lib.ts, patch.ts, what `inherited` changes)
+    let projects: [(&str, &str, String, &[&str]); 4] = [
+        (
+            "assigned",
+            lib,
+            format!("{on_object}Object.prototype.tap = {body};\nexport {{}};\n"),
+            &["a"],
+        ),
+        (
+            "object-assign",
+            lib,
+            format!(
+                "{on_object}Object.assign(Object.prototype, {{ tap: {body} }});\nexport {{}};\n"
+            ),
+            &["a"],
+        ),
+        (
+            "declared-on-array",
+            lib,
+            format!(
+                "{on_array}Object.defineProperty(Object.prototype, \"tap\", {{ value: {body} }});\nexport {{}};\n"
+            ),
+            &["a"],
+        ),
+        (
+            "hidden",
+            &own,
+            format!(
+                "Object.defineProperty(Object.prototype, \"slice\", {{ value: {body} }});\nexport {{}};\n"
+            ),
+            &[],
+        ),
+    ];
+    for (name, lib, patch, want) in projects {
+        let params = params_changed(&[("lib.ts", lib), ("patch.ts", &patch)], name);
+        assert_eq!(params["lib.ts:inherited"], want, "{name}");
+        for f in ["copied", "copiedReadonly", "sliced", "mapped", "split"] {
+            let params = &params[&format!("lib.ts:{f}")];
+            assert!(params.is_empty(), "{name}: {f}: {params:?}");
+        }
+    }
+}
+
+/// A method a declaration file adds to `Array` is not the library's either
+/// (PR #126, both first reviews): `tap` declared in the project's own
+/// `globals.d.ts` or in a package's `index.d.ts` may hand back the array it
+/// was called on. The array's own `slice` stays fresh beside it.
+#[test]
+fn ts_facts_follow_an_array_method_a_declaration_file_adds() {
+    let lib = r#"export function inherited(a: number[]): number {
+  const c = a.tap();
+  c.push(1);
+  return c.length;
+}
+export function sliced(a: number[]): number {
+  const c = a.slice();
+  c.push(1);
+  return c.length;
+}
+"#;
+    let member = "interface Array<T> {\n  tap(): T[];\n}\n";
+    let patch = r#"Object.defineProperty(Object.prototype, "tap", {
+  value: function <T>(this: T): T {
+    return this;
+  },
+});
+export {};
+"#;
+    let referenced = format!("/// <reference path=\"./globals.d.ts\" />\n{lib}");
+    let imported = format!("import \"array-tap\";\n{lib}");
+    let package = format!("declare global {{\n{member}}}\nexport {{}};\n");
+    let projects: [(&str, Vec<(&str, &str)>); 2] = [
+        (
+            "referenced",
+            vec![("lib.ts", &referenced), ("globals.d.ts", member)],
+        ),
+        (
+            "package",
+            vec![
+                ("lib.ts", &imported),
+                (
+                    "node_modules/array-tap/package.json",
+                    "{\"name\": \"array-tap\", \"types\": \"index.d.ts\"}\n",
+                ),
+                ("node_modules/array-tap/index.d.ts", &package),
+            ],
+        ),
+    ];
+    for (name, mut files) in projects {
+        files.push(("patch.ts", patch));
+        let params = params_changed(&files, name);
+        assert_eq!(params["lib.ts:inherited"], ["a"], "{name}");
+        let sliced = &params["lib.ts:sliced"];
+        assert!(sliced.is_empty(), "{name}: {sliced:?}");
+    }
+}
+
+/// `reduce` and `reduceRight` of an array of arrays may hand back one of
+/// its elements (PR #126, first security review): `const c = a.reduce((x,
+/// y) => (x.length > y.length ? x : y)); c.push(1)` changes a row of `a`,
+/// although the result is typed `number[]` like a fresh one. Rows joined
+/// into a new array count as well (`joined`: the callback is not read). A
+/// `reduce` of numbers has no element to hand back, a sum is no array, and
+/// `flat()` makes a new one.
+#[test]
+fn ts_facts_follow_a_row_reduce_hands_back() {
+    let lib = r#"export function longest(a: number[][]): void {
+  const c = a.reduce((x, y) => (x.length > y.length ? x : y));
+  c.push(1);
+}
+export function longestRight(a: number[][]): void {
+  const c = a.reduceRight((x, y) => (x.length > y.length ? x : y));
+  c.push(1);
+}
+export function joined(a: number[][]): number[] {
+  const c = a.reduce<number[]>((s, r) => s.concat(r), []);
+  c.push(1);
+  return c;
+}
+export function gathered(a: number[]): number[] {
+  const c = a.reduce<number[]>((s, x) => s.concat(x), []);
+  c.push(1);
+  return c;
+}
+export function total(a: number[][]): number {
+  let n = a.reduce((s, r) => s + r.length, 0);
+  n += 1;
+  return n;
+}
+export function flat(a: number[][]): number[] {
+  const c = a.flat();
+  c.push(1);
+  return c;
+}
+"#;
+    let params = params_changed(&[("lib.ts", lib)], "reduce");
+    for f in ["longest", "longestRight", "joined"] {
+        assert_eq!(params[&format!("lib.ts:{f}")], ["a"], "{f}");
+    }
+    for f in ["gathered", "total", "flat"] {
+        let params = &params[&format!("lib.ts:{f}")];
+        assert!(params.is_empty(), "{f}: {params:?}");
+    }
+}
+
+/// A parameter handed to a function written inside the function and changed
+/// there (issue #124): called by its own name or by the local it is bound
+/// or assigned to, before or after it is declared, at once (`((b) =>
+/// ..)(a)`), through `.call`, with a spread, through a default, and handed
+/// to a method by name. The recursive helper that fills its last argument
+/// (`walk(n - 1, out)`) is the common one.
+#[test]
+fn ts_facts_follow_a_parameter_into_an_inner_function() {
+    let lib = r#"export function walked(a: number[]): void {
+  const walk = (n: number, out: number[]): void => { out.push(n); if (n > 0) walk(n - 1, out); };
+  walk(2, a);
+}
+export function declared(a: number[]): void {
+  function add(list: number[]): void { list.push(1); }
+  add(a);
+}
+export function before(a: number[]): void {
+  add(a);
+  function add(list: number[]): void { list.push(1); }
+}
+export function overloaded(a: number[]): void {
+  function add(list: number[]): void;
+  function add(list: string[]): void;
+  function add(list: any): void { list.push(1); }
+  add(a);
+}
+export function expression(a: number[]): void {
+  const g = function (b: number[]): void { b.push(1); };
+  g(a);
+}
+export function byItsOwnName(a: number[][]): void {
+  const g = function down(b: number[][], n: number): void { if (n > 0) down(a, n - 1); else b.push([]); };
+  g([], 1);
+}
+export function defaulted(a: number[]): void {
+  const g = (b = a): void => { b.push(1); };
+  g();
+}
+export function patternDefault(a: number[], o: { xs?: number[] }): void {
+  const g = ({ xs = a }: { xs?: number[] }): void => { xs.push(1); };
+  g({});
+}
+export function calledAtOnce(a: number[]): void {
+  ((b: number[]) => { b.push(1); })(a);
+}
+export function calledWithThis(a: number[]): void {
+  function add(this: unknown, b: number[]): void { b.push(1); }
+  add.call(null, a);
+}
+export function thisParameter(a: number[]): void {
+  function add(this: void, n: number, b: number[]): void { b.push(n); }
+  add(1, a);
+}
+export function assignedLater(a: number[]): void {
+  let g: (b: number[]) => void;
+  g = (b) => { b.push(1); };
+  g(a);
+}
+export function byName(a: number[][]): void {
+  const add = (b: number[]): void => { b.push(1); };
+  a.forEach(add);
+}
+export function reducedByName(a: number[], b: number[]): number[] {
+  const step = (s: number[], x: number): number[] => { s.push(x); return s; };
+  return b.reduce(step, a);
+}
+export function spread(a: [number, number[]]): void {
+  const g = (n: number, b: number[]): void => { b.push(n); };
+  g(...a);
+}
+export function rest(a: number[]): void {
+  const g = (...all: number[][]): void => { all[1].push(1); };
+  g([], a);
+}
+export function row(a: { rows: number[][] }): void {
+  const g = (b: number[]): void => { b.push(1); };
+  g(a.rows[0]);
+}
+export function twoDeep(a: number[]): void {
+  const inner = (b: number[]): void => { b.push(1); };
+  const outer = (c: number[]): void => { inner(c); };
+  outer(a);
+}
+export function local(a: number[]): void {
+  const b = a;
+  const g = (c: number[]): void => { const d = c; d.push(1); };
+  g(b);
+}
+export function copiedRow(a: number[][]): void {
+  const g = (b: number[][]): void => { b[0].push(1); };
+  g(a.slice());
+}
+export function secondWritesDeeper(a: number[][]): void {
+  let g = (b: number[][]): void => { b.push([]); };
+  g(a.slice());
+  g = (b) => { b[0].push(1); };
+}
+export function firstWritesDeeper(a: number[][]): void {
+  let g = (b: number[][]): void => { b[0].push(1); };
+  g(a.slice());
+  g = (b) => { b.push([]); };
+}
+export function afterSpread(a: number[], n: []): void {
+  const g = (x: number, b: number[]): void => { b.push(x); };
+  g(...n, 1, a);
+}
+export function beforeSpread(a: number[], n: [number[], number[]]): void {
+  const g = (b: number[], c: number[], d: number[]): void => { c.length = 0; d.push(b.length); };
+  g(a, ...n);
+}
+export function restOfReduce(a: { n: number }[]): void {
+  a.reduce((...xs: any[]) => { xs[1].n = 1; return xs[0]; }, 0);
+}
+"#;
+    let params = params_changed(&[("lib.ts", lib)], "inner functions");
+    assert_eq!(params.len(), 25);
+    for (f, params) in &params {
+        // What the spread holds may be the second argument as well, and an
+        // argument before it is the parameter at its own position only.
+        let expected: &[&str] = match f.as_str() {
+            "lib.ts:afterSpread" => &["a", "n"],
+            "lib.ts:beforeSpread" => &["n"],
+            _ => &["a"],
+        };
+        assert_eq!(*params, expected, "{f}");
+    }
+}
+
+/// An inner function that changes what it is handed changes no parameter it
+/// is not handed (issue #124): a new array, a copy, an argument at another
+/// position, the array of a rest parameter, a function never called.
+#[test]
+fn ts_facts_keep_a_parameter_an_inner_function_does_not_change() {
+    let lib = r#"export function collected(a: number[]): number[] {
+  const out: number[] = [];
+  const walk = (n: number, xs: number[]): void => { xs.push(n); if (n > 0) walk(n - 1, xs); };
+  walk(a.length, out);
+  return out;
+}
+export function otherPosition(a: number[]): number[] {
+  const g = (n: number[], xs: number[]): number[] => { xs.push(n.length); return xs; };
+  return g(a, []);
+}
+export function copied(a: number[]): number[] {
+  const g = (b: number[]): number[] => { b.push(1); return b; };
+  return g(a.slice());
+}
+export function onlyRead(a: number[]): number {
+  const g = (b: number[]): number => b.length;
+  return g(a);
+}
+export function restItself(a: number[]): number {
+  const g = (...all: number[][]): number => { all.push([]); return all.length; };
+  return g(a);
+}
+export function neverCalled(a: number[]): number {
+  const g = (b: number[]): void => { b.push(1); };
+  return a.length + (g ? 1 : 0);
+}
+export function another(a: number[]): number {
+  const g = (b: number[]): void => { b.push(1); };
+  const h = (b: number[]): number => b.length;
+  g([]);
+  return h(a);
+}
+"#;
+    let params = params_changed(&[("lib.ts", lib)], "inner functions, unchanged");
+    assert_eq!(params.len(), 7);
+    for (f, params) in &params {
+        assert!(params.is_empty(), "{f}: {params:?}");
+    }
+}
+
+/// What `splice` takes out is a new array of the receiver's elements, as
+/// `slice` gives one: changing such an element changes the parameter it
+/// came from, through a copy and a local, and changing only the array
+/// taken out does not.
+#[test]
+fn ts_facts_read_what_splice_takes_out_as_a_copy() {
+    let lib = r#"export type Row = { n: number };
+export function ofACopy(a: Row[]): void {
+  a.slice().splice(0, 1)[0].n = 9;
+}
+export function ofALocalCopy(a: Row[]): void {
+  const c = a.slice();
+  const out = c.splice(0, 1);
+  out[0].n = 9;
+}
+export function arrayOnly(a: Row[], x: Row): number {
+  const c = a.slice();
+  const out = c.splice(0, 1);
+  out.push(x);
+  return out.length;
+}
+"#;
+    let params = params_changed(&[("lib.ts", lib)], "splice");
+    assert_eq!(params.len(), 3);
+    for (f, params) in &params {
+        let expected: &[&str] = match f.as_str() {
+            "lib.ts:arrayOnly" => &[],
+            _ => &["a"],
+        };
+        assert_eq!(*params, expected, "{f}");
+    }
+}
+
+/// The rest parameter of a callback handed to a method counts as a whole
+/// (PR #128's first review): an element may be taken out of its array in a
+/// way no chain is followed through (`shift` of an `any`), and only the
+/// array is known to be written then.
+#[test]
+fn ts_facts_count_the_rest_parameter_of_a_callback_whole() {
+    let lib = r#"export function spliced(a: number[][]): void {
+  a.forEach((...xs: any[]) => { xs.splice(0, 1)[0].push(9); });
+}
+export function shifted(a: number[][]): void {
+  a.forEach((...xs: any) => { xs.shift().push(9); });
+}
+export function byName(a: number[][]): void {
+  const g = (...xs: any): void => { xs.shift().push(9); };
+  a.forEach(g);
+}
+export function reduced(a: number[][], b: number[]): void {
+  b.reduce((...xs: any) => { xs.shift().push(9); return a; }, a);
+}
+export function second(a: number[][]): void {
+  a.forEach((n, ...xs: any) => { xs.pop().push(n); });
+}
+"#;
+    let params = params_changed(&[("lib.ts", lib)], "rest of a callback");
+    assert_eq!(params.len(), 5);
+    for (f, params) in &params {
+        // `reduce` hands the callback its receiver's elements as well.
+        let expected: &[&str] = match f.as_str() {
+            "lib.ts:reduced" => &["a", "b"],
+            _ => &["a"],
+        };
+        assert_eq!(*params, expected, "{f}");
+    }
+}
+
+/// 16000 functions of one name, each changing its rest parameter, called
+/// once with 64000 arguments, take about as long as 16000 changing their
+/// first one (PR #128's first security review): each looked again at every
+/// argument the others had been handed, 9 s where this takes 1.3.
+#[test]
+fn ts_facts_of_16000_rest_parameters_of_one_name_read_in_time() {
+    let n = 16_000;
+    let mut took = Vec::new();
+    for parameter in ["b: any", "...b: any"] {
+        let mut lib = String::from("export function f(a: number[]): void {\n  let g: any;\n");
+        for _ in 0..n {
+            lib.push_str(&format!("  g = ({parameter}) => {{ b[0].n = 1; }};\n"));
+        }
+        lib.push_str(&format!("  g(a, {}a);\n}}\n", "0, ".repeat(4 * n)));
+        let mut fastest = f64::MAX;
+        for _ in 0..2 {
+            let start = std::time::Instant::now();
+            let params = params_changed(&[("lib.ts", &lib)], parameter);
+            fastest = fastest.min(start.elapsed().as_secs_f64());
+            assert_eq!(params["lib.ts:f"], ["a"], "{parameter}");
+        }
+        took.push(fastest);
+    }
+    assert!(took[1] < 3.0 * took[0] + 1.0, "{took:?}");
+}
+
+/// An array method replaced behind a cast of the member itself (issue
+/// #124, item 2): `(Array.prototype.slice as unknown) = ..`, `(<unknown>..)
+/// = ..`, `(.. satisfies unknown) = ..` and `delete (.. as any)` change
+/// `slice` as the plain assignment does, and no other method. Reading the
+/// member through a cast changes nothing.
+#[test]
+fn ts_facts_read_a_replaced_method_behind_a_cast() {
+    let lib = r#"export type Row = { n: number };
+export function pushSlice(a: Row[], x: Row): number {
+  a.slice().push(x);
+  return 0;
+}
+export function pushFilter(a: Row[], x: Row): number {
+  a.filter((r) => r.n > 0).push(x);
+  return 0;
+}
+"#;
+    let body = "function <T>(this: T[]): T[] {\n  return this;\n}";
+    let projects: [(&str, String, &[&str]); 5] = [
+        (
+            "as",
+            format!("(Array.prototype.slice as unknown) = {body};\n"),
+            &["a"],
+        ),
+        (
+            "angle",
+            format!("(<unknown>Array.prototype.slice) = {body};\n"),
+            &["a"],
+        ),
+        (
+            "satisfies",
+            format!("(Array.prototype.slice satisfies unknown) = {body};\n"),
+            &["a"],
+        ),
+        (
+            "delete",
+            "// eslint-disable-next-line @typescript-eslint/no-explicit-any\ndelete (Array.prototype.slice as any);\n".into(),
+            &["a"],
+        ),
+        (
+            "read",
+            "export const own = Array.prototype.slice as unknown;\n".into(),
+            &[],
+        ),
+    ];
+    for (name, patch, want) in projects {
+        let params = params_changed(&[("lib.ts", lib), ("patch.ts", &patch)], name);
+        assert_eq!(params["lib.ts:pushSlice"], want, "{name}");
+        assert!(params["lib.ts:pushFilter"].is_empty(), "{name}: {params:?}");
+    }
+}
+
+/// A parameter is followed through any number of local names (issue #124,
+/// item 3): the walk ended 8 names away, so the write through the ninth
+/// (`v9`) was none. At 8, 9, 10 and 4000 names: a write of the array
+/// (`array`) and of an element of its copy (`element`) change `a` and only
+/// `a`; a write of the copy itself (`copy`) changes no parameter.
+#[test]
+fn ts_facts_follow_a_parameter_through_any_number_of_names() {
+    let lengths = [8usize, 9, 10, 4000];
+    let mut lib = String::from("export type Row = { n: number };\n");
+    for n in lengths {
+        for (name, first, write) in [
+            ("array", "a", ".push(x)"),
+            ("element", "a.slice()", "[0].n = x.n"),
+            ("copy", "a.slice()", ".push(x)"),
+        ] {
+            lib.push_str(&format!(
+                "export function {name}{n}(a: Row[], b: Row[], x: Row): number {{\n  const v1: Row[] = {first};\n"
+            ));
+            for i in 2..=n {
+                lib.push_str(&format!("  const v{i}: Row[] = v{};\n", i - 1));
+            }
+            lib.push_str(&format!("  v{n}{write};\n  return b.length;\n}}\n"));
+        }
+    }
+    let params = params_changed(&[("lib.ts", &lib)], "names");
+    for n in lengths {
+        assert_eq!(params[&format!("lib.ts:array{n}")], ["a"], "array{n}");
+        assert_eq!(params[&format!("lib.ts:element{n}")], ["a"], "element{n}");
+        let copy = &params[&format!("lib.ts:copy{n}")];
+        assert!(copy.is_empty(), "copy{n}: {copy:?}");
+    }
+}
+
+/// 2000 functions each writing the end of a chain of 2000 names outside
+/// them (a `var` of a module-level block, no module state) take about as
+/// long as 2000 functions writing its first name (PR #126, first security
+/// review): walking the chain again for every function took 12 s and more
+/// where this takes under one. Each keeps the faster of two runs.
+#[test]
+fn ts_facts_of_2000_writes_to_a_chain_outside_read_in_time() {
+    let n = 2000;
+    let mut took = Vec::new();
+    for end in [1, n] {
+        let mut lib = String::from("if (true) {\n  var v0: number[] = [];\n");
+        for i in 1..=n {
+            lib.push_str(&format!("  var v{i}: number[] = v{};\n", i - 1));
+        }
+        lib.push_str("}\n");
+        for i in 0..n {
+            lib.push_str(&format!(
+                "export function f{i}(a: number[]): void {{\n  v{end}.push(a.length);\n}}\n"
+            ));
+        }
+        let mut fastest = f64::MAX;
+        for _ in 0..2 {
+            let started = Instant::now();
+            let params = params_changed(&[("lib.ts", &lib)], "outside");
+            fastest = fastest.min(started.elapsed().as_secs_f64());
+            assert_eq!(params.len(), n);
+            assert!(params.values().all(Vec::is_empty), "v{end}");
+        }
+        took.push(fastest);
+    }
+    assert!(
+        took[1] < 2.0 * took[0] + 2.0,
+        "first name {:.2}s, last name {:.2}s",
+        took[0],
+        took[1]
+    );
+}
+
 /// `suggest` on a project with an unnamed default function and class
 /// (issue #101, Argus's note 2 on PR #100's third review): the extractor no
 /// longer stops it, and the facts' rule for such an export (no project
@@ -3090,8 +3991,7 @@ export function dReadRows(): number {
 /// one of n properties of one table, a chain of n locals each handed the
 /// one before (the last called), n functions each finding a name in a
 /// typed table of functions, n bindings each made by a function returning
-/// the next one's call, n callbacks each handed a table's rows, and a
-/// namespace of n exports read by name and handed on n times each.
+/// the next one's call, and n callbacks each handed a table's rows.
 fn opaque_shapes(src: &Path, n: usize) {
     write(&src.join("package.json"), "{\"type\": \"module\"}\n");
     let mut table = String::from("const T = {\n");
@@ -3140,9 +4040,16 @@ fn opaque_shapes(src: &Path, n: usize) {
         ));
     }
     write(&src.join("rows.ts"), &rows);
-    // A module of n exports reached through a namespace: n functions each
-    // reading one by name, n each handing the namespace on (issue #99,
-    // Argus on PR #100).
+}
+
+/// A module of n exports reached through a namespace: n functions each
+/// reading one by name, n each handing the namespace on (issue #99, Argus
+/// on PR #100). A program of its own: with `opaque_shapes` the n=4000 one
+/// took 730 MiB of the frontend's 1 GiB data limit, and a CI runner once
+/// ended it with `std::bad_alloc` (issue #123). Apart they take 600 and
+/// 640 MiB (measured on aarch64).
+fn namespace_shapes(src: &Path, n: usize) {
+    write(&src.join("package.json"), "{\"type\": \"module\"}\n");
     let mut exported = String::new();
     for i in 0..n {
         exported.push_str(&format!("export const b{i} = {{ n: [{i}] }};\n"));
@@ -3217,6 +4124,42 @@ fn ts_facts_of_2000_opaque_uses_read_in_time() {
             // However deep the chain of calls, a0 gets a class: a read or,
             // past the stack, a write of what is not known.
             assert!(f("made.ts:last").writes_state.len() <= 1);
+            fastest = fastest.min(elapsed);
+        }
+        took.push(fastest);
+    }
+    assert!(
+        took[1] < 3.0 * took[0] + 1.0,
+        "n=2000 {:.2}s, n=4000 {:.2}s",
+        took[0],
+        took[1]
+    );
+}
+
+/// The facts of `namespace_shapes`, n = 2000 and 4000, in linear time (4000
+/// within three times 2000 plus a second), with what each shape must find.
+#[test]
+fn ts_facts_of_2000_namespace_uses_read_in_time() {
+    let mut took = Vec::new();
+    for n in [2000usize, 4000] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        namespace_shapes(&src, n);
+        let mut fastest = f64::MAX;
+        for _ in 0..2 {
+            let started = Instant::now();
+            let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+            let elapsed = started.elapsed().as_secs_f64();
+            assert!(elapsed < 60.0, "n={n}: {elapsed:.2}s");
+            let f = |id: &str| {
+                facts
+                    .facts
+                    .functions
+                    .iter()
+                    .find(|f| f.id == id)
+                    .unwrap_or_else(|| panic!("{id}"))
+            };
+            let last = n - 1;
             let u = f(&format!("ns.ts:u{last}"));
             assert_eq!(u.reads_state, [format!("exported.ts:b{last}")]);
             assert_eq!(u.reads_changing_state, u.reads_state);
