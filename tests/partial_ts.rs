@@ -114,11 +114,12 @@ fn copy_tree(from: &Path, to: &Path) {
 }
 
 /// The profile puts the matching core in the top three; the framework
-/// layer, the I/O and the entry file each say why they stay. The third is
-/// `similarity`, a call of which takes about as long as the boundary costs
-/// (0.6 µs): on a fast machine it is timed below that (0.47 to 0.52 µs,
-/// issue #123) and its score is no gain, so only then may another
-/// function stand there.
+/// layer, the I/O and the entry file each say why they stay. Which of the
+/// core is third depends on the machine (issue #123): `similarity`, or
+/// `distance` it calls. The boundary costs a call of `similarity` 1.66 µs
+/// (its values and strings counted), about what the call takes: timed
+/// below that (0.5 µs on a fast machine) its score is no gain, and only
+/// then may a function outside the core be third.
 #[test]
 fn suggest_puts_the_ts_core_in_the_top_three() {
     let dir = tempfile::tempdir().unwrap();
@@ -136,9 +137,14 @@ fn suggest_puts_the_ts_core_in_the_top_three() {
     assert!(top.contains(&"matchcore.ts:rank"), "{top:?}");
     let similarity = entry(&report, "matchcore.ts:similarity");
     assert!(
-        top.contains(&"matchcore.ts:similarity") || similarity["score_s"].as_f64().unwrap() <= 0.0,
+        top.iter().all(|id| id.starts_with("matchcore.ts:"))
+            || similarity["score_s"].as_f64().unwrap() <= 0.0,
         "{top:?} {similarity}"
     );
+    // Not because the boundary is counted too high.
+    let calls = similarity["profile"]["calls"].as_f64().unwrap();
+    let boundary = similarity["boundary_s"].as_f64().unwrap();
+    assert!(boundary / calls < 2e-6, "{similarity}");
     // The bundle in source order.
     let rank = entry(&report, "matchcore.ts:rank");
     assert_eq!(
@@ -3484,9 +3490,9 @@ fn opaque_shapes(src: &Path, n: usize) {
 /// A module of n exports reached through a namespace: n functions each
 /// reading one by name, n each handing the namespace on (issue #99, Argus
 /// on PR #100). A program of its own: with `opaque_shapes` the n=4000 one
-/// took 839 MiB of the frontend's 1 GiB data limit, and a CI runner once
+/// took 730 MiB of the frontend's 1 GiB data limit, and a CI runner once
 /// ended it with `std::bad_alloc` (issue #123). Apart they take 600 and
-/// 699 MiB (measured on aarch64).
+/// 640 MiB (measured on aarch64).
 fn namespace_shapes(src: &Path, n: usize) {
     write(&src.join("package.json"), "{\"type\": \"module\"}\n");
     let mut exported = String::new();
