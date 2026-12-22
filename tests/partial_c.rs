@@ -3360,6 +3360,167 @@ fn a_c_nul_loop_started_right_before_it_is_a_string() {
     }
 }
 
+/// A `%m` beside a year or a minute is a month (issue #121, the code
+/// review of PR #119): `%Y`, `%y` and `%M` are no conversions of `printf`
+/// (C23 has none, glibc prints them back as written), so a literal
+/// holding one is a date format for `strftime` wherever it is kept (a
+/// variable, a table at file scope, a macro in a struct, the program's
+/// own wrapper), and the functions calling what sets `errno` are
+/// candidates again. Text handed straight to `puts` or `fputs` is no
+/// format either. What may still reach `printf` reads `errno` as before:
+/// a `%m` beside `%d` or `%H` only, a date format with a `%%` in it (a
+/// format of two passes: `strftime` leaves `%m` for `printf`), a `%Y`
+/// that is a percent sign and a `Y` (`5%%YoY`), and text kept in a
+/// variable before it is printed.
+#[test]
+fn a_c_month_in_a_date_format_reads_no_errno() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = probe_sample(
+        dir.path(),
+        "errm",
+        &[
+            ("errm.h", ERRM_H),
+            ("errm.c", ERRM_C),
+            ("main.c", ERRM_MAIN),
+        ],
+    );
+    let main_with = |file: &str, report: &str| {
+        let text = ERRM_MAIN
+            .replace("/*FILE*/\n", file)
+            .replace("/*REPORT*/\n", report);
+        assert_ne!(text, ERRM_MAIN, "{file}{report}");
+        text
+    };
+    let day = "    char day[32];\n    time_t t = 0;\n";
+    let stamp = "static void stamp(char *out, size_t size, const char *fmt)\n{\n    time_t t = 0;\n    strftime(out, size, fmt, gmtime(&t));\n}\n";
+    let mut wrong = Vec::new();
+    for (file, report) in [
+        // Kept in a variable.
+        (
+            "",
+            format!(
+                "{day}    const char *fmt = \"%Y-%m-%d\";\n    strftime(day, sizeof day, fmt, gmtime(&t));\n    puts(day);\n"
+            ),
+        ),
+        // In a table at file scope, a two-digit year in the second.
+        (
+            "static const char *const DATE_FORMATS[] = {\"%Y-%m-%d\", \"%d/%m/%y\"};\n",
+            format!(
+                "{day}    strftime(day, sizeof day, DATE_FORMATS[argc > 3], gmtime(&t));\n    puts(day);\n"
+            ),
+        ),
+        // Through the program's own wrapper.
+        (
+            stamp,
+            "    char day[32];\n    stamp(day, sizeof day, \"%m/%d/%Y\");\n    puts(day);\n"
+                .to_string(),
+        ),
+        // A macro in a struct.
+        (
+            "#define STAMP_FMT \"%Y%m%d-%H%M\"\nstruct style {\n    const char *fmt;\n    int utc;\n};\nstatic const struct style STYLE = {STAMP_FMT, 1};\n",
+            format!("{day}    strftime(day, sizeof day, STYLE.fmt, gmtime(&t));\n    puts(day);\n"),
+        ),
+        // The minute is its only letter `printf` has no use for.
+        (
+            "",
+            format!(
+                "{day}    const char *fmt = \"%m-%d %H:%M\";\n    strftime(day, sizeof day, fmt, gmtime(&t));\n    puts(day);\n"
+            ),
+        ),
+        // Text printed as it is.
+        ("", "    puts(\"100%match\");\n".to_string()),
+        ("", "    fputs(\"save 50% more\\n\", stdout);\n".to_string()),
+        (
+            "",
+            "    puts(argc > 3 ? \"50% more\" : (\"100%match\"));\n".to_string(),
+        ),
+    ] {
+        write(&sample.join("src/main.c"), &main_with(file, &report));
+        let found = suggest(&sample, dir.path());
+        for id in ["errm.c:root", "errm.c:parse_num", "errm.c:twice"] {
+            let e = entry(&found, id);
+            if e["reasons"] != json!([]) {
+                wrong.push(format!("{id} stays in C: {e}\n{file}{report}"));
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} not as expected:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+
+    // Still a read: nothing in the literal says it cannot reach `printf`.
+    let in_main = "errno를 읽으므로(main.c:main의 문자열 리터럴에 있는 %m)";
+    let in_file = "errno를 읽으므로(main.c의 문자열 리터럴에 있는 %m)";
+    let mut missed = Vec::new();
+    for (file, report, place) in [
+        // A month and a day only, an hour only.
+        (
+            "",
+            format!("{day}    const char *fmt = \"%m/%d\";\n    strftime(day, sizeof day, fmt, gmtime(&t));\n    puts(day);\n"),
+            in_main,
+        ),
+        (
+            "",
+            format!("{day}    const char *fmt = \"%H: %m\";\n    strftime(day, sizeof day, fmt, gmtime(&t));\n    puts(day);\n"),
+            in_main,
+        ),
+        // Two passes: `strftime` turns `%%m` into the `%m` `fprintf` prints.
+        (
+            "",
+            format!("{day}    const char *two = \"%Y-%m-%d %%s: %%m\\n\";\n    strftime(day, sizeof day, two, gmtime(&t));\n    fprintf(stderr, day, \"root\");\n"),
+            in_main,
+        ),
+        (
+            "static const char *const TWO = \"%y%m%d %%m\\n\";\n",
+            format!("{day}    strftime(day, sizeof day, TWO, gmtime(&t));\n    fprintf(stderr, day);\n"),
+            in_file,
+        ),
+        // A percent sign and a `Y`: a format `printf` takes.
+        (
+            "",
+            "    if (r != r)\n        printf(\"growth 5%%YoY: %m\\n\");\n".to_string(),
+            in_main,
+        ),
+        // Not `puts`: the same text as a format, and kept in a variable.
+        (
+            "",
+            "    if (r != r)\n        printf(\"100%match\\n\");\n".to_string(),
+            in_main,
+        ),
+        (
+            "",
+            "    const char *text = \"100%match\";\n    puts(text);\n".to_string(),
+            in_main,
+        ),
+        // The stream of `fputs` is no text.
+        (
+            "",
+            "    const char *fmt = argc > 3 ? \"%s\" : \"root: %m\\n\";\n    fputs(\"done\\n\", stdout);\n    if (r != r)\n        fprintf(stderr, fmt, \"x\");\n".to_string(),
+            in_main,
+        ),
+    ] {
+        write(&sample.join("src/main.c"), &main_with(file, &report));
+        let found = suggest(&sample, dir.path());
+        for id in ["errm.c:root", "errm.c:parse_num"] {
+            if !reason_with(&found, id, "io", place) {
+                missed.push(format!(
+                    "{id} is not io: {}\n{file}{report}",
+                    entry(&found, id)
+                ));
+            }
+        }
+    }
+    assert!(
+        missed.is_empty(),
+        "{} missed:\n{}",
+        missed.len(),
+        missed.join("\n")
+    );
+}
+
 /// Functions per file in the shapes below. clang's tree is about 50 KB a
 /// function here, and a file of 2000 is past the C frontend's 48 MB cap
 /// on it (refused, as it should be): the n functions are spread over

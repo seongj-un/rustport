@@ -27,7 +27,8 @@ pub struct CFacts {
     /// profile build registers each of them in that unit.
     pub units: Vec<UnitFunctions>,
     /// The files with a string literal outside any function (a variable's
-    /// initializer) that holds a `%m` conversion ([`prints_errno`]).
+    /// initializer) that holds a `%m` conversion printing `errno`
+    /// ([`prints_errno`]).
     pub errno_formats: BTreeSet<String>,
 }
 
@@ -72,9 +73,10 @@ pub struct CFunction {
     pub statics: BTreeSet<String>,
     /// A `FILE` type appears in it.
     pub file_type: bool,
-    /// A string literal in it holds a `%m` conversion ([`prints_errno`]),
-    /// other than one handed straight to a function that reads `%m`
-    /// another way ([`OTHER_FORMATS`]).
+    /// A string literal in it holds a `%m` conversion that prints `errno`
+    /// ([`prints_errno`]), other than one handed straight to a function
+    /// that reads `%m` another way ([`OTHER_FORMATS`]) or prints the text
+    /// as it is ([`PLAIN_TEXT`]).
     pub errno_format: bool,
     pub safety: SafetyCounts,
     pub loop_depth: u32,
@@ -603,6 +605,10 @@ pub const OTHER_FORMATS: &[&str] = &[
     "__isoc23_vsscanf",
 ];
 
+/// Functions that print a string as it is: a string literal handed
+/// straight to one of them is no format.
+pub const PLAIN_TEXT: &[&str] = &["puts", "fputs"];
+
 /// A format that prints `errno`: a `%m` conversion, which glibc and musl
 /// print as `strerror(errno)` in `printf`, `syslog` and their kin, read
 /// from a string literal as clang prints it. After the `%`, flags, a
@@ -610,8 +616,17 @@ pub const OTHER_FORMATS: &[&str] = &[
 /// (`%-20m`, `%#m`); `%%` is a percent sign. Every string literal of a
 /// program is read as a format: one kept in a variable or handed to the
 /// program's own wrapper reaches `printf` unseen.
+///
+/// But for a date format, whose `%m` is the month: a literal holding a
+/// `%Y`, `%y` or `%M` conversion (the year and the minute of `strftime`)
+/// and no `%%`. None of the three is a conversion or a length modifier
+/// of `printf`, in C23 or in glibc, so the literal is no format `printf`
+/// takes (`%H` is left out: C23 makes `H` a length modifier). With a
+/// `%%` it may be a format of two passes, `strftime` turning `%%m` into
+/// the `%m` that `printf` prints.
 pub fn prints_errno(literal: &str) -> bool {
     let bytes = literal.as_bytes();
+    let (mut errno, mut date, mut percent) = (false, false, false);
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] != b'%' {
@@ -626,12 +641,14 @@ pub fn prints_errno(literal: &str) -> bool {
             i += 1;
         }
         match bytes.get(i) {
-            Some(b'm') => return true,
-            Some(_) => i += 1,
-            None => {}
+            Some(b'm') => errno = true,
+            Some(b'Y' | b'y' | b'M') => date = true,
+            Some(b'%') => percent = true,
+            _ => {}
         }
+        i += 1;
     }
-    false
+    errno && (!date || percent)
 }
 
 /// The text of a string literal as clang prints it (quoted, escapes kept).
@@ -814,9 +831,9 @@ fn function(
     let mut calls: BTreeSet<String> = BTreeSet::new();
     let mut statics: BTreeSet<&str> = BTreeSet::new();
     let mut param_uses = Uses::new(defined);
-    // (node, loop depth, a literal here is another function's format:
-    // an argument of one of `OTHER_FORMATS`, through parentheses, casts
-    // and `?:`)
+    // (node, loop depth, a literal here is no format of `printf`: an
+    // argument of one of `OTHER_FORMATS` or `PLAIN_TEXT`, through
+    // parentheses, casts and `?:`)
     let mut stack: Vec<(&Value, u32, bool)> = clang::children(node)
         .iter()
         .filter(|c| clang::kind(c) == "CompoundStmt")
@@ -935,7 +952,8 @@ fn function(
         };
         f.loop_depth = f.loop_depth.max(inner);
         let other_format = match kind {
-            "CallExpr" => callee(children).is_some_and(|name| OTHER_FORMATS.contains(&name)),
+            "CallExpr" => callee(children)
+                .is_some_and(|name| OTHER_FORMATS.contains(&name) || PLAIN_TEXT.contains(&name)),
             "ParenExpr" | "ImplicitCastExpr" | "CStyleCastExpr" | "ConditionalOperator" => {
                 other_format
             }
@@ -1032,6 +1050,14 @@ mod tests {
             r#""100%%%m""#,
             r#""100% m""#,
             r#"L"wide: %m""#,
+            // No date format: a month beside a day or an hour only, a
+            // `Y` after a percent sign or a conversion, two passes.
+            r#""%m/%d""#,
+            r#""%H: %m""#,
+            r#""5%%YoY: %m""#,
+            r#""%EY %m""#,
+            r#""%Y-%m-%d %%m""#,
+            r#""%y%m%d %%s""#,
         ] {
             assert!(prints_errno(literal), "{literal}");
         }
@@ -1046,6 +1072,13 @@ mod tests {
             r#""%s: %zu items, %5.1f%% more""#,
             r#""%lu ms""#,
             r#""%\nm""#,
+            // A month beside a year or a minute.
+            r#""%Y-%m-%d""#,
+            r#""%d/%m/%y""#,
+            r#""%m-%d %H:%M""#,
+            r#""%m%Y""#,
+            r#""%-m/%-d/%Y""#,
+            r#""%Y""#,
         ] {
             assert!(!prints_errno(literal), "{literal}");
         }
