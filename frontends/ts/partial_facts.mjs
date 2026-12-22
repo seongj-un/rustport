@@ -2499,7 +2499,7 @@ function followedToParameters(value) {
     } else if (ts.isCallExpression(e) && ts.isPropertyAccessExpression(bare(e.expression))) {
       const sources = arrayCopy(e) ? copySources(e) : [bare(e.expression).expression];
       if (!argumentsStayOut(e, sources)) return false;
-      stack.push(...sources);
+      for (const x of sources) stack.push(x);
     } else if (!ts.isIdentifier(e) || !ownParameter(e)) {
       return false;
     }
@@ -2628,6 +2628,8 @@ function standardArrayMember(decl) {
  * (`rows.reduce((x, y) => (x.length > y.length ? x : y))`). */
 function freshStandardResult(call) {
   const method = bare(call.expression);
+  const whole = declaredType(bare(method.expression));
+  if (whole && (whole.flags & ts.TypeFlags.Object) !== 0 && !checker.isArrayType(whole)) return false;
   if (primitiveTyped(method.expression)) return true;
   if (RETURNS_RECEIVER.has(method.name.text) || replacedArrayMethod(method.name.text)) return false;
   let receiver;
@@ -2914,35 +2916,51 @@ function literalValues(literal) {
   return found;
 }
 
-/** Whether a value put in a literal is a primitive by its type: a name and
- * its members (`s`, `s.row`) by the types they are declared with, since the
- * type one has there is worked out from every statement before it (16,000
- * locals each holding one `let` took 10 seconds, PR #133's review). A
- * member of another literal is not asked about: that reads the literal
- * again. */
+/** Whether a value put in a literal is a primitive by its type, the declared
+ * one where there is one. A member of another literal is not asked about:
+ * that reads the literal again. */
 function primitiveValue(e) {
-  const members = [];
   let root = e;
-  while (ts.isPropertyAccessExpression(root) || ts.isElementAccessExpression(root)) {
-    members.push(root);
+  while (ts.isPropertyAccessExpression(root) || ts.isElementAccessExpression(root)) root = bare(root.expression);
+  if (ts.isArrayLiteralExpression(root) || ts.isObjectLiteralExpression(root)) return false;
+  const type = declaredType(e);
+  if (!type) return primitiveTyped(e);
+  return (type.isUnion() ? type.types : [type]).every((x) => (x.flags & PRIMITIVE_TYPES) !== 0);
+}
+/** The type a name, its members and what its methods give (`s`, `s.row`,
+ * `s.rows[0]`, `s.at(0)`) are declared with; none for any other expression.
+ * The type one has at its place is worked out from every statement before
+ * it (16,000 locals each holding one `let` took 10 seconds, PR #133's
+ * review). */
+function declaredType(e) {
+  const steps = [];
+  let root = e;
+  while (ts.isPropertyAccessExpression(root) || ts.isElementAccessExpression(root) || ts.isCallExpression(root)) {
+    steps.push(root);
     root = bare(root.expression);
   }
-  if (ts.isArrayLiteralExpression(root) || ts.isObjectLiteralExpression(root)) return false;
   try {
-    let symbol = ts.isIdentifier(root) ? symbolAt(root) : undefined;
-    let type = symbol && checker.getTypeOfSymbol(symbol);
-    while (type && members.length > 0) {
-      const member = members.pop();
-      symbol = ts.isPropertyAccessExpression(member)
-        ? checker.getPropertyOfType(checker.getNonNullableType(type), member.name.text) : undefined;
-      type = symbol && checker.getTypeOfSymbol(symbol);
+    const name = ts.isIdentifier(root) ? symbolAt(root) : undefined;
+    let type = name && checker.getTypeOfSymbol(name);
+    while (type && steps.length > 0 && (type.flags & ts.TypeFlags.Any) === 0) {
+      const step = steps.pop();
+      const owner = checker.getNonNullableType(type);
+      if (ts.isCallExpression(step)) {
+        const signatures = checker.getSignaturesOfType(owner, ts.SignatureKind.Call);
+        type = signatures.length === 1 && !signatures[0].typeParameters
+          ? checker.getReturnTypeOfSignature(signatures[0]) : undefined;
+        continue;
+      }
+      const key = keyOf(step);
+      const member = key === undefined ? undefined : checker.getPropertyOfType(owner, String(key));
+      type = member ? checker.getTypeOfSymbol(member)
+        : checker.getIndexTypeOfType(owner, ts.IndexKind.String) ?? checker.getIndexTypeOfType(owner, ts.IndexKind.Number);
     }
-    if (type) return (type.isUnion() ? type.types : [type]).every((x) => (x.flags & PRIMITIVE_TYPES) !== 0);
+    return type;
   } catch (err) {
-    if (err instanceof RangeError) return false;
+    if (err instanceof RangeError) return undefined;
     throw err;
   }
-  return primitiveTyped(e);
 }
 
 /** Where V8's coverage starts a function: its `function` (or `async`)

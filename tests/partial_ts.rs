@@ -1655,20 +1655,35 @@ fn ts_facts_of_16000_bindings_typed_by_another_read_in_time() {
     );
 }
 
+/// What a callback hands back is walked one by one: handed over as the
+/// arguments of one call, 130000 `return`s ended the script (PR #133's
+/// second security review).
+#[test]
+fn ts_facts_read_a_callback_of_130000_returns() {
+    let lib = format!(
+        "export function f(ks: string[], m: any): void {{ const rows: any = ks.map((k): any => ks.map((j): any => {{ {} }})); rows[0][0].n = 1; }}\n",
+        "return m; ".repeat(130_000)
+    );
+    let params = params_changed(&[("lib.ts", &lib)], "returns");
+    assert_eq!(params["lib.ts:f"], ["m"]);
+}
+
 /// The type of a value put in a literal is the one its name is declared
 /// with: asked for what it is there, the checker went back over the
 /// statements before each literal (PR #133's first security review: 10 s
 /// for 16000 names where main took 1). Literals take at most twice as long
-/// as names given the values, and a second.
+/// as names given the values, and a second. An element read by its index
+/// and what a method gives went the same way until the second one (47 s for
+/// 16000).
 #[test]
-fn ts_facts_of_16000_literals_holding_one_variable_read_in_time() {
-    let time = |name: &str, member: &str| {
+fn ts_facts_of_32000_literals_holding_one_variable_read_in_time() {
+    let time = |name: &str, member: &str, element: &str, given: &str| {
         let mut lib = String::from(
-            "type Row = { n: number };\nfunction note(n: number): number { return n; }\nexport function f(a: Row, b: { row: Row | null }): void {\n  let s: Row | null = a;\n  const t: { row: Row | null } = b;\n",
+            "type Row = { n: number };\ntype Held = { row: Row | null; rows: Row[]; first(): Row };\nfunction note(n: number): number { return n; }\nexport function f(a: Row, b: Held): void {\n  let s: Row | null = a;\n  const t: Held = b;\n",
         );
         for i in 0..8000 {
             lib.push_str(&format!(
-                "  note({i}); const x{i}: any = {name}; x{i}[0].n = 1; const y{i}: any = {member}; y{i}[0].n = 1;\n"
+                "  note({i}); const x{i}: any = {name}; x{i}[0].n = 1; const y{i}: any = {member}; y{i}[0].n = 1; const z{i}: any = {element}; z{i}[0].n = 1; const w{i}: any = {given}; w{i}[0].n = 1;\n"
             ));
         }
         lib.push_str("}\n");
@@ -1677,8 +1692,11 @@ fn ts_facts_of_16000_literals_holding_one_variable_read_in_time() {
         assert_eq!(params["lib.ts:f"], ["a", "b"], "{name}");
         start.elapsed()
     };
-    let (plain, held) = (time("s", "t.row"), time("[s]", "[t.row]"));
-    println!("16000 values: named {plain:?}, in literals {held:?}");
+    let (plain, held) = (
+        time("s", "t.row", "t.rows[0]", "t.first()"),
+        time("[s]", "[t.row]", "[t.rows[0]]", "[t.first()]"),
+    );
+    println!("32000 values: named {plain:?}, in literals {held:?}");
     assert!(
         held <= plain * 2 + std::time::Duration::from_secs(1),
         "named: {plain:?}, in literals: {held:?}"
