@@ -2934,7 +2934,10 @@ function primitiveType(type) {
  * `s.rows[0]`, `s.at(0)`) are declared with, from the type written in an
  * assertion on the way (`(s as T).row`); none for any other expression. The
  * type one has at its place is worked out from every statement before it
- * (16,000 locals each holding one `let` took 10 seconds, PR #133's review). */
+ * (16,000 locals each holding one `let` took 10 seconds, PR #133's review).
+ * A guard may have added members since (`"row" in c`, one arm of a union),
+ * so `c[k]` counts as a primitive only when `k` names declared members
+ * alone, and is `any` otherwise. */
 function declaredType(e) {
   const steps = [];
   let root = e;
@@ -2955,6 +2958,9 @@ function declaredType(e) {
           ? checker.getReturnTypeOfSignature(signatures[0]) : undefined;
       } else {
         type = memberType(owner, keyOf(step));
+        if (type && keyOf(step) === undefined && primitiveType(type) && !keysDeclared(owner, step.argumentExpression)) {
+          type = checker.getAnyType();
+        }
       }
     }
     return type;
@@ -2965,6 +2971,18 @@ function declaredType(e) {
 }
 function assertedType(e) {
   return ts.isAsExpression(e) || ts.isTypeAssertionExpression(e) ? e.type : undefined;
+}
+/** Whether every key `argument` may be is one `owner` declares, so no guard
+ * makes `owner[argument]` read a member the declared type leaves out: in one
+ * arm of a union `e[k]` may read what the arms do not share. An index
+ * signature covers any key; a type parameter may hold more than it says. */
+function keysDeclared(owner, argument) {
+  if ((owner.flags & PRIMITIVE_TYPES) !== 0 || checker.isArrayType(owner) || checker.isTupleType(owner)) return true;
+  if ((owner.isIntersection() ? owner.types : [owner]).some((t) => (t.flags & ts.TypeFlags.Instantiable) !== 0)) return false;
+  if (checker.getIndexInfosOfType(owner).length > 0) return true;
+  const key = declaredType(argument);
+  return key !== undefined && (key.isUnion() ? key.types : [key]).every((t) =>
+    (t.isStringLiteral() || t.isNumberLiteral()) && checker.getPropertyOfType(owner, String(t.value)) !== undefined);
 }
 /** The type a member is declared with. A key that is not written out
  * (`c[k]`) may read any named member besides what the index signatures give,
@@ -2978,7 +2996,6 @@ function memberType(owner, key) {
   const held = new Set(checker.getIndexInfosOfType(owner)
     .filter((info) => typeof key !== "string" || (info.keyType.flags & ts.TypeFlags.Number) === 0).map((info) => info.type));
   if (key === undefined && !checker.isArrayType(owner) && !checker.isTupleType(owner) && (owner.flags & PRIMITIVE_TYPES) === 0) {
-    if ((owner.flags & ts.TypeFlags.Instantiable) !== 0) held.add(checker.getAnyType());
     for (const p of checker.getPropertiesOfType(owner)) held.add(checker.getTypeOfSymbol(p));
   }
   const types = [...held];

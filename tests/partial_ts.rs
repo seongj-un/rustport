@@ -4038,7 +4038,8 @@ export function onlyRead(ks: string[], m: Rows): number { const rows = ks.map((k
 /// A held value is no object only when all its declaration lets it be is a
 /// primitive (PR #133's third review): a key that is not written out may
 /// read a named member next to an index signature of strings, and an
-/// assertion gives the type written in it.
+/// assertion gives the type written in it. It may also read a member only a
+/// guard shows (its fourth review): one arm of a union, a type parameter.
 #[test]
 fn ts_facts_judge_held_members_by_all_a_key_may_read() {
     let lib = r#"type Row = { n: number; xs: number[] };
@@ -4047,6 +4048,9 @@ interface Tagged extends Array<string> { meta: Row }
 interface Num { [i: number]: string; row: Row }
 declare const TAG: unique symbol;
 type Marked = { [k: string]: string; [TAG]: Row };
+type Ev = { type: "add"; id: string; item: Row } | { type: "drop"; id: string };
+class Base { name = "x"; }
+class Derived extends Base { row: Row = { n: 1, xs: [] }; }
 export function mixed(ks: "row"[], c: Mixed): void { const p = ks.map((k) => ({ k, v: c[k] })); p[0].v.n = 1; }
 export function extended(ks: "meta"[], c: Tagged): void { const p = ks.map((k) => ({ k, v: c[k] })); p[0].v.n = 1; }
 export function numbered(ks: "row"[], c: Num): void { const p = ks.map((k) => ({ k, v: c[k] })); p[0].v.n = 1; }
@@ -4057,6 +4061,11 @@ export function castElement(ks: string[], c: Record<string, string>): void { con
 export function castTagged(ks: string[], c: string[]): void { const p = ks.map((k) => ({ k, v: (c as Tagged).meta })); p[0].v.n = 1; }
 export function anyKeyOf<T extends { a: string }>(ks: (keyof T)[], c: T): void { const p = ks.map((k) => ({ k, v: c[k] })); (p[0].v as any).n = 1; }
 export function inArray(k: "row", c: Mixed): void { const h = [c[k]]; h[0].n = 1; }
+export function arm(ks: ("id" | "item")[], c: Ev): void { if (c.type !== "add") return; const p = ks.map((k) => ({ k, v: c[k] })); (p[0].v as Row).n = 1; }
+export function having(ks: ("name" | "row")[], c: { name: string }): void { if (!("row" in c)) return; const p = ks.map((k) => ({ k, v: c[k] })); (p[0].v as Row).n = 1; }
+export function instance(ks: ("name" | "row")[], c: Base): void { if (!(c instanceof Derived)) return; const p = ks.map((k) => ({ k, v: c[k] })); (p[0].v as Row).n = 1; }
+export function besides<T extends object>(k: keyof T, c: T & { id: string }): void { const h = [c[k]]; (h[0] as any).n = 1; }
+export function shared(ks: ("type" | "id")[], c: Ev): unknown { const p = ks.map((k) => ({ k, v: c[k] })); p[0].v = "x"; return p; }
 export function strings(ks: string[], c: Record<string, string>): unknown { const p = ks.map((k) => ({ k, v: c[k] })); p[0].v = "x"; return p; }
 export function items(ks: number[], c: string[]): unknown { const p = ks.map((k) => ({ k, v: c[k] })); p[0].v = "x"; return p; }
 export function named(ks: ("a" | "b")[], c: { a: string; b: number }): unknown { const p = ks.map((k) => ({ k, v: c[k] })); p[0].v = "x"; return p; }
@@ -4064,10 +4073,10 @@ export function castReduce(c: Iterable<number>): unknown { const o = (c as numbe
 export function heldRow(ks: string[], c: Record<string, Row>): unknown { const p = ks.map((k) => ({ k, v: c[k] })); p[0].v = { n: 1, xs: [] }; return p; }
 "#;
     let params = params_changed(&[("lib.ts", lib)], "held members");
-    assert_eq!(params.len(), 15);
+    assert_eq!(params.len(), 20);
     for (f, params) in &params {
         let expected: &[&str] = match f.strip_prefix("lib.ts:").unwrap() {
-            "strings" | "items" | "named" | "castReduce" => &[],
+            "strings" | "items" | "named" | "shared" | "castReduce" => &[],
             // The key of a type parameter: not followed.
             "anyKeyOf" => &["ks"],
             _ => &["c"],
