@@ -3277,7 +3277,7 @@ int main(void)
 /// index after the loop, and lost the string to the rule that looks at
 /// the whole body). The loop walks from that value to the NUL, so what
 /// matters is the index when the loop is entered: the statement gives it
-/// a value that cannot be negative at a place it always runs, the loop
+/// an integer literal at a place it always runs, the loop
 /// is the next statement of the same block (a label or a `case` on the
 /// loop, or in its body, lets a jump skip the start), a `for` start of
 /// its own does nothing to the index, and the index is a parameter or a
@@ -3324,6 +3324,8 @@ fn a_c_nul_loop_started_right_before_it_is_a_string() {
             ("for_start_after", "char 포인터"),
             ("for_start_inside", "char 포인터"),
             ("param_if", "char 포인터"),
+            // An unsigned value is what the caller made it, no literal.
+            ("start_unsigned", "char 포인터"),
         ],
         &[
             "rtrim_len",
@@ -3340,7 +3342,6 @@ fn a_c_nul_loop_started_right_before_it_is_a_string() {
             "start_void",
             "start_comma",
             "start_chain",
-            "start_unsigned",
             "for_empty",
             "for_other",
             "inner_block",
@@ -3356,6 +3357,370 @@ fn a_c_nul_loop_started_right_before_it_is_a_string() {
     let out = rustport().arg("record").arg(&sample).output().unwrap();
     assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
     for id in ["before.c:skip_body_label", "before.c:start_and"] {
+        refused(&sample, dir.path(), id, "char 포인터");
+    }
+}
+
+const SIGNS_H: &str = r#"#ifndef SIGNS_H
+#define SIGNS_H
+#include <stddef.h>
+size_t sum_lowered(const char *s, size_t base, int from);
+size_t local_lowered(const char *s, int from);
+size_t minus_lowered(const char *s, size_t off);
+size_t literal_lowered(const char *s);
+size_t call_lowered(const char *s);
+size_t param_lowered(const char *s, size_t from);
+size_t chain_lowered(const char *s, size_t base, int from);
+size_t mixed_lowered(const char *s, size_t from);
+size_t for_sum_lowered(const char *s, size_t base, int from);
+size_t schar_lowered(const char *s);
+size_t short_lowered(const char *s);
+size_t char_lowered(const char *s);
+size_t enum_lowered(const char *s);
+size_t schar_for_chain(const char *s);
+size_t short_chain(const char *s);
+size_t schar_gap_chain(const char *s);
+size_t schar_add_chain(const char *s);
+size_t size_zero(const char *s);
+size_t unsigned_zero(const char *s);
+size_t long_five(const char *s);
+size_t typedef_zero(const char *s);
+size_t narrow_on_the_way(const char *s);
+size_t uchar_chain(const char *s);
+size_t int_add_chain(const char *s);
+#endif
+"#;
+
+/// NUL loops whose index only looks as if it started at zero or above:
+/// an unsigned value that may be a negative one made large, and a signed
+/// index narrower than `int`, which comes round below zero. Each is
+/// lowered after the loop or started by an assignment chain, the two
+/// things that kept it in C before issue #121. Then the same forms with a
+/// literal in an index of `int` or wider.
+const SIGNS_C: &str = r#"#include "signs.h"
+
+enum __attribute__((packed)) tiny { TINY_BELOW = -1, TINY_ZERO };
+typedef ptrdiff_t at_t;
+
+static size_t back_two(void)
+{
+    return (size_t)-2;
+}
+
+size_t sum_lowered(const char *s, size_t base, int from)
+{
+    size_t i = base + from;
+    while (s[i])
+        i++;
+    i--;
+    return i;
+}
+
+size_t local_lowered(const char *s, int from)
+{
+    size_t k = (size_t)from;
+    size_t i = k;
+    while (s[i])
+        i++;
+    i--;
+    return i;
+}
+
+size_t minus_lowered(const char *s, size_t off)
+{
+    size_t i;
+    i = off - 1;
+    while (s[i])
+        i++;
+    i--;
+    return i;
+}
+
+size_t literal_lowered(const char *s)
+{
+    size_t i = -1UL;
+    while (s[i])
+        i++;
+    i--;
+    return i;
+}
+
+size_t call_lowered(const char *s)
+{
+    size_t i = back_two();
+    while (s[i])
+        i++;
+    i--;
+    return i;
+}
+
+size_t param_lowered(const char *s, size_t from)
+{
+    size_t i = from;
+    while (s[i])
+        i++;
+    i--;
+    return i;
+}
+
+size_t chain_lowered(const char *s, size_t base, int from)
+{
+    size_t i, j;
+    i = j = base + from;
+    while (s[i])
+        i++;
+    i--;
+    return i + j;
+}
+
+size_t mixed_lowered(const char *s, size_t from)
+{
+    size_t i;
+    i = 0, i = from;
+    while (s[i])
+        i++;
+    i--;
+    return i;
+}
+
+size_t for_sum_lowered(const char *s, size_t base, int from)
+{
+    size_t i, k = 0;
+    i = base + from;
+    for (; s[i]; i++)
+        k++;
+    i--;
+    return k;
+}
+
+size_t schar_lowered(const char *s)
+{
+    signed char i = 0;
+    while (s[i])
+        i++;
+    i--;
+    return (size_t)i;
+}
+
+size_t short_lowered(const char *s)
+{
+    short i = 0;
+    while (s[i])
+        i++;
+    i--;
+    return (size_t)i;
+}
+
+size_t char_lowered(const char *s)
+{
+    char i = 0;
+    while (s[(i)])
+        i++;
+    i--;
+    return (size_t)i;
+}
+
+size_t enum_lowered(const char *s)
+{
+    enum tiny i = 0;
+    while (s[i])
+        i++;
+    i--;
+    return (size_t)i;
+}
+
+size_t schar_for_chain(const char *s)
+{
+    signed char i, j;
+    size_t k = 0;
+    for (i = j = 0; s[i]; i++)
+        k++;
+    return k + (size_t)j;
+}
+
+size_t short_chain(const char *s)
+{
+    short i;
+    int j;
+    i = j = 0;
+    while (s[i])
+        i++;
+    return (size_t)(i + j);
+}
+
+size_t schar_gap_chain(const char *s)
+{
+    signed char i, j;
+    size_t k;
+    i = j = 0;
+    k = 1;
+    while (s[i])
+        i++;
+    return k + (size_t)(i + j);
+}
+
+size_t schar_add_chain(const char *s)
+{
+    signed char i = 0;
+    int j;
+    while (s[i])
+        i++;
+    i += j = 1;
+    return (size_t)(i + j);
+}
+
+size_t size_zero(const char *s)
+{
+    size_t i = 0;
+    while (s[i])
+        i++;
+    i--;
+    return i;
+}
+
+size_t unsigned_zero(const char *s)
+{
+    unsigned i, k = 0;
+    i = 0;
+    for (; s[i]; i++)
+        k++;
+    i--;
+    return k + i;
+}
+
+size_t long_five(const char *s)
+{
+    long i = 5;
+    while (s[i])
+        i++;
+    i--;
+    return (size_t)i;
+}
+
+size_t typedef_zero(const char *s)
+{
+    at_t i = 0;
+    while (s[i])
+        i++;
+    i--;
+    return (size_t)i;
+}
+
+size_t narrow_on_the_way(const char *s)
+{
+    int i;
+    signed char c;
+    i = c = 0;
+    while (s[i])
+        i++;
+    i--;
+    return (size_t)(i + c);
+}
+
+size_t uchar_chain(const char *s)
+{
+    unsigned char i, j;
+    size_t k = 0;
+    for (i = j = 0; s[i]; i++)
+        k++;
+    return k + j;
+}
+
+size_t int_add_chain(const char *s)
+{
+    int i = 0, j;
+    while (s[i])
+        i++;
+    i += j = 1;
+    return (size_t)(i + j);
+}
+"#;
+
+/// `literal_lowered` and `call_lowered` start before their pointer
+/// whatever they are given: never called.
+const SIGNS_MAIN: &str = r#"#include <stdio.h>
+#include "signs.h"
+
+static int never;
+
+int main(void)
+{
+    const char text[] = "level one";
+    printf("%zu %zu %zu %zu %zu\n", sum_lowered(text, 2, -1), local_lowered(text, 2), minus_lowered(text, 1), never ? literal_lowered(text) : 0,
+           never ? call_lowered(text) : 0);
+    printf("%zu %zu %zu %zu\n", param_lowered(text, 2), chain_lowered(text, 2, -1), mixed_lowered(text, 2), for_sum_lowered(text, 2, -1));
+    printf("%zu %zu %zu %zu\n", schar_lowered(text), short_lowered(text), char_lowered(text), enum_lowered(text));
+    printf("%zu %zu %zu %zu\n", schar_for_chain(text), short_chain(text), schar_gap_chain(text), schar_add_chain(text));
+    printf("%zu %zu %zu %zu %zu %zu %zu\n", size_zero(text), unsigned_zero(text), long_five(text), typedef_zero(text), narrow_on_the_way(text),
+           uchar_chain(text), int_add_chain(text));
+    return 0;
+}
+"#;
+
+/// What brings a function back (the statement right before the loop, the
+/// value of an assignment chain: issue #121) counts no start that only
+/// looks as if it could not be negative. The statement before the loop
+/// must store integer literals only, to an index of `int` or wider: an
+/// unsigned value may be a negative one made large (`base + from` for an
+/// `int from`, an unsigned local, `off - 1`, `-1UL`, a function's
+/// result, an unsigned parameter as the caller made it), and a `signed
+/// char` or `short` index comes round below zero. A literal through a
+/// chain counts for an unsigned index or one of `int` or wider. Main
+/// keeps every function of the first list in C for its index.
+#[test]
+fn a_c_start_that_only_looks_nonnegative_brings_nothing_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = probe_sample(
+        dir.path(),
+        "signs",
+        &[
+            ("signs.h", SIGNS_H),
+            ("signs.c", SIGNS_C),
+            ("main.c", SIGNS_MAIN),
+        ],
+    );
+    let report = suggest(&sample, dir.path());
+    let wrong = not_as_expected(
+        &report,
+        "signs.c",
+        &[
+            ("sum_lowered", "char 포인터"),
+            ("local_lowered", "char 포인터"),
+            ("minus_lowered", "char 포인터"),
+            ("literal_lowered", "char 포인터"),
+            ("call_lowered", "char 포인터"),
+            ("param_lowered", "char 포인터"),
+            ("chain_lowered", "char 포인터"),
+            ("mixed_lowered", "char 포인터"),
+            ("for_sum_lowered", "char 포인터"),
+            ("schar_lowered", "char 포인터"),
+            ("short_lowered", "char 포인터"),
+            ("char_lowered", "char 포인터"),
+            ("enum_lowered", "char 포인터"),
+            ("schar_for_chain", "char 포인터"),
+            ("short_chain", "char 포인터"),
+            ("schar_gap_chain", "char 포인터"),
+            ("schar_add_chain", "char 포인터"),
+        ],
+        &[
+            "size_zero",
+            "unsigned_zero",
+            "long_five",
+            "typedef_zero",
+            "narrow_on_the_way",
+            "uchar_chain",
+            "int_add_chain",
+        ],
+    );
+    assert!(
+        wrong.is_empty(),
+        "{} not as expected:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+    let out = rustport().arg("record").arg(&sample).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    for id in ["signs.c:sum_lowered", "signs.c:schar_for_chain"] {
         refused(&sample, dir.path(), id, "char 포인터");
     }
 }

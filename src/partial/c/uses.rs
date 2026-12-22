@@ -14,9 +14,10 @@
 //!   entering it (a label, a `case` of a `switch` around the loop: true
 //!   of every loop that gives evidence here). The item is
 //!   the one the pointer is at (`*p`, `p[0]`) or the one at an index that
-//!   cannot be negative when the loop starts (its `for` start or the
-//!   statement right before it says so, [`Uses::started_before`], or the
-//!   whole body, [`Uses::starts_at_or_above`]):
+//!   cannot be negative when the loop starts (its `for` start says so, a
+//!   literal stored by the statement right before it
+//!   ([`Uses::started_before`]), or the whole body,
+//!   [`Uses::starts_at_or_above`]):
 //!   `q[-1]`, `q[1]` and `s[i]` for an `int i = from` are no evidence. Or
 //!   the pointer handed to a library function
 //!   the C standard says reads a string ([`STRING_ARGS`]). A test beside
@@ -205,21 +206,25 @@ pub type Defined = BTreeMap<String, Vec<(String, bool)>>;
 /// reaches, by `++`).
 type Change<'a> = (&'a str, bool, bool);
 
-/// The index of the item a NUL loop tests (`s[i]`): the variable, and
-/// whether its own type is unsigned.
+/// The index of the item a NUL loop tests (`s[i]`): the variable, whether
+/// its own type is unsigned, and whether it is `int` or wider ([`wide`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Index<'a> {
     var: &'a str,
     unsigned: bool,
+    wide: bool,
 }
 
 /// What a statement does to an index a loop after it reads
 /// ([`start_in`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Start {
-    /// Gives it a value that cannot be negative, at a place the statement
-    /// always runs, and does nothing else to it.
-    Given,
+    /// Gives it integer literals only ([`Sign::Literal`]), one of them at
+    /// a place the statement always runs, and does nothing else to it.
+    Literal,
+    /// The same, with a value of an unsigned type among them
+    /// ([`Sign::Unsigned`]).
+    Unsigned,
     /// Does nothing to it.
     Untouched,
     /// Anything else: what it holds after the statement is not known.
@@ -450,6 +455,16 @@ fn unsigned(ty: &str) -> bool {
     ty == "unsigned" || ty.starts_with("unsigned ") || ty == "_Bool"
 }
 
+/// An integer type of `int` or wider. A narrower signed one (`signed
+/// char`, `short`) holds a negative number after 127 or 32767 steps up
+/// from zero; a type not listed here is taken for one.
+fn wide(ty: &str) -> bool {
+    matches!(
+        unqualified(ty).as_str(),
+        "int" | "unsigned int" | "long" | "unsigned long" | "long long" | "unsigned long long"
+    )
+}
+
 /// What a value says of its sign where it is stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Sign {
@@ -461,15 +476,20 @@ enum Sign {
     Unknown,
 }
 
-/// The sign of a value stored to an index ([`Sign`]), read through
-/// parentheses and every cast on the way, written or not: `(size_t)from`
-/// for an `int from` is a negative number made large, and `int i = n` for
-/// a `size_t n` a large one made negative. An assignment is on the way
-/// as a cast to the type of its left side is, its value the one it
-/// stores (`i = j = 0`). A literal counts up to 127, or up to `INT_MAX`
-/// when no type on the way is narrower than `int`.
-fn sign_of(e: &Value) -> Sign {
+/// The sign of a value stored to an index of type `to` ([`Sign`]), read
+/// through parentheses and every cast on the way, written or not:
+/// `(size_t)from` for an `int from` is a negative number made large, and
+/// `int i = n` for a `size_t n` a large one made negative. An assignment
+/// is on the way as a cast to the type of its left side is, its value the
+/// one it stores (`i = j = 0`). A literal counts up to 127, or up to
+/// `INT_MAX` when no type on the way is narrower than `int`; one stored
+/// through an assignment only to an unsigned index or a [`wide`] one, so
+/// that the chain brings back no `signed char` index, which may come
+/// round below zero (one started by a literal alone counts all the same:
+/// a limit the docs name).
+fn sign_of(e: &Value, to: &str) -> Sign {
     let mut e = e;
+    let mut chained = false;
     let (mut unsigned_way, mut wide_way) = (true, true);
     let mut steps = 0;
     loop {
@@ -482,6 +502,7 @@ fn sign_of(e: &Value) -> Sign {
         {
             break;
         }
+        chained |= assignment;
         let ty = unqualified(type_of(e));
         unsigned_way &= unsigned(&ty);
         wide_way &= !matches!(
@@ -505,8 +526,9 @@ fn sign_of(e: &Value) -> Sign {
             .get("value")
             .and_then(Value::as_str)
             .and_then(|v| v.parse::<u64>().ok());
+        let counts = !chained || unsigned(to) || wide(to);
         return match value {
-            Some(v) if v <= 127 || (wide_way && v <= i32::MAX as u64) => Sign::Literal,
+            Some(v) if counts && (v <= 127 || (wide_way && v <= i32::MAX as u64)) => Sign::Literal,
             _ => Sign::Unknown,
         };
     }
@@ -636,6 +658,7 @@ fn index_of(e: &Value) -> Option<Index<'_>> {
     Some(Index {
         var: stored(e)?,
         unsigned: unsigned(type_of(e)),
+        wide: wide(type_of(e)),
     })
 }
 
@@ -756,7 +779,7 @@ fn subscript(n: &Value) -> Option<(Vec<&str>, &str)> {
 /// inside `sizeof` never does (`flag && (i = 0)`): the index keeps what
 /// it had.
 fn start_in(stmt: &Value, var: &str) -> Start {
-    let (mut given, mut touched) = (false, false);
+    let (mut given, mut touched, mut literal) = (false, false, true);
     // (node, every node from the statement down to it always runs its
     // parts)
     let mut stack = vec![(stmt, true)];
@@ -768,6 +791,8 @@ fn start_in(stmt: &Value, var: &str) -> Start {
         }
         let children = clang::children(n);
         let to_var = |e: Option<&Value>| e.and_then(stored) == Some(var);
+        // The value stored to `var` here; its type is the assignment's or
+        // the declaration's own.
         let value = match clang::kind(n) {
             "VarDecl" if n.get("id").and_then(Value::as_str) == Some(var) => {
                 Some(children.first().filter(|_| n.get("init").is_some()))
@@ -784,8 +809,10 @@ fn start_in(stmt: &Value, var: &str) -> Start {
             _ => None,
         };
         if let Some(value) = value {
-            if !value.is_some_and(|v| sign_of(v) != Sign::Unknown) {
-                return Start::Unknown;
+            match value.map_or(Sign::Unknown, |v| sign_of(v, type_of(n))) {
+                Sign::Literal => {}
+                Sign::Unsigned => literal = false,
+                Sign::Unknown => return Start::Unknown,
             }
             touched = true;
             given |= always;
@@ -801,7 +828,8 @@ fn start_in(stmt: &Value, var: &str) -> Start {
         stack.extend(children.iter().map(|c| (c, always)));
     }
     match (given, touched) {
-        (true, _) => Start::Given,
+        (true, _) if literal => Start::Literal,
+        (true, _) => Start::Unsigned,
         (false, false) => Start::Untouched,
         (false, true) => Start::Unknown,
     }
@@ -934,7 +962,7 @@ impl<'a> Uses<'a> {
                     && n.get("init").is_some()
                     && let (Some(id), Some(init)) = (id, children.first())
                 {
-                    self.bind(id, is_pointer(n), init);
+                    self.bind(id, n, init);
                 }
             }
             "BinaryOperator" => self.binary(n, children),
@@ -974,12 +1002,11 @@ impl<'a> Uses<'a> {
                     // `i += n` for an `int i` and a `size_t n` may wrap
                     // below zero; a literal, or an unsigned value added
                     // to an unsigned variable, does not go below.
+                    let to = children.first().map_or("", |lhs| type_of(bare(lhs)));
                     let up = opcode(n) == "+="
-                        && match children.get(1).map_or(Sign::Unknown, sign_of) {
+                        && match children.get(1).map_or(Sign::Unknown, |v| sign_of(v, to)) {
                             Sign::Literal => true,
-                            Sign::Unsigned => children
-                                .first()
-                                .is_some_and(|lhs| unsigned(type_of(bare(lhs)))),
+                            Sign::Unsigned => unsigned(to),
                             Sign::Unknown => false,
                         };
                     if !up {
@@ -1012,10 +1039,11 @@ impl<'a> Uses<'a> {
         }
     }
 
-    /// A variable bound to `e` (a declaration or a store): it stands for
-    /// `e`'s variables, and a pointer that may point before them is a
-    /// [`Uses::backs`].
-    fn bind(&mut self, id: &'a str, pointer: bool, e: &'a Value) {
+    /// A variable bound to `e` (a declaration or a store, `to` the
+    /// declaration or the left side): it stands for `e`'s variables, and
+    /// a pointer that may point before them is a [`Uses::backs`].
+    fn bind(&mut self, id: &'a str, to: &Value, e: &'a Value) {
+        let pointer = is_pointer(to);
         let how = if pointer {
             As::Pointer {
                 bitcast: false,
@@ -1029,7 +1057,8 @@ impl<'a> Uses<'a> {
             self.backs.push(id);
         }
         if !pointer {
-            self.starts.push((id, sign_of(e) != Sign::Unknown));
+            self.starts
+                .push((id, sign_of(e, type_of(to)) != Sign::Unknown));
         }
         self.aliases.push((id, from, exact_var(e).is_some()));
     }
@@ -1041,7 +1070,7 @@ impl<'a> Uses<'a> {
         match opcode(n) {
             "=" => {
                 if let Some(id) = stored(lhs) {
-                    self.bind(id, is_pointer(lhs), rhs);
+                    self.bind(id, lhs, rhs);
                 }
             }
             "+" if is_pointer(n) => {
@@ -1129,7 +1158,7 @@ impl<'a> Uses<'a> {
                         _ => Start::Untouched,
                     };
                     match own {
-                        Start::Given => None,
+                        Start::Literal | Start::Unsigned => None,
                         Start::Untouched => Some((i, Some(n))),
                         Start::Unknown => Some((i, None)),
                     }
@@ -1471,9 +1500,14 @@ impl<'a> Uses<'a> {
     /// Whether the statement right before a loop starts its index at zero
     /// or above, whatever the body does to the index elsewhere (`i--`
     /// after the loop): the loop is a statement of a block, the one
-    /// before it in that block gives the index a start
-    /// ([`Start::Given`]), and the index is a parameter or a local the
-    /// body declares, its address never taken. Control comes to the
+    /// before it in that block gives the index an integer literal
+    /// ([`Start::Literal`]), and the index is a parameter or a local the
+    /// body declares, `int` or wider ([`wide`]), its address never taken.
+    /// An unsigned value is no start here, though a `for` start and the
+    /// whole body ([`Uses::starts_at_or_above`]) take one: it may be a
+    /// negative made large (`base + from` for an `int from`, an unsigned
+    /// local, a function's result), and this rule brings back functions
+    /// those two leave out. Control comes to the
     /// loop's start from that statement only: a label or a `case` on the
     /// loop makes it no statement of the block, a jump into its body
     /// gives no evidence at all ([`Uses::loop_stmt`]), and an outer loop
@@ -1495,11 +1529,12 @@ impl<'a> Uses<'a> {
             .map(|(l, s)| (std::ptr::from_ref::<Value>(l), *s))
             .collect();
         move |index: &Index<'a>, at: &'a Value| {
-            own.contains(index.var)
+            index.wide
+                && own.contains(index.var)
                 && !addressed.contains(index.var)
                 && before
                     .get(&std::ptr::from_ref::<Value>(at))
-                    .is_some_and(|s| start_in(s, index.var) == Start::Given)
+                    .is_some_and(|s| start_in(s, index.var) == Start::Literal)
         }
     }
 
