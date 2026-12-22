@@ -863,9 +863,11 @@ class Facts:
         self.put_any, self.put_methods, self.put_parts = False, False, set()
         self.put_cases = set()
         self.put_table, self.spelled, self.listed = {}, None, {}
+        # Per class the others a hint naming it may name.
+        self.twins = {}
         # `all_objects`, by function (its id) or module and name; and
         # `held_values`, by module.
-        self.object_names, self.held_table = {}, {}
+        self.object_names, self.held_table, self.param_table = {}, {}, {}
         # `local_values` per function (by id).
         self.local_table = {}
         # (rel, name) of a module-level name -> what made it (`made_by`).
@@ -909,9 +911,7 @@ class Facts:
             return found
         for part in ast.walk(annotation):
             if isinstance(part, (ast.Name, ast.Attribute, ast.Constant)):
-                cls = self.annotated_class(module, part)
-                if cls is not None:
-                    found.add(cls)
+                found.update(self.annotated_classes(module, part))
         return found
 
     def method_calls(self, seeds, attrs, far):
@@ -1089,30 +1089,42 @@ class Facts:
 
     def annotated_class(self, module, annotation):
         """The project class (rel, name) an annotation names: `Point`,
-        `geom.Point`, `"Point"`, `Point | None`; else None."""
+        `geom.Point`, `"Point"`, `Point | None`; else None. Of more than
+        one (`annotated_classes`) the first, the others in `twins`."""
+        found = self.annotated_classes(module, annotation)
+        if len(found) > 1:
+            self.twins.setdefault(found[0], set()).update(found[1:])
+        return found[0] if found else None
+
+    def annotated_classes(self, module, annotation):
+        """The project classes the name an annotation is may stand for:
+        more than one where two statements bind it (`try: from fast import
+        Box`, `except ImportError: from slow import Box`)."""
         if annotation is None:
-            return None
+            return []
         if isinstance(annotation, ast.Constant) and isinstance(annotation.value, str) \
                 and len(annotation.value) <= MAX_STRING_ANNOTATION:
             try:
                 annotation = ast.parse(annotation.value, mode="eval").body
             except SyntaxError:
-                return None
+                return []
         # `A | None` (either way round): the one side that is not None. A
         # longer union names no single class. Read without recursion.
         if isinstance(annotation, ast.BinOp) and isinstance(annotation.op, ast.BitOr):
             sides = [s for s in (annotation.left, annotation.right)
                      if not (isinstance(s, ast.Constant) and s.value is None)]
             if len(sides) != 1 or isinstance(sides[0], ast.BinOp):
-                return None
+                return []
             annotation = sides[0]
         chain = dotted_chain(annotation)
         if chain is None:
-            return None
-        found, used = self.resolve_chain(module, chain[0], chain[1])
-        if found and found[0] == "class" and used == len(chain[1]):
-            return (found[1], found[2])
-        return None
+            return []
+        return self.classes_named(module, *chain)
+
+    def classes_named(self, module, root, attrs):
+        """The project classes `root.attrs..` may name (`all_ways`)."""
+        return [(found[1], found[2]) for found, used in self.all_ways(module, root, attrs)
+                if found is not None and found[0] == "class" and used == len(attrs)]
 
     # ---- builtin values: what no project class's method can be called on
 
@@ -1912,7 +1924,10 @@ class Facts:
                 if isinstance(member, (ast.Assign, ast.AnnAssign)):
                     targets = member.targets if isinstance(member, ast.Assign) else [member.target]
                     names = [n for target in targets for n in stored_names(target)]
-                    plain = member.value is not None and plain_value(member.value)
+                    # Constants, and names of the body holding such.
+                    plain = member.value is not None and all(
+                        isinstance(n, PLAIN_NODES) or isinstance(n, ast.Name) and out.get(n.id)
+                        for n in ast.walk(member.value))
                 elif isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                     names, plain = [member.name], False
                 else:
@@ -2487,12 +2502,20 @@ class Facts:
             if literal and plain:
                 continue
             owner = self.stored_class(module, target, func, me, local, scope)
-            if owner is None:
+            chain = dotted_chain(target) if target is not None else None
+            if chain is not None and chain[0] not in local:
+                # A class of this name another statement binds.
+                others = [c for c in self.classes_named(module, *chain) if c != owner]
+            else:
+                others = []
+            if owner is None and not others:
                 continue
             if literal:
                 # No method, but no constant either (`Holder.LOGS = [LOG]`).
                 known = type(name) is str
-                self.filled.setdefault(name if known else None, set()).add(owner if known else SOME_CLASS)
+                for cls in [owner, *others]:
+                    if cls is not None:
+                        self.filled.setdefault(name if known else None, set()).add(cls if known else SOME_CLASS)
                 continue
             # A comprehension has no line of its own.
             line = getattr(node, "lineno", None) or target.lineno
@@ -2502,21 +2525,29 @@ class Facts:
             if name is not None and type(name) is not str:
                 self.name_source(module, target, name, func)
                 name = None
-            if name is not None and owner in (SOME_CLASS, UNKNOWN_CLASS):
-                self.loose_names.add(name)
-            elif owner == SOME_CLASS:
-                self.some_any = self.some_any or where
-            elif owner == UNKNOWN_CLASS:
-                self.every_any = self.every_any or where
-            elif name is None:
-                self.attached_any.setdefault(owner, where)
-            else:
-                self.attached.setdefault(name, set()).add(owner)
-                if name in ACCESS_HOOKS:
-                    self.attached_hooks.setdefault(owner, set()).add(
-                        (line, f"{module.rel}:", f"{source_text(target)}.{name}"))
-                if isinstance(node, ast.Call):
-                    self.class_changed(owner + (name,))
+            for cls in [owner, *others]:
+                self.attach_to(cls, name, where or (line, f"{module.rel}:", target))
+                if cls not in (None, SOME_CLASS, UNKNOWN_CLASS) and name is not None and isinstance(node, ast.Call):
+                    self.class_changed(cls + (name,))
+
+    def attach_to(self, owner, name, where):
+        """Notes for `attach` that `name` (None: a computed one) is put on
+        `owner` (`stored_class`) at `where`, whose last part may be the
+        object's expression."""
+        if owner is None:
+            return
+        if name is not None and owner in (SOME_CLASS, UNKNOWN_CLASS):
+            self.loose_names.add(name)
+        elif owner == SOME_CLASS:
+            self.some_any = self.some_any or where
+        elif owner == UNKNOWN_CLASS:
+            self.every_any = self.every_any or where
+        elif name is None:
+            self.attached_any.setdefault(owner, where)
+        else:
+            self.attached.setdefault(name, set()).add(owner)
+            if name in ACCESS_HOOKS:
+                self.attached_hooks.setdefault(owner, set()).add((*where[:2], f"{source_text(where[2])}.{name}"))
 
     def attr_stores(self, module, node, local):
         """The attributes `node` binds, as (the object's expression or
@@ -2560,11 +2591,19 @@ class Facts:
                 given = {id(a) for a in args if self.is_setattr(module, a, local)}
                 self.setattr_called |= given
                 for a in args if given else ():
-                    if id(a) not in given and isinstance(a, (ast.Name, ast.Attribute)):
-                        yield a, None, None
+                    if isinstance(a, (ast.Name, ast.Attribute)):
+                        if id(a) not in given:
+                            yield a, None, None
+                    elif not isinstance(a, ast.Constant):
+                        # `map(setattr, [Loud], ..)`.
+                        yield None, None, None
         elif isinstance(node, (ast.Name, ast.Attribute)) and isinstance(node.ctx, ast.Load) \
-                and id(node) not in self.setattr_called and self.is_setattr(module, node, local):
-            yield None, None, None
+                and id(node) not in self.setattr_called:
+            if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Attribute):
+                # A chain is read once, whole.
+                self.setattr_called.add(id(node.value))
+            if self.is_setattr(module, node, local):
+                yield None, None, None
 
     def held_values(self, module):
         """The ids of the values the module-level names of `module` get."""
@@ -2670,14 +2709,18 @@ class Facts:
         if chain is None or chain[0] in local:
             return False
         root, attrs = chain
-        found, used = self.resolve_chain(module, root, attrs)
-        if found is None:
-            return module.answer(root, ("binding",)) is None \
-                and (root == "setattr" and not attrs or root == "type" and attrs == ["__setattr__"])
-        if found[0] == "state":
-            return used == len(attrs) and self.holds_function(found[1], found[2]) \
-                and "setattr" in self.made_by(found[1], found[2])[1]
-        return found[0] == "external" and found[1] == "builtins" and (attrs[-1] if attrs else found[2]) == "setattr"
+        for found, used in self.all_ways(module, root, attrs):
+            if found is None:
+                put = root == "setattr" and not attrs or root == "type" and attrs == ["__setattr__"]
+            elif found[0] == "state":
+                put = used == len(attrs) and self.holds_function(found[1], found[2]) \
+                    and "setattr" in self.made_by(found[1], found[2])[1]
+            else:
+                put = found[0] == "external" and found[1] == "builtins" \
+                    and (attrs[-1] if attrs else found[2]) == "setattr"
+            if put:
+                return True
+        return False
 
     def stored_class(self, module, target, func, me, local, scope):
         """The class ((rel, name)) the object `target` is, UNKNOWN_CLASS
@@ -2686,7 +2729,7 @@ class Facts:
         None for an object that is no class: an instance the code makes or
         a project class hints, the method's own object, a function, a
         module, what an outside module gives."""
-        if target is None:
+        if target is None or isinstance(target, ast.Name) and target.id in self.nested_params(func):
             return SOME_CLASS
         found = self.class_attr_of(module, ast.Attribute(value=target, attr="", ctx=ast.Load()), me, local, scope)
         if found is not None:
@@ -2735,6 +2778,18 @@ class Facts:
             return False
         found, used = self.resolve_chain(module, *chain)
         return found is not None and found[0] == "class" and used == len(chain[1])
+
+    def nested_params(self, func):
+        """The names more than one of `func` and the functions in it have
+        as a parameter (`self` of a nested `def inner(self)`)."""
+        if func is None:
+            return ()
+        found = self.param_table.get(id(func))
+        if found is None:
+            times = collections.Counter(a.arg for n in ast.walk(func) if isinstance(n, ast.arguments)
+                                        for a in all_args(n))
+            found = self.param_table[id(func)] = {name for name, n in times.items() if n > 1}
+        return found
 
     def local_values(self, func):
         """The names `func` (its nested functions included) binds only by
@@ -2821,8 +2876,11 @@ class Facts:
             if isinstance(node, (ast.Name, ast.Attribute)):
                 chain = dotted_chain(node)
                 if chain is None:
-                    if class_of(node.value) is None:
-                        stack.append(node.value)
+                    # To what the chain starts from (`f(x).a.b`) at once.
+                    while isinstance(node, ast.Attribute) and class_of(node) is None:
+                        node = node.value
+                    if class_of(node) is None:
+                        stack.append(node)
                     continue
                 root, attrs = chain
                 if attrs and attrs[-1] == "__subclasses__":
@@ -3029,8 +3087,8 @@ class Facts:
                 return True
             if receiver.id in every_param or receiver.id in local:
                 return False
-            named, _ = self.resolve_chain(module, receiver.id, [])
-            return named is not None and named[0] in ("class", "module", "external")
+            return all(named is not None and named[0] in ("class", "module", "external")
+                       for named, _ in self.all_ways(module, receiver.id, []))
 
         attrs = set()
         far = set()
@@ -3125,7 +3183,7 @@ class Facts:
                 unknown_calls.add((node.lineno, short_text(node)))
         # Whether it calls a name some code may have put on the class of an
         # object the source settles (`put_on`).
-        put = False
+        put, inner_attrs = False, set()
         # What the classes the body makes run (`constructor_hooks`).
         makes = set()
         # The module-level names it reads that a call nothing settles made
@@ -3166,17 +3224,26 @@ class Facts:
                 # field chain settles, that class's; on one nothing settles,
                 # unresolved when no builtin value has the name, else
                 # deferred to the cases' calls at that place.
-                if isinstance(node, ast.Attribute) and id(node) in call_of and not put:
-                    held = receiver_kind(node.value)
-                    put = held not in (None, BUILTIN) and self.put_on(held, node.attr)
+                if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Attribute):
+                    inner_attrs.add(id(node.value))
+                if isinstance(node, ast.Attribute) and not put \
+                        and (node.attr in self.loose_names or self.attached_any and self.may_put(node.attr)):
+                    held = receiver_kind(node.value) if id(node) in call_of else None
+                    owners = [held, *self.twins.get(held, ())] if held not in (None, BUILTIN) else []
+                    chain = dotted_chain(node.value) if held is None and id(node) not in inner_attrs else None
+                    if chain is not None and (chain[0] not in local or chain[0] in imports.names):
+                        # `Box.strip(b)`, `key=Box.strip`.
+                        owners = self.classes_named(scope, *chain)
+                    put = any(self.put_on(cls, node.attr) for cls in owners)
                 if isinstance(node, ast.Attribute) \
                         and (node.attr in self.methods_by_name or node.attr in self.attached):
                     held = receiver_kind(node.value)
                     if held != BUILTIN:
                         attrs.add(node.attr)
                         if held is not None:
-                            settled_classes.add(held)
-                            inherit(held, node)
+                            for cls in (held, *self.twins.get(held, ())):
+                                settled_classes.add(cls)
+                                inherit(cls, node)
                         elif not settled(node.value):
                             if node.attr in BUILTIN_ATTRS:
                                 call = call_of.get(id(node))
@@ -3324,6 +3391,17 @@ class Facts:
                     continue
                 chain = dotted_chain(node, seen)
                 if chain is None:
+                    continue
+                plain = self.bound_names(owner).get(chain[0]) if method else None
+                if plain is not None and module.answer(chain[0], OWN_ORDER) is None:
+                    # A name of the class body (`SCALE = 3`, then `def
+                    # grow(self, by=SCALE)`): a constant, one of its
+                    # methods, or not known.
+                    named = self.method_of(owner, chain[0])
+                    if named is not None:
+                        calls.add(named)
+                    elif not plain:
+                        made_unknown.add(f"{module.rel}:{owner[1]}.{chain[0]}")
                     continue
                 for found, used in self.all_ways(module, *chain):
                     if found is not None and found[0] == "many":
@@ -3479,7 +3557,7 @@ def name_parts(node):
         return text(left), text(node.right)
     if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "format":
         return text(node.func.value).split("{")[0], ""
-    if isinstance(node, (ast.Call, ast.IfExp)) or isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Slice):
+    if isinstance(node, (ast.Call, ast.IfExp, ast.BoolOp)) or isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Slice):
         return "", ""
     return None
 

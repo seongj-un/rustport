@@ -3083,6 +3083,16 @@ fn facts_of(files: &[(&str, &str)]) -> rustport::partial::Facts {
     rustport::partial::read_facts(dir.path()).unwrap_or_else(|e| panic!("{files:?}: {e:?}"))
 }
 
+/// The codes `suggest` leaves function `id` of a project of `files` out
+/// for, without running anything.
+fn codes_of(files: &[(&str, &str)], id: &str) -> Vec<String> {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, text) in files {
+        write(&dir.path().join("src").join(name), text);
+    }
+    codes(entry(&suggest(dir.path(), true, dir.path()), id))
+}
+
 /// Reviews of PR #134: the `for` of a comprehension has no line in
 /// Python's tree, and one storing to an attribute (`[0 for Loud.size in
 /// (1, 2)]`) ended the reading of the whole project. What it puts on a
@@ -3254,6 +3264,170 @@ fn facts_count_a_call_of_a_name_bound_beside_a_star_import() {
         assert_eq!(of("app.py:calls").calls, ["app.py:log"], "{star}");
         let reads = of("app.py:reads");
         assert!(reads.made_unknown.is_empty(), "{star}{reads:?}");
+    }
+}
+
+/// Reviews of PR #134: a hint naming a class two statements bind
+/// (`except ImportError: from slow import Box`, `else: from fast import
+/// Box`) is each of them, whichever comes last in the file, so a call of a
+/// method that prints in one of them is left out; one that prints in none
+/// stays. A method put on the name is put on each class it may be.
+#[test]
+fn suggest_follows_a_hint_to_every_class_its_name_may_be() {
+    let record = |body: &str| {
+        format!(
+            "from dataclasses import dataclass\n\n\n@dataclass\nclass Box:\n    width: int\n\n    def touch(self) -> int:\n        {body}\n        return self.width\n\n    def calm(self) -> int:\n        return self.width\n\n\ndef own(b: Box, k: int) -> int:\n    return b.calm() + k\n"
+        )
+    };
+    let (loud, quiet) = (record("print(1)"), record("pass"));
+    let uses = "\n\n\ndef touches(b: Box, k: int) -> int:\n    if k > 5:\n        return b.touch()\n    return k\n\n\ndef calms(b: Box, k: int) -> int:\n    return b.calm() + k\n";
+    for bind in [
+        "try:\n    import nothere\nexcept ImportError:\n    from one import Box\nelse:\n    from two import Box",
+        "try:\n    from one import Box\nexcept ImportError:\n    from two import Box",
+        "import sys\n\nif sys.platform == \"none\":\n    from one import Box\nelse:\n    from two import Box",
+        "import sys\nfrom one import Box\n\nmatch sys.platform:\n    case \"none\":\n        from two import Box",
+    ] {
+        let app = format!("{bind}{uses}");
+        for (one, two) in [(&loud, &quiet), (&quiet, &loud)] {
+            let files = [("one.py", one.as_str()), ("two.py", two), ("app.py", &app)];
+            assert_eq!(codes_of(&files, "app.py:touches"), ["bundle"], "{bind}");
+            assert!(codes_of(&files, "app.py:calms").is_empty(), "{bind}");
+        }
+        let files = [
+            ("one.py", quiet.as_str()),
+            ("two.py", &quiet),
+            ("app.py", &app),
+        ];
+        assert!(codes_of(&files, "app.py:touches").is_empty(), "{bind}");
+        let put = format!(
+            "{bind}\n\n\ndef noisy(self):\n    print(1)\n    return 1\n\n\nBox.calm = noisy\n"
+        );
+        let files = [
+            ("one.py", quiet.as_str()),
+            ("two.py", &quiet),
+            ("app.py", &put),
+        ];
+        for id in ["one.py:own", "two.py:own"] {
+            assert!(!codes_of(&files, id).is_empty(), "{id}: {bind}");
+        }
+    }
+}
+
+/// Reviews of PR #134: a name put on a class the code does not know
+/// (`install(cls)` with `cls.strip = noisy`, or with a computed name)
+/// counts also where a hint, a field's hint or the class itself says what
+/// the object is, whether the class has a method of that name or not, and
+/// however it is used. Another method of the same class stays.
+#[test]
+fn suggest_counts_methods_put_on_an_unknown_class_on_a_hinted_object() {
+    let base = "from dataclasses import dataclass\n\n\n@dataclass\nclass Box:\n    width: int\n\n    def strip(self) -> int:\n        return self.width\n\n    def grow(self) -> int:\n        return self.width + 1\n\n\n@dataclass\nclass Crate:\n    box: Box\n\n\ndef noisy(self) -> int:\n    print(1)\n    return 0\n";
+    let uses = [
+        "b.strip()",
+        "b.shout()",
+        "Box(k).strip()",
+        "Box.strip(b)",
+        "c.box.strip()",
+        "sorted([b], key=Box.strip)",
+        "list(map(Box.strip, [b]))",
+    ];
+    let mut text = String::new();
+    for (i, call) in uses.iter().enumerate() {
+        text.push_str(&format!(
+            "\n\ndef u{i}(b: Box, c: Crate, k: int) -> int:\n    if k > 5:\n        {call}\n    return k\n"
+        ));
+    }
+    text.push_str("\n\ndef grows(b: Box, k: int) -> int:\n    return b.grow() + k\n");
+    for install in [
+        "def install(cls):\n    cls.strip = noisy\n    cls.shout = noisy\n\n\ninstall(Box)",
+        "def install(cls, *names):\n    for name in names:\n        setattr(cls, name, noisy)\n\n\ninstall(Box, \"strip\", \"shout\")",
+        "for name in (\"strip\", \"shout\"):\n    setattr(Box, name, noisy)",
+        "list(map(setattr, [Box, Box], [\"strip\", \"shout\"], [noisy, noisy]))",
+    ] {
+        let app = format!("{base}\n\n{install}\n{text}");
+        let dir = tempfile::tempdir().unwrap();
+        write(&dir.path().join("src/app.py"), &app);
+        let report = suggest(dir.path(), true, dir.path());
+        let kept: Vec<&str> = uses
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| codes(entry(&report, &format!("app.py:u{i}"))).is_empty())
+            .map(|(_, call)| *call)
+            .collect();
+        assert!(kept.is_empty(), "{install}: {kept:?}");
+        let e = entry(&report, "app.py:grows");
+        assert!(codes(e).is_empty(), "{install}: {e}");
+    }
+}
+
+/// Reviews of PR #134: a name of the class body in a method's default, a
+/// `type` alias (also another module's) and a type parameter in a hint are
+/// known, so the functions using them stay. A default naming a logger of
+/// the class body does not.
+#[test]
+fn suggest_keeps_class_constants_type_aliases_and_type_parameters() {
+    let files = [
+        ("kinds.py", "type Cells = list[int]\n"),
+        (
+            "app.py",
+            r#"import logging
+from dataclasses import dataclass
+
+from kinds import Cells
+
+type Row = list[int]
+
+
+@dataclass
+class Box:
+    width: int
+    SCALE = 3
+
+    def grow(self, by: int = SCALE) -> int:
+        return self.width * by
+
+
+class Teller:
+    LOG = logging.getLogger("a")
+
+    def tell(self, log=LOG) -> int:
+        return 1
+
+
+def grows(b: Box) -> int:
+    return b.grow()
+
+
+def tells(t: Teller) -> int:
+    return t.tell()
+
+
+def row(k: int) -> int:
+    cells: Row = [k]
+    return len(cells)
+
+
+def cells(k: int) -> int:
+    row: Cells = [k]
+    return len(row)
+
+
+def first[T](xs: list[T]) -> T:
+    best: T = xs[0]
+    return best
+
+
+def firsts(k: int) -> int:
+    return first([k])
+"#,
+        ),
+    ];
+    for name in ["Box.grow", "grows", "row", "cells", "firsts"] {
+        let codes = codes_of(&files, &format!("app.py:{name}"));
+        assert!(codes.is_empty(), "{name}: {codes:?}");
+    }
+    for name in ["Teller.tell", "tells"] {
+        let codes = codes_of(&files, &format!("app.py:{name}"));
+        assert!(!codes.is_empty(), "{name}");
     }
 }
 
