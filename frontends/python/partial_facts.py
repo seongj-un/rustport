@@ -121,6 +121,10 @@ MAX_NEAR_CLASSES = 64
 # past them its methods are not known, and suggest leaves it out. 2000
 # classes with a method of one name, each called, stay linear.
 MAX_METHOD_CHECKS = 256
+# Methods of base classes one function's calls list (`self.emit(k)` with
+# `emit` only in the bases), at most: 7 is the most in 16968 functions of
+# the standard library and pip's packages.
+MAX_INHERITED_CALLS = 32
 # The attribute names a value of a builtin container or text type has. A
 # method name used on an object no static fact settles counts against the
 # function only when no such value has it: `counts.get`, `w.strip()`,
@@ -2234,14 +2238,9 @@ class Facts:
                 return False
             root, names = chain
             if root == own:
+                # Counted as a call where the walk reads it as an attribute.
                 known = self.lineage_methods(owner)
-                if len(names) != 1 or known is None or names[0] not in known:
-                    return False
-                for c in self.lineage(owner)[0]:
-                    named = self.method_of(c, names[0])
-                    if named is not None:
-                        calls.add(named)
-                return True
+                return len(names) == 1 and known is not None and names[0] in known
             if root in local and root not in imports.names:
                 return not names and root in defined
             found, used = self.resolve_chain(scope, root, names)
@@ -2257,6 +2256,24 @@ class Facts:
                     calls.add(named)
                     return True
             return False
+        # Methods used on an object of a known class that its class only
+        # inherits: the bases', by id. Past MAX_INHERITED_CALLS of them the
+        # name that went over is one unknown call instead (security review
+        # of PR #130: 60 names of 63 bases in each of 1150 methods made 72
+        # MB of facts).
+        inherited, inheriting = set(), set()
+
+        def inherit(cls, node):
+            if (cls, node.attr) in inheriting or len(inherited) > MAX_INHERITED_CALLS \
+                    or node.attr in self.class_methods.get(cls, {}):
+                return
+            inheriting.add((cls, node.attr))
+            for base in self.lineage(cls)[0]:
+                named = self.method_of(base, node.attr)
+                if named is not None:
+                    inherited.add(named)
+            if len(inherited) > MAX_INHERITED_CALLS:
+                unknown_calls.add((node.lineno, short_text(node)))
         # What the classes the body makes run (`constructor_hooks`).
         makes = set()
         for stmt in func.body:
@@ -2298,12 +2315,7 @@ class Facts:
                         attrs.add(node.attr)
                         if held is not None:
                             settled_classes.add(held)
-                            # A method its class only inherits: the bases'.
-                            if node.attr not in self.class_methods.get(held, {}):
-                                for base in self.lineage(held)[0]:
-                                    named = self.method_of(base, node.attr)
-                                    if named is not None:
-                                        calls.add(named)
+                            inherit(held, node)
                         elif not settled(node.value):
                             if node.attr in BUILTIN_ATTRS:
                                 call = call_of.get(id(node))
@@ -2452,6 +2464,8 @@ class Facts:
                 made_unknown.add(state)
         found, unresolved = self.method_calls(seeds | settled_classes, attrs, far)
         calls |= found
+        if len(inherited) <= MAX_INHERITED_CALLS:
+            calls |= inherited
         # A method of a class that holds more than fields and methods, or
         # code run when its object is touched (`class_values`), names that
         # class.

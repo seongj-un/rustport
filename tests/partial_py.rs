@@ -1866,6 +1866,55 @@ fn suggest_leaves_out_calls_of_methods_only_a_subscripted_base_brings() {
     }
 }
 
+/// Second review of PR #130: a function's calls list at most 32 methods
+/// its class only inherits (each project base defining the name counts, a
+/// name used twice once). One more, here by another name, and it lists
+/// none of them but one unknown call, the use that went over, so a class
+/// with many bases does not multiply the facts by them.
+#[test]
+fn facts_list_at_most_32_inherited_methods_a_function() {
+    let bases: Vec<String> = (0..32).map(|i| format!("B{i}")).collect();
+    let mut text = String::from("from dataclasses import dataclass\n");
+    for base in &bases {
+        text.push_str(&format!(
+            "\n\nclass {base}:\n    def emit(self, k):\n        return k\n"
+        ));
+    }
+    text.push_str("\n    def extra(self, k):\n        return k\n");
+    let bases = bases.join(", ");
+    text.push_str(&format!(
+        "\n\nclass At({bases}):\n    def strip(self, k):\n        return self.emit(k) + self.emit(k)\n\n\nclass Over({bases}):\n    def lstrip(self, k):\n        return self.emit(k) + self.extra(k)\n\n\n@dataclass\nclass Plain:\n    base: int\n"
+    ));
+    let (callers, main) = rare_callers("m18", &["strip", "lstrip"], "Plain(1)");
+    let dir = tempfile::tempdir().unwrap();
+    let sample = py_sample(
+        dir.path(),
+        "m18",
+        &[
+            ("m18.py", (text + &callers).as_str()),
+            ("main.py", main.as_str()),
+        ],
+        &[("plain", "[]")],
+    );
+    let facts =
+        rustport::partial::read_facts(&sample.join("src")).unwrap_or_else(|e| panic!("{e:?}"));
+    let listed = |id: &str| {
+        let f = facts.functions.iter().find(|f| f.id == id);
+        let f = f.unwrap_or_else(|| panic!("{id}"));
+        let unknown: Vec<&str> = f.unknown_calls.iter().map(|(_, c)| c.as_str()).collect();
+        (f.calls.len(), unknown.join(" "))
+    };
+    assert_eq!(listed("m18.py:At.strip"), (32, String::new()));
+    assert_eq!(
+        listed("m18.py:Over.lstrip"),
+        (0, String::from("self.extra"))
+    );
+    let report = suggest(&sample, false, dir.path());
+    let codes_of = |name: &str| codes(entry(&report, &format!("m18.py:q_{name}")));
+    assert!(codes_of("strip").is_empty());
+    assert_eq!(codes_of("lstrip"), ["method_calls"]);
+}
+
 /// Security review of PR #130: a module-level name holding another
 /// project module's name (`OUT = helpers.SINK`) holds what that name does,
 /// a builtin (`print`), a function or a builtin that calls what it is
