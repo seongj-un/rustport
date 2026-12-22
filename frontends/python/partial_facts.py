@@ -348,8 +348,9 @@ class Module:
         self.state = {}       # module-level variable -> times bound at top level
         self.values = {}      # module-level variable -> the expressions bound to it
         # local -> ("module", dotted) | ("from", dotted, name) of the
-        # project | ("external", root, name) of an outside module, the name
-        # None for the module itself (`import x as y`).
+        # project | ("external", root, name, names) of an outside module,
+        # the name None for the module itself (`import x as y`), `names`
+        # those of CALLING_ARGS its imports give it (`outside_binding`).
         self.bindings = {}
         # local -> (dotted module, None) for `import x [as y]`, (module, name)
         # for `from x import name [as y]` of outside modules.
@@ -380,7 +381,7 @@ class Module:
                 if dotted is not None and (node.level > 0 or dotted in project.packages):
                     self.bindings[local] = ("from", dotted, alias.name)
                 else:
-                    self.bindings[local] = ("external", (node.module or "").split(".")[0], alias.name)
+                    self.bindings[local] = outside_binding(self.bindings.get(local), node.module, alias.name)
                     self.imported[local] = (node.module or "", alias.name)
         elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
@@ -403,7 +404,18 @@ class Module:
         if dotted in project.packages:
             self.bindings[local] = ("module", dotted)
         else:
-            self.bindings[local] = ("external", dotted.split(".")[0], None)
+            self.bindings[local] = ("external", dotted.split(".")[0], None, set())
+
+
+def outside_binding(before, module, name):
+    """The binding `from module import name` of an outside module gives a
+    local that had `before`: with every name of CALLING_ARGS an import gave
+    it (`try: from functools import reduce as fold`, `except ImportError:
+    from six import reduce_ as fold`), since which one ran is not known."""
+    names = before[3] if before is not None and before[0] == "external" else set()
+    if name in CALLING_ARGS:
+        names.add(name)
+    return ("external", (module or "").split(".")[0], name, names)
 
 
 class ImportScope:
@@ -412,8 +424,10 @@ class ImportScope:
     os import system`), the module's names for the rest. What
     `Facts.resolve_chain` reads of a module."""
 
-    def __init__(self, project, module, nodes):
-        """`nodes`: the body's import statements (`local_definitions`)."""
+    def __init__(self, project, module, nodes, held):
+        """`nodes`: the body's import statements, `held`: the names of
+        CALLING_ARGS its assignments give a local (`local_definitions`;
+        `except ImportError: imap = map`)."""
         self.rel = module.rel
         self.functions = module.functions
         self.classes = module.classes
@@ -427,7 +441,7 @@ class ImportScope:
                     local = alias.asname or alias.name.split(".")[0]
                     dotted = alias.name if alias.asname else local
                     self.bindings[local] = ("module", dotted) if dotted in project.packages \
-                        else ("external", dotted.split(".")[0], None)
+                        else ("external", dotted.split(".")[0], None, set())
                     self.names.add(local)
             else:
                 dotted = project.resolve(module.rel, node.module, node.level)
@@ -438,8 +452,11 @@ class ImportScope:
                     if dotted is not None and (node.level > 0 or dotted in project.packages):
                         self.bindings[local] = ("from", dotted, alias.name)
                     else:
-                        self.bindings[local] = ("external", (node.module or "").split(".")[0], alias.name)
+                        self.bindings[local] = outside_binding(own.get(local), node.module, alias.name)
                     self.names.add(local)
+        for local in self.names & held.keys():
+            if own[local][0] == "external":
+                own[local][3].update(held[local])
 
 
 def stored_names(target):
@@ -639,8 +656,10 @@ class Facts:
         self.attached_hooks = {}
         # (rel, name) of a module-level name -> what made it (`made_by`).
         self.made = {}
-        # (rel, name) of a module-level name -> `holds_function`.
+        # (rel, name) of a module-level name -> `holds_function`,
+        # `outside_names`.
         self.holds = {}
+        self.outside_table = {}
 
     def near(self, owner):
         """`owner` and the project classes its fields' annotations name, at
@@ -758,7 +777,7 @@ class Facts:
         found, used = self.resolve_chain(scope, *chain) if chain is not None else (None, 0)
         spread = any(isinstance(arg, ast.Starred) for arg in call.args)
         rules = []
-        for name in self.called_names(func, chain, found, used):
+        for name in self.called_names(scope, imports, func, chain, found, used):
             if name in CALLING_ARGS and (name != "iter" or spread or len(call.args) >= 2):
                 rules.append(CALLING_ARGS[name])
         if isinstance(func, ast.Attribute):
@@ -788,23 +807,52 @@ class Facts:
                 out.append(keyword.value)
         return out
 
-    def called_names(self, func, chain, found, used):
+    def called_names(self, scope, imports, func, chain, found, used):
         """The names a called name or attribute (`func`, its `chain`
-        resolved to `found`, `used`; `resolve_chain`) may go by where it is
-        defined, a builtin's or an outside module's function's: the name as
-        written (`map`, `itertools.starmap`), the one an import renamed,
-        also in another project module (`from functools import reduce as
-        fold`), and the builtins a module-level name holds (`APPLY = map`,
-        `made_by`). A module-level name holding anything else is an unknown
-        call itself (`holds_function`)."""
+        resolved to `found`, `used` in `scope`; `resolve_chain`) may go by
+        where it is defined, a builtin's or an outside module's function's:
+        the name as written (`map`, `itertools.starmap`), those of
+        CALLING_ARGS its imports renamed, also in another project module
+        (`from functools import reduce as fold`), and the builtins a
+        module-level name holds (`APPLY = map`, `made_by`). A name both
+        imported and assigned (`try: from itertools import imap`, `except
+        ImportError: imap = map`) goes by both. A module-level name holding
+        anything else is an unknown call itself (`holds_function`)."""
         if found is None:
             return {func.id} if isinstance(func, ast.Name) and func.id in BUILTIN_NAMES else set()
         whole = used == len(chain[1])
         if found[0] == "external":
-            return {func.id if isinstance(func, ast.Name) else func.attr} | ({found[2]} if whole else set())
+            if not isinstance(func, ast.Name):
+                return {func.attr} | (found[3] if whole else set())
+            if func.id in scope.state and func.id not in imports.names:
+                return {func.id} | self.outside_names(scope.rel, func.id)
+            return {func.id} | found[3]
         if found[0] == "state" and whole and self.holds_function(found[1], found[2]):
-            return self.made_by(found[1], found[2])[1]
+            return self.outside_names(found[1], found[2])
         return set()
+
+    def outside_names(self, rel, name):
+        """The builtins and the outside functions of CALLING_ARGS that the
+        imports and assignments binding module-level `name` of `rel` give
+        it, by name (`map` for `imap = map`, also through another name, and
+        for `imap = six.moves.map`)."""
+        key = (rel, name)
+        found = self.outside_table.get(key)
+        if found is None:
+            module = self.modules[rel]
+            binding = module.bindings.get(name)
+            found = set(self.made_by(rel, name)[1])
+            if binding is not None and binding[0] == "external":
+                found |= binding[3]
+            for value in module.values.get(name, ()):
+                chain = dotted_chain(value)
+                last = (chain[1] or [chain[0]])[-1] if chain is not None else None
+                if last in CALLING_ARGS:
+                    held = self.resolve_chain(module, *chain)[0]
+                    if held is not None and held[0] == "external":
+                        found.add(last)
+            self.outside_table[key] = found
+        return found
 
     def method_of(self, owner, name):
         """The id of method `name` of class `owner` ((rel, class)), or
@@ -2032,8 +2080,8 @@ class Facts:
         # Names the body imports are read as the module's imports would be
         # (`import subprocess` in a function is subprocess's), not as
         # locals no fact settles.
-        defined, import_nodes = local_definitions(func)
-        imports = ImportScope(self.project, module, import_nodes)
+        defined, import_nodes, held = local_definitions(func)
+        imports = ImportScope(self.project, module, import_nodes, held)
         scope = imports if imports.names else module
         nested = generator = mutates_self = False
         calls, classes, external, builtins_used = set(), set(), set(), set()
@@ -2431,8 +2479,10 @@ def local_definitions(func):
     `def` or `class`, and a local bound only to lambdas (`f = lambda x:
     ..`). Calling one runs code whose effects are already this function's
     (the body walk reads nested code). Also the body's import statements
-    (for `ImportScope`): one walk for both."""
+    and, by local, the names of CALLING_ARGS its assignments give it (`im =
+    map`, `im = six.moves.map`), for `ImportScope`: one walk for all."""
     defined = set()
+    held = {}
     # The name nodes a lambda assignment binds; any other binding of a
     # name (an assignment of something else, a loop, `with`, `:=`, an
     # import, an `except` name) may hold anything when called.
@@ -2448,6 +2498,11 @@ def local_definitions(func):
                 for target in node.targets:
                     defined.add(target.id)
                     lambda_targets.add(id(target))
+            elif isinstance(node, ast.Assign) and isinstance(node.value, (ast.Name, ast.Attribute)):
+                name = node.value.id if isinstance(node.value, ast.Name) else node.value.attr
+                for target in node.targets if name in CALLING_ARGS else ():
+                    if isinstance(target, ast.Name):
+                        held.setdefault(target.id, set()).add(name)
             elif isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)) \
                     and id(node) not in lambda_targets:
                 other.add(node.id)
@@ -2456,7 +2511,7 @@ def local_definitions(func):
                 imports.append(node)
             elif isinstance(node, ast.ExceptHandler) and node.name:
                 other.add(node.name)
-    return defined - other, imports
+    return defined - other, imports, held
 
 
 def scope_names(func):

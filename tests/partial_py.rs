@@ -1592,6 +1592,105 @@ fn suggest_counts_code_that_runs_when_an_object_is_touched() {
     }
 }
 
+/// Review of PR #130: a name an import and its fallback both bind goes by
+/// every name they give it, since which one ran is not known: `try: from
+/// itertools import imap`, `except ImportError: imap = map` (also through
+/// another name, for `six.moves.map` and in a function's body) and two
+/// imports of one name (also through a project module). What it is handed
+/// then counts as `map`'s does. Project functions handed to the same
+/// names, and a function that calls nothing it is handed under its import
+/// or its fallback, stay.
+#[test]
+fn suggest_counts_every_name_an_import_and_its_fallback_give() {
+    let loud = [
+        ("strip", "return sum(imap(self.emit, [k]))"),
+        ("lstrip", "return fold(self.emit, [k])"),
+        ("rstrip", "return list(ifilter(self.emit, [k]))"),
+        ("lower", "return list(gmap(self.emit, [k]))"),
+        ("upper", "return far_fold(self.emit, [k])"),
+        ("title", "return compat.pick(self.emit, [k])"),
+        (
+            "format",
+            "try:\n            from itertools import imap as im\n        except ImportError:\n            im = map\n        return sum(im(self.emit, [k]))",
+        ),
+        (
+            "split",
+            "try:\n            from functools import reduce as inner\n        except ImportError:\n            from six_like import reduce_ as inner\n        return inner(self.emit, [k])",
+        ),
+    ];
+    let calm = [
+        ("zfill", "return sum(imap(_pure, [k]))"),
+        ("swapcase", "return loads(str(k))"),
+        (
+            "casefold",
+            "try:\n            from json import loads as read\n        except ImportError:\n            read = None\n        return read(str(k))",
+        ),
+    ];
+    let mut text = String::from(concat!(
+        "from dataclasses import dataclass\n\nimport compat\nfrom compat import fold as far_fold\n\n",
+        "try:\n    import six_like\nexcept ImportError:\n    six_like = None\n",
+        "try:\n    from itertools import imap\nexcept ImportError:\n    imap = map\n",
+        "try:\n    from functools import reduce as fold\nexcept ImportError:\n    from six_like import reduce_ as fold\n",
+        "KEEP = filter\n",
+        "try:\n    from itertools import ifilter_ as ifilter\nexcept ImportError:\n    ifilter = KEEP\n",
+        "try:\n    from functools import cache as gmap\nexcept ImportError:\n    gmap = six_like.moves.map\n",
+        "try:\n    from json import loads\nexcept ImportError:\n    loads = None\n\n\n",
+        "def _pure(x):\n    return x\n\n\n",
+        "class Loud:\n    def __init__(self):\n        self.emit = print\n",
+    ));
+    for (name, body) in &loud {
+        text.push_str(&format!("\n    def {name}(self, k):\n        {body}\n"));
+    }
+    text.push_str("\n\n@dataclass\nclass Calm:\n    base: int\n");
+    for (name, body) in &calm {
+        text.push_str(&format!("\n    def {name}(self, k):\n        {body}\n"));
+    }
+    let names: Vec<&str> = loud.iter().chain(&calm).map(|(name, _)| *name).collect();
+    let (callers, main) = rare_callers("m13", &names, "Calm(1)");
+    text.push_str(&callers);
+    let dir = tempfile::tempdir().unwrap();
+    let sample = py_sample(
+        dir.path(),
+        "m13",
+        &[
+            ("m13.py", text.as_str()),
+            (
+                "compat.py",
+                "def _keep(f, xs):\n    return len(xs)\n\n\ntry:\n    from functools import reduce as fold\nexcept ImportError:\n    from six_like import reduce_ as fold\ntry:\n    from functools import reduce as pick\nexcept ImportError:\n    pick = _keep\n",
+            ),
+            ("main.py", main.as_str()),
+        ],
+        &[("plain", "[]")],
+    );
+    let facts =
+        rustport::partial::read_facts(&sample.join("src")).unwrap_or_else(|e| panic!("{e:?}"));
+    let unknown = |id: &str| -> Vec<String> {
+        let found = facts.functions.iter().find(|f| f.id == id);
+        found
+            .unwrap_or_else(|| panic!("{id}"))
+            .unknown_calls
+            .iter()
+            .map(|(_, c)| c.clone())
+            .collect()
+    };
+    let report = suggest(&sample, false, dir.path());
+    for (name, _) in &loud {
+        assert_eq!(
+            unknown(&format!("m13.py:Loud.{name}")),
+            ["self.emit"],
+            "{name}"
+        );
+        let e = entry(&report, &format!("m13.py:q_{name}"));
+        assert_eq!(codes(e), ["method_calls"], "{name}: {e}");
+    }
+    for (name, _) in &calm {
+        let found = unknown(&format!("m13.py:Calm.{name}"));
+        assert!(found.is_empty(), "{name}: {found:?}");
+        let e = entry(&report, &format!("m13.py:q_{name}"));
+        assert!(codes(e).is_empty(), "{name}: {e}");
+    }
+}
+
 /// Security review of PR #130: a module-level name holding another
 /// project module's name (`OUT = helpers.SINK`) holds what that name does,
 /// a builtin (`print`), a function or a builtin that calls what it is
