@@ -330,6 +330,8 @@ const DATA_CLASSES = new Set(["Map", "Set", "Array", "Date", "WeakMap", "WeakSet
 /** Standard functions that read a DATA argument without changing it. */
 const READING_CALLS = new Set(["Object.keys", "Object.values", "Object.entries", "Object.hasOwn",
   "Object.getOwnPropertyNames", "Array.isArray", "JSON.stringify", "structuredClone"]);
+/** Of those, the ones whose result holds the argument's parts. */
+const VALUES_CALLS = new Set(["Object.values", "Object.entries"]);
 /** Standard container methods that call a function argument with parts of
  * the receiver. */
 const CALLBACK_METHODS = new Set(["map", "forEach", "filter", "find", "findIndex", "findLast", "findLastIndex",
@@ -1278,6 +1280,9 @@ function madeOf(e, depth = 0) {
 
 const partOf = (nodes, cls) => ({ nodes, cls });
 const unknownPart = (cls) => ({ nodes: undefined, cls });
+/** A new array of parts (`Object.values(T)`): a write of the array itself
+ * changes none of them. `pair`: a `[key, value]` of `Object.entries(T)`. */
+const newArrayPart = (elements, pair = false) => ({ nodes: undefined, cls: DATA, elements, pair });
 
 /** The class a part is at most. */
 function partClass(part) {
@@ -1330,6 +1335,10 @@ function literalInfo(n) {
  * (a getter, a CODE value). */
 function stepPart(part, key) {
   const whole = partClass(part);
+  if (part.elements) {
+    if (key === "length" || (part.pair && key === 0)) return partOf([null], PRIM);
+    return key === undefined || typeof key === "number" ? part.elements : unknownPart(whole);
+  }
   if (!part.nodes) return whole === CODE ? undefined : unknownPart(whole);
   const out = [];
   for (const n of part.nodes) {
@@ -1379,6 +1388,7 @@ function stepPart(part, key) {
 /** The part its elements are (`for (const r of ROWS)`, a callback's
  * parameter, `ROWS.find(..)`, `BY_NAME.get(k)`). */
 function elementsOf(part) {
+  if (part.elements) return part.elements;
   const whole = partClass(part);
   if (!part.nodes) return unknownPart(whole);
   const out = [];
@@ -1411,6 +1421,23 @@ function elementsOf(part) {
     }
   }
   return partFrom(out, whole);
+}
+
+/** What a name in a pattern gets of `part` when it is one of
+ * `newArrayPart` (`const [, r] of Object.entries(T)`), undefined when it
+ * is not, or the pattern has a default or a rest there. */
+function boundPart(name, part) {
+  if (!part.elements) return undefined;
+  const path = [];
+  for (let d = name; ts.isBindingElement(d); d = d.parent.parent) {
+    if (d.initializer || d.dotDotDotToken) return undefined;
+    const key = d.propertyName ?? d.name;
+    path.push(ts.isArrayBindingPattern(d.parent) ? d.parent.elements.indexOf(d)
+      : ts.isIdentifier(key) ? key.text : undefined);
+  }
+  let bound = part;
+  while (path.length > 0 && bound) bound = stepPart(bound, path.pop());
+  return bound;
 }
 
 /** The key of a property read when it is written out (`.name`,
@@ -1476,6 +1503,19 @@ function useWrites(n, part, own, hold, handed) {
       e = p;
       continue;
     }
+    // Its values, in a new array (PR #133's review: `for (const r of
+    // Object.values(TABLE)) r.n += 1` wrote nothing). One of primitives
+    // shares nothing with it.
+    if (ts.isCallExpression(p) && p.arguments[0] === e && VALUES_CALLS.has(globalCallee(p.expression))
+      && partClass(part) === DATA) {
+      if (primitiveMembers(part)) return false;
+      const values = stepPart(part, undefined) ?? unknownPart(DATA);
+      part = newArrayPart(globalCallee(p.expression) === "Object.entries" ? newArrayPart(values, true) : values);
+      receiver = part;
+      accessed = true;
+      e = p;
+      continue;
+    }
     if (!isCallee(e)) break;
     // Called through: only a standard container method reads it.
     if (!accessed || !ts.isCallExpression(p) || !ts.isPropertyAccessExpression(bare(e)) || !containerMethod(bare(e))) {
@@ -1502,8 +1542,9 @@ function useWrites(n, part, own, hold, handed) {
             return;
           }
           for (const d of ts.isIdentifier(param.name) ? [param] : bindingNames(param.name)) {
-            hold(d, each);
-            env.set(d, partClass(each));
+            const bound = d === param ? each : boundPart(d, each) ?? each;
+            hold(d, bound);
+            env.set(d, partClass(bound));
           }
         });
         if (fromCallback) returned = returnClassOf(f, env);
@@ -1521,6 +1562,8 @@ function useWrites(n, part, own, hold, handed) {
       }
       made = Math.max(made, returned);
     }
+    // `rows.sort(by);` on an array of its own: the result is dropped.
+    if (receiver.elements && ts.isExpressionStatement(p.parent)) return false;
     // A new array that holds no part of the binding (issue #99): what a
     // callback written here returns (one returning a part, or putting one
     // anywhere, is a write of it), or a copy of primitives. Its uses
@@ -1530,6 +1573,7 @@ function useWrites(n, part, own, hold, handed) {
       || (COPY_METHODS.has(method) && primitiveMembers(receiver));
     if (PRIMITIVE_METHODS.has(method) || fresh) part = partOf([null], PRIM);
     else if (ELEMENT_METHODS.has(method)) part = elementsOf(receiver);
+    else if (receiver.elements && (COPY_METHODS.has(method) || method === "sort" || method === "reverse")) part = newArrayPart(receiver.elements);
     else part = unknownPart(made);
     receiver = part;
     accessed = true;
@@ -1760,8 +1804,12 @@ function mergeParts(a, b) {
     if (added.length === 0) return a;
     if (a.nodes.length + added.length <= MAX_PARTS) return partOf([...a.nodes, ...added], Math.max(a.cls, b.cls));
   }
+  if (a.elements && b.elements && a.pair === b.pair) {
+    const elements = mergeParts(a.elements, b.elements);
+    return elements === a.elements ? a : newArrayPart(elements, a.pair);
+  }
   const cls = Math.max(partClass(a), partClass(b));
-  return !a.nodes && a.cls === cls ? a : unknownPart(cls);
+  return !a.nodes && !a.elements && a.cls === cls ? a : unknownPart(cls);
 }
 
 /** Whether a write `parts` deep in a value lands inside one of its
@@ -1912,7 +1960,15 @@ function eitherSideRoots(expression, owner) {
       stack.push([e.expression, parts]);
     } else if (takesElement(e)) {
       stack.push([bare(e.expression).expression, parts + 1]);
-    } else if (throughNewArray(e, parts, owner) || handsBackReceiver(e)) {
+    } else if (throughNewArray(e, parts, owner)) {
+      // An element of a `map` is what its callback hands back. This walk
+      // follows less of that than `rootsIn`, so the receiver stays.
+      const { expression: receiver, name } = bare(e.expression);
+      stack.push([receiver, parts]);
+      for (const x of arrayCopy(e) ? copySources(e) : []) {
+        if (x !== receiver) stack.push([x, name.text === "flatMap" ? parts : parts - 1]);
+      }
+    } else if (handsBackReceiver(e)) {
       stack.push([bare(e.expression).expression, parts]);
     } else if (eitherSide(e)) {
       for (const side of eitherSide(e)) stack.push([side, parts]);
@@ -1923,7 +1979,9 @@ function eitherSideRoots(expression, owner) {
         for (const [v, spread] of literalValues(e)) stack.push([v, spread ? parts : parts - 1]);
       }
     } else if (copiedElements(e)) {
-      if (insideElement(parts, owner)) for (const a of copiedElements(e)) stack.push([ts.isSpreadElement(a) ? a.expression : a, parts]);
+      // A value of a Map or of `Object.fromEntries` was in a pair.
+      const from = PAIR_CALLS.has(globalCallee(e.expression)) ? parts + 1 : parts;
+      if (insideElement(parts, owner)) for (const a of copiedElements(e)) stack.push([ts.isSpreadElement(a) ? a.expression : a, from]);
     } else if (ts.isIdentifier(e)) {
       roots.push({ root: e, parts });
     }
@@ -1938,7 +1996,7 @@ function eitherSideRoots(expression, owner) {
 function bindPart(e, part, own, hold) {
   const p = e.parent;
   const each = (decl, value) => {
-    for (const d of ts.isIdentifier(decl.name) ? [decl] : bindingNames(decl.name)) hold(d, d === decl ? value : unknownPart(partClass(value)));
+    for (const d of ts.isIdentifier(decl.name) ? [decl] : bindingNames(decl.name)) hold(d, d === decl ? value : boundPart(d, value) ?? unknownPart(partClass(value)));
   };
   if (ts.isForOfStatement(p) && p.expression === e) {
     if (partClass(part) === CODE || !ts.isVariableDeclarationList(p.initializer)) return false;
@@ -2142,18 +2200,19 @@ function factsOf(entry) {
     const { root: r, parts } = writeRoot(target, owner);
     if (!r) {
       // Either side of `??`, `||` or `?:`, or the right of `&&` (issue
-      // #101): a local or parameter there is written; module state there is
-      // judged by its use (a `?:` result is a write already).
+      // #101), or what a literal or a new array holds (issue #124,
+      // `Object.values(TABLE)[0].n = 1`): what is named there is written.
       const { roots, cut } = eitherSideRoots(target, owner);
       for (const { root: x, parts: p } of roots) {
         const k = rootKind(x);
         if ((k.kind === "local" || k.kind === "param") && k.decl) noteWrite(k.decl, p, owner);
+        else if (k.kind === "state") writesState.add(k.id);
       }
       // Sides left unread (`cut`): which name is written is not known, so
       // every name this walk could have noted is written: each parameter
       // (a local holding a part of one adds nothing to that), and each
       // local holding a part of module state (`cutWrite`). Module state
-      // named there itself is judged by its use, cut or not.
+      // named there itself is judged by its use when the walk is cut.
       if (cut) {
         cutWrite = true;
         for (const param of params) mutatedParams.add(param.name);
@@ -2315,7 +2374,10 @@ function factsOf(entry) {
     }
   }
   for (const [decl, h] of held) {
-    if (h.writes || localWrites.has(decl) || cutWrite) for (const id of h.ids) writesState.add(id);
+    // Sorting or adding to an array made for the name changes nothing else,
+    // but the key of a pair may no longer come first (`p.reverse()`).
+    const changed = h.part.elements && !h.part.pair ? localWrites.get(decl) > 0 : localWrites.has(decl);
+    if (h.writes || changed || cutWrite) for (const id of h.ids) writesState.add(id);
     for (const fn of h.handed) for (const id of h.ids) handedTo.add(`${id}\0${fn}`);
   }
   for (const name of paramsChangedThroughOtherNames(node, params, localWrites, localUses, assignedValues, builtins)) {
@@ -2389,9 +2451,57 @@ function arrayCopy(call) {
   }
 }
 
-/** Whether an array (`arrayCopy` asked first) holds only primitives: what
- * is written inside an element of a copy of it is then none of its own
- * (`names.map((k) => [k, []])`, issue #124). */
+/** The expressions an element of the new array `call` makes (`arrayCopy`
+ * asked first) may be a part of: its receiver, but for a `map` or `flatMap`
+ * of an array of primitives what the callback written there hands back
+ * (`ks.map((k) => m[k])`, `names.map((k) => [k, []])`, issue #124). With
+ * the receiver as well when that is not all followed (`ks.map((k) =>
+ * lookup(m, k))`, PR #133's review): the function is then left out, by the
+ * wrong name. */
+const copySourcesMemo = new Map();
+function copySources(call) {
+  let sources = copySourcesMemo.get(call);
+  if (sources) return sources;
+  const method = bare(call.expression);
+  sources = [method.expression];
+  const fn = call.arguments.length > 0 ? bare(call.arguments[0]) : undefined;
+  if (fn && isFunctionLike(fn) && RESULT_FROM_CALLBACK.has(method.name.text) && primitiveElements(method.expression)) {
+    const returned = returnedExpressions(fn);
+    sources = !fn.asteriskToken && returned.every(followedToParameters) ? returned : [...sources, ...returned];
+  }
+  copySourcesMemo.set(call, sources);
+  return sources;
+}
+
+/** Whether all `value` may hold is new, a primitive, or a part of a
+ * parameter that `rootsIn` finds. Not what a function returns, a local
+ * holds, or an accessor or a method of a literal hands back. */
+function followedToParameters(value) {
+  const stack = [value];
+  while (stack.length > 0) {
+    const e = bare(stack.pop());
+    const sides = eitherSide(e);
+    if (sides) {
+      stack.push(...sides);
+    } else if (ts.isArrayLiteralExpression(e) || ts.isObjectLiteralExpression(e)) {
+      if (e.properties?.some((m) => ts.isMethodDeclaration(m) || ts.isAccessor(m))) return false;
+      for (const [v] of literalValues(e)) stack.push(v);
+    } else if (primitiveValue(e)) {
+      continue;
+    } else if (copiedElements(e)) {
+      for (const x of copiedElements(e)) stack.push(ts.isSpreadElement(x) ? x.expression : x);
+    } else if (ts.isPropertyAccessExpression(e) || ts.isElementAccessExpression(e)) {
+      stack.push(e.expression);
+    } else if (ts.isCallExpression(e) && ts.isPropertyAccessExpression(bare(e.expression))) {
+      stack.push(...(arrayCopy(e) ? copySources(e) : [bare(e.expression).expression]));
+    } else if (!ts.isIdentifier(e) || kindOf(e).kind !== "param") {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** Whether an array (`arrayCopy` asked first) holds only primitives. */
 function primitiveElements(e) {
   let type;
   try {
@@ -2434,6 +2544,8 @@ const ELEMENT_COPIES = new Set(["Array.from", "Object.values", "Object.entries",
 // Those that put every argument, or its elements, in what they hand back.
 const HOLDING_CALLS = new Set(["Array.of", "Object.assign"]);
 const HOLDING_CLASSES = new Set(["Array", "Map", "Set", "WeakMap"]);
+// Those that take what they hold in `[key, value]` pairs.
+const PAIR_CALLS = new Set(["Map", "WeakMap", "Object.fromEntries"]);
 // Assignments after which the left may be the right's value.
 const VALUE_ASSIGNMENTS = new Set([ts.SyntaxKind.EqualsToken, ts.SyntaxKind.QuestionQuestionEqualsToken,
   ts.SyntaxKind.BarBarEqualsToken, ts.SyntaxKind.AmpersandAmpersandEqualsToken]);
@@ -2654,7 +2766,7 @@ function paramsChangedThroughOtherNames(node, params, localWrites, localUses, as
         const method = bare(x.expression);
         if (freshStandardResult(x)) continue;
         if (arrayCopy(x)) {
-          if (l > 0 && !primitiveElements(method.expression)) stack.push([method.expression, l]);
+          if (l > 0) for (const from of copySources(x)) stack.push([from, 1]);
         } else {
           stack.push([method.expression, RETURNS_RECEIVER.has(method.name.text) ? l : 1]);
         }
@@ -2763,9 +2875,40 @@ function literalValues(literal) {
     const e = bare(value);
     const sides = eitherSide(e);
     if (sides) for (const side of sides) stack.push([side, spread]);
-    else if (ts.isArrayLiteralExpression(e) || ts.isObjectLiteralExpression(e) || !primitiveTyped(e)) found.push([e, spread]);
+    else if (ts.isArrayLiteralExpression(e) || ts.isObjectLiteralExpression(e) || !primitiveValue(e)) found.push([e, spread]);
   }
   return found;
+}
+
+/** Whether a value put in a literal is a primitive by its type: a name and
+ * its members (`s`, `s.row`) by the types they are declared with, since the
+ * type one has there is worked out from every statement before it (16,000
+ * locals each holding one `let` took 10 seconds, PR #133's review). A
+ * member of another literal is not asked about: that reads the literal
+ * again. */
+function primitiveValue(e) {
+  const members = [];
+  let root = e;
+  while (ts.isPropertyAccessExpression(root) || ts.isElementAccessExpression(root)) {
+    members.push(root);
+    root = bare(root.expression);
+  }
+  if (ts.isArrayLiteralExpression(root) || ts.isObjectLiteralExpression(root)) return false;
+  try {
+    let symbol = ts.isIdentifier(root) ? symbolAt(root) : undefined;
+    let type = symbol && checker.getTypeOfSymbol(symbol);
+    while (type && members.length > 0) {
+      const member = members.pop();
+      symbol = ts.isPropertyAccessExpression(member)
+        ? checker.getPropertyOfType(checker.getNonNullableType(type), member.name.text) : undefined;
+      type = symbol && checker.getTypeOfSymbol(symbol);
+    }
+    if (type) return (type.isUnion() ? type.types : [type]).every((x) => (x.flags & PRIMITIVE_TYPES) !== 0);
+  } catch (err) {
+    if (err instanceof RangeError) return false;
+    throw err;
+  }
+  return primitiveTyped(e);
 }
 
 /** Where V8's coverage starts a function: its `function` (or `async`)
