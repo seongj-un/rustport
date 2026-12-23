@@ -830,6 +830,173 @@ fn record_and_compare_refuse_a_linked_src_folder() {
     assert!(!sample.join("cases/main/expected").exists());
 }
 
+/// Issue #145: a source folder with no file of the language is refused in
+/// every language, by `convert` and by `suggest` (which reads no Go), and
+/// nothing is written. One file more and it is read; a file that is there
+/// but not read (`a.tsx`, `x_test.go`) is named.
+#[test]
+fn a_source_folder_without_a_source_file_is_a_usage_error() {
+    let tmp = tempfile::tempdir().unwrap();
+    let go_mod = "module example.com/app\n\ngo 1.22\n";
+    type Files<'a> = &'a [(&'a str, &'a str)];
+    let cases: [(&str, &str, Files, &str); 8] = [
+        (
+            "py",
+            "python",
+            &[("notes.txt", "x")],
+            "읽은 .py 파일이 0개입니다",
+        ),
+        (
+            "py-hidden",
+            "python",
+            &[(".old/a.py", "x = 1\n")],
+            "읽은 .py 파일이 0개입니다",
+        ),
+        (
+            "ts",
+            "ts",
+            &[("notes.txt", "x")],
+            "읽은 .ts 파일이 0개입니다",
+        ),
+        (
+            "tsx",
+            "ts",
+            &[("a.tsx", "export {};\n"), ("b.js", "\n")],
+            "읽은 .ts 파일이 0개입니다(읽지 않은 것 2개, 처음은 a.tsx)",
+        ),
+        ("c", "c", &[("a.h", "int a;\n")], "src에 .c 파일이 없습니다"),
+        (
+            "go",
+            "go",
+            &[("go.mod", go_mod)],
+            "읽은 .go 파일이 0개입니다",
+        ),
+        (
+            "go-tests",
+            "go",
+            &[("go.mod", go_mod), ("a_test.go", "package main\n")],
+            "읽은 .go 파일이 0개입니다",
+        ),
+        (
+            "go-bare",
+            "go",
+            &[("notes.txt", "x")],
+            "읽은 .go 파일이 0개입니다",
+        ),
+    ];
+    for (name, lang, files, message) in cases {
+        let project = tmp.path().join(name);
+        for (file, text) in files {
+            write(&project.join("src").join(file), text);
+        }
+        let to = tmp.path().join(format!("{name}-out"));
+        for command in ["convert", "suggest"] {
+            if command == "suggest" && lang == "go" {
+                continue;
+            }
+            let mut run = rustport();
+            run.arg(command).arg(&project).args(["--lang", lang]);
+            if command == "convert" {
+                run.arg("--skeleton-only").arg("--out").arg(&to);
+            }
+            let out = run.output().unwrap();
+            let err = stderr_text(&out);
+            assert_eq!(out.status.code(), Some(2), "{name} {command}: {err}");
+            assert!(err.contains(message), "{name} {command}: {err}");
+            assert_eq!(err.lines().count(), 1, "{name} {command}: {err}");
+            assert!(!stdout_text(&out).contains("변환 완료"), "{name} {command}");
+        }
+        assert!(!to.exists(), "{name}");
+    }
+    // The control: one source file, and it is converted.
+    write(&tmp.path().join("py/src/main.py"), "LIMIT = 3\n");
+    let out = rustport()
+        .arg("convert")
+        .arg(tmp.path().join("py"))
+        .args(["--lang", "python", "--skeleton-only", "--out"])
+        .arg(tmp.path().join("py-out"))
+        .arg("--target-dir")
+        .arg(shared_target("skeletons"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+}
+
+/// Issue #145: `os.walk` passes over a folder it may not open; both of the
+/// Python scripts stop and name it instead, as the other languages'
+/// frontends always did. (Root may open every folder: there is nothing to
+/// see then.)
+#[test]
+fn a_source_folder_that_cannot_be_read_stops() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("app/src");
+    write(&src.join("main.py"), "from pkg import a\n\nprint(a.X)\n");
+    write(&src.join("pkg/a.py"), "X = 1\n");
+    let lock = |dir: &Path, mode: u32| {
+        fs::set_permissions(dir, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    for (locked, name) in [(src.join("pkg"), "pkg"), (src.clone(), "src")] {
+        lock(&locked, 0o000);
+        if fs::read_dir(&locked).is_ok() {
+            lock(&locked, 0o755);
+            eprintln!("this user may read every folder: not checked");
+            return;
+        }
+        let facts = rustport::partial::read_facts(&src);
+        let to = tmp.path().join("out");
+        let run = rustport()
+            .arg("convert")
+            .arg(tmp.path().join("app"))
+            .args(["--lang", "python", "--skeleton-only", "--out"])
+            .arg(&to)
+            .output()
+            .unwrap();
+        lock(&locked, 0o755);
+        let refused = facts.unwrap_err();
+        let said = format!("partial_facts.py: cannot read the folder {name}: Permission denied");
+        assert_eq!(refused.log(), Some(said.as_str()), "{refused}");
+        let err = stderr_text(&run);
+        assert_eq!(run.status.code(), Some(1), "{name}: {err}");
+        assert!(
+            err.contains(&format!(
+                "extract.py: cannot read the folder {name}: Permission denied"
+            )),
+            "{err}"
+        );
+        assert!(!to.exists(), "{name}");
+    }
+    let go_mod = "module example.com/app\n\ngo 1.22\n";
+    let go = "package main\n\nfunc main() {}\n";
+    let others: [(&str, &[(&str, &str)]); 3] = [
+        ("ts", &[("main.ts", "export const A = 1;\n")]),
+        ("c", &[("main.c", "int main(void) { return 0; }\n")]),
+        ("go", &[("go.mod", go_mod), ("main.go", go)]),
+    ];
+    for (lang, files) in others {
+        let src = tmp.path().join(lang).join("src");
+        for (file, text) in files {
+            write(&src.join(file), text);
+        }
+        let locked = src.join("shut");
+        fs::create_dir(&locked).unwrap();
+        lock(&locked, 0o000);
+        let to = tmp.path().join(format!("{lang}-out"));
+        let run = rustport()
+            .arg("convert")
+            .arg(tmp.path().join(lang))
+            .args(["--lang", lang, "--skeleton-only", "--out"])
+            .arg(&to)
+            .output()
+            .unwrap();
+        lock(&locked, 0o755);
+        let err = stderr_text(&run);
+        assert_eq!(run.status.code(), Some(1), "{lang}: {err}");
+        assert!(err.contains("shut"), "{lang}: {err}");
+        assert!(!to.exists(), "{lang}");
+    }
+}
+
 #[test]
 fn convert_checks_its_input_before_converting() {
     let tmp = tempfile::tempdir().unwrap();

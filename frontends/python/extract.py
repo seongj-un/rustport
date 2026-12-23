@@ -730,9 +730,16 @@ def list_files(root):
     """Every .py file under `root`, as sorted "/"-separated relative paths.
     A link (to a file or a folder) stops the frontend, as in the TypeScript
     one: a source read through it could be any file the frontend may read,
-    and sources go into prompts and recordings."""
+    and sources go into prompts and recordings. A folder that cannot be
+    read stops it too: `os.walk` passes over one on its own, and the
+    program would be read without its modules (issue #145)."""
     found = []
-    for dirpath, dirnames, filenames in os.walk(root):
+
+    def unreadable(error):
+        rel = os.path.relpath(error.filename, root).replace(os.sep, "/")
+        fail(f"cannot read the folder {'src' if rel == '.' else rel}: {error.strerror}")
+
+    for dirpath, dirnames, filenames in os.walk(root, onerror=unreadable):
         rel_dir = os.path.relpath(dirpath, root)
 
         def rel_of(name):
