@@ -27,9 +27,9 @@
           },
           "snippet": {
             "span": {
-              "line": 4,
+              "line": 5,
               "column": 1,
-              "end_line": 4
+              "end_line": 5
             },
             "source": "type Level = \"low\" | \"high\";"
           }
@@ -75,9 +75,9 @@
           ],
           "snippet": {
             "span": {
-              "line": 6,
+              "line": 7,
               "column": 1,
-              "end_line": 11
+              "end_line": 12
             },
             "source": "interface Todo {\n  id: number;\n  title: string;\n  done: boolean;\n  due?: string;\n}"
           }
@@ -157,9 +157,9 @@
           ],
           "snippet": {
             "span": {
-              "line": 13,
+              "line": 14,
               "column": 1,
-              "end_line": 19
+              "end_line": 20
             },
             "source": "interface Store {\n  level: Level;\n  todos: Todo[];\n  byId: Record<string, Todo>;\n  next: number | null;\n  extra?: unknown;\n}"
           }
@@ -228,9 +228,9 @@
           },
           "snippet": {
             "span": {
-              "line": 21,
+              "line": 22,
               "column": 1,
-              "end_line": 21
+              "end_line": 22
             },
             "source": "type Shape = { kind: \"circle\"; r: number } | { kind: \"box\"; w: number; h: number };"
           }
@@ -254,15 +254,24 @@
               },
               "optional": false,
               "readonly": false
+            },
+            {
+              "name": "first",
+              "ty": {
+                "kind": "type_param",
+                "name": "T"
+              },
+              "optional": true,
+              "readonly": false
             }
           ],
           "snippet": {
             "span": {
-              "line": 23,
+              "line": 24,
               "column": 1,
-              "end_line": 25
+              "end_line": 27
             },
-            "source": "interface Page<T> {\n  items: T[];\n}"
+            "source": "interface Page<T> {\n  items: T[];\n  first?: T;\n}"
           }
         },
         {
@@ -295,9 +304,9 @@
           "methods": [],
           "snippet": {
             "span": {
-              "line": 28,
+              "line": 30,
               "column": 1,
-              "end_line": 30
+              "end_line": 32
             },
             "source": "class Cart {\n  items: Todo[] = [];\n}"
           }
@@ -322,9 +331,9 @@
           ],
           "snippet": {
             "span": {
-              "line": 32,
+              "line": 34,
               "column": 1,
-              "end_line": 34
+              "end_line": 36
             },
             "source": "interface Order {\n  cart: Cart;\n}"
           }
@@ -347,9 +356,9 @@
           ],
           "snippet": {
             "span": {
-              "line": 36,
+              "line": 38,
               "column": 1,
-              "end_line": 38
+              "end_line": 40
             },
             "source": "interface Dated {\n  at: Date;\n}"
           }
@@ -366,9 +375,9 @@
           "mutated": false,
           "snippet": {
             "span": {
-              "line": 40,
+              "line": 42,
               "column": 1,
-              "end_line": 40
+              "end_line": 42
             },
             "source": "const TODOS = '[{\"id\":1,\"title\":\"a\",\"done\":false,\"due\":\"x\"}]';"
           }
@@ -385,9 +394,9 @@
           "mutated": false,
           "snippet": {
             "span": {
-              "line": 41,
+              "line": 43,
               "column": 1,
-              "end_line": 41
+              "end_line": 43
             },
             "source": "const STORE = '{\"level\":\"low\",\"todos\":[],\"byId\":{\"2\":{\"id\":2,\"title\":\"b\",\"done\":true}},\"next\":null}';"
           }
@@ -425,9 +434,9 @@
           "throws": true,
           "snippet": {
             "span": {
-              "line": 43,
+              "line": 45,
               "column": 1,
-              "end_line": 45
+              "end_line": 47
             },
             "source": "function cast(text: string): Todo[] {\n  return JSON.parse(text) as Todo[]; // read\n}"
           }
@@ -465,9 +474,9 @@
           "throws": true,
           "snippet": {
             "span": {
-              "line": 47,
+              "line": 49,
               "column": 1,
-              "end_line": 49
+              "end_line": 51
             },
             "source": "function returned(text: string): Todo[] {\n  return JSON.parse(text); // read\n}"
           }
@@ -499,9 +508,9 @@
           "throws": false,
           "snippet": {
             "span": {
-              "line": 51,
+              "line": 53,
               "column": 1,
-              "end_line": 53
+              "end_line": 55
             },
             "source": "function isTodo(x: unknown): x is Todo { // read\n  return typeof x === \"object\" && x !== null && \"id\" in x;\n}"
           }
@@ -539,9 +548,9 @@
           "throws": false,
           "snippet": {
             "span": {
-              "line": 55,
+              "line": 57,
               "column": 1,
-              "end_line": 57
+              "end_line": 59
             },
             "source": "function count(todos: Todo[]): number {\n  return todos.length;\n}"
           }
@@ -573,9 +582,9 @@
           "throws": true,
           "snippet": {
             "span": {
-              "line": 59,
+              "line": 61,
               "column": 1,
-              "end_line": 62
+              "end_line": 64
             },
             "source": "function open(text: string): number {\n  const { todos }: Store = JSON.parse(text); // read\n  return todos.length;\n}"
           }
@@ -610,11 +619,11 @@
           "throws": true,
           "snippet": {
             "span": {
-              "line": 64,
+              "line": 66,
               "column": 1,
-              "end_line": 66
+              "end_line": 68
             },
-            "source": "function load<T>(text: string): T {\n  return JSON.parse(text) as T; // read\n}"
+            "source": "function load<T>(text: string): T {\n  return JSON.parse(text) as T; // read, whole: any type\n}"
           }
         },
         {
@@ -647,9 +656,9 @@
           "throws": true,
           "snippet": {
             "span": {
-              "line": 68,
+              "line": 70,
               "column": 1,
-              "end_line": 73
+              "end_line": 75
             },
             "source": "function titles(text: string): string[] {\n  const raw = JSON.parse(text); // no type\n  const same = structuredClone(raw); // no read: a generic function takes anything\n  const first: Todo = { id: raw[0].id, title: raw[0].title, done: same[0].done }; // no read: the program makes the object\n  return raw.map((r: Todo) => r.title).concat(first.title); // read\n}"
           }
@@ -668,9 +677,9 @@
           "mutated": false,
           "snippet": {
             "span": {
-              "line": 75,
+              "line": 77,
               "column": 1,
-              "end_line": 75
+              "end_line": 77
             },
             "source": "const store: Store = JSON.parse(STORE);"
           }
@@ -689,9 +698,9 @@
           "mutated": false,
           "snippet": {
             "span": {
-              "line": 76,
+              "line": 78,
               "column": 1,
-              "end_line": 76
+              "end_line": 78
             },
             "source": "const shape = JSON.parse('{\"kind\":\"box\",\"w\":2,\"h\":3}') as Shape;"
           }
@@ -717,9 +726,9 @@
           "mutated": false,
           "snippet": {
             "span": {
-              "line": 77,
+              "line": 79,
               "column": 1,
-              "end_line": 77
+              "end_line": 79
             },
             "source": "const page = JSON.parse(`{\"items\":${TODOS}}`) as Page<Todo>;"
           }
@@ -756,9 +765,9 @@
           "mutated": false,
           "snippet": {
             "span": {
-              "line": 78,
+              "line": 80,
               "column": 1,
-              "end_line": 78
+              "end_line": 80
             },
             "source": "const inline = JSON.parse('{\"a\":1}') as { a: number; b?: Level };"
           }
@@ -777,9 +786,9 @@
           "mutated": false,
           "snippet": {
             "span": {
-              "line": 79,
+              "line": 81,
               "column": 1,
-              "end_line": 79
+              "end_line": 81
             },
             "source": "const words = JSON.parse('[\"x\",\"y\"]') as string[];"
           }
@@ -812,9 +821,9 @@
           "mutated": false,
           "snippet": {
             "span": {
-              "line": 80,
+              "line": 82,
               "column": 1,
-              "end_line": 80
+              "end_line": 82
             },
             "source": "const table = JSON.parse('{\"a\":[1,null]}') as Record<string, (number | null)[]>;"
           }
@@ -833,9 +842,9 @@
           "mutated": false,
           "snippet": {
             "span": {
-              "line": 81,
+              "line": 83,
               "column": 1,
-              "end_line": 81
+              "end_line": 83
             },
             "source": "const cart = JSON.parse('{\"items\":[]}') as Cart;"
           }
@@ -854,9 +863,9 @@
           "mutated": false,
           "snippet": {
             "span": {
-              "line": 82,
+              "line": 84,
               "column": 1,
-              "end_line": 82
+              "end_line": 84
             },
             "source": "const order = JSON.parse('{\"cart\":{\"items\":[]}}') as Order;"
           }
@@ -875,9 +884,9 @@
           "mutated": false,
           "snippet": {
             "span": {
-              "line": 83,
+              "line": 85,
               "column": 1,
-              "end_line": 83
+              "end_line": 85
             },
             "source": "const dated = JSON.parse('{\"at\":\"2026-01-02\"}') as Dated;"
           }
@@ -893,9 +902,9 @@
           "mutated": false,
           "snippet": {
             "span": {
-              "line": 84,
+              "line": 86,
               "column": 1,
-              "end_line": 84
+              "end_line": 86
             },
             "source": "const loose: unknown = JSON.parse(TODOS);"
           }
@@ -921,9 +930,9 @@
           "mutated": false,
           "snippet": {
             "span": {
-              "line": 85,
+              "line": 87,
               "column": 1,
-              "end_line": 85
+              "end_line": 87
             },
             "source": "const pair = [1, 2] as const;"
           }
@@ -932,33 +941,41 @@
       "statements": [
         {
           "span": {
-            "line": 87,
-            "column": 1,
-            "end_line": 87
-          },
-          "source": "console.log(cast(TODOS).length, returned(TODOS)[0].title, isTodo(loose), titles(TODOS).join());"
-        },
-        {
-          "span": {
-            "line": 88,
-            "column": 1,
-            "end_line": 88
-          },
-          "source": "console.log(count(JSON.parse(TODOS)), load<Todo[]>(TODOS)[0].id);"
-        },
-        {
-          "span": {
             "line": 89,
             "column": 1,
             "end_line": 89
           },
-          "source": "console.log(store.byId[\"2\"].title, open(STORE), shape.kind, page.items.length, inline.a, words.join(), table.a.length);"
+          "source": "console.log(cast(TODOS).length, returned(TODOS)[0].title, isTodo(loose), titles(TODOS).join());"
         },
         {
           "span": {
             "line": 90,
             "column": 1,
             "end_line": 90
+          },
+          "source": "console.log(count(JSON.parse(TODOS)), load<Todo[]>(TODOS)[0].id);"
+        },
+        {
+          "span": {
+            "line": 91,
+            "column": 1,
+            "end_line": 91
+          },
+          "source": "console.log(store.byId[\"2\"].title, open(STORE), shape.kind, page.items.length, inline.a, words.join(), table.a.length);"
+        },
+        {
+          "span": {
+            "line": 92,
+            "column": 1,
+            "end_line": 92
+          },
+          "source": "console.log(JSON.stringify(shape), Object.keys(inline).length);"
+        },
+        {
+          "span": {
+            "line": 93,
+            "column": 1,
+            "end_line": 93
           },
           "source": "console.log(cart.items.length, order.cart.items.length, String(dated.at), pair.length);"
         }
@@ -969,7 +986,7 @@
   "json_reads": [
     {
       "file": "main.ts",
-      "line": 44,
+      "line": 46,
       "ty": {
         "kind": "array",
         "element": {
@@ -978,11 +995,12 @@
           "file": "main.ts",
           "args": []
         }
-      }
+      },
+      "keys_unseen": true
     },
     {
       "file": "main.ts",
-      "line": 48,
+      "line": 50,
       "ty": {
         "kind": "array",
         "element": {
@@ -991,31 +1009,34 @@
           "file": "main.ts",
           "args": []
         }
-      }
+      },
+      "keys_unseen": true
     },
     {
       "file": "main.ts",
-      "line": 51,
+      "line": 53,
       "ty": {
         "kind": "named",
         "name": "Todo",
         "file": "main.ts",
         "args": []
-      }
+      },
+      "keys_unseen": true
     },
     {
       "file": "main.ts",
-      "line": 60,
+      "line": 62,
       "ty": {
         "kind": "named",
         "name": "Store",
         "file": "main.ts",
         "args": []
-      }
+      },
+      "keys_unseen": true
     },
     {
       "file": "main.ts",
-      "line": 65,
+      "line": 67,
       "ty": {
         "kind": "type_param",
         "name": "T"
@@ -1023,27 +1044,29 @@
     },
     {
       "file": "main.ts",
-      "line": 72,
+      "line": 74,
       "ty": {
         "kind": "named",
         "name": "Todo",
         "file": "main.ts",
         "args": []
-      }
+      },
+      "keys_unseen": true
     },
     {
       "file": "main.ts",
-      "line": 75,
+      "line": 77,
       "ty": {
         "kind": "named",
         "name": "Store",
         "file": "main.ts",
         "args": []
-      }
+      },
+      "keys_unseen": true
     },
     {
       "file": "main.ts",
-      "line": 76,
+      "line": 78,
       "ty": {
         "kind": "named",
         "name": "Shape",
@@ -1053,7 +1076,7 @@
     },
     {
       "file": "main.ts",
-      "line": 77,
+      "line": 79,
       "ty": {
         "kind": "named",
         "name": "Page",
@@ -1066,11 +1089,12 @@
             "args": []
           }
         ]
-      }
+      },
+      "keys_unseen": true
     },
     {
       "file": "main.ts",
-      "line": 78,
+      "line": 80,
       "ty": {
         "kind": "object",
         "fields": [
@@ -1098,37 +1122,40 @@
     },
     {
       "file": "main.ts",
-      "line": 81,
+      "line": 83,
       "ty": {
         "kind": "named",
         "name": "Cart",
         "file": "main.ts",
         "args": []
-      }
+      },
+      "keys_unseen": true
     },
     {
       "file": "main.ts",
-      "line": 82,
+      "line": 84,
       "ty": {
         "kind": "named",
         "name": "Order",
         "file": "main.ts",
         "args": []
-      }
+      },
+      "keys_unseen": true
     },
     {
       "file": "main.ts",
-      "line": 83,
+      "line": 85,
       "ty": {
         "kind": "named",
         "name": "Dated",
         "file": "main.ts",
         "args": []
-      }
+      },
+      "keys_unseen": true
     },
     {
       "file": "main.ts",
-      "line": 88,
+      "line": 90,
       "ty": {
         "kind": "array",
         "element": {
@@ -1137,7 +1164,8 @@
           "file": "main.ts",
           "args": []
         }
-      }
+      },
+      "keys_unseen": true
     }
   ]
 }

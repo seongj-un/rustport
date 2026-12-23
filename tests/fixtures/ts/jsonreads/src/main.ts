@@ -1,5 +1,6 @@
 // Every way a JSON.parse result gets a type of the program. The comment at
-// the end of a line says whether the frontend lists it (`read`) or not.
+// the end of a line says whether the frontend lists it (`read`) or not, and
+// where a key the type does not declare could be seen (`read, whole`).
 
 type Level = "low" | "high";
 
@@ -22,6 +23,7 @@ type Shape = { kind: "circle"; r: number } | { kind: "box"; w: number; h: number
 
 interface Page<T> {
   items: T[];
+  first?: T;
 }
 
 // Types JSON cannot give: no Deserialize for them and what holds them.
@@ -62,7 +64,7 @@ function open(text: string): number {
 }
 
 function load<T>(text: string): T {
-  return JSON.parse(text) as T; // read
+  return JSON.parse(text) as T; // read, whole: any type
 }
 
 function titles(text: string): string[] {
@@ -73,9 +75,9 @@ function titles(text: string): string[] {
 }
 
 const store: Store = JSON.parse(STORE); // read
-const shape = JSON.parse('{"kind":"box","w":2,"h":3}') as Shape; // read
+const shape = JSON.parse('{"kind":"box","w":2,"h":3}') as Shape; // read, whole: printed below
 const page = JSON.parse(`{"items":${TODOS}}`) as Page<Todo>; // read
-const inline = JSON.parse('{"a":1}') as { a: number; b?: Level }; // read
+const inline = JSON.parse('{"a":1}') as { a: number; b?: Level }; // read, whole: its keys are listed
 const words = JSON.parse('["x","y"]') as string[]; // no read: it holds no object
 const table = JSON.parse('{"a":[1,null]}') as Record<string, (number | null)[]>; // no read
 const cart = JSON.parse('{"items":[]}') as Cart; // read: the rules drop it, a class
@@ -87,4 +89,5 @@ const pair = [1, 2] as const; // no read
 console.log(cast(TODOS).length, returned(TODOS)[0].title, isTodo(loose), titles(TODOS).join());
 console.log(count(JSON.parse(TODOS)), load<Todo[]>(TODOS)[0].id); // read
 console.log(store.byId["2"].title, open(STORE), shape.kind, page.items.length, inline.a, words.join(), table.a.length);
+console.log(JSON.stringify(shape), Object.keys(inline).length);
 console.log(cart.items.length, order.cart.items.length, String(dated.at), pair.length);

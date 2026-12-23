@@ -13,6 +13,8 @@ import { lstatSync, readdirSync } from "node:fs";
 import path from "node:path";
 import ts from "typescript";
 
+import { shownShapes } from "./json_shapes.mjs";
+
 const SCHEMA_VERSION = 2;
 const EXCERPT_CHARS = 120;
 const MAX_TYPE_DEPTH = 24;
@@ -2370,11 +2372,12 @@ for (const { node, name, runs, locale } of localUses) {
 // ------------------------------------------ JSON.parse results with a type
 
 /** Whether no object type of the program can be in `ty`: text, numbers,
- * unknown values, and arrays and records of those. */
+ * unknown values, and arrays and records of those. A function is no value
+ * JSON gives. */
 function holdsNoObject(ty) {
   switch (ty.kind) {
     case "string": case "number": case "boolean": case "literal": case "null": case "undefined": case "void":
-    case "any": case "unknown":
+    case "any": case "unknown": case "function":
       return true;
     case "array": return holdsNoObject(ty.element);
     case "record": return holdsNoObject(ty.value);
@@ -2391,7 +2394,8 @@ function holdsNoObject(ty) {
  * for a program that uses `JSON.parse`, and only types that may hold an
  * object (issue #189). The value itself is not followed to the
  * `JSON.parse`: any other unknown value counts too, which only shows the
- * model a rule it does not need. */
+ * model a rule it does not need. `keys_unseen`: no code of the program could
+ * show a key the type does not declare (json_shapes.mjs). */
 function jsonReads() {
   const sources = files.map((file) => program.getSourceFile(path.join(root, file)));
   if (!sources.some((sf) => sf.text.includes("JSON"))) return [];
@@ -2400,22 +2404,25 @@ function jsonReads() {
   let parses = false;
   const unknown = ts.TypeFlags.Any | ts.TypeFlags.Unknown;
   const has = (node, flags) => (checker.getTypeAtLocation(node).flags & flags) !== 0;
-  const add = (node, ty) => {
+  const add = (node, ty, type) => {
     if (holdsNoObject(ty)) return;
     const read = { file: relOf(node.getSourceFile()), line: spanOf(node).line, ty };
-    found.set(JSON.stringify(read), read);
+    const key = JSON.stringify(read);
+    if (!found.has(key)) found.set(key, { read, types: [] });
+    found.get(key).types.push(type);
   };
+  const declared = (typeNode) => [convertNode(typeNode), checker.getTypeFromTypeNode(typeNode)];
   const visit = (node) => {
     if (ts.isPropertyAccessExpression(node) && node.name.text === "parse" && ts.isIdentifier(node.expression)
       && node.expression.text === "JSON") parses = true;
     if (ts.isAsExpression(node) && !ts.isConstTypeReference(node.type)) {
-      if (has(node.expression, unknown)) add(node, convertNode(node.type));
+      if (has(node.expression, unknown)) add(node, ...declared(node.type));
     } else if (ts.isTypePredicateNode(node) && node.type && ts.isIdentifier(node.parameterName)) {
-      if (has(node.parameterName, unknown)) add(node, convertNode(node.type));
+      if (has(node.parameterName, unknown)) add(node, ...declared(node.type));
     } else if (ts.isCallExpression(node) && has(node.expression, ts.TypeFlags.Any)) {
       for (const arg of node.arguments) {
         if (!ts.isArrowFunction(arg) && !ts.isFunctionExpression(arg)) continue;
-        for (const param of arg.parameters) if (param.type) add(param, convertNode(param.type));
+        for (const param of arg.parameters) if (param.type) add(param, ...declared(param.type));
       }
     }
     if (ts.isExpression(node) && has(node, ts.TypeFlags.Any)) {
@@ -2425,13 +2432,15 @@ function jsonReads() {
         const ty = converted.get(type);
         // A generic function called with the value takes anything.
         const passed = ts.isCallOrNewExpression(node.parent) && node.parent.expression !== node;
-        if (!(passed && ty.kind === "type_param")) add(node, ty);
+        if (!(passed && ty.kind === "type_param")) add(node, ty, type);
       }
     }
     ts.forEachChild(node, visit);
   };
   for (const sf of sources) visit(sf);
-  return parses ? [...found.values()] : [];
+  if (!parses || found.size === 0) return [];
+  const isShown = shownShapes(ts, checker, sources, isProjectFile);
+  return [...found.values()].map(({ read, types }) => (types.some(isShown) ? read : { ...read, keys_unseen: true }));
 }
 const reads = jsonReads();
 

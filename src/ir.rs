@@ -73,6 +73,10 @@ pub struct JsonRead {
     pub file: String,
     pub line: u32,
     pub ty: Type,
+    /// No code of the program could show a key that `ty`, or an object type
+    /// in it, does not declare. Not set when the frontend cannot tell.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keys_unseen: bool,
 }
 
 /// A line of a source file.

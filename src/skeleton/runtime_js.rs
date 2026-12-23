@@ -399,11 +399,8 @@ fn js_entries(
 /// value of another type), the program ends here with a message that says
 /// where, before it can lose the data or make a value up.
 pub fn json_as<T: serde::de::DeserializeOwned + serde::Serialize>(value: serde_json::Value) -> T {
-    let typed = T::deserialize(&value).unwrap_or_else(|e| {
-        panic!("a JSON value does not fit its declared type (outside rustport v1): {e}")
-    });
-    let back = serde_json::to_value(&typed).expect("the value converts to JSON");
-    if let Some(at) = json_difference(&value, &back) {
+    let (typed, difference) = json_typed(&value, false);
+    if let Some(at) = difference {
         panic!(
             "a JSON value does not fit its declared type (outside rustport v1): ${at} would not be written back as it was read"
         );
@@ -411,25 +408,77 @@ pub fn json_as<T: serde::de::DeserializeOwned + serde::Serialize>(value: serde_j
     typed
 }
 
+/// `value as T` where the program reads only fields that `T` declares and
+/// never writes the object or lists its keys: keys `T` does not have are
+/// left out, and their order does not matter. A missing field and a value of
+/// another type still end the program with a message.
+pub fn json_as_declared<T: serde::de::DeserializeOwned + serde::Serialize>(
+    value: serde_json::Value,
+) -> T {
+    let (typed, difference) = json_typed(&value, true);
+    if let Some(at) = difference {
+        panic!(
+            "a JSON value does not fit its declared type (outside rustport v1): ${at} is not as the type declares it"
+        );
+    }
+    typed
+}
+
+/// The value of an optional field that the text has: `null` is no value of
+/// `T`, and `None` would say that the field is not there.
+pub fn json_given<'de, D, T>(value: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    T::deserialize(value).map(Some)
+}
+
+/// `value` as `T`, and where the two differ ([`json_difference`]).
+fn json_typed<T: serde::de::DeserializeOwned + serde::Serialize>(
+    value: &serde_json::Value,
+    declared_only: bool,
+) -> (T, Option<String>) {
+    let typed = T::deserialize(value).unwrap_or_else(|e| {
+        panic!("a JSON value does not fit its declared type (outside rustport v1): {e}")
+    });
+    let back = serde_json::to_value(&typed).expect("the value converts to JSON");
+    let difference = json_difference(value, &back, declared_only);
+    (typed, difference)
+}
+
 /// Where `read` and `back` first differ as JSON text, as a path
-/// (`[0].note`), or `None`.
-fn json_difference(read: &serde_json::Value, back: &serde_json::Value) -> Option<String> {
+/// (`[0].note`), or `None`. `declared_only`: keys only `read` has, and the
+/// order of keys, are no difference.
+fn json_difference(
+    read: &serde_json::Value,
+    back: &serde_json::Value,
+    declared_only: bool,
+) -> Option<String> {
     use serde_json::Value;
     match (read, back) {
         // A number of the text may be an integer; a typed one is a double.
         (Value::Number(a), Value::Number(b)) if a.as_f64() == b.as_f64() => None,
-        (Value::Array(a), Value::Array(b)) if a.len() == b.len() => a
-            .iter()
-            .zip(b)
-            .enumerate()
-            .find_map(|(i, (a, b))| json_difference(a, b).map(|at| format!("[{i}]{at}"))),
+        (Value::Array(a), Value::Array(b)) if a.len() == b.len() => {
+            a.iter().zip(b).enumerate().find_map(|(i, (a, b))| {
+                json_difference(a, b, declared_only).map(|at| format!("[{i}]{at}"))
+            })
+        }
+        (Value::Object(a), Value::Object(b)) if declared_only => {
+            js_entries(b).into_iter().find_map(|(key, back)| {
+                let Some(item) = a.get(key) else {
+                    return Some(format!(".{key}"));
+                };
+                json_difference(item, back, declared_only).map(|at| format!(".{key}{at}"))
+            })
+        }
         (Value::Object(a), Value::Object(b)) => {
             let (a, b) = (js_entries(a), js_entries(b));
             for (i, (key, item)) in a.iter().enumerate() {
                 let Some((other, back)) = b.get(i).filter(|(other, _)| other == key) else {
                     return Some(format!(".{key}"));
                 };
-                if let Some(at) = json_difference(item, back) {
+                if let Some(at) = json_difference(item, back, declared_only) {
                     return Some(format!(".{other}{at}"));
                 }
             }
@@ -1411,7 +1460,11 @@ mod tests {
     struct Todo {
         id: f64,
         title: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
+        #[serde(
+            skip_serializing_if = "Option::is_none",
+            default,
+            deserialize_with = "json_given"
+        )]
         due: Option<String>,
         #[serde(rename = "nextId")]
         next_id: Option<f64>,
@@ -1428,13 +1481,18 @@ mod tests {
 
     type ById = indexmap::IndexMap<String, f64>;
 
-    /// The message `json_as` ends the program with, or the value printed.
-    fn read_as<T: serde::de::DeserializeOwned + serde::Serialize>(text: &str) -> String {
+    /// The value `read` gives, printed, or the message it ends the program
+    /// with.
+    fn read_with<T: serde::Serialize>(read: fn(serde_json::Value) -> T, text: &str) -> String {
         let value = json_parse(text).unwrap();
-        match std::panic::catch_unwind(|| json_stringify(&json_as::<T>(value), 0)) {
+        match std::panic::catch_unwind(|| json_stringify(&read(value), 0)) {
             Ok(printed) => printed,
             Err(message) => message.downcast_ref::<String>().unwrap().clone(),
         }
+    }
+
+    fn read_as<T: serde::de::DeserializeOwned + serde::Serialize>(text: &str) -> String {
+        read_with(json_as::<T>, text)
     }
 
     /// Issue #189: a typed value is given only when it is written back as it
@@ -1495,13 +1553,8 @@ mod tests {
             ),
             // Another key order.
             (r#"[{"title":"a","id":1,"nextId":null}]"#, "$[0].title"),
-            // A key the type prints although the text has none, and `null`
-            // where the type leaves the key out.
+            // A key the type prints although the text has none.
             (r#"[{"id":1,"title":"a"}]"#, "$[0].nextId"),
-            (
-                r#"[{"id":1,"title":"a","due":null,"nextId":null}]"#,
-                "$[0].due",
-            ),
         ] {
             assert_eq!(read_as::<Vec<Todo>>(text), differs(at), "{text}");
         }
@@ -1519,6 +1572,10 @@ mod tests {
             (
                 read_as::<Vec<Todo>>(r#"[{"id":"1","title":"a"}]"#),
                 "invalid type: string \"1\", expected f64",
+            ),
+            (
+                read_as::<Vec<Todo>>(r#"[{"id":1,"title":"a","due":null,"nextId":null}]"#),
+                "invalid type: null, expected a string",
             ),
             (
                 read_as::<Vec<Todo>>(r#"{"todos":[]}"#),
@@ -1539,6 +1596,85 @@ mod tests {
                     "a JSON value does not fit its declared type (outside rustport v1): {want}"
                 )
             );
+        }
+    }
+
+    /// Issue #189: where only declared fields are read, other keys and the
+    /// order of keys do not end the program; what the type cannot hold does.
+    #[test]
+    fn json_as_declared_leaves_out_only_keys_the_type_does_not_have() {
+        let read = |text: &str| read_with(json_as_declared::<Vec<Todo>>, text);
+        for (text, want) in [
+            ("[]", "[]"),
+            (
+                r#"[{"nextId":2,"note":null,"due":"x","tags":[{"a":1}],"title":"a","id":1}]"#,
+                r#"[{"id":1,"title":"a","due":"x","nextId":2}]"#,
+            ),
+            (
+                r#"[{"id":1,"title":"a","nextId":null,"__proto__":1}]"#,
+                r#"[{"id":1,"title":"a","nextId":null}]"#,
+            ),
+        ] {
+            assert_eq!(read(text), want, "{text}");
+        }
+        let shape = |text: &str| read_with(json_as_declared::<Shape>, text);
+        assert_eq!(
+            shape(r#"{"r":2,"x":0,"kind":"circle"}"#),
+            r#"{"kind":"circle","r":2}"#
+        );
+        // A record keeps every key.
+        let by_id = r#"{"2":3,"10":1,"b":4}"#;
+        assert_eq!(read_with(json_as_declared::<ById>, by_id), by_id);
+
+        for (message, want) in [
+            (read(r#"[{"id":1,"nextId":2}]"#), "missing field `title`"),
+            (
+                read(r#"[{"id":1,"title":"a"}]"#),
+                "$[0].nextId is not as the type declares it",
+            ),
+            (
+                read(r#"[{"id":1,"title":2,"nextId":2}]"#),
+                "invalid type: integer `2`, expected a string",
+            ),
+            // `todo.due` is `null` in JavaScript, not `undefined`.
+            (
+                read(r#"[{"id":1,"title":"a","due":null,"nextId":2}]"#),
+                "invalid type: null, expected a string",
+            ),
+            // serde would take the fields of a struct from a list.
+            (
+                read(r#"[[1,"a","x",2]]"#),
+                "$[0] is not as the type declares it",
+            ),
+            (
+                shape(r#"{"kind":"box"}"#),
+                "unknown variant `box`, expected `circle` or `dot`",
+            ),
+        ] {
+            assert_eq!(
+                message,
+                format!(
+                    "a JSON value does not fit its declared type (outside rustport v1): {want}"
+                )
+            );
+        }
+    }
+
+    /// An optional field of any type keeps a `null` the text has.
+    #[test]
+    fn json_given_tells_null_from_a_field_that_is_not_there() {
+        #[derive(serde::Serialize, serde::Deserialize)]
+        struct Extra {
+            #[serde(
+                skip_serializing_if = "Option::is_none",
+                default,
+                deserialize_with = "json_given"
+            )]
+            extra: Option<serde_json::Value>,
+        }
+        for text in ["{}", r#"{"extra":null}"#, r#"{"extra":{"b":[]}}"#] {
+            assert_eq!(read_as::<Extra>(text), text);
+            assert_eq!(read_with(json_as_declared::<Extra>, text), text);
         }
     }
 

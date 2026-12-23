@@ -1,20 +1,33 @@
 //! Which types of a TypeScript program a `JSON.parse` result can become
 //! (issue #189). JavaScript keeps the parsed object as it was read, a
-//! struct only the fields it declares, so the runtime's `json_as` makes the
-//! typed value and compares it with what was read. For that the types
-//! derive `serde::Deserialize`, only in a program that reads JSON into an
-//! object type: every other skeleton stays as it was.
+//! struct only the fields it declares. Where the program could show the
+//! difference, the runtime's `json_as` stops when there is one; where it
+//! only reads fields, `json_as_declared` lets undeclared keys go. For both
+//! the types derive `serde::Deserialize`, only in a program that reads JSON
+//! into an object type: every other skeleton stays as it was.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ir::{Item, Program, Type};
+use crate::text::escape_controls;
 
 type Key<'p> = (&'p str, &'p str);
+
+/// The types a program reads JSON into, as TypeScript writes them, by the
+/// runtime function that makes them. Both empty: it reads none.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct JsonReads {
+    /// `js::json_as`: undeclared keys and the key order could be seen.
+    pub whole: BTreeSet<String>,
+    /// `js::json_as_declared`: only declared fields are read.
+    pub declared: BTreeSet<String>,
+}
 
 /// The declared types JSON cannot give, by (file, name): classes, and types
 /// that hold a `Map`, a `Date`, a function or another such type.
 pub(super) struct JsonTypes<'p> {
     refused: BTreeSet<Key<'p>>,
+    pub(super) reads: JsonReads,
 }
 
 impl<'p> JsonTypes<'p> {
@@ -52,12 +65,25 @@ impl<'p> JsonTypes<'p> {
                 pending.extend(holders.get(&key).into_iter().flatten());
             }
         }
-        let types = JsonTypes { refused };
-        program
-            .json_reads
-            .iter()
-            .any(|r| types.holds(&r.ty) && has_object(&r.ty, &items))
-            .then_some(types)
+        let mut types = JsonTypes {
+            refused,
+            reads: JsonReads::default(),
+        };
+        let mut reads = JsonReads::default();
+        for read in &program.json_reads {
+            if types.holds(&read.ty) && has_object(&read.ty, &items) {
+                let kind = if read.keys_unseen {
+                    &mut reads.declared
+                } else {
+                    &mut reads.whole
+                };
+                kind.insert(written(&read.ty));
+            }
+        }
+        // Two types of one name in two files: the check that loses nothing.
+        reads.declared.retain(|name| !reads.whole.contains(name));
+        types.reads = reads;
+        (types.reads != JsonReads::default()).then_some(types)
     }
 
     /// Whether JSON can give every part of `ty`.
@@ -94,6 +120,34 @@ fn parts<'t>(ty: &'t Type, named: &mut Vec<Key<'t>>) -> bool {
             args.iter().all(|a| parts(a, named))
         }
         _ => false,
+    }
+}
+
+/// `ty` as TypeScript writes it, on one line; of an object type without a
+/// name only the field names.
+fn written(ty: &Type) -> String {
+    let all = |types: &[Type], between: &str| {
+        let parts: Vec<String> = types.iter().map(written).collect();
+        parts.join(between)
+    };
+    match ty {
+        Type::Named { name, args, .. } if args.is_empty() => name.clone(),
+        Type::Named { name, args, .. } => format!("{name}<{}>", all(args, ", ")),
+        Type::TypeParam { name } => name.clone(),
+        Type::Array { element } => match **element {
+            Type::Union { .. } | Type::Intersection { .. } => format!("({})[]", written(element)),
+            _ => format!("{}[]", written(element)),
+        },
+        Type::Record { key, value } => format!("Record<{}, {}>", written(key), written(value)),
+        Type::Tuple { elements } => format!("[{}]", all(elements, ", ")),
+        Type::Union { types } => all(types, " | "),
+        Type::Intersection { types } => all(types, " & "),
+        Type::Object { fields } => {
+            let names: Vec<String> = fields.iter().map(|f| escape_controls(&f.name)).collect();
+            format!("{{ {} }}", names.join(", "))
+        }
+        Type::Literal { value } => value.to_string(),
+        other => super::types::describe(other),
     }
 }
 

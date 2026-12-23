@@ -54,7 +54,7 @@ fn serial() -> std::sync::MutexGuard<'static, ()> {
     SERIAL.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// How a scripted conversion of the `shout` fixture is set up.
+/// How a scripted conversion of a fixture is set up.
 #[derive(Default)]
 struct Setup {
     /// Without sample.toml and cases: a plain project, nothing to run.
@@ -73,13 +73,17 @@ struct Run {
 }
 
 /// Runs the verify loop with scripted answers on a copy of
-/// `tests/fixtures/convert/shout` whose `reference-rust/` holds the marker,
-/// and checks that no prompt (fill, compile fix or case fix) carries it.
-fn convert_shout_with(answers: &[&str], limits: Limits, setup: Setup) -> Run {
+/// `tests/fixtures/convert/<fixture>` whose `reference-rust/` holds the
+/// marker, and checks that no prompt (fill, compile fix or case fix)
+/// carries it.
+fn convert_scripted(fixture: &str, answers: &[&str], limits: Limits, setup: Setup) -> Run {
     let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
-    let project = dir.path().join("shout");
-    copy_dir(&repo().join("tests/fixtures/convert/shout"), &project);
+    let project = dir.path().join(fixture);
+    copy_dir(
+        &repo().join("tests/fixtures/convert").join(fixture),
+        &project,
+    );
     fs::create_dir_all(project.join("reference-rust/src")).unwrap();
     fs::write(
         project.join("reference-rust/src/main.rs"),
@@ -92,7 +96,7 @@ fn convert_shout_with(answers: &[&str], limits: Limits, setup: Setup) -> Run {
     }
     let options = ConvertOptions {
         project,
-        out: dir.path().join("shout-rs"),
+        out: dir.path().join(format!("{fixture}-rs")),
         lang: None,
         model: "scripted".into(),
         record_llm: None,
@@ -128,6 +132,10 @@ fn convert_shout_with(answers: &[&str], limits: Limits, setup: Setup) -> Run {
         out: options.out,
         _dir: dir,
     }
+}
+
+fn convert_shout_with(answers: &[&str], limits: Limits, setup: Setup) -> Run {
+    convert_scripted("shout", answers, limits, setup)
 }
 
 fn convert_shout(answers: &[&str], limits: Limits) -> (bool, serde_json::Value, Vec<String>) {
@@ -560,6 +568,68 @@ fn case_fixes_stop_after_their_rounds() {
     assert!(run.report["stopped"].is_null(), "{:#}", run.report);
     assert_eq!(run.report["compare"]["passed"], 1);
     assert_eq!(function(&run.report, "main_ts::shout")["case_fixes"], 1);
+}
+
+/// Issue #189, with `js::json_as` and `js::json_as_declared` in one program:
+/// printing two fields of a package.json works whatever other keys the file
+/// has; writing the todos back stops at a key that would be lost. What a
+/// declared field cannot hold stops both.
+#[test]
+fn undeclared_json_keys_stop_only_a_program_that_would_lose_them() {
+    const ABOUT: &str = "pub fn about() -> Result<String, Exception> {
+    let text = js::read_file_utf8(\"package.json\")?;
+    let pkg = js::json_as_declared::<Package>(js::json_parse(&text)?);
+    Ok(format!(\"{} {}\\n\", pkg.name, pkg.repository.url))
+}";
+    const FINISH: &str = "pub fn finish() -> Result<String, Exception> {
+    let text = js::read_file_utf8(\"todos.json\")?;
+    let mut todos = js::json_as::<Vec<Todo>>(js::json_parse(&text)?);
+    for todo in &mut todos {
+        todo.done = true;
+    }
+    js::rt_write_file(\"todos.json\", &(js::json_stringify(&todos, 2) + \"\\n\"), None)?;
+    Ok(format!(\"{} done\\n\", js::number_to_string(todos.len() as f64)))
+}";
+    const INIT: &str = "pub fn module_init() {
+    let about_it = js::argv().get(2).is_some_and(|a| a == \"about\");
+    match if about_it { about() } else { finish() } {
+        Ok(text) => js::stdout_write(&text),
+        Err(e) => panic!(\"{e:?}\"),
+    }
+}";
+    let fill = format!("```rust\n{ABOUT}\n\n{FINISH}\n\n{INIT}\n```");
+    // The case fix changes nothing: its prompt shows how the cases failed.
+    let same = format!("```rust\n// file: src/main_ts.rs\n{ABOUT}\n```");
+    let run = convert_scripted(
+        "reads",
+        &[&fill, &same],
+        Limits {
+            max_calls: 2,
+            compile_retries: 0,
+            fix_rounds: 1,
+        },
+        Setup::default(),
+    );
+    assert_eq!(run.prompts.len(), 2, "{:#}", run.report);
+    assert!(
+        run.prompts[0].contains(
+            "For `Package` write js::json_as_declared::<T>(value) instead, with the same signature; js::json_as is for `Todo[]` and any type not named here."
+        ),
+        "{}",
+        run.prompts[0]
+    );
+    assert_eq!(run.report["compare"]["passed"], 2, "{:#}", run.report);
+    assert_eq!(
+        run.report["compare"]["failing"],
+        serde_json::json!(["about-no-url", "about-null", "finish-note"])
+    );
+    for why in [
+        "missing field `url`",
+        "invalid type: null, expected a string",
+        "$[0].note would not be written back as it was read",
+    ] {
+        assert!(run.prompts[1].contains(why), "{why}\n{}", run.prompts[1]);
+    }
 }
 
 /// Every TypeScript fixture, the frontend's and the skeleton's own (one per

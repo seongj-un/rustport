@@ -2030,7 +2030,7 @@ fn enum_code(name: &str, e: &ir::EnumDecl, variants: &[String]) -> String {
     code
 }
 
-/// `reads`: `js::json_as` makes the type from JSON too (issue #189).
+/// `reads`: the runtime makes the type from JSON too (issue #189).
 fn derives(plain: bool, reads: bool) -> &'static str {
     match (plain, reads) {
         (true, true) => {
@@ -2041,7 +2041,28 @@ fn derives(plain: bool, reads: bool) -> &'static str {
     }
 }
 
-fn field_lines(fields: &[FieldCode], indent: &str, public: bool, plain: bool) -> String {
+/// The `Deserialize` bound of a generic type that JSON gives: serde finds
+/// none for a field with a function of its own ([`field_lines`]).
+fn json_bound(generics: &str, (plain, reads): (bool, bool)) -> String {
+    if !plain || !reads || generics.is_empty() {
+        return String::new();
+    }
+    let bounds: Vec<String> = generics
+        .trim_matches(['<', '>'])
+        .split(", ")
+        .map(|t| format!("{t}: serde::Deserialize<'de>"))
+        .collect();
+    format!("#[serde(bound(deserialize = \"{}\"))]\n", bounds.join(", "))
+}
+
+/// `reads`: a field the text leaves out is `None`; one that is `null` is a
+/// value of its own type or none at all (`js::json_given`).
+fn field_lines(
+    fields: &[FieldCode],
+    indent: &str,
+    public: bool,
+    (plain, reads): (bool, bool),
+) -> String {
     let mut code = String::new();
     for f in fields {
         if plain {
@@ -2054,8 +2075,13 @@ fn field_lines(fields: &[FieldCode], indent: &str, public: bool, plain: bool) ->
                 ));
             }
             if f.skip_none && !f.skip {
+                let read = if reads {
+                    ", default, deserialize_with = \"crate::js::json_given\""
+                } else {
+                    ""
+                };
                 code.push_str(&format!(
-                    "{indent}#[serde(skip_serializing_if = \"Option::is_none\")]\n"
+                    "{indent}#[serde(skip_serializing_if = \"Option::is_none\"{read})]\n"
                 ));
             }
         }
@@ -2086,11 +2112,19 @@ fn struct_code(
     } else {
         derives(plain, reads)
     });
+    if !sequence {
+        code.push_str(&json_bound(generics, (plain, reads)));
+    }
     if fields.is_empty() {
         code.push_str(&format!("pub struct {name}{generics} {{}}\n"));
     } else {
         code.push_str(&format!("pub struct {name}{generics} {{\n"));
-        code.push_str(&field_lines(fields, "    ", true, plain && !sequence));
+        code.push_str(&field_lines(
+            fields,
+            "    ",
+            true,
+            (plain && !sequence, reads),
+        ));
         code.push_str("}\n");
     }
     if sequence {
@@ -2125,6 +2159,7 @@ fn tagged_code(
     tag_enum: Option<&str>,
 ) -> String {
     let mut code = String::from(derives(plain, reads));
+    code.push_str(&json_bound(generics, (plain, reads)));
     if plain {
         code.push_str(&format!("#[serde(tag = {})]\n", rust_string(tag)));
     }
@@ -2137,7 +2172,7 @@ fn tagged_code(
             code.push_str(&format!("    {variant},\n"));
         } else {
             code.push_str(&format!("    {variant} {{\n"));
-            code.push_str(&field_lines(fields, "        ", false, plain));
+            code.push_str(&field_lines(fields, "        ", false, (plain, reads)));
             code.push_str("    },\n");
         }
     }
