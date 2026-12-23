@@ -1106,3 +1106,47 @@ fn shared_interfaces_read_in_seconds() {
         ],
     );
 }
+
+/// `types` types that each implement `traits` interfaces package variables
+/// hold.
+fn crossed(types: usize, traits: usize) -> String {
+    let mut text = String::from("package main\n\nimport \"fmt\"\n");
+    for i in 0..traits {
+        text.push_str(&format!(
+            "\ntype I{i} interface{{ Run() int }}\n\nvar v{i} []I{i}\n"
+        ));
+    }
+    for i in 0..types {
+        text.push_str(&format!(
+            "\ntype T{i} struct{{ n int }}\n\nfunc (t *T{i}) Run() int {{ t.n++; return t.n }}\n"
+        ));
+    }
+    text.push_str("\nfunc main() { fmt.Println(len(v0)) }\n");
+    text
+}
+
+/// The rules write a trait block for each interface of a type, and stop
+/// when they are more than any program has: n types with n interfaces make
+/// n * n of them (400 of each took 26 s and 28 MB).
+#[test]
+fn types_with_hundreds_of_interfaces_stop_in_seconds() {
+    const CROWDED: &str =
+        "type that implements more than 32 interfaces whose values package variables hold";
+    let started = Instant::now();
+    for (types, traits, stops) in [(3, 32, 0), (3, 33, 3), (1, 2000, 1), (400, 400, 400)] {
+        let program = extract(&[("main.go", &crossed(types, traits))]);
+        let listed = program
+            .unsupported
+            .iter()
+            .filter(|u| u.construct == CROWDED);
+        assert_eq!(listed.count(), stops, "{types} x {traits}");
+        assert_eq!(program.unsupported.len(), stops);
+        let main =
+            skeleton::generate(&program, "probe").render_alone().files["src/main_go.rs"].clone();
+        let blocks = main.matches(" for go::Ptr<T").count();
+        assert_eq!(blocks, if stops == 0 { types * traits } else { 0 });
+        assert!(main.len() < 2_000_000, "{}", main.len());
+    }
+    let took = started.elapsed();
+    assert!(took.as_secs() < 60, "{took:?}");
+}

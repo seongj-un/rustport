@@ -137,6 +137,9 @@ struct Gen<'p> {
     /// while one runs that reads or writes the value
     /// ([`Gen::lends_itself`]).
     lent: BTreeSet<Key>,
+    /// The types that implement more than [`MAX_SHARED`] shared
+    /// interfaces, whose trait blocks are not written.
+    crowded: BTreeSet<Key>,
     /// Trait to the methods that take `&mut self` in it.
     trait_mut: BTreeMap<Key, BTreeSet<String>>,
     /// The types the model writes that implement a shared interface, by
@@ -161,6 +164,8 @@ pub const UNCOMPUTED_PACKAGE_VARIABLE: &str =
 /// The package variables of [`UNCOMPUTED_PACKAGE_VARIABLE`], as entries
 /// the frontend adds to the program's `unsupported` list. Decided with the
 /// same type mapping as the cells `generate` writes.
+/// A type that implements more shared interfaces than [`MAX_SHARED`] is
+/// one too.
 pub(super) fn uncomputed_package_variables(program: &Program) -> Vec<ir::Unsupported> {
     let mut g = Gen::new(program);
     g.declare_types();
@@ -168,41 +173,55 @@ pub(super) fn uncomputed_package_variables(program: &Program) -> Vec<ir::Unsuppo
     g.name_models();
     g.match_interfaces();
     g.name_values();
+    let entry = |snippet: &ir::Snippet, module: &ir::Module, construct: String| {
+        let first = snippet.source.lines().next().unwrap_or("").trim();
+        ir::Unsupported {
+            file: snippet.file.clone().unwrap_or_else(|| module.file.clone()),
+            line: snippet.span.line,
+            column: snippet.span.column,
+            construct,
+            excerpt: first.chars().take(120).collect(),
+        }
+    };
     let mut found = Vec::new();
     for dir in g.package_order() {
         for module in g.files_of(&dir) {
             for item in &module.items {
-                if let Item::Const(c) = item
-                    && c.before_main()
-                    && let Err(why) = g.cell_ty(c, &dir)
-                {
-                    let excerpt: String = c
-                        .snippet
-                        .source
-                        .lines()
-                        .next()
-                        .unwrap_or("")
-                        .trim()
-                        .chars()
-                        .take(120)
-                        .collect();
-                    found.push(ir::Unsupported {
-                        file: c
-                            .snippet
-                            .file
-                            .clone()
-                            .unwrap_or_else(|| module.file.clone()),
-                        line: c.snippet.span.line,
-                        column: c.snippet.span.column,
-                        construct: format!("{UNCOMPUTED_PACKAGE_VARIABLE} ({}: {why})", c.name),
-                        excerpt,
-                    });
+                let stop = match item {
+                    Item::Const(c) if c.before_main() => g.cell_ty(c, &dir).err().map(|why| {
+                        let why = format!("{UNCOMPUTED_PACKAGE_VARIABLE} ({}: {why})", c.name);
+                        (&c.snippet, why)
+                    }),
+                    Item::Class(_) | Item::TypeAlias(_) => {
+                        let key = (module.file.clone(), item.name().to_string());
+                        let snippet = match item {
+                            Item::Class(c) => &c.snippet,
+                            Item::TypeAlias(t) => &t.snippet,
+                            _ => continue,
+                        };
+                        g.crowded
+                            .contains(&key)
+                            .then(|| (snippet, CROWDED_TYPE.to_string()))
+                    }
+                    _ => None,
+                };
+                if let Some((snippet, construct)) = stop {
+                    found.push(entry(snippet, module, construct));
                 }
             }
         }
     }
     found
 }
+
+/// The most shared interfaces the rules implement for one type: each takes
+/// a block of its own, and no program that is not generated has a type
+/// with more.
+const MAX_SHARED: usize = 32;
+
+/// What such a type is called in the `unsupported` list.
+const CROWDED_TYPE: &str =
+    "type that implements more than 32 interfaces whose values package variables hold";
 
 pub(super) fn generate(program: &Program, package: &str) -> Skeleton {
     let mut g = Gen::new(program);
@@ -428,6 +447,7 @@ impl<'p> Gen<'p> {
             in_shared: BTreeSet::new(),
             by_effect: BTreeSet::new(),
             lent: BTreeSet::new(),
+            crowded: BTreeSet::new(),
             trait_mut: BTreeMap::new(),
             model_impls: BTreeMap::new(),
             named: BTreeSet::new(),
@@ -1267,8 +1287,12 @@ impl<'p> Gen<'p> {
             }
         }
         for (key, traits) in &self.impls {
-            if traits.iter().any(|t| self.types[t].shared) {
+            let shared = traits.iter().filter(|t| self.types[*t].shared).count();
+            if shared > 0 {
                 self.in_shared.insert(key.clone());
+            }
+            if shared > MAX_SHARED {
+                self.crowded.insert(key.clone());
             }
         }
         let registries = self.find_registries();
@@ -1278,7 +1302,7 @@ impl<'p> Gen<'p> {
             // A variable that is the value itself has no pointer to give.
             let pointer = registries.get(key).copied().unwrap_or(true);
             let traits = self.impls.get(key).map_or(&[][..], Vec::as_slice);
-            if pointer && self.lends_itself(key, traits) {
+            if pointer && !self.crowded.contains(key) && self.lends_itself(key, traits) {
                 self.lent.insert(key.clone());
             }
         }
@@ -2076,7 +2100,7 @@ impl Gen<'_> {
         // One that implements a shared interface has them all in `impl T`,
         // and the rules write its trait blocks (issue #104).
         let in_shared = self.in_shared.contains(key);
-        if in_shared {
+        if in_shared && !self.crowded.contains(key) {
             self.shared_impls(dir, key, item, &traits, out);
         }
         let mut used = BTreeSet::new();
