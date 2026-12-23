@@ -57,7 +57,7 @@
 - `type_param` (`name`): 둘러싼 선언의 타입 매개변수
 - `generator` (`element`): 제너레이터가 내는 값
 - `regexp`, `error`(런타임 `Error` 클래스)
-- `other` (`text`): 그 밖의 타입, 검사기가 출력한 그대로
+- `other` (`text`): 그 밖의 타입, 검사기가 출력한 그대로. TypeScript의 이름 없는 객체 타입도 펼치지 못하면 이렇게 적습니다: 자기 자신 안에서 다시 나올 때(`interface Options { nested?: Partial<Options> }`의 안쪽 `nested`, issue #141), 이름 없는 객체 타입이 24겹을 넘을 때, 프로젝트 전체에서 그 안의 타입을 20만 개 넘게 읽은 뒤
 
 ## Python 필드
 

@@ -458,6 +458,83 @@ fn literal_member_names_are_read_by_their_value() {
     assert_eq!(class.methods[0].function.name, "say hi");
 }
 
+/// Issue #141: a type that holds itself through `Partial`, `Pick` or `Omit`
+/// ran the frontend out of stack (zod and typeorm both have one). It is
+/// written out once and only named inside itself, and the rest is read.
+#[test]
+fn a_type_that_holds_itself_is_named_inside_itself() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir(&src).unwrap();
+    fs::write(
+        src.join("a.ts"),
+        "export interface Options { depth: number; nested?: Partial<Options> }\nexport interface Item { id: number; parent: Omit<Item, \"id\"> | null }\nexport interface A { n: number; b: Pick<B, \"a\"> }\nexport interface B { a: Readonly<A>; s: string }\nexport function twice(n: number): number {\n  return n * 2;\n}\n",
+    )
+    .unwrap();
+    let program = extract_ts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+    let field = |name: &str, at: usize| {
+        let item = serde_json::to_value(program.item("a.ts", name).unwrap()).unwrap();
+        item["fields"][at]["ty"].clone()
+    };
+    let number = serde_json::json!({"kind": "number"});
+    let named = |text: &str| serde_json::json!({"kind": "other", "text": text});
+    let object = |fields: &[(&str, &serde_json::Value, bool)]| {
+        let fields: Vec<_> = fields
+            .iter()
+            .map(|(name, ty, optional)| {
+                serde_json::json!({"name": name, "ty": ty, "optional": optional, "readonly": false})
+            })
+            .collect();
+        serde_json::json!({"kind": "object", "fields": fields})
+    };
+    assert_eq!(
+        field("Options", 1),
+        object(&[
+            ("depth", &number, true),
+            ("nested", &named("Partial<Options>"), true)
+        ])
+    );
+    let parent = field("Item", 1);
+    assert_eq!(parent["kind"], "union", "{parent}");
+    let inner = &parent["types"][0]["fields"][0];
+    assert_eq!(inner["name"], "parent", "{parent}");
+    assert_eq!(
+        inner["ty"]["types"],
+        serde_json::json!([named("Omit<Item, \"id\">"), {"kind": "null"}]),
+        "{parent}"
+    );
+    let through = &field("A", 1)["fields"][0]["ty"];
+    assert_eq!(through["fields"][0]["ty"], number, "{through}");
+    assert_eq!(
+        through["fields"][1]["ty"],
+        named("Pick<B, \"a\">"),
+        "{through}"
+    );
+    assert_eq!(function(&program, "a.ts", "twice").params.len(), 1);
+}
+
+/// Two fields that each hold the next type double what is written at every
+/// level: 20 levels were 481 MB. Past the limit a type is only named.
+#[test]
+fn types_that_double_at_every_level_are_cut() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir(&src).unwrap();
+    let mut text = String::new();
+    for i in 0..20 {
+        let next = i + 1;
+        text +=
+            &format!("export interface D{i} {{ l?: Partial<D{next}>; r?: Readonly<D{next}> }}\n");
+    }
+    text += "export interface D20 { n: number }\nexport function twice(n: number): number {\n  return n * 2;\n}\n";
+    fs::write(src.join("a.ts"), text).unwrap();
+    let program = extract_ts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+    let json = serde_json::to_string(&program).unwrap();
+    assert!(json.len() < 32 << 20, "{} bytes", json.len());
+    assert!(json.contains("\"text\":\"Partial<D"), "nothing was cut");
+    assert_eq!(function(&program, "a.ts", "twice").params.len(), 1);
+}
+
 #[test]
 fn the_frontend_reads_nothing_outside_the_source_folder() {
     let dir = tempfile::tempdir().unwrap();
