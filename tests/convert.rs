@@ -662,6 +662,13 @@ fn every_fixture_skeleton_passes_cargo_check() {
         "pub type Marks = IndexMap<String, String>;",
         "pub fn tally(words: &[String]) -> Counts {",
         "pub fn rows(counts: &IndexMap<String, f64>, by: &Compare) -> Vec<Row> {",
+        // Types that hold themselves are a struct around their type.
+        "pub struct Tree(pub IndexMap<String, Tree>);",
+        "pub struct Dir(pub IndexMap<String, Entries>);",
+        "pub struct Entries(pub Vec<Dir>);",
+        "pub struct Next(pub Rc<dyn Fn(&Ctx, &Next) -> String>);",
+        "pub struct Ctx {\n    pub path: String,\n    pub next: Option<Next>,\n}",
+        "pub fn leaves(tree: &Tree) -> f64 {",
     ] {
         assert!(tally.contains(expect), "{expect}\n{tally}");
     }
