@@ -602,12 +602,7 @@ fn global_uses(
     let gives_end = callee.is_some_and(|name| END_POINTER.contains(&name))
         && !clang::children(node).get(2).is_some_and(is_null_constant);
     let inside = if gives_end { 1 } else { place(POINTER_INSIDE) };
-    // `inner`, and the lists clang names (`array_filler`).
-    let lists = node
-        .as_object()
-        .into_iter()
-        .flat_map(|fields| fields.values());
-    for (at, child) in lists.filter_map(Value::as_array).flatten().enumerate() {
+    for (at, child) in clang::children(node).iter().enumerate() {
         let child = if at == inside {
             without_const(child)
         } else {
@@ -1809,6 +1804,18 @@ fn table_cells(ty: &Type) -> Option<u64> {
     }
 }
 
+/// The elements of an initializer list up to the last one given, in the
+/// array's or the struct's order. With elements left out clang gives the
+/// value of the rest first ([`clang::children`]), which must be zero.
+fn list_elements(node: &Value) -> Option<&[Value]> {
+    let children = clang::children(node);
+    if node.get("array_filler").is_none() {
+        return Some(children);
+    }
+    let (rest, given) = children.split_first()?;
+    (clang::kind(rest) == "ImplicitValueInitExpr").then_some(given)
+}
+
 /// The entries of a table of string literals, one for each element of the
 /// array: for `char *T[]` its texts, `null` for `NULL` or an entry left
 /// out; for `char T[n][m]` the text of each row, `""` for a row left out.
@@ -1835,20 +1842,8 @@ fn string_table(node: &Value, ty: &Type) -> Option<Value> {
     if clang::kind(node) != "InitListExpr" {
         return None;
     }
-    // With entries left out or out of order clang prints `array_filler`
-    // instead of `inner`: the value of the rest, then the entries up to
-    // the last one given, in the array's order.
     let left_out = |n: &Value| clang::kind(n) == "ImplicitValueInitExpr";
-    let given = match node.get("array_filler").and_then(Value::as_array) {
-        Some(list) => {
-            let (rest, given) = list.split_first()?;
-            if !left_out(rest) {
-                return None;
-            }
-            given
-        }
-        None => clang::children(node),
-    };
+    let given = list_elements(node)?;
     let absent = || row.map_or(Value::Null, |_| Value::from(""));
     let mut has_text = false;
     let mut entries = Vec::new();

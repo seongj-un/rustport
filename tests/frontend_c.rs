@@ -1098,3 +1098,33 @@ fn the_notes_say_why_the_model_writes_a_signature() {
         ]
     );
 }
+
+/// Issue #181: clang lists the elements of a partly filled initializer
+/// under another name, and what is called or indexed there was not seen.
+#[test]
+fn a_partly_filled_initializer_is_read_like_a_full_one() {
+    let program = program_of(
+        "#include <stdlib.h>
+#include <time.h>
+static int part(int *p) { int a[4] = {p[0], p[1]}; return a[3]; }
+static int full(int *p) { int a[2] = {p[0], p[1]}; return a[1]; }
+int main(void) {
+    int seed[4] = {rand()};
+    long when[3] = {(long)time(NULL)};
+    int two[2] = {1, 2};
+    return seed[1] + (int)when[1] + part(two) + full(two);
+}
+",
+    );
+    let found: Vec<(&str, u32)> = program
+        .unsupported
+        .iter()
+        .map(|u| {
+            let name = u.construct.rsplit('(').next().unwrap_or("");
+            (name.trim_end_matches(')'), u.line)
+        })
+        .collect();
+    assert_eq!(found, [("rand", 6), ("time", 7)]);
+    assert!(function(&program, "main.c", "full").params[0].indexed);
+    assert!(function(&program, "main.c", "part").params[0].indexed);
+}
