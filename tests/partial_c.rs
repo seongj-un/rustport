@@ -5266,6 +5266,301 @@ fn a_c_unsigned_start_a_negative_went_into_is_no_start() {
     }
 }
 
+const BOOLS_H: &str = r#"#ifndef BOOLS_H
+#define BOOLS_H
+#include <stdbool.h>
+#include <stddef.h>
+size_t quoted_step(const char *s, bool quoted);
+size_t quoted_sum(const char *s, bool quoted);
+size_t quoted_const(const char *s, const bool quoted);
+size_t quoted_for(const char *s, bool quoted);
+size_t quoted_cast(const char *s);
+size_t quoted_added(const char *s, bool quoted);
+size_t quoted_local(const char *s);
+size_t quoted_int(const char *s, bool quoted);
+size_t quoted_named(const char *s, bool quoted);
+size_t quoted_back(const char *s, bool quoted);
+#endif
+"#;
+
+/// Strings started one item on when a quote or a sign comes first, `bool`
+/// being what `<stdbool.h>` makes it.
+const BOOLS_C: &str = r#"#include "bools.h"
+
+typedef bool flag_t;
+
+/* clang has a (silent) remark on the empty array. */
+struct tail {
+    int n;
+    char text[0];
+};
+
+size_t quoted_step(const char *s, bool quoted)
+{
+    size_t k = 0;
+    s += quoted;
+    while (*s) {
+        s++;
+        k++;
+    }
+    return k;
+}
+
+size_t quoted_sum(const char *s, bool quoted)
+{
+    const char *p = s + quoted;
+    size_t k = 0;
+    while (*p) {
+        p++;
+        k++;
+    }
+    return k;
+}
+
+size_t quoted_const(const char *s, const bool quoted)
+{
+    const char *p = s + quoted;
+    size_t k = 0;
+    while (*p) {
+        p++;
+        k++;
+    }
+    return k;
+}
+
+size_t quoted_for(const char *s, bool quoted)
+{
+    size_t i, k = 0;
+    for (i = quoted; s[i]; i++)
+        k++;
+    return k;
+}
+
+size_t quoted_cast(const char *s)
+{
+    size_t i, k = 0;
+    for (i = (bool)1; s[i]; i++)
+        k++;
+    return k;
+}
+
+size_t quoted_added(const char *s, bool quoted)
+{
+    size_t i = 0;
+    i += quoted;
+    while (s[i])
+        i++;
+    return i;
+}
+
+size_t quoted_local(const char *s)
+{
+    bool quoted = s[0] == '"';
+    size_t i = quoted;
+    while (s[i])
+        i++;
+    return i;
+}
+
+size_t quoted_int(const char *s, bool quoted)
+{
+    int i;
+    size_t k = 0;
+    for (i = quoted; s[i]; i++)
+        k++;
+    return k;
+}
+
+size_t quoted_named(const char *s, bool quoted)
+{
+    flag_t by = quoted;
+    const char *p = s + by;
+    size_t k = 0;
+    while (*p) {
+        p++;
+        k++;
+    }
+    return k;
+}
+
+size_t quoted_back(const char *s, bool quoted)
+{
+    const char *p = s - quoted;
+    size_t k = 0;
+    while (*p) {
+        p++;
+        k++;
+    }
+    return k;
+}
+"#;
+
+const OWN_H: &str = r#"#ifndef OWN_H
+#define OWN_H
+#include <stddef.h>
+size_t own_sum(const char *s, int from);
+size_t own_step(const char *s, int from);
+size_t own_for(const char *s, int from);
+size_t own_cast(const char *s);
+#endif
+"#;
+
+/// The same where the program makes `bool` a type of its own, which holds
+/// a negative number.
+const OWN_C: &str = r#"#include "own.h"
+
+typedef enum __attribute__((packed)) { below = -1, false, true } bool;
+
+size_t own_sum(const char *s, int from)
+{
+    bool by = (bool)from;
+    const char *p = s + by;
+    size_t k = 0;
+    while (*p) {
+        p++;
+        k++;
+    }
+    return k;
+}
+
+size_t own_step(const char *s, int from)
+{
+    bool by = (bool)from;
+    const char *p = s;
+    size_t k = 0;
+    p += by;
+    while (*p) {
+        p++;
+        k++;
+    }
+    return k;
+}
+
+size_t own_for(const char *s, int from)
+{
+    bool by = (bool)from;
+    size_t k = 0;
+    for (size_t i = by; s[i]; i++)
+        k++;
+    return k;
+}
+
+size_t own_cast(const char *s)
+{
+    size_t i, k = 0;
+    for (i = (bool)200; s[i]; i++)
+        k++;
+    return k;
+}
+"#;
+
+const BOOLS_MAIN: &str = r#"#include <stdio.h>
+#include "bools.h"
+
+int main(void)
+{
+    const char text[] = "\"quoted";
+    printf("%zu %zu %zu %zu\n", quoted_step(text, true), quoted_sum(text, true), quoted_const(text, false), quoted_for(text, true));
+    printf("%zu %zu %zu %zu\n", quoted_cast(text), quoted_added(text, true), quoted_local(text), quoted_int(text, true));
+    printf("%zu %zu\n", quoted_named(text, true), quoted_back(text, false));
+    return 0;
+}
+"#;
+
+/// Every call is one C allows; `own_cast` starts far from the text
+/// whatever it is given and is never called.
+const OWN_MAIN: &str = r#"#include <stdio.h>
+#include "own.h"
+
+/* Never set: the call under it is for the profile build only. */
+static int never;
+
+int main(void)
+{
+    const char text[] = "'quoted";
+    printf("%zu %zu %zu\n", own_sum(text, 1), own_step(text, 1), own_for(text, 1));
+    if (never) {
+        printf("%zu\n", own_cast(text));
+    }
+    return 0;
+}
+"#;
+
+/// `bool` is `_Bool`, 0 or 1, where it is C's own (issue #121, the code
+/// review of PR #127): clang writes `bool` for `_Bool` in C23, and with
+/// `<stdbool.h>` once it has a remark to make on the file, so a pointer
+/// moved by a `bool quoted` and an index started at one, or at a literal
+/// cast to one, lost their evidence there. It is still no start for a
+/// signed index, as no unsigned value is. A type the program itself names `bool` is written with the same
+/// word and may hold a negative number (an enum), so it says nothing, and
+/// another name for `bool` (`flag_t`), which clang shows no differently
+/// from a name for that enum, is left out with it.
+#[test]
+fn a_c_bool_is_a_truth_value_only_when_it_is_cs_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = [
+        ("bools.h", BOOLS_H),
+        ("bools.c", BOOLS_C),
+        ("main.c", BOOLS_MAIN),
+    ];
+    let sample = probe_sample(dir.path(), "bools", &files);
+    let c23 = probe_sample(&dir.path().join("c23"), "bools", &files);
+    let build = std::fs::read_to_string(c23.join("sample.toml")).unwrap();
+    assert!(build.contains("-std=c11"), "{build}");
+    write(
+        &c23.join("sample.toml"),
+        &build.replace("-std=c11", "-std=c2x"),
+    );
+    let own = probe_sample(
+        dir.path(),
+        "own",
+        &[("own.h", OWN_H), ("own.c", OWN_C), ("main.c", OWN_MAIN)],
+    );
+    let mut wrong = Vec::new();
+    for sample in [&sample, &c23] {
+        wrong.extend(not_as_expected(
+            &suggest(sample, dir.path()),
+            "bools.c",
+            &[
+                ("quoted_int", "char 포인터"),
+                ("quoted_named", "char 포인터"),
+                ("quoted_back", "char 포인터"),
+            ],
+            &[
+                "quoted_step",
+                "quoted_sum",
+                "quoted_const",
+                "quoted_for",
+                "quoted_cast",
+                "quoted_added",
+                "quoted_local",
+            ],
+        ));
+    }
+    wrong.extend(not_as_expected(
+        &suggest(&own, dir.path()),
+        "own.c",
+        &[
+            ("own_sum", "char 포인터"),
+            ("own_step", "char 포인터"),
+            ("own_for", "char 포인터"),
+            ("own_cast", "char 포인터"),
+        ],
+        &[],
+    ));
+    assert!(
+        wrong.is_empty(),
+        "{} not as expected:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+    for (sample, id) in [(&sample, "bools.c:quoted_back"), (&own, "own.c:own_sum")] {
+        let out = rustport().arg("record").arg(sample).output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+        refused(sample, dir.path(), id, "char 포인터");
+    }
+}
+
 /// A `%m` beside a year or a minute is a month (issue #121, the code
 /// review of PR #119): `%Y`, `%y` and `%M` are no conversions of `printf`
 /// (C23 has none, glibc prints them back as written), so a literal

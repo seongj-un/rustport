@@ -583,6 +583,25 @@ fn type_of(n: &Value) -> &str {
     clang::qual_type(n).map_or("", |(q, d)| d.unwrap_or(q))
 }
 
+/// [`type_of`] with C's own truth type as `_Bool`, however clang writes
+/// it: `bool` in C23, and where `<stdbool.h>` is read and clang has had a
+/// remark to make on the file, one turned off too. A type the program
+/// names `bool` itself (`typedef enum { false, true } bool;`) is written
+/// with the same word and holds any number; clang gives it the id of its
+/// declaration (`typeAliasDeclId`), as it does another name for either
+/// (`typedef bool flag_t`), and neither is taken for `_Bool`.
+fn value_type(n: &Value) -> &str {
+    let ty = type_of(n);
+    let named = n
+        .get("type")
+        .is_some_and(|t| t.get("typeAliasDeclId").is_some());
+    match unqualified(ty).as_str() {
+        "_Bool" => "_Bool",
+        "bool" if !named => "_Bool",
+        _ => ty,
+    }
+}
+
 fn is_pointer(n: &Value) -> bool {
     type_of(n).contains('*')
 }
@@ -697,13 +716,13 @@ fn roots(e: &Value, how: As) -> Option<Vec<&str>> {
 }
 
 /// An integer added to a pointer that cannot be negative: a literal, or a
-/// value of an unsigned type (`size_t`). `p + off` for an `int off` may
-/// point before `p`.
+/// value of an unsigned type (`size_t`) or a truth value. `p + off` for an
+/// `int off` may point before `p`.
 fn nonnegative(e: &Value) -> bool {
     let e = bare(e);
     clang::kind(e) == "IntegerLiteral"
         || type_of(e).starts_with("unsigned ")
-        || type_of(e) == "_Bool"
+        || value_type(e) == "_Bool"
 }
 
 /// An unsigned integer type (`size_t` desugars to `unsigned long`).
@@ -782,7 +801,7 @@ fn sign_of<'a>(e: &'a Value, to: &str) -> Sign<'a> {
         }
         chained |= assignment;
         let children = clang::children(e);
-        let ty = unqualified(type_of(e));
+        let ty = unqualified(value_type(e));
         unsigned_way &= unsigned(&ty);
         wide_way &= wide(&ty);
         kept &= (wide(&ty) || narrow(&ty))
@@ -810,13 +829,12 @@ fn sign_of<'a>(e: &'a Value, to: &str) -> Sign<'a> {
             _ => Sign::Unknown,
         };
     }
-    if !unsigned_way || !unsigned(type_of(e)) {
-        return Sign::Unknown;
+    match value_type(e) {
+        _ if !unsigned_way => Sign::Unknown,
+        "_Bool" => Sign::Truth,
+        ty if unsigned(ty) => stored(e).map_or(Sign::Unknown, Sign::Variable),
+        _ => Sign::Unknown,
     }
-    if unqualified(type_of(e)) == "_Bool" {
-        return Sign::Truth;
-    }
-    stored(e).map_or(Sign::Unknown, Sign::Variable)
 }
 
 /// A pointer read for evidence: forward only ([`As::Pointer`]).
