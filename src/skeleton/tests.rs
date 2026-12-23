@@ -1857,6 +1857,170 @@ fn types_written_out_inside_each_other_stay_off_the_stack() {
     assert_eq!(count(&skeletons[6], "pub struct "), 40);
 }
 
+/// Issue #137: `E<i>` holding `E<i+1>` in two fields, each time written out,
+/// doubles the unnamed structs with every interface. The structs written
+/// stay within the limit however long the chain is, and what is past it is
+/// refused with the reason; a chain within it is written as before.
+#[test]
+fn unnamed_types_that_double_stop_at_the_limit() {
+    let number = || serde_json::json!({"kind": "number"});
+    let doubling = |n: usize| {
+        let mut items: Vec<_> = (0..n)
+            .map(|i| {
+                let held = |field: &str, own: &str| {
+                    let next = ir_named("a.ts", &format!("E{}", i + 1));
+                    let own = ir_object(vec![ir_field(own, number())]);
+                    let ty = serde_json::json!({"kind": "intersection", "types": [next, own]});
+                    ir_field(field, ty)
+                };
+                ir_interface(
+                    &format!("E{i}"),
+                    i + 1,
+                    vec![held("a", "x"), held("b", "y")],
+                )
+            })
+            .collect();
+        items.push(ir_interface(
+            &format!("E{n}"),
+            n + 1,
+            vec![ir_field("v", number())],
+        ));
+        generate(&ir_program("typescript", "a.ts", items), "demo")
+    };
+    let structs = |s: &Skeleton| s.modules[0].header.matches("pub struct ").count();
+    // E<i> writes out 2 + 4 + .. + 2^(6 - i) structs, and the 7 interfaces.
+    let short = doubling(6);
+    let unnamed: usize = (1..=6).map(|k| (1 << (k + 1)) - 2).sum();
+    assert_eq!(structs(&short), unnamed + 7);
+    assert_eq!(short.notes, Vec::<String>::new());
+    // 40 interfaces would be 2^41 structs.
+    let long = doubling(40);
+    assert!(
+        long.modules[0].header.len() < 4 * super::types::UNNAMED_BYTES,
+        "{}",
+        long.modules[0].header.len()
+    );
+    assert!(
+        long.notes
+            .iter()
+            .any(|n| n.starts_with("a.ts: E0: ") && n.contains("이름 없는 타입이 너무 많습니다")),
+        "{:?}",
+        long.notes.first()
+    );
+}
+
+/// Issue #137: the unnamed types of a program may take `UNNAMED_BYTES` of
+/// makeup and name together, and not one byte more.
+#[test]
+fn the_unnamed_types_of_a_program_have_a_limit() {
+    let refused = |extra: usize| {
+        // `struct:a.ts:a:<name>:Number` is what the one unnamed struct
+        // is made of, and `HoldV` where its name comes from.
+        let around = "struct:a.ts:a:".len() + ":Number".len() + "HoldV".len();
+        let name = "x".repeat(super::types::UNNAMED_BYTES - around + extra);
+        let ty = ir_object(vec![ir_field(&name, serde_json::json!({"kind": "number"}))]);
+        let items = vec![ir_interface("Hold", 1, vec![ir_field("v", ty)])];
+        let s = generate(&ir_program("typescript", "a.ts", items), "demo");
+        let declared = s.modules[0].header.contains("pub struct HoldV {");
+        assert_eq!(declared, s.notes.is_empty());
+        !declared
+    };
+    assert!(!refused(0));
+    assert!(refused(1));
+}
+
+/// Issue #137: `type A0 = B0 & C0; type B0 = A1 & { .. }; type C0 = A1 & ..`
+/// reads A1 twice, A2 four times and so on: the parts one intersection
+/// reads have a limit, held at both sides of it here.
+#[test]
+fn an_intersection_reads_a_limited_number_of_parts() {
+    let object =
+        |name: &str| ir_object(vec![ir_field(name, serde_json::json!({"kind": "number"}))]);
+    let all_of =
+        |types: Vec<serde_json::Value>| serde_json::json!({"kind": "intersection", "types": types});
+    // The intersection is a part itself.
+    let wide = |parts: usize| {
+        let ty = all_of((1..parts).map(|_| object("x")).collect());
+        generate(
+            &ir_program("typescript", "a.ts", vec![ir_alias("Wide", 1, ty)]),
+            "demo",
+        )
+    };
+    let most = super::types::INTERSECTION_PARTS;
+    let within = wide(most);
+    assert!(within.notes.is_empty(), "{:?}", within.notes);
+    assert!(
+        within.modules[0]
+            .header
+            .contains("pub struct Wide {\n    pub x: f64,\n}")
+    );
+    let past = wide(most + 1);
+    assert!(!past.modules[0].header.contains("pub struct Wide"));
+    let reason = "교차 타입 하나가 읽는 타입이 너무 많습니다";
+    assert!(past.notes[0].contains(reason), "{:?}", past.notes);
+
+    let mut items = Vec::new();
+    for i in 0..40 {
+        let next = || ir_named("a.ts", &format!("A{}", i + 1));
+        let here = |name: &str| ir_named("a.ts", &format!("{name}{i}"));
+        items.push(ir_alias(
+            &format!("A{i}"),
+            3 * i + 1,
+            all_of(vec![here("B"), here("C")]),
+        ));
+        items.push(ir_alias(
+            &format!("B{i}"),
+            3 * i + 2,
+            all_of(vec![next(), object("b")]),
+        ));
+        items.push(ir_alias(
+            &format!("C{i}"),
+            3 * i + 3,
+            all_of(vec![next(), object("c")]),
+        ));
+    }
+    items.push(ir_alias("A40", 121, object("v")));
+    let s = generate(&ir_program("typescript", "a.ts", items), "demo");
+    let header = &s.modules[0].header;
+    assert!(
+        header.contains("pub struct A35 {\n    pub b: f64,\n    pub v: f64,\n    pub c: f64,\n}")
+    );
+    assert!(!header.contains("pub struct A0 {"));
+    assert!(
+        s.notes
+            .iter()
+            .any(|n| n.starts_with("a.ts: A0: ") && n.contains(reason)),
+        "{:?}",
+        s.notes.first()
+    );
+}
+
+/// Issue #137: `auto()` after the largest `i64` is one no `i64` holds. The
+/// enum keeps its members and has no `value()`, as with any value the rules
+/// cannot tell; one below the largest it is the largest.
+#[test]
+fn auto_past_the_largest_integer_is_a_value_not_known() {
+    let big = |first: i64| {
+        let member = |name: &str, value: serde_json::Value, source: String| serde_json::json!({"name": name, "value": value, "source": source});
+        let item = serde_json::json!({"item": "enum", "name": "Big", "exported": true, "base": "Enum",
+            "members": [
+                member("A", first.into(), first.to_string()),
+                member("B", serde_json::Value::Null, "auto()".to_string()),
+            ],
+            "snippet": ir_snippet(1)});
+        let s = generate(&ir_program("python", "a.py", vec![item]), "demo");
+        s.modules[0].header.clone()
+    };
+    let last = big(i64::MAX - 1);
+    assert!(
+        last.contains("            Big::B => 9223372036854775807,"),
+        "{last}"
+    );
+    let past = big(i64::MAX);
+    assert!(past.contains("pub enum Big {"), "{past}");
+    assert!(!past.contains("fn value("), "{past}");
+}
+
 /// Review of PR #122, the failure issue #91 names (the process aborted
 /// with a stack overflow instead of stopping with a reason): an unnamed
 /// type that holds itself. `children: (TreeNode & { index: number })[]`
@@ -2440,6 +2604,117 @@ fn a_dictionary_that_holds_itself_stops_with_the_reason() {
             "pub type Trees = IndexMap<String, f64>;",
             "pub type Tre = IndexMap<String, Trees>;",
             "pub type Maps = IndexMap<js::NumKey, f64>;",
+        ]
+    );
+}
+
+/// Review of PR #167: the keys of `Record<1 | 2, T>` are property names, as
+/// those of `Record<number, T>` are, also through aliases; a key that may be
+/// something else is refused as before.
+#[test]
+fn numbers_are_property_names_as_record_keys() {
+    let literal = |value: serde_json::Value| serde_json::json!({"kind": "literal", "value": value});
+    let union =
+        |types: Vec<serde_json::Value>| serde_json::json!({"kind": "union", "types": types});
+    let record = |key: serde_json::Value| serde_json::json!({"kind": "record", "key": key, "value": {"kind": "boolean"}});
+    let one = || literal(1.into());
+    let two = || literal(2.into());
+    let program = ir_program(
+        "typescript",
+        "a.ts",
+        vec![
+            ir_alias("Level", 1, union(vec![one(), two()])),
+            ir_alias("Other", 2, ir_named("a.ts", "Level")),
+            ir_alias("One", 3, record(one())),
+            ir_alias("Both", 4, record(union(vec![one(), two()]))),
+            ir_alias("Named", 5, record(ir_named("a.ts", "Other"))),
+            ir_alias("Mixed", 6, record(union(vec![one(), literal("a".into())]))),
+            ir_alias("Truth", 7, record(literal(true.into()))),
+        ],
+    );
+    let s = generate(&program, "demo");
+    let written: Vec<&str> = s.modules[0]
+        .header
+        .lines()
+        .filter(|l| l.contains("IndexMap<"))
+        .collect();
+    assert_eq!(
+        written,
+        [
+            "pub type One = IndexMap<String, bool>;",
+            "pub type Both = IndexMap<String, bool>;",
+            "pub type Named = IndexMap<String, bool>;",
+            "pub type Truth = IndexMap<bool, bool>;",
+        ]
+    );
+    assert_eq!(s.notes, ["a.ts: Mixed: 타입 Mixed: 유니언 타입 1 | \"a\""]);
+}
+
+/// Review of PR #167: `Color` and `color` are two names in TypeScript and
+/// one in Rust. An imported value takes another name where the module, or
+/// an import before it, has that one; a type does not bring it at all with
+/// `import type`.
+#[test]
+fn an_imported_value_takes_another_name_where_its_own_is_taken() {
+    let number = || serde_json::json!({"kind": "number"});
+    let list = || serde_json::json!({"kind": "array", "element": {"kind": "number"}});
+    let mutated = r#"{"mutated": true}"#;
+    let name =
+        |n: &str, alias: &str| serde_json::json!({"name": n, "alias": alias, "type_only": false});
+    let import = |file: &str, names: Vec<serde_json::Value>| serde_json::json!({"from": format!("./{file}"), "file": file, "names": names});
+    let module = |file: &str, imports: Vec<serde_json::Value>, items: Vec<serde_json::Value>| serde_json::json!({"file": file, "imports": imports, "items": items, "statements": []});
+    let program = Program::from_json(
+        &serde_json::json!({
+            "schema_version": 2, "lang": "typescript", "frontend": "typescript 6.0.3",
+            "unsupported": [],
+            "modules": [
+                module("a.ts", vec![], vec![
+                    ir_const("Color", 1, list(), "{}"),
+                    ir_alias("Color", 2, number()),
+                    ir_const("Seen", 3, list(), mutated),
+                    ir_const("free", 4, list(), "{}"),
+                ]),
+                module("b.ts", vec![], vec![ir_const("Free", 1, list(), "{}")]),
+                module("c.ts", vec![
+                    import("a.ts", vec![name("Color", "Color"), name("Seen", "Seen"), name("free", "free")]),
+                    import("b.ts", vec![name("Free", "Free")]),
+                ], vec![
+                    ir_const("color", 1, list(), "{}"),
+                    ir_const("color2", 2, list(), "{}"),
+                    ir_const("seen", 3, list(), mutated),
+                ]),
+                module("d.ts", vec![
+                    import("a.ts", vec![name("Color", "Color"), name("Seen", "Paint")]),
+                ], vec![]),
+            ],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let s = generate(&program, "demo");
+    let uses = |file: &str| -> Vec<String> {
+        let module = s.modules.iter().find(|m| m.ts_file == file).unwrap();
+        let lines = module.header.lines().filter(|l| l.contains("::{"));
+        lines.skip(1).map(str::to_string).collect()
+    };
+    assert_eq!(
+        uses("c.ts"),
+        [
+            "use crate::a::{Color, SEEN_STATE as SEEN_STATE2, color as color3, free, seen as seen2};",
+            "use crate::b::{free as free2};",
+        ]
+    );
+    assert_eq!(
+        uses("d.ts"),
+        ["use crate::a::{Color, SEEN_STATE, color, seen as paint};"]
+    );
+    assert_eq!(
+        s.notes,
+        [
+            "c.ts: a.ts에서 가져오는 Color: Rust 이름 color이(가) 이 모듈에 이미 있어 값은 color3로 가져옵니다",
+            "c.ts: a.ts에서 가져오는 Seen: Rust 이름 seen이(가) 이 모듈에 이미 있어 값은 seen2로 가져옵니다",
+            "c.ts: a.ts에서 가져오는 Seen: Rust 이름 SEEN_STATE이(가) 이 모듈에 이미 있어 값은 SEEN_STATE2로 가져옵니다",
+            "c.ts: b.ts에서 가져오는 Free: Rust 이름 free이(가) 이 모듈에 이미 있어 값은 free2로 가져옵니다",
         ]
     );
 }

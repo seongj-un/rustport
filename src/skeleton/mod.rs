@@ -871,8 +871,17 @@ impl Gen<'_> {
     /// What `name`, imported from the project file `dep`, brings into a
     /// module: its type, its value or, when a TypeScript type and value
     /// share the name (issue #144), both. And whether it is a type the
-    /// rules could not declare, which is left out.
-    fn imported(&self, dep: &str, name: &ir::ImportedName) -> (Vec<String>, bool) {
+    /// rules could not declare, which is left out. `taken` holds the
+    /// module's own names of functions and constants: TypeScript has
+    /// `Color` and `color` side by side, Rust one `color`, so the imported
+    /// one gets another name there, told in the notes.
+    fn imported(
+        &mut self,
+        module: &ir::Module,
+        dep: &str,
+        name: &ir::ImportedName,
+        taken: &mut BTreeMap<String, String>,
+    ) -> (Vec<String>, bool) {
         let key = (dep.to_string(), name.name.clone());
         let part = |rust: &String, local: String| {
             if name.alias == name.name || local == *rust {
@@ -882,8 +891,7 @@ impl Gen<'_> {
             }
         };
         let ty = self.types.declared.get(&key);
-        // `import type { Color }` cannot use the value, and its Rust name
-        // may be one of the module's own.
+        // `import type { Color }` cannot use the value.
         let value = self
             .fn_names
             .get(&key)
@@ -895,18 +903,36 @@ impl Gen<'_> {
         {
             parts.push(part(&ty.name, names::pascal(&name.alias)));
         }
+        let mut values = Vec::new();
         if let Some(rust) = value {
             let constant = |c: char| c.is_uppercase() || c == '_' || c.is_ascii_digit();
-            parts.push(part(
-                rust,
-                if rust.chars().all(constant) {
-                    names::screaming(&name.alias)
-                } else {
-                    names::value(names::snake(&name.alias))
-                },
-            ));
+            let local = if name.alias == name.name {
+                rust.clone()
+            } else if rust.chars().all(constant) {
+                names::screaming(&name.alias)
+            } else {
+                names::value(names::snake(&name.alias))
+            };
+            values.push((rust.clone(), local));
             // A constant kept in a thread-local comes with it.
-            parts.extend(self.shared.get(&key).cloned());
+            values.extend(self.shared.get(&key).map(|s| (s.clone(), s.clone())));
+        }
+        for (rust, local) in values {
+            let from = format!("{dep}:{rust}");
+            let clash = |n: &str| !self.python && taken.get(n).is_some_and(|f| *f != from);
+            let free = names::unique(local.clone(), clash);
+            if free != local {
+                self.notes.push(format!(
+                    "{}: {dep}에서 가져오는 {}: Rust 이름 {local}이(가) 이 모듈에 이미 있어 값은 {free}로 가져옵니다",
+                    module.file, name.name
+                ));
+            }
+            parts.push(if free == rust {
+                rust
+            } else {
+                format!("{rust} as {free}")
+            });
+            taken.insert(free, from);
         }
         (parts, refused)
     }
@@ -918,6 +944,20 @@ impl Gen<'_> {
             "//! Converted from `{}` by rustport.\n\nuse std::rc::Rc;\n\nuse indexmap::{{IndexMap, IndexSet}};\n\nuse crate::{runtime};\nuse crate::thrown::Exception;\n",
             escape_controls(&module.file)
         );
+        // The module's own functions and constants, and as they come the
+        // imported ones, by the Rust name (see `imported`).
+        let mut taken = BTreeMap::new();
+        for item in &module.items {
+            let key = (module.file.clone(), item.name().to_string());
+            if let (Item::Function(_) | Item::Const(_), Some(name)) =
+                (item, self.fn_names.get(&key))
+            {
+                taken.insert(name.clone(), String::new());
+            }
+            if let Item::Const(c) = item {
+                taken.insert(shared_state_name(&c.name), String::new());
+            }
+        }
         for import in &module.imports {
             let Some(dep) = &import.file else { continue };
             let Some(dep_mod) = self.modules_by_file.get(dep).cloned() else {
@@ -938,7 +978,7 @@ impl Gen<'_> {
                         module.file, import.from
                     )),
                     _ => {
-                        let (found, refused) = self.imported(dep, name);
+                        let (found, refused) = self.imported(module, dep, name, &mut taken);
                         // A type the rules could not declare: there is
                         // nothing to import (the reason is in the notes
                         // already).

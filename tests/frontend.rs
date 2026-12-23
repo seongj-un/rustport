@@ -671,6 +671,262 @@ fn types_that_double_at_every_level_are_cut() {
     assert_eq!(function(&program, "a.ts", "twice").params.len(), 1);
 }
 
+/// A type as TypeScript writes it, short: `@Row` is a named type and
+/// `!text` one that was not read.
+fn shown(ty: &Type) -> String {
+    let all = |types: &[Type]| types.iter().map(shown).collect::<Vec<_>>();
+    match ty {
+        Type::Object { fields } => {
+            let fields: Vec<String> = fields
+                .iter()
+                .map(|f| format!("{}: {}", f.name, shown(&f.ty)))
+                .collect();
+            format!("{{{}}}", fields.join(", "))
+        }
+        Type::Union { types } => all(types).join(" | "),
+        Type::Tuple { elements } => format!("[{}]", all(elements).join(", ")),
+        Type::Array { element } => format!("{}[]", shown(element)),
+        Type::Record { key, value } => format!("Record<{}, {}>", shown(key), shown(value)),
+        Type::Function { params, returns } => {
+            let params: Vec<String> = params.iter().map(|p| shown(&p.ty)).collect();
+            format!("({}) => {}", params.join(", "), shown(returns))
+        }
+        Type::Named { name, args, .. } if args.is_empty() => format!("@{name}"),
+        Type::Named { name, args, .. } => format!("@{name}<{}>", all(args).join(", ")),
+        Type::TypeParam { name } => name.clone(),
+        Type::Other { text } => format!("!{text}"),
+        Type::Literal { value } => value.to_string(),
+        other => serde_json::to_value(other).unwrap()["kind"]
+            .as_str()
+            .unwrap()
+            .to_string(),
+    }
+}
+
+/// The types of the aliases, interfaces (their fields) and functions (what
+/// they return) of the source `text`, by name, and the constructs listed as
+/// unsupported.
+fn types_of(text: &str) -> (Vec<(String, String)>, Vec<(u32, String)>) {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("a.ts"), text).unwrap();
+    let program = extract_ts(dir.path()).unwrap_or_else(|e| panic!("{e:?}"));
+    let types = program.modules[0]
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::TypeAlias(a) => Some((a.name.clone(), shown(&a.ty))),
+            Item::Interface(i) => {
+                let fields = i.fields.clone();
+                Some((i.name.clone(), shown(&Type::Object { fields })))
+            }
+            Item::Function(f) => Some((f.name.clone(), shown(&f.returns))),
+            _ => None,
+        })
+        .collect();
+    let unsupported = program
+        .unsupported
+        .iter()
+        .map(|u| (u.line, u.construct.clone()))
+        .collect();
+    (types, unsupported)
+}
+
+fn owned(types: &[(&str, &str)]) -> Vec<(String, String)> {
+    types
+        .iter()
+        .map(|(name, ty)| (name.to_string(), ty.to_string()))
+        .collect()
+}
+
+/// The annotation of a member says `T`; what an instantiated generic or a
+/// mapped type makes of it is the checker's to say. `Out` had its two
+/// fields the wrong way round.
+#[test]
+fn type_arguments_reach_the_members_of_types_written_out() {
+    let (types, _) = types_of(
+        "export namespace util { export interface Pair<A, B> { a: A; b: B } export interface Box<T> { v: T; o?: T | null } }
+export type Out<A, B> = util.Pair<B, A>;
+export type Many<T> = util.Box<T[]>;
+export type Shape = { k: \"a\"; r: number } | { k: \"b\"; s: string };
+export interface Base<T> { at: T; list: T[]; shape: Shape | null }
+export interface Opts extends Base<number> { own: string }
+export type Picked = Pick<Base<string>, \"at\" | \"shape\">;
+type Flags<T> = { [K in keyof T]: boolean };
+export function flags() { const f = {} as { v: Flags<Base<string>>[\"at\"]; all: Record<\"x\", Pick<Shape, \"k\">> }; return f; }
+export function inner(n: number) { interface Row<T> { v: T; next?: Row<T> } const r: Row<number> = { v: n }; return r; }
+",
+    );
+    let expect = owned(&[
+        ("Out", "{a: B, b: A}"),
+        ("Many", "{v: T[], o: null | T[]}"),
+        ("Shape", "{k: \"a\", r: number} | {k: \"b\", s: string}"),
+        // Where the annotation still says it, it keeps the names it uses.
+        ("Base", "{at: T, list: T[], shape: @Shape | null}"),
+        (
+            "Opts",
+            "{own: string, at: number, list: number[], shape: @Shape | null}",
+        ),
+        ("Picked", "{at: string, shape: @Shape | null}"),
+        ("Flags", "{}"),
+        (
+            "flags",
+            "{v: boolean, all: Record<\"x\", {k: \"a\" | \"b\"}>}",
+        ),
+        ("inner", "{v: number, next: !Row<number>}"),
+    ]);
+    assert_eq!(types, expect);
+}
+
+/// A type that is two kinds of thing at once has no Rust type: the reason
+/// is told instead of the part that has one.
+#[test]
+fn signatures_beside_other_members_are_told_not_dropped() {
+    let (types, unsupported) = types_of(
+        "export type Stats = { total: number; [key: string]: number };
+export type Two = { [k: string]: string | number; [n: number]: string };
+export interface Dict { [k: string]: number }
+export interface More extends Dict { x: number }
+export interface Own { x: number; [k: string]: number }
+export function unnamed(s: string): { a: string; [key: string]: string } { return { a: s }; }
+export function inner() { interface L { total: number; [k: string]: number } const l: L = { total: 1 }; return l; }
+export type Shape = { k: \"a\"; r: number } | { k: \"b\"; s: string };
+export interface ByName { [name: string]: Shape | undefined }
+export interface Mapper { <T>(x: T): T }
+export interface Both { (a: number): number; [key: string]: number }
+export interface Make { new (a: number): Date }
+export interface Plain { (a: number): string }
+",
+    );
+    let expect = owned(&[
+        ("Stats", "!Stats (an index signature beside properties)"),
+        ("Two", "!Two (an index signature beside another)"),
+        ("Dict", "Record<string, number>"),
+        ("More", "{x: number}"),
+        ("Own", "{x: number}"),
+        ("unnamed", "!{ [key: string]: string; a: string; }"),
+        ("inner", "!L (an index signature beside properties)"),
+        ("Shape", "{k: \"a\", r: number} | {k: \"b\", s: string}"),
+        // The value keeps its name, as in a `Record`.
+        ("ByName", "Record<string, @Shape | undefined>"),
+        ("Mapper", "!Mapper (a call signature with type parameters)"),
+        (
+            "Both",
+            "!Both (a call or construct signature beside other members)",
+        ),
+        ("Make", "!Make (a construct signature)"),
+        ("Plain", "(number) => string"),
+    ]);
+    assert_eq!(types, expect);
+    assert_eq!(
+        unsupported,
+        [
+            (4, "index signature of an extended interface".to_string()),
+            (5, "interface member other than a property".to_string()),
+        ]
+    );
+}
+
+/// A type declared in a function that holds itself ends at itself, whatever
+/// it is made of. The function type ran node out of memory (issue #168).
+#[test]
+fn local_types_that_hold_themselves_end_at_themselves() {
+    let (types, _) = types_of(
+        "export function tree(x: unknown) { interface Tree { [name: string]: Tree } return x as Tree; }
+export function json(x: unknown) { type J = string | J[] | { [k: string]: J }; return x as J; }
+export function pairs(x: unknown) { interface P { [k: string]: [P, P] } return x as P; }
+export function step(n: number) { type Step = (next: Step) => Step; const t: Step = (a) => a; return t; }
+export function two(x: unknown) { interface T { (a: T, b: T): void } return x as T; }
+",
+    );
+    let expect = owned(&[
+        ("tree", "Record<string, !Tree>"),
+        ("json", "string | !J[] | Record<string, !J>"),
+        ("pairs", "Record<string, [!P, !P]>"),
+        ("step", "(!Step) => !Step"),
+        ("two", "(!T, !T) => void"),
+    ]);
+    assert_eq!(types, expect);
+}
+
+/// Types that double at every level are cut whatever they are made of, and
+/// so are deep ones before the JSON is too deep to read; the ordinary types
+/// after them are read (issue #168).
+#[test]
+fn growing_types_are_cut_and_the_ones_after_them_are_read() {
+    for next in [
+        "[T, T]",
+        "Map<T, T>",
+        "(a: T) => T",
+        "{ a: T; b: T }",
+        "{ a: T | null }",
+    ] {
+        let mut text = String::from("export function f(x: unknown) {\n type T0 = { n: number };\n");
+        for i in 0..24 {
+            let line = next.replace('T', &format!("T{i}"));
+            text += &format!(" type T{} = {line};\n", i + 1);
+        }
+        text += " return x as T24;\n}\nexport type Point = { x: number; y: number };\nexport type Date = { z: number };\nexport function g(): Date { return { z: 1 }; }\n";
+        let (types, _) = types_of(&text);
+        assert!(types[0].1.contains('!'), "{next}: nothing was cut");
+        assert!(types[0].1.len() < 16 << 20, "{next}: {}", types[0].1.len());
+        let expect = owned(&[
+            ("Point", "{x: number, y: number}"),
+            ("Date", "{z: number}"),
+            ("g", "@Date"),
+        ]);
+        assert_eq!(types[1..], expect, "{next}");
+    }
+}
+
+/// The rules know the library's `Date` by its text.
+#[test]
+fn a_date_of_the_project_is_not_the_librarys() {
+    let (types, _) = types_of(
+        "export function own() { class Date { constructor(readonly y: number) {} } return new Date(3); }
+export function library() { return new Date(3); }
+export function circle(x: unknown) { interface Date { self: Date } return x as Date; }
+",
+    );
+    let expect = owned(&[
+        ("own", "!Date (of the project)"),
+        ("library", "!Date"),
+        ("circle", "{self: !Date (of the project)}"),
+    ]);
+    assert_eq!(types, expect);
+}
+
+/// Half a character in a member name is JSON nobody reads; the name is
+/// listed and written as the source has it. And a type of an imported
+/// name does not hide the import.
+#[test]
+fn half_characters_and_types_before_an_import_do_not_hide_the_rest() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("a.ts"),
+        "type unlinkSync = string;\nimport { unlinkSync } from \"node:fs\";\nexport class A { \"\\uD800\" = 1; \"ok-name\" = 2; }\nexport interface B { \"\\uDC00x\": number }\nexport function rm(path: string): void { unlinkSync(path); }\n",
+    )
+    .unwrap();
+    let program = extract_ts(dir.path()).unwrap_or_else(|e| panic!("{e:?}"));
+    let Some(Item::Class(a)) = program.item("a.ts", "A") else {
+        panic!("{program:?}");
+    };
+    let names: Vec<&str> = a.fields.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(names, ["\"\\uD800\"", "ok-name"]);
+    let unsupported: Vec<(u32, &str)> = program
+        .unsupported
+        .iter()
+        .map(|u| (u.line, u.construct.as_str()))
+        .collect();
+    assert_eq!(
+        unsupported,
+        [
+            (3, "member name with half a character"),
+            (4, "member name with half a character"),
+            (5, "file operation outside the v1 range (unlinkSync)"),
+        ]
+    );
+}
+
 /// The IR of a project of one file, `main.ts`.
 fn read_main(text: &str) -> rustport::ir::Program {
     let dir = tempfile::tempdir().unwrap();
