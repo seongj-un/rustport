@@ -652,6 +652,231 @@ int main(void) { return check(OK) == BAD ? LIMIT : 0; }
     );
 }
 
+/// Issue #160: a table of string literals the program only reads is a
+/// constant whether or not it is declared `const`; one the program may
+/// change is shared state, and one that is more than literals the model's,
+/// each with its reason.
+#[test]
+fn string_tables_are_constants_unless_the_program_may_change_them() {
+    const CHANGED: &str = "코드가 바꾸거나 바꿀 수 있는 포인터로 넘기는 문자열 표";
+    const NO_LITERALS: &str = "문자열 리터럴과 NULL로만 된 표가 아니거나, 문자열 안에 NUL이나 UTF-8이 아닌 바이트가 있거나, 너무 큰 표";
+    let two = "&[&[u8]] = &[\n    b\"a\",\n    b\"bc\",\n]";
+    let rows = "&[[u8; 3]] = &[\n    *b\"a\\x00\\x00\",\n    *b\"bcd\",\n]";
+    // `@` is the table's name. Its declaration, what a function does with
+    // it, and the constant or why there is none.
+    let plain = "static const char *@[] = {\"a\", \"bc\"};";
+    let grid = "static char @[2][3] = {\"a\", \"bcd\"};";
+    let cases: Vec<(&str, &str, Result<&str, &str>)> = vec![
+        (plain, "", Ok(two)),
+        (plain, "puts(@[1]); putchar(@[0][0]);", Ok(two)),
+        (plain, "puts(*@); puts(*(@ + 1)); puts((@)[1]);", Ok(two)),
+        (
+            plain,
+            "size_t n = sizeof @ / sizeof @[0]; putchar(n);",
+            Ok(two),
+        ),
+        (plain, "const char *const *p = @; puts(*p);", Ok(two)),
+        (plain, "read_all(@); read_all(&@[1]);", Ok(two)),
+        (plain, "memcpy(out, @, sizeof @);", Ok(two)),
+        (plain, "const char *s = @[0]; s = @[1]; puts(s);", Ok(two)),
+        // Other variables of the same name.
+        (plain, "int @ = 1; @++; putchar(@);", Ok(two)),
+        (
+            "static char *@[] = {\"a\", \"bc\"};",
+            "puts(@[1]);",
+            Ok(two),
+        ),
+        ("const char *@[] = {\"a\", \"bc\"};", "puts(@[1]);", Ok(two)),
+        (
+            "static const char *const @[] = {\"a\", \"bc\"};",
+            "puts(@[1]);",
+            Ok(two),
+        ),
+        (
+            "static const char *@[2] = {[1] = \"b\" \"c\", [0] = (\"a\")};",
+            "puts(@[1]);",
+            Ok(two),
+        ),
+        // NULL, written, left out at the end and between.
+        (
+            "static const char *@[] = {\"a\", NULL};",
+            "for (int i = 0; @[i]; i++) puts(@[i]);",
+            Ok("&[Option<&[u8]>] = &[\n    Some(b\"a\"),\n    None,\n]"),
+        ),
+        (
+            "static const char *const @[4] = {[1] = \"a\", 0};",
+            "puts(@[1]);",
+            Ok("&[Option<&[u8]>] = &[\n    None,\n    Some(b\"a\"),\n    None,\n    None,\n]"),
+        ),
+        (grid, "puts(@[0]); putchar(@[1][2]);", Ok(rows)),
+        // An argument with no parameter type; the buffer has one.
+        (grid, "printf(\"%s\\n\", @[0]);", Ok(rows)),
+        (
+            grid,
+            "snprintf(out, 9, \"%s\", @[0]); fprintf(stderr, \"%s\", @[1]);",
+            Ok(rows),
+        ),
+        (
+            "static const char @[][3] = {\"a\", \"bcd\"};",
+            "puts(@[0]);",
+            Ok(rows),
+        ),
+        (
+            "static const char @[2][3] = {\"\\0b\"};",
+            "putchar(@[0][1]);",
+            Ok("&[[u8; 3]] = &[\n    *b\"\\x00b\\x00\",\n    *b\"\\x00\\x00\\x00\",\n]"),
+        ),
+        (plain, "@[0] = \"z\";", Err(CHANGED)),
+        (plain, "@[0]++;", Err(CHANGED)),
+        (plain, "*(@ + 1) = @[0];", Err(CHANGED)),
+        (
+            plain,
+            "for (const char **p = @; p < @ + 2; p++) puts(*p);",
+            Err(CHANGED),
+        ),
+        (plain, "const char **p = &@[1]; puts(*p);", Err(CHANGED)),
+        (plain, "rotate(@);", Err(CHANGED)),
+        (plain, "qsort(@, 2, sizeof *@, by_text);", Err(CHANGED)),
+        (plain, "memcpy(@, out, sizeof @);", Err(CHANGED)),
+        // The list clang prints apart from the other children.
+        (
+            plain,
+            "const char **all[3] = {@}; puts(all[0][0]);",
+            Err(CHANGED),
+        ),
+        (
+            "const char *@[] = {\"a\", \"bc\"};",
+            "extern const char *@[]; @[0] = \"z\";",
+            Err(CHANGED),
+        ),
+        (
+            "static const char *@[] = {\"a\", \"bc\"}; const char **@_at = @;",
+            "puts(@[0]);",
+            Err(CHANGED),
+        ),
+        (grid, "@[0][0] = 'x';", Err(CHANGED)),
+        (grid, "snprintf(@[0], 3, \"%s\", @[1]);", Err(CHANGED)),
+        (grid, "sprintf(@[0], \"x\");", Err(CHANGED)),
+        (grid, "strcpy(@[0], \"x\");", Err(CHANGED)),
+        (grid, "char *row = @[0]; row[0] = 'x';", Err(CHANGED)),
+        // A pointer to other data, a NUL inside, a byte that is no UTF-8.
+        (
+            "static const char *const @[] = {\"a\", other};",
+            "puts(@[1]);",
+            Err(NO_LITERALS),
+        ),
+        (
+            "static const char *const @[] = {\"a\\0b\"};",
+            "puts(@[0]);",
+            Err(NO_LITERALS),
+        ),
+        (
+            "static const char *const @[] = {\"\\xff\"};",
+            "puts(@[0]);",
+            Err(NO_LITERALS),
+        ),
+        // Not `const` and not literals alone, and not such tables at all:
+        // the reasons they had.
+        (
+            "static const char *@[] = {\"a\", other};",
+            "puts(@[1]);",
+            Err("바뀌는 전역 변수"),
+        ),
+        (
+            "static char *@[4] = {0};",
+            "@[0] = out;",
+            Err("바뀌는 전역 변수"),
+        ),
+        (
+            "static char @[2][3];",
+            "@[0][0] = 'x';",
+            Err("바뀌는 전역 변수"),
+        ),
+        (
+            "static int *@[2] = {0};",
+            "puts(@[0] ? \"a\" : \"b\");",
+            Err("바뀌는 전역 변수"),
+        ),
+        (
+            "static const char *const @[1][2] = {{\"a\", \"b\"}};",
+            "puts(@[0][0]);",
+            Err("리터럴이 아닌 초기값"),
+        ),
+        (
+            "static const struct { const char *name; } @[] = {{\"a\"}};",
+            "puts(@[0].name);",
+            Err("리터럴이 아닌 초기값"),
+        ),
+    ];
+    let mut source = String::from(
+        "#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n
+static char out[64];
+static const char other[] = \"other\";
+static void read_all(const char *const *t) { puts(t[0]); }
+static void rotate(const char **t) { t[0] = t[1]; }
+static int by_text(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }\n",
+    );
+    for (i, (declared, used, _)) in cases.iter().enumerate() {
+        let name = format!("T{i}");
+        source.push_str(&format!(
+            "{}\nvoid use{i}(void) {{ {} }}\n",
+            declared.replace('@', &name),
+            used.replace('@', &name)
+        ));
+    }
+    source.push_str("int main(void) { read_all(0); rotate(0); return by_text(0, 0) + out[0]; }\n");
+    let program = program_of(&source);
+    let skeleton = skeleton::generate(&program, "tables");
+    let code = &skeleton.render_alone().files["src/main_c.rs"];
+    for (i, (declared, used, want)) in cases.iter().enumerate() {
+        let slot = skeleton.slots.iter().find(|s| s.ts_name == format!("T{i}"));
+        let shown = format!("T{i}: {declared} {used}\n{slot:?}");
+        match want {
+            Ok(value) => {
+                assert!(slot.is_none(), "{shown}");
+                let want = format!("\npub const T{i}: {value};\n");
+                assert!(code.contains(&want), "{shown}\n{want}\n---\n{code}");
+            }
+            Err(why) => {
+                let given = slot.and_then(|s| s.unmapped.as_deref()).unwrap_or("");
+                assert!(given.starts_with(&format!("{why}(")), "{shown}");
+                let note =
+                    format!("main.c: 전역 변수 T{i}의 타입과 초기값은 모델이 정합니다: {given}");
+                assert!(
+                    skeleton.notes.contains(&note),
+                    "{shown}\n{:?}",
+                    skeleton.notes
+                );
+            }
+        }
+    }
+}
+
+/// Issue #160: `const char *T[1000000] = {"a"}` is one line of C: up to
+/// 16384 entries (or bytes of rows) are written out.
+#[test]
+fn a_string_table_past_the_limit_is_left_to_the_model() {
+    let program = program_of(
+        "static const char *AT[16384] = {\"a\"};
+static const char *PAST[16385] = {\"a\"};
+static const char ROWS_AT[4096][4] = {\"a\"};
+static const char ROWS_PAST[4097][4] = {\"a\"};
+int main(void) { return AT[0][0] + PAST[0][0] + ROWS_AT[0][0] + ROWS_PAST[0][0]; }
+",
+    );
+    let skeleton = skeleton::generate(&program, "tables");
+    let left: Vec<&str> = skeleton
+        .slots
+        .iter()
+        .map(|s| s.ts_name.as_str())
+        .filter(|name| *name != "main")
+        .collect();
+    assert_eq!(left, ["PAST", "ROWS_PAST"]);
+    let code = &skeleton.render_alone().files["src/main_c.rs"];
+    assert_eq!(code.matches("    None,\n").count(), 16383);
+    assert_eq!(code.matches("    *b\"").count(), 4096);
+}
+
 /// Issue #160: every function and global the model types is on the screen
 /// and in the report with its reason, as for Python and TypeScript; one the
 /// rules typed is not.

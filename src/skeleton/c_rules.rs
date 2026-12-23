@@ -6,6 +6,9 @@
 //!   other such structs, enums) is declared by the rules; a struct with a
 //!   pointer or flexible array field is the model's to write (who owns
 //!   what is not in the types). An enum gets its C values.
+//! - A table of string literals the program only reads is a constant:
+//!   `&[&[u8]]` for `char *T[]` (`&[Option<&[u8]>]` when an entry is
+//!   `NULL`), `&[[u8; m]]` for `char T[n][m]` (issue #160).
 //! - Parameters: values as values, `const char *` as `&[u8]` (no NUL),
 //!   `FILE *` as `&c::File`, `const T *` as `&T` (or `&[T]` when a length
 //!   follows), `T *` as `&mut T` for a rules type `T`. Any other pointer,
@@ -226,6 +229,77 @@ fn byte_literal(bytes: &[u8]) -> String {
     }
     out.push('"');
     out
+}
+
+/// Whether a type is one [`string_table`] can write: `char *T[]` or
+/// `char T[][m]`.
+fn is_string_table(ty: &Type) -> bool {
+    matches!(ty, Type::CArray { element, .. } if match element.as_ref() {
+        Type::CPointer { target, .. } => is_byte(target),
+        Type::CArray { element, .. } => is_byte(element),
+        _ => false,
+    })
+}
+
+/// A constant the rules write.
+struct Constant {
+    /// What its comment adds to the C name.
+    about: &'static str,
+    ty: String,
+    value: String,
+}
+
+/// The constant of a table of string literals (`entries`, as the frontend
+/// reads them: a text or `null` for each element). A `char *` is its text
+/// without the NUL, as everywhere, so `NULL` needs an `Option`; a row of
+/// `char T[n][m]` is an array and keeps every byte.
+fn string_table(element: &Type, entries: &[serde_json::Value]) -> Option<Constant> {
+    let texts: Vec<Option<&str>> = entries.iter().map(serde_json::Value::as_str).collect();
+    let (about, ty, lines): (_, String, Vec<String>) = match element {
+        Type::CPointer { target, .. } if is_byte(target) => {
+            if texts.iter().all(Option::is_some) {
+                let line = |t: &Option<&str>| byte_literal(t.unwrap_or_default().as_bytes());
+                ("", "&[&[u8]]".into(), texts.iter().map(line).collect())
+            } else {
+                let line = |t: &Option<&str>| match t {
+                    Some(t) => format!("Some({})", byte_literal(t.as_bytes())),
+                    None => "None".to_string(),
+                };
+                (
+                    ": `None` is NULL",
+                    "&[Option<&[u8]>]".into(),
+                    texts.iter().map(line).collect(),
+                )
+            }
+        }
+        Type::CArray {
+            element,
+            len: Some(width),
+        } if is_byte(element) => {
+            let width = usize::try_from(*width).ok()?;
+            let mut lines = Vec::new();
+            for text in &texts {
+                let mut row = text.as_ref()?.as_bytes().to_vec();
+                if row.len() > width {
+                    return None;
+                }
+                row.resize(width, 0);
+                lines.push(format!("*{}", byte_literal(&row)));
+            }
+            (
+                ": each row whole, with the NULs after its text",
+                format!("&[[u8; {width}]]"),
+                lines,
+            )
+        }
+        _ => return None,
+    };
+    let lines: String = lines.iter().map(|l| format!("    {l},\n")).collect();
+    Some(Constant {
+        about,
+        ty,
+        value: format!("&[\n{lines}]"),
+    })
 }
 
 /// Whether C code opens a file for writing (`fopen(p, "w")`, `"a"`): such
@@ -547,11 +621,11 @@ impl Gen<'_> {
                     );
                 }
                 Item::Const(c) => match self.constant(c) {
-                    Some((ty, value)) => {
+                    Some(Constant { about, ty, value }) => {
                         let rust = &self.values[&key];
                         let _ = write!(
                             header,
-                            "\n/// C `{}`.\npub const {rust}: {ty} = {value};\n",
+                            "\n/// C `{}`{about}.\npub const {rust}: {ty} = {value};\n",
                             escape_controls(&c.name)
                         );
                     }
@@ -591,25 +665,30 @@ impl Gen<'_> {
     }
 
     /// A constant the rules write: its Rust type and value, for an
-    /// unchanged string, integer or floating literal.
-    fn constant(&self, c: &ir::Const) -> Option<(String, String)> {
+    /// unchanged string, integer or floating literal, or an unchanged
+    /// table of string literals.
+    fn constant(&self, c: &ir::Const) -> Option<Constant> {
         if c.mutated {
             return None;
         }
         let literal = c.literal.as_ref()?;
-        match (&c.ty, literal) {
+        if let (Type::CArray { element, .. }, serde_json::Value::Array(entries)) = (&c.ty, literal)
+        {
+            return string_table(element, entries);
+        }
+        let (ty, value) = match (&c.ty, literal) {
             (
                 Type::CArray { element, .. }
                 | Type::CPointer {
                     target: element, ..
                 },
                 serde_json::Value::String(s),
-            ) if is_byte(element) => Some(("&[u8]".into(), byte_literal(s.as_bytes()))),
+            ) if is_byte(element) => ("&[u8]".into(), byte_literal(s.as_bytes())),
             (ty, serde_json::Value::Number(n)) => {
                 let rust = self.value_ty(ty)?;
                 if rust.starts_with('f') {
                     let v = n.as_f64()?;
-                    Some((rust, format!("{v:?}")))
+                    (rust, format!("{v:?}"))
                 } else {
                     let mut v = n.as_i64()?;
                     // x86_64 `char` is signed: clang gives `'\xe9'` as -23,
@@ -628,11 +707,19 @@ impl Gen<'_> {
                         "i64" | "isize" => true,
                         _ => false,
                     };
-                    fits.then(|| (rust, v.to_string()))
+                    if !fits {
+                        return None;
+                    }
+                    (rust, v.to_string())
                 }
             }
-            _ => None,
-        }
+            _ => return None,
+        };
+        Some(Constant {
+            about: "",
+            ty,
+            value,
+        })
     }
 
     fn constant_slot(&self, module: &ir::Module, rust_mod: &str, c: &ir::Const) -> Slot {
@@ -641,6 +728,18 @@ impl Gen<'_> {
             (SlotKind::SharedConstant, "바뀌는 전역 변수")
         } else {
             (SlotKind::Constant, "리터럴이 아닌 초기값")
+        };
+        // What keeps a string table from being a constant: a table of
+        // literals is `mutated` for what the code does with it, not for a
+        // missing `const`.
+        let why = match (c.mutated, &c.literal) {
+            (true, Some(_)) if is_string_table(&c.ty) => {
+                "코드가 바꾸거나 바꿀 수 있는 포인터로 넘기는 문자열 표"
+            }
+            (false, _) if is_string_table(&c.ty) => {
+                "문자열 리터럴과 NULL로만 된 표가 아니거나, 문자열 안에 NUL이나 UTF-8이 아닌 바이트가 있거나, 너무 큰 표"
+            }
+            _ => why,
         };
         Slot {
             id: format!("{rust_mod}::{rust}"),

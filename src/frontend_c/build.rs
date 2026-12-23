@@ -6,8 +6,9 @@
 //!   several files is taken once.
 //! - Structs are `interface` items, enums `enum` items, typedefs
 //!   `type_alias` items, file-scope variables `const` items (`mutated`
-//!   unless `const`), function definitions `function` items. Prototypes
-//!   and everything from the system headers are left out.
+//!   unless `const`, or a table of string literals the program only
+//!   reads), function definitions `function` items. Prototypes and
+//!   everything from the system headers are left out.
 //! - `typedef struct {...} point;` and `typedef enum {...} status;` are
 //!   one item, named by the typedef.
 //! - What v1 does not convert is listed in `unsupported` (stage 3
@@ -114,6 +115,8 @@ struct Builder<'a> {
     /// Typedef names of an enum without a tag (`typedef enum {...}
     /// status;`): the enum is the item, named by the typedef.
     typedef_enums: BTreeMap<String, Place>,
+    /// File-scope variables the program may change ([`changed_globals`]).
+    changed: BTreeSet<String>,
     unsupported: Vec<Unsupported>,
     uses_qsort: bool,
     /// Functions the project declares (with or without a body): a call of
@@ -201,6 +204,16 @@ const ARRAY_ARGUMENTS: &[(&str, &[usize])] = &[
     ("memcmp", &[0, 1]),
     ("qsort", &[0]),
     ("bsearch", &[1]),
+];
+
+/// Standard functions that only read what they print, with the place of
+/// the first printed argument (1 is the first argument). C gives those
+/// arguments no parameter type, so a `char` row goes as `char *`.
+const PRINTED_ARGUMENTS: &[(&str, usize)] = &[
+    ("printf", 2),
+    ("fprintf", 3),
+    ("sprintf", 3),
+    ("snprintf", 4),
 ];
 
 /// What a function body does with its parameters (by clang node id).
@@ -478,6 +491,99 @@ fn pointer_params(fns: &[FnParams]) -> (BTreeSet<String>, BTreeSet<String>) {
     }
 }
 
+/// The file-scope variables, by name, that some code of the program may
+/// change: every one named other than where its value is only read. Arrays
+/// are the point: `T[i]` and `*T` as values, `T` handed to a pointer to
+/// `const` (`const char *const *`, `const void *`), printed
+/// ([`PRINTED_ARGUMENTS`]), compared, or under `sizeof` only read it;
+/// assigned to, `&T[i]`, or handed to any other pointer it may change. A
+/// pointer cast back from `const` is not followed. The files share the
+/// names: a `static` table counts as changed when another file changes its
+/// own of the same name.
+fn changed_globals(units: &[Unit]) -> BTreeSet<String> {
+    let mut changed = BTreeSet::new();
+    for unit in units {
+        // Variables declared in a function, by id (ids are per file).
+        let mut locals = BTreeSet::new();
+        for (_, decl) in &unit.decls {
+            let in_function = clang::kind(decl) == "FunctionDecl";
+            global_uses(decl, false, in_function, &mut locals, &mut changed);
+        }
+    }
+    changed
+}
+
+/// Walks an expression or declaration for [`changed_globals`]. `read_only`:
+/// what `node` names is only read where it stands.
+fn global_uses(
+    node: &Value,
+    read_only: bool,
+    in_function: bool,
+    locals: &mut BTreeSet<String>,
+    changed: &mut BTreeSet<String>,
+) {
+    let opcode = node.get("opcode").and_then(Value::as_str).unwrap_or("");
+    let read_only = match clang::kind(node) {
+        "DeclRefExpr" => {
+            if !read_only
+                && let Some(variable) = node.get("referencedDecl")
+                && clang::kind(variable) == "VarDecl"
+                && !locals.contains(&node_id(variable))
+                && let Some(name) = clang::name(variable)
+            {
+                changed.insert(name.to_string());
+            }
+            return;
+        }
+        // An `extern` declaration in a function names the file's variable.
+        "VarDecl" if in_function => {
+            if node.get("storageClass").and_then(Value::as_str) != Some("extern") {
+                locals.insert(node_id(node));
+            }
+            false
+        }
+        "ImplicitCastExpr" => {
+            read_only
+                || node.get("castKind").and_then(Value::as_str) == Some("LValueToRValue")
+                || points_to_const(node)
+        }
+        "UnaryExprOrTypeTraitExpr" => true,
+        "ParenExpr" | "ArraySubscriptExpr" => read_only,
+        "UnaryOperator" if matches!(opcode, "*" | "&") => read_only,
+        "BinaryOperator" if matches!(opcode, "+" | "-") => read_only,
+        "BinaryOperator" => matches!(opcode, "==" | "!=" | "<" | ">" | "<=" | ">="),
+        _ => false,
+    };
+    // The arguments of a call come after the function it calls.
+    let printed = clang::children(node)
+        .first()
+        .filter(|_| clang::kind(node) == "CallExpr")
+        .and_then(callee_name)
+        .and_then(|callee| PRINTED_ARGUMENTS.iter().find(|(name, _)| *name == callee))
+        .map_or(usize::MAX, |(_, first)| *first);
+    // `inner`, and the lists clang names (`array_filler`).
+    let lists = node
+        .as_object()
+        .into_iter()
+        .flat_map(|fields| fields.values());
+    for (at, child) in lists.filter_map(Value::as_array).flatten().enumerate() {
+        global_uses(
+            child,
+            read_only || at >= printed,
+            in_function,
+            locals,
+            changed,
+        );
+    }
+}
+
+/// Whether an expression is a pointer to something `const`.
+fn points_to_const(node: &Value) -> bool {
+    clang::qual_type(node)
+        .and_then(|(text, _)| ctype::parse(text))
+        .is_some_and(|ty| matches!(ty, CType::Pointer { target, .. } if target.is_const()))
+}
+
 /// `./table.h` gives `table.h`; a path outside `src` or a system header
 /// gives `None`.
 fn project_file(raw: &str, sources: &BTreeMap<String, String>) -> Option<String> {
@@ -584,6 +690,7 @@ pub fn program(units: &[Unit], sources: &BTreeMap<String, String>, c_files: &[St
         typedefs: BTreeMap::new(),
         typedef_structs: BTreeMap::new(),
         typedef_enums: BTreeMap::new(),
+        changed: changed_globals(units),
         unsupported: Vec::new(),
         uses_qsort: false,
         project_functions: decls
@@ -1072,13 +1179,19 @@ impl Builder<'_> {
                 }
                 let ty = self.ty_text(text);
                 let is_const = parsed.as_ref().is_some_and(CType::is_const);
-                let literal = clang::children(node).first().and_then(literal);
+                let initial = clang::children(node).first();
+                let table = initial.and_then(|value| string_table(value, &ty));
+                // A table of string literals is seldom declared `const`
+                // itself (`const char *NAMES[]`): what the program does
+                // with it decides (issue #160).
+                let mutated = !is_const && (table.is_none() || self.changed.contains(&name));
+                let literal = table.or_else(|| initial.and_then(literal));
                 Some(Item::Const(crate::ir::Const {
                     name,
                     exported: node.get("storageClass").and_then(Value::as_str) != Some("static"),
                     ty,
                     literal,
-                    mutated: !is_const,
+                    mutated,
                     snippet: self.snippet(file, node),
                     file_modes: Vec::new(),
                     variable: false,
@@ -1510,6 +1623,74 @@ fn string_literal(node: &Value) -> Option<Vec<u8>> {
         "StringLiteral" => c_string(node.get("value")?.as_str()?),
         _ => None,
     }
+}
+
+/// Most entries of a table of `char *`, or bytes of a `char` table, the
+/// rules write out: `const char *T[1000000] = {"a"}` is one line of C.
+const MAX_TABLE: u64 = 16 * 1024;
+
+/// The entries of a table of string literals, one for each element of the
+/// array: for `char *T[]` its texts, `null` for `NULL` or an entry left
+/// out; for `char T[n][m]` the text of each row, `""` for a row left out.
+/// `None` for any other initializer (also one with no text in it, `{0}`),
+/// a text with a NUL inside a `char *` table (C code reads up to it), one
+/// longer than its row, one that is no UTF-8 (JSON has no other text), and
+/// a table over [`MAX_TABLE`].
+fn string_table(node: &Value, ty: &Type) -> Option<Value> {
+    let Type::CArray {
+        element,
+        len: Some(len),
+    } = ty
+    else {
+        return None;
+    };
+    let is_char = |ty: &Type| matches!(ty, Type::CInt { bits: 8, .. });
+    let row = match element.as_ref() {
+        Type::CPointer { target, .. } if is_char(target) => None,
+        Type::CArray {
+            element,
+            len: Some(width),
+        } if is_char(element) => Some(*width),
+        _ => return None,
+    };
+    if clang::kind(node) != "InitListExpr" || len.checked_mul(row.unwrap_or(1))? > MAX_TABLE {
+        return None;
+    }
+    // With entries left out or out of order clang prints `array_filler`
+    // instead of `inner`: the value of the rest, then the entries up to
+    // the last one given, in the array's order.
+    let left_out = |n: &Value| clang::kind(n) == "ImplicitValueInitExpr";
+    let given = match node.get("array_filler").and_then(Value::as_array) {
+        Some(list) => {
+            let (rest, given) = list.split_first()?;
+            if !left_out(rest) {
+                return None;
+            }
+            given
+        }
+        None => clang::children(node),
+    };
+    let absent = || row.map_or(Value::Null, |_| Value::from(""));
+    let mut has_text = false;
+    let mut entries = Vec::new();
+    for entry in given {
+        if left_out(entry) || (row.is_none() && is_null_constant(entry)) {
+            entries.push(absent());
+            continue;
+        }
+        let text = string_literal(entry)?;
+        let fits = match row {
+            Some(width) => text.len() as u64 <= width,
+            None => !text.contains(&0),
+        };
+        if !fits {
+            return None;
+        }
+        has_text = true;
+        entries.push(Value::String(String::from_utf8(text).ok()?));
+    }
+    entries.resize_with(usize::try_from(*len).ok()?, absent);
+    has_text.then_some(Value::Array(entries))
 }
 
 /// The value of a literal initializer: a string (valid UTF-8), an integer,

@@ -626,6 +626,67 @@ fn every_fixture_skeleton_passes_cargo_check() {
         code.contains("pub static STATS_STATE: std::cell::RefCell<Stats>"),
         "{code}"
     );
+    // Issue #160, C: an enum named by its typedef types what uses it, in
+    // both files; tables of string literals that are only read are
+    // constants, the changed ones stay the model's, each with a note.
+    let out = dir.path().join("c-tables");
+    let names = fs::read_to_string(out.join("src/names.rs")).unwrap();
+    let main = fs::read_to_string(out.join("src/main_c.rs")).unwrap();
+    for (code, expect) in [
+        (&names, "pub enum Level {\n    /// C `LOW`.\n    Low = 0,"),
+        (&names, "pub type Paint = Color;"),
+        (&names, "pub fn parse_level(mut text: &[u8]) -> Level {"),
+        (&names, "pub fn show_paint(mut p: Paint) {"),
+        (&main, "fn next(mut l: Level) -> Level {"),
+        (
+            &names,
+            "pub const LEVELS: &[&[u8]] = &[\n    b\"low\",\n    b\"mid\",\n    b\"high\",\n];",
+        ),
+        (&main, "LEVELS, "),
+        (
+            &main,
+            "pub const WORDS: &[Option<&[u8]>] = &[\n    Some(b\"alpha\"),\n    Some(b\"\\\"b\\\"\\n\"),\n    Some(b\"\\xed\\x95\\x9c\\xea\\xb8\\x80\"),\n    None,\n];",
+        ),
+        (
+            &main,
+            "pub const GRID: &[[u8; 4]] = &[\n    *b\"ab\\x00\\x00\",\n    *b\"wxyz\",\n    *b\"\\x00\\x00\\x00\\x00\",\n];",
+        ),
+        (&main, "pub const MARKS: &[[u8; 3]] = &["),
+        (&main, "pub const STEPS: &[&[u8]] = &["),
+    ] {
+        assert!(code.contains(expect), "{expect}\n{code}");
+    }
+    let report: serde_json::Value =
+        serde_json::from_slice(&fs::read(out.join("rustport-report.json")).unwrap()).unwrap();
+    let notes: Vec<&str> = report["notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n.as_str().unwrap())
+        .collect();
+    let left = [
+        ("main.c: 전역 변수 SWAP의", "바꿀 수 있는 포인터로"),
+        ("main.c: 전역 변수 BUF의", "바꿀 수 있는 포인터로"),
+        ("main.c: 전역 변수 ORDER의", "바꿀 수 있는 포인터로"),
+        ("main.c: 전역 변수 AGAIN의", "바꿀 수 있는 포인터로"),
+        ("main.c: 전역 변수 MIXED의", "문자열 리터럴과 NULL로만"),
+        ("main.c: 전역 변수 CUT의", "문자열 안에 NUL이나"),
+        ("main.c: show의 시그니처를", "포인터의 포인터"),
+        (
+            "main.c: word의 시그니처를",
+            "포인터(const char *)를 돌려주는",
+        ),
+        ("names.c: 전역 변수 UNITS의", "바꿀 수 있는 포인터로"),
+    ];
+    for (start, why) in left {
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.starts_with(start) && n.contains(why)),
+            "{start} {why}\n{notes:#?}"
+        );
+    }
+    assert_eq!(report["signature_by_model"], left.len(), "{notes:#?}");
     // Changes through a project method called from two functions, one
     // level inside, through a function that changes its parameter, and
     // through other names (a `for ... of` variable, `forEach` and
