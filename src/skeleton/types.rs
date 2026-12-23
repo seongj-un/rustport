@@ -16,6 +16,7 @@ use std::task::{Context, Poll, Waker};
 
 use super::names;
 use crate::ir::{self, Item, Program, Type};
+use crate::text::escape_controls;
 
 /// A Rust type and what the code around it needs to know.
 #[derive(Debug, Clone, PartialEq)]
@@ -1209,7 +1210,7 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
                 module,
                 format!(
                     "/// Class attributes of `{}`.\nimpl{generics} {rust_name}{generics} {{\n{}\n}}\n",
-                    class.name,
+                    escape_controls(&class.name),
                     consts.join("\n")
                 ),
             );
@@ -1914,7 +1915,8 @@ fn enum_code(name: &str, e: &ir::EnumDecl, variants: &[String]) -> String {
     // (`.value()`), not by declaration.
     let mut code = format!(
         "/// `class {}({})`: the members in declaration order.\n#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]\npub enum {name} {{\n",
-        e.name, e.base
+        escape_controls(&e.name),
+        escape_controls(&e.base)
     );
     for v in variants {
         code.push_str(&format!("    {v},\n"));
@@ -2079,7 +2081,8 @@ fn tagged_code(
     let tag_fn = names::snake(tag);
     let tag_ty = tag_enum.unwrap_or("&'static str");
     code.push_str(&format!(
-        "    /// `.{tag}` of the TypeScript value.\n    pub fn {tag_fn}(&self) -> {tag_ty} {{\n        match self {{\n"
+        "    /// `.{}` of the TypeScript value.\n    pub fn {tag_fn}(&self) -> {tag_ty} {{\n        match self {{\n",
+        escape_controls(tag)
     ));
     for (variant, value, _) in variants {
         let result = match tag_enum {
@@ -2107,7 +2110,7 @@ fn tagged_code(
                 .collect();
             code.push_str(&format!(
                 "\n    /// `.{}` (every variant has it).\n    pub fn {}(&self) -> {} {{\n        match self {{\n            {} => {}.clone(),\n        }}\n    }}\n",
-                field.ts_name,
+                escape_controls(&field.ts_name),
                 field.rust_name,
                 field.ty.owned(),
                 arms.join("\n            | "),

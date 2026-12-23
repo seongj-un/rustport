@@ -24,6 +24,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use crate::ir::{self, Item, Program, Type};
+use crate::text::escape_controls;
 
 mod c_rules;
 mod go_rules;
@@ -440,6 +441,12 @@ pub fn go_uncomputed_package_variables(program: &Program) -> Vec<crate::ir::Unsu
 pub use go_rules::UNCOMPUTED_PACKAGE_VARIABLE;
 pub use mode_caps::{ModeCaps, REQUESTABLE_BITS, mode_caps};
 
+/// The notes, a line each whatever the names, types and excerpts of the
+/// source in them hold (issue #136): they are printed one to a line.
+fn one_line_each(notes: Vec<String>) -> Vec<String> {
+    notes.iter().map(|note| escape_controls(note)).collect()
+}
+
 /// Builds the skeleton of `program`; the crate and binary are `package`.
 pub fn generate(program: &Program, package: &str) -> Skeleton {
     if program.lang == "c" {
@@ -526,7 +533,7 @@ pub fn generate(program: &Program, package: &str) -> Skeleton {
         package: package.to_string(),
         modules,
         slots: builder.slots,
-        notes: builder.notes,
+        notes: one_line_each(builder.notes),
         thrown,
         impl_generics: builder.impl_generics,
         python,
@@ -677,8 +684,9 @@ pub fn shared_state_name(ts_name: &str) -> String {
 /// `fn_name`) holding a `ty`.
 fn shared_state_decl(ts_name: &str, fn_name: &str, ty: &str) -> String {
     let state = shared_state_name(ts_name);
+    let shown = escape_controls(ts_name);
     format!(
-        "thread_local! {{\n    /// `{ts_name}`, which functions change. Read it with `{state}.with_borrow(|v| ...)`, change it with `{state}.with_borrow_mut(|v| ...)`.\n    pub static {state}: std::cell::RefCell<{ty}> = std::cell::RefCell::new({fn_name}());\n}}"
+        "thread_local! {{\n    /// `{shown}`, which functions change. Read it with `{state}.with_borrow(|v| ...)`, change it with `{state}.with_borrow_mut(|v| ...)`.\n    pub static {state}: std::cell::RefCell<{ty}> = std::cell::RefCell::new({fn_name}());\n}}"
     )
 }
 
@@ -860,7 +868,7 @@ impl Gen<'_> {
         let runtime = if self.python { "py" } else { "js" };
         let mut header = format!(
             "//! Converted from `{}` by rustport.\n\nuse std::rc::Rc;\n\nuse indexmap::{{IndexMap, IndexSet}};\n\nuse crate::{runtime};\nuse crate::thrown::Exception;\n",
-            module.file
+            escape_controls(&module.file)
         );
         for import in &module.imports {
             let Some(dep) = &import.file else { continue };
@@ -2218,7 +2226,8 @@ impl Skeleton {
             let _ = writeln!(
                 out,
                 "// ===== src/{}.rs (from {}) =====",
-                module.name, module.ts_file
+                module.name,
+                escape_controls(&module.ts_file)
             );
             out.push_str(&module.header);
             for slot in self.module_slots(&module.name) {
@@ -2248,7 +2257,8 @@ impl Skeleton {
                         let _ = writeln!(
                             out,
                             "{place}/* {} ({lang} `{}`): signature not written yet */{close}",
-                            slot.name, slot.ts_name
+                            slot.name,
+                            escape_controls(&slot.ts_name)
                         );
                     }
                 }

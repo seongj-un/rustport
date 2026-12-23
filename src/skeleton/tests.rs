@@ -792,6 +792,403 @@ fn python_rule_helpers() {
     );
 }
 
+/// A source name that would write a line of its own into the generated
+/// Rust if `end` ended the comment it is shown in (issue #136).
+fn ir_line_writer(base: &str, end: &str) -> String {
+    format!("{base}{end}pub const INJECTED: u8 = 7;{end}//")
+}
+
+fn ir_const(name: &str, line: usize, ty: serde_json::Value, more: &str) -> serde_json::Value {
+    let mut c = serde_json::json!({"item": "const", "name": name, "exported": true, "ty": ty,
+        "literal": null, "snippet": ir_snippet(line)});
+    let more: serde_json::Map<String, serde_json::Value> = serde_json::from_str(more).unwrap();
+    c.as_object_mut().unwrap().extend(more);
+    c
+}
+
+fn ir_class(name: &str, line: usize, fields: Vec<serde_json::Value>) -> serde_json::Value {
+    serde_json::json!({"item": "class", "name": name, "exported": true, "type_params": [],
+        "extends": null, "error_chain": [], "fields": fields, "constructor": null, "methods": [],
+        "snippet": ir_snippet(line)})
+}
+
+/// A program of `lang` that puts a name, a file name or a type's text of
+/// the source in every comment and note the skeleton writes, each made by
+/// [`ir_line_writer`] with `end`.
+fn ir_line_writers(lang: &str, end: &str) -> Program {
+    let name = |base: &str| ir_line_writer(base, end);
+    let string = || serde_json::json!({"kind": "string"});
+    let other = || serde_json::json!({"kind": "other", "text": name("Odd")});
+    let class_field = |base: &str, ty: serde_json::Value, is_static: bool, init: &str| {
+        serde_json::json!({"name": name(base), "ty": ty, "optional": false, "readonly": false,
+            "is_static": is_static, "private": false, "initializer": init})
+    };
+    let (extension, items) = match lang {
+        "typescript" => {
+            let variant = |value: &str, own: &str| {
+                ir_object(vec![
+                    ir_field(&name("kind"), ir_literal(value)),
+                    ir_field(&name("shared"), string()),
+                    ir_field(own, string()),
+                ])
+            };
+            let union = serde_json::json!({"kind": "union",
+                "types": [variant(&name("in"), "left"), variant("out", "right")]});
+            let items = vec![
+                ir_alias("Move", 1, union),
+                ir_interface("Bad", 2, vec![ir_field(&name("odd"), other())]),
+                ir_const(&name("seen"), 3, string(), r#"{"mutated": true}"#),
+                ir_const(&name("marks"), 4, other(), r#"{"mutated": true}"#),
+                ir_function(&name("run"), 5, other()),
+            ];
+            (".ts", items)
+        }
+        "python" => {
+            let mut raised = ir_class(&name("Failed"), 3, Vec::new());
+            raised["error_chain"] = serde_json::json!([name("Failed"), "Exception"]);
+            raised["extends"] = serde_json::json!({"kind": "error"});
+            let items = vec![
+                ir_class(
+                    &name("Rate"),
+                    1,
+                    vec![
+                        class_field("unit", string(), true, "\"EUR\""),
+                        class_field("size", serde_json::json!({"kind": "int"}), false, "0"),
+                    ],
+                ),
+                serde_json::json!({"item": "enum", "name": name("Color"), "exported": true,
+                    "base": "Enum", "snippet": ir_snippet(2),
+                    "members": [{"name": name("RED"), "value": name("red"), "source": "'red'"}]}),
+                raised,
+                ir_const(&name("seen"), 4, string(), r#"{"mutated": true}"#),
+                ir_function(&name("run"), 5, other()),
+            ];
+            (".py", items)
+        }
+        "c" => {
+            let int =
+                || serde_json::json!({"kind": "c_int", "bits": 32, "signed": true, "name": "int"});
+            let pointer =
+                serde_json::json!({"kind": "c_pointer", "target": int(), "const_target": false});
+            let items = vec![
+                ir_interface(&name("point"), 1, vec![ir_field(&name("x"), int())]),
+                ir_interface(&name("node"), 2, vec![ir_field(&name("next"), pointer)]),
+                serde_json::json!({"item": "enum", "name": name("color"), "exported": true,
+                    "base": "enum", "snippet": ir_snippet(3),
+                    "members": [{"name": name("RED"), "value": 0, "source": "0"}]}),
+                ir_alias(&name("count"), 4, int()),
+                ir_alias(&name("strange"), 5, other()),
+                ir_const(&name("LIMIT"), 6, int(), r#"{"literal": 5}"#),
+                ir_const(&name("total"), 7, int(), r#"{"mutated": true}"#),
+                ir_function(&name("run"), 8, other()),
+            ];
+            (".c", items)
+        }
+        "go" => {
+            let int =
+                || serde_json::json!({"kind": "go_int", "bits": 64, "signed": true, "name": "int"});
+            let mut named = ir_alias(&name("Level"), 3, int());
+            named["defined"] = true.into();
+            let mut asks = ir_interface(&name("Shower"), 4, Vec::new());
+            let mut show = ir_function("Show", 4, int());
+            show.as_object_mut().unwrap().remove("item");
+            asks["methods"] = serde_json::json!([{"function": show, "is_static": false,
+                "private": false, "mutates_this": false}]);
+            let items = vec![
+                ir_class(&name("Point"), 1, vec![class_field("X", int(), false, "")]),
+                ir_alias(&name("Count"), 2, int()),
+                named,
+                asks,
+                ir_class(
+                    &name("Node"),
+                    5,
+                    vec![class_field("Odd", other(), false, "")],
+                ),
+                ir_const(&name("limit"), 6, int(), r#"{"literal": 5}"#),
+                ir_const(
+                    &name("verbose"),
+                    7,
+                    int(),
+                    r#"{"variable": true, "flag_target": true}"#,
+                ),
+                ir_const(
+                    &name("ready"),
+                    8,
+                    int(),
+                    r#"{"variable": true, "init_order": 0}"#,
+                ),
+                ir_const(
+                    &name("total"),
+                    9,
+                    int(),
+                    r#"{"variable": true, "init_order": 1, "mutated": true}"#,
+                ),
+                ir_function(&name("Run"), 10, other()),
+            ];
+            (".go", items)
+        }
+        _ => unreachable!(),
+    };
+    let file = format!("{}{extension}", name("lines"));
+    let mut module = serde_json::json!({"file": file, "statements": [], "items": items,
+        "imports": [{"from": name("./gone"), "file": file,
+            "names": [{"name": "default", "alias": "gone", "type_only": false},
+                      {"name": name("lost"), "alias": "lost", "type_only": false}]}]});
+    if lang == "go" {
+        module["imports"] = serde_json::json!([]);
+        module["package"] = serde_json::json!({"dir": ".", "name": "lines", "path": name("lines")});
+    }
+    serde_json::from_value(serde_json::json!({
+        "schema_version": 2, "lang": lang, "frontend": lang, "modules": [module],
+        "unsupported": [{"file": file, "line": 9, "column": 1, "construct": name("label"),
+            "excerpt": name("again:")}]
+    }))
+    .unwrap()
+}
+
+/// The files the skeleton writes from the source, without the runtime, and
+/// after them the outline of the prompts.
+fn files_of_the_rules(s: &Skeleton) -> BTreeMap<String, String> {
+    let mut files = s.render_alone().files;
+    for (path, _) in s.runtime().files() {
+        files.remove(path);
+    }
+    files.insert("the outline".into(), s.outline(&Filled::default()));
+    files
+}
+
+/// Issue #136: a name with a newline ended the `///` it was shown in, and
+/// the rest of it was code of the crate. Whatever ends or turns a line in a
+/// name comes out as its visible escape: with each such character, the
+/// crate, the outline of the prompts and the notes are what the same
+/// program with a space in its place gives, but for the escape. No rule
+/// writes the character anywhere else. `comments` are the starts of the
+/// module's comments that show a name, with `@` for what
+/// [`ir_line_writer`] adds to it.
+fn names_stay_on_their_line(lang: &str, comments: &[&str], notes: usize) {
+    let plain = generate(&ir_line_writers(lang, " "), "demo");
+    let plain_files = files_of_the_rules(&plain);
+    let injected = " pub const INJECTED: u8 = 7; //";
+    let shown: Vec<String> = plain_files[&format!("src/{}.rs", plain.modules[0].name)]
+        .lines()
+        .map(str::trim_start)
+        .filter(|l| l.starts_with("//") && l.contains(injected))
+        .map(|l| l.replace(injected, "@"))
+        .collect();
+    assert!(
+        shown.len() == comments.len() && shown.iter().zip(comments).all(|(l, c)| l.starts_with(c)),
+        "{shown:#?}"
+    );
+    assert_eq!(plain.notes.len(), notes, "{:#?}", plain.notes);
+    for (end, escape) in [
+        ("\n", "\\n"),
+        ("\r", "\\r"),
+        ("\r\n", "\\r\\n"),
+        ("\u{1b}", "\\u{1b}"),
+        ("\u{85}", "\\u{85}"),
+        ("\u{2028}", "\\u{2028}"),
+        ("\u{2029}", "\\u{2029}"),
+        ("\u{202a}", "\\u{202a}"),
+        ("\u{202e}", "\\u{202e}"),
+        ("\u{2066}", "\\u{2066}"),
+        ("\u{2069}", "\\u{2069}"),
+    ] {
+        let s = generate(&ir_line_writers(lang, end), "demo");
+        for (path, text) in files_of_the_rules(&s) {
+            assert!(
+                !path.ends_with(".rs") || !idents(&text).contains("INJECTED"),
+                "{escape} {path}\n{text}"
+            );
+            assert_eq!(
+                text.replace(escape, " "),
+                plain_files[&path],
+                "{escape} {path}"
+            );
+        }
+        let shown: Vec<String> = s.notes.iter().map(|n| n.replace(escape, " ")).collect();
+        assert_eq!(shown, plain.notes, "{escape}");
+    }
+}
+
+#[test]
+fn typescript_names_stay_on_their_line() {
+    names_stay_on_their_line(
+        "typescript",
+        &[
+            "//! Converted from `lines@.ts` by rustport.",
+            "/// `seen@`, which functions change.",
+            "/// `.kind@` of the TypeScript value.",
+            "/// `.shared@` (every variant has it).",
+            "/// `marks@`, which functions change.",
+        ],
+        6,
+    );
+}
+
+#[test]
+fn python_names_stay_on_their_line() {
+    names_stay_on_their_line(
+        "python",
+        &[
+            "//! Converted from `lines@.py` by rustport.",
+            "/// `seen@`, which functions change.",
+            "/// Class attributes of `Rate@`.",
+            "/// `class Color@(Enum)`: the members in declaration order.",
+        ],
+        4,
+    );
+}
+
+#[test]
+fn c_names_stay_on_their_line() {
+    names_stay_on_their_line(
+        "c",
+        &[
+            "//! Converted from C `lines@.c` by rustport.",
+            "/// C `struct point@`.",
+            "// C `struct node@` (Rust `NodePubConstInjectedU87`) is written",
+            "/// C `enum color@`.",
+            "/// C `RED@`.",
+            "/// C `typedef count@`.",
+            "// C `typedef strange@` (Rust `StrangePubConstInjectedU87`) is written",
+            "/// C `LIMIT@`.",
+            "/// `total@`, which functions change.",
+        ],
+        4,
+    );
+}
+
+#[test]
+fn go_names_stay_on_their_line() {
+    names_stay_on_their_line(
+        "go",
+        &[
+            "//! Converted from Go package `lines@` (lines@.go) by rustport.",
+            "/// Go `type Point@ struct` (lines@.go).",
+            "/// Go `type Count@ = ...`.",
+            "/// Go `type Level@ ...` (lines@.go): a type of its own",
+            "/// Go `type Shower@ interface`.",
+            "// Go `type Node@` (Rust `NodePubConstInjectedU87`) is written",
+            "/// Go `const limit@`.",
+            "/// Go `var verbose@`, the destination of a `flag.*Var(&verbose@, ..)`",
+            "/// Go `var ready@`: computed once",
+            "/// `total@`, which functions change.",
+        ],
+        3,
+    );
+}
+
+/// The identifiers of Rust code, without its comments and strings.
+fn idents(code: &str) -> BTreeSet<String> {
+    fn walk(tokens: proc_macro2::TokenStream, out: &mut BTreeSet<String>) {
+        for token in tokens {
+            match token {
+                proc_macro2::TokenTree::Group(g) => walk(g.stream(), out),
+                proc_macro2::TokenTree::Ident(i) => {
+                    out.insert(i.to_string());
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut out = BTreeSet::new();
+    let tokens = code.parse().unwrap_or_else(|e| panic!("{e}\n{code}"));
+    walk(tokens, &mut out);
+    out
+}
+
+/// The union of issue #136, whose discriminant and common field hold a
+/// newline: the accessors and their comments, line for line, and the crate
+/// builds. A name in Hangul stays as it is written.
+#[test]
+fn a_discriminant_with_a_newline_stays_in_its_comment() {
+    let union = |tag: &str, shared: &str| {
+        let variant = |value: &str| {
+            ir_object(vec![
+                ir_field(tag, ir_literal(value)),
+                ir_field(shared, serde_json::json!({"kind": "number"})),
+            ])
+        };
+        let types = serde_json::json!({"kind": "union", "types": [variant("a"), variant("b")]});
+        generate(
+            &ir_program("typescript", "a.ts", vec![ir_alias("U", 1, types)]),
+            "demo",
+        )
+    };
+    let accessors = |s: &Skeleton| {
+        let header = &s.modules[0].header;
+        let from = header
+            .find("impl U {")
+            .unwrap_or_else(|| panic!("{header}"));
+        header[from..].trim_end().to_string()
+    };
+    let injected = union(
+        "kind\n    pub const INJECTED: u8 = 7;\n    //",
+        "n\r\u{1b}[2K\u{2028}\u{202e}",
+    );
+    assert_eq!(
+        accessors(&injected),
+        "impl U {
+    /// `.kind\\n    pub const INJECTED: u8 = 7;\\n    //` of the TypeScript value.
+    pub fn kind_pub_const_injected_u8_7(&self) -> &'static str {
+        match self {
+            U::A { .. } => \"a\",
+            U::B { .. } => \"b\",
+        }
+    }
+
+    /// `.n\\r\\u{1b}[2K\\u{2028}\\u{202e}` (every variant has it).
+    pub fn n_2_k(&self) -> f64 {
+        match self {
+            U::A { n_2_k, .. }
+            | U::B { n_2_k, .. } => n_2_k.clone(),
+        }
+    }
+}"
+    );
+    let (passed, report) = cargo_check(&injected);
+    assert!(passed, "{report}");
+    assert_eq!(
+        accessors(&union("종류", "개수")),
+        "impl U {
+    /// `.종류` of the TypeScript value.
+    pub fn 종류(&self) -> &'static str {
+        match self {
+            U::A { .. } => \"a\",
+            U::B { .. } => \"b\",
+        }
+    }
+
+    /// `.개수` (every variant has it).
+    pub fn 개수(&self) -> f64 {
+        match self {
+            U::A { 개수, .. }
+            | U::B { 개수, .. } => 개수.clone(),
+        }
+    }
+}"
+    );
+}
+
+/// A lifted cap names the case and the path the original wrote, which may
+/// hold a newline (issue #136): one line, and the path as it was escaped.
+#[test]
+fn the_note_of_a_lifted_cap_is_one_line() {
+    let mut s = generate(&ir_program("typescript", "a.ts", Vec::new()), "demo");
+    let made = [(
+        "first\u{1b}[1A".to_string(),
+        "out/a\n  참고  b\u{2029}.txt".to_string(),
+        0o644,
+    )];
+    s.widen_mode_caps(&made);
+    assert_eq!(
+        s.mode_caps_widened,
+        [
+            "케이스 first\\u{1b}[1A에서 원본이 out/a\\n  참고  b\\u{2029}.txt에 요청한 권한 0644가 규칙이 계산한 파일 권한 상한 0000보다 넓어 파일에는 상한을 두지 않습니다(issue #72)"
+        ]
+    );
+}
+
 /// TypeScript method names go through `names::value` like the other value
 /// names, so a method `fs` or `rtMkdir` cannot read as the module or a
 /// runtime write function.

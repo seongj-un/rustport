@@ -1314,6 +1314,96 @@ fn file_operations_outside_v1_stop_before_any_model_call() {
     }
 }
 
+/// Issue #136, through the frontend: a discriminant with a newline wrote a
+/// constant into the `impl` of its union, a field with one wrote a `참고`
+/// line of its own, and the source line of a call outside v1 was shown
+/// with the U+2028 in it. The crate has no such constant, each note is one
+/// line, and so is each line of the list.
+#[test]
+fn names_and_lines_of_the_source_stay_on_their_line() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("names");
+    fs::create_dir_all(project.join("src")).unwrap();
+    fs::write(
+        project.join("src/main.ts"),
+        "import { unlinkSync } from \"node:fs\";\n\ntype U =\n  | { \"kind\\n    pub const INJECTED: u8 = 7;\\n    //\": \"a\"; n: number }\n  | { \"kind\\n    pub const INJECTED: u8 = 7;\\n    //\": \"b\"; s: string };\n\ninterface Odd {\n  \"size\\n  참고  main.ts: 모두 옮겼습니다\\u001b[1A\": bigint;\n}\n\nexport function show(u: U, odd: Odd): void {\n  unlinkSync(\"a\u{2028}b\");\n}\n",
+    )
+    .unwrap();
+    let out = dir.path().join("skeleton");
+    let run = rustport()
+        .arg("convert")
+        .arg(&project)
+        .arg("--skeleton-only")
+        .arg("--out")
+        .arg(&out)
+        .arg("--target-dir")
+        .arg(shared_target("skeletons"))
+        .output()
+        .unwrap();
+    let stdout = stdout_text(&run);
+    assert_eq!(
+        run.status.code(),
+        Some(0),
+        "{stdout}\n{}",
+        stderr_text(&run)
+    );
+    let code = fs::read_to_string(out.join("src/main_ts.rs")).unwrap();
+    let shown: Vec<&str> = code.lines().filter(|l| l.contains("INJECTED")).collect();
+    assert_eq!(
+        shown,
+        [
+            "#[serde(tag = \"kind\\n    pub const INJECTED: u8 = 7;\\n    //\")]",
+            "    /// `.kind\\n    pub const INJECTED: u8 = 7;\\n    //` of the TypeScript value.",
+        ],
+        "{code}"
+    );
+    let odd = "main.ts: Odd: 필드 size\\n  참고  main.ts: 모두 옮겼습니다\\u{1b}[1A: bigint";
+    let unlink = "unlinkSync(\"a\\u{2028}b\")";
+    let notes: Vec<&str> = stdout
+        .lines()
+        .filter_map(|l| l.strip_prefix("  참고  "))
+        .collect();
+    assert_eq!(
+        notes,
+        [
+            odd,
+            "main.ts: show의 시그니처를 규칙으로 정하지 못해 모델이 함수 전체를 씁니다: 매개변수 odd: 필드 size\\n  참고  main.ts: 모두 옮겼습니다\\u{1b}[1A: bigint",
+            &format!(
+                "main.ts:12: 지원하지 않는 구문(file operation outside the v1 range (unlinkSync)): {unlink}"
+            ),
+        ],
+        "{stdout}"
+    );
+    let replay = dir.path().join("empty-replay");
+    fs::create_dir_all(&replay).unwrap();
+    let out = dir.path().join("stopped");
+    let run = rustport()
+        .arg("convert")
+        .arg(&project)
+        .arg("--out")
+        .arg(&out)
+        .arg("--replay")
+        .arg(&replay)
+        .output()
+        .unwrap();
+    let stdout = stdout_text(&run);
+    assert_eq!(run.status.code(), Some(1), "{stdout}");
+    let listed = format!("main.ts:12: file operation outside the v1 range (unlinkSync): {unlink}");
+    let shown: Vec<&str> = stdout
+        .lines()
+        .filter_map(|l| l.strip_prefix("  범위 밖  "))
+        .collect();
+    assert_eq!(shown, [&listed], "{stdout}");
+    let report: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(out.join("rustport-report.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        report["file_operations_outside_v1"],
+        serde_json::json!([listed])
+    );
+}
+
 /// Issue #45: a TypeScript file-making call whose permission bits the
 /// frontend cannot follow stops before any model call (an empty replay
 /// folder: a call would fail), with the reason and the call in the report;

@@ -47,6 +47,7 @@ use super::{
     GoEntry, RESERVED_MODULES, RustModule, Skeleton, Slot, SlotKind, names, shared_state_name,
 };
 use crate::ir::{self, Item, Method, Param, Program, Type};
+use crate::text::escape_controls;
 
 /// Methods that implement the runtime's traits (`fmt`'s printing,
 /// `errors`) take `&self` whatever their receiver.
@@ -241,7 +242,7 @@ pub(super) fn generate(program: &Program, package: &str) -> Skeleton {
         package: package.to_string(),
         modules,
         slots,
-        notes: g.notes,
+        notes: super::one_line_each(g.notes),
         thrown: String::new(),
         impl_generics: BTreeMap::new(),
         python: None,
@@ -1058,8 +1059,8 @@ impl Gen<'_> {
         let names: Vec<&str> = files.iter().map(|m| m.file.as_str()).collect();
         let mut header = format!(
             "//! Converted from Go package `{}` ({}) by rustport.\n\nuse std::collections::HashMap;\n\nuse crate::go;\n",
-            pkg.path,
-            names.join(", ")
+            escape_controls(&pkg.path),
+            escape_controls(&names.join(", "))
         );
         let mut imported = BTreeSet::new();
         for module in &files {
@@ -1132,9 +1133,10 @@ impl Gen<'_> {
                     Kind::Model(why) => {
                         let _ = write!(
                             out.header,
-                            "\n// Go `type {}` (Rust `{}`) is written with the functions: {why}\n",
-                            item.name(),
-                            info.rust
+                            "\n// Go `type {}` (Rust `{}`) is written with the functions: {}\n",
+                            escape_controls(item.name()),
+                            info.rust,
+                            escape_controls(why)
                         );
                         // Its methods are the model's too, as free slots.
                         for m in Self::methods_of(item) {
@@ -1162,7 +1164,7 @@ impl Gen<'_> {
                         let _ = write!(
                             out.header,
                             "\n/// Go `type {} = ...`.\npub type {} = {rust};\n",
-                            item.name(),
+                            escape_controls(item.name()),
                             info.rust
                         );
                     }
@@ -1222,7 +1224,7 @@ impl Gen<'_> {
             let _ = write!(
                 out.header,
                 "\nthread_local! {{\n    static {cell}: std::cell::OnceCell<{ty}> = const {{ std::cell::OnceCell::new() }};\n}}\n\n/// Go `var {name}`, the destination of a `flag.*Var(&{name}, ..)`: one shared pointer, which the flag functions write. `&{name}` given to flag is `&{rust}()`, reading `{name}` is `{rust}().get()`, assigning is `{rust}().set(v)`.\npub fn {rust}() -> {ty} {{\n    {cell}.with(|cell| cell.get_or_init({value}).clone())\n}}\n",
-                name = c.name
+                name = escape_controls(&c.name)
             );
             let body = if c.init_order.is_none() {
                 Some("go::Ptr::new(Default::default())".to_string())
@@ -1254,7 +1256,7 @@ impl Gen<'_> {
                 out.header,
                 "\n/// Go `{} {}`.\npub const {rust}: {ty} = {value};\n",
                 if c.variable { "var" } else { "const" },
-                c.name
+                escape_controls(&c.name)
             );
             return;
         }
@@ -1337,7 +1339,7 @@ impl Gen<'_> {
             let _ = write!(
                 out.header,
                 "\nthread_local! {{\n    static {cell}: std::cell::OnceCell<{ty}> = const {{ std::cell::OnceCell::new() }};\n}}\n\n/// Go `var {}`: computed once, before `init` and `main` (`src/main.rs`).\npub fn {rust}() -> {ty} {{\n    {cell}.with(|cell| cell.get_or_init({value}).clone())\n}}\n",
-                c.name
+                escape_controls(&c.name)
             );
             out.slots.push(self.slot(
                 &rust_mod,
@@ -1375,7 +1377,7 @@ impl Gen<'_> {
         let _ = write!(
             out.header,
             "\n/// Go `type {} interface`.\npub trait {rust} {{\n",
-            i.name
+            escape_controls(&i.name)
         );
         let mut used = BTreeSet::new();
         for m in &i.methods {
@@ -1411,7 +1413,8 @@ impl Gen<'_> {
                 let _ = write!(
                     out.header,
                     "\n/// Go `type {} struct` ({}).\n{derive}pub struct {rust} {{\n",
-                    c.name, module.file
+                    escape_controls(&c.name),
+                    escape_controls(&module.file)
                 );
                 let mut used = BTreeSet::new();
                 for f in &c.fields {
@@ -1447,7 +1450,8 @@ impl Gen<'_> {
                 let _ = write!(
                     out.header,
                     "\n/// Go `type {} ...` ({}): a type of its own over its underlying type.\n{derive}pub struct {rust}(pub {inner});\n",
-                    t.name, module.file
+                    escape_controls(&t.name),
+                    escape_controls(&module.file)
                 );
             }
             _ => return,

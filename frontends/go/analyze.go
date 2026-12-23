@@ -1071,6 +1071,12 @@ func (x *extractor) scan(p *pkg, f *file) {
 				}
 			}
 		case *ast.CallExpr:
+			if textOfBytes(p, n) {
+				x.lossy["string([]byte)"] = true
+			}
+			if se, ok := unparen(n.Fun).(*ast.SelectorExpr); ok && len(n.Args) == 1 && asciiByte(p, n.Args[0]) {
+				x.ascii[se] = true
+			}
 			if id, ok := unparen(n.Fun).(*ast.Ident); ok {
 				if b, ok := p.info.Uses[id].(*types.Builtin); ok {
 					switch b.Name() {
@@ -1084,6 +1090,37 @@ func (x *extractor) scan(p *pkg, f *file) {
 		}
 		return true
 	})
+}
+
+// textOfBytes: call converts bytes to a string type (`string(b)`).
+func textOfBytes(p *pkg, call *ast.CallExpr) bool {
+	to, ok := p.info.Types[call.Fun]
+	if !ok || !to.IsType() || len(call.Args) != 1 {
+		return false
+	}
+	if b, ok := to.Type.Underlying().(*types.Basic); !ok || b.Info()&types.IsString == 0 {
+		return false
+	}
+	from, ok := p.info.Types[call.Args[0]]
+	if !ok || from.Type == nil {
+		return false
+	}
+	s, ok := from.Type.Underlying().(*types.Slice)
+	if !ok {
+		return false
+	}
+	e, ok := s.Elem().Underlying().(*types.Basic)
+	return ok && e.Kind() == types.Uint8
+}
+
+// asciiByte: e is a constant below 0x80 (`' '`), a character by itself.
+func asciiByte(p *pkg, e ast.Expr) bool {
+	tv, ok := p.info.Types[e]
+	if !ok || tv.Value == nil || tv.Value.Kind() != constant.Int {
+		return false
+	}
+	c, exact := constant.Int64Val(tv.Value)
+	return exact && 0 <= c && c < 0x80
 }
 
 // stdUse checks one `pkg.Name` or `value.Method` against the runtime.
@@ -1134,6 +1171,10 @@ func (x *extractor) stdUse(p *pkg, f *file, se *ast.SelectorExpr) {
 	case fileOutside[key]:
 		once(fileOperationOutside + " (" + short + ")")
 	case supportedSet[key]:
+		// The call is visited before what it calls (x.ascii).
+		if lossyText[key] && !(key == "strings.Builder.WriteByte" && x.ascii[se]) {
+			x.lossy[key] = true
+		}
 		if _, maker := fileMakers[key]; maker && !x.calledHere(p, f, se) {
 			once(fileOperationOutside + " (" + short + " as a value)")
 		}
