@@ -18,6 +18,10 @@ use super::names;
 use crate::ir::{self, Item, Program, Type};
 use crate::text::escape_controls;
 
+mod circles;
+#[cfg(test)]
+pub(super) use circles::OWNED_NOTE;
+
 /// A Rust type and what the code around it needs to know.
 #[derive(Debug, Clone, PartialEq)]
 pub enum RTy {
@@ -28,11 +32,16 @@ pub enum RTy {
     Vec(Box<RTy>),
     /// `skip`: absent rather than `null` in JSON (`undefined`).
     Option(Box<RTy>, bool),
+    /// `Box<T>`: a field that would otherwise hold its own type by value
+    /// ([`Types::close_circles`]).
+    Boxed(Box<RTy>),
     Map(Box<RTy>, Box<RTy>),
     Set(Box<RTy>),
     Tuple(Vec<RTy>),
     Named {
         path: String,
+        /// The type arguments, which `path` has as text.
+        args: Vec<RTy>,
         copy: bool,
         plain: bool,
         hashable: bool,
@@ -84,6 +93,7 @@ impl RTy {
             RTy::Unit => "()".into(),
             RTy::Vec(t) => format!("Vec<{}>", t.owned()),
             RTy::Option(t, _) => format!("Option<{}>", t.owned()),
+            RTy::Boxed(t) => format!("Box<{}>", t.owned()),
             RTy::Map(k, v) => format!("IndexMap<{}, {}>", k.owned(), v.owned()),
             RTy::Set(t) => format!("IndexSet<{}>", t.owned()),
             RTy::Tuple(ts) => tuple(ts.iter().map(RTy::owned)),
@@ -107,6 +117,7 @@ impl RTy {
             RTy::Str if !mutated => "&str".into(),
             RTy::Vec(t) if !mutated => format!("&[{}]", t.owned()),
             RTy::Option(t, _) => format!("Option<{}>", t.param(mutated)),
+            RTy::Boxed(t) => t.param(mutated),
             RTy::Fn(args, ret) => format!("&dyn Fn({}){}", args.join(", "), arrow(ret)),
             other if mutated => format!("&mut {}", other.owned()),
             other => format!("&{}", other.owned()),
@@ -134,8 +145,9 @@ impl RTy {
     pub fn is_plain(&self) -> bool {
         match self {
             RTy::Fn(..) | RTy::Regex | RTy::Exception | RTy::DefaultDict(..) => false,
-            RTy::Named { plain, .. } | RTy::Runtime { plain, .. } => *plain,
-            RTy::Vec(t) | RTy::Set(t) | RTy::Option(t, _) => t.is_plain(),
+            RTy::Named { plain, args, .. } => *plain && args.iter().all(RTy::is_plain),
+            RTy::Runtime { plain, .. } => *plain,
+            RTy::Vec(t) | RTy::Set(t) | RTy::Option(t, _) | RTy::Boxed(t) => t.is_plain(),
             RTy::Map(k, v) | RTy::Counter(k, v) => k.is_plain() && v.is_plain(),
             RTy::Tuple(ts) => ts.iter().all(RTy::is_plain),
             _ => true,
@@ -225,6 +237,93 @@ pub struct FieldCode {
     pub skip: bool,
 }
 
+/// A declaration of a module's header, printed by [`Decl::code`] once
+/// every type is declared: which fields hold their own type, and what a
+/// type on such a circle can derive, is known only then
+/// ([`Types::close_circles`]).
+pub struct Decl {
+    /// The Rust name; empty for code that declares no type.
+    name: String,
+    type_params: Vec<String>,
+    /// Debug, PartialEq and Serialize are derived.
+    plain: bool,
+    body: DeclBody,
+}
+
+enum DeclBody {
+    /// Code that nothing found later changes.
+    Text(String),
+    /// `pub type`.
+    Alias(RTy),
+    /// An alias that names itself: a struct around its type.
+    Wrapper {
+        /// The name in the program.
+        of: String,
+        ty: RTy,
+    },
+    Struct {
+        fields: Vec<FieldCode>,
+        /// See [`struct_code`].
+        sequence: bool,
+        /// A variant of `Exception` holds it.
+        error: bool,
+    },
+    Tagged {
+        tag: String,
+        variants: Vec<(String, String, Vec<FieldCode>)>,
+        tag_enum: Option<String>,
+    },
+}
+
+impl Decl {
+    /// The Rust code; `python`: the program is Python.
+    pub fn code(&self, python: bool) -> String {
+        let generics = generics(&self.type_params);
+        match &self.body {
+            DeclBody::Text(code) => code.clone(),
+            DeclBody::Alias(target) => {
+                format!("pub type {}{generics} = {};\n", self.name, target.owned())
+            }
+            DeclBody::Wrapper { of, ty } => {
+                wrapper_code(&self.name, &generics, of, ty, self.plain, python)
+            }
+            DeclBody::Struct {
+                fields,
+                sequence,
+                error,
+            } => struct_code(
+                &self.name,
+                &generics,
+                fields,
+                self.plain,
+                python || *error,
+                *sequence,
+            ),
+            DeclBody::Tagged {
+                tag,
+                variants,
+                tag_enum,
+            } => tagged_code(
+                &self.name,
+                &generics,
+                tag,
+                variants,
+                self.plain,
+                tag_enum.as_deref(),
+            ),
+        }
+    }
+}
+
+/// `<K, V>`, or nothing without type parameters.
+fn generics(params: &[String]) -> String {
+    if params.is_empty() {
+        String::new()
+    } else {
+        format!("<{}>", params.join(", "))
+    }
+}
+
 pub struct Types<'p> {
     program: &'p Program,
     /// [`Program::items_by_name`].
@@ -232,6 +331,10 @@ pub struct Types<'p> {
     /// Where the chain of aliases an alias starts ends, by (file, name):
     /// filled by [`Pass::alias_end`], one walk for a whole chain.
     alias_ends: BTreeMap<(&'p str, &'p str), AliasEnd<'p>>,
+    /// The aliases, by (file, name), whose type names the alias again
+    /// with no struct or enum in between
+    /// ([`circles::aliases_of_themselves`]).
+    of_themselves: BTreeSet<(&'p str, &'p str)>,
     /// The program is Python (`py::` runtime types, `int` as `i64`).
     pub python: bool,
     /// TypeScript file to Rust module.
@@ -239,11 +342,12 @@ pub struct Types<'p> {
     /// (file, TypeScript name) of every interface, class and type alias.
     pub declared: BTreeMap<(String, String), Declared>,
     /// Type declarations to print, per Rust module, in creation order.
-    pub decls: BTreeMap<String, Vec<String>>,
+    pub decls: BTreeMap<String, Vec<Decl>>,
     /// Rust type names in use, per module.
     taken: BTreeSet<(String, String)>,
-    /// Anonymous object and union types already declared: key to path.
-    anon: BTreeMap<String, RTy>,
+    /// Anonymous object and union types already declared: module and key
+    /// to path.
+    anon: BTreeMap<(String, String), RTy>,
     /// What they and the refused ones took of [`UNNAMED_BYTES`].
     unnamed_bytes: usize,
     /// Error classes: (module, Rust name), in program order.
@@ -253,6 +357,12 @@ pub struct Types<'p> {
     /// Python classes that extend a runtime class: (module, Rust name) to
     /// the runtime type in their `base` field.
     pub runtime_bases: BTreeMap<(String, String), RTy>,
+    /// The types that hold themselves and the fields that got a `Box` for
+    /// it, one line per circle, for the notes.
+    pub boxed: Vec<String>,
+    /// How many types the deepest value has inside each other
+    /// ([`circles::Held::depth`]).
+    pub depth: usize,
 }
 
 /// A class field for constructors the rules write: the Rust name, the
@@ -364,6 +474,7 @@ impl<'p> Types<'p> {
             program,
             items: program.items_by_name(),
             alias_ends: BTreeMap::new(),
+            of_themselves: circles::aliases_of_themselves(program),
             python: program.lang == "python",
             modules,
             declared: BTreeMap::new(),
@@ -374,6 +485,8 @@ impl<'p> Types<'p> {
             error_classes: Vec::new(),
             class_fields: BTreeMap::new(),
             runtime_bases: BTreeMap::new(),
+            boxed: Vec::new(),
+            depth: 0,
         };
         for module in &program.modules {
             let rust_mod = types.modules[&module.file].clone();
@@ -409,7 +522,18 @@ impl<'p> Types<'p> {
         name
     }
 
-    /// Declares every interface, class and alias (in program order).
+    /// The names of the module's aliases that became a struct around their
+    /// type.
+    pub fn wrappers(&self, module: &str) -> BTreeSet<String> {
+        (self.decls.get(module).into_iter().flatten())
+            .filter(|decl| matches!(decl.body, DeclBody::Wrapper { .. }))
+            .map(|decl| decl.name.clone())
+            .collect()
+    }
+
+    /// Declares every interface, class and alias (in program order), then
+    /// puts a `Box` where one would hold itself by value
+    /// ([`Types::close_circles`]).
     pub fn declare_all(&mut self) {
         let mut ordered = Vec::new();
         for module in &self.program.modules {
@@ -422,6 +546,7 @@ impl<'p> Types<'p> {
         for key in ordered {
             let _ = self.resolve(&key.0, &key.1);
         }
+        self.close_circles();
     }
 
     /// The Rust type of a declared item, declaring it on first use.
@@ -656,6 +781,7 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
         // an ordinary struct until the declaration is done.
         let provisional = RTy::Named {
             path: declared.name.clone(),
+            args: Vec::new(),
             copy: false,
             plain: true,
             hashable: false,
@@ -705,20 +831,31 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
         entry.result = Some(result);
     }
 
-    fn push_decl(&self, module: &str, code: String) {
+    /// Adds a declaration to the header of `module`.
+    fn push_decl(
+        &self,
+        module: &str,
+        name: &str,
+        type_params: &[String],
+        plain: bool,
+        body: DeclBody,
+    ) {
         self.t()
             .decls
             .entry(module.to_string())
             .or_default()
-            .push(code);
+            .push(Decl {
+                name: name.to_string(),
+                type_params: type_params.to_vec(),
+                plain,
+                body,
+            });
     }
 
-    fn generics(params: &[String]) -> String {
-        if params.is_empty() {
-            String::new()
-        } else {
-            format!("<{}>", params.join(", "))
-        }
+    /// Adds code that is on no circle: an enum without data, the `impl`
+    /// blocks of a class.
+    fn push_text(&self, module: &str, code: String) {
+        self.push_decl(module, "", &[], true, DeclBody::Text(code));
     }
 
     async fn declare_alias(
@@ -728,16 +865,17 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
         alias: &'c ir::TypeAlias,
         file: &str,
     ) -> (DeclKind, Result<RTy, String>) {
-        let generics = Self::generics(&alias.type_params);
+        let generics = generics(&alias.type_params);
         let path = format!("{rust_name}{generics}");
         // A union of string literals is an enum.
         if let Some(values) = string_literals(&alias.ty) {
             let code = literal_enum_code(rust_name, &values, self.python);
-            self.push_decl(module, code);
+            self.push_text(module, code);
             return (
                 DeclKind::LiteralEnum(values),
                 Ok(RTy::Named {
                     path,
+                    args: Vec::new(),
                     copy: true,
                     plain: true,
                     hashable: true,
@@ -770,7 +908,7 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
             match self.union_members(types) {
                 Ok(Some(members)) => {
                     let r = self
-                        .declare_tagged(module, rust_name, &generics, members, file)
+                        .declare_tagged(module, rust_name, &alias.type_params, members, file)
                         .await;
                     return (DeclKind::Tagged, r);
                 }
@@ -786,29 +924,49 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
                 refused("자기 자신을 담는 별칭".to_string())
             }
             Ok(target) => {
-                self.push_decl(module, format!("pub type {path} = {};\n", target.owned()));
+                let plain = target.is_plain();
+                let params = &alias.type_params;
+                let key = (file, alias.name.as_str());
+                if self.t().of_themselves.contains(&key) {
+                    let body = DeclBody::Wrapper {
+                        of: alias.name.clone(),
+                        ty: target,
+                    };
+                    self.push_decl(module, rust_name, params, plain, body);
+                    let wrapper = RTy::Named {
+                        path,
+                        args: Vec::new(),
+                        copy: false,
+                        plain,
+                        hashable: false,
+                        class: false,
+                    };
+                    return (DeclKind::Struct, Ok(wrapper));
+                }
                 let named = match &target {
                     RTy::Named {
                         copy,
-                        plain,
                         hashable,
                         class,
                         ..
                     } => RTy::Named {
                         path,
+                        args: Vec::new(),
                         copy: *copy,
-                        plain: *plain,
+                        plain,
                         hashable: *hashable,
                         class: *class,
                     },
                     other => RTy::Named {
                         path,
+                        args: Vec::new(),
                         copy: other.is_copy(),
-                        plain: other.is_plain(),
+                        plain,
                         hashable: other.is_hashable(),
                         class: false,
                     },
                 };
+                self.push_decl(module, rust_name, params, plain, DeclBody::Alias(target));
                 (DeclKind::Alias, Ok(named))
             }
             Err(reason) => refused(reason),
@@ -1046,15 +1204,18 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
         fields: Vec<FlatField<'c>>,
         file: &str,
     ) -> Result<RTy, String> {
-        let generics = Self::generics(type_params);
+        let generics = generics(type_params);
         let fields = self.fields_code(&fields, file, module, rust_name).await?;
         let plain = fields.iter().all(|f| f.ty.is_plain());
-        self.push_decl(
-            module,
-            struct_code(rust_name, &generics, &fields, plain, self.python, false),
-        );
+        let body = DeclBody::Struct {
+            fields,
+            sequence: false,
+            error: false,
+        };
+        self.push_decl(module, rust_name, type_params, plain, body);
         Ok(RTy::Named {
             path: format!("{rust_name}{generics}"),
+            args: Vec::new(),
             copy: false,
             plain,
             hashable: false,
@@ -1066,7 +1227,7 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
         &self,
         module: &str,
         rust_name: &str,
-        generics: &str,
+        type_params: &[String],
         (tag, members): TaggedMembers<'c>,
         file: &str,
     ) -> Result<RTy, String> {
@@ -1089,17 +1250,15 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
         // The tag's type: a declared string-literal enum with exactly these
         // values, else a string.
         let tag_enum = self.literal_enum_with(&all_values, module);
-        let code = tagged_code(
-            rust_name,
-            generics,
-            &tag,
-            &variants,
-            plain,
-            tag_enum.as_deref(),
-        );
-        self.push_decl(module, code);
+        let body = DeclBody::Tagged {
+            tag,
+            variants,
+            tag_enum,
+        };
+        self.push_decl(module, rust_name, type_params, plain, body);
         Ok(RTy::Named {
-            path: format!("{rust_name}{generics}"),
+            path: format!("{rust_name}{}", generics(type_params)),
+            args: Vec::new(),
             copy: false,
             plain,
             hashable: false,
@@ -1178,7 +1337,7 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
                 }
             }
         }
-        let generics = Self::generics(&class.type_params);
+        let generics = generics(&class.type_params);
         let mut flat = Vec::new();
         // Python's `str(exc)` is the message; JavaScript errors also have
         // `name`.
@@ -1255,19 +1414,15 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
                 })
                 .collect(),
         );
-        self.push_decl(
-            module,
-            struct_code(
-                rust_name,
-                &generics,
-                &fields,
-                plain,
-                self.python,
-                class.named_tuple,
-            ),
-        );
+        let first_field = fields.first().map(|f| f.rust_name.clone());
+        let body = DeclBody::Struct {
+            fields,
+            sequence: class.named_tuple,
+            error: !class.error_chain.is_empty(),
+        };
+        self.push_decl(module, rust_name, &class.type_params, plain, body);
         if !consts.is_empty() {
-            self.push_decl(
+            self.push_text(
                 module,
                 format!(
                     "/// Class attributes of `{}`.\nimpl{generics} {rust_name}{generics} {{\n{}\n}}\n",
@@ -1276,14 +1431,11 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
                 ),
             );
         }
-        if let (Some(base), Some(field)) = (&runtime_base, fields.first()) {
+        if let (Some(base), Some(field)) = (&runtime_base, &first_field) {
             self.t()
                 .runtime_bases
                 .insert((module.to_string(), rust_name.to_string()), base.clone());
-            self.push_decl(
-                module,
-                deref_code(rust_name, &field.rust_name, &base.owned()),
-            );
+            self.push_text(module, deref_code(rust_name, "", field, &base.owned()));
         }
         if !class.error_chain.is_empty() {
             self.t()
@@ -1292,6 +1444,7 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
         }
         Ok(RTy::Named {
             path: format!("{rust_name}{generics}"),
+            args: Vec::new(),
             copy: false,
             plain,
             hashable: false,
@@ -1307,9 +1460,10 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
                 names::unique(names::pascal(&m.name), |n| variants.iter().any(|v| v == n));
             variants.push(variant);
         }
-        self.push_decl(module, enum_code(rust_name, e, &variants));
+        self.push_text(module, enum_code(rust_name, e, &variants));
         RTy::Named {
             path: rust_name.to_string(),
+            args: Vec::new(),
             copy: true,
             plain: enum_serializes(e),
             hashable: true,
@@ -1539,15 +1693,11 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
             } => {
                 let target = self.resolve(decl_file, name).await?;
                 let declared = self.t().declared[&(decl_file.clone(), name.clone())].clone();
-                let args = if args.is_empty() {
-                    String::new()
-                } else {
-                    let mut mapped = Vec::new();
-                    for a in args {
-                        mapped.push(self.value(a, file, module, hint).await?.owned());
-                    }
-                    format!("<{}>", mapped.join(", "))
-                };
+                let mut mapped = Vec::new();
+                for a in args {
+                    mapped.push(self.value(a, file, module, hint).await?);
+                }
+                let args = generics(&mapped.iter().map(RTy::owned).collect::<Vec<_>>());
                 match target {
                     RTy::Named {
                         copy,
@@ -1557,6 +1707,7 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
                         ..
                     } => RTy::Named {
                         path: self.path_from(&declared, module, &args),
+                        args: mapped,
                         copy,
                         plain,
                         hashable,
@@ -1669,6 +1820,7 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
             return Ok(match self.literal_enum_with(&values, module) {
                 Some(path) => RTy::Named {
                     path,
+                    args: Vec::new(),
                     copy: true,
                     plain: true,
                     hashable: true,
@@ -1692,7 +1844,7 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
             return Ok(RTy::Bool);
         }
         if let Some(members) = self.union_members(types.iter().copied())? {
-            let key = format!("tagged:{module}:{hint}:{types:?}");
+            let key = (module.to_string(), format!("tagged:{hint}:{types:?}"));
             let found = self.t().anon.get(&key).cloned();
             if let Some(found) = found {
                 return Ok(found);
@@ -1704,7 +1856,7 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
             self.count_unnamed(&parts, hint)?;
             let name = self.t().claim(module, names::pascal(hint));
             self.set_unnamed(&parts, Some(&name));
-            let ty = self.declare_tagged(module, &name, "", members, file).await;
+            let ty = self.declare_tagged(module, &name, &[], members, file).await;
             self.set_unnamed(&parts, None);
             let ty = ty?;
             self.t().anon.insert(key, ty.clone());
@@ -1726,7 +1878,7 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
             .map(|f| format!("{}{}:{:?}", f.name, if f.optional { "?" } else { "" }, f.ty))
             .collect();
         let shape = shape.join(",");
-        let key = format!("struct:{module}:{hint}:{shape}");
+        let key = (module.to_string(), format!("struct:{hint}:{shape}"));
         let found = self.t().anon.get(&key).cloned();
         if let Some(found) = found {
             return Ok(found);
@@ -1922,12 +2074,59 @@ fn literal_enum_code(name: &str, values: &[String], python: bool) -> String {
     code
 }
 
-/// `Deref` and `DerefMut` of a class that extends a runtime class to its
-/// `base` field, so the runtime's methods work on it.
-fn deref_code(name: &str, field: &str, base: &str) -> String {
+/// The struct for an alias whose type names the alias again (`type Nest =
+/// Nest[]`), which a Rust alias cannot (E0391): one public field that
+/// holds the type, written to JSON as the type alone, whose methods work
+/// on the struct (`Deref`).
+fn wrapper_code(
+    name: &str,
+    generics: &str,
+    of: &str,
+    ty: &RTy,
+    plain: bool,
+    debug: bool,
+) -> String {
+    let mut code = format!(
+        "/// `{}`, a type that names itself, which a Rust alias cannot: a struct\n\
+         /// around that type. `{name}(value)` makes one, `.0` is the value, and the\n\
+         /// value's methods work on the struct itself. JSON shows the value alone.\n{}",
+        escape_controls(of),
+        derives(plain)
+    );
+    if plain {
+        code.push_str("#[serde(transparent)]\n");
+    }
+    code.push_str(&format!(
+        "pub struct {name}{generics}(pub {});\n\n",
+        ty.owned()
+    ));
+    // Through a `Box` as well: `&self.0` is the value's reference then.
+    let target = match ty {
+        RTy::Boxed(inner) => inner.owned(),
+        other => other.owned(),
+    };
+    code.push_str(&deref_code(name, generics, "0", &target));
+    if debug && !plain {
+        code.push_str(&debug_code(name, generics));
+    }
+    code
+}
+
+/// A `Debug` that shows the name only, for a type that holds a value
+/// without one (a callable). The exception type derives `Debug`.
+fn debug_code(name: &str, generics: &str) -> String {
     format!(
-        "impl std::ops::Deref for {name} {{\n    type Target = {base};\n\n    fn deref(&self) -> &{base} {{\n        &self.{field}\n    }}\n}}\n\n\
-         impl std::ops::DerefMut for {name} {{\n    fn deref_mut(&mut self) -> &mut {base} {{\n        &mut self.{field}\n    }}\n}}\n"
+        "\nimpl{generics} std::fmt::Debug for {name}{generics} {{\n    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {{\n        f.write_str({name:?})\n    }}\n}}\n"
+    )
+}
+
+/// `Deref` and `DerefMut` to the field `field`, a `base`, so that its
+/// methods work on the struct: a class that extends a runtime class (its
+/// `base` field), an alias that names itself.
+fn deref_code(name: &str, generics: &str, field: &str, base: &str) -> String {
+    format!(
+        "impl{generics} std::ops::Deref for {name}{generics} {{\n    type Target = {base};\n\n    fn deref(&self) -> &{base} {{\n        &self.{field}\n    }}\n}}\n\n\
+         impl{generics} std::ops::DerefMut for {name}{generics} {{\n    fn deref_mut(&mut self) -> &mut {base} {{\n        &mut self.{field}\n    }}\n}}\n"
     )
 }
 
@@ -1939,9 +2138,10 @@ enum EnumValue {
 }
 
 /// The values of an enum's members: literals as written, `auto()` as
-/// Python numbers it (`Enum`: the last integer plus one, from 1;
+/// Python numbers it (`Enum`: the largest integer so far plus one, from 1;
 /// `StrEnum`: the member name in lower case). `None` when a value is
-/// neither or does not fit an `i64`, or the kinds are mixed.
+/// neither or does not fit an `i64`, or the kinds are mixed: with a string
+/// before it, `auto()` depends on the Python version (3.13 raises).
 fn enum_values(e: &ir::EnumDecl) -> Option<Vec<EnumValue>> {
     let mut out: Vec<EnumValue> = Vec::new();
     for m in &e.members {
@@ -1951,11 +2151,14 @@ fn enum_values(e: &ir::EnumDecl) -> Option<Vec<EnumValue>> {
             Some(serde_json::Value::Number(n)) => EnumValue::Int(n.as_i64()?),
             None if auto && e.base == "StrEnum" => EnumValue::Str(m.name.to_lowercase()),
             None if auto => {
-                let last = out.iter().rev().find_map(|v| match v {
-                    EnumValue::Int(i) => Some(*i),
-                    EnumValue::Str(_) => None,
-                });
-                EnumValue::Int(last.map_or(Some(1), |i| i.checked_add(1))?)
+                let largest = out
+                    .iter()
+                    .filter_map(|v| match v {
+                        EnumValue::Int(i) => Some(*i),
+                        EnumValue::Str(_) => None,
+                    })
+                    .max();
+                EnumValue::Int(largest.map_or(Some(1), |i| i.checked_add(1))?)
             }
             _ => return None,
         };
@@ -2068,15 +2271,16 @@ fn field_lines(fields: &[FieldCode], indent: &str, public: bool, plain: bool) ->
     code
 }
 
-/// A struct for a class or an object type. `sequence`: a Python
-/// `NamedTuple` whose fields are all plain, which `json.dumps` writes as a
-/// list of its fields, not an object.
+/// A struct for a class or an object type. `debug`: it gets a `Debug`
+/// when none can be derived, too. `sequence`: a Python `NamedTuple` whose
+/// fields are all plain, which `json.dumps` writes as a list of its
+/// fields, not an object.
 fn struct_code(
     name: &str,
     generics: &str,
     fields: &[FieldCode],
     plain: bool,
-    python: bool,
+    debug: bool,
     sequence: bool,
 ) -> String {
     let sequence = sequence && plain && generics.is_empty();
@@ -2105,12 +2309,8 @@ fn struct_code(
         }
         code.push_str("        items.end()\n    }\n}\n");
     }
-    if python && !plain {
-        // The exception type derives `Debug`, and a field may hold a value
-        // without one (a callable): this `Debug` shows the name only.
-        code.push_str(&format!(
-            "\nimpl{generics} std::fmt::Debug for {name}{generics} {{\n    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {{\n        f.write_str({name:?})\n    }}\n}}\n"
-        ));
+    if debug && !plain {
+        code.push_str(&debug_code(name, generics));
     }
     code
 }

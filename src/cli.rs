@@ -20,10 +20,14 @@ rustport: Python, TypeScript, C, Go 프로그램을 Rust로 옮기고 원본과 
 사용법:
   rustport record  <샘플 폴더> [--check] [--no-sandbox]
   rustport compare <샘플 폴더> --rust <크레이트 폴더> [--json] [--target-dir <폴더>] [--no-sandbox]
+  rustport compare <샘플 폴더> --partial <부분 변환 폴더> [--json] [--target-dir <폴더>]
+                   [--no-sandbox]
   rustport convert <프로젝트 폴더> --out <폴더> [--lang ts|python|c|go] [--model <이름>]
                    [--record-llm <폴더> | --replay <폴더>] [--target-dir <폴더>]
                    [--skeleton-only]
-  rustport suggest <프로젝트 폴더> [--lang python] [--out <파일>] [--json]
+  rustport convert <프로젝트 폴더> --partial <함수> --out <폴더> --skeleton-only
+                   [--lang ts|python|c] [--target-dir <폴더>]
+  rustport suggest <프로젝트 폴더> [--lang ts|python|c] [--out <파일>] [--json]
 
 명령:
   record   원본 프로그램으로 모든 케이스를 두 번씩 실행하고, 두 결과가 같은
@@ -31,20 +35,25 @@ rustport: Python, TypeScript, C, Go 프로그램을 Rust로 옮기고 원본과 
            --check  쓰지 않고, 저장된 expected/와 지금 원본의 결과를 비교만 합니다.
   compare  Rust 크레이트를 cargo build --release로 빌드해 모든 케이스를 실행하고
            expected/와 비교합니다.
+           --partial     --rust 대신 convert --partial이 만든 폴더를 주면, 고른 함수를
+                         원본에 연결해 케이스와 함수 결과를 비교합니다(docs/partial.md).
            --json        결과를 JSON 객체 하나로 stdout에 씁니다(docs/samples.md).
            --target-dir  cargo 빌드 폴더. 주지 않으면 매번 새 임시 폴더에 빌드합니다.
   convert  프로젝트의 src/를 Rust 크레이트로 변환해 --out 폴더에 씁니다
-           (docs/convert.md). TypeScript, Python, C를 받습니다. 프로젝트가
+           (docs/convert.md). TypeScript, Python, C, Go를 받습니다. 프로젝트가
            샘플(sample.toml)이면 케이스를 모두 통과할 때까지 고칩니다.
            --lang           생략하면 sample.toml이나 파일 확장자로 정합니다.
            --model          함수를 채울 모델(기본 sonnet).
            --record-llm     모델에 보낸 요청과 응답을 이 폴더에 남깁니다.
            --replay         모델 대신 이 폴더의 녹화로 답합니다.
            --skeleton-only  규칙으로 만든 뼈대만 쓰고 cargo check로 확인합니다.
+           --partial        고른 함수만 옮깁니다(docs/partial.md). suggest가 준 ID를
+                            쉼표로 잇거나 rustport-partial.toml을 줍니다. TypeScript,
+                            Python, C를 받고, 아직 --skeleton-only와 함께만 씁니다.
            격리를 쓸 수 없으면 변환하지 않습니다(--no-sandbox 없음).
   suggest  Rust로 옮길 만한 함수를 점수 순으로 추천하고, 나머지 함수는 빼는
            이유를 붙입니다(docs/partial.md). 샘플이면 케이스를 격리 안에서
-           프로파일러로 돌려 잽니다. 지금은 Python만 받습니다.
+           프로파일러로 돌려 잽니다. TypeScript, Python, C를 받습니다.
            --out   JSON 결과 파일(기본 ./rustport-suggest.json).
            --json  표 대신 JSON을 stdout에 씁니다.
 
@@ -541,25 +550,27 @@ mod tests {
         );
     }
 
+    /// The options are the ones the parser accepts, so an option added
+    /// there without a word in the help fails here.
     #[test]
-    fn help_text_names_every_command_and_option() {
-        for word in [
-            "record",
-            "compare",
-            "convert",
-            "--check",
-            "--rust",
-            "--json",
-            "--target-dir",
-            "--no-sandbox",
-            "--out",
-            "--lang",
-            "--model",
-            "--record-llm",
-            "--replay",
-            "--skeleton-only",
+    fn help_usage_names_every_option_a_command_accepts() {
+        let usage = HELP.split_once("사용법:\n").unwrap().1;
+        let usage = usage.split_once("\n\n").unwrap().0;
+        for (command, accepts) in [
+            ("record", &RECORD),
+            ("compare", &COMPARE),
+            ("convert", &CONVERT),
+            ("suggest", &SUGGEST),
         ] {
-            assert!(HELP.contains(word), "{word}");
+            let words: Vec<&str> = usage
+                .split("  rustport ")
+                .filter(|form| form.split_whitespace().next() == Some(command))
+                .flat_map(str::split_whitespace)
+                .map(|word| word.trim_matches(['[', ']']))
+                .collect();
+            for option in accepts.switches.iter().chain(accepts.values) {
+                assert!(words.contains(option), "{command} {option}: {words:?}");
+            }
         }
     }
 }

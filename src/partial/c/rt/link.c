@@ -14,6 +14,9 @@
 #include <time.h>
 #include <unistd.h>
 
+/* The bind library takes and returns `char` as a signed byte. */
+_Static_assert((char)-1 < 0, "rustport: build this copy with -fsigned-char");
+
 #define RUSTPORT_FUNCTIONS @COUNT@
 #define RUSTPORT_CHECK @CHECK@
 #define RUSTPORT_RECORD "@RECORD@"

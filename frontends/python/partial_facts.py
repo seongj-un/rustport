@@ -24,10 +24,14 @@ import gc
 import itertools
 import json
 import os
+import re
 import sys
 
 MAX_FILE_BYTES = 1 << 20
 MAX_FILES = 5000
+# A surrogate code point (`"\ud800"`): a Python str may hold one, no Rust
+# `String` and no JSON text does (issue #135, as in extract.py).
+SURROGATE = re.compile("[\ud800-\udfff]")
 
 # Method names that change the object they are called on.
 MUTATING_METHODS = frozenset({
@@ -210,7 +214,7 @@ def parsed_hint(annotation):
             return None
         try:
             return ast.parse(annotation.value, mode="eval").body
-        except SyntaxError:
+        except (SyntaxError, ValueError):  # ValueError: a surrogate
             return None
     return annotation
 
@@ -243,6 +247,13 @@ def class_of(node):
     if isinstance(node, ast.Attribute) and node.attr == "__class__":
         return node.value
     return None
+
+
+def json_text(value):
+    """`value` as JSON, any surrogate left in it (a name `setattr` gives a
+    class) written out as the text `\\ud800`."""
+    text = json.dumps(value, sort_keys=True, ensure_ascii=False)
+    return SURROGATE.sub(lambda m: f"\\\\u{ord(m[0]):04x}", text)
 
 
 def cut_text(text):
@@ -334,7 +345,14 @@ class Project:
 
     def read(self):
         count = 0
-        for root, dirs, files in os.walk(self.src, followlinks=False):
+
+        def unreadable(error):
+            # Passed over, its modules would be missing from every fact
+            # (issue #145).
+            rel = os.path.relpath(error.filename, self.src).replace(os.sep, "/")
+            sys.exit(f"partial_facts.py: cannot read the folder {'src' if rel == '.' else rel}: {error.strerror}")
+
+        for root, dirs, files in os.walk(self.src, onerror=unreadable, followlinks=False):
             dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d != "__pycache__"
                              and not os.path.islink(os.path.join(root, d)))
             for name in sorted(files):
@@ -342,6 +360,11 @@ class Project:
                     continue
                 path = os.path.join(root, name)
                 rel = os.path.relpath(path, self.src).replace(os.sep, "/")
+                if SURROGATE.search(rel):
+                    # `os.walk` gives the bytes of a name that is not UTF-8
+                    # as surrogates; extract.py does not read it either.
+                    self.errors.append(f"{rel}: name not UTF-8, not read")
+                    continue
                 if os.path.islink(path):
                     self.errors.append(f"{rel}: link, not read")
                     continue
@@ -900,6 +923,53 @@ class Facts:
         # rel -> `rebound_names`, and class -> `bound_names`, made when first
         # asked.
         self.rebound_table, self.bound_table = {}, {}
+        self.surrogate_names = self.names_with_surrogates()
+
+    def names_with_surrogates(self):
+        """The module-level names and classes, as `rel:name`, whose value
+        has a string with a surrogate (`BAD = "\\ud800"`, a class attribute,
+        a field's default) or is made from one of them (`TWO = BAD + "x"`,
+        `tag: str = BAD`), in any file (issue #135). A name several
+        statements bind is followed each way (`all_ways`), as a function
+        reads it. Methods and docstrings are left out: extract.py marks a
+        method's own lines. The names are followed only when some value has
+        one. One value may be that of thousands of names (`for a, b, c in
+        ROWS`), so each is read once, not once per name."""
+        # id of a value -> its module, itself, and the names it is bound to
+        values = {}
+        for rel, module in self.modules.items():
+            for name, bound in module.values.items():
+                for value in bound:
+                    values.setdefault(id(value), (module, value, []))[2].append((rel, name))
+            for name, node in module.classes.items():
+                for m in node.body:
+                    if not isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Expr)):
+                        values.setdefault(id(m), (module, m, []))[2].append((rel, name))
+        pending = [i for i, (_, value, _) in values.items()
+                   if any(isinstance(n, ast.Constant) and isinstance(n.value, str) and SURROGATE.search(n.value)
+                          for n in ast.walk(value))]
+        if not pending:
+            return frozenset()
+        # a name -> the values that read it
+        users = {}
+        for i, (module, value, _) in values.items():
+            seen = set()
+            for n in ast.walk(value):
+                chain = dotted_chain(n, seen) if isinstance(n, (ast.Name, ast.Attribute)) and id(n) not in seen else None
+                for found, _ in self.all_ways(module, *chain) if chain is not None else ():
+                    if found is not None and found[0] in ("state", "class"):
+                        users.setdefault((found[1], found[2]), []).append(i)
+        reached, read = set(), set()
+        while pending:
+            i = pending.pop()
+            if i in read:
+                continue
+            read.add(i)
+            for key in values[i][2]:
+                if key not in reached:
+                    reached.add(key)
+                    pending.extend(users.get(key, ()))
+        return frozenset(f"{rel}:{name}" for rel, name in reached)
 
     def near(self, owner):
         """`owner` and the project classes its fields' annotations name, at
@@ -1133,7 +1203,7 @@ class Facts:
                 and len(annotation.value) <= MAX_STRING_ANNOTATION:
             try:
                 annotation = ast.parse(annotation.value, mode="eval").body
-            except SyntaxError:
+            except (SyntaxError, ValueError):  # ValueError: a surrogate
                 return [], False
         # `A | None` (either way round): the one side that is not None. A
         # longer union names no single class. Read without recursion.
@@ -3553,6 +3623,9 @@ class Facts:
             "external": sorted(external),
             "builtins": sorted(builtins_used),
             "reads_state": sorted(reads_state),
+            # Those of `reads_state` and `classes` whose value has a string
+            # no Rust `String` holds (`names_with_surrogates`).
+            "surrogates": sorted((reads_state | classes) & self.surrogate_names),
             "writes_state": sorted(writes_state),
             "mutated_params": sorted(mutated),
             "return_shapes": return_shapes(func),
@@ -3878,8 +3951,7 @@ def main(argv):
         "classes": facts.classes(),
         "errors": project.errors,
     }
-    json.dump(out, sys.stdout, sort_keys=True)
-    sys.stdout.write("\n")
+    sys.stdout.write(json_text(out) + "\n")
     return 0
 
 
