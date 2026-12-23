@@ -702,6 +702,400 @@ fn every_fixture_skeleton_passes_cargo_check() {
     assert!(main.contains("first_of"), "{main}");
 }
 
+/// A project of `n` types `E0`..`E<n-1>`, each naming the next one, which
+/// is declared after it; with `cycle` the last names the first, else it
+/// holds a number. `holds`: the next one is a field; else the field is a
+/// function taking it. Dataclasses for Python, interfaces for TypeScript.
+fn forward_types(
+    dir: &Path,
+    python: bool,
+    holds: bool,
+    cycle: bool,
+    n: usize,
+) -> std::path::PathBuf {
+    let project = dir.join(format!(
+        "{}-{}-{}-{n}",
+        if python { "py" } else { "ts" },
+        if holds { "holds" } else { "calls" },
+        if cycle { "cycle" } else { "chain" }
+    ));
+    let mut text = String::new();
+    if python {
+        text.push_str("from dataclasses import dataclass\nfrom typing import Callable\n");
+    }
+    for i in 0..n {
+        let next = (i + 1) % n;
+        let field = match (python, i + 1 < n || cycle, holds) {
+            (true, false, _) => "v: float".to_string(),
+            (true, true, true) => format!("next: \"E{next}\""),
+            (true, true, false) => format!("f: Callable[[\"E{next}\"], int]"),
+            (false, false, _) => "v: number".to_string(),
+            (false, true, true) => format!("next: E{next}"),
+            (false, true, false) => format!("f: (x: E{next}) => number"),
+        };
+        if python {
+            text.push_str(&format!("\n\n@dataclass\nclass E{i}:\n    {field}\n"));
+        } else {
+            text.push_str(&format!("export interface E{i} {{\n  {field};\n}}\n\n"));
+        }
+    }
+    if python {
+        text.push_str("\n\ndef main() -> None:\n    print(\"ok\")\n\n\nif __name__ == \"__main__\":\n    main()\n");
+        common::write(&project.join("src/main.py"), &text);
+    } else {
+        text.push_str("console.log(\"ok\");\n");
+        common::write(&project.join("src/main.ts"), &text);
+    }
+    project
+}
+
+/// Issue #91: the rules declare a type the first time another names it,
+/// and did so by calling themselves, once per type of a chain: on a cycle
+/// of 1000 classes each naming one declared later, `suggest` and `convert
+/// --skeleton-only` ran out of stack and the process aborted (SIGABRT).
+/// Through the binary, whose main thread has the stack users have, for
+/// Python and TypeScript:
+/// - `suggest` reads the cycle of 1000 and writes its report;
+/// - a cycle of 1000 and a chain of 2000 whose fields are functions
+///   taking the next type are a skeleton that passes `cargo check`, every
+///   type declared, the far end of the chain first;
+/// - the cycle whose fields are the next type itself is no Rust type (a
+///   struct holding itself has no size): the conversion ends as it does
+///   for a cycle of three, with cargo's report and exit status 1;
+/// - a type nested 150 deep ends both commands with a reason and exit
+///   status 1 (Python; the TypeScript frontend cuts a type off sooner).
+#[test]
+fn chains_and_cycles_of_thousands_of_types_do_not_run_out_of_stack() {
+    use std::os::unix::process::ExitStatusExt;
+
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let code = |run: &std::process::Output, what: &str| {
+        assert!(
+            run.status.signal().is_none(),
+            "{what} was ended by a signal ({}):\n{}{}",
+            run.status,
+            stdout_text(run),
+            stderr_text(run)
+        );
+        run.status.code()
+    };
+    let skeleton = |project: &Path| {
+        let out = project.with_extension("out");
+        let run = rustport()
+            .arg("convert")
+            .arg(project)
+            .arg("--skeleton-only")
+            .arg("--out")
+            .arg(&out)
+            .arg("--target-dir")
+            .arg(shared_target("skeletons"))
+            .output()
+            .unwrap();
+        (run, out)
+    };
+    for python in [true, false] {
+        let module = if python {
+            "src/main_py.rs"
+        } else {
+            "src/main_ts.rs"
+        };
+        let cycle = forward_types(dir.path(), python, true, true, 1000);
+        let run = rustport()
+            .arg("suggest")
+            .arg(&cycle)
+            .arg("--out")
+            .arg(cycle.with_extension("json"))
+            .arg("--json")
+            .output()
+            .unwrap();
+        let what = format!("suggest {}", cycle.display());
+        assert_eq!(code(&run, &what), Some(0), "{what}:\n{}", stderr_text(&run));
+        let report: serde_json::Value = serde_json::from_slice(&run.stdout).unwrap();
+        assert!(report["excluded"].is_array(), "{report}");
+
+        for (cycle, n) in [(true, 1000usize), (false, 2000)] {
+            let project = forward_types(dir.path(), python, false, cycle, n);
+            let (run, out) = skeleton(&project);
+            let what = format!("convert {}", project.display());
+            assert_eq!(code(&run, &what), Some(0), "{what}:\n{}", stderr_text(&run));
+            let text = fs::read_to_string(out.join(module)).unwrap();
+            let order: Vec<usize> = text
+                .lines()
+                .filter_map(|l| {
+                    l.strip_prefix("pub struct E")?
+                        .strip_suffix(" {")?
+                        .parse()
+                        .ok()
+                })
+                .collect();
+            let expected: Vec<usize> = (0..n).rev().collect();
+            assert_eq!(order, expected, "{what}");
+        }
+
+        for n in [3usize, 1000] {
+            let project = forward_types(dir.path(), python, true, true, n);
+            let (run, out) = skeleton(&project);
+            let what = format!("convert {}", project.display());
+            assert_eq!(code(&run, &what), Some(1), "{what}:\n{}", stderr_text(&run));
+            let stderr = stderr_text(&run);
+            assert!(
+                stderr.contains("Rust 크레이트 빌드에 실패했습니다") && stderr.contains("E0072"),
+                "{what}:\n{stderr}"
+            );
+            let text = fs::read_to_string(out.join(module)).unwrap();
+            assert!(
+                text.contains(&format!("pub struct E{} {{", n - 1)),
+                "{what}"
+            );
+        }
+    }
+
+    // What still takes a level of stack per level is one type as it is
+    // written: reading it, copying it, printing it. That depth is bounded
+    // where the intermediate representation is read (serde_json stops at
+    // 128 levels of JSON): a type nested deeper ends both commands with
+    // the reason, not with a signal. The types the rules write out inside
+    // each other (an interface in an intersection or a union) are not
+    // that depth and take no stack: the unit test
+    // `types_written_out_inside_each_other_stay_off_the_stack`.
+    let deep = dir.path().join("py-nested-150");
+    common::write(
+        &deep.join("src/main.py"),
+        &format!(
+            "from dataclasses import dataclass\n\n\n@dataclass\nclass Deep:\n    v: {}int{}\n\n\n\
+             def main() -> None:\n    print(\"ok\")\n\n\nif __name__ == \"__main__\":\n    main()\n",
+            "list[".repeat(150),
+            "]".repeat(150)
+        ),
+    );
+    let suggest = rustport()
+        .arg("suggest")
+        .arg(&deep)
+        .arg("--out")
+        .arg(deep.with_extension("json"))
+        .arg("--json")
+        .output()
+        .unwrap();
+    let (convert, _) = skeleton(&deep);
+    for (run, what) in [(&suggest, "suggest"), (&convert, "convert")] {
+        let what = format!("{what} {}", deep.display());
+        let stderr = stderr_text(run);
+        assert_eq!(code(run, &what), Some(1), "{what}:\n{stderr}");
+        assert!(
+            stderr.starts_with("rustport: ") && stderr.contains("읽지 못했습니다"),
+            "{what}:\n{stderr}"
+        );
+    }
+}
+
+/// Review of PR #122, the failure issue #91 names: a type that holds
+/// itself through a type with no name of its own, or an alias of itself.
+/// Each project here was followed until the stack ran out (`suggest` and
+/// `convert --skeleton-only` were ended by SIGABRT, before and after the
+/// first fix of the issue). Both commands now end normally; the
+/// conversion leaves the type out and says why, naming it.
+#[test]
+fn types_that_hold_themselves_end_with_the_reason_not_a_signal() {
+    use std::os::unix::process::ExitStatusExt;
+
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let python = |aliases: &str| {
+        format!(
+            "from typing import TypeAlias\n\n{aliases}\n\n\ndef f(a: A) -> None:\n    print(\"ok\")\n\n\n\
+             def main() -> None:\n    print(\"ok\")\n\n\nif __name__ == \"__main__\":\n    main()\n"
+        )
+    };
+    let projects = [
+        (
+            "tree",
+            "main.ts",
+            "export interface TreeNode {\n  name: string;\n  children: (TreeNode & { index: number })[];\n}\nconsole.log(\"ok\");\n".to_string(),
+            vec!["main.ts: TreeNode: 필드 children: 필드 children: 자기 자신을 담는 이름 없는 객체 타입 TreeNodeChildrenItem"],
+        ),
+        (
+            "step",
+            "main.ts",
+            "export interface Step {\n  kind: \"step\";\n  value: number;\n  next: { kind: \"end\" } | Step;\n}\nconsole.log(\"ok\");\n".to_string(),
+            vec!["main.ts: Step: 필드 next: 필드 next: 자기 자신을 담는 이름 없는 유니언 StepNext"],
+        ),
+        (
+            "alias",
+            "main.py",
+            python("A: TypeAlias = \"A\""),
+            vec![
+                "main.py: A: 타입 A: 자기 자신을 가리키는 별칭 A",
+                "main.py: f의 시그니처를 규칙으로 정하지 못해 모델이 함수 전체를 씁니다: 매개변수 a: 타입 A: 자기 자신을 가리키는 별칭 A",
+            ],
+        ),
+        (
+            "alias-pair",
+            "main.py",
+            python("A: TypeAlias = \"B\"\nB: TypeAlias = \"A\""),
+            vec![
+                "main.py: A: 타입 A: 자기 자신을 가리키는 별칭 B",
+                "main.py: B: 타입 B: 자기 자신을 가리키는 별칭 B",
+            ],
+        ),
+    ];
+    for (name, file, source, notes) in projects {
+        let project = dir.path().join(name);
+        common::write(&project.join("src").join(file), &source);
+        let suggest = rustport()
+            .arg("suggest")
+            .arg(&project)
+            .arg("--out")
+            .arg(project.with_extension("json"))
+            .arg("--json")
+            .output()
+            .unwrap();
+        let convert = rustport()
+            .arg("convert")
+            .arg(&project)
+            .arg("--skeleton-only")
+            .arg("--out")
+            .arg(project.with_extension("out"))
+            .arg("--target-dir")
+            .arg(shared_target("skeletons"))
+            .output()
+            .unwrap();
+        for (run, what) in [(&suggest, "suggest"), (&convert, "convert")] {
+            assert!(
+                run.status.signal().is_none(),
+                "{what} {name} was ended by a signal ({}):\n{}{}",
+                run.status,
+                stdout_text(run),
+                stderr_text(run)
+            );
+            assert_eq!(
+                run.status.code(),
+                Some(0),
+                "{what} {name}:\n{}{}",
+                stdout_text(run),
+                stderr_text(run)
+            );
+        }
+        let report: serde_json::Value = serde_json::from_slice(&suggest.stdout).unwrap();
+        assert!(report["candidates"].is_array(), "{name}: {report}");
+        let stdout = stdout_text(&convert);
+        for note in notes {
+            assert!(
+                stdout.contains(&format!("참고  {note}\n")),
+                "{name}:\n{stdout}"
+            );
+        }
+    }
+}
+
+/// The projects next to the ones above that do end, with the module the
+/// rules wrote for each before issue #91, byte for byte (this test passes
+/// on that code): the unnamed type holds another interface that holds the
+/// first one; the unnamed type is given a name; an alias of an alias of a
+/// class.
+#[test]
+fn types_next_to_the_ones_that_hold_themselves_are_converted_as_before() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let derive = "#[derive(Debug, Clone, PartialEq, serde::Serialize)]";
+    let typescript = |declarations: &str| {
+        format!(
+            "//! Converted from `main.ts` by rustport.\n\nuse std::rc::Rc;\n\n\
+             use indexmap::{{IndexMap, IndexSet}};\n\nuse crate::js;\nuse crate::thrown::Exception;\n\n\
+             {declarations}\n\n\npub fn module_init() {{\n    todo!()\n}}\n"
+        )
+    };
+    let projects = [
+        (
+            "tree",
+            "main.ts",
+            "export interface TreeNode {\n  name: string;\n  children: (Leaf & { index: number })[];\n}\n\
+             export interface Leaf {\n  name: string;\n  children: TreeNode[];\n}\nconsole.log(\"ok\");\n"
+                .to_string(),
+            "src/main_ts.rs",
+            typescript(&format!(
+                "{derive}\npub struct TreeNodeChildrenItem {{\n    pub name: String,\n    pub children: Vec<TreeNode>,\n    pub index: f64,\n}}\n\n\
+                 {derive}\npub struct TreeNode {{\n    pub name: String,\n    pub children: Vec<TreeNodeChildrenItem>,\n}}\n\n\
+                 {derive}\npub struct Leaf {{\n    pub name: String,\n    pub children: Vec<TreeNode>,\n}}"
+            )),
+        ),
+        (
+            "named",
+            "main.ts",
+            "export type Child = TreeNode & { index: number };\n\
+             export interface TreeNode {\n  name: string;\n  children: Child[];\n}\nconsole.log(\"ok\");\n"
+                .to_string(),
+            "src/main_ts.rs",
+            typescript(&format!(
+                "{derive}\npub struct Child {{\n    pub name: String,\n    pub children: Vec<Child>,\n    pub index: f64,\n}}\n\n\
+                 {derive}\npub struct TreeNode {{\n    pub name: String,\n    pub children: Vec<Child>,\n}}"
+            )),
+        ),
+        (
+            "step",
+            "main.ts",
+            "export interface Step {\n  kind: \"step\";\n  value: number;\n  next: { kind: \"end\" } | Last;\n}\n\
+             export interface Last {\n  kind: \"last\";\n  back: Step[];\n}\nconsole.log(\"ok\");\n"
+                .to_string(),
+            "src/main_ts.rs",
+            typescript(&format!(
+                "{derive}\n#[serde(tag = \"kind\")]\npub enum StepNext {{\n    #[serde(rename = \"end\")]\n    End,\n    #[serde(rename = \"last\")]\n    Last {{\n        back: Vec<Step>,\n    }},\n}}\n\n\
+                 impl StepNext {{\n    /// `.kind` of the TypeScript value.\n    pub fn kind(&self) -> &'static str {{\n        match self {{\n            StepNext::End {{ .. }} => \"end\",\n            StepNext::Last {{ .. }} => \"last\",\n        }}\n    }}\n}}\n\n\
+                 {derive}\npub struct Step {{\n    pub kind: String,\n    pub value: f64,\n    pub next: StepNext,\n}}\n\n\
+                 {derive}\npub struct Last {{\n    pub kind: String,\n    pub back: Vec<Step>,\n}}"
+            )),
+        ),
+        (
+            "alias",
+            "main.py",
+            "from dataclasses import dataclass\nfrom typing import TypeAlias\n\nA: TypeAlias = \"B\"\nB: TypeAlias = \"C\"\n\n\n\
+             @dataclass\nclass C:\n    v: int\n\n\ndef f(a: A) -> None:\n    print(\"ok\")\n\n\n\
+             def main() -> None:\n    print(\"ok\")\n\n\nif __name__ == \"__main__\":\n    main()\n"
+                .to_string(),
+            "src/main_py.rs",
+            format!(
+                "//! Converted from `main.py` by rustport.\n\nuse std::rc::Rc;\n\n\
+                 use indexmap::{{IndexMap, IndexSet}};\n\nuse crate::py;\nuse crate::thrown::Exception;\n\n\
+                 {derive}\npub struct C {{\n    pub v: i64,\n}}\n\npub type B = C;\n\npub type A = B;\n\n\n\
+                 pub fn f(a: &A) {{\n    todo!()\n}}\n\npub fn main() {{\n    todo!()\n}}\n\npub fn main_guard() {{\n    todo!()\n}}\n\n\
+                 impl C {{\n\n    pub fn new(v: i64) -> Self {{\n        C {{\n            v,\n        }}\n    }}\n}}\n"
+            ),
+        ),
+    ];
+    for (name, file, source, module, expected) in projects {
+        let project = dir.path().join(name);
+        common::write(&project.join("src").join(file), &source);
+        let out = project.with_extension("out");
+        let run = rustport()
+            .arg("convert")
+            .arg(&project)
+            .arg("--skeleton-only")
+            .arg("--out")
+            .arg(&out)
+            .arg("--target-dir")
+            .arg(shared_target("skeletons"))
+            .output()
+            .unwrap();
+        assert_eq!(
+            run.status.code(),
+            Some(0),
+            "{name}:\n{}{}",
+            stdout_text(&run),
+            stderr_text(&run)
+        );
+        assert!(
+            !stdout_text(&run).contains("참고"),
+            "{name}:\n{}",
+            stdout_text(&run)
+        );
+        assert_eq!(
+            fs::read_to_string(out.join(module)).unwrap(),
+            expected,
+            "{name}"
+        );
+    }
+}
+
 /// A string that must never reach a prompt.
 const MARKER: &str = "RUSTPORT-REFERENCE-MARKER-7f3c2a";
 

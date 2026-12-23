@@ -2147,24 +2147,34 @@ impl Skeleton {
                     );
                 }
             }
-            let mut owners: Vec<String> = Vec::new();
+            // The owners in the order of their first slot, then those
+            // that only have methods the model wrote, and each owner's
+            // slots in the module's order: one pass over the slots. (A
+            // look through all of them for every owner took the square
+            // of a module's classes: each Python dataclass owns a
+            // constructor slot.)
+            let mut owners: Vec<&str> = Vec::new();
+            let mut owned: BTreeMap<&str, Vec<&Slot>> = BTreeMap::new();
             for slot in &slots {
-                if let Some(owner) = &slot.owner
-                    && !owners.contains(owner)
-                {
-                    owners.push(owner.clone());
+                if let Some(owner) = slot.owner.as_deref() {
+                    let of_owner = owned.entry(owner).or_default();
+                    if of_owner.is_empty() {
+                        owners.push(owner);
+                    }
+                    of_owner.push(*slot);
                 }
             }
             for (m, owner) in filled.methods.keys() {
-                if *m == module.name && !owners.contains(owner) {
-                    owners.push(owner.clone());
+                if *m == module.name && !owned.contains_key(owner.as_str()) {
+                    owners.push(owner.as_str());
+                    owned.insert(owner.as_str(), Vec::new());
                 }
             }
             for owner in owners {
-                let head = self.impl_head(&module.name, &owner);
+                let head = self.impl_head(&module.name, owner);
                 text.push_str(&format!("\n{head} {{\n"));
                 line += 2;
-                for slot in slots.iter().filter(|s| s.owner.as_ref() == Some(&owner)) {
+                for slot in &owned[owner] {
                     if let Some(code) = filled
                         .functions
                         .get(&slot.id)
@@ -2174,7 +2184,10 @@ impl Skeleton {
                         push(&mut text, &mut line, &slot.id, &code, "    ");
                     }
                 }
-                if let Some(methods) = filled.methods.get(&(module.name.clone(), owner.clone())) {
+                if let Some(methods) = filled
+                    .methods
+                    .get(&(module.name.clone(), owner.to_string()))
+                {
                     for (name, code) in methods {
                         push(
                             &mut text,
