@@ -2235,7 +2235,7 @@ fn unnamed_types_that_come_back_to_a_declared_type_are_written_once() {
     assert_eq!(
         s.notes,
         [
-            "a.ts: Xf: 자기 자신을 담는 타입이라 Box로 담는 필드: Xf.a, X.f",
+            "a.ts: Xf: 자기 자신을 담는 타입이라 Box(값을 힙에 따로 두는 Rust 타입)에 담은 필드: Xf.a, X.f. 1만 개 넘게 이으면 버리거나 복사할 때 스택이 모자라 프로그램이 멈출 수 있습니다",
             types::OWNED_NOTE
         ]
     );
@@ -2837,7 +2837,7 @@ fn a_declaration_waiting_for_another_keeps_its_order() {
         s.notes,
         [
             "a.ts: Bad: 필드 k: bigint",
-            "a.ts: Later: 자기 자신을 담는 타입이라 Box로 담는 필드: Later.back, First.far, First.later, Far.back",
+            "a.ts: Later: 자기 자신을 담는 타입이라 Box(값을 힙에 따로 두는 Rust 타입)에 담은 필드: Later.back, First.far, First.later, Far.back",
             types::OWNED_NOTE,
         ]
     );
@@ -3225,12 +3225,12 @@ fn a_field_that_holds_its_own_type_gets_a_box() {
     assert_eq!(
         s.notes,
         [
-            "a.ts: Tree: 자기 자신을 담는 타입이라 Box로 담는 필드: Tree.left, Tree.rest, Tree.pair",
-            "a.ts: Block: 자기 자신을 담는 타입이라 Box로 담는 필드: Block.first, Step.body",
-            "a.ts: Expr: 자기 자신을 담는 타입이라 Box로 담는 필드: Expr::Neg.of",
-            "a.ts: List2: 자기 자신을 담는 타입이라 Box로 담는 필드: List2.next",
-            "a.ts: Link: 자기 자신을 담는 타입이라 Box로 담는 필드: Link.next",
-            "a.ts: Node: 자기 자신을 담는 타입이라 Box로 담는 필드: Node.one",
+            "a.ts: Tree: 자기 자신을 담는 타입이라 Box(값을 힙에 따로 두는 Rust 타입)에 담은 필드: Tree.left, Tree.rest, Tree.pair",
+            "a.ts: Block: 자기 자신을 담는 타입이라 Box(값을 힙에 따로 두는 Rust 타입)에 담은 필드: Block.first, Step.body. 1만 개 넘게 이으면 버리거나 복사할 때 스택이 모자라 프로그램이 멈출 수 있습니다",
+            "a.ts: Expr: 자기 자신을 담는 타입이라 Box(값을 힙에 따로 두는 Rust 타입)에 담은 필드: Expr.of. 1만 개 넘게 이으면 버리거나 복사할 때 스택이 모자라 프로그램이 멈출 수 있습니다",
+            "a.ts: List2: 자기 자신을 담는 타입이라 Box(값을 힙에 따로 두는 Rust 타입)에 담은 필드: List2.next. 1만 개 넘게 이으면 버리거나 복사할 때 스택이 모자라 프로그램이 멈출 수 있습니다",
+            "a.ts: Link: 자기 자신을 담는 타입이라 Box(값을 힙에 따로 두는 Rust 타입)에 담은 필드: Link.next. 1만 개 넘게 이으면 버리거나 복사할 때 스택이 모자라 프로그램이 멈출 수 있습니다",
+            "a.ts: Node: 자기 자신을 담는 타입이라 Box(값을 힙에 따로 두는 Rust 타입)에 담은 필드: Node.one. 1만 개 넘게 이으면 버리거나 복사할 때 스택이 모자라 프로그램이 멈출 수 있습니다",
             types::OWNED_NOTE,
         ]
     );
@@ -3431,7 +3431,7 @@ fn an_alias_that_holds_itself_is_a_struct() {
         s.notes,
         [
             "a.ts: Json: 타입 Json: 유니언 타입 string | number | array",
-            "a.ts: Pair: 자기 자신을 담는 타입이라 Box로 담는 필드: Pair.0",
+            "a.ts: Pair: 자기 자신을 담는 타입이라 Box(값을 힙에 따로 두는 Rust 타입)에 담은 필드: Pair. 1만 개 넘게 이으면 버리거나 복사할 때 스택이 모자라 프로그램이 멈출 수 있습니다",
             types::OWNED_NOTE,
         ]
     );
@@ -3574,6 +3574,62 @@ fn a_program_with_types_deep_inside_each_other_raises_the_limit_of_rustc() {
     assert!(passed, "{report}");
 }
 
+/// The notes name what the source names: the type `Path`, whose struct is
+/// `Path2`, the field `box`, `r#box` in Rust, the alias and not the field
+/// `0` of its struct, a field once for a union's variants. A circle with
+/// more than one way on is no list, so its note says nothing of long ones.
+#[test]
+fn the_notes_on_circles_use_the_names_of_the_source() {
+    let step = |kind: &str| {
+        ir_object(vec![
+            ir_field("kind", ir_literal(kind)),
+            ir_field("next", ir_or_null("Step")),
+        ])
+    };
+    let items = vec![
+        ir_interface(
+            "String",
+            1,
+            vec![ir_field("maxDepth", ir_or_null("String"))],
+        ),
+        ir_interface(
+            "Quoted",
+            2,
+            vec![
+                ir_field("box", ir_or_null("Quoted")),
+                ir_field("type", ir_or_null("Quoted")),
+            ],
+        ),
+        ir_alias(
+            "LL",
+            3,
+            serde_json::json!({"kind": "tuple", "elements": [ir_kind("number"), ir_or_null("LL")]}),
+        ),
+        ir_alias("Step", 4, ir_union(vec![step("push"), step("pop")])),
+    ];
+    let s = generate(&ir_program("typescript", "a.ts", items), "demo");
+    let header = &s.modules[0].header;
+    for expected in ["pub struct String2 {", "pub struct Ll(", "    pub r#box: "] {
+        assert!(header.contains(expected), "{expected}\n{header}");
+    }
+    let note = |name: &str, fields: &str| {
+        format!(
+            "a.ts: {name}: 자기 자신을 담는 타입이라 Box(값을 힙에 따로 두는 Rust 타입)에 담은 필드: {fields}"
+        )
+    };
+    let list = ". 1만 개 넘게 이으면 버리거나 복사할 때 스택이 모자라 프로그램이 멈출 수 있습니다";
+    assert_eq!(
+        s.notes,
+        [
+            note("String", "String.maxDepth") + list,
+            note("Quoted", "Quoted.box, Quoted.type"),
+            note("LL", "LL") + list,
+            note("Step", "Step.next") + list,
+            types::OWNED_NOTE.to_string(),
+        ]
+    );
+}
+
 /// The note on a circle names six fields and counts the rest.
 #[test]
 fn the_note_of_a_large_circle_counts_its_fields() {
@@ -3584,7 +3640,7 @@ fn the_note_of_a_large_circle_counts_its_fields() {
         let program = ir_program("typescript", "a.ts", vec![ir_interface("Wide", 1, fields)]);
         generate(&program, "demo").notes[0].clone()
     };
-    let six = "a.ts: Wide: 자기 자신을 담는 타입이라 Box로 담는 필드: Wide.f0, Wide.f1, Wide.f2, Wide.f3, Wide.f4, Wide.f5";
+    let six = "a.ts: Wide: 자기 자신을 담는 타입이라 Box(값을 힙에 따로 두는 Rust 타입)에 담은 필드: Wide.f0, Wide.f1, Wide.f2, Wide.f3, Wide.f4, Wide.f5";
     assert_eq!(of(6), six);
     assert_eq!(of(7), format!("{six} 외 1개"));
 }
