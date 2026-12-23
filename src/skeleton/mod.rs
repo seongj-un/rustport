@@ -815,7 +815,8 @@ impl Gen<'_> {
     /// modules can refer to them.
     fn name_values(&mut self) {
         for module in &self.program.modules {
-            let mut taken: BTreeSet<String> = BTreeSet::new();
+            // `struct N(..)` is a function `N` as well: `const n` is `N2`.
+            let mut taken = self.types.wrappers(&self.modules_by_file[&module.file]);
             for item in &module.items {
                 let name = match item {
                     Item::Function(f) => names::value(names::snake(&f.name)),

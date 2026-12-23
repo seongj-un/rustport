@@ -3630,6 +3630,39 @@ fn the_notes_on_circles_use_the_names_of_the_source() {
     );
 }
 
+/// An alias of itself is a struct with a field and no name for it, and
+/// such a struct is a function of its name too: a constant of that name
+/// failed the crate (E0428, review of PR #175). `const n` next to `type N`
+/// is `N2`; next to a type that is a struct with named fields, or an alias
+/// still, it keeps its name.
+#[test]
+fn a_constant_next_to_an_alias_of_itself_has_a_name_of_its_own() {
+    let constant = |name: &str, line| {
+        let ty = serde_json::json!({"kind": "literal", "value": 5});
+        ir_const(name, line, ty, r#"{"literal": 5}"#)
+    };
+    let items = vec![
+        ir_alias("N", 1, ir_array(ir_named("a.ts", "N"))),
+        constant("n", 2),
+        ir_interface("M", 3, vec![ir_field("next", ir_or_null("M"))]),
+        constant("m", 4),
+        ir_alias("K", 5, ir_array(ir_kind("number"))),
+        constant("k", 6),
+    ];
+    let s = generate(&ir_program("typescript", "a.ts", items), "demo");
+    let code = s.render_alone().files["src/a.rs"].clone();
+    for expected in [
+        "pub struct N(pub Vec<N>);",
+        "pub const N2: f64 = 5.0;",
+        "pub const M: f64 = 5.0;",
+        "pub const K: f64 = 5.0;",
+    ] {
+        assert!(code.contains(expected), "{expected}\n{code}");
+    }
+    let (passed, report) = cargo_check(&s);
+    assert!(passed, "{report}");
+}
+
 /// The note on a circle names six fields and counts the rest.
 #[test]
 fn the_note_of_a_large_circle_counts_its_fields() {

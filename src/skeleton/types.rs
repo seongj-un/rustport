@@ -523,6 +523,15 @@ impl<'p> Types<'p> {
         name
     }
 
+    /// The names of the module's aliases that became a struct around their
+    /// type.
+    pub fn wrappers(&self, module: &str) -> BTreeSet<String> {
+        (self.decls.get(module).into_iter().flatten())
+            .filter(|decl| matches!(decl.body, DeclBody::Wrapper { .. }))
+            .map(|decl| decl.name.clone())
+            .collect()
+    }
+
     /// Declares every interface, class and alias (in program order), then
     /// puts a `Box` where one would hold itself by value
     /// ([`Types::close_circles`]).
