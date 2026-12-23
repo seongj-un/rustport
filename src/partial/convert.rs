@@ -15,8 +15,8 @@ use crate::lang::Lang;
 use crate::partial::bind_py::{self, BoundFn, BoundParam, ParamKind};
 use crate::partial::suggest::{self, Analysis};
 use crate::partial::{
-    FunctionFacts, PLAN_FILE, Plan, REPORT_FILE, SELECTION_FILE, core_crate, read_selection,
-    records, selection_toml,
+    FILL_REPORT_FILE, FunctionFacts, PLAN_FILE, Plan, REPORT_FILE, SELECTION_FILE, core_crate,
+    fill, read_selection, records, selection_toml,
 };
 use crate::skeleton::{self, Skeleton, SlotKind};
 use crate::text::{escape_controls, show_path};
@@ -57,7 +57,7 @@ pub(crate) fn prepare_out(out: &Path) -> Result<(), Error> {
             show_path(out)
         )));
     }
-    for name in [PLAN_FILE, SELECTION_FILE, REPORT_FILE] {
+    for name in [PLAN_FILE, SELECTION_FILE, REPORT_FILE, FILL_REPORT_FILE] {
         match fs::remove_file(out.join(name)) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -111,20 +111,39 @@ pub fn bundle_of(
     Ok(seen.into_iter().collect())
 }
 
-/// `rustport convert --partial`.
+/// `rustport convert --partial`: the skeleton core, the bind crate and
+/// the linked copy; then, unless `--skeleton-only`, the model writes the
+/// core's bodies (stage 5B, [`fill`]). Returns whether the result is
+/// complete: with `--skeleton-only` the crates pass `cargo check`,
+/// otherwise the filled core is accepted on `compare --partial`.
 pub fn convert_partial(options: &ConvertOptions, partial: &str) -> Result<bool, Error> {
-    if !options.skeleton_only {
+    convert_partial_with(options, partial, None)
+}
+
+/// [`convert_partial`] with the model given (a test's own backend).
+/// `None`: `claude`, or the `--replay` recordings.
+pub fn convert_partial_with(
+    options: &ConvertOptions,
+    partial: &str,
+    model: Option<fill::Model<'_>>,
+) -> Result<bool, Error> {
+    if options.skeleton_only && (options.record_llm.is_some() || options.replay.is_some()) {
         return Err(Error::usage(
-            "--partial은 아직 --skeleton-only와 함께만 씁니다(5A: 규칙이 쓰는 부분까지. 모델 채우기는 5B)",
-        ));
-    }
-    if options.record_llm.is_some() || options.replay.is_some() {
-        return Err(Error::usage(
-            "--partial에는 --record-llm과 --replay를 쓸 수 없습니다(5A는 모델을 부르지 않습니다)",
+            "--skeleton-only에는 --record-llm과 --replay를 쓸 수 없습니다(뼈대만 쓸 때는 모델에 묻지 않습니다)",
         ));
     }
     let selected = read_selection(partial)?;
-    match crate::partial::ts::suggest::project_lang(&options.project, options.lang)? {
+    let lang = crate::partial::ts::suggest::project_lang(&options.project, options.lang)?;
+    if !options.skeleton_only {
+        if matches!(lang, Lang::Ts | Lang::C) {
+            return Err(Error::usage(
+                "--partial로 본문을 채우는 것은 아직 Python 프로젝트만 됩니다. TypeScript와 C는 --skeleton-only와 함께 쓰세요",
+            ));
+        }
+        // Before anything is written: a fill needs cases to judge with.
+        fill::precheck(options)?;
+    }
+    match lang {
         Lang::Ts => return crate::partial::ts::convert::convert_partial(options, selected),
         Lang::C => return crate::partial::c::convert::convert_partial(options, selected),
         _ => {}
@@ -132,6 +151,11 @@ pub fn convert_partial(options: &ConvertOptions, partial: &str) -> Result<bool, 
     let isolation = convert::isolation()?;
     let Planned { plan, core, others } = plan_for(&options.project, options.lang, selected, false)?;
     let (selected, bundle) = (&plan.selected, &plan.bundle);
+    if !options.skeleton_only
+        && let Some(dir) = &options.replay
+    {
+        fill::check_replay(dir, &plan.lang, selected)?;
+    }
     prepare_out(&options.out)?;
     let out = &options.out;
     convert::write_crate(&out.join("core"), &core_crate::library_files(&core))?;
@@ -166,9 +190,32 @@ pub fn convert_partial(options: &ConvertOptions, partial: &str) -> Result<bool, 
         say!("  core  {}", escape_controls(id));
     }
     say!("결과: {}", show_path(out));
-    crate::partial::compare::check_build(out, options.target_dir.as_deref(), isolation)?;
-    say!("cargo check: core와 bind를 확인했습니다");
-    Ok(true)
+    if options.skeleton_only {
+        crate::partial::compare::check_build(out, options.target_dir.as_deref(), isolation)?;
+        say!("cargo check: core와 bind를 확인했습니다");
+        return Ok(true);
+    }
+    fill::run(
+        &fill::Job {
+            options,
+            isolation,
+            lang: "Python",
+            lang_id: "python",
+            fence: "python",
+            core: &core,
+            records: &plan.records,
+            selected,
+            bundle,
+            system: fill::python::system(),
+            runtime_intro: fill::python::RUNTIME_INTRO,
+            runtime_outline: crate::fill::prompt::runtime_outline_py(),
+            boundary: fill::python::boundary(&plan.functions),
+            extra: Vec::new(),
+            speed: fill::SpeedRule::Faster,
+            check_core: crate::partial::compare::check_core,
+        },
+        model,
+    )
 }
 
 /// What the rules make of a selection: the plan, the core skeleton and

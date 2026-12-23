@@ -3113,9 +3113,22 @@ fn convert_partial_refuses_what_cannot_move() {
             .output()
             .unwrap()
     };
-    let out = run(&["--partial", "textcore.py:near_pairs"]);
+    // Only the skeleton is written without a model: nothing to replay.
+    // (Without `--skeleton-only` the model fills the core: `partial_fill`.)
+    let recording = dir.path().join("recording");
+    let out = run(&[
+        "--partial",
+        "textcore.py:near_pairs",
+        "--skeleton-only",
+        "--replay",
+        recording.to_str().unwrap(),
+    ]);
     assert_eq!(out.status.code(), Some(2), "{}", stderr_text(&out));
-    assert!(stderr_text(&out).contains("--skeleton-only"));
+    assert!(
+        stderr_text(&out).contains("--skeleton-only에는 --record-llm과 --replay를 쓸 수 없습니다"),
+        "{}",
+        stderr_text(&out)
+    );
     let out = run(&[
         "--partial",
         "textcore.py:cached_normalize",

@@ -1,0 +1,890 @@
+//! Stage 5B of a partial conversion (`docs/partial.md`): `convert
+//! --partial` without `--skeleton-only`, where the model writes the core's
+//! bodies. No test here runs `claude`: a conversion gets its backend from
+//! the test, replays a folder a test recorded, or is refused before any
+//! request.
+//!
+//! The answers are written by hand from the sample's original alone
+//! (`tests/fixtures/partial-fill/`), and the sample is copied without its
+//! `reference-partial/` folder, which no test here opens.
+//!
+//! `RUSTPORT_DUMP_PROMPTS=<folder>` writes every request of the scripted
+//! runs into that folder, to read what a model would be sent.
+
+mod common;
+
+use std::cell::RefCell;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use common::{repo, rustport, shared_target, stderr_text, stdout_text, write};
+use rustport::convert::ConvertOptions;
+use rustport::error::Error;
+use rustport::fill::{DEFAULT_LIMITS, Limits};
+use rustport::llm::{LlmBackend, LlmError, LlmRequest, LlmResponse, ReplayBackend};
+use rustport::partial::convert::convert_partial_with;
+use rustport::partial::fill::Model;
+use serde_json::Value;
+
+/// The chosen functions of dupfind; the bundle adds `normalize`.
+const SELECTION: &str = "textcore.py:near_pairs,textcore.py:edit_distance,textcore.py:group_pairs";
+/// The model name of every run here: part of a recording's key.
+const MODEL: &str = "scripted";
+
+/// A backend that gives the next answer of a script: text, or an error
+/// the backend reports (`Err(message)`).
+struct Scripted {
+    answers: RefCell<Vec<Result<String, String>>>,
+    requests: RefCell<Vec<LlmRequest>>,
+}
+
+impl Scripted {
+    fn new(answers: Vec<Result<String, String>>) -> Self {
+        Scripted {
+            answers: RefCell::new(answers.into_iter().rev().collect()),
+            requests: RefCell::new(Vec::new()),
+        }
+    }
+}
+
+impl LlmBackend for Scripted {
+    fn complete(&self, request: &LlmRequest) -> Result<LlmResponse, LlmError> {
+        self.requests.borrow_mut().push(request.clone());
+        match self.answers.borrow_mut().pop() {
+            Some(Ok(text)) => Ok(LlmResponse { text, usage: None }),
+            Some(Err(message)) => Err(LlmError::Reported {
+                subtype: "error".into(),
+                message,
+            }),
+            None => Err(LlmError::BadOutput("the script has no more answers".into())),
+        }
+    }
+}
+
+/// One test at a time in this file: the conversions run in this test
+/// process and build in one shared target folder.
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn target() -> PathBuf {
+    shared_target("partial-fill")
+}
+
+fn copy_tree(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let (source, dest) = (entry.path(), to.join(entry.file_name()));
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree(&source, &dest);
+        } else {
+            fs::copy(&source, &dest).unwrap();
+        }
+    }
+}
+
+/// A copy of a sample with what a conversion reads of it: `sample.toml`,
+/// `src/` and `cases/`. Its reference folders are not copied.
+fn copy_sample(sample: &str, to: &Path) {
+    let from = repo().join(sample);
+    fs::create_dir_all(to).unwrap();
+    fs::copy(from.join("sample.toml"), to.join("sample.toml")).unwrap();
+    for part in ["src", "cases"] {
+        copy_tree(&from.join(part), &to.join(part));
+    }
+}
+
+/// The hand-written bodies of dupfind's core.
+fn dupfind_answer() -> String {
+    fs::read_to_string(repo().join("tests/fixtures/partial-fill/dupfind/textcore.rs")).unwrap()
+}
+
+/// `code` as a model's reply: one Rust block.
+fn block(code: &str) -> String {
+    let newline = if code.ends_with('\n') { "" } else { "\n" };
+    format!("```rust\n{code}{newline}```\n")
+}
+
+/// The top-level function `name` of `code`, whole.
+fn function_of(code: &str, name: &str) -> String {
+    let start = code
+        .find(&format!("pub fn {name}("))
+        .unwrap_or_else(|| panic!("no function {name}"));
+    let end = start + code[start..].find("\n}\n").expect("the function's end") + 3;
+    code[start..end].to_string()
+}
+
+/// `code` with `from` replaced by `to`; `from` must be there once.
+fn with(code: &str, from: &str, to: &str) -> String {
+    assert_eq!(code.matches(from).count(), 1, "{from}");
+    code.replace(from, to)
+}
+
+/// The answer with an `edit_distance` that counts a substitution as two.
+fn wrong_distance() -> String {
+    with(
+        &dupfind_answer(),
+        "let cost = if ca == cb { 0 } else { 1 };",
+        "let cost = if ca == cb { 0 } else { 2 };",
+    )
+}
+
+struct Run {
+    result: Result<bool, Error>,
+    requests: Vec<LlmRequest>,
+    out: PathBuf,
+}
+
+impl Run {
+    fn accepted(&self) -> bool {
+        match &self.result {
+            Ok(accepted) => *accepted,
+            Err(e) => panic!(
+                "the conversion failed: {}\n{}",
+                e.message(),
+                e.log().unwrap_or("")
+            ),
+        }
+    }
+
+    fn json(&self, name: &str) -> Value {
+        serde_json::from_str(&fs::read_to_string(self.out.join(name)).unwrap()).unwrap()
+    }
+
+    /// The fill's own report.
+    fn report(&self) -> Value {
+        self.json("rustport-partial-fill.json")
+    }
+
+    fn core(&self) -> String {
+        fs::read_to_string(self.out.join("core/src/textcore.rs")).unwrap()
+    }
+
+    /// What each request was for, in order.
+    fn purposes(&self) -> Vec<String> {
+        self.report()["llm"]["log"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|call| call["purpose"].as_str().unwrap().to_string())
+            .collect()
+    }
+}
+
+/// Converts `project` in this process with a scripted model.
+fn fill(
+    project: &Path,
+    out: &Path,
+    answers: Vec<Result<String, String>>,
+    limits: Limits,
+    record: Option<&Path>,
+) -> Run {
+    let options = ConvertOptions {
+        project: project.to_path_buf(),
+        out: out.to_path_buf(),
+        lang: None,
+        model: MODEL.into(),
+        record_llm: record.map(Path::to_path_buf),
+        replay: None,
+        target_dir: Some(target()),
+        skeleton_only: false,
+    };
+    let backend = Scripted::new(answers);
+    let result = convert_partial_with(
+        &options,
+        SELECTION,
+        Some(Model {
+            backend: &backend,
+            recorder: record.map(ReplayBackend::new),
+            limits,
+        }),
+    );
+    let requests = backend.requests.into_inner();
+    dump_requests(&requests);
+    Run {
+        result,
+        requests,
+        out: out.to_path_buf(),
+    }
+}
+
+/// With `RUSTPORT_DUMP_PROMPTS=<folder>` set, every request of a scripted
+/// run is written into that folder (`<test>.<run>.<request>.txt`), to
+/// read what a model would be sent before one is asked.
+fn dump_requests(requests: &[LlmRequest]) {
+    static RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let Some(dir) = std::env::var_os("RUSTPORT_DUMP_PROMPTS") else {
+        return;
+    };
+    let run = RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let thread = std::thread::current();
+    let test = thread.name().unwrap_or("test").replace("::", ".");
+    for (n, request) in requests.iter().enumerate() {
+        write(
+            &PathBuf::from(&dir).join(format!("{test}.{run}.{}.txt", n + 1)),
+            &format!(
+                "==== model\n{}\n==== system\n{}\n==== prompt\n{}",
+                request.model, request.system, request.prompt
+            ),
+        );
+    }
+}
+
+/// Nothing of this machine or this run may be in a request: a recording
+/// is keyed on the text, and a prompt is sent to a model.
+fn assert_no_local_text(requests: &[LlmRequest], dirs: &[&Path]) {
+    let mut local: Vec<String> = dirs.iter().map(|d| d.display().to_string()).collect();
+    local.push(target().display().to_string());
+    for name in ["HOME", "XDG_CACHE_HOME", "CARGO_HOME", "RUSTUP_HOME"] {
+        if let Ok(value) = std::env::var(name)
+            && value.len() > 3
+        {
+            local.push(value);
+        }
+    }
+    for request in requests {
+        for text in [&request.system, &request.prompt] {
+            for value in &local {
+                assert!(!text.contains(value.as_str()), "{value} in:\n{text}");
+            }
+            for word in [
+                "reference-partial",
+                "reference-rust",
+                "rustport-partial-answer",
+            ] {
+                assert!(!text.contains(word), "{word} in:\n{text}");
+            }
+        }
+    }
+}
+
+/// Issue #110's completion, with a scripted model: the fill is accepted
+/// on the five conditions, and what was recorded replays through the
+/// command with no model. The recording is made on a copy that has a
+/// marker where the hand-written references are and replayed on a copy
+/// without those folders: a replay finds its answer only under the exact
+/// prompt, so nothing of them is in any prompt.
+#[test]
+fn a_fill_is_accepted_and_its_recording_replays_without_the_reference_folders() {
+    let _serial = serial();
+    const MARKER: &str = "RUSTPORT_REFERENCE_MARKER_7f3a91";
+    let dir = tempfile::tempdir().unwrap();
+    let marked = dir.path().join("marked");
+    copy_sample("samples/python/dupfind", &marked);
+    for file in [
+        "reference-partial/core/src/textcore.rs",
+        "reference-partial/core/src/lib.rs",
+        "reference-partial/rustport-partial.toml",
+        "reference-rust/src/main.rs",
+        "reference-rust/src/textcore.rs",
+    ] {
+        write(&marked.join(file), &format!("// {MARKER}\n"));
+    }
+    let recording = dir.path().join("recording");
+    let run = fill(
+        &marked,
+        &dir.path().join("out"),
+        vec![Ok(block(&dupfind_answer()))],
+        DEFAULT_LIMITS,
+        Some(&recording),
+    );
+    assert!(run.accepted(), "{}", run.report());
+
+    // One request: the five functions of the one module.
+    assert_eq!(run.requests.len(), 1);
+    let request = &run.requests[0];
+    assert_eq!(request.model, MODEL);
+    assert!(
+        request
+            .system
+            .starts_with("You translate Python functions into Rust for a partial conversion."),
+        "{}",
+        request.system
+    );
+    assert_no_local_text(&run.requests, &[dir.path()]);
+    for text in [&request.system, &request.prompt] {
+        assert!(!text.contains(MARKER), "{text}");
+    }
+    // The original of the bundle's functions, and of no other function
+    // of the file.
+    for shown in [
+        "def normalize(name: str) -> str:",
+        "def edit_distance(a: str, b: str) -> int:",
+        "def near_pairs(names: list[str], max_distance: int)",
+        "def group_pairs(count: int, pairs: list[tuple[int, int, int]])",
+        "_NORMALIZED = {}",
+    ] {
+        assert!(
+            request.prompt.contains(shown),
+            "{shown}:\n{}",
+            request.prompt
+        );
+    }
+    for hidden in ["def fingerprint", "def sort_names", "def cached_normalize"] {
+        assert!(
+            !request.prompt.contains(hidden),
+            "{hidden}:\n{}",
+            request.prompt
+        );
+    }
+    // What it is asked, and how the boundary calls it.
+    for asked in [
+        "Write these functions of src/textcore.rs, converted from `textcore.py`:",
+        "- `pub fn edit_distance(a: &str, b: &str) -> i64` (free function, Python `edit_distance`).",
+        "- free function `normalized` (Python `_NORMALIZED`): write the signature too;",
+        "- Python function `near_pairs` of `textcore.py` calls `partial_core::textcore::near_pairs`: `names`: `Vec<String>` by reference, `max_distance`: `i64` by value; the result is `Vec<(i64, i64, i64)>`, and an `Err` is raised in Python.",
+    ] {
+        assert!(
+            request.prompt.contains(asked),
+            "{asked}:\n{}",
+            request.prompt
+        );
+    }
+
+    // The fill's report: every condition, every function, one call.
+    let report = run.report();
+    assert_eq!(report["schema_version"], 1);
+    assert_eq!(report["lang"], "python");
+    assert_eq!(report["accepted"], true);
+    for condition in [
+        "compare_passed",
+        "cases_same",
+        "functions_same",
+        "core_failures_none",
+        "all_compared",
+    ] {
+        assert_eq!(report["conditions"][condition], true, "{condition}");
+    }
+    assert_eq!(report["conditions"]["reasons"], serde_json::json!([]));
+    assert_eq!(report["reasons"], serde_json::json!([]));
+    let functions = report["functions"].as_array().unwrap();
+    let ids: Vec<&str> = functions
+        .iter()
+        .map(|f| f["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            "textcore::normalized",
+            "textcore::normalize",
+            "textcore::edit_distance",
+            "textcore::near_pairs",
+            "textcore::group_pairs"
+        ]
+    );
+    for function in functions {
+        assert_eq!(function["written"], true, "{function}");
+        assert_eq!(function["asked"], 1, "{function}");
+        assert_eq!(function["compile_fixes"], 0, "{function}");
+        assert!(function.get("failure").is_none(), "{function}");
+    }
+    assert_eq!(functions[0]["signature_by"], "model");
+    assert_eq!(functions[1]["signature_by"], "rules");
+    assert_eq!(report["llm"]["model"], MODEL);
+    assert_eq!(report["llm"]["calls"], 1);
+    assert_eq!(report["llm"]["replay"], false);
+    assert_eq!(run.purposes(), ["fill"]);
+    assert_eq!(report["speed"]["rule"], "faster");
+    assert!(report["speed"]["original_ms"].as_f64().unwrap() > 0.0);
+    assert!(report["speed"]["partial_ms"].as_f64().unwrap() > 0.0);
+    assert!(report["speed"]["met"].is_boolean());
+
+    // The comparison's own report, and the core the model wrote.
+    let compared = run.json("rustport-partial-report.json");
+    assert_eq!(compared["passed"], 15);
+    assert_eq!(compared["unchecked_functions"], serde_json::json!([]));
+    let core = run.core();
+    assert!(
+        core.contains("fn list_slot(") && !core.contains("todo!()"),
+        "{core}"
+    );
+    assert!(
+        core.contains("pub static NORMALIZED_STATE: std::cell::RefCell<IndexMap<String, String>>"),
+        "{core}"
+    );
+
+    // The recording: its info and the one answer.
+    let info: Value = serde_json::from_str(
+        &fs::read_to_string(recording.join("rustport-recording.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(info["kind"], "partial");
+    assert_eq!(info["lang"], "python");
+    assert_eq!(info["selected"].as_array().unwrap().len(), 3);
+    let recorded = |dir: &Path| -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name != "rustport-recording.json")
+            .collect();
+        names.sort();
+        names
+    };
+    let answers = recorded(&recording);
+    assert_eq!(answers.len(), 1, "{answers:?}");
+
+    // The command replays it on a copy without the reference folders,
+    // under another folder name and another temporary base.
+    let plain = dir.path().join("plain");
+    copy_sample("samples/python/dupfind", &plain);
+    let replayed = dir.path().join("out-replayed");
+    let out = rustport()
+        .arg("convert")
+        .arg(&plain)
+        .args(["--partial", SELECTION, "--model", MODEL, "--replay"])
+        .arg(&recording)
+        .arg("--target-dir")
+        .arg(target())
+        .arg("--out")
+        .arg(&replayed)
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}{}",
+        stdout_text(&out),
+        stderr_text(&out)
+    );
+    assert!(
+        stdout_text(&out).contains("수락했습니다"),
+        "{}",
+        stdout_text(&out)
+    );
+    assert_eq!(recorded(&recording), answers, "a replay adds no file");
+    let again: Value = serde_json::from_str(
+        &fs::read_to_string(replayed.join("rustport-partial-fill.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(again["accepted"], true);
+    assert_eq!(again["llm"]["replay"], true);
+    assert_eq!(again["llm"]["calls"], 1);
+    assert_eq!(
+        fs::read_to_string(replayed.join("core/src/textcore.rs")).unwrap(),
+        core
+    );
+}
+
+/// The feedback: a core whose `edit_distance` is wrong compiles, the
+/// comparison finds the differences, and the next request shows them
+/// (counts and calls, no times). The corrected function is accepted.
+#[test]
+fn what_the_comparison_finds_goes_into_the_next_request() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("dupfind");
+    copy_sample("samples/python/dupfind", &project);
+    let fixed = function_of(&dupfind_answer(), "edit_distance");
+    let run = fill(
+        &project,
+        &dir.path().join("out"),
+        vec![Ok(block(&wrong_distance())), Ok(block(&fixed))],
+        DEFAULT_LIMITS,
+        None,
+    );
+    assert!(run.accepted(), "{}", run.report());
+    assert_eq!(run.purposes(), ["fill", "feedback"]);
+    assert_eq!(run.requests.len(), 2);
+    assert_no_local_text(&run.requests, &[dir.path()]);
+    let feedback = &run.requests[1].prompt;
+    // The same fixed start as the first request (a prompt cache keeps it).
+    let shared = run.requests[0].prompt.find("The core crate:").unwrap();
+    assert_eq!(feedback[..shared], run.requests[0].prompt[..shared]);
+    for shown in [
+        // The code as it stands, and what the comparison found.
+        "// file: src/textcore.rs",
+        "let cost = if ca == cb { 0 } else { 2 };",
+        "of 15 give what the original gives.",
+        "- `textcore.py:edit_distance`: calls ",
+        "calls whose result differs from the original's:",
+        "\"expected\":",
+        "Find the functions that cause these differences",
+    ] {
+        assert!(feedback.contains(shown), "{shown}:\n{feedback}");
+    }
+    assert!(!feedback.contains("Cases: 15 of 15"), "{feedback}");
+    // No time the comparison measured: the next run's would differ.
+    for time in [
+        "original_ms",
+        "partial_ms",
+        "original_us",
+        "rust_us",
+        "boundary_us",
+        "speedup",
+        "\"bench\"",
+    ] {
+        assert!(!feedback.contains(time), "{time}:\n{feedback}");
+    }
+    let core = run.core();
+    assert!(
+        core.contains("let cost = if ca == cb { 0 } else { 1 };"),
+        "{core}"
+    );
+    let report = run.report();
+    assert_eq!(report["llm"]["calls"], 2);
+    assert_eq!(report["accepted"], true);
+}
+
+/// The answer check and the compiler: an answer a build of the core
+/// would refuse never reaches the folder and its reasons are quoted in
+/// the next request; a compile error goes back with the function it is
+/// in, under the core's own file name.
+#[test]
+fn a_refused_answer_and_a_compile_error_are_asked_again() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("dupfind");
+    copy_sample("samples/python/dupfind", &project);
+    let answer = dupfind_answer();
+    // Reads the environment: a core may not.
+    let refused = with(
+        &answer,
+        "let lowered = name.to_lowercase();",
+        "let lowered = std::env::var(\"HOME\").unwrap_or_default() + &name.to_lowercase();",
+    );
+    // Does not compile, inside `near_pairs`.
+    let broken = with(
+        &answer,
+        "let mut pairs = Vec::new();",
+        "let mut pairs: Vec<(i64, i64, i64)> = \"none\";",
+    );
+    let run = fill(
+        &project,
+        &dir.path().join("out"),
+        vec![
+            Ok(block(&refused)),
+            Ok(block(&broken)),
+            Ok(block(&function_of(&answer, "near_pairs"))),
+        ],
+        DEFAULT_LIMITS,
+        None,
+    );
+    assert!(run.accepted(), "{}", run.report());
+    assert_eq!(run.purposes(), ["fill", "fill", "compile_fix"]);
+    assert_no_local_text(&run.requests, &[dir.path()]);
+
+    // The refused answer: nothing of it was kept, so all five functions
+    // are asked again, with the reason.
+    let again = &run.requests[1].prompt;
+    assert!(
+        again.contains("Your previous answer was not accepted for these reasons:\n- "),
+        "{again}"
+    );
+    let reasons = &again[again.find("Your previous answer").unwrap()..];
+    let reasons = &reasons[..reasons.find("\n\n").unwrap()];
+    assert!(reasons.contains("env"), "{reasons}");
+    assert!(
+        again.contains(
+            "- `pub fn normalize(name: &str) -> String` (free function, Python `normalize`)."
+        ),
+        "{again}"
+    );
+    assert!(!run.requests[0].prompt.contains("Your previous answer"));
+
+    // The compile error: in its function, under the core's file name.
+    let fix = &run.requests[2].prompt;
+    for shown in [
+        "The current src/textcore.rs, with line numbers:",
+        "`cargo check` reports these errors:\n\nIn `textcore::near_pairs`:\nerror[E0308]",
+        "  --> src/textcore.rs:",
+        "Reply with one ```rust block holding corrected versions of these functions",
+    ] {
+        assert!(fix.contains(shown), "{shown}:\n{fix}");
+    }
+    assert!(!fix.contains("Your previous answer"), "{fix}");
+
+    let report = run.report();
+    let near_pairs = report["functions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["id"] == "textcore::near_pairs")
+        .unwrap();
+    assert_eq!(near_pairs["asked"], 3, "{near_pairs}");
+    assert_eq!(near_pairs["compile_fixes"], 1, "{near_pairs}");
+    assert_eq!(report["llm"]["calls"], 3);
+    let notes = report["notes"].to_string();
+    assert!(notes.contains("응답을 받지 않았습니다"), "{notes}");
+    assert!(!run.core().contains("std::env"), "{}", run.core());
+}
+
+/// A result that does not meet every condition is closed as a failure:
+/// with no feedback round left, the wrong core is left with the
+/// comparison's report and the conversion is not complete.
+#[test]
+fn a_core_the_comparison_does_not_pass_is_not_accepted() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("dupfind");
+    copy_sample("samples/python/dupfind", &project);
+    let run = fill(
+        &project,
+        &dir.path().join("out"),
+        vec![Ok(block(&wrong_distance()))],
+        Limits {
+            fix_rounds: 0,
+            ..DEFAULT_LIMITS
+        },
+        None,
+    );
+    assert!(!run.accepted(), "{}", run.report());
+    assert_eq!(run.requests.len(), 1);
+    let report = run.report();
+    assert_eq!(report["accepted"], false);
+    assert_eq!(report["conditions"]["compare_passed"], false);
+    assert_eq!(report["conditions"]["all_compared"], true);
+    assert!(
+        report["conditions"]["cases_same"] == false
+            || report["conditions"]["functions_same"] == false,
+        "{report}"
+    );
+    let reasons: Vec<&str> = report["reasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r.as_str().unwrap())
+        .collect();
+    assert_eq!(
+        reasons[0],
+        "되먹임 0번 뒤에도 수락 조건을 채우지 못했습니다"
+    );
+    assert_eq!(reasons[1], "compare --partial이 통과하지 않았습니다");
+    assert!(reasons.len() > 2, "{reasons:?}");
+    // The state that was compared stays, with its report.
+    assert!(run.core().contains("else { 2 }"));
+    assert!(run.out.join("rustport-partial-report.json").is_file());
+}
+
+/// The model's limits: the call cap is counted before a request is sent,
+/// a rate limit stops the run at once, and a replay folder without the
+/// answer stops it with the request kept. No body is written.
+#[test]
+fn a_call_cap_a_rate_limit_and_a_missing_recording_stop_the_fill() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("dupfind");
+    copy_sample("samples/python/dupfind", &project);
+
+    let capped = fill(
+        &project,
+        &dir.path().join("capped"),
+        vec![Ok(block(&dupfind_answer()))],
+        Limits {
+            max_calls: 0,
+            ..DEFAULT_LIMITS
+        },
+        None,
+    );
+    assert!(!capped.accepted());
+    assert_eq!(capped.requests.len(), 0, "nothing is sent past the cap");
+    let report = capped.report();
+    assert_eq!(report["accepted"], false);
+    assert_eq!(report["llm"]["calls"], 0);
+    assert_eq!(
+        report["llm"]["stopped"],
+        "LLM 호출 상한(0회)에 닿아 멈췄습니다"
+    );
+    assert_eq!(
+        report["reasons"],
+        serde_json::json!([
+            "LLM 호출 상한(0회)에 닿아 멈췄습니다",
+            "비교까지 가지 못했습니다"
+        ])
+    );
+    assert_eq!(report["conditions"], Value::Null);
+    assert_eq!(report["speed"], Value::Null);
+    // A request the limit held back asked for nothing.
+    let functions = report["functions"].as_array().unwrap();
+    assert_eq!(functions.len(), 5);
+    for function in functions {
+        assert_eq!(function["asked"], 0, "{function}");
+        assert_eq!(function["written"], false, "{function}");
+        assert_eq!(function["failure"], "본문을 쓰지 못했습니다", "{function}");
+    }
+    // The skeleton is left as it was written.
+    assert!(capped.core().contains("todo!()"));
+    assert!(!capped.out.join("rustport-partial-report.json").exists());
+
+    let limited = fill(
+        &project,
+        &dir.path().join("limited"),
+        vec![
+            Err("API Error: 429 Too Many Requests".into()),
+            Ok(block(&dupfind_answer())),
+        ],
+        DEFAULT_LIMITS,
+        None,
+    );
+    assert!(!limited.accepted());
+    assert_eq!(limited.requests.len(), 1, "a rate limit is not retried");
+    let report = limited.report();
+    let stopped = report["llm"]["stopped"].as_str().unwrap();
+    assert!(
+        stopped.starts_with("사용 한도 오류(429)로 멈췄습니다"),
+        "{stopped}"
+    );
+    assert!(limited.core().contains("todo!()"));
+
+    // The command with an empty replay folder: the request is kept as
+    // `<key>.missed.json` and no model is asked.
+    let empty = dir.path().join("empty-recording");
+    fs::create_dir(&empty).unwrap();
+    let out_dir = dir.path().join("missed");
+    let out = rustport()
+        .arg("convert")
+        .arg(&project)
+        .args(["--partial", SELECTION, "--model", MODEL, "--replay"])
+        .arg(&empty)
+        .arg("--target-dir")
+        .arg(target())
+        .arg("--out")
+        .arg(&out_dir)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", stderr_text(&out));
+    assert!(
+        stderr_text(&out).contains("녹화된 응답이 없습니다"),
+        "{}",
+        stderr_text(&out)
+    );
+    let kept: Vec<String> = fs::read_dir(&empty)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert!(kept[0].ends_with(".missed.json"), "{kept:?}");
+    let report: Value = serde_json::from_str(
+        &fs::read_to_string(out_dir.join("rustport-partial-fill.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(report["accepted"], false);
+    assert_eq!(report["llm"]["replay"], true);
+}
+
+/// What a fill refuses before it writes anything or starts a program.
+#[test]
+fn a_fill_is_refused_before_anything_is_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("dupfind");
+    copy_sample("samples/python/dupfind", &project);
+    let out_dir = dir.path().join("out");
+    // No program can start in these runs: they must end before one would.
+    let nowhere = dir.path().join("no-programs");
+    fs::create_dir(&nowhere).unwrap();
+    let refused = |project: &Path, args: &[&str], dir_arg: Option<(&str, &Path)>| -> String {
+        let mut run = rustport();
+        run.env("PATH", &nowhere)
+            .arg("convert")
+            .arg(project)
+            .args(["--partial", SELECTION])
+            .args(args);
+        if let Some((flag, path)) = dir_arg {
+            run.arg(flag).arg(path);
+        }
+        let out = run.arg("--out").arg(&out_dir).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{}", stderr_text(&out));
+        assert!(!out_dir.exists(), "a refused fill wrote {out_dir:?}");
+        stderr_text(&out)
+    };
+
+    // A recording folder that already holds something.
+    let used = dir.path().join("used-recording");
+    write(&used.join("old.json"), "{}\n");
+    let text = refused(&project, &[], Some(("--record-llm", &used)));
+    assert!(
+        text.contains("--record-llm 폴더가 비어 있지 않습니다"),
+        "{text}"
+    );
+
+    // A project without cases: nothing could be accepted.
+    let plain = dir.path().join("plain");
+    copy_tree(&project.join("src"), &plain.join("src"));
+    let replay = dir.path().join("replay");
+    fs::create_dir(&replay).unwrap();
+    let text = refused(&plain, &["--lang", "python"], Some(("--replay", &replay)));
+    assert!(
+        text.contains("sample.toml이 없습니다") && text.contains("--skeleton-only"),
+        "{text}"
+    );
+
+    // Only the skeleton: no model, so nothing to record or replay.
+    let text = refused(&project, &["--skeleton-only"], Some(("--replay", &replay)));
+    assert!(
+        text.contains("--skeleton-only에는 --record-llm과 --replay를 쓸 수 없습니다"),
+        "{text}"
+    );
+}
+
+/// A replay folder made for something else is refused before the folder
+/// is written: a whole conversion's recording, and another selection's.
+#[test]
+fn a_recording_of_something_else_is_not_replayed() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("dupfind");
+    copy_sample("samples/python/dupfind", &project);
+    let out_dir = dir.path().join("out");
+    let replay = |info: &str| -> String {
+        let recording = dir.path().join("recording");
+        write(&recording.join("rustport-recording.json"), info);
+        let out = rustport()
+            .arg("convert")
+            .arg(&project)
+            .args(["--partial", SELECTION, "--model", MODEL, "--replay"])
+            .arg(&recording)
+            .arg("--out")
+            .arg(&out_dir)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{}", stderr_text(&out));
+        assert!(!out_dir.exists(), "a refused replay wrote {out_dir:?}");
+        stderr_text(&out)
+    };
+    let text = replay("{\"frontend\": \"python 3.13\"}\n");
+    assert!(
+        text.contains("부분 변환(convert --partial)의 녹화가 아닙니다"),
+        "{text}"
+    );
+    let text = replay(
+        "{\"kind\": \"partial\", \"lang\": \"python\", \"selected\": [\"textcore.py:fingerprint\"]}\n",
+    );
+    assert!(
+        text.contains("다른 선택으로 만들었습니다")
+            && text.contains("녹화: python textcore.py:fingerprint"),
+        "{text}"
+    );
+}
+
+/// Until their own fills land, a TypeScript or C project is told so and
+/// nothing is written.
+#[test]
+fn a_typescript_or_c_fill_is_refused_for_now() {
+    let dir = tempfile::tempdir().unwrap();
+    for (sample, selection) in [
+        ("samples/ts/namematch", "matchcore.ts:distance"),
+        ("samples/c/blockpack", "pack.c:rle_encode"),
+    ] {
+        let out_dir = dir.path().join("out");
+        let replay = dir.path().join("replay");
+        fs::create_dir_all(&replay).unwrap();
+        let out = rustport()
+            .arg("convert")
+            .arg(repo().join(sample))
+            .args(["--partial", selection, "--replay"])
+            .arg(&replay)
+            .arg("--out")
+            .arg(&out_dir)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{}", stderr_text(&out));
+        assert!(
+            stderr_text(&out).contains("아직 Python 프로젝트만 됩니다"),
+            "{}",
+            stderr_text(&out)
+        );
+        assert!(!out_dir.exists());
+    }
+}

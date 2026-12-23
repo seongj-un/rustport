@@ -19,6 +19,7 @@
 //! `reference-rust/`.
 
 pub mod prompt;
+pub mod python;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
