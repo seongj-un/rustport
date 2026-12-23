@@ -688,6 +688,168 @@ func main() {
     }
 }
 
+/// Go shares a slice or map between the values of a registry it is put in
+/// and whoever else has it; the skeleton gives each a copy. When one of
+/// them changes it, that stops with a reason.
+#[test]
+fn a_map_two_commands_change_stops() {
+    const KEPT: &str =
+        "slice or map shared with a value that package variables hold, which one of them changes";
+    let types = "
+type Command interface{ Run(args []string) }
+
+type add struct{ items map[string]int }
+
+func (c add) Run(args []string) { c.items[args[0]]++ }
+
+type count struct{ items map[string]int }
+
+func (c *count) Run(args []string) { fmt.Println(len(c.items)) }
+
+type tags map[string]int
+
+func (t tags) Run(args []string) { t[args[0]]++ }
+
+func newAdd(items map[string]int) *add { return &add{items} }
+
+func register(name string, c Command) { commands[name] = c }
+
+var commands = map[string]Command{}
+";
+    // (declarations, body of `main`, the lines of what stops there)
+    let cases: [(&str, &str, &[&str]); 19] = [
+        // The program of the review.
+        (
+            "var items = map[string]int{}\nvar all = []Command{add{items}, &count{items}}",
+            "fmt.Println(len(all))",
+            &["var all = []Command{add{items}, &count{items}}"],
+        ),
+        (
+            "var items = map[string]int{}",
+            "register(\"add\", newAdd(items)); register(\"count\", &count{items: items})",
+            &["register(\"add\", newAdd(items)); register(\"count\", &count{items: items})"],
+        ),
+        // Nothing of the two writes it, but `main` does.
+        (
+            "var items = map[string]int{}",
+            "register(\"count\", &count{items}); items[\"a\"] = 1",
+            &["register(\"count\", &count{items}); items[\"a\"] = 1"],
+        ),
+        (
+            "var items = map[string]int{\"a\": 1}",
+            "register(\"one\", &count{items}); register(\"two\", &count{items})",
+            &[],
+        ),
+        (
+            "",
+            "m := map[string]int{}; register(\"add\", add{m}); register(\"count\", &count{m})",
+            &["m := map[string]int{}; register(\"add\", add{m}); register(\"count\", &count{m})"],
+        ),
+        (
+            "",
+            "m := map[string]int{}; c := &count{}; c.items = m; register(\"c\", c); m[\"a\"] = 1",
+            &[
+                "m := map[string]int{}; c := &count{}; c.items = m; register(\"c\", c); m[\"a\"] = 1",
+            ],
+        ),
+        // Built, then given away: only the command has it.
+        (
+            "",
+            "m := map[string]int{}; m[\"a\"] = 1; register(\"add\", newAdd(m))",
+            &[],
+        ),
+        (
+            "",
+            "for _, k := range []string{\"a\", \"b\"} { m := map[string]int{k: 1}; register(k, add{m}) }",
+            &[],
+        ),
+        // Every turn of the loop gives the same map away.
+        (
+            "",
+            "m := map[string]int{}; for _, k := range []string{\"a\", \"b\"} { register(k, add{m}) }",
+            &[
+                "m := map[string]int{}; for _, k := range []string{\"a\", \"b\"} { register(k, add{m}) }",
+            ],
+        ),
+        (
+            "",
+            "m := map[string]int{}; show := func() { fmt.Println(len(m)) }; register(\"add\", add{m}); show()",
+            &[
+                "m := map[string]int{}; show := func() { fmt.Println(len(m)) }; register(\"add\", add{m}); show()",
+            ],
+        ),
+        // The map is the command.
+        (
+            "",
+            "t := tags{}; register(\"a\", t); register(\"b\", t)",
+            &["t := tags{}; register(\"a\", t); register(\"b\", t)"],
+        ),
+        ("", "register(\"a\", tags{}); register(\"b\", tags{})", &[]),
+        (
+            "var items = map[string]int{}",
+            "register(\"a\", tags(items)); fmt.Println(len(items))",
+            &["register(\"a\", tags(items)); fmt.Println(len(items))"],
+        ),
+        // A part of another value.
+        (
+            "type store struct{ items map[string]int }\nvar st = &store{items: map[string]int{}}",
+            "register(\"add\", add{st.items}); register(\"count\", &count{st.items})",
+            &["register(\"add\", add{st.items}); register(\"count\", &count{st.items})"],
+        ),
+        // The value a method is called on keeps what it gives away.
+        (
+            "type app struct{ items map[string]int }\nfunc (a *app) build() { register(\"add\", add{a.items}) }",
+            "a := &app{items: map[string]int{}}; a.build(); fmt.Println(len(a.items))",
+            &["func (a *app) build() { register(\"add\", add{a.items}) }"],
+        ),
+        (
+            "type app struct{ items map[string]int }\nfunc (a *app) build() { register(\"count\", &count{a.items}) }\nfunc (a *app) put() { a.items[\"x\"] = 1 }",
+            "a := &app{items: map[string]int{}}; a.build(); a.put()",
+            &["func (a *app) build() { register(\"count\", &count{a.items}) }"],
+        ),
+        (
+            "type app struct{ items map[string]int }\nfunc (a *app) build() { register(\"count\", &count{a.items}) }",
+            "a := &app{items: map[string]int{}}; a.build()",
+            &[],
+        ),
+        // The initial value stops already, once.
+        (
+            "var items = map[string]int{}\nvar one = add{items}",
+            "items[\"a\"] = 1; one.Run(nil)",
+            &[],
+        ),
+        (
+            "var items = []string{\"b\", \"a\"}\ntype show struct{ names []string }\nfunc (s show) Run(args []string) { fmt.Println(s.names) }",
+            "register(\"show\", show{items})",
+            &[],
+        ),
+    ];
+    for (decls, body, want) in cases {
+        let text = format!(
+            "package main\n\nimport \"fmt\"\n{types}\n{decls}\n\nfunc main() {{\n\t{body}\n}}\n"
+        );
+        let program = extract(&[("main.go", &text)]);
+        let mut stops: Vec<&str> = program
+            .unsupported
+            .iter()
+            .filter(|u| u.construct == KEPT)
+            .map(|u| u.excerpt.as_str())
+            .collect();
+        stops.dedup();
+        let want: Vec<String> = want
+            .iter()
+            .map(|line| line.chars().take(120).collect())
+            .collect();
+        assert_eq!(stops, want, "{decls}\n{body}");
+    }
+    // The same two holders where no package variable holds an interface.
+    let text = format!("package main\n\nimport \"fmt\"\n{types}\nfunc main() {{\n\tm := map[string]int{{}}\n\tadd{{m}}.Run(nil)\n\t(&count{{m}}).Run(nil)\n}}\n")
+        .replace("commands[name] = c", "c.Run(nil)")
+        .replace("var commands = map[string]Command{}\n", "");
+    let program = extract(&[("main.go", &text)]);
+    assert!(program.unsupported.is_empty(), "{:?}", program.unsupported);
+}
+
 /// An interface's method changes a pointer, slice or map parameter when a
 /// type that implements it does: the trait, every type and the callers
 /// lend it `&mut`.

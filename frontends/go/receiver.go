@@ -256,6 +256,8 @@ func (x *extractor) analyzeReceivers() {
 			}
 		}
 	}
+	x.findKeepers()
+	x.analyzeParams()
 	x.findReentrant()
 }
 

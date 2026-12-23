@@ -90,6 +90,13 @@ type extractor struct {
 	ifaceFlags map[*types.Var]useFlags
 	ifaceLinks []ifaceLink
 	lentMut    map[*types.Var]bool
+	// keepers are the types a registered value is made of, changing the
+	// ones with a method that writes what its receiver shares
+	// (findKeepers); sharing the specs sharesWritten stopped at
+	// (checkKept).
+	keepers  map[*types.TypeName]keeper
+	changing map[*types.TypeName]bool
+	sharing  map[*ast.ValueSpec]bool
 }
 
 func extract(src, goroot string) (*Program, error) {
@@ -118,6 +125,7 @@ func extract(src, goroot string) (*Program, error) {
 		methodsNamed:   map[string][]*types.Func{},
 		ifaceFlags:     map[*types.Var]useFlags{},
 		lentMut:        map[*types.Var]bool{},
+		sharing:        map[*ast.ValueSpec]bool{},
 	}
 	x.index()
 	for _, fd := range x.allFuncs() {
@@ -151,6 +159,7 @@ func extract(src, goroot string) (*Program, error) {
 			x.checkAddresses(p, f)
 		}
 	}
+	x.checkKept()
 	x.settleFlagTargets()
 	if main, ok := m.pkgs[m.path]; ok && main.name == "main" {
 		for _, f := range main.files {
@@ -538,6 +547,7 @@ func (x *extractor) valueItems(p *pkg, f *file, d *ast.GenDecl, s *ast.ValueSpec
 				// another variable stops wherever it is made
 				// (checkAddresses).
 				if x.sharesWritten(p.info, value, o) {
+					x.sharing[s] = true
 					x.m.unsupported(f.rel, n.Pos(), "package variable whose initial value shares a slice or map with a package variable the code changes")
 				}
 				c.ErrorText = errorsNewText(p.info, value)

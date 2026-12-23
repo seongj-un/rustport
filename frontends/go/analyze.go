@@ -37,6 +37,10 @@ type useFlags struct {
 	passed bool
 	// nilCheck: compared with nil.
 	nilCheck bool
+	// kept: a slice or map put in a value that package variables may hold
+	// (keptAs); keptWritten: in one that a method of such a value may
+	// write into.
+	kept, keptWritten bool
 }
 
 // owned: the function needs its own value (a Vec or map by value): it
@@ -55,6 +59,8 @@ func (f *useFlags) merge(o useFlags) {
 	f.addressed = f.addressed || o.addressed
 	f.passed = f.passed || o.passed
 	f.nilCheck = f.nilCheck || o.nilCheck
+	f.kept = f.kept || o.kept
+	f.keptWritten = f.keptWritten || o.keptWritten
 }
 
 // mutatingStd are the standard functions that change their first
@@ -337,13 +343,13 @@ climb:
 			f.rebound = true
 		}
 		for j, rhs := range p.Rhs {
-			if rhs != cur || inside {
+			if rhs != cur || len(p.Lhs) != len(p.Rhs) {
 				continue
 			}
-			if len(p.Lhs) != len(p.Rhs) {
-				continue
+			x.keptInPlace(p.Lhs[j], cur, info, f)
+			if !inside {
+				x.aliasedInto(p.Lhs[j], info, root, depth, f)
 			}
-			x.aliasedInto(p.Lhs[j], info, root, depth, f)
 		}
 	case *ast.ValueSpec:
 		for j, v := range p.Values {
@@ -391,9 +397,13 @@ climb:
 		if !inside || isRefType(info.TypeOf(cur)) {
 			f.stored = true
 		}
+		x.keptInLiteral(stack, i, cur, info, f)
 	case *ast.KeyValueExpr:
 		if p.Value == cur && (!inside || isRefType(info.TypeOf(cur))) {
 			f.stored = true
+		}
+		if p.Value == cur {
+			x.keptInLiteral(stack, i, cur, info, f)
 		}
 	case *ast.BinaryExpr:
 		if (p.Op == token.EQL || p.Op == token.NEQ) && !inside {
@@ -474,6 +484,10 @@ func (x *extractor) argUse(call *ast.CallExpr, k int, inside bool, info *types.I
 		// it shares.
 		if b, ok := tv.Type.Underlying().(*types.Basic); !ok || b.Info()&types.IsString == 0 {
 			f.passed = f.passed || shared
+			if t := info.TypeOf(call.Args[k]); len(x.keepers) > 0 && holdsShared(t, 0) {
+				x.keptAs(tv.Type, f) // `tagSet(items)`
+				x.keptBy(tv.Type, t, f)
+			}
 		}
 		return
 	}
@@ -515,6 +529,13 @@ func (x *extractor) argUse(call *ast.CallExpr, k int, inside bool, info *types.I
 	f.passed = f.passed || pf.passed
 	if pf.owned() && !inside {
 		f.stored = true
+	}
+	if len(x.keepers) > 0 {
+		x.keptBy(pv.Type(), info.TypeOf(call.Args[k]), f)
+		if all, ok := x.ifaceFlags[pv]; ok {
+			pf = all
+		}
+		f.kept, f.keptWritten = f.kept || pf.kept, f.keptWritten || pf.keptWritten
 	}
 }
 
