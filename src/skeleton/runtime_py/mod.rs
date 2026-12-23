@@ -367,15 +367,33 @@ pub fn float_repr(x: f64) -> String {
     format!("{sign}{body}")
 }
 
-/// The shortest round-trip digits of a positive finite `x` and the decimal
-/// exponent of the first digit.
+/// The shortest digits that read back as a positive finite `x` and the
+/// decimal exponent of the first one. When two such forms are equally near,
+/// CPython takes the even last digit and Rust the larger one:
+/// 992800745259014.25 ends in `.2`, not `.3` (issue #196).
 fn shortest_digits(x: f64) -> (String, i32) {
-    let scientific = format!("{x:e}");
-    let (mantissa, exponent) = scientific
-        .split_once('e')
-        .expect("`{:e}` always writes an exponent");
-    let digits: String = mantissa.chars().filter(|c| *c != '.').collect();
-    (digits, exponent.parse().expect("a decimal exponent"))
+    let parts = |scientific: String| {
+        let (mantissa, exponent) = scientific
+            .split_once('e')
+            .expect("`{:e}` always writes an exponent");
+        let digits: String = mantissa.chars().filter(|c| *c != '.').collect();
+        (digits, exponent.parse::<i32>().expect("a decimal exponent"))
+    };
+    let near = parts(format!("{x:e}"));
+    // A double with p binary places has exactly p decimals, the last one a
+    // 5. So it lies halfway when p is one more than the decimals of `near`.
+    let places = near.0.len() as i32 - near.1;
+    if (1..64).contains(&places) && (x * (1_u64 << places) as f64) % 2.0 == 1.0 {
+        let (mut digits, exponent) = parts(format!("{x:.*e}", near.0.len()));
+        digits.pop();
+        // Below a power of two the smaller form can read back as another
+        // number (2^-24).
+        let written = format!("{digits}e{}", exponent + 1 - digits.len() as i32);
+        if digits.ends_with(['0', '2', '4', '6', '8']) && written.parse() == Ok(x) {
+            return (digits, exponent);
+        }
+    }
+    near
 }
 
 /// `a / b` for floats.
