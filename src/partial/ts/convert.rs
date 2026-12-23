@@ -15,8 +15,8 @@ use crate::partial::convert::{bundle_of, prepare_out};
 use crate::partial::ts::bind;
 use crate::partial::ts::suggest::{analyze, boundaries, entry_file, read_ts};
 use crate::partial::ts::{self as tsp, TS_PLAN_SCHEMA_VERSION, TsBoundFn, TsParam, TsPlan};
-use crate::partial::{PLAN_FILE, SELECTION_FILE, core_crate, selection_toml};
-use crate::skeleton::{self, Skeleton, SlotKind};
+use crate::partial::{PLAN_FILE, SELECTION_FILE, core_crate, fill, selection_toml};
+use crate::skeleton::{self, Filled, Skeleton, SlotKind};
 use crate::text::{escape_controls, show_path};
 
 /// What the rules make of a selection.
@@ -117,10 +117,23 @@ pub fn plan_for(
     Ok(Planned { plan, core, others })
 }
 
-/// `rustport convert --partial` on a TypeScript project.
-pub fn convert_partial(options: &ConvertOptions, selected: Vec<String>) -> Result<bool, Error> {
+/// `rustport convert --partial` on a TypeScript project: the skeleton
+/// core, the bind crate and the linked copy; then, unless
+/// `--skeleton-only`, the model writes the core's bodies (stage 5B,
+/// [`fill`]). `model`: a test's own backend; `None` is `claude`, or the
+/// `--replay` recordings.
+pub fn convert_partial(
+    options: &ConvertOptions,
+    selected: Vec<String>,
+    model: Option<fill::Model<'_>>,
+) -> Result<bool, Error> {
     let isolation = convert::isolation()?;
     let Planned { plan, core, others } = plan_for(&options.project, options.lang, selected, false)?;
+    if !options.skeleton_only
+        && let Some(dir) = &options.replay
+    {
+        fill::check_replay(dir, &plan.lang, &plan.selected)?;
+    }
     prepare_out(&options.out)?;
     let out = &options.out;
     convert::write_crate(&out.join("core"), &core_crate::library_files(&core))?;
@@ -151,6 +164,37 @@ pub fn convert_partial(options: &ConvertOptions, selected: Vec<String>) -> Resul
         say!("  core  {}", escape_controls(id));
     }
     say!("결과: {}", show_path(out));
+    if !options.skeleton_only {
+        // The TypeScript the prompts show, for the runtime's outline
+        // (`js::NumKey` is listed only where a `Map<number, ...>` is).
+        let shown: Vec<&str> = core.slots.iter().map(|s| s.ts_source.as_str()).collect();
+        return fill::run(
+            &fill::Job {
+                options,
+                isolation,
+                lang: "TypeScript",
+                lang_id: "ts",
+                fence: "ts",
+                core: &core,
+                // As in the build's own check of a TypeScript core
+                // (`compare::build`): the TS plan has no record structs.
+                records: &[],
+                selected: &plan.selected,
+                bundle: &plan.bundle,
+                system: fill::ts::system(),
+                runtime_intro: fill::ts::RUNTIME_INTRO,
+                runtime_outline: crate::fill::prompt::runtime_outline(
+                    &core.outline(&Filled::default()),
+                    &shown.join("\n"),
+                ),
+                boundary: fill::ts::boundary(&plan.functions),
+                extra: Vec::new(),
+                speed: fill::SpeedRule::Faster,
+                check_core: crate::partial::ts::compare::check_core,
+            },
+            model,
+        );
+    }
     crate::partial::ts::compare::build(out, options.target_dir.as_deref(), isolation, true)?;
     say!("cargo check: core와 bind를 확인했습니다");
     say!(

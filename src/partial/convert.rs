@@ -135,16 +135,18 @@ pub fn convert_partial_with(
     let selected = read_selection(partial)?;
     let lang = crate::partial::ts::suggest::project_lang(&options.project, options.lang)?;
     if !options.skeleton_only {
-        if matches!(lang, Lang::Ts | Lang::C) {
+        if matches!(lang, Lang::C) {
             return Err(Error::usage(
-                "--partial로 본문을 채우는 것은 아직 Python 프로젝트만 됩니다. TypeScript와 C는 --skeleton-only와 함께 쓰세요",
+                "--partial로 본문을 채우는 것은 아직 Python과 TypeScript 프로젝트만 됩니다. C는 --skeleton-only와 함께 쓰세요",
             ));
         }
         // Before anything is written: a fill needs cases to judge with.
         fill::precheck(options)?;
     }
     match lang {
-        Lang::Ts => return crate::partial::ts::convert::convert_partial(options, selected),
+        Lang::Ts => {
+            return crate::partial::ts::convert::convert_partial(options, selected, model);
+        }
         Lang::C => return crate::partial::c::convert::convert_partial(options, selected),
         _ => {}
     }

@@ -20,6 +20,7 @@
 
 pub mod prompt;
 pub mod python;
+pub mod ts;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
