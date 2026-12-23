@@ -269,6 +269,49 @@ fn a_chosen_static_c_function_is_public_in_the_core() {
     assert_eq!(f["core_failed"], 0, "{f}");
 }
 
+/// A file, a function, parameters and fields named like a Rust keyword
+/// (`match` is an everyday C function): the check of the plan refused the
+/// `r#match` the rules write.
+#[test]
+fn c_names_that_are_rust_keywords_cross_the_boundary() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = probe_sample(
+        dir.path(),
+        "match",
+        &[
+            (
+                "match.h",
+                "typedef struct { int type; int loop; } Item;\nint match(Item item, int move);\n",
+            ),
+            (
+                "match.c",
+                "#include \"match.h\"\n\nint match(Item item, int move) {\n    return item.type * 100 + item.loop * 10 + move;\n}\n",
+            ),
+            (
+                "main.c",
+                "#include <stdio.h>\n#include \"match.h\"\n\nint main(void) {\n    Item item = {1, 2};\n    printf(\"%d\\n\", match(item, 3));\n    return 0;\n}\n",
+            ),
+        ],
+    );
+    let out = rustport().arg("record").arg(&sample).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    let selection = dir.path().join("rustport-partial.toml");
+    write(&selection, "functions = [\"match.c:match\"]\n");
+    let out_dir = dir.path().join("out");
+    let out = convert(&sample, &selection, &out_dir);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    let core = out_dir.join("core/src/match_c.rs");
+    let skeleton = fs::read_to_string(&core).unwrap();
+    assert_eq!(skeleton.matches("todo!()").count(), 1, "{skeleton}");
+    let body = "item.r#type * 100 + item.r#loop * 10 + r#move";
+    write(&core, &skeleton.replace("todo!()", body));
+    let report = run_json(&compare(&sample, &out_dir), "compare --partial match");
+    assert_eq!(report["passed"], 1, "{report}");
+    assert_eq!(report["fallback_reasons"], json!({}), "{report}");
+    let f = &report["functions"]["match.c:match"];
+    assert_eq!((&f["calls"], &f["same"]), (&json!(1), &json!(1)), "{f}");
+}
+
 /// A core that writes the comparison itself (stdout, the exit) or reads
 /// recorded answers through the C runtime's I/O is refused before cargo
 /// runs.
@@ -424,6 +467,11 @@ fn the_c_bind_checks_pointers_and_lengths_before_the_core() {
     assert_eq!(
         report["unchecked_functions"],
         json!(["edge.c:never"]),
+        "{report}"
+    );
+    assert_eq!(
+        report["unchecked_reasons"],
+        json!({"edge.c:never": "기록된 호출이 없습니다(그 함수를 부르는 케이스를 더해 주세요)"}),
         "{report}"
     );
     let sum = &report["functions"]["edge.c:sum_some"];

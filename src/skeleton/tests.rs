@@ -1953,6 +1953,170 @@ fn types_written_out_inside_each_other_stay_off_the_stack() {
     assert_eq!(count(&skeletons[6], "pub struct "), 40);
 }
 
+/// Issue #137: `E<i>` holding `E<i+1>` in two fields, each time written out,
+/// doubles the unnamed structs with every interface. The structs written
+/// stay within the limit however long the chain is, and what is past it is
+/// refused with the reason; a chain within it is written as before.
+#[test]
+fn unnamed_types_that_double_stop_at_the_limit() {
+    let number = || serde_json::json!({"kind": "number"});
+    let doubling = |n: usize| {
+        let mut items: Vec<_> = (0..n)
+            .map(|i| {
+                let held = |field: &str, own: &str| {
+                    let next = ir_named("a.ts", &format!("E{}", i + 1));
+                    let own = ir_object(vec![ir_field(own, number())]);
+                    let ty = serde_json::json!({"kind": "intersection", "types": [next, own]});
+                    ir_field(field, ty)
+                };
+                ir_interface(
+                    &format!("E{i}"),
+                    i + 1,
+                    vec![held("a", "x"), held("b", "y")],
+                )
+            })
+            .collect();
+        items.push(ir_interface(
+            &format!("E{n}"),
+            n + 1,
+            vec![ir_field("v", number())],
+        ));
+        generate(&ir_program("typescript", "a.ts", items), "demo")
+    };
+    let structs = |s: &Skeleton| s.modules[0].header.matches("pub struct ").count();
+    // E<i> writes out 2 + 4 + .. + 2^(6 - i) structs, and the 7 interfaces.
+    let short = doubling(6);
+    let unnamed: usize = (1..=6).map(|k| (1 << (k + 1)) - 2).sum();
+    assert_eq!(structs(&short), unnamed + 7);
+    assert_eq!(short.notes, Vec::<String>::new());
+    // 40 interfaces would be 2^41 structs.
+    let long = doubling(40);
+    assert!(
+        long.modules[0].header.len() < 4 * super::types::UNNAMED_BYTES,
+        "{}",
+        long.modules[0].header.len()
+    );
+    assert!(
+        long.notes
+            .iter()
+            .any(|n| n.starts_with("a.ts: E0: ") && n.contains("이름 없는 타입이 너무 많습니다")),
+        "{:?}",
+        long.notes.first()
+    );
+}
+
+/// Issue #137: the unnamed types of a program may take `UNNAMED_BYTES` of
+/// makeup and name together, and not one byte more.
+#[test]
+fn the_unnamed_types_of_a_program_have_a_limit() {
+    let refused = |extra: usize| {
+        // `struct:a.ts:a:<name>:Number` is what the one unnamed struct
+        // is made of, and `HoldV` where its name comes from.
+        let around = "struct:a.ts:a:".len() + ":Number".len() + "HoldV".len();
+        let name = "x".repeat(super::types::UNNAMED_BYTES - around + extra);
+        let ty = ir_object(vec![ir_field(&name, serde_json::json!({"kind": "number"}))]);
+        let items = vec![ir_interface("Hold", 1, vec![ir_field("v", ty)])];
+        let s = generate(&ir_program("typescript", "a.ts", items), "demo");
+        let declared = s.modules[0].header.contains("pub struct HoldV {");
+        assert_eq!(declared, s.notes.is_empty());
+        !declared
+    };
+    assert!(!refused(0));
+    assert!(refused(1));
+}
+
+/// Issue #137: `type A0 = B0 & C0; type B0 = A1 & { .. }; type C0 = A1 & ..`
+/// reads A1 twice, A2 four times and so on: the parts one intersection
+/// reads have a limit, held at both sides of it here.
+#[test]
+fn an_intersection_reads_a_limited_number_of_parts() {
+    let object =
+        |name: &str| ir_object(vec![ir_field(name, serde_json::json!({"kind": "number"}))]);
+    let all_of =
+        |types: Vec<serde_json::Value>| serde_json::json!({"kind": "intersection", "types": types});
+    // The intersection is a part itself.
+    let wide = |parts: usize| {
+        let ty = all_of((1..parts).map(|_| object("x")).collect());
+        generate(
+            &ir_program("typescript", "a.ts", vec![ir_alias("Wide", 1, ty)]),
+            "demo",
+        )
+    };
+    let most = super::types::INTERSECTION_PARTS;
+    let within = wide(most);
+    assert!(within.notes.is_empty(), "{:?}", within.notes);
+    assert!(
+        within.modules[0]
+            .header
+            .contains("pub struct Wide {\n    pub x: f64,\n}")
+    );
+    let past = wide(most + 1);
+    assert!(!past.modules[0].header.contains("pub struct Wide"));
+    let reason = "교차 타입 하나가 읽는 타입이 너무 많습니다";
+    assert!(past.notes[0].contains(reason), "{:?}", past.notes);
+
+    let mut items = Vec::new();
+    for i in 0..40 {
+        let next = || ir_named("a.ts", &format!("A{}", i + 1));
+        let here = |name: &str| ir_named("a.ts", &format!("{name}{i}"));
+        items.push(ir_alias(
+            &format!("A{i}"),
+            3 * i + 1,
+            all_of(vec![here("B"), here("C")]),
+        ));
+        items.push(ir_alias(
+            &format!("B{i}"),
+            3 * i + 2,
+            all_of(vec![next(), object("b")]),
+        ));
+        items.push(ir_alias(
+            &format!("C{i}"),
+            3 * i + 3,
+            all_of(vec![next(), object("c")]),
+        ));
+    }
+    items.push(ir_alias("A40", 121, object("v")));
+    let s = generate(&ir_program("typescript", "a.ts", items), "demo");
+    let header = &s.modules[0].header;
+    assert!(
+        header.contains("pub struct A35 {\n    pub b: f64,\n    pub v: f64,\n    pub c: f64,\n}")
+    );
+    assert!(!header.contains("pub struct A0 {"));
+    assert!(
+        s.notes
+            .iter()
+            .any(|n| n.starts_with("a.ts: A0: ") && n.contains(reason)),
+        "{:?}",
+        s.notes.first()
+    );
+}
+
+/// Issue #137: `auto()` after the largest `i64` is one no `i64` holds. The
+/// enum keeps its members and has no `value()`, as with any value the rules
+/// cannot tell; one below the largest it is the largest.
+#[test]
+fn auto_past_the_largest_integer_is_a_value_not_known() {
+    let big = |first: i64| {
+        let member = |name: &str, value: serde_json::Value, source: String| serde_json::json!({"name": name, "value": value, "source": source});
+        let item = serde_json::json!({"item": "enum", "name": "Big", "exported": true, "base": "Enum",
+            "members": [
+                member("A", first.into(), first.to_string()),
+                member("B", serde_json::Value::Null, "auto()".to_string()),
+            ],
+            "snippet": ir_snippet(1)});
+        let s = generate(&ir_program("python", "a.py", vec![item]), "demo");
+        s.modules[0].header.clone()
+    };
+    let last = big(i64::MAX - 1);
+    assert!(
+        last.contains("            Big::B => 9223372036854775807,"),
+        "{last}"
+    );
+    let past = big(i64::MAX);
+    assert!(past.contains("pub enum Big {"), "{past}");
+    assert!(!past.contains("fn value("), "{past}");
+}
+
 /// Review of PR #122, the failure issue #91 names (the process aborted
 /// with a stack overflow instead of stopping with a reason): an unnamed
 /// type that holds itself. `children: (TreeNode & { index: number })[]`

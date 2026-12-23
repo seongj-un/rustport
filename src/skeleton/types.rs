@@ -241,6 +241,8 @@ pub struct Types<'p> {
     taken: BTreeSet<(String, String)>,
     /// Anonymous object and union types already declared: key to path.
     anon: BTreeMap<String, RTy>,
+    /// What they and the refused ones took of [`UNNAMED_BYTES`].
+    unnamed_bytes: usize,
     /// Error classes: (module, Rust name), in program order.
     pub error_classes: Vec<(String, String)>,
     /// Fields of every class struct, for constructors written by rules.
@@ -405,6 +407,18 @@ const RESERVED_TYPE_NAMES: &[&str] = &[
     "JsError",
 ];
 
+/// How many bytes the unnamed types of a program may take, each counted
+/// as what it is made of and the name of its place. They are written out
+/// at every place, so an interface that holds the next one in two fields
+/// doubles them per interface: 18 interfaces took more than 2 GB (issue
+/// #137). What is past the limit is refused with the reason.
+pub(super) const UNNAMED_BYTES: usize = 8 << 20;
+
+/// How many parts the fields of one intersection may be read from, itself
+/// included. `type A = B & C` where B and C hold the same next alias reads
+/// twice as many per level (issue #137).
+pub(super) const INTERSECTION_PARTS: usize = 4096;
+
 /// The tag field of a tagged union and, per member, its tag values and
 /// fields.
 type TaggedMembers<'a> = (String, Vec<(Vec<String>, Vec<FlatField<'a>>)>);
@@ -461,6 +475,7 @@ impl<'p> Types<'p> {
             decls: BTreeMap::new(),
             taken: BTreeSet::new(),
             anon: BTreeMap::new(),
+            unnamed_bytes: 0,
             error_classes: Vec::new(),
             class_fields: BTreeMap::new(),
             runtime_bases: BTreeMap::new(),
@@ -732,6 +747,21 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
         };
     }
 
+    /// Counts the unnamed type made of `parts` at the place `hint` against
+    /// [`UNNAMED_BYTES`]; `Err` with the reason when it does not fit.
+    fn count_unnamed(&self, parts: &str, hint: &str) -> Result<(), String> {
+        let mut types = self.t();
+        let bytes = types.unnamed_bytes + parts.len() + hint.len();
+        if bytes > UNNAMED_BYTES {
+            return Err(format!(
+                "이름 없는 타입이 너무 많습니다(구성과 이름을 합쳐 {}MiB까지). 타입에 이름을 지으면 한 번만 씁니다",
+                UNNAMED_BYTES >> 20
+            ));
+        }
+        types.unnamed_bytes = bytes;
+        Ok(())
+    }
+
     /// Declares one item (the first time [`Pass::resolve`] meets it).
     async fn declare(&self, file: String, name: String) {
         let key = (file, name);
@@ -955,9 +985,18 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
         let mut merging = false;
         let mut inside = BTreeSet::new();
         let mut parts = vec![Part::Read(ty)];
+        let mut read = 0;
         while let Some(part) = parts.pop() {
             let ty = match part {
-                Part::Read(ty) => ty,
+                Part::Read(ty) => {
+                    read += 1;
+                    if read > INTERSECTION_PARTS {
+                        return Err(format!(
+                            "교차 타입 하나가 읽는 타입이 너무 많습니다({INTERSECTION_PARTS}개까지)"
+                        ));
+                    }
+                    ty
+                }
                 Part::Left(alias) => {
                     inside.remove(&alias);
                     continue;
@@ -1814,6 +1853,7 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
             if let Some(name) = self.unnamed(&parts) {
                 return Err(format!("자기 자신을 담는 이름 없는 유니언 {name}"));
             }
+            self.count_unnamed(&parts, hint)?;
             let name = self.t().claim(module, names::pascal(hint));
             self.set_unnamed(&parts, Some(&name));
             let ty = self.declare_tagged(module, &name, "", members, file).await;
@@ -1847,6 +1887,7 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
         if let Some(name) = self.unnamed(&parts) {
             return Err(format!("자기 자신을 담는 이름 없는 객체 타입 {name}"));
         }
+        self.count_unnamed(&parts, hint)?;
         let name = self.t().claim(module, names::pascal(hint));
         self.set_unnamed(&parts, Some(&name));
         let ty = self.declare_struct(module, &name, &[], fields, file).await;
@@ -2052,7 +2093,7 @@ enum EnumValue {
 /// The values of an enum's members: literals as written, `auto()` as
 /// Python numbers it (`Enum`: the last integer plus one, from 1;
 /// `StrEnum`: the member name in lower case). `None` when a value is
-/// neither, or the kinds are mixed.
+/// neither or does not fit an `i64`, or the kinds are mixed.
 fn enum_values(e: &ir::EnumDecl) -> Option<Vec<EnumValue>> {
     let mut out: Vec<EnumValue> = Vec::new();
     for m in &e.members {
@@ -2066,7 +2107,7 @@ fn enum_values(e: &ir::EnumDecl) -> Option<Vec<EnumValue>> {
                     EnumValue::Int(i) => Some(*i),
                     EnumValue::Str(_) => None,
                 });
-                EnumValue::Int(last.map_or(1, |i| i + 1))
+                EnumValue::Int(last.map_or(Some(1), |i| i.checked_add(1))?)
             }
             _ => return None,
         };
