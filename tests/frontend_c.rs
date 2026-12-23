@@ -877,6 +877,17 @@ fn string_tables_are_constants_unless_the_program_may_change_them() {
         (grid, "char *b = strchr(@[1], 'b'); *b = 'x';", Err(CHANGED)),
         (
             grid,
+            "char *end; strtol(@[1], &end, 10); *end = 'x';",
+            Err(CHANGED),
+        ),
+        (
+            grid,
+            "char *end; strtod(@[0], &end); *end = 'x';",
+            Err(CHANGED),
+        ),
+        (grid, "printf(\"%ld\", strtol(@[1], NULL, 10));", Ok(rows)),
+        (
+            grid,
             "char *b = memchr(@, 'b', sizeof @); *b = 'x';",
             Err(CHANGED),
         ),

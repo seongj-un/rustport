@@ -234,6 +234,20 @@ const POINTER_INSIDE: &[(&str, usize)] = &[
     ("bsearch", 2),
 ];
 
+/// Standard functions that put such a pointer where their second argument
+/// points, unless it is `NULL` (`strtol(text, &end, 10)`).
+const END_POINTER: &[&str] = &[
+    "strtod",
+    "strtof",
+    "strtoimax",
+    "strtol",
+    "strtold",
+    "strtoll",
+    "strtoul",
+    "strtoull",
+    "strtoumax",
+];
+
 /// What a function body does with its parameters (by clang node id).
 #[derive(Debug, Default)]
 struct BodyFacts {
@@ -516,7 +530,8 @@ fn pointer_params(fns: &[FnParams]) -> (BTreeSet<String>, BTreeSet<String>) {
 /// ([`PRINTED_ARGUMENTS`]), compared, or under `sizeof` only read it;
 /// assigned to, `&T[i]`, or handed to any other pointer it may change. So it
 /// may through the pointer `strchr` and the like return
-/// ([`POINTER_INSIDE`]). A pointer cast back from `const` is not followed.
+/// ([`POINTER_INSIDE`], [`END_POINTER`]). A pointer cast back from `const`
+/// is not followed.
 /// The files share the names: a `static` table counts as changed when
 /// another file changes its own of the same name.
 fn changed_globals(units: &[Unit]) -> BTreeSet<String> {
@@ -583,7 +598,10 @@ fn global_uses(
             .find(|(name, _)| Some(*name) == callee)
             .map_or(usize::MAX, |(_, at)| *at)
     };
-    let (printed, inside) = (place(PRINTED_ARGUMENTS), place(POINTER_INSIDE));
+    let printed = place(PRINTED_ARGUMENTS);
+    let gives_end = callee.is_some_and(|name| END_POINTER.contains(&name))
+        && !clang::children(node).get(2).is_some_and(is_null_constant);
+    let inside = if gives_end { 1 } else { place(POINTER_INSIDE) };
     // `inner`, and the lists clang names (`array_filler`).
     let lists = node
         .as_object()
