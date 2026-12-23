@@ -698,6 +698,163 @@ fn a_fill_is_accepted_and_its_recording_replays_without_the_reference_folders() 
     );
 }
 
+/// A selection over two files (dupfind's `edit_distance` and the
+/// `read_names` of `handlers.py`): each module of the core gets a request
+/// of its own, in the skeleton's order, that shows the original of what
+/// that module is asked and of no other function, while both show the
+/// whole core's outline and how the boundary calls each chosen function.
+/// Each answer lands in its module's file, and the recording of the two
+/// replays. (`textcore.py` brings its module value `_NORMALIZED` along:
+/// the skeleton keeps a module's values whether or not a chosen function
+/// uses them, and the fill asks every slot the skeleton has.)
+#[test]
+fn a_selection_over_two_files_is_asked_one_module_at_a_time() {
+    let _serial = serial();
+    const TWO_FILES: &str = "textcore.py:edit_distance,handlers.py:read_names";
+    /// How the boundary calls the chosen functions, in the order chosen.
+    const BOUNDARY: &str = "- Python function `edit_distance` of `textcore.py` calls `partial_core::textcore::edit_distance`: `a`: `String` by reference, `b`: `String` by reference; the result is `i64`.\n- Python function `read_names` of `handlers.py` calls `partial_core::handlers::read_names`: `body`: `String` by reference; the result is `Vec<String>`.\n";
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("dupfind");
+    copy_sample("samples/python/dupfind", &project);
+    let recording = dir.path().join("recording");
+    let whole = dupfind_answer();
+    let textcore_answer = format!(
+        "{}\n{}",
+        function_of(&whole, "normalized"),
+        function_of(&whole, "edit_distance")
+    );
+    let run = fill_of(
+        TWO_FILES,
+        &project,
+        &dir.path().join("out"),
+        vec![
+            Ok(block(&answer("dupfind/handlers.rs"))),
+            Ok(block(&textcore_answer)),
+        ],
+        DEFAULT_LIMITS,
+        Some(&recording),
+    );
+    assert!(run.accepted(), "{}", run.report());
+    assert_eq!(run.purposes(), ["fill", "fill"]);
+    assert_eq!(run.requests.len(), 2);
+    assert_no_local_text(&run.requests, &[dir.path()]);
+
+    // What each request shows of the original and asks, and what of the
+    // original it leaves out. The first is whole: one function shown, one
+    // asked.
+    let asked: [(&[&str], &[&str]); 2] = [
+        (
+            &[
+                "Python `handlers.py`, only the declarations to convert:\n\n```python\ndef read_names(body: str) -> list[str]:\n    return [line for line in body.splitlines() if line.strip()]\n```\n\nWrite these functions of src/handlers.rs, converted from `handlers.py`:\n- `pub fn read_names(body: &str) -> Vec<String>` (free function, Python `read_names`).\n\nReply with",
+            ],
+            &["def edit_distance", "def dupes", "def digest", "def stamp"],
+        ),
+        (
+            &[
+                "Python `textcore.py`, only the declarations to convert:\n\n```python\n_NORMALIZED = {}\n\ndef edit_distance(a: str, b: str) -> int:\n",
+                "Write these functions of src/textcore.rs, converted from `textcore.py`:\n- free function `normalized` (Python `_NORMALIZED`): write the signature too;",
+                "\n- `pub fn edit_distance(a: &str, b: &str) -> i64` (free function, Python `edit_distance`).\n\nReply with",
+            ],
+            &[
+                "def read_names",
+                "def normalize",
+                "def cached_normalize",
+                "def near_pairs",
+                "def group_pairs",
+            ],
+        ),
+    ];
+    for (request, (shown, hidden)) in run.requests.iter().zip(asked) {
+        let prompt = &request.prompt;
+        for &text in shown {
+            assert!(prompt.contains(text), "{text}:\n{prompt}");
+        }
+        for &text in hidden {
+            assert!(!prompt.contains(text), "{text}:\n{prompt}");
+        }
+        // Both see the whole core's outline and how the boundary calls
+        // each chosen function.
+        for text in [
+            "pub fn read_names(body: &str) -> Vec<String>",
+            "pub fn edit_distance(a: &str, b: &str) -> i64",
+            BOUNDARY,
+        ] {
+            assert!(prompt.contains(text), "{text}:\n{prompt}");
+        }
+    }
+
+    // The report: every slot asked once, in the modules' order.
+    let report = run.report();
+    let functions = report["functions"].as_array().unwrap();
+    let written: Vec<(&str, &str)> = functions
+        .iter()
+        .map(|f| {
+            (
+                f["id"].as_str().unwrap(),
+                f["signature_by"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        written,
+        [
+            ("handlers::read_names", "rules"),
+            ("textcore::normalized", "model"),
+            ("textcore::edit_distance", "rules"),
+        ]
+    );
+    for function in functions {
+        assert_eq!(function["written"], true, "{function}");
+        assert_eq!(function["asked"], 1, "{function}");
+        assert_eq!(function["compile_fixes"], 0, "{function}");
+        assert!(function.get("failure").is_none(), "{function}");
+    }
+    assert_eq!(report["llm"]["calls"], 2);
+    let modules: Vec<&str> = report["llm"]["log"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|call| call["module"].as_str().unwrap())
+        .collect();
+    assert_eq!(modules, ["handlers", "textcore"]);
+    let compared = run.json("rustport-partial-report.json");
+    assert_eq!(compared["passed"], 15);
+    assert_eq!(compared["unchecked_functions"], serde_json::json!([]));
+
+    // Each answer is in its own module's file and nowhere else.
+    let (handlers, textcore) = (
+        run.file("core/src/handlers.rs"),
+        run.file("core/src/textcore.rs"),
+    );
+    assert!(
+        handlers.contains("py::splitlines(body, false)"),
+        "{handlers}"
+    );
+    assert!(!handlers.contains("fn edit_distance"), "{handlers}");
+    assert!(
+        textcore.contains("let cost = if ca == cb { 0 } else { 1 };"),
+        "{textcore}"
+    );
+    assert!(!textcore.contains("fn read_names"), "{textcore}");
+
+    // The recording holds both answers and replays from itself.
+    let info = read_json(&recording.join("rustport-recording.json"));
+    assert_eq!(
+        info["selected"],
+        serde_json::json!(["textcore.py:edit_distance", "handlers.py:read_names"])
+    );
+    assert_eq!(answers_in(&recording).len(), 2);
+    let work = dir.path().join("replayed");
+    let again = replay_recorded("dupfind", "samples/python/dupfind", &recording, &work);
+    assert_eq!(again["llm"]["calls"], 2);
+    for (file, core) in [
+        ("out/core/src/handlers.rs", &handlers),
+        ("out/core/src/textcore.rs", &textcore),
+    ] {
+        assert_eq!(&fs::read_to_string(work.join(file)).unwrap(), core);
+    }
+}
+
 /// The feedback: a core whose `edit_distance` is wrong compiles, the
 /// comparison finds the differences, and the next request shows them
 /// (counts and calls, no times). The corrected function is accepted.
