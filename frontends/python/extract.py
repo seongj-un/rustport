@@ -908,6 +908,10 @@ IMPLICIT_CLASS_METHODS = {"__new__", "__init_subclass__", "__class_getitem__"}
 # project that reads it nowhere. Not `__name__`, which an enum's and a named
 # tuple's repr read too.
 CLASS_DESCRIPTIONS = {"__module__": (), "__qualname__": ("dataclass",), "__doc__": ("getdoc",)}
+# Bases that give a class no attribute of their own (`class_states`), and
+# built-in classes a project class may derive from.
+PLAIN_BASES = {"ABC", "Generic", "Protocol"}
+LIBRARY_BASES = {"dict", "list", "set", "frozenset", "tuple", "str", "int", "float"}
 NAMESPACE_WRITES = {"update", "setdefault", "pop", "popitem", "clear", "__setitem__", "__delitem__"}
 DYNAMIC_DUNDERS = {"__getattr__", "__getattribute__", "__setattr__", "__delattr__", "__slots__", "__class_getitem__"}
 
@@ -2701,8 +2705,13 @@ class Extractor:
 
         Issue #120: `setattr(Config, "MODE", 5)` and `delattr` count as the
         store they are, and `globals()["MODE"] = 5` as one to a module
-        constant."""
+        constant.
+
+        Issue #182: the stores to class attributes are only collected here
+        (`class_sets`); `class_states` keeps the attributes whose every
+        store it knows as state and marks the others."""
         program = self.program
+        self.class_sets = []
         by_module = program.by_module
         packages = set()
         for name in by_module:
@@ -2870,7 +2879,7 @@ class Extractor:
                     name = given.value if isinstance(given, ast.Constant) else None
                 if name in CLASS_DESCRIPTIONS and not program.reads_description(name):
                     why = f"class {name} set (nothing in the project reads it)"
-                program.mark_unsupported(rel, node, why)
+                self.class_sets.append((rel, node, why))
 
             for node in ast.walk(tree):
                 if sets_globals(node):
@@ -3104,6 +3113,279 @@ class Extractor:
                     else:
                         program.mark_unsupported(rel, node, "project module used as a value (its constants could change where the rules cannot see)")
         return found
+
+    def class_states(self, scopes):
+        """Issue #182: the attributes of project classes that the rules
+        keep as state of the class's module: marks their fields `mutated`
+        and lists the other stores to a class attribute (`class_sets`) as
+        unsupported. Runs after the modules are read (hints need their
+        imports).
+
+        A class attribute is one value that `C.count += 1` changes for
+        every reader (`C.count`, `self.count`, `cls.count`, a subclass's
+        `count`) as long as nothing gives a subclass or an object a `count`
+        of its own. So `count` of class C is kept only when every store to
+        an attribute of that name in the project is known: `C.count` where
+        the name is the class itself (its own module's, or imported), or
+        `cls.count` in a classmethod, `self.__class__.count` and
+        `type(self).count` in a method, of C when no project class derives
+        from C; or `self.count` in a class that shares no base or subclass
+        with C, which is that object's own. And only when no class above or
+        below C binds the name, nothing reaches attributes by a name chosen
+        at run time, C has no decorator or keyword that may change it, and
+        the rules can write the first value: a number, text or bool, whose
+        type every store keeps, or an empty list, dict or set whose hint
+        says what is in it (also when nothing stores it anew: it is there
+        to be filled). Any other store stops the conversion as before."""
+        program = self.program
+        states, stores = self.kept_states(scopes)
+        for key, names in states.items():
+            for field in program.classes[key]["fields"]:
+                if field["name"] in names:
+                    field["ty"], field["initializer"] = names[field["name"]]
+                    field["is_static"] = field["mutated"] = True
+        for rel, node, why in self.class_sets:
+            if id(node) not in stores:
+                program.mark_unsupported(rel, node, why)
+
+    def kept_states(self, scopes):
+        """The attributes `class_states` keeps, as {(file, class): {name:
+        (type, first value as written)}}, and the ids of the nodes of the
+        stores that change one."""
+        program = self.program
+        if any(program.attribute_index(rel)[2] for rel in program.files):
+            return {}, set()
+        # The names `setattr(x, "count", ..)` and `delattr` give.
+        texts = set()
+        for rel in program.files:
+            for node in ast.walk(program.trees[rel]):
+                if attribute_set_of(node) is not None:
+                    texts.update(a.value for a in node.args[1:2] if isinstance(a, ast.Constant))
+        classes, bases, below, by_node = {}, {}, {}, {}
+        for rel in program.files:
+            for node in ast.walk(program.trees[rel]):
+                if isinstance(node, ast.ClassDef):
+                    top = program.parents(rel).get(id(node)) is program.trees[rel]
+                    key = (rel, node.name) if top and program.module_bindings(rel).get(node.name) == 1 else (rel, node)
+                    classes[key] = (rel, node)
+                    by_node[id(node)] = key
+                    bases[key] = [self.class_at(rel, base) for base in node.bases]
+        for key, above in bases.items():
+            for base in above:
+                if base is None or isinstance(base, tuple):
+                    below.setdefault(base, []).append(key)
+
+        def reached(start, edges):
+            seen, pending = set(), [start]
+            while pending:
+                for each in edges.get(pending.pop(), ()):
+                    if not isinstance(each, str) and each not in seen:
+                        seen.add(each)
+                        pending.append(each)
+            return seen
+
+        # A base the rules do not know (None) may be any project class.
+        unknown = below.get(None, [])
+        related, derived = {}, {}
+        for key in classes:
+            derived[key] = reached(key, below).union(*({each} | reached(each, below) for each in unknown))
+            related[key] = derived[key] | reached(key, bases) | {key}  # with None for a base not known
+
+        def names_bound(node):
+            return [name for stmt in node.body for name in (
+                [stmt.name] if isinstance(stmt, SCOPE_KINDS) else [bound_name(n) for n in ast.walk(stmt)]) if name]
+
+        found = {}
+        for key, (rel, node) in classes.items():
+            if (not isinstance(key[1], str) or node.keywords or None in related[key]
+                    or any(decorator_name(d) not in ("dataclass", "total_ordering") for d in node.decorator_list)
+                    or any(base == "library class" for base in bases[key])):
+                continue
+            bound = names_bound(node)
+            for stmt in node.body:
+                target = (stmt.targets[0] if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1
+                          else stmt.target if isinstance(stmt, ast.AnnAssign) and stmt.value is not None else None)
+                if not isinstance(target, ast.Name) or bound.count(target.id) != 1 or target.id in texts:
+                    continue
+                if target.id.startswith("__") and target.id.endswith("__"):
+                    continue
+                if isinstance(stmt, ast.AnnAssign) and "ClassVar" not in ast.unparse(stmt.annotation) and node.decorator_list:
+                    continue  # a dataclass's field
+                kind = self.state_type(stmt, scopes[rel])  # (type, first value)
+                if kind is not None:
+                    found.setdefault(target.id, {})[key] = kind
+        bound_in = {}
+        for key, (_, node) in classes.items():
+            for name in found.keys() & set(names_bound(node)):
+                bound_in.setdefault(name, set()).add(key)
+
+        states, stores = {}, set()
+        for name, owners in found.items():
+            changed, kept = {}, True
+            for rel in program.files:
+                for node in program.attribute_index(rel)[0].get(name, []):
+                    if name.startswith("__") and not any(
+                            isinstance(key[1], str) and key[0] == rel and spans(classes[key][1], node) for key in owners):
+                        kept = False  # its real name goes by the class around it
+                    if isinstance(node.ctx, ast.Load):
+                        continue
+                    owner = self.state_owner(rel, node, by_node, derived)
+                    if owner in owners and self.keeps_type(rel, node, owners[owner][0]):
+                        changed.setdefault(owner, []).append(node)
+                    elif not (isinstance(owner, tuple) and owner[0] == "object"
+                              and not any(owner[1] in related[key] for key in owners)):
+                        kept = False
+            for key, kind in owners.items():
+                if (kept and not bound_in[name] & (related[key] - {key})
+                        and (key in changed or kind[0]["kind"] in ("array", "map", "set"))):
+                    states.setdefault(key, {})[name] = kind
+                    stores.update(id(node) for node in changed.get(key, ()))
+        return states, stores
+
+    def class_at(self, rel, node):
+        """The project class (file, name) expression `node` names, "other"
+        for `object`, `ABC`, `Generic` and `Protocol`, "library class" for
+        another class of Python's, or None when this does not know."""
+        program = self.program
+        if isinstance(node, ast.Subscript):
+            node = node.value
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+            # `abc.ABC` after `import abc`.
+            if program.module_bindings(rel).get(node.value.id) == 1 and any(
+                    isinstance(stmt, ast.Import) and (a.asname or a.name) == node.value.id and program.resolve_module(a.name, rel, 0) is None
+                    for stmt in program.trees[rel].body if isinstance(stmt, ast.Import) for a in stmt.names):
+                return "other" if node.attr in PLAIN_BASES else "library class"
+            return None
+        if not isinstance(node, ast.Name) or not program.global_at(rel, node, node.id):
+            return None
+        return self.class_of_name(rel, node.id)
+
+    def class_of_name(self, rel, name, depth=0):
+        """`class_at` for global `name` of module `rel`."""
+        program = self.program
+        count = program.module_bindings(rel).get(name, 0)
+        if count == 0:
+            return "other" if name == "object" else "library class" if name in BUILTIN_EXCEPTIONS or name in LIBRARY_BASES else None
+        if count != 1 or depth > 8:
+            return None
+        for stmt in program.trees[rel].body:
+            if isinstance(stmt, ast.ClassDef) and stmt.name == name:
+                return rel, name
+            if isinstance(stmt, ast.ImportFrom):
+                for a in stmt.names:
+                    if (a.asname or a.name) == name:
+                        source = program.resolve_module(stmt.module, rel, stmt.level)
+                        if source:
+                            return self.class_of_name(source, a.name, depth + 1)
+                        if stmt.level:
+                            return None
+                        return "other" if a.name in PLAIN_BASES else "library class"
+        return None
+
+    def state_owner(self, rel, node, by_node, derived):
+        """Whose attribute the store to attribute `node` changes: a project
+        class's key, ("object", the key of the class) for a `self.x`, or
+        None when this does not know."""
+        program = self.program
+        parent = program.parents(rel).get(id(node))
+        if not (isinstance(parent, ast.Assign) and any(t is node for t in parent.targets)
+                or isinstance(parent, (ast.AugAssign, ast.AnnAssign)) and parent.target is node and parent.value is not None):
+            return None
+        target = node.value
+        around = [each for each, _, _ in program.around(rel, node)]
+        method = around[1] if len(around) == 2 else None
+        inside = None
+        if isinstance(method, ast.FunctionDef) and isinstance(around[0], ast.ClassDef):
+            key = by_node[id(around[0])]
+            first = [a.arg for a in method.args.posonlyargs + method.args.args][:1]
+            if first and not program.names_in(rel, method)[0].get(first[0], 0):
+                inside = first[0]
+        decorators = [decorator_name(d) for d in method.decorator_list] if inside else []
+        by_class = inside is not None and (decorators == ["classmethod"] or not decorators and method.name in IMPLICIT_CLASS_METHODS)
+        by_object = inside is not None and not by_class and all(d in ("property", "setter", "cache") for d in decorators)
+        if isinstance(target, ast.Name):
+            if target.id == inside and by_class:
+                return key if not derived[key] else None
+            if target.id == inside and by_object:
+                return "object", key
+            found = self.class_at(rel, target)
+            return found if isinstance(found, tuple) else None
+        if by_object and objects_class(target):
+            of = target.args[0] if isinstance(target, ast.Call) else target.value
+            if isinstance(of, ast.Name) and of.id == inside and not derived[key] and not program.module_bindings(rel).get("type"):
+                return key
+        return None
+
+    def state_type(self, stmt, scope):
+        """The type of the class attribute statement `stmt` binds and its
+        first value as written, when the rules can write that value and
+        every value it holds: a number, text (as JSON) or bool, or an empty
+        list, dict or set of those by its hint. Else None."""
+        value = json_literal(literal_of(stmt.value))
+        kind = {bool: "boolean", int: "int", float: "float", str: "string"}.get(type(value))
+        if kind == "int" and not -(2 ** 63) <= value < 2 ** 63:
+            return None
+        hint = TypeReader(self.program, scope).read(stmt.annotation) if isinstance(stmt, ast.AnnAssign) else None
+        if kind is not None:
+            written = json.dumps(value, ensure_ascii=False) if kind == "string" else ast.unparse(stmt.value)
+            return ({"kind": kind}, written) if hint is None or hint == {"kind": kind} or is_unknown(hint) else None
+        empty = {"[]": "array", "list()": "array", "{}": "map", "dict()": "map", "set()": "set"}.get(ast.unparse(stmt.value))
+
+        def held(ty):
+            return (ty.get("kind") in ("int", "float", "string", "boolean") or ty.get("kind") == "array" and held(ty["element"])
+                    or ty.get("kind") == "map" and ty["key"].get("kind") in ("int", "string") and held(ty["value"]))
+
+        if empty is None or hint is None or hint.get("kind") != empty:
+            return None
+        holds = hint["element"].get("kind") in ("int", "string") if empty == "set" else held(hint)
+        return (hint, ast.unparse(stmt.value)) if holds else None
+
+    def keeps_type(self, rel, node, kind):
+        """Whether the store to attribute `node` leaves a value of type
+        `kind` there."""
+        stmt = self.program.parents(rel)[id(node)]
+        if kind["kind"] in ("array", "map", "set"):
+            return isinstance(stmt, ast.Assign) and ast.unparse(stmt.value) in {
+                "array": ("[]", "list()"), "map": ("{}", "dict()"), "set": ("set()",)}[kind["kind"]]
+        given = self.simple_kind(rel, stmt.value, lambda e: isinstance(e, ast.Attribute) and e.attr == node.attr, kind["kind"])
+        if isinstance(stmt, ast.AugAssign):
+            given = binary_kind(stmt.op, kind["kind"], given)
+        return given == kind["kind"]
+
+    def simple_kind(self, rel, value, reads_own, own):
+        """The kind of expression `value` when it is plain that it is a
+        number, text or bool: a literal, a call to `len`, `int`, `float` or
+        `str`, a parameter with such a hint, what `reads_own` says is the
+        value stored to (whose kind is `own`), or `+ - * // % /` of those;
+        "null" for `None`. Else None."""
+        program = self.program
+        if reads_own(value):
+            return own
+        if isinstance(value, ast.Constant) and value.value is None:
+            return "null"
+        literal = literal_of(value)
+        if literal is not None:
+            return {bool: "boolean", int: "int", float: "float", str: "string"}.get(type(literal))
+        if isinstance(value, ast.JoinedStr):
+            return "string"
+        if isinstance(value, ast.UnaryOp) and isinstance(value.op, ast.Not):
+            return "boolean"
+        if isinstance(value, ast.BinOp):
+            sides = [self.simple_kind(rel, side, reads_own, own) for side in (value.left, value.right)]
+            return binary_kind(value.op, *sides)
+        if isinstance(value, ast.Call) and isinstance(value.func, ast.Name):
+            named = value.func.id
+            if program.module_bindings(rel).get(named) or program.bound_here_at(rel, value.func, named):
+                return None
+            return {"len": "int", "int": "int", "float": "float", "str": "string"}.get(named)
+        if isinstance(value, ast.Name):
+            inner = [each for each, _, _ in program.around(rel, value)][-1:]
+            if inner and isinstance(inner[0], (ast.FunctionDef, ast.AsyncFunctionDef)) and not program.names_in(rel, inner[0])[0].get(value.id):
+                args = inner[0].args
+                for a in args.posonlyargs + args.args + args.kwonlyargs:
+                    if a.arg == value.id and isinstance(a.annotation, ast.Name):
+                        return {"int": "int", "float": "float", "str": "string", "bool": "boolean"}.get(a.annotation.id)
+        return None
 
     def mark_outside_rebinds(self, found):
         """A constant another module rebinds is not a `const` (the rules
@@ -4513,6 +4795,17 @@ class ObservedReader(TypeReader):
         return {"kind": "other", "text": ast.unparse(node)}
 
 
+def binary_kind(op, left, right):
+    """The kind of `left op right` for the kinds "int", "float" and
+    "string", or None."""
+    kinds = {left, right}
+    if kinds == {"string"}:
+        return "string" if isinstance(op, ast.Add) else None
+    if not kinds <= {"int", "float"} or not isinstance(op, (ast.Add, ast.Sub, ast.Mult, ast.Div, ast.FloorDiv, ast.Mod)):
+        return None
+    return "float" if "float" in kinds or isinstance(op, ast.Div) else "int"
+
+
 def is_unknown(ty):
     return ty.get("kind") in ("unknown", "any")
 
@@ -4829,6 +5122,7 @@ def main(argv):
     rebinds = extractor.outside_rebinds()
     modules = [extractor.module(rel, scopes[rel]) for rel in program.files]
     extractor.mark_outside_rebinds(rebinds)
+    extractor.class_states(scopes)
     # A pattern of a class body is a static of the module (issue #182).
     for pattern in program.patterns.values():
         if "class" in pattern:

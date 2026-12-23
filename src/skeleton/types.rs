@@ -1104,9 +1104,10 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
         }
         // Python class attributes with a literal value become associated
         // constants (`Shop.currency` is `Shop::CURRENCY`); TypeScript
-        // static fields, and other class attributes, are refused.
+        // static fields, and other class attributes, are refused. One the
+        // program changes is state of the module (`Gen::class_state`).
         let mut consts = Vec::new();
-        for field in class.fields.iter().filter(|f| f.is_static) {
+        for field in class.fields.iter().filter(|f| f.is_static && !f.mutated) {
             match python_class_const(field).filter(|_| self.python) {
                 Some(line) => consts.push(line),
                 None => {

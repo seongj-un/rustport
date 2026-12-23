@@ -350,6 +350,12 @@ pub struct ClassField {
     pub private: bool,
     /// The initializer as written (`= 0` gives `0`).
     pub initializer: Option<String>,
+    /// Python: a class attribute the program changes, all of whose stores
+    /// the frontend knows (issue #182): state of the class's module, not a
+    /// constant. Its `initializer` is a number, `True`, `False`, a JSON
+    /// string or an empty container.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mutated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

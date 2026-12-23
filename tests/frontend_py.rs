@@ -849,9 +849,10 @@ print(settings.Y, config.Z)
 /// settings`) makes `app.settings` and `from app import settings` that
 /// submodule, so stores through them rebind its constants. A store to a
 /// project class's attribute outside its class body (imported class, a
-/// chain through modules, a classmethod's `cls`) stops: the rules make
-/// class attributes constants. A parameter with the class's name is not
-/// the class.
+/// chain through modules) stops: the rules make class attributes
+/// constants. A parameter with the class's name is not the class. A
+/// classmethod's `cls.COUNT` of a class nothing derives from is state
+/// (issue #182).
 #[test]
 fn package_aliases_and_class_attribute_stores() {
     let dir = tempfile::tempdir().unwrap();
@@ -932,11 +933,7 @@ print(app.settings.F_MODE, Config.MODE)
         "class attribute set outside its class body (the rules make class attributes constants)";
     assert_eq!(
         stops,
-        [
-            ("app/klass.py", 8, class_store),
-            ("main.py", 9, class_store),
-            ("main.py", 16, class_store),
-        ]
+        [("main.py", 9, class_store), ("main.py", 16, class_store),]
     );
 }
 
@@ -945,7 +942,9 @@ print(app.settings.F_MODE, Config.MODE)
 /// (`type(self).count += 1`, `self.__class__.count += 1`, in any file,
 /// also one naming no class) and through a name assigned a project class
 /// (`alias = Config`, an alias of that, a closure reading it). A name
-/// assigned something else is not the class.
+/// assigned something else is not the class. (Since issue #182 the
+/// object's own class is state when no class derives from it: `Local` has
+/// `Inner` for that, `Alone` has none.)
 #[test]
 fn class_attribute_stores_through_the_objects_class_or_an_alias_stop() {
     let dir = tempfile::tempdir().unwrap();
@@ -972,6 +971,12 @@ class Local:
     def __init__(self) -> None:
         type(self).count += 1
         self.__class__.count += 1
+
+
+class Inner(Local): pass
+class Alone:
+    made = 0
+    def __init__(self) -> None: type(self).made += 1
 
 
 def bump(obj: object) -> None:
@@ -1028,10 +1033,10 @@ def pick() -> None:
             ("helper.py", 2, through),
             ("main.py", 8, through),
             ("main.py", 9, through),
-            ("main.py", 15, class_store),
-            ("main.py", 24, class_store),
-            ("main.py", 30, through),
-            ("main.py", 37, class_store),
+            ("main.py", 21, class_store),
+            ("main.py", 30, class_store),
+            ("main.py", 36, through),
+            ("main.py", 43, class_store),
         ]
     );
 }
@@ -1942,7 +1947,8 @@ fn module_alias_and_class_lookups_of_2000_read_in_time() {
             "klass" => {
                 main.push_str("def bump() -> None:\n");
                 for i in 0..n {
-                    main.push_str(&format!("    Config.A{i} = {}\n", i + 1));
+                    // Another type than the first value's: no state.
+                    main.push_str(&format!("    Config.A{i} = \"{i}\"\n"));
                 }
             }
             _ => {
@@ -2047,7 +2053,7 @@ fn reexported_names_cost_their_number() {
             main.push_str(&format!("from pkg import f{i}\n"));
         }
         main.push_str(
-            "\n\ndef bump() -> None:\n    Config.MODE = 2\n\n\nprint(f0(), Config.MODE)\n",
+            "\n\ndef bump() -> None:\n    Config.MODE = \"2\"\n\n\nprint(f0(), Config.MODE)\n",
         );
         fs::write(dir.path().join("pkg/__init__.py"), init).unwrap();
         fs::write(dir.path().join("pkg/impl.py"), implementation).unwrap();
@@ -2984,6 +2990,129 @@ print(Parser().read("a"))
         .unwrap();
     let fields: Vec<&str> = class.fields.iter().map(|f| f.name.as_str()).collect();
     assert_eq!(fields, ["size"]);
+}
+
+/// Issue #182: a class attribute whose every store the frontend knows is
+/// state (`mutated`, with its first value for the rules to write): a
+/// counter through the class's name, a value through `cls` or the object's
+/// class when nothing derives from it, a list with a hint that is only
+/// filled. Where another class or object could get a value of its own
+/// (`cls.x` with a subclass, `self.x`), the type changes, the first value
+/// says no type, or the store goes through a module, the store stops the
+/// conversion as before; an attribute nothing changes stays a constant.
+#[test]
+fn class_attributes_the_program_changes_are_state() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.py"),
+        r#"from typing import ClassVar
+
+import shop
+
+
+class Account:
+    _count: ClassVar[int] = 1000
+    names: ClassVar[list[str]] = []
+    rate = 0.5
+    label = "a\"b"
+    limit = 10
+
+    def __init__(self, name: str) -> None:
+        Account._count += 1
+        self.names.append(name)
+        self.__class__.rate = self.rate * 2.0
+
+    @classmethod
+    def rename(cls, label: str) -> None:
+        cls.label = label
+
+
+class Base:
+    made = 0
+
+    @classmethod
+    def make(cls) -> None:
+        cls.made += 1
+
+
+class Child(Base):
+    pass
+
+
+class Shadow:
+    size = 0
+
+    def grow(self) -> None:
+        self.size += 1
+        Shadow.size += 1
+
+
+class Mean:
+    value = 0
+
+    def add(self) -> None:
+        Mean.value += 0.5
+
+
+class Single:
+    instance = None
+
+    def __init__(self) -> None:
+        Single.instance = self
+
+
+shop.Shop.sold += 1
+Account("x")
+Account.rename("b")
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("shop.py"),
+        "class Shop:
+    sold = 0
+",
+    )
+    .unwrap();
+    let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+    let state: Vec<(&str, &str, &str)> = program
+        .modules
+        .iter()
+        .flat_map(|m| &m.items)
+        .filter_map(|item| match item {
+            Item::Class(c) => Some(c),
+            _ => None,
+        })
+        .flat_map(|c| c.fields.iter().map(move |f| (c, f)))
+        .filter(|(_, f)| f.mutated)
+        .map(|(c, f)| {
+            (
+                c.name.as_str(),
+                f.name.as_str(),
+                f.initializer.as_deref().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        state,
+        [
+            ("Account", "_count", "1000"),
+            ("Account", "names", "[]"),
+            ("Account", "rate", "0.5"),
+            ("Account", "label", r#""a\"b""#),
+        ]
+    );
+    let why =
+        "class attribute set outside its class body (the rules make class attributes constants)";
+    let stops: Vec<(u32, &str)> = program
+        .unsupported
+        .iter()
+        .map(|u| (u.line, u.construct.as_str()))
+        .collect();
+    assert_eq!(
+        stops,
+        [(28, why), (40, why), (47, why), (54, why), (57, why)]
+    );
 }
 
 /// Issue #59: a parameter of a module function every call of which (all

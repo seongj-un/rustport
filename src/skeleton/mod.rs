@@ -517,6 +517,7 @@ pub fn generate(program: &Program, package: &str) -> Skeleton {
         shared: BTreeMap::new(),
         in_order: Vec::new(),
         pattern_names: vec![String::new(); program.regex_patterns.len()],
+        class_states: BTreeMap::new(),
         python,
     };
     builder.name_values();
@@ -698,6 +699,9 @@ struct Gen<'p> {
     in_order: Vec<((u32, u32), Init)>,
     /// Python: the static of each of the program's `regex_patterns`.
     pattern_names: Vec<String>,
+    /// Python: the thread-local of each class attribute the program
+    /// changes, by (file, class, attribute).
+    class_states: BTreeMap<(String, String, String), String>,
     python: bool,
 }
 
@@ -897,11 +901,24 @@ impl Gen<'_> {
     /// Python: names the statics the rules write for `module` besides its
     /// constants: the patterns not bound to a constant (`rx =
     /// re.compile(..)` on line 14 is `RX_LINE_14`, one of a class
-    /// `PARSER_ITEM`).
+    /// `PARSER_ITEM`), and the state of the class attributes the program
+    /// changes (`Account._counter` is `ACCOUNT_COUNTER_STATE`).
     fn name_statics(&mut self, module: &ir::Module, mut taken: BTreeSet<String>) {
         for item in &module.items {
             if let Item::Const(c) = item {
                 taken.insert(shared_state_name(&c.name));
+            }
+        }
+        for item in &module.items {
+            let Item::Class(class) = item else { continue };
+            for field in class.fields.iter().filter(|f| f.mutated) {
+                let name = shared_state_name(&format!("{}_{}", class.name, field.name));
+                let name = names::unique(name, |n| taken.contains(n));
+                taken.insert(name.clone());
+                self.class_states.insert(
+                    (module.file.clone(), class.name.clone(), field.name.clone()),
+                    name,
+                );
             }
         }
         for (i, pattern) in self.program.regex_patterns.iter().enumerate() {
@@ -973,6 +990,52 @@ impl Gen<'_> {
                 )
             })
             .collect()
+    }
+
+    /// Python: the thread-locals of the attributes of `class` the program
+    /// changes (issue #182). They stand apart from the struct, so also
+    /// when the rules leave the class to the model.
+    fn class_state(&mut self, module: &ir::Module, rust_mod: &str, class: &ir::Class) -> String {
+        let mut code = String::new();
+        for field in class.fields.iter().filter(|f| f.mutated) {
+            let key = (module.file.clone(), class.name.clone(), field.name.clone());
+            let Some(state) = self.class_states.get(&key) else {
+                continue;
+            };
+            let shown = format!("{}.{}", class.name, field.name);
+            let value = self
+                .types
+                .value(
+                    &field.ty,
+                    &module.file,
+                    rust_mod,
+                    &names::pascal(&field.name),
+                )
+                .ok()
+                .and_then(|ty| {
+                    let init = field.initializer.as_deref();
+                    let value = match &ty {
+                        RTy::Str => serde_json::from_str::<String>(init?)
+                            .ok()
+                            .map(|s| format!("{s:?}.to_string()")),
+                        _ => rule_initializer_py(&ty, init),
+                    };
+                    Some((ty.owned(), value?))
+                });
+            let Some((ty, value)) = value else {
+                self.notes.push(format!(
+                    "{}: 바뀌는 클래스 속성 {shown}의 처음 값을 규칙이 쓰지 못했습니다",
+                    module.file
+                ));
+                continue;
+            };
+            let _ = write!(
+                code,
+                "\nthread_local! {{\n    /// Python class attribute `{shown}`, which the program changes: one value for the class, its objects and its subclasses (`self.{}` reads it too). Read it with `{state}.with_borrow(|v| ...)`, change it with `{state}.with_borrow_mut(|v| ...)`; another module names it `crate::{rust_mod}::{state}`.\n    pub static {state}: std::cell::RefCell<{ty}> = std::cell::RefCell::new({value});\n}}\n",
+                field.name,
+            );
+        }
+        code
     }
 
     /// What `name`, imported from the project file `dep`, brings into a
@@ -1203,7 +1266,10 @@ impl Gen<'_> {
                 self.slots.push(slot);
             }
             Item::Const(c) => self.constant(module, rust_mod, c, header),
-            Item::Class(c) => self.class(module, rust_mod, c),
+            Item::Class(c) => {
+                header.push_str(&self.class_state(module, rust_mod, c));
+                self.class(module, rust_mod, c);
+            }
             Item::TypeAlias(_) | Item::Interface(_) | Item::Enum(_) => {}
         }
     }
