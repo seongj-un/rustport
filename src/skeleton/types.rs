@@ -45,7 +45,10 @@ pub enum RTy {
     Regex,
     Json,
     Exception,
-    Param(String),
+    /// A type parameter, and whether it can be a key: where a Python class
+    /// uses one so, its declaration asks for a hashed type
+    /// ([`Types::keyed`]).
+    Param(String, bool),
     /// Python `int`.
     I64,
     /// A Python number that is sometimes an `int`, sometimes a `float`:
@@ -92,7 +95,7 @@ impl RTy {
             RTy::Regex => "regex::Regex".into(),
             RTy::Json => "serde_json::Value".into(),
             RTy::Exception => "Exception".into(),
-            RTy::Param(name) => name.clone(),
+            RTy::Param(name, _) => name.clone(),
         }
     }
 
@@ -146,6 +149,7 @@ impl RTy {
     pub fn is_hashable(&self) -> bool {
         match self {
             RTy::Str | RTy::Bool | RTy::I64 => true,
+            RTy::Param(_, keyed) => *keyed,
             RTy::Named { hashable, .. } | RTy::Runtime { hashable, .. } => *hashable,
             RTy::Tuple(ts) => ts.iter().all(RTy::is_hashable),
             _ => false,
@@ -244,6 +248,106 @@ pub struct Types<'p> {
     /// Python classes that extend a runtime class: (module, Rust name) to
     /// the runtime type in their `base` field.
     pub runtime_bases: BTreeMap<(String, String), RTy>,
+    /// Python: the type parameters used as keys ([`keyed_params`]).
+    keyed: BTreeSet<TypeParamOf<'p>>,
+}
+
+/// A type parameter of a generic class or alias: (file, item, parameter).
+type TypeParamOf<'p> = (&'p str, &'p str, &'p str);
+
+/// The type parameters whose values are keys of a dict or elements of a
+/// set somewhere in their class (a field, or the signature of a method) or
+/// alias: `K` of `class Cache(Generic[K, V])` with a `dict[K, V]` in it,
+/// and `A` of a class that holds a `Cache[A, int]`. Rust hashes those, so
+/// the struct and its `impl` ask for `Eq + Hash`.
+fn keyed_params(program: &Program) -> BTreeSet<TypeParamOf<'_>> {
+    /// What one class or alias says about its own parameters.
+    struct Uses<'p> {
+        keys: Vec<&'p str>,
+        /// (file, item, position) of another item's parameter that one of
+        /// these stands for.
+        passed: Vec<((&'p str, &'p str, usize), &'p str)>,
+    }
+    fn walk<'p>(ty: &'p Type, key: bool, uses: &mut Uses<'p>) {
+        match ty {
+            Type::TypeParam { name } if key => uses.keys.push(name),
+            Type::Tuple { elements } => elements.iter().for_each(|t| walk(t, key, uses)),
+            Type::Map { key: k, value }
+            | Type::Counter { key: k, value }
+            | Type::DefaultDict { key: k, value } => {
+                walk(k, true, uses);
+                walk(value, false, uses);
+            }
+            Type::Set { element } => walk(element, true, uses),
+            Type::Array { element } | Type::Generator { element } => walk(element, false, uses),
+            Type::Union { types } => types.iter().for_each(|t| walk(t, false, uses)),
+            Type::Function { params, returns } => {
+                params.iter().for_each(|p| walk(&p.ty, false, uses));
+                walk(returns, false, uses);
+            }
+            Type::Named { name, file, args } => {
+                for (i, arg) in args.iter().enumerate() {
+                    walk(arg, key, uses);
+                    let mut inside = Uses {
+                        keys: Vec::new(),
+                        passed: Vec::new(),
+                    };
+                    walk(arg, true, &mut inside);
+                    let target = (file.as_str(), name.as_str(), i);
+                    uses.passed
+                        .extend(inside.keys.into_iter().map(|p| (target, p)));
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut params: BTreeMap<(&str, &str), &[String]> = BTreeMap::new();
+    let mut passed: BTreeMap<(&str, &str, usize), Vec<TypeParamOf>> = BTreeMap::new();
+    let mut work: Vec<TypeParamOf> = Vec::new();
+    for module in &program.modules {
+        for item in &module.items {
+            let (names, types): (&[String], Vec<&Type>) = match item {
+                Item::Class(c) => {
+                    let functions = c.constructor.iter();
+                    let functions = functions.chain(c.methods.iter().map(|m| &m.function));
+                    let signatures =
+                        functions.flat_map(|f| f.params.iter().map(|p| &p.ty).chain([&f.returns]));
+                    let fields = c.fields.iter().map(|f| &f.ty);
+                    (&c.type_params, fields.chain(signatures).collect())
+                }
+                Item::TypeAlias(a) => (&a.type_params, vec![&a.ty]),
+                _ => continue,
+            };
+            if names.is_empty() {
+                continue;
+            }
+            let owner = (module.file.as_str(), item.name());
+            params.insert(owner, names);
+            let mut uses = Uses {
+                keys: Vec::new(),
+                passed: Vec::new(),
+            };
+            types.iter().for_each(|t| walk(t, false, &mut uses));
+            work.extend(uses.keys.iter().map(|p| (owner.0, owner.1, *p)));
+            for (target, p) in uses.passed {
+                let own = (owner.0, owner.1, p);
+                passed.entry(target).or_default().push(own);
+            }
+        }
+    }
+    let mut keyed = BTreeSet::new();
+    while let Some(param) = work.pop() {
+        let (file, item, name) = param;
+        let position = params
+            .get(&(file, item))
+            .and_then(|names| names.iter().position(|n| n == name));
+        // A method's own type parameter is not its class's.
+        let Some(position) = position else { continue };
+        if keyed.insert(param) {
+            work.extend(passed.remove(&(file, item, position)).unwrap_or_default());
+        }
+    }
+    keyed
 }
 
 /// A class field for constructors the rules write: the Rust name, the
@@ -360,7 +464,11 @@ impl<'p> Types<'p> {
             error_classes: Vec::new(),
             class_fields: BTreeMap::new(),
             runtime_bases: BTreeMap::new(),
+            keyed: BTreeSet::new(),
         };
+        if types.python {
+            types.keyed = keyed_params(program);
+        }
         for module in &program.modules {
             let rust_mod = types.modules[&module.file].clone();
             for item in &module.items {
@@ -393,6 +501,12 @@ impl<'p> Types<'p> {
         });
         self.taken.insert((module.to_string(), name.clone()));
         name
+    }
+
+    /// Whether the type parameter `param` of the class or alias `name` of
+    /// `file` is a key somewhere in it, which its `impl` has to say.
+    pub fn keyed(&self, file: &str, name: &str, param: &str) -> bool {
+        self.keyed.contains(&(file, name, param))
     }
 
     /// Declares every interface, class and alias (in program order).
@@ -986,7 +1100,14 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
         let plain = fields.iter().all(|f| f.ty.is_plain());
         self.push_decl(
             module,
-            struct_code(rust_name, &generics, &fields, plain, self.python, false),
+            struct_code(
+                rust_name,
+                (&generics, &generics),
+                &fields,
+                plain,
+                self.python,
+                false,
+            ),
         );
         Ok(RTy::Named {
             path: format!("{rust_name}{generics}"),
@@ -1114,6 +1235,21 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
             }
         }
         let generics = Self::generics(&class.type_params);
+        let bounded = {
+            let types = self.t();
+            let params: Vec<String> = class
+                .type_params
+                .iter()
+                .map(|p| {
+                    if types.keyed(file, &class.name, p) {
+                        format!("{p}: Eq + std::hash::Hash")
+                    } else {
+                        p.clone()
+                    }
+                })
+                .collect();
+            Self::generics(&params)
+        };
         let mut flat = Vec::new();
         // Python's `str(exc)` is the message; JavaScript errors also have
         // `name`.
@@ -1194,7 +1330,7 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
             module,
             struct_code(
                 rust_name,
-                &generics,
+                (&bounded, &generics),
                 &fields,
                 plain,
                 self.python,
@@ -1205,7 +1341,7 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
             self.push_decl(
                 module,
                 format!(
-                    "/// Class attributes of `{}`.\nimpl{generics} {rust_name}{generics} {{\n{}\n}}\n",
+                    "/// Class attributes of `{}`.\nimpl{bounded} {rust_name}{generics} {{\n{}\n}}\n",
                     escape_controls(&class.name),
                     consts.join("\n")
                 ),
@@ -1309,6 +1445,37 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
             Type::Runtime { name, .. } => Self::runtime_type(name)?,
             other => return Err(format!("Python 타입이 아닌 {}", describe(other))),
         })
+    }
+
+    /// The type parameters of a declared class or alias.
+    fn type_params(&self, file: &str, name: &str) -> &'p [String] {
+        match self.item(file, name) {
+            Some(Item::Class(c)) => &c.type_params,
+            Some(Item::TypeAlias(a)) => &a.type_params,
+            _ => &[],
+        }
+    }
+
+    /// Python lets a hint name a generic class without its type arguments
+    /// (`def show(s: Stack)`), or with fewer when the others have a
+    /// default; a Rust type cannot leave them out.
+    fn all_args_given(&self, file: &str, name: &str, given: usize) -> Result<(), String> {
+        let params = self.type_params(file, name);
+        if params.len() == given {
+            return Ok(());
+        }
+        Err(format!(
+            "타입 인자를 다 적지 않은 제네릭 {name}[{}]",
+            params.join(", ")
+        ))
+    }
+
+    /// The `i`th type parameter of a declared class or alias when it is a
+    /// key in it.
+    fn keyed_at(&self, file: &str, name: &str, i: usize) -> Option<&'p String> {
+        self.type_params(file, name)
+            .get(i)
+            .filter(|p| self.t().keyed(file, name, p))
     }
 
     /// Path of a declared type as seen from `module`.
@@ -1471,12 +1638,26 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
             } => {
                 let target = self.resolve(decl_file, name).await?;
                 let declared = self.t().declared[&(decl_file.clone(), name.clone())].clone();
+                if self.python {
+                    self.all_args_given(decl_file, name, args.len())?;
+                }
+                let mut keys = true;
                 let args = if args.is_empty() {
                     String::new()
                 } else {
                     let mut mapped = Vec::new();
-                    for a in args {
-                        mapped.push(self.value(a, file, module, hint).await?.owned());
+                    for (i, a) in args.iter().enumerate() {
+                        let arg = self.value(a, file, module, hint).await?;
+                        if self.python && !arg.is_hashable() {
+                            keys = false;
+                            if let Some(param) = self.keyed_at(decl_file, name, i) {
+                                return Err(format!(
+                                    "{name}의 키 {param} 자리에 온 {}",
+                                    arg.owned()
+                                ));
+                            }
+                        }
+                        mapped.push(arg.owned());
                     }
                     format!("<{}>", mapped.join(", "))
                 };
@@ -1491,13 +1672,13 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
                         path: self.path_from(&declared, module, &args),
                         copy,
                         plain,
-                        hashable,
+                        hashable: hashable && keys,
                         class,
                     },
                     other => other,
                 }
             }
-            Type::TypeParam { name } => RTy::Param(name.clone()),
+            Type::TypeParam { name } => RTy::Param(name.clone(), self.python),
             Type::Generator { element } => {
                 RTy::Vec(Box::new(self.value(element, file, module, hint).await?))
             }
@@ -2001,9 +2182,11 @@ fn field_lines(fields: &[FieldCode], indent: &str, public: bool, plain: bool) ->
 /// A struct for a class or an object type. `sequence`: a Python
 /// `NamedTuple` whose fields are all plain, which `json.dumps` writes as a
 /// list of its fields, not an object.
+/// `bounded` is `generics` with what the declaration asks of each
+/// parameter (`<K: Eq + std::hash::Hash, V>` for `<K, V>`).
 fn struct_code(
     name: &str,
-    generics: &str,
+    (bounded, generics): (&str, &str),
     fields: &[FieldCode],
     plain: bool,
     python: bool,
@@ -2016,9 +2199,9 @@ fn struct_code(
         derives(plain)
     });
     if fields.is_empty() {
-        code.push_str(&format!("pub struct {name}{generics} {{}}\n"));
+        code.push_str(&format!("pub struct {name}{bounded} {{}}\n"));
     } else {
-        code.push_str(&format!("pub struct {name}{generics} {{\n"));
+        code.push_str(&format!("pub struct {name}{bounded} {{\n"));
         code.push_str(&field_lines(fields, "    ", true, plain && !sequence));
         code.push_str("}\n");
     }
@@ -2039,7 +2222,7 @@ fn struct_code(
         // The exception type derives `Debug`, and a field may hold a value
         // without one (a callable): this `Debug` shows the name only.
         code.push_str(&format!(
-            "\nimpl{generics} std::fmt::Debug for {name}{generics} {{\n    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {{\n        f.write_str({name:?})\n    }}\n}}\n"
+            "\nimpl{bounded} std::fmt::Debug for {name}{generics} {{\n    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {{\n        f.write_str({name:?})\n    }}\n}}\n"
         ));
     }
     code

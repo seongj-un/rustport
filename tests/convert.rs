@@ -609,6 +609,51 @@ fn every_fixture_skeleton_passes_cargo_check() {
         jobs.contains("    #[serde(rename = \"process\")]\n    pub process_: String,"),
         "{jobs}"
     );
+    // Issue #161: Python's type variables are type parameters (hashed where
+    // the class uses one as a key, itself or through a class it holds), an
+    // `OrderedDict` is an `IndexMap`, and `float("-inf")` raises nothing.
+    let kinds = fs::read_to_string(dir.path().join("python-generics/src/kinds.rs")).unwrap();
+    let code = fs::read_to_string(dir.path().join("python-generics/src/main_py.rs")).unwrap();
+    for (file, expect) in [
+        (
+            &kinds,
+            "pub struct Pair<K, V> {\n    pub key: K,\n    pub value: V,\n}",
+        ),
+        (
+            &kinds,
+            "impl<K: Clone + PartialEq + std::fmt::Debug, V: Clone + PartialEq + std::fmt::Debug> Pair<K, V> {",
+        ),
+        (&kinds, "    pub fn swap(&self, value: &V) -> Pair<K, V> {"),
+        (&code, "use crate::kinds::{Pair, Total};"),
+        (&code, "    pub fn push(&mut self, item: &T) {"),
+        (&code, "    pub fn pop(&mut self) -> Option<T> {"),
+        (
+            &code,
+            "pub struct Cache<K: Eq + std::hash::Hash, V> {\n    pub capacity: i64,\n    pub data: IndexMap<K, V>,\n}",
+        ),
+        (
+            &code,
+            "impl<K: Clone + Eq + std::hash::Hash + std::fmt::Debug, V: Clone + PartialEq + std::fmt::Debug> Cache<K, V> {",
+        ),
+        (&code, "    pub fn get(&mut self, key: &K) -> Option<V> {"),
+        (
+            &code,
+            "pub struct Shelf<K: Eq + std::hash::Hash> {\n    pub cache: Cache<K, i64>,\n}",
+        ),
+        (&code, "impl Stats {\n\n    pub fn new() -> Self {"),
+        (
+            &code,
+            "pub fn oldest(order: &mut IndexMap<String, i64>) -> String {",
+        ),
+        (&code, "pub fn farthest() -> f64 {"),
+    ] {
+        assert!(file.contains(expect), "{expect}\n{file}");
+    }
+    // No type variable is left as a function that gives a value.
+    for name in ["k", "v", "n", "t"] {
+        let slot = format!("pub fn {name}(");
+        assert!(!kinds.contains(&slot) && !code.contains(&slot), "{slot}");
+    }
     // Constants that functions change live in thread-locals; a
     // TypeScript-private field is printed by JSON.stringify, a #field not.
     let code = fs::read_to_string(dir.path().join("shared-state/src/main_ts.rs")).unwrap();

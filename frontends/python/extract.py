@@ -971,6 +971,8 @@ class Program:
         self.path_constants = {}
         # (file, name) -> class/enum/alias node info for type references.
         self.declared = {}
+        # (file, name) of a module's `T = TypeVar("T")` -> the call
+        self.type_vars = {}
         # (file, qualname) -> Unit, for calls and the fixpoints.
         self.units = {}
         # (file, name) -> const item, for the mutation pass.
@@ -1831,6 +1833,39 @@ def json_literal(value):
     return value
 
 
+def type_vars_of(tree):
+    """The type variables a module makes at its top level: name to its
+    `TypeVar(...)` call. Read from the module's own imports, before any
+    module's names are bound: another module may import them."""
+    direct, modules = set(), set()
+    for node in tree.body:
+        if isinstance(node, ast.ImportFrom) and node.module == "typing" and not node.level:
+            direct.update(a.asname or a.name for a in node.names if a.name == "TypeVar")
+        elif isinstance(node, ast.Import):
+            modules.update(a.asname or a.name for a in node.names if a.name == "typing")
+    out = {}
+    for node in tree.body:
+        name = Extractor.const_target(node) if isinstance(node, (ast.Assign, ast.AnnAssign)) else None
+        call = node.value if name else None
+        if not isinstance(call, ast.Call) or not call.args:
+            continue
+        func = call.func
+        if isinstance(func, ast.Name) and func.id in direct or (
+            isinstance(func, ast.Attribute) and func.attr == "TypeVar"
+            and isinstance(func.value, ast.Name) and func.value.id in modules
+        ):
+            out[name] = call
+    return out
+
+
+def unbounded(bound):
+    """Whether a type variable's bound asks for nothing the rules leave
+    out: none at all, `object` or `Hashable`."""
+    if isinstance(bound, ast.Constant) and isinstance(bound.value, str):
+        return bound.value.split(".")[-1] in ("Hashable", "object")
+    return bound is None or ast.unparse(bound).split(".")[-1] in ("Hashable", "object")
+
+
 def decorator_name(node):
     target = node.func if isinstance(node, ast.Call) else node
     if isinstance(target, ast.Name):
@@ -1912,7 +1947,50 @@ class TypeReader:
             return self.generic(node, params)
         if isinstance(node, ast.Name) and node.id in params:
             return {"kind": "type_param", "name": node.id}
+        variable = self.type_var(node)
+        if variable is not None:
+            # Outside the class or function it belongs to, or one whose
+            # bound the rules do not carry over: the reason names it.
+            return {"kind": "other", "text": ast.unparse(variable)}
         return self.simple(node)
+
+    def type_var(self, node):
+        """The `TypeVar(...)` call a name in an annotation stands for, of
+        this module or imported from another, else None."""
+        if not isinstance(node, ast.Name):
+            return None
+        found = self.scope.lookup(node.id)
+        if found is None:
+            return self.program.type_vars.get((self.scope.rel, node.id))
+        return self.program.type_vars.get((found[1], found[2])) if found[0] == "project" else None
+
+    def type_vars_in(self, annotations):
+        """The type variables some annotations name, in the order written,
+        also inside quoted ones (`"Stack[T]"`); a `Literal["T"]` names
+        none."""
+        out = []
+        if not self.program.type_vars:
+            return out
+
+        def visit(node):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                try:
+                    node = ast.parse(node.value, mode="eval").body
+                except (SyntaxError, ValueError):
+                    return
+                if isinstance(node, ast.Constant):
+                    return
+            if isinstance(node, ast.Subscript) and ast.unparse(node.value).split(".")[-1] == "Literal":
+                return
+            if self.type_var(node) is not None and node.id not in out:
+                out.append(node.id)
+            for child in ast.iter_child_nodes(node):
+                visit(child)
+
+        for annotation in annotations:
+            if annotation is not None:
+                visit(annotation)
+        return out
 
     def union(self, types):
         flat = []
@@ -2064,6 +2142,7 @@ class Extractor:
         program = self.program
         scope = Scope(program, rel)
         tree = program.trees[rel]
+        program.type_vars.update(((rel, name), call) for name, call in type_vars_of(tree).items())
         for node in tree.body:
             if isinstance(node, ast.ClassDef):
                 scope.local_types.add(node.name)
@@ -2158,6 +2237,10 @@ class Extractor:
                         continue
                     if target:
                         scope.project[local] = (target, alias.name)
+                        if (target, alias.name) in program.type_vars:
+                            # Only annotations use it: the converted
+                            # module has nothing of that name.
+                            continue
                     else:
                         scope.std[local] = (node.module, alias.name)
                     names.append({"name": alias.name, "alias": local, "type_only": False})
@@ -2194,6 +2277,11 @@ class Extractor:
         for node in body:
             if isinstance(node, (ast.Import, ast.ImportFrom)):
                 continue
+            if isinstance(node, (ast.Assign, ast.AnnAssign)) and isinstance(node.value, ast.Call):
+                variable = program.type_vars.get((rel, self.const_target(node)))
+                if variable is not None and ast.dump(variable.func) == ast.dump(node.value.func):
+                    # `T = TypeVar("T")` is for annotations, not a value.
+                    continue
             if isinstance(node, ast.ClassDef):
                 module["items"].append(self.class_item(rel, node, scope, types, lines))
             elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -2869,7 +2957,9 @@ class Extractor:
             params.append(param_entry(args.kwarg.arg, {"kind": "map", "key": {"kind": "string"}, "value": value}, keywords=True))
         return params
 
-    def function_item(self, rel, node, qualname, scope, types, lines, cls=None, is_method=False):
+    def function_item(self, rel, node, qualname, scope, types, lines, cls=None, is_method=False, class_params=(), carried=()):
+        """`class_params` are the type parameters of the method's class;
+        `carried` are those of them a signature may name."""
         program = self.program
         if isinstance(node, ast.AsyncFunctionDef):
             program.mark_unsupported(rel, node, "async function")
@@ -2884,10 +2974,16 @@ class Extractor:
             if name not in KNOWN_DECORATORS:
                 program.mark_unsupported(rel, d, f"decorator {name}")
         skip_first = is_method and not static
-        params = self.params_of(node.args, types, skip_first, type_params)
+        arguments = [*node.args.posonlyargs, *node.args.args][1 if skip_first else 0:]
+        arguments += [*node.args.kwonlyargs, *filter(None, [node.args.vararg, node.args.kwarg])]
+        for name in types.type_vars_in([a.annotation for a in arguments] + [node.returns]):
+            if name not in class_params and name not in type_params:
+                type_params.append(name)
+        named = [p for p in carried if p not in type_params] + type_params
+        params = self.params_of(node.args, types, skip_first, named)
         generator = any(isinstance(n, (ast.Yield, ast.YieldFrom)) for n in self.own_nodes(node))
         if node.returns is not None:
-            returns = types.read(node.returns, type_params)
+            returns = types.read(node.returns, named)
             # `-> None` (or `-> NoReturn`) returns nothing.
             if returns.get("kind") == "null" or ast.unparse(node.returns).split(".")[-1] in ("NoReturn", "Never"):
                 returns = {"kind": "void"}
@@ -2948,15 +3044,28 @@ class Extractor:
             program.mark_unsupported(rel, node, "metaclass" if kw.arg == "metaclass" else f"class keyword {kw.arg}")
         bases = []
         type_params = [p.name for p in getattr(node, "type_params", [])]
+        own = len(type_params)
         for b in node.bases:
             if isinstance(b, ast.Subscript) and ast.unparse(b.value).split(".")[-1] == "Generic":
                 type_params += [ast.unparse(e) for e in (b.slice.elts if isinstance(b.slice, ast.Tuple) else [b.slice])]
                 continue
             bases.append(b)
+        # The parameters a method's signature may name. One with a bound or
+        # a choice of types (`TypeVar("N", int, float)`) is there for what
+        # such values can do, which the `impl` the rules write does not
+        # ask for: the model writes those signatures.
+        carried = [p.name for p in getattr(node, "type_params", []) if unbounded(getattr(p, "bound", None))]
+        for name in type_params[own:]:
+            call = types.type_var(ast.Name(name))
+            if call is not None and len(call.args) == 1 and all(
+                k.arg != "bound" or unbounded(k.value) for k in call.keywords
+            ):
+                carried.append(name)
         if len(bases) > 1:
             program.mark_unsupported(rel, node, "multiple inheritance")
         base = bases[0] if bases else None
-        found = scope.dotted(base) if base is not None else None
+        # `class IntStack(Stack[int])` extends `Stack`.
+        found = scope.dotted(base.value if isinstance(base, ast.Subscript) else base) if base is not None else None
         if found and found[0] == "std" and found[1] == "enum" and found[2] in ("Enum", "IntEnum", "StrEnum"):
             return self.enum_item(rel, node, found[2], lines)
         decorators = [decorator_name(d) for d in node.decorator_list]
@@ -3016,7 +3125,7 @@ class Extractor:
             elif isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 if member.name in DYNAMIC_DUNDERS:
                     program.mark_unsupported(rel, member, member.name)
-                fn = self.function_item(rel, member, f"{qual}.{member.name}", scope, types, lines, cls=(rel, node.name), is_method=True)
+                fn = self.function_item(rel, member, f"{qual}.{member.name}", scope, types, lines, cls=(rel, node.name), is_method=True, class_params=type_params, carried=carried)
                 if member.name == "__init__":
                     constructor = fn
                     constructor["name"] = "constructor"
@@ -4055,7 +4164,7 @@ def assignable(observed, hint, classes=None, aliases=None):
         return True
     if kind == "num" and hint.get("kind") == "float":
         return False
-    if hint.get("kind") == "other":
+    if hint.get("kind") in ("other", "type_param"):
         return True
     if kind == "named" and classes is not None:
         cls = classes.get((observed.get("file"), observed.get("name")))

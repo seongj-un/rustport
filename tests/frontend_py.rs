@@ -3619,6 +3619,160 @@ fn method<'a>(class: &'a rustport::ir::Class, name: &str) -> &'a Function {
 }
 
 #[test]
+fn type_variables_are_type_parameters_not_constants() {
+    let program = program_of(&[
+        (
+            "kinds.py",
+            "import typing as t\n\nK = t.TypeVar(\"K\", bound=\"Hashable\")\nLIMIT = 3\n",
+        ),
+        (
+            "main.py",
+            r#"from typing import Callable, Generic, Literal, TypeVar
+from kinds import K as Key, LIMIT
+
+T = TypeVar("T")
+U = TypeVar("U", covariant=False)
+N = TypeVar("N", int, float)
+B = TypeVar("B", bound="Named")
+TypeVarLike = dict
+
+
+class Stack(Generic[T]):
+    def __init__(self, first: T) -> None:
+        self.first = first
+
+    def push(self, x: T, tag: Literal["U"] = "U") -> "Stack[T]":
+        return self
+
+    def map(self, f: Callable[[T], U]) -> "Stack[U]":
+        return Stack(f(self.first))
+
+
+class Index(Generic[Key, N, B]):
+    def put(self, key: Key, n: N) -> None:
+        pass
+
+    def name(self, b: B) -> None:
+        pass
+
+
+class Box[A, C: (int, str)]:
+    def put(self, a: A, c: C) -> None:
+        pass
+
+
+def first(xs: list[T], other: "U | None" = None) -> T:
+    return xs[0]
+
+
+def plain(xs: list[int]) -> int:
+    return xs[0]
+
+
+class Shelf:
+    def size(self: T, *names: int) -> int:
+        return 0
+
+    def all(self: T, *names: U, **more: Key) -> T:
+        return self
+"#,
+        ),
+    ]);
+    // Neither module has a value of a type variable's name, and nothing
+    // imports one.
+    let names = |file: &str| -> Vec<String> {
+        let module = program.module(file).unwrap();
+        module.items.iter().map(|i| i.name().to_string()).collect()
+    };
+    assert_eq!(names("kinds.py"), ["LIMIT"]);
+    assert_eq!(
+        names("main.py"),
+        [
+            "TypeVarLike",
+            "Stack",
+            "Index",
+            "Box",
+            "first",
+            "plain",
+            "Shelf"
+        ]
+    );
+    let main = program.module("main.py").unwrap();
+    assert!(main.statements.is_empty(), "{:?}", main.statements);
+    let kinds = main.imports.iter().find(|i| i.from == "kinds").unwrap();
+    let imported: Vec<&str> = kinds.names.iter().map(|n| n.name.as_str()).collect();
+    assert_eq!(imported, ["LIMIT"]);
+
+    let param = |name: &str| Type::TypeParam { name: name.into() };
+    let stack = class(&program, "main.py", "Stack");
+    assert_eq!(stack.type_params, ["T"]);
+    assert_eq!(stack.fields[0].ty, param("T"));
+    let push = method(stack, "push");
+    assert!(push.type_params.is_empty(), "{:?}", push.type_params);
+    assert_eq!(push.params[0].ty, param("T"));
+    let stack_of = |name: &str| Type::Named {
+        name: "Stack".into(),
+        file: "main.py".into(),
+        args: vec![param(name)],
+    };
+    assert_eq!(push.returns, stack_of("T"));
+    // A variable that is not the class's belongs to the method.
+    let map = method(stack, "map");
+    assert_eq!(map.type_params, ["U"]);
+    assert_eq!(map.returns, stack_of("U"));
+
+    // `N` and `B` stand for values that can do more than the rules ask of
+    // a type parameter: the reason a signature is the model's names them.
+    let index = class(&program, "main.py", "Index");
+    assert_eq!(index.type_params, ["Key", "N", "B"]);
+    let put = method(index, "put");
+    assert_eq!(put.params[0].ty, param("Key"));
+    let other = |text: &str| Type::Other { text: text.into() };
+    assert_eq!(put.params[1].ty, other("TypeVar('N', int, float)"));
+    assert_eq!(
+        method(index, "name").params[0].ty,
+        other("TypeVar('B', bound='Named')")
+    );
+    let boxed = method(class(&program, "main.py", "Box"), "put");
+    assert_eq!(boxed.params[0].ty, param("A"));
+    assert_eq!(boxed.params[1].ty, other("C"));
+
+    let first = function(&program, "main.py", "first");
+    assert_eq!(first.type_params, ["T", "U"]);
+    assert_eq!(first.returns, param("T"));
+    let plain = function(&program, "main.py", "plain");
+    assert!(plain.type_params.is_empty(), "{:?}", plain.type_params);
+    // The hint of `self` is not part of a method's signature.
+    let shelf = class(&program, "main.py", "Shelf");
+    let size = method(shelf, "size");
+    assert!(size.type_params.is_empty(), "{:?}", size.type_params);
+    assert_eq!(method(shelf, "all").type_params, ["U", "Key", "T"]);
+}
+
+#[test]
+fn a_generic_base_class_is_a_base_class() {
+    let program = program_of(&[(
+        "main.py",
+        "from typing import Generic, TypeVar\n\nT = TypeVar(\"T\")\n\n\nclass Stack(Generic[T]):\n    pass\n\n\nclass Ints(Stack[int]):\n    pass\n\n\nclass Names(dict[str, int]):\n    pass\n",
+    )]);
+    assert_eq!(class(&program, "main.py", "Stack").extends, None);
+    assert_eq!(
+        class(&program, "main.py", "Ints").extends,
+        Some(Type::Named {
+            name: "Stack".into(),
+            file: "main.py".into(),
+            args: vec![],
+        })
+    );
+    assert_eq!(
+        class(&program, "main.py", "Names").extends,
+        Some(Type::Other {
+            text: "dict[str, int]".into()
+        })
+    );
+}
+
+#[test]
 fn an_ordered_dict_is_a_dict_that_move_to_end_changes() {
     let program = program_of(&[(
         "main.py",
