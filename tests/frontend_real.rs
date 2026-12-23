@@ -500,7 +500,10 @@ fn locale_methods_on_any_values_count_as_the_librarys() {
 /// Issue #183: the calls the runtime answers as Node does stop nothing
 /// (`localeCompare`, a number's `toLocaleString`, `Intl.NumberFormat`'s
 /// `format`, without a locale or in `en`/`en-US`, with the options it
-/// knows); the same functions with anything else still stop.
+/// knows); the same functions with anything else still stop. A call that
+/// names no locale follows the machine's in the original and is `en-US` in
+/// the conversion: a note where the entry point reaches it, and none for a
+/// project method of the same name.
 #[test]
 fn locale_calls_the_runtime_has_do_not_stop() {
     let dir = tempfile::tempdir().unwrap();
@@ -529,7 +532,31 @@ fn locale_calls_the_runtime_has_do_not_stop() {
         "new Intl.NumberFormat(\"en-US\", { maximumFractionDigits: 1 }).format(n)",
     ]);
     assert_eq!(known.unsupported, [], "{:?}", known.notes);
-    assert!(known.notes.is_empty(), "{:?}", known.notes);
+    let note = |line: u32, name: &str| {
+        format!(
+            "main.ts:{line}: {name}: 로캘을 적지 않아 en-US로 계산합니다. 원본은 컴퓨터의 로캘을 따르므로 다른 로캘에서는 결과가 다를 수 있습니다"
+        )
+    };
+    assert_eq!(
+        known.notes,
+        [
+            note(8, "localeCompare"),
+            note(9, "localeCompare"),
+            note(12, "localeCompare"),
+            note(13, "localeCompare"),
+            note(14, "toLocaleString"),
+            note(16, "toLocaleString"),
+            note(18, "Intl.NumberFormat"),
+        ]
+    );
+    write(
+        &src,
+        "main.ts",
+        "class Item {\n  localeCompare(other: Item): number {\n    return this === other ? 0 : 1;\n  }\n}\nfunction order(a: string, b: string): number {\n  return a.localeCompare(b);\n}\nexport function unused(n: number): string {\n  return n.toLocaleString();\n}\nconsole.log([\"b\", \"a\"].sort(order), new Item().localeCompare(new Item()));\n",
+    );
+    let reached = extract_ts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(reached.unsupported, []);
+    assert_eq!(reached.notes, [note(7, "localeCompare")]);
     let unknown = [
         ("a.localeCompare(b, \"ko\")", "localeCompare"),
         ("a.localeCompare(b, [\"en\"])", "localeCompare"),

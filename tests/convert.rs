@@ -1576,7 +1576,8 @@ fn unknown_file_modes_stop_before_any_model_call() {
 /// Issue #183: a program that sorts with `localeCompare`, prints numbers with
 /// `toLocaleString` and reads dates from text reaches the model (the empty
 /// replay folder keeps the request it had no answer for), and its prompt
-/// shows the runtime functions that do these as Node does.
+/// shows the runtime functions that do these as Node does. The calls without
+/// a locale are listed on the screen and in the report, not in the prompt.
 #[test]
 fn ordinary_locale_calls_and_date_text_reach_the_model() {
     let _serial = serial();
@@ -1621,6 +1622,20 @@ fn ordinary_locale_calls_and_date_text_reach_the_model() {
     ] {
         assert!(prompt.contains(shown), "{shown}\n{prompt}");
     }
+    let report = fs::read_to_string(dir.path().join("out/rustport-report.json")).unwrap();
+    let report: serde_json::Value = serde_json::from_str(&report).unwrap();
+    let notes = report["frontend_notes"].as_array().unwrap();
+    assert_eq!(notes.len(), 3, "{notes:?}");
+    for (note, call) in notes.iter().zip([
+        "main.ts:27: localeCompare",
+        "main.ts:39: toLocaleString",
+        "main.ts:48: localeCompare",
+    ]) {
+        let line = format!("{call}: 로캘을 적지 않아 en-US로 계산합니다.");
+        assert!(note.as_str().unwrap().starts_with(&line), "{note}");
+        assert!(stdout.contains(&line), "{stdout}");
+    }
+    assert!(!prompt.contains("로캘을 적지 않아"), "{prompt}");
 }
 
 /// Issues #50 and #51: a Python `re` pattern the regex crate cannot match
