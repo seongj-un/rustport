@@ -926,6 +926,52 @@ fn help_and_version_exit_0() {
     assert!(stdout_text(&version).starts_with("rustport "));
 }
 
+/// The Go file does not parse, so a run that reads the project first ends
+/// with another error (as does one without the Go toolchain).
+#[test]
+fn a_partial_conversion_refuses_a_go_project_before_reading_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let project = tmp.path().join("p");
+    write(&project.join("src/go.mod"), "module p\n\ngo 1.24\n");
+    write(&project.join("src/main.go"), "not a Go file\n");
+    let sample = mini_sample(tmp.path(), "args = []\n");
+    let toml = fs::read_to_string(sample.join("sample.toml")).unwrap();
+    write(
+        &sample.join("sample.toml"),
+        &toml.replace("lang = \"python\"", "lang = \"go\""),
+    );
+    let project = project.display().to_string();
+    let sample = sample.display().to_string();
+    let out = tmp.path().join("out");
+    let out_arg = out.display().to_string();
+    let convert = [
+        "--out",
+        &out_arg,
+        "--skeleton-only",
+        "--partial",
+        "main.go:main",
+    ];
+    let runs: [Vec<&str>; 6] = [
+        vec!["suggest", &project, "--out", &out_arg],
+        vec!["suggest", &project, "--out", &out_arg, "--lang", "go"],
+        vec!["suggest", &sample, "--out", &out_arg],
+        [&["convert", &project][..], &convert].concat(),
+        [&["convert", &project, "--lang", "go"][..], &convert].concat(),
+        vec!["compare", &sample, "--partial", &out_arg],
+    ];
+    for args in &runs {
+        let run = rustport().args(args).output().unwrap();
+        assert_eq!(
+            stderr_text(&run),
+            "rustport: 부분 변환(suggest, convert --partial, compare --partial)은 TypeScript, Python, C만 받습니다: go\n",
+            "{args:?}"
+        );
+        assert_eq!(run.status.code(), Some(2), "{args:?}");
+        assert_eq!(stdout_text(&run), "", "{args:?}");
+        assert!(!out.exists(), "{args:?}");
+    }
+}
+
 #[test]
 fn runs_leave_nothing_outside_their_temp_folders() {
     let tmp = tempfile::tempdir().unwrap();
