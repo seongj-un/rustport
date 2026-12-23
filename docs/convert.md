@@ -61,7 +61,7 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
 | interface, 객체 type alias, 익명 객체 타입, `Pick`, 교차 타입 | `struct` (익명이면 쓰이는 자리 이름으로 짓습니다: `Summary.period`는 `SummaryPeriod`) |
 | class | `struct` + `impl` (`#name` 필드만 JSON에서 빠짐. TypeScript의 `private`는 컴파일 때만 있는 표시라 `JSON.stringify`가 출력하므로 그대로 둠) |
 | `Error`를 상속한 class | `name`, `message` 필드를 가진 `struct`, `Exception`의 변형 하나 |
-| 함수 타입 `(a: A) => R` | `Rc<dyn Fn(&A) -> R>` |
+| 함수 타입 `(a: A) => R` | `Rc<dyn Fn(&A) -> R>`. 부르기만 하는 매개변수는 `&dyn Fn(&A) -> R`(아래 "함수를 값으로 쓰는 곳") |
 | `RegExp` | `regex::Regex` |
 | `unknown`, `any` | 매개변수에서는 `&impl serde::Serialize`, 다른 자리에서는 옮기지 못함 |
 
@@ -86,6 +86,10 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
   - 선언하지 못한 타입의 이유는 거쳐 온 단계를 앞에 붙여 적습니다: "필드 f: 필드 v: bigint", 별칭을 거치면 "타입 A0: 타입 A1: bigint". 단계 이름과 그 뒤의 이유가 합쳐 2,000바이트를 넘으면 가운데를 빼고 단계 이름(100자까지), `...`, 이유의 마지막 500바이트만 적어서, 못 옮긴 타입이 끝에 남습니다(`the_reason_of_a_short_way_names_every_step`, `the_reason_of_a_long_way_leaves_out_its_middle`). 남긴 500바이트는 단계의 가운데에서 시작할 수 있습니다("필드 f: ...  f: 필드 f: 필드 v: bigint"). 전에는 이유가 사슬 길이만큼 길어지고 선언마다 자기 이유를 가져서 합이 길이의 제곱이었습니다: 끝이 `bigint`인 `interface E<i> { f: E<i+1>[] }` 8000개에 `suggest`가 637 MiB를 썼고(지금 217 MiB, 16000개는 252 MiB), `convert --skeleton-only`는 2000개에서 알림을 20 MB 출력했습니다(지금 2.5 MB, 4000개는 5.0 MB).
 - 매개변수는 `Copy`가 아닌 값을 빌립니다(`&str`, `&[T]`, `&T`). 함수 안에서 바꾸는 매개변수는 `&mut`입니다. 선택 매개변수와 기본값이 있는 매개변수는 `Option`입니다.
 - 던질 수 있는 함수(본문에 `throw`가 있거나, 던질 수 있는 함수를 부르는 함수)는 `Result<T, Exception>`을 돌려줍니다.
+- 함수를 값으로 쓰는 곳(issue #158). TypeScript와 Python이 같습니다.
+  - 함수 타입의 매개변수는 부르기만 하면 `&dyn Fn(..)`이고, 호출이 끝난 뒤에도 남을 수 있으면 `Rc<dyn Fn(..)>`입니다. 필드, 모듈 상태, 배열이나 맵에 넣거나, 돌려주거나, 남는 다른 함수 안에서 쓰거나, 남기는 매개변수에 넘기는 것이 그런 경우입니다(중간 표현의 `kept`). 지역 변수와 안쪽 함수는 따라갑니다. 받은 함수를 부르기만 한다고 아는 표준 함수(`map`, `filter`, `sort`, `sorted`의 `key` 등)에 넘기는 것과 있는지 확인하는 것은 남기는 것이 아니고, 그 밖의 표준 함수에 넘기면 남기는 것으로 봅니다. 전에는 모두 `&dyn Fn(..)`이어서 콜백을 필드에 담는 생성자나 등록 함수를 채울 수 없었습니다. 함수 타입의 별칭(`run: Command`)으로 적은 매개변수는 `&Rc<dyn Fn(..)>`이라 그대로 복제해 담습니다.
+  - 함수 타입은 그 타입의 함수들이 하는 일을 적습니다. 하나라도 매개변수를 바꾸면 그 자리가 `&mut`이고, 하나라도 던지면 `Result<R, Exception>`을 돌려줍니다. 그 타입의 값을 부르는 함수는 바꾸고 던지는 함수를 부른 것과 같습니다(`COMMANDS[name].run(store, args)`를 부르는 `dispatch`의 `store`는 `&mut Store`). 어떤 함수가 그 타입인지는 매개변수와 반환의 타입으로 정합니다. TypeScript는 checker가 그 자리에 기대하는 타입을 쓰고, Python은 힌트의 개수와 타입이 맞는 함수를 모두 그 타입의 값으로 봅니다. 그래서 타입이 같은 함수끼리는 한 함수가 던지면 모두 `Result`입니다.
+  - 남는 함수는 그 안에서 쓰는 매개변수와 `this`의 사본을 담습니다. 사본이 원본과 달라지는 경우에는 모델을 부르지 않고 멈춥니다(아래 "규칙이 옮기지 못하는 것").
 - 메서드는 `this`를 바꾸면 `&mut self`, 아니면 `&self`, `static`이면 받는 값이 없습니다. `this`를 바꾸는 메서드가 클래스 인스턴스를 돌려주면 `&mut T`를 돌려줍니다(JavaScript에서는 저장된 객체 자체가 나가므로).
 
 ### 규칙이 옮기지 못하는 것
@@ -102,6 +106,14 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
 라이브러리의 `Date`는 런타임의 `js::Date`(UTC, `Copy`)로 옮깁니다. 매개변수는 값으로 받고 반환과 필드도 `js::Date`입니다. `js::Date`에는 `Serialize`가 없으므로 `Date` 필드가 있는 타입은 `Clone`만 붙고, 그 값을 `JSON.stringify`로 쓰는 코드는 모델이 씁니다.
 
 중간 표현의 `unsupported` 목록(프런트엔드가 표현하지 못한 구문)도 보고서 `notes`에 남습니다.
+
+담아 두는 콜백(issue #158)은 Rust에서 자기가 쓰는 객체의 사본을 담습니다. 그 객체가 바뀌면 원본에서는 서로 보이고 Rust에서는 보이지 않으므로, TypeScript와 Python 프런트엔드가 `stored callback outside the v1 range (<이유>)`로 표시하고 `convert`는 모델을 부르지 않고 멈춥니다(보고서 `callbacks_outside_v1`). 멈추는 경우는 셋입니다.
+
+- 콜백이 `this`(Python은 `self`)를 쓰고 그 클래스의 메서드가 객체를 바꿉니다. `this.commands.set("up", () => this.up())`이나 Python의 `{"up": self.up}`이 그렇습니다. 바뀌지 않는 원시값 필드만 읽는 콜백은 됩니다. 콜백을 필드에 담는 대신 이름을 `switch`나 `if`로 나눠 메서드를 부르면 옮길 수 있습니다.
+- 콜백이 함수의 매개변수를 쓰고 그 함수가 매개변수를 바꿉니다. `function build(store) { return { add: (x) => { store.items.push(x); } }; }`가 그렇습니다. `store`를 콜백의 매개변수로 넘기면(`add: (store, x) => ..`) 옮길 수 있습니다.
+- 콜백이 쓰는 매개변수에 넘긴 객체를 부른 쪽이 나중에 바꿉니다. `const list = lister(store); store.items.push("a");`가 그렇습니다. 부르기 전에만 바꾸면 됩니다. 부른 쪽이 자기 매개변수를 그대로 넘기면 그 함수를 부르는 곳도 같은 방법으로 봅니다.
+
+보지 못하는 것은 객체가 다른 이름으로 남아 바뀌는 경우입니다. 필드나 배열에도 담은 객체를 그쪽에서 바꾸거나, 객체 리터럴에 넣어 넘기는 것(`make({ store })`)이 그렇습니다. 콜백이 쓰는 매개변수의 타입을 프로그램의 다른 곳이 바꾸면 "담아 두는 콜백은 함수가 받은 객체의 사본을 담습니다"라는 알림에 자리를 적습니다. 지역 변수를 쓰는 콜백은 모델이 본문에서 `Rc<RefCell<..>>`나 `Cell`로 나눠 갖게 쓸 수 있으므로 멈추지 않습니다.
 
 ### 함수 자리
 

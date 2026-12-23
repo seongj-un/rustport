@@ -79,7 +79,9 @@ target/debug/rustport convert samples/python/csvsum --out /tmp/csvsum-skel --ske
 | 숫자, 문자열, `None`이 섞인 JSON형 값 (`dict[str, int \| float \| str \| None]`) | `py::Value` |
 | `Counter[K]` | `py::Counter<K, V>` (`V`는 `i64`, `f64`, `py::Num`) |
 | `defaultdict[K, V]` | `py::DefaultDict<K, V>` |
-| `Callable[[A], R]` | 매개변수 `&dyn Fn(A) -> R`, 그 밖의 자리 `Rc<dyn Fn(A) -> R>` |
+| `Callable[[A], R]` | 부르기만 하는 매개변수 `&dyn Fn(A) -> R`, 남기는 매개변수와 그 밖의 자리 `Rc<dyn Fn(A) -> R>`(`docs/convert.md` "함수를 값으로 쓰는 곳"). `R`이 `None`이면 돌려주는 것이 없습니다 |
+| 힌트 없는 함수 표 `{"add": add}` | 담은 함수들의 힌트가 모두 있고 서로 같으면 그 함수 타입의 맵, 리스트, 튜플. 아니면 모델이 정합니다 |
+| `Callable[..., R]` | 없음. 인자를 모르는 함수라 규칙이 타입을 만들지 않습니다 |
 | `typing.TextIO` | `py::TextIO` |
 | `csv.DictReader`, `csv.reader` | `py::csv::DictReader`, `py::csv::Reader` (읽으면 상태가 바뀌므로 매개변수는 `&mut`) |
 | `csv.DictWriter`, `csv.writer` | `py::csv::DictWriter`, `py::csv::Writer` (`&mut`) |

@@ -42,7 +42,7 @@
   - 메서드는 `function`과 `is_static`, `private`, `mutates_this`(this의 속성에 대입하거나, this에서 닿는 값에 `push`/`set` 같은 바꾸는 메서드를 부르거나, 그런 메서드를 부름)입니다.
 - `function`: `type_params`, `params`, `returns`, `generator`, `is_async`, `arrow`(`const f = () => ...` 형태), `throws`.
   - `throws`: 함수 안에서 잡지 않는 `throw`, 던지는 프로젝트 함수 호출, 던지는 것으로 알려진 런타임 호출(`readFileSync`, `JSON.parse` 등)이 있으면 참입니다. 호출 관계를 따라 위로 전파됩니다.
-  - 매개변수: `name`(구조 분해면 `arg<N>`), `ty`, `optional`, `rest`, `default` 원문, `pattern`(구조 분해 원문), `mutated`(함수가 그 값을 바꿈).
+  - 매개변수: `name`(구조 분해면 `arg<N>`), `ty`, `optional`, `rest`, `default` 원문, `pattern`(구조 분해 원문), `mutated`(함수가 그 값을 바꿈), `kept`(TypeScript와 Python의 함수 타입 매개변수가 호출이 끝난 뒤에도 남을 수 있음. 참일 때만 적음. issue #158).
 - `const`: `ty`, `literal`(초기값이 문자열, 숫자, 불리언, 치환 없는 템플릿이면 계산된 값, 아니면 `null`).
 
 ## 타입(`kind` 필드로 구분)
@@ -52,7 +52,7 @@
 - `array` (`element`), `tuple` (`elements`), `map` (`key`, `value`), `set` (`element`), `record` (`key`, `value`)
 - `union` (`types`), `intersection` (`types`)
 - `object` (`fields`): 타입 리터럴, `Pick` 같은 유틸리티 타입의 결과, 객체 리터럴의 추론 타입
-- `function` (`params`, `returns`)
+- `function` (`params`, `returns`, 그 타입의 함수가 던지면 `throws: true`). 매개변수의 `mutated`는 그 타입의 함수가 그 값을 바꾼다는 뜻입니다(issue #158)
 - `named` (`name`, `file`, `args`): 프로젝트에 선언된 interface, class, type alias
 - `type_param` (`name`): 둘러싼 선언의 타입 매개변수
 - `generator` (`element`): 제너레이터가 내는 값
