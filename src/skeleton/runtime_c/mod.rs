@@ -100,6 +100,10 @@ struct Stream {
     /// Read side: bytes read ahead and not yet given out.
     ahead: Vec<u8>,
     at: usize,
+    /// Read side: how many bytes of the input were given out (what was
+    /// put back is not): where glibc's 4096-byte blocks end
+    /// ([`stdin::getline`]).
+    given: usize,
     eof: bool,
     error: bool,
     /// Write side: bytes not yet written (stdout and files are fully
@@ -151,6 +155,7 @@ impl File {
             inner,
             ahead: Vec::new(),
             at: 0,
+            given: 0,
             eof: false,
             error: false,
             out: Vec::new(),
@@ -290,7 +295,49 @@ impl File {
         let end = (s.at + n).min(s.ahead.len());
         let taken = s.ahead[s.at..end].to_vec();
         s.at = end;
+        s.given += taken.len();
         taken
+    }
+
+    /// Puts back the byte [`getc`] just gave.
+    fn put_back(&self) {
+        let mut s = self.0.borrow_mut();
+        s.at -= 1;
+        s.given -= 1;
+    }
+
+    /// The next byte, left unread. An end of the input found here is not
+    /// one the program has met ([`feof`]).
+    fn peek(&self) -> Option<u8> {
+        let ended = self.0.borrow().eof;
+        self.fill(1);
+        let mut s = self.0.borrow_mut();
+        s.eof = ended;
+        s.ahead.get(s.at).copied()
+    }
+
+    /// The next bytes up to a newline (with it), the end of one of glibc's
+    /// 4096-byte blocks or the end of the input: what `getline` copies at
+    /// once. Empty at the end of the input or on an error.
+    fn line_part(&self) -> Vec<u8> {
+        let mut want = 1;
+        loop {
+            self.fill(want);
+            let (waiting, end) = {
+                let s = self.0.borrow();
+                let left_in_block = BUFFER - s.given % BUFFER;
+                let ahead = &s.ahead[s.at..];
+                let block = &ahead[..left_in_block.min(ahead.len())];
+                match block.iter().position(|&b| b == b'\n') {
+                    Some(at) => (at + 1, true),
+                    None => (block.len(), block.len() == left_in_block),
+                }
+            };
+            if end || waiting < want {
+                return self.take(waiting);
+            }
+            want = waiting + 1;
+        }
     }
 }
 
@@ -890,10 +937,10 @@ fn c_space(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r')
 }
 
-/// `strtol(s, &end, base)`: the value and how many bytes it read (0 when
-/// no number was read: `end == s`). Out of range gives `LONG_MAX` or
-/// `LONG_MIN` with `errno = ERANGE`.
-pub fn strtol(s: &[u8], base: i32) -> (i64, usize) {
+/// The integer at the start of `s` as `strtol` and `strtoul` read it: its
+/// `-`, its digits' value (`None` past 64 bits) and the bytes read. `None`
+/// without a number, or with a base C does not have (`EINVAL`).
+fn integer(s: &[u8], base: i32) -> Option<(bool, Option<u64>, usize)> {
     let mut i = 0;
     while i < s.len() && c_space(s[i]) {
         i += 1;
@@ -916,39 +963,65 @@ pub fn strtol(s: &[u8], base: i32) -> (i64, usize) {
     }
     if !(2..=36).contains(&base) {
         set_errno(EINVAL);
-        return (0, 0);
+        return None;
     }
     let start = i;
-    let mut value: u64 = 0;
-    let mut overflow = false;
+    let mut value = Some(0u64);
     while let Some(d) = s.get(i).and_then(|c| (*c as char).to_digit(base)) {
-        match value
-            .checked_mul(u64::from(base))
-            .and_then(|v| v.checked_add(u64::from(d)))
-        {
-            Some(v) => value = v,
-            None => overflow = true,
-        }
+        value = value
+            .and_then(|v| v.checked_mul(u64::from(base)))
+            .and_then(|v| v.checked_add(u64::from(d)));
         i += 1;
     }
-    if i == start {
+    (i > start).then_some((negative, value, i))
+}
+
+/// `strtol(s, &end, base)`: the value and how many bytes it read (0 when
+/// no number was read: `end == s`). Out of range gives `LONG_MAX` or
+/// `LONG_MIN` with `errno = ERANGE`.
+pub fn strtol(s: &[u8], base: i32) -> (i64, usize) {
+    let Some((negative, value, read)) = integer(s, base) else {
         return (0, 0);
-    }
+    };
     let limit = if negative {
         1u64 << 63
     } else {
         (1u64 << 63) - 1
     };
-    if overflow || value > limit {
-        set_errno(ERANGE);
-        return (if negative { i64::MIN } else { i64::MAX }, i);
-    }
-    let v = if negative {
-        (value as i64).wrapping_neg()
-    } else {
-        value as i64
+    let v = match value.filter(|v| *v <= limit) {
+        Some(v) if negative => (v as i64).wrapping_neg(),
+        Some(v) => v as i64,
+        None => {
+            set_errno(ERANGE);
+            if negative { i64::MIN } else { i64::MAX }
+        }
     };
-    (v, i)
+    (v, read)
+}
+
+/// `strtoll(s, &end, base)` and `strtoimax`: [`strtol`], since `long long`
+/// has the 64 bits of `long`.
+pub fn strtoll(s: &[u8], base: i32) -> (i64, usize) {
+    strtol(s, base)
+}
+
+/// `strtoul(s, &end, base)`, `strtoull` and `strtoumax`: as [`strtol`] for
+/// `unsigned long`: a `-` negates the value (`-1` is `ULONG_MAX`), past 64
+/// bits is `ULONG_MAX` with `errno = ERANGE`.
+pub fn strtoul(s: &[u8], base: i32) -> (u64, usize) {
+    match integer(s, base) {
+        None => (0, 0),
+        Some((negative, Some(v), read)) => (if negative { v.wrapping_neg() } else { v }, read),
+        Some((_, None, read)) => {
+            set_errno(ERANGE);
+            (u64::MAX, read)
+        }
+    }
+}
+
+/// `atol(s)` and `atoll(s)`: `strtol(s, NULL, 10)`.
+pub fn atol(s: &[u8]) -> i64 {
+    strtol(s, 10).0
 }
 
 /// `atoi(s)`: `strtol(s, NULL, 10)` as an `int` (out of range is
@@ -1049,6 +1122,39 @@ pub fn strtod(s: &[u8]) -> (f64, usize) {
         set_errno(ERANGE);
     }
     (v, i)
+}
+
+/// `atof(s)`: `strtod(s, NULL)`.
+pub fn atof(s: &[u8]) -> f64 {
+    strtod(s).0
+}
+
+/// `strtof(s, &end)`: as [`strtod`] for `float`, the decimal digits rounded
+/// once. A hexadecimal number no `float` holds exactly stops the program.
+pub fn strtof(s: &[u8]) -> (f32, usize) {
+    let (wide, read) = strtod(s);
+    let from = s[..read]
+        .iter()
+        .position(|&b| !c_space(b) && b != b'-' && b != b'+')
+        .unwrap_or(read);
+    let digits = &s[from..read];
+    let hex = digits.len() > 1 && digits[1].eq_ignore_ascii_case(&b'x');
+    if hex || !digits.iter().any(u8::is_ascii_digit) || wide.is_nan() {
+        // `inf`, `nan`, nothing read, or hexadecimal digits.
+        let v = wide as f32;
+        if hex && f64::from(v) != wide {
+            panic!("a hexadecimal number that a float cannot hold exactly (outside rustport v1)");
+        }
+        return (v, read);
+    }
+    let text = std::str::from_utf8(digits).unwrap_or("0");
+    let v: f32 = text.parse().unwrap_or(0.0);
+    let nonzero = text.split(['e', 'E']).next().unwrap_or("").bytes();
+    let nonzero = nonzero.into_iter().any(|b| (b'1'..=b'9').contains(&b));
+    if v.is_infinite() || (nonzero && v < f32::MIN_POSITIVE) {
+        set_errno(ERANGE);
+    }
+    (if wide.is_sign_negative() { -v } else { v }, read)
 }
 
 /// One hexadecimal digit into `m * 2^exp`: the first 120 bits are kept
@@ -1175,6 +1281,615 @@ fn strtod_hex(s: &[u8], i: usize, negative: bool) -> (f64, usize) {
     (v, j)
 }
 
+// ------------------------------------------------------------------ scanf
+
+/// Where `scanf`, `fscanf` and `sscanf` store a value: the variant of the C
+/// variable's type (`int` and `%n` I32, `unsigned` U32, `long` I64, `size_t`
+/// Usize, `short` I16, one `char` of `%c` U8, `float` F32, `double` F64).
+/// `%s`, `%[...]` and `%5c` into a `char` array: `Str(&mut buf)` for a
+/// `[u8; N]` the crate keeps (`%s` and `%[` end it with a NUL: read it with
+/// `c_str(&buf)`), or `Text(&mut name, N)` for a `Vec<u8>` that gets the
+/// text without the NUL, `N` being the size of the C array (32 for `char
+/// name[32]`). A value too long for the array is undefined in C and stops
+/// the program. For two elements of one array in one call, read into two
+/// locals that start with the elements' values, then store both.
+#[derive(Debug)]
+pub enum In<'a> {
+    I8(&'a mut i8),
+    U8(&'a mut u8),
+    I16(&'a mut i16),
+    U16(&'a mut u16),
+    I32(&'a mut i32),
+    U32(&'a mut u32),
+    I64(&'a mut i64),
+    U64(&'a mut u64),
+    Isize(&'a mut isize),
+    Usize(&'a mut usize),
+    F32(&'a mut f32),
+    F64(&'a mut f64),
+    Str(&'a mut [u8]),
+    Text(&'a mut Vec<u8>, usize),
+}
+
+const SCANF_LONG: &str = "scanf: a value longer than its array (outside rustport v1)";
+const SCANF_TYPE: &str =
+    "scanf: a conversion into a variable of another type (outside rustport v1)";
+
+impl In<'_> {
+    /// Stores the low `bits` bits of `v`, as C does through the pointer.
+    fn set_integer(&mut self, v: u64, bits: u32) {
+        match (self, bits) {
+            (In::I8(p), 8) => **p = v as i8,
+            (In::U8(p), 8) => **p = v as u8,
+            (In::I16(p), 16) => **p = v as i16,
+            (In::U16(p), 16) => **p = v as u16,
+            (In::I32(p), 32) => **p = v as i32,
+            (In::U32(p), 32) => **p = v as u32,
+            (In::I64(p), 64) => **p = v as i64,
+            (In::U64(p), 64) => **p = v,
+            (In::Isize(p), 64) => **p = v as isize,
+            (In::Usize(p), 64) => **p = v as usize,
+            _ => panic!("{SCANF_TYPE}"),
+        }
+    }
+
+    /// Stores the byte number `at` of a text.
+    fn set_byte(&mut self, at: usize, b: u8) {
+        match self {
+            In::Str(buf) => match buf.get_mut(at) {
+                Some(place) => *place = b,
+                None => panic!("{SCANF_LONG}"),
+            },
+            In::Text(text, size) => {
+                if at >= *size {
+                    panic!("{SCANF_LONG}");
+                }
+                text.truncate(at);
+                text.push(b);
+            }
+            In::U8(p) if at == 0 => **p = b,
+            In::I8(p) if at == 0 => **p = b as i8,
+            In::U8(_) | In::I8(_) => panic!("{SCANF_LONG}"),
+            _ => panic!("{SCANF_TYPE}"),
+        }
+    }
+
+    /// Ends a text of `len` bytes with its NUL (a `Text` only needs the
+    /// room for it).
+    fn end_text(&mut self, len: usize) {
+        self.set_byte(len, 0);
+        if let In::Text(text, _) = self {
+            text.pop();
+        }
+    }
+}
+
+/// What a scan reads: `c` is the last byte it took, or `EOF`, after which
+/// it takes nothing more; `read` counts the bytes (`%n`); `end_errno` is
+/// `errno` as it was when the input ended, which glibc puts back whenever
+/// it asks for more.
+struct Input<'a> {
+    next: &'a mut dyn FnMut() -> i32,
+    back: &'a mut dyn FnMut(),
+    peek: &'a mut dyn FnMut() -> Option<u8>,
+    c: i32,
+    read: usize,
+    end_errno: i32,
+}
+
+impl Input<'_> {
+    fn step(&mut self) -> i32 {
+        if self.c == EOF {
+            set_errno(self.end_errno);
+            return EOF;
+        }
+        self.c = (self.next)();
+        if self.c == EOF {
+            self.end_errno = errno();
+        } else {
+            self.read += 1;
+        }
+        self.c
+    }
+
+    /// Takes the white space before a conversion. glibc keeps `errno` over
+    /// it, with 0 as the `errno` of an end of the input met there.
+    fn skip_space(&mut self) {
+        let kept = errno();
+        set_errno(0);
+        while isspace(self.step()) {}
+        set_errno(kept);
+        self.unstep();
+    }
+
+    /// Puts the last byte back: the next read of the stream gives it again.
+    fn unstep(&mut self) {
+        if self.c != EOF {
+            self.read -= 1;
+            (self.back)();
+        }
+    }
+}
+
+/// Why a scan ends before its format does.
+enum Ended {
+    /// The input ended where a conversion or a text needed a byte.
+    Input,
+    /// A byte did not match; it stays unread.
+    Mismatch,
+}
+
+/// The rest of a field width: `None` without one.
+type Width = Option<usize>;
+
+fn used(width: Width) -> Width {
+    width.map(|w| w.saturating_sub(1))
+}
+
+/// `sscanf(s, fmt, ...)`: how many values it stored, or `EOF` (-1) when `s`
+/// ends before the first one. The C format unchanged, and one [`In`] for
+/// each conversion that stores (`%*d` does not): `sscanf(line, "p%d=%d",
+/// &key, &value)` is `c::sscanf(line, b"p%d=%d", &mut [c::In::I32(&mut key),
+/// c::In::I32(&mut value)])`. A variable the input does not reach keeps its
+/// value, so start it with one (`let mut key = 0;`).
+pub fn sscanf(s: &[u8], fmt: &[u8], places: &mut [In]) -> i32 {
+    let s = c_str(s);
+    let at = std::cell::Cell::new(0);
+    let mut next = || match s.get(at.get()) {
+        Some(&b) => {
+            at.set(at.get() + 1);
+            i32::from(b)
+        }
+        None => EOF,
+    };
+    let mut back = || at.set(at.get() - 1);
+    let mut peek = || s.get(at.get()).copied();
+    scan(&mut next, &mut back, &mut peek, fmt, places)
+}
+
+/// `vfscanf`: runs the format over the input.
+fn scan(
+    next: &mut dyn FnMut() -> i32,
+    back: &mut dyn FnMut(),
+    peek: &mut dyn FnMut() -> Option<u8>,
+    fmt: &[u8],
+    places: &mut [In],
+) -> i32 {
+    let mut input = Input {
+        next,
+        back,
+        peek,
+        c: 0,
+        read: 0,
+        end_errno: 0,
+    };
+    let mut done = 0;
+    match directives(&mut input, c_str(fmt), places, &mut done) {
+        Err(Ended::Input) if done == 0 => EOF,
+        _ => done,
+    }
+}
+
+fn directives(
+    input: &mut Input,
+    fmt: &[u8],
+    places: &mut [In],
+    done: &mut i32,
+) -> Result<(), Ended> {
+    let mut places = places.iter_mut();
+    let mut skip_space = false;
+    let mut i = 0;
+    while i < fmt.len() {
+        let b = fmt[i];
+        i += 1;
+        if c_space(b) {
+            skip_space = true;
+            continue;
+        }
+        if b != b'%' {
+            if !b.is_ascii() {
+                panic!("scanf: a format with a character outside ASCII (outside rustport v1)");
+            }
+            input.step();
+            while skip_space && isspace(input.c) {
+                input.step();
+            }
+            if input.c == EOF {
+                return Err(Ended::Input);
+            }
+            skip_space = false;
+            if input.c != i32::from(b) {
+                input.unstep();
+                return Err(Ended::Mismatch);
+            }
+            continue;
+        }
+        let store = fmt.get(i) != Some(&b'*');
+        if !store {
+            i += 1;
+        }
+        let mut width = 0usize;
+        while let Some(d) = fmt.get(i).filter(|d| d.is_ascii_digit()) {
+            width = width
+                .saturating_mul(10)
+                .saturating_add(usize::from(d - b'0'));
+            i += 1;
+        }
+        let width: Width = (width > 0).then_some(width);
+        let length = i;
+        while matches!(fmt.get(i), Some(b'h' | b'l' | b'z' | b'j' | b't')) {
+            i += 1;
+        }
+        let bits = match &fmt[length..i] {
+            b"" => 32,
+            b"h" => 16,
+            b"hh" => 8,
+            _ => 64,
+        };
+        let Some(&conv) = fmt.get(i) else {
+            return Err(Ended::Mismatch);
+        };
+        i += 1;
+        if skip_space || !matches!(conv, b'[' | b'c' | b'n') {
+            input.skip_space();
+            skip_space = false;
+        }
+        let mut place = || match places.next() {
+            Some(place) => place,
+            None => panic!("scanf: fewer variables than conversions (outside rustport v1)"),
+        };
+        match conv {
+            b'%' => {
+                if input.step() == EOF {
+                    return Err(Ended::Input);
+                }
+                if input.c != i32::from(b'%') {
+                    input.unstep();
+                    return Err(Ended::Mismatch);
+                }
+            }
+            b'n' => {
+                if store {
+                    place().set_integer(input.read as u64, bits);
+                }
+            }
+            b'd' | b'i' | b'u' | b'x' | b'X' | b'o' => {
+                let v = scan_integer(input, width, conv)?;
+                if store {
+                    place().set_integer(v, bits);
+                    *done += 1;
+                }
+            }
+            b'e' | b'E' | b'f' | b'F' | b'g' | b'G' | b'a' | b'A'
+                if matches!(&fmt[length..i - 1], b"" | b"l") =>
+            {
+                let text = scan_float(input, width)?;
+                let mut slot = if store { Some(place()) } else { None };
+                let read = if bits == 32 {
+                    let (v, read) = strtof(&text);
+                    match &mut slot {
+                        Some(In::F32(p)) if read > 0 => **p = v,
+                        Some(In::F32(_)) | None => {}
+                        _ => panic!("{SCANF_TYPE}"),
+                    }
+                    read
+                } else {
+                    let (v, read) = strtod(&text);
+                    match &mut slot {
+                        Some(In::F64(p)) if read > 0 => **p = v,
+                        Some(In::F64(_)) | None => {}
+                        _ => panic!("{SCANF_TYPE}"),
+                    }
+                    read
+                };
+                if read == 0 {
+                    return Err(Ended::Mismatch);
+                }
+                *done += i32::from(store);
+            }
+            b'c' | b's' | b'[' if bits == 32 => {
+                let mut set = [false; 256];
+                match conv {
+                    b'[' => i = scan_set(fmt, i, &mut set)?,
+                    b's' => (0..=255).for_each(|b| set[usize::from(b)] = !c_space(b)),
+                    _ => set = [true; 256],
+                }
+                let mut left = if conv == b'c' {
+                    width.or(Some(1))
+                } else {
+                    width
+                };
+                let mut slot = if store { Some(place()) } else { None };
+                if input.step() == EOF {
+                    return Err(Ended::Input);
+                }
+                let mut len = 0;
+                while input.c != EOF {
+                    if !set[input.c as usize] {
+                        input.unstep();
+                        break;
+                    }
+                    if let Some(place) = &mut slot {
+                        place.set_byte(len, input.c as u8);
+                    }
+                    len += 1;
+                    left = used(left);
+                    if left == Some(0) {
+                        break;
+                    }
+                    input.step();
+                }
+                if len == 0 {
+                    return Err(Ended::Mismatch);
+                }
+                if let Some(place) = &mut slot {
+                    if conv != b'c' {
+                        place.end_text(len);
+                    }
+                    *done += 1;
+                }
+            }
+            _ => panic!(
+                "scanf: the conversion %{} (outside rustport v1)",
+                String::from_utf8_lossy(&fmt[length..i])
+            ),
+        }
+    }
+    // White space at the end of the format takes the input's.
+    if skip_space {
+        while isspace(input.step()) {}
+        input.unstep();
+    }
+    Ok(())
+}
+
+/// The bytes a `%[...]` takes, and where the format goes on after its `]`.
+fn scan_set(fmt: &[u8], from: usize, set: &mut [bool; 256]) -> Result<usize, Ended> {
+    let mut i = from;
+    let negate = fmt.get(i) == Some(&b'^');
+    if negate {
+        i += 1;
+    }
+    // A first `]` or `-` is one of the bytes.
+    if let Some(&b) = fmt.get(i).filter(|b| matches!(b, b']' | b'-')) {
+        set[usize::from(b)] = true;
+        i += 1;
+    }
+    loop {
+        let Some(&b) = fmt.get(i) else {
+            return Err(Ended::Mismatch);
+        };
+        i += 1;
+        if b == b']' {
+            break;
+        }
+        let to = fmt.get(i).copied().filter(|to| *to != b']');
+        match to {
+            // `a-f`: up to the byte before `f`, which comes next itself.
+            Some(to) if b == b'-' && fmt[i - 2] <= to => {
+                set[usize::from(fmt[i - 2])..usize::from(to)]
+                    .iter_mut()
+                    .for_each(|taken| *taken = true);
+            }
+            _ => set[usize::from(b)] = true,
+        }
+    }
+    if negate {
+        set.iter_mut().for_each(|taken| *taken = !*taken);
+    }
+    Ok(i)
+}
+
+/// An integer conversion: takes the longest text that can start one, then
+/// converts it as `strtol` or `strtoul` does. `%d` of a number past `long`
+/// is `LONG_MAX` or `LONG_MIN`, cut to the variable's width by the caller,
+/// as glibc does.
+fn scan_integer(input: &mut Input, width: Width, conv: u8) -> Result<u64, Ended> {
+    let mut width = width;
+    let mut base = match conv {
+        b'x' | b'X' => 16,
+        b'o' => 8,
+        b'i' => 0,
+        _ => 10,
+    };
+    let mut text = Vec::new();
+    if input.step() == EOF {
+        return Err(Ended::Input);
+    }
+    if input.c == i32::from(b'-') || input.c == i32::from(b'+') {
+        text.push(input.c as u8);
+        width = used(width);
+        input.step();
+    }
+    if width != Some(0) && input.c == i32::from(b'0') {
+        width = used(width);
+        text.push(b'0');
+        input.step();
+        let mark = tolower(input.c);
+        if width != Some(0) && mark == i32::from(b'x') && (base == 0 || base == 16) {
+            // The `x` is taken even when no digit follows.
+            base = 16;
+            width = used(width);
+            input.step();
+        } else if base == 0 {
+            if width != Some(0) && mark == i32::from(b'b') {
+                panic!(
+                    "scanf: %i of a number starting with 0b, which glibc reads by the C standard of the build (outside rustport v1)"
+                );
+            }
+            base = 8;
+        }
+    }
+    if base == 0 {
+        base = 10;
+    }
+    while input.c != EOF && width != Some(0) {
+        let digit = (input.c as u8 as char).to_digit(base);
+        if digit.is_none() {
+            break;
+        }
+        text.push(input.c as u8);
+        width = used(width);
+        input.step();
+    }
+    input.unstep();
+    if text.is_empty() || text == b"-" || text == b"+" {
+        return Err(Ended::Mismatch);
+    }
+    Ok(if matches!(conv, b'd' | b'i') {
+        strtol(&text, base as i32).0 as u64
+    } else {
+        strtoul(&text, base as i32).0
+    })
+}
+
+/// A floating conversion: the text glibc takes for one, which `strtod` or
+/// `strtof` then reads. It takes a byte at a time and puts back one at
+/// most, so `1e` before a space takes the `e` too.
+fn scan_float(input: &mut Input, width: Width) -> Result<Vec<u8>, Ended> {
+    let mut width = used(width);
+    let mut text = Vec::new();
+    if input.step() == EOF {
+        return Err(Ended::Input);
+    }
+    let sign = input.c == i32::from(b'-') || input.c == i32::from(b'+');
+    if sign {
+        text.push(input.c as u8);
+        if width == Some(0) || input.step() == EOF {
+            return Err(Ended::Mismatch);
+        }
+        width = used(width);
+    }
+    let word: &[u8] = match tolower(input.c) {
+        c if c == i32::from(b'n') => b"nan",
+        c if c == i32::from(b'i') => b"infinity",
+        _ => b"",
+    };
+    if !word.is_empty() {
+        text.push(input.c as u8);
+        for (k, want) in word.iter().enumerate().skip(1) {
+            // `inf` is a whole word; `infi` must go on to `infinity`.
+            let whole = k == 3;
+            if width == Some(0) || input.step() == EOF {
+                if whole {
+                    break;
+                }
+                return Err(Ended::Mismatch);
+            }
+            if tolower(input.c) != i32::from(*want) {
+                if whole {
+                    input.unstep();
+                    break;
+                }
+                return Err(Ended::Mismatch);
+            }
+            width = used(width);
+            text.push(input.c as u8);
+        }
+        if word == b"nan" && width != Some(0) && (input.peek)() == Some(b'(') {
+            panic!("scanf: nan(...), which glibc reads by its version (outside rustport v1)");
+        }
+        return Ok(text);
+    }
+    let (mut digit, mut point, mut exponent, mut hex) = (false, false, false, false);
+    if width != Some(0) && input.c == i32::from(b'0') {
+        text.push(b'0');
+        input.step();
+        width = used(width);
+        if width != Some(0) && tolower(input.c) == i32::from(b'x') {
+            text.push(input.c as u8);
+            hex = true;
+            input.step();
+            width = used(width);
+        } else {
+            digit = true;
+        }
+    }
+    let exp_char = if hex { b'p' } else { b'e' };
+    loop {
+        let c = input.c;
+        let after_exp = exponent && text.last() == Some(&exp_char);
+        if isdigit(c) || (hex && !exponent && isxdigit(c)) {
+            text.push(c as u8);
+            digit = true;
+        } else if after_exp && (c == i32::from(b'-') || c == i32::from(b'+')) {
+            text.push(c as u8);
+        } else if digit && !exponent && tolower(c) == i32::from(exp_char) {
+            text.push(exp_char);
+            exponent = true;
+            point = true;
+        } else if !point && c == i32::from(b'.') {
+            text.push(b'.');
+            point = true;
+        } else {
+            input.unstep();
+            break;
+        }
+        if width == Some(0) || input.step() == EOF {
+            break;
+        }
+        width = used(width);
+    }
+    let signs = usize::from(sign);
+    if text.len() == signs || (hex && text.len() == 2 + signs) {
+        return Err(Ended::Mismatch);
+    }
+    Ok(text)
+}
+
+// ----------------------------------------------------------------- random
+
+/// `RAND_MAX`.
+pub const RAND_MAX: i32 = 2_147_483_647;
+
+/// glibc's additive generator: each number is the sum of the ones 3 and 31
+/// before it.
+struct Random {
+    last: [u32; 31],
+    at: usize,
+}
+
+impl Random {
+    fn new(seed: u32) -> Random {
+        let mut last = [0u32; 31];
+        let mut word = i64::from(if seed == 0 { 1 } else { seed as i32 });
+        for place in &mut last {
+            *place = word as u32;
+            word = 16807 * (word % 127_773) - 2836 * (word / 127_773);
+            if word < 0 {
+                word += 2_147_483_647;
+            }
+        }
+        let mut random = Random { last, at: 3 };
+        for _ in 0..310 {
+            random.number();
+        }
+        random
+    }
+
+    fn number(&mut self) -> i32 {
+        let sum = self.last[(self.at + 28) % 31].wrapping_add(self.last[self.at]);
+        self.last[self.at] = sum;
+        self.at = (self.at + 1) % 31;
+        (sum >> 1) as i32
+    }
+}
+
+thread_local! {
+    static RANDOM: RefCell<Random> = RefCell::new(Random::new(1));
+}
+
+/// `srand(seed)`: `rand` then gives the numbers glibc gives for this seed.
+pub fn srand(seed: u32) {
+    RANDOM.with(|r| *r.borrow_mut() = Random::new(seed));
+}
+
+/// `rand()`: glibc's next number, 0 to [`RAND_MAX`]; without [`srand`], those
+/// of `srand(1)`.
+pub fn rand() -> i32 {
+    RANDOM.with(|r| r.borrow_mut().number())
+}
+
 // ------------------------------------------------------------------ ctype
 
 /// `isalpha(c)` and the other `ctype` tests in the C locale: ASCII only;
@@ -1227,5 +1942,66 @@ pub fn tolower(c: i32) -> i32 {
     match u8::try_from(c) {
         Ok(b) => i32::from(b.to_ascii_lowercase()),
         Err(_) => c,
+    }
+}
+
+// ------------------------------------------------- scanf, getline on a FILE
+
+/// `scanf`, `fscanf` and `getline`: they take their bytes from the same
+/// buffer as `fgets`, `getc` and `fread` of that `File`.
+pub mod stdin {
+    use super::{EOF, File, In};
+
+    /// `scanf(fmt, ...)`: how many values it stored, or `EOF` (-1) when the
+    /// input ends before the first one. The C format unchanged, and one
+    /// `c::In` for each conversion that stores (`%*d` does not):
+    /// `scanf("%d", &n)` is `c::stdin::scanf(b"%d", &mut [c::In::I32(&mut
+    /// n)])`. The byte that does not match stays unread, as in C. A variable
+    /// the input does not reach keeps its value, so start it with one (`let
+    /// mut n = 0;`).
+    pub fn scanf(fmt: &[u8], places: &mut [In]) -> i32 {
+        fscanf(&super::stdin(), fmt, places)
+    }
+
+    /// `fscanf(f, fmt, ...)`: how many values it stored, or `EOF` (-1) when
+    /// the input ends before the first one. The C format unchanged, and one
+    /// `c::In` for each conversion that stores (`%*d` does not):
+    /// `fscanf(f, "%d", &n)` is `c::stdin::fscanf(&f, b"%d", &mut
+    /// [c::In::I32(&mut n)])`. The byte that does not match stays unread, as
+    /// in C. A variable the input does not reach keeps its value, so start
+    /// it with one (`let mut n = 0;`).
+    pub fn fscanf(f: &File, fmt: &[u8], places: &mut [In]) -> i32 {
+        let mut next = || super::getc(f);
+        let mut back = || f.put_back();
+        let mut peek = || f.peek();
+        super::scan(&mut next, &mut back, &mut peek, fmt, places)
+    }
+
+    /// `getline(&line, &cap, f)`: puts the next line into `line` with its
+    /// `\n` (the last line may have none; a NUL byte stays in it) and gives
+    /// its length, or -1 at the end of the input, with `line` as it was.
+    /// `char *line = NULL; size_t cap = 0;` is `let mut line = Vec::new();
+    /// let mut cap = 0;`; `cap` grows as glibc's does.
+    pub fn getline(line: &mut Vec<u8>, cap: &mut usize, f: &File) -> isize {
+        if *cap == 0 {
+            *cap = 120;
+        }
+        let mut part = f.line_part();
+        if part.is_empty() {
+            return EOF as isize;
+        }
+        line.clear();
+        while !part.is_empty() {
+            line.extend_from_slice(&part);
+            // Room for the NUL; twice the size at least when it grows.
+            if line.len() + 1 > *cap {
+                *cap = (line.len() + 1).max(2 * *cap);
+            }
+            if line.last() == Some(&b'\n') {
+                break;
+            }
+            part = f.line_part();
+        }
+        line.len() as isize
     }
 }

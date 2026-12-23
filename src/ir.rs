@@ -59,6 +59,12 @@ pub struct Program {
     /// (issue #57). The slot whose source holds such a line must call one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub regex_helper_calls: Vec<SourceLine>,
+    /// C: the standard functions the program calls whose runtime functions
+    /// the prompts describe only to programs that call them (`sscanf`,
+    /// `getline`, `rand`; `skeleton::RUNTIME_C_ON_USE`), sorted (issue
+    /// #184).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub library_calls: Vec<String>,
 }
 
 /// A line of a source file.
