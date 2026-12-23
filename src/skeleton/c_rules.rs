@@ -155,6 +155,11 @@ fn int_name(bits: u8, signed: bool, name: &str) -> String {
     format!("{}{bits}", if signed { "i" } else { "u" })
 }
 
+/// The note for a type the model writes.
+fn model_type_note(file: &str, name: &str, rust: &str, why: &str) -> String {
+    format!("{file}: {name} (Rust {rust})는 모델이 정합니다: {why}")
+}
+
 /// Whether a type is a C byte (`char`, `unsigned char`, `uint8_t`).
 fn is_byte(ty: &Type) -> bool {
     matches!(ty, Type::CInt { bits: 8, name, .. }
@@ -184,10 +189,19 @@ fn c_text(ty: &Type) -> String {
             };
             format!("{qualifier}{inner}{sep}*")
         }
-        Type::CArray { element, len } => match len {
-            Some(n) => format!("{}[{n}]", c_text(element)),
-            None => format!("{}[]", c_text(element)),
-        },
+        Type::CArray { .. } => {
+            // `char[3][6]` is three rows of six: outer length first.
+            let mut lengths = String::new();
+            let mut inner = ty;
+            while let Type::CArray { element, len } = inner {
+                let _ = match len {
+                    Some(n) => write!(lengths, "[{n}]"),
+                    None => write!(lengths, "[]"),
+                };
+                inner = element;
+            }
+            format!("{}{lengths}", c_text(inner))
+        }
         Type::Function { .. } => "function".into(),
         Type::Other { text } => text.clone(),
         other => format!("{other:?}"),
@@ -288,13 +302,11 @@ impl Gen<'_> {
                     let distinct: BTreeSet<i64> = values.iter().copied().collect();
                     let key = (module.file.clone(), e.name.clone());
                     if e.members.is_empty() || distinct.len() != e.members.len() {
-                        self.model_types.insert(
-                            key,
-                            (
-                                rust_name(&module.file, &e.name),
-                                "값이 겹치거나 비어 있는 enum".into(),
-                            ),
-                        );
+                        let rust = rust_name(&module.file, &e.name);
+                        let why = "값이 겹치거나 비어 있는 enum";
+                        self.notes
+                            .push(model_type_note(&module.file, &e.name, &rust, why));
+                        self.model_types.insert(key, (rust, why.into()));
                     } else {
                         self.declared.insert(
                             key,
@@ -376,11 +388,11 @@ impl Gen<'_> {
                     Item::TypeAlias(t) => format!("규칙으로 옮기지 못하는 타입({})", c_text(&t.ty)),
                     _ => continue,
                 };
-                self.notes.push(format!(
-                    "{}: {} (Rust {})는 모델이 정합니다: {why}",
-                    module.file,
+                self.notes.push(model_type_note(
+                    &module.file,
                     item.name(),
-                    names_of[&key]
+                    &names_of[&key],
+                    &why,
                 ));
                 self.model_types
                     .insert(key.clone(), (names_of[&key].clone(), why));
@@ -543,9 +555,27 @@ impl Gen<'_> {
                             escape_controls(&c.name)
                         );
                     }
-                    None => slots.push(self.constant_slot(module, &rust_mod, c)),
+                    None => {
+                        let slot = self.constant_slot(module, &rust_mod, c);
+                        if let Some(why) = &slot.unmapped {
+                            self.notes.push(format!(
+                                "{}: 전역 변수 {}의 타입과 초기값은 모델이 정합니다: {why}",
+                                module.file, c.name
+                            ));
+                        }
+                        slots.push(slot);
+                    }
                 },
-                Item::Function(f) => slots.push(self.function_slot(module, &rust_mod, f)),
+                Item::Function(f) => {
+                    let slot = self.function_slot(module, &rust_mod, f);
+                    if let Some(why) = &slot.unmapped {
+                        self.notes.push(format!(
+                            "{}: {}의 시그니처를 규칙으로 정하지 못해 모델이 함수 전체를 씁니다: {why}",
+                            module.file, f.name
+                        ));
+                    }
+                    slots.push(slot);
+                }
                 Item::Class(_) => {}
             }
         }
@@ -821,5 +851,24 @@ mod tests {
         assert_eq!(int_name(64, false, "size_t"), "usize");
         assert_eq!(int_name(64, true, "long"), "i64");
         assert_eq!(int_name(8, false, "char"), "u8");
+    }
+
+    #[test]
+    fn array_lengths_are_shown_outer_first() {
+        let array = |element: Type, len| Type::CArray {
+            element: Box::new(element),
+            len,
+        };
+        let char = Type::CInt {
+            bits: 8,
+            signed: false,
+            name: "char".into(),
+        };
+        let pointer = Type::CPointer {
+            target: Box::new(char.clone()),
+            const_target: true,
+        };
+        assert_eq!(c_text(&array(array(char, Some(6)), Some(3))), "char[3][6]");
+        assert_eq!(c_text(&array(pointer, None)), "const char *[]");
     }
 }

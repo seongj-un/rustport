@@ -567,3 +567,20 @@ fn build_flags_must_stay_in_src() {
     .unwrap_err();
     assert!(err.message().contains("include 경로"), "{}", err.message());
 }
+
+/// Issue #160: every function and global the model types is on the screen
+/// and in the report with its reason, as for Python and TypeScript; one the
+/// rules typed is not.
+#[test]
+fn the_notes_say_why_the_model_writes_a_signature() {
+    let program = extract_c(&repo().join("tests/fixtures/c/shapes/src"), None).unwrap();
+    let skeleton = skeleton::generate(&program, "shapes");
+    assert_eq!(
+        skeleton.notes,
+        [
+            "shapes.c: 전역 변수 moves의 타입과 초기값은 모델이 정합니다: 바뀌는 전역 변수(int)",
+            "shapes.c: upper의 시그니처를 규칙으로 정하지 못해 모델이 함수 전체를 씁니다: 매개변수 s(char *): 배열처럼 쓰는(첨자, 포인터 연산, ++/--, 배열을 받는 함수에 넘김, 지역 포인터에 담음) 포인터인데 길이 매개변수가 뒤따르지 않습니다: 길이를 모델이 정합니다",
+            "shapes.c: peek의 시그니처를 규칙으로 정하지 못해 모델이 함수 전체를 씁니다: 매개변수 p(const int *): 배열처럼 쓰는(첨자, 포인터 연산, ++/--, 배열을 받는 함수에 넘김, 지역 포인터에 담음) 포인터인데 길이 매개변수가 뒤따르지 않습니다: 길이를 모델이 정합니다",
+        ]
+    );
+}
