@@ -262,6 +262,10 @@ pub struct Skeleton {
     /// Issue #72: why a cap was lifted ([`Skeleton::widen_mode_caps`]),
     /// one line per kind, for the report. Empty when none was.
     pub mode_caps_widened: Vec<String>,
+    /// Go: the types the model writes that package variables' cells and
+    /// states name (issue #104), by Rust module: [`Skeleton::render_alone`]
+    /// puts an empty type in their place.
+    model_types: Vec<(String, String)>,
     /// Every class the rules declared a struct for: (file, class name) to
     /// (Rust module, struct name). Partial conversion reads its records'
     /// fields there. Empty for C and Go.
@@ -543,6 +547,7 @@ pub fn generate(program: &Program, package: &str) -> Skeleton {
         includes: BTreeMap::new(),
         mode_caps: mode_caps(program),
         mode_caps_widened: Vec::new(),
+        model_types: Vec::new(),
         classes,
     }
 }
@@ -1054,6 +1059,7 @@ impl Gen<'_> {
                 machine_translation: None,
                 file_modes: c.file_modes.clone(),
                 returns_fresh: false,
+                may_be_nil: false,
             };
             let slot =
                 self.function_slot(module, rust_mod, None, &name, &f, SlotKind::Function, None);
@@ -2048,8 +2054,9 @@ impl Skeleton {
     /// build error in code the model did not write: every slot `todo!()`,
     /// and a placeholder `pub fn name() { todo!() }` for each free function
     /// or constant whose signature the model decides (a generic function),
-    /// so that another module's `use crate::a::{name}` resolves. Prompts
-    /// never show this rendering.
+    /// so that another module's `use crate::a::{name}` resolves, and for
+    /// each type the model writes that a package variable's cell names.
+    /// Prompts never show this rendering.
     pub fn render_alone(&self) -> Rendered {
         let mut filled = Filled::default();
         for slot in &self.slots {
@@ -2062,6 +2069,14 @@ impl Skeleton {
                     ),
                 );
             }
+        }
+        for (module, name) in &self.model_types {
+            filled.items.entry(module.clone()).or_default().push((
+                format!("struct {name}"),
+                format!(
+                    "/// Placeholder: the model writes this type.\n#[derive(Clone)]\npub struct {name};"
+                ),
+            ));
         }
         self.render(&filled)
     }

@@ -31,7 +31,19 @@
 //!   own. A trait method takes `&mut self` when an implementing type has
 //!   it with a pointer receiver, else `&self`. Its values are
 //!   `Box<dyn Trait>`; a parameter is `&dyn Trait` (`&mut dyn` when a
-//!   method of it takes `&mut self`).
+//!   method of it takes `&mut self`), and the value itself when the
+//!   function keeps it.
+//! - An interface whose values a package variable may hold (issue #104,
+//!   the frontend's `shared`): `var registry = map[string]Handler{..}`. A
+//!   copy of a Go interface value is the same value, so its values are
+//!   `Rc<dyn Trait>`, and every method of the trait takes `&self`. The
+//!   model writes the methods in `impl T`, `&mut self` only when the
+//!   method writes what its receiver shares, and the rules implement the
+//!   trait: for `T` when all its methods have value receivers, and for
+//!   `go::Ptr<T>`, what Go stores for `&T{..}`, which borrows the value for
+//!   the length of the call. The variable's cell keeps one `Rc` of the
+//!   whole value. An interface the rules cannot write is an enum the
+//!   model writes, named in the cell all the same.
 //! - A constant with a literal value is written by the rules; `var ErrX =
 //!   errors.New("...")` is a function returning the runtime's sentinel,
 //!   the same value every time, so `errors.Is` finds it; any other
@@ -79,6 +91,11 @@ struct TypeInfo {
     printable: bool,
     /// Has a trait object field (no derives).
     dynamic: bool,
+    /// Its trait objects are all shared handles: it derives `Clone`.
+    clone: bool,
+    /// An interface whose values a package variable may hold (issue
+    /// #104).
+    shared: bool,
 }
 
 struct Pkg {
@@ -97,6 +114,10 @@ struct Gen<'p> {
     file_pkg: BTreeMap<String, String>,
     /// (declaring file, Go name) of every project type.
     types: BTreeMap<Key, TypeInfo>,
+    /// The declarations of [`Gen::types`].
+    items: BTreeMap<Key, &'p Item>,
+    /// The types whose values hold a value of a shared interface.
+    holders: BTreeSet<Key>,
     /// (package folder, Go name) to the Rust name of functions and
     /// package-level constants and variables.
     values: BTreeMap<Key, String>,
@@ -104,6 +125,13 @@ struct Gen<'p> {
     impls: BTreeMap<Key, Vec<Key>>,
     /// Trait to the methods that take `&mut self` in it.
     trait_mut: BTreeMap<Key, BTreeSet<String>>,
+    /// The types the model writes that implement a shared interface, by
+    /// the interface.
+    model_impls: BTreeMap<Key, Vec<String>>,
+    /// The types the model writes that a cell may name: the shared
+    /// interfaces the rules cannot write, and the structs and defined
+    /// types only those keep the rules from writing ([`Gen::name_models`]).
+    named: BTreeSet<Key>,
     notes: Vec<String>,
 }
 
@@ -122,6 +150,8 @@ pub const UNCOMPUTED_PACKAGE_VARIABLE: &str =
 pub(super) fn uncomputed_package_variables(program: &Program) -> Vec<ir::Unsupported> {
     let mut g = Gen::new(program);
     g.declare_types();
+    g.find_holders();
+    g.name_models();
     g.match_interfaces();
     g.name_values();
     let mut found = Vec::new();
@@ -163,6 +193,8 @@ pub(super) fn uncomputed_package_variables(program: &Program) -> Vec<ir::Unsuppo
 pub(super) fn generate(program: &Program, package: &str) -> Skeleton {
     let mut g = Gen::new(program);
     g.declare_types();
+    g.find_holders();
+    g.name_models();
     g.match_interfaces();
     g.name_values();
     let order = g.package_order();
@@ -238,6 +270,14 @@ pub(super) fn generate(program: &Program, package: &str) -> Skeleton {
         );
     }
     let includes = package_files(&g, &order);
+    let model_types = g
+        .named
+        .iter()
+        .map(|key| {
+            let info = &g.types[key];
+            (g.pkgs[&info.pkg].module.clone(), info.rust.clone())
+        })
+        .collect();
     Skeleton {
         package: package.to_string(),
         modules,
@@ -255,6 +295,7 @@ pub(super) fn generate(program: &Program, package: &str) -> Skeleton {
         includes,
         mode_caps: super::mode_caps(program),
         mode_caps_widened: Vec::new(),
+        model_types,
         classes: BTreeMap::new(),
     }
 }
@@ -275,6 +316,23 @@ fn package_files(g: &Gen<'_>, order: &[String]) -> BTreeMap<String, Vec<String>>
         }
     }
     out
+}
+
+/// The project types a value of `ty` holds values of, by themselves or in
+/// slices, arrays, maps and pointers.
+fn named_in(ty: &Type) -> Vec<Key> {
+    let mut found = Vec::new();
+    let mut todo = vec![ty];
+    while let Some(ty) = todo.pop() {
+        match ty {
+            Type::GoSlice { element } | Type::GoArray { element, .. } => todo.push(element),
+            Type::GoMap { key, value } => todo.extend([&**key, &**value]),
+            Type::GoPointer { target } => todo.push(target),
+            Type::Named { name, file, .. } => found.push((file.clone(), name.clone())),
+            _ => {}
+        }
+    }
+    found
 }
 
 /// `int` is `i64`, `uint8` `u8`, `rune` `i32` (linux/amd64 widths).
@@ -332,9 +390,13 @@ impl<'p> Gen<'p> {
             pkgs,
             file_pkg,
             types: BTreeMap::new(),
+            items: BTreeMap::new(),
+            holders: BTreeSet::new(),
             values: BTreeMap::new(),
             impls: BTreeMap::new(),
             trait_mut: BTreeMap::new(),
+            model_impls: BTreeMap::new(),
+            named: BTreeSet::new(),
             notes: Vec::new(),
         }
     }
@@ -412,17 +474,34 @@ impl<'p> Gen<'p> {
         }
     }
 
+    /// The Rust type of a value of the interface `info`.
+    fn trait_value(&self, info: &TypeInfo, here: &str) -> String {
+        let pointer = if info.shared { "std::rc::Rc" } else { "Box" };
+        format!("{pointer}<dyn {}>", self.path(info, here))
+    }
+
     /// The Rust type of a value of `ty` (a field, an element, a return).
     fn value_ty(&self, ty: &Type, here: &str) -> Result<String, String> {
+        self.typed(ty, here, false)
+    }
+
+    /// The Rust type of `ty` in a package variable's cell or state, where
+    /// the types of [`Gen::name_models`] go by the names the model writes
+    /// them under.
+    fn cell_value_ty(&self, ty: &Type, here: &str) -> Result<String, String> {
+        self.typed(ty, here, true)
+    }
+
+    fn typed(&self, ty: &Type, here: &str, named: bool) -> Result<String, String> {
         match ty {
             Type::GoInt { bits, signed, .. } => Ok(int_name(*bits, *signed)),
             Type::GoFloat { bits } => Ok(if *bits == 32 { "f32" } else { "f64" }.into()),
             Type::Boolean => Ok("bool".into()),
             Type::String => Ok("String".into()),
             Type::Error => Ok("go::Error".into()),
-            Type::GoSlice { element } => Ok(format!("Vec<{}>", self.value_ty(element, here)?)),
+            Type::GoSlice { element } => Ok(format!("Vec<{}>", self.typed(element, here, named)?)),
             Type::GoArray { element, len } => {
-                Ok(format!("[{}; {len}]", self.value_ty(element, here)?))
+                Ok(format!("[{}; {len}]", self.typed(element, here, named)?))
             }
             Type::GoMap { key, value } => {
                 if !self.hashable(key) {
@@ -432,11 +511,11 @@ impl<'p> Gen<'p> {
                 }
                 Ok(format!(
                     "HashMap<{}, {}>",
-                    self.value_ty(key, here)?,
-                    self.value_ty(value, here)?
+                    self.typed(key, here, named)?,
+                    self.typed(value, here, named)?
                 ))
             }
-            Type::Named { name, args, .. } => {
+            Type::Named { name, args, file } => {
                 if !args.is_empty() {
                     return Err(format!("제네릭 타입 {name}"));
                 }
@@ -444,7 +523,12 @@ impl<'p> Gen<'p> {
                     .info(ty)
                     .ok_or_else(|| format!("알 수 없는 타입 {name}"))?;
                 match &info.kind {
-                    Kind::Trait(_) => Ok(format!("Box<dyn {}>", self.path(info, here))),
+                    Kind::Trait(_) => Ok(self.trait_value(info, here)),
+                    Kind::Model(_)
+                        if named && self.named.contains(&(file.clone(), name.clone())) =>
+                    {
+                        Ok(self.path(info, here))
+                    }
                     Kind::Model(_) => Err(format!("모델이 정하는 타입 {}", info.go_name)),
                     _ => Ok(self.path(info, here)),
                 }
@@ -511,12 +595,23 @@ impl<'p> Gen<'p> {
             Type::Named { .. } => {
                 let info = self.info(ty).ok_or("제네릭이거나 알 수 없는 타입")?;
                 match &info.kind {
+                    Kind::Trait(_) if p.owned => Ok(self.trait_value(info, here)),
                     Kind::Trait(mutates) => Ok(format!(
                         "&{}dyn {}",
                         if *mutates { "mut " } else { "" },
                         self.path(info, here)
                     )),
                     Kind::Model(_) => Err(format!("모델이 정하는 타입 {}", info.go_name)),
+                    // A map or slice of its own type (`type registry
+                    // map[string]Handler`) is shared with the caller like
+                    // a plain one.
+                    Kind::Defined(inner)
+                        if p.mutated
+                            && !p.owned
+                            && (inner.starts_with("HashMap<") || inner.starts_with("Vec<")) =>
+                    {
+                        Ok(format!("&mut {}", self.path(info, here)))
+                    }
                     _ => {
                         let v = self.path(info, here);
                         Ok(if info.copy || p.owned || p.mutated {
@@ -584,6 +679,23 @@ impl<'p> Gen<'p> {
         })
     }
 
+    /// The Rust names of a function's parameters.
+    fn param_names(f: &ir::Function) -> Vec<String> {
+        let mut names = Vec::new();
+        let mut used = BTreeSet::new();
+        for (i, p) in f.params.iter().enumerate() {
+            let name = if p.name.is_empty() || p.name == "_" {
+                format!("_arg{i}")
+            } else {
+                names::value(names::snake(&p.name))
+            };
+            let name = names::unique(name, |n| used.contains(n));
+            used.insert(name.clone());
+            names.push(name);
+        }
+        names
+    }
+
     /// A function's signature: `{vis}fn name(receiver, params) -> ret`.
     fn signature(
         &self,
@@ -596,19 +708,14 @@ impl<'p> Gen<'p> {
         if !f.type_params.is_empty() {
             return Err("제네릭 함수: 시그니처를 모델이 정합니다".into());
         }
+        if f.may_be_nil {
+            return Err("돌려주는 인터페이스 값이 nil일 수 있습니다(`Option`)".into());
+        }
         let mut params: Vec<String> = receiver.map(str::to_string).into_iter().collect();
-        let mut used = BTreeSet::new();
-        for (i, p) in f.params.iter().enumerate() {
+        for (p, name) in f.params.iter().zip(Self::param_names(f)) {
             let ty = self
                 .param_ty(p, here)
                 .map_err(|why| format!("매개변수 {}: {why}", p.name))?;
-            let name = if p.name.is_empty() || p.name == "_" {
-                format!("_arg{i}")
-            } else {
-                names::value(names::snake(&p.name))
-            };
-            let name = names::unique(name, |n| used.contains(n));
-            used.insert(name.clone());
             params.push(format!("mut {name}: {ty}"));
         }
         let method = receiver.map(|_| f.name.as_str());
@@ -618,12 +725,30 @@ impl<'p> Gen<'p> {
         Ok(format!("{vis}fn {rust}({}){ret}", params.join(", ")))
     }
 
-    fn receiver(m: &Method) -> &'static str {
-        if m.mutates_this && !SHARED_RECEIVER.contains(&m.function.name.as_str()) {
+    /// A method's receiver: `&mut self` for a pointer receiver, and for a
+    /// value receiver whose copy shares a map or slice the method writes.
+    /// In a type that implements a shared interface, whose `go::Ptr` is
+    /// borrowed for each call, a pointer receiver the method only reads is
+    /// `&self`: a command that lists the registry it is in borrows itself
+    /// again.
+    fn receiver(&self, key: &Key, m: &Method) -> &'static str {
+        let changes = if self.in_shared(key) {
+            m.writes_receiver
+        } else {
+            m.mutates_this || m.writes_receiver
+        };
+        if changes && !SHARED_RECEIVER.contains(&m.function.name.as_str()) {
             "&mut self"
         } else {
             "&self"
         }
+    }
+
+    /// The type implements a shared interface.
+    fn in_shared(&self, key: &Key) -> bool {
+        self.impls
+            .get(key)
+            .is_some_and(|traits| traits.iter().any(|t| self.types[t].shared))
     }
 
     /// Every project type, then which the rules can declare (until no
@@ -645,8 +770,10 @@ impl<'p> Gen<'p> {
                 let used = taken.entry(dir.clone()).or_default();
                 let rust = names::unique(names::pascal(item.name()), |n| used.contains(n));
                 used.insert(rust.clone());
+                let key = (module.file.clone(), item.name().to_string());
+                self.items.insert(key.clone(), item);
                 self.types.insert(
-                    (module.file.clone(), item.name().to_string()),
+                    key,
                     TypeInfo {
                         pkg: dir.clone(),
                         rust,
@@ -656,6 +783,8 @@ impl<'p> Gen<'p> {
                         default: false,
                         printable: false,
                         dynamic: false,
+                        clone: true,
+                        shared: matches!(item, Item::Interface(i) if i.shared),
                     },
                 );
             }
@@ -729,12 +858,11 @@ impl<'p> Gen<'p> {
                     let printable = tys.iter().all(|t| self.printable(t));
                     let default = tys.iter().all(|t| self.defaults(t));
                     let dynamic = tys.iter().any(|t| self.dynamic(t));
+                    let clone = tys.iter().all(|t| self.clones(t));
                     let info = self.types.get_mut(&key).expect("listed above");
-                    if (info.printable, info.default, info.dynamic) != (printable, default, dynamic)
-                    {
-                        info.printable = printable;
-                        info.default = default;
-                        info.dynamic = dynamic;
+                    let found = (printable, default, dynamic, clone);
+                    if (info.printable, info.default, info.dynamic, info.clone) != found {
+                        (info.printable, info.default, info.dynamic, info.clone) = found;
                         changed = true;
                     }
                 }
@@ -839,6 +967,124 @@ impl<'p> Gen<'p> {
         }
     }
 
+    /// A value of `ty` is cloned as a Go copy of it: no trait object but
+    /// shared handles, no file.
+    fn clones(&self, ty: &Type) -> bool {
+        match ty {
+            Type::GoSlice { element } | Type::GoArray { element, .. } => self.clones(element),
+            Type::GoMap { key, value } => self.clones(key) && self.clones(value),
+            Type::Named { .. } => self.info(ty).is_some_and(|i| match i.kind {
+                Kind::Trait(_) => i.shared,
+                _ => i.clone,
+            }),
+            Type::Runtime { name, .. } => name != "os.File",
+            _ => true,
+        }
+    }
+
+    /// Whether a value of `ty` holds a value of a shared interface.
+    fn holds_shared(&self, ty: &Type) -> bool {
+        named_in(ty).iter().any(|key| self.holders.contains(key))
+    }
+
+    /// Fills [`Gen::holders`]: the shared interfaces, and every type a
+    /// value of one is in.
+    fn find_holders(&mut self) {
+        let mut held_in: BTreeMap<Key, Vec<Key>> = BTreeMap::new();
+        let mut todo = Vec::new();
+        for (key, info) in &self.types {
+            if info.shared {
+                todo.push(key.clone());
+            }
+            for part in self.parts_of(key).into_iter().flat_map(named_in) {
+                held_in.entry(part).or_default().push(key.clone());
+            }
+        }
+        while let Some(key) = todo.pop() {
+            if self.holders.insert(key.clone()) {
+                todo.extend(held_in.remove(&key).unwrap_or_default());
+            }
+        }
+    }
+
+    /// The types of a struct's fields, or the type a defined type is over.
+    fn parts_of(&self, key: &Key) -> Vec<&'p Type> {
+        match self.items.get(key) {
+            Some(Item::Class(c)) => c.fields.iter().map(|f| &f.ty).collect(),
+            Some(Item::TypeAlias(t)) => vec![&t.ty],
+            _ => Vec::new(),
+        }
+    }
+
+    /// Which types the model writes a cell may name (issue #104): the
+    /// shared interfaces the rules cannot write (a method takes a type
+    /// they leave to the model), then what holds them and is otherwise
+    /// typed, for the variables computed before `main`.
+    fn name_models(&mut self) {
+        let program = self.program;
+        let mut candidates: Vec<(Key, String, Vec<&Type>)> = Vec::new();
+        for module in &program.modules {
+            for item in &module.items {
+                let key = (module.file.clone(), item.name().to_string());
+                let Some(info) = self.types.get(&key) else {
+                    continue;
+                };
+                if !matches!(info.kind, Kind::Model(_)) {
+                    continue;
+                }
+                match item {
+                    Item::Interface(i)
+                        if i.shared && i.type_params.is_empty() && !i.methods.is_empty() =>
+                    {
+                        self.named.insert(key);
+                    }
+                    Item::Class(c) if c.type_params.is_empty() => {
+                        let parts = c.fields.iter().map(|f| &f.ty).collect();
+                        candidates.push((key, info.pkg.clone(), parts));
+                    }
+                    Item::TypeAlias(t) if t.type_params.is_empty() => {
+                        candidates.push((key, info.pkg.clone(), vec![&t.ty]));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if self.named.is_empty() {
+            return;
+        }
+        loop {
+            let before = candidates.len();
+            candidates.retain(|(key, here, parts)| {
+                let typed = parts.iter().all(|t| self.cell_value_ty(t, here).is_ok());
+                if typed {
+                    self.named.insert(key.clone());
+                }
+                !typed
+            });
+            if candidates.len() == before {
+                break;
+            }
+        }
+        // Only what a cell or a state names is asked of the model so.
+        let mut reached = BTreeSet::new();
+        let mut todo: Vec<Key> = Vec::new();
+        for module in &program.modules {
+            for item in &module.items {
+                if let Item::Const(c) = item
+                    && c.before_main()
+                {
+                    todo.extend(named_in(&c.ty));
+                }
+            }
+        }
+        while let Some(key) = todo.pop() {
+            if reached.insert(key.clone()) {
+                todo.extend(self.parts_of(&key).into_iter().flat_map(named_in));
+            }
+        }
+        self.named.retain(|key| reached.contains(key));
+    }
+
     /// The methods of a project type.
     fn methods_of(item: &Item) -> &[Method] {
         match item {
@@ -849,33 +1095,40 @@ impl<'p> Gen<'p> {
     }
 
     /// Which declared types implement which traits: every method of the
-    /// interface is there with the same parameter and result types.
+    /// interface is there with the same parameter and result types. A type
+    /// the model writes is noted for a shared interface only, whose
+    /// trait's comment names it.
     fn match_interfaces(&mut self) {
         let program = self.program;
-        let mut traits: Vec<(Key, &ir::Interface)> = Vec::new();
+        let mut traits: Vec<(Key, &ir::Interface, bool)> = Vec::new();
         for module in &program.modules {
             for item in &module.items {
                 if let Item::Interface(i) = item {
                     let key = (module.file.clone(), i.name.clone());
-                    if matches!(self.types.get(&key).map(|t| &t.kind), Some(Kind::Trait(_))) {
-                        traits.push((key, i));
+                    if let Some(info) = self.types.get(&key)
+                        && matches!(info.kind, Kind::Trait(_))
+                    {
+                        traits.push((key, i, info.shared));
                     }
                 }
             }
         }
-        let mut mutates: BTreeMap<Key, bool> = BTreeMap::new();
         for module in &program.modules {
             for item in &module.items {
                 let key = (module.file.clone(), item.name().to_string());
-                let declared = self
-                    .types
-                    .get(&key)
-                    .is_some_and(|t| matches!(t.kind, Kind::Struct | Kind::Defined(_)));
-                if !declared {
+                let Some(info) = self.types.get(&key) else {
+                    continue;
+                };
+                let declared = matches!(info.kind, Kind::Struct | Kind::Defined(_));
+                if !declared && !matches!(info.kind, Kind::Model(_)) {
                     continue;
                 }
+                let rust = info.rust.clone();
                 let methods = Self::methods_of(item);
-                for (trait_key, iface) in &traits {
+                for (trait_key, iface, shared) in &traits {
+                    if !declared && !shared {
+                        continue;
+                    }
                     let all = iface.methods.iter().all(|want| {
                         methods.iter().any(|m| {
                             m.function.name == want.function.name
@@ -891,31 +1144,55 @@ impl<'p> Gen<'p> {
                     if !all {
                         continue;
                     }
-                    self.impls
-                        .entry(key.clone())
-                        .or_default()
-                        .push(trait_key.clone());
-                    let changing = self.trait_mut.entry(trait_key.clone()).or_default();
-                    for m in methods {
-                        if Self::receiver(m) == "&mut self"
-                            && iface
-                                .methods
-                                .iter()
-                                .any(|w| w.function.name == m.function.name)
-                        {
-                            changing.insert(m.function.name.clone());
-                        }
+                    if declared {
+                        self.impls
+                            .entry(key.clone())
+                            .or_default()
+                            .push(trait_key.clone());
+                    } else {
+                        self.model_impls
+                            .entry(trait_key.clone())
+                            .or_default()
+                            .push(rust.clone());
                     }
-                    let any_mut = !changing.is_empty();
-                    *mutates.entry(trait_key.clone()).or_default() |= any_mut;
                 }
             }
         }
-        for (key, m) in mutates {
-            if let Some(info) = self.types.get_mut(&key) {
-                info.kind = Kind::Trait(m);
+        // The receivers of a trait's methods, once every type's traits are
+        // known (`receiver` reads them).
+        let wanted: BTreeMap<&Key, BTreeSet<&str>> = traits
+            .iter()
+            .filter(|(_, _, shared)| !shared)
+            .map(|(key, iface, _)| {
+                let names = iface.methods.iter().map(|w| w.function.name.as_str());
+                (key, names.collect())
+            })
+            .collect();
+        let mut trait_mut: BTreeMap<Key, BTreeSet<String>> = BTreeMap::new();
+        for (key, trait_keys) in &self.impls {
+            let methods = self.items.get(key).map_or(&[][..], |i| Self::methods_of(i));
+            for trait_key in trait_keys {
+                let Some(names) = wanted.get(trait_key) else {
+                    continue;
+                };
+                for m in methods {
+                    if names.contains(m.function.name.as_str())
+                        && self.receiver(key, m) == "&mut self"
+                    {
+                        trait_mut
+                            .entry(trait_key.clone())
+                            .or_default()
+                            .insert(m.function.name.clone());
+                    }
+                }
             }
         }
+        for key in trait_mut.keys() {
+            if let Some(info) = self.types.get_mut(key) {
+                info.kind = Kind::Trait(true);
+            }
+        }
+        self.trait_mut = trait_mut;
     }
 
     /// A trait method's receiver: `&mut self` when the method has a
@@ -1138,6 +1415,9 @@ impl Gen<'_> {
                             info.rust,
                             escape_controls(why)
                         );
+                        if self.named.contains(&key) {
+                            out.header.push_str(&self.named_model(&info.rust, item));
+                        }
                         // Its methods are the model's too, as free slots.
                         for m in Self::methods_of(item) {
                             let rust = format!(
@@ -1201,10 +1481,40 @@ impl Gen<'_> {
             return self.value_ty(&c.ty, dir).map(|t| format!("go::Ptr<{t}>"));
         }
         match &c.ty {
-            Type::GoPointer { target } => {
-                self.value_ty(target, dir).map(|t| format!("go::Ptr<{t}>"))
-            }
-            ty => self.value_ty(ty, dir),
+            Type::GoPointer { target } => self
+                .cell_value_ty(target, dir)
+                .map(|t| format!("go::Ptr<{t}>")),
+            ty => self.cell_value_ty(ty, dir),
+        }
+    }
+
+    /// What the cell of `c`, computed before `main` as a `ty`, keeps and
+    /// gives, and how it starts. One that holds values of a shared
+    /// interface keeps one `Rc` of the whole value: a trait object's map is
+    /// not copied at every read.
+    fn cell_value(&self, c: &ir::Const, ty: String, value: &str) -> (String, String) {
+        let handle = matches!(&c.ty, Type::Named { name, file, .. }
+            if self.types.get(&(file.clone(), name.clone())).is_some_and(|i| i.shared));
+        if handle || matches!(c.ty, Type::GoPointer { .. }) || !self.holds_shared(&c.ty) {
+            (ty, value.to_string())
+        } else {
+            (
+                format!("std::rc::Rc<{ty}>"),
+                format!("|| std::rc::Rc::new({value}())"),
+            )
+        }
+    }
+
+    /// What the model is told about a type of [`Gen::name_models`] it
+    /// writes, after the line that names it.
+    fn named_model(&self, rust: &str, item: &Item) -> String {
+        match item {
+            Item::Interface(_) => format!(
+                "// Package variables hold its values: write it as a `pub enum {rust}` that derives\n// `Clone`, a variant for each type that implements the interface, and the interface's\n// methods in `impl {rust}`. A copied Go interface value is the same value: a variant for\n// a pointer (`&T{{..}}`) holds a `go::Ptr<T>`, whose clones share it.\n"
+            ),
+            _ => format!(
+                "// Package variables hold its values: write it as `pub struct {rust}` with `pub` fields,\n// deriving `Clone`.\n"
+            ),
         }
     }
 
@@ -1336,9 +1646,10 @@ impl Gen<'_> {
         {
             let cell = format!("{}_CELL", rust.to_uppercase());
             let value = format!("init_value_of_{rust}");
+            let (kept, start) = self.cell_value(c, ty.clone(), &value);
             let _ = write!(
                 out.header,
-                "\nthread_local! {{\n    static {cell}: std::cell::OnceCell<{ty}> = const {{ std::cell::OnceCell::new() }};\n}}\n\n/// Go `var {}`: computed once, before `init` and `main` (`src/main.rs`).\npub fn {rust}() -> {ty} {{\n    {cell}.with(|cell| cell.get_or_init({value}).clone())\n}}\n",
+                "\nthread_local! {{\n    static {cell}: std::cell::OnceCell<{kept}> = const {{ std::cell::OnceCell::new() }};\n}}\n\n/// Go `var {}`: computed once, before `init` and `main` (`src/main.rs`).\npub fn {rust}() -> {kept} {{\n    {cell}.with(|cell| cell.get_or_init({start}).clone())\n}}\n",
                 escape_controls(&c.name)
             );
             out.slots.push(self.slot(
@@ -1376,9 +1687,22 @@ impl Gen<'_> {
         let Item::Interface(i) = item else { return };
         let _ = write!(
             out.header,
-            "\n/// Go `type {} interface`.\npub trait {rust} {{\n",
+            "\n/// Go `type {} interface`.\n",
             escape_controls(&i.name)
         );
+        if self.types[key].shared {
+            let _ = write!(
+                out.header,
+                "/// Package variables hold its values. A value of it is an `Rc<dyn {rust}>`, whose clones\n/// are the same value, as in Go: `Rc::new(T {{ .. }})` for a Go `T{{..}}`,\n/// `Rc::new(go::Ptr::new(T {{ .. }}))` for a Go `&T{{..}}` and for a `T` with no\n/// `impl {rust} for T` below (a method of it changes what its copies share). Clone it out\n/// of a map or a `_STATE` before calling a method, which may read or change the same\n/// variable. The rules implement it for the types they declare.\n"
+            );
+            for name in self.model_impls.get(key).into_iter().flatten() {
+                let _ = writeln!(
+                    out.header,
+                    "/// `{name}`, which you write, needs an `impl {rust} for {name}` of yours."
+                );
+            }
+        }
+        let _ = writeln!(out.header, "pub trait {rust} {{");
         let mut used = BTreeSet::new();
         for m in &i.methods {
             let name = names::unique(names::value(names::snake(&m.function.name)), |n| {
@@ -1395,6 +1719,78 @@ impl Gen<'_> {
         out.header.push_str("}\n");
     }
 
+    /// The trait blocks of a type that implements a shared interface: each
+    /// method calls the one of the same name in `impl T`. A shared
+    /// interface is implemented for `T` when every method of it has a value
+    /// receiver that writes nothing shared, and always for `go::Ptr<T>`,
+    /// the pointer Go stores for `&T{..}`.
+    fn shared_impls(&self, dir: &str, key: &Key, item: &Item, traits: &[Key], out: &mut Out) {
+        let ty = &self.types[key].rust;
+        let methods = Self::methods_of(item);
+        let mut used = BTreeSet::new();
+        let mut names: BTreeMap<&str, (String, &Method)> = BTreeMap::new();
+        for m in methods {
+            let name = names::unique(names::value(names::snake(&m.function.name)), |n| {
+                used.contains(n)
+            });
+            used.insert(name.clone());
+            names.insert(&m.function.name, (name, m));
+        }
+        for tk in traits {
+            let (Some(Item::Interface(i)), tinfo) = (self.items.get(tk), &self.types[tk]) else {
+                continue;
+            };
+            let by_value = i.methods.iter().all(|w| {
+                names
+                    .get(w.function.name.as_str())
+                    .is_some_and(|(_, m)| !m.mutates_this && !m.writes_receiver)
+            });
+            let path = self.path(tinfo, dir);
+            let mut blocks = Vec::new();
+            if !tinfo.shared || by_value {
+                blocks.push((ty.clone(), false));
+            }
+            if tinfo.shared {
+                blocks.push((format!("go::Ptr<{ty}>"), true));
+            }
+            for (target, pointer) in blocks {
+                let _ = write!(out.header, "\nimpl {path} for {target} {{");
+                let mut used = BTreeSet::new();
+                for w in &i.methods {
+                    let of_trait =
+                        names::unique(names::value(names::snake(&w.function.name)), |n| {
+                            used.contains(n)
+                        });
+                    used.insert(of_trait.clone());
+                    let Some((own, m)) = names.get(w.function.name.as_str()) else {
+                        continue;
+                    };
+                    let receiver = self.trait_receiver(tk, &w.function.name);
+                    let Ok(sig) = self.signature(&w.function, &of_trait, dir, Some(receiver), "")
+                    else {
+                        continue;
+                    };
+                    let mut args = vec![
+                        match (pointer, self.receiver(key, m)) {
+                            (false, _) => "self",
+                            (true, "&self") => "&self.borrow()",
+                            (true, _) => "&mut self.borrow_mut()",
+                        }
+                        .to_string(),
+                    ];
+                    args.extend(Self::param_names(&w.function));
+                    let _ = write!(
+                        out.header,
+                        "\n    {} {{\n        {ty}::{own}({})\n    }}\n",
+                        sig.replace("(mut ", "(").replace(", mut ", ", "),
+                        args.join(", ")
+                    );
+                }
+                out.header.push_str("}\n");
+            }
+        }
+    }
+
     fn type_decl(&self, dir: &str, module: &ir::Module, item: &Item, key: &Key, out: &mut Out) {
         let info = &self.types[key];
         let rust = info.rust.clone();
@@ -1403,7 +1799,9 @@ impl Gen<'_> {
         let mut fields: Vec<(String, String, bool)> = Vec::new();
         match (item, &info.kind) {
             (Item::Class(c), Kind::Struct) => {
-                let derive = if info.dynamic {
+                let derive = if info.dynamic && info.clone {
+                    "#[derive(Clone)]\n".to_string()
+                } else if info.dynamic {
                     String::new()
                 } else if info.default {
                     "#[derive(Debug, Clone, Default, PartialEq)]\n".to_string()
@@ -1438,6 +1836,7 @@ impl Gen<'_> {
                     Type::GoFloat { .. } => "Debug, Clone, Copy, Default, PartialEq, PartialOrd",
                     Type::Boolean => "Debug, Clone, Copy, Default, PartialEq, Eq, Hash",
                     Type::String => "Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash",
+                    _ if info.dynamic && info.clone => "Clone",
                     _ if info.dynamic => "",
                     _ if info.default => "Debug, Clone, Default, PartialEq",
                     _ => "Debug, Clone, PartialEq",
@@ -1540,6 +1939,12 @@ impl Gen<'_> {
         // Methods: those of a trait the type implements in that trait's
         // block, with the trait's signature; the rest in `impl T`.
         let traits = self.impls.get(key).cloned().unwrap_or_default();
+        // One that implements a shared interface has them all in `impl T`,
+        // and the rules write its trait blocks (issue #104).
+        let in_shared = self.in_shared(key);
+        if in_shared {
+            self.shared_impls(dir, key, item, &traits, out);
+        }
         let mut used = BTreeSet::new();
         for m in methods {
             let name = names::unique(names::value(names::snake(&m.function.name)), |n| {
@@ -1547,11 +1952,7 @@ impl Gen<'_> {
             });
             used.insert(name.clone());
             let in_trait = traits.iter().find_map(|tk| {
-                let Some(Item::Interface(i)) = self
-                    .program
-                    .module(&tk.0)
-                    .and_then(|md| md.items.iter().find(|it| it.name() == tk.1))
-                else {
+                let Some(Item::Interface(i)) = self.items.get(tk) else {
                     return None;
                 };
                 let want = i
@@ -1562,6 +1963,11 @@ impl Gen<'_> {
                 if !matches!(tinfo.kind, Kind::Trait(_)) {
                     return None;
                 }
+                if in_shared {
+                    let receiver = self.receiver(key, m);
+                    let sig = self.signature(&want.function, &name, dir, Some(receiver), "pub ");
+                    return Some((rust.clone(), sig));
+                }
                 let receiver = self.trait_receiver(tk, &m.function.name);
                 let sig = self.signature(&want.function, &name, dir, Some(receiver), "");
                 Some((format!("{} for {rust}", self.path(tinfo, dir)), sig))
@@ -1570,7 +1976,7 @@ impl Gen<'_> {
                 Some((block, sig)) => (block, sig),
                 None => (
                     rust.clone(),
-                    self.signature(&m.function, &name, dir, Some(Self::receiver(m)), "pub "),
+                    self.signature(&m.function, &name, dir, Some(self.receiver(key, m)), "pub "),
                 ),
             };
             out.slots.push(self.slot(

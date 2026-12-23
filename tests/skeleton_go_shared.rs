@@ -1,0 +1,474 @@
+//! The rules for interfaces whose values package variables hold (issue
+//! #104): which interfaces those are, how a value and its methods are
+//! written, what a method's receiver is, and what still stops. That the
+//! result behaves as Go is `tests/go_registry.rs`.
+//!
+//! Needs Go (CI has it).
+
+mod common;
+
+use std::path::Path;
+use std::time::Instant;
+
+use rustport::frontend_go::extract_go;
+use rustport::ir::Program;
+use rustport::skeleton::{self, Rendered, Skeleton};
+
+fn extract(files: &[(&str, &str)]) -> Program {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    common::write(&src.join("go.mod"), "module probe\n\ngo 1.27\n");
+    for (name, text) in files {
+        common::write(&src.join(name), text);
+    }
+    extract_go(Path::new(&src)).unwrap()
+}
+
+fn rendered(files: &[(&str, &str)]) -> (Skeleton, Rendered) {
+    let program = extract(files);
+    assert!(program.unsupported.is_empty(), "{:?}", program.unsupported);
+    let s = skeleton::generate(&program, "probe");
+    let r = s.render_alone();
+    (s, r)
+}
+
+fn signature<'a>(s: &'a Skeleton, id: &str) -> &'a str {
+    let slot = s
+        .slots
+        .iter()
+        .find(|slot| slot.id == id)
+        .unwrap_or_else(|| panic!("no slot {id}"));
+    slot.signature
+        .as_deref()
+        .unwrap_or_else(|| panic!("{id} has no signature: {:?}", slot.unmapped))
+}
+
+fn has(text: &str, wanted: &[&str]) {
+    for want in wanted {
+        assert!(text.contains(want), "lacks {want:?}:\n{text}");
+    }
+}
+
+fn lacks(text: &str, unwanted: &[&str]) {
+    for not in unwanted {
+        assert!(!text.contains(not), "has {not:?}:\n{text}");
+    }
+}
+
+const HANDLERS: &str = "package main
+
+import \"fmt\"
+
+type Handler interface {
+	Name() string
+	Handle(args []string) error
+}
+
+type aHandler struct{}
+
+func (aHandler) Name() string { return \"a\" }
+func (aHandler) Handle(args []string) error { return nil }
+
+type bHandler struct{ n int }
+
+func (b *bHandler) Name() string { return fmt.Sprint(\"b\", b.n) }
+func (b *bHandler) Handle(args []string) error { b.n += len(args); return nil }
+
+var registry = map[string]Handler{\"a\": aHandler{}, \"b\": &bHandler{n: 1}}
+
+func register(name string, h Handler) { late[name] = h }
+
+func run(h Handler) error { return h.Handle(nil) }
+
+func find(name string) (Handler, error) {
+	h, ok := registry[name]
+	if !ok {
+		return nil, fmt.Errorf(\"no %s\", name)
+	}
+	return h, nil
+}
+
+func lookup(name string) (Handler, bool) {
+	h, ok := registry[name]
+	return h, ok
+}
+
+var late = map[string]Handler{}
+
+func main() {
+	register(\"c\", &bHandler{})
+	h, _ := find(\"a\")
+	if g, ok := lookup(\"b\"); ok {
+		h = g
+	}
+	fmt.Println(run(h), h.Name(), len(late))
+}
+";
+
+#[test]
+fn values_are_shared_handles_and_pointers_implement_the_trait() {
+    let (s, r) = rendered(&[("main.go", HANDLERS)]);
+    let main = &r.files["src/main_go.rs"];
+    has(
+        main,
+        &[
+            "pub trait Handler {\n    fn name(&self) -> String;\n    fn handle(&self, args: &[String]) -> Result<(), go::Error>;\n}",
+            // A type whose methods all have value receivers is a value of
+            // the interface, by itself and behind a Go pointer.
+            "impl Handler for AHandler {\n    fn name(&self) -> String {\n        AHandler::name(self)\n    }\n\n    fn handle(&self, args: &[String]) -> Result<(), go::Error> {\n        AHandler::handle(self, args)\n    }\n}",
+            "impl Handler for go::Ptr<AHandler> {",
+            // Only `*bHandler` is one, and a call borrows the value it
+            // points at for as long as the method runs.
+            "impl Handler for go::Ptr<BHandler> {\n    fn name(&self) -> String {\n        BHandler::name(&self.borrow())\n    }\n\n    fn handle(&self, args: &[String]) -> Result<(), go::Error> {\n        BHandler::handle(&mut self.borrow_mut(), args)\n    }\n}",
+            // The cell keeps one map for every reader; a changed one is a
+            // state.
+            "static REGISTRY_CELL: std::cell::OnceCell<std::rc::Rc<HashMap<String, std::rc::Rc<dyn Handler>>>>",
+            "pub fn registry() -> std::rc::Rc<HashMap<String, std::rc::Rc<dyn Handler>>> {",
+            "pub static LATE_STATE: std::cell::RefCell<HashMap<String, std::rc::Rc<dyn Handler>>>",
+        ],
+    );
+    lacks(main, &["impl Handler for BHandler", "Box<dyn Handler>"]);
+    for (id, want) in [
+        (
+            "main_go::init_value_of_registry",
+            "pub fn init_value_of_registry() -> HashMap<String, std::rc::Rc<dyn Handler>>",
+        ),
+        ("main_go::BHandler::name", "pub fn name(&self) -> String"),
+        (
+            "main_go::BHandler::handle",
+            "pub fn handle(&mut self, mut args: &[String]) -> Result<(), go::Error>",
+        ),
+        // Kept by the function: the value itself. Only used: borrowed.
+        (
+            "main_go::register",
+            "pub fn register(mut name: &str, mut h: std::rc::Rc<dyn Handler>)",
+        ),
+        (
+            "main_go::run",
+            "pub fn run(mut h: &dyn Handler) -> Result<(), go::Error>",
+        ),
+        (
+            "main_go::find",
+            "pub fn find(mut name: &str) -> Result<std::rc::Rc<dyn Handler>, go::Error>",
+        ),
+    ] {
+        assert_eq!(signature(&s, id), want);
+    }
+    // `return h, ok` may give a nil handler with no error beside it.
+    let lookup = s
+        .slots
+        .iter()
+        .find(|slot| slot.id == "main_go::lookup")
+        .unwrap();
+    assert_eq!(lookup.signature, None);
+    assert!(
+        lookup.unmapped.as_deref().unwrap().contains("nil"),
+        "{:?}",
+        lookup.unmapped
+    );
+    has(
+        &r.files["src/main.rs"],
+        &[
+            "    main_go::registry();\n    main_go::LATE_STATE.with(|_| ());\n    main_go::main();\n",
+        ],
+    );
+}
+
+/// An interface no package variable reaches keeps the rules it had: trait
+/// blocks the model fills, `Box<dyn Trait>` values.
+#[test]
+fn an_interface_only_functions_use_is_as_before() {
+    let text = HANDLERS
+        .replace(
+            "var registry = map[string]Handler{\"a\": aHandler{}, \"b\": &bHandler{n: 1}}\n",
+            "",
+        )
+        .replace("var late = map[string]Handler{}\n", "")
+        .replace("late[name] = h", "fmt.Println(name, h.Name())")
+        .replace(
+            "h, ok := registry[name]",
+            "var h Handler = aHandler{}\n\tok := name != \"\"",
+        )
+        .replace(", len(late)", "");
+    let (s, r) = rendered(&[("main.go", &text)]);
+    let main = &r.files["src/main_go.rs"];
+    has(
+        main,
+        &[
+            "pub trait Handler {\n    fn name(&mut self) -> String;\n    fn handle(&mut self, args: &[String])",
+        ],
+    );
+    lacks(main, &["Rc<dyn", "go::Ptr<AHandler>"]);
+    assert_eq!(
+        signature(&s, "main_go::find"),
+        "pub fn find(mut name: &str) -> Result<Box<dyn Handler>, go::Error>"
+    );
+    let slot = s
+        .slots
+        .iter()
+        .find(|slot| slot.id == "main_go::BHandler::name")
+        .unwrap();
+    assert_eq!(slot.owner.as_deref(), Some("Handler for BHandler"));
+}
+
+/// The interface is reached through a struct, a slice, a defined type and
+/// another package's variable, and the type implements a second interface
+/// no variable holds.
+#[test]
+fn interfaces_inside_other_types_are_found() {
+    let (s, r) = rendered(&[
+        (
+            "main.go",
+            "package main\n\nimport (\n\t\"fmt\"\n\n\t\"probe/internal/reg\"\n)\n\ntype up struct{ n int }\n\nfunc (u *up) Run() int { u.n++; return u.n }\nfunc (u *up) Label() string { return \"up\" }\n\ntype labeled interface{ Label() string }\n\nfunc show(l labeled) { fmt.Println(l.Label()) }\n\nfunc main() {\n\tu := &up{}\n\treg.Groups[\"x\"] = append(reg.Groups[\"x\"], reg.Entry{Job: u, Note: \"n\"})\n\tshow(u)\n\tfmt.Println(reg.Groups[\"x\"][0].Job.Run())\n}\n",
+        ),
+        (
+            "internal/reg/reg.go",
+            "package reg\n\ntype Job interface{ Run() int }\n\ntype Entry struct {\n\tJob  Job\n\tNote string\n}\n\ntype list []Entry\n\nvar Groups = map[string]list{}\n",
+        ),
+    ]);
+    has(
+        &r.files["src/reg.rs"],
+        &[
+            "pub trait Job {\n    fn run(&self) -> i64;\n}",
+            "#[derive(Clone)]\npub struct Entry {\n    pub job: std::rc::Rc<dyn Job>,\n    pub note: String,\n}",
+            "#[derive(Clone)]\npub struct List(pub Vec<Entry>);",
+            "pub static GROUPS_STATE: std::cell::RefCell<HashMap<String, List>>",
+        ],
+    );
+    has(
+        &r.files["src/main_go.rs"],
+        &[
+            "impl crate::reg::Job for go::Ptr<Up> {\n    fn run(&self) -> i64 {\n        Up::run(&mut self.borrow_mut())\n    }\n}",
+            // The other interface is not shared: a value of `Up` has it.
+            "impl Labeled for Up {\n    fn label(&self) -> String {\n        Up::label(self)\n    }\n}",
+        ],
+    );
+    assert_eq!(
+        signature(&s, "main_go::Up::label"),
+        "pub fn label(&self) -> String"
+    );
+}
+
+/// What a method does with its receiver decides `&self` or `&mut self` in
+/// a type that implements a shared interface: a use the analysis does not
+/// know counts as a write.
+#[test]
+fn receivers_follow_what_the_method_writes() {
+    // (receiver, body of `Run`, writes)
+    let cases = [
+        ("*T", "", false),
+        ("*T", "out = r.n + len(r.items) + r.kid.n + r.arr[0]", false),
+        ("*T", "for i, v := range r.items { out += i + v }", false),
+        (
+            "*T",
+            "for k := range r.seen { out += len(k) + r.seen[k] }",
+            false,
+        ),
+        ("*T", "if v, ok := r.seen[\"a\"]; ok { out = v }", false),
+        ("*T", "fmt.Println(r.n, r.name)", false),
+        ("*T", "out = r.size() + show(r) + len(r.b.String())", false),
+        ("*T", "n := r.n; n++; out = n", false),
+        ("*T", "arr := r.arr; arr[0] = 1; out = arr[0]", false),
+        ("*T", "r.n = 1", true),
+        ("*T", "r.n++", true),
+        ("*T", "r.n += 2", true),
+        ("*T", "r.arr[0] = 1", true),
+        ("*T", "r.items[0] = 1", true),
+        ("*T", "r.seen[\"a\"]++", true),
+        ("*T", "delete(r.seen, \"a\")", true),
+        ("*T", "clear(r.items)", true),
+        ("*T", "copy(r.items, []int{1})", true),
+        ("*T", "r.items = append(r.items, 1)", true),
+        ("*T", "r.kid.n = 1", true),
+        ("*T", "*r = T{}", true),
+        ("*T", "p := &r.n; *p = 1", true),
+        ("*T", "q := r; q.n = 1", true),
+        ("*T", "xs := r.items; xs[0] = 1", true),
+        ("*T", "for i := range r.items { r.items[i] = i }", true),
+        ("*T", "for _, r.n = range r.items { }", true),
+        ("*T", "func() { r.n++ }()", true),
+        ("*T", "defer r.inc()", true),
+        ("*T", "r.inc()", true),
+        ("*T", "r.incTwice()", true),
+        ("*T", "f := r.inc; f()", true),
+        ("*T", "bump(r)", true),
+        ("*T", "sort.Ints(r.items)", true),
+        ("*T", "r.b.WriteString(\"x\")", true),
+        ("*T", "last = r", true),
+        // A value receiver writes its own copy, but for what the copy
+        // shares with the value it was made from.
+        ("T", "r.n++; r.arr[0] = 1; r.inc(); out = r.n", false),
+        ("T", "r.items = nil; r.seen = nil", false),
+        ("T", "r.items[0] = 1", true),
+        ("T", "r.seen[\"a\"]++", true),
+        ("T", "r.kid.n++", true),
+        ("T", "sort.Ints(r.items)", true),
+        ("T", "fill(r.seen)", true),
+        ("T", "out = count(r.seen)", false),
+    ];
+    let mut text = String::from(
+        "package main\n\nimport (\n\t\"fmt\"\n\t\"sort\"\n\t\"strings\"\n)\n\ntype Runner interface{ Run() int }\n\ntype kid struct{ n int }\n\nfunc fill(m map[string]int) { m[\"a\"] = 1 }\n\nfunc count(m map[string]int) int { return len(m) }\n",
+    );
+    for (i, (receiver, body, _)) in cases.iter().enumerate() {
+        // Each its own type, with the helpers it may call.
+        let body = body
+            .replace("T{}", &format!("T{i}{{}}"))
+            .replace("show(", &format!("show{i}("))
+            .replace("bump(", &format!("bump{i}("))
+            .replace("last ", &format!("last{i} "));
+        text.push_str(&format!(
+            "\ntype T{i} struct {{\n\tn int\n\tname string\n\titems []int\n\tseen map[string]int\n\tarr [2]int\n\tkid *kid\n\tb strings.Builder\n}}\n\nvar last{i} *T{i}\n\nfunc (t *T{i}) size() int {{ return len(t.items) + t.n }}\nfunc (t *T{i}) inc() {{ t.n++ }}\nfunc (t *T{i}) incTwice() {{ t.inc(); t.inc() }}\nfunc show{i}(t *T{i}) int {{ return t.n }}\nfunc bump{i}(t *T{i}) {{ t.n++ }}\nfunc (r {receiver}{i}) Run() (out int) {{\n\t{body}\n\treturn out\n}}\n"
+        ));
+    }
+    text.push_str("\nvar all = map[string]Runner{\n");
+    for i in 0..cases.len() {
+        text.push_str(&format!("\t\"{i}\": &T{i}{{}},\n"));
+    }
+    text.push_str("}\n\nfunc main() { fmt.Println(len(all)) }\n");
+    let program = extract(&[("main.go", &text)]);
+    let module = &program.modules[0];
+    for (i, (receiver, body, writes)) in cases.iter().enumerate() {
+        let name = format!("T{i}");
+        let Some(rustport::ir::Item::Class(class)) =
+            module.items.iter().find(|item| item.name() == name)
+        else {
+            panic!("no {name}");
+        };
+        let run = class
+            .methods
+            .iter()
+            .find(|m| m.function.name == "Run")
+            .unwrap();
+        assert_eq!(run.writes_receiver, *writes, "({receiver}) {{ {body} }}");
+    }
+}
+
+/// A type implements the interface by value only when no method of it
+/// changes what its copies share; a map of its own type is changed through
+/// `&mut`.
+#[test]
+fn a_value_whose_copies_share_a_map_is_a_pointer() {
+    let (s, r) = rendered(&[(
+        "main.go",
+        "package main\n\nimport \"fmt\"\n\ntype Counter interface{ Add(k string) int }\n\ntype seen struct{ m map[string]int }\n\nfunc (s seen) Add(k string) int { s.m[k]++; return s.m[k] }\n\ntype set map[string]int\n\nfunc (s set) Add(k string) int { s[k]++; return s[k] }\n\nfunc fill(s set) { s[\"x\"] = 1 }\n\nfunc touch(s set) { s.Add(\"y\") }\n\nfunc read(s set) int { return s[\"x\"] }\n\nvar all = []Counter{seen{m: map[string]int{}}, set{}}\n\nfunc main() {\n\ts := set{}\n\tfill(s)\n\ttouch(s)\n\tfmt.Println(all[0].Add(\"a\"), all[1].Add(\"b\"), read(s))\n}\n",
+    )]);
+    let main = &r.files["src/main_go.rs"];
+    has(
+        main,
+        &[
+            "impl Counter for go::Ptr<Seen> {\n    fn add(&self, k: &str) -> i64 {\n        Seen::add(&mut self.borrow_mut(), k)\n",
+            "impl Counter for go::Ptr<Set> {",
+        ],
+    );
+    lacks(main, &["impl Counter for Seen", "impl Counter for Set "]);
+    for (id, want) in [
+        ("main_go::fill", "pub fn fill(mut s: &mut Set)"),
+        ("main_go::touch", "pub fn touch(mut s: &mut Set)"),
+        ("main_go::read", "pub fn read(mut s: &Set) -> i64"),
+    ] {
+        assert_eq!(signature(&s, id), want);
+    }
+}
+
+/// An interface the rules cannot write is an enum the model writes: the
+/// cells and states name it, and the skeleton alone builds with an empty
+/// type in its place. A type the model writes that implements a trait of
+/// the rules is told so.
+#[test]
+fn interfaces_the_model_writes_are_named_in_the_cells() {
+    let (_, r) = rendered(&[(
+        "main.go",
+        "package main\n\nimport \"fmt\"\n\ntype node struct {\n\tname string\n\tnext *node\n}\n\ntype Printer interface{ Print(n *node) string }\n\ntype plain struct{}\n\nfunc (plain) Print(n *node) string { return n.name }\n\ntype entry struct {\n\tp Printer\n\tn int\n}\n\ntype unused struct{ p Printer }\n\nvar printers = map[string]Printer{\"plain\": plain{}}\n\nvar table = []entry{{plain{}, 1}}\n\nvar added = map[string]Printer{}\n\ntype Runner interface{ Run() error }\n\ntype fn func() error\n\nfunc (f fn) Run() error { return f() }\n\nvar runners = map[string]Runner{\"f\": fn(func() error { return nil })}\n\nfunc main() {\n\tadded[\"x\"] = plain{}\n\tfmt.Println(printers[\"plain\"].Print(&node{}), table[0].n, runners[\"f\"].Run(), unused{}.p == nil)\n}\n",
+    )]);
+    let main = &r.files["src/main_go.rs"];
+    has(
+        main,
+        &[
+            "// Package variables hold its values: write it as a `pub enum Printer` that derives\n// `Clone`, a variant for each type that implements the interface",
+            "pub fn printers() -> std::rc::Rc<HashMap<String, Printer>> {",
+            "pub fn table() -> std::rc::Rc<Vec<Entry>> {",
+            "pub static ADDED_STATE: std::cell::RefCell<HashMap<String, Printer>>",
+            "#[derive(Clone)]\npub struct Printer;",
+            "#[derive(Clone)]\npub struct Entry;",
+            "/// `Fn`, which you write, needs an `impl Runner for Fn` of yours.",
+        ],
+    );
+    // No cell names `unused`: the model writes it as it likes.
+    lacks(main, &["pub struct Unused;"]);
+}
+
+/// What still stops before the model: values that are no interface of the
+/// project's with methods.
+#[test]
+fn functions_any_and_standard_interfaces_stop() {
+    let program = extract(&[(
+        "main.go",
+        "package main\n\nimport (\n\t\"fmt\"\n\t\"io\"\n\t\"os\"\n)\n\ntype empty interface{}\n\ntype named interface{ Name() string }\n\ntype a struct{}\n\nfunc (a) Name() string { return \"a\" }\n\nvar funcs = map[string]func() string{\"x\": func() string { return \"x\" }}\n\nvar anys = map[string]any{\"x\": 1}\n\nvar empties = map[string]empty{\"x\": 1}\n\nvar outs = map[string]io.Writer{\"out\": os.Stdout}\n\nvar inline = map[string]interface{ Name() string }{\"a\": a{}}\n\nvar ok = map[string]named{\"a\": a{}}\n\nfunc main() {\n\tfmt.Println(funcs[\"x\"](), anys[\"x\"], empties[\"x\"], len(outs), inline[\"a\"].Name(), ok[\"a\"].Name())\n}\n",
+    )]);
+    let mut listed: Vec<String> = program
+        .unsupported
+        .iter()
+        .filter(|u| {
+            u.construct
+                .starts_with(skeleton::UNCOMPUTED_PACKAGE_VARIABLE)
+        })
+        .map(|u| {
+            let rest = &u.construct[skeleton::UNCOMPUTED_PACKAGE_VARIABLE.len()..];
+            rest.trim_start_matches(" (")
+                .split(':')
+                .next()
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    listed.sort();
+    assert_eq!(listed, ["anys", "empties", "funcs", "inline", "outs"]);
+}
+
+/// The worst shapes of the new checks, n = 2000: a registry of 2000 types
+/// with one more that writes at the end of a chain of 2000 calls, and an
+/// interface behind 2000 structs one inside the other.
+#[test]
+fn shared_interfaces_read_in_seconds() {
+    let n = 2000;
+    let mut text = String::from(
+        "package main\n\nimport \"fmt\"\n\ntype node struct{ next *node }\n\ntype Runner interface{ Run(x int) int }\n\ntype Walker interface{ Walk(n *node) }\n\ntype chain struct{ m map[string]int }\n",
+    );
+    for i in 0..n {
+        let next = if i + 1 < n {
+            format!("c.step{}()", i + 1)
+        } else {
+            "c.m[\"a\"]++".to_string()
+        };
+        text.push_str(&format!(
+            "\nfunc (c chain) step{i}() {{ {next} }}\n\ntype r{i} struct{{ n int }}\n\nfunc (r *r{i}) Run(x int) int {{ return r.n + x }}\n\ntype d{i} struct{{ in {} }}\n",
+            if i + 1 < n {
+                format!("d{}", i + 1)
+            } else {
+                "Walker".to_string()
+            }
+        ));
+    }
+    text.push_str("\nfunc (c chain) Run(x int) int { c.step0(); return x }\n\nvar deep = map[string]d0{}\n\nvar all = map[string]Runner{\n\t\"chain\": chain{m: map[string]int{}},\n");
+    for i in 0..n {
+        text.push_str(&format!("\t\"{i}\": &r{i}{{}},\n"));
+    }
+    text.push_str("}\n\nfunc main() { fmt.Println(len(all), len(deep)) }\n");
+    let started = Instant::now();
+    let program = extract(&[("main.go", &text)]);
+    let s = skeleton::generate(&program, "probe");
+    let took = started.elapsed();
+    assert!(took.as_secs() < 60, "{took:?}");
+    assert_eq!(
+        signature(&s, "main_go::Chain::run"),
+        "pub fn run(&mut self, mut x: i64) -> i64"
+    );
+    let r = s.render_alone();
+    has(
+        &r.files["src/main_go.rs"],
+        &[
+            "impl Runner for go::Ptr<R1999> {",
+            "#[derive(Clone)]\npub struct D1999;",
+        ],
+    );
+}

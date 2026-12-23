@@ -69,6 +69,13 @@ type extractor struct {
 	// sources holds the mode sources of locals, read once per depth
 	// (analyze.go modeSource).
 	sources sourceMemo
+	// shared are the project's interfaces whose values a package variable
+	// may hold (findShared); writes tells for each method whether a call
+	// may change what its receiver shares (receiverWrites); declOf is the
+	// declaration of each function and method (issue #104).
+	shared map[*types.TypeName]bool
+	writes map[*types.Func]bool
+	declOf map[*types.Func]funcDecl
 }
 
 func extract(src, goroot string) (*Program, error) {
@@ -93,9 +100,16 @@ func extract(src, goroot string) (*Program, error) {
 		flagTargets:    map[*types.Var][]flagTarget{},
 		otherAddressed: map[*types.Var]bool{},
 		constOf:        map[*types.Var]*Const{},
+		declOf:         map[*types.Func]funcDecl{},
 	}
 	x.index()
-	x.analyzeParams()
+	for _, fd := range x.allFuncs() {
+		if fn, ok := fd.p.info.Defs[fd.d.Name].(*types.Func); ok {
+			x.declOf[fn] = fd
+		}
+	}
+	x.findShared()
+	x.analyzeReceivers()
 	x.initRank = initRanks(m)
 	prog := &Program{
 		SchemaVersion: schemaVersion,
@@ -215,9 +229,10 @@ func (x *extractor) collectMethods() {
 					fn.Snippet.File = f.rel
 				}
 				x.methods[nt.Obj()] = append(x.methods[nt.Obj()], &Method{
-					Function:    fn,
-					Private:     !ast.IsExported(fd.Name.Name),
-					MutatesThis: ptr,
+					Function:       fn,
+					Private:        !ast.IsExported(fd.Name.Name),
+					MutatesThis:    ptr,
+					WritesReceiver: x.writes[obj],
 				})
 			}
 		}
@@ -331,6 +346,7 @@ func (x *extractor) function(p *pkg, f *file, d *ast.FuncDecl, obj *types.Func) 
 	fn.Params = x.params(sig)
 	fn.Returns = x.results(sig.Results())
 	fn.ReturnsFresh = x.returnsFresh(p, d, sig)
+	fn.MayBeNil = x.mayBeNil(p, d, sig)
 	return fn
 }
 
@@ -408,7 +424,7 @@ func (x *extractor) typeItem(p *pkg, f *file, d *ast.GenDecl, s *ast.TypeSpec) I
 		return c
 	case *types.Interface:
 		i := &Interface{Item: "interface", Name: s.Name.Name, Exported: exported, TypeParams: params,
-			Fields: []Field{}, Snippet: snip}
+			Fields: []Field{}, Snippet: snip, Shared: x.shared[obj]}
 		if it, ok := s.Type.(*ast.InterfaceType); ok {
 			for _, field := range it.Methods.List {
 				ft, ok := field.Type.(*ast.FuncType)

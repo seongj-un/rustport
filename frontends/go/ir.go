@@ -96,6 +96,9 @@ type Interface struct {
 	Fields     []Field   `json:"fields"`
 	Snippet    Snippet   `json:"snippet"`
 	Methods    []*Method `json:"methods,omitempty"`
+	// Shared: a package variable may hold its values (findShared, issue
+	// #104).
+	Shared bool `json:"shared,omitempty"`
 }
 
 type Field struct {
@@ -133,6 +136,9 @@ type Method struct {
 	IsStatic    bool      `json:"is_static"`
 	Private     bool      `json:"private"`
 	MutatesThis bool      `json:"mutates_this"`
+	// WritesReceiver: a call may change what other holders of the
+	// receiver see (receiverWrites, issue #104).
+	WritesReceiver bool `json:"writes_receiver,omitempty"`
 }
 
 type Function struct {
@@ -149,6 +155,9 @@ type Function struct {
 	Snippet      Snippet    `json:"snippet"`
 	FileModes    []FileMode `json:"file_modes,omitempty"`
 	ReturnsFresh bool       `json:"returns_fresh,omitempty"`
+	// MayBeNil: a result of a shared interface may be nil with no error
+	// beside it (mayBeNil, issue #104).
+	MayBeNil bool `json:"may_be_nil,omitempty"`
 }
 
 type Param struct {

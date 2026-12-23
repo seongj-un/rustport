@@ -208,11 +208,20 @@ climb:
 				continue
 			}
 			// A method call or method value: a pointer receiver may
-			// change it.
+			// change it, and so may a value receiver whose copy shares a
+			// map or slice the method writes (`func (r registry) add(..)
+			// { r[k] = v }`, issue #104). A struct whose field holds the
+			// map counts as changed only as a package variable.
 			if fn, ok := sel.Obj().(*types.Func); ok {
 				if recv := fn.Type().(*types.Signature).Recv(); recv != nil {
 					if _, ptr := recv.Type().(*types.Pointer); ptr {
 						f.mutated = true
+					} else if x.writes[fn.Origin()] {
+						if isRefType(recv.Type()) {
+							f.mutated = true
+						} else {
+							f.passed = true
+						}
 					}
 				}
 			}
