@@ -158,12 +158,6 @@ pub fn compare_partial(
             unrecorded.push(case.name.clone());
         }
     }
-    let unchecked: Vec<String> = plan
-        .selected
-        .iter()
-        .filter(|id| calls.get(*id).is_none_or(Vec::is_empty))
-        .cloned()
-        .collect();
     let functions: BTreeMap<&str, Value> = plan
         .functions
         .iter()
@@ -199,7 +193,7 @@ pub fn compare_partial(
         &results,
         &compared,
         &unrecorded,
-        &unchecked,
+        &plan.selected,
         ENDED_WITHOUT,
         value["boundary_us"].as_f64(),
     )
