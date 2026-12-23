@@ -847,6 +847,50 @@ fn a_module_named_like_a_refused_name_takes_another_name() {
     );
 }
 
+/// A module, a function, a parameter and fields named like a Rust keyword
+/// (`type` is an everyday field name): the rules write `r#type`, which the
+/// check of the plan refused, so the conversion stopped with exit code 2.
+#[test]
+fn ts_names_that_are_rust_keywords_cross_the_boundary() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = dir.path().join("words");
+    write(
+        &sample.join("sample.toml"),
+        "name = \"words\"\nlang = \"ts\"\ndescription = \"names that are Rust keywords\"\n\n[original]\nrun = [\"node\", \"--disable-warning=ExperimentalWarning\", \"{src}/main.ts\"]\n\n[rust]\nbin = \"words\"\n",
+    );
+    write(&sample.join("cases/basic/case.toml"), "args = []\n");
+    write(&sample.join("src/package.json"), "{\"type\": \"module\"}\n");
+    write(
+        &sample.join("src/match.ts"),
+        "export interface Item {\n  type: string;\n  loop: number;\n}\n\nexport function match(item: Item, move: number): Item {\n  return { type: item.type + \"!\", loop: item.loop + move };\n}\n",
+    );
+    write(
+        &sample.join("src/main.ts"),
+        "import { match } from \"./match.ts\";\n\nconst out = match({ type: \"a\", loop: 1 }, 2);\nprocess.stdout.write(`${out.type} ${out.loop}\\n`);\n",
+    );
+    let out = rustport().arg("record").arg(&sample).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    let plan = dir.path().join("plan.toml");
+    write(&plan, "functions = [\"match.ts:match\"]\n");
+    let out_dir = dir.path().join("out");
+    let out = convert(&sample, &plan, &out_dir);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    let core = out_dir.join("core/src/match_ts.rs");
+    let skeleton = fs::read_to_string(&core).unwrap();
+    assert_eq!(skeleton.matches("todo!()").count(), 1, "{skeleton}");
+    let body = "Item {\n        r#type: format!(\"{}!\", item.r#type),\n        r#loop: item.r#loop + r#move,\n    }";
+    write(&core, &skeleton.replace("todo!()", body));
+    let report = run_json(&compare(&sample, &out_dir), "compare --partial match");
+    assert_eq!(report["passed"], 1, "{report}");
+    assert_eq!(
+        report["fallback_reasons"],
+        serde_json::json!({}),
+        "{report}"
+    );
+    let f = &report["functions"]["match.ts:match"];
+    assert_eq!((&f["calls"], &f["same"]), (&1.into(), &1.into()), "{f}");
+}
+
 /// tsc 6, bundled with the frontend.
 fn tsc() -> PathBuf {
     repo().join("frontends/ts/node_modules/typescript/bin/tsc")

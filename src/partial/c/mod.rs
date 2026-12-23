@@ -24,8 +24,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::Error;
 use crate::fsutil;
-use crate::partial::PLAN_FILE;
 use crate::partial::bind_py::CORE_LIB;
+use crate::partial::{PLAN_FILE, rust_ident};
 use crate::text::{escape_controls, show_path};
 
 pub use shape::{CPass, CRet, CStruct, Scalar};
@@ -139,7 +139,7 @@ pub fn const_target(text: &str) -> bool {
 /// Whether `rust` is a path into the core crate (`partial_core::m::Name`).
 fn core_path(rust: &str) -> bool {
     rust.strip_prefix(&format!("{CORE_LIB}::"))
-        .is_some_and(|rest| rest.split("::").count() == 2 && rest.split("::").all(ident))
+        .is_some_and(|rest| rest.split("::").count() == 2 && rest.split("::").all(rust_ident))
 }
 
 impl CPlan {
