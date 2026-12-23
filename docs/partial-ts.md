@@ -196,6 +196,10 @@ target/debug/rustport convert samples/ts/namematch \
 
 - 수락과 재생: 요청 한 번으로 14/14, 다섯 조건을 채웁니다. `reference-partial/`·`reference-rust/` 자리에 표식 문자열을 넣은 사본으로 하고, 요청과 녹화 파일에 표식, 두 폴더의 이름, 이 머신의 경로가 없는지 봅니다. 요청에는 묶음의 다섯 함수만 있고 `summarize`는 없습니다. 그 녹화를 참조 폴더가 없는 사본에서 `convert --partial --replay`로 재생해 같은 core를 얻습니다.
 - 예외 클래스가 있는 파일: 시험이 `matchcore.ts` 사본의 끝에 어느 함수도 쓰지 않는 예외 클래스(`EmptyQuery extends Error`) 하나를 더합니다. 요청에는 그 클래스가 통째로 한 번 들어가고(생성자만 따로 들어가지 않음), 생성자를 다른 다섯 함수와 함께 묻습니다. 손으로 쓴 생성자를 더한 답으로 14/14 수락합니다.
+- 두 파일에 걸친 선택: 이 시험만 `matchAll`, `rank`와 `minihttp.ts`의 `text`를 고릅니다(이 글을 쓸 때 `suggest`가 namematch에서 앞세운 세 함수입니다. 시험은 선택을 적어 주고 `suggest`를 부르지 않습니다). 손으로 쓴 답이 하나 더 있습니다(`tests/fixtures/partial-fill/namematch/minihttp.rs`. `minihttp.ts`만 보고 쓴 것).
+  - 모듈마다 요청이 하나씩 나갑니다. 두 번째 요청은 `minihttp.ts`에서 `HttpError` 클래스 전체와 `text`만 보여 주고, `text`가 쓰지 않아도 뼈대가 남긴 그 생성자를 `text`와 함께 묻습니다. 라우터(`Router`)와 다른 파일의 함수는 그 요청에 없습니다.
+  - `text`가 돌려주는 객체에는 Rust 예약어와 이름이 같은 필드가 있습니다(`type`, core에서는 `r#type`).
+  - 답 두 개로 14/14 수락하고, 답 두 개가 든 녹화를 같은 방식으로 재생합니다.
 - 되먹임: 틀린 `distance`(바꾸기 비용을 2로 셈)를 먼저 주면 다음 요청에 차이 난 호출의 인자, 원본의 결과(`expected`), 연결된 함수의 결과(`got`)가 들어가고 시간 값은 없습니다. 고친 답으로 수락합니다.
 - `sample.toml`이 없는 프로젝트와 다른 언어의 녹화는 쓰기 전에 거절합니다(종료 코드 2, 출력 폴더를 만들지 않음).
 
@@ -205,6 +209,7 @@ target/debug/rustport convert samples/ts/namematch \
 - 벤치 케이스(`bench-generated`)는 원본 108.6ms, 부분 변환 72.8ms입니다. 호출당 `matchAll` 1.8배, `rank` 1.6배 빨라졌고 `distance`는 0.98배로 같은 수준입니다.
 - 나머지 케이스 13개는 실행 하나가 40ms쯤인 짧은 실행이고, 부분 변환 쪽이 케이스마다 1.7~5.6ms(평균 3.5ms) 더 걸렸습니다. 옵션 오류로 core를 부르기 전에 끝나는 `unknown-option`도 40.3ms에서 44.4ms로 4.1ms 더 걸렸습니다. core가 일하지 않는 실행에서도 같은 크기의 차이가 나므로 프로세스마다 드는 시간으로 봅니다(애드온을 읽어 들이는 시간으로 보이며, 그 안을 나눠 재지는 않았습니다).
 - 그래서 케이스 합계는 원본 646.9ms, 부분 변환 656.5ms로 `faster`를 채우지 못합니다(`speed.met`은 `false`, `speed.heaviest_case.met`은 `true`). 짧은 케이스가 많은 샘플에서는 `speed.heaviest_case`를 함께 봐야 합니다.
+- 두 파일에 걸친 선택(`matchAll`, `rank`, `text`)에서 `text`는 호출당 0.03배였습니다(원본 0.015~0.016µs, 부분 변환 0.48~0.52µs. 같은 환경에서 두 번 잰 값). 객체 하나를 만들어 돌려주는 한 줄짜리 함수라, 경계를 넘는 비용이 함수가 하는 일보다 큽니다. `suggest`는 이 함수를 세 번째로 추천했으므로, 추천을 그대로 고른 뒤에는 `speed.functions`의 함수별 값을 함께 봐야 합니다. 이 선택에서도 `matchAll`은 1.9배, `rank`는 1.7배였고, 케이스 합계는 `faster`를 채우지 못했으며 벤치 케이스는 채웠습니다.
 
 ## 시간 상한 시험
 
