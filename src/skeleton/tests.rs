@@ -2457,6 +2457,70 @@ fn a_long_circle_through_a_refused_declaration_is_refused_whole() {
     assert_eq!(declarations(&s), "");
 }
 
+/// Issue #151: the reason of a union with many members ended in its last
+/// ones; what it was (a union) was cut off, as the text of an unknown type
+/// was. The first members are shown, and how many more there are.
+#[test]
+fn a_long_reason_keeps_its_cause() {
+    let note = |ty: serde_json::Value| {
+        let long = ir_interface("Long", 1, vec![ir_field("f", ty)]);
+        let s = generate(&ir_program("typescript", "a.ts", vec![long]), "demo");
+        s.notes[0].clone()
+    };
+    let union = |literals: usize| {
+        let mut types = vec![serde_json::json!({"kind": "number"})];
+        types.extend((0..literals).map(|i| ir_literal(&format!("name{i:03}"))));
+        serde_json::json!({"kind": "union", "types": types})
+    };
+    let shown: String = (0..20).map(|i| format!(" | \"name{i:03}\"")).collect();
+    assert_eq!(
+        note(union(20)),
+        format!("a.ts: Long: 필드 f: 유니언 타입 number{shown}")
+    );
+    assert_eq!(
+        note(union(250)),
+        format!(
+            "a.ts: Long: 필드 f: 유니언 타입 number{shown} | \"name020\" | \"name021\" | \"name022\" | \"name023\" 외 226개"
+        )
+    );
+    let other = |text: &str| serde_json::json!({"kind": "other", "text": text});
+    let text = "가".repeat(100);
+    assert_eq!(
+        note(other(&text)),
+        format!("a.ts: Long: 필드 f: 알 수 없는 타입 `{text}`")
+    );
+    assert_eq!(
+        note(other(&format!("a{text}{text}"))),
+        format!(
+            "a.ts: Long: 필드 f: 알 수 없는 타입 `a{}...`",
+            "가".repeat(99)
+        )
+    );
+
+    // Down a long way, where the middle is cut out of the reason.
+    let mut items = vec![ir_interface("N0", 1, vec![ir_field("field", union(250))])];
+    for i in 1..400 {
+        let next = ir_named("a.ts", &format!("N{}", i - 1));
+        items.push(ir_interface(
+            &format!("N{i}"),
+            i + 1,
+            vec![ir_field("field", next)],
+        ));
+    }
+    let s = generate(&ir_program_unchecked("typescript", "a.ts", items), "demo");
+    let longest = s
+        .notes
+        .iter()
+        .find(|n| n.starts_with("a.ts: N399: "))
+        .unwrap();
+    assert!(longest.len() < 2100, "{}", longest.len());
+    assert!(
+        longest.contains("필드 field: 유니언 타입 number | \"name000\"")
+            && longest.ends_with("외 226개"),
+        "{longest}"
+    );
+}
+
 /// Review of PR #122: an unnamed type that holds itself (`children: ({ q }
 /// & T)[]`) is refused where it meets itself, and what it had written and
 /// named until then stayed, so what the rules said of a later declaration

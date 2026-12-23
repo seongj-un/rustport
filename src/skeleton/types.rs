@@ -1718,7 +1718,9 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
                 hashable: false,
                 stateful: false,
             },
-            Type::Other { text } => return Err(format!("알 수 없는 타입 `{text}`")),
+            Type::Other { text } => {
+                return Err(format!("알 수 없는 타입 `{}`", cut(text, CAUSE)));
+            }
             Type::Int
             | Type::Float
             | Type::Num
@@ -1847,8 +1849,7 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
             self.t().anon.insert(key, ty.clone());
             return Ok(ty);
         }
-        let shown: Vec<String> = types.iter().copied().map(describe).collect();
-        Err(format!("유니언 타입 {}", shown.join(" | ")))
+        Err(format!("유니언 타입 {}", members_shown(types)))
     }
 
     async fn anonymous_struct(
@@ -1881,6 +1882,39 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
         self.t().anon.insert(key, ty.clone());
         Ok(ty)
     }
+}
+
+/// How many bytes of the program's text a reason shows at its end, so that
+/// the cause is whole in what [`on_the_way`] keeps of a long way (issue
+/// #151: of a union with 250 members only the last ones were left, not
+/// that it was a union).
+const CAUSE: usize = 300;
+
+/// `text` up to `most` bytes, then `...`.
+fn cut(text: &str, most: usize) -> String {
+    if text.len() <= most {
+        return text.to_string();
+    }
+    let mut to = most;
+    while !text.is_char_boundary(to) {
+        to -= 1;
+    }
+    format!("{}...", &text[..to])
+}
+
+/// The members of a union the rules cannot move: the first ones that fit
+/// in [`CAUSE`], and how many more there are.
+fn members_shown(types: &[&Type]) -> String {
+    let mut shown = cut(&describe(types[0]), CAUSE);
+    for (i, ty) in types.iter().enumerate().skip(1) {
+        let member = describe(ty);
+        if shown.len() + " | ".len() + member.len() > CAUSE {
+            return format!("{shown} 외 {}개", types.len() - i);
+        }
+        shown.push_str(" | ");
+        shown.push_str(&member);
+    }
+    shown
 }
 
 /// `step: reason`: why a declaration or a field was refused, the reason
