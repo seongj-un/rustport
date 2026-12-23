@@ -644,7 +644,7 @@ int main(void) { return check(OK) == BAD ? LIMIT : 0; }
     assert_eq!(
         skeleton.notes,
         [
-            "main.c: twice (Rust Twice)는 모델이 정합니다: 값이 겹치거나 비어 있는 enum",
+            "main.c: twice (Rust Twice)는 모델이 정합니다: 값이 겹치거나 비어 있거나 i64를 넘는 enum",
             "main.c: lamp_list (Rust LampList)는 모델이 정합니다: 규칙으로 옮기지 못하는 타입(lamp *)",
             "main.c: pair (Rust Pair)는 모델이 정합니다: 규칙으로 옮기지 못하는 타입(unnamed enum at ./main.c:8:9[2])",
             "main.c: both의 시그니처를 규칙으로 정하지 못해 모델이 함수 전체를 씁니다: 매개변수 t(twice): 모델이 정하는 타입 Twice(C twice)를 가리킵니다",
@@ -740,6 +740,51 @@ int main(int argc, char **argv) { vec v = {1, 2}; string s = {"a"}; return len(v
             assert!(code.contains(want), "{want}\n---\n{code}");
         }
     }
+}
+
+/// PR #174 review: a value past an `i64` took the one after the constant
+/// before it (`B = 6`), and so did any that is no `int`.
+#[test]
+fn an_enum_value_is_the_one_c_gives_or_none() {
+    let program = program_of(
+        "typedef enum { A = 5, B = 0xFFFFFFFFFFFFFFFFull, C = 0x8000000000000000ull, D = 7, E } past;
+typedef enum { F = 5, G = 3000000000, H, I = -1 } wide;
+past last(past p) { return p == E ? A : p; }
+wide next(wide w) { return w == F ? G : w; }
+int main(void) { return last(A) == A && next(F) == G; }
+",
+    );
+    let values: Vec<Vec<Option<i64>>> = module(&program, "main.c")
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            Item::Enum(e) => Some(
+                e.members
+                    .iter()
+                    .map(|m| m.value.as_ref().and_then(|v| v.as_i64()))
+                    .collect(),
+            ),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        values,
+        [
+            vec![Some(5), None, None, Some(7), Some(8)],
+            vec![Some(5), Some(3000000000), Some(3000000001), Some(-1)],
+        ]
+    );
+    let skeleton = skeleton::generate(&program, "wide");
+    let code = &skeleton.render_alone().files["src/main_c.rs"];
+    assert!(!code.contains("pub enum Past"), "{code}");
+    assert!(code.contains("#[repr(i64)]\npub enum Wide {"), "{code}");
+    assert!(
+        skeleton.notes.iter().any(|n| n.starts_with(
+            "main.c: past (Rust Past)는 모델이 정합니다: 값이 겹치거나 비어 있거나 i64를 넘는 enum"
+        )),
+        "{:#?}",
+        skeleton.notes
+    );
 }
 
 /// Issue #160: a table of string literals the program only reads is a

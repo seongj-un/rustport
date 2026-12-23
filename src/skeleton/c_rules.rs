@@ -385,7 +385,7 @@ impl Gen<'_> {
                     let why = if e.base == "flags" {
                         "값을 `|`, `&`, `^`, `~`로 합쳐 쓰는 enum: Rust enum에는 합친 값이 없습니다"
                     } else if e.members.is_empty() || distinct.len() != e.members.len() {
-                        "값이 겹치거나 비어 있는 enum"
+                        "값이 겹치거나 비어 있거나 i64를 넘는 enum"
                     } else {
                         ""
                     };

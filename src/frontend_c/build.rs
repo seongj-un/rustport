@@ -1311,20 +1311,20 @@ impl Builder<'_> {
 
     fn enum_item(&self, file: &str, node: &Value, name: &str) -> Item {
         let mut members = Vec::new();
-        let mut next: i64 = 0;
+        // `None` past an `i64`: the rules leave such an enum to the model.
+        let mut next: Option<i64> = Some(0);
         for member in clang::children(node) {
             if clang::kind(member) != "EnumConstantDecl" {
                 continue;
             }
-            let value = clang::children(member)
-                .iter()
-                .find_map(|c| c.get("value").and_then(Value::as_str))
-                .and_then(|v| v.parse::<i64>().ok())
-                .unwrap_or(next);
-            next = value.wrapping_add(1);
+            let value = match clang::children(member).iter().find_map(enum_value) {
+                Some(text) => text.parse::<i64>().ok(),
+                None => next,
+            };
+            next = value.and_then(|v| v.checked_add(1));
             members.push(EnumMember {
                 name: clang::name(member).unwrap_or("").to_string(),
-                value: Some(Value::from(value)),
+                value: value.map(Value::from),
                 source: self.text_of(file, member),
             });
         }
@@ -1798,6 +1798,17 @@ fn string_table(node: &Value, ty: &Type) -> Option<Value> {
     }
     entries.resize_with(usize::try_from(*len).ok()?, absent);
     has_text.then_some(Value::Array(entries))
+}
+
+/// The value of an enum constant's expression, which clang has computed;
+/// one that is no `int` is under a cast.
+fn enum_value(node: &Value) -> Option<&str> {
+    match node.get("value").and_then(Value::as_str) {
+        None if clang::kind(node) == "ImplicitCastExpr" => {
+            clang::children(node).first().and_then(enum_value)
+        }
+        value => value,
+    }
 }
 
 /// The value of a literal initializer: a string (valid UTF-8), an integer,
