@@ -25,14 +25,8 @@ pub fn number_to_string(n: f64) -> String {
         return if n > 0.0 { "Infinity" } else { "-Infinity" }.to_string();
     }
     let sign = if n < 0.0 { "-" } else { "" };
-    // Shortest digits that read back as `n`, as JavaScript picks them.
-    let scientific = format!("{:e}", n.abs());
-    let (mantissa, exponent) = scientific
-        .split_once('e')
-        .expect("`{:e}` always writes an exponent");
-    let digits: String = mantissa.chars().filter(|c| *c != '.').collect();
+    let (digits, point) = shortest_digits(n);
     let k = digits.len() as i32;
-    let point = exponent.parse::<i32>().expect("a decimal exponent") + 1;
     let body = if k <= point && point <= 21 {
         format!("{digits}{}", "0".repeat((point - k) as usize))
     } else if 0 < point && point <= 21 {
@@ -55,6 +49,35 @@ pub fn number_to_string(n: f64) -> String {
         }
     };
     format!("{sign}{body}")
+}
+
+/// The shortest digits that read back as `|n|`, as JavaScript picks them,
+/// and how many of them stand before the point (0 or less: zeros after it).
+fn shortest_digits(n: f64) -> (String, i32) {
+    let split = |scientific: String| -> (String, i32) {
+        let (mantissa, exponent) = scientific
+            .split_once('e')
+            .expect("`{:e}` always writes an exponent");
+        let digits = mantissa.chars().filter(|c| *c != '.').collect();
+        (
+            digits,
+            exponent.parse::<i32>().expect("a decimal exponent") + 1,
+        )
+    };
+    let (digits, point) = split(format!("{:e}", n.abs()));
+    // Two numbers of that length may be equally near (2030270530000000.25
+    // lies between .2 and .3): Rust takes the upper one, JavaScript the even
+    // one. Shorter digits than these have no such tie.
+    let odd = digits.ends_with(['1', '3', '5', '7', '9']);
+    if odd && digits.len() >= 16 {
+        let lower = digits.len() - 1;
+        let (exact, _) = split(format!("{:.*e}", digits.len() + 30, n.abs()));
+        let (kept, rest) = exact.split_at(digits.len());
+        if kept[..lower] == digits[..lower] && kept != digits && rest.trim_end_matches('0') == "5" {
+            return (kept.to_string(), point);
+        }
+    }
+    (digits, point)
 }
 
 /// `n.toFixed(digits)` for `|n| < 1e21`. Halves round away from zero, as in

@@ -223,3 +223,17 @@ fn dates_match_node() {
         assert_eq!(iso_got.as_deref().map_err(String::as_str), *iso, "{ms}");
     }
 }
+
+/// `String(n)` where two shortest forms are equally near `n`
+/// (2030270530000000.25): the one with the even digit, as JavaScript does.
+#[test]
+fn numbers_with_two_shortest_forms_print_the_even_one() {
+    assert_eq!(
+        js::number_to_string(2030270530000000.0 + 0.25),
+        "2030270530000000.2"
+    );
+    assert_eq!(
+        js::number_to_string(2030270530000000.0 + 0.75),
+        "2030270530000000.8"
+    );
+}
