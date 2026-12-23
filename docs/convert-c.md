@@ -38,11 +38,12 @@ c2rust의 번역은 프롬프트에 들어가므로 녹화의 키가 됩니다. 
      - 구조체는 `interface`
      - enum은 값이 정해진 `enum`
      - typedef는 `type_alias`
-     - 파일 범위 변수는 `const`(`const`가 아니면 `mutated`)
+     - 파일 범위 변수는 `const`(`const`가 아니면 `mutated`. 읽기만 하는 문자열 표는 `const`가 아니어도 `mutated`가 아닙니다, 아래 "문자열 표")
      - 함수 정의는 `function`
    - 프로토타입과 시스템 헤더의 선언은 넣지 않습니다.
    - C 타입은 `c_int`(폭, 부호, 쓴 이름), `c_float`, `c_pointer`(가리키는 쪽이 `const`인지), `c_array`(크기, `[]`는 `null`)입니다. `FILE`은 `runtime`입니다.
    - `typedef struct { ... } point;`는 구조체 `point` 하나가 됩니다. `typedef struct rect rect;`도 마찬가지입니다.
+   - `typedef enum { ... } status;`도 enum `status` 하나가 됩니다(issue #160). 이름이 둘이면(`status, state;`) 앞의 것이 enum이고 뒤의 것은 그 별칭입니다. `enum { LIMIT = 3 };`처럼 typedef가 없는 이름 없는 enum은 항목으로 만들지 않습니다.
    - `main`이 있는 파일이 `entry`입니다. 파일별 `#define`(include guard 빼고)은 `macros`에, 프로젝트 헤더 `#include "..."`는 `imports`에 남습니다. 모듈의 파일이 직접 또는 다른 프로젝트 헤더를 거쳐 include하는 프로젝트 파일은 해석한 경로로 `includes`에 처음 만난 순서대로 남습니다(자기 파일 빼고, 모듈당 64개와 합쳐 1MiB까지, 넘으면 안내). 프롬프트가 이 목록의 파일을 보여 줍니다(issue #37).
    - clang은 위치의 파일 이름을 바뀔 때만 출력합니다. 그래서 `clang::Walker`가 트리를 글자 순서대로 따라가며 파일을 기억합니다.
 3. **뼈대(규칙)** `src/skeleton/c_rules.rs`: 아래 "뼈대 규칙"
@@ -88,8 +89,20 @@ c2rust의 번역은 프롬프트에 들어가므로 녹화의 키가 됩니다. 
 - **`char`의 부호**: x86_64의 C `char`는 부호가 있지만 뼈대 타입은 `u8`(바이트)입니다. C가 `char`를 `int`로 넓히는 곳(`int c = s[i]`, `c < 0`)은 `b as i8 as i32`로 옮겨야 합니다. 이 안내는 C 시스템 프롬프트(`SYSTEM_C`)에 있습니다. `char` 상수 `'\xe9'`(clang 값 -23)는 같은 바이트 `233`의 `u8` 상수가 됩니다(issue #28).
 - **정수**: `char`, `unsigned char`는 `u8`(바이트), `signed char`는 `i8`, `short`는 `i16`, `int`는 `i32`, `unsigned`는 `u32`, `long`과 `long long`은 `i64`, `unsigned long`은 `u64`입니다. `size_t`와 `uintptr_t`는 `usize`, `ssize_t`, `ptrdiff_t`, `intptr_t`는 `isize`이고, `<stdint.h>`의 타입은 폭 그대로입니다. 실수는 `float`가 `f32`, `double`이 `f64`이고, `_Bool`은 `bool`입니다.
 - **구조체**: 필드가 모두 값(숫자, `bool`, 크기 있는 배열, 규칙이 선언한 구조체와 enum)이면 규칙이 선언합니다. 이때 `#[derive(Debug, Clone, Copy, PartialEq)]`를 붙이고, 0 값이 있으면 `Default`도 붙입니다. 포인터 필드나 크기 없는 배열(`char word[]`)이 있으면 누가 무엇을 가지는지 타입에 없으므로 모델이 정합니다. 뼈대에는 그 이유를 주석으로 남기고, 보고서 `notes`에도 적습니다.
-- **enum**: C 값을 그대로 가진 `#[repr(i32)]` enum입니다. 값이 겹치면 모델이 정합니다.
-- **상수**: 바뀌지 않는 문자열, 정수, 실수 리터럴만 규칙이 씁니다. 문자열은 `&[u8]` 바이트 문자열이고 NUL이 없습니다. 그 밖의 초기값과 바뀌는 전역 변수는 모델의 자리입니다(`SharedConstant`).
+- **enum**: C 값을 그대로 가진 `#[repr(i32)]` enum입니다. 값이 겹치면 모델이 정하고 `notes`에 적습니다.
+- **상수**: 바뀌지 않는 문자열, 정수, 실수 리터럴과 문자열 표만 규칙이 씁니다. 문자열은 `&[u8]` 바이트 문자열이고 NUL이 없습니다. 그 밖의 초기값과 바뀌는 전역 변수는 모델의 자리입니다(`SharedConstant`).
+- **문자열 표**(issue #160): 문자열 리터럴로만 채운 파일 범위의 배열이고, 프로그램이 읽기만 하면 상수가 됩니다.
+
+  | C | Rust |
+  |---|---|
+  | `const char *T[] = {"a", "b"}`, `char *T[]`, `const char *const T[]` | `pub const T: &[&[u8]]` |
+  | 위와 같고 `NULL`이나 채우지 않은 칸이 있음(`{"a", "b", NULL}`, `{[2] = "c"}`) | `pub const T: &[Option<&[u8]>]`, `NULL`은 `None` |
+  | `char T[][4] = {"ab", "wxyz"}` | `pub const T: &[[u8; 4]]`, 글자 뒤의 NUL까지 그대로 |
+
+  - 배열이 `const`가 아니면 프로그램 전체에서 그 이름을 쓰는 곳을 봅니다. 값으로 읽는 `T[i]`와 `*T`, `sizeof`, 비교, `printf` 계열이 출력하는 인자, `const`를 가리키는 포인터로 넘기기(`const char *const *`, `const void *`)만 있으면 읽기만 하는 것입니다.
+  - 원소에 대입하거나 `const`가 아닌 포인터로 넘기면(`const char **p = T`, `qsort(T, ...)`, `strcpy(T[0], ...)`) 바뀌는 전역 변수로 두고 이유를 적습니다. 실제로 쓰지 않고 읽기만 하는 `const char **p`도 여기에 듭니다. `const char *const *p`로 선언하면 상수가 됩니다.
+  - `static` 표의 이름이 여러 파일에서 같으면 한 파일이 바꾸는 것만으로 모두 바뀌는 것으로 봅니다.
+  - 리터럴이 아닌 원소, `char *` 문자열 안의 NUL(`"a\0b"`), UTF-8이 아닌 바이트, 16384칸(`char T[n][m]`은 16384바이트)을 넘는 표는 모델이 정합니다.
 - **매개변수**
   - 값은 값으로 받습니다.
   - `const char *`는 `&[u8]`(NUL 없음), `FILE *`는 `&c::File`입니다.
@@ -104,6 +117,7 @@ c2rust의 번역은 프롬프트에 들어가므로 녹화의 키가 됩니다. 
   - 이 밖의 포인터는 시그니처를 모델이 정하고, 보고서에 이유를 남깁니다. 포인터의 포인터, `void *`, 모델이 정하는 구조체를 가리키는 포인터, `char *`(쓰는 버퍼인지 가진 문자열인지 타입에 없음), 함수 포인터가 해당합니다. 1B의 제네릭 함수와 같은 경로입니다.
   - 매개변수는 `mut`입니다. C 매개변수는 본문이 바꿀 수 있는 지역 변수이기 때문입니다.
 - **반환**: 값은 그대로 돌려줍니다. 포인터를 돌려주는 함수는 소유권을 모델이 정합니다.
+- **이유**: 모델이 시그니처를 정하는 함수와 모델이 정하는 전역 변수는 하나에 한 줄씩 화면의 `참고`와 보고서 `notes`에 이유를 남깁니다(issue #160). 매개변수가 여럿이면 처음 막힌 것만 적습니다.
 - **`malloc`/`free`**: 뼈대는 다루지 않습니다. 소유권(`Vec`, `Box`, `Option<Box<_>>`)으로 옮기는 것은 모델의 몫입니다(결정 3, 3B).
 - **`static` 함수**는 `pub` 없이, 나머지는 `pub`으로 씁니다. 다른 모듈의 함수와 규칙 타입은 `#include "..."`를 따라 `use crate::<모듈>::{...}`로 가져옵니다.
   - 헤더에 정의한 `static`(`static inline` 포함) 함수는 그 헤더를 읽는 파일마다 복사본이 생깁니다. 뼈대는 헤더의 모듈에 하나만 두고 `pub(crate)`로 써서, 헤더를 읽는 모듈이 가져오게 합니다. 중간 표현에서는 `decorators: ["static"]`입니다(issue #28).
@@ -114,6 +128,7 @@ c2rust의 번역은 프롬프트에 들어가므로 녹화의 키가 됩니다. 
 ### 알려진 한계
 
 - `const T *` 뒤의 길이를 이름으로 알아봅니다. 길이가 다른 이름이면 `&T`가 됩니다.
+- enum의 값을 `|`로 합쳐 쓰는 코드(`READ | WRITE`)를 알아보지 못합니다. 규칙이 만드는 Rust enum에는 합친 값이 없습니다.
 - 본문이 NULL과 비교하는 포인터 매개변수(`s == NULL`, `0 != s`, `!s`, `if (s)`, `s && ...`)는 없을 수 있으므로 참조나 슬라이스로 쓸 수 없습니다. 이 함수의 시그니처는 모델이 정하고(`Option<&[u8]>` 등), 보고서에 이유를 남깁니다(issue #35, 중간 표현의 `null_checked`). 본문이 비교하지 않고 호출하는 쪽만 NULL을 넘기는 경우는 알아보지 못합니다.
 
 ## 런타임 `src/c.rs`
@@ -195,8 +210,10 @@ TypeScript·Python과 같은 규칙(시그니처, `todo!` 금지, unsafe·extern
   - `tests/fixtures/c/shapes`: typedef 구조체, enum 값, 상수, 바뀌는 전역, `&[T]`/`&mut T`/`r#move`, `main(void)`의 뼈대를 확인합니다. issue #28로 `reverse(int *a, int n)`(`&mut [i32]`), 길이 없이 첨자를 쓰는 `peek(const int *p)`(모델), `'\xe9'` 상수(`233`)를 더했습니다.
   - `tests/fixtures/c/review28`(issue #28): 배열 매개변수(`&mut [T]`, 길이 없는 첨자는 모델), 헤더의 `static inline` 함수, C 타입 `arg`, 런타임에 없는 표준 함수, `@`와 `-`로 시작하는 파일 이름(`@main.c`, `-flags.c`)을 확인합니다.
   - `tests/fixtures/c/nullcheck`(issue #35): NULL과 비교하는 포인터 매개변수(`==`, `!=`, `!`, `if`, `while`, `&&`, `?:`)는 `null_checked`이고 시그니처를 모델이 정합니다. 비교하지 않는 `const char *`는 `&[u8]`입니다.
+  - 시험 안에 적은 C 소스로 이름 없는 typedef enum의 여러 모양과, 문자열 표를 쓰는 방식마다 상수가 되는지 이유가 남는지를 확인합니다(issue #160). `shapes`의 `notes`는 전부 비교합니다.
   - 매크로로 구문 트리가 상한을 넘으면 사용법 오류인지 확인합니다.
 - `src/skeleton/runtime_c/tests.rs`: 런타임을 glibc 표와 비교합니다(버퍼링과 stdout·stderr 순서 포함).
 - `tests/fill_c.rs`: 모델 없이 wordstat의 C 프롬프트(규칙, 런타임, 헤더, 기계 번역 표시, 모델 타입 요청)와 응답 검사의 C 규칙, 모델이 정한 시그니처가 뒤 모듈 프롬프트에 나오는지를 확인합니다. `tests/fixtures/c/headers`(issue #35)로 함수 없는 헤더의 타입 프롬프트와 include한 헤더가 프롬프트에 한 번씩 나오는지도 봅니다.
 - `tests/convert.rs`: 런타임 밖 표준 함수(`srand`, `rand`)를 쓰는 프로젝트가 모델 호출 0회로 멈추는지 확인합니다. `headers` 픽스처를 정해 둔 응답으로 끝까지 변환해, 타입 프롬프트가 먼저 나오고 빠뜨린 타입을 다시 묻고 크레이트가 빌드되는지 확인합니다(issue #35). 녹화 재생 시험은 보고서의 `frontend`(c2rust 사용 여부)도 봅니다.
+  `tests/fixtures/skeleton/c-tables`(issue #160)는 이름 없는 typedef enum과 문자열 표를 두 파일에서 쓰는 프로그램입니다. 뼈대가 `cargo check`를 통과하는지와 상수의 타입, 보고서의 이유를 확인합니다.
 - CI는 wordstat 뼈대를 `--skeleton-only`로 만들어 `cargo check`합니다. CI에는 c2rust가 없으므로 그 경로는 서버에서 확인합니다.
