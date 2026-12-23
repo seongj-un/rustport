@@ -1197,6 +1197,7 @@ fn typescript_method_names_are_renamed_like_values() {
     assert_eq!(ts_method_name("fs"), "fs_");
     assert_eq!(ts_method_name("rtMkdir"), "rt_mkdir_");
     assert_eq!(ts_method_name("process"), "process_");
+    assert_eq!(ts_method_name("include"), "include_");
     assert_eq!(ts_method_name("addEntry"), "add_entry");
 }
 

@@ -14,6 +14,19 @@ const KEYWORDS: &[&str] = &[
 /// Keywords that cannot be raw identifiers; they get a `_` suffix instead.
 const NOT_RAW: &[&str] = &["self", "Self", "super", "crate"];
 
+/// Names the checks of model code and of the crate refuse wherever they
+/// stand, a raw `r#unsafe` too: they read them as the keyword or the macro
+/// (`include!`), and the name of a field cannot tell them otherwise.
+pub const REFUSED_NAMES: &[&str] = &[
+    "unsafe",
+    "extern",
+    "macro",
+    "macro_rules",
+    "include",
+    "include_str",
+    "include_bytes",
+];
+
 /// Splits a TypeScript name into lowercase words: `parseArgs` and
 /// `parse_args` give `parse`, `args`; `HTTPServer` gives `http`, `server`.
 fn words(name: &str) -> Vec<String> {
@@ -63,10 +76,16 @@ pub fn escape(ident: String) -> String {
 /// `fs` gives `fs_`: model code may not name a module `fs` in a path
 /// (`std::fs`), so a project item of that name would be refused. A name
 /// starting with `rt_` gets `_` too: the runtimes' functions that change
-/// files have such names, and the checks refuse them by name.
+/// files have such names, and the checks refuse them by name. So do
+/// [`REFUSED_NAMES`]: `include` is `include_`, `unsafe` is `unsafe_`.
 pub fn value(name: String) -> String {
-    if name == "process" || name == "fs" || name.starts_with("rt_") {
-        format!("{name}_")
+    let plain = bare(&name);
+    if plain == "process"
+        || plain == "fs"
+        || plain.starts_with("rt_")
+        || REFUSED_NAMES.contains(&plain)
+    {
+        format!("{plain}_")
     } else {
         name
     }
@@ -168,6 +187,28 @@ mod tests {
         assert_eq!(value(snake("process")), "process_");
         assert_eq!(value(snake("processLine")), "process_line");
         assert_eq!(value(snake("type")), "r#type");
+    }
+
+    /// Issue #169: the checks refuse `include` and `unsafe` as they stand,
+    /// `r#unsafe` included; a name that only holds one is no such name.
+    #[test]
+    fn names_the_checks_refuse_get_an_underscore() {
+        for (name, rust) in [
+            ("include", "include_"),
+            ("includeStr", "include_str_"),
+            ("includeBytes", "include_bytes_"),
+            ("macroRules", "macro_rules_"),
+            ("unsafe", "unsafe_"),
+            ("Unsafe", "unsafe_"),
+            ("extern", "extern_"),
+            ("macro", "macro_"),
+            ("includes", "includes"),
+            ("unsafeHtml", "unsafe_html"),
+            ("excludeInclude", "exclude_include"),
+            ("struct", "r#struct"),
+        ] {
+            assert_eq!(value(snake(name)), rust, "{name}");
+        }
     }
 
     /// `type`, `Type` and `type2` in one struct gave `r#type`, `r#type2`

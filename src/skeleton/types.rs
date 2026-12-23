@@ -2113,7 +2113,7 @@ fn tagged_code(
     }
     code.push_str("}\n\n");
     code.push_str(&format!("impl{generics} {name}{generics} {{\n"));
-    let tag_fn = names::snake(tag);
+    let tag_fn = names::value(names::snake(tag));
     let tag_ty = tag_enum.unwrap_or("&'static str");
     code.push_str(&format!(
         "    /// `.{}` of the TypeScript value.\n    pub fn {tag_fn}(&self) -> {tag_ty} {{\n        match self {{\n",
