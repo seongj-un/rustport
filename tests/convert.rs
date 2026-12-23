@@ -564,8 +564,9 @@ fn case_fixes_stop_after_their_rounds() {
 
 /// Every TypeScript fixture, the frontend's and the skeleton's own (one per
 /// construct that once broke the skeleton: prelude names, number keys,
-/// Infinity and NaN fields, a generic class), written out with `todo!()`
-/// bodies, passes the confined `cargo check`.
+/// Infinity and NaN fields, a generic class, stored callbacks, those in
+/// Python too), written out with `todo!()` bodies, passes the confined
+/// `cargo check`.
 #[test]
 fn every_fixture_skeleton_passes_cargo_check() {
     let _serial = serial();
@@ -700,6 +701,21 @@ fn every_fixture_skeleton_passes_cargo_check() {
     );
     let main = fs::read_to_string(dir.path().join("generic-import/src/main_ts.rs")).unwrap();
     assert!(main.contains("first_of"), "{main}");
+    // Stored callbacks (issue #158): a parameter that outlives the call is
+    // an `Rc`, one that is only called stays borrowed, and a function type
+    // takes and returns what the functions of that type do.
+    let code = fs::read_to_string(dir.path().join("stored-callbacks/src/main_ts.rs")).unwrap();
+    for expect in [
+        "pub type Command = Rc<dyn Fn(&mut Store, &[String]) -> Result<String, Exception>>;",
+        "pub fn register(name: &str, run: Rc<dyn Fn(&mut Store, &[String]) -> Result<String, Exception>>) {",
+        "pub fn dispatch(store: &mut Store, line: &str) -> Result<String, Exception> {",
+        "    pub fn on(&mut self, name: &str, handler: Rc<dyn Fn(f64)>) {",
+        "pub fn compose(f: Rc<dyn Fn(f64) -> f64>, g: Rc<dyn Fn(f64) -> f64>) -> Rc<dyn Fn(f64) -> f64> {",
+        "pub fn thrice(f: Rc<dyn Fn(f64) -> f64>) -> Rc<dyn Fn(f64) -> f64> {",
+        "pub fn count(list: &[f64], keep: &dyn Fn(f64) -> bool) -> f64 {",
+    ] {
+        assert!(code.contains(expect), "{expect}\n{code}");
+    }
 }
 
 /// A project of `n` types `E0`..`E<n-1>`, each naming the next one, which
@@ -1503,6 +1519,7 @@ fn regex_and_locale_functions_outside_v1_stop_before_any_model_call() {
         }
     }
 }
+
 
 /// A C program that calls a standard function the runtime does not have
 /// (`rand`) stops before any model call (an empty replay folder: a call

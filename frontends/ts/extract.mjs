@@ -12,6 +12,7 @@
 import { lstatSync, readdirSync } from "node:fs";
 import path from "node:path";
 import ts from "typescript";
+import { functionValues } from "./callbacks.mjs";
 
 const SCHEMA_VERSION = 2;
 const EXCERPT_CHARS = 120;
@@ -321,7 +322,9 @@ function convertSignature(signature, depth) {
       mutated: false,
     };
   });
-  return { kind: "function", params, returns: convert(checker.getReturnTypeOfSignature(signature), depth + 1) };
+  const type = { kind: "function", params, returns: convert(checker.getReturnTypeOfSignature(signature), depth + 1) };
+  callbacks.register(type, signature);
+  return type;
 }
 
 /** The IR type of a written type annotation. Unions are split by the
@@ -1115,9 +1118,9 @@ function scanUnit(body, params) {
         for (const argument of node.arguments) {
           // A project function passed by name gets the elements as its
           // parameters, the same ones an inline callback's would be.
-          const callback = callbackUnit(argument);
+          const callback = callbackUnit(argument) ?? callbacks.named(argument);
           if (callback !== undefined) {
-            callback.parameters.forEach((_, index) => {
+            (callback.parameters ?? callback.fn.params).forEach((_, index) => {
               if (!(index === 0 && accumulating)) facts.argUses.push({ who: elements.who, decl: callback, index });
             });
             continue;
@@ -1144,7 +1147,7 @@ function scanUnit(body, params) {
     }
     if (ts.isDeleteExpression(node)) changedAt(node.expression);
     if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
-      const decl = resolvedDeclaration(node);
+      const decl = resolvedDeclaration(node) ?? callbacks.called(node);
       if (decl !== undefined) {
         if (!caught) facts.callees.add(decl);
         if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)) {
@@ -2265,6 +2268,18 @@ function moduleOf(rel) {
   return module;
 }
 
+/** What kept functions hold a copy of, for the report. */
+const copied = [];
+const noteCopy = (node, name) => copied.push(`${relOf(node.getSourceFile())}:${spanOf(node).line} ${name}`);
+
+/** The function values of the program (issue #158). */
+const callbacks = functionValues({
+  ts, checker, units, assignments: ASSIGNMENTS, mutating: MUTATING_METHODS, scan: scanUnit, bare, convertSignature,
+  resolvedDeclaration, targetSymbol, unchangeable, isProjectFile, isLibFile, markUnsupported, note: noteCopy,
+});
+/** The unit a call goes to: a function's, or a function type's own. */
+const unitOf = (callee) => units.get(callee) ?? callee;
+
 const modules = files.map(moduleOf);
 
 // Scanning resolves calls to known units only, so it waits until every
@@ -2272,6 +2287,8 @@ const modules = files.map(moduleOf);
 // a module read later, counts too.
 for (const unit of units.values()) unit.facts = scanUnit(unit.body, unit.params);
 const topLevelFacts = [...topLevelBodies, classStaticInits].map((body) => scanUnit(body, []));
+for (const [decl, unit] of units) callbacks.read(unit.body, decl);
+for (const body of [...topLevelBodies, classStaticInits]) callbacks.read(body, undefined);
 // A class whose `new` runs only its field initializers runs its parent's
 // construction too: the implicit `super()` (issue #35).
 for (const [decl, unit] of units) {
@@ -2287,7 +2304,7 @@ for (const [decl, unit] of units) {
 /** Whether the callee changes what its `index`-th argument refers to (a
  * rest parameter takes every later argument). */
 function changesArgument(decl, index) {
-  const params = units.get(decl).fn.params;
+  const params = unitOf(decl).fn.params;
   const param = index < params.length ? params[index] : params[params.length - 1];
   return param !== undefined && (index < params.length || param.rest) && param.mutated;
 }
@@ -2300,21 +2317,21 @@ function passesToChange(facts, who) {
 // Uncaught throws, and changes to `this` or parameters, flow up through
 // calls until nothing changes.
 for (let changed = true; changed;) {
-  changed = false;
-  for (const { fn, facts, method } of units.values()) {
-    if (!fn.throws && (facts.throws || [...facts.callees].some((d) => units.get(d).fn.throws))) {
+  changed = callbacks.spread();
+  for (const { fn, facts, method } of [...units.values(), ...callbacks.literals()]) {
+    if (!fn.throws && (facts.throws || [...facts.callees].some((d) => unitOf(d).fn.throws))) {
       fn.throws = true;
       changed = true;
     }
     if (method && !method.is_static && !method.mutates_this
-      && (facts.thisMutated || [...facts.thisCallees].some((d) => units.get(d).method?.mutates_this)
+      && (facts.thisMutated || [...facts.thisCallees].some((d) => unitOf(d).method?.mutates_this)
         || passesToChange(facts, "this"))) {
       method.mutates_this = true;
       changed = true;
     }
     for (const param of fn.params) {
       const callees = facts.paramCallees.get(param.name) ?? new Set();
-      if (!param.mutated && (facts.mutated.has(param.name) || [...callees].some((d) => units.get(d).method?.mutates_this)
+      if (!param.mutated && (facts.mutated.has(param.name) || [...callees].some((d) => unitOf(d).method?.mutates_this)
         || passesToChange(facts, param.name))) {
         param.mutated = true;
         changed = true;
@@ -2323,13 +2340,15 @@ for (let changed = true; changed;) {
   }
 }
 
+callbacks.finish();
+
 // A module constant is changed when some code (a function, a method or
 // the top level) changes it directly, calls a method on it that changes
 // `this`, or passes it where a callee changes its parameter.
 for (const facts of [...[...units.values()].map((u) => u.facts), ...topLevelFacts]) {
   const changes = new Set(facts.constsMutated);
   for (const [decl, callees] of facts.constCallees) {
-    if ([...callees].some((d) => units.get(d).method?.mutates_this)) changes.add(decl);
+    if ([...callees].some((d) => unitOf(d).method?.mutates_this)) changes.add(decl);
   }
   for (const use of facts.argUses) {
     if (typeof use.who !== "string" && changesArgument(use.decl, use.index)) changes.add(use.who);
@@ -2353,6 +2372,10 @@ while (pending.length > 0) {
   pending.push(...units.get(decl).facts.calls);
 }
 const notes = [];
+if (copied.length > 0) {
+  const shown = copied.slice(0, 6).join(", ") + (copied.length > 6 ? ` 외 ${copied.length - 6}개` : "");
+  notes.push(`담아 두는 콜백은 함수가 받은 객체의 사본을 담습니다. 뒤에 바뀐 것은 콜백에 보이지 않습니다: ${shown}`);
+}
 const localUses = [
   ...topLevelFacts.flatMap((facts) => facts.localTime.map((use) => ({ ...use, runs: true }))),
   ...[...units.entries()].flatMap(([decl, unit]) => unit.facts.localTime.map((use) => ({ ...use, runs: reached.has(decl) }))),
