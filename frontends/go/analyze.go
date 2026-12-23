@@ -90,8 +90,10 @@ func (x *extractor) allFuncs() []funcDecl {
 
 // analyzeParams settles what every function does with its parameters. A
 // call passes a parameter on to the callee's flags, so it repeats until
-// nothing changes.
+// nothing changes. An interface's method changes a parameter when some
+// type's does (linkInterfaces).
 func (x *extractor) analyzeParams() {
+	x.linkInterfaces()
 	funcs := x.allFuncs()
 	for round := 0; round < 20; round++ {
 		changed := false
@@ -104,16 +106,96 @@ func (x *extractor) analyzeParams() {
 			for i := 0; i < sig.Params().Len(); i++ {
 				v := sig.Params().At(i)
 				flags := x.usesOf(v, fd.d.Body, fd.p.info, 0)
+				flags.mutated = flags.mutated || x.lentMut[v]
 				if flags != x.paramFlags[v] {
 					x.paramFlags[v] = flags
 					changed = true
 				}
 			}
 		}
+		if x.readImplementers() {
+			changed = true
+		}
 		if !changed {
 			return
 		}
 	}
+}
+
+// ifaceLink ties a parameter of a project interface's method to the same
+// one of the methods that may run.
+type ifaceLink struct {
+	param *types.Var
+	runs  []*types.Var
+}
+
+// linkInterfaces finds the slice, map and pointer parameters of the
+// methods the project's interfaces declare, once.
+func (x *extractor) linkInterfaces() {
+	if x.ifaceLinks != nil {
+		return
+	}
+	x.ifaceLinks = []ifaceLink{}
+	for _, p := range x.m.order {
+		scope := p.types.Scope()
+		for _, name := range scope.Names() {
+			obj, ok := scope.Lookup(name).(*types.TypeName)
+			if !ok || obj.IsAlias() {
+				continue
+			}
+			iface, ok := obj.Type().Underlying().(*types.Interface)
+			if !ok {
+				continue
+			}
+			for i := 0; i < iface.NumExplicitMethods(); i++ {
+				m := iface.ExplicitMethod(i)
+				params := m.Type().(*types.Signature).Params()
+				var links []ifaceLink
+				var at []int
+				for k := 0; k < params.Len(); k++ {
+					if isRefType(params.At(k).Type()) {
+						links = append(links, ifaceLink{param: params.At(k)})
+						at = append(at, k)
+					}
+				}
+				if len(links) == 0 {
+					continue
+				}
+				for _, fn := range x.implementers(obj, m) {
+					for n, k := range at {
+						links[n].runs = append(links[n].runs, fn.Type().(*types.Signature).Params().At(k))
+					}
+				}
+				x.ifaceLinks = append(x.ifaceLinks, links...)
+			}
+		}
+	}
+}
+
+// readImplementers takes over what the implementing methods do with each
+// parameter. When one of them changes it, the interface's method and every
+// one of theirs, which have its signature, take it as `&mut`, and so does
+// a caller of any. Whether one keeps it stays with that one.
+func (x *extractor) readImplementers() (changed bool) {
+	for _, link := range x.ifaceLinks {
+		var all useFlags
+		for _, v := range link.runs {
+			all.merge(x.paramFlags[v])
+		}
+		x.ifaceFlags[link.param] = all
+		if !all.mutated && !all.addressed {
+			continue
+		}
+		for _, v := range append(link.runs[:len(link.runs):len(link.runs)], link.param) {
+			if flags := x.paramFlags[v]; !flags.mutated {
+				flags.mutated = true
+				x.paramFlags[v] = flags
+				x.lentMut[v] = true
+				changed = true
+			}
+		}
+	}
+	return changed
 }
 
 // usesOf walks root for the uses of obj.

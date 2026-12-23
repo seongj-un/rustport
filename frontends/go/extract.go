@@ -76,6 +76,14 @@ type extractor struct {
 	shared map[*types.TypeName]bool
 	writes map[*types.Func]bool
 	declOf map[*types.Func]funcDecl
+	// methodsNamed are the methods by name; ifaceFlags is what the
+	// implementing methods together do with each parameter of an
+	// interface's method (linkInterfaces, in ifaceLinks); lentMut are the
+	// parameters of both that one of them changes.
+	methodsNamed map[string][]*types.Func
+	ifaceFlags   map[*types.Var]useFlags
+	ifaceLinks   []ifaceLink
+	lentMut      map[*types.Var]bool
 }
 
 func extract(src, goroot string) (*Program, error) {
@@ -101,11 +109,17 @@ func extract(src, goroot string) (*Program, error) {
 		otherAddressed: map[*types.Var]bool{},
 		constOf:        map[*types.Var]*Const{},
 		declOf:         map[*types.Func]funcDecl{},
+		methodsNamed:   map[string][]*types.Func{},
+		ifaceFlags:     map[*types.Var]useFlags{},
+		lentMut:        map[*types.Var]bool{},
 	}
 	x.index()
 	for _, fd := range x.allFuncs() {
 		if fn, ok := fd.p.info.Defs[fd.d.Name].(*types.Func); ok {
 			x.declOf[fn] = fd
+			if receiverType(fn) != nil {
+				x.methodsNamed[fn.Name()] = append(x.methodsNamed[fn.Name()], fn)
+			}
 		}
 	}
 	x.findShared()

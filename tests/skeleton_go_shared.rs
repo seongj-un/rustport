@@ -370,6 +370,100 @@ fn a_value_whose_copies_share_a_map_is_a_pointer() {
     }
 }
 
+/// An interface's method changes a pointer, slice or map parameter when a
+/// type that implements it does: the trait, every type and the callers
+/// lend it `&mut`.
+#[test]
+fn an_interface_method_that_changes_its_parameter_borrows_it_mutably() {
+    let types = "package main
+
+import \"fmt\"
+
+type stack struct{ data []int }
+
+type op interface {
+	Apply(s *stack, seen map[string]int, out []int)
+	Look(s *stack) int
+}
+
+type push struct{ n int }
+
+func (p push) Apply(s *stack, seen map[string]int, out []int) { s.data = append(s.data, p.n) }
+func (p push) Look(s *stack) int                               { return len(s.data) }
+
+type mark struct{}
+
+func (mark) Apply(s *stack, seen map[string]int, out []int) { seen[\"mark\"]++; out[0] = len(s.data) }
+func (mark) Look(s *stack) int                               { return s.data[0] }
+
+func apply(o op, s *stack, seen map[string]int, out []int) int {
+	o.Apply(s, seen, out)
+	return o.Look(s)
+}
+
+func look(o op, s *stack) int { return o.Look(s) }
+
+type peek struct{}
+
+func (peek) Apply(s *stack, seen map[string]int, out []int) {}
+func (peek) Look(s *stack) int                               { return 0 }
+
+// peek changes nothing, but its method has the interface's signature.
+func direct(p peek, s *stack, seen map[string]int) { p.Apply(s, seen, nil) }
+";
+    let main = "
+func main() {
+	s, seen, out := &stack{}, map[string]int{}, []int{0}
+	for _, o := range OPS {
+		fmt.Println(apply(o, s, seen, out), look(o, s))
+	}
+	direct(peek{}, s, seen)
+}
+";
+    for (ops, value) in [
+        ("[]op{push{1}, mark{}}", "Box"),
+        ("ops", "std::rc::Rc"), // held by a package variable
+    ] {
+        let vars = if ops == "ops" {
+            "\nvar ops = []op{push{1}, mark{}}\n"
+        } else {
+            ""
+        };
+        let (s, r) = rendered(&[(
+            "main.go",
+            &format!("{types}{vars}{}", main.replace("OPS", ops)),
+        )]);
+        let lent = "s: &mut Stack, seen: &mut HashMap<String, i64>, out: &mut [i64]";
+        has(
+            &r.files["src/main_go.rs"],
+            &[&format!(
+                "pub trait Op {{\n    fn apply(&self, {lent});\n    fn look(&self, s: &Stack) -> i64;\n}}"
+            )],
+        );
+        assert_eq!(value == "Box", !r.files["src/main_go.rs"].contains("Rc<"));
+        let lent = "mut s: &mut Stack, mut seen: &mut HashMap<String, i64>, mut out: &mut [i64]";
+        for (id, want) in [
+            ("Push::apply", format!("fn apply(&self, {lent})")),
+            ("Mark::apply", format!("fn apply(&self, {lent})")),
+            ("Peek::apply", format!("fn apply(&self, {lent})")),
+            ("Mark::look", "fn look(&self, mut s: &Stack) -> i64".into()),
+            ("apply", format!("fn apply(mut o: &dyn Op, {lent}) -> i64")),
+            (
+                "look",
+                "fn look(mut o: &dyn Op, mut s: &Stack) -> i64".into(),
+            ),
+            (
+                "direct",
+                "fn direct(mut p: &Peek, mut s: &mut Stack, mut seen: &mut HashMap<String, i64>)"
+                    .into(),
+            ),
+        ] {
+            let got = signature(&s, &format!("main_go::{id}"));
+            assert_eq!(got.trim_start_matches("pub "), want);
+        }
+    }
+}
+
 /// An interface the rules cannot write is an enum the model writes: the
 /// cells and states name it, and the skeleton alone builds with an empty
 /// type in its place. A type the model writes that implements a trait of
