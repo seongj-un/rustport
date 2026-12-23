@@ -142,7 +142,7 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
 
 JavaScript와 같은 결과를 내야 하는 동작을 모은 고정 모듈입니다. 모든 생성 크레이트에 그대로 들어가고, rustport의 시험이 같은 파일을 검사합니다.
 
-- 숫자: `number_to_string`(`String(n)`), `to_fixed`, `parse_number`(`Number(s)`), `parse_int`, `parse_float`, `math_round`, `ordering`(비교 함수 결과를 `Ordering`으로), `to_int32`
+- 숫자: `number_to_string`(`String(n)`. 가장 짧은 표기 둘이 똑같이 가까우면 끝자리가 짝수인 쪽: `992800745259014.25` → `992800745259014.2`, issue #196), `to_fixed`, `parse_number`(`Number(s)`), `parse_int`, `parse_float`, `math_round`, `ordering`(비교 함수 결과를 `Ordering`으로), `to_int32`
 - 서로게이트 쌍(issue #52): `slice`, `pad_start`/`pad_end`의 채움 글자, `json_parse`의 `\u` 이스케이프(`"\ud83d"`), `JSON.parse` 오류 문구의 앞뒤 10자가 서로게이트 쌍을 가르면 JavaScript는 짝 없는 서로게이트를 그대로 둡니다. Rust 문자열은 이것을 담을 수 없어 런타임은 그 자리를 U+FFFD로 바꿉니다.
   - 출력과 파일 쓰기는 Node와 같습니다. Node도 짝 없는 서로게이트를 stdout이나 파일에 쓸 때 U+FFFD(`ef bf bd`)로 씁니다. `JSON.parse` 오류도 잡을 수 있는 `SyntaxError` 그대로입니다. `runtime_js_node` 시험이 Node 26.12.1이 쓴 바이트와 대조합니다.
   - 한계(v1 범위 밖, 조용히 다를 수 있음): 잘린 값을 `JSON.stringify`로 쓰기(Node는 `"\ud83d"`), 잘린 값의 `charCodeAt`(Node는 `0xd83d`, 런타임은 `0xfffd`), 잘린 두 조각을 다시 붙인 값의 내용(Node는 원래 글자로 돌아오고, 런타임은 U+FFFD 두 개), 그 값끼리의 비교. `length`는 같습니다(U+FFFD도 UTF-16 한 단위). 이런 코드가 이모지를 가를 수 있는 입력을 받으면 결과가 다를 수 있습니다.

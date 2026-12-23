@@ -136,7 +136,7 @@ TypeScript 규칙([convert.md](convert.md)의 "뼈대 규칙")을 그대로 쓰�
 
 Python과 Rust가 다르게 동작하는 곳을 모은 고정 파일입니다. 생성 코드는 이 동작이 필요할 때 직접 구현하지 않고 런타임을 부릅니다. `std::process::exit`은 런타임 안(`py::sys::exit`)에서만 씁니다.
 
-- 수: `str()`/`repr()`의 float 표기(`1.0`, `1e+16`, `1e-05`), 형식 지정(`format`, f-string의 `:,.2f`, `%` 형식), `round`(은행가 반올림, 십진 정확성, 정수의 음수 자릿수 `round(1234, -2)`), `//`와 `%`(부호, 0으로 나누기 `ZeroDivisionError`), `int()`/`float()` 파싱과 오류 문구
+- 수: `str()`/`repr()`의 float 표기(`1.0`, `1e+16`, `1e-05`. 가장 짧은 표기 둘이 똑같이 가까우면 끝자리가 짝수인 쪽: `992800745259014.25` → `992800745259014.2`, issue #196), 형식 지정(`format`, f-string의 `:,.2f`, `%` 형식), `round`(은행가 반올림, 십진 정확성, 정수의 음수 자릿수 `round(1234, -2)`), `//`와 `%`(부호, 0으로 나누기 `ZeroDivisionError`), `int()`/`float()` 파싱과 오류 문구
 - 문자열: 길이, 인덱스, 슬라이스, `ljust`/`rjust`/`center`/`zfill`(코드 포인트 기준), `split`/`strip`/`splitlines`(Python의 공백과 줄바꿈 정의), `repr`의 따옴표와 이스케이프
 - 정렬: `sorted`/`sort`/`min`/`max`의 `key`, `reverse=True`도 안정 정렬, `Counter.most_common`
 - 출력과 종료: `print`(`sep`, `end`, `file=sys.stderr`), `sys.exit`(정수와 문자열, 종료 전 stdout 비움), `sys.argv`, `sys.stdin`, 넘겨줄 스트림 객체로서의 `sys.stdout`과 `sys.stderr`(`csv.writer(sys.stdout)`, `print`와 같은 경로로 써서 순서가 같습니다)
