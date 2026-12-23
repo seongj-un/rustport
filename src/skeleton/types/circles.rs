@@ -1,7 +1,8 @@
-//! Types that hold themselves (issue #154): trees and linked lists. In the
-//! source languages a value holds another by reference, so `interface Tree {
-//! left: Tree | null }` is a type like any other; in Rust a struct that
-//! holds itself by value has no size (E0072), and one such type failed the
+//! Types that hold themselves (issue #154): trees, linked lists, and
+//! aliases of themselves. In the source languages a value holds another by
+//! reference, so `interface Tree { left: Tree | null }` is a type like any
+//! other; in Rust a struct that holds itself by value has no size (E0072)
+//! and an alias cannot name itself (E0391), and one such type failed the
 //! whole crate.
 //!
 //! - A struct or an enum on a circle of types that hold each other by value
@@ -9,6 +10,8 @@
 //!   ([`Types::close_circles`]). Every such field, not the fewest that
 //!   would do: which ones do depends on where the walk begins, so a type
 //!   added elsewhere in the program would move the `Box` to another field.
+//! - An alias on a circle of aliases becomes a struct around its type
+//!   ([`aliases_of_themselves`]).
 //!
 //! `Vec`, maps, sets and `Rc` keep what they hold on the heap: a circle
 //! through one has a size and stays as it is. Everything here is one or a
@@ -18,6 +21,76 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{Decl, DeclBody, FieldCode, RTy, Types};
+use crate::ir::{Item, Program, Type};
+
+/// The aliases, by (file, name), that become a struct of their own: the
+/// type of one names the alias again, itself or through other aliases,
+/// with no struct or enum on the way (`type Nest = Nest[]`; `type A = { [k:
+/// string]: B }` and `type B = A[]`). An object type and an intersection
+/// are structs, so nothing inside them is on such a way. An alias that is
+/// only another name for the next one (`type A = B`) stays an alias: the
+/// circle has another one that becomes a struct, or it has no type at all
+/// ([`super::Pass::alias_end`]).
+pub(super) fn aliases_of_themselves(program: &Program) -> BTreeSet<(&str, &str)> {
+    let mut aliases = Vec::new();
+    let mut numbers = BTreeMap::new();
+    for module in &program.modules {
+        for item in &module.items {
+            if let Item::TypeAlias(alias) = item {
+                let key = (module.file.as_str(), alias.name.as_str());
+                numbers.entry(key).or_insert(aliases.len());
+                aliases.push((key, &alias.ty));
+            }
+        }
+    }
+    let edges: Vec<Vec<usize>> = aliases
+        .iter()
+        .map(|(_, ty)| {
+            named_in(ty)
+                .iter()
+                .filter_map(|key| numbers.get(key).copied())
+                .collect()
+        })
+        .collect();
+    let circle = circles(&edges);
+    aliases
+        .iter()
+        .enumerate()
+        .filter(|(i, (_, ty))| {
+            !matches!(ty, Type::Named { args, .. } if args.is_empty())
+                && edges[*i].iter().any(|to| circle[*to] == circle[*i])
+        })
+        .map(|(_, (key, _))| *key)
+        .collect()
+}
+
+/// The declared types that the Rust text of `ty` names, by (file, name).
+fn named_in(ty: &Type) -> Vec<(&str, &str)> {
+    let mut found = Vec::new();
+    let mut open = vec![ty];
+    while let Some(ty) = open.pop() {
+        match ty {
+            Type::Named { name, file, args } => {
+                found.push((file.as_str(), name.as_str()));
+                open.extend(args);
+            }
+            Type::Array { element } | Type::Set { element } | Type::Generator { element } => {
+                open.push(element);
+            }
+            Type::Map { key, value }
+            | Type::Record { key, value }
+            | Type::Counter { key, value }
+            | Type::DefaultDict { key, value } => open.extend([&**key, &**value]),
+            Type::Tuple { elements: types } | Type::Union { types } => open.extend(types),
+            Type::Function { params, returns } => {
+                open.push(returns);
+                open.extend(params.iter().map(|p| &p.ty));
+            }
+            _ => {}
+        }
+    }
+    found
+}
 
 /// The circle of every node of a graph, as a number two nodes share when
 /// each leads to the other (Tarjan's strongly connected components, with a
@@ -73,7 +146,7 @@ impl Decl {
     fn held(&self) -> Vec<&RTy> {
         match &self.body {
             DeclBody::Text(_) => Vec::new(),
-            DeclBody::Alias(ty) => vec![ty],
+            DeclBody::Alias(ty) | DeclBody::Wrapper { ty, .. } => vec![ty],
             DeclBody::Struct { fields, .. } => fields.iter().map(|f| &f.ty).collect(),
             DeclBody::Tagged { variants, .. } => variants
                 .iter()
@@ -95,6 +168,7 @@ impl Decl {
         let name = &self.name;
         match &mut self.body {
             DeclBody::Text(_) | DeclBody::Alias(_) => Vec::new(),
+            DeclBody::Wrapper { ty, .. } => vec![(format!("{name}.0"), ty)],
             DeclBody::Struct { fields, .. } => named(name, fields),
             DeclBody::Tagged { variants, .. } => variants
                 .iter_mut()

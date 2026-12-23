@@ -1,6 +1,6 @@
 // Types that hold themselves: a search tree, a linked list, a generic list,
-// a union, two types that hold each other, an error with a cause, and a
-// class with a callback.
+// a union, two types that hold each other, an error with a cause, a class with
+// a callback, and aliases of themselves.
 
 interface Tree {
   value: number;
@@ -170,6 +170,23 @@ class Task {
   }
 }
 
+type Nest = Nest[];
+
+function depth(nest: Nest): number {
+  let most = 0;
+  for (const inner of nest) most = Math.max(most, depth(inner));
+  return most + 1;
+}
+
+type Folder = Map<string, Entry>;
+type Entry = [number, Folder | null];
+
+function weight(folder: Folder): number {
+  let sum = 0;
+  for (const [own, inner] of folder.values()) sum += own + (inner === null ? 0 : weight(inner));
+  return sum;
+}
+
 function main(): void {
   let tree: Tree | null = null;
   for (const value of [50, 30, 70, 20, 40, 60, 80, 30]) tree = insert(tree, value);
@@ -194,6 +211,9 @@ function main(): void {
   console.log(names({ first: { name: "top", body: leaf }, rest: [leaf, 1] }).join(">"));
   console.log(describe(new Failure("outer", new Failure("inner", null))));
   console.log(new Task((n) => n + 1).run(1));
+  const nest: Nest = [[], [[]]];
+  console.log(depth(nest), JSON.stringify(nest));
+  console.log(weight(new Map([["a", [1, new Map([["b", [2, null]]])]]])));
 }
 
 main();

@@ -245,6 +245,12 @@ enum DeclBody {
     Text(String),
     /// `pub type`.
     Alias(RTy),
+    /// An alias that names itself: a struct around its type.
+    Wrapper {
+        /// The name in the program.
+        of: String,
+        ty: RTy,
+    },
     Struct {
         fields: Vec<FieldCode>,
         /// See [`struct_code`].
@@ -267,6 +273,9 @@ impl Decl {
             DeclBody::Text(code) => code.clone(),
             DeclBody::Alias(target) => {
                 format!("pub type {}{generics} = {};\n", self.name, target.owned())
+            }
+            DeclBody::Wrapper { of, ty } => {
+                wrapper_code(&self.name, &generics, of, ty, self.plain, python)
             }
             DeclBody::Struct {
                 fields,
@@ -315,6 +324,10 @@ pub struct Types<'p> {
     /// Where the chain of aliases an alias starts ends, by (file, name):
     /// filled by [`Pass::alias_end`], one walk for a whole chain.
     alias_ends: BTreeMap<(&'p str, &'p str), AliasEnd<'p>>,
+    /// The aliases, by (file, name), whose type names the alias again
+    /// with no struct or enum in between
+    /// ([`circles::aliases_of_themselves`]).
+    of_themselves: BTreeSet<(&'p str, &'p str)>,
     /// The program is Python (`py::` runtime types, `int` as `i64`).
     pub python: bool,
     /// TypeScript file to Rust module.
@@ -459,6 +472,7 @@ impl<'p> Types<'p> {
             program,
             items,
             alias_ends: BTreeMap::new(),
+            of_themselves: circles::aliases_of_themselves(program),
             python: program.lang == "python",
             modules,
             declared: BTreeMap::new(),
@@ -895,6 +909,23 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
             Ok(target) => {
                 let plain = target.is_plain();
                 let params = &alias.type_params;
+                let key = (file, alias.name.as_str());
+                if self.t().of_themselves.contains(&key) {
+                    let body = DeclBody::Wrapper {
+                        of: alias.name.clone(),
+                        ty: target,
+                    };
+                    self.push_decl(module, rust_name, params, plain, body);
+                    let wrapper = RTy::Named {
+                        path,
+                        args: Vec::new(),
+                        copy: false,
+                        plain,
+                        hashable: false,
+                        class: false,
+                    };
+                    return (DeclKind::Struct, Ok(wrapper));
+                }
                 let named = match &target {
                     RTy::Named {
                         copy,
@@ -1365,7 +1396,7 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
             self.t()
                 .runtime_bases
                 .insert((module.to_string(), rust_name.to_string()), base.clone());
-            self.push_text(module, deref_code(rust_name, field, &base.owned()));
+            self.push_text(module, deref_code(rust_name, "", field, &base.owned()));
         }
         if !class.error_chain.is_empty() {
             self.t()
@@ -2001,6 +2032,44 @@ fn literal_enum_code(name: &str, values: &[String], python: bool) -> String {
     code
 }
 
+/// The struct for an alias whose type names the alias again (`type Nest =
+/// Nest[]`), which a Rust alias cannot (E0391): one public field that
+/// holds the type, written to JSON as the type alone, whose methods work
+/// on the struct (`Deref`).
+fn wrapper_code(
+    name: &str,
+    generics: &str,
+    of: &str,
+    ty: &RTy,
+    plain: bool,
+    debug: bool,
+) -> String {
+    let mut code = format!(
+        "/// `{}`, a type that names itself, which a Rust alias cannot: a struct\n\
+         /// around that type. `{name}(value)` makes one, `.0` is the value, and the\n\
+         /// value's methods work on the struct itself. JSON shows the value alone.\n{}",
+        escape_controls(of),
+        derives(plain)
+    );
+    if plain {
+        code.push_str("#[serde(transparent)]\n");
+    }
+    code.push_str(&format!(
+        "pub struct {name}{generics}(pub {});\n\n",
+        ty.owned()
+    ));
+    // Through a `Box` as well: `&self.0` is the value's reference then.
+    let target = match ty {
+        RTy::Boxed(inner) => inner.owned(),
+        other => other.owned(),
+    };
+    code.push_str(&deref_code(name, generics, "0", &target));
+    if debug && !plain {
+        code.push_str(&debug_code(name, generics));
+    }
+    code
+}
+
 /// A `Debug` that shows the name only, for a type that holds a value
 /// without one (a callable). The exception type derives `Debug`.
 fn debug_code(name: &str, generics: &str) -> String {
@@ -2009,12 +2078,13 @@ fn debug_code(name: &str, generics: &str) -> String {
     )
 }
 
-/// `Deref` and `DerefMut` of a class that extends a runtime class to its
-/// `base` field, so the runtime's methods work on it.
-fn deref_code(name: &str, field: &str, base: &str) -> String {
+/// `Deref` and `DerefMut` to the field `field`, a `base`, so that its
+/// methods work on the struct: a class that extends a runtime class (its
+/// `base` field), an alias that names itself.
+fn deref_code(name: &str, generics: &str, field: &str, base: &str) -> String {
     format!(
-        "impl std::ops::Deref for {name} {{\n    type Target = {base};\n\n    fn deref(&self) -> &{base} {{\n        &self.{field}\n    }}\n}}\n\n\
-         impl std::ops::DerefMut for {name} {{\n    fn deref_mut(&mut self) -> &mut {base} {{\n        &mut self.{field}\n    }}\n}}\n"
+        "impl{generics} std::ops::Deref for {name}{generics} {{\n    type Target = {base};\n\n    fn deref(&self) -> &{base} {{\n        &self.{field}\n    }}\n}}\n\n\
+         impl{generics} std::ops::DerefMut for {name}{generics} {{\n    fn deref_mut(&mut self) -> &mut {base} {{\n        &mut self.{field}\n    }}\n}}\n"
     )
 }
 

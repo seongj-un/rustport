@@ -702,8 +702,8 @@ fn every_fixture_skeleton_passes_cargo_check() {
     let main = fs::read_to_string(dir.path().join("generic-import/src/main_ts.rs")).unwrap();
     assert!(main.contains("first_of"), "{main}");
     // Types that hold themselves (issue #154): a `Box` on the fields of the
-    // circle and none on the holder outside it, and constructors that take
-    // what the fields hold.
+    // circle and none on the holder outside it, an alias of itself as a
+    // struct, and constructors that take what the fields hold.
     let code = fs::read_to_string(dir.path().join("recursive-types/src/main_ts.rs")).unwrap();
     for expect in [
         "pub struct Tree {\n    pub value: f64,\n    pub left: Option<Box<Tree>>,\n    pub right: Option<Box<Tree>>,\n}",
@@ -711,6 +711,9 @@ fn every_fixture_skeleton_passes_cargo_check() {
         "    pub head: Option<ListNode>,\n",
         "pub struct Link<T> {\n    pub value: T,\n    pub next: Option<Box<Link<T>>>,\n}",
         "    Add {\n        left: Box<Expr>,\n        right: Box<Expr>,\n    },\n",
+        "pub struct Nest(pub Vec<Nest>);",
+        "pub struct Folder(pub IndexMap<String, Entry>);",
+        "pub struct Entry(pub (f64, Option<Folder>));",
     ] {
         assert!(code.contains(expect), "{expect}\n{code}");
     }
@@ -719,6 +722,7 @@ fn every_fixture_skeleton_passes_cargo_check() {
         "pub struct Tree {\n    pub value: i64,\n    pub left: Option<Box<Tree>>,\n    pub right: Option<Box<Tree>>,\n}",
         "    pub fn new(value: i64, left: Option<Box<Tree>>, right: Option<Box<Tree>>) -> Self {\n        Tree {\n",
         "pub struct Block {\n    pub first: Box<Step>,\n    pub rest: Option<Box<Block>>,\n}",
+        "pub struct Nest(pub IndexMap<String, Nest>);",
     ] {
         assert!(code.contains(expect), "{expect}\n{code}");
     }

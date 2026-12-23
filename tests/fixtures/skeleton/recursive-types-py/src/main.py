@@ -1,9 +1,12 @@
 """Types that hold themselves: a search tree of dataclasses, a linked list of
-plain classes, two dataclasses that hold each other, a class with a callback
-and an exception with a cause."""
+plain classes, two dataclasses that hold each other, a class with a callback,
+an exception with a cause, and an alias of itself."""
 
+import json
 from dataclasses import dataclass
-from typing import Callable
+from typing import Callable, TypeAlias
+
+Nest: TypeAlias = "dict[str, Nest]"
 
 
 @dataclass
@@ -140,6 +143,13 @@ def describe(failure: Failure) -> str:
     return f"{failure} <- {describe(failure.cause)}"
 
 
+def depth(nest: Nest) -> int:
+    most = 0
+    for inner in nest.values():
+        most = max(most, depth(inner))
+    return most + 1
+
+
 def main() -> None:
     tree: Tree | None = None
     for value in [50, 30, 70, 20, 40, 60, 80, 30]:
@@ -163,6 +173,8 @@ def main() -> None:
     print(names(Block(Step("top", leaf), leaf)))
     print(Task(lambda n: n + 1).run(1))
     print(describe(Failure("outer", Failure("inner"))))
+    nest: Nest = {"a": {}, "b": {"c": {}}}
+    print(depth(nest), json.dumps(nest))
 
 
 if __name__ == "__main__":

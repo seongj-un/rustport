@@ -3354,6 +3354,91 @@ fn an_error_class_with_a_cause_gets_a_box() {
     assert!(passed, "{report}");
 }
 
+/// Issue #154: a Rust alias cannot name itself (E0391). One whose type
+/// names it again, itself or through another alias, is a struct around that
+/// type with the same JSON; the aliases off the circle, and one that is only
+/// another name for a type on it, stay `pub type`. A type the rules cannot
+/// move is refused with its own reason, as before.
+#[test]
+fn an_alias_that_holds_itself_is_a_struct() {
+    let record =
+        |value| serde_json::json!({"kind": "record", "key": ir_kind("string"), "value": value});
+    let named = |name: &str| ir_named("a.ts", name);
+    let own_function = serde_json::json!({"kind": "function",
+        "params": [{"name": "n", "ty": named("Handler"), "optional": false, "rest": false,
+            "default": null, "pattern": null, "mutated": false}],
+        "returns": ir_kind("void")});
+    let items = vec![
+        ir_alias("Nest", 1, ir_array(named("Nest"))),
+        ir_alias("Folder", 2, record(named("Entries"))),
+        ir_alias("Entries", 3, ir_array(named("Folder"))),
+        ir_alias("Again", 4, named("Nest")),
+        ir_alias("Lines", 5, record(ir_array(ir_kind("number")))),
+        ir_alias(
+            "Pair",
+            6,
+            serde_json::json!({"kind": "tuple", "elements": [ir_kind("number"), ir_or_null("Pair")]}),
+        ),
+        ir_alias("Handler", 7, own_function),
+        ir_generic(
+            ir_alias(
+                "Rose",
+                8,
+                serde_json::json!({"kind": "tuple", "elements": [
+                    {"kind": "type_param", "name": "T"},
+                    ir_array(ir_applied("Rose", vec![serde_json::json!({"kind": "type_param", "name": "T"})]))
+                ]}),
+            ),
+            &["T"],
+        ),
+        ir_alias(
+            "Json",
+            9,
+            ir_union(vec![
+                ir_kind("string"),
+                ir_kind("number"),
+                ir_array(named("Json")),
+            ]),
+        ),
+        ir_interface("Uses", 10, vec![ir_field("nest", ir_or_null("Again"))]),
+        ir_function("walk", 11, named("Folder")),
+    ];
+    let s = generate(&ir_program("typescript", "a.ts", items), "demo");
+    let header = &s.modules[0].header;
+    let plain = "#[derive(Debug, Clone, PartialEq, serde::Serialize)]\n#[serde(transparent)]\n";
+    for expected in [
+        format!("{plain}pub struct Nest(pub Vec<Nest>);\n"),
+        "impl std::ops::Deref for Nest {\n    type Target = Vec<Nest>;\n".to_string(),
+        "impl std::ops::DerefMut for Nest {\n".to_string(),
+        format!("{plain}pub struct Folder(pub IndexMap<String, Entries>);\n"),
+        format!("{plain}pub struct Entries(pub Vec<Folder>);\n"),
+        "\npub type Again = Nest;\n".to_string(),
+        "\npub type Lines = IndexMap<String, Vec<f64>>;\n".to_string(),
+        format!("{plain}pub struct Pair(pub Box<(f64, Option<Pair>)>);\n"),
+        "    type Target = (f64, Option<Pair>);\n".to_string(),
+        "#[derive(Clone)]\npub struct Handler(pub Rc<dyn Fn(&Handler)>);\n".to_string(),
+        format!("{plain}pub struct Rose<T>(pub (T, Vec<Rose<T>>));\n"),
+        "impl<T> std::ops::Deref for Rose<T> {\n".to_string(),
+        "pub struct Uses {\n    pub nest: Option<Again>,\n}".to_string(),
+    ] {
+        assert!(header.contains(&expected), "{expected}\n{header}");
+    }
+    assert_eq!(
+        signature(&s, "a::walk").as_deref(),
+        Some("pub fn walk(a: &Folder)")
+    );
+    assert_eq!(
+        s.notes,
+        [
+            "a.ts: Json: 타입 Json: 유니언 타입 string | number | array",
+            "a.ts: Pair: 자기 자신을 담는 타입이라 Box로 담는 필드: Pair.0",
+            types::OWNED_NOTE,
+        ]
+    );
+    let (passed, report) = cargo_check(&s);
+    assert!(passed, "{report}");
+}
+
 /// The note on a circle names six fields and counts the rest.
 #[test]
 fn the_note_of_a_large_circle_counts_its_fields() {
