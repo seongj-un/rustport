@@ -40,9 +40,10 @@
 - `type_alias`: `name`, `exported`, `type_params`, `ty`(한 단계 펼친 타입).
 - `interface`: `fields`(상속한 속성 포함, 선언 순서). 필드는 `name`, `ty`(선택 속성이 더하는 `undefined` 제외), `optional`, `readonly`. Go는 `methods`와 `shared`(패키지 변수가 그 값을 담을 수 있음)를 채웁니다.
 - `class`: `extends`, `error_chain`(`Error`까지 거슬러 올라간 클래스 이름, 가장 아래부터. `Error`를 상속하지 않으면 빈 목록), `fields`(`is_static`, `private`, `initializer` 원문 포함), `constructor`, `methods`.
-  - 메서드는 `function`과 `is_static`, `private`, `mutates_this`(this의 속성에 대입하거나, this에서 닿는 값에 `push`/`set` 같은 바꾸는 메서드를 부르거나, 그런 메서드를 부름)입니다. Go는 `writes_receiver`(부르면 같은 값을 가진 다른 곳에서 보이는 것이 바뀔 수 있음)도 채웁니다.
+  - 메서드는 `function`과 `is_static`, `private`, `mutates_this`(this의 속성에 대입하거나, this에서 닿는 값에 `push`/`set` 같은 바꾸는 메서드를 부르거나, 그런 메서드를 부름)입니다. Go는 `writes_receiver`(부르면 같은 값을 가진 다른 곳에서 보이는 것이 바뀔 수 있음. `shared` 인터페이스가 있는 프로그램에서만)도 채웁니다.
 - `function`: `type_params`, `params`, `returns`, `generator`, `is_async`, `arrow`(`const f = () => ...` 형태), `throws`.
   - `throws`: 함수 안에서 잡지 않는 `throw`, 던지는 프로젝트 함수 호출, 던지는 것으로 알려진 런타임 호출(`readFileSync`, `JSON.parse` 등)이 있으면 참입니다. 호출 관계를 따라 위로 전파됩니다.
+  - Go는 `returns_fresh`(그 자리에서 만든 포인터를 돌려줌), `may_be_nil`(`shared` 인터페이스 값을 오류 없이 nil로 돌려줄 수 있음), `reentrant`(부르면 패키지 변수가 담은 값의 메서드에 닿을 수 있음)를 참일 때만 적습니다.
   - 매개변수: `name`(구조 분해면 `arg<N>`), `ty`, `optional`, `rest`, `default` 원문, `pattern`(구조 분해 원문), `mutated`(함수가 그 값을 바꿈).
 - `const`: `ty`, `literal`(초기값이 문자열, 숫자, 불리언, 치환 없는 템플릿이면 계산된 값, 아니면 `null`).
 

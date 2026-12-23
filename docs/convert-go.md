@@ -100,20 +100,25 @@ TypeScript와 같은 원칙입니다(`docs/convert.md`의 파일 권한).
   - 슬라이스와 map은 읽기만 하면 `&[T]`/`&HashMap`, 원소를 바꾸면 `&mut`, append·반환·저장·재바인딩하면 값으로 받습니다(프런트엔드의 `owned`, `p = p[1:]`는 제외).
   - 구조체는 바꾸거나 보관하지 않으면 `&T`입니다.
   - 포인터 `*T`는 값을 바꾸면 `&mut T`, 아니면 `&T`입니다. 본문이 nil과 비교하면 시그니처를 모델이 정합니다.
+  - 인터페이스 메서드의 슬라이스·map·포인터 매개변수는 그 메서드를 구현하는 타입 중 하나라도 바꾸면 `&mut`입니다. 트레이트, 모든 구현, 그것을 부르는 함수의 매개변수가 같이 `&mut`가 됩니다.
   - Go처럼 매개변수는 모두 `mut`입니다.
 - 반환: `(T, error)`는 `Result<T, go::Error>`, `error` 하나는 `Result<(), go::Error>`입니다. `Unwrap() error`는 `Option<go::Error>`입니다. 포인터 반환은 그 자리에서 만든 값(`return &T{...}`)이면 값으로, 아니면 모델이 정합니다.
-- 구조체: 필드 타입을 모두 규칙으로 옮길 수 있으면 선언합니다. 값 리시버는 `&self`, 포인터 리시버는 `&mut self`입니다. 다만 `Error`, `String`, `Unwrap`, `Is`는 런타임 트레이트를 구현하므로 `&self`입니다.
+- 구조체: 필드 타입을 모두 규칙으로 옮길 수 있으면 선언합니다. 값 리시버는 `&self`, 포인터 리시버는 `&mut self`입니다(패키지 변수가 담는 인터페이스를 구현하는 타입은 아래에서 따로 정함). 다만 `Error`, `String`, `Unwrap`, `Is`는 런타임 트레이트를 구현하므로 `&self`입니다.
 - 정의 타입(`type Op int`)은 `pub struct Op(pub i64)`입니다. 정수, 실수, bool 위의 정의 타입은 `Copy`입니다.
 - `fmt`: 규칙이 `go::Value`를 구현합니다. 값 리시버의 `String()`이나 `Error()`가 있으면 그것으로 찍고, 없으면 필드를 찍습니다. 소문자 필드는 Go처럼 메서드를 부르지 않고 바탕 값을 찍습니다(`go::Value::plain`). `Error() string`이 있는 타입은 `go::errors::ErrorValue`도 구현합니다(포인터 리시버면 `%T`는 `*stock.LineError`).
 - 인터페이스는 트레이트입니다. 메서드 이름과 타입이 모두 맞는 타입이 `impl Trait for T` 블록으로 구현합니다. 구현하는 타입 중 하나라도 그 메서드를 포인터 리시버로 가지면 트레이트 메서드는 `&mut self`입니다. 값은 `Box<dyn Trait>`, 매개변수는 `&dyn Trait`(`&mut self` 메서드가 있으면 `&mut dyn`)이고, 함수가 보관하거나 돌려주는 매개변수는 값 그대로 받습니다.
 - 패키지 변수가 담는 인터페이스(issue #104): `var registry = map[string]Handler{"a": aHandler{}, "b": &bHandler{n: 1}}`처럼 프로젝트 인터페이스의 값이 패키지 변수에(map, 슬라이스, 배열, 구조체 필드, 정의 타입 안까지) 들어 있을 수 있으면 규칙이 달라집니다. Go에서 인터페이스 값을 복사하면 같은 값을 가리키므로, map에서 꺼낸 값의 상태를 바꾸면 map으로 다시 읽어도 바뀌어 있어야 하기 때문입니다.
-  - 값은 `Rc<dyn Trait>`이고 트레이트의 메서드는 모두 `&self`입니다. 모델은 메서드를 `impl T`에 쓰고, `impl Trait for ..` 블록은 규칙이 써서 그 메서드를 부릅니다. Go의 `&T{..}`는 `go::Ptr<T>`로 넣고, 부르는 동안만 빌립니다. 값 `T{..}`는 모든 메서드가 값 리시버이고 복사본이 나눠 갖는 것(map, 슬라이스, 포인터가 가리키는 것)을 바꾸지 않을 때만 `T` 그대로 넣고, 아니면 `go::Ptr<T>`로 넣습니다.
-  - 이런 타입에서 포인터 리시버 메서드는 받은 값을 바꿀 때만 `&mut self`입니다(IR `writes_receiver`). 모르는 쓰임은 바꾸는 것으로 봅니다. 그래서 자기가 든 registry를 훑는 `help` 명령이 자기 자신을 다시 빌려도 됩니다. 받은 값을 바꾸는 메서드가 도는 동안 같은 값의 메서드를 다시 부르면 `RefCell`의 패닉으로 멈춥니다. 출력이 조용히 달라지지는 않습니다.
+  - 값은 `Rc<dyn Trait>`이고 트레이트의 메서드는 모두 `&self`입니다. 모델은 메서드를 `impl T`에 쓰고, `impl Trait for ..` 블록은 규칙이 써서 그 메서드를 부릅니다. Go의 `&T{..}`는 `go::Ptr<T>`로 넣고, 부르는 동안만 빌립니다. 값 `T{..}`는 모든 메서드가 값 리시버이고 복사본이 나눠 갖는 것(map, 슬라이스, 포인터가 가리키는 것)을 바꾸지 않을 때만 `T` 그대로 넣고, 아니면 `go::Ptr<T>`로 넣습니다. 타입 하나가 이런 인터페이스를 32개 넘게 구현하면 이유를 남기고 멈춥니다(`type that implements more than 32 interfaces whose values package variables hold`).
+  - 이런 인터페이스를 구현하는 타입과, 그 값을 담으면서 스스로 패키지 변수인 구조체(`var commands = &Registry{..}`)에서는 리시버의 종류가 아니라 메서드가 하는 일이 `&self`와 `&mut self`를 정합니다(IR `writes_receiver`). 그 밖의 타입은 위 규칙대로 리시버의 종류를 따릅니다. 포인터 리시버라도 읽기만 하면 `&self`이고, 그래서 자기가 든 registry를 훑는 `help` 명령이 자기 자신을 다시 빌려도 됩니다. 값 리시버라도 복사본이 나눠 갖는 map이나 슬라이스를 바꾸면 `&mut self`입니다(그 메서드가 값 자체에 대입하는 것은 Go에서 복사본만 바꾸므로 지역 변수에 두라고 뼈대에 적음). 지역 변수에 담은 부분(`words := l.words`, `for _, row := range b.cells`)은 그 변수로 무엇을 하는지까지 봅니다. 모르는 쓰임은 바꾸는 것으로 봅니다.
+  - 도는 동안 같은 값의 메서드가 다시 불릴 수 있고(IR `reentrant`), 그 타입에 자기 값을 바꾸는 메서드가 있으면 포인터 리시버 메서드는 포인터를 그대로 받습니다: `pub fn run(this: &go::Ptr<Help>, ..)`. 자기 필드를 바꾼 뒤 registry를 훑어 자기 `Help()`까지 부르는 명령(`help -l`), 읽기만 하면서 모든 명령의 `Reset()`을 부르는 명령, `r.calls++`를 하고 명령을 부르는 `Registry.Dispatch`(그 명령이 `commands.Names()`를 읽음)가 그렇습니다. 모델은 필드를 읽고 쓸 때만 짧게 빌립니다(`this.borrow_mut().long = true`). 그 포인터를 받는 함수의 매개변수도 `&go::Ptr<Help>`입니다.
+  - 그래도 남는 다시 부르기는 `RefCell already borrowed` 패닉으로 멈춥니다. 출력이 조용히 달라지지는 않습니다. registry를 가진 구조체가 포인터가 아니라 값인 패키지 변수(`var reg Registry`)이고 그 메서드가 자기 상태를 바꾸면서 명령을 부르는데 그 명령이 `reg`를 다시 읽는 경우, 값 리시버 메서드가 도는 동안 같은 값을 바꾸는 메서드가 불리는 경우, 공유하지 않는 인터페이스의 메서드나 `String()`처럼 런타임이 부르는 메서드가 registry를 훑는 경우입니다.
+  - `Rc<dyn Trait>`로 둔 값에는 타입 스위치나 타입 단언(`c.(*help)`)을 쓸 수 없습니다. 멈추는 검사가 없으므로 모델이 옮기지 못하면 컴파일이나 검증에서 실패합니다(알려진 한계).
+  - registry에 넣는 값의 필드에 담은 슬라이스나 map을 다른 곳에서도 쓰고, 둘 중 하나가 그것을 바꾸면 멈춥니다(`slice or map shared with a value that package variables hold, which one of them changes`). Go에서는 `addCmd{items}`와 `countCmd{items}`가 같은 map을 보지만 뼈대에서는 각자 복사본을 가지기 때문입니다. 패키지 변수나 메서드의 리시버가 가진 것은 담기만 해도, 지역 변수와 매개변수는 담은 뒤에 다시 쓸 때 멈춥니다. 만들어서 넘기기만 하는 map(`m := map[string]int{}; register(&add{m})`)은 멈추지 않습니다. 함수가 돌려준 슬라이스나 map을 다른 곳도 가진 경우는 보지 못합니다(위 "알려진 빈틈").
   - 바뀌지 않는 변수의 셀은 값 전체를 `Rc` 하나로 둡니다(`pub fn registry() -> Rc<HashMap<String, Rc<dyn Handler>>>`). 읽을 때마다 map을 복사하지 않습니다. 바뀌는 변수는 다른 변수처럼 상태(`REGISTRY_STATE`)입니다.
   - 이런 인터페이스를 오류 없이 돌려주는 함수가 nil을 줄 수 있으면(`h, ok := registry[name]; return h, ok`, IR `may_be_nil`) 시그니처는 모델이 정합니다(`Option`).
   - 메서드의 타입을 규칙이 옮기지 못하는 인터페이스는 모델이 `Clone`인 열거형으로 씁니다. 셀과 상태는 그 이름을 씁니다(`HashMap<String, Formatter>`). 뼈대만 볼 때(`--skeleton-only`)는 빈 타입을 대신 둡니다.
 - 상수: 리터럴 값의 상수와 코드가 바꾸지 않는 리터럴 패키지 변수는 규칙이 `pub const`로 씁니다. `var ErrX = errors.New("...")`는 런타임의 sentinel을 돌려주는 함수로 규칙이 씁니다(매번 같은 값이라 `errors.Is`가 찾습니다). 그 밖의 패키지 변수는 아래 "패키지 변수 초기화"를 따릅니다.
-- `src/main.rs`는 각 패키지의 `init`을 Go의 패키지 초기화 순서로 부른 뒤 `main`을 부르고 종료 코드 0으로 끝납니다. Go 프로그램이 `main`에서 돌아온 것과 같습니다.
+- `src/main.rs`는 각 패키지의 `init`을(한 파일에 여러 개면 적힌 순서대로 모두) Go의 패키지 초기화 순서로 부른 뒤 `main`을 부르고 종료 코드 0으로 끝납니다. Go 프로그램이 `main`에서 돌아온 것과 같습니다.
   - 패키지 초기화 순서(issue #60): Go 1.21 이후 스펙은 모든 패키지를 import path로 정렬한 목록에서, 아직 초기화하지 않았고 import가 모두 초기화된 첫 패키지를 반복해서 고릅니다. Go 1.27.5는 이것을 "초기화할 것이 있는 패키지"에만 적용합니다. 컴파일러는 본문이 있는 `init`, 정적 데이터로 쓰지 못하는 패키지 변수, 또는 그런 패키지의 import가 있는 패키지에만 init task를 만들고(`cmd/compile/internal/pkginit`), 링커는 task만 위 규칙으로 정렬합니다(`cmd/link/internal/ld/inittask.go`, 이름은 `objabi.PathToPrefix(path)`, main은 `main`). 그래서 초기화할 것이 없는 패키지(`unicode/utf8`, 상수와 리터럴만 있는 프로젝트 패키지)는 그것을 가져오는 패키지를 붙잡지 않습니다.
   - 프런트엔드가 표준 패키지까지 import를 따라가 이 순서를 계산해 프로젝트 패키지의 순위(`init_rank`)를 매기고, 뼈대는 그 순서를 씁니다. 표준 패키지의 task 여부는 GOROOT 소스에서 판정합니다(runtime을 가져오면 항상 task가 있습니다).
   - 변수를 정적 데이터로 쓸지는 컴파일러가 정합니다(`var n = calc()`도 인라인되면 정적입니다). 여기서는 상수, nil, 그것들로 된 배열·슬라이스·구조체 리터럴만 확실히 정적으로 보고 map 리터럴만 확실히 코드로 봅니다. 나머지가 있는 패키지는 두 경우를 모두 계산하고, init이나 그런 변수가 있는 프로젝트 패키지들의 상대 순서가 달라지면 범위 밖으로 멈춥니다(`package initialization order that depends on which variables the Go compiler initializes without code`). 이렇게 판단할 수 없는 패키지(표준 패키지 포함)가 8개를 넘으면 경우가 256가지를 넘으므로 비교하지 않고, 초기화할 것이 있는 프로젝트 패키지가 모두 같은 이유로 멈춥니다.
@@ -186,8 +191,8 @@ GOTOOLCHAIN=local GOPROXY=off CGO_ENABLED=0 GOWORK=off go run <저장소>/src/sk
 
 - `tests/frontend_go.rs`: invstock을 읽은 IR, 파일 권한 기록, 범위 밖 구문 목록, 링크·타입 오류·`go.mod` 없음, UTF-8이 아닌 입력의 안내
 - `tests/skeleton_go.rs`: invstock 뼈대의 타입과 시그니처, 인터페이스·포인터·`init` 규칙
-- `tests/skeleton_go_shared.rs`: 패키지 변수가 담는 인터페이스의 규칙, 리시버를 바꾸는지의 판정 43가지, 여전히 멈추는 모양, n=2000 시간 시험
-- `tests/go_registry.rs`: 값과 포인터를 섞은 registry와 모델이 쓰는 인터페이스를 Go 1.27.5로 기록하고, 뼈대에 손으로 쓴 답을 채워 케이스마다 비교합니다. 답은 모델의 답과 같은 검사로 읽습니다.
+- `tests/skeleton_go_shared.rs`: 패키지 변수가 담는 인터페이스의 규칙, 리시버를 바꾸는지의 판정 70가지, 도는 동안 다시 불릴 수 있는 메서드의 시그니처, map을 나눠 갖는 명령 19가지, 여전히 멈추는 모양, n=2000과 타입·인터페이스 400개씩의 시간 시험
+- `tests/go_registry.rs`: 값과 포인터를 섞은 registry, 모델이 쓰는 인터페이스, 도는 동안 자기 자신을 다시 부르는 명령, 읽기만 하는 값 리시버(패키지 변수 없음)를 Go 1.27.5로 기록하고, 뼈대에 손으로 쓴 답을 채워 케이스마다 비교합니다. 답은 모델의 답과 같은 검사로 읽습니다.
 - `src/skeleton/runtime_go/tests.rs`(lib 시험 `runtime_go`): Go 1.27.5 출력 대조 표
 - `tests/samples.rs`: invstock은 손으로 쓴 `reference-rust`가 없는 유일한 샘플입니다(`WITHOUT_REFERENCE`). 대신 녹화로 재현한 변환 결과를 비교합니다(아래 `tests/convert.rs`). 다른 샘플은 reference가 없으면 실패합니다. 한글 입력 케이스는 `hangul-items`입니다. Go의 `%-*s`는 폭을 문자 수로 셉니다. 이름을 자르는 `name[:t.Width-1]`은 바이트로 자르므로, 케이스의 한글 이름은 열 폭보다 짧게 둡니다(긴 한글 이름은 글자 중간에서 잘려 출력이 UTF-8이 아니게 됩니다).
 - `tests/fill_go.rs`: Go 프롬프트(시스템 규칙, 런타임 개요, 패키지의 모든 파일)와 응답 검사의 Go 규칙(표준 입출력, `std::process`, `rt_` 이름, 권한 대조, 트레이트 블록), n=2000 시간 시험
