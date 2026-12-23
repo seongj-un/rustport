@@ -136,7 +136,7 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
     - 받는 값의 타입이 `Date | undefined`, `Date | null`이어도 `Date`로 봅니다(`d?.getHours()`, issue #31).
   - 시각 글자: `new Date(text)`와 `Date.parse(text)`는 오프셋 없는 날짜·시각(`"2024-01-31T09:00"`)을 지역 시각으로 읽습니다(issue #31).
     - 데이터에서 온 글자(`Date.parse(timing.start_local)`)는 멈추지 않습니다(issue #183). 런타임 `js::date_parse`가 Node처럼 읽고, 지역 시각이 필요한 글자를 만나면 실행 중에 "outside rustport v1" 문구로 멈춥니다(아래 런타임).
-    - 코드에 쓴 글자(리터럴, 리터럴 타입 상수)는 변환할 때 판정합니다. 날짜만(`"2024-01-31"`, `"2024-01"`)이거나 `Z`·오프셋이 붙은 ISO 날짜·시각(`"2024-01-31T09:00Z"`, `"...+09:00"`)이거나 날짜가 아닌 글자(`"none"`)면 지나가고, 나머지는 표시합니다.
+    - 코드에 쓴 글자(리터럴, 리터럴 타입 상수)는 변환할 때 판정합니다. 날짜만(`"2024-01-31"`, `"2024-01"`)이거나 `Z`·오프셋이 붙은 ISO 날짜·시각(`"2024-01-31T09:00Z"`, `"...+09:00"`)이거나 날짜가 아닌 글자(`"none"`)면 지나가고, 나머지는 표시합니다. 시간대 없는 시각으로 끝나는 템플릿과 `+`(`` `${day}T00:00:00` ``, `day + " 09:30"`)도 표시합니다.
     - 숫자(`new Date(ms)`)와 `Date` 객체 복사는 UTC라 표시하지 않습니다.
   - 현재 시각: `new Date()`, `Date()`, `Date.now()`
   - 진입점에서 닿는 코드에 있으면 프런트엔드가 `local time outside the v1 range (<이름>)`로 표시하고, `convert`가 파일 작업처럼 모델을 부르지 않고 멈춥니다(보고서 `local_time_outside_v1`).
@@ -152,7 +152,7 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
   - 런타임이 계산하는 호출(issue #183)은 표시하지 않습니다. 로캘은 없거나 `undefined`, `"en"`, `"en-US"`여야 하고, 옵션은 그 자리에 쓴 객체여야 합니다(변수에 담은 옵션과 전개는 멈춤).
     - `a.localeCompare(b)`: 옵션은 `numeric`(`true`/`false`)과 `sensitivity`(`"base"`, `"accent"`, `"variant"`)만 됩니다.
     - 숫자의 `n.toLocaleString()`과 `new Intl.NumberFormat("en-US", ..).format(n)`: 옵션은 `minimumFractionDigits`와 `maximumFractionDigits`만 됩니다. `NumberFormat`은 만든 자리에서 바로 `format`을 부르는 형태만 됩니다(변수에 담으면 멈춤).
-    - 로캘을 적지 않으면 Node는 실행하는 컴퓨터의 로캘을 씁니다. 케이스는 `LC_ALL=C.UTF-8`로 돌고(`exec::case_env`) 이때 Node의 로캘은 `en-US`이므로, 변환한 프로그램은 어디서 돌든 `en-US`로 계산합니다. 원본을 다른 로캘에서 직접 돌리면 다를 수 있습니다. 예를 들어 `LANG=ko_KR.UTF-8`에서는 한글이 라틴 문자보다 앞에 옵니다.
+    - 로캘을 적지 않으면 Node는 실행하는 컴퓨터의 로캘을 씁니다. 케이스는 `LC_ALL=C.UTF-8`로 돌고(`exec::case_env`) 이때 Node의 로캘은 `en-US`이므로, 변환한 프로그램은 어디서 돌든 `en-US`로 계산합니다. 진입점에서 닿는 이런 호출마다 화면과 보고서(`frontend_notes`)에 한 줄을 남기고(`main.ts:2: localeCompare: 로캘을 적지 않아 en-US로 계산합니다. ...`), 프롬프트에는 넣지 않습니다. 원본을 다른 로캘에서 직접 돌리면 다를 수 있습니다. 예를 들어 `LANG=ko_KR.UTF-8`에서는 한글이 라틴 문자보다 앞에 옵니다.
   - 타입 검사기로 라이브러리 함수인지 확인합니다. 같은 이름의 프로젝트 메서드는 해당하지 않습니다. 받는 값이 `any`/`unknown`이라 선언을 알 수 없으면(`JSON.parse`로 읽은 값) 라이브러리 함수로 봅니다.
   - 진입점에서 닿는 코드에 있으면 `locale or Unicode data function outside the v1 range (<이름>)`로 표시하고 `convert`가 모델을 부르지 않고 멈춥니다(보고서 `locale_outside_v1`). 닿지 않는 함수에만 있으면 노트만 남깁니다.
   - 남는 한계: 메서드를 값으로 꺼내 부르는 형태(`const f = s.localeCompare; f.call(..)`, `s["normalize"]()`)는 찾지 못합니다.
