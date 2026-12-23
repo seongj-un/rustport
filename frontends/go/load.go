@@ -141,6 +141,11 @@ func load(src, goroot string) (*module, error) {
 		checked:    map[string]bool{},
 	}
 	if err := m.readGoMod(); err != nil {
+		// Neither a go.mod nor a Go file: an empty program, which the
+		// Rust side refuses as for every language (issue #145).
+		if errors.Is(err, fs.ErrNotExist) && m.readFiles() == nil && len(m.pkgs) == 0 {
+			return m, nil
+		}
 		return nil, err
 	}
 	if err := m.readFiles(); err != nil {
@@ -148,7 +153,7 @@ func load(src, goroot string) (*module, error) {
 	}
 	m.prune()
 	if len(m.pkgs) == 0 {
-		return nil, errors.New("no Go files in the module")
+		return m, nil
 	}
 	m.std = importer.ForCompiler(m.fset, "source", nil).(types.ImporterFrom)
 	if err := m.check(); err != nil {

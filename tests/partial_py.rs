@@ -3843,6 +3843,10 @@ fn facts_follow_one_name_or_statement_of_4000_in_time() {
             format!("for {names} in [({values})]:\n    pass{uses}"),
         ),
         (
+            "targets of a loop beside a surrogate",
+            format!("BAD = \"\\ud800\"\nfor {names} in [(BAD, {values})]:\n    pass{uses}"),
+        ),
+        (
             "attributes of a loop",
             format!("for {attrs} in [({values})]:\n    pass"),
         ),
@@ -4732,6 +4736,200 @@ fn the_capture_records_calls_that_changed_their_arguments() {
     assert_eq!(total["args_changed"], 0, "{total}");
 }
 
+/// Issue #135 with issue #106's rules: a name with an unpaired surrogate
+/// is found however it is bound: by an import that another one of the same
+/// name follows (`joined`: what is made from the name, whose last import is
+/// harmless), a loop, `:=` or a `case`. A name a star import brings is one
+/// nothing settles. The harmless name of the same shapes stays a candidate.
+#[test]
+fn suggest_finds_an_unpaired_surrogate_each_way_a_name_is_bound() {
+    let dir = tempfile::tempdir().unwrap();
+    // Nine ways to bind one name are more than are followed.
+    let imports = |name: &str, n: usize| -> String {
+        (0..n)
+            .map(|i| format!("if LIMIT == {i}:\n    from names import A{i} as {name}\n"))
+            .collect()
+    };
+    let lib = [
+        "from names import *\nfrom names import LIMIT\n\n",
+        "try:\n    from names import BAD as FIRST\nexcept ImportError:\n    from names import GOOD as FIRST\n",
+        "try:\n    from names import GOOD as FINE\nexcept ImportError:\n    from names import GOOD as FINE\n",
+        &imports("FEW", 8),
+        &imports("MANY", 9),
+        "JOINED = FIRST + \"x\"\nPLAIN = FINE + \"x\"\nEIGHT = FEW + \"x\"\nNINE = MANY + \"x\"\n",
+        "for LOOP in [\"\\ud800\"]:\n    pass\n",
+        "SIZE = len(WALRUS := \"\\ud800\")\n",
+        "match SIZE:\n    case 1:\n        CASE = \"\\ud800\"\n\n\n",
+        "def joined(x: int) -> int:\n    return x + len(JOINED)\n\n\n",
+        "def plain(x: int) -> int:\n    return x + len(PLAIN)\n\n\n",
+        "def eight(x: int) -> int:\n    return x + len(EIGHT)\n\n\n",
+        "def nine(x: int) -> int:\n    return x + len(NINE)\n\n\n",
+        "def loop(x: int) -> int:\n    return x + len(LOOP)\n\n\n",
+        "def walrus(x: int) -> int:\n    return x + len(WALRUS)\n\n\n",
+        "def case(x: int) -> int:\n    return x + len(CASE)\n\n\n",
+        "def starred(x: int) -> int:\n    return x + len(BAD)\n",
+    ]
+    .concat();
+    let names: String = (0..9).map(|i| format!("A{i} = \"a\"\n")).collect();
+    let names = format!("{names}BAD = \"\\ud800\"\nGOOD = \"a\"\nLIMIT = 3\n");
+    let main = "import lib\n\nif __name__ == \"__main__\":\n    print(lib.joined(1), lib.plain(1), lib.eight(1), lib.nine(1))\n    print(lib.loop(1), lib.walrus(1), lib.case(1), lib.starred(1))\n";
+    let sample = py_sample(
+        dir.path(),
+        "ways",
+        &[("names.py", &names), ("lib.py", &lib), ("main.py", main)],
+        &[("one", "[]")],
+    );
+    let report = suggest(&sample, false, dir.path());
+    let mut candidates: Vec<&str> = report["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["id"].as_str().unwrap())
+        .collect();
+    candidates.sort_unstable();
+    assert_eq!(candidates, ["lib.py:eight", "lib.py:plain"], "{report:#}");
+    for (id, code, want) in [
+        ("lib.py:joined", "unsupported", "lib.py:JOINED"),
+        ("lib.py:nine", "dynamic", "lib.py:NINE"),
+        ("lib.py:loop", "unsupported", "lib.py:LOOP"),
+        ("lib.py:walrus", "unsupported", "lib.py:WALRUS"),
+        ("lib.py:case", "unsupported", "lib.py:CASE"),
+        ("lib.py:starred", "dynamic", "lib.py:BAD"),
+    ] {
+        let e = entry(&report, id);
+        assert!(codes(e).iter().any(|c| c == code), "{id}: {e}");
+        assert!(details(e).contains(want), "{id}: {}", details(e));
+    }
+}
+
+/// Issue #135: a string with an unpaired surrogate leaves out only what
+/// uses it. `bad` has one in its own body, `reads` reads the constant
+/// `BAD`, `through` one made from it in another module, `tagged` a class
+/// whose attribute has one, and `calls` calls `reads`; `f` and `plain`
+/// (which reads `GOOD` beside it, an emoji) stay candidates. The facts
+/// alone name the module-level names.
+#[test]
+fn suggest_leaves_out_only_what_uses_an_unpaired_surrogate() {
+    let dir = tempfile::tempdir().unwrap();
+    let names = "BAD = \"\\ud800\"\nGOOD = \"\\U0001F600\"\n\n\nclass Tag:\n    MARK = \"\\udfff\"\n    PLAIN = \"a\"\n";
+    let main = concat!(
+        "import names\n",
+        "from names import BAD, GOOD, Tag\n\n",
+        "MADE = names.BAD + \"x\"\n\n\n",
+        "def f(x: int) -> int:\n    return x + 1\n\n\n",
+        "def plain(x: int) -> str:\n    return GOOD * x\n\n\n",
+        "def bad(x: int) -> int:\n    return x + len(\"\\ud83d\\ude00\")\n\n\n",
+        "def reads(x: int) -> int:\n    return x + len(BAD)\n\n\n",
+        "def through(x: int) -> int:\n    return x + len(MADE)\n\n\n",
+        "def tagged(x: int) -> int:\n    return x + len(Tag.MARK)\n\n\n",
+        "def calls(x: int) -> int:\n    return reads(x) * 2\n\n\n",
+        "if __name__ == \"__main__\":\n",
+        "    print(f(1), len(plain(2)), bad(1), reads(1), through(1), tagged(1), calls(1))\n",
+    );
+    let sample = py_sample(
+        dir.path(),
+        "lone",
+        &[("names.py", names), ("main.py", main)],
+        &[("one", "[]")],
+    );
+    let report = suggest(&sample, false, dir.path());
+    let candidates: Vec<&str> = report["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        candidates.iter().collect::<std::collections::BTreeSet<_>>(),
+        ["main.py:f", "main.py:plain"].iter().collect(),
+        "{report:#}"
+    );
+    for (id, want) in [
+        ("main.py:bad", "unpaired surrogate in a string"),
+        ("main.py:reads", "names.py:BAD"),
+        ("main.py:through", "main.py:MADE"),
+        ("main.py:tagged", "names.py:Tag"),
+    ] {
+        let e = entry(&report, id);
+        assert!(codes(e).iter().any(|c| c == "unsupported"), "{id}: {e}");
+        assert!(details(e).contains(want), "{id}: {}", details(e));
+    }
+    entry(&report, "main.py:calls");
+}
+
+/// Issue #135: a call given or returning a string with an unpaired
+/// surrogate, or raising an exception whose text has one, is a call that
+/// cannot be recorded (`unencodable`); before, its escape made the whole
+/// record unreadable. The other calls of the run are recorded and
+/// compared, and a surrogate the core gives back is shown as text.
+#[test]
+fn a_call_with_an_unpaired_surrogate_is_one_not_recorded() {
+    let calc = "def size(s: str) -> int:\n    return len(s)\n\n\ndef char(n: int) -> str:\n    return chr(n)\n\n\ndef fail(n: int) -> int:\n    if n == 1:\n        raise ValueError(\"\\ud800\", n)\n    raise ValueError(chr(n))\n";
+    let main = "import calc\n\nprint(calc.size(\"ab\"), calc.size(chr(0xD800)))\nprint(len(calc.char(97)), len(calc.char(0x1F600)), len(calc.char(0xDFFF)))\nfor n in (0xD83D, 98, 1):\n    try:\n        calc.fail(n)\n    except ValueError as e:\n        print(len(e.args))\n";
+    let function = |name: &str, param: &str| serde_json::json!({"id": format!("calc.py:{name}"), "name": name, "params": [param], "keyword_only": []});
+    let (dir, original, _) = link_with_stand_in(
+        &[("calc.py", calc), ("main.py", main)],
+        serde_json::json!([
+            function("size", "s"),
+            function("char", "n"),
+            function("fail", "n")
+        ]),
+        "def size(s):\n    return (0, len(s))\n\n\ndef char(n):\n    return (0, \"\\ud800\")\n\n\ndef fail(n):\n    return (2, \"type\")\n",
+    );
+    assert_eq!(original, "exit Some(0)\n2 1\n1 1 1\n1\n1\n2\n");
+    let out = Run::new("python3")
+        .args(["-I", "-B"])
+        .arg(repo().join("frontends/python/partial_hooks.py"))
+        .arg("capture")
+        .arg(dir.path().join("src"))
+        .arg("record.json")
+        .arg("calc.py:size,calc.py:char,calc.py:fail")
+        .arg(dir.path().join("src/main.py"))
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    let record: Value = serde_json::from_slice(&fs::read(dir.path().join("record.json")).unwrap())
+        .expect("the record is JSON");
+    let calls = &record["calls"];
+    let kinds = |id: &str| -> Vec<bool> {
+        calls[id]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c.get("unencodable").is_some())
+            .collect()
+    };
+    assert_eq!(kinds("calc.py:size"), [false, true], "{calls}");
+    assert_eq!(kinds("calc.py:char"), [false, false, true], "{calls}");
+    // The text of an exception with two arguments is their `repr`, which
+    // writes the surrogate as an escape: only its `args` are left out.
+    assert_eq!(kinds("calc.py:fail"), [true, false, false], "{calls}");
+    assert_eq!(
+        calls["calc.py:fail"][2]["raised"],
+        serde_json::json!(["builtins.ValueError", "('\\ud800', 1)", null]),
+        "{calls}"
+    );
+    assert_eq!(
+        calls["calc.py:char"][1]["result"],
+        serde_json::json!(["str", "\u{1F600}"])
+    );
+    let given = serde_json::json!({"calls": calls, "keyword_only": {}});
+    let size = function_report(dir.path(), given.clone(), "calc.py:size");
+    assert_eq!(
+        (&size["calls"], &size["same"], &size["unusable"]),
+        (&1.into(), &1.into(), &1.into()),
+        "{size}"
+    );
+    let char = function_report(dir.path(), given, "calc.py:char");
+    assert_eq!(
+        (&char["different"], &char["unusable"]),
+        (&2.into(), &1.into()),
+        "{char}"
+    );
+    assert!(char["shown"].to_string().contains("ud800"), "{char}");
+}
+
 /// The run-time checks in time (review round 2): `ints` on a function
 /// called 2000 times with a list of 2000 items and on 2000 functions
 /// called once each with it is 2000 * 2000 values to walk. The hooks stop
@@ -5133,6 +5331,118 @@ fn compare_partial_on(sample: &Path, out_dir: &Path) -> std::process::Output {
         .unwrap()
 }
 
+/// `rustport record` on `sample`, then `convert --partial` with
+/// `functions` into `out_dir` (the skeleton).
+fn record_and_convert(sample: &Path, functions: &str, out_dir: &Path) {
+    for args in [
+        vec!["record".as_ref(), sample.as_os_str()],
+        vec![
+            "convert".as_ref(),
+            sample.as_os_str(),
+            "--partial".as_ref(),
+            functions.as_ref(),
+            "--skeleton-only".as_ref(),
+            "--out".as_ref(),
+            out_dir.as_os_str(),
+            "--target-dir".as_ref(),
+            shared_target("partial").as_os_str(),
+        ],
+    ] {
+        let out = rustport().args(&args).output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{args:?}: {}{}",
+            stdout_text(&out),
+            stderr_text(&out)
+        );
+    }
+}
+
+/// Review of PR #140: a chosen function whose every recorded call is one
+/// to leave out was compared on no call, and the comparison fails, saying
+/// why: `size` is given only a file name with an unpaired surrogate, `tag`
+/// only an instance of a `str` subclass. Its core is still `todo!()`, and
+/// each case prints what it printed, since such calls stay in Python. One
+/// comparable call among them (the case `plain`) is enough: the `todo!()`
+/// core then fails on it, and the right core passes.
+#[test]
+fn a_function_compared_on_no_call_fails_the_comparison() {
+    let dir = tempfile::tempdir().unwrap();
+    let calc = "def size(s: str) -> int:\n    return len(s) * 2\n\n\ndef tag(s: str) -> int:\n    return len(s) + 1\n";
+    let main = "import os\nimport sys\n\nimport calc\n\n\nclass Name(str):\n    pass\n\n\nif __name__ == \"__main__\":\n    print(calc.size(os.fsdecode(b\"caf\\xe9.txt\")), calc.tag(Name(\"ab\")))\n    if len(sys.argv) > 1:\n        print(calc.size(\"abc\"), calc.tag(\"abc\"))\n";
+    let sample = py_sample(
+        dir.path(),
+        "lone",
+        &[("calc.py", calc), ("main.py", main)],
+        &[("lone", "[]")],
+    );
+    let out_dir = dir.path().join("out");
+    record_and_convert(&sample, "calc.py:size,calc.py:tag", &out_dir);
+    let core = out_dir.join("core/src/calc.rs");
+    let skeleton = fs::read_to_string(&core).unwrap();
+    assert_eq!(skeleton.matches("todo!()").count(), 2, "{skeleton}");
+    let out = compare_partial_on(&sample, &out_dir);
+    assert_eq!(out.status.code(), Some(1), "{}", stdout_text(&out));
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["passed"], 1, "{report}");
+    let why = "모든 호출이 비교할 수 없는 것입니다: 인자나 결과를 기록할 수 없는 호출 1개";
+    assert_eq!(
+        report["unchecked_functions"],
+        serde_json::json!(["calc.py:size", "calc.py:tag"])
+    );
+    assert_eq!(
+        report["unchecked_reasons"],
+        serde_json::json!({"calc.py:size": why, "calc.py:tag": why})
+    );
+    let shown = rustport()
+        .arg("compare")
+        .arg(&sample)
+        .arg("--partial")
+        .arg(&out_dir)
+        .arg("--target-dir")
+        .arg(shared_target("partial"))
+        .output()
+        .unwrap();
+    assert_eq!(shown.status.code(), Some(1));
+    let line = format!("함수 대조: calc.py:size: 비교한 호출이 없어 실패로 셉니다: {why}");
+    assert!(
+        stdout_text(&shown).contains(&line),
+        "{}",
+        stdout_text(&shown)
+    );
+
+    write(
+        &sample.join("cases/plain/case.toml"),
+        "args = [\"plain\"]\n",
+    );
+    let out_dir = dir.path().join("out2");
+    record_and_convert(&sample, "calc.py:size,calc.py:tag", &out_dir);
+    let core = out_dir.join("core/src/calc.rs");
+    let out = compare_partial_on(&sample, &out_dir);
+    assert_eq!(out.status.code(), Some(1), "{}", stdout_text(&out));
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["unchecked_functions"], serde_json::json!([]));
+    let size = &report["functions"]["calc.py:size"];
+    assert_eq!(size["core_failed_kinds"]["panic"], 1, "{size}");
+    let filled = fs::read_to_string(&core)
+        .unwrap()
+        .replacen("todo!()", "s.chars().count() as i64 * 2", 1)
+        .replacen("todo!()", "s.chars().count() as i64 + 1", 1);
+    fs::write(&core, filled).unwrap();
+    let out = compare_partial_on(&sample, &out_dir);
+    assert_eq!(out.status.code(), Some(0), "{}", stdout_text(&out));
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    for id in ["calc.py:size", "calc.py:tag"] {
+        let f = &report["functions"][id];
+        assert_eq!(
+            (&f["calls"], &f["same"], &f["unusable"]),
+            (&1.into(), &1.into(), &2.into()),
+            "{id}: {f}"
+        );
+    }
+}
+
 /// The reference selection converted (skeleton), its core filled with
 /// `reference-partial/core/src/textcore.rs`, then compared: every case
 /// passes, the calls that cannot cross go back to Python and are counted
@@ -5448,17 +5758,35 @@ fn the_reference_partial_conversion_passes_every_case() {
     assert_eq!(tree(&dupfind()), before, "a run changed the sample");
 }
 
+/// Whether `took[1]`, the seconds of a project four times the size of the
+/// one read in `took[0]`, grows with the size: less than four times as long
+/// plus a second, or less than five times as long. The first bound is for
+/// short reads, the second for a slow runner, where the larger project does
+/// not fit its caches: CI has timed 3.47 s and 15.50 s (issue #123), 5.17 s
+/// and 23.51 s, and 6.54 s and 27.34 s for rules that did not change. A
+/// slower rule stays past both: PR #90's frontend before `gc.freeze()` takes
+/// 5.1 to 6.1 times as long, and quadratic work sixteen times.
+fn in_proportion(took: &[f64]) -> bool {
+    took[1] < (4.0 * took[0] + 1.0).max(5.0 * took[0])
+}
+
+#[test]
+fn the_time_bound_parts_a_slow_runner_from_a_slower_rule() {
+    for took in [[3.47, 15.50], [5.17, 23.51], [6.54, 27.34], [0.3, 2.1]] {
+        assert!(in_proportion(&took), "{took:?}");
+    }
+    for took in [[0.3, 2.3], [2.0, 10.2], [5.17, 26.4], [1.0, 16.0]] {
+        assert!(!in_proportion(&took), "{took:?}");
+    }
+}
+
 /// The facts of the project in `dirs[1]`, four times the size of the one in
-/// `dirs[0]`, must be read in less than four times as long plus a second.
-/// `took` holds the fastest read of each so far. Past the bound both are
-/// read again, up to four times, and the fastest counts: a CI runner has
-/// timed 3.47 s and 15.50 s (issue #123), and a slower rule stays past the
-/// bound however often it is read (PR #90's frontend before `gc.freeze()`
-/// takes 5.1 to 6.1 times as long, which a wider bound would let through).
+/// `dirs[0]`, must be read in proportion (`in_proportion`). `took` holds the
+/// fastest read of each so far. Past the bound both are read again, up to
+/// four times, and the fastest counts.
 fn assert_in_proportion(dirs: &[tempfile::TempDir], mut took: Vec<f64>) {
-    let within = |took: &[f64]| took[1] < 4.0 * took[0] + 1.0;
     for _ in 0..4 {
-        if within(&took) {
+        if in_proportion(&took) {
             break;
         }
         for (dir, fastest) in dirs.iter().zip(&mut took) {
@@ -5469,7 +5797,7 @@ fn assert_in_proportion(dirs: &[tempfile::TempDir], mut took: Vec<f64>) {
         }
     }
     assert!(
-        within(&took),
+        in_proportion(&took),
         "n=2000 {:.2}s, n=8000 {:.2}s",
         took[0],
         took[1]
@@ -5477,13 +5805,13 @@ fn assert_in_proportion(dirs: &[tempfile::TempDir], mut took: Vec<f64>) {
 }
 
 /// The classes and methods `partial_facts.py` reads for 5A-py2, on worst
-/// shapes of 2000 and 8000 (n=8000 must take less than four times n=2000
-/// plus a second, `assert_in_proportion`; quadratic work takes sixteen
-/// times as long): a chain of dataclasses each calling the previous one's
-/// method through a field, a method name 2000 classes define and 2000
-/// functions call, a dataclass of 2000 fields each of another class (the
-/// classes near it are cut at 64, so its users' methods are not known),
-/// and a parameter annotated with a union of 300 classes.
+/// shapes of 2000 and 8000 (n=8000 in proportion to n=2000,
+/// `assert_in_proportion`; quadratic work takes sixteen times as long): a
+/// chain of dataclasses each calling the previous one's method through a
+/// field, a method name 2000 classes define and 2000 functions call, a
+/// dataclass of 2000 fields each of another class (the classes near it are
+/// cut at 64, so its users' methods are not known), and a parameter
+/// annotated with a union of 300 classes.
 #[test]
 fn facts_read_records_and_methods_of_2000_in_time() {
     let mut took = Vec::new();
@@ -5617,7 +5945,7 @@ fn facts_read_records_and_methods_of_2000_in_time() {
 }
 
 /// The builtin values and field chains of issue #96, n = 2000 and 8000
-/// (8000 within four times 2000 plus a second): n functions using `get`,
+/// (8000 in proportion, `in_proportion`): n functions using `get`,
 /// `join` and `strip` (which a class defines) on a local dict, a literal,
 /// loop and comprehension names over `list[str]`; a function of n locals
 /// each a list it appends to; n dataclasses whose method calls a method
@@ -5707,7 +6035,7 @@ fn facts_read_builtin_values_and_field_chains_of_2000_in_time() {
 
 /// Class attributes changed through a local holding a class and through
 /// the class of an unhinted object (issue #96), n = 2000 and 8000 (8000
-/// within four times 2000 plus a second): n classes each changing its own
+/// in proportion, `in_proportion`): n classes each changing its own
 /// `made` through `cls = type(self)` and read by its own reader; n
 /// functions changing `type(t).hits`, n classes having a class-level
 /// `hits` (each counted once, not once per change) and n readers. A
@@ -6453,7 +6781,7 @@ fn linking_2000_methods_reads_in_time() {
         took.push(elapsed);
     }
     assert!(
-        took[1] < 4.0 * took[0] + 1.0,
+        in_proportion(&took),
         "n=2000 {:.2}s, n=8000 {:.2}s",
         took[0],
         took[1]

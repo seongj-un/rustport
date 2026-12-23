@@ -186,8 +186,14 @@ function asOriginal(run) {
   }
 }
 for (const [id, { found, core }] of Object.entries(reached)) {
+  // `compared`: the calls that say something of the function; compare
+  // fails one with none. Not a call that only went back for a lone
+  // surrogate, which Python cannot even record. One that went back for
+  // its type stays counted, as in Python (docs/partial.md).
+  // `original_differs`: those of `unusable` the original answers otherwise.
   const stats = {
-    calls: 0, same: 0, different: 0, unusable: 0, fallbacks: {}, core_failed: 0, core_failed_kinds: {},
+    calls: 0, compared: 0, same: 0, different: 0, unusable: 0, original_differs: 0, fallbacks: {},
+    core_failed: 0, core_failed_kinds: {},
     args_changed: 0, shown: [], core_failed_shown: [], args_changed_shown: [],
   };
   functions[id] = stats;
@@ -208,6 +214,7 @@ for (const [id, { found, core }] of Object.entries(reached)) {
       // The original answers otherwise outside the case (it reads
       // something the case set up): this call says nothing.
       stats.unusable += 1;
+      stats.original_differs += 1;
       continue;
     }
     const before = { back: counts(judge.fallbacks, id), failed: counts(judge.core_failed, id) };
@@ -215,7 +222,8 @@ for (const [id, { found, core }] of Object.entries(reached)) {
     const back = delta(counts(judge.fallbacks, id), before.back);
     const judged = delta(counts(judge.core_failed, id), before.failed);
     add(stats.fallbacks, back);
-    if (sameOutcome(got, recorded)) {
+    const same = sameOutcome(got, recorded);
+    if (same) {
       stats.same += 1;
     } else {
       stats.different += 1;
@@ -224,8 +232,8 @@ for (const [id, { found, core }] of Object.entries(reached)) {
       }
     }
     let kind = Object.keys(judged)[0];
+    let answer;
     if (kind === undefined) {
-      let answer;
       try {
         answer = core(...call.args.map(decode));
       } catch (error) {
@@ -233,6 +241,8 @@ for (const [id, { found, core }] of Object.entries(reached)) {
       }
       kind = coreFailure(answer, recorded);
     }
+    const surrogate = kind === undefined && answer[0] === 2 && answer[1] === "surrogate";
+    if (!same || !surrogate) stats.compared += 1;
     if (kind !== undefined) {
       stats.core_failed += 1;
       stats.core_failed_kinds[kind] = (stats.core_failed_kinds[kind] ?? 0) + 1;

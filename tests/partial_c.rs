@@ -469,8 +469,128 @@ fn the_c_bind_checks_pointers_and_lengths_before_the_core() {
         json!(["edge.c:never"]),
         "{report}"
     );
+    assert_eq!(
+        report["unchecked_reasons"],
+        json!({"edge.c:never": "기록된 호출이 없습니다(그 함수를 부르는 케이스를 더해 주세요)"}),
+        "{report}"
+    );
     let sum = &report["functions"]["edge.c:sum_some"];
     assert_eq!(sum["calls"], 4, "{sum}");
+}
+
+const CHAR_SIGNS_C: &str = r#"#include "signs.h"
+
+int is_high(char c)
+{
+    return c < 0;
+}
+
+char flip(char c)
+{
+    return (char)-c;
+}
+
+int widen(char c)
+{
+    return c;
+}
+
+char lowest(const char *s)
+{
+    char low = 127;
+    for (; *s != '\0'; s++) {
+        if (*s < low)
+            low = *s;
+    }
+    return low;
+}
+"#;
+const CHAR_SIGNS_MAIN: &str = r#"#include <stdio.h>
+#include "signs.h"
+
+int main(void)
+{
+    char line[16];
+    size_t n = 0;
+    int high = 0;
+    char c;
+
+    while (n + 1 < sizeof line && (c = getchar()) != EOF) {
+        line[n++] = c;
+        high += is_high(c);
+        printf("%d %d\n", widen(c), flip(c));
+    }
+    line[n] = '\0';
+    printf("read %zu high %d lowest %d\n", n, high, lowest(line));
+    return 0;
+}
+"#;
+/// The functions as the C prompt asks for them: a `char` C widens is
+/// `b as i8 as i32`.
+const CHAR_SIGNS_CORE: &str = r#"pub fn is_high(c: u8) -> i32 {
+    i32::from((c as i8 as i32) < 0)
+}
+
+pub fn flip(c: u8) -> u8 {
+    (c as i8 as i32).wrapping_neg() as u8
+}
+
+pub fn widen(c: u8) -> i32 {
+    c as i8 as i32
+}
+
+pub fn lowest(s: &[u8]) -> u8 {
+    s.iter().fold(127, |low, &b| if (b as i8) < (low as i8) { b } else { low })
+}
+"#;
+
+/// Issue #163: `char` has a sign in the original and in the linked copy
+/// whatever the machine (aarch64 gives it none by itself): bytes from 0x80
+/// up are negative, and `getchar()` kept in a `char` still equals EOF. The
+/// expected lines are what the program prints on x86_64.
+#[test]
+fn char_has_a_sign_in_every_c_build() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = dir.path().join("signs");
+    write(
+        &sample.join("sample.toml"),
+        "name = \"signs\"\nlang = \"c\"\ndescription = \"char 부호 시험\"\n\n[original]\nbuild = [\"cc\", \"-std=c11\", \"-O2\", \"-o\", \"{bin}\", \"{src}/main.c\", \"{src}/signs.c\"]\nrun = [\"{bin}\"]\n\n[rust]\nbin = \"signs\"\n",
+    );
+    write(
+        &sample.join("cases/bytes/case.toml"),
+        "stdin = \"stdin.bin\"\n",
+    );
+    fs::write(sample.join("cases/bytes/stdin.bin"), b"a\xc3\xa9\n").unwrap();
+    write(
+        &sample.join("src/signs.h"),
+        "int is_high(char c);\nchar flip(char c);\nint widen(char c);\nchar lowest(const char *s);\n",
+    );
+    write(&sample.join("src/signs.c"), CHAR_SIGNS_C);
+    write(&sample.join("src/main.c"), CHAR_SIGNS_MAIN);
+    let out = rustport().arg("record").arg(&sample).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    assert_eq!(
+        fs::read_to_string(sample.join("cases/bytes/expected/stdout")).unwrap(),
+        "97 -97\n-61 61\n-87 87\n10 -10\nread 4 high 2 lowest -87\n"
+    );
+    let selection = dir.path().join("rustport-partial.toml");
+    write(
+        &selection,
+        "functions = [\"signs.c:is_high\", \"signs.c:flip\", \"signs.c:widen\", \"signs.c:lowest\"]\n",
+    );
+    let out_dir = dir.path().join("out");
+    let out = convert(&sample, &selection, &out_dir);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    fs::write(out_dir.join("core/src/signs.rs"), CHAR_SIGNS_CORE).unwrap();
+    let report = run_json(&compare(&sample, &out_dir), "compare --partial signs");
+    assert_eq!(report["passed"], 1, "{report}");
+    for (id, calls) in [("is_high", 4), ("flip", 4), ("widen", 4), ("lowest", 1)] {
+        let f = &report["functions"][format!("signs.c:{id}")];
+        assert_eq!(f["calls"], calls, "{id}: {f}");
+        assert_eq!(f["same"], calls, "{id}: {f}");
+        assert_eq!(f["different"], 0, "{id}: {f}");
+        assert_eq!(f["fallbacks"], json!({}), "{id}: {f}");
+    }
 }
 
 const USES_H: &str = r#"#ifndef USES_H

@@ -40,6 +40,7 @@ import importlib
 import json
 import math
 import os
+import re
 import sys
 import time
 import types
@@ -53,13 +54,18 @@ REPORT = "calls-report.json"
 _OPEN, _WRITE, _CLOSE = os.open, os.write, os.close
 _REPORT_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL
 _DUMPS = json.dumps
+# A surrogate code point (`"\ud800"`), which no JSON text holds.
+_SURROGATES = re.compile("[\ud800-\udfff]").sub
 
 
 def write_report(out):
     """`out` as JSON in REPORT. O_EXCL: a file already there (made by
     anything that ran before) fails the comparison instead of being taken
-    as the report."""
-    data = memoryview((_DUMPS(out, sort_keys=True) + "\n").encode("utf-8"))
+    as the report. A surrogate in a shown value or message is written out
+    as the text `\\ud800`: Rust refuses its escape, and the whole report
+    with it (issue #135)."""
+    text = _SURROGATES(lambda m: f"\\\\u{ord(m[0]):04x}", _DUMPS(out, sort_keys=True, ensure_ascii=False))
+    data = memoryview((text + "\n").encode("utf-8"))
     fd = _OPEN(REPORT, _REPORT_FLAGS, 0o644)
     try:
         while data:
