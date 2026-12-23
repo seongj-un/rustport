@@ -145,8 +145,15 @@ pub const WRITE_ONLY_ARGS: &[(&str, &[usize])] = &[
 /// Library functions that only read what these pointer arguments point
 /// to: the address of a count handed there as it is (`memcpy(dst, &n,
 /// sizeof n)`) changes no count ([`Uses::addressed`]).
-pub const READ_ONLY_ARGS: &[(&str, &[usize])] =
-    &[("memcpy", &[1]), ("memmove", &[1]), ("memcmp", &[0, 1])];
+pub const READ_ONLY_ARGS: &[(&str, &[usize])] = &[
+    ("memcpy", &[1]),
+    ("memmove", &[1]),
+    ("memcmp", &[0, 1]),
+    ("bcopy", &[0]),
+    ("bcmp", &[0, 1]),
+    ("__builtin_memcpy", &[1]),
+    ("__builtin_memmove", &[1]),
+];
 
 /// The nodes one expression is read through.
 pub const MAX_EXPR_NODES: usize = 64;

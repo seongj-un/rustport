@@ -3039,6 +3039,12 @@ void count_filled(unsigned char *dst, size_t n, const unsigned char *head);
 void count_moved(unsigned char *dst, size_t n, size_t m);
 void count_through(unsigned char *dst, size_t n);
 void count_part(unsigned char *dst, size_t n);
+size_t frame_builtin(unsigned char *dst, size_t dst_size, const unsigned char *src, size_t src_len);
+size_t frame_builtin_move(unsigned char *dst, size_t dst_size, const unsigned char *src, size_t src_len);
+size_t frame_bcopy(unsigned char *dst, size_t dst_size, const unsigned char *src, size_t src_len);
+int same_bcmp(const unsigned char *a, size_t a_len, const unsigned char *b, size_t b_len);
+void count_bcopied(unsigned char *dst, size_t n, const unsigned char *head);
+void count_builtin(unsigned char *dst, size_t n, const unsigned char *head);
 unsigned len_hashed(const unsigned char *src, size_t src_len);
 long text_kept(const char *s);
 #endif
@@ -3047,7 +3053,9 @@ long text_kept(const char *s);
 /// A count written in front of the bytes it counts, or compared, by the
 /// library function that only reads it there; then the same call beside a
 /// change of the count, or with the count where the function writes.
-const LENS_C: &str = r#"#include <string.h>
+const LENS_C: &str = r#"#define _DEFAULT_SOURCE
+#include <string.h>
+#include <strings.h>
 #include "lens.h"
 
 static void grow(size_t *n)
@@ -3136,6 +3144,52 @@ void count_part(unsigned char *dst, size_t n)
     memset(dst, head[0], n);
 }
 
+size_t frame_builtin(unsigned char *dst, size_t dst_size, const unsigned char *src, size_t src_len)
+{
+    if (dst_size < 8 || src_len > dst_size - 8)
+        return 0;
+    __builtin_memcpy(dst, &src_len, sizeof src_len);
+    __builtin_memcpy(dst + 8, src, src_len);
+    return src_len + 8;
+}
+
+size_t frame_builtin_move(unsigned char *dst, size_t dst_size, const unsigned char *src, size_t src_len)
+{
+    if (dst_size < 8 || src_len > dst_size - 8)
+        return 0;
+    __builtin_memmove(dst + 8, src, src_len);
+    __builtin_memmove(dst, &src_len, sizeof src_len);
+    return src_len + 8;
+}
+
+size_t frame_bcopy(unsigned char *dst, size_t dst_size, const unsigned char *src, size_t src_len)
+{
+    if (dst_size < 8 || src_len > dst_size - 8)
+        return 0;
+    bcopy(&src_len, dst, sizeof src_len);
+    bcopy(src, dst + 8, src_len);
+    return src_len + 8;
+}
+
+int same_bcmp(const unsigned char *a, size_t a_len, const unsigned char *b, size_t b_len)
+{
+    if (bcmp(&a_len, &b_len, sizeof a_len) != 0)
+        return 0;
+    return bcmp(a, b, a_len) == 0 && bcmp(a, b, b_len) == 0;
+}
+
+void count_bcopied(unsigned char *dst, size_t n, const unsigned char *head)
+{
+    bcopy(head, &n, sizeof n);
+    memset(dst, 0, n);
+}
+
+void count_builtin(unsigned char *dst, size_t n, const unsigned char *head)
+{
+    __builtin_memcpy(&n, head, sizeof n);
+    memset(dst, 0, n);
+}
+
 unsigned len_hashed(const unsigned char *src, size_t src_len)
 {
     unsigned h = mix(7, (const unsigned char *)&src_len, sizeof src_len);
@@ -3175,6 +3229,11 @@ int main(void)
     count_through(big + 32, 4);
     count_part(big + 48, 4);
     printf("%d %d %d %d\n", big[2], big[21], big[35], big[51]);
+    printf("%zu %zu %zu %d\n", frame_builtin(big, 64, from, 9), frame_builtin_move(big, 64, from, 9), frame_bcopy(big, 64, from, 9),
+           same_bcmp(big, 8, from, 8));
+    count_bcopied(big + 64, 4, (const unsigned char *)&three);
+    count_builtin(big + 80, 4, (const unsigned char *)&three);
+    printf("%d %d\n", big[66], big[82]);
     return 0;
 }
 "#;
@@ -3202,8 +3261,9 @@ int own_same(const unsigned char *p, size_t n, size_t m)
 /// (`memcpy(dst, &src_len, sizeof src_len)`), moved there or compared
 /// with another is no change, so the function's sizes still count. This
 /// holds for the argument the library's `memcpy`, `memmove` and `memcmp`
-/// only read, handed `&n` as it is (through casts), and for an index
-/// (`len_kept`). It takes nothing from the shapes of issue #121's item 6:
+/// only read, for those of `bcopy` (its first), `bcmp`, `__builtin_memcpy`
+/// and `__builtin_memmove` (the second code review), handed `&n` as it is
+/// (through casts), and for an index (`len_kept`). It takes nothing from the shapes of issue #121's item 6:
 /// a change beside such a read, `&n` where the function writes, and a
 /// function of the project under one of those names still make it count
 /// nothing. So do, as before, an address inside the count, a project
@@ -3231,10 +3291,21 @@ fn a_c_count_only_read_through_its_address_still_counts() {
             ("count_moved", "매개변수 n을"),
             ("count_through", "매개변수 n을"),
             ("count_part", "매개변수 n을"),
+            ("count_bcopied", "매개변수 n을"),
+            ("count_builtin", "매개변수 n을"),
             ("len_hashed", "매개변수 src_len을"),
             ("text_kept", "char 포인터"),
         ],
-        &["frame_copy", "frame_move", "same_bytes", "len_kept"],
+        &[
+            "frame_copy",
+            "frame_move",
+            "same_bytes",
+            "len_kept",
+            "frame_builtin",
+            "frame_builtin_move",
+            "frame_bcopy",
+            "same_bcmp",
+        ],
     );
     let own = probe_sample(
         dir.path(),
