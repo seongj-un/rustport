@@ -132,8 +132,8 @@ pub fn convert_partial_with(
             "--skeleton-only에는 --record-llm과 --replay를 쓸 수 없습니다(뼈대만 쓸 때는 모델에 묻지 않습니다)",
         ));
     }
-    let selected = read_selection(partial)?;
     let lang = crate::partial::ts::suggest::project_lang(&options.project, options.lang)?;
+    let selected = read_selection(partial)?;
     if !options.skeleton_only {
         if matches!(lang, Lang::Ts | Lang::C) {
             return Err(Error::usage(
