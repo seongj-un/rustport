@@ -658,11 +658,14 @@ fn every_fixture_skeleton_passes_cargo_check() {
         "pub type Lines = IndexMap<String, Vec<f64>>;",
         "pub type Table<T> = IndexMap<String, T>;",
         "pub type Compare = Rc<dyn Fn(&str, &str) -> f64>;",
+        "pub type Marks = IndexMap<String, String>;",
         "pub fn tally(words: &[String]) -> Counts {",
         "pub fn rows(counts: &IndexMap<String, f64>, by: &Compare) -> Vec<Row> {",
     ] {
         assert!(tally.contains(expect), "{expect}\n{tally}");
     }
+    // A function with a type parameter of its own is no Rust type.
+    assert!(!tally.contains("Same"), "{tally}");
     let main = fs::read_to_string(out.join("main_ts.rs")).unwrap();
     for expect in [
         // The key of a `{ [id: number]: string }` is a property name.
@@ -670,6 +673,7 @@ fn every_fixture_skeleton_passes_cargo_check() {
         "pub fn named(id: f64, fallback: &crate::tally::Table<String>) -> String {",
         "pub struct LongestRow {\n    pub word: String,\n    pub size: f64,\n}",
         "pub fn longest(words: &[String]) -> Longest {",
+        "pub struct Boxed {\n    pub v: f64,\n    pub all: Vec<f64>,\n    pub name: String,\n}",
     ] {
         assert!(main.contains(expect), "{expect}\n{main}");
     }
