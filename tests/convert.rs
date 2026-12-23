@@ -609,6 +609,26 @@ fn every_fixture_skeleton_passes_cargo_check() {
         jobs.contains("    #[serde(rename = \"process\")]\n    pub process_: String,"),
         "{jobs}"
     );
+    // Issue #189: in a program that reads JSON into its types, those JSON
+    // can give derive `Deserialize`, which `js::json_as` needs; a class, a
+    // `Date` and what holds one do not.
+    let code = fs::read_to_string(dir.path().join("jsonreads/src/main_ts.rs")).unwrap();
+    let reads = |code: &str, name: &str| {
+        let at = code.find(&format!(" {name} {{")).expect(name);
+        let head = &code[code[..at].rfind("#[derive").expect(name)..at];
+        head.contains("serde::Deserialize")
+    };
+    for name in ["Level", "Todo", "Store", "Shape", "Page<T>"] {
+        assert!(reads(&code, name), "{name}\n{code}");
+    }
+    for name in ["Cart", "Order", "Dated"] {
+        assert!(!reads(&code, name), "{name}\n{code}");
+    }
+    for project in ["process-names/src/process_ts.rs", "types/src/shapes.rs"] {
+        let code = fs::read_to_string(dir.path().join(project)).unwrap();
+        assert!(code.contains("serde::Serialize"), "{project}\n{code}");
+        assert!(!code.contains("Deserialize"), "{project}\n{code}");
+    }
     // Constants that functions change live in thread-locals; a
     // TypeScript-private field is printed by JSON.stringify, a #field not.
     let code = fs::read_to_string(dir.path().join("shared-state/src/main_ts.rs")).unwrap();

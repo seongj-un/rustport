@@ -59,6 +59,20 @@ pub struct Program {
     /// (issue #57). The slot whose source holds such a line must call one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub regex_helper_calls: Vec<SourceLine>,
+    /// TypeScript, in a program that uses `JSON.parse`: where a value whose
+    /// type the checker does not know (`any`, `unknown`) gets a declared
+    /// one (`JSON.parse(text) as Todo[]`), with that type (issue #189).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub json_reads: Vec<JsonRead>,
+}
+
+/// A value of unknown type that gets a declared type ([`Program::json_reads`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JsonRead {
+    pub file: String,
+    pub line: u32,
+    pub ty: Type,
 }
 
 /// A line of a source file.

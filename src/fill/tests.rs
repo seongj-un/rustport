@@ -152,6 +152,32 @@ fn the_system_prompt_has_the_include_rule_and_no_code() {
     }
 }
 
+/// Issue #189: only a program where a JSON.parse result becomes one of its
+/// object types gets the line on `js::json_as`; the runtime's outline never
+/// names it, so every other prompt stays as it was.
+#[test]
+fn typescript_prompts_name_the_json_reader_only_where_json_gets_a_type() {
+    use crate::skeleton::{self, Filled};
+    let sources = std::collections::BTreeMap::new();
+    let first_prompt = |fixture: &str| {
+        let path = format!("tests/fixtures/ts/{fixture}/ir.json");
+        let ir =
+            std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(path))
+                .unwrap();
+        let s = skeleton::generate(&crate::ir::Program::from_json(&ir).unwrap(), fixture);
+        let slot = &s.slots[0];
+        prompt::fill(&s, &Filled::default(), &slot.module, &sources, &[slot], &[])
+    };
+    let with = first_prompt("jsonreads");
+    let shown = with.lines().filter(|l| l.contains("js::json_as::<T>"));
+    assert_eq!(shown.count(), 1, "{with}");
+    // `flow` calls `JSON.parse` and gives the result no type.
+    for fixture in ["flow", "types"] {
+        assert!(!first_prompt(fixture).contains("json_as"), "{fixture}");
+    }
+    assert!(!prompt::runtime_outline("", "").contains("json_as"));
+}
+
 /// The number-keyed Map lookup over the TypeScript a prompt shows (issue
 /// #99), n = 2000 and 4000 functions of near misses (`Map  <  numbers`,
 /// `Map<string`) and one hit at the end: 4000 within four times 2000 plus a

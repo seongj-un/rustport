@@ -2367,6 +2367,74 @@ for (const { node, name, runs, locale } of localUses) {
   }
 }
 
+// ------------------------------------------ JSON.parse results with a type
+
+/** Whether no object type of the program can be in `ty`: text, numbers,
+ * unknown values, and arrays and records of those. */
+function holdsNoObject(ty) {
+  switch (ty.kind) {
+    case "string": case "number": case "boolean": case "literal": case "null": case "undefined": case "void":
+    case "any": case "unknown":
+      return true;
+    case "array": return holdsNoObject(ty.element);
+    case "record": return holdsNoObject(ty.value);
+    case "tuple": return ty.elements.every(holdsNoObject);
+    case "union": return ty.types.every(holdsNoObject);
+    default: return false;
+  }
+}
+
+/** Where a value whose type the checker does not know gets a declared one:
+ * `raw as Todo[]`, `const rows: Row[] = JSON.parse(text)`, `return
+ * JSON.parse(text)` in a function that declares its result, an argument, a
+ * type guard (`x is Row`), a typed callback called on such a value. Only
+ * for a program that uses `JSON.parse`, and only types that may hold an
+ * object (issue #189). The value itself is not followed to the
+ * `JSON.parse`: any other unknown value counts too, which only shows the
+ * model a rule it does not need. */
+function jsonReads() {
+  const sources = files.map((file) => program.getSourceFile(path.join(root, file)));
+  if (!sources.some((sf) => sf.text.includes("JSON"))) return [];
+  const found = new Map();
+  const converted = new Map();
+  let parses = false;
+  const unknown = ts.TypeFlags.Any | ts.TypeFlags.Unknown;
+  const has = (node, flags) => (checker.getTypeAtLocation(node).flags & flags) !== 0;
+  const add = (node, ty) => {
+    if (holdsNoObject(ty)) return;
+    const read = { file: relOf(node.getSourceFile()), line: spanOf(node).line, ty };
+    found.set(JSON.stringify(read), read);
+  };
+  const visit = (node) => {
+    if (ts.isPropertyAccessExpression(node) && node.name.text === "parse" && ts.isIdentifier(node.expression)
+      && node.expression.text === "JSON") parses = true;
+    if (ts.isAsExpression(node) && !ts.isConstTypeReference(node.type)) {
+      if (has(node.expression, unknown)) add(node, convertNode(node.type));
+    } else if (ts.isTypePredicateNode(node) && node.type && ts.isIdentifier(node.parameterName)) {
+      if (has(node.parameterName, unknown)) add(node, convertNode(node.type));
+    } else if (ts.isCallExpression(node) && has(node.expression, ts.TypeFlags.Any)) {
+      for (const arg of node.arguments) {
+        if (!ts.isArrowFunction(arg) && !ts.isFunctionExpression(arg)) continue;
+        for (const param of arg.parameters) if (param.type) add(param, convertNode(param.type));
+      }
+    }
+    if (ts.isExpression(node) && has(node, ts.TypeFlags.Any)) {
+      const type = checker.getContextualType(node);
+      if (type && (type.flags & unknown) === 0) {
+        if (!converted.has(type)) converted.set(type, convert(type));
+        const ty = converted.get(type);
+        // A generic function called with the value takes anything.
+        const passed = ts.isCallOrNewExpression(node.parent) && node.parent.expression !== node;
+        if (!(passed && ty.kind === "type_param")) add(node, ty);
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  for (const sf of sources) visit(sf);
+  return parses ? [...found.values()] : [];
+}
+const reads = jsonReads();
+
 unsupported.sort((a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : a.line - b.line || a.column - b.column));
 const out = {
   schema_version: SCHEMA_VERSION,
@@ -2375,5 +2443,6 @@ const out = {
   modules,
   unsupported,
   ...(notes.length > 0 ? { notes } : {}),
+  ...(reads.length > 0 ? { json_reads: reads } : {}),
 };
 process.stdout.write(JSON.stringify(out) + "\n");

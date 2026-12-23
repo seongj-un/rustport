@@ -355,20 +355,7 @@ fn write_json(out: &mut String, value: &serde_json::Value, indent: usize, level:
                 return;
             }
             out.push('{');
-            // JavaScript prints array-index keys first, ascending (by
-            // reference: cloning the map would copy the whole subtree at
-            // every level).
-            let mut entries: Vec<(&String, &Value)> = map.iter().collect();
-            if entries.iter().any(|(k, _)| is_array_index(k)) {
-                entries.sort_by_key(|(k, _)| {
-                    if is_array_index(k) {
-                        (0, k.parse::<u64>().unwrap_or(0))
-                    } else {
-                        (1, 0)
-                    }
-                });
-            }
-            for (i, (key, item)) in entries.into_iter().enumerate() {
+            for (i, (key, item)) in js_entries(map).into_iter().enumerate() {
                 if i > 0 {
                     out.push(',');
                 }
@@ -383,6 +370,73 @@ fn write_json(out: &mut String, value: &serde_json::Value, indent: usize, level:
             newline(out, level);
             out.push('}');
         }
+    }
+}
+
+/// The entries of `map` in the order JavaScript prints them: array indexes
+/// first, ascending, then the rest (by reference: cloning the map would
+/// copy the whole subtree at every level).
+fn js_entries(
+    map: &serde_json::Map<String, serde_json::Value>,
+) -> Vec<(&String, &serde_json::Value)> {
+    let mut entries: Vec<_> = map.iter().collect();
+    if entries.iter().any(|(k, _)| is_array_index(k)) {
+        entries.sort_by_key(|(k, _)| {
+            if is_array_index(k) {
+                (0, k.parse::<u64>().unwrap_or(0))
+            } else {
+                (1, 0)
+            }
+        });
+    }
+    entries
+}
+
+/// `value as T` for a value `JSON.parse` gave. JavaScript keeps the object
+/// as it was read; a Rust type holds only what it declares. So the typed
+/// value is written back as JSON and compared with `value`: when they
+/// differ (a key `T` does not have, another key order, a missing field, a
+/// value of another type), the program ends here with a message that says
+/// where, before it can lose the data or make a value up.
+pub fn json_as<T: serde::de::DeserializeOwned + serde::Serialize>(value: serde_json::Value) -> T {
+    let typed = T::deserialize(&value).unwrap_or_else(|e| {
+        panic!("a JSON value does not fit its declared type (outside rustport v1): {e}")
+    });
+    let back = serde_json::to_value(&typed).expect("the value converts to JSON");
+    if let Some(at) = json_difference(&value, &back) {
+        panic!(
+            "a JSON value does not fit its declared type (outside rustport v1): ${at} would not be written back as it was read"
+        );
+    }
+    typed
+}
+
+/// Where `read` and `back` first differ as JSON text, as a path
+/// (`[0].note`), or `None`.
+fn json_difference(read: &serde_json::Value, back: &serde_json::Value) -> Option<String> {
+    use serde_json::Value;
+    match (read, back) {
+        // A number of the text may be an integer; a typed one is a double.
+        (Value::Number(a), Value::Number(b)) if a.as_f64() == b.as_f64() => None,
+        (Value::Array(a), Value::Array(b)) if a.len() == b.len() => a
+            .iter()
+            .zip(b)
+            .enumerate()
+            .find_map(|(i, (a, b))| json_difference(a, b).map(|at| format!("[{i}]{at}"))),
+        (Value::Object(a), Value::Object(b)) => {
+            let (a, b) = (js_entries(a), js_entries(b));
+            for (i, (key, item)) in a.iter().enumerate() {
+                let Some((other, back)) = b.get(i).filter(|(other, _)| other == key) else {
+                    return Some(format!(".{key}"));
+                };
+                if let Some(at) = json_difference(item, back) {
+                    return Some(format!(".{other}{at}"));
+                }
+            }
+            b.get(a.len()).map(|(key, _)| format!(".{key}"))
+        }
+        (a, b) if a == b => None,
+        _ => Some(String::new()),
     }
 }
 
@@ -1352,6 +1406,141 @@ pub fn exists(path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    struct Todo {
+        id: f64,
+        title: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        due: Option<String>,
+        #[serde(rename = "nextId")]
+        next_id: Option<f64>,
+    }
+
+    #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    #[serde(tag = "kind")]
+    enum Shape {
+        #[serde(rename = "circle")]
+        Circle { r: f64 },
+        #[serde(rename = "dot")]
+        Dot,
+    }
+
+    type ById = indexmap::IndexMap<String, f64>;
+
+    /// The message `json_as` ends the program with, or the value printed.
+    fn read_as<T: serde::de::DeserializeOwned + serde::Serialize>(text: &str) -> String {
+        let value = json_parse(text).unwrap();
+        match std::panic::catch_unwind(|| json_stringify(&json_as::<T>(value), 0)) {
+            Ok(printed) => printed,
+            Err(message) => message.downcast_ref::<String>().unwrap().clone(),
+        }
+    }
+
+    /// Issue #189: a typed value is given only when it is written back as it
+    /// was read.
+    #[test]
+    fn json_as_keeps_every_value_it_gives() {
+        assert_eq!(
+            json_as::<Vec<Todo>>(
+                json_parse(r#"[{"id":1,"title":"a","due":"x","nextId":null}]"#).unwrap()
+            ),
+            [Todo {
+                id: 1.0,
+                title: "a".into(),
+                due: Some("x".into()),
+                next_id: None
+            }]
+        );
+        for text in [
+            r#"[]"#,
+            r#"[{"id":1.5,"title":"","nextId":2}]"#,
+            r#"[{"id":-1e-7,"title":"사과","due":"","nextId":null}]"#,
+        ] {
+            assert_eq!(read_as::<Vec<Todo>>(text), text);
+        }
+        // Numbers a double rounds, `-0` and white space print as in Node.
+        assert_eq!(
+            read_as::<Vec<f64>>("[ 9007199254740993, -0, 1E3, 9223372036854775807 ]"),
+            "[9007199254740992,0,1000,9223372036854776000]"
+        );
+        for text in [r#"{"kind":"circle","r":2}"#, r#"{"kind":"dot"}"#] {
+            assert_eq!(read_as::<Shape>(text), text);
+        }
+        // Integer keys come first in JavaScript, in the text or not.
+        assert_eq!(
+            read_as::<ById>(r#"{"b":4,"10":1,"2":3,"01":5}"#),
+            r#"{"2":3,"10":1,"b":4,"01":5}"#
+        );
+        let any = r#"{"b":1,"a":[null,{"z":true}]}"#;
+        assert_eq!(read_as::<serde_json::Value>(any), any);
+    }
+
+    #[test]
+    fn json_as_stops_where_the_type_cannot_hold_what_was_read() {
+        let differs = |at: &str| {
+            format!(
+                "a JSON value does not fit its declared type (outside rustport v1): {at} would not be written back as it was read"
+            )
+        };
+        for (text, at) in [
+            // A key the type does not declare: at the end, in the middle.
+            (
+                r#"[{"id":1,"title":"a","nextId":null,"note":"keep"}]"#,
+                "$[0].note",
+            ),
+            (
+                r#"[{"id":1,"note":"keep","title":"a","nextId":null}]"#,
+                "$[0].note",
+            ),
+            // Another key order.
+            (r#"[{"title":"a","id":1,"nextId":null}]"#, "$[0].title"),
+            // A key the type prints although the text has none, and `null`
+            // where the type leaves the key out.
+            (r#"[{"id":1,"title":"a"}]"#, "$[0].nextId"),
+            (
+                r#"[{"id":1,"title":"a","due":null,"nextId":null}]"#,
+                "$[0].due",
+            ),
+        ] {
+            assert_eq!(read_as::<Vec<Todo>>(text), differs(at), "{text}");
+        }
+        assert_eq!(
+            read_as::<Shape>(r#"{"r":2,"kind":"circle"}"#),
+            differs("$.r")
+        );
+        assert_eq!(read_as::<Shape>(r#"{"kind":"dot","r":2}"#), differs("$.r"));
+        // A missing field, a value of another type, an unknown variant.
+        for (message, want) in [
+            (
+                read_as::<Vec<Todo>>(r#"[{"id":1}]"#),
+                "missing field `title`",
+            ),
+            (
+                read_as::<Vec<Todo>>(r#"[{"id":"1","title":"a"}]"#),
+                "invalid type: string \"1\", expected f64",
+            ),
+            (
+                read_as::<Vec<Todo>>(r#"{"todos":[]}"#),
+                "invalid type: map, expected a sequence",
+            ),
+            (
+                read_as::<Vec<f64>>("[1e400]"),
+                "invalid type: null, expected f64",
+            ),
+            (
+                read_as::<Shape>(r#"{"kind":"box"}"#),
+                "unknown variant `box`, expected `circle` or `dot`",
+            ),
+        ] {
+            assert_eq!(
+                message,
+                format!(
+                    "a JSON value does not fit its declared type (outside rustport v1): {want}"
+                )
+            );
+        }
+    }
 
     /// Number keys compare as `Map`'s SameValueZero and keep insertion
     /// order: `-0` is `+0`, `NaN` is one key, integers past 2^53 stay

@@ -544,6 +544,21 @@ fn outline_items(items: &[syn::Item], module: &str, out: &mut String) {
 /// recordings are keyed by the prompt.
 const RUNTIME_JS_ON_USE: &[&str] = &["NumKey"];
 
+/// The runtime function only a program that reads JSON into its own types
+/// needs: [`JSON_AS`] names it there, the outline never does.
+const RUNTIME_JS_UNLISTED: &[&str] = &["json_as"];
+
+/// The rule for a program where a `JSON.parse` result becomes one of its
+/// object types (issue #189): the one line its prompts have more than
+/// others.
+pub const JSON_AS: &str = "Where the original gives a JSON.parse result (or a part of one) one of the \
+crate's types that derive serde::Deserialize (`JSON.parse(text) as T`, a declared variable, result or \
+parameter), write js::json_as::<T>(value), so `JSON.parse(text) as T` is js::json_as::<T>(js::json_parse(&text)?): \
+`pub fn json_as<T: serde::de::DeserializeOwned + serde::Serialize>(value: serde_json::Value) -> T`. \
+JavaScript keeps keys T does not declare, their order and values of other types, and a struct cannot: \
+json_as ends the program with a message when writing the value back would not give what was read. So \
+never convert the fields of such a value by hand, and never write a default the original does not have.\n\n";
+
 /// A `Map` (or `ReadonlyMap`) with `number` keys written in TypeScript
 /// (`new Map<number, T>()`, `let m: Map<number, T>`): a function that keeps
 /// one only in its body has no `js::NumKey` in the crate's outline, yet its
@@ -583,6 +598,9 @@ pub fn runtime_outline(crate_outline: &str, ts_shown: &str) -> String {
     let mut out = String::new();
     for item in &file.items {
         match item {
+            syn::Item::Fn(f) if RUNTIME_JS_UNLISTED.contains(&f.sig.ident.to_string().as_str()) => {
+                continue;
+            }
             syn::Item::Struct(s) if hidden(&s.ident.to_string()) => continue,
             syn::Item::Impl(imp) if hidden(&squash(&imp.self_ty.to_token_stream().to_string())) => {
                 continue;
@@ -764,6 +782,9 @@ fn push_context(out: &mut String, skeleton: &Skeleton, filled: &Filled, ts_shown
     out.push_str("```\n\nThe runtime module `crate::js` (src/js.rs), imported in every module as `js`:\n\n```rust\n");
     out.push_str(&runtime_outline(&outline, ts_shown));
     out.push_str("```\n\n");
+    if skeleton.reads_json {
+        out.push_str(JSON_AS);
+    }
 }
 
 fn push_source(out: &mut String, words: &Words, file: &str, source: &str) {

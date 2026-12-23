@@ -80,6 +80,7 @@ pub fn prune(
     pruned
         .regex_helper_calls
         .retain(|l| keep.contains_key(&l.file));
+    pruned.json_reads.retain(|r| keep.contains_key(&r.file));
     pruned.entry = None;
     pruned
 }

@@ -45,6 +45,51 @@ fn function<'a>(
     }
 }
 
+/// Issue #189 (`tests/fixtures/ts/jsonreads`): the lines where a value of
+/// unknown type gets a declared one, in a program that uses `JSON.parse`,
+/// each with the type; the comment at the end of a line says so.
+#[test]
+fn json_reads_match_their_snapshot() {
+    let program = check_snapshot("jsonreads");
+    assert!(program.unsupported.is_empty(), "{:?}", program.unsupported);
+    let source = fs::read_to_string(fixture("jsonreads").join("src/main.ts")).unwrap();
+    let want: Vec<u32> = (1..)
+        .zip(source.lines())
+        .filter(|(_, l)| l.contains(" // read"))
+        .map(|(n, _)| n)
+        .collect();
+    assert_eq!(want.len(), 14, "{want:?}");
+    let mut got: Vec<u32> = program.json_reads.iter().map(|r| r.line).collect();
+    got.dedup();
+    assert_eq!(got, want);
+    let ty = |line: &str| {
+        let at = source.lines().position(|l| l.contains(line)).unwrap() as u32 + 1;
+        let read = program.json_reads.iter().find(|r| r.line == at).unwrap();
+        serde_json::to_value(&read.ty).unwrap()
+    };
+    let todo = serde_json::json!({"kind": "named", "name": "Todo", "file": "main.ts", "args": []});
+    assert_eq!(
+        ty("as Todo[]"),
+        serde_json::json!({"kind": "array", "element": todo})
+    );
+    assert_eq!(ty("x is Todo"), todo);
+    assert_eq!(
+        ty("as T;"),
+        serde_json::json!({"kind": "type_param", "name": "T"})
+    );
+
+    // The same casts without `JSON.parse` are not reads of JSON.
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir(&src).unwrap();
+    fs::write(
+        src.join("main.ts"),
+        "interface Todo { id: number }\nconst raw: unknown = { id: 1 };\nconsole.log(JSON.stringify(raw as Todo));\n",
+    )
+    .unwrap();
+    assert!(extract_ts(&src).unwrap().json_reads.is_empty());
+}
+
 #[test]
 fn types_match_their_snapshot() {
     let program = check_snapshot("types");

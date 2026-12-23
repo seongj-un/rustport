@@ -14,6 +14,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll, Waker};
 
+use super::json_reads::JsonTypes;
 use super::names;
 use crate::ir::{self, Item, Program, Type};
 use crate::text::escape_controls;
@@ -227,6 +228,9 @@ pub struct Types<'p> {
     alias_ends: BTreeMap<(&'p str, &'p str), AliasEnd<'p>>,
     /// The program is Python (`py::` runtime types, `int` as `i64`).
     pub python: bool,
+    /// A `JSON.parse` result becomes one of the program's types: which of
+    /// them derive `Deserialize` (issue #189).
+    pub(super) json: Option<JsonTypes<'p>>,
     /// TypeScript file to Rust module.
     pub modules: BTreeMap<String, String>,
     /// (file, TypeScript name) of every interface, class and type alias.
@@ -366,6 +370,7 @@ impl<'p> Types<'p> {
             items,
             alias_ends: BTreeMap::new(),
             python: program.lang == "python",
+            json: JsonTypes::of(program),
             modules,
             declared: BTreeMap::new(),
             decls: BTreeMap::new(),
@@ -734,7 +739,8 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
         let path = format!("{rust_name}{generics}");
         // A union of string literals is an enum.
         if let Some(values) = string_literals(&alias.ty) {
-            let code = literal_enum_code(rust_name, &values, self.python);
+            let reads = self.t().json.is_some();
+            let code = literal_enum_code(rust_name, &values, self.python, reads);
             self.push_decl(module, code);
             return (
                 DeclKind::LiteralEnum(values),
@@ -1021,11 +1027,19 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
         file: &str,
     ) -> Result<RTy, String> {
         let generics = Self::generics(type_params);
+        let reads = self.json_gives(&fields);
         let fields = self.fields_code(&fields, file, module, rust_name).await?;
         let plain = fields.iter().all(|f| f.ty.is_plain());
         self.push_decl(
             module,
-            struct_code(rust_name, &generics, &fields, plain, self.python, false),
+            struct_code(
+                rust_name,
+                &generics,
+                &fields,
+                (plain, reads),
+                self.python,
+                false,
+            ),
         );
         Ok(RTy::Named {
             path: format!("{rust_name}{generics}"),
@@ -1060,6 +1074,7 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
         let plain = variants
             .iter()
             .all(|(_, _, fs)| fs.iter().all(|f| f.ty.is_plain()));
+        let reads = members.iter().all(|(_, fields)| self.json_gives(fields));
         // The tag's type: a declared string-literal enum with exactly these
         // values, else a string.
         let tag_enum = self.literal_enum_with(&all_values, module);
@@ -1068,7 +1083,7 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
             generics,
             &tag,
             &variants,
-            plain,
+            (plain, reads),
             tag_enum.as_deref(),
         );
         self.push_decl(module, code);
@@ -1079,6 +1094,15 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
             hashable: false,
             class: false,
         })
+    }
+
+    /// Whether a struct with these fields derives `Deserialize`: the
+    /// program reads JSON into its types, and JSON can give each field.
+    fn json_gives(&self, fields: &[FlatField]) -> bool {
+        self.t()
+            .json
+            .as_ref()
+            .is_some_and(|json| fields.iter().all(|f| json.holds(f.ty)))
     }
 
     /// The path of a declared string-literal enum with exactly `values`.
@@ -1235,7 +1259,7 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
                 rust_name,
                 &generics,
                 &fields,
-                plain,
+                (plain, false),
                 self.python,
                 class.named_tuple,
             ),
@@ -1831,14 +1855,17 @@ fn rust_string(s: &str) -> String {
     format!("{s:?}")
 }
 
-fn literal_enum_code(name: &str, values: &[String], python: bool) -> String {
+fn literal_enum_code(name: &str, values: &[String], python: bool, reads: bool) -> String {
     let mut variants: Vec<String> = Vec::new();
     for v in values {
         let variant = names::unique(names::pascal(v), |n| variants.iter().any(|x| x == n));
         variants.push(variant);
     }
     let mut code = String::new();
-    code.push_str("#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]\n");
+    code.push_str(&format!(
+        "#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize{})]\n",
+        if reads { ", serde::Deserialize" } else { "" }
+    ));
     code.push_str(&format!("pub enum {name} {{\n"));
     for (variant, value) in variants.iter().zip(values) {
         code.push_str(&format!(
@@ -2003,11 +2030,14 @@ fn enum_code(name: &str, e: &ir::EnumDecl, variants: &[String]) -> String {
     code
 }
 
-fn derives(plain: bool) -> &'static str {
-    if plain {
-        "#[derive(Debug, Clone, PartialEq, serde::Serialize)]\n"
-    } else {
-        "#[derive(Clone)]\n"
+/// `reads`: `js::json_as` makes the type from JSON too (issue #189).
+fn derives(plain: bool, reads: bool) -> &'static str {
+    match (plain, reads) {
+        (true, true) => {
+            "#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]\n"
+        }
+        (true, false) => "#[derive(Debug, Clone, PartialEq, serde::Serialize)]\n",
+        (false, _) => "#[derive(Clone)]\n",
     }
 }
 
@@ -2046,7 +2076,7 @@ fn struct_code(
     name: &str,
     generics: &str,
     fields: &[FieldCode],
-    plain: bool,
+    (plain, reads): (bool, bool),
     python: bool,
     sequence: bool,
 ) -> String {
@@ -2054,7 +2084,7 @@ fn struct_code(
     let mut code = String::from(if sequence {
         "#[derive(Debug, Clone, PartialEq)]\n"
     } else {
-        derives(plain)
+        derives(plain, reads)
     });
     if fields.is_empty() {
         code.push_str(&format!("pub struct {name}{generics} {{}}\n"));
@@ -2091,10 +2121,10 @@ fn tagged_code(
     generics: &str,
     tag: &str,
     variants: &[(String, String, Vec<FieldCode>)],
-    plain: bool,
+    (plain, reads): (bool, bool),
     tag_enum: Option<&str>,
 ) -> String {
-    let mut code = String::from(derives(plain));
+    let mut code = String::from(derives(plain, reads));
     if plain {
         code.push_str(&format!("#[serde(tag = {})]\n", rust_string(tag)));
     }
