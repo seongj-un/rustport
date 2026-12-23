@@ -1466,8 +1466,7 @@ fn a_c_function_that_scans_text_stays_where_errno_is_read() {
     let program = rustport::frontend_c::extract_c(&sample.join("src"), None).unwrap();
     assert_eq!(program.library_calls, ["sscanf"]);
     let core = |function: &str| {
-        let keep =
-            BTreeMap::from([("pair.c".to_string(), BTreeSet::from([function.to_string()]))]);
+        let keep = BTreeMap::from([("pair.c".to_string(), BTreeSet::from([function.to_string()]))]);
         rustport::partial::core_crate::prune(&program, &keep, &BTreeSet::new()).library_calls
     };
     assert_eq!(core("pair"), ["sscanf"]);
