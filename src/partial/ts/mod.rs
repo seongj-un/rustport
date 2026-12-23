@@ -21,7 +21,7 @@ use crate::error::Error;
 use crate::frontend;
 use crate::fsutil;
 use crate::partial::bind_py::CORE_LIB;
-use crate::partial::{Facts, PLAN_FILE};
+use crate::partial::{Facts, PLAN_FILE, rust_ident};
 use crate::text::{escape_controls, show_path};
 
 use shape::{Pass, Shape};
@@ -117,12 +117,6 @@ pub struct TsParam {
     pub pass: Pass,
 }
 
-fn ident(s: &str) -> bool {
-    !s.is_empty()
-        && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-        && !s.starts_with(|c: char| c.is_ascii_digit())
-}
-
 /// A JavaScript identifier the linking code may write (ASCII, as the
 /// frontend's names are).
 fn js_ident(s: &str) -> bool {
@@ -146,7 +140,7 @@ pub fn ts_file(file: &str) -> bool {
 /// Whether `rust` is a path into the core crate (`partial_core::m::Name`).
 fn core_path(rust: &str) -> bool {
     rust.strip_prefix(&format!("{CORE_LIB}::"))
-        .is_some_and(|rest| rest.split("::").count() == 2 && rest.split("::").all(ident))
+        .is_some_and(|rest| rest.split("::").count() == 2 && rest.split("::").all(rust_ident))
 }
 
 /// The shape names only identifiers the rules write and paths into the
@@ -167,7 +161,7 @@ fn shape_ok(shape: &Shape, depth: usize) -> bool {
             js_ident(ts)
                 && core_path(rust)
                 && fields.iter().all(|f| {
-                    ident(&f.rust)
+                    rust_ident(&f.rust)
                         && !f.ts.chars().any(char::is_control)
                         && f.ts.len() <= 200
                         && (!f.optional
