@@ -213,8 +213,13 @@ pub fn build_original(
         .with_log(tail_lines(&log, BUILD_LOG_LINES)));
     }
     let argv = sample::expand(&sample.run, &src, Some(&bin));
+    let mut jail = original_jail(isolation, &argv, &src, Some(&bin_dir), None);
+    // An interpreter or another tool that `run` starts keeps its own name.
+    if sample.run.first().is_some_and(|word| word == "{bin}") {
+        jail = jail.named(&sample.name);
+    }
     Ok(Original {
-        jail: original_jail(isolation, &argv, &src, Some(&bin_dir), None),
+        jail,
         argv,
         _build: Some(dir),
     })
@@ -228,6 +233,15 @@ pub struct RustBinary {
     _copy: TempDir,
     _target: Option<TempDir>,
     _lock: Option<File>,
+}
+
+impl RustBinary {
+    /// Its cases run with `name` as `argv[0]`, as the original's do
+    /// ([`Jail::named`]).
+    pub fn named(mut self, name: &str) -> RustBinary {
+        self.jail = self.jail.named(name);
+        self
+    }
 }
 
 fn check_crate_dir(dir: &Path) -> Result<(), Error> {
@@ -1232,10 +1246,12 @@ pub fn compare(options: &CompareOptions) -> Result<bool, Error> {
         &sample.rust_bin,
         isolation,
     );
-    let rust = built.map_err(|failure| {
-        failure.error.print();
-        failure.reason
-    });
+    let rust = built
+        .map(|binary| binary.named(&sample.name))
+        .map_err(|failure| {
+            failure.error.print();
+            failure.reason
+        });
     let mut reports = Vec::with_capacity(sample.cases.len());
     for case in &sample.cases {
         let report = compare_case(case, &original, rust.as_ref().map_err(|r| *r));

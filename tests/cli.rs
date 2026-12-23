@@ -207,6 +207,62 @@ fn record_writes_expected_results_of_the_original() {
     assert!(text.contains("stdout: 2번째 줄부터 다릅니다"), "{text}");
 }
 
+/// Issue #190: a C program that prints `argv[0]` in its usage. Both sides
+/// run under the sample's name, whatever the binary is called, so the case
+/// is recorded and compared with its stderr; a tool that `run` starts
+/// itself keeps its own name.
+#[test]
+fn a_usage_with_the_program_name_is_recorded_and_compared() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sample = tmp.path().join("named");
+    let toml = |run: &str| {
+        format!(
+            "name = \"wc-lite\"\nlang = \"c\"\ndescription = \"test sample\"\n\n[original]\nbuild = [\"cc\", \"-o\", \"{{bin}}\", \"{{src}}/main.c\"]\nrun = {run}\n\n[rust]\nbin = \"mini\"\n"
+        )
+    };
+    write(&sample.join("sample.toml"), &toml("[\"{bin}\"]"));
+    write(
+        &sample.join("src/main.c"),
+        "#include <stdio.h>\nint main(int argc, char **argv) {\n  if (argc < 2) { fprintf(stderr, \"usage: %s <file>\\n\", argv[0]); return 2; }\n  printf(\"%s: %s\\n\", argv[0], argv[1]);\n  return 0;\n}\n",
+    );
+    write(&sample.join("cases/usage/case.toml"), "args = []\n");
+    write(&sample.join("cases/file/case.toml"), "args = [\"a.txt\"]\n");
+    record_ok(&sample);
+    let expected = |case: &str, file: &str| {
+        fs::read_to_string(sample.join("cases").join(case).join("expected").join(file)).unwrap()
+    };
+    assert_eq!(expected("usage", "stderr"), "usage: wc-lite <file>\n");
+    assert_eq!(expected("usage", "exit_code"), "2\n");
+    assert_eq!(expected("file", "stdout"), "wc-lite: a.txt\n");
+
+    let krate = |dir: &str, name: &str| {
+        mini_crate(
+            tmp.path(),
+            dir,
+            &format!(
+                "fn main() {{\n    let argv: Vec<String> = std::env::args().collect();\n    if argv.len() < 2 {{\n        eprintln!(\"usage: {{}} <file>\", {name});\n        std::process::exit(2);\n    }}\n    println!(\"{{}}: {{}}\", {name}, argv[1]);\n}}\n"
+            ),
+        )
+    };
+    let out = compare_json(&sample, &krate("good", "argv[0]"));
+    assert_eq!(out.status.code(), Some(0), "{}", stdout_text(&out));
+    // stderr is still compared: another name is a difference.
+    let report = parse_report(&compare_json(&sample, &krate("bad", "\"mini\"")));
+    assert_eq!(report["summary"]["passed"], 0, "{report}");
+
+    write(
+        &sample.join("sample.toml"),
+        &toml("[\"sh\", \"-c\", \"echo $0; exec {bin}\"]"),
+    );
+    fs::remove_dir_all(sample.join("cases/file")).unwrap();
+    write(
+        &sample.join("cases/usage/case.toml"),
+        "args = []\nstderr = \"ignore\"\n",
+    );
+    record_ok(&sample);
+    assert_eq!(expected("usage", "stdout"), "sh\n");
+}
+
 #[test]
 fn record_warns_when_the_sandbox_may_have_shaped_the_original() {
     let tmp = tempfile::tempdir().unwrap();

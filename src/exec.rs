@@ -10,7 +10,7 @@
 //! [`Spec::confine`] `None` (`docs/sandbox.md`).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -75,11 +75,13 @@ pub struct Spec {
 }
 
 /// How the programs of one command run: confined with a Landlock ABI, or
-/// not, and what they may read besides the system folders.
+/// not, what they may read besides the system folders, and the name a
+/// built program sees as its own.
 #[derive(Debug, Clone)]
 pub struct Jail {
     abi: Option<u32>,
     policy: Policy,
+    name: Option<String>,
 }
 
 impl Jail {
@@ -92,7 +94,17 @@ impl Jail {
                 Isolation::Off => None,
             },
             policy,
+            name: None,
         }
+    }
+
+    /// The cases' programs get `name` as `argv[0]` instead of the path they
+    /// are started by (issue #190): a built program lies in a temporary or
+    /// target folder, so a usage line that prints its path would differ with
+    /// every command and between the original and the conversion.
+    pub fn named(mut self, name: &str) -> Jail {
+        self.name = Some(name.to_string());
+        self
     }
 
     /// No confinement (resource limits still apply).
@@ -100,6 +112,7 @@ impl Jail {
         Jail {
             abi: None,
             policy: Policy::default(),
+            name: None,
         }
     }
 
@@ -350,6 +363,12 @@ fn wait_exit_unreaped(pid: i32) {
 /// child subreaper) once their parent ends, and are killed and reaped when
 /// the child exits.
 pub fn run(spec: &Spec) -> Result<Output, RunError> {
+    run_named(spec, None)
+}
+
+/// [`run`] with `name` as the program's `argv[0]`; the program started is
+/// still the one `spec` names.
+fn run_named(spec: &Spec, name: Option<&OsStr>) -> Result<Output, RunError> {
     let Some((program, args)) = spec.argv.split_first() else {
         return Err(RunError::Spawn {
             program: String::new(),
@@ -365,6 +384,9 @@ pub fn run(spec: &Spec) -> Result<Output, RunError> {
         .current_dir(&spec.cwd)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if let Some(name) = name {
+        command.arg0(name);
+    }
     match &spec.env {
         Env::Clean(vars) => {
             command.env_clear().envs(vars.iter().cloned());
@@ -670,8 +692,9 @@ impl std::error::Error for CaseError {}
 /// `docs/samples.md`: a fresh work folder holding a copy of `input/` as the
 /// working directory, a separate empty `HOME` and `TMPDIR`, the clean
 /// environment, the case's stdin and time limit, the case resource limits,
-/// and `jail`'s confinement with write access to those folders only. Returns
-/// what the run produced and how long it took. The temporary folders are
+/// and `jail`'s confinement with write access to those folders only, under
+/// the name `jail` gives the program ([`Jail::named`]). Returns what the run
+/// produced and how long it took. The temporary folders are
 /// removed before returning.
 pub fn run_case(
     argv: &[OsString],
@@ -795,7 +818,7 @@ fn run_case_in(
         limits: Some(limits),
         confine,
     };
-    let output = run(&spec).map_err(CaseError::Run)?;
+    let output = run_named(&spec, jail.name.as_deref().map(OsStr::new)).map_err(CaseError::Run)?;
 
     let after = fsutil::read_tree(&work, TREE_LIMITS).map_err(CaseError::Workdir)?;
     let deleted: BTreeSet<String> = inputs
@@ -931,6 +954,22 @@ mod tests {
             run_case(&argv, &case, &Jail::open()),
             Err(CaseError::Setup(_))
         ));
+    }
+
+    /// Issue #190: a named program is started from its path and sees the
+    /// name as `argv[0]`, one without a name sees the path.
+    #[test]
+    fn a_case_sees_the_name_its_jail_gives_the_program() {
+        let dir = tempfile::tempdir().unwrap();
+        let argv: Vec<OsString> = vec!["/bin/sh".into(), "-c".into(), "echo \"$0\"".into()];
+        for (jail, seen) in [
+            (Jail::open(), "/bin/sh\n"),
+            (Jail::open().named("word-stat"), "word-stat\n"),
+        ] {
+            let (observed, _) = run_case(&argv, &case(dir.path(), &[]), &jail).unwrap();
+            assert_eq!(String::from_utf8_lossy(&observed.stdout), seen);
+            assert_eq!(observed.exit, "0");
+        }
     }
 
     /// The input folder is looked at again for every run: one that became
