@@ -193,6 +193,16 @@ pub struct Declared {
     pub result: Option<Result<RTy, String>>,
 }
 
+/// Whether the Rust type `code` names the type `name` of its own module
+/// (one of another module has a path before it, [`Pass::path_from`]).
+pub(super) fn names_type(code: &str, name: &str) -> bool {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    code.match_indices(name).any(|(at, _)| {
+        !code[..at].ends_with(|c: char| word(c) || c == ':')
+            && !code[at + name.len()..].starts_with(word)
+    })
+}
+
 /// A field of an object type after flattening intersections and named
 /// interfaces. Its type is the program's own (or the caller's, in
 /// [`Types::value`]), borrowed.
@@ -738,6 +748,12 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
             }
         }
         match self.value(&alias.ty, file, module, rust_name).await {
+            // `interface Tree { [name: string]: Tree }`: an alias has no end
+            // when it stands in its own type, and one such line fails the
+            // build of the whole crate.
+            Ok(target) if names_type(&target.owned(), rust_name) => {
+                refused("자기 자신을 담는 별칭".to_string())
+            }
             Ok(target) => {
                 self.push_decl(module, format!("pub type {path} = {};\n", target.owned()));
                 let named = match &target {
@@ -1394,8 +1410,10 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
             Type::Map { key, value } | Type::Record { key, value } => {
                 // A `Map<number, T>` key is `js::NumKey` (SameValueZero, as
                 // `Map` compares keys); an `f64` has no `Hash`. A `Record`'s
-                // number key is a property name, a string, so it is not.
-                let k = if matches!(ty, Type::Map { .. })
+                // number key is a property name, a string.
+                let k = if matches!(ty, Type::Record { .. }) && matches!(**key, Type::Number) {
+                    RTy::Str
+                } else if matches!(ty, Type::Map { .. })
                     && matches!(**key, Type::Number)
                     && !self.python
                 {

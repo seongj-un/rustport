@@ -639,6 +639,31 @@ fn every_fixture_skeleton_passes_cargo_check() {
         color.contains("    #[serde(rename = \"content-type\")]\n    pub content_type: String,"),
         "{color}"
     );
+    // Dictionaries by an index signature or a named `Record`, and types
+    // declared in functions (issues #148, #149).
+    let out = dir.path().join("index-types/src");
+    let tally = fs::read_to_string(out.join("tally.rs")).unwrap();
+    for expect in [
+        "pub type Counts = IndexMap<String, f64>;",
+        "pub type ByKind = IndexMap<Kind, f64>;",
+        "pub type Lines = IndexMap<String, Vec<f64>>;",
+        "pub type Table<T> = IndexMap<String, T>;",
+        "pub type Compare = Rc<dyn Fn(&str, &str) -> f64>;",
+        "pub fn tally(words: &[String]) -> Counts {",
+        "pub fn rows(counts: &IndexMap<String, f64>, by: &Compare) -> Vec<Row> {",
+    ] {
+        assert!(tally.contains(expect), "{expect}\n{tally}");
+    }
+    let main = fs::read_to_string(out.join("main_ts.rs")).unwrap();
+    for expect in [
+        // The key of a `{ [id: number]: string }` is a property name.
+        "pub fn names() -> IndexMap<String, String> {",
+        "pub fn named(id: f64, fallback: &crate::tally::Table<String>) -> String {",
+        "pub struct LongestRow {\n    pub word: String,\n    pub size: f64,\n}",
+        "pub fn longest(words: &[String]) -> Longest {",
+    ] {
+        assert!(main.contains(expect), "{expect}\n{main}");
+    }
     // Constants that functions change live in thread-locals; a
     // TypeScript-private field is printed by JSON.stringify, a #field not.
     let code = fs::read_to_string(dir.path().join("shared-state/src/main_ts.rs")).unwrap();

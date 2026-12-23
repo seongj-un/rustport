@@ -426,6 +426,143 @@ fn a_type_and_a_value_of_one_name_are_read_apart() {
     assert!(value(5).mutated);
 }
 
+/// A type declared in a function, a block or a namespace is no item of the
+/// module (issue #148): it is written out where it is used, also next to an
+/// item of its name, and a class of a function is only named.
+#[test]
+fn a_type_that_is_no_item_is_written_out() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("a.ts"),
+        "export interface Row { id: string }\n\
+         export function rows() {\n  interface Row { n: number; next?: Row }\n  \
+         const out: Row[] = [{ n: 1 }];\n  return out;\n}\n\
+         export function kind(up: boolean) {\n  type Kind = \"x\" | \"y\";\n  \
+         const k: Kind = up ? \"x\" : \"y\";\n  return k;\n}\n\
+         export function boxed() {\n  class Box { v = 1; }\n  return new Box();\n}\n\
+         export function top(): Row { return { id: \"\" }; }\n\
+         export namespace util { export type Id = string | number }\n\
+         export function id(x: util.Id): util.Id { return x; }\n",
+    )
+    .unwrap();
+    let program = extract_ts(dir.path()).unwrap_or_else(|e| panic!("{e:?}"));
+    let returns = |name: &str| serde_json::to_value(&function(&program, "a.ts", name).returns);
+    let returns = |name: &str| returns(name).unwrap();
+    let number = serde_json::json!({"kind": "number"});
+    let string = serde_json::json!({"kind": "string"});
+    assert_eq!(
+        returns("rows"),
+        serde_json::json!({"kind": "array", "element": {"kind": "object", "fields": [
+            {"name": "n", "ty": number, "optional": false, "readonly": false},
+            {"name": "next", "ty": {"kind": "other", "text": "Row"}, "optional": true, "readonly": false},
+        ]}})
+    );
+    assert_eq!(
+        returns("kind"),
+        serde_json::json!({"kind": "union", "types": [
+            {"kind": "literal", "value": "x"}, {"kind": "literal", "value": "y"}
+        ]})
+    );
+    assert_eq!(
+        returns("boxed"),
+        serde_json::json!({"kind": "other", "text": "Box"})
+    );
+    assert_eq!(
+        returns("top"),
+        serde_json::json!({"kind": "named", "name": "Row", "file": "a.ts", "args": []})
+    );
+    assert_eq!(
+        returns("id"),
+        serde_json::json!({"kind": "union", "types": [string, number]})
+    );
+}
+
+/// An object type with an index signature alone is a dictionary, also as an
+/// interface and as a named `Record` (issue #149); an interface with a call
+/// signature alone is a function. With fields next to it, the fields are
+/// read as before and the signature is reported.
+#[test]
+fn index_and_call_signatures_are_dictionaries_and_functions() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("a.ts"),
+        "export type Counts = Record<string, number>;\n\
+         export type Kind = \"a\" | \"b\";\n\
+         export type ByKind = Record<Kind, number>;\n\
+         export type Lines = { [word: string]: number[] };\n\
+         export interface Table<T> { [key: string]: T }\n\
+         export interface Names { [id: number]: string }\n\
+         export interface Compare { (a: string, b: string): number }\n\
+         export interface Empty {}\n\
+         export interface Both { total: number; [key: string]: number }\n\
+         export function size(o: { [k: string]: boolean }): number { return Object.keys(o).length; }\n",
+    )
+    .unwrap();
+    let program = extract_ts(dir.path()).unwrap_or_else(|e| panic!("{e:?}"));
+    let alias = |name: &str| match program.item("a.ts", name) {
+        Some(Item::TypeAlias(a)) => (a.type_params.clone(), serde_json::to_value(&a.ty).unwrap()),
+        other => panic!("{name}: {other:?}"),
+    };
+    let number = serde_json::json!({"kind": "number"});
+    let string = serde_json::json!({"kind": "string"});
+    let record = |key: &serde_json::Value, value: serde_json::Value| serde_json::json!({"kind": "record", "key": key, "value": value});
+    let kind = serde_json::json!({"kind": "named", "name": "Kind", "file": "a.ts", "args": []});
+    let none: Vec<String> = Vec::new();
+    assert_eq!(
+        alias("Counts"),
+        (none.clone(), record(&string, number.clone()))
+    );
+    assert_eq!(
+        alias("ByKind"),
+        (none.clone(), record(&kind, number.clone()))
+    );
+    assert_eq!(
+        alias("Lines"),
+        (
+            none.clone(),
+            record(
+                &string,
+                serde_json::json!({"kind": "array", "element": number})
+            )
+        )
+    );
+    assert_eq!(
+        alias("Table"),
+        (
+            vec!["T".to_string()],
+            record(
+                &string,
+                serde_json::json!({"kind": "type_param", "name": "T"})
+            )
+        )
+    );
+    assert_eq!(
+        alias("Names"),
+        (none.clone(), record(&number, string.clone()))
+    );
+    let (_, compare) = alias("Compare");
+    assert_eq!(compare["kind"], "function");
+    assert_eq!(compare["params"][1]["ty"], string);
+    assert_eq!(compare["returns"], number);
+    let size = function(&program, "a.ts", "size");
+    assert_eq!(
+        serde_json::to_value(&size.params[0].ty).unwrap(),
+        record(&string, serde_json::json!({"kind": "boolean"}))
+    );
+    for (name, fields) in [("Empty", 0), ("Both", 1)] {
+        let Some(Item::Interface(i)) = program.item("a.ts", name) else {
+            panic!("{name}")
+        };
+        assert_eq!(i.fields.len(), fields, "{name}");
+    }
+    let marks: Vec<(u32, &str)> = program
+        .unsupported
+        .iter()
+        .map(|u| (u.line, u.construct.as_str()))
+        .collect();
+    assert_eq!(marks, [(9, "interface member other than a property")]);
+}
+
 /// A class member's name is the one the program sees (issue #147).
 #[test]
 fn literal_member_names_are_read_by_their_value() {

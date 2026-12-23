@@ -2001,6 +2001,52 @@ fn a_type_that_holds_itself_leaves_what_it_wrote_before_it_met_itself() {
     assert_eq!(declarations(&s), written);
 }
 
+/// Issue #149: a dictionary by an index signature is an alias, and one
+/// that stands in its own type would fail the build of the whole crate. A
+/// name that only starts the same is another type. The key of a `Record`
+/// is a property name, a string, also when it is typed as a number; a
+/// `Map` keeps the number.
+#[test]
+fn a_dictionary_that_holds_itself_stops_with_the_reason() {
+    let record = |key: &str, value: serde_json::Value| serde_json::json!({"kind": "record", "key": {"kind": key}, "value": value});
+    let number = serde_json::json!({"kind": "number"});
+    let map = serde_json::json!({"kind": "map", "key": number, "value": number});
+    let program = ir_program(
+        "typescript",
+        "a.ts",
+        vec![
+            ir_alias("Tree", 1, record("string", ir_named("a.ts", "Tree"))),
+            ir_alias("Tre", 2, record("string", ir_named("a.ts", "Trees"))),
+            ir_alias("Trees", 3, record("number", number.clone())),
+            ir_alias("Maps", 4, map),
+        ],
+    );
+    let s = generate(&program, "demo");
+    assert_eq!(s.notes, ["a.ts: Tree: 타입 Tree: 자기 자신을 담는 별칭"]);
+    let header = &s.modules[0].header;
+    let written: Vec<&str> = header
+        .lines()
+        .filter(|l| l.starts_with("pub type"))
+        .collect();
+    for (code, own) in [
+        ("IndexMap<String, Tree>", true),
+        ("Vec<(f64, Tree)>", true),
+        ("Vec<crate::b::Tree>", false),
+        ("Vec<Trees>", false),
+        ("Vec<ATree>", false),
+    ] {
+        assert_eq!(types::names_type(code, "Tree"), own, "{code}");
+    }
+    assert_eq!(
+        written,
+        [
+            "pub type Trees = IndexMap<String, f64>;",
+            "pub type Tre = IndexMap<String, Trees>;",
+            "pub type Maps = IndexMap<js::NumKey, f64>;",
+        ]
+    );
+}
+
 /// Review of PR #122: an alias that names itself, straight or through
 /// other aliases (Python: `A: TypeAlias = "A"`), has no type at its end.
 /// The rules followed it until the stack ran out; now each alias on the

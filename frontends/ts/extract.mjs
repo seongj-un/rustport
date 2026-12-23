@@ -175,6 +175,11 @@ function interfaceOf(type) {
   return type.symbol?.declarations?.find(ts.isInterfaceDeclaration);
 }
 
+/** Whether `decl` is an item of its module, which a type can name. One
+ * declared in a function, a block or a `namespace` is not (issue #148):
+ * by its name it was a missing item, or another one of that name. */
+const isItem = (decl) => decl !== undefined && isProjectFile(decl.getSourceFile()) && ts.isSourceFile(decl.parent);
+
 function literalValue(type) {
   if (type.flags & ts.TypeFlags.BooleanLiteral) return checker.typeToString(type) === "true";
   return type.value;
@@ -189,8 +194,9 @@ function convert(type, depth = 0, expandAlias = undefined) {
   const next = (t) => convert(t, depth + 1);
   const alias = type.aliasSymbol;
   if (alias && alias !== expandAlias) {
-    const decl = declarationOf(alias);
-    if (decl && isProjectFile(decl.getSourceFile())) {
+    // Not `declarationOf`: a value of the same name is no alias.
+    const decl = alias.declarations?.find(ts.isTypeAliasDeclaration);
+    if (isItem(decl)) {
       return {
         kind: "named",
         name: alias.name,
@@ -249,7 +255,10 @@ function convertObject(type, depth, next) {
   const decl = interfaceOf(type) ?? declarationOf(symbol);
   const typeArgs = type.objectFlags & ts.ObjectFlags.Reference ? checker.getTypeArguments(type) : [];
   if (decl && isProjectFile(decl.getSourceFile()) && (ts.isClassDeclaration(decl) || ts.isInterfaceDeclaration(decl))) {
-    return { kind: "named", name: symbol.name, file: relOf(decl.getSourceFile()), args: typeArgs.map(next) };
+    if (isItem(decl)) {
+      return { kind: "named", name: symbol.name, file: relOf(decl.getSourceFile()), args: typeArgs.map(next) };
+    }
+    if (ts.isClassDeclaration(decl)) return { kind: "other", text: checker.typeToString(type) };
   }
   if (decl && isLibFile(decl.getSourceFile())) {
     switch (symbol.name) {
@@ -274,9 +283,20 @@ function convertObject(type, depth, next) {
         break;
     }
   }
+  return unnamed(type, decl, depth, next);
+}
+
+/** An object type by what is in it: a function, a dictionary (`{ [word:
+ * string]: number }` is `Record<string, number>`, issue #149) or its
+ * fields. */
+function unnamed(type, decl, depth, next) {
   const calls = checker.getSignaturesOfType(type, ts.SignatureKind.Call);
   const props = checker.getPropertiesOfType(type);
   if (calls.length === 1 && props.length === 0) return convertSignature(calls[0], depth);
+  const keyed = checker.getIndexInfosOfType(type);
+  if (keyed.length === 1 && props.length === 0 && calls.length === 0) {
+    return { kind: "record", key: next(keyed[0].keyType), value: next(keyed[0].type) };
+  }
   // Other library classes and interfaces (Date, Promise, ...); library
   // mapped types (Pick, Omit, Partial) are plain objects below.
   if (decl && isLibFile(decl.getSourceFile()) && (ts.isInterfaceDeclaration(decl) || ts.isClassDeclaration(decl))) {
@@ -367,6 +387,15 @@ function convertNode(node, expandAlias = undefined) {
     return { kind: "union", types };
   }
   if (ts.isIntersectionTypeNode(node)) return { kind: "intersection", types: node.types.map((t) => convertNode(t)) };
+  // `type ByKind = Record<Kind, number>`: the checker gives the type the
+  // name `ByKind`, and only the node still says `Record`.
+  if (expandAlias !== undefined && ts.isTypeReferenceNode(node) && node.typeArguments?.length === 2) {
+    const decl = checker.getSymbolAtLocation(node.typeName)?.declarations?.[0];
+    if (decl && isLibFile(decl.getSourceFile()) && node.typeName.getText() === "Record") {
+      const [key, value] = node.typeArguments.map((t) => convertNode(t));
+      return { kind: "record", key, value };
+    }
+  }
   return convert(checker.getTypeFromTypeNode(node), 0, expandAlias);
 }
 
@@ -2037,12 +2066,27 @@ function aliasItem(node) {
   };
 }
 
+/** An interface with nothing but a call or an index signature (`interface
+ * Compare { (a: number, b: number): number }`) is an alias of what it is. */
 function interfaceItem(node) {
+  const symbol = checker.getSymbolAtLocation(node.name);
+  const type = checker.getDeclaredTypeOfSymbol(symbol);
+  if (checker.getPropertiesOfType(type).length === 0) {
+    const ty = unnamed(type, node, 0, (t) => convert(t, 1));
+    if (ty.kind !== "object") {
+      return {
+        item: "type_alias",
+        name: node.name.text,
+        exported: isExported(node),
+        type_params: (node.typeParameters ?? []).map((t) => t.name.text),
+        ty,
+        snippet: snippetOf(node),
+      };
+    }
+  }
   for (const member of node.members) {
     if (!ts.isPropertySignature(member)) markUnsupported(member, "interface member other than a property");
   }
-  const symbol = checker.getSymbolAtLocation(node.name);
-  const type = checker.getDeclaredTypeOfSymbol(symbol);
   return {
     item: "interface",
     name: node.name.text,
