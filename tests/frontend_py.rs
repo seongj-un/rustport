@@ -4266,6 +4266,7 @@ fn program_of(files: &[(&str, &str)]) -> Program {
     let src = dir.path().join("src");
     fs::create_dir(&src).unwrap();
     for (name, text) in files {
+        fs::create_dir_all(src.join(name).parent().unwrap()).unwrap();
         fs::write(src.join(name), text).unwrap();
     }
     extract_py(&src, None).unwrap_or_else(|e| panic!("{e:?}"))
@@ -4493,6 +4494,31 @@ def touch(a: collections.OrderedDict[str, int], b: typing.OrderedDict[str, int],
     assert_eq!(params, [(&counts, true), (&counts, false), (&open, false)]);
 }
 
+/// Review of PR #172: the project's own `float`, or a parameter named
+/// `int`, was read as the builtin.
+#[test]
+fn a_number_of_a_hidden_builtin_is_not_known() {
+    let program = program_of(&[
+        (
+            "own.py",
+            "def float(text: str) -> int:\n    return len(text)\n\n\nclass Low:\n    def __init__(self) -> None:\n        self.low = float(\"-inf\")\n        self.high = int(\"3\")\n",
+        ),
+        (
+            "main.py",
+            "def read(int) -> str:\n    return str(int(\"3\"))\n\n\ndef plain() -> str:\n    return str(int(\"3\"))\n",
+        ),
+    ]);
+    let low = class(&program, "own.py", "Low");
+    let types: Vec<_> = low
+        .fields
+        .iter()
+        .map(|f| (f.name.as_str(), &f.ty))
+        .collect();
+    assert_eq!(types, [("low", &Type::Unknown), ("high", &Type::Int)]);
+    assert!(function(&program, "main.py", "read").throws);
+    assert!(!function(&program, "main.py", "plain").throws);
+}
+
 #[test]
 fn a_number_of_a_constant_raises_only_when_python_does() {
     let calls = [
@@ -4521,6 +4547,10 @@ fn a_number_of_a_constant_raises_only_when_python_does() {
         ));
     }
     source.push_str("LOW = float(\"-inf\")\nMASK = int(\"ff\", 16)\nBAD = float(\"x\")\n");
+    // Past an `i64` the type is not known, which the report says (review
+    // of PR #172); the call still does not fail.
+    source.push_str("LAST = int(\"9223372036854775807\")\nPAST = int(\"9223372036854775808\")\n");
+    source.push_str("LEAST = int(\"-9223372036854775808\")\nLESS = int(-3e20)\n");
     let program = program_of(&[("main.py", &source)]);
     for (i, (call, raises)) in calls.iter().enumerate() {
         let made = class(&program, "main.py", &format!("C{i}"));
@@ -4531,6 +4561,10 @@ fn a_number_of_a_constant_raises_only_when_python_does() {
         ("LOW", Type::Float),
         ("MASK", Type::Int),
         ("BAD", Type::Unknown),
+        ("LAST", Type::Int),
+        ("PAST", Type::Unknown),
+        ("LEAST", Type::Int),
+        ("LESS", Type::Unknown),
     ] {
         match program.item("main.py", name) {
             Some(Item::Const(c)) => assert_eq!(c.ty, ty, "{name}"),

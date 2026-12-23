@@ -1831,6 +1831,17 @@ class Program:
             return True
         return symbol.is_global() and not (symbol.is_local() or symbol.is_parameter() or symbol.is_free())
 
+    def constant_number(self, rel, call, found):
+        """[`number_of_constants`] of a call in `rel` whose name resolves to
+        `found`; None also when the module, or the function around the
+        call, binds `float` or `int` to something else."""
+        if not found or found[0] != "builtin":
+            return None
+        number = number_of_constants(found[2], call)
+        if number is None or self.module_bindings(rel).get(found[2]) or not self.global_at(rel, call, found[2]):
+            return None
+        return number
+
     def module_bindings(self, rel):
         """How many places bind each module global of `rel`, counted once
         per module: assignments, `for`/`with` targets, `except ... as`,
@@ -3198,7 +3209,10 @@ class Extractor:
                 return {"kind": "map", "key": dict(UNKNOWN), "value": dict(UNKNOWN)}
             if found and found[0] == "builtin" and found[2] in ("frozenset", "set"):
                 return {"kind": "set", "element": dict(UNKNOWN)}
-            if found and found[0] == "builtin" and number_of_constants(found[2], value) is not None:
+            number = self.program.constant_number(scope.rel, value, found)
+            # Past an `i64` it is not the `int` of the rules, and the
+            # report says that its type is not known.
+            if isinstance(number, float) or number is not None and -(1 << 63) <= number < 1 << 63:
                 return {"kind": found[2]}
         return dict(UNKNOWN)
 
@@ -4057,7 +4071,7 @@ class Analyzer:
         func = call.func
         found = self.scope.dotted(func)
         if found and found[0] == "builtin":
-            if number_of_constants(found[2], call) is not None:
+            if self.program.constant_number(self.scope.rel, call, found) is not None:
                 return None
             return RAISING_CALLS.get((None, found[2]))
         if found and found[0] == "std":
