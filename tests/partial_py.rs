@@ -2861,6 +2861,79 @@ fn suggest_leaves_out_only_what_uses_an_unpaired_surrogate() {
     entry(&report, "main.py:calls");
 }
 
+/// Issue #135: a call given or returning a string with an unpaired
+/// surrogate, or raising an exception whose text has one, is a call that
+/// cannot be recorded (`unencodable`); before, its escape made the whole
+/// record unreadable. The other calls of the run are recorded and
+/// compared, and a surrogate the core gives back is shown as text.
+#[test]
+fn a_call_with_an_unpaired_surrogate_is_one_not_recorded() {
+    let calc = "def size(s: str) -> int:\n    return len(s)\n\n\ndef char(n: int) -> str:\n    return chr(n)\n\n\ndef fail(n: int) -> int:\n    if n == 1:\n        raise ValueError(\"\\ud800\", n)\n    raise ValueError(chr(n))\n";
+    let main = "import calc\n\nprint(calc.size(\"ab\"), calc.size(chr(0xD800)))\nprint(len(calc.char(97)), len(calc.char(0x1F600)), len(calc.char(0xDFFF)))\nfor n in (0xD83D, 98, 1):\n    try:\n        calc.fail(n)\n    except ValueError as e:\n        print(len(e.args))\n";
+    let function = |name: &str, param: &str| serde_json::json!({"id": format!("calc.py:{name}"), "name": name, "params": [param], "keyword_only": []});
+    let (dir, original, _) = link_with_stand_in(
+        &[("calc.py", calc), ("main.py", main)],
+        serde_json::json!([
+            function("size", "s"),
+            function("char", "n"),
+            function("fail", "n")
+        ]),
+        "def size(s):\n    return (0, len(s))\n\n\ndef char(n):\n    return (0, \"\\ud800\")\n\n\ndef fail(n):\n    return (2, \"type\")\n",
+    );
+    assert_eq!(original, "exit Some(0)\n2 1\n1 1 1\n1\n1\n2\n");
+    let out = Run::new("python3")
+        .args(["-I", "-B"])
+        .arg(repo().join("frontends/python/partial_hooks.py"))
+        .arg("capture")
+        .arg(dir.path().join("src"))
+        .arg("record.json")
+        .arg("calc.py:size,calc.py:char,calc.py:fail")
+        .arg(dir.path().join("src/main.py"))
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    let record: Value = serde_json::from_slice(&fs::read(dir.path().join("record.json")).unwrap())
+        .expect("the record is JSON");
+    let calls = &record["calls"];
+    let kinds = |id: &str| -> Vec<bool> {
+        calls[id]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c.get("unencodable").is_some())
+            .collect()
+    };
+    assert_eq!(kinds("calc.py:size"), [false, true], "{calls}");
+    assert_eq!(kinds("calc.py:char"), [false, false, true], "{calls}");
+    // The text of an exception with two arguments is their `repr`, which
+    // writes the surrogate as an escape: only its `args` are left out.
+    assert_eq!(kinds("calc.py:fail"), [true, false, false], "{calls}");
+    assert_eq!(
+        calls["calc.py:fail"][2]["raised"],
+        serde_json::json!(["builtins.ValueError", "('\\ud800', 1)", null]),
+        "{calls}"
+    );
+    assert_eq!(
+        calls["calc.py:char"][1]["result"],
+        serde_json::json!(["str", "\u{1F600}"])
+    );
+    let given = serde_json::json!({"calls": calls, "keyword_only": {}});
+    let size = function_report(dir.path(), given.clone(), "calc.py:size");
+    assert_eq!(
+        (&size["calls"], &size["same"], &size["unusable"]),
+        (&1.into(), &1.into(), &1.into()),
+        "{size}"
+    );
+    let char = function_report(dir.path(), given, "calc.py:char");
+    assert_eq!(
+        (&char["different"], &char["unusable"]),
+        (&2.into(), &1.into()),
+        "{char}"
+    );
+    assert!(char["shown"].to_string().contains("ud800"), "{char}");
+}
+
 /// The run-time checks in time (review round 2): `ints` on a function
 /// called 2000 times with a list of 2000 items and on 2000 functions
 /// called once each with it is 2000 * 2000 values to walk. The hooks stop
