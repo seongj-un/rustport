@@ -920,7 +920,18 @@ fn convert_checks_its_input_before_converting() {
 fn help_and_version_exit_0() {
     let help = rustport().arg("--help").output().unwrap();
     assert_eq!(help.status.code(), Some(0));
-    assert!(stdout_text(&help).contains("사용법:"));
+    let text = stdout_text(&help);
+    for line in [
+        "  rustport compare <샘플 폴더> --partial <부분 변환 폴더> [--json] [--target-dir <폴더>]",
+        "  rustport convert <프로젝트 폴더> --out <폴더> [--lang ts|python|c|go] [--model <이름>]",
+        "  rustport convert <프로젝트 폴더> --partial <함수> --out <폴더> --skeleton-only",
+        "                   [--lang ts|python|c] [--target-dir <폴더>]",
+        "  rustport suggest <프로젝트 폴더> [--lang ts|python|c] [--out <파일>] [--json]",
+        "           (docs/convert.md). TypeScript, Python, C, Go를 받습니다. 프로젝트가",
+        "           프로파일러로 돌려 잽니다. TypeScript, Python, C를 받습니다.",
+    ] {
+        assert!(text.lines().any(|l| l == line), "{line}\n{text}");
+    }
     let version = rustport().arg("--version").output().unwrap();
     assert_eq!(version.status.code(), Some(0));
     assert!(stdout_text(&version).starts_with("rustport "));
