@@ -883,6 +883,38 @@ fn type_arguments_fifty_deep_are_read_in_time() {
     }
 }
 
+/// Review of PR #172: the reason of a hint without type arguments named all
+/// parameters of the class at every such hint, so a source of 182 KB gave
+/// a report of 108 MB.
+#[test]
+fn a_reason_names_the_first_type_parameters() {
+    use serde_json::json;
+    let long = "L".repeat(41);
+    let params: Vec<String> = (0..4000).map(|i| format!("T{i}")).collect();
+    let many: Vec<&str> = params.iter().map(String::as_str).collect();
+    let held = |name: &str| [("held", json!({"kind": "type_param", "name": name}))];
+    let bare = |name: &str| json!({"kind": "named", "name": name, "file": "main.py", "args": []});
+    let items = vec![
+        ir_generic_class("Many", 1, &many, &held("T0")),
+        ir_generic_class("Three", 2, &["A", "B", &long], &held("A")),
+        ir_function("many", 3, bare("Many")),
+        ir_function("three", 4, bare("Three")),
+    ];
+    let s = generate(&ir_program("python", "main.py", items), "demo");
+    let reason = |id: &str| s.slot(id).unwrap().unmapped.clone().unwrap_or_default();
+    assert_eq!(
+        reason("main_py::many"),
+        "매개변수 a: 타입 인자를 다 적지 않은 제네릭 Many[T0, T1, T2 외 3997개]"
+    );
+    assert_eq!(
+        reason("main_py::three"),
+        format!(
+            "매개변수 a: 타입 인자를 다 적지 않은 제네릭 Three[A, B, {}...]",
+            "L".repeat(40)
+        )
+    );
+}
+
 #[test]
 fn python_main_runs_loaded_modules_then_the_main_guard() {
     let s = generate(&python_fixture("flow"), "demo");

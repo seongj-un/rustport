@@ -1520,7 +1520,7 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
         }
         Err(format!(
             "타입 인자를 다 적지 않은 제네릭 {name}[{}]",
-            params.join(", ")
+            params_shown(params)
         ))
     }
 
@@ -1706,7 +1706,8 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
                             keys = false;
                             if let Some(param) = self.keyed_at(decl_file, name, i) {
                                 return Err(format!(
-                                    "{name}의 키 {param} 자리에 온 {}",
+                                    "{name}의 키 {} 자리에 온 {}",
+                                    param_shown(param),
                                     arg.owned()
                                 ));
                             }
@@ -1910,6 +1911,27 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
         let ty = ty?;
         self.t().anon.insert(key, ty.clone());
         Ok(ty)
+    }
+}
+
+/// The type parameters of a class for a reason: the first three and how
+/// many more there are. The reason stands at every hint that leaves them
+/// out, and with all of 4000 names at each of 4000 hints a source of 182
+/// KB gave a report of 108 MB (review of PR #172).
+fn params_shown(params: &[String]) -> String {
+    let first: Vec<String> = params.iter().take(3).map(|p| param_shown(p)).collect();
+    let shown = first.join(", ");
+    match params.len() - first.len() {
+        0 => shown,
+        rest => format!("{shown} 외 {rest}개"),
+    }
+}
+
+/// The name of a type parameter for a reason, up to 40 characters of it.
+fn param_shown(name: &str) -> String {
+    match name.char_indices().nth(40) {
+        None => name.to_string(),
+        Some((end, _)) => format!("{}...", &name[..end]),
     }
 }
 
