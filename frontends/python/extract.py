@@ -704,6 +704,12 @@ DYNAMIC_CALLS = {"eval", "exec", "compile", "__import__", "globals", "locals", "
 # Methods Python gives the class as their first argument without a
 # `@classmethod` (review of PR #140).
 IMPLICIT_CLASS_METHODS = {"__new__", "__init_subclass__", "__class_getitem__"}
+# Attributes that only describe a class, which the rules write nowhere, with
+# the names of what reads each without naming it (a dataclass's repr
+# starts with its `__qualname__`): setting one changes no output of a
+# project that reads it nowhere. Not `__name__`, which an enum's and a named
+# tuple's repr read too.
+CLASS_DESCRIPTIONS = {"__module__": (), "__qualname__": ("dataclass",), "__doc__": ("getdoc",)}
 NAMESPACE_WRITES = {"update", "setdefault", "pop", "popitem", "clear", "__setitem__", "__delitem__"}
 DYNAMIC_DUNDERS = {"__getattr__", "__getattribute__", "__setattr__", "__delattr__", "__slots__", "__class_getitem__"}
 
@@ -1397,6 +1403,53 @@ class Program:
             child, each = each, parents.get(id(each))
         found.reverse()
         return found
+
+    def reads_description(self, name):
+        """Whether some file may read class attribute `name`, one of
+        CLASS_DESCRIPTIONS: an attribute read of that name on anything, a
+        string with it (`getattr(x, "__doc__")`, `"{0.__module__}"`; not a
+        docstring, nor the name a `setattr` sets), or the name of one of its
+        readers. Every file is read once, for all the names."""
+        read = self.__dict__.setdefault("_descriptions_read", set())
+        if not read:
+            read.add(None)
+            for tree in self.trees.values():
+                skipped = set()
+                for n in ast.walk(tree):
+                    if isinstance(n, ast.Expr):
+                        skipped.add(id(n.value))
+                    elif attribute_set_of(n) is not None:
+                        skipped.update(id(arg) for arg in n.args[1:2])
+                    elif isinstance(n, ast.Attribute) and isinstance(n.ctx, ast.Load):
+                        read.add(n.attr)
+                    elif isinstance(n, ast.Name) and n.id not in CLASS_DESCRIPTIONS:
+                        read.add(n.id)  # `__doc__` alone is the module's
+                    elif isinstance(n, ast.alias):
+                        read.add(n.name.split(".")[-1])
+                    elif isinstance(n, ast.Constant) and isinstance(n.value, str) and id(n) not in skipped:
+                        read.update(each for each in CLASS_DESCRIPTIONS if each in n.value)
+        return name in read or any(each in read for each in CLASS_DESCRIPTIONS[name])
+
+    def of_enclosing_function(self, rel, node, name):
+        """Whether `name`, read at `node` in a function that does not bind
+        it, is a parameter or local of a function around that one (not an
+        import there, which may be the module)."""
+        blocks = [each for each, _, _ in self.around(rel, node)
+                  if isinstance(each, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef))]
+        if not blocks or not self.free_in(rel, blocks[-1], name):
+            return False
+        for each in reversed(blocks[:-1]):
+            # A class body's names are not seen from inside.
+            if isinstance(each, ast.ClassDef) or self.free_in(rel, each, name):
+                continue
+            label = "lambda" if isinstance(each, ast.Lambda) else each.name
+            found = self.scope_index(rel).get(("function", each.lineno, label), [])
+            try:
+                symbol = found[0].lookup(name) if len(found) == 1 else None
+            except KeyError:
+                symbol = None
+            return symbol is not None and symbol.is_local() and not symbol.is_imported()
+        return False
 
     def named_elsewhere(self, rel, name):
         """Whether another module may reach module `rel`'s `name`: it
@@ -2407,6 +2460,44 @@ class Extractor:
                 return ".".join(base + ([name] if name else []))
             return name or ""
 
+        # The modules `pkg.run` a reader of that name never gets: the
+        # package's __init__ binds it, and only so, to what the submodule
+        # itself defines (`from .run import run`), a function or a value
+        # (review of PR #140). Each __init__ is read once.
+        covered = set()
+
+        def gives_module(module, name):
+            """Whether top-level `name` of `module` may be a module."""
+            dotted = real(f"{module}.{name}")
+            return dotted in by_module or dotted in packages or any(
+                isinstance(node, ast.Import) and name in [a.asname or a.name.split(".")[0] for a in node.names]
+                for node in ast.walk(program.trees[by_module[module]]))
+
+        for rel in program.files:
+            owner = module_name_of(rel)
+            if not owner or not rel.endswith("/__init__.py"):
+                continue
+            tree = program.trees[rel]
+            top = {id(node) for node in tree.body}
+            binds = {}
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom):
+                    source = program.resolve_module(node.module, rel, node.level)
+                    base = module_name_of(source) if source and id(node) in top else None
+                    for a in node.names:
+                        binds.setdefault(a.asname or a.name, set()).add(base and (base, a.name))
+                elif isinstance(node, ast.Import):
+                    for a in node.names:
+                        binds.setdefault(a.asname or a.name.split(".")[0], set()).add(None)
+                elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    binds.setdefault(node.name, set()).add(None)
+                elif isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load):
+                    binds.setdefault(node.id, set()).add(None)
+            for name, given in binds.items():
+                key = f"{owner}.{name}"
+                if key in by_module and all(each and each[0] == key and not gives_module(*each) for each in given):
+                    covered.add(key)
+
         # The top-level names, (file, name), that are a class: a project
         # class's own, one a module imports (re-exports followed, the last
         # import of a name) and, since issue #120, one it assigns such a
@@ -2464,8 +2555,8 @@ class Extractor:
                         spec = f"{node.module}.{a.name}" if node.module else a.name
                         sub = program.resolve_module(spec, rel, node.level)
                         # A submodule even when the package's __init__
-                        # binds the same name: counting it only costs a
-                        # constant.
+                        # binds the same name: for a store, counting it
+                        # only costs a constant. A read asks `covered`.
                         if sub:
                             bound[a.asname or a.name] = module_name_of(sub)
                         elif real(dotted_of(spec, rel, node.level)) in by_module:
@@ -2480,14 +2571,29 @@ class Extractor:
             through = "class attribute set through type(..) or __class__ (the rules make class attributes constants)"
             outside = "class attribute set outside its class body (the rules make class attributes constants)"
             gives_objects_class = False
+
+            def mark_class_set(node, why):
+                """Marks `node`, an attribute store or a `setattr` call on a
+                class: with `why`, which stops the conversion, or, when it
+                only sets a description nothing reads, with a note
+                (review of PR #140: `BadInput.__module__ = "app"`)."""
+                if isinstance(node, ast.Attribute):
+                    name = node.attr
+                else:
+                    given = node.args[1] if len(node.args) > 1 else None
+                    name = given.value if isinstance(given, ast.Constant) else None
+                if name in CLASS_DESCRIPTIONS and not program.reads_description(name):
+                    why = f"class {name} set (nothing in the project reads it)"
+                program.mark_unsupported(rel, node, why)
+
             for node in ast.walk(tree):
                 if sets_globals(node):
                     program.mark_unsupported(rel, node, "module global set through globals() (the rules make module constants constants)")
                 elif objects_class(attribute_set_of(node)):
-                    program.mark_unsupported(rel, node, through)
+                    mark_class_set(node, through)
                 elif (isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del))
                         and objects_class(node.value)):
-                    program.mark_unsupported(rel, node, through)
+                    mark_class_set(node, through)
                 elif (isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None
                         and objects_class(node.value)):
                     gives_objects_class = True
@@ -2510,9 +2616,36 @@ class Extractor:
                 return bound[node.id], parts
 
             bases = set()
+            # The expressions only asked something no answer to which can
+            # change or keep the object (review of PR #140): whether it is
+            # None or another object, true, or has an attribute. And those
+            # `getattr` reads a name written out of, with that name.
+            asked, got = set(), {}
+            builtin = program.module_bindings(rel)
             for node in ast.walk(tree):
+                asking = []
                 if isinstance(node, ast.Attribute):
                     bases.add(id(node.value))
+                elif isinstance(node, (ast.If, ast.While, ast.IfExp, ast.Assert)):
+                    asking = [node.test]
+                elif isinstance(node, ast.comprehension):
+                    asking = list(node.ifs)
+                elif isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+                    asking = [node.operand]
+                elif isinstance(node, ast.Compare) and all(isinstance(op, (ast.Is, ast.IsNot)) for op in node.ops):
+                    asking = [node.left] + node.comparators
+                elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and len(node.args) > 1
+                        and node.func.id in ("hasattr", "getattr") and not builtin.get(node.func.id)):
+                    if node.func.id == "hasattr":
+                        asking = [node.args[0]]
+                    elif isinstance(node.args[1], ast.Constant) and isinstance(node.args[1].value, str):
+                        got[id(node.args[0])] = node.args[1].value
+                while asking:
+                    each = asking.pop()
+                    if isinstance(each, ast.BoolOp):
+                        asking.extend(each.values)
+                    else:
+                        asked.add(id(each))
 
             def name_key(node):
                 """(the function, lambda or class whose binding name node
@@ -2624,19 +2757,19 @@ class Extractor:
                 changed = attribute_set_of(node)
                 if changed is not None:
                     if named and names_class(changed):
-                        program.mark_unsupported(rel, node, outside)
+                        mark_class_set(node, outside)
                     elif isinstance(changed, ast.Name) and any(key in object_aliases for key in read_keys(changed)):
-                        program.mark_unsupported(rel, node, through)
+                        mark_class_set(node, through)
                     continue
                 if isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del)):
                     if named and names_class(node.value):
-                        program.mark_unsupported(rel, node, outside)
+                        mark_class_set(node, outside)
                         continue
                     # Marked and read on: a name that is also a module's
                     # still counts as its rebind below, as before.
                     if (object_aliases and isinstance(node.value, ast.Name)
                             and any(key in object_aliases for key in read_keys(node.value))):
-                        program.mark_unsupported(rel, node, through)
+                        mark_class_set(node, through)
                     found_chain = chain(node.value)
                     if found_chain is None:
                         continue
@@ -2660,13 +2793,29 @@ class Extractor:
                         root = root.value
                     # A parameter or local of the function around it that
                     # only shares the module's name (issue #83).
-                    if isinstance(root, ast.Name) and program.bound_here_at(rel, root, root.id):
+                    # Also one of a function around that one (review of PR
+                    # #140).
+                    if isinstance(root, ast.Name) and (program.bound_here_at(rel, root, root.id)
+                                                       or program.of_enclosing_function(rel, root, root.id)):
                         continue
                     name, parts = found_chain
                     full = real(name)
+                    reached = [full]
                     for part in parts:
                         full = real(f"{full}.{part}")
-                    if full in by_module or full in packages:
+                        reached.append(full)
+                    if full not in by_module and full not in packages or not covered.isdisjoint(reached):
+                        continue
+                    # `getattr(consts, "MODE")` reads as `consts.MODE` does,
+                    # unless that is a module or a class: nothing follows
+                    # a store through the call's value.
+                    name = got.get(id(node))
+                    item = real(f"{full}.{name}")
+                    read = name is not None and item not in by_module and item not in packages and (
+                        (by_module.get(full), name) not in class_names)
+                    if id(node) in asked or read:
+                        program.mark_unsupported(rel, node, "project module only tested or read by name (nothing changes it here)")
+                    else:
                         program.mark_unsupported(rel, node, "project module used as a value (its constants could change where the rules cannot see)")
         return found
 

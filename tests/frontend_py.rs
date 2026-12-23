@@ -572,6 +572,163 @@ print(settings.MODE, app.settings.MODE)
     );
 }
 
+/// The lines of main.py marked as using a project module as a value, and
+/// those marked as only testing one or reading a name of it.
+fn module_value_lines(files: &[(&str, &str)]) -> (Vec<u32>, Vec<u32>) {
+    let dir = tempfile::tempdir().unwrap();
+    for (file, text) in files {
+        let path = dir.path().join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+    let lines = |construct: &str| {
+        program
+            .unsupported
+            .iter()
+            .filter(|u| u.file == "main.py" && u.construct.starts_with(construct))
+            .map(|u| u.line)
+            .collect()
+    };
+    (
+        lines("project module used as a value"),
+        lines("project module only tested or read by name"),
+    )
+}
+
+/// Review of PR #140: a package whose `__init__` binds a submodule's name
+/// to what the submodule defines (`from .run import run`) gives readers
+/// that, not the module. A name bound to something of another module
+/// (which one is there depends on what was imported last), to a module the
+/// submodule imports, or twice, still counts as the submodule.
+#[test]
+fn a_function_named_like_its_submodule_is_not_the_module() {
+    let (value, _) = module_value_lines(&[
+        (
+            "pkg/__init__.py",
+            "from .run import run\nfrom .label import TEXT as label\nfrom .run import run as both\nfrom .conf import consts as conf\nfrom .twice import twice\nfrom . import twice\n",
+        ),
+        ("pkg/run.py", "def run(n: int) -> int:\n    return n + 2\n"),
+        ("pkg/label.py", "TEXT = \"a\"\n"),
+        ("pkg/both.py", "MODE = 1\n"),
+        ("pkg/conf.py", "import consts\n"),
+        ("pkg/twice.py", "def twice() -> None:\n    pass\n"),
+        ("pkg/plain.py", "MODE = 1\n"),
+        ("consts.py", "MODE = 1\n"),
+        (
+            "main.py",
+            r#"import pkg
+from pkg import both, conf, label, plain, run, twice
+
+
+def show(f: object) -> None:
+    print(f)
+
+
+show(run)
+show(pkg.run)
+show(label)
+show(both)
+show(conf)
+show(twice)
+show(plain)
+show(pkg.plain)
+"#,
+        ),
+    ]);
+    assert_eq!(value, [12, 13, 14, 15, 16]);
+}
+
+/// Review of PR #140: a name an inner function reads that is a parameter
+/// or local of a function around it is not the module of that name. One
+/// that function imports, or that none of them binds, still is.
+#[test]
+fn a_local_of_the_function_around_is_not_the_module() {
+    let (value, _) = module_value_lines(&[
+        ("flow.py", "MODE = 1\n"),
+        (
+            "main.py",
+            r#"import flow
+
+
+def local(use):
+    flow = "a"
+
+    def inner():
+        return use(flow)
+
+    return inner
+
+
+def parameter(use, flow):
+    def middle():
+        return lambda: use(flow)
+
+    return middle
+
+
+def imported(use):
+    import flow
+
+    def inner():
+        return use(flow)
+
+    return inner
+
+
+def module(use):
+    def inner():
+        return use(flow)
+
+    return inner
+
+
+class Holder:
+    flow = "a"
+
+    def read(self, use):
+        return use(flow)
+"#,
+        ),
+    ]);
+    assert_eq!(value, [24, 31, 40]);
+}
+
+/// Review of PR #140: asking whether a module is None, true or has an
+/// attribute, and `getattr` with a name written out, keep no module, so
+/// they are only noted. `getattr` with a computed name or of a submodule
+/// or class, a module `or` gives, and a file's own `getattr` still stop.
+#[test]
+fn a_module_only_tested_or_read_by_name_does_not_stop() {
+    let main = r#"import app
+import app.settings as settings
+
+
+def tests(ok: bool, name: str) -> None:
+    if settings is not None and ok:
+        print("a")
+    while not settings:
+        break
+    print(1 if settings else 2, hasattr(settings, "MODE"))
+    print(getattr(settings, "MODE"), getattr(settings, "NONE", 3))
+    print(getattr(settings, name))
+    getattr(app, "settings").MODE = 5
+    getattr(settings, "Config").MODE = 5
+    m = settings or None
+    print(settings == 1, getattr(ok, "real", settings))
+"#;
+    let settings = "MODE = 1\n\n\nclass Config:\n    MODE = 1\n";
+    let files = [("app/__init__.py", ""), ("app/settings.py", settings)];
+    let (value, noted) = module_value_lines(&[files[0], files[1], ("main.py", main)]);
+    assert_eq!(value, [12, 13, 14, 15, 16, 16]);
+    assert_eq!(noted, [6, 8, 10, 10, 11, 11]);
+
+    let own = format!("{main}\n\ndef getattr(m, name, other=None):\n    m.MODE = 5\n");
+    let (value, noted) = module_value_lines(&[files[0], files[1], ("main.py", &own)]);
+    assert_eq!(value, [11, 11, 12, 13, 14, 15, 16, 16]);
+    assert_eq!(noted, [6, 8, 10, 10]);
+}
+
 /// Issue #83 (a regression from #79): a parameter, local, comprehension
 /// target or class attribute that only shares a project module's name is
 /// not the module, so reading it does not stop. A name the function
@@ -1235,6 +1392,73 @@ fn class_attribute_marks(dir: &Path) -> Vec<(String, u32)> {
         .collect();
     marks.sort_unstable();
     marks
+}
+
+/// Review of PR #140: setting `__module__`, `__qualname__` or `__doc__` of
+/// a class is only noted while nothing in the project reads that name:
+/// the rules write none of them as a constant. Any other attribute stops,
+/// and so does each of the three once some file reads it.
+#[test]
+fn class_descriptions_nothing_reads_do_not_stop() {
+    let main = r#"class Bad(ValueError):
+    """Sets __module__, __qualname__ and __doc__ below."""
+
+    @classmethod
+    def name(cls) -> None:
+        cls.__doc__ = "c"
+
+
+Bad.__module__ = "app"
+setattr(Bad, "__qualname__", "Worse")
+type(Bad()).__doc__ = "b"
+alias = type(Bad())
+alias.__module__ = "app"
+Bad.__name__ = "Worse"
+Bad.MODE = 1
+setattr(Bad, input(), 1)
+"#;
+    let marks = |other: &str| -> (Vec<u32>, Vec<u32>) {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("main.py"), main).unwrap();
+        fs::write(dir.path().join("other.py"), other).unwrap();
+        let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+        let lines = |construct: &str| {
+            let found = program.unsupported.iter();
+            let mut found: Vec<u32> = found
+                .filter(|u| u.construct.starts_with(construct))
+                .map(|u| u.line)
+                .collect();
+            found.sort_unstable();
+            found
+        };
+        (lines("class attribute set"), lines("class __"))
+    };
+    let all = [6, 9, 10, 11, 13];
+    // The module's own docstring is another `__doc__`.
+    assert_eq!(marks("print(__doc__)\n"), (vec![14, 15, 16], all.to_vec()));
+    for (other, read) in [
+        ("def f(x):\n    return x.__module__\n", vec![9, 13]),
+        (
+            "def f(x):\n    return getattr(x, \"__qualname__\")\n",
+            vec![10],
+        ),
+        (
+            "def f(x):\n    return \"{0.__doc__}\".format(x)\n",
+            vec![6, 11],
+        ),
+        ("from inspect import getdoc as doc\n", vec![6, 11]),
+        (
+            "import dataclasses\n\n\n@dataclasses.dataclass\nclass R:\n    n: int\n",
+            vec![10],
+        ),
+    ] {
+        let (stops, noted) = marks(other);
+        let mut expected = [vec![14, 15, 16], read.clone()].concat();
+        expected.sort_unstable();
+        assert_eq!(stops, expected, "{other}");
+        let left: Vec<u32> = all.into_iter().filter(|l| !read.contains(l)).collect();
+        assert_eq!(noted, left, "{other}");
+    }
 }
 
 /// Issue #120: a class assigned to a `nonlocal` name is the enclosing

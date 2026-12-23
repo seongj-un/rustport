@@ -1030,7 +1030,9 @@ fn convert_python(
     let project = dir.join("project");
     fs::create_dir_all(project.join("src")).unwrap();
     for (file, text) in files {
-        fs::write(project.join("src").join(file), text).unwrap();
+        let path = project.join("src").join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
     }
     let out = dir.join("out");
     let run = rustport()
@@ -1049,6 +1051,60 @@ fn convert_python(
         stdout_text(&run),
         serde_json::from_str(&report).unwrap(),
     )
+}
+
+/// Review of PR #140: what looks like a changed constant and is none goes
+/// on to the model (an empty replay folder: the first call is refused): a
+/// class's `__module__` nothing reads, a function that shares its name with
+/// its submodule, an outer function's local with a module's name, a module
+/// only tested. The same programs with one more line that reads the
+/// `__module__`, or that uses a real module as a value, stop.
+#[test]
+fn what_changes_no_constant_goes_on_to_the_model() {
+    let _serial = serial();
+    let pkg = [
+        ("pkg/__init__.py", "from .run import run\n"),
+        ("pkg/run.py", "def run(n: int) -> int:\n    return n + 2\n"),
+        ("pkg/consts.py", "MODE = 1\n"),
+    ];
+    let head = "from pkg import consts, run\n\n\nclass Bad(ValueError):\n    pass\n\n\ndef show(f: object) -> None:\n    print(f)\n\n\n";
+    for (setup, more) in [
+        ("Bad.__module__ = \"app\"\n", "print(Bad.__module__)\n"),
+        ("show(run)\n", "show(consts)\n"),
+        (
+            "def outer(consts: int) -> None:\n    def inner() -> None:\n        show(consts)\n\n    inner()\n",
+            "show(consts)\n",
+        ),
+        (
+            "if consts is not None and hasattr(consts, \"MODE\"):\n    print(getattr(consts, \"MODE\"))\n",
+            "kept = [consts]\n",
+        ),
+    ] {
+        for stops in [false, true] {
+            let text = format!("{head}{setup}{}", if stops { more } else { "" });
+            let dir = tempfile::tempdir().unwrap();
+            let replay = dir.path().join("empty-replay");
+            fs::create_dir_all(&replay).unwrap();
+            let files = [pkg[0], pkg[1], pkg[2], ("main.py", text.as_str())];
+            let (code, stdout, report) = convert_python(
+                dir.path(),
+                &files,
+                &["--replay".as_ref(), replay.as_os_str()],
+            );
+            assert_eq!(code, Some(1), "{text}: {stdout}");
+            assert_eq!(
+                stdout.contains("녹화된 응답이 없습니다"),
+                !stops,
+                "{text}: {stdout}"
+            );
+            let changed = report.get("constants_changed");
+            assert_eq!(
+                changed.map(|c| c.as_array().unwrap().len()),
+                stops.then_some(1),
+                "{text}: {report}"
+            );
+        }
+    }
 }
 
 /// Issue #120: what the rules write as a constant and the program changes
