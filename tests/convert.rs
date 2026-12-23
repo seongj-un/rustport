@@ -625,6 +625,17 @@ fn every_fixture_skeleton_passes_cargo_check() {
     for class in ["Point", "Other"] {
         assert!(!bases.contains(&format!("pub struct {class}")), "{bases}");
     }
+    // Classes that hold themselves (issues #154 and #161): the `Box`, and
+    // the bound where a type parameter is a key.
+    let nodes = fs::read_to_string(dir.path().join("python-nodes/src/main_py.rs")).unwrap();
+    for expect in [
+        "pub struct Node<T> {\n    pub data: T,\n    pub next: Option<Box<Node<T>>>,\n}",
+        "    pub top: Option<Node<T>>,",
+        "pub struct Link {\n    pub name: String,\n    pub next: Option<Box<Link>>,\n}",
+        "pub struct Scope<K: Eq + std::hash::Hash, V> {\n    pub values: IndexMap<K, V>,\n    pub outer: Option<Box<Scope<K, V>>>,\n}",
+    ] {
+        assert!(nodes.contains(expect), "{expect}\n{nodes}");
+    }
     // Issue #161: Python's type variables are type parameters (hashed where
     // the class uses one as a key, itself or through a class it holds), an
     // `OrderedDict` is an `IndexMap`, and `float("-inf")` raises nothing.

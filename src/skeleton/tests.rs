@@ -939,6 +939,85 @@ fn a_type_parameter_hides_no_other_type() {
     );
 }
 
+/// Review of PR #172: a generic type that holds itself gets its `Box` and,
+/// where its parameter is a key, the bound too, an alias made a struct as
+/// well; a parameter with another name in Rust is found by that one.
+#[test]
+fn a_generic_type_that_holds_itself_keeps_its_bounds() {
+    use serde_json::json;
+    let param = |name: &str| json!({"kind": "type_param", "name": name});
+    let of = |name: &str, args: Vec<serde_json::Value>| json!({"kind": "named", "name": name, "file": "a.py", "args": args});
+    let or_none = |ty: serde_json::Value| json!({"kind": "union", "types": [ty, {"kind": "null"}]});
+    let dict = |key, value| json!({"kind": "map", "key": key, "value": value});
+    let scope = or_none(of("Scope", vec![param("K"), param("V")]));
+    let mut tree = ir_alias("Tree", 3, dict(param("K"), of("Tree", vec![param("K")])));
+    tree["type_params"] = json!(["K"]);
+    let items = vec![
+        ir_generic_class(
+            "Node",
+            1,
+            &["T"],
+            &[
+                ("data", param("T")),
+                ("next", or_none(of("Node", vec![param("T")]))),
+            ],
+        ),
+        ir_generic_class(
+            "Scope",
+            2,
+            &["K", "V"],
+            &[("values", dict(param("K"), param("V"))), ("outer", scope)],
+        ),
+        tree,
+        ir_generic_class("Link", 4, &["type"], &[("held", or_none(param("type")))]),
+        ir_generic_class(
+            "Chain",
+            5,
+            &[],
+            &[("link", of("Link", vec![of("Chain", vec![])]))],
+        ),
+    ];
+    let s = generate(&ir_program("python", "a.py", items), "demo");
+    let code = &s.modules[0].header;
+    for expected in [
+        "pub struct Node<T> {\n    pub data: T,\n    pub next: Option<Box<Node<T>>>,\n}",
+        "pub struct Scope<K: Eq + std::hash::Hash, V> {\n    pub values: IndexMap<K, V>,\n    pub outer: Option<Box<Scope<K, V>>>,\n}",
+        "pub struct Tree<K: Eq + std::hash::Hash>(pub IndexMap<K, Tree<K>>);",
+        "impl<K: Eq + std::hash::Hash> std::ops::Deref for Tree<K> {",
+        "pub struct Link<Type> {\n    pub held: Option<Type>,\n}",
+        "pub struct Chain {\n    pub link: Box<Link<Chain>>,\n}",
+    ] {
+        assert!(code.contains(expected), "{expected}\n{code}");
+    }
+    let (passes, log) = cargo_check(&s);
+    assert!(passes, "{log}");
+
+    // The same with parameters that have another name in Rust.
+    let mut deep = ir_alias(
+        "Deep",
+        2,
+        dict(param("type"), of("Deep", vec![param("type")])),
+    );
+    deep["type_params"] = json!(["type"]);
+    let next = or_none(of("Named", vec![param("String")]));
+    let fields = [
+        ("name", json!({"kind": "string"})),
+        ("value", param("String")),
+        ("next", next),
+    ];
+    let items = vec![ir_generic_class("Named", 1, &["String"], &fields), deep];
+    let s = generate(&ir_program("python", "a.py", items), "demo");
+    let code = &s.modules[0].header;
+    for expected in [
+        "pub struct Named<String2> {\n    pub name: String,\n    pub value: String2,\n    pub next: Option<Box<Named<String2>>>,\n}",
+        "pub struct Deep<Type: Eq + std::hash::Hash>(pub IndexMap<Type, Deep<Type>>);",
+    ] {
+        assert!(code.contains(expected), "{expected}\n{code}");
+    }
+    let (passes, log) = cargo_check(&s);
+    assert!(passes, "{log}");
+}
+
 /// Review of PR #172: the reason of a hint without type arguments named all
 /// parameters of the class at every such hint, so a source of 182 KB gave
 /// a report of 108 MB.
