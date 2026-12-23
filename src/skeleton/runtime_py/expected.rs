@@ -178,6 +178,37 @@ pub const ROUND_INT: &[(i64, i32, i64)] = &[
     (5, -1, 0),
 ];
 
+pub const SUMS: &[(Num, &[Num], &str)] = &[
+    (Num::Int(0), &[], "0"),
+    (Num::Float(0.0_f64), &[], "0.0"),
+    (Num::Float(-0.0_f64), &[], "-0.0"),
+    (Num::Int(7), &[], "7"),
+    (Num::Int(0), &[Num::Int(1), Num::Int(2), Num::Int(3)], "6"),
+    (Num::Int(0), &[Num::Float(0.1_f64), Num::Float(0.2_f64), Num::Float(0.3_f64)], "0.6"),
+    (Num::Int(0), &[Num::Float(0.1_f64), Num::Float(0.1_f64), Num::Float(0.1_f64), Num::Float(0.1_f64), Num::Float(0.1_f64), Num::Float(0.1_f64), Num::Float(0.1_f64), Num::Float(0.1_f64), Num::Float(0.1_f64), Num::Float(0.1_f64)], "1.0"),
+    (Num::Int(0), &[Num::Float(-0.0_f64)], "0.0"),
+    (Num::Float(-0.0_f64), &[Num::Float(-0.0_f64)], "-0.0"),
+    (Num::Float(0.5_f64), &[Num::Int(1), Num::Int(2)], "3.5"),
+    (Num::Int(1), &[Num::Float(0.1_f64), Num::Float(0.2_f64)], "1.3"),
+    (Num::Float(0.1_f64), &[Num::Float(0.2_f64), Num::Float(0.3_f64)], "0.6"),
+    (Num::Int(10), &[Num::Float(2.5_f64), Num::Int(3)], "15.5"),
+    (Num::Int(0), &[Num::Float(1e16_f64), Num::Float(1.0_f64), Num::Float(-1e16_f64)], "1.0"),
+    (Num::Int(0), &[Num::Float(1.0_f64), Num::Float(1e100_f64), Num::Float(1.0_f64), Num::Float(-1e100_f64)], "2.0"),
+    (Num::Int(0), &[Num::Int(9007199254740992), Num::Int(1), Num::Float(0.5_f64)], "9007199254740992.0"),
+    (Num::Int(0), &[Num::Int(9007199254740993), Num::Float(1.0_f64)], "9007199254740992.0"),
+    (Num::Int(0), &[Num::Float(54.96_f64), Num::Float(86.1_f64), Num::Int(77), Num::Float(52.32_f64), Num::Float(67.14_f64), Num::Int(388), Num::Float(4.28_f64), Num::Float(82.36_f64), Num::Int(304)], "1116.16"),
+    (Num::Int(0), &[Num::Float(98.81_f64), Num::Int(63), Num::Int(437), Num::Float(48.35_f64), Num::Float(6.66_f64)], "653.82"),
+    (Num::Int(0), &[Num::Float(0.5_f64), Num::Int(9007199254740992), Num::Int(1), Num::Int(1)], "9007199254740994.0"),
+    (Num::Int(0), &[Num::Float(f64::INFINITY), Num::Float(1.0_f64)], "inf"),
+    (Num::Int(0), &[Num::Float(1.0_f64), Num::Float(f64::INFINITY), Num::Float(f64::NEG_INFINITY)], "nan"),
+    (Num::Int(0), &[Num::Float(f64::INFINITY), Num::Float(0.1_f64), Num::Float(0.2_f64)], "inf"),
+    (Num::Int(0), &[Num::Float(f64::NAN), Num::Float(1.0_f64)], "nan"),
+    (Num::Int(0), &[Num::Float(1.7e308_f64), Num::Float(1.7e308_f64)], "inf"),
+    (Num::Int(0), &[Num::Float(1.7e308_f64), Num::Float(1.7e308_f64), Num::Float(-1.7e308_f64)], "inf"),
+    (Num::Int(0), &[Num::Float(1e308_f64), Num::Float(1e292_f64), Num::Float(1e308_f64)], "inf"),
+    (Num::Int(0), &[Num::Float(5e-324_f64), Num::Float(5e-324_f64)], "1e-323"),
+];
+
 pub const FLOOR_DIV: &[(i64, i64, i64, i64)] = &[
     (-7, 2, -4, 1),
     (7, -2, -4, -1),
