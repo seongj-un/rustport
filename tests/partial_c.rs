@@ -7840,6 +7840,189 @@ fn a_c_inner_index_started_anew_decides_no_later_turn() {
     }
 }
 
+const JUMPS_H: &str = r#"#ifndef JUMPS_H
+#define JUMPS_H
+#include <stddef.h>
+size_t jump_skip(const char *s, size_t n);
+size_t jump_else(const char *s, size_t n);
+size_t jump_while(const char *s, size_t n);
+size_t jump_call(const char *s, size_t n);
+int jump_back(const char *s);
+long sum_watched(const int *p, size_t n);
+int len_watched(const char *s);
+long sum_told(const int *p, size_t n);
+#endif
+"#;
+
+/// Loops whose index moves through its address: to the end of a bound at
+/// the NUL, or back before the pointer. Then indexes whose address only
+/// reads them, and one beside another address.
+const JUMPS_C: &str = r#"#include "jumps.h"
+
+size_t jump_skip(const char *s, size_t n)
+{
+    size_t len = 0, i;
+    size_t *ip = &i;
+    for (i = 0; i < n; i++) {
+        if (s[i]) {
+            len++;
+            continue;
+        }
+        *ip = n - 1;
+    }
+    return len;
+}
+
+size_t jump_else(const char *s, size_t n)
+{
+    size_t len = 0, i;
+    size_t *ip = &i;
+    for (i = 0; i < n; i++) {
+        if (s[i])
+            len++;
+        else
+            *ip = n - 1;
+    }
+    return len;
+}
+
+size_t jump_while(const char *s, size_t n)
+{
+    size_t len = 0, i = 0;
+    size_t *ip = &i;
+    while (i < n) {
+        if (s[i])
+            len++;
+        else
+            *ip = n - 1;
+        i++;
+    }
+    return len;
+}
+
+static void end_at(size_t *at, size_t last)
+{
+    *at = last;
+}
+
+size_t jump_call(const char *s, size_t n)
+{
+    size_t len = 0, i;
+    size_t *ip = &i;
+    for (i = 0; i < n; i++) {
+        if (s[i])
+            len++;
+        else
+            end_at(ip, n - 1);
+    }
+    return len;
+}
+
+int jump_back(const char *s)
+{
+    int k = 0, i;
+    int *ip = &i;
+    for (i = 0; s[i]; i++) {
+        k++;
+        if (s[i] == '<')
+            *ip -= 3;
+    }
+    return k;
+}
+
+long sum_watched(const int *p, size_t n)
+{
+    size_t i;
+    const size_t *at = &i;
+    long sum = 0;
+    for (i = 0; i < n; i++)
+        sum += p[i];
+    return sum + (long)*at;
+}
+
+int len_watched(const char *s)
+{
+    int k = 0, i;
+    int *at = &i;
+    for (i = 0; s[i]; i++)
+        k++;
+    return k + *at;
+}
+
+long sum_told(const int *p, size_t n)
+{
+    size_t i;
+    int turns = 0;
+    int *to = &turns;
+    long sum = 0;
+    for (i = 0; i < n; i++) {
+        sum += p[i];
+        *to += 1;
+    }
+    return sum + turns;
+}
+"#;
+
+const JUMPS_MAIN: &str = r#"#include <stdio.h>
+#include "jumps.h"
+
+int main(void)
+{
+    const char text[] = "two words";
+    const char mid[] = {'a', 0, 'b', '<'};
+    const int v[4] = {3, -1, 4, 1};
+    printf("%zu %zu %zu %zu\n", jump_skip(text, 99), jump_else(text, 99), jump_while(text, 99), jump_call(text, 99));
+    printf("%d\n", jump_back(mid + 2));
+    printf("%ld %d %ld\n", sum_watched(v, 4), len_watched(text), sum_told(v, 4));
+    return 0;
+}
+"#;
+
+/// An index the loop may move through its address shows no n-th item and
+/// no NUL (PR #164's first security review: `*ip = n - 1` at the NUL ends
+/// a loop to n as a `break` does): its address taken anywhere, and the
+/// loop storing through a pointer or calling a function.
+#[test]
+fn a_c_index_moved_through_its_address_is_no_evidence() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = probe_sample(
+        dir.path(),
+        "jumps",
+        &[
+            ("jumps.h", JUMPS_H),
+            ("jumps.c", JUMPS_C),
+            ("main.c", JUMPS_MAIN),
+        ],
+    );
+    let report = suggest(&sample, dir.path());
+    let wrong = not_as_expected(
+        &report,
+        "jumps.c",
+        &[
+            ("jump_skip", "매개변수 n을"),
+            ("jump_else", "매개변수 n을"),
+            ("jump_while", "매개변수 n을"),
+            ("jump_call", "매개변수 n을"),
+            ("jump_back", "char 포인터"),
+        ],
+        &["sum_watched", "len_watched", "sum_told"],
+    );
+    assert!(
+        wrong.is_empty(),
+        "{} not as expected:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+    let out = rustport().arg("record").arg(&sample).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    for (id, expect) in [
+        ("jumps.c:jump_skip", "매개변수 n을"),
+        ("jumps.c:jump_back", "char 포인터"),
+    ] {
+        refused(&sample, dir.path(), id, expect);
+    }
+}
+
 /// Times `read` on the shapes made by `make` for n = 1000 and 2000 (the
 /// fastest of two): each within a minute, 2000 within three times 1000
 /// plus a second. Not 4000 as the TS tests: the frontend holds every

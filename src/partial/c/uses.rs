@@ -517,13 +517,18 @@ impl<'a> Bound<'a> {
     /// `continue` under such a condition takes the rest of what it leaves
     /// from the turn with it, and a local declared from such a value
     /// carries it on. `exposed` are the places whose address is taken
-    /// anywhere, None when one was not read. `stepped` are the loops of [`Uses::stepped`].
+    /// anywhere, None when one was not read: an index among them is one
+    /// the loop may change unnamed (`*ip = n - 1` skips the rest), and
+    /// shows nothing. `stepped` are the loops of [`Uses::stepped`].
     fn items(
         &self,
         names: &Names<'a>,
         exposed: Option<&BTreeSet<Place<'a>>>,
         stepped: &BTreeSet<*const Value>,
     ) -> Vec<Vec<&'a str>> {
+        if self.through && exposed.is_none_or(|e| e.contains(&names.of((self.index, 0)))) {
+            return Vec::new();
+        }
         let mut carried = Carried {
             names,
             places: self
@@ -534,7 +539,7 @@ impl<'a> Bound<'a> {
                 .map(|place| names.of(place))
                 .collect(),
             exposed: exposed.filter(|_| self.through),
-            all: self.unread || (self.through && exposed.is_none()),
+            all: self.unread,
             anew: BTreeSet::new(),
         };
         let mut out = Vec::new();
@@ -703,10 +708,13 @@ pub struct Uses<'a> {
     /// nothing ([`As::Pointer`]: `q = p - 1`). No evidence comes through
     /// them, as through a variable bound to something else.
     backs: Vec<&'a str>,
-    /// Pointers read as strings, and the index of the item the loop
-    /// tested when the loop's own start does not say where it starts
-    /// ([`Uses::started_before`] and [`Uses::starts_at_or_above`] decide).
-    strings: Vec<(Vec<&'a str>, Option<Walk<'a>>)>,
+    /// Pointers read as strings, and what has to hold of the index of the
+    /// item the loop tested: where it starts, when the loop's own start
+    /// does not say so ([`Uses::started_before`] and
+    /// [`Uses::starts_at_or_above`] decide), and, when the loop stores
+    /// through a pointer or calls a function, that its address is taken
+    /// nowhere.
+    strings: Vec<(Vec<&'a str>, Option<Walk<'a>>, Option<&'a str>)>,
     /// A loop that is a statement of a block, and the statements before it
     /// in that block: (loop, statements).
     before: Vec<(&'a Value, &'a [Value])>,
@@ -1873,7 +1881,9 @@ impl<'a> Uses<'a> {
                         Start::Unknown => Some(Walk::Anywhere(i)),
                     }
                 });
-                self.strings.push((p, walk));
+                let through = body.through || tested.through;
+                let alone = index.filter(|_| through).map(|i| i.var);
+                self.strings.push((p, walk, alone));
             }
             return;
         }
@@ -1967,7 +1977,7 @@ impl<'a> Uses<'a> {
         if let Some((_, at)) = STRING_ARGS.iter().find(|(f, _)| *f == name) {
             for &i in *at {
                 if let Some(p) = args.get(i).and_then(|a| roots(a, library)) {
-                    self.strings.push((p, None));
+                    self.strings.push((p, None, None));
                 }
             }
             return;
@@ -2085,8 +2095,16 @@ impl<'a> Uses<'a> {
             .map(Option::as_deref)
             .collect::<Option<Vec<_>>>()
             .map(|places| places.into_iter().flatten().map(|p| names.of(*p)).collect());
+        let hidden = |i| {
+            exposed
+                .as_ref()
+                .is_none_or(|e| e.contains(&names.of((i, 0))))
+        };
         let mut out = vec![ParamUse::default(); params.len()];
-        for (p, walk) in &self.strings {
+        for (p, walk, alone) in &self.strings {
+            if alone.is_some_and(hidden) {
+                continue;
+            }
             let from_the_pointer_on = match walk {
                 None => true,
                 Some(Walk::From(vars)) => vars.iter().all(|v| above(v, true)),
