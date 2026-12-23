@@ -464,6 +464,39 @@ func main() {
     }
 }
 
+/// Go runs every `init` of a file, in the order written.
+#[test]
+fn every_init_of_a_file_runs() {
+    let (s, r) = rendered(&[
+        (
+            "a.go",
+            "package main\n\nimport \"fmt\"\n\nfunc init() { fmt.Println(\"a1\") }\n\nfunc init() { fmt.Println(\"a2\") }\n\nfunc init2() { fmt.Println(\"named\") }\n",
+        ),
+        (
+            "b.go",
+            "package main\n\nimport \"fmt\"\n\nfunc init() { fmt.Println(\"b1\") }\n\nfunc init() { fmt.Println(\"b2\") }\n\nfunc main() { init2() }\n",
+        ),
+    ]);
+    let calls: Vec<&str> = r.files["src/main.rs"]
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("main_go::init"))
+        .collect();
+    assert_eq!(calls.len(), 4, "{calls:?}");
+    let source = |call: &str| {
+        let name = format!("init{}", call.trim_end_matches("();"));
+        let slot = s.slots.iter().find(|slot| slot.name == name).unwrap();
+        assert_eq!(
+            slot.signature.as_deref(),
+            Some(&*format!("pub fn {name}()"))
+        );
+        slot.ts_source.clone()
+    };
+    let order: Vec<String> = calls.iter().map(|call| source(call)).collect();
+    for (text, want) in order.iter().zip(["a1", "a2", "b1", "b2"]) {
+        assert!(text.contains(want), "{order:?}");
+    }
+}
+
 /// An interface the rules cannot write is an enum the model writes: the
 /// cells and states name it, and the skeleton alone builds with an empty
 /// type in its place. A type the model writes that implements a trait of

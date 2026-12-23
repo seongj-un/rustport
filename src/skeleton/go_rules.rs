@@ -49,8 +49,8 @@
 //!   the same value every time, so `errors.Is` finds it; any other
 //!   package variable is the model's.
 //! - `func main` is `pub fn main()`; `src/main.rs` runs every package's
-//!   `init` functions (imported packages first), then `main`, then exits
-//!   with 0.
+//!   `init` functions (imported packages first, all of a file's in order),
+//!   then `main`, then exits with 0.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -247,9 +247,9 @@ pub(super) fn generate(program: &Program, package: &str) -> Skeleton {
         for module in g.files_of(dir) {
             for item in &module.items {
                 if let Item::Function(f) = item
-                    && f.name == "init"
+                    && let Some(key) = init_key(&module.file, &f.name)
                 {
-                    let rust = &g.values[&(dir.clone(), format!("init@{}", module.file))];
+                    let rust = &g.values[&(dir.clone(), key)];
                     inits.push(format!("{}::{rust}()", g.pkgs[dir].module));
                 }
             }
@@ -333,6 +333,13 @@ fn named_in(ty: &Type) -> Vec<Key> {
         }
     }
     found
+}
+
+/// The name in [`Gen::values`] of an `init` function: each file may have
+/// several, which the frontend calls `init`, `init#2`, `init#3`.
+fn init_key(file: &str, name: &str) -> Option<String> {
+    let nth = name.strip_prefix("init")?;
+    (nth.is_empty() || nth.starts_with('#')).then(|| format!("init@{file}{nth}"))
 }
 
 /// `int` is `i64`, `uint8` `u8`, `rune` `i32` (linux/amd64 widths).
@@ -1219,11 +1226,10 @@ impl<'p> Gen<'p> {
             let used = used.entry(dir.clone()).or_default();
             for item in &module.items {
                 let (key, rust) = match item {
-                    // Each file may have its own `init`.
-                    Item::Function(f) if f.name == "init" => {
-                        (format!("init@{}", module.file), "init".to_string())
-                    }
-                    Item::Function(f) => (f.name.clone(), names::value(names::snake(&f.name))),
+                    Item::Function(f) => match init_key(&module.file, &f.name) {
+                        Some(key) => (key, "init".to_string()),
+                        None => (f.name.clone(), names::value(names::snake(&f.name))),
+                    },
                     Item::Const(c) if Self::rule_constant(c) => {
                         (c.name.clone(), names::screaming(&c.name))
                     }
@@ -1378,18 +1384,15 @@ impl Gen<'_> {
         let key = (module.file.clone(), item.name().to_string());
         match item {
             Item::Function(f) => {
-                let lookup = if f.name == "init" {
-                    format!("init@{}", module.file)
-                } else {
-                    f.name.clone()
-                };
+                let init = init_key(&module.file, &f.name);
+                let plain = init.is_some() || (f.name == "main" && self.pkgs[dir].name == "main");
+                let lookup = init.unwrap_or_else(|| f.name.clone());
                 let rust = self.values[&(dir.to_string(), lookup)].clone();
-                let signature =
-                    if (f.name == "main" && self.pkgs[dir].name == "main") || f.name == "init" {
-                        Ok(format!("pub fn {rust}()"))
-                    } else {
-                        self.signature(f, &rust, dir, None, "pub ")
-                    };
+                let signature = if plain {
+                    Ok(format!("pub fn {rust}()"))
+                } else {
+                    self.signature(f, &rust, dir, None, "pub ")
+                };
                 out.slots.push(self.slot(
                     &rust_mod,
                     module,
