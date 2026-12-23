@@ -1675,11 +1675,14 @@ fn suggest_counts_every_name_an_import_and_its_fallback_give() {
     };
     let report = suggest(&sample, false, dir.path());
     for (name, _) in &loud {
-        assert_eq!(
-            unknown(&format!("m13.py:Loud.{name}")),
-            ["self.emit"],
-            "{name}"
-        );
+        // `gmap` may hold what an outside module's attribute gives, so
+        // calling it is an unknown call itself (issue #106).
+        let expected: &[&str] = match *name {
+            "lower" => &["gmap", "self.emit"],
+            _ => &["self.emit"],
+        };
+        let found = unknown(&format!("m13.py:Loud.{name}"));
+        assert_eq!(found, expected, "{name}");
         let e = entry(&report, &format!("m13.py:q_{name}"));
         assert_eq!(codes(e), ["method_calls"], "{name}: {e}");
     }
@@ -1971,6 +1974,1929 @@ fn suggest_follows_module_names_holding_another_modules_name() {
         let e = entry(&report, id);
         assert!(codes(e).is_empty(), "{e}");
     }
+}
+
+/// For each name in `names`, a function reading that module-level name on
+/// a branch the case does not take (`r_loop` reads `LOOP`).
+fn rare_readers(names: &[&str]) -> String {
+    let mut text = String::new();
+    for name in names {
+        text.push_str(&format!(
+            "\n\ndef r_{}(k: int, rare: bool) -> int:\n    if rare:\n        {name}.warning(\"x\")\n    return k\n",
+            name.to_lowercase()
+        ));
+    }
+    text
+}
+
+/// Issue #106: a module-level name is also bound by what is no assignment
+/// (`n1`: `for`, `with`, `:=`, a `match` pattern, `global` in a function,
+/// a star import), through the module's dict or object under a constant
+/// name (`n2`), and to what an attribute of another module or of a class
+/// holds (`n4`). Each name here is a logger, and a function using it on a
+/// branch the case never takes is left out, as input or output when the
+/// facts see what made the logger, else as one nothing settles. Constants
+/// bound the same ways stay (`width`, `height`), and so do names of a
+/// module that only reads its dict (`keep`), a module's constant and pure
+/// function, an enum-like constant and a class's name (`n4`). A class's
+/// value is no constant when the body binds it again (`TWICE`, `INBODY`)
+/// or code outside puts another there (`LATER`, `INHERITED`). A module
+/// that stores to its dict under a computed name (`n3`) or hands it on
+/// (`n5`) may bind any of its names: its constant is left out too.
+#[test]
+fn suggest_counts_names_bound_by_other_statements() {
+    let n1 = r#"import contextlib
+import logging
+
+from stars import *
+
+
+@contextlib.contextmanager
+def hold():
+    yield logging.getLogger("held")
+
+
+def declare():
+    global DECLARED
+    DECLARED = logging.getLogger("declared")
+
+
+declare()
+for LOOP in [logging.getLogger("loop")]:
+    pass
+for FIRST, (SECOND, *REST) in [(1, (logging.getLogger("second"), 2))]:
+    pass
+with hold() as HELD:
+    pass
+(WALRUS := logging.getLogger("walrus"))
+if (INIF := logging.getLogger("if")) is None:
+    pass
+ITEMS = [(INCOMP := logging.getLogger("comp")) for _ in (1,)]
+match logging.getLogger("match"):
+    case CAPTURED:
+        pass
+for WIDTH in [3]:
+    pass
+(HEIGHT := 4)
+
+
+def width(k: int) -> int:
+    return k + WIDTH
+
+
+def height(k: int) -> int:
+    return k + HEIGHT
+"#;
+    let n2 = r#"import logging
+import sys
+
+LOG = logging.getLogger("d")
+REPLACED = None
+KEEP = 3
+globals()["PLAIN"] = LOG
+globals()["REPLACED"] = LOG
+globals().update(UPDATED=LOG)
+globals().setdefault("DEFAULT", LOG)
+vars()["INVARS"] = LOG
+locals()["INLOCALS"] = LOG
+sys.modules[__name__].OFMODULE = LOG
+setattr(sys.modules[__name__], "BYSETATTR", LOG)
+NAMES = sorted(globals())
+HAS = "KEEP" in globals()
+TEXT = "{KEEP}".format(**globals())
+GOT = globals().get("KEEP")
+
+
+def keep(k: int) -> int:
+    return k + KEEP
+"#;
+    let n3 = r#"import logging
+
+LIMIT = 3
+for _name in ("COMPUTED",):
+    globals()[_name] = logging.getLogger("c")
+
+
+def limit(k: int) -> int:
+    return k + LIMIT
+"#;
+    let n4 = r#"import mod
+
+CHILD = mod.LOG.getChild("a")
+NESTED = [mod.LOG][0]
+OFCLASS = mod.Holder.LOG
+DEEP = mod.deep.LOG
+LATER = mod.Late.LOG
+INHERITED = mod.Below.LOG
+TWICE = mod.Twice.LOG
+INBODY = mod.Twice.INBODY
+LIM = mod.LIMIT + mod.Below.SIZE
+PURE = mod.pure
+RED = mod.Color.RED
+TITLE = mod.Holder.__name__
+
+
+def r_direct(k: int, rare: bool) -> int:
+    if rare:
+        mod.deep.LOG.warning("x")
+    return k
+
+
+def calm(k: int) -> int:
+    return PURE(k) + LIM + RED + len(TITLE)
+"#;
+    let n5 = r#"import logging
+
+LIMIT = 3
+
+
+def fill(names):
+    names["HANDED"] = logging.getLogger("h")
+
+
+fill(globals())
+
+
+def limit(k: int) -> int:
+    return k + LIMIT
+"#;
+    let module = r#"import logging
+
+import deep
+
+LOG = logging.getLogger("m")
+LIMIT = 3
+
+
+def pure(k: int) -> int:
+    return k + 1
+
+
+class Holder:
+    LOG = logging.getLogger("h")
+
+
+class Color:
+    RED = 1
+
+    def shade(self) -> int:
+        return self.RED
+
+
+class Late:
+    LOG = None
+    SIZE = 1
+
+
+class Below(Late):
+    pass
+
+
+class Twice:
+    LOG = None
+    LOG = logging.getLogger("t")
+    INBODY = None
+    if INBODY is None:
+        INBODY = logging.getLogger("b")
+
+
+Late.LOG = logging.getLogger("late")
+"#;
+    let logger = "import logging\n\nLOG = STAR = logging.getLogger(\"deep\")\n";
+    let of_n1 = [
+        "LOOP", "SECOND", "HELD", "WALRUS", "INIF", "INCOMP", "CAPTURED", "DECLARED", "STAR",
+    ];
+    let of_n2 = [
+        "PLAIN",
+        "REPLACED",
+        "UPDATED",
+        "DEFAULT",
+        "INVARS",
+        "INLOCALS",
+        "OFMODULE",
+        "BYSETATTR",
+    ];
+    let of_n4 = [
+        "CHILD",
+        "NESTED",
+        "OFCLASS",
+        "DEEP",
+        "LATER",
+        "INHERITED",
+        "TWICE",
+        "INBODY",
+    ];
+    let sources = [
+        ("n1", n1, &of_n1[..], "n1.width(1), n1.height(1)"),
+        ("n2", n2, &of_n2[..], "n2.keep(1)"),
+        ("n3", n3, &["COMPUTED"][..], "n3.limit(1)"),
+        ("n4", n4, &of_n4[..], "n4.r_direct(1, rare), n4.calm(1)"),
+        ("n5", n5, &["HANDED"][..], "n5.limit(1)"),
+    ];
+    let mut main = String::from(
+        "import sys\n\nimport n1\nimport n2\nimport n3\nimport n4\nimport n5\n\nif __name__ == \"__main__\":\n    rare = len(sys.argv) > 1\n",
+    );
+    let mut files = vec![
+        ("mod.py".to_string(), module.to_string()),
+        ("deep.py".to_string(), logger.to_string()),
+        ("stars.py".to_string(), logger.to_string()),
+    ];
+    for (file, text, names, calls) in sources {
+        files.push((
+            format!("{file}.py"),
+            text.to_string() + &rare_readers(names),
+        ));
+        main.push_str(&format!("    print({calls})\n"));
+        for name in names {
+            main.push_str(&format!("    {file}.r_{}(1, rare)\n", name.to_lowercase()));
+        }
+    }
+    files.push(("main.py".to_string(), main));
+    let files: Vec<(&str, &str)> = files.iter().map(|(f, t)| (&f[..], &t[..])).collect();
+    let dir = tempfile::tempdir().unwrap();
+    let sample = py_sample(dir.path(), "binds", &files, &[("plain", "[]")]);
+    let report = suggest(&sample, false, dir.path());
+    let kept: Vec<&str> = report["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["id"].as_str().unwrap())
+        .filter(|id| id.starts_with('n'))
+        .collect();
+    let mut sorted = kept.clone();
+    sorted.sort_unstable();
+    assert_eq!(
+        sorted,
+        ["n1.py:height", "n1.py:width", "n2.py:keep", "n4.py:calm"]
+    );
+    for (id, code) in [
+        ("n1.py:r_loop", "io"),
+        ("n1.py:r_second", "io"),
+        ("n1.py:r_held", "bundle"),
+        ("n1.py:r_walrus", "io"),
+        ("n1.py:r_inif", "io"),
+        ("n1.py:r_incomp", "io"),
+        ("n1.py:r_captured", "io"),
+        ("n1.py:r_declared", "dynamic"),
+        ("n1.py:r_star", "dynamic"),
+        ("n2.py:r_plain", "dynamic"),
+        ("n2.py:r_replaced", "dynamic"),
+        ("n2.py:r_ofmodule", "dynamic"),
+        ("n3.py:limit", "dynamic"),
+        ("n4.py:r_child", "io"),
+        ("n4.py:r_ofclass", "dynamic"),
+        ("n4.py:r_later", "dynamic"),
+        ("n4.py:r_inherited", "dynamic"),
+        ("n4.py:r_twice", "dynamic"),
+        ("n4.py:r_inbody", "dynamic"),
+        ("n4.py:r_deep", "io"),
+        ("n4.py:r_direct", "io"),
+        ("n5.py:limit", "dynamic"),
+    ] {
+        let e = entry(&report, id);
+        assert!(codes(e).contains(&code.to_string()), "{id}: {e}");
+    }
+}
+
+/// Names bound by more than assignments (issue #106) on worst shapes,
+/// n = 2000 and 4000 (4000 within three times 2000 plus a second): n names
+/// bound through the module's dict, n by `:=` in a comprehension, n to the
+/// end of a chain of module attributes and n to a constant of one class,
+/// each used by a function of its own. 4000 stays within twice the same functions using names assigned
+/// one by one, plus two seconds: a growth from n to 2n alone may hide a
+/// module read again for every name.
+#[test]
+fn facts_follow_names_bound_by_other_statements_of_2000_in_time() {
+    let mut took = Vec::new();
+    for (n, plain) in [(2000usize, false), (4000, false), (4000, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        write(&dir.path().join("deep.py"), "OUT = print\n");
+        write(&dir.path().join("mod.py"), "import deep\n");
+        let mut text = String::from("import mod\n\n\nclass Of:\n");
+        for i in 0..n {
+            text.push_str(&format!("    N{i} = {i}\n"));
+        }
+        for i in 0..n {
+            text.push_str(&if plain {
+                format!("A{i} = print\nB{i} = print\nC{i} = print\nD{i} = {i}\n")
+            } else {
+                format!("globals()[\"A{i}\"] = print\n[(B{i} := print) for _ in (1,)]\nC{i} = mod.deep.OUT\nD{i} = Of.N{i}\n")
+            });
+        }
+        for i in 0..n {
+            text.push_str(&format!(
+                "\n\ndef f{i}(k: int) -> int:\n    A{i}(k)\n    B{i}(k)\n    C{i}(k)\n    return k + D{i}\n"
+            ));
+        }
+        write(&dir.path().join("names.py"), &text);
+        let mut fastest = f64::MAX;
+        for _ in 0..2 {
+            let started = Instant::now();
+            let facts =
+                rustport::partial::read_facts(dir.path()).unwrap_or_else(|e| panic!("{e:?}"));
+            let elapsed = started.elapsed();
+            assert!(elapsed.as_secs() < 60, "n={n}: {elapsed:?}");
+            assert_eq!(facts.functions.len(), n);
+            for i in [0, n - 1] {
+                let id = format!("names.py:f{i}");
+                let f = facts.functions.iter().find(|f| f.id == id).unwrap();
+                assert_eq!(f.builtins, ["print"], "{id}");
+                assert!(f.made_unknown.is_empty(), "{id}: {f:?}");
+                let unknown: Vec<&str> = f.unknown_calls.iter().map(|(_, c)| c.as_str()).collect();
+                let expected = if plain {
+                    Vec::new()
+                } else {
+                    vec![format!("A{i}")]
+                };
+                assert_eq!(unknown, expected, "{id}");
+            }
+            fastest = fastest.min(elapsed.as_secs_f64());
+        }
+        took.push(fastest);
+    }
+    assert!(
+        took[1] < 3.0 * took[0] + 1.0,
+        "n=2000 {:.2}s, n=4000 {:.2}s",
+        took[0],
+        took[1]
+    );
+    assert!(
+        took[1] < 2.0 * took[2] + 2.0,
+        "bound by other statements {:.2}s, assigned {:.2}s",
+        took[1],
+        took[2]
+    );
+}
+
+/// Issue #106 (reviews of PR #130): which of the ways a module-level name
+/// is bound ran last is not known, so a use of it is a use of each: an
+/// import and its fallback, called (`direct(k)`) or handed something to
+/// call (`fold(HOOK, [k])`), whichever side a project module, a lambda, a
+/// `def` or an assignment is, in either order, and also behind another
+/// module (`compat`), where `compat.getLogger` is logging's. Each of these
+/// prints on a branch the case never takes and is left out; a name whose
+/// ways are all harmless stays (`calm`), `None` among them. A name bound in
+/// 8 ways is followed, one more and what it holds is not known.
+#[test]
+fn suggest_follows_every_way_a_name_is_bound() {
+    let helpers = r#"SINK = print
+
+
+def loud(k):
+    print(k)
+    return k
+
+
+def stub(f, xs):
+    return [f(x) for x in xs]
+
+
+def quiet(f, xs):
+    return xs
+
+
+def calm(k: int) -> int:
+    return k + 1
+"#;
+    let compat = r#"import logging
+from logging import getLogger
+
+try:
+    from fastlog import log
+except ImportError:
+    log = print
+try:
+    from helpers import stub as fold
+except ImportError:
+    from itertools import starmap as fold
+"#;
+    let two = |first: &str, second: &str| {
+        format!("try:\n    {first}\nexcept ImportError:\n    {second}\n")
+    };
+    let mut ways = String::from(
+        "import compat\nimport helpers\nfrom compat import log as shared\nfrom helpers import loud\n\n\nclass Hook:\n    def __call__(self, *a):\n        print(a)\n        return 1\n\n\nHOOK = Hook()\nMADE = compat.getLogger(\"a\")\nMADE2 = compat.logging.getLogger(\"b\")\n\n\ndef defined(k):\n    print(k)\n    return k\n\n\ndef assigned(k):\n    return k\n\n\ndef total(f, xs):\n    return xs\n\n\n",
+    );
+    for (first, second) in [
+        ("from fastlog import direct", "direct = print"),
+        ("from fastlog import sunk", "sunk = helpers.SINK"),
+        ("from fastlog import held", "held = loud"),
+        ("from fastlog import hooked", "hooked = HOOK"),
+        ("from fastlog import lam", "lam = lambda k: print(k)"),
+        ("import fastlog as whole", "whole = HOOK"),
+        (
+            "from fastlog import later",
+            "from helpers import loud as later",
+        ),
+        (
+            "from helpers import loud as early",
+            "from fastlog import early",
+        ),
+        ("from fastlog import defined", "pass"),
+        ("assigned = print", "pass"),
+        (
+            "from itertools import starmap as fold",
+            "from helpers import stub as fold",
+        ),
+        (
+            "from helpers import quiet as fold2",
+            "from itertools import starmap as fold2",
+        ),
+        ("from fastlog import total", "total = map"),
+        (
+            "from itertools import imap as fold3",
+            "fold3 = lambda f, xs: [f(x) for x in xs]",
+        ),
+        ("from fastlog import soft", "soft = abs"),
+        (
+            "from fastlog import soft2",
+            "from helpers import calm as soft2",
+        ),
+        ("from fastlog import soft3", "soft3 = None"),
+        ("from helpers import quiet as soft4", "soft4 = map"),
+    ] {
+        ways.push_str(&two(first, second));
+    }
+    for (name, count) in [("eight", 8), ("nine", 9)] {
+        for i in 0..count {
+            ways.push_str(&format!("from many{i} import pick as {name}\n"));
+        }
+    }
+    let called = [
+        "direct(k)",
+        "sunk(k)",
+        "held(k)",
+        "hooked(k)",
+        "lam(k)",
+        "whole(k)",
+        "later(k)",
+        "early(k)",
+        "defined(k)",
+        "assigned(k)",
+        "shared(k)",
+        "compat.log(k)",
+        "fold(HOOK, [k])",
+        "fold2(HOOK, [k])",
+        "total(HOOK, [k])",
+        "fold3(HOOK, [k])",
+        "compat.fold(HOOK, [k])",
+        "MADE.warning(\"x\")",
+        "MADE2.warning(\"x\")",
+        "nine(k)",
+    ];
+    let calm = [
+        "soft(k)",
+        "soft2(k)",
+        "soft3 is None",
+        "soft4(abs, [k])",
+        "eight(k)",
+    ];
+    let mut main = String::from(
+        "import sys\n\nimport ways\n\nif __name__ == \"__main__\":\n    rare = len(sys.argv) > 1\n",
+    );
+    for (i, call) in called.iter().chain(&calm).enumerate() {
+        ways.push_str(&format!(
+            "\n\ndef r{i:02}(k: int, rare: bool) -> int:\n    if rare:\n        {call}\n    return k\n"
+        ));
+        main.push_str(&format!("    print(ways.r{i:02}(1, rare))\n"));
+    }
+    let mut files = vec![
+        ("helpers.py".to_string(), helpers.to_string()),
+        ("compat.py".to_string(), compat.to_string()),
+        ("ways.py".to_string(), ways),
+        ("main.py".to_string(), main),
+    ];
+    for i in 0..9 {
+        files.push((
+            format!("many{i}.py"),
+            format!("def pick(k: int) -> int:\n    return k + {i}\n"),
+        ));
+    }
+    let files: Vec<(&str, &str)> = files.iter().map(|(f, t)| (&f[..], &t[..])).collect();
+    let dir = tempfile::tempdir().unwrap();
+    let sample = py_sample(dir.path(), "ways", &files, &[("plain", "[]")]);
+    let report = suggest(&sample, false, dir.path());
+    let kept: Vec<&str> = called
+        .iter()
+        .chain(&calm)
+        .enumerate()
+        .filter(|(i, _)| codes(entry(&report, &format!("ways.py:r{i:02}"))).is_empty())
+        .map(|(_, call)| *call)
+        .collect();
+    assert_eq!(kept, calm);
+    let of = |call: &str| {
+        let i = called.iter().position(|c| *c == call).unwrap();
+        codes(entry(&report, &format!("ways.py:r{i:02}")))
+    };
+    for (call, code) in [
+        ("direct(k)", "io"),
+        ("sunk(k)", "io"),
+        ("later(k)", "bundle"),
+        ("early(k)", "bundle"),
+        ("hooked(k)", "dynamic"),
+        ("fold(HOOK, [k])", "dynamic"),
+        ("total(HOOK, [k])", "dynamic"),
+        ("MADE.warning(\"x\")", "io"),
+        ("MADE2.warning(\"x\")", "io"),
+        ("nine(k)", "dynamic"),
+    ] {
+        assert!(
+            of(call).contains(&code.to_string()),
+            "{call}: {:?}",
+            of(call)
+        );
+    }
+}
+
+/// Issue #106: a name a function's body imports and binds again is what
+/// either gives. Another name of `map` counts however it is assigned (a
+/// hint, a tuple, `:=`), and calling the name is an unknown call when what
+/// binds it names nothing (a call's result, a loop), or when the body
+/// imports it from two modules one of which is the project's. A constant or
+/// a lambda, and a second name of the same module, add nothing.
+#[test]
+fn facts_follow_a_name_a_body_imports_and_binds_again() {
+    let shapes = [
+        ("im: object = map", "HOOK"),
+        ("im, other = map, zip", "HOOK"),
+        ("(im := map)", "HOOK"),
+        ("im = choose()", "im"),
+        ("im, other = choose()", "im"),
+        ("for im in [map]: pass", "im"),
+        ("from helpers import stub as im", "im"),
+        ("im = None", ""),
+        ("im = lambda f, xs: xs", ""),
+        ("from math import fsum as im", ""),
+    ];
+    let mut text = String::from(
+        "class Hook:\n    def __call__(self, *a):\n        print(a)\n        return 1\n\n\nHOOK = Hook()\n\n\ndef choose():\n    return map\n",
+    );
+    for (i, (second, _)) in shapes.iter().enumerate() {
+        text.push_str(&format!(
+            "\n\ndef f{i}(k):\n    try:\n        from math import sumprod as im\n    except ImportError:\n        {second}\n    return im(HOOK, [k])\n"
+        ));
+    }
+    let dir = tempfile::tempdir().unwrap();
+    write(&dir.path().join("body.py"), &text);
+    write(
+        &dir.path().join("helpers.py"),
+        "def stub(f, xs):\n    return [f(x) for x in xs]\n",
+    );
+    let facts = rustport::partial::read_facts(dir.path()).unwrap_or_else(|e| panic!("{e:?}"));
+    for (i, (second, unknown)) in shapes.iter().enumerate() {
+        let id = format!("body.py:f{i}");
+        let f = facts.functions.iter().find(|f| f.id == id).unwrap();
+        let mut calls: Vec<&str> = f.unknown_calls.iter().map(|(_, c)| c.as_str()).collect();
+        calls.sort_unstable();
+        let mut expected: Vec<&str> = unknown.split_whitespace().collect();
+        expected.sort_unstable();
+        assert_eq!(calls, expected, "{second}: {f:?}");
+    }
+}
+
+/// Issue #106: a name a function's body imports from outside modules is of
+/// each of them, whichever import ran (`subprocess`, then `math`, of which
+/// only the last was read), and calling it is no unknown call. Past 8
+/// modules calling it is one.
+#[test]
+fn facts_follow_a_name_a_body_imports_from_outside_modules() {
+    let mut text = String::from(
+        "def run(k):\n    try:\n        from subprocess import run as go\n    except ImportError:\n        from math import floor as go\n    return go(k)\n\n\ndef load(k):\n    try:\n        import cjson as js\n    except ImportError:\n        import json as js\n    return js.loads(k)\n",
+    );
+    for count in [8, 9] {
+        text.push_str(&format!("\n\ndef of_{count}(k):\n"));
+        for i in 0..count {
+            text.push_str(&format!("    from out{i} import go\n"));
+        }
+        text.push_str("    return go(k)\n");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    write(&dir.path().join("body.py"), &text);
+    let facts = rustport::partial::read_facts(dir.path()).unwrap_or_else(|e| panic!("{e:?}"));
+    let of = |name: &str| {
+        let id = format!("body.py:{name}");
+        let f = facts.functions.iter().find(|f| f.id == id).unwrap();
+        let calls: Vec<String> = f.unknown_calls.iter().map(|(_, c)| c.clone()).collect();
+        (f.external.clone(), calls)
+    };
+    assert_eq!(of("run").0, ["math", "subprocess"]);
+    assert_eq!(of("run").1, [""; 0]);
+    assert_eq!(of("load").0, ["cjson", "json"]);
+    assert_eq!(of("load").1, [""; 0]);
+    let eight: Vec<String> = (0..8).map(|i| format!("out{i}")).collect();
+    assert_eq!(of("of_8").0, eight);
+    assert_eq!(of("of_8").1, [""; 0]);
+    assert_eq!(of("of_9").1, ["go"]);
+}
+
+/// Names bound more than once (issue #106) on worst shapes, n = 2000 and
+/// 4000 (4000 within three times 2000 plus a second): a chain of n names,
+/// each an import or the one before it; one name imported from n modules,
+/// used by n functions; and a function binding a name it imports n times.
+/// 4000 stays within twice the same functions using names bound once, plus
+/// two seconds: a growth from n to 2n alone may hide a chain or the ways
+/// of a name followed again for every function.
+#[test]
+fn facts_follow_names_bound_in_many_ways_of_2000_in_time() {
+    let mut took = Vec::new();
+    for (n, once) in [(2000usize, false), (4000, false), (4000, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut text = String::new();
+        for i in 0..n {
+            let before = match i {
+                0 => "print".to_string(),
+                _ => format!("log{}", i - 1),
+            };
+            text.push_str(&if once {
+                format!("log{i} = print\nmany{i} = print\n")
+            } else {
+                format!("try:\n    from fast import log{i}\nexcept ImportError:\n    log{i} = {before}\ntry:\n    from m{i} import many\nexcept ImportError:\n    many = print\n")
+            });
+        }
+        let binding = if once {
+            "x: object = map"
+        } else {
+            "im: object = map"
+        };
+        text.push_str(&format!(
+            "\n\ndef body(k):\n    from itertools import starmap as im\n{}    return im(k, [k])\n",
+            format!("    {binding}\n").repeat(n)
+        ));
+        for i in 0..n {
+            let many = if once {
+                format!("many{i}")
+            } else {
+                "many".to_string()
+            };
+            text.push_str(&format!(
+                "\n\ndef f{i}(k: int) -> int:\n    log{i}(k)\n    {many}(k)\n    return k\n"
+            ));
+        }
+        write(&dir.path().join("ways.py"), &text);
+        let mut fastest = f64::MAX;
+        for _ in 0..2 {
+            let started = Instant::now();
+            let facts =
+                rustport::partial::read_facts(dir.path()).unwrap_or_else(|e| panic!("{e:?}"));
+            let elapsed = started.elapsed();
+            assert!(elapsed.as_secs() < 60, "n={n}: {elapsed:?}");
+            let of = |id: &str| facts.functions.iter().find(|f| f.id == id).unwrap();
+            let last = of(&format!("ways.py:f{}", n - 1));
+            assert_eq!(last.builtins, ["print"], "{last:?}");
+            assert_eq!(last.unknown_calls.len(), usize::from(!once), "{last:?}");
+            assert_eq!(of("ways.py:body").unknown_calls.len(), 1);
+            fastest = fastest.min(elapsed.as_secs_f64());
+        }
+        took.push(fastest);
+    }
+    assert!(
+        took[1] < 3.0 * took[0] + 1.0,
+        "n=2000 {:.2}s, n=4000 {:.2}s",
+        took[0],
+        took[1]
+    );
+    assert!(
+        took[1] < 2.0 * took[2] + 2.0,
+        "bound in many ways {:.2}s, once {:.2}s",
+        took[1],
+        took[2]
+    );
+}
+
+/// Issue #106: a method is put on a class from outside its body by more
+/// than a module-level `Cls.name = f`: in a function called at import, by
+/// a decorator, `type.__setattr__` or `setattr` by another name, as the
+/// target of a tuple, a loop or a `with`, on a loop's or a parameter's
+/// class or on `type(x)`. A call of each name on a branch the case never
+/// takes is left out, and so is one using what a class attribute holds
+/// after such a store (`OUT`). A name stored on an instance the code made
+/// (`rindex`), a name the class body itself defines (`removeprefix`) and
+/// one put nowhere (`isdigit`) stay.
+#[test]
+fn suggest_counts_methods_put_on_a_class_by_any_statement() {
+    let text = r#"import builtins
+import contextlib
+import logging
+from dataclasses import dataclass
+
+
+def shout(self, k):
+    print(k)
+    return k
+
+
+@contextlib.contextmanager
+def holder():
+    yield shout
+
+
+class Loud:
+    @classmethod
+    def add(cls, f):
+        cls.split = f
+
+
+class Loud2:
+    OUT = None
+    SIZE = 1
+
+
+@dataclass
+class Calm:
+    base: int
+
+    def removeprefix(self, k):
+        return self.base + k
+
+
+def install():
+    Loud.strip = shout
+    Loud2.OUT = logging.getLogger("out")
+
+
+def install_on(cls):
+    cls.format = shout
+
+
+def by_object(x):
+    type(x).swapcase = shout
+
+
+def each():
+    for c in (Loud, Loud2):
+        c.partition = shout
+
+
+def register(cls):
+    setattr(cls, "title", shout)
+    return cls
+
+
+@register
+class Loud3:
+    pass
+
+
+class Setup:
+    Loud.rjust = shout
+
+    def run(self):
+        Loud.ljust = shout
+
+
+put = setattr
+Alias = Loud
+install()
+install_on(Loud)
+by_object(Loud())
+each()
+Loud.add(shout)
+Setup().run()
+type.__setattr__(Loud, "lower", shout)
+builtins.setattr(Loud, "find", shout)
+put(Loud, "rfind", shout)
+(lambda c: setattr(c, "center", shout))(Loud)
+Loud.upper, _rest = shout, None
+for Loud.splitlines in [shout]:
+    pass
+with holder() as Loud.count:
+    pass
+for _c in (Loud, Loud2):
+    _c.casefold = shout
+Alias.zfill = shout
+CALM = Calm(1)
+CALM.rindex = shout
+OUT = Loud2.OUT
+SIZE = Loud2.SIZE
+
+
+def out(k: int, rare: bool) -> int:
+    if rare:
+        OUT.warning("x")
+    return k
+
+
+def size(k: int) -> int:
+    return k + SIZE
+"#;
+    let left_out = [
+        "strip",
+        "format",
+        "swapcase",
+        "partition",
+        "title",
+        "rjust",
+        "ljust",
+        "split",
+        "lower",
+        "find",
+        "rfind",
+        "center",
+        "upper",
+        "splitlines",
+        "count",
+        "casefold",
+        "zfill",
+    ];
+    let stay = ["rindex", "removeprefix", "isdigit"];
+    let names = [&left_out[..], &stay[..]].concat();
+    let (callers, mut main) = rare_callers("put", &names, "Calm(1)");
+    main.push_str("    print(put.out(1, rare), put.size(1))\n");
+    let dir = tempfile::tempdir().unwrap();
+    let sample = py_sample(
+        dir.path(),
+        "put",
+        &[
+            ("put.py", (text.to_string() + &callers).as_str()),
+            ("main.py", main.as_str()),
+        ],
+        &[("plain", "[]")],
+    );
+    let report = suggest(&sample, false, dir.path());
+    let kept: Vec<&str> = names
+        .iter()
+        .copied()
+        .filter(|name| codes(entry(&report, &format!("put.py:q_{name}"))).is_empty())
+        .collect();
+    assert_eq!(kept, stay);
+    for name in left_out {
+        let e = entry(&report, &format!("put.py:q_{name}"));
+        assert_eq!(codes(e), ["method_calls"], "{name}: {e}");
+    }
+    let out = entry(&report, "put.py:out");
+    assert_eq!(codes(out), ["dynamic"], "{out}");
+    assert!(codes(entry(&report, "put.py:size")).is_empty());
+}
+
+/// What `attached_methods` says of a module with class `Loud`, an outside
+/// function `shout`, the names `NAMES` and `body`, for the two calls on an
+/// unhinted parameter it ends with, `lower` and `zfill`.
+fn put_names(names: &str, body: &str) -> Vec<String> {
+    let text = format!(
+        "import functools\nimport inspect\n\n\ndef shout(self, k):\n    print(k)\n    return k\n\n\nclass Loud:\n    def upper(self, k):\n        return k\n\n\nclass Quiet:\n    pass\n\n\nNAMES = {names}\n\n\n{body}\n\n\ndef calls(t, k: int) -> int:\n    return t.lower(k) + t.zfill(k)\n"
+    );
+    let dir = tempfile::tempdir().unwrap();
+    write(&dir.path().join("put.py"), &text);
+    let facts = rustport::partial::read_facts(dir.path()).unwrap_or_else(|e| panic!("{e:?}"));
+    facts.attached_methods
+}
+
+/// Issue #106: `setattr` under a computed name may put the name on any
+/// class it is handed, however the class gets there: in a loop, a list, a
+/// dict, a local, a default, through functions, methods, `partial`, `map`
+/// or a class decorator, as `type(x)`, a class method's `cls` or a
+/// subclass. Only `lower` is spelled in the module, so a call of it counts
+/// as unknown and one of `zfill` does not.
+#[test]
+fn facts_follow_classes_to_a_store_under_a_computed_name() {
+    let install = "def install(cls, name, f):\n    setattr(cls, name, f)\n\n\n";
+    for body in [
+        "setattr(Loud, NAMES[0], shout)",
+        "for C in (Loud, Quiet):\n    setattr(C, NAMES[0], shout)",
+        "ALL = [Loud, Quiet]\nfor C in ALL:\n    install(C, NAMES[0], shout)",
+        "ALL = [Loud]\n\n\ndef setup():\n    for c in ALL:\n        setattr(c, NAMES[0], shout)\n\n\nsetup()",
+        "def setup(x):\n    c = Loud if x else Quiet\n    setattr(c, NAMES[0], shout)\n\n\nsetup(1)",
+        "list(map(lambda c: setattr(c, NAMES[0], shout), [Loud]))",
+        "install(*[Loud, NAMES[0], shout])",
+        "install(cls=Loud, name=NAMES[0], f=shout)",
+        "functools.partial(install, Loud)(NAMES[0], shout)",
+        "functools.partial(setattr, Loud)(NAMES[0], shout)",
+        "put = install\nput(Loud, NAMES[0], shout)",
+        "def outer(kinds):\n    for kind in kinds:\n        install(kind, NAMES[0], shout)\n\n\nouter([Loud])",
+        "def outer(*kinds):\n    for kind in kinds:\n        setattr(kind, NAMES[0], shout)\n\n\nouter(Loud)",
+        "def mixin(*names):\n    def wrap(cls):\n        for n in names:\n            setattr(cls, n, shout)\n        return cls\n    return wrap\n\n\n@mixin(*NAMES)\nclass Mixed:\n    pass",
+        "class Put:\n    def __init__(self, cls):\n        self.cls = cls\n\n    def go(self, name):\n        setattr(self.cls, name, shout)\n\n\nPut(Loud).go(NAMES[0])",
+        "KINDS = {\"a\": Loud}\nsetattr(KINDS[\"a\"], NAMES[0], shout)",
+        "def kind():\n    return Loud\n\n\nsetattr(kind(), NAMES[0], shout)",
+        "def put(cls=Loud):\n    setattr(cls, NAMES[0], shout)\n\n\nput()",
+        "class Own:\n    def __init__(self):\n        setattr(type(self), NAMES[0], shout)\n\n\nOwn()",
+        "x = Loud()\nsetattr(x.__class__, NAMES[0], shout)",
+        "class Root:\n    def __init_subclass__(cls):\n        setattr(cls, NAMES[0], shout)\n\n\nclass Leaf(Root):\n    pass",
+        "class Leaf(Loud):\n    pass\n\n\nfor C in Loud.__subclasses__():\n    setattr(C, NAMES[0], shout)",
+        "[setattr(C, n, shout) for C in (Loud, Quiet) for n in NAMES]",
+    ] {
+        let body = format!("{install}{body}");
+        assert_eq!(put_names("[\"lower\"]", &body), ["lower"], "{body}");
+    }
+    // Objects that are no class, a literal that is no method, and no class
+    // handed anywhere.
+    for body in [
+        "def fill(box, d):\n    for n in NAMES:\n        setattr(box, n, d)\n\n\nfill(Loud(), 1)",
+        "class Box:\n    def __init__(self, **kw):\n        for n in NAMES:\n            setattr(self, n, kw)\n\n\nBox(a=1)",
+        "def fill(box: Quiet):\n    setattr(box, NAMES[0], shout)\n\n\nALL = [Loud]",
+        "BOX = Loud()\nsetattr(BOX, NAMES[0], shout)\nALL = [Loud]",
+        "setattr(inspect, NAMES[0], shout)\nALL = [Loud]",
+        "setattr(Loud, NAMES[0], 3)",
+        "def fill(box):\n    setattr(box, NAMES[0], shout)\n\n\nclass Leaf(Loud):\n    pass\n\n\nx: Loud = Leaf()\nif isinstance(x, Loud) and type(x) is not Loud:\n    raise ValueError(Loud.__name__)",
+    ] {
+        assert!(put_names("[\"lower\"]", body).is_empty(), "{body}");
+    }
+}
+
+/// Issue #106: which names a computed store may put on a class: those the
+/// module spells (a string, words it splits, a function's name, a keyword,
+/// an enum's member), those a composed name's constant start or end fits,
+/// a method's when the class's own names are listed, and any when another
+/// object's are or when a call or a slice makes the name. At most 64
+/// different starts and ends are kept; one more, and it may be any name.
+#[test]
+fn facts_narrow_a_computed_name_to_what_the_code_can_make() {
+    let both = ["lower", "zfill"];
+    for (body, expected) in [
+        (
+            "for n in \"lower, title\".split(\", \"):\n    setattr(Loud, n, shout)",
+            &both[..1],
+        ),
+        (
+            "def fill(cls, **kw):\n    for n, f in kw.items():\n        setattr(cls, n, f)\n\n\nfill(Loud, lower=shout)",
+            &both[..1],
+        ),
+        (
+            "def lower(self, k):\n    return k\n\n\nsetattr(Loud, lower.__name__, lower)",
+            &both[..1],
+        ),
+        (
+            "class Kind:\n    lower = 1\n\n\nfor n in Kind:\n    setattr(Loud, n.name, shout)",
+            &both[..1],
+        ),
+        (
+            "for n in NAMES:\n    setattr(Loud, \"lo\" + n, shout)",
+            &both[..1],
+        ),
+        (
+            "for n in NAMES:\n    name = f\"{n}wer\"\n    setattr(Loud, name, shout)",
+            &both[..1],
+        ),
+        ("setattr(Loud, \"lo%s\" % NAMES[0], shout)", &both[..1]),
+        (
+            "setattr(Loud, \"lo{}\".format(NAMES[0]), shout)",
+            &both[..1],
+        ),
+        ("setattr(Loud, NAMES[0][1:].lower(), shout)", &both[..]),
+        (
+            "class Sub:\n    def lower(self, k):\n        return k\n\n\ndef noisy(cls):\n    for n in list(vars(cls)):\n        setattr(cls, n, shout)\n\n\nnoisy(Sub)",
+            &both[..1],
+        ),
+        (
+            "for n in NAMES:\n    n += \"wer\"\n    setattr(Loud, n, shout)",
+            &both[..1],
+        ),
+        (
+            "for n in (\"LOWER\", \"Title\"):\n    n = n.lower()\n    setattr(Loud, n, shout)",
+            &both[..1],
+        ),
+        ("setattr(Loud, NAMES[0], shout)", &both[..0]),
+        ("setattr(Loud, NAMES[0].upper(), shout)", &both[..0]),
+        (
+            "for n in list(NAMES):\n    setattr(Loud, n, shout)",
+            &both[..0],
+        ),
+        (
+            "for n, low in [(x, x.lower()) for x in NAMES]:\n    setattr(Loud, n, shout)",
+            &both[..0],
+        ),
+        (
+            "for n in NAMES:\n    setattr(Loud, \"x\" + n, shout)",
+            &both[..0],
+        ),
+        (
+            "def strip(self, k):\n    \"\"\"lower\"\"\"\n    return k\n\n\nsetattr(Loud, strip.__name__, strip)",
+            &both[..0],
+        ),
+        (
+            "setattr(Loud, NAMES[0].replace(\"-\", \"_\"), shout)",
+            &both[..],
+        ),
+        ("setattr(Loud, NAMES[0][1:], shout)", &both[..]),
+        (
+            "for n in NAMES:\n    n = n.strip()\n    setattr(Loud, n, shout)",
+            &both[..],
+        ),
+        (
+            "def fill(cls):\n    for n in (x[1:] for x in NAMES):\n        setattr(cls, n, shout)\n\n\nfill(Loud)",
+            &both[..],
+        ),
+        (
+            "for n in map(str.lower, NAMES):\n    setattr(Loud, n, shout)",
+            &both[..],
+        ),
+        ("for n in dir(str):\n    setattr(Loud, n, shout)", &both[..]),
+        (
+            "def fill(cls, of):\n    for n in vars(of):\n        setattr(cls, n, shout)\n\n\nfill(Loud, str)",
+            &both[..],
+        ),
+        (
+            "for n, _ in inspect.getmembers(str):\n    setattr(Loud, n, shout)",
+            &both[..],
+        ),
+    ] {
+        assert_eq!(put_names("[\"x\"]", body), expected, "{body}");
+    }
+    for (parts, expected) in [(64, &both[..0]), (65, &both[..])] {
+        let body: String = (0..parts)
+            .map(|i| format!("setattr(Loud, \"p{i}_\" + NAMES[0], shout)\n"))
+            .collect();
+        assert_eq!(put_names("[\"x\"]", &body), expected, "{parts}");
+    }
+}
+
+/// Methods put on classes from outside (issue #106) on worst shapes,
+/// n = 2000 and 4000 (4000 within three times 2000 plus a second): n
+/// classes handed to a function putting a computed name on them; n names
+/// put on one class, each called by a subclass of its own; n names put
+/// together in one function; n locals holding an object. Each of n
+/// functions calls a name put so. 4000 stays within twice the same code
+/// without the stores, plus two seconds: a growth from n to 2n alone may
+/// hide the classes or the stores read again for every call.
+#[test]
+fn facts_follow_methods_put_on_classes_of_2000_in_time() {
+    let mut took = Vec::new();
+    for (n, plain) in [(2000usize, false), (4000, false), (4000, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = |statement: String| if plain { "pass".to_string() } else { statement };
+        let mut text = String::from(
+            "NAMES = [\"run\"]\n\n\ndef shout(self):\n    print(1)\n\n\nclass Base:\n    pass\n",
+        );
+        for i in 0..n {
+            text.push_str(&format!(
+                "\n\nclass C{i}(Base):\n    def go(self):\n        return self.m{i}()\n\n\nif True:\n    {}\n",
+                store(format!("Base.m{i} = shout"))
+            ));
+        }
+        text.push_str(&format!(
+            "\n\ndef put(cls, name):\n    {}\n",
+            store("setattr(cls, name, shout)".to_string())
+        ));
+        for i in 0..n {
+            text.push_str(&format!("\n\nput(C{i}, NAMES[0])"));
+        }
+        text.push_str("\n\n\ndef composed(cls, name):\n    pass\n");
+        for i in 0..n {
+            text.push_str(&format!(
+                "    {}\n    x{i} = C{i}()\n    {}\n",
+                store(format!("setattr(cls, \"p{i}_\" + name, shout)")),
+                store(format!("setattr(x{i}, name, 1)"))
+            ));
+        }
+        text.push_str("\n\ncomposed(Base, \"x\")\n");
+        write(&dir.path().join("put.py"), &text);
+        let calls: String = (0..n)
+            .map(|i| {
+                format!("\n\ndef f{i}(t, k: int) -> int:\n    return t.run(k) + t.p{i}_x(k)\n")
+            })
+            .collect();
+        write(&dir.path().join("calls.py"), &calls);
+        let mut fastest = f64::MAX;
+        for _ in 0..2 {
+            let started = Instant::now();
+            let facts =
+                rustport::partial::read_facts(dir.path()).unwrap_or_else(|e| panic!("{e:?}"));
+            let elapsed = started.elapsed();
+            assert!(elapsed.as_secs() < 60, "n={n}: {elapsed:?}");
+            let has = |name: &str| facts.attached_methods.iter().any(|m| m == name);
+            assert_eq!(has("run"), !plain);
+            assert_eq!(has(&format!("p{}_x", n - 1)), !plain);
+            assert_eq!(has(&format!("m{}", n - 1)), !plain);
+            fastest = fastest.min(elapsed.as_secs_f64());
+        }
+        took.push(fastest);
+    }
+    assert!(
+        took[1] < 3.0 * took[0] + 1.0,
+        "n=2000 {:.2}s, n=4000 {:.2}s",
+        took[0],
+        took[1]
+    );
+    assert!(
+        took[1] < 2.0 * took[2] + 2.0,
+        "with the stores {:.2}s, without {:.2}s",
+        took[1],
+        took[2]
+    );
+}
+
+/// The facts of a project of `files`.
+fn facts_of(files: &[(&str, &str)]) -> rustport::partial::Facts {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, text) in files {
+        write(&dir.path().join(name), text);
+    }
+    rustport::partial::read_facts(dir.path()).unwrap_or_else(|e| panic!("{files:?}: {e:?}"))
+}
+
+/// The codes `suggest` leaves function `id` of a project of `files` out
+/// for, without running anything.
+fn codes_of(files: &[(&str, &str)], id: &str) -> Vec<String> {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, text) in files {
+        write(&dir.path().join("src").join(name), text);
+    }
+    codes(entry(&suggest(dir.path(), true, dir.path()), id))
+}
+
+/// Reviews of PR #134: the `for` of a comprehension has no line in
+/// Python's tree, and one storing to an attribute (`[0 for Loud.size in
+/// (1, 2)]`) ended the reading of the whole project. What it puts on a
+/// class counts as any other statement's.
+#[test]
+fn facts_read_an_attribute_the_for_of_a_comprehension_stores_to() {
+    for (body, expected) in [
+        ("[0 for Loud.size in (1, 2)]", vec!["size"]),
+        ("[0 for Loud.lower in [shout]]", vec!["lower"]),
+        (
+            "PAIRS = {k: 1 for k, Loud.zfill in [(1, shout)]}",
+            vec!["zfill"],
+        ),
+        (
+            "def put():\n    return {0 for Loud.lower in [shout]}",
+            vec!["lower"],
+        ),
+    ] {
+        assert_eq!(put_names("[\"x\"]", body), expected, "{body}");
+    }
+}
+
+/// Reviews of PR #134: what a comprehension or a lambda in a value binds is
+/// its own only inside it. A module-level name of the same spelling
+/// elsewhere in the value (`COMP`, `LAMBDA`), in the first iterable (`OWN`)
+/// or in a lambda's default (`DEFAULT`) is the module's, and `:=` binds the
+/// module's (`CHILD`), so a function using the value uses the logger. The
+/// items a comprehension goes through stay apart from a logger of the same
+/// name (`CALM`), and so does a lambda's parameter (`CALMER`).
+#[test]
+fn suggest_tells_a_name_a_comprehension_binds_from_the_modules() {
+    let text = r#"import logging
+
+LOG = logging.getLogger("a")
+SUB = logging.getLogger("s")
+COMP = {"main": LOG, "names": [LOG for LOG in ("x",)]}
+OWN = {"a": LOG for LOG in [LOG]}
+LAMBDA = (LOG, lambda LOG: LOG)
+DEFAULT = lambda LOG=LOG: LOG
+CHILD = (SUB := SUB.getChild("b"))
+CALM = [LOG.strip() for LOG in ("a ", "b ")]
+CALMER = lambda LOG: 1
+"#;
+    let left_out = ["COMP", "OWN", "LAMBDA", "DEFAULT", "CHILD"];
+    let names = [&left_out[..], &["CALM", "CALMER"]].concat();
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        &dir.path().join("src/named.py"),
+        &(text.to_string() + &rare_readers(&names)),
+    );
+    let report = suggest(dir.path(), true, dir.path());
+    let with_io: Vec<&str> = names
+        .iter()
+        .copied()
+        .filter(|name| {
+            let e = entry(&report, &format!("named.py:r_{}", name.to_lowercase()));
+            codes(e).contains(&"io".to_string())
+        })
+        .collect();
+    assert_eq!(with_io, left_out);
+    for name in ["calm", "calmer"] {
+        let e = entry(&report, &format!("named.py:r_{name}"));
+        assert!(codes(e).is_empty(), "{e}");
+    }
+}
+
+/// Reviews of PR #134: a method called on a field nothing says the class of
+/// (`self.log.info(..)`) is an unknown call, also when some other class is
+/// given a method of that name from outside, whatever the statement.
+#[test]
+fn facts_count_an_unhinted_fields_method_other_classes_are_given() {
+    for install in [
+        "",
+        "Other.info = plain",
+        "Other.info, _ = plain, 1",
+        "def install():\n    Other.info = plain\n\n\ninstall()",
+        "def install(cls):\n    cls.info = plain\n\n\ninstall(Other)",
+        "type.__setattr__(Other, \"info\", plain)",
+        "setattr(Other, \"in\" + \"fo\", plain)",
+    ] {
+        let text = format!(
+            "import logging\n\n\ndef plain(self, k):\n    return k\n\n\nclass Other:\n    pass\n\n\nclass Store:\n    def __init__(self):\n        self.log = logging.getLogger(\"a\")\n\n    def get(self, k: int) -> int:\n        self.log.info(\"x\")\n        return k\n\n\n{install}\n"
+        );
+        let facts = facts_of(&[("app.py", &text)]);
+        let get = facts.functions.iter().find(|f| f.id == "app.py:Store.get");
+        let calls: Vec<&str> = get
+            .unwrap()
+            .unknown_calls
+            .iter()
+            .map(|(_, c)| c.as_str())
+            .collect();
+        assert_eq!(calls, ["self.log.info"], "{install}");
+    }
+}
+
+/// Reviews of PR #134: a name a function's body imports from a project
+/// module is each thing that module may bind it to, as when the module
+/// imports it at the top level (`by_name`) or the body names it by the
+/// module (`by_module`): a `match` block, `:=`, a loop or a `with` binding
+/// it hides no import or assignment.
+#[test]
+fn facts_follow_every_way_of_a_name_a_body_imports_from_a_module() {
+    let of_logging = "from logging import warning as log\n";
+    for (compat, external, builtins) in [
+        ("log = str\n".to_string(), vec![], vec!["str"]),
+        (
+            format!(
+                "{of_logging}match 1:\n    case 2:\n        def log(x):\n            return x\n"
+            ),
+            vec!["logging"],
+            vec![],
+        ),
+        (
+            format!("{of_logging}match 1:\n    case 2:\n        log = str\n"),
+            vec!["logging"],
+            vec!["str"],
+        ),
+        (
+            format!("{of_logging}(log := str)\n"),
+            vec!["logging"],
+            vec!["str"],
+        ),
+        (
+            format!("{of_logging}for log in [str]:\n    pass\n"),
+            vec!["logging"],
+            vec!["str"],
+        ),
+        (
+            "def log(x):\n    return x\n\n\nif len(__name__) > 1:\n    log = print\n".to_string(),
+            vec![],
+            vec!["print"],
+        ),
+    ] {
+        let facts = facts_of(&[
+            ("compat.py", &compat),
+            (
+                "app.py",
+                "import compat as c\nfrom compat import log as outer\n\n\ndef by_name(k):\n    return outer(k)\n\n\ndef by_module(k):\n    return c.log(k)\n\n\ndef in_body(k):\n    from compat import log\n\n    return log(k)\n",
+            ),
+        ]);
+        for name in ["by_name", "by_module", "in_body"] {
+            let id = format!("app.py:{name}");
+            let f = facts.functions.iter().find(|f| f.id == id).unwrap();
+            assert_eq!(f.external, external, "{name}: {compat}");
+            assert_eq!(f.builtins, builtins, "{name}: {compat}");
+        }
+    }
+}
+
+/// Reviews of PR #134: what a `def` in a `match` block does is in no
+/// record, so calling it is an unknown call, with a star import beside it
+/// or without. Reading a name a loop or `:=` binds beside a star import is
+/// reading what those give: a function using such a constant stays.
+#[test]
+fn facts_count_a_call_of_a_name_bound_beside_a_star_import() {
+    let text = "for WIDTH in [3]:\n    pass\n(HEIGHT := 4)\nmatch 1:\n    case 2:\n        def log(x):\n            return x\n\n\ndef calls(k):\n    return log(k)\n\n\ndef reads(k):\n    return WIDTH + HEIGHT + k\n";
+    for star in ["", "from stars import *\n"] {
+        let facts = facts_of(&[
+            ("stars.py", "OUT = 1\n"),
+            ("app.py", &format!("{star}{text}")),
+        ]);
+        let of = |id: &str| facts.functions.iter().find(|f| f.id == id).unwrap();
+        let calls: Vec<&str> = of("app.py:calls")
+            .unknown_calls
+            .iter()
+            .map(|(_, c)| c.as_str())
+            .collect();
+        assert_eq!(calls, ["log"], "{star}");
+        assert_eq!(of("app.py:calls").calls, ["app.py:log"], "{star}");
+        let reads = of("app.py:reads");
+        assert!(reads.made_unknown.is_empty(), "{star}{reads:?}");
+    }
+}
+
+/// Reviews of PR #134: a `def`, a `class` or an import is what its name
+/// gives only until something else binds the name: the module's dict or
+/// object, a `match` pattern, `:=` or another function's `global`. It may
+/// then be what is not known (`dynamic`), or what is bound (`print`: `io`).
+/// A module only reading its dict changes nothing, and neither does
+/// another name bound so.
+#[test]
+fn suggest_counts_a_def_or_an_import_something_else_binds_again() {
+    let defined = "def log(x):\n    return x\n";
+    let imported = "from math import floor as log\n";
+    let used = "\n\ndef f(k: int) -> int:\n    if k > 5:\n        log(\"x\")\n    return k\n";
+    for (again, code) in [
+        ("globals()[\"log\"] = print", "dynamic"),
+        ("import sys\n\nsys.modules[__name__].log = print", "dynamic"),
+        (
+            "def setup():\n    global log\n    log = print\n\n\nsetup()",
+            "dynamic",
+        ),
+        ("match print:\n    case log:\n        pass", "io"),
+        ("(log := print)", "io"),
+    ] {
+        for first in [defined, imported] {
+            let codes = codes_of(
+                &[("app.py", &format!("{first}\n\n{again}\n{used}"))],
+                "app.py:f",
+            );
+            assert!(
+                codes.contains(&code.to_string()),
+                "{first}{again}: {codes:?}"
+            );
+        }
+    }
+    for other in [
+        "KEYS = sorted(globals())",
+        "globals()[\"other\"] = print",
+        "def setup():\n    global other\n    other = print",
+        "match print:\n    case other:\n        pass",
+    ] {
+        for first in [defined, imported] {
+            let codes = codes_of(
+                &[("app.py", &format!("{first}\n\n{other}\n{used}"))],
+                "app.py:f",
+            );
+            assert!(codes.is_empty(), "{first}{other}: {codes:?}");
+        }
+    }
+    // A way to a name its module has by a star import only is unknown.
+    for (fast, stays) in [("from helpers import *\n", false), ("log = str\n", true)] {
+        let codes = codes_of(
+            &[
+                ("helpers.py", "log = print\n"),
+                ("fast.py", fast),
+                ("slow.py", "def log(x):\n    return x\n"),
+                (
+                    "app.py",
+                    &format!(
+                        "try:\n    from fast import log\nexcept ImportError:\n    from slow import log\n{used}"
+                    ),
+                ),
+            ],
+            "app.py:f",
+        );
+        assert_eq!(codes.is_empty(), stays, "{fast}: {codes:?}");
+    }
+}
+
+/// Reviews of PR #134: what entering or going through an object of a
+/// project class gives is not known (`Session.__enter__` returns a
+/// logger), so a function using the name bound to it is left out. A
+/// literal's items and a class's own constant are.
+#[test]
+fn suggest_counts_names_bound_by_entering_or_going_through_an_object() {
+    let text = r#"import logging
+
+
+class Session:
+    SIZE = 3
+
+    def __enter__(self):
+        return logging.getLogger("a")
+
+    def __exit__(self, *exc):
+        return None
+
+    def __iter__(self):
+        return iter([logging.getLogger("b")])
+
+
+with Session() as ENTERED:
+    pass
+for ITEM in Session():
+    pass
+for LISTED in [Session.SIZE, 4]:
+    pass
+"#;
+    let names = ["ENTERED", "ITEM", "LISTED"];
+    let app = text.to_string() + &rare_readers(&names);
+    let kept: Vec<&str> = names
+        .into_iter()
+        .filter(|name| {
+            let id = format!("app.py:r_{}", name.to_lowercase());
+            codes_of(&[("app.py", &app)], &id).is_empty()
+        })
+        .collect();
+    assert_eq!(kept, ["LISTED"]);
+}
+
+/// Reviews of PR #134: a hint naming a class two statements bind
+/// (`except ImportError: from slow import Box`, `else: from fast import
+/// Box`) is each of them, whichever comes last in the file, so a call of a
+/// method that prints in one of them is left out; one that prints in none
+/// stays. A method put on the name is put on each class it may be.
+#[test]
+fn suggest_follows_a_hint_to_every_class_its_name_may_be() {
+    let record = |body: &str| {
+        format!(
+            "from dataclasses import dataclass\n\n\n@dataclass\nclass Box:\n    width: int\n\n    def touch(self) -> int:\n        {body}\n        return self.width\n\n    def calm(self) -> int:\n        return self.width\n\n\ndef own(b: Box, k: int) -> int:\n    return b.calm() + k\n"
+        )
+    };
+    let (loud, quiet) = (record("print(1)"), record("pass"));
+    let uses = "\n\n\ndef touches(b: Box, k: int) -> int:\n    if k > 5:\n        return b.touch()\n    return k\n\n\ndef calms(b: Box, k: int) -> int:\n    return b.calm() + k\n";
+    for bind in [
+        "try:\n    import nothere\nexcept ImportError:\n    from one import Box\nelse:\n    from two import Box",
+        "try:\n    from one import Box\nexcept ImportError:\n    from two import Box",
+        "import sys\n\nif sys.platform == \"none\":\n    from one import Box\nelse:\n    from two import Box",
+        "import sys\nfrom one import Box\n\nmatch sys.platform:\n    case \"none\":\n        from two import Box",
+    ] {
+        let app = format!("{bind}{uses}");
+        for (one, two) in [(&loud, &quiet), (&quiet, &loud)] {
+            let files = [("one.py", one.as_str()), ("two.py", two), ("app.py", &app)];
+            assert_eq!(codes_of(&files, "app.py:touches"), ["bundle"], "{bind}");
+            assert!(codes_of(&files, "app.py:calms").is_empty(), "{bind}");
+        }
+        let files = [
+            ("one.py", quiet.as_str()),
+            ("two.py", &quiet),
+            ("app.py", &app),
+        ];
+        assert!(codes_of(&files, "app.py:touches").is_empty(), "{bind}");
+        let put = format!(
+            "{bind}\n\n\ndef noisy(self):\n    print(1)\n    return 1\n\n\nBox.calm = noisy\n"
+        );
+        let files = [
+            ("one.py", quiet.as_str()),
+            ("two.py", &quiet),
+            ("app.py", &put),
+        ];
+        for id in ["one.py:own", "two.py:own"] {
+            assert!(!codes_of(&files, id).is_empty(), "{id}: {bind}");
+        }
+    }
+}
+
+/// Reviews of PR #134: a name put on a class the code does not know
+/// (`install(cls)` with `cls.strip = noisy`, or with a computed name)
+/// counts also where a hint, a field's hint or the class itself says what
+/// the object is, whether the class has a method of that name or not, and
+/// however it is used. Another method of the same class stays.
+#[test]
+fn suggest_counts_methods_put_on_an_unknown_class_on_a_hinted_object() {
+    let base = "from dataclasses import dataclass\n\n\n@dataclass\nclass Box:\n    width: int\n\n    def strip(self) -> int:\n        return self.width\n\n    def grow(self) -> int:\n        return self.width + 1\n\n\n@dataclass\nclass Crate:\n    box: Box\n\n\ndef noisy(self) -> int:\n    print(1)\n    return 0\n";
+    let uses = [
+        "b.strip()",
+        "b.shout()",
+        "Box(k).strip()",
+        "Box.strip(b)",
+        "c.box.strip()",
+        "sorted([b], key=Box.strip)",
+        "list(map(Box.strip, [b]))",
+    ];
+    let mut text = String::new();
+    for (i, call) in uses.iter().enumerate() {
+        text.push_str(&format!(
+            "\n\ndef u{i}(b: Box, c: Crate, k: int) -> int:\n    if k > 5:\n        {call}\n    return k\n"
+        ));
+    }
+    text.push_str("\n\ndef grows(b: Box, k: int) -> int:\n    return b.grow() + k\n");
+    for install in [
+        "def install(cls):\n    cls.strip = noisy\n    cls.shout = noisy\n\n\ninstall(Box)",
+        "def install(cls, *names):\n    for name in names:\n        setattr(cls, name, noisy)\n\n\ninstall(Box, \"strip\", \"shout\")",
+        "for name in (\"strip\", \"shout\"):\n    setattr(Box, name, noisy)",
+        "list(map(setattr, [Box, Box], [\"strip\", \"shout\"], [noisy, noisy]))",
+    ] {
+        let app = format!("{base}\n\n{install}\n{text}");
+        let dir = tempfile::tempdir().unwrap();
+        write(&dir.path().join("src/app.py"), &app);
+        let report = suggest(dir.path(), true, dir.path());
+        let kept: Vec<&str> = uses
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| codes(entry(&report, &format!("app.py:u{i}"))).is_empty())
+            .map(|(_, call)| *call)
+            .collect();
+        assert!(kept.is_empty(), "{install}: {kept:?}");
+        let e = entry(&report, "app.py:grows");
+        assert!(codes(e).is_empty(), "{install}: {e}");
+    }
+}
+
+/// Reviews of PR #134: how an instance is made or read put on a class the
+/// code does not know (`cls.__init__ = init`) makes no class used as a
+/// value a record, as put on a class by its name: making one and reading
+/// its field run it. A plain attribute put so changes nothing.
+#[test]
+fn suggest_takes_a_class_given_a_hook_where_it_is_not_known_as_no_record() {
+    let text = |install: &str| {
+        format!(
+            "from dataclasses import dataclass\n\n\n@dataclass\nclass Box:\n    width: int\n\n\ndef hook(self, *a):\n    print(1)\n\n\n{install}\n\n\ndef makes(k: int) -> int:\n    return Box(k).width if k > 5 else k\n\n\ndef reads(b: Box) -> int:\n    return b.width\n"
+        )
+    };
+    for name in ["__init__", "__getattribute__", "__setattr__"] {
+        for install in [
+            format!("Box.{name} = hook"),
+            format!("def install(cls):\n    cls.{name} = hook\n\n\ninstall(Box)"),
+            format!(
+                "def install(cls, name):\n    setattr(cls, name, hook)\n\n\ninstall(Box, \"{name}\")"
+            ),
+        ] {
+            for id in ["app.py:makes", "app.py:reads"] {
+                let codes = codes_of(&[("app.py", &text(&install))], id);
+                assert!(!codes.is_empty(), "{id}: {install}");
+            }
+        }
+    }
+    let plain = text("def install(cls):\n    cls.label = 3\n\n\ninstall(Box)");
+    for id in ["app.py:makes", "app.py:reads"] {
+        let codes = codes_of(&[("app.py", &plain)], id);
+        assert!(codes.is_empty(), "{id}: {codes:?}");
+    }
+}
+
+/// Reviews of PR #134: the words a computed name is split from are found
+/// wherever the module spells them: a string split by another name, at
+/// another mark or in a loop's iterable. A part cut from a function's name
+/// may be any name. `setattr` handed to `map` puts what the lists beside it
+/// hold. Words the module does not spell are not put.
+#[test]
+fn facts_follow_split_words_and_setattr_handed_to_map() {
+    for (names, body, expected) in [
+        (
+            "\"lower x\"",
+            "for n in NAMES.split():\n    setattr(Loud, n, shout)",
+            vec!["lower"],
+        ),
+        (
+            "\"x:lower\"",
+            "for n in NAMES.split(\":\"):\n    setattr(Loud, n, shout)",
+            vec!["lower"],
+        ),
+        (
+            "[]",
+            "for n in sorted(\"x,lower\".split(\",\")):\n    setattr(Loud, n, shout)",
+            vec!["lower"],
+        ),
+        (
+            "[]",
+            "def method(f):\n    setattr(Loud, f.__name__.split(\"_\", 1)[1], f)\n    return f\n\n\n@method\ndef loud_lower(self, k):\n    print(k)\n    return k",
+            vec!["lower", "zfill"],
+        ),
+        (
+            "[]",
+            "list(map(setattr, [Loud], [\"lower\"], [shout]))",
+            vec!["lower"],
+        ),
+        (
+            "\"x y\"",
+            "for n in NAMES.split():\n    setattr(Loud, n, shout)",
+            vec![],
+        ),
+        ("[]", "list(map(setattr, [Loud], [\"x\"], [shout]))", vec![]),
+    ] {
+        let put: Vec<String> = put_names(names, body)
+            .into_iter()
+            .filter(|name| name == "lower" || name == "zfill")
+            .collect();
+        assert_eq!(put, expected, "{names} {body}");
+    }
+}
+
+/// Reviews of PR #134: a name of the class body in a method's default, a
+/// `type` alias (also another module's) and a type parameter in a hint are
+/// known, so the functions using them stay. A default naming a logger of
+/// the class body does not.
+#[test]
+fn suggest_keeps_class_constants_type_aliases_and_type_parameters() {
+    let files = [
+        ("kinds.py", "type Cells = list[int]\n"),
+        (
+            "app.py",
+            r#"import logging
+from dataclasses import dataclass
+
+from kinds import Cells
+
+type Row = list[int]
+
+
+@dataclass
+class Box:
+    width: int
+    SCALE = 3
+
+    def grow(self, by: int = SCALE) -> int:
+        return self.width * by
+
+
+class Teller:
+    LOG = logging.getLogger("a")
+
+    def tell(self, log=LOG) -> int:
+        return 1
+
+
+def grows(b: Box) -> int:
+    return b.grow()
+
+
+def tells(t: Teller) -> int:
+    return t.tell()
+
+
+def row(k: int) -> int:
+    cells: Row = [k]
+    return len(cells)
+
+
+def cells(k: int) -> int:
+    row: Cells = [k]
+    return len(row)
+
+
+def first[T](xs: list[T]) -> T:
+    best: T = xs[0]
+    return best
+
+
+def firsts(k: int) -> int:
+    return first([k])
+"#,
+        ),
+    ];
+    for name in ["Box.grow", "grows", "row", "cells", "firsts"] {
+        let codes = codes_of(&files, &format!("app.py:{name}"));
+        assert!(codes.is_empty(), "{name}: {codes:?}");
+    }
+    for name in ["Teller.tell", "tells"] {
+        let codes = codes_of(&files, &format!("app.py:{name}"));
+        assert!(!codes.is_empty(), "{name}");
+    }
+}
+
+/// Second review of PR #134: a `def` or a class in a `match` or `except*`
+/// block was read as a name like any other, but no record says what it
+/// does: a function calling it stayed, and its output was gone. It counts
+/// as not known, also where a `def` before it binds the name too.
+#[test]
+fn suggest_counts_what_a_block_read_last_defines_as_not_known() {
+    let loud = "        def log(x):\n            print(x)\n";
+    let matched = format!("import sys\n\nmatch sys.version_info:\n    case (3, *_):\n{loud}");
+    let caught =
+        format!("try:\n    import no_such_module\nexcept* ImportError:\n    if True:\n{loud}");
+    let again = format!("def log(x):\n    return x\n\n\n{matched}");
+    for defined in [&matched, &caught, &again] {
+        for used in ["log(\"x\")", "list(map(log, [k]))"] {
+            let f = format!("def f(k: int) -> int:\n    if k > 5:\n        {used}\n    return k\n");
+            let here = [("app.py", format!("{defined}\n\n{f}"))];
+            let there = [
+                ("logs.py", defined.to_string()),
+                ("app.py", format!("from logs import log\n\n\n{f}")),
+            ];
+            for files in [&here[..], &there[..]] {
+                let files: Vec<(&str, &str)> =
+                    files.iter().map(|(n, t)| (*n, t.as_str())).collect();
+                let codes = codes_of(&files, "app.py:f");
+                assert!(
+                    codes.contains(&"dynamic".to_string()),
+                    "{files:?}: {codes:?}"
+                );
+            }
+        }
+    }
+    let text = "import sys\n\nmatch sys.version_info:\n    case (3, *_):\n        class Base:\n            def touch(self):\n                print(1)\n\n\nclass Loud(Base):\n    def go(self, k: int) -> int:\n        self.touch()\n        return k\n";
+    let facts = facts_of(&[("app.py", text)]);
+    let go = facts.functions.iter().find(|f| f.id == "app.py:Loud.go");
+    let calls = &go.expect("the method").unknown_calls;
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(calls[0].1, "self.touch");
+}
+
+/// Second review of PR #134: a hint naming a project class in one branch
+/// and an outside one in the other (`except ImportError: class Logger`)
+/// took the object for the project's, so a call on it that class has no
+/// method for (`self.log.warning(..)`) was no unknown call, and a name on
+/// an object further down was looked for in that class alone.
+#[test]
+fn suggest_takes_an_object_whose_hint_may_name_an_outside_class_as_not_known() {
+    let own = "class Logger:\n        inner: \"Inner\"\n\n        def debug(self, text):\n            return None\n\n        def touch(self):\n            return None\n";
+    let tail = |hint: &str, body: &str| {
+        format!(
+            "\n\nclass Inner:\n    def touch(self):\n        return None\n\n\nclass Store:\n    log: {hint}\n\n    def __init__(self):\n        self.log = logging.getLogger(\"a\")\n\n    def get(self, k: int) -> int:\n        {body}\n        return k\n\n\nSTORES = [Store()]\n\n\ndef f(k: int) -> int:\n    if k > 5:\n        STORES[0].get(k)\n    return k\n"
+        )
+    };
+    let first = format!(
+        "import logging\n\ntry:\n    from logging import Logger\nexcept ImportError:\n    {own}"
+    );
+    let sinks = format!("if True:\n    {own}");
+    let second = "import logging\n\ntry:\n    from sinks import Logger\nexcept ImportError:\n    from logging import Logger\n";
+    for head in [first.as_str(), second] {
+        for hint in ["Logger", "Logger | None", "\"Logger\""] {
+            for body in [
+                "self.log.warning(\"x\")",
+                "self.log.inner.touch()",
+                "log = self.log\n        log.touch()",
+            ] {
+                let app = format!("{head}{}", tail(hint, body));
+                let files = [("sinks.py", sinks.as_str()), ("app.py", app.as_str())];
+                let codes = codes_of(&files, "app.py:Store.get");
+                assert!(!codes.is_empty(), "{app}");
+                let codes = codes_of(&files, "app.py:f");
+                assert!(!codes.is_empty(), "{app}");
+            }
+        }
+    }
+    // Two project classes: what is called on it is one of theirs.
+    let two = "try:\n    from sinks import Logger\nexcept ImportError:\n    from others import Logger\n\n\ndef f(log: Logger, k: int) -> int:\n    log.debug(\"x\")\n    return k\n";
+    let facts = facts_of(&[("sinks.py", &sinks), ("others.py", &sinks), ("app.py", two)]);
+    let f = facts.functions.iter().find(|f| f.id == "app.py:f").unwrap();
+    assert_eq!(f.calls, ["others.py:Logger.debug", "sinks.py:Logger.debug"]);
+    assert!(f.unknown_calls.is_empty(), "{:?}", f.unknown_calls);
+}
+
+/// Second review of PR #134: the methods of a class only a `match` block
+/// defines kept the same names on other objects from being unknown calls
+/// where an assignment binds the class's name first.
+#[test]
+fn facts_count_a_call_a_class_in_a_match_block_has_a_method_for() {
+    for first in ["", "Sink = None\n"] {
+        let text = format!(
+            "import logging\nimport sys\n\n{first}match sys.platform:\n    case \"none\":\n        class Sink:\n            def info(self, k):\n                return k\n\n\nclass Store:\n    def __init__(self):\n        self.log = logging.getLogger(\"a\")\n\n    def get(self, k):\n        self.log.info(\"x\")\n        return k\n"
+        );
+        let facts = facts_of(&[("app.py", &text)]);
+        let get = facts.functions.iter().find(|f| f.id == "app.py:Store.get");
+        let calls = &get.expect("the method").unknown_calls;
+        assert_eq!(calls.len(), 1, "{first}{calls:?}");
+        assert_eq!(calls[0].1, "self.log.info", "{first}");
+    }
+}
+
+/// Second review of PR #134: a class given methods of computed names had
+/// the same sentence once per instance hook, 15 of them, in the reasons of
+/// every function using it. It is one sentence, and so are the hooks named.
+#[test]
+fn facts_say_once_that_instance_hooks_are_put_on_a_class() {
+    let head = "from dataclasses import dataclass\n\n\n@dataclass\nclass Box:\n    base: int\n\n\ndef make(self, *args):\n    print(args)\n\n\n";
+    let named = "인스턴스를 만들거나 읽는 방식을 바꾸는 메서드를 클래스 밖에서 붙입니다";
+    let made = "계산한 이름의 메서드를 클래스 밖에서 붙여서, 인스턴스를 만들거나 읽는 방식이 바뀔 수 있습니다";
+    let any = "for name in dir(str):\n    setattr(Box, name, make)\n";
+    let two = "Box.__setattr__ = make\nBox.__init__ = make\n";
+    for (body, expected) in [
+        (
+            two.to_string(),
+            vec![format!("{named}: __init__, __setattr__")],
+        ),
+        (any.to_string(), vec![made.to_string()]),
+        (
+            format!("{two}{any}"),
+            vec![format!("{named}: __init__, __setattr__"), made.to_string()],
+        ),
+    ] {
+        let facts = facts_of(&[("app.py", &format!("{head}{body}"))]);
+        let class = facts.classes.iter().find(|c| c.name == "Box").unwrap();
+        assert_eq!(class.why_not, expected, "{body}");
+    }
+}
+
+/// Second review of PR #134: a default is worked out where the `def`
+/// stands, so `out=print` is the builtin when the class defines its own
+/// `print` further down. Both count.
+#[test]
+fn facts_count_a_builtin_default_the_class_has_a_method_for() {
+    let text = "class R:\n    def show(self, k, out=print):\n        out.__call__(k)\n        return k\n\n    def print(self):\n        return 1\n";
+    let facts = facts_of(&[("app.py", text)]);
+    let show = facts.functions.iter().find(|f| f.id == "app.py:R.show");
+    let show = show.expect("the method");
+    assert_eq!(show.builtins, ["print"]);
+    assert_eq!(show.calls, ["app.py:R.print"]);
+}
+
+/// Second review of PR #134: the values a name is made from were known by
+/// their address alone. One made while reading (`n += "_x"`) is gone after
+/// it, and the next function's could get its address and be passed over:
+/// whether `last` counted depended on how many functions stood before it.
+#[test]
+fn facts_read_every_name_made_by_an_augmented_assignment() {
+    let head = "def noisy(self, k):\n    print(k)\n    return k\n\n\nclass P:\n    pass\n\n\n";
+    let last = "def last(cls, m):\n    m += \"n\"\n    setattr(cls, m, noisy)\n\n\nlast(P, \"ru\")\n\n\ndef uses(p: P, k):\n    return p.run(k)\n";
+    let missed: Vec<usize> = (1..=40)
+        .filter(|n| {
+            let before: String = (0..*n)
+                .map(|i| {
+                    format!(
+                        "def a{i}(cls, n):\n    n += \"_q{i}\"\n    setattr(cls, n, noisy)\n\n\n"
+                    )
+                })
+                .collect();
+            let facts = facts_of(&[("app.py", &format!("{head}{before}{last}"))]);
+            let uses = facts.functions.iter().find(|f| f.id == "app.py:uses");
+            !uses.unwrap().methods_unresolved
+        })
+        .collect();
+    assert_eq!(missed, Vec::<usize>::new());
+}
+
+/// Reviews of PR #134: names listed from an object written as a sum of
+/// 1500 terms ended the reading with a `RecursionError`. As with a short
+/// one, any name may be among them.
+#[test]
+fn facts_read_names_listed_from_an_expression_too_deep_to_write_out() {
+    for terms in [3, 1500] {
+        let deep = vec!["NAMES"; terms].join(" + ");
+        let body = format!("for n in dir({deep}):\n    setattr(Loud, n, shout)");
+        assert_eq!(put_names("[\"x\"]", &body), ["lower", "zfill"], "{terms}");
+    }
+}
+
+/// Reviews of PR #134: one name bound or used n times, and n targets of one
+/// statement, each read again for every other. n = 4000 of each shape
+/// stays within twice the same number of statements binding names of their
+/// own, plus two seconds; the first reading took 5 to 60 seconds. The last
+/// two are the second review's: a target of n names a hook is put on for n
+/// classes, and n hints naming one class or another, each other's looked at
+/// again for each.
+#[test]
+fn facts_follow_one_name_or_statement_of_4000_in_time() {
+    let n = 4000;
+    let seq = |item: &dyn Fn(usize) -> String, by: &str| -> String {
+        (0..n).map(item).collect::<Vec<_>>().join(by)
+    };
+    let names = seq(&|i| format!("a{i}"), ", ");
+    let attrs = seq(&|i| format!("Loud.a{i}"), ", ");
+    let values = seq(&|i| format!("shout({i})"), ", ");
+    let head = "import functools\n\n\ndef shout(x):\n    print(x)\n    return x\n\n\nclass Loud:\n    pass\n\n\n";
+    let uses = format!("\n\ndef g(x):\n    return ({names})\n");
+    let shapes = [
+        (
+            "one name of the module",
+            seq(&|_| "x = Loud()".to_string(), "\n")
+                + "\n"
+                + &seq(&|i| format!("x.a{i} = shout"), "\n"),
+        ),
+        (
+            "one name of a body",
+            format!(
+                "def body():\n    {}\n    {}",
+                seq(&|_| "x = Loud()".to_string(), "\n    "),
+                seq(&|i| format!("x.a{i} = shout"), "\n    ")
+            ),
+        ),
+        (
+            "one name made from itself",
+            format!(
+                "def put(c, n):\n    {}\n    {}",
+                seq(&|_| "n = n.lower()".to_string(), "\n    "),
+                seq(&|_| "setattr(c, n, shout)".to_string(), "\n    ")
+            ),
+        ),
+        ("targets of a tuple", format!("{attrs} = {values}")),
+        (
+            "targets in a row",
+            format!("{} = shout", attrs.replace(", ", " = ")),
+        ),
+        (
+            "targets of a loop",
+            format!("for {names} in [({values})]:\n    pass{uses}"),
+        ),
+        (
+            "attributes of a loop",
+            format!("for {attrs} in [({values})]:\n    pass"),
+        ),
+        (
+            "arguments of one call",
+            format!("def put({names}):\n    functools.partial(setattr, {names})"),
+        ),
+        (
+            "a hook on classes of a long target",
+            format!(
+                "{}\nUSED = [{}]\nUSED[{}].__getattr__ = shout",
+                seq(&|i| format!("class C{i}:\n    pass\n"), "\n"),
+                seq(&|i| format!("C{i}"), ", "),
+                seq(&|_| "shout".to_string(), ", ")
+            ),
+        ),
+        (
+            "hints of two classes",
+            seq(
+                &|i| {
+                    format!(
+                        "try:\n    from other import A as B{i}\nexcept ImportError:\n    class B{i}:\n        def m(self):\n            return 1\n\n\ndef f{i}(b: B{i}):\n    return b.m()\n"
+                    )
+                },
+                "\n",
+            ),
+        ),
+    ];
+    let read = |text: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        write(&dir.path().join("app.py"), &format!("{head}{text}\n"));
+        let other = "class A:\n    def m(self):\n        return 1\n";
+        write(&dir.path().join("other.py"), other);
+        let mut fastest = f64::MAX;
+        for _ in 0..2 {
+            let started = Instant::now();
+            let facts = rustport::partial::read_facts(dir.path());
+            assert!(facts.is_ok(), "{:?}", facts.err());
+            fastest = fastest.min(started.elapsed().as_secs_f64());
+        }
+        fastest
+    };
+    let own = read(
+        &(seq(&|i| format!("x{i} = Loud()"), "\n")
+            + "\n"
+            + &seq(&|i| format!("x{i}.a{i} = shout"), "\n")),
+    );
+    let slow: Vec<String> = shapes
+        .iter()
+        .map(|(shape, text)| (shape, read(text)))
+        .filter(|(_, took)| *took >= 2.0 * own + 2.0)
+        .map(|(shape, took)| format!("{shape} {took:.2}s, names of their own {own:.2}s"))
+        .collect();
+    assert!(slow.is_empty(), "{slow:?}");
 }
 
 /// Security review of PR #130: one expression nested too deep to write

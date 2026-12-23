@@ -622,6 +622,71 @@ fn os_matches_go() {
     compare_pairs(kv, OS);
 }
 
+/// Issue #103, a known difference (docs/convert-go.md): Go's strings keep
+/// bytes that are not UTF-8, the runtime's hold U+FFFD in their place. What
+/// stays bytes keeps them. The Go values beside each line are what the original
+/// gives.
+#[test]
+fn text_that_is_not_utf8_is_read_with_replacement_characters() {
+    use go::{bufio, utf8};
+    let input = || Chunks(b"caf\xe9 3\nbolt\n".to_vec(), 0);
+    let mut s = bufio::new_scanner(input());
+    assert!(s.scan());
+    let line = s.text();
+    assert_eq!(line, "caf\u{fffd} 3"); // Go: "caf\xe9 3"
+    assert_eq!(line.len(), 8); // Go: 6
+    assert!(utf8::valid_string(&line)); // Go: false
+    assert_eq!(s.bytes(), b"caf\xe9 3"); // the same in Go
+    assert!(!utf8::valid(&s.bytes())); // the same in Go
+    assert!(s.scan());
+    assert_eq!(s.text(), "bolt"); // the same in Go: only the bad byte changes
+    let (line, err) = bufio::new_reader(input()).read_string(b'\n');
+    assert_eq!(line, "caf\u{fffd} 3\n"); // Go: "caf\xe9 3\n"
+    assert!(err.is_none());
+    // Bytes printed as text, and a character cut in its middle: one U+FFFD.
+    let shown = |format: &str, b: &[u8]| go::fmt::sprintf(format, &[go::fmt::bytes(b)]);
+    assert_eq!(shown("%s", b"caf\xe9"), "caf\u{fffd}"); // Go: "caf\xe9"
+    assert_eq!(shown("%q", b"caf\xe9"), "\"caf\u{fffd}\""); // Go: "\"caf\\xe9\""
+    assert_eq!(shown("%s", &"가".as_bytes()[..2]), "\u{fffd}"); // Go: "\xea\xb0"
+}
+
+/// Issue #103: a variable that is set stays set when its value is not UTF-8
+/// (`LookupEnv` said it was not, so a limit it turns on was off). The test
+/// runs itself again with the variable, as setting one here would race with
+/// the other tests.
+#[test]
+fn a_variable_that_is_not_utf8_is_still_set() {
+    use go::os;
+    use std::os::unix::ffi::OsStrExt;
+    let key = "RUSTPORT_TEST_NOT_UTF8";
+    if std::env::var_os(key).is_some() {
+        assert_eq!(os::lookup_env(key).as_deref(), Some("caf\u{fffd}")); // Go: "caf\xe9", true
+        assert_eq!(os::getenv(key), "caf\u{fffd}"); // Go: "caf\xe9"
+        assert_eq!(os::lookup_env("RUSTPORT_TEST_NOT_SET"), None);
+        assert_eq!(os::getenv("RUSTPORT_TEST_NOT_SET"), "");
+        return;
+    }
+    let name = std::thread::current().name().unwrap().to_string();
+    let value = std::ffi::OsStr::from_bytes(b"caf\xe9").to_os_string();
+    let run = crate::exec::run(&crate::exec::Spec {
+        argv: vec![
+            std::env::current_exe().unwrap().into(),
+            "--exact".into(),
+            name.into(),
+        ],
+        cwd: std::env::temp_dir(),
+        env: crate::exec::Env::Clean(vec![(key.into(), value)]),
+        stdin: crate::exec::Stdin::Null,
+        timeout: std::time::Duration::from_secs(60),
+        output_cap: 64 * 1024,
+        limits: None,
+        confine: None,
+    })
+    .unwrap();
+    let out = String::from_utf8_lossy(&run.stdout);
+    assert!(run.status.success() && out.contains("1 passed"), "{out}");
+}
+
 /// Issue #79: the caps the rules seal are Unix bits (sticky 0o1000, as the
 /// recordings), and a mode is compared as the system gets it: Go's
 /// `ModeSticky|0o755` is within a 0o1755 cap, a Unix 0o1000 written as a
