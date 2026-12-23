@@ -295,6 +295,52 @@ fn receivers_follow_what_the_method_writes() {
         ("*T", "sort.Ints(r.items)", true),
         ("*T", "r.b.WriteString(\"x\")", true),
         ("*T", "last = r", true),
+        // A local that holds a part of the receiver is followed: it
+        // writes only when something is written through it.
+        ("*T", "xs := r.items; out = xs[0] + len(xs[1:])", false),
+        ("*T", "xs := r.items[1:]; ys := xs; ys[0] = 1", true),
+        (
+            "*T",
+            "xs := r.items; xs = append(xs, 1); out = len(xs)",
+            false,
+        ),
+        ("*T", "xs := r.items; sort.Ints(xs)", true),
+        (
+            "*T",
+            "m := r.seen; v, ok := m[\"a\"]; if ok { out = v }",
+            false,
+        ),
+        (
+            "*T",
+            "for _, row := range r.rows { out += len(row) + row[0] }",
+            false,
+        ),
+        ("*T", "for _, row := range r.rows { row[0] = 1 }", true),
+        ("*T", "row, ok := r.byName[\"a\"]; if ok { row[0]++ }", true),
+        ("*T", "k := r.kid; out = k.n", false),
+        ("*T", "k := r.kid; k.n = 1", true),
+        ("*T", "k := *r.kid; k.n = 1; out = k.n", false),
+        ("*T", "p := &r.items[0]; out = *p", false),
+        ("*T", "p := &r.items[0]; *p = 1", true),
+        ("*T", "fmt.Sscan(\"1\", &r.n)", true),
+        // An interface no variable holds: written when a type that
+        // implements it is.
+        ("*T", "out = r.sizer.Size()", false),
+        ("*T", "r.putter.Put(1)", true),
+        ("*T", "s := r.sizer; out = s.Size()", false),
+        ("*T", "p := r.putter; p.Put(1)", true),
+        (
+            "*T",
+            "if s, ok := r.sizer.(two); ok { out = s.Size() }",
+            false,
+        ),
+        (
+            "*T",
+            "switch s := r.sizer.(type) { case two: out = s.Size() }",
+            false,
+        ),
+        ("*T", "out = measure(r.sizer)", false),
+        ("*T", "putTo(r.putter)", true),
         // A value receiver writes its own copy, but for what the copy
         // shares with the value it was made from.
         ("T", "r.n++; r.arr[0] = 1; r.inc(); out = r.n", false),
@@ -305,9 +351,14 @@ fn receivers_follow_what_the_method_writes() {
         ("T", "sort.Ints(r.items)", true),
         ("T", "fill(r.seen)", true),
         ("T", "out = count(r.seen)", false),
+        ("T", "xs := r.items; out = len(xs)", false),
+        ("T", "xs := r.items; xs[0] = 1", true),
+        ("T", "for _, row := range r.rows { out += len(row) }", false),
+        ("T", "for _, row := range r.rows { row[0] = 1 }", true),
+        ("T", "out = r.sizer.Size()", false),
     ];
     let mut text = String::from(
-        "package main\n\nimport (\n\t\"fmt\"\n\t\"sort\"\n\t\"strings\"\n)\n\ntype Runner interface{ Run() int }\n\ntype kid struct{ n int }\n\nfunc fill(m map[string]int) { m[\"a\"] = 1 }\n\nfunc count(m map[string]int) int { return len(m) }\n",
+        "package main\n\nimport (\n\t\"fmt\"\n\t\"sort\"\n\t\"strings\"\n)\n\ntype Runner interface{ Run() int }\n\ntype kid struct{ n int }\n\nfunc fill(m map[string]int) { m[\"a\"] = 1 }\n\nfunc count(m map[string]int) int { return len(m) }\n\ntype sizer interface{ Size() int }\n\ntype two struct{}\n\nfunc (two) Size() int { return 2 }\n\nfunc measure(s sizer) int { return s.Size() }\n\ntype putter interface{ Put(n int) }\n\ntype box struct{ n int }\n\nfunc (b *box) Put(n int) { b.n = n }\n\nfunc putTo(p putter) { p.Put(2) }\n",
     );
     for (i, (receiver, body, _)) in cases.iter().enumerate() {
         // Each its own type, with the helpers it may call.
@@ -316,8 +367,12 @@ fn receivers_follow_what_the_method_writes() {
             .replace("show(", &format!("show{i}("))
             .replace("bump(", &format!("bump{i}("))
             .replace("last ", &format!("last{i} "));
+        // Not a `*T`, which would reach the interfaces in it.
+        if body.contains("last") {
+            text.push_str(&format!("\nvar last{i} any\n"));
+        }
         text.push_str(&format!(
-            "\ntype T{i} struct {{\n\tn int\n\tname string\n\titems []int\n\tseen map[string]int\n\tarr [2]int\n\tkid *kid\n\tb strings.Builder\n}}\n\nvar last{i} *T{i}\n\nfunc (t *T{i}) size() int {{ return len(t.items) + t.n }}\nfunc (t *T{i}) inc() {{ t.n++ }}\nfunc (t *T{i}) incTwice() {{ t.inc(); t.inc() }}\nfunc show{i}(t *T{i}) int {{ return t.n }}\nfunc bump{i}(t *T{i}) {{ t.n++ }}\nfunc (r {receiver}{i}) Run() (out int) {{\n\t{body}\n\treturn out\n}}\n"
+            "\ntype T{i} struct {{\n\tn int\n\tname string\n\titems []int\n\tseen map[string]int\n\tarr [2]int\n\tkid *kid\n\tb strings.Builder\n\trows [][]int\n\tbyName map[string][]int\n\tsizer sizer\n\tputter putter\n}}\n\nfunc (t *T{i}) size() int {{ return len(t.items) + t.n }}\nfunc (t *T{i}) inc() {{ t.n++ }}\nfunc (t *T{i}) incTwice() {{ t.inc(); t.inc() }}\nfunc show{i}(t *T{i}) int {{ return t.n }}\nfunc bump{i}(t *T{i}) {{ t.n++ }}\nfunc (r {receiver}{i}) Run() (out int) {{\n\t{body}\n\treturn out\n}}\n"
         ));
     }
     text.push_str("\nvar all = map[string]Runner{\n");
@@ -350,7 +405,7 @@ fn receivers_follow_what_the_method_writes() {
 fn a_value_whose_copies_share_a_map_is_a_pointer() {
     let (s, r) = rendered(&[(
         "main.go",
-        "package main\n\nimport \"fmt\"\n\ntype Counter interface{ Add(k string) int }\n\ntype seen struct{ m map[string]int }\n\nfunc (s seen) Add(k string) int { s.m[k]++; return s.m[k] }\n\ntype set map[string]int\n\nfunc (s set) Add(k string) int { s[k]++; return s[k] }\n\nfunc fill(s set) { s[\"x\"] = 1 }\n\nfunc touch(s set) { s.Add(\"y\") }\n\nfunc read(s set) int { return s[\"x\"] }\n\nvar all = []Counter{seen{m: map[string]int{}}, set{}}\n\nfunc main() {\n\ts := set{}\n\tfill(s)\n\ttouch(s)\n\tfmt.Println(all[0].Add(\"a\"), all[1].Add(\"b\"), read(s))\n}\n",
+        "package main\n\nimport \"fmt\"\n\ntype Counter interface{ Add(k string) int }\n\ntype seen struct{ m map[string]int }\n\nfunc (s seen) Add(k string) int { s.m[k]++; return s.m[k] }\n\nfunc (s seen) Len() int { return len(s.m) }\n\ntype set map[string]int\n\nfunc (s set) Add(k string) int { s[k]++; return s[k] }\n\nfunc fill(s set) { s[\"x\"] = 1 }\n\nfunc touch(s set) { s.Add(\"y\") }\n\nfunc read(s set) int { return s[\"x\"] }\n\nvar all = []Counter{seen{m: map[string]int{}}, set{}}\n\nfunc main() {\n\ts := set{}\n\tfill(s)\n\ttouch(s)\n\tfmt.Println(all[0].Add(\"a\"), all[1].Add(\"b\"), read(s))\n}\n",
     )]);
     let main = &r.files["src/main_go.rs"];
     has(
@@ -358,15 +413,278 @@ fn a_value_whose_copies_share_a_map_is_a_pointer() {
         &[
             "impl Counter for go::Ptr<Seen> {\n    fn add(&self, k: &str) -> i64 {\n        Seen::add(&mut self.borrow_mut(), k)\n",
             "impl Counter for go::Ptr<Set> {",
+            "// Go's `Add` of `Seen` has a value receiver: what it assigns in the value itself is its own",
         ],
     );
-    lacks(main, &["impl Counter for Seen", "impl Counter for Set "]);
+    lacks(
+        main,
+        &[
+            "impl Counter for Seen",
+            "impl Counter for Set ",
+            "Go's `Len` of `Seen`",
+        ],
+    );
     for (id, want) in [
         ("main_go::fill", "pub fn fill(mut s: &mut Set)"),
         ("main_go::touch", "pub fn touch(mut s: &mut Set)"),
         ("main_go::read", "pub fn read(mut s: &Set) -> i64"),
     ] {
         assert_eq!(signature(&s, id), want);
+    }
+}
+
+/// Without a package variable that holds interface values nothing of this
+/// applies: a value receiver that reads a part of its value through a local,
+/// a loop or an interface is `&self`, as a plain read is.
+#[test]
+fn a_value_receiver_that_reads_is_a_shared_borrow() {
+    let types = "package main
+
+import \"fmt\"
+
+type Expr interface{ Eval(env map[string]int) int }
+
+type Num int
+
+func (n Num) Eval(env map[string]int) int { return int(n) }
+
+type Add struct{ X, Y Expr }
+
+func (a Add) Eval(env map[string]int) int { return a.X.Eval(env) + a.Y.Eval(env) }
+
+type Board struct {
+	cells  [][]int
+	points map[string][]int
+	name   string
+}
+
+func (b Board) Sum() (s int) {
+	for _, row := range b.cells {
+		for _, v := range row {
+			s += v
+		}
+	}
+	return s
+}
+func (b Board) Width() int { first := b.cells[0]; return len(first) }
+func (b Board) Point(k string) int { pts := b.points; p, ok := pts[k]; if !ok { return -1 }; return p[0] }
+func (b Board) Name() string { p := &b.name; return *p }
+func (b Board) Show() { fmt.Println(b.cells, b.points) }
+";
+    let main = "
+func main() {
+	b := Board{cells: [][]int{{1}}, name: \"x\"}
+	b.Show()
+	fmt.Println(b.Sum(), b.Width(), b.Point(\"a\"), b.Name(), Add{Num(1), Num(2)}.Eval(nil))
+}
+";
+    let registry = "
+type Shape interface{ Width() int; Sum() int }
+
+var shapes = []Shape{Board{cells: [][]int{{1}}}}
+
+func total() int { return shapes[0].Sum() }
+";
+    for (program, blocks) in [
+        (format!("{types}{main}"), 0),
+        // In a registry too, and the value itself is one of its values.
+        (format!("{types}{registry}{main}"), 1),
+    ] {
+        let program = extract(&[("main.go", &program)]);
+        let s = skeleton::generate(&program, "probe");
+        let methods: Vec<_> = s
+            .slots
+            .iter()
+            .filter(|slot| slot.id.starts_with("main_go::Board::") || slot.name == "eval")
+            .collect();
+        assert_eq!(methods.len(), 7);
+        for slot in methods {
+            let signature = slot.signature.as_deref().unwrap_or("not the rules'");
+            assert!(signature.contains("fn "), "{}: {signature}", slot.id);
+            assert!(signature.contains("(&self"), "{}: {signature}", slot.id);
+        }
+        let main = &s.render_alone().files["src/main_go.rs"];
+        assert_eq!(main.matches("impl Shape for Board {").count(), blocks);
+    }
+}
+
+/// A command that changes itself and walks the registry it is in has its
+/// own methods called while it runs, and so has one that only reads itself
+/// and calls a method that writes on every command: those methods get the
+/// pointer, and so does a function they give it to.
+#[test]
+fn a_method_that_may_call_itself_again_gets_the_pointer() {
+    let (s, r) = rendered(&[(
+        "main.go",
+        "package main
+
+import \"fmt\"
+
+type Command interface {
+	Help() string
+	Run()
+	Reset()
+}
+
+type help struct{ calls int }
+
+func (h *help) Help() string { return fmt.Sprint(h.calls) }
+func (h *help) Reset()       { h.calls = 0 }
+func (h *help) Run()         { h.calls++; walk(h) }
+func (h *help) add(n int)    { h.calls += n }
+func (h *help) same(this *help) bool { h.Run(); return this.calls == h.calls }
+
+func walk(h *help) {
+	bump(h)
+	for _, c := range commands {
+		fmt.Println(h.calls, c.Help())
+	}
+}
+func bump(h *help) { h.add(1) }
+
+type reset struct{ n int }
+
+func (r *reset) Help() string { return \"resets\" }
+func (r *reset) Reset()       { r.n = 0 }
+func (r *reset) Run() {
+	for _, c := range commands {
+		c.Reset()
+	}
+	fmt.Println(r.n)
+}
+
+type list struct{ words []string }
+
+func (l *list) Help() string { return l.words[0] }
+func (l *list) Reset()       {}
+func (l *list) Run() {
+	words := l.words
+	for _, w := range words {
+		fmt.Println(w, commands[w].Help())
+	}
+}
+
+var commands = map[string]Command{}
+
+func install(name string, h *help) { commands[name] = h }
+
+func main() {
+	install(\"help\", &help{})
+	commands[\"reset\"] = &reset{n: 7}
+	commands[\"list\"] = &list{words: []string{\"help\"}}
+	commands[\"reset\"].Run()
+}
+",
+    )]);
+    for (id, want) in [
+        ("Help::help", "pub fn help(&self) -> String"),
+        ("Help::reset", "pub fn reset(&mut self)"),
+        ("Help::run", "pub fn run(this: &go::Ptr<Help>)"),
+        ("Help::add", "pub fn add(&mut self, mut n: i64)"),
+        (
+            "Help::same",
+            "pub fn same(this: &go::Ptr<Help>, mut this_: &go::Ptr<Help>) -> bool",
+        ),
+        ("walk", "pub fn walk(mut h: &go::Ptr<Help>)"),
+        ("bump", "pub fn bump(mut h: &mut Help)"),
+        ("Reset::reset", "pub fn reset(&mut self)"),
+        ("Reset::run", "pub fn run(this: &go::Ptr<Reset>)"),
+        // Nothing of `list` writes: it may be borrowed again.
+        ("List::run", "pub fn run(&self)"),
+        // What a registry gets is the pointer, not a copy of the value.
+        (
+            "install",
+            "pub fn install(mut name: &str, mut h: &go::Ptr<Help>)",
+        ),
+    ] {
+        assert_eq!(signature(&s, &format!("main_go::{id}")), want);
+    }
+    has(
+        &r.files["src/main_go.rs"],
+        &[
+            "// A method of `Help` that takes `this` may have one of the same value called",
+            "    fn run(&self) {\n        Help::run(self)\n    }",
+            "    fn reset(&self) {\n        Help::reset(&mut self.borrow_mut())\n    }",
+            "    fn run(&self) {\n        List::run(&self.borrow())\n    }",
+        ],
+    );
+}
+
+/// A struct that holds the commands and is a package variable itself is
+/// borrowed again by the commands it calls: its methods, too, follow what
+/// they do. One that only functions hold keeps `&mut self`.
+#[test]
+fn a_registry_struct_is_borrowed_for_what_its_methods_do() {
+    let text = "package main
+
+import \"fmt\"
+
+type Command interface{ Run() }
+
+type registry struct {
+	cmds  map[string]Command
+	calls int
+}
+
+func newRegistry() *registry { return &registry{cmds: map[string]Command{}} }
+
+func (r *registry) Add(name string, c Command) { r.cmds[name] = c }
+func (r *registry) Len() int                   { return len(r.cmds) }
+func (r *registry) Both() int                  { return r.Len() + r.calls }
+func (r *registry) Dispatch(name string)       { r.calls++; r.cmds[name].Run() }
+
+func setup(r *registry) { r.Add(\"help\", help{}) }
+func start(r *registry) { r.Dispatch(\"help\") }
+func size(r *registry) int { return r.Len() }
+
+type help struct{}
+
+func (help) Run() { fmt.Println(VAR.Len(), VAR.Both()) }
+
+var VAR = newRegistry()
+
+func main() {
+	setup(VAR)
+	start(VAR)
+	fmt.Println(size(VAR))
+}
+";
+    let s = rendered(&[("main.go", &text.replace("VAR", "commands"))]).0;
+    for (id, want) in [
+        (
+            "Registry::add",
+            "pub fn add(&mut self, mut name: &str, mut c: std::rc::Rc<dyn Command>)",
+        ),
+        ("Registry::len", "pub fn len(&self) -> i64"),
+        ("Registry::both", "pub fn both(&self) -> i64"),
+        (
+            "Registry::dispatch",
+            "pub fn dispatch(this: &go::Ptr<Registry>, mut name: &str)",
+        ),
+        ("setup", "pub fn setup(mut r: &mut Registry)"),
+        ("start", "pub fn start(mut r: &go::Ptr<Registry>)"),
+        ("size", "pub fn size(mut r: &Registry) -> i64"),
+        ("new_registry", "pub fn new_registry() -> Registry"),
+    ] {
+        assert_eq!(signature(&s, &format!("main_go::{id}")), want);
+    }
+    let local = text
+        .replace("VAR.Len(), VAR.Both()", "1, 2")
+        .replace("var VAR = newRegistry()\n", "")
+        .replace("setup(VAR)", "r := newRegistry()\n\tsetup(r)")
+        .replace("start(VAR)", "start(r)")
+        .replace("size(VAR)", "size(r)");
+    let s = rendered(&[("main.go", &local)]).0;
+    for (id, want) in [
+        ("Registry::len", "pub fn len(&mut self) -> i64"),
+        (
+            "Registry::dispatch",
+            "pub fn dispatch(&mut self, mut name: &str)",
+        ),
+        ("start", "pub fn start(mut r: &mut Registry)"),
+        ("size", "pub fn size(mut r: &mut Registry) -> i64"),
+    ] {
+        assert_eq!(signature(&s, &format!("main_go::{id}")), want);
     }
 }
 

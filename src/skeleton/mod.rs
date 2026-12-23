@@ -1060,6 +1060,7 @@ impl Gen<'_> {
                 file_modes: c.file_modes.clone(),
                 returns_fresh: false,
                 may_be_nil: false,
+                reentrant: false,
             };
             let slot =
                 self.function_slot(module, rust_mod, None, &name, &f, SlotKind::Function, None);

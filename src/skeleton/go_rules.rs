@@ -41,8 +41,10 @@
 //!   method writes what its receiver shares, and the rules implement the
 //!   trait: for `T` when all its methods have value receivers, and for
 //!   `go::Ptr<T>`, what Go stores for `&T{..}`, which borrows the value for
-//!   the length of the call. The variable's cell keeps one `Rc` of the
-//!   whole value. An interface the rules cannot write is an enum the
+//!   the length of the call. A method that may have one of the same value
+//!   called while it runs takes the pointer instead (`this: &go::Ptr<T>`)
+//!   and borrows it for each use. The variable's cell keeps one `Rc` of
+//!   the whole value. An interface the rules cannot write is an enum the
 //!   model writes, named in the cell all the same.
 //! - A constant with a literal value is written by the rules; `var ErrX =
 //!   errors.New("...")` is a function returning the runtime's sentinel,
@@ -52,6 +54,7 @@
 //!   `init` functions (imported packages first, all of a file's in order),
 //!   then `main`, then exits with 0.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
@@ -123,6 +126,17 @@ struct Gen<'p> {
     values: BTreeMap<Key, String>,
     /// Type to the interfaces it implements.
     impls: BTreeMap<Key, Vec<Key>>,
+    /// The types that implement a shared interface.
+    in_shared: BTreeSet<Key>,
+    /// The types whose methods' receivers follow what the method does:
+    /// those, and the ones that hold a shared interface's values and are a
+    /// package variable themselves (`var commands = &Registry{..}`,
+    /// [`Gen::find_registries`]).
+    by_effect: BTreeSet<Key>,
+    /// The types of [`Gen::by_effect`] whose methods may be called again
+    /// while one runs that reads or writes the value
+    /// ([`Gen::lends_itself`]).
+    lent: BTreeSet<Key>,
     /// Trait to the methods that take `&mut self` in it.
     trait_mut: BTreeMap<Key, BTreeSet<String>>,
     /// The types the model writes that implement a shared interface, by
@@ -411,6 +425,9 @@ impl<'p> Gen<'p> {
             holders: BTreeSet::new(),
             values: BTreeMap::new(),
             impls: BTreeMap::new(),
+            in_shared: BTreeSet::new(),
+            by_effect: BTreeSet::new(),
+            lent: BTreeSet::new(),
             trait_mut: BTreeMap::new(),
             model_impls: BTreeMap::new(),
             named: BTreeSet::new(),
@@ -730,10 +747,15 @@ impl<'p> Gen<'p> {
         }
         let mut params: Vec<String> = receiver.map(str::to_string).into_iter().collect();
         for (p, name) in f.params.iter().zip(Self::param_names(f)) {
-            let ty = self
-                .param_ty(p, here)
-                .map_err(|why| format!("매개변수 {}: {why}", p.name))?;
-            params.push(format!("mut {name}: {ty}"));
+            let ty = match self.handle_ty(f, p, here) {
+                Some(handle) => handle,
+                None => self
+                    .param_ty(p, here)
+                    .map_err(|why| format!("매개변수 {}: {why}", p.name))?,
+            };
+            // `this` is taken where a method gets the pointer.
+            let taken = name == "this" && receiver.is_some_and(|r| r.starts_with("this:"));
+            params.push(format!("mut {name}{}: {ty}", if taken { "_" } else { "" }));
         }
         let method = receiver.map(|_| f.name.as_str());
         let ret = self
@@ -742,30 +764,99 @@ impl<'p> Gen<'p> {
         Ok(format!("{vis}fn {rust}({}){ret}", params.join(", ")))
     }
 
-    /// A method's receiver: `&mut self` for a pointer receiver, and for a
-    /// value receiver whose copy shares a map or slice the method writes.
-    /// In a type that implements a shared interface, whose `go::Ptr` is
-    /// borrowed for each call, a pointer receiver the method only reads is
-    /// `&self`: a command that lists the registry it is in borrows itself
-    /// again.
-    fn receiver(&self, key: &Key, m: &Method) -> &'static str {
-        let changes = if self.in_shared(key) {
+    /// A pointer parameter to a type that implements a shared interface,
+    /// when the function gives the pointer on (`registry[name] = h`) or may
+    /// have a method called on the value it points at: the pointer itself,
+    /// for a reference to the value would give on a copy of it, or stay
+    /// borrowed over the call.
+    fn handle_ty(&self, f: &ir::Function, p: &Param, here: &str) -> Option<String> {
+        let Type::GoPointer { target } = &p.ty else {
+            return None;
+        };
+        let Type::Named { name, file, .. } = target.as_ref() else {
+            return None;
+        };
+        let key = (file.clone(), name.clone());
+        let handle =
+            p.owned && self.in_shared.contains(&key) || f.reentrant && self.lent.contains(&key);
+        (handle && !p.null_checked)
+            .then(|| self.value_ty(target, here).ok())
+            .flatten()
+            .map(|ty| format!("&go::Ptr<{ty}>"))
+    }
+
+    /// A method's receiver: `&mut self` for a pointer receiver, `&self`
+    /// for a value receiver. In a type of [`Gen::by_effect`], whose
+    /// `go::Ptr` is borrowed for each call, what the method does decides
+    /// instead: `&self` when it only reads (a command that lists the
+    /// registry it is in borrows both again), `&mut self` when it writes,
+    /// through a value receiver too (a map its copies share), and the
+    /// pointer itself for a type in [`Gen::lent`].
+    fn receiver(&self, key: &Key, m: &Method) -> Cow<'static, str> {
+        let changes = if self.by_effect.contains(key) {
             m.writes_receiver
         } else {
-            m.mutates_this || m.writes_receiver
+            m.mutates_this
         };
-        if changes && !SHARED_RECEIVER.contains(&m.function.name.as_str()) {
-            "&mut self"
+        if m.function.reentrant && m.mutates_this && self.lent.contains(key) {
+            format!("this: &go::Ptr<{}>", self.types[key].rust).into()
+        } else if changes && !SHARED_RECEIVER.contains(&m.function.name.as_str()) {
+            "&mut self".into()
         } else {
-            "&self"
+            "&self".into()
         }
     }
 
-    /// The type implements a shared interface.
-    fn in_shared(&self, key: &Key) -> bool {
-        self.impls
-            .get(key)
-            .is_some_and(|traits| traits.iter().any(|t| self.types[t].shared))
+    /// The types with shared interfaces' values in them that a package
+    /// variable is, and whether by a pointer only.
+    fn find_registries(&self) -> BTreeMap<Key, bool> {
+        let mut found = BTreeMap::new();
+        for module in &self.program.modules {
+            for item in &module.items {
+                let Item::Const(c) = item else { continue };
+                let (ty, pointer) = match &c.ty {
+                    Type::GoPointer { target } => (target.as_ref(), true),
+                    ty => (ty, false),
+                };
+                if let Type::Named { name, file, .. } = ty {
+                    let key = (file.clone(), name.clone());
+                    let declared = self
+                        .types
+                        .get(&key)
+                        .is_some_and(|i| matches!(i.kind, Kind::Struct | Kind::Defined(_)));
+                    if declared && self.holders.contains(&key) {
+                        *found.entry(key).or_insert(true) &= pointer;
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    /// While a method of this type runs, one of the same value may be
+    /// called (`help -l` changes `h.long` and asks every command for its
+    /// help, its own too), and one of the two writes the value: Go lets
+    /// both have the pointer, a `RefCell` borrowed for a whole call does
+    /// not. Those methods take the pointer and borrow it for each use. Not
+    /// for a type with such a method that the runtime (`String`) or a
+    /// trait that is not shared calls on the value itself.
+    fn lends_itself(&self, key: &Key, traits: &[Key]) -> bool {
+        let methods = self.items.get(key).map_or(&[][..], |i| Self::methods_of(i));
+        let mut reentrant = methods
+            .iter()
+            .filter(|m| m.function.reentrant && m.mutates_this)
+            .peekable();
+        reentrant.peek().is_some()
+            && methods.iter().any(|m| m.writes_receiver)
+            && reentrant.all(|m| {
+                let name = m.function.name.as_str();
+                !SHARED_RECEIVER.contains(&name)
+                    && !traits.iter().any(|t| {
+                        !self.types[t].shared
+                            && matches!(self.items.get(t), Some(Item::Interface(i))
+                                if i.methods.iter().any(|w| w.function.name == name))
+                    })
+            })
     }
 
     /// Every project type, then which the rules can declare (until no
@@ -1173,6 +1264,22 @@ impl<'p> Gen<'p> {
                             .push(rust.clone());
                     }
                 }
+            }
+        }
+        for (key, traits) in &self.impls {
+            if traits.iter().any(|t| self.types[t].shared) {
+                self.in_shared.insert(key.clone());
+            }
+        }
+        let registries = self.find_registries();
+        self.by_effect = self.in_shared.clone();
+        self.by_effect.extend(registries.keys().cloned());
+        for key in &self.by_effect {
+            // A variable that is the value itself has no pointer to give.
+            let pointer = registries.get(key).copied().unwrap_or(true);
+            let traits = self.impls.get(key).map_or(&[][..], Vec::as_slice);
+            if pointer && self.lends_itself(key, traits) {
+                self.lent.insert(key.clone());
             }
         }
         // The receivers of a trait's methods, once every type's traits are
@@ -1782,10 +1889,11 @@ impl Gen<'_> {
                         continue;
                     };
                     let mut args = vec![
-                        match (pointer, self.receiver(key, m)) {
+                        match (pointer, self.receiver(key, m).as_ref()) {
                             (false, _) => "self",
                             (true, "&self") => "&self.borrow()",
-                            (true, _) => "&mut self.borrow_mut()",
+                            (true, "&mut self") => "&mut self.borrow_mut()",
+                            (true, _) => "self", // the pointer itself
                         }
                         .to_string(),
                     ];
@@ -1865,6 +1973,21 @@ impl Gen<'_> {
                 );
             }
             _ => return,
+        }
+        if self.lent.contains(key) {
+            let _ = write!(
+                out.header,
+                "\n// A method of `{rust}` that takes `this` may have one of the same value called: borrow it\n// only to read or write a field (`this.borrow().n`, `this.borrow_mut().n = 1`), never over\n// a call. Call such a method as `{rust}::name(&pointer, ..)`.\n"
+            );
+        }
+        for m in Self::methods_of(item) {
+            if !m.mutates_this && self.receiver(key, m) == "&mut self" {
+                let _ = write!(
+                    out.header,
+                    "\n// Go's `{}` of `{rust}` has a value receiver: what it assigns in the value itself is its own\n// copy's (`t.n++` is `let mut n = self.n; n += 1;`). It changes only the slice or map its\n// copies share through `self`.\n",
+                    escape_controls(&m.function.name)
+                );
+            }
         }
         // How `fmt` prints it: through `Error()` or `String()` when the
         // value has the method (a value receiver), else its fields.
@@ -1952,7 +2075,7 @@ impl Gen<'_> {
         let traits = self.impls.get(key).cloned().unwrap_or_default();
         // One that implements a shared interface has them all in `impl T`,
         // and the rules write its trait blocks (issue #104).
-        let in_shared = self.in_shared(key);
+        let in_shared = self.in_shared.contains(key);
         if in_shared {
             self.shared_impls(dir, key, item, &traits, out);
         }
@@ -1976,7 +2099,7 @@ impl Gen<'_> {
                 }
                 if in_shared {
                     let receiver = self.receiver(key, m);
-                    let sig = self.signature(&want.function, &name, dir, Some(receiver), "pub ");
+                    let sig = self.signature(&want.function, &name, dir, Some(&receiver), "pub ");
                     return Some((rust.clone(), sig));
                 }
                 let receiver = self.trait_receiver(tk, &m.function.name);
@@ -1987,7 +2110,13 @@ impl Gen<'_> {
                 Some((block, sig)) => (block, sig),
                 None => (
                     rust.clone(),
-                    self.signature(&m.function, &name, dir, Some(self.receiver(key, m)), "pub "),
+                    self.signature(
+                        &m.function,
+                        &name,
+                        dir,
+                        Some(&self.receiver(key, m)),
+                        "pub ",
+                    ),
                 ),
             };
             out.slots.push(self.slot(

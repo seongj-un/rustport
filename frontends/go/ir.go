@@ -158,6 +158,9 @@ type Function struct {
 	// MayBeNil: a result of a shared interface may be nil with no error
 	// beside it (mayBeNil, issue #104).
 	MayBeNil bool `json:"may_be_nil,omitempty"`
+	// Reentrant: a call may reach a method of a value package variables
+	// hold (findReentrant, issue #104).
+	Reentrant bool `json:"reentrant,omitempty"`
 }
 
 type Param struct {

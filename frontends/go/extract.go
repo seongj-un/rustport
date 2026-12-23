@@ -70,20 +70,26 @@ type extractor struct {
 	// (analyze.go modeSource).
 	sources sourceMemo
 	// shared are the project's interfaces whose values a package variable
-	// may hold (findShared); writes tells for each method whether a call
-	// may change what its receiver shares (receiverWrites); declOf is the
-	// declaration of each function and method (issue #104).
-	shared map[*types.TypeName]bool
-	writes map[*types.Func]bool
-	declOf map[*types.Func]funcDecl
-	// methodsNamed are the methods by name; ifaceFlags is what the
-	// implementing methods together do with each parameter of an
-	// interface's method (linkInterfaces, in ifaceLinks); lentMut are the
-	// parameters of both that one of them changes.
+	// may hold (findShared), registered the types whose values one of
+	// those may hold, registries the types of the variables that hold
+	// them in a value of their own (findRegistered); facts tells what a
+	// call of each method does with its receiver (receiverWrites);
+	// reentrant are the functions that may call a method of such a value
+	// (findReentrant); declOf is the declaration of each function and
+	// method, methodsNamed the methods by name (issue #104).
+	shared       map[*types.TypeName]bool
+	registered   map[*types.TypeName]bool
+	registries   map[*types.TypeName]bool
+	facts        receiverFacts
+	reentrant    map[*types.Func]bool
+	declOf       map[*types.Func]funcDecl
 	methodsNamed map[string][]*types.Func
-	ifaceFlags   map[*types.Var]useFlags
-	ifaceLinks   []ifaceLink
-	lentMut      map[*types.Var]bool
+	// ifaceFlags is what the implementing methods together do with each
+	// parameter of an interface's method (linkInterfaces, in ifaceLinks);
+	// lentMut are the parameters of both that one of them changes.
+	ifaceFlags map[*types.Var]useFlags
+	ifaceLinks []ifaceLink
+	lentMut    map[*types.Var]bool
 }
 
 func extract(src, goroot string) (*Program, error) {
@@ -246,7 +252,7 @@ func (x *extractor) collectMethods() {
 					Function:       fn,
 					Private:        !ast.IsExported(fd.Name.Name),
 					MutatesThis:    ptr,
-					WritesReceiver: x.writes[obj],
+					WritesReceiver: x.facts.writes[obj],
 				})
 			}
 		}
@@ -361,6 +367,7 @@ func (x *extractor) function(p *pkg, f *file, d *ast.FuncDecl, obj *types.Func) 
 	fn.Returns = x.results(sig.Results())
 	fn.ReturnsFresh = x.returnsFresh(p, d, sig)
 	fn.MayBeNil = x.mayBeNil(p, d, sig)
+	fn.Reentrant = x.reentrant[obj]
 	return fn
 }
 

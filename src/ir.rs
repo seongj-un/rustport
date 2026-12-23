@@ -394,6 +394,11 @@ pub struct Function {
     /// (issue #104).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub may_be_nil: bool,
+    /// Go: a call may reach a method of a value package variables hold in
+    /// a [`Interface::shared`] interface, through any chain of calls (a
+    /// command that lists the registry it is in; issue #104).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reentrant: bool,
 }
 
 /// TypeScript: one `writeFileSync`, `appendFileSync` or `mkdirSync` call

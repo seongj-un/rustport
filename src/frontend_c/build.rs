@@ -1036,6 +1036,7 @@ impl Builder<'_> {
                     file_modes: Vec::new(),
                     returns_fresh: false,
                     may_be_nil: false,
+                    reentrant: false,
                 }))
             }
             "VarDecl" => {
