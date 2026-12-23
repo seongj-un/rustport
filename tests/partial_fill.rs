@@ -32,6 +32,9 @@ const SELECTION: &str = "textcore.py:near_pairs,textcore.py:edit_distance,textco
 /// The chosen functions of namematch; the bundle adds `fold` and
 /// `similarity`.
 const TS_SELECTION: &str = "matchcore.ts:matchAll,matchcore.ts:rank,matchcore.ts:distance";
+/// The chosen functions of blockpack; the bundle adds `adler32`,
+/// `get_le32`, `put_le32` and `rle_decode`.
+const C_SELECTION: &str = "pack.c:pack_block,pack.c:rle_encode,pack.c:unpack_block";
 /// The model name of every run here: part of a recording's key.
 const MODEL: &str = "scripted";
 
@@ -114,6 +117,11 @@ fn dupfind_answer() -> String {
 /// The hand-written bodies of namematch's core.
 fn namematch_answer() -> String {
     answer("namematch/matchcore.rs")
+}
+
+/// The hand-written bodies of blockpack's core.
+fn blockpack_answer() -> String {
+    answer("blockpack/pack.rs")
 }
 
 /// `code` as a model's reply: one Rust block.
@@ -1360,28 +1368,278 @@ fn a_typescript_fill_is_refused_before_anything_is_written() {
     );
 }
 
-/// Until its own fill lands, a C project is told so and nothing is
-/// written.
+/// A C fill (blockpack): the request shows the bundle's functions, the
+/// `#define`s their bodies name, the `c` runtime and what each pointer
+/// of the boundary reaches (the output buffers as `MaybeUninit`); the
+/// hand-written bodies are accepted, and the recording replays through
+/// the command on a copy without the reference folder.
 #[test]
-fn a_c_fill_is_refused_for_now() {
+fn a_c_fill_is_accepted_and_its_recording_replays() {
+    let _serial = serial();
+    const MARKER: &str = "RUSTPORT_REFERENCE_MARKER_9be256";
     let dir = tempfile::tempdir().unwrap();
-    let out_dir = dir.path().join("out");
+    let marked = dir.path().join("marked");
+    copy_sample("samples/c/blockpack", &marked);
+    for file in [
+        "reference-partial/core/src/pack.rs",
+        "reference-partial/core/src/lib.rs",
+        "reference-partial/rustport-partial.toml",
+        "reference-rust/src/main.rs",
+        "reference-rust/src/pack.rs",
+    ] {
+        write(&marked.join(file), &format!("// {MARKER}\n"));
+    }
     let recording = dir.path().join("recording");
-    fs::create_dir(&recording).unwrap();
-    let out = rustport()
-        .arg("convert")
-        .arg(repo().join("samples/c/blockpack"))
-        .args(["--partial", "pack.c:rle_encode", "--replay"])
-        .arg(&recording)
-        .arg("--out")
-        .arg(&out_dir)
-        .output()
-        .unwrap();
-    assert_eq!(out.status.code(), Some(2), "{}", stderr_text(&out));
-    assert!(
-        stderr_text(&out).contains("아직 Python과 TypeScript 프로젝트만 됩니다"),
-        "{}",
-        stderr_text(&out)
+    let run = fill_of(
+        C_SELECTION,
+        &marked,
+        &dir.path().join("out"),
+        vec![Ok(block(&blockpack_answer()))],
+        DEFAULT_LIMITS,
+        Some(&recording),
     );
-    assert!(!out_dir.exists());
+    assert!(run.accepted(), "{}", run.report());
+
+    // One request: the nine functions of the one module.
+    assert_eq!(run.requests.len(), 1);
+    let request = &run.requests[0];
+    assert_eq!(request.model, MODEL);
+    assert!(
+        request
+            .system
+            .starts_with("You translate C functions into Rust for a partial conversion."),
+        "{}",
+        request.system
+    );
+    assert_no_local_text(&run.requests, &[dir.path()]);
+    for text in [&request.system, &request.prompt] {
+        assert!(!text.contains(MARKER), "{text}");
+    }
+    for shown in [
+        // The runtime a core may use, the original of the bundle's
+        // functions and the `#define`s of their files.
+        "The runtime module `crate::c` (src/c.rs), imported in every module as `c` (and its `Arg` as `Arg`):",
+        "C `pack.c`, only the declarations to convert:",
+        "size_t rle_encode(const unsigned char *src, size_t src_len, unsigned char *dst, size_t dst_size)",
+        "uint32_t get_le32(const unsigned char *at, size_t at_size)",
+        "The `#define`s of C `pack.c` and its own header:",
+        "#define ADLER_MOD 65521u",
+        "#define PACK_HEADER 12",
+        "#define PACK_FAILED ((size_t)-1)",
+        // What it is asked, and what each pointer of the boundary reaches.
+        "Write these functions of src/pack.rs, converted from `pack.c`:",
+        "- `pub fn rle_encode(mut src: &[u8], mut src_len: usize, mut dst: &mut [std::mem::MaybeUninit<u8>], mut dst_size: usize) -> usize` (free function, C `rle_encode`).",
+        "- `fn put_le32(mut at: &mut [u8], mut at_size: usize, mut v: u32)` (free function, C `put_le32`).",
+        "- free function `G_TOTAL_RAW` (C `g_total_raw`): write the signature too;",
+        "- C function `pack_block` of `pack.c` calls `partial_core::pack::pack_block`: `src` (`const unsigned char *`): the `src_len` items it points to, a slice of `u8` to read; `src_len` (`size_t`): `usize` by value; `dst` (`unsigned char *`): the program's buffer of `dst_size` items, `std::mem::MaybeUninit<u8>` each, to write and never read; `dst_size` (`size_t`): `usize` by value; the result is `usize` (C `size_t`).",
+    ] {
+        assert!(
+            request.prompt.contains(shown),
+            "{shown}:\n{}",
+            request.prompt
+        );
+    }
+    // No other function of the file, and nothing of the header but its
+    // `#define`s.
+    for hidden in [
+        "count_fields",
+        "pack_account",
+        "packed_bound",
+        "cached_checksum",
+    ] {
+        assert!(
+            !request.prompt.contains(hidden),
+            "{hidden}:\n{}",
+            request.prompt
+        );
+    }
+
+    assert_one_request_was_enough(
+        &run,
+        "c",
+        &[
+            "pack::G_TOTAL_RAW",
+            "pack::G_TOTAL_PACKED",
+            "pack::adler32",
+            "pack::rle_encode",
+            "pack::rle_decode",
+            "pack::put_le32",
+            "pack::get_le32",
+            "pack::pack_block",
+            "pack::unpack_block",
+        ],
+        "within-10-percent",
+    );
+    let report = run.report();
+    let by: Vec<&str> = report["functions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["signature_by"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        by,
+        [
+            "model", "model", "rules", "rules", "rules", "rules", "rules", "rules", "rules"
+        ]
+    );
+    let compared = run.json("rustport-partial-report.json");
+    assert_eq!(compared["passed"], 14);
+    assert_eq!(compared["unchecked_functions"], serde_json::json!([]));
+    let core = run.file("core/src/pack.rs");
+    assert!(
+        core.contains("fn run_end(") && !core.contains("todo!()"),
+        "{core}"
+    );
+    assert!(
+        core.contains("pub static G_TOTAL_RAW_STATE: std::cell::RefCell<usize>"),
+        "{core}"
+    );
+
+    // The recording: its info and the one answer.
+    let info = read_json(&recording.join("rustport-recording.json"));
+    assert_eq!(info["kind"], "partial");
+    assert_eq!(info["lang"], "c");
+    assert_eq!(info["selected"].as_array().unwrap().len(), 3);
+    let answers = answers_in(&recording);
+    assert_eq!(answers.len(), 1, "{answers:?}");
+    assert_recording_is_clean(&recording, MARKER, &[dir.path()]);
+
+    // The command replays it the way a committed recording is replayed.
+    let work = dir.path().join("replayed");
+    let again = replay_recorded("blockpack", "samples/c/blockpack", &recording, &work);
+    assert_eq!(again["llm"]["calls"], 1);
+    assert_eq!(
+        fs::read_to_string(work.join("out/core/src/pack.rs")).unwrap(),
+        core
+    );
+}
+
+/// The line of a function's counts in a feedback request.
+fn counts_line<'a>(feedback: &'a str, id: &str) -> &'a str {
+    let start = feedback
+        .find(&format!("- `{id}`: calls "))
+        .unwrap_or_else(|| panic!("no counts of {id}:\n{feedback}"));
+    feedback[start..].lines().next().unwrap()
+}
+
+/// A C difference: an `rle_encode` that is wrong is reached only by the
+/// comparison build (the program calls `pack_block`, whose core does its
+/// own encoding), so every case gives what the original gives and the
+/// fill is still not accepted. The next request has the counts by
+/// function and no call: a C comparison keeps no arguments. The
+/// corrected function is accepted.
+#[test]
+fn a_c_difference_goes_back_as_counts_by_function() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("blockpack");
+    copy_sample("samples/c/blockpack", &project);
+    let answer = blockpack_answer();
+    // Writes every run one longer than it is.
+    let wrong = with(
+        &answer,
+        "dst[o].write((q - p) as u8);",
+        "dst[o].write((q - p + 1) as u8);",
+    );
+    let run = fill_of(
+        C_SELECTION,
+        &project,
+        &dir.path().join("out"),
+        vec![
+            Ok(block(&wrong)),
+            Ok(block(&function_of(&answer, "rle_encode"))),
+        ],
+        DEFAULT_LIMITS,
+        None,
+    );
+    assert!(run.accepted(), "{}", run.report());
+    assert_eq!(run.purposes(), ["fill", "feedback"]);
+    assert_eq!(run.requests.len(), 2);
+    assert_no_local_text(&run.requests, &[dir.path()]);
+    let feedback = &run.requests[1].prompt;
+    for shown in [
+        "// file: src/pack.rs",
+        "dst[o].write((q - p + 1) as u8);",
+        "Cases: 14 of 14 give what the original gives.",
+        "Find the functions that cause these differences",
+    ] {
+        assert!(feedback.contains(shown), "{shown}:\n{feedback}");
+    }
+    let encode = counts_line(feedback, "pack.c:rle_encode");
+    assert!(
+        encode.contains(", different ") && !encode.contains(", different 0,"),
+        "{encode}"
+    );
+    assert!(
+        counts_line(feedback, "pack.c:pack_block").contains(", different 0,"),
+        "{feedback}"
+    );
+    // Counts only: no call of a C comparison is shown.
+    for absent in [
+        "calls whose result differs from the original's:",
+        "\"expected\":",
+        "\"args\":",
+    ] {
+        assert!(!feedback.contains(absent), "{absent}:\n{feedback}");
+    }
+    for time in MEASURED {
+        assert!(!feedback.contains(time), "{time}:\n{feedback}");
+    }
+    let core = run.file("core/src/pack.rs");
+    assert!(core.contains("dst[o].write((q - p) as u8);"), "{core}");
+    let report = run.report();
+    assert_eq!(report["llm"]["calls"], 2);
+    assert_eq!(report["accepted"], true);
+}
+
+/// What a C fill refuses before it writes anything: a project without
+/// cases, and a recording made for something else.
+#[test]
+fn a_c_fill_is_refused_before_anything_is_written() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("blockpack");
+    copy_sample("samples/c/blockpack", &project);
+    let out_dir = dir.path().join("out");
+    let refused = |project: &Path, lang: &[&str], recording: &Path| -> String {
+        let out = rustport()
+            .arg("convert")
+            .arg(project)
+            .args(["--partial", C_SELECTION, "--model", MODEL])
+            .args(lang)
+            .arg("--replay")
+            .arg(recording)
+            .arg("--out")
+            .arg(&out_dir)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{}", stderr_text(&out));
+        assert!(!out_dir.exists(), "a refused fill wrote {out_dir:?}");
+        stderr_text(&out)
+    };
+
+    // No cases: nothing could be accepted.
+    let plain = dir.path().join("plain");
+    copy_tree(&project.join("src"), &plain.join("src"));
+    let empty = dir.path().join("empty-recording");
+    fs::create_dir(&empty).unwrap();
+    let text = refused(&plain, &["--lang", "c"], &empty);
+    assert!(
+        text.contains("sample.toml이 없습니다") && text.contains("--skeleton-only"),
+        "{text}"
+    );
+
+    // A recording of another language's fill.
+    let other = dir.path().join("other-recording");
+    write(
+        &other.join("rustport-recording.json"),
+        "{\"kind\": \"partial\", \"lang\": \"python\", \"selected\": [\"textcore.py:fingerprint\"]}\n",
+    );
+    let text = refused(&project, &[], &other);
+    assert!(
+        text.contains("다른 선택으로 만들었습니다")
+            && text.contains("녹화: python textcore.py:fingerprint / 지금: c pack.c:"),
+        "{text}"
+    );
 }

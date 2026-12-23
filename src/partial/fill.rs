@@ -18,6 +18,7 @@
 //! linking code, and nothing here reads `reference-partial/` or
 //! `reference-rust/`.
 
+pub mod c;
 pub mod prompt;
 pub mod python;
 pub mod ts;

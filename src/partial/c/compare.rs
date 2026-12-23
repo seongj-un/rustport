@@ -33,7 +33,8 @@ use crate::partial::c::link::{LINK_FILE, Mode};
 use crate::partial::c::suggest::{build_refused, read_sources, source_copy};
 use crate::partial::c::{bind, read_plan};
 use crate::partial::compare::{
-    BindTemplate, Built, PartialCompareOptions, build_with, report, run_linked,
+    BindTemplate, Built, CheckFailure, PartialCompareOptions, build_with, check_messages, report,
+    run_linked,
 };
 use crate::partial::suggest::record_name;
 use crate::sample::Sample;
@@ -58,15 +59,29 @@ pub fn build(
     check: bool,
 ) -> Result<Built, Error> {
     let plan = read_plan(partial)?;
-    let template = BindTemplate {
+    build_with(partial, &template(&plan), target_dir, isolation, check)
+}
+
+/// What the rules give the bind crate of a C plan.
+fn template(plan: &crate::partial::c::CPlan) -> BindTemplate<'static> {
+    BindTemplate {
         files: bind::files(&plan.functions, &plan.structs),
         env: &[],
         build_rs_sha256: None,
         records: &[],
         runtime: CoreRuntime::C,
         library: bind::LIBRARY,
-    };
-    build_with(partial, &template, target_dir, isolation, check)
+    }
+}
+
+/// [`check_messages`] on a C partial folder.
+pub(crate) fn check_core(
+    partial: &Path,
+    target_dir: Option<&Path>,
+    isolation: Isolation,
+) -> Result<Option<CheckFailure>, Error> {
+    let plan = read_plan(partial)?;
+    check_messages(partial, &template(&plan), target_dir, isolation)
 }
 
 /// `e` with `what` in front of its message, its build log kept.

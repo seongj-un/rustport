@@ -15,7 +15,7 @@ use crate::partial::c::suggest::{analyze, boundaries, read_c, read_sources, sour
 use crate::partial::c::{C_PLAN_SCHEMA_VERSION, CBoundFn, CParam, CPass, CPlan, bind, export_name};
 use crate::partial::convert::prepare_out;
 use crate::partial::suggest::Analysis;
-use crate::partial::{PLAN_FILE, SELECTION_FILE, core_crate, selection_toml};
+use crate::partial::{PLAN_FILE, SELECTION_FILE, core_crate, fill, selection_toml};
 use crate::skeleton::{self, Skeleton, SlotKind};
 use crate::text::{escape_controls, show_path};
 
@@ -30,8 +30,13 @@ pub struct Planned {
     pub others: Vec<String>,
     pub facts: CFacts,
     /// The project's sample, read with the facts (no second clang run and
-    /// no c2rust: `convert --partial` translates nothing).
+    /// no c2rust: the prompts of a partial fill show the C source alone).
     pub sample: Option<crate::sample::Sample>,
+    /// What the core's functions name outside their own text, for the
+    /// prompts of a fill (stage 5B), title and text: the `#define`s of
+    /// their files and the project headers those include
+    /// ([`fill::c::context`]).
+    pub context: Vec<(String, String)>,
 }
 
 /// The selected functions and every project function they call, directly
@@ -183,12 +188,14 @@ pub fn plan_for(
         structs,
     };
     plan.validate()?;
+    let context = fill::c::context(&pruned, &input.sources);
     Ok(Planned {
         plan,
         core,
         others,
         facts,
         sample: input.sample,
+        context,
     })
 }
 
@@ -274,8 +281,15 @@ pub fn linked_files(plan: &CPlan) -> Vec<&str> {
     files.into_iter().collect()
 }
 
-/// `rustport convert --partial` on a C project.
-pub fn convert_partial(options: &ConvertOptions, selected: Vec<String>) -> Result<bool, Error> {
+/// `rustport convert --partial` on a C project: the skeleton core, the
+/// bind crate and the linked copy; then, unless `--skeleton-only`, the
+/// model writes the core's bodies (stage 5B, [`fill`]). `model`: a test's
+/// own backend; `None` is `claude`, or the `--replay` recordings.
+pub fn convert_partial(
+    options: &ConvertOptions,
+    selected: Vec<String>,
+    model: Option<fill::Model<'_>>,
+) -> Result<bool, Error> {
     let isolation = convert::isolation()?;
     let Planned {
         plan,
@@ -283,8 +297,14 @@ pub fn convert_partial(options: &ConvertOptions, selected: Vec<String>) -> Resul
         others,
         facts,
         sample,
+        context,
     } = plan_for(&options.project, options.lang, selected, false)?;
     let sample = sample.as_ref();
+    if !options.skeleton_only
+        && let Some(dir) = &options.replay
+    {
+        fill::check_replay(dir, &plan.lang, &plan.selected)?;
+    }
     prepare_out(&options.out)?;
     let out = &options.out;
     convert::write_crate(&out.join("core"), &core_crate::library_files(&core))?;
@@ -324,6 +344,31 @@ pub fn convert_partial(options: &ConvertOptions, selected: Vec<String>) -> Resul
         say!("  core  {}", escape_controls(id));
     }
     say!("결과: {}", show_path(out));
+    if !options.skeleton_only {
+        return fill::run(
+            &fill::Job {
+                options,
+                isolation,
+                lang: "C",
+                lang_id: "c",
+                fence: "c",
+                core: &core,
+                // As in the build's own check of a C core
+                // (`compare::build`): a C plan has no record structs.
+                records: &[],
+                selected: &plan.selected,
+                bundle: &plan.bundle,
+                system: fill::c::system(),
+                runtime_intro: fill::c::RUNTIME_INTRO,
+                runtime_outline: crate::fill::prompt::runtime_outline_c(),
+                boundary: fill::c::boundary(&plan.functions, &plan.structs),
+                extra: context,
+                speed: fill::SpeedRule::WithinTenPercent,
+                check_core: crate::partial::c::compare::check_core,
+            },
+            model,
+        );
+    }
     crate::partial::c::compare::build(out, options.target_dir.as_deref(), isolation, true)?;
     say!("cargo check: core와 bind를 확인했습니다");
     if sample.is_some() {

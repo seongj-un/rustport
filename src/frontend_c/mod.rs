@@ -371,8 +371,9 @@ pub fn extract_c(src: &Path, build: Option<&[String]>) -> Result<Program, Error>
 }
 
 /// [`extract_c`] for the partial conversion: the program, without c2rust's
-/// translations (they are for the model's prompts, stage 5B), and the
-/// facts `suggest` reads, from the same syntax trees.
+/// translations (they are for the prompts of a whole conversion; a partial
+/// fill, stage 5B, shows the C source alone), and the facts `suggest`
+/// reads, from the same syntax trees.
 pub fn extract_c_partial(
     src: &Path,
     build: Option<&[String]>,
