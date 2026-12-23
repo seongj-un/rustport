@@ -275,8 +275,9 @@ fn shapes_skeleton_follows_the_c_rules() {
         "pub fn area(mut r: &Rect) -> i64 {\n    todo!()\n}",
         "pub fn r#move(mut p: &mut Point, mut dx: i32) {",
         "pub fn sum(mut v: &[i32], mut n: usize) -> i32 {",
-        // A changed global is the model's (shared state).
-        "pub fn MOVES() {",
+        // A changed global starts at its C value (issue #181).
+        "pub static MOVES_STATE: std::cell::RefCell<i32> = std::cell::RefCell::new(MOVES());",
+        "pub fn MOVES() -> i32 {\n    0\n}",
         // Issue #28: `int *a, int n` changes the elements.
         "pub fn reverse(mut a: &mut [i32], mut n: i32) {",
         // `'\xe9'` (clang: -23) is the byte 0xE9.
@@ -735,6 +736,8 @@ int main(void) { return last(A) == A && next(F) == G; }
 #[test]
 fn string_tables_are_constants_unless_the_program_may_change_them() {
     const CHANGED: &str = "코드가 바꾸거나 바꿀 수 있는 포인터로 넘기는 문자열 표";
+    // Rows have a Rust type of their own: a thread-local (issue #181).
+    const ROWS: &str = "pub fn";
     const NO_LITERALS: &str = "문자열 리터럴과 NULL로만 된 표가 아니거나, 문자열 안에 NUL이나 UTF-8이 아닌 바이트가 있거나, 너무 큰 표";
     let two = "&[&[u8]] = &[\n    b\"a\",\n    b\"bc\",\n]";
     let rows = "&[[u8; 3]] = &[\n    *b\"a\\x00\\x00\",\n    *b\"bcd\",\n]";
@@ -815,22 +818,22 @@ fn string_tables_are_constants_unless_the_program_may_change_them() {
         (plain, "qsort(@, 2, sizeof *@, by_text);", Err(CHANGED)),
         (plain, "memcpy(@, out, sizeof @);", Err(CHANGED)),
         // The pointer `strchr` and the like return is into the table.
-        (grid, "char *b = strchr(@[1], 'b'); *b = 'x';", Err(CHANGED)),
+        (grid, "char *b = strchr(@[1], 'b'); *b = 'x';", Err(ROWS)),
         (
             grid,
             "char *end; strtol(@[1], &end, 10); *end = 'x';",
-            Err(CHANGED),
+            Err(ROWS),
         ),
         (
             grid,
             "char *end; strtod(@[0], &end); *end = 'x';",
-            Err(CHANGED),
+            Err(ROWS),
         ),
         (grid, "printf(\"%ld\", strtol(@[1], NULL, 10));", Ok(rows)),
         (
             grid,
             "char *b = memchr(@, 'b', sizeof @); *b = 'x';",
-            Err(CHANGED),
+            Err(ROWS),
         ),
         (
             plain,
@@ -856,11 +859,11 @@ fn string_tables_are_constants_unless_the_program_may_change_them() {
             "puts(@[0]);",
             Err(CHANGED),
         ),
-        (grid, "@[0][0] = 'x';", Err(CHANGED)),
-        (grid, "snprintf(@[0], 3, \"%s\", @[1]);", Err(CHANGED)),
-        (grid, "sprintf(@[0], \"x\");", Err(CHANGED)),
-        (grid, "strcpy(@[0], \"x\");", Err(CHANGED)),
-        (grid, "char *row = @[0]; row[0] = 'x';", Err(CHANGED)),
+        (grid, "@[0][0] = 'x';", Err(ROWS)),
+        (grid, "snprintf(@[0], 3, \"%s\", @[1]);", Err(ROWS)),
+        (grid, "sprintf(@[0], \"x\");", Err(ROWS)),
+        (grid, "strcpy(@[0], \"x\");", Err(ROWS)),
+        (grid, "char *row = @[0]; row[0] = 'x';", Err(ROWS)),
         // A pointer to other data, a NUL inside, a byte that is no UTF-8.
         (
             "static const char *const @[] = {\"a\", other};",
@@ -889,11 +892,7 @@ fn string_tables_are_constants_unless_the_program_may_change_them() {
             "@[0] = out;",
             Err("바뀌는 전역 변수"),
         ),
-        (
-            "static char @[2][3];",
-            "@[0][0] = 'x';",
-            Err("바뀌는 전역 변수"),
-        ),
+        ("static char @[2][3];", "@[0][0] = 'x';", Err(ROWS)),
         (
             "static int *@[2] = {0};",
             "puts(@[0] ? \"a\" : \"b\");",
@@ -902,12 +901,12 @@ fn string_tables_are_constants_unless_the_program_may_change_them() {
         (
             "static const char *const @[1][2] = {{\"a\", \"b\"}};",
             "puts(@[0][0]);",
-            Err("리터럴이 아닌 초기값"),
+            Err("규칙이 정하지 못하는 타입의 초기값"),
         ),
         (
             "static const struct { const char *name; } @[] = {{\"a\"}};",
             "puts(@[0].name);",
-            Err("리터럴이 아닌 초기값"),
+            Err("규칙이 정하지 못하는 타입의 초기값"),
         ),
     ];
     let mut source = String::from(
@@ -938,6 +937,11 @@ static int by_text(const void *a, const void *b) { return strcmp(*(char *const *
                 assert!(slot.is_none(), "{shown}");
                 let want = format!("\npub const T{i}: {value};\n");
                 assert!(code.contains(&want), "{shown}\n{want}\n---\n{code}");
+            }
+            Err(ROWS) => {
+                let signature = slot.and_then(|s| s.signature.as_deref());
+                let want = format!("pub fn T{i}() -> [[u8; 3]; 2]");
+                assert_eq!(signature, Some(want.as_str()), "{shown}");
             }
             Err(why) => {
                 let given = slot.and_then(|s| s.unmapped.as_deref()).unwrap_or("");
@@ -1033,7 +1037,6 @@ fn the_notes_say_why_the_model_writes_a_signature() {
     assert_eq!(
         skeleton.notes,
         [
-            "shapes.c: 전역 변수 moves의 타입과 초기값은 모델이 정합니다: 바뀌는 전역 변수(int)",
             "shapes.c: upper의 시그니처를 규칙으로 정하지 못해 모델이 함수 전체를 씁니다: 매개변수 s(char *): 배열처럼 쓰는(첨자, 포인터 연산, ++/--, 배열을 받는 함수에 넘김, 지역 포인터에 담음) 포인터인데 길이 매개변수가 뒤따르지 않습니다: 길이를 모델이 정합니다",
             "shapes.c: peek의 시그니처를 규칙으로 정하지 못해 모델이 함수 전체를 씁니다: 매개변수 p(const int *): 배열처럼 쓰는(첨자, 포인터 연산, ++/--, 배열을 받는 함수에 넘김, 지역 포인터에 담음) 포인터인데 길이 매개변수가 뒤따르지 않습니다: 길이를 모델이 정합니다",
         ]
@@ -1081,8 +1084,9 @@ int main(void) {
         "\npub const NONE: i32 = -1;\n",
         "\npub const IN: i32 = 0;\n",
         // The variable and the field are the enum's integer.
-        "pub fn LAMP() {",
+        "\npub const LAMP: u32 = 1;\n",
         "pub struct Plain {\n    pub answer: u32,\n}",
+        "\npub const ITEMS: [i32; 100] = [0; 100];\n",
     ] {
         assert!(code.contains(want), "{want}\n---\n{code}");
     }
@@ -1307,4 +1311,355 @@ int main(void) {
     assert_eq!(found, [("rand", 6), ("time", 7)]);
     assert!(function(&program, "main.c", "full").params[0].indexed);
     assert!(function(&program, "main.c", "part").params[0].indexed);
+}
+
+/// What the skeleton makes of a global variable.
+enum Global {
+    /// `pub const T: <this>;`
+    Constant(&'static str),
+    /// A thread-local of the type, started with the value.
+    State(&'static str, &'static str),
+    /// The rules give the type, the model the value.
+    Typed(&'static str),
+    /// The model's, for this reason.
+    Model(&'static str),
+}
+
+/// Issue #181: a global whose type the rules can write has it, and starts
+/// with the value literals give; one the program never changes is a
+/// constant.
+#[test]
+fn globals_have_their_c_type_and_first_value() {
+    use Global::{Constant, Model, State, Typed};
+    // `@` is the variable's name. Its declaration, what a function does
+    // with it, and what it becomes.
+    let cases: Vec<(&str, &str, Global)> = vec![
+        // Numbers, computed as C does.
+        ("static int @ = 7;", "use(@);", Constant("i32 = 7")),
+        ("static int @;", "use(@);", Constant("i32 = 0")),
+        ("static int @ = 7;", "@++;", State("i32", "7")),
+        ("static int @;", "@ = 3;", State("i32", "0")),
+        ("int @ = -(3 + 4) * 2 / 3 % 5;", "@--;", State("i32", "-4")),
+        (
+            "static int @ = 1 << 4 | 3;",
+            "use(@);",
+            Constant("i32 = 19"),
+        ),
+        (
+            "static const int @ = LIMIT * 2;",
+            "use(@);",
+            Constant("i32 = 20"),
+        ),
+        ("static unsigned char @ = 0xff;", "@++;", State("u8", "255")),
+        ("static unsigned char @ = 300;", "@++;", State("u8", "44")),
+        ("static char @ = '\\xe9';", "@++;", State("u8", "233")),
+        (
+            "static unsigned int @ = -1;",
+            "@++;",
+            State("u32", "4294967295"),
+        ),
+        (
+            "static unsigned int @ = 0u - 1;",
+            "@++;",
+            State("u32", "4294967295"),
+        ),
+        (
+            "static unsigned long long @ = ~0ull;",
+            "@++;",
+            State("u64", "18446744073709551615"),
+        ),
+        (
+            "static long @ = 1L << 40;",
+            "@++;",
+            State("i64", "1099511627776"),
+        ),
+        ("static size_t @ = 5;", "@++;", State("usize", "5")),
+        ("static double @ = 1;", "@ += 1;", State("f64", "1.0")),
+        (
+            "static double @ = 1.0 / 4;",
+            "@ += 1;",
+            State("f64", "0.25"),
+        ),
+        ("static float @ = 0.1f;", "@ += 1;", State("f32", "0.1")),
+        (
+            "static double @ = 0.1f;",
+            "@ += 1;",
+            State("f64", "0.10000000149011612"),
+        ),
+        ("static bool @ = true;", "@ = 0;", State("bool", "true")),
+        ("static bool @ = 5;", "@ = 0;", State("bool", "true")),
+        (
+            "static level @ = HIGH;",
+            "@ = LOW;",
+            State("Level", "Level::High"),
+        ),
+        ("static level @;", "@ = HIGH;", State("Level", "Level::Low")),
+        // A tentative definition and the one with the value.
+        ("static int @; static int @ = 3;", "@++;", State("i32", "3")),
+        ("static int @ = 3; static int @;", "@++;", State("i32", "3")),
+        // Arrays and structs.
+        (
+            "static int @[4] = {1, 2};",
+            "use(@[0]);",
+            Constant("&[i32] = &[\n    1, 2, 0, 0,\n]"),
+        ),
+        (
+            "static const int @[] = {[2] = 5, [0] = 1};",
+            "use(@[0]);",
+            Constant("&[i32] = &[\n    1, 0, 5,\n]"),
+        ),
+        (
+            "static int @[4] = {1, 2};",
+            "@[0] = 1;",
+            State("[i32; 4]", "[1, 2, 0, 0]"),
+        ),
+        (
+            "static int @[64];",
+            "@[0] = 1;",
+            State("[i32; 64]", "[0; 64]"),
+        ),
+        (
+            "static int @[2][3] = {{1}, {4, 5}};",
+            "@[1][1] = 1;",
+            State("[[i32; 3]; 2]", "[[1, 0, 0], [4, 5, 0]]"),
+        ),
+        (
+            "static double @[2] = {1, .5};",
+            "use((int)@[0]);",
+            Constant("&[f64] = &[\n    1.0, 0.5,\n]"),
+        ),
+        (
+            "static char @[8] = \"ab\";",
+            "@[0] = 'x';",
+            State("[u8; 8]", "*b\"ab\\x00\\x00\\x00\\x00\\x00\\x00\""),
+        ),
+        (
+            "static char @[8];",
+            "@[0] = 'x';",
+            State("[u8; 8]", "[0; 8]"),
+        ),
+        (
+            "static char @[8] = \"\";",
+            "@[0] = 'x';",
+            State("[u8; 8]", "[0; 8]"),
+        ),
+        (
+            "static const job @[] = {{\"a\", 1, HIGH}, {.cost = 2 * 3}};",
+            "use(@[0].cost);",
+            Constant(
+                "&[Job] = &[\n    Job { name: *b\"a\\x00\\x00\\x00\", cost: 1, level: Level::High },\n    Job { name: [0; 4], cost: 6, level: Level::Low },\n]",
+            ),
+        ),
+        (
+            "static const job @ = {\"a\"};",
+            "use(@.cost);",
+            Constant("Job = Job { name: *b\"a\\x00\\x00\\x00\", cost: 0, level: Level::Low }"),
+        ),
+        (
+            "static job @;",
+            "@.cost++;",
+            State("Job", "Job { name: [0; 4], cost: 0, level: Level::Low }"),
+        ),
+        (
+            "static job @[3];",
+            "@[1].cost++;",
+            State(
+                "[Job; 3]",
+                "[Job { name: [0; 4], cost: 0, level: Level::Low }; 3]",
+            ),
+        ),
+        // Rows of characters, not of texts.
+        (
+            "static char @[2][3] = {{' ', 'x'}, {'o'}};",
+            "@[1][1] = 'x';",
+            State("[[u8; 3]; 2]", "[[32, 120, 0], [111, 0, 0]]"),
+        ),
+        (
+            "static const char @[2][3] = {{' ', 'x'}, {'o'}};",
+            "use(@[1][1]);",
+            Constant("&[[u8; 3]] = &[\n    [32, 120, 0],\n    [111, 0, 0],\n]"),
+        ),
+        (
+            "static char @[2][3] = {{0}};",
+            "@[1][1] = 'x';",
+            State("[[u8; 3]; 2]", "[[0; 3]; 2]"),
+        ),
+        // What reads and what may change.
+        (
+            "static job @ = {\"a\"};",
+            "use(@.cost + @.name[0]); show(&@);",
+            Constant("Job = Job { name: *b\"a\\x00\\x00\\x00\", cost: 0, level: Level::Low }"),
+        ),
+        (
+            "static job @;",
+            "change(&@);",
+            State("Job", "Job { name: [0; 4], cost: 0, level: Level::Low }"),
+        ),
+        (
+            "static int @ = 7;",
+            "int *p = &@; use(*p);",
+            State("i32", "7"),
+        ),
+        (
+            "static int @ = 7;",
+            "printf(\"%d\", @);",
+            Constant("i32 = 7"),
+        ),
+        (
+            "static int @ = 7;",
+            "printf(\"a%n\", &@);",
+            State("i32", "7"),
+        ),
+        // The type is the rules', the value the model's.
+        ("static size_t @ = sizeof(job);", "@++;", Typed("usize")),
+        (
+            "static const int @[2] = {sizeof(int)};",
+            "use(@[1]);",
+            Typed("[i32; 2]"),
+        ),
+        (
+            "static int @[1025] = {1};",
+            "@[0] = 2;",
+            Typed("[i32; 1025]"),
+        ),
+        (
+            "static int @[1000] = {1};",
+            "@[0] = 2;",
+            State("[i32; 1000]", "[1, 0, 0,"),
+        ),
+        // The model's.
+        (
+            "static bool @[65536];",
+            "@[0] = 1;",
+            State("[bool; 65536]", "[false; 65536]"),
+        ),
+        (
+            "static level @[16384];",
+            "@[0] = HIGH;",
+            State("[Level; 16384]", "[Level::Low; 16384]"),
+        ),
+        (
+            "static char @[65536];",
+            "@[0] = 'x';",
+            State("[u8; 65536]", "[0; 65536]"),
+        ),
+        (
+            "static char @[65537];",
+            "@[0] = 'x';",
+            Model("64KiB가 넘어 모델이 타입을 정하는 전역 변수(char[65537])"),
+        ),
+        (
+            "static const char *@ = \"a.txt\";",
+            "@ = \"b\";",
+            Model("바뀌는 전역 변수(const char *)"),
+        ),
+        (
+            "static int *@;",
+            "use(@ == 0); @ = &other;",
+            Model("바뀌는 전역 변수(int *)"),
+        ),
+        (
+            "static struct { int x; } @;",
+            "@.x = 1;",
+            Model("바뀌는 전역 변수("),
+        ),
+    ];
+    let mut source = String::from(
+        "#include <stdbool.h>\n#include <stdio.h>\n#include <stdlib.h>\n
+enum { LIMIT = 10 };
+typedef enum { LOW, HIGH } level;
+typedef struct { char name[4]; int cost; level level; } job;
+static int other;
+static void use(int n) { other += n; }
+static void show(const job *j) { use(j->cost); }
+static void change(job *j) { j->cost++; }\n",
+    );
+    for (i, (declared, used, _)) in cases.iter().enumerate() {
+        let name = format!("G{i}");
+        source.push_str(&format!(
+            "{}\nvoid use{i}(void) {{ {} }}\n",
+            declared.replace('@', &name),
+            used.replace('@', &name)
+        ));
+    }
+    source.push_str("int main(void) { job j = {\"a\"}; show(&j); change(&j); return 0; }\n");
+    let program = program_of(&source);
+    let skeleton = skeleton::generate(&program, "globals");
+    let code = &skeleton.render_alone().files["src/main_c.rs"];
+    for (i, (declared, used, want)) in cases.iter().enumerate() {
+        let slot = skeleton.slots.iter().find(|s| s.ts_name == format!("G{i}"));
+        let shown = format!("G{i}: {declared} {used}\n{slot:?}");
+        let (signature, body) = slot.map_or((None, None), |s| {
+            (s.signature.as_deref(), s.rule_body.as_deref())
+        });
+        let state = |ty: &str| {
+            format!(
+                "pub static G{i}_STATE: std::cell::RefCell<{ty}> = std::cell::RefCell::new(G{i}());"
+            )
+        };
+        match want {
+            Constant(value) => {
+                assert!(slot.is_none(), "{shown}");
+                let want = format!("\npub const G{i}: {value};\n");
+                assert!(code.contains(&want), "{shown}\n{want}\n---\n{code}");
+            }
+            State(ty, value) => {
+                let want = format!("pub fn G{i}() -> {ty}");
+                assert_eq!(signature, Some(want.as_str()), "{shown}");
+                let body = body.unwrap_or_else(|| panic!("{shown}"));
+                assert!(body.starts_with(&format!("{{\n    {value}")), "{shown}");
+                assert!(code.contains(&state(ty)), "{shown}\n---\n{code}");
+            }
+            Typed(ty) => {
+                let want = format!("pub fn G{i}() -> {ty}");
+                assert_eq!((signature, body), (Some(want.as_str()), None), "{shown}");
+            }
+            Model(why) => {
+                assert_eq!((signature, body), (None, None), "{shown}");
+                let given = slot.and_then(|s| s.unmapped.as_deref()).unwrap_or("");
+                assert!(given.starts_with(why), "{shown}");
+            }
+        }
+    }
+}
+
+/// Issue #181: a line of C is a kilobyte of Rust (`int T[1000] = {1};`), and
+/// a struct of two of the one before it doubles forty times: the values of a
+/// program have a limit too, and a size is looked up, not added up again.
+#[test]
+fn short_declarations_do_not_grow_without_a_limit() {
+    let mut source = String::from("struct s0 { int x; };\n");
+    for i in 1..=40 {
+        source.push_str(&format!("struct s{i} {{ struct s{} a, b; }};\n", i - 1));
+    }
+    source.push_str("static struct s40 huge;\nstatic struct s12 big;\nstatic struct s3 small;\n");
+    // 1001 values each, of 65536.
+    for i in 0..66 {
+        source.push_str(&format!("static int t{i}[1000] = {{1}};\n"));
+    }
+    source.push_str("int main(void) {\n");
+    for i in 0..66 {
+        source.push_str(&format!("    t{i}[0]++;\n"));
+    }
+    source.push_str("    small.a.b.a.x++; big.a.a.a.a.a.a.a.a.a.a.a.a.x++;\n    huge.a = huge.b;\n    return 0;\n}\n");
+    let skeleton = skeleton::generate(&program_of(&source), "limits");
+    let slot = |name: &str| skeleton.slots.iter().find(|s| s.ts_name == name).unwrap();
+    assert!(slot("small").rule_body.is_some());
+    let why = slot("huge").unmapped.as_deref().unwrap();
+    assert!(why.starts_with("64KiB가 넘어"), "{why}");
+    // 16 KiB: its type, but too many values.
+    assert_eq!(
+        slot("big").signature.as_deref(),
+        Some("pub fn BIG() -> S12")
+    );
+    assert_eq!(slot("big").rule_body, None);
+    let left: Vec<String> = (0..66)
+        .map(|i| format!("t{i}"))
+        .filter(|name| slot(name).rule_body.is_none())
+        .collect();
+    assert_eq!(left, ["t65"]);
+    assert_eq!(
+        slot("t65").signature.as_deref(),
+        Some("pub fn T65() -> [i32; 1000]")
+    );
 }

@@ -659,6 +659,11 @@ fn every_fixture_skeleton_passes_cargo_check() {
         ),
         (&main, "pub const MARKS: &[[u8; 3]] = &["),
         (&main, "pub const STEPS: &[&[u8]] = &["),
+        // Rows that change have a type of their own (issue #181).
+        (
+            &main,
+            "pub static BUF_STATE: std::cell::RefCell<[[u8; 4]; 2]>",
+        ),
     ] {
         assert!(code.contains(expect), "{expect}\n{code}");
     }
@@ -672,7 +677,6 @@ fn every_fixture_skeleton_passes_cargo_check() {
         .collect();
     let left = [
         ("main.c: 전역 변수 SWAP의", "바꿀 수 있는 포인터로"),
-        ("main.c: 전역 변수 BUF의", "바꿀 수 있는 포인터로"),
         ("main.c: 전역 변수 ORDER의", "바꿀 수 있는 포인터로"),
         ("main.c: 전역 변수 AGAIN의", "바꿀 수 있는 포인터로"),
         ("main.c: 전역 변수 MIXED의", "문자열 리터럴과 NULL로만"),

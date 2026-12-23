@@ -179,6 +179,8 @@ struct Builder<'a> {
     /// (`typedef struct {...} point;`, `typedef struct point point;`).
     /// [`Kind::Enum`]: it names an enum without a tag, which is the item.
     typedefs: Places,
+    /// The values of the enum constants by name, in the unit being read.
+    enum_values: BTreeMap<String, i128>,
     /// The integer type of the last enum without a name, for the variable
     /// or field declared with it (`enum { ON, OFF } lamp;`).
     unnamed_enum_type: &'static str,
@@ -187,6 +189,9 @@ struct Builder<'a> {
     combined: BTreeSet<String>,
     /// File-scope variables the program may change ([`changed_globals`]).
     changed: BTreeSet<String>,
+    /// File-scope variables, by module, that have an initializer: another
+    /// declaration of one (`static int n;`) says nothing about its value.
+    initialized: BTreeSet<(String, String)>,
     /// String tables read so far, by module and name, and the sum of their
     /// sizes ([`Builder::table`]).
     tables: BTreeSet<(String, String)>,
@@ -591,15 +596,15 @@ fn pointer_params(fns: &[FnParams]) -> (BTreeSet<String>, BTreeSet<String>) {
 }
 
 /// The file-scope variables, by name, that some code of the program may
-/// change: every one named other than where its value is only read. Arrays
-/// are the point: `T[i]` and `*T` as values, `T` handed to a pointer to
-/// `const` (`const char *const *`, `const void *`), printed
+/// change: every one named other than where its value is only read. `x`,
+/// `T[i]`, `*T` and `s.field` as values, `T` or `&x` handed to a pointer to
+/// `const` (`const char *const *`, `const void *`), text printed
 /// ([`PRINTED_ARGUMENTS`]), compared, or under `sizeof` only read it;
-/// assigned to, `&T[i]`, or handed to any other pointer it may change. So it
+/// assigned to, or handed to any other pointer (`&x`), it may change. So it
 /// may through the pointer `strchr` and the like return
 /// ([`POINTER_INSIDE`], [`END_POINTER`]). A pointer cast back from `const`
 /// is not followed.
-/// The files share the names: a `static` table counts as changed when
+/// The files share the names: a `static` variable counts as changed when
 /// another file changes its own of the same name.
 fn changed_globals(units: &[Unit]) -> BTreeSet<String> {
     let mut changed = BTreeSet::new();
@@ -649,7 +654,7 @@ fn global_uses(
                 || points_to_const(node)
         }
         "UnaryExprOrTypeTraitExpr" => true,
-        "ParenExpr" | "ArraySubscriptExpr" => read_only,
+        "ParenExpr" | "ArraySubscriptExpr" | "MemberExpr" => read_only,
         "UnaryOperator" if matches!(opcode, "*" | "&") => read_only,
         "BinaryOperator" if matches!(opcode, "+" | "-") => read_only,
         "BinaryOperator" => matches!(opcode, "==" | "!=" | "<" | ">" | "<=" | ">="),
@@ -675,14 +680,20 @@ fn global_uses(
         } else {
             child
         };
-        global_uses(
-            child,
-            read_only || at >= printed,
-            in_function,
-            locals,
-            changed,
-        );
+        // Text only: `%n` writes through its `int *`.
+        let read_only = read_only || (at >= printed && points_to_char(child));
+        global_uses(child, read_only, in_function, locals, changed);
     }
+}
+
+/// Whether an expression is a `char *`.
+fn points_to_char(node: &Value) -> bool {
+    clang::qual_type(node)
+        .and_then(|(text, _)| ctype::parse(text))
+        .is_some_and(|ty| {
+            matches!(ty, CType::Pointer { target, .. }
+                if matches!(*target, CType::Base { name: Base::Builtin("char"), .. }))
+        })
 }
 
 /// The enums, by tag, typedef or constant, whose values the program
@@ -904,9 +915,18 @@ pub fn program(units: &[Unit], sources: &BTreeMap<String, String>, c_files: &[St
         structs: Places::default(),
         enums: Places::default(),
         typedefs: Places::default(),
+        enum_values: BTreeMap::new(),
         unnamed_enum_type: "int",
         combined: combined_enums(units),
         changed: changed_globals(units),
+        initialized: decls
+            .iter()
+            .filter(|d| clang::kind(d.node) == "VarDecl" && d.node.get("init").is_some())
+            .filter_map(|d| {
+                let name = clang::name(d.node)?.to_string();
+                Some((module_of(&d.file, c_files), name))
+            })
+            .collect(),
         tables: BTreeSet::new(),
         table_cells: 0,
         unsupported: Vec::new(),
@@ -1389,6 +1409,15 @@ impl Builder<'_> {
                     return None;
                 }
                 let name = clang::name(node)?.to_string();
+                let initial = node.get("init").and_then(|_| clang::children(node).first());
+                if initial.is_none()
+                    && self
+                        .initialized
+                        .contains(&(self.module.clone(), name.clone()))
+                {
+                    // `static int n;` before or after `static int n = 3;`.
+                    return None;
+                }
                 let text = clang::qual_type(node).map(|(q, _)| q).unwrap_or("");
                 let parsed = ctype::parse(text);
                 if let Some(t) = &parsed
@@ -1398,13 +1427,16 @@ impl Builder<'_> {
                 }
                 let ty = self.ty_text(text);
                 let is_const = parsed.as_ref().is_some_and(CType::is_const);
-                let initial = clang::children(node).first();
-                let table = initial.and_then(|value| self.table(value, &ty, &name));
-                // A table of string literals is seldom declared `const`
-                // itself (`const char *NAMES[]`): what the program does
-                // with it decides (issue #160).
-                let mutated = !is_const && (table.is_none() || self.changed.contains(&name));
-                let literal = table.or_else(|| initial.and_then(literal));
+                // C starts a variable without an initializer at zero.
+                let literal = match initial {
+                    None => Some(Value::from(0)),
+                    Some(value) if has_texts(value, &ty) => self.table(value, &ty, &name),
+                    Some(value) => self.initial_value(value),
+                };
+                // Few variables that never change are declared `const`
+                // (`const char *NAMES[]`, `static int width = 80;`): what
+                // the program does with them decides (issues #160, #181).
+                let mutated = !is_const && (literal.is_none() || self.changed.contains(&name));
                 Some(Item::Const(crate::ir::Const {
                     name,
                     exported: node.get("storageClass").and_then(Value::as_str) != Some("static"),
@@ -1536,6 +1568,9 @@ impl Builder<'_> {
                 .find_map(enum_value)
                 .unwrap_or(next);
             next = value + 1;
+            if let Some(name) = clang::name(member) {
+                self.enum_values.insert(name.to_string(), value);
+            }
             members.push((member, value));
         }
         let fits = |signed: bool| {
@@ -2009,6 +2044,18 @@ fn list_elements(node: &Value) -> Option<&[Value]> {
     (clang::kind(rest) == "ImplicitValueInitExpr").then_some(given)
 }
 
+/// Whether an initializer is the texts of an array of them (`char *T[]`,
+/// `char T[n][m]`), which [`string_table`] reads. `{{'x', 'o'}}` is numbers.
+fn has_texts(node: &Value, ty: &Type) -> bool {
+    let texts = matches!(ty, Type::CArray { element, .. } if match element.as_ref() {
+        Type::CPointer { target, .. } => is_char(target),
+        Type::CArray { element, .. } => is_char(element),
+        _ => false,
+    });
+    let entries = clang::children(node);
+    texts && entries.iter().any(|entry| string_literal(entry).is_some())
+}
+
 /// The entries of a table of string literals, one for each element of the
 /// array: for `char *T[]` its texts, `null` for `NULL` or an entry left
 /// out; for `char T[n][m]` the text of each row, `""` for a row left out.
@@ -2079,51 +2126,180 @@ fn int_value(value: i128) -> Option<Value> {
         .ok()
 }
 
-/// The value of a literal initializer: a string (valid UTF-8), an integer,
-/// a character or a floating number.
-fn literal(node: &Value) -> Option<Value> {
-    match clang::kind(node) {
-        "ImplicitCastExpr" | "ParenExpr" | "ConstantExpr" if clang::children(node).len() == 1 => {
-            literal(&clang::children(node)[0])
-        }
-        "StringLiteral" => {
-            let bytes = c_string(node.get("value")?.as_str()?)?;
-            String::from_utf8(bytes).ok().map(Value::String)
-        }
-        "IntegerLiteral" => node
-            .get("value")?
-            .as_str()?
-            .parse::<i64>()
-            .ok()
-            .map(Value::from),
-        "CharacterLiteral" => {
-            let v = node.get("value")?.as_i64()?;
-            // clang prints an `int` character constant as unsigned 32 bits
-            // (`'\xe9'` is 4294967273); its C value is -23, x86_64 `char`
-            // being signed. Other character types keep their value.
-            let int = clang::qual_type(node).is_some_and(|(q, _)| q == "int");
-            Some(Value::from(if int {
-                i64::from(v as u32 as i32)
-            } else {
-                v
-            }))
-        }
-        "FloatingLiteral" => node
-            .get("value")?
-            .as_str()?
-            .parse::<f64>()
-            .ok()
-            .and_then(|v| serde_json::Number::from_f64(v).map(Value::Number)),
-        "UnaryOperator" if node.get("opcode").and_then(Value::as_str) == Some("-") => {
-            match literal(clang::children(node).first()?)? {
-                Value::Number(n) if n.is_i64() => n.as_i64().map(|v| Value::from(-v)),
-                Value::Number(n) => n
-                    .as_f64()
-                    .and_then(|v| serde_json::Number::from_f64(-v).map(Value::Number)),
-                _ => None,
-            }
-        }
+/// A number the program's own literals give.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Number {
+    Int(i128),
+    Float(f64),
+}
+
+/// The bits and sign of an expression's integer type; `char` is signed on
+/// x86_64. `None` for any other type, an enum too.
+fn int_type(node: &Value) -> Option<(u8, bool)> {
+    let (written, plain) = clang::qual_type(node)?;
+    match ctype::parse(plain.unwrap_or(written))? {
+        CType::Base { name, .. } => match name {
+            Base::Builtin("char") => Some((8, true)),
+            Base::Builtin(name) => ctype::builtin_int(name),
+            Base::Typedef(name) => ctype::standard_int(&name),
+            _ => None,
+        },
         _ => None,
+    }
+}
+
+/// `value` converted to an integer type as C on x86_64 does: the low bits.
+fn wrapped(value: i128, (bits, signed): (u8, bool)) -> i128 {
+    let low = value & ((1 << bits) - 1);
+    if signed && low >> (bits - 1) == 1 {
+        low - (1 << bits)
+    } else {
+        low
+    }
+}
+
+/// Whether an expression is a `float` (`false`: a `double`); `None` for any
+/// other type.
+fn is_float(node: &Value) -> Option<bool> {
+    let (written, plain) = clang::qual_type(node)?;
+    match ctype::parse(plain.unwrap_or(written))? {
+        CType::Base { name, .. } => match name {
+            Base::Builtin("float") => Some(true),
+            Base::Builtin("double") => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// `value` in the `float` or `double` type of the expression.
+fn rounded(node: &Value, value: f64) -> Option<Number> {
+    let value = if is_float(node)? {
+        f64::from(value as f32)
+    } else {
+        value
+    };
+    Some(Number::Float(value))
+}
+
+impl Builder<'_> {
+    /// The value of an initializer when literals give it exactly: a text
+    /// (valid UTF-8), a number, or for an array or a struct the list of its
+    /// elements, `null` for one left out (C makes it zero).
+    fn initial_value(&self, node: &Value) -> Option<Value> {
+        match clang::kind(node) {
+            "ImplicitValueInitExpr" => Some(Value::Null),
+            "InitListExpr" => list_elements(node)?
+                .iter()
+                .map(|element| self.initial_value(element))
+                .collect::<Option<Vec<Value>>>()
+                .map(Value::Array),
+            "StringLiteral" => {
+                let bytes = c_string(node.get("value")?.as_str()?)?;
+                String::from_utf8(bytes).ok().map(Value::String)
+            }
+            "ImplicitCastExpr" | "ParenExpr"
+                if string_literal(node).is_some() && clang::children(node).len() == 1 =>
+            {
+                self.initial_value(&clang::children(node)[0])
+            }
+            _ => match self.number(node)? {
+                Number::Int(value) => int_value(value),
+                Number::Float(value) => serde_json::Number::from_f64(value).map(Value::Number),
+            },
+        }
+    }
+
+    /// The value of an arithmetic constant expression as C computes it;
+    /// `None` for one that overflows or that is not made of literals and
+    /// enum constants (`sizeof`, another variable).
+    fn number(&self, node: &Value) -> Option<Number> {
+        use Number::{Float, Int};
+        let child = |at: usize| clang::children(node).get(at).and_then(|n| self.number(n));
+        let opcode = node.get("opcode").and_then(Value::as_str).unwrap_or("");
+        let text = || node.get("value").and_then(Value::as_str);
+        // Unsigned arithmetic wraps; signed overflow has no value.
+        let int = |value: i128| match int_type(node)? {
+            ty @ (_, false) => Some(Int(wrapped(value, ty))),
+            ty => (wrapped(value, ty) == value).then_some(Int(value)),
+        };
+        match clang::kind(node) {
+            "ParenExpr" | "ConstantExpr" => child(0),
+            "IntegerLiteral" => text()?.parse().ok().map(Int),
+            "FloatingLiteral" => rounded(node, text()?.parse().ok()?),
+            "CharacterLiteral" => {
+                let value = node.get("value")?.as_i64()?;
+                // clang prints an `int` character constant as unsigned 32
+                // bits (`'\xe9'` is 4294967273); its C value is -23, x86_64
+                // `char` being signed. Other character types keep theirs.
+                Some(Int(match int_type(node) {
+                    Some(ty @ (32, true)) => wrapped(value.into(), ty),
+                    _ => value.into(),
+                }))
+            }
+            "DeclRefExpr" => {
+                let constant = node.get("referencedDecl")?;
+                if clang::kind(constant) != "EnumConstantDecl" {
+                    return None;
+                }
+                self.enum_values
+                    .get(clang::name(constant)?)
+                    .copied()
+                    .map(Int)
+            }
+            "ImplicitCastExpr" | "CStyleCastExpr" => {
+                match (node.get("castKind")?.as_str()?, child(0)?) {
+                    ("NoOp", value) => Some(value),
+                    // To an enum: its constants have their value.
+                    ("IntegralCast", Int(value)) => Some(Int(match int_type(node) {
+                        Some(ty) => wrapped(value, ty),
+                        None => value,
+                    })),
+                    ("IntegralToBoolean", Int(value)) => Some(Int(i128::from(value != 0))),
+                    // From the whole number: rounded once, as C does.
+                    ("IntegralToFloating", Int(value)) => Some(Float(if is_float(node)? {
+                        f64::from(value as f32)
+                    } else {
+                        value as f64
+                    })),
+                    ("FloatingCast", Float(value)) => rounded(node, value),
+                    _ => None,
+                }
+            }
+            "UnaryOperator" => match (opcode, child(0)?) {
+                ("+", value) => Some(value),
+                ("-", Int(value)) => int(-value),
+                ("-", Float(value)) => Some(Float(-value)),
+                ("~", Int(value)) => int(!value),
+                _ => None,
+            },
+            "BinaryOperator" => match (opcode, child(0)?, child(1)?) {
+                ("+", Int(a), Int(b)) => int(a + b),
+                ("-", Int(a), Int(b)) => int(a - b),
+                ("*", Int(a), Int(b)) => int(a.checked_mul(b)?),
+                ("/", Int(a), Int(b)) => int(a.checked_div(b)?),
+                ("%", Int(a), Int(b)) => int(a.checked_rem(b)?),
+                ("|", Int(a), Int(b)) => int(a | b),
+                ("&", Int(a), Int(b)) => int(a & b),
+                ("^", Int(a), Int(b)) => int(a ^ b),
+                ("<<", Int(a), Int(b))
+                    if a >= 0 && (0..i128::from(int_type(node)?.0)).contains(&b) =>
+                {
+                    int(a << b)
+                }
+                (">>", Int(a), Int(b))
+                    if a >= 0 && (0..i128::from(int_type(node)?.0)).contains(&b) =>
+                {
+                    int(a >> b)
+                }
+                ("+", Float(a), Float(b)) => rounded(node, a + b),
+                ("-", Float(a), Float(b)) => rounded(node, a - b),
+                ("*", Float(a), Float(b)) => rounded(node, a * b),
+                ("/", Float(a), Float(b)) => rounded(node, a / b),
+                _ => None,
+            },
+            _ => None,
+        }
     }
 }
 
