@@ -458,6 +458,11 @@ pub struct Param {
     /// The function changes what the parameter refers to (assigns to its
     /// properties or calls a changing method on it).
     pub mutated: bool,
+    /// TypeScript, Python: a function that is there after the call has
+    /// returned (put in a field, a module's state or a container, given
+    /// back, used by a function that is).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub kept: bool,
     /// Python: the types seen for this parameter while running the cases
     /// (type names only).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -616,9 +621,13 @@ pub enum Type {
     Object {
         fields: Vec<Field>,
     },
+    /// A function type. A parameter's `mutated` and `throws` say what some
+    /// function of that type in the program does.
     Function {
         params: Vec<Param>,
         returns: Box<Type>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        throws: bool,
     },
     /// A type declared in the project (interface, class or type alias).
     Named {
@@ -754,6 +763,11 @@ pub const REGEX_OUTSIDE_V1: &str = "regular expression outside the v1 range";
 /// entry point reaches: `localeCompare`, `normalize`, `toLocale*`, `Intl`.
 /// `convert` stops before any model call; elsewhere it is a note.
 pub const LOCALE_OUTSIDE_V1: &str = "locale or Unicode data function outside the v1 range";
+
+/// How the frontends mark a function kept past the call it is made in that
+/// uses what Rust can only copy into it, though the program changes it: a
+/// parameter of that call, the object its method runs on (issue #158).
+pub const CALLBACK_OUTSIDE_V1: &str = "stored callback outside the v1 range";
 
 /// The `construct` of an [`Unsupported`] entry for a call of a standard C
 /// function the runtime `c.rs` does not have (`standard library function
@@ -925,7 +939,9 @@ pub fn walk_type(ty: &Type, f: &mut dyn FnMut(&Type)) {
             types.iter().for_each(|t| walk_type(t, f))
         }
         Type::Object { fields } => fields.iter().for_each(|x| walk_type(&x.ty, f)),
-        Type::Function { params, returns } => {
+        Type::Function {
+            params, returns, ..
+        } => {
             params.iter().for_each(|p| walk_type(&p.ty, f));
             walk_type(returns, f);
         }

@@ -468,6 +468,7 @@ pub fn convert(options: &ConvertOptions) -> Result<bool, Error> {
         std_functions: not_go(ir::STD_FUNCTION_OUTSIDE_V1),
         regex: not_go(ir::REGEX_OUTSIDE_V1),
         locale: not_go(ir::LOCALE_OUTSIDE_V1),
+        callbacks: not_go(ir::CALLBACK_OUTSIDE_V1),
         go: go_constructs,
     };
     // The frontend's notes (c2rust missing, `qsort` not stable) on every
@@ -530,6 +531,8 @@ struct Outside {
     regex: Vec<String>,
     /// [`ir::LOCALE_OUTSIDE_V1`] (TypeScript, issue #51).
     locale: Vec<String>,
+    /// [`ir::CALLBACK_OUTSIDE_V1`] (TypeScript and Python, issue #158).
+    callbacks: Vec<String>,
     /// Go: every other construct the frontend lists (goroutines, packages
     /// the runtime lacks, package variables the rules cannot keep).
     go: Vec<String>,
@@ -543,6 +546,7 @@ impl Outside {
             && self.std_functions.is_empty()
             && self.regex.is_empty()
             && self.locale.is_empty()
+            && self.callbacks.is_empty()
             && self.go.is_empty()
     }
 }
@@ -564,6 +568,7 @@ fn stop_outside_v1(
     let modes = "권한이 어디서 오는지 프런트엔드가 알 수 없는 파일·폴더 생성이 있어 모델을 부르지 않고 멈췄습니다(응답의 권한을 확인할 수 없습니다, docs/convert.md)";
     let regex = "Rust regex로 원본과 같게 맞출 수 없는 정규식이 있어 모델을 부르지 않고 멈췄습니다(실행 중 정해지는 패턴, 앞보기·뒤보기, 역참조, MULTILINE이 아닌 $ 등, docs/convert-python.md)";
     let locale = "로캘·유니코드 데이터에 따라 결과가 달라지는 함수가 있어 모델을 부르지 않고 멈췄습니다(localeCompare, normalize, Intl, toLocale*, docs/convert.md)";
+    let callbacks = "담아 두는 콜백이 바뀌는 객체를 쓰고 있어 모델을 부르지 않고 멈췄습니다(Rust에서는 콜백이 그 객체의 사본만 담을 수 있어 바뀐 것이 서로 보이지 않습니다, docs/convert.md)";
     let go = "Go 변환 범위 밖 구문이 있어 모델을 부르지 않고 멈췄습니다(고루틴, 채널, 런타임에 없는 패키지와 함수, 뼈대가 둘 수 없는 패키지 변수 등, docs/convert-go.md)";
     let stopped: Vec<&str> = [
         (files, &outside.files),
@@ -572,6 +577,7 @@ fn stop_outside_v1(
         (std, &outside.std_functions),
         (regex, &outside.regex),
         (locale, &outside.locale),
+        (callbacks, &outside.callbacks),
         (go, &outside.go),
     ]
     .into_iter()
@@ -603,6 +609,9 @@ fn stop_outside_v1(
     if !outside.locale.is_empty() {
         report["locale_outside_v1"] = serde_json::json!(outside.locale);
     }
+    if !outside.callbacks.is_empty() {
+        report["callbacks_outside_v1"] = serde_json::json!(outside.callbacks);
+    }
     if !outside.go.is_empty() {
         report["go_outside_range"] = serde_json::json!(outside.go);
     }
@@ -629,6 +638,7 @@ fn stop_outside_v1(
         .chain(&outside.std_functions)
         .chain(&outside.regex)
         .chain(&outside.locale)
+        .chain(&outside.callbacks)
         .chain(&outside.go)
     {
         say!("  범위 밖  {line}");
