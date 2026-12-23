@@ -11,6 +11,12 @@
 //!   everything from the system headers are left out.
 //! - `typedef struct {...} point;` and `typedef enum {...} status;` are
 //!   one item, named by the typedef.
+//! - The constants of an enum without a name are `const` items of the type
+//!   C gives them (`int`). So are those of an enum whose values the program
+//!   combines (`READ | WRITE`) or repeats, and the enum is a `type_alias`
+//!   of its integer type: a Rust enum holds one of its values only.
+//! - A name is the one its file sees: two `.c` files may each have a
+//!   `struct entry` or a typedef `point` of their own.
 //! - What v1 does not convert is listed in `unsupported` (stage 3
 //!   decision 5 and 6, `docs/convert-c.md`).
 
@@ -96,30 +102,91 @@ struct Decl<'a> {
     node: &'a Value,
 }
 
+/// What a declared tag or typedef names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Struct,
+    Enum,
+    /// A typedef that is an item of its own.
+    Alias,
+}
+
 /// Where a declared tag or typedef went: its module and item name.
 #[derive(Debug, Clone)]
 struct Place {
     module: String,
     item: String,
+    kind: Kind,
+    /// A header declares it: the files that include the header see it.
+    header: bool,
+    /// Defined there, not only named (`struct entry;`).
+    complete: bool,
+}
+
+/// The tags or typedefs of the program by name. Two files may each declare
+/// their own under one name.
+#[derive(Debug, Default)]
+struct Places(BTreeMap<String, Vec<Place>>);
+
+impl Places {
+    /// Adds a declaration; the first of a module gives the item.
+    fn add(&mut self, name: &str, place: Place) {
+        let places = self.0.entry(name.to_string()).or_default();
+        match places.iter_mut().find(|p| p.module == place.module) {
+            Some(known) => {
+                known.header |= place.header;
+                known.complete |= place.complete;
+            }
+            None => places.push(place),
+        }
+    }
+
+    /// What `name` is in the files of `module`: its own definition, else
+    /// one in a header, else any.
+    fn seen_from(&self, name: &str, module: &str) -> Option<&Place> {
+        let places = self.0.get(name)?;
+        places
+            .iter()
+            .min_by_key(|p| (!p.complete, p.module != module, !p.header))
+    }
+
+    /// The definition of `name` in `module` itself.
+    fn own(&self, name: &str, module: &str) -> Option<&Place> {
+        let places = self.0.get(name)?;
+        places.iter().find(|p| p.complete && p.module == module)
+    }
+
+    /// Whether other files see the definition of `name` in `module`: a
+    /// header has it, or names the tag (`typedef struct list list;`).
+    fn is_exported(&self, name: &str, module: &str) -> bool {
+        let places = self.0.get(name).into_iter().flatten();
+        places
+            .filter(|p| p.header)
+            .any(|p| p.module == module || !p.complete)
+    }
 }
 
 struct Builder<'a> {
     sources: &'a BTreeMap<String, String>,
     c_files: &'a [String],
-    structs: BTreeMap<String, Place>,
-    enums: BTreeMap<String, Place>,
-    typedefs: BTreeMap<String, Place>,
-    /// Typedef names that name a struct (`typedef struct {...} point;`,
-    /// `typedef struct point point;`): the struct's tag.
-    typedef_structs: BTreeMap<String, String>,
-    /// Typedef names of an enum without a tag (`typedef enum {...}
-    /// status;`): the enum is the item, named by the typedef.
-    typedef_enums: BTreeMap<String, Place>,
-    /// File-scope variables the program may change ([`changed_globals`]).
-    changed: BTreeSet<String>,
+    /// The module whose declarations are being read: names are looked up
+    /// from there.
+    module: String,
+    /// By tag; also by the typedef that names a struct without a tag.
+    structs: Places,
+    enums: Places,
+    /// [`Kind::Struct`]: the typedef names a struct of its own name
+    /// (`typedef struct {...} point;`, `typedef struct point point;`).
+    /// [`Kind::Enum`]: it names an enum without a tag, which is the item.
+    typedefs: Places,
+    /// The integer type of the last enum without a name, for the variable
+    /// or field declared with it (`enum { ON, OFF } lamp;`).
+    unnamed_enum_type: &'static str,
     /// Names of enums and enum constants the program combines
     /// ([`combined_enums`]).
     combined: BTreeSet<String>,
+    /// File-scope variables the program may change ([`changed_globals`]).
+    changed: BTreeSet<String>,
     /// String tables read so far, by module and name, and the sum of their
     /// sizes ([`Builder::table`]).
     tables: BTreeSet<(String, String)>,
@@ -621,7 +688,8 @@ fn global_uses(
 /// The enums, by tag, typedef or constant, whose values the program
 /// combines as bits: an operand of `|`, `&`, `^`, `~` or their assignments
 /// is one of its constants or has its type. By name over all files, so one
-/// of the same name elsewhere counts too.
+/// of the same name elsewhere counts too: an integer type is right for any
+/// enum.
 fn combined_enums(units: &[Unit]) -> BTreeSet<String> {
     let mut found = BTreeSet::new();
     let mut todo: Vec<&Value> = units
@@ -787,15 +855,42 @@ pub fn module_of(file: &str, c_files: &[String]) -> String {
 }
 
 /// The top-level declarations of the project files, in each unit's order.
+/// An enum declared in a struct (`struct token { enum { NUM, OP } kind; }`)
+/// is one of the file in C: it comes before the struct.
 fn project_decls(units: &[Unit]) -> Vec<Decl<'_>> {
-    units
-        .iter()
-        .flat_map(|unit| unit.decls.iter())
-        .map(|(file, node)| Decl {
+    fn enums_in<'a>(node: &'a Value, file: &str, out: &mut Vec<Decl<'a>>) {
+        for child in clang::children(node) {
+            match clang::kind(child) {
+                "EnumDecl" => out.push(Decl {
+                    file: file.to_string(),
+                    node: child,
+                }),
+                "RecordDecl" => enums_in(child, file, out),
+                _ => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (file, node) in units.iter().flat_map(|unit| unit.decls.iter()) {
+        if clang::kind(node) == "RecordDecl" {
+            enums_in(node, file, &mut out);
+        }
+        out.push(Decl {
             file: file.clone(),
             node,
-        })
-        .collect()
+        });
+    }
+    out
+}
+
+/// Whether a typedef names the unnamed enum at `at`: it follows in the same
+/// declaration (`typedef enum {...} *list, status;`).
+fn has_a_typedef(decls: &[Decl], at: usize) -> bool {
+    let id = node_id(decls[at].node);
+    decls[at + 1..]
+        .iter()
+        .take_while(|d| clang::kind(d.node) == "TypedefDecl")
+        .any(|d| enum_named_by(d.node) == Some(id.as_str()))
 }
 
 /// Builds the program of the units. `sources` holds every `.c` and `.h`
@@ -805,13 +900,13 @@ pub fn program(units: &[Unit], sources: &BTreeMap<String, String>, c_files: &[St
     let mut b = Builder {
         sources,
         c_files,
-        structs: BTreeMap::new(),
-        enums: BTreeMap::new(),
-        typedefs: BTreeMap::new(),
-        typedef_structs: BTreeMap::new(),
-        typedef_enums: BTreeMap::new(),
-        changed: changed_globals(units),
+        module: String::new(),
+        structs: Places::default(),
+        enums: Places::default(),
+        typedefs: Places::default(),
+        unnamed_enum_type: "int",
         combined: combined_enums(units),
+        changed: changed_globals(units),
         tables: BTreeSet::new(),
         table_cells: 0,
         unsupported: Vec::new(),
@@ -838,14 +933,27 @@ pub fn program(units: &[Unit], sources: &BTreeMap<String, String>, c_files: &[St
     // The last unnamed enum: `typedef enum { ... } *list, name;` has
     // another typedef between it and its name.
     let mut unnamed_enum: Option<&Value> = None;
-    for decl in &decls {
+    for (at, decl) in decls.iter().enumerate() {
         let module = module_of(&decl.file, c_files);
-        if let Some(item) = b.item(decl, &module, pending, unnamed_enum)
-            && taken.insert((module.clone(), item.name().to_string()))
-        {
-            items.entry(module).or_default().push(item);
-        }
+        b.module = module.clone();
         let unnamed = clang::name(decl.node).is_none();
+        let found = if clang::kind(decl.node) == "EnumDecl" {
+            // An unnamed enum is named by its typedef, whose declaration
+            // builds it.
+            let name = clang::name(decl.node);
+            if unnamed && has_a_typedef(&decls, at) {
+                Vec::new()
+            } else {
+                b.enum_items(&decl.file, decl.node, name)
+            }
+        } else {
+            b.items(decl, pending, unnamed_enum)
+        };
+        for item in found {
+            if taken.insert((module.clone(), item.name().to_string())) {
+                items.entry(module.clone()).or_default().push(item);
+            }
+        }
         let unnamed_struct =
             unnamed && clang::kind(decl.node) == "RecordDecl" && record_is_complete(decl.node);
         pending = unnamed_struct.then_some(decl.node);
@@ -895,9 +1003,9 @@ pub fn program(units: &[Unit], sources: &BTreeMap<String, String>, c_files: &[St
                         Some((f.name.clone(), false))
                     }
                     Item::Const(c) if c.exported => Some((c.name.clone(), false)),
-                    Item::Interface(i) => Some((i.name.clone(), true)),
-                    Item::Enum(e) => Some((e.name.clone(), true)),
-                    Item::TypeAlias(t) => Some((t.name.clone(), true)),
+                    Item::Interface(i) if i.exported => Some((i.name.clone(), true)),
+                    Item::Enum(e) if e.exported => Some((e.name.clone(), true)),
+                    Item::TypeAlias(t) if t.exported => Some((t.name.clone(), true)),
                     _ => None,
                 })
                 .collect();
@@ -1002,6 +1110,7 @@ impl Builder<'_> {
             else {
                 continue;
             };
+            self.module = module_of(&decl.file, self.c_files);
             let parms: Vec<&Value> = clang::children(decl.node)
                 .iter()
                 .filter(|c| clang::kind(c) == "ParmVarDecl")
@@ -1053,46 +1162,45 @@ impl Builder<'_> {
                 ordinary.insert((module, name.to_string()));
             }
         }
-        let mut unnamed: Option<(String, String)> = None;
+        // The declaration before is a struct without a tag.
+        let mut unnamed = false;
         // The id of the last unnamed enum, until a typedef names it.
         let mut unnamed_enum: Option<String> = None;
         for decl in decls {
             let module = module_of(&decl.file, self.c_files);
             let node = decl.node;
+            let place = |item: String, kind: Kind, complete: bool| Place {
+                module: module.clone(),
+                item,
+                kind,
+                header: decl.file.ends_with(".h"),
+                complete,
+            };
+            // A tag that is also an ordinary name of the module.
+            let tagged = |tag: &str, suffix: &str| {
+                if ordinary.contains(&(module.clone(), tag.to_string())) {
+                    format!("{tag}{suffix}")
+                } else {
+                    tag.to_string()
+                }
+            };
+            let was_unnamed = std::mem::take(&mut unnamed);
             match clang::kind(node) {
-                "RecordDecl" if tag_used(node) == "struct" => {
-                    match clang::name(node) {
-                        Some(tag) => {
-                            let item = if ordinary.contains(&(module.clone(), tag.to_string())) {
-                                format!("{tag}_struct")
-                            } else {
-                                tag.to_string()
-                            };
-                            self.structs.entry(tag.to_string()).or_insert(Place {
-                                module: module.clone(),
-                                item,
-                            });
-                            unnamed = None;
-                        }
-                        None => unnamed = Some((module.clone(), node_id(node))),
+                "RecordDecl" if tag_used(node) == "struct" => match clang::name(node) {
+                    Some(tag) => {
+                        let complete = record_is_complete(node);
+                        let place = place(tagged(tag, "_struct"), Kind::Struct, complete);
+                        self.structs.add(tag, place);
                     }
-                    continue;
-                }
-                "EnumDecl" => {
-                    if let Some(tag) = clang::name(node) {
-                        let item = if ordinary.contains(&(module.clone(), tag.to_string())) {
-                            format!("{tag}_enum")
-                        } else {
-                            tag.to_string()
-                        };
-                        self.enums.entry(tag.to_string()).or_insert(Place {
-                            module: module.clone(),
-                            item,
-                        });
-                    } else {
-                        unnamed_enum = Some(node_id(node));
+                    None => unnamed = true,
+                },
+                "EnumDecl" => match clang::name(node) {
+                    Some(tag) => {
+                        let place = place(tagged(tag, "_enum"), Kind::Enum, true);
+                        self.enums.add(tag, place);
                     }
-                }
+                    None => unnamed_enum = Some(node_id(node)),
+                },
                 "TypedefDecl" => {
                     let Some(name) = clang::name(node) else {
                         continue;
@@ -1100,22 +1208,19 @@ impl Builder<'_> {
                     let text = clang::qual_type(node).map(|(q, _)| q).unwrap_or("");
                     let anonymous =
                         text.contains("(unnamed struct") || text.contains("(anonymous struct");
-                    if (anonymous || names_its_struct(node, name)) && unnamed.is_some() {
+                    let kind = if (anonymous || names_its_struct(node, name)) && was_unnamed {
                         // `typedef struct { ... } point;` (clang may print
                         // its type as `struct point`): the struct just
                         // before is the item, named by the typedef.
-                        self.structs.entry(name.to_string()).or_insert(Place {
-                            module: module.clone(),
-                            item: name.to_string(),
-                        });
-                        self.typedef_structs
-                            .insert(name.to_string(), name.to_string());
+                        let place = place(name.to_string(), Kind::Struct, true);
+                        self.structs.add(name, place);
+                        Kind::Struct
                     } else if names_its_struct(node, name) {
                         // `typedef struct point point;`: the struct alone.
-                        self.typedef_structs
-                            .insert(name.to_string(), name.to_string());
+                        Kind::Struct
                     } else if anonymous {
                         // An unnamed struct that is not just before.
+                        continue;
                     } else if unnamed_enum.is_some()
                         && unnamed_enum.as_deref() == enum_named_by(node)
                     {
@@ -1123,43 +1228,45 @@ impl Builder<'_> {
                         // item. A second name (`status, state;`) is an
                         // alias of it.
                         unnamed_enum = None;
-                        self.typedef_enums.entry(name.to_string()).or_insert(Place {
-                            module: module.clone(),
-                            item: name.to_string(),
-                        });
+                        Kind::Enum
                     } else {
-                        self.typedefs.entry(name.to_string()).or_insert(Place {
-                            module: module.clone(),
-                            item: name.to_string(),
-                        });
-                    }
+                        Kind::Alias
+                    };
+                    self.typedefs.add(name, place(name.to_string(), kind, true));
                 }
                 _ => {}
             }
-            unnamed = None;
         }
     }
 
-    /// The item of a top-level declaration, or `None` (prototypes,
-    /// forward declarations, a struct or enum named by a typedef).
+    /// The items of a top-level declaration other than an enum; none for a
+    /// prototype, a forward declaration, or a struct named by a typedef.
     /// `pending`: the unnamed struct just before it; `unnamed_enum`: the
     /// last unnamed enum before it.
-    fn item(
+    fn items(
         &mut self,
         decl: &Decl,
-        module: &str,
         pending: Option<&Value>,
         unnamed_enum: Option<&Value>,
-    ) -> Option<Item> {
+    ) -> Vec<Item> {
+        if clang::kind(decl.node) == "TypedefDecl"
+            && let Some(name) = clang::name(decl.node)
+            && let Some(place) = self.typedefs.own(name, &self.module)
+            && place.kind == Kind::Enum
+            && let Some(declared) = unnamed_enum
+            && enum_named_by(decl.node) == Some(node_id(declared).as_str())
+        {
+            return self.enum_items(&decl.file, declared, Some(name));
+        }
+        self.item(decl, pending).into_iter().collect()
+    }
+
+    fn item(&mut self, decl: &Decl, pending: Option<&Value>) -> Option<Item> {
         let node = decl.node;
         let file = decl.file.as_str();
         match clang::kind(node) {
             "RecordDecl" => {
-                if !node
-                    .get("completeDefinition")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false)
-                {
+                if !record_is_complete(node) {
                     return None;
                 }
                 if tag_used(node) == "union" {
@@ -1169,46 +1276,35 @@ impl Builder<'_> {
                 // An unnamed struct is named by the typedef that follows,
                 // whose declaration builds it (see `TypedefDecl` below).
                 let tag = clang::name(node)?.to_string();
-                let place = self.structs.get(&tag)?.clone();
-                (place.module == module).then(|| self.struct_item(file, node, &place.item))
+                let place = self.structs.own(&tag, &self.module)?;
+                let item = place.item.clone();
+                Some(self.struct_item(file, node, &item, &tag))
             }
             "TypedefDecl" => {
                 let name = clang::name(node)?;
-                if self.typedef_structs.contains_key(name) {
+                let place = self.typedefs.own(name, &self.module)?;
+                if place.kind == Kind::Struct {
                     // `typedef struct {...} point;`: the struct is the
                     // unnamed record just before (or, for `typedef struct
                     // point point;`, the named one, built on its own).
                     let record = pending.or_else(|| find_record(node))?;
-                    let place = self.structs.get(name)?.clone();
+                    let place = self.structs.own(name, &self.module)?;
                     if place.item != name || !record_is_complete(record) {
                         return None;
                     }
-                    return Some(self.struct_item(file, record, name));
-                }
-                if self.typedef_enums.contains_key(name)
-                    && let Some(declared) = unnamed_enum
-                    && enum_named_by(node) == Some(node_id(declared).as_str())
-                {
-                    return Some(self.enum_item(file, declared, name));
+                    return Some(self.struct_item(file, record, name, name));
                 }
                 let text = clang::qual_type(node).map(|(q, _)| q)?;
                 let ty = self.ty_text(text);
                 Some(Item::TypeAlias(TypeAlias {
                     name: name.to_string(),
-                    exported: true,
+                    exported: self.typedefs.is_exported(name, &self.module),
                     type_params: Vec::new(),
                     ty,
                     snippet: self.snippet(file, node),
                     defined: false,
                     methods: Vec::new(),
                 }))
-            }
-            "EnumDecl" => {
-                // An unnamed enum is named by its typedef, whose
-                // declaration builds it (see `TypedefDecl` above).
-                let tag = clang::name(node)?;
-                let place = self.enums.get(tag)?.clone();
-                Some(self.enum_item(file, node, &place.item))
             }
             "FunctionDecl" => {
                 let body = clang::children(node)
@@ -1303,7 +1399,7 @@ impl Builder<'_> {
                 let ty = self.ty_text(text);
                 let is_const = parsed.as_ref().is_some_and(CType::is_const);
                 let initial = clang::children(node).first();
-                let table = initial.and_then(|value| self.table(value, &ty, module, &name));
+                let table = initial.and_then(|value| self.table(value, &ty, &name));
                 // A table of string literals is seldom declared `const`
                 // itself (`const char *NAMES[]`): what the program does
                 // with it decides (issue #160).
@@ -1332,9 +1428,9 @@ impl Builder<'_> {
     /// is over [`MAX_TABLE`] or takes the tables of the program over
     /// [`MAX_TABLES`]. One a header declares is read in every file that
     /// includes it and counts once.
-    fn table(&mut self, node: &Value, ty: &Type, module: &str, name: &str) -> Option<Value> {
+    fn table(&mut self, node: &Value, ty: &Type, name: &str) -> Option<Value> {
         let cells = table_cells(ty)?;
-        let key = (module.to_string(), name.to_string());
+        let key = (self.module.clone(), name.to_string());
         let counted = self.tables.contains(&key);
         if cells > MAX_TABLE || (!counted && self.table_cells + cells > MAX_TABLES) {
             return None;
@@ -1347,40 +1443,130 @@ impl Builder<'_> {
         Some(table)
     }
 
-    fn enum_item(&self, file: &str, node: &Value, name: &str) -> Item {
+    /// The items of an enum. `name`: its tag, or the typedef that names it;
+    /// without one it is its constants only.
+    ///
+    /// A Rust enum holds one of its own values and nothing else, so an enum
+    /// whose values the program combines (`READ | WRITE`) or repeats, or
+    /// that go past an `i64`, is what it is in C: an integer type and its
+    /// constants.
+    fn enum_items(&mut self, file: &str, node: &Value, name: Option<&str>) -> Vec<Item> {
+        let (members, int) = self.enum_members(node);
+        if members.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        if let Some(name) = name {
+            let places = match clang::name(node) {
+                Some(_) => &self.enums,
+                None => &self.typedefs,
+            };
+            let exported = places.is_exported(name, &self.module);
+            let item = places
+                .own(name, &self.module)
+                .map_or(name, |place| place.item.as_str())
+                .to_string();
+            let distinct: BTreeSet<i128> = members.iter().map(|(_, value)| *value).collect();
+            let combined = self.combined.contains(name)
+                || members
+                    .iter()
+                    .filter_map(|(member, _)| clang::name(member))
+                    .any(|constant| self.combined.contains(constant));
+            if !combined
+                && distinct.len() == members.len()
+                && distinct.iter().all(|v| i64::try_from(*v).is_ok())
+            {
+                let members = members
+                    .iter()
+                    .map(|(member, value)| EnumMember {
+                        name: clang::name(member).unwrap_or("").to_string(),
+                        value: int_value(*value),
+                        source: self.text_of(file, member),
+                    })
+                    .collect();
+                return vec![Item::Enum(EnumDecl {
+                    name: item,
+                    exported,
+                    base: "int".into(),
+                    members,
+                    snippet: self.snippet(file, node),
+                })];
+            }
+            out.push(Item::TypeAlias(TypeAlias {
+                name: item,
+                exported,
+                type_params: Vec::new(),
+                ty: builtin_type(int),
+                snippet: self.snippet(file, node),
+                defined: false,
+                methods: Vec::new(),
+            }));
+        }
+        for (member, value) in members {
+            let text = clang::qual_type(member).map_or("int", |(q, _)| q);
+            out.push(Item::Const(crate::ir::Const {
+                name: clang::name(member).unwrap_or("").to_string(),
+                exported: file.ends_with(".h"),
+                ty: self.ty_text(text),
+                literal: int_value(value),
+                mutated: false,
+                snippet: self.snippet(file, member),
+                file_modes: Vec::new(),
+                variable: false,
+                init_order: None,
+                plain: false,
+                error_text: None,
+                flag_target: false,
+            }));
+        }
+        out
+    }
+
+    /// The constants of an enum with their values, and the integer type C
+    /// keeps the enum in (clang's and gcc's choice).
+    fn enum_members<'a>(&mut self, node: &'a Value) -> (Vec<(&'a Value, i128)>, &'static str) {
         let mut members = Vec::new();
-        // `None` past an `i64`: the rules leave such an enum to the model.
-        let mut next: Option<i64> = Some(0);
+        let mut next: i128 = 0;
         for member in clang::children(node) {
             if clang::kind(member) != "EnumConstantDecl" {
                 continue;
             }
-            let value = match clang::children(member).iter().find_map(enum_value) {
-                Some(text) => text.parse::<i64>().ok(),
-                None => next,
-            };
-            next = value.and_then(|v| v.checked_add(1));
-            members.push(EnumMember {
-                name: clang::name(member).unwrap_or("").to_string(),
-                value: value.map(Value::from),
-                source: self.text_of(file, member),
-            });
+            let value = clang::children(member)
+                .iter()
+                .find_map(enum_value)
+                .unwrap_or(next);
+            next = value + 1;
+            members.push((member, value));
         }
-        let named = clang::name(node).unwrap_or(name);
-        let combined = self.combined.contains(named)
-            || members.iter().any(|m| self.combined.contains(&m.name));
-        Item::Enum(EnumDecl {
-            name: name.to_string(),
-            exported: true,
-            base: if combined { "flags" } else { "int" }.into(),
-            members,
-            snippet: self.snippet(file, node),
-        })
+        let fits = |signed: bool| {
+            members.iter().all(|(_, v)| {
+                if signed {
+                    i32::try_from(*v).is_ok()
+                } else {
+                    u32::try_from(*v).is_ok()
+                }
+            })
+        };
+        let int = match members.iter().any(|(_, v)| *v < 0) {
+            true if fits(true) => "int",
+            true => "long",
+            false if fits(false) => "unsigned int",
+            false => "unsigned long",
+        };
+        if clang::name(node).is_none() {
+            self.unnamed_enum_type = int;
+        }
+        (members, int)
     }
 
-    fn struct_item(&mut self, file: &str, node: &Value, name: &str) -> Item {
+    /// `tag`: the name [`Builder::structs`] has it under.
+    fn struct_item(&mut self, file: &str, node: &Value, name: &str, tag: &str) -> Item {
         let mut fields = Vec::new();
         for field in clang::children(node) {
+            if clang::kind(field) == "EnumDecl" {
+                // The type of the field after it (`enum { NUM, OP } kind;`).
+                self.enum_members(field);
+            }
             if clang::kind(field) != "FieldDecl" {
                 continue;
             }
@@ -1411,7 +1597,7 @@ impl Builder<'_> {
         }
         Item::Interface(Interface {
             name: name.to_string(),
-            exported: true,
+            exported: self.structs.is_exported(tag, &self.module),
             type_params: Vec::new(),
             fields,
             snippet: self.snippet(file, node),
@@ -1431,7 +1617,7 @@ impl Builder<'_> {
         match t {
             CType::Base { name, .. } => match name {
                 Base::Builtin(b) => builtin_type(b),
-                Base::Struct(tag) => match self.structs.get(tag) {
+                Base::Struct(tag) => match self.structs.seen_from(tag, &self.module) {
                     Some(place) => named(place),
                     None => Type::Other {
                         text: format!("struct {tag}"),
@@ -1442,13 +1628,24 @@ impl Builder<'_> {
                 },
                 // clang calls an unnamed enum by its typedef (`enum
                 // status`) where another typedef names it again.
-                Base::Enum(tag) => match self.enums.get(tag).or(self.typedef_enums.get(tag)) {
-                    Some(place) => named(place),
-                    None => Type::Other {
-                        text: format!("enum {tag}"),
-                    },
-                },
+                Base::Enum(tag) => {
+                    let by_typedef = || {
+                        self.typedefs
+                            .seen_from(tag, &self.module)
+                            .filter(|p| p.kind == Kind::Enum)
+                    };
+                    match self.enums.seen_from(tag, &self.module).or_else(by_typedef) {
+                        Some(place) => named(place),
+                        None => Type::Other {
+                            text: format!("enum {tag}"),
+                        },
+                    }
+                }
                 Base::Typedef(n) => self.typedef_type(n),
+                // The enum of the same declaration.
+                Base::Unnamed(text) if text.contains("unnamed enum") => {
+                    builtin_type(self.unnamed_enum_type)
+                }
                 Base::Unnamed(text) => Type::Other { text: text.clone() },
             },
             CType::Pointer { target, .. } => Type::CPointer {
@@ -1489,17 +1686,13 @@ impl Builder<'_> {
         if name == "bool" {
             return Type::Boolean;
         }
-        if let Some(tag) = self.typedef_structs.get(name)
-            && let Some(place) = self.structs.get(tag)
-        {
-            return named(place);
-        }
-        if let Some(place) = self.typedef_enums.get(name) {
-            return named(place);
-        }
-        match self.typedefs.get(name) {
-            Some(place) => named(place),
-            None => Type::Other { text: name.into() },
+        let Some(place) = self.typedefs.seen_from(name, &self.module) else {
+            return Type::Other { text: name.into() };
+        };
+        // A typedef of a struct is the struct, wherever it is defined.
+        match self.structs.seen_from(name, &self.module) {
+            Some(tag) if place.kind == Kind::Struct => named(tag),
+            _ => named(place),
         }
     }
 
@@ -1867,15 +2060,23 @@ fn string_table(node: &Value, ty: &Type) -> Option<Value> {
     has_text.then_some(Value::Array(entries))
 }
 
-/// The value of an enum constant's expression, which clang has computed;
-/// one that is no `int` is under a cast.
-fn enum_value(node: &Value) -> Option<&str> {
+/// The value of an enum constant's expression, which clang has computed.
+fn enum_value(node: &Value) -> Option<i128> {
     match node.get("value").and_then(Value::as_str) {
+        Some(value) => value.parse().ok(),
         None if clang::kind(node) == "ImplicitCastExpr" => {
             clang::children(node).first().and_then(enum_value)
         }
-        value => value,
+        None => None,
     }
+}
+
+/// A whole number of C as JSON; `None` past 64 bits.
+fn int_value(value: i128) -> Option<Value> {
+    i64::try_from(value)
+        .map(Value::from)
+        .or_else(|_| u64::try_from(value).map(Value::from))
+        .ok()
 }
 
 /// The value of a literal initializer: a string (valid UTF-8), an integer,

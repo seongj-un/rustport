@@ -578,7 +578,7 @@ fn program_of(source: &str) -> Program {
 /// Issue #160: `typedef enum {...} status;` is the enum `status`, as
 /// `typedef struct {...} point;` is the struct `point`; a second name is an
 /// alias of it. An unnamed enum no typedef names directly makes no type,
-/// and the typedef after it keeps its own.
+/// only constants (issue #181), and the typedef after it keeps its own.
 #[test]
 fn an_unnamed_enum_takes_the_name_of_its_typedef() {
     let program = program_of(
@@ -621,7 +621,6 @@ int main(void) { return check(OK) == BAD ? LIMIT : 0; }
             ("lamp", vec![0, 1]),
             ("size", vec![0, 1]),
             ("unit", vec![0, 1]),
-            ("twice", vec![1, 1]),
         ]
     );
 
@@ -637,66 +636,21 @@ int main(void) { return check(OK) == BAD ? LIMIT : 0; }
         "pub fn flip(mut l: Lamp) -> Lamp {",
         "pub fn big(mut s: Size) -> i32 {",
         "pub fn to_cm(mut u: UnitT) -> UnitT {",
+        "pub const LIMIT: i32 = 3;",
+        "pub const Y: i32 = 1;",
+        "pub type Pair = [u32; 2];",
+        "pub type Twice = u32;",
+        "pub fn both(mut t: Twice) -> i32 {",
     ] {
         assert!(code.contains(want), "{want}\n---\n{code}");
     }
-    // What stays the model's, and the function it takes with it.
+    // What stays the model's.
     assert_eq!(
         skeleton.notes,
         [
-            "main.c: twice (Rust Twice)는 모델이 정합니다: 값이 겹치거나 비어 있거나 i64를 넘는 enum",
             "main.c: lamp_list (Rust LampList)는 모델이 정합니다: 규칙으로 옮기지 못하는 타입(lamp *)",
-            "main.c: pair (Rust Pair)는 모델이 정합니다: 규칙으로 옮기지 못하는 타입(unnamed enum at ./main.c:8:9[2])",
-            "main.c: both의 시그니처를 규칙으로 정하지 못해 모델이 함수 전체를 씁니다: 매개변수 t(twice): 모델이 정하는 타입 Twice(C twice)를 가리킵니다",
         ]
     );
-}
-
-/// PR #174 review: an enum whose values the program combines as bits is the
-/// model's: a Rust enum has no `READ | WRITE`. Any other is a Rust enum.
-#[test]
-fn an_enum_whose_values_are_combined_is_left_to_the_model() {
-    // `@` numbers the names. Its declaration, what a function does with it,
-    // and whether the values are combined.
-    let perm = "typedef enum { R@ = 1, W@ = 2, X@ = 4 } perm@;";
-    let mode = "enum perm@ { R@ = 1 << 0, W@ = 1 << 1 };";
-    let cases = [
-        (perm, "return R@ | W@;", true),
-        (perm, "perm@ p = 0; p |= n; return p;", true),
-        (perm, "perm@ p = n; return p & 1;", true),
-        (perm, "return n & W@;", true),
-        (perm, "return n & ~(X@);", true),
-        (perm, "return n ^ (n ? R@ : 0);", true),
-        (perm, "return (int)R@ | n;", true),
-        (mode, "return R@ | W@;", true),
-        (mode, "enum perm@ m = R@; return m & 1;", true),
-        // Compared, counted, shifted by, or combined after a comparison.
-        (perm, "perm@ p = R@; return p == R@ || p == W@;", false),
-        (perm, "return (n == R@) | (n == W@);", false),
-        (perm, "return W@ + 1 + (1 << R@);", false),
-        (mode, "enum perm@ m = n ? R@ : W@; return m;", false),
-    ];
-    let mut source = String::new();
-    for (i, (declared, used, _)) in cases.iter().enumerate() {
-        let n = i.to_string();
-        source.push_str(&format!(
-            "{}\nint use{i}(int n) {{ {} }}\n",
-            declared.replace('@', &n),
-            used.replace('@', &n)
-        ));
-    }
-    source.push_str("int main(void) { return use0(1); }\n");
-    let skeleton = skeleton::generate(&program_of(&source), "flags");
-    let code = &skeleton.render_alone().files["src/main_c.rs"];
-    for (i, (declared, used, combined)) in cases.iter().enumerate() {
-        let shown = format!("{i}: {declared} {used}\n{:#?}\n{code}", skeleton.notes);
-        let enumerated = code.contains(&format!("pub enum Perm{i} {{"));
-        assert_eq!(enumerated, !combined, "{shown}");
-        let note = format!(
-            "main.c: perm{i} (Rust Perm{i})는 모델이 정합니다: 값을 `|`, `&`, `^`, `~`로 합쳐 쓰는 enum: Rust enum에는 합친 값이 없습니다"
-        );
-        assert_eq!(skeleton.notes.contains(&note), *combined, "{shown}");
-    }
 }
 
 /// PR #174 review: a C type named like one of Rust's hid it: `Option` in
@@ -743,9 +697,10 @@ int main(int argc, char **argv) { vec v = {1, 2}; string s = {"a"}; return len(v
 }
 
 /// PR #174 review: a value past an `i64` took the one after the constant
-/// before it (`B = 6`), and so did any that is no `int`.
+/// before it (`B = 6`), and so did any that is no `int`. The first enum is
+/// an integer, which holds them (issue #181).
 #[test]
-fn an_enum_value_is_the_one_c_gives_or_none() {
+fn an_enum_value_is_the_one_c_gives() {
     let program = program_of(
         "typedef enum { A = 5, B = 0xFFFFFFFFFFFFFFFFull, C = 0x8000000000000000ull, D = 7, E } past;
 typedef enum { F = 5, G = 3000000000, H, I = -1 } wide;
@@ -754,37 +709,23 @@ wide next(wide w) { return w == F ? G : w; }
 int main(void) { return last(A) == A && next(F) == G; }
 ",
     );
-    let values: Vec<Vec<Option<i64>>> = module(&program, "main.c")
-        .items
-        .iter()
-        .filter_map(|i| match i {
-            Item::Enum(e) => Some(
-                e.members
-                    .iter()
-                    .map(|m| m.value.as_ref().and_then(|v| v.as_i64()))
-                    .collect(),
-            ),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(
-        values,
-        [
-            vec![Some(5), None, None, Some(7), Some(8)],
-            vec![Some(5), Some(3000000000), Some(3000000001), Some(-1)],
-        ]
-    );
     let skeleton = skeleton::generate(&program, "wide");
     let code = &skeleton.render_alone().files["src/main_c.rs"];
-    assert!(!code.contains("pub enum Past"), "{code}");
-    assert!(code.contains("#[repr(i64)]\npub enum Wide {"), "{code}");
-    assert!(
-        skeleton.notes.iter().any(|n| n.starts_with(
-            "main.c: past (Rust Past)는 모델이 정합니다: 값이 겹치거나 비어 있거나 i64를 넘는 enum"
-        )),
-        "{:#?}",
-        skeleton.notes
-    );
+    for want in [
+        "pub type Past = u64;\n",
+        "pub const A: i32 = 5;\n",
+        "pub const B: u64 = 18446744073709551615;\n",
+        "pub const C: u64 = 9223372036854775808;\n",
+        "pub const E: i32 = 8;\n",
+        "#[repr(i64)]\npub enum Wide {",
+        "    F = 5,\n",
+        "    G = 3000000000,\n",
+        "    H = 3000000001,\n",
+        "    I = -1,\n",
+    ] {
+        assert!(code.contains(want), "{want}\n---\n{code}");
+    }
+    assert_eq!(skeleton.notes, Vec::<String>::new());
 }
 
 /// Issue #160: a table of string literals the program only reads is a
@@ -1097,6 +1038,245 @@ fn the_notes_say_why_the_model_writes_a_signature() {
             "shapes.c: peek의 시그니처를 규칙으로 정하지 못해 모델이 함수 전체를 씁니다: 매개변수 p(const int *): 배열처럼 쓰는(첨자, 포인터 연산, ++/--, 배열을 받는 함수에 넘김, 지역 포인터에 담음) 포인터인데 길이 매개변수가 뒤따르지 않습니다: 길이를 모델이 정합니다",
         ]
     );
+}
+
+/// Issue #181: the constants of an enum without a name are constants of the
+/// type C gives them: `int`, or the enum's own wider type.
+#[test]
+fn constants_of_an_unnamed_enum_keep_their_c_type_and_value() {
+    let program = program_of(
+        "enum { MAX = 100, NEXT, HALF = MAX / 2, LETTER = 'x', MINUS = -5 };
+enum { TOP = 0x80000000, AFTER };
+enum { DEEP = -3000000000, ZERO = 0 };
+enum { ALL = 0xFFFFFFFFFFFFFFFF, SINGLE = 1 };
+enum { ON, OFF } lamp = OFF;
+struct token { enum { NUM = 7, OP } kind; enum { NONE = -1 } *next; struct { enum { IN } deep; } in; };
+struct plain { enum { NO, YES } answer; };
+static int items[MAX];
+int main(void) {
+    enum { LOCAL = 3 };
+    struct plain p = {YES};
+    return items[LOCAL] + lamp + p.answer + (int)sizeof(struct token);
+}
+",
+    );
+    assert!(program.unsupported.is_empty(), "{:?}", program.unsupported);
+    let skeleton = skeleton::generate(&program, "constants");
+    let code = &skeleton.render_alone().files["src/main_c.rs"];
+    for want in [
+        "\n/// C `MAX`.\npub const MAX: i32 = 100;\n",
+        "\npub const NEXT: i32 = 101;\n",
+        "\npub const HALF: i32 = 50;\n",
+        "\npub const LETTER: i32 = 120;\n",
+        "\npub const MINUS: i32 = -5;\n",
+        "\npub const TOP: u32 = 2147483648;\n",
+        "\npub const AFTER: u32 = 2147483649;\n",
+        "\npub const DEEP: i64 = -3000000000;\n",
+        "\npub const ZERO: i32 = 0;\n",
+        "\npub const ALL: u64 = 18446744073709551615;\n",
+        "\npub const SINGLE: i32 = 1;\n",
+        "\npub const OFF: i32 = 1;\n",
+        "\npub const NUM: i32 = 7;\n",
+        "\npub const OP: i32 = 8;\n",
+        "\npub const NONE: i32 = -1;\n",
+        "\npub const IN: i32 = 0;\n",
+        // The variable and the field are the enum's integer.
+        "pub fn LAMP() {",
+        "pub struct Plain {\n    pub answer: u32,\n}",
+    ] {
+        assert!(code.contains(want), "{want}\n---\n{code}");
+    }
+    assert!(!code.contains("LOCAL"), "{code}");
+}
+
+/// Issue #181: a name is the one its own file declares: a `struct entry`, a
+/// typedef struct, or a typedef enum of another `.c` file is another type.
+#[test]
+fn two_files_may_declare_a_type_of_the_same_name() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, source) in [
+        (
+            "shared.h",
+            "struct list;
+struct list *start(void);
+typedef struct { int both; } common;
+int run(int n);
+",
+        ),
+        (
+            "a.c",
+            "#include \"shared.h\"
+typedef enum { OK, BAD } status;
+struct entry { int id; double cost; };
+typedef struct { int x; } point;
+struct list { int head; };
+static status check(int n) { return n > 3 ? BAD : OK; }
+static double cost(struct entry e) { return e.cost * e.id; }
+static int px(point p) { return p.x; }
+static int both(common c) { return c.both; }
+int run(int n) { struct entry e = {n, 1.5}; point p = {n}; common c = {1}; return check(n) + (int)cost(e) + px(p) + both(c); }
+",
+        ),
+        (
+            "main.c",
+            "#include \"shared.h\"
+typedef enum { LOW = 1, HIGH } status;
+struct entry { char name[4]; int n; };
+typedef struct { double y; int z; } point;
+static status level(int n) { return n > 3 ? HIGH : LOW; }
+static int count(const struct entry *e) { return e->n; }
+static double py(point p) { return p.y + p.z; }
+static int both(common c) { return c.both; }
+int main(void) { struct entry e = {\"b\", 7}; point p = {0.5, 2}; common c = {2}; return run(1) + level(5) + count(&e) + (int)py(p) + both(c); }
+",
+        ),
+    ] {
+        std::fs::write(dir.path().join(name), source).unwrap();
+    }
+    let program = extract_c(dir.path(), None).unwrap();
+    let skeleton = skeleton::generate(&program, "twice");
+    let files = skeleton.render_alone().files;
+    let (a, main) = (&files["src/a.rs"], &files["src/main_c.rs"]);
+    for (code, want) in [
+        (
+            a,
+            "pub enum Status {\n    /// C `OK`.\n    Ok = 0,\n    /// C `BAD`.\n    Bad = 1,\n}",
+        ),
+        (
+            a,
+            "pub struct Entry {\n    pub id: i32,\n    pub cost: f64,\n}",
+        ),
+        (a, "pub struct Point {\n    pub x: i32,\n}"),
+        (a, "fn check(mut n: i32) -> Status {"),
+        (a, "fn cost(mut e: Entry) -> f64 {"),
+        (a, "fn px(mut p: Point) -> i32 {"),
+        (
+            main,
+            "pub enum Status {\n    /// C `LOW`.\n    Low = 1,\n    /// C `HIGH`.\n    High = 2,\n}",
+        ),
+        (
+            main,
+            "pub struct Entry {\n    pub name: [u8; 4],\n    pub n: i32,\n}",
+        ),
+        (
+            main,
+            "pub struct Point {\n    pub y: f64,\n    pub z: i32,\n}",
+        ),
+        (main, "fn level(mut n: i32) -> Status {"),
+        (main, "fn count(mut e: &Entry) -> i32 {"),
+        (main, "fn py(mut p: Point) -> f64 {"),
+        (main, "fn both(mut c: Common) -> i32 {"),
+    ] {
+        assert!(code.contains(want), "{want}\n---\n{code}");
+    }
+    // Only what a header shows comes from another module.
+    let uses: Vec<&str> = main
+        .lines()
+        .filter(|l| l.starts_with("use crate::"))
+        .collect();
+    let imported = uses.join("\n");
+    assert!(imported.contains("Common"), "{imported}");
+    for own in ["Status", "Entry", "Point"] {
+        assert!(!imported.contains(own), "{own}\n{imported}");
+    }
+}
+
+/// Issue #181: an enum whose values the program combines as bits, or that
+/// has two names for one value, is the integer it is in C, with its
+/// constants; any other stays a Rust enum.
+#[test]
+fn an_enum_whose_values_are_combined_is_an_integer() {
+    // `@` numbers the names. Its declaration, what a function does with it,
+    // and whether it becomes an integer (of which type).
+    let perm = "typedef enum { R@ = 1, W@ = 2, X@ = 4 } perm@;";
+    let mode = "enum mode@ { T@ = 1 << 0, B@ = 1 << 1 };";
+    let cases: Vec<(&str, &str, Option<&str>)> = vec![
+        (perm, "perm@ p = R@ | W@; return p;", Some("u32")),
+        (perm, "perm@ p = 0; p |= n; return p;", Some("u32")),
+        (perm, "perm@ p = n; return p & 1;", Some("u32")),
+        (
+            perm,
+            "perm@ p = R@, q = W@; return (p & q) == q;",
+            Some("u32"),
+        ),
+        (perm, "return n & W@;", Some("u32")),
+        (perm, "return n & ~(X@);", Some("u32")),
+        (perm, "return n ^ (n ? R@ : 0);", Some("u32")),
+        (perm, "return (int)R@ | n;", Some("u32")),
+        (mode, "return T@ | B@;", Some("u32")),
+        (mode, "enum mode@ m = T@; return m & 1;", Some("u32")),
+        (
+            "typedef enum { A@, B@ = 0 } same@;",
+            "return A@;",
+            Some("u32"),
+        ),
+        (
+            "typedef enum { L@ = -1, M@ = 1 } sign@;",
+            "return L@ | M@;",
+            Some("i32"),
+        ),
+        (
+            "typedef enum { G@ = 4294967296, H@ = 1 } wide@;",
+            "return (G@ | H@) != 0;",
+            Some("u64"),
+        ),
+        // Compared, counted, shifted, indexed with, or combined after a
+        // comparison: one of the values.
+        (perm, "perm@ p = R@; return p == R@ || p == W@;", None),
+        (perm, "return (n == R@) | (n == W@);", None),
+        (perm, "return W@ + 1 + (1 << R@);", None),
+        (perm, "return !R@ && -W@ < n;", None),
+        (mode, "enum mode@ m = n ? T@ : B@; return m;", None),
+    ];
+    let mut source = String::new();
+    for (i, (declared, used, _)) in cases.iter().enumerate() {
+        let n = i.to_string();
+        source.push_str(&format!(
+            "{}\nint use{i}(int n) {{ {} }}\n",
+            declared.replace('@', &n),
+            used.replace('@', &n)
+        ));
+    }
+    source.push_str("int main(void) { return use0(1); }\n");
+    let program = program_of(&source);
+    let skeleton = skeleton::generate(&program, "flags");
+    let code = &skeleton.render_alone().files["src/main_c.rs"];
+    for (i, (declared, used, want)) in cases.iter().enumerate() {
+        let shown = format!("{i}: {declared} {used}\n{code}");
+        let name = match declared {
+            d if d.contains("perm@") => "Perm",
+            d if d.contains("mode@") => "Mode",
+            d if d.contains("same@") => "Same",
+            d if d.contains("sign@") => "Sign",
+            _ => "Wide",
+        };
+        assert_eq!(
+            code.contains(&format!("pub enum {name}{i} {{")),
+            want.is_none(),
+            "{shown}"
+        );
+        if let Some(int) = want {
+            assert!(
+                code.contains(&format!("pub type {name}{i} = {int};\n")),
+                "{shown}"
+            );
+        }
+    }
+    for want in [
+        "/// C `enum perm0`, an integer as in C: a Rust enum cannot hold combined or equal values.\npub type Perm0 = u32;\n",
+        "\n/// C `R0`.\npub const R0: i32 = 1;\n",
+        "\npub const X0: i32 = 4;\n",
+        "\npub const B8: i32 = 2;\n",
+        "\npub const A10: i32 = 0;\n",
+        "\npub const B10: i32 = 0;\n",
+        "\npub const L11: i32 = -1;\n",
+        "\npub const G12: u64 = 4294967296;\n",
+        "\npub const H12: i32 = 1;\n",
+    ] {
+        assert!(code.contains(want), "{want}\n---\n{code}");
+    }
+    assert!(!code.contains("pub const R13:"), "{code}");
+    assert_eq!(skeleton.notes, Vec::<String>::new());
 }
 
 /// Issue #181: clang lists the elements of a partly filled initializer

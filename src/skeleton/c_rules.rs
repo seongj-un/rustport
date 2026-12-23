@@ -242,6 +242,35 @@ fn is_string_table(ty: &Type) -> bool {
     })
 }
 
+/// A whole number that fits the Rust integer type `rust`.
+fn integer(rust: &str, value: &serde_json::Value, byte: bool) -> Option<String> {
+    let mut v = match value {
+        serde_json::Value::Null => 0,
+        serde_json::Value::Number(n) => n
+            .as_i64()
+            .map(i128::from)
+            .or_else(|| n.as_u64().map(i128::from))?,
+        _ => return None,
+    };
+    // x86_64 `char` is signed: clang gives `'\xe9'` as -23, which is the
+    // byte 0xE9 in the `u8` the rules use.
+    if byte && (-128..0).contains(&v) {
+        v += 256;
+    }
+    let fits = match rust {
+        "u8" => u8::try_from(v).is_ok(),
+        "u16" => u16::try_from(v).is_ok(),
+        "u32" => u32::try_from(v).is_ok(),
+        "u64" | "usize" => u64::try_from(v).is_ok(),
+        "i8" => i8::try_from(v).is_ok(),
+        "i16" => i16::try_from(v).is_ok(),
+        "i32" => i32::try_from(v).is_ok(),
+        "i64" | "isize" => i64::try_from(v).is_ok(),
+        _ => false,
+    };
+    fits.then(|| v.to_string())
+}
+
 /// A constant the rules write.
 struct Constant {
     /// What its comment adds to the C name.
@@ -303,6 +332,38 @@ fn string_table(element: &Type, entries: &[serde_json::Value]) -> Option<Constan
     })
 }
 
+/// The types a module's declarations name, by module file and item name.
+fn used_types(module: &ir::Module) -> BTreeSet<(&str, &str)> {
+    fn add<'t>(ty: &'t Type, out: &mut BTreeSet<(&'t str, &'t str)>) {
+        match ty {
+            Type::Named { name, file, .. } => {
+                out.insert((file, name));
+            }
+            Type::CPointer { target, .. } => add(target, out),
+            Type::CArray { element, .. } => add(element, out),
+            Type::Function { params, returns } => {
+                params.iter().for_each(|p| add(&p.ty, out));
+                add(returns, out);
+            }
+            _ => {}
+        }
+    }
+    let mut out = BTreeSet::new();
+    for item in &module.items {
+        match item {
+            Item::Interface(s) => s.fields.iter().for_each(|f| add(&f.ty, &mut out)),
+            Item::TypeAlias(t) => add(&t.ty, &mut out),
+            Item::Const(c) => add(&c.ty, &mut out),
+            Item::Function(f) => {
+                f.params.iter().for_each(|p| add(&p.ty, &mut out));
+                add(&f.returns, &mut out);
+            }
+            Item::Enum(_) | Item::Class(_) => {}
+        }
+    }
+    out
+}
+
 /// Whether C code opens a file for writing (`fopen(p, "w")`, `"a"`): such
 /// a function may call the runtime's `rt_` functions. Generous on purpose.
 pub fn writes_files(source: &str) -> bool {
@@ -351,7 +412,7 @@ impl Gen<'_> {
     }
 
     /// Which structs, enums and typedefs the rules declare: enums with
-    /// distinct values, not combined, then structs and typedefs whose types the rules
+    /// distinct values, then structs and typedefs whose types the rules
     /// can write, until nothing more can be added.
     fn declare_types(&mut self) {
         let program = self.program;
@@ -381,16 +442,9 @@ impl Gen<'_> {
                         .collect();
                     let distinct: BTreeSet<i64> = values.iter().copied().collect();
                     let key = (module.file.clone(), e.name.clone());
-                    // A Rust enum holds one of its values and nothing else.
-                    let why = if e.base == "flags" {
-                        "값을 `|`, `&`, `^`, `~`로 합쳐 쓰는 enum: Rust enum에는 합친 값이 없습니다"
-                    } else if e.members.is_empty() || distinct.len() != e.members.len() {
-                        "값이 겹치거나 비어 있거나 i64를 넘는 enum"
-                    } else {
-                        ""
-                    };
-                    if !why.is_empty() {
+                    if e.members.is_empty() || distinct.len() != e.members.len() {
                         let rust = rust_name(&module.file, &e.name);
+                        let why = "값이 겹치거나 비어 있는 enum";
                         self.notes
                             .push(model_type_note(&module.file, &e.name, &rust, why));
                         self.model_types.insert(key, (rust, why.into()));
@@ -523,6 +577,7 @@ impl Gen<'_> {
             .filter(|((file, _), _)| *file == module.file)
             .map(|(_, rust)| rust)
             .collect();
+        let mut imported = BTreeSet::new();
         for import in &module.imports {
             let Some(target) = &import.file else { continue };
             let Some(target_mod) = self.modules.get(target) else {
@@ -545,6 +600,28 @@ impl Gen<'_> {
             if !names.is_empty() {
                 let _ = writeln!(header, "use crate::{target_mod}::{{{}}};", names.join(", "));
             }
+            imported.extend(
+                import
+                    .names
+                    .iter()
+                    .map(|n| (target.as_str(), n.name.as_str())),
+            );
+        }
+        // Types of files no `#include` line leads to (`struct list;` in a
+        // header, its fields in another file's `.c`).
+        let mut more: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        for (file, name) in used_types(module) {
+            if file != module.file
+                && !imported.contains(&(file, name))
+                && let Some(target_mod) = self.modules.get(file)
+                && let Some(d) = self.declared.get(&(file.to_string(), name.to_string()))
+            {
+                more.entry(target_mod).or_default().insert(&d.rust);
+            }
+        }
+        for (target_mod, names) in more {
+            let names: Vec<&str> = names.into_iter().collect();
+            let _ = writeln!(header, "use crate::{target_mod}::{{{}}};", names.join(", "));
         }
         let mut slots = Vec::new();
         for item in &module.items {
@@ -626,9 +703,19 @@ impl Gen<'_> {
                     let ty = self
                         .value_ty(&t.ty)
                         .expect("declared aliases have a value type");
+                    // The frontend gives an enum as an integer type when a
+                    // Rust enum cannot hold what the program puts in it.
+                    let (what, about) = if t.snippet.source.starts_with("enum") {
+                        (
+                            "enum",
+                            ", an integer as in C: a Rust enum cannot hold combined or equal values",
+                        )
+                    } else {
+                        ("typedef", "")
+                    };
                     let _ = write!(
                         header,
-                        "\n/// C `typedef {}`.\npub type {} = {ty};\n",
+                        "\n/// C `{what} {}`{about}.\npub type {} = {ty};\n",
                         escape_controls(&t.name),
                         d.rust
                     );
@@ -703,27 +790,8 @@ impl Gen<'_> {
                     let v = n.as_f64()?;
                     (rust, format!("{v:?}"))
                 } else {
-                    let mut v = n.as_i64()?;
-                    // x86_64 `char` is signed: clang gives `'\xe9'` as -23,
-                    // which is the byte 0xE9 in the `u8` the rules use.
-                    if rust == "u8" && is_byte(ty) && (-128..0).contains(&v) {
-                        v += 256;
-                    }
-                    let fits = match rust.as_str() {
-                        "u8" => u8::try_from(v).is_ok(),
-                        "u16" => u16::try_from(v).is_ok(),
-                        "u32" => u32::try_from(v).is_ok(),
-                        "u64" | "usize" => v >= 0,
-                        "i8" => i8::try_from(v).is_ok(),
-                        "i16" => i16::try_from(v).is_ok(),
-                        "i32" => i32::try_from(v).is_ok(),
-                        "i64" | "isize" => true,
-                        _ => false,
-                    };
-                    if !fits {
-                        return None;
-                    }
-                    (rust, v.to_string())
+                    let value = integer(&rust, literal, is_byte(ty))?;
+                    (rust, value)
                 }
             }
             _ => return None,
