@@ -149,7 +149,7 @@ func (x *extractor) lossyNotes() []string {
 		names = append(names, name)
 	}
 	sort.Strings(names)
-	return []string{"UTF-8이 아닌 입력은 원본과 다르게 읽습니다(" + strings.Join(names, ", ") +
+	return []string{"UTF-8이 아닌 입력이나 글자 중간에서 잘린 조각은 원본과 다르게 읽습니다(" + strings.Join(names, ", ") +
 		"): 문자열이 그 바이트를 담지 못하므로 출력, 비교 결과, 파일 이름이 달라질 수 있습니다(docs/convert-go.md의 알려진 한계)"}
 }
 
