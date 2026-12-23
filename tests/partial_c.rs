@@ -5322,6 +5322,543 @@ fn a_c_errno_behind_a_z_or_a_bit_width_is_a_read() {
 /// resolved across files, structs merged, every boundary read).
 const PER_FILE: usize = 250;
 
+const FLAGS_H: &str = r#"#ifndef FLAGS_H
+#define FLAGS_H
+#include <stddef.h>
+size_t flag_len(const char *s, size_t maxlen);
+size_t flag_and(const char *s, size_t maxlen);
+size_t flag_choice(const char *s, size_t maxlen);
+size_t flag_field(const char *s, size_t maxlen);
+size_t flag_pointer(const char *s, size_t maxlen);
+size_t flag_part(const char *s, size_t maxlen);
+size_t flag_call(const char *s, size_t maxlen);
+size_t flag_array(const char *s, size_t maxlen);
+size_t flag_local(const char *s, size_t maxlen);
+size_t flag_for(const char *s, size_t maxlen);
+size_t flag_while(const char *s, size_t maxlen);
+size_t flag_break(const char *s, size_t maxlen);
+size_t flag_inner_continue(const char *s, size_t maxlen);
+size_t flag_switch(const char *s, size_t maxlen);
+size_t flag_switch_break(const char *s, size_t maxlen, int mode);
+size_t flag_count(const char *s, size_t maxlen);
+size_t flag_room(const char *s, size_t n);
+void min_max(const int *v, size_t n, int *lo, int *hi);
+long sum_from_skip(const int *v, size_t n, size_t skip);
+long sum_mode(const int *v, size_t n, int mode);
+long sum_masked(const int *v, size_t n);
+int count_bits(const unsigned char *p, size_t n);
+int count_bits_old(const unsigned char *p, size_t n);
+int count_words(const char *s, size_t n);
+long sum_switch(const int *v, size_t n, int mode);
+long sum_local(const int *v, size_t n, size_t skip);
+long sum_after(const int *v, size_t n, int mode);
+long sum_part(const int *v, size_t n, int mode);
+#endif
+"#;
+
+/// `strnlen` without its `break`, the flag that ends the reading kept in
+/// every place C keeps one: these stop at a NUL before `maxlen`, so a
+/// caller may give a `maxlen` larger than the buffer. Then loops whose
+/// items lie under conditions that no turn changes for the next, or that
+/// reach each item before any such condition.
+const FLAGS_C: &str = r#"#include "flags.h"
+
+struct state {
+    int done;
+    int turns;
+};
+
+static const int MASK[4] = {1, 0, 1, 1};
+
+static void mark(int *flag)
+{
+    *flag = 1;
+}
+
+size_t flag_len(const char *s, size_t maxlen)
+{
+    size_t len = 0;
+    int done = 0;
+    for (size_t i = 0; i < maxlen; i++)
+        if (!done) {
+            if (s[i] == 0)
+                done = 1;
+            else
+                len++;
+        }
+    return len;
+}
+
+size_t flag_and(const char *s, size_t maxlen)
+{
+    size_t len = 0;
+    int more = 1;
+    for (size_t i = 0; i < maxlen; i++) {
+        if (more && s[i] != 0)
+            len++;
+        else
+            more = 0;
+    }
+    return len;
+}
+
+size_t flag_choice(const char *s, size_t maxlen)
+{
+    size_t len = 0;
+    int more = 1;
+    for (size_t i = 0; i < maxlen; i++) {
+        more = more ? s[i] != 0 : 0;
+        len += (size_t)more;
+    }
+    return len;
+}
+
+size_t flag_field(const char *s, size_t maxlen)
+{
+    struct state st = {0, 0};
+    size_t len = 0;
+    for (size_t i = 0; i < maxlen; i++)
+        if (!st.done) {
+            if (s[i] == 0)
+                st.done = 1;
+            else
+                len++;
+        }
+    return len;
+}
+
+size_t flag_pointer(const char *s, size_t maxlen)
+{
+    size_t len = 0;
+    int done = 0;
+    int *flag = &done;
+    for (size_t i = 0; i < maxlen; i++)
+        if (!done) {
+            if (s[i] == 0)
+                *flag = 1;
+            else
+                len++;
+        }
+    return len;
+}
+
+size_t flag_part(const char *s, size_t maxlen)
+{
+    struct state st = {0, 0};
+    int *flag = &st.done;
+    size_t len = 0;
+    for (size_t i = 0; i < maxlen; i++)
+        if (!st.done) {
+            if (s[i] == 0)
+                *flag = 1;
+            else
+                len++;
+        }
+    return len;
+}
+
+size_t flag_call(const char *s, size_t maxlen)
+{
+    size_t len = 0;
+    int done = 0;
+    int *flag = &done;
+    for (size_t i = 0; i < maxlen; i++)
+        if (!done) {
+            if (s[i] == 0)
+                mark(flag);
+            else
+                len++;
+        }
+    return len;
+}
+
+size_t flag_array(const char *s, size_t maxlen)
+{
+    size_t len = 0;
+    int done[1] = {0};
+    for (size_t i = 0; i < maxlen; i++)
+        if (!done[0]) {
+            if (s[i] == 0)
+                mark(done);
+            else
+                len++;
+        }
+    return len;
+}
+
+size_t flag_local(const char *s, size_t maxlen)
+{
+    size_t len = 0;
+    int done = 0;
+    for (size_t i = 0; i < maxlen; i++) {
+        int more = !done;
+        const int go = more;
+        if (go) {
+            if (s[i] == 0)
+                done = 1;
+            else
+                len++;
+        }
+    }
+    return len;
+}
+
+size_t flag_for(const char *s, size_t maxlen)
+{
+    size_t len = 0;
+    int done = 0;
+    for (size_t i = 0; i < maxlen; i++)
+        for (int j = done; j < 1; j++) {
+            if (s[i] == 0)
+                done = 1;
+            else
+                len++;
+        }
+    return len;
+}
+
+size_t flag_while(const char *s, size_t maxlen)
+{
+    size_t len = 0;
+    int done = 0;
+    for (size_t i = 0; i < maxlen; i++) {
+        size_t before = len;
+        while (!done && len == before) {
+            if (s[i] == 0)
+                done = 1;
+            else
+                len++;
+        }
+    }
+    return len;
+}
+
+size_t flag_break(const char *s, size_t maxlen)
+{
+    size_t len = 0;
+    int done = 0;
+    for (size_t i = 0; i < maxlen; i++)
+        for (int j = 0; j < 1; j++) {
+            if (done)
+                break;
+            if (s[i] == 0)
+                done = 1;
+            else
+                len++;
+        }
+    return len;
+}
+
+size_t flag_inner_continue(const char *s, size_t maxlen)
+{
+    size_t len = 0;
+    int done = 0;
+    for (size_t i = 0; i < maxlen; i++) {
+        int j = 0;
+        do {
+            if (done)
+                continue;
+            if (s[i] == 0)
+                done = 1;
+            else
+                len++;
+        } while (j++ < 0);
+    }
+    return len;
+}
+
+size_t flag_switch(const char *s, size_t maxlen)
+{
+    size_t len = 0;
+    int done = 0;
+    for (size_t i = 0; i < maxlen; i++) {
+        switch (done) {
+        case 0:
+            if (s[i] == 0)
+                done = 1;
+            else
+                len++;
+            break;
+        default:
+            break;
+        }
+    }
+    return len;
+}
+
+size_t flag_switch_break(const char *s, size_t maxlen, int mode)
+{
+    size_t len = 0;
+    int done = 0;
+    for (size_t i = 0; i < maxlen; i++) {
+        switch (mode) {
+        default:
+            if (done)
+                break;
+            if (s[i] == 0)
+                done = 1;
+            else
+                len++;
+        }
+    }
+    return len;
+}
+
+size_t flag_count(const char *s, size_t maxlen)
+{
+    size_t len = 0;
+    for (size_t i = 0; i < maxlen; i++)
+        if (len == i && s[i] != 0)
+            len++;
+    return len;
+}
+
+size_t flag_room(const char *s, size_t n)
+{
+    char head[4] = {0};
+    size_t used = 0;
+    for (size_t i = 0; i < n; i++)
+        if (used < sizeof head)
+            head[used++] = s[i];
+    return used + (head[0] == ' ');
+}
+
+void min_max(const int *v, size_t n, int *lo, int *hi)
+{
+    int a = 0, b = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (i == 0 || v[i] < a)
+            a = v[i];
+        if (i == 0 || v[i] > b)
+            b = v[i];
+    }
+    *lo = a;
+    *hi = b;
+}
+
+long sum_from_skip(const int *v, size_t n, size_t skip)
+{
+    long sum = 0;
+    for (size_t i = 0; i < n; i++)
+        if (i >= skip)
+            sum += v[i];
+    return sum;
+}
+
+long sum_mode(const int *v, size_t n, int mode)
+{
+    long sum = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (mode)
+            sum += v[i];
+        else
+            sum -= v[i];
+    }
+    return sum;
+}
+
+long sum_masked(const int *v, size_t n)
+{
+    long sum = 0;
+    for (size_t i = 0; i < n; i++)
+        sum += MASK[i & 3] ? v[i] : 0;
+    return sum;
+}
+
+int count_bits(const unsigned char *p, size_t n)
+{
+    int k = 0;
+    for (size_t i = 0; i < n; i++)
+        for (int b = 0; b < 8; b++)
+            k += (p[i] >> b) & 1;
+    return k;
+}
+
+int count_bits_old(const unsigned char *p, size_t n)
+{
+    size_t i;
+    int b, k = 0;
+    for (i = 0; i < n; i++)
+        for (b = 0; b < 8; b++)
+            k += (p[i] >> b) & 1;
+    return k;
+}
+
+int count_words(const char *s, size_t n)
+{
+    int in_word = 0, k = 0;
+    for (size_t i = 0; i < n; i++) {
+        char c = s[i];
+        if (c == ' ')
+            in_word = 0;
+        else if (!in_word) {
+            in_word = 1;
+            k++;
+        }
+    }
+    return k;
+}
+
+long sum_switch(const int *v, size_t n, int mode)
+{
+    long sum = 0;
+    for (size_t i = 0; i < n; i++) {
+        switch (mode) {
+        case 0:
+            sum++;
+            break;
+        case 1:
+            sum += v[i];
+            break;
+        default:
+            sum -= v[i];
+        }
+    }
+    return sum;
+}
+
+long sum_local(const int *v, size_t n, size_t skip)
+{
+    long sum = 0;
+    for (size_t i = 0; i < n; i++) {
+        int past = i >= skip;
+        if (past)
+            sum += v[i];
+    }
+    return sum;
+}
+
+long sum_after(const int *v, size_t n, int mode)
+{
+    long sum = 0;
+    int left = 3;
+    for (size_t i = 0; i < n; i++) {
+        for (int j = 0; j < 2; j++) {
+            if (left == 0)
+                break;
+            left--;
+        }
+        if (mode)
+            sum += v[i];
+    }
+    return sum + left;
+}
+
+long sum_part(const int *v, size_t n, int mode)
+{
+    struct state st = {0, 0};
+    int *turns = &st.turns;
+    long sum = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (mode)
+            sum += v[i];
+        (*turns)++;
+    }
+    return sum + st.turns;
+}
+"#;
+
+/// Every call is one C allows: the flags end the reading at the NUL, long
+/// before `maxlen`.
+const FLAGS_MAIN: &str = r#"#include <stdio.h>
+#include "flags.h"
+
+int main(void)
+{
+    const char text[] = "two words";
+    const int v[4] = {3, -1, 4, 1};
+    int lo, hi;
+    printf("%zu %zu %zu %zu %zu %zu\n", flag_len(text, 99), flag_and(text, 99), flag_choice(text, 99), flag_field(text, 99),
+           flag_pointer(text, 99), flag_part(text, 99));
+    printf("%zu %zu %zu %zu %zu %zu\n", flag_call(text, 99), flag_array(text, 99), flag_local(text, 99), flag_for(text, 99),
+           flag_while(text, 99), flag_break(text, 99));
+    printf("%zu %zu %zu %zu %zu\n", flag_inner_continue(text, 99), flag_switch(text, 99), flag_switch_break(text, 99, 1), flag_count(text, 99),
+           flag_room(text, 99));
+    min_max(v, 4, &lo, &hi);
+    printf("%d %d %ld %ld %ld %d %d %d\n", lo, hi, sum_from_skip(v, 4, 1), sum_mode(v, 4, 1), sum_masked(v, 4),
+           count_bits((const unsigned char *)text, 9), count_bits_old((const unsigned char *)text, 9), count_words(text, 9));
+    printf("%ld %ld %ld %ld\n", sum_switch(v, 4, 1), sum_local(v, 4, 2), sum_after(v, 4, 1), sum_part(v, 4, 1));
+    return 0;
+}
+"#;
+
+/// An item a bounded loop reaches under a condition shows the n-th one
+/// only when no turn decides it for the next (issue #113, Argus's
+/// `flag_len` on PR #102's third review): with a flag set at the NUL the
+/// loop runs to `maxlen` and stops reading long before, as the `break` it
+/// stands for does, and the bind would make a slice of `maxlen` items.
+/// The flag may be a variable, a field, an array, a store through its
+/// address or by a function handed it, a count, a local or a start taken
+/// from it, and it may stand in a condition around the item or in one
+/// around a `break` or a `continue` before it. A condition on the index,
+/// on what the function came with or on a table (blockpack's `minmax`:
+/// `i == 0 || v[i] < a`), an inner loop started anew every turn and a flag
+/// read after the item take nothing away.
+#[test]
+fn a_c_item_under_a_flag_the_loop_sets_is_no_length() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = probe_sample(
+        dir.path(),
+        "flags",
+        &[
+            ("flags.h", FLAGS_H),
+            ("flags.c", FLAGS_C),
+            ("main.c", FLAGS_MAIN),
+        ],
+    );
+    let report = suggest(&sample, dir.path());
+    let wrong = not_as_expected(
+        &report,
+        "flags.c",
+        &[
+            ("flag_len", "매개변수 maxlen을"),
+            ("flag_and", "매개변수 maxlen을"),
+            ("flag_choice", "매개변수 maxlen을"),
+            ("flag_field", "매개변수 maxlen을"),
+            ("flag_pointer", "매개변수 maxlen을"),
+            ("flag_part", "매개변수 maxlen을"),
+            ("flag_call", "매개변수 maxlen을"),
+            ("flag_array", "매개변수 maxlen을"),
+            ("flag_local", "매개변수 maxlen을"),
+            ("flag_for", "매개변수 maxlen을"),
+            ("flag_while", "매개변수 maxlen을"),
+            ("flag_break", "매개변수 maxlen을"),
+            ("flag_inner_continue", "매개변수 maxlen을"),
+            ("flag_switch", "매개변수 maxlen을"),
+            ("flag_switch_break", "매개변수 maxlen을"),
+            ("flag_count", "매개변수 maxlen을"),
+            ("flag_room", "매개변수 n을"),
+        ],
+        &[
+            "min_max",
+            "sum_from_skip",
+            "sum_mode",
+            "sum_masked",
+            "count_bits",
+            "count_bits_old",
+            "count_words",
+            "sum_switch",
+            "sum_local",
+            "sum_after",
+            "sum_part",
+        ],
+    );
+    assert!(
+        wrong.is_empty(),
+        "{} not as expected:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+    let out = rustport().arg("record").arg(&sample).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    for (id, expect) in [
+        ("flags.c:flag_len", "매개변수 maxlen을"),
+        ("flags.c:flag_room", "매개변수 n을"),
+    ] {
+        refused(&sample, dir.path(), id, expect);
+    }
+}
+
 /// Times `read` on the shapes made by `make` for n = 1000 and 2000 (the
 /// fastest of two): each within a minute, 2000 within three times 1000
 /// plus a second. Not 4000 as the TS tests: the frontend holds every
@@ -5722,6 +6259,52 @@ fn c_declarations_before_2000_loops_read_in_time() {
         assert_eq!(walk.name, "walk");
         assert!(walk.params[0].string, "{:?}", walk.params);
         assert!(walk.params[1].string, "{:?}", walk.params);
+    });
+}
+
+/// One function of 2000 loops bounded by the second parameter over the
+/// first and one more by the fourth over the third, 2000 locals with
+/// their address taken, and a store through a pointer in every loop. In
+/// the worst shape each item is under a condition, whose variable is
+/// looked up among what the loop and the stores through an address may
+/// change; in the control the item is in the condition, with nothing over
+/// it. The last loop's item is under a flag in both. The loops are as
+/// short as they get, to keep the tree of the file under 48 MB.
+fn guard_shapes(dir: &Path, worst: bool) {
+    let locals = |of: &str| {
+        (0..2000)
+            .map(|v| format!("{of}v{v}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let mut text = format!(
+        "void walk(const int *p, int n, const int *q, int m, int mode)\n{{\n    int i = 0, last = 0;\n    int {};\n    int *all[] = {{{}}};\n    int *a = all[0];\n",
+        locals(""),
+        locals("&")
+    );
+    let turn = if worst {
+        "    for (; i < n; i++)\n        if (mode)\n            *a = p[i];\n"
+    } else {
+        "    for (; i < n; i++)\n        if (p[i])\n            *a = mode;\n"
+    };
+    text.push_str(&turn.repeat(2000));
+    text.push_str("    for (i = 0; i < m; i++)\n        if (!last)\n            last = q[i];\n}\n");
+    write(&dir.join("src/guards.c"), &text);
+}
+
+/// The conditions over the items of 2000 loops cost little beside reading
+/// them, with 2000 variables something may change unnamed: the first
+/// pointer has its length in either shape, the one under a flag none.
+#[test]
+fn c_conditions_over_items_of_2000_loops_read_in_time() {
+    in_time_of_control("guards", guard_shapes, |dir, _| {
+        let (_, facts, _) =
+            rustport::partial::c::suggest::read_c(dir, Some(rustport::lang::Lang::C), false)
+                .unwrap_or_else(|e| panic!("{e:?}"));
+        let walk = &facts.functions[0];
+        assert_eq!(walk.name, "walk");
+        assert!(walk.params[0].length, "{:?}", walk.params);
+        assert!(!walk.params[2].length, "{:?}", walk.params);
     });
 }
 
