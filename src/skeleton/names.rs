@@ -126,13 +126,16 @@ pub fn bare(ident: &str) -> &str {
     ident.strip_prefix("r#").unwrap_or(ident)
 }
 
-/// Gives `name`, or `name2`, `name3` ... until `taken` says it is free.
+/// Gives `name`, or `name2`, `name3` ... until `taken` says it is free. A
+/// numbered name is no keyword: `r#type` gives `type2`, which a later
+/// `type2` is compared with (`r#type2` is the same name to Rust only).
 pub fn unique(name: String, taken: impl Fn(&str) -> bool) -> String {
     if !taken(&name) {
         return name;
     }
+    let plain = bare(&name);
     (2..)
-        .map(|n| format!("{name}{n}"))
+        .map(|n| format!("{plain}{n}"))
         .find(|candidate| !taken(candidate))
         .expect("an unused name")
 }
@@ -165,5 +168,17 @@ mod tests {
         assert_eq!(value(snake("process")), "process_");
         assert_eq!(value(snake("processLine")), "process_line");
         assert_eq!(value(snake("type")), "r#type");
+    }
+
+    /// `type`, `Type` and `type2` in one struct gave `r#type`, `r#type2`
+    /// and `type2`: the last two are one name to Rust (E0124).
+    #[test]
+    fn a_numbered_name_is_written_without_the_raw_prefix() {
+        let mut out: Vec<String> = Vec::new();
+        for name in ["type", "Type", "type2", "TYPE"] {
+            let rust = unique(value(snake(name)), |n| out.iter().any(|o| o == n));
+            out.push(rust);
+        }
+        assert_eq!(out, ["r#type", "type2", "type22", "type3"]);
     }
 }
