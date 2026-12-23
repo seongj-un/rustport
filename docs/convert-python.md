@@ -23,7 +23,7 @@ target/debug/rustport convert samples/python/csvsum --out /tmp/csvsum-skel --ske
 
 ## 기준 Python
 
-원본의 기준은 `record`와 `compare`가 실제로 부르는 `python3`(`PATH`에서 찾음)입니다. 보고서의 `frontend` 항목과 관찰 단계 출력에 그 버전이 남습니다. 판정에 쓰는 동작은 3.12와 3.14에서 같아야 하므로, `samples/python/csvsum`은 두 버전 모두 `record --check`를 통과합니다(CI도 3.12로 한 번 더 확인합니다). 런타임의 기대값은 서버의 python3(3.14.9)로 뽑았습니다.
+원본의 기준은 `record`와 `compare`가 실제로 부르는 `python3`(`PATH`에서 찾음)입니다. 보고서의 `frontend` 항목과 관찰 단계 출력에 그 버전이 남습니다. 판정에 쓰는 동작은 3.12와 3.14에서 같아야 하므로, `samples/python/csvsum`은 두 버전 모두 `record --check`를 통과합니다(CI도 3.12로 한 번 더 확인합니다). 런타임의 기대값은 서버의 python3(3.14.9)로 뽑았습니다. 프런트엔드와 관찰 단계는 Python 3.12 이상이 있어야 돕니다.
 
 ## 채우기
 
@@ -149,6 +149,10 @@ TypeScript 규칙([convert.md](convert.md)의 "뼈대 규칙")을 그대로 쓰�
 Python과 Rust가 다르게 동작하는 곳을 모은 고정 파일입니다. 생성 코드는 이 동작이 필요할 때 직접 구현하지 않고 런타임을 부릅니다. `std::process::exit`은 런타임 안(`py::sys::exit`)에서만 씁니다.
 
 - 수: `str()`/`repr()`의 float 표기(`1.0`, `1e+16`, `1e-05`), 형식 지정(`format`, f-string의 `:,.2f`, `%` 형식), `round`(은행가 반올림, 십진 정확성, 정수의 음수 자릿수 `round(1234, -2)`), `//`와 `%`(부호, 0으로 나누기 `ZeroDivisionError`), `int()`/`float()` 파싱과 오류 문구
+- `sum`(`py::sum(items, start)`, issue #188): CPython은 3.12부터 float를 더할 때 반올림으로 잃은 몫을 모았다가 끝에 더합니다. 그래서 `sum([0.1, 0.2, 0.3])`은 `0.6`이고, 차례로 더하면 `0.6000000000000001`입니다. 런타임은 `int`와 `float`가 섞인 경우, `start`, 빈 목록(`0`), `inf`와 `nan`까지 CPython과 같습니다.
+  - 프런트엔드가 내장 `sum` 호출 가운데 더하는 값이 모두 `int`라고 확인하지 못한 줄을 IR `float_sums`에 적습니다. 이 목록이 비어 있지 않은 프로그램의 프롬프트에만 `py::sum`을 쓰라는 한 줄이 붙습니다. 타입을 알 수 없는 호출도 목록에 들어갑니다(빠뜨리면 값이 알림 없이 달라지기 때문입니다).
+  - 3.12와 3.13은 float 합에 더하는 `int`를 보정하지 않고, 3.14는 보정합니다(`sum([98.81, 63, 437, 48.35, 6.66])`은 3.13에서 `653.8199999999999`, 3.14에서 `653.82`). 케이스를 실행한 Python이 3.14보다 낮으면 `src/main.rs`가 `py::set_python_minor(13)`처럼 그 버전을 런타임에 알립니다. 프롬프트는 버전과 관계없이 같습니다.
+  - 응답이 `py::sum`을 실제로 불렀는지는 검사하지 않습니다. 케이스 비교가 차이를 잡습니다.
 - 문자열: 길이, 인덱스, 슬라이스, `ljust`/`rjust`/`center`/`zfill`(코드 포인트 기준), `split`/`strip`/`splitlines`(Python의 공백과 줄바꿈 정의), `repr`의 따옴표와 이스케이프
 - 정렬: `sorted`/`sort`/`min`/`max`의 `key`, `reverse=True`도 안정 정렬, `Counter.most_common`
 - 출력과 종료: `print`(`sep`, `end`, `file=sys.stderr`), `sys.exit`(정수와 문자열, 종료 전 stdout 비움), `sys.argv`, `sys.stdin`, 넘겨줄 스트림 객체로서의 `sys.stdout`과 `sys.stderr`(`csv.writer(sys.stdout)`, `print`와 같은 경로로 써서 순서가 같습니다)
