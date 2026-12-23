@@ -99,10 +99,10 @@ fn an_import_of_no_source_file_keeps_no_file() {
 
 /// Issue #31: three forms of local time that the check missed, and the
 /// test machine's `TZ=UTC` hid: date text without an offset that the code
-/// itself writes, read by `new Date(text)` or `Date.parse(text)` (a date
-/// alone, text with `Z` or an offset and text that is no date need no local
-/// time; text from data is the runtime's to judge, issue #183), a method on
-/// a `Date | undefined`, and class field initializers (instance ones run
+/// itself writes, whole or as the end of a template or a `+`, read by
+/// `new Date(text)` or `Date.parse(text)` (a date alone, text with `Z` or an
+/// offset and text that is no date need no local time; text from data is the
+/// runtime's to judge, issue #183), a method on a `Date | undefined`, and class field initializers (instance ones run
 /// with `new`, static ones with the module).
 #[test]
 fn local_time_in_date_text_optional_dates_and_class_fields() {
@@ -128,6 +128,11 @@ function make(): Holder {
   return new Holder();
 }
 console.log(startOf("2024-01-01"), make().data);
+const day = process.argv[2] ?? "2024-01-05";
+console.log(
+  new Date(`${day}T00:00:00`), Date.parse(day + " 09:30"), new Date(`${day}-01T09:00:00.5`),
+  new Date(`${day}T00:00:00Z`), Date.parse(day + "T09:30+09:00"), new Date(`${day}`), new Date(day + day), Date.parse(`at ${day} GMT 09:30`),
+);
 "#,
     );
     write(
@@ -177,6 +182,9 @@ export class Holder {
         ("main.ts", 7, local("new Date(text)")),
         ("main.ts", 8, local("new Date(text)")),
         ("main.ts", 10, local("Date.getHours")),
+        ("main.ts", 20, local("Date.parse(text)")),
+        ("main.ts", 20, local("new Date(text)")),
+        ("main.ts", 20, local("new Date(text)")),
         ("meeting.ts", 3, local("new Date()")),
         ("meeting.ts", 7, local("new Date(year, month, ...)")),
         ("meeting.ts", 15, local("Date.now")),

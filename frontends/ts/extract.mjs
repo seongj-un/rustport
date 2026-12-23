@@ -732,11 +732,14 @@ function isDate(e) {
  * and time without one (`2024-01-31T09:00`), and any other form, is local
  * time. */
 const UTC_DATE_TEXT = /^(\d{4}|[+-]\d{6})(-\d{2}(-\d{2})?)?(T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2}))?$/;
+/** The end of a date text built with a time and no zone (`${day}T09:00`). */
+const LOCAL_TIME_END = /^[-/\d]*[T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?$/;
 
 /** Whether `new Date(arg)` or `Date.parse(arg)` needs the local time zone
  * on every run: text written in the code (a literal, a constant of literal
  * type) that is a date (`"none"` is an invalid one everywhere) and not UTC
- * text. Text from data (issue #31) is for the runtime: `js::date_parse`
+ * text, or a template or a `+` that ends in a time without a zone
+ * (`${day}T00:00:00`, `day + " 09:30"`). Other text from data (issue #31) is for the runtime: `js::date_parse`
  * reads it as Node does and stops the program at text that needs the local
  * time zone (issue #183). */
 function readsLocalText(arg) {
@@ -744,6 +747,9 @@ function readsLocalText(arg) {
   let e = arg;
   while (ts.isParenthesizedExpression(e) || ts.isAsExpression(e) || ts.isNonNullExpression(e)) e = e.expression;
   if (ts.isStringLiteral(e) || ts.isNoSubstitutionTemplateLiteral(e)) return local(e.text);
+  const end = ts.isTemplateExpression(e) ? e.templateSpans.at(-1).literal
+    : ts.isBinaryExpression(e) && e.operatorToken.kind === ts.SyntaxKind.PlusToken ? e.right : undefined;
+  if (end !== undefined && LOCAL_TIME_END.test(end.text ?? "")) return true;
   const type = checker.getTypeAtLocation(e);
   const parts = type.isUnion() ? type.types : [type];
   return parts.some((t) => {
