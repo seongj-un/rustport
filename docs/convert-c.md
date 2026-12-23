@@ -18,9 +18,9 @@ c2rust의 번역은 프롬프트에 들어가므로 녹화의 키가 됩니다. 
 1. **프런트엔드** `src/frontend_c/`
    - clang(`clang-18`, 없으면 `clang`, `RUSTPORT_CLANG`로 절대 경로 지정)으로 `.c` 파일마다 구문 트리를 읽습니다. 명령은 `-Xclang -ast-dump=json -fsyntax-only`입니다.
    - 플래그는 `sample.toml`의 `[original] build`에서 가져옵니다. 구문 트리를 바꾸는 것만 남깁니다.
-     - 남기는 것: `-std=`, `-D`, `-U`, `{src}` 안의 `-I`
+     - 남기는 것: `-std=`, `-D`, `-U`, `{src}` 안의 `-I`. 그 앞에 `-fsigned-char`를 더합니다(아래 "`char`의 부호").
      - 버리는 것: 경고, 최적화, `-o`, 링크 플래그
-     - 사용법 오류로 멈추는 것: `{src}` 밖의 `-I`, `{src}/` 밖의 `.c` 파일, `-include` 같은 v1 밖 플래그
+     - 사용법 오류로 멈추는 것: `{src}` 밖의 `-I`, `{src}/` 밖의 `.c` 파일, `-include` 같은 v1 밖 플래그, `char`의 부호를 없애는 `-funsigned-char`와 `-fno-signed-char`
    - build 명령이 없으면 `src`의 `.c` 파일을 모두 `-std=c11`로 읽습니다.
    - 파일은 `./main.c`처럼 `./`를 붙여 넘깁니다. `@args.c`나 `-x.c` 같은 이름이 응답 파일이나 옵션으로 읽히지 않게 하려는 것입니다(issue #28).
    - 구문 트리는 최상위 선언을 하나씩 읽고, 프로젝트 파일(`src`의 `.c`와 `.h`)의 선언만 남깁니다. 시스템 헤더의 선언(트리의 대부분)은 읽는 즉시 버리므로 트리 전체를 메모리에 두지 않습니다.
@@ -91,6 +91,8 @@ c2rust의 번역은 프롬프트에 들어가므로 녹화의 키가 됩니다. 
 
 - **모듈**: `table.c`는 `src/table.rs`가 됩니다. 뼈대가 쓰는 이름(`main`, `c` 등)은 `_c`를 붙입니다(`main.c`는 `main_c`). 함수는 snake_case이고 Rust 키워드는 `r#move`처럼 씁니다. 타입은 PascalCase, 상수는 SCREAMING_CASE입니다.
 - **`char`의 부호**: x86_64의 C `char`는 부호가 있지만 뼈대 타입은 `u8`(바이트)입니다. C가 `char`를 `int`로 넓히는 곳(`int c = s[i]`, `c < 0`)은 `b as i8 as i32`로 옮겨야 합니다. 이 안내는 C 시스템 프롬프트(`SYSTEM_C`)에 있습니다. `char` 상수 `'\xe9'`(clang 값 -23)는 같은 바이트 `233`의 `u8` 상수가 됩니다(issue #28).
+  - aarch64 Linux의 C는 `char`에 부호가 없습니다. 그대로 두면 원본만 다르게 돌아 맞게 옮긴 코드가 다르다고 나오므로, rustport는 원본을 읽고 빌드할 때 `-fsigned-char`를 줍니다(clang, c2rust, 원본 빌드, 부분 변환의 프로파일과 연결본, issue #163). x86_64에서는 기본값이라 바뀌는 것이 없습니다. aarch64에서 녹화한 `expected/`는 플래그 없이 직접 빌드한 프로그램의 출력과 다를 수 있습니다.
+  - 플래그는 `[original] build`가 `cc`, `gcc`, `clang`(`gcc-13`처럼 버전이 붙은 이름 포함)을 바로 부를 때 컴파일러 이름 바로 뒤에 더합니다. `make`나 스크립트에는 더할 수 없으므로, `char`에 부호가 없는 컴퓨터에서는 경고만 하고 그대로 빌드합니다.
 - **정수**: `char`, `unsigned char`는 `u8`(바이트), `signed char`는 `i8`, `short`는 `i16`, `int`는 `i32`, `unsigned`는 `u32`, `long`과 `long long`은 `i64`, `unsigned long`은 `u64`입니다. `size_t`와 `uintptr_t`는 `usize`, `ssize_t`, `ptrdiff_t`, `intptr_t`는 `isize`이고, `<stdint.h>`의 타입은 폭 그대로입니다. 실수는 `float`가 `f32`, `double`이 `f64`이고, `_Bool`은 `bool`입니다.
 - **구조체**: 필드가 모두 값(숫자, `bool`, 크기 있는 배열, 규칙이 선언한 구조체와 enum)이면 규칙이 선언합니다. 이때 `#[derive(Debug, Clone, Copy, PartialEq)]`를 붙이고, 0 값이 있으면 `Default`도 붙입니다. 포인터 필드나 크기 없는 배열(`char word[]`)이 있으면 누가 무엇을 가지는지 타입에 없으므로 모델이 정합니다. 뼈대에는 그 이유를 주석으로 남기고, 보고서 `notes`에도 적습니다.
 - **enum**: C 값을 그대로 가진 `#[repr(i32)]` enum입니다. 값이 겹치면 모델이 정합니다.

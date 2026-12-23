@@ -516,6 +516,7 @@ fn millis(d: Option<Duration>) -> Value {
 /// `rustport compare <sample> --partial <folder>`.
 pub fn compare_partial(options: &PartialCompareOptions) -> Result<bool, Error> {
     let sample = sample::load(&options.sample)?;
+    crate::partial::check_lang(sample.lang)?;
     let (isolation, warning) =
         commands::choose_isolation(sandbox::support(), options.no_sandbox, Trust::Untrusted)?;
     if let Some(warning) = warning {
@@ -595,13 +596,6 @@ pub fn compare_partial(options: &PartialCompareOptions) -> Result<bool, Error> {
             unrecorded.push(case.name.clone());
         }
     }
-    // A chosen function no recorded call reached was never compared.
-    let unchecked: Vec<String> = plan
-        .selected
-        .iter()
-        .filter(|id| calls.get(*id).is_none_or(Vec::is_empty))
-        .cloned()
-        .collect();
     let functions = compare_calls(&linked, &hooks_dir, &calls, &plan, isolation)?;
     report(
         options,
@@ -609,7 +603,7 @@ pub fn compare_partial(options: &PartialCompareOptions) -> Result<bool, Error> {
         &results,
         &functions,
         &unrecorded,
-        &unchecked,
+        &plan.selected,
         "원본이 atexit 없이 끝났을 수 있습니다(os._exit, 시그널, exec)",
         None,
     )
@@ -618,8 +612,9 @@ pub fn compare_partial(options: &PartialCompareOptions) -> Result<bool, Error> {
 /// The verdict of a partial comparison, written to the report and shown:
 /// the cases' results, each chosen function's comparison, the cases whose
 /// calls were not recorded (`ended_without`: how a run may end without
-/// its record) and the functions no call reached. `boundary_us`: one
-/// crossing's cost as the comparison measured it.
+/// its record) and the functions of `selected` compared on no call
+/// ([`nothing_compared`]). `boundary_us`: one crossing's cost as the
+/// comparison measured it.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn report(
     options: &PartialCompareOptions,
@@ -627,10 +622,16 @@ pub(crate) fn report(
     results: &[CaseResult],
     functions: &BTreeMap<String, Value>,
     unrecorded: &[String],
-    unchecked: &[String],
+    selected: &[String],
     ended_without: &str,
     boundary_us: Option<f64>,
 ) -> Result<bool, Error> {
+    // Judged from the comparison's own counts, not from what was recorded:
+    // a recorded call may still not be one to compare.
+    let unchecked: BTreeMap<&str, String> = selected
+        .iter()
+        .filter_map(|id| Some((id.as_str(), nothing_compared(functions.get(id))?)))
+        .collect();
     let passed = results.iter().filter(|r| r.status == Status::Pass).count();
     // The linked function against the original, and the core judged on
     // every recorded call (the linking code hides a wrong core by going
@@ -667,7 +668,8 @@ pub(crate) fn report(
         })).collect::<Vec<_>>(),
         "functions": functions,
         "unrecorded_cases": unrecorded,
-        "unchecked_functions": unchecked,
+        "unchecked_functions": unchecked.keys().collect::<Vec<_>>(),
+        "unchecked_reasons": unchecked,
         "boundary_us": boundary_us,
         "original_ms": results.iter().map(|r| r.original.map_or(0.0, |d| d.as_secs_f64() * 1e3)).sum::<f64>(),
         "partial_ms": results.iter().map(|r| r.partial.map_or(0.0, |d| d.as_secs_f64() * 1e3)).sum::<f64>(),
@@ -707,11 +709,11 @@ pub(crate) fn report(
         if let Some(us) = boundary_us {
             say!("경계 1회 실측: {us:.2}µs(연결 코드의 스텁으로 숫자 하나를 넘기고 받는 호출)");
         }
-        if !unchecked.is_empty() {
+        for (id, why) in &unchecked {
             say!(
-                "함수 대조: 기록된 호출이 없는 함수 {}개({}): 대조하지 못해 실패로 셉니다(그 함수를 부르는 케이스를 더해 주세요)",
-                unchecked.len(),
-                escape_controls(&unchecked.join(", "))
+                "함수 대조: {}: 비교한 호출이 없어 실패로 셉니다: {}",
+                escape_controls(id),
+                escape_controls(why)
             );
         }
         say!(
@@ -726,8 +728,64 @@ pub(crate) fn report(
         passed,
         results.len(),
         different,
-        unrecorded,
-        unchecked,
+        unrecorded.len(),
+        unchecked.len(),
+    ))
+}
+
+/// Why no call of a chosen function was compared, from its entry in the
+/// comparison's report, or None when one was. Such a function fails the
+/// comparison: a core that is still `todo!()` would pass it (PR #140's
+/// review: every call was given a string with an unpaired surrogate and
+/// could not be recorded). None too for a function whose module could not
+/// be imported (`error`), which fails already.
+fn nothing_compared(f: Option<&Value>) -> Option<String> {
+    let none = "기록된 호출이 없습니다(그 함수를 부르는 케이스를 더해 주세요)";
+    let Some(f) = f else {
+        return Some(none.to_string());
+    };
+    let n = |key: &str| f[key].as_u64().unwrap_or(0);
+    // Python compares every call it counts as the same or different.
+    let compared = f["compared"]
+        .as_u64()
+        .unwrap_or_else(|| n("same") + n("different"));
+    if compared > 0 || f["error"].is_string() {
+        return None;
+    }
+    // TypeScript counts a call the original answers otherwise outside its
+    // case among the `unusable`; Python compares it all the same.
+    // (`original_differs`: how many of them.)
+    let differs = n("original_differs").min(n("unusable"));
+    let mut parts = Vec::new();
+    if n("unusable") > differs {
+        parts.push(format!(
+            "인자나 결과를 기록할 수 없는 호출 {}개",
+            n("unusable") - differs
+        ));
+    }
+    if differs > 0 {
+        parts.push(format!(
+            "케이스 밖에서 원본이 다르게 답하는 호출 {differs}개"
+        ));
+    }
+    let back: BTreeMap<String, u64> = f["fallbacks"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(why, count)| Some((why.clone(), count.as_u64()?)))
+        .collect();
+    if !back.is_empty() {
+        parts.push(format!(
+            "core가 답하지 않고 원본으로 되돌아간 호출({})",
+            shown_reasons(&back)
+        ));
+    }
+    if parts.is_empty() {
+        return Some(none.to_string());
+    }
+    Some(format!(
+        "모든 호출이 비교할 수 없는 것입니다: {}",
+        parts.join(", ")
     ))
 }
 
@@ -738,10 +796,10 @@ fn passes(
     passed: usize,
     cases: usize,
     different: u64,
-    unrecorded: &[String],
-    unchecked: &[String],
+    unrecorded: usize,
+    unchecked: usize,
 ) -> bool {
-    passed == cases && different == 0 && unrecorded.is_empty() && unchecked.is_empty()
+    passed == cases && different == 0 && unrecorded == 0 && unchecked == 0
 }
 
 fn total(times: impl Iterator<Item = Option<Duration>>) -> String {
@@ -1287,13 +1345,68 @@ mod tests {
     /// no recorded call reached fail it even when every case passed.
     #[test]
     fn each_part_of_the_verdict_fails_the_comparison() {
-        let none: [String; 0] = [];
-        let one = ["a".to_string()];
-        assert!(passes(15, 15, 0, &none, &none));
-        assert!(!passes(14, 15, 0, &none, &none));
-        assert!(!passes(15, 15, 1, &none, &none));
-        assert!(!passes(15, 15, 0, &one, &none));
-        assert!(!passes(15, 15, 0, &none, &one));
+        assert!(passes(15, 15, 0, 0, 0));
+        assert!(!passes(14, 15, 0, 0, 0));
+        assert!(!passes(15, 15, 1, 0, 0));
+        assert!(!passes(15, 15, 0, 1, 0));
+        assert!(!passes(15, 15, 0, 0, 1));
+    }
+
+    /// A chosen function compared on no call says why, as each language's
+    /// report counts it; one compared call is enough, also one that went
+    /// back for its type (docs/partial.md).
+    #[test]
+    fn a_function_compared_on_no_call_says_why() {
+        let none = "기록된 호출이 없습니다(그 함수를 부르는 케이스를 더해 주세요)";
+        let all = "모든 호출이 비교할 수 없는 것입니다: ";
+        let cases = [
+            (None, Some(none.to_string())),
+            // Python: `calls` leaves the unusable ones out.
+            (
+                Some(json!({"calls": 0, "same": 0, "different": 0, "unusable": 0})),
+                Some(none.to_string()),
+            ),
+            (
+                Some(json!({"calls": 0, "same": 0, "different": 0, "unusable": 3})),
+                Some(format!("{all}인자나 결과를 기록할 수 없는 호출 3개")),
+            ),
+            (
+                Some(json!({"calls": 1, "same": 1, "different": 0, "unusable": 9})),
+                None,
+            ),
+            (
+                Some(json!({"calls": 1, "same": 0, "different": 1, "unusable": 9})),
+                None,
+            ),
+            (
+                Some(json!({"calls": 2, "same": 2, "different": 0, "fallbacks": {"type": 2}})),
+                None,
+            ),
+            (Some(json!({"error": "calc import: SystemExit: 0"})), None),
+            // TypeScript: `calls` holds them.
+            (
+                Some(json!({"calls": 5, "compared": 0, "same": 2, "unusable": 3,
+                    "original_differs": 2, "fallbacks": {"surrogate": 2}})),
+                Some(format!(
+                    "{all}인자나 결과를 기록할 수 없는 호출 1개, 케이스 밖에서 원본이 다르게 답하는 호출 2개, core가 답하지 않고 원본으로 되돌아간 호출(surrogate 2)"
+                )),
+            ),
+            (
+                Some(json!({"calls": 5, "compared": 1, "same": 3, "unusable": 2,
+                    "original_differs": 0, "fallbacks": {"surrogate": 2}})),
+                None,
+            ),
+            // C: every call refused by the bind's checks.
+            (
+                Some(json!({"calls": 5, "compared": 0, "unusable": 0, "fallbacks": {"null": 5}})),
+                Some(format!(
+                    "{all}core가 답하지 않고 원본으로 되돌아간 호출(null 5)"
+                )),
+            ),
+        ];
+        for (entry, why) in cases {
+            assert_eq!(nothing_compared(entry.as_ref()), why, "{entry:?}");
+        }
     }
 
     /// The function comparison's report is its file, never its stdout
