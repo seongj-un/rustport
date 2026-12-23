@@ -64,6 +64,7 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
 | 함수 타입 `(a: A) => R` | `Rc<dyn Fn(&A) -> R>` |
 | 자기 자신을 값으로 담는 타입 `interface Tree { left: Tree \| null }` | 순환을 닫는 필드에 `Box`: `left: Option<Box<Tree>>` |
 | 자기 자신을 가리키는 별칭 `type Nest = Nest[]` | 그 타입을 감싼 `struct Nest(pub Vec<Nest>)` (`#[serde(transparent)]`, `Deref`) |
+| 필드가 쓰지 않는 타입 매개변수 `interface Event<T> { name: string }` | `unused_params: std::marker::PhantomData<T>` 필드 (JSON에서 빠짐) |
 | `RegExp` | `regex::Regex` |
 | `unknown`, `any` | 매개변수에서는 `&impl serde::Serialize`, 다른 자리에서는 옮기지 못함 |
 
@@ -95,6 +96,10 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
     - 상한은 프로그램에 나온 순서로 채웁니다. 남은 양에 들어가지 않는 타입만 빠지므로, 뒤에 나온 더 작은 타입은 선언될 수 있습니다. 두 상한은 시험이 양쪽 끝에서 고정합니다(`the_unnamed_types_of_a_program_have_a_limit`, `an_intersection_reads_a_limited_number_of_parts`, `unnamed_types_that_double_stop_at_the_limit`).
   - 자기 자신을 담는 이름 없는 타입은 풀어 쓰기가 끝나지 않습니다. `children: (TreeNode & { index: number })[]`의 원소는 `TreeNode`의 필드와 `index`를 가진 이름 없는 struct인데, 그 필드 `children`의 원소가 다시 같은 struct입니다. `next: { kind: "end" } | Step`도 같습니다. 지금은 그 타입을 선언하지 않고 "자기 자신을 담는 이름 없는 객체 타입 TreeNodeChildrenItem"(유니언이면 "이름 없는 유니언 StepNext")이라고 알립니다(`an_unnamed_type_that_holds_itself_stops_with_the_reason`. 실행 파일로는 `types_that_hold_themselves_end_with_the_reason_not_a_signal`). 거절은 규칙이 못 옮기는 타입의 필드를 만났을 때와 같습니다: 이름도 struct도 남지 않습니다(아래 "거절된 선언"). 기준은 같은 구성의 이름 없는 타입을, 그것을 풀어 쓰는 도중에, 사이에 다른 선언을 시작하지 않고 다시 만나는 것입니다. 사이에 선언이 있으면 그 선언의 이름으로 닫혀서 끝나므로 전과 똑같이 씁니다(`interface X { f: { a: X } }`를 다른 `{ a: X }` 안에서 만나는 경우. `unnamed_types_that_come_back_to_a_declared_type_are_written_once`). 타입에 이름을 지으면 선언됩니다: `type Child = TreeNode & { index: number }`와 `children: Child[]`는 `struct Child { name, children: Vec<Child>, index }`입니다.
     - 되돌아가는 길을 끊은 프로그램과 결과가 같습니다. 교차 타입이나 유니언에 든 자기 interface를 그 필드들로 풀어 적고, 그 필드에서 자기를 다시 만나는 자리의 타입을 규칙이 못 옮기는 `bigint`로 바꾸면, 그 선언의 이유 문구만 다릅니다(`the_way_back_is_cut_where_a_type_meets_itself_again`). 뒤에 오는 다른 선언의 결과는 그 선언이 프로그램에 있든 없든 같습니다(`a_type_that_holds_itself_changes_no_other_declaration`).
+  - 필드가 쓰지 않는 타입 매개변수가 있으면 Rust는 그 struct와 enum(E0392), 별칭(E0091)을 거절합니다. 메서드에서만 쓰는 매개변수(`class Parser<T> { source: string; parse(): T }`)와 Python의 `class Event(Generic[T])`가 흔한 경우입니다.
+    - struct에는 그 매개변수들을 담은 `unused_params: std::marker::PhantomData<T>`를 마지막 필드로 둡니다(둘 이상이면 `PhantomData<(K, T)>`, 같은 이름의 필드가 있으면 `unused_params2`). 크기가 없고 `#[serde(skip)]`이라 JSON에 나오지 않으며, 규칙이 쓰는 생성자가 함께 채웁니다. 매개변수를 지우지 않는 이유는 메서드의 `impl<T>`가 E0207로 막히기 때문입니다.
+    - enum(공통 판별 필드를 가진 유니언)과 별칭에는 필드를 둘 자리가 없어서 "쓰지 않는 타입 매개변수 E"라는 이유로 거절하고, 그 이름을 담은 선언도 함께 거절합니다. struct에 넘긴 매개변수는 쓴 것으로 봅니다. struct는 위의 필드로 자기 매개변수를 모두 쓰기 때문입니다(`type Again<T> = Event<T>`는 그대로 별칭).
+    - 쓰는지는 rustc처럼 봅니다. 다른 타입의 인자로 넘긴 매개변수는 그 타입이 자기 매개변수를 쓸 때만 쓴 것이라, `interface Chain<T> { next: Chain<T> | null }`의 `T`는 쓰지 않은 것입니다(`a_type_parameter_no_field_uses_gets_a_field_or_the_reason`).
   - 거절된 선언은 아무것도 남기지 않습니다(issue #150). 필드를 앞에서부터 읽다가 못 옮기는 필드를 만나면 선언을 거절하는데, 그때까지 쓴 것이 둘 있습니다. 하나는 앞 필드의 이름 없는 타입이 쓴 struct와 그 이름이고(`interface Bad { q: { k: number }; b: bigint }`의 `BadQ`), 다른 하나는 읽는 도중에 그 선언의 이름을 필드로 받은 다른 선언입니다(`interface Team { players: Player[]; budget: bigint }`를 읽다가 쓴 `struct Player { team: Option<Team> }`). 전에는 둘 다 헤더에 남아서, 쓰는 곳 없는 struct가 생기고, 뒤에 오는 선언의 판정이 이름에 따라 갈리고, 없는 `Team`을 가리키는 `Player` 때문에 `cargo check`가 E0425로 멈췄습니다.
     - 지금은 남은 것이 있으면 선언을 처음부터 다시 합니다. 거절된 선언과, Rust 코드가 그 이름을 직접 또는 다른 타입을 거쳐 담는 선언은 이번에는 처음부터 거절된 것으로 두므로 아무것도 쓰지 않습니다. 담는 쪽의 이유는 원인까지 가는 길입니다: "main.ts: Player: 필드 team: 필드 budget: bigint". 함수 타입의 매개변수와 반환 타입에 나온 이름도 담은 것으로 봅니다(`a_refused_declaration_takes_back_what_it_wrote`, `what_names_a_refused_declaration_is_refused_with_the_way_to_it`).
     - 거절된 선언이 남긴 것이 없으면 다시 하지 않으므로 헤더의 순서까지 전과 같습니다.
@@ -335,6 +340,7 @@ ledger 실제 변환(녹화한 회차)의 보고서에서 목록 일부를 줄�
   - `number-fields`: `Infinity`, `-Infinity`, `NaN` 초기값. `f64::INFINITY`, `f64::NEG_INFINITY`, `f64::NAN`으로 씁니다.
   - `generic-class`: 제네릭 클래스의 메서드는 `impl<T: Clone + PartialEq + std::fmt::Debug> Stack<T>` 블록에 둡니다.
   - `refused-holder`, `refused-holder-py`: 거절된 `Team`을 필드로 담은 `Player`. 함께 거절되고, 거절된 `Bad`가 쓰던 이름 없는 struct는 남지 않습니다.
+  - `unused-params`, `unused-params-py`: 필드가 쓰지 않는 타입 매개변수를 가진 클래스, interface, 유니언, 별칭.
 - 채우기: 시그니처가 바뀐 응답, `unsafe`가 든 응답, 허용 목록 밖 크레이트, 프로세스 실행, 네트워크, 원본에 없는 파일 쓰기를 거절하는 시험(`src/fill/accept/tests.rs`), 호출 상한과 429 정지(`src/fill/tests.rs`).
 - 검증 루프: 작은 TS 샘플(`tests/fixtures/convert/shout`)과 가짜 백엔드로 다음을 확인합니다(`tests/convert.rs`).
   - 잘못된 `use` 줄 자동 제거, 컴파일 수정 요청, 케이스 수정 요청
