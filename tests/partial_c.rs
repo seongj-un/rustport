@@ -4780,6 +4780,492 @@ fn a_c_start_that_only_looks_nonnegative_brings_nothing_back() {
     }
 }
 
+const WRAPS_H: &str = r#"#ifndef WRAPS_H
+#define WRAPS_H
+#include <stddef.h>
+struct place {
+    size_t at;
+};
+size_t wrap_sum(const char *s, size_t base, int from);
+size_t wrap_local(const char *s, int from);
+size_t wrap_zero(const char *s, int from);
+size_t wrap_choice(const char *s, int from, int flag);
+size_t wrap_minus(const char *s, size_t off);
+size_t wrap_literal(const char *s);
+size_t wrap_ones(const char *s);
+size_t wrap_call(const char *s);
+size_t wrap_added(const char *s, int from);
+size_t wrap_param(const char *s, size_t at, int from);
+size_t wrap_for_sum(const char *s, size_t base, int from);
+size_t wrap_for_zero(const char *s, int from);
+size_t wrap_for_local(const char *s, int from);
+size_t wrap_negated(const char *s, size_t skip);
+size_t wrap_flipped(const char *s, size_t skip);
+size_t wrap_less(const char *s, size_t skip);
+size_t wrap_back(const char *s, size_t back);
+size_t wrap_overwritten(const char *s, size_t from);
+size_t wrap_lowered(const char *s, size_t from);
+size_t wrap_taken(const char *s, int from);
+size_t wrap_twice(const char *s, size_t base, int from);
+size_t wrap_added_local(const char *s, int from);
+size_t wrap_added_to(const char *s, size_t base, int from);
+size_t wrap_field(const char *s, const struct place *at);
+size_t lost_length(const char *s, const char *prefix);
+size_t lost_next(const char *s, size_t from);
+size_t lost_sum(const char *s, unsigned a, unsigned b);
+size_t kept_for(const char *s, size_t from);
+size_t kept_for_cast(const char *s, unsigned from);
+size_t kept_local(const char *s, size_t from);
+size_t kept_added(const char *s, size_t from, unsigned more);
+size_t kept_param(const char *s, size_t at, size_t more);
+size_t kept_words(const char *s);
+size_t kept_truth(const char *s, _Bool quoted);
+size_t kept_truth_for(const char *s, _Bool quoted);
+size_t kept_other(const char *s, size_t base, int from);
+#endif
+"#;
+
+/// NUL loops whose index starts at an unsigned value a negative number may
+/// have gone into (`wrap_`), at one that is right and cannot be told from
+/// those (`lost_`), and at an unsigned parameter as it is, by itself or
+/// through locals (`kept_`).
+const WRAPS_C: &str = r#"#include <string.h>
+#include "wraps.h"
+
+static size_t last_space(const char *s)
+{
+    const char *at = strrchr(s, ' ');
+    return at ? (size_t)(at - s) : (size_t)-1;
+}
+
+static void set_at(size_t *at, int from)
+{
+    *at = (size_t)from;
+}
+
+size_t wrap_sum(const char *s, size_t base, int from)
+{
+    size_t i = base + from;
+    while (s[i])
+        i++;
+    return i;
+}
+
+size_t wrap_local(const char *s, int from)
+{
+    size_t k = (size_t)from;
+    size_t i = k;
+    while (s[i])
+        i++;
+    return i;
+}
+
+size_t wrap_zero(const char *s, int from)
+{
+    size_t i = (size_t)from + 0u;
+    while (s[i])
+        i++;
+    return i;
+}
+
+size_t wrap_choice(const char *s, int from, int flag)
+{
+    size_t i = flag ? (size_t)from : 0;
+    while (s[i])
+        i++;
+    return i;
+}
+
+size_t wrap_minus(const char *s, size_t off)
+{
+    size_t i = off - 1;
+    while (s[i])
+        i++;
+    return i;
+}
+
+size_t wrap_literal(const char *s)
+{
+    size_t i = -1UL;
+    while (s[i])
+        i++;
+    return i;
+}
+
+size_t wrap_ones(const char *s)
+{
+    unsigned i = ~0u;
+    while (s[i])
+        i++;
+    return i;
+}
+
+size_t wrap_call(const char *s)
+{
+    size_t i = last_space(s);
+    while (s[i])
+        i++;
+    return i;
+}
+
+size_t wrap_added(const char *s, int from)
+{
+    size_t i = 0;
+    i += (size_t)from + 0u;
+    while (s[i])
+        i++;
+    return i;
+}
+
+size_t wrap_param(const char *s, size_t at, int from)
+{
+    at += (size_t)from + 0u;
+    while (s[at])
+        at++;
+    return at;
+}
+
+size_t wrap_for_sum(const char *s, size_t base, int from)
+{
+    size_t k = 0;
+    for (size_t i = base + from; s[i]; i++)
+        k++;
+    return k;
+}
+
+size_t wrap_for_zero(const char *s, int from)
+{
+    size_t i, k = 0;
+    for (i = (size_t)from + 0u; s[i]; i++)
+        k++;
+    return k;
+}
+
+size_t wrap_for_local(const char *s, int from)
+{
+    size_t b = (size_t)from;
+    size_t k = 0;
+    for (size_t i = b; s[i]; i++)
+        k++;
+    return k;
+}
+
+size_t wrap_negated(const char *s, size_t skip)
+{
+    size_t i = -skip;
+    while (s[i])
+        i++;
+    return i;
+}
+
+size_t wrap_flipped(const char *s, size_t skip)
+{
+    size_t i = ~skip;
+    while (s[i])
+        i++;
+    return i;
+}
+
+size_t wrap_less(const char *s, size_t skip)
+{
+    size_t i = 0;
+    i += skip - 1;
+    while (s[i])
+        i++;
+    return i;
+}
+
+size_t wrap_back(const char *s, size_t back)
+{
+    size_t i = 2;
+    i = i - back;
+    while (s[i])
+        i++;
+    return i;
+}
+
+size_t wrap_overwritten(const char *s, size_t from)
+{
+    size_t k = 0;
+    from = from - 1;
+    for (size_t i = from; s[i]; i++)
+        k++;
+    return k;
+}
+
+size_t wrap_lowered(const char *s, size_t from)
+{
+    size_t k = 0;
+    from--;
+    for (size_t i = from; s[i]; i++)
+        k++;
+    return k;
+}
+
+size_t wrap_taken(const char *s, int from)
+{
+    size_t b = 0;
+    set_at(&b, from);
+    size_t i = b;
+    while (s[i])
+        i++;
+    return i;
+}
+
+size_t wrap_twice(const char *s, size_t base, int from)
+{
+    size_t a = base + from;
+    size_t b = a;
+    size_t c;
+    size_t i;
+    c = b;
+    i = c;
+    while (s[i])
+        i++;
+    return i;
+}
+
+size_t wrap_added_local(const char *s, int from)
+{
+    size_t b = (size_t)from;
+    size_t i = 0;
+    i += b;
+    while (s[i])
+        i++;
+    return i;
+}
+
+size_t wrap_added_to(const char *s, size_t base, int from)
+{
+    size_t b = base;
+    b += (size_t)from + 0u;
+    size_t i = b;
+    while (s[i])
+        i++;
+    return i;
+}
+
+size_t wrap_field(const char *s, const struct place *at)
+{
+    size_t i = at->at;
+    while (s[i])
+        i++;
+    return i;
+}
+
+size_t lost_length(const char *s, const char *prefix)
+{
+    size_t i = strlen(prefix);
+    while (s[i])
+        i++;
+    return i;
+}
+
+size_t lost_next(const char *s, size_t from)
+{
+    size_t i = from + 1;
+    while (s[i])
+        i++;
+    return i;
+}
+
+size_t lost_sum(const char *s, unsigned a, unsigned b)
+{
+    unsigned i = a + b;
+    while (s[i])
+        i++;
+    return i;
+}
+
+size_t kept_for(const char *s, size_t from)
+{
+    size_t k = 0;
+    for (size_t i = from; s[i]; i++)
+        k++;
+    return k;
+}
+
+size_t kept_for_cast(const char *s, unsigned from)
+{
+    size_t i, k = 0;
+    for (i = (size_t)from; s[i]; i++)
+        k++;
+    return k;
+}
+
+size_t kept_local(const char *s, size_t from)
+{
+    size_t b = from;
+    size_t i = b;
+    while (s[i])
+        i++;
+    return i;
+}
+
+size_t kept_added(const char *s, size_t from, unsigned more)
+{
+    size_t i = 1;
+    i += from;
+    i += more;
+    while (s[i])
+        i++;
+    return i;
+}
+
+size_t kept_param(const char *s, size_t at, size_t more)
+{
+    at += more;
+    while (s[at])
+        at++;
+    return at;
+}
+
+size_t kept_words(const char *s)
+{
+    size_t k = 0, from = 0, i;
+    do {
+        for (i = from; s[i]; i++)
+            k++;
+        from = i;
+    } while (k == 1);
+    return k;
+}
+
+size_t kept_truth(const char *s, _Bool quoted)
+{
+    size_t i = quoted;
+    while (s[i])
+        i++;
+    return i;
+}
+
+size_t kept_truth_for(const char *s, _Bool quoted)
+{
+    size_t k = 0;
+    for (size_t i = quoted; s[i]; i++)
+        k++;
+    return k;
+}
+
+size_t kept_other(const char *s, size_t base, int from)
+{
+    size_t b = base + from;
+    size_t i = 0;
+    while (s[i])
+        i++;
+    return i + b;
+}
+"#;
+
+/// Every call is one C allows; the ones that start far behind the text
+/// whatever they are given are never made.
+const WRAPS_MAIN: &str = r#"#include <stdio.h>
+#include "wraps.h"
+
+/* Never set: the calls under it are for the profile build only. */
+static int never;
+
+int main(void)
+{
+    const char text[] = "level one";
+    const struct place place = {2};
+    printf("%zu %zu %zu %zu\n", wrap_sum(text, 2, -1), wrap_local(text, 2), wrap_zero(text, 2), wrap_choice(text, 2, 1));
+    printf("%zu %zu %zu %zu\n", wrap_minus(text, 2), wrap_call(text), wrap_added(text, 2), wrap_param(text, 2, -1));
+    printf("%zu %zu %zu %zu\n", wrap_for_sum(text, 2, -1), wrap_for_zero(text, 2), wrap_for_local(text, 2), wrap_negated(text, 0));
+    printf("%zu %zu %zu %zu\n", wrap_flipped(text, ~(size_t)0), wrap_less(text, 2), wrap_back(text, 1), wrap_overwritten(text, 2));
+    printf("%zu %zu %zu %zu\n", wrap_lowered(text, 2), wrap_taken(text, 2), wrap_twice(text, 2, -1), wrap_added_local(text, 2));
+    printf("%zu %zu %zu %zu\n", wrap_added_to(text, 2, -1), wrap_field(text, &place), lost_length(text, "tw"), lost_next(text, 1));
+    printf("%zu %zu %zu %zu\n", lost_sum(text, 1, 1), kept_for(text, 2), kept_for_cast(text, 2), kept_local(text, 2));
+    printf("%zu %zu %zu %zu\n", kept_added(text, 1, 1), kept_param(text, 1, 1), kept_words(text), kept_truth(text, 1));
+    printf("%zu %zu\n", kept_truth_for(text, 1), kept_other(text, 2, -1));
+    if (never) {
+        printf("%zu %zu\n", wrap_literal(text), wrap_ones(text));
+    }
+    return 0;
+}
+"#;
+
+/// An unsigned type does not make the start of a NUL loop zero or above
+/// (issue #121, both reviews of PR #119): in `size_t i = base + from` for
+/// an `int from`, `(size_t)from` kept in a local, `off - 1`, `-1UL` or a
+/// function's result, a negative number is a large one, `s[i]` lies before
+/// the pointer, and the NUL the loop ends at may too. What starts one is a
+/// literal, a truth value or an unsigned variable as it is, and the
+/// variable has to hold nothing else anywhere in the body: a parameter as
+/// the caller made it, or a local given such values only. Three right
+/// shapes go with the wrong ones (`lost_`: a length just measured,
+/// `from + 1`, the sum of two unsigned parameters), which the issue
+/// measured and the docs name.
+#[test]
+fn a_c_unsigned_start_a_negative_went_into_is_no_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = probe_sample(
+        dir.path(),
+        "wraps",
+        &[
+            ("wraps.h", WRAPS_H),
+            ("wraps.c", WRAPS_C),
+            ("main.c", WRAPS_MAIN),
+        ],
+    );
+    let report = suggest(&sample, dir.path());
+    let wrong = not_as_expected(
+        &report,
+        "wraps.c",
+        &[
+            ("wrap_sum", "char 포인터"),
+            ("wrap_local", "char 포인터"),
+            ("wrap_zero", "char 포인터"),
+            ("wrap_choice", "char 포인터"),
+            ("wrap_minus", "char 포인터"),
+            ("wrap_literal", "char 포인터"),
+            ("wrap_ones", "char 포인터"),
+            ("wrap_call", "char 포인터"),
+            ("wrap_added", "char 포인터"),
+            ("wrap_param", "char 포인터"),
+            ("wrap_for_sum", "char 포인터"),
+            ("wrap_for_zero", "char 포인터"),
+            ("wrap_for_local", "char 포인터"),
+            ("wrap_negated", "char 포인터"),
+            ("wrap_flipped", "char 포인터"),
+            ("wrap_less", "char 포인터"),
+            ("wrap_back", "char 포인터"),
+            ("wrap_overwritten", "char 포인터"),
+            ("wrap_lowered", "char 포인터"),
+            ("wrap_taken", "char 포인터"),
+            ("wrap_twice", "char 포인터"),
+            ("wrap_added_local", "char 포인터"),
+            ("wrap_added_to", "char 포인터"),
+            ("wrap_field", "char 포인터"),
+            ("lost_length", "char 포인터"),
+            ("lost_next", "char 포인터"),
+            ("lost_sum", "char 포인터"),
+        ],
+        &[
+            "kept_for",
+            "kept_for_cast",
+            "kept_local",
+            "kept_added",
+            "kept_param",
+            "kept_words",
+            "kept_truth",
+            "kept_truth_for",
+            "kept_other",
+        ],
+    );
+    assert!(
+        wrong.is_empty(),
+        "{} not as expected:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+    let out = rustport().arg("record").arg(&sample).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    for id in ["wraps.c:wrap_sum", "wraps.c:wrap_for_local"] {
+        refused(&sample, dir.path(), id, "char 포인터");
+    }
+}
+
 /// A `%m` beside a year or a minute is a month (issue #121, the code
 /// review of PR #119): `%Y`, `%y` and `%M` are no conversions of `printf`
 /// (C23 has none, glibc prints them back as written), so a literal
@@ -6563,6 +7049,52 @@ fn c_declarations_before_2000_loops_read_in_time() {
         assert_eq!(walk.name, "walk");
         assert!(walk.params[0].string, "{:?}", walk.params);
         assert!(walk.params[1].string, "{:?}", walk.params);
+    });
+}
+
+/// One function of 2000 NUL loops over the first parameter, each index
+/// started at a local of its own, and one over the second, started at the
+/// last of 2000 other locals. In the worst shape each local is given the
+/// one before it, the first of each row an unsigned parameter, and the
+/// second row's parameter is lowered in the end; in the control each is
+/// given a literal.
+fn wrap_shapes(dir: &Path, worst: bool) {
+    let mut text = String::from(
+        "#include <stddef.h>\n\nsize_t walk(const char *s, const char *t, size_t from, size_t at)\n{\n    size_t k = 0;\n    size_t a0 = from;\n    size_t b0 = at;\n",
+    );
+    for n in 1..=2000 {
+        let given = |name: &str| {
+            if worst {
+                format!("{name}{}", n - 1)
+            } else {
+                "1".to_string()
+            }
+        };
+        text.push_str(&format!(
+            "    size_t a{n} = {};\n    size_t b{n} = {};\n    for (size_t i = a{n}; s[i]; i++)\n        k++;\n",
+            given("a"),
+            given("b")
+        ));
+    }
+    text.push_str(
+        "    for (size_t i = b2000; t[i]; i++)\n        k++;\n    at--;\n    return k;\n}\n",
+    );
+    write(&dir.join("src/wraps.c"), &text);
+}
+
+/// Following 2000 variables from one to the next costs little beside
+/// reading them: the first parameter is a string in either shape, and the
+/// second only where its index comes from no lowered parameter.
+#[test]
+fn c_starts_through_2000_variables_read_in_time() {
+    in_time_of_control("wraps", wrap_shapes, |dir, worst| {
+        let (_, facts, _) =
+            rustport::partial::c::suggest::read_c(dir, Some(rustport::lang::Lang::C), false)
+                .unwrap_or_else(|e| panic!("{e:?}"));
+        let walk = &facts.functions[0];
+        assert_eq!(walk.name, "walk");
+        assert!(walk.params[0].string, "{:?}", walk.params);
+        assert_eq!(walk.params[1].string, !worst, "{:?}", walk.params);
     });
 }
 
