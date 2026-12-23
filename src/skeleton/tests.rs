@@ -1082,7 +1082,7 @@ fn c_names_stay_on_their_line() {
             "/// C `LIMIT@`.",
             "/// `total@`, which functions change.",
         ],
-        4,
+        6,
     );
 }
 
