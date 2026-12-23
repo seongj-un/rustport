@@ -6,6 +6,7 @@
 
 mod common;
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -1305,6 +1306,53 @@ int main(int argc, char **argv)
     return 0;
 }
 "#;
+
+/// Issue #184: `sscanf` is in the runtime, and a number past `long` in its
+/// input sets `errno`: in a program that reads `errno` a function calling
+/// it stays in C as `io`, in another it does not for that reason. The
+/// prompts of a core describe `sscanf` only when one of the core's own
+/// functions calls it.
+#[test]
+fn a_c_function_that_scans_text_stays_where_errno_is_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = probe_sample(
+        dir.path(),
+        "pair",
+        &[
+            ("pair.h", "int pair(const char *s);\nint twice(int x);\n"),
+            (
+                "pair.c",
+                "#include <stdio.h>\n#include \"pair.h\"\n\nint pair(const char *s)\n{\n    int a = 0, b = 0;\n    if (sscanf(s, \"%d,%d\", &a, &b) != 2)\n        return -1;\n    return a + b;\n}\n\nint twice(int x)\n{\n    return 2 * x;\n}\n",
+            ),
+        ],
+    );
+    for (reads, read) in [
+        ("", false),
+        ("    if (n < 0)\n        perror(\"pair\");\n", true),
+    ] {
+        let main = format!(
+            "#include <stdio.h>\n#include \"pair.h\"\n\nint main(int argc, char **argv)\n{{\n    int n = pair(argc > 1 ? argv[1] : \"1,2\");\n{reads}    printf(\"%d\\n\", twice(n));\n    return 0;\n}}\n"
+        );
+        write(&sample.join("src/main.c"), &main);
+        let found = suggest(&sample, dir.path());
+        assert_eq!(
+            reason_with(&found, "pair.c:pair", "io", "sscanf"),
+            read,
+            "{}",
+            entry(&found, "pair.c:pair")
+        );
+        assert_eq!(entry(&found, "pair.c:twice")["reasons"], json!([]));
+    }
+    let program = rustport::frontend_c::extract_c(&sample.join("src"), None).unwrap();
+    assert_eq!(program.library_calls, ["sscanf"]);
+    let core = |function: &str| {
+        let keep =
+            BTreeMap::from([("pair.c".to_string(), BTreeSet::from([function.to_string()]))]);
+        rustport::partial::core_crate::prune(&program, &keep, &BTreeSet::new()).library_calls
+    };
+    assert_eq!(core("pair"), ["sscanf"]);
+    assert!(core("twice").is_empty());
+}
 
 /// A program that prints `errno` only through `%m` reads it (issue #114,
 /// Momus's errmath5 and Argus's cerrm on PR #102's last review): glibc and
