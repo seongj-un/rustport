@@ -667,6 +667,7 @@ fn stop_outside_v1(
     }
     if !outside.surrogates.is_empty() {
         report["unpaired_surrogates"] = serde_json::json!(outside.surrogates);
+    }
     if !outside.callbacks.is_empty() {
         report["callbacks_outside_v1"] = serde_json::json!(outside.callbacks);
     }
