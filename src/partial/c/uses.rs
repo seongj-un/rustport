@@ -604,6 +604,8 @@ impl<'a> Bound<'a> {
             let nodes =
                 |part: &'a [Value], held: bool| part.iter().rev().map(move |c| Next::Node(c, held));
             match kind {
+                // `sizeof s[i]` reads nothing.
+                "UnaryExprOrTypeTraitExpr" => {}
                 "IfStmt" | "ConditionalOperator" | "BinaryConditionalOperator" => {
                     stack.extend(nodes(rest, under(held, first)));
                     stack.extend(nodes(first, held));
@@ -880,14 +882,16 @@ fn roots(e: &Value, how: As) -> Option<Vec<&str>> {
                             "LValueToRValue" | "NoOp" | "ArrayToPointerDecay"
                         ) || (bitcast && cast_kind(n) == "BitCast")
                     }
-                    As::Count => true,
+                    As::Count => !narrows(n),
                 };
                 if follow {
                     stack.extend(children.first());
                 }
             }
             // An explicit pointer cast may change the item's size.
-            "CStyleCastExpr" if how == As::Count => stack.extend(children.first()),
+            "CStyleCastExpr" if how == As::Count && !narrows(n) => {
+                stack.extend(children.first());
+            }
             "DeclRefExpr" => {
                 if let Some(target) = n.get("referencedDecl")
                     && matches!(clang::kind(target), "VarDecl" | "ParmVarDecl")
@@ -1182,16 +1186,31 @@ fn stored(lhs: &Value) -> Option<&str> {
         .flatten()
 }
 
+/// A cast that keeps no number past what a type narrower than `int` holds:
+/// `(unsigned char)n` for a `size_t n` counts to 255 at most, whatever n
+/// is. One to `int` is taken for the number itself (`(int)n`).
+fn narrows(cast: &Value) -> bool {
+    let width = |e: &Value| match unqualified(value_type(e)).as_str() {
+        "_Bool" => 0,
+        "char" | "signed char" | "unsigned char" => 1,
+        "short" | "unsigned short" => 2,
+        _ => 4,
+    };
+    clang::children(cast)
+        .first()
+        .is_some_and(|from| width(cast) < width(from))
+}
+
 /// One variable as it is, through parentheses and casts (`n`,
-/// `(size_t)n`), not `n - 1`.
+/// `(size_t)n`), not `n - 1` nor a cast that cuts it short ([`narrows`]).
 fn exact_var(e: &Value) -> Option<&str> {
     let mut e = e;
     for _ in 0..MAX_EXPR_NODES {
-        if !matches!(
-            clang::kind(e),
-            "ParenExpr" | "ImplicitCastExpr" | "CStyleCastExpr"
-        ) {
-            break;
+        match clang::kind(e) {
+            "ParenExpr" => {}
+            "ImplicitCastExpr" | "CStyleCastExpr" if narrows(e) => return None,
+            "ImplicitCastExpr" | "CStyleCastExpr" => {}
+            _ => break,
         }
         e = clang::children(e).first()?;
     }

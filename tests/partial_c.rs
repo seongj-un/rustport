@@ -8023,6 +8023,148 @@ fn a_c_index_moved_through_its_address_is_no_evidence() {
     }
 }
 
+const SHORT_H: &str = r#"#ifndef SHORT_H
+#define SHORT_H
+#include <stddef.h>
+long short_bound(const int *p, size_t n);
+long short_local(const int *p, size_t n);
+long short_index(const int *p, size_t n);
+unsigned short_copy(const unsigned char *p, size_t n);
+size_t size_only(const int *p, size_t n);
+long int_bound(const int *p, size_t n);
+long wide_bound(const int *p, unsigned char n);
+size_t size_beside(const int *p, size_t n);
+#endif
+"#;
+
+/// Loops and a copy that reach fewer items than n says: a count or an index
+/// cut to a byte, an item only measured. Then casts that keep the number.
+const SHORT_C: &str = r#"#include "short.h"
+#include <string.h>
+
+long short_bound(const int *p, size_t n)
+{
+    long sum = 0;
+    for (size_t i = 0; i < (unsigned char)n; i++)
+        sum += p[i];
+    return sum;
+}
+
+long short_local(const int *p, size_t n)
+{
+    unsigned char m = n;
+    long sum = 0;
+    for (size_t i = 0; i < m; i++)
+        sum += p[i];
+    return sum;
+}
+
+long short_index(const int *p, size_t n)
+{
+    long sum = 0;
+    for (size_t i = 0; i < n; i++)
+        sum += p[(unsigned char)i];
+    return sum;
+}
+
+unsigned short_copy(const unsigned char *p, size_t n)
+{
+    unsigned char head[256] = {0};
+    memcpy(head, p, (unsigned char)n);
+    return head[0];
+}
+
+size_t size_only(const int *p, size_t n)
+{
+    size_t k = 0;
+    for (size_t i = 0; i < n; i++)
+        k += sizeof(p[i]);
+    return k + (size_t)p[0];
+}
+
+long int_bound(const int *p, size_t n)
+{
+    long sum = 0;
+    for (int i = 0; i < (int)n; i++)
+        sum += p[i];
+    return sum;
+}
+
+long wide_bound(const int *p, unsigned char n)
+{
+    long sum = 0;
+    for (size_t i = 0; i < (size_t)n; i++)
+        sum += p[i];
+    return sum;
+}
+
+size_t size_beside(const int *p, size_t n)
+{
+    size_t k = 0;
+    for (size_t i = 0; i < n; i++)
+        k += sizeof(p[i]) + (size_t)p[i];
+    return k;
+}
+"#;
+
+const SHORT_MAIN: &str = r#"#include <stdio.h>
+#include "short.h"
+
+int main(void)
+{
+    const int v[4] = {3, 1, 4, 1};
+    const unsigned char b[4] = {3, 1, 4, 1};
+    printf("%ld %ld %ld %u\n", short_bound(v, 260), short_local(v, 260), short_index(v, 4), short_copy(b, 260));
+    printf("%zu %ld %ld %zu\n", size_only(v, 99), int_bound(v, 4), wide_bound(v, 4), size_beside(v, 4));
+    return 0;
+}
+"#;
+
+/// A cast to a type narrower than `int` leaves no count and no index as it
+/// is, and `sizeof` reads no item (PR #164's first reviews): 260 items are
+/// 4 to `(unsigned char)n`, so a caller may have 4. `(int)n`, which C
+/// programs write to compare with an `int`, still stands for n.
+#[test]
+fn a_c_count_cut_short_and_an_item_only_measured_are_no_length() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = probe_sample(
+        dir.path(),
+        "short",
+        &[
+            ("short.h", SHORT_H),
+            ("short.c", SHORT_C),
+            ("main.c", SHORT_MAIN),
+        ],
+    );
+    let report = suggest(&sample, dir.path());
+    let wrong = not_as_expected(
+        &report,
+        "short.c",
+        &[
+            ("short_bound", "매개변수 n을"),
+            ("short_local", "매개변수 n을"),
+            ("short_index", "매개변수 n을"),
+            ("short_copy", "매개변수 n을"),
+            ("size_only", "매개변수 n을"),
+        ],
+        &["int_bound", "wide_bound", "size_beside"],
+    );
+    assert!(
+        wrong.is_empty(),
+        "{} not as expected:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+    let out = rustport().arg("record").arg(&sample).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    for (id, expect) in [
+        ("short.c:short_bound", "매개변수 n을"),
+        ("short.c:size_only", "매개변수 n을"),
+    ] {
+        refused(&sample, dir.path(), id, expect);
+    }
+}
+
 /// Times `read` on the shapes made by `make` for n = 1000 and 2000 (the
 /// fastest of two): each within a minute, 2000 within three times 1000
 /// plus a second. Not 4000 as the TS tests: the frontend holds every
