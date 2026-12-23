@@ -153,6 +153,11 @@ pub struct FunctionFacts {
     pub external: Vec<String>,
     pub builtins: Vec<String>,
     pub reads_state: Vec<String>,
+    /// The module-level names and classes it uses whose value has a string
+    /// no Rust `String` holds (Python's `"\ud800"`), in it or through
+    /// another such name (issue #135).
+    #[serde(default)]
+    pub surrogates: Vec<String>,
     pub writes_state: Vec<String>,
     pub mutated_params: Vec<String>,
     /// The module state it reads that some code changes.

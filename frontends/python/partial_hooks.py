@@ -47,6 +47,7 @@ out of what the case is compared on.
 import atexit
 import json
 import os
+import re
 import runpy
 import sys
 import time
@@ -79,6 +80,11 @@ SCALAR_SHAPES = {bool: "bool", int: "int", float: "float", str: "str", bytes: "b
 WALKED_KINDS = frozenset({list, tuple, set, frozenset, dict})
 NONE_TYPE = type(None)
 MANY_SHAPES = {list: "list", tuple: "tuple*", set: "set", frozenset: "frozenset"}
+
+
+# A surrogate code point (`"\ud800"`): a Python str may hold one, no Rust
+# `String` and no JSON text does (issue #135, as in extract.py).
+SURROGATE = re.compile("[\ud800-\udfff]")
 
 
 class Unencodable(Exception):
@@ -263,16 +269,30 @@ def encode(value, budget, depth=0, lenient=False):
     raise Unencodable(f"{kind.__module__}.{kind.__qualname__}")
 
 
+def recorded(value, lenient=False):
+    """`value` encoded for the record, which Rust reads. Raises Unencodable
+    also for a string with a surrogate anywhere in it (issue #135): written
+    as it is, it made the whole record of the case unreadable, and the core
+    cannot take the value anyway."""
+    encoded = encode(value, [MAX_ITEMS], lenient=lenient)
+    if SURROGATE.search(json.dumps(encoded, ensure_ascii=False)):
+        raise Unencodable("string with an unpaired surrogate")
+    return encoded
+
+
 def raised(exception):
     """An exception as the function comparison compares it: its class
-    (module and qualified name), `str()` and `args` (None when they are
-    too large to write)."""
+    (module and qualified name), `str()` and `args` (None when they cannot
+    be written). Raises Unencodable for a `str()` with a surrogate."""
     kind = type(exception)
     try:
-        args = encode(exception.args, [MAX_ITEMS], lenient=True)
+        args = recorded(exception.args, lenient=True)
     except Unencodable:
         args = None
-    return [type_name(kind), str(exception), args]
+    message = str(exception)
+    if SURROGATE.search(message):
+        raise Unencodable("exception text with an unpaired surrogate")
+    return [type_name(kind), message, args]
 
 
 def canonical(value):
@@ -474,8 +494,11 @@ def arguments(code, frame):
 
 
 def write(path, data):
+    """`data` as JSON, any surrogate left in it (the name of a file that is
+    not UTF-8) written out as the text `\\ud800`."""
+    text = json.dumps(data, sort_keys=True, ensure_ascii=False)
     with open(path, "w", encoding="utf-8") as handle:
-        json.dump(data, handle, sort_keys=True)
+        handle.write(SURROGATE.sub(lambda m: f"\\\\u{ord(m[0]):04x}", text))
 
 
 def profile_mode(project, record_path, run):
@@ -816,7 +839,7 @@ def monitored(project, record_path, selected, mode):
             stack.append(None)
             return None
         try:
-            entry = {"args": [encode(v, [MAX_ITEMS]) for v in values]}
+            entry = {"args": [recorded(v) for v in values]}
         except Unencodable as e:
             stack.append({"unencodable": str(e)})
             return None
@@ -851,7 +874,7 @@ def monitored(project, record_path, selected, mode):
         entry = stack.pop() if stack else None
         if entry is not None:
             try:
-                entry["result"] = encode(value, [MAX_ITEMS])
+                entry["result"] = recorded(value)
             except Unencodable as e:
                 entry["unencodable"] = str(e)
             calls[key].append(ended(entry))
@@ -870,7 +893,10 @@ def monitored(project, record_path, selected, mode):
         stack = pending.get(code)
         entry = stack.pop() if stack else None
         if entry is not None:
-            entry["raised"] = raised(exception)
+            try:
+                entry["raised"] = raised(exception)
+            except Unencodable as e:
+                entry["unencodable"] = str(e)
             calls[key].append(ended(entry))
         return None
 
