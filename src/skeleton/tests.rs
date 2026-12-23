@@ -2021,6 +2021,44 @@ fn auto_past_the_largest_integer_is_a_value_not_known() {
     assert!(!past.contains("fn value("), "{past}");
 }
 
+/// Issue #171: `auto()` after a smaller value is the largest value so far
+/// plus one, not the last (`A = 5, B = 1, C = auto()` is 6 in CPython
+/// 3.12.13 and 3.14.6), and the largest `i64` before a smaller value still
+/// leaves none for it.
+#[test]
+fn auto_counts_from_the_largest_value_so_far() {
+    // Each member's value; `None` is `auto()`.
+    let code = |values: &[Option<i64>]| {
+        let members: Vec<serde_json::Value> = ["A", "B", "C", "D"]
+            .iter()
+            .zip(values)
+            .map(|(name, value)| {
+                let source = value.map_or("auto()".to_string(), |v| v.to_string());
+                serde_json::json!({"name": name, "value": value, "source": source})
+            })
+            .collect();
+        let item = serde_json::json!({"item": "enum", "name": "Level", "exported": true,
+            "base": "Enum", "members": members, "snippet": ir_snippet(1)});
+        let s = generate(&ir_program("python", "a.py", vec![item]), "demo");
+        s.modules[0].header.clone()
+    };
+    for (values, expected) in [
+        (vec![Some(5), Some(1), None, None], [5, 1, 6, 7]),
+        (vec![Some(-3), Some(-5), None, Some(9)], [-3, -5, -2, 9]),
+        (vec![Some(1), None, Some(7), None], [1, 2, 7, 8]),
+        (vec![None, None, Some(0), None], [1, 2, 0, 3]),
+    ] {
+        let code = code(&values);
+        for (name, value) in ["A", "B", "C", "D"].iter().zip(expected) {
+            let line = format!("            Level::{name} => {value},\n");
+            assert!(code.contains(&line), "{values:?}: {line}{code}");
+        }
+    }
+    let past = code(&[Some(i64::MAX), Some(1), None]);
+    assert!(past.contains("pub enum Level {"), "{past}");
+    assert!(!past.contains("fn value("), "{past}");
+}
+
 /// Review of PR #122, the failure issue #91 names (the process aborted
 /// with a stack overflow instead of stopping with a reason): an unnamed
 /// type that holds itself. `children: (TreeNode & { index: number })[]`

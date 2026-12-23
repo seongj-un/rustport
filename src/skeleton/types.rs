@@ -1910,9 +1910,10 @@ enum EnumValue {
 }
 
 /// The values of an enum's members: literals as written, `auto()` as
-/// Python numbers it (`Enum`: the last integer plus one, from 1;
+/// Python numbers it (`Enum`: the largest integer so far plus one, from 1;
 /// `StrEnum`: the member name in lower case). `None` when a value is
-/// neither or does not fit an `i64`, or the kinds are mixed.
+/// neither or does not fit an `i64`, or the kinds are mixed: with a string
+/// before it, `auto()` depends on the Python version (3.13 raises).
 fn enum_values(e: &ir::EnumDecl) -> Option<Vec<EnumValue>> {
     let mut out: Vec<EnumValue> = Vec::new();
     for m in &e.members {
@@ -1922,11 +1923,14 @@ fn enum_values(e: &ir::EnumDecl) -> Option<Vec<EnumValue>> {
             Some(serde_json::Value::Number(n)) => EnumValue::Int(n.as_i64()?),
             None if auto && e.base == "StrEnum" => EnumValue::Str(m.name.to_lowercase()),
             None if auto => {
-                let last = out.iter().rev().find_map(|v| match v {
-                    EnumValue::Int(i) => Some(*i),
-                    EnumValue::Str(_) => None,
-                });
-                EnumValue::Int(last.map_or(Some(1), |i| i.checked_add(1))?)
+                let largest = out
+                    .iter()
+                    .filter_map(|v| match v {
+                        EnumValue::Int(i) => Some(*i),
+                        EnumValue::Str(_) => None,
+                    })
+                    .max();
+                EnumValue::Int(largest.map_or(Some(1), |i| i.checked_add(1))?)
             }
             _ => return None,
         };
