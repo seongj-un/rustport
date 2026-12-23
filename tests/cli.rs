@@ -830,6 +830,98 @@ fn record_and_compare_refuse_a_linked_src_folder() {
     assert!(!sample.join("cases/main/expected").exists());
 }
 
+/// Issue #145: a source folder with no file of the language is refused in
+/// every language, by `convert` and by `suggest` (which reads no Go), and
+/// nothing is written. One file more and it is read; a file that is there
+/// but not read (`a.tsx`, `x_test.go`) is named.
+#[test]
+fn a_source_folder_without_a_source_file_is_a_usage_error() {
+    let tmp = tempfile::tempdir().unwrap();
+    let go_mod = "module example.com/app\n\ngo 1.22\n";
+    type Files<'a> = &'a [(&'a str, &'a str)];
+    let cases: [(&str, &str, Files, &str); 8] = [
+        (
+            "py",
+            "python",
+            &[("notes.txt", "x")],
+            "읽은 .py 파일이 0개입니다",
+        ),
+        (
+            "py-hidden",
+            "python",
+            &[(".old/a.py", "x = 1\n")],
+            "읽은 .py 파일이 0개입니다",
+        ),
+        (
+            "ts",
+            "ts",
+            &[("notes.txt", "x")],
+            "읽은 .ts 파일이 0개입니다",
+        ),
+        (
+            "tsx",
+            "ts",
+            &[("a.tsx", "export {};\n"), ("b.js", "\n")],
+            "읽은 .ts 파일이 0개입니다(읽지 않은 것 2개, 처음은 a.tsx)",
+        ),
+        ("c", "c", &[("a.h", "int a;\n")], "src에 .c 파일이 없습니다"),
+        (
+            "go",
+            "go",
+            &[("go.mod", go_mod)],
+            "읽은 .go 파일이 0개입니다",
+        ),
+        (
+            "go-tests",
+            "go",
+            &[("go.mod", go_mod), ("a_test.go", "package main\n")],
+            "읽은 .go 파일이 0개입니다",
+        ),
+        (
+            "go-bare",
+            "go",
+            &[("notes.txt", "x")],
+            "읽은 .go 파일이 0개입니다",
+        ),
+    ];
+    for (name, lang, files, message) in cases {
+        let project = tmp.path().join(name);
+        for (file, text) in files {
+            write(&project.join("src").join(file), text);
+        }
+        let to = tmp.path().join(format!("{name}-out"));
+        for command in ["convert", "suggest"] {
+            if command == "suggest" && lang == "go" {
+                continue;
+            }
+            let mut run = rustport();
+            run.arg(command).arg(&project).args(["--lang", lang]);
+            if command == "convert" {
+                run.arg("--skeleton-only").arg("--out").arg(&to);
+            }
+            let out = run.output().unwrap();
+            let err = stderr_text(&out);
+            assert_eq!(out.status.code(), Some(2), "{name} {command}: {err}");
+            assert!(err.contains(message), "{name} {command}: {err}");
+            assert_eq!(err.lines().count(), 1, "{name} {command}: {err}");
+            assert!(!stdout_text(&out).contains("변환 완료"), "{name} {command}");
+        }
+        assert!(!to.exists(), "{name}");
+    }
+    // The control: one source file, and it is converted.
+    write(&tmp.path().join("py/src/main.py"), "LIMIT = 3\n");
+    let out = rustport()
+        .arg("convert")
+        .arg(tmp.path().join("py"))
+        .args(["--lang", "python", "--skeleton-only", "--out"])
+        .arg(tmp.path().join("py-out"))
+        .arg("--target-dir")
+        .arg(shared_target("skeletons"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+}
+
 /// Issue #145: `os.walk` passes over a folder it may not open; both of the
 /// Python scripts stop and name it instead, as the other languages'
 /// frontends always did. (Root may open every folder: there is nothing to

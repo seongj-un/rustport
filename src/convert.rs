@@ -182,6 +182,10 @@ fn read_input_inner(
         }
         Lang::Go => crate::frontend_go::extract_go(&src)?,
     };
+    // An empty crate would build and be called done (issue #145).
+    if program.modules.is_empty() {
+        return Err(Error::usage(no_modules(&src, lang, &program)));
+    }
     let mut sources = BTreeMap::new();
     for module in &program.modules {
         let path = src.join(&module.file);
@@ -323,6 +327,29 @@ fn listed_line(u: &ir::Unsupported) -> String {
         "{}:{}: {}: {}",
         u.file, u.line, u.construct, u.excerpt
     ))
+}
+
+/// Why a source folder gives no program: it has no file of the language,
+/// and what the frontend found and does not read instead (`a.tsx`).
+fn no_modules(src: &Path, lang: Lang, program: &ir::Program) -> String {
+    let files = match lang {
+        Lang::Python => ".py",
+        Lang::Ts => ".ts",
+        Lang::C => ".c",
+        Lang::Go => ".go",
+    };
+    let mut text = format!(
+        "변환할 소스가 없습니다: {}에서 읽은 {files} 파일이 0개입니다",
+        show_path(src)
+    );
+    if let Some(first) = program.unsupported.first() {
+        text.push_str(&format!(
+            "(읽지 않은 것 {}개, 처음은 {})",
+            program.unsupported.len(),
+            escape_controls(&first.file)
+        ));
+    }
+    text
 }
 
 /// A usage error when a project import names no source file (issue #24):
