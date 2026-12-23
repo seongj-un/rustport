@@ -222,32 +222,90 @@ impl<'d> Held<'d> {
             numbers,
             by_value,
         };
-        // A type is declared after the types it names, except on a circle:
-        // the first round finds all but those, the last finds nothing.
-        while held.find_by_value() {}
+        held.find_by_value();
         held
     }
 
-    /// One round over the generic declarations; whether it found more.
-    fn find_by_value(&mut self) -> bool {
-        let mut more = false;
+    /// Fills [`Held::by_value`]. What a declaration says about its own
+    /// parameter depends on the types it hands it to: in `struct Way<T> {
+    /// next: Option<Link<T>> }` a value holds a `T` once `Link` is known to
+    /// hold its own. Each such step waits for the parameters it depends on
+    /// and is taken once, when the last of them is found.
+    fn find_by_value(&mut self) {
+        type Param = (usize, usize);
+        let mut steps: Vec<(usize, Param)> = Vec::new();
+        let mut waiting: BTreeMap<Param, Vec<usize>> = BTreeMap::new();
+        let mut found: Vec<Param> = Vec::new();
         for (i, (module, decl)) in self.decls.iter().enumerate() {
             if decl.type_params.is_empty() {
                 continue;
             }
-            let mut params = Vec::new();
-            for ty in decl.held() {
-                self.inside(ty, module, &mut Vec::new(), &mut params);
-            }
-            let found: Vec<bool> = (decl.type_params.iter())
-                .map(|p| params.contains(&p.as_str()))
+            let positions: BTreeMap<&str, usize> = (decl.type_params.iter())
+                .enumerate()
+                .map(|(position, param)| (param.as_str(), position))
                 .collect();
-            if found != self.by_value[i] {
-                self.by_value[i] = found;
-                more = true;
+            let mut ways = Vec::new();
+            for ty in decl.held() {
+                self.ways_to_params(ty, module, &mut Vec::new(), &mut ways);
+            }
+            for (param, way) in ways {
+                let Some(&position) = positions.get(param) else {
+                    continue;
+                };
+                if way.is_empty() {
+                    found.push((i, position));
+                }
+                for through in &way {
+                    waiting.entry(*through).or_default().push(steps.len());
+                }
+                steps.push((way.len(), (i, position)));
             }
         }
-        more
+        while let Some((decl, position)) = found.pop() {
+            if std::mem::replace(&mut self.by_value[decl][position], true) {
+                continue;
+            }
+            for step in waiting.remove(&(decl, position)).unwrap_or_default() {
+                let (left, param) = &mut steps[step];
+                *left -= 1;
+                if *left == 0 {
+                    found.push(*param);
+                }
+            }
+        }
+    }
+
+    /// Every type parameter in `ty` that a value of it may hold by value,
+    /// with the parameters of other declarations it is handed to on the
+    /// way: `T` in `One<Pair<T, f64>>` with `One`'s first and `Pair`'s
+    /// first.
+    fn ways_to_params<'t>(
+        &self,
+        ty: &'t RTy,
+        module: &str,
+        way: &mut Vec<(usize, usize)>,
+        ways: &mut Vec<(&'t str, Vec<(usize, usize)>)>,
+    ) {
+        match ty {
+            RTy::Option(t, _) => self.ways_to_params(t, module, way, ways),
+            RTy::Tuple(ts) => {
+                for t in ts {
+                    self.ways_to_params(t, module, way, ways);
+                }
+            }
+            RTy::Param(name) => ways.push((name, way.clone())),
+            RTy::Named { path, args, .. } => {
+                if let Some(number) = self.number(path, module) {
+                    let params = self.by_value[number].len();
+                    for (position, arg) in args.iter().enumerate().take(params) {
+                        way.push((number, position));
+                        self.ways_to_params(arg, module, way, ways);
+                        way.pop();
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 
     /// The number of the type `path` names in the code of `module`.
@@ -263,30 +321,23 @@ impl<'d> Held<'d> {
         self.numbers.get(&key).copied()
     }
 
-    /// The declarations and the type parameters a value of `ty`, in the
-    /// code of `module`, holds by value.
-    fn inside<'t>(
-        &self,
-        ty: &'t RTy,
-        module: &str,
-        types: &mut Vec<usize>,
-        params: &mut Vec<&'t str>,
-    ) {
+    /// The declarations a value of `ty`, in the code of `module`, holds by
+    /// value.
+    fn inside(&self, ty: &RTy, module: &str, types: &mut Vec<usize>) {
         match ty {
-            RTy::Option(t, _) => self.inside(t, module, types, params),
+            RTy::Option(t, _) => self.inside(t, module, types),
             RTy::Tuple(ts) => {
                 for t in ts {
-                    self.inside(t, module, types, params);
+                    self.inside(t, module, types);
                 }
             }
-            RTy::Param(name) => params.push(name),
             RTy::Exception => types.push(self.decls.len()),
             RTy::Named { path, args, .. } => {
                 if let Some(number) = self.number(path, module) {
                     types.push(number);
                     for (arg, by_value) in args.iter().zip(&self.by_value[number]) {
                         if *by_value {
-                            self.inside(arg, module, types, params);
+                            self.inside(arg, module, types);
                         }
                     }
                 }
@@ -358,7 +409,7 @@ impl<'d> Held<'d> {
                 (decl.held().into_iter())
                     .map(|ty| {
                         let mut types = Vec::new();
-                        self.inside(ty, module, &mut types, &mut Vec::new());
+                        self.inside(ty, module, &mut types);
                         types
                     })
                     .collect()

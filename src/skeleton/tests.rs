@@ -3439,6 +3439,63 @@ fn an_alias_that_holds_itself_is_a_struct() {
     assert!(passed, "{report}");
 }
 
+/// Generic types that name each other in both directions: whether `E1<T>`
+/// holds a `T` by value is known once `E0<T>` is, `E2<T>` after `E1<T>`,
+/// and so on to the far end, where `Holder` puts itself in. The first rule
+/// for it read every generic declaration once per step (review of PR #175:
+/// 2000 types took 10.8 s). 16000 types in one program take less than 4.5
+/// times as long as in 16 programs of 1000 ([`part_and_whole`]).
+#[test]
+fn generic_types_linked_both_ways_are_read_in_time() {
+    let both_ways = |n: usize| {
+        let of = |i: usize, arg: serde_json::Value| {
+            ir_union(vec![
+                ir_applied(&format!("E{i}"), vec![arg]),
+                ir_kind("null"),
+            ])
+        };
+        let param = || serde_json::json!({"kind": "type_param", "name": "T"});
+        let mut items: Vec<serde_json::Value> = (0..n)
+            .map(|i| {
+                let mut fields = Vec::new();
+                match i {
+                    0 => fields.push(ir_field("it", param())),
+                    _ => fields.push(ir_field("prev", of(i - 1, param()))),
+                }
+                if i + 1 < n {
+                    fields.push(ir_field("next", of(i + 1, param())));
+                }
+                ir_generic(ir_interface(&format!("E{i}"), i + 1, fields), &["T"])
+            })
+            .collect();
+        let far = ir_field("far", of(n - 1, ir_named("a.ts", "Holder")));
+        items.push(ir_interface("Holder", n + 1, vec![far]));
+        ir_program_unchecked("typescript", "a.ts", items)
+    };
+    let (n, count) = (16_000, 16);
+    let part = both_ways(n / count);
+    assert_eq!(read_back(&part), part);
+    let ((part_took, small), (whole_took, large)) = part_and_whole(&part, count, &both_ways(n), 3);
+    for (n, s) in [(n / count, &small), (n, &large)] {
+        let header = &s.modules[0].header;
+        for expected in [
+            "pub struct E0<T> {\n    pub it: T,\n    pub next: Option<Box<E1<T>>>,\n}".to_string(),
+            format!(
+                "pub struct Holder {{\n    pub far: Option<Box<E{}<Holder>>>,\n}}",
+                n - 1
+            ),
+        ] {
+            assert!(header.contains(&expected), "{n}: {expected}");
+        }
+    }
+    let times = format!(
+        "{count} times {} types {part_took:.3}s, {n} types {whole_took:.3}s",
+        n / count
+    );
+    eprintln!("{times}");
+    assert!(whole_took < 4.5 * part_took, "{times}");
+}
+
 /// The note on a circle names six fields and counts the rest.
 #[test]
 fn the_note_of_a_large_circle_counts_its_fields() {
