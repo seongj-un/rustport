@@ -3993,6 +3993,371 @@ fn a_c_nul_loop_started_right_before_it_is_a_string() {
     }
 }
 
+const BETWEEN_H: &str = r#"#ifndef BETWEEN_H
+#define BETWEEN_H
+#include <stddef.h>
+size_t gap_one(const char *s);
+size_t gap_more(const char *s);
+size_t gap_call(const char *s, int from);
+size_t gap_table(const char *s);
+size_t gap_for(const char *s, int from);
+size_t gap_param(const char *s, int at);
+size_t gap_from(const char *s, int from);
+size_t gap_store(const char *s, int from);
+size_t gap_step(const char *s);
+size_t gap_named(const char *s);
+size_t gap_statement(const char *s);
+size_t gap_size(const char *s, int from);
+size_t gap_sizeof(const char *s, int from);
+size_t gap_cast(const char *s, int from);
+size_t gap_typeof(const char *s, int from);
+size_t gap_block(const char *s, int from);
+size_t gap_label(const char *s, int from, int flag);
+size_t gap_case(const char *s, int from, int flag);
+size_t gap_addr(const char *s, int from);
+size_t gap_outer(const char *s);
+size_t gap_narrow(const char *s);
+#endif
+"#;
+
+/// NUL loops with declarations between the statement that starts their
+/// index at a literal and the loop, the index lowered after it. Then the
+/// shapes where what stands between may change the index, or the start is
+/// no literal.
+const BETWEEN_C: &str = r#"#include "between.h"
+
+static int twice(int x)
+{
+    return x * 2;
+}
+
+static int poke(int *ip, int v)
+{
+    *ip = v;
+    return v;
+}
+
+size_t gap_one(const char *s)
+{
+    int i = 0;
+    size_t k = 0;
+    while (s[i]) {
+        i++;
+        k++;
+    }
+    i--;
+    return k + (size_t)i;
+}
+
+size_t gap_more(const char *s)
+{
+    int i = 0;
+    int a = 1, b = a + 2;
+    const char *p = s;
+    static const int step = 4;
+    while (s[i])
+        i++;
+    i--;
+    return (size_t)(i + a + b + step) + (size_t)(p - s);
+}
+
+size_t gap_call(const char *s, int from)
+{
+    int i;
+    i = 2;
+    int k = twice(from);
+    double d = (double)from;
+    do {
+        i++;
+    } while (s[i]);
+    i--;
+    return (size_t)(i + k) + (size_t)d;
+}
+
+size_t gap_table(const char *s)
+{
+    int i = 0;
+    unsigned char seen[4] = {0};
+    char word[] = "ab";
+    size_t room = sizeof(int[4]);
+    while (s[i])
+        i++;
+    i--;
+    return (size_t)i + seen[0] + (size_t)word[0] + room;
+}
+
+size_t gap_for(const char *s, int from)
+{
+    int i = from;
+    i = 0;
+    size_t k = 1;
+    for (; s[i]; i++)
+        k++;
+    i--;
+    return k;
+}
+
+size_t gap_param(const char *s, int at)
+{
+    at = 0;
+    size_t k = 0;
+    while (s[at])
+        at++;
+    at--;
+    return k + (size_t)at;
+}
+
+size_t gap_from(const char *s, int from)
+{
+    int i = from;
+    size_t k = 0;
+    while (s[i])
+        i++;
+    i--;
+    return k + (size_t)i;
+}
+
+size_t gap_store(const char *s, int from)
+{
+    int i = 0;
+    int k = (i = from);
+    while (s[i])
+        i++;
+    i--;
+    return (size_t)(i + k);
+}
+
+size_t gap_step(const char *s)
+{
+    int i = 0;
+    int k = i--;
+    while (s[i])
+        i++;
+    return (size_t)(i + k);
+}
+
+size_t gap_named(const char *s)
+{
+    int i = 0;
+    int k = i;
+    while (s[i])
+        i++;
+    i--;
+    return (size_t)(i + k);
+}
+
+size_t gap_statement(const char *s)
+{
+    int i = 0;
+    int k;
+    k = 1;
+    while (s[i])
+        i++;
+    i--;
+    return (size_t)(i + k);
+}
+
+size_t gap_size(const char *s, int from)
+{
+    int i = 0;
+    int v[((i = from) & 7) + 1];
+    while (s[i])
+        i++;
+    i--;
+    v[0] = i;
+    return (size_t)v[0];
+}
+
+size_t gap_sizeof(const char *s, int from)
+{
+    int i = 0;
+    size_t k = sizeof(int[((i = from) & 7) + 1]);
+    while (s[i])
+        i++;
+    i--;
+    return k + (size_t)i;
+}
+
+size_t gap_cast(const char *s, int from)
+{
+    int i = 0;
+    void *v = (int (*)[((i = from) & 7) + 1])0;
+    while (s[i])
+        i++;
+    i--;
+    return (size_t)i + (v != NULL);
+}
+
+size_t gap_typeof(const char *s, int from)
+{
+    int i = 0;
+    __typeof__(int[((i = from) & 7) + 1]) v;
+    while (s[i])
+        i++;
+    i--;
+    v[0] = i;
+    return (size_t)v[0];
+}
+
+size_t gap_block(const char *s, int from)
+{
+    int i = 0;
+    int k = ({ int j = 1; if (from) i = from; j; });
+    while (s[i])
+        i++;
+    i--;
+    return (size_t)(i + k);
+}
+
+size_t gap_label(const char *s, int from, int flag)
+{
+    int i = from;
+    if (flag)
+        goto in;
+    i = 0;
+in:;
+    int k = 0;
+    while (s[i])
+        i++;
+    i--;
+    return (size_t)(i + k);
+}
+
+size_t gap_case(const char *s, int from, int flag)
+{
+    int i = from;
+    switch (flag) {
+    default:
+        i = 0;
+    case 1:;
+        int k = 2;
+        while (s[i])
+            i++;
+        i += k;
+    }
+    i--;
+    return (size_t)i;
+}
+
+size_t gap_addr(const char *s, int from)
+{
+    int i = 0;
+    int *ip = &i;
+    int k = poke(ip, from);
+    while (s[i])
+        i++;
+    i--;
+    return (size_t)(i + k);
+}
+
+size_t gap_outer(const char *s)
+{
+    int i = 0;
+    size_t k = 0;
+    for (int r = 0; r < 2; r++) {
+        int j = r;
+        while (s[i])
+            i++;
+        k += (size_t)(i + j);
+        i -= 5;
+    }
+    return k;
+}
+
+size_t gap_narrow(const char *s)
+{
+    signed char i = 0;
+    size_t k = 0;
+    while (s[i])
+        i++;
+    i--;
+    return k + (size_t)i;
+}
+"#;
+
+/// Every call takes the path C allows: the dangerous shapes get the value
+/// that keeps them at the pointer, and `gap_step`'s text has a character
+/// before it. `gap_outer` needs a text longer than five.
+const BETWEEN_MAIN: &str = r#"#include <stdio.h>
+#include "between.h"
+
+int main(void)
+{
+    const char line[] = "+level one.c";
+    const char *text = line + 1;
+    printf("%zu %zu %zu %zu %zu %zu\n", gap_one(text), gap_more(text), gap_call(text, 1), gap_table(text), gap_for(text, -4), gap_param(text, -4));
+    printf("%zu %zu %zu %zu %zu\n", gap_from(text, 0), gap_store(text, 0), gap_step(text), gap_named(text), gap_statement(text));
+    printf("%zu %zu %zu %zu %zu\n", gap_size(text, 0), gap_sizeof(text, 0), gap_cast(text, 0), gap_typeof(text, 0), gap_block(text, 0));
+    printf("%zu %zu %zu %zu %zu\n", gap_label(text, 0, 0), gap_case(text, 0, 0), gap_addr(text, 0), gap_outer(text), gap_narrow(text));
+    return 0;
+}
+"#;
+
+/// Declarations between the start of an index and its loop change nothing
+/// the loop enters with (issue #121, the code review of PR #127: `int n =
+/// 0; size_t k = 0; while (s[n]) ..` lost the string once the index was
+/// lowered later). They are passed over when each declares variables only
+/// and leaves the index alone: any other statement between, one that
+/// names the index (a store in an initial value, `i--`, and a mere read
+/// too), a statement expression, and an array size or a `typeof`, whose
+/// code clang's tree does not show, leave the whole body to decide, as
+/// before. So does a label or a `case` on a declaration between, which
+/// lets a jump skip the start.
+#[test]
+fn a_c_start_with_declarations_before_its_loop_is_a_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = probe_sample(
+        dir.path(),
+        "between",
+        &[
+            ("between.h", BETWEEN_H),
+            ("between.c", BETWEEN_C),
+            ("main.c", BETWEEN_MAIN),
+        ],
+    );
+    let report = suggest(&sample, dir.path());
+    let wrong = not_as_expected(
+        &report,
+        "between.c",
+        &[
+            ("gap_from", "char 포인터"),
+            ("gap_store", "char 포인터"),
+            ("gap_step", "char 포인터"),
+            ("gap_named", "char 포인터"),
+            ("gap_statement", "char 포인터"),
+            ("gap_size", "char 포인터"),
+            ("gap_sizeof", "char 포인터"),
+            ("gap_cast", "char 포인터"),
+            ("gap_typeof", "char 포인터"),
+            ("gap_block", "char 포인터"),
+            ("gap_label", "char 포인터"),
+            ("gap_case", "char 포인터"),
+            ("gap_addr", "char 포인터"),
+            ("gap_outer", "char 포인터"),
+            ("gap_narrow", "char 포인터"),
+        ],
+        &[
+            "gap_one",
+            "gap_more",
+            "gap_call",
+            "gap_table",
+            "gap_for",
+            "gap_param",
+        ],
+    );
+    assert!(
+        wrong.is_empty(),
+        "{} not as expected:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+    let out = rustport().arg("record").arg(&sample).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    for id in ["between.c:gap_size", "between.c:gap_label"] {
+        refused(&sample, dir.path(), id, "char 포인터");
+    }
+}
+
 const SIGNS_H: &str = r#"#ifndef SIGNS_H
 #define SIGNS_H
 #include <stddef.h>
@@ -5272,6 +5637,91 @@ fn c_formats_of_2000_functions_read_in_time() {
             "{:?}",
             root.reasons
         );
+    });
+}
+
+/// Times `read` on two programs of the same size, made with `true` for the
+/// shape a lookup does its most work on and with `false` for a control
+/// that needs little of it, in turn, the fastest of three each: the shape
+/// takes at most twice the control's time plus a second. clang and the
+/// rest of the reading cost both the same, so what is left is the
+/// lookup's own work, which one that looks through everything for each
+/// place would show.
+fn in_time_of_control(what: &str, make: impl Fn(&Path, bool), read: impl Fn(&Path, bool)) {
+    let dirs = [true, false].map(|worst| {
+        let dir = tempfile::tempdir().unwrap();
+        make(dir.path(), worst);
+        (worst, dir)
+    });
+    let mut fastest = [f64::MAX; 2];
+    for _ in 0..3 {
+        for (at, (worst, dir)) in dirs.iter().enumerate() {
+            let started = Instant::now();
+            read(dir.path(), *worst);
+            let elapsed = started.elapsed().as_secs_f64();
+            assert!(elapsed < 60.0, "{what} worst={worst}: {elapsed:.2}s");
+            fastest[at] = fastest[at].min(elapsed);
+        }
+    }
+    println!(
+        "{what}: worst {:.2}s, control {:.2}s",
+        fastest[0], fastest[1]
+    );
+    assert!(
+        fastest[0] < 2.0 * fastest[1] + 1.0,
+        "{what}: worst {:.2}s, control {:.2}s",
+        fastest[0],
+        fastest[1]
+    );
+}
+
+/// One function of 2000 NUL loops over the first parameter, each index
+/// started at a literal and lowered after the loop, and at the end a run
+/// of 2000 declarations before a loop over the second. In the worst shape
+/// the declarations stand between start and loop, in the control before
+/// the start.
+fn between_shapes(dir: &Path, worst: bool) {
+    let mut text = String::from(
+        "#include <stddef.h>\n\nsize_t walk(const char *s, const char *t)\n{\n    size_t k = 0;\n    int i;\n",
+    );
+    let around = |text: &mut String, declarations: &str| {
+        let start = "    i = 0;\n";
+        let (first, second) = if worst {
+            (start, declarations)
+        } else {
+            (declarations, start)
+        };
+        text.push_str(first);
+        text.push_str(second);
+    };
+    for n in 0..2000 {
+        around(
+            &mut text,
+            &format!("    int a{n} = {n};\n    size_t b{n} = k;\n"),
+        );
+        text.push_str("    while (s[i])\n        i++;\n    i--;\n");
+    }
+    let run: String = (0..2000)
+        .map(|n| format!("    int c{n} = {n};\n"))
+        .collect();
+    around(&mut text, &run);
+    text.push_str("    while (t[i])\n        i++;\n    i--;\n    return k + (size_t)i;\n}\n");
+    write(&dir.join("src/between.c"), &text);
+}
+
+/// The declarations between 2000 starts and their loops, and 2000 between
+/// one start and its loop, cost little beside reading them: both
+/// parameters are strings in either shape.
+#[test]
+fn c_declarations_before_2000_loops_read_in_time() {
+    in_time_of_control("between", between_shapes, |dir, _| {
+        let (_, facts, _) =
+            rustport::partial::c::suggest::read_c(dir, Some(rustport::lang::Lang::C), false)
+                .unwrap_or_else(|e| panic!("{e:?}"));
+        let walk = &facts.functions[0];
+        assert_eq!(walk.name, "walk");
+        assert!(walk.params[0].string, "{:?}", walk.params);
+        assert!(walk.params[1].string, "{:?}", walk.params);
     });
 }
 

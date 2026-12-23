@@ -15,8 +15,8 @@
 //!   of every loop that gives evidence here). The item is
 //!   the one the pointer is at (`*p`, `p[0]`) or the one at an index that
 //!   cannot be negative when the loop starts (its `for` start says so, a
-//!   literal stored by the statement right before it
-//!   ([`Uses::started_before`]), or the whole body,
+//!   literal stored by the statement before it, declarations between the
+//!   two passed over ([`Uses::started_before`]), or the whole body,
 //!   [`Uses::starts_at_or_above`]):
 //!   `q[-1]`, `q[1]` and `s[i]` for an `int i = from` are no evidence. Or
 //!   the pointer handed to a library function
@@ -328,9 +328,9 @@ pub struct Uses<'a> {
     /// tested when the loop's own start does not say where it starts
     /// ([`Uses::started_before`] and [`Uses::starts_at_or_above`] decide).
     strings: Vec<(Vec<&'a str>, Option<Walk<'a>>)>,
-    /// A loop that is a statement of a block, and the statement before it
-    /// in that block: (loop, statement).
-    before: Vec<(&'a Value, &'a Value)>,
+    /// A loop that is a statement of a block, and the statements before it
+    /// in that block: (loop, statements).
+    before: Vec<(&'a Value, &'a [Value])>,
     /// Pointers read through: every variable of the pointer expression;
     /// None when it was too large to read.
     reads: Vec<Option<Vec<&'a str>>>,
@@ -879,6 +879,59 @@ fn start_in(stmt: &Value, var: &str) -> Start {
     }
 }
 
+/// A declaration that leaves `var` alone, whatever it declares: variables
+/// only (a label or a `case` on it lets a jump in), `var` neither one of
+/// them nor named in it, and nothing in it clang's tree may keep from
+/// view: a statement expression, which holds any statement, and code in a
+/// type ([`code_in_type`]). Read up to [`MAX_EXPR_NODES`] nodes.
+fn only_declares(stmt: &Value, var: &str) -> bool {
+    if clang::kind(stmt) != "DeclStmt" {
+        return false;
+    }
+    let mut stack: Vec<&Value> = clang::children(stmt).iter().collect();
+    if stack.iter().any(|d| clang::kind(d) != "VarDecl") {
+        return false;
+    }
+    let mut nodes = 0usize;
+    while let Some(n) = stack.pop() {
+        nodes += 1;
+        let id = match clang::kind(n) {
+            "StmtExpr" => return false,
+            "VarDecl" => n.get("id"),
+            "DeclRefExpr" => n.get("referencedDecl").and_then(|t| t.get("id")),
+            _ => None,
+        };
+        if nodes > MAX_EXPR_NODES
+            || id.and_then(Value::as_str) == Some(var)
+            || ["type", "argType"]
+                .iter()
+                .filter_map(|key| n.get(key))
+                .any(code_in_type)
+        {
+            return false;
+        }
+        stack.extend(clang::children(n));
+    }
+    true
+}
+
+/// A type (clang's `type` or `argType`) with an expression in it, which
+/// may store to anything and is no node of the tree: the size of an array
+/// that is no number (`int[((i = from) & 7) + 1]`), or a `typeof`.
+fn code_in_type(ty: &Value) -> bool {
+    ["qualType", "desugaredQualType"]
+        .iter()
+        .filter_map(|form| ty.get(form).and_then(Value::as_str))
+        .any(|text| {
+            text.contains("typeof")
+                || text.split('[').skip(1).any(|size| {
+                    size.split(']')
+                        .next()
+                        .is_none_or(|size| !size.bytes().all(|b| b.is_ascii_digit()))
+                })
+        })
+}
+
 /// The variable a loop condition counts down by one a turn until zero:
 /// `n--`, `n-- > 0`, `n-- != 0`, and in a `do` loop also `--n` (a
 /// `while (--n)` loop turns n - 1 times).
@@ -1074,9 +1127,9 @@ impl<'a> Uses<'a> {
             }
             "WhileStmt" | "DoStmt" | "ForStmt" => self.loop_stmt(n, children),
             "CompoundStmt" => {
-                for pair in children.windows(2) {
-                    if matches!(clang::kind(&pair[1]), "WhileStmt" | "DoStmt" | "ForStmt") {
-                        self.before.push((&pair[1], &pair[0]));
+                for (k, child) in children.iter().enumerate().skip(1) {
+                    if matches!(clang::kind(child), "WhileStmt" | "DoStmt" | "ForStmt") {
+                        self.before.push((child, &children[..k]));
                     }
                 }
             }
@@ -1547,25 +1600,27 @@ impl<'a> Uses<'a> {
         }
     }
 
-    /// Whether the statement right before a loop starts its index at zero
-    /// or above, whatever the body does to the index elsewhere (`i--`
-    /// after the loop): the loop is a statement of a block, the one
-    /// before it in that block gives the index an integer literal
-    /// ([`Start::Literal`]), and the index is a parameter or a local the
+    /// Whether the statement before a loop starts its index at zero or
+    /// above, whatever the body does to the index elsewhere (`i--` after
+    /// the loop): the loop is a statement of a block, the one before it in
+    /// that block gives the index an integer literal ([`Start::Literal`]),
+    /// nothing but declarations that leave the index alone between the two
+    /// ([`only_declares`]), and the index is a parameter or a local the
     /// body declares, `int` or wider ([`wide`]), its address never taken
     /// but to be read ([`Uses::open_to_stores`]).
     /// An unsigned value is no start here, though a `for` start and the
     /// whole body ([`Uses::starts_at_or_above`]) take one: it may be a
     /// negative made large (`base + from` for an `int from`, an unsigned
     /// local, a function's result), and this rule brings back functions
-    /// those two leave out. Control comes to the
-    /// loop's start from that statement only: a label or a `case` on the
-    /// loop makes it no statement of the block, a jump into its body
-    /// gives no evidence at all ([`Uses::loop_stmt`]), and an outer loop
-    /// coming round passes the statement again. Between the two, and in
-    /// the loop beyond what its body shows, nothing changes a variable no
-    /// pointer reaches. One pass over the loops; each answer is a lookup
-    /// and one statement read.
+    /// those two leave out. Control comes to the loop's start from that
+    /// statement only: a label or a `case` makes the loop, or the
+    /// declaration it is on, no such statement of the block, a jump into
+    /// the loop's body gives no evidence at all ([`Uses::loop_stmt`]), and
+    /// an outer loop coming round passes the statement again. Between the
+    /// two, and in the loop beyond what its body shows, nothing changes a
+    /// variable no pointer reaches. One pass over the loops; each answer
+    /// is a lookup and the declarations right before the loop, which no
+    /// other loop reads, with the one statement before them.
     fn started_before(&self, params: &[Param<'a>]) -> impl Fn(&Index<'a>, &'a Value) -> bool {
         let own: BTreeSet<&str> = self
             .declared
@@ -1574,7 +1629,7 @@ impl<'a> Uses<'a> {
             .chain(params.iter().map(|p| p.id))
             .collect();
         let addressed: BTreeSet<&str> = self.open_to_stores().into_iter().collect();
-        let before: BTreeMap<*const Value, &'a Value> = self
+        let before: BTreeMap<*const Value, &'a [Value]> = self
             .before
             .iter()
             .map(|(l, s)| (std::ptr::from_ref::<Value>(l), *s))
@@ -1585,6 +1640,7 @@ impl<'a> Uses<'a> {
                 && !addressed.contains(index.var)
                 && before
                     .get(&std::ptr::from_ref::<Value>(at))
+                    .and_then(|earlier| earlier.iter().rev().find(|s| !only_declares(s, index.var)))
                     .is_some_and(|s| start_in(s, index.var) == Start::Literal)
         }
     }
