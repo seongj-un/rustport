@@ -11,7 +11,9 @@
 //! 2. `cargo check` of the core with the bind crate. Compiler errors go
 //!    back to the model by function, a few times each.
 //! 3. `compare --partial`, as the command runs it. What it reports goes
-//!    back to the model, a few rounds.
+//!    back to the model, a few rounds. When nothing differs or fails and
+//!    only something that was not compared is left, the loop ends
+//!    without a request: the cases decide what is compared.
 //!
 //! The model sees the functions' original, the core's outline and how the
 //! boundary calls it. It never sees or writes the bind crate or the
@@ -716,7 +718,20 @@ impl Verdict {
             && self.core_failures_none
             && self.all_compared
     }
+
+    /// Whether only something that was not compared is in the way: every
+    /// case gives what the original gives, no call differs and none
+    /// failed in the core. What is compared is decided by the cases and
+    /// the original program (the calls are the ones it makes), so no
+    /// answer of the model changes it.
+    fn only_uncompared(&self) -> bool {
+        self.cases_same && self.functions_same && self.core_failures_none && !self.all_compared
+    }
 }
+
+/// Why the loop ends without another request when only things that were
+/// not compared are left ([`Verdict::only_uncompared`]).
+const NOT_COMPARED: &str = "원본과 다르거나 core에서 실패한 것은 없고 대조되지 않은 것만 남았습니다. 무엇이 대조되는지는 케이스와 원본 프로그램이 정하므로 모델에 다시 묻지 않았습니다";
 
 /// `a, b, c` of the first names, and how many more.
 fn some_names(names: &[String]) -> String {
@@ -1074,27 +1089,41 @@ pub fn findings(report: &Value) -> String {
             }
         }
     }
-    for (key, what) in [
-        (
-            "unchecked_functions",
-            "Functions never compared on a call (no case reached them with values the core takes)",
-        ),
-        (
-            "unrecorded_cases",
-            "Cases whose calls could not be recorded",
-        ),
-    ] {
-        let names: Vec<&str> = report[key]
-            .as_array()
-            .map_or(&[][..], Vec::as_slice)
-            .iter()
-            .filter_map(Value::as_str)
-            .collect();
-        if !names.is_empty() {
-            let _ = writeln!(out, "{what}: {}", names.join(", "));
+    // What was not compared. A function no call of which was recorded has
+    // no entry above, or one with no call; of one that has calls, the
+    // counts above say what became of them.
+    let unchecked = listed(report, "unchecked_functions");
+    if !unchecked.is_empty() {
+        out.push_str("Functions no call of which was compared:\n");
+        for id in unchecked {
+            let calls = report["functions"][id]["calls"].as_u64().unwrap_or(0);
+            let why = if calls == 0 {
+                "no call of it was recorded in any case (changing its code cannot alter that)"
+            } else {
+                "no call of it could be compared (its counts are above)"
+            };
+            let _ = writeln!(out, "- `{id}`: {why}");
         }
     }
+    let unrecorded = listed(report, "unrecorded_cases");
+    if !unrecorded.is_empty() {
+        let _ = writeln!(
+            out,
+            "Cases whose calls could not be recorded: {}",
+            unrecorded.join(", ")
+        );
+    }
     out
+}
+
+/// The strings of the array `key` of `report`.
+fn listed<'a>(report: &'a Value, key: &str) -> Vec<&'a str> {
+    report[key]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice)
+        .iter()
+        .filter_map(Value::as_str)
+        .collect()
 }
 
 /// Whether `c` can be part of a file or folder name in a path.
@@ -1423,6 +1452,14 @@ fn drive(
                 outcome.accepted = true;
                 outcome.verdict = Some(v);
                 outcome.report = Some(value);
+                return Ok(());
+            }
+            // Nothing the model wrote differs or failed. What is left (a
+            // chosen function no call of which was compared, a case whose
+            // calls were not recorded) is not the core's doing: no
+            // request is spent on it.
+            if v.only_uncompared() {
+                outcome.ended = Some(NOT_COMPARED.to_string());
                 return Ok(());
             }
             loop {
@@ -2097,6 +2134,8 @@ mod tests {
             json!([{"args": [1, 2], "expected": 3, "linked": 4}]);
         report["functions"]["m.py:f"]["core_failed_shown"] =
             json!([{"args": [9], "expected": 1, "rust": null, "kinds": ["panic"]}]);
+        report["functions"]["m.py:g"] =
+            json!({"calls": 2, "same": 0, "different": 0, "core_failed": 0, "unusable": 2});
         report["unchecked_functions"] = json!(["m.py:g"]);
         assert_eq!(
             findings(&report),
@@ -2114,10 +2153,115 @@ Functions, each call compared with the original (`expected` is what the original
     {\"args\":[1,2],\"expected\":3,\"linked\":4}
   calls that failed in the core:
     {\"args\":[9],\"expected\":1,\"rust\":null,\"kinds\":[\"panic\"]}
-- `m.py:g`: calls 1, same 1, different 0, core_failed 0
-Functions never compared on a call (no case reached them with values the core takes): m.py:g
+- `m.py:g`: calls 2, same 0, different 0, core_failed 0, unusable 2
+Functions no call of which was compared:
+- `m.py:g`: no call of it could be compared (its counts are above)
 "
         );
+    }
+
+    /// A report as `compare --partial` writes it when it compared no call
+    /// of chosen functions, which fails the comparison: `m.py:g` was
+    /// called and every call was one it cannot compare, `m.py:h` has an
+    /// entry and no call, `m.py:k` no entry. `unchecked_reasons` is what
+    /// PR #140 adds for the person who reads the report.
+    fn none_compared() -> Value {
+        let mut report = clean();
+        report["functions"]["m.py:g"] = json!({
+            "calls": 3, "compared": 0, "same": 0, "different": 0, "core_failed": 0,
+            "args_changed": 0, "unusable": 3, "original_differs": 2, "fallbacks": {},
+        });
+        report["functions"]["m.py:h"] =
+            json!({"calls": 0, "same": 0, "different": 0, "core_failed": 0});
+        report["unchecked_functions"] = json!(["m.py:g", "m.py:h", "m.py:k"]);
+        report["unchecked_reasons"] = json!({
+            "m.py:g": "모든 호출이 비교할 수 없는 것입니다: 인자나 결과를 기록할 수 없는 호출 1개, 케이스 밖에서 원본이 다르게 답하는 호출 2개",
+            "m.py:h": "기록된 호출이 없습니다(그 함수를 부르는 케이스를 더해 주세요)",
+            "m.py:k": "기록된 호출이 없습니다(그 함수를 부르는 케이스를 더해 주세요)",
+        });
+        report
+    }
+
+    #[test]
+    fn a_function_no_call_of_which_was_compared_is_not_accepted() {
+        let chosen: Vec<String> = ["m.py:f", "m.py:g", "m.py:h", "m.py:k"]
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        let v = verdict(&none_compared().to_string(), false, &chosen);
+        assert!(!v.accepted());
+        assert!(!v.compare_passed && !v.all_compared);
+        assert!(v.cases_same && v.functions_same && v.core_failures_none);
+        assert_eq!(
+            v.reasons,
+            [
+                "compare --partial이 통과하지 않았습니다",
+                "대조되지 않은 함수 3개: m.py:g, m.py:h, m.py:k",
+                "고른 함수가 비교 보고서에 없습니다: m.py:k",
+            ]
+        );
+        assert_eq!(v.distance, (0, 0, 4));
+        assert!(v.only_uncompared());
+    }
+
+    #[test]
+    fn only_what_was_not_compared_is_left_when_nothing_differs_or_failed() {
+        // A function not compared, a case not recorded, a chosen function
+        // the report does not hold: each alone is such a state, whatever
+        // the command returned.
+        let mut unchecked = clean();
+        unchecked["unchecked_functions"] = json!(["m.py:g"]);
+        let mut unrecorded = clean();
+        unrecorded["unrecorded_cases"] = json!(["a"]);
+        let mut missing = clean();
+        missing["functions"]
+            .as_object_mut()
+            .unwrap()
+            .remove("m.py:g");
+        for report in [&unchecked, &unrecorded, &missing] {
+            assert!(read(report, false).only_uncompared(), "{report}");
+            assert!(read(report, true).only_uncompared(), "{report}");
+        }
+        // With a case, a call or a core failure in the way as well, there
+        // is something an answer can change.
+        let mut case = unchecked.clone();
+        case["cases"][1]["status"] = json!("fail");
+        case["passed"] = json!(1);
+        let mut call = unchecked.clone();
+        call["functions"]["m.py:f"]["different"] = json!(1);
+        let mut failure = unchecked.clone();
+        failure["functions"]["m.py:f"]["core_failed"] = json!(1);
+        for report in [&case, &call, &failure] {
+            let v = read(report, false);
+            assert!(!v.all_compared && !v.only_uncompared(), "{report}");
+        }
+        // Everything compared: accepted, or refused by the command alone.
+        assert!(!read(&clean(), true).only_uncompared());
+        assert!(!read(&clean(), false).only_uncompared());
+    }
+
+    #[test]
+    fn the_findings_say_what_became_of_the_calls_of_a_function_not_compared() {
+        let mut report = none_compared();
+        report["unrecorded_cases"] = json!(["b"]);
+        let text = findings(&report);
+        assert!(
+            text.ends_with(
+                "\
+- `m.py:g`: calls 3, same 0, different 0, core_failed 0, args_changed 0, unusable 3, original_differs 2
+- `m.py:h`: calls 0, same 0, different 0, core_failed 0
+Functions no call of which was compared:
+- `m.py:g`: no call of it could be compared (its counts are above)
+- `m.py:h`: no call of it was recorded in any case (changing its code cannot alter that)
+- `m.py:k`: no call of it was recorded in any case (changing its code cannot alter that)
+Cases whose calls could not be recorded: b
+"
+            ),
+            "{text}"
+        );
+        // What the report says to the person is not copied into a prompt.
+        assert!(!text.contains("케이스를 더해"), "{text}");
+        assert!(!text.contains("unchecked_reasons"), "{text}");
     }
 
     #[test]

@@ -734,6 +734,78 @@ fn a_core_the_comparison_does_not_pass_is_not_accepted() {
     assert!(run.out.join("rustport-partial-report.json").is_file());
 }
 
+/// A chosen function no case calls. The copy keeps only the case with no
+/// names, which reaches `near_pairs` and `group_pairs` and never
+/// `edit_distance`: the case passes and no call differs, but no call of
+/// `edit_distance` was compared, so the result is not accepted. Which
+/// calls the cases make is not the core's doing, so the model is not
+/// asked again: one request, and the filled core stays with the
+/// comparison's report.
+#[test]
+fn a_chosen_function_no_case_calls_is_not_accepted_and_not_asked_again() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("dupfind");
+    copy_sample("samples/python/dupfind", &project);
+    for entry in fs::read_dir(project.join("cases")).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_name() != "empty-file" {
+            fs::remove_dir_all(entry.path()).unwrap();
+        }
+    }
+    let run = fill(
+        &project,
+        &dir.path().join("out"),
+        vec![Ok(block(&dupfind_answer()))],
+        DEFAULT_LIMITS,
+        None,
+    );
+    assert!(!run.accepted(), "{}", run.report());
+    // No feedback request went out (the script has no second answer).
+    assert_eq!(run.requests.len(), 1, "{}", run.report());
+    assert_eq!(run.purposes(), ["fill"]);
+    let compared = run.json("rustport-partial-report.json");
+    assert_eq!(compared["cases"].as_array().unwrap().len(), 1);
+    assert_eq!(compared["passed"], 1, "{compared}");
+    assert_eq!(
+        compared["unchecked_functions"],
+        serde_json::json!(["textcore.py:edit_distance"])
+    );
+    let report = run.report();
+    assert_eq!(report["accepted"], false);
+    assert_eq!(report["llm"]["calls"], 1);
+    for (condition, holds) in [
+        ("compare_passed", false),
+        ("cases_same", true),
+        ("functions_same", true),
+        ("core_failures_none", true),
+        ("all_compared", false),
+    ] {
+        assert_eq!(report["conditions"][condition], holds, "{condition}");
+    }
+    let reasons: Vec<&str> = report["reasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r.as_str().unwrap())
+        .collect();
+    assert_eq!(
+        reasons[0],
+        "원본과 다르거나 core에서 실패한 것은 없고 대조되지 않은 것만 남았습니다. 무엇이 대조되는지는 케이스와 원본 프로그램이 정하므로 모델에 다시 묻지 않았습니다"
+    );
+    assert_eq!(reasons[1], "compare --partial이 통과하지 않았습니다");
+    assert!(
+        reasons.contains(&"대조되지 않은 함수 1개: textcore.py:edit_distance"),
+        "{reasons:?}"
+    );
+    // The filled core stays: nothing in it was found wrong.
+    let core = run.core();
+    assert!(
+        core.contains("let cost = if ca == cb { 0 } else { 1 };") && !core.contains("todo!()"),
+        "{core}"
+    );
+}
+
 /// The model's limits: the call cap is counted before a request is sent,
 /// a rate limit stops the run at once, and a replay folder without the
 /// answer stops it with the request kept. No body is written.
