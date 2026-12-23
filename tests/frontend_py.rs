@@ -3115,6 +3115,155 @@ Account.rename("b")
     );
 }
 
+/// Issue #182: `from state import total` copies a module variable, and
+/// `global total` in a function (or `state.seen = 5` in another module)
+/// does not change the copy, while the rules keep one value: such an
+/// import at the top of a module stops. An import in a function reads the
+/// value of that time, and a list changed in place is one list.
+#[test]
+fn module_variables_copied_by_an_import_and_set_later_stop() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("state.py"),
+        r#"total = 0
+names: list[str] = []
+seen = 0
+fixed = 1
+
+
+def add(n: int) -> None:
+    global total
+    total += n
+    names.append(str(n))
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("main.py"),
+        r#"import state
+from state import add, fixed, names, total
+from state import seen as shown
+
+add(2)
+state.seen = 5
+print(total, state.total, names, fixed, shown)
+
+
+def late() -> int:
+    from state import total
+    return total
+
+
+print(late())
+"#,
+    )
+    .unwrap();
+    let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+    let stops: Vec<(&str, u32, &str)> = program
+        .unsupported
+        .iter()
+        .map(|u| (u.file.as_str(), u.line, u.construct.as_str()))
+        .collect();
+    // `import *` copies every public name.
+    fs::write(dir.path().join("star.py"), "from state import *\n").unwrap();
+    let star = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+    let why = rustport::ir::MODULE_VARIABLE_COPIED;
+    assert!(
+        star.unsupported
+            .iter()
+            .any(|u| u.file == "star.py" && u.construct == format!("{why} (seen, total)")),
+        "{:?}",
+        star.unsupported
+    );
+    assert_eq!(
+        stops,
+        [
+            ("main.py", 2, &*format!("{why} (total)")),
+            ("main.py", 3, &*format!("{why} (seen)")),
+        ]
+    );
+    let changed: Vec<&str> = program
+        .modules
+        .iter()
+        .flat_map(|m| &m.items)
+        .filter_map(|item| match item {
+            Item::Const(c) if c.mutated => Some(c.name.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(changed, ["total", "names", "seen"]);
+}
+
+/// Issue #182: the rules write the state of a changed module variable
+/// with the type of its first value. One that code gives another type (a
+/// float added to `0`, `None` for a text, `/` of an int) has none of its
+/// own: the model writes the function of the first value, whose type the
+/// state takes. A local of the same name is not the variable.
+#[test]
+fn module_variables_given_another_type_have_none_of_their_own() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.py"),
+        r#"import sys
+
+total = 0
+count = 0
+name = ""
+flag = False
+label = "a"
+size = 1
+rate = 1
+
+
+def add(price: float, n: int) -> None:
+    global total, count, name, flag, label, size
+    total += price
+    count = count + n
+    name = None
+    flag = not flag
+    label = label + str(n)
+    size = size / 2
+
+
+def local(price: float) -> float:
+    count = price
+    return count
+
+
+rate = rate + len(sys.argv)
+"#,
+    )
+    .unwrap();
+    let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+    let types: Vec<(&str, &Type)> = program.modules[0]
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Const(c) if c.mutated => Some((c.name.as_str(), &c.ty)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        types,
+        [
+            ("total", &Type::Unknown),
+            ("count", &Type::Int),
+            ("name", &Type::Unknown),
+            ("flag", &Type::Boolean),
+            ("label", &Type::String),
+            ("size", &Type::Unknown),
+            ("rate", &Type::Int),
+        ]
+    );
+    let skeleton = rustport::skeleton::generate(&program, "kinds");
+    let by_rules = |name: &str| {
+        let slot = skeleton.slots.iter().find(|s| s.ts_name == name).unwrap();
+        (slot.signature.is_some(), slot.rule_body.is_some())
+    };
+    assert_eq!(by_rules("count"), (true, true));
+    assert_eq!(by_rules("total"), (false, false));
+}
+
 /// Issue #59: a parameter of a module function every call of which (all
 /// in the module) passes a fixed pattern is fixed, and so is a str method
 /// (`replace`, `upper`, `join`, `format`, `%`) on fixed texts; the

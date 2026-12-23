@@ -1803,7 +1803,8 @@ fn constants_the_program_changes_stop_before_any_model_call() {
 /// folder: the first call is refused): numbers given out by a class
 /// attribute, a compiled pattern with a `$`, a counter in a module
 /// variable. Each with one thing more that the rules cannot see through
-/// stops as before: a subclass, a group in a repeat.
+/// stops as before: a subclass, a group in a repeat, a copy of the
+/// variable in another module.
 #[test]
 fn counters_and_compiled_patterns_reach_the_model() {
     let _serial = serial();
@@ -1832,6 +1833,17 @@ fn counters_and_compiled_patterns_reach_the_model() {
                 ("state.py", state),
             ],
             None,
+        ),
+        (
+            "copied by an import",
+            vec![
+                (
+                    "main.py",
+                    "from state import add, total\n\nprint(add(2), total)\n",
+                ),
+                ("state.py", state),
+            ],
+            Some("constants_changed"),
         ),
     ] {
         let dir = tempfile::tempdir().unwrap();

@@ -840,6 +840,12 @@ pub const MODULE_USED_AS_VALUE: &str = "project module used as a value";
 /// The same for Python's `globals()["MODE"] = 5`.
 pub const MODULE_GLOBAL_SET: &str = "module global set through globals()";
 
+/// The same for a Python name another module imports (`from state import
+/// total`, a copy) and code sets later (`global total` in a function of
+/// state.py, `state.total = 5`): the rules' state is one value for both
+/// (issue #182).
+pub const MODULE_VARIABLE_COPIED: &str = "module variable imported by name and set later";
+
 /// The `construct` of an [`Unsupported`] entry for a TypeScript call whose
 /// result depends on ICU's locale or Unicode data (`locale or Unicode data
 /// function outside the v1 range (localeCompare)`, issue #51) in code the

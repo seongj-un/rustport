@@ -2712,6 +2712,7 @@ class Extractor:
         store it knows as state and marks the others."""
         program = self.program
         self.class_sets = []
+        self.set_outside = []
         by_module = program.by_module
         packages = set()
         for name in by_module:
@@ -3078,6 +3079,9 @@ class Extractor:
                         if file:
                             program.rebound_outside.setdefault(file, set()).add(part)
                             found.append((file, part))
+                            # `app.settings.X = 1` sets the last name only.
+                            if i == len(parts) - 1:
+                                self.set_outside.append((file, part))
                 elif (isinstance(node, (ast.Name, ast.Attribute)) and isinstance(node.ctx, ast.Load)
                         and id(node) not in bases):
                     found_chain = chain(node)
@@ -3386,6 +3390,69 @@ class Extractor:
                     if a.arg == value.id and isinstance(a.annotation, ast.Name):
                         return {"int": "int", "float": "float", "str": "string", "bool": "boolean"}.get(a.annotation.id)
         return None
+
+    def loosen_globals(self):
+        """Issue #182: a module variable's first value gives its type
+        (`total = 0` is an int), and the rules write its state with it. One
+        that code plainly gives another type (`global total; total +=
+        price` with `price: float`, `name = None` after `name = ""`) has no
+        type of its own: the model then writes the function that gives the
+        first value, and the state takes the type of that."""
+        program = self.program
+        for rel in program.files:
+            changed = {}
+            for node in ast.walk(program.trees[rel]):
+                if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store) and program.module_bindings(rel).get(node.id, 0) > 1:
+                    changed.setdefault(node.id, []).append(node)
+            for name, nodes in changed.items():
+                item = program.consts.get((rel, name))
+                if item is None or item["literal"] is None or item["ty"].get("kind") not in ("int", "float", "string", "boolean"):
+                    continue
+                own = item["ty"]["kind"]
+                for node in nodes:
+                    stmt = program.parents(rel).get(id(node))
+                    if (not isinstance(stmt, (ast.Assign, ast.AugAssign)) or node is stmt.value
+                            or not program.global_at(rel, node, name)):
+                        continue
+                    given = self.simple_kind(
+                        rel, stmt.value, lambda e: isinstance(e, ast.Name) and e.id == name and program.global_at(rel, e, name), own)
+                    if isinstance(stmt, ast.AugAssign):
+                        given = binary_kind(stmt.op, own, given)
+                    if given is not None and given != own:
+                        item["ty"] = dict(UNKNOWN)
+
+    def mark_copied_globals(self):
+        """Issue #182: `from state import total` at the top of a module
+        copies the value `total` has when the import runs. A function of
+        state.py that sets it later (`global total`), or another module
+        that does (`state.total = 5`, `set_outside`), does not change the copy,
+        while the rules keep one value for both: such an import stops the
+        conversion. A name only changed in place (`total.append(1)`) is one
+        object on both sides and passes."""
+        program = self.program
+        later = {}
+        for rel, name in self.set_outside:
+            later.setdefault(rel, set()).add(name)
+        for rel in program.files:
+            stack = list(program.tables[rel].get_children())
+            while stack:
+                table = stack.pop()
+                if table.get_type() == "function":
+                    later.setdefault(rel, set()).update(
+                        each.get_name() for each in table.get_symbols() if each.is_declared_global() and each.is_assigned())
+                stack.extend(table.get_children())
+        for rel in program.files:
+            for node in ast.walk(program.trees[rel]):
+                if not isinstance(node, ast.ImportFrom):
+                    continue
+                source = program.resolve_module(node.module, rel, node.level)
+                names = later.get(source, set())
+                if any(a.name == "*" for a in node.names):
+                    copied = sorted(name for name in names if not name.startswith("_"))
+                else:
+                    copied = [a.name for a in node.names if a.name in names]
+                if copied and not any(isinstance(each, (ast.FunctionDef, ast.AsyncFunctionDef)) for each, _, _ in program.around(rel, node)):
+                    program.mark_unsupported(rel, node, f"module variable imported by name and set later ({', '.join(copied)})")
 
     def mark_outside_rebinds(self, found):
         """A constant another module rebinds is not a `const` (the rules
@@ -5123,6 +5190,8 @@ def main(argv):
     modules = [extractor.module(rel, scopes[rel]) for rel in program.files]
     extractor.mark_outside_rebinds(rebinds)
     extractor.class_states(scopes)
+    extractor.mark_copied_globals()
+    extractor.loosen_globals()
     # A pattern of a class body is a static of the module (issue #182).
     for pattern in program.patterns.values():
         if "class" in pattern:
