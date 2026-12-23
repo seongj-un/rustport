@@ -1,0 +1,448 @@
+//! Types that hold themselves (issue #154): trees and linked lists. In the
+//! source languages a value holds another by reference, so `interface Tree {
+//! left: Tree | null }` is a type like any other; in Rust a struct that
+//! holds itself by value has no size (E0072), and one such type failed the
+//! whole crate.
+//!
+//! - A struct or an enum on a circle of types that hold each other by value
+//!   gets a `Box` around every field that leads to a type of its own circle
+//!   ([`Types::close_circles`]). Every such field, not the fewest that
+//!   would do: which ones do depends on where the walk begins, so a type
+//!   added elsewhere in the program would move the `Box` to another field.
+//!
+//! `Vec`, maps, sets and `Rc` keep what they hold on the heap: a circle
+//! through one has a size and stays as it is. Everything here is one or a
+//! few walks over what the types name, and none goes down the stack per
+//! type.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use super::{Decl, DeclBody, FieldCode, RTy, Types};
+
+/// The circle of every node of a graph, as a number two nodes share when
+/// each leads to the other (Tarjan's strongly connected components, with a
+/// list for the stack).
+fn circles(edges: &[Vec<usize>]) -> Vec<usize> {
+    const NOT_YET: usize = usize::MAX;
+    let mut reached = vec![NOT_YET; edges.len()];
+    let mut earliest = vec![NOT_YET; edges.len()];
+    let mut circle = vec![NOT_YET; edges.len()];
+    let mut open = Vec::new();
+    let (mut time, mut count) = (0, 0);
+    for start in 0..edges.len() {
+        if reached[start] != NOT_YET {
+            continue;
+        }
+        let mut way = vec![(start, 0)];
+        while let Some((node, edge)) = way.last_mut() {
+            let node = *node;
+            if reached[node] == NOT_YET {
+                (reached[node], earliest[node]) = (time, time);
+                time += 1;
+                open.push(node);
+            }
+            if let Some(&to) = edges[node].get(*edge) {
+                *edge += 1;
+                if reached[to] == NOT_YET {
+                    way.push((to, 0));
+                } else if circle[to] == NOT_YET {
+                    earliest[node] = earliest[node].min(reached[to]);
+                }
+                continue;
+            }
+            way.pop();
+            if let Some((before, _)) = way.last() {
+                earliest[*before] = earliest[*before].min(earliest[node]);
+            }
+            if earliest[node] == reached[node] {
+                while let Some(member) = open.pop() {
+                    circle[member] = count;
+                    if member == node {
+                        break;
+                    }
+                }
+                count += 1;
+            }
+        }
+    }
+    circle
+}
+
+impl Decl {
+    /// The types it holds, in the order [`Decl::held_mut`] gives them.
+    fn held(&self) -> Vec<&RTy> {
+        match &self.body {
+            DeclBody::Text(_) => Vec::new(),
+            DeclBody::Alias(ty) => vec![ty],
+            DeclBody::Struct { fields, .. } => fields.iter().map(|f| &f.ty).collect(),
+            DeclBody::Tagged { variants, .. } => variants
+                .iter()
+                .flat_map(|(_, _, fields)| fields.iter().map(|f| &f.ty))
+                .collect(),
+        }
+    }
+
+    /// The fields that can take a `Box`, by the name a note shows
+    /// (`Node.left`, `Expr::Add.left`). An alias has none: every circle has
+    /// a struct or an enum too.
+    fn held_mut(&mut self) -> Vec<(String, &mut RTy)> {
+        fn named<'f>(owner: &str, fields: &'f mut [FieldCode]) -> Vec<(String, &'f mut RTy)> {
+            fields
+                .iter_mut()
+                .map(|f| (format!("{owner}.{}", f.rust_name), &mut f.ty))
+                .collect()
+        }
+        let name = &self.name;
+        match &mut self.body {
+            DeclBody::Text(_) | DeclBody::Alias(_) => Vec::new(),
+            DeclBody::Struct { fields, .. } => named(name, fields),
+            DeclBody::Tagged { variants, .. } => variants
+                .iter_mut()
+                .flat_map(|(variant, _, fields)| named(&format!("{name}::{variant}"), fields))
+                .collect(),
+        }
+    }
+}
+
+/// `T` as `Box<T>`, `Option<T>` as `Option<Box<T>>`: an `Option` stays the
+/// outermost, as the field's JSON and its default ask for.
+fn boxed(ty: &mut RTy) {
+    if let RTy::Option(inner, _) = ty {
+        return boxed(inner);
+    }
+    let held = std::mem::replace(ty, RTy::Unit);
+    *ty = RTy::Boxed(Box::new(held));
+}
+
+/// Every declaration of the program with a number, and what they hold.
+/// `Exception` (`src/thrown.rs`), which holds every error class, is the
+/// number after the last.
+struct Held<'d> {
+    decls: Vec<(&'d str, &'d Decl)>,
+    /// By (Rust module, Rust name).
+    numbers: BTreeMap<(&'d str, &'d str), usize>,
+    /// Per declaration, whether a value of it holds one of each type
+    /// parameter by value: `struct Pair<A, B> { a: A, b: Vec<B> }` is
+    /// `[true, false]`.
+    by_value: Vec<Vec<bool>>,
+}
+
+impl<'d> Held<'d> {
+    fn new(decls: &'d BTreeMap<String, Vec<Decl>>) -> Held<'d> {
+        let decls: Vec<(&str, &Decl)> = decls
+            .iter()
+            .flat_map(|(module, all)| all.iter().map(|decl| (module.as_str(), decl)))
+            .collect();
+        let numbers = decls
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, decl))| !decl.name.is_empty())
+            .map(|(i, (module, decl))| ((*module, decl.name.as_str()), i))
+            .collect();
+        let by_value = decls
+            .iter()
+            .map(|(_, decl)| vec![false; decl.type_params.len()])
+            .collect();
+        let mut held = Held {
+            decls,
+            numbers,
+            by_value,
+        };
+        // A type is declared after the types it names, except on a circle:
+        // the first round finds all but those, the last finds nothing.
+        while held.find_by_value() {}
+        held
+    }
+
+    /// One round over the generic declarations; whether it found more.
+    fn find_by_value(&mut self) -> bool {
+        let mut more = false;
+        for (i, (module, decl)) in self.decls.iter().enumerate() {
+            if decl.type_params.is_empty() {
+                continue;
+            }
+            let mut params = Vec::new();
+            for ty in decl.held() {
+                self.inside(ty, module, &mut Vec::new(), &mut params);
+            }
+            let found: Vec<bool> = (decl.type_params.iter())
+                .map(|p| params.contains(&p.as_str()))
+                .collect();
+            if found != self.by_value[i] {
+                self.by_value[i] = found;
+                more = true;
+            }
+        }
+        more
+    }
+
+    /// The number of the type `path` names in the code of `module`.
+    fn number(&self, path: &str, module: &str) -> Option<usize> {
+        let name = path.split('<').next().unwrap_or(path);
+        let key = match name
+            .strip_prefix("crate::")
+            .and_then(|n| n.split_once("::"))
+        {
+            Some((module, name)) => (module, name),
+            None => (module, name),
+        };
+        self.numbers.get(&key).copied()
+    }
+
+    /// The declarations and the type parameters a value of `ty`, in the
+    /// code of `module`, holds by value.
+    fn inside<'t>(
+        &self,
+        ty: &'t RTy,
+        module: &str,
+        types: &mut Vec<usize>,
+        params: &mut Vec<&'t str>,
+    ) {
+        match ty {
+            RTy::Option(t, _) => self.inside(t, module, types, params),
+            RTy::Tuple(ts) => {
+                for t in ts {
+                    self.inside(t, module, types, params);
+                }
+            }
+            RTy::Param(name) => params.push(name),
+            RTy::Exception => types.push(self.decls.len()),
+            RTy::Named { path, args, .. } => {
+                if let Some(number) = self.number(path, module) {
+                    types.push(number);
+                    for (arg, by_value) in args.iter().zip(&self.by_value[number]) {
+                        if *by_value {
+                            self.inside(arg, module, types, params);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The declarations `ty` names, wherever it holds them.
+    fn anywhere(&self, ty: &RTy, module: &str, types: &mut Vec<usize>) {
+        match ty {
+            RTy::Vec(t) | RTy::Set(t) | RTy::Option(t, _) => self.anywhere(t, module, types),
+            RTy::Map(k, v) | RTy::Counter(k, v) => {
+                self.anywhere(k, module, types);
+                self.anywhere(v, module, types);
+            }
+            RTy::Tuple(ts) => {
+                for t in ts {
+                    self.anywhere(t, module, types);
+                }
+            }
+            RTy::Named { path, args, .. } => {
+                types.extend(self.number(path, module));
+                for arg in args {
+                    self.anywhere(arg, module, types);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The declarations that said they can derive `Debug`, `PartialEq` and
+    /// `Serialize` and cannot: they hold one that cannot, which was still
+    /// being declared when they asked it.
+    fn not_plain(&self) -> Vec<usize> {
+        let mut users = vec![Vec::new(); self.decls.len()];
+        for (i, (module, decl)) in self.decls.iter().enumerate() {
+            let mut types = Vec::new();
+            for ty in decl.held() {
+                self.anywhere(ty, module, &mut types);
+            }
+            for held in types {
+                users[held].push(i);
+            }
+        }
+        let mut plain: Vec<bool> = self.decls.iter().map(|(_, d)| d.plain).collect();
+        let mut open: Vec<usize> = (0..plain.len()).filter(|i| !plain[*i]).collect();
+        let mut found = Vec::new();
+        while let Some(held) = open.pop() {
+            for &user in &users[held] {
+                if std::mem::replace(&mut plain[user], false) {
+                    found.push(user);
+                    open.push(user);
+                }
+            }
+        }
+        found
+    }
+
+    /// Per declaration with a field to put in a `Box`: its number, its
+    /// circle and, for each of its [`Decl::held`] types, whether it is
+    /// one. `errors`: the numbers of the error classes, which `Exception`
+    /// holds.
+    fn to_box(&self, errors: Vec<usize>) -> BTreeMap<usize, (usize, Vec<bool>)> {
+        let held: Vec<Vec<Vec<usize>>> = self
+            .decls
+            .iter()
+            .map(|(module, decl)| {
+                (decl.held().into_iter())
+                    .map(|ty| {
+                        let mut types = Vec::new();
+                        self.inside(ty, module, &mut types, &mut Vec::new());
+                        types
+                    })
+                    .collect()
+            })
+            .collect();
+        let mut edges: Vec<Vec<usize>> = held.iter().map(|fields| fields.concat()).collect();
+        edges.push(errors);
+        let circle = circles(&edges);
+        held.iter()
+            .enumerate()
+            .map(|(i, fields)| {
+                let own = (fields.iter())
+                    .map(|types| types.iter().any(|t| circle[*t] == circle[i]))
+                    .collect::<Vec<bool>>();
+                (i, (circle[i], own))
+            })
+            .filter(|(_, (_, own))| own.contains(&true))
+            .collect()
+    }
+}
+
+impl Types<'_> {
+    /// What only shows once every type is declared: puts a `Box` around
+    /// the fields that lead back to their own type by value, and takes the
+    /// derives from the types that hold one without them on a circle.
+    pub(super) fn close_circles(&mut self) {
+        let mut decls = std::mem::take(&mut self.decls);
+        let held = Held::new(&decls);
+        let errors = self
+            .error_classes
+            .iter()
+            .filter_map(|(module, name)| held.number(name, module))
+            .collect();
+        let mut to_box = held.to_box(errors);
+        let not_plain: BTreeSet<usize> = held.not_plain().into_iter().collect();
+        if to_box.is_empty() && not_plain.is_empty() {
+            self.decls = decls;
+            return;
+        }
+
+        let mut plain_lost = BTreeSet::new();
+        for i in &not_plain {
+            let (module, decl) = held.decls[*i];
+            plain_lost.insert((module.to_string(), decl.name.clone()));
+        }
+        // Per circle, in the order of its first declaration: the file, the
+        // name of that declaration and the fields.
+        let mut notes: Vec<(String, String, Vec<String>)> = Vec::new();
+        let mut note_of = BTreeMap::new();
+        let files: BTreeMap<&str, &str> = (self.modules.iter())
+            .map(|(file, module)| (module.as_str(), file.as_str()))
+            .collect();
+        let all = decls
+            .iter_mut()
+            .flat_map(|(module, all)| all.iter_mut().map(move |decl| (module, decl)));
+        for (i, (module, decl)) in all.enumerate() {
+            decl.plain &= !not_plain.contains(&i);
+            let Some((circle, fields)) = to_box.remove(&i) else {
+                continue;
+            };
+            let note = *note_of.entry(circle).or_insert_with(|| {
+                let file = files.get(module.as_str()).copied().unwrap_or(module);
+                notes.push((file.to_string(), decl.name.clone(), Vec::new()));
+                notes.len() - 1
+            });
+            // The constructors the rules write take the fields' types.
+            let class = (module.clone(), decl.name.clone());
+            if let Some(class) = self.class_fields.get_mut(&class) {
+                for ((_, ty, ..), own) in class.iter_mut().zip(&fields) {
+                    if *own {
+                        boxed(ty);
+                    }
+                }
+            }
+            for ((name, ty), own) in decl.held_mut().into_iter().zip(fields) {
+                if own {
+                    boxed(ty);
+                    notes[note].2.push(name);
+                }
+            }
+        }
+        self.decls = decls;
+        for (file, name, fields) in &notes {
+            self.boxed.push(circle_note(file, name, fields));
+        }
+        if !notes.is_empty() {
+            self.boxed.push(OWNED_NOTE.to_string());
+        }
+
+        let lost = |module: &str, ty: &mut RTy| {
+            if let RTy::Named { path, plain, .. } = ty {
+                let name = path.split('<').next().unwrap_or(path);
+                *plain &= !plain_lost.contains(&(module.to_string(), name.to_string()));
+            }
+        };
+        for declared in self.declared.values_mut() {
+            if let Some(Ok(ty)) = &mut declared.result {
+                lost(&declared.module, ty);
+            }
+        }
+        for ((module, _), ty) in &mut self.anon {
+            lost(module, ty);
+        }
+    }
+}
+
+/// What a `Box` changes, once after the notes on the circles: in the
+/// source languages two holders can share one node.
+pub(in crate::skeleton) const OWNED_NOTE: &str = "Box는 값을 소유합니다: 원본에서 두 곳이 함께 담는 노드는 Rust에서 저마다의 사본이 되므로, 한쪽을 바꾸면 다른 쪽에 보이지 않습니다";
+
+/// The note on a circle of types: the fields that got a `Box`.
+fn circle_note(file: &str, name: &str, fields: &[String]) -> String {
+    const SHOWN: usize = 6;
+    let mut shown = fields[..fields.len().min(SHOWN)].join(", ");
+    if fields.len() > SHOWN {
+        shown.push_str(&format!(" 외 {}개", fields.len() - SHOWN));
+    }
+    format!("{file}: {name}: 자기 자신을 담는 타입이라 Box로 담는 필드: {shown}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::circles;
+
+    /// The nodes of `edges` that share a circle, each circle once.
+    fn groups(edges: &[&[usize]]) -> Vec<Vec<usize>> {
+        let edges: Vec<Vec<usize>> = edges.iter().map(|e| e.to_vec()).collect();
+        let circle = circles(&edges);
+        let mut groups = vec![Vec::new(); circle.iter().max().map_or(0, |most| most + 1)];
+        for (node, circle) in circle.into_iter().enumerate() {
+            groups[circle].push(node);
+        }
+        groups.sort();
+        groups
+    }
+
+    #[test]
+    fn nodes_that_lead_to_each_other_share_a_circle() {
+        assert_eq!(groups(&[]), Vec::<Vec<usize>>::new());
+        assert_eq!(groups(&[&[0]]), [[0]]);
+        // One way only, and past a node that is done already.
+        assert_eq!(groups(&[&[1, 2], &[2], &[]]), [[0], [1], [2]]);
+        // Two circles joined one way, one of them of two ways round.
+        assert_eq!(
+            groups(&[&[1], &[2, 0], &[0, 3], &[4], &[3], &[0]]),
+            [vec![0, 1, 2], vec![3, 4], vec![5]]
+        );
+    }
+
+    /// A chain that closes at its far end, longer than a stack of calls:
+    /// this test's thread has 2 MiB.
+    #[test]
+    fn a_long_circle_stays_off_the_stack() {
+        let n = 200_000;
+        let mut edges: Vec<Vec<usize>> = (1..n).map(|i| vec![i]).collect();
+        edges.push(vec![1]);
+        let circle = circles(&edges);
+        assert!(circle[1..].iter().all(|c| *c == circle[1]));
+        assert_ne!(circle[0], circle[1]);
+    }
+}

@@ -564,8 +564,9 @@ fn case_fixes_stop_after_their_rounds() {
 
 /// Every TypeScript fixture, the frontend's and the skeleton's own (one per
 /// construct that once broke the skeleton: prelude names, number keys,
-/// Infinity and NaN fields, a generic class), written out with `todo!()`
-/// bodies, passes the confined `cargo check`.
+/// Infinity and NaN fields, a generic class, types that hold themselves,
+/// those in Python too), written out with `todo!()` bodies, passes the
+/// confined `cargo check`.
 #[test]
 fn every_fixture_skeleton_passes_cargo_check() {
     let _serial = serial();
@@ -700,6 +701,27 @@ fn every_fixture_skeleton_passes_cargo_check() {
     );
     let main = fs::read_to_string(dir.path().join("generic-import/src/main_ts.rs")).unwrap();
     assert!(main.contains("first_of"), "{main}");
+    // Types that hold themselves (issue #154): a `Box` on the fields of the
+    // circle and none on the holder outside it, and constructors that take
+    // what the fields hold.
+    let code = fs::read_to_string(dir.path().join("recursive-types/src/main_ts.rs")).unwrap();
+    for expect in [
+        "pub struct Tree {\n    pub value: f64,\n    pub left: Option<Box<Tree>>,\n    pub right: Option<Box<Tree>>,\n}",
+        "pub struct ListNode {\n    pub value: String,\n    pub next: Option<Box<ListNode>>,\n}",
+        "    pub head: Option<ListNode>,\n",
+        "pub struct Link<T> {\n    pub value: T,\n    pub next: Option<Box<Link<T>>>,\n}",
+        "    Add {\n        left: Box<Expr>,\n        right: Box<Expr>,\n    },\n",
+    ] {
+        assert!(code.contains(expect), "{expect}\n{code}");
+    }
+    let code = fs::read_to_string(dir.path().join("recursive-types-py/src/main_py.rs")).unwrap();
+    for expect in [
+        "pub struct Tree {\n    pub value: i64,\n    pub left: Option<Box<Tree>>,\n    pub right: Option<Box<Tree>>,\n}",
+        "    pub fn new(value: i64, left: Option<Box<Tree>>, right: Option<Box<Tree>>) -> Self {\n        Tree {\n",
+        "pub struct Block {\n    pub first: Box<Step>,\n    pub rest: Option<Box<Block>>,\n}",
+    ] {
+        assert!(code.contains(expect), "{expect}\n{code}");
+    }
 }
 
 /// A project of `n` types `E0`..`E<n-1>`, each naming the next one, which
@@ -759,9 +781,10 @@ fn forward_types(
 /// - a cycle of 1000 and a chain of 2000 whose fields are functions
 ///   taking the next type are a skeleton that passes `cargo check`, every
 ///   type declared, the far end of the chain first;
-/// - the cycle whose fields are the next type itself is no Rust type (a
-///   struct holding itself has no size): the conversion ends as it does
-///   for a cycle of three, with cargo's report and exit status 1;
+/// - a cycle whose fields are the next type itself has a `Box` in each
+///   (issue #154): one of three passes `cargo check`; one of 1000 is more
+///   than rustc follows to drop a value (E0320), and the conversion ends
+///   with cargo's report and exit status 1;
 /// - a type nested 150 deep ends both commands with a reason and exit
 ///   status 1 (Python; the TypeScript frontend cuts a type off sooner).
 #[test]
@@ -837,17 +860,18 @@ fn chains_and_cycles_of_thousands_of_types_do_not_run_out_of_stack() {
             let project = forward_types(dir.path(), python, true, true, n);
             let (run, out) = skeleton(&project);
             let what = format!("convert {}", project.display());
-            assert_eq!(code(&run, &what), Some(1), "{what}:\n{}", stderr_text(&run));
             let stderr = stderr_text(&run);
+            let status = if n == 3 { 0 } else { 1 };
+            assert_eq!(code(&run, &what), Some(status), "{what}:\n{stderr}");
             assert!(
-                stderr.contains("Rust 크레이트 빌드에 실패했습니다") && stderr.contains("E0072"),
+                n == 3
+                    || stderr.contains("Rust 크레이트 빌드에 실패했습니다")
+                        && stderr.contains("E0320"),
                 "{what}:\n{stderr}"
             );
             let text = fs::read_to_string(out.join(module)).unwrap();
-            assert!(
-                text.contains(&format!("pub struct E{} {{", n - 1)),
-                "{what}"
-            );
+            let last = format!("pub struct E{} {{\n    pub next: Box<E0>,\n}}", n - 1);
+            assert!(text.contains(&last), "{what}");
         }
     }
 

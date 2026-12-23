@@ -486,6 +486,7 @@ pub fn generate(program: &Program, package: &str) -> Skeleton {
             notes.push(format!("{file}: {ts_name}: {reason}"));
         }
     }
+    notes.append(&mut types.boxed);
 
     let mut builder = Gen {
         program,
@@ -917,7 +918,7 @@ impl Gen<'_> {
         }
         if let Some(decls) = self.types.decls.get(&rust_mod) {
             for decl in decls {
-                header.push_str(decl);
+                header.push_str(&decl.code(self.python));
                 header.push('\n');
             }
         }
@@ -1147,6 +1148,7 @@ impl Gen<'_> {
         }
         let self_ty = RTy::Named {
             path: owner.clone(),
+            args: Vec::new(),
             copy: false,
             plain: true,
             hashable: false,
