@@ -1111,6 +1111,8 @@ pub fn program(units: &[Unit], sources: &BTreeMap<String, String>, c_files: &[St
         notes,
         entry,
         regex_helper_calls: Vec::new(),
+        float_sums: Vec::new(),
+        python: None,
     }
 }
 
@@ -2016,7 +2018,8 @@ fn is_char(ty: &Type) -> bool {
 }
 
 /// The entries of an array of texts (`char *T[n]`), or the bytes of its
-/// rows (`char T[n][m]`); `None` for any other type.
+/// rows (`char T[n][m]`), a row without any as one: it is written out too.
+/// `None` for any other type.
 fn table_cells(ty: &Type) -> Option<u64> {
     let Type::CArray {
         element,
@@ -2030,7 +2033,7 @@ fn table_cells(ty: &Type) -> Option<u64> {
         Type::CArray {
             element,
             len: Some(width),
-        } if is_char(element) => len.checked_mul(*width),
+        } if is_char(element) => len.checked_mul((*width).max(1)),
         _ => None,
     }
 }

@@ -6,6 +6,7 @@
 
 - 타입은 프런트엔드의 타입 검사기가 정한 그대로입니다. 반환 타입을 적지 않은 함수도 추론된 타입이 들어갑니다.
 - 아무것도 조용히 버리지 않습니다. 표현하지 못한 구문은 `unsupported`에 위치와 함께 남습니다.
+- 짝 없는 서러게이트는 나오지 않습니다. JSON의 `"\ud800"` 이스케이프는 Rust가 읽지 못합니다. Python 프런트엔드는 그런 값을 비우고 `unsupported`에 남기며, 읽는 글(파일 이름, 정규식 오류 문구)에 남은 것은 `\ud800`이라는 글자 여섯 개로 씁니다(issue #135).
 - 모르는 필드가 있으면 읽기를 거절합니다(`deny_unknown_fields`). 두 쪽이 모르게 어긋나지 않게 하기 위해서입니다.
 - `schema_version`이 다르면 거절합니다. 지금은 2입니다(2에서 아래 "Python 필드"를 더했습니다).
 - 읽을 때 검사하는 것: 모듈 파일이 겹치지 않음, 한 모듈 안 이름이 겹치지 않음, `named` 타입이 실제 선언을 가리킴.
@@ -57,13 +58,13 @@
 - `type_param` (`name`): 둘러싼 선언의 타입 매개변수
 - `generator` (`element`): 제너레이터가 내는 값
 - `regexp`, `error`(런타임 `Error` 클래스)
-- `other` (`text`): 그 밖의 타입, 검사기가 출력한 그대로
+- `other` (`text`): 그 밖의 타입, 검사기가 출력한 그대로. TypeScript의 이름 없는 객체 타입도 펼치지 못하면 이렇게 적습니다: 자기 자신 안에서 다시 나올 때(`interface Options { nested?: Partial<Options> }`의 안쪽 `nested`, issue #141), 이름 없는 객체 타입이 24겹을 넘을 때, 프로젝트 전체에서 그 안의 타입을 20만 개 넘게 읽은 뒤
 
 ## Python 필드
 
 Python 프런트엔드만 채우고, 비어 있으면 JSON에서 빠집니다.
 
-- 문서: `notes`(프런트엔드가 정하지 못해 보고하는 것. 타입 힌트와 실행 중 관찰이 어긋남, 힌트도 관찰도 없는 함수 등), `entry`(진입 파일. 프런트엔드는 비워 두고 `convert`가 `sample.toml`의 `[original] run`에서 채웁니다).
+- 문서: `notes`(프런트엔드가 정하지 못해 보고하는 것. 타입 힌트와 실행 중 관찰이 어긋남, 힌트도 관찰도 없는 함수 등), `entry`(진입 파일. 프런트엔드는 비워 두고 `convert`가 `sample.toml`의 `[original] run`에서 채웁니다), `float_sums`(더하는 값이 모두 `int`라고 확인하지 못한 내장 `sum` 호출의 `file`과 `line`, issue #188), `python`(케이스를 실행한 Python의 버전. `convert`가 관찰 단계에서 채웁니다).
 - 모듈: `main_guard`(`if __name__ == "__main__":`의 본문. 진입 파일일 때만 실행되므로 `statements`에 넣지 않습니다).
 - 선언 `enum`: `Enum`, `IntEnum`, `StrEnum`을 상속한 클래스. `base`, `members`(`name`, 리터럴이면 `value`, 원문 `source`). C의 `base`는 `int`입니다.
 - 클래스: `decorators`(`dataclass` 등). dataclass의 `constructor`는 생성되는 `__init__`입니다. 필드마다 매개변수 하나이고, 필드의 기본값이 매개변수 기본값입니다. 예외 클래스의 `error_chain`은 표준 예외 이름(`Exception`, `ValueError` 등)에서 끝납니다.

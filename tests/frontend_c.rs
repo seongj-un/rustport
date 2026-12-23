@@ -555,6 +555,31 @@ fn a_syntax_tree_past_the_cap_is_a_usage_error() {
     );
 }
 
+/// Issue #163: clang reads `char` with a sign whatever the machine, with
+/// a build command and without one.
+#[test]
+fn a_character_constant_from_0x80_up_is_negative() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("main.c"),
+        "static const int LIMIT = '\\xe9';\nint main(void) { return LIMIT; }\n",
+    )
+    .unwrap();
+    let build: Vec<String> = ["cc", "-o", "{bin}", "{src}/main.c"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    for build in [None, Some(&build[..])] {
+        let program = extract_c(dir.path(), build).unwrap();
+        let files = skeleton::generate(&program, "limit").render_alone().files;
+        let text = &files["src/main_c.rs"];
+        assert!(
+            text.contains("const LIMIT: i32 = -23;"),
+            "{build:?}\n{text}"
+        );
+    }
+}
+
 #[test]
 fn build_flags_must_stay_in_src() {
     let bad: Vec<String> = ["cc", "-I/usr/include/x", "{src}/main.c"]
@@ -959,7 +984,8 @@ static int by_text(const void *a, const void *b) { return strcmp(*(char *const *
 }
 
 /// Issue #160: `const char *T[1000000] = {"a"}` is one line of C: up to
-/// 16384 entries (or bytes of rows) are written out.
+/// 16384 entries (or bytes of rows) are written out. A row of no bytes
+/// counts as one (PR #174 review): `T[50000000][0]` counted as nothing.
 #[test]
 fn a_string_table_past_the_limit_is_left_to_the_model() {
     let program = program_of(
@@ -967,7 +993,13 @@ fn a_string_table_past_the_limit_is_left_to_the_model() {
 static const char *PAST[16385] = {\"a\"};
 static const char ROWS_AT[4096][4] = {\"a\"};
 static const char ROWS_PAST[4097][4] = {\"a\"};
-int main(void) { return AT[0][0] + PAST[0][0] + ROWS_AT[0][0] + ROWS_PAST[0][0]; }
+static const char NO_WIDTH[65537][0] = {\"\"};
+typedef char row[0];
+static const row NO_WIDTH_ROWS[65537] = {\"\"};
+int main(void) {
+    return AT[0][0] + PAST[0][0] + ROWS_AT[0][0] + ROWS_PAST[0][0] + (int)sizeof NO_WIDTH[0]
+        + (int)sizeof NO_WIDTH_ROWS[0];
+}
 ",
     );
     let skeleton = skeleton::generate(&program, "tables");
@@ -977,7 +1009,7 @@ int main(void) { return AT[0][0] + PAST[0][0] + ROWS_AT[0][0] + ROWS_PAST[0][0];
         .map(|s| s.ts_name.as_str())
         .filter(|name| *name != "main")
         .collect();
-    assert_eq!(left, ["PAST", "ROWS_PAST"]);
+    assert_eq!(left, ["PAST", "ROWS_PAST", "NO_WIDTH", "NO_WIDTH_ROWS"]);
     let code = &skeleton.render_alone().files["src/main_c.rs"];
     assert_eq!(code.matches("    None,\n").count(), 16383);
     assert_eq!(code.matches("    *b\"").count(), 4096);

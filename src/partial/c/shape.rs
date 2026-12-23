@@ -27,6 +27,7 @@ use crate::ir::{self, Item, Program, Type};
 use crate::partial::bind_py::CORE_LIB;
 use crate::partial::c::facts::CParamFacts;
 use crate::partial::c::uses;
+use crate::partial::rust_ident;
 
 /// A C number or `bool` as the ABI passes it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -237,7 +238,7 @@ impl CStruct {
         let fields_ok = !self.fields.is_empty()
             && self.fields.iter().all(|f| {
                 ident(&f.c_name)
-                    && ident(f.rust_name.strip_prefix("r#").unwrap_or(&f.rust_name))
+                    && rust_ident(&f.rust_name)
                     && match &f.ty {
                         CFieldTy::Value { c, core } => c.converts_to(*core),
                         CFieldTy::Struct { index } => *index < at,
@@ -246,7 +247,7 @@ impl CStruct {
         let path_ok = self
             .rust_path
             .strip_prefix(&format!("{CORE_LIB}::"))
-            .is_some_and(|rest| rest.split("::").count() == 2 && rest.split("::").all(ident));
+            .is_some_and(|rest| rest.split("::").count() == 2 && rest.split("::").all(rust_ident));
         fields_ok
             && path_ok
             && self

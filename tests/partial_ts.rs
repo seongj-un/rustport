@@ -113,6 +113,24 @@ fn copy_tree(from: &Path, to: &Path) {
     }
 }
 
+/// What `measure` gives, the seconds of a small and of a large shape. When
+/// the large one is past `times` the small one plus `more` seconds, both are
+/// timed again, up to three times, and the fastest of each counts: a CI
+/// runner timed 2.37 s and 8.68 s where a quiet one times 1.3 s and 2.0 s,
+/// and a rule that grows faster stays past the bound however often it runs.
+fn timed(times: f64, more: f64, mut measure: impl FnMut() -> Vec<f64>) -> Vec<f64> {
+    let mut fastest = measure();
+    for _ in 0..3 {
+        if fastest[1] < times * fastest[0] + more {
+            break;
+        }
+        for (best, again) in fastest.iter_mut().zip(measure()) {
+            *best = best.min(again);
+        }
+    }
+    fastest
+}
+
 /// The profile puts the matching core in the top three; the framework
 /// layer, the I/O and the entry file each say why they stay. Which of the
 /// core is third depends on the machine (issue #123): `similarity`, or
@@ -573,6 +591,98 @@ fn the_ts_boundary_keeps_values_and_judges_each_call() {
     );
 }
 
+/// Review of PR #140, as in Python: a chosen function compared on no call
+/// fails the comparison, saying why: `size` is given only
+/// strings with a lone surrogate (they go back to the original), `far`
+/// only a class instance (not recorded). The core is still `todo!()` and
+/// every case passes. One comparable call (the case `plain`) is enough
+/// for the right core to pass.
+#[test]
+fn a_ts_function_compared_on_no_call_fails_the_comparison() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = dir.path().join("lone");
+    write(
+        &sample.join("sample.toml"),
+        "name = \"lone\"\nlang = \"ts\"\ndescription = \"test\"\n\n[original]\nrun = [\"node\", \"--disable-warning=ExperimentalWarning\", \"{src}/main.ts\"]\n\n[rust]\nbin = \"lone\"\n",
+    );
+    write(
+        &sample.join("src/calc.ts"),
+        "export interface Point {\n  x: number;\n}\n\nexport function size(s: string): number {\n  return s.length * 2;\n}\n\nexport function far(p: Point): number {\n  return p.x + 1;\n}\n",
+    );
+    write(
+        &sample.join("src/main.ts"),
+        "import { far, size } from \"./calc.ts\";\n\nclass Spot {\n  x = 3;\n}\n\nconsole.log(size(\"a\\ud800\"), far(new Spot()));\nif (process.argv.length > 2) {\n  console.log(size(\"abc\"), far({ x: 4 }));\n}\n",
+    );
+    write(&sample.join("cases/lone/case.toml"), "args = []\n");
+    let selection = dir.path().join("selection.toml");
+    write(
+        &selection,
+        "functions = [\"calc.ts:size\", \"calc.ts:far\"]\n",
+    );
+    let prepare = |out_dir: &Path| {
+        let recorded = rustport().arg("record").arg(&sample).output().unwrap();
+        for out in [recorded, convert(&sample, &selection, out_dir)] {
+            assert_eq!(
+                out.status.code(),
+                Some(0),
+                "{}{}",
+                stdout_text(&out),
+                stderr_text(&out)
+            );
+        }
+    };
+    let out_dir = dir.path().join("out");
+    prepare(&out_dir);
+    let out = compare(&sample, &out_dir);
+    assert_eq!(out.status.code(), Some(1), "{}", stdout_text(&out));
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["passed"], 1, "{report}");
+    assert_eq!(
+        report["unchecked_reasons"],
+        serde_json::json!({
+            "calc.ts:far": "모든 호출이 비교할 수 없는 것입니다: 인자나 결과를 기록할 수 없는 호출 1개",
+            "calc.ts:size": "모든 호출이 비교할 수 없는 것입니다: core가 답하지 않고 원본으로 되돌아간 호출(surrogate 1)",
+        }),
+        "{report}"
+    );
+
+    write(
+        &sample.join("cases/plain/case.toml"),
+        "args = [\"plain\"]\n",
+    );
+    let out_dir = dir.path().join("out2");
+    prepare(&out_dir);
+    let core = out_dir.join("core/src/calc.rs");
+    let skeleton = fs::read_to_string(&core).unwrap();
+    let mut filled = String::new();
+    for (i, part) in skeleton.split("todo!()").enumerate() {
+        if i > 0 {
+            filled.push_str(
+                if filled.trim_end().ends_with("fn size(s: &str) -> f64 {") {
+                    "s.encode_utf16().count() as f64 * 2.0"
+                } else {
+                    "p.x + 1.0"
+                },
+            );
+        }
+        filled.push_str(part);
+    }
+    fs::write(&core, filled).unwrap();
+    let out = compare(&sample, &out_dir);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}{}",
+        stdout_text(&out),
+        stderr_text(&out)
+    );
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["unchecked_functions"], serde_json::json!([]));
+    for id in ["calc.ts:size", "calc.ts:far"] {
+        assert_eq!(report["functions"][id]["compared"], 1, "{id}: {report}");
+    }
+}
+
 /// The map keyed by numbers crosses (`js::NumKey`, issue #94): its
 /// function is a candidate, though one call passed a string key; the many
 /// calls of `many` are checked until the hooks' limit, and say so.
@@ -593,6 +703,43 @@ fn ts_suggest_takes_number_keys_and_bounds_the_argument_check() {
     let grow = entry(&report, "edge.ts:grow");
     assert_eq!(codes(grow), ["mutates_args"], "{grow}");
     assert!(details(grow).contains("케이스를 실행해 보니"), "{grow}");
+}
+
+/// An interface that holds itself, by value (a `Box` in its struct, issue
+/// #154) or in an array, does not cross the boundary, nor does one that
+/// holds it; the core of a function beside them is still written.
+#[test]
+fn ts_suggest_leaves_out_types_that_hold_themselves() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("shapes/src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(
+        src.join("shapes.ts"),
+        "export interface Point { x: number }\n\
+         export interface Node { value: number; next: Node | null }\n\
+         export interface Tree { children: Tree[] }\n\
+         export interface Head { first: Node | null }\n\
+         export function length(node: Node): number { return node.next === null ? 1 : 1 + length(node.next); }\n\
+         export function leaves(tree: Tree): number { return tree.children.length; }\n\
+         export function has(head: Head): boolean { return head.first !== null; }\n\
+         export function shifted(at: Point): number { return at.x + 1; }\n",
+    )
+    .unwrap();
+    let project = dir.path().join("shapes");
+    let report = suggest(&project, dir.path());
+    for (name, held) in [("length", "Node"), ("leaves", "Tree"), ("has", "Node")] {
+        let entry = entry(&report, &format!("shapes.ts:{name}"));
+        assert_eq!(codes(entry), ["boundary"], "{entry:#}");
+        let why = format!("자기 자신을 담는 타입 {held}");
+        assert!(details(entry).ends_with(&why), "{entry:#}");
+    }
+    let selection = dir.path().join("partial.toml");
+    fs::write(&selection, "functions = [\"shapes.ts:shifted\"]\n").unwrap();
+    let out_dir = dir.path().join("out");
+    let run = convert(&project, &selection, &out_dir);
+    assert_eq!(run.status.code(), Some(0), "{}", stderr_text(&run));
+    let core = fs::read_to_string(out_dir.join("core/src/shapes.rs")).unwrap();
+    assert!(core.contains("pub next: Option<Box<Node>>,"), "{core}");
 }
 
 /// A function returning an array, object or Map its arguments reach (as
@@ -845,6 +992,50 @@ fn a_module_named_like_a_refused_name_takes_another_name() {
             .contains("src/c_ts.rs: 변환된 크레이트는 런타임 파일 밖에서 std::fs를 쓸 수 없습니다"),
         "{found}"
     );
+}
+
+/// A module, a function, a parameter and fields named like a Rust keyword
+/// (`type` is an everyday field name): the rules write `r#type`, which the
+/// check of the plan refused, so the conversion stopped with exit code 2.
+#[test]
+fn ts_names_that_are_rust_keywords_cross_the_boundary() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = dir.path().join("words");
+    write(
+        &sample.join("sample.toml"),
+        "name = \"words\"\nlang = \"ts\"\ndescription = \"names that are Rust keywords\"\n\n[original]\nrun = [\"node\", \"--disable-warning=ExperimentalWarning\", \"{src}/main.ts\"]\n\n[rust]\nbin = \"words\"\n",
+    );
+    write(&sample.join("cases/basic/case.toml"), "args = []\n");
+    write(&sample.join("src/package.json"), "{\"type\": \"module\"}\n");
+    write(
+        &sample.join("src/match.ts"),
+        "export interface Item {\n  type: string;\n  loop: number;\n}\n\nexport function match(item: Item, move: number): Item {\n  return { type: item.type + \"!\", loop: item.loop + move };\n}\n",
+    );
+    write(
+        &sample.join("src/main.ts"),
+        "import { match } from \"./match.ts\";\n\nconst out = match({ type: \"a\", loop: 1 }, 2);\nprocess.stdout.write(`${out.type} ${out.loop}\\n`);\n",
+    );
+    let out = rustport().arg("record").arg(&sample).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    let plan = dir.path().join("plan.toml");
+    write(&plan, "functions = [\"match.ts:match\"]\n");
+    let out_dir = dir.path().join("out");
+    let out = convert(&sample, &plan, &out_dir);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    let core = out_dir.join("core/src/match_ts.rs");
+    let skeleton = fs::read_to_string(&core).unwrap();
+    assert_eq!(skeleton.matches("todo!()").count(), 1, "{skeleton}");
+    let body = "Item {\n        r#type: format!(\"{}!\", item.r#type),\n        r#loop: item.r#loop + r#move,\n    }";
+    write(&core, &skeleton.replace("todo!()", body));
+    let report = run_json(&compare(&sample, &out_dir), "compare --partial match");
+    assert_eq!(report["passed"], 1, "{report}");
+    assert_eq!(
+        report["fallback_reasons"],
+        serde_json::json!({}),
+        "{report}"
+    );
+    let f = &report["functions"]["match.ts:match"];
+    assert_eq!((&f["calls"], &f["same"]), (&1.into(), &1.into()), "{f}");
 }
 
 /// tsc 6, bundled with the frontend.
@@ -3758,22 +3949,25 @@ export function second(a: number[][]): void {
 #[test]
 fn ts_facts_of_16000_rest_parameters_of_one_name_read_in_time() {
     let n = 16_000;
-    let mut took = Vec::new();
-    for parameter in ["b: any", "...b: any"] {
-        let mut lib = String::from("export function f(a: number[]): void {\n  let g: any;\n");
-        for _ in 0..n {
-            lib.push_str(&format!("  g = ({parameter}) => {{ b[0].n = 1; }};\n"));
+    let took = timed(3.0, 1.0, || {
+        let mut took = Vec::new();
+        for parameter in ["b: any", "...b: any"] {
+            let mut lib = String::from("export function f(a: number[]): void {\n  let g: any;\n");
+            for _ in 0..n {
+                lib.push_str(&format!("  g = ({parameter}) => {{ b[0].n = 1; }};\n"));
+            }
+            lib.push_str(&format!("  g(a, {}a);\n}}\n", "0, ".repeat(4 * n)));
+            let mut fastest = f64::MAX;
+            for _ in 0..2 {
+                let start = std::time::Instant::now();
+                let params = params_changed(&[("lib.ts", &lib)], parameter);
+                fastest = fastest.min(start.elapsed().as_secs_f64());
+                assert_eq!(params["lib.ts:f"], ["a"], "{parameter}");
+            }
+            took.push(fastest);
         }
-        lib.push_str(&format!("  g(a, {}a);\n}}\n", "0, ".repeat(4 * n)));
-        let mut fastest = f64::MAX;
-        for _ in 0..2 {
-            let start = std::time::Instant::now();
-            let params = params_changed(&[("lib.ts", &lib)], parameter);
-            fastest = fastest.min(start.elapsed().as_secs_f64());
-            assert_eq!(params["lib.ts:f"], ["a"], "{parameter}");
-        }
-        took.push(fastest);
-    }
+        took
+    });
     assert!(took[1] < 3.0 * took[0] + 1.0, "{took:?}");
 }
 
@@ -4232,22 +4426,25 @@ fn ts_facts_read_a_method_replaced_in_a_pattern() {
 /// took 67 s where this takes 0.4.
 #[test]
 fn ts_facts_of_300_literals_inside_one_another_read_in_time() {
-    let mut took = Vec::new();
-    for (written, expected) in [("t", &[] as &[&str]), ("t.x", &["a"])] {
-        let lib = format!(
-            "export function f(a: number[]): void {{\n  const t: any = {}a{};\n  {written}.n = 1;\n}}\n",
-            "{ x: ".repeat(300),
-            " }".repeat(300)
-        );
-        let mut fastest = f64::MAX;
-        for _ in 0..2 {
-            let start = std::time::Instant::now();
-            let params = params_changed(&[("lib.ts", &lib)], written);
-            fastest = fastest.min(start.elapsed().as_secs_f64());
-            assert_eq!(params["lib.ts:f"], expected, "{written}");
+    let took = timed(3.0, 1.0, || {
+        let mut took = Vec::new();
+        for (written, expected) in [("t", &[] as &[&str]), ("t.x", &["a"])] {
+            let lib = format!(
+                "export function f(a: number[]): void {{\n  const t: any = {}a{};\n  {written}.n = 1;\n}}\n",
+                "{ x: ".repeat(300),
+                " }".repeat(300)
+            );
+            let mut fastest = f64::MAX;
+            for _ in 0..2 {
+                let start = std::time::Instant::now();
+                let params = params_changed(&[("lib.ts", &lib)], written);
+                fastest = fastest.min(start.elapsed().as_secs_f64());
+                assert_eq!(params["lib.ts:f"], expected, "{written}");
+            }
+            took.push(fastest);
         }
-        took.push(fastest);
-    }
+        took
+    });
     assert!(took[1] < 3.0 * took[0] + 1.0, "{took:?}");
 }
 
@@ -4344,28 +4541,31 @@ fn ts_facts_follow_a_parameter_through_any_number_of_names() {
 #[test]
 fn ts_facts_of_2000_writes_to_a_chain_outside_read_in_time() {
     let n = 2000;
-    let mut took = Vec::new();
-    for end in [1, n] {
-        let mut lib = String::from("if (true) {\n  var v0: number[] = [];\n");
-        for i in 1..=n {
-            lib.push_str(&format!("  var v{i}: number[] = v{};\n", i - 1));
+    let took = timed(2.0, 2.0, || {
+        let mut took = Vec::new();
+        for end in [1, n] {
+            let mut lib = String::from("if (true) {\n  var v0: number[] = [];\n");
+            for i in 1..=n {
+                lib.push_str(&format!("  var v{i}: number[] = v{};\n", i - 1));
+            }
+            lib.push_str("}\n");
+            for i in 0..n {
+                lib.push_str(&format!(
+                    "export function f{i}(a: number[]): void {{\n  v{end}.push(a.length);\n}}\n"
+                ));
+            }
+            let mut fastest = f64::MAX;
+            for _ in 0..2 {
+                let started = Instant::now();
+                let params = params_changed(&[("lib.ts", &lib)], "outside");
+                fastest = fastest.min(started.elapsed().as_secs_f64());
+                assert_eq!(params.len(), n);
+                assert!(params.values().all(Vec::is_empty), "v{end}");
+            }
+            took.push(fastest);
         }
-        lib.push_str("}\n");
-        for i in 0..n {
-            lib.push_str(&format!(
-                "export function f{i}(a: number[]): void {{\n  v{end}.push(a.length);\n}}\n"
-            ));
-        }
-        let mut fastest = f64::MAX;
-        for _ in 0..2 {
-            let started = Instant::now();
-            let params = params_changed(&[("lib.ts", &lib)], "outside");
-            fastest = fastest.min(started.elapsed().as_secs_f64());
-            assert_eq!(params.len(), n);
-            assert!(params.values().all(Vec::is_empty), "v{end}");
-        }
-        took.push(fastest);
-    }
+        took
+    });
     assert!(
         took[1] < 2.0 * took[0] + 2.0,
         "first name {:.2}s, last name {:.2}s",
@@ -4738,37 +4938,41 @@ fn copies_shapes(src: &Path, n: usize) {
 /// within three times 2000 plus a second), with what each shape must find.
 #[test]
 fn ts_facts_of_2000_opaque_uses_read_in_time() {
-    let mut took = Vec::new();
-    for n in [2000usize, 4000] {
-        let dir = tempfile::tempdir().unwrap();
-        let src = dir.path().join("src");
-        opaque_shapes(&src, n);
-        let mut fastest = f64::MAX;
-        for _ in 0..2 {
-            let started = Instant::now();
-            let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
-            let elapsed = started.elapsed().as_secs_f64();
-            assert!(elapsed < 60.0, "n={n}: {elapsed:.2}s");
-            let f = |id: &str| {
-                facts
-                    .facts
-                    .functions
-                    .iter()
-                    .find(|f| f.id == id)
-                    .unwrap_or_else(|| panic!("{id}"))
-            };
-            let last = n - 1;
-            assert!(f(&format!("table.ts:f{last}")).writes_state.is_empty());
-            assert_eq!(f("chain.ts:run").writes_state, ["chain.ts:H"]);
-            assert!(f(&format!("found.ts:g{last}")).writes_state.is_empty());
-            assert!(f(&format!("rows.ts:r{last}")).writes_state.is_empty());
-            // However deep the chain of calls, a0 gets a class: a read or,
-            // past the stack, a write of what is not known.
-            assert!(f("made.ts:last").writes_state.len() <= 1);
-            fastest = fastest.min(elapsed);
+    let took = timed(3.0, 1.0, || {
+        let mut took = Vec::new();
+        for n in [2000usize, 4000] {
+            let dir = tempfile::tempdir().unwrap();
+            let src = dir.path().join("src");
+            opaque_shapes(&src, n);
+            let mut fastest = f64::MAX;
+            for _ in 0..2 {
+                let started = Instant::now();
+                let facts =
+                    rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+                let elapsed = started.elapsed().as_secs_f64();
+                assert!(elapsed < 60.0, "n={n}: {elapsed:.2}s");
+                let f = |id: &str| {
+                    facts
+                        .facts
+                        .functions
+                        .iter()
+                        .find(|f| f.id == id)
+                        .unwrap_or_else(|| panic!("{id}"))
+                };
+                let last = n - 1;
+                assert!(f(&format!("table.ts:f{last}")).writes_state.is_empty());
+                assert_eq!(f("chain.ts:run").writes_state, ["chain.ts:H"]);
+                assert!(f(&format!("found.ts:g{last}")).writes_state.is_empty());
+                assert!(f(&format!("rows.ts:r{last}")).writes_state.is_empty());
+                // However deep the chain of calls, a0 gets a class: a read or,
+                // past the stack, a write of what is not known.
+                assert!(f("made.ts:last").writes_state.len() <= 1);
+                fastest = fastest.min(elapsed);
+            }
+            took.push(fastest);
         }
-        took.push(fastest);
-    }
+        took
+    });
     assert!(
         took[1] < 3.0 * took[0] + 1.0,
         "n=2000 {:.2}s, n=4000 {:.2}s",
@@ -4781,34 +4985,38 @@ fn ts_facts_of_2000_opaque_uses_read_in_time() {
 /// within three times 2000 plus a second), with what each shape must find.
 #[test]
 fn ts_facts_of_2000_namespace_uses_read_in_time() {
-    let mut took = Vec::new();
-    for n in [2000usize, 4000] {
-        let dir = tempfile::tempdir().unwrap();
-        let src = dir.path().join("src");
-        namespace_shapes(&src, n);
-        let mut fastest = f64::MAX;
-        for _ in 0..2 {
-            let started = Instant::now();
-            let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
-            let elapsed = started.elapsed().as_secs_f64();
-            assert!(elapsed < 60.0, "n={n}: {elapsed:.2}s");
-            let f = |id: &str| {
-                facts
-                    .facts
-                    .functions
-                    .iter()
-                    .find(|f| f.id == id)
-                    .unwrap_or_else(|| panic!("{id}"))
-            };
-            let last = n - 1;
-            let u = f(&format!("ns.ts:u{last}"));
-            assert_eq!(u.reads_state, [format!("exported.ts:b{last}")]);
-            assert_eq!(u.reads_changing_state, u.reads_state);
-            assert_eq!(f(&format!("ns.ts:h{last}")).writes_state, ["exported.ts:*"]);
-            fastest = fastest.min(elapsed);
+    let took = timed(3.0, 1.0, || {
+        let mut took = Vec::new();
+        for n in [2000usize, 4000] {
+            let dir = tempfile::tempdir().unwrap();
+            let src = dir.path().join("src");
+            namespace_shapes(&src, n);
+            let mut fastest = f64::MAX;
+            for _ in 0..2 {
+                let started = Instant::now();
+                let facts =
+                    rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+                let elapsed = started.elapsed().as_secs_f64();
+                assert!(elapsed < 60.0, "n={n}: {elapsed:.2}s");
+                let f = |id: &str| {
+                    facts
+                        .facts
+                        .functions
+                        .iter()
+                        .find(|f| f.id == id)
+                        .unwrap_or_else(|| panic!("{id}"))
+                };
+                let last = n - 1;
+                let u = f(&format!("ns.ts:u{last}"));
+                assert_eq!(u.reads_state, [format!("exported.ts:b{last}")]);
+                assert_eq!(u.reads_changing_state, u.reads_state);
+                assert_eq!(f(&format!("ns.ts:h{last}")).writes_state, ["exported.ts:*"]);
+                fastest = fastest.min(elapsed);
+            }
+            took.push(fastest);
         }
-        took.push(fastest);
-    }
+        took
+    });
     assert!(
         took[1] < 3.0 * took[0] + 1.0,
         "n=2000 {:.2}s, n=4000 {:.2}s",
@@ -4821,42 +5029,46 @@ fn ts_facts_of_2000_namespace_uses_read_in_time() {
 /// within three times 2000 plus a second), with what each shape must find.
 #[test]
 fn ts_facts_of_2000_copies_read_in_time() {
-    let mut took = Vec::new();
-    for n in [2000usize, 4000] {
-        let dir = tempfile::tempdir().unwrap();
-        let src = dir.path().join("src");
-        copies_shapes(&src, n);
-        let mut fastest = f64::MAX;
-        for _ in 0..2 {
-            let started = Instant::now();
-            let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
-            let elapsed = started.elapsed().as_secs_f64();
-            assert!(elapsed < 60.0, "n={n}: {elapsed:.2}s");
-            let f = |id: &str| {
-                facts
-                    .facts
-                    .functions
-                    .iter()
-                    .find(|f| f.id == id)
-                    .unwrap_or_else(|| panic!("{id}"))
-            };
-            let last = n - 1;
-            assert!(f(&format!("copies.ts:s{last}")).writes_state.is_empty());
-            // However far the change, the rows are let out.
-            assert_eq!(f("copies.ts:k0").writes_state, ["copies.ts:R"]);
-            assert_eq!(
-                f(&format!("copies.ts:k{last}")).writes_state,
-                ["copies.ts:R"]
-            );
-            // The replaced methods are not `indexOf`.
-            assert!(f("copies.ts:j").writes_state.is_empty());
-            // Primitives, however many members.
-            assert!(f("copies.ts:big").writes_state.is_empty());
-            assert!(f("copies.ts:keys").writes_state.is_empty());
-            fastest = fastest.min(elapsed);
+    let took = timed(3.0, 1.0, || {
+        let mut took = Vec::new();
+        for n in [2000usize, 4000] {
+            let dir = tempfile::tempdir().unwrap();
+            let src = dir.path().join("src");
+            copies_shapes(&src, n);
+            let mut fastest = f64::MAX;
+            for _ in 0..2 {
+                let started = Instant::now();
+                let facts =
+                    rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+                let elapsed = started.elapsed().as_secs_f64();
+                assert!(elapsed < 60.0, "n={n}: {elapsed:.2}s");
+                let f = |id: &str| {
+                    facts
+                        .facts
+                        .functions
+                        .iter()
+                        .find(|f| f.id == id)
+                        .unwrap_or_else(|| panic!("{id}"))
+                };
+                let last = n - 1;
+                assert!(f(&format!("copies.ts:s{last}")).writes_state.is_empty());
+                // However far the change, the rows are let out.
+                assert_eq!(f("copies.ts:k0").writes_state, ["copies.ts:R"]);
+                assert_eq!(
+                    f(&format!("copies.ts:k{last}")).writes_state,
+                    ["copies.ts:R"]
+                );
+                // The replaced methods are not `indexOf`.
+                assert!(f("copies.ts:j").writes_state.is_empty());
+                // Primitives, however many members.
+                assert!(f("copies.ts:big").writes_state.is_empty());
+                assert!(f("copies.ts:keys").writes_state.is_empty());
+                fastest = fastest.min(elapsed);
+            }
+            took.push(fastest);
         }
-        took.push(fastest);
-    }
+        took
+    });
     assert!(
         took[1] < 3.0 * took[0] + 1.0,
         "n=2000 {:.2}s, n=4000 {:.2}s",
@@ -4909,38 +5121,42 @@ fn ts_facts_of_2000_object_arguments_read_in_time() {
         object_argument_shapes(&src, 4000, "1");
         fastest_of(&src)
     };
-    let mut took = Vec::new();
-    for n in [2000usize, 4000] {
-        let dir = tempfile::tempdir().unwrap();
-        let src = dir.path().join("src");
-        object_argument_shapes(&src, n, "CFG");
-        let mut fastest = f64::MAX;
-        for _ in 0..2 {
-            let started = Instant::now();
-            let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
-            let elapsed = started.elapsed().as_secs_f64();
-            assert!(elapsed < 60.0, "n={n}: {elapsed:.2}s");
-            let f = |id: &str| {
-                facts
-                    .facts
-                    .functions
-                    .iter()
-                    .find(|f| f.id == id)
-                    .unwrap_or_else(|| panic!("{id}"))
-            };
-            assert!(f("core.ts:f0").writes_state.is_empty());
-            assert!(f(&format!("core.ts:f{}", n - 1)).writes_state.is_empty());
-            assert!(
-                f("core.ts:g")
-                    .writes_state
-                    .contains(&"core.ts:TABLE".to_string()),
-                "{:?}",
-                f("core.ts:g").writes_state
-            );
-            fastest = fastest.min(elapsed);
+    let took = timed(3.0, 1.0, || {
+        let mut took = Vec::new();
+        for n in [2000usize, 4000] {
+            let dir = tempfile::tempdir().unwrap();
+            let src = dir.path().join("src");
+            object_argument_shapes(&src, n, "CFG");
+            let mut fastest = f64::MAX;
+            for _ in 0..2 {
+                let started = Instant::now();
+                let facts =
+                    rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+                let elapsed = started.elapsed().as_secs_f64();
+                assert!(elapsed < 60.0, "n={n}: {elapsed:.2}s");
+                let f = |id: &str| {
+                    facts
+                        .facts
+                        .functions
+                        .iter()
+                        .find(|f| f.id == id)
+                        .unwrap_or_else(|| panic!("{id}"))
+                };
+                assert!(f("core.ts:f0").writes_state.is_empty());
+                assert!(f(&format!("core.ts:f{}", n - 1)).writes_state.is_empty());
+                assert!(
+                    f("core.ts:g")
+                        .writes_state
+                        .contains(&"core.ts:TABLE".to_string()),
+                    "{:?}",
+                    f("core.ts:g").writes_state
+                );
+                fastest = fastest.min(elapsed);
+            }
+            took.push(fastest);
         }
-        took.push(fastest);
-    }
+        took
+    });
     assert!(
         took[1] < 3.0 * took[0] + 1.0,
         "n=2000 {:.2}s, n=4000 {:.2}s",
@@ -5002,35 +5218,39 @@ fn either_side_shapes(src: &Path, n: usize) {
 /// find.
 #[test]
 fn ts_facts_of_2000_either_sides_read_in_time() {
-    let mut took = Vec::new();
-    for n in [2000usize, 4000] {
-        let dir = tempfile::tempdir().unwrap();
-        let src = dir.path().join("src");
-        either_side_shapes(&src, n);
-        let mut fastest = f64::MAX;
-        for _ in 0..2 {
-            let started = Instant::now();
-            let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
-            let elapsed = started.elapsed().as_secs_f64();
-            assert!(elapsed < 60.0, "n={n}: {elapsed:.2}s");
-            let f = |id: &str| {
-                facts
-                    .facts
-                    .functions
-                    .iter()
-                    .find(|f| f.id == id)
-                    .unwrap_or_else(|| panic!("{id}"))
-            };
-            assert_eq!(f("core.ts:wide").mutated_params, ["p", "q"]);
-            assert_eq!(f("core.ts:e0").mutated_params, ["a", "b", "d"]);
-            assert_eq!(
-                f(&format!("core.ts:e{}", n - 1)).mutated_params,
-                ["a", "b", "d"]
-            );
-            fastest = fastest.min(elapsed);
+    let took = timed(3.0, 1.0, || {
+        let mut took = Vec::new();
+        for n in [2000usize, 4000] {
+            let dir = tempfile::tempdir().unwrap();
+            let src = dir.path().join("src");
+            either_side_shapes(&src, n);
+            let mut fastest = f64::MAX;
+            for _ in 0..2 {
+                let started = Instant::now();
+                let facts =
+                    rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+                let elapsed = started.elapsed().as_secs_f64();
+                assert!(elapsed < 60.0, "n={n}: {elapsed:.2}s");
+                let f = |id: &str| {
+                    facts
+                        .facts
+                        .functions
+                        .iter()
+                        .find(|f| f.id == id)
+                        .unwrap_or_else(|| panic!("{id}"))
+                };
+                assert_eq!(f("core.ts:wide").mutated_params, ["p", "q"]);
+                assert_eq!(f("core.ts:e0").mutated_params, ["a", "b", "d"]);
+                assert_eq!(
+                    f(&format!("core.ts:e{}", n - 1)).mutated_params,
+                    ["a", "b", "d"]
+                );
+                fastest = fastest.min(elapsed);
+            }
+            took.push(fastest);
         }
-        took.push(fastest);
-    }
+        took
+    });
     assert!(
         took[1] < 3.0 * took[0] + 1.0,
         "n=2000 {:.2}s, n=4000 {:.2}s",
@@ -5088,39 +5308,43 @@ fn copy_level_shapes(src: &Path, n: usize) {
 /// find.
 #[test]
 fn ts_facts_of_2000_changed_copies_read_in_time() {
-    let mut took = Vec::new();
-    for n in [2000usize, 4000] {
-        let dir = tempfile::tempdir().unwrap();
-        let src = dir.path().join("src");
-        copy_level_shapes(&src, n);
-        let mut fastest = f64::MAX;
-        for _ in 0..2 {
-            let started = Instant::now();
-            let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
-            let elapsed = started.elapsed().as_secs_f64();
-            assert!(elapsed < 60.0, "n={n}: {elapsed:.2}s");
-            let f = |id: &str| {
-                facts
-                    .facts
-                    .functions
-                    .iter()
-                    .find(|f| f.id == id)
-                    .unwrap_or_else(|| panic!("{id}"))
-            };
-            let last = n - 1;
-            assert_eq!(f("core.ts:chain").mutated_params, ["a"]);
-            assert_eq!(f("core.ts:spread").mutated_params, ["p", "q"]);
-            for i in [0, last] {
-                assert!(
-                    f(&format!("core.ts:k{i}")).mutated_params.is_empty(),
-                    "k{i}"
-                );
-                assert_eq!(f(&format!("core.ts:m{i}")).mutated_params, ["a"], "m{i}");
+    let took = timed(3.0, 1.0, || {
+        let mut took = Vec::new();
+        for n in [2000usize, 4000] {
+            let dir = tempfile::tempdir().unwrap();
+            let src = dir.path().join("src");
+            copy_level_shapes(&src, n);
+            let mut fastest = f64::MAX;
+            for _ in 0..2 {
+                let started = Instant::now();
+                let facts =
+                    rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+                let elapsed = started.elapsed().as_secs_f64();
+                assert!(elapsed < 60.0, "n={n}: {elapsed:.2}s");
+                let f = |id: &str| {
+                    facts
+                        .facts
+                        .functions
+                        .iter()
+                        .find(|f| f.id == id)
+                        .unwrap_or_else(|| panic!("{id}"))
+                };
+                let last = n - 1;
+                assert_eq!(f("core.ts:chain").mutated_params, ["a"]);
+                assert_eq!(f("core.ts:spread").mutated_params, ["p", "q"]);
+                for i in [0, last] {
+                    assert!(
+                        f(&format!("core.ts:k{i}")).mutated_params.is_empty(),
+                        "k{i}"
+                    );
+                    assert_eq!(f(&format!("core.ts:m{i}")).mutated_params, ["a"], "m{i}");
+                }
+                fastest = fastest.min(elapsed);
             }
-            fastest = fastest.min(elapsed);
+            took.push(fastest);
         }
-        took.push(fastest);
-    }
+        took
+    });
     assert!(
         took[1] < 3.0 * took[0] + 1.0,
         "n=2000 {:.2}s, n=4000 {:.2}s",
@@ -5157,48 +5381,52 @@ fn in_place_copy_shapes(src: &Path, n: usize) {
 /// changing what it was handed.
 #[test]
 fn ts_facts_of_2000_writes_through_unnamed_copies_read_in_time() {
-    let mut took = Vec::new();
-    for n in [2000usize, 4000] {
-        let dir = tempfile::tempdir().unwrap();
-        let src = dir.path().join("src");
-        in_place_copy_shapes(&src, n);
-        let mut fastest = f64::MAX;
-        for _ in 0..2 {
-            let started = Instant::now();
-            let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
-            let elapsed = started.elapsed().as_secs_f64();
-            assert!(elapsed < 60.0, "n={n}: {elapsed:.2}s");
-            let f = |id: &str| {
-                facts
-                    .facts
-                    .functions
-                    .iter()
-                    .find(|f| f.id == id)
-                    .unwrap_or_else(|| panic!("{id}"))
-            };
-            for c in [0, n / 100 - 1] {
-                assert_eq!(
-                    f(&format!("core.ts:chain{c}")).mutated_params,
-                    ["a"],
-                    "chain{c}"
-                );
+    let took = timed(3.0, 1.0, || {
+        let mut took = Vec::new();
+        for n in [2000usize, 4000] {
+            let dir = tempfile::tempdir().unwrap();
+            let src = dir.path().join("src");
+            in_place_copy_shapes(&src, n);
+            let mut fastest = f64::MAX;
+            for _ in 0..2 {
+                let started = Instant::now();
+                let facts =
+                    rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+                let elapsed = started.elapsed().as_secs_f64();
+                assert!(elapsed < 60.0, "n={n}: {elapsed:.2}s");
+                let f = |id: &str| {
+                    facts
+                        .facts
+                        .functions
+                        .iter()
+                        .find(|f| f.id == id)
+                        .unwrap_or_else(|| panic!("{id}"))
+                };
+                for c in [0, n / 100 - 1] {
+                    assert_eq!(
+                        f(&format!("core.ts:chain{c}")).mutated_params,
+                        ["a"],
+                        "chain{c}"
+                    );
+                }
+                for i in [0, n - 1] {
+                    assert_eq!(
+                        f(&format!("core.ts:wide{i}")).mutated_params,
+                        ["a"],
+                        "wide{i}"
+                    );
+                    assert_eq!(
+                        f(&format!("core.ts:either{i}")).mutated_params,
+                        ["a", "b"],
+                        "either{i}"
+                    );
+                }
+                fastest = fastest.min(elapsed);
             }
-            for i in [0, n - 1] {
-                assert_eq!(
-                    f(&format!("core.ts:wide{i}")).mutated_params,
-                    ["a"],
-                    "wide{i}"
-                );
-                assert_eq!(
-                    f(&format!("core.ts:either{i}")).mutated_params,
-                    ["a", "b"],
-                    "either{i}"
-                );
-            }
-            fastest = fastest.min(elapsed);
+            took.push(fastest);
         }
-        took.push(fastest);
-    }
+        took
+    });
     assert!(
         took[1] < 3.0 * took[0] + 1.0,
         "n=2000 {:.2}s, n=4000 {:.2}s",
@@ -5238,53 +5466,57 @@ fn sorted_copy_shapes(src: &Path, n: usize) {
 /// changing what it was handed.
 #[test]
 fn ts_facts_of_2000_writes_through_sorted_copies_read_in_time() {
-    let mut took = Vec::new();
-    for n in [2000usize, 4000] {
-        let dir = tempfile::tempdir().unwrap();
-        let src = dir.path().join("src");
-        sorted_copy_shapes(&src, n);
-        let mut fastest = f64::MAX;
-        for _ in 0..2 {
-            let started = Instant::now();
-            let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
-            let elapsed = started.elapsed().as_secs_f64();
-            assert!(elapsed < 60.0, "n={n}: {elapsed:.2}s");
-            let f = |id: &str| {
-                facts
-                    .facts
-                    .functions
-                    .iter()
-                    .find(|f| f.id == id)
-                    .unwrap_or_else(|| panic!("{id}"))
-            };
-            for c in [0, n / 100 - 1] {
-                assert_eq!(
-                    f(&format!("core.ts:chain{c}")).mutated_params,
-                    ["a"],
-                    "chain{c}"
-                );
+    let took = timed(3.0, 1.0, || {
+        let mut took = Vec::new();
+        for n in [2000usize, 4000] {
+            let dir = tempfile::tempdir().unwrap();
+            let src = dir.path().join("src");
+            sorted_copy_shapes(&src, n);
+            let mut fastest = f64::MAX;
+            for _ in 0..2 {
+                let started = Instant::now();
+                let facts =
+                    rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+                let elapsed = started.elapsed().as_secs_f64();
+                assert!(elapsed < 60.0, "n={n}: {elapsed:.2}s");
+                let f = |id: &str| {
+                    facts
+                        .facts
+                        .functions
+                        .iter()
+                        .find(|f| f.id == id)
+                        .unwrap_or_else(|| panic!("{id}"))
+                };
+                for c in [0, n / 100 - 1] {
+                    assert_eq!(
+                        f(&format!("core.ts:chain{c}")).mutated_params,
+                        ["a"],
+                        "chain{c}"
+                    );
+                }
+                for i in [0, n - 1] {
+                    assert_eq!(
+                        f(&format!("core.ts:wide{i}")).mutated_params,
+                        ["a"],
+                        "wide{i}"
+                    );
+                    assert_eq!(
+                        f(&format!("core.ts:either{i}")).mutated_params,
+                        ["a", "b"],
+                        "either{i}"
+                    );
+                    assert_eq!(
+                        f(&format!("core.ts:asserted{i}")).mutated_params,
+                        ["a", "b"],
+                        "asserted{i}"
+                    );
+                }
+                fastest = fastest.min(elapsed);
             }
-            for i in [0, n - 1] {
-                assert_eq!(
-                    f(&format!("core.ts:wide{i}")).mutated_params,
-                    ["a"],
-                    "wide{i}"
-                );
-                assert_eq!(
-                    f(&format!("core.ts:either{i}")).mutated_params,
-                    ["a", "b"],
-                    "either{i}"
-                );
-                assert_eq!(
-                    f(&format!("core.ts:asserted{i}")).mutated_params,
-                    ["a", "b"],
-                    "asserted{i}"
-                );
-            }
-            fastest = fastest.min(elapsed);
+            took.push(fastest);
         }
-        took.push(fastest);
-    }
+        took
+    });
     assert!(
         took[1] < 3.0 * took[0] + 1.0,
         "n=2000 {:.2}s, n=4000 {:.2}s",
@@ -5325,26 +5557,30 @@ fn chain_length_shapes(src: &Path, links: usize, length: usize) {
 #[test]
 fn ts_facts_of_longer_written_chains_read_in_time() {
     let links = 60_000usize;
-    let mut took = Vec::new();
-    for length in [20usize, 600] {
-        let dir = tempfile::tempdir().unwrap();
-        let src = dir.path().join("src");
-        chain_length_shapes(&src, links, length);
-        let mut fastest = f64::MAX;
-        for _ in 0..2 {
-            let started = Instant::now();
-            let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
-            let elapsed = started.elapsed().as_secs_f64();
-            assert!(elapsed < 60.0, "length={length}: {elapsed:.2}s");
-            let functions = &facts.facts.functions;
-            assert_eq!(functions.len(), links / length, "length={length}");
-            for f in functions {
-                assert_eq!(f.mutated_params, ["a"], "length={length}: {}", f.id);
+    let took = timed(3.0, 1.0, || {
+        let mut took = Vec::new();
+        for length in [20usize, 600] {
+            let dir = tempfile::tempdir().unwrap();
+            let src = dir.path().join("src");
+            chain_length_shapes(&src, links, length);
+            let mut fastest = f64::MAX;
+            for _ in 0..2 {
+                let started = Instant::now();
+                let facts =
+                    rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+                let elapsed = started.elapsed().as_secs_f64();
+                assert!(elapsed < 60.0, "length={length}: {elapsed:.2}s");
+                let functions = &facts.facts.functions;
+                assert_eq!(functions.len(), links / length, "length={length}");
+                for f in functions {
+                    assert_eq!(f.mutated_params, ["a"], "length={length}: {}", f.id);
+                }
+                fastest = fastest.min(elapsed);
             }
-            fastest = fastest.min(elapsed);
+            took.push(fastest);
         }
-        took.push(fastest);
-    }
+        took
+    });
     assert!(
         took[1] < 3.0 * took[0] + 1.0,
         "chains of 20 {:.2}s, chains of 600 {:.2}s",
@@ -5375,35 +5611,39 @@ fn replaced_copy_shapes(src: &Path, n: usize) {
 /// (4000 within three times 2000 plus a second).
 #[test]
 fn ts_facts_of_2000_replaced_copies_read_in_time() {
-    let mut took = Vec::new();
-    for n in [2000usize, 4000] {
-        let dir = tempfile::tempdir().unwrap();
-        let src = dir.path().join("src");
-        replaced_copy_shapes(&src, n);
-        let mut fastest = f64::MAX;
-        for _ in 0..2 {
-            let started = Instant::now();
-            let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
-            let elapsed = started.elapsed().as_secs_f64();
-            assert!(elapsed < 60.0, "n={n}: {elapsed:.2}s");
-            let params = |id: &str| {
-                facts
-                    .facts
-                    .functions
-                    .iter()
-                    .find(|f| f.id == id)
-                    .unwrap_or_else(|| panic!("{id}"))
-                    .mutated_params
-                    .clone()
-            };
-            for i in [0, n - 1] {
-                assert_eq!(params(&format!("core.ts:f{i}")), ["a"], "f{i}");
-                assert!(params(&format!("core.ts:g{i}")).is_empty(), "g{i}");
+    let took = timed(3.0, 1.0, || {
+        let mut took = Vec::new();
+        for n in [2000usize, 4000] {
+            let dir = tempfile::tempdir().unwrap();
+            let src = dir.path().join("src");
+            replaced_copy_shapes(&src, n);
+            let mut fastest = f64::MAX;
+            for _ in 0..2 {
+                let started = Instant::now();
+                let facts =
+                    rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+                let elapsed = started.elapsed().as_secs_f64();
+                assert!(elapsed < 60.0, "n={n}: {elapsed:.2}s");
+                let params = |id: &str| {
+                    facts
+                        .facts
+                        .functions
+                        .iter()
+                        .find(|f| f.id == id)
+                        .unwrap_or_else(|| panic!("{id}"))
+                        .mutated_params
+                        .clone()
+                };
+                for i in [0, n - 1] {
+                    assert_eq!(params(&format!("core.ts:f{i}")), ["a"], "f{i}");
+                    assert!(params(&format!("core.ts:g{i}")).is_empty(), "g{i}");
+                }
+                fastest = fastest.min(elapsed);
             }
-            fastest = fastest.min(elapsed);
+            took.push(fastest);
         }
-        took.push(fastest);
-    }
+        took
+    });
     assert!(
         took[1] < 3.0 * took[0] + 1.0,
         "n=2000 {:.2}s, n=4000 {:.2}s",
@@ -5505,56 +5745,60 @@ fn module_name_shapes(src: &Path, n: usize) {
 /// bindings), and the reversed chain ran its recursion out of stack.
 #[test]
 fn ts_facts_of_2000_module_names_read_in_time() {
-    let mut took = Vec::new();
-    for n in [2000usize, 4000] {
-        let dir = tempfile::tempdir().unwrap();
-        let src = dir.path().join("src");
-        module_name_shapes(&src, n);
-        let mut fastest = f64::MAX;
-        for _ in 0..2 {
-            let started = Instant::now();
-            let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
-            let elapsed = started.elapsed().as_secs_f64();
-            assert!(elapsed < 60.0, "n={n}: {elapsed:.2}s");
-            let f = |id: &str| {
-                facts
-                    .facts
-                    .functions
-                    .iter()
-                    .find(|f| f.id == id)
-                    .unwrap_or_else(|| panic!("{id}"))
-            };
-            let last = n - 1;
-            let alias = f(&format!("aliases.ts:f{last}"));
-            assert!(
-                alias.builtins.contains(&"console.log".to_string()),
-                "{:?}",
-                alias.builtins
-            );
-            assert!(
-                f("reversed.ts:rolled")
-                    .builtins
-                    .contains(&"Math.random".to_string())
-            );
-            assert!(f("states.ts:stamp").builtins.contains(&"Date".to_string()));
-            let t = f(&format!("called.ts:t{last}"));
-            assert_eq!(t.writes_state, [format!("called.ts:c{last}")]);
-            assert!(t.builtins.contains(&"Math.random".to_string()));
-            assert_eq!(
-                f(&format!("methods.ts:u{last}")).writes_state,
-                [format!("methods.ts:o{last}")]
-            );
-            assert_eq!(
-                f(&format!("closures.ts:r{last}")).reads_changing_state,
-                [
-                    format!("closures.ts:h{last}"),
-                    format!("closures.ts:s{last}")
-                ]
-            );
-            fastest = fastest.min(elapsed);
+    let took = timed(3.0, 1.0, || {
+        let mut took = Vec::new();
+        for n in [2000usize, 4000] {
+            let dir = tempfile::tempdir().unwrap();
+            let src = dir.path().join("src");
+            module_name_shapes(&src, n);
+            let mut fastest = f64::MAX;
+            for _ in 0..2 {
+                let started = Instant::now();
+                let facts =
+                    rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+                let elapsed = started.elapsed().as_secs_f64();
+                assert!(elapsed < 60.0, "n={n}: {elapsed:.2}s");
+                let f = |id: &str| {
+                    facts
+                        .facts
+                        .functions
+                        .iter()
+                        .find(|f| f.id == id)
+                        .unwrap_or_else(|| panic!("{id}"))
+                };
+                let last = n - 1;
+                let alias = f(&format!("aliases.ts:f{last}"));
+                assert!(
+                    alias.builtins.contains(&"console.log".to_string()),
+                    "{:?}",
+                    alias.builtins
+                );
+                assert!(
+                    f("reversed.ts:rolled")
+                        .builtins
+                        .contains(&"Math.random".to_string())
+                );
+                assert!(f("states.ts:stamp").builtins.contains(&"Date".to_string()));
+                let t = f(&format!("called.ts:t{last}"));
+                assert_eq!(t.writes_state, [format!("called.ts:c{last}")]);
+                assert!(t.builtins.contains(&"Math.random".to_string()));
+                assert_eq!(
+                    f(&format!("methods.ts:u{last}")).writes_state,
+                    [format!("methods.ts:o{last}")]
+                );
+                assert_eq!(
+                    f(&format!("closures.ts:r{last}")).reads_changing_state,
+                    [
+                        format!("closures.ts:h{last}"),
+                        format!("closures.ts:s{last}")
+                    ]
+                );
+                fastest = fastest.min(elapsed);
+            }
+            took.push(fastest);
         }
-        took.push(fastest);
-    }
+        took
+    });
     assert!(
         took[1] < 3.0 * took[0] + 1.0,
         "n=2000 {:.2}s, n=4000 {:.2}s",
@@ -5604,36 +5848,40 @@ fn worst_shapes(src: &Path, n: usize) {
 /// The facts of the worst shapes, n = 2000 and 4000, read in linear time.
 #[test]
 fn ts_facts_of_2000_read_in_time() {
-    let mut took = Vec::new();
-    for n in [2000usize, 4000] {
-        let dir = tempfile::tempdir().unwrap();
-        let src = dir.path().join("src");
-        worst_shapes(&src, n);
-        let mut fastest = f64::MAX;
-        for _ in 0..2 {
-            let started = Instant::now();
-            let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
-            let elapsed = started.elapsed().as_secs_f64();
-            assert!(elapsed < 60.0, "n={n}: {elapsed:.2}s");
-            let f = |id: &str| {
-                facts
-                    .facts
-                    .functions
-                    .iter()
-                    .find(|f| f.id == id)
-                    .unwrap_or_else(|| panic!("{id}"))
-            };
-            assert_eq!(
-                f(&format!("chain.ts:f{}", n - 1)).calls,
-                [format!("chain.ts:f{}", n - 2)]
-            );
-            assert!(f(&format!("same.ts:K{}.run", n - 1)).method);
-            assert_eq!(f("pushes.ts:fill").mutated_params, ["xs"]);
-            assert!(facts.positions.contains_key(&format!("same.ts:h{}", n - 1)));
-            fastest = fastest.min(elapsed);
+    let took = timed(3.0, 1.0, || {
+        let mut took = Vec::new();
+        for n in [2000usize, 4000] {
+            let dir = tempfile::tempdir().unwrap();
+            let src = dir.path().join("src");
+            worst_shapes(&src, n);
+            let mut fastest = f64::MAX;
+            for _ in 0..2 {
+                let started = Instant::now();
+                let facts =
+                    rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+                let elapsed = started.elapsed().as_secs_f64();
+                assert!(elapsed < 60.0, "n={n}: {elapsed:.2}s");
+                let f = |id: &str| {
+                    facts
+                        .facts
+                        .functions
+                        .iter()
+                        .find(|f| f.id == id)
+                        .unwrap_or_else(|| panic!("{id}"))
+                };
+                assert_eq!(
+                    f(&format!("chain.ts:f{}", n - 1)).calls,
+                    [format!("chain.ts:f{}", n - 2)]
+                );
+                assert!(f(&format!("same.ts:K{}.run", n - 1)).method);
+                assert_eq!(f("pushes.ts:fill").mutated_params, ["xs"]);
+                assert!(facts.positions.contains_key(&format!("same.ts:h{}", n - 1)));
+                fastest = fastest.min(elapsed);
+            }
+            took.push(fastest);
         }
-        took.push(fastest);
-    }
+        took
+    });
     assert!(
         took[1] < 3.0 * took[0] + 1.0,
         "n=2000 {:.2}s, n=4000 {:.2}s",
@@ -5646,22 +5894,25 @@ fn ts_facts_of_2000_read_in_time() {
 /// n interfaces, the spreading and the bundles), n = 2000 and 4000.
 #[test]
 fn ts_suggest_of_2000_functions_runs_in_time() {
-    let mut took = Vec::new();
-    for n in [2000usize, 4000] {
-        let dir = tempfile::tempdir().unwrap();
-        let project = dir.path().join("p");
-        worst_shapes(&project.join("src"), n);
-        let started = Instant::now();
-        let report = suggest(&project, dir.path());
-        let elapsed = started.elapsed().as_secs_f64();
-        assert!(elapsed < 120.0, "n={n}: {elapsed:.2}s");
-        let g = entry(&report, &format!("same.ts:g{}", n - 1));
-        assert!(codes(g).is_empty(), "{g}");
-        let top = entry(&report, &format!("chain.ts:f{}", n - 1));
-        assert_eq!(top["bundle_size"], 500.min(n - 1), "{top}");
-        assert!(codes(entry(&report, "pushes.ts:fill")).contains(&"mutates_args".to_string()));
-        took.push(elapsed);
-    }
+    let took = timed(3.0, 2.0, || {
+        let mut took = Vec::new();
+        for n in [2000usize, 4000] {
+            let dir = tempfile::tempdir().unwrap();
+            let project = dir.path().join("p");
+            worst_shapes(&project.join("src"), n);
+            let started = Instant::now();
+            let report = suggest(&project, dir.path());
+            let elapsed = started.elapsed().as_secs_f64();
+            assert!(elapsed < 120.0, "n={n}: {elapsed:.2}s");
+            let g = entry(&report, &format!("same.ts:g{}", n - 1));
+            assert!(codes(g).is_empty(), "{g}");
+            let top = entry(&report, &format!("chain.ts:f{}", n - 1));
+            assert_eq!(top["bundle_size"], 500.min(n - 1), "{top}");
+            assert!(codes(entry(&report, "pushes.ts:fill")).contains(&"mutates_args".to_string()));
+            took.push(elapsed);
+        }
+        took
+    });
     assert!(
         took[1] < 3.0 * took[0] + 2.0,
         "n=2000 {:.2}s, n=4000 {:.2}s",
@@ -5679,49 +5930,52 @@ fn ts_suggest_of_2000_functions_runs_in_time() {
 /// arguments apart.
 #[test]
 fn ts_observe_of_2000_functions_runs_in_time() {
-    let mut took = Vec::new();
-    for n in [2000usize, 4000] {
-        let dir = tempfile::tempdir().unwrap();
-        let sample = dir.path().join("many");
-        write(
-            &sample.join("sample.toml"),
-            "name = \"many\"\nlang = \"ts\"\ndescription = \"many functions\"\n\n[original]\nrun = [\"node\", \"--disable-warning=ExperimentalWarning\", \"{src}/main.ts\"]\n\n[rust]\nbin = \"many\"\n",
-        );
-        write(&sample.join("cases/plain/case.toml"), "args = []\n");
-        write(&sample.join("src/package.json"), "{\"type\": \"module\"}\n");
-        let mut core = String::new();
-        for i in 0..n {
-            core.push_str(&format!(
+    let took = timed(3.0, 2.0, || {
+        let mut took = Vec::new();
+        for n in [2000usize, 4000] {
+            let dir = tempfile::tempdir().unwrap();
+            let sample = dir.path().join("many");
+            write(
+                &sample.join("sample.toml"),
+                "name = \"many\"\nlang = \"ts\"\ndescription = \"many functions\"\n\n[original]\nrun = [\"node\", \"--disable-warning=ExperimentalWarning\", \"{src}/main.ts\"]\n\n[rust]\nbin = \"many\"\n",
+            );
+            write(&sample.join("cases/plain/case.toml"), "args = []\n");
+            write(&sample.join("src/package.json"), "{\"type\": \"module\"}\n");
+            let mut core = String::new();
+            for i in 0..n {
+                core.push_str(&format!(
                 "export function f{i}(xs: number[][]): number[] {{\n  return xs[{}];\n}}\n\nexport function g{i}(xs: number[][]): number[] {{\n  return [xs.length + {i}];\n}}\n\n",
                 i % 7
             ));
+            }
+            write(&sample.join("src/core.ts"), &core);
+            write(
+                &sample.join("src/main.ts"),
+                &format!(
+                    "import * as core from \"./core.ts\";\n\nconst data: number[][] = [];\nfor (let i = 0; i < {n}; i++) data.push([i]);\nconst table = core as unknown as Record<string, (xs: number[][]) => number[]>;\nlet t = 0;\nfor (let i = 0; i < {n}; i++) {{\n  t += table[`f${{i}}`](data)[0] + table[`g${{i}}`](data)[0];\n}}\nconsole.log(t);\n"
+                ),
+            );
+            let out = rustport().arg("record").arg(&sample).output().unwrap();
+            assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+            let started = Instant::now();
+            let report = suggest(&sample, dir.path());
+            let elapsed = started.elapsed().as_secs_f64();
+            assert!(elapsed < 120.0, "n={n}: {elapsed:.2}s");
+            assert_eq!(report["partly_checked_cases"], serde_json::json!(["plain"]));
+            let f0 = entry(&report, "core.ts:f0");
+            assert!(codes(f0).contains(&"returns_argument".to_string()), "{f0}");
+            let g0 = entry(&report, "core.ts:g0");
+            assert!(codes(g0).is_empty(), "{g0}");
+            // Past the budget nothing is known about the last ones (issue #99).
+            let last = entry(&report, &format!("core.ts:g{}", n - 1));
+            assert!(
+                codes(last).contains(&"cost_unchecked".to_string()),
+                "{last}"
+            );
+            took.push(elapsed);
         }
-        write(&sample.join("src/core.ts"), &core);
-        write(
-            &sample.join("src/main.ts"),
-            &format!(
-                "import * as core from \"./core.ts\";\n\nconst data: number[][] = [];\nfor (let i = 0; i < {n}; i++) data.push([i]);\nconst table = core as unknown as Record<string, (xs: number[][]) => number[]>;\nlet t = 0;\nfor (let i = 0; i < {n}; i++) {{\n  t += table[`f${{i}}`](data)[0] + table[`g${{i}}`](data)[0];\n}}\nconsole.log(t);\n"
-            ),
-        );
-        let out = rustport().arg("record").arg(&sample).output().unwrap();
-        assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
-        let started = Instant::now();
-        let report = suggest(&sample, dir.path());
-        let elapsed = started.elapsed().as_secs_f64();
-        assert!(elapsed < 120.0, "n={n}: {elapsed:.2}s");
-        assert_eq!(report["partly_checked_cases"], serde_json::json!(["plain"]));
-        let f0 = entry(&report, "core.ts:f0");
-        assert!(codes(f0).contains(&"returns_argument".to_string()), "{f0}");
-        let g0 = entry(&report, "core.ts:g0");
-        assert!(codes(g0).is_empty(), "{g0}");
-        // Past the budget nothing is known about the last ones (issue #99).
-        let last = entry(&report, &format!("core.ts:g{}", n - 1));
-        assert!(
-            codes(last).contains(&"cost_unchecked".to_string()),
-            "{last}"
-        );
-        took.push(elapsed);
-    }
+        took
+    });
     assert!(
         took[1] < 3.0 * took[0] + 2.0,
         "n=2000 {:.2}s, n=4000 {:.2}s",
@@ -5737,38 +5991,40 @@ fn ts_observe_of_2000_functions_runs_in_time() {
 /// per chosen function costs 1 s and 3.9 s more and must not pass.
 #[test]
 fn linking_2000_ts_functions_runs_in_time() {
-    let mut took = Vec::new();
-    for n in [2000usize, 4000] {
-        let mut functions = Vec::new();
-        for i in 0..n {
-            functions.push((format!("same.ts:g{i}"), format!("g{i}")));
-            functions.push((format!("same.ts:h{i}"), format!("h{i}")));
+    let took = timed(2.5, 0.5, || {
+        let mut took = Vec::new();
+        for n in [2000usize, 4000] {
+            let mut functions = Vec::new();
+            for i in 0..n {
+                functions.push((format!("same.ts:g{i}"), format!("g{i}")));
+                functions.push((format!("same.ts:h{i}"), format!("h{i}")));
+            }
+            let exports: Vec<String> = (0..functions.len()).map(|i| format!("f{i}")).collect();
+            let json = rustport::partial::ts::link_json(
+                "link",
+                functions.iter().zip(&exports).map(|((id, name), e)| {
+                    (id.as_str(), "same.ts", name.as_str(), Some(e.as_str()))
+                }),
+            );
+            let mut fastest = f64::MAX;
+            for _ in 0..2 {
+                let dir = tempfile::tempdir().unwrap();
+                let src = dir.path().join("src");
+                worst_shapes(&src, n);
+                let started = Instant::now();
+                rustport::partial::ts::link(&src, &json).unwrap_or_else(|e| panic!("{e:?}"));
+                let elapsed = started.elapsed().as_secs_f64();
+                assert!(elapsed < 60.0, "n={n}: {elapsed:.2}s");
+                let text = fs::read_to_string(src.join("same.ts")).unwrap();
+                assert_eq!(text.matches("__rp_link.ext.f").count(), 2 * n);
+                assert_eq!(text.matches("__rp_link.register(").count(), 2 * n);
+                assert!(src.join("__rustport_link.cjs").is_file());
+                fastest = fastest.min(elapsed);
+            }
+            took.push(fastest);
         }
-        let exports: Vec<String> = (0..functions.len()).map(|i| format!("f{i}")).collect();
-        let json = rustport::partial::ts::link_json(
-            "link",
-            functions
-                .iter()
-                .zip(&exports)
-                .map(|((id, name), e)| (id.as_str(), "same.ts", name.as_str(), Some(e.as_str()))),
-        );
-        let mut fastest = f64::MAX;
-        for _ in 0..2 {
-            let dir = tempfile::tempdir().unwrap();
-            let src = dir.path().join("src");
-            worst_shapes(&src, n);
-            let started = Instant::now();
-            rustport::partial::ts::link(&src, &json).unwrap_or_else(|e| panic!("{e:?}"));
-            let elapsed = started.elapsed().as_secs_f64();
-            assert!(elapsed < 60.0, "n={n}: {elapsed:.2}s");
-            let text = fs::read_to_string(src.join("same.ts")).unwrap();
-            assert_eq!(text.matches("__rp_link.ext.f").count(), 2 * n);
-            assert_eq!(text.matches("__rp_link.register(").count(), 2 * n);
-            assert!(src.join("__rustport_link.cjs").is_file());
-            fastest = fastest.min(elapsed);
-        }
-        took.push(fastest);
-    }
+        took
+    });
     assert!(
         took[1] < 2.5 * took[0] + 0.5,
         "n=2000 {:.2}s, n=4000 {:.2}s",

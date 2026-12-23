@@ -266,6 +266,10 @@ pub struct Skeleton {
     /// (Rust module, struct name). Partial conversion reads its records'
     /// fields there. Empty for C and Go.
     pub classes: BTreeMap<(String, String), (String, String)>,
+    /// The line of the crate's root that lets rustc follow types that hold
+    /// each other in a long chain or a large circle ([`recursion_limit`]).
+    /// Empty for every other program, and for C and Go.
+    pub recursion_limit: String,
 }
 
 /// How a C crate starts (see [`Skeleton::main_rs`]).
@@ -300,6 +304,20 @@ struct PythonEntry {
     /// Modules with top-level statements that the entry file loads,
     /// directly or not, imports first.
     inits: Vec<String>,
+    /// The program may add floats with the built-in `sum` (issue #188).
+    float_sums: bool,
+    /// The minor version of the Python 3 the original runs with.
+    minor: Option<u32>,
+}
+
+/// The minor version of the Python that ran the cases, else of the one that
+/// read the sources (`python 3.12.3`).
+fn python_minor(program: &Program) -> Option<u32> {
+    let version = program
+        .python
+        .as_deref()
+        .or_else(|| program.frontend.strip_prefix("python "))?;
+    version.strip_prefix("3.")?.split('.').next()?.parse().ok()
 }
 
 /// The last part of the [`Placed::id`] of a model's `use` line
@@ -486,6 +504,7 @@ pub fn generate(program: &Program, package: &str) -> Skeleton {
             notes.push(format!("{file}: {ts_name}: {reason}"));
         }
     }
+    notes.append(&mut types.boxed);
 
     let mut builder = Gen {
         program,
@@ -544,7 +563,20 @@ pub fn generate(program: &Program, package: &str) -> Skeleton {
         mode_caps: mode_caps(program),
         mode_caps_widened: Vec::new(),
         classes,
+        recursion_limit: recursion_limit(builder.types.depth),
     }
+}
+
+/// rustc gives up at 128 types inside each other when it looks for what a
+/// value drops (E0320) and how large it is: 64 interfaces whose field is
+/// `Next | null`. For a program that comes near it, the attribute of the
+/// crate's root that raises the limit, with room for what one level of
+/// `depth` may cost rustc in the steps after the check.
+fn recursion_limit(depth: usize) -> String {
+    if depth <= 96 {
+        return String::new();
+    }
+    format!("#![recursion_limit = \"{}\"]\n", depth * 4)
 }
 
 /// A Python method name in Rust: a dunder method is `py_` and its name
@@ -797,7 +829,8 @@ impl Gen<'_> {
     /// modules can refer to them.
     fn name_values(&mut self) {
         for module in &self.program.modules {
-            let mut taken: BTreeSet<String> = BTreeSet::new();
+            // `struct N(..)` is a function `N` as well: `const n` is `N2`.
+            let mut taken = self.types.wrappers(&self.modules_by_file[&module.file]);
             for item in &module.items {
                 let name = match item {
                     Item::Function(f) => names::value(names::snake(&f.name)),
@@ -917,7 +950,7 @@ impl Gen<'_> {
         }
         if let Some(decls) = self.types.decls.get(&rust_mod) {
             for decl in decls {
-                header.push_str(decl);
+                header.push_str(&decl.code(self.python));
                 header.push('\n');
             }
         }
@@ -1147,6 +1180,7 @@ impl Gen<'_> {
         }
         let self_ty = RTy::Named {
             path: owner.clone(),
+            args: Vec::new(),
             copy: false,
             plain: true,
             hashable: false,
@@ -1659,6 +1693,8 @@ impl Gen<'_> {
             module,
             script,
             inits,
+            float_sums: !self.program.float_sums.is_empty(),
+            minor: python_minor(self.program),
         }
     }
 
@@ -1829,6 +1865,12 @@ fn rule_initializer(ty: &RTy, init: Option<&str>) -> Option<String> {
 }
 
 impl Skeleton {
+    /// Python: whether the program may add floats with the built-in `sum`
+    /// (issue #188).
+    pub fn sums_floats(&self) -> bool {
+        self.python.as_ref().is_some_and(|p| p.float_sums)
+    }
+
     /// Whether the crate is converted from Python (its prompts, runtime
     /// and answer checks differ from TypeScript's).
     pub fn is_python(&self) -> bool {
@@ -1939,7 +1981,8 @@ impl Skeleton {
             None => ("TypeScript", "js"),
         };
         let mut code = format!(
-            "//! Converted from {language} by rustport.\n\n#![forbid(unsafe_code)]\n#![allow(\n    dead_code,\n    unused_imports,\n    unused_variables,\n    unused_mut,\n    unreachable_code,\n    non_snake_case,\n    clippy::all\n)]\n\nmod {runtime};\nmod thrown;\n",
+            "//! Converted from {language} by rustport.\n\n#![forbid(unsafe_code)]\n{}#![allow(\n    dead_code,\n    unused_imports,\n    unused_variables,\n    unused_mut,\n    unreachable_code,\n    non_snake_case,\n    clippy::all\n)]\n\nmod {runtime};\nmod thrown;\n",
+            self.recursion_limit
         );
         let mut names: Vec<&str> = self.modules.iter().map(|m| m.name.as_str()).collect();
         names.sort();
@@ -1959,6 +2002,10 @@ impl Skeleton {
                 mode_caps::show(self.mode_caps.folder)
             );
             let _ = writeln!(code, "    py::sys::set_script({:?});", entry.script);
+            // The runtime's `sum` follows 3.14 unless told otherwise.
+            if let Some(minor) = entry.minor.filter(|m| entry.float_sums && *m < 14) {
+                let _ = writeln!(code, "    py::set_python_minor({minor});");
+            }
             for module in &entry.inits {
                 let _ = writeln!(code, "    {module}::module_init();");
             }

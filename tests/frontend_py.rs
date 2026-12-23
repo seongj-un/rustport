@@ -572,6 +572,163 @@ print(settings.MODE, app.settings.MODE)
     );
 }
 
+/// The lines of main.py marked as using a project module as a value, and
+/// those marked as only testing one or reading a name of it.
+fn module_value_lines(files: &[(&str, &str)]) -> (Vec<u32>, Vec<u32>) {
+    let dir = tempfile::tempdir().unwrap();
+    for (file, text) in files {
+        let path = dir.path().join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+    let lines = |construct: &str| {
+        program
+            .unsupported
+            .iter()
+            .filter(|u| u.file == "main.py" && u.construct.starts_with(construct))
+            .map(|u| u.line)
+            .collect()
+    };
+    (
+        lines("project module used as a value"),
+        lines("project module only tested or read by name"),
+    )
+}
+
+/// Review of PR #140: a package whose `__init__` binds a submodule's name
+/// to what the submodule defines (`from .run import run`) gives readers
+/// that, not the module. A name bound to something of another module
+/// (which one is there depends on what was imported last), to a module the
+/// submodule imports, or twice, still counts as the submodule.
+#[test]
+fn a_function_named_like_its_submodule_is_not_the_module() {
+    let (value, _) = module_value_lines(&[
+        (
+            "pkg/__init__.py",
+            "from .run import run\nfrom .label import TEXT as label\nfrom .run import run as both\nfrom .conf import consts as conf\nfrom .twice import twice\nfrom . import twice\n",
+        ),
+        ("pkg/run.py", "def run(n: int) -> int:\n    return n + 2\n"),
+        ("pkg/label.py", "TEXT = \"a\"\n"),
+        ("pkg/both.py", "MODE = 1\n"),
+        ("pkg/conf.py", "import consts\n"),
+        ("pkg/twice.py", "def twice() -> None:\n    pass\n"),
+        ("pkg/plain.py", "MODE = 1\n"),
+        ("consts.py", "MODE = 1\n"),
+        (
+            "main.py",
+            r#"import pkg
+from pkg import both, conf, label, plain, run, twice
+
+
+def show(f: object) -> None:
+    print(f)
+
+
+show(run)
+show(pkg.run)
+show(label)
+show(both)
+show(conf)
+show(twice)
+show(plain)
+show(pkg.plain)
+"#,
+        ),
+    ]);
+    assert_eq!(value, [12, 13, 14, 15, 16]);
+}
+
+/// Review of PR #140: a name an inner function reads that is a parameter
+/// or local of a function around it is not the module of that name. One
+/// that function imports, or that none of them binds, still is.
+#[test]
+fn a_local_of_the_function_around_is_not_the_module() {
+    let (value, _) = module_value_lines(&[
+        ("flow.py", "MODE = 1\n"),
+        (
+            "main.py",
+            r#"import flow
+
+
+def local(use):
+    flow = "a"
+
+    def inner():
+        return use(flow)
+
+    return inner
+
+
+def parameter(use, flow):
+    def middle():
+        return lambda: use(flow)
+
+    return middle
+
+
+def imported(use):
+    import flow
+
+    def inner():
+        return use(flow)
+
+    return inner
+
+
+def module(use):
+    def inner():
+        return use(flow)
+
+    return inner
+
+
+class Holder:
+    flow = "a"
+
+    def read(self, use):
+        return use(flow)
+"#,
+        ),
+    ]);
+    assert_eq!(value, [24, 31, 40]);
+}
+
+/// Review of PR #140: asking whether a module is None, true or has an
+/// attribute, and `getattr` with a name written out, keep no module, so
+/// they are only noted. `getattr` with a computed name or of a submodule
+/// or class, a module `or` gives, and a file's own `getattr` still stop.
+#[test]
+fn a_module_only_tested_or_read_by_name_does_not_stop() {
+    let main = r#"import app
+import app.settings as settings
+
+
+def tests(ok: bool, name: str) -> None:
+    if settings is not None and ok:
+        print("a")
+    while not settings:
+        break
+    print(1 if settings else 2, hasattr(settings, "MODE"))
+    print(getattr(settings, "MODE"), getattr(settings, "NONE", 3))
+    print(getattr(settings, name))
+    getattr(app, "settings").MODE = 5
+    getattr(settings, "Config").MODE = 5
+    m = settings or None
+    print(settings == 1, getattr(ok, "real", settings))
+"#;
+    let settings = "MODE = 1\n\n\nclass Config:\n    MODE = 1\n";
+    let files = [("app/__init__.py", ""), ("app/settings.py", settings)];
+    let (value, noted) = module_value_lines(&[files[0], files[1], ("main.py", main)]);
+    assert_eq!(value, [12, 13, 14, 15, 16, 16]);
+    assert_eq!(noted, [6, 8, 10, 10, 11, 11]);
+
+    let own = format!("{main}\n\ndef getattr(m, name, other=None):\n    m.MODE = 5\n");
+    let (value, noted) = module_value_lines(&[files[0], files[1], ("main.py", &own)]);
+    assert_eq!(value, [11, 11, 12, 13, 14, 15, 16, 16]);
+    assert_eq!(noted, [6, 8, 10, 10]);
+}
+
 /// Issue #83 (a regression from #79): a parameter, local, comprehension
 /// target or class attribute that only shares a project module's name is
 /// not the module, so reading it does not stop. A name the function
@@ -1134,10 +1291,11 @@ class Local:
 }
 
 /// Issue #89: following names given an object's class costs their number.
-/// Two shapes in a file that names no project class (it was not read
-/// further before): a chain of n names from `a0 = type(self)` written in
-/// reverse order with a store through each, and n functions each with
-/// `k = type(obj)` and a store through `k`. Every store is listed once.
+/// Two shapes: a chain of n names from `a0 = type(self)` written in
+/// reverse order with a store through each, in a method of a class (its
+/// file was read further before too), and n functions each with `k =
+/// type(obj)` and a store through `k`, in a file that names no project
+/// class (it was not). Every store is listed once.
 /// n=2000 and 4000, each run twice keeping the faster: twice the names
 /// take under three times as long plus a second (measured: about 2x).
 /// That refuses a walk of the file at each store. It does not refuse a
@@ -1190,6 +1348,513 @@ fn object_class_alias_lookups_cost_their_number() {
             took[1]
         );
     }
+}
+
+/// Issue #120: in a file that names no project module or class, a name
+/// assigned a name given an object's class (`again = k`, and `last =
+/// again` written before it) is followed like in any other file: each
+/// store through one is listed, and a name of the chain that only holds
+/// the object is not.
+#[test]
+fn a_chain_of_class_names_is_followed_in_a_file_that_names_no_class() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.py"),
+        r#"def reset(obj):
+    for _ in range(2):
+        last = again
+        k = type(obj)
+        again = k
+    again.count = 1
+    last.count = 2
+    same = obj
+    same.count = 3
+"#,
+    )
+    .unwrap();
+    let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+    let stops: Vec<(u32, &str)> = program
+        .unsupported
+        .iter()
+        .map(|u| (u.line, u.excerpt.as_str()))
+        .collect();
+    assert_eq!(stops, [(6, "again.count = 1"), (7, "last.count = 2")]);
+}
+
+/// The class attribute marks of the project in `dir`: (file, line).
+fn class_attribute_marks(dir: &Path) -> Vec<(String, u32)> {
+    let program = extract_py(dir, None).unwrap_or_else(|e| panic!("{e:?}"));
+    let mut marks: Vec<(String, u32)> = program
+        .unsupported
+        .iter()
+        .filter(|u| u.construct.starts_with("class attribute set"))
+        .map(|u| (u.file.clone(), u.line))
+        .collect();
+    marks.sort_unstable();
+    marks
+}
+
+/// Review of PR #140: setting `__module__`, `__qualname__` or `__doc__` of
+/// a class is only noted while nothing in the project reads that name:
+/// the rules write none of them as a constant. Any other attribute stops,
+/// and so does each of the three once some file reads it.
+#[test]
+fn class_descriptions_nothing_reads_do_not_stop() {
+    let main = r#"class Bad(ValueError):
+    """Sets __module__, __qualname__ and __doc__ below."""
+
+    @classmethod
+    def name(cls) -> None:
+        cls.__doc__ = "c"
+
+
+Bad.__module__ = "app"
+setattr(Bad, "__qualname__", "Worse")
+type(Bad()).__doc__ = "b"
+alias = type(Bad())
+alias.__module__ = "app"
+Bad.__name__ = "Worse"
+Bad.MODE = 1
+setattr(Bad, input(), 1)
+"#;
+    let marks = |other: &str| -> (Vec<u32>, Vec<u32>) {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("main.py"), main).unwrap();
+        fs::write(dir.path().join("other.py"), other).unwrap();
+        let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+        let lines = |construct: &str| {
+            let found = program.unsupported.iter();
+            let mut found: Vec<u32> = found
+                .filter(|u| u.construct.starts_with(construct))
+                .map(|u| u.line)
+                .collect();
+            found.sort_unstable();
+            found
+        };
+        (lines("class attribute set"), lines("class __"))
+    };
+    let all = [6, 9, 10, 11, 13];
+    // The module's own docstring is another `__doc__`.
+    assert_eq!(marks("print(__doc__)\n"), (vec![14, 15, 16], all.to_vec()));
+    for (other, read) in [
+        ("def f(x):\n    return x.__module__\n", vec![9, 13]),
+        (
+            "def f(x):\n    return getattr(x, \"__qualname__\")\n",
+            vec![10],
+        ),
+        (
+            "def f(x):\n    return \"{0.__doc__}\".format(x)\n",
+            vec![6, 11],
+        ),
+        ("from inspect import getdoc as doc\n", vec![6, 11]),
+        (
+            "import dataclasses\n\n\n@dataclasses.dataclass\nclass R:\n    n: int\n",
+            vec![10],
+        ),
+    ] {
+        let (stops, noted) = marks(other);
+        let mut expected = [vec![14, 15, 16], read.clone()].concat();
+        expected.sort_unstable();
+        assert_eq!(stops, expected, "{other}");
+        let left: Vec<u32> = all.into_iter().filter(|l| !read.contains(l)).collect();
+        assert_eq!(noted, left, "{other}");
+    }
+}
+
+/// Issue #120: a class assigned to a `nonlocal` name is the enclosing
+/// function's, so a store through it there or in a sibling function is a
+/// class attribute store. The nearest function that has the name counts:
+/// not the module's name, nor a local of another function (`apart`).
+#[test]
+fn class_attribute_stores_through_a_nonlocal_name_stop() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.py"),
+        r#"def outer(shop):
+    k = None
+
+    def pick():
+        nonlocal k
+        k = type(shop)
+
+    def bump():
+        k.count = 1
+
+    pick()
+    bump()
+    k.count = 2
+
+
+def deep(shop):
+    k = None
+
+    def middle():
+        def pick():
+            nonlocal k
+            k = shop.__class__
+
+        pick()
+
+    middle()
+    k.count = 3
+
+
+def apart(shop):
+    k = shop
+
+    def pick():
+        k = type(shop)
+        return k
+
+    pick()
+    k.count = 4
+
+
+kind = None
+
+
+def nearer(shop):
+    kind = shop
+
+    def pick():
+        nonlocal kind
+        kind = type(shop)
+
+    pick()
+
+
+def module_wide():
+    kind.count = 5
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        class_attribute_marks(dir.path()),
+        [
+            ("main.py".to_string(), 9),
+            ("main.py".to_string(), 13),
+            ("main.py".to_string(), 27),
+        ]
+    );
+}
+
+/// Issue #120: a module's top-level name given a class (`kind =
+/// type(SHOP)`, `again = other`, `other = Config`) is a class where
+/// another module imports it, also re-exported, or reaches it through the
+/// module (`shop.kind.count = ..`). A name given an instance is not.
+#[test]
+fn class_attribute_stores_through_an_imported_alias_stop() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("shop.py"),
+        "class Shop:\n    count = 0\n\n\nclass Config:\n    MODE = 1\n\n\nSHOP = Shop()\nkind = type(SHOP)\nother = Config\nagain = other\nmade = Config()\nlate = made\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("hub.py"),
+        "from shop import kind as shared\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("main.py"),
+        r#"import hub
+import shop
+from hub import shared
+from shop import again, kind, made
+
+
+def names():
+    kind.count = 1
+    again.MODE = 2
+    shared.count = 3
+    made.MODE = 4
+
+
+def chains():
+    shop.kind.count = 5
+    shop.again.MODE = 6
+    hub.shared.count = 7
+    shop.late.MODE = 8
+"#,
+    )
+    .unwrap();
+    let lines: Vec<u32> = class_attribute_marks(dir.path())
+        .into_iter()
+        .map(|(file, line)| {
+            assert_eq!(file, "main.py");
+            line
+        })
+        .collect();
+    assert_eq!(lines, [8, 9, 10, 15, 16, 17]);
+}
+
+/// Review of PR #140: `__new__`, `__init_subclass__` and
+/// `__class_getitem__` are handed the class without `@classmethod`, so a
+/// store through their first parameter is a class attribute store. Not
+/// through another parameter, nor through an object `__new__` made.
+#[test]
+fn class_attribute_stores_in_methods_handed_the_class_stop() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.py"),
+        r#"class Shop:
+    made = 0
+
+    def __new__(cls, other):
+        cls.made += 1
+        self = super().__new__(cls)
+        self.made = 2
+        other.made = 3
+        return self
+
+    def __init_subclass__(cls, /, extra=None):
+        cls.made += 1
+        extra.made = 4
+
+    def __class_getitem__(kind, key):
+        setattr(kind, "made", 5)
+        return kind
+
+    def plain(cls):
+        cls.made = 6
+"#,
+    )
+    .unwrap();
+    let lines: Vec<u32> = class_attribute_marks(dir.path())
+        .into_iter()
+        .map(|(_, line)| line)
+        .collect();
+    assert_eq!(lines, [5, 12, 16]);
+}
+
+/// Issue #120: `setattr` and `delattr` on a class are the store they
+/// stand for, in a function or at the top of a module, and so are writes
+/// through `globals()` for a module constant. `setattr` on an instance and
+/// reads of `globals()` get no such mark.
+#[test]
+fn constants_changed_by_setattr_and_globals_are_marked() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.py"),
+        r#"MODE = 1
+
+
+class Config:
+    MODE = 1
+
+    @classmethod
+    def put(cls):
+        setattr(cls, "MODE", 2)
+
+    def own(self):
+        setattr(self, "MODE", 3)
+        k = type(self)
+        delattr(k, "MODE")
+
+
+def setup(name):
+    globals()["MODE"] = 4
+    globals().update(MODE=5)
+    setattr(Config(), "MODE", 6)
+    return globals()["MODE"], globals().get(name)
+
+
+setattr(Config, "MODE", 7)
+del globals()["MODE"]
+"#,
+    )
+    .unwrap();
+    let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+    let lines = |prefix: &str| -> Vec<u32> {
+        let mut lines: Vec<u32> = program
+            .unsupported
+            .iter()
+            .filter(|u| u.construct.starts_with(prefix))
+            .map(|u| u.line)
+            .collect();
+        lines.sort_unstable();
+        lines
+    };
+    assert_eq!(lines(rustport::ir::CLASS_ATTRIBUTE_SET), [9, 14, 24]);
+    assert_eq!(lines(rustport::ir::MODULE_GLOBAL_SET), [18, 19, 25]);
+}
+
+/// Issue #135: a string with an unpaired surrogate is marked where it
+/// stands and its value is left out; the rest of the project is read. Two
+/// escapes that would make a pair are two unpaired ones in Python. Each
+/// shape sits beside the function `f`, which stays without a mark.
+#[test]
+fn a_string_with_an_unpaired_surrogate_is_marked_and_the_rest_is_read() {
+    let after = "\n\ndef f(x: int) -> int:\n    return x + 1\n";
+    for (what, text, line) in [
+        ("constant", r#"BAD = "\ud800""#, 1),
+        ("two halves", r#"BAD = "\ud83d\ude00""#, 1),
+        ("last code point", r#"BAD = "\udfff""#, 1),
+        ("dict key", r#"T = {"\ud800": 1}"#, 1),
+        ("f-string part", r#"BAD = f"{1}\ud800""#, 1),
+        ("f-string format", r#"BAD = f"{1:\ud800>3}""#, 1),
+        (
+            "default",
+            "def g(x: str = \"\\ud800\") -> str:\n    return x",
+            1,
+        ),
+        (
+            "f-string format in a default",
+            "def g(x: str = f\"{1:\\ud800>3}\") -> str:\n    return x",
+            1,
+        ),
+        (
+            "enum value",
+            "from enum import Enum\n\n\nclass E(Enum):\n    A = \"\\ud800\"",
+            5,
+        ),
+        (
+            "Literal",
+            "from typing import Literal\n\n\ndef g(x: Literal[\"a\", \"\\ud800\"]) -> str:\n    return x",
+            4,
+        ),
+        (
+            "Literal in a string annotation",
+            "from typing import Literal\n\n\ndef g(x: \"Literal['\\\\ud800']\") -> str:\n    return x",
+            4,
+        ),
+        (
+            "annotation",
+            "def g(x: \"\\ud800\") -> str:\n    return x",
+            1,
+        ),
+        ("class attribute", "class C:\n    TAG = \"\\ud800\"", 2),
+        (
+            "pattern",
+            "def g(x: str) -> int:\n    match x:\n        case \"\\ud800\":\n            return 1\n    return 0",
+            3,
+        ),
+        ("statement", r#"print("\ud800".isascii())"#, 1),
+        (
+            "docstring something reads",
+            "def g() -> None:\n    \"\"\"\\ud800\"\"\"\n\n\nprint(g.__doc__)",
+            2,
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("main.py"), format!("{text}{after}")).unwrap();
+        let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        let marks: Vec<(u32, &str)> = program
+            .unsupported
+            .iter()
+            .map(|u| (u.line, u.construct.as_str()))
+            .collect();
+        assert_eq!(
+            marks,
+            [(
+                line,
+                "unpaired surrogate in a string (a Rust String cannot hold it)"
+            )],
+            "{what}"
+        );
+        assert_eq!(function(&program, "main.py", "f").returns, Type::Int);
+        if let Some(Item::Const(c)) = program.item("main.py", "BAD") {
+            assert_eq!(c.literal, None, "{what}");
+        }
+    }
+}
+
+/// Review of PR #140: whether the project names `__doc__` is asked of the
+/// sources once, not once per file with a surrogate. 2000 files of 20 KB,
+/// each with one, take at most three times as long plus a second as the
+/// same files with one in a single file (the same reading and parsing).
+/// Each run twice keeping the faster.
+#[test]
+fn surrogates_in_2000_files_read_in_time() {
+    let n = 2000;
+    let mut took = Vec::new();
+    for every in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let comment = format!("# {}\n", "x".repeat(20_000));
+        for i in 0..n {
+            let bad = if every || i == 0 { "\\ud800" } else { "a" };
+            fs::write(
+                dir.path().join(format!("m{i}.py")),
+                format!("{comment}C = \"{bad}\"\n"),
+            )
+            .unwrap();
+        }
+        let mut fastest = f64::MAX;
+        for _ in 0..2 {
+            let started = std::time::Instant::now();
+            let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+            fastest = fastest.min(started.elapsed().as_secs_f64());
+            assert_eq!(program.unsupported.len(), if every { n } else { 1 });
+        }
+        took.push(fastest);
+    }
+    assert!(
+        took[1] < 3.0 * took[0] + 1.0,
+        "one file {:.2}s, every file {:.2}s",
+        took[0],
+        took[1]
+    );
+}
+
+/// The values just outside the surrogates, an emoji written as itself, as
+/// one escape and as a name, and a docstring nothing reads (issue #135)
+/// get no mark, and the values reach the intermediate representation.
+#[test]
+fn strings_without_an_unpaired_surrogate_keep_their_values() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.py"),
+        "\"\"\"\\ud800\"\"\"\nLOW = \"\\ud7ff\"\nHIGH = \"\\ue000\"\nFACE = \"\\U0001F600\"\nSAME = \"\u{1F600}\"\nNAMED = \"\\N{GRINNING FACE}\"\nTEXT = r\"\\ud800\"\n\n\ndef f() -> str:\n    \"\"\"\\ud800\"\"\"\n    return FACE\n",
+    )
+    .unwrap();
+    let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(program.unsupported.is_empty(), "{:?}", program.unsupported);
+    for (name, value) in [
+        ("LOW", "\u{d7ff}"),
+        ("HIGH", "\u{e000}"),
+        ("FACE", "\u{1F600}"),
+        ("SAME", "\u{1F600}"),
+        ("NAMED", "\u{1F600}"),
+        ("TEXT", "\\ud800"),
+    ] {
+        let Some(Item::Const(c)) = program.item("main.py", name) else {
+            panic!("{name}");
+        };
+        assert_eq!(c.literal, Some(value.into()), "{name}");
+    }
+}
+
+/// Issue #135: a source file whose name is not UTF-8 is listed and not
+/// read (Python gives its bytes as surrogates); the other files are.
+#[test]
+fn a_file_name_that_is_not_utf8_is_listed_and_not_read() {
+    use std::os::unix::ffi::OsStrExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join(std::ffi::OsStr::from_bytes(b"caf\xe9.py")),
+        "BAD = 1\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("main.py"),
+        "def f(x: int) -> int:\n    return x\n",
+    )
+    .unwrap();
+    let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+    let marks: Vec<(&str, &str)> = program
+        .unsupported
+        .iter()
+        .map(|u| (u.file.as_str(), u.construct.as_str()))
+        .collect();
+    assert_eq!(
+        marks,
+        [(
+            "caf\\udce9.py",
+            "unpaired surrogate in a file name (not UTF-8, the file is not read)"
+        )]
+    );
+    let files: Vec<&str> = program.modules.iter().map(|m| m.file.as_str()).collect();
+    assert_eq!(files, ["main.py"]);
 }
 
 /// Issue #83 (Momus's review of PR #81): two top-level module imports
@@ -1588,6 +2253,44 @@ fn review_shapes_match_their_snapshot() {
     assert_eq!(params, ["both"]);
 }
 
+/// Issue #188 (`tests/fixtures/py/sums`): the calls of the built-in `sum`
+/// that may add floats are listed by line, and the comment at the end of
+/// each line says what it adds. Sums of ints and of lists, a project's own
+/// `sum` and a variable of that name are not listed.
+#[test]
+fn sums_that_may_add_floats_are_listed() {
+    let program = check_snapshot("sums");
+    let source = fs::read_to_string(fixture("sums").join("src/ledger.py")).unwrap();
+    let listed = |word: &str| -> Vec<u32> {
+        (1..)
+            .zip(source.lines())
+            .filter(|(_, l)| l.contains("sum") && l.contains(word))
+            .map(|(n, _)| n)
+            .collect()
+    };
+    let mut want = [listed("  # floats"), listed("  # not known")].concat();
+    want.sort();
+    assert_eq!(want.len(), 10, "{want:?}");
+    let got: Vec<u32> = program.float_sums.iter().map(|l| l.line).collect();
+    assert_eq!(got, want);
+    assert_eq!(listed("  # ints").len(), 4);
+
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir(&src).unwrap();
+    fs::write(
+        src.join("own.py"),
+        "def sum(xs):\n    return xs[0]\n\n\nprint(sum([0.1, 0.2]))\n",
+    )
+    .unwrap();
+    fs::write(
+        src.join("main.py"),
+        "from own import sum\n\nprint(sum([0.1, 0.2]))\n",
+    )
+    .unwrap();
+    assert!(extract_py(&src, None).unwrap().float_sums.is_empty());
+}
+
 /// Commands (`tests/fixtures/py/commands`): the subparsers object is typed
 /// as the parser it belongs to (the runtime adds commands on the parser),
 /// and a function that adds arguments or commands changes its parameter.
@@ -1855,6 +2558,14 @@ fn types_without_hints_come_from_the_cases_and_values_do_not() {
     let sample = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/py-observe");
     let input = rustport::convert::read_input(&sample, None).unwrap_or_else(|e| panic!("{e:?}"));
     let observed = input.observed.expect("a Python sample is observed");
+    // The version the runtime follows is the one that ran the cases.
+    assert!(
+        observed
+            .python
+            .as_deref()
+            .is_some_and(|v| v.starts_with("3."))
+    );
+    assert_eq!(input.program.python, observed.python);
     assert_eq!(observed.cases, 2, "{:?}", observed.missing);
     assert!(observed.missing.is_empty(), "{:?}", observed.missing);
     assert!(

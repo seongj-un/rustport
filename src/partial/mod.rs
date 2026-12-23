@@ -29,6 +29,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::Error;
 use crate::frontend;
+use crate::lang::Lang;
 use crate::text::{escape_controls, show_path};
 
 /// The selection file `convert --partial` takes and writes.
@@ -40,6 +41,15 @@ pub const PLAN_FILE: &str = "rustport-partial.json";
 pub const SUGGEST_FILE: &str = "rustport-suggest.json";
 /// `compare --partial`'s report, in the partial folder.
 pub const REPORT_FILE: &str = "rustport-partial-report.json";
+
+/// Whether `s` is a name as the rules write it in Rust: a keyword is raw
+/// (`r#type`, `r#match`).
+fn rust_ident(s: &str) -> bool {
+    let s = s.strip_prefix("r#").unwrap_or(s);
+    !s.is_empty()
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && !s.starts_with(|c: char| c.is_ascii_digit())
+}
 
 /// What `partial_facts.py` (and, in the same shape, `partial_facts.mjs`)
 /// says about a project.
@@ -144,6 +154,11 @@ pub struct FunctionFacts {
     pub external: Vec<String>,
     pub builtins: Vec<String>,
     pub reads_state: Vec<String>,
+    /// The module-level names and classes it uses whose value has a string
+    /// no Rust `String` holds (Python's `"\ud800"`), in it or through
+    /// another such name (issue #135).
+    #[serde(default)]
+    pub surrogates: Vec<String>,
     pub writes_state: Vec<String>,
     pub mutated_params: Vec<String>,
     /// The module state it reads that some code changes.
@@ -244,6 +259,17 @@ pub fn read_facts(src: &Path) -> Result<Facts, Error> {
     )?;
     serde_json::from_str(&text)
         .map_err(|e| Error::failed(format!("부분 변환 분석 결과를 읽지 못했습니다: {e}")))
+}
+
+/// Stops a partial conversion of a language it does not take, before the
+/// project is read.
+pub fn check_lang(lang: Lang) -> Result<(), Error> {
+    match lang {
+        Lang::Ts | Lang::Python | Lang::C => Ok(()),
+        Lang::Go => Err(Error::usage(format!(
+            "부분 변환(suggest, convert --partial, compare --partial)은 TypeScript, Python, C만 받습니다: {lang}"
+        ))),
+    }
 }
 
 /// The functions a `--partial` value names: a `rustport-partial.toml`
