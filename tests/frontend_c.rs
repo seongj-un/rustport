@@ -652,6 +652,53 @@ int main(void) { return check(OK) == BAD ? LIMIT : 0; }
     );
 }
 
+/// PR #174 review: an enum whose values the program combines as bits is the
+/// model's: a Rust enum has no `READ | WRITE`. Any other is a Rust enum.
+#[test]
+fn an_enum_whose_values_are_combined_is_left_to_the_model() {
+    // `@` numbers the names. Its declaration, what a function does with it,
+    // and whether the values are combined.
+    let perm = "typedef enum { R@ = 1, W@ = 2, X@ = 4 } perm@;";
+    let mode = "enum perm@ { R@ = 1 << 0, W@ = 1 << 1 };";
+    let cases = [
+        (perm, "return R@ | W@;", true),
+        (perm, "perm@ p = 0; p |= n; return p;", true),
+        (perm, "perm@ p = n; return p & 1;", true),
+        (perm, "return n & W@;", true),
+        (perm, "return n & ~(X@);", true),
+        (perm, "return n ^ (n ? R@ : 0);", true),
+        (perm, "return (int)R@ | n;", true),
+        (mode, "return R@ | W@;", true),
+        (mode, "enum perm@ m = R@; return m & 1;", true),
+        // Compared, counted, shifted by, or combined after a comparison.
+        (perm, "perm@ p = R@; return p == R@ || p == W@;", false),
+        (perm, "return (n == R@) | (n == W@);", false),
+        (perm, "return W@ + 1 + (1 << R@);", false),
+        (mode, "enum perm@ m = n ? R@ : W@; return m;", false),
+    ];
+    let mut source = String::new();
+    for (i, (declared, used, _)) in cases.iter().enumerate() {
+        let n = i.to_string();
+        source.push_str(&format!(
+            "{}\nint use{i}(int n) {{ {} }}\n",
+            declared.replace('@', &n),
+            used.replace('@', &n)
+        ));
+    }
+    source.push_str("int main(void) { return use0(1); }\n");
+    let skeleton = skeleton::generate(&program_of(&source), "flags");
+    let code = &skeleton.render_alone().files["src/main_c.rs"];
+    for (i, (declared, used, combined)) in cases.iter().enumerate() {
+        let shown = format!("{i}: {declared} {used}\n{:#?}\n{code}", skeleton.notes);
+        let enumerated = code.contains(&format!("pub enum Perm{i} {{"));
+        assert_eq!(enumerated, !combined, "{shown}");
+        let note = format!(
+            "main.c: perm{i} (Rust Perm{i})는 모델이 정합니다: 값을 `|`, `&`, `^`, `~`로 합쳐 쓰는 enum: Rust enum에는 합친 값이 없습니다"
+        );
+        assert_eq!(skeleton.notes.contains(&note), *combined, "{shown}");
+    }
+}
+
 /// Issue #160: a table of string literals the program only reads is a
 /// constant whether or not it is declared `const`; one the program may
 /// change is shared state, and one that is more than literals the model's,

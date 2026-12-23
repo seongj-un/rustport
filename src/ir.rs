@@ -199,7 +199,8 @@ impl Item {
 pub struct EnumDecl {
     pub name: String,
     pub exported: bool,
-    /// `Enum`, `IntEnum` or `StrEnum`.
+    /// `Enum`, `IntEnum` or `StrEnum`; for C `int`, or `flags` when the
+    /// program combines the values as bits (`READ | WRITE`).
     pub base: String,
     /// Members in source order.
     pub members: Vec<EnumMember>,

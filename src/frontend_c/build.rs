@@ -117,6 +117,9 @@ struct Builder<'a> {
     typedef_enums: BTreeMap<String, Place>,
     /// File-scope variables the program may change ([`changed_globals`]).
     changed: BTreeSet<String>,
+    /// Names of enums and enum constants the program combines
+    /// ([`combined_enums`]).
+    combined: BTreeSet<String>,
     unsupported: Vec<Unsupported>,
     uses_qsort: bool,
     /// Functions the project declares (with or without a body): a call of
@@ -577,6 +580,70 @@ fn global_uses(
     }
 }
 
+/// The enums, by tag, typedef or constant, whose values the program
+/// combines as bits: an operand of `|`, `&`, `^`, `~` or their assignments
+/// is one of its constants or has its type. By name over all files, so one
+/// of the same name elsewhere counts too.
+fn combined_enums(units: &[Unit]) -> BTreeSet<String> {
+    let mut found = BTreeSet::new();
+    let mut todo: Vec<&Value> = units
+        .iter()
+        .flat_map(|unit| unit.decls.iter().map(|(_, node)| node))
+        .collect();
+    while let Some(node) = todo.pop() {
+        let children = clang::children(node);
+        let opcode = node.get("opcode").and_then(Value::as_str).unwrap_or("");
+        let combines = match clang::kind(node) {
+            "BinaryOperator" => matches!(opcode, "|" | "&" | "^"),
+            "CompoundAssignOperator" => matches!(opcode, "|=" | "&=" | "^="),
+            "UnaryOperator" => opcode == "~",
+            _ => false,
+        };
+        if combines {
+            for operand in children {
+                enum_names(operand, &mut found);
+            }
+        }
+        todo.extend(children);
+    }
+    found
+}
+
+/// The enum names of an operand, through casts, parentheses and `? :`.
+fn enum_names(node: &Value, found: &mut BTreeSet<String>) {
+    if let Some((written, plain)) = clang::qual_type(node) {
+        for text in [Some(written), plain].into_iter().flatten() {
+            if let Some(CType::Base {
+                name: Base::Enum(name) | Base::Typedef(name),
+                ..
+            }) = ctype::parse(text)
+            {
+                found.insert(name);
+            }
+        }
+    }
+    match clang::kind(node) {
+        "ImplicitCastExpr" | "ParenExpr" | "CStyleCastExpr" | "ConstantExpr" => {
+            for child in clang::children(node) {
+                enum_names(child, found);
+            }
+        }
+        "ConditionalOperator" => {
+            for branch in clang::children(node).iter().skip(1) {
+                enum_names(branch, found);
+            }
+        }
+        "DeclRefExpr" => {
+            if let Some(constant) = node.get("referencedDecl")
+                && clang::kind(constant) == "EnumConstantDecl"
+            {
+                found.extend(clang::name(constant).map(str::to_string));
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Whether an expression is a pointer to something `const`.
 fn points_to_const(node: &Value) -> bool {
     clang::qual_type(node)
@@ -691,6 +758,7 @@ pub fn program(units: &[Unit], sources: &BTreeMap<String, String>, c_files: &[St
         typedef_structs: BTreeMap::new(),
         typedef_enums: BTreeMap::new(),
         changed: changed_globals(units),
+        combined: combined_enums(units),
         unsupported: Vec::new(),
         uses_qsort: false,
         project_functions: decls
@@ -1224,10 +1292,13 @@ impl Builder<'_> {
                 source: self.text_of(file, member),
             });
         }
+        let named = clang::name(node).unwrap_or(name);
+        let combined = self.combined.contains(named)
+            || members.iter().any(|m| self.combined.contains(&m.name));
         Item::Enum(EnumDecl {
             name: name.to_string(),
             exported: true,
-            base: "int".into(),
+            base: if combined { "flags" } else { "int" }.into(),
             members,
             snippet: self.snippet(file, node),
         })

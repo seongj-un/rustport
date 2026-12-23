@@ -350,7 +350,7 @@ impl Gen<'_> {
     }
 
     /// Which structs, enums and typedefs the rules declare: enums with
-    /// distinct values, then structs and typedefs whose types the rules
+    /// distinct values, not combined, then structs and typedefs whose types the rules
     /// can write, until nothing more can be added.
     fn declare_types(&mut self) {
         let program = self.program;
@@ -375,9 +375,16 @@ impl Gen<'_> {
                         .collect();
                     let distinct: BTreeSet<i64> = values.iter().copied().collect();
                     let key = (module.file.clone(), e.name.clone());
-                    if e.members.is_empty() || distinct.len() != e.members.len() {
+                    // A Rust enum holds one of its values and nothing else.
+                    let why = if e.base == "flags" {
+                        "값을 `|`, `&`, `^`, `~`로 합쳐 쓰는 enum: Rust enum에는 합친 값이 없습니다"
+                    } else if e.members.is_empty() || distinct.len() != e.members.len() {
+                        "값이 겹치거나 비어 있는 enum"
+                    } else {
+                        ""
+                    };
+                    if !why.is_empty() {
                         let rust = rust_name(&module.file, &e.name);
-                        let why = "값이 겹치거나 비어 있는 enum";
                         self.notes
                             .push(model_type_note(&module.file, &e.name, &rust, why));
                         self.model_types.insert(key, (rust, why.into()));
