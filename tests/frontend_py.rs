@@ -1134,10 +1134,11 @@ class Local:
 }
 
 /// Issue #89: following names given an object's class costs their number.
-/// Two shapes in a file that names no project class (it was not read
-/// further before): a chain of n names from `a0 = type(self)` written in
-/// reverse order with a store through each, and n functions each with
-/// `k = type(obj)` and a store through `k`. Every store is listed once.
+/// Two shapes: a chain of n names from `a0 = type(self)` written in
+/// reverse order with a store through each, in a method of a class (its
+/// file was read further before too), and n functions each with `k =
+/// type(obj)` and a store through `k`, in a file that names no project
+/// class (it was not). Every store is listed once.
 /// n=2000 and 4000, each run twice keeping the faster: twice the names
 /// take under three times as long plus a second (measured: about 2x).
 /// That refuses a walk of the file at each store. It does not refuse a
@@ -1190,6 +1191,37 @@ fn object_class_alias_lookups_cost_their_number() {
             took[1]
         );
     }
+}
+
+/// Issue #120: in a file that names no project module or class, a name
+/// assigned a name given an object's class (`again = k`, and `last =
+/// again` written before it) is followed like in any other file: each
+/// store through one is listed, and a name of the chain that only holds
+/// the object is not.
+#[test]
+fn a_chain_of_class_names_is_followed_in_a_file_that_names_no_class() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.py"),
+        r#"def reset(obj):
+    for _ in range(2):
+        last = again
+        k = type(obj)
+        again = k
+    again.count = 1
+    last.count = 2
+    same = obj
+    same.count = 3
+"#,
+    )
+    .unwrap();
+    let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+    let stops: Vec<(u32, &str)> = program
+        .unsupported
+        .iter()
+        .map(|u| (u.line, u.excerpt.as_str()))
+        .collect();
+    assert_eq!(stops, [(6, "again.count = 1"), (7, "last.count = 2")]);
 }
 
 /// The class attribute marks of the project in `dir`: (file, line).
