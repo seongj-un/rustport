@@ -2442,6 +2442,67 @@ class Extractor:
                 if top and not (submodules and submodules == len(node.names)):
                     module["imports"].append({"from": spec, "file": target, "names": names})
 
+    def note_ordered_compares(self, rel, scope):
+        """A note for `a == b` of two `OrderedDict`s: Python looks at the
+        order too, the `IndexMap` they become does not. A side is known by
+        the hint or the `OrderedDict(...)` its name has in the innermost
+        function that binds it, an attribute by one anywhere in the module."""
+        if not any(v[1] == "OrderedDict" or v[0] in ("collections", "typing") and v[1] is None for v in scope.std.values()):
+            return
+        scopes = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
+        attributes, compares, lines = set(), [], []
+
+        def ordered(e):
+            return scope.dotted(e) in (("std", "collections", "OrderedDict"), ("std", "typing", "OrderedDict"))
+
+        def bind(target, is_ordered, names, in_class):
+            if isinstance(target, ast.Name):
+                names[target.id] = names.get(target.id, False) or is_ordered
+            if is_ordered and (in_class or isinstance(target, ast.Attribute)):
+                attributes.add(target.id if isinstance(target, ast.Name) else getattr(target, "attr", None))
+
+        def known(e, chain):
+            if isinstance(e, ast.Name):
+                return next((names[e.id] for names in chain if e.id in names), False)
+            return isinstance(e, ast.Call) and ordered(e.func) or isinstance(e, ast.Attribute) and e.attr in attributes
+
+        todo = [(self.program.trees[rel], ())]
+        while todo:
+            owner, outer = todo.pop()
+            in_class = isinstance(owner, ast.ClassDef)
+            names, inner, nodes = {}, [], list(ast.iter_child_nodes(owner))
+            while nodes:
+                n = nodes.pop()
+                if isinstance(n, scopes):
+                    inner.append(n)
+                    continue
+                nodes.extend(ast.iter_child_nodes(n))
+                hint = getattr(n, "annotation", None) if isinstance(n, (ast.arg, ast.AnnAssign)) else None
+                is_ordered = hint is not None and ordered(hint.value if isinstance(hint, ast.Subscript) else hint)
+                if isinstance(n, ast.arg):
+                    names[n.arg] = is_ordered
+                elif isinstance(n, ast.AnnAssign):
+                    bind(n.target, is_ordered, names, in_class)
+                elif isinstance(n, ast.Assign):
+                    for target in n.targets:
+                        bind(target, isinstance(n.value, ast.Call) and ordered(n.value.func), names, in_class)
+                elif isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
+                    names.setdefault(n.id, False)
+                elif isinstance(n, ast.Compare):
+                    compares.append((n, (names, *outer)))
+            # The names of a class body are not seen by its methods.
+            todo.extend((n, outer if in_class else (names, *outer)) for n in inner)
+        for n, chain in compares:
+            sides = [known(e, chain) for e in [n.left, *n.comparators]]
+            if any(isinstance(op, (ast.Eq, ast.NotEq)) and a and b for op, a, b in zip(n.ops, sides, sides[1:])):
+                lines.append(n.lineno)
+        if lines:
+            shown = ", ".join(str(line) for line in sorted(lines)[:5]) + (f" 외 {len(lines) - 5}곳" if len(lines) > 5 else "")
+            self.program.notes.append(
+                f"{rel}: OrderedDict끼리의 비교(줄 {shown})는 순서까지 보지만 옮긴 IndexMap의 ==는 순서를 보지 않습니다. "
+                "순서도 같아야 하면 a.iter().eq(b.iter())로 비교해야 합니다"
+            )
+
     def check_module(self, rel, node, name):
         top = name.split(".")[0]
         if name in SUPPORTED_MODULES or top in SUPPORTED_MODULES and name.startswith("collections"):
@@ -2462,6 +2523,7 @@ class Extractor:
         types = TypeReader(program, scope)
         module = {"file": rel, "imports": [], "items": [], "statements": []}
         self.read_imports(rel, scope, module)
+        self.note_ordered_compares(rel, scope)
         program.mark_surrogates(rel)
         body = list(tree.body)
         if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant) and isinstance(body[0].value.value, str):

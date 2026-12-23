@@ -4739,6 +4739,55 @@ fn a_number_of_a_hidden_builtin_is_not_known() {
     assert!(!function(&program, "main.py", "plain").throws);
 }
 
+/// Review of PR #172: two `OrderedDict`s with their keys in another order
+/// are not equal in Python and are as `IndexMap`s. The report names the
+/// lines; a comparison with a plain dict does not look at the order.
+#[test]
+fn comparisons_of_ordered_dicts_are_noted() {
+    let source = r#"import collections
+from collections import OrderedDict
+
+
+class Index:
+    def __init__(self) -> None:
+        self.held = OrderedDict()
+
+    def same(self, other: collections.OrderedDict) -> bool:
+        return self.held == other
+
+    def plain(self, other: dict[str, int]) -> bool:
+        return self.held == other
+
+
+def moved(a: OrderedDict[str, int], b: OrderedDict[str, int], n: int) -> bool:
+    return n == 1 or a != b
+
+
+def size(a: OrderedDict[str, int]) -> bool:
+    return len(a) == 0
+
+
+LAST = OrderedDict()
+
+
+def outer(a: OrderedDict[str, int]) -> bool:
+    def inner(a: dict[str, int]) -> bool:
+        return a == LAST
+
+    return a == LAST and inner(dict(a))
+"#;
+    let program = program_of(&[("main.py", source)]);
+    let notes: Vec<&String> = (program.notes.iter())
+        .filter(|n| n.contains("OrderedDict"))
+        .collect();
+    assert_eq!(
+        notes,
+        [
+            "main.py: OrderedDict끼리의 비교(줄 10, 17, 31)는 순서까지 보지만 옮긴 IndexMap의 ==는 순서를 보지 않습니다. 순서도 같아야 하면 a.iter().eq(b.iter())로 비교해야 합니다"
+        ]
+    );
+}
+
 #[test]
 fn a_number_of_a_constant_raises_only_when_python_does() {
     let calls = [
