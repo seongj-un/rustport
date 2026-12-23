@@ -91,6 +91,29 @@ pub fn value(name: String) -> String {
     }
 }
 
+/// `name` in ASCII, for a field of a partial conversion's core: the plan
+/// and the bind crate made from it take ASCII names only. A letter outside
+/// it is `u` and its code point, a word of its own: `이름` gives
+/// `uc774_ub984`, `café` gives `caf_ue9`.
+pub fn ascii(name: String) -> String {
+    if name.is_ascii() {
+        return name;
+    }
+    let mut words = vec![String::new()];
+    for c in name.chars() {
+        if c.is_ascii() && c != '_' {
+            words.last_mut().expect("never empty").push(c);
+        } else {
+            if c != '_' {
+                words.push(format!("u{:x}", c as u32));
+            }
+            words.push(String::new());
+        }
+    }
+    words.retain(|word| !word.is_empty());
+    words.join("_")
+}
+
 /// Makes an identifier start with a letter or `_`.
 fn leading(ident: String, prefix: &str) -> String {
     match ident.chars().next() {
@@ -221,5 +244,21 @@ mod tests {
             out.push(rust);
         }
         assert_eq!(out, ["r#type", "type2", "type22", "type3"]);
+    }
+
+    #[test]
+    fn names_outside_ascii_are_spelled_by_their_code_points() {
+        for (name, plain) in [
+            ("count", "count"),
+            ("r#type", "r#type"),
+            ("__a", "__a"),
+            ("이름", "uc774_ub984"),
+            ("caf\u{e9}", "caf_ue9"),
+            ("na\u{ef}ve_id", "na_uef_ve_id"),
+            ("\u{20000}", "u20000"),
+            ("_\u{e9}", "ue9"),
+        ] {
+            assert_eq!(ascii(name.into()), plain, "{name}");
+        }
     }
 }

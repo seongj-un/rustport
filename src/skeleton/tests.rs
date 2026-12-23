@@ -1201,6 +1201,35 @@ fn typescript_method_names_are_renamed_like_values() {
     assert_eq!(ts_method_name("addEntry"), "add_entry");
 }
 
+/// Issue #169: a field whose name the checks refuse, two that differ only
+/// in case and one outside ASCII. A partial conversion's core has ASCII
+/// names only, which its plan takes; a whole conversion keeps the letters.
+/// The source's name stays in the JSON either way.
+#[test]
+fn field_names_the_checks_refuse_are_renamed_and_kept_in_the_json() {
+    let number = serde_json::json!({"kind": "number"});
+    let names = ["include", "unsafe", "type", "Type", "type2", "이름"];
+    let fields = names.map(|name| ir_field(name, number.clone())).to_vec();
+    let program = ir_program(
+        "typescript",
+        "a.ts",
+        vec![ir_interface("Config", 1, fields)],
+    );
+    let head = "    #[serde(rename = \"include\")]\n    pub include_: f64,\n    #[serde(rename = \"unsafe\")]\n    pub unsafe_: f64,\n    pub r#type: f64,\n    #[serde(rename = \"Type\")]\n    pub type2: f64,\n    #[serde(rename = \"type2\")]\n    pub type22: f64,\n";
+    let whole = declarations(&generate(&program, "a"));
+    assert!(
+        whole.contains(&format!("{head}    pub 이름: f64,\n")),
+        "{whole}"
+    );
+    let core = declarations(&generate_partial(&program, "a"));
+    assert!(
+        core.contains(&format!(
+            "{head}    #[serde(rename = \"이름\")]\n    pub uc774_ub984: f64,\n"
+        )),
+        "{core}"
+    );
+}
+
 /// Every runtime function that changes files (its body opens for writing,
 /// makes, removes, renames, copies or links) has an `rt_` name, is public,
 /// and is on the list the answer check refuses; every `rt_` function is

@@ -213,7 +213,7 @@ pub fn plan_for(
         .map(|c| (c.file.clone(), c.name.clone()))
         .collect();
     let pruned = core_crate::prune(&input.program, &keep, &record_classes);
-    let core = skeleton::generate(&pruned, bind_py::CORE_LIB);
+    let core = skeleton::generate_partial(&pruned, bind_py::CORE_LIB);
     let records = records::records(&facts, &core);
     let slots: BTreeMap<(&str, &str), &skeleton::Slot> = core
         .slots

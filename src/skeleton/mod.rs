@@ -465,6 +465,17 @@ fn one_line_each(notes: Vec<String>) -> Vec<String> {
 
 /// Builds the skeleton of `program`; the crate and binary are `package`.
 pub fn generate(program: &Program, package: &str) -> Skeleton {
+    generate_as(program, package, false)
+}
+
+/// [`generate`] for a partial conversion (`suggest`, `convert --partial`):
+/// the fields of TypeScript and Python types have ASCII names, the only
+/// ones its plan takes ([`names::ascii`]). A whole conversion keeps `이름`.
+pub fn generate_partial(program: &Program, package: &str) -> Skeleton {
+    generate_as(program, package, true)
+}
+
+fn generate_as(program: &Program, package: &str, partial: bool) -> Skeleton {
     if program.lang == "c" {
         return c_rules::generate(program, package);
     }
@@ -495,6 +506,7 @@ pub fn generate(program: &Program, package: &str) -> Skeleton {
         modules_by_file.insert(module.file.clone(), name);
     }
     let mut types = Types::new(program, modules_by_file.clone());
+    types.ascii_fields = partial;
     types.declare_all();
     let mut notes = Vec::new();
     for ((file, ts_name), declared) in &types.declared {
