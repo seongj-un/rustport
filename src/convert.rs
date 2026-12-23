@@ -27,7 +27,7 @@ use crate::lang::{self, Lang};
 use crate::sample::{self, Sample};
 use crate::sandbox::{self, Isolation};
 use crate::skeleton::{self, Skeleton, names};
-use crate::text::show_path;
+use crate::text::{escape_controls, show_path};
 
 /// The report file in the output crate. Its presence also marks a folder
 /// rustport may overwrite.
@@ -316,6 +316,15 @@ pub fn prepare_out(out: &Path) -> Result<(), Error> {
 /// `lib/math/index.ts` nor, for `.js`, the `.ts` beside it).
 const UNRESOLVED_IMPORT: &str = "import of a file that is not a .ts source";
 
+/// One line for a construct outside the range, whatever the file name and
+/// the source line in it hold (issue #136).
+fn listed_line(u: &ir::Unsupported) -> String {
+    escape_controls(&format!(
+        "{}:{}: {}: {}",
+        u.file, u.line, u.construct, u.excerpt
+    ))
+}
+
 /// A usage error when a project import names no source file (issue #24):
 /// the skeleton could not say which module the names come from, so the
 /// conversion stops before writing anything, naming each import.
@@ -324,14 +333,17 @@ fn unresolved_imports(program: &ir::Program) -> Result<(), Error> {
         .unsupported
         .iter()
         .filter(|u| u.construct == UNRESOLVED_IMPORT)
-        .map(|u| format!("{}:{}: {}", u.file, u.line, u.excerpt.trim()))
+        .map(|u| escape_controls(&format!("{}:{}: {}", u.file, u.line, u.excerpt.trim())))
         .collect();
     for module in &program.modules {
         for import in &module.imports {
             if let Some(file) = &import.file
                 && program.module(file).is_none()
             {
-                found.push(format!("{}: '{}' ({file})", module.file, import.from));
+                found.push(escape_controls(&format!(
+                    "{}: '{}' ({file})",
+                    module.file, import.from
+                )));
             }
         }
     }
@@ -418,7 +430,7 @@ pub fn convert(options: &ConvertOptions) -> Result<bool, Error> {
             .unsupported
             .iter()
             .filter(|u| u.construct.starts_with(prefix))
-            .map(|u| format!("{}:{}: {}: {}", u.file, u.line, u.construct, u.excerpt))
+            .map(listed_line)
             .collect()
     };
     // Go: everything the frontend lists is outside the Go range and stops
@@ -433,7 +445,7 @@ pub fn convert(options: &ConvertOptions) -> Result<bool, Error> {
                 !u.construct.starts_with(ir::FILE_OPERATION_OUTSIDE_V1)
                     && !u.construct.starts_with(ir::FILE_MODE_UNKNOWN)
             })
-            .map(|u| format!("{}:{}: {}: {}", u.file, u.line, u.construct, u.excerpt))
+            .map(listed_line)
             .collect()
     } else {
         Vec::new()
@@ -470,7 +482,7 @@ pub fn convert(options: &ConvertOptions) -> Result<bool, Error> {
     // The frontend's notes (c2rust missing, `qsort` not stable) on every
     // path, the real conversion too (issue #35).
     for note in &input.program.notes {
-        say!("  프런트엔드  {note}");
+        say!("  프런트엔드  {}", escape_controls(note));
     }
     // A value the skeleton itself cannot hold stops `--skeleton-only` too
     // (issue #135).
@@ -682,7 +694,8 @@ pub(crate) fn frontend_report(input: &Input) -> serde_json::Value {
         report["observed_missing"] = serde_json::json!(observed.missing);
     }
     if !input.program.notes.is_empty() {
-        report["frontend_notes"] = serde_json::json!(input.program.notes);
+        let notes = input.program.notes.iter().map(|note| escape_controls(note));
+        report["frontend_notes"] = notes.collect();
     }
     report
 }
@@ -775,5 +788,44 @@ pub(crate) fn check_skeleton(
             failure.error.print();
             Ok(false)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Issue #136: the imports that name no file and the frontend's notes
+    /// in the report show what the source holds on one line each; a plain
+    /// name and one in Hangul stay as they are.
+    #[test]
+    fn imports_and_notes_show_the_source_on_one_line() {
+        let program: Program = serde_json::from_value(serde_json::json!({
+            "schema_version": 2, "lang": "typescript", "frontend": "typescript",
+            "notes": ["a\n  참고  b\u{2028}", "종류 a.ts"],
+            "modules": [{"file": "a\r.ts", "items": [], "statements": [], "imports": [
+                {"from": "./gone\u{1b}[2K", "file": "gone\u{202e}.ts", "names": []},
+                {"from": "./종류", "file": "종류.ts", "names": []}]}],
+            "unsupported": [{"file": "b\n.ts", "line": 3, "column": 1,
+                "construct": UNRESOLVED_IMPORT, "excerpt": " import \"./x\u{2029}\"; "}]
+        }))
+        .unwrap();
+        let error = unresolved_imports(&program).unwrap_err().to_string();
+        let (_, listed) = error.split_once("순으로 찾습니다): ").unwrap();
+        assert_eq!(
+            listed,
+            "b\\n.ts:3: import \"./x\\u{2029}\";; a\\r.ts: './gone\\u{1b}[2K' (gone\\u{202e}.ts); a\\r.ts: './종류' (종류.ts)"
+        );
+        let report = frontend_report(&Input {
+            program,
+            sources: BTreeMap::new(),
+            sample: None,
+            package: "demo".into(),
+            observed: None,
+        });
+        assert_eq!(
+            report["frontend_notes"],
+            serde_json::json!(["a\\n  참고  b\\u{2028}", "종류 a.ts"])
+        );
     }
 }
