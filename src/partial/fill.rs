@@ -153,13 +153,8 @@ pub fn precheck(options: &ConvertOptions) -> Result<(), Error> {
             show_path(&options.project)
         )));
     }
-    let sample = sample::load(&options.project)?;
-    if sample.cases.is_empty() {
-        return Err(Error::usage(format!(
-            "--partial로 본문을 채우려면 케이스가 하나 이상 있어야 합니다(케이스가 없습니다: {}). 뼈대만 쓰려면 --skeleton-only를 붙이세요",
-            show_path(&options.project)
-        )));
-    }
+    // A sample that loads has a case: its loader refuses one without.
+    sample::load(&options.project)?;
     Ok(())
 }
 
