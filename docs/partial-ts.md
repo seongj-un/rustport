@@ -188,12 +188,14 @@ target/debug/rustport convert samples/ts/namematch \
   - 예외: throw할 수 있는 함수는 `Result<_, Exception>`이고, 원본이 throw하는 자리에서 이름과 메시지가 글자까지 같은 `Err`를 돌려줘야 합니다.
 - `js` 런타임의 이름은 전체 변환의 프롬프트가 쓰는 것 가운데 부분 변환 core가 쓸 수 있는 것만 주의점에 적습니다(출력, 파일, 프로세스는 뺌). 런타임 개요는 전체 변환이 같은 core에 보여 주는 `js` 개요 그대로입니다.
 - 경계 줄은 고른 함수마다 TypeScript 함수가 core의 어느 함수를 부르는지, 인자를 어떤 Rust 타입으로 어떻게 넘기는지(값, 참조, `.as_deref()`, `.as_ref()`), 무엇이 돌아오는지, `Err`가 TypeScript에서 throw되는지를 계획에서 읽어 적습니다.
+- core에 남는 클래스는 core에 남는 파일의 예외 클래스뿐입니다(TypeScript 부분 변환은 다른 클래스를 옮기지 않음). 그 생성자와 메서드를 물을 때 요청은 멤버 대신 클래스 전체를 보여 줍니다([docs/partial.md](partial.md)의 "프롬프트에 들어가는 것").
 - core를 빌드하기 전 검사는 `compare --partial`이 TypeScript core에 하는 검사와 같은 함수입니다(`partial::ts::compare`의 bind 템플릿).
 - 속도 기준은 Python과 같은 `faster`입니다.
 
 **시험**(`tests/partial_fill.rs`). `claude`는 실행하지 않습니다. 가짜 백엔드가 손으로 쓴 답(`tests/fixtures/partial-fill/namematch/matchcore.rs`. `matchcore.ts`만 보고 쓴 것)을 돌려주고, 샘플은 `reference-partial/` 없이 복사해 씁니다. 고른 함수는 `matchAll`, `rank`, `distance`로 고정합니다(함께 옮기는 함수 `fold`, `similarity`).
 
 - 수락과 재생: 요청 한 번으로 14/14, 다섯 조건을 채웁니다. `reference-partial/`·`reference-rust/` 자리에 표식 문자열을 넣은 사본으로 하고, 요청과 녹화 파일에 표식, 두 폴더의 이름, 이 머신의 경로가 없는지 봅니다. 요청에는 묶음의 다섯 함수만 있고 `summarize`는 없습니다. 그 녹화를 참조 폴더가 없는 사본에서 `convert --partial --replay`로 재생해 같은 core를 얻습니다.
+- 예외 클래스가 있는 파일: 시험이 `matchcore.ts` 사본의 끝에 어느 함수도 쓰지 않는 예외 클래스(`EmptyQuery extends Error`) 하나를 더합니다. 요청에는 그 클래스가 통째로 한 번 들어가고(생성자만 따로 들어가지 않음), 생성자를 다른 다섯 함수와 함께 묻습니다. 손으로 쓴 생성자를 더한 답으로 14/14 수락합니다.
 - 되먹임: 틀린 `distance`(바꾸기 비용을 2로 셈)를 먼저 주면 다음 요청에 차이 난 호출의 인자, 원본의 결과(`expected`), 연결된 함수의 결과(`got`)가 들어가고 시간 값은 없습니다. 고친 답으로 수락합니다.
 - `sample.toml`이 없는 프로젝트와 다른 언어의 녹화는 쓰기 전에 거절합니다(종료 코드 2, 출력 폴더를 만들지 않음).
 
