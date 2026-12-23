@@ -16,6 +16,10 @@ import ts from "typescript";
 const SCHEMA_VERSION = 2;
 const EXCERPT_CHARS = 120;
 const MAX_TYPE_DEPTH = 24;
+/** Types read inside unnamed object types, over the whole project: two
+ * fields that each hold the next type double the output at every level.
+ * zod reads 43,193, the most of three public projects. */
+const MAX_WRITTEN_OUT = 200_000;
 
 /** Methods that change the array, map or set they are called on. */
 const MUTATING_METHODS = new Set([
@@ -161,6 +165,7 @@ function literalValue(type) {
  * to itself. */
 function convert(type, depth = 0, expandAlias = undefined) {
   if (depth > MAX_TYPE_DEPTH) return { kind: "other", text: checker.typeToString(type) };
+  if (writing.size > 0) written += 1;
   const next = (t) => convert(t, depth + 1);
   const alias = type.aliasSymbol;
   if (alias && alias !== expandAlias) {
@@ -260,7 +265,30 @@ function convertObject(type, depth, next) {
   if (calls.length > 0 || checker.getSignaturesOfType(type, ts.SignatureKind.Construct).length > 0) {
     return { kind: "other", text: checker.typeToString(type) };
   }
-  return { kind: "object", fields: inDeclarationOrder(props).map((p) => fieldOf(p, decl, depth)) };
+  return writtenOut(type, () => inDeclarationOrder(props).map((p) => fieldOf(p, decl, depth)));
+}
+
+/** The unnamed object types being written out, the outermost first. A field
+ * with an annotation is read from its node, which starts the depth of
+ * `convert` again, so the depth alone ends no type that holds itself
+ * (issue #141). */
+const writing = new Set();
+let written = 0;
+
+/** An unnamed object type with the fields `fields()` gives. Inside itself
+ * (`interface Options { nested?: Partial<Options> }`), inside
+ * MAX_TYPE_DEPTH others and past MAX_WRITTEN_OUT it is `other`, its name
+ * only: a use of it is refused with that name, and the rest is read. */
+function writtenOut(type, fields) {
+  if (writing.has(type) || writing.size >= MAX_TYPE_DEPTH || written >= MAX_WRITTEN_OUT) {
+    return { kind: "other", text: checker.typeToString(type) };
+  }
+  writing.add(type);
+  try {
+    return { kind: "object", fields: fields() };
+  } finally {
+    writing.delete(type);
+  }
 }
 
 /** Properties of a mapped type (`Pick<T, "b" | "a">`) come in key order;
