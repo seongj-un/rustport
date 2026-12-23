@@ -219,6 +219,17 @@ const PRINTED_ARGUMENTS: &[(&str, usize)] = &[
     ("snprintf", 4),
 ];
 
+/// Standard functions that return a pointer into the array they take as
+/// `const`, with the place of that argument (1 is the first argument).
+const POINTER_INSIDE: &[(&str, usize)] = &[
+    ("strchr", 1),
+    ("strrchr", 1),
+    ("strstr", 1),
+    ("strpbrk", 1),
+    ("memchr", 1),
+    ("bsearch", 2),
+];
+
 /// What a function body does with its parameters (by clang node id).
 #[derive(Debug, Default)]
 struct BodyFacts {
@@ -499,10 +510,11 @@ fn pointer_params(fns: &[FnParams]) -> (BTreeSet<String>, BTreeSet<String>) {
 /// are the point: `T[i]` and `*T` as values, `T` handed to a pointer to
 /// `const` (`const char *const *`, `const void *`), printed
 /// ([`PRINTED_ARGUMENTS`]), compared, or under `sizeof` only read it;
-/// assigned to, `&T[i]`, or handed to any other pointer it may change. A
-/// pointer cast back from `const` is not followed. The files share the
-/// names: a `static` table counts as changed when another file changes its
-/// own of the same name.
+/// assigned to, `&T[i]`, or handed to any other pointer it may change. So it
+/// may through the pointer `strchr` and the like return
+/// ([`POINTER_INSIDE`]). A pointer cast back from `const` is not followed.
+/// The files share the names: a `static` table counts as changed when
+/// another file changes its own of the same name.
 fn changed_globals(units: &[Unit]) -> BTreeSet<String> {
     let mut changed = BTreeSet::new();
     for unit in units {
@@ -558,18 +570,27 @@ fn global_uses(
         _ => false,
     };
     // The arguments of a call come after the function it calls.
-    let printed = clang::children(node)
+    let callee = clang::children(node)
         .first()
         .filter(|_| clang::kind(node) == "CallExpr")
-        .and_then(callee_name)
-        .and_then(|callee| PRINTED_ARGUMENTS.iter().find(|(name, _)| *name == callee))
-        .map_or(usize::MAX, |(_, first)| *first);
+        .and_then(callee_name);
+    let place = |of: &[(&str, usize)]| {
+        of.iter()
+            .find(|(name, _)| Some(*name) == callee)
+            .map_or(usize::MAX, |(_, at)| *at)
+    };
+    let (printed, inside) = (place(PRINTED_ARGUMENTS), place(POINTER_INSIDE));
     // `inner`, and the lists clang names (`array_filler`).
     let lists = node
         .as_object()
         .into_iter()
         .flat_map(|fields| fields.values());
     for (at, child) in lists.filter_map(Value::as_array).flatten().enumerate() {
+        let child = if at == inside {
+            without_const(child)
+        } else {
+            child
+        };
         global_uses(
             child,
             read_only || at >= printed,
@@ -642,6 +663,21 @@ fn enum_names(node: &Value, found: &mut BTreeSet<String>) {
         }
         _ => {}
     }
+}
+
+/// An argument without the casts to its `const` parameter.
+fn without_const(node: &Value) -> &Value {
+    let mut node = node;
+    while clang::kind(node) == "ImplicitCastExpr"
+        && matches!(
+            node.get("castKind").and_then(Value::as_str),
+            Some("NoOp" | "BitCast")
+        )
+        && let Some(child) = clang::children(node).first()
+    {
+        node = child;
+    }
+    node
 }
 
 /// Whether an expression is a pointer to something `const`.

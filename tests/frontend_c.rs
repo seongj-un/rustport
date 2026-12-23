@@ -828,6 +828,21 @@ fn string_tables_are_constants_unless_the_program_may_change_them() {
         (plain, "rotate(@);", Err(CHANGED)),
         (plain, "qsort(@, 2, sizeof *@, by_text);", Err(CHANGED)),
         (plain, "memcpy(@, out, sizeof @);", Err(CHANGED)),
+        // The pointer `strchr` and the like return is into the table.
+        (grid, "char *b = strchr(@[1], 'b'); *b = 'x';", Err(CHANGED)),
+        (
+            grid,
+            "char *b = memchr(@, 'b', sizeof @); *b = 'x';",
+            Err(CHANGED),
+        ),
+        (
+            plain,
+            "const char **hit = bsearch(out, @, 2, sizeof *@, by_text); *hit = other;",
+            Err(CHANGED),
+        ),
+        (plain, "puts(strchr(@[1], 'c'));", Ok(two)),
+        (grid, "puts(strstr(\"abcd\", @[1]));", Ok(rows)),
+        (grid, "putchar(strlen(@[0]));", Ok(rows)),
         // The list clang prints apart from the other children.
         (
             plain,
