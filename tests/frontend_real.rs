@@ -98,10 +98,11 @@ fn an_import_of_no_source_file_keeps_no_file() {
 }
 
 /// Issue #31: three forms of local time that the check missed, and the
-/// test machine's `TZ=UTC` hid: date text without an offset read by
-/// `new Date(text)` or `Date.parse(text)` (text from data could be either;
-/// a date alone and text with `Z` or an offset are UTC), a method on a
-/// `Date | undefined`, and class field initializers (instance ones run
+/// test machine's `TZ=UTC` hid: date text without an offset that the code
+/// itself writes, read by `new Date(text)` or `Date.parse(text)` (a date
+/// alone, text with `Z` or an offset and text that is no date need no local
+/// time; text from data is the runtime's to judge, issue #183), a method on
+/// a `Date | undefined`, and class field initializers (instance ones run
 /// with `new`, static ones with the module).
 #[test]
 fn local_time_in_date_text_optional_dates_and_class_fields() {
@@ -114,7 +115,7 @@ fn local_time_in_date_text_optional_dates_and_class_fields() {
 
 const START = "2024-01-01T09:00";
 const utc = new Date("2024-01-01").getTime() + Date.parse("2024-01-01T09:00:00Z")
-  + Date.parse("2024-01-01T09:00:00.5+09:00") + new Date(`+010000-01`).getTime() + new Date(UTC_START).getTime();
+  + Date.parse("2024-01-01T09:00:00.5+09:00") + new Date(`+010000-01`).getTime() + new Date(UTC_START).getTime() + Date.parse("none");
 const fromData = Date.parse(process.argv[2] ?? "");
 const noOffset = new Date("2024-01-01T09:00");
 const named = new Date(START);
@@ -169,15 +170,13 @@ export class Holder {
         .collect();
     marked.sort();
     let local = |what: &str| format!("local time outside the v1 range ({what})");
-    // `process.argv[2]` (line 6) is `any` without @types/node; `text:
-    // string` (line 12) is the plain string from data, whatever the
-    // caller passes.
+    // `process.argv[2]` (line 6) is `any` without @types/node and `text:
+    // string` (line 12) the plain string from data: `js::date_parse` reads
+    // them.
     let want = [
-        ("main.ts", 6, local("Date.parse(text)")),
         ("main.ts", 7, local("new Date(text)")),
         ("main.ts", 8, local("new Date(text)")),
         ("main.ts", 10, local("Date.getHours")),
-        ("main.ts", 12, local("Date.parse(text)")),
         ("meeting.ts", 3, local("new Date()")),
         ("meeting.ts", 7, local("new Date(year, month, ...)")),
         ("meeting.ts", 15, local("Date.now")),
@@ -213,7 +212,8 @@ export class Holder {
 /// through an explicit `super()` and through a class with none of its
 /// own; a parameter's default value runs with the body; a class named
 /// only in a type runs nothing; a branded string and a type parameter
-/// bounded by `string` are text from data.
+/// bounded by `string` are text from data, which does not stop (issue
+/// #183), and one bounded by local time text the code writes is local time.
 #[test]
 fn classes_as_values_parents_defaults_types_and_branded_text() {
     let dir = tempfile::tempdir().unwrap();
@@ -221,7 +221,7 @@ fn classes_as_values_parents_defaults_types_and_branded_text() {
     write(
         &src,
         "main.ts",
-        r#"import { Circle, Job, Task, Shift, Event, stamp, startOf, iso, Later, Worker } from "./model";
+        r#"import { Circle, Job, Task, Shift, Event, stamp, startOf, iso, nine, Later, Worker } from "./model";
 import type { Iso } from "./model";
 
 const KINDS: unknown[] = [];
@@ -235,7 +235,7 @@ function describe(e: unknown): string {
 }
 console.log(KINDS.length, registry.size, new Job().name, new Task().made, new Shift().when, stamp());
 console.log(startOf("2024-01-01" as Iso), iso("2024-01-01"), describe);
-console.log(new Later().on, new Worker().at);
+console.log(new Later().on, new Worker().at, nine("2024-01-01T09:00"));
 "#,
     );
     write(
@@ -287,6 +287,10 @@ export function iso<T extends string>(text: T): number {
   return new Date(text).getTime();
 }
 
+export function nine<T extends "2024-01-01T09:00">(text: T): number {
+  return new Date(text).getTime();
+}
+
 export class Root {
   id: number;
   constructor() {
@@ -325,12 +329,11 @@ export class Worker extends Clocked {
         ("model.ts", 14, local("Date.now")),
         ("model.ts", 20, local("new Date(year, month, ...)")),
         ("model.ts", 33, local("new Date()")),
-        ("model.ts", 40, local("Date.parse(text)")),
-        ("model.ts", 44, local("new Date(text)")),
+        ("model.ts", 48, local("new Date(text)")),
         // Issue #37: through a class with fields only, between the class
         // and an ancestor with a constructor; by `new` and by `super()`.
-        ("model.ts", 55, local("new Date()")),
-        ("model.ts", 61, local("Date.now")),
+        ("model.ts", 59, local("new Date()")),
+        ("model.ts", 65, local("Date.now")),
     ];
     let want: Vec<(&str, u32, &str)> = want.iter().map(|(f, l, c)| (*f, *l, c.as_str())).collect();
     assert_eq!(marked, want, "{:?}", program.unsupported);
@@ -492,6 +495,99 @@ fn locale_methods_on_any_values_count_as_the_librarys() {
         "{:?}",
         program.notes
     );
+}
+
+/// Issue #183: the calls the runtime answers as Node does stop nothing
+/// (`localeCompare`, a number's `toLocaleString`, `Intl.NumberFormat`'s
+/// `format`, without a locale or in `en`/`en-US`, with the options it
+/// knows); the same functions with anything else still stop.
+#[test]
+fn locale_calls_the_runtime_has_do_not_stop() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    let head = "const n: number = process.argv.length * 1.5;\nconst digits: number | undefined = n > 3 ? 2 : undefined;\nconst a: string = \"a\", b: string = \"b\";\nconst row = JSON.parse(\"{}\");\nconst opts = { numeric: true };\nconst big = 10n;\n";
+    let program = |calls: &[&str]| {
+        write(
+            &src,
+            "main.ts",
+            &format!("{head}console.log(\n{},\n);\n", calls.join(",\n")),
+        );
+        extract_ts(&src).unwrap_or_else(|e| panic!("{e:?}"))
+    };
+    let known = program(&[
+        "a.localeCompare(b)",
+        "a.localeCompare(b, undefined)",
+        "a.localeCompare(b, \"en\")",
+        "a.localeCompare(b, \"en-US\", { numeric: true, sensitivity: \"base\" })",
+        "a.localeCompare(b, undefined, { sensitivity: \"accent\", numeric: false })",
+        "row.name.localeCompare(b)",
+        "n.toLocaleString()",
+        "(3).toLocaleString(\"en\")",
+        "n.toLocaleString(undefined, { maximumFractionDigits: digits })",
+        "n.toLocaleString(\"en-US\", { minimumFractionDigits: 2, maximumFractionDigits: 2 })",
+        "new Intl.NumberFormat().format(n)",
+        "new Intl.NumberFormat(\"en-US\", { maximumFractionDigits: 1 }).format(n)",
+    ]);
+    assert_eq!(known.unsupported, [], "{:?}", known.notes);
+    assert!(known.notes.is_empty(), "{:?}", known.notes);
+    let unknown = [
+        ("a.localeCompare(b, \"ko\")", "localeCompare"),
+        ("a.localeCompare(b, [\"en\"])", "localeCompare"),
+        ("a.localeCompare(b, \"en\", opts)", "localeCompare"),
+        ("a.localeCompare(b, \"en\", { ...opts })", "localeCompare"),
+        (
+            "a.localeCompare(b, \"en\", { sensitivity: \"case\" })",
+            "localeCompare",
+        ),
+        (
+            "a.localeCompare(b, \"en\", { ignorePunctuation: true })",
+            "localeCompare",
+        ),
+        ("n.toLocaleString(\"ko-KR\")", "toLocaleString"),
+        (
+            "n.toLocaleString(\"en-US\", { style: \"currency\", currency: \"USD\" })",
+            "toLocaleString",
+        ),
+        (
+            "n.toLocaleString(\"en-US\", { maximumFractionDigits: row.digits })",
+            "toLocaleString",
+        ),
+        ("row.n.toLocaleString()", "toLocaleString"),
+        ("big.toLocaleString()", "toLocaleString"),
+        ("[n].toLocaleString()", "toLocaleString"),
+        (
+            "new Intl.NumberFormat(\"en-US\").format(big)",
+            "Intl.NumberFormat",
+        ),
+        (
+            "new Intl.NumberFormat(\"en-US\").formatToParts(n)",
+            "Intl.NumberFormat",
+        ),
+        (
+            "new Intl.NumberFormat(\"ko\").format(n)",
+            "Intl.NumberFormat",
+        ),
+        ("new Intl.Collator(\"en\").compare(a, b)", "Intl.Collator"),
+        ("a.normalize()", "normalize"),
+        ("a.toLocaleUpperCase()", "toLocaleUpperCase"),
+    ];
+    let calls: Vec<&str> = unknown.iter().map(|(call, _)| *call).collect();
+    let stopped = program(&calls);
+    let got: Vec<(u32, String)> = stopped
+        .unsupported
+        .iter()
+        .map(|u| (u.line, u.construct.clone()))
+        .collect();
+    let want: Vec<(u32, String)> = (8..)
+        .zip(unknown)
+        .map(|(line, (_, name))| {
+            (
+                line,
+                format!("{} ({name})", rustport::ir::LOCALE_OUTSIDE_V1),
+            )
+        })
+        .collect();
+    assert_eq!(got, want);
 }
 
 /// The library's `Date` as a parameter, a return and a field is the
