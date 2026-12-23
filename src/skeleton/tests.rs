@@ -1624,6 +1624,29 @@ fn chains_cycles_and_fans_of_thousands_of_types_are_declared_in_time() {
     }
 }
 
+/// Issue #146: a method name with `*/` ended the comment the outline of
+/// the prompts shows it in, and the rest of it read as code of the crate.
+#[test]
+fn a_name_cannot_end_the_comment_of_the_outline() {
+    let other = serde_json::json!({"kind": "other", "text": "bigint"});
+    for (name, shown) in [
+        ("a*/b", "a* /b"),
+        ("a/*b", "a/ *b"),
+        ("a/*/b\n", "a/ * /b\\n"),
+        ("run", "run"),
+    ] {
+        let run = ir_function(name, 1, other.clone());
+        let s = generate(&ir_program_unchecked("typescript", "a.ts", vec![run]), "a");
+        let outline = s.outline(&Filled::default());
+        assert!(
+            outline.contains(&format!(
+                "(TypeScript `{shown}`): signature not written yet */\n"
+            )),
+            "{name}: {outline}"
+        );
+    }
+}
+
 /// Runs `work` on a thread of its own whose stack is `kib` KiB.
 fn on_a_stack_of<T: Send>(kib: usize, work: impl FnOnce() -> T + Send) -> T {
     std::thread::scope(|s| {
