@@ -1604,6 +1604,111 @@ impl EmptyQuery {
     );
 }
 
+/// A TypeScript selection over two files: `matchAll`, `rank` and the
+/// `text` of `minihttp.ts` (the three `suggest` put first for namematch
+/// when this was written; the test names them and asks `suggest`
+/// nothing). `text` returns an object with a field named by a Rust
+/// keyword (`type`), and its module has an error class whose constructor
+/// the skeleton keeps though `text` does not use it. Each module gets a
+/// request of its own: the second shows that class whole and, of its
+/// file, nothing else but `text`. Both answers are accepted and the
+/// recording of the two replays.
+#[test]
+fn a_typescript_selection_over_two_files_is_accepted_and_replays() {
+    let _serial = serial();
+    const TWO_FILES: &str = "matchcore.ts:matchAll,matchcore.ts:rank,minihttp.ts:text";
+    // What the second request shows of `minihttp.ts` and asks for.
+    const MINIHTTP: &str = "\
+TypeScript `minihttp.ts`, only the declarations to convert:
+
+```ts
+export class HttpError extends Error {
+  readonly status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = \"HttpError\";
+    this.status = status;
+  }
+}
+
+export function text(status: number, body: string): Response {
+  return { status, type: \"text/plain\", body };
+}
+```
+
+Write these functions of src/minihttp.rs, converted from `minihttp.ts`:
+- `pub fn new(status: f64, message: &str) -> Self` (method of `HttpError`, TypeScript `constructor`). It is the TypeScript constructor and returns the new value.
+- `pub fn text(status: f64, body: &str) -> Response` (free function, TypeScript `text`).
+
+Reply with";
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("namematch");
+    copy_sample("samples/ts/namematch", &project);
+    let recording = dir.path().join("recording");
+    let run = fill_of(
+        TWO_FILES,
+        &project,
+        &dir.path().join("out"),
+        vec![
+            Ok(block(&namematch_answer())),
+            Ok(block(&answer("namematch/minihttp.rs"))),
+        ],
+        DEFAULT_LIMITS,
+        Some(&recording),
+    );
+    assert!(run.accepted(), "{}", run.report());
+    assert_eq!(run.purposes(), ["fill", "fill"]);
+    assert_eq!(run.requests.len(), 2);
+    assert_no_local_text(&run.requests, &[dir.path()]);
+
+    // One module a request: the first has nothing of `minihttp.ts`, the
+    // second its error class whole and `text`, and neither the router of
+    // that file nor a function of the other.
+    let (first, second) = (&run.requests[0].prompt, &run.requests[1].prompt);
+    assert!(
+        first.contains("Write these functions of src/matchcore.rs, converted from `matchcore.ts`:"),
+        "{first}"
+    );
+    for hidden in ["class HttpError", "export function text("] {
+        assert!(!first.contains(hidden), "{hidden}:\n{first}");
+    }
+    assert!(second.contains(MINIHTTP), "{second}");
+    for hidden in ["class Router", "function matchAll(", "function rank("] {
+        assert!(!second.contains(hidden), "{hidden}:\n{second}");
+    }
+
+    let report = run.report();
+    let ids: Vec<&str> = report["functions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            "matchcore::fold",
+            "matchcore::distance",
+            "matchcore::similarity",
+            "matchcore::rank",
+            "matchcore::match_all",
+            "minihttp::HttpError::new",
+            "minihttp::text",
+        ]
+    );
+    assert_eq!(report["llm"]["calls"], 2);
+    let compared = run.json("rustport-partial-report.json");
+    assert_eq!(compared["passed"], 14);
+    assert_eq!(compared["unchecked_functions"], serde_json::json!([]));
+
+    // The recording holds both answers and replays from itself.
+    assert_eq!(answers_in(&recording).len(), 2);
+    let work = dir.path().join("replayed");
+    let again = replay_recorded("namematch", "samples/ts/namematch", &recording, &work);
+    assert_eq!(again["llm"]["calls"], 2);
+}
+
 /// A TypeScript difference: a `distance` that is wrong compiles, the
 /// comparison finds the calls that differ, and the next request shows
 /// them with what the original returned and what the core returned. The
