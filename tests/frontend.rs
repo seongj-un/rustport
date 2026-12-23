@@ -688,6 +688,7 @@ fn shown(ty: &Type) -> String {
         Type::Tuple { elements } => format!("[{}]", all(elements).join(", ")),
         Type::Array { element } => format!("{}[]", shown(element)),
         Type::Record { key, value } => format!("Record<{}, {}>", shown(key), shown(value)),
+        Type::Map { key, value } => format!("Map<{}, {}>", shown(key), shown(value)),
         Type::Function { params, returns } => {
             let params: Vec<String> = params.iter().map(|p| shown(&p.ty)).collect();
             format!("({}) => {}", params.join(", "), shown(returns))
@@ -704,10 +705,13 @@ fn shown(ty: &Type) -> String {
     }
 }
 
+/// Names, each with its type as [`shown`] gives it.
+type Shown = Vec<(String, String)>;
+
 /// The types of the aliases, interfaces (their fields) and functions (what
 /// they return) of the source `text`, by name, and the constructs listed as
 /// unsupported.
-fn types_of(text: &str) -> (Vec<(String, String)>, Vec<(u32, String)>) {
+fn types_of(text: &str) -> (Shown, Vec<(u32, String)>) {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("a.ts"), text).unwrap();
     let program = extract_ts(dir.path()).unwrap_or_else(|e| panic!("{e:?}"));
@@ -732,7 +736,7 @@ fn types_of(text: &str) -> (Vec<(String, String)>, Vec<(u32, String)>) {
     (types, unsupported)
 }
 
-fn owned(types: &[(&str, &str)]) -> Vec<(String, String)> {
+fn owned(types: &[(&str, &str)]) -> Shown {
     types
         .iter()
         .map(|(name, ty)| (name.to_string(), ty.to_string()))
