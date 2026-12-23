@@ -280,20 +280,24 @@ target/debug/rustport convert samples/python/dupfind \
 - `speed`: 아래 속도 항목. 비교까지 가지 못했으면 `null`입니다.
 - `notes`(받지 않은 응답의 이유, 뺀 `use` 줄 등), `seconds`
 
-**속도.** 속도는 수락 조건이 아니라 보고 항목입니다. `speed`는 폴더에 남긴 상태를 `compare --partial`이 잰 케이스 시간의 합(`original_ms`, `partial_ms`)과 함수별 `bench`, `boundary_us`를 옮기고, 언어의 기준을 채웠는지(`met`)를 적습니다. Python의 기준(`rule`)은 `faster`, 곧 `partial_ms < original_ms`입니다. 수락했지만 기준에 못 미치면 그 사실을 한 줄로 알립니다.
+**속도.** 속도는 수락 조건이 아니라 보고 항목입니다. `speed`는 폴더에 남긴 상태를 `compare --partial`이 잰 케이스 시간의 합(`original_ms`, `partial_ms`)과 함수별 `bench`(`functions`), `boundary_us`를 옮기고, 언어의 기준을 채웠는지(`met`)를 적습니다. Python의 기준(`rule`)은 `faster`, 곧 `partial_ms < original_ms`입니다.
 
-**녹화와 재생.** `--record-llm <빈 폴더>`는 요청과 응답을 전체 변환과 같은 형식으로 남기고, 먼저 녹화 정보(`rustport-recording.json`: `kind`는 `partial`, `lang`, `selected`)를 씁니다. `--replay <폴더>`는 모델 대신 녹화로 답합니다. 녹화에 없는 요청이 나오면 그 요청을 `<키>.missed.json`으로 남기고 멈추므로, 빈 폴더를 주면 모델을 부르지 않고 첫 프롬프트를 읽어 볼 수 있습니다. `tests/replay/`에는 실제 모델의 녹화만 둡니다. 부분 변환의 실제 녹화는 아직 없습니다.
+- `met`은 모든 케이스의 합으로 봅니다. 짧은 케이스는 대부분 프로세스 기동과 bind 라이브러리 로딩 시간이라 core가 바꾸지 못하고, 그런 케이스가 많으면 일을 하는 케이스 하나의 이득을 덮습니다.
+- 그래서 원본이 가장 오래 걸리는 케이스를 `heaviest_case`(`name`, `original_ms`, `partial_ms`, 같은 기준의 `met`)로 따로 적습니다. 샘플에서는 벤치 케이스입니다(dupfind의 `bench-many-names`). 두 시간이 모두 있는 케이스가 없으면 `null`입니다.
+- 수락했지만 합계가 기준에 못 미치면 합계와 그 케이스의 시간을 한 줄씩 알립니다.
+
+**녹화와 재생.** `--record-llm <빈 폴더>`는 요청과 응답을 전체 변환과 같은 형식으로 남기고, 먼저 녹화 정보(`rustport-recording.json`: `kind`는 `partial`, `lang`, `selected`)를 씁니다. `--replay <폴더>`는 모델 대신 녹화로 답합니다. 녹화에 없는 요청이 나오면 그 요청을 `<키>.missed.json`으로 남기고 멈추므로, 빈 폴더를 주면 모델을 부르지 않고 첫 프롬프트를 읽어 볼 수 있습니다. `tests/replay/`에는 실제 모델의 녹화만 둡니다. 부분 변환의 녹화는 `tests/replay/partial-<py|ts|c>-<샘플>/`(예: `partial-py-dupfind`)에 둡니다. 그 폴더는 시험(`every_recorded_partial_conversion_replays_and_is_accepted`)이 찾아서, 참조 폴더가 없는 샘플 사본에서 모델 없이 재생하고 다섯 조건으로 수락되는지 확인합니다. 선택은 녹화 정보의 `selected`를, 모델 이름은 녹화된 요청의 것을 씁니다. 아직 커밋된 녹화가 없어서 이 시험은 지금 재생하는 것이 없습니다.
 
 **시험**(`tests/partial_fill.rs`). `claude`는 실행하지 않습니다. 시험이 넣는 가짜 백엔드가 손으로 쓴 답(`tests/fixtures/partial-fill/dupfind/textcore.rs`. 샘플의 원본만 보고 쓴 것)을 돌려주고, 샘플은 `reference-partial/` 없이 복사해 씁니다. 고른 함수는 `near_pairs`, `edit_distance`, `group_pairs`로 고정합니다(`suggest`의 3위부터는 잰 시간에 따라 바뀜).
 
-- 수락과 재생: 요청 한 번으로 15/15, 다섯 조건을 채웁니다. 이 실행은 `reference-partial/`·`reference-rust/` 자리에 표식 문자열을 넣은 사본으로 하고, 요청에 표식이 없는지 봅니다. 그 녹화를 두 폴더가 없는 사본에서 `convert --partial --replay`로 재생해 같은 core를 얻습니다(재생은 프롬프트가 글자까지 같아야 답을 찾습니다).
+- 수락과 재생: 요청 한 번으로 15/15, 다섯 조건을 채웁니다. 이 실행은 `reference-partial/`·`reference-rust/` 자리에 표식 문자열을 넣은 사본으로 하고, 요청과 녹화 파일 어디에도 표식, 두 폴더의 이름, 이 머신의 경로가 없는지 봅니다. 그 녹화를 두 폴더가 없는 사본에서 `convert --partial --replay`로 재생해 같은 core를 얻습니다(재생은 프롬프트가 글자까지 같아야 답을 찾습니다).
 - 되먹임: 틀린 `edit_distance`를 먼저 주면 다음 요청에 차이 난 호출의 인자와 원본 결과가 들어가고 시간 값은 없습니다. 고친 답으로 수락합니다.
 - 빌드 전 검사가 거절하는 답(환경 변수를 읽는 본문)은 통째로 버리고 이유를 붙여 다시 묻습니다. 컴파일 오류는 그 함수와 함께 core의 파일 이름으로 보여 주고 다시 묻습니다.
 - 비교가 통과하지 못한 core는 수락하지 않고, 비교한 상태와 그 보고서를 남깁니다.
 - 호출 상한(요청을 보내기 전에 셈), 사용 한도 오류(429), 녹화에 없는 요청에서 다시 시도하지 않고 멈춥니다.
-- 비어 있지 않은 `--record-llm` 폴더, `sample.toml`이 없는 프로젝트, `--skeleton-only`와 `--replay`, 전체 변환의 녹화나 다른 선택의 녹화, TypeScript·C 프로젝트는 쓰기 전에 거절합니다(종료 코드 2, 출력 폴더를 만들지 않음).
+- 비어 있지 않은 `--record-llm` 폴더, `sample.toml`이 없는 프로젝트, `cases/`가 빈 샘플, `--skeleton-only`와 `--replay`·`--record-llm`, 전체 변환의 녹화나 다른 선택의 녹화, TypeScript·C 프로젝트는 쓰기 전에 거절합니다(종료 코드 2, 출력 폴더를 만들지 않음).
 
-`RUSTPORT_DUMP_PROMPTS=<폴더>`를 주고 시험을 돌리면 가짜 백엔드가 받은 요청을 모두 그 폴더에 씁니다. 실제 모델을 부르기 전에 프롬프트를 읽어 보는 용도입니다.
+`RUSTPORT_DUMP_PROMPTS=<폴더>`를 주고 시험을 돌리면 가짜 백엔드가 받은 요청을 모두 그 폴더에 쓰고, 그 실행이 남긴 채우기 보고서와 비교 보고서도 함께 씁니다. 실제 모델을 부르기 전에 프롬프트를 읽어 보고, 실행이 잰 시간을 읽는 용도입니다.
 
 **한계**
 
