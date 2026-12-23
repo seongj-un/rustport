@@ -32,6 +32,7 @@
 - `modules`: 파일 이름순. `file`은 소스 폴더 기준 `/` 경로입니다.
 - `imports[].file`: 프로젝트 안 파일이면 그 경로, `node:fs` 같은 런타임 모듈이면 `null`. `names[].name`은 내보낸 이름이고 기본 import는 `default`, 네임스페이스 import는 `*`입니다.
 - `statements`: 선언이 아닌 최상위 문장(진입점의 `main` 호출 등), 소스 순서.
+- `library_calls`: C만 채우고, 비어 있으면 JSON에서 빠집니다. 프로그램이 부르는 표준 함수 중 런타임 설명을 프롬프트에 넣을지 정하는 것들의 이름입니다(`sscanf`, `getline`, `rand` 등, `skeleton::RUNTIME_C_ON_USE`, issue #184).
 - 모든 선언과 함수에는 `snippet`(`span`과 원문 `source`)이 있습니다. 모델에게 보내는 원문이 이것입니다.
 
 ## 선언(`items[]`, `item` 필드로 구분)
