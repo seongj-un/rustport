@@ -16,6 +16,7 @@ written as JSON to <record>, a file name in the starting working folder.
 import atexit
 import json
 import os
+import re
 import runpy
 import sys
 import types
@@ -145,6 +146,10 @@ class Recorder:
             return
         self.instances[key] = seen + 1
         attrs = getattr(value, "__dict__", None)
+        names = getattr(cls, "_fields", None)
+        if isinstance(value, tuple) and isinstance(names, tuple) and len(names) == len(value):
+            # A named tuple: its fields are its elements.
+            attrs = dict(zip(names, tuple.__iter__(value)))
         if not isinstance(attrs, dict):
             return
         source = self.source(rel)
@@ -211,8 +216,12 @@ class Recorder:
             "functions": self.functions,
             "classes": self.classes,
         }
+        # A surrogate (the name of a file that is not UTF-8) is written out
+        # as the text `\\udcff`: Rust refuses its escape, and the whole
+        # record with it (issue #135).
+        text = json.dumps(data, sort_keys=True, ensure_ascii=False)
         with open(path, "w", encoding="utf-8") as handle:
-            json.dump(data, handle, sort_keys=True)
+            handle.write(re.sub("[\ud800-\udfff]", lambda m: f"\\\\u{ord(m[0]):04x}", text))
 
 
 def add(names, name):
