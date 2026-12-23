@@ -532,6 +532,9 @@ def write_with(p, mode):
 
 FILE_WRITES = [("a.txt", "a"), ("a.txt", "a"), ("nope/a.txt", "a"), ("d", "a"), ("f/a.txt", "a"),
                ("f", "x"), ("new.txt", "x"), ("w.txt", "w"), ("d", "w")]
+# `os.makedirs` (issue #182) after them: the path as written in the errors.
+MAKEDIRS = [("a//b/", False), ("a//b/", False), ("a//b/", True), ("f", True), ("f//x/y", True), ("./new/.", False), ("d/", False),
+            ("", True), ("a/c/../e", False), ("d/./k", False), ("a/b/c/d", True), ("a/b/c", False), (".", True), (".", False)]
 MKDIRS = [(p, parents, exist_ok)
           for parents in (False, True) for exist_ok in (False, True)
           for p in ["m%d%d" % (parents, exist_ok), "d", "f", "p/q", "f/q", "r%d%d/s/t" % (parents, exist_ok), "f/q/r"]]
@@ -545,11 +548,17 @@ with tempfile.TemporaryDirectory() as tmp:
         appended = Path("a.txt").read_text()
         mkdirs = [f"({rs(p)}, {str(a).lower()}, {str(b).lower()}, {result(lambda p=p, a=a, b=b: Path(p).mkdir(parents=a, exist_ok=b) or '')})"
                   for p, a, b in MKDIRS]
+        makedirs = [f"({rs(p)}, {str(b).lower()}, {result(lambda p=p, b=b: os.makedirs(p, exist_ok=b) or '')})" for p, b in MAKEDIRS]
+        made = sorted(root[2:] for root, _, _ in os.walk(".") if root[2:].split("/")[0] in ("a", "new", "d"))
+        one = [f"({rs(p)}, {result(lambda p=p: os.mkdir(p) or '')})" for p in ("one/", "one", "no/one/", "f/one", "")]
     finally:
         os.chdir(here)
 table("FILE_WRITES", "(&str, &str, Outcome)", writes)
 lines.append(f"pub const APPENDED: &str = {rs(appended)};")
 table("MKDIRS", "(&str, bool, bool, Outcome)", mkdirs)
+table("MAKEDIRS", "(&str, bool, Outcome)", makedirs)
+table("MAKEDIRS_MADE", "&str", [rs(p) for p in made])
+table("OS_MKDIRS", "(&str, Outcome)", one)
 
 # ---- re.search / re.match with a `$` that is not MULTILINE (issue #57):
 # the pattern as Python has it, the function, the text, and the span of

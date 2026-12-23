@@ -14,6 +14,7 @@
 
 pub mod argparse;
 pub mod csv;
+pub mod folders;
 pub mod json;
 pub mod pattern;
 pub mod re;

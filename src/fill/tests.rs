@@ -228,9 +228,18 @@ fn python_prompts_speak_python_and_show_the_py_runtime() {
     ] {
         assert!(outline.contains(name), "{name}\n{outline}");
     }
-    // The pattern type only for a crate whose functions use one (issue
-    // #182): every other prompt is as it was.
-    assert!(!outline.contains("py::pattern"), "{outline}");
+    // The pattern type and the functions of `os.makedirs` only for a crate
+    // whose functions use them (issue #182): every other prompt is as it
+    // was.
+    assert!(
+        !outline.contains("py::pattern") && !outline.contains("py::folders"),
+        "{outline}"
+    );
+    let folders = prompt::runtime_outline_py(&[
+        "`os.makedirs(p)` is `py::folders::rt_makedirs(&p, false, None)`",
+    ]);
+    assert!(folders.contains("pub fn rt_makedirs(path: &str, exist_ok: bool, mode: Option<u32>) -> Result<(), PyErr>;"), "{folders}");
+    assert!(!folders.contains("py::pattern"), "{folders}");
     let with = prompt::runtime_outline_py(&[
         "the static `LINE_RE`: call its methods (`crate::py::pattern`)",
     ]);

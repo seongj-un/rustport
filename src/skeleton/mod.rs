@@ -43,7 +43,8 @@ pub const RUNTIME_JS_WRITES: &[&str] = &["rt_write_file", "rt_append_file", "rt_
 
 /// The functions of [`RUNTIME_PY`] that change files (see
 /// [`RUNTIME_JS_WRITES`]).
-pub const RUNTIME_PY_WRITES: &[&str] = &["rt_open_write", "rt_write_text", "rt_mkdir"];
+pub const RUNTIME_PY_WRITES: &[&str] =
+    &["rt_open_write", "rt_write_text", "rt_mkdir", "rt_makedirs"];
 
 /// Where a converted TypeScript crate gets [`RUNTIME_JS`].
 pub const RUNTIME_JS_PATH: &str = "src/js.rs";
@@ -55,6 +56,7 @@ pub const RUNTIME_PY: &[(&str, &str)] = &[
     ("src/py.rs", include_str!("runtime_py/mod.rs")),
     ("src/py/argparse.rs", include_str!("runtime_py/argparse.rs")),
     ("src/py/csv.rs", include_str!("runtime_py/csv.rs")),
+    ("src/py/folders.rs", include_str!("runtime_py/folders.rs")),
     ("src/py/json.rs", include_str!("runtime_py/json.rs")),
     ("src/py/pattern.rs", include_str!("runtime_py/pattern.rs")),
     ("src/py/re.rs", include_str!("runtime_py/re.rs")),
@@ -201,8 +203,8 @@ pub struct Slot {
     /// `regex_helper_calls`).
     pub regex_helper: bool,
     /// Python: what the prompt adds about this slot, a sentence each: the
-    /// patterns it uses that the rules wrote as statics of the module
-    /// (issue #182).
+    /// patterns it uses that the rules wrote as statics of the module, and
+    /// the runtime's `os.makedirs` (issue #182).
     pub hints: Vec<String>,
 }
 
@@ -977,6 +979,20 @@ impl Gen<'_> {
     /// `file` makes or uses.
     fn hints(&self, file: &str, span: &ir::Span) -> Vec<String> {
         let here = |line: &u32| (span.line..=span.end_line).contains(line);
+        let calls: BTreeSet<&str> = self
+            .program
+            .modules
+            .iter()
+            .filter(|m| m.file == file)
+            .flat_map(|m| &m.file_modes)
+            .filter(|record| here(&record.line))
+            .map(|record| record.call.as_str())
+            .collect();
+        let folders = calls.into_iter().filter_map(|call| match call {
+            "os.mkdir" => Some("`os.mkdir(p, mode)` is `py::folders::rt_mkdir(&p, mode)`, with `None` for no mode; not `py::Path::rt_mkdir`, whose errors show the path otherwise.".to_string()),
+            "os.makedirs" => Some("`os.makedirs(p, mode, exist_ok)` is `py::folders::rt_makedirs(&p, exist_ok, mode)`, with `None` for no mode; not `py::Path::rt_mkdir`, whose errors show the path otherwise.".to_string()),
+            _ => None,
+        });
         self.program
             .regex_patterns
             .iter()
@@ -989,6 +1005,7 @@ impl Gen<'_> {
                     p.line
                 )
             })
+            .chain(folders)
             .collect()
     }
 

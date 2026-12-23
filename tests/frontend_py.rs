@@ -4507,8 +4507,8 @@ fn observations_that_fit_the_hint_are_not_reported() {
 /// function's parameters are their own names: a `str` called like a path
 /// outside is not a path inside, at the top level and in functions, and
 /// the outer path is still one after them (issue #29). `open`'s `opener`
-/// counts when given by position too; `os.mkdir`/`os.makedirs` are
-/// outside v1.
+/// counts when given by position too; `os.mkdir`/`os.makedirs` with an
+/// argument the runtime does not take are outside v1.
 #[test]
 fn inner_scopes_do_not_borrow_outer_paths() {
     let dir = tempfile::tempdir().unwrap();
@@ -4542,8 +4542,8 @@ def work(names: list[str]) -> None:
         f.write("x")
     with open("o", "a", -1, None, None, None, True, opener_fn) as f:
         f.write("x")
-    os.makedirs("d", mode=0o700, exist_ok=True)
-    os.mkdir("e")
+    os.makedirs(*["d"], mode=0o700, exist_ok=True)
+    os.mkdir("e", dir_fd=3)
 
 
 def opener_fn(path: str, flags: int) -> int:
@@ -4576,6 +4576,82 @@ if __name__ == "__main__":
             (27, " (os.makedirs)"),
             (28, " (os.mkdir)"),
             (38, " (Path.rename)"),
+        ]
+    );
+}
+
+/// Issue #182: `os.makedirs` and `os.mkdir`, by any name the imports give
+/// them, are the runtime's: each call is recorded with the most bits it
+/// can give (`makedirs` makes parents with 0o777), and the skeleton tells
+/// which function to call and caps the folders' bits. An argument the
+/// runtime does not take (`dir_fd`, `**`) stops the conversion.
+#[test]
+fn os_makedirs_is_the_runtimes() {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |text: &str| fs::write(dir.path().join("main.py"), text).unwrap();
+    let text = r#"import os
+import sys
+from os import makedirs as mk
+
+DIR = 0o750
+
+
+def make(p: str) -> None:
+    os.makedirs(p, exist_ok=True)
+    os.mkdir(p, mode=0o700)
+
+
+def deep(p: str, bits: int) -> None:
+    mk(p, DIR, True)
+    os.mkdir(p, DIR)
+
+
+make(sys.argv[1])
+"#;
+    write(text);
+    let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+    let outside = rustport::ir::FILE_OPERATION_OUTSIDE_V1;
+    let marked = |program: &Program| -> Vec<String> {
+        program
+            .unsupported
+            .iter()
+            .filter(|u| u.construct.starts_with(outside))
+            .map(|u| format!("{} {}", u.line, u.construct))
+            .collect()
+    };
+    assert!(marked(&program).is_empty(), "{:?}", program.unsupported);
+    let modes: Vec<(&str, u32, Option<u64>)> = program.modules[0]
+        .file_modes
+        .iter()
+        .map(|m| (m.call.as_str(), m.line, m.bound))
+        .collect();
+    assert_eq!(
+        modes,
+        [
+            ("os.makedirs", 9, Some(0o777)),
+            ("os.mkdir", 10, Some(0o700)),
+            ("os.makedirs", 14, Some(0o777)),
+            ("os.mkdir", 15, Some(0o750)),
+        ]
+    );
+    let skeleton = rustport::skeleton::generate(&program, "folders");
+    let hints = |name: &str| {
+        let slot = skeleton.slots.iter().find(|s| s.ts_name == name).unwrap();
+        assert!(slot.writes_files, "{name}");
+        slot.hints.join(" ")
+    };
+    for name in ["make", "deep"] {
+        assert!(hints(name).contains("py::folders::rt_makedirs(&p, exist_ok, mode)"));
+        assert!(hints(name).contains("py::folders::rt_mkdir(&p, mode)"));
+    }
+
+    write(&(text.replace("0o700)", "0o700, dir_fd=3)") + "mk(sys.argv[1], **{})\n"));
+    let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(
+        marked(&program),
+        [
+            format!("10 {outside} (os.mkdir)"),
+            format!("19 {outside} (os.makedirs)")
         ]
     );
 }

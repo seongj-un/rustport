@@ -507,6 +507,43 @@ pub const MKDIRS: &[(&str, bool, bool, Outcome)] = &[
     ("f/q/r", true, true, Err(("NotADirectoryError", "[Errno 20] Not a directory: 'f/q/r'"))),
 ];
 
+pub const MAKEDIRS: &[(&str, bool, Outcome)] = &[
+    ("a//b/", false, Ok("")),
+    ("a//b/", false, Err(("FileExistsError", "[Errno 17] File exists: 'a//b/'"))),
+    ("a//b/", true, Ok("")),
+    ("f", true, Err(("FileExistsError", "[Errno 17] File exists: 'f'"))),
+    ("f//x/y", true, Err(("NotADirectoryError", "[Errno 20] Not a directory: 'f//x'"))),
+    ("./new/.", false, Ok("")),
+    ("d/", false, Err(("FileExistsError", "[Errno 17] File exists: 'd/'"))),
+    ("", true, Err(("FileNotFoundError", "[Errno 2] No such file or directory: ''"))),
+    ("a/c/../e", false, Ok("")),
+    ("d/./k", false, Ok("")),
+    ("a/b/c/d", true, Ok("")),
+    ("a/b/c", false, Err(("FileExistsError", "[Errno 17] File exists: 'a/b/c'"))),
+    (".", true, Ok("")),
+    (".", false, Err(("FileExistsError", "[Errno 17] File exists: '.'"))),
+];
+
+pub const MAKEDIRS_MADE: &[&str] = &[
+    "a",
+    "a/b",
+    "a/b/c",
+    "a/b/c/d",
+    "a/c",
+    "a/e",
+    "d",
+    "d/k",
+    "new",
+];
+
+pub const OS_MKDIRS: &[(&str, Outcome)] = &[
+    ("one/", Ok("")),
+    ("one", Err(("FileExistsError", "[Errno 17] File exists: 'one'"))),
+    ("no/one/", Err(("FileNotFoundError", "[Errno 2] No such file or directory: 'no/one/'"))),
+    ("f/one", Err(("NotADirectoryError", "[Errno 20] Not a directory: 'f/one'"))),
+    ("", Err(("FileNotFoundError", "[Errno 2] No such file or directory: ''"))),
+];
+
 /// The spans of a match and its groups, or None for no match.
 type Spans = Option<&'static [Option<(usize, usize)>]>;
 

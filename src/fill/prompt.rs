@@ -396,13 +396,16 @@ pub fn runtime_outline_c() -> String {
 /// Python runtime `crate::py` and its submodules, module by module.
 /// Trait impls are listed by name only, so the model knows which types
 /// `py::str`, `py::format` and the sorting functions take. `py::pattern`
-/// is shown only when `hints`, what the prompt says about the crate's
-/// functions, names it (issue #182), so every other crate's prompt stays
-/// as it was.
+/// and `py::folders` are shown only when `hints`, what the prompt says
+/// about the crate's functions, names them (issue #182), so every other
+/// crate's prompt stays as it was.
 pub fn runtime_outline_py(hints: &[&str]) -> String {
+    let named = |module: &str| hints.iter().any(|hint| hint.contains(module));
     let mut out = String::new();
     for (path, text) in RUNTIME_PY {
-        if *path == "src/py/pattern.rs" && !hints.iter().any(|hint| hint.contains("py::pattern")) {
+        if *path == "src/py/pattern.rs" && !named("py::pattern")
+            || *path == "src/py/folders.rs" && !named("py::folders")
+        {
             continue;
         }
         let Ok(file) = syn::parse_file(text) else {

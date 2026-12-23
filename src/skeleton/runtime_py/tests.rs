@@ -878,6 +878,53 @@ fn mkdir_mode_matches_cpython() {
     assert_eq!(bits("ddef"), bits("plain"));
 }
 
+/// `os.makedirs(p, exist_ok=)` and `os.mkdir(p)` (issue #182): the same
+/// calls in the same order as CPython, in a folder with a file `f` and a
+/// folder `d`; the errors show the path as written (`a//b/`), and the same
+/// folders are there at the end. `mode` is the last folder's, a parent
+/// gets the default; a NUL in the path stops.
+#[test]
+fn os_makedirs_matches_cpython() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().to_str().unwrap();
+    let at = |rel: &str| match rel {
+        "" => String::new(),
+        rel => format!("{base}/{rel}"),
+    };
+    let seen = |r: Result<(), py::PyErr>| {
+        r.map(|()| String::new())
+            .map_err(|e| (e.class, e.message.replace(&format!("{base}/"), "")))
+    };
+    let want = |w: &Outcome| {
+        w.map(str::to_string)
+            .map_err(|(c, m)| (c.to_string(), m.to_string()))
+    };
+    std::fs::write(at("f"), "x").unwrap();
+    std::fs::create_dir(at("d")).unwrap();
+    for (rel, exist_ok, expected) in MAKEDIRS {
+        let got = py::folders::rt_makedirs(&at(rel), *exist_ok, None);
+        assert_eq!(seen(got), want(expected), "{rel} {exist_ok}");
+    }
+    for made in MAKEDIRS_MADE {
+        assert!(std::path::Path::new(&at(made)).is_dir(), "{made}");
+    }
+    for (rel, expected) in OS_MKDIRS {
+        assert_eq!(
+            seen(py::folders::rt_mkdir(&at(rel), None)),
+            want(expected),
+            "{rel}"
+        );
+    }
+    let bits = |rel: &str| std::fs::metadata(at(rel)).unwrap().permissions().mode() & 0o777;
+    py::folders::rt_makedirs(&at("p/q"), false, Some(0o700)).unwrap();
+    py::folders::rt_makedirs(&at("p/q"), true, Some(0o711)).unwrap();
+    assert_eq!((bits("p"), bits("p/q")), (bits("d"), 0o700));
+    let stopped = std::panic::catch_unwind(|| py::folders::rt_makedirs("no\0/x", true, None));
+    let text = *stopped.unwrap_err().downcast::<&str>().unwrap();
+    assert_eq!(text, "a path with a NUL character is outside rustport v1");
+}
+
 #[test]
 fn file_errors_and_decoding_match_cpython() {
     let e = py::TextIO::open("/nonexistent/x.csv", None, None).unwrap_err();

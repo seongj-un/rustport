@@ -825,9 +825,6 @@ STD_CHANGES_OUTSIDE_V1 = {
         # Process-wide state and raw descriptors (issue #21): the runtime
         # takes a mode per call instead.
         "umask", "open",
-        # `os` keeps the path as written in its errors (`'a//b/'`), where
-        # `Path.mkdir` reports it normalized (`'a/b'`) (issue #29).
-        "mkdir", "makedirs",
     )
 } | {
     ("shutil", name) for name in (
@@ -970,6 +967,8 @@ def file_operation_outside_v1(call, scope, is_path):
     found = scope.dotted(func)
     if found and found[0] == "std" and ((found[1], found[2]) in STD_CHANGES_OUTSIDE_V1 or found[1] == "tempfile"):
         return f"{found[1]}.{found[2]}"
+    if found and found[0] == "std" and found[1] == "os" and found[2] in OS_FOLDER_CALLS and folder_mode_of(call, found[2]) is None:
+        return f"os.{found[2]}"
     opens = (found == ("builtin", None, "open") or found == ("std", "io", "open")
              or (isinstance(func, ast.Attribute) and func.attr == "open" and is_path(func.value)))
     # `opener` is `open`'s 8th parameter, also given by position
@@ -980,6 +979,26 @@ def file_operation_outside_v1(call, scope, is_path):
     if opens and any(not (isinstance(v, ast.Constant) and v.value is None) for v in given):
         return "open with opener"
     return None
+
+
+# The parameters of `os.mkdir` and `os.makedirs` the runtime's
+# `py::folders` has (issue #182), by position; not `dir_fd`.
+OS_FOLDER_CALLS = {"mkdir": ["path", "mode"], "makedirs": ["name", "mode", "exist_ok"]}
+
+
+def folder_mode_of(call, name):
+    """The mode argument of a call of `os.mkdir` or `os.makedirs`, "none"
+    when it gives none, or None when the call has an argument the runtime
+    does not take or that cannot be seen (`*`, `**`, `dir_fd`)."""
+    names = OS_FOLDER_CALLS[name]
+    if len(call.args) > len(names) or any(isinstance(a, ast.Starred) for a in call.args):
+        return None
+    given = dict(zip(names, call.args))
+    for k in call.keywords:
+        if k.arg not in names or k.arg in given:
+            return None
+        given[k.arg] = k.value
+    return given.get("mode", "none") if names[0] in given else None
 
 
 COMPREHENSIONS = (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)
@@ -1166,12 +1185,36 @@ def module_int_constants(tree, outside=frozenset()):
 
 
 def folder_modes(tree, outside=frozenset()):
-    """The `file_modes` records of a module: every `x.mkdir(...)` call in
-    it, with `bound` where every value of its mode is known. `outside` as
-    in module_int_constants."""
+    """The `file_modes` records of a module: every `x.mkdir(...)`,
+    `os.mkdir(...)` and `os.makedirs(...)` call in it, with `bound` where
+    every value of its mode is known. `outside` as in
+    module_int_constants."""
     constants = module_int_constants(tree, outside)
     records = []
+    # What the module's imports, wherever they stand, call `os` and its two
+    # functions (issue #182).
+    modules, functions = set(), {}
     for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            modules.update(a.asname or "os" for a in node.names if a.name == "os" or a.name.startswith("os.") and not a.asname)
+        elif isinstance(node, ast.ImportFrom) and node.module == "os" and not node.level:
+            functions.update((a.asname or a.name, a.name) for a in node.names if a.name in OS_FOLDER_CALLS)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            func = node.func
+            name = functions.get(func.id) if isinstance(func, ast.Name) else (
+                func.attr if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id in modules else None)
+            if name in OS_FOLDER_CALLS:
+                mode = folder_mode_of(node, name)
+                given = mode if isinstance(mode, ast.AST) else None
+                record = {"call": f"os.{name}", "line": node.lineno, "mode": None,
+                          "options": None if given is None else " ".join(ast.unparse(given).split())[:120]}
+                bound = None if mode is None else PATH_MKDIR_DEFAULT if given is None else mode_bound(given, constants)
+                if bound is not None:
+                    # The parents `makedirs` makes get the default.
+                    record["bound"] = bound | PATH_MKDIR_DEFAULT if name == "makedirs" else bound
+                records.append(record)
+                continue
         if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "mkdir"):
             continue
         mode = parents = None
