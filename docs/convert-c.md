@@ -38,12 +38,13 @@ c2rust의 번역은 프롬프트에 들어가므로 녹화의 키가 됩니다. 
      - 구조체는 `interface`
      - enum은 값이 정해진 `enum`
      - typedef는 `type_alias`
-     - 파일 범위 변수는 `const`(`const`가 아니면 `mutated`. 읽기만 하는 문자열 표는 `const`가 아니어도 `mutated`가 아닙니다, 아래 "문자열 표")
+     - 파일 범위 변수는 `const`(`const`가 아니면 `mutated`. 읽기만 하고 초기값을 계산할 수 있으면 `const`가 아니어도 `mutated`가 아닙니다, 아래 "전역 변수")
      - 함수 정의는 `function`
    - 프로토타입과 시스템 헤더의 선언은 넣지 않습니다.
    - C 타입은 `c_int`(폭, 부호, 쓴 이름), `c_float`, `c_pointer`(가리키는 쪽이 `const`인지), `c_array`(크기, `[]`는 `null`)입니다. `FILE`은 `runtime`입니다.
    - `typedef struct { ... } point;`는 구조체 `point` 하나가 됩니다. `typedef struct rect rect;`도 마찬가지입니다.
-   - `typedef enum { ... } status;`도 enum `status` 하나가 됩니다(issue #160). 이름이 둘이면(`status, state;`) 앞의 것이 enum이고 뒤의 것은 그 별칭입니다. `enum { LIMIT = 3 };`처럼 typedef가 없는 이름 없는 enum은 항목으로 만들지 않습니다.
+   - `typedef enum { ... } status;`도 enum `status` 하나가 됩니다(issue #160). 이름이 둘이면(`status, state;`) 앞의 것이 enum이고 뒤의 것은 그 별칭입니다. `enum { LIMIT = 3 };`처럼 typedef가 없는 이름 없는 enum은 상수마다 `const` 하나가 되고, 타입은 C가 주는 타입(대개 `int`)입니다(issue #181). 구조체 안에 적은 enum도 같고, 함수 안에 적은 것은 그 함수의 원문에만 있습니다.
+   - 같은 이름의 구조체, enum, typedef가 `.c` 파일 둘에 있으면 파일마다 자기 것을 씁니다(issue #181). 자기 파일에 없으면 헤더의 것을 씁니다. 헤더에 이름이 없는 타입은 다른 모듈이 `imports`로 가져오지 않습니다.
    - `main`이 있는 파일이 `entry`입니다. 파일별 `#define`(include guard 빼고)은 `macros`에, 프로젝트 헤더 `#include "..."`는 `imports`에 남습니다. 모듈의 파일이 직접 또는 다른 프로젝트 헤더를 거쳐 include하는 프로젝트 파일은 해석한 경로로 `includes`에 처음 만난 순서대로 남습니다(자기 파일 빼고, 모듈당 64개와 합쳐 1MiB까지, 넘으면 안내). 프롬프트가 이 목록의 파일을 보여 줍니다(issue #37).
    - clang은 위치의 파일 이름을 바뀔 때만 출력합니다. 그래서 `clang::Walker`가 트리를 글자 순서대로 따라가며 파일을 기억합니다.
 3. **뼈대(규칙)** `src/skeleton/c_rules.rs`: 아래 "뼈대 규칙"
@@ -89,8 +90,22 @@ c2rust의 번역은 프롬프트에 들어가므로 녹화의 키가 됩니다. 
 - **`char`의 부호**: x86_64의 C `char`는 부호가 있지만 뼈대 타입은 `u8`(바이트)입니다. C가 `char`를 `int`로 넓히는 곳(`int c = s[i]`, `c < 0`)은 `b as i8 as i32`로 옮겨야 합니다. 이 안내는 C 시스템 프롬프트(`SYSTEM_C`)에 있습니다. `char` 상수 `'\xe9'`(clang 값 -23)는 같은 바이트 `233`의 `u8` 상수가 됩니다(issue #28).
 - **정수**: `char`, `unsigned char`는 `u8`(바이트), `signed char`는 `i8`, `short`는 `i16`, `int`는 `i32`, `unsigned`는 `u32`, `long`과 `long long`은 `i64`, `unsigned long`은 `u64`입니다. `size_t`와 `uintptr_t`는 `usize`, `ssize_t`, `ptrdiff_t`, `intptr_t`는 `isize`이고, `<stdint.h>`의 타입은 폭 그대로입니다. 실수는 `float`가 `f32`, `double`이 `f64`이고, `_Bool`은 `bool`입니다.
 - **구조체**: 필드가 모두 값(숫자, `bool`, 크기 있는 배열, 규칙이 선언한 구조체와 enum)이면 규칙이 선언합니다. 이때 `#[derive(Debug, Clone, Copy, PartialEq)]`를 붙이고, 0 값이 있으면 `Default`도 붙입니다. 포인터 필드나 크기 없는 배열(`char word[]`)이 있으면 누가 무엇을 가지는지 타입에 없으므로 모델이 정합니다. 뼈대에는 그 이유를 주석으로 남기고, 보고서 `notes`에도 적습니다.
-- **enum**: C 값을 그대로 가진 `#[repr(i32)]` enum입니다. Rust enum은 자기 값 가운데 하나만 담으므로, 값이 겹치거나 `i64`를 넘는 enum과 프로그램이 값을 `|`, `&`, `^`, `~`로 합쳐 쓰는 enum(`READ | WRITE`, `p |= EXEC`)은 모델이 정하고 `notes`에 적습니다. 합쳐 쓰는지는 프로그램 전체에서 상수와 그 타입의 값을 보고 정하며, 이름으로 찾으므로 다른 파일의 같은 이름도 함께 봅니다.
-- **상수**: 바뀌지 않는 문자열, 정수, 실수 리터럴과 문자열 표만 규칙이 씁니다. 문자열은 `&[u8]` 바이트 문자열이고 NUL이 없습니다. 그 밖의 초기값과 바뀌는 전역 변수는 모델의 자리입니다(`SharedConstant`).
+- **enum**: C 값을 그대로 가진 `#[repr(i32)]` enum입니다. Rust enum은 자기 값 가운데 하나만 담으므로, 다음 enum은 C처럼 정수 별칭(`pub type Perm = u32;`)과 상수(`pub const READ: i32 = 1;`)가 됩니다(issue #181).
+  - 프로그램이 상수나 그 타입의 값을 `|`, `&`, `^`, `~`로 합침(`READ | WRITE`, `p |= EXEC`). 괄호, 캐스트, `? :` 안쪽까지 봅니다. 이름으로 찾으므로 다른 파일에 같은 이름이 있으면 그것도 정수가 됩니다.
+  - 값이 겹치거나 `i64`를 넘음
+- **전역 변수**(issue #181): 타입을 규칙이 옮길 수 있으면 규칙이 씁니다.
+
+  | C | Rust |
+  |---|---|
+  | 바뀌지 않는 값(`static int width = 80;`) | `pub const WIDTH: i32 = 80;` |
+  | 바뀌지 않는 배열(`static const int days[] = {31, 28}`, 구조체 표도 같음) | `pub const DAYS: &[i32]`, `pub const JOBS: &[Job]` |
+  | 문자열(`const char *`, `char T[]`) | `&[u8]` 바이트 문자열, NUL 없음 |
+  | 바뀌는 값(`static int n;`, `static Group groups[40];`) | 처음 값을 돌려주는 `pub fn N() -> i32`와 thread-local `N_STATE` |
+
+  - 처음 값은 숫자 리터럴, enum 상수, 정수·실수 연산과 캐스트로 C와 똑같이 계산되는 것만 씁니다. 적지 않은 칸은 0입니다. 부호 있는 정수가 넘치는 식, `sizeof`, 다른 변수가 들어가면 타입만 규칙이 쓰고 값은 모델이 씁니다. 값이 1024개를 넘거나 프로그램 전체로 65536개를 넘을 때도 같습니다(전부 0인 배열은 한 개로 셉니다).
+  - 바뀌는지는 프로그램 전체에서 그 이름을 쓰는 곳을 보고 정합니다(아래 "문자열 표"와 같은 규칙). `const`가 아닌 포인터로 주소를 넘기면(`int *p = &n`) 바뀌는 것으로 봅니다.
+  - 모델이 타입을 정하는 것은 포인터 변수(함수 포인터 제외), 모델이 정하는 구조체, 64KiB가 넘는 바뀌는 배열입니다. 이유가 `notes`에 남습니다.
+- **함수 포인터**(issue #181): 매개변수는 `fn(&Job, &Job) -> i32`, 구조체 필드와 전역 변수와 typedef는 `NULL`일 수 있으므로 `Option<fn(&Job, &Job) -> i32>`입니다. 프로그램에 있는 같은 C 타입의 함수가 모두 그 Rust 시그니처일 때만 규칙이 씁니다. 하나라도 다르면(`int sum(const int *v, int n)`은 `&[i32]`를 받음) 모델이 정하고 그 함수 이름을 이유에 적습니다. `void *`를 받는 것, 가변 인자, 매개변수를 적지 않은 `int (*)()`, 함수 포인터를 주고받는 것도 모델이 정합니다.
 - **문자열 표**(issue #160): 문자열 리터럴로만 채운 파일 범위의 배열이고, 프로그램이 읽기만 하면 상수가 됩니다.
 
   | C | Rust |
@@ -115,7 +130,7 @@ c2rust의 번역은 프롬프트에 들어가므로 녹화의 키가 됩니다. 
     - 지역 포인터에 담음(`int *q = p;`)
     - 배열을 받는 다른 프로젝트 함수에 넘김. 그 함수의 매개변수가 `indexed`이거나 길이가 뒤따르면 배열을 받는 것이고, 호출을 따라 더 바뀌지 않을 때까지 전파합니다(아래에 정의된 함수도 같음).
   - `*p`, `p->field`, 값 하나를 받는 자리에 넘기는 것으로만 쓰는 포인터(`deref_only`)는 길이 이름이 뒤따라도 `&mut T`(또는 `&T`)입니다(`int *total, int n`, `struct rect *r, int size`).
-  - 이 밖의 포인터는 시그니처를 모델이 정하고, 보고서에 이유를 남깁니다. 포인터의 포인터, `void *`, 모델이 정하는 구조체를 가리키는 포인터, `char *`(쓰는 버퍼인지 가진 문자열인지 타입에 없음), 함수 포인터가 해당합니다. 1B의 제네릭 함수와 같은 경로입니다.
+  - 이 밖의 포인터는 시그니처를 모델이 정하고, 보고서에 이유를 남깁니다. 포인터의 포인터, `void *`, 모델이 정하는 구조체를 가리키는 포인터, `char *`(쓰는 버퍼인지 가진 문자열인지 타입에 없음)가 해당합니다. 1B의 제네릭 함수와 같은 경로입니다.
   - 매개변수는 `mut`입니다. C 매개변수는 본문이 바꿀 수 있는 지역 변수이기 때문입니다.
 - **반환**: 값은 그대로 돌려줍니다. 포인터를 돌려주는 함수는 소유권을 모델이 정합니다.
 - **이유**: 모델이 시그니처를 정하는 함수와 모델이 정하는 전역 변수는 하나에 한 줄씩 보고서 `notes`에 이유를 남깁니다(issue #160). `--skeleton-only`로 돌리면 화면의 `참고`에도 앞의 100개까지 나옵니다. 매개변수가 여럿이면 처음 막힌 것만 적습니다.
@@ -211,10 +226,10 @@ TypeScript·Python과 같은 규칙(시그니처, `todo!` 금지, unsafe·extern
   - `tests/fixtures/c/shapes`: typedef 구조체, enum 값, 상수, 바뀌는 전역, `&[T]`/`&mut T`/`r#move`, `main(void)`의 뼈대를 확인합니다. issue #28로 `reverse(int *a, int n)`(`&mut [i32]`), 길이 없이 첨자를 쓰는 `peek(const int *p)`(모델), `'\xe9'` 상수(`233`)를 더했습니다.
   - `tests/fixtures/c/review28`(issue #28): 배열 매개변수(`&mut [T]`, 길이 없는 첨자는 모델), 헤더의 `static inline` 함수, C 타입 `arg`, 런타임에 없는 표준 함수, `@`와 `-`로 시작하는 파일 이름(`@main.c`, `-flags.c`)을 확인합니다.
   - `tests/fixtures/c/nullcheck`(issue #35): NULL과 비교하는 포인터 매개변수(`==`, `!=`, `!`, `if`, `while`, `&&`, `?:`)는 `null_checked`이고 시그니처를 모델이 정합니다. 비교하지 않는 `const char *`는 `&[u8]`입니다.
-  - 시험 안에 적은 C 소스로 이름 없는 typedef enum의 여러 모양과, 문자열 표를 쓰는 방식마다 상수가 되는지 이유가 남는지를 확인합니다(issue #160). `shapes`의 `notes`는 전부 비교합니다.
+  - 시험 안에 적은 C 소스로 이름 없는 typedef enum의 여러 모양과, 문자열 표를 쓰는 방식마다 상수가 되는지 이유가 남는지를 확인합니다(issue #160). `shapes`의 `notes`는 전부 비교합니다. 같은 방식으로 이름 없는 enum의 상수, 두 파일의 같은 이름, 합쳐 쓰는 enum, 일부만 채운 초기값, 전역 변수의 타입과 처음 값, 함수 포인터도 확인합니다(issue #181).
   - 매크로로 구문 트리가 상한을 넘으면 사용법 오류인지 확인합니다.
 - `src/skeleton/runtime_c/tests.rs`: 런타임을 glibc 표와 비교합니다(버퍼링과 stdout·stderr 순서 포함).
 - `tests/fill_c.rs`: 모델 없이 wordstat의 C 프롬프트(규칙, 런타임, 헤더, 기계 번역 표시, 모델 타입 요청)와 응답 검사의 C 규칙, 모델이 정한 시그니처가 뒤 모듈 프롬프트에 나오는지를 확인합니다. `tests/fixtures/c/headers`(issue #35)로 함수 없는 헤더의 타입 프롬프트와 include한 헤더가 프롬프트에 한 번씩 나오는지도 봅니다.
 - `tests/convert.rs`: 런타임 밖 표준 함수(`srand`, `rand`)를 쓰는 프로젝트가 모델 호출 0회로 멈추는지 확인합니다. `headers` 픽스처를 정해 둔 응답으로 끝까지 변환해, 타입 프롬프트가 먼저 나오고 빠뜨린 타입을 다시 묻고 크레이트가 빌드되는지 확인합니다(issue #35). 녹화 재생 시험은 보고서의 `frontend`(c2rust 사용 여부)도 봅니다.
-  `tests/fixtures/skeleton/c-tables`(issue #160)는 이름 없는 typedef enum과 문자열 표를 두 파일에서 쓰는 프로그램입니다. 뼈대가 `cargo check`를 통과하는지와 상수의 타입, 보고서의 이유를 확인합니다.
+  `tests/fixtures/skeleton/c-tables`(issue #160)는 이름 없는 typedef enum과 문자열 표를 두 파일에서 쓰는 프로그램입니다. 뼈대가 `cargo check`를 통과하는지와 상수의 타입, 보고서의 이유를 확인합니다. `c-globals`(issue #181)는 enum 상수, 두 파일의 같은 이름, 숫자와 구조체 표, 바뀌는 전역 변수, 함수 포인터를 쓰는 프로그램이고 같은 것을 확인합니다.
 - CI는 wordstat 뼈대를 `--skeleton-only`로 만들어 `cargo check`합니다. CI에는 c2rust가 없으므로 그 경로는 서버에서 확인합니다.
