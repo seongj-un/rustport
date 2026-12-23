@@ -363,6 +363,8 @@ pub fn convert_partial(
                 runtime_outline: crate::fill::prompt::runtime_outline_c(),
                 boundary: fill::c::boundary(&plan.functions, &plan.structs),
                 extra: context,
+                // C has no classes.
+                classes: Vec::new(),
                 speed: fill::SpeedRule::WithinTenPercent,
                 check_core: crate::partial::c::compare::check_core,
             },

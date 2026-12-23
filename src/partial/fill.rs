@@ -134,6 +134,9 @@ pub struct Job<'a> {
     pub boundary: String,
     /// Other parts of the original the functions need, title and text.
     pub extra: Vec<(String, String)>,
+    /// The classes the core holds whole ([`prompt::exception_classes`]):
+    /// a prompt shows such a class in place of its members alone.
+    pub classes: Vec<prompt::ClassSource>,
     pub speed: SpeedRule,
     pub check_core: CheckCore,
 }
@@ -1630,6 +1633,7 @@ pub fn run_with(job: &Job<'_>, model: Model<'_>) -> Result<bool, Error> {
         runtime_outline: &job.runtime_outline,
         boundary: &job.boundary,
         extra: &job.extra,
+        classes: &job.classes,
     };
     let scrub = Scrub::new(job.options, &target);
     let mut state = State::default();

@@ -855,6 +855,97 @@ fn a_selection_over_two_files_is_asked_one_module_at_a_time() {
     }
 }
 
+/// An exception class in a chosen Python file (one the test adds to a copy
+/// of dupfind's `textcore.py`; no function raises it): the request shows
+/// the class whole, once, in place of its `__init__` alone, and asks for
+/// the constructor with the functions. The TypeScript side of the same
+/// rule is `an_exception_class_of_a_chosen_file_is_shown_whole`.
+#[test]
+fn a_python_exception_class_of_a_chosen_file_is_shown_whole() {
+    let _serial = serial();
+    const CLASS: &str = "\
+class EmptyName(ValueError):
+    def __init__(self, index: int):
+        super().__init__(\"a name is empty\")
+        self.index = index
+";
+    const CONSTRUCTOR: &str = "\
+impl EmptyName {
+    pub fn new(index: i64) -> Self {
+        EmptyName {
+            message: \"a name is empty\".to_string(),
+            index,
+        }
+    }
+}
+";
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("dupfind");
+    copy_sample("samples/python/dupfind", &project);
+    let file = project.join("src/textcore.py");
+    let original = fs::read_to_string(&file).unwrap();
+    write(&file, &format!("{original}\n\n{CLASS}"));
+    let run = fill(
+        &project,
+        &dir.path().join("out"),
+        vec![Ok(block(&format!("{}\n{CONSTRUCTOR}", dupfind_answer())))],
+        DEFAULT_LIMITS,
+        None,
+    );
+    assert!(run.accepted(), "{}", run.report());
+    assert_eq!(run.requests.len(), 1);
+    let prompt = &run.requests[0].prompt;
+
+    // The class as the file has it, last as in the file, and its
+    // `__init__` nowhere a second time.
+    assert!(
+        prompt.contains(&format!(
+            "\n\n{CLASS}```\n\nWrite these functions of src/textcore.rs, converted from `textcore.py`:\n"
+        )),
+        "{prompt}"
+    );
+    for once in [
+        "class EmptyName(ValueError):",
+        "def __init__(self, index: int):",
+        "def near_pairs(",
+    ] {
+        assert_eq!(prompt.matches(once).count(), 1, "{once}:\n{prompt}");
+    }
+    assert!(
+        prompt.contains(
+            "- `pub fn new(index: i64) -> Self` (method of `EmptyName`, Python `constructor`). It is the Python constructor and returns the new value.\n\nReply with"
+        ),
+        "{prompt}"
+    );
+
+    assert_one_request_was_enough(
+        &run,
+        "python",
+        &[
+            "textcore::normalized",
+            "textcore::normalize",
+            "textcore::edit_distance",
+            "textcore::near_pairs",
+            "textcore::group_pairs",
+            "textcore::EmptyName::new",
+        ],
+        "faster",
+    );
+    let constructor = &run.report()["functions"][5];
+    assert_eq!(constructor["kind"], "constructor", "{constructor}");
+    // The frontend names a class's `__init__` as TypeScript's constructor.
+    assert_eq!(constructor["original"], "constructor", "{constructor}");
+    assert_eq!(constructor["signature_by"], "rules", "{constructor}");
+    let compared = run.json("rustport-partial-report.json");
+    assert_eq!(compared["passed"], 15);
+    assert_eq!(compared["unchecked_functions"], serde_json::json!([]));
+    let core = run.file("core/src/textcore.rs");
+    assert!(
+        core.contains("message: \"a name is empty\".to_string(),") && !core.contains("todo!()"),
+        "{core}"
+    );
+}
+
 /// The feedback: a core whose `edit_distance` is wrong compiles, the
 /// comparison finds the differences, and the next request shows them
 /// (counts and calls, no times). The corrected function is accepted.
@@ -1413,6 +1504,103 @@ fn a_typescript_fill_is_accepted_and_its_recording_replays() {
     assert_eq!(
         fs::read_to_string(work.join("out/core/src/matchcore.rs")).unwrap(),
         core
+    );
+}
+
+/// An exception class in a chosen file (here one the test adds to a copy
+/// of namematch's `matchcore.ts`; no function uses it): the rules keep
+/// the class whole, so the request shows it whole, once, where its
+/// constructor alone would say neither what it extends nor its fields,
+/// and asks for the constructor with the functions.
+#[test]
+fn an_exception_class_of_a_chosen_file_is_shown_whole() {
+    let _serial = serial();
+    const CLASS: &str = "\
+export class EmptyQuery extends Error {
+  readonly query: string;
+
+  constructor(query: string) {
+    super(\"the query is empty\");
+    this.name = \"EmptyQuery\";
+    this.query = query;
+  }
+}
+";
+    const CONSTRUCTOR: &str = "\
+impl EmptyQuery {
+    pub fn new(query: &str) -> Self {
+        EmptyQuery {
+            name: \"EmptyQuery\".to_string(),
+            message: \"the query is empty\".to_string(),
+            query: query.to_string(),
+        }
+    }
+}
+";
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("namematch");
+    copy_sample("samples/ts/namematch", &project);
+    let file = project.join("src/matchcore.ts");
+    let original = fs::read_to_string(&file).unwrap();
+    write(&file, &format!("{original}\n{CLASS}"));
+    let run = fill_of(
+        TS_SELECTION,
+        &project,
+        &dir.path().join("out"),
+        vec![Ok(block(&format!("{}\n{CONSTRUCTOR}", namematch_answer())))],
+        DEFAULT_LIMITS,
+        None,
+    );
+    assert!(run.accepted(), "{}", run.report());
+    assert_eq!(run.requests.len(), 1);
+    let prompt = &run.requests[0].prompt;
+
+    // The class as the file has it, after the functions the file declares
+    // before it, and the constructor nowhere a second time.
+    assert!(
+        prompt.contains(&format!(
+            "\n\n{CLASS}```\n\nWrite these functions of src/matchcore.rs, converted from `matchcore.ts`:\n"
+        )),
+        "{prompt}"
+    );
+    for once in [
+        "export class EmptyQuery extends Error {",
+        "constructor(query: string) {",
+        "function matchAll(",
+    ] {
+        assert_eq!(prompt.matches(once).count(), 1, "{once}:\n{prompt}");
+    }
+    assert!(
+        prompt.contains(
+            "- `pub fn new(query: &str) -> Self` (method of `EmptyQuery`, TypeScript `constructor`). It is the TypeScript constructor and returns the new value.\n\nReply with"
+        ),
+        "{prompt}"
+    );
+
+    assert_one_request_was_enough(
+        &run,
+        "ts",
+        &[
+            "matchcore::fold",
+            "matchcore::distance",
+            "matchcore::similarity",
+            "matchcore::rank",
+            "matchcore::match_all",
+            "matchcore::EmptyQuery::new",
+        ],
+        "faster",
+    );
+    let constructor = &run.report()["functions"][5];
+    assert_eq!(constructor["kind"], "constructor", "{constructor}");
+    assert_eq!(constructor["original"], "constructor", "{constructor}");
+    assert_eq!(constructor["signature_by"], "rules", "{constructor}");
+    let compared = run.json("rustport-partial-report.json");
+    assert_eq!(compared["passed"], 14);
+    assert_eq!(compared["unchecked_functions"], serde_json::json!([]));
+    let core = run.file("core/src/matchcore.rs");
+    assert!(
+        core.contains("message: \"the query is empty\".to_string(),") && !core.contains("todo!()"),
+        "{core}"
     );
 }
 

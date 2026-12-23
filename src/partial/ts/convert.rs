@@ -19,11 +19,13 @@ use crate::partial::{PLAN_FILE, SELECTION_FILE, core_crate, fill, selection_toml
 use crate::skeleton::{self, Filled, Skeleton, SlotKind};
 use crate::text::{escape_controls, show_path};
 
-/// What the rules make of a selection.
+/// What the rules make of a selection; `classes`: the exception classes
+/// the core holds whole, for a fill's prompts.
 pub struct Planned {
     pub plan: TsPlan,
     pub core: Skeleton,
     pub others: Vec<String>,
+    pub classes: Vec<fill::prompt::ClassSource>,
 }
 
 /// The rules' plan for `selected` in `project` (`convert --partial` writes
@@ -114,7 +116,13 @@ pub fn plan_for(
         functions,
     };
     plan.validate()?;
-    Ok(Planned { plan, core, others })
+    let classes = fill::prompt::exception_classes(&pruned, &core);
+    Ok(Planned {
+        plan,
+        core,
+        others,
+        classes,
+    })
 }
 
 /// `rustport convert --partial` on a TypeScript project: the skeleton
@@ -128,7 +136,12 @@ pub fn convert_partial(
     model: Option<fill::Model<'_>>,
 ) -> Result<bool, Error> {
     let isolation = convert::isolation()?;
-    let Planned { plan, core, others } = plan_for(&options.project, options.lang, selected, false)?;
+    let Planned {
+        plan,
+        core,
+        others,
+        classes,
+    } = plan_for(&options.project, options.lang, selected, false)?;
     if !options.skeleton_only
         && let Some(dir) = &options.replay
     {
@@ -165,9 +178,15 @@ pub fn convert_partial(
     }
     say!("결과: {}", show_path(out));
     if !options.skeleton_only {
-        // The TypeScript the prompts show, for the runtime's outline
-        // (`js::NumKey` is listed only where a `Map<number, ...>` is).
-        let shown: Vec<&str> = core.slots.iter().map(|s| s.ts_source.as_str()).collect();
+        // The TypeScript the prompts show (the functions, and the classes
+        // shown whole), for the runtime's outline: `js::NumKey` is listed
+        // only where a `Map<number, ...>` is.
+        let shown: Vec<&str> = core
+            .slots
+            .iter()
+            .map(|s| s.ts_source.as_str())
+            .chain(classes.iter().map(|c| c.source.as_str()))
+            .collect();
         return fill::run(
             &fill::Job {
                 options,
@@ -189,6 +208,7 @@ pub fn convert_partial(
                 ),
                 boundary: fill::ts::boundary(&plan.functions),
                 extra: Vec::new(),
+                classes,
                 speed: fill::SpeedRule::Faster,
                 check_core: crate::partial::ts::compare::check_core,
             },

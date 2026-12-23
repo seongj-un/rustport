@@ -146,7 +146,12 @@ pub fn convert_partial_with(
         _ => {}
     }
     let isolation = convert::isolation()?;
-    let Planned { plan, core, others } = plan_for(&options.project, options.lang, selected, false)?;
+    let Planned {
+        plan,
+        core,
+        others,
+        classes,
+    } = plan_for(&options.project, options.lang, selected, false)?;
     let (selected, bundle) = (&plan.selected, &plan.bundle);
     if !options.skeleton_only
         && let Some(dir) = &options.replay
@@ -208,6 +213,7 @@ pub fn convert_partial_with(
             runtime_outline: crate::fill::prompt::runtime_outline_py(),
             boundary: fill::python::boundary(&plan.functions),
             extra: Vec::new(),
+            classes,
             speed: fill::SpeedRule::Faster,
             check_core: crate::partial::compare::check_core,
         },
@@ -215,12 +221,14 @@ pub fn convert_partial_with(
     )
 }
 
-/// What the rules make of a selection: the plan, the core skeleton and
-/// the bundle's functions beyond the selection.
+/// What the rules make of a selection: the plan, the core skeleton, the
+/// bundle's functions beyond the selection, and the exception classes the
+/// core holds whole, for a fill's prompts.
 pub struct Planned {
     pub plan: Plan,
     pub core: Skeleton,
     pub others: Vec<String>,
+    pub classes: Vec<fill::prompt::ClassSource>,
 }
 
 /// The rules' plan for `selected` in `project` (`convert --partial`
@@ -411,7 +419,13 @@ pub fn plan_for(
         functions,
         records: records.records.into_values().collect(),
     };
-    Ok(Planned { plan, core, others })
+    let classes = fill::prompt::exception_classes(&pruned, &core);
+    Ok(Planned {
+        plan,
+        core,
+        others,
+        classes,
+    })
 }
 
 /// Runs `partial_link.py` on the copy, confined, writing only there.

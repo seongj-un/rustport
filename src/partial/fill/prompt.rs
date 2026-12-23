@@ -15,7 +15,44 @@ use crate::crate_check::{
     CoreRuntime, PARTIAL_REFUSED_ATTRIBUTES, PARTIAL_REFUSED_MACROS, PARTIAL_REFUSED_STD,
 };
 use crate::fill::accept::Problem;
+use crate::ir::{Item, Program};
 use crate::skeleton::{Filled, Skeleton, Slot, SlotKind, shared_state_name};
+
+/// A class of the original that the core holds whole: an exception class
+/// of a file the core keeps, of which the rules cut no member
+/// (`core_crate::prune`). A prompt shows such a class in place of its
+/// members alone ([`sources`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClassSource {
+    /// The Rust module of the class's struct.
+    pub module: String,
+    /// The struct's name: the `owner` of the slots of the class's members.
+    pub owner: String,
+    /// The class as the frontend read it.
+    pub source: String,
+}
+
+/// The exception classes of `program`, the pruned program `core` was made
+/// from, that have a struct in `core`: each with where that struct is.
+pub fn exception_classes(program: &Program, core: &Skeleton) -> Vec<ClassSource> {
+    let mut found = Vec::new();
+    for module in &program.modules {
+        for item in &module.items {
+            if let Item::Class(class) = item
+                && !class.error_chain.is_empty()
+                && let Some((rust_module, owner)) =
+                    core.classes.get(&(module.file.clone(), class.name.clone()))
+            {
+                found.push(ClassSource {
+                    module: rust_module.clone(),
+                    owner: owner.clone(),
+                    source: class.snippet.source.clone(),
+                });
+            }
+        }
+    }
+    found
+}
 
 /// What every prompt of one run shows.
 pub struct Shown<'a> {
@@ -35,6 +72,9 @@ pub struct Shown<'a> {
     /// Other parts of the original the functions need, title and text
     /// (C: the headers and macros). Shown after the functions.
     pub extra: &'a [(String, String)],
+    /// The classes the core holds whole, shown in place of their members
+    /// alone.
+    pub classes: &'a [ClassSource],
 }
 
 /// `a, b, c` in backticks: `` `a`, `b`, `c` ``.
@@ -134,20 +174,47 @@ fn push_context(out: &mut String, shown: &Shown<'_>, filled: &Filled) {
 }
 
 /// The original of `slots`, file by file in the order they come: each
-/// declaration as the frontend read it, and nothing else of the file.
-fn push_sources(out: &mut String, shown: &Shown<'_>, slots: &[&Slot]) {
+/// declaration as the frontend read it. A member of one of `classes` is
+/// shown as its class, whole and once (where the first of its members
+/// comes): a constructor alone says neither what the class extends nor
+/// what its fields are. A member of any other class is shown alone, since
+/// the core may hold only some of that class's methods.
+fn sources<'a>(slots: &[&'a Slot], classes: &'a [ClassSource]) -> Vec<(&'a str, Vec<&'a str>)> {
     let mut files: Vec<(&str, Vec<&str>)> = Vec::new();
+    // The classes already shown, by their place in `classes`.
+    let mut shown: Vec<usize> = Vec::new();
     for slot in slots {
-        if slot.ts_source.trim().is_empty() {
+        let class = slot.owner.as_deref().and_then(|owner| {
+            classes.iter().position(|class| {
+                class.module == slot.module
+                    && class.owner == owner
+                    && !class.source.trim().is_empty()
+            })
+        });
+        let text = match class {
+            Some(at) if shown.contains(&at) => continue,
+            Some(at) => {
+                shown.push(at);
+                classes[at].source.as_str()
+            }
+            None => slot.ts_source.as_str(),
+        };
+        if text.trim().is_empty() {
             continue;
         }
-        let (file, text) = (slot.ts_file.as_str(), slot.ts_source.as_str());
+        let file = slot.ts_file.as_str();
         match files.iter().position(|(known, _)| *known == file) {
             Some(at) => files[at].1.push(text),
             None => files.push((file, vec![text])),
         }
     }
-    for (file, texts) in files {
+    files
+}
+
+/// The original of `slots` ([`sources`]), and nothing else of their
+/// files; then what else the run shows of the original.
+fn push_sources(out: &mut String, shown: &Shown<'_>, slots: &[&Slot]) {
+    for (file, texts) in sources(slots, shown.classes) {
         let _ = write!(
             out,
             "{} `{file}`, only the declarations to convert:\n\n",
@@ -410,6 +477,149 @@ mod tests {
             out,
             "Your previous answer was not accepted for these reasons:\n- m::f: first\n- second\n\n"
         );
+    }
+
+    /// A slot of module `m` written in `file`: a free function, or a
+    /// member of `owner`.
+    fn slot(file: &str, owner: Option<&str>, name: &str, source: &str) -> Slot {
+        Slot {
+            id: format!("m::{name}"),
+            module: "m".to_string(),
+            ts_file: file.to_string(),
+            owner: owner.map(str::to_string),
+            name: name.to_string(),
+            ts_name: name.to_string(),
+            kind: if owner.is_some() {
+                SlotKind::Method
+            } else {
+                SlotKind::Function
+            },
+            signature: None,
+            unmapped: None,
+            ts_source: source.to_string(),
+            writes_files: false,
+            file_modes: Vec::new(),
+            rule_body: None,
+            regex_helper: false,
+        }
+    }
+
+    fn class(module: &str, owner: &str, source: &str) -> ClassSource {
+        ClassSource {
+            module: module.to_string(),
+            owner: owner.to_string(),
+            source: source.to_string(),
+        }
+    }
+
+    #[test]
+    fn a_member_of_a_class_the_core_holds_whole_is_shown_as_its_class_once() {
+        let oops = "class Oops extends Error {\n  constructor() {}\n  why(): string {}\n}";
+        let classes = [class("m", "Oops", oops)];
+        let slots = [
+            slot("a.ts", None, "first", "function first() {}"),
+            slot("a.ts", Some("Oops"), "new", "constructor() {}"),
+            slot("b.ts", None, "other", "function other() {}"),
+            slot("a.ts", Some("Oops"), "why", "why(): string {}"),
+            slot("a.ts", None, "last", "function last() {}"),
+        ];
+        let slots: Vec<&Slot> = slots.iter().collect();
+        // The class where its first member comes, its second member
+        // nowhere; the files in the order their first slot comes.
+        assert_eq!(
+            sources(&slots, &classes),
+            vec![
+                (
+                    "a.ts",
+                    vec!["function first() {}", oops, "function last() {}"]
+                ),
+                ("b.ts", vec!["function other() {}"]),
+            ]
+        );
+        // The second member alone (asked again): the class as well.
+        assert_eq!(sources(&slots[3..4], &classes), vec![("a.ts", vec![oops])]);
+    }
+
+    #[test]
+    fn a_member_of_any_other_class_is_shown_alone() {
+        let classes = [
+            // A class of the same name in another module, and one whose
+            // text the frontend did not give.
+            class("n", "Oops", "class Oops {}"),
+            class("m", "Blank", " \n"),
+        ];
+        let slots = [
+            slot("a.ts", Some("Oops"), "new", "constructor() {}"),
+            slot("a.ts", Some("Blank"), "new", "constructor(x: number) {}"),
+            slot("a.ts", Some("Book"), "add", "add(): void {}"),
+            // Nothing to show of this one.
+            slot("a.ts", None, "nothing", "  \n"),
+        ];
+        let slots: Vec<&Slot> = slots.iter().collect();
+        let alone = vec![(
+            "a.ts",
+            vec![
+                "constructor() {}",
+                "constructor(x: number) {}",
+                "add(): void {}",
+            ],
+        )];
+        assert_eq!(sources(&slots, &classes), alone);
+        assert_eq!(sources(&slots, &[]), alone);
+        assert_eq!(sources(&[], &classes), Vec::new());
+    }
+
+    /// A program of two files, each with an error class; `a.ts` also has
+    /// a class that is no error.
+    fn two_error_classes() -> Program {
+        let class = |name: &str, error: bool, source: &str| {
+            let (extends, chain) = if error {
+                (serde_json::json!({"kind": "error"}), vec![name, "Error"])
+            } else {
+                (serde_json::Value::Null, Vec::new())
+            };
+            serde_json::json!({
+                "item": "class", "name": name, "exported": true, "type_params": [],
+                "extends": extends, "error_chain": chain,
+                "fields": [], "constructor": null, "methods": [],
+                "snippet": {"span": {"line": 1, "column": 1, "end_line": 1}, "source": source}
+            })
+        };
+        serde_json::from_value(serde_json::json!({
+            "schema_version": 2, "lang": "typescript", "frontend": "typescript 6.0.3",
+            "unsupported": [],
+            "modules": [
+                {"file": "a.ts", "imports": [], "statements": [], "items": [
+                    class("Oops", true, "class Oops extends Error {}"),
+                    class("Book", false, "class Book {}")]},
+                {"file": "b.ts", "imports": [], "statements": [], "items": [
+                    class("Late", true, "class Late extends Error {}")]}]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn the_exception_classes_are_the_error_classes_that_have_a_struct_in_the_core() {
+        let program = two_error_classes();
+        let core = crate::skeleton::generate(&program, "partial_core");
+        // Both error classes, each where its struct is; not the class
+        // that is no error.
+        assert_eq!(
+            exception_classes(&program, &core),
+            vec![
+                class("a", "Oops", "class Oops extends Error {}"),
+                class("b", "Late", "class Late extends Error {}"),
+            ]
+        );
+        // A core made without `b.ts` has no struct for `Late`: left out.
+        let mut one_file = program.clone();
+        one_file.modules.truncate(1);
+        let core = crate::skeleton::generate(&one_file, "partial_core");
+        assert_eq!(
+            exception_classes(&program, &core),
+            vec![class("a", "Oops", "class Oops extends Error {}")]
+        );
+        assert_eq!(exception_classes(&one_file, &core).len(), 1);
     }
 
     #[test]
