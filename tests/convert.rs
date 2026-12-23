@@ -610,6 +610,24 @@ fn every_fixture_skeleton_passes_cargo_check() {
         jobs.contains("    #[serde(rename = \"process\")]\n    pub process_: String,"),
         "{jobs}"
     );
+    // Issue #150: a type that names a refused one is refused with it, and a
+    // refused one leaves no unnamed struct behind.
+    let holder = |rel: &str| fs::read_to_string(dir.path().join(rel)).unwrap();
+    let code = holder("refused-holder/src/main_ts.rs");
+    assert!(code.contains("pub struct CardScore {"), "{code}");
+    for gone in ["struct Team", "struct Player", "struct Bad"] {
+        assert!(!code.contains(gone), "{gone}\n{code}");
+    }
+    let report = holder("refused-holder/rustport-report.json");
+    assert!(
+        report.contains("main.ts: Player: 필드 team: 필드 budget: bigint"),
+        "{report}"
+    );
+    let code = holder("refused-holder-py/src/main_py.rs");
+    assert!(code.contains("pub struct Card {"), "{code}");
+    for gone in ["struct Team", "struct Player"] {
+        assert!(!code.contains(gone), "{gone}\n{code}");
+    }
     // Constants that functions change live in thread-locals; a
     // TypeScript-private field is printed by JSON.stringify, a #field not.
     let code = fs::read_to_string(dir.path().join("shared-state/src/main_ts.rs")).unwrap();
