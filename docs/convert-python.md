@@ -122,7 +122,7 @@ TypeScript 규칙([convert.md](convert.md)의 "뼈대 규칙")을 그대로 쓰�
   - 보는 자리: 상수, 기본값, enum 값, `Literal[..]`(문자열 힌트 안도), dict 키, f-string 조각과 형식 지정, `match` 패턴, 클래스 속성, 함수 본문의 문자열. `"\ud83d\ude00"`처럼 이스케이프 두 개로 쓴 것도 Python에서는 짝 없는 서러게이트 두 개라 표시합니다. `"\U0001F600"`은 글자 하나라 그대로 받습니다.
   - docstring처럼 아무도 받지 않는 문자열은 표시하지 않습니다. 프로젝트 소스에 `__doc__`이라는 글자가 있으면 표시합니다.
   - `convert`는 모델을 부르지 않고 이유와 자리를 적고 멈춥니다(보고서 `stopped`, `unpaired_surrogates`, 종료 코드 1). 뼈대에 넣을 수 없는 값이므로 `--skeleton-only`도 멈춥니다.
-  - `suggest`는 그 줄이 든 함수와, 그런 값으로 만든 모듈 수준 이름이나 클래스(`BAD`, `MADE = BAD + "x"`)를 쓰는 함수만 `unsupported`로 뺍니다. 나머지 함수는 후보이고 `convert --partial`로 옮길 수 있습니다. 한계: 모듈 최상위의 `for` 대상과 `:=`로 묶은 이름, `import *`로 받은 이름은 따라가지 않아, 그런 이름을 쓰는 함수는 후보로 남습니다.
+  - `suggest`는 그 줄이 든 함수와, 그런 값으로 만든 모듈 수준 이름이나 클래스(`BAD`, `MADE = BAD + "x"`)를 쓰는 함수만 `unsupported`로 뺍니다. 나머지 함수는 후보이고 `convert --partial`로 옮길 수 있습니다. 이름은 대입뿐 아니라 모듈 최상위의 `for`·`with` 대상, `:=`, `match`로 묶은 것도 보고, 여러 문장이 묶은 이름은 묶은 것 각각을 따라갑니다(issue #106의 규칙). `import *`로 받은 이름은 무엇인지 정할 수 없으므로, 그런 이름을 읽는 함수는 `dynamic`으로 빠집니다.
   - 이름이 UTF-8이 아닌 소스 파일은 `unpaired surrogate in a file name`으로 남기고 읽지 않습니다. `convert`는 같은 이유로 멈춥니다.
   - 실행 중에 만들어지는 서러게이트(`chr(0xD800)`, `errors="surrogateescape"`로 읽은 글자)는 소스에 보이지 않아 표시하지 않습니다.
 - **같은 이름을 묶는 모듈 import 두 개**: 모듈 최상위의 `import app`과 `import app.klass`(또는 `import app.a`와 `import app.b`)는 둘 다 이름 `app`을 묶습니다. 뼈대의 `use crate::app_init as app;`와 `use crate::app_klass as app;`가 겹쳐 컴파일되지 않으므로(E0252) 두 번째 import에서 `two module imports bind the name app`으로 멈춥니다(issue #83). `import app.klass as klass`나 `from app import klass`는 받습니다.
