@@ -39,7 +39,7 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
 
 - `a/b.ts`는 `src/a_b.rs`가 됩니다. Rust나 뼈대가 쓰는 이름(`main`, `js`, `thrown`, `lib`, `std` 등)과 `process`는 `_ts`를 붙입니다(`main.ts`는 `main_ts`, `process.ts`는 `process_ts`). `process`는 검사가 `process::` 경로를 어디서나 `std::process`로 읽어, 규칙이 쓴 `use crate::process::{...}`가 변환 전체를 멈추게 하기 때문입니다. Python도 같습니다(`process.py`는 `process_py`).
 - 함수, 메서드, 변수 이름은 snake_case, 타입은 PascalCase, 리터럴 상수는 SCREAMING_SNAKE_CASE입니다. Rust 예약어와 겹치면 `_`를 붙입니다. 자유 함수, 상수, import, 매개변수, 필드 이름 `process`도 `process_`가 됩니다. 필드는 `#[serde(rename = "process")]`로 JSON 이름을 지킵니다. 검사는 매크로 호출 안의 `process`(`println!("{}", process(x))`)를 `std::process` 모듈로 보고 거절하기 때문입니다(`r#process`도 `process`로 읽습니다).
-- import는 `use crate::<모듈>::{...}`가 됩니다. 별칭 import는 `as`로 옮깁니다. `node:fs` 같은 런타임 모듈은 `src/js.rs`가 대신합니다.
+- import는 `use crate::<모듈>::{...}`가 됩니다. 별칭 import는 `as`로 옮깁니다. 한 이름이 값과 타입 둘 다이면(`const Color`와 `type Color`) 둘을 함께 가져오고(`{Color, color}`), `import type`이면 타입만 가져옵니다(issue #144). `node:fs` 같은 런타임 모듈은 `src/js.rs`가 대신합니다.
 
 ### 타입
 

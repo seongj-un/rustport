@@ -216,10 +216,7 @@ pub struct FieldCode {
 
 pub struct Types<'p> {
     program: &'p Program,
-    /// Every item by (file, name), the first of a name as
-    /// [`Program::item`] finds it: that one reads a module's items from
-    /// the start, and the rules look an item up once per declaration.
-    /// With the file once more, as the program holds it.
+    /// [`Program::items_by_name`].
     items: BTreeMap<(&'p str, &'p str), (&'p str, &'p Item)>,
     /// Where the chain of aliases an alias starts ends, by (file, name):
     /// filled by [`Pass::alias_end`], one walk for a whole chain.
@@ -338,17 +335,9 @@ enum Wanted<'c> {
 
 impl<'p> Types<'p> {
     pub fn new(program: &'p Program, modules: BTreeMap<String, String>) -> Types<'p> {
-        let mut items = BTreeMap::new();
-        for module in &program.modules {
-            for item in &module.items {
-                items
-                    .entry((module.file.as_str(), item.name()))
-                    .or_insert((module.file.as_str(), item));
-            }
-        }
         let mut types = Types {
             program,
-            items,
+            items: program.items_by_name(),
             alias_ends: BTreeMap::new(),
             python: program.lang == "python",
             modules,
@@ -363,7 +352,7 @@ impl<'p> Types<'p> {
         for module in &program.modules {
             let rust_mod = types.modules[&module.file].clone();
             for item in &module.items {
-                if matches!(item, Item::Function(_) | Item::Const(_)) {
+                if !item.is_type() {
                     continue;
                 }
                 let name = types.claim(&rust_mod, names::pascal(item.name()));
@@ -399,9 +388,8 @@ impl<'p> Types<'p> {
         let mut ordered = Vec::new();
         for module in &self.program.modules {
             for item in &module.items {
-                let key = (module.file.clone(), item.name().to_string());
-                if self.declared.contains_key(&key) {
-                    ordered.push(key);
+                if item.is_type() {
+                    ordered.push((module.file.clone(), item.name().to_string()));
                 }
             }
         }

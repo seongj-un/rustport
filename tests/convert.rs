@@ -609,6 +609,31 @@ fn every_fixture_skeleton_passes_cargo_check() {
         jobs.contains("    #[serde(rename = \"process\")]\n    pub process_: String,"),
         "{jobs}"
     );
+    // A const and a type, a function and an interface of one name (issue
+    // #144): both come with an import, `import type` brings the type
+    // only, and the interface is one struct wherever it is used.
+    let out = dir.path().join("const-types/src");
+    let main = fs::read_to_string(out.join("main_ts.rs")).unwrap();
+    for expect in [
+        "use crate::color::{Color, Point, color, flip, point};",
+        "use crate::color::{Color as Paint, color as paint};",
+        "pub fn shift(p: &crate::color::Point, dx: f64) -> crate::color::Point",
+    ] {
+        assert!(main.contains(expect), "{expect}\n{main}");
+    }
+    assert!(!main.contains("pub struct"), "{main}");
+    let label = fs::read_to_string(out.join("label.rs")).unwrap();
+    for expect in [
+        "use crate::color::{Color};\nuse crate::color::{Color as Tint};",
+        "pub fn color() -> IndexMap<crate::color::Color, String>",
+    ] {
+        assert!(label.contains(expect), "{expect}\n{label}");
+    }
+    let color = fs::read_to_string(out.join("color.rs")).unwrap();
+    assert!(
+        color.contains("pub fn point(x: f64, y: f64) -> Point {"),
+        "{color}"
+    );
     // Constants that functions change live in thread-locals; a
     // TypeScript-private field is printed by JSON.stringify, a #field not.
     let code = fs::read_to_string(dir.path().join("shared-state/src/main_ts.rs")).unwrap();

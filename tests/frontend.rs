@@ -369,6 +369,63 @@ fn an_unnamed_default_function_or_class_is_listed_not_a_crash() {
     }
 }
 
+/// A type and a value of one name are one symbol to the checker (issue
+/// #144): the interface keeps its name where it is used, the function's
+/// own type is no interface, and the value is judged by its declaration.
+#[test]
+fn a_type_and_a_value_of_one_name_are_read_apart() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("a.ts"),
+        "export interface Point { x: number }\n\
+         export function Point(x: number): Point { return { x }; }\n\
+         export const made: Point = Point(1);\n\
+         export const make = Point;\n\
+         export interface Seen { n: number }\n\
+         export const Seen = new Set<string>();\n\
+         export function see(s: string): Seen { Seen.add(s); return { n: Seen.size }; }\n",
+    )
+    .unwrap();
+    let program = extract_ts(dir.path()).unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(program.unsupported.is_empty(), "{:?}", program.unsupported);
+    let items = &program.modules[0].items;
+    let names: Vec<(&str, bool)> = items.iter().map(|i| (i.name(), i.is_type())).collect();
+    assert_eq!(
+        names,
+        [
+            ("Point", true),
+            ("Point", false),
+            ("made", false),
+            ("make", false),
+            ("Seen", true),
+            ("Seen", false),
+            ("see", false)
+        ]
+    );
+    let named = |name: &str| Type::Named {
+        name: name.into(),
+        file: "a.ts".into(),
+        args: Vec::new(),
+    };
+    let value = |at: usize| match &items[at] {
+        Item::Const(c) => c,
+        other => panic!("{other:?}"),
+    };
+    let returns = |at: usize| match &items[at] {
+        Item::Function(f) => &f.returns,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(*returns(1), named("Point"));
+    assert_eq!(value(2).ty, named("Point"));
+    let Type::Function { returns: made, .. } = &value(3).ty else {
+        panic!("{:?}", value(3).ty)
+    };
+    assert_eq!(**made, named("Point"));
+    assert_eq!(*returns(6), named("Seen"));
+    // `see` changes the constant that shares its name with the interface.
+    assert!(value(5).mutated);
+}
+
 #[test]
 fn the_frontend_reads_nothing_outside_the_source_folder() {
     let dir = tempfile::tempdir().unwrap();

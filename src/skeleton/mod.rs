@@ -812,18 +812,47 @@ impl Gen<'_> {
         }
     }
 
-    /// The Rust name an imported TypeScript name refers to.
-    fn exported_name(&self, file: &str, name: &str) -> Option<String> {
-        if let Some(declared) = self
-            .types
-            .declared
-            .get(&(file.to_string(), name.to_string()))
+    /// What `name`, imported from the project file `dep`, brings into a
+    /// module: its type, its value or, when a TypeScript type and value
+    /// share the name (issue #144), both. And whether it is a type the
+    /// rules could not declare, which is left out.
+    fn imported(&self, dep: &str, name: &ir::ImportedName) -> (Vec<String>, bool) {
+        let key = (dep.to_string(), name.name.clone());
+        let part = |rust: &String, local: String| {
+            if name.alias == name.name || local == *rust {
+                rust.clone()
+            } else {
+                format!("{rust} as {local}")
+            }
+        };
+        let ty = self.types.declared.get(&key);
+        // `import type { Color }` cannot use the value, and its Rust name
+        // may be one of the module's own.
+        let value = self
+            .fn_names
+            .get(&key)
+            .filter(|_| ty.is_none() || !name.type_only);
+        let refused = ty.is_some_and(|ty| matches!(ty.result, Some(Err(_))));
+        let mut parts = Vec::new();
+        if let Some(ty) = ty
+            && !refused
         {
-            return Some(declared.name.clone());
+            parts.push(part(&ty.name, names::pascal(&name.alias)));
         }
-        self.fn_names
-            .get(&(file.to_string(), name.to_string()))
-            .cloned()
+        if let Some(rust) = value {
+            let constant = |c: char| c.is_uppercase() || c == '_' || c.is_ascii_digit();
+            parts.push(part(
+                rust,
+                if rust.chars().all(constant) {
+                    names::screaming(&name.alias)
+                } else {
+                    names::value(names::snake(&name.alias))
+                },
+            ));
+            // A constant kept in a thread-local comes with it.
+            parts.extend(self.shared.get(&key).cloned());
+        }
+        (parts, refused)
     }
 
     fn module(&mut self, module: &ir::Module) -> RustModule {
@@ -852,49 +881,24 @@ impl Gen<'_> {
                         "{}: 기본(default) import는 지원하지 않습니다: {}",
                         module.file, import.from
                     )),
-                    // A type the rules could not declare: there is nothing
-                    // to import (the reason is in the notes already).
-                    _ if self
-                        .types
-                        .declared
-                        .get(&(dep.clone(), name.name.clone()))
-                        .is_some_and(|d| matches!(d.result, Some(Err(_)))) =>
-                    {
-                        self.notes.push(format!(
-                            "{}: {}에서 가져오는 {}는 규칙이 옮기지 못한 타입이라 가져오지 않습니다",
-                            module.file, import.from, name.name
-                        ));
-                    }
-                    _ => match self.exported_name(dep, &name.name) {
-                        Some(rust) => {
-                            let local = if name.alias == name.name {
-                                rust.clone()
-                            } else if rust
-                                .chars()
-                                .all(|c| c.is_uppercase() || c == '_' || c.is_ascii_digit())
-                            {
-                                names::screaming(&name.alias)
-                            } else if rust.chars().next().is_some_and(char::is_uppercase) {
-                                names::pascal(&name.alias)
-                            } else {
-                                names::value(names::snake(&name.alias))
-                            };
-                            if local == rust {
-                                parts.push(rust);
-                            } else {
-                                parts.push(format!("{rust} as {local}"));
-                            }
-                            // A constant kept in a thread-local comes with it.
-                            if let Some(state) = self.shared.get(&(dep.clone(), name.name.clone()))
-                            {
-                                parts.push(state.clone());
-                            }
+                    _ => {
+                        let (found, refused) = self.imported(dep, name);
+                        // A type the rules could not declare: there is
+                        // nothing to import (the reason is in the notes
+                        // already).
+                        if refused {
+                            self.notes.push(format!(
+                                "{}: {}에서 가져오는 {}는 규칙이 옮기지 못한 타입이라 가져오지 않습니다",
+                                module.file, import.from, name.name
+                            ));
+                        } else if found.is_empty() {
+                            self.notes.push(format!(
+                                "{}: {}에서 가져오는 {}를 찾지 못했습니다",
+                                module.file, import.from, name.name
+                            ));
                         }
-                        None => self.notes.push(format!(
-                            "{}: {}에서 가져오는 {}를 찾지 못했습니다",
-                            module.file, import.from, name.name
-                        )),
-                    },
+                        parts.extend(found);
+                    }
                 }
             }
             if !parts.is_empty() {

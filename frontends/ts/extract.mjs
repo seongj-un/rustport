@@ -147,8 +147,20 @@ function typeOfSymbol(symbol, at) {
 
 // ---------------------------------------------------------------- types
 
+/** Where a name is declared: the value when a type shares the name
+ * (`const Color` next to `type Color`), which is one symbol to the checker
+ * (issue #144). */
 function declarationOf(symbol) {
-  return symbol?.declarations?.[0];
+  return symbol?.valueDeclaration ?? symbol?.declarations?.[0];
+}
+
+/** Where the interface `type` is declared, undefined for another type. By
+ * the type, not its symbol: `Point` and `typeof Point` of an `interface
+ * Point` next to a `function Point` have the same one. */
+function interfaceOf(type) {
+  const declared = type.objectFlags & ts.ObjectFlags.Reference ? type.target : type;
+  if (!(declared.objectFlags & ts.ObjectFlags.Interface)) return undefined;
+  return type.symbol?.declarations?.find(ts.isInterfaceDeclaration);
 }
 
 function literalValue(type) {
@@ -221,7 +233,7 @@ function convertObject(type, depth, next) {
   if (checker.isArrayType(type)) return { kind: "array", element: next(checker.getTypeArguments(type)[0]) };
   if (checker.isTupleType(type)) return { kind: "tuple", elements: checker.getTypeArguments(type).map(next) };
   const symbol = type.symbol;
-  const decl = declarationOf(symbol);
+  const decl = interfaceOf(type) ?? declarationOf(symbol);
   const typeArgs = type.objectFlags & ts.ObjectFlags.Reference ? checker.getTypeArguments(type) : [];
   if (decl && isProjectFile(decl.getSourceFile()) && (ts.isClassDeclaration(decl) || ts.isInterfaceDeclaration(decl))) {
     return { kind: "named", name: symbol.name, file: relOf(decl.getSourceFile()), args: typeArgs.map(next) };
