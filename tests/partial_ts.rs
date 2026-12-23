@@ -591,6 +591,98 @@ fn the_ts_boundary_keeps_values_and_judges_each_call() {
     );
 }
 
+/// Review of PR #140, as in Python: a chosen function compared on no call
+/// fails the comparison, saying why: `size` is given only
+/// strings with a lone surrogate (they go back to the original), `far`
+/// only a class instance (not recorded). The core is still `todo!()` and
+/// every case passes. One comparable call (the case `plain`) is enough
+/// for the right core to pass.
+#[test]
+fn a_ts_function_compared_on_no_call_fails_the_comparison() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = dir.path().join("lone");
+    write(
+        &sample.join("sample.toml"),
+        "name = \"lone\"\nlang = \"ts\"\ndescription = \"test\"\n\n[original]\nrun = [\"node\", \"--disable-warning=ExperimentalWarning\", \"{src}/main.ts\"]\n\n[rust]\nbin = \"lone\"\n",
+    );
+    write(
+        &sample.join("src/calc.ts"),
+        "export interface Point {\n  x: number;\n}\n\nexport function size(s: string): number {\n  return s.length * 2;\n}\n\nexport function far(p: Point): number {\n  return p.x + 1;\n}\n",
+    );
+    write(
+        &sample.join("src/main.ts"),
+        "import { far, size } from \"./calc.ts\";\n\nclass Spot {\n  x = 3;\n}\n\nconsole.log(size(\"a\\ud800\"), far(new Spot()));\nif (process.argv.length > 2) {\n  console.log(size(\"abc\"), far({ x: 4 }));\n}\n",
+    );
+    write(&sample.join("cases/lone/case.toml"), "args = []\n");
+    let selection = dir.path().join("selection.toml");
+    write(
+        &selection,
+        "functions = [\"calc.ts:size\", \"calc.ts:far\"]\n",
+    );
+    let prepare = |out_dir: &Path| {
+        let recorded = rustport().arg("record").arg(&sample).output().unwrap();
+        for out in [recorded, convert(&sample, &selection, out_dir)] {
+            assert_eq!(
+                out.status.code(),
+                Some(0),
+                "{}{}",
+                stdout_text(&out),
+                stderr_text(&out)
+            );
+        }
+    };
+    let out_dir = dir.path().join("out");
+    prepare(&out_dir);
+    let out = compare(&sample, &out_dir);
+    assert_eq!(out.status.code(), Some(1), "{}", stdout_text(&out));
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["passed"], 1, "{report}");
+    assert_eq!(
+        report["unchecked_reasons"],
+        serde_json::json!({
+            "calc.ts:far": "모든 호출이 비교할 수 없는 것입니다: 인자나 결과를 기록할 수 없는 호출 1개",
+            "calc.ts:size": "모든 호출이 비교할 수 없는 것입니다: core가 답하지 않고 원본으로 되돌아간 호출(surrogate 1)",
+        }),
+        "{report}"
+    );
+
+    write(
+        &sample.join("cases/plain/case.toml"),
+        "args = [\"plain\"]\n",
+    );
+    let out_dir = dir.path().join("out2");
+    prepare(&out_dir);
+    let core = out_dir.join("core/src/calc.rs");
+    let skeleton = fs::read_to_string(&core).unwrap();
+    let mut filled = String::new();
+    for (i, part) in skeleton.split("todo!()").enumerate() {
+        if i > 0 {
+            filled.push_str(
+                if filled.trim_end().ends_with("fn size(s: &str) -> f64 {") {
+                    "s.encode_utf16().count() as f64 * 2.0"
+                } else {
+                    "p.x + 1.0"
+                },
+            );
+        }
+        filled.push_str(part);
+    }
+    fs::write(&core, filled).unwrap();
+    let out = compare(&sample, &out_dir);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}{}",
+        stdout_text(&out),
+        stderr_text(&out)
+    );
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["unchecked_functions"], serde_json::json!([]));
+    for id in ["calc.ts:size", "calc.ts:far"] {
+        assert_eq!(report["functions"][id]["compared"], 1, "{id}: {report}");
+    }
+}
+
 /// The map keyed by numbers crosses (`js::NumKey`, issue #94): its
 /// function is a candidate, though one call passed a string key; the many
 /// calls of `many` are checked until the hooks' limit, and say so.
@@ -611,6 +703,43 @@ fn ts_suggest_takes_number_keys_and_bounds_the_argument_check() {
     let grow = entry(&report, "edge.ts:grow");
     assert_eq!(codes(grow), ["mutates_args"], "{grow}");
     assert!(details(grow).contains("케이스를 실행해 보니"), "{grow}");
+}
+
+/// An interface that holds itself, by value (a `Box` in its struct, issue
+/// #154) or in an array, does not cross the boundary, nor does one that
+/// holds it; the core of a function beside them is still written.
+#[test]
+fn ts_suggest_leaves_out_types_that_hold_themselves() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("shapes/src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(
+        src.join("shapes.ts"),
+        "export interface Point { x: number }\n\
+         export interface Node { value: number; next: Node | null }\n\
+         export interface Tree { children: Tree[] }\n\
+         export interface Head { first: Node | null }\n\
+         export function length(node: Node): number { return node.next === null ? 1 : 1 + length(node.next); }\n\
+         export function leaves(tree: Tree): number { return tree.children.length; }\n\
+         export function has(head: Head): boolean { return head.first !== null; }\n\
+         export function shifted(at: Point): number { return at.x + 1; }\n",
+    )
+    .unwrap();
+    let project = dir.path().join("shapes");
+    let report = suggest(&project, dir.path());
+    for (name, held) in [("length", "Node"), ("leaves", "Tree"), ("has", "Node")] {
+        let entry = entry(&report, &format!("shapes.ts:{name}"));
+        assert_eq!(codes(entry), ["boundary"], "{entry:#}");
+        let why = format!("자기 자신을 담는 타입 {held}");
+        assert!(details(entry).ends_with(&why), "{entry:#}");
+    }
+    let selection = dir.path().join("partial.toml");
+    fs::write(&selection, "functions = [\"shapes.ts:shifted\"]\n").unwrap();
+    let out_dir = dir.path().join("out");
+    let run = convert(&project, &selection, &out_dir);
+    assert_eq!(run.status.code(), Some(0), "{}", stderr_text(&run));
+    let core = fs::read_to_string(out_dir.join("core/src/shapes.rs")).unwrap();
+    assert!(core.contains("pub next: Option<Box<Node>>,"), "{core}");
 }
 
 /// A function returning an array, object or Map its arguments reach (as

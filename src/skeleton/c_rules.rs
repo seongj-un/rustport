@@ -142,6 +142,7 @@ pub(super) fn generate(program: &Program, package: &str) -> Skeleton {
         mode_caps: super::ModeCaps::default(),
         mode_caps_widened: Vec::new(),
         classes: Default::default(),
+        recursion_limit: String::new(),
     }
 }
 

@@ -554,6 +554,31 @@ fn a_syntax_tree_past_the_cap_is_a_usage_error() {
     );
 }
 
+/// Issue #163: clang reads `char` with a sign whatever the machine, with
+/// a build command and without one.
+#[test]
+fn a_character_constant_from_0x80_up_is_negative() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("main.c"),
+        "static const int LIMIT = '\\xe9';\nint main(void) { return LIMIT; }\n",
+    )
+    .unwrap();
+    let build: Vec<String> = ["cc", "-o", "{bin}", "{src}/main.c"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    for build in [None, Some(&build[..])] {
+        let program = extract_c(dir.path(), build).unwrap();
+        let files = skeleton::generate(&program, "limit").render_alone().files;
+        let text = &files["src/main_c.rs"];
+        assert!(
+            text.contains("const LIMIT: i32 = -23;"),
+            "{build:?}\n{text}"
+        );
+    }
+}
+
 #[test]
 fn build_flags_must_stay_in_src() {
     let bad: Vec<String> = ["cc", "-I/usr/include/x", "{src}/main.c"]
