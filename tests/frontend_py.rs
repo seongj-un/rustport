@@ -2666,10 +2666,9 @@ fn a_type_alias_hint_matches_what_it_names() {
 
 /// Issue #50: the model writes the regex crate, whose syntax and `$`
 /// differ from Python's `re`. A pattern chosen at run time, flags chosen
-/// at run time, and a fixed pattern with lookaround, a backreference, a
-/// `$` that is not MULTILINE, or that Python refuses stop the conversion;
-/// fixed patterns without them (also with `re.escape` parts, MULTILINE,
-/// `\Z`) pass.
+/// at run time, and a fixed pattern with lookaround, a backreference, or
+/// that Python refuses stop the conversion; fixed patterns without them
+/// (also with `re.escape` parts, MULTILINE, `\Z`) pass.
 #[test]
 fn regular_expressions_the_regex_crate_cannot_match_stop() {
     let dir = tempfile::tempdir().unwrap();
@@ -2717,9 +2716,15 @@ fn regular_expressions_the_regex_crate_cannot_match_stop() {
             format!("14 {why}: a pattern Python refuses (unknown extension ?<n) (re.compile)"),
             format!("17 {why}: backreference (re.compile)"),
             format!("18 {why}: flags chosen at run time (re.split)"),
-            format!("19 {why}: $ without MULTILINE (re.findall)"),
         ]
     );
+    // `(?:a|b$)` for `re.findall`: the rules write it (issue #182).
+    let carried: Vec<(u32, &str)> = program
+        .regex_patterns
+        .iter()
+        .map(|p| (p.line, p.rust.as_str()))
+        .collect();
+    assert_eq!(carried, [(19, "(?:a|b(?m:$))")]);
     // `re.search(r"end$", s)` passes since issue #57, through the helper.
     let helper: Vec<u32> = program.regex_helper_calls.iter().map(|c| c.line).collect();
     assert_eq!(helper, [10]);
@@ -2729,9 +2734,9 @@ fn regular_expressions_the_regex_crate_cannot_match_stop() {
 /// `re.search`/`re.match` passes when the runtime's helper gives Python's
 /// match (rules A, B and C of `regex_difference`), and the frontend lists
 /// those calls for the answer check. A bounded or lazy repeat before it,
-/// `$` as an earlier alternative, and any other function stop. A compiled
-/// pattern passes only when every use is found and is `.search`,
-/// `.match` or `.fullmatch` with the text alone.
+/// `$` as an earlier alternative, and any other function get a pattern the
+/// rules write (issue #182). A compiled pattern passes only when every use
+/// is found and is a method the runtime has, with the text alone.
 #[test]
 fn dollar_patterns_pass_where_the_helper_matches_like_python() {
     let dir = tempfile::tempdir().unwrap();
@@ -2779,15 +2784,33 @@ fn dollar_patterns_pass_where_the_helper_matches_like_python() {
     assert_eq!(
         got,
         [
-            format!("7 {why} (re.compile used by .sub)"),
             format!("8 {why} (re.compile, uses not followed)"),
             format!("9 {why} (re.compile used by .search with pos or endpos)"),
             format!("10 {why} (re.compile, uses not followed)"),
-            format!("22 {why} (re.match)"),
-            format!("22 {why} (re.search)"),
-            format!("22 {why} (re.search)"),
-            format!("23 {why} (re.findall)"),
-            format!("23 {why} next to \\Z (re.search)"),
+        ]
+    );
+    let space = "[[\\s\\x1c-\\x1f]\\x{0}]";
+    let carried: Vec<(u32, Option<&str>, &str, &[u32])> = program
+        .regex_patterns
+        .iter()
+        .map(|p| {
+            (
+                p.line,
+                p.name.as_deref(),
+                p.rust.as_str(),
+                p.uses.as_slice(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        carried,
+        [
+            (7, Some("SUBBED"), "\\A\\p{Nd}+(?m:$)", &[21][..]),
+            (22, None, &format!("a{space}?(?m:$)"), &[22]),
+            (22, None, &format!("a(?:(?m:$)|{space})"), &[22]),
+            (22, None, &format!("a{space}*?(?m:$)"), &[22]),
+            (23, None, &format!("{space}*(?m:$)"), &[23]),
+            (23, None, &format!("(?:a\\z|b{space}*(?m:$))"), &[23]),
         ]
     );
     let helper: Vec<(&str, u32)> = program
@@ -2814,6 +2837,153 @@ fn dollar_patterns_pass_where_the_helper_matches_like_python() {
         .map(|s| s.ts_name.as_str())
         .collect();
     assert_eq!(marked, ["local", "main"]);
+}
+
+/// Issue #182: a pattern whose `$` is not MULTILINE, compiled once and
+/// used by any method of the runtime's pattern, is translated for the
+/// rules to write, with its group names and the lines that use it: a
+/// module constant, a class attribute (then no field), a local, a call
+/// used where it is written. What the translation cannot say exactly
+/// stops with its reason: a group in a repeat (Python keeps what an
+/// earlier turn matched), a MULTILINE `^` next to it, `\B`, a match of
+/// nothing tried before a longer one for a method that looks again (not
+/// for `.search`), lookaround, `pos`.
+#[test]
+fn compiled_dollar_patterns_are_translated_for_the_rules() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.py"),
+        r#"import re
+
+LINE = re.compile(r"^(\d{2}):(?P<rest>\s*(.*))$")
+GROUPED = re.compile(r"^(?:(\w)-)*$")
+MIXED = re.compile(r"(?m:^)a$")
+LAZY = re.compile(r"a??$")
+NOT_B = re.compile(r"\Ba$")
+AHEAD = re.compile(r"a(?=b)$")
+LAZY_ONCE = re.compile(r"a??$")
+
+
+class Parser:
+    ITEM = re.compile(r"[^,k]*$", re.I)
+    size = 1
+
+    def read(self, text: str) -> list[str]:
+        return self.ITEM.split(text)
+
+
+def read(text: str, start: int) -> None:
+    rx = re.compile(r",\s*$|\bx\b")
+    print(LINE.match(text), LINE.sub("", text), rx.findall(text))
+    print(GROUPED.sub("", text), MIXED.sub("", text), LAZY.sub("", text))
+    print(LAZY_ONCE.search(text), NOT_B.sub("", text), AHEAD.sub("", text))
+    print(re.sub(r"\s+$", "", text), re.compile(r"-$").finditer(text, start))
+
+
+read("a", 0)
+print(Parser().read("a"))
+"#,
+    )
+    .unwrap();
+    let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+    let stops: Vec<String> = program
+        .unsupported
+        .iter()
+        .map(|u| format!("{} {}", u.line, u.construct))
+        .collect();
+    let why = "regular expression outside the v1 range";
+    assert_eq!(
+        stops,
+        [
+            format!(
+                "4 {why}: $ without MULTILINE, with a group in a repeat (re.compile used by .sub)"
+            ),
+            format!(
+                "5 {why}: $ without MULTILINE, with a MULTILINE ^ or $ (re.compile used by .sub)"
+            ),
+            format!(
+                "6 {why}: $ without MULTILINE, in a pattern that may match no text before a longer one (re.compile used by .sub)"
+            ),
+            format!("7 {why}: $ without MULTILINE, with \\B (re.compile used by .sub)"),
+            format!("8 {why}: lookaround (re.compile)"),
+            format!(
+                "25 {why}: $ without MULTILINE (re.compile used by .finditer with pos or endpos)"
+            ),
+        ]
+    );
+    // Line, class, name, translated pattern, lines of its uses, repeats.
+    type Carried<'a> = (
+        u32,
+        Option<&'a str>,
+        Option<&'a str>,
+        &'a str,
+        &'a [u32],
+        bool,
+    );
+    let carried: Vec<Carried> = program
+        .regex_patterns
+        .iter()
+        .map(|p| {
+            (
+                p.line,
+                p.class.as_deref(),
+                p.name.as_deref(),
+                p.rust.as_str(),
+                p.uses.as_slice(),
+                p.repeats,
+            )
+        })
+        .collect();
+    let space = "[[\\s\\x1c-\\x1f]\\x{0}]";
+    assert_eq!(
+        carried,
+        [
+            (
+                3,
+                None,
+                Some("LINE"),
+                &*format!("\\A(\\p{{Nd}}{{2}}):({space}*([^\\n\\x{{0}}]*))(?m:$)"),
+                &[22][..],
+                true
+            ),
+            // KELVIN SIGN is a `k` to IGNORECASE.
+            (
+                13,
+                Some("Parser"),
+                Some("ITEM"),
+                "[^,Kk\\x{212a}]*(?m:$)",
+                &[17],
+                true
+            ),
+            (
+                21,
+                None,
+                Some("rx"),
+                &format!("(?:,{space}*(?m:$)|\\bx\\b)"),
+                &[22],
+                true
+            ),
+            (25, None, None, &format!("{space}+(?m:$)"), &[25], true),
+        ]
+    );
+    assert_eq!(program.regex_patterns[0].groups, [("rest".to_string(), 2)]);
+    assert!(program.regex_patterns[0].constant && !program.regex_patterns[1].constant);
+    let lines: Vec<u32> = program.regex_helper_calls.iter().map(|c| c.line).collect();
+    assert_eq!(
+        lines,
+        [24],
+        "LAZY_ONCE.search is served by the helper or a pattern"
+    );
+    let class = program.modules[0]
+        .items
+        .iter()
+        .find_map(|item| match item {
+            Item::Class(c) => Some(c),
+            _ => None,
+        })
+        .unwrap();
+    let fields: Vec<&str> = class.fields.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(fields, ["size"]);
 }
 
 /// Issue #59: a parameter of a module function every call of which (all
@@ -2884,8 +3054,8 @@ fn helper_parameters_and_str_methods_of_constants_are_fixed() {
 /// module's global bound once (symtable): a local, a parameter or a
 /// comprehension target of that name, a `global` rebinding elsewhere or a
 /// second binding inside a top-level `if` is a pattern chosen at run time.
-/// `re.fullmatch` takes a `$` nothing follows (it is `\z`), not one a
-/// pattern follows or a repeat holds.
+/// `re.fullmatch` takes a `$` nothing follows (it is `\z`); one a pattern
+/// follows is the rules' (issue #182), a group in a repeat stops.
 #[test]
 fn module_constant_patterns_must_be_the_one_global_binding() {
     let dir = tempfile::tempdir().unwrap();
@@ -2942,7 +3112,7 @@ fn module_constant_patterns_must_be_the_one_global_binding() {
         .collect();
     let why = "regular expression outside the v1 range";
     let run_time = |line: u32| format!("{line} {why}: pattern chosen at run time (re.search)");
-    let dollar = format!("31 {why}: $ without MULTILINE (re.fullmatch)");
+    let dollar = format!("31 {why}: $ without MULTILINE, with a group in a repeat (re.fullmatch)");
     assert_eq!(
         got,
         [
@@ -2950,7 +3120,6 @@ fn module_constant_patterns_must_be_the_one_global_binding() {
             run_time(19),
             run_time(28),
             run_time(28),
-            dollar.clone(),
             dollar,
             run_time(35),
         ]
@@ -3233,7 +3402,6 @@ class Rec:
     assert_eq!(
         stops,
         [
-            format!("10 {why}: $ without MULTILINE (re.compile used by .sub)"),
             format!("11 {why}: lookaround (re.compile)"),
             format!("18 {why}: lookaround (re.search)"),
             format!("22 {why}: pattern chosen at run time (re.search)"),
@@ -3247,7 +3415,14 @@ class Rec:
         "{:?}",
         program.unsupported
     );
-    assert_eq!(helper, [14, 19, 30, 46, 49, 54, 58, 78]);
+    assert_eq!(helper, [19, 30, 46, 49, 54, 58, 78]);
+    // `.sub` is not the helper's: the rules write `LINE` (issue #182).
+    let carried: Vec<(u32, Option<&str>, &[u32])> = program
+        .regex_patterns
+        .iter()
+        .map(|p| (p.line, p.class.as_deref(), p.uses.as_slice()))
+        .collect();
+    assert_eq!(carried, [(10, Some("Parser"), &[14][..])]);
     // `Parser` and `Cfg` have class attributes that are not literals: the
     // skeleton does not move them (a note), so they have no slots.
     let skeleton = rustport::skeleton::generate(&program, "places");

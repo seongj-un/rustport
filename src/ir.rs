@@ -59,6 +59,42 @@ pub struct Program {
     /// (issue #57). The slot whose source holds such a line must call one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub regex_helper_calls: Vec<SourceLine>,
+    /// Python: the patterns with a `$` that is not MULTILINE that the
+    /// rules write as a static of their module (issue #182), sorted by
+    /// file and place. Their calls are in no `regex_helper_calls`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub regex_patterns: Vec<RegexPattern>,
+}
+
+/// Python: a pattern the frontend translated for the runtime's
+/// `py::pattern::Pattern`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegexPattern {
+    pub file: String,
+    /// The line of the `re` call that holds the pattern.
+    pub line: u32,
+    /// The name the call is assigned to (a module constant, a class
+    /// attribute, a local); `None` for one used where it is written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// `name` is a module constant ([`Item::Const`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub constant: bool,
+    /// `name` is an attribute of this class (not among its `fields`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub class: Option<String>,
+    /// The call, `re.compile('^\\d+$')`.
+    pub source: String,
+    /// The pattern for the regex crate, to run on the text with a NUL for
+    /// every newline but a final one.
+    pub rust: String,
+    /// The names of its named groups and their numbers.
+    pub groups: Vec<(String, u32)>,
+    /// Whether `findall`, `finditer`, `split` and `sub` are exact.
+    pub repeats: bool,
+    /// The lines of the calls that use it.
+    pub uses: Vec<u32>,
 }
 
 /// A line of a source file.

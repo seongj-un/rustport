@@ -179,6 +179,8 @@ def surrogate_in(node):
 
 
 REGEX_SEARCH_USES = {"search", "match"}
+# How `regex_difference`'s reasons for such a `$` start.
+REGEX_DOLLAR = "$ without MULTILINE"
 
 # Stands for the text of a `re.escape(...)` part when a pattern is checked
 # (a private-use character no pattern needs): a run of plain characters of
@@ -617,6 +619,202 @@ def regex_difference(text, flags, use="other"):
     if why is None and helper and end_string:
         why = "$ without MULTILINE next to \\Z"
     return why, helper and why is None
+
+
+# Issue #182: a pattern with a `$` that is not MULTILINE written for the
+# runtime's `py::pattern::Pattern`, which gives Python's own match for it in
+# every method. The methods, and those that look for one match after another.
+PATTERN_METHODS = {"search", "match", "fullmatch", "findall", "finditer", "split", "sub", "subn"}
+PATTERN_REPEATED = {"findall", "finditer", "split", "sub", "subn"}
+# Characters written as they are in a translated pattern, outside and inside
+# a class; every other one is escaped or given by its number.
+REGEX_PLAIN = set(string.ascii_letters + string.digits + " _:,;=/@%!'<>")
+# A Python category as a class of the regex crate: (of `str` patterns, with
+# re.ASCII). `[\s\x1c-\x1f]`: `str.isspace` counts four separators the
+# crate's `\s` (White_Space) does not; `\w` is `str.isalnum` or `_`, without
+# the marks the crate's `\w` counts.
+REGEX_CATEGORIES = {
+    "CATEGORY_DIGIT": (r"\p{Nd}", "[0-9]"),
+    "CATEGORY_NOT_DIGIT": (r"\P{Nd}", "[^0-9]"),
+    "CATEGORY_SPACE": (r"[\s\x1c-\x1f]", r"[\t-\r ]"),
+    "CATEGORY_NOT_SPACE": (r"[^\s\x1c-\x1f]", r"[^\t-\r ]"),
+    "CATEGORY_WORD": (r"[\p{L}\p{N}_]", "[0-9A-Za-z_]"),
+    "CATEGORY_NOT_WORD": (r"[^\p{L}\p{N}_]", "[^0-9A-Za-z_]"),
+}
+every_character = []
+
+
+class NotCarried(Exception):
+    """Why a pattern cannot be written for `py::pattern::Pattern`."""
+
+
+def regex_character(code):
+    """The character of number `code` in a translated pattern."""
+    if 0xD800 <= code <= 0xDFFF:
+        raise NotCarried("a surrogate")
+    char = chr(code)
+    if char in REGEX_PLAIN:
+        return char
+    # The backslash by its number: `\b` in a translated pattern is then
+    # always a word boundary (the runtime looks for it).
+    if 32 < code < 127 and char not in "\\\"":
+        return "\\" + char
+    return "\\x{%x}" % code
+
+
+def regex_cases(ranges, flags):
+    """The ranges of every character that matches one of `ranges` without
+    regard to case, as CPython itself decides: with re.IGNORECASE its `i`
+    also matches `ı` and `İ`, which the regex crate's does not."""
+    if not every_character:
+        every_character.append("".join(map(chr, itertools.chain(range(0xD800), range(0xE000, 0x110000)))))
+    inside = "".join("\\U%08x-\\U%08x" % pair for pair in ranges)
+    found = []
+    for char in re.compile(f"[{inside}]", re.I | flags & re.A).findall(every_character[0]):
+        code = ord(char)
+        if found and found[-1][1] == (0xD7FF if code == 0xE000 else code - 1):
+            found[-1][1] = code
+        else:
+            found.append([code, code])
+    return [tuple(pair) for pair in found]
+
+
+def carried_regex(text, flags):
+    """Pattern `text`, which has a `$` that is not MULTILINE, written for
+    `py::pattern::Pattern`, as (pattern, group names with their numbers,
+    whether it can be looked for again and again). Raises NotCarried where
+    that would not be Python's match.
+
+    The runtime changes every newline of the text but a final one into a
+    NUL: `(?m:$)` then matches at the end and before that final newline, as
+    Python's `$` does, and nowhere else. (Not NUL as the crate's line
+    terminator instead: its reverse search, in regex-automata 0.4.19, takes
+    a newline for the end of a line all the same.) So here a class takes in
+    NUL when it matches a newline, and leaves it out when it does not (the
+    runtime stops on a text with a NUL of its own). Every character class
+    is written out, also what re.IGNORECASE adds, so no flag of the crate
+    decides one.
+
+    Both match the first way through the pattern that fits, trying a
+    repeat's longer (or lazy: shorter) runs and the alternatives in the
+    same order. Not carried, because they may differ there: a repeat of
+    what may be empty, and a group inside a repeat (Python keeps the group
+    of an earlier run in some versions). And `\\B` (Python's does not match
+    in an empty text), a `^` or `$` that is MULTILINE next to one that is
+    not.
+
+    findall, finditer, split and sub go on from an empty match with the
+    next one that is not empty at the same place. After an empty match the
+    runtime goes one character on, which is the same when an empty match
+    is always the last one tried: no lazy repeat, and no alternative that
+    may be empty but the last."""
+    c = REGEX_CONSTANTS
+    try:
+        parsed = REGEX_PARSER.parse(text, flags)
+    except re.error as exc:
+        raise NotCarried(exc.msg) from None
+    types = re.A | re.L | re.U
+    if parsed.state.flags & ~int(re.I | re.M | re.S | re.X | re.A | re.U):
+        raise NotCarried("another flag")
+    categories = {getattr(c, name): pair for name, pair in REGEX_CATEGORIES.items()}
+    newline_in = {getattr(c, n) for n in ("CATEGORY_SPACE", "CATEGORY_NOT_DIGIT", "CATEGORY_NOT_WORD")}
+    nul_in = {getattr(c, n) for n in ("CATEGORY_NOT_SPACE", "CATEGORY_NOT_DIGIT", "CATEGORY_NOT_WORD")}
+    groups = [0]
+    last_tried = [True]
+
+    def one(ranges, kinds, negate, state):
+        """A class of `ranges` and categories `kinds` for one character."""
+        if state & re.I and ranges:
+            ranges = regex_cases(ranges, state)
+        newline, nul = ((any(a <= code <= b for a, b in ranges) or any(k in of for k in kinds)) != negate
+                        for code, of in ((10, newline_in), (0, nul_in)))
+        if not negate and not kinds and len(ranges) == 1 and ranges[0][0] == ranges[0][1] and not (newline or nul):
+            return regex_character(ranges[0][0])
+        parts = [regex_character(a) if a == b else f"{regex_character(a)}-{regex_character(b)}" for a, b in ranges]
+        parts += [categories[k][bool(state & re.A)] for k in kinds]
+        whole = parts[0] if kinds and len(parts) == 1 and not negate else f"[{'^' if negate else ''}{''.join(parts)}]"
+        if newline and not nul:
+            return f"[{whole}\\x{{0}}]"
+        if nul and not newline:
+            return f"[{whole}--\\x{{0}}]"
+        return whole
+
+    def alternatives(av, state):
+        if any(alt.getwidth()[0] == 0 for alt in av[1][:-1]):
+            last_tried[0] = False
+        return "|".join(write(alt, state) for alt in av[1])
+
+    def write(items, state):
+        out = []
+        for op, av in items:
+            if op == c.LITERAL:
+                out.append(one([(av, av)], [], False, state))
+            elif op == c.NOT_LITERAL:
+                out.append(one([(av, av)], [], True, state))
+            elif op == c.ANY:
+                out.append("(?s:.)" if state & re.S else r"[^\n\x{0}]")
+            elif op == c.IN:
+                ranges, kinds, negate = [], [], False
+                for each, value in av:
+                    if each == c.NEGATE:
+                        negate = True
+                    elif each == c.LITERAL:
+                        ranges.append((value, value))
+                    elif each == c.RANGE:
+                        ranges.append(value)
+                    elif each == c.CATEGORY and value in categories:
+                        kinds.append(value)
+                    else:
+                        raise NotCarried("a class the rules do not know")
+                out.append(one(ranges, kinds, negate, state))
+            elif op == c.AT:
+                if av in (c.AT_BEGINNING, c.AT_END) and state & re.M:
+                    raise NotCarried("a MULTILINE ^ or $")
+                if av == c.AT_NON_BOUNDARY:
+                    raise NotCarried(r"\B")
+                written = {
+                    c.AT_BEGINNING: r"\A", c.AT_BEGINNING_STRING: r"\A", c.AT_END: "(?m:$)", c.AT_END_STRING: r"\z",
+                    c.AT_BOUNDARY: r"(?-u:\b)" if state & re.A else r"\b",
+                }.get(av)
+                if written is None:
+                    raise NotCarried("a place the rules do not know")
+                out.append(written)
+            elif op == c.SUBPATTERN:
+                group, add, delete, sub = av
+                inner = ((state & ~types if add & types else state) | add) & ~delete
+                if group is not None:
+                    groups[0] += 1
+                    if group != groups[0]:
+                        raise NotCarried("groups out of order")
+                # The alternatives of a group need no group of their own.
+                body = alternatives(sub[0][1], inner) if len(sub) == 1 and sub[0][0] == c.BRANCH else write(sub, inner)
+                out.append(f"({'' if group is not None else '?:'}{body})")
+            elif op == c.BRANCH:
+                out.append(f"(?:{alternatives(av, state)})")
+            elif op in (c.MAX_REPEAT, c.MIN_REPEAT):
+                least, most, sub = av
+                if sub.getwidth()[0] == 0 or most == 0:
+                    raise NotCarried("a repeat of what may be empty")
+                before = groups[0]
+                body = write(sub, state)
+                if groups[0] != before and most != 1:
+                    raise NotCarried("a group in a repeat")
+                if op == c.MIN_REPEAT:
+                    last_tried[0] = False
+                count = {(0, c.MAXREPEAT): "*", (1, c.MAXREPEAT): "+", (0, 1): "?"}.get((least, most))
+                if count is None:
+                    count = "{%s}" % (least if least == most else f"{least}," if most == c.MAXREPEAT else f"{least},{most}")
+                single = len(sub) == 1 and sub[0][0] in (c.LITERAL, c.NOT_LITERAL, c.ANY, c.IN)
+                out.append(f"{body if single else f'(?:{body})'}{count}{'?' if op == c.MIN_REPEAT else ''}")
+            else:
+                raise NotCarried(str(op).lower().replace("_", " "))
+        return "".join(out)
+
+    written = write(parsed, parsed.state.flags)
+    names = sorted(parsed.state.groupdict.items(), key=lambda item: item[1])
+    return written, names, last_tried[0] or parsed.getwidth()[0] > 0
+
+
 PATH_CHANGES_OUTSIDE_V1 = {
     "unlink", "rmdir", "rename", "replace", "touch", "write_bytes", "symlink_to", "hardlink_to", "chmod", "lchmod",
 }
@@ -1029,6 +1227,10 @@ class Program:
         # regex_difference verdicts by (text, flags, use) (review of #65).
         self.helper_recorded = set()
         self.differences = {}
+        # Issue #182: the patterns the rules write (`carry`), and what
+        # `carried_regex` gave per (text, flags).
+        self.patterns = {}
+        self.translated = {}
         self.notes = []
         self.modules = {}
         # file -> names the module binds only to a pathlib.Path.
@@ -1148,7 +1350,9 @@ class Program:
             for text in texts:
                 why, helper = self.difference(text, value, use)
                 if why:
-                    self.mark_unsupported(rel, call, f"{REGEX_OUTSIDE_V1}: {why} (re.{name})")
+                    why = self.carry(rel, call, texts, value, why, {name: [call.lineno]})
+                    if why:
+                        self.mark_unsupported(rel, call, f"{REGEX_OUTSIDE_V1}: {why} (re.{name})")
                     return
                 if helper:
                     self.regex_helper_calls.add((rel, call.lineno))
@@ -1160,32 +1364,114 @@ class Program:
         # The uses come grouped by method, and a pattern is judged once per
         # method, not once per use: n class attributes of one name would
         # otherwise judge n patterns against n uses each (review of #65).
-        uses = None
-        for text in texts:
-            why, _ = self.difference(text, value, "other")
-            if not why:
-                continue
-            if self.difference(text, value, "search")[0] and self.difference(text, value, "fullmatch")[0]:
-                # No use could take it (lookaround, a `$` a pattern follows).
-                self.mark_unsupported(rel, call, f"{REGEX_OUTSIDE_V1}: {why} (re.compile)")
-                return
-            if uses is None:
-                uses = self.compiled_uses(rel, call)
-            if uses is None:
-                self.mark_unsupported(rel, call, f"{REGEX_OUTSIDE_V1}: {why} (re.compile, uses not followed)")
-                return
-            key, by_method = uses
-            for method, lines in by_method.items():
-                use = "search" if method in REGEX_SEARCH_USES else "fullmatch" if method == "fullmatch" else "other"
+        found = [why for why in (self.difference(text, value, "other")[0] for text in texts) if why]
+        if not found:
+            return
+        # Where no use could take it (lookaround), they are not looked for.
+        only = [why for why in found if not why.startswith(REGEX_DOLLAR)]
+        if only:
+            self.mark_unsupported(rel, call, f"{REGEX_OUTSIDE_V1}: {only[0]} (re.compile)")
+            return
+        uses = self.compiled_uses(rel, call)
+        if uses is None:
+            self.mark_unsupported(rel, call, f"{REGEX_OUTSIDE_V1}: {found[0]} (re.compile, uses not followed)")
+            return
+        key, by_method = uses
+        helped = []
+        for method, lines in by_method.items():
+            use = "search" if method in REGEX_SEARCH_USES else "fullmatch" if method == "fullmatch" else "other"
+            for text in texts:
                 why, helper = self.difference(text, value, use)
                 if why:
-                    self.mark_unsupported(rel, call, f"{REGEX_OUTSIDE_V1}: {why} (re.compile used by .{method})")
+                    # Issue #182: one method `py::re` cannot serve: the
+                    # rules write the pattern, for all its uses.
+                    why = self.carry(rel, call, texts, value, why, by_method)
+                    if why:
+                        self.mark_unsupported(rel, call, f"{REGEX_OUTSIDE_V1}: {why} (re.compile used by .{method})")
                     return
                 # The lines of one name's uses are recorded once, however
                 # many patterns of that name need the helper.
                 if helper and (key, method) not in self.helper_recorded:
-                    self.helper_recorded.add((key, method))
-                    self.regex_helper_calls.update((rel, line) for line in lines)
+                    helped.append((method, lines))
+        for method, lines in helped:
+            self.helper_recorded.add((key, method))
+            self.regex_helper_calls.update((rel, line) for line in lines)
+
+    def carry(self, rel, call, texts, flags, why, uses):
+        """Issue #182: takes the pattern of `re` call `call` (`why`: what
+        keeps the regex crate and `py::re` from it) as one the rules write,
+        a `py::pattern::Pattern` whose methods give Python's own results,
+        and returns None; or why it cannot be one: it is not one text, the
+        reason is no `$`, `carried_regex` refuses it, or a method of `uses`
+        ({method: [line, ...]}) is not one of the type's."""
+        if not why.startswith(REGEX_DOLLAR) or len(texts) != 1 or ESCAPE_MARK in texts[0]:
+            return why
+        if not PATTERN_METHODS.issuperset(uses):
+            return why
+        at = (rel, call.lineno, call.col_offset)
+        if at in self.patterns:
+            return None
+        # With every `$` MULTILINE, what else the crate lacks is left.
+        other = self.difference(texts[0], flags | re.M, "other")[0]
+        if other and not other.startswith(REGEX_DOLLAR):
+            return other
+        key = (texts[0], flags)
+        if key not in self.translated:
+            try:
+                self.translated[key] = carried_regex(*key)
+            except NotCarried as exc:
+                self.translated[key] = str(exc)
+        got = self.translated[key]
+        if isinstance(got, str):
+            return f"{why}, with {got}"
+        rust, names, repeats = got
+        if not repeats and not PATTERN_REPEATED.isdisjoint(uses):
+            return f"{why}, in a pattern that may match no text before a longer one"
+        # What the pattern is bound to: a constant of the module, an
+        # attribute of a class, or a name (or nothing) in other code.
+        stmt = self.parents(rel).get(id(call))
+        owner = self.parents(rel).get(id(stmt))
+        name = None
+        if isinstance(stmt, (ast.Assign, ast.AnnAssign)) and stmt.value is call:
+            target = stmt.targets[0] if isinstance(stmt, ast.Assign) else stmt.target
+            name = target.id if isinstance(target, ast.Name) else None
+        # The uses of a class attribute are found by its name alone: with
+        # two classes that have one, they could be of either pattern.
+        if name is not None and isinstance(owner, ast.ClassDef) and (
+                self.class_names_bound(rel).get(name) != 1 or self.parents(rel).get(id(owner)) is not self.trees[rel]):
+            return why
+        entry = {
+            "file": rel,
+            "line": call.lineno,
+            "source": ast.unparse(call),
+            "rust": rust,
+            "groups": [list(pair) for pair in names],
+            "repeats": repeats,
+            "uses": sorted({line for lines in uses.values() for line in lines}),
+        }
+        if name is not None:
+            entry["name"] = name
+            if isinstance(owner, ast.Module):
+                entry["constant"] = True
+            elif isinstance(owner, ast.ClassDef):
+                entry["class"] = owner.name
+        self.patterns[at] = entry
+        return None
+
+    def class_names_bound(self, rel):
+        """How many class bodies of module `rel` bind each name, counted
+        once per module."""
+        cache = self.__dict__.setdefault("_class_names_bound", {})
+        if rel not in cache:
+            counts = {}
+            for node in ast.walk(self.trees[rel]):
+                if isinstance(node, ast.ClassDef):
+                    names = {bound_name(n) for stmt in node.body if not isinstance(stmt, SCOPE_KINDS) for n in ast.walk(stmt)}
+                    names |= {stmt.name for stmt in node.body if isinstance(stmt, SCOPE_KINDS)}
+                    for name in names:
+                        counts[name] = counts.get(name, 0) + 1
+            cache[rel] = counts
+        return cache[rel]
 
     def difference(self, text, flags, use):
         """`regex_difference`, judged once per (text, flags, use): the same
@@ -1485,7 +1771,7 @@ class Program:
         plain = (len(call.args) == 1 and not isinstance(call.args[0], ast.Starred) and not call.keywords) or (
             not call.args and [k.arg for k in call.keywords] == ["string"]
         )
-        if attr.attr in REGEX_SEARCH_USES | {"fullmatch"} and not plain:
+        if attr.attr in REGEX_SEARCH_USES | {"fullmatch", "findall", "finditer"} and not plain:
             return (f"{attr.attr} with pos or endpos", call)
         return (attr.attr, call)
 
@@ -4543,6 +4829,12 @@ def main(argv):
     rebinds = extractor.outside_rebinds()
     modules = [extractor.module(rel, scopes[rel]) for rel in program.files]
     extractor.mark_outside_rebinds(rebinds)
+    # A pattern of a class body is a static of the module (issue #182).
+    for pattern in program.patterns.values():
+        if "class" in pattern:
+            item = program.classes.get((pattern["file"], pattern["class"]))
+            if item is not None:
+                item["fields"] = [f for f in item["fields"] if f["name"] != pattern["name"]]
     extractor.link_errors()
     extractor.analyze(scopes)
     extractor.fixpoints()
@@ -4565,6 +4857,8 @@ def main(argv):
         out["notes"] = program.notes
     if program.regex_helper_calls:
         out["regex_helper_calls"] = [{"file": f, "line": n} for f, n in sorted(program.regex_helper_calls)]
+    if program.patterns:
+        out["regex_patterns"] = [program.patterns[at] for at in sorted(program.patterns)]
     sys.stdout.write(json_text(out) + "\n")
 
 

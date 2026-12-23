@@ -15,6 +15,7 @@
 pub mod argparse;
 pub mod csv;
 pub mod json;
+pub mod pattern;
 pub mod re;
 
 use std::cell::RefCell;

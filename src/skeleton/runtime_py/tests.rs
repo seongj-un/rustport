@@ -943,6 +943,147 @@ fn dollar_patterns_match_like_cpython() {
     }
 }
 
+/// What a translated pattern gives for `text`, in the words of
+/// `carried_line` in `cpython_expected.py`.
+fn carried_line(
+    p: &py::pattern::Pattern,
+    names: &[(&str, usize)],
+    repeats: bool,
+    text: &str,
+) -> String {
+    let spans = |m: &py::pattern::Match| -> String {
+        (0..=m.groups().len())
+            .map(|i| format!("({},{})", m.start(i), m.end(i)))
+            .collect()
+    };
+    let one = |m: Option<py::pattern::Match>| m.map_or("-".to_string(), |m| spans(&m));
+    let mut parts = vec![
+        format!("search {}", one(p.search(text))),
+        format!("match {}", one(p.match_(text))),
+        format!("fullmatch {}", one(p.fullmatch(text))),
+    ];
+    if repeats {
+        let all = p.finditer(text);
+        let groups = all.first().map_or(0, |m| m.groups().len());
+        let mut template = "<".to_string();
+        (1..=groups).for_each(|i| template += &format!("\\{i},"));
+        names
+            .iter()
+            .for_each(|(n, _)| template += &format!("\\g<{n}>;"));
+        template += "\\g<0>\\t>";
+        // A group that took no part is `None` in the list split gives, for
+        // which the runtime stops.
+        let split = |most: usize| {
+            let none = all.iter().take(most).any(|m| m.groups().contains(&None));
+            if none {
+                "stops".to_string()
+            } else {
+                p.split(text, if most == 1 { 1 } else { 0 }).join("|")
+            }
+        };
+        let shown: Vec<String> = all.iter().map(spans).collect();
+        parts.push(format!("all {}", shown.join(" ")));
+        parts.push(format!("split {}", split(usize::MAX)));
+        parts.push(format!("once {}", split(1)));
+        parts.push(format!("sub {}", p.sub(&template, text, 0)));
+        parts.push(format!("first {}", p.sub(&template, text, 1)));
+    }
+    parts.join(" / ")
+}
+
+/// Issue #182: a pattern with a `$` that is not MULTILINE, translated by
+/// the frontend, gives in every method what CPython's compiled pattern
+/// gave, also before one final newline and after an empty match.
+#[test]
+fn translated_patterns_match_like_cpython() {
+    let mut compared = 0;
+    for (pattern, rust, names, repeats, cases) in REGEX_CARRIED {
+        let p = py::pattern::Pattern::translated(rust, names, *repeats);
+        for (text, want) in *cases {
+            assert_eq!(
+                carried_line(&p, names, *repeats, text),
+                *want,
+                "{pattern:?} {text:?}"
+            );
+            compared += 1;
+        }
+    }
+    assert_eq!(compared, 16 * 26);
+}
+
+/// The rest of the runtime's match object: group names, texts, positions
+/// in code points (`가` is one), a function as the replacement, an error
+/// it raises, and a negative count.
+#[test]
+fn translated_patterns_read_groups_and_call_functions() {
+    let p =
+        py::pattern::Pattern::translated(r"(\p{Nd}+)([a-z])?(?m:$)", &[("n", 1), ("u", 2)], true);
+    let m = p.search("가 12\n").unwrap();
+    assert_eq!(
+        (m.group(0), m.group_named("n"), m.group(2)),
+        (Some("12"), Some("12"), None)
+    );
+    assert_eq!(
+        (m.span(0), m.start(m.number("u")), m.string()),
+        ((2, 4), -1, "가 12\n")
+    );
+    assert_eq!(m.groups(), [Some("12".to_string()), None]);
+    let dict: Vec<(String, Option<String>)> = m.groupdict().into_iter().collect();
+    assert_eq!(
+        dict,
+        [
+            ("n".to_string(), Some("12".to_string())),
+            ("u".to_string(), None)
+        ]
+    );
+    assert_eq!(
+        p.sub_with(|m| format!("[{}]", m.group(1).unwrap()), "7 8k\n", 0),
+        "7 [8]\n"
+    );
+    assert_eq!(
+        p.try_sub_with(
+            |m| m.group(2).map(str::to_string).ok_or("no unit"),
+            "7\n",
+            0
+        ),
+        Err("no unit")
+    );
+    assert_eq!(p.subn("x", "7\n", -1), ("7\n".to_string(), 0));
+    assert_eq!(p.split("a 7\n", -1), ["a 7\n"]);
+    let words = py::pattern::Pattern::translated("([a-z])([a-z])?(?m:$)|,", &[], true);
+    assert_eq!(words.findall_groups("a,bc"), [["", ""], ["b", "c"]]);
+}
+
+/// Where Python's result is not known the program stops with the words of
+/// the other limits, never with another result: a NUL in the text, a
+/// character Unicode and `str.isalnum` tell apart next to `\b`, looking
+/// again and again for a pattern that may match nothing before it tries
+/// more, a replacement escape the runtime does not read.
+#[test]
+fn translated_patterns_stop_where_python_is_not_followed() {
+    use py::pattern::Pattern;
+    let stops = |f: &dyn Fn()| -> String {
+        let hit = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_err();
+        let text = hit.downcast_ref::<String>().cloned().unwrap_or_default();
+        assert!(text.ends_with("is outside rustport v1"), "{text}");
+        text
+    };
+    let end = Pattern::translated("a(?m:$)", &[], true);
+    assert!(stops(&|| drop(end.search("a\0b"))).contains("NUL"));
+    let word = Pattern::translated(r"\ba(?m:$)", &[], true);
+    assert!(stops(&|| drop(word.search("\u{301}a"))).contains("combining mark"));
+    assert!(word.search("é a\n").is_some());
+    let ascii = Pattern::translated(r"(?-u:\b)a(?m:$)", &[], true);
+    assert!(ascii.search("\u{301}a").is_some());
+    let lazy = Pattern::translated("a??(?m:$)", &[], false);
+    assert!(lazy.search("a").is_some());
+    assert!(stops(&|| drop(lazy.findall("a"))).contains("again and again"));
+    for bad in ["\\2", "\\g<x>", "\\g<1", "\\0", "\\101", "\\d", "\\"] {
+        stops(&|| drop(end.sub(bad, "b", 0)));
+    }
+    assert_eq!(end.sub("\\.\\n\\\\", "a", 0), "\\.\n\\");
+}
+
 #[test]
 fn exception_classes_follow_the_standard_tree() {
     assert!(py::is_subclass("FileNotFoundError", "OSError"));

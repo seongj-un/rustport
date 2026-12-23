@@ -205,7 +205,7 @@ fn python_prompts_speak_python_and_show_the_py_runtime() {
     assert!(!prompt::SYSTEM_PY.contains("TypeScript"));
     assert!(!prompt::SYSTEM_PY.contains("js::"));
 
-    let outline = prompt::runtime_outline_py();
+    let outline = prompt::runtime_outline_py(&[]);
     for name in [
         "// crate::py (src/py.rs)",
         "// crate::py::sys",
@@ -227,6 +227,24 @@ fn python_prompts_speak_python_and_show_the_py_runtime() {
         "function that takes `sub` takes `&mut ArgumentParser`",
     ] {
         assert!(outline.contains(name), "{name}\n{outline}");
+    }
+    // The pattern type only for a crate whose functions use one (issue
+    // #182): every other prompt is as it was.
+    assert!(!outline.contains("py::pattern"), "{outline}");
+    let with = prompt::runtime_outline_py(&[
+        "the static `LINE_RE`: call its methods (`crate::py::pattern`)",
+    ]);
+    let at = with.find("// crate::py::pattern (").unwrap();
+    let end = with.find("// crate::py::re (").unwrap();
+    assert_eq!(format!("{}{}", &with[..at], &with[end..]), outline);
+    for name in [
+        "// crate::py::pattern (src/py/pattern.rs)",
+        "pub struct Pattern",
+        "pub fn match_(&self, text: &str) -> Option<Match>;",
+        "pub fn sub(&self, repl: &str, text: &str, count: i64) -> String;",
+        "pub fn group_named(&self, name: &str) -> Option<&str>;",
+    ] {
+        assert!(with.contains(name), "{name}\n{with}");
     }
     // Private and test-only items stay out.
     assert!(!outline.contains("fn write_stream"), "{outline}");
