@@ -20,6 +20,7 @@ use crate::text::escape_controls;
 
 mod circles;
 mod refused;
+mod unused;
 #[cfg(test)]
 pub(super) use circles::OWNED_NOTE;
 
@@ -354,6 +355,10 @@ pub struct Types<'p> {
     /// Python classes that extend a runtime class: (module, Rust name) to
     /// the runtime type in their `base` field.
     pub runtime_bases: BTreeMap<(String, String), RTy>,
+    /// The structs with type parameters no field uses: (module, Rust name)
+    /// to the name of the `PhantomData` field for them
+    /// ([`Types::close_unused_params`]).
+    pub phantoms: BTreeMap<(String, String), String>,
     /// The types that hold themselves and the fields that got a `Box` for
     /// it, one line per circle, for the notes.
     pub boxed: Vec<String>,
@@ -491,6 +496,7 @@ impl<'p> Types<'p> {
             error_classes: Vec::new(),
             class_fields: BTreeMap::new(),
             runtime_bases: BTreeMap::new(),
+            phantoms: BTreeMap::new(),
             boxed: Vec::new(),
             depth: 0,
         };
@@ -539,8 +545,9 @@ impl<'p> Types<'p> {
 
     /// Declares every interface, class and alias (in program order), again
     /// without the refused ones when one of them left something behind
-    /// ([`Types::refused_to_take_back`]), then puts a `Box` where one would
-    /// hold itself by value ([`Types::close_circles`]).
+    /// ([`Types::refused_to_take_back`]), with a use for every type
+    /// parameter ([`Types::close_unused_params`]), then puts a `Box` where
+    /// one would hold itself by value ([`Types::close_circles`]).
     pub fn declare_all(&mut self) {
         let mut ordered = Vec::new();
         for module in &self.program.modules {
@@ -555,7 +562,8 @@ impl<'p> Types<'p> {
             for key in &ordered {
                 let _ = self.resolve(&key.0, &key.1);
             }
-            let Some(refused) = self.refused_to_take_back() else {
+            let unused = self.close_unused_params();
+            let Some(refused) = self.refused_to_take_back(unused) else {
                 break;
             };
             self.start_over(refused);

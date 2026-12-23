@@ -1269,6 +1269,7 @@ impl Gen<'_> {
                 }
             }
         }
+        inits.extend(self.phantom_init(rust_mod, owner));
         let body = if inits.is_empty() {
             format!("{{\n    {owner} {{}}\n}}")
         } else {
@@ -1294,6 +1295,14 @@ impl Gen<'_> {
             regex_helper: self.class_body_regex_helper(&module.file, class),
         });
         true
+    }
+
+    /// The field for the type parameters no other field uses, set in a
+    /// constructor the rules write.
+    fn phantom_init(&self, rust_mod: &str, owner: &str) -> Option<String> {
+        let class = (rust_mod.to_string(), owner.to_string());
+        let field = self.types.phantoms.get(&class)?;
+        Some(format!("{field}: std::marker::PhantomData"))
     }
 
     /// `new()` for a class without a constructor: the field initializers,
@@ -1340,6 +1349,7 @@ impl Gen<'_> {
                 None => all_rules = false,
             }
         }
+        inits.extend(self.phantom_init(rust_mod, owner));
         let signature = match (&base, fields.first()) {
             (Some(base), Some((field, ..))) => {
                 format!("pub fn new({field}: {}) -> Self", base.owned())

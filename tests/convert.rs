@@ -610,6 +610,23 @@ fn every_fixture_skeleton_passes_cargo_check() {
         jobs.contains("    #[serde(rename = \"process\")]\n    pub process_: String,"),
         "{jobs}"
     );
+    // A type parameter no field uses has a field of its own, which the
+    // constructors the rules write set.
+    let code = fs::read_to_string(dir.path().join("unused-params/src/main_ts.rs")).unwrap();
+    for expect in [
+        "pub struct Event<T> {\n    pub name: String,\n    pub size: f64,\n    #[serde(skip)]\n    pub unused_params: std::marker::PhantomData<T>,\n}",
+        "            count: 0.0,\n            unused_params: std::marker::PhantomData,\n",
+        "pub struct Stack<T> {\n    pub items: Vec<T>,\n}",
+    ] {
+        assert!(code.contains(expect), "{expect}\n{code}");
+    }
+    let code = fs::read_to_string(dir.path().join("unused-params-py/src/main_py.rs")).unwrap();
+    for expect in [
+        "            size: size.unwrap_or_else(|| 1),\n            unused_params: std::marker::PhantomData,\n",
+        "    pub unused_params: std::marker::PhantomData<(K, T)>,\n",
+    ] {
+        assert!(code.contains(expect), "{expect}\n{code}");
+    }
     // Issue #150: a type that names a refused one is refused with it, and a
     // refused one leaves no unnamed struct behind.
     let holder = |rel: &str| fs::read_to_string(dir.path().join(rel)).unwrap();
