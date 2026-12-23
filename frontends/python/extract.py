@@ -153,6 +153,31 @@ REGEX_FLAGS_AT = {
 }
 
 
+# Issue #135: a Python str may hold a surrogate code point (`"\ud800"`;
+# also both halves of a pair written as two escapes, `"\ud83d\ude00"`,
+# which Python does not join). No Rust `String` and no JSON text holds one,
+# so a string constant with one is marked, its value stays out of the
+# intermediate representation, and convert stops. The same for a source
+# file whose name is not UTF-8: it is not read.
+UNPAIRED_SURROGATE = "unpaired surrogate"
+UNPAIRED_SURROGATE_IN_TEXT = f"{UNPAIRED_SURROGATE} in a string (a Rust String cannot hold it)"
+SURROGATE = re.compile("[\ud800-\udfff]")
+
+
+def json_text(value):
+    """`value` as JSON, any surrogate left in it written out as the text
+    `\\ud800`. Values with one are left out before (`json_literal`), so only
+    text to read has one: a file's name, a message of `re`, the format part
+    of an f-string (which `ast.unparse` writes as it is)."""
+    text = json.dumps(value, ensure_ascii=False)
+    return SURROGATE.sub(lambda m: f"\\\\u{ord(m[0]):04x}", text)
+
+
+def surrogate_in(node):
+    """Whether AST node `node` is a string constant with a surrogate."""
+    return isinstance(node, ast.Constant) and isinstance(node.value, str) and SURROGATE.search(node.value) is not None
+
+
 REGEX_SEARCH_USES = {"search", "match"}
 
 # Stands for the text of a `re.escape(...)` part when a pattern is checked
@@ -946,12 +971,18 @@ def folder_modes(tree, outside=frozenset()):
 class Program:
     def __init__(self, root):
         self.root = root
-        self.files = list_files(root)
+        names = list_files(root)
+        self.files = [rel for rel in names if not SURROGATE.search(rel)]
         self.by_module = {module_name_of(rel): rel for rel in self.files}
         self.sources = {}
         self.trees = {}
         self.tables = {}
-        self.unsupported = []
+        # A name that is not UTF-8 (`os.walk` gives its bytes as
+        # surrogates): no import can name the file, and it is not read.
+        self.unsupported = [
+            {"file": rel, "line": 1, "column": 1, "construct": f"{UNPAIRED_SURROGATE} in a file name (not UTF-8, the file is not read)", "excerpt": ""}
+            for rel in names if SURROGATE.search(rel)
+        ]
         # (file, line, column, construct) of every entry of `unsupported`,
         # and each file's lines (mark_unsupported).
         self.unsupported_seen = set()
@@ -1026,6 +1057,25 @@ class Program:
             text = self.source_lines[rel] = self.sources[rel].splitlines()
         excerpt = text[line - 1].strip()[:EXCERPT_CHARS] if 0 < line <= len(text) else ""
         self.unsupported.append({"file": rel, "line": line, "column": col, "construct": construct, "excerpt": excerpt})
+
+    def mark_surrogates(self, rel):
+        """Marks every string constant of module `rel` that holds an
+        unpaired surrogate (issue #135), wherever it stands: a constant, a
+        default, an enum value, `Literal[..]`, a dict key, a part of an
+        f-string, a pattern. Not a docstring (or another string nothing
+        takes) while no file of the project names `__doc__`: its value is
+        used nowhere."""
+        found, bare = [], set()
+        for node in ast.walk(self.trees[rel]):
+            if isinstance(node, ast.Expr):
+                bare.add(id(node.value))
+            elif surrogate_in(node):
+                found.append(node)
+        if found and any("__doc__" in text for text in self.sources.values()):
+            bare = set()
+        for node in found:
+            if id(node) not in bare:
+                self.mark_unsupported(rel, node, UNPAIRED_SURROGATE_IN_TEXT)
 
     def check_regex(self, rel, call, scope):
         """Marks a `re` call whose pattern the converted code cannot match
@@ -1809,7 +1859,11 @@ def literal_of(node):
 
 
 def json_literal(value):
+    """`value` when JSON (and Rust) holds it, else None: not NaN, not an
+    infinity, not a text with a surrogate (issue #135)."""
     if isinstance(value, float) and (value != value or value in (float("inf"), float("-inf"))):
+        return None
+    if isinstance(value, str) and SURROGATE.search(value):
         return None
     return value
 
@@ -1877,6 +1931,9 @@ class TypeReader:
     def __init__(self, program, scope):
         self.program = program
         self.scope = scope
+        # The outermost string annotation being read: what it is parsed
+        # into has positions of its own, which no mark may use.
+        self.quoted = None
 
     def read(self, node, params=()):
         if node is None:
@@ -1884,9 +1941,14 @@ class TypeReader:
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
             try:
                 inner = ast.parse(node.value, mode="eval").body
-            except SyntaxError:
+            except (SyntaxError, ValueError):  # ValueError: a surrogate
                 return {"kind": "other", "text": node.value}
-            return self.read(inner, params)
+            outer = self.quoted
+            self.quoted = outer or node
+            try:
+                return self.read(inner, params)
+            finally:
+                self.quoted = outer
         if isinstance(node, ast.Constant) and node.value is None:
             return {"kind": "null"}
         if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
@@ -1974,6 +2036,10 @@ class TypeReader:
         if key == ("typing", "Union"):
             return self.union([read(a) for a in args])
         if key == ("typing", "Literal"):
+            if any(surrogate_in(a) for a in args):
+                if self.quoted is not None:
+                    self.program.mark_unsupported(self.scope.rel, self.quoted, UNPAIRED_SURROGATE_IN_TEXT)
+                return {"kind": "other", "text": ast.unparse(node)}
             values = [literal_of(a) for a in args]
             return self.union([{"kind": "literal", "value": json_literal(v)} if v is not None else {"kind": "null"} for v in values])
         if key in (("typing", "Callable"), ("collections.abc", "Callable")):
@@ -2170,6 +2236,7 @@ class Extractor:
         types = TypeReader(program, scope)
         module = {"file": rel, "imports": [], "items": [], "statements": []}
         self.read_imports(rel, scope, module)
+        program.mark_surrogates(rel)
         body = list(tree.body)
         if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant) and isinstance(body[0].value.value, str):
             body = body[1:]
@@ -4287,7 +4354,7 @@ def main(argv):
         out["notes"] = program.notes
     if program.regex_helper_calls:
         out["regex_helper_calls"] = [{"file": f, "line": n} for f, n in sorted(program.regex_helper_calls)]
-    sys.stdout.write(json.dumps(out, ensure_ascii=False) + "\n")
+    sys.stdout.write(json_text(out) + "\n")
 
 
 if __name__ == "__main__":

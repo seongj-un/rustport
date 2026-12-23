@@ -1020,6 +1020,72 @@ fn regex_and_locale_functions_outside_v1_stop_before_any_model_call() {
     }
 }
 
+/// `convert` on the Python project `files` with `args`: the exit code,
+/// stdout and the report.
+fn convert_python(
+    dir: &Path,
+    files: &[(&str, &str)],
+    args: &[&std::ffi::OsStr],
+) -> (Option<i32>, String, serde_json::Value) {
+    let project = dir.join("project");
+    fs::create_dir_all(project.join("src")).unwrap();
+    for (file, text) in files {
+        fs::write(project.join("src").join(file), text).unwrap();
+    }
+    let out = dir.join("out");
+    let run = rustport()
+        .arg("convert")
+        .arg(&project)
+        .args(["--lang", "python", "--out"])
+        .arg(&out)
+        .args(args)
+        .current_dir(repo())
+        .output()
+        .unwrap();
+    let report = fs::read_to_string(out.join("rustport-report.json"))
+        .unwrap_or_else(|e| panic!("{e}: {}\n{}", stdout_text(&run), stderr_text(&run)));
+    (
+        run.status.code(),
+        stdout_text(&run),
+        serde_json::from_str(&report).unwrap(),
+    )
+}
+
+/// Issue #135: a string with an unpaired surrogate stops `convert` with
+/// the reason and the place, with `--skeleton-only` too (the skeleton
+/// could not hold the value): exit code 1 and no crate.
+#[test]
+fn an_unpaired_surrogate_stops_the_skeleton_too() {
+    let _serial = serial();
+    let text = "BAD = \"\\ud800\"\n\n\ndef f(x: int) -> int:\n    return x + 1\n";
+    for skeleton_only in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let replay = dir.path().join("empty-replay");
+        fs::create_dir_all(&replay).unwrap();
+        let args: Vec<&std::ffi::OsStr> = if skeleton_only {
+            vec!["--skeleton-only".as_ref()]
+        } else {
+            vec!["--replay".as_ref(), replay.as_os_str()]
+        };
+        let (code, stdout, report) = convert_python(dir.path(), &[("main.py", text)], &args);
+        assert_eq!(code, Some(1), "{stdout}");
+        let why = "짝 없는 서러게이트(U+D800~U+DFFF)가 든 문자열이나";
+        assert!(stdout.contains(why), "{stdout}");
+        assert!(
+            report["stopped"].as_str().unwrap().starts_with(why),
+            "{report}"
+        );
+        assert_eq!(
+            report["unpaired_surrogates"],
+            serde_json::json!([
+                "main.py:1: unpaired surrogate in a string (a Rust String cannot hold it): BAD = \"\\ud800\""
+            ])
+        );
+        assert_eq!(report["llm"]["calls"], 0);
+        assert!(!dir.path().join("out/src").exists(), "a crate was written");
+    }
+}
+
 /// A C program that calls a standard function the runtime does not have
 /// (`rand`) stops before any model call (an empty replay folder: a call
 /// would fail), with the call in the report; a project function named

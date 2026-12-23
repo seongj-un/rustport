@@ -2806,6 +2806,61 @@ fn the_capture_records_calls_that_changed_their_arguments() {
     assert_eq!(total["args_changed"], 0, "{total}");
 }
 
+/// Issue #135: a string with an unpaired surrogate leaves out only what
+/// uses it. `bad` has one in its own body, `reads` reads the constant
+/// `BAD`, `through` one made from it in another module, `tagged` a class
+/// whose attribute has one, and `calls` calls `reads`; `f` and `plain`
+/// (which reads `GOOD` beside it, an emoji) stay candidates. The facts
+/// alone name the module-level names.
+#[test]
+fn suggest_leaves_out_only_what_uses_an_unpaired_surrogate() {
+    let dir = tempfile::tempdir().unwrap();
+    let names = "BAD = \"\\ud800\"\nGOOD = \"\\U0001F600\"\n\n\nclass Tag:\n    MARK = \"\\udfff\"\n    PLAIN = \"a\"\n";
+    let main = concat!(
+        "import names\n",
+        "from names import BAD, GOOD, Tag\n\n",
+        "MADE = names.BAD + \"x\"\n\n\n",
+        "def f(x: int) -> int:\n    return x + 1\n\n\n",
+        "def plain(x: int) -> str:\n    return GOOD * x\n\n\n",
+        "def bad(x: int) -> int:\n    return x + len(\"\\ud83d\\ude00\")\n\n\n",
+        "def reads(x: int) -> int:\n    return x + len(BAD)\n\n\n",
+        "def through(x: int) -> int:\n    return x + len(MADE)\n\n\n",
+        "def tagged(x: int) -> int:\n    return x + len(Tag.MARK)\n\n\n",
+        "def calls(x: int) -> int:\n    return reads(x) * 2\n\n\n",
+        "if __name__ == \"__main__\":\n",
+        "    print(f(1), len(plain(2)), bad(1), reads(1), through(1), tagged(1), calls(1))\n",
+    );
+    let sample = py_sample(
+        dir.path(),
+        "lone",
+        &[("names.py", names), ("main.py", main)],
+        &[("one", "[]")],
+    );
+    let report = suggest(&sample, false, dir.path());
+    let candidates: Vec<&str> = report["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        candidates.iter().collect::<std::collections::BTreeSet<_>>(),
+        ["main.py:f", "main.py:plain"].iter().collect(),
+        "{report:#}"
+    );
+    for (id, want) in [
+        ("main.py:bad", "unpaired surrogate in a string"),
+        ("main.py:reads", "names.py:BAD"),
+        ("main.py:through", "main.py:MADE"),
+        ("main.py:tagged", "names.py:Tag"),
+    ] {
+        let e = entry(&report, id);
+        assert!(codes(e).iter().any(|c| c == "unsupported"), "{id}: {e}");
+        assert!(details(e).contains(want), "{id}: {}", details(e));
+    }
+    entry(&report, "main.py:calls");
+}
+
 /// The run-time checks in time (review round 2): `ints` on a function
 /// called 2000 times with a list of 2000 items and on 2000 functions
 /// called once each with it is 2000 * 2000 values to walk. The hooks stop

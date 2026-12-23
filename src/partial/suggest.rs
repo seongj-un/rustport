@@ -651,6 +651,15 @@ fn own_reasons(
             ));
         }
     }
+    if !f.surrogates.is_empty() {
+        reasons.push(Reason::new(
+            "unsupported",
+            format!(
+                "짝 없는 서러게이트가 든 문자열(Rust String에 담을 수 없음)로 만든 모듈 수준 이름을 씁니다: {}",
+                f.surrogates.join(", ")
+            ),
+        ));
+    }
     if f.method {
         let owner = f.owner.as_deref().unwrap_or_default();
         if !records.records.contains_key(owner) {

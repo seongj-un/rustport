@@ -748,6 +748,15 @@ pub const LOCAL_TIME_OUTSIDE_V1: &str = "local time outside the v1 range";
 /// call.
 pub const REGEX_OUTSIDE_V1: &str = "regular expression outside the v1 range";
 
+/// The start of the `construct` of an [`Unsupported`] entry for a Python
+/// string constant that holds a surrogate code point (`unpaired surrogate
+/// in a string (..)`, `"\ud800"`, issue #135), and for a source file whose
+/// name is not UTF-8 (`unpaired surrogate in a file name (..)`; the file is
+/// not read). No Rust `String` holds the value and no JSON text its escape,
+/// so the frontend leaves it out and `convert` stops, with
+/// `--skeleton-only` too: the skeleton would lack the value.
+pub const UNPAIRED_SURROGATE: &str = "unpaired surrogate";
+
 /// The `construct` of an [`Unsupported`] entry for a TypeScript call whose
 /// result depends on ICU's locale or Unicode data (`locale or Unicode data
 /// function outside the v1 range (localeCompare)`, issue #51) in code the

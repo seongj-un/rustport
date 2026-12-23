@@ -1192,6 +1192,147 @@ fn object_class_alias_lookups_cost_their_number() {
     }
 }
 
+/// Issue #135: a string with an unpaired surrogate is marked where it
+/// stands and its value is left out; the rest of the project is read. Two
+/// escapes that would make a pair are two unpaired ones in Python. Each
+/// shape sits beside the function `f`, which stays without a mark.
+#[test]
+fn a_string_with_an_unpaired_surrogate_is_marked_and_the_rest_is_read() {
+    let after = "\n\ndef f(x: int) -> int:\n    return x + 1\n";
+    for (what, text, line) in [
+        ("constant", r#"BAD = "\ud800""#, 1),
+        ("two halves", r#"BAD = "\ud83d\ude00""#, 1),
+        ("last code point", r#"BAD = "\udfff""#, 1),
+        ("dict key", r#"T = {"\ud800": 1}"#, 1),
+        ("f-string part", r#"BAD = f"{1}\ud800""#, 1),
+        ("f-string format", r#"BAD = f"{1:\ud800>3}""#, 1),
+        (
+            "default",
+            "def g(x: str = \"\\ud800\") -> str:\n    return x",
+            1,
+        ),
+        (
+            "f-string format in a default",
+            "def g(x: str = f\"{1:\\ud800>3}\") -> str:\n    return x",
+            1,
+        ),
+        (
+            "enum value",
+            "from enum import Enum\n\n\nclass E(Enum):\n    A = \"\\ud800\"",
+            5,
+        ),
+        (
+            "Literal",
+            "from typing import Literal\n\n\ndef g(x: Literal[\"a\", \"\\ud800\"]) -> str:\n    return x",
+            4,
+        ),
+        (
+            "Literal in a string annotation",
+            "from typing import Literal\n\n\ndef g(x: \"Literal['\\\\ud800']\") -> str:\n    return x",
+            4,
+        ),
+        (
+            "annotation",
+            "def g(x: \"\\ud800\") -> str:\n    return x",
+            1,
+        ),
+        ("class attribute", "class C:\n    TAG = \"\\ud800\"", 2),
+        (
+            "pattern",
+            "def g(x: str) -> int:\n    match x:\n        case \"\\ud800\":\n            return 1\n    return 0",
+            3,
+        ),
+        ("statement", r#"print("\ud800".isascii())"#, 1),
+        (
+            "docstring something reads",
+            "def g() -> None:\n    \"\"\"\\ud800\"\"\"\n\n\nprint(g.__doc__)",
+            2,
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("main.py"), format!("{text}{after}")).unwrap();
+        let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        let marks: Vec<(u32, &str)> = program
+            .unsupported
+            .iter()
+            .map(|u| (u.line, u.construct.as_str()))
+            .collect();
+        assert_eq!(
+            marks,
+            [(
+                line,
+                "unpaired surrogate in a string (a Rust String cannot hold it)"
+            )],
+            "{what}"
+        );
+        assert_eq!(function(&program, "main.py", "f").returns, Type::Int);
+        if let Some(Item::Const(c)) = program.item("main.py", "BAD") {
+            assert_eq!(c.literal, None, "{what}");
+        }
+    }
+}
+
+/// The values just outside the surrogates, an emoji written as itself, as
+/// one escape and as a name, and a docstring nothing reads (issue #135)
+/// get no mark, and the values reach the intermediate representation.
+#[test]
+fn strings_without_an_unpaired_surrogate_keep_their_values() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.py"),
+        "\"\"\"\\ud800\"\"\"\nLOW = \"\\ud7ff\"\nHIGH = \"\\ue000\"\nFACE = \"\\U0001F600\"\nSAME = \"\u{1F600}\"\nNAMED = \"\\N{GRINNING FACE}\"\nTEXT = r\"\\ud800\"\n\n\ndef f() -> str:\n    \"\"\"\\ud800\"\"\"\n    return FACE\n",
+    )
+    .unwrap();
+    let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(program.unsupported.is_empty(), "{:?}", program.unsupported);
+    for (name, value) in [
+        ("LOW", "\u{d7ff}"),
+        ("HIGH", "\u{e000}"),
+        ("FACE", "\u{1F600}"),
+        ("SAME", "\u{1F600}"),
+        ("NAMED", "\u{1F600}"),
+        ("TEXT", "\\ud800"),
+    ] {
+        let Some(Item::Const(c)) = program.item("main.py", name) else {
+            panic!("{name}");
+        };
+        assert_eq!(c.literal, Some(value.into()), "{name}");
+    }
+}
+
+/// Issue #135: a source file whose name is not UTF-8 is listed and not
+/// read (Python gives its bytes as surrogates); the other files are.
+#[test]
+fn a_file_name_that_is_not_utf8_is_listed_and_not_read() {
+    use std::os::unix::ffi::OsStrExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join(std::ffi::OsStr::from_bytes(b"caf\xe9.py")),
+        "BAD = 1\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("main.py"),
+        "def f(x: int) -> int:\n    return x\n",
+    )
+    .unwrap();
+    let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+    let marks: Vec<(&str, &str)> = program
+        .unsupported
+        .iter()
+        .map(|u| (u.file.as_str(), u.construct.as_str()))
+        .collect();
+    assert_eq!(
+        marks,
+        [(
+            "caf\\udce9.py",
+            "unpaired surrogate in a file name (not UTF-8, the file is not read)"
+        )]
+    );
+    let files: Vec<&str> = program.modules.iter().map(|m| m.file.as_str()).collect();
+    assert_eq!(files, ["main.py"]);
+}
+
 /// Issue #83 (Momus's review of PR #81): two top-level module imports
 /// that bind one name (`import app` and `import app.klass` both bind
 /// `app`) stop: their two `use .. as app;` lines would not compile
