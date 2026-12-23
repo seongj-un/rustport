@@ -286,7 +286,8 @@ fn python_prompts_speak_python_and_show_the_py_runtime() {
 
 /// Issue #146: the line of a function shows its name in the source and, for
 /// one without a signature, the types the rules could not map. A newline in
-/// either (a method `"a\nb"() {}`) made lines of the prompt of its own.
+/// either (a method whose string name goes on in the next line after a
+/// backslash) made lines of the prompt of its own.
 #[test]
 fn a_function_is_one_line_of_the_prompt_whatever_its_name_holds() {
     let ir = std::fs::read_to_string(

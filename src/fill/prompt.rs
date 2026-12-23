@@ -673,7 +673,8 @@ pub fn describe_slot(slot: &Slot) -> String {
 fn describe(slot: &Slot, words: &Words) -> String {
     let lang = words.lang;
     // On the line of the list, whatever the source's name holds: a method
-    // `"a\nb"() {}` is one entry (issue #146).
+    // whose string name goes on in the next line (a backslash ends the
+    // first) is one entry (issue #146).
     let ts_name = escape_controls(&slot.ts_name);
     let place = match &slot.owner {
         Some(owner) => format!("method of `{owner}`"),
