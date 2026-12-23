@@ -39,7 +39,7 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
 
 - `a/b.ts`는 `src/a_b.rs`가 됩니다. Rust나 뼈대가 쓰는 이름(`main`, `js`, `thrown`, `lib`, `std` 등)과 `process`는 `_ts`를 붙입니다(`main.ts`는 `main_ts`, `process.ts`는 `process_ts`). `process`는 검사가 `process::` 경로를 어디서나 `std::process`로 읽어, 규칙이 쓴 `use crate::process::{...}`가 변환 전체를 멈추게 하기 때문입니다. Python도 같습니다(`process.py`는 `process_py`).
 - 함수, 메서드, 변수 이름은 snake_case, 타입은 PascalCase, 리터럴 상수는 SCREAMING_SNAKE_CASE입니다. Rust 예약어와 겹치면 `_`를 붙입니다. 자유 함수, 상수, import, 매개변수, 필드 이름 `process`도 `process_`가 됩니다. 필드는 `#[serde(rename = "process")]`로 JSON 이름을 지킵니다. 검사는 매크로 호출 안의 `process`(`println!("{}", process(x))`)를 `std::process` 모듈로 보고 거절하기 때문입니다(`r#process`도 `process`로 읽습니다).
-- import는 `use crate::<모듈>::{...}`가 됩니다. 별칭 import는 `as`로 옮깁니다. 한 이름이 값과 타입 둘 다이면(`const Color`와 `type Color`) 둘을 함께 가져오고(`{Color, color}`), `import type`이면 타입만 가져옵니다(issue #144). `node:fs` 같은 런타임 모듈은 `src/js.rs`가 대신합니다.
+- import는 `use crate::<모듈>::{...}`가 됩니다. 별칭 import는 `as`로 옮깁니다. 한 이름이 값과 타입 둘 다이면(`const Color`와 `type Color`) 둘을 함께 가져오고(`{Color, color}`), `import type`이면 타입만 가져옵니다(issue #144). TypeScript의 `Color`와 `color`는 Rust에서 한 이름이라, 그 모듈에 이미 있는 이름의 값은 `color as color2`로 가져오고 `notes`에 적습니다. `node:fs` 같은 런타임 모듈은 `src/js.rs`가 대신합니다.
 - 규칙이 쓰는 주석과 알림(보고서의 `notes`와 `frontend_notes`, 화면의 `참고`, `프런트엔드`, `범위 밖` 줄)에 나오는 원문의 이름, 파일 경로, 타입은 줄을 끊거나 글의 방향을 바꾸는 문자(줄바꿈과 ESC 같은 제어 문자, U+2028, U+2029, U+202A~U+202E, U+2066~U+2069)를 `\n`, `\u{1b}` 같은 표기로 바꿔 적습니다. 그런 이름이 주석을 끊고 크레이트의 코드가 되거나 알림을 여러 줄로 나누지 않게 하기 위해서이고(issue #136), 그런 문자가 없는 이름은 그대로 나옵니다.
 
 ### 타입
@@ -65,7 +65,8 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
 | `RegExp` | `regex::Regex` |
 | `unknown`, `any` | 매개변수에서는 `&impl serde::Serialize`, 다른 자리에서는 옮기지 못함 |
 
-- 속성 없이 인덱스 시그니처 하나만 있는 타입은 `Record`와 같이 옮깁니다(`interface Lines { [word: string]: number[] }`는 `pub type Lines = IndexMap<String, Vec<f64>>;`). 호출 시그니처만 있는 interface는 함수 타입입니다. 자기 자신을 담는 사전(`interface Tree { [name: string]: Tree }`)은 이유와 함께 거절합니다. 속성과 함께 있는 인덱스 시그니처(`{ total: number; [key: string]: number }`)는 속성만 옮기고, interface이면 "지원하지 않는 구문"으로 알립니다(issue #149).
+- 속성 없이 인덱스 시그니처 하나만 있는 타입은 `Record`와 같이 옮깁니다(`interface Lines { [word: string]: number[] }`는 `pub type Lines = IndexMap<String, Vec<f64>>;`). 호출 시그니처만 있는 interface는 함수 타입입니다. 자기 자신을 담는 사전(`interface Tree { [name: string]: Tree }`)은 이유와 함께 거절합니다. 속성과 함께 있는 인덱스 시그니처(`type Stats = { total: number; [key: string]: number }`)와 두 개인 인덱스 시그니처는 담을 Rust 타입이 없어, 그 타입을 이유와 함께 거절하고 쓰는 함수의 시그니처는 모델이 정합니다. 모듈 최상위의 interface에 적은 것은 속성만 옮기고 "지원하지 않는 구문"으로 알립니다(issue #149). 자기 타입 매개변수가 있는 호출 시그니처(`interface Mapper { <T>(x: T): T }`)도 이유와 함께 거절합니다.
+  - `Record`의 키가 숫자면(`Record<number, V>`, `Record<1 | 2, V>`) 속성 이름이므로 `String`입니다.
   - 한계: JavaScript 객체는 `10`처럼 정수로 읽히는 키를 작은 수부터 앞에 두는데, `IndexMap`은 넣은 순서입니다. 그런 키를 담은 객체를 도는 순서나 `JSON.stringify`의 순서가 원본과 다를 수 있습니다.
 - 함수, 블록, `namespace` 안에 선언한 타입은 모듈의 항목이 아니라서, 그 타입이 시그니처나 상수에 나오면 쓰이는 자리에 내용을 풀어 씁니다(`function longest() { interface Row { .. } .. }`의 반환 타입은 `LongestRow`를 담은 struct). 안쪽 class의 값을 돌려주는 함수는 시그니처를 모델이 정합니다(issue #148).
 - 필드 이름이 바뀌면 `#[serde(rename = "...")]`로 JSON 이름을 지킵니다. `undefined`가 될 수 있는 선택 필드는 `skip_serializing_if`로 JSON에서 빠지고, `null`이 될 수 있는 필드는 `null`로 나옵니다.
