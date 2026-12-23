@@ -3335,6 +3335,118 @@ fn compare_partial_on(sample: &Path, out_dir: &Path) -> std::process::Output {
         .unwrap()
 }
 
+/// `rustport record` on `sample`, then `convert --partial` with
+/// `functions` into `out_dir` (the skeleton).
+fn record_and_convert(sample: &Path, functions: &str, out_dir: &Path) {
+    for args in [
+        vec!["record".as_ref(), sample.as_os_str()],
+        vec![
+            "convert".as_ref(),
+            sample.as_os_str(),
+            "--partial".as_ref(),
+            functions.as_ref(),
+            "--skeleton-only".as_ref(),
+            "--out".as_ref(),
+            out_dir.as_os_str(),
+            "--target-dir".as_ref(),
+            shared_target("partial").as_os_str(),
+        ],
+    ] {
+        let out = rustport().args(&args).output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{args:?}: {}{}",
+            stdout_text(&out),
+            stderr_text(&out)
+        );
+    }
+}
+
+/// Review of PR #140: a chosen function whose every recorded call is one
+/// to leave out was compared on no call, and the comparison fails, saying
+/// why: `size` is given only a file name with an unpaired surrogate, `tag`
+/// only an instance of a `str` subclass. Its core is still `todo!()`, and
+/// each case prints what it printed, since such calls stay in Python. One
+/// comparable call among them (the case `plain`) is enough: the `todo!()`
+/// core then fails on it, and the right core passes.
+#[test]
+fn a_function_compared_on_no_call_fails_the_comparison() {
+    let dir = tempfile::tempdir().unwrap();
+    let calc = "def size(s: str) -> int:\n    return len(s) * 2\n\n\ndef tag(s: str) -> int:\n    return len(s) + 1\n";
+    let main = "import os\nimport sys\n\nimport calc\n\n\nclass Name(str):\n    pass\n\n\nif __name__ == \"__main__\":\n    print(calc.size(os.fsdecode(b\"caf\\xe9.txt\")), calc.tag(Name(\"ab\")))\n    if len(sys.argv) > 1:\n        print(calc.size(\"abc\"), calc.tag(\"abc\"))\n";
+    let sample = py_sample(
+        dir.path(),
+        "lone",
+        &[("calc.py", calc), ("main.py", main)],
+        &[("lone", "[]")],
+    );
+    let out_dir = dir.path().join("out");
+    record_and_convert(&sample, "calc.py:size,calc.py:tag", &out_dir);
+    let core = out_dir.join("core/src/calc.rs");
+    let skeleton = fs::read_to_string(&core).unwrap();
+    assert_eq!(skeleton.matches("todo!()").count(), 2, "{skeleton}");
+    let out = compare_partial_on(&sample, &out_dir);
+    assert_eq!(out.status.code(), Some(1), "{}", stdout_text(&out));
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["passed"], 1, "{report}");
+    let why = "모든 호출이 비교할 수 없는 것입니다: 인자나 결과를 기록할 수 없는 호출 1개";
+    assert_eq!(
+        report["unchecked_functions"],
+        serde_json::json!(["calc.py:size", "calc.py:tag"])
+    );
+    assert_eq!(
+        report["unchecked_reasons"],
+        serde_json::json!({"calc.py:size": why, "calc.py:tag": why})
+    );
+    let shown = rustport()
+        .arg("compare")
+        .arg(&sample)
+        .arg("--partial")
+        .arg(&out_dir)
+        .arg("--target-dir")
+        .arg(shared_target("partial"))
+        .output()
+        .unwrap();
+    assert_eq!(shown.status.code(), Some(1));
+    let line = format!("함수 대조: calc.py:size: 비교한 호출이 없어 실패로 셉니다: {why}");
+    assert!(
+        stdout_text(&shown).contains(&line),
+        "{}",
+        stdout_text(&shown)
+    );
+
+    write(
+        &sample.join("cases/plain/case.toml"),
+        "args = [\"plain\"]\n",
+    );
+    let out_dir = dir.path().join("out2");
+    record_and_convert(&sample, "calc.py:size,calc.py:tag", &out_dir);
+    let core = out_dir.join("core/src/calc.rs");
+    let out = compare_partial_on(&sample, &out_dir);
+    assert_eq!(out.status.code(), Some(1), "{}", stdout_text(&out));
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["unchecked_functions"], serde_json::json!([]));
+    let size = &report["functions"]["calc.py:size"];
+    assert_eq!(size["core_failed_kinds"]["panic"], 1, "{size}");
+    let filled = fs::read_to_string(&core)
+        .unwrap()
+        .replacen("todo!()", "s.chars().count() as i64 * 2", 1)
+        .replacen("todo!()", "s.chars().count() as i64 + 1", 1);
+    fs::write(&core, filled).unwrap();
+    let out = compare_partial_on(&sample, &out_dir);
+    assert_eq!(out.status.code(), Some(0), "{}", stdout_text(&out));
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    for id in ["calc.py:size", "calc.py:tag"] {
+        let f = &report["functions"][id];
+        assert_eq!(
+            (&f["calls"], &f["same"], &f["unusable"]),
+            (&1.into(), &1.into(), &2.into()),
+            "{id}: {f}"
+        );
+    }
+}
+
 /// The reference selection converted (skeleton), its core filled with
 /// `reference-partial/core/src/textcore.rs`, then compared: every case
 /// passes, the calls that cannot cross go back to Python and are counted
