@@ -609,6 +609,21 @@ fn every_fixture_skeleton_passes_cargo_check() {
         jobs.contains("    #[serde(rename = \"process\")]\n    pub process_: String,"),
         "{jobs}"
     );
+    // A class of a `NamedTuple(...)` call has its fields and the
+    // constructor the rules write; one whose fields nothing types and one
+    // of a base nothing knows are left out.
+    let bases = fs::read_to_string(dir.path().join("tuple-bases/src/main_py.rs")).unwrap();
+    for expect in [
+        "pub struct Item {\n    pub name: String,\n    pub price: f64,\n    pub count: i64,\n}",
+        "    pub fn new(name: String, price: f64, count: i64) -> Self {",
+        "    pub fn cost(&self) -> f64 {",
+        "pub fn bill(items: &[Item]) -> f64 {",
+    ] {
+        assert!(bases.contains(expect), "{expect}\n{bases}");
+    }
+    for class in ["Point", "Other"] {
+        assert!(!bases.contains(&format!("pub struct {class}")), "{bases}");
+    }
     // Issue #161: Python's type variables are type parameters (hashed where
     // the class uses one as a key, itself or through a class it holds), an
     // `OrderedDict` is an `IndexMap`, and `float("-inf")` raises nothing.

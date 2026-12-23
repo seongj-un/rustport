@@ -4438,6 +4438,185 @@ fn a_generic_base_class_is_a_base_class() {
     );
 }
 
+/// Review of PR #172: a base class that is a call or a name of three parts
+/// was dropped without a word, so `class A(app.models.Base)` was a class
+/// of nothing.
+#[test]
+fn a_base_class_that_is_not_known_is_kept() {
+    let program = program_of(&[
+        ("app/__init__.py", ""),
+        (
+            "app/models.py",
+            "class Base:\n    def hi(self) -> str:\n        return \"hi\"\n",
+        ),
+        (
+            "main.py",
+            "import app.models\n\n\ndef made(n: int):\n    return object\n\n\nclass A(app.models.Base):\n    pass\n\n\nclass B(made(1)):\n    pass\n\n\nclass C(object):\n    pass\n",
+        ),
+    ]);
+    for (name, base) in [("A", "app.models.Base"), ("B", "made(1)")] {
+        assert_eq!(
+            class(&program, "main.py", name).extends,
+            Some(Type::Other { text: base.into() }),
+            "{name}"
+        );
+    }
+    assert_eq!(class(&program, "main.py", "C").extends, None);
+}
+
+/// Review of PR #172 (54 places in public code): `class P(namedtuple("P",
+/// ["x", "y"]))` was a class without fields. It is a `NamedTuple` of those
+/// names; one that makes its tuple itself, or whose names are not in the
+/// source, keeps its base, which the rules refuse.
+#[test]
+fn a_class_of_a_named_tuple_call_has_its_fields() {
+    let program = program_of(&[(
+        "main.py",
+        r#"import collections
+from collections import namedtuple
+from typing import NamedTuple
+
+NAMES = ["x"]
+
+
+class P(namedtuple("P", ["x", "y"], defaults=[None])):
+    __slots__ = ()
+
+    def total(self) -> int:
+        return self.x
+
+
+class Q(collections.namedtuple("Q", "a, b c")):
+    LIMIT = 3
+
+
+class R(NamedTuple("R", [("n", int), ("name", str)])):
+    pass
+
+
+class New(namedtuple("New", "x y")):
+    def __new__(cls, x):
+        return super().__new__(cls, x, 0)
+
+
+class Sets(namedtuple("Sets", "x")):
+    def put(self) -> None:
+        self.z = 1
+
+
+class Hides(namedtuple("Hides", "x")):
+    def x(self) -> int:
+        return 1
+
+
+class Hinted(namedtuple("Hinted", "x")):
+    y: int = 0
+
+
+class Far(namedtuple("Far", NAMES)):
+    pass
+
+
+class Bad(namedtuple("Bad", "class x")):
+    pass
+
+
+class Renamed(namedtuple("Renamed", "x _y", rename=True)):
+    pass
+
+
+class Twice(namedtuple("Twice", "x"), dict):
+    pass
+"#,
+    )]);
+    let fields = |name: &str| -> Vec<(String, Type, Option<String>)> {
+        let made = class(&program, "main.py", name);
+        assert!(made.named_tuple && made.extends.is_none(), "{name}");
+        let params = &made.constructor.as_ref().expect("a constructor").params;
+        let own = made.fields.iter().filter(|f| !f.is_static);
+        let fields: Vec<_> = own
+            .map(|f| (f.name.clone(), f.ty.clone(), f.initializer.clone()))
+            .collect();
+        let taken: Vec<_> = (params.iter())
+            .map(|p| (p.name.clone(), p.ty.clone(), p.default.clone()))
+            .collect();
+        assert_eq!(fields, taken, "{name}");
+        fields
+    };
+    let unknown = |name: &str| (name.to_string(), Type::Unknown, None);
+    let none = Some("None".to_string());
+    assert_eq!(
+        fields("P"),
+        [unknown("x"), ("y".to_string(), Type::Unknown, none)]
+    );
+    assert_eq!(fields("Q"), [unknown("a"), unknown("b"), unknown("c")]);
+    assert_eq!(
+        fields("R"),
+        [
+            ("n".to_string(), Type::Int, None),
+            ("name".to_string(), Type::String, None)
+        ]
+    );
+    for name in [
+        "New", "Sets", "Hides", "Hinted", "Far", "Bad", "Renamed", "Twice",
+    ] {
+        let made = class(&program, "main.py", name);
+        assert!(!made.named_tuple, "{name}");
+        assert!(
+            matches!(&made.extends, Some(Type::Other { text }) if text.contains(name)),
+            "{name}: {:?}",
+            made.extends
+        );
+    }
+    let marks: Vec<&str> = (program.unsupported.iter())
+        .map(|u| u.construct.as_str())
+        .collect();
+    assert_eq!(marks, ["multiple inheritance"]);
+}
+
+/// The fields of such a class have no hints: the run says what they hold,
+/// as for the attributes of other classes.
+#[test]
+fn the_fields_of_a_named_tuple_call_are_seen_in_the_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = dir.path().join("points");
+    let write = |rel: &str, text: &str| {
+        let path = sample.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    };
+    write(
+        "sample.toml",
+        "name = \"points\"\nlang = \"python\"\ndescription = \"named tuples\"\n\n[original]\nrun = [\"python3\", \"-B\", \"{src}/main.py\"]\n\n[rust]\nbin = \"points\"\n",
+    );
+    write("cases/basic/case.toml", "args = []\n");
+    write(
+        "src/main.py",
+        "from collections import namedtuple\n\n\nclass Point(namedtuple(\"Point\", \"x label size\", defaults=[0])):\n    pass\n\n\ndef show(p: Point) -> str:\n    return f\"{p.label}{p.x}{p.size}\"\n\n\nprint(show(Point(1.5, \"a\")), show(Point(2.5, \"b\", 3)))\n",
+    );
+    let input = rustport::convert::read_input(&sample, None).unwrap_or_else(|e| panic!("{e:?}"));
+    let point = class(&input.program, "main.py", "Point");
+    let wanted = [
+        ("x", Type::Float),
+        ("label", Type::String),
+        ("size", Type::Int),
+    ];
+    let of_fields: Vec<_> = (point.fields.iter())
+        .map(|f| (f.name.as_str(), f.ty.clone()))
+        .collect();
+    assert_eq!(of_fields, wanted);
+    let params = &point.constructor.as_ref().unwrap().params;
+    let of_params: Vec<_> = (params.iter())
+        .map(|p| (p.name.as_str(), p.ty.clone()))
+        .collect();
+    assert_eq!(of_params, wanted);
+    assert!(
+        !input.program.notes.iter().any(|n| n.contains("__init__")),
+        "{:?}",
+        input.program.notes
+    );
+}
+
 #[test]
 fn an_ordered_dict_is_a_dict_that_move_to_end_changes() {
     let program = program_of(&[(

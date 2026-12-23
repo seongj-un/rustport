@@ -14,6 +14,7 @@ reported in `notes`. Constructs outside the v1 range are listed in
 import ast
 import itertools
 import json
+import keyword
 import os
 import re
 import string
@@ -3373,12 +3374,17 @@ class Extractor:
                 program.mark_unsupported(rel, d, f"decorator {decorator_name(d)}")
         # `class Pair(NamedTuple)`: its annotated names are its fields and
         # its generated constructor takes them as a dataclass's does.
-        named_tuple = found is not None and found[:3] == ("std", "typing", "NamedTuple")
+        tuple_fields = self.tuple_call_fields(node, base, scope, types)
+        named_tuple = found is not None and found[:3] == ("std", "typing", "NamedTuple") or tuple_fields is not None
         dataclass = "dataclass" in decorators or named_tuple
         extends = None
         error_chain = []
-        if found is not None and not named_tuple:
-            if found[0] == "builtin" and EXCEPTION_ALIASES.get(found[2], found[2]) in BUILTIN_EXCEPTIONS:
+        if base is not None and not named_tuple:
+            if found is None:
+                # A call or a name of three parts (`app.models.Base`): what
+                # it is stays not known, but not that there is one.
+                extends = {"kind": "other", "text": ast.unparse(base)}
+            elif found[0] == "builtin" and EXCEPTION_ALIASES.get(found[2], found[2]) in BUILTIN_EXCEPTIONS:
                 error_chain = [node.name, EXCEPTION_ALIASES.get(found[2], found[2])]
             elif found[0] == "std" and (found[1], found[2]) in MODULE_EXCEPTIONS:
                 error_chain = [node.name, MODULE_EXCEPTIONS[(found[1], found[2])]]
@@ -3388,7 +3394,7 @@ class Extractor:
                 extends = {"kind": "runtime", "name": RUNTIME_TYPES[(found[1], found[2])], "args": []}
             elif not (found[0] == "builtin" and found[2] == "object"):
                 extends = {"kind": "other", "text": ast.unparse(base)}
-        fields = []
+        fields = tuple_fields or []
         methods = []
         constructor = None
         qual = node.name
@@ -3409,6 +3415,9 @@ class Extractor:
                     "initializer": ast.unparse(member.value) if member.value is not None else None,
                 })
             elif isinstance(member, ast.Assign) and len(member.targets) == 1 and isinstance(member.targets[0], ast.Name):
+                if tuple_fields is not None and ast.unparse(member) in ("__slots__ = ()", "__slots__ = []"):
+                    # A tuple without a `__dict__`: nothing sets one.
+                    continue
                 if member.targets[0].id in DYNAMIC_DUNDERS:
                     program.mark_unsupported(rel, member, f"{member.targets[0].id}")
                     continue
@@ -3493,6 +3502,72 @@ class Extractor:
             item["named_tuple"] = True
         program.classes[(rel, node.name)] = item
         return item
+
+    def tuple_call_fields(self, node, base, scope, types):
+        """The fields of `class P(namedtuple("P", ["x", "y"]))` or `class
+        P(NamedTuple("P", [("x", int)]))`, which has the constructor and the
+        JSON of `class P(NamedTuple)`. None for any other base, for names
+        and defaults that are not constants, and for a class that makes its
+        tuple itself (`__new__`), hides a field or sets an attribute."""
+        if not isinstance(base, ast.Call) or len(node.bases) != 1 or node.decorator_list or len(base.args) != 2:
+            return None
+        found = scope.dotted(base.func)
+        hinted = found is not None and found[:3] == ("std", "typing", "NamedTuple")
+        if not hinted and (found is None or found[:3] != ("std", "collections", "namedtuple")):
+            return None
+        given = base.args[1]
+        text = literal_of(given)
+        if not hinted and isinstance(text, str):
+            entries = [(name, None) for name in text.replace(",", " ").split()]
+        elif isinstance(given, (ast.List, ast.Tuple)):
+            if hinted:
+                pairs = [e.elts if isinstance(e, (ast.List, ast.Tuple)) and len(e.elts) == 2 else (None, None) for e in given.elts]
+            else:
+                pairs = [(e, None) for e in given.elts]
+            entries = [(name.value if isinstance(name, ast.Constant) else None, hint) for name, hint in pairs]
+        else:
+            return None
+        names = [name for name, _ in entries]
+        if len(set(names)) != len(names) or not all(
+            isinstance(n, str) and n.isidentifier() and not keyword.iskeyword(n) and not n.startswith("_") for n in names
+        ):
+            return None
+        defaults = []
+        for k in base.keywords:
+            if hinted or k.arg != "defaults" or not isinstance(k.value, (ast.List, ast.Tuple)):
+                return None
+            defaults = k.value.elts
+        if len(defaults) > len(names) or not all(
+            literal_of(d) is not None or isinstance(d, ast.Constant) and d.value is None for d in defaults
+        ):
+            return None
+        for member in node.body:
+            if isinstance(member, ast.AnnAssign):
+                return None
+            own = [member.name] if isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)) else [
+                t.id for t in getattr(member, "targets", []) if isinstance(t, ast.Name)
+            ]
+            if any(n in names or n in ("__new__", "__init__") for n in own):
+                return None
+            if isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)) and member.args.args and any(
+                isinstance(n, ast.Attribute) and not isinstance(n.ctx, ast.Load)
+                and isinstance(n.value, ast.Name) and n.value.id == member.args.args[0].arg
+                for n in ast.walk(member)
+            ):
+                return None
+        first = len(names) - len(defaults)
+        return [
+            {
+                "name": name,
+                "ty": types.read(hint),
+                "optional": False,
+                "readonly": False,
+                "is_static": False,
+                "private": False,
+                "initializer": ast.unparse(defaults[i - first]) if i >= first else None,
+            }
+            for i, (name, hint) in enumerate(entries)
+        ]
 
     def init_fields(self, rel, node, constructor, declared, scope, types, type_params):
         """Fields of an ordinary class (or a dataclass with its own
@@ -4491,7 +4566,10 @@ def apply_observations(program, observed, scopes, modules):
         seen = observed.functions.get(key)
         fn = unit.fn
         if seen is None:
-            missing = [p["name"] for p in fn["params"] if is_unknown(p["ty"])]
+            # A generated constructor is no function of the run: its
+            # parameters get what was seen in the fields below.
+            fields = observed.classes.get(f"{rel}:{unit.cls[1]}", {}) if unit.node is None else {}
+            missing = [p["name"] for p in fn["params"] if is_unknown(p["ty"]) and not fields.get(p["name"])]
             if missing or is_unknown(fn["returns"]):
                 notes.append(f"{rel}: {qualname}: 타입 힌트도 실행 중 관찰도 없어 모델이 시그니처를 정합니다")
             continue
