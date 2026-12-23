@@ -240,7 +240,7 @@ function convert(type, depth = 0, expandAlias = undefined) {
   if (type.isUnion()) return writtenOut(type, 2, () => ({ kind: "union", types: unionMembers(type.types, next) }));
   if (type.isIntersection()) return writtenOut(type, 2, () => ({ kind: "intersection", types: type.types.map(next) }));
   if (f & ts.TypeFlags.Object) return convertObject(type, depth, next);
-  return { kind: "other", text: checker.typeToString(type) };
+  return onlyNamed(type);
 }
 
 /** Union members, with `true | false` folded back into `boolean`. */
@@ -322,7 +322,7 @@ function unnamed(type, decl, depth, next) {
   if (kinds === 1 && keyed.length === 1) {
     const [{ keyType, type: value, declaration }] = keyed;
     return writtenOut(type, 1, () => ({
-      kind: "record", key: next(keyType), value: typeAt(declaration?.type, value, () => next(value)),
+      kind: "record", key: next(keyType), value: typeAt(declaration?.type, value, false, () => next(value)),
     }));
   }
   if (library) return onlyNamed(type);
@@ -474,15 +474,30 @@ function annotated(typeNode, fallback) {
 }
 
 /** The type of a member whose annotation is `node`: by the annotation while
- * it still says what the checker gives (`undefined` aside, which `?` adds).
- * The `v: T` of a `Box<number>` or of an interface that extends it, and a
- * member of a mapped type, may be another type, which `read()` reads. */
-function typeAt(node, type, read) {
+ * it still says what the checker gives. The `v: T` of a `Box<number>` or of
+ * an interface that extends it, and a member of a mapped type, may be
+ * another type, which `read()` reads. */
+function typeAt(node, type, optional, read) {
   if (node === undefined) return read();
-  const parts = (t) => (t.isUnion() ? t.types : [t]).filter((m) => !(m.flags & ts.TypeFlags.Undefined));
-  const says = new Set(parts(checker.getTypeFromTypeNode(node)));
-  const given = parts(type);
-  return given.length === says.size && given.every((t) => says.has(t)) ? convertNode(node) : read();
+  const written = checker.getTypeFromTypeNode(node);
+  return written === type || sameMembers(written, type, optional) ? convertNode(node) : read();
+}
+
+/** Whether two types have the same members, `undefined` aside for an
+ * optional property: `?` adds it, and it is all that is left of a `host?:
+ * never`. Each two types are compared once, not once for every field. */
+const compared = { required: new Map(), optional: new Map() };
+function sameMembers(written, type, optional) {
+  const known = compared[optional ? "optional" : "required"];
+  if (!known.has(written)) known.set(written, new Map());
+  const answers = known.get(written);
+  if (!answers.has(type)) {
+    const aside = optional ? ts.TypeFlags.Undefined | ts.TypeFlags.Never : 0;
+    const parts = (t) => (t.isUnion() ? t.types : [t]).filter((m) => !(m.flags & aside));
+    const [says, given] = [new Set(parts(written)), parts(type)];
+    answers.set(type, given.length === says.size && given.every((t) => says.has(t)));
+  }
+  return answers.get(type);
 }
 
 function withoutUndefined(ty) {
@@ -496,7 +511,7 @@ function fieldOf(symbol, at, depth = 0) {
   const optional = (symbol.flags & ts.SymbolFlags.Optional) !== 0;
   const typeNode = decl && (ts.isPropertySignature(decl) || ts.isPropertyDeclaration(decl)) ? decl.type : undefined;
   const type = typeOfSymbol(symbol, decl ?? at);
-  let ty = typeAt(typeNode, type, () => convert(type, depth + 1));
+  let ty = typeAt(typeNode, type, optional, () => convert(type, depth + 1));
   if (optional) ty = withoutUndefined(ty);
   const readonly = decl !== undefined && hasModifier(decl, ts.SyntaxKind.ReadonlyKeyword);
   return { name: decl?.name ? readable(symbol.name, decl.name) : symbol.name, ty, optional, readonly };

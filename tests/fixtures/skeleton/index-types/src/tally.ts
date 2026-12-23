@@ -15,6 +15,13 @@ export type Entries = Dir[];
 export interface Next { (ctx: Ctx, next: Next): string }
 export interface Ctx { path: string; next: Next | null }
 
+// A member that must not be there.
+export interface Url { url: string; host?: never }
+
+export function show(url: Url): string {
+  return url.url;
+}
+
 export function leaves(tree: Tree): number {
   const inner = Object.values(tree);
   return inner.length === 0 ? 1 : inner.reduce((sum, t) => sum + leaves(t), 0);

@@ -1083,21 +1083,26 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
     fn is_number(&self, ty: &Type) -> bool {
         let mut parts = vec![ty];
         let mut seen = BTreeSet::new();
+        let mut found = false;
         while let Some(part) = parts.pop() {
             match part {
-                Type::Number => {}
-                Type::Literal { value } if value.is_number() => {}
+                Type::Number => found = true,
+                Type::Literal { value } if value.is_number() => found = true,
                 Type::Union { types } => parts.extend(types),
                 Type::Named { name, file, .. } => match self.item(file, name) {
-                    Some(Item::TypeAlias(alias)) if seen.insert((file, name)) => {
-                        parts.push(&alias.ty);
+                    // An alias met before has been read: `Low | Mid`, where
+                    // `Mid` holds `Low` too.
+                    Some(Item::TypeAlias(alias)) => {
+                        if seen.insert((file, name)) {
+                            parts.push(&alias.ty);
+                        }
                     }
                     _ => return false,
                 },
                 _ => return false,
             }
         }
-        true
+        found
     }
 
     /// The members of a union of object types with a field whose literal

@@ -2672,6 +2672,20 @@ fn numbers_are_property_names_as_record_keys() {
             ir_alias("Named", 5, record(ir_named("a.ts", "Other"))),
             ir_alias("Mixed", 6, record(union(vec![one(), literal("a".into())]))),
             ir_alias("Truth", 7, record(literal(true.into()))),
+            // `Level` stands in it twice.
+            ir_alias(
+                "Mid",
+                8,
+                union(vec![ir_named("a.ts", "Level"), literal(3.into())]),
+            ),
+            ir_alias(
+                "Twice",
+                9,
+                record(union(vec![
+                    ir_named("a.ts", "Level"),
+                    ir_named("a.ts", "Mid"),
+                ])),
+            ),
         ],
     );
     let s = generate(&program, "demo");
@@ -2687,9 +2701,17 @@ fn numbers_are_property_names_as_record_keys() {
             "pub type Both = IndexMap<String, bool>;",
             "pub type Named = IndexMap<String, bool>;",
             "pub type Truth = IndexMap<bool, bool>;",
+            "pub type Twice = IndexMap<String, bool>;",
         ]
     );
-    assert_eq!(s.notes, ["a.ts: Mixed: 타입 Mixed: 유니언 타입 1 | \"a\""]);
+    assert_eq!(
+        s.notes,
+        [
+            // No type of its own, but a key.
+            "a.ts: Mid: 타입 Mid: 유니언 타입 Level | 3",
+            "a.ts: Mixed: 타입 Mixed: 유니언 타입 1 | \"a\"",
+        ]
+    );
 }
 
 /// Review of PR #167: `Color` and `color` are two names in TypeScript and
