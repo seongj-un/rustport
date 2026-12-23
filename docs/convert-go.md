@@ -166,13 +166,19 @@ GOTOOLCHAIN=local GOPROXY=off CGO_ENABLED=0 GOWORK=off go run <저장소>/src/sk
 
 ### 알려진 한계
 
+- UTF-8이 아닌 글자(issue #103): Go의 `string`은 바이트열이라 UTF-8이 아닌 바이트(Latin-1, CP949로 저장한 파일 등)를 그대로 둡니다. 런타임은 `string`을 Rust `String`으로 옮기므로 담지 못합니다. 입력이 올바른 UTF-8이고 글자 중간에서 자르지 않으면 차이가 없습니다. 예외는 둘입니다: 소스에 쓴 UTF-8이 아닌 상수(`"\x89PNG"`의 첫 바이트가 U+FFFD가 되어 길이도 달라집니다)와 `strconv.Unquote`에 준 `"\xff"`(Go는 1바이트 문자열, 런타임은 `invalid syntax`). 정한 크기로 나눠 읽은 조각을 글로 바꾸면(`n, _ := r.Read(buf)` 뒤의 `string(buf[:n])`) 올바른 UTF-8도 조각 경계에 걸린 글자가 U+FFFD 여러 개가 됩니다(3바이트인 `가`가 1바이트와 2바이트로 나뉘면 셋).
+  - `Scanner.Text`, `Reader.ReadString`, `os.Args`(`flag.Parse`가 읽는 인자도 같습니다), `[]byte`를 `%s`나 `%q`로 찍기: 잘못된 바이트가 U+FFFD(`ef bf bd`)로 바뀝니다(뒤가 잘린 글자는 묶어서 하나). 그래서 출력 바이트, `%q`와 `strconv` 오류의 문구, `len`이 원본과 다르고, 그렇게 읽은 글에 `utf8.ValidString`은 언제나 `true`입니다. `os.Getenv`와 `os.LookupEnv`의 값, `strings.Builder`에 `Write`나 `WriteByte`로 모은 바이트의 `String()`도 같습니다.
+  - 서로 다른 바이트가 같은 글이 됩니다. `caf\xe9`와 `caf\xe8`은 둘 다 `caf` 뒤에 U+FFFD가 붙은 글이라 `==`, map의 키, 허용 목록 비교에서 같은 값이 되고, `os.Args`로 받은 두 파일 이름은 한 파일을 가리킵니다. 비교 결과로 접근을 막거나 파일을 지우는 프로그램이면 UTF-8이 아닌 입력을 먼저 거절하도록 원본을 고친 뒤 옮깁니다. 거절은 `strings.ContainsRune(s, utf8.RuneError)`로 합니다. `utf8.ValidString(s)`은 옮긴 뒤 언제나 `true`라 막지 못합니다.
+  - `string(b)`(`b`는 `[]byte`)와 글자 중간을 자르는 `s[:n]`은 모델이 옮깁니다. 어떻게 옮겨도 결과가 `String`이라 원본의 바이트를 담지 못합니다.
+  - 바이트로만 다루는 것은 같습니다: `Scanner.Bytes`, `os.ReadFile`, `io.ReadAll`로 읽어 `Write`로 쓰기.
+  - 케이스가 UTF-8뿐이면 `compare`로 드러나지 않습니다. 그래서 `Scanner.Text`, `Reader.ReadString`, `os.Args`, `flag.Parse`, `os.Getenv`, `os.LookupEnv`, `strings.Builder`의 `Write`와 `WriteByte`(0x80보다 작은 상수만 쓰면 제외), `[]byte`에서 문자열로의 변환 중 하나라도 쓰는 프로젝트에는 프런트엔드가 쓴 것의 이름을 `frontend_notes`와 화면에 한 줄로 알립니다. `%s`나 `%q`로 찍는 `[]byte`, `s[:n]`, 타입 매개변수를 거친 변환, 프로젝트의 인터페이스로 부른 `Text()`, `strings.Builder`를 `io.Writer`나 `bufio.Writer`로 넘겨 쓴 바이트는 알리지 않습니다. 파일과 표준 입력으로 그런 입력을 받는 프로그램이면 그 입력을 케이스로 넣어 확인합니다. 인자와 환경 변수는 `case.toml`이 UTF-8만 담아서 케이스로 확인할 수 없습니다.
 - `math.Exp`는 시스템의 `exp`를 씁니다. Go의 amd64 어셈블리와 일부 입력에서 마지막 비트가 다를 수 있습니다.
 - 정렬이 불안정한 `sort.Slice`에서 같은 키의 순서, map 순회 순서에 따라 출력이 달라지는 프로그램은 범위 밖입니다(Go 자체도 실행마다 다를 수 있습니다).
 - 트레이트 객체의 슬라이스를 읽기만 하는 매개변수(`&[Box<dyn T>]`)에서는 `&mut self` 메서드를 부를 수 없습니다. 이런 함수는 4단계 B에서 모델 응답 검사로 드러납니다.
 
 ## 시험
 
-- `tests/frontend_go.rs`: invstock을 읽은 IR, 파일 권한 기록, 범위 밖 구문 목록, 링크·타입 오류·`go.mod` 없음
+- `tests/frontend_go.rs`: invstock을 읽은 IR, 파일 권한 기록, 범위 밖 구문 목록, 링크·타입 오류·`go.mod` 없음, UTF-8이 아닌 입력의 안내
 - `tests/skeleton_go.rs`: invstock 뼈대의 타입과 시그니처, 인터페이스·포인터·`init` 규칙
 - `src/skeleton/runtime_go/tests.rs`(lib 시험 `runtime_go`): Go 1.27.5 출력 대조 표
 - `tests/samples.rs`: invstock은 손으로 쓴 `reference-rust`가 없는 유일한 샘플입니다(`WITHOUT_REFERENCE`). 대신 녹화로 재현한 변환 결과를 비교합니다(아래 `tests/convert.rs`). 다른 샘플은 reference가 없으면 실패합니다. 한글 입력 케이스는 `hangul-items`입니다. Go의 `%-*s`는 폭을 문자 수로 셉니다. 이름을 자르는 `name[:t.Width-1]`은 바이트로 자르므로, 케이스의 한글 이름은 열 폭보다 짧게 둡니다(긴 한글 이름은 글자 중간에서 잘려 출력이 UTF-8이 아니게 됩니다).

@@ -8,10 +8,15 @@
 //! type. A type it cannot map comes back as `Err(reason)`; the function
 //! that needs it is then written whole by the model.
 
+use std::cell::{RefCell, RefMut};
 use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
+use std::pin::Pin;
+use std::task::{Context, Poll, Waker};
 
 use super::names;
 use crate::ir::{self, Item, Program, Type};
+use crate::text::escape_controls;
 
 /// A Rust type and what the code around it needs to know.
 #[derive(Debug, Clone, PartialEq)]
@@ -190,11 +195,12 @@ pub struct Declared {
 }
 
 /// A field of an object type after flattening intersections and named
-/// interfaces.
+/// interfaces. Its type is the program's own (or the caller's, in
+/// [`Types::value`]), borrowed.
 #[derive(Debug, Clone)]
-struct FlatField {
+struct FlatField<'a> {
     name: String,
-    ty: Type,
+    ty: &'a Type,
     optional: bool,
 }
 
@@ -211,6 +217,14 @@ pub struct FieldCode {
 
 pub struct Types<'p> {
     program: &'p Program,
+    /// Every item by (file, name), the first of a name as
+    /// [`Program::item`] finds it: that one reads a module's items from
+    /// the start, and the rules look an item up once per declaration.
+    /// With the file once more, as the program holds it.
+    items: BTreeMap<(&'p str, &'p str), (&'p str, &'p Item)>,
+    /// Where the chain of aliases an alias starts ends, by (file, name):
+    /// filled by [`Pass::alias_end`], one walk for a whole chain.
+    alias_ends: BTreeMap<(&'p str, &'p str), AliasEnd<'p>>,
     /// The program is Python (`py::` runtime types, `int` as `i64`).
     pub python: bool,
     /// TypeScript file to Rust module.
@@ -223,6 +237,8 @@ pub struct Types<'p> {
     taken: BTreeSet<(String, String)>,
     /// Anonymous object and union types already declared: key to path.
     anon: BTreeMap<String, RTy>,
+    /// What they and the refused ones took of [`UNNAMED_BYTES`].
+    unnamed_bytes: usize,
     /// Error classes: (module, Rust name), in program order.
     pub error_classes: Vec<(String, String)>,
     /// Fields of every class struct, for constructors written by rules.
@@ -287,20 +303,75 @@ const RESERVED_TYPE_NAMES: &[&str] = &[
     "JsError",
 ];
 
+/// How many bytes the unnamed types of a program may take, each counted
+/// as what it is made of and the name of its place. They are written out
+/// at every place, so an interface that holds the next one in two fields
+/// doubles them per interface: 18 interfaces took more than 2 GB (issue
+/// #137). What is past the limit is refused with the reason.
+pub(super) const UNNAMED_BYTES: usize = 8 << 20;
+
+/// How many parts the fields of one intersection may be read from, itself
+/// included. `type A = B & C` where B and C hold the same next alias reads
+/// twice as many per level (issue #137).
+pub(super) const INTERSECTION_PARTS: usize = 4096;
+
 /// The tag field of a tagged union and, per member, its tag values and
 /// fields.
-type TaggedMembers = (String, Vec<(Vec<String>, Vec<FlatField>)>);
+type TaggedMembers<'a> = (String, Vec<(Vec<String>, Vec<FlatField<'a>>)>);
+
+/// Where a chain of aliases of aliases (`type A = B; type B = C; ...`)
+/// ends.
+#[derive(Clone, Copy)]
+enum AliasEnd<'p> {
+    /// The first type on the chain that is not the name of another alias,
+    /// and the (file, name) of the alias it is the type of.
+    Type(&'p Type, (&'p str, &'p str)),
+    /// The chain comes back to the alias of this name.
+    Circle(&'p str),
+}
+
+/// What a step of a [`Pass`] stops for: [`Pass::run`] does it and then
+/// continues the step.
+enum Wanted<'c> {
+    /// The declaration of the item (file, name).
+    Declaration(String, String),
+    /// The Rust type of the item (file, name): the first step of
+    /// [`Types::resolve`].
+    Item(String, String),
+    /// The Rust type of a type ([`Pass::value`]'s arguments), borrowed
+    /// for the whole call. A copy here was held while the types
+    /// inside it were found: a type nested a hundred deep was held a
+    /// hundred times over, each copy with all that is inside its
+    /// level (review of PR #122).
+    Value {
+        ty: &'c Type,
+        file: String,
+        module: String,
+        hint: String,
+    },
+}
 
 impl<'p> Types<'p> {
     pub fn new(program: &'p Program, modules: BTreeMap<String, String>) -> Types<'p> {
+        let mut items = BTreeMap::new();
+        for module in &program.modules {
+            for item in &module.items {
+                items
+                    .entry((module.file.as_str(), item.name()))
+                    .or_insert((module.file.as_str(), item));
+            }
+        }
         let mut types = Types {
             program,
+            items,
+            alias_ends: BTreeMap::new(),
             python: program.lang == "python",
             modules,
             declared: BTreeMap::new(),
             decls: BTreeMap::new(),
             taken: BTreeSet::new(),
             anon: BTreeMap::new(),
+            unnamed_bytes: 0,
             error_classes: Vec::new(),
             class_fields: BTreeMap::new(),
             runtime_bases: BTreeMap::new(),
@@ -341,12 +412,11 @@ impl<'p> Types<'p> {
 
     /// Declares every interface, class and alias (in program order).
     pub fn declare_all(&mut self) {
-        let keys: Vec<(String, String)> = self.declared.keys().cloned().collect();
         let mut ordered = Vec::new();
         for module in &self.program.modules {
             for item in &module.items {
                 let key = (module.file.clone(), item.name().to_string());
-                if keys.contains(&key) {
+                if self.declared.contains_key(&key) {
                     ordered.push(key);
                 }
             }
@@ -358,18 +428,232 @@ impl<'p> Types<'p> {
 
     /// The Rust type of a declared item, declaring it on first use.
     pub fn resolve(&mut self, file: &str, name: &str) -> Result<RTy, String> {
+        Pass::new(self).run(Wanted::Item(file.to_string(), name.to_string()))
+    }
+
+    /// The owned Rust type of `ty` as used in `module` (of TypeScript file
+    /// `file`); `hint` names anonymous object types declared on the way.
+    pub fn value<'c>(
+        &mut self,
+        ty: &'c Type,
+        file: &str,
+        module: &str,
+        hint: &str,
+    ) -> Result<RTy, String>
+    where
+        'p: 'c,
+    {
+        Pass::new(self).run(Wanted::Value {
+            ty,
+            file: file.to_string(),
+            module: module.to_string(),
+            hint: hint.to_string(),
+        })
+    }
+}
+
+/// A step of a [`Pass`] that [`Pass::run`] can put aside and continue.
+type Step<'w> = Pin<Box<dyn Future<Output = ()> + 'w>>;
+
+/// One call of [`Types::resolve`] or [`Types::value`] at work.
+///
+/// A declaration that names a type with no declaration yet needs that one
+/// first, and that one may need a third; and the type of a field may hold
+/// another type whose fields are written out in its place (an interface
+/// in an intersection or a union), which holds another. A program can
+/// chain thousands of types either way, so none of this may go down the
+/// stack (it ran out near a thousand declarations). The functions below
+/// are `async` for one reason: [`Pass::resolve`] and [`Pass::value`] stop
+/// where they need a declaration or the type of a part, and
+/// [`Pass::run`], a loop over the list of steps begun, does that step and
+/// continues the stopped one where it was. However many types hold each
+/// other, the stack holds one step; what still takes a level of stack
+/// per level is going through one type as it was read (printing it,
+/// for one), and the reader of the intermediate representation stops
+/// at 128 levels of JSON. The order of everything a step does (names
+/// claimed, declarations printed) is the order of the calls as
+/// written. Nothing here waits for anything outside: no executor, no
+/// I/O.
+///
+/// `'c` is how long the type [`Types::value`] was called with lives;
+/// the program's types (`'p`) live at least as long.
+struct Pass<'t, 'p, 'c> {
+    types: RefCell<&'t mut Types<'p>>,
+    python: bool,
+    /// What the step that just stopped waits for.
+    wanted: RefCell<Option<Wanted<'c>>>,
+    /// The type the step that just ended found (`Wanted::Value`,
+    /// `Wanted::Item`), for the step that waited for it.
+    found: RefCell<Option<Result<RTy, String>>>,
+    /// The unnamed types being written out, by what they are made of, to
+    /// the name each was given: one map for this call and one more per
+    /// declaration of a named item in progress, the innermost last. See
+    /// [`Pass::unnamed`].
+    unnamed: RefCell<Vec<BTreeMap<String, String>>>,
+}
+
+impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
+    fn new(types: &'t mut Types<'p>) -> Pass<'t, 'p, 'c> {
+        Pass {
+            python: types.python,
+            types: RefCell::new(types),
+            wanted: RefCell::new(None),
+            found: RefCell::new(None),
+            unnamed: RefCell::new(vec![BTreeMap::new()]),
+        }
+    }
+
+    /// The types being built. Never held across an `.await`: the
+    /// step that runs in between borrows them too.
+    fn t(&self) -> RefMut<'_, &'t mut Types<'p>> {
+        self.types.borrow_mut()
+    }
+
+    /// The declaration a `Named` type refers to ([`Program::item`]).
+    fn item(&self, file: &str, name: &str) -> Option<&'p Item> {
+        self.t().items.get(&(file, name)).map(|(_, item)| *item)
+    }
+
+    /// Does `first` and everything it waits for. `open` is the work list:
+    /// the steps begun and not ended, each waiting for the one after it.
+    /// A chain of n types is n entries of this list, not n levels of the
+    /// stack.
+    fn run(&self, first: Wanted<'c>) -> Result<RTy, String> {
+        let mut open: Vec<Step<'_>> = vec![self.step(first)];
+        let mut context = Context::from_waker(Waker::noop());
+        while let Some(step) = open.last_mut() {
+            if step.as_mut().poll(&mut context).is_ready() {
+                open.pop();
+            } else {
+                let wanted = self
+                    .wanted
+                    .take()
+                    .expect("a step stops only in `wait`, which says what for");
+                open.push(self.step(wanted));
+            }
+        }
+        self.found.take().expect("the first step leaves a type")
+    }
+
+    /// The step that does what another one waits for.
+    fn step(&self, wanted: Wanted<'c>) -> Step<'_> {
+        match wanted {
+            Wanted::Declaration(file, name) => Box::pin(self.declare(file, name)),
+            Wanted::Item(file, name) => Box::pin(async move {
+                let found = self.resolve(&file, &name).await;
+                self.found.replace(Some(found));
+            }),
+            Wanted::Value {
+                ty,
+                file,
+                module,
+                hint,
+            } => Box::pin(async move {
+                let found = self.value_of(ty, &file, &module, &hint).await;
+                self.found.replace(Some(found));
+            }),
+        }
+    }
+
+    /// Stops this step until [`Pass::run`] has done `wanted`.
+    async fn wait(&self, wanted: Wanted<'c>) {
+        self.wanted.replace(Some(wanted));
+        let mut asked = false;
+        std::future::poll_fn(|_| {
+            if asked {
+                Poll::Ready(())
+            } else {
+                asked = true;
+                Poll::Pending
+            }
+        })
+        .await;
+    }
+
+    /// The Rust type of a declared item. One that has no declaration yet
+    /// (not even one in progress) is declared first, by [`Pass::run`]:
+    /// this step stops here until then.
+    async fn resolve(&self, file: &str, name: &str) -> Result<RTy, String> {
         let key = (file.to_string(), name.to_string());
-        let Some(declared) = self.declared.get(&key).cloned() else {
+        let declared = self.t().declared.get(&key).cloned();
+        let Some(declared) = declared else {
             return Err(format!("선언을 찾지 못한 타입 {name}"));
         };
-        if let Some(result) = &declared.result {
-            return result.clone();
+        if let Some(result) = declared.result {
+            return result;
         }
-        let item = self
-            .program
-            .item(file, name)
-            .expect("declared items exist")
-            .clone();
+        self.wait(Wanted::Declaration(key.0.clone(), key.1.clone()))
+            .await;
+        self.t().declared[&key]
+            .result
+            .clone()
+            .expect("`run` declared it")
+    }
+
+    /// Whether an unnamed type made of `parts` is being written out right
+    /// now in the innermost declaration of a named item in progress (or
+    /// in this call, when none is): the name it was given.
+    ///
+    /// Such a type holds itself and cannot be written out. No declaration
+    /// that began between the two is still in progress (it would have a
+    /// map of its own, and through one the type does end: `interface X {
+    /// f: { a: X } }` met through another `{ a: X }` is two structs, the
+    /// second closing on `X`). So the way from the first to the second
+    /// went only through what the type is made of, and the second is
+    /// read as the first was: it gets to a third, unless a field off
+    /// that way stops it before. The caller refuses it like a field of a
+    /// type the rules cannot move: nothing is named or written for the
+    /// second, and what the first wrote and named until here stays.
+    ///
+    /// The rules before issue #91 went on until the stack ran out, or
+    /// until such a field did stop a later round. A field stops a later
+    /// round and not the first when the first took it from a struct
+    /// written earlier under the same name, while a declaration that the
+    /// struct holds was still being read, and that declaration has been
+    /// refused since: the later round reads the field anew under its
+    /// longer name. The declaration with the type that holds itself was
+    /// refused then too, for that field's reason, and what the further
+    /// rounds had written and named stayed in the header
+    /// (`docs/convert.md` has what that changes for a program).
+    fn unnamed(&self, parts: &str) -> Option<String> {
+        self.unnamed
+            .borrow()
+            .last()
+            .and_then(|begun| begun.get(parts).cloned())
+    }
+
+    /// Notes that the unnamed type made of `parts` is being written out
+    /// as `name` ([`Pass::unnamed`]), or with `None` that it is done.
+    fn set_unnamed(&self, parts: &str, name: Option<&str>) {
+        let mut all = self.unnamed.borrow_mut();
+        let begun = all.last_mut().expect("one map per call");
+        match name {
+            Some(name) => begun.insert(parts.to_string(), name.to_string()),
+            None => begun.remove(parts),
+        };
+    }
+
+    /// Counts the unnamed type made of `parts` at the place `hint` against
+    /// [`UNNAMED_BYTES`]; `Err` with the reason when it does not fit.
+    fn count_unnamed(&self, parts: &str, hint: &str) -> Result<(), String> {
+        let mut types = self.t();
+        let bytes = types.unnamed_bytes + parts.len() + hint.len();
+        if bytes > UNNAMED_BYTES {
+            return Err(format!(
+                "이름 없는 타입이 너무 많습니다(구성과 이름을 합쳐 {}MiB까지). 타입에 이름을 지으면 한 번만 씁니다",
+                UNNAMED_BYTES >> 20
+            ));
+        }
+        types.unnamed_bytes = bytes;
+        Ok(())
+    }
+
+    /// Declares one item (the first time [`Pass::resolve`] meets it).
+    async fn declare(&self, file: String, name: String) {
+        let key = (file, name);
+        let (file, name) = (key.0.as_str(), key.1.as_str());
+        let declared = self.t().declared[&key].clone();
+        let item = self.item(file, name).expect("declared items exist");
         // Recursive types refer to themselves while being declared: assume
         // an ordinary struct until the declaration is done.
         let provisional = RTy::Named {
@@ -379,31 +663,34 @@ impl<'p> Types<'p> {
             hashable: false,
             class: matches!(item, Item::Class(_)),
         };
-        self.declared.get_mut(&key).expect("present").result = Some(Ok(provisional));
+        self.t().declared.get_mut(&key).expect("present").result = Some(Ok(provisional));
+        self.unnamed.borrow_mut().push(BTreeMap::new());
         let module = declared.module.clone();
         let rust_name = declared.name.clone();
-        let (kind, result) = match &item {
+        let (kind, result) = match item {
             Item::Interface(i) => {
                 let fields = i
                     .fields
                     .iter()
                     .map(|f| FlatField {
                         name: f.name.clone(),
-                        ty: f.ty.clone(),
+                        ty: &f.ty,
                         optional: f.optional,
                     })
                     .collect();
-                let r = self.declare_struct(&module, &rust_name, &i.type_params, fields, file);
+                let r = self
+                    .declare_struct(&module, &rust_name, &i.type_params, fields, file)
+                    .await;
                 (DeclKind::Struct, r)
             }
-            Item::TypeAlias(a) => self.declare_alias(&module, &rust_name, a, file),
+            Item::TypeAlias(a) => self.declare_alias(&module, &rust_name, a, file).await,
             Item::Class(c) => {
                 let kind = if c.error_chain.is_empty() {
                     DeclKind::Class
                 } else {
                     DeclKind::ErrorClass
                 };
-                (kind, self.declare_class(&module, &rust_name, c, file))
+                (kind, self.declare_class(&module, &rust_name, c, file).await)
             }
             Item::Enum(e) => (
                 DeclKind::Enum,
@@ -413,14 +700,19 @@ impl<'p> Types<'p> {
                 unreachable!("not declared as types")
             }
         };
-        let entry = self.declared.get_mut(&key).expect("present");
+        self.unnamed.borrow_mut().pop();
+        let mut types = self.t();
+        let entry = types.declared.get_mut(&key).expect("present");
         entry.kind = Some(kind);
-        entry.result = Some(result.clone());
-        result
+        entry.result = Some(result);
     }
 
-    fn push_decl(&mut self, module: &str, code: String) {
-        self.decls.entry(module.to_string()).or_default().push(code);
+    fn push_decl(&self, module: &str, code: String) {
+        self.t()
+            .decls
+            .entry(module.to_string())
+            .or_default()
+            .push(code);
     }
 
     fn generics(params: &[String]) -> String {
@@ -431,11 +723,11 @@ impl<'p> Types<'p> {
         }
     }
 
-    fn declare_alias(
-        &mut self,
+    async fn declare_alias(
+        &self,
         module: &str,
         rust_name: &str,
-        alias: &ir::TypeAlias,
+        alias: &'c ir::TypeAlias,
         file: &str,
     ) -> (DeclKind, Result<RTy, String>) {
         let generics = Self::generics(&alias.type_params);
@@ -455,21 +747,40 @@ impl<'p> Types<'p> {
                 }),
             );
         }
+        let refused = |reason: String| {
+            (
+                DeclKind::Alias,
+                Err(on_the_way(&format!("타입 {}", alias.name), &reason)),
+            )
+        };
         // An object type, or an intersection of object types, is a struct.
-        if let Some(fields) = self.object_fields(&alias.ty) {
-            let r = self.declare_struct(module, rust_name, &alias.type_params, fields, file);
-            return (DeclKind::Struct, r);
+        match self.object_fields(&alias.ty) {
+            Ok(Some(fields)) => {
+                let r = self
+                    .declare_struct(module, rust_name, &alias.type_params, fields, file)
+                    .await;
+                return (DeclKind::Struct, r);
+            }
+            Ok(None) => {}
+            Err(reason) => return refused(reason),
         }
         if let Type::Union { types } = &alias.ty
             && !types
                 .iter()
                 .any(|t| matches!(t, Type::Null | Type::Undefined))
-            && let Some(members) = self.union_members(types)
         {
-            let r = self.declare_tagged(module, rust_name, &generics, members, file);
-            return (DeclKind::Tagged, r);
+            match self.union_members(types) {
+                Ok(Some(members)) => {
+                    let r = self
+                        .declare_tagged(module, rust_name, &generics, members, file)
+                        .await;
+                    return (DeclKind::Tagged, r);
+                }
+                Ok(None) => {}
+                Err(reason) => return refused(reason),
+            }
         }
-        match self.value(&alias.ty, file, module, rust_name) {
+        match self.value(&alias.ty, file, module, rust_name).await {
             Ok(target) => {
                 self.push_decl(module, format!("pub type {path} = {};\n", target.owned()));
                 let named = match &target {
@@ -496,66 +807,149 @@ impl<'p> Types<'p> {
                 };
                 (DeclKind::Alias, Ok(named))
             }
-            Err(reason) => (
-                DeclKind::Alias,
-                Err(format!("타입 {}: {reason}", alias.name)),
-            ),
+            Err(reason) => refused(reason),
         }
     }
 
+    /// Where the chain of aliases that `alias` (the item `key`) starts
+    /// ends: `type A = B; type B = C; type C = { .. }` ends for all three
+    /// at C's object type. One walk answers for every alias on the chain,
+    /// so a chain of n aliases is read n times in all, not n times each.
+    fn alias_end(&self, key: (&'p str, &'p str), alias: &'p ir::TypeAlias) -> AliasEnd<'p> {
+        let mut walked = Vec::new();
+        let mut on_walk = BTreeSet::new();
+        let (mut key, mut alias) = (key, alias);
+        let end = loop {
+            let known = self.t().alias_ends.get(&key).copied();
+            if let Some(end) = known {
+                break end;
+            }
+            if !on_walk.insert(key) {
+                break AliasEnd::Circle(key.1);
+            }
+            walked.push(key);
+            let next = match &alias.ty {
+                Type::Named { name, file, args } if args.is_empty() => {
+                    self.t().items.get(&(file.as_str(), name.as_str())).copied()
+                }
+                _ => None,
+            };
+            match next {
+                Some((file, Item::TypeAlias(next))) if next.type_params.is_empty() => {
+                    (key, alias) = ((file, next.name.as_str()), next);
+                }
+                _ => break AliasEnd::Type(&alias.ty, key),
+            }
+        };
+        let mut types = self.t();
+        for key in walked {
+            types.alias_ends.insert(key, end);
+        }
+        end
+    }
+
     /// The fields of an object type, an intersection of object types or a
-    /// named interface or object alias; `None` for anything else.
-    fn object_fields(&self, ty: &Type) -> Option<Vec<FlatField>> {
-        match ty {
-            Type::Object { fields } => Some(
-                fields
-                    .iter()
-                    .map(|f| FlatField {
-                        name: f.name.clone(),
-                        ty: f.ty.clone(),
-                        optional: f.optional,
-                    })
-                    .collect(),
-            ),
-            Type::Intersection { types } => {
-                let mut all: Vec<FlatField> = Vec::new();
-                for part in types {
-                    for field in self.object_fields(part)? {
-                        all.retain(|f| f.name != field.name);
-                        all.push(field);
+    /// named interface or object alias; `None` for anything else. An
+    /// alias that names itself, straight or through other aliases and
+    /// intersections, has no fields to give: `Err` with the reason (the
+    /// rules used to follow it until the stack ran out).
+    ///
+    /// A loop over the parts still to read, not a function calling itself
+    /// per alias: a chain of aliases is as long as the program makes it.
+    fn object_fields<'a>(&self, ty: &'a Type) -> Result<Option<Vec<FlatField<'a>>>, String>
+    where
+        'p: 'a,
+    {
+        enum Part<'a, 'p> {
+            Read(&'a Type),
+            /// The type of this alias has been read.
+            Left((&'p str, &'p str)),
+        }
+        let mut all: Vec<FlatField<'a>> = Vec::new();
+        // A field of a later part of an intersection replaces an earlier
+        // one of its name; an object type alone is taken as it is.
+        let mut merging = false;
+        let mut inside = BTreeSet::new();
+        let mut parts = vec![Part::Read(ty)];
+        let mut read = 0;
+        while let Some(part) = parts.pop() {
+            let ty = match part {
+                Part::Read(ty) => {
+                    read += 1;
+                    if read > INTERSECTION_PARTS {
+                        return Err(format!(
+                            "교차 타입 하나가 읽는 타입이 너무 많습니다({INTERSECTION_PARTS}개까지)"
+                        ));
+                    }
+                    ty
+                }
+                Part::Left(alias) => {
+                    inside.remove(&alias);
+                    continue;
+                }
+            };
+            let fields: &[ir::Field] = match ty {
+                Type::Object { fields } => fields,
+                Type::Intersection { types } => {
+                    merging = true;
+                    parts.extend(types.iter().rev().map(Part::Read));
+                    continue;
+                }
+                Type::Named { name, file, args } if args.is_empty() => {
+                    let item = self.t().items.get(&(file.as_str(), name.as_str())).copied();
+                    match item {
+                        Some((_, Item::Interface(i))) if i.type_params.is_empty() => &i.fields,
+                        Some((file, Item::TypeAlias(a))) if a.type_params.is_empty() => {
+                            let circle = |name: &str| format!("자기 자신을 가리키는 별칭 {name}");
+                            match self.alias_end((file, a.name.as_str()), a) {
+                                AliasEnd::Circle(name) => return Err(circle(name)),
+                                AliasEnd::Type(ty, last) => {
+                                    if !inside.insert(last) {
+                                        return Err(circle(last.1));
+                                    }
+                                    parts.push(Part::Left(last));
+                                    parts.push(Part::Read(ty));
+                                    continue;
+                                }
+                            }
+                        }
+                        _ => return Ok(None),
                     }
                 }
-                Some(all)
-            }
-            Type::Named { name, file, args } if args.is_empty() => {
-                match self.program.item(file, name)? {
-                    Item::Interface(i) if i.type_params.is_empty() => Some(
-                        i.fields
-                            .iter()
-                            .map(|f| FlatField {
-                                name: f.name.clone(),
-                                ty: f.ty.clone(),
-                                optional: f.optional,
-                            })
-                            .collect(),
-                    ),
-                    Item::TypeAlias(a) if a.type_params.is_empty() => self.object_fields(&a.ty),
-                    _ => None,
+                _ => return Ok(None),
+            };
+            for field in fields {
+                if merging {
+                    all.retain(|f| f.name != field.name);
                 }
+                all.push(FlatField {
+                    name: field.name.clone(),
+                    ty: &field.ty,
+                    optional: field.optional,
+                });
             }
-            _ => None,
         }
+        Ok(Some(all))
     }
 
     /// The members of a union of object types with a field whose literal
     /// values tell them apart: (field, members as (values, other fields)).
-    fn union_members(&self, types: &[Type]) -> Option<TaggedMembers> {
-        let members: Vec<Vec<FlatField>> = types
-            .iter()
-            .map(|t| self.object_fields(t))
-            .collect::<Option<_>>()?;
+    fn union_members<'a>(
+        &self,
+        types: impl IntoIterator<Item = &'a Type>,
+    ) -> Result<Option<TaggedMembers<'a>>, String>
+    where
+        'p: 'a,
+    {
+        let mut members: Vec<Vec<FlatField<'a>>> = Vec::new();
+        for ty in types {
+            match self.object_fields(ty)? {
+                Some(fields) => members.push(fields),
+                None => return Ok(None),
+            }
+        }
         if members.len() < 2 {
-            return None;
+            return Ok(None);
         }
         let candidates: Vec<String> = members[0].iter().map(|f| f.name.clone()).collect();
         'field: for tag in candidates {
@@ -565,7 +959,7 @@ impl<'p> Types<'p> {
                 let Some(field) = fields.iter().find(|f| f.name == tag && !f.optional) else {
                     continue 'field;
                 };
-                let Some(values) = string_literals(&field.ty) else {
+                let Some(values) = string_literals(field.ty) else {
                     continue 'field;
                 };
                 for v in &values {
@@ -576,14 +970,14 @@ impl<'p> Types<'p> {
                 let rest = fields.iter().filter(|f| f.name != tag).cloned().collect();
                 out.push((values, rest));
             }
-            return Some((tag, out));
+            return Ok(Some((tag, out)));
         }
-        None
+        Ok(None)
     }
 
-    fn fields_code(
-        &mut self,
-        fields: &[FlatField],
+    async fn fields_code(
+        &self,
+        fields: &[FlatField<'c>],
         file: &str,
         module: &str,
         owner: &str,
@@ -592,8 +986,9 @@ impl<'p> Types<'p> {
         for f in fields {
             let hint = format!("{owner}{}", names::pascal(&f.name));
             let ty = self
-                .value(&f.ty, file, module, &hint)
-                .map_err(|reason| format!("필드 {}: {reason}", f.name))?;
+                .value(f.ty, file, module, &hint)
+                .await
+                .map_err(|reason| on_the_way(&format!("필드 {}", f.name), &reason))?;
             let (ty, skip_none) = match ty {
                 RTy::Option(inner, skip) => {
                     (RTy::Option(inner, skip || f.optional), skip || f.optional)
@@ -617,16 +1012,16 @@ impl<'p> Types<'p> {
         Ok(out)
     }
 
-    fn declare_struct(
-        &mut self,
+    async fn declare_struct(
+        &self,
         module: &str,
         rust_name: &str,
         type_params: &[String],
-        fields: Vec<FlatField>,
+        fields: Vec<FlatField<'c>>,
         file: &str,
     ) -> Result<RTy, String> {
         let generics = Self::generics(type_params);
-        let fields = self.fields_code(&fields, file, module, rust_name)?;
+        let fields = self.fields_code(&fields, file, module, rust_name).await?;
         let plain = fields.iter().all(|f| f.ty.is_plain());
         self.push_decl(
             module,
@@ -641,12 +1036,12 @@ impl<'p> Types<'p> {
         })
     }
 
-    fn declare_tagged(
-        &mut self,
+    async fn declare_tagged(
+        &self,
         module: &str,
         rust_name: &str,
         generics: &str,
-        (tag, members): TaggedMembers,
+        (tag, members): TaggedMembers<'c>,
         file: &str,
     ) -> Result<RTy, String> {
         let mut variants: Vec<(String, String, Vec<FieldCode>)> = Vec::new();
@@ -657,7 +1052,7 @@ impl<'p> Types<'p> {
                     variants.iter().any(|(v, _, _)| v == n)
                 });
                 let hint = format!("{rust_name}{variant}");
-                let codes = self.fields_code(fields, file, module, &hint)?;
+                let codes = self.fields_code(fields, file, module, &hint).await?;
                 variants.push((variant, value.clone(), codes));
                 all_values.push(value.clone());
             }
@@ -687,11 +1082,13 @@ impl<'p> Types<'p> {
     }
 
     /// The path of a declared string-literal enum with exactly `values`.
-    fn literal_enum_with(&mut self, values: &[String], from_module: &str) -> Option<String> {
+    fn literal_enum_with(&self, values: &[String], from_module: &str) -> Option<String> {
         let wanted: BTreeSet<&String> = values.iter().collect();
-        let keys: Vec<(String, String)> = self.declared.keys().cloned().collect();
-        for (file, name) in keys {
-            let Some(Item::TypeAlias(alias)) = self.program.item(&file, &name) else {
+        let types = self.t();
+        for ((file, name), declared) in &types.declared {
+            let Some((_, Item::TypeAlias(alias))) =
+                types.items.get(&(file.as_str(), name.as_str()))
+            else {
                 continue;
             };
             let Some(alias_values) = string_literals(&alias.ty) else {
@@ -700,7 +1097,6 @@ impl<'p> Types<'p> {
             if alias.type_params.is_empty()
                 && alias_values.iter().collect::<BTreeSet<_>>() == wanted
             {
-                let declared = &self.declared[&(file.clone(), name.clone())];
                 return Some(if declared.module == from_module {
                     declared.name.clone()
                 } else {
@@ -711,11 +1107,11 @@ impl<'p> Types<'p> {
         None
     }
 
-    fn declare_class(
-        &mut self,
+    async fn declare_class(
+        &self,
         module: &str,
         rust_name: &str,
-        class: &ir::Class,
+        class: &'c ir::Class,
         file: &str,
     ) -> Result<RTy, String> {
         // A Python class that extends a runtime class (`class
@@ -729,6 +1125,7 @@ impl<'p> Types<'p> {
                 Type::Runtime { .. } if self.python => {
                     let mapped = self
                         .value(base, file, module, rust_name)
+                        .await
                         .map_err(|e| format!("클래스 {}: 상위 클래스: {e}", class.name))?;
                     runtime_base = Some(mapped);
                 }
@@ -769,7 +1166,7 @@ impl<'p> Types<'p> {
                 if !class.fields.iter().any(|f| f.name == name) {
                     flat.push(FlatField {
                         name: name.into(),
-                        ty: Type::String,
+                        ty: &Type::String,
                         optional: false,
                     });
                 }
@@ -782,11 +1179,11 @@ impl<'p> Types<'p> {
                 .filter(|f| !f.is_static)
                 .map(|f| FlatField {
                     name: f.name.clone(),
-                    ty: f.ty.clone(),
+                    ty: &f.ty,
                     optional: f.optional,
                 }),
         );
-        let mut fields = self.fields_code(&flat, file, module, rust_name)?;
+        let mut fields = self.fields_code(&flat, file, module, rust_name).await?;
         // Only `#name` fields are private at run time; TypeScript's
         // `private` keyword is erased, and JSON.stringify prints those.
         // The IR marks both as private; the class source tells them apart.
@@ -813,7 +1210,7 @@ impl<'p> Types<'p> {
             );
         }
         let plain = fields.iter().all(|f| f.ty.is_plain());
-        self.class_fields.insert(
+        self.t().class_fields.insert(
             (module.to_string(), rust_name.to_string()),
             fields
                 .iter()
@@ -848,13 +1245,14 @@ impl<'p> Types<'p> {
                 module,
                 format!(
                     "/// Class attributes of `{}`.\nimpl{generics} {rust_name}{generics} {{\n{}\n}}\n",
-                    class.name,
+                    escape_controls(&class.name),
                     consts.join("\n")
                 ),
             );
         }
         if let (Some(base), Some(field)) = (&runtime_base, fields.first()) {
-            self.runtime_bases
+            self.t()
+                .runtime_bases
                 .insert((module.to_string(), rust_name.to_string()), base.clone());
             self.push_decl(
                 module,
@@ -862,7 +1260,8 @@ impl<'p> Types<'p> {
             );
         }
         if !class.error_chain.is_empty() {
-            self.error_classes
+            self.t()
+                .error_classes
                 .push((module.to_string(), rust_name.to_string()));
         }
         Ok(RTy::Named {
@@ -875,7 +1274,7 @@ impl<'p> Types<'p> {
     }
 
     /// A Python `Enum` as a `Copy` enum (`Color.RED` is `Color::Red`).
-    fn declare_enum(&mut self, module: &str, rust_name: &str, e: &ir::EnumDecl) -> RTy {
+    fn declare_enum(&self, module: &str, rust_name: &str, e: &ir::EnumDecl) -> RTy {
         let mut variants: Vec<String> = Vec::new();
         for m in &e.members {
             let variant =
@@ -918,9 +1317,9 @@ impl<'p> Types<'p> {
     }
 
     /// The Python-only kinds of [`Type`].
-    fn python_value(
-        &mut self,
-        ty: &Type,
+    async fn python_value(
+        &self,
+        ty: &'c Type,
         file: &str,
         module: &str,
         hint: &str,
@@ -930,11 +1329,13 @@ impl<'p> Types<'p> {
             Type::Float => RTy::F64,
             Type::Num => RTy::Num,
             Type::Counter { key, value } | Type::DefaultDict { key, value } => {
-                let k = self.value(key, file, module, &format!("{hint}Key"))?;
+                let k = self.value(key, file, module, &format!("{hint}Key")).await?;
                 if !k.is_hashable() {
                     return Err(format!("키가 {}인 {}", k.owned(), describe(ty)));
                 }
-                let v = self.value(value, file, module, &format!("{hint}Value"))?;
+                let v = self
+                    .value(value, file, module, &format!("{hint}Value"))
+                    .await?;
                 if matches!(ty, Type::Counter { .. }) {
                     if !matches!(v, RTy::I64 | RTy::F64 | RTy::Num) {
                         return Err(format!("값이 {}인 Counter", v.owned()));
@@ -958,11 +1359,31 @@ impl<'p> Types<'p> {
         }
     }
 
-    /// The owned Rust type of `ty` as used in `module` (of TypeScript file
-    /// `file`); `hint` names anonymous object types declared on the way.
-    pub fn value(
-        &mut self,
-        ty: &Type,
+    /// [`Types::value`]. The functions here call each other in circles,
+    /// every circle through this one or through [`Pass::resolve`]: this
+    /// step stops here, and [`Pass::run`] finds the type in a step of its
+    /// own ([`Pass::value_of`]), so a type inside a type inside a type
+    /// is three entries of the work list.
+    async fn value(
+        &self,
+        ty: &'c Type,
+        file: &str,
+        module: &str,
+        hint: &str,
+    ) -> Result<RTy, String> {
+        self.wait(Wanted::Value {
+            ty,
+            file: file.to_string(),
+            module: module.to_string(),
+            hint: hint.to_string(),
+        })
+        .await;
+        self.found.take().expect("`run` found the type")
+    }
+
+    async fn value_of(
+        &self,
+        ty: &'c Type,
         file: &str,
         module: &str,
         hint: &str,
@@ -1011,19 +1432,17 @@ impl<'p> Types<'p> {
                 serde_json::Value::Bool(_) => RTy::Bool,
                 other => return Err(format!("리터럴 타입 {other}")),
             },
-            Type::Array { element } => RTy::Vec(Box::new(self.value(
-                element,
-                file,
-                module,
-                &format!("{hint}Item"),
-            )?)),
-            Type::Tuple { elements } => RTy::Tuple(
-                elements
-                    .iter()
-                    .enumerate()
-                    .map(|(i, t)| self.value(t, file, module, &format!("{hint}{i}")))
-                    .collect::<Result<_, _>>()?,
-            ),
+            Type::Array { element } => RTy::Vec(Box::new(
+                self.value(element, file, module, &format!("{hint}Item"))
+                    .await?,
+            )),
+            Type::Tuple { elements } => {
+                let mut mapped = Vec::new();
+                for (i, t) in elements.iter().enumerate() {
+                    mapped.push(self.value(t, file, module, &format!("{hint}{i}")).await?);
+                }
+                RTy::Tuple(mapped)
+            }
             Type::Map { key, value } | Type::Record { key, value } => {
                 // A `Map<number, T>` key is `js::NumKey` (SameValueZero, as
                 // `Map` compares keys); an `f64` has no `Hash`. A `Record`'s
@@ -1040,32 +1459,38 @@ impl<'p> Types<'p> {
                         stateful: false,
                     }
                 } else {
-                    self.value(key, file, module, &format!("{hint}Key"))?
+                    self.value(key, file, module, &format!("{hint}Key")).await?
                 };
                 if !k.is_hashable() {
                     return Err(format!("키가 {}인 Map/Record", k.owned()));
                 }
-                let v = self.value(value, file, module, &format!("{hint}Value"))?;
+                let v = self
+                    .value(value, file, module, &format!("{hint}Value"))
+                    .await?;
                 RTy::Map(Box::new(k), Box::new(v))
             }
             Type::Set { element } => {
-                let e = self.value(element, file, module, &format!("{hint}Item"))?;
+                let e = self
+                    .value(element, file, module, &format!("{hint}Item"))
+                    .await?;
                 if !e.is_hashable() {
                     return Err(format!("원소가 {}인 Set", e.owned()));
                 }
                 RTy::Set(Box::new(e))
             }
-            Type::Union { types } => self.union(types, file, module, hint)?,
+            Type::Union { types } => self.union(types, file, module, hint).await?,
             Type::Intersection { .. } | Type::Object { .. } => {
                 let fields = self
-                    .object_fields(ty)
+                    .object_fields(ty)?
                     .ok_or_else(|| "객체가 아닌 타입의 교차 타입".to_string())?;
-                self.anonymous_struct(fields, file, module, hint)?
+                self.anonymous_struct(fields, file, module, hint).await?
             }
             Type::Function { params, returns } => {
                 let mut args = Vec::new();
                 for p in params {
-                    let t = self.value(&p.ty, file, module, &format!("{hint}Arg"))?;
+                    let t = self
+                        .value(&p.ty, file, module, &format!("{hint}Arg"))
+                        .await?;
                     let t = if p.optional {
                         RTy::Option(Box::new(t), true)
                     } else {
@@ -1073,7 +1498,9 @@ impl<'p> Types<'p> {
                     };
                     args.push(t.fn_arg());
                 }
-                let ret = self.value(returns, file, module, &format!("{hint}Result"))?;
+                let ret = self
+                    .value(returns, file, module, &format!("{hint}Result"))
+                    .await?;
                 RTy::Fn(args, ret.owned())
             }
             Type::Named {
@@ -1081,15 +1508,15 @@ impl<'p> Types<'p> {
                 file: decl_file,
                 args,
             } => {
-                let target = self.resolve(decl_file, name)?;
-                let declared = self.declared[&(decl_file.clone(), name.clone())].clone();
+                let target = self.resolve(decl_file, name).await?;
+                let declared = self.t().declared[&(decl_file.clone(), name.clone())].clone();
                 let args = if args.is_empty() {
                     String::new()
                 } else {
-                    let mapped = args
-                        .iter()
-                        .map(|a| self.value(a, file, module, hint).map(|t| t.owned()))
-                        .collect::<Result<Vec<_>, _>>()?;
+                    let mut mapped = Vec::new();
+                    for a in args {
+                        mapped.push(self.value(a, file, module, hint).await?.owned());
+                    }
                     format!("<{}>", mapped.join(", "))
                 };
                 match target {
@@ -1111,7 +1538,7 @@ impl<'p> Types<'p> {
             }
             Type::TypeParam { name } => RTy::Param(name.clone()),
             Type::Generator { element } => {
-                RTy::Vec(Box::new(self.value(element, file, module, hint)?))
+                RTy::Vec(Box::new(self.value(element, file, module, hint).await?))
             }
             Type::Regexp => RTy::Regex,
             Type::Error => RTy::Exception,
@@ -1132,13 +1559,13 @@ impl<'p> Types<'p> {
             | Type::Num
             | Type::Counter { .. }
             | Type::DefaultDict { .. }
-            | Type::Runtime { .. } => self.python_value(ty, file, module, hint)?,
+            | Type::Runtime { .. } => self.python_value(ty, file, module, hint).await?,
         })
     }
 
-    fn union(
-        &mut self,
-        types: &[Type],
+    async fn union(
+        &self,
+        types: &'c [Type],
         file: &str,
         module: &str,
         hint: &str,
@@ -1147,10 +1574,9 @@ impl<'p> Types<'p> {
         let has_undefined = types
             .iter()
             .any(|t| matches!(t, Type::Undefined | Type::Void));
-        let rest: Vec<Type> = types
+        let rest: Vec<&'c Type> = types
             .iter()
             .filter(|t| !matches!(t, Type::Null | Type::Undefined | Type::Void))
-            .cloned()
             .collect();
         // Python: `py::Value` holds `None` itself (`{"top": None}`).
         if self.python && rest.len() > 1 && has_null && types.iter().all(json_like) {
@@ -1166,8 +1592,8 @@ impl<'p> Types<'p> {
         }
         let inner = match rest.as_slice() {
             [] => return Err("null/undefined만인 타입".into()),
-            [one] => self.value(one, file, module, hint)?,
-            many => self.union_rest(many, file, module, hint)?,
+            [one] => self.value(one, file, module, hint).await?,
+            many => self.union_rest(many, file, module, hint).await?,
         };
         Ok(if has_null || has_undefined {
             RTy::Option(Box::new(inner), has_undefined && !has_null)
@@ -1176,9 +1602,9 @@ impl<'p> Types<'p> {
         })
     }
 
-    fn union_rest(
-        &mut self,
-        types: &[Type],
+    async fn union_rest(
+        &self,
+        types: &[&'c Type],
         file: &str,
         module: &str,
         hint: &str,
@@ -1189,18 +1615,19 @@ impl<'p> Types<'p> {
             let number = |t: &Type| {
                 matches!(t, Type::Int | Type::Float | Type::Num) || literal(t, |v| v.is_number())
             };
-            if types.iter().all(number) {
+            if types.iter().copied().all(number) {
                 let all_int = types
                     .iter()
+                    .copied()
                     .all(|t| matches!(t, Type::Int) || literal(t, |v| v.is_i64() || v.is_u64()));
                 return Ok(if all_int { RTy::I64 } else { RTy::Num });
             }
             // Mixed JSON-like values (`{"count": 3, "top": "x"}`).
-            if types.iter().all(json_like) {
+            if types.iter().copied().all(json_like) {
                 return Ok(RTy::PyValue);
             }
         }
-        if types.iter().all(|t| literal(t, |v| v.is_string())) {
+        if types.iter().copied().all(|t| literal(t, |v| v.is_string())) {
             let values: Vec<String> = types
                 .iter()
                 .filter_map(|t| match t {
@@ -1223,33 +1650,44 @@ impl<'p> Types<'p> {
         }
         if types
             .iter()
+            .copied()
             .all(|t| literal(t, |v| v.is_number()) || matches!(t, Type::Number))
         {
             return Ok(RTy::F64);
         }
         if types
             .iter()
+            .copied()
             .all(|t| literal(t, |v| v.is_boolean()) || matches!(t, Type::Boolean))
         {
             return Ok(RTy::Bool);
         }
-        if let Some(members) = self.union_members(types) {
+        if let Some(members) = self.union_members(types.iter().copied())? {
             let key = format!("tagged:{module}:{hint}:{types:?}");
-            if let Some(found) = self.anon.get(&key) {
-                return Ok(found.clone());
+            let found = self.t().anon.get(&key).cloned();
+            if let Some(found) = found {
+                return Ok(found);
             }
-            let name = self.claim(module, names::pascal(hint));
-            let ty = self.declare_tagged(module, &name, "", members, file)?;
-            self.anon.insert(key, ty.clone());
+            let parts = format!("tagged:{file}:{module}:{types:?}");
+            if let Some(name) = self.unnamed(&parts) {
+                return Err(format!("자기 자신을 담는 이름 없는 유니언 {name}"));
+            }
+            self.count_unnamed(&parts, hint)?;
+            let name = self.t().claim(module, names::pascal(hint));
+            self.set_unnamed(&parts, Some(&name));
+            let ty = self.declare_tagged(module, &name, "", members, file).await;
+            self.set_unnamed(&parts, None);
+            let ty = ty?;
+            self.t().anon.insert(key, ty.clone());
             return Ok(ty);
         }
-        let shown: Vec<String> = types.iter().map(describe).collect();
+        let shown: Vec<String> = types.iter().copied().map(describe).collect();
         Err(format!("유니언 타입 {}", shown.join(" | ")))
     }
 
-    fn anonymous_struct(
-        &mut self,
-        fields: Vec<FlatField>,
+    async fn anonymous_struct(
+        &self,
+        fields: Vec<FlatField<'c>>,
         file: &str,
         module: &str,
         hint: &str,
@@ -1258,15 +1696,45 @@ impl<'p> Types<'p> {
             .iter()
             .map(|f| format!("{}{}:{:?}", f.name, if f.optional { "?" } else { "" }, f.ty))
             .collect();
-        let key = format!("struct:{module}:{hint}:{}", shape.join(","));
-        if let Some(found) = self.anon.get(&key) {
-            return Ok(found.clone());
+        let shape = shape.join(",");
+        let key = format!("struct:{module}:{hint}:{shape}");
+        let found = self.t().anon.get(&key).cloned();
+        if let Some(found) = found {
+            return Ok(found);
         }
-        let name = self.claim(module, names::pascal(hint));
-        let ty = self.declare_struct(module, &name, &[], fields, file)?;
-        self.anon.insert(key, ty.clone());
+        let parts = format!("struct:{file}:{module}:{shape}");
+        if let Some(name) = self.unnamed(&parts) {
+            return Err(format!("자기 자신을 담는 이름 없는 객체 타입 {name}"));
+        }
+        self.count_unnamed(&parts, hint)?;
+        let name = self.t().claim(module, names::pascal(hint));
+        self.set_unnamed(&parts, Some(&name));
+        let ty = self.declare_struct(module, &name, &[], fields, file).await;
+        self.set_unnamed(&parts, None);
+        let ty = ty?;
+        self.t().anon.insert(key, ty.clone());
         Ok(ty)
     }
+}
+
+/// `step: reason`: why a declaration or a field was refused, the reason
+/// of the type it holds with its own name in front. A chain of refused
+/// types adds a step per type and every type keeps its own reason, so
+/// whole reasons took the square of a chain's length (review of PR
+/// #122). Of a way longer than 2000 bytes the middle is left out: the
+/// step, `...` and the last 500 bytes, where the type that could not be
+/// moved is named.
+fn on_the_way(step: &str, reason: &str) -> String {
+    const MOST: usize = 2000;
+    if step.len() + reason.len() <= MOST {
+        return format!("{step}: {reason}");
+    }
+    let mut from = reason.len().saturating_sub(MOST / 4);
+    while !reason.is_char_boundary(from) {
+        from += 1;
+    }
+    let head: String = step.chars().take(100).collect();
+    format!("{head}: ... {}", &reason[from..])
 }
 
 /// A Python class attribute with a literal value as an associated
@@ -1444,7 +1912,7 @@ enum EnumValue {
 /// The values of an enum's members: literals as written, `auto()` as
 /// Python numbers it (`Enum`: the last integer plus one, from 1;
 /// `StrEnum`: the member name in lower case). `None` when a value is
-/// neither, or the kinds are mixed.
+/// neither or does not fit an `i64`, or the kinds are mixed.
 fn enum_values(e: &ir::EnumDecl) -> Option<Vec<EnumValue>> {
     let mut out: Vec<EnumValue> = Vec::new();
     for m in &e.members {
@@ -1458,7 +1926,7 @@ fn enum_values(e: &ir::EnumDecl) -> Option<Vec<EnumValue>> {
                     EnumValue::Int(i) => Some(*i),
                     EnumValue::Str(_) => None,
                 });
-                EnumValue::Int(last.map_or(1, |i| i + 1))
+                EnumValue::Int(last.map_or(Some(1), |i| i.checked_add(1))?)
             }
             _ => return None,
         };
@@ -1482,7 +1950,8 @@ fn enum_code(name: &str, e: &ir::EnumDecl, variants: &[String]) -> String {
     // (`.value()`), not by declaration.
     let mut code = format!(
         "/// `class {}({})`: the members in declaration order.\n#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]\npub enum {name} {{\n",
-        e.name, e.base
+        escape_controls(&e.name),
+        escape_controls(&e.base)
     );
     for v in variants {
         code.push_str(&format!("    {v},\n"));
@@ -1647,7 +2116,8 @@ fn tagged_code(
     let tag_fn = names::snake(tag);
     let tag_ty = tag_enum.unwrap_or("&'static str");
     code.push_str(&format!(
-        "    /// `.{tag}` of the TypeScript value.\n    pub fn {tag_fn}(&self) -> {tag_ty} {{\n        match self {{\n"
+        "    /// `.{}` of the TypeScript value.\n    pub fn {tag_fn}(&self) -> {tag_ty} {{\n        match self {{\n",
+        escape_controls(tag)
     ));
     for (variant, value, _) in variants {
         let result = match tag_enum {
@@ -1675,7 +2145,7 @@ fn tagged_code(
                 .collect();
             code.push_str(&format!(
                 "\n    /// `.{}` (every variant has it).\n    pub fn {}(&self) -> {} {{\n        match self {{\n            {} => {}.clone(),\n        }}\n    }}\n",
-                field.ts_name,
+                escape_controls(&field.ts_name),
                 field.rust_name,
                 field.ty.owned(),
                 arms.join("\n            | "),

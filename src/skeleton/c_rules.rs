@@ -21,6 +21,7 @@ use std::fmt::Write as _;
 
 use super::{CEntry, RESERVED_MODULES, RustModule, Skeleton, Slot, SlotKind, module_order, names};
 use crate::ir::{self, Item, Param, Program, Type, is_length_name};
+use crate::text::escape_controls;
 
 /// A type the rules declare: its Rust name, and whether it has a
 /// `Default` (zero) value.
@@ -126,7 +127,7 @@ pub(super) fn generate(program: &Program, package: &str) -> Skeleton {
         package: package.to_string(),
         modules: rust_modules,
         slots,
-        notes: g.notes,
+        notes: super::one_line_each(g.notes),
         thrown: String::new(),
         impl_generics: BTreeMap::new(),
         python: None,
@@ -412,7 +413,10 @@ impl Gen<'_> {
     /// The Rust module of a C module and its slots.
     fn module(&mut self, module: &ir::Module) -> (RustModule, Vec<Slot>) {
         let rust_mod = self.modules[&module.file].clone();
-        let mut header = format!("//! Converted from C `{}` by rustport.\n\n", module.file);
+        let mut header = format!(
+            "//! Converted from C `{}` by rustport.\n\n",
+            escape_controls(&module.file)
+        );
         header.push_str("use crate::c;\nuse crate::c::Arg;\n");
         let own: BTreeSet<&String> = self
             .values
@@ -449,7 +453,7 @@ impl Gen<'_> {
             if let Some((rust, why)) = self.model_types.get(&key) {
                 let _ = write!(
                     header,
-                    "\n// C `{} {}` (Rust `{rust}`) is written with the functions: {why}\n",
+                    "\n// C `{} {}` (Rust `{rust}`) is written with the functions: {}\n",
                     if matches!(item, Item::Enum(_)) {
                         "enum"
                     } else if matches!(item, Item::TypeAlias(_)) {
@@ -457,7 +461,8 @@ impl Gen<'_> {
                     } else {
                         "struct"
                     },
-                    item.name()
+                    escape_controls(item.name()),
+                    escape_controls(why)
                 );
                 continue;
             }
@@ -472,7 +477,8 @@ impl Gen<'_> {
                     let _ = write!(
                         header,
                         "\n/// C `struct {}`.\n#[derive({derive})]\npub struct {} {{\n",
-                        s.name, d.rust
+                        escape_controls(&s.name),
+                        d.rust
                     );
                     for f in &s.fields {
                         let ty = self
@@ -501,13 +507,18 @@ impl Gen<'_> {
                     let _ = write!(
                         header,
                         "\n/// C `enum {}`.\n#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]\n#[repr({repr})]\npub enum {} {{\n",
-                        e.name, d.rust
+                        escape_controls(&e.name),
+                        d.rust
                     );
                     let mut used = BTreeSet::new();
                     for (m, v) in e.members.iter().zip(&values) {
                         let variant = names::unique(names::pascal(&m.name), |n| used.contains(n));
                         used.insert(variant.clone());
-                        let _ = writeln!(header, "    /// C `{}`.\n    {variant} = {v},", m.name);
+                        let _ = writeln!(
+                            header,
+                            "    /// C `{}`.\n    {variant} = {v},",
+                            escape_controls(&m.name)
+                        );
                     }
                     header.push_str("}\n");
                 }
@@ -519,7 +530,8 @@ impl Gen<'_> {
                     let _ = write!(
                         header,
                         "\n/// C `typedef {}`.\npub type {} = {ty};\n",
-                        t.name, d.rust
+                        escape_controls(&t.name),
+                        d.rust
                     );
                 }
                 Item::Const(c) => match self.constant(c) {
@@ -528,7 +540,7 @@ impl Gen<'_> {
                         let _ = write!(
                             header,
                             "\n/// C `{}`.\npub const {rust}: {ty} = {value};\n",
-                            c.name
+                            escape_controls(&c.name)
                         );
                     }
                     None => slots.push(self.constant_slot(module, &rust_mod, c)),

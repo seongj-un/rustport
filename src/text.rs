@@ -3,12 +3,23 @@
 use std::path::Path;
 use std::time::Duration;
 
-/// Replaces control characters (newline, tab, escape ...) with visible
-/// escapes, so a value from outside cannot break a one-line message.
+/// Whether `c` ends a line somewhere or changes what a reader sees of the
+/// line around it: a control character (newline, carriage return, escape,
+/// U+0085 ...), the line and paragraph separators, and the characters that
+/// turn the direction of the text after them.
+fn breaks_a_line(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+/// Replaces the characters that would break or reorder a line (newline,
+/// tab, escape, U+2028, U+202E ...) with visible escapes, so a value from
+/// outside cannot break a one-line message or end a `//` comment of the
+/// generated Rust. Any other text comes back as it was.
 pub fn escape_controls(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
-        if c.is_control() {
+        if breaks_a_line(c) {
             out.extend(c.escape_default());
         } else {
             out.push(c);
@@ -75,6 +86,45 @@ mod tests {
     #[test]
     fn escape_controls_keeps_hangul_and_escapes_newlines() {
         assert_eq!(escape_controls("가나\n다\t"), "가나\\n다\\t");
+    }
+
+    /// Issue #136: each character that breaks or turns a line, at both
+    /// ends of its range, and the ones next to them, which stay.
+    #[test]
+    fn escape_controls_escapes_what_breaks_or_turns_a_line_and_nothing_else() {
+        for (c, shown) in [
+            ('\0', "\\u{0}"),
+            ('\t', "\\t"),
+            ('\n', "\\n"),
+            ('\r', "\\r"),
+            ('\u{1b}', "\\u{1b}"),
+            ('\u{1f}', "\\u{1f}"),
+            ('\u{7f}', "\\u{7f}"),
+            ('\u{80}', "\\u{80}"),
+            ('\u{85}', "\\u{85}"),
+            ('\u{9f}', "\\u{9f}"),
+            ('\u{2028}', "\\u{2028}"),
+            ('\u{2029}', "\\u{2029}"),
+            ('\u{202a}', "\\u{202a}"),
+            ('\u{202e}', "\\u{202e}"),
+            ('\u{2066}', "\\u{2066}"),
+            ('\u{2069}', "\\u{2069}"),
+        ] {
+            assert_eq!(escape_controls(&format!("a{c}b")), format!("a{shown}b"));
+        }
+        for kept in [
+            "kind",
+            "a b~",
+            "a\u{a0}b",
+            "a\u{2027}b",
+            "a\u{202f}b",
+            "a\u{2065}b",
+            "a\u{206a}b",
+            "종류",
+            "it's \"q\" \\n `x`",
+        ] {
+            assert_eq!(escape_controls(kept), kept);
+        }
     }
 
     #[test]

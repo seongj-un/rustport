@@ -302,6 +302,95 @@ fn modules_import_entry_runs_last_and_exceptions_cover_error_classes() {
     assert_eq!(lines[placed.last_line - 1], "}");
 }
 
+/// `render` writes one `impl` block per owner: the owners in the order of
+/// their first slot, each with its slots in the module's order and then
+/// the methods the model added, and after them the owners that have only
+/// such methods, by name. The blocks were gathered by a look through all
+/// the slots of the module for every owner (the square of a module's
+/// classes; review of PR #122); this is what that wrote, to the byte.
+#[test]
+fn impl_blocks_follow_the_first_slot_of_each_owner() {
+    let mut s = skeleton();
+    let free = s.slot("a::describe").expect("a function").clone();
+    s.slots.retain(|slot| slot.owner.is_none());
+    let owned = [
+        ("Zed", "one"),
+        ("Book", "two"),
+        ("Zed", "three"),
+        ("Entry", "four"),
+        ("Book", "five"),
+    ];
+    for (owner, name) in owned {
+        s.slots.push(Slot {
+            id: format!("a::{owner}::{name}"),
+            owner: Some(owner.to_string()),
+            name: name.to_string(),
+            signature: Some(format!("pub fn {name}(&self)")),
+            rule_body: None,
+            ..free.clone()
+        });
+    }
+    let mut filled = Filled::default();
+    filled.functions.insert(
+        "a::Zed::three".to_string(),
+        "pub fn three(&self) {\n    3;\n}".to_string(),
+    );
+    let added = [
+        ("a", "Oops", "late"),
+        ("a", "Book", "more"),
+        ("a", "Alone", "only"),
+        ("main_ts", "Other", "there"),
+    ];
+    for (module, owner, name) in added {
+        filled.set_method(module, owner, name, format!("fn {name}(&self) {{}}"));
+    }
+    let rendered = s.render(&filled);
+    let a = &rendered.files["src/a.rs"];
+    let blocks = &a[a.find("\nimpl Zed {").expect("the first block")..];
+    assert_eq!(
+        blocks,
+        "\nimpl Zed {\n\n    pub fn one(&self) {\n        todo!()\n    }\n\n    pub fn three(&self) {\n        3;\n    }\n}\n\
+         \nimpl Book {\n\n    pub fn two(&self) {\n        todo!()\n    }\n\n    pub fn five(&self) {\n        todo!()\n    }\n\n    fn more(&self) {}\n}\n\
+         \nimpl Entry {\n\n    pub fn four(&self) {\n        todo!()\n    }\n}\n\
+         \nimpl Alone {\n\n    fn only(&self) {}\n}\n\
+         \nimpl Oops {\n\n    fn late(&self) {}\n}\n"
+    );
+    let main_ts = &rendered.files["src/main_ts.rs"];
+    assert!(
+        main_ts.ends_with("\nimpl Other {\n\n    fn there(&self) {}\n}\n"),
+        "{main_ts}"
+    );
+    // Each is placed where it was written.
+    let lines: Vec<&str> = a.lines().collect();
+    let placed: Vec<&Placed> = rendered
+        .placed
+        .iter()
+        .filter(|p| p.file == "src/a.rs" && p.id.matches("::").count() == 2)
+        .collect();
+    let ids: Vec<&str> = placed.iter().map(|p| p.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        [
+            "a::Zed::one",
+            "a::Zed::three",
+            "a::Book::two",
+            "a::Book::five",
+            "a::Book::more",
+            "a::Entry::four",
+            "a::Alone::only",
+            "a::Oops::late",
+        ]
+    );
+    for p in placed {
+        let name = p.id.rsplit("::").next().expect("a name");
+        let first = lines[p.first_line - 1].trim_start();
+        let first = first.strip_prefix("pub ").unwrap_or(first);
+        assert!(first.starts_with(&format!("fn {name}(&self)")), "{p:?}");
+        assert!(lines[p.last_line - 1].ends_with('}'), "{p:?}");
+        assert!(p.first_line <= p.last_line, "{p:?}");
+    }
+}
+
 #[test]
 fn signature_text_comes_from_the_code() {
     assert_eq!(
@@ -703,6 +792,403 @@ fn python_rule_helpers() {
     );
 }
 
+/// A source name that would write a line of its own into the generated
+/// Rust if `end` ended the comment it is shown in (issue #136).
+fn ir_line_writer(base: &str, end: &str) -> String {
+    format!("{base}{end}pub const INJECTED: u8 = 7;{end}//")
+}
+
+fn ir_const(name: &str, line: usize, ty: serde_json::Value, more: &str) -> serde_json::Value {
+    let mut c = serde_json::json!({"item": "const", "name": name, "exported": true, "ty": ty,
+        "literal": null, "snippet": ir_snippet(line)});
+    let more: serde_json::Map<String, serde_json::Value> = serde_json::from_str(more).unwrap();
+    c.as_object_mut().unwrap().extend(more);
+    c
+}
+
+fn ir_class(name: &str, line: usize, fields: Vec<serde_json::Value>) -> serde_json::Value {
+    serde_json::json!({"item": "class", "name": name, "exported": true, "type_params": [],
+        "extends": null, "error_chain": [], "fields": fields, "constructor": null, "methods": [],
+        "snippet": ir_snippet(line)})
+}
+
+/// A program of `lang` that puts a name, a file name or a type's text of
+/// the source in every comment and note the skeleton writes, each made by
+/// [`ir_line_writer`] with `end`.
+fn ir_line_writers(lang: &str, end: &str) -> Program {
+    let name = |base: &str| ir_line_writer(base, end);
+    let string = || serde_json::json!({"kind": "string"});
+    let other = || serde_json::json!({"kind": "other", "text": name("Odd")});
+    let class_field = |base: &str, ty: serde_json::Value, is_static: bool, init: &str| {
+        serde_json::json!({"name": name(base), "ty": ty, "optional": false, "readonly": false,
+            "is_static": is_static, "private": false, "initializer": init})
+    };
+    let (extension, items) = match lang {
+        "typescript" => {
+            let variant = |value: &str, own: &str| {
+                ir_object(vec![
+                    ir_field(&name("kind"), ir_literal(value)),
+                    ir_field(&name("shared"), string()),
+                    ir_field(own, string()),
+                ])
+            };
+            let union = serde_json::json!({"kind": "union",
+                "types": [variant(&name("in"), "left"), variant("out", "right")]});
+            let items = vec![
+                ir_alias("Move", 1, union),
+                ir_interface("Bad", 2, vec![ir_field(&name("odd"), other())]),
+                ir_const(&name("seen"), 3, string(), r#"{"mutated": true}"#),
+                ir_const(&name("marks"), 4, other(), r#"{"mutated": true}"#),
+                ir_function(&name("run"), 5, other()),
+            ];
+            (".ts", items)
+        }
+        "python" => {
+            let mut raised = ir_class(&name("Failed"), 3, Vec::new());
+            raised["error_chain"] = serde_json::json!([name("Failed"), "Exception"]);
+            raised["extends"] = serde_json::json!({"kind": "error"});
+            let items = vec![
+                ir_class(
+                    &name("Rate"),
+                    1,
+                    vec![
+                        class_field("unit", string(), true, "\"EUR\""),
+                        class_field("size", serde_json::json!({"kind": "int"}), false, "0"),
+                    ],
+                ),
+                serde_json::json!({"item": "enum", "name": name("Color"), "exported": true,
+                    "base": "Enum", "snippet": ir_snippet(2),
+                    "members": [{"name": name("RED"), "value": name("red"), "source": "'red'"}]}),
+                raised,
+                ir_const(&name("seen"), 4, string(), r#"{"mutated": true}"#),
+                ir_function(&name("run"), 5, other()),
+            ];
+            (".py", items)
+        }
+        "c" => {
+            let int =
+                || serde_json::json!({"kind": "c_int", "bits": 32, "signed": true, "name": "int"});
+            let pointer =
+                serde_json::json!({"kind": "c_pointer", "target": int(), "const_target": false});
+            let items = vec![
+                ir_interface(&name("point"), 1, vec![ir_field(&name("x"), int())]),
+                ir_interface(&name("node"), 2, vec![ir_field(&name("next"), pointer)]),
+                serde_json::json!({"item": "enum", "name": name("color"), "exported": true,
+                    "base": "enum", "snippet": ir_snippet(3),
+                    "members": [{"name": name("RED"), "value": 0, "source": "0"}]}),
+                ir_alias(&name("count"), 4, int()),
+                ir_alias(&name("strange"), 5, other()),
+                ir_const(&name("LIMIT"), 6, int(), r#"{"literal": 5}"#),
+                ir_const(&name("total"), 7, int(), r#"{"mutated": true}"#),
+                ir_function(&name("run"), 8, other()),
+            ];
+            (".c", items)
+        }
+        "go" => {
+            let int =
+                || serde_json::json!({"kind": "go_int", "bits": 64, "signed": true, "name": "int"});
+            let mut named = ir_alias(&name("Level"), 3, int());
+            named["defined"] = true.into();
+            let mut asks = ir_interface(&name("Shower"), 4, Vec::new());
+            let mut show = ir_function("Show", 4, int());
+            show.as_object_mut().unwrap().remove("item");
+            asks["methods"] = serde_json::json!([{"function": show, "is_static": false,
+                "private": false, "mutates_this": false}]);
+            let items = vec![
+                ir_class(&name("Point"), 1, vec![class_field("X", int(), false, "")]),
+                ir_alias(&name("Count"), 2, int()),
+                named,
+                asks,
+                ir_class(
+                    &name("Node"),
+                    5,
+                    vec![class_field("Odd", other(), false, "")],
+                ),
+                ir_const(&name("limit"), 6, int(), r#"{"literal": 5}"#),
+                ir_const(
+                    &name("verbose"),
+                    7,
+                    int(),
+                    r#"{"variable": true, "flag_target": true}"#,
+                ),
+                ir_const(
+                    &name("ready"),
+                    8,
+                    int(),
+                    r#"{"variable": true, "init_order": 0}"#,
+                ),
+                ir_const(
+                    &name("total"),
+                    9,
+                    int(),
+                    r#"{"variable": true, "init_order": 1, "mutated": true}"#,
+                ),
+                ir_function(&name("Run"), 10, other()),
+            ];
+            (".go", items)
+        }
+        _ => unreachable!(),
+    };
+    let file = format!("{}{extension}", name("lines"));
+    let mut module = serde_json::json!({"file": file, "statements": [], "items": items,
+        "imports": [{"from": name("./gone"), "file": file,
+            "names": [{"name": "default", "alias": "gone", "type_only": false},
+                      {"name": name("lost"), "alias": "lost", "type_only": false}]}]});
+    if lang == "go" {
+        module["imports"] = serde_json::json!([]);
+        module["package"] = serde_json::json!({"dir": ".", "name": "lines", "path": name("lines")});
+    }
+    serde_json::from_value(serde_json::json!({
+        "schema_version": 2, "lang": lang, "frontend": lang, "modules": [module],
+        "unsupported": [{"file": file, "line": 9, "column": 1, "construct": name("label"),
+            "excerpt": name("again:")}]
+    }))
+    .unwrap()
+}
+
+/// The files the skeleton writes from the source, without the runtime, and
+/// after them the outline of the prompts.
+fn files_of_the_rules(s: &Skeleton) -> BTreeMap<String, String> {
+    let mut files = s.render_alone().files;
+    for (path, _) in s.runtime().files() {
+        files.remove(path);
+    }
+    files.insert("the outline".into(), s.outline(&Filled::default()));
+    files
+}
+
+/// Issue #136: a name with a newline ended the `///` it was shown in, and
+/// the rest of it was code of the crate. Whatever ends or turns a line in a
+/// name comes out as its visible escape: with each such character, the
+/// crate, the outline of the prompts and the notes are what the same
+/// program with a space in its place gives, but for the escape. No rule
+/// writes the character anywhere else. `comments` are the starts of the
+/// module's comments that show a name, with `@` for what
+/// [`ir_line_writer`] adds to it.
+fn names_stay_on_their_line(lang: &str, comments: &[&str], notes: usize) {
+    let plain = generate(&ir_line_writers(lang, " "), "demo");
+    let plain_files = files_of_the_rules(&plain);
+    let injected = " pub const INJECTED: u8 = 7; //";
+    let shown: Vec<String> = plain_files[&format!("src/{}.rs", plain.modules[0].name)]
+        .lines()
+        .map(str::trim_start)
+        .filter(|l| l.starts_with("//") && l.contains(injected))
+        .map(|l| l.replace(injected, "@"))
+        .collect();
+    assert!(
+        shown.len() == comments.len() && shown.iter().zip(comments).all(|(l, c)| l.starts_with(c)),
+        "{shown:#?}"
+    );
+    assert_eq!(plain.notes.len(), notes, "{:#?}", plain.notes);
+    for (end, escape) in [
+        ("\n", "\\n"),
+        ("\r", "\\r"),
+        ("\r\n", "\\r\\n"),
+        ("\u{1b}", "\\u{1b}"),
+        ("\u{85}", "\\u{85}"),
+        ("\u{2028}", "\\u{2028}"),
+        ("\u{2029}", "\\u{2029}"),
+        ("\u{202a}", "\\u{202a}"),
+        ("\u{202e}", "\\u{202e}"),
+        ("\u{2066}", "\\u{2066}"),
+        ("\u{2069}", "\\u{2069}"),
+    ] {
+        let s = generate(&ir_line_writers(lang, end), "demo");
+        for (path, text) in files_of_the_rules(&s) {
+            assert!(
+                !path.ends_with(".rs") || !idents(&text).contains("INJECTED"),
+                "{escape} {path}\n{text}"
+            );
+            assert_eq!(
+                text.replace(escape, " "),
+                plain_files[&path],
+                "{escape} {path}"
+            );
+        }
+        let shown: Vec<String> = s.notes.iter().map(|n| n.replace(escape, " ")).collect();
+        assert_eq!(shown, plain.notes, "{escape}");
+    }
+}
+
+#[test]
+fn typescript_names_stay_on_their_line() {
+    names_stay_on_their_line(
+        "typescript",
+        &[
+            "//! Converted from `lines@.ts` by rustport.",
+            "/// `seen@`, which functions change.",
+            "/// `.kind@` of the TypeScript value.",
+            "/// `.shared@` (every variant has it).",
+            "/// `marks@`, which functions change.",
+        ],
+        6,
+    );
+}
+
+#[test]
+fn python_names_stay_on_their_line() {
+    names_stay_on_their_line(
+        "python",
+        &[
+            "//! Converted from `lines@.py` by rustport.",
+            "/// `seen@`, which functions change.",
+            "/// Class attributes of `Rate@`.",
+            "/// `class Color@(Enum)`: the members in declaration order.",
+        ],
+        4,
+    );
+}
+
+#[test]
+fn c_names_stay_on_their_line() {
+    names_stay_on_their_line(
+        "c",
+        &[
+            "//! Converted from C `lines@.c` by rustport.",
+            "/// C `struct point@`.",
+            "// C `struct node@` (Rust `NodePubConstInjectedU87`) is written",
+            "/// C `enum color@`.",
+            "/// C `RED@`.",
+            "/// C `typedef count@`.",
+            "// C `typedef strange@` (Rust `StrangePubConstInjectedU87`) is written",
+            "/// C `LIMIT@`.",
+            "/// `total@`, which functions change.",
+        ],
+        4,
+    );
+}
+
+#[test]
+fn go_names_stay_on_their_line() {
+    names_stay_on_their_line(
+        "go",
+        &[
+            "//! Converted from Go package `lines@` (lines@.go) by rustport.",
+            "/// Go `type Point@ struct` (lines@.go).",
+            "/// Go `type Count@ = ...`.",
+            "/// Go `type Level@ ...` (lines@.go): a type of its own",
+            "/// Go `type Shower@ interface`.",
+            "// Go `type Node@` (Rust `NodePubConstInjectedU87`) is written",
+            "/// Go `const limit@`.",
+            "/// Go `var verbose@`, the destination of a `flag.*Var(&verbose@, ..)`",
+            "/// Go `var ready@`: computed once",
+            "/// `total@`, which functions change.",
+        ],
+        3,
+    );
+}
+
+/// The identifiers of Rust code, without its comments and strings.
+fn idents(code: &str) -> BTreeSet<String> {
+    fn walk(tokens: proc_macro2::TokenStream, out: &mut BTreeSet<String>) {
+        for token in tokens {
+            match token {
+                proc_macro2::TokenTree::Group(g) => walk(g.stream(), out),
+                proc_macro2::TokenTree::Ident(i) => {
+                    out.insert(i.to_string());
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut out = BTreeSet::new();
+    let tokens = code.parse().unwrap_or_else(|e| panic!("{e}\n{code}"));
+    walk(tokens, &mut out);
+    out
+}
+
+/// The union of issue #136, whose discriminant and common field hold a
+/// newline: the accessors and their comments, line for line, and the crate
+/// builds. A name in Hangul stays as it is written.
+#[test]
+fn a_discriminant_with_a_newline_stays_in_its_comment() {
+    let union = |tag: &str, shared: &str| {
+        let variant = |value: &str| {
+            ir_object(vec![
+                ir_field(tag, ir_literal(value)),
+                ir_field(shared, serde_json::json!({"kind": "number"})),
+            ])
+        };
+        let types = serde_json::json!({"kind": "union", "types": [variant("a"), variant("b")]});
+        generate(
+            &ir_program("typescript", "a.ts", vec![ir_alias("U", 1, types)]),
+            "demo",
+        )
+    };
+    let accessors = |s: &Skeleton| {
+        let header = &s.modules[0].header;
+        let from = header
+            .find("impl U {")
+            .unwrap_or_else(|| panic!("{header}"));
+        header[from..].trim_end().to_string()
+    };
+    let injected = union(
+        "kind\n    pub const INJECTED: u8 = 7;\n    //",
+        "n\r\u{1b}[2K\u{2028}\u{202e}",
+    );
+    assert_eq!(
+        accessors(&injected),
+        "impl U {
+    /// `.kind\\n    pub const INJECTED: u8 = 7;\\n    //` of the TypeScript value.
+    pub fn kind_pub_const_injected_u8_7(&self) -> &'static str {
+        match self {
+            U::A { .. } => \"a\",
+            U::B { .. } => \"b\",
+        }
+    }
+
+    /// `.n\\r\\u{1b}[2K\\u{2028}\\u{202e}` (every variant has it).
+    pub fn n_2_k(&self) -> f64 {
+        match self {
+            U::A { n_2_k, .. }
+            | U::B { n_2_k, .. } => n_2_k.clone(),
+        }
+    }
+}"
+    );
+    let (passed, report) = cargo_check(&injected);
+    assert!(passed, "{report}");
+    assert_eq!(
+        accessors(&union("종류", "개수")),
+        "impl U {
+    /// `.종류` of the TypeScript value.
+    pub fn 종류(&self) -> &'static str {
+        match self {
+            U::A { .. } => \"a\",
+            U::B { .. } => \"b\",
+        }
+    }
+
+    /// `.개수` (every variant has it).
+    pub fn 개수(&self) -> f64 {
+        match self {
+            U::A { 개수, .. }
+            | U::B { 개수, .. } => 개수.clone(),
+        }
+    }
+}"
+    );
+}
+
+/// A lifted cap names the case and the path the original wrote, which may
+/// hold a newline (issue #136): one line, and the path as it was escaped.
+#[test]
+fn the_note_of_a_lifted_cap_is_one_line() {
+    let mut s = generate(&ir_program("typescript", "a.ts", Vec::new()), "demo");
+    let made = [(
+        "first\u{1b}[1A".to_string(),
+        "out/a\n  참고  b\u{2029}.txt".to_string(),
+        0o644,
+    )];
+    s.widen_mode_caps(&made);
+    assert_eq!(
+        s.mode_caps_widened,
+        [
+            "케이스 first\\u{1b}[1A에서 원본이 out/a\\n  참고  b\\u{2029}.txt에 요청한 권한 0644가 규칙이 계산한 파일 권한 상한 0000보다 넓어 파일에는 상한을 두지 않습니다(issue #72)"
+        ]
+    );
+}
+
 /// TypeScript method names go through `names::value` like the other value
 /// names, so a method `fs` or `rtMkdir` cannot read as the module or a
 /// runtime write function.
@@ -929,4 +1415,1634 @@ fn rt_invariant(sources: &[&str]) -> (Vec<String>, BTreeSet<String>) {
         }
     }
     (problems, rt)
+}
+
+/// `n` types `E0`..`E<n-1>` in one file. `"chain"`: each holds the next
+/// one, declared after it, and the last a number; `"cycle"`: the last
+/// holds the first; `"fan"`: a first type `Hub` holds all of them, a
+/// field each; `"apart"`: each holds a number and none another;
+/// `"joined"`: those, and after them an alias per type, `M<i> = E<i> &
+/// { x: number }`, which is written out as a struct of the type's field
+/// and `x` (the type is read through its name). Interfaces for
+/// TypeScript, classes for Python.
+fn forward_types(lang: &str, n: usize, shape: &str) -> Program {
+    let python = lang == "python";
+    let file = if python { "chain.py" } else { "chain.ts" };
+    let named = |i: usize| serde_json::json!({"kind": "named", "name": format!("E{i}"), "file": file, "args": []});
+    let number = || {
+        if python {
+            serde_json::json!({"kind": "float"})
+        } else {
+            serde_json::json!({"kind": "number"})
+        }
+    };
+    let declare = |name: String, line: usize, fields: Vec<(String, serde_json::Value)>| {
+        let snippet = serde_json::json!({
+            "span": {"line": line, "column": 1, "end_line": line}, "source": name
+        });
+        if python {
+            let fields: Vec<serde_json::Value> = fields
+                .into_iter()
+                .map(|(name, ty)| {
+                    serde_json::json!({"name": name, "ty": ty, "optional": false, "readonly": false,
+                        "is_static": false, "private": false, "initializer": null})
+                })
+                .collect();
+            serde_json::json!({
+                "item": "class", "name": name, "exported": true, "type_params": [],
+                "extends": null, "error_chain": [], "fields": fields,
+                "constructor": null, "methods": [], "snippet": snippet
+            })
+        } else {
+            let fields: Vec<serde_json::Value> = fields
+                .into_iter()
+                .map(|(name, ty)| serde_json::json!({"name": name, "ty": ty, "optional": false, "readonly": false}))
+                .collect();
+            serde_json::json!({
+                "item": "interface", "name": name, "exported": true, "type_params": [],
+                "fields": fields, "snippet": snippet
+            })
+        }
+    };
+    let mut items = Vec::new();
+    if shape == "fan" {
+        let fields = (0..n).map(|i| (format!("f{i}"), named(i))).collect();
+        items.push(declare("Hub".to_string(), 1, fields));
+    }
+    for i in 0..n {
+        let ty = match shape {
+            "chain" if i + 1 < n => named(i + 1),
+            "cycle" => named((i + 1) % n),
+            _ => number(),
+        };
+        items.push(declare(
+            format!("E{i}"),
+            i + 2,
+            vec![("next".to_string(), ty)],
+        ));
+    }
+    if shape == "joined" {
+        for i in 0..n {
+            let line = n + i + 2;
+            items.push(serde_json::json!({
+                "item": "type_alias", "name": format!("M{i}"), "exported": true,
+                "type_params": [],
+                "ty": {"kind": "intersection", "types": [named(i), {"kind": "object", "fields": [
+                    {"name": "x", "ty": number(), "optional": false, "readonly": false}]}]},
+                "snippet": {"span": {"line": line, "column": 1, "end_line": line}, "source": "..."}
+            }));
+        }
+    }
+    ir_program_unchecked(lang, file, items)
+}
+
+/// The numbers of the `pub struct E<i>` declarations of a header, in the
+/// order they are printed.
+fn declared_order(header: &str) -> Vec<usize> {
+    header
+        .lines()
+        .filter_map(|l| {
+            l.strip_prefix("pub struct E")?
+                .strip_suffix(" {")?
+                .parse()
+                .ok()
+        })
+        .collect()
+}
+
+/// How long `generate` takes for `whole`, and for `part` `count` times
+/// over, in seconds: the fastest of `rounds` runs of each, taken in turn,
+/// with a skeleton of each. `part` is the shape of `whole` at a
+/// `count`-th of its size, so both sides declare as many types, and
+/// while the rules take time in proportion to the number of types, both
+/// run for about as long. That keeps their ratio steady on a slow or a
+/// busy machine: what slows one side slows the other alike, where one
+/// short run next to a long one can pass between two pauses that the
+/// long one cannot. The skeletons are dropped between the runs, not in
+/// them.
+fn part_and_whole(
+    part: &Program,
+    count: usize,
+    whole: &Program,
+    rounds: usize,
+) -> ((f64, Skeleton), (f64, Skeleton)) {
+    let mut fastest = (f64::MAX, f64::MAX);
+    let mut last = None;
+    for _ in 0..rounds {
+        let started = std::time::Instant::now();
+        let mut parts: Vec<Skeleton> = (0..count).map(|_| generate(part, "demo")).collect();
+        fastest.0 = fastest.0.min(started.elapsed().as_secs_f64());
+        let started = std::time::Instant::now();
+        let large = generate(whole, "demo");
+        fastest.1 = fastest.1.min(started.elapsed().as_secs_f64());
+        last = Some((parts.pop().expect("a part"), large));
+    }
+    let (small, large) = last.expect("a round");
+    ((fastest.0, small), (fastest.1, large))
+}
+
+/// Issue #91: a type is declared the first time another needs it, so a
+/// chain of types each naming one declared later is declared from its far
+/// end. The rules did that by calling themselves once per type, and a
+/// chain or cycle of about a thousand ran out of stack (the process
+/// aborted). Now a declaration that needs another waits in a list. Its
+/// worst shapes, interfaces and classes, on this test thread's 2 MiB
+/// stack (a quarter of the main thread's): a chain and a cycle of 32000
+/// types (the list is as long) and a fan of 8000 (one declaration waits
+/// as often). Every type is declared, the far end of a chain first.
+///
+/// And in time that goes with the number of types, which takes finding
+/// an item by its name without reading its module from the start. 32000
+/// types in one program take less than 4.5 times as long as in 32
+/// programs of 1000 ([`part_and_whole`]). Measured on these rules: 1 to
+/// 1.5 times (0.4 to 1.3 s a side). Measured on the rules before the
+/// issue, which read the module for every item and a list for every
+/// declared name: 18 to 24 times for types that name none (0.5 to 0.7 s
+/// and 9.5 to 15 s) and for `"joined"`, which asks the same of the
+/// fields of a type named in an intersection (2 s and 47 s); a chain
+/// ran out of stack there. And measured once on these rules with one of
+/// the two put back, for a chain and a cycle: 14 to 19 times with the
+/// items read from the start of the module, 8 to 10 times with the
+/// declared names in a list. So the limit is 3 times away from these
+/// rules and from the items read from the start, 3.9 times or more
+/// from the rules before the issue, and 1.7 times from the names in a
+/// list.
+///
+/// A fan cannot say as much. It is one struct of n fields, and a field's
+/// name is compared with the ones before it, before the issue as well:
+/// one fan of 8000 takes 2 to 4.4 times as long as eight of 1000, where
+/// the square of the size is 8 times. It is held to 16 times, which the
+/// cube of the size (64 times) does not pass.
+#[test]
+fn chains_cycles_and_fans_of_thousands_of_types_are_declared_in_time() {
+    for lang in ["typescript", "python"] {
+        for shape in ["apart", "joined", "chain", "cycle", "fan"] {
+            if shape == "joined" && lang == "python" {
+                // Python has no intersection of types.
+                continue;
+            }
+            let (n, count, limit) = if shape == "fan" {
+                (8000, 8, 16.0)
+            } else {
+                (32_000, 32, 4.5)
+            };
+            let part = forward_types(lang, n / count, shape);
+            assert_eq!(read_back(&part), part, "{lang} {shape}");
+            let whole = forward_types(lang, n, shape);
+            let ((part_took, small), (whole_took, large)) = part_and_whole(&part, count, &whole, 3);
+            for (n, s) in [(n / count, &small), (n, &large)] {
+                assert!(s.notes.is_empty(), "{lang} {shape} {n}: {}", s.notes[0]);
+                let header = &s.modules[0].header;
+                // A chain's types are declared from its far end; the
+                // others as the file, or the hub's fields, name them.
+                let expected: Vec<usize> = if matches!(shape, "chain" | "cycle") {
+                    (0..n).rev().collect()
+                } else {
+                    (0..n).collect()
+                };
+                assert_eq!(declared_order(header), expected, "{lang} {shape} {n}");
+                let far = match shape {
+                    // Declared while the first type is still open: the
+                    // cycle closes on its name.
+                    "cycle" => format!("pub struct E{} {{\n    pub next: E0,\n}}", n - 1),
+                    "fan" => format!("    pub f{}: E{},\n}}", n - 1, n - 1),
+                    "joined" => format!(
+                        "pub struct M{} {{\n    pub next: f64,\n    pub x: f64,\n}}",
+                        n - 1
+                    ),
+                    _ => format!("pub struct E{} {{\n    pub next: f64,\n}}", n - 1),
+                };
+                assert!(header.contains(&far), "{lang} {shape} {n}");
+            }
+            let times = format!(
+                "{lang} {shape}: {count} times {} types {part_took:.3}s, {n} types {whole_took:.3}s",
+                n / count
+            );
+            eprintln!("{times}");
+            assert!(whole_took < limit * part_took, "{times}");
+        }
+    }
+}
+
+/// Runs `work` on a thread of its own whose stack is `kib` KiB.
+fn on_a_stack_of<T: Send>(kib: usize, work: impl FnOnce() -> T + Send) -> T {
+    std::thread::scope(|s| {
+        std::thread::Builder::new()
+            .stack_size(kib * 1024)
+            .spawn_scoped(s, work)
+            .expect("a thread")
+            .join()
+            .expect("the thread ended")
+    })
+}
+
+fn ir_named(file: &str, name: &str) -> serde_json::Value {
+    serde_json::json!({"kind": "named", "name": name, "file": file, "args": []})
+}
+
+fn ir_field(name: &str, ty: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({"name": name, "ty": ty, "optional": false, "readonly": false})
+}
+
+fn ir_object(fields: Vec<serde_json::Value>) -> serde_json::Value {
+    serde_json::json!({"kind": "object", "fields": fields})
+}
+
+fn ir_literal(value: &str) -> serde_json::Value {
+    serde_json::json!({"kind": "literal", "value": value})
+}
+
+fn ir_snippet(line: usize) -> serde_json::Value {
+    serde_json::json!({"span": {"line": line, "column": 1, "end_line": line}, "source": "..."})
+}
+
+fn ir_interface(name: &str, line: usize, fields: Vec<serde_json::Value>) -> serde_json::Value {
+    serde_json::json!({"item": "interface", "name": name, "exported": true, "type_params": [],
+        "fields": fields, "snippet": ir_snippet(line)})
+}
+
+fn ir_alias(name: &str, line: usize, ty: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({"item": "type_alias", "name": name, "exported": true, "type_params": [],
+        "ty": ty, "snippet": ir_snippet(line)})
+}
+
+fn ir_function(name: &str, line: usize, param: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({"item": "function", "name": name, "exported": true, "type_params": [],
+        "params": [{"name": "a", "ty": param, "optional": false, "rest": false, "default": null,
+            "pattern": null, "mutated": false}],
+        "returns": {"kind": "void"}, "generator": false, "is_async": false, "arrow": false,
+        "throws": false, "snippet": ir_snippet(line)})
+}
+
+/// A program of one file. Read on a thread with a large stack: the
+/// reader goes down one level of stack per level of a type.
+fn ir_program(lang: &str, file: &str, items: Vec<serde_json::Value>) -> Program {
+    let program = serde_json::json!({
+        "schema_version": 2, "lang": lang, "frontend": lang,
+        "modules": [{"file": file, "imports": [], "statements": [], "items": items}],
+        "unsupported": []
+    })
+    .to_string();
+    on_a_stack_of(64 * 1024, || Program::from_json(&program).unwrap())
+}
+
+/// A program of one file as [`ir_program`] gives it, read without the
+/// check of `Program::from_json` that every named type is declared. The
+/// check looks for each name from the start of its module: for a chain
+/// of 16000 types it takes 1.1 s and for one of 32000 5.9 s, where the
+/// rules take 0.3 s and 0.7 s. [`read_back`] puts a small program of
+/// each shape through the reader.
+fn ir_program_unchecked(lang: &str, file: &str, items: Vec<serde_json::Value>) -> Program {
+    serde_json::from_value(serde_json::json!({
+        "schema_version": 2, "lang": lang, "frontend": lang,
+        "modules": [{"file": file, "imports": [], "statements": [], "items": items}],
+        "unsupported": []
+    }))
+    .unwrap()
+}
+
+/// `program` written out and read by `Program::from_json`, with its
+/// checks: the same program again.
+fn read_back(program: &Program) -> Program {
+    Program::from_json(&serde_json::to_string(program).unwrap()).unwrap()
+}
+
+/// The declarations of a header: its text after the `use` lines.
+fn declarations(s: &Skeleton) -> String {
+    let header = &s.modules[0].header;
+    let from = header.find("#[derive").unwrap_or(header.len());
+    header[from..].trim_end().to_string()
+}
+
+/// Review of PR #122: a declaration that needs another waited in a list,
+/// but a type written out inside another one still went down the stack,
+/// a level per type: an interface in an intersection or a union is not
+/// declared, its fields are written into an unnamed struct or enum, and
+/// those fields may hold the next interface the same way. `interface
+/// E<i> { f: E<i+1> & { x: number } }` through `suggest`, on the main
+/// thread's 8 MiB: the rules before the issue ended for 800 interfaces;
+/// after its first fix, where a level took twice the stack, they ended
+/// for 430 and ran out of stack at 460. Now every type inside a type is
+/// a step of the same list.
+///
+/// On a stack of 512 KiB, a sixteenth of the main thread's: that chain
+/// and the same through a union, 120 interfaces each (needed more than
+/// 1 MiB), and one type as deep as the reader of the intermediate
+/// representation takes, 128 levels of JSON: 119 arrays, map values or
+/// function returns and 59 tuples (needed more than 512 KiB) and 39
+/// unnamed objects. What is left on the stack per level is going through
+/// one type as it was read (printing it, for one), under 256 KiB for
+/// all of these.
+#[test]
+fn types_written_out_inside_each_other_stay_off_the_stack() {
+    let number = || serde_json::json!({"kind": "number"});
+    let deep = |levels: usize, wrap: &dyn Fn(serde_json::Value) -> serde_json::Value| {
+        let mut ty = number();
+        for _ in 0..levels {
+            ty = wrap(ty);
+        }
+        ir_program(
+            "typescript",
+            "a.ts",
+            vec![ir_interface("Deep", 1, vec![ir_field("v", ty)])],
+        )
+    };
+    let chain = |n: usize, union: bool| {
+        let mut items = Vec::new();
+        for i in 0..n - 1 {
+            let next = ir_named("a.ts", &format!("E{}", i + 1));
+            items.push(if union {
+                let end = ir_object(vec![ir_field("kind", ir_literal("end"))]);
+                let ty = serde_json::json!({"kind": "union", "types": [end, next]});
+                let kind = ir_field("kind", ir_literal(&format!("k{i}")));
+                ir_interface(&format!("E{i}"), i + 1, vec![kind, ir_field("next", ty)])
+            } else {
+                let x = ir_object(vec![ir_field("x", number())]);
+                let ty = serde_json::json!({"kind": "intersection", "types": [next, x]});
+                ir_interface(&format!("E{i}"), i + 1, vec![ir_field("f", ty)])
+            });
+        }
+        let mut last = vec![ir_field("v", number())];
+        if union {
+            last.insert(0, ir_field("kind", ir_literal(&format!("k{}", n - 1))));
+        }
+        items.push(ir_interface(&format!("E{}", n - 1), n, last));
+        ir_program("typescript", "a.ts", items)
+    };
+    let programs = [
+        ("intersections", chain(120, false)),
+        ("unions", chain(120, true)),
+        (
+            "arrays",
+            deep(
+                119,
+                &|ty| serde_json::json!({"kind": "array", "element": ty}),
+            ),
+        ),
+        (
+            "map values",
+            deep(
+                119,
+                &|ty| serde_json::json!({"kind": "map", "key": {"kind": "string"}, "value": ty}),
+            ),
+        ),
+        (
+            "function returns",
+            deep(
+                119,
+                &|ty| serde_json::json!({"kind": "function", "params": [], "returns": ty}),
+            ),
+        ),
+        (
+            "tuples",
+            deep(
+                59,
+                &|ty| serde_json::json!({"kind": "tuple", "elements": [ty, {"kind": "number"}]}),
+            ),
+        ),
+        (
+            "objects",
+            deep(39, &|ty| ir_object(vec![ir_field("a", ty)])),
+        ),
+    ];
+    let skeletons: Vec<Skeleton> = on_a_stack_of(512, || {
+        programs
+            .iter()
+            .map(|(_, program)| generate(program, "demo"))
+            .collect()
+    });
+    let count = |s: &Skeleton, what: &str| s.modules[0].header.matches(what).count();
+    for ((name, _), s) in programs.iter().zip(&skeletons) {
+        assert!(s.notes.is_empty(), "{name}: {}", s.notes[0]);
+    }
+    // E<i> writes out the 119 - i interfaces after it, each under a name
+    // one letter longer: 120 * 119 / 2 unnamed structs and the 120.
+    assert_eq!(count(&skeletons[0], "pub struct "), 120 * 119 / 2 + 120);
+    let longest = format!(
+        "pub struct E0{}F {{\n    pub v: f64,\n    pub x: f64,\n}}",
+        "Ff".repeat(59)
+    );
+    assert!(skeletons[0].modules[0].header.contains(&longest));
+    assert_eq!(count(&skeletons[1], "pub enum "), 120 * 119 / 2);
+    assert_eq!(count(&skeletons[1], "pub struct "), 120);
+    let field = |s: &Skeleton| {
+        let header = &s.modules[0].header;
+        let from = header.find("    pub v: ").expect("the field");
+        header[from..].lines().next().unwrap().to_string()
+    };
+    assert_eq!(
+        field(&skeletons[2]),
+        format!("    pub v: {}f64{},", "Vec<".repeat(119), ">".repeat(119))
+    );
+    assert_eq!(
+        field(&skeletons[3]),
+        format!(
+            "    pub v: {}f64{},",
+            "IndexMap<String, ".repeat(119),
+            ">".repeat(119)
+        )
+    );
+    assert_eq!(
+        field(&skeletons[4]),
+        format!(
+            "    pub v: {}f64{},",
+            "Rc<dyn Fn() -> ".repeat(119),
+            ">".repeat(119)
+        )
+    );
+    assert_eq!(
+        field(&skeletons[5]),
+        format!("    pub v: {}f64{},", "(".repeat(59), ", f64)".repeat(59))
+    );
+    assert_eq!(count(&skeletons[6], "pub struct "), 40);
+}
+
+/// Issue #137: `E<i>` holding `E<i+1>` in two fields, each time written out,
+/// doubles the unnamed structs with every interface. The structs written
+/// stay within the limit however long the chain is, and what is past it is
+/// refused with the reason; a chain within it is written as before.
+#[test]
+fn unnamed_types_that_double_stop_at_the_limit() {
+    let number = || serde_json::json!({"kind": "number"});
+    let doubling = |n: usize| {
+        let mut items: Vec<_> = (0..n)
+            .map(|i| {
+                let held = |field: &str, own: &str| {
+                    let next = ir_named("a.ts", &format!("E{}", i + 1));
+                    let own = ir_object(vec![ir_field(own, number())]);
+                    let ty = serde_json::json!({"kind": "intersection", "types": [next, own]});
+                    ir_field(field, ty)
+                };
+                ir_interface(
+                    &format!("E{i}"),
+                    i + 1,
+                    vec![held("a", "x"), held("b", "y")],
+                )
+            })
+            .collect();
+        items.push(ir_interface(
+            &format!("E{n}"),
+            n + 1,
+            vec![ir_field("v", number())],
+        ));
+        generate(&ir_program("typescript", "a.ts", items), "demo")
+    };
+    let structs = |s: &Skeleton| s.modules[0].header.matches("pub struct ").count();
+    // E<i> writes out 2 + 4 + .. + 2^(6 - i) structs, and the 7 interfaces.
+    let short = doubling(6);
+    let unnamed: usize = (1..=6).map(|k| (1 << (k + 1)) - 2).sum();
+    assert_eq!(structs(&short), unnamed + 7);
+    assert_eq!(short.notes, Vec::<String>::new());
+    // 40 interfaces would be 2^41 structs.
+    let long = doubling(40);
+    assert!(
+        long.modules[0].header.len() < 4 * super::types::UNNAMED_BYTES,
+        "{}",
+        long.modules[0].header.len()
+    );
+    assert!(
+        long.notes
+            .iter()
+            .any(|n| n.starts_with("a.ts: E0: ") && n.contains("이름 없는 타입이 너무 많습니다")),
+        "{:?}",
+        long.notes.first()
+    );
+}
+
+/// Issue #137: the unnamed types of a program may take `UNNAMED_BYTES` of
+/// makeup and name together, and not one byte more.
+#[test]
+fn the_unnamed_types_of_a_program_have_a_limit() {
+    let refused = |extra: usize| {
+        // `struct:a.ts:a:<name>:Number` is what the one unnamed struct
+        // is made of, and `HoldV` where its name comes from.
+        let around = "struct:a.ts:a:".len() + ":Number".len() + "HoldV".len();
+        let name = "x".repeat(super::types::UNNAMED_BYTES - around + extra);
+        let ty = ir_object(vec![ir_field(&name, serde_json::json!({"kind": "number"}))]);
+        let items = vec![ir_interface("Hold", 1, vec![ir_field("v", ty)])];
+        let s = generate(&ir_program("typescript", "a.ts", items), "demo");
+        let declared = s.modules[0].header.contains("pub struct HoldV {");
+        assert_eq!(declared, s.notes.is_empty());
+        !declared
+    };
+    assert!(!refused(0));
+    assert!(refused(1));
+}
+
+/// Issue #137: `type A0 = B0 & C0; type B0 = A1 & { .. }; type C0 = A1 & ..`
+/// reads A1 twice, A2 four times and so on: the parts one intersection
+/// reads have a limit, held at both sides of it here.
+#[test]
+fn an_intersection_reads_a_limited_number_of_parts() {
+    let object =
+        |name: &str| ir_object(vec![ir_field(name, serde_json::json!({"kind": "number"}))]);
+    let all_of =
+        |types: Vec<serde_json::Value>| serde_json::json!({"kind": "intersection", "types": types});
+    // The intersection is a part itself.
+    let wide = |parts: usize| {
+        let ty = all_of((1..parts).map(|_| object("x")).collect());
+        generate(
+            &ir_program("typescript", "a.ts", vec![ir_alias("Wide", 1, ty)]),
+            "demo",
+        )
+    };
+    let most = super::types::INTERSECTION_PARTS;
+    let within = wide(most);
+    assert!(within.notes.is_empty(), "{:?}", within.notes);
+    assert!(
+        within.modules[0]
+            .header
+            .contains("pub struct Wide {\n    pub x: f64,\n}")
+    );
+    let past = wide(most + 1);
+    assert!(!past.modules[0].header.contains("pub struct Wide"));
+    let reason = "교차 타입 하나가 읽는 타입이 너무 많습니다";
+    assert!(past.notes[0].contains(reason), "{:?}", past.notes);
+
+    let mut items = Vec::new();
+    for i in 0..40 {
+        let next = || ir_named("a.ts", &format!("A{}", i + 1));
+        let here = |name: &str| ir_named("a.ts", &format!("{name}{i}"));
+        items.push(ir_alias(
+            &format!("A{i}"),
+            3 * i + 1,
+            all_of(vec![here("B"), here("C")]),
+        ));
+        items.push(ir_alias(
+            &format!("B{i}"),
+            3 * i + 2,
+            all_of(vec![next(), object("b")]),
+        ));
+        items.push(ir_alias(
+            &format!("C{i}"),
+            3 * i + 3,
+            all_of(vec![next(), object("c")]),
+        ));
+    }
+    items.push(ir_alias("A40", 121, object("v")));
+    let s = generate(&ir_program("typescript", "a.ts", items), "demo");
+    let header = &s.modules[0].header;
+    assert!(
+        header.contains("pub struct A35 {\n    pub b: f64,\n    pub v: f64,\n    pub c: f64,\n}")
+    );
+    assert!(!header.contains("pub struct A0 {"));
+    assert!(
+        s.notes
+            .iter()
+            .any(|n| n.starts_with("a.ts: A0: ") && n.contains(reason)),
+        "{:?}",
+        s.notes.first()
+    );
+}
+
+/// Issue #137: `auto()` after the largest `i64` is one no `i64` holds. The
+/// enum keeps its members and has no `value()`, as with any value the rules
+/// cannot tell; one below the largest it is the largest.
+#[test]
+fn auto_past_the_largest_integer_is_a_value_not_known() {
+    let big = |first: i64| {
+        let member = |name: &str, value: serde_json::Value, source: String| serde_json::json!({"name": name, "value": value, "source": source});
+        let item = serde_json::json!({"item": "enum", "name": "Big", "exported": true, "base": "Enum",
+            "members": [
+                member("A", first.into(), first.to_string()),
+                member("B", serde_json::Value::Null, "auto()".to_string()),
+            ],
+            "snippet": ir_snippet(1)});
+        let s = generate(&ir_program("python", "a.py", vec![item]), "demo");
+        s.modules[0].header.clone()
+    };
+    let last = big(i64::MAX - 1);
+    assert!(
+        last.contains("            Big::B => 9223372036854775807,"),
+        "{last}"
+    );
+    let past = big(i64::MAX);
+    assert!(past.contains("pub enum Big {"), "{past}");
+    assert!(!past.contains("fn value("), "{past}");
+}
+
+/// Review of PR #122, the failure issue #91 names (the process aborted
+/// with a stack overflow instead of stopping with a reason): an unnamed
+/// type that holds itself. `children: (TreeNode & { index: number })[]`
+/// is an unnamed struct of TreeNode's fields and `index`, and one of
+/// those fields is `children`: the same unnamed struct once more, under a
+/// longer name, without end. The same for a union that holds the
+/// interface it is a field of. Now the declaration stops at the second
+/// one and says which unnamed type it is.
+#[test]
+fn an_unnamed_type_that_holds_itself_stops_with_the_reason() {
+    let number = || serde_json::json!({"kind": "number"});
+    let string = || serde_json::json!({"kind": "string"});
+    let with_index = |name: &str| {
+        let index = ir_object(vec![ir_field("index", number())]);
+        let both =
+            serde_json::json!({"kind": "intersection", "types": [ir_named("a.ts", name), index]});
+        serde_json::json!({"kind": "array", "element": both})
+    };
+    let tree = ir_program(
+        "typescript",
+        "a.ts",
+        vec![ir_interface(
+            "TreeNode",
+            1,
+            vec![
+                ir_field("name", string()),
+                ir_field("children", with_index("TreeNode")),
+            ],
+        )],
+    );
+    let s = generate(&tree, "demo");
+    assert_eq!(
+        s.notes,
+        [
+            "a.ts: TreeNode: 필드 children: 필드 children: 자기 자신을 담는 이름 없는 객체 타입 TreeNodeChildrenItem"
+        ]
+    );
+    assert_eq!(declarations(&s), "");
+
+    let or_end = |name: &str| {
+        let end = ir_object(vec![ir_field("kind", ir_literal("end"))]);
+        serde_json::json!({"kind": "union", "types": [end, ir_named("a.ts", name)]})
+    };
+    let step = ir_program(
+        "typescript",
+        "a.ts",
+        vec![ir_interface(
+            "Step",
+            1,
+            vec![
+                ir_field("kind", ir_literal("step")),
+                ir_field("value", number()),
+                ir_field("next", or_end("Step")),
+            ],
+        )],
+    );
+    let s = generate(&step, "demo");
+    assert_eq!(
+        s.notes,
+        ["a.ts: Step: 필드 next: 필드 next: 자기 자신을 담는 이름 없는 유니언 StepNext"]
+    );
+    assert_eq!(declarations(&s), "");
+
+    // Not through a declaration at all: the type of a parameter. `Pair`
+    // is declared; the function is left to the model, with the reason.
+    let pair = ir_program(
+        "typescript",
+        "a.ts",
+        vec![
+            ir_interface("Pair", 1, vec![ir_field("other", with_index("Pair"))]),
+            ir_function("walk", 2, with_index("Pair")),
+        ],
+    );
+    let s = generate(&pair, "demo");
+    assert_eq!(
+        s.notes,
+        [
+            "a.ts: Pair: 필드 other: 필드 other: 자기 자신을 담는 이름 없는 객체 타입 PairOtherItem",
+            "a.ts: walk의 시그니처를 규칙으로 정하지 못해 모델이 함수 전체를 씁니다: 매개변수 a: 필드 other: 자기 자신을 담는 이름 없는 객체 타입 WalkAItem",
+        ]
+    );
+}
+
+/// The shapes next to the ones above that do end, each with what the
+/// rules wrote for it before issue #91 (this test passes on that code):
+/// the unnamed type holds another interface that holds the first; the
+/// unnamed type is given a name; the same unnamed type is met again
+/// inside a declaration begun in between, which by then has a name to
+/// close on; and it is met again next to itself, not inside itself.
+#[test]
+fn unnamed_types_that_come_back_to_a_declared_type_are_written_once() {
+    let number = || serde_json::json!({"kind": "number"});
+    let string = || serde_json::json!({"kind": "string"});
+    let array = |ty: serde_json::Value| serde_json::json!({"kind": "array", "element": ty});
+    let with_index = |name: &str| {
+        let index = ir_object(vec![ir_field("index", number())]);
+        serde_json::json!({"kind": "intersection", "types": [ir_named("a.ts", name), index]})
+    };
+    let derive = "#[derive(Debug, Clone, PartialEq, serde::Serialize)]";
+
+    let through_leaf = ir_program(
+        "typescript",
+        "a.ts",
+        vec![
+            ir_interface(
+                "TreeNode",
+                1,
+                vec![
+                    ir_field("name", string()),
+                    ir_field("children", array(with_index("Leaf"))),
+                ],
+            ),
+            ir_interface(
+                "Leaf",
+                2,
+                vec![
+                    ir_field("name", string()),
+                    ir_field("children", array(ir_named("a.ts", "TreeNode"))),
+                ],
+            ),
+        ],
+    );
+    let s = generate(&through_leaf, "demo");
+    assert_eq!(s.notes, [] as [&str; 0]);
+    assert_eq!(
+        declarations(&s),
+        format!(
+            "{derive}\npub struct TreeNodeChildrenItem {{\n    pub name: String,\n    pub children: Vec<TreeNode>,\n    pub index: f64,\n}}\n\n\
+             {derive}\npub struct TreeNode {{\n    pub name: String,\n    pub children: Vec<TreeNodeChildrenItem>,\n}}\n\n\
+             {derive}\npub struct Leaf {{\n    pub name: String,\n    pub children: Vec<TreeNode>,\n}}"
+        )
+    );
+
+    let given_a_name = ir_program(
+        "typescript",
+        "a.ts",
+        vec![
+            ir_interface(
+                "TreeNode",
+                1,
+                vec![
+                    ir_field("name", string()),
+                    ir_field("children", array(ir_named("a.ts", "Child"))),
+                ],
+            ),
+            ir_alias("Child", 2, with_index("TreeNode")),
+        ],
+    );
+    let s = generate(&given_a_name, "demo");
+    assert_eq!(s.notes, [] as [&str; 0]);
+    assert_eq!(
+        declarations(&s),
+        format!(
+            "{derive}\npub struct Child {{\n    pub name: String,\n    pub children: Vec<Child>,\n    pub index: f64,\n}}\n\n\
+             {derive}\npub struct TreeNode {{\n    pub name: String,\n    pub children: Vec<Child>,\n}}"
+        )
+    );
+
+    let end_or = |name: &str| {
+        let end = ir_object(vec![ir_field("kind", ir_literal("end"))]);
+        serde_json::json!({"kind": "union", "types": [end, ir_named("a.ts", name)]})
+    };
+    let through_last = ir_program(
+        "typescript",
+        "a.ts",
+        vec![
+            ir_interface(
+                "Step",
+                1,
+                vec![
+                    ir_field("kind", ir_literal("step")),
+                    ir_field("value", number()),
+                    ir_field("next", end_or("Last")),
+                ],
+            ),
+            ir_interface(
+                "Last",
+                2,
+                vec![
+                    ir_field("kind", ir_literal("last")),
+                    ir_field("back", array(ir_named("a.ts", "Step"))),
+                ],
+            ),
+        ],
+    );
+    let s = generate(&through_last, "demo");
+    assert_eq!(s.notes, [] as [&str; 0]);
+    assert_eq!(
+        declarations(&s),
+        format!(
+            "{derive}\n#[serde(tag = \"kind\")]\npub enum StepNext {{\n    #[serde(rename = \"end\")]\n    End,\n    #[serde(rename = \"last\")]\n    Last {{\n        back: Vec<Step>,\n    }},\n}}\n\n\
+             impl StepNext {{\n    /// `.kind` of the TypeScript value.\n    pub fn kind(&self) -> &'static str {{\n        match self {{\n            StepNext::End {{ .. }} => \"end\",\n            StepNext::Last {{ .. }} => \"last\",\n        }}\n    }}\n}}\n\n\
+             {derive}\npub struct Step {{\n    pub kind: String,\n    pub value: f64,\n    pub next: StepNext,\n}}\n\n\
+             {derive}\npub struct Last {{\n    pub kind: String,\n    pub back: Vec<Step>,\n}}"
+        )
+    );
+
+    // `{ a: X }` twice, the second inside the declaration of X that the
+    // first one began: two structs.
+    let holds_x = || ir_object(vec![ir_field("a", ir_named("a.ts", "X"))]);
+    let in_between = ir_program(
+        "typescript",
+        "a.ts",
+        vec![
+            ir_interface("First", 1, vec![ir_field("k", holds_x())]),
+            ir_interface("X", 2, vec![ir_field("f", holds_x())]),
+        ],
+    );
+    let s = generate(&in_between, "demo");
+    assert_eq!(s.notes, [] as [&str; 0]);
+    assert_eq!(
+        declarations(&s),
+        format!(
+            "{derive}\npub struct Xf {{\n    pub a: X,\n}}\n\n\
+             {derive}\npub struct X {{\n    pub f: Xf,\n}}\n\n\
+             {derive}\npub struct FirstK {{\n    pub a: X,\n}}\n\n\
+             {derive}\npub struct First {{\n    pub k: FirstK,\n}}"
+        )
+    );
+
+    // The same unnamed type three times in one declaration, each next to
+    // the others and none inside itself: a struct for each place.
+    let k = || ir_object(vec![ir_field("k", number())]);
+    let side_by_side = ir_program(
+        "typescript",
+        "a.ts",
+        vec![ir_interface(
+            "X",
+            1,
+            vec![
+                ir_field("a", array(k())),
+                ir_field("b", array(k())),
+                ir_field("c", k()),
+            ],
+        )],
+    );
+    let s = generate(&side_by_side, "demo");
+    assert_eq!(s.notes, [] as [&str; 0]);
+    assert_eq!(
+        declarations(&s),
+        format!(
+            "{derive}\npub struct XaItem {{\n    pub k: f64,\n}}\n\n\
+             {derive}\npub struct XbItem {{\n    pub k: f64,\n}}\n\n\
+             {derive}\npub struct Xc {{\n    pub k: f64,\n}}\n\n\
+             {derive}\npub struct X {{\n    pub a: Vec<XaItem>,\n    pub b: Vec<XbItem>,\n    pub c: Xc,\n}}"
+        )
+    );
+}
+
+/// Review of PR #122: where the rules before it ended on an unnamed type
+/// that holds itself. They went around such a type until the stack ran
+/// out, unless a round stopped on something else, and one thing stops a
+/// later round that did not stop the first: a struct written earlier
+/// under the name a field of the type gets, while a declaration that the
+/// struct holds was still being read, and that declaration refused
+/// since. Here the refused declaration wrote the struct itself (another
+/// declaration that names it can have, too). `TChildren` is refused for
+/// its `bigint` field after its field `itemQ` was written out as the
+/// struct `TChildrenItemQ`, which stays in the header and is found by
+/// its name from then on. `T` holds itself through the unnamed element of
+/// `children`, `TChildrenItem`, whose field `q` gets that very name. The
+/// earlier rules took the struct left behind for `q`, went into the
+/// element again and read `q` anew under a longer name, where
+/// `TChildren`, refused by then, stopped them. Now the element is
+/// refused the first time it meets itself.
+///
+/// `T` is refused either way. What differs is pinned here, each with
+/// what the earlier rules wrote (main a922264; the first fix of the
+/// issue wrote the same): the reason in `T`'s note; what the further
+/// round wrote before it stopped; the names it took; and, with a second
+/// struct of `TChildren`'s under the right name, whether a later
+/// declaration is refused, which takes that struct by its name on one
+/// side only.
+///
+/// What the rules give now is what they give when the way back is cut:
+/// the type stops where it meets itself as it stops at a field the rules
+/// cannot move, and what it wrote and named until then stays. Every
+/// program here is run a second time with `T`'s own part of the
+/// intersection written out and `bigint` where the type meets itself
+/// again. In these programs that is the whole type of the field that
+/// leads back; [`the_way_back_is_cut_where_a_type_meets_itself_again`]
+/// has a field that holds more.
+#[test]
+fn a_type_that_holds_itself_stops_before_a_struct_left_behind_carries_it_on() {
+    let number = || serde_json::json!({"kind": "number"});
+    let bigint = || serde_json::json!({"kind": "bigint"});
+    let named = |name: &str| ir_named("a.ts", name);
+    // `{ k: TChildren }`: written out while `TChildren` is being
+    // declared, refused once `TChildren` is.
+    let holds_refused = || ir_object(vec![ir_field("k", named("TChildren"))]);
+    // `interface TChildren { <each field>: { k: TChildren }; b: bigint }`
+    let refused = |fields: &[&str]| {
+        let mut all: Vec<serde_json::Value> = fields
+            .iter()
+            .map(|name| ir_field(name, holds_refused()))
+            .collect();
+        all.push(ir_field("b", bigint()));
+        ir_interface("TChildren", 1, all)
+    };
+    // `interface T { children: (<object> & <back>)[] }`
+    let children_of = |object: serde_json::Value, back: serde_json::Value| {
+        let element = serde_json::json!({"kind": "intersection", "types": [object, back]});
+        let children = serde_json::json!({"kind": "array", "element": element});
+        ir_interface("T", 2, vec![ir_field("children", children)])
+    };
+    // `interface TChildrenItemChildren { item: <type> }`, declared last.
+    let later = |ty: serde_json::Value| {
+        ir_interface("TChildrenItemChildren", 3, vec![ir_field("item", ty)])
+    };
+    let q = || ir_object(vec![ir_field("q", holds_refused())]);
+    let derive = "#[derive(Debug, Clone, PartialEq, serde::Serialize)]";
+    let object = |name: &str, field: &str, ty: &str| {
+        format!("{derive}\npub struct {name} {{\n    pub {field}: {ty},\n}}")
+    };
+    let holds_itself =
+        "a.ts: T: 필드 children: 필드 children: 자기 자신을 담는 이름 없는 객체 타입 TChildrenItem";
+    let cut = "a.ts: T: 필드 children: 필드 children: bigint";
+    let refused_note = "a.ts: TChildren: 필드 b: bigint";
+    let later_note = "a.ts: TChildrenItemChildren: 필드 item: 필드 q: 필드 k: 필드 b: bigint";
+
+    // `TChildren` with `fields`, `T` with `object`, then `after`: the
+    // notes after `T`'s and the declarations, which are the same with
+    // `T` holding itself and with its way back cut.
+    let check = |fields: &[&str],
+                 object: serde_json::Value,
+                 after: Option<serde_json::Value>,
+                 notes: &[&str],
+                 declared: &str| {
+        let back = ir_object(vec![ir_field("children", bigint())]);
+        for (holder, reason) in [
+            (children_of(object.clone(), named("T")), holds_itself),
+            (children_of(object.clone(), back), cut),
+        ] {
+            let mut items = vec![refused(fields), holder];
+            items.extend(after.clone());
+            let s = generate(&ir_program("typescript", "a.ts", items), "demo");
+            let mut expected = vec![reason];
+            expected.extend(notes);
+            assert_eq!(s.notes, expected);
+            assert_eq!(declarations(&s), declared, "{reason}");
+        }
+    };
+
+    // The reason. Earlier: "a.ts: T: 필드 children: 필드 children: 필드 q:
+    // 필드 k: 필드 b: bigint", the reason of `TChildren`, met on the
+    // further round.
+    check(
+        &["itemQ"],
+        q(),
+        None,
+        &[refused_note],
+        &object("TChildrenItemQ", "k", "TChildren"),
+    );
+
+    // What the further round wrote. `p` is read before `q`, and the
+    // earlier rules left a third struct with the field of `p`,
+    // `TChildrenItemChildrenItemP`.
+    let p = ir_object(vec![ir_field("z", number())]);
+    let p_and_q = ir_object(vec![ir_field("p", p), ir_field("q", holds_refused())]);
+    let declared = [
+        object("TChildrenItemQ", "k", "TChildren"),
+        object("TChildrenItemP", "z", "f64"),
+    ];
+    check(
+        &["itemQ"],
+        p_and_q,
+        None,
+        &[refused_note],
+        &declared.join("\n\n"),
+    );
+
+    // The names it took. The element of the further round was
+    // `TChildrenItemChildrenItem`, so the earlier rules called the
+    // unnamed type of the later declaration `TChildrenItemChildrenItem2`.
+    let w = ir_object(vec![ir_field("w", number())]);
+    let declared = [
+        object("TChildrenItemQ", "k", "TChildren"),
+        object("TChildrenItemChildrenItem", "w", "f64"),
+        object("TChildrenItemChildren", "item", "TChildrenItemChildrenItem"),
+    ];
+    check(
+        &["itemQ"],
+        q(),
+        Some(later(w)),
+        &[refused_note],
+        &declared.join("\n\n"),
+    );
+
+    // Whether a later declaration is refused. Its field `item` is `{ q:
+    // { k: TChildren } }`, and `q` is written only from a struct that
+    // `TChildren` left under the name `q` gets there. `TChildren` left
+    // `TChildrenItemChildrenItemQ`: the later declaration is written,
+    // and so it is without `T` in the program. The earlier rules refused
+    // it with `T` (the reason of `later_note`): to them the unnamed type
+    // was `TChildrenItemChildrenItem2`, and nothing was left for its `q`.
+    let fields = ["itemQ", "itemChildrenItemQ"];
+    let written = [
+        object("TChildrenItemQ", "k", "TChildren"),
+        object("TChildrenItemChildrenItemQ", "k", "TChildren"),
+        object(
+            "TChildrenItemChildrenItem",
+            "q",
+            "TChildrenItemChildrenItemQ",
+        ),
+        object("TChildrenItemChildren", "item", "TChildrenItemChildrenItem"),
+    ]
+    .join("\n\n");
+    check(&fields, q(), Some(later(q())), &[refused_note], &written);
+    let without = ir_program("typescript", "a.ts", vec![refused(&fields), later(q())]);
+    let s = generate(&without, "demo");
+    assert_eq!(s.notes, [refused_note]);
+    assert_eq!(declarations(&s), written);
+
+    // The other way round. `TChildren` left `TChildrenItemChildrenItem2Q`
+    // instead: the later declaration is refused, and so it is without
+    // `T`. The earlier rules wrote it with `T`, as `pub item:
+    // TChildrenItemChildrenItem2`.
+    let fields = ["itemQ", "itemChildrenItem2Q"];
+    let left = [
+        object("TChildrenItemQ", "k", "TChildren"),
+        object("TChildrenItemChildrenItem2Q", "k", "TChildren"),
+    ]
+    .join("\n\n");
+    check(
+        &fields,
+        q(),
+        Some(later(q())),
+        &[refused_note, later_note],
+        &left,
+    );
+    let without = ir_program("typescript", "a.ts", vec![refused(&fields), later(q())]);
+    let s = generate(&without, "demo");
+    assert_eq!(s.notes, [refused_note, later_note]);
+    assert_eq!(declarations(&s), left);
+}
+
+/// Review of PR #122: what the rules say of a later declaration with a
+/// type that holds itself in the program is not always what they say
+/// without it. Before the unnamed element of `Ab`'s field, `AbCdEfItem`,
+/// meets itself, it has written the struct of its field `p`,
+/// `AbCdEfItemP`. That struct and its name stay when `Ab` is refused, as
+/// what a refused declaration wrote always has (before the issue too).
+/// The unnamed type of `AbCd`'s first field gets the same name, so it is
+/// `AbCdEfItemP2`, and its field `q` takes, by name, the struct that the
+/// refused `AbCdEf` left as `AbCdEfItemP2Q`: `AbCd` is written with `Ab`
+/// in the program and refused without it.
+///
+/// The earlier rules refused `AbCd` with `Ab` as well, for its second
+/// field: a further round of theirs had taken the name
+/// `AbCdEfItemCdEfItem`. And again the rules give what they give with
+/// the way back cut.
+#[test]
+fn a_type_that_holds_itself_leaves_what_it_wrote_before_it_met_itself() {
+    let number = || serde_json::json!({"kind": "number"});
+    let bigint = || serde_json::json!({"kind": "bigint"});
+    let named = |name: &str| ir_named("a.ts", name);
+    // `{ k: AbCdEf }`, and `{ q: { k: AbCdEf } }`.
+    let held = || ir_object(vec![ir_field("k", named("AbCdEf"))]);
+    let q = || ir_object(vec![ir_field("q", held())]);
+    // `interface AbCdEf { itemQ; itemP2Q; itemCdEfItemQ: { k: AbCdEf }; b: bigint }`
+    let left_behind = || {
+        let mut fields: Vec<serde_json::Value> = ["itemQ", "itemP2Q", "itemCdEfItemQ"]
+            .iter()
+            .map(|name| ir_field(name, held()))
+            .collect();
+        fields.push(ir_field("b", bigint()));
+        ir_interface("AbCdEf", 1, fields)
+    };
+    // `interface Ab { cdEf: ({ p: { z: number }; q: { k: AbCdEf } } & <back>)[] }`
+    let itself = |back: serde_json::Value| {
+        let p = ir_object(vec![ir_field("z", number())]);
+        let own = ir_object(vec![ir_field("p", p), ir_field("q", held())]);
+        let element = serde_json::json!({"kind": "intersection", "types": [own, back]});
+        let cd_ef = serde_json::json!({"kind": "array", "element": element});
+        ir_interface("Ab", 2, vec![ir_field("cdEf", cd_ef)])
+    };
+    // `interface AbCd { efItemP: { q: .. }; efItemCdEfItem: { q: .. } }`
+    let later = || {
+        let fields = vec![ir_field("efItemP", q()), ir_field("efItemCdEfItem", q())];
+        ir_interface("AbCd", 3, fields)
+    };
+    let derive = "#[derive(Debug, Clone, PartialEq, serde::Serialize)]";
+    let object = |name: &str, field: &str, ty: &str| {
+        format!("{derive}\npub struct {name} {{\n    pub {field}: {ty},\n}}")
+    };
+    let left = [
+        object("AbCdEfItemQ", "k", "AbCdEf"),
+        object("AbCdEfItemP2Q", "k", "AbCdEf"),
+        object("AbCdEfItemCdEfItemQ", "k", "AbCdEf"),
+    ]
+    .join("\n\n");
+    let written = [
+        left.clone(),
+        object("AbCdEfItemP", "z", "f64"),
+        object("AbCdEfItemP2", "q", "AbCdEfItemP2Q"),
+        object("AbCdEfItemCdEfItem", "q", "AbCdEfItemCdEfItemQ"),
+        format!(
+            "{derive}\npub struct AbCd {{\n    #[serde(rename = \"efItemP\")]\n    \
+             pub ef_item_p: AbCdEfItemP2,\n    #[serde(rename = \"efItemCdEfItem\")]\n    \
+             pub ef_item_cd_ef_item: AbCdEfItemCdEfItem,\n}}"
+        ),
+    ]
+    .join("\n\n");
+    let refused_note = "a.ts: AbCdEf: 필드 b: bigint";
+
+    // With `Ab`: `AbCd` is written. Earlier: "a.ts: AbCd: 필드
+    // efItemCdEfItem: 필드 q: 필드 k: 필드 b: bigint".
+    let with = vec![left_behind(), itself(named("Ab")), later()];
+    let s = generate(&ir_program("typescript", "a.ts", with), "demo");
+    assert_eq!(
+        s.notes,
+        [
+            "a.ts: Ab: 필드 cdEf: 필드 cdEf: 자기 자신을 담는 이름 없는 객체 타입 AbCdEfItem",
+            refused_note,
+        ]
+    );
+    assert_eq!(declarations(&s), written);
+
+    // Without `Ab`: `AbCd` is refused (and was), for its first field.
+    let without = vec![left_behind(), later()];
+    let s = generate(&ir_program("typescript", "a.ts", without), "demo");
+    assert_eq!(
+        s.notes,
+        [
+            "a.ts: AbCd: 필드 efItemP: 필드 q: 필드 k: 필드 b: bigint",
+            refused_note,
+        ]
+    );
+    assert_eq!(declarations(&s), left);
+
+    // With the way back cut: as with `Ab` holding itself.
+    let back = ir_object(vec![ir_field("cdEf", bigint())]);
+    let cut = vec![left_behind(), itself(back), later()];
+    let s = generate(&ir_program("typescript", "a.ts", cut), "demo");
+    assert_eq!(
+        s.notes,
+        ["a.ts: Ab: 필드 cdEf: 필드 cdEf: bigint", refused_note]
+    );
+    assert_eq!(declarations(&s), written);
+}
+
+/// Review of PR #122: an alias that names itself, straight or through
+/// other aliases (Python: `A: TypeAlias = "A"`), has no type at its end.
+/// The rules followed it until the stack ran out; now each alias on the
+/// way says so, and so does what uses one.
+#[test]
+fn an_alias_that_names_itself_stops_with_the_reason() {
+    let own = ir_program(
+        "python",
+        "a.py",
+        vec![
+            ir_alias("A", 1, ir_named("a.py", "A")),
+            ir_function("f", 2, ir_named("a.py", "A")),
+        ],
+    );
+    let s = generate(&own, "demo");
+    assert_eq!(
+        s.notes,
+        [
+            "a.py: A: 타입 A: 자기 자신을 가리키는 별칭 A",
+            "a.py: f의 시그니처를 규칙으로 정하지 못해 모델이 함수 전체를 씁니다: 매개변수 a: 타입 A: 자기 자신을 가리키는 별칭 A",
+        ]
+    );
+
+    // A circle of two, and a third alias that leads into it.
+    let pair = ir_program(
+        "python",
+        "a.py",
+        vec![
+            ir_alias("A", 1, ir_named("a.py", "B")),
+            ir_alias("B", 2, ir_named("a.py", "A")),
+            ir_alias("C", 3, ir_named("a.py", "A")),
+        ],
+    );
+    let s = generate(&pair, "demo");
+    assert_eq!(
+        s.notes,
+        [
+            "a.py: A: 타입 A: 자기 자신을 가리키는 별칭 B",
+            "a.py: B: 타입 B: 자기 자신을 가리키는 별칭 B",
+            "a.py: C: 타입 C: 자기 자신을 가리키는 별칭 B",
+        ]
+    );
+
+    // Through intersections: each alias is the other and a field more.
+    let and_field = |name: &str, field: &str| {
+        let more = ir_object(vec![ir_field(field, serde_json::json!({"kind": "number"}))]);
+        serde_json::json!({"kind": "intersection", "types": [ir_named("a.ts", name), more]})
+    };
+    let crossed = ir_program(
+        "typescript",
+        "a.ts",
+        vec![
+            ir_alias("A", 1, and_field("B", "x")),
+            ir_alias("B", 2, and_field("A", "y")),
+            ir_interface("Uses", 3, vec![ir_field("u", and_field("A", "z"))]),
+        ],
+    );
+    let s = generate(&crossed, "demo");
+    assert_eq!(
+        s.notes,
+        [
+            "a.ts: A: 타입 A: 자기 자신을 가리키는 별칭 B",
+            "a.ts: B: 타입 B: 자기 자신을 가리키는 별칭 A",
+            "a.ts: Uses: 필드 u: 자기 자신을 가리키는 별칭 A",
+        ]
+    );
+}
+
+/// The aliases next to the ones above that do end, with what the rules
+/// wrote for them before issue #91 (this test passes on that code): an
+/// alias of an alias of an object type, and an intersection that reaches
+/// the same alias twice.
+#[test]
+fn aliases_of_aliases_are_the_type_at_their_end() {
+    let number = || serde_json::json!({"kind": "number"});
+    let derive = "#[derive(Debug, Clone, PartialEq, serde::Serialize)]";
+    let and_field = |name: &str, field: &str| {
+        let more = ir_object(vec![ir_field(field, number())]);
+        serde_json::json!({"kind": "intersection", "types": [ir_named("a.ts", name), more]})
+    };
+    let program = ir_program(
+        "typescript",
+        "a.ts",
+        vec![
+            ir_alias("A", 1, ir_named("a.ts", "B")),
+            ir_alias("B", 2, ir_named("a.ts", "C")),
+            ir_alias(
+                "C",
+                3,
+                ir_object(vec![ir_field("v", number()), ir_field("w", number())]),
+            ),
+            ir_alias("Left", 4, and_field("A", "v")),
+            ir_alias("Right", 5, and_field("B", "r")),
+            ir_alias(
+                "Both",
+                6,
+                serde_json::json!({"kind": "intersection", "types": [ir_named("a.ts", "Left"), ir_named("a.ts", "Right")]}),
+            ),
+        ],
+    );
+    let s = generate(&program, "demo");
+    assert_eq!(s.notes, [] as [&str; 0]);
+    let object = |name: &str, fields: &[&str]| {
+        let fields: String = fields
+            .iter()
+            .map(|f| format!("    pub {f}: f64,\n"))
+            .collect();
+        format!("{derive}\npub struct {name} {{\n{fields}}}")
+    };
+    // A field of a later part takes the place of an earlier one of its
+    // name, at the end (`Left`); a part reached twice is read twice.
+    assert_eq!(
+        declarations(&s),
+        [
+            object("A", &["v", "w"]),
+            object("B", &["v", "w"]),
+            object("C", &["v", "w"]),
+            object("Left", &["w", "v"]),
+            object("Right", &["v", "w", "r"]),
+            object("Both", &["v", "w", "r"]),
+        ]
+        .join("\n\n")
+    );
+}
+
+/// A chain of `n` types in a Python file: `n - 1` aliases, each of the
+/// next (`A0` is `A1`), and a class at its end; and a function that
+/// takes `A0`.
+fn alias_chain(n: usize) -> Program {
+    let mut items: Vec<serde_json::Value> = (0..n - 1)
+        .map(|i| {
+            let next = ir_named("a.py", &format!("A{}", i + 1));
+            ir_alias(&format!("A{i}"), i + 1, next)
+        })
+        .collect();
+    items.push(serde_json::json!({
+        "item": "class", "name": format!("A{}", n - 1), "exported": true,
+        "type_params": [], "extends": null, "error_chain": [],
+        "fields": [{"name": "v", "ty": {"kind": "int"}, "optional": false,
+            "readonly": false, "is_static": false, "private": false,
+            "initializer": null}],
+        "constructor": null, "methods": [], "snippet": ir_snippet(n)
+    }));
+    items.push(ir_function("f", n + 1, ir_named("a.py", "A0")));
+    ir_program_unchecked("python", "a.py", items)
+}
+
+/// A chain of aliases, each of the next and the last of a class, is read
+/// from each alias to its end once. The rules followed the rest of the
+/// chain again for every alias on it, by a function calling itself per
+/// alias: 2000, 4000 and 8000 aliases took 1.1, 4.1 and 17 s through
+/// the program (twice the aliases, four times as long), 16000 ran out of
+/// stack, and before issue #91 so did 1000.
+///
+/// In time: a chain of 2000 takes less than 5 times as long as 16 chains
+/// of 125 ([`part_and_whole`]). Measured: 1.3 times (0.02 s and 0.03 s),
+/// and 17 to 20 times on the rules that followed the rest again (0.05 s
+/// and 0.9 to 1.2 s), so the limit is more than 3 times away from both.
+/// The sizes are what those rules could follow on this thread's 2 MiB:
+/// 4000 ran out of it.
+/// And off the stack: 32000 aliases on the same thread.
+#[test]
+fn a_long_chain_of_aliases_is_followed_once() {
+    let followed = |n: usize, s: &Skeleton| {
+        assert!(s.notes.is_empty(), "{n}: {}", s.notes[0]);
+        let header = &s.modules[0].header;
+        assert_eq!(header.matches("pub type A").count(), n - 1, "{n}");
+        let last = format!("pub type A{} = A{};", n - 2, n - 1);
+        assert!(header.contains(&last), "{n}");
+    };
+    let part = alias_chain(125);
+    assert_eq!(read_back(&part), part);
+    let ((part_took, small), (whole_took, large)) =
+        part_and_whole(&part, 16, &alias_chain(2000), 9);
+    followed(125, &small);
+    followed(2000, &large);
+    let times = format!("alias chain: 16 times 125 {part_took:.4}s, 2000 {whole_took:.4}s");
+    eprintln!("{times}");
+    assert!(whole_took < 5.0 * part_took, "{times}");
+    followed(32_000, &generate(&alias_chain(32_000), "demo"));
+}
+
+/// What a declaration does before and after it needs another one keeps
+/// its place (issue #91 changed how the rules wait, not the order; the
+/// crate outline in the prompts is these declarations in this order).
+/// `First` names its anonymous `own` type, then needs `Far` (another
+/// file) and `Later`, then names `tail`: `FirstOwn` is printed before
+/// `Later` and `FirstTail` after it. `Later` is declared while `First` is
+/// open, so it takes `First` for an ordinary struct; its function field
+/// leaves both without `Debug`. `Bad` stops at its `bigint` field before
+/// it reaches `Unused`, which is then declared in its own turn, after
+/// `Mid`.
+#[test]
+fn a_declaration_waiting_for_another_keeps_its_order() {
+    let named = |name: &str, file: &str| serde_json::json!({"kind": "named", "name": name, "file": file, "args": []});
+    let field = |name: &str, ty: serde_json::Value| serde_json::json!({"name": name, "ty": ty, "optional": false, "readonly": false});
+    let snippet = |line: usize| serde_json::json!({"span": {"line": line, "column": 1, "end_line": line}, "source": "..."});
+    let interface = |name: &str, line: usize, fields: Vec<serde_json::Value>| serde_json::json!({"item": "interface", "name": name, "exported": true, "type_params": [], "fields": fields, "snippet": snippet(line)});
+    let object =
+        |fields: Vec<serde_json::Value>| serde_json::json!({"kind": "object", "fields": fields});
+    let number = || serde_json::json!({"kind": "number"});
+    let program = serde_json::json!({
+        "schema_version": 2, "lang": "typescript", "frontend": "typescript 6.0.3",
+        "modules": [
+            {"file": "a.ts", "imports": [], "statements": [], "items": [
+                interface("First", 1, vec![
+                    field("own", object(vec![field("p", number())])),
+                    field("far", named("Far", "b.ts")),
+                    field("later", named("Later", "a.ts")),
+                    field("tail", object(vec![field("q", serde_json::json!({"kind": "string"}))])),
+                ]),
+                interface("Later", 2, vec![
+                    field("back", named("First", "a.ts")),
+                    field("f", serde_json::json!({"kind": "function", "params": [], "returns": {"kind": "number"}})),
+                ]),
+                {"item": "type_alias", "name": "Bad", "exported": true, "type_params": [],
+                 "ty": object(vec![field("k", serde_json::json!({"kind": "bigint"})), field("after", named("Unused", "a.ts"))]),
+                 "snippet": snippet(3)},
+                interface("Mid", 4, vec![field("v", number())]),
+                interface("Unused", 5, vec![field("v", number())]),
+            ]},
+            {"file": "b.ts", "imports": [], "statements": [], "items": [
+                interface("Far", 1, vec![field("back", named("Later", "a.ts"))]),
+            ]},
+        ],
+        "unsupported": []
+    });
+    let s = generate(&Program::from_json(&program.to_string()).unwrap(), "demo");
+    let header = |name: &str| {
+        s.modules
+            .iter()
+            .find(|m| m.name == name)
+            .unwrap()
+            .header
+            .clone()
+    };
+    let types = |header: &str| -> String {
+        header
+            .lines()
+            .filter(|l| {
+                l.starts_with("#[derive") || l.starts_with("pub ") || l.starts_with("    pub ")
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert_eq!(
+        types(&header("a")),
+        "#[derive(Debug, Clone, PartialEq, serde::Serialize)]\npub struct FirstOwn {\n    pub p: f64,\n\
+         #[derive(Clone)]\npub struct Later {\n    pub back: First,\n    pub f: Rc<dyn Fn() -> f64>,\n\
+         #[derive(Debug, Clone, PartialEq, serde::Serialize)]\npub struct FirstTail {\n    pub q: String,\n\
+         #[derive(Clone)]\npub struct First {\n    pub own: FirstOwn,\n    pub far: crate::b::Far,\n    pub later: Later,\n    pub tail: FirstTail,\n\
+         #[derive(Debug, Clone, PartialEq, serde::Serialize)]\npub struct Mid {\n    pub v: f64,\n\
+         #[derive(Debug, Clone, PartialEq, serde::Serialize)]\npub struct Unused {\n    pub v: f64,",
+        "{}",
+        header("a")
+    );
+    assert_eq!(
+        types(&header("b")),
+        "#[derive(Clone)]\npub struct Far {\n    pub back: crate::a::Later,",
+        "{}",
+        header("b")
+    );
+    assert_eq!(s.notes, ["a.ts: Bad: 필드 k: bigint"]);
+}
+
+/// Review of PR #122 (second round): the way back is cut where the type
+/// meets itself again, not at the field that leads there. Between the
+/// two the rules may write a type out: `interface T { wrap: (o: { depth:
+/// number }) => T & { i: number } }` reads the argument of `wrap` for `T`
+/// and again inside the unnamed result, before the result meets itself
+/// in its own `wrap`. With `bigint` for what that second `wrap` gives,
+/// the rules write the same two structs; with `bigint` for the whole
+/// field they write one. (The rules before the issue followed `T` until
+/// the stack ran out.)
+#[test]
+fn the_way_back_is_cut_where_a_type_meets_itself_again() {
+    let number = || serde_json::json!({"kind": "number"});
+    let bigint = || serde_json::json!({"kind": "bigint"});
+    let object = |name: &str, ty: serde_json::Value| ir_object(vec![ir_field(name, ty)]);
+    // `(o: { depth: number }) => returns`
+    let wrap = |returns: serde_json::Value| {
+        serde_json::json!({"kind": "function", "returns": returns, "params": [{
+            "name": "o", "ty": object("depth", number()), "optional": false, "rest": false,
+            "default": null, "pattern": null, "mutated": false}]})
+    };
+    let and_i = |ty: serde_json::Value| {
+        let i = object("i", number());
+        serde_json::json!({"kind": "intersection", "types": [ty, i]})
+    };
+    let of = |field: serde_json::Value| {
+        let t = ir_interface("T", 1, vec![ir_field("wrap", field)]);
+        generate(&ir_program("typescript", "a.ts", vec![t]), "demo")
+    };
+    let itself = of(wrap(and_i(ir_named("a.ts", "T"))));
+    let at_the_place = of(wrap(and_i(object("wrap", wrap(bigint())))));
+    let at_the_field = of(wrap(and_i(object("wrap", bigint()))));
+
+    let derive = "#[derive(Debug, Clone, PartialEq, serde::Serialize)]";
+    let depth = |name: &str| format!("{derive}\npub struct {name} {{\n    pub depth: f64,\n}}");
+    let both = [depth("TWrapArg"), depth("TWrapResultWrapArg")].join("\n\n");
+    assert_eq!(declarations(&itself), both);
+    assert_eq!(
+        itself.notes,
+        ["a.ts: T: 필드 wrap: 필드 wrap: 자기 자신을 담는 이름 없는 객체 타입 TWrapResult"]
+    );
+    assert_eq!(declarations(&at_the_place), both);
+    assert_eq!(
+        at_the_place.notes,
+        ["a.ts: T: 필드 wrap: 필드 wrap: bigint"]
+    );
+    assert_eq!(declarations(&at_the_field), depth("TWrapArg"));
+    assert_eq!(at_the_field.notes, at_the_place.notes);
+}
+
+/// A chain of `n` interfaces in a TypeScript file, each holding the next
+/// in its field `field` and the last a `bigint`, which the rules do not
+/// move: every one is refused, with the way to that `bigint` as its
+/// reason.
+fn refused_chain(n: usize, field: &str) -> Vec<serde_json::Value> {
+    let mut items: Vec<serde_json::Value> = (0..n - 1)
+        .map(|i| {
+            let next = ir_named("a.ts", &format!("E{}", i + 1));
+            ir_interface(&format!("E{i}"), i + 1, vec![ir_field(field, next)])
+        })
+        .collect();
+    let bigint = serde_json::json!({"kind": "bigint"});
+    let last = vec![ir_field("v", bigint)];
+    items.push(ir_interface(&format!("E{}", n - 1), n, last));
+    items
+}
+
+/// The reasons in the notes of `s` (`a.ts: E7: reason`), by the name of
+/// what was refused.
+fn reasons(s: &Skeleton) -> BTreeMap<String, String> {
+    s.notes
+        .iter()
+        .map(|note| {
+            let rest = note.strip_prefix("a.ts: ").expect("a note of a.ts");
+            let (name, reason) = rest.split_once(": ").expect("a name and a reason");
+            (name.to_string(), reason.to_string())
+        })
+        .collect()
+}
+
+/// Why a type is refused names every step of the way to what the rules do
+/// not move: a field, or an alias, in front of the reason of the type it
+/// holds. Short ways are written whole, word for word as before long ones
+/// lost their middle ([`the_reason_of_a_long_way_leaves_out_its_middle`]):
+/// this test passes on the code before that too.
+#[test]
+fn the_reason_of_a_short_way_names_every_step() {
+    let chain = ir_program("typescript", "a.ts", refused_chain(3, "f"));
+    assert_eq!(
+        generate(&chain, "demo").notes,
+        [
+            "a.ts: E0: 필드 f: 필드 f: 필드 v: bigint",
+            "a.ts: E1: 필드 f: 필드 v: bigint",
+            "a.ts: E2: 필드 v: bigint",
+        ]
+    );
+    // Aliases, each of the next, and a field that holds the first.
+    let held = vec![ir_field("held", ir_named("a.ts", "A0"))];
+    let aliases = ir_program(
+        "typescript",
+        "a.ts",
+        vec![
+            ir_alias("A0", 1, ir_named("a.ts", "A1")),
+            ir_alias("A1", 2, ir_named("a.ts", "A2")),
+            ir_alias("A2", 3, serde_json::json!({"kind": "bigint"})),
+            ir_interface("Holds", 4, held),
+        ],
+    );
+    assert_eq!(
+        generate(&aliases, "demo").notes,
+        [
+            "a.ts: A0: 타입 A0: 타입 A1: 타입 A2: bigint",
+            "a.ts: A1: 타입 A1: 타입 A2: bigint",
+            "a.ts: A2: 타입 A2: bigint",
+            "a.ts: Holds: 필드 held: 타입 A0: 타입 A1: 타입 A2: bigint",
+        ]
+    );
+}
+
+/// Review of PR #122 (security): every type on a chain of refused types
+/// keeps its own reason, and each was the reason of the next with a step
+/// in front, whole, so the reasons of a chain of n took the square of n
+/// in memory and on the screen: 637 MB for 8000 interfaces through
+/// `suggest` and none left for 16000 (before issue #91 such a chain ran
+/// out of stack at a thousand). Now a step and a reason of more than
+/// 2000 bytes together leave out the middle: the step (its first 100
+/// characters), `...` and the last 500 bytes of the reason, from where a
+/// character starts. No reason is longer than a step and 2000 bytes.
+#[test]
+fn the_reason_of_a_long_way_leaves_out_its_middle() {
+    let n = 2000;
+    let named = |name: &str| ir_named("a.ts", name);
+    let a = |count: usize| "a".repeat(count);
+    let step = "필드 f: ";
+    let end = "필드 v: bigint";
+    // `E1801` is 198 fields above the `bigint`: 1996 bytes, the longest
+    // reason of this chain that is written whole.
+    let (last, long) = (format!("E{}", n - 1), format!("E{}", n - 199));
+    let mut items = refused_chain(n, "f");
+    // A step and a reason of 2000 bytes together (`필드 ` is 7 bytes,
+    // the reason of the last interface 16) and of 2001; a step of 100
+    // characters and one of 101, in front of the long reason.
+    let limits = [
+        ("Whole", a(1977), &last),
+        ("Cut", a(1978), &last),
+        ("Head100", a(97), &long),
+        ("Head101", a(98), &long),
+    ];
+    for (at, (name, field, holds)) in limits.into_iter().enumerate() {
+        let field = vec![ir_field(&field, named(holds))];
+        items.push(ir_interface(name, n + 1 + at, field));
+    }
+    let s = generate(&ir_program("typescript", "a.ts", items), "demo");
+    let found = reasons(&s);
+    assert_eq!(found.len(), n + 4);
+    let longest = found
+        .iter()
+        .max_by_key(|(_, reason)| reason.len())
+        .expect("a reason");
+    assert_eq!((longest.0.as_str(), longest.1.len()), ("Whole", 2002));
+
+    // `k` fields above the `bigint`: whole up to 198 of them (1996
+    // bytes); then the field, `...` and the last 500 bytes of the reason
+    // below, which begin in the middle of a step; and 149 fields further
+    // up (1994 bytes) the same again.
+    let tail = format!(" f: {}{end}", step.repeat(48));
+    let way = |k: usize| match k.checked_sub(199) {
+        None => format!("{}{end}", step.repeat(k)),
+        Some(more) => format!("{}필드 f: ... {tail}", step.repeat(more % 149)),
+    };
+    assert_eq!(
+        [198, 199, 347, 348].map(|k| way(k).len()),
+        [1996, 514, 1994, 514]
+    );
+    for i in 0..n {
+        assert_eq!(found[&format!("E{i}")], way(n - 1 - i), "E{i}");
+    }
+    assert_eq!(found["Whole"], format!("필드 {}: {end}", a(1977)));
+    assert_eq!(found["Cut"], format!("필드 {}: ... {end}", a(97)));
+    assert_eq!(found["Head100"], format!("필드 {}: ... {tail}", a(97)));
+    assert_eq!(found["Head101"], found["Head100"]);
+
+    // Where the last 500 bytes would begin inside a character they begin
+    // after it: `가` is three bytes, and 166 fields above the `bigint`
+    // the 500th byte from the end is its second.
+    let wide = ir_program("typescript", "a.ts", refused_chain(167, "가"));
+    let found = reasons(&generate(&wide, "demo"));
+    let step = "필드 가: ";
+    assert_eq!(found["E1"], format!("{}{end}", step.repeat(165)));
+    assert_eq!(found["E1"].len(), 1996);
+    assert_eq!(
+        found["E0"],
+        format!("필드 가: ... : {}{end}", step.repeat(40))
+    );
+
+    // Aliases, each of the next and the last of a `bigint`: a step per
+    // alias. `A1858` is the last one written whole (1994 bytes), and the
+    // 500 bytes kept of it begin inside the name `A1964`.
+    let mut items: Vec<serde_json::Value> = (0..n - 1)
+        .map(|i| ir_alias(&format!("A{i}"), i + 1, named(&format!("A{}", i + 1))))
+        .collect();
+    let bigint = serde_json::json!({"kind": "bigint"});
+    items.push(ir_alias(&format!("A{}", n - 1), n, bigint));
+    let s = generate(&ir_program("typescript", "a.ts", items), "demo");
+    let found = reasons(&s);
+    assert_eq!(found.len(), n);
+    for (name, reason) in &found {
+        assert!(reason.len() <= 2002, "{name}: {} bytes", reason.len());
+        assert!(reason.starts_with(&format!("타입 {name}: ")), "{name}");
+        assert!(reason.ends_with("타입 A1999: bigint"), "{name}");
+    }
+    let steps =
+        |from: usize| -> String { (from..n - 1).map(|i| format!("타입 A{i}: ")).collect() };
+    assert_eq!(found["A1858"], format!("{}타입 A1999: bigint", steps(1858)));
+    assert_eq!(found["A1858"].len(), 1994);
+    assert_eq!(
+        found["A1857"],
+        format!("타입 A1857: ... 64: {}타입 A1999: bigint", steps(1965))
+    );
 }

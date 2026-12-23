@@ -120,12 +120,12 @@ pub fn exit(code: i64) -> ! {
 
 /// `os.Getenv(key)`: empty when not set.
 pub fn getenv(key: &str) -> String {
-    std::env::var(key).unwrap_or_default()
+    lookup_env(key).unwrap_or_default()
 }
 
 /// `os.LookupEnv(key)`: Go's `(value, ok)` as an `Option`.
 pub fn lookup_env(key: &str) -> Option<String> {
-    std::env::var(key).ok()
+    std::env::var_os(key).map(|v| v.to_string_lossy().into_owned())
 }
 
 /// A system error number with Go's text (`syscall.Errno`).

@@ -413,6 +413,60 @@ fn bodyless_functions_cgo_ignored_files_and_unimported_packages() {
     }
 }
 
+/// The notes of a project whose `main.go` is `body`.
+fn notes_of(body: &str) -> Vec<String> {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("go.mod"), "module probe\n\ngo 1.27\n").unwrap();
+    fs::write(src.join("main.go"), format!("package main\n\n{body}")).unwrap();
+    let program = extract_go(&src).unwrap_or_else(|e| panic!("{e}"));
+    assert!(program.unsupported.is_empty(), "{:?}", program.unsupported);
+    program.notes
+}
+
+/// Issue #103: a Go string keeps bytes that are not UTF-8 and the runtime's
+/// `String` cannot, so a program that turns outside bytes into text gets one
+/// note naming what it uses, and one that does not gets none.
+#[test]
+fn reading_outside_bytes_as_text_is_noted() {
+    let note = |names: &str| {
+        vec![format!(
+            "UTF-8이 아닌 입력이나 글자 중간에서 잘린 조각은 원본과 다르게 읽습니다({names}): 문자열이 그 바이트를 담지 못하므로 출력, 비교 결과, 파일 이름이 달라질 수 있습니다(docs/convert-go.md의 알려진 한계)"
+        )]
+    };
+    // Named once each and sorted, however often and wherever they are used.
+    assert_eq!(
+        notes_of(
+            "import (\n\t\"bufio\"\n\t\"fmt\"\n\t\"os\"\n)\n\nfunc main() {\n\tsc := bufio.NewScanner(os.Stdin)\n\tfor sc.Scan() {\n\t\tfmt.Println(sc.Text(), sc.Text())\n\t}\n\tfmt.Println(os.Args[1], len(os.Args), os.Getenv(\"HOME\"))\n}\n"
+        ),
+        note("bufio.Scanner.Text, os.Args, os.Getenv")
+    );
+    assert_eq!(
+        notes_of(
+            "import (\n\t\"bufio\"\n\t\"flag\"\n\t\"fmt\"\n\t\"os\"\n)\n\nfunc main() {\n\tflag.Parse()\n\tline, _ := bufio.NewReader(os.Stdin).ReadString('\\n')\n\thome, _ := os.LookupEnv(\"HOME\")\n\tfmt.Println(line, home)\n}\n"
+        ),
+        note("bufio.Reader.ReadString, flag.Parse, os.LookupEnv")
+    );
+    // Bytes made text by a conversion, to a type of the project too.
+    for convert in ["string(b)", "name(b)", "(string)(b)"] {
+        assert_eq!(
+            notes_of(&format!(
+                "import (\n\t\"fmt\"\n\t\"os\"\n)\n\ntype name string\n\nfunc main() {{\n\tb, _ := os.ReadFile(\"in\")\n\tfmt.Println({convert})\n}}\n"
+            )),
+            note("string([]byte)"),
+            "{convert}"
+        );
+    }
+    // Bytes that stay bytes, and conversions of text, runes and constants.
+    assert_eq!(
+        notes_of(
+            "import (\n\t\"fmt\"\n\t\"os\"\n)\n\ntype name string\n\nfunc main() {\n\tb, _ := os.ReadFile(\"in\")\n\tos.Stdout.Write(b)\n\ts := name(\"x\")\n\tfmt.Println(string(s), string('a'), string([]rune{'b'}), []byte(\"c\"))\n}\n"
+        ),
+        Vec::<String>::new()
+    );
+}
+
 /// Issue #60: a file is skipped as a generator only when Go leaves it out
 /// too and every constraint line Go reads is the tag `ignore`, so a
 /// generator with the old `// +build ignore` (with or without
@@ -802,4 +856,31 @@ fn go_builds_inside_a_repository_ask_no_version_control() {
     assert_eq!(out.status.code(), Some(0), "{stdout}{stderr}");
     assert!(stdout.contains("1/1"), "{stdout}{stderr}");
     assert!(!stderr.contains("VCS"), "{stderr}");
+}
+
+/// Reviews of PR #138: bytes gathered in a `strings.Builder` are noted too,
+/// a constant below 0x80 is not (a character by itself).
+#[test]
+fn bytes_gathered_in_a_builder_are_noted() {
+    for (body, name) in [
+        ("sb.WriteByte(b[0])", "(strings.Builder.WriteByte)"),
+        ("sb.WriteByte(0x80)", "(strings.Builder.WriteByte)"),
+        (
+            "add := sb.WriteByte\n\tadd(b[0])",
+            "(strings.Builder.WriteByte)",
+        ),
+        ("sb.WriteByte(' '); sb.Write(b)", "(strings.Builder.Write)"),
+        ("sb.WriteByte(' '); sb.WriteByte(0x7f)", ""),
+        ("sb.WriteString(\"x\"); sb.WriteRune('가')", ""),
+    ] {
+        let notes = notes_of(&format!(
+            "import (\n\t\"fmt\"\n\t\"os\"\n\t\"strings\"\n)\n\nfunc main() {{\n\tb, _ := os.ReadFile(\"in\")\n\tvar sb strings.Builder\n\t{body}\n\tfmt.Println(sb.String(), len(b))\n}}\n"
+        ));
+        assert_eq!(
+            notes.len(),
+            usize::from(!name.is_empty()),
+            "{body}: {notes:?}"
+        );
+        assert!(notes.iter().all(|n| n.contains(name)), "{body}: {notes:?}");
+    }
 }
