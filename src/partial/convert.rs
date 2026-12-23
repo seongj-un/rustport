@@ -123,8 +123,9 @@ pub fn convert_partial(options: &ConvertOptions, partial: &str) -> Result<bool, 
             "--partial에는 --record-llm과 --replay를 쓸 수 없습니다(5A는 모델을 부르지 않습니다)",
         ));
     }
+    let lang = crate::partial::ts::suggest::project_lang(&options.project, options.lang)?;
     let selected = read_selection(partial)?;
-    match crate::partial::ts::suggest::project_lang(&options.project, options.lang)? {
+    match lang {
         Lang::Ts => return crate::partial::ts::convert::convert_partial(options, selected),
         Lang::C => return crate::partial::c::convert::convert_partial(options, selected),
         _ => {}
