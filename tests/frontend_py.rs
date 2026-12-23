@@ -4617,6 +4617,47 @@ fn the_fields_of_a_named_tuple_call_are_seen_in_the_run() {
     );
 }
 
+/// Review of PR #172: a `TypeVar` call was left out also where it does
+/// something (its argument prints), where `typing` is a file of the
+/// project, and where the name is bound to a value later.
+#[test]
+fn a_type_variable_call_that_may_do_more_is_a_value() {
+    let names = |files: &[(&str, &str)], file: &str| -> Vec<String> {
+        let program = program_of(files);
+        let module = program.module(file).unwrap();
+        module.items.iter().map(|i| i.name().to_string()).collect()
+    };
+    let main = r#"from typing import Callable, TypeVar
+
+
+def say(text: str) -> str:
+    print(text)
+    return text
+
+
+A = TypeVar(say("A"))
+B = TypeVar("B", bound=say("int"))
+C = TypeVar("C", bound=Callable[[int], str])
+D = TypeVar("D")
+D = 3
+"#;
+    assert_eq!(
+        names(&[("main.py", main)], "main.py"),
+        ["say", "A", "B", "D"]
+    );
+    let own = [
+        (
+            "typing.py",
+            "def TypeVar(name: str) -> str:\n    return name\n",
+        ),
+        (
+            "main.py",
+            "from typing import TypeVar\n\nT = TypeVar(\"T\")\n",
+        ),
+    ];
+    assert_eq!(names(&own, "main.py"), ["T"]);
+}
+
 #[test]
 fn an_ordered_dict_is_a_dict_that_move_to_end_changes() {
     let program = program_of(&[(

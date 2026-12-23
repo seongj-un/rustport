@@ -2005,7 +2005,9 @@ def json_literal(value):
 def type_vars_of(tree):
     """The type variables a module makes at its top level: name to its
     `TypeVar(...)` call. Read from the module's own imports, before any
-    module's names are bound: another module may import them."""
+    module's names are bound: another module may import them. A call with a
+    call in it (`TypeVar(say("T"))`) may do something when it runs, so it
+    stays a value."""
     direct, modules = set(), set()
     for node in tree.body:
         if isinstance(node, ast.ImportFrom) and node.module == "typing" and not node.level:
@@ -2017,6 +2019,9 @@ def type_vars_of(tree):
         name = Extractor.const_target(node) if isinstance(node, (ast.Assign, ast.AnnAssign)) else None
         call = node.value if name else None
         if not isinstance(call, ast.Call) or not call.args:
+            continue
+        inside = [n for a in [*call.args, *(k.value for k in call.keywords)] for n in ast.walk(a)]
+        if any(isinstance(n, (ast.Call, ast.NamedExpr)) for n in inside):
             continue
         func = call.func
         if isinstance(func, ast.Name) and func.id in direct or (
@@ -2323,7 +2328,13 @@ class Extractor:
         program = self.program
         scope = Scope(program, rel)
         tree = program.trees[rel]
-        program.type_vars.update(((rel, name), call) for name, call in type_vars_of(tree).items())
+        # Not when `typing` is a file of the project, nor for a name bound
+        # to something else too.
+        if program.resolve_module("typing", rel, 0) is None:
+            bound = program.module_bindings(rel)
+            program.type_vars.update(
+                ((rel, name), call) for name, call in type_vars_of(tree).items() if bound.get(name) == 1
+            )
         for node in tree.body:
             if isinstance(node, ast.ClassDef):
                 scope.local_types.add(node.name)
