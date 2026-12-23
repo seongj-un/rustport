@@ -350,7 +350,7 @@ impl<'d> Held<'d> {
     fn anywhere(&self, ty: &RTy, module: &str, types: &mut Vec<usize>) {
         match ty {
             RTy::Vec(t) | RTy::Set(t) | RTy::Option(t, _) => self.anywhere(t, module, types),
-            RTy::Map(k, v) | RTy::Counter(k, v) => {
+            RTy::Map(k, v) | RTy::Counter(k, v) | RTy::DefaultDict(k, v) => {
                 self.anywhere(k, module, types);
                 self.anywhere(v, module, types);
             }
@@ -369,18 +369,68 @@ impl<'d> Held<'d> {
         }
     }
 
+    /// Per declaration, the ones it holds, by value or in an array, a map
+    /// or a set.
+    fn holds(&self) -> Vec<Vec<usize>> {
+        (self.decls.iter())
+            .map(|(module, decl)| {
+                let mut types = Vec::new();
+                for ty in decl.held() {
+                    self.anywhere(ty, module, &mut types);
+                }
+                types
+            })
+            .collect()
+    }
+
+    /// How deep rustc may have to go to know what dropping a value drops:
+    /// the most types inside each other, each struct and enum and what is
+    /// around it in the field (`Option`, `Vec`, a tuple, a map). A circle
+    /// counts with all of its types. `holds`: see [`Held::holds`].
+    fn depth(&self, holds: &[Vec<usize>]) -> usize {
+        fn layers(ty: &RTy) -> usize {
+            let most = |types: &[RTy]| types.iter().map(layers).max().unwrap_or(0);
+            match ty {
+                RTy::Option(t, _) | RTy::Vec(t) | RTy::Set(t) => 1 + layers(t),
+                RTy::Map(k, v) | RTy::Counter(k, v) | RTy::DefaultDict(k, v) => {
+                    1 + layers(k).max(layers(v))
+                }
+                RTy::Tuple(ts) => 1 + most(ts),
+                // The generic type and what it may put around its `T`.
+                RTy::Named { args, .. } if !args.is_empty() => 2 + most(args),
+                _ => 0,
+            }
+        }
+        let circle = circles(holds);
+        let count = circle.iter().max().map_or(0, |most| most + 1);
+        let (mut own, mut below) = (vec![0; count], vec![0; count]);
+        for ((_, decl), circle) in self.decls.iter().zip(&circle) {
+            own[*circle] += 1 + decl.held().into_iter().map(layers).max().unwrap_or(0);
+        }
+        // `circles` numbers a circle after the ones it leads to.
+        let mut order: Vec<usize> = (0..holds.len()).collect();
+        order.sort_by_key(|i| circle[*i]);
+        for i in order {
+            for to in holds[i].iter().map(|to| circle[*to]) {
+                if to != circle[i] {
+                    below[circle[i]] = below[circle[i]].max(below[to] + own[to]);
+                }
+            }
+        }
+        (own.iter().zip(&below))
+            .map(|(own, below)| own + below)
+            .max()
+            .unwrap_or(0)
+    }
+
     /// The declarations that said they can derive `Debug`, `PartialEq` and
     /// `Serialize` and cannot: they hold one that cannot, which was still
-    /// being declared when they asked it.
-    fn not_plain(&self) -> Vec<usize> {
+    /// being declared when they asked it. `holds`: see [`Held::holds`].
+    fn not_plain(&self, holds: &[Vec<usize>]) -> Vec<usize> {
         let mut users = vec![Vec::new(); self.decls.len()];
-        for (i, (module, decl)) in self.decls.iter().enumerate() {
-            let mut types = Vec::new();
-            for ty in decl.held() {
-                self.anywhere(ty, module, &mut types);
-            }
+        for (i, types) in holds.iter().enumerate() {
             for held in types {
-                users[held].push(i);
+                users[*held].push(i);
             }
         }
         let mut plain: Vec<bool> = self.decls.iter().map(|(_, d)| d.plain).collect();
@@ -444,7 +494,9 @@ impl Types<'_> {
             .filter_map(|(module, name)| held.number(name, module))
             .collect();
         let mut to_box = held.to_box(errors);
-        let not_plain: BTreeSet<usize> = held.not_plain().into_iter().collect();
+        let holds = held.holds();
+        self.depth = held.depth(&holds);
+        let not_plain: BTreeSet<usize> = held.not_plain(&holds).into_iter().collect();
         if to_box.is_empty() && not_plain.is_empty() {
             self.decls = decls;
             return;

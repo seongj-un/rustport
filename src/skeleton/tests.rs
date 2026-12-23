@@ -3496,6 +3496,84 @@ fn generic_types_linked_both_ways_are_read_in_time() {
     assert!(whole_took < 4.5 * part_took, "{times}");
 }
 
+/// `n` interfaces `<name><i>`, each with the next one or `null`: a circle,
+/// or a chain whose last one holds a number.
+fn linked_or_null(name: &str, n: usize, circle: bool) -> Vec<serde_json::Value> {
+    let ty = |i: usize| match circle || i + 1 < n {
+        true => ir_or_null(&format!("{name}{}", (i + 1) % n)),
+        false => ir_kind("number"),
+    };
+    (0..n)
+        .map(|i| ir_interface(&format!("{name}{i}"), i + 1, vec![ir_field("next", ty(i))]))
+        .collect()
+}
+
+/// rustc follows 128 types inside each other and counts an `Option` as
+/// one: 100 interfaces with a field `Next | null` were too many, in a
+/// circle (E0320) and in a chain (their size). The crate's root raises the
+/// limit for such a program, for a library of a partial conversion too,
+/// and only for one that comes near it.
+#[test]
+fn a_program_with_types_deep_inside_each_other_raises_the_limit_of_rustc() {
+    let of = |items| generate(&ir_program("typescript", "a.ts", items), "demo");
+    let limit = |s: &Skeleton| {
+        let line = |code: &str| {
+            let lines = code.lines();
+            let mut lines = lines.filter(|l| l.starts_with("#![recursion_limit"));
+            let first = lines.next().map(str::to_string);
+            assert_eq!(lines.next(), None, "{code}");
+            first
+        };
+        let library = crate::partial::core_crate::library_files(s);
+        let found = line(&s.main_rs());
+        assert_eq!(line(&library["src/lib.rs"]), found);
+        found
+    };
+    for circle in [true, false] {
+        // Two per type; the last of a chain has no `Option`.
+        let (most, more) = (of(linked_or_null("E", 48, circle)), 49);
+        assert_eq!(limit(&most), None, "{circle}");
+        let next = limit(&of(linked_or_null("E", more, circle)));
+        let depth = 2 * more - usize::from(!circle);
+        assert_eq!(
+            next,
+            Some(format!("#![recursion_limit = \"{}\"]", 4 * depth)),
+            "{circle}"
+        );
+    }
+    // Types next to each other are not deep, and a function's are behind a
+    // pointer.
+    let mut wide: Vec<_> = (0..200)
+        .map(|i| {
+            ir_interface(
+                &format!("W{i}"),
+                i + 1,
+                vec![ir_field("next", ir_or_null("Leaf"))],
+            )
+        })
+        .collect();
+    wide.push(ir_interface(
+        "Leaf",
+        201,
+        vec![ir_field("v", ir_kind("number"))],
+    ));
+    assert_eq!(limit(&of(wide)), None);
+
+    let mut deep = linked_or_null("Ring", 100, true);
+    deep.extend(linked_or_null("Chain", 100, false));
+    deep.extend((0..150).map(|i| {
+        let next = ir_named("a.ts", &format!("Row{}", (i + 1) % 150));
+        ir_interface(
+            &format!("Row{i}"),
+            i + 1,
+            vec![ir_field("next", ir_array(next))],
+        )
+    }));
+    let s = of(deep);
+    let (passed, report) = cargo_check(&s);
+    assert!(passed, "{report}");
+}
+
 /// The note on a circle names six fields and counts the rest.
 #[test]
 fn the_note_of_a_large_circle_counts_its_fields() {

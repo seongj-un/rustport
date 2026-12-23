@@ -786,9 +786,9 @@ fn forward_types(
 ///   taking the next type are a skeleton that passes `cargo check`, every
 ///   type declared, the far end of the chain first;
 /// - a cycle whose fields are the next type itself has a `Box` in each
-///   (issue #154): one of three passes `cargo check`; one of 1000 is more
-///   than rustc follows to drop a value (E0320), and the conversion ends
-///   with cargo's report and exit status 1;
+///   (issue #154): one of three passes `cargo check`, and one of 1000 with
+///   the attribute that lets rustc follow so many types inside each other
+///   (E0320 without it), which the one of three does not have;
 /// - a type nested 150 deep ends both commands with a reason and exit
 ///   status 1 (Python; the TypeScript frontend cuts a type off sooner).
 #[test]
@@ -864,15 +864,10 @@ fn chains_and_cycles_of_thousands_of_types_do_not_run_out_of_stack() {
             let project = forward_types(dir.path(), python, true, true, n);
             let (run, out) = skeleton(&project);
             let what = format!("convert {}", project.display());
-            let stderr = stderr_text(&run);
-            let status = if n == 3 { 0 } else { 1 };
-            assert_eq!(code(&run, &what), Some(status), "{what}:\n{stderr}");
-            assert!(
-                n == 3
-                    || stderr.contains("Rust 크레이트 빌드에 실패했습니다")
-                        && stderr.contains("E0320"),
-                "{what}:\n{stderr}"
-            );
+            assert_eq!(code(&run, &what), Some(0), "{what}:\n{}", stderr_text(&run));
+            let root = fs::read_to_string(out.join("src/main.rs")).unwrap();
+            let raised = root.contains("\n#![recursion_limit = \"4000\"]\n");
+            assert_eq!(raised, n == 1000, "{what}:\n{root}");
             let text = fs::read_to_string(out.join(module)).unwrap();
             let last = format!("pub struct E{} {{\n    pub next: Box<E0>,\n}}", n - 1);
             assert!(text.contains(&last), "{what}");

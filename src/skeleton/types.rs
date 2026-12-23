@@ -353,6 +353,9 @@ pub struct Types<'p> {
     /// The types that hold themselves and the fields that got a `Box` for
     /// it, one line per circle, for the notes.
     pub boxed: Vec<String>,
+    /// How many types the deepest value has inside each other
+    /// ([`circles::Held::depth`]).
+    pub depth: usize,
 }
 
 /// A class field for constructors the rules write: the Rust name, the
@@ -484,6 +487,7 @@ impl<'p> Types<'p> {
             class_fields: BTreeMap::new(),
             runtime_bases: BTreeMap::new(),
             boxed: Vec::new(),
+            depth: 0,
         };
         for module in &program.modules {
             let rust_mod = types.modules[&module.file].clone();
