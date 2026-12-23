@@ -566,6 +566,31 @@ fn names_number_map(ts: &str) -> bool {
     })
 }
 
+/// Whether the runtime function `name` is one that only programs using what
+/// it stands for see (`a.localeCompare(b)`, `n.toLocaleString()`,
+/// `new Date(text)`, issue #183), and `ts` does not: every other prompt,
+/// and the recordings keyed by it, stay as they were. `new Date()` and
+/// `new Date(0)` read no text.
+fn hidden_without_use(name: &str, ts: &str) -> bool {
+    match name {
+        "locale_compare" | "locale_compare_with" => !ts.contains("localeCompare"),
+        "to_locale_string" | "to_locale_string_with" => {
+            !ts.contains("toLocaleString") && !ts.contains("NumberFormat")
+        }
+        "date_parse" => {
+            !ts.contains("Date.parse")
+                && !ts.match_indices("new Date").any(|(at, word)| {
+                    let argument = ts[at + word.len()..].trim_start().strip_prefix('(');
+                    argument.is_some_and(|a| {
+                        !a.trim_start()
+                            .starts_with(|c: char| c == ')' || c.is_ascii_digit())
+                    })
+                })
+        }
+        _ => false,
+    }
+}
+
 /// Signatures (with their documentation) of the public items of the
 /// runtime `crate::js`, for a crate whose outline is `crate_outline`, in a
 /// prompt that shows the TypeScript `ts_shown` (the functions to write or
@@ -584,6 +609,7 @@ pub fn runtime_outline(crate_outline: &str, ts_shown: &str) -> String {
     for item in &file.items {
         match item {
             syn::Item::Struct(s) if hidden(&s.ident.to_string()) => continue,
+            syn::Item::Fn(f) if hidden_without_use(&f.sig.ident.to_string(), ts_shown) => continue,
             syn::Item::Impl(imp) if hidden(&squash(&imp.self_ty.to_token_stream().to_string())) => {
                 continue;
             }
