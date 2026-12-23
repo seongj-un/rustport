@@ -265,6 +265,14 @@ def short_text(node):
     return cut_text(source_text(node))
 
 
+def hook_place(where, name):
+    """`where` a hook is put on a class (`Facts.attach_to`), with the
+    object's expression written out as `<object>.<name>`; one already
+    written out stays."""
+    text = where[2]
+    return (*where[:2], text if isinstance(text, str) else f"{short_text(text)}.{name}")
+
+
 def plain_value(node):
     """Whether `node` is made of constants alone (PLAIN_NODES)."""
     return all(isinstance(n, PLAIN_NODES) for n in ast.walk(node))
@@ -396,10 +404,11 @@ class Module:
         self.imported = {}
         self.tables = {"binding": self.bindings, "function": self.functions,
                        "class": self.classes, "state": self.state}
-        # The names more than one `def` or `class` binds, whether `from x
-        # import *` binds others, and the ids of the values a loop goes
+        # The names a `def` or `class` of the second reading below binds
+        # (what those do is in no record: `Facts.functions`), whether `from
+        # x import *` binds others, and the ids of the values a loop goes
         # through or a `with` enters.
-        self.again, self.stars, self.entered = set(), False, set()
+        self.hidden, self.stars, self.entered = set(), False, set()
         # First the statements of the module and of its `if`, `try`, `with`,
         # `for` and `while` blocks. Then (`late`) what a loop, a `with`, a
         # `match` or `:=` binds, and the blocks of `match`, `except*` and
@@ -508,9 +517,9 @@ class Module:
         """Enters a `def` or `class`: the last one of a name, but none of
         the second reading in place of another's."""
         table = self.tables[kind]
-        if node.name in table:
-            self.again.add(node.name)
-            if self.firm is not None:
+        if self.firm is not None:
+            self.hidden.add(node.name)
+            if node.name in table:
                 return
         self.weaken(kind, node.name)
         table[node.name] = node
@@ -828,11 +837,10 @@ class Facts:
                 self.class_methods[(rel, name)] = methods
                 for method in methods:
                     self.methods_by_name.setdefault(method, []).append((rel, name))
-                if name in module.firm:
+                if name in module.firm and ("class", name) not in module.weak:
                     self.firm_methods.update(methods)
-        # (rel, class) -> the class and the classes its field annotations
-        # name (`points: list[Point]`), made when first asked; the classes
-        # with more than MAX_NEAR_CLASSES of them.
+        # (rel, class) -> `near`, made when first asked; the classes with
+        # more than MAX_NEAR_CLASSES of them.
         self.near_classes = {}
         self.near_cut = set()
         # (rel, class) -> its annotated class-level names (`field_hints`).
@@ -874,10 +882,8 @@ class Facts:
         # What those names may be (`name_source`), per name whether it may
         # (`may_put`), `spelled_names` and, by function, `listed_objects`.
         self.put_any, self.put_methods, self.put_parts = False, False, set()
-        self.put_cases, self.put_words, self.read_names = set(), False, set()
+        self.put_cases, self.put_words, self.read_names = set(), False, {}
         self.put_table, self.spelled, self.listed = {}, None, {}
-        # Per class the others a hint naming it may name.
-        self.twins = {}
         # `all_objects`, by function (its id) or module and name; and
         # `held_values`, by module.
         self.object_names, self.held_table, self.param_table = {}, {}, {}
@@ -898,11 +904,12 @@ class Facts:
     def near(self, owner):
         """`owner` and the project classes its fields' annotations name, at
         most MAX_NEAR_CLASSES (one level: a field's own fields are not
-        followed)."""
-        found = self.near_classes.get(owner)
-        if found is not None:
-            return found
-        found = {owner}
+        followed); and those of them some annotation names for sure
+        (`annotated_classes`)."""
+        made = self.near_classes.get(owner)
+        if made is not None:
+            return made
+        found, sure = {owner}, {owner}
         module = self.modules.get(owner[0])
         node = module.classes.get(owner[1]) if module else None
         for member in node.body if node is not None else ():
@@ -912,22 +919,28 @@ class Facts:
                 # The rest is not read: what its methods call is not known.
                 self.near_cut.add(owner)
                 break
-            found |= self.annotation_classes(module, member.annotation)
-        self.near_classes[owner] = found
-        return found
+            named, known = self.annotation_classes(module, member.annotation)
+            found |= named
+            sure |= known
+        self.near_classes[owner] = found, sure
+        return found, sure
 
     def annotation_classes(self, module, annotation):
         """Every project class an annotation names anywhere in it
-        (`list[Point]`, `dict[str, "Pair"]`)."""
-        found = set()
+        (`list[Point]`, `dict[str, "Pair"]`), and those of them it names
+        for sure (`annotated_classes`)."""
+        found, sure = set(), set()
         if annotation is None:
-            return found
+            return found, sure
         for part in ast.walk(annotation):
             if isinstance(part, (ast.Name, ast.Attribute, ast.Constant)):
-                found.update(self.annotated_classes(module, part))
-        return found
+                named, known = self.annotated_classes(module, part)
+                found.update(named)
+                if known:
+                    sure.update(named)
+        return found, sure
 
-    def method_calls(self, seeds, attrs, far):
+    def method_calls(self, seeds, sure, attrs, far):
         """The methods a function may call or read (`x.m(..)`, `x.prop`):
         every attribute name it uses that is a method of a class near one
         of `seeds` (its own class, its parameters' and return's annotated
@@ -938,10 +951,15 @@ class Facts:
         local, an unannotated parameter) is also a method of a class
         outside them (`self.mid.leaf.touch()`, `Leaf(n).touch()`,
         `x.touch()`): the function may call that one, which no static fact
-        shows (Momus's review of PR #90, issue #92)."""
-        reach = set()
+        shows (Momus's review of PR #90, issue #92). A class counts as one
+        of them only when it is near one of `sure`, the seeds named for
+        sure, and named for sure there (`annotated_classes`)."""
+        reach, inside = set(), set()
         for seed in seeds:
-            reach |= self.near(seed)
+            found, known = self.near(seed)
+            reach |= found
+            if seed in sure:
+                inside |= known
         cut = any(owner in self.near_cut for owner in seeds)
         out = set()
         # The cheaper way round: each near class's methods by the names
@@ -971,7 +989,7 @@ class Facts:
         # defining a name used, or per near class and name (both checked
         # against MAX_METHOD_CHECKS above).
         for attr in far:
-            if any(owner not in reach for owner in self.methods_by_name.get(attr, ())) \
+            if any(owner not in inside for owner in self.methods_by_name.get(attr, ())) \
                     or attr in self.attached or attr in self.loose_names \
                     or self.attached_any and self.may_put(attr):
                 cut = True
@@ -1100,39 +1118,36 @@ class Facts:
             return None
         return f"{owner[0]}:{owner[1]}.{name}"
 
-    def annotated_class(self, module, annotation):
-        """The project class (rel, name) an annotation names: `Point`,
-        `geom.Point`, `"Point"`, `Point | None`; else None. Of more than
-        one (`annotated_classes`) the first, the others in `twins`."""
-        found = self.annotated_classes(module, annotation)
-        if len(found) > 1:
-            self.twins.setdefault(found[0], set()).update(found[1:])
-        return found[0] if found else None
-
     def annotated_classes(self, module, annotation):
-        """The project classes the name an annotation is may stand for:
-        more than one where two statements bind it (`try: from fast import
-        Box`, `except ImportError: from slow import Box`)."""
+        """The project classes (rel, name) an annotation may name: `Point`,
+        `geom.Point`, `"Point"`, `Point | None`; none for others. More
+        than one where two statements bind the name (`try: from fast import
+        Box`, `except ImportError: from slow import Box`). And whether it
+        stands for nothing else: with `try: from logging import Logger`,
+        `except ImportError: class Logger`, an object it annotates may be
+        of a class no fact names, so what is called on it is not settled
+        (code review of PR #134)."""
         if annotation is None:
-            return []
+            return [], False
         if isinstance(annotation, ast.Constant) and isinstance(annotation.value, str) \
                 and len(annotation.value) <= MAX_STRING_ANNOTATION:
             try:
                 annotation = ast.parse(annotation.value, mode="eval").body
             except SyntaxError:
-                return []
+                return [], False
         # `A | None` (either way round): the one side that is not None. A
         # longer union names no single class. Read without recursion.
         if isinstance(annotation, ast.BinOp) and isinstance(annotation.op, ast.BitOr):
             sides = [s for s in (annotation.left, annotation.right)
                      if not (isinstance(s, ast.Constant) and s.value is None)]
             if len(sides) != 1 or isinstance(sides[0], ast.BinOp):
-                return []
+                return [], False
             annotation = sides[0]
         chain = dotted_chain(annotation)
         if chain is None:
-            return []
-        return self.classes_named(module, *chain)
+            return [], False
+        found = self.classes_named(module, *chain)
+        return found, len(found) == len(self.all_ways(module, *chain))
 
     def classes_named(self, module, root, attrs):
         """The project classes `root.attrs..` may name (`all_ways`)."""
@@ -1210,11 +1225,13 @@ class Facts:
 
     def hint_kind(self, module, annotation):
         """The project class (rel, name) `annotation` names, BUILTIN when
-        its values are builtin values, else None."""
-        found = self.annotated_class(module, annotation)
-        if found is not None:
-            return found
-        return BUILTIN if self.builtin_hint(module, annotation) else None
+        its values are builtin values, else None; the other project classes
+        it may name; and whether it names nothing else
+        (`annotated_classes`)."""
+        found, sure = self.annotated_classes(module, annotation)
+        if found:
+            return found[0], found[1:], sure
+        return BUILTIN if self.builtin_hint(module, annotation) else None, [], True
 
     def field_hints(self, owner):
         """The annotated class-level names of class `owner` ((rel, name)),
@@ -1454,8 +1471,11 @@ class Facts:
                 why.append("__slots__를 직접 정합니다")
         key = (module.rel, node.name)
         hooks = {name for name in INSTANCE_HOOKS & self.attached.keys() if key in self.attached[name]}
-        for name in sorted(hooks | (self.any_hooks if key in self.attached_any else set())):
-            why.append(f"인스턴스를 만들거나 읽는 방식을 바꾸는 메서드를 클래스 밖에서 붙입니다: {name}")
+        if hooks:
+            why.append(f"인스턴스를 만들거나 읽는 방식을 바꾸는 메서드를 클래스 밖에서 붙입니다: {', '.join(sorted(hooks))}")
+        if key in self.attached_any and self.any_hooks - hooks:
+            # The name is computed: which of them, or whether any, is not known.
+            why.append("계산한 이름의 메서드를 클래스 밖에서 붙여서, 인스턴스를 만들거나 읽는 방식이 바뀔 수 있습니다")
         return {
             "id": f"{module.rel}:{node.name}",
             "file": module.rel,
@@ -1539,12 +1559,14 @@ class Facts:
         object is an unknown call: the class may define again what that
         method calls, which no fact names (security review of PR #130:
         `self.run` of `Base[int]` ran the subclass's own `step`). With a
-        plain base the same is missed (issue #108)."""
+        plain base the same is missed (issue #108). So is a name of a class
+        the second reading found (`hidden`), whose methods have no record."""
         found = self.lineage_names.get(key, False)
         if found is not False:
             return found
         classes, cut = self.lineage(key, plain=True)
-        names = None if cut else {m for c in classes for m in self.class_methods.get(c, {})}
+        names = None if cut else {m for c in classes if c[1] not in self.modules[c[0]].hidden
+                                  for m in self.class_methods.get(c, {})}
         self.lineage_names[key] = names
         return names
 
@@ -1955,12 +1977,13 @@ class Facts:
         return out
 
     def rebound_def(self, module, name):
-        """Whether `rebound` or a second `def` or `class` in a block of its
-        own may give another value to `name`, which a `def`, a class or an
-        import binds (for an assigned one `made_direct` asks)."""
+        """Whether `rebound` or a `def` or `class` of the second reading
+        (`hidden`: a `match` block's, whose effects no record holds) may
+        give another value to `name`, which a `def`, a class or an import
+        binds (for an assigned one `made_direct` asks)."""
         if name not in module.functions and name not in module.classes and name not in module.given:
             return False
-        return name in module.again and name not in module.firm or self.rebound(module.rel, name)
+        return name in module.hidden or self.rebound(module.rel, name)
 
     def rebound(self, rel, name):
         """Whether code of `rel` binds module-level `name` through the
@@ -2403,9 +2426,10 @@ class Facts:
         params = {a.arg for a in args.posonlyargs + args.args + args.kwonlyargs}
         params.update(a.arg for a in (args.vararg, args.kwarg) if a is not None)
         for a in args.posonlyargs + args.args + args.kwonlyargs:
-            found = self.annotated_class(module, a.annotation)
-            if found is not None:
-                hinted[a.arg] = found
+            # One that may be of another class is an object of no known class.
+            found, sure = self.annotated_classes(module, a.annotation)
+            if sure:
+                hinted[a.arg] = found[0]
         bound, stores = {}, {}
         # A name bound to a class named outright (`k = Ticket`), or a loop
         # over a tuple or list of such (`for k in (Ticket, Other):`),
@@ -2562,7 +2586,7 @@ class Facts:
         if name is not None and owner in (SOME_CLASS, UNKNOWN_CLASS):
             self.loose_names.add(name)
             if name in INSTANCE_HOOKS or name in ACCESS_HOOKS:
-                self.loose_hooks.setdefault((name, owner == UNKNOWN_CLASS), where)
+                self.loose_hooks.setdefault((name, owner == UNKNOWN_CLASS), hook_place(where, name))
         elif owner == SOME_CLASS:
             self.some_any = self.some_any or where
         elif owner == UNKNOWN_CLASS:
@@ -2572,7 +2596,7 @@ class Facts:
         else:
             self.attached.setdefault(name, set()).add(owner)
             if name in ACCESS_HOOKS:
-                self.attached_hooks.setdefault(owner, set()).add((*where[:2], f"{source_text(where[2])}.{name}"))
+                self.attached_hooks.setdefault(owner, set()).add(hook_place(where, name))
 
     def attr_stores(self, module, node, local):
         """The attributes `node` binds, as (the object's expression or
@@ -2664,7 +2688,9 @@ class Facts:
             if id(value) in self.read_names:
                 # `a, b = f(..)`: read with the first of them.
                 continue
-            self.read_names.add(id(value))
+            # Kept, so that no later one gets its id (`made_names` makes one
+            # for `n += "_x"`).
+            self.read_names[id(value)] = value
             parts = name_parts(value)
             inner = value.value if isinstance(value, ast.Subscript) else value
             self.put_words = self.put_words or any(split_call(n) for n in ast.walk(value))
@@ -2847,15 +2873,10 @@ class Facts:
     def settle_attached(self):
         """After every module: the classes a store under a computed name
         may be on when its object is not known."""
-        def all_classes():
-            return [(rel, name) for rel, m in self.modules.items() for name in m.classes]
-        if self.every_any:
-            owners, where = all_classes(), self.every_any
-        elif self.some_any:
-            owners, where = sorted(self.value_classes()), self.some_any
-        else:
-            owners = ()
-        for owner in owners:
+        everyone = [(rel, name) for rel, m in self.modules.items() for name in m.classes]
+        used = sorted(self.value_classes()) if self.some_any or self.loose_hooks else ()
+        where = self.every_any or self.some_any
+        for owner in (everyone if self.every_any else used) if where else ():
             self.attached_any.setdefault(owner, where)
         if self.attached_any and any(self.may_put(hook) for hook in ACCESS_HOOKS):
             for owner, found in self.attached_any.items():
@@ -2864,7 +2885,7 @@ class Facts:
         # on a class not known: on each class used as a value, or on every
         # one (`type(x).__init__ = f`).
         for (hook, every), where in sorted(self.loose_hooks.items(), key=lambda h: h[0]):
-            for owner in all_classes() if every else sorted(self.value_classes()):
+            for owner in everyone if every else used:
                 self.attach_to(owner, hook, where)
         if self.attached_any:
             self.any_hooks = {hook for hook in INSTANCE_HOOKS if self.may_put(hook)}
@@ -3069,10 +3090,13 @@ class Facts:
         own = params[0]["name"] if method and kind != "static" and params \
             and params[0]["kind"] == "positional" else None
         me = (owner, own, kind) if method else None
+        # `sure`: those of them named for sure (`annotated_classes`).
         seeds = {owner} if method else set()
-        for a in args.posonlyargs + args.args + args.kwonlyargs:
-            seeds |= self.annotation_classes(module, a.annotation)
-        seeds |= self.annotation_classes(module, func.returns)
+        sure = set(seeds)
+        for annotation in [*(a.annotation for a in args.posonlyargs + args.args + args.kwonlyargs), func.returns]:
+            named, known = self.annotation_classes(module, annotation)
+            seeds |= named
+            sure |= known
         # The objects whose class these settle: the own object and the
         # annotated parameters, one field down (`self.prev.m()`), and a
         # class or module named outright (`Point.parse`). A method name used
@@ -3094,13 +3118,16 @@ class Facts:
                  if a.annotation is not None}
         builtin_locals, comp_names = self.builtin_names(module, func, hints, every_param, local)
         class_scope = self.scope_getter(module, func, me)
-        kinds = {}
+        # `twins`: the other project classes a receiver's annotation may
+        # name; `unsure`: the receivers whose annotation may name something
+        # else too, and the fields of such.
+        kinds, twins, unsure = {}, {}, set()
 
         def receiver_kind(receiver, depth=0):
             key = id(receiver)
             if key in kinds:
                 return kinds[key]
-            kind = None
+            kind, others, known = None, [], True
             if self.builtin_value(module, receiver, local):
                 kind = BUILTIN
             elif isinstance(receiver, ast.Name):
@@ -3112,7 +3139,7 @@ class Facts:
                 elif receiver.id in builtin_locals:
                     kind = BUILTIN
                 elif receiver.id in hints:
-                    kind = self.hint_kind(module, hints[receiver.id])
+                    kind, others, known = self.hint_kind(module, hints[receiver.id])
             elif isinstance(receiver, ast.Attribute) and depth < MAX_FIELD_DEPTH:
                 base = receiver_kind(receiver.value, depth + 1)
                 if base == BUILTIN:
@@ -3120,9 +3147,19 @@ class Facts:
                 elif base is not None:
                     hint = self.field_hints(base).get(receiver.attr)
                     if hint is not None:
-                        kind = self.hint_kind(self.modules[base[0]], hint)
+                        kind, others, known = self.hint_kind(self.modules[base[0]], hint)
+                    if id(receiver.value) in unsure:
+                        kind, known = None if kind == BUILTIN else kind, False
             kinds[key] = kind
+            if others:
+                twins[key] = others
+            if not known:
+                unsure.add(key)
             return kind
+
+        def loose_kind(receiver):
+            """Whether no annotation says for sure what `receiver` is."""
+            return receiver_kind(receiver) is None or id(receiver) in unsure
 
         def settled(receiver):
             if isinstance(receiver, ast.Attribute):
@@ -3138,7 +3175,6 @@ class Facts:
 
         attrs = set()
         far = set()
-        settled_classes = set()
         seen = set()
         # The calls of a method name a builtin value has on an object
         # nothing settles (`entry.get(k)`), by where the call ends (line,
@@ -3257,7 +3293,7 @@ class Facts:
                             known = self.lineage_methods(owner)
                             if known is None or callee.attr not in known:
                                 unknown_calls.add((node.lineno, short_text(callee)))
-                        elif receiver_kind(callee.value) is None and callee.attr not in BUILTIN_ATTRS \
+                        elif loose_kind(callee.value) and callee.attr not in BUILTIN_ATTRS \
                                 and callee.attr not in self.firm_methods:
                             # A project method's name is judged as a
                             # method name (unresolved, or at each call
@@ -3275,7 +3311,7 @@ class Facts:
                 if isinstance(node, ast.Attribute) and not put \
                         and (node.attr in self.loose_names or self.attached_any and self.may_put(node.attr)):
                     held = receiver_kind(node.value) if id(node) in call_of else None
-                    owners = [held, *self.twins.get(held, ())] if held not in (None, BUILTIN) else []
+                    owners = [held, *twins.get(id(node.value), ())] if held not in (None, BUILTIN) else []
                     chain = dotted_chain(node.value) if held is None and id(node) not in inner_attrs else None
                     if chain is not None and (chain[0] not in local or chain[0] in imports.names):
                         # `Box.strip(b)`, `key=Box.strip`.
@@ -3287,10 +3323,12 @@ class Facts:
                     if held != BUILTIN:
                         attrs.add(node.attr)
                         if held is not None:
-                            for cls in (held, *self.twins.get(held, ())):
-                                settled_classes.add(cls)
+                            for cls in (held, *twins.get(id(node.value), ())):
+                                seeds.add(cls)
+                                if id(node.value) not in unsure:
+                                    sure.add(cls)
                                 inherit(cls, node)
-                        elif not settled(node.value):
+                        if loose_kind(node.value) and not settled(node.value):
                             if node.attr in BUILTIN_ATTRS:
                                 call = call_of.get(id(node))
                                 end = call if call is not None else node
@@ -3299,7 +3337,7 @@ class Facts:
                                 far.add(node.attr)
                 elif isinstance(node, ast.Attribute) and id(node) in call_of \
                         and (node.attr in self.loose_names or self.attached_any and self.may_put(node.attr)) \
-                        and receiver_kind(node.value) is None and not settled(node.value):
+                        and loose_kind(node.value) and not settled(node.value):
                     # A name no class defines, called: one put on a class.
                     call = call_of[id(node)]
                     deferred.add((call.end_lineno, call.end_col_offset, node.attr, True))
@@ -3444,6 +3482,11 @@ class Facts:
                     # grow(self, by=SCALE)`): a constant, one of its
                     # methods, or not known.
                     named = self.method_of(owner, chain[0])
+                    if not chain[1] and chain[0] in BUILTIN_NAMES:
+                        # The builtin where the member comes after this
+                        # `def`, or in a lambda (`out=print`, then `def
+                        # print(self)`).
+                        builtins_used.add(chain[0])
                     if named is not None:
                         calls.add(named)
                     elif not plain:
@@ -3479,7 +3522,7 @@ class Facts:
             calls |= made_calls
             if unknown:
                 made_unknown.add(state)
-        found, unresolved = self.method_calls(seeds | settled_classes, attrs, far)
+        found, unresolved = self.method_calls(seeds, sure, attrs, far)
         unresolved = unresolved or put
         calls |= found
         if len(inherited) <= MAX_INHERITED_CALLS:

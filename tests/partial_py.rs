@@ -3242,14 +3242,14 @@ fn facts_follow_every_way_of_a_name_a_body_imports_from_a_module() {
     }
 }
 
-/// Reviews of PR #134: a star import may bind any name, so calling a name
-/// only a `match` block defines beside one stays an unknown call. Reading a
-/// name a loop or `:=` binds there is reading what those give: a function
-/// using such a constant stays.
+/// Reviews of PR #134: what a `def` in a `match` block does is in no
+/// record, so calling it is an unknown call, with a star import beside it
+/// or without. Reading a name a loop or `:=` binds beside a star import is
+/// reading what those give: a function using such a constant stays.
 #[test]
 fn facts_count_a_call_of_a_name_bound_beside_a_star_import() {
     let text = "for WIDTH in [3]:\n    pass\n(HEIGHT := 4)\nmatch 1:\n    case 2:\n        def log(x):\n            return x\n\n\ndef calls(k):\n    return log(k)\n\n\ndef reads(k):\n    return WIDTH + HEIGHT + k\n";
-    for (star, unknown) in [("", &[][..]), ("from stars import *\n", &["log"])] {
+    for star in ["", "from stars import *\n"] {
         let facts = facts_of(&[
             ("stars.py", "OUT = 1\n"),
             ("app.py", &format!("{star}{text}")),
@@ -3260,7 +3260,7 @@ fn facts_count_a_call_of_a_name_bound_beside_a_star_import() {
             .iter()
             .map(|(_, c)| c.as_str())
             .collect();
-        assert_eq!(calls, unknown, "{star}");
+        assert_eq!(calls, ["log"], "{star}");
         assert_eq!(of("app.py:calls").calls, ["app.py:log"], "{star}");
         let reads = of("app.py:reads");
         assert!(reads.made_unknown.is_empty(), "{star}{reads:?}");
@@ -3618,6 +3618,168 @@ def firsts(k: int) -> int:
     }
 }
 
+/// Second review of PR #134: a `def` or a class in a `match` or `except*`
+/// block was read as a name like any other, but no record says what it
+/// does: a function calling it stayed, and its output was gone. It counts
+/// as not known, also where a `def` before it binds the name too.
+#[test]
+fn suggest_counts_what_a_block_read_last_defines_as_not_known() {
+    let loud = "        def log(x):\n            print(x)\n";
+    let matched = format!("import sys\n\nmatch sys.version_info:\n    case (3, *_):\n{loud}");
+    let caught =
+        format!("try:\n    import no_such_module\nexcept* ImportError:\n    if True:\n{loud}");
+    let again = format!("def log(x):\n    return x\n\n\n{matched}");
+    for defined in [&matched, &caught, &again] {
+        for used in ["log(\"x\")", "list(map(log, [k]))"] {
+            let f = format!("def f(k: int) -> int:\n    if k > 5:\n        {used}\n    return k\n");
+            let here = [("app.py", format!("{defined}\n\n{f}"))];
+            let there = [
+                ("logs.py", defined.to_string()),
+                ("app.py", format!("from logs import log\n\n\n{f}")),
+            ];
+            for files in [&here[..], &there[..]] {
+                let files: Vec<(&str, &str)> =
+                    files.iter().map(|(n, t)| (*n, t.as_str())).collect();
+                let codes = codes_of(&files, "app.py:f");
+                assert!(
+                    codes.contains(&"dynamic".to_string()),
+                    "{files:?}: {codes:?}"
+                );
+            }
+        }
+    }
+    let text = "import sys\n\nmatch sys.version_info:\n    case (3, *_):\n        class Base:\n            def touch(self):\n                print(1)\n\n\nclass Loud(Base):\n    def go(self, k: int) -> int:\n        self.touch()\n        return k\n";
+    let facts = facts_of(&[("app.py", text)]);
+    let go = facts.functions.iter().find(|f| f.id == "app.py:Loud.go");
+    let calls = &go.expect("the method").unknown_calls;
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(calls[0].1, "self.touch");
+}
+
+/// Second review of PR #134: a hint naming a project class in one branch
+/// and an outside one in the other (`except ImportError: class Logger`)
+/// took the object for the project's, so a call on it that class has no
+/// method for (`self.log.warning(..)`) was no unknown call, and a name on
+/// an object further down was looked for in that class alone.
+#[test]
+fn suggest_takes_an_object_whose_hint_may_name_an_outside_class_as_not_known() {
+    let own = "class Logger:\n        inner: \"Inner\"\n\n        def debug(self, text):\n            return None\n\n        def touch(self):\n            return None\n";
+    let tail = |hint: &str, body: &str| {
+        format!(
+            "\n\nclass Inner:\n    def touch(self):\n        return None\n\n\nclass Store:\n    log: {hint}\n\n    def __init__(self):\n        self.log = logging.getLogger(\"a\")\n\n    def get(self, k: int) -> int:\n        {body}\n        return k\n\n\nSTORES = [Store()]\n\n\ndef f(k: int) -> int:\n    if k > 5:\n        STORES[0].get(k)\n    return k\n"
+        )
+    };
+    let first = format!(
+        "import logging\n\ntry:\n    from logging import Logger\nexcept ImportError:\n    {own}"
+    );
+    let sinks = format!("if True:\n    {own}");
+    let second = "import logging\n\ntry:\n    from sinks import Logger\nexcept ImportError:\n    from logging import Logger\n";
+    for head in [first.as_str(), second] {
+        for hint in ["Logger", "Logger | None", "\"Logger\""] {
+            for body in [
+                "self.log.warning(\"x\")",
+                "self.log.inner.touch()",
+                "log = self.log\n        log.touch()",
+            ] {
+                let app = format!("{head}{}", tail(hint, body));
+                let files = [("sinks.py", sinks.as_str()), ("app.py", app.as_str())];
+                let codes = codes_of(&files, "app.py:Store.get");
+                assert!(!codes.is_empty(), "{app}");
+                let codes = codes_of(&files, "app.py:f");
+                assert!(!codes.is_empty(), "{app}");
+            }
+        }
+    }
+    // Two project classes: what is called on it is one of theirs.
+    let two = "try:\n    from sinks import Logger\nexcept ImportError:\n    from others import Logger\n\n\ndef f(log: Logger, k: int) -> int:\n    log.debug(\"x\")\n    return k\n";
+    let facts = facts_of(&[("sinks.py", &sinks), ("others.py", &sinks), ("app.py", two)]);
+    let f = facts.functions.iter().find(|f| f.id == "app.py:f").unwrap();
+    assert_eq!(f.calls, ["others.py:Logger.debug", "sinks.py:Logger.debug"]);
+    assert!(f.unknown_calls.is_empty(), "{:?}", f.unknown_calls);
+}
+
+/// Second review of PR #134: the methods of a class only a `match` block
+/// defines kept the same names on other objects from being unknown calls
+/// where an assignment binds the class's name first.
+#[test]
+fn facts_count_a_call_a_class_in_a_match_block_has_a_method_for() {
+    for first in ["", "Sink = None\n"] {
+        let text = format!(
+            "import logging\nimport sys\n\n{first}match sys.platform:\n    case \"none\":\n        class Sink:\n            def info(self, k):\n                return k\n\n\nclass Store:\n    def __init__(self):\n        self.log = logging.getLogger(\"a\")\n\n    def get(self, k):\n        self.log.info(\"x\")\n        return k\n"
+        );
+        let facts = facts_of(&[("app.py", &text)]);
+        let get = facts.functions.iter().find(|f| f.id == "app.py:Store.get");
+        let calls = &get.expect("the method").unknown_calls;
+        assert_eq!(calls.len(), 1, "{first}{calls:?}");
+        assert_eq!(calls[0].1, "self.log.info", "{first}");
+    }
+}
+
+/// Second review of PR #134: a class given methods of computed names had
+/// the same sentence once per instance hook, 15 of them, in the reasons of
+/// every function using it. It is one sentence, and so are the hooks named.
+#[test]
+fn facts_say_once_that_instance_hooks_are_put_on_a_class() {
+    let head = "from dataclasses import dataclass\n\n\n@dataclass\nclass Box:\n    base: int\n\n\ndef make(self, *args):\n    print(args)\n\n\n";
+    let named = "인스턴스를 만들거나 읽는 방식을 바꾸는 메서드를 클래스 밖에서 붙입니다";
+    let made = "계산한 이름의 메서드를 클래스 밖에서 붙여서, 인스턴스를 만들거나 읽는 방식이 바뀔 수 있습니다";
+    let any = "for name in dir(str):\n    setattr(Box, name, make)\n";
+    let two = "Box.__setattr__ = make\nBox.__init__ = make\n";
+    for (body, expected) in [
+        (
+            two.to_string(),
+            vec![format!("{named}: __init__, __setattr__")],
+        ),
+        (any.to_string(), vec![made.to_string()]),
+        (
+            format!("{two}{any}"),
+            vec![format!("{named}: __init__, __setattr__"), made.to_string()],
+        ),
+    ] {
+        let facts = facts_of(&[("app.py", &format!("{head}{body}"))]);
+        let class = facts.classes.iter().find(|c| c.name == "Box").unwrap();
+        assert_eq!(class.why_not, expected, "{body}");
+    }
+}
+
+/// Second review of PR #134: a default is worked out where the `def`
+/// stands, so `out=print` is the builtin when the class defines its own
+/// `print` further down. Both count.
+#[test]
+fn facts_count_a_builtin_default_the_class_has_a_method_for() {
+    let text = "class R:\n    def show(self, k, out=print):\n        out.__call__(k)\n        return k\n\n    def print(self):\n        return 1\n";
+    let facts = facts_of(&[("app.py", text)]);
+    let show = facts.functions.iter().find(|f| f.id == "app.py:R.show");
+    let show = show.expect("the method");
+    assert_eq!(show.builtins, ["print"]);
+    assert_eq!(show.calls, ["app.py:R.print"]);
+}
+
+/// Second review of PR #134: the values a name is made from were known by
+/// their address alone. One made while reading (`n += "_x"`) is gone after
+/// it, and the next function's could get its address and be passed over:
+/// whether `last` counted depended on how many functions stood before it.
+#[test]
+fn facts_read_every_name_made_by_an_augmented_assignment() {
+    let head = "def noisy(self, k):\n    print(k)\n    return k\n\n\nclass P:\n    pass\n\n\n";
+    let last = "def last(cls, m):\n    m += \"n\"\n    setattr(cls, m, noisy)\n\n\nlast(P, \"ru\")\n\n\ndef uses(p: P, k):\n    return p.run(k)\n";
+    let missed: Vec<usize> = (1..=40)
+        .filter(|n| {
+            let before: String = (0..*n)
+                .map(|i| {
+                    format!(
+                        "def a{i}(cls, n):\n    n += \"_q{i}\"\n    setattr(cls, n, noisy)\n\n\n"
+                    )
+                })
+                .collect();
+            let facts = facts_of(&[("app.py", &format!("{head}{before}{last}"))]);
+            let uses = facts.functions.iter().find(|f| f.id == "app.py:uses");
+            !uses.unwrap().methods_unresolved
+        })
+        .collect();
+    assert_eq!(missed, Vec::<usize>::new());
+}
+
 /// Reviews of PR #134: names listed from an object written as a sum of
 /// 1500 terms ended the reading with a `RecursionError`. As with a short
 /// one, any name may be among them.
@@ -3633,7 +3795,10 @@ fn facts_read_names_listed_from_an_expression_too_deep_to_write_out() {
 /// Reviews of PR #134: one name bound or used n times, and n targets of one
 /// statement, each read again for every other. n = 4000 of each shape
 /// stays within twice the same number of statements binding names of their
-/// own, plus two seconds; the first reading took 5 to 60 seconds.
+/// own, plus two seconds; the first reading took 5 to 60 seconds. The last
+/// two are the second review's: a target of n names a hook is put on for n
+/// classes, and n hints naming one class or another, each other's looked at
+/// again for each.
 #[test]
 fn facts_follow_one_name_or_statement_of_4000_in_time() {
     let n = 4000;
@@ -3685,10 +3850,32 @@ fn facts_follow_one_name_or_statement_of_4000_in_time() {
             "arguments of one call",
             format!("def put({names}):\n    functools.partial(setattr, {names})"),
         ),
+        (
+            "a hook on classes of a long target",
+            format!(
+                "{}\nUSED = [{}]\nUSED[{}].__getattr__ = shout",
+                seq(&|i| format!("class C{i}:\n    pass\n"), "\n"),
+                seq(&|i| format!("C{i}"), ", "),
+                seq(&|_| "shout".to_string(), ", ")
+            ),
+        ),
+        (
+            "hints of two classes",
+            seq(
+                &|i| {
+                    format!(
+                        "try:\n    from other import A as B{i}\nexcept ImportError:\n    class B{i}:\n        def m(self):\n            return 1\n\n\ndef f{i}(b: B{i}):\n    return b.m()\n"
+                    )
+                },
+                "\n",
+            ),
+        ),
     ];
     let read = |text: &str| {
         let dir = tempfile::tempdir().unwrap();
         write(&dir.path().join("app.py"), &format!("{head}{text}\n"));
+        let other = "class A:\n    def m(self):\n        return 1\n";
+        write(&dir.path().join("other.py"), other);
         let mut fastest = f64::MAX;
         for _ in 0..2 {
             let started = Instant::now();
