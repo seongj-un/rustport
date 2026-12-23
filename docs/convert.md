@@ -344,6 +344,8 @@ ledger 실제 변환(녹화한 회차)의 보고서에서 목록 일부를 줄�
   - `number-keys`: `Set<number>`, `Map<number, …>` 필드를 가진 클래스(`f64`는 해시할 수 없어 옮기지 못함)와 그것을 쓰는 타입. 옮기지 못한 타입은 다른 모듈이 가져오지 않습니다(이유는 `notes`).
   - `number-fields`: `Infinity`, `-Infinity`, `NaN` 초기값. `f64::INFINITY`, `f64::NEG_INFINITY`, `f64::NAN`으로 씁니다.
   - `generic-class`: 제네릭 클래스의 메서드는 `impl<T: Clone + PartialEq + std::fmt::Debug> Stack<T>` 블록에 둡니다.
+  - `tuple-bases`: Python의 `namedtuple(..)`과 `NamedTuple(..)` 호출을 상속한 클래스, 규칙이 알 수 없는 상위 클래스.
+  - `python-generics`: Python의 `TypeVar`와 `Generic`, `OrderedDict`, `float("-inf")`. 키로 쓰는 타입 매개변수는 `Eq + std::hash::Hash`를 받습니다([convert-python.md](convert-python.md)).
 - 채우기: 시그니처가 바뀐 응답, `unsafe`가 든 응답, 허용 목록 밖 크레이트, 프로세스 실행, 네트워크, 원본에 없는 파일 쓰기를 거절하는 시험(`src/fill/accept/tests.rs`), 호출 상한과 429 정지(`src/fill/tests.rs`).
 - 검증 루프: 작은 TS 샘플(`tests/fixtures/convert/shout`)과 가짜 백엔드로 다음을 확인합니다(`tests/convert.rs`).
   - 잘못된 `use` 줄 자동 제거, 컴파일 수정 요청, 케이스 수정 요청

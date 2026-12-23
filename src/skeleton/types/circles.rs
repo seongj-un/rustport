@@ -296,7 +296,7 @@ impl<'d> Held<'d> {
                     self.ways_to_params(t, module, way, ways);
                 }
             }
-            RTy::Param(name) => ways.push((name, way.clone())),
+            RTy::Param(name, _) => ways.push((name, way.clone())),
             RTy::Named { path, args, .. } => {
                 if let Some(number) = self.number(path, module) {
                     let params = self.by_value[number].len();
