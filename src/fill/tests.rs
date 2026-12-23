@@ -250,3 +250,33 @@ fn python_prompts_speak_python_and_show_the_py_runtime() {
     let crate_outline = text.find("The crate: every module").unwrap();
     assert!(runtime < crate_outline);
 }
+
+/// Issue #169: a local variable is the model's to name. Where the source
+/// uses a name the checks refuse wherever it stands, the slot's line says
+/// what to write; every other prompt stays as it was (recordings key on
+/// the text), and C's `#include` and `extern` are no such names.
+#[test]
+fn a_slot_with_a_refused_name_is_told_the_name_to_write() {
+    let ir = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/py/flow/ir.json"),
+    )
+    .unwrap();
+    let program = crate::ir::Program::from_json(&ir).unwrap();
+    let s = crate::skeleton::generate(&program, "flow");
+    let mut slot = s.slots[0].clone();
+    slot.ts_source = "const included = xs.include2 + $include;".into();
+    let plain = prompt::describe_slot(&slot);
+    assert!(!plain.contains("may be named"), "{plain}");
+    slot.ts_source = "const include = 1, unsafe = include;".into();
+    let rule = "No variable, parameter, field or function may be named `unsafe`, `include` in the Rust code: write `unsafe_`, `include_`, as the crate's own names do.";
+    assert_eq!(prompt::describe_slot(&slot), format!("{plain} {rule}"));
+
+    let c = "extern int n;\n#include <stdio.h>\n# include \"a.h\"\n";
+    assert_eq!(prompt::refused_names(c, "C"), None);
+    let told = prompt::refused_names(&format!("{c}int macro = 1;\n"), "C").unwrap();
+    assert!(
+        told.contains("named `macro` in") && told.contains("write `macro_`,"),
+        "{told}"
+    );
+    assert!(prompt::refused_names("extern := 1", "Go").is_some());
+}
