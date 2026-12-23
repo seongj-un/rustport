@@ -1364,6 +1364,45 @@ def chains():
     assert_eq!(lines, [8, 9, 10, 15, 16, 17]);
 }
 
+/// Review of PR #140: `__new__`, `__init_subclass__` and
+/// `__class_getitem__` are handed the class without `@classmethod`, so a
+/// store through their first parameter is a class attribute store. Not
+/// through another parameter, nor through an object `__new__` made.
+#[test]
+fn class_attribute_stores_in_methods_handed_the_class_stop() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.py"),
+        r#"class Shop:
+    made = 0
+
+    def __new__(cls, other):
+        cls.made += 1
+        self = super().__new__(cls)
+        self.made = 2
+        other.made = 3
+        return self
+
+    def __init_subclass__(cls, /, extra=None):
+        cls.made += 1
+        extra.made = 4
+
+    def __class_getitem__(kind, key):
+        setattr(kind, "made", 5)
+        return kind
+
+    def plain(cls):
+        cls.made = 6
+"#,
+    )
+    .unwrap();
+    let lines: Vec<u32> = class_attribute_marks(dir.path())
+        .into_iter()
+        .map(|(_, line)| line)
+        .collect();
+    assert_eq!(lines, [5, 12, 16]);
+}
+
 /// Issue #120: `setattr` and `delattr` on a class are the store they
 /// stand for, in a function or at the top of a module, and so are writes
 /// through `globals()` for a module constant. `setattr` on an instance and

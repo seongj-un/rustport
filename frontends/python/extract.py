@@ -701,6 +701,9 @@ MAPPING_GENERICS = {
 }
 SET_GENERICS = {("typing", "Set"), ("typing", "FrozenSet"), ("typing", "AbstractSet"), ("collections.abc", "Set")}
 DYNAMIC_CALLS = {"eval", "exec", "compile", "__import__", "globals", "locals", "vars", "setattr", "delattr"}
+# Methods Python gives the class as their first argument without a
+# `@classmethod` (review of PR #140).
+IMPLICIT_CLASS_METHODS = {"__new__", "__init_subclass__", "__class_getitem__"}
 NAMESPACE_WRITES = {"update", "setdefault", "pop", "popitem", "clear", "__setitem__", "__delitem__"}
 DYNAMIC_DUNDERS = {"__getattr__", "__getattribute__", "__setattr__", "__delattr__", "__slots__", "__class_getitem__"}
 
@@ -2551,9 +2554,11 @@ class Extractor:
             def names_class(target):
                 """Whether `target`, the object of an attribute store, is a
                 project class: a name bound to one here (not a local of
-                the function around it), an alias assigned one, a
-                classmethod's `cls`, or a chain through modules ending at
-                one (`app.klass.Config`)."""
+                the function around it), an alias assigned one, the `cls`
+                of a classmethod or of a method Python hands the class to
+                without the decorator (`IMPLICIT_CLASS_METHODS`), or a
+                chain through modules ending at one
+                (`app.klass.Config`)."""
                 if isinstance(target, ast.Name):
                     if target.id in class_bound and not program.bound_here_at(rel, target, target.id):
                         return True
@@ -2563,8 +2568,9 @@ class Extractor:
                                  if isinstance(each, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda))]
                     inner = functions[-1] if functions else None
                     return (isinstance(inner, (ast.FunctionDef, ast.AsyncFunctionDef))
-                            and any(decorator_name(d) == "classmethod" for d in inner.decorator_list)
-                            and bool(inner.args.args) and inner.args.args[0].arg == target.id)
+                            and (inner.name in IMPLICIT_CLASS_METHODS
+                                 or any(decorator_name(d) == "classmethod" for d in inner.decorator_list))
+                            and [a.arg for a in inner.args.posonlyargs + inner.args.args][:1] == [target.id])
                 if not isinstance(target, ast.Attribute):
                     return False
                 found_chain = chain(target.value)
