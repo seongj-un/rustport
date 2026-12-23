@@ -139,9 +139,12 @@ fn read_input_inner(
     /// The entry file of `[original] run` (`python3 -B {src}/main.py` gives
     /// `main.py`): the first argument under `{src}/` ending in `.py`.
     fn python_entry(run: &[String]) -> Option<String> {
+        script(run).filter(|f| f.ends_with(".py"))
+    }
+    /// The first argument under `{src}/`.
+    fn script(run: &[String]) -> Option<String> {
         run.iter()
             .find_map(|a| a.strip_prefix("{src}/"))
-            .filter(|f| f.ends_with(".py"))
             .map(str::to_string)
     }
     let mut observed = None;
@@ -176,8 +179,9 @@ fn read_input_inner(
             }
         }
         Lang::Ts => {
-            let program = frontend::extract_ts(&src)?;
+            let mut program = frontend::extract_ts(&src)?;
             unresolved_imports(&program)?;
+            program.entry = sample.as_ref().and_then(|s| script(&s.run));
             program
         }
         Lang::Go => crate::frontend_go::extract_go(&src)?,
