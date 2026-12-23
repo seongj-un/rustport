@@ -51,7 +51,7 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
 | `void`, `never` | `()` |
 | `T[]`, `readonly T[]` | `Vec<T>` |
 | `[A, B]` | `(A, B)` |
-| `Map<K, V>`, `Record<K, V>` | `IndexMap<K, V>` (넣은 순서 유지) |
+| `Map<K, V>`, `Record<K, V>`, `{ [key: string]: V }` | `IndexMap<K, V>` (넣은 순서 유지. `Record<number, V>`와 `{ [id: number]: V }`의 키는 속성 이름이라 `String`) |
 | `Set<T>` | `IndexSet<T>` |
 | `T \| null`, `T \| undefined`, 선택 필드 `x?: T` | `Option<T>` |
 | 문자열 리터럴 유니언 `"a" \| "b"` | `enum` (`as_str`, `parse`, `ALL`, `Display`, 문자열 순서 비교) |
@@ -64,6 +64,9 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
 | `RegExp` | `regex::Regex` |
 | `unknown`, `any` | 매개변수에서는 `&impl serde::Serialize`, 다른 자리에서는 옮기지 못함 |
 
+- 속성 없이 인덱스 시그니처 하나만 있는 타입은 `Record`와 같이 옮깁니다(`interface Lines { [word: string]: number[] }`는 `pub type Lines = IndexMap<String, Vec<f64>>;`). 호출 시그니처만 있는 interface는 함수 타입입니다. 자기 자신을 담는 사전(`interface Tree { [name: string]: Tree }`)은 이유와 함께 거절합니다. 속성과 함께 있는 인덱스 시그니처(`{ total: number; [key: string]: number }`)는 속성만 옮기고, interface이면 "지원하지 않는 구문"으로 알립니다(issue #149).
+  - 한계: JavaScript 객체는 `10`처럼 정수로 읽히는 키를 작은 수부터 앞에 두는데, `IndexMap`은 넣은 순서입니다. 그런 키를 담은 객체를 도는 순서나 `JSON.stringify`의 순서가 원본과 다를 수 있습니다.
+- 함수, 블록, `namespace` 안에 선언한 타입은 모듈의 항목이 아니라서, 그 타입이 시그니처나 상수에 나오면 쓰이는 자리에 내용을 풀어 씁니다(`function longest() { interface Row { .. } .. }`의 반환 타입은 `LongestRow`를 담은 struct). 안쪽 class의 값을 돌려주는 함수는 시그니처를 모델이 정합니다(issue #148).
 - 필드 이름이 바뀌면 `#[serde(rename = "...")]`로 JSON 이름을 지킵니다. `undefined`가 될 수 있는 선택 필드는 `skip_serializing_if`로 JSON에서 빠지고, `null`이 될 수 있는 필드는 `null`로 나옵니다.
 - 모든 타입은 `Debug`, `Clone`을 받고, 가능한 경우 `PartialEq`, `serde::Serialize`, `Copy`, `Eq`, `Hash`를 받습니다.
 - 타입은 프로그램에 나온 순서로 선언하되, 필드가 아직 선언하지 않은 타입을 가리키면 그 타입을 먼저 선언합니다. 그래서 타입마다 뒤에 나오는 타입을 가리키는 사슬은 끝에서부터 출력됩니다. 이 순서는 호출 스택이 아니라 작업 목록으로 따라갑니다(issue #91, `src/skeleton/types.rs`의 `Pass::run`). 선언만이 아니라 타입 안에 든 타입도 목록의 한 칸입니다. 교차 타입이나 유니언에 든 interface는 따로 선언하지 않고 그 필드를 이름 없는 `struct`나 `enum`으로 풀어 쓰는데, 그 필드가 다음 interface를 같은 식으로 담으면 풀어 쓰는 깊이가 interface 수만큼 되기 때문입니다. 전에는 타입마다 규칙이 자기를 다시 불러서, 뒤의 클래스를 차례로 가리키는 클래스 1000개에서 `suggest`와 `convert --skeleton-only`가 스택 넘침으로 abort했습니다(Python과 TypeScript 모두). 시간이 타입 수에 비례하는지는 같은 수의 타입을 한 프로그램으로 줄 때와 작은 프로그램 여럿으로 나눠 줄 때를 견주어 고정했습니다(`chains_cycles_and_fans_of_thousands_of_types_are_declared_in_time`). 서로 가리키지 않는 타입, 타입마다 그것을 교차 타입으로 풀어 쓰는 별칭이 붙은 모양(`type M<i> = E<i> & { x: number }`), 사슬, 순환은 32000개 한 프로그램이 1000개짜리 32개의 4.5배보다 오래 걸리면 실패합니다. 잰 값은 지금 규칙이 1~1.5배이고, issue 전의 규칙이 서로 가리키지 않는 타입과 교차 타입 모양에서 18~24배입니다(이름으로 항목을 찾을 때마다 모듈을 처음부터 읽었습니다. 사슬과 순환은 그 규칙으로는 스택이 넘칩니다). 한 타입이 n개를 가리키는 모양은 필드 이름을 앞의 이름들과 견주는 일이 issue 전부터 있어서, 8000개 하나가 1000개짜리 8개의 2~4.4배 걸리고 16배를 넘으면 실패하게만 두었습니다(크기의 세제곱이면 64배). 이 시험은 시험 스레드의 2 MiB 스택에서 돌고, 실행 파일로는 `chains_and_cycles_of_thousands_of_types_do_not_run_out_of_stack`가 1000개 순환과 2000개 사슬을 돌립니다. 풀어 쓰는 사슬과 깊은 타입은 512 KiB 스택에서 돌립니다(`types_written_out_inside_each_other_stay_off_the_stack`).
