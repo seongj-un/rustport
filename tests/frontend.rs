@@ -957,12 +957,14 @@ fn a_date_of_the_project_is_not_the_librarys() {
         "export function own() { class Date { constructor(readonly y: number) {} } return new Date(3); }
 export function library() { return new Date(3); }
 export function circle(x: unknown) { interface Date { self: Date } return x as Date; }
+export function either<T>(x: T) { type Date = T extends string ? 1 : 2; return x as unknown as Date; }
 ",
     );
     let expect = owned(&[
         ("own", "!Date (of the project)"),
         ("library", "!Date"),
         ("circle", "{self: !Date (of the project)}"),
+        ("either", "!Date (of the project)"),
     ]);
     assert_eq!(types, expect);
 }

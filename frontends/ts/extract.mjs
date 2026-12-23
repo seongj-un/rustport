@@ -240,7 +240,7 @@ function convert(type, depth = 0, expandAlias = undefined) {
   if (type.isUnion()) return writtenOut(type, 2, () => ({ kind: "union", types: unionMembers(type.types, next) }));
   if (type.isIntersection()) return writtenOut(type, 2, () => ({ kind: "intersection", types: type.types.map(next) }));
   if (f & ts.TypeFlags.Object) return convertObject(type, depth, next);
-  return { kind: "other", text: checker.typeToString(type) };
+  return onlyNamed(type);
 }
 
 /** Union members, with `true | false` folded back into `boolean`. */
