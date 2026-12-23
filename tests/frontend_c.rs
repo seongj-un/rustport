@@ -1027,6 +1027,50 @@ int main(void) { return AT[0][0] + PAST[0][0] + ROWS_AT[0][0] + ROWS_PAST[0][0];
     assert_eq!(code.matches("    *b\"").count(), 4096);
 }
 
+/// PR #174 review: the limit held for one table only, so 400 lines of C
+/// took rustport's memory. The tables of all files count together, one of a
+/// header once.
+#[test]
+fn string_tables_past_the_limit_of_a_program_are_left_to_the_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let table = |name: &str| format!("static const char *const {name}[16384] = {{\"a\"}};\n");
+    for (name, source) in [
+        ("names.h", format!("{}int other(void);\n", table("SHARED"))),
+        (
+            "a.c",
+            format!(
+                "#include \"names.h\"\n{}int other(void) {{ return SHARED[0][0] + A[0][0]; }}\n",
+                table("A")
+            ),
+        ),
+        (
+            "main.c",
+            format!(
+                "#include \"names.h\"\n{}{}{}static const char *const SMALL[] = {{\"a\"}};\nint main(void) {{ return other() + SHARED[0][0] + B[0][0] + C[0][0] + D[0][0] + SMALL[0][0]; }}\n",
+                table("B"),
+                table("C"),
+                table("D")
+            ),
+        ),
+    ] {
+        std::fs::write(dir.path().join(name), source).unwrap();
+    }
+    let skeleton = skeleton::generate(&extract_c(dir.path(), None).unwrap(), "tables");
+    let left: Vec<&str> = skeleton
+        .slots
+        .iter()
+        .filter(|s| s.unmapped.is_some())
+        .map(|s| s.ts_name.as_str())
+        .collect();
+    assert_eq!(left, ["D", "SMALL"]);
+    let files = skeleton.render_alone().files;
+    let written: usize = files
+        .values()
+        .map(|code| code.matches("    None,\n").count())
+        .sum();
+    assert_eq!(written, 4 * 16383);
+}
+
 /// Issue #160: every function and global the model types is on the screen
 /// and in the report with its reason, as for Python and TypeScript; one the
 /// rules typed is not.

@@ -120,6 +120,10 @@ struct Builder<'a> {
     /// Names of enums and enum constants the program combines
     /// ([`combined_enums`]).
     combined: BTreeSet<String>,
+    /// String tables read so far, by module and name, and the sum of their
+    /// sizes ([`Builder::table`]).
+    tables: BTreeSet<(String, String)>,
+    table_cells: u64,
     unsupported: Vec<Unsupported>,
     uses_qsort: bool,
     /// Functions the project declares (with or without a body): a call of
@@ -795,6 +799,8 @@ pub fn program(units: &[Unit], sources: &BTreeMap<String, String>, c_files: &[St
         typedef_enums: BTreeMap::new(),
         changed: changed_globals(units),
         combined: combined_enums(units),
+        tables: BTreeSet::new(),
+        table_cells: 0,
         unsupported: Vec::new(),
         uses_qsort: false,
         project_functions: decls
@@ -1284,7 +1290,7 @@ impl Builder<'_> {
                 let ty = self.ty_text(text);
                 let is_const = parsed.as_ref().is_some_and(CType::is_const);
                 let initial = clang::children(node).first();
-                let table = initial.and_then(|value| string_table(value, &ty));
+                let table = initial.and_then(|value| self.table(value, &ty, module, &name));
                 // A table of string literals is seldom declared `const`
                 // itself (`const char *NAMES[]`): what the program does
                 // with it decides (issue #160).
@@ -1307,6 +1313,25 @@ impl Builder<'_> {
             }
             _ => None,
         }
+    }
+
+    /// The entries of the string table `name` ([`string_table`]), unless it
+    /// is over [`MAX_TABLE`] or takes the tables of the program over
+    /// [`MAX_TABLES`]. One a header declares is read in every file that
+    /// includes it and counts once.
+    fn table(&mut self, node: &Value, ty: &Type, module: &str, name: &str) -> Option<Value> {
+        let cells = table_cells(ty)?;
+        let key = (module.to_string(), name.to_string());
+        let counted = self.tables.contains(&key);
+        if cells > MAX_TABLE || (!counted && self.table_cells + cells > MAX_TABLES) {
+            return None;
+        }
+        let table = string_table(node, ty)?;
+        if !counted {
+            self.tables.insert(key);
+            self.table_cells += cells;
+        }
+        Some(table)
     }
 
     fn enum_item(&self, file: &str, node: &Value, name: &str) -> Item {
@@ -1736,13 +1761,43 @@ fn string_literal(node: &Value) -> Option<Vec<u8>> {
 /// rules write out: `const char *T[1000000] = {"a"}` is one line of C.
 const MAX_TABLE: u64 = 16 * 1024;
 
+/// The same for all string tables of a program: a table is one line of C
+/// each, and rustport holds what the rules write in its own memory
+/// (PR #174 review).
+const MAX_TABLES: u64 = 4 * MAX_TABLE;
+
+/// Whether a type is C's `char` or as wide.
+fn is_char(ty: &Type) -> bool {
+    matches!(ty, Type::CInt { bits: 8, .. })
+}
+
+/// The entries of an array of texts (`char *T[n]`), or the bytes of its
+/// rows (`char T[n][m]`); `None` for any other type.
+fn table_cells(ty: &Type) -> Option<u64> {
+    let Type::CArray {
+        element,
+        len: Some(len),
+    } = ty
+    else {
+        return None;
+    };
+    match element.as_ref() {
+        Type::CPointer { target, .. } if is_char(target) => Some(*len),
+        Type::CArray {
+            element,
+            len: Some(width),
+        } if is_char(element) => len.checked_mul(*width),
+        _ => None,
+    }
+}
+
 /// The entries of a table of string literals, one for each element of the
 /// array: for `char *T[]` its texts, `null` for `NULL` or an entry left
 /// out; for `char T[n][m]` the text of each row, `""` for a row left out.
 /// `None` for any other initializer (also one with no text in it, `{0}`),
 /// a text with a NUL inside a `char *` table (C code reads up to it), one
-/// longer than its row, one that is no UTF-8 (JSON has no other text), and
-/// a table over [`MAX_TABLE`].
+/// longer than its row, and one that is no UTF-8 (JSON has no other text).
+/// The sizes are [`Builder::table`]'s to check.
 fn string_table(node: &Value, ty: &Type) -> Option<Value> {
     let Type::CArray {
         element,
@@ -1751,7 +1806,6 @@ fn string_table(node: &Value, ty: &Type) -> Option<Value> {
     else {
         return None;
     };
-    let is_char = |ty: &Type| matches!(ty, Type::CInt { bits: 8, .. });
     let row = match element.as_ref() {
         Type::CPointer { target, .. } if is_char(target) => None,
         Type::CArray {
@@ -1760,7 +1814,7 @@ fn string_table(node: &Value, ty: &Type) -> Option<Value> {
         } if is_char(element) => Some(*width),
         _ => return None,
     };
-    if clang::kind(node) != "InitListExpr" || len.checked_mul(row.unwrap_or(1))? > MAX_TABLE {
+    if clang::kind(node) != "InitListExpr" {
         return None;
     }
     // With entries left out or out of order clang prints `array_filler`
