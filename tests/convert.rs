@@ -669,6 +669,9 @@ fn every_fixture_skeleton_passes_cargo_check() {
         "pub struct Next(pub Rc<dyn Fn(&Ctx, &Next) -> String>);",
         "pub struct Ctx {\n    pub path: String,\n    pub next: Option<Next>,\n}",
         "pub fn leaves(tree: &Tree) -> f64 {",
+        // `host?: never` is a field nothing fills in.
+        "pub struct Url {\n    pub url: String,\n    #[serde(skip_serializing_if = \"Option::is_none\")]\n    pub host: Option<()>,\n}",
+        "pub fn show(url: &Url) -> String {",
     ] {
         assert!(tally.contains(expect), "{expect}\n{tally}");
     }

@@ -782,6 +782,73 @@ export function inner(n: number) { interface Row<T> { v: T; next?: Row<T> } cons
     assert_eq!(types, expect);
 }
 
+/// A member that must not be there (`host?: never`) is only `undefined` to
+/// the checker, and the annotation still says the same. Members whose type
+/// is `null`, `void` or `undefined` alone keep theirs as well.
+#[test]
+fn a_member_that_must_not_be_there_keeps_its_annotation() {
+    let (types, unsupported) = types_of(
+        r#"export interface Url { url: string; host?: never; gone: never }
+export type Outcome<T> =
+  | { success: true; data: T; error?: never }
+  | { success: false; error: string; data?: never };
+export interface Alone { a: null; b?: null; c: void; d?: void; e: undefined; f?: undefined }
+export function local(n: number) {
+  interface Row { ok: number; no?: never }
+  const row: Row = { ok: n };
+  return row;
+}
+"#,
+    );
+    assert!(unsupported.is_empty(), "{unsupported:?}");
+    let expect = owned(&[
+        ("Url", "{url: string, host: never, gone: never}"),
+        (
+            "Outcome",
+            "{success: true, data: T, error: never} | {success: false, error: string, data: never}",
+        ),
+        (
+            "Alone",
+            "{a: null, b: null, c: void, d: void, e: undefined, f: undefined}",
+        ),
+        ("local", "{ok: number, no: never}"),
+    ]);
+    assert_eq!(types, expect);
+}
+
+/// A mapped type that adds `undefined` to a member changes its type. Only
+/// the `undefined` of a `?` says nothing new.
+#[test]
+fn undefined_that_a_mapped_type_adds_is_kept() {
+    let (types, _) = types_of(
+        r#"interface Raw { name: string; n: number; maybe?: string; either: string | undefined }
+export type Row = { [K in keyof Raw]: Raw[K] | undefined };
+export type Some = Partial<Raw>;
+export type All = Required<Raw>;
+"#,
+    );
+    let expect = owned(&[
+        (
+            "Raw",
+            "{name: string, n: number, maybe: string, either: string | undefined}",
+        ),
+        (
+            "Row",
+            "{name: undefined | string, n: undefined | number, maybe: string, either: string | undefined}",
+        ),
+        // Every member is optional: `undefined` is said by that.
+        (
+            "Some",
+            "{name: string, n: number, maybe: string, either: string}",
+        ),
+        (
+            "All",
+            "{name: string, n: number, maybe: string, either: string | undefined}",
+        ),
+    ]);
+    assert_eq!(types, expect);
+}
+
 /// A type that is two kinds of thing at once has no Rust type: the reason
 /// is told instead of the part that has one.
 #[test]
