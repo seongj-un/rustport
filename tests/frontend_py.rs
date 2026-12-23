@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rustport::frontend::{self, extract_py};
-use rustport::ir::{Function, Item, Program, Type};
+use rustport::ir::{CALLBACK_OUTSIDE_V1, Function, Item, Program, Type};
 use rustport::sandbox::Limits;
 
 fn fixture(name: &str) -> PathBuf {
@@ -3593,4 +3593,429 @@ if __name__ == "__main__":
         "{:?}",
         program.unsupported
     );
+}
+
+const CALLBACK_USES: &str = r#"from __future__ import annotations
+from dataclasses import dataclass
+from functools import reduce
+from typing import Callable, Optional
+
+Fn = Callable[[int], int]
+table: dict[str, Callable[[int], int]] = {}
+items: list[Callable[[int], int]] = []
+
+
+def kept1(f: Callable[[int], int]) -> None: items.append(f)
+def kept2(f: Callable[[int], int]) -> None: table["x"] = f
+def kept3(f: Callable[[int], int]) -> dict[str, Callable[[int], int]]: return {"g": f}
+def kept4(f: Callable[[int], int]) -> list[Callable[[int], int]]:
+    every = [f]
+    return every
+def kept5(f: Callable[[int], int]) -> Callable[[int], int]:
+    g = f
+    return g
+def kept6(f: Callable[[int], int]) -> Callable[[int], int]: return lambda n: f(n)
+def kept7(f: Callable[[int], int]) -> Callable[[int], int]:
+    def inner(n: int) -> int:
+        return f(n) + 1
+    return inner
+def kept8(f: Callable[[int], int]) -> None: kept1(f)
+def kept9(f: Optional[Callable[[int], int]] = None) -> Callable[[int], int]: return f or (lambda n: n)
+def kept10(f: Callable[[int], int]) -> None: every(f)
+def kept11(f: Callable[[int], int]) -> None: use_alias(f)
+def kept12(f: Callable[[int], int]) -> None:
+    run = lambda n: f(n)
+    items.append(run)
+def kept13(f: Callable[[int], int], on: bool) -> None:
+    g = None
+    if on:
+        g = f
+    if g:
+        items.append(g)
+def kept14(f: Callable[[int], int]) -> bool: return f in items
+def kept15(f: Callable[[int], int]) -> None: kept1(f=f)
+def kept16(f: Callable[[int], int]) -> Job: return Job(f)
+
+
+def called1(f: Callable[[int], int]) -> int: return f(1)
+def called2(f: Callable[[int], int] | None = None) -> int: return f(1) if f else 0
+def called3(f: Callable[[int], int] | None) -> int:
+    if f is None:
+        return 0
+    return f(1)
+def called4(f: Callable[[int], int]) -> list[int]: return list(map(f, [1, 2]))
+def called5(f: Callable[[int], int]) -> list[int]: return [f(n) + 1 for n in [1, 2]]
+def called6(f: Callable[[int], int]) -> int: return called1(f)
+def called7(f: Callable[[int], int]) -> int:
+    twice = lambda n: f(f(n))
+    return twice(2)
+def called8(f: Callable[[int], int]) -> int:
+    def walk(n: int) -> int:
+        return n if n > 3 else walk(f(n))
+    return walk(0)
+def called9(f: Callable[[int], int]) -> int:
+    g = f
+    return g(2)
+def called10(key: Callable[[int], int]) -> list[int]: return sorted([3, 1], key=key)
+def called11(key: Callable[[int], int]) -> int: return max([3, 1], key=key)
+def called12(key: Callable[[int], int]) -> list[int]:
+    xs = [3, 1]
+    xs.sort(key=key)
+    return xs
+def called13(f: Callable[[int, int], int]) -> int: return reduce(f, [1, 2, 3])
+def called14(f: Callable[[int], int]) -> int: return called1(lambda n: f(n))
+def called15(f: Callable[[int], int], n: int) -> int: return 0 if n == 0 else called15(f, n - 1)
+def called16(f: Callable[[int], int]) -> int: return called1(f=f)
+
+
+def every(*fs: Callable[[int], int]) -> None: items.extend(fs)
+def use_alias(f: Fn) -> int: return f(1)
+
+
+@dataclass
+class Job:
+    work: Callable[[int], int]
+
+
+class Late:
+    def __init__(self, work: Callable[[int], int]) -> None:
+        self.work = work
+"#;
+
+/// A function parameter is `kept` when the function may be there after the
+/// call: in a container, a field (a dataclass's too), a result, another
+/// function that is, a library call that is not known to be done with it,
+/// or a parameter that is kept or shares its value (`Rc`). One that is only
+/// called, asked for or given to a parameter that only calls it is not
+/// (issue #158).
+#[test]
+fn function_parameters_that_outlive_the_call_are_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("main.py"), CALLBACK_USES).unwrap();
+    let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+    let mut seen = 0;
+    for item in &program.modules[0].items {
+        let Item::Function(f) = item else { continue };
+        let kept = f.name.starts_with("kept");
+        if kept || f.name.starts_with("called") {
+            assert_eq!(f.params[0].kept, kept, "{}", f.name);
+            seen += 1;
+        }
+    }
+    assert_eq!(seen, 32);
+    for name in ["Job", "Late"] {
+        let Some(Item::Class(class)) = program.item("main.py", name) else {
+            panic!("no {name}")
+        };
+        let constructor = class.constructor.as_ref().unwrap();
+        assert!(constructor.params[0].kept, "{name}");
+    }
+}
+
+/// What the functions of a type do, a call through the type does: they
+/// change their arguments and raise. A table of functions gets its type
+/// from their hints, also of functions of another module; one of functions
+/// of different types, or without hints, stays unknown (issue #158).
+#[test]
+fn a_function_type_does_what_its_functions_do() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.py"),
+        r#"from dataclasses import dataclass
+from typing import Callable
+from words import clear
+
+
+@dataclass
+class Row:
+    n: int
+
+
+def up(row: Row, by: int) -> None:
+    row.n += by
+
+
+def stop(row: Row, by: int) -> None:
+    if by > 9:
+        raise ValueError("stop")
+
+
+def loose(row, by):
+    return None
+
+
+TABLE = {"up": up, "stop": stop}
+FAR = [clear]
+MIXED = {"up": up, "clear": clear}
+LOOSE = {"loose": loose}
+
+
+def change(row: Row, f: Callable[[Row], None]) -> None: f(row)
+def each(rows: list[Row], visit: Callable[[Row, int], int]) -> None:
+    for i, r in enumerate(rows):
+        visit(r, i)
+def look(row: Row, f: Callable[[Row, str], int]) -> int: return f(row, "a")
+def risky(run: Callable[[], str]) -> str: return run()
+def safe(run: Callable[[], bool]) -> bool: return run()
+def caught(run: Callable[[], str]) -> str:
+    try:
+        return run()
+    except ValueError:
+        return ""
+def play(row: Row, name: str) -> None: TABLE[name](row, 1)
+def bump(r: Row) -> None: r.n += 1
+def fail() -> str: raise ValueError("no")
+def fine() -> bool:
+    try:
+        raise ValueError("no")
+    except ValueError:
+        return True
+
+
+def main() -> None:
+    row = Row(1)
+    change(row, bump)
+    each([row], lambda r, i: r.n)
+    look(row, lambda r, s: r.n)
+    risky(fail)
+    safe(fine)
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("words.py"),
+        "def clear(items: list[str]) -> int:\n    items.clear()\n    return 0\n",
+    )
+    .unwrap();
+    let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+    let of_type = |ty: &Type| match ty {
+        Type::Function { params, throws, .. } => {
+            Some((params.first().is_some_and(|p| p.mutated), *throws))
+        }
+        _ => None,
+    };
+    // (function, whether it changes its first parameter, whether it raises,
+    // the same of the type of its function parameter).
+    for (name, mutated, throws, expected) in [
+        ("change", true, false, Some((true, false))),
+        ("each", false, false, Some((false, false))),
+        ("look", false, false, Some((false, false))),
+        ("risky", false, true, Some((false, true))),
+        ("safe", false, false, Some((false, false))),
+        ("caught", false, false, Some((false, true))),
+        ("play", true, true, None),
+    ] {
+        let f = function(&program, "main.py", name);
+        assert_eq!((f.params[0].mutated, f.throws), (mutated, throws), "{name}");
+        let found = f.params.iter().find_map(|p| of_type(&p.ty));
+        assert_eq!(found, expected, "{name}");
+    }
+    let held = |name: &str| match program.item("main.py", name) {
+        Some(Item::Const(c)) => match &c.ty {
+            Type::Map { value, .. } => value.as_ref().clone(),
+            Type::Array { element } => element.as_ref().clone(),
+            other => panic!("{name}: {other:?}"),
+        },
+        other => panic!("{name}: {other:?}"),
+    };
+    assert_eq!(of_type(&held("TABLE")), Some((true, true)));
+    assert_eq!(of_type(&held("FAR")), Some((true, false)));
+    assert_eq!(held("MIXED"), Type::Unknown);
+    assert_eq!(held("LOOSE"), Type::Unknown);
+}
+
+const KEPT_OVER_CHANGES: &str = r#"from __future__ import annotations
+from dataclasses import dataclass, field
+from typing import Callable
+
+
+@dataclass
+class Store:
+    items: list[str] = field(default_factory=list)
+
+
+@dataclass
+class Config:
+    verbose: bool = False
+
+
+Command = Callable[[], str]
+
+
+def changed(store: Store) -> dict[str, Command]:
+    def add() -> str:  # refused
+        store.items.append("x")
+        return "ok"
+    return {"add": add, "list": lambda: ",".join(store.items)}  # refused
+
+
+def through(store: Store) -> Command:
+    items = store.items
+    def push() -> str:  # refused
+        items.append("x")
+        return ""
+    return push
+
+
+def bound(store: Store) -> Callable[[str], None]: return store.items.append  # refused
+def lister(store: Store) -> Command: return lambda: ",".join(store.items)
+def twice(store: Store) -> Command: return lister(store)
+def logger(config: Config) -> Callable[[str], str]: return lambda s: s if config.verbose else ""
+def prefixed(prefix: str, n: int) -> Command: return lambda: prefix + str(n)
+def fill(store: Store) -> None: store.items.append("f")
+def local(store: Store) -> None:
+    def add(s: str) -> None:
+        store.items.append(s)
+    add("z")
+
+
+class App:
+    def __init__(self) -> None:
+        self.store = Store()
+        self.name = "app"
+        self.commands: dict[str, Command] = {"add": self.add, "name": lambda: self.name}  # refused
+        self.commands["again"] = lambda: self.add()  # refused
+
+    def add(self) -> str:
+        self.store.items.append("a")
+        return ""
+
+    def list(self) -> Command:
+        return lister(self.store)  # refused
+
+
+class Greeter:
+    def __init__(self, prefix: str) -> None:
+        self.prefix = prefix
+
+    def maker(self) -> Callable[[str], str]:
+        return lambda s: self.greet(s)
+
+    def taken(self) -> Callable[[str], str]:
+        return self.greet
+
+    def greet(self, s: str) -> str:
+        return self.prefix + s
+
+
+class Holder:
+    def __init__(self, store: Store) -> None:
+        self.run = lister(store)
+
+    def go(self) -> str:
+        return self.run()
+
+
+def after() -> str:
+    store = Store()
+    show = twice(store=store)  # refused
+    store.items.append("a")
+    return show()
+
+
+def given() -> str:
+    store = Store()
+    h = Holder(store)  # refused
+    fill(store)
+    return h.go()
+
+
+def looped() -> str:
+    out = ""
+    store = Store()
+    for x in ["a", "b"]:
+        store.items.append(x)
+        out += lister(store)()  # refused
+    return out
+
+
+def typed(make: Callable[[Store], Command]) -> str:
+    store = Store()
+    show = make(store)  # refused
+    fill(store)
+    return show()
+
+
+def before() -> str:
+    store = Store()
+    fill(store)
+    return lister(store)()
+
+
+def made() -> str:
+    config = Config()
+    config.verbose = True
+    return logger(config)("x")
+
+
+def fresh() -> str:
+    out = ""
+    for x in ["a", "b"]:
+        store = Store()
+        store.items.append(x)
+        out += lister(store)()
+    return out
+
+
+shared = Store()
+
+
+def main() -> None:
+    show = lister(shared)  # refused
+    fill(shared)
+    local(shared)
+    app = App()
+    print(changed(Store())["add"](), through(Store())(), bound(Store())("w"), prefixed("a", 1)(), app.list()())
+    print(app.commands["name"](), Greeter("a").maker()("b"), Greeter("a").taken()("c"))
+    print(after(), given(), looped(), typed(lister), before(), made(), fresh(), show())
+
+
+if __name__ == "__main__":
+    main()
+"#;
+
+/// A kept function holds a copy of the parameters and the object it uses, a
+/// method taken off its object (`self.add`) holds that object. Where those
+/// change (in the function that makes it, in the class, or after the call
+/// that gives them), the copy would not show it, so each is marked as
+/// outside v1; where they do not, nothing is (issue #158).
+#[test]
+fn kept_functions_over_what_changes_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("main.py"), KEPT_OVER_CHANGES).unwrap();
+    let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+    let found: Vec<usize> = program
+        .unsupported
+        .iter()
+        .filter(|u| u.construct.starts_with(CALLBACK_OUTSIDE_V1))
+        .map(|u| u.line as usize)
+        .collect();
+    let expected: Vec<usize> = (1..)
+        .zip(KEPT_OVER_CHANGES.lines())
+        .filter(|(_, line)| line.contains("# refused"))
+        .map(|(n, _)| n)
+        .collect();
+    assert_eq!(expected.len(), 12);
+    assert_eq!(found, expected, "{:#?}", program.unsupported);
+}
+
+/// `Callable[..., R]` is a function of any arguments, which has no Rust
+/// type; it is no function without arguments (issue #158).
+#[test]
+fn a_callable_of_any_arguments_is_no_function_type() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.py"),
+        "from typing import Callable\n\n\ndef run(f: Callable[..., int], g: Callable[[], int]) -> int:\n    return f(1, 2) + g()\n",
+    )
+    .unwrap();
+    let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+    let run = function(&program, "main.py", "run");
+    assert_eq!(
+        run.params[0].ty,
+        Type::Other {
+            text: "Callable[..., int]".into()
+        }
+    );
+    assert!(matches!(&run.params[1].ty, Type::Function { params, .. } if params.is_empty()));
 }
