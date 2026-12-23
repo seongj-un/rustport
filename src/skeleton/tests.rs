@@ -2928,3 +2928,261 @@ fn the_reason_of_a_long_way_leaves_out_its_middle() {
         format!("타입 A1857: ... 64: {}타입 A1999: bigint", steps(1965))
     );
 }
+
+/// `items` and `statements` (their lines) as `main.ts`, next to a module
+/// that imports `names` from it.
+fn ir_main(items: Vec<serde_json::Value>, statements: &[usize], names: &[&str]) -> Program {
+    let names: Vec<_> = names
+        .iter()
+        .map(|n| serde_json::json!({"name": n, "alias": n, "type_only": false}))
+        .collect();
+    let statements: Vec<_> = statements.iter().map(|line| ir_snippet(*line)).collect();
+    let value = serde_json::json!({
+        "schema_version": 2, "lang": "typescript", "frontend": "typescript 6.0.3",
+        "unsupported": [],
+        "modules": [
+            {"file": "main.ts", "imports": [], "statements": statements, "items": items,
+             "file_modes": [{"call": "mkdirSync", "line": 4, "options": null, "mode": null, "bound": 511}]},
+            {"file": "use.ts", "statements": [], "items": [],
+             "imports": [{"from": "./main.ts", "file": "main.ts", "names": names}]},
+        ],
+    });
+    Program::from_json(&value.to_string()).unwrap()
+}
+
+/// What `main` runs, without the runtime's own lines.
+fn main_steps(main: &str) -> Vec<&str> {
+    main.lines()
+        .filter(|l| l.starts_with("    main_ts::"))
+        .map(str::trim)
+        .collect()
+}
+
+/// Issue #155: `main` runs the top-level statements and the constants
+/// computed at their place in source order, a slot for each run of
+/// statements between two such constants.
+#[test]
+fn main_runs_statements_and_the_constants_between_them_in_source_order() {
+    let string = || serde_json::json!({"kind": "string"});
+    let odd = || serde_json::json!({"kind": "other", "text": "Odd"});
+    let in_order = r#"{"in_order": true}"#;
+    let both = r#"{"in_order": true, "mutated": true}"#;
+    let pair = r#"{"in_order": true, "pattern": ["left", "right"]}"#;
+    let items = vec![
+        ir_const("early", 1, string(), in_order),
+        ir_const("match", 2, string(), in_order),
+        ir_const("lazy", 2, string(), "{}"),
+        ir_const("cache", 5, string(), both),
+        ir_const("odd", 6, odd(), in_order),
+        ir_const("left", 9, string(), pair),
+        ir_const("right", 9, string(), pair),
+        ir_const("late", 11, string(), in_order),
+    ];
+    let program = ir_main(items, &[3, 4, 8, 10], &["early", "cache", "odd", "right"]);
+    let s = generate(&program, "app");
+    let steps = [
+        "main_ts::early();",
+        "main_ts::r#match();",
+        "main_ts::module_init();",
+        "main_ts::CACHE_STATE.with(|_| ());",
+        "main_ts::ODD_STATE.with(|_| ());",
+        "main_ts::module_init_2();",
+        "main_ts::left();",
+        "main_ts::module_init_3();",
+        "main_ts::late();",
+    ];
+    let alone = s.render_alone();
+    assert_eq!(main_steps(&alone.files["src/main.rs"]), steps);
+    // The state of a constant whose type the model writes is not there
+    // before the model's function is.
+    let unwritten = s.render(&Filled::default());
+    let without: Vec<&str> = steps
+        .into_iter()
+        .filter(|l| !l.contains("ODD_STATE"))
+        .collect();
+    assert_eq!(main_steps(&unwritten.files["src/main.rs"]), without);
+    // Each run holds its own statements, and only the one with the folder
+    // may make one.
+    let runs: Vec<(&str, &str, bool)> = s
+        .slots
+        .iter()
+        .filter(|slot| slot.kind == SlotKind::ModuleInit)
+        .map(|slot| (slot.id.as_str(), slot.ts_name.as_str(), slot.writes_files))
+        .collect();
+    assert_eq!(
+        runs,
+        [
+            (
+                "main_ts::module_init",
+                "(top-level statements, lines 3-4)",
+                true
+            ),
+            (
+                "main_ts::module_init_2",
+                "(top-level statements, lines 8-8)",
+                false
+            ),
+            (
+                "main_ts::module_init_3",
+                "(top-level statements, lines 10-10)",
+                false
+            ),
+        ]
+    );
+    let header = &s
+        .modules
+        .iter()
+        .find(|m| m.name == "main_ts")
+        .unwrap()
+        .header;
+    for expect in [
+        "static EARLY_CELL: std::cell::OnceCell<String> = const { std::cell::OnceCell::new() };",
+        "pub fn early() -> String {\n    EARLY_CELL.with(|cell| cell.get_or_init(init_value_of_early).clone())\n}",
+        "pub fn r#match() -> String {\n    MATCH_CELL.with(|cell| cell.get_or_init(init_value_of_match).clone())\n}",
+        "static LEFT_RIGHT_VALUES: std::cell::OnceCell<(String, String)>",
+        "LEFT_RIGHT_VALUES.with(|cell| cell.get_or_init(init_values_of_left_right).1.clone())",
+        "pub static CACHE_STATE: std::cell::RefCell<String> = std::cell::RefCell::new(cache());",
+    ] {
+        assert!(header.contains(expect), "{expect}\n{header}");
+    }
+    assert!(!header.contains("LAZY"), "{header}");
+    let user = &s
+        .modules
+        .iter()
+        .find(|m| m.name == "use_ts")
+        .unwrap()
+        .header;
+    assert!(
+        user.contains("use crate::main_ts::{CACHE_STATE, ODD_STATE, cache, early, odd, right};"),
+        "{user}"
+    );
+    let asked = |id: &str| crate::fill::prompt::describe_slot(s.slot(id).unwrap());
+    assert!(
+        asked("main_ts::init_value_of_early")
+            .contains("the value of the TypeScript constant `early`: src/main.rs runs it once"),
+        "{}",
+        asked("main_ts::init_value_of_early")
+    );
+    assert!(
+        asked("main_ts::init_values_of_left_right")
+            .contains("gives the names left, right, as a tuple in that order"),
+        "{}",
+        asked("main_ts::init_values_of_left_right")
+    );
+    let run = s.slot("main_ts::module_init_2").unwrap();
+    assert!(
+        asked(&run.id).contains(&format!("and no others, in order; main() calls it once at start, between the constants computed before and after them:\n```ts\n{}\n```", run.ts_source)),
+        "{}",
+        asked(&run.id)
+    );
+}
+
+/// One run of statements is `module_init` as it was, also with constants
+/// computed before or after all of it.
+#[test]
+fn one_run_of_statements_keeps_its_name_and_its_words() {
+    let string = || serde_json::json!({"kind": "string"});
+    let items = vec![
+        ir_const("early", 1, string(), r#"{"in_order": true}"#),
+        ir_const("late", 9, string(), r#"{"in_order": true}"#),
+    ];
+    let s = generate(&ir_main(items, &[3, 4], &[]), "app");
+    assert_eq!(
+        main_steps(&s.main_rs()),
+        [
+            "main_ts::early();",
+            "main_ts::module_init();",
+            "main_ts::late();"
+        ]
+    );
+    let slot = s.slot("main_ts::module_init").unwrap();
+    assert_eq!(slot.ts_name, "(top-level statements)");
+    assert_eq!(
+        crate::fill::prompt::describe_slot(slot),
+        "- `pub fn module_init()` (free function, TypeScript `(top-level statements)`). It runs the module's top-level statements, in order; main() calls it once at start."
+    );
+}
+
+/// Issue #155: without a Rust type for one name of a destructuring there is
+/// no value to keep for them together: none is declared, and the report
+/// says why, also where another module imports one.
+#[test]
+fn a_destructuring_with_a_name_of_no_rust_type_is_left_out_with_the_reason() {
+    let pair = r#"{"in_order": true, "pattern": ["left", "right"]}"#;
+    let items = vec![
+        ir_const("left", 1, serde_json::json!({"kind": "string"}), pair),
+        ir_const("right", 1, serde_json::json!({"kind": "bigint"}), pair),
+    ];
+    let s = generate(&ir_main(items, &[3], &["left"]), "app");
+    assert_eq!(
+        s.notes,
+        [
+            "main.ts: 최상위 구조 분해(left, right)의 right 타입을 정하지 못해 묶은 이름을 모두 옮기지 못했습니다: bigint",
+            "use.ts: ./main.ts에서 가져오는 left를 찾지 못했습니다",
+        ]
+    );
+    let ids: Vec<&str> = s.slots.iter().map(|slot| slot.id.as_str()).collect();
+    assert_eq!(ids, ["main_ts::module_init"]);
+    assert_eq!(main_steps(&s.main_rs()), ["main_ts::module_init();"]);
+}
+
+/// The first value of a `let` with a literal is written by the rules when
+/// the literal is a value of its Rust type.
+#[test]
+fn literal_first_values_of_typescript_state_are_the_rules() {
+    let state = |literal: &str| format!(r#"{{"mutated": true, "literal": {literal}}}"#);
+    let maybe =
+        serde_json::json!({"kind": "union", "types": [{"kind": "number"}, {"kind": "null"}]});
+    let items = vec![
+        ir_const("n", 1, serde_json::json!({"kind": "number"}), &state("1")),
+        ir_const(
+            "half",
+            2,
+            serde_json::json!({"kind": "number"}),
+            &state("0.5"),
+        ),
+        ir_const(
+            "s",
+            3,
+            serde_json::json!({"kind": "string"}),
+            &state(r#""a\"b""#),
+        ),
+        ir_const(
+            "on",
+            4,
+            serde_json::json!({"kind": "boolean"}),
+            &state("false"),
+        ),
+        ir_const("maybe", 5, maybe, &state("1")),
+        ir_const(
+            "fixed",
+            6,
+            serde_json::json!({"kind": "number"}),
+            r#"{"literal": 1}"#,
+        ),
+    ];
+    let s = generate(&ir_main(items, &[], &[]), "app");
+    let body = |name: &str| {
+        s.slot(&format!("main_ts::{name}"))
+            .unwrap()
+            .rule_body
+            .clone()
+    };
+    assert_eq!(body("n").as_deref(), Some("{\n    1.0\n}"));
+    assert_eq!(body("half").as_deref(), Some("{\n    0.5\n}"));
+    assert_eq!(
+        body("s").as_deref(),
+        Some("{\n    \"a\\\"b\".to_string()\n}")
+    );
+    assert_eq!(body("on").as_deref(), Some("{\n    false\n}"));
+    // An `Option`: the model writes it.
+    assert_eq!(body("maybe"), None);
+    assert!(s.slot("main_ts::fixed").is_none());
+    let header = &s
+        .modules
+        .iter()
+        .find(|m| m.name == "main_ts")
+        .unwrap()
+        .header;
+    assert!(header.contains("pub const FIXED: f64 = 1.0;"), "{header}");
+}

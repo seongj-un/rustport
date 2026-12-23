@@ -425,10 +425,14 @@ function fieldOf(symbol, at, depth = 0) {
 /** Every function-like unit (functions, arrow constants, methods,
  * constructors) by its declaration node, for the throw and mutation passes. */
 const units = new Map();
-/** IR constants by their declaration node, for the mutation pass. */
+/** IR constants by their declaration node (a variable, or a name in a
+ * top-level destructuring), for the mutation pass. */
 const constItems = new Map();
-/** Each module's top-level code (its statements and constant
- * initializers), for the mutation pass. */
+/** The code that gives constants their first values (an initializer, with
+ * the defaults of a pattern), and the constants it is for. */
+const constValues = [];
+/** Each module's top-level code (its statements and the first values of
+ * its variables), for the mutation pass. */
 const topLevelBodies = [];
 /** Static field initializers of every class: they run when the module
  * does, so they count as top-level code. */
@@ -969,8 +973,7 @@ function fsModule(e) {
   return decl !== undefined && fsImport(decl);
 }
 
-/** A `const` at the top of a module whose value is not a function: what
- * `constItem` turns into an IR constant. */
+/** A `const` at the top of a module whose value is not a function. */
 function isModuleConst(decl) {
   return decl !== undefined && ts.isVariableDeclaration(decl) && ts.isIdentifier(decl.name)
     && ts.isVariableDeclarationList(decl.parent) && (decl.parent.flags & ts.NodeFlags.Const) !== 0
@@ -1011,6 +1014,43 @@ function unchangeable(type) {
   return (type.flags & UNCHANGEABLE) !== 0;
 }
 
+/** The variable the name `id` reads: in `{ rows }` the variable, not the
+ * property the checker gives for the same node. */
+function namedSymbol(id) {
+  const symbol = ts.isShorthandPropertyAssignment(id.parent) && id.parent.name === id
+    ? checker.getShorthandAssignmentValueSymbol(id.parent) : checker.getSymbolAtLocation(id);
+  return targetSymbol(symbol);
+}
+
+/** The name an expression starts at: `rows` of `rows[0].cells.at(1)`. */
+function rootName(e) {
+  e = bare(e);
+  while (ts.isPropertyAccessExpression(e) || ts.isElementAccessExpression(e) || ts.isCallExpression(e)) e = bare(e.expression);
+  return ts.isIdentifier(e) ? e : undefined;
+}
+
+/** Whether a call or `new` that runs no unit does nothing but give a value
+ * (issue #155): the language's own functions but `Math.random`, a project
+ * class with nothing to run, and a function held by a parameter or a local
+ * name (its code was read where it was written). Anything else (`console`,
+ * `process`, `node:fs`) may read or change what is outside the program. */
+function onlyGivesValue(call) {
+  const callee = bare(call.expression);
+  if (ts.isNewExpression(call)) {
+    const cls = ts.isIdentifier(callee) ? declarationOf(namedSymbol(callee)) : undefined;
+    if (cls && ts.isClassDeclaration(cls) && isProjectFile(cls.getSourceFile())) return true;
+  }
+  if (callee.kind === ts.SyntaxKind.SuperKeyword) return true;
+  const made = checker.getResolvedSignature(call)?.declaration;
+  if (made === undefined) return false;
+  if (isLibFile(made.getSourceFile())) {
+    return !(ts.isPropertyAccessExpression(callee) && callee.name.text === "random" && isGlobalName(callee.expression, "Math"));
+  }
+  const root = rootName(callee);
+  const decl = root && declarationOf(namedSymbol(root));
+  return decl !== undefined && isProjectFile(decl.getSourceFile()) && ts.findAncestor(decl, ts.isFunctionLike) !== undefined;
+}
+
 /** The unit a function name stands for when it is passed as a callback
  * (`rooms.forEach(markBooked)`): a function declaration, or a `const`
  * holding an arrow or function expression, also through an import. */
@@ -1044,6 +1084,9 @@ function scanUnit(body, params) {
     throws: false, callees: new Set(), thisMutated: false, thisCallees: new Set(), mutated: new Set(),
     paramCallees: new Map(), constsMutated: new Set(), constCallees: new Map(), argUses: [],
     calls: new Set(), localTime: [],
+    // For what depends on when it runs (issue #155): something read or
+    // changed outside the program, and the module variables it names.
+    effects: false, reads: new Set(),
   };
   const paramSymbols = new Map(params.map((p) => [checker.getSymbolAtLocation(p.name), p.name.text]));
   // Local names and what they hold (as `value` gives it).
@@ -1051,7 +1094,7 @@ function scanUnit(body, params) {
   const constant = (symbol) => {
     const target = targetSymbol(symbol);
     const decl = target?.valueDeclaration ?? target?.declarations?.[0];
-    return isModuleConst(decl) ? { who: decl, copy: false } : undefined;
+    return constItems.has(decl) ? { who: decl, copy: false } : undefined;
   };
   // What an expression's value is part of: `{ who, copy }`, `who` being
   // "this", a parameter's name or a module constant's declaration, and
@@ -1126,19 +1169,25 @@ function scanUnit(body, params) {
     let e = target;
     while (ts.isParenthesizedExpression(e) || ts.isNonNullExpression(e)) e = e.expression;
     if (ts.isPropertyAccessExpression(e) || ts.isElementAccessExpression(e)) changed(value(e.expression));
+    // `process.exitCode = 1`
+    const root = rootName(e);
+    if (root !== undefined && !isProjectFile(declarationOf(namedSymbol(root))?.getSourceFile())) facts.effects = true;
   };
   const visit = (node, caught) => {
     // Every unit this code can run: called (also inside `try`) or passed
     // as a value (`items.map(format)`), for what the entry point reaches.
     // A name in a type (`e: Event`) runs nothing (issue #35).
     if (ts.isIdentifier(node) && !ts.isPartOfTypeNode(node)) {
-      let d = targetSymbol(checker.getSymbolAtLocation(node))?.valueDeclaration;
+      let d = namedSymbol(node)?.valueDeclaration;
+      if (constItems.has(d)) facts.reads.add(d);
       if (d && ts.isVariableDeclaration(d)) d = d.initializer;
       if (d && units.has(d)) facts.calls.add(d);
     }
+    if (ts.isAwaitExpression(node)) facts.effects = true;
     if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
       const decl = resolvedDeclaration(node);
       if (decl !== undefined) facts.calls.add(decl);
+      else if (!onlyGivesValue(node)) facts.effects = true;
       const local = localTimeUse(node);
       if (local !== undefined) {
         facts.localTime.push({ node, name: local });
@@ -1151,7 +1200,7 @@ function scanUnit(body, params) {
     if (ts.isForOfStatement(node) && ts.isVariableDeclarationList(node.initializer)) {
       for (const d of node.initializer.declarations) bind(d.name, element(value(node.expression)));
     }
-    if (ts.isVariableDeclaration(node) && node.initializer && !isModuleConst(node)) {
+    if (ts.isVariableDeclaration(node) && node.initializer) {
       bind(node.name, value(node.initializer));
     }
     if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken && ts.isIdentifier(node.left)) {
@@ -2189,8 +2238,155 @@ function classItem(node) {
   };
 }
 
-function constItem(statement, decl) {
+/** The variables a file assigns to, by symbol, read once per file: `x = 1`,
+ * `x += 1`, `x++`, `[x, { y: x }] = ..`, `for (x of ..)`. */
+const assignedNames = new Map();
+function assignedIn(sf) {
+  if (assignedNames.has(sf)) return assignedNames.get(sf);
+  const found = new Set();
+  const target = (e) => {
+    e = bare(e);
+    if (ts.isIdentifier(e)) found.add(namedSymbol(e));
+    else if (ts.isArrayLiteralExpression(e)) e.elements.forEach(target);
+    else if (ts.isSpreadElement(e)) target(e.expression);
+    // `[x = 1] = ..`
+    else if (ts.isBinaryExpression(e)) target(e.left);
+    else if (ts.isObjectLiteralExpression(e)) {
+      for (const p of e.properties) {
+        if (ts.isShorthandPropertyAssignment(p)) target(p.name);
+        else if (ts.isPropertyAssignment(p)) target(p.initializer);
+        else if (ts.isSpreadAssignment(p)) target(p.expression);
+      }
+    }
+  };
+  const visit = (node) => {
+    if (ts.isBinaryExpression(node) && ASSIGNMENTS.has(node.operatorToken.kind)) target(node.left);
+    if ((ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node))
+      && (node.operator === ts.SyntaxKind.PlusPlusToken || node.operator === ts.SyntaxKind.MinusMinusToken)) target(node.operand);
+    if ((ts.isForOfStatement(node) || ts.isForInStatement(node)) && !ts.isVariableDeclarationList(node.initializer)) {
+      target(node.initializer);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  assignedNames.set(sf, found);
+  return found;
+}
+
+/** Whether the program assigns the top-level variable `decl` again. Only
+ * its own file can: an import is read-only. */
+const reassigned = (decl) => assignedIn(decl.getSourceFile()).has(checker.getSymbolAtLocation(decl.name));
+
+/** `ty` with `undefined` among its values (once). */
+function orUndefined(ty) {
+  if (ty.kind === "any" || ty.kind === "unknown" || ty.kind === "undefined") return ty;
+  const types = ty.kind === "union" ? ty.types : [ty];
+  return types.some((t) => t.kind === "undefined") ? ty : { kind: "union", types: [...types, { kind: "undefined" }] };
+}
+
+/** A variable of a module's top level (issue #155): a `const`, `let` or
+ * `var` is one item, a destructuring one for each name it binds. A `let`
+ * the program never assigns again is as good as a `const`; another one is
+ * state, as a `const` some code changes in place is. The first values are
+ * top-level code. */
+function topLevelVariable(statement, decl, module, topLevel) {
+  const { flags } = statement.declarationList;
+  const isConst = (flags & ts.NodeFlags.Const) !== 0;
   const init = decl.initializer;
+  const refuse = (construct) => {
+    markUnsupported(statement, construct);
+    if (init) topLevel.push(init);
+  };
+  if ((flags & ts.NodeFlags.Using) !== 0) return refuse("top-level using");
+  if (!isConst && hasModifier(statement, ts.SyntaxKind.DeclareKeyword)) return refuse("declare let or var");
+  if (!ts.isIdentifier(decl.name)) return topLevelPattern(statement, decl, module, topLevel);
+  if ((checker.getSymbolAtLocation(decl.name)?.declarations ?? []).filter(ts.isVariableDeclaration).length > 1) {
+    return refuse("top-level var declared more than once");
+  }
+  const changes = !isConst && reassigned(decl);
+  if (init && (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) && !changes) {
+    module.items.push(functionOf(init, decl.name.text, isExported(statement), statement, true));
+    return;
+  }
+  const item = constItem(statement, decl);
+  item.mutated = changes;
+  // `let path: string;`: `undefined` until the program assigns it.
+  if (!isConst && !init) item.ty = orUndefined(item.ty);
+  module.items.push(item);
+  if (init) {
+    topLevel.push(init);
+    constValues.push({ code: [init], items: [item] });
+  }
+}
+
+/** `const [a, b = 1] = ..`, `let { x, y: { z }, ...rest } = ..`: an item for
+ * each name, `pattern` naming them all when there are several, since one
+ * value is computed for them together. */
+function topLevelPattern(statement, decl, module, topLevel) {
+  const code = [decl.initializer];
+  const bound = [];
+  const walk = (pattern) => {
+    for (const el of pattern.elements) {
+      if (ts.isOmittedExpression(el)) continue;
+      if (el.propertyName && ts.isComputedPropertyName(el.propertyName)) code.push(el.propertyName.expression);
+      if (el.initializer) code.push(el.initializer);
+      if (ts.isIdentifier(el.name)) bound.push(el);
+      else walk(el.name);
+    }
+  };
+  walk(decl.name);
+  topLevel.push(...code);
+  // `const { floor } = Math`, `const { readFileSync } = fs`: another name
+  // for the runtime's function, as an import gives it. Its calls are read
+  // where they are.
+  const runtime = bound.filter((el) => namesRuntimeFunction(decl.initializer, el));
+  if (runtime.length > 0) {
+    const names = runtime.map((el) => el.name.text).join(", ");
+    notes.push(`${relOf(decl.getSourceFile())}:${spanOf(statement).line}: ${names}: 런타임 함수를 꺼낸 이름이라 상수로 두지 않습니다. 쓰는 자리에서 그 함수를 부릅니다`);
+  }
+  const kept = bound.filter((el) => !runtime.includes(el));
+  if (bound.length === 0) markUnsupported(statement, "top-level destructuring that binds no name");
+  const items = kept.map((el) => {
+    const item = constItem(statement, el);
+    item.mutated = reassigned(el);
+    if (mayBeMissing(el)) item.ty = orUndefined(item.ty);
+    if (kept.length > 1) item.pattern = kept.map((k) => k.name.text);
+    return item;
+  });
+  module.items.push(...items);
+  if (items.length > 0) constValues.push({ code, items });
+}
+
+/** Whether the name `el` takes a function out of a runtime object: a
+ * module of Node's (whose types the frontend does not have) or a global. */
+function namesRuntimeFunction(from, el) {
+  from = bare(from);
+  if (!ts.isIdentifier(from)) return false;
+  const decl = declarationOf(checker.getSymbolAtLocation(from));
+  const imported = decl && importDeclarationOf(decl);
+  if (imported ? imported.moduleSpecifier.text.startsWith(".") : isProjectFile(decl?.getSourceFile())) return false;
+  const type = checker.getTypeAtLocation(el.name);
+  if (checker.getSignaturesOfType(type, ts.SignatureKind.Call).length > 0) return true;
+  return (type.flags & ts.TypeFlags.Any) !== 0 && !isProcessObject(from);
+}
+
+/** Whether nothing may be there for the name `el`, which the checker does
+ * not say: past the end of an array (not a tuple), or a key a dictionary
+ * may lack. `const [, path] = process.argv.slice(2)` has a `path` that is
+ * `string` to the checker and `undefined` to the program. */
+function mayBeMissing(el) {
+  if (el.initializer !== undefined || el.dotDotDotToken !== undefined) return false;
+  const whole = checker.getTypeAtLocation(el.parent);
+  if (whole.flags & ts.TypeFlags.Any) return false;
+  if (ts.isArrayBindingPattern(el.parent)) return !checker.isTupleType(whole);
+  const key = el.propertyName ?? el.name;
+  if (ts.isComputedPropertyName(key)) return true;
+  return checker.getPropertyOfType(whole, key.text) === undefined;
+}
+
+/** An IR constant: `decl` is a variable, or a name in a destructuring. */
+function constItem(statement, decl) {
+  const init = ts.isVariableDeclaration(decl) ? decl.initializer : undefined;
   let literal = null;
   if (init) {
     if (ts.isStringLiteral(init) || ts.isNoSubstitutionTemplateLiteral(init)) literal = init.text;
@@ -2263,8 +2459,8 @@ function importOf(node, fromFile) {
 function moduleOf(rel) {
   const sf = program.getSourceFile(path.join(root, rel));
   const module = { file: rel, imports: [], items: [], statements: [] };
-  // Code that runs at the top level: the statements and the initializers
-  // of constants (functions are units of their own).
+  // Code that runs at the top level: the statements and the first values
+  // of variables (functions are units of their own).
   const topLevel = [];
   const statements = [];
   for (const statement of sf.statements) {
@@ -2288,19 +2484,7 @@ function moduleOf(rel) {
       // `default`, as the class beside it.
       module.items.push(functionOf(statement, statement.name?.text ?? "default", isExported(statement), undefined, true));
     } else if (ts.isVariableStatement(statement)) {
-      const isConst = (statement.declarationList.flags & ts.NodeFlags.Const) !== 0;
-      for (const decl of statement.declarationList.declarations) {
-        if (!isConst) {
-          markUnsupported(statement, "top-level let or var");
-        } else if (!ts.isIdentifier(decl.name)) {
-          markUnsupported(statement, "top-level destructuring");
-        } else if (decl.initializer && (ts.isArrowFunction(decl.initializer) || ts.isFunctionExpression(decl.initializer))) {
-          module.items.push(functionOf(decl.initializer, decl.name.text, isExported(statement), statement, true));
-        } else {
-          module.items.push(constItem(statement, decl));
-          if (decl.initializer) topLevel.push(decl.initializer);
-        }
-      }
+      for (const decl of statement.declarationList.declarations) topLevelVariable(statement, decl, module, topLevel);
     } else if (ts.isEnumDeclaration(statement)) {
       markUnsupported(statement, "enum");
     } else if (ts.isModuleDeclaration(statement)) {
@@ -2329,6 +2513,7 @@ function moduleOf(rel) {
   return module;
 }
 
+const notes = [];
 const modules = files.map(moduleOf);
 
 // Scanning resolves calls to known units only, so it waits until every
@@ -2404,6 +2589,26 @@ for (const facts of [...[...units.values()].map((u) => u.facts), ...topLevelFact
   }
 }
 
+// A first value that depends on when it is computed (it reads a variable
+// the program changes) or does something besides (it prints, reads stdin,
+// throws) is computed once, at its place among the top-level statements
+// (issue #155). Any other gives the same value whenever it is read.
+const timed = (facts) => facts.effects || facts.throws || facts.localTime.length > 0
+  || [...facts.reads].some((decl) => constItems.get(decl).mutated);
+const callersOf = new Map();
+for (const [decl, unit] of units) {
+  for (const callee of unit.facts.calls) {
+    if (!callersOf.has(callee)) callersOf.set(callee, []);
+    callersOf.get(callee).push(decl);
+  }
+}
+const timedUnits = new Set([...units].filter(([, unit]) => timed(unit.facts)).map(([decl]) => decl));
+for (const decl of timedUnits) for (const caller of callersOf.get(decl) ?? []) timedUnits.add(caller);
+for (const { code, items } of constValues) {
+  const facts = scanUnit(code, []);
+  if (timed(facts) || [...facts.calls].some((decl) => timedUnits.has(decl))) for (const item of items) item.in_order = true;
+}
+
 // Local time where the entry point can reach it stops the conversion
 // before any model call; in code nothing runs, it is only a note. The
 // top-level code of every module is where running starts (a module the
@@ -2416,7 +2621,6 @@ while (pending.length > 0) {
   reached.add(decl);
   pending.push(...units.get(decl).facts.calls);
 }
-const notes = [];
 const localUses = [
   ...topLevelFacts.flatMap((facts) => facts.localTime.map((use) => ({ ...use, runs: true }))),
   ...[...units.entries()].flatMap(([decl, unit]) => unit.facts.localTime.map((use) => ({ ...use, runs: reached.has(decl) }))),

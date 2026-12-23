@@ -677,6 +677,15 @@ fn describe(slot: &Slot, words: &Words) -> String {
                 slot.ts_name
             )
         }
+        // TypeScript: a cell's value (issue #155).
+        SlotKind::Constant if slot.name.starts_with("init_values_of_") => format!(
+            " It returns the values the top-level destructuring gives the names {}, as a tuple in that order, defaults applied and None where the original has undefined. src/main.rs or the first read runs it once; code reads each name through the function of that name the rules wrote.",
+            slot.ts_name
+        ),
+        SlotKind::Constant if slot.name.starts_with("init_value_of_") => format!(
+            " It returns the value of the {lang} constant `{}`: src/main.rs runs it once, at its place among the top-level statements, and the function the rules wrote for that constant keeps it; code reads the constant through that function.",
+            slot.ts_name
+        ),
         SlotKind::Constant => format!(
             " It returns the value of the {lang} constant; it is called wherever the constant is read."
         ),
@@ -694,6 +703,12 @@ fn describe(slot: &Slot, words: &Words) -> String {
                 " It returns the initial value of a {lang} constant that functions change. The value lives in the thread-local `{state}` {declared}: everywhere the constant is read or changed, use `{state}.with_borrow(|v| ...)` or `{state}.with_borrow_mut(|v| ...)`, never this function."
             )
         }
+        // One of several runs of statements, with constants computed
+        // between them (issue #155).
+        SlotKind::ModuleInit if slot.ts_name != "(top-level statements)" => format!(
+            " It runs these top-level statements of the module and no others, in order; main() calls it once at start, between the constants computed before and after them:\n```{}\n{}\n```",
+            words.fence, slot.ts_source
+        ),
         SlotKind::ModuleInit => {
             " It runs the module's top-level statements, in order; main() calls it once at start."
                 .to_string()

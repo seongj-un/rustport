@@ -664,6 +664,30 @@ fn every_fixture_skeleton_passes_cargo_check() {
     ] {
         assert!(main.contains(expect), "{expect}\n{main}");
     }
+    // `let` and destructuring at the top of a module, and first values
+    // computed at their place (issue #155).
+    let out = dir.path().join("top-level-names/src");
+    let main = fs::read_to_string(out.join("main.rs")).unwrap();
+    assert!(
+        main.contains("    main_ts::x();\n    main_ts::module_init();\n    main_ts::before();\n    main_ts::seen();\n    main_ts::module_init_2();\n    main_ts::after();\n    main_ts::module_init_3();\n    js::exit("),
+        "{main}"
+    );
+    let main = fs::read_to_string(out.join("main_ts.rs")).unwrap();
+    for expect in [
+        "use crate::counter::{TOTAL_STATE, count, total};",
+        "pub static NEXT_ID_STATE: std::cell::RefCell<f64> = std::cell::RefCell::new(next_id());",
+        "pub fn next_id() -> f64 {\n    1.0\n}",
+        "pub const INDENT: &str = \"  \";",
+        "pub static UNSET_STATE: std::cell::RefCell<Option<String>>",
+        "pub fn second() -> Option<String> {\n    FIRST_SECOND_VALUES.with(|cell| cell.get_or_init(init_values_of_first_second).1.clone())\n}",
+        "pub fn init_values_of_first_second() -> (String, Option<String>) {",
+        "pub static LOW_STATE: std::cell::RefCell<f64> = std::cell::RefCell::new(low());",
+        "pub fn rest() -> Rest {",
+        "pub fn seen() -> f64 {\n    SEEN_CELL.with(|cell| cell.get_or_init(init_value_of_seen).clone())\n}",
+    ] {
+        assert!(main.contains(expect), "{expect}\n{main}");
+    }
+    assert!(!main.contains("fn floor"), "{main}");
     // Constants that functions change live in thread-locals; a
     // TypeScript-private field is printed by JSON.stringify, a #field not.
     let code = fs::read_to_string(dir.path().join("shared-state/src/main_ts.rs")).unwrap();

@@ -311,7 +311,6 @@ fn unsupported_constructs_are_listed_not_dropped() {
         "import from a package",
         "enum",
         "namespace",
-        "top-level let or var",
         "async function",
         "constructor parameter property",
         "accessor",
@@ -670,6 +669,232 @@ fn types_that_double_at_every_level_are_cut() {
     assert!(json.len() < 32 << 20, "{} bytes", json.len());
     assert!(json.contains("\"text\":\"Partial<D"), "nothing was cut");
     assert_eq!(function(&program, "a.ts", "twice").params.len(), 1);
+}
+
+/// The IR of a project of one file, `main.ts`.
+fn read_main(text: &str) -> rustport::ir::Program {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir(&src).unwrap();
+    fs::write(src.join("main.ts"), text).unwrap();
+    extract_ts(&src).unwrap_or_else(|e| panic!("{e:?}"))
+}
+
+/// The constants of `main.ts`: name, type, `mutated`, `in_order`.
+fn constants(program: &rustport::ir::Program) -> Vec<(String, Type, bool, bool)> {
+    let consts = program.modules[0].items.iter().filter_map(|i| match i {
+        Item::Const(c) => Some((c.name.clone(), c.ty.clone(), c.mutated, c.in_order)),
+        _ => None,
+    });
+    consts.collect()
+}
+
+/// Issue #155: a top-level `let` or `var` is a constant, state when
+/// something assigns it (each way there is to), and `undefined` until then
+/// without a first value.
+#[test]
+fn top_level_lets_are_constants_and_state_when_assigned() {
+    let text = "let plain = 1;\nlet set = 1;\nlet added = 1;\nlet counted = 1;\nlet swapped = 1;\nlet looped = \"\";\nlet held: number[] = [];\nlet late: string;\nlet maybe: string | undefined;\nvar old = true;\nlet arrow = (n: number) => n + 1;\nlet other = (n: number) => n + 1;\nexport function change(): void {\n  let plain = 3;\n  plain = 4;\n  set = 2;\n  added += 2;\n  counted++;\n  [swapped] = [2];\n  for (looped of [\"a\"]) held.push(1);\n  late = \"x\";\n  other = arrow;\n}\n";
+    let program = read_main(text);
+    assert!(program.unsupported.is_empty(), "{:?}", program.unsupported);
+    let number = || Type::Number;
+    let late = || Type::Union {
+        types: vec![Type::String, Type::Undefined],
+    };
+    let maybe = Type::Union {
+        types: vec![Type::Undefined, Type::String],
+    };
+    let found = constants(&program);
+    let function = found.iter().find(|c| c.0 == "other").unwrap().1.clone();
+    assert!(matches!(function, Type::Function { .. }), "{function:?}");
+    let numbers = Type::Array {
+        element: Box::new(Type::Number),
+    };
+    let expect = [
+        ("plain", number(), false),
+        ("set", number(), true),
+        ("added", number(), true),
+        ("counted", number(), true),
+        ("swapped", number(), true),
+        ("looped", Type::String, true),
+        ("held", numbers, true),
+        ("late", late(), true),
+        // Never assigned: still `undefined`, which its type says already.
+        ("maybe", maybe, false),
+        ("old", Type::Boolean, false),
+        ("other", function, true),
+    ];
+    let expect: Vec<_> = expect
+        .into_iter()
+        .map(|(name, ty, mutated)| (name.to_string(), ty, mutated, false))
+        .collect();
+    assert_eq!(found, expect);
+    // Assigned nowhere, a function in a `let` is that function.
+    assert_eq!(
+        function_of(&program, "arrow").params[0].ty,
+        Type::Number,
+        "{program:?}"
+    );
+}
+
+fn function_of<'a>(program: &'a rustport::ir::Program, name: &str) -> &'a rustport::ir::Function {
+    function(program, "main.ts", name)
+}
+
+/// A top-level destructuring gives a constant for each name it binds, and
+/// `undefined` where the checker does not say a value may be missing.
+#[test]
+fn top_level_destructuring_binds_a_constant_for_each_name() {
+    let text = "interface Box { at: { x: number; y?: number }; tags: string[]; pair: [number, boolean] }\ndeclare function box(): Box;\nconst [first = \"x\", , third, ...more] = \"a b\".split(\" \");\nconst { at: { x, y: height = 2 }, tags: [tag], pair: [one, two], ...rest } = box();\nconst counts: Record<string, number> = { a: 1 };\nconst { a, b = 0 } = counts;\nlet [low, high] = [1, 2];\nconst { length } = \"abc\";\nconst { floor, max } = Math;\nexport function swap(): void {\n  [low, high] = [high, low];\n}\n";
+    let program = read_main(text);
+    let missing = |ty: Type| Type::Union {
+        types: vec![ty, Type::Undefined],
+    };
+    let text_of = |i: &Item| serde_json::to_value(i).unwrap();
+    let rest = program.item("main.ts", "rest").map(text_of).unwrap();
+    assert_eq!(rest["ty"]["kind"], "object", "{rest}");
+    assert_eq!(rest["ty"]["fields"], serde_json::json!([]), "{rest}");
+    let found: Vec<_> = constants(&program)
+        .into_iter()
+        .filter(|c| c.0 != "rest" && c.0 != "counts")
+        .map(|(name, ty, mutated, _)| (name, ty, mutated))
+        .collect();
+    let strings = Type::Array {
+        element: Box::new(Type::String),
+    };
+    let expect = [
+        ("first", Type::String, false),
+        ("third", missing(Type::String), false),
+        ("more", strings, false),
+        ("x", Type::Number, false),
+        ("height", Type::Number, false),
+        ("tag", missing(Type::String), false),
+        // A tuple (`[1, 2]` below is one too) has its elements.
+        ("one", Type::Number, false),
+        ("two", Type::Boolean, false),
+        ("a", missing(Type::Number), false),
+        ("b", Type::Number, false),
+        ("low", Type::Number, true),
+        ("high", Type::Number, true),
+        ("length", Type::Number, false),
+    ]
+    .map(|(name, ty, mutated)| (name.to_string(), ty, mutated));
+    assert_eq!(found, expect);
+    let pattern = |name: &str| match program.item("main.ts", name) {
+        Some(Item::Const(c)) => c.pattern.clone(),
+        other => panic!("{name}: {other:?}"),
+    };
+    assert_eq!(pattern("third"), ["first", "third", "more"]);
+    assert_eq!(
+        pattern("rest"),
+        ["x", "height", "tag", "one", "two", "rest"]
+    );
+    // One name needs no list.
+    assert!(pattern("length").is_empty());
+    // `floor` is the runtime's function under another name.
+    assert!(program.item("main.ts", "floor").is_none());
+    assert_eq!(
+        program.notes,
+        [
+            "main.ts:9: floor, max: 런타임 함수를 꺼낸 이름이라 상수로 두지 않습니다. 쓰는 자리에서 그 함수를 부릅니다"
+        ]
+    );
+    assert_eq!(program.unsupported.len(), 1, "{:?}", program.unsupported);
+    assert_eq!(program.unsupported[0].construct, "overload signature");
+}
+
+/// Declarations the rules have no place for are listed with their reason.
+#[test]
+fn top_level_variables_without_a_place_are_listed() {
+    let program = read_main(
+        "var twice = 1;\nvar twice = 2;\ndeclare let ambient: number;\nconst {} = { a: 1 };\nexport const ok = 1;\n",
+    );
+    let found: Vec<(u32, &str)> = program
+        .unsupported
+        .iter()
+        .map(|u| (u.line, u.construct.as_str()))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            (1, "top-level var declared more than once"),
+            (2, "top-level var declared more than once"),
+            (3, "declare let or var"),
+            (4, "top-level destructuring that binds no name"),
+        ]
+    );
+    assert_eq!(constants(&program).len(), 1);
+}
+
+/// Issue #155: a first value that reads what the program changes, or does
+/// something besides giving a value, is computed at its place; any other
+/// is not.
+#[test]
+fn first_values_that_depend_on_when_they_run_are_computed_in_order() {
+    let text = "import { readFileSync } from \"node:fs\";\nlet next = 1;\nconst table = new Map([[\"a\", 1]]);\nfunction pure(n: number): number {\n  const seen: number[] = [];\n  for (let i = 0; i < n; i++) seen.push(i);\n  return seen.length;\n}\nfunction take(): number {\n  return next++;\n}\nfunction through(): number {\n  return pure(take());\n}\nfunction strict(s: string): number {\n  if (s === \"\") throw new Error(\"empty\");\n  return s.length;\n}\nclass Quiet {\n  size = 1;\n}\nclass Loud {\n  constructor() {\n    console.log(\"made\");\n  }\n}\nconst quiet1 = pure(3) + (table.get(\"a\") ?? 0);\nconst quiet2 = [3, 1].map((x) => x * 2).sort();\nconst quiet3 = new Quiet();\nconst quiet4 = { next: 1 };\nconst timed1 = next;\nconst timed2 = through();\nconst timed3 = readFileSync(\"a\", \"utf8\");\nconst timed4 = strict(\"a\");\nconst timed5 = new Loud();\nconst timed6 = Math.random();\nconst timed7 = { next };\nconst [timed8, timed9] = [take(), 1];\nconst after = timed2 + 1;\n";
+    let program = read_main(text);
+    let order: Vec<(String, bool)> = constants(&program)
+        .into_iter()
+        .map(|(name, _, _, in_order)| (name, in_order))
+        .collect();
+    let expect = [
+        ("next", false),
+        ("table", false),
+        ("quiet1", false),
+        ("quiet2", false),
+        ("quiet3", false),
+        ("quiet4", false),
+        ("timed1", true),
+        ("timed2", true),
+        ("timed3", true),
+        ("timed4", true),
+        ("timed5", true),
+        ("timed6", true),
+        ("timed7", true),
+        ("timed8", true),
+        ("timed9", true),
+        // Read after `timed2` is there, whenever it is read.
+        ("after", false),
+    ]
+    .map(|(name, in_order)| (name.to_string(), in_order));
+    assert_eq!(order, expect);
+}
+
+/// Issue #155: a function called only by the first value of a `let`, a
+/// destructuring or one of its defaults runs when the program does, so
+/// what it calls outside the v1 range is listed as such, as for a `const`.
+#[test]
+fn first_values_of_lets_and_patterns_reach_the_functions_they_call() {
+    for value in [
+        "const got = stamp();",
+        "let got = stamp();",
+        "var got = stamp();",
+        "const { at } = stamp();",
+        "const [got = stamp()] = [];",
+        "const { a: { at } = stamp() } = {} as { a?: { at: number } };",
+        "let got = { stamp };",
+    ] {
+        let program = read_main(&format!(
+            "function stamp(): {{ at: number }} {{\n  return {{ at: Date.now() }};\n}}\n{value}\n"
+        ));
+        let found: Vec<(u32, &str)> = program
+            .unsupported
+            .iter()
+            .map(|u| (u.line, u.construct.as_str()))
+            .collect();
+        assert_eq!(
+            found,
+            [(2, "local time outside the v1 range (Date.now)")],
+            "{value}"
+        );
+        assert!(program.notes.is_empty(), "{value}: {:?}", program.notes);
+    }
+    // Called by nothing: a note only.
+    let program = read_main(
+        "function stamp(): { at: number } {\n  return { at: Date.now() };\n}\nlet got = 1;\n",
+    );
+    assert!(program.unsupported.is_empty(), "{:?}", program.unsupported);
+    assert_eq!(program.notes.len(), 1, "{:?}", program.notes);
 }
 
 #[test]
