@@ -125,6 +125,71 @@ fn int_overflow_stops_instead_of_saturating_or_wrapping() {
     }));
 }
 
+/// The sums CPython 3.12.13 and 3.13.15 print differently from 3.14
+/// (`SUMS`): an int added to a float sum loses what the addition rounds
+/// away, and only floats keep it.
+const SUMS_BEFORE_3_14: &[(&[Num], &str)] = &[
+    (
+        &[
+            Num::Float(54.96),
+            Num::Float(86.1),
+            Num::Int(77),
+            Num::Float(52.32),
+            Num::Float(67.14),
+            Num::Int(388),
+            Num::Float(4.28),
+            Num::Float(82.36),
+            Num::Int(304),
+        ],
+        "1116.1599999999999",
+    ),
+    (
+        &[
+            Num::Float(98.81),
+            Num::Int(63),
+            Num::Int(437),
+            Num::Float(48.35),
+            Num::Float(6.66),
+        ],
+        "653.8199999999999",
+    ),
+    (
+        &[Num::Float(0.5), Num::Int(1 << 53), Num::Int(1), Num::Int(1)],
+        "9007199254740992.0",
+    ),
+    (&[Num::Float(0.1), Num::Float(0.2), Num::Float(0.3)], "0.6"),
+];
+
+/// One test: the version is the program's, so two tests at once would
+/// change it for each other.
+#[test]
+fn sums_match_cpython() {
+    let show = |start: Num, items: &[Num]| py::str(&py::sum(items.iter().copied(), start));
+    for (start, items, want) in SUMS {
+        assert_eq!(show(*start, items), *want, "sum({items:?}, {start:?})");
+    }
+    // As the prompt writes the calls, with the items the signatures have.
+    assert_eq!(py::sum(vec![0.1, 0.2, 0.3], 0).as_f64(), 0.6);
+    assert_eq!(py::str(&py::sum([0.1, 0.2, 0.3], 0.5)), "1.1");
+    assert_eq!(py::str(&py::sum(Vec::<f64>::new(), 0)), "0");
+    assert_eq!(py::str(&py::sum([1_i64, 2], 0)), "3");
+
+    py::set_python_minor(13);
+    let before: Vec<String> = SUMS_BEFORE_3_14
+        .iter()
+        .map(|(items, _)| show(Num::Int(0), items))
+        .collect();
+    py::set_python_minor(14);
+    let want: Vec<&str> = SUMS_BEFORE_3_14.iter().map(|(_, want)| *want).collect();
+    assert_eq!(before, want);
+}
+
+#[test]
+#[should_panic(expected = "outside rustport v1")]
+fn a_sum_of_ints_beyond_64_bits_stops() {
+    py::sum([i64::MAX, 1], 0);
+}
+
 #[test]
 fn rounding_and_division_match_cpython() {
     for (x, n, want) in ROUND {

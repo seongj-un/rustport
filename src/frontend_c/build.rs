@@ -741,6 +741,8 @@ pub fn program(units: &[Unit], sources: &BTreeMap<String, String>, c_files: &[St
         notes,
         entry,
         regex_helper_calls: Vec::new(),
+        float_sums: Vec::new(),
+        python: None,
     }
 }
 
