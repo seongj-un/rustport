@@ -342,6 +342,16 @@ fn init_key(file: &str, name: &str) -> Option<String> {
     (nth.is_empty() || nth.starts_with('#')).then(|| format!("init@{file}{nth}"))
 }
 
+/// The names of the cell of the package variable `rust` and of the function
+/// that gives its initial value, `r#as` as `as`.
+fn cell_names(rust: &str) -> (String, String) {
+    let name = names::bare(rust);
+    (
+        format!("{}_CELL", name.to_uppercase()),
+        format!("init_value_of_{name}"),
+    )
+}
+
 /// `int` is `i64`, `uint8` `u8`, `rune` `i32` (linux/amd64 widths).
 fn int_name(bits: u8, signed: bool) -> String {
     format!("{}{bits}", if signed { "i" } else { "u" })
@@ -1532,8 +1542,7 @@ impl Gen<'_> {
         if c.flag_target
             && let Ok(ty) = self.cell_ty(c, dir)
         {
-            let cell = format!("{}_CELL", rust.to_uppercase());
-            let value = format!("init_value_of_{rust}");
+            let (cell, value) = cell_names(&rust);
             let _ = write!(
                 out.header,
                 "\nthread_local! {{\n    static {cell}: std::cell::OnceCell<{ty}> = const {{ std::cell::OnceCell::new() }};\n}}\n\n/// Go `var {name}`, the destination of a `flag.*Var(&{name}, ..)`: one shared pointer, which the flag functions write. `&{name}` given to flag is `&{rust}()`, reading `{name}` is `{rust}().get()`, assigning is `{rust}().set(v)`.\npub fn {rust}() -> {ty} {{\n    {cell}.with(|cell| cell.get_or_init({value}).clone())\n}}\n",
@@ -1647,8 +1656,7 @@ impl Gen<'_> {
         if c.before_main()
             && let Ok(ty) = self.cell_ty(c, dir)
         {
-            let cell = format!("{}_CELL", rust.to_uppercase());
-            let value = format!("init_value_of_{rust}");
+            let (cell, value) = cell_names(&rust);
             let (kept, start) = self.cell_value(c, ty.clone(), &value);
             let _ = write!(
                 out.header,

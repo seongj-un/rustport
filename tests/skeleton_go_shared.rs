@@ -497,6 +497,33 @@ fn every_init_of_a_file_runs() {
     }
 }
 
+/// A package variable whose name is a Rust keyword: its cell and the
+/// function that gives its initial value have names of their own.
+#[test]
+fn a_variable_named_like_a_keyword_has_a_cell() {
+    let (s, r) = rendered(&[(
+        "main.go",
+        "package main\n\nimport (\n\t\"flag\"\n\t\"fmt\"\n)\n\ntype A interface{ N() int }\n\ntype t struct{ n int }\n\nfunc (t *t) N() int { return t.n }\n\nvar as = []A{&t{1}}\n\nvar loop bool\n\nfunc main() {\n\tflag.BoolVar(&loop, \"loop\", false, \"\")\n\tflag.Parse()\n\tfmt.Println(as[0].N(), loop)\n}\n",
+    )]);
+    has(
+        &r.files["src/main_go.rs"],
+        &[
+            "static AS_CELL: ",
+            "pub fn r#as() -> std::rc::Rc<Vec<std::rc::Rc<dyn A>>> {",
+            "static LOOP_CELL: ",
+            "pub fn r#loop() -> go::Ptr<bool> {",
+        ],
+    );
+    assert_eq!(
+        signature(&s, "main_go::init_value_of_as"),
+        "pub fn init_value_of_as() -> Vec<std::rc::Rc<dyn A>>"
+    );
+    assert_eq!(
+        signature(&s, "main_go::init_value_of_loop"),
+        "pub fn init_value_of_loop() -> go::Ptr<bool>"
+    );
+}
+
 /// An interface the rules cannot write is an enum the model writes: the
 /// cells and states name it, and the skeleton alone builds with an empty
 /// type in its place. A type the model writes that implements a trait of

@@ -661,10 +661,13 @@ fn describe(slot: &Slot, words: &Words) -> String {
         // Go: a package variable's cell (`init_value_of_x`), its value read
         // on every use, or its state's first value (`go_rules`).
         SlotKind::Constant if words.lang == GO.lang => match slot.name.strip_prefix("init_value_of_") {
-            Some(cell) => format!(
-                " It returns the initial value of the Go package variable `{}`: src/main.rs calls it once, before `init` and `main`, in Go's initialization order, and the cell function `{cell}()` the rules wrote keeps it; code reads the variable through `{cell}()`.",
-                slot.ts_name
-            ),
+            Some(cell) => {
+                let cell = crate::skeleton::names::escape(cell.to_string());
+                format!(
+                    " It returns the initial value of the Go package variable `{}`: src/main.rs calls it once, before `init` and `main`, in Go's initialization order, and the cell function `{cell}()` the rules wrote keeps it; code reads the variable through `{cell}()`.",
+                    slot.ts_name
+                )
+            }
             None => format!(
                 " It returns the value of the Go package variable `{}`; it is called wherever the variable is read.",
                 slot.ts_name
