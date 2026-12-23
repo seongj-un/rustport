@@ -2578,7 +2578,8 @@ impl TextIO {
         self.inner.borrow().name.clone()
     }
 
-    fn load(&self) -> Result<(), PyErr> {
+    /// Reads the whole file or standard input, once.
+    fn read_source(&self) -> Result<(), PyErr> {
         let mut s = self.inner.borrow_mut();
         if s.text.is_some() {
             return Ok(());
@@ -2608,7 +2609,7 @@ impl TextIO {
 
     /// `f.read()`: the rest of the stream.
     pub fn read(&self) -> Result<String, PyErr> {
-        self.load()?;
+        self.read_source()?;
         let mut s = self.inner.borrow_mut();
         let at = s.at;
         let text = s.text.as_ref().expect("loaded");
@@ -2620,7 +2621,7 @@ impl TextIO {
     /// `f.readline()`: the next line with its line break, `""` at the end.
     /// With `newline=""`, `\r`, `\n` and `\r\n` all end a line.
     pub fn readline(&self) -> Result<String, PyErr> {
-        self.load()?;
+        self.read_source()?;
         let mut s = self.inner.borrow_mut();
         let text = s.text.as_ref().expect("loaded");
         let mut end = s.at;
