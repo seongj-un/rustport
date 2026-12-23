@@ -4670,7 +4670,10 @@ fn a_c_date_format_that_may_be_printed_reads_errno() {
 /// of arguments (the security review of PR #127): the parentheses are
 /// `typeof`'s own. A local, a file-scope one and a field may all print
 /// the date format they are handed. One with a list, through `typeof` of
-/// a pointer (clang resolves it) or written out, is read by its list.
+/// a pointer (clang resolves it) or written out, is read by its list. A
+/// cast in the `typeof`'s own expression shows a list that is not the
+/// callee's (the second security review of PR #127), and a function that
+/// takes a `typeof (printf) *` may print through it.
 #[test]
 fn a_c_callee_behind_a_typeof_may_print_a_date_format() {
     let dir = tempfile::tempdir().unwrap();
@@ -4691,6 +4694,17 @@ fn a_c_callee_behind_a_typeof_may_print_a_date_format() {
             (
                 "struct ops {\n    __typeof__(printf) *log;\n};\n",
                 "    struct ops ops = {printf};\n    ops.log(\"%Y-%m-%d\\n\");\n",
+                "main",
+            ),
+            // The `(*)(` of a cast inside the `typeof`.
+            (
+                "struct ops {\n    int (*log)(const char *, ...);\n};\nstatic struct ops OPS = {printf};\nstatic struct ops *pick(int n)\n{\n    return n ? &OPS : NULL;\n}\n",
+                "    __typeof__(*((struct ops *(*)(int))pick)(1)->log) *say = printf;\n    say(\"%Y-%m-%d\\n\");\n",
+                "main",
+            ),
+            (
+                "static void apply(__typeof__(printf) *say, const char *fmt)\n{\n    say(fmt);\n}\n",
+                "    apply(printf, \"%Y-%m-%d\\n\");\n",
                 "main",
             ),
         ],
