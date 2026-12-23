@@ -1024,3 +1024,40 @@ fn assert_temp_base_empty(cache: &Path) {
         .collect();
     assert!(left.is_empty(), "temporary folders left behind: {left:?}");
 }
+
+/// Issue #163: rustport cannot give `-fsigned-char` to a compiler a script
+/// calls. Where C's `char` has no sign the run says so; elsewhere the flag
+/// changes nothing and there is nothing to say.
+#[test]
+fn a_c_build_by_a_script_is_noted_where_char_has_no_sign() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sample = tmp.path().join("script");
+    write(
+        &sample.join("src/main.c"),
+        "#include <stdio.h>\nint main(void) { puts(\"ok\"); return 0; }\n",
+    );
+    write(
+        &sample.join("src/build.sh"),
+        "exec cc -o \"$1\" \"$2/main.c\" $3\n",
+    );
+    write(&sample.join("cases/main/case.toml"), "args = []\n");
+    let toml = |more: &str| {
+        format!(
+            "name = \"script\"\nlang = \"c\"\ndescription = \"test sample\"\n\n[original]\nbuild = [\"sh\", \"{{src}}/build.sh\", \"{{bin}}\", \"{{src}}\"{more}]\nrun = [\"{{bin}}\"]\n\n[rust]\nbin = \"script\"\n"
+        )
+    };
+    for (more, noted) in [
+        ("", std::ffi::c_char::MIN == 0),
+        (", \"-fsigned-char\"", false),
+    ] {
+        write(&sample.join("sample.toml"), &toml(more));
+        let out = rustport().arg("record").arg(&sample).output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+        assert_eq!(
+            stderr_text(&out).contains("-fsigned-char를 더하지 못했습니다"),
+            noted,
+            "{more:?}: {}",
+            stderr_text(&out)
+        );
+    }
+}
