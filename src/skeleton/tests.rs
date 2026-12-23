@@ -478,6 +478,7 @@ fn python_fixture_skeletons_pass_cargo_check() {
         "followup",
         "opens",
         "records",
+        "sums",
     ] {
         let (passed, report) = cargo_check(&generate(&python_fixture(name), "demo"));
         assert!(passed, "{name}: {report}");
@@ -757,6 +758,33 @@ fn python_main_runs_loaded_modules_then_the_main_guard() {
         s.slot("main_py::main_guard").unwrap().kind,
         SlotKind::EntryPoint
     );
+}
+
+/// `main` tells the runtime's `sum` which Python the original ran with
+/// (issue #188): only for a program that may add floats, only below 3.14,
+/// and the version that ran the cases before the frontend's own.
+#[test]
+fn python_main_names_the_version_a_float_sum_depends_on() {
+    let main = |fixture: &str, frontend: &str, ran: Option<&str>| {
+        let mut program = python_fixture(fixture);
+        program.frontend = frontend.into();
+        program.python = ran.map(str::to_string);
+        generate(&program, "demo").main_rs()
+    };
+    let text = main("sums", "python 3.13.15", None);
+    let call = text.find("    py::set_python_minor(13);\n").expect(&text);
+    assert!(call < text.find("ledger::main_guard();").unwrap(), "{text}");
+    assert!(
+        main("sums", "python 3.14.9", Some("3.12.3")).contains("    py::set_python_minor(12);\n")
+    );
+    for (fixture, frontend, ran) in [
+        ("sums", "python 3.14.0", None),
+        ("sums", "python 3.12.3", Some("3.14.9")),
+        ("commands", "python 3.12.3", None),
+    ] {
+        let text = main(fixture, frontend, ran);
+        assert!(!text.contains("set_python_minor"), "{fixture}: {text}");
+    }
 }
 
 #[test]
