@@ -699,6 +699,49 @@ fn an_enum_whose_values_are_combined_is_left_to_the_model() {
     }
 }
 
+/// PR #174 review: a C type named like one of Rust's hid it: `Option` in
+/// the type of a table with `NULL`, `Vec` in the arguments of `main`.
+#[test]
+fn a_c_type_does_not_take_a_name_rust_code_uses() {
+    let cases = [
+        (
+            r#"typedef enum { OFF, ON } option;
+static const char *LIST[] = {"a", "b", NULL};
+static option flip(option o) { return o == ON ? OFF : ON; }
+int main(void) { return LIST[flip(ON)] == NULL; }
+"#,
+            vec![
+                "pub enum Option2 {",
+                "pub const LIST: &[Option<&[u8]>] = &[",
+                "fn flip(mut o: Option2) -> Option2 {",
+            ],
+        ),
+        (
+            r#"typedef struct { double x, y; } vec;
+typedef struct { char text[8]; } string;
+typedef struct { int code; } result;
+typedef int box;
+static result len(vec v, string s, box b) { result r = {(int)v.x + s.text[0] + b}; return r; }
+int main(int argc, char **argv) { vec v = {1, 2}; string s = {"a"}; return len(v, s, argc).code + argv[0][0]; }
+"#,
+            vec![
+                "pub struct Vec2 {",
+                "pub type Box2 = i32;",
+                "fn len(mut v: Vec2, mut s: String2, mut b: Box2) -> Result2 {",
+                "pub fn main(mut argc: i32, mut argv: &[Vec<u8>]) -> i32 {",
+            ],
+        ),
+    ];
+    for (source, wanted) in cases {
+        let source = format!("#include <stddef.h>\n{source}");
+        let skeleton = skeleton::generate(&program_of(&source), "names");
+        let code = &skeleton.render_alone().files["src/main_c.rs"];
+        for want in wanted {
+            assert!(code.contains(want), "{want}\n---\n{code}");
+        }
+    }
+}
+
 /// Issue #160: a table of string literals the program only reads is a
 /// constant whether or not it is declared `const`; one the program may
 /// change is shared state, and one that is more than literals the model's,

@@ -638,6 +638,12 @@ fn every_fixture_skeleton_passes_cargo_check() {
         (&names, "pub fn parse_level(mut text: &[u8]) -> Level {"),
         (&names, "pub fn show_paint(mut p: Paint) {"),
         (&main, "fn next(mut l: Level) -> Level {"),
+        // `option` and `vec` do not hide Rust's (PR #174 review).
+        (&main, "fn area(mut v: Vec2, mut o: Option2) -> i32 {"),
+        (
+            &main,
+            "pub fn main(mut argc: i32, mut argv: &[Vec<u8>]) -> i32 {",
+        ),
         (
             &names,
             "pub const LEVELS: &[&[u8]] = &[\n    b\"low\",\n    b\"mid\",\n    b\"high\",\n];",

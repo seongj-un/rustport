@@ -3,6 +3,12 @@
 
 #include "names.h"
 
+/* Names of Rust types the skeleton uses itself. */
+typedef enum { OFF, ON } option;
+typedef struct {
+    int x, y;
+} vec;
+
 /* Only read: constants. */
 static const char *WORDS[] = {"alpha", "\"b\"\n", "한글", NULL};
 static const char *GAPS[4] = {[2] = "two"};
@@ -53,6 +59,11 @@ static const char *word(int i)
     return WORDS[STEPS - 1];
 }
 
+static int area(vec v, option o)
+{
+    return o == ON ? v.x * v.y : 0;
+}
+
 static level next(level l)
 {
     return l == HIGH ? LOW : (level)(l + 1);
@@ -75,6 +86,7 @@ int main(int argc, char **argv)
     printf("%s %s %s %s\n", SWAP[0], BUF[0], BUF[1], AGAIN[1]);
     for (const char **p = ORDER; *p; p++)
         printf("%s ", *p);
-    printf("%s %s\n", MIXED[1], CUT[0]);
+    vec v = {3, 4};
+    printf("%s %s %d\n", MIXED[1], CUT[0], area(v, ON));
     return 0;
 }

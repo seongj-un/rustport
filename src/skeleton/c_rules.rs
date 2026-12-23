@@ -22,6 +22,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
+use super::types::RESERVED_TYPE_NAMES;
 use super::{CEntry, RESERVED_MODULES, RustModule, Skeleton, Slot, SlotKind, module_order, names};
 use crate::ir::{self, Item, Param, Program, Type, is_length_name};
 use crate::text::escape_controls;
@@ -357,11 +358,16 @@ impl Gen<'_> {
         let mut taken: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let mut rust_name = |file: &str, name: &str| {
             // Every module imports `crate::c::Arg`: a C type `arg` must not
-            // take that name (issue #28).
+            // take that name (issue #28). Nor may `option`, `vec` or
+            // `string` hide Rust's: a table with `NULL` is of `Option`,
+            // `main` takes a `Vec`, and bodies use the rest of the prelude
+            // (PR #174 review).
             let used = taken
                 .entry(file.to_string())
                 .or_insert_with(|| BTreeSet::from(["Arg".to_string()]));
-            let n = names::unique(names::pascal(name), |n| used.contains(n));
+            let n = names::unique(names::pascal(name), |n| {
+                RESERVED_TYPE_NAMES.contains(&n) || used.contains(n)
+            });
             used.insert(n.clone());
             n
         };
