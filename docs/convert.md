@@ -40,6 +40,7 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
 - `a/b.ts`는 `src/a_b.rs`가 됩니다. Rust나 뼈대가 쓰는 이름(`main`, `js`, `thrown`, `lib`, `std` 등)과 `process`는 `_ts`를 붙입니다(`main.ts`는 `main_ts`, `process.ts`는 `process_ts`). `process`는 검사가 `process::` 경로를 어디서나 `std::process`로 읽어, 규칙이 쓴 `use crate::process::{...}`가 변환 전체를 멈추게 하기 때문입니다. Python도 같습니다(`process.py`는 `process_py`).
 - 함수, 메서드, 변수 이름은 snake_case, 타입은 PascalCase, 리터럴 상수는 SCREAMING_SNAKE_CASE입니다. Rust 예약어와 겹치면 `_`를 붙입니다. 자유 함수, 상수, import, 매개변수, 필드 이름 `process`도 `process_`가 됩니다. 필드는 `#[serde(rename = "process")]`로 JSON 이름을 지킵니다. 검사는 매크로 호출 안의 `process`(`println!("{}", process(x))`)를 `std::process` 모듈로 보고 거절하기 때문입니다(`r#process`도 `process`로 읽습니다).
 - import는 `use crate::<모듈>::{...}`가 됩니다. 별칭 import는 `as`로 옮깁니다. `node:fs` 같은 런타임 모듈은 `src/js.rs`가 대신합니다.
+- 규칙이 쓰는 주석과 알림(보고서의 `notes`와 `frontend_notes`, 화면의 `참고`, `프런트엔드`, `범위 밖` 줄)에 나오는 원문의 이름, 파일 경로, 타입은 줄을 끊거나 글의 방향을 바꾸는 문자(줄바꿈과 ESC 같은 제어 문자, U+2028, U+2029, U+202A~U+202E, U+2066~U+2069)를 `\n`, `\u{1b}` 같은 표기로 바꿔 적습니다. 그런 이름이 주석을 끊고 크레이트의 코드가 되거나 알림을 여러 줄로 나누지 않게 하기 위해서이고(issue #136), 그런 문자가 없는 이름은 그대로 나옵니다.
 
 ### 타입
 
@@ -100,7 +101,7 @@ target/debug/rustport compare samples/ts/ledger --rust /tmp/ledger-rs --target-d
 
 라이브러리의 `Date`는 런타임의 `js::Date`(UTC, `Copy`)로 옮깁니다. 매개변수는 값으로 받고 반환과 필드도 `js::Date`입니다. `js::Date`에는 `Serialize`가 없으므로 `Date` 필드가 있는 타입은 `Clone`만 붙고, 그 값을 `JSON.stringify`로 쓰는 코드는 모델이 씁니다.
 
-중간 표현의 `unsupported` 목록(프런트엔드가 표현하지 못한 구문)도 보고서 `notes`에 그대로 남습니다.
+중간 표현의 `unsupported` 목록(프런트엔드가 표현하지 못한 구문)도 보고서 `notes`에 남습니다.
 
 ### 함수 자리
 
