@@ -368,16 +368,28 @@ pub(crate) fn cargo_spec(
 
 /// Runs a cargo step and turns a failure into an error with cargo's output.
 pub(crate) fn cargo_step(spec: &Spec, what: &str) -> Result<(), Error> {
+    cargo_step_stdout(spec, what)?.map_err(|(error, _)| error)
+}
+
+/// [`cargo_step`] for a caller that reads what cargo printed
+/// (`--message-format=json`): a step that ran and failed gives its error
+/// together with cargo's stdout. A step that did not end (a time limit, a
+/// spawn failure) is the outer error, as in [`cargo_step`].
+pub(crate) fn cargo_step_stdout(
+    spec: &Spec,
+    what: &str,
+) -> Result<Result<(), (Error, Vec<u8>)>, Error> {
     let output = exec::run(spec)
         .map_err(|e| Error::failed(format!("{what}이(가) 끝나지 않았습니다: {e}")))?;
     if output.status.success() {
-        return Ok(());
+        return Ok(Ok(()));
     }
-    Err(Error::failed(format!(
+    let error = Error::failed(format!(
         "{what}에 실패했습니다(cargo 종료 코드 {})",
         exec::describe_status(&output.status)
     ))
-    .with_log(tail_lines(&output.stderr, BUILD_LOG_LINES)))
+    .with_log(tail_lines(&output.stderr, BUILD_LOG_LINES));
+    Ok(Err((error, output.stdout)))
 }
 
 /// Adds an empty `[workspace]` table to the copied manifest when it has

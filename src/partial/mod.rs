@@ -18,6 +18,7 @@ pub mod c;
 pub mod compare;
 pub mod convert;
 pub mod core_crate;
+pub mod fill;
 pub mod records;
 pub mod suggest;
 pub mod ts;
@@ -40,6 +41,9 @@ pub const PLAN_FILE: &str = "rustport-partial.json";
 pub const SUGGEST_FILE: &str = "rustport-suggest.json";
 /// `compare --partial`'s report, in the partial folder.
 pub const REPORT_FILE: &str = "rustport-partial-report.json";
+/// What the fill of `convert --partial` did (stage 5B): the conditions of
+/// acceptance, each function, the model calls and the speed.
+pub const FILL_REPORT_FILE: &str = "rustport-partial-fill.json";
 
 /// What `partial_facts.py` (and, in the same shape, `partial_facts.mjs`)
 /// says about a project.

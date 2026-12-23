@@ -1,0 +1,2171 @@
+//! Stage 5B of a partial conversion (`docs/partial.md`): the model writes
+//! the bodies of the core crate through the fill pipeline of a whole
+//! conversion (`crate::fill`, `crate::llm`), and the result is accepted
+//! only on what `compare --partial` itself reports.
+//!
+//! 1. Every answer goes through the answer check (`fill::accept`) and
+//!    then, put into a copy of the core, through the checks every build
+//!    of a core starts with ([`compare::check_core_source`]). What a build
+//!    would refuse never reaches the folder; the reasons go into the next
+//!    request.
+//! 2. `cargo check` of the core with the bind crate. Compiler errors go
+//!    back to the model by function, a few times each.
+//! 3. `compare --partial`, as the command runs it. What it reports goes
+//!    back to the model, a few rounds.
+//!
+//! The model sees the functions' original, the core's outline and how the
+//! boundary calls it. It never sees or writes the bind crate or the
+//! linking code, and nothing here reads `reference-partial/` or
+//! `reference-rust/`.
+
+pub mod prompt;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::convert::{self, ConvertOptions};
+use crate::error::Error;
+use crate::fill::accept::{self, Ask, Problem};
+use crate::fill::prompt::without_thread_ids;
+use crate::fill::{CallRecord, DEFAULT_LIMITS, Limits, Llm};
+use crate::fsutil;
+use crate::llm::{ClaudeCliBackend, LlmBackend, LlmUsage, ReplayBackend};
+use crate::partial::bind_py::BoundRecord;
+use crate::partial::compare::{self, CheckFailure, PartialCompareOptions};
+use crate::partial::{FILL_REPORT_FILE, REPORT_FILE, core_crate};
+use crate::sample;
+use crate::sandbox::Isolation;
+use crate::skeleton::{Filled, Rendered, Skeleton, Slot, SlotKind, USE_ID};
+use crate::text::show_path;
+use crate::verify::{self, CompileError, RECORDING_INFO};
+
+use self::prompt::Shown;
+
+/// Version of [`FILL_REPORT_FILE`].
+pub const FILL_REPORT_SCHEMA_VERSION: u32 = 1;
+/// Compiler messages kept per function, as in a whole conversion.
+const ERRORS_PER_FUNCTION: usize = 6;
+/// Largest recording info file read.
+const RECORDING_INFO_MAX_BYTES: u64 = 64 * 1024;
+/// Failing cases shown to the model in one request.
+const SHOWN_CASES: usize = 6;
+/// Differences shown per failing case.
+const SHOWN_MISMATCHES: usize = 6;
+/// Characters of one difference shown.
+const MISMATCH_CHARS: usize = 1200;
+/// Calls shown per function and kind.
+const SHOWN_CALLS: usize = 3;
+/// Characters of one call shown.
+const CALL_CHARS: usize = 1500;
+
+/// The model of a fill: `convert --partial` builds it from its options;
+/// a test gives its own backend.
+pub struct Model<'a> {
+    pub backend: &'a dyn LlmBackend,
+    /// Where every answer is recorded (`--record-llm`).
+    pub recorder: Option<ReplayBackend>,
+    pub limits: Limits,
+}
+
+/// What the speed section of the report holds the result against (issue
+/// #110). It is reported, and is no condition of acceptance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpeedRule {
+    /// Python and TypeScript: the cases take less time than the original's.
+    Faster,
+    /// C: the cases take at most 10% more time than the original's.
+    WithinTenPercent,
+}
+
+impl SpeedRule {
+    fn name(self) -> &'static str {
+        match self {
+            SpeedRule::Faster => "faster",
+            SpeedRule::WithinTenPercent => "within-10-percent",
+        }
+    }
+
+    /// Whether `partial_ms` meets the rule against `original_ms`. Times
+    /// that are not numbers, and an original that took no time, meet
+    /// nothing.
+    fn met(self, original_ms: f64, partial_ms: f64) -> bool {
+        if !original_ms.is_finite() || !partial_ms.is_finite() || original_ms <= 0.0 {
+            return false;
+        }
+        match self {
+            SpeedRule::Faster => partial_ms < original_ms,
+            SpeedRule::WithinTenPercent => partial_ms <= original_ms * 1.1,
+        }
+    }
+}
+
+/// One fill: the partial folder `convert --partial` just wrote (skeleton
+/// core, bind crate, linked copy, plan) and what each language adds.
+pub struct Job<'a> {
+    pub options: &'a ConvertOptions,
+    pub isolation: Isolation,
+    /// The original's language as the prompts name it (`Python`).
+    pub lang: &'static str,
+    /// The plan's `lang` (`python`).
+    pub lang_id: &'static str,
+    /// The fence of the original's code blocks (`python`).
+    pub fence: &'static str,
+    /// The core's skeleton, as written into the folder.
+    pub core: &'a Skeleton,
+    /// The plan's record structs, which the core keeps as written.
+    pub records: &'a [BoundRecord],
+    pub selected: &'a [String],
+    pub bundle: &'a [String],
+    /// The system prompt: fixed for the language.
+    pub system: &'static str,
+    /// The sentence before the runtime's outline.
+    pub runtime_intro: &'static str,
+    /// The runtime's outline, the same in every prompt of the run.
+    pub runtime_outline: String,
+    /// How the rest of the program calls the functions, ready to show.
+    pub boundary: String,
+    /// Other parts of the original the functions need, title and text.
+    pub extra: Vec<(String, String)>,
+    pub speed: SpeedRule,
+    pub check_core: CheckCore,
+}
+
+/// `cargo check` of a partial folder's core and bind crates (the folder,
+/// the target folder, the isolation), with the compiler's messages when
+/// it ran and failed. Each language has its bind template.
+pub type CheckCore = fn(&Path, Option<&Path>, Isolation) -> Result<Option<CheckFailure>, Error>;
+
+/// What a fill needs of the project and the options, checked before
+/// anything is written: an empty recording folder, and cases to judge
+/// the result with. Without cases nothing could be accepted, so a
+/// project that is no sample is refused here and not after the calls.
+pub fn precheck(options: &ConvertOptions) -> Result<(), Error> {
+    convert::check_record_dir(options)?;
+    if !options.project.join("sample.toml").is_file() {
+        return Err(Error::usage(format!(
+            "--partial로 본문을 채우려면 케이스가 있는 샘플 폴더가 필요합니다(sample.toml이 없습니다: {}). 채운 본문은 케이스로 원본과 대조해야 수락할 수 있습니다. 뼈대만 쓰려면 --skeleton-only를 붙이세요",
+            show_path(&options.project)
+        )));
+    }
+    let sample = sample::load(&options.project)?;
+    if sample.cases.is_empty() {
+        return Err(Error::usage(format!(
+            "--partial로 본문을 채우려면 케이스가 하나 이상 있어야 합니다(케이스가 없습니다: {}). 뼈대만 쓰려면 --skeleton-only를 붙이세요",
+            show_path(&options.project)
+        )));
+    }
+    Ok(())
+}
+
+/// What [`RECORDING_INFO`] holds for a partial recording: what its
+/// prompts depended on besides the source.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct RecordingInfo {
+    /// Always `partial`; a whole conversion's recording has no such key.
+    kind: String,
+    lang: String,
+    selected: Vec<String>,
+}
+
+const RECORDING_KIND: &str = "partial";
+
+/// Writes [`RECORDING_INFO`] into the recording folder.
+fn write_recording_info(dir: &Path, lang: &str, selected: &[String]) -> Result<(), Error> {
+    let info = RecordingInfo {
+        kind: RECORDING_KIND.to_string(),
+        lang: lang.to_string(),
+        selected: selected.to_vec(),
+    };
+    let text = serde_json::to_string_pretty(&info).unwrap_or_default();
+    fs::create_dir_all(dir)
+        .and_then(|()| fs::write(dir.join(RECORDING_INFO), format!("{text}\n")))
+        .map_err(|e| {
+            Error::failed(format!(
+                "녹화 정보를 쓰지 못했습니다: {}: {e}",
+                show_path(&dir.join(RECORDING_INFO))
+            ))
+        })
+}
+
+/// `--replay`: stops before anything is written when the recording is a
+/// whole conversion's or was made for another language or selection.
+/// Such a run asks other prompts, and the first one misses. A folder
+/// without [`RECORDING_INFO`] is not checked.
+pub fn check_replay(dir: &Path, lang: &str, selected: &[String]) -> Result<(), Error> {
+    let path = dir.join(RECORDING_INFO);
+    if !path.is_file() {
+        return Ok(());
+    }
+    let unreadable = |e: String| {
+        Error::usage(format!(
+            "녹화 정보를 읽지 못했습니다: {}: {e}",
+            show_path(&path)
+        ))
+    };
+    let bytes = fsutil::read_capped(&path, RECORDING_INFO_MAX_BYTES)
+        .map_err(|e| unreadable(e.to_string()))?;
+    let value: Value = serde_json::from_slice(&bytes).map_err(|e| unreadable(e.to_string()))?;
+    if value["kind"].as_str() != Some(RECORDING_KIND) {
+        return Err(Error::usage(format!(
+            "이 녹화는 부분 변환(convert --partial)의 녹화가 아닙니다: {}",
+            show_path(&path)
+        )));
+    }
+    let info: RecordingInfo =
+        serde_json::from_value(value).map_err(|e| unreadable(e.to_string()))?;
+    let recorded: BTreeSet<&str> = info.selected.iter().map(String::as_str).collect();
+    let now: BTreeSet<&str> = selected.iter().map(String::as_str).collect();
+    if info.lang != lang || recorded != now {
+        let list = |ids: &BTreeSet<&str>| ids.iter().copied().collect::<Vec<_>>().join(", ");
+        return Err(Error::usage(format!(
+            "이 녹화는 다른 선택으로 만들었습니다(녹화: {} {} / 지금: {lang} {}). 프롬프트가 달라 재생되지 않습니다. 녹화와 같은 함수를 고르세요",
+            info.lang,
+            crate::text::escape_controls(&list(&recorded)),
+            crate::text::escape_controls(&list(&now)),
+        )));
+    }
+    Ok(())
+}
+
+/// Runs the fill with `claude`, or with the `--replay` recordings.
+pub fn run(job: &Job<'_>, model: Option<Model<'_>>) -> Result<bool, Error> {
+    if let Some(model) = model {
+        return run_with(job, model);
+    }
+    let backend: Box<dyn LlmBackend> = match &job.options.replay {
+        Some(dir) => Box::new(ReplayBackend::new(dir)),
+        None => Box::new(ClaudeCliBackend::new()),
+    };
+    let recorder = job.options.record_llm.as_ref().map(ReplayBackend::new);
+    run_with(
+        job,
+        Model {
+            backend: backend.as_ref(),
+            recorder,
+            limits: DEFAULT_LIMITS,
+        },
+    )
+}
+
+/// Where the fill stands.
+#[derive(Default)]
+struct State {
+    filled: Filled,
+    /// Requests that asked for a function (fill, retries, compile fixes).
+    asked: BTreeMap<String, usize>,
+    compile_fixes: BTreeMap<String, usize>,
+    /// Functions given up on, with the last reason.
+    failed: BTreeMap<String, String>,
+    /// Feedback requests sent.
+    feedback_rounds: usize,
+    notes: Vec<String>,
+}
+
+/// The functions the model writes: every slot the rules left a body to.
+fn model_slots(core: &Skeleton) -> Vec<&Slot> {
+    core.slots
+        .iter()
+        .filter(|s| s.rule_body.is_none())
+        .collect()
+}
+
+/// The core with `candidate` in place against the checks a build of it
+/// starts with: `Some(reasons)` when a build would refuse it. The copy
+/// is checked in a folder of its own, and its path is taken out of the
+/// reasons (they go into a prompt).
+fn refusal(job: &Job<'_>, candidate: &Filled) -> Result<Option<Vec<String>>, Error> {
+    let rendered = core_crate::filled_library(job.core, candidate);
+    let dir = fsutil::temp_dir("rustport-partial-answer-")
+        .map_err(|e| Error::failed(format!("임시 폴더를 만들지 못했습니다: {e}")))?;
+    let written = convert::write_crate(dir.path(), &rendered.files);
+    let checked =
+        written.map(|()| compare::check_core_source(dir.path(), job.core.runtime(), job.records));
+    let mut prefixes = vec![format!("{}/", dir.path().display())];
+    if let Ok(real) = fs::canonicalize(dir.path()) {
+        prefixes.push(format!("{}/", real.display()));
+    }
+    fsutil::remove_temp(dir);
+    Ok(checked?.err().map(|refused| {
+        refused
+            .reasons()
+            .into_iter()
+            .map(|reason| {
+                prefixes
+                    .iter()
+                    .fold(reason, |text, prefix| text.replace(prefix.as_str(), ""))
+            })
+            .collect()
+    }))
+}
+
+/// Puts an answer into the state when a build would take the core with
+/// it; otherwise the whole answer is left out and the reasons are added
+/// to `problems` for the next request. Returns whether the state changed.
+fn take_answer(
+    job: &Job<'_>,
+    scrub: &Scrub,
+    state: &mut State,
+    answer: &accept::Answer,
+    problems: &mut Vec<Problem>,
+) -> Result<bool, Error> {
+    if answer.accepted_ids().is_empty() && answer.uses.is_empty() {
+        return Ok(false);
+    }
+    let mut candidate = state.filled.clone();
+    answer.apply(&mut candidate);
+    match refusal(job, &candidate)? {
+        None => {
+            state.filled = candidate;
+            state.notes.extend(answer.dropped.iter().cloned());
+            Ok(true)
+        }
+        Some(reasons) => {
+            for reason in reasons {
+                let message = scrub.clean(&reason);
+                state.notes.push(format!(
+                    "응답을 받지 않았습니다(빌드 전 검사가 허용하지 않는 내용): {message}"
+                ));
+                problems.push(Problem { id: None, message });
+            }
+            Ok(false)
+        }
+    }
+}
+
+/// Step 1: asks for every function, module by module. A module is asked
+/// again, with the reasons, while functions are missing from the accepted
+/// answers, up to `compile_retries` more times.
+fn fill_modules(
+    job: &Job<'_>,
+    shown: &Shown<'_>,
+    scrub: &Scrub,
+    llm: &mut Llm<'_>,
+    state: &mut State,
+    limits: Limits,
+) -> Result<(), Error> {
+    for module in &job.core.modules {
+        let slots: Vec<&Slot> = job
+            .core
+            .module_slots(&module.name)
+            .into_iter()
+            .filter(|s| s.rule_body.is_none())
+            .collect();
+        if slots.is_empty() {
+            continue;
+        }
+        say!(
+            "모듈 {}: 함수 {}개의 본문을 모델에 묻습니다",
+            module.name,
+            slots.len()
+        );
+        let mut problems: Vec<Problem> = Vec::new();
+        let mut last_prompt: Option<String> = None;
+        for _ in 0..=limits.compile_retries {
+            let missing: Vec<&Slot> = slots
+                .iter()
+                .copied()
+                .filter(|s| !state.filled.contains(&s.id))
+                .collect();
+            if missing.is_empty() {
+                break;
+            }
+            let text = prompt::fill(shown, &state.filled, &module.name, &missing, &problems);
+            // The same request would only get the same answer again.
+            if last_prompt.as_deref() == Some(text.as_str()) {
+                state.notes.push(format!(
+                    "채우기 요청({})이 바로 앞 요청과 같아 다시 묻지 않았습니다",
+                    module.name
+                ));
+                break;
+            }
+            last_prompt = Some(text.clone());
+            let sent = llm.calls.len();
+            let answer_text = llm.ask("fill", Some(&module.name), text);
+            // Counted when the request went out, whatever came back; a
+            // request the call limit held back asked nothing.
+            if llm.calls.len() > sent {
+                for slot in &missing {
+                    *state.asked.entry(slot.id.clone()).or_default() += 1;
+                }
+            }
+            let Ok(answer_text) = answer_text else {
+                return Ok(());
+            };
+            let wanted: BTreeSet<String> = missing.iter().map(|s| s.id.clone()).collect();
+            let answer = accept::read(
+                &Ask {
+                    skeleton: job.core,
+                    default_module: Some(&module.name),
+                    wanted: &wanted,
+                    require_all: true,
+                },
+                &answer_text,
+            );
+            for problem in &answer.problems {
+                state.notes.push(format!(
+                    "채우기 응답에서 받지 않은 부분({}): {}",
+                    problem.id.as_deref().unwrap_or(&module.name),
+                    problem.message
+                ));
+            }
+            problems = answer.problems.clone();
+            take_answer(job, scrub, state, &answer, &mut problems)?;
+        }
+        for slot in &slots {
+            if !state.filled.contains(&slot.id) {
+                let why = problems
+                    .iter()
+                    .find(|p| p.id.as_deref() == Some(slot.id.as_str()))
+                    .or_else(|| problems.iter().find(|p| p.id.is_none()))
+                    .map_or("응답에 이 함수가 없습니다", |p| {
+                        p.message.as_str()
+                    });
+                state.failed.insert(
+                    slot.id.clone(),
+                    format!("받아들일 수 있는 본문을 받지 못했습니다: {why}"),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Errors by the function (or helper) they are in; errors outside any.
+fn place_errors(
+    rendered: &Rendered,
+    errors: &[CompileError],
+) -> (BTreeMap<String, Vec<String>>, Vec<String>) {
+    let mut placed: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut unplaced = Vec::new();
+    for error in errors {
+        match rendered.at(&error.file, error.line) {
+            Some(p) => {
+                let list = placed.entry(p.id.clone()).or_default();
+                if list.len() < ERRORS_PER_FUNCTION {
+                    list.push(error.text.clone());
+                }
+            }
+            None => unplaced.push(error.text.clone()),
+        }
+    }
+    (placed, unplaced)
+}
+
+/// The first line of the first message.
+fn first_line(messages: &[String]) -> &str {
+    messages
+        .first()
+        .and_then(|m| m.lines().next())
+        .unwrap_or("")
+}
+
+/// A function whose compile errors outlived its retries: a slot with a
+/// rules' signature goes back to `todo!()`, anything else is dropped.
+/// Returns false when there was no code of the model's to take out.
+fn give_up(core: &Skeleton, state: &mut State, id: &str, messages: &[String]) -> bool {
+    let first = first_line(messages).to_string();
+    if !state.filled.remove(id) {
+        return false;
+    }
+    if core.slot(id).is_some() {
+        state.failed.insert(
+            id.to_string(),
+            format!("컴파일 오류가 재시도 뒤에도 남았습니다: {first}"),
+        );
+    } else {
+        state
+            .notes
+            .push(format!("보조 코드 {id}를 컴파일 오류로 뺐습니다: {first}"));
+    }
+    true
+}
+
+/// How the compile loop ended.
+enum Compiled {
+    /// The core in the folder passes `cargo check` with the bind crate.
+    Yes,
+    /// It does not, and asking cannot change that; why.
+    No(String),
+}
+
+/// Step 2: writes the core and runs `cargo check` until it passes, asking
+/// the model to fix the errors in its own code. Mirrors a whole
+/// conversion's loop (`verify`): a model's `use` line the compiler
+/// refuses is taken out, a function is asked `compile_retries` times and
+/// then given up, and an error in code the model did not write ends the
+/// loop, since asking cannot fix it.
+fn compile_until_ok(
+    job: &Job<'_>,
+    shown: &Shown<'_>,
+    scrub: &Scrub,
+    llm: &mut Llm<'_>,
+    state: &mut State,
+    target: &Path,
+    limits: Limits,
+) -> Result<Compiled, Error> {
+    let out = &job.options.out;
+    let max_rounds = 2 + model_slots(job.core).len() * (limits.compile_retries + 1);
+    // What the answer check refused of each module's last fix, and that
+    // request: only the round right after a refusal quotes it.
+    let mut refused: BTreeMap<String, Vec<Problem>> = BTreeMap::new();
+    let mut asked: BTreeMap<String, String> = BTreeMap::new();
+    for _ in 0..max_rounds {
+        let rendered = core_crate::filled_library(job.core, &state.filled);
+        convert::write_crate(&out.join("core"), &rendered.files)?;
+        let Some(failure) = (job.check_core)(out, Some(target), job.isolation)? else {
+            return Ok(Compiled::Yes);
+        };
+        let errors = verify::compile_errors(&failure.messages);
+        if errors.is_empty() {
+            // cargo failed with no error in the core's own files (the
+            // bind crate against a signature, a step that is no compile).
+            return Ok(Compiled::No(format!(
+                "cargo check가 core의 코드 밖에서 실패했습니다: {}",
+                failure.error.message()
+            )));
+        }
+        // A `use` line of the model's that does not resolve: taken out.
+        let mut removed = Vec::new();
+        for error in &errors {
+            let Some(p) = rendered.at(&error.file, error.line) else {
+                continue;
+            };
+            let Some(module) = p.id.strip_suffix(&format!("::{USE_ID}")) else {
+                continue;
+            };
+            let text = rendered
+                .files
+                .get(&error.file)
+                .and_then(|t| t.lines().nth(error.line.saturating_sub(1)))
+                .unwrap_or("")
+                .to_string();
+            if let Some(lines) = state.filled.uses.get_mut(module)
+                && lines.remove(&text)
+            {
+                removed.push(format!("{module}: {text}"));
+            }
+        }
+        if !removed.is_empty() {
+            for line in &removed {
+                state
+                    .notes
+                    .push(format!("컴파일 오류가 난 모델의 use 줄을 뺐습니다: {line}"));
+            }
+            continue;
+        }
+        let (placed, unplaced) = place_errors(&rendered, &errors);
+        if !unplaced.is_empty() {
+            return Ok(Compiled::No(format!(
+                "컴파일 오류가 함수 밖에 있습니다: {}",
+                first_line(&unplaced)
+            )));
+        }
+        let mut by_module: BTreeMap<String, BTreeMap<String, Vec<String>>> = BTreeMap::new();
+        let mut gave_up = false;
+        for (id, messages) in placed {
+            let outside = || {
+                Compiled::No(format!(
+                    "컴파일 오류가 모델이 쓰지 않은 코드에 있습니다({id}): {}",
+                    first_line(&messages)
+                ))
+            };
+            if !state.filled.contains(&id) {
+                return Ok(outside());
+            }
+            let fixes = state.compile_fixes.get(&id).copied().unwrap_or(0);
+            if fixes >= limits.compile_retries {
+                if !give_up(job.core, state, &id, &messages) {
+                    return Ok(outside());
+                }
+                gave_up = true;
+                continue;
+            }
+            let module = id.split("::").next().unwrap_or_default().to_string();
+            by_module.entry(module).or_default().insert(id, messages);
+        }
+        if by_module.is_empty() {
+            if gave_up {
+                continue;
+            }
+            return Ok(Compiled::No(
+                "컴파일 오류를 함수에 놓지 못했습니다".to_string(),
+            ));
+        }
+        let mut quoted = std::mem::take(&mut refused);
+        for (module, errors) in by_module {
+            let code = rendered
+                .files
+                .get(&format!("src/{module}.rs"))
+                .cloned()
+                .unwrap_or_default();
+            let problems = quoted.remove(&module).unwrap_or_default();
+            let slots: Vec<&Slot> = errors.keys().filter_map(|id| job.core.slot(id)).collect();
+            let errors: BTreeMap<String, Vec<String>> = errors
+                .into_iter()
+                .map(|(id, messages)| (id, messages.iter().map(|m| scrub.clean(m)).collect()))
+                .collect();
+            let text = prompt::compile_fix(
+                shown,
+                &state.filled,
+                &module,
+                &code,
+                &slots,
+                &errors,
+                &problems,
+            );
+            // Refused again the same way, on the same code and errors:
+            // the request is the one just asked. These functions are
+            // given up as when their fixes run out.
+            if !problems.is_empty() && asked.get(&module) == Some(&text) {
+                state.notes.push(format!(
+                    "컴파일 수정 요청({module})이 바로 앞 요청과 같아 다시 묻지 않았습니다(받지 않은 이유, 코드, 오류가 그대로입니다)"
+                ));
+                for (id, messages) in &errors {
+                    if !give_up(job.core, state, id, messages) {
+                        return Ok(Compiled::No(format!(
+                            "컴파일 오류가 모델이 쓰지 않은 코드에 있습니다({id}): {}",
+                            first_line(messages)
+                        )));
+                    }
+                }
+                continue;
+            }
+            asked.insert(module.clone(), text.clone());
+            let wanted: BTreeSet<String> = errors
+                .keys()
+                .filter(|id| job.core.slot(id).is_some())
+                .cloned()
+                .collect();
+            say!(
+                "모듈 {module}: 컴파일 오류 {}곳을 모델에 묻습니다",
+                errors.len()
+            );
+            let sent = llm.calls.len();
+            let answer_text = llm.ask("compile_fix", Some(&module), text);
+            // Counted when the request went out, whatever came back.
+            if llm.calls.len() > sent {
+                for id in errors.keys() {
+                    *state.compile_fixes.entry(id.clone()).or_default() += 1;
+                    *state.asked.entry(id.clone()).or_default() += 1;
+                }
+            }
+            let Ok(answer_text) = answer_text else {
+                return Ok(Compiled::No(
+                    "모델 호출이 멈춰 컴파일 오류를 고치지 못했습니다".to_string(),
+                ));
+            };
+            let answer = accept::read(
+                &Ask {
+                    skeleton: job.core,
+                    default_module: Some(&module),
+                    wanted: &wanted,
+                    require_all: false,
+                },
+                &answer_text,
+            );
+            for problem in &answer.problems {
+                state.notes.push(format!(
+                    "컴파일 수정 응답에서 받지 않은 부분({}): {}",
+                    problem.id.as_deref().unwrap_or(&module),
+                    problem.message
+                ));
+            }
+            let mut problems = answer.problems.clone();
+            take_answer(job, scrub, state, &answer, &mut problems)?;
+            if !problems.is_empty() {
+                refused.insert(module.clone(), problems);
+            }
+        }
+    }
+    Ok(Compiled::No(
+        "cargo check 반복 횟수 상한에 닿았습니다".to_string(),
+    ))
+}
+
+/// The conditions of acceptance (issue #110), each read from
+/// `compare --partial`'s own report. A key that is missing or of another
+/// type fails its condition: nothing is accepted on a guess.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Verdict {
+    /// `compare --partial` passed.
+    pub compare_passed: bool,
+    /// Every case gives what the original gives.
+    pub cases_same: bool,
+    /// No call of a function differs from the original's.
+    pub functions_same: bool,
+    /// No call failed in the core.
+    pub core_failures_none: bool,
+    /// Every chosen function was compared, and every case's calls were
+    /// recorded.
+    pub all_compared: bool,
+    /// Why each condition that failed did.
+    pub reasons: Vec<String>,
+    /// How far from acceptance, smaller is nearer: cases that differ,
+    /// calls that differ or failed, things not compared.
+    #[serde(skip)]
+    distance: (u64, u64, u64),
+}
+
+impl Verdict {
+    /// Whether every condition holds.
+    pub fn accepted(&self) -> bool {
+        self.compare_passed
+            && self.cases_same
+            && self.functions_same
+            && self.core_failures_none
+            && self.all_compared
+    }
+}
+
+/// `a, b, c` of the first names, and how many more.
+fn some_names(names: &[String]) -> String {
+    const SHOWN: usize = 8;
+    let mut text = names
+        .iter()
+        .take(SHOWN)
+        .map(|n| crate::text::escape_controls(n))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if names.len() > SHOWN {
+        text.push_str(&format!(" 외 {}개", names.len() - SHOWN));
+    }
+    text
+}
+
+/// Reads the verdict from the report `compare --partial` wrote (`report`,
+/// its text) and from what the command returned (`passed`).
+pub fn verdict(report: &str, passed: bool, selected: &[String]) -> Verdict {
+    let mut v = Verdict {
+        compare_passed: passed,
+        cases_same: false,
+        functions_same: false,
+        core_failures_none: false,
+        all_compared: false,
+        reasons: Vec::new(),
+        distance: (u64::MAX, u64::MAX, u64::MAX),
+    };
+    let value: Value = match serde_json::from_str(report) {
+        Ok(value) => value,
+        Err(e) => {
+            v.reasons
+                .push(format!("비교 보고서를 읽지 못했습니다: {e}"));
+            return v;
+        }
+    };
+    if !passed {
+        v.reasons
+            .push("compare --partial이 통과하지 않았습니다".to_string());
+    }
+
+    // Every case the same.
+    let mut differing_cases = u64::MAX;
+    match value["cases"].as_array() {
+        None => v
+            .reasons
+            .push("비교 보고서에 cases 배열이 없습니다".to_string()),
+        Some(cases) if cases.is_empty() => v
+            .reasons
+            .push("비교한 케이스가 하나도 없습니다".to_string()),
+        Some(cases) => {
+            let differing: Vec<String> = cases
+                .iter()
+                .filter(|case| case["status"].as_str() != Some("pass"))
+                .map(|case| case["name"].as_str().unwrap_or("?").to_string())
+                .collect();
+            let same = cases.len() - differing.len();
+            differing_cases = differing.len() as u64;
+            v.cases_same = differing.is_empty();
+            if !differing.is_empty() {
+                v.reasons.push(format!(
+                    "케이스 {}개 중 {}개가 원본과 다릅니다: {}",
+                    cases.len(),
+                    differing.len(),
+                    some_names(&differing)
+                ));
+            }
+            if value["passed"].as_u64() != Some(same as u64) {
+                v.cases_same = false;
+                v.reasons
+                    .push("비교 보고서의 passed가 통과한 케이스 수와 다릅니다".to_string());
+            }
+        }
+    }
+
+    // No function differs, and no call failed in the core.
+    let mut failures = u64::MAX;
+    let functions = value["functions"].as_object();
+    match functions {
+        None => v
+            .reasons
+            .push("비교 보고서에 functions 객체가 없습니다".to_string()),
+        Some(functions) => {
+            let mut same = true;
+            let mut core_clean = true;
+            let mut count: u64 = 0;
+            for (id, entry) in functions {
+                let id = crate::text::escape_controls(id);
+                if entry.get("error").is_some_and(|e| !e.is_null()) {
+                    same = false;
+                    count = count.saturating_add(1);
+                    v.reasons.push(format!("{id}: 함수를 대조하지 못했습니다"));
+                }
+                match entry["different"].as_u64() {
+                    Some(0) => {}
+                    Some(n) => {
+                        same = false;
+                        count = count.saturating_add(n);
+                        v.reasons.push(format!("{id}: 함수 대조 차이 {n}건"));
+                    }
+                    None => {
+                        same = false;
+                        count = count.saturating_add(1);
+                        v.reasons
+                            .push(format!("{id}: 비교 보고서에 different 값이 없습니다"));
+                    }
+                }
+                match entry.get("args_changed").map(Value::as_u64) {
+                    None | Some(Some(0)) => {}
+                    Some(Some(n)) => {
+                        same = false;
+                        count = count.saturating_add(n);
+                        v.reasons.push(format!("{id}: 인자를 바꾼 호출 {n}건"));
+                    }
+                    Some(None) => {
+                        same = false;
+                        count = count.saturating_add(1);
+                        v.reasons
+                            .push(format!("{id}: args_changed 값이 수가 아닙니다"));
+                    }
+                }
+                match entry["core_failed"].as_u64() {
+                    Some(0) => {}
+                    Some(n) => {
+                        core_clean = false;
+                        count = count.saturating_add(n);
+                        v.reasons.push(format!("{id}: core 실패 {n}건"));
+                    }
+                    None => {
+                        core_clean = false;
+                        count = count.saturating_add(1);
+                        v.reasons
+                            .push(format!("{id}: 비교 보고서에 core_failed 값이 없습니다"));
+                    }
+                }
+            }
+            // The linking code's own judgment, case by case and summed.
+            match value["core_failed"].as_object() {
+                Some(kinds) if kinds.is_empty() => {}
+                Some(kinds) => {
+                    core_clean = false;
+                    let total: u64 = kinds.values().filter_map(Value::as_u64).sum();
+                    count = count.saturating_add(total.max(1));
+                    v.reasons
+                        .push(format!("케이스에서 core 실패 {}건", total.max(1)));
+                }
+                None => {
+                    core_clean = false;
+                    count = count.saturating_add(1);
+                    v.reasons
+                        .push("비교 보고서에 core_failed 객체가 없습니다".to_string());
+                }
+            }
+            let case_failures = value["cases"].as_array().is_some_and(|cases| {
+                cases.iter().all(|case| {
+                    case["core_failed"]
+                        .as_object()
+                        .is_some_and(|f| f.is_empty())
+                })
+            });
+            if !case_failures && core_clean {
+                core_clean = false;
+                count = count.saturating_add(1);
+                v.reasons
+                    .push("케이스의 core_failed가 비어 있지 않거나 없습니다".to_string());
+            }
+            v.functions_same = same;
+            v.core_failures_none = core_clean;
+            failures = count;
+        }
+    }
+
+    // Everything was compared.
+    let mut uncompared = u64::MAX;
+    match (
+        value["unchecked_functions"].as_array(),
+        value["unrecorded_cases"].as_array(),
+    ) {
+        (Some(unchecked), Some(unrecorded)) => {
+            let names = |list: &Vec<Value>| -> Vec<String> {
+                list.iter()
+                    .map(|n| n.as_str().unwrap_or("?").to_string())
+                    .collect()
+            };
+            let missing: Vec<String> = selected
+                .iter()
+                .filter(|id| !functions.is_some_and(|f| f.contains_key(id.as_str())))
+                .cloned()
+                .collect();
+            if !unchecked.is_empty() {
+                v.reasons.push(format!(
+                    "대조되지 않은 함수 {}개: {}",
+                    unchecked.len(),
+                    some_names(&names(unchecked))
+                ));
+            }
+            if !unrecorded.is_empty() {
+                v.reasons.push(format!(
+                    "호출을 기록하지 못한 케이스 {}개: {}",
+                    unrecorded.len(),
+                    some_names(&names(unrecorded))
+                ));
+            }
+            if !missing.is_empty() {
+                v.reasons.push(format!(
+                    "고른 함수가 비교 보고서에 없습니다: {}",
+                    some_names(&missing)
+                ));
+            }
+            uncompared = (unchecked.len() + unrecorded.len() + missing.len()) as u64;
+            v.all_compared = uncompared == 0;
+        }
+        _ => v.reasons.push(
+            "비교 보고서에 unchecked_functions나 unrecorded_cases 배열이 없습니다".to_string(),
+        ),
+    }
+    v.distance = (differing_cases, failures, uncompared);
+    v
+}
+
+/// The first `max` characters of `text`, and how much was cut.
+fn capped(text: &str, max: usize) -> String {
+    let total = text.chars().count();
+    if total <= max {
+        return text.to_string();
+    }
+    let kept: String = text.chars().take(max).collect();
+    format!("{kept} ...[cut: {} more characters]", total - max)
+}
+
+/// The counts of a function entry the model is shown, in this order.
+const COUNT_KEYS: &[&str] = &[
+    "calls",
+    "same",
+    "different",
+    "core_failed",
+    "args_changed",
+    "core_int_range",
+    "unusable",
+    "original_differs",
+];
+/// The calls of a function entry the model is shown, with what each list
+/// holds.
+const CALL_KEYS: &[(&str, &str)] = &[
+    ("shown", "calls whose result differs from the original's"),
+    ("core_failed_shown", "calls that failed in the core"),
+    (
+        "args_changed_shown",
+        "calls where the core would change an argument",
+    ),
+    (
+        "core_int_range_shown",
+        "calls the core sent back to the original for an int outside i64",
+    ),
+];
+
+/// What `compare --partial` reported, as the model is shown it: the
+/// cases that differ with their differences, every function's counts and
+/// the calls the report shows, and what was not compared. Only the keys
+/// listed here are read, so no time measured in this run gets into a
+/// prompt (a recording is keyed on the prompt). The text is not yet
+/// cleaned of this machine's paths ([`Scrub`]).
+pub fn findings(report: &Value) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let cases: &[Value] = report["cases"].as_array().map_or(&[], Vec::as_slice);
+    let differing: Vec<&Value> = cases
+        .iter()
+        .filter(|case| case["status"].as_str() != Some("pass"))
+        .collect();
+    let _ = writeln!(
+        out,
+        "Cases: {} of {} give what the original gives.",
+        cases.len() - differing.len(),
+        cases.len()
+    );
+    for case in differing.iter().take(SHOWN_CASES) {
+        let _ = writeln!(
+            out,
+            "- case `{}` ({}):",
+            case["name"].as_str().unwrap_or("?"),
+            case["status"].as_str().unwrap_or("?")
+        );
+        if let Some(error) = case["error"].as_str() {
+            let _ = writeln!(out, "  {}", capped(error, MISMATCH_CHARS));
+        }
+        let mismatches: &[Value] = case["mismatches"].as_array().map_or(&[], Vec::as_slice);
+        for mismatch in mismatches.iter().take(SHOWN_MISMATCHES) {
+            let text = match mismatch.as_str() {
+                Some(text) => text.to_string(),
+                None => mismatch.to_string(),
+            };
+            let _ = writeln!(out, "  - {}", capped(&text, MISMATCH_CHARS));
+        }
+        if mismatches.len() > SHOWN_MISMATCHES {
+            let _ = writeln!(
+                out,
+                "  - ({} more differences)",
+                mismatches.len() - SHOWN_MISMATCHES
+            );
+        }
+        if let Some(failed) = case["core_failed"].as_object().filter(|f| !f.is_empty()) {
+            let _ = writeln!(
+                out,
+                "  calls that failed in the core, by function and kind: {}",
+                Value::Object(failed.clone())
+            );
+        }
+    }
+    if differing.len() > SHOWN_CASES {
+        let _ = writeln!(
+            out,
+            "- ({} more cases differ)",
+            differing.len() - SHOWN_CASES
+        );
+    }
+    if let Some(reasons) = report["fallback_reasons"]
+        .as_object()
+        .filter(|r| !r.is_empty())
+    {
+        let _ = writeln!(
+            out,
+            "Calls that went back to the original function, by reason: {}",
+            Value::Object(reasons.clone())
+        );
+    }
+    out.push_str(
+        "\nFunctions, each call compared with the original (`expected` is what the original returned):\n",
+    );
+    let empty = serde_json::Map::new();
+    for (id, entry) in report["functions"].as_object().unwrap_or(&empty) {
+        let mut counts = Vec::new();
+        for key in COUNT_KEYS {
+            if let Some(n) = entry[*key].as_u64() {
+                counts.push(format!("{key} {n}"));
+            }
+        }
+        let _ = writeln!(out, "- `{id}`: {}", counts.join(", "));
+        if let Some(error) = entry["error"].as_str() {
+            let _ = writeln!(out, "  not compared: {}", capped(error, MISMATCH_CHARS));
+        }
+        for key in ["core_failed_kinds", "fallbacks"] {
+            if let Some(map) = entry[key].as_object().filter(|m| !m.is_empty()) {
+                let _ = writeln!(out, "  {key}: {}", Value::Object(map.clone()));
+            }
+        }
+        for (key, what) in CALL_KEYS {
+            let calls: &[Value] = entry[*key].as_array().map_or(&[], Vec::as_slice);
+            if calls.is_empty() {
+                continue;
+            }
+            let _ = writeln!(out, "  {what}:");
+            for call in calls.iter().take(SHOWN_CALLS) {
+                let _ = writeln!(out, "    {}", capped(&call.to_string(), CALL_CHARS));
+            }
+        }
+    }
+    for (key, what) in [
+        (
+            "unchecked_functions",
+            "Functions never compared on a call (no case reached them with values the core takes)",
+        ),
+        (
+            "unrecorded_cases",
+            "Cases whose calls could not be recorded",
+        ),
+    ] {
+        let names: Vec<&str> = report[key]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice)
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        if !names.is_empty() {
+            let _ = writeln!(out, "{what}: {}", names.join(", "));
+        }
+    }
+    out
+}
+
+/// Whether `c` can be part of a file or folder name in a path.
+fn name_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '_' | '-' | '.')
+}
+
+/// `text` without the paths of this machine and this run, which change
+/// from run to run (a recording is keyed on the prompt): every
+/// `<temp>/<folder>` under one of `temp` becomes `<tmp>`, and each path of
+/// `named` its name. A path is replaced only where it is not part of a
+/// longer name.
+pub fn scrub(text: &str, temp: &[String], named: &[(String, String)]) -> String {
+    let mut out = text.to_string();
+    for base in temp {
+        let base = base.trim_end_matches('/');
+        if base.is_empty() {
+            continue;
+        }
+        let mut cleaned = String::with_capacity(out.len());
+        let mut rest = out.as_str();
+        while let Some(at) = rest.find(base) {
+            cleaned.push_str(&rest[..at]);
+            let after = &rest[at + base.len()..];
+            let folder = after
+                .strip_prefix('/')
+                .map(|tail| tail.find(|c: char| !name_char(c)).unwrap_or(tail.len()))
+                .filter(|len| *len > 0);
+            match folder {
+                // `<temp>/<folder>`: one temporary folder of this run.
+                Some(len) => {
+                    cleaned.push_str("<tmp>");
+                    rest = &after[1 + len..];
+                }
+                None if after.chars().next().is_some_and(name_char) => {
+                    // Part of a longer name: not this folder.
+                    cleaned.push_str(base);
+                    rest = after;
+                }
+                None => {
+                    cleaned.push_str("<tmp>");
+                    rest = after;
+                }
+            }
+        }
+        cleaned.push_str(rest);
+        out = cleaned;
+    }
+    for (path, name) in named {
+        let path = path.trim_end_matches('/');
+        if path.len() < 2 {
+            continue;
+        }
+        let mut cleaned = String::with_capacity(out.len());
+        let mut rest = out.as_str();
+        let mut before: Option<char> = None;
+        while let Some(at) = rest.find(path) {
+            let prev = rest[..at].chars().next_back().or(before);
+            let after = &rest[at + path.len()..];
+            let inside = prev.is_some_and(name_char) || after.chars().next().is_some_and(name_char);
+            cleaned.push_str(&rest[..at]);
+            cleaned.push_str(if inside { path } else { name.as_str() });
+            before = path.chars().next_back();
+            rest = after;
+        }
+        cleaned.push_str(rest);
+        out = cleaned;
+    }
+    out
+}
+
+/// The paths of this run that must not get into a prompt.
+struct Scrub {
+    temp: Vec<String>,
+    named: Vec<(String, String)>,
+}
+
+impl Scrub {
+    fn new(options: &ConvertOptions, target: &Path) -> Scrub {
+        // Both spellings of a path: as given and with links resolved.
+        let spellings = |path: &Path| -> Vec<String> {
+            let mut out = Vec::new();
+            for one in [std::path::absolute(path).ok(), fs::canonicalize(path).ok()]
+                .into_iter()
+                .flatten()
+            {
+                let text = one.to_string_lossy().into_owned();
+                if !out.contains(&text) {
+                    out.push(text);
+                }
+            }
+            out
+        };
+        let temp = fsutil::temp_base()
+            .map(|base| spellings(&base))
+            .unwrap_or_default();
+        let mut named: Vec<(String, String)> = Vec::new();
+        for (path, name) in [
+            (options.out.as_path(), "<out>"),
+            (options.project.as_path(), "<project>"),
+            (target, "<target>"),
+        ] {
+            for text in spellings(path) {
+                named.push((text, name.to_string()));
+            }
+        }
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from)
+            && home.is_absolute()
+        {
+            for text in spellings(&home) {
+                named.push((text, "~".to_string()));
+            }
+        }
+        // A path inside another is replaced first.
+        named.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
+        Scrub { temp, named }
+    }
+
+    /// `text` as it may go into a prompt: no path of this run, and no
+    /// thread id in a panic line.
+    fn clean(&self, text: &str) -> String {
+        without_thread_ids(&scrub(text, &self.temp, &self.named))
+    }
+}
+
+/// How a feedback request ended.
+enum Round {
+    /// An answer changed the core.
+    Changed,
+    /// Nothing of the answer was taken; the next request quotes why.
+    Refused,
+    /// The request would be the one just asked: not sent.
+    Repeat,
+    /// The model stopped.
+    Stopped,
+}
+
+/// Step 3's request: shows what the comparison reported and takes
+/// corrected functions.
+#[allow(clippy::too_many_arguments)]
+fn feedback_round(
+    job: &Job<'_>,
+    shown: &Shown<'_>,
+    scrub: &Scrub,
+    llm: &mut Llm<'_>,
+    state: &mut State,
+    report: &Value,
+    problems: &mut Vec<Problem>,
+    last_prompt: &mut Option<String>,
+) -> Result<Round, Error> {
+    let slots = model_slots(job.core);
+    let rendered = core_crate::filled_library(job.core, &state.filled);
+    let mut names: Vec<&str> = slots.iter().map(|s| s.module.as_str()).collect();
+    names.dedup();
+    let mut modules: Vec<(String, String)> = Vec::new();
+    for module in &job.core.modules {
+        if names.contains(&module.name.as_str())
+            && let Some(code) = rendered.files.get(&format!("src/{}.rs", module.name))
+        {
+            modules.push((module.name.clone(), code.clone()));
+        }
+    }
+    let text = prompt::feedback(
+        shown,
+        &state.filled,
+        &modules,
+        &slots,
+        &scrub.clean(&findings(report)),
+        problems,
+    );
+    if last_prompt.as_deref() == Some(text.as_str()) {
+        state.notes.push(
+            "되먹임 요청이 바로 앞 요청과 같아 다시 묻지 않았습니다(코드와 비교 결과가 그대로입니다)"
+                .to_string(),
+        );
+        return Ok(Round::Repeat);
+    }
+    *last_prompt = Some(text.clone());
+    say!(
+        "비교 결과를 모델에 보여 주고 고칠 함수를 묻습니다({}번째)",
+        state.feedback_rounds + 1
+    );
+    let sent = llm.calls.len();
+    let answer_text = llm.ask("feedback", None, text);
+    // A round is one request that went out.
+    if llm.calls.len() > sent {
+        state.feedback_rounds += 1;
+    }
+    let Ok(answer_text) = answer_text else {
+        return Ok(Round::Stopped);
+    };
+    let wanted: BTreeSet<String> = slots.iter().map(|s| s.id.clone()).collect();
+    let only = match modules.as_slice() {
+        [(name, _)] => Some(name.as_str()),
+        _ => None,
+    };
+    let answer = accept::read(
+        &Ask {
+            skeleton: job.core,
+            default_module: only,
+            wanted: &wanted,
+            require_all: false,
+        },
+        &answer_text,
+    );
+    for problem in &answer.problems {
+        state.notes.push(format!(
+            "되먹임 응답에서 받지 않은 부분({}): {}",
+            problem.id.as_deref().unwrap_or("응답"),
+            problem.message
+        ));
+    }
+    *problems = answer.problems.clone();
+    if !take_answer(job, scrub, state, &answer, problems)? {
+        return Ok(Round::Refused);
+    }
+    // Functions written again start over with the compiler.
+    for id in answer.accepted_ids() {
+        state.compile_fixes.remove(&id);
+        state.failed.remove(&id);
+    }
+    Ok(Round::Changed)
+}
+
+/// The best compared state so far.
+struct Best {
+    verdict: Verdict,
+    filled: Filled,
+    report: String,
+}
+
+/// What the loop reached.
+#[derive(Default)]
+struct Outcome {
+    accepted: bool,
+    /// The verdict of the state left in the folder, when it was compared.
+    verdict: Option<Verdict>,
+    /// Why the loop ended without acceptance.
+    ended: Option<String>,
+    /// The report of the state left in the folder.
+    report: Option<Value>,
+    /// An error that ended the loop (a build step that is no compile,
+    /// the comparison itself): given back once the report is written.
+    hard: Option<Error>,
+}
+
+/// The whole loop: fill, compile, compare, feedback. Leaves in the
+/// folder the accepted core, or else the best compared one, or else the
+/// last one that compiled, or else the skeleton.
+fn drive(
+    job: &Job<'_>,
+    shown: &Shown<'_>,
+    scrub: &Scrub,
+    llm: &mut Llm<'_>,
+    state: &mut State,
+    target: &Path,
+    limits: Limits,
+) -> Result<Outcome, Error> {
+    let out = &job.options.out;
+    let report_path = out.join(REPORT_FILE);
+    // The skeleton as written must pass on its own: an error there is
+    // the rules', and no call is spent on it.
+    if let Some(failure) = (job.check_core)(out, Some(target), job.isolation)? {
+        return Err(failure.error);
+    }
+    say!("cargo check: 뼈대 core와 bind를 확인했습니다");
+    let mut compiled: Option<Filled> = None;
+    let mut best: Option<Best> = None;
+    let mut outcome = Outcome::default();
+    let stage = (|| -> Result<(), Error> {
+        fill_modules(job, shown, scrub, llm, state, limits)?;
+        let mut problems: Vec<Problem> = Vec::new();
+        let mut last_prompt: Option<String> = None;
+        loop {
+            if let Some(stop) = &llm.stopped {
+                outcome.ended = Some(stop.to_string());
+                return Ok(());
+            }
+            match compile_until_ok(job, shown, scrub, llm, state, target, limits)? {
+                Compiled::Yes => compiled = Some(state.filled.clone()),
+                Compiled::No(why) => {
+                    outcome.ended = Some(match &llm.stopped {
+                        Some(stop) => stop.to_string(),
+                        None => why,
+                    });
+                    return Ok(());
+                }
+            }
+            say!("cargo check: 채운 core와 bind를 확인했습니다");
+            // A report of an earlier state must not pass for this one's.
+            match fs::remove_file(&report_path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(Error::failed(format!(
+                        "앞선 비교 보고서를 지우지 못했습니다: {}: {e}",
+                        show_path(&report_path)
+                    )));
+                }
+                _ => {}
+            }
+            let passed = compare::compare_partial(&PartialCompareOptions {
+                sample: job.options.project.clone(),
+                partial: out.clone(),
+                json: false,
+                target_dir: Some(target.to_path_buf()),
+                no_sandbox: false,
+            })?;
+            let text = fs::read_to_string(&report_path).map_err(|e| {
+                Error::failed(format!(
+                    "비교 보고서를 읽지 못했습니다: {}: {e}",
+                    show_path(&report_path)
+                ))
+            })?;
+            let v = verdict(&text, passed, job.selected);
+            let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+            if best
+                .as_ref()
+                .is_none_or(|b| v.distance < b.verdict.distance)
+            {
+                best = Some(Best {
+                    verdict: v.clone(),
+                    filled: state.filled.clone(),
+                    report: text,
+                });
+            }
+            if v.accepted() {
+                outcome.accepted = true;
+                outcome.verdict = Some(v);
+                outcome.report = Some(value);
+                return Ok(());
+            }
+            loop {
+                if state.feedback_rounds >= limits.fix_rounds {
+                    outcome.ended = Some(format!(
+                        "되먹임 {}번 뒤에도 수락 조건을 채우지 못했습니다",
+                        limits.fix_rounds
+                    ));
+                    return Ok(());
+                }
+                match feedback_round(
+                    job,
+                    shown,
+                    scrub,
+                    llm,
+                    state,
+                    &value,
+                    &mut problems,
+                    &mut last_prompt,
+                )? {
+                    Round::Changed => break,
+                    Round::Refused => continue,
+                    Round::Repeat => {
+                        outcome.ended =
+                            Some("같은 되먹임 요청을 되풀이하게 되어 멈췄습니다".to_string());
+                        return Ok(());
+                    }
+                    Round::Stopped => {
+                        outcome.ended = llm.stopped.as_ref().map(ToString::to_string);
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    })();
+    let hard = stage.err();
+    if !outcome.accepted {
+        // Leave the best state, and its own report with it.
+        let (keep, kept_report) = match best {
+            Some(best) => {
+                outcome.verdict = Some(best.verdict);
+                (best.filled, Some(best.report))
+            }
+            None => (compiled.unwrap_or_default(), None),
+        };
+        let rendered = core_crate::filled_library(job.core, &keep);
+        convert::write_crate(&out.join("core"), &rendered.files)?;
+        match &kept_report {
+            Some(text) => {
+                fs::write(&report_path, text).map_err(|e| {
+                    Error::failed(format!(
+                        "비교 보고서를 쓰지 못했습니다: {}: {e}",
+                        show_path(&report_path)
+                    ))
+                })?;
+                outcome.report = serde_json::from_str(text).ok();
+            }
+            None => {
+                let _ = fs::remove_file(&report_path);
+            }
+        }
+        // What the report says of a function is about the state left.
+        for slot in model_slots(job.core) {
+            if !keep.contains(&slot.id) {
+                state
+                    .failed
+                    .entry(slot.id.clone())
+                    .or_insert_with(|| "본문을 쓰지 못했습니다".to_string());
+            }
+        }
+        state.filled = keep;
+    }
+    if let Some(e) = hard {
+        outcome.ended = Some(e.message().to_string());
+        outcome.hard = Some(e);
+    }
+    Ok(outcome)
+}
+
+/// One function in [`FILL_REPORT_FILE`].
+#[derive(Serialize)]
+struct FunctionReport<'a> {
+    id: &'a str,
+    /// The function's name in the original.
+    original: &'a str,
+    file: &'a str,
+    kind: SlotKind,
+    /// `rules` or `model`: who wrote the signature.
+    signature_by: &'static str,
+    /// Whether its body is in the core left in the folder.
+    written: bool,
+    /// Requests that asked for it.
+    asked: usize,
+    compile_fixes: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failure: Option<&'a str>,
+}
+
+/// The model's part of [`FILL_REPORT_FILE`].
+#[derive(Serialize)]
+struct LlmReport<'a> {
+    model: &'a str,
+    /// Whether the answers came from recordings (`--replay`).
+    replay: bool,
+    calls: usize,
+    limits: Limits,
+    usage: LlmUsage,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stopped: Option<String>,
+    log: &'a [CallRecord],
+}
+
+/// The speed section: the cases' times `compare --partial` measured for
+/// the state left in the folder, against the rule of the language.
+fn speed(rule: SpeedRule, report: &Value) -> Value {
+    let (original_ms, partial_ms) = (
+        report["original_ms"].as_f64(),
+        report["partial_ms"].as_f64(),
+    );
+    let mut functions = serde_json::Map::new();
+    if let Some(entries) = report["functions"].as_object() {
+        for (id, entry) in entries {
+            if let Some(bench) = entry.get("bench").filter(|b| b.is_object()) {
+                functions.insert(id.clone(), bench.clone());
+            }
+        }
+    }
+    serde_json::json!({
+        "rule": rule.name(),
+        "original_ms": original_ms,
+        "partial_ms": partial_ms,
+        "met": match (original_ms, partial_ms) {
+            (Some(original), Some(partial)) => rule.met(original, partial),
+            _ => false,
+        },
+        "functions": functions,
+        "boundary_us": report["boundary_us"],
+    })
+}
+
+/// Runs the fill with `model` and writes [`FILL_REPORT_FILE`]. Returns
+/// whether the result is accepted: `compare --partial` passed, every case
+/// is the same, no function comparison differs, no call failed in the
+/// core and nothing went uncompared.
+pub fn run_with(job: &Job<'_>, model: Model<'_>) -> Result<bool, Error> {
+    let started = Instant::now();
+    let out = &job.options.out;
+    // One target folder for every build of the run.
+    let mut temp_target = None;
+    let target: PathBuf = match &job.options.target_dir {
+        Some(dir) => dir.clone(),
+        None => {
+            let dir = fsutil::temp_dir("rustport-target-")
+                .map_err(|e| Error::failed(format!("임시 폴더를 만들지 못했습니다: {e}")))?;
+            let path = dir.path().to_path_buf();
+            temp_target = Some(dir);
+            path
+        }
+    };
+    let limits = model.limits;
+    if let Some(recorder) = &model.recorder {
+        write_recording_info(recorder.dir(), job.lang_id, job.selected)?;
+    }
+    let replay = job.options.replay.is_some();
+    let mut llm = Llm::new(
+        model.backend,
+        &job.options.model,
+        model.recorder,
+        limits.max_calls,
+    )
+    .with_system(job.system);
+    let shown = Shown {
+        core: job.core,
+        lang: job.lang,
+        fence: job.fence,
+        runtime_intro: job.runtime_intro,
+        runtime_outline: &job.runtime_outline,
+        boundary: &job.boundary,
+        extra: &job.extra,
+    };
+    let scrub = Scrub::new(job.options, &target);
+    let mut state = State::default();
+    let result = drive(job, &shown, &scrub, &mut llm, &mut state, &target, limits);
+    if let Some(dir) = temp_target {
+        fsutil::remove_temp(dir);
+    }
+    let mut outcome = result?;
+
+    let functions: Vec<FunctionReport<'_>> = model_slots(job.core)
+        .into_iter()
+        .map(|slot| FunctionReport {
+            id: &slot.id,
+            original: &slot.ts_name,
+            file: &slot.ts_file,
+            kind: slot.kind,
+            signature_by: if slot.signature.is_some() {
+                "rules"
+            } else {
+                "model"
+            },
+            written: state.filled.contains(&slot.id),
+            asked: state.asked.get(&slot.id).copied().unwrap_or(0),
+            compile_fixes: state.compile_fixes.get(&slot.id).copied().unwrap_or(0),
+            failure: state.failed.get(&slot.id).map(String::as_str),
+        })
+        .collect();
+    let mut reasons: Vec<String> = Vec::new();
+    if !outcome.accepted {
+        reasons.extend(outcome.ended.clone());
+        match &outcome.verdict {
+            Some(v) => reasons.extend(v.reasons.iter().cloned()),
+            None => reasons.push("비교까지 가지 못했습니다".to_string()),
+        }
+    }
+    let report = serde_json::json!({
+        "schema_version": FILL_REPORT_SCHEMA_VERSION,
+        "lang": job.lang_id,
+        "selected": job.selected,
+        "bundle": job.bundle,
+        "accepted": outcome.accepted,
+        "conditions": outcome.verdict,
+        "reasons": reasons,
+        "functions": functions,
+        "llm": LlmReport {
+            model: &job.options.model,
+            replay,
+            calls: llm.calls.len(),
+            limits,
+            usage: llm.usage(),
+            stopped: llm.stopped.as_ref().map(ToString::to_string),
+            log: &llm.calls,
+        },
+        "speed": outcome.report.as_ref().map(|report| speed(job.speed, report)),
+        "notes": state.notes,
+        "seconds": started.elapsed().as_secs_f64(),
+    });
+    let text = serde_json::to_string_pretty(&report)
+        .map_err(|e| Error::failed(format!("JSON을 만들지 못했습니다: {e}")))?;
+    let path = out.join(FILL_REPORT_FILE);
+    fs::write(&path, format!("{text}\n")).map_err(|e| {
+        Error::failed(format!(
+            "채우기 보고서를 쓰지 못했습니다: {}: {e}",
+            show_path(&path)
+        ))
+    })?;
+    say!(
+        "모델 호출 {}회(상한 {}회), 채우기 보고서: {}",
+        llm.calls.len(),
+        limits.max_calls,
+        show_path(&path)
+    );
+    if let Some(e) = outcome.hard.take() {
+        return Err(e);
+    }
+    if outcome.accepted {
+        say!(
+            "수락했습니다: compare --partial 통과, 케이스 모두 같음, 함수 대조 차이 0, core 실패 0, 대조되지 않은 함수 0"
+        );
+        if let Some(speed) = report["speed"].as_object()
+            && speed["met"] == Value::Bool(false)
+        {
+            note!(
+                "속도 기준({})에는 못 미쳤습니다: 원본 {}ms, 부분 변환 {}ms(수락 조건은 아닙니다)",
+                job.speed.name(),
+                speed["original_ms"],
+                speed["partial_ms"]
+            );
+        }
+    } else {
+        note!("수락하지 않았습니다:");
+        for reason in &reasons {
+            note!("- {reason}");
+        }
+    }
+    Ok(outcome.accepted)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    /// A report every condition holds for.
+    fn clean() -> Value {
+        json!({
+            "schema_version": 1,
+            "sample": "s",
+            "passed": 2,
+            "fallback_reasons": {"type": 5},
+            "core_failed": {},
+            "cases": [
+                {"name": "a", "status": "pass", "error": null, "mismatches": [],
+                 "original_ms": 10.0, "partial_ms": 5.0, "fallbacks": {}, "core_failed": {}, "judged": true},
+                {"name": "b", "status": "pass", "error": null, "mismatches": [],
+                 "original_ms": 30.0, "partial_ms": 9.0, "fallbacks": {}, "core_failed": {}, "judged": true},
+            ],
+            "functions": {
+                "m.py:f": {"calls": 4, "same": 4, "different": 0, "core_failed": 0, "args_changed": 0,
+                           "bench": {"original_us": 9.0, "rust_us": 1.0, "speedup": 9.0, "rounds": 3}},
+                "m.py:g": {"calls": 1, "same": 1, "different": 0, "core_failed": 0},
+            },
+            "unrecorded_cases": [],
+            "unchecked_functions": [],
+            "boundary_us": 0.4,
+            "original_ms": 40.0,
+            "partial_ms": 14.0,
+        })
+    }
+
+    fn selected() -> Vec<String> {
+        vec!["m.py:f".to_string(), "m.py:g".to_string()]
+    }
+
+    fn read(report: &Value, passed: bool) -> Verdict {
+        verdict(&report.to_string(), passed, &selected())
+    }
+
+    #[test]
+    fn a_clean_report_of_a_passing_comparison_is_accepted() {
+        let v = read(&clean(), true);
+        assert!(v.accepted(), "{:?}", v.reasons);
+        assert_eq!(v.reasons, Vec::<String>::new());
+        assert_eq!(v.distance, (0, 0, 0));
+    }
+
+    #[test]
+    fn a_comparison_that_did_not_pass_is_not_accepted_whatever_the_report_says() {
+        let v = read(&clean(), false);
+        assert!(!v.accepted());
+        assert!(!v.compare_passed);
+        // The other four are read from the report and hold.
+        assert!(v.cases_same && v.functions_same && v.core_failures_none && v.all_compared);
+        assert_eq!(v.reasons, ["compare --partial이 통과하지 않았습니다"]);
+    }
+
+    #[test]
+    fn a_case_that_differs_fails_the_cases_condition_alone() {
+        let mut report = clean();
+        report["cases"][1]["status"] = json!("fail");
+        report["passed"] = json!(1);
+        let v = read(&report, true);
+        assert!(!v.accepted());
+        assert!(!v.cases_same);
+        assert!(v.functions_same && v.core_failures_none && v.all_compared);
+        assert_eq!(v.reasons, ["케이스 2개 중 1개가 원본과 다릅니다: b"]);
+        assert_eq!(v.distance, (1, 0, 0));
+    }
+
+    #[test]
+    fn a_case_in_error_and_a_passed_count_that_disagrees_fail_the_cases_condition() {
+        let mut report = clean();
+        report["cases"][0]["status"] = json!("error");
+        report["passed"] = json!(1);
+        assert!(!read(&report, true).cases_same);
+        // Every case passes, but the count says otherwise.
+        let mut report = clean();
+        report["passed"] = json!(1);
+        let v = read(&report, true);
+        assert!(!v.cases_same);
+        assert_eq!(
+            v.reasons,
+            ["비교 보고서의 passed가 통과한 케이스 수와 다릅니다"]
+        );
+        // A count of another type is no count.
+        let mut report = clean();
+        report["passed"] = json!(true);
+        assert!(!read(&report, true).cases_same);
+    }
+
+    #[test]
+    fn no_cases_at_all_is_not_every_case_the_same() {
+        let mut report = clean();
+        report["cases"] = json!([]);
+        report["passed"] = json!(0);
+        let v = read(&report, true);
+        assert!(!v.cases_same);
+        assert_eq!(v.reasons[0], "비교한 케이스가 하나도 없습니다");
+        let mut report = clean();
+        report.as_object_mut().unwrap().remove("cases");
+        let v = read(&report, true);
+        assert!(!v.cases_same);
+        assert!(
+            !v.core_failures_none,
+            "the cases' core failures are unknown"
+        );
+    }
+
+    #[test]
+    fn one_differing_call_fails_the_functions_condition_alone() {
+        let mut report = clean();
+        report["functions"]["m.py:g"]["different"] = json!(1);
+        let v = read(&report, true);
+        assert!(!v.accepted());
+        assert!(!v.functions_same);
+        assert!(v.cases_same && v.core_failures_none && v.all_compared);
+        assert_eq!(v.reasons, ["m.py:g: 함수 대조 차이 1건"]);
+        assert_eq!(v.distance, (0, 1, 0));
+    }
+
+    #[test]
+    fn a_changed_argument_or_an_entry_in_error_fails_the_functions_condition() {
+        let mut report = clean();
+        report["functions"]["m.py:f"]["args_changed"] = json!(2);
+        let v = read(&report, true);
+        assert!(!v.functions_same);
+        assert_eq!(v.reasons, ["m.py:f: 인자를 바꾼 호출 2건"]);
+        let mut report = clean();
+        report["functions"]["m.py:g"] = json!({"error": "could not import"});
+        let v = read(&report, true);
+        assert!(!v.functions_same);
+        assert!(!v.core_failures_none, "its core failures are unknown");
+        assert_eq!(v.reasons[0], "m.py:g: 함수를 대조하지 못했습니다");
+    }
+
+    #[test]
+    fn a_count_that_is_missing_or_no_number_fails_its_condition() {
+        let mut report = clean();
+        report["functions"]["m.py:g"]
+            .as_object_mut()
+            .unwrap()
+            .remove("different");
+        let v = read(&report, true);
+        assert!(!v.functions_same);
+        assert!(v.core_failures_none);
+        let mut report = clean();
+        report["functions"]["m.py:g"]["different"] = json!("0");
+        assert!(!read(&report, true).functions_same);
+        let mut report = clean();
+        report["functions"]["m.py:g"]["different"] = json!(-1);
+        assert!(!read(&report, true).functions_same);
+        let mut report = clean();
+        report["functions"]["m.py:f"]["args_changed"] = json!(null);
+        assert!(!read(&report, true).functions_same);
+        let mut report = clean();
+        report["functions"]["m.py:g"]
+            .as_object_mut()
+            .unwrap()
+            .remove("core_failed");
+        let v = read(&report, true);
+        assert!(v.functions_same);
+        assert!(!v.core_failures_none);
+        let mut report = clean();
+        report["functions"] = json!([]);
+        let v = read(&report, true);
+        assert!(!v.functions_same && !v.core_failures_none && !v.all_compared);
+    }
+
+    #[test]
+    fn a_core_failure_fails_its_condition_wherever_it_is_counted() {
+        // On a function.
+        let mut report = clean();
+        report["functions"]["m.py:f"]["core_failed"] = json!(3);
+        let v = read(&report, true);
+        assert!(!v.core_failures_none);
+        assert!(v.cases_same && v.functions_same && v.all_compared);
+        assert_eq!(v.reasons, ["m.py:f: core 실패 3건"]);
+        assert_eq!(v.distance, (0, 3, 0));
+        // In the sum over the cases.
+        let mut report = clean();
+        report["core_failed"] = json!({"panic": 2});
+        let v = read(&report, true);
+        assert!(!v.core_failures_none);
+        assert_eq!(v.reasons, ["케이스에서 core 실패 2건"]);
+        // In one case only.
+        let mut report = clean();
+        report["cases"][0]["core_failed"] = json!({"m.py:f": {"int-range": 1}});
+        let v = read(&report, true);
+        assert!(!v.core_failures_none);
+        assert_eq!(
+            v.reasons,
+            ["케이스의 core_failed가 비어 있지 않거나 없습니다"]
+        );
+        // A sum that is no object, or missing.
+        let mut report = clean();
+        report["core_failed"] = json!(0);
+        assert!(!read(&report, true).core_failures_none);
+        let mut report = clean();
+        report["cases"][1]
+            .as_object_mut()
+            .unwrap()
+            .remove("core_failed");
+        assert!(!read(&report, true).core_failures_none);
+    }
+
+    #[test]
+    fn an_unchecked_function_or_an_unrecorded_case_fails_the_last_condition_alone() {
+        let mut report = clean();
+        report["unchecked_functions"] = json!(["m.py:g"]);
+        let v = read(&report, true);
+        assert!(!v.accepted());
+        assert!(!v.all_compared);
+        assert!(v.cases_same && v.functions_same && v.core_failures_none);
+        assert_eq!(v.reasons, ["대조되지 않은 함수 1개: m.py:g"]);
+        assert_eq!(v.distance, (0, 0, 1));
+        let mut report = clean();
+        report["unrecorded_cases"] = json!(["a"]);
+        let v = read(&report, true);
+        assert!(!v.all_compared);
+        assert_eq!(v.reasons, ["호출을 기록하지 못한 케이스 1개: a"]);
+        let mut report = clean();
+        report
+            .as_object_mut()
+            .unwrap()
+            .remove("unchecked_functions");
+        assert!(!read(&report, true).all_compared);
+        let mut report = clean();
+        report["unrecorded_cases"] = json!(null);
+        assert!(!read(&report, true).all_compared);
+    }
+
+    #[test]
+    fn a_chosen_function_the_report_does_not_hold_was_not_compared() {
+        let mut report = clean();
+        report["functions"]
+            .as_object_mut()
+            .unwrap()
+            .remove("m.py:g");
+        let v = read(&report, true);
+        assert!(!v.all_compared);
+        assert_eq!(v.reasons, ["고른 함수가 비교 보고서에 없습니다: m.py:g"]);
+    }
+
+    #[test]
+    fn a_report_that_is_no_json_accepts_nothing() {
+        let v = verdict("not json", true, &selected());
+        assert!(!v.accepted());
+        assert!(!v.cases_same && !v.functions_same && !v.core_failures_none && !v.all_compared);
+        assert_eq!(v.distance, (u64::MAX, u64::MAX, u64::MAX));
+        let v = verdict("{}", true, &selected());
+        assert!(!v.cases_same && !v.functions_same && !v.core_failures_none && !v.all_compared);
+    }
+
+    #[test]
+    fn a_state_nearer_to_acceptance_has_the_smaller_distance() {
+        let mut one_case = clean();
+        one_case["cases"][0]["status"] = json!("fail");
+        one_case["passed"] = json!(1);
+        let mut one_call = clean();
+        one_call["functions"]["m.py:f"]["different"] = json!(7);
+        // A case that differs is further than any number of calls.
+        assert!(read(&one_call, false).distance < read(&one_case, false).distance);
+        assert!(read(&clean(), true).distance < read(&one_call, false).distance);
+        assert!(read(&one_case, false).distance < verdict("{}", false, &selected()).distance);
+    }
+
+    #[test]
+    fn the_speed_rules_hold_at_their_limits() {
+        assert!(SpeedRule::Faster.met(100.0, 99.9));
+        assert!(!SpeedRule::Faster.met(100.0, 100.0));
+        assert!(SpeedRule::WithinTenPercent.met(100.0, 110.0));
+        assert!(!SpeedRule::WithinTenPercent.met(100.0, 110.1));
+        // No time, or an original that took none, meets nothing.
+        assert!(!SpeedRule::Faster.met(0.0, 0.0));
+        assert!(!SpeedRule::WithinTenPercent.met(f64::NAN, 1.0));
+        assert!(!SpeedRule::Faster.met(10.0, f64::INFINITY));
+    }
+
+    #[test]
+    fn the_speed_section_takes_the_times_and_benches_of_the_report() {
+        let section = speed(SpeedRule::Faster, &clean());
+        assert_eq!(section["rule"], "faster");
+        assert_eq!(section["original_ms"], 40.0);
+        assert_eq!(section["partial_ms"], 14.0);
+        assert_eq!(section["met"], true);
+        assert_eq!(section["functions"]["m.py:f"]["speedup"], 9.0);
+        assert!(section["functions"].get("m.py:g").is_none());
+        assert_eq!(section["boundary_us"], 0.4);
+        let mut slow = clean();
+        slow["partial_ms"] = json!(44.1);
+        assert_eq!(speed(SpeedRule::WithinTenPercent, &slow)["met"], false);
+        slow["partial_ms"] = json!(44.0);
+        assert_eq!(speed(SpeedRule::WithinTenPercent, &slow)["met"], true);
+        assert_eq!(speed(SpeedRule::Faster, &slow)["met"], false);
+        assert_eq!(speed(SpeedRule::Faster, &json!({}))["met"], false);
+    }
+
+    #[test]
+    fn the_findings_show_counts_and_calls_and_no_time() {
+        let mut report = clean();
+        report["cases"][1]["status"] = json!("fail");
+        report["cases"][1]["mismatches"] = json!(["stdout differs: line 1"]);
+        report["cases"][1]["core_failed"] = json!({"m.py:f": {"panic": 1}});
+        report["passed"] = json!(1);
+        report["core_failed"] = json!({"panic": 1});
+        report["functions"]["m.py:f"]["different"] = json!(1);
+        report["functions"]["m.py:f"]["core_failed"] = json!(1);
+        report["functions"]["m.py:f"]["core_failed_kinds"] = json!({"panic": 1});
+        report["functions"]["m.py:f"]["shown"] =
+            json!([{"args": [1, 2], "expected": 3, "linked": 4}]);
+        report["functions"]["m.py:f"]["core_failed_shown"] =
+            json!([{"args": [9], "expected": 1, "rust": null, "kinds": ["panic"]}]);
+        report["unchecked_functions"] = json!(["m.py:g"]);
+        assert_eq!(
+            findings(&report),
+            "\
+Cases: 1 of 2 give what the original gives.
+- case `b` (fail):
+  - stdout differs: line 1
+  calls that failed in the core, by function and kind: {\"m.py:f\":{\"panic\":1}}
+Calls that went back to the original function, by reason: {\"type\":5}
+
+Functions, each call compared with the original (`expected` is what the original returned):
+- `m.py:f`: calls 4, same 4, different 1, core_failed 1, args_changed 0
+  core_failed_kinds: {\"panic\":1}
+  calls whose result differs from the original's:
+    {\"args\":[1,2],\"expected\":3,\"linked\":4}
+  calls that failed in the core:
+    {\"args\":[9],\"expected\":1,\"rust\":null,\"kinds\":[\"panic\"]}
+- `m.py:g`: calls 1, same 1, different 0, core_failed 0
+Functions never compared on a call (no case reached them with values the core takes): m.py:g
+"
+        );
+    }
+
+    #[test]
+    fn the_findings_of_two_runs_that_differ_only_in_times_are_the_same() {
+        let mut later = clean();
+        later["original_ms"] = json!(4000.5);
+        later["partial_ms"] = json!(1.25);
+        later["boundary_us"] = json!(77.0);
+        later["cases"][0]["original_ms"] = json!(999.0);
+        later["cases"][0]["partial_ms"] = json!(0.001);
+        later["functions"]["m.py:f"]["bench"] =
+            json!({"original_us": 1.0, "rust_us": 2.0, "speedup": 0.5, "rounds": 9});
+        assert_eq!(findings(&later), findings(&clean()));
+        assert!(!findings(&clean()).contains("bench"));
+    }
+
+    #[test]
+    fn the_findings_cut_long_and_many_entries() {
+        let mut report = clean();
+        report["cases"] = json!(
+            (0..8)
+                .map(|i| json!({"name": format!("c{i}"), "status": "fail",
+                    "mismatches": (0..7).map(|j| format!("d{j}")).collect::<Vec<_>>(),
+                    "core_failed": {}}))
+                .collect::<Vec<_>>()
+        );
+        report["functions"]["m.py:f"]["shown"] =
+            json!((0..5).map(|i| json!({"args": [i]})).collect::<Vec<_>>());
+        let text = findings(&report);
+        assert!(text.contains("- case `c5` (fail):"));
+        assert!(!text.contains("`c6`"));
+        assert!(text.contains("- (2 more cases differ)"));
+        assert!(text.contains("  - d5\n  - (1 more differences)"));
+        assert!(text.contains("{\"args\":[2]}") && !text.contains("{\"args\":[3]}"));
+        assert_eq!(capped("abcdef", 6), "abcdef");
+        assert_eq!(capped("abcdefg", 6), "abcdef ...[cut: 1 more characters]");
+        // Characters, not bytes.
+        assert_eq!(capped("가나다라", 2), "가나 ...[cut: 2 more characters]");
+    }
+
+    #[test]
+    fn temporary_folders_and_named_paths_are_taken_out_of_a_text() {
+        let temp = vec!["/home/u/.cache/rustport/tmp".to_string()];
+        let named = vec![
+            ("/home/u/work/out".to_string(), "<out>".to_string()),
+            ("/home/u".to_string(), "~".to_string()),
+        ];
+        assert_eq!(
+            scrub(
+                "File \"/home/u/.cache/rustport/tmp/rustport-partial-Ab3_x/python/main.py\", line 3",
+                &temp,
+                &named
+            ),
+            "File \"<tmp>/python/main.py\", line 3"
+        );
+        // Two folders in one text, and the base alone.
+        assert_eq!(
+            scrub(
+                "/home/u/.cache/rustport/tmp/a1 /home/u/.cache/rustport/tmp/b2/x and /home/u/.cache/rustport/tmp",
+                &temp,
+                &named
+            ),
+            "<tmp> <tmp>/x and <tmp>"
+        );
+        // Named paths: the longer one first, and only whole names.
+        assert_eq!(
+            scrub("/home/u/work/out/core/src/a.rs in /home/u/x", &temp, &named),
+            "<out>/core/src/a.rs in ~/x"
+        );
+        assert_eq!(
+            scrub("/home/user/x /data/home/u/x /home/u.txt", &temp, &named),
+            "/home/user/x /data/home/u/x /home/u.txt"
+        );
+        assert_eq!(
+            scrub("/home/u/.cache/rustport/tmpfile", &temp, &named),
+            "~/.cache/rustport/tmpfile"
+        );
+        assert_eq!(scrub("nothing here", &temp, &named), "nothing here");
+        // An empty base or a root path replaces nothing.
+        assert_eq!(
+            scrub(
+                "/a/b",
+                &[String::new()],
+                &[("/".to_string(), "~".to_string())]
+            ),
+            "/a/b"
+        );
+    }
+
+    #[test]
+    fn a_recording_is_replayed_only_for_its_own_language_and_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let ids = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        // No info file: not checked.
+        check_replay(dir.path(), "python", &ids(&["m.py:f"])).unwrap();
+        write_recording_info(dir.path(), "python", &ids(&["m.py:g", "m.py:f"])).unwrap();
+        // The same selection in another order.
+        check_replay(dir.path(), "python", &ids(&["m.py:f", "m.py:g"])).unwrap();
+        let other = check_replay(dir.path(), "python", &ids(&["m.py:f"])).unwrap_err();
+        assert_eq!(other.kind(), crate::error::ErrorKind::Usage);
+        assert!(
+            other
+                .message()
+                .contains("녹화: python m.py:f, m.py:g / 지금: python m.py:f"),
+            "{}",
+            other.message()
+        );
+        let lang = check_replay(dir.path(), "c", &ids(&["m.py:f", "m.py:g"])).unwrap_err();
+        assert_eq!(lang.kind(), crate::error::ErrorKind::Usage);
+        // A whole conversion's info file.
+        fs::write(
+            dir.path().join(RECORDING_INFO),
+            "{\"frontend\": \"python 3.13\"}\n",
+        )
+        .unwrap();
+        let whole = check_replay(dir.path(), "python", &ids(&["m.py:f"])).unwrap_err();
+        assert_eq!(whole.kind(), crate::error::ErrorKind::Usage);
+        assert!(
+            whole
+                .message()
+                .contains("부분 변환(convert --partial)의 녹화가 아닙니다"),
+            "{}",
+            whole.message()
+        );
+        fs::write(dir.path().join(RECORDING_INFO), "not json").unwrap();
+        let broken = check_replay(dir.path(), "python", &ids(&["m.py:f"])).unwrap_err();
+        assert!(broken.message().contains("녹화 정보를 읽지 못했습니다"));
+    }
+}

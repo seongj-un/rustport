@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use crate::ir::{Item, Program};
-use crate::skeleton::Skeleton;
+use crate::skeleton::{Filled, Rendered, Skeleton};
 
 /// `program` with only the functions in `keep` (file to names; a method
 /// as `Class.name`), the record classes in `records` ((file, class): the
@@ -102,7 +102,24 @@ fn keeps(
 /// The crate's files: the skeleton rendered with every body `todo!()`,
 /// `src/lib.rs` in place of `src/main.rs`.
 pub fn library_files(skeleton: &Skeleton) -> BTreeMap<String, String> {
-    let mut files = skeleton.render_alone().files;
+    as_library(skeleton.render_alone()).files
+}
+
+/// The crate with the model's code in place (stage 5B): [`library_files`]
+/// for `filled`, and where each function and helper is in its module
+/// file. A function not written yet keeps `todo!()` when the rules gave
+/// its signature; one whose signature the model writes too is left out
+/// until it is written, with the thread-local the rules declare from it
+/// ([`Skeleton::render`]).
+pub fn filled_library(skeleton: &Skeleton, filled: &Filled) -> Rendered {
+    as_library(skeleton.render(filled))
+}
+
+/// A rendered crate as the core library: `src/lib.rs`, which forbids
+/// `unsafe`, in place of `src/main.rs`. The module files, and so the
+/// places in them, stay as rendered.
+fn as_library(mut rendered: Rendered) -> Rendered {
+    let files = &mut rendered.files;
     files.remove("src/main.rs");
     let mut modules: Vec<&str> = files
         .keys()
@@ -117,5 +134,5 @@ pub fn library_files(skeleton: &Skeleton) -> BTreeMap<String, String> {
         let _ = writeln!(lib, "pub mod {name};");
     }
     files.insert("src/lib.rs".to_string(), lib);
-    files
+    rendered
 }
