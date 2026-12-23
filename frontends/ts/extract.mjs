@@ -138,7 +138,15 @@ function markUnsupported(node, construct) {
 
 const hasModifier = (node, kind) => (ts.canHaveModifiers(node) ? ts.getModifiers(node) ?? [] : []).some((m) => m.kind === kind);
 const isExported = (node) => hasModifier(node, ts.SyntaxKind.ExportKeyword);
-const plainName = (name) => (ts.isPrivateIdentifier(name) ? name.text.slice(1) : name.getText());
+/** A class member's name as the program sees it, `JSON.stringify`
+ * included: `"content-type"` without its quotes and `0x10` as `16`
+ * (issue #147), `#secret` without the `#`. */
+function plainName(name) {
+  if (ts.isPrivateIdentifier(name)) return name.text.slice(1);
+  const written = ts.isComputedPropertyName(name) ? name.expression : name;
+  const literal = ts.isStringLiteralLike(written) || ts.isNumericLiteral(written);
+  return literal ? written.text : name.getText();
+}
 
 function typeOfSymbol(symbol, at) {
   if (typeof checker.getTypeOfSymbol === "function") return checker.getTypeOfSymbol(symbol);

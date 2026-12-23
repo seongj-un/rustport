@@ -8,3 +8,7 @@ export function Point(x: number, y: number): Point {
 export function flip(c: Color): Color {
   return c === Color.Red ? Color.Green : Color.Red;
 }
+
+export class Head {
+  "content-type" = "text/plain";
+}

@@ -426,6 +426,38 @@ fn a_type_and_a_value_of_one_name_are_read_apart() {
     assert!(value(5).mutated);
 }
 
+/// A class member's name is the one the program sees (issue #147).
+#[test]
+fn literal_member_names_are_read_by_their_value() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("a.ts"),
+        "export class Head {\n  \"content-type\" = \"x\";\n  'plain' = 1;\n  0x10 = 2;\n  \
+         [\"computed\"] = 3;\n  #secret = 4;\n  \"say hi\"(): number { return this.#secret; }\n}\n",
+    )
+    .unwrap();
+    let program = extract_ts(dir.path()).unwrap_or_else(|e| panic!("{e:?}"));
+    let Some(Item::Class(class)) = program.item("a.ts", "Head") else {
+        panic!("no Head")
+    };
+    let fields: Vec<(&str, bool)> = class
+        .fields
+        .iter()
+        .map(|f| (f.name.as_str(), f.private))
+        .collect();
+    assert_eq!(
+        fields,
+        [
+            ("content-type", false),
+            ("plain", false),
+            ("16", false),
+            ("computed", false),
+            ("secret", true)
+        ]
+    );
+    assert_eq!(class.methods[0].function.name, "say hi");
+}
+
 #[test]
 fn the_frontend_reads_nothing_outside_the_source_folder() {
     let dir = tempfile::tempdir().unwrap();

@@ -634,6 +634,11 @@ fn every_fixture_skeleton_passes_cargo_check() {
         color.contains("pub fn point(x: f64, y: f64) -> Point {"),
         "{color}"
     );
+    // A quoted field name (issue #147) is the JSON key without quotes.
+    assert!(
+        color.contains("    #[serde(rename = \"content-type\")]\n    pub content_type: String,"),
+        "{color}"
+    );
     // Constants that functions change live in thread-locals; a
     // TypeScript-private field is printed by JSON.stringify, a #field not.
     let code = fs::read_to_string(dir.path().join("shared-state/src/main_ts.rs")).unwrap();
