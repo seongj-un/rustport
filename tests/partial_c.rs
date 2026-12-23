@@ -7597,6 +7597,249 @@ fn a_c_flag_changed_by_what_is_handed_over_ends_the_reading() {
     }
 }
 
+const PASSES_H: &str = r#"#ifndef PASSES_H
+#define PASSES_H
+#include <stddef.h>
+long sum_if(const int *p, size_t n);
+long sum_and(const int *p, size_t n);
+long sum_test(const int *p, size_t n);
+long sum_low(const int *p, size_t n);
+long sum_two(const int *p, size_t n);
+long sum_key(const int *p, size_t n);
+size_t pass_break(const char *s, size_t maxlen);
+size_t pass_set(const char *s, size_t maxlen);
+size_t pass_step(const char *s, size_t maxlen);
+size_t pass_pointer(const char *s, size_t maxlen);
+size_t pass_left(const char *s, size_t maxlen, int mode);
+#endif
+"#;
+
+/// Items read in some passes of an inner `for` loop: passes that go the
+/// same way every turn, then passes an earlier turn ends or skips (each
+/// reads no item more once the NUL is seen).
+const PASSES_C: &str = r#"#include "passes.h"
+
+static const char KEY[] = "key";
+
+long sum_if(const int *p, size_t n)
+{
+    long sum = 0;
+    for (size_t i = 0; i < n; i++)
+        for (int j = 0; j < 3; j++)
+            if (j)
+                sum += p[i];
+    return sum;
+}
+
+long sum_and(const int *p, size_t n)
+{
+    long k = 0;
+    for (size_t i = 0; i < n; i++)
+        for (int j = 0; j < 3; j++)
+            k += j > 0 && p[i] > j;
+    return k;
+}
+
+long sum_test(const int *p, size_t n)
+{
+    long k = 0;
+    for (size_t i = 0; i < n; i++)
+        for (int j = 0; j < 8 && p[i] > j; j++)
+            k++;
+    return k;
+}
+
+long sum_low(const int *p, size_t n)
+{
+    size_t i, j;
+    long sum = 0;
+    for (i = 0; i < n; i++)
+        for (j = 0; j < n; j++) {
+            if (i < j)
+                sum += p[i];
+            else if (i == j || j == 0)
+                sum += 1;
+        }
+    return sum;
+}
+
+long sum_two(const int *p, size_t n)
+{
+    long sum = 0;
+    int j, k;
+    for (size_t i = 0; i < n; i++)
+        for (j = 0, k = 3; j < k; j++, k--) {
+            int far = k - j;
+            if (far > 1)
+                sum += p[i];
+        }
+    return sum;
+}
+
+long sum_key(const int *p, size_t n)
+{
+    long sum = 0;
+    for (size_t i = 0; i < n; i++)
+        for (const char *q = KEY; *q; q++)
+            if (*q != 'e')
+                sum += p[i] ^ *q;
+    return sum;
+}
+
+size_t pass_break(const char *s, size_t maxlen)
+{
+    size_t len = 0;
+    int done = 0;
+    for (size_t i = 0; i < maxlen; i++)
+        for (size_t j = 0; j < 2; j++) {
+            if (j == 1) {
+                if (s[i] == 0)
+                    done = 1;
+                else
+                    len++;
+            }
+            if (done)
+                break;
+        }
+    return len;
+}
+
+size_t pass_set(const char *s, size_t maxlen)
+{
+    size_t len = 0;
+    int done = 0;
+    for (size_t i = 0; i < maxlen; i++)
+        for (size_t j = 0; j < 2; j++) {
+            if (j == 1) {
+                if (s[i] == 0)
+                    done = 1;
+                else
+                    len++;
+            }
+            if (done)
+                j = 2;
+        }
+    return len;
+}
+
+size_t pass_step(const char *s, size_t maxlen)
+{
+    size_t len = 0;
+    int done = 0;
+    for (size_t i = 0; i < maxlen; i++)
+        for (size_t j = 0; j < 2; j += 1 + (size_t)done) {
+            if (j == 1) {
+                if (s[i] == 0)
+                    done = 1;
+                else
+                    len++;
+            }
+        }
+    return len;
+}
+
+size_t pass_pointer(const char *s, size_t maxlen)
+{
+    size_t j;
+    size_t *to = &j;
+    size_t len = 0;
+    int done = 0;
+    for (size_t i = 0; i < maxlen; i++)
+        for (j = 0; j < 2; j++) {
+            if (j == 1) {
+                if (s[i] == 0)
+                    done = 1;
+                else
+                    len++;
+            }
+            if (done)
+                *to = 2;
+        }
+    return len;
+}
+
+size_t pass_left(const char *s, size_t maxlen, int mode)
+{
+    size_t len = 0;
+    int j = 0;
+    for (size_t i = 0; i < maxlen; i++) {
+        if (mode)
+            for (j = 0; j < 1; j++)
+                len += 0;
+        if (j == 3)
+            continue;
+        if (s[i] == 0)
+            j = 3;
+        else
+            len++;
+    }
+    return len;
+}
+"#;
+
+const PASSES_MAIN: &str = r#"#include <stdio.h>
+#include "passes.h"
+
+int main(void)
+{
+    const char text[] = "two words";
+    const int v[4] = {3, -1, 4, 1};
+    printf("%ld %ld %ld\n", sum_if(v, 4), sum_and(v, 4), sum_test(v, 4));
+    printf("%ld %ld %ld\n", sum_low(v, 4), sum_two(v, 4), sum_key(v, 4));
+    printf("%zu %zu %zu %zu %zu\n", pass_break(text, 99), pass_set(text, 99), pass_step(text, 99), pass_pointer(text, 99), pass_left(text, 99, 0));
+    return 0;
+}
+"#;
+
+/// The variable an inner `for` starts anew says nothing of an earlier turn
+/// all through that loop, not in its test alone (PR #164's first code
+/// review: `if (j)`, `j > 0 && p[i] > j` and `if (i < j)` in the body took
+/// the evidence of p, three functions of public code), as long as only the
+/// step moves it, from nothing carried, and no `break` ends the passes.
+/// After the loop it is carried again.
+#[test]
+fn a_c_inner_index_started_anew_decides_no_later_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = probe_sample(
+        dir.path(),
+        "passes",
+        &[
+            ("passes.h", PASSES_H),
+            ("passes.c", PASSES_C),
+            ("main.c", PASSES_MAIN),
+        ],
+    );
+    let report = suggest(&sample, dir.path());
+    let wrong = not_as_expected(
+        &report,
+        "passes.c",
+        &[
+            ("pass_break", "매개변수 maxlen을"),
+            ("pass_set", "매개변수 maxlen을"),
+            ("pass_step", "매개변수 maxlen을"),
+            ("pass_pointer", "매개변수 maxlen을"),
+            ("pass_left", "매개변수 maxlen을"),
+        ],
+        &[
+            "sum_if", "sum_and", "sum_test", "sum_low", "sum_two", "sum_key",
+        ],
+    );
+    assert!(
+        wrong.is_empty(),
+        "{} not as expected:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+    let out = rustport().arg("record").arg(&sample).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    for (id, expect) in [
+        ("passes.c:pass_break", "매개변수 maxlen을"),
+        ("passes.c:pass_left", "매개변수 maxlen을"),
+    ] {
+        refused(&sample, dir.path(), id, expect);
+    }
+}
+
 /// Times `read` on the shapes made by `make` for n = 1000 and 2000 (the
 /// fastest of two): each within a minute, 2000 within three times 1000
 /// plus a second. Not 4000 as the TS tests: the frontend holds every
@@ -8089,6 +8332,67 @@ fn c_conditions_over_items_of_2000_loops_read_in_time() {
         assert_eq!(walk.name, "walk");
         assert!(walk.params[0].length, "{:?}", walk.params);
         assert!(!walk.params[2].length, "{:?}", walk.params);
+    });
+}
+
+/// One function of 60 nests of 25 `for` loops, 2000 pointers before them
+/// and three loops after. In the worst shape every loop starts its index
+/// anew, which its step alone changes, with an item read under a condition
+/// on the innermost, and each pointer is bound to the one before, the first
+/// to a variable; in the other no inner loop starts its index, and the
+/// pointers are bound to nothing.
+fn inner_shapes(dir: &Path, worst: bool) {
+    let mut text = String::from(
+        "void walk(const int *p, int n, const int *q, int m, const int *r, int k)\n{\n    int first = 0, last = 0;\n",
+    );
+    for v in 0..2000 {
+        let bound = match v {
+            _ if !worst => "0".to_string(),
+            0 => "&first".to_string(),
+            _ => format!("a{}", v - 1),
+        };
+        text.push_str(&format!("    int *a{v} = {bound};\n"));
+    }
+    let indexes: Vec<String> = (0..25).map(|j| format!("j{j} = 0")).collect();
+    text.push_str(&format!("    int {};\n", indexes.join(", ")));
+    let mut nest = String::from("    for (j0 = 0; j0 < n; j0++)\n");
+    for j in 1..25 {
+        nest.push_str(&if worst {
+            format!("    for (j{j} = 0; j{j} < n; j{j}++)\n")
+        } else {
+            format!("    for (; j{j} < n; j{j}++)\n")
+        });
+    }
+    nest.push_str("        if (j24)\n            *a1 = p[j0];\n");
+    text.push_str(&nest.repeat(60));
+    for (count, turn) in [
+        ("m", "if (!last)\n            last = q[j0]"),
+        ("k", "if (!first)\n            *a1999 = r[j0]"),
+        ("n", "last += p[j0]"),
+    ] {
+        text.push_str(&format!(
+            "    for (j0 = 0; j0 < {count}; j0++)\n        {turn};\n"
+        ));
+    }
+    text.push_str("}\n");
+    write(&dir.join("src/inner.c"), &text);
+}
+
+/// The variables that inner loops start anew and the names pointers give
+/// one place cost little beside reading them: the first pointer has its
+/// length in either shape, the one under a flag none, and the one under a
+/// variable 2000 names lead to only where they do not.
+#[test]
+fn c_inner_loops_and_2000_names_of_a_place_read_in_time() {
+    in_time_of_control("inner", inner_shapes, |dir, worst| {
+        let (_, facts, _) =
+            rustport::partial::c::suggest::read_c(dir, Some(rustport::lang::Lang::C), false)
+                .unwrap_or_else(|e| panic!("{e:?}"));
+        let walk = &facts.functions[0];
+        assert_eq!(walk.name, "walk");
+        assert!(walk.params[0].length, "{:?}", walk.params);
+        assert!(!walk.params[2].length, "{:?}", walk.params);
+        assert_eq!(walk.params[4].length, !worst, "{:?}", walk.params);
     });
 }
 

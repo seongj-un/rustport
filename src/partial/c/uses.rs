@@ -397,6 +397,9 @@ struct Carried<'a, 's> {
     exposed: Option<&'s BTreeSet<Place<'a>>>,
     /// Anything may be: a place the loop stores to was not read.
     all: bool,
+    /// The variables of the inner `for` loops around the node at hand that
+    /// hold there what those loops gave them in this turn ([`Self::enter`]).
+    anew: BTreeSet<&'a str>,
 }
 
 impl<'a> Carried<'a, '_> {
@@ -406,7 +409,8 @@ impl<'a> Carried<'a, '_> {
         self.all
             || (0..=steps.min(FARTHEST)).any(|at| {
                 let place = self.names.of((var, at));
-                self.exposed.is_some_and(|e| e.contains(&place)) || self.places.contains(&place)
+                self.exposed.is_some_and(|e| e.contains(&place))
+                    || (self.places.contains(&place) && (at > 0 || !self.anew.contains(var)))
             })
     }
 
@@ -417,19 +421,44 @@ impl<'a> Carried<'a, '_> {
             .is_none_or(|places| places.iter().any(|(v, s)| self.holds(v, *s)))
     }
 
-    /// The first test of an inner `for` loop reads one of them: in its
-    /// condition, but for a variable its start always gives a value
-    /// (`for (b = 0; b < 8; b++)`), or in its start (`for (b = done; ..`).
-    fn read_by_for(&self, start: &'a Value, cond: &'a Value) -> bool {
-        let Some((given, from)) = given_by(start) else {
-            return true;
+    /// An inner `for` loop: whether its first test reads one of them (in
+    /// its condition, but for the variables its start always gives a
+    /// value, `for (b = 0; b < 8; b++)`; or in its start, `for (b = done;
+    /// ..`), and which of those variables are none of them all through the
+    /// loop. They are when every pass of the loop finds them as this turn
+    /// made them: only its step changes them (`stepped`), and from nothing
+    /// carried. The caller takes them out of [`Self::anew`] after the loop:
+    /// another turn may leave the loop out and read what this one left.
+    fn enter(&mut self, parts: &'a [Value], stepped: bool) -> (bool, Vec<&'a str>) {
+        let [start, _, cond, step, _] = parts else {
+            return (true, Vec::new());
         };
-        from.iter().any(|n| self.read_by(n, true))
-            || steps_to(cond, 0, Why::Read).is_none_or(|places| {
-                places
-                    .iter()
-                    .any(|(v, s)| (*s > 0 || !given.contains(v)) && self.holds(v, *s))
-            })
+        let given = match given_by(start) {
+            Some((given, from)) if !from.iter().any(|n| self.read_by(n, true)) => given,
+            _ => return (true, Vec::new()),
+        };
+        let anew: Vec<&str> = given
+            .iter()
+            .copied()
+            .filter(|v| self.anew.insert(v))
+            .collect();
+        let held = steps_to(cond, 0, Why::Read).is_none_or(|places| {
+            places
+                .iter()
+                .any(|(v, s)| (*s > 0 || !given.contains(v)) && self.holds(v, *s))
+        });
+        if stepped && !held && !self.read_by(step, false) {
+            return (false, anew);
+        }
+        self.leave(&anew);
+        (held, Vec::new())
+    }
+
+    /// The end of an inner `for` loop that started `anew`.
+    fn leave(&mut self, anew: &[&'a str]) {
+        for v in anew {
+            self.anew.remove(v);
+        }
     }
 }
 
@@ -473,8 +502,8 @@ enum Next<'a> {
     /// The start of what a `break` leaves: a loop (true), which a
     /// `continue` leaves too, or a `switch`.
     Into(bool),
-    /// Its end.
-    Out,
+    /// Its end, with the variables an inner `for` loop started anew.
+    Out(Vec<&'a str>),
 }
 
 impl<'a> Bound<'a> {
@@ -488,8 +517,13 @@ impl<'a> Bound<'a> {
     /// `continue` under such a condition takes the rest of what it leaves
     /// from the turn with it, and a local declared from such a value
     /// carries it on. `exposed` are the places whose address is taken
-    /// anywhere, None when one was not read.
-    fn items(&self, names: &Names<'a>, exposed: Option<&BTreeSet<Place<'a>>>) -> Vec<Vec<&'a str>> {
+    /// anywhere, None when one was not read. `stepped` are the loops of [`Uses::stepped`].
+    fn items(
+        &self,
+        names: &Names<'a>,
+        exposed: Option<&BTreeSet<Place<'a>>>,
+        stepped: &BTreeSet<*const Value>,
+    ) -> Vec<Vec<&'a str>> {
         let mut carried = Carried {
             names,
             places: self
@@ -501,6 +535,7 @@ impl<'a> Bound<'a> {
                 .collect(),
             exposed: exposed.filter(|_| self.through),
             all: self.unread || (self.through && exposed.is_none()),
+            anew: BTreeSet::new(),
         };
         let mut out = Vec::new();
         // What a jump may leave around the node at hand: (a loop, left by
@@ -519,10 +554,11 @@ impl<'a> Bound<'a> {
                     around.push((is_loop, false));
                     continue;
                 }
-                Next::Out => {
+                Next::Out(anew) => {
                     if around.pop().is_some_and(|(_, was_left)| was_left) {
                         left -= 1;
                     }
+                    carried.leave(&anew);
                     continue;
                 }
                 Next::Node(n, held) => (n, held || left > 0),
@@ -572,19 +608,21 @@ impl<'a> Bound<'a> {
                     stack.extend(nodes(first, held));
                 }
                 "WhileStmt" | "SwitchStmt" => {
-                    stack.push(Next::Out);
+                    stack.push(Next::Out(Vec::new()));
                     stack.extend(nodes(rest, under(held, first)));
                     stack.push(Next::Into(kind == "WhileStmt"));
                     stack.extend(nodes(first, held));
                 }
                 "DoStmt" => {
-                    stack.push(Next::Out);
+                    stack.push(Next::Out(Vec::new()));
                     stack.extend(nodes(children, held));
                     stack.push(Next::Into(true));
                 }
                 "ForStmt" if children.len() > 4 => {
-                    let inner = held || carried.read_by_for(&children[0], &children[2]);
-                    stack.push(Next::Out);
+                    let stepped = stepped.contains(&std::ptr::from_ref(n));
+                    let (reads, anew) = carried.enter(children, stepped);
+                    let inner = held || reads;
+                    stack.push(Next::Out(anew));
                     stack.push(Next::Node(&children[3], inner));
                     stack.push(Next::Node(&children[4], inner));
                     stack.push(Next::Into(true));
@@ -631,6 +669,9 @@ pub struct Uses<'a> {
     /// to an address, a struct or an array holding pointers too
     /// ([`Names`]).
     same: Vec<Vec<Place<'a>>>,
+    /// The `for` loops that change what their start gives a value in their
+    /// step only, and that no `break` ends.
+    stepped: Vec<&'a Value>,
     /// Loops counting a variable down.
     steps: Vec<Step<'a>>,
     /// Variables changed in place (`++`, `--`, `op=`, `&`), once per place.
@@ -1773,6 +1814,16 @@ impl<'a> Uses<'a> {
             "ForStmt" => (None, Vec::new()),
             _ => (children.first(), children.last().into_iter().collect()),
         };
+        if let [start, _, test, _, inside] = children
+            && let Some((given, _)) = given_by(start).filter(|(given, _)| !given.is_empty())
+            && let Some(body) = scan_body(&[test, inside])
+            && !body.leaves
+            && !body.unread
+            && !body.changes.iter().any(|(v, _, _)| given.contains(v))
+            && !body.touched.iter().any(|(v, _)| given.contains(v))
+        {
+            self.stepped.push(n);
+        }
         let Some(cond) = cond.filter(|c| !clang::kind(c).is_empty()) else {
             return;
         };
@@ -2073,11 +2124,16 @@ impl<'a> Uses<'a> {
                 counts_of.entry(i).or_default().push((c.as_slice(), unit));
             }
         }
+        let stepped: BTreeSet<*const Value> = self
+            .stepped
+            .iter()
+            .map(|n| std::ptr::from_ref::<Value>(n))
+            .collect();
         let bounded: Vec<(Vec<&str>, &str)> = self
             .bounds
             .iter()
             .flat_map(|b| {
-                let items = b.items(&names, exposed.as_ref());
+                let items = b.items(&names, exposed.as_ref(), &stepped);
                 items.into_iter().map(|p| (p, b.limit))
             })
             .collect();
