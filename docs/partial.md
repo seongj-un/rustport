@@ -8,7 +8,7 @@
 - **5A-py2**: 레코드(필드가 경계 타입인 dataclass·NamedTuple) 경계와, 레코드의 메서드(일반, `staticmethod`, `classmethod`, `property`)를 옮깁니다. 아래 "레코드와 메서드"에 적습니다.
 - **5A-ts**: TypeScript의 경계입니다. napi-rs 네이티브 애드온과 Node의 프로파일러를 씁니다. [docs/partial-ts.md](partial-ts.md)에 적습니다.
 - **5A-c**: C의 경계입니다. `extern "C"` 정적 라이브러리와 `-finstrument-functions` 프로파일을 쓰고, 후보는 안전 점수 순입니다. [docs/partial-c.md](partial-c.md)에 적습니다(소스 주석의 `docs/partial.md "C"`는 이 문서입니다).
-- **5B**: `--skeleton-only` 없는 `convert --partial`에서 모델이 core 본문을 채웁니다. 아래 "모델이 core를 채움(5B)"에 적습니다. 지금은 Python 프로젝트만 되고, TypeScript와 C 프로젝트는 `--skeleton-only`만 받습니다.
+- **5B**: `--skeleton-only` 없는 `convert --partial`에서 모델이 core 본문을 채웁니다. 아래 "모델이 core를 채움(5B)"에 적습니다. Python, TypeScript, C 프로젝트에서 되고, TypeScript와 C에서 다른 것은 각 문서의 같은 이름의 절에 적습니다.
 
 ```sh
 target/debug/rustport suggest samples/python/dupfind                       # 후보 표와 rustport-suggest.json
@@ -200,7 +200,7 @@ core는 원본 프로세스 안에서 돕니다. 케이스 실행, capture, 함�
 
 `rustport convert <프로젝트> --partial <id,id,..|rustport-partial.toml> --out <폴더> [--record-llm <빈 폴더> | --replay <폴더>] [--model <이름>] [--target-dir <폴더>]`
 
-`--skeleton-only`가 없으면 위 "convert --partial"의 출력 폴더를 쓴 뒤, 규칙이 본문을 쓰지 않은 core 함수를 모델이 채웁니다(`src/partial/fill.rs`, issue #110). 응답 검사, 호출 상한, 녹화와 재생은 전체 변환의 것(`src/fill`, `src/llm.rs`)을 그대로 쓰고, 프롬프트는 따로 씁니다(`src/partial/fill/prompt.rs`. 전체 변환의 프롬프트와 그 녹화는 바뀌지 않습니다). 수락은 `compare --partial`이 쓴 보고서로만 정합니다. 지금은 Python 프로젝트만 됩니다. TypeScript와 C 프로젝트에 `--skeleton-only` 없이 쓰면 사용 오류(종료 코드 2)로 멈추고 아무것도 쓰지 않습니다.
+`--skeleton-only`가 없으면 위 "convert --partial"의 출력 폴더를 쓴 뒤, 규칙이 본문을 쓰지 않은 core 함수를 모델이 채웁니다(`src/partial/fill.rs`, issue #110). 응답 검사, 호출 상한, 녹화와 재생은 전체 변환의 것(`src/fill`, `src/llm.rs`)을 그대로 쓰고, 프롬프트는 따로 씁니다(`src/partial/fill/prompt.rs`. 전체 변환의 프롬프트와 그 녹화는 바뀌지 않습니다). 수락은 `compare --partial`이 쓴 보고서로만 정합니다. Python, TypeScript, C 프로젝트가 같은 순서와 같은 조건으로 채워집니다. 이 절은 공통 부분과 Python을 적고, 언어마다 다른 것(시스템 프롬프트의 주의점, 경계 줄, 속도 기준, 시험)은 [docs/partial-ts.md](partial-ts.md)와 [docs/partial-c.md](partial-c.md)의 "모델이 core를 채움(5B)"에 적습니다.
 
 ```sh
 target/debug/rustport convert samples/python/dupfind \
@@ -221,7 +221,7 @@ target/debug/rustport convert samples/python/dupfind \
 **순서**
 
 1. 뼈대 그대로의 core와 bind를 `cargo check`합니다. 여기서 실패하면 규칙이 쓴 코드의 문제이므로 모델에 묻지 않고 멈춥니다.
-2. 채우기: 모듈마다 요청 하나로 그 모듈의 채울 함수를 모두 묻습니다. 규칙이 타입을 정하지 못해 시그니처가 없는 항목(dupfind의 모듈 상태 `_NORMALIZED`)은 시그니처까지 묻습니다. 응답에 없거나 받지 않은 함수는 이유를 붙여 다시 묻습니다(모듈마다 요청 4번까지. 바로 앞 요청과 글자까지 같은 요청은 보내지 않습니다).
+2. 채우기: 모듈마다 요청 하나로 그 모듈의 채울 함수를 모두 묻습니다. 규칙이 타입을 정하지 못해 시그니처가 없는 항목(dupfind의 모듈 상태 `_NORMALIZED`, blockpack의 모듈 합계 `g_total_raw`·`g_total_packed`)은 시그니처까지 묻습니다. 응답에 없거나 받지 않은 함수는 이유를 붙여 다시 묻습니다(모듈마다 요청 4번까지. 바로 앞 요청과 글자까지 같은 요청은 보내지 않습니다).
 3. 컴파일: 채운 core를 폴더에 쓰고 bind와 함께 `cargo check`합니다. core의 오류는 함수별로 모아 그 모듈에 고쳐 달라고 묻습니다(함수마다 3번까지). 3번 뒤에도 남으면 그 함수의 본문을 빼고(`todo!()`로 되돌림) 보고서에 실패로 적습니다. 모델이 쓴 `use` 줄이 오류이면 묻지 않고 그 줄을 뺍니다. 오류가 모델이 쓰지 않은 코드(bind 포함)에 있으면 물어도 고칠 수 없으므로 멈춥니다.
 4. 비교: `compare --partial`을 명령과 같은 함수로 돌리고 `rustport-partial-report.json`을 읽습니다. 아래 수락 조건을 모두 채우면 끝냅니다.
 5. 되먹임: 조건을 채우지 못했으면 보고서의 내용을 다음 요청에 넣어 고칠 함수를 묻고, 답이 core를 바꾸면 3으로 돌아갑니다(되먹임 요청은 3번까지).
@@ -230,10 +230,10 @@ target/debug/rustport convert samples/python/dupfind \
 
 **프롬프트에 들어가는 것**
 
-- 시스템 프롬프트: 언어마다 고정된 글입니다. 부분 변환 core가 쓸 수 없는 이름은 crate check의 목록(`PARTIAL_REFUSED_STD`, 런타임별 목록, `PARTIAL_REFUSED_MACROS`, `PARTIAL_REFUSED_ATTRIBUTES`)에서 그대로 만들어, 프롬프트와 검사가 따로 바뀌지 않습니다. Python의 주의점(`src/partial/fill/python.rs`)은 경계가 넘기는 타입, i64인 `int`와 넘침, `float`과 수의 글자 표기, 나눗셈, 코드 포인트로 세는 문자열, 정렬의 안정성, 정규식, 예외입니다.
-- 런타임 모듈(`py`)의 개요와 core 크레이트의 개요(모든 모듈의 타입, 상수, 함수 시그니처. 본문 없음).
+- 시스템 프롬프트: 언어마다 고정된 글입니다. 부분 변환 core가 쓸 수 없는 이름은 crate check의 목록(`PARTIAL_REFUSED_STD`, 런타임별 목록, `PARTIAL_REFUSED_MACROS`, `PARTIAL_REFUSED_ATTRIBUTES`)에서 그대로 만들어, 프롬프트와 검사가 따로 바뀌지 않습니다. Python의 주의점(`src/partial/fill/python.rs`)은 경계가 넘기는 타입, i64인 `int`와 넘침, `float`과 수의 글자 표기, 나눗셈, 코드 포인트로 세는 문자열, 정렬의 안정성, 정규식, 예외입니다. TypeScript(`ts.rs`)와 C(`c.rs`)의 주의점은 각 문서에 적습니다.
+- 런타임 모듈(Python `py`, TypeScript `js`, C `c`)의 개요와 core 크레이트의 개요(모든 모듈의 타입, 상수, 함수 시그니처. 본문 없음). 런타임 개요는 전체 변환이 같은 언어에 보여 주는 글 그대로라서, 부분 변환 core가 쓸 수 없는 함수(출력, 파일, 프로세스)도 거기에는 보입니다. 그것을 막는 것은 시스템 프롬프트의 규칙과 아래 답 검사입니다.
 - 경계: 원본 프로그램이 고른 함수를 어떤 타입으로 부르는지를 계획(`rustport-partial.json`)에서 읽어 적은 줄입니다. bind와 연결 코드의 소스는 넣지 않습니다.
-- 원본: 모델이 쓸 선언만, 프런트엔드가 읽은 그대로 넣습니다. 고른 함수와 그 묶음의 함수, 그리고 규칙이 값을 쓰지 못한 모듈 수준 값(dupfind의 `_NORMALIZED = {}`)입니다. 그 파일의 다른 함수와 다른 파일은 넣지 않습니다.
+- 원본: 모델이 쓸 선언만, 프런트엔드가 읽은 그대로 넣습니다. 고른 함수와 그 묶음의 함수, 그리고 규칙이 값을 쓰지 못한 모듈 수준 값(dupfind의 `_NORMALIZED = {}`)입니다. 그 파일의 다른 함수와 다른 파일은 넣지 않습니다. C는 함수 본문이 이름으로 쓰는 `#define`과 헤더를 더 넣습니다([docs/partial-c.md](partial-c.md)).
 - 다시 묻는 요청에는 받지 않은 이유, 줄 번호를 붙인 현재 코드와 `cargo check`의 오류, 또는 비교 결과가 더 들어갑니다.
 
 프롬프트에 들어가지 않는 것은 이렇습니다.
@@ -270,6 +270,8 @@ target/debug/rustport convert samples/python/dupfind \
 - 함수마다 종류별로 호출 3개까지의 인자와 원본의 결과: 결과가 다른 호출(`shown`), core에서 실패한 호출(`core_failed_shown`), 인자를 바꾸는 호출(`args_changed_shown`), i64 밖이라 되돌아간 호출(`core_int_range_shown`)
 - 한 번도 대조되지 않은 함수(`unchecked_functions`)와 호출을 기록하지 못한 케이스(`unrecorded_cases`)
 
+호출 목록은 비교 보고서에 있는 만큼만 옮깁니다. Python과 TypeScript의 보고서에는 차이 난 호출마다 인자(`args`), 원본의 결과(`expected`), 연결된 함수의 결과(Python `linked`, TypeScript `got`)가 있고, C의 보고서에는 함수별 횟수만 있습니다. 그래서 C의 되먹임은 어느 함수가 몇 번 달랐는지까지만 알려 줍니다(아래 "한계").
+
 **채우기 보고서.** 끝나면 수락 여부와 상관없이 `<폴더>/rustport-partial-fill.json`을 씁니다(`schema_version` 1).
 
 - `lang`, `selected`, `bundle`, `accepted`
@@ -280,28 +282,33 @@ target/debug/rustport convert samples/python/dupfind \
 - `speed`: 아래 속도 항목. 비교까지 가지 못했으면 `null`입니다.
 - `notes`(받지 않은 응답의 이유, 뺀 `use` 줄 등), `seconds`
 
-**속도.** 속도는 수락 조건이 아니라 보고 항목입니다. `speed`는 폴더에 남긴 상태를 `compare --partial`이 잰 케이스 시간의 합(`original_ms`, `partial_ms`)과 함수별 `bench`(`functions`), `boundary_us`를 옮기고, 언어의 기준을 채웠는지(`met`)를 적습니다. Python의 기준(`rule`)은 `faster`, 곧 `partial_ms < original_ms`입니다.
+**속도.** 속도는 수락 조건이 아니라 보고 항목입니다. `speed`는 폴더에 남긴 상태를 `compare --partial`이 잰 케이스 시간의 합(`original_ms`, `partial_ms`)과 함수별 `bench`(`functions`), `boundary_us`를 옮기고, 언어의 기준을 채웠는지(`met`)를 적습니다. Python과 TypeScript의 기준(`rule`)은 `faster`, 곧 `partial_ms < original_ms`입니다. C의 기준은 `within-10-percent`, 곧 `partial_ms <= original_ms * 1.1`입니다(C는 원본도 네이티브 코드라 빨라지는 것이 아니라 느려지지 않는 것을 봅니다).
 
 - `met`은 모든 케이스의 합으로 봅니다. 짧은 케이스는 대부분 프로세스 기동과 bind 라이브러리 로딩 시간이라 core가 바꾸지 못하고, 그런 케이스가 많으면 일을 하는 케이스 하나의 이득을 덮습니다.
-- 그래서 원본이 가장 오래 걸리는 케이스를 `heaviest_case`(`name`, `original_ms`, `partial_ms`, 같은 기준의 `met`)로 따로 적습니다. 샘플에서는 벤치 케이스입니다(dupfind의 `bench-many-names`). 두 시간이 모두 있는 케이스가 없으면 `null`입니다.
+- 그래서 원본이 가장 오래 걸리는 케이스를 `heaviest_case`(`name`, `original_ms`, `partial_ms`, 같은 기준의 `met`)로 따로 적습니다. 샘플에서는 벤치 케이스입니다(dupfind의 `bench-many-names`, namematch의 `bench-generated`, blockpack의 `bench`). 두 시간이 모두 있는 케이스가 없으면 `null`입니다.
 - 수락했지만 합계가 기준에 못 미치면 합계와 그 케이스의 시간을 한 줄씩 알립니다.
 
 **녹화와 재생.** `--record-llm <빈 폴더>`는 요청과 응답을 전체 변환과 같은 형식으로 남기고, 먼저 녹화 정보(`rustport-recording.json`: `kind`는 `partial`, `lang`, `selected`)를 씁니다. `--replay <폴더>`는 모델 대신 녹화로 답합니다. 녹화에 없는 요청이 나오면 그 요청을 `<키>.missed.json`으로 남기고 멈추므로, 빈 폴더를 주면 모델을 부르지 않고 첫 프롬프트를 읽어 볼 수 있습니다. `tests/replay/`에는 실제 모델의 녹화만 둡니다. 부분 변환의 녹화는 `tests/replay/partial-<py|ts|c>-<샘플>/`(예: `partial-py-dupfind`)에 둡니다. 그 폴더는 시험(`every_recorded_partial_conversion_replays_and_is_accepted`)이 찾아서, 참조 폴더가 없는 샘플 사본에서 모델 없이 재생하고 다섯 조건으로 수락되는지 확인합니다. 선택은 녹화 정보의 `selected`를, 모델 이름은 녹화된 요청의 것을 씁니다. 아직 커밋된 녹화가 없어서 이 시험은 지금 재생하는 것이 없습니다.
 
 **시험**(`tests/partial_fill.rs`). `claude`는 실행하지 않습니다. 시험이 넣는 가짜 백엔드가 손으로 쓴 답(`tests/fixtures/partial-fill/dupfind/textcore.rs`. 샘플의 원본만 보고 쓴 것)을 돌려주고, 샘플은 `reference-partial/` 없이 복사해 씁니다. 고른 함수는 `near_pairs`, `edit_distance`, `group_pairs`로 고정합니다(`suggest`의 3위부터는 잰 시간에 따라 바뀜).
 
-- 수락과 재생: 요청 한 번으로 15/15, 다섯 조건을 채웁니다. 이 실행은 `reference-partial/`·`reference-rust/` 자리에 표식 문자열을 넣은 사본으로 하고, 요청과 녹화 파일 어디에도 표식, 두 폴더의 이름, 이 머신의 경로가 없는지 봅니다. 그 녹화를 두 폴더가 없는 사본에서 `convert --partial --replay`로 재생해 같은 core를 얻습니다(재생은 프롬프트가 글자까지 같아야 답을 찾습니다).
+- 수락과 재생: 요청 한 번으로 15/15, 다섯 조건을 채웁니다. 이 실행은 `reference-partial/`·`reference-rust/` 자리에 표식 문자열을 넣은 사본으로 하고, 요청과 녹화 파일 어디에도 표식, 두 폴더의 이름, 이 머신의 경로가 없는지 봅니다. 그 녹화를 두 폴더가 없는 사본에서 `convert --partial --replay`로 재생해 같은 core를 얻습니다(재생은 프롬프트가 글자까지 같아야 답을 찾습니다). 재생은 커밋된 녹화를 재생하는 시험과 같은 도우미로 하고, 고른 함수는 녹화 정보에서, 모델 이름은 녹화된 답에서 읽습니다.
+- 두 파일에 걸친 선택(`textcore.py:edit_distance`, `handlers.py:read_names`): 모듈마다 요청이 하나씩 뼈대의 모듈 순서(`handlers`, `textcore`)로 나가고, 각 요청에는 그 모듈에 묻는 선언의 원본만 있습니다(core 개요와 경계 줄은 두 요청에 모두 있음). `textcore`의 요청에는 고른 함수가 쓰지 않는 모듈 값 `_NORMALIZED`도 있습니다(아래 한계). 두 답은 각자의 모듈 파일에 들어가고, 답 두 개가 든 녹화도 같은 방식으로 재생합니다.
 - 되먹임: 틀린 `edit_distance`를 먼저 주면 다음 요청에 차이 난 호출의 인자와 원본 결과가 들어가고 시간 값은 없습니다. 고친 답으로 수락합니다.
 - 빌드 전 검사가 거절하는 답(환경 변수를 읽는 본문)은 통째로 버리고 이유를 붙여 다시 묻습니다. 컴파일 오류는 그 함수와 함께 core의 파일 이름으로 보여 주고 다시 묻습니다.
 - 비교가 통과하지 못한 core는 수락하지 않고, 비교한 상태와 그 보고서를 남깁니다.
 - 호출 상한(요청을 보내기 전에 셈), 사용 한도 오류(429), 녹화에 없는 요청에서 다시 시도하지 않고 멈춥니다.
-- 비어 있지 않은 `--record-llm` 폴더, `sample.toml`이 없는 프로젝트, `cases/`가 빈 샘플, `--skeleton-only`와 `--replay`·`--record-llm`, 전체 변환의 녹화나 다른 선택의 녹화, TypeScript·C 프로젝트는 쓰기 전에 거절합니다(종료 코드 2, 출력 폴더를 만들지 않음).
+- 비어 있지 않은 `--record-llm` 폴더, `sample.toml`이 없는 프로젝트, `cases/`가 빈 샘플, `--skeleton-only`와 `--replay`·`--record-llm`, 전체 변환의 녹화나 다른 선택의 녹화는 쓰기 전에 거절합니다(종료 코드 2, 출력 폴더를 만들지 않음).
+
+TypeScript(namematch)와 C(blockpack)도 같은 파일에서 같은 방식으로 시험합니다: 수락과 재생, 되먹임, 쓰기 전 거절을 언어마다 하나씩 두고, 내용은 각 문서에 적습니다.
 
 `RUSTPORT_DUMP_PROMPTS=<폴더>`를 주고 시험을 돌리면 가짜 백엔드가 받은 요청을 모두 그 폴더에 쓰고, 그 실행이 남긴 채우기 보고서와 비교 보고서도 함께 씁니다. 실제 모델을 부르기 전에 프롬프트를 읽어 보고, 실행이 잰 시간을 읽는 용도입니다.
 
 **한계**
 
 - 프롬프트는 영어로 쓰지만, rustport가 사람에게 보이는 문장을 그대로 옮기는 자리는 한국어입니다: 시그니처를 규칙이 쓰지 못한 이유, crate check가 거절한 이유, 케이스 차이(`stdout 7행: 기대 … / 실제 …`).
+- 뼈대에 있는 자리는 고른 함수가 쓰지 않아도 묻습니다. 뼈대는 고른 파일의 모듈 수준 값을 남기므로, 규칙이 타입을 정하지 못한 값(dupfind의 `_NORMALIZED`, blockpack의 `g_total_raw`·`g_total_packed`)은 그 파일에서 무엇을 고르든 시그니처와 초깃값을 모델에 묻습니다. 묶음의 함수가 쓰지 않는 값은 대조에 쓰이지 않지만, 요청에는 그 값을 묻는 줄과 원본의 선언이 들어가고 다시 묻기와 컴파일 고치기도 다른 자리와 똑같이 거칩니다.
+- C의 되먹임에는 호출의 인자가 없습니다. C의 대조 빌드는 호출을 프로그램 안에서 하나씩 판정하고 함수별 횟수만 보고서에 남기기 때문에, 모델은 어느 함수가 몇 번 달랐는지만 보고 고쳐야 합니다([docs/partial-c.md](partial-c.md)).
 - 실제 모델로 돌린 결과와 그 녹화는 아직 없습니다. 위 시험은 손으로 쓴 답으로 파이프라인을 확인한 것이고, 모델이 쓴 답이 조건을 채우는지는 실제 변환에서 확인해야 합니다.
 
 ## 옛 바이너리와 비교해 잴 때
