@@ -1591,7 +1591,9 @@ fn chains_cycles_and_fans_of_thousands_of_types_are_declared_in_time() {
             let whole = forward_types(lang, n, shape);
             let ((part_took, small), (whole_took, large)) = part_and_whole(&part, count, &whole, 3);
             for (n, s) in [(n / count, &small), (n, &large)] {
-                assert!(s.notes.is_empty(), "{lang} {shape} {n}: {}", s.notes[0]);
+                // One note for the whole cycle, and what its `Box` means.
+                let notes = if shape == "cycle" { 2 } else { 0 };
+                assert_eq!(s.notes.len(), notes, "{lang} {shape} {n}: {:?}", s.notes);
                 let header = &s.modules[0].header;
                 // A chain's types are declared from its far end; the
                 // others as the file, or the hub's fields, name them.
@@ -1604,7 +1606,7 @@ fn chains_cycles_and_fans_of_thousands_of_types_are_declared_in_time() {
                 let far = match shape {
                     // Declared while the first type is still open: the
                     // cycle closes on its name.
-                    "cycle" => format!("pub struct E{} {{\n    pub next: E0,\n}}", n - 1),
+                    "cycle" => format!("pub struct E{} {{\n    pub next: Box<E0>,\n}}", n - 1),
                     "fan" => format!("    pub f{}: E{},\n}}", n - 1, n - 1),
                     "joined" => format!(
                         "pub struct M{} {{\n    pub next: f64,\n    pub x: f64,\n}}",
@@ -2021,6 +2023,44 @@ fn auto_past_the_largest_integer_is_a_value_not_known() {
     assert!(!past.contains("fn value("), "{past}");
 }
 
+/// Issue #171: `auto()` after a smaller value is the largest value so far
+/// plus one, not the last (`A = 5, B = 1, C = auto()` is 6 in CPython
+/// 3.12.13 and 3.14.6), and the largest `i64` before a smaller value still
+/// leaves none for it.
+#[test]
+fn auto_counts_from_the_largest_value_so_far() {
+    // Each member's value; `None` is `auto()`.
+    let code = |values: &[Option<i64>]| {
+        let members: Vec<serde_json::Value> = ["A", "B", "C", "D"]
+            .iter()
+            .zip(values)
+            .map(|(name, value)| {
+                let source = value.map_or("auto()".to_string(), |v| v.to_string());
+                serde_json::json!({"name": name, "value": value, "source": source})
+            })
+            .collect();
+        let item = serde_json::json!({"item": "enum", "name": "Level", "exported": true,
+            "base": "Enum", "members": members, "snippet": ir_snippet(1)});
+        let s = generate(&ir_program("python", "a.py", vec![item]), "demo");
+        s.modules[0].header.clone()
+    };
+    for (values, expected) in [
+        (vec![Some(5), Some(1), None, None], [5, 1, 6, 7]),
+        (vec![Some(-3), Some(-5), None, Some(9)], [-3, -5, -2, 9]),
+        (vec![Some(1), None, Some(7), None], [1, 2, 7, 8]),
+        (vec![None, None, Some(0), None], [1, 2, 0, 3]),
+    ] {
+        let code = code(&values);
+        for (name, value) in ["A", "B", "C", "D"].iter().zip(expected) {
+            let line = format!("            Level::{name} => {value},\n");
+            assert!(code.contains(&line), "{values:?}: {line}{code}");
+        }
+    }
+    let past = code(&[Some(i64::MAX), Some(1), None]);
+    assert!(past.contains("pub enum Level {"), "{past}");
+    assert!(!past.contains("fn value("), "{past}");
+}
+
 /// Review of PR #122, the failure issue #91 names (the process aborted
 /// with a stack overflow instead of stopping with a reason): an unnamed
 /// type that holds itself. `children: (TreeNode & { index: number })[]`
@@ -2230,12 +2270,18 @@ fn unnamed_types_that_come_back_to_a_declared_type_are_written_once() {
         ],
     );
     let s = generate(&in_between, "demo");
-    assert_eq!(s.notes, [] as [&str; 0]);
+    assert_eq!(
+        s.notes,
+        [
+            "a.ts: Xf: 자기 자신을 담는 타입이라 Box(값을 힙에 따로 두는 Rust 타입)에 담은 필드: Xf.a, X.f. 1만 개 넘게 이으면 버리거나 복사할 때 스택이 모자라 프로그램이 멈출 수 있습니다",
+            types::OWNED_NOTE
+        ]
+    );
     assert_eq!(
         declarations(&s),
         format!(
-            "{derive}\npub struct Xf {{\n    pub a: X,\n}}\n\n\
-             {derive}\npub struct X {{\n    pub f: Xf,\n}}\n\n\
+            "{derive}\npub struct Xf {{\n    pub a: Box<X>,\n}}\n\n\
+             {derive}\npub struct X {{\n    pub f: Box<Xf>,\n}}\n\n\
              {derive}\npub struct FirstK {{\n    pub a: X,\n}}\n\n\
              {derive}\npub struct First {{\n    pub k: FirstK,\n}}"
         )
@@ -2908,7 +2954,8 @@ fn a_long_chain_of_aliases_is_followed_once() {
 /// file) and `Later`, then names `tail`: `FirstOwn` is printed before
 /// `Later` and `FirstTail` after it. `Later` is declared while `First` is
 /// open, so it takes `First` for an ordinary struct; its function field
-/// leaves both without `Debug`. `Bad` stops at its `bigint` field before
+/// leaves both without `Debug`. The three hold each other by value, each
+/// in a `Box` (issue #154). `Bad` stops at its `bigint` field before
 /// it reaches `Unused`, which is then declared in its own turn, after
 /// `Mid`.
 #[test]
@@ -2967,9 +3014,9 @@ fn a_declaration_waiting_for_another_keeps_its_order() {
     assert_eq!(
         types(&header("a")),
         "#[derive(Debug, Clone, PartialEq, serde::Serialize)]\npub struct FirstOwn {\n    pub p: f64,\n\
-         #[derive(Clone)]\npub struct Later {\n    pub back: First,\n    pub f: Rc<dyn Fn() -> f64>,\n\
+         #[derive(Clone)]\npub struct Later {\n    pub back: Box<First>,\n    pub f: Rc<dyn Fn() -> f64>,\n\
          #[derive(Debug, Clone, PartialEq, serde::Serialize)]\npub struct FirstTail {\n    pub q: String,\n\
-         #[derive(Clone)]\npub struct First {\n    pub own: FirstOwn,\n    pub far: crate::b::Far,\n    pub later: Later,\n    pub tail: FirstTail,\n\
+         #[derive(Clone)]\npub struct First {\n    pub own: FirstOwn,\n    pub far: Box<crate::b::Far>,\n    pub later: Box<Later>,\n    pub tail: FirstTail,\n\
          #[derive(Debug, Clone, PartialEq, serde::Serialize)]\npub struct Mid {\n    pub v: f64,\n\
          #[derive(Debug, Clone, PartialEq, serde::Serialize)]\npub struct Unused {\n    pub v: f64,",
         "{}",
@@ -2977,11 +3024,18 @@ fn a_declaration_waiting_for_another_keeps_its_order() {
     );
     assert_eq!(
         types(&header("b")),
-        "#[derive(Clone)]\npub struct Far {\n    pub back: crate::a::Later,",
+        "#[derive(Clone)]\npub struct Far {\n    pub back: Box<crate::a::Later>,",
         "{}",
         header("b")
     );
-    assert_eq!(s.notes, ["a.ts: Bad: 필드 k: bigint"]);
+    assert_eq!(
+        s.notes,
+        [
+            "a.ts: Bad: 필드 k: bigint",
+            "a.ts: Later: 자기 자신을 담는 타입이라 Box(값을 힙에 따로 두는 Rust 타입)에 담은 필드: Later.back, First.far, First.later, Far.back",
+            types::OWNED_NOTE,
+        ]
+    );
 }
 
 /// Review of PR #122 (second round): the way back is cut where the type
@@ -3460,4 +3514,619 @@ fn literal_first_values_of_typescript_state_are_the_rules() {
         .unwrap()
         .header;
     assert!(header.contains("pub const FIXED: f64 = 1.0;"), "{header}");
+}
+
+fn ir_kind(kind: &str) -> serde_json::Value {
+    serde_json::json!({ "kind": kind })
+}
+
+fn ir_union(types: Vec<serde_json::Value>) -> serde_json::Value {
+    serde_json::json!({"kind": "union", "types": types})
+}
+
+fn ir_array(element: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({"kind": "array", "element": element})
+}
+
+fn ir_or_null(name: &str) -> serde_json::Value {
+    ir_union(vec![ir_named("a.ts", name), ir_kind("null")])
+}
+
+/// `item` with the type parameters `params`.
+fn ir_generic(mut item: serde_json::Value, params: &[&str]) -> serde_json::Value {
+    item["type_params"] = serde_json::json!(params);
+    item
+}
+
+/// A named type of `a.ts` with type arguments.
+fn ir_applied(name: &str, args: Vec<serde_json::Value>) -> serde_json::Value {
+    serde_json::json!({"kind": "named", "name": name, "file": "a.ts", "args": args})
+}
+
+/// The types of the next test: every way the rules can meet a type that
+/// holds itself by value, and next to each a type that must stay as it is.
+fn types_that_hold_themselves() -> Vec<serde_json::Value> {
+    let number = || ir_kind("number");
+    let param = || serde_json::json!({"kind": "type_param", "name": "T"});
+    let mut maybe = ir_field("rest", ir_named("a.ts", "Tree"));
+    maybe["optional"] = true.into();
+    let map = |value| serde_json::json!({"kind": "map", "key": ir_kind("string"), "value": value});
+    let variant = |kind: &str, fields: Vec<serde_json::Value>| {
+        let mut all = vec![ir_field("kind", ir_literal(kind))];
+        all.extend(fields);
+        ir_object(all)
+    };
+    vec![
+        ir_interface(
+            "Tree",
+            1,
+            vec![
+                ir_field("left", ir_or_null("Tree")),
+                maybe,
+                ir_field(
+                    "pair",
+                    ir_union(vec![
+                        serde_json::json!({"kind": "tuple", "elements": [ir_named("a.ts", "Tree"), number()]}),
+                        ir_kind("null"),
+                    ]),
+                ),
+                ir_field("kids", ir_array(ir_named("a.ts", "Tree"))),
+                ir_field("by_name", map(ir_named("a.ts", "Tree"))),
+                ir_field("other", ir_or_null("Leaf")),
+            ],
+        ),
+        ir_interface("Leaf", 2, vec![ir_field("v", number())]),
+        ir_interface("Garden", 3, vec![ir_field("root", ir_or_null("Tree"))]),
+        ir_interface("Step", 4, vec![ir_field("body", ir_or_null("Block"))]),
+        ir_interface("Block", 5, vec![ir_field("first", ir_or_null("Step"))]),
+        ir_alias(
+            "Expr",
+            6,
+            ir_union(vec![
+                variant("num", vec![ir_field("v", number())]),
+                variant("neg", vec![ir_field("of", ir_named("a.ts", "Expr"))]),
+            ]),
+        ),
+        // `type List = { v: number; next: List } | null`.
+        ir_alias(
+            "List",
+            7,
+            ir_union(vec![
+                ir_object(vec![
+                    ir_field("v", number()),
+                    ir_field("next", ir_named("a.ts", "List")),
+                ]),
+                ir_kind("null"),
+            ]),
+        ),
+        ir_generic(
+            ir_interface(
+                "Link",
+                8,
+                vec![
+                    ir_field("v", param()),
+                    ir_field(
+                        "next",
+                        ir_union(vec![ir_applied("Link", vec![param()]), ir_kind("null")]),
+                    ),
+                ],
+            ),
+            &["T"],
+        ),
+        // A type argument is held by value by `One` and not by `Many`.
+        ir_generic(
+            ir_interface("One", 9, vec![ir_field("it", param())]),
+            &["T"],
+        ),
+        ir_generic(
+            ir_interface("Many", 10, vec![ir_field("all", ir_array(param()))]),
+            &["T"],
+        ),
+        ir_interface(
+            "Node",
+            11,
+            vec![
+                ir_field(
+                    "one",
+                    ir_union(vec![
+                        ir_applied("One", vec![ir_named("a.ts", "Node")]),
+                        ir_kind("null"),
+                    ]),
+                ),
+                ir_field("many", ir_applied("Many", vec![ir_named("a.ts", "Node")])),
+            ],
+        ),
+    ]
+}
+
+/// Issue #154: a struct that holds itself by value has no size (E0072), so
+/// one tree or linked list failed the whole crate. Every field that leads
+/// back to its own type by value has a `Box`, through `null`, an optional
+/// field, a tuple, an unnamed type, a union, another struct and a type
+/// argument; an array, a map, a type of its own that leads nowhere and a
+/// holder outside the circle have none. The whole of it passes `cargo
+/// check`, and which fields have one does not depend on the order of the
+/// declarations.
+#[test]
+fn a_field_that_holds_its_own_type_gets_a_box() {
+    let items = types_that_hold_themselves();
+    let mut backwards = items.clone();
+    backwards.reverse();
+    let s = generate(&ir_program("typescript", "a.ts", items), "demo");
+    let header = &s.modules[0].header;
+    for expected in [
+        "pub struct Tree {\n    pub left: Option<Box<Tree>>,\n    \
+         #[serde(skip_serializing_if = \"Option::is_none\")]\n    pub rest: Option<Box<Tree>>,\n    \
+         pub pair: Option<Box<(Tree, f64)>>,\n    pub kids: Vec<Tree>,\n    \
+         pub by_name: IndexMap<String, Tree>,\n    pub other: Option<Leaf>,\n}",
+        "pub struct Leaf {\n    pub v: f64,\n}",
+        "pub struct Garden {\n    pub root: Option<Tree>,\n}",
+        "pub struct Step {\n    pub body: Option<Box<Block>>,\n}",
+        "pub struct Block {\n    pub first: Option<Box<Step>>,\n}",
+        "    Num {\n        v: f64,\n    },\n",
+        "    Neg {\n        of: Box<Expr>,\n    },\n",
+        "pub struct List2 {\n    pub v: f64,\n    pub next: Box<List>,\n}",
+        "pub type List = Option<List2>;",
+        "pub struct Link<T> {\n    pub v: T,\n    pub next: Option<Box<Link<T>>>,\n}",
+        "pub struct One<T> {\n    pub it: T,\n}",
+        "pub struct Many<T> {\n    pub all: Vec<T>,\n}",
+        "pub struct Node {\n    pub one: Option<Box<One<Node>>>,\n    pub many: Many<Node>,\n}",
+    ] {
+        assert!(header.contains(expected), "{expected}\n{header}");
+    }
+    assert_eq!(header.matches("Box<").count(), 9, "{header}");
+    assert_eq!(
+        s.notes,
+        [
+            "a.ts: Tree: 자기 자신을 담는 타입이라 Box(값을 힙에 따로 두는 Rust 타입)에 담은 필드: Tree.left, Tree.rest, Tree.pair",
+            "a.ts: Block: 자기 자신을 담는 타입이라 Box(값을 힙에 따로 두는 Rust 타입)에 담은 필드: Block.first, Step.body. 1만 개 넘게 이으면 버리거나 복사할 때 스택이 모자라 프로그램이 멈출 수 있습니다",
+            "a.ts: Expr: 자기 자신을 담는 타입이라 Box(값을 힙에 따로 두는 Rust 타입)에 담은 필드: Expr.of. 1만 개 넘게 이으면 버리거나 복사할 때 스택이 모자라 프로그램이 멈출 수 있습니다",
+            "a.ts: List2: 자기 자신을 담는 타입이라 Box(값을 힙에 따로 두는 Rust 타입)에 담은 필드: List2.next. 1만 개 넘게 이으면 버리거나 복사할 때 스택이 모자라 프로그램이 멈출 수 있습니다",
+            "a.ts: Link: 자기 자신을 담는 타입이라 Box(값을 힙에 따로 두는 Rust 타입)에 담은 필드: Link.next. 1만 개 넘게 이으면 버리거나 복사할 때 스택이 모자라 프로그램이 멈출 수 있습니다",
+            "a.ts: Node: 자기 자신을 담는 타입이라 Box(값을 힙에 따로 두는 Rust 타입)에 담은 필드: Node.one. 1만 개 넘게 이으면 버리거나 복사할 때 스택이 모자라 프로그램이 멈출 수 있습니다",
+            types::OWNED_NOTE,
+        ]
+    );
+    let (passed, report) = cargo_check(&s);
+    assert!(passed, "{report}");
+
+    let declared = |header: &str| {
+        let mut all: Vec<String> = header.split("\n\n").map(str::to_string).collect();
+        all.sort();
+        all
+    };
+    let other = generate(&ir_program("typescript", "a.ts", backwards), "demo");
+    assert_eq!(declared(&other.modules[0].header), declared(header));
+}
+
+/// The control of the test above: a program with no type that holds itself
+/// by value has no `Box` and no note, also when its types name each other
+/// in a circle through arrays, maps and functions.
+#[test]
+fn a_circle_with_a_size_stays_as_it_is() {
+    let to_b = serde_json::json!({"kind": "function",
+        "params": [{"name": "b", "ty": ir_named("a.ts", "B"), "optional": false, "rest": false,
+            "default": null, "pattern": null, "mutated": false}],
+        "returns": ir_named("a.ts", "A")});
+    let items = vec![
+        ir_interface("A", 1, vec![ir_field("b", ir_array(ir_or_null("B")))]),
+        ir_interface(
+            "B",
+            2,
+            vec![
+                ir_field("a", ir_or_null("A")),
+                ir_field(
+                    "all",
+                    serde_json::json!({"kind": "record", "key": ir_kind("string"), "value": ir_named("a.ts", "B")}),
+                ),
+            ],
+        ),
+        ir_interface("C", 3, vec![ir_field("make", to_b)]),
+    ];
+    let s = generate(&ir_program("typescript", "a.ts", items), "demo");
+    let derive = "#[derive(Debug, Clone, PartialEq, serde::Serialize)]";
+    assert_eq!(s.notes, [] as [&str; 0]);
+    assert_eq!(
+        declarations(&s),
+        format!(
+            "{derive}\npub struct B {{\n    pub a: Option<A>,\n    pub all: IndexMap<String, B>,\n}}\n\n\
+             {derive}\npub struct A {{\n    pub b: Vec<Option<B>>,\n}}\n\n\
+             #[derive(Clone)]\npub struct C {{\n    pub make: Rc<dyn Fn(&B) -> A>,\n}}"
+        )
+    );
+}
+
+/// Issue #154: what a type can derive depends on what it holds, and on a
+/// circle one is asked before it is known: `Job` holds a function, so
+/// neither it nor `Queue`, which holds a `Job` and was declared while `Job`
+/// was being read, can derive `Debug`. `Free`, off the circle, still does.
+/// In both forms of a circle, by value and through an array; a type
+/// declared for a signature later asks the types as they are by then.
+#[test]
+fn a_type_on_a_circle_derives_what_the_whole_circle_can() {
+    let run = || serde_json::json!({"kind": "function", "params": [], "returns": ir_kind("void")});
+    for held in [ir_or_null("Queue"), ir_array(ir_named("a.ts", "Queue"))] {
+        let items = vec![
+            ir_interface(
+                "Job",
+                1,
+                vec![ir_field("queue", held), ir_field("run", run())],
+            ),
+            ir_interface("Queue", 2, vec![ir_field("next", ir_or_null("Job"))]),
+            ir_interface("Free", 3, vec![ir_field("v", ir_kind("number"))]),
+            ir_function(
+                "take",
+                4,
+                ir_object(vec![ir_field("queue", ir_named("a.ts", "Queue"))]),
+            ),
+        ];
+        let s = generate(&ir_program("typescript", "a.ts", items), "demo");
+        let header = &s.modules[0].header;
+        for expected in [
+            "#[derive(Clone)]\npub struct Job {",
+            "#[derive(Clone)]\npub struct Queue {",
+            "#[derive(Clone)]\npub struct TakeA {",
+            "#[derive(Debug, Clone, PartialEq, serde::Serialize)]\npub struct Free {",
+        ] {
+            assert!(header.contains(expected), "{expected}\n{header}");
+        }
+        let (passed, report) = cargo_check(&s);
+        assert!(passed, "{report}");
+    }
+}
+
+/// Issue #154: `Exception` (`src/thrown.rs`) holds every error class, so an
+/// error class that keeps another error as its cause holds itself, and it
+/// needs the `Debug` that `Exception` derives. A class that is no error may
+/// hold one as it is.
+#[test]
+fn an_error_class_with_a_cause_gets_a_box() {
+    let cause = || ir_union(vec![ir_kind("error"), ir_kind("null")]);
+    let class_field = |name: &str| {
+        serde_json::json!({"name": name, "ty": cause(), "optional": false, "readonly": false,
+            "is_static": false, "private": false, "initializer": null})
+    };
+    let mut error = ir_class("AppError", 1, vec![class_field("cause")]);
+    error["extends"] = ir_kind("error");
+    error["error_chain"] = serde_json::json!(["Error"]);
+    let holder = ir_class("Log", 2, vec![class_field("last")]);
+    let s = generate(
+        &ir_program("typescript", "a.ts", vec![error, holder]),
+        "demo",
+    );
+    let header = &s.modules[0].header;
+    assert!(
+        header.contains("    pub cause: Option<Box<Exception>>,\n"),
+        "{header}"
+    );
+    assert!(
+        header.contains("    pub last: Option<Exception>,\n"),
+        "{header}"
+    );
+    let (passed, report) = cargo_check(&s);
+    assert!(passed, "{report}");
+}
+
+/// Issue #154: a Rust alias cannot name itself (E0391). One whose type
+/// names it again, itself or through another alias, is a struct around that
+/// type with the same JSON; the aliases off the circle, and one that is only
+/// another name for a type on it, stay `pub type`. A type the rules cannot
+/// move is refused with its own reason, as before.
+#[test]
+fn an_alias_that_holds_itself_is_a_struct() {
+    let record =
+        |value| serde_json::json!({"kind": "record", "key": ir_kind("string"), "value": value});
+    let named = |name: &str| ir_named("a.ts", name);
+    let own_function = serde_json::json!({"kind": "function",
+        "params": [{"name": "n", "ty": named("Handler"), "optional": false, "rest": false,
+            "default": null, "pattern": null, "mutated": false}],
+        "returns": ir_kind("void")});
+    let items = vec![
+        ir_alias("Nest", 1, ir_array(named("Nest"))),
+        ir_alias("Folder", 2, record(named("Entries"))),
+        ir_alias("Entries", 3, ir_array(named("Folder"))),
+        ir_alias("Again", 4, named("Nest")),
+        ir_alias("Lines", 5, record(ir_array(ir_kind("number")))),
+        ir_alias(
+            "Pair",
+            6,
+            serde_json::json!({"kind": "tuple", "elements": [ir_kind("number"), ir_or_null("Pair")]}),
+        ),
+        ir_alias("Handler", 7, own_function),
+        ir_generic(
+            ir_alias(
+                "Rose",
+                8,
+                serde_json::json!({"kind": "tuple", "elements": [
+                    {"kind": "type_param", "name": "T"},
+                    ir_array(ir_applied("Rose", vec![serde_json::json!({"kind": "type_param", "name": "T"})]))
+                ]}),
+            ),
+            &["T"],
+        ),
+        ir_alias(
+            "Json",
+            9,
+            ir_union(vec![
+                ir_kind("string"),
+                ir_kind("number"),
+                ir_array(named("Json")),
+            ]),
+        ),
+        ir_interface("Uses", 10, vec![ir_field("nest", ir_or_null("Again"))]),
+        ir_function("walk", 11, named("Folder")),
+    ];
+    let s = generate(&ir_program("typescript", "a.ts", items), "demo");
+    let header = &s.modules[0].header;
+    let plain = "#[derive(Debug, Clone, PartialEq, serde::Serialize)]\n#[serde(transparent)]\n";
+    for expected in [
+        format!("{plain}pub struct Nest(pub Vec<Nest>);\n"),
+        "impl std::ops::Deref for Nest {\n    type Target = Vec<Nest>;\n".to_string(),
+        "impl std::ops::DerefMut for Nest {\n".to_string(),
+        format!("{plain}pub struct Folder(pub IndexMap<String, Entries>);\n"),
+        format!("{plain}pub struct Entries(pub Vec<Folder>);\n"),
+        "\npub type Again = Nest;\n".to_string(),
+        "\npub type Lines = IndexMap<String, Vec<f64>>;\n".to_string(),
+        format!("{plain}pub struct Pair(pub Box<(f64, Option<Pair>)>);\n"),
+        "    type Target = (f64, Option<Pair>);\n".to_string(),
+        "#[derive(Clone)]\npub struct Handler(pub Rc<dyn Fn(&Handler)>);\n".to_string(),
+        format!("{plain}pub struct Rose<T>(pub (T, Vec<Rose<T>>));\n"),
+        "impl<T> std::ops::Deref for Rose<T> {\n".to_string(),
+        "pub struct Uses {\n    pub nest: Option<Again>,\n}".to_string(),
+    ] {
+        assert!(header.contains(&expected), "{expected}\n{header}");
+    }
+    assert_eq!(
+        signature(&s, "a::walk").as_deref(),
+        Some("pub fn walk(a: &Folder)")
+    );
+    assert_eq!(
+        s.notes,
+        [
+            "a.ts: Json: 타입 Json: 유니언 타입 string | number | array",
+            "a.ts: Pair: 자기 자신을 담는 타입이라 Box(값을 힙에 따로 두는 Rust 타입)에 담은 필드: Pair. 1만 개 넘게 이으면 버리거나 복사할 때 스택이 모자라 프로그램이 멈출 수 있습니다",
+            types::OWNED_NOTE,
+        ]
+    );
+    let (passed, report) = cargo_check(&s);
+    assert!(passed, "{report}");
+}
+
+/// Generic types that name each other in both directions: whether `E1<T>`
+/// holds a `T` by value is known once `E0<T>` is, `E2<T>` after `E1<T>`,
+/// and so on to the far end, where `Holder` puts itself in. The first rule
+/// for it read every generic declaration once per step (review of PR #175:
+/// 2000 types took 10.8 s). 16000 types in one program take less than 4.5
+/// times as long as in 16 programs of 1000 ([`part_and_whole`]).
+#[test]
+fn generic_types_linked_both_ways_are_read_in_time() {
+    let both_ways = |n: usize| {
+        let of = |i: usize, arg: serde_json::Value| {
+            ir_union(vec![
+                ir_applied(&format!("E{i}"), vec![arg]),
+                ir_kind("null"),
+            ])
+        };
+        let param = || serde_json::json!({"kind": "type_param", "name": "T"});
+        let mut items: Vec<serde_json::Value> = (0..n)
+            .map(|i| {
+                let mut fields = Vec::new();
+                match i {
+                    0 => fields.push(ir_field("it", param())),
+                    _ => fields.push(ir_field("prev", of(i - 1, param()))),
+                }
+                if i + 1 < n {
+                    fields.push(ir_field("next", of(i + 1, param())));
+                }
+                ir_generic(ir_interface(&format!("E{i}"), i + 1, fields), &["T"])
+            })
+            .collect();
+        let far = ir_field("far", of(n - 1, ir_named("a.ts", "Holder")));
+        items.push(ir_interface("Holder", n + 1, vec![far]));
+        ir_program_unchecked("typescript", "a.ts", items)
+    };
+    let (n, count) = (16_000, 16);
+    let part = both_ways(n / count);
+    assert_eq!(read_back(&part), part);
+    let ((part_took, small), (whole_took, large)) = part_and_whole(&part, count, &both_ways(n), 3);
+    for (n, s) in [(n / count, &small), (n, &large)] {
+        let header = &s.modules[0].header;
+        for expected in [
+            "pub struct E0<T> {\n    pub it: T,\n    pub next: Option<Box<E1<T>>>,\n}".to_string(),
+            format!(
+                "pub struct Holder {{\n    pub far: Option<Box<E{}<Holder>>>,\n}}",
+                n - 1
+            ),
+        ] {
+            assert!(header.contains(&expected), "{n}: {expected}");
+        }
+    }
+    let times = format!(
+        "{count} times {} types {part_took:.3}s, {n} types {whole_took:.3}s",
+        n / count
+    );
+    eprintln!("{times}");
+    assert!(whole_took < 4.5 * part_took, "{times}");
+}
+
+/// `n` interfaces `<name><i>`, each with the next one or `null`: a circle,
+/// or a chain whose last one holds a number.
+fn linked_or_null(name: &str, n: usize, circle: bool) -> Vec<serde_json::Value> {
+    let ty = |i: usize| match circle || i + 1 < n {
+        true => ir_or_null(&format!("{name}{}", (i + 1) % n)),
+        false => ir_kind("number"),
+    };
+    (0..n)
+        .map(|i| ir_interface(&format!("{name}{i}"), i + 1, vec![ir_field("next", ty(i))]))
+        .collect()
+}
+
+/// rustc follows 128 types inside each other and counts an `Option` as
+/// one: 100 interfaces with a field `Next | null` were too many, in a
+/// circle (E0320) and in a chain (their size). The crate's root raises the
+/// limit for such a program, for a library of a partial conversion too,
+/// and only for one that comes near it.
+#[test]
+fn a_program_with_types_deep_inside_each_other_raises_the_limit_of_rustc() {
+    let of = |items| generate(&ir_program("typescript", "a.ts", items), "demo");
+    let limit = |s: &Skeleton| {
+        let line = |code: &str| {
+            let lines = code.lines();
+            let mut lines = lines.filter(|l| l.starts_with("#![recursion_limit"));
+            let first = lines.next().map(str::to_string);
+            assert_eq!(lines.next(), None, "{code}");
+            first
+        };
+        let library = crate::partial::core_crate::library_files(s);
+        let found = line(&s.main_rs());
+        assert_eq!(line(&library["src/lib.rs"]), found);
+        found
+    };
+    for circle in [true, false] {
+        // Two per type; the last of a chain has no `Option`.
+        let (most, more) = (of(linked_or_null("E", 48, circle)), 49);
+        assert_eq!(limit(&most), None, "{circle}");
+        let next = limit(&of(linked_or_null("E", more, circle)));
+        let depth = 2 * more - usize::from(!circle);
+        assert_eq!(
+            next,
+            Some(format!("#![recursion_limit = \"{}\"]", 4 * depth)),
+            "{circle}"
+        );
+    }
+    // Types next to each other are not deep, and a function's are behind a
+    // pointer.
+    let mut wide: Vec<_> = (0..200)
+        .map(|i| {
+            ir_interface(
+                &format!("W{i}"),
+                i + 1,
+                vec![ir_field("next", ir_or_null("Leaf"))],
+            )
+        })
+        .collect();
+    wide.push(ir_interface(
+        "Leaf",
+        201,
+        vec![ir_field("v", ir_kind("number"))],
+    ));
+    assert_eq!(limit(&of(wide)), None);
+
+    let mut deep = linked_or_null("Ring", 100, true);
+    deep.extend(linked_or_null("Chain", 100, false));
+    deep.extend((0..150).map(|i| {
+        let next = ir_named("a.ts", &format!("Row{}", (i + 1) % 150));
+        ir_interface(
+            &format!("Row{i}"),
+            i + 1,
+            vec![ir_field("next", ir_array(next))],
+        )
+    }));
+    let s = of(deep);
+    let (passed, report) = cargo_check(&s);
+    assert!(passed, "{report}");
+}
+
+/// The notes name what the source names: the type `Path`, whose struct is
+/// `Path2`, the field `box`, `r#box` in Rust, the alias and not the field
+/// `0` of its struct, a field once for a union's variants. A circle with
+/// more than one way on is no list, so its note says nothing of long ones.
+#[test]
+fn the_notes_on_circles_use_the_names_of_the_source() {
+    let step = |kind: &str| {
+        ir_object(vec![
+            ir_field("kind", ir_literal(kind)),
+            ir_field("next", ir_or_null("Step")),
+        ])
+    };
+    let items = vec![
+        ir_interface(
+            "String",
+            1,
+            vec![ir_field("maxDepth", ir_or_null("String"))],
+        ),
+        ir_interface(
+            "Quoted",
+            2,
+            vec![
+                ir_field("box", ir_or_null("Quoted")),
+                ir_field("type", ir_or_null("Quoted")),
+            ],
+        ),
+        ir_alias(
+            "LL",
+            3,
+            serde_json::json!({"kind": "tuple", "elements": [ir_kind("number"), ir_or_null("LL")]}),
+        ),
+        ir_alias("Step", 4, ir_union(vec![step("push"), step("pop")])),
+    ];
+    let s = generate(&ir_program("typescript", "a.ts", items), "demo");
+    let header = &s.modules[0].header;
+    for expected in ["pub struct String2 {", "pub struct Ll(", "    pub r#box: "] {
+        assert!(header.contains(expected), "{expected}\n{header}");
+    }
+    let note = |name: &str, fields: &str| {
+        format!(
+            "a.ts: {name}: 자기 자신을 담는 타입이라 Box(값을 힙에 따로 두는 Rust 타입)에 담은 필드: {fields}"
+        )
+    };
+    let list = ". 1만 개 넘게 이으면 버리거나 복사할 때 스택이 모자라 프로그램이 멈출 수 있습니다";
+    assert_eq!(
+        s.notes,
+        [
+            note("String", "String.maxDepth") + list,
+            note("Quoted", "Quoted.box, Quoted.type"),
+            note("LL", "LL") + list,
+            note("Step", "Step.next") + list,
+            types::OWNED_NOTE.to_string(),
+        ]
+    );
+}
+
+/// An alias of itself is a struct with a field and no name for it, and
+/// such a struct is a function of its name too: a constant of that name
+/// failed the crate (E0428, review of PR #175). `const n` next to `type N`
+/// is `N2`; next to a type that is a struct with named fields, or an alias
+/// still, it keeps its name.
+#[test]
+fn a_constant_next_to_an_alias_of_itself_has_a_name_of_its_own() {
+    let constant = |name: &str, line| {
+        let ty = serde_json::json!({"kind": "literal", "value": 5});
+        ir_const(name, line, ty, r#"{"literal": 5}"#)
+    };
+    let items = vec![
+        ir_alias("N", 1, ir_array(ir_named("a.ts", "N"))),
+        constant("n", 2),
+        ir_interface("M", 3, vec![ir_field("next", ir_or_null("M"))]),
+        constant("m", 4),
+        ir_alias("K", 5, ir_array(ir_kind("number"))),
+        constant("k", 6),
+    ];
+    let s = generate(&ir_program("typescript", "a.ts", items), "demo");
+    let code = s.render_alone().files["src/a.rs"].clone();
+    for expected in [
+        "pub struct N(pub Vec<N>);",
+        "pub const N2: f64 = 5.0;",
+        "pub const M: f64 = 5.0;",
+        "pub const K: f64 = 5.0;",
+    ] {
+        assert!(code.contains(expected), "{expected}\n{code}");
+    }
+    let (passed, report) = cargo_check(&s);
+    assert!(passed, "{report}");
+}
+
+/// The note on a circle names six fields and counts the rest.
+#[test]
+fn the_note_of_a_large_circle_counts_its_fields() {
+    let of = |n: usize| {
+        let fields = (0..n)
+            .map(|i| ir_field(&format!("f{i}"), ir_or_null("Wide")))
+            .collect();
+        let program = ir_program("typescript", "a.ts", vec![ir_interface("Wide", 1, fields)]);
+        generate(&program, "demo").notes[0].clone()
+    };
+    let six = "a.ts: Wide: 자기 자신을 담는 타입이라 Box(값을 힙에 따로 두는 Rust 타입)에 담은 필드: Wide.f0, Wide.f1, Wide.f2, Wide.f3, Wide.f4, Wide.f5";
+    assert_eq!(of(6), six);
+    assert_eq!(of(7), format!("{six} 외 1개"));
 }
