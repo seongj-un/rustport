@@ -1010,6 +1010,9 @@ class Program:
         # and each file's lines (mark_unsupported).
         self.unsupported_seen = set()
         self.source_lines = {}
+        # Whether some file has the text `__doc__`, once asked
+        # (mark_surrogates).
+        self.names_doc = None
         # (file, line) of the calls the converted code must make through
         # py::re::search or py::re::match_ (issue #57).
         self.regex_helper_calls = set()
@@ -1094,7 +1097,9 @@ class Program:
                 bare.add(id(node.value))
             elif surrogate_in(node):
                 found.append(node)
-        if found and any("__doc__" in text for text in self.sources.values()):
+        if found and self.names_doc is None:
+            self.names_doc = any("__doc__" in text for text in self.sources.values())
+        if self.names_doc:
             bare = set()
         for node in found:
             if id(node) not in bare:

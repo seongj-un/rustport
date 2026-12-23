@@ -1496,6 +1496,43 @@ fn a_string_with_an_unpaired_surrogate_is_marked_and_the_rest_is_read() {
     }
 }
 
+/// Review of PR #140: whether the project names `__doc__` is asked of the
+/// sources once, not once per file with a surrogate. 2000 files of 20 KB,
+/// each with one, take at most three times as long plus a second as the
+/// same files with one in a single file (the same reading and parsing).
+/// Each run twice keeping the faster.
+#[test]
+fn surrogates_in_2000_files_read_in_time() {
+    let n = 2000;
+    let mut took = Vec::new();
+    for every in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let comment = format!("# {}\n", "x".repeat(20_000));
+        for i in 0..n {
+            let bad = if every || i == 0 { "\\ud800" } else { "a" };
+            fs::write(
+                dir.path().join(format!("m{i}.py")),
+                format!("{comment}C = \"{bad}\"\n"),
+            )
+            .unwrap();
+        }
+        let mut fastest = f64::MAX;
+        for _ in 0..2 {
+            let started = std::time::Instant::now();
+            let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+            fastest = fastest.min(started.elapsed().as_secs_f64());
+            assert_eq!(program.unsupported.len(), if every { n } else { 1 });
+        }
+        took.push(fastest);
+    }
+    assert!(
+        took[1] < 3.0 * took[0] + 1.0,
+        "one file {:.2}s, every file {:.2}s",
+        took[0],
+        took[1]
+    );
+}
+
 /// The values just outside the surrogates, an emoji written as itself, as
 /// one escape and as a name, and a docstring nothing reads (issue #135)
 /// get no mark, and the values reach the intermediate representation.
