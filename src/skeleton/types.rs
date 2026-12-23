@@ -936,6 +936,28 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
         Ok(Some(all))
     }
 
+    /// Whether every value of a TypeScript type is a number: `number`, a
+    /// literal, a union of them (an `enum` too) or an alias of one.
+    fn is_number(&self, ty: &Type) -> bool {
+        let mut parts = vec![ty];
+        let mut seen = BTreeSet::new();
+        while let Some(part) = parts.pop() {
+            match part {
+                Type::Number => {}
+                Type::Literal { value } if value.is_number() => {}
+                Type::Union { types } => parts.extend(types),
+                Type::Named { name, file, .. } => match self.item(file, name) {
+                    Some(Item::TypeAlias(alias)) if seen.insert((file, name)) => {
+                        parts.push(&alias.ty);
+                    }
+                    _ => return false,
+                },
+                _ => return false,
+            }
+        }
+        true
+    }
+
     /// The members of a union of object types with a field whose literal
     /// values tell them apart: (field, members as (values, other fields)).
     fn union_members<'a>(
@@ -1450,8 +1472,9 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
             Type::Map { key, value } | Type::Record { key, value } => {
                 // A `Map<number, T>` key is `js::NumKey` (SameValueZero, as
                 // `Map` compares keys); an `f64` has no `Hash`. A `Record`'s
-                // number key is a property name, a string.
-                let k = if matches!(ty, Type::Record { .. }) && matches!(**key, Type::Number) {
+                // number key (`Record<1 | 2, T>` too) is a property name, a
+                // string.
+                let k = if matches!(ty, Type::Record { .. }) && self.is_number(key) {
                     RTy::Str
                 } else if matches!(ty, Type::Map { .. })
                     && matches!(**key, Type::Number)

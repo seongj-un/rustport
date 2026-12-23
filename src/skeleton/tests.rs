@@ -2608,6 +2608,48 @@ fn a_dictionary_that_holds_itself_stops_with_the_reason() {
     );
 }
 
+/// Review of PR #167: the keys of `Record<1 | 2, T>` are property names, as
+/// those of `Record<number, T>` are, also through aliases; a key that may be
+/// something else is refused as before.
+#[test]
+fn numbers_are_property_names_as_record_keys() {
+    let literal = |value: serde_json::Value| serde_json::json!({"kind": "literal", "value": value});
+    let union =
+        |types: Vec<serde_json::Value>| serde_json::json!({"kind": "union", "types": types});
+    let record = |key: serde_json::Value| serde_json::json!({"kind": "record", "key": key, "value": {"kind": "boolean"}});
+    let one = || literal(1.into());
+    let two = || literal(2.into());
+    let program = ir_program(
+        "typescript",
+        "a.ts",
+        vec![
+            ir_alias("Level", 1, union(vec![one(), two()])),
+            ir_alias("Other", 2, ir_named("a.ts", "Level")),
+            ir_alias("One", 3, record(one())),
+            ir_alias("Both", 4, record(union(vec![one(), two()]))),
+            ir_alias("Named", 5, record(ir_named("a.ts", "Other"))),
+            ir_alias("Mixed", 6, record(union(vec![one(), literal("a".into())]))),
+            ir_alias("Truth", 7, record(literal(true.into()))),
+        ],
+    );
+    let s = generate(&program, "demo");
+    let written: Vec<&str> = s.modules[0]
+        .header
+        .lines()
+        .filter(|l| l.contains("IndexMap<"))
+        .collect();
+    assert_eq!(
+        written,
+        [
+            "pub type One = IndexMap<String, bool>;",
+            "pub type Both = IndexMap<String, bool>;",
+            "pub type Named = IndexMap<String, bool>;",
+            "pub type Truth = IndexMap<bool, bool>;",
+        ]
+    );
+    assert_eq!(s.notes, ["a.ts: Mixed: 타입 Mixed: 유니언 타입 1 | \"a\""]);
+}
+
 /// Review of PR #122: an alias that names itself, straight or through
 /// other aliases (Python: `A: TypeAlias = "A"`), has no type at its end.
 /// The rules followed it until the stack ran out; now each alias on the
