@@ -264,44 +264,60 @@ type TypeParamOf<'p> = (&'p str, &'p str, &'p str);
 /// the struct and its `impl` ask for `Eq + Hash`.
 fn keyed_params(program: &Program) -> BTreeSet<TypeParamOf<'_>> {
     /// What one class or alias says about its own parameters.
+    #[derive(Default)]
     struct Uses<'p> {
-        keys: Vec<&'p str>,
+        keys: BTreeSet<&'p str>,
         /// (file, item, position) of another item's parameter that one of
         /// these stands for.
-        passed: Vec<((&'p str, &'p str, usize), &'p str)>,
+        passed: BTreeSet<((&'p str, &'p str, usize), &'p str)>,
     }
-    fn walk<'p>(ty: &'p Type, key: bool, uses: &mut Uses<'p>) {
+    /// Adds what `ty` says to `uses` and gives the parameters that are
+    /// hashed where `ty` itself is. Each type is read once: read once more
+    /// as a key, every level of `Cell[Cell[Cell[T]]]` doubled the work.
+    fn walk<'p>(ty: &'p Type, uses: &mut Uses<'p>) -> BTreeSet<&'p str> {
         match ty {
-            Type::TypeParam { name } if key => uses.keys.push(name),
-            Type::Tuple { elements } => elements.iter().for_each(|t| walk(t, key, uses)),
-            Type::Map { key: k, value }
-            | Type::Counter { key: k, value }
-            | Type::DefaultDict { key: k, value } => {
-                walk(k, true, uses);
-                walk(value, false, uses);
+            Type::TypeParam { name } => return BTreeSet::from([name.as_str()]),
+            Type::Tuple { elements } => {
+                return elements.iter().flat_map(|t| walk(t, uses)).collect();
             }
-            Type::Set { element } => walk(element, true, uses),
-            Type::Array { element } | Type::Generator { element } => walk(element, false, uses),
-            Type::Union { types } => types.iter().for_each(|t| walk(t, false, uses)),
+            Type::Map { key, value }
+            | Type::Counter { key, value }
+            | Type::DefaultDict { key, value } => {
+                let keys = walk(key, uses);
+                uses.keys.extend(keys);
+                walk(value, uses);
+            }
+            Type::Set { element } => {
+                let keys = walk(element, uses);
+                uses.keys.extend(keys);
+            }
+            Type::Array { element } | Type::Generator { element } => {
+                walk(element, uses);
+            }
+            Type::Union { types } => {
+                for t in types {
+                    walk(t, uses);
+                }
+            }
             Type::Function { params, returns } => {
-                params.iter().for_each(|p| walk(&p.ty, false, uses));
-                walk(returns, false, uses);
+                for p in params {
+                    walk(&p.ty, uses);
+                }
+                walk(returns, uses);
             }
             Type::Named { name, file, args } => {
+                let mut inside = BTreeSet::new();
                 for (i, arg) in args.iter().enumerate() {
-                    walk(arg, key, uses);
-                    let mut inside = Uses {
-                        keys: Vec::new(),
-                        passed: Vec::new(),
-                    };
-                    walk(arg, true, &mut inside);
                     let target = (file.as_str(), name.as_str(), i);
-                    uses.passed
-                        .extend(inside.keys.into_iter().map(|p| (target, p)));
+                    let params = walk(arg, uses);
+                    uses.passed.extend(params.iter().map(|p| (target, *p)));
+                    inside.extend(params);
                 }
+                return inside;
             }
             _ => {}
         }
+        BTreeSet::new()
     }
     let mut params: BTreeMap<(&str, &str), &[String]> = BTreeMap::new();
     let mut passed: BTreeMap<(&str, &str, usize), Vec<TypeParamOf>> = BTreeMap::new();
@@ -325,11 +341,10 @@ fn keyed_params(program: &Program) -> BTreeSet<TypeParamOf<'_>> {
             }
             let owner = (module.file.as_str(), item.name());
             params.insert(owner, names);
-            let mut uses = Uses {
-                keys: Vec::new(),
-                passed: Vec::new(),
-            };
-            types.iter().for_each(|t| walk(t, false, &mut uses));
+            let mut uses = Uses::default();
+            for ty in types {
+                walk(ty, &mut uses);
+            }
             work.extend(uses.keys.iter().map(|p| (owner.0, owner.1, *p)));
             for (target, p) in uses.passed {
                 let own = (owner.0, owner.1, p);

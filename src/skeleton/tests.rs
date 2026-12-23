@@ -832,6 +832,57 @@ fn python_type_parameters_used_as_keys_are_hashed() {
     );
 }
 
+/// A Python class of `params` with these fields, for the tests of PR #172's
+/// review.
+fn ir_generic_class(
+    name: &str,
+    line: usize,
+    params: &[&str],
+    fields: &[(&str, serde_json::Value)],
+) -> serde_json::Value {
+    let fields = fields.iter().map(|(name, ty)| {
+        serde_json::json!({"name": name, "ty": ty, "optional": false, "readonly": false,
+            "is_static": false, "private": false, "initializer": null})
+    });
+    let mut class = ir_class(name, line, fields.collect());
+    class["type_params"] = serde_json::json!(params);
+    class
+}
+
+/// Review of PR #172: each level of `Cell[Cell[Cell[T]]]` was read twice,
+/// so 24 levels took four seconds and 50 would have taken years.
+#[test]
+fn type_arguments_fifty_deep_are_read_in_time() {
+    use serde_json::json;
+    let param = json!({"kind": "type_param", "name": "T"});
+    let of = |name: &str, arg: serde_json::Value| json!({"kind": "named", "name": name, "file": "main.py", "args": [arg]});
+    let mut held = of("Keys", param.clone());
+    for _ in 0..50 {
+        held = of("Cell", held);
+    }
+    let keys = json!({"kind": "set", "element": param});
+    let list = json!({"kind": "array", "element": param});
+    let items = vec![
+        ir_generic_class("Keys", 1, &["T"], &[("held", keys)]),
+        ir_generic_class("Cell", 2, &["T"], &[("held", list)]),
+        ir_generic_class("Holder", 3, &["T"], &[("held", held)]),
+    ];
+    let program = ir_program("python", "main.py", items);
+    let (done, wait) = std::sync::mpsc::channel();
+    std::thread::spawn(move || done.send(declarations(&generate(&program, "demo"))));
+    let code = wait
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .expect("the types are read within a minute");
+    let held = format!("{}Keys<T>{}", "Cell<".repeat(50), ">".repeat(50));
+    // What `Keys` asks of its parameter reaches the outermost class.
+    for expect in [
+        format!("pub struct Holder<T: Eq + std::hash::Hash> {{\n    pub held: {held},\n}}"),
+        "pub struct Cell<T> {\n    pub held: Vec<T>,\n}".to_string(),
+    ] {
+        assert!(code.contains(&expect), "{expect}\n{code}");
+    }
+}
+
 #[test]
 fn python_main_runs_loaded_modules_then_the_main_guard() {
     let s = generate(&python_fixture("flow"), "demo");
