@@ -676,9 +676,9 @@ impl<'p> Types<'p> {
             .collect();
         for (module, names) in params {
             for &name in &names {
-                // Not a name: the text of an expression, which stays as it
-                // is and stops at the check of the crate.
-                if !name.chars().all(|c| c.is_alphanumeric() || c == '_') {
+                // Not a name: the text of an expression, whose type is
+                // refused.
+                if !names::is_word(name) {
                     continue;
                 }
                 let mut rust = name.to_string();
@@ -1941,6 +1941,9 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
                     }
                     mapped.push(arg);
                 }
+                if matches!(declared.kind, Some(DeclKind::LiteralEnum(_))) {
+                    mapped.clear();
+                }
                 let args = generics(&mapped.iter().map(RTy::owned).collect::<Vec<_>>());
                 match target {
                     RTy::Named {
@@ -2402,15 +2405,18 @@ enum EnumValue {
     Int(i64),
 }
 
-/// Whether every type parameter of `item` is a name Rust takes as it is.
+/// Whether every type parameter of `item` is a name, as Rust has them or
+/// one that [`Types::name_params`] changes. The enum of a union of string
+/// literals has no parameters, whatever they are called.
 fn params_are_names(item: &Item) -> bool {
     let params = match item {
         Item::Interface(i) => &i.type_params,
+        Item::TypeAlias(a) if string_literals(&a.ty).is_some() => return true,
         Item::TypeAlias(a) => &a.type_params,
         Item::Class(c) => &c.type_params,
         Item::Enum(_) | Item::Function(_) | Item::Const(_) => return true,
     };
-    params.iter().all(|p| names::is_ident(p))
+    params.iter().all(|p| names::is_word(p))
 }
 
 /// The values of an enum's members: literals as written, `auto()` as
