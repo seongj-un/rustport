@@ -2608,13 +2608,13 @@ fn a_type_that_holds_itself_leaves_what_it_wrote_before_it_met_itself() {
     assert_eq!(declarations(&s), written);
 }
 
-/// Issue #149: a dictionary by an index signature is an alias, and one
-/// that stands in its own type would fail the build of the whole crate. A
-/// name that only starts the same is another type. The key of a `Record`
-/// is a property name, a string, also when it is typed as a number; a
-/// `Map` keeps the number.
+/// Issue #149: a dictionary by an index signature is an alias, and one that
+/// holds itself, alone or through another alias, is a struct around its type
+/// (issue #154). A name that only starts the same is another type. The key
+/// of a `Record` is a property name, a string, also when it is typed as a
+/// number; a `Map` keeps the number.
 #[test]
-fn a_dictionary_that_holds_itself_stops_with_the_reason() {
+fn a_dictionary_that_holds_itself_is_a_struct() {
     let record = |key: &str, value: serde_json::Value| serde_json::json!({"kind": "record", "key": {"kind": key}, "value": value});
     let number = serde_json::json!({"kind": "number"});
     let map = serde_json::json!({"kind": "map", "key": number, "value": number});
@@ -2626,30 +2626,26 @@ fn a_dictionary_that_holds_itself_stops_with_the_reason() {
             ir_alias("Tre", 2, record("string", ir_named("a.ts", "Trees"))),
             ir_alias("Trees", 3, record("number", number.clone())),
             ir_alias("Maps", 4, map),
+            ir_alias("Dir", 5, record("string", ir_named("a.ts", "Entries"))),
+            ir_alias("Entries", 6, ir_array(ir_named("a.ts", "Dir"))),
         ],
     );
     let s = generate(&program, "demo");
-    assert_eq!(s.notes, ["a.ts: Tree: 타입 Tree: 자기 자신을 담는 별칭"]);
-    let header = &s.modules[0].header;
-    let written: Vec<&str> = header
+    assert_eq!(s.notes, Vec::<String>::new());
+    let written: Vec<&str> = s.modules[0]
+        .header
         .lines()
-        .filter(|l| l.starts_with("pub type"))
+        .filter(|l| l.starts_with("pub type") || l.starts_with("pub struct"))
         .collect();
-    for (code, own) in [
-        ("IndexMap<String, Tree>", true),
-        ("Vec<(f64, Tree)>", true),
-        ("Vec<crate::b::Tree>", false),
-        ("Vec<Trees>", false),
-        ("Vec<ATree>", false),
-    ] {
-        assert_eq!(types::names_type(code, "Tree"), own, "{code}");
-    }
     assert_eq!(
         written,
         [
+            "pub struct Tree(pub IndexMap<String, Tree>);",
             "pub type Trees = IndexMap<String, f64>;",
             "pub type Tre = IndexMap<String, Trees>;",
             "pub type Maps = IndexMap<js::NumKey, f64>;",
+            "pub struct Entries(pub Vec<Dir>);",
+            "pub struct Dir(pub IndexMap<String, Entries>);",
         ]
     );
 }

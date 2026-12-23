@@ -206,16 +206,6 @@ pub struct Declared {
     pub result: Option<Result<RTy, String>>,
 }
 
-/// Whether the Rust type `code` names the type `name` of its own module
-/// (one of another module has a path before it, [`Pass::path_from`]).
-pub(super) fn names_type(code: &str, name: &str) -> bool {
-    let word = |c: char| c.is_alphanumeric() || c == '_';
-    code.match_indices(name).any(|(at, _)| {
-        !code[..at].ends_with(|c: char| word(c) || c == ':')
-            && !code[at + name.len()..].starts_with(word)
-    })
-}
-
 /// A field of an object type after flattening intersections and named
 /// interfaces. Its type is the program's own (or the caller's, in
 /// [`Types::value`]), borrowed.
@@ -917,12 +907,6 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
             }
         }
         match self.value(&alias.ty, file, module, rust_name).await {
-            // `interface Tree { [name: string]: Tree }`: an alias has no end
-            // when it stands in its own type, and one such line fails the
-            // build of the whole crate.
-            Ok(target) if names_type(&target.owned(), rust_name) => {
-                refused("자기 자신을 담는 별칭".to_string())
-            }
             Ok(target) => {
                 let plain = target.is_plain();
                 let params = &alias.type_params;

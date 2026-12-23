@@ -1,4 +1,4 @@
-import { kinds, lines, rows, tally } from "./tally.ts";
+import { files, kinds, leaves, lines, rows, tally, walk } from "./tally.ts";
 import type { Marks, Same, Table } from "./tally.ts";
 
 const names: { [id: number]: string } = { 2: "two", 1: "one" };
@@ -43,3 +43,5 @@ console.log(JSON.stringify(tally(words)), JSON.stringify(lines("a b\nb")), JSON.
 console.log(JSON.stringify(rows(tally(words), (a, b) => (a < b ? -1 : a > b ? 1 : 0))));
 console.log(named(1, {}), named(3, { none: "?" }), JSON.stringify(longest(words)), counter().add());
 console.log(JSON.stringify(boxed(3)), marks[2], same("same"));
+console.log(leaves({ a: {}, b: { c: {}, d: {} } }), files({ src: [{ main: [] }, { lib: [] }], docs: [] }).join(" "));
+console.log(walk({ path: "/", next: (ctx, next) => "a" + next(ctx, next) }));
