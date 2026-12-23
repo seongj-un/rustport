@@ -258,7 +258,8 @@ struct Body<'a> {
     /// `break` of this loop, `return` or `goto`: the loop may end before
     /// its condition says.
     leaves: bool,
-    /// `continue` of this loop: a turn may skip the rest of the body.
+    /// `continue` of this loop: a turn may skip the rest of the body, but
+    /// not a `for` loop's step.
     skips: bool,
     /// A label, or a `case` of a `switch` around this loop: a jump may
     /// enter the body past the loop's start and its first test.
@@ -1449,16 +1450,23 @@ impl<'a> Uses<'a> {
     }
 
     /// A loop: its condition and its body (a `for` loop's step with it).
-    /// Nothing comes from a loop whose body may leave it early, skip the
-    /// rest of a turn, be entered by a jump past the loop's start (a label
-    /// in it, a `case` of a `switch` around the loop), or is too large to
-    /// read. A condition counting down
-    /// ([`count_down`]) gives a [`Step`]; one ending at a NUL
-    /// ([`nul_test`]), a string (when the item is at an index, one that
-    /// starts at zero or above: here in a `for` loop's own start, or as
-    /// [`Uses::started_before`] and [`Uses::starts_at_or_above`] find);
-    /// one comparison of an index with a
-    /// variable, testing no item, a [`Bound`] of the items the body
+    /// Nothing comes from a loop whose body may leave it early, be entered
+    /// by a jump past the loop's start (a label in it, a `case` of a
+    /// `switch` around the loop), or is too large to read. A `continue`
+    /// skips the rest of a turn, which takes the evidence of a loop that
+    /// counts down (the pointer may step fewer times than the count) and
+    /// of a bound whose index the body steps. It takes nothing where it
+    /// cannot shorten what the loop reaches: a loop to a NUL steps by one
+    /// or not at all and still ends at the NUL only, and an index stepped
+    /// in a `for` loop's step still takes every value below the bound
+    /// (which of its items are read is for [`Bound::items`]).
+    ///
+    /// A condition counting down ([`count_down`]) gives a [`Step`]; one
+    /// ending at a NUL ([`nul_test`]), a string (when the item is at an
+    /// index, one that starts at zero or above: here in a `for` loop's own
+    /// start, or as [`Uses::started_before`] and
+    /// [`Uses::starts_at_or_above`] find); one comparison of an index with
+    /// a variable, testing no item, a [`Bound`] of the items the body
     /// reaches through that index when it steps the index by one `++`
     /// every turn and changes it no other way.
     fn loop_stmt(&mut self, n: &'a Value, children: &'a [Value]) {
@@ -1478,20 +1486,23 @@ impl<'a> Uses<'a> {
         let Some(body) = scan_body(&parts) else {
             return;
         };
-        if body.leaves || body.skips || body.enters {
+        if body.leaves || body.enters {
             return;
         }
         if let Some(count) = count_down(cond, kind == "DoStmt") {
-            self.steps.push(Step {
-                count,
-                changes: body.changes,
-            });
+            if !body.skips {
+                self.steps.push(Step {
+                    count,
+                    changes: body.changes,
+                });
+            }
             return;
         }
         if let Some((p, index)) = nul_test(cond) {
             // The item moves forward one at a time: what walks to it (the
-            // pointer, or the index) changes by one `++` every turn, in the
-            // condition (`*s++`) or the body, and no other way.
+            // pointer, or the index) changes by one `++` every turn (or, a
+            // `continue` before it, stays), in the condition (`*s++`) or
+            // the body, and no other way.
             let Some(tested) = scan_body(&[cond]) else {
                 return;
             };
@@ -1536,10 +1547,22 @@ impl<'a> Uses<'a> {
             "!=" => vec![(lhs, rhs), (rhs, lhs)],
             _ => return,
         };
+        // What a `for` loop's step changes, which no `continue` of the
+        // body skips.
+        let step = match children.get(3) {
+            Some(step) if kind == "ForStmt" => scan_body(&[step]).filter(|s| !s.skips),
+            _ => None,
+        };
         for (index, bound) in pairs {
             let (Some(i), Some(limit)) = (exact_var(index), exact_var(bound)) else {
                 continue;
             };
+            let in_step = step
+                .as_ref()
+                .is_some_and(|s| s.changes.iter().any(|(v, _, _)| *v == i));
+            if body.skips && !in_step {
+                continue;
+            }
             let stepped: Vec<_> = body.changes.iter().filter(|(v, _, _)| *v == i).collect();
             if !matches!(stepped.as_slice(), [(_, true, true)]) {
                 continue;

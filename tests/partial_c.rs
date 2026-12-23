@@ -5859,6 +5859,310 @@ fn a_c_item_under_a_flag_the_loop_sets_is_no_length() {
     }
 }
 
+const TURNS_H: &str = r#"#ifndef TURNS_H
+#define TURNS_H
+#include <stddef.h>
+long sum_pos(const int *p, size_t n);
+long sum_past(const int *p, size_t n, size_t skip);
+int count_kept(const char *s);
+int count_kept_walk(const char *s);
+int count_kept_read(const char *s);
+int count_kept_do(const char *s);
+size_t len_with_rests(const char *s, int rests);
+long sum_while_skip(const int *p, size_t n, int rests);
+long sum_body_step(const int *p, size_t n, int rests);
+long sum_down_skip(const int *p, size_t n);
+long sum_down_for(const int *p, size_t n);
+size_t flag_skip(const char *s, size_t maxlen);
+size_t flag_skip_later(const char *s, size_t maxlen, int mode);
+int count_words(const char *s);
+int find_kept(const char *s, char c);
+#endif
+"#;
+
+/// Loops a `continue` takes the rest of a turn from: those it cannot make
+/// reach less (a step in the `for`, a walk to a NUL), then those it can.
+const TURNS_C: &str = r#"#include "turns.h"
+
+long sum_pos(const int *p, size_t n)
+{
+    long s = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (p[i] < 0)
+            continue;
+        s += p[i];
+    }
+    return s;
+}
+
+long sum_past(const int *p, size_t n, size_t skip)
+{
+    long s = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (i < skip)
+            continue;
+        s += p[i];
+    }
+    return s;
+}
+
+int count_kept(const char *s)
+{
+    int k = 0;
+    for (int i = 0; s[i]; i++) {
+        if (s[i] == ' ')
+            continue;
+        k++;
+    }
+    return k;
+}
+
+int count_kept_walk(const char *s)
+{
+    int k = 0;
+    while (*s) {
+        char c = *s;
+        s++;
+        if (c == ' ')
+            continue;
+        k++;
+    }
+    return k;
+}
+
+int count_kept_read(const char *s)
+{
+    int k = 0;
+    char c;
+    while ((c = *s++) != '\0') {
+        if (c == ' ')
+            continue;
+        k++;
+    }
+    return k;
+}
+
+int count_kept_do(const char *s)
+{
+    int k = 0;
+    int i = 0;
+    if (!s[0])
+        return 0;
+    do {
+        i++;
+        if (s[i] == ' ')
+            continue;
+        k++;
+    } while (s[i]);
+    return k;
+}
+
+size_t len_with_rests(const char *s, int rests)
+{
+    size_t i = 0;
+    while (s[i]) {
+        if (rests > 0) {
+            rests--;
+            continue;
+        }
+        i++;
+    }
+    return i;
+}
+
+long sum_while_skip(const int *p, size_t n, int rests)
+{
+    long s = 0;
+    size_t i = 0;
+    while (i < n) {
+        if (rests > 0) {
+            rests--;
+            continue;
+        }
+        s += p[i];
+        i++;
+    }
+    return s;
+}
+
+long sum_body_step(const int *p, size_t n, int rests)
+{
+    long s = 0;
+    for (size_t i = 0; i < n;) {
+        s += p[i];
+        if (rests > 0) {
+            rests--;
+            continue;
+        }
+        i++;
+    }
+    return s;
+}
+
+long sum_down_skip(const int *p, size_t n)
+{
+    long s = 0;
+    while (n--) {
+        if (n & 1)
+            continue;
+        s += *p++;
+    }
+    return s;
+}
+
+long sum_down_for(const int *p, size_t n)
+{
+    long s = 0;
+    for (; n--; p++) {
+        if (*p < 0)
+            continue;
+        s += *p;
+    }
+    return s;
+}
+
+size_t flag_skip(const char *s, size_t maxlen)
+{
+    size_t len = 0;
+    int done = 0;
+    for (size_t i = 0; i < maxlen; i++) {
+        if (done)
+            continue;
+        if (s[i] == 0)
+            done = 1;
+        else
+            len++;
+    }
+    return len;
+}
+
+size_t flag_skip_later(const char *s, size_t maxlen, int mode)
+{
+    size_t len = 0;
+    int done = 0;
+    for (size_t i = 0; i < maxlen; i++) {
+        for (int j = 0; j < 2; j++) {
+            if (done)
+                break;
+            if (mode)
+                continue;
+            len += 2;
+        }
+        if (done)
+            continue;
+        if (mode)
+            continue;
+        if (s[i] == 0)
+            done = 1;
+    }
+    return len;
+}
+
+int count_words(const char *s)
+{
+    int k = 0;
+    while (*s) {
+        if (*s == ' ') {
+            s++;
+            continue;
+        }
+        k += s[1] == ' ' || s[1] == 0;
+        s++;
+    }
+    return k;
+}
+
+int find_kept(const char *s, char c)
+{
+    for (int i = 0; s[i]; i++) {
+        if (s[i] == ' ')
+            continue;
+        if (s[i] == c)
+            return i;
+    }
+    return -1;
+}
+"#;
+
+/// Every call is one C allows: `flag_skip` stops at the NUL, long before
+/// its `maxlen`.
+const TURNS_MAIN: &str = r#"#include <stdio.h>
+#include "turns.h"
+
+int main(void)
+{
+    const char text[] = "two  words";
+    const int v[4] = {3, -1, 4, 1};
+    printf("%ld %ld %d %d %d %d %zu\n", sum_pos(v, 4), sum_past(v, 4, 1), count_kept(text), count_kept_walk(text), count_kept_read(text),
+           count_kept_do(text), len_with_rests(text, 2));
+    printf("%ld %ld %ld %ld\n", sum_while_skip(v, 4, 1), sum_body_step(v, 4, 1), sum_down_skip(v, 4), sum_down_for(v, 4));
+    printf("%zu %zu %d %d\n", flag_skip(text, 99), flag_skip_later(text, 9, 0), count_words(text), find_kept(text, 'w'));
+    return 0;
+}
+"#;
+
+/// A `continue` ends no loop (issue #113, Momus on PR #102's third
+/// review: `sum_pos` skips the negative items and lost its length). The
+/// evidence stays where the `continue` cannot make C reach less: a loop to
+/// a NUL, whose item moves by one or stays, and a bound whose index the
+/// `for` loop's step moves. It goes where the `continue` skips the step
+/// itself (an index stepped in the body, a pointer stepped beside a count
+/// going down) and, in a bounded loop, for the items after a `continue`
+/// under a flag the loop sets. `count_words` steps its pointer in two
+/// places, which is no single `++` a turn whatever the `continue` does,
+/// and a `return` still ends a loop early.
+#[test]
+fn a_c_continue_takes_no_evidence_it_cannot_shorten() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = probe_sample(
+        dir.path(),
+        "turns",
+        &[
+            ("turns.h", TURNS_H),
+            ("turns.c", TURNS_C),
+            ("main.c", TURNS_MAIN),
+        ],
+    );
+    let report = suggest(&sample, dir.path());
+    let wrong = not_as_expected(
+        &report,
+        "turns.c",
+        &[
+            ("sum_while_skip", "매개변수 n을"),
+            ("sum_body_step", "매개변수 n을"),
+            ("sum_down_skip", "매개변수 n을"),
+            ("sum_down_for", "매개변수 n을"),
+            ("flag_skip", "매개변수 maxlen을"),
+            ("flag_skip_later", "매개변수 maxlen을"),
+            ("count_words", "char 포인터"),
+            ("find_kept", "char 포인터"),
+        ],
+        &[
+            "sum_pos",
+            "sum_past",
+            "count_kept",
+            "count_kept_walk",
+            "count_kept_read",
+            "count_kept_do",
+            "len_with_rests",
+        ],
+    );
+    assert!(
+        wrong.is_empty(),
+        "{} not as expected:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+    let out = rustport().arg("record").arg(&sample).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    for (id, expect) in [
+        ("turns.c:flag_skip", "매개변수 maxlen을"),
+        ("turns.c:sum_down_skip", "매개변수 n을"),
+    ] {
+        refused(&sample, dir.path(), id, expect);
+    }
+}
+
 /// Times `read` on the shapes made by `make` for n = 1000 and 2000 (the
 /// fastest of two): each within a minute, 2000 within three times 1000
 /// plus a second. Not 4000 as the TS tests: the frontend holds every
