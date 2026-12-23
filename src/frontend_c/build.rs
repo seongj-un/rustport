@@ -8,6 +8,8 @@
 //!   `type_alias` items, file-scope variables `const` items (`mutated`
 //!   unless `const`), function definitions `function` items. Prototypes
 //!   and everything from the system headers are left out.
+//! - `typedef struct {...} point;` and `typedef enum {...} status;` are
+//!   one item, named by the typedef.
 //! - What v1 does not convert is listed in `unsupported` (stage 3
 //!   decision 5 and 6, `docs/convert-c.md`).
 
@@ -109,6 +111,9 @@ struct Builder<'a> {
     /// Typedef names that name a struct (`typedef struct {...} point;`,
     /// `typedef struct point point;`): the struct's tag.
     typedef_structs: BTreeMap<String, String>,
+    /// Typedef names of an enum without a tag (`typedef enum {...}
+    /// status;`): the enum is the item, named by the typedef.
+    typedef_enums: BTreeMap<String, Place>,
     unsupported: Vec<Unsupported>,
     uses_qsort: bool,
     /// Functions the project declares (with or without a body): a call of
@@ -578,6 +583,7 @@ pub fn program(units: &[Unit], sources: &BTreeMap<String, String>, c_files: &[St
         enums: BTreeMap::new(),
         typedefs: BTreeMap::new(),
         typedef_structs: BTreeMap::new(),
+        typedef_enums: BTreeMap::new(),
         unsupported: Vec::new(),
         uses_qsort: false,
         project_functions: decls
@@ -599,17 +605,23 @@ pub fn program(units: &[Unit], sources: &BTreeMap<String, String>, c_files: &[St
     // The unnamed struct a `typedef struct { ... } name;` defines comes
     // just before the typedef.
     let mut pending: Option<&Value> = None;
+    // The last unnamed enum: `typedef enum { ... } *list, name;` has
+    // another typedef between it and its name.
+    let mut unnamed_enum: Option<&Value> = None;
     for decl in &decls {
         let module = module_of(&decl.file, c_files);
-        if let Some(item) = b.item(decl, &module, pending)
+        if let Some(item) = b.item(decl, &module, pending, unnamed_enum)
             && taken.insert((module.clone(), item.name().to_string()))
         {
             items.entry(module).or_default().push(item);
         }
-        let unnamed_struct = clang::kind(decl.node) == "RecordDecl"
-            && clang::name(decl.node).is_none()
-            && record_is_complete(decl.node);
+        let unnamed = clang::name(decl.node).is_none();
+        let unnamed_struct =
+            unnamed && clang::kind(decl.node) == "RecordDecl" && record_is_complete(decl.node);
         pending = unnamed_struct.then_some(decl.node);
+        if unnamed && clang::kind(decl.node) == "EnumDecl" {
+            unnamed_enum = Some(decl.node);
+        }
     }
     // Files the program reads: the units and the project headers they
     // include, directly or not.
@@ -812,6 +824,8 @@ impl Builder<'_> {
             }
         }
         let mut unnamed: Option<(String, String)> = None;
+        // The id of the last unnamed enum, until a typedef names it.
+        let mut unnamed_enum: Option<String> = None;
         for decl in decls {
             let module = module_of(&decl.file, self.c_files);
             let node = decl.node;
@@ -845,6 +859,8 @@ impl Builder<'_> {
                             module: module.clone(),
                             item,
                         });
+                    } else {
+                        unnamed_enum = Some(node_id(node));
                     }
                 }
                 "TypedefDecl" => {
@@ -870,6 +886,17 @@ impl Builder<'_> {
                             .insert(name.to_string(), name.to_string());
                     } else if anonymous {
                         // An unnamed struct that is not just before.
+                    } else if unnamed_enum.is_some()
+                        && unnamed_enum.as_deref() == enum_named_by(node)
+                    {
+                        // `typedef enum { ... } status;`: the enum is the
+                        // item. A second name (`status, state;`) is an
+                        // alias of it.
+                        unnamed_enum = None;
+                        self.typedef_enums.entry(name.to_string()).or_insert(Place {
+                            module: module.clone(),
+                            item: name.to_string(),
+                        });
                     } else {
                         self.typedefs.entry(name.to_string()).or_insert(Place {
                             module: module.clone(),
@@ -884,8 +911,16 @@ impl Builder<'_> {
     }
 
     /// The item of a top-level declaration, or `None` (prototypes,
-    /// forward declarations, a struct named by a typedef).
-    fn item(&mut self, decl: &Decl, module: &str, pending: Option<&Value>) -> Option<Item> {
+    /// forward declarations, a struct or enum named by a typedef).
+    /// `pending`: the unnamed struct just before it; `unnamed_enum`: the
+    /// last unnamed enum before it.
+    fn item(
+        &mut self,
+        decl: &Decl,
+        module: &str,
+        pending: Option<&Value>,
+        unnamed_enum: Option<&Value>,
+    ) -> Option<Item> {
         let node = decl.node;
         let file = decl.file.as_str();
         match clang::kind(node) {
@@ -920,6 +955,12 @@ impl Builder<'_> {
                     }
                     return Some(self.struct_item(file, record, name));
                 }
+                if self.typedef_enums.contains_key(name)
+                    && let Some(declared) = unnamed_enum
+                    && enum_named_by(node) == Some(node_id(declared).as_str())
+                {
+                    return Some(self.enum_item(file, declared, name));
+                }
                 let text = clang::qual_type(node).map(|(q, _)| q)?;
                 let ty = self.ty_text(text);
                 Some(Item::TypeAlias(TypeAlias {
@@ -933,33 +974,11 @@ impl Builder<'_> {
                 }))
             }
             "EnumDecl" => {
+                // An unnamed enum is named by its typedef, whose
+                // declaration builds it (see `TypedefDecl` above).
                 let tag = clang::name(node)?;
                 let place = self.enums.get(tag)?.clone();
-                let mut members = Vec::new();
-                let mut next: i64 = 0;
-                for member in clang::children(node) {
-                    if clang::kind(member) != "EnumConstantDecl" {
-                        continue;
-                    }
-                    let value = clang::children(member)
-                        .iter()
-                        .find_map(|c| c.get("value").and_then(Value::as_str))
-                        .and_then(|v| v.parse::<i64>().ok())
-                        .unwrap_or(next);
-                    next = value.wrapping_add(1);
-                    members.push(EnumMember {
-                        name: clang::name(member).unwrap_or("").to_string(),
-                        value: Some(Value::from(value)),
-                        source: self.text_of(file, member),
-                    });
-                }
-                Some(Item::Enum(EnumDecl {
-                    name: place.item,
-                    exported: true,
-                    base: "int".into(),
-                    members,
-                    snippet: self.snippet(file, node),
-                }))
+                Some(self.enum_item(file, node, &place.item))
             }
             "FunctionDecl" => {
                 let body = clang::children(node)
@@ -1073,6 +1092,34 @@ impl Builder<'_> {
         }
     }
 
+    fn enum_item(&self, file: &str, node: &Value, name: &str) -> Item {
+        let mut members = Vec::new();
+        let mut next: i64 = 0;
+        for member in clang::children(node) {
+            if clang::kind(member) != "EnumConstantDecl" {
+                continue;
+            }
+            let value = clang::children(member)
+                .iter()
+                .find_map(|c| c.get("value").and_then(Value::as_str))
+                .and_then(|v| v.parse::<i64>().ok())
+                .unwrap_or(next);
+            next = value.wrapping_add(1);
+            members.push(EnumMember {
+                name: clang::name(member).unwrap_or("").to_string(),
+                value: Some(Value::from(value)),
+                source: self.text_of(file, member),
+            });
+        }
+        Item::Enum(EnumDecl {
+            name: name.to_string(),
+            exported: true,
+            base: "int".into(),
+            members,
+            snippet: self.snippet(file, node),
+        })
+    }
+
     fn struct_item(&mut self, file: &str, node: &Value, name: &str) -> Item {
         let mut fields = Vec::new();
         for field in clang::children(node) {
@@ -1135,7 +1182,9 @@ impl Builder<'_> {
                 Base::Union(tag) => Type::Other {
                     text: format!("union {tag}"),
                 },
-                Base::Enum(tag) => match self.enums.get(tag) {
+                // clang calls an unnamed enum by its typedef (`enum
+                // status`) where another typedef names it again.
+                Base::Enum(tag) => match self.enums.get(tag).or(self.typedef_enums.get(tag)) {
                     Some(place) => named(place),
                     None => Type::Other {
                         text: format!("enum {tag}"),
@@ -1185,6 +1234,9 @@ impl Builder<'_> {
         if let Some(tag) = self.typedef_structs.get(name)
             && let Some(place) = self.structs.get(tag)
         {
+            return named(place);
+        }
+        if let Some(place) = self.typedef_enums.get(name) {
             return named(place);
         }
         match self.typedefs.get(name) {
@@ -1406,6 +1458,23 @@ fn find_record(node: &Value) -> Option<&Value> {
         }
     }
     clang::children(node).iter().find_map(find_record)
+}
+
+/// The id of the unnamed enum a typedef names directly (`typedef enum
+/// {...} status;`, also `const`), not through a pointer or an array.
+fn enum_named_by(typedef: &Value) -> Option<&str> {
+    let mut ty = clang::children(typedef).first()?;
+    while matches!(clang::kind(ty), "QualType" | "ElaboratedType") {
+        ty = clang::children(ty).first()?;
+    }
+    if clang::kind(ty) != "EnumType" {
+        return None;
+    }
+    let declared = ty.get("decl")?;
+    if clang::name(declared).is_some_and(|name| !name.is_empty()) {
+        return None;
+    }
+    declared.get("id")?.as_str()
 }
 
 /// An array of function pointers (`int (*ops[])(int)`): dynamic dispatch

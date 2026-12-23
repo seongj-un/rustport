@@ -568,6 +568,90 @@ fn build_flags_must_stay_in_src() {
     assert!(err.message().contains("include 경로"), "{}", err.message());
 }
 
+/// The program of one `main.c`.
+fn program_of(source: &str) -> Program {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("main.c"), source).unwrap();
+    extract_c(dir.path(), None).unwrap()
+}
+
+/// Issue #160: `typedef enum {...} status;` is the enum `status`, as
+/// `typedef struct {...} point;` is the struct `point`; a second name is an
+/// alias of it. An unnamed enum no typedef names directly makes no type,
+/// and the typedef after it keeps its own.
+#[test]
+fn an_unnamed_enum_takes_the_name_of_its_typedef() {
+    let program = program_of(
+        "typedef enum { OK, BAD = 5, WORSE } status, state;
+struct status { int code; };
+typedef enum { ON, OFF } *lamp_list, lamp;
+typedef const enum { SMALL, BIG } size;
+enum unit { MM, CM };
+enum { LIMIT = 3 };
+typedef enum unit unit_t;
+typedef enum { X, Y } pair[2];
+typedef enum { ONE = 1, FIRST = 1 } twice;
+status check(state s) { return s == OK ? BAD : OK; }
+int code(struct status s) { return s.code; }
+lamp flip(lamp l) { return l == ON ? OFF : ON; }
+int big(size s) { return s == BIG; }
+unit_t to_cm(unit_t u) { return u == MM ? CM : u; }
+int both(twice t) { return t; }
+int main(void) { return check(OK) == BAD ? LIMIT : 0; }
+",
+    );
+    let enums: Vec<(&str, Vec<i64>)> = module(&program, "main.c")
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            Item::Enum(e) => {
+                let value = |m: &rustport::ir::EnumMember| m.value.as_ref().unwrap().as_i64();
+                Some((
+                    e.name.as_str(),
+                    e.members.iter().map(|m| value(m).unwrap()).collect(),
+                ))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        enums,
+        [
+            ("status", vec![0, 5, 6]),
+            ("lamp", vec![0, 1]),
+            ("size", vec![0, 1]),
+            ("unit", vec![0, 1]),
+            ("twice", vec![1, 1]),
+        ]
+    );
+
+    let skeleton = skeleton::generate(&program, "enums");
+    let code = &skeleton.render_alone().files["src/main_c.rs"];
+    for want in [
+        "/// C `enum status`.\n#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]\n#[repr(i32)]\npub enum Status {\n    /// C `OK`.\n    Ok = 0,\n    /// C `BAD`.\n    Bad = 5,\n    /// C `WORSE`.\n    Worse = 6,\n}",
+        "pub type State = Status;",
+        "pub struct StatusStruct {",
+        "pub type UnitT = Unit;",
+        "pub fn check(mut s: State) -> Status {",
+        "pub fn code(mut s: StatusStruct) -> i32 {",
+        "pub fn flip(mut l: Lamp) -> Lamp {",
+        "pub fn big(mut s: Size) -> i32 {",
+        "pub fn to_cm(mut u: UnitT) -> UnitT {",
+    ] {
+        assert!(code.contains(want), "{want}\n---\n{code}");
+    }
+    // What stays the model's, and the function it takes with it.
+    assert_eq!(
+        skeleton.notes,
+        [
+            "main.c: twice (Rust Twice)는 모델이 정합니다: 값이 겹치거나 비어 있는 enum",
+            "main.c: lamp_list (Rust LampList)는 모델이 정합니다: 규칙으로 옮기지 못하는 타입(lamp *)",
+            "main.c: pair (Rust Pair)는 모델이 정합니다: 규칙으로 옮기지 못하는 타입(unnamed enum at ./main.c:8:9[2])",
+            "main.c: both의 시그니처를 규칙으로 정하지 못해 모델이 함수 전체를 씁니다: 매개변수 t(twice): 모델이 정하는 타입 Twice(C twice)를 가리킵니다",
+        ]
+    );
+}
+
 /// Issue #160: every function and global the model types is on the screen
 /// and in the report with its reason, as for Python and TypeScript; one the
 /// rules typed is not.
