@@ -883,6 +883,62 @@ fn type_arguments_fifty_deep_are_read_in_time() {
     }
 }
 
+/// Review of PR #172: a type parameter was written with its name as it is.
+/// `String` made every text field of the class the parameter, `T` hid the
+/// class `_T` (`T` in Rust), both without a word, and `type` did not build.
+#[test]
+fn a_type_parameter_hides_no_other_type() {
+    use serde_json::json;
+    let param = |name: &str| json!({"kind": "type_param", "name": name});
+    let named = |name: &str| json!({"kind": "named", "name": name, "file": "main.py", "args": []});
+    let string = || json!({"kind": "string"});
+    let index = json!({"kind": "map", "key": param("type"), "value": param("Type")});
+    let mut keyed = ir_generic_class("Keyed", 4, &["type", "Type"], &[("held", index)]);
+    let mut get = ir_function("get", 4, param("type"));
+    get.as_object_mut().unwrap().remove("item");
+    get["returns"] = param("Type");
+    keyed["methods"] =
+        json!([{"function": get, "is_static": false, "private": false, "mutates_this": false}]);
+    let items = vec![
+        ir_generic_class("_T", 1, &[], &[("n", json!({"kind": "int"}))]),
+        ir_generic_class("Mix", 2, &["T"], &[("a", param("T")), ("b", named("_T"))]),
+        ir_generic_class(
+            "Tag",
+            3,
+            &["String"],
+            &[("held", param("String")), ("name", string())],
+        ),
+        keyed,
+        ir_generic_class("Plain", 5, &["K_co"], &[("held", param("K_co"))]),
+    ];
+    let s = generate(&ir_program("python", "main.py", items), "demo");
+    let code = &s.render_alone().files["src/main_py.rs"];
+    for expect in [
+        "pub struct Mix<T2> {\n    pub a: T2,\n    pub b: T,\n}",
+        "pub struct Tag<String2> {\n    pub held: String2,\n    pub name: String,\n}",
+        "pub struct Keyed<Type2: Eq + std::hash::Hash, Type> {\n    pub held: IndexMap<Type2, Type>,\n}",
+        "> Keyed<Type2, Type> {",
+        "pub fn get(&self, a: &Type2) -> Type {",
+        "pub struct Plain<K_co> {",
+    ] {
+        assert!(code.contains(expect), "{expect}\n{code}");
+    }
+    let (passed, report) = cargo_check(&s);
+    assert!(passed, "{report}");
+
+    // A type of the source with the parameter's name is hidden there too.
+    let number = || json!({"kind": "number"});
+    let mut client = ir_interface("Client", 2, vec![ir_field("o", param("Options"))]);
+    client["type_params"] = json!(["Options"]);
+    let options = ir_interface("Options", 1, vec![ir_field("n", number())]);
+    let program = ir_program("typescript", "a.ts", vec![options, client]);
+    let code = declarations(&generate(&program, "demo"));
+    assert!(
+        code.contains("pub struct Client<Options> {\n    pub o: Options,\n}"),
+        "{code}"
+    );
+}
+
 /// Review of PR #172: the reason of a hint without type arguments named all
 /// parameters of the class at every such hint, so a source of 182 KB gave
 /// a report of 108 MB.

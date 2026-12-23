@@ -252,6 +252,9 @@ pub struct Types<'p> {
     pub runtime_bases: BTreeMap<(String, String), RTy>,
     /// Python: the type parameters used as keys ([`keyed_params`]).
     keyed: BTreeSet<TypeParamOf<'p>>,
+    /// The type parameters whose Rust name is another one, by (Rust
+    /// module, name in the source) ([`Types::name_params`]).
+    param_names: BTreeMap<(String, String), String>,
 }
 
 /// A type parameter of a generic class or alias: (file, item, parameter).
@@ -495,6 +498,7 @@ impl<'p> Types<'p> {
             class_fields: BTreeMap::new(),
             runtime_bases: BTreeMap::new(),
             keyed: BTreeSet::new(),
+            param_names: BTreeMap::new(),
         };
         if types.python {
             types.keyed = keyed_params(program);
@@ -517,7 +521,68 @@ impl<'p> Types<'p> {
                 );
             }
         }
+        types.name_params();
         types
+    }
+
+    /// Finds the Rust names of the type parameters. One keeps its own name
+    /// unless that is another thing in Rust: a name the generated code
+    /// uses (`String = TypeVar("String")` made the `String` of every text
+    /// field the parameter), the Rust name of a type the source calls
+    /// something else (`T` next to `class _T`), or one in lower case,
+    /// which may be a keyword, a primitive type or a crate (`type`, `str`,
+    /// `serde`). A type of the same name in the source is hidden there too.
+    fn name_params(&mut self) {
+        let mut params: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        for module in &self.program.modules {
+            for item in &module.items {
+                let names = match item {
+                    Item::Interface(i) => &i.type_params,
+                    Item::TypeAlias(a) => &a.type_params,
+                    Item::Class(c) => &c.type_params,
+                    Item::Enum(_) | Item::Function(_) | Item::Const(_) => continue,
+                };
+                let of_module = params.entry(&self.modules[&module.file]).or_default();
+                of_module.extend(names.iter().map(String::as_str));
+            }
+        }
+        let renamed: BTreeSet<(&str, &str)> = (self.declared.iter())
+            .filter(|((_, name), declared)| declared.name != *name)
+            .map(|(_, declared)| (declared.module.as_str(), declared.name.as_str()))
+            .collect();
+        for (module, names) in params {
+            for &name in &names {
+                // Not a name: the text of an expression, which stays as it
+                // is and stops at the check of the crate.
+                if !name.chars().all(|c| c.is_alphanumeric() || c == '_') {
+                    continue;
+                }
+                let mut rust = name.to_string();
+                if RESERVED_TYPE_NAMES.contains(&name)
+                    || renamed.contains(&(module, name))
+                    || name.starts_with(char::is_lowercase)
+                {
+                    rust = names::unique(names::pascal(name), |n| {
+                        RESERVED_TYPE_NAMES.contains(&n)
+                            || names.contains(n)
+                            || self.taken.contains(&(module.to_string(), n.to_string()))
+                    });
+                    let key = (module.to_string(), name.to_string());
+                    self.param_names.insert(key, rust.clone());
+                }
+                // No unnamed type gets the name later.
+                self.taken.insert((module.to_string(), rust));
+            }
+        }
+    }
+
+    /// The Rust name of a type parameter in the code of `module`.
+    pub fn param_name(&self, module: &str, param: &str) -> String {
+        let key = (module.to_string(), param.to_string());
+        self.param_names
+            .get(&key)
+            .cloned()
+            .unwrap_or_else(|| param.to_string())
     }
 
     /// Reserves a type name in a module, adding a number when it is taken
@@ -844,12 +909,14 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
             .push(code);
     }
 
-    fn generics(params: &[String]) -> String {
-        if params.is_empty() {
-            String::new()
-        } else {
-            format!("<{}>", params.join(", "))
-        }
+    /// `<T, U>` of an item with these type parameters, in the code of
+    /// `module`.
+    fn generics(&self, module: &str, params: &[String]) -> String {
+        let types = self.t();
+        let names: Vec<String> = (params.iter())
+            .map(|p| types.param_name(module, p))
+            .collect();
+        in_brackets(&names)
     }
 
     async fn declare_alias(
@@ -859,7 +926,7 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
         alias: &'c ir::TypeAlias,
         file: &str,
     ) -> (DeclKind, Result<RTy, String>) {
-        let generics = Self::generics(&alias.type_params);
+        let generics = self.generics(module, &alias.type_params);
         let path = format!("{rust_name}{generics}");
         // A union of string literals is an enum.
         if let Some(values) = string_literals(&alias.ty) {
@@ -1149,7 +1216,7 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
         fields: Vec<FlatField<'c>>,
         file: &str,
     ) -> Result<RTy, String> {
-        let generics = Self::generics(type_params);
+        let generics = self.generics(module, type_params);
         let fields = self.fields_code(&fields, file, module, rust_name).await?;
         let plain = fields.iter().all(|f| f.ty.is_plain());
         self.push_decl(
@@ -1288,21 +1355,22 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
                 }
             }
         }
-        let generics = Self::generics(&class.type_params);
+        let generics = self.generics(module, &class.type_params);
         let bounded = {
             let types = self.t();
             let params: Vec<String> = class
                 .type_params
                 .iter()
                 .map(|p| {
+                    let name = types.param_name(module, p);
                     if types.keyed(file, &class.name, p) {
-                        format!("{p}: Eq + std::hash::Hash")
+                        format!("{name}: Eq + std::hash::Hash")
                     } else {
-                        p.clone()
+                        name
                     }
                 })
                 .collect();
-            Self::generics(&params)
+            in_brackets(&params)
         };
         let mut flat = Vec::new();
         // Python's `str(exc)` is the message; JavaScript errors also have
@@ -1733,7 +1801,7 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
                     other => other,
                 }
             }
-            Type::TypeParam { name } => RTy::Param(name.clone(), self.python),
+            Type::TypeParam { name } => RTy::Param(self.t().param_name(module, name), self.python),
             Type::Generator { element } => {
                 RTy::Vec(Box::new(self.value(element, file, module, hint).await?))
             }
@@ -1911,6 +1979,15 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
         let ty = ty?;
         self.t().anon.insert(key, ty.clone());
         Ok(ty)
+    }
+}
+
+/// `<A, B>`, or nothing for no parameters.
+fn in_brackets(params: &[String]) -> String {
+    if params.is_empty() {
+        String::new()
+    } else {
+        format!("<{}>", params.join(", "))
     }
 }
 

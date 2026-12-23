@@ -1145,7 +1145,7 @@ impl Gen<'_> {
         if !class.type_params.is_empty() {
             let params = class.type_params.iter().map(|p| {
                 let keyed = self.types.keyed(&module.file, &class.name, p);
-                (p.clone(), keyed)
+                (self.types.param_name(rust_mod, p), keyed)
             });
             self.impl_generics
                 .insert((rust_mod.to_string(), owner.clone()), params.collect());
