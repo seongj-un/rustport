@@ -345,7 +345,14 @@ class Project:
 
     def read(self):
         count = 0
-        for root, dirs, files in os.walk(self.src, followlinks=False):
+
+        def unreadable(error):
+            # Passed over, its modules would be missing from every fact
+            # (issue #145).
+            rel = os.path.relpath(error.filename, self.src).replace(os.sep, "/")
+            sys.exit(f"partial_facts.py: cannot read the folder {'src' if rel == '.' else rel}: {error.strerror}")
+
+        for root, dirs, files in os.walk(self.src, onerror=unreadable, followlinks=False):
             dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d != "__pycache__"
                              and not os.path.islink(os.path.join(root, d)))
             for name in sorted(files):
