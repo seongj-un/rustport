@@ -5758,17 +5758,35 @@ fn the_reference_partial_conversion_passes_every_case() {
     assert_eq!(tree(&dupfind()), before, "a run changed the sample");
 }
 
+/// Whether `took[1]`, the seconds of a project four times the size of the
+/// one read in `took[0]`, grows with the size: less than four times as long
+/// plus a second, or less than five times as long. The first bound is for
+/// short reads, the second for a slow runner, where the larger project does
+/// not fit its caches: CI has timed 3.47 s and 15.50 s (issue #123), 5.17 s
+/// and 23.51 s, and 6.54 s and 27.34 s for rules that did not change. A
+/// slower rule stays past both: PR #90's frontend before `gc.freeze()` takes
+/// 5.1 to 6.1 times as long, and quadratic work sixteen times.
+fn in_proportion(took: &[f64]) -> bool {
+    took[1] < (4.0 * took[0] + 1.0).max(5.0 * took[0])
+}
+
+#[test]
+fn the_time_bound_parts_a_slow_runner_from_a_slower_rule() {
+    for took in [[3.47, 15.50], [5.17, 23.51], [6.54, 27.34], [0.3, 2.1]] {
+        assert!(in_proportion(&took), "{took:?}");
+    }
+    for took in [[0.3, 2.3], [2.0, 10.2], [5.17, 26.4], [1.0, 16.0]] {
+        assert!(!in_proportion(&took), "{took:?}");
+    }
+}
+
 /// The facts of the project in `dirs[1]`, four times the size of the one in
-/// `dirs[0]`, must be read in less than four times as long plus a second.
-/// `took` holds the fastest read of each so far. Past the bound both are
-/// read again, up to four times, and the fastest counts: a CI runner has
-/// timed 3.47 s and 15.50 s (issue #123), and a slower rule stays past the
-/// bound however often it is read (PR #90's frontend before `gc.freeze()`
-/// takes 5.1 to 6.1 times as long, which a wider bound would let through).
+/// `dirs[0]`, must be read in proportion (`in_proportion`). `took` holds the
+/// fastest read of each so far. Past the bound both are read again, up to
+/// four times, and the fastest counts.
 fn assert_in_proportion(dirs: &[tempfile::TempDir], mut took: Vec<f64>) {
-    let within = |took: &[f64]| took[1] < 4.0 * took[0] + 1.0;
     for _ in 0..4 {
-        if within(&took) {
+        if in_proportion(&took) {
             break;
         }
         for (dir, fastest) in dirs.iter().zip(&mut took) {
@@ -5779,7 +5797,7 @@ fn assert_in_proportion(dirs: &[tempfile::TempDir], mut took: Vec<f64>) {
         }
     }
     assert!(
-        within(&took),
+        in_proportion(&took),
         "n=2000 {:.2}s, n=8000 {:.2}s",
         took[0],
         took[1]
@@ -5787,13 +5805,13 @@ fn assert_in_proportion(dirs: &[tempfile::TempDir], mut took: Vec<f64>) {
 }
 
 /// The classes and methods `partial_facts.py` reads for 5A-py2, on worst
-/// shapes of 2000 and 8000 (n=8000 must take less than four times n=2000
-/// plus a second, `assert_in_proportion`; quadratic work takes sixteen
-/// times as long): a chain of dataclasses each calling the previous one's
-/// method through a field, a method name 2000 classes define and 2000
-/// functions call, a dataclass of 2000 fields each of another class (the
-/// classes near it are cut at 64, so its users' methods are not known),
-/// and a parameter annotated with a union of 300 classes.
+/// shapes of 2000 and 8000 (n=8000 in proportion to n=2000,
+/// `assert_in_proportion`; quadratic work takes sixteen times as long): a
+/// chain of dataclasses each calling the previous one's method through a
+/// field, a method name 2000 classes define and 2000 functions call, a
+/// dataclass of 2000 fields each of another class (the classes near it are
+/// cut at 64, so its users' methods are not known), and a parameter
+/// annotated with a union of 300 classes.
 #[test]
 fn facts_read_records_and_methods_of_2000_in_time() {
     let mut took = Vec::new();
@@ -5927,7 +5945,7 @@ fn facts_read_records_and_methods_of_2000_in_time() {
 }
 
 /// The builtin values and field chains of issue #96, n = 2000 and 8000
-/// (8000 within four times 2000 plus a second): n functions using `get`,
+/// (8000 in proportion, `in_proportion`): n functions using `get`,
 /// `join` and `strip` (which a class defines) on a local dict, a literal,
 /// loop and comprehension names over `list[str]`; a function of n locals
 /// each a list it appends to; n dataclasses whose method calls a method
@@ -6017,7 +6035,7 @@ fn facts_read_builtin_values_and_field_chains_of_2000_in_time() {
 
 /// Class attributes changed through a local holding a class and through
 /// the class of an unhinted object (issue #96), n = 2000 and 8000 (8000
-/// within four times 2000 plus a second): n classes each changing its own
+/// in proportion, `in_proportion`): n classes each changing its own
 /// `made` through `cls = type(self)` and read by its own reader; n
 /// functions changing `type(t).hits`, n classes having a class-level
 /// `hits` (each counted once, not once per change) and n readers. A
@@ -6763,7 +6781,7 @@ fn linking_2000_methods_reads_in_time() {
         took.push(elapsed);
     }
     assert!(
-        took[1] < 4.0 * took[0] + 1.0,
+        in_proportion(&took),
         "n=2000 {:.2}s, n=8000 {:.2}s",
         took[0],
         took[1]
