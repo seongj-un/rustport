@@ -138,15 +138,16 @@ const DYNAMIC_GLOBALS: &[&str] = &[
     "FinalizationRegistry",
 ];
 
-/// The language of `project` as `convert` decides it.
+/// The language of `project` as `convert` decides it, when partial
+/// conversion takes it.
 pub fn project_lang(project: &Path, lang: Option<Lang>) -> Result<Lang, Error> {
-    if let Some(lang) = lang {
-        return Ok(lang);
-    }
-    if project.join("sample.toml").is_file() {
-        return Ok(sample::load(project)?.lang);
-    }
-    lang::detect(project)
+    let lang = match lang {
+        Some(lang) => lang,
+        None if project.join("sample.toml").is_file() => sample::load(project)?.lang,
+        None => lang::detect(project)?,
+    };
+    crate::partial::check_lang(lang)?;
+    Ok(lang)
 }
 
 /// Reads a TypeScript project for `suggest` and `convert --partial`: the

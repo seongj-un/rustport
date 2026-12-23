@@ -330,6 +330,7 @@ pub(super) fn generate(program: &Program, package: &str) -> Skeleton {
         mode_caps_widened: Vec::new(),
         model_types,
         classes: BTreeMap::new(),
+        recursion_limit: String::new(),
     }
 }
 

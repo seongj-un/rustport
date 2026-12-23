@@ -1087,10 +1087,67 @@ fn convert_checks_its_input_before_converting() {
 fn help_and_version_exit_0() {
     let help = rustport().arg("--help").output().unwrap();
     assert_eq!(help.status.code(), Some(0));
-    assert!(stdout_text(&help).contains("사용법:"));
+    let text = stdout_text(&help);
+    for line in [
+        "  rustport compare <샘플 폴더> --partial <부분 변환 폴더> [--json] [--target-dir <폴더>]",
+        "  rustport convert <프로젝트 폴더> --out <폴더> [--lang ts|python|c|go] [--model <이름>]",
+        "  rustport convert <프로젝트 폴더> --partial <함수> --out <폴더> --skeleton-only",
+        "                   [--lang ts|python|c] [--target-dir <폴더>]",
+        "  rustport suggest <프로젝트 폴더> [--lang ts|python|c] [--out <파일>] [--json]",
+        "           (docs/convert.md). TypeScript, Python, C, Go를 받습니다. 프로젝트가",
+        "           프로파일러로 돌려 잽니다. TypeScript, Python, C를 받습니다.",
+    ] {
+        assert!(text.lines().any(|l| l == line), "{line}\n{text}");
+    }
     let version = rustport().arg("--version").output().unwrap();
     assert_eq!(version.status.code(), Some(0));
     assert!(stdout_text(&version).starts_with("rustport "));
+}
+
+/// The Go file does not parse, so a run that reads the project first ends
+/// with another error (as does one without the Go toolchain).
+#[test]
+fn a_partial_conversion_refuses_a_go_project_before_reading_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let project = tmp.path().join("p");
+    write(&project.join("src/go.mod"), "module p\n\ngo 1.24\n");
+    write(&project.join("src/main.go"), "not a Go file\n");
+    let sample = mini_sample(tmp.path(), "args = []\n");
+    let toml = fs::read_to_string(sample.join("sample.toml")).unwrap();
+    write(
+        &sample.join("sample.toml"),
+        &toml.replace("lang = \"python\"", "lang = \"go\""),
+    );
+    let project = project.display().to_string();
+    let sample = sample.display().to_string();
+    let out = tmp.path().join("out");
+    let out_arg = out.display().to_string();
+    let convert = [
+        "--out",
+        &out_arg,
+        "--skeleton-only",
+        "--partial",
+        "main.go:main",
+    ];
+    let runs: [Vec<&str>; 6] = [
+        vec!["suggest", &project, "--out", &out_arg],
+        vec!["suggest", &project, "--out", &out_arg, "--lang", "go"],
+        vec!["suggest", &sample, "--out", &out_arg],
+        [&["convert", &project][..], &convert].concat(),
+        [&["convert", &project, "--lang", "go"][..], &convert].concat(),
+        vec!["compare", &sample, "--partial", &out_arg],
+    ];
+    for args in &runs {
+        let run = rustport().args(args).output().unwrap();
+        assert_eq!(
+            stderr_text(&run),
+            "rustport: 부분 변환(suggest, convert --partial, compare --partial)은 TypeScript, Python, C만 받습니다: go\n",
+            "{args:?}"
+        );
+        assert_eq!(run.status.code(), Some(2), "{args:?}");
+        assert_eq!(stdout_text(&run), "", "{args:?}");
+        assert!(!out.exists(), "{args:?}");
+    }
 }
 
 #[test]
@@ -1190,4 +1247,41 @@ fn assert_temp_base_empty(cache: &Path) {
         .map(|e| e.unwrap().file_name())
         .collect();
     assert!(left.is_empty(), "temporary folders left behind: {left:?}");
+}
+
+/// Issue #163: rustport cannot give `-fsigned-char` to a compiler a script
+/// calls. Where C's `char` has no sign the run says so; elsewhere the flag
+/// changes nothing and there is nothing to say.
+#[test]
+fn a_c_build_by_a_script_is_noted_where_char_has_no_sign() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sample = tmp.path().join("script");
+    write(
+        &sample.join("src/main.c"),
+        "#include <stdio.h>\nint main(void) { puts(\"ok\"); return 0; }\n",
+    );
+    write(
+        &sample.join("src/build.sh"),
+        "exec cc -o \"$1\" \"$2/main.c\" $3\n",
+    );
+    write(&sample.join("cases/main/case.toml"), "args = []\n");
+    let toml = |more: &str| {
+        format!(
+            "name = \"script\"\nlang = \"c\"\ndescription = \"test sample\"\n\n[original]\nbuild = [\"sh\", \"{{src}}/build.sh\", \"{{bin}}\", \"{{src}}\"{more}]\nrun = [\"{{bin}}\"]\n\n[rust]\nbin = \"script\"\n"
+        )
+    };
+    for (more, noted) in [
+        ("", std::ffi::c_char::MIN == 0),
+        (", \"-fsigned-char\"", false),
+    ] {
+        write(&sample.join("sample.toml"), &toml(more));
+        let out = rustport().arg("record").arg(&sample).output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+        assert_eq!(
+            stderr_text(&out).contains("-fsigned-char를 더하지 못했습니다"),
+            noted,
+            "{more:?}: {}",
+            stderr_text(&out)
+        );
+    }
 }
