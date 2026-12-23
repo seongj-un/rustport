@@ -26,6 +26,21 @@ interface Page<T> {
   first?: T;
 }
 
+// Types that hold themselves (issue #154): a field in a `Box`, a struct around
+// an alias.
+interface Tree {
+  value: number;
+  left: Tree | null;
+  right?: Tree;
+}
+
+type Nest = Nest[];
+
+interface Wood {
+  tree: Tree;
+  nest: Nest;
+}
+
 // Types JSON cannot give: no Deserialize for them and what holds them.
 class Cart {
   items: Todo[] = [];
@@ -78,6 +93,7 @@ const store: Store = JSON.parse(STORE); // read
 const shape = JSON.parse('{"kind":"box","w":2,"h":3}') as Shape; // read, whole: printed below
 const page = JSON.parse(`{"items":${TODOS}}`) as Page<Todo>; // read
 const inline = JSON.parse('{"a":1}') as { a: number; b?: Level }; // read, whole: its keys are listed
+const wood = JSON.parse('{"tree":{"value":1,"left":null},"nest":[[]]}') as Wood; // read
 const words = JSON.parse('["x","y"]') as string[]; // no read: it holds no object
 const table = JSON.parse('{"a":[1,null]}') as Record<string, (number | null)[]>; // no read
 const cart = JSON.parse('{"items":[]}') as Cart; // read: the rules drop it, a class
@@ -89,5 +105,5 @@ const pair = [1, 2] as const; // no read
 console.log(cast(TODOS).length, returned(TODOS)[0].title, isTodo(loose), titles(TODOS).join());
 console.log(count(JSON.parse(TODOS)), load<Todo[]>(TODOS)[0].id); // read
 console.log(store.byId["2"].title, open(STORE), shape.kind, page.items.length, inline.a, words.join(), table.a.length);
-console.log(JSON.stringify(shape), Object.keys(inline).length);
+console.log(JSON.stringify(shape), Object.keys(inline).length, wood.tree.value, wood.nest.length);
 console.log(cart.items.length, order.cart.items.length, String(dated.at), pair.length);

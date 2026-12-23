@@ -275,6 +275,121 @@
           }
         },
         {
+          "item": "interface",
+          "name": "Tree",
+          "exported": false,
+          "type_params": [],
+          "fields": [
+            {
+              "name": "value",
+              "ty": {
+                "kind": "number"
+              },
+              "optional": false,
+              "readonly": false
+            },
+            {
+              "name": "left",
+              "ty": {
+                "kind": "union",
+                "types": [
+                  {
+                    "kind": "named",
+                    "name": "Tree",
+                    "file": "main.ts",
+                    "args": []
+                  },
+                  {
+                    "kind": "null"
+                  }
+                ]
+              },
+              "optional": false,
+              "readonly": false
+            },
+            {
+              "name": "right",
+              "ty": {
+                "kind": "named",
+                "name": "Tree",
+                "file": "main.ts",
+                "args": []
+              },
+              "optional": true,
+              "readonly": false
+            }
+          ],
+          "snippet": {
+            "span": {
+              "line": 31,
+              "column": 1,
+              "end_line": 35
+            },
+            "source": "interface Tree {\n  value: number;\n  left: Tree | null;\n  right?: Tree;\n}"
+          }
+        },
+        {
+          "item": "type_alias",
+          "name": "Nest",
+          "exported": false,
+          "type_params": [],
+          "ty": {
+            "kind": "array",
+            "element": {
+              "kind": "named",
+              "name": "Nest",
+              "file": "main.ts",
+              "args": []
+            }
+          },
+          "snippet": {
+            "span": {
+              "line": 37,
+              "column": 1,
+              "end_line": 37
+            },
+            "source": "type Nest = Nest[];"
+          }
+        },
+        {
+          "item": "interface",
+          "name": "Wood",
+          "exported": false,
+          "type_params": [],
+          "fields": [
+            {
+              "name": "tree",
+              "ty": {
+                "kind": "named",
+                "name": "Tree",
+                "file": "main.ts",
+                "args": []
+              },
+              "optional": false,
+              "readonly": false
+            },
+            {
+              "name": "nest",
+              "ty": {
+                "kind": "named",
+                "name": "Nest",
+                "file": "main.ts",
+                "args": []
+              },
+              "optional": false,
+              "readonly": false
+            }
+          ],
+          "snippet": {
+            "span": {
+              "line": 39,
+              "column": 1,
+              "end_line": 42
+            },
+            "source": "interface Wood {\n  tree: Tree;\n  nest: Nest;\n}"
+          }
+        },
+        {
           "item": "class",
           "name": "Cart",
           "exported": false,
@@ -304,9 +419,9 @@
           "methods": [],
           "snippet": {
             "span": {
-              "line": 30,
+              "line": 45,
               "column": 1,
-              "end_line": 32
+              "end_line": 47
             },
             "source": "class Cart {\n  items: Todo[] = [];\n}"
           }
@@ -331,9 +446,9 @@
           ],
           "snippet": {
             "span": {
-              "line": 34,
+              "line": 49,
               "column": 1,
-              "end_line": 36
+              "end_line": 51
             },
             "source": "interface Order {\n  cart: Cart;\n}"
           }
@@ -356,9 +471,9 @@
           ],
           "snippet": {
             "span": {
-              "line": 38,
+              "line": 53,
               "column": 1,
-              "end_line": 40
+              "end_line": 55
             },
             "source": "interface Dated {\n  at: Date;\n}"
           }
@@ -375,9 +490,9 @@
           "mutated": false,
           "snippet": {
             "span": {
-              "line": 42,
+              "line": 57,
               "column": 1,
-              "end_line": 42
+              "end_line": 57
             },
             "source": "const TODOS = '[{\"id\":1,\"title\":\"a\",\"done\":false,\"due\":\"x\"}]';"
           }
@@ -394,9 +509,9 @@
           "mutated": false,
           "snippet": {
             "span": {
-              "line": 43,
+              "line": 58,
               "column": 1,
-              "end_line": 43
+              "end_line": 58
             },
             "source": "const STORE = '{\"level\":\"low\",\"todos\":[],\"byId\":{\"2\":{\"id\":2,\"title\":\"b\",\"done\":true}},\"next\":null}';"
           }
@@ -434,9 +549,9 @@
           "throws": true,
           "snippet": {
             "span": {
-              "line": 45,
+              "line": 60,
               "column": 1,
-              "end_line": 47
+              "end_line": 62
             },
             "source": "function cast(text: string): Todo[] {\n  return JSON.parse(text) as Todo[]; // read\n}"
           }
@@ -474,9 +589,9 @@
           "throws": true,
           "snippet": {
             "span": {
-              "line": 49,
+              "line": 64,
               "column": 1,
-              "end_line": 51
+              "end_line": 66
             },
             "source": "function returned(text: string): Todo[] {\n  return JSON.parse(text); // read\n}"
           }
@@ -508,9 +623,9 @@
           "throws": false,
           "snippet": {
             "span": {
-              "line": 53,
+              "line": 68,
               "column": 1,
-              "end_line": 55
+              "end_line": 70
             },
             "source": "function isTodo(x: unknown): x is Todo { // read\n  return typeof x === \"object\" && x !== null && \"id\" in x;\n}"
           }
@@ -548,9 +663,9 @@
           "throws": false,
           "snippet": {
             "span": {
-              "line": 57,
+              "line": 72,
               "column": 1,
-              "end_line": 59
+              "end_line": 74
             },
             "source": "function count(todos: Todo[]): number {\n  return todos.length;\n}"
           }
@@ -582,9 +697,9 @@
           "throws": true,
           "snippet": {
             "span": {
-              "line": 61,
+              "line": 76,
               "column": 1,
-              "end_line": 64
+              "end_line": 79
             },
             "source": "function open(text: string): number {\n  const { todos }: Store = JSON.parse(text); // read\n  return todos.length;\n}"
           }
@@ -619,9 +734,9 @@
           "throws": true,
           "snippet": {
             "span": {
-              "line": 66,
+              "line": 81,
               "column": 1,
-              "end_line": 68
+              "end_line": 83
             },
             "source": "function load<T>(text: string): T {\n  return JSON.parse(text) as T; // read, whole: any type\n}"
           }
@@ -656,9 +771,9 @@
           "throws": true,
           "snippet": {
             "span": {
-              "line": 70,
+              "line": 85,
               "column": 1,
-              "end_line": 75
+              "end_line": 90
             },
             "source": "function titles(text: string): string[] {\n  const raw = JSON.parse(text); // no type\n  const same = structuredClone(raw); // no read: a generic function takes anything\n  const first: Todo = { id: raw[0].id, title: raw[0].title, done: same[0].done }; // no read: the program makes the object\n  return raw.map((r: Todo) => r.title).concat(first.title); // read\n}"
           }
@@ -677,9 +792,9 @@
           "mutated": false,
           "snippet": {
             "span": {
-              "line": 77,
+              "line": 92,
               "column": 1,
-              "end_line": 77
+              "end_line": 92
             },
             "source": "const store: Store = JSON.parse(STORE);"
           }
@@ -698,9 +813,9 @@
           "mutated": false,
           "snippet": {
             "span": {
-              "line": 78,
+              "line": 93,
               "column": 1,
-              "end_line": 78
+              "end_line": 93
             },
             "source": "const shape = JSON.parse('{\"kind\":\"box\",\"w\":2,\"h\":3}') as Shape;"
           }
@@ -726,9 +841,9 @@
           "mutated": false,
           "snippet": {
             "span": {
-              "line": 79,
+              "line": 94,
               "column": 1,
-              "end_line": 79
+              "end_line": 94
             },
             "source": "const page = JSON.parse(`{\"items\":${TODOS}}`) as Page<Todo>;"
           }
@@ -765,11 +880,32 @@
           "mutated": false,
           "snippet": {
             "span": {
-              "line": 80,
+              "line": 95,
               "column": 1,
-              "end_line": 80
+              "end_line": 95
             },
             "source": "const inline = JSON.parse('{\"a\":1}') as { a: number; b?: Level };"
+          }
+        },
+        {
+          "item": "const",
+          "name": "wood",
+          "exported": false,
+          "ty": {
+            "kind": "named",
+            "name": "Wood",
+            "file": "main.ts",
+            "args": []
+          },
+          "literal": null,
+          "mutated": false,
+          "snippet": {
+            "span": {
+              "line": 96,
+              "column": 1,
+              "end_line": 96
+            },
+            "source": "const wood = JSON.parse('{\"tree\":{\"value\":1,\"left\":null},\"nest\":[[]]}') as Wood;"
           }
         },
         {
@@ -786,9 +922,9 @@
           "mutated": false,
           "snippet": {
             "span": {
-              "line": 81,
+              "line": 97,
               "column": 1,
-              "end_line": 81
+              "end_line": 97
             },
             "source": "const words = JSON.parse('[\"x\",\"y\"]') as string[];"
           }
@@ -821,9 +957,9 @@
           "mutated": false,
           "snippet": {
             "span": {
-              "line": 82,
+              "line": 98,
               "column": 1,
-              "end_line": 82
+              "end_line": 98
             },
             "source": "const table = JSON.parse('{\"a\":[1,null]}') as Record<string, (number | null)[]>;"
           }
@@ -842,9 +978,9 @@
           "mutated": false,
           "snippet": {
             "span": {
-              "line": 83,
+              "line": 99,
               "column": 1,
-              "end_line": 83
+              "end_line": 99
             },
             "source": "const cart = JSON.parse('{\"items\":[]}') as Cart;"
           }
@@ -863,9 +999,9 @@
           "mutated": false,
           "snippet": {
             "span": {
-              "line": 84,
+              "line": 100,
               "column": 1,
-              "end_line": 84
+              "end_line": 100
             },
             "source": "const order = JSON.parse('{\"cart\":{\"items\":[]}}') as Order;"
           }
@@ -884,9 +1020,9 @@
           "mutated": false,
           "snippet": {
             "span": {
-              "line": 85,
+              "line": 101,
               "column": 1,
-              "end_line": 85
+              "end_line": 101
             },
             "source": "const dated = JSON.parse('{\"at\":\"2026-01-02\"}') as Dated;"
           }
@@ -902,9 +1038,9 @@
           "mutated": false,
           "snippet": {
             "span": {
-              "line": 86,
+              "line": 102,
               "column": 1,
-              "end_line": 86
+              "end_line": 102
             },
             "source": "const loose: unknown = JSON.parse(TODOS);"
           }
@@ -930,9 +1066,9 @@
           "mutated": false,
           "snippet": {
             "span": {
-              "line": 87,
+              "line": 103,
               "column": 1,
-              "end_line": 87
+              "end_line": 103
             },
             "source": "const pair = [1, 2] as const;"
           }
@@ -941,41 +1077,41 @@
       "statements": [
         {
           "span": {
-            "line": 89,
+            "line": 105,
             "column": 1,
-            "end_line": 89
+            "end_line": 105
           },
           "source": "console.log(cast(TODOS).length, returned(TODOS)[0].title, isTodo(loose), titles(TODOS).join());"
         },
         {
           "span": {
-            "line": 90,
+            "line": 106,
             "column": 1,
-            "end_line": 90
+            "end_line": 106
           },
           "source": "console.log(count(JSON.parse(TODOS)), load<Todo[]>(TODOS)[0].id);"
         },
         {
           "span": {
-            "line": 91,
+            "line": 107,
             "column": 1,
-            "end_line": 91
+            "end_line": 107
           },
           "source": "console.log(store.byId[\"2\"].title, open(STORE), shape.kind, page.items.length, inline.a, words.join(), table.a.length);"
         },
         {
           "span": {
-            "line": 92,
+            "line": 108,
             "column": 1,
-            "end_line": 92
+            "end_line": 108
           },
-          "source": "console.log(JSON.stringify(shape), Object.keys(inline).length);"
+          "source": "console.log(JSON.stringify(shape), Object.keys(inline).length, wood.tree.value, wood.nest.length);"
         },
         {
           "span": {
-            "line": 93,
+            "line": 109,
             "column": 1,
-            "end_line": 93
+            "end_line": 109
           },
           "source": "console.log(cart.items.length, order.cart.items.length, String(dated.at), pair.length);"
         }
@@ -986,7 +1122,7 @@
   "json_reads": [
     {
       "file": "main.ts",
-      "line": 46,
+      "line": 61,
       "ty": {
         "kind": "array",
         "element": {
@@ -1000,7 +1136,7 @@
     },
     {
       "file": "main.ts",
-      "line": 50,
+      "line": 65,
       "ty": {
         "kind": "array",
         "element": {
@@ -1014,37 +1150,7 @@
     },
     {
       "file": "main.ts",
-      "line": 53,
-      "ty": {
-        "kind": "named",
-        "name": "Todo",
-        "file": "main.ts",
-        "args": []
-      },
-      "keys_unseen": true
-    },
-    {
-      "file": "main.ts",
-      "line": 62,
-      "ty": {
-        "kind": "named",
-        "name": "Store",
-        "file": "main.ts",
-        "args": []
-      },
-      "keys_unseen": true
-    },
-    {
-      "file": "main.ts",
-      "line": 67,
-      "ty": {
-        "kind": "type_param",
-        "name": "T"
-      }
-    },
-    {
-      "file": "main.ts",
-      "line": 74,
+      "line": 68,
       "ty": {
         "kind": "named",
         "name": "Todo",
@@ -1066,7 +1172,37 @@
     },
     {
       "file": "main.ts",
-      "line": 78,
+      "line": 82,
+      "ty": {
+        "kind": "type_param",
+        "name": "T"
+      }
+    },
+    {
+      "file": "main.ts",
+      "line": 89,
+      "ty": {
+        "kind": "named",
+        "name": "Todo",
+        "file": "main.ts",
+        "args": []
+      },
+      "keys_unseen": true
+    },
+    {
+      "file": "main.ts",
+      "line": 92,
+      "ty": {
+        "kind": "named",
+        "name": "Store",
+        "file": "main.ts",
+        "args": []
+      },
+      "keys_unseen": true
+    },
+    {
+      "file": "main.ts",
+      "line": 93,
       "ty": {
         "kind": "named",
         "name": "Shape",
@@ -1076,7 +1212,7 @@
     },
     {
       "file": "main.ts",
-      "line": 79,
+      "line": 94,
       "ty": {
         "kind": "named",
         "name": "Page",
@@ -1094,7 +1230,7 @@
     },
     {
       "file": "main.ts",
-      "line": 80,
+      "line": 95,
       "ty": {
         "kind": "object",
         "fields": [
@@ -1122,7 +1258,18 @@
     },
     {
       "file": "main.ts",
-      "line": 83,
+      "line": 96,
+      "ty": {
+        "kind": "named",
+        "name": "Wood",
+        "file": "main.ts",
+        "args": []
+      },
+      "keys_unseen": true
+    },
+    {
+      "file": "main.ts",
+      "line": 99,
       "ty": {
         "kind": "named",
         "name": "Cart",
@@ -1133,7 +1280,7 @@
     },
     {
       "file": "main.ts",
-      "line": 84,
+      "line": 100,
       "ty": {
         "kind": "named",
         "name": "Order",
@@ -1144,7 +1291,7 @@
     },
     {
       "file": "main.ts",
-      "line": 85,
+      "line": 101,
       "ty": {
         "kind": "named",
         "name": "Dated",
@@ -1155,7 +1302,7 @@
     },
     {
       "file": "main.ts",
-      "line": 90,
+      "line": 106,
       "ty": {
         "kind": "array",
         "element": {

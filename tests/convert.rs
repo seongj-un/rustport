@@ -685,11 +685,16 @@ fn every_fixture_skeleton_passes_cargo_check() {
     // `Date` and what holds one do not.
     let code = fs::read_to_string(dir.path().join("jsonreads/src/main_ts.rs")).unwrap();
     let reads = |code: &str, name: &str| {
-        let at = code.find(&format!(" {name} {{")).expect(name);
+        let at = code
+            .find(&format!(" {name} {{"))
+            .or_else(|| code.find(&format!("pub struct {name}(")))
+            .expect(name);
         let head = &code[code[..at].rfind("#[derive").expect(name)..at];
         head.contains("serde::Deserialize")
     };
-    for name in ["Level", "Todo", "Store", "Shape", "Page<T>"] {
+    for name in [
+        "Level", "Todo", "Store", "Shape", "Page<T>", "Tree", "Nest", "Wood",
+    ] {
         assert!(reads(&code, name), "{name}\n{code}");
     }
     for name in ["Cart", "Order", "Dated"] {

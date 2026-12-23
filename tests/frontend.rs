@@ -59,7 +59,7 @@ fn json_reads_match_their_snapshot() {
         .filter(|(_, l)| l.contains(" // read"))
         .map(|(n, l)| (n, !l.contains(" // read, whole")))
         .collect();
-    assert_eq!(want.len(), 14, "{want:?}");
+    assert_eq!(want.len(), 15, "{want:?}");
     assert_eq!(want.iter().filter(|(_, unseen)| !unseen).count(), 3);
     let mut got: Vec<(u32, bool)> = program
         .json_reads
