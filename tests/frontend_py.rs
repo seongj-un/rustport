@@ -1192,6 +1192,58 @@ fn object_class_alias_lookups_cost_their_number() {
     }
 }
 
+/// Issue #120: `setattr` and `delattr` on a class are the store they
+/// stand for, in a function or at the top of a module, and so are writes
+/// through `globals()` for a module constant. `setattr` on an instance and
+/// reads of `globals()` get no such mark.
+#[test]
+fn constants_changed_by_setattr_and_globals_are_marked() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.py"),
+        r#"MODE = 1
+
+
+class Config:
+    MODE = 1
+
+    @classmethod
+    def put(cls):
+        setattr(cls, "MODE", 2)
+
+    def own(self):
+        setattr(self, "MODE", 3)
+        k = type(self)
+        delattr(k, "MODE")
+
+
+def setup(name):
+    globals()["MODE"] = 4
+    globals().update(MODE=5)
+    setattr(Config(), "MODE", 6)
+    return globals()["MODE"], globals().get(name)
+
+
+setattr(Config, "MODE", 7)
+del globals()["MODE"]
+"#,
+    )
+    .unwrap();
+    let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+    let lines = |prefix: &str| -> Vec<u32> {
+        let mut lines: Vec<u32> = program
+            .unsupported
+            .iter()
+            .filter(|u| u.construct.starts_with(prefix))
+            .map(|u| u.line)
+            .collect();
+        lines.sort_unstable();
+        lines
+    };
+    assert_eq!(lines(rustport::ir::CLASS_ATTRIBUTE_SET), [9, 14, 24]);
+    assert_eq!(lines(rustport::ir::MODULE_GLOBAL_SET), [18, 19, 25]);
+}
+
 /// Issue #135: a string with an unpaired surrogate is marked where it
 /// stands and its value is left out; the rest of the project is read. Two
 /// escapes that would make a pair are two unpaired ones in Python. Each

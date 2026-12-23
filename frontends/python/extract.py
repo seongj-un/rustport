@@ -377,6 +377,28 @@ def objects_class(node):
     return isinstance(node, ast.Attribute) and node.attr == "__class__"
 
 
+def sets_globals(node):
+    """Whether `node` changes the module's names through `globals()`:
+    `globals()["MODE"] = 5`, `del globals()["MODE"]`,
+    `globals().update(MODE=5)`."""
+    if isinstance(node, ast.Subscript) and isinstance(node.ctx, (ast.Store, ast.Del)):
+        names = node.value
+    elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in NAMESPACE_WRITES:
+        names = node.func.value
+    else:
+        return False
+    return isinstance(names, ast.Call) and isinstance(names.func, ast.Name) and names.func.id == "globals"
+
+
+def attribute_set_of(node):
+    """The object whose attribute `setattr(x, ..)` or `delattr(x, ..)`
+    call `node` changes, else None."""
+    if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in ("setattr", "delattr")
+            and node.args and not isinstance(node.args[0], ast.Starred)):
+        return node.args[0]
+    return None
+
+
 def spans(outer, node):
     """Whether node `node` lies within node `outer`'s source span."""
     return ((outer.lineno, outer.col_offset) <= (node.lineno, node.col_offset)
@@ -679,6 +701,7 @@ MAPPING_GENERICS = {
 }
 SET_GENERICS = {("typing", "Set"), ("typing", "FrozenSet"), ("typing", "AbstractSet"), ("collections.abc", "Set")}
 DYNAMIC_CALLS = {"eval", "exec", "compile", "__import__", "globals", "locals", "vars", "setattr", "delattr"}
+NAMESPACE_WRITES = {"update", "setdefault", "pop", "popitem", "clear", "__setitem__", "__delitem__"}
 DYNAMIC_DUNDERS = {"__getattr__", "__getattribute__", "__setattr__", "__delattr__", "__slots__", "__class_getitem__"}
 
 UNKNOWN = {"kind": "unknown"}
@@ -2315,7 +2338,11 @@ class Extractor:
         Issue #89: so is a store through a name given an object's class
         (`cls = type(self)` then `cls.count += 1`, `k = self.__class__`,
         a name assigned such a name), in any file. Names are classes by
-        where they are assigned one, not by flow."""
+        where they are assigned one, not by flow.
+
+        Issue #120: `setattr(Config, "MODE", 5)` and `delattr` count as the
+        store they are, and `globals()["MODE"] = 5` as one to a module
+        constant."""
         program = self.program
         by_module = program.by_module
         packages = set()
@@ -2438,9 +2465,14 @@ class Extractor:
             # object's class (`cls = type(self)`, issue #89) is followed
             # below, so a file with one is read on.
             through = "class attribute set through type(..) or __class__ (the rules make class attributes constants)"
+            outside = "class attribute set outside its class body (the rules make class attributes constants)"
             gives_objects_class = False
             for node in ast.walk(tree):
-                if (isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del))
+                if sets_globals(node):
+                    program.mark_unsupported(rel, node, "module global set through globals() (the rules make module constants constants)")
+                elif objects_class(attribute_set_of(node)):
+                    program.mark_unsupported(rel, node, through)
+                elif (isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del))
                         and objects_class(node.value)):
                     program.mark_unsupported(rel, node, through)
                 elif (isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None
@@ -2566,9 +2598,18 @@ class Extractor:
                         pending.extend(assigned_from.get(key, ()))
 
             for node in ast.walk(tree):
+                # `setattr(Config, "MODE", 5)` is `Config.MODE = 5` (issue
+                # #120).
+                changed = attribute_set_of(node)
+                if changed is not None:
+                    if named and names_class(changed):
+                        program.mark_unsupported(rel, node, outside)
+                    elif isinstance(changed, ast.Name) and any(key in object_aliases for key in read_keys(changed)):
+                        program.mark_unsupported(rel, node, through)
+                    continue
                 if isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del)):
                     if named and names_class(node.value):
-                        program.mark_unsupported(rel, node, "class attribute set outside its class body (the rules make class attributes constants)")
+                        program.mark_unsupported(rel, node, outside)
                         continue
                     # Marked and read on: a name that is also a module's
                     # still counts as its rebind below, as before.

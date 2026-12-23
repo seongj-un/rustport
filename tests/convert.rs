@@ -1051,6 +1051,110 @@ fn convert_python(
     )
 }
 
+/// Issue #120: what the rules write as a constant and the program changes
+/// (a class attribute, a module constant through the module as a value or
+/// `globals()`) stops before any model call (an empty replay folder: a
+/// call would fail). A conversion that keeps the first value builds and
+/// would count as complete. The other marks of such code (`setattr()` on
+/// an instance) do not stop, and `--skeleton-only` still writes the
+/// skeleton with the mark as a note.
+#[test]
+fn constants_the_program_changes_stop_before_any_model_call() {
+    let _serial = serial();
+    let class = "class Config:\n    MODE = 1\n\n\n";
+    let main = "\n\nif __name__ == \"__main__\":\n    setup()\n    print(MODE)\n";
+    let why = "뼈대가 상수로 쓰는 값(클래스 속성, 모듈 상수)을 바꾸거나";
+    for (what, setup, line) in [
+        (
+            "a class attribute",
+            "    Config.MODE = 5",
+            "main.py:10: class attribute set outside its class body (the rules make class attributes constants): Config.MODE = 5",
+        ),
+        (
+            "an object's class",
+            "    type(Config()).MODE = 5",
+            "main.py:10: class attribute set through type(..) or __class__ (the rules make class attributes constants): type(Config()).MODE = 5",
+        ),
+        (
+            "setattr on a class",
+            "    setattr(Config, \"MODE\", 5)",
+            "main.py:10: class attribute set outside its class body (the rules make class attributes constants): setattr(Config, \"MODE\", 5)",
+        ),
+        (
+            "a module as a value",
+            "    m = consts; m.MODE = 5",
+            "main.py:10: project module used as a value (its constants could change where the rules cannot see): m = consts; m.MODE = 5",
+        ),
+        (
+            "globals()",
+            "    globals()[\"MODE\"] = 5",
+            "main.py:10: module global set through globals() (the rules make module constants constants): globals()[\"MODE\"] = 5",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let replay = dir.path().join("empty-replay");
+        fs::create_dir_all(&replay).unwrap();
+        let text = format!(
+            "import consts\n\nMODE = consts.MODE\n\n{class}def setup() -> None:\n{setup}\n{main}"
+        );
+        let (code, stdout, report) = convert_python(
+            dir.path(),
+            &[("main.py", &text), ("consts.py", "MODE = 1\n")],
+            &["--replay".as_ref(), replay.as_os_str()],
+        );
+        assert_eq!(code, Some(1), "{what}: {stdout}");
+        assert!(stdout.contains(why), "{what}: {stdout}");
+        assert!(
+            !stdout.contains("녹화된 응답이 없습니다"),
+            "{what}: {stdout}"
+        );
+        assert_eq!(report["llm"]["calls"], 0, "{what}");
+        assert_eq!(
+            report["constants_changed"],
+            serde_json::json!([line]),
+            "{what}"
+        );
+        assert!(
+            report["stopped"].as_str().unwrap().starts_with(why),
+            "{what}: {report}"
+        );
+    }
+
+    let text = format!("{class}def setup() -> None:\n    setattr(Config(), \"MODE\", 5)\n");
+    let dir = tempfile::tempdir().unwrap();
+    let replay = dir.path().join("empty-replay");
+    fs::create_dir_all(&replay).unwrap();
+    let (code, stdout, report) = convert_python(
+        dir.path(),
+        &[("main.py", &text)],
+        &["--replay".as_ref(), replay.as_os_str()],
+    );
+    assert_eq!(code, Some(1), "{stdout}");
+    assert!(stdout.contains("녹화"), "asked for a function: {stdout}");
+    assert!(report.get("constants_changed").is_none(), "{report}");
+
+    let text = format!("{class}def setup() -> None:\n    Config.MODE = 5\n");
+    let dir = tempfile::tempdir().unwrap();
+    let target = shared_target("convert-python-stops");
+    let (code, stdout, report) = convert_python(
+        dir.path(),
+        &[("main.py", &text)],
+        &[
+            "--skeleton-only".as_ref(),
+            "--target-dir".as_ref(),
+            target.as_os_str(),
+        ],
+    );
+    assert_eq!(code, Some(0), "{stdout}");
+    assert!(report.get("stopped").is_none(), "{report}");
+    assert!(
+        report["notes"]
+            .to_string()
+            .contains("class attribute set outside its class body"),
+        "{report}"
+    );
+}
+
 /// Issue #135: a string with an unpaired surrogate stops `convert` with
 /// the reason and the place, with `--skeleton-only` too (the skeleton
 /// could not hold the value): exit code 1 and no crate.

@@ -757,6 +757,22 @@ pub const REGEX_OUTSIDE_V1: &str = "regular expression outside the v1 range";
 /// `--skeleton-only` too: the skeleton would lack the value.
 pub const UNPAIRED_SURROGATE: &str = "unpaired surrogate";
 
+/// The start of the `construct` of an [`Unsupported`] entry for a Python
+/// class attribute stored or deleted outside its class body (`class
+/// attribute set outside its class body (..)`, `class attribute set through
+/// type(..) or __class__ (..)`): the rules write class attributes as
+/// constants, so the converted program would keep the first value, and
+/// `convert` stops before any model call (issue #120).
+pub const CLASS_ATTRIBUTE_SET: &str = "class attribute set";
+
+/// The same for a Python project module used as a value (`m = consts`,
+/// `f(app.consts)`): `m.MODE = 5` then changes a module constant where the
+/// frontend cannot see it, and the rules still write `pub const MODE`.
+pub const MODULE_USED_AS_VALUE: &str = "project module used as a value";
+
+/// The same for Python's `globals()["MODE"] = 5`.
+pub const MODULE_GLOBAL_SET: &str = "module global set through globals()";
+
 /// The `construct` of an [`Unsupported`] entry for a TypeScript call whose
 /// result depends on ICU's locale or Unicode data (`locale or Unicode data
 /// function outside the v1 range (localeCompare)`, issue #51) in code the
