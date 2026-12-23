@@ -90,8 +90,9 @@ const NUMBERS = [
   0.0005, 0.0004999, -0.0001, -0.0005, 999.9995, 999999.9996, 0.1, 0.3, 1 / 3, 2 / 3, 1e20, 1e21, 1e-7, 5e-324, 123456789012345680000,
   9007199254740991, 9007199254740993, 1.7976931348623157e308, NaN, Infinity, -Infinity,
 ];
-// Two shortest forms are equally near: JavaScript takes the even digit.
-const TIES = [2030270530000000.25, 2030270530000000.75, -1410634390000000.25, 1125899906842624.25, 4503599627370497.5, 1801439850948198.25];
+// Two shortest forms are equally near: JavaScript takes the even digit, but
+// where that form reads back as another number (2 ** -24).
+const TIES = [2030270530000000.25, 2030270530000000.75, -1410634390000000.25, 1125899906842624.25, 4503599627370497.5, 1801439850948198.25, 2 ** -24];
 const randomNumber = () => {
   const sign = below(4) === 0 ? -1 : 1;
   const kind = below(4);

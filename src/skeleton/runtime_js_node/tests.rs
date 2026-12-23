@@ -351,6 +351,11 @@ fn numbers_with_two_shortest_forms_print_the_even_one() {
         js::number_to_string(2030270530000000.0 + 0.75),
         "2030270530000000.8"
     );
+    // The even form of 2^-24 reads back as another number.
+    assert_eq!(
+        js::number_to_string(2_f64.powi(-24)),
+        "5.960464477539063e-8"
+    );
 }
 
 /// Numbers in `en-US`: grouping, halves of the printed number (`1.005` to
@@ -369,6 +374,12 @@ fn numbers_in_en_us_match_node() {
             assert_eq!(Ok(js::to_locale_string(*n).as_str()), *want, "{n:?}");
         }
     }
+    assert_eq!(js::to_locale_string(1234567.891), "1,234,567.891");
+    assert_eq!(js::to_locale_string(-1234567.891), "-1,234,567.891");
+    // `String(2 ** -24)` is 5.960464477539063e-8.
+    let small = |max| js::to_locale_string_with(2_f64.powi(-24), None, Some(max)).unwrap();
+    assert_eq!(small(23.0), "0.00000005960464477539063");
+    assert_eq!(small(22.0), "0.0000000596046447753906");
     assert_eq!(js::to_fixed(1.005, 2), "1.00");
 }
 
