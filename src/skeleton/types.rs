@@ -668,6 +668,12 @@ impl<'t, 'p: 'c, 'c> Pass<'t, 'p, 'c> {
         let module = declared.module.clone();
         let rust_name = declared.name.clone();
         let (kind, result) = match item {
+            // Its parameters go into the crate as they are read, and
+            // `class A(Generic["a\nb"])` gives the text of any expression.
+            item if !params_are_names(item) => (
+                DeclKind::Struct,
+                Err("Rust 이름으로 쓸 수 없는 타입 매개변수가 있습니다".into()),
+            ),
             Item::Interface(i) => {
                 let fields = i
                     .fields
@@ -1907,6 +1913,17 @@ fn deref_code(name: &str, field: &str, base: &str) -> String {
 enum EnumValue {
     Str(String),
     Int(i64),
+}
+
+/// Whether every type parameter of `item` is a name Rust takes as it is.
+fn params_are_names(item: &Item) -> bool {
+    let params = match item {
+        Item::Interface(i) => &i.type_params,
+        Item::TypeAlias(a) => &a.type_params,
+        Item::Class(c) => &c.type_params,
+        Item::Enum(_) | Item::Function(_) | Item::Const(_) => return true,
+    };
+    params.iter().all(|p| names::is_ident(p))
 }
 
 /// The values of an enum's members: literals as written, `auto()` as

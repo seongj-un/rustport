@@ -1647,6 +1647,32 @@ fn a_name_cannot_end_the_comment_of_the_outline() {
     }
 }
 
+/// Issue #146: the parameters of `Generic[...]` are the text of any
+/// expression, and one that is not a name (`Generic["a\nb"]`, `*Ts`) went
+/// into the crate as it was read. The class is left to the model with the
+/// reason; one with names, in Hangul too, is written as before.
+#[test]
+fn a_type_parameter_that_is_no_name_is_not_written() {
+    let class = |params: &[&str]| {
+        let mut class = ir_class("Shelf", 1, Vec::new());
+        class["type_params"] = serde_json::json!(params);
+        let s = generate(&ir_program("python", "a.py", vec![class]), "a");
+        (s.modules[0].header.clone(), s.notes.join("\n"))
+    };
+    for param in ["'x\npub const INJECTED: u8 = 7;'", "*Ts", "mod.T", "_"] {
+        let (header, notes) = class(&["K", param]);
+        assert!(!header.contains("struct Shelf"), "{header}");
+        assert!(!header.contains("INJECTED"), "{header}");
+        assert!(
+            notes.contains("a.py: Shelf: Rust 이름으로 쓸 수 없는 타입 매개변수가 있습니다"),
+            "{notes}"
+        );
+    }
+    let (header, notes) = class(&["K", "종류"]);
+    assert!(header.contains("pub struct Shelf<K, 종류>"), "{header}");
+    assert_eq!(notes, "");
+}
+
 /// Runs `work` on a thread of its own whose stack is `kib` KiB.
 fn on_a_stack_of<T: Send>(kib: usize, work: impl FnOnce() -> T + Send) -> T {
     std::thread::scope(|s| {
