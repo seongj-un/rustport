@@ -830,6 +830,81 @@ fn record_and_compare_refuse_a_linked_src_folder() {
     assert!(!sample.join("cases/main/expected").exists());
 }
 
+/// Issue #145: `os.walk` passes over a folder it may not open; both of the
+/// Python scripts stop and name it instead, as the other languages'
+/// frontends always did. (Root may open every folder: there is nothing to
+/// see then.)
+#[test]
+fn a_source_folder_that_cannot_be_read_stops() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("app/src");
+    write(&src.join("main.py"), "from pkg import a\n\nprint(a.X)\n");
+    write(&src.join("pkg/a.py"), "X = 1\n");
+    let lock = |dir: &Path, mode: u32| {
+        fs::set_permissions(dir, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    for (locked, name) in [(src.join("pkg"), "pkg"), (src.clone(), "src")] {
+        lock(&locked, 0o000);
+        if fs::read_dir(&locked).is_ok() {
+            lock(&locked, 0o755);
+            eprintln!("this user may read every folder: not checked");
+            return;
+        }
+        let facts = rustport::partial::read_facts(&src);
+        let to = tmp.path().join("out");
+        let run = rustport()
+            .arg("convert")
+            .arg(tmp.path().join("app"))
+            .args(["--lang", "python", "--skeleton-only", "--out"])
+            .arg(&to)
+            .output()
+            .unwrap();
+        lock(&locked, 0o755);
+        let refused = facts.unwrap_err();
+        let said = format!("partial_facts.py: cannot read the folder {name}: Permission denied");
+        assert_eq!(refused.log(), Some(said.as_str()), "{refused}");
+        let err = stderr_text(&run);
+        assert_eq!(run.status.code(), Some(1), "{name}: {err}");
+        assert!(
+            err.contains(&format!(
+                "extract.py: cannot read the folder {name}: Permission denied"
+            )),
+            "{err}"
+        );
+        assert!(!to.exists(), "{name}");
+    }
+    let go_mod = "module example.com/app\n\ngo 1.22\n";
+    let go = "package main\n\nfunc main() {}\n";
+    let others: [(&str, &[(&str, &str)]); 3] = [
+        ("ts", &[("main.ts", "export const A = 1;\n")]),
+        ("c", &[("main.c", "int main(void) { return 0; }\n")]),
+        ("go", &[("go.mod", go_mod), ("main.go", go)]),
+    ];
+    for (lang, files) in others {
+        let src = tmp.path().join(lang).join("src");
+        for (file, text) in files {
+            write(&src.join(file), text);
+        }
+        let locked = src.join("shut");
+        fs::create_dir(&locked).unwrap();
+        lock(&locked, 0o000);
+        let to = tmp.path().join(format!("{lang}-out"));
+        let run = rustport()
+            .arg("convert")
+            .arg(tmp.path().join(lang))
+            .args(["--lang", lang, "--skeleton-only", "--out"])
+            .arg(&to)
+            .output()
+            .unwrap();
+        lock(&locked, 0o755);
+        let err = stderr_text(&run);
+        assert_eq!(run.status.code(), Some(1), "{lang}: {err}");
+        assert!(err.contains("shut"), "{lang}: {err}");
+        assert!(!to.exists(), "{lang}");
+    }
+}
+
 #[test]
 fn convert_checks_its_input_before_converting() {
     let tmp = tempfile::tempdir().unwrap();
