@@ -147,7 +147,12 @@ JavaScript와 같은 결과를 내야 하는 동작을 모은 고정 모듈입�
   - 출력과 파일 쓰기는 Node와 같습니다. Node도 짝 없는 서로게이트를 stdout이나 파일에 쓸 때 U+FFFD(`ef bf bd`)로 씁니다. `JSON.parse` 오류도 잡을 수 있는 `SyntaxError` 그대로입니다. `runtime_js_node` 시험이 Node 26.12.1이 쓴 바이트와 대조합니다.
   - 한계(v1 범위 밖, 조용히 다를 수 있음): 잘린 값을 `JSON.stringify`로 쓰기(Node는 `"\ud83d"`), 잘린 값의 `charCodeAt`(Node는 `0xd83d`, 런타임은 `0xfffd`), 잘린 두 조각을 다시 붙인 값의 내용(Node는 원래 글자로 돌아오고, 런타임은 U+FFFD 두 개), 그 값끼리의 비교. `length`는 같습니다(U+FFFD도 UTF-16 한 단위). 이런 코드가 이모지를 가를 수 있는 입력을 받으면 결과가 다를 수 있습니다.
 - 문자열: UTF-16 길이 `len`, `slice`, `pad_start`, `pad_end`, `trim` 계열, 문자열 비교 `compare_strings`
-- JSON: `json_stringify`(들여쓰기, 필드 순서, `undefined` 생략, 숫자 표기, 정수 키 먼저), `json_quote`, `json_parse`(V8과 같은 오류 문구와 위치)
+- JSON: `json_stringify`(들여쓰기, 필드 순서, `undefined` 생략, 숫자 표기, 정수 키 먼저), `json_quote`, `json_parse`(V8과 같은 오류 문구와 위치), `json_as`(읽은 값을 프로그램의 타입으로)
+  - 타입이 붙은 읽기(issue #189): `JSON.parse(text) as Todo[]`에서 JavaScript는 선언에 없는 키도 그대로 들고 있다가 `JSON.stringify`로 다시 씁니다. 구조체는 선언한 필드만 담으므로, 그대로 옮기면 파일을 읽고 다시 쓸 때 그 키가 알림 없이 사라졌습니다. `js::json_as::<T>(value)`는 `T`를 만든 뒤 다시 JSON으로 바꿔 읽은 값과 비교하고, 다르면 프로그램을 끝냅니다. 비교하는 것은 키, 키 순서, 값입니다.
+    - 문구는 `a JSON value does not fit its declared type (outside rustport v1): $[0].note would not be written back as it was read`처럼 처음 다른 자리를 알려 줍니다. 필드가 없거나 다른 타입의 값이 있으면 그 이유가 나옵니다(`missing field ...`). 잡을 수 있는 예외가 아니라 `panic`입니다(종료 코드 101).
+    - 다시 쓰지 않고 읽기만 하는 프로그램도 선언에 없는 키가 있으면 멈춥니다. 런타임은 그 값을 나중에 쓸지 알지 못합니다.
+    - 프런트엔드는 `JSON.parse`가 있는 프로그램에서 `any`나 `unknown` 값에 선언한 타입이 붙는 자리(`as T`, 타입을 적은 변수와 반환과 인자, `x is T`, 콜백 매개변수)를 IR `json_reads`에 적습니다. 그 타입에 필드가 있는 객체나 타입 매개변수가 있으면 프로그램의 구조체, 판별 유니언, 문자열 유니언에 `serde::Deserialize`가 붙고, 프롬프트에 `js::json_as`를 쓰라는 한 줄이 들어갑니다. 다른 프로그램의 뼈대와 프롬프트는 그대로입니다.
+    - class, `Map`, `Set`, `Date`, 함수가 든 타입은 JSON에서 만들 수 없어 `Deserialize`가 붙지 않습니다. 그런 타입으로의 변환과, 필드를 하나씩 꺼내 객체를 만드는 코드는 모델이 씁니다. 응답이 `js::json_as`를 실제로 불렀는지는 검사하지 않습니다.
   - 깊이 상한(issue #31): 배열과 객체는 `JSON_MAX_DEPTH`(5000)단까지 읽고, 더 깊으면 `RangeError: Maximum call stack size exceeded`를 돌려줍니다. 프로그램이 `catch`로 잡을 수 있는 오류입니다. 전에는 5만 단쯤에서 스택이 넘쳐 프로세스가 abort로 끝났습니다. Node 26.12.1은 100만 단도 읽으므로 이것은 알려진 차이입니다. 읽기, 출력(`json_stringify`, 들여쓰기 포함), 해제는 재귀입니다. 5000단에서 이 셋을 합쳐 release 빌드 스택 2~4 MiB를 써서, 생성 프로그램의 주 스레드(8 MiB)에 들어갑니다(서버에서 잰 값).
   - V8은 위치 10부터 문맥 앞에 `...`를 붙입니다. 위치 10은 앞이 잘리지 않는데도 붙습니다(issue #31, 위치 9·10·11을 Node 표와 대조).
 - 객체: `Object`는 모양이 정해지지 않은 객체입니다. 전개 `{ ...p, start, end }`, 나중에 키를 더하거나 지우는 객체, 데이터에서 온 키가 해당합니다(issue #27).
