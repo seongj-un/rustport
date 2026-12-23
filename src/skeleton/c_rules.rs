@@ -6,6 +6,9 @@
 //!   other such structs, enums) is declared by the rules; a struct with a
 //!   pointer or flexible array field is the model's to write (who owns
 //!   what is not in the types). An enum gets its C values.
+//! - A function pointer is `fn(..)` as a parameter and `Option<fn(..)>`
+//!   (it may be `NULL`) in a struct, when every function of its C type has
+//!   that Rust type (issue #181).
 //! - A table of string literals the program only reads is a constant:
 //!   `&[&[u8]]` for `char *T[]` (`&[Option<&[u8]>]` when an entry is
 //!   `NULL`), `&[[u8; m]]` for `char T[n][m]` (issue #160). So is any other
@@ -53,10 +56,17 @@ struct Gen<'p> {
     model_types: BTreeMap<(String, String), (String, String)>,
     /// (module file, C name) to the Rust name of functions and constants.
     values: BTreeMap<(String, String), String>,
+    /// The Rust types of the program's functions by their C type
+    /// ([`Gen::functions_by_type`]).
+    functions: BTreeMap<String, FunctionTypes>,
     /// Values the rules may still write out ([`MAX_ALL_VALUES`]).
     values_left: Cell<usize>,
     notes: Vec<String>,
 }
+
+/// The Rust types of the functions of one C type, each with the first
+/// function that has it; `None` for functions the model types.
+type FunctionTypes = BTreeMap<Option<String>, String>;
 
 pub(super) fn generate(program: &Program, package: &str) -> Skeleton {
     let mut modules = BTreeMap::new();
@@ -92,6 +102,7 @@ pub(super) fn generate(program: &Program, package: &str) -> Skeleton {
         declared: BTreeMap::new(),
         model_types: BTreeMap::new(),
         values: BTreeMap::new(),
+        functions: BTreeMap::new(),
         values_left: Cell::new(MAX_ALL_VALUES),
         notes: Vec::new(),
     };
@@ -202,6 +213,15 @@ fn c_text(ty: &Type) -> String {
             target,
             const_target,
         } => {
+            if let Type::Function { params, returns } = target.as_ref() {
+                let params: Vec<String> = params.iter().map(|p| c_text(&p.ty)).collect();
+                let params = if params.is_empty() {
+                    "void".to_string()
+                } else {
+                    params.join(", ")
+                };
+                return format!("{} (*)({params})", c_text(returns));
+            }
             let inner = c_text(target);
             let sep = if inner.ends_with('*') { "" } else { " " };
             let qualifier = if *const_target && !matches!(target.as_ref(), Type::CPointer { .. }) {
@@ -272,6 +292,13 @@ const MAX_VALUES: usize = 1024;
 /// The same for all variables of a program: `int T[1024] = {1};` is one
 /// short line of C each.
 const MAX_ALL_VALUES: usize = 64 * MAX_VALUES;
+
+/// Longest chain of typedefs followed.
+const MAX_TYPEDEFS: usize = 64;
+
+/// Most rounds of [`Gen::declare_types`]. One declares every type written
+/// after what it uses; only pointers to functions name later structs.
+const MAX_ROUNDS: usize = 64;
 
 /// The variants of a rules enum with their values, in order.
 fn variants(e: &ir::EnumDecl) -> Vec<(String, i64)> {
@@ -462,6 +489,13 @@ impl Gen<'_> {
                 element,
                 len: Some(n),
             } => self.value_ty(element).map(|e| format!("[{e}; {n}]")),
+            Type::CPointer { target, .. } => match target.as_ref() {
+                Type::Function { params, returns } => self
+                    .fn_pointer(params, returns)
+                    .ok()
+                    .map(|t| format!("Option<{t}>")),
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -469,6 +503,116 @@ impl Gen<'_> {
     /// The item a type names.
     fn item(&self, file: &str, name: &str) -> Option<&Item> {
         self.items.get(&(file, name)).copied()
+    }
+
+    /// The type behind typedefs.
+    fn plain<'t>(&'t self, ty: &'t Type) -> &'t Type {
+        let mut ty = ty;
+        // A typedef names an earlier one, so a chain ends.
+        for _ in 0..MAX_TYPEDEFS {
+            match ty {
+                Type::Named { name, file, .. } => match self.item(file, name) {
+                    Some(Item::TypeAlias(t)) => ty = &t.ty,
+                    _ => break,
+                },
+                _ => break,
+            }
+        }
+        ty
+    }
+
+    /// A type as C compares it: typedefs replaced by what they name, `char`
+    /// and `unsigned char`, `long` and `long long` as one. `None` for one
+    /// with a function pointer in it or nested deeper than `left`.
+    fn c_type(&self, ty: &Type, left: usize) -> Option<String> {
+        let left = left.checked_sub(1)?;
+        Some(match self.plain(ty) {
+            Type::CInt { bits, signed, .. } => format!("{}{bits}", if *signed { "i" } else { "u" }),
+            Type::CPointer {
+                target,
+                const_target,
+            } => {
+                let kind = if *const_target { "const" } else { "mut" };
+                format!("*{kind} {}", self.c_type(target, left)?)
+            }
+            Type::Named { name, file, .. } => format!("{file}:{name}"),
+            Type::Function { .. } => return None,
+            ty => format!("{ty:?}"),
+        })
+    }
+
+    /// The C type of a function; `None` when function pointers are part of
+    /// it.
+    fn function_type(&self, params: &[Param], returns: &Type) -> Option<String> {
+        let params: Option<Vec<String>> = params
+            .iter()
+            .map(|p| self.c_type(&p.ty, MAX_TYPEDEFS))
+            .collect();
+        let returns = self.c_type(returns, MAX_TYPEDEFS)?;
+        Some(format!("{returns} ({})", params?.join(", ")))
+    }
+
+    /// `fn(&Job, &Job) -> i32` of a function with these parameters.
+    fn fn_text(&self, params: &[String], returns: &Type) -> Option<String> {
+        let returned = match self.plain(returns) {
+            Type::Void => String::new(),
+            ty => format!(" -> {}", self.value_ty(ty)?),
+        };
+        Some(format!("fn({}){returned}", params.join(", ")))
+    }
+
+    /// The Rust type of every function of the program but `main`, by its C
+    /// type.
+    fn functions_by_type(&self) -> BTreeMap<String, FunctionTypes> {
+        let mut found: BTreeMap<String, FunctionTypes> = BTreeMap::new();
+        for item in self.program.modules.iter().flat_map(|m| &m.items) {
+            if let Item::Function(f) = item
+                && f.name != "main"
+                && let Some(ty) = self.function_type(&f.params, &f.returns)
+            {
+                let rust = self
+                    .param_types(f, true)
+                    .ok()
+                    .and_then(|params| self.fn_text(&params, &f.returns));
+                let types = found.entry(ty).or_default();
+                types.entry(rust).or_insert_with(|| f.name.clone());
+            }
+        }
+        found
+    }
+
+    /// `fn(&Job, &Job) -> i32` for a pointer to such a function, or why the
+    /// rules do not write it.
+    ///
+    /// A pointer's type does not say what a function's body does: `const
+    /// int *` is a slice in a function that indexes it and a reference in
+    /// one that does not. So every function of the program with this C type
+    /// must have this Rust type, or a body could not pass it.
+    fn fn_pointer(&self, params: &[Param], returns: &Type) -> Result<String, String> {
+        let Some(c_type) = self.function_type(params, returns) else {
+            return Err("함수 포인터를 주고받는 함수 포인터".into());
+        };
+        let mut types = Vec::new();
+        for (i, p) in params.iter().enumerate() {
+            let ty = self
+                .param_ty(self.plain(&p.ty), false, false)
+                .map_err(|why| format!("함수 포인터의 인자 {}({}): {why}", i + 1, c_text(&p.ty)))?;
+            types.push(ty);
+        }
+        let rust = self
+            .fn_text(&types, returns)
+            .ok_or_else(|| format!("함수 포인터의 반환 타입({})", c_text(returns)))?;
+        let other = self.functions.get(&c_type).and_then(|types| {
+            types
+                .iter()
+                .find(|(ty, _)| ty.as_deref() != Some(rust.as_str()))
+        });
+        match other {
+            Some((_, name)) => Err(format!(
+                "함수 포인터: 타입이 같은 함수 {name}의 매개변수가 {rust}와 맞지 않습니다"
+            )),
+            None => Ok(rust),
+        }
     }
 
     /// What `write` gives within the values left for one variable
@@ -568,6 +712,9 @@ impl Gen<'_> {
                 }
                 let texts = self.elements(element, *len, value, left)?;
                 Some(format!("[{}]", texts.join(", ")))
+            }
+            Type::CPointer { target, .. } if matches!(**target, Type::Function { .. }) => {
+                is_zero(value).then(|| "None".to_string())
             }
             _ => None,
         }
@@ -701,7 +848,8 @@ impl Gen<'_> {
                 }
             }
         }
-        loop {
+        for _ in 0..MAX_ROUNDS {
+            self.functions = self.functions_by_type();
             let mut added = false;
             for module in &program.modules {
                 for item in &module.items {
@@ -743,6 +891,7 @@ impl Gen<'_> {
                 break;
             }
         }
+        self.functions = self.functions_by_type();
         for module in &program.modules {
             for item in &module.items {
                 let key = (module.file.clone(), item.name().to_string());
@@ -1170,36 +1319,15 @@ impl Gen<'_> {
 
     /// The signature the rules write, or why the model writes it.
     fn signature(&self, f: &ir::Function, rust: &str) -> (Option<String>, Option<String>) {
-        let mut params = Vec::new();
-        for (i, p) in f.params.iter().enumerate() {
-            let next_is_len = f.params.get(i + 1).is_some_and(|n: &Param| {
-                matches!(n.ty, Type::CInt { .. }) && is_length_name(&n.name)
-            });
-            // A pointer the body compares with NULL may be absent: a
-            // reference or a slice cannot say so (issue #35).
-            if p.null_checked {
-                return (
-                    None,
-                    Some(format!(
-                        "매개변수 {}({}): 본문이 NULL과 비교하므로 없을 수 있습니다(`Option`). 시그니처를 모델이 정합니다",
-                        p.name,
-                        c_text(&p.ty)
-                    )),
-                );
-            }
-            // A pointer used only as `*p` / `p->` is one value, whatever
-            // follows it (`int *total, int n`).
-            let next_is_len = next_is_len && !p.deref_only;
-            match self.param_ty(&p.ty, next_is_len, p.indexed) {
-                Ok(ty) => params.push(format!("mut {}: {ty}", names::value(names::snake(&p.name)))),
-                Err(why) => {
-                    return (
-                        None,
-                        Some(format!("매개변수 {}({}): {why}", p.name, c_text(&p.ty))),
-                    );
-                }
-            }
-        }
+        let params = match self.param_types(f, false) {
+            Ok(types) => f
+                .params
+                .iter()
+                .zip(types)
+                .map(|(p, ty)| format!("mut {}: {ty}", names::value(names::snake(&p.name))))
+                .collect::<Vec<String>>(),
+            Err(why) => return (None, Some(why)),
+        };
         let returns = match &f.returns {
             Type::Void => String::new(),
             Type::CPointer { .. } => {
@@ -1236,6 +1364,35 @@ impl Gen<'_> {
         )
     }
 
+    /// The Rust types of a function's parameters, or why the model writes
+    /// them. `plain`: with every typedef replaced by what it names.
+    fn param_types(&self, f: &ir::Function, plain: bool) -> Result<Vec<String>, String> {
+        let mut types = Vec::new();
+        for (i, p) in f.params.iter().enumerate() {
+            let next_is_len = f.params.get(i + 1).is_some_and(|n: &Param| {
+                matches!(n.ty, Type::CInt { .. }) && is_length_name(&n.name)
+            });
+            // A pointer the body compares with NULL may be absent: a
+            // reference or a slice cannot say so (issue #35).
+            if p.null_checked {
+                return Err(format!(
+                    "매개변수 {}({}): 본문이 NULL과 비교하므로 없을 수 있습니다(`Option`). 시그니처를 모델이 정합니다",
+                    p.name,
+                    c_text(&p.ty)
+                ));
+            }
+            // A pointer used only as `*p` / `p->` is one value, whatever
+            // follows it (`int *total, int n`).
+            let next_is_len = next_is_len && !p.deref_only;
+            let ty = if plain { self.plain(&p.ty) } else { &p.ty };
+            let ty = self
+                .param_ty(ty, next_is_len, p.indexed)
+                .map_err(|why| format!("매개변수 {}({}): {why}", p.name, c_text(&p.ty)))?;
+            types.push(ty);
+        }
+        Ok(types)
+    }
+
     /// A parameter's Rust type. A pointer followed by a length parameter
     /// (`int *a, int n`) is a slice, `&mut [T]` when the function may change
     /// it, unless the body uses it only as `*p` / `p->` (then `&mut T`); a
@@ -1243,6 +1400,11 @@ impl Gen<'_> {
     /// `memset` or a slice parameter) without a length is the model's to
     /// type (issue #28).
     fn param_ty(&self, ty: &Type, next_is_len: bool, indexed: bool) -> Result<String, String> {
+        if let Type::CPointer { target, .. } = ty
+            && let Type::Function { params, returns } = target.as_ref()
+        {
+            return self.fn_pointer(params, returns);
+        }
         if let Some(t) = self.value_ty(ty) {
             return Ok(t);
         }

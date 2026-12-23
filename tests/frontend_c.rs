@@ -1663,3 +1663,82 @@ fn short_declarations_do_not_grow_without_a_limit() {
         Some("pub fn T65() -> [i32; 1000]")
     );
 }
+
+/// Issue #181: a pointer to a function has the type of the functions it can
+/// point to, when they agree; else the model writes what uses it.
+#[test]
+fn a_function_pointer_has_the_type_of_its_functions() {
+    let program = program_of(
+        "#include <stdio.h>
+#include <stdlib.h>
+typedef struct { char name[8]; int cost; } job;
+typedef int (*by)(const job *, const job *);
+typedef struct { job items[4]; int n; by order; } heap;
+typedef void (*visit)(const int *, int);
+typedef int (*any)();
+typedef int (*print)(const char *, ...);
+typedef void (*drop)(void *);
+typedef int (*level0)(int);
+typedef level0 (*level1)(level0, level0);
+typedef level1 (*level2)(level1, level1);
+struct list { struct list *next; int (*same)(const struct list *); };
+static int by_cost(const job *a, const job *b) { return a->cost - b->cost; }
+static int total(const int *v, int n) { int s = 0; for (int i = 0; i < n; i++) s += v[i]; return s; }
+static void each(const int *v, int n) { for (int i = 0; i < n; i++) printf(\"%d\\n\", v[i]); }
+static int apply(int (*op)(int, int), int a, int b) { return op(a, b); }
+static int add(int a, int b) { return a + b; }
+static int maybe(int (*op)(int, int), int a) { return op ? op(a, a) : a; }
+static int fold(int (*f)(const int *, int), const int *v, int n) { return f(v, n); }
+static void push(heap *h, job j) { h->items[h->n++] = j; }
+static by pick(int n) { return n ? by_cost : 0; }
+static void on_each(visit v) { int one = 1; v(&one, 1); }
+static int call(any a) { return a(); }
+static int say(print p) { return p(\"x\"); }
+static int clean(drop d) { d(0); return 0; }
+static int twice(double (*f)(double)) { return (int)f(2); }
+static double half(double x) { return x / 2; }
+int main(void) {
+    int two[2] = {1, 2};
+    heap h = {.order = by_cost};
+    job j = {\"a\", 1};
+    push(&h, j);
+    on_each(each);
+    return h.order(&j, &j) + apply(add, 1, 2) + maybe(add, 1) + fold(total, two, 2) + (pick(0) == 0) + twice(half);
+}
+",
+    );
+    let skeleton = skeleton::generate(&program, "pointers");
+    let code = &skeleton.render_alone().files["src/main_c.rs"];
+    for want in [
+        "/// C `typedef by`.\npub type By = Option<fn(&Job, &Job) -> i32>;\n",
+        "    pub order: By,\n",
+        "fn apply(mut op: fn(i32, i32) -> i32, mut a: i32, mut b: i32) -> i32 {",
+        "fn push(mut h: &mut Heap, mut j: Job) {",
+        "fn pick(mut n: i32) -> By {",
+        "fn twice(mut f: fn(f64) -> f64) -> i32 {",
+    ] {
+        assert!(code.contains(want), "{want}\n---\n{code}");
+    }
+    for (start, why) in [
+        ("main.c: visit (", "void (*)(const int *, int)"),
+        ("main.c: any (", "variadic function"),
+        ("main.c: print (", "variadic function"),
+        ("main.c: drop (", "void (*)(void *)"),
+        ("main.c: level1 (", "규칙으로 옮기지 못하는 타입"),
+        ("main.c: level2 (", "규칙으로 옮기지 못하는 타입"),
+        ("main.c: maybe의", "NULL과 비교하므로"),
+        (
+            "main.c: fold의",
+            "타입이 같은 함수 total의 매개변수가 fn(&i32, i32) -> i32와 맞지 않습니다",
+        ),
+    ] {
+        assert!(
+            skeleton
+                .notes
+                .iter()
+                .any(|n| n.starts_with(start) && n.contains(why)),
+            "{start} {why}\n{:#?}",
+            skeleton.notes
+        );
+    }
+}

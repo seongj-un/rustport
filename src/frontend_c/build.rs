@@ -1691,6 +1691,9 @@ impl Builder<'_> {
                 element: Box::new(self.ty(element)),
                 len: *len,
             },
+            CType::Function { variadic: true, .. } => Type::Other {
+                text: "variadic function".into(),
+            },
             CType::Function {
                 returns, params, ..
             } => Type::Function {
