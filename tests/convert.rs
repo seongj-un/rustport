@@ -564,8 +564,9 @@ fn case_fixes_stop_after_their_rounds() {
 
 /// Every TypeScript fixture, the frontend's and the skeleton's own (one per
 /// construct that once broke the skeleton: prelude names, number keys,
-/// Infinity and NaN fields, a generic class), written out with `todo!()`
-/// bodies, passes the confined `cargo check`.
+/// Infinity and NaN fields, a generic class, types that hold themselves,
+/// those in Python too), written out with `todo!()` bodies, passes the
+/// confined `cargo check`.
 #[test]
 fn every_fixture_skeleton_passes_cargo_check() {
     let _serial = serial();
@@ -629,6 +630,15 @@ fn every_fixture_skeleton_passes_cargo_check() {
     ] {
         assert!(label.contains(expect), "{expect}\n{label}");
     }
+    // An imported value whose Rust name the module has itself.
+    let clash = fs::read_to_string(out.join("clash.rs")).unwrap();
+    for expect in [
+        "use crate::color::{Color, Point, color as color2, point as point2};",
+        "pub fn color() -> IndexMap<crate::color::Color, f64>",
+        "pub fn point(p: &crate::color::Point) -> String",
+    ] {
+        assert!(clash.contains(expect), "{expect}\n{clash}");
+    }
     let color = fs::read_to_string(out.join("color.rs")).unwrap();
     assert!(
         color.contains("pub fn point(x: f64, y: f64) -> Point {"),
@@ -673,11 +683,21 @@ fn every_fixture_skeleton_passes_cargo_check() {
         "pub type Lines = IndexMap<String, Vec<f64>>;",
         "pub type Table<T> = IndexMap<String, T>;",
         "pub type Compare = Rc<dyn Fn(&str, &str) -> f64>;",
+        "pub type Marks = IndexMap<String, String>;",
         "pub fn tally(words: &[String]) -> Counts {",
         "pub fn rows(counts: &IndexMap<String, f64>, by: &Compare) -> Vec<Row> {",
+        // Types that hold themselves are a struct around their type.
+        "pub struct Tree(pub IndexMap<String, Tree>);",
+        "pub struct Dir(pub IndexMap<String, Entries>);",
+        "pub struct Entries(pub Vec<Dir>);",
+        "pub struct Next(pub Rc<dyn Fn(&Ctx, &Next) -> String>);",
+        "pub struct Ctx {\n    pub path: String,\n    pub next: Option<Next>,\n}",
+        "pub fn leaves(tree: &Tree) -> f64 {",
     ] {
         assert!(tally.contains(expect), "{expect}\n{tally}");
     }
+    // A function with a type parameter of its own is no Rust type.
+    assert!(!tally.contains("Same"), "{tally}");
     let main = fs::read_to_string(out.join("main_ts.rs")).unwrap();
     for expect in [
         // The key of a `{ [id: number]: string }` is a property name.
@@ -685,6 +705,7 @@ fn every_fixture_skeleton_passes_cargo_check() {
         "pub fn named(id: f64, fallback: &crate::tally::Table<String>) -> String {",
         "pub struct LongestRow {\n    pub word: String,\n    pub size: f64,\n}",
         "pub fn longest(words: &[String]) -> Longest {",
+        "pub struct Boxed {\n    pub v: f64,\n    pub all: Vec<f64>,\n    pub name: String,\n}",
     ] {
         assert!(main.contains(expect), "{expect}\n{main}");
     }
@@ -803,6 +824,31 @@ fn every_fixture_skeleton_passes_cargo_check() {
     );
     let main = fs::read_to_string(dir.path().join("generic-import/src/main_ts.rs")).unwrap();
     assert!(main.contains("first_of"), "{main}");
+    // Types that hold themselves (issue #154): a `Box` on the fields of the
+    // circle and none on the holder outside it, an alias of itself as a
+    // struct, and constructors that take what the fields hold.
+    let code = fs::read_to_string(dir.path().join("recursive-types/src/main_ts.rs")).unwrap();
+    for expect in [
+        "pub struct Tree {\n    pub value: f64,\n    pub left: Option<Box<Tree>>,\n    pub right: Option<Box<Tree>>,\n}",
+        "pub struct ListNode {\n    pub value: String,\n    pub next: Option<Box<ListNode>>,\n}",
+        "    pub head: Option<ListNode>,\n",
+        "pub struct Link<T> {\n    pub value: T,\n    pub next: Option<Box<Link<T>>>,\n}",
+        "    Add {\n        left: Box<Expr>,\n        right: Box<Expr>,\n    },\n",
+        "pub struct Nest(pub Vec<Nest>);",
+        "pub struct Folder(pub IndexMap<String, Entry>);",
+        "pub struct Entry(pub (f64, Option<Folder>));",
+    ] {
+        assert!(code.contains(expect), "{expect}\n{code}");
+    }
+    let code = fs::read_to_string(dir.path().join("recursive-types-py/src/main_py.rs")).unwrap();
+    for expect in [
+        "pub struct Tree {\n    pub value: i64,\n    pub left: Option<Box<Tree>>,\n    pub right: Option<Box<Tree>>,\n}",
+        "    pub fn new(value: i64, left: Option<Box<Tree>>, right: Option<Box<Tree>>) -> Self {\n        Tree {\n",
+        "pub struct Block {\n    pub first: Box<Step>,\n    pub rest: Option<Box<Block>>,\n}",
+        "pub struct Nest(pub IndexMap<String, Nest>);",
+    ] {
+        assert!(code.contains(expect), "{expect}\n{code}");
+    }
 }
 
 /// A project of `n` types `E0`..`E<n-1>`, each naming the next one, which
@@ -862,9 +908,10 @@ fn forward_types(
 /// - a cycle of 1000 and a chain of 2000 whose fields are functions
 ///   taking the next type are a skeleton that passes `cargo check`, every
 ///   type declared, the far end of the chain first;
-/// - the cycle whose fields are the next type itself is no Rust type (a
-///   struct holding itself has no size): the conversion ends as it does
-///   for a cycle of three, with cargo's report and exit status 1;
+/// - a cycle whose fields are the next type itself has a `Box` in each
+///   (issue #154): one of three passes `cargo check`, and one of 1000 with
+///   the attribute that lets rustc follow so many types inside each other
+///   (E0320 without it), which the one of three does not have;
 /// - a type nested 150 deep ends both commands with a reason and exit
 ///   status 1 (Python; the TypeScript frontend cuts a type off sooner).
 #[test]
@@ -940,17 +987,13 @@ fn chains_and_cycles_of_thousands_of_types_do_not_run_out_of_stack() {
             let project = forward_types(dir.path(), python, true, true, n);
             let (run, out) = skeleton(&project);
             let what = format!("convert {}", project.display());
-            assert_eq!(code(&run, &what), Some(1), "{what}:\n{}", stderr_text(&run));
-            let stderr = stderr_text(&run);
-            assert!(
-                stderr.contains("Rust 크레이트 빌드에 실패했습니다") && stderr.contains("E0072"),
-                "{what}:\n{stderr}"
-            );
+            assert_eq!(code(&run, &what), Some(0), "{what}:\n{}", stderr_text(&run));
+            let root = fs::read_to_string(out.join("src/main.rs")).unwrap();
+            let raised = root.contains("\n#![recursion_limit = \"4000\"]\n");
+            assert_eq!(raised, n == 1000, "{what}:\n{root}");
             let text = fs::read_to_string(out.join(module)).unwrap();
-            assert!(
-                text.contains(&format!("pub struct E{} {{", n - 1)),
-                "{what}"
-            );
+            let last = format!("pub struct E{} {{\n    pub next: Box<E0>,\n}}", n - 1);
+            assert!(text.contains(&last), "{what}");
         }
     }
 

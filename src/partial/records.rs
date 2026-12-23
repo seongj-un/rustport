@@ -123,6 +123,24 @@ fn named_keys(ty: &Type, resolver: &Resolver, out: &mut BTreeSet<String>) {
     }
 }
 
+/// Whether a field type has a `Box`: the rules write one only where a class
+/// holds itself by value, through others or not (issue #154). A project
+/// class called `Box` has another name in Rust.
+fn holds_itself(ty: &Type) -> bool {
+    match ty {
+        Type::Path(p) => p.path.segments.iter().any(|s| match &s.arguments {
+            _ if s.ident == "Box" => true,
+            PathArguments::AngleBracketed(args) => args
+                .args
+                .iter()
+                .any(|arg| matches!(arg, GenericArgument::Type(t) if holds_itself(t))),
+            _ => false,
+        }),
+        Type::Tuple(t) => t.elems.iter().any(holds_itself),
+        _ => false,
+    }
+}
+
 /// `geom.Point` for class `Point` of `geom.py` (`pkg.geom.Point` for
 /// `pkg/geom.py`, `pkg.Point` for `pkg/__init__.py`).
 pub fn python_type(file: &str, name: &str) -> String {
@@ -225,6 +243,7 @@ pub fn records(facts: &Facts, skeleton: &Skeleton) -> Records {
     let n = candidates.len();
     let mut failed: Vec<Option<String>> = vec![None; n];
     let mut deps: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
+    let mut circle = vec![false; n];
     for (i, c) in candidates.iter().enumerate() {
         let resolver = Resolver {
             module: &c.module,
@@ -232,6 +251,10 @@ pub fn records(facts: &Facts, skeleton: &Skeleton) -> Records {
             records: &paths,
         };
         for (rust_name, _, ty) in &c.fields {
+            if holds_itself(ty) {
+                circle[i] = true;
+                continue;
+            }
             if let Err(why) = bind_py::leaf(ty, &resolver) {
                 failed[i] = Some(format!(
                     "필드 타입이 경계를 넘지 않습니다: {}: {why}",
@@ -264,8 +287,13 @@ pub fn records(facts: &Facts, skeleton: &Skeleton) -> Records {
         }
     }
     // The rest in dependency order; what a walk never reaches is in a
-    // cycle (`class Node: next: "Node | None"`).
-    let mut waiting: Vec<usize> = deps.iter().map(BTreeSet::len).collect();
+    // cycle (`class Tree: children: "list[Tree]"`) or holds one. A class
+    // with a `Box` is in one, so it waits for ever.
+    let mut waiting: Vec<usize> = deps
+        .iter()
+        .zip(&circle)
+        .map(|(deps, &circle)| deps.len() + usize::from(circle))
+        .collect();
     let mut ready: VecDeque<usize> = (0..n)
         .filter(|&i| failed[i].is_none() && waiting[i] == 0)
         .collect();
