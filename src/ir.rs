@@ -64,6 +64,15 @@ pub struct Program {
     /// one (`JSON.parse(text) as Todo[]`), with that type (issue #189).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub json_reads: Vec<JsonRead>,
+    /// Python: the calls of the built-in `sum` whose items are not known
+    /// to be all ints. CPython adds floats there with a correction, which
+    /// only `py::sum` does (issue #188).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub float_sums: Vec<SourceLine>,
+    /// Python: the version that ran the sample's cases (`3.12.3`), set by
+    /// `convert`. The frontend may run with another one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub python: Option<String>,
 }
 
 /// A value of unknown type that gets a declared type ([`Program::json_reads`]).

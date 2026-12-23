@@ -81,6 +81,7 @@ pub fn prune(
         .regex_helper_calls
         .retain(|l| keep.contains_key(&l.file));
     pruned.json_reads.retain(|r| keep.contains_key(&r.file));
+    pruned.float_sums.retain(|l| keep.contains_key(&l.file));
     pruned.entry = None;
     pruned
 }
@@ -111,8 +112,9 @@ pub fn library_files(skeleton: &Skeleton) -> BTreeMap<String, String> {
         .filter(|name| !name.contains('/'))
         .collect();
     modules.sort_unstable();
-    let mut lib = String::from(
-        "//! The Rust core of a partial conversion, written by rustport\n//! (docs/partial.md): the chosen functions and what they call.\n\n#![forbid(unsafe_code)]\n#![allow(\n    dead_code,\n    unused_imports,\n    unused_variables,\n    unused_mut,\n    unreachable_code,\n    non_snake_case,\n    clippy::all\n)]\n\n",
+    let mut lib = format!(
+        "//! The Rust core of a partial conversion, written by rustport\n//! (docs/partial.md): the chosen functions and what they call.\n\n#![forbid(unsafe_code)]\n{}#![allow(\n    dead_code,\n    unused_imports,\n    unused_variables,\n    unused_mut,\n    unreachable_code,\n    non_snake_case,\n    clippy::all\n)]\n\n",
+        skeleton.recursion_limit
     );
     for name in modules {
         let _ = writeln!(lib, "pub mod {name};");

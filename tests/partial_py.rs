@@ -6707,6 +6707,47 @@ fn records_of_2000_read_in_time() {
     assert!(fastest.0 < 2.0 * fastest.1, "{times}");
 }
 
+/// A class that holds itself is no record and says so, however it does: by
+/// value (a `Box` in its struct, issue #154), through another class, in a
+/// tuple or in a list. So does a class that holds one of them; functions
+/// that take or make one are left out.
+#[test]
+fn suggest_takes_a_class_that_holds_itself_as_no_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let text = "from __future__ import annotations\n\nfrom dataclasses import dataclass\n\n\n\
+        @dataclass\nclass Point:\n    x: int\n\n\n\
+        @dataclass\nclass Node:\n    value: int\n    next: Node | None = None\n\n\n\
+        @dataclass\nclass Left:\n    right: Right | None\n\n\n\
+        @dataclass\nclass Right:\n    left: Left | None\n    at: Point\n\n\n\
+        @dataclass\nclass Pair:\n    rest: tuple[int, Pair | None]\n\n\n\
+        @dataclass\nclass Tree:\n    children: list[Tree]\n\n\n\
+        @dataclass\nclass Head:\n    first: Node | None\n\n\n\
+        def length(node: Node) -> int:\n    return 1 if node.next is None else 1 + length(node.next)\n\n\n\
+        def made(n: int) -> int:\n    return Node(n).value\n\n\n\
+        def shifted(at: Point) -> int:\n    return at.x + 1\n";
+    write(&dir.path().join("src/shapes.py"), text);
+    let (_, facts, skeleton) = rustport::partial::suggest::read_python(dir.path(), None, false)
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    let found = rustport::partial::records::records(&facts, &skeleton);
+    let records: Vec<&str> = found.records.keys().map(String::as_str).collect();
+    assert_eq!(records, ["shapes.py:Point"], "{:?}", found.not);
+    for name in ["Node", "Left", "Right", "Pair", "Tree", "Head"] {
+        assert_eq!(
+            found.not[&format!("shapes.py:{name}")],
+            "필드가 돌고 돌아 자기 클래스를 담습니다(재귀 구조는 경계를 넘지 않습니다)",
+            "{name}"
+        );
+    }
+    let report = suggest(dir.path(), false, dir.path());
+    let length = entry(&report, "shapes.py:length");
+    assert_eq!(codes(length), ["boundary"], "{length:#}");
+    let made = entry(&report, "shapes.py:made");
+    assert_eq!(codes(made), ["project_class"], "{made:#}");
+    assert!(details(made).contains("재귀"), "{made:#}");
+    let shifted = entry(&report, "shapes.py:shifted");
+    assert_eq!(codes(shifted), Vec::<String>::new(), "{shifted:#}");
+}
+
 /// Linking a record class of n chosen methods and n registered records in
 /// one module (stage 5A-py2): each method's def and class are found by
 /// name once (no scan of the body per method), so n = 8000 takes about

@@ -143,6 +143,7 @@ pub(super) fn generate(program: &Program, package: &str) -> Skeleton {
         mode_caps_widened: Vec::new(),
         json_reads: Default::default(),
         classes: Default::default(),
+        recursion_limit: String::new(),
     }
 }
 
