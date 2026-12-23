@@ -1536,7 +1536,12 @@ struct LlmReport<'a> {
 }
 
 /// The speed section: the cases' times `compare --partial` measured for
-/// the state left in the folder, against the rule of the language.
+/// the state left in the folder, against the rule of the language. The
+/// rule is read on the sum of all cases (`met`) and, on its own, on the
+/// case the original takes the longest for (`heaviest_case`): a short
+/// case is mostly the start of the process and the loading of the bound
+/// library, which no core changes, and many of them can outweigh the one
+/// case that does the work.
 fn speed(rule: SpeedRule, report: &Value) -> Value {
     let (original_ms, partial_ms) = (
         report["original_ms"].as_f64(),
@@ -1550,6 +1555,26 @@ fn speed(rule: SpeedRule, report: &Value) -> Value {
             }
         }
     }
+    let heaviest = report["cases"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|case| {
+            Some((
+                case["name"].as_str()?,
+                case["original_ms"].as_f64()?,
+                case["partial_ms"].as_f64()?,
+            ))
+        })
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(name, original, partial)| {
+            serde_json::json!({
+                "name": name,
+                "original_ms": original,
+                "partial_ms": partial,
+                "met": rule.met(original, partial),
+            })
+        });
     serde_json::json!({
         "rule": rule.name(),
         "original_ms": original_ms,
@@ -1558,6 +1583,7 @@ fn speed(rule: SpeedRule, report: &Value) -> Value {
             (Some(original), Some(partial)) => rule.met(original, partial),
             _ => false,
         },
+        "heaviest_case": heaviest,
         "functions": functions,
         "boundary_us": report["boundary_us"],
     })
@@ -1684,12 +1710,24 @@ pub fn run_with(job: &Job<'_>, model: Model<'_>) -> Result<bool, Error> {
         if let Some(speed) = report["speed"].as_object()
             && speed["met"] == Value::Bool(false)
         {
+            let ms = |v: Option<&Value>| {
+                v.and_then(Value::as_f64)
+                    .map_or_else(|| "?".to_string(), |n| format!("{n:.1}"))
+            };
             note!(
-                "속도 기준({})에는 못 미쳤습니다: 원본 {}ms, 부분 변환 {}ms(수락 조건은 아닙니다)",
+                "속도 기준({})에는 못 미쳤습니다: 케이스 합계가 원본 {}ms, 부분 변환 {}ms입니다(수락 조건은 아닙니다)",
                 job.speed.name(),
-                speed["original_ms"],
-                speed["partial_ms"]
+                ms(speed.get("original_ms")),
+                ms(speed.get("partial_ms"))
             );
+            if let Some(case) = speed.get("heaviest_case").and_then(Value::as_object) {
+                note!(
+                    "원본이 가장 오래 걸리는 케이스 {}: 원본 {}ms, 부분 변환 {}ms",
+                    case.get("name").and_then(Value::as_str).unwrap_or("?"),
+                    ms(case.get("original_ms")),
+                    ms(case.get("partial_ms"))
+                );
+            }
         }
     } else {
         note!("수락하지 않았습니다:");
@@ -1991,6 +2029,10 @@ mod tests {
         assert_eq!(section["functions"]["m.py:f"]["speedup"], 9.0);
         assert!(section["functions"].get("m.py:g").is_none());
         assert_eq!(section["boundary_us"], 0.4);
+        assert_eq!(
+            section["heaviest_case"],
+            json!({"name": "b", "original_ms": 30.0, "partial_ms": 9.0, "met": true})
+        );
         let mut slow = clean();
         slow["partial_ms"] = json!(44.1);
         assert_eq!(speed(SpeedRule::WithinTenPercent, &slow)["met"], false);
@@ -1998,6 +2040,46 @@ mod tests {
         assert_eq!(speed(SpeedRule::WithinTenPercent, &slow)["met"], true);
         assert_eq!(speed(SpeedRule::Faster, &slow)["met"], false);
         assert_eq!(speed(SpeedRule::Faster, &json!({}))["met"], false);
+    }
+
+    /// Short cases that got slower can outweigh the one case that does
+    /// the work: the section shows the sum and that case, each against
+    /// the rule.
+    #[test]
+    fn the_speed_section_shows_the_heaviest_case_on_its_own() {
+        let mut mixed = clean();
+        mixed["cases"][0]["partial_ms"] = json!(40.0);
+        mixed["partial_ms"] = json!(49.0);
+        let section = speed(SpeedRule::Faster, &mixed);
+        assert_eq!(section["met"], false);
+        assert_eq!(
+            section["heaviest_case"],
+            json!({"name": "b", "original_ms": 30.0, "partial_ms": 9.0, "met": true})
+        );
+        // The heaviest case alone misses the rule: 30ms became 33.1ms.
+        mixed["cases"][1]["partial_ms"] = json!(33.1);
+        let section = speed(SpeedRule::WithinTenPercent, &mixed);
+        assert_eq!(section["heaviest_case"]["met"], false);
+        mixed["cases"][1]["partial_ms"] = json!(33.0);
+        let section = speed(SpeedRule::WithinTenPercent, &mixed);
+        assert_eq!(section["heaviest_case"]["met"], true);
+        // A case without both times is not the heaviest; no case, none.
+        let untimed = json!({"cases": [
+            {"name": "x", "original_ms": 50.0},
+            {"name": "y", "original_ms": 2.0, "partial_ms": 1.0},
+        ]});
+        assert_eq!(
+            speed(SpeedRule::Faster, &untimed)["heaviest_case"]["name"],
+            "y"
+        );
+        assert_eq!(
+            speed(SpeedRule::Faster, &json!({}))["heaviest_case"],
+            Value::Null
+        );
+        assert_eq!(
+            speed(SpeedRule::Faster, &json!({"cases": []}))["heaviest_case"],
+            Value::Null
+        );
     }
 
     #[test]
