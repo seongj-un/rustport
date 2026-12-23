@@ -596,7 +596,9 @@ fn rule_initializer_py(ty: &RTy, init: Option<&str>) -> Option<String> {
         (RTy::Bool, Some("True")) => Some("true".into()),
         (RTy::Bool, Some("False")) => Some("false".into()),
         (RTy::Vec(_), Some("[]" | "list()")) => Some("Vec::new()".into()),
-        (RTy::Map(..), Some("{}" | "dict()")) => Some("IndexMap::new()".into()),
+        (RTy::Map(..), Some("{}" | "dict()" | "OrderedDict()" | "collections.OrderedDict()")) => {
+            Some("IndexMap::new()".into())
+        }
         (RTy::Set(_), Some("set()")) => Some("IndexSet::new()".into()),
         (RTy::Counter(..), Some("Counter()" | "collections.Counter()")) => {
             Some("py::Counter::new()".into())

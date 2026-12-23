@@ -603,7 +603,7 @@ MUTATING_METHODS = {
     "append", "extend", "insert", "pop", "remove", "clear", "sort", "reverse",
     "update", "setdefault", "popitem", "add", "discard", "difference_update",
     "intersection_update", "symmetric_difference_update", "subtract",
-    "appendleft", "extendleft", "popleft",
+    "appendleft", "extendleft", "popleft", "move_to_end",
     # argparse: a parser gains an argument, its commands or defaults.
     "add_argument", "add_subparsers", "add_parser", "set_defaults",
 }
@@ -650,6 +650,8 @@ ITERATOR_GENERICS = {
 }
 MAPPING_GENERICS = {
     ("typing", "Dict"), ("typing", "Mapping"), ("typing", "MutableMapping"),
+    # The order an `OrderedDict` keeps is the order of an `IndexMap`.
+    ("collections", "OrderedDict"), ("typing", "OrderedDict"),
     ("collections.abc", "Mapping"), ("collections.abc", "MutableMapping"),
 }
 SET_GENERICS = {("typing", "Set"), ("typing", "FrozenSet"), ("typing", "AbstractSet"), ("collections.abc", "Set")}
@@ -2088,7 +2090,7 @@ class Extractor:
         value = node.value
         if isinstance(value, ast.Subscript):
             base = ast.unparse(value.value).split(".")[-1]
-            if base in {"list", "dict", "set", "tuple", "frozenset", "Optional", "Union", "Literal", "Callable", "List", "Dict", "Set", "Tuple"}:
+            if base in {"list", "dict", "set", "tuple", "frozenset", "Optional", "Union", "Literal", "Callable", "List", "Dict", "Set", "Tuple", "OrderedDict"}:
                 return node.targets[0].id
         if isinstance(value, ast.BinOp) and isinstance(value.op, ast.BitOr):
             names = [n for n in ast.walk(value) if isinstance(n, ast.Name)]
@@ -2819,6 +2821,8 @@ class Extractor:
                 return {"kind": "counter", "key": dict(UNKNOWN), "value": dict(UNKNOWN)}
             if found and found[0] == "std" and found[2] == "defaultdict":
                 return {"kind": "default_dict", "key": dict(UNKNOWN), "value": dict(UNKNOWN)}
+            if found and found[0] == "std" and found[2] == "OrderedDict":
+                return {"kind": "map", "key": dict(UNKNOWN), "value": dict(UNKNOWN)}
             if found and found[0] == "builtin" and found[2] in ("frozenset", "set"):
                 return {"kind": "set", "element": dict(UNKNOWN)}
             if found and found[0] == "builtin" and number_of_constants(found[2], value) is not None:
@@ -3611,7 +3615,7 @@ class Analyzer:
             return {"kind": "counter", "key": unknown, "value": {"kind": "int"}}
         if found == ("std", "collections", "defaultdict"):
             return {"kind": "default_dict", "key": unknown, "value": dict(UNKNOWN)}
-        if found == ("builtin", None, "dict"):
+        if found in (("builtin", None, "dict"), ("std", "collections", "OrderedDict")):
             return {"kind": "map", "key": unknown, "value": dict(UNKNOWN)}
         if found == ("builtin", None, "list"):
             return {"kind": "array", "element": unknown}

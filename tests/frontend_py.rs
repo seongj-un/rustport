@@ -3619,6 +3619,62 @@ fn method<'a>(class: &'a rustport::ir::Class, name: &str) -> &'a Function {
 }
 
 #[test]
+fn an_ordered_dict_is_a_dict_that_move_to_end_changes() {
+    let program = program_of(&[(
+        "main.py",
+        r#"import collections
+import typing
+from collections import OrderedDict
+
+Index = OrderedDict[str, int]
+SEEN = OrderedDict()
+
+
+class Cache:
+    def __init__(self) -> None:
+        self.data: OrderedDict[str, int] = OrderedDict()
+        self.bare = collections.OrderedDict()
+
+    def touch(self, key: str) -> None:
+        self.data.move_to_end(key)
+
+    def get(self, key: str) -> int:
+        try:
+            return self.data[key]
+        except KeyError:
+            return 0
+
+
+def touch(a: collections.OrderedDict[str, int], b: typing.OrderedDict[str, int], c: OrderedDict) -> None:
+    a.move_to_end("x", last=False)
+    print(b, c)
+"#,
+    )]);
+    let map = |key: Type, value: Type| Type::Map {
+        key: Box::new(key),
+        value: Box::new(value),
+    };
+    let counts = map(Type::String, Type::Int);
+    let open = map(Type::Unknown, Type::Unknown);
+    match program.item("main.py", "Index") {
+        Some(Item::TypeAlias(a)) => assert_eq!(a.ty, counts),
+        other => panic!("{other:?}"),
+    }
+    match program.item("main.py", "SEEN") {
+        Some(Item::Const(c)) => assert_eq!(c.ty, open),
+        other => panic!("{other:?}"),
+    }
+    let cache = class(&program, "main.py", "Cache");
+    assert_eq!(cache.fields[0].ty, counts);
+    assert_eq!(cache.fields[1].ty, open);
+    let changes: Vec<bool> = cache.methods.iter().map(|m| m.mutates_this).collect();
+    assert_eq!(changes, [true, false]);
+    let touch = function(&program, "main.py", "touch");
+    let params: Vec<(&Type, bool)> = touch.params.iter().map(|p| (&p.ty, p.mutated)).collect();
+    assert_eq!(params, [(&counts, true), (&counts, false), (&open, false)]);
+}
+
+#[test]
 fn a_number_of_a_constant_raises_only_when_python_does() {
     let calls = [
         ("float(\"-inf\")", false),

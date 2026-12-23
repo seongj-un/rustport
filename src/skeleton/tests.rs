@@ -777,6 +777,11 @@ fn python_rule_helpers() {
         rule_initializer_py(&counter, Some("field(default_factory=Counter)")).as_deref(),
         Some("py::Counter::new()")
     );
+    let map = types::RTy::Map(Box::new(types::RTy::Str), Box::new(types::RTy::I64));
+    assert_eq!(
+        rule_initializer_py(&map, Some("field(default_factory=OrderedDict)")).as_deref(),
+        Some("IndexMap::new()")
+    );
     assert_eq!(
         rule_initializer_py(&types::RTy::I64, Some("1_000")).as_deref(),
         Some("1000")
