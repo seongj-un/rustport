@@ -95,6 +95,7 @@ var fileOutside = map[string]bool{
 var lossyText = map[string]bool{
 	"bufio.Reader.ReadString": true, "bufio.Scanner.Text": true,
 	"flag.Parse": true, "os.Args": true, "os.Getenv": true, "os.LookupEnv": true,
+	"strings.Builder.Write": true, "strings.Builder.WriteByte": true,
 }
 
 // localTime are the names that read the local or current time.

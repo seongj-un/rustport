@@ -1074,6 +1074,9 @@ func (x *extractor) scan(p *pkg, f *file) {
 			if textOfBytes(p, n) {
 				x.lossy["string([]byte)"] = true
 			}
+			if se, ok := unparen(n.Fun).(*ast.SelectorExpr); ok && len(n.Args) == 1 && asciiByte(p, n.Args[0]) {
+				x.ascii[se] = true
+			}
 			if id, ok := unparen(n.Fun).(*ast.Ident); ok {
 				if b, ok := p.info.Uses[id].(*types.Builtin); ok {
 					switch b.Name() {
@@ -1108,6 +1111,16 @@ func textOfBytes(p *pkg, call *ast.CallExpr) bool {
 	}
 	e, ok := s.Elem().Underlying().(*types.Basic)
 	return ok && e.Kind() == types.Uint8
+}
+
+// asciiByte: e is a constant below 0x80 (`' '`), a character by itself.
+func asciiByte(p *pkg, e ast.Expr) bool {
+	tv, ok := p.info.Types[e]
+	if !ok || tv.Value == nil || tv.Value.Kind() != constant.Int {
+		return false
+	}
+	c, exact := constant.Int64Val(tv.Value)
+	return exact && 0 <= c && c < 0x80
 }
 
 // stdUse checks one `pkg.Name` or `value.Method` against the runtime.
@@ -1158,7 +1171,8 @@ func (x *extractor) stdUse(p *pkg, f *file, se *ast.SelectorExpr) {
 	case fileOutside[key]:
 		once(fileOperationOutside + " (" + short + ")")
 	case supportedSet[key]:
-		if lossyText[key] {
+		// The call is visited before what it calls (x.ascii).
+		if lossyText[key] && !(key == "strings.Builder.WriteByte" && x.ascii[se]) {
 			x.lossy[key] = true
 		}
 		if _, maker := fileMakers[key]; maker && !x.calledHere(p, f, se) {

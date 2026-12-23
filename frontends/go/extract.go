@@ -35,6 +35,9 @@ type extractor struct {
 	// lossy holds what the program turns outside bytes into text with
 	// (lossyText, and "string([]byte)" for a conversion): lossyNotes.
 	lossy map[string]bool
+	// ascii holds what is called with one constant below 0x80
+	// (`b.WriteByte(' ')`), which makes no text that is not UTF-8.
+	ascii map[*ast.SelectorExpr]bool
 	// called holds, for each file, the expressions a call calls (built
 	// once per file: calledHere).
 	called map[*file]map[ast.Expr]bool
@@ -82,6 +85,7 @@ func extract(src, goroot string) (*Program, error) {
 		methods:    map[*types.TypeName][]*Method{},
 		seenStd:    map[string]bool{},
 		lossy:      map[string]bool{},
+		ascii:      map[*ast.SelectorExpr]bool{},
 		called:     map[*file]map[ast.Expr]bool{},
 		written:    map[*types.Var]bool{},
 		keeps:      map[*types.Var]bool{},
@@ -146,7 +150,7 @@ func (x *extractor) lossyNotes() []string {
 	}
 	sort.Strings(names)
 	return []string{"UTF-8이 아닌 입력은 원본과 다르게 읽습니다(" + strings.Join(names, ", ") +
-		"): 문자열이 그 바이트를 담지 못하므로 출력이 달라질 수 있습니다(docs/convert-go.md의 알려진 한계)"}
+		"): 문자열이 그 바이트를 담지 못하므로 출력, 비교 결과, 파일 이름이 달라질 수 있습니다(docs/convert-go.md의 알려진 한계)"}
 }
 
 // index records where every package-level object is declared.
