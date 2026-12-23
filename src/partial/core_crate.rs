@@ -89,6 +89,7 @@ pub fn prune(
         )
     });
     pruned.library_calls = calls;
+    pruned.float_sums.retain(|l| keep.contains_key(&l.file));
     pruned.entry = None;
     pruned
 }

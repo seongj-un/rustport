@@ -162,6 +162,7 @@ fn read_input_inner(
             }
             let mut program = frontend::extract_py(&src, observed.as_ref())?;
             program.entry = sample.as_ref().and_then(|s| python_entry(&s.run));
+            program.python = observed.as_ref().and_then(|o| o.python.clone());
             program
         }
         Lang::C => {
