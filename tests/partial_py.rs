@@ -3843,6 +3843,10 @@ fn facts_follow_one_name_or_statement_of_4000_in_time() {
             format!("for {names} in [({values})]:\n    pass{uses}"),
         ),
         (
+            "targets of a loop beside a surrogate",
+            format!("BAD = \"\\ud800\"\nfor {names} in [(BAD, {values})]:\n    pass{uses}"),
+        ),
+        (
             "attributes of a loop",
             format!("for {attrs} in [({values})]:\n    pass"),
         ),
@@ -4730,6 +4734,72 @@ fn the_capture_records_calls_that_changed_their_arguments() {
     );
     let total = function_report(dir.path(), given, "calc.py:total");
     assert_eq!(total["args_changed"], 0, "{total}");
+}
+
+/// Issue #135 with issue #106's rules: a name with an unpaired surrogate
+/// is found however it is bound: by an import that another one of the same
+/// name follows (`joined`: what is made from the name, whose last import is
+/// harmless), a loop, `:=` or a `case`. A name a star import brings is one
+/// nothing settles. The harmless name of the same shapes stays a candidate.
+#[test]
+fn suggest_finds_an_unpaired_surrogate_each_way_a_name_is_bound() {
+    let dir = tempfile::tempdir().unwrap();
+    // Nine ways to bind one name are more than are followed.
+    let imports = |name: &str, n: usize| -> String {
+        (0..n)
+            .map(|i| format!("if LIMIT == {i}:\n    from names import A{i} as {name}\n"))
+            .collect()
+    };
+    let lib = [
+        "from names import *\nfrom names import LIMIT\n\n",
+        "try:\n    from names import BAD as FIRST\nexcept ImportError:\n    from names import GOOD as FIRST\n",
+        "try:\n    from names import GOOD as FINE\nexcept ImportError:\n    from names import GOOD as FINE\n",
+        &imports("FEW", 8),
+        &imports("MANY", 9),
+        "JOINED = FIRST + \"x\"\nPLAIN = FINE + \"x\"\nEIGHT = FEW + \"x\"\nNINE = MANY + \"x\"\n",
+        "for LOOP in [\"\\ud800\"]:\n    pass\n",
+        "SIZE = len(WALRUS := \"\\ud800\")\n",
+        "match SIZE:\n    case 1:\n        CASE = \"\\ud800\"\n\n\n",
+        "def joined(x: int) -> int:\n    return x + len(JOINED)\n\n\n",
+        "def plain(x: int) -> int:\n    return x + len(PLAIN)\n\n\n",
+        "def eight(x: int) -> int:\n    return x + len(EIGHT)\n\n\n",
+        "def nine(x: int) -> int:\n    return x + len(NINE)\n\n\n",
+        "def loop(x: int) -> int:\n    return x + len(LOOP)\n\n\n",
+        "def walrus(x: int) -> int:\n    return x + len(WALRUS)\n\n\n",
+        "def case(x: int) -> int:\n    return x + len(CASE)\n\n\n",
+        "def starred(x: int) -> int:\n    return x + len(BAD)\n",
+    ]
+    .concat();
+    let names: String = (0..9).map(|i| format!("A{i} = \"a\"\n")).collect();
+    let names = format!("{names}BAD = \"\\ud800\"\nGOOD = \"a\"\nLIMIT = 3\n");
+    let main = "import lib\n\nif __name__ == \"__main__\":\n    print(lib.joined(1), lib.plain(1), lib.eight(1), lib.nine(1))\n    print(lib.loop(1), lib.walrus(1), lib.case(1), lib.starred(1))\n";
+    let sample = py_sample(
+        dir.path(),
+        "ways",
+        &[("names.py", &names), ("lib.py", &lib), ("main.py", main)],
+        &[("one", "[]")],
+    );
+    let report = suggest(&sample, false, dir.path());
+    let mut candidates: Vec<&str> = report["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["id"].as_str().unwrap())
+        .collect();
+    candidates.sort_unstable();
+    assert_eq!(candidates, ["lib.py:eight", "lib.py:plain"], "{report:#}");
+    for (id, code, want) in [
+        ("lib.py:joined", "unsupported", "lib.py:JOINED"),
+        ("lib.py:nine", "dynamic", "lib.py:NINE"),
+        ("lib.py:loop", "unsupported", "lib.py:LOOP"),
+        ("lib.py:walrus", "unsupported", "lib.py:WALRUS"),
+        ("lib.py:case", "unsupported", "lib.py:CASE"),
+        ("lib.py:starred", "dynamic", "lib.py:BAD"),
+    ] {
+        let e = entry(&report, id);
+        assert!(codes(e).iter().any(|c| c == code), "{id}: {e}");
+        assert!(details(e).contains(want), "{id}: {}", details(e));
+    }
 }
 
 /// Issue #135: a string with an unpaired surrogate leaves out only what

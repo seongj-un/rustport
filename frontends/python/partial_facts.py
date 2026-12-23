@@ -922,35 +922,46 @@ class Facts:
         """The module-level names and classes, as `rel:name`, whose value
         has a string with a surrogate (`BAD = "\\ud800"`, a class attribute,
         a field's default) or is made from one of them (`TWO = BAD + "x"`,
-        `tag: str = BAD`), in any file (issue #135). Methods and docstrings
-        are left out: extract.py marks a method's own lines. The names are
-        followed only when some value has one."""
+        `tag: str = BAD`), in any file (issue #135). A name several
+        statements bind is followed each way (`all_ways`), as a function
+        reads it. Methods and docstrings are left out: extract.py marks a
+        method's own lines. The names are followed only when some value has
+        one. One value may be that of thousands of names (`for a, b, c in
+        ROWS`), so each is read once, not once per name."""
+        # id of a value -> its module, itself, and the names it is bound to
         values = {}
         for rel, module in self.modules.items():
             for name, bound in module.values.items():
-                values.setdefault((rel, name), []).extend(bound)
+                for value in bound:
+                    values.setdefault(id(value), (module, value, []))[2].append((rel, name))
             for name, node in module.classes.items():
-                values.setdefault((rel, name), []).extend(
-                    m for m in node.body if not isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Expr)))
-        pending = [key for key, bound in values.items()
+                for m in node.body:
+                    if not isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Expr)):
+                        values.setdefault(id(m), (module, m, []))[2].append((rel, name))
+        pending = [i for i, (_, value, _) in values.items()
                    if any(isinstance(n, ast.Constant) and isinstance(n.value, str) and SURROGATE.search(n.value)
-                          for value in bound for n in ast.walk(value))]
+                          for n in ast.walk(value))]
         if not pending:
             return frozenset()
+        # a name -> the values that read it
         users = {}
-        for key, bound in values.items():
-            module, seen = self.modules[key[0]], set()
-            for n in (n for value in bound for n in ast.walk(value)):
+        for i, (module, value, _) in values.items():
+            seen = set()
+            for n in ast.walk(value):
                 chain = dotted_chain(n, seen) if isinstance(n, (ast.Name, ast.Attribute)) and id(n) not in seen else None
-                found = self.resolve_chain(module, *chain)[0] if chain is not None else None
-                if found is not None and found[0] in ("state", "class"):
-                    users.setdefault((found[1], found[2]), []).append(key)
-        reached = set()
+                for found, _ in self.all_ways(module, *chain) if chain is not None else ():
+                    if found is not None and found[0] in ("state", "class"):
+                        users.setdefault((found[1], found[2]), []).append(i)
+        reached, read = set(), set()
         while pending:
-            key = pending.pop()
-            if key not in reached:
-                reached.add(key)
-                pending.extend(users.get(key, ()))
+            i = pending.pop()
+            if i in read:
+                continue
+            read.add(i)
+            for key in values[i][2]:
+                if key not in reached:
+                    reached.add(key)
+                    pending.extend(users.get(key, ()))
         return frozenset(f"{rel}:{name}" for rel, name in reached)
 
     def near(self, owner):
