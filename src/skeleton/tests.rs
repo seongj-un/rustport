@@ -2650,6 +2650,75 @@ fn numbers_are_property_names_as_record_keys() {
     assert_eq!(s.notes, ["a.ts: Mixed: 타입 Mixed: 유니언 타입 1 | \"a\""]);
 }
 
+/// Review of PR #167: `Color` and `color` are two names in TypeScript and
+/// one in Rust. An imported value takes another name where the module, or
+/// an import before it, has that one; a type does not bring it at all with
+/// `import type`.
+#[test]
+fn an_imported_value_takes_another_name_where_its_own_is_taken() {
+    let number = || serde_json::json!({"kind": "number"});
+    let list = || serde_json::json!({"kind": "array", "element": {"kind": "number"}});
+    let mutated = r#"{"mutated": true}"#;
+    let name =
+        |n: &str, alias: &str| serde_json::json!({"name": n, "alias": alias, "type_only": false});
+    let import = |file: &str, names: Vec<serde_json::Value>| serde_json::json!({"from": format!("./{file}"), "file": file, "names": names});
+    let module = |file: &str, imports: Vec<serde_json::Value>, items: Vec<serde_json::Value>| serde_json::json!({"file": file, "imports": imports, "items": items, "statements": []});
+    let program = Program::from_json(
+        &serde_json::json!({
+            "schema_version": 2, "lang": "typescript", "frontend": "typescript 6.0.3",
+            "unsupported": [],
+            "modules": [
+                module("a.ts", vec![], vec![
+                    ir_const("Color", 1, list(), "{}"),
+                    ir_alias("Color", 2, number()),
+                    ir_const("Seen", 3, list(), mutated),
+                    ir_const("free", 4, list(), "{}"),
+                ]),
+                module("b.ts", vec![], vec![ir_const("Free", 1, list(), "{}")]),
+                module("c.ts", vec![
+                    import("a.ts", vec![name("Color", "Color"), name("Seen", "Seen"), name("free", "free")]),
+                    import("b.ts", vec![name("Free", "Free")]),
+                ], vec![
+                    ir_const("color", 1, list(), "{}"),
+                    ir_const("color2", 2, list(), "{}"),
+                    ir_const("seen", 3, list(), mutated),
+                ]),
+                module("d.ts", vec![
+                    import("a.ts", vec![name("Color", "Color"), name("Seen", "Paint")]),
+                ], vec![]),
+            ],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let s = generate(&program, "demo");
+    let uses = |file: &str| -> Vec<String> {
+        let module = s.modules.iter().find(|m| m.ts_file == file).unwrap();
+        let lines = module.header.lines().filter(|l| l.contains("::{"));
+        lines.skip(1).map(str::to_string).collect()
+    };
+    assert_eq!(
+        uses("c.ts"),
+        [
+            "use crate::a::{Color, SEEN_STATE as SEEN_STATE2, color as color3, free, seen as seen2};",
+            "use crate::b::{free as free2};",
+        ]
+    );
+    assert_eq!(
+        uses("d.ts"),
+        ["use crate::a::{Color, SEEN_STATE, color, seen as paint};"]
+    );
+    assert_eq!(
+        s.notes,
+        [
+            "c.ts: a.ts에서 가져오는 Color: Rust 이름 color이(가) 이 모듈에 이미 있어 값은 color3로 가져옵니다",
+            "c.ts: a.ts에서 가져오는 Seen: Rust 이름 seen이(가) 이 모듈에 이미 있어 값은 seen2로 가져옵니다",
+            "c.ts: a.ts에서 가져오는 Seen: Rust 이름 SEEN_STATE이(가) 이 모듈에 이미 있어 값은 SEEN_STATE2로 가져옵니다",
+            "c.ts: b.ts에서 가져오는 Free: Rust 이름 free이(가) 이 모듈에 이미 있어 값은 free2로 가져옵니다",
+        ]
+    );
+}
+
 /// Review of PR #122: an alias that names itself, straight or through
 /// other aliases (Python: `A: TypeAlias = "A"`), has no type at its end.
 /// The rules followed it until the stack ran out; now each alias on the

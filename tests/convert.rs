@@ -629,6 +629,15 @@ fn every_fixture_skeleton_passes_cargo_check() {
     ] {
         assert!(label.contains(expect), "{expect}\n{label}");
     }
+    // An imported value whose Rust name the module has itself.
+    let clash = fs::read_to_string(out.join("clash.rs")).unwrap();
+    for expect in [
+        "use crate::color::{Color, Point, color as color2, point as point2};",
+        "pub fn color() -> IndexMap<crate::color::Color, f64>",
+        "pub fn point(p: &crate::color::Point) -> String",
+    ] {
+        assert!(clash.contains(expect), "{expect}\n{clash}");
+    }
     let color = fs::read_to_string(out.join("color.rs")).unwrap();
     assert!(
         color.contains("pub fn point(x: f64, y: f64) -> Point {"),
