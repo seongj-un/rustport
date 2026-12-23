@@ -1504,6 +1504,232 @@ fn regex_and_locale_functions_outside_v1_stop_before_any_model_call() {
     }
 }
 
+/// `convert` on the Python project `files` with `args`: the exit code,
+/// stdout and the report.
+fn convert_python(
+    dir: &Path,
+    files: &[(&str, &str)],
+    args: &[&std::ffi::OsStr],
+) -> (Option<i32>, String, serde_json::Value) {
+    let project = dir.join("project");
+    fs::create_dir_all(project.join("src")).unwrap();
+    for (file, text) in files {
+        let path = project.join("src").join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    let out = dir.join("out");
+    let run = rustport()
+        .arg("convert")
+        .arg(&project)
+        .args(["--lang", "python", "--out"])
+        .arg(&out)
+        .args(args)
+        .current_dir(repo())
+        .output()
+        .unwrap();
+    let report = fs::read_to_string(out.join("rustport-report.json"))
+        .unwrap_or_else(|e| panic!("{e}: {}\n{}", stdout_text(&run), stderr_text(&run)));
+    (
+        run.status.code(),
+        stdout_text(&run),
+        serde_json::from_str(&report).unwrap(),
+    )
+}
+
+/// Review of PR #140: what looks like a changed constant and is none goes
+/// on to the model (an empty replay folder: the first call is refused): a
+/// class's `__module__` nothing reads, a function that shares its name with
+/// its submodule, an outer function's local with a module's name, a module
+/// only tested. The same programs with one more line that reads the
+/// `__module__`, or that uses a real module as a value, stop.
+#[test]
+fn what_changes_no_constant_goes_on_to_the_model() {
+    let _serial = serial();
+    let pkg = [
+        ("pkg/__init__.py", "from .run import run\n"),
+        ("pkg/run.py", "def run(n: int) -> int:\n    return n + 2\n"),
+        ("pkg/consts.py", "MODE = 1\n"),
+    ];
+    let head = "from pkg import consts, run\n\n\nclass Bad(ValueError):\n    pass\n\n\ndef show(f: object) -> None:\n    print(f)\n\n\n";
+    for (setup, more) in [
+        ("Bad.__module__ = \"app\"\n", "print(Bad.__module__)\n"),
+        ("show(run)\n", "show(consts)\n"),
+        (
+            "def outer(consts: int) -> None:\n    def inner() -> None:\n        show(consts)\n\n    inner()\n",
+            "show(consts)\n",
+        ),
+        (
+            "if consts is not None and hasattr(consts, \"MODE\"):\n    print(getattr(consts, \"MODE\"))\n",
+            "kept = [consts]\n",
+        ),
+    ] {
+        for stops in [false, true] {
+            let text = format!("{head}{setup}{}", if stops { more } else { "" });
+            let dir = tempfile::tempdir().unwrap();
+            let replay = dir.path().join("empty-replay");
+            fs::create_dir_all(&replay).unwrap();
+            let files = [pkg[0], pkg[1], pkg[2], ("main.py", text.as_str())];
+            let (code, stdout, report) = convert_python(
+                dir.path(),
+                &files,
+                &["--replay".as_ref(), replay.as_os_str()],
+            );
+            assert_eq!(code, Some(1), "{text}: {stdout}");
+            assert_eq!(
+                stdout.contains("녹화된 응답이 없습니다"),
+                !stops,
+                "{text}: {stdout}"
+            );
+            let changed = report.get("constants_changed");
+            assert_eq!(
+                changed.map(|c| c.as_array().unwrap().len()),
+                stops.then_some(1),
+                "{text}: {report}"
+            );
+        }
+    }
+}
+
+/// Issue #120: what the rules write as a constant and the program changes
+/// (a class attribute, a module constant through the module as a value or
+/// `globals()`) stops before any model call (an empty replay folder: a
+/// call would fail). A conversion that keeps the first value builds and
+/// would count as complete. The other marks of such code (`setattr()` on
+/// an instance) do not stop, and `--skeleton-only` still writes the
+/// skeleton with the mark as a note.
+#[test]
+fn constants_the_program_changes_stop_before_any_model_call() {
+    let _serial = serial();
+    let class = "class Config:\n    MODE = 1\n\n\n";
+    let main = "\n\nif __name__ == \"__main__\":\n    setup()\n    print(MODE)\n";
+    let why = "뼈대가 상수로 쓰는 값(클래스 속성, 모듈 상수)을 바꾸거나";
+    for (what, setup, line) in [
+        (
+            "a class attribute",
+            "    Config.MODE = 5",
+            "main.py:10: class attribute set outside its class body (the rules make class attributes constants): Config.MODE = 5",
+        ),
+        (
+            "an object's class",
+            "    type(Config()).MODE = 5",
+            "main.py:10: class attribute set through type(..) or __class__ (the rules make class attributes constants): type(Config()).MODE = 5",
+        ),
+        (
+            "setattr on a class",
+            "    setattr(Config, \"MODE\", 5)",
+            "main.py:10: class attribute set outside its class body (the rules make class attributes constants): setattr(Config, \"MODE\", 5)",
+        ),
+        (
+            "a module as a value",
+            "    m = consts; m.MODE = 5",
+            "main.py:10: project module used as a value (its constants could change where the rules cannot see): m = consts; m.MODE = 5",
+        ),
+        (
+            "globals()",
+            "    globals()[\"MODE\"] = 5",
+            "main.py:10: module global set through globals() (the rules make module constants constants): globals()[\"MODE\"] = 5",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let replay = dir.path().join("empty-replay");
+        fs::create_dir_all(&replay).unwrap();
+        let text = format!(
+            "import consts\n\nMODE = consts.MODE\n\n{class}def setup() -> None:\n{setup}\n{main}"
+        );
+        let (code, stdout, report) = convert_python(
+            dir.path(),
+            &[("main.py", &text), ("consts.py", "MODE = 1\n")],
+            &["--replay".as_ref(), replay.as_os_str()],
+        );
+        assert_eq!(code, Some(1), "{what}: {stdout}");
+        assert!(stdout.contains(why), "{what}: {stdout}");
+        assert!(
+            !stdout.contains("녹화된 응답이 없습니다"),
+            "{what}: {stdout}"
+        );
+        assert_eq!(report["llm"]["calls"], 0, "{what}");
+        assert_eq!(
+            report["constants_changed"],
+            serde_json::json!([line]),
+            "{what}"
+        );
+        assert!(
+            report["stopped"].as_str().unwrap().starts_with(why),
+            "{what}: {report}"
+        );
+    }
+
+    let text = format!("{class}def setup() -> None:\n    setattr(Config(), \"MODE\", 5)\n");
+    let dir = tempfile::tempdir().unwrap();
+    let replay = dir.path().join("empty-replay");
+    fs::create_dir_all(&replay).unwrap();
+    let (code, stdout, report) = convert_python(
+        dir.path(),
+        &[("main.py", &text)],
+        &["--replay".as_ref(), replay.as_os_str()],
+    );
+    assert_eq!(code, Some(1), "{stdout}");
+    assert!(stdout.contains("녹화"), "asked for a function: {stdout}");
+    assert!(report.get("constants_changed").is_none(), "{report}");
+
+    let text = format!("{class}def setup() -> None:\n    Config.MODE = 5\n");
+    let dir = tempfile::tempdir().unwrap();
+    let target = shared_target("convert-python-stops");
+    let (code, stdout, report) = convert_python(
+        dir.path(),
+        &[("main.py", &text)],
+        &[
+            "--skeleton-only".as_ref(),
+            "--target-dir".as_ref(),
+            target.as_os_str(),
+        ],
+    );
+    assert_eq!(code, Some(0), "{stdout}");
+    assert!(report.get("stopped").is_none(), "{report}");
+    assert!(
+        report["notes"]
+            .to_string()
+            .contains("class attribute set outside its class body"),
+        "{report}"
+    );
+}
+
+/// Issue #135: a string with an unpaired surrogate stops `convert` with
+/// the reason and the place, with `--skeleton-only` too (the skeleton
+/// could not hold the value): exit code 1 and no crate.
+#[test]
+fn an_unpaired_surrogate_stops_the_skeleton_too() {
+    let _serial = serial();
+    let text = "BAD = \"\\ud800\"\n\n\ndef f(x: int) -> int:\n    return x + 1\n";
+    for skeleton_only in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let replay = dir.path().join("empty-replay");
+        fs::create_dir_all(&replay).unwrap();
+        let args: Vec<&std::ffi::OsStr> = if skeleton_only {
+            vec!["--skeleton-only".as_ref()]
+        } else {
+            vec!["--replay".as_ref(), replay.as_os_str()]
+        };
+        let (code, stdout, report) = convert_python(dir.path(), &[("main.py", text)], &args);
+        assert_eq!(code, Some(1), "{stdout}");
+        let why = "짝 없는 서러게이트(U+D800~U+DFFF)가 든 문자열이나";
+        assert!(stdout.contains(why), "{stdout}");
+        assert!(
+            report["stopped"].as_str().unwrap().starts_with(why),
+            "{report}"
+        );
+        assert_eq!(
+            report["unpaired_surrogates"],
+            serde_json::json!([
+                "main.py:1: unpaired surrogate in a string (a Rust String cannot hold it): BAD = \"\\ud800\""
+            ])
+        );
+        assert_eq!(report["llm"]["calls"], 0);
+        assert!(!dir.path().join("out/src").exists(), "a crate was written");
+    }
+}
+
 /// A C program that calls a standard function the runtime does not have
 /// (`rand`) stops before any model call (an empty replay folder: a call
 /// would fail), with the call in the report; a project function named

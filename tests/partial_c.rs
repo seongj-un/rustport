@@ -469,6 +469,11 @@ fn the_c_bind_checks_pointers_and_lengths_before_the_core() {
         json!(["edge.c:never"]),
         "{report}"
     );
+    assert_eq!(
+        report["unchecked_reasons"],
+        json!({"edge.c:never": "기록된 호출이 없습니다(그 함수를 부르는 케이스를 더해 주세요)"}),
+        "{report}"
+    );
     let sum = &report["functions"]["edge.c:sum_some"];
     assert_eq!(sum["calls"], 4, "{sum}");
 }

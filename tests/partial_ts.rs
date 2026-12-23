@@ -591,6 +591,98 @@ fn the_ts_boundary_keeps_values_and_judges_each_call() {
     );
 }
 
+/// Review of PR #140, as in Python: a chosen function compared on no call
+/// fails the comparison, saying why: `size` is given only
+/// strings with a lone surrogate (they go back to the original), `far`
+/// only a class instance (not recorded). The core is still `todo!()` and
+/// every case passes. One comparable call (the case `plain`) is enough
+/// for the right core to pass.
+#[test]
+fn a_ts_function_compared_on_no_call_fails_the_comparison() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = dir.path().join("lone");
+    write(
+        &sample.join("sample.toml"),
+        "name = \"lone\"\nlang = \"ts\"\ndescription = \"test\"\n\n[original]\nrun = [\"node\", \"--disable-warning=ExperimentalWarning\", \"{src}/main.ts\"]\n\n[rust]\nbin = \"lone\"\n",
+    );
+    write(
+        &sample.join("src/calc.ts"),
+        "export interface Point {\n  x: number;\n}\n\nexport function size(s: string): number {\n  return s.length * 2;\n}\n\nexport function far(p: Point): number {\n  return p.x + 1;\n}\n",
+    );
+    write(
+        &sample.join("src/main.ts"),
+        "import { far, size } from \"./calc.ts\";\n\nclass Spot {\n  x = 3;\n}\n\nconsole.log(size(\"a\\ud800\"), far(new Spot()));\nif (process.argv.length > 2) {\n  console.log(size(\"abc\"), far({ x: 4 }));\n}\n",
+    );
+    write(&sample.join("cases/lone/case.toml"), "args = []\n");
+    let selection = dir.path().join("selection.toml");
+    write(
+        &selection,
+        "functions = [\"calc.ts:size\", \"calc.ts:far\"]\n",
+    );
+    let prepare = |out_dir: &Path| {
+        let recorded = rustport().arg("record").arg(&sample).output().unwrap();
+        for out in [recorded, convert(&sample, &selection, out_dir)] {
+            assert_eq!(
+                out.status.code(),
+                Some(0),
+                "{}{}",
+                stdout_text(&out),
+                stderr_text(&out)
+            );
+        }
+    };
+    let out_dir = dir.path().join("out");
+    prepare(&out_dir);
+    let out = compare(&sample, &out_dir);
+    assert_eq!(out.status.code(), Some(1), "{}", stdout_text(&out));
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["passed"], 1, "{report}");
+    assert_eq!(
+        report["unchecked_reasons"],
+        serde_json::json!({
+            "calc.ts:far": "모든 호출이 비교할 수 없는 것입니다: 인자나 결과를 기록할 수 없는 호출 1개",
+            "calc.ts:size": "모든 호출이 비교할 수 없는 것입니다: core가 답하지 않고 원본으로 되돌아간 호출(surrogate 1)",
+        }),
+        "{report}"
+    );
+
+    write(
+        &sample.join("cases/plain/case.toml"),
+        "args = [\"plain\"]\n",
+    );
+    let out_dir = dir.path().join("out2");
+    prepare(&out_dir);
+    let core = out_dir.join("core/src/calc.rs");
+    let skeleton = fs::read_to_string(&core).unwrap();
+    let mut filled = String::new();
+    for (i, part) in skeleton.split("todo!()").enumerate() {
+        if i > 0 {
+            filled.push_str(
+                if filled.trim_end().ends_with("fn size(s: &str) -> f64 {") {
+                    "s.encode_utf16().count() as f64 * 2.0"
+                } else {
+                    "p.x + 1.0"
+                },
+            );
+        }
+        filled.push_str(part);
+    }
+    fs::write(&core, filled).unwrap();
+    let out = compare(&sample, &out_dir);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}{}",
+        stdout_text(&out),
+        stderr_text(&out)
+    );
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["unchecked_functions"], serde_json::json!([]));
+    for id in ["calc.ts:size", "calc.ts:far"] {
+        assert_eq!(report["functions"][id]["compared"], 1, "{id}: {report}");
+    }
+}
+
 /// The map keyed by numbers crosses (`js::NumKey`, issue #94): its
 /// function is a candidate, though one call passed a string key; the many
 /// calls of `many` are checked until the hooks' limit, and say so.
