@@ -1808,6 +1808,21 @@ def literal_of(node):
     return None
 
 
+def number_of_constants(name, call):
+    """The number a call of the builtin `float` or `int` with constant
+    arguments gives (`float("-inf")`, `int("ff", 16)`), else None: such a
+    call either always fails or never does, and Python itself says which."""
+    if name not in ("float", "int") or call.keywords or len(call.args) > 2:
+        return None
+    values = [literal_of(a) for a in call.args]
+    if any(v is None for v in values):
+        return None
+    try:
+        return {"float": float, "int": int}[name](*values)
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
 def json_literal(value):
     if isinstance(value, float) and (value != value or value in (float("inf"), float("-inf"))):
         return None
@@ -2806,6 +2821,8 @@ class Extractor:
                 return {"kind": "default_dict", "key": dict(UNKNOWN), "value": dict(UNKNOWN)}
             if found and found[0] == "builtin" and found[2] in ("frozenset", "set"):
                 return {"kind": "set", "element": dict(UNKNOWN)}
+            if found and found[0] == "builtin" and number_of_constants(found[2], value) is not None:
+                return {"kind": found[2]}
         return dict(UNKNOWN)
 
     # ------------------------------------------------------------ functions
@@ -3642,6 +3659,8 @@ class Analyzer:
         func = call.func
         found = self.scope.dotted(func)
         if found and found[0] == "builtin":
+            if number_of_constants(found[2], call) is not None:
+                return None
             return RAISING_CALLS.get((None, found[2]))
         if found and found[0] == "std":
             return RAISING_CALLS.get((found[1], found[2]))

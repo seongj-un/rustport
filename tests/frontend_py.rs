@@ -3594,3 +3594,72 @@ if __name__ == "__main__":
         program.unsupported
     );
 }
+
+/// Issue #161: the program of a folder with these files.
+fn program_of(files: &[(&str, &str)]) -> Program {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir(&src).unwrap();
+    for (name, text) in files {
+        fs::write(src.join(name), text).unwrap();
+    }
+    extract_py(&src, None).unwrap_or_else(|e| panic!("{e:?}"))
+}
+
+fn class<'a>(program: &'a Program, file: &str, name: &str) -> &'a rustport::ir::Class {
+    match program.item(file, name) {
+        Some(Item::Class(c)) => c,
+        other => panic!("{file}: {name} is not a class: {other:?}"),
+    }
+}
+
+fn method<'a>(class: &'a rustport::ir::Class, name: &str) -> &'a Function {
+    let found = class.methods.iter().find(|m| m.function.name == name);
+    &found.unwrap_or_else(|| panic!("no {name}")).function
+}
+
+#[test]
+fn a_number_of_a_constant_raises_only_when_python_does() {
+    let calls = [
+        ("float(\"-inf\")", false),
+        ("float(\"nan\")", false),
+        ("float(\" 1_0.5\\n\")", false),
+        // Too big for a float is `inf`, not an error.
+        ("float(\"1e999\")", false),
+        ("float()", false),
+        ("float(-3)", false),
+        ("int(\"12\")", false),
+        ("int(\"ff\", 16)", false),
+        ("int(2.5)", false),
+        ("float(\"\")", true),
+        ("float(\"1,5\")", true),
+        ("int(\"12.5\")", true),
+        ("int(\"ff\")", true),
+        ("int(\"12\", base=8)", true),
+        ("float(text)", true),
+        ("float(\"-\" + text)", true),
+    ];
+    let mut source = String::new();
+    for (i, (call, _)) in calls.iter().enumerate() {
+        source.push_str(&format!(
+            "class C{i}:\n    def __init__(self, text: str) -> None:\n        self.best: float = {call}\n\n\n"
+        ));
+    }
+    source.push_str("LOW = float(\"-inf\")\nMASK = int(\"ff\", 16)\nBAD = float(\"x\")\n");
+    let program = program_of(&[("main.py", &source)]);
+    for (i, (call, raises)) in calls.iter().enumerate() {
+        let made = class(&program, "main.py", &format!("C{i}"));
+        let constructor = made.constructor.as_ref().unwrap();
+        assert_eq!(constructor.throws, *raises, "{call}");
+    }
+    for (name, ty) in [
+        ("LOW", Type::Float),
+        ("MASK", Type::Int),
+        ("BAD", Type::Unknown),
+    ] {
+        match program.item("main.py", name) {
+            Some(Item::Const(c)) => assert_eq!(c.ty, ty, "{name}"),
+            other => panic!("{name}: {other:?}"),
+        }
+    }
+}
