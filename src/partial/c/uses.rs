@@ -1044,12 +1044,14 @@ impl<'a> Uses<'a> {
                         self.backs.push(v);
                     }
                     // `i += n` for an `int i` and a `size_t n` may wrap
-                    // below zero; a literal, or an unsigned value added
+                    // below zero, and `i += 200` for a `signed char i`
+                    // does; a literal added to an unsigned variable or
+                    // one of `int` or wider, or an unsigned value added
                     // to an unsigned variable, does not go below.
                     let to = children.first().map_or("", |lhs| type_of(bare(lhs)));
                     let up = opcode(n) == "+="
                         && match children.get(1).map_or(Sign::Unknown, |v| sign_of(v, to)) {
-                            Sign::Literal => true,
+                            Sign::Literal => unsigned(to) || wide(to),
                             Sign::Unsigned => unsigned(to),
                             Sign::Unknown => false,
                         };

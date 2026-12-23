@@ -4020,6 +4020,11 @@ size_t typedef_zero(const char *s);
 size_t narrow_on_the_way(const char *s);
 size_t uchar_chain(const char *s);
 size_t int_add_chain(const char *s);
+size_t schar_added(const char *s);
+size_t short_added(const char *s);
+size_t schar_added_twice(const char *s);
+size_t uchar_added(const char *s);
+size_t int_added(const char *s);
 #endif
 "#;
 
@@ -4266,10 +4271,55 @@ size_t int_add_chain(const char *s)
     i += j = 1;
     return (size_t)(i + j);
 }
+
+size_t schar_added(const char *s)
+{
+    signed char i = 0;
+    i += 200;
+    while (s[i])
+        i++;
+    return (size_t)i;
+}
+
+size_t short_added(const char *s)
+{
+    short i = 0;
+    i += 40000;
+    while (s[i])
+        i++;
+    return (size_t)i;
+}
+
+size_t schar_added_twice(const char *s)
+{
+    signed char i = 100;
+    i += 100;
+    while (s[i])
+        i++;
+    return (size_t)i;
+}
+
+size_t uchar_added(const char *s)
+{
+    unsigned char i = 0;
+    i += 200;
+    while (s[i])
+        i++;
+    return i;
+}
+
+size_t int_added(const char *s)
+{
+    int i = 0;
+    i += 40000;
+    while (s[i])
+        i++;
+    return (size_t)i;
+}
 "#;
 
-/// `literal_lowered` and `call_lowered` start before their pointer
-/// whatever they are given: never called.
+/// `literal_lowered`, `call_lowered` and the `_added` ones start before
+/// their pointer, or far behind it, whatever they are given: never called.
 const SIGNS_MAIN: &str = r#"#include <stdio.h>
 #include "signs.h"
 
@@ -4285,6 +4335,8 @@ int main(void)
     printf("%zu %zu %zu %zu\n", schar_for_chain(text), short_chain(text), schar_gap_chain(text), schar_add_chain(text));
     printf("%zu %zu %zu %zu %zu %zu %zu\n", size_zero(text), unsigned_zero(text), long_five(text), typedef_zero(text), narrow_on_the_way(text),
            uchar_chain(text), int_add_chain(text));
+    if (never)
+        printf("%zu %zu %zu %zu %zu\n", schar_added(text), short_added(text), schar_added_twice(text), uchar_added(text), int_added(text));
     return 0;
 }
 "#;
@@ -4297,8 +4349,9 @@ int main(void)
 /// `int from`, an unsigned local, `off - 1`, `-1UL`, a function's
 /// result, an unsigned parameter as the caller made it), and a `signed
 /// char` or `short` index comes round below zero. A literal through a
-/// chain counts for an unsigned index or one of `int` or wider. Main
-/// keeps every function of the first list in C for its index.
+/// chain counts for an unsigned index or one of `int` or wider, and so
+/// does one added to the index (`signed char i = 0; i += 200;` starts at
+/// -56: the second security review of PR #127).
 #[test]
 fn a_c_start_that_only_looks_nonnegative_brings_nothing_back() {
     let dir = tempfile::tempdir().unwrap();
@@ -4333,6 +4386,9 @@ fn a_c_start_that_only_looks_nonnegative_brings_nothing_back() {
             ("short_chain", "char 포인터"),
             ("schar_gap_chain", "char 포인터"),
             ("schar_add_chain", "char 포인터"),
+            ("schar_added", "char 포인터"),
+            ("short_added", "char 포인터"),
+            ("schar_added_twice", "char 포인터"),
         ],
         &[
             "size_zero",
@@ -4342,6 +4398,8 @@ fn a_c_start_that_only_looks_nonnegative_brings_nothing_back() {
             "narrow_on_the_way",
             "uchar_chain",
             "int_add_chain",
+            "uchar_added",
+            "int_added",
         ],
     );
     assert!(
