@@ -1641,6 +1641,18 @@ class Program:
             cache[rel] = tables
         return cache[rel]
 
+    def free_in(self, rel, block, name):
+        """Whether `name` in function or class `block` is an enclosing
+        function's (symtable): it is read or, declared `nonlocal`, bound
+        there."""
+        kind = "class" if isinstance(block, ast.ClassDef) else "function"
+        label = "lambda" if isinstance(block, ast.Lambda) else block.name
+        found = self.scope_index(rel).get((kind, block.lineno, label), [])
+        try:
+            return len(found) == 1 and found[0].lookup(name).is_free()
+        except KeyError:
+            return False
+
     def bound_here_at(self, rel, node, name):
         """Whether `name` at `node` is a name the innermost function,
         lambda or class around it binds itself, as a parameter or a local
@@ -2387,52 +2399,45 @@ class Extractor:
                 return ".".join(base + ([name] if name else []))
             return name or ""
 
-        classes = {
-            rel: {n.name for n in program.trees[rel].body if isinstance(n, ast.ClassDef)}
-            for rel in program.files
-        }
-        class_cache = {}
-        imported_names = {}
-
-        def imports_of(file):
-            """Module `file`'s top-level `from m import a as b`: b -> (m,
-            level, a), the last import of each name. Built once per file:
-            scanning the top level once per name looked up made a package
-            re-exporting n names cost n² (issue #86)."""
-            found = imported_names.get(file)
-            if found is None:
-                found = imported_names[file] = {}
-                for node in program.trees[file].body:
-                    if isinstance(node, ast.ImportFrom):
-                        for a in node.names:
-                            if a.name != "*":
-                                found[a.asname or a.name] = (node.module, node.level, a.name)
-            return found
-
-        def class_in(file, name, depth=0):
-            """(file, class) when module `file`'s top-level `name` is a
-            project class it defines or imports (re-exports followed)."""
-            key = (file, name)
-            if key in class_cache:
-                return class_cache[key]
-            class_cache[key] = None
-            if name in classes.get(file, ()):
-                class_cache[key] = (file, name)
-            elif depth < 8:
-                imported = imports_of(file).get(name)
-                if imported is not None:
-                    module, level, original = imported
-                    source = program.resolve_module(module, file, level)
-                    if source:
-                        class_cache[key] = class_in(source, original, depth + 1)
-            return class_cache[key]
+        # The top-level names, (file, name), that are a class: a project
+        # class's own, one a module imports (re-exports followed, the last
+        # import of a name) and, since issue #120, one it assigns such a
+        # name or an object's class (`kind = Config`, `kind = type(shop)`).
+        # Each statement is read once and each name followed once, so n
+        # names cost n (scanning a module per name looked up cost n²,
+        # issue #86).
+        classes = {rel: set() for rel in program.files}
+        pending, given = [], {}
+        for rel in program.files:
+            imported = {}
+            for node in program.trees[rel].body:
+                if isinstance(node, ast.ClassDef):
+                    classes[rel].add(node.name)
+                    pending.append((rel, node.name))
+                elif isinstance(node, ast.ImportFrom):
+                    source = program.resolve_module(node.module, rel, node.level)
+                    imported.update({a.asname or a.name: (source, a.name) for a in node.names if a.name != "*"})
+                elif isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
+                    for target in node.targets if isinstance(node, ast.Assign) else [node.target]:
+                        if isinstance(target, ast.Name) and objects_class(node.value):
+                            pending.append((rel, target.id))
+                        elif isinstance(target, ast.Name) and isinstance(node.value, ast.Name):
+                            given.setdefault((rel, node.value.id), []).append((rel, target.id))
+            for name, original in imported.items():
+                given.setdefault(original, []).append((rel, name))
+        class_names = set()
+        while pending:
+            key = pending.pop()
+            if key not in class_names:
+                class_names.add(key)
+                pending.extend(given.get(key, ()))
 
         found = []
         for rel in program.files:
             tree = program.trees[rel]
             bound = {}
             # Names of project classes in this file: its own, and imported.
-            class_bound = {name: (rel, name) for name in classes[rel]}
+            class_bound = set(classes[rel])
             for node in ast.walk(tree):
                 if isinstance(node, ast.Import):
                     for a in node.names:
@@ -2457,8 +2462,8 @@ class Extractor:
                             bound[a.asname or a.name] = module_name_of(sub)
                         elif real(dotted_of(spec, rel, node.level)) in by_module:
                             bound[a.asname or a.name] = real(dotted_of(spec, rel, node.level))
-                        elif source and class_in(source, a.name):
-                            class_bound[a.asname or a.name] = class_in(source, a.name)
+                        elif (source, a.name) in class_names:
+                            class_bound.add(a.asname or a.name)
             # A store to an object's class, whichever it is (issue #86):
             # `type(self).count += 1`, `obj.__class__.MODE = 3`. In any
             # file, also one that names no project class. A name given an
@@ -2500,20 +2505,25 @@ class Extractor:
             for node in ast.walk(tree):
                 if isinstance(node, ast.Attribute):
                     bases.add(id(node.value))
+
             def name_key(node):
                 """(the function, lambda or class whose binding name node
                 `node` is, or None for the module's, its name). An
                 assignment target binds in the block around it unless the
-                name is global there; a read is the block's binding when
-                `bound_here_at` says so."""
-                inner = None
-                for each, _, _ in program.around(rel, node):
-                    if isinstance(each, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)):
-                        inner = each
-                if inner is None:
+                name is global there, or `nonlocal`: then in the enclosing
+                function that has it (issue #120). A read is the block's
+                binding when `bound_here_at` says so."""
+                blocks = [each for each, _, _ in program.around(rel, node)
+                          if isinstance(each, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef))]
+                if not blocks:
                     return None, node.id
+                inner = blocks[-1]
                 if isinstance(node.ctx, ast.Store):
                     here = not program.global_at(rel, node, node.id)
+                    if program.free_in(rel, inner, node.id):
+                        # A class body's names are not seen from inside.
+                        inner = next((each for each in reversed(blocks[:-1]) if not isinstance(each, ast.ClassDef)
+                                      and not program.free_in(rel, each, node.id)), inner)
                 else:
                     here = program.bound_here_at(rel, node, node.id)
                 return (id(inner) if here else None), node.id
@@ -2560,7 +2570,7 @@ class Extractor:
                 for part in parts:
                     name = real(f"{name}.{part}")
                 file = by_module.get(name)
-                return bool(file) and class_in(file, target.attr) is not None
+                return (file, target.attr) in class_names
 
             # The aliases: names assigned a class directly, then the names
             # assigned one of those (`b = a`), followed once each in any

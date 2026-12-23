@@ -1192,6 +1192,146 @@ fn object_class_alias_lookups_cost_their_number() {
     }
 }
 
+/// The class attribute marks of the project in `dir`: (file, line).
+fn class_attribute_marks(dir: &Path) -> Vec<(String, u32)> {
+    let program = extract_py(dir, None).unwrap_or_else(|e| panic!("{e:?}"));
+    let mut marks: Vec<(String, u32)> = program
+        .unsupported
+        .iter()
+        .filter(|u| u.construct.starts_with("class attribute set"))
+        .map(|u| (u.file.clone(), u.line))
+        .collect();
+    marks.sort_unstable();
+    marks
+}
+
+/// Issue #120: a class assigned to a `nonlocal` name is the enclosing
+/// function's, so a store through it there or in a sibling function is a
+/// class attribute store. The nearest function that has the name counts:
+/// not the module's name, nor a local of another function (`apart`).
+#[test]
+fn class_attribute_stores_through_a_nonlocal_name_stop() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.py"),
+        r#"def outer(shop):
+    k = None
+
+    def pick():
+        nonlocal k
+        k = type(shop)
+
+    def bump():
+        k.count = 1
+
+    pick()
+    bump()
+    k.count = 2
+
+
+def deep(shop):
+    k = None
+
+    def middle():
+        def pick():
+            nonlocal k
+            k = shop.__class__
+
+        pick()
+
+    middle()
+    k.count = 3
+
+
+def apart(shop):
+    k = shop
+
+    def pick():
+        k = type(shop)
+        return k
+
+    pick()
+    k.count = 4
+
+
+kind = None
+
+
+def nearer(shop):
+    kind = shop
+
+    def pick():
+        nonlocal kind
+        kind = type(shop)
+
+    pick()
+
+
+def module_wide():
+    kind.count = 5
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        class_attribute_marks(dir.path()),
+        [
+            ("main.py".to_string(), 9),
+            ("main.py".to_string(), 13),
+            ("main.py".to_string(), 27),
+        ]
+    );
+}
+
+/// Issue #120: a module's top-level name given a class (`kind =
+/// type(SHOP)`, `again = other`, `other = Config`) is a class where
+/// another module imports it, also re-exported, or reaches it through the
+/// module (`shop.kind.count = ..`). A name given an instance is not.
+#[test]
+fn class_attribute_stores_through_an_imported_alias_stop() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("shop.py"),
+        "class Shop:\n    count = 0\n\n\nclass Config:\n    MODE = 1\n\n\nSHOP = Shop()\nkind = type(SHOP)\nother = Config\nagain = other\nmade = Config()\nlate = made\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("hub.py"),
+        "from shop import kind as shared\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("main.py"),
+        r#"import hub
+import shop
+from hub import shared
+from shop import again, kind, made
+
+
+def names():
+    kind.count = 1
+    again.MODE = 2
+    shared.count = 3
+    made.MODE = 4
+
+
+def chains():
+    shop.kind.count = 5
+    shop.again.MODE = 6
+    hub.shared.count = 7
+    shop.late.MODE = 8
+"#,
+    )
+    .unwrap();
+    let lines: Vec<u32> = class_attribute_marks(dir.path())
+        .into_iter()
+        .map(|(file, line)| {
+            assert_eq!(file, "main.py");
+            line
+        })
+        .collect();
+    assert_eq!(lines, [8, 9, 10, 15, 16, 17]);
+}
+
 /// Issue #120: `setattr` and `delattr` on a class are the store they
 /// stand for, in a function or at the top of a module, and so are writes
 /// through `globals()` for a module constant. `setattr` on an instance and
