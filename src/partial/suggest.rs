@@ -1633,8 +1633,8 @@ pub fn read_python(
     let input = convert::read_input_with(project, lang, stdout_is_json)?;
     if input.program.lang != "python" {
         return Err(Error::usage(format!(
-            "부분 변환은 아직 Python만 받습니다(5A-py; TypeScript와 C는 다음 단계): {}",
-            input.program.lang
+            "Python 프로젝트가 아닙니다: {}",
+            escape_controls(&input.program.lang)
         )));
     }
     let facts = read_facts(&project.join("src"))?;

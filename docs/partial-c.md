@@ -115,7 +115,7 @@ reference core의 결과(이 서버): suggest 상위 3은 `pack_block`, `rle_enc
 ## 한계
 
 - `[original] build`는 링크까지 하는 `cc`·`gcc`·`clang[-N]` 한 번이어야 합니다. 뒤에 프로파일러·연결 파일과 `librustport_bind.a`, 시스템 라이브러리를 더해야 하므로 `make`나 셸 스크립트는 받지 않습니다.
-- x86_64 Linux의 ABI만 계산합니다(구조체 배치, `char`의 부호, `long`의 폭). 다른 대상이면 `_Static_assert`가 컴파일 단계에서 멈춥니다.
+- x86_64 Linux의 ABI만 계산합니다(구조체 배치, `char`의 부호, `long`의 폭). 구조체의 크기, 정렬, 필드 위치나 `char`의 부호가 이와 다른 빌드는 `_Static_assert`가 컴파일 단계에서 멈춥니다. `char`의 부호는 rustport가 `-fsigned-char`로 맞추므로, 연결된 복사본을 aarch64에서 직접 빌드할 때도 이 플래그를 주어야 합니다.
 - 입력으로 들어온 내용을 읽고 고치는 버퍼(in-out, 예: 제자리 정렬)는 core가 `MaybeUninit`이라 읽을 수 없어 옮길 수 없습니다. suggest가 `inout`으로 뺍니다. 프로젝트 함수에 쓰는 포인터를 넘겨 그 함수가 읽게 하는 모양은 빼지 않습니다. 자기가 먼저 쓴 것을 다시 읽는 함수(`unpack_block`이 `rle_decode`로 쓴 `dst`를 `adler32`로 읽음)와 구별할 수 없어서입니다. 호출한 쪽이 넣어 둔 값을 그렇게 읽으면 core를 unsafe 없이 쓸 수 없거나 대조 빌드에서 "다름"으로 드러납니다.
 - 포인터를 돌려주는 함수, 포인터의 포인터, 함수 포인터, union, enum, `T *`로 닿는 구조체 배열은 넘기지 않습니다.
 - 원본이 `atexit` 없이 끝나는 프로그램은 기록이 없어 실패합니다.
