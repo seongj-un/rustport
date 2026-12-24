@@ -3309,6 +3309,59 @@ fn an_imported_value_takes_another_name_where_its_own_is_taken() {
     );
 }
 
+/// Issue #156: the first value of an error's `name` is the field's, also of
+/// a class it extends (`name = "NotFound"` became `"Error"`).
+#[test]
+fn error_classes_have_the_names_they_set() {
+    let error = |name: &str, chain: &[&str], init: Option<&str>| {
+        let mut class = ir_class(name, 1, vec![]);
+        class["error_chain"] = chain.into();
+        if let [_, parent, _, ..] = chain {
+            class["extends"] = ir_named("e.ts", parent);
+        }
+        if let Some(init) = init {
+            let mut field = ir_field("name", serde_json::json!({"kind": "string"}));
+            field["is_static"] = false.into();
+            field["private"] = false.into();
+            field["initializer"] = init.into();
+            class["fields"] = serde_json::json!([field]);
+        }
+        class
+    };
+    let program = ir_program(
+        "typescript",
+        "e.ts",
+        vec![
+            error("Lost", &["Lost", "Error"], Some("\"Lost\"")),
+            error("Gone", &["Gone", "Lost", "Error"], None),
+            error("Late", &["Late", "Error"], Some("makeName()")),
+            error("Plain", &["Plain", "Error"], None),
+        ],
+    );
+    let s = generate(&program, "demo");
+    let body = |owner: &str| {
+        let id = format!("e::{owner}::new");
+        let slot = s.slots.iter().find(|slot| slot.id == id).unwrap();
+        slot.rule_body.clone()
+    };
+    let written = |owner: &str, name: &str| {
+        Some(format!(
+            "{{\n    {owner} {{\n        name: \"{name}\".to_string(),\n        message: message.to_string(),\n    }}\n}}"
+        ))
+    };
+    // A field the class declares comes after `message`, as in JavaScript.
+    assert_eq!(
+        body("Lost").as_deref(),
+        Some(
+            "{\n    Lost {\n        message: message.to_string(),\n        name: \"Lost\".to_string(),\n    }\n}"
+        )
+    );
+    assert_eq!(body("Gone"), written("Gone", "Lost"));
+    assert_eq!(body("Plain"), written("Plain", "Error"));
+    // Not a value the rules can write: the model does.
+    assert_eq!(body("Late"), None);
+}
+
 /// Review of PR #122: an alias that names itself, straight or through
 /// other aliases (Python: `A: TypeAlias = "A"`), has no type at its end.
 /// The rules followed it until the stack ran out; now each alias on the

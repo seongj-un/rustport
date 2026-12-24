@@ -1664,11 +1664,12 @@ impl Gen<'_> {
             let value = if base.is_some() && i == 0 {
                 // The runtime object it extends, made by the caller.
                 Some(rust_name.clone())
-            } else if error && *builtin {
-                if rust_name == "name" {
-                    Some("\"Error\".to_string()".to_string())
-                } else {
-                    Some("message.to_string()".to_string())
+            } else if error && *builtin && (self.python || init.is_none()) {
+                // `name = "NotFound"` of a class it extends is its name too.
+                match (rust_name.as_str(), inherited_name(self.program, class)) {
+                    ("name", Some(init)) => rule_initializer(ty, Some(init)),
+                    ("name", None) => Some("\"Error\".to_string()".to_string()),
+                    _ => Some("message.to_string()".to_string()),
                 }
             } else if self.python {
                 rule_initializer_py(ty, init.as_deref())
@@ -2097,6 +2098,30 @@ impl Gen<'_> {
         code.push_str("/// `str(exc)`.\nimpl std::fmt::Display for Exception {\n    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {\n        f.write_str(&self.message())\n    }\n}\n");
         code
     }
+}
+
+/// The first value of `name` in the nearest class `class` extends that gives
+/// it one.
+fn inherited_name<'p>(program: &'p Program, class: &'p ir::Class) -> Option<&'p str> {
+    let mut class = class;
+    // A class cannot extend itself; the count ends a broken input.
+    for _ in 0..class.error_chain.len() {
+        let Some(Type::Named { name, file, .. }) = &class.extends else {
+            return None;
+        };
+        let Some(Item::Class(parent)) = program.item(file, name) else {
+            return None;
+        };
+        let field = parent
+            .fields
+            .iter()
+            .find(|f| f.name == "name" && !f.is_static);
+        if let Some(init) = field.and_then(|f| f.initializer.as_deref()) {
+            return Some(init);
+        }
+        class = parent;
+    }
+    None
 }
 
 /// Whether `ty` is a project class (not an error class), maybe with
