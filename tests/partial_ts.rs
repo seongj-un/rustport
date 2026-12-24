@@ -1038,6 +1038,56 @@ fn ts_names_that_are_rust_keywords_cross_the_boundary() {
     assert_eq!((&f["calls"], &f["same"]), (&1.into(), &1.into()), "{f}");
 }
 
+/// Issue #169: fields, a function and a parameter whose names the core
+/// check refuses wherever they stand (`include`, `unsafe`), names that
+/// differ only in case and one outside ASCII, which the check of the plan
+/// refused: each stopped the conversion. The rules write other Rust names,
+/// and the values cross under the source's.
+#[test]
+fn ts_names_the_checks_refuse_cross_the_boundary() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = dir.path().join("words");
+    write(
+        &sample.join("sample.toml"),
+        "name = \"words\"\nlang = \"ts\"\ndescription = \"names the checks refuse\"\n\n[original]\nrun = [\"node\", \"--disable-warning=ExperimentalWarning\", \"{src}/main.ts\"]\n\n[rust]\nbin = \"words\"\n",
+    );
+    write(&sample.join("cases/basic/case.toml"), "args = []\n");
+    write(&sample.join("src/package.json"), "{\"type\": \"module\"}\n");
+    write(
+        &sample.join("src/rules.ts"),
+        "export interface Rule {\n  include: string;\n  unsafe: boolean;\n  이름: string;\n  type: number;\n  Type: number;\n  type2: number;\n}\n\nexport function include(rule: Rule, unsafe: number): Rule {\n  return { include: rule.include + \"!\", unsafe: !rule.unsafe, 이름: rule.이름 + rule.include, type: rule.Type, Type: rule.type2, type2: rule.type + unsafe };\n}\n",
+    );
+    write(
+        &sample.join("src/main.ts"),
+        "import { include } from \"./rules.ts\";\n\nconst out = include({ include: \"a\", unsafe: false, 이름: \"나\", type: 1, Type: 2, type2: 3 }, 4);\nprocess.stdout.write(`${JSON.stringify(out)}\\n`);\n",
+    );
+    let out = rustport().arg("record").arg(&sample).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    let plan = dir.path().join("plan.toml");
+    write(&plan, "functions = [\"rules.ts:include\"]\n");
+    let out_dir = dir.path().join("out");
+    let out = convert(&sample, &plan, &out_dir);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    let core = out_dir.join("core/src/rules.rs");
+    let skeleton = fs::read_to_string(&core).unwrap();
+    assert!(
+        skeleton.contains("pub fn include_(rule: &Rule, unsafe_: f64) -> Rule"),
+        "{skeleton}"
+    );
+    assert_eq!(skeleton.matches("todo!()").count(), 1, "{skeleton}");
+    let body = "Rule {\n        include_: format!(\"{}!\", rule.include_),\n        unsafe_: !rule.unsafe_,\n        uc774_ub984: format!(\"{}{}\", rule.uc774_ub984, rule.include_),\n        r#type: rule.type2,\n        type2: rule.type22,\n        type22: rule.r#type + unsafe_,\n    }";
+    write(&core, &skeleton.replace("todo!()", body));
+    let report = run_json(&compare(&sample, &out_dir), "compare --partial include");
+    assert_eq!(report["passed"], 1, "{report}");
+    assert_eq!(
+        report["fallback_reasons"],
+        serde_json::json!({}),
+        "{report}"
+    );
+    let f = &report["functions"]["rules.ts:include"];
+    assert_eq!((&f["calls"], &f["same"]), (&1.into(), &1.into()), "{f}");
+}
+
 /// tsc 6, bundled with the frontend.
 fn tsc() -> PathBuf {
     repo().join("frontends/ts/node_modules/typescript/bin/tsc")
@@ -1566,6 +1616,35 @@ export function hidden(cur: number): object { return { cur }; }
         }
     }
     assert_eq!(uses("hidden"), [""; 7]);
+}
+
+/// Review of PR #167: a type of the same name, before the import or after
+/// it, does not hide that a function reads a file.
+#[test]
+fn ts_facts_read_an_import_next_to_a_type_of_its_name() {
+    for text in [
+        "type readFileSync = string;\nimport { readFileSync } from \"node:fs\";\n",
+        "import { readFileSync } from \"node:fs\";\ntype readFileSync = string;\n",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        write(&src.join("package.json"), "{\"type\": \"module\"}\n");
+        let load =
+            "export function load(p: string): string { return readFileSync(p, \"utf8\"); }\n";
+        write(&src.join("lib.ts"), &format!("{text}{load}"));
+        let facts = rustport::partial::ts::read_facts(&src).unwrap_or_else(|e| panic!("{e:?}"));
+        let external: Vec<(&str, &[String])> = facts
+            .facts
+            .functions
+            .iter()
+            .map(|f| (f.id.as_str(), f.external.as_slice()))
+            .collect();
+        assert_eq!(
+            external,
+            [("lib.ts:load", &["fs".to_string()][..])],
+            "{text}"
+        );
+    }
 }
 
 /// What a table holds changes with it: a function reading `API.cache`
