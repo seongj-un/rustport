@@ -124,6 +124,93 @@ fn c_prompts_hold_the_rules_the_runtime_and_the_source() {
     assert!(!text.contains(HEADER));
 }
 
+/// Issue #184: the runtime functions added after the first recordings are
+/// described only to a program that calls the C function they are for; the
+/// prompts of every other program stay as they were (`tests/replay` finds
+/// its answers by them).
+#[test]
+fn runtime_functions_on_use_are_described_only_to_programs_that_call_them() {
+    let outline = |calls: &[&str]| {
+        let program = extract_c(
+            &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("samples/c/wordstat/src"),
+            None,
+        );
+        let mut program = program.unwrap();
+        assert!(program.library_calls.is_empty());
+        program.library_calls = calls.iter().map(|c| c.to_string()).collect();
+        prompt::runtime_outline_c(&skeleton::generate(&program, "wordstat"))
+    };
+    let shown = |text: &str, name: &str| {
+        ["pub fn NAME(", "pub enum NAME<", "pub const NAME:"]
+            .iter()
+            .any(|item| text.contains(&item.replace("NAME", name)))
+    };
+    let before = outline(&[]);
+    assert!(shown(&before, "getc") && shown(&before, "strtol"));
+    for (item, functions) in skeleton::RUNTIME_C_ON_USE {
+        assert!(!shown(&before, item), "{item}");
+        for function in *functions {
+            let text = outline(&[function]);
+            assert!(shown(&text, item), "{function}: {item}\n{text}");
+        }
+    }
+    assert!(!before.contains("crate::c::stdin"), "{before}");
+    let text = outline(&["getline"]);
+    assert!(text.contains("getline(") && !shown(&text, "In") && !shown(&text, "scanf"));
+    let text = outline(&["scanf", "sscanf"]);
+    assert!(shown(&text, "In") && !shown(&text, "fscanf") && !shown(&text, "getline"));
+    // Nothing but the new items differs: without them the text is the same.
+    let kept: Vec<&str> = before.lines().collect();
+    let all = outline(&["sscanf"]);
+    let mut rest = kept.iter();
+    let mut next = rest.next();
+    for line in all.lines() {
+        if next == Some(&line) {
+            next = rest.next();
+        }
+    }
+    assert_eq!(next, None, "a line of the old outline is missing");
+}
+
+/// C leaves the order of a call's arguments open, and Rust's is not that of
+/// gcc on x86-64: a prompt says so where the program calls `rand` or a
+/// reading function of issue #184, and no other prompt changes.
+#[test]
+fn the_order_of_a_calls_arguments_is_told_to_programs_with_rand_or_reads() {
+    let outline = |calls: &[&str]| {
+        let mut program = extract_c(
+            &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("samples/c/wordstat/src"),
+            None,
+        )
+        .unwrap();
+        program.library_calls = calls.iter().map(|c| c.to_string()).collect();
+        let text = prompt::runtime_outline_c(&skeleton::generate(&program, "wordstat"));
+        let words: Vec<&str> = text.split_whitespace().filter(|w| *w != "///").collect();
+        words.join(" ")
+    };
+    for (calls, sentence) in [
+        (
+            &["rand", "srand"][..],
+            "gcc on x86-64 computes the last argument first, gcc on AArch64 and clang the first one, \
+             as Rust does. Take the values into locals before the call",
+        ),
+        (
+            &["scanf", "fscanf", "getline"],
+            "gcc on x86-64 does the last argument first, gcc on AArch64 and clang the first one, \
+             as Rust does. Do them before the call, into locals",
+        ),
+    ] {
+        for call in calls {
+            let text = outline(&[call]);
+            assert_eq!(text.matches(sentence).count(), 1, "{call}: {text}");
+        }
+    }
+    for calls in [&[][..], &["sscanf", "strtoul", "atof"]] {
+        let text = outline(calls);
+        assert!(!text.contains("last argument"), "{calls:?}: {text}");
+    }
+}
+
 /// stdout is buffered by the runtime as glibc does, so output past it
 /// (a printing macro, std::io's streams) would interleave with stderr
 /// otherwise than the original; std::process and std::fs are refused as
