@@ -1823,6 +1823,10 @@ class Bag extends Base {{
   odd(n: number): this {{ return n === 0 ? this : this.even(n - 1); }}
   maybe(n: number) {{ return n > 0 ? this : n < 0 ? null : undefined; }}
   each(): this {{ this.xs.forEach((n) => {{ return n; }}); return this; }}
+  over(n: number): this;
+  over(n: string): this;
+  over(n: number | string): this {{ this.xs.push(Number(n)); return this; }}
+  both(n: number): this {{ return this.over(n).over(\"1\"); }}
 {steps}  step60(c: boolean): this {{ return c ? this : this.step0(!c); }}
   // Another object, or one that may be.
   fresh(): this {{ return new Bag() as this; }}
@@ -1848,7 +1852,7 @@ console.log(new Bag().add(1).size());
     assert_eq!(
         own,
         [
-            "add", "addAll", "twice", "above", "even", "odd", "maybe", "each"
+            "add", "addAll", "twice", "above", "even", "odd", "maybe", "each", "over", "both"
         ]
     );
     let steps = class_of(&program, "Bag").methods.iter();
@@ -2191,6 +2195,15 @@ function drain(q: { id: number }[]) { while (q.length > 0) q.pop(); }
         (
             "class Box { rows: number[] = []; get items() { return this.rows; } }\nfunction add(b: Box) {\n  const { items } = b;\n  items.push(1);\n}\nadd(new Box());\n".to_string(),
             vec![(4, "items".to_string(), vec![], true)],
+        ),
+        // What the first of two gave is a copy too, but not a new object.
+        (
+            "class Row { n = 0; }\nclass Table { rows = [new Row()]; first() { return this.rows[0]!; } }\nconst table = new Table();\nconst it = () => table;\nconst made = () => new Table();\nit().first().n = 1;\nmade().first().n = 2;\n".to_string(),
+            vec![
+                (6, "first".to_string(), vec![], true),
+                (6, "it".to_string(), vec!["table".to_string()], false),
+                (7, "first".to_string(), vec![], true),
+            ],
         ),
         // The project has only the type of `make`, which may give a new one.
         (

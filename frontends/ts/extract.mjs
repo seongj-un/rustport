@@ -1424,8 +1424,8 @@ function scanUnit(body, params, unit) {
     effects: false, reads: new Set(), given: false,
     // What its `return` statements give, as `value` has it.
     gives: [],
-    // Where it changes, passes or calls a method on what a function gave it
-    // (`from`): `inside` for a member or an element of that.
+    // Where (`at`) it changes, passes or calls a method on what a function
+    // gave it (`v`, as `value` has it).
     givenUses: [],
     // The project classes it names, the static methods it calls on a class
     // below their own, and the static fields it may give such a class.
@@ -1450,7 +1450,8 @@ function scanUnit(body, params, unit) {
   // a member or an element of what it gave, and `free` what `who` lost or
   // never had (`queue.shift()`). `unsure`: a method of which the project has
   // only the type (`driver.open()`) gave it, maybe anew; `loose`: `from` was
-  // called on such a value. `undefined` for anything else.
+  // called on such a value; `before`: the given value `from` was called on
+  // (`theBank().get(id)`). `undefined` for anything else.
   const either = (a, b) => (a?.inner || !b?.inner ? a ?? b : { ...(a ?? b), inner: true });
   const value = (e) => {
     if (unchangeable(checker.getTypeAtLocation(e))) return undefined;
@@ -1515,6 +1516,7 @@ function scanUnit(body, params, unit) {
   const element = (v) => v && { ...v, copy: false, inner: true, deep: true };
   const given = (v, from) => ({
     who: from, copy: false, ...v, from, deep: false, free: false, unsure: false, loose: v?.unsure || v?.loose,
+    before: v?.from !== undefined && !v.unsure ? v : undefined,
   });
   // Whom a change of `v` is told of.
   const owners = (v) => new Set(v.from === undefined ? [v.who] : [v.who, v.from]);
@@ -1536,7 +1538,7 @@ function scanUnit(body, params, unit) {
   // The node being read, for where a use of a given value is.
   let at;
   const usesGiven = (v, how) => {
-    if (v.from !== undefined && !v.unsure) facts.givenUses.push({ from: v.from, inside: v.deep, at, ...how });
+    if (v.from !== undefined && !v.unsure) facts.givenUses.push({ v, at, ...how });
   };
   // `v` is changed in place (not when it is a new array of elements).
   const changed = (v) => {
@@ -3250,15 +3252,19 @@ function lostOf(decl, handedOut, inside) {
 function copyChanges() {
   const surely = handOuts(true);
   const found = new Map();
-  for (const { from, inside, at, callee, index } of allFacts.flatMap((facts) => facts.givenUses)) {
+  for (const { v, at, callee, index } of allFacts.flatMap((facts) => facts.givenUses)) {
     if (callee !== undefined && !(index === undefined ? units.get(callee).method?.mutates_this : changesArgument(callee, index))) continue;
-    const { values, self } = lostOf(from, surely, inside);
-    if (values.length === 0 && !self) continue;
-    const change = {
-      file: relOf(at.getSourceFile()), line: spanOf(at).line, from: units.get(from).fn.name,
-      values: values.map((value) => ({ file: relOf(value.getSourceFile()), name: constItems.get(value).name })), of_object: self,
-    };
-    found.set(JSON.stringify(change), change);
+    // `theBank().get(id).pay(5)`: what `theBank` gave is a copy too.
+    for (let given = v, whole = true; given !== undefined && whole; given = given.before) {
+      const { values, self } = lostOf(given.from, surely, given !== v || v.deep);
+      whole = self;
+      if (values.length === 0 && !self) continue;
+      const change = {
+        file: relOf(at.getSourceFile()), line: spanOf(at).line, from: units.get(given.from).fn.name,
+        values: values.map((value) => ({ file: relOf(value.getSourceFile()), name: constItems.get(value).name })), of_object: self,
+      };
+      found.set(JSON.stringify(change), change);
+    }
   }
   return [...found.values()].sort((a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : a.line - b.line));
 }

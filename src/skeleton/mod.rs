@@ -1071,7 +1071,10 @@ impl Gen<'_> {
     }
 
     /// What the prompt says where the code at `span` of `file` changes
-    /// what a function gave it, a copy in Rust (issue #156).
+    /// what a function gave it, a copy in Rust (issue #156). The code can
+    /// reach what it names from any module: the thread-locals and all
+    /// fields are `pub`, `#name` ones too, and the frontend counts such a
+    /// change as one of the object, so the code has it as `&mut`.
     fn copy_hints(&self, file: &str, span: &ir::Span) -> Vec<String> {
         // One sentence for all the changes of what one function gives.
         let mut found: Vec<(&ir::CopyChange, Vec<String>)> = Vec::new();
