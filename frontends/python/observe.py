@@ -146,6 +146,10 @@ class Recorder:
             return
         self.instances[key] = seen + 1
         attrs = getattr(value, "__dict__", None)
+        names = getattr(cls, "_fields", None)
+        if isinstance(value, tuple) and isinstance(names, tuple) and len(names) == len(value):
+            # A named tuple: its fields are its elements.
+            attrs = dict(zip(names, tuple.__iter__(value)))
         if not isinstance(attrs, dict):
             return
         source = self.source(rel)
