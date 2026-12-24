@@ -490,8 +490,9 @@ declare const lines: string[];
 /// Issue #224: a struct shows its fields in the order they are written in it,
 /// a JavaScript object its keys in the order they were put in. The fields of
 /// `Todo` in one module per rule, and the note: `3 4` are the lines of two
-/// places that do not agree (`2`: both in one), `k 2` a key that tells the members of a union
-/// apart and the line that puts it in later.
+/// places that do not agree or of a literal and a value whose keys nothing
+/// shows (`2`: both in one, or no literal), `k 2` a key that tells the members
+/// of a union apart and the line that puts it in later.
 #[test]
 fn fields_stand_in_the_order_the_program_makes_the_object() {
     const HEAD: &str = "
@@ -655,7 +656,7 @@ declare const title: string; declare const next: number;
         (
             "function_of_another",
             DECLARED,
-            "5 4",
+            "5 3",
             "interface Same { id: number; title: string; done: boolean } const make = (): Same => ({ id: next, title, done: false });\nconst show = (f: () => Todo) => console.log(f()); show(make);\nconst t: Todo = { title, id: next, done: false }; console.log(t);",
         ),
         (
@@ -667,7 +668,7 @@ declare const title: string; declare const next: number;
         (
             "function_of_readonly",
             DECLARED,
-            "5 4",
+            "5 3",
             "const make = (): Readonly<Todo> => ({ id: next, title, done: false });\nconst show = (f: () => Todo) => console.log(f()); show(make);\nconst t: Todo = { title, id: next, done: false }; console.log(t);",
         ),
         (
@@ -679,13 +680,13 @@ declare const title: string; declare const next: number;
         (
             "callback_parameter",
             DECLARED,
-            "5 4",
+            "5 3",
             "interface Same { id: number; title: string; done: boolean } const all: Same[] = [{ id: next, title, done: false }]; const show = (t: Todo) => console.log(t);\nall.forEach(show);\nconst t: Todo = { title, id: next, done: false }; console.log(t);",
         ),
         (
             "class_of_another",
             DECLARED,
-            "5 4",
+            "5 3",
             "interface Same { id: number; title: string; done: boolean } interface Has { get(): Todo } const show = (h: Has) => console.log(h.get()); class Made { get(): Same { return { id: next, title, done: false }; } }\nshow(new Made());\nconst t: Todo = { title, id: next, done: false }; console.log(t);",
         ),
         (
@@ -703,7 +704,7 @@ declare const title: string; declare const next: number;
         (
             "set_of_another",
             DECLARED,
-            "5 4",
+            "5 3",
             "interface Same { id: number; title: string; done: boolean } const show = (s: ReadonlySet<Todo>) => console.log([...s]); const all = new Set<Same>([{ id: next, title, done: false }]);\nshow(all);\nconst t: Todo = { title, id: next, done: false }; console.log(t);",
         ),
         (
@@ -721,13 +722,13 @@ declare const title: string; declare const next: number;
         (
             "record_of_another",
             DECLARED,
-            "5 4",
+            "5 3",
             "interface Same { id: number; title: string; done: boolean } const show = (r: Record<string, Todo>) => console.log(Object.values(r)); const all: { [k: string]: Same } = { a: { id: next, title, done: false } };\nshow(all);\nconst t: Todo = { title, id: next, done: false }; console.log(t);",
         ),
         (
             "only_another",
-            DECLARED,
-            "3 4",
+            MADE,
+            "",
             "interface Same { id: number; title: string; done: boolean } const one: Same = { title, id: next, done: false };\nconst t: Todo = one; console.log(t);",
         ),
         (
@@ -894,8 +895,8 @@ declare const title: string; declare const next: number;
         ),
         (
             "spread_added",
-            DECLARED,
-            "3 4",
+            "id title done tags due",
+            "",
             "const t: Todo = { id: next, title, done: false, tags: [] };\nconst u: Todo = { ...t, due: title }; console.log(u);",
         ),
         (
@@ -931,13 +932,13 @@ declare const title: string; declare const next: number;
         (
             "omit_of_json",
             "a b c d",
-            "",
+            "1",
             "declare const s: string; const add = (o: Omit<Todo, 'a' | 'd'>): Todo => ({ a: 1, ...o, d: 4 }); console.log(add(JSON.parse(s)));",
         ),
         (
             "omit_unknown",
             "a b c d",
-            "",
+            "1",
             "const add = (o: Omit<Todo, 'a' | 'd'>): Todo => ({ a: 1, ...o, d: 4 }); declare const some: Omit<Todo, 'a' | 'd'>; console.log(add(some));",
         ),
         (
@@ -955,25 +956,25 @@ declare const title: string; declare const next: number;
         (
             "pick",
             "a b c d",
-            "",
+            "1",
             "const add = (o: Pick<Todo, Key>): Todo => ({ a: 1, ...o, d: 4 }); declare const some: Pick<Todo, Key>; console.log(add(some));",
         ),
         (
             "record",
             "a b c d",
-            "",
+            "1",
             "const add = (o: Record<'b' | 'c', number>): Todo => ({ a: 1, ...o, d: 4 }); declare const some: Record<'b' | 'c', number>; console.log(add(some));",
         ),
         (
             "required",
             "a b c d",
-            "",
+            "1",
             "interface Part { c?: number; b?: number } const add = (o: Required<Part>): Todo => ({ a: 1, ...o, d: 4 }); declare const some: Required<Part>; console.log(add(some));",
         ),
         (
             "intersection",
             "a b c d",
-            "",
+            "1",
             "const add = (o: { c: number } & { b: number }): Todo => ({ a: 1, ...o, d: 4 }); declare const some: { c: number } & { b: number }; console.log(add(some));",
         ),
         (
@@ -1002,20 +1003,20 @@ declare const title: string; declare const next: number;
         ),
         (
             "readonly_of_itself",
-            "a b c d",
-            "1",
+            "d a c b",
+            "",
             "const t: Todo = { d: 4, a: 1, c: 3, b: 2 }; const copy = (o: Readonly<Todo>): Todo => ({ ...o, a: 9 }); console.log(copy(t));",
         ),
         (
             "no_literal_of_it",
             "a b c d",
-            "",
+            "1",
             "interface Draft { c: number; b: number } const add = (o: Draft): Todo => ({ a: 1, ...o, d: 4 }); declare const some: Draft; console.log(add(some));",
         ),
         (
             "rest_of_a_value",
             "a b c d",
-            "",
+            "1",
             "const again = (t: Todo): Todo => { const { a, d, ...o } = t; return { a, ...o, d }; }; declare const some: Todo; console.log(again(some));",
         ),
         (
@@ -1033,7 +1034,7 @@ declare const title: string; declare const next: number;
         (
             "computed_key",
             "a b c d",
-            "",
+            "1",
             "const add = (k: Key): Todo => ({ a: 1, b: 2, c: 3, [k]: 4, d: 4 }); console.log(add('b'));",
         ),
         (
@@ -1129,6 +1130,98 @@ declare const title: string; declare const next: number;
             "",
             "interface Todo { k: 'a'; x: number } const t: Todo = { x: 1, k: 'a' }; console.log(t);",
         ),
+        // Issue #224: values that get in through another type, and spreads of the
+        // type itself.
+        (
+            "spread_of_itself",
+            "note name id tag",
+            "",
+            "interface Todo { id: number; name: string; tag?: string; note?: string } interface Same { id: number; name: string; tag?: string; note?: string }\nconst s: Same = { name: 'a', id: 1 };\nconst more: Same = { note: 'n', ...s };\nconst t: Todo = { ...more, tag: 't' }; console.log(t);",
+        ),
+        (
+            "spread_added_two",
+            "id name tag note",
+            "3 4",
+            "interface Todo { id: number; name: string; tag?: string; note?: string }\nlet t: Todo = { name: 'a', id: 1 };\nt = { ...t, note: 'n' };\nt = { ...t, tag: 't' }; console.log(t);",
+        ),
+        (
+            "spread_added_both",
+            "name id note tag",
+            "",
+            "interface Todo { id: number; name: string; tag?: string; note?: string } let t: Todo = { name: 'a', id: 1 }; t = { ...t, note: 'n' }; t = { ...t, note: 'm', tag: 't' }; console.log(t);",
+        ),
+        (
+            "spread_before_two",
+            "id name tag note",
+            "2 4",
+            "interface Todo { id: number; name: string; tag?: string; note?: string }\nlet t: Todo = { name: 'a', id: 1 };\nt = { note: 'n', ...t };\nt = { tag: 't', ...t }; console.log(t);",
+        ),
+        (
+            "pick_of_another",
+            "name id tag note",
+            "",
+            "interface Todo { id: number; name: string; tag?: string; note?: string } interface Same { id: number; name: string; tag?: string; note?: string }\nconst s: Pick<Same, 'id' | 'name'> = { name: 'a', id: 1 }; const t: Todo = s; console.log(t);",
+        ),
+        (
+            "rest_of_another",
+            "id name tag note",
+            "3",
+            "interface Todo { id: number; name: string; tag?: string; note?: string } interface Same { id: number; name: string; tag?: string; note?: string }\nconst s: Same = { tag: 't', name: 'a', id: 1 }; const { tag, ...rest } = s;\nconst t: Todo = rest; console.log(t);",
+        ),
+        (
+            "class_is_unknown",
+            "id name tag note",
+            "2",
+            "interface Todo { id: number; name: string; tag?: string; note?: string } class Item { name = 'a'; id = 1; }\nconst t: Todo = new Item(); console.log(t);",
+        ),
+        (
+            "class_beside_a_literal",
+            "id name tag note",
+            "2 3",
+            "interface Todo { id: number; name: string; tag?: string; note?: string } class Item { name = 'a'; id = 1; }\nconst u: Todo = { id: 1, name: 'b' };\nconst t: Todo = new Item(); console.log(t, u);",
+        ),
+        (
+            "class_with_methods",
+            "run stop id",
+            "",
+            "interface Todo { run(): number; stop(): void; id: number } class Item implements Todo { id = 1; run() { return 1; } stop() {} } const t: Todo = new Item(); console.log(t);",
+        ),
+        (
+            "assign_to_another",
+            "id name tag note",
+            "2 3",
+            "interface Todo { id: number; name: string; tag?: string; note?: string } interface Same { id: number; name: string; tag?: string; note?: string }\nconst s: Todo = { id: 1, name: 'b' };\nconst t: Todo = Object.assign({ note: 'n' }, s); console.log(t);",
+        ),
+        (
+            "assign_to_new",
+            "name id tag note",
+            "",
+            "interface Todo { id: number; name: string; tag?: string; note?: string } const s: Todo = { name: 'a', id: 1 }; const t: Todo = Object.assign({}, s, { id: 2 }); console.log(t);",
+        ),
+        (
+            "assign_adds",
+            "id name tag note",
+            "1 2",
+            "interface Todo { id: number; name: string; tag?: string; note?: string } const s: Todo = { name: 'a', id: 1 };\nconst t: Todo = Object.assign({}, s, { note: 'n' }, { tag: 't' }); console.log(t);",
+        ),
+        (
+            "later_one_of_two",
+            "id name tag note",
+            "2 3",
+            "interface Todo { id: number; name: string; tag?: string; note?: string }\nconst t: Todo = { name: 'a', id: 1 };\nfor (const k of ['name', 'note'] as const) t[k] = 'x'; console.log(t);",
+        ),
+        (
+            "later_one_that_is_there",
+            "name id tag note",
+            "",
+            "interface Todo { id: number; name: string; tag?: string; note?: string } const t: Todo = { name: 'a', id: 1 }; for (const k of ['id'] as const) t[k] += 1; console.log(t);",
+        ),
+        (
+            "literal_as_any",
+            "name id tag note",
+            "",
+            "interface Todo { id: number; name: string; tag?: string; note?: string } const t: Todo = { name: 'a', id: 1 } as any; console.log(t);",
+        ),
     ];
     let dir = tempfile::tempdir().unwrap();
     let all = || {
@@ -1171,8 +1264,8 @@ declare const title: string; declare const next: number;
 }
 
 /// Issue #224, one program each: a value nobody knows the literals of leaves
-/// the declared order, and so does a chain of spreads that is too long to
-/// follow. A value that is spread in twice is looked at once.
+/// the declared order with a note, and so does a chain of spreads that is too
+/// long to follow. A value that is spread in twice is looked at once.
 #[test]
 fn an_order_that_no_literal_shows_is_left_as_declared() {
     let order = |body: &str| {
@@ -1197,6 +1290,11 @@ fn an_order_that_no_literal_shows_is_left_as_declared() {
     let parameter = "const make = <T extends object>(o: T): Todo => ({ ...o, b: 1, a: 1 });
 console.log(make({ a: 1 }));";
     assert_eq!(order(parameter), is("a b c", 1));
+    // Two types spread into each other, which shows `c b a`: a note for each.
+    let each_other = "interface Same { a: number; b: number; c?: number }
+let s: Same = { b: 1, a: 1 }; let t: Todo = { ...s };
+s = { c: 1, ...t }; t = s; console.log(t);";
+    assert_eq!(order(each_other), is("a b c", 2));
 
     let chain = |values: usize, spread: &dyn Fn(usize) -> String| {
         let next = |i: usize| {
@@ -1215,7 +1313,7 @@ console.log(make({ a: 1 }));";
     };
     let once = |i: usize| format!("...v{i}");
     assert_eq!(order(&chain(100, &once)), is("b a c", 0));
-    assert_eq!(order(&chain(101, &once)), is("a b c", 0));
+    assert_eq!(order(&chain(101, &once)), is("a b c", 1));
     let twice = |i: usize| format!("...v{i}, ...v{i}");
     assert_eq!(order(&chain(60, &twice)), is("b a c", 0));
 }
