@@ -2324,7 +2324,7 @@ fn asynchronous_typescript_stops_before_any_model_call() {
     fs::create_dir_all(project.join("src")).unwrap();
     fs::write(
         project.join("src/main.ts"),
-        "async function twice(n: number): Promise<number> {\n  return n * 2;\n}\nexport async function unused(): Promise<number> {\n  return twice(1);\n}\ntwice(2).then((n) => console.log(n));\nconsole.log(1);\n",
+        "async function twice(n: number): Promise<number> {\n  return n * 2;\n}\nexport function unused(): void {\n  twice(1);\n}\ntwice(2).then((n) => console.log(n));\nconsole.log(await twice(3));\n",
     )
     .unwrap();
     let replay = dir.path().join("empty-replay");
@@ -2349,12 +2349,12 @@ fn asynchronous_typescript_stops_before_any_model_call() {
     );
     assert!(
         stdout.contains(
-            "비동기 코드(async 함수, await, Promise)가 있어 모델을 부르지 않고 멈췄습니다"
+            "기다리지 않는 비동기 코드(Promise, for await 등)가 있어 모델을 부르지 않고 멈췄습니다"
         ),
         "{stdout}"
     );
     assert!(
-        stdout.contains("main.ts:4: async function: 비동기 코드(v1 범위 밖)이지만"),
+        stdout.contains("main.ts:5: a call that nothing waits for: 비동기 코드(v1 범위 밖)이지만"),
         "{stdout}"
     );
     let report: serde_json::Value =
@@ -2362,10 +2362,7 @@ fn asynchronous_typescript_stops_before_any_model_call() {
             .unwrap();
     assert_eq!(report["llm"]["calls"], 0);
     let listed = report["async_outside_v1"].as_array().unwrap();
-    let starts = [
-        "main.ts:1: asynchronous code outside the v1 range (async function)",
-        "main.ts:7: asynchronous code outside the v1 range (Promise.prototype.then)",
-    ];
+    let starts = ["main.ts:7: asynchronous code outside the v1 range (Promise.prototype.then)"];
     assert_eq!(listed.len(), starts.len(), "{listed:?}");
     for (line, start) in listed.iter().zip(starts) {
         assert!(line.as_str().unwrap().starts_with(start), "{line}");

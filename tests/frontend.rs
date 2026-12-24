@@ -323,19 +323,20 @@ fn unsupported_constructs_are_listed_not_dropped() {
     ] {
         assert!(found.contains(&construct), "{construct}: {found:?}");
     }
-    assert!(program.notes[0].starts_with("odd.ts:16: async function: 비동기 코드"));
+    // An `async` function is a plain one (issue #269).
+    assert_eq!((program.waits.len(), program.waits[0].line), (1, 16));
 }
 
 /// Issue #269: code that may go on after what follows it is listed where the
-/// entry point reaches it, by its form, and is a note elsewhere.
+/// entry point reaches it, by its form, and is a note elsewhere. A promise
+/// that is waited for where it is made is not: that code runs in order.
 #[test]
 fn asynchronous_code_is_listed_by_its_form() {
     let base = "async function f(n: number): Promise<number> { if (n < 0) throw new Error(\"below\"); return n; }
 function hands(n: number): Promise<number> { return f(n); }
 ";
     for (text, want) in [
-        // Awaited, handed on, or the last thing the program does: only the
-        // functions themselves.
+        // Awaited, handed on, or the last thing the program does.
         (
             "async function main() { console.log(await f(1), await (f(2)), await hands(3)); }\nmain();\n",
             vec![],
@@ -350,6 +351,18 @@ function hands(n: number): Promise<number> { return f(n); }
         ),
         (
             "(async () => { await f(1); })().catch(console.error);\n",
+            vec![],
+        ),
+        (
+            "export {};\nconsole.log(await f(1));\nconsole.log(await hands(2));\n",
+            vec![],
+        ),
+        (
+            "async function twice<T>(work: () => Promise<T>) { await work(); return await work(); }\ntwice(async () => { await f(1); });\n",
+            vec![],
+        ),
+        (
+            "const run: Record<string, () => void | Promise<void>> = { a: async () => { await f(1); }, b() {} };\nawait run.a!();\nexport {};\n",
             vec![],
         ),
         // A `try` does not catch what is returned out of it.
@@ -415,10 +428,6 @@ function hands(n: number): Promise<number> { return f(n); }
             vec![(3, "a callback that gives a promise")],
         ),
         (
-            "export {};\nconsole.log(await f(1));\n",
-            vec![(4, "await at the top level")],
-        ),
-        (
             "async function* g() { yield 1; }\nasync function h() { for await (const n of g()) console.log(n); }\nh();\n",
             vec![(3, "async generator"), (4, "for await")],
         ),
@@ -426,9 +435,44 @@ function hands(n: number): Promise<number> { return f(n); }
             "import { createInterface } from \"node:readline\";\nasync function g() {\n  const lines = createInterface({ input: process.stdin });\n  for await (const line of lines) console.log(line);\n}\ng();\n",
             vec![(6, "for await over the lines of readline")],
         ),
+        // What calls it does not know that it gives a promise.
+        (
+            "function now(work: () => void) { work(); }\nnow(async () => { await f(1); });\n",
+            vec![(4, "a callback that gives a promise")],
+        ),
+        (
+            "const run: Record<string, () => void> = { a: async () => { await f(1); } };\nrun.a!();\n",
+            vec![(3, "an async function where a plain one is expected")],
+        ),
+        (
+            "class Shape { draw(): void {} }\nclass Dot extends Shape { async draw(): Promise<void> { await f(1); } }\nconst s: Shape = new Dot();\ns.draw();\nnew Dot().draw();\n",
+            vec![(4, "an async function where a plain one is expected")],
+        ),
+        (
+            "async function g(x: any) { await x; }\ng(1);\n",
+            vec![(3, "await of a value whose type is not known")],
+        ),
+        // Node tells of `\"text\"` in other words than of a thrown one, but
+        // not where it is caught or thrown by an `await` at the top level.
+        (
+            "async function g() { throw \"text\"; }\ng();\n",
+            vec![(3, "a rejection that is not an Error")],
+        ),
+        (
+            "async function g() { throw \"text\"; }\ng().catch(console.error);\n",
+            vec![],
+        ),
+        (
+            "async function g() { throw \"text\"; }\nawait g();\nexport {};\n",
+            vec![],
+        ),
+        (
+            "async function g() { try { await f(1); } catch (e) { throw e; } }\ng();\n",
+            vec![],
+        ),
     ] {
         let program = read_main(&format!("{base}{text}"));
-        let mut others: Vec<(u32, &str)> = program
+        let found: Vec<(u32, &str)> = program
             .unsupported
             .iter()
             .filter_map(|u| {
@@ -436,35 +480,119 @@ function hands(n: number): Promise<number> { return f(n); }
                 Some((u.line, form.strip_prefix(" (")?.strip_suffix(')')?))
             })
             .collect();
-        let all = others.len();
-        others.retain(|(_, form)| *form != "async function");
-        assert!(others.len() < all, "{text}: no async function listed");
-        assert_eq!(others, want, "{text}");
+        assert_eq!(found, want, "{text}");
     }
     // Nothing calls it.
     let program = read_main(&format!(
         "{base}export function g() {{ f(1); }}\nconsole.log(1);\n"
     ));
     assert_eq!(program.unsupported.len(), 0, "{:?}", program.unsupported);
-    let lines: Vec<&str> = program
-        .notes
-        .iter()
-        .map(|n| n.split(": 비동기 코드(v1 범위 밖)").next().unwrap())
-        .collect();
-    assert_eq!(
-        lines,
-        [
-            "main.ts:1: async function",
-            "main.ts:3: a call that nothing waits for"
-        ]
+    assert_eq!(program.notes.len(), 1, "{:?}", program.notes);
+    assert!(
+        program.notes[0]
+            .starts_with("main.ts:3: a call that nothing waits for: 비동기 코드(v1 범위 밖)"),
+        "{:?}",
+        program.notes
     );
     // A program without any.
     let program = read_main("const then = [1].map((n) => n + 1);\nconsole.log(then);\n");
     assert_eq!((program.unsupported.len(), program.notes.len()), (0, 0));
+    assert!(program.waits.is_empty());
 }
 
-/// Issue #269: only the entry file does its last call last. What a file
-/// waits for nothing before is over goes on while its importer runs.
+/// Issue #269: what waits for a promise has its value, so a function that
+/// gives one returns the value, and throws where it rejects. The functions of
+/// `fs/promises` that the runtime has are those of their `Sync` forms.
+#[test]
+fn a_function_that_gives_a_promise_returns_its_value() {
+    let program = read_main(
+        "import { readFile, writeFile as save } from \"node:fs/promises\";
+import { promises as fs } from \"node:fs\";
+type Row = { n: number };
+async function load(path: string): Promise<Row[]> {
+  return JSON.parse(await readFile(path, \"utf8\")) as Row[];
+}
+async function quiet(path: string) {
+  try { await load(path); return true; } catch { return false; }
+}
+function hands(path: string): Promise<Row[]> { return load(path); }
+class Log {
+  rows: Row[] = [];
+  async add(row: Row): Promise<void> { this.rows.push(row); }
+  write(path: string) { return save(path, String(this.rows.length), { mode: 0o600 }); }
+}
+async function main(run: () => void | Promise<void>): Promise<void> {
+  const log = new Log();
+  await log.add({ n: 1 });
+  await log.write(\"n.txt\");
+  await fs.mkdir(\"d\");
+  await run();
+}
+main(() => {});
+function plain(n: number): number { return n + 1; }
+",
+    );
+    assert_eq!(program.unsupported.len(), 0, "{:?}", program.unsupported);
+    let facts = |f: &rustport::ir::Function| (shown(&f.returns), f.throws, f.is_async);
+    let of = |name: &str| facts(function_of(&program, name));
+    assert_eq!(of("load"), ("@Row[]".to_string(), true, true));
+    assert_eq!(of("quiet"), ("boolean".to_string(), false, true));
+    assert_eq!(of("hands"), ("@Row[]".to_string(), true, false));
+    assert_eq!(of("main"), ("void".to_string(), true, true));
+    let main = function_of(&program, "main");
+    assert_eq!(shown(&main.params[0].ty), "() => void");
+    let modes = |f: &rustport::ir::Function| {
+        let calls = f.file_modes.iter();
+        calls.map(|m| m.call.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(modes(main), ["mkdirSync"]);
+    let log = class_of(&program, "Log");
+    let method = |name: &str| {
+        log.methods
+            .iter()
+            .find(|m| m.function.name == name)
+            .unwrap()
+    };
+    assert!(method("add").mutates_this && !method("add").function.throws);
+    assert!(!method("write").mutates_this && method("write").function.throws);
+    assert_eq!(modes(&method("write").function), ["writeFileSync"]);
+    let lines: Vec<u32> = program.waits.iter().map(|at| at.line).collect();
+    assert_eq!(lines, [4, 5, 7, 8, 13, 16, 18, 19, 20, 21, 23]);
+
+    // The skeleton has plain functions, and the prompts say so.
+    let skeleton = rustport::skeleton::generate(&program, "app");
+    let slot = |id: &str| skeleton.slots.iter().find(|s| s.id == id).unwrap();
+    assert_eq!(
+        slot("main_ts::load").signature.as_deref(),
+        Some("pub fn load(path: &str) -> Result<Vec<Row>, Exception>")
+    );
+    assert_eq!(
+        slot("main_ts::quiet").signature.as_deref(),
+        Some("pub fn quiet(path: &str) -> bool")
+    );
+    for (id, waits) in [
+        ("main_ts::load", true),
+        ("main_ts::main", true),
+        ("main_ts::module_init", true),
+        ("main_ts::hands", false),
+        ("main_ts::plain", false),
+    ] {
+        let hints = &slot(id).hints;
+        let told = hints
+            .iter()
+            .any(|h| h.starts_with("Everything here runs in order"));
+        assert_eq!(told, waits, "{id}: {hints:?}");
+    }
+    // Once, however many statements wait.
+    let text = "export {};\nasync function f() {}\nawait f();\nawait f();\nawait f();\n";
+    let skeleton = rustport::skeleton::generate(&read_main(text), "app");
+    let mut slots = skeleton.slots.iter();
+    let init = slots.find(|s| s.id == "main_ts::module_init").unwrap();
+    assert_eq!(init.hints.len(), 1, "{:?}", init.hints);
+}
+
+/// Issue #269: only the entry file does its last call last. What another
+/// file waits for at its top level may go on while a third one runs.
 #[test]
 fn only_the_entry_file_may_end_with_an_unawaited_call() {
     let dir = tempfile::tempdir().unwrap();
@@ -488,6 +616,21 @@ fn only_the_entry_file_may_end_with_an_unawaited_call() {
             .collect();
         assert_eq!(listed, lines, "{import}");
     }
+    fs::write(
+        dir.path().join("lib.ts"),
+        "async function load(): Promise<number> { return 1; }\nexport const n = await load();\n",
+    )
+    .unwrap();
+    let main = "import { n } from \"./lib.ts\";\nconsole.log(n);\n";
+    fs::write(dir.path().join("main.ts"), main).unwrap();
+    let program = extract_ts(dir.path()).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(
+        listed(&program),
+        [(
+            2,
+            "asynchronous code outside the v1 range (await at the top level of an imported file)"
+        )]
+    );
 }
 
 /// Issue #156: a getter and a setter are methods, reading or assigning the

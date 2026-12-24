@@ -623,7 +623,7 @@ fn stop_outside_v1(
 ) -> Result<bool, Error> {
     let files = "v1에서 옮기지 못하는 파일 작업이 있어 모델을 부르지 않고 멈췄습니다(파일 지우기, 이름 바꾸기, 복사 등은 v1 범위 밖)";
     let time = "v1에서 옮기지 못하는 지역 시각·현재 시각이 있어 모델을 부르지 않고 멈췄습니다(런타임의 Date는 UTC만 다룹니다)";
-    let asynchronous = "비동기 코드(async 함수, await, Promise)가 있어 모델을 부르지 않고 멈췄습니다(변환한 프로그램은 적힌 순서대로만 실행합니다, docs/convert.md)";
+    let asynchronous = "기다리지 않는 비동기 코드(Promise, for await 등)가 있어 모델을 부르지 않고 멈췄습니다(변환한 프로그램은 적힌 순서대로만 실행합니다, docs/convert.md)";
     let std = "C 런타임에 없는 표준 함수가 있어 모델을 부르지 않고 멈췄습니다(time, clock, fseek 등은 v1 범위 밖, docs/convert-c.md)";
     let modes = "권한이 어디서 오는지 프런트엔드가 알 수 없는 파일·폴더 생성이 있어 모델을 부르지 않고 멈췄습니다(응답의 권한을 확인할 수 없습니다, docs/convert.md)";
     let regex = "Rust regex로 원본과 같게 맞출 수 없는 정규식이 있어 모델을 부르지 않고 멈췄습니다(실행 중 정해지는 패턴, 앞보기·뒤보기, 역참조, MULTILINE이 아닌 $ 등, docs/convert-python.md)";
