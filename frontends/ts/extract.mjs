@@ -942,6 +942,122 @@ function localTimeUse(node) {
   return undefined;
 }
 
+/** Code that may go on after what follows it (issue #269), read like local
+ * time: a stop where the entry point reaches it, a note elsewhere.
+ * `ASYNC_OUTSIDE_V1 (<form>)`. */
+const ASYNC_OUTSIDE_V1 = "asynchronous code outside the v1 range";
+const PROMISE_METHODS = new Set(["then", "catch", "finally"]);
+/** Without one of these words nothing is asked of the checker. */
+const namesAsync = files.some((rel) => /\b(async|await|Promise(Like)?|then)\b/.test(program.getSourceFile(path.join(root, rel))?.text ?? ""));
+
+/** Whether `type` is a `Promise`, or may be one. */
+function isPromise(type) {
+  if (type.isUnionOrIntersection()) return type.types.some(isPromise);
+  const { symbol } = type;
+  return (symbol?.name === "Promise" || symbol?.name === "PromiseLike") && isLibFile(declarationOf(symbol)?.getSourceFile());
+}
+
+/** Whether calling `e`, a function, gives a promise. */
+function givesPromise(e) {
+  return checker.getTypeAtLocation(e).getCallSignatures().some((signature) => isPromise(checker.getReturnTypeOfSignature(signature)));
+}
+
+/** The form in which `node` is asynchronous, if it is. */
+function asyncUse(node) {
+  if (!namesAsync) return undefined;
+  if (ts.isFunctionLike(node)) {
+    if (!hasModifier(node, ts.SyntaxKind.AsyncKeyword)) return undefined;
+    return node.asteriskToken ? "async generator" : "async function";
+  }
+  if (ts.isForOfStatement(node)) {
+    if (!node.awaitModifier) return undefined;
+    return readsLines(node.expression) ? "for await over the lines of readline" : "for await";
+  }
+  // One in a function is told by the function.
+  if (ts.isAwaitExpression(node)) return ts.findAncestor(node, ts.isFunctionLike) === undefined ? "await at the top level" : undefined;
+  if (!ts.isCallExpression(node) && !ts.isNewExpression(node)) return undefined;
+  const callee = bare(node.expression);
+  if (isGlobalName(callee, "Promise")) return "new Promise";
+  if (ts.isPropertyAccessExpression(callee)) {
+    if (isGlobalName(callee.expression, "Promise")) return `Promise.${callee.name.text}`;
+    if (PROMISE_METHODS.has(callee.name.text) && isPromise(checker.getTypeAtLocation(callee.expression))) return handledPromise(node, callee);
+  }
+  if ((node.arguments ?? []).some((a) => !ts.isSpreadElement(a) && givesPromise(a))) return "a callback that gives a promise";
+  return isPromise(checker.getTypeAtLocation(node)) ? unawaited(node) : undefined;
+}
+
+/** Whether `e` is an interface of `node:readline`, or the name of one. */
+function readsLines(e) {
+  e = bare(e);
+  if (ts.isIdentifier(e)) {
+    const decl = declarationOf(namedSymbol(e));
+    e = decl && ts.isVariableDeclaration(decl) && decl.initializer ? bare(decl.initializer) : e;
+  }
+  if (!ts.isCallExpression(e)) return false;
+  const callee = bare(e.expression);
+  return (ts.isPropertyAccessExpression(callee) ? callee.name.text : callee.text) === "createInterface";
+}
+
+/** What `call`, `f().catch(h)`, is. Awaited, or at the end of the program,
+ * it is a `try` around `f()` when `f` is `async`: what another function
+ * throws before it gives its promise does not come to `h`. */
+function handledPromise(call, callee) {
+  const name = `Promise.prototype.${callee.name.text}`;
+  const from = bare(callee.expression);
+  if (callee.name.text !== "catch" || call.arguments.length !== 1 || !ts.isCallExpression(from)
+    || givesPromise(call.arguments[0]) || unawaited(call) !== undefined) return name;
+  const direct = bare(from.expression);
+  const called = ts.isFunctionLike(direct) ? direct : resolvedDeclaration(from);
+  if (called === undefined || !ts.isFunctionLike(called)) return name;
+  return hasModifier(called, ts.SyntaxKind.AsyncKeyword) ? undefined : `${name} of a function that is not async`;
+}
+
+/** What becomes of the promise that `call` gives when nothing waits for it
+ * where it is made: `undefined` for `await f()`, for a function that hands
+ * it on to its own caller, and for the last thing the program does. */
+function unawaited(call) {
+  let at = call;
+  let { parent } = at;
+  const passesOn = () => bare(parent) !== parent || ts.isVoidExpression(parent)
+    || (ts.isConditionalExpression(parent) && parent.condition !== at)
+    || (ts.isBinaryExpression(parent) && EITHER_SIDE.has(parent.operatorToken.kind));
+  while (passesOn()) [at, parent] = [parent, parent.parent];
+  if (ts.isAwaitExpression(parent)) return undefined;
+  if (ts.isReturnStatement(parent)) {
+    // `try { return f(); } catch { .. }` does not catch what `f` rejects.
+    const around = ts.findAncestor(parent, (n) => ts.isFunctionLike(n) || (ts.isBlock(n) && ts.isTryStatement(n.parent)
+      && (n.parent.tryBlock === n || (n.parent.catchClause !== undefined && n.parent.finallyBlock !== undefined))));
+    return around !== undefined && ts.isBlock(around) ? "a promise returned out of a try" : undefined;
+  }
+  if (ts.isArrowFunction(parent)) return undefined;
+  // `f().catch(h)` and `Promise.all([f(), g()])` tell of it themselves.
+  if (ts.isPropertyAccessExpression(parent) && PROMISE_METHODS.has(parent.name.text)) return undefined;
+  const given = ts.isArrayLiteralExpression(parent) ? parent.parent : parent;
+  if (ts.isCallExpression(given) && ts.isPropertyAccessExpression(given.expression)
+    && isGlobalName(given.expression.expression, "Promise")) return undefined;
+  if (!ts.isExpressionStatement(parent)) return "a promise kept for later";
+  return endsProgram(parent) ? undefined : "a call that nothing waits for";
+}
+
+/** Whether nothing of the program runs after `statement`: it is the last one
+ * at the top level of a file that no other one imports, maybe in an `if`
+ * there. */
+function endsProgram(statement) {
+  let at = statement;
+  while (!ts.isSourceFile(at.parent)) {
+    const { parent } = at;
+    if (ts.isBlock(parent) && !ts.isFunctionLike(parent.parent) && !ts.isTryStatement(parent.parent)) {
+      if (parent.statements.at(-1) !== at) return false;
+    } else if (!ts.isIfStatement(parent)) return false;
+    at = parent;
+  }
+  const file = at.parent;
+  const runs = (s) => !(ts.isFunctionDeclaration(s) || ts.isInterfaceDeclaration(s) || ts.isTypeAliasDeclaration(s)
+    || ts.isExportDeclaration(s) || ts.isImportDeclaration(s) || s.kind === ts.SyntaxKind.EmptyStatement);
+  return !file.statements.slice(file.statements.indexOf(at) + 1).some(runs)
+    && !modules.some((m) => m.imports.some((i) => i.file === relOf(file) && !(i.names.length > 0 && i.names.every((n) => n.type_only))));
+}
+
 /** Text functions whose result depends on ICU's locale and Unicode data
  * (issue #51): but for the calls `runtimeLocaleCall` names, the runtime has
  * none of them, and the model's stand-in differs from Node (`localeCompare`
@@ -1430,6 +1546,8 @@ function scanUnit(body, params, unit) {
     // The project classes it names, the static methods it calls on a class
     // below their own, and the static fields it may give such a class.
     classes: new Set(), subclassCalls: new Set(), staticSets: [],
+    // What of it is asynchronous, as `asyncUse` has it.
+    asyncUses: [],
   };
   const paramSymbols = new Map(params.map((p) => [checker.getSymbolAtLocation(p.name), p.name.text]));
   // Local names and what they hold (as `value` gives it).
@@ -1689,6 +1807,8 @@ function scanUnit(body, params, unit) {
     }
     if (ts.isThrowStatement(node) && !caught) facts.throws = true;
     markUmaskValue(node);
+    const later = asyncUse(node);
+    if (later !== undefined) facts.asyncUses.push({ node, name: later });
     if (ts.isTryStatement(node)) {
       visit(node.tryBlock, caught || node.catchClause !== undefined);
       if (node.catchClause) visit(node.catchClause.block, caught);
@@ -1792,7 +1912,6 @@ function paramOf(param, index) {
 /** A function, arrow function, method or constructor. `outer` is the node
  * whose text is the snippet (the whole `const` statement of an arrow). */
 function functionOf(node, name, exported, outer, asItem = false) {
-  if (hasModifier(node, ts.SyntaxKind.AsyncKeyword)) markUnsupported(node, "async function");
   const signature = checker.getSignatureFromDeclaration(node);
   let returns;
   if (ts.isConstructorDeclaration(node) || signature === undefined) returns = { kind: "void" };
@@ -3477,6 +3596,18 @@ while (pending.length > 0) {
   if (reached.has(decl) || !units.has(decl)) continue;
   reached.add(decl);
   pending.push(...units.get(decl).facts.calls);
+}
+for (const [decl, { facts }] of units) {
+  const form = asyncUse(decl);
+  if (form !== undefined) facts.asyncUses.push({ node: decl, name: form });
+}
+const asyncUses = [
+  ...topLevelFacts.flatMap((facts) => facts.asyncUses.map((use) => ({ ...use, runs: true }))),
+  ...[...units.entries()].flatMap(([decl, unit]) => unit.facts.asyncUses.map((use) => ({ ...use, runs: reached.has(decl) }))),
+];
+for (const { node, name, runs } of asyncUses) {
+  if (runs) markUnsupported(node, `${ASYNC_OUTSIDE_V1} (${name})`);
+  else notes.push(`${relOf(node.getSourceFile())}:${spanOf(node).line}: ${name}: 비동기 코드(v1 범위 밖)이지만 진입점에서 닿지 않는 함수에만 있어 멈추지 않습니다`);
 }
 const localUses = [
   ...topLevelFacts.flatMap((facts) => facts.localTime.map((use) => ({ ...use, runs: true }))),

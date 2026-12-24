@@ -462,8 +462,7 @@ pub struct Function {
     pub returns: Type,
     /// `function*`.
     pub generator: bool,
-    /// `async` functions are not supported in v1; they are listed in
-    /// `unsupported` as well.
+    /// TypeScript: such a function is outside v1 ([`ASYNC_OUTSIDE_V1`]).
     pub is_async: bool,
     /// Defined as `const name = (...) => ...` or `const name = function`.
     pub arrow: bool,
@@ -896,6 +895,15 @@ pub const FILE_MODE_UNKNOWN: &str = "file mode source unknown";
 /// only, so `convert` stops before any model call, as for files. In code
 /// nothing reaches, the frontend writes a note instead.
 pub const LOCAL_TIME_OUTSIDE_V1: &str = "local time outside the v1 range";
+
+/// The start of the `construct` of an [`Unsupported`] entry for asynchronous
+/// TypeScript that the entry point reaches (`asynchronous code outside the
+/// v1 range (async function)`, issue #269): `async`, `await` at the top
+/// level, `for await`, `Promise` and its methods, and a promise that nothing
+/// waits for where it is made. The program may do things in another order
+/// than its text, so `convert` stops before any model call. In code nothing
+/// reaches, the frontend writes a note instead.
+pub const ASYNC_OUTSIDE_V1: &str = "asynchronous code outside the v1 range";
 
 /// The `construct` of an [`Unsupported`] entry for a Python `re` call the
 /// regex crate cannot match like Python (`regular expression outside the
