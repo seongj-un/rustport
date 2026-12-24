@@ -513,7 +513,7 @@ pub fn convert(options: &ConvertOptions) -> Result<bool, Error> {
         surrogates: not_go(ir::UNPAIRED_SURROGATE),
         go: go_constructs,
     };
-    // The frontend's notes (c2rust missing, `qsort` not stable) on every
+    // The frontend's notes (c2rust missing, what `qsort` keeps) on every
     // path, the real conversion too (issue #35).
     for note in &input.program.notes {
         say!("  프런트엔드  {}", escape_controls(note));

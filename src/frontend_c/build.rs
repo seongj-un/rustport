@@ -1192,7 +1192,7 @@ pub fn program(units: &[Unit], sources: &BTreeMap<String, String>, c_files: &[St
     let mut notes = Vec::new();
     if b.uses_qsort {
         notes.push(
-            "qsort를 씁니다: glibc 2.37부터 안정 정렬이 아니므로, 같은 값끼리의 순서에 출력이 기대는 코드는 v1 범위 밖입니다(docs/convert-c.md)"
+            "qsort를 씁니다: glibc의 qsort는 같은 값끼리 원래 순서를 지키고 변환한 정렬(sort_by)도 같습니다. 정렬용 임시 버퍼를 얻지 못할 만큼 메모리가 모자라거나, 비교 함수가 출력하거나 입력을 읽으면 결과가 다를 수 있습니다(docs/convert-c.md)"
                 .to_string(),
         );
     }
