@@ -283,6 +283,7 @@ func (x *extractor) collectMethods() {
 					Private:        !ast.IsExported(fd.Name.Name),
 					MutatesThis:    ptr,
 					WritesReceiver: x.facts.writes[obj],
+					KeepsReceiver:  x.sharesPointers(nt.Obj()) && x.keepsReceiver(obj),
 				})
 			}
 		}

@@ -1727,8 +1727,9 @@ func Main() { flag.Parse(); fmt.Println(NewApp(&desk{by: map[string]*App{}})); f
 
 /// The signatures that go with it: the pointer itself, also next to an
 /// error and for a type that no interface is in, the methods of a type
-/// with commands in it as if a package variable held it, and a parameter
-/// that is kept.
+/// with commands in it as if a package variable held it, a parameter that
+/// is kept, and the receiver of a method that keeps it, by itself or
+/// through another one.
 #[test]
 fn a_kept_result_is_shared_by_its_holders() {
     let (s, r) = rendered(&[(
@@ -1747,6 +1748,12 @@ type App struct {
 func (a *App) Add(name string, c Command) { a.cmds[name] = c }
 
 func (a *App) Len() int { return len(a.cmds) }
+
+func (a *App) defaults() { a.setup("again") }
+
+func (a *App) setup(name string) { a.Add(name, &help{app: a}) }
+
+func (a *App) command() Command { return &help{a} }
 
 func (a *App) Run(name string) error {
 	a.runs++
@@ -1772,6 +1779,7 @@ func Open(name string) (*App, error) {
 	}
 	a := &App{cmds: map[string]Command{}}
 	a.Add(name, &help{app: a})
+	a.defaults()
 	return a, nil
 }
 
@@ -1779,11 +1787,13 @@ type note struct{ text string }
 
 func (n *note) Edit(text string) { n.text = text }
 
+func (n *note) attach(b *book) { b.notes = append(b.notes, n) }
+
 type book struct{ notes []*note }
 
 func newNote(b *book, text string) *note {
 	n := &note{text: text}
-	b.notes = append(b.notes, n)
+	n.attach(b)
 	return n
 }
 
@@ -1797,7 +1807,7 @@ func main() {
 	b := &book{}
 	newNote(b, "x").Edit("y")
 	a, err := Open("help")
-	fmt.Println(NewApp().Run("help"), a.Run("help"), err, b.notes[0].text, plain("z").text)
+	fmt.Println(NewApp().Run("help"), a.Run("help"), err, b.notes[0].text, plain("z").text, a.command() != nil)
 }
 "#,
     )]);
@@ -1817,12 +1827,132 @@ func main() {
             "main_go::App::add",
             "pub fn add(&mut self, mut name: &str, mut c: std::rc::Rc<dyn Command>)",
         ),
+        (
+            "main_go::App::defaults",
+            "pub fn defaults(this: &go::Ptr<App>)",
+        ),
+        (
+            "main_go::App::setup",
+            "pub fn setup(this: &go::Ptr<App>, mut name: &str)",
+        ),
+        (
+            "main_go::App::command",
+            "pub fn command(this: &go::Ptr<App>) -> std::rc::Rc<dyn Command>",
+        ),
+        (
+            "main_go::Note::attach",
+            "pub fn attach(this: &go::Ptr<Note>, mut b: &mut Book)",
+        ),
+        (
+            "main_go::Note::edit",
+            "pub fn edit(&mut self, mut text: String)",
+        ),
     ] {
         assert_eq!(signature(&s, id), want);
     }
     has(
         &r.files["src/main_go.rs"],
-        &["pub cmds: HashMap<String, std::rc::Rc<dyn Command>>,"],
+        &[
+            "pub cmds: HashMap<String, std::rc::Rc<dyn Command>>,",
+            "// `attach` of `Note` may put the pointer it is called on somewhere, so it takes `this`:",
+        ],
+    );
+}
+
+/// So does a method of a value that is a shared interface's, also when the
+/// program calls it through another interface, and one of a value that a
+/// package variable is a pointer to.
+#[test]
+fn a_method_that_keeps_its_receiver_gets_the_pointer() {
+    let (s, r) = rendered(&[(
+        "main.go",
+        r#"package main
+
+import "fmt"
+
+type Command interface{ Run() }
+
+type Plugin interface {
+	Register(name string)
+	Close()
+}
+
+type Shape interface{ Area() int }
+
+var commands = map[string]Command{}
+
+type count struct{ n int }
+
+func (c *count) Run() { c.n++; fmt.Println(c.n) }
+
+func (c *count) Register(name string) { commands[name] = c }
+
+func (c *count) Close() { c.n = 0 }
+
+func (c *count) Area() int { return c.n }
+
+func (c *count) reset(n int) { c.n = n }
+
+type Registry struct {
+	cmds map[string]Command
+	n    int
+}
+
+type list struct{ of *Registry }
+
+func (l *list) Run() { fmt.Println(len(l.of.cmds)) }
+
+func (r *Registry) defaults() { r.cmds["list"] = &list{r} }
+
+func addList(r *Registry) { r.cmds["again"] = &list{of: r} }
+
+var registry = &Registry{cmds: map[string]Command{}}
+
+func main() {
+	c := &count{}
+	for _, p := range []Plugin{c} {
+		p.Register("count")
+		p.Close()
+	}
+	c.reset(5)
+	var s Shape = c
+	commands["count"].Run()
+	registry.defaults()
+	addList(registry)
+	registry.cmds["list"].Run()
+	fmt.Println(s.Area())
+}
+"#,
+    )]);
+    for (id, want) in [
+        (
+            "main_go::Count::register",
+            "pub fn register(this: &go::Ptr<Count>, mut name: &str)",
+        ),
+        ("main_go::Count::close", "pub fn close(&mut self)"),
+        (
+            "main_go::Count::reset",
+            "pub fn reset(&mut self, mut n: i64)",
+        ),
+        (
+            "main_go::Registry::defaults",
+            "pub fn defaults(this: &go::Ptr<Registry>)",
+        ),
+        (
+            "main_go::add_list",
+            "pub fn add_list(mut r: &go::Ptr<Registry>)",
+        ),
+    ] {
+        assert_eq!(signature(&s, id), want);
+    }
+    has(
+        &r.files["src/main_go.rs"],
+        &[
+            "impl Plugin for go::Ptr<Count> {",
+            "Count::register(self, name)",
+            "Count::close(&mut self.borrow_mut())",
+            "impl Shape for Count {",
+        ],
     );
 }
 

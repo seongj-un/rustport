@@ -139,6 +139,9 @@ type Method struct {
 	// WritesReceiver: a call may change what other holders of the
 	// receiver see (receiverWrites, issue #104).
 	WritesReceiver bool `json:"writes_receiver,omitempty"`
+	// KeepsReceiver: a call may leave the pointer it is called on
+	// somewhere (keepsReceiver, issue #245).
+	KeepsReceiver bool `json:"keeps_receiver,omitempty"`
 }
 
 type Function struct {

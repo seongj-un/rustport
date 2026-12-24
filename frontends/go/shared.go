@@ -17,8 +17,9 @@ import (
 // findShared marks the project's interfaces that a value of some package
 // variable's type may hold: the variable itself, or an element, key, field
 // or pointee of it, however deep. So are the ones a value may hold that a
-// function gives back while something else holds it (findKeptResults), and
-// the ones that may hold it.
+// function gives back while something else holds it (findKeptResults), the
+// ones that may hold it, and the ones through which a value of another
+// shared interface may be called and keep itself.
 func (x *extractor) findShared() {
 	x.shared = map[*types.TypeName]bool{}
 	seen := map[types.Type]bool{}
@@ -63,24 +64,34 @@ func (x *extractor) findShared() {
 			}
 		}
 	}
-	if len(x.keptTypes) == 0 {
-		return
-	}
 	for t := range x.keptTypes {
 		visit(t.Type())
 	}
-	for obj := range x.declFile {
-		name, ok := obj.(*types.TypeName)
-		if !ok {
-			continue
+	for grew := len(x.shared)+len(x.keptTypes) > 0; grew; {
+		grew = false
+		held := map[*types.TypeName]bool{}
+		for name := range x.shared {
+			if iface := name.Type().Underlying().(*types.Interface); iface.NumMethods() > 0 {
+				for _, fn := range x.implementers(name, iface.Method(0)) {
+					held[receiverType(fn)] = true
+				}
+			}
 		}
-		iface, ok := name.Type().Underlying().(*types.Interface)
-		if !ok || iface.NumMethods() == 0 {
-			continue
-		}
-		for _, fn := range x.implementers(name, iface.Method(0)) {
-			if x.keptTypes[receiverType(fn)] {
-				x.shared[name] = true
+		for obj := range x.declFile {
+			name, ok := obj.(*types.TypeName)
+			if !ok || x.shared[name] {
+				continue
+			}
+			iface, ok := name.Type().Underlying().(*types.Interface)
+			if !ok {
+				continue
+			}
+			for i := 0; i < iface.NumMethods(); i++ {
+				for _, fn := range x.implementers(name, iface.Method(i)) {
+					if t := receiverType(fn); x.keptTypes[t] || held[t] && x.keepsReceiver(fn) {
+						x.shared[name], grew = true, true
+					}
+				}
 			}
 		}
 	}

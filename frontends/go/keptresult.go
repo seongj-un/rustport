@@ -68,3 +68,26 @@ type keptUse struct {
 	pos       token.Pos
 	construct string
 }
+
+// sharesPointers: more than one place may have a pointer to the same value of
+// type t, which is a `go::Ptr` then.
+func (x *extractor) sharesPointers(t *types.TypeName) bool {
+	return x.registered[t] || x.registries[t] || x.keptTypes[t]
+}
+
+// keepsReceiver: the method may leave the pointer it is called on
+// somewhere, or gives it back in a function or an interface's value.
+func (x *extractor) keepsReceiver(fn *types.Func) bool {
+	sig := fn.Type().(*types.Signature)
+	if !pointerReceiver(fn) {
+		return false
+	}
+	var k *keeping
+	x.follower.settle(func() { k = x.follower.param(sig.Recv()) })
+	for g := range k.gives {
+		if (g.as == whole || g.as == within) && !isPointer(sig.Results().At(g.result).Type()) {
+			return true
+		}
+	}
+	return k.held
+}

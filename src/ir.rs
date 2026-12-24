@@ -354,6 +354,11 @@ pub struct Method {
     /// does not know counts (issue #104).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub writes_receiver: bool,
+    /// Go: a call may leave the pointer it is called on somewhere
+    /// (`a.Add("help", &help{app: a})`), and values of the type are shared
+    /// by pointers (issue #245).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keeps_receiver: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

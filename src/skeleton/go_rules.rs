@@ -49,7 +49,8 @@
 //! - A function that gives back a pointer it put somewhere else too (issue
 //!   #245, the frontend's `returns_kept`) returns a `go::Ptr<T>`, not a
 //!   `T`; `T`, the interfaces in it and the ones it implements are held as
-//!   if a package variable were a `*T`.
+//!   if a package variable were a `*T`. A method of such a type that puts
+//!   its receiver somewhere (`keeps_receiver`) takes the pointer itself.
 //! - A constant with a literal value is written by the rules; `var ErrX =
 //!   errors.New("...")` is a function returning the runtime's sentinel,
 //!   the same value every time, so `errors.Is` finds it; any other
@@ -143,6 +144,10 @@ struct Gen<'p> {
     /// values and are a package variable themselves (`var commands =
     /// &Registry{..}`, [`Gen::find_registries`]) or in `kept`.
     by_effect: BTreeSet<Key>,
+    /// The types whose values are behind a `go::Ptr` that others may have
+    /// too: the ones of `in_shared` and `kept`, and the ones a package
+    /// variable is a pointer to ([`Gen::find_registries`]).
+    pointed: BTreeSet<Key>,
     /// The types of [`Gen::by_effect`] whose methods may be called again
     /// while one runs that reads or writes the value
     /// ([`Gen::lends_itself`]).
@@ -460,6 +465,7 @@ impl<'p> Gen<'p> {
             in_shared: BTreeSet::new(),
             kept: BTreeSet::new(),
             by_effect: BTreeSet::new(),
+            pointed: BTreeSet::new(),
             lent: BTreeSet::new(),
             crowded: BTreeSet::new(),
             trait_mut: BTreeMap::new(),
@@ -806,12 +812,11 @@ impl<'p> Gen<'p> {
         Ok(format!("{vis}fn {rust}({}){ret}", params.join(", ")))
     }
 
-    /// A pointer parameter to a type that implements a shared interface or
-    /// is in [`Gen::kept`], when the function gives the pointer on
-    /// (`registry[name] = h`) or may have a method called on the value it
-    /// points at while it runs (see [`Gen::lent`]): the pointer itself,
-    /// for a reference to the value would give on a copy of it, or stay
-    /// borrowed over the call.
+    /// A pointer parameter to a type of [`Gen::pointed`], when the function
+    /// gives the pointer on (`registry[name] = h`) or may have a method
+    /// called on the value it points at while it runs (see [`Gen::lent`]):
+    /// the pointer itself, for a reference to the value would give on a
+    /// copy of it, or stay borrowed over the call.
     fn handle_ty(&self, f: &ir::Function, p: &Param, here: &str) -> Option<String> {
         let Type::GoPointer { target } = &p.ty else {
             return None;
@@ -820,8 +825,8 @@ impl<'p> Gen<'p> {
             return None;
         };
         let key = (file.clone(), name.clone());
-        let handle = p.owned && (self.in_shared.contains(&key) || self.kept.contains(&key))
-            || f.reentrant && self.lent.contains(&key);
+        let handle =
+            p.owned && self.pointed.contains(&key) || f.reentrant && self.lent.contains(&key);
         (handle && !p.null_checked)
             .then(|| self.value_ty(target, here).ok())
             .flatten()
@@ -834,20 +839,31 @@ impl<'p> Gen<'p> {
     /// instead: `&self` when it only reads (a command that lists the
     /// registry it is in borrows both again), `&mut self` when it writes,
     /// through a value receiver too (a map its copies share), and the
-    /// pointer itself for a type in [`Gen::lent`].
+    /// pointer itself for a type in [`Gen::lent`]. A method that puts its
+    /// receiver somewhere takes the pointer too, for a `go::Ptr` it made of
+    /// `self` would hold a copy.
     fn receiver(&self, key: &Key, m: &Method) -> Cow<'static, str> {
         let changes = if self.by_effect.contains(key) {
             m.writes_receiver
         } else {
             m.mutates_this
         };
-        if m.function.reentrant && m.mutates_this && self.lent.contains(key) {
+        if m.function.reentrant && m.mutates_this && self.lent.contains(key)
+            || self.keeps_itself(key, m)
+        {
             format!("this: &go::Ptr<{}>", self.types[key].rust).into()
         } else if changes && !SHARED_RECEIVER.contains(&m.function.name.as_str()) {
             "&mut self".into()
         } else {
             "&self".into()
         }
+    }
+
+    /// The method leaves the pointer it is called on somewhere.
+    fn keeps_itself(&self, key: &Key, m: &Method) -> bool {
+        m.keeps_receiver
+            && self.pointed.contains(key)
+            && !SHARED_RECEIVER.contains(&m.function.name.as_str())
     }
 
     /// Fills [`Gen::kept`].
@@ -1357,6 +1373,13 @@ impl<'p> Gen<'p> {
         let registries = self.find_registries();
         self.by_effect = self.in_shared.clone();
         self.by_effect.extend(registries.keys().cloned());
+        self.pointed = self.in_shared.union(&self.kept).cloned().collect();
+        self.pointed.extend(
+            registries
+                .iter()
+                .filter(|(_, pointer)| **pointer)
+                .map(|(key, _)| key.clone()),
+        );
         for key in &self.by_effect {
             // A variable that is the value itself has no pointer to give.
             let pointer = registries.get(key).copied().unwrap_or(true);
@@ -2097,6 +2120,18 @@ impl Gen<'_> {
             let _ = write!(
                 out.header,
                 "\n// A method of `{rust}` that takes `this` may have one of the same value called: borrow it\n// only to read or write a field (`this.borrow().n`, `this.borrow_mut().n = 1`), never over\n// a call. Call such a method as `{rust}::name(&pointer, ..)`.\n"
+            );
+        }
+        let keep: Vec<String> = methods
+            .iter()
+            .filter(|m| self.keeps_itself(key, m))
+            .map(|m| format!("`{}`", escape_controls(&m.function.name)))
+            .collect();
+        if !keep.is_empty() {
+            let _ = write!(
+                out.header,
+                "\n// {} of `{rust}` may put the pointer it is called on somewhere, so it takes `this`:\n// `this.clone()` is the same value, a new `go::Ptr` would be a copy. Call it as\n// `{rust}::name(&pointer, ..)`.\n",
+                keep.join(", ")
             );
         }
         for m in Self::methods_of(item) {

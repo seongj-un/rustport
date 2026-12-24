@@ -1036,8 +1036,8 @@ fn values_that_only_read_themselves_match_go() {
 }
 
 /// Issue #245: the constructor gives the app to a command it holds, then
-/// gives it back: both are one app, which lists every command and counts
-/// the runs.
+/// gives it back, and so does a method it calls: all are one app, which
+/// lists every command and counts the runs.
 const APP_MAIN: &str = r#"package main
 
 import (
@@ -1073,6 +1073,10 @@ type App struct {
 
 func (a *App) Add(name string, c Command) { a.cmds[name] = c }
 
+func (a *App) registerDefaults() {
+	a.Add("about", &help{app: a})
+}
+
 func (a *App) Names() []string {
 	names := []string{}
 	for name := range a.cmds {
@@ -1094,6 +1098,7 @@ func (a *App) Run(name string, args []string) error {
 func NewApp() *App {
 	a := &App{cmds: map[string]Command{}}
 	a.Add("help", &help{app: a})
+	a.registerDefaults()
 	return a
 }
 
@@ -1141,6 +1146,11 @@ impl App {
         self.cmds.insert(name.to_string(), c);
     }
 
+    pub fn register_defaults(this: &go::Ptr<App>) {
+        let about = Rc::new(Help { app: this.clone() });
+        this.borrow_mut().add("about", about);
+    }
+
     pub fn names(&self) -> Vec<String> {
         let mut names: Vec<String> = self.cmds.keys().cloned().collect();
         names.sort();
@@ -1161,6 +1171,7 @@ pub fn new_app() -> go::Ptr<App> {
     let a = go::Ptr::new(App { cmds: HashMap::new(), runs: 0 });
     let help = Rc::new(Help { app: a.clone() });
     a.borrow_mut().add("help", help);
+    App::register_defaults(&a);
     a
 }
 
@@ -1185,18 +1196,18 @@ fn a_constructor_that_registers_itself_matches_go() {
         &[("main.go", APP_MAIN)],
         &[
             ("help", &["help"]),
-            ("many", &["echo a b", "help", "echo c", "help"]),
+            ("many", &["echo a b", "about", "echo c", "help"]),
             ("unknown", &["nope", "help"]),
         ],
     );
-    assert_eq!(sample.expected("help", "stdout"), "[echo help] 1\n");
+    assert_eq!(sample.expected("help", "stdout"), "[about echo help] 1\n");
     assert_eq!(
         sample.expected("many", "stdout"),
-        "1 a b\n[echo help] 2\n2 c\n[echo help] 4\n"
+        "1 a b\n[about echo help] 2\n2 c\n[about echo help] 4\n"
     );
     assert_eq!(
         sample.expected("unknown", "stdout"),
-        "error: no command \"nope\"\n[echo help] 2\n"
+        "error: no command \"nope\"\n[about echo help] 2\n"
     );
     sample.check_skeleton();
     sample.compare(&[("main_go", APP_MAIN_RS)]);
