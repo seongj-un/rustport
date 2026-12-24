@@ -68,7 +68,8 @@ jobs:
         run: cargo clippy --locked --all-targets -- -D warnings
       # tests/sandbox.rs fails (never skips) when Landlock is not enforced.
       - name: cargo test
-        run: cargo test --locked
+        # Every test program runs even when one fails, so one run shows all failures.
+        run: cargo test --locked --no-fail-fast
       - name: rustport record --check
         run: |
           for sample in samples/*/*/; do

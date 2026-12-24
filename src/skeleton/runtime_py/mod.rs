@@ -2473,7 +2473,9 @@ struct Stream0 {
     writer: Option<Sink>,
     text: Option<Vec<char>>,
     at: usize,
-    translate: bool,
+    /// `newline=` of `open`: `None` makes every line break a `\n`, `""`
+    /// ends a line at each and changes none, any other ends it only there.
+    newline: Option<String>,
     strip_bom: bool,
 }
 
@@ -2504,7 +2506,7 @@ impl TextIO {
                 writer,
                 text: None,
                 at: 0,
-                translate: newline.is_none(),
+                newline: newline.map(str::to_string),
                 strip_bom: encoding == "utf-8-sig",
             })),
         }
@@ -2512,7 +2514,14 @@ impl TextIO {
 
     /// `sys.stdin`.
     pub fn stdin() -> TextIO {
-        TextIO::new("<stdin>", Source::Stdin, None, None, "utf-8")
+        // Unlike a file's, its `\r` and `\r\n` stay: CPython opens it with
+        // `newline="\n"` but on Windows. The doc comment of `TextIO` does
+        // not say so, as every prompt holds it. One object for all who name
+        // it: what one has read is gone for the next.
+        thread_local! {
+            static STDIN: TextIO = TextIO::new("<stdin>", Source::Stdin, None, Some("\n"), "utf-8");
+        }
+        STDIN.with(TextIO::clone)
     }
 
     /// `sys.stdout` as a stream to hand on (`csv.writer(sys.stdout)`):
@@ -2637,7 +2646,7 @@ impl TextIO {
             body = &body[3..];
         }
         let text = decode_utf8(body)?;
-        let text = if s.translate {
+        let text = if s.newline.is_none() {
             text.replace("\r\n", "\n").replace('\r', "\n")
         } else {
             text
@@ -2663,17 +2672,19 @@ impl TextIO {
         self.read_source()?;
         let mut s = self.inner.borrow_mut();
         let text = s.text.as_ref().expect("loaded");
+        let ends = s.newline.as_deref().unwrap_or("\n");
         let mut end = s.at;
         let mut line = String::new();
         while end < text.len() {
             let c = text[end];
             line.push(c);
             end += 1;
-            if c == '\n' {
-                break;
-            }
-            if c == '\r' {
-                if text.get(end) == Some(&'\n') {
+            if !ends.is_empty() {
+                if line.ends_with(ends) {
+                    break;
+                }
+            } else if c == '\r' || c == '\n' {
+                if c == '\r' && text.get(end) == Some(&'\n') {
                     line.push('\n');
                     end += 1;
                 }
