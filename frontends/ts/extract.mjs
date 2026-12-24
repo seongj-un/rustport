@@ -1148,6 +1148,32 @@ function onlyGivesValue(call) {
   return decl !== undefined && isProjectFile(decl.getSourceFile()) && ts.findAncestor(decl, ts.isFunctionLike) !== undefined;
 }
 
+/** What `node` assigns to: `x` of `x = 1`, `x += 1`, `x++` and `for (x of
+ * ..)`, and each target of a pattern (`[a[i], { b: this.c }] = ..`). */
+function* assignedBy(node) {
+  if (ts.isBinaryExpression(node) && ASSIGNMENTS.has(node.operatorToken.kind)) yield* targetsOf(node.left);
+  else if ((ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node))
+    && (node.operator === ts.SyntaxKind.PlusPlusToken || node.operator === ts.SyntaxKind.MinusMinusToken)) yield node.operand;
+  else if ((ts.isForOfStatement(node) || ts.isForInStatement(node)) && !ts.isVariableDeclarationList(node.initializer)) {
+    yield* targetsOf(node.initializer);
+  }
+}
+
+function* targetsOf(target) {
+  const e = bare(target);
+  if (ts.isArrayLiteralExpression(e)) for (const part of e.elements) yield* targetsOf(part);
+  else if (ts.isSpreadElement(e)) yield* targetsOf(e.expression);
+  // `[x = 1] = ..`
+  else if (ts.isBinaryExpression(e)) yield* targetsOf(e.left);
+  else if (ts.isObjectLiteralExpression(e)) {
+    for (const p of e.properties) {
+      if (ts.isShorthandPropertyAssignment(p)) yield p.name;
+      else if (ts.isPropertyAssignment(p)) yield* targetsOf(p.initializer);
+      else if (ts.isSpreadAssignment(p)) yield* targetsOf(p.expression);
+    }
+  } else yield target;
+}
+
 /** The unit a function name stands for when it is passed as a callback
  * (`rooms.forEach(markBooked)`): a function declaration, or a `const`
  * holding an arrow or function expression, also through an import. */
@@ -1332,11 +1358,7 @@ function scanUnit(body, params) {
       if (node.finallyBlock) visit(node.finallyBlock, caught);
       return;
     }
-    if (ts.isBinaryExpression(node) && ASSIGNMENTS.has(node.operatorToken.kind)) changedAt(node.left);
-    if ((ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node))
-      && (node.operator === ts.SyntaxKind.PlusPlusToken || node.operator === ts.SyntaxKind.MinusMinusToken)) {
-      changedAt(node.operand);
-    }
+    for (const target of assignedBy(node)) changedAt(target);
     if (ts.isDeleteExpression(node)) changedAt(node.expression);
     if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
       const decl = resolvedDeclaration(node);
@@ -2344,34 +2366,13 @@ function classItem(node) {
   };
 }
 
-/** The variables a file assigns to, by symbol, read once per file: `x = 1`,
- * `x += 1`, `x++`, `[x, { y: x }] = ..`, `for (x of ..)`. */
+/** The variables a file assigns to, by symbol, read once per file. */
 const assignedNames = new Map();
 function assignedIn(sf) {
   if (assignedNames.has(sf)) return assignedNames.get(sf);
   const found = new Set();
-  const target = (e) => {
-    e = bare(e);
-    if (ts.isIdentifier(e)) found.add(namedSymbol(e));
-    else if (ts.isArrayLiteralExpression(e)) e.elements.forEach(target);
-    else if (ts.isSpreadElement(e)) target(e.expression);
-    // `[x = 1] = ..`
-    else if (ts.isBinaryExpression(e)) target(e.left);
-    else if (ts.isObjectLiteralExpression(e)) {
-      for (const p of e.properties) {
-        if (ts.isShorthandPropertyAssignment(p)) target(p.name);
-        else if (ts.isPropertyAssignment(p)) target(p.initializer);
-        else if (ts.isSpreadAssignment(p)) target(p.expression);
-      }
-    }
-  };
   const visit = (node) => {
-    if (ts.isBinaryExpression(node) && ASSIGNMENTS.has(node.operatorToken.kind)) target(node.left);
-    if ((ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node))
-      && (node.operator === ts.SyntaxKind.PlusPlusToken || node.operator === ts.SyntaxKind.MinusMinusToken)) target(node.operand);
-    if ((ts.isForOfStatement(node) || ts.isForInStatement(node)) && !ts.isVariableDeclarationList(node.initializer)) {
-      target(node.initializer);
-    }
+    for (const target of assignedBy(node)) if (ts.isIdentifier(bare(target))) found.add(namedSymbol(bare(target)));
     ts.forEachChild(node, visit);
   };
   visit(sf);

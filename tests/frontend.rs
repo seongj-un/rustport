@@ -1226,6 +1226,43 @@ fn first_values_of_lets_and_patterns_reach_the_functions_they_call() {
     assert_eq!(program.notes.len(), 1, "{:?}", program.notes);
 }
 
+/// Review of PR #215: a pattern on the left of an assignment changes what
+/// its targets are members of, as `xs[0] = 1` does: swapped elements,
+/// nested targets, defaults and the rest, and the variable of a loop.
+#[test]
+fn the_targets_of_a_pattern_are_changed() {
+    let program = read_main(
+        r#"const deck = [1, 2, 3];
+const nested = [{ n: [1] }];
+const still = [1, 2, 3];
+function swap(xs: number[], i: number): void { [xs[i], xs[0]] = [xs[0], xs[i]]; }
+function through(ys: number[]): void { swap(ys, 1); }
+function named(from: { a: number }, to: { a: number }): void { ({ a: to.a } = from); }
+function rest(xs: number[], out: { all: number[] }): void { [, ...out.all] = xs; }
+function looped(xs: number[], box: { x: number }): void { for (box.x of xs) console.log(box.x); }
+function local(xs: number[]): number { let a = 1, b = 2; [a, b] = [b, a]; return a + xs[0]; }
+function shuffle(): void { [deck[0], deck[1]] = [deck[1], deck[0]]; }
+function deep(xs: number[][]): void { [[nested[0].n[0] = 1]] = xs; }
+"#,
+    );
+    let mutated: Vec<(String, bool)> = constants(&program)
+        .into_iter()
+        .map(|(name, _, mutated, _)| (name, mutated))
+        .collect();
+    let expect = [("deck", true), ("nested", true), ("still", false)];
+    assert_eq!(mutated, expect.map(|(name, is)| (name.to_string(), is)));
+    let changed = |name: &str| -> Vec<bool> {
+        let function = function_of(&program, name);
+        function.params.iter().map(|p| p.mutated).collect()
+    };
+    assert_eq!(changed("swap"), [true, false]);
+    assert_eq!(changed("through"), [true]);
+    assert_eq!(changed("named"), [false, true]);
+    assert_eq!(changed("rest"), [false, true]);
+    assert_eq!(changed("looped"), [false, true]);
+    assert_eq!(changed("local"), [false]);
+}
+
 #[test]
 fn the_frontend_reads_nothing_outside_the_source_folder() {
     let dir = tempfile::tempdir().unwrap();
