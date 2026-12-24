@@ -91,6 +91,23 @@ pub fn snake_plain(name: &str) -> String {
     leading(words(name).join("_"), "n")
 }
 
+/// The module of a source file, from its path without the extension (`a/b`
+/// gives `a_b`). rustc loads no file for a `mod` whose name is not ASCII
+/// (E0754, issue #213), so other letters are left out: `2024년/결산_v2`
+/// gives `n2024_v2`, and a path without an ASCII letter or digit `module`.
+/// Two files can give one name; the callers number them ([`unique`]).
+pub fn module(path: &str) -> String {
+    let ascii: String = path
+        .chars()
+        .map(|c| if c.is_ascii() { c } else { '_' })
+        .collect();
+    if path.is_ascii() || ascii.contains(|c: char| c.is_ascii_alphanumeric()) {
+        snake_plain(&ascii)
+    } else {
+        "module".to_string()
+    }
+}
+
 /// `parse_result` and `parseResult` give `ParseResult`.
 pub fn pascal(name: &str) -> String {
     let joined: String = words(name)
@@ -158,6 +175,17 @@ mod tests {
         assert_eq!(screaming("maxAmount"), "MAX_AMOUNT");
         assert_eq!(screaming("HELP"), "HELP");
         assert_eq!(snake("입금"), "입금");
+        for (path, want) in [
+            ("a/parseArgs", "a_parse_args"),
+            ("_", "n"),
+            ("도구/계산", "module"),
+            ("도구/_", "module"),
+            ("도구/main", "main"),
+            ("2024년/결산_v2", "n2024_v2"),
+            ("naïve/Übung", "na_ve_bung"),
+        ] {
+            assert_eq!(module(path), want, "{path}");
+        }
         assert!(is_plain_ident("abc_1"));
         assert!(!is_plain_ident("1abc"));
         assert!(!is_plain_ident("type"));

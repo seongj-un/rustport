@@ -487,8 +487,7 @@ pub fn generate(program: &Program, package: &str) -> Skeleton {
     let mut modules_by_file = BTreeMap::new();
     let mut used = BTreeSet::new();
     for module in &program.modules {
-        let stem = module.file.trim_end_matches(extension).replace('/', "_");
-        let mut name = names::snake_plain(&stem);
+        let mut name = names::module(module.file.trim_end_matches(extension));
         if RESERVED_MODULES.contains(&name.as_str())
             || (python && RESERVED_PY_MODULES.contains(&name.as_str()))
             || core_runtime(python).reserves(&name)
