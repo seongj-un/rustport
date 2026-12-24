@@ -1752,6 +1752,154 @@ int main(void) { struct leaf l = {1}; common c = {2}; return leaf(l) + both(c) +
     );
 }
 
+/// Review of PR #264: `main.c` reads the header that names `struct node`,
+/// and so does the file that defines it. A `struct node` that a third file
+/// keeps to itself is another type, not a second answer.
+#[test]
+fn a_type_a_header_names_is_the_one_of_the_file_that_reads_the_header() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, source) in [
+        (
+            "types.h",
+            "typedef struct node node;\nstruct edge;\nint first(const node *n);\nint last(const struct edge *e);\n",
+        ),
+        (
+            "list.c",
+            "#include \"types.h\"
+struct node { int value; };
+struct edge { int to; };
+int first(const node *n) { return n->value; }
+int last(const struct edge *e) { return e->to; }
+",
+        ),
+        (
+            "tree.c",
+            "struct node { double depth; };
+struct edge { double weight; };
+double depth(struct node n, struct edge e) { return n.depth + e.weight; }
+",
+        ),
+        (
+            "main.c",
+            "#include \"types.h\"
+static int again(const node *n) { return first(n); }
+static int twice(const struct edge *e) { return last(e); }
+int main(void) { return again(0) + twice(0); }
+",
+        ),
+    ] {
+        fs::write(dir.path().join(name), source).unwrap();
+    }
+    let program = extract_c(dir.path(), None).unwrap();
+    let skeleton = skeleton::generate(&program, "announced");
+    let files = skeleton.render_alone().files;
+    let main = &files["src/main_c.rs"];
+    for want in [
+        "use crate::list::{Edge, Node};",
+        "fn again(mut n: &Node) -> i32",
+        "fn twice(mut e: &Edge) -> i32",
+    ] {
+        assert!(main.contains(want), "{want}\n{main}");
+    }
+    let tree = &files["src/tree.rs"];
+    assert!(tree.contains("pub depth: f64"), "{tree}");
+}
+
+/// Issue #279: a header that is read after two others has the `num` of
+/// either, and took the first. The same type twice is no question.
+#[test]
+fn a_name_with_two_meanings_is_left_to_the_model() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, source) in [
+        (
+            "a.h",
+            "typedef int num;\ntypedef long size;\ntypedef enum { A } kind;\n",
+        ),
+        (
+            "b.h",
+            "typedef long long num;\ntypedef long size;\ntypedef enum { B } kind;\n",
+        ),
+        (
+            "common.h",
+            "static inline int one(num n) { return n > 0; }
+static inline int two(size n) { return n > 0; }
+static inline int three(kind k) { return k == 0; }
+",
+        ),
+        (
+            "first.c",
+            "#include \"a.h\"
+#include \"common.h\"
+int first(num n) { return one(n) + two(1) + three(A); }
+",
+        ),
+        (
+            "main.c",
+            "#include \"b.h\"
+#include \"common.h\"
+int first(int n);
+int main(void) { return one(3) + first(2) + three(B); }
+",
+        ),
+    ] {
+        fs::write(dir.path().join(name), source).unwrap();
+    }
+    let program = extract_c(dir.path(), None).unwrap();
+    let skeleton = skeleton::generate(&program, "meanings");
+    let why = |name: &str| {
+        let slot = skeleton.slots.iter().find(|s| s.ts_name == name).unwrap();
+        slot.unmapped.clone()
+    };
+    for (name, text) in [("one", "num"), ("three", "kind")] {
+        let why = why(name).unwrap_or_default();
+        let want = format!("{text}(정의가 a.h, b.h에 따로 있음)");
+        assert!(why.contains(&want), "{name}: {why}");
+    }
+    assert_eq!((why("two"), why("first")), (None, None));
+}
+
+/// Issue #279: the reason names files, whose paths may be long, once for
+/// each field.
+#[test]
+fn a_long_path_is_cut_in_a_reason() {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |name: &str, source: &str| {
+        let path = dir.path().join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, source).unwrap();
+    };
+    let deep = vec!["d".repeat(100); 4].join("/");
+    for part in ["a", "b"] {
+        write(
+            &format!("{deep}/{part}.c"),
+            "struct node { int one; };
+int own(struct node *n);
+",
+        );
+    }
+    write(
+        "main.c",
+        "struct node;
+struct pair { struct node *left, *right; };
+int main(void) { struct pair p = {0, 0}; return p.left == p.right; }
+",
+    );
+    let program = extract_c(dir.path(), None).unwrap();
+    let Some(Item::Interface(pair)) = module(&program, "main.c").items.first() else {
+        panic!("{program:#?}");
+    };
+    for field in &pair.fields {
+        let Type::CPointer { target, .. } = &field.ty else {
+            panic!("{field:?}");
+        };
+        let Type::Other { text } = target.as_ref() else {
+            panic!("{field:?}");
+        };
+        assert!(text.starts_with("struct node(정의가 ddd"), "{text}");
+        assert_eq!((text.len(), text.ends_with("...")), (303, true), "{text}");
+    }
+}
+
 /// Issue #235: two headers may each define a struct of one name; a file has
 /// the one of the header it reads, and imported both (`E0252`).
 #[test]
@@ -2316,6 +2464,37 @@ int main(void) { return one.mode + two[1].on + deep.base.mode + dim.at + lit.at;
     }
 }
 
+/// Issue #279: a struct without a name has its place in the list of values,
+/// so the bit fields after it are cut to their own widths. `big` was cut to
+/// the three bits of `low` and the whole struct became zero. GCC 14 prints
+/// 8 and 0 for `first`, 0, 8 and 1 for `second`.
+#[test]
+fn a_member_without_a_name_keeps_the_widths_of_the_others_in_place() {
+    let program = program_of(
+        "struct early { struct { int p; }; int big; unsigned low : 3; };
+struct later { int big; unsigned low : 3; int : 4; union { int q; char r; }; int last; };
+struct plain { struct { int p; }; int big; };
+static const struct early first = {.big = 8, .low = 0};
+static const struct later second = {.low = 8, .last = 8, .q = 1};
+static const struct plain third = {.big = 8};
+int main(void) { return first.big + second.last + third.big; }
+",
+    );
+    let skeleton = skeleton::generate(&program, "unnamed");
+    let code = &skeleton.render_alone().files["src/main_c.rs"];
+    // The rules have no field for the member, so the model writes the values.
+    for (name, signature) in [
+        ("first", "pub fn FIRST() -> Early"),
+        ("second", "pub fn SECOND() -> Later"),
+        ("third", "pub fn THIRD() -> Plain"),
+    ] {
+        let slot = skeleton.slots.iter().find(|s| s.ts_name == name);
+        let slot = slot.unwrap_or_else(|| panic!("{name} has a value\n{code}"));
+        assert_eq!(slot.signature.as_deref(), Some(signature));
+        assert_eq!(slot.rule_body, None, "{name}");
+    }
+}
+
 /// Issue #181: a line of C is a kilobyte of Rust (`int T[1000] = {1};`), and
 /// a struct of two of the one before it doubles forty times: the values of a
 /// program have a limit too, and a size is looked up, not added up again.
@@ -2433,5 +2612,72 @@ int main(void) {
             "{start} {why}\n{:#?}",
             skeleton.notes
         );
+    }
+}
+
+/// Issue #195: a function or variable of an included file that is neither
+/// `.c` nor `.h` was left out without a word, and a table only that
+/// function changes became a constant. The conversion stops and says where.
+#[test]
+fn a_declaration_of_an_included_file_that_is_not_read_stops() {
+    const MAIN: &str = "static char names[2][4] = {\"ab\", \"cd\"};
+#include \"parts/edit.inc\"
+int main(void) { edit(); return names[0][0]; }
+";
+    let stop = |files: &[(&str, &str)]| -> Option<String> {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, source) in files {
+            let path = dir.path().join("src").join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, source).unwrap();
+        }
+        let input = rustport::convert::read_input(dir.path(), Some(rustport::lang::Lang::C));
+        input.err().map(|error| {
+            assert_eq!(error.kind(), rustport::error::ErrorKind::Usage);
+            error.to_string()
+        })
+    };
+    let edit = "/* one */\n\nstatic void edit(void) { names[0][0] = 'X'; }\nstatic int more;\n";
+    let error = stop(&[("main.c", MAIN), ("parts/edit.inc", edit)]).unwrap();
+    assert!(
+        error.contains("parts/edit.inc:3: static void edit(void) { names[0][0] = 'X'; }"),
+        "{error}"
+    );
+    // One line for each file.
+    assert_eq!(error.matches("edit.inc:").count(), 1, "{error}");
+    // Whatever kind of declaration it is, in a file of any name, read by a
+    // header.
+    for (declaration, line) in [
+        ("unsigned char logo[] = {1, 2};", 1),
+        ("extern int size;\nint size = 3;", 2),
+        ("struct edge { int from; };", 1),
+        ("struct edge;\nenum { LIMIT = 4 };", 2),
+        ("typedef int number;", 1),
+        ("#define F(n) int n(void) { return 1; }\nF(one)", 2),
+    ] {
+        let error = stop(&[
+            ("main.c", "#include \"a.h\"\nint main(void) { return 0; }\n"),
+            ("a.h", "#include \"data\"\n"),
+            ("data", declaration),
+        ]);
+        let place = format!("data:{line}: {}", declaration.lines().last().unwrap());
+        assert!(
+            error.as_ref().is_some_and(|e| e.contains(&place)),
+            "{declaration}: {error:?}"
+        );
+    }
+    // Nothing of the program is lost with macros, prototypes, and the
+    // values of a table the rules read.
+    for (main, part) in [
+        (
+            "#include \"part.inc\"\nint main(void) { return LIMIT; }\n",
+            "#define LIMIT 3\nint far(int n);\nextern int size;\nstruct edge;\n;\n",
+        ),
+        (
+            "static const int table[] = {\n#include \"part.inc\"\n};\nint main(void) { return table[0]; }\n",
+            "1, 2, 3\n",
+        ),
+    ] {
+        assert_eq!(stop(&[("main.c", main), ("part.inc", part)]), None);
     }
 }

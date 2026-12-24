@@ -981,6 +981,12 @@ pub const CLASS_USE_OUTSIDE_V1: &str = "class use outside the v1 range";
 /// project function of the same name is not marked.
 pub const STD_FUNCTION_OUTSIDE_V1: &str = "standard library function outside the v1 runtime";
 
+/// The `construct` of an [`Unsupported`] entry for the first declaration of
+/// a file a C program includes and the frontend does not read (`edit.inc`,
+/// issue #195): the program would lose it without a word, so `convert`
+/// stops before anything is written.
+pub const DECLARATION_NOT_READ: &str = "declaration in an included file that is not read";
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Unsupported {

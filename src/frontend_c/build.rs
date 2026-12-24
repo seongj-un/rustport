@@ -32,9 +32,9 @@ use super::ctype::{self, Base, CType};
 // stops on it before any model call, as for Python and TypeScript.
 // `STD_FUNCTION_OUTSIDE_V1`, a standard function the runtime lacks, too.
 use crate::ir::{
-    EnumDecl, EnumMember, FILE_OPERATION_OUTSIDE_V1, Field, Function, Import, ImportedName,
-    Interface, Item, Module, Param, Program, SCHEMA_VERSION, STD_FUNCTION_OUTSIDE_V1, Snippet,
-    Span, Type, TypeAlias, Unsupported,
+    DECLARATION_NOT_READ, EnumDecl, EnumMember, FILE_OPERATION_OUTSIDE_V1, Field, Function, Import,
+    ImportedName, Interface, Item, Module, Param, Program, SCHEMA_VERSION, STD_FUNCTION_OUTSIDE_V1,
+    Snippet, Span, Type, TypeAlias, Unsupported,
 };
 use crate::skeleton::RUNTIME_C_ON_USE;
 use crate::text::cut;
@@ -48,10 +48,47 @@ pub struct Unit {
     pub decls: Vec<(String, Value)>,
 }
 
-/// The project file (relative to `src`) clang names `raw` by, if any:
-/// what [`clang::top_level_decls`] keeps.
-pub fn project_file_of(raw: &str, sources: &BTreeMap<String, String>) -> Option<String> {
-    project_file(raw, sources)
+/// The file clang names `raw` by, what [`clang::top_level_decls`] keeps: a
+/// project file relative to `src`, or one the program includes that
+/// `sources` lacks (`edit.inc`, a link), for [`unread`]. `None` for a system
+/// header and for what clang makes up (`<built-in>`).
+pub fn file_of(raw: &str, sources: &BTreeMap<String, String>) -> Option<String> {
+    if raw.starts_with(['/', '<']) {
+        return None;
+    }
+    let plain = || raw.trim_start_matches("./").to_string();
+    Some(project_file(raw, sources).unwrap_or_else(plain))
+}
+
+/// The entry for a declaration of an included file that is not read, if the
+/// program loses something with it: a prototype says nothing more than the
+/// calls. `text` is the file's, when it can be read.
+pub fn unread(file: &str, node: &Value, text: &str) -> Option<Unsupported> {
+    let lost = match clang::kind(node) {
+        "FunctionDecl" => clang::children(node)
+            .iter()
+            .any(|child| clang::kind(child) == "CompoundStmt"),
+        "VarDecl" => {
+            node.get("init").is_some()
+                || node.get("storageClass").and_then(Value::as_str) != Some("extern")
+        }
+        "RecordDecl" => record_is_complete(node),
+        "EnumDecl" | "TypedefDecl" => true,
+        _ => false,
+    };
+    if !lost {
+        return None;
+    }
+    let (line, column) = line_col(text, node_offset(node).unwrap_or(0));
+    let source = text.lines().nth(line as usize - 1);
+    let shown = source.or(clang::name(node)).unwrap_or("").trim();
+    Some(Unsupported {
+        file: file.to_string(),
+        line,
+        column,
+        construct: DECLARATION_NOT_READ.into(),
+        excerpt: shown.chars().take(EXCERPT_CHARS).collect(),
+    })
 }
 
 /// The headers of the C11 standard library.
@@ -100,7 +137,8 @@ const HEADERS_OUTSIDE_V1: &[(&str, &str)] = &[
 const EXCERPT_CHARS: usize = 120;
 
 /// Most bytes of a reason, which may have a text of the program in it (a
-/// `scanf` format, an `fopen` mode): the report has one for each call.
+/// `scanf` format, an `fopen` mode, the path of a file): the report has one
+/// for each call or field.
 const REASON_BYTES: usize = 300;
 
 /// A top-level declaration of a project file.
@@ -124,11 +162,13 @@ struct Place {
     module: String,
     item: String,
     kind: Kind,
-    /// A header declares it: the files that include the header see it.
-    header: bool,
+    /// The headers that declare it: the files that include one see it.
+    headers: BTreeSet<String>,
     /// The file that defines it; `None` when it is only named there
     /// (`struct entry;`).
     defined: Option<String>,
+    /// The type a typedef gives the name to, as clang writes it.
+    means: String,
 }
 
 /// The tags or typedefs of the program by name. Two files may each declare
@@ -142,7 +182,7 @@ impl Places {
         let places = self.0.entry(name.to_string()).or_default();
         match places.iter_mut().find(|p| p.module == place.module) {
             Some(known) => {
-                known.header |= place.header;
+                known.headers.extend(place.headers);
                 known.defined = known.defined.take().or(place.defined);
             }
             None => places.push(place),
@@ -162,7 +202,7 @@ impl Places {
     fn is_exported(&self, name: &str, module: &str) -> bool {
         let places = self.0.get(name).into_iter().flatten();
         places
-            .filter(|p| p.header)
+            .filter(|p| !p.headers.is_empty())
             .any(|p| p.module == module || p.defined.is_none())
     }
 }
@@ -972,7 +1012,8 @@ fn undecided(text: &str, places: &[&Place]) -> Type {
         text: if files.is_empty() {
             text.to_string()
         } else {
-            format!("{text}(정의가 {}{more}에 따로 있음)", files.join(", "))
+            let text = format!("{text}(정의가 {}{more}에 따로 있음)", files.join(", "));
+            cut(&text, REASON_BYTES)
         },
     }
 }
@@ -1353,8 +1394,14 @@ impl Builder<'_> {
                 module: module.clone(),
                 item,
                 kind,
-                header: decl.file.ends_with(".h"),
+                headers: Some(decl.file.clone())
+                    .filter(|file| file.ends_with(".h"))
+                    .into_iter()
+                    .collect(),
                 defined: complete.then(|| decl.file.clone()),
+                means: clang::qual_type(node)
+                    .map(|(written, plain)| plain.unwrap_or(written).to_string())
+                    .unwrap_or_default(),
             };
             // A tag that is also an ordinary name of the module.
             let tagged = |tag: &str, suffix: &str| {
@@ -1898,6 +1945,11 @@ impl Builder<'_> {
             }
             let Some(field_name) = clang::name(field) else {
                 self.mark(file, field, "anonymous struct member".into());
+                // A list has a value for a struct or union without a name,
+                // none for `int : 4;`.
+                if !is_bit_field {
+                    widths.push(None);
+                }
                 continue;
             };
             let ty = self.ty_text(text);
@@ -2016,11 +2068,21 @@ impl Builder<'_> {
             return Type::Boolean;
         }
         // Two headers may name one type twice (`typedef struct node node;`):
-        // where a file reads both, C has them the same.
+        // where a file reads both, C has them the same. A header read next
+        // to each may find another type in each.
         let typedefs = self.seen_from(&self.typedefs, name, &self.module);
-        let Some(place) = typedefs.first() else {
+        let Some((place, others)) = typedefs.split_first() else {
             return Type::Other { text: name.into() };
         };
+        let same = |p: &&Place| match p.kind {
+            Kind::Struct => place.kind == Kind::Struct,
+            Kind::Alias => place.kind == Kind::Alias && p.means == place.means,
+            // Each names an enum of its own.
+            Kind::Enum => false,
+        };
+        if !others.iter().all(same) {
+            return undecided(name, &typedefs);
+        }
         if place.kind != Kind::Struct {
             return named(place);
         }
@@ -2033,9 +2095,9 @@ impl Builder<'_> {
     }
 
     /// What `name` is in the files of `module`: its own definition, else
-    /// the one it reads (a header's), else any of the program, as a header
-    /// that only names a type (`struct node;`) leaves open. More than one
-    /// when two files have such a definition each.
+    /// the one it reads (a header's), else the one of a file that reads the
+    /// same header, which only names the type (`struct node;`), else any of
+    /// the program. More than one when two files have such a definition each.
     fn seen_from<'p>(&self, places: &'p Places, name: &str, module: &str) -> Vec<&'p Place> {
         let Some(places) = places.0.get(name) else {
             return Vec::new();
@@ -2045,15 +2107,30 @@ impl Builder<'_> {
             return vec![*own];
         }
         let with = |file: &str| self.readers.get(file);
-        let read_with = |p: &Place| {
-            let theirs = p.defined.as_deref().and_then(with);
-            theirs
-                .zip(with(module))
-                .is_some_and(|(theirs, own)| !theirs.is_disjoint(own))
+        let nobody = BTreeSet::new();
+        let own = with(module).unwrap_or(&nobody);
+        // The definitions of files read together with one of `these`.
+        let near = |these: &[&BTreeSet<&str>]| -> Vec<&'p Place> {
+            let theirs = |p: &Place| p.defined.as_deref().and_then(with);
+            let together = |p: &&Place| {
+                theirs(p).is_some_and(|theirs| these.iter().any(|t| !t.is_disjoint(theirs)))
+            };
+            defined.iter().copied().filter(together).collect()
         };
-        let read: Vec<&Place> = defined.iter().copied().filter(|p| read_with(p)).collect();
+        let read = near(&[own]);
         if !read.is_empty() {
-            read
+            return read;
+        }
+        // `list.c` and `main.c` read `list.h`; `tree.c`, with a type of that
+        // name to itself, does not.
+        let headers = places.iter().flat_map(|p| &p.headers);
+        let shared: Vec<&BTreeSet<&str>> = headers
+            .filter_map(|header| with(header))
+            .filter(|readers| !readers.is_disjoint(own))
+            .collect();
+        let named = near(&shared);
+        if !named.is_empty() {
+            named
         } else if !defined.is_empty() {
             defined
         } else {
@@ -2672,7 +2749,13 @@ impl Builder<'_> {
             "ImplicitValueInitExpr" => Some(Value::Null),
             "InitListExpr" => {
                 let widths = self.widths_in(node).unwrap_or_default();
-                list_elements(node)?
+                let elements = list_elements(node)?;
+                // A list with another number of values does not say which
+                // field each is for.
+                if !widths.is_empty() && widths.len() != elements.len() {
+                    return None;
+                }
+                elements
                     .iter()
                     .enumerate()
                     .map(|(at, element)| {

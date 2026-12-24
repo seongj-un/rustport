@@ -176,7 +176,11 @@ fn read_input_inner(
                     *slot = Some(facts);
                     program
                 }
-                None => frontend_c::extract_c(&src, build)?,
+                None => {
+                    let program = frontend_c::extract_c(&src, build)?;
+                    unread_declarations(&program)?;
+                    program
+                }
             }
         }
         Lang::Ts => {
@@ -384,6 +388,25 @@ fn unresolved_imports(program: &ir::Program) -> Result<(), Error> {
     }
     Err(Error::usage(format!(
         "import한 파일을 소스 폴더에서 찾지 못했습니다(쓴 경로, .ts, /index.ts, .js 자리의 .ts 순으로 찾습니다): {}",
+        found.join("; ")
+    )))
+}
+
+/// A usage error when a C program includes a file the frontend does not read
+/// and that declares something (issue #195): the skeleton would not have it,
+/// and a table only its functions change would be a constant.
+fn unread_declarations(program: &ir::Program) -> Result<(), Error> {
+    let found: Vec<String> = program
+        .unsupported
+        .iter()
+        .filter(|u| u.construct == ir::DECLARATION_NOT_READ)
+        .map(|u| escape_controls(&format!("{}:{}: {}", u.file, u.line, u.excerpt)))
+        .collect();
+    if found.is_empty() {
+        return Ok(());
+    }
+    Err(Error::usage(format!(
+        "#include한 파일에 함수, 변수, 타입이 있지만 읽지 못합니다. src 안의 .c와 .h만 읽고 링크는 따라가지 않습니다. 이름을 .h로 바꾸거나 내용을 .c나 .h로 옮겨 주세요: {}",
         found.join("; ")
     )))
 }
