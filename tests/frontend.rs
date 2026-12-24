@@ -1263,6 +1263,40 @@ function deep(xs: number[][]): void { [[nested[0].n[0] = 1]] = xs; }
     assert_eq!(changed("local"), [false]);
 }
 
+/// Review of PR #215: the files a destructuring's first value and defaults
+/// write are recorded with its names, whose value one function computes.
+#[test]
+fn the_file_calls_of_a_destructuring_are_recorded() {
+    let program = read_main(
+        r#"import { mkdirSync, writeFileSync } from "node:fs";
+const [made, n] = [mkdirSync("d", { mode: 0o700 }), 1];
+const { x = writeFileSync("x", "y") } = { x: undefined };
+const [p, q] = [1, 2];
+"#,
+    );
+    let calls: Vec<(&str, Vec<&str>)> = program.modules[0]
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Const(c) => {
+                let calls = c.file_modes.iter().map(|m| m.call.as_str()).collect();
+                Some((c.name.as_str(), calls))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        calls,
+        [
+            ("made", vec!["mkdirSync"]),
+            ("n", vec!["mkdirSync"]),
+            ("x", vec!["writeFileSync"]),
+            ("p", vec![]),
+            ("q", vec![]),
+        ]
+    );
+}
+
 #[test]
 fn the_frontend_reads_nothing_outside_the_source_folder() {
     let dir = tempfile::tempdir().unwrap();

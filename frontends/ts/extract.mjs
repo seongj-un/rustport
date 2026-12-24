@@ -2453,11 +2453,14 @@ function topLevelPattern(statement, decl, module, topLevel) {
   }
   const kept = bound.filter((el) => !runtime.includes(el));
   if (bound.length === 0) markUnsupported(statement, "top-level destructuring that binds no name");
+  const modes = kept.length > 0 ? fileModesOf(code) : [];
   const items = kept.map((el) => {
     const item = constItem(statement, el);
     item.mutated = reassigned(el);
     if (mayBeMissing(el)) item.ty = orUndefined(item.ty);
     if (kept.length > 1) item.pattern = kept.map((k) => k.name.text);
+    // One function computes the value for all of them.
+    if (modes.length > 0) item.file_modes = modes;
     return item;
   });
   module.items.push(...items);
