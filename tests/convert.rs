@@ -610,6 +610,41 @@ fn every_fixture_skeleton_passes_cargo_check() {
         jobs.contains("    #[serde(rename = \"process\")]\n    pub process_: String,"),
         "{jobs}"
     );
+    // A type parameter no field uses has a field of its own, which the
+    // constructors the rules write set.
+    let code = fs::read_to_string(dir.path().join("unused-params/src/main_ts.rs")).unwrap();
+    for expect in [
+        "pub struct Event<T> {\n    pub name: String,\n    pub size: f64,\n    #[serde(skip)]\n    pub unused_params: std::marker::PhantomData<T>,\n}",
+        "            count: 0.0,\n            unused_params: std::marker::PhantomData,\n",
+        "pub struct Stack<T> {\n    pub items: Vec<T>,\n}",
+    ] {
+        assert!(code.contains(expect), "{expect}\n{code}");
+    }
+    let code = fs::read_to_string(dir.path().join("unused-params-py/src/main_py.rs")).unwrap();
+    for expect in [
+        "            size: size.unwrap_or_else(|| 1),\n            unused_params: std::marker::PhantomData,\n",
+        "    pub unused_params: std::marker::PhantomData<(K, T)>,\n",
+    ] {
+        assert!(code.contains(expect), "{expect}\n{code}");
+    }
+    // Issue #150: a type that names a refused one is refused with it, and a
+    // refused one leaves no unnamed struct behind.
+    let holder = |rel: &str| fs::read_to_string(dir.path().join(rel)).unwrap();
+    let code = holder("refused-holder/src/main_ts.rs");
+    assert!(code.contains("pub struct CardScore {"), "{code}");
+    for gone in ["struct Team", "struct Player", "struct Bad"] {
+        assert!(!code.contains(gone), "{gone}\n{code}");
+    }
+    let report = holder("refused-holder/rustport-report.json");
+    assert!(
+        report.contains("main.ts: Player: 필드 team: 필드 budget: bigint"),
+        "{report}"
+    );
+    let code = holder("refused-holder-py/src/main_py.rs");
+    assert!(code.contains("pub struct Card {"), "{code}");
+    for gone in ["struct Team", "struct Player"] {
+        assert!(!code.contains(gone), "{gone}\n{code}");
+    }
     // A class of a `NamedTuple(...)` call has its fields and the
     // constructor the rules write; one whose fields nothing types and one
     // of a base nothing knows are left out.
