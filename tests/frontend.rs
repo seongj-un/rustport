@@ -2146,6 +2146,31 @@ fn a_function_given_back_and_used_at_once_is_not_kept() {
     assert_eq!(found, expected);
 }
 
+/// `other.name = ".."` of an `any` says nothing about the classes that have a
+/// `name`, and nothing about another member of an `any`.
+const THROUGH_ANY: &str = r#"const shown: (() => string)[] = [];
+interface Named { name: string }
+function keep(item: Named): void { shown.push(() => item.name); }
+class Row {
+  raw: any = { item: { name: "a" } };
+  size = 1;
+  show(): void { keep(this.raw.item); }
+  sized(): void { shown.push(() => String(this.size)); } // refused
+}
+function edit(other: any): void { other.name = "x"; }
+function resize(row: Row): void { row.size = 2; }
+const row = new Row();
+row.show(); row.sized(); edit({ name: "b" }); resize(row);
+console.log(shown.map((f) => f()));
+"#;
+
+#[test]
+fn an_assignment_through_an_unknown_type_is_no_change_of_a_kept_object() {
+    let (found, expected) = refused_lines(THROUGH_ANY);
+    assert_eq!(expected.len(), 1);
+    assert_eq!(found, expected);
+}
+
 /// Functions over what changes that are called and done with, or given to a
 /// library function that says nothing about them.
 const ONLY_CALLED: &str = r#"interface Todo { text: string; done: boolean }

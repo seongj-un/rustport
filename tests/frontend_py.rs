@@ -6519,6 +6519,84 @@ fn a_function_given_back_and_used_at_once_is_not_kept() {
     assert_eq!(found, expected);
 }
 
+/// `other.text = ".."` on an object of unknown type is no proof that a class
+/// with a `text` changes: the place is noted. What a function in a function
+/// gives back stays where the call's result does.
+const THROUGH_UNKNOWN: &str = r#"from __future__ import annotations
+from typing import Callable, Optional
+
+shown: list[Callable[[], object]] = []
+
+
+class Text:
+    def __init__(self, text: str) -> None:
+        self.text = text
+        self.note = ""
+
+    def format(self) -> None:
+        shown.append(lambda: self.text)
+
+    def noted(self) -> None:
+        shown.append(lambda: self.note)  # refused
+
+
+def edit(other) -> None:
+    other.text = "x"
+
+
+def note(other: Text) -> None:
+    other.note = "n"
+
+
+class Mock:
+    def __init__(self, rebuild: Callable[[], object]) -> None:
+        self.rebuild = rebuild
+
+
+class Model:
+    def __init__(self) -> None:
+        self.mock: Optional[Mock] = None
+        self.name = ""
+
+
+def mocks(model: Model) -> None:
+    def attempt(read: Callable[[Model], object]) -> Callable[[], object]:
+        def handler() -> object:  # refused
+            return read(model)
+
+        return handler
+
+    model.mock = Mock(rebuild=attempt(lambda m: m.name))
+    model.name = "late"
+
+
+text = Text("t")
+text.format()
+text.noted()
+edit(Text("a"))
+note(text)
+model = Model()
+mocks(model)
+print([f() for f in shown], model.mock.rebuild())
+"#;
+
+#[test]
+fn an_assignment_through_an_unknown_type_is_noted_and_not_refused() {
+    let (found, expected) = refused_lines(THROUGH_UNKNOWN);
+    assert_eq!(expected.len(), 2);
+    assert_eq!(found, expected);
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("main.py"), THROUGH_UNKNOWN).unwrap();
+    let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+    let notes: Vec<&String> = program
+        .notes
+        .iter()
+        .filter(|n| n.starts_with("담아 두는 콜백은"))
+        .collect();
+    assert_eq!(notes.len(), 1);
+    assert!(notes[0].ends_with(": main.py:13 self"), "{notes:?}");
+}
+
 /// Functions over what changes that are called and done with, and properties
 /// with a setter, which are values.
 const ONLY_CALLED: &str = r##"from __future__ import annotations

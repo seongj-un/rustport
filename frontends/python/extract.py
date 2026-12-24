@@ -5820,13 +5820,13 @@ class FunctionValues:
                 named = home.name if not isinstance(home, ast.Lambda) else e.targets[0].id if (
                     isinstance(e, ast.Assign) and isinstance(e.targets[0], ast.Name)) else None
                 if named is not None:
-                    # A function in the function gives it back to its calls.
+                    # A function in the function gives it back to its calls,
+                    # and to those who get to call it where it stays.
+                    flow.into.append((an, home))
                     for place in self.places(an, named):
                         call = self.parents.get(place)
                         if isinstance(call, ast.Call) and call.func is place:
                             flow.into.append((an, call))
-                        elif isinstance(place, ast.Name):
-                            flow.stays = True
                     return
                 # `map(lambda n: lambda: ..., names)`
                 if not isinstance(e, ast.Call) or an.scope.dotted(e.func) != ("builtin", None, "map"):
@@ -6304,20 +6304,33 @@ class FunctionValues:
     def changes_given(self, an, node):
         """The names of the objects a function takes when it is made and
         changes: its copy would be the one that changes."""
+        inner = lambda f: self.program.units.get((an.unit.rel, f"{an.unit.qualname}.<{f.lineno}:{f.col_offset}>"))  # noqa: E731
         if isinstance(node, FUNCTION_NODES):
-            unit = self.program.units.get((an.unit.rel, f"{an.unit.qualname}.<{node.lineno}:{node.col_offset}>"))
+            unit = inner(node)
             places = [*node.args.posonlyargs, *node.args.args]
             pairs = [*zip(reversed(places), reversed(node.args.defaults)), *zip(node.args.kwonlyargs, node.args.kw_defaults)]
             given = [(place.arg, e) for place, e in pairs]
         else:
-            unit = self.program.units.get(self.function_of(an, node.args[0])) if node.args else None
+            called = node.args[0] if node.args else None
+            named = [f for f in self.inside(an.unit.node) if isinstance(called, ast.Name) and getattr(f, "name", None) == called.id and isinstance(f, FUNCTION_NODES)]
+            written = [called] if isinstance(called, ast.Lambda) else named
+            unit = inner(written[-1]) if written else self.program.units.get(self.function_of(an, called)) if called is not None else None
             params = unit.fn["params"] if unit else []
             given = [*((p["name"], e) for p, e in zip(params, node.args[1:])), *((k.arg, k.value) for k in node.keywords)]
         changed = {p["name"] for p in unit.fn["params"] if p["mutated"]} if unit else set()
         return {n for name, e in given if name in changed and e is not None for n in ast.walk(e) if isinstance(n, ast.Name)}
 
     def is_changed(self, member):
-        return member in self.changed_members or (None, member[1]) in self.changed_members
+        return member[0] is not None and member in self.changed_members
+
+    def may_change(self, members):
+        """Whether an attribute of one of the names is assigned on an object
+        of unknown type (`other.text = ".."`): no proof that it is this one."""
+        return any((None, name) in self.changed_members for _, name in members)
+
+    def fields_of(self, cls):
+        fields = self.program.classes[cls]["fields"] if cls in self.program.classes else []
+        return [(self.family(cls), f["name"]) for f in fields]
 
     @staticmethod
     def argument(call, param, index):
@@ -6351,8 +6364,7 @@ class FunctionValues:
 
     def objects_change(self, cls):
         """Whether objects of a class change after they are made."""
-        fields = self.program.classes[cls]["fields"] if cls in self.program.classes else []
-        return any(self.is_changed((self.family(cls), f["name"])) for f in fields) or any(
+        return any(map(self.is_changed, self.fields_of(cls))) or any(
             unit.method and unit.method["mutates_this"] for (rel, name), unit in self.named
             if rel == cls[0] and name.startswith(f"{cls[1]}.")
         )
@@ -6363,11 +6375,11 @@ class FunctionValues:
         the object a method runs on. Where the unit changes the parameter
         later, or the class changes what is used, the copy would not show it,
         so the conversion stops. A copy of a parameter whose type the program
-        changes elsewhere is noted."""
+        changes elsewhere, or of an object it may change, is noted."""
         rel, unit = an.unit.rel, an.unit
         params = {p["name"]: p for p in unit.fn["params"]}
         refused = None
-        copies = []
+        copies = {}
         if bound:
             used, given = ast.walk(node), []
         else:
@@ -6391,10 +6403,14 @@ class FunctionValues:
                     ty = self.open(self.type_of(an, parent))
                     fixed = ty is not None and ty.get("kind") in UNCHANGEABLE_KINDS
                     changing = self.is_changed((family, field)) or not fixed and family in self.changed_whole
+                    used_of_it = [(family, field)]
                 else:
                     changing = self.objects_change(unit.cls)
+                    used_of_it = self.fields_of(unit.cls)
                 if changing or at in changed:
                     refused = refused or f"it uses {an.self_name}, which changes"
+                elif self.may_change(used_of_it):
+                    copies[f"{rel}:{node.lineno} {an.self_name}"] = None
             elif who in params:
                 ty = self.open(params[who]["ty"])
                 if ty.get("kind") in UNCHANGEABLE_KINDS:
@@ -6405,12 +6421,12 @@ class FunctionValues:
                     refused = refused or f"it uses the parameter {who}, which {unit.qualname} changes"
                     continue
                 self.holding.append(((rel, unit.qualname), list(params).index(who)))
-                if json.dumps(ty, sort_keys=True) in self.changed_types and f"{rel}:{node.lineno} {who}" not in self.copied + copies:
-                    copies.append(f"{rel}:{node.lineno} {who}")
+                if json.dumps(ty, sort_keys=True) in self.changed_types:
+                    copies[f"{rel}:{node.lineno} {who}"] = None
         if refused:
             self.program.mark_unsupported(rel, node, f"{CALLBACK_OUTSIDE_V1} ({refused})")
         else:
-            self.copied += copies
+            self.copied += [place for place in copies if place not in self.copied]
 
     def is_field(self, cls, name):
         """Whether `name` is a field of a class or of one it comes from."""
@@ -6453,6 +6469,8 @@ class FunctionValues:
                     continue
                 caller = (an.unit.rel, an.unit.qualname)
                 names = [p["name"] for p in an.unit.fn["params"]]
+                shown = " ".join(ast.unparse(argument).split())[:EXCERPT_CHARS]
+                members = []
                 if origin[:2] == caller and origin[-1] in names:
                     place = names.index(origin[-1])
                     stale = self.changes_after(an, call, origin, an.unit.fn["params"][place]["mutated"])
@@ -6460,12 +6478,16 @@ class FunctionValues:
                         self.holding.append((caller, place))
                 elif origin[0] == "self" and isinstance(argument, ast.Name) and argument.id == an.self_name:
                     stale = self.objects_change(origin[1])
+                    members = self.fields_of(origin[1])
                 elif origin[0] == "self":
-                    stale = self.family(origin[1]) in self.changed_whole or any(map(self.is_changed, self.members_of(an, argument)))
+                    members = self.members_of(an, argument)
+                    stale = self.family(origin[1]) in self.changed_whole or any(map(self.is_changed, members))
                 else:
                     stale = self.changes_after(an, call, origin, False)
+                if not stale and self.may_change(members):
+                    place = f"{an.unit.rel}:{call.lineno} {shown}"
+                    self.copied += [place] if place not in self.copied else []
                 if stale:
-                    shown = " ".join(ast.unparse(argument).split())[:EXCERPT_CHARS]
                     self.program.mark_unsupported(an.unit.rel, call, f"{CALLBACK_OUTSIDE_V1} (a function that stays uses {shown}, which changes)")
 
     def after(self, an, call, other, change, origin):

@@ -373,15 +373,15 @@ export function functionValues({
   }
 
   /** What the function in a function `home` gives back goes to where its
-   * name is called; where the name goes is not followed: it stays. */
+   * name is called, and to those who get to call it where it stays. */
   function givenBack(flow, home, name) {
     const symbol = checker.getSymbolAtLocation(name);
     for (const place of namesAt(home)?.get(symbol) ?? []) {
       let e = place;
       while (bare(e.parent) !== e.parent) e = e.parent;
       if (ts.isCallExpression(e.parent) && e.parent.expression === e) flow.into.add(e.parent);
-      else if (!ts.isExportSpecifier(e.parent)) flow.stays = true;
     }
+    flow.into.add(home);
   }
 
   // --------------------------------------------- results used at once
@@ -705,7 +705,7 @@ export function functionValues({
     const changedAt = (e, node, making) => {
       const origin = originOf(e);
       for (const member of membersOf(e)) {
-        if (!(making && origin?.kind === ts.SyntaxKind.ThisKeyword)) changed.members.add(member);
+        if (member !== undefined && !(making && origin?.kind === ts.SyntaxKind.ThisKeyword)) changed.members.add(member);
         seen = true;
       }
       if (!changed.places.has(origin)) changed.places.set(origin, []);
@@ -729,7 +729,9 @@ export function functionValues({
         inPlace(member.expression, constructing);
         const own = member.expression.kind === ts.SyntaxKind.ThisKeyword;
         if (own) seen = true;
-        if (!(own && constructing) && ts.isPropertyAccessExpression(member)) changed.members.add(checker.getSymbolAtLocation(member.name));
+        // One of an `any` has no symbol: that says nothing about a class.
+        const named = ts.isPropertyAccessExpression(member) ? checker.getSymbolAtLocation(member.name) : undefined;
+        if (named !== undefined && !(own && constructing)) changed.members.add(named);
       }
       if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)
         && (mutating.has(node.expression.name.text) || units.get(resolvedDeclaration(node))?.method?.mutates_this)) {
