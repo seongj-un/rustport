@@ -1039,13 +1039,22 @@ def folder_mode_of(call, name):
 COMPREHENSIONS = (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)
 
 
-def is_enum_member(cls, name):
-    """Whether `name = value` in the body of the enum `cls` is a member.
-    `__base` is not one, nor is `__doc__` (issue #201). In a class whose own
-    name starts with `_`, CPython (3.12 to 3.14) does take `__base` as one."""
-    if not name.startswith("__"):
-        return True
-    return cls.startswith("_") and not name.endswith("__")
+def enum_member(cls, name):
+    """The name of the member that `name = value` in the body of the enum
+    `cls` makes, None when it makes none, and whether the assignment says
+    how the enum behaves (`__str__ = ..`, `_ignore_ = ..`), as CPython (3.12
+    to 3.14) reads it. `__base` is no member (issue #201), except in a class
+    whose own name starts with `_`: there it is one, under the name that
+    Python gives a private name (`_Level__base` in `_Level`)."""
+    if name.startswith("__") and not name.endswith("__") and cls.strip("_"):
+        name = f"_{cls.lstrip('_')}{name}"
+    if len(name) > 4 and name[:2] == name[-2:] == "__" and "_" not in (name[2], name[-3]):
+        return None, name not in ("__doc__", "__module__", "__qualname__", "__slots__")
+    if len(name) > 2 and name[0] == name[-1] == "_" and "_" not in (name[1], name[-2]):
+        return None, True
+    if name.startswith(f"_{cls}__") and not name.endswith("__"):
+        return None, False
+    return name, False
 
 
 def parameter_names(args):
@@ -4404,11 +4413,15 @@ class Extractor:
         members = []
         for member in node.body:
             if isinstance(member, ast.Assign) and len(member.targets) == 1 and isinstance(member.targets[0], ast.Name):
-                if not is_enum_member(node.name, member.targets[0].id):
+                name, behaves = enum_member(node.name, member.targets[0].id)
+                if behaves or isinstance(member.value, ast.Lambda):
+                    self.program.mark_unsupported(rel, member, "enum member other than NAME = value")
+                    continue
+                if name is None:
                     continue
                 value = literal_of(member.value)
                 members.append({
-                    "name": member.targets[0].id,
+                    "name": name,
                     "value": json_literal(value) if value is not None else None,
                     "source": ast.unparse(member.value),
                 })

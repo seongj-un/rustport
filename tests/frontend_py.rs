@@ -2419,28 +2419,62 @@ fn a_field_that_starts_as_an_int_and_took_floats_is_a_number() {
     );
 }
 
-/// Issue #201: Python takes no name that starts with two underscores as a
-/// member of an enum (checked with CPython 3.12.13 and 3.14.6): `A` is 1
-/// here, not 101. In a class whose own name starts with an underscore it
-/// does take `__base`.
+/// Issues #201 and #280: which names of an enum are members, and under which
+/// name (checked with CPython 3.12.13, 3.13.15 and 3.14.7). `A` is 1 in
+/// `Level`, not 101. A class whose own name starts with an underscore does
+/// take `__base`, under its private name.
 #[test]
-fn enum_names_with_two_underscores_are_no_members() {
+fn enum_names_with_two_underscores_are_members_as_in_python() {
     let dir = tempfile::tempdir().unwrap();
-    let body = "    __base = 100\n    __doc__ = \"levels\"\n    A = auto()\n    _B = auto()\n";
-    fs::write(
-        dir.path().join("main.py"),
-        format!("from enum import Enum, auto\n\n\nclass Level(Enum):\n{body}\n\nclass _Level(Enum):\n{body}"),
-    )
-    .unwrap();
-    let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
-    let members = |name: &str| -> Vec<String> {
-        match program.item("main.py", name) {
+    let members = |name: &str, body: &[&str]| -> (Vec<String>, Vec<u32>) {
+        let body: String = body.iter().map(|l| format!("    {l}\n")).collect();
+        let text = format!("from enum import Enum, auto\n\nclass {name}(Enum):\n{body}");
+        fs::write(dir.path().join("main.py"), text).unwrap();
+        let program = extract_py(dir.path(), None).unwrap_or_else(|e| panic!("{e:?}"));
+        let names = match program.item("main.py", name) {
             Some(Item::Enum(e)) => e.members.iter().map(|m| m.name.clone()).collect(),
             other => panic!("{other:?}"),
+        };
+        for u in &program.unsupported {
+            assert_eq!(u.construct, "enum member other than NAME = value");
         }
+        (names, program.unsupported.iter().map(|u| u.line).collect())
     };
-    assert_eq!(members("Level"), ["A", "_B"]);
-    assert_eq!(members("_Level"), ["__base", "A", "_B"]);
+    let base = [
+        "__base = 100",
+        "__doc__ = 'levels'",
+        "A = auto()",
+        "_B = auto()",
+        "__ = 50",
+        "___ = 60",
+    ];
+    for (class, want) in [
+        ("Level", &["A", "_B", "__", "___"][..]),
+        ("_Level", &["_Level__base", "A", "_B", "__", "___"]),
+        ("__Level", &["_Level__base", "A", "_B", "__", "___"]),
+        ("_", &["__base", "A", "_B", "__", "___"]),
+    ] {
+        assert_eq!(
+            members(class, &base),
+            (want.iter().map(|w| w.to_string()).collect(), vec![]),
+            "{class}"
+        );
+    }
+    // What changes how the enum behaves stops, as `def __str__` does.
+    let stops = [
+        "A = 1",
+        "__str__ = lambda self: 'a'",
+        "__hash__ = None",
+        "_ignore_ = ['T']",
+        "_order_ = 'A'",
+        "__order__ = 'A'",
+        "shown = lambda self: 'a'",
+        "__slots__ = ()",
+    ];
+    assert_eq!(
+        members("Level", &stops),
+        (vec!["A".to_string()], (5..=10).collect())
+    );
 }
 
 /// Commands (`tests/fixtures/py/commands`): the subparsers object is typed
