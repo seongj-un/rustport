@@ -1308,6 +1308,7 @@ pub fn program(units: &[Unit], sources: &BTreeMap<String, String>, c_files: &[St
         float_sums: Vec::new(),
         inputs: Vec::new(),
         copy_changes: Vec::new(),
+        prints: Vec::new(),
         python: None,
     }
 }

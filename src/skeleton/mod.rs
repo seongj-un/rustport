@@ -31,6 +31,7 @@ mod go_rules;
 mod json_reads;
 mod mode_caps;
 pub use json_reads::JsonReads;
+use json_reads::on_a_line;
 use types::{RTy, Types};
 
 /// The JavaScript runtime every converted crate gets as `src/js.rs`.
@@ -245,7 +246,8 @@ pub struct Slot {
     /// What the prompt adds about this slot, a sentence each. Python: the
     /// patterns it uses that the rules wrote as statics of the module, and
     /// the runtime's `os.makedirs` (issue #182). TypeScript: the changes it
-    /// makes to what a function gave it (issue #156).
+    /// makes to what a function gave it (issue #156), and how Node shows
+    /// the values it prints (issue #268).
     pub hints: Vec<String>,
 }
 
@@ -1184,10 +1186,38 @@ impl Gen<'_> {
         found.into_iter().map(sentence).collect()
     }
 
+    /// What the prompt says about the values the code at `spans` of `file`
+    /// prints with `console.log` and its like (issue #268).
+    fn print_hint(&self, file: &str, spans: &[&ir::Span]) -> Option<String> {
+        let here = |line: &u32| spans.iter().any(|s| (s.line..=s.end_line).contains(line));
+        let prints = self.program.prints.iter();
+        let prints: Vec<&ir::Print> = prints.filter(|p| p.file == file && here(&p.line)).collect();
+        if prints.is_empty() {
+            return None;
+        }
+        let lines: BTreeSet<u32> = prints.iter().map(|p| p.line).collect();
+        let lines: Vec<String> = lines.iter().map(u32::to_string).collect();
+        let shapes: BTreeSet<String> = prints
+            .iter()
+            .flat_map(|p| &p.shapes)
+            .map(|s| format!("`{}` as `{}`", on_a_line(&s.text), on_a_line(&s.shape)))
+            .collect();
+        let mut hint = format!(
+            "The console calls in {} {} print something other than one text: write them as js::console_log(&js::format_log(&[..])) (js::console_error for error and warn), one js::Shown for each argument and for each item of `...x`.",
+            if lines.len() == 1 { "line" } else { "lines" },
+            lines.join(", "),
+        );
+        if !shapes.is_empty() {
+            let shapes = Vec::from_iter(shapes).join("; ");
+            hint.push_str(&format!(" Node shows {shapes}."));
+        }
+        Some(hint)
+    }
+
     /// What the prompt says about the patterns the code at `span` of
     /// `file` makes or uses, the copies it changes, and the runtime
     /// functions of `os`, `os.path` and `time` it calls.
-    fn hints(&self, file: &str, span: &ir::Span) -> Vec<String> {
+    fn hints_at(&self, file: &str, span: &ir::Span) -> Vec<String> {
         let here = |line: &u32| (span.line..=span.end_line).contains(line);
         let calls: BTreeSet<&str> = self
             .program
@@ -1261,6 +1291,13 @@ impl Gen<'_> {
                 Some(format!("`{call}{python}` is `py::ospath::{rust}`. {PATH}"))
             })
             .collect()
+    }
+
+    /// What the prompt says about the code at `spans` of `file`
+    /// ([`Slot::hints`]).
+    fn hints(&self, file: &str, spans: &[&ir::Span]) -> Vec<String> {
+        let hints = spans.iter().flat_map(|span| self.hints_at(file, span));
+        hints.chain(self.print_hint(file, spans)).collect()
     }
 
     /// Python: the thread-locals of the attributes of `class` the program
@@ -1497,7 +1534,7 @@ impl Gen<'_> {
                 writes_files: writes_files(&guard.source),
                 file_modes: Vec::new(),
                 regex_helper: self.regex_helper(&module.file, &guard.span),
-                hints: self.hints(&module.file, &guard.span),
+                hints: self.hints(&module.file, &[&guard.span]),
                 ts_source: guard.source.clone(),
                 rule_body: None,
             });
@@ -1561,6 +1598,7 @@ impl Gen<'_> {
                 .filter(|m| whole || (lines.0..=lines.1).contains(&m.line))
                 .cloned()
                 .collect();
+            let spans: Vec<&ir::Span> = run.iter().map(|s| &s.span).collect();
             let mut told = BTreeSet::new();
             self.slots.push(Slot {
                 id: format!("{rust_mod}::{name}"),
@@ -1579,9 +1617,9 @@ impl Gen<'_> {
                 writes_files: self.writes_files(&source, &file_modes),
                 file_modes,
                 regex_helper: run.iter().any(|s| self.regex_helper(&module.file, &s.span)),
-                hints: run
-                    .iter()
-                    .flat_map(|s| self.hints(&module.file, &s.span))
+                hints: self
+                    .hints(&module.file, &spans)
+                    .into_iter()
                     .filter(|hint| told.insert(hint.clone()))
                     .collect(),
                 ts_source: source,
@@ -1799,7 +1837,7 @@ impl Gen<'_> {
             file_modes: c.file_modes.clone(),
             rule_body,
             regex_helper: self.regex_helper(&module.file, &c.snippet.span),
-            hints: self.hints(&module.file, &c.snippet.span),
+            hints: self.hints(&module.file, &[&c.snippet.span]),
         });
     }
 
@@ -1829,7 +1867,7 @@ impl Gen<'_> {
             file_modes: c.file_modes.clone(),
             rule_body: None,
             regex_helper: false,
-            hints: self.hints(&module.file, &c.snippet.span),
+            hints: self.hints(&module.file, &[&c.snippet.span]),
         }
     }
 
@@ -2254,7 +2292,7 @@ impl Gen<'_> {
             writes_files: self.writes_files(&f.snippet.source, &f.file_modes),
             file_modes: f.file_modes.clone(),
             regex_helper: self.regex_helper(&module.file, &f.snippet.span),
-            hints: self.hints(&module.file, &f.snippet.span),
+            hints: self.hints(&module.file, &[&f.snippet.span]),
             ts_source: f.snippet.source.clone(),
             rule_body: None,
         }

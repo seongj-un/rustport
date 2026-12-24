@@ -1,7 +1,8 @@
 // What the converted program cannot do as Node does (issue #267): values
 // that differ on every run, timers, other processes and the network, npm
-// packages, the place of the program's own files, and an error printed
-// whole (its stack names files and lines of the original).
+// packages, the place of the program's own files, an error printed whole
+// (its stack names files and lines of the original), and the ways of
+// `console` to print that the runtime does not have (issue #268).
 //
 // Names count where they are mentioned, not only where they are called, so
 // `const id = randomUUID` and `rows.sort(() => Math.random())` count too.
@@ -10,6 +11,7 @@ import { isBuiltin } from "node:module";
 import ts from "typescript";
 
 import { errorValues } from "./error_values.mjs";
+import { printedShapes, STOPS } from "./print_values.mjs";
 import { bare, isAccess, keyOf, wrapped } from "./syntax.mjs";
 
 /** Modules of Node of which nothing can be converted; `x/promises` is also
@@ -35,7 +37,10 @@ const MEMBERS = {
   // `chdir`: the runtime opens files in the folder the program started in.
   process: new Set(["chdir", "hrtime", "uptime", "memoryUsage", "cpuUsage", "resourceUsage", "pid", "ppid", "version", "versions", "execPath"]),
   Math: new Set(["random"]),
-  console: new Set(["time", "timeEnd", "timeLog", "trace"]),
+  console: new Set([
+    "time", "timeEnd", "timeLog", "trace", "assert", "count", "countReset", "dir", "dirxml", "group", "groupCollapsed", "groupEnd", "table",
+  ]),
+  util: new Set(["inspect", "format", "formatWithOptions"]),
 };
 const GLOBAL_OBJECTS = new Set(["crypto", "process", "Math", "console", "globalThis", "global"]);
 /** Objects that may not go where they cannot be followed (`f(Math)`). */
@@ -47,9 +52,7 @@ const GLOBALS = new Set([
  * so is `readline.createInterface({ input: process.stdin })`, but not what
  * comes in pieces at its own time (`process.stdin.on("data", ..)`). */
 const STDIN = new Set(["fd", "isTTY"]);
-const PRINTS = new Set(["log", "error", "warn", "info", "debug", "dir", "table", "assert"]);
-/** Functions of `node:util` that write what the ones above print. */
-const FORMATS = new Set(["inspect", "format", "formatWithOptions"]);
+const PRINTS = new Set(["log", "error", "warn", "info", "debug"]);
 const EQUAL = new Set([ts.SyntaxKind.EqualsEqualsEqualsToken, ts.SyntaxKind.EqualsEqualsToken]);
 const UNEQUAL = new Set([ts.SyntaxKind.ExclamationEqualsEqualsToken, ts.SyntaxKind.ExclamationEqualsToken]);
 /** How many names set to one another are followed. */
@@ -70,7 +73,8 @@ const isImportMeta = (node) => ts.isMetaProperty(node) && node.keywordToken === 
 /** What the files `sources` of the program use of the above, as
  * `{ node, name, isTest }`, and the questions "was this file started
  * directly?" whose answer is certain, as `{ node, answer }`. `packages`
- * are the names in `uses` that are npm packages. */
+ * are the names in `uses` that are npm packages. `prints` are the calls of
+ * `console.log` that print more than one text, as `{ node, shapes }`. */
 export function nodeOnly({ checker, sources, isProjectFile, relOf }) {
   /** The other files each file imports. */
   const imports = new Map(sources.map((source) => {
@@ -167,8 +171,25 @@ export function nodeOnly({ checker, sources, isProjectFile, relOf }) {
     const from = ts.isIdentifier(callee) ? importedAs(callee) : undefined;
     return from !== undefined && plain(from.from) === module ? from.name : undefined;
   };
+  /** The member of a module or of a global object that `e` is
+   * (`path.join`); `STOPS` for a part of what stops the conversion. */
+  const memberOf = (e) => {
+    e = bare(e);
+    const named = (object, name) => (object === undefined ? undefined
+      : (!GLOBAL_OBJECTS.has(object) && object !== "process.stdin" && isPackage(object)) || MODULES.has(object) || memberUse(object, name) !== undefined
+        ? STOPS : `${object}.${name}`);
+    if (isAccess(e)) return named(objectOf(e.expression), keyOf(e)) ?? (memberOf(e.expression) === STOPS ? STOPS : undefined);
+    if (ts.isMetaProperty(e)) return STOPS;
+    if (!ts.isIdentifier(e)) return undefined;
+    if (GLOBALS.has(e.text) && isGlobal(e, e.text)) return STOPS;
+    const from = importedAs(e);
+    if (from !== undefined) return named(plain(from.from), from.name);
+    const decl = symbolOf(e)?.valueDeclaration;
+    return decl !== undefined && ts.isBindingElement(decl) && ts.isObjectBindingPattern(decl.parent) ? named(patternObject(decl, 0), nameIn(decl)) : undefined;
+  };
 
   const { isError, isOneError, isHanded, isHeld } = errorValues({ checker, sources: [...program], inProgram, symbolOf });
+  const { shapesOf, isText } = printedShapes({ checker, sources: [...program], inProgram, symbolOf, isHeld, memberOf });
   /** The function of `console` that `e` is: `console.error`, a name set to
    * it, `console.error.bind(console)`. */
   const printOf = (e, names = 0) => {
@@ -184,6 +205,20 @@ export function nodeOnly({ checker, sources, isProjectFile, relOf }) {
     if (ts.isBindingElement(decl)) return PRINTS.has(nameIn(decl)) && patternObject(decl, 0) === "console" ? nameIn(decl) : undefined;
     return ts.isVariableDeclaration(decl) && decl.initializer !== undefined ? printOf(decl.initializer, names + 1) : undefined;
   };
+
+  /** Whether `e`, `console` or a function of it given to something else,
+   * is asked there only to print one text. */
+  const printsOneText = (e) => {
+    const asked = checker.getContextualType(wrapped(e));
+    if (asked === undefined || (asked.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0) return false;
+    const functions = printOf(e) !== undefined ? [asked]
+      : checker.getPropertiesOfType(asked).filter((p) => PRINTS.has(p.name)).map((p) => checker.getTypeOfSymbol(p));
+    return functions.every((type) => {
+      const [signature] = checker.getNonNullableType(type).getCallSignatures();
+      return signature?.parameters.length === 1 && isText(checker.getTypeOfSymbol(signature.parameters[0]));
+    });
+  };
+  const prints = [];
 
   const packages = new Set();
   /** Whether nothing of the module `name` can be converted. */
@@ -212,14 +247,19 @@ export function nodeOnly({ checker, sources, isProjectFile, relOf }) {
         return from !== undefined && from.startsWith(".") === (how === "import") ? undefined : `${how}(..)`;
       }
       const print = printOf(node.expression);
-      if (print !== undefined && node.arguments.some(isError)) return `console.${print}(error)`;
-      const format = calledOf(node, "util");
-      if (FORMATS.has(format) && node.arguments.some(isError)) return `util.${format}(error)`;
+      if (print !== undefined) {
+        const [first, ...others] = node.arguments;
+        if (node.arguments.some(isError)) return `console.${print}(error)`;
+        const { shapes, why } = shapesOf([...node.arguments]);
+        if (why !== undefined) return `console.${print} of ${why}`;
+        if (others.length > 0 || (first !== undefined && (ts.isSpreadElement(first) || !isText(checker.getTypeAtLocation(first))))) prints.push({ node, shapes });
+      }
     }
     // `main().catch(console.error)`, `errors.forEach(console.error)`
     if (node.parent !== undefined && ts.isCallExpression(node.parent) && node.parent.expression !== node && printOf(node) !== undefined) {
       const callee = bare(node.parent.expression);
       if (isHanded(node.parent, node) || (isAccess(callee) && keyOf(callee) === "forEach" && isError(callee.expression))) return `console.${printOf(node)}(error)`;
+      if (ts.isExpression(node) && !printsOneText(node)) return `console.${printOf(node)} as a value`;
     }
     if (isAccess(node) || ts.isIdentifier(node)) {
       const p = node.parent;
@@ -313,5 +353,5 @@ export function nodeOnly({ checker, sources, isProjectFile, relOf }) {
     ts.forEachChild(node, visit);
   };
   sources.forEach(visit);
-  return { uses, answers, packages };
+  return { uses, answers, packages, prints };
 }

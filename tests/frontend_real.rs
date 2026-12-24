@@ -505,7 +505,7 @@ class Mem<T> {
 function viaGeneric<S extends Store<number>>(s: S): void { console.log(s.c1().length); }
 viaGeneric(new Mem(1));
 class Loose { d1(): number { return Date.now(); } } // runs
-function viaAny(c: any): void { console.log(c.d1()); }
+function viaAny(c: any): void { console.log(String(c.d1())); }
 viaAny(new Loose());
 class One { e1(): number { return 1; } }
 class Two { e1(): number { return Date.now(); } } // runs
@@ -552,7 +552,7 @@ class Text {
   toJSON(): number { return Date.now(); } // runs
   *[Symbol.iterator](): Generator<number> { yield Date.now(); } // runs
 }
-console.log(`${new Text()}`, JSON.stringify(new Text()), [...new Text()], kinds);
+console.log(`${new Text()}`, JSON.stringify(new Text()), [...new Text()], String(kinds));
 interface Format { i1(s: string): string }
 class Upper { i1(s: string): string { return s.toLocaleUpperCase("tr"); } } // runs
 function viaLocale(f: Format): void { console.log(f.i1("i")); }
@@ -1340,7 +1340,7 @@ fn what_only_node_can_do_stops_where_the_program_runs_it() {
         ("import path from \"path\";\nconsole.log(path.join(__dirname, \"data\"), import.meta.url);".to_string(), &["__dirname", "import.meta"]),
         ("import path, { posix } from \"node:path\";\nconsole.log(path.join(\"a\", \"b\"), posix.sep, path.posix.win32.sep, path.win32.join(\"a\", \"b\"));".to_string(), &["path.win32", "path.win32"]),
         ("process.chdir(\"a\");\nconsole.log(process.cwd());".to_string(), &["process.chdir"]),
-        ("import chalk from \"chalk\";\nimport type { Command } from \"commander\";\nconsole.log(chalk.red(\"a\"), chalk.blue(\"b\"), null as Command | null);".to_string(), &["chalk"]),
+        ("import chalk from \"chalk\";\nimport type { Command } from \"commander\";\nconsole.log(chalk.red(\"a\"), chalk.blue(\"b\"), null as Command | null);".to_string(), &["console.log of a value of the type any", "chalk"]),
         ("import \"dotenv/config\";\nconsole.log(1);".to_string(), &["dotenv/config"]),
         (caught("try { run(); } catch (e) { console.error(\"bad\", e); }"), &["console.error(error)"]),
         (caught("function report(e: unknown): void { console.error(e); }\ntry { run(); } catch (e) { report(e); }"), &["console.error(error)"]),
@@ -1350,7 +1350,7 @@ fn what_only_node_can_do_stops_where_the_program_runs_it() {
         (caught("try { run(); } catch (e) { const { stack } = e as Error; console.log(stack, (e as Error).stack); }"), &["Error.stack", "Error.stack"]),
         ("async function main(): Promise<void> {}\nmain().catch(console.error);".to_string(), &["console.error(error)"]),
         (caught("try { run(); } catch (e) { console.error(e instanceof Error ? e.message : e, String(e)); }"), &[]),
-        (caught("function log(x: unknown): void { console.log(x); }\ntry { run(); } catch (e) { log((e as Error).message); }\nlog(1);"), &[]),
+        (caught("function log(x: unknown): void { console.log(x); }\ntry { run(); } catch (e) { log((e as Error).message); }\nlog(1);"), &["console.log of a value of the type unknown"]),
         ("const d = JSON.parse(\"{}\");\nconsole.log(d, d.stack, [d.error]);".to_string(), &[]),
     ];
     let dir = tempfile::tempdir().unwrap();
@@ -1418,4 +1418,295 @@ test(\"x\", () => { console.log(x, Math.random()); });
         &[("main.ts", guard), ("cli.ts", other)],
     );
     assert_eq!(stops, ["require.main"]);
+}
+
+/// Issue #268: `console.log` of anything but one text says how Node shows
+/// each value: the keys in the order the program makes them, the name of the
+/// class, a key that may be missing. A value whose shape is not certain
+/// stops the conversion, and so do the other ways of `console` to print.
+/// The first line of a program is what it stops for and what it prints.
+#[test]
+fn printed_values_have_the_shape_node_shows() {
+    let programs = r##"none
+console.log("a"); console.log(`x${1}`); console.log();
+---
+plain; plain
+console.log("n", 3); console.log(3 as number);
+---
+task: Task { id: number, title: string, note: string | undefined }
+class Task { note?: string; constructor(public id: number, public title: string) {} }
+const task = new Task(1, "a"); console.log("t", task);
+---
+t: { id: number, title: string, note?: string }
+interface Task { id: number; title: string; note?: string }
+const make = (title: string): Task => ({ id: 1, title });
+const t = make("a"); console.log(t);
+---
+t: { title: string, id: number, note?: string }
+interface Task { id: number; title: string; note?: string }
+const t: Task = { title: "a", id: 1 }; console.log(t);
+---
+{ a: 1, b: [1, 2], c: null, d: "x" }: { a: number, b: number[], c: null, d: string }
+console.log({ a: 1, b: [1, 2], c: null, d: "x" });
+---
+xs: string[]
+const xs = ["a", "b"]; console.log(xs);
+---
+stop console.log of a Map
+console.log(new Map([["a", 1]]));
+---
+stop console.log of a Set
+console.log("s", new Set([1]));
+---
+stop console.table
+console.table([{ a: 1 }]);
+---
+stop console.log of a text with `%`
+console.log("%s is", 1);
+---
+plain
+console.log("100%", 1);
+---
+data: any
+const data = JSON.parse("{}"); console.log(data);
+---
+stop console.log of a value of the type any
+class A { x = 1 }
+function show(v: any): void { console.log(v); }
+show(new A());
+---
+err.message: any
+try { JSON.parse("{"); } catch (err: any) { console.error("bad", err.message); }
+---
+find(1): { id: number } | undefined
+interface T { id: number }
+const all: T[] = [{ id: 1 }];
+const find = (id: number): T | undefined => all.find((t) => t.id === id);
+console.log(find(1));
+---
+new Date(0): Date
+console.log("at", new Date(0));
+---
+stop console.log as a value
+[1, 2].forEach(console.log);
+---
+none
+const out = (say: (s: string) => void): void => say("x");
+out(console.log);
+---
+counts: { [key: string]: number }
+const counts: Record<string, number> = {}; counts["a"] = 1; console.log(counts);
+---
+stop console.log of an object of the class Animal or of one below it
+class Animal { name = "a" } class Dog extends Animal { age = 1 }
+const a: Animal = new Dog(); console.log(a);
+---
+d: Dog { name: string, age: number }
+class Animal { name = "a" } class Dog extends Animal { age = 1 }
+const d = new Dog(); console.log(d);
+---
+stop console.log of an object of the class Task, which may be one JSON.parse made
+class Task { id = 1 }
+const list = JSON.parse("[]") as Task[]; console.log(list);
+---
+stop console.log of an object whose `note` may be missing or undefined
+interface T { id: number; note?: string }
+const make = (note?: string): T => ({ id: 1, note });
+console.log(make());
+---
+t: { id: number, at: string, note?: string }
+interface T { id: number; note?: string; at: string }
+const t: T = { id: 1, at: "x" }; t.note = "a"; console.log(t);
+---
+t: { id: number, at: string, note?: string }
+interface T { id: number; at: string; note?: string }
+const t: T = { id: 1, at: "x" }; t.note = "a"; console.log(t);
+---
+stop console.log of a function
+console.log(String);
+---
+stop console.log of an object with a function
+console.log({ run() {} });
+---
+stop console.log of a value of the type T
+function show<T>(x: T): void { console.log(x); }
+show(1);
+---
+...xs: string[]
+const xs: string[] = ["a"]; console.log(...xs);
+---
+stop console.log of an object, where the program has `Object.create`
+const o: Record<string, number> = Object.create(null); console.log(o);
+---
+stop console.log of an array that may have empty places
+const a: number[] = new Array(3); console.log(a);
+---
+a: number[]
+const a: number[] = new Array(3).fill(0); console.log(a);
+---
+stop console.log of a value of the type 1n
+console.log(1n);
+---
+stop util.inspect; inspect({ a: 1 }): any
+import { inspect } from "node:util"; console.log(inspect({ a: 1 }));
+---
+stop console.log of one of several objects
+const s: { kind: "a"; x: number } | { kind: "b" } = JSON.parse("{}"); console.log(s);
+---
+p: any; join("a", "b"): any; process.env.HOME: any
+import path, { join } from "node:path"; const p = path.resolve("a"); console.log(p); console.log("x", join("a", "b"));
+console.log("h", process.env.HOME);
+---
+text: any; line: any; text.split("\n").map((l) => l.trim()): any
+import { resolve } from "path"; const text = resolve("a"); console.log(text);
+for (const line of text.split("\n")) console.log(line);
+console.log(text.split("\n").map((l) => l.trim()));
+---
+stop console.log of a value of the type any
+import * as fs from "fs"; console.log(fs.readFileSync("a"));
+---
+stop console.log of a value of the type any
+import { resolve } from "path"; class A { x = 1 }
+console.log(resolve("a").split("/").map((l) => new A()));
+---
+stop console.log of a value of the type any
+import * as fs from "fs"; console.log(fs.statSync("a"));
+---
+fs.statSync("a").size: any
+import * as fs from "fs"; console.log(fs.statSync("a").size);
+---
+stop console.log of a value of the type any
+console.log(process.env);
+---
+this.at: any
+import path from "path";
+class R { private at = path.join("a", "b"); print(): void { console.log(this.at); } }
+new R().print();
+---
+name("a"): any
+import path from "path";
+function name(p: string) { return path.basename(p); }
+console.log(name("a"));
+---
+stop console.log of a value of the type any
+class A { x = 1 }
+function name(): any { return new A(); }
+console.log(name());
+---
+answer: any
+import * as readline from "readline"; const rl = readline.createInterface({ input: process.stdin });
+rl.question("?", (answer) => { console.log(answer); rl.close(); });
+---
+stop console.log of an object, where the program has `Object.assign`
+interface T { id: number; note?: string; at: string }
+const t: T = { id: 1, at: "x" }; Object.assign(t, { note: "a" }); console.log(t);
+---
+stop chalk; chalk.red("a"): any
+import chalk from "chalk"; console.log(chalk.red("a"));
+---
+stop console.log of a value of the type any
+class A { x = 1 }
+let v: any = JSON.parse("1"); v = new A(); console.log(v);
+---
+t: { title: string, id: number, note?: string }
+interface Task { id: number; title: string; note?: string }
+const make = (title: string): Task => ({ title, id: 1 });
+const t = make("a"); console.log(t);
+---
+stop console.log of an object whose keys main.ts:2 writes in another order
+interface Task { id: number; title: string }
+const all = [{ title: "a", id: 1 }, ...(JSON.parse("[]") as Task[])]; console.log(all[0] as Task);
+---
+stop console.log of an object whose keys main.ts:3 writes in another order
+interface Task { id: number; title: string }
+const a: Task = { title: "a", id: 1 };
+const b: Task = { id: 1, title: "a" }; console.log(a, b);
+---
+stop console.log of an object whose `note` is set later
+interface T { id: number; note?: string; at: string }
+const all: T[] = [{ id: 1, note: "b", at: "x" }, { id: 2, at: "y" }];
+for (const t of all) { t.note = "a"; console.log(t); }
+---
+cmd: any; args: any; env.HOME: any
+import { resolve } from "path"; const [, , cmd, ...args] = resolve("a").split("/"); console.log(cmd); console.log(args);
+const { env } = process; console.log(env.HOME);
+---
+name: any; v: any
+const data = JSON.parse("{}"); const { name, more: { at = "x" } } = data; console.log(name);
+for (const [k, v] of Object.entries(data)) console.log(k, v);
+---
+stop console.log of a value of the type any, where the program puts objects of its own into one
+class Task { id = 1 }
+const db = JSON.parse("{}"); db.tasks.push(new Task()); console.log(db);
+---
+stop crypto.randomUUID; id: any
+import { randomUUID } from "crypto"; const id = randomUUID(); console.log(id);
+---
+stop console.log of a value of many parts
+interface A { a: D; b: D; c: D; d: D; e: D; f: D; g: D; h: D } interface D { a: E; b: E; c: E; d: E; e: E; f: E; g: E; h: E }
+interface E { first: number; second: number; third: number }
+const e: E = { first: 1, second: 2, third: 3 }; const d: D = { a: e, b: e, c: e, d: e, e: e, f: e, g: e, h: e };
+const a: A = { a: d, b: d, c: d, d: d, e: d, f: d, g: d, h: d }; console.log(a);
+---
+stop console.log of a module
+import * as self from "./main"; export const a = 1; console.log(self);
+---
+stop console.log of an array that may be the match of a pattern
+const m: string[] = "a1".match(/a(\d)/)!; console.log(m);
+---
+w: string[]
+const w: string[] = "a b".match(/\w/g) ?? []; console.log(w, w.length);
+---
+stop console.log of an object that may be the groups of a match
+const g: Record<string, string> = "a1".match(/a(?<n>\d)/)!.groups!; console.log(g);
+---
+g: { [key: string]: string }
+const g: Record<string, string> = { ...("a1".match(/a(?<n>\d)/)!.groups) }; console.log(g);
+---
+stop console.log of an object whose `b` is set later
+interface T { a: number; b?: string; c?: string } const t: T = { a: 1 };
+const set = (k: "b" | "c", v: string) => { t[k] = v; }; set("c", "x"); set("b", "y"); console.log(t);
+---
+stop console.log of an object, where the program has `(t as any).z`
+interface T { a: number } const t: T = { a: 1 }; (t as any).z = 2; console.log(t);
+---
+stop console.log of an object of the class A, which may be one of the class B
+class A { x = 1 } class B { x = 2 } const a: A = new B(); console.log(a);
+---
+stop console.log of an array that may have empty places
+const xs = [1, 2, 3]; delete xs[1]; console.log(xs);
+---
+stop console.log of an array that may have empty places
+console.log([, 1]);
+---
+grid: number[][]
+const grid: number[][] = [[1]]; grid[0][0] = 2; grid[0].length = 0; console.log(grid);
+---
+JSON.parse("[[1]]")[0][last]: any
+const last = [1].length - 1; console.log(JSON.parse("[[1]]")[0][last]);
+---
+all: any
+const all = JSON.parse("[]"); const words: string[] = ["a"]; all.push(words); console.log(all);"##;
+    let dir = tempfile::tempdir().unwrap();
+    let mut wrong = Vec::new();
+    for (i, program) in programs.split("\n---\n").enumerate() {
+        let (want, code) = program.split_once('\n').unwrap();
+        let src = dir.path().join(i.to_string());
+        let (stops, _) = node_only(&src, &[("main.ts", code)]);
+        let prints = extract_ts(&src).unwrap().prints.into_iter().map(|p| {
+            let shapes = p.shapes.iter();
+            let shapes: Vec<String> = shapes.map(|s| format!("{}: {}", s.text, s.shape)).collect();
+            if shapes.is_empty() {
+                return "plain".to_string();
+            }
+            shapes.join(", ")
+        });
+        let stops = stops.into_iter().map(|stop| format!("stop {stop}"));
+        let got = stops.chain(prints).collect::<Vec<_>>().join("; ");
+        let got = if got.is_empty() { "none" } else { &got };
+        if got != want {
+            wrong.push(format!("{code}\nwant {want}\ngot  {got}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
 }
