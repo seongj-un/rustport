@@ -14,6 +14,7 @@ import path from "node:path";
 import ts from "typescript";
 
 import { readsDates } from "./date_reads.mjs";
+import { reachedUnits } from "./reach.mjs";
 import { shownShapes, untypedValues } from "./json_shapes.mjs";
 
 const SCHEMA_VERSION = 2;
@@ -3476,14 +3477,10 @@ for (let before = -1; before !== left.length;) {
 // call that follows the machine's locale is converted as `en-US`, with a
 // note where it runs. A local date is a note too when the program reads no
 // `Date` at all (issue #236).
-const reached = new Set();
-const pending = topLevelFacts.flatMap((facts) => [...facts.calls]);
-while (pending.length > 0) {
-  const decl = pending.pop();
-  if (reached.has(decl) || !units.has(decl)) continue;
-  reached.add(decl);
-  pending.push(...units.get(decl).facts.calls);
-}
+const reached = reachedUnits({
+  checker, units, isProjectFile, namedSymbol, targetSymbol, constructionUnit,
+  topLevel: topLevelBodies.map((code, i) => ({ code, calls: topLevelFacts[i].calls })),
+});
 let datesRead;
 const isOwnFile = (sf) => inside(sf.fileName, root);
 const readsDate = () => (datesRead ??= readsDates({ checker, isOwnFile, fsFunctionName, sources: program.getSourceFiles().filter(isOwnFile) }));
