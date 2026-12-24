@@ -1737,15 +1737,17 @@ fn top_level_destructuring_binds_a_constant_for_each_name() {
         ]
     );
     assert_eq!(program.unsupported.len(), 1, "{:?}", program.unsupported);
-    assert_eq!(program.unsupported[0].construct, "overload signature");
+    assert_eq!(
+        program.unsupported[0].construct,
+        "name declared without a value (box)"
+    );
 }
 
 /// Declarations the rules have no place for are listed with their reason.
 #[test]
 fn top_level_variables_without_a_place_are_listed() {
-    let program = read_main(
-        "var twice = 1;\nvar twice = 2;\ndeclare let ambient: number;\nconst {} = { a: 1 };\nexport const ok = 1;\n",
-    );
+    let program =
+        read_main("var twice = 1;\nvar twice = 2;\n\nconst {} = { a: 1 };\nexport const ok = 1;\n");
     let found: Vec<(u32, &str)> = program
         .unsupported
         .iter()
@@ -1756,11 +1758,170 @@ fn top_level_variables_without_a_place_are_listed() {
         [
             (1, "top-level var declared more than once"),
             (2, "top-level var declared more than once"),
-            (3, "declare let or var"),
             (4, "top-level destructuring that binds no name"),
         ]
     );
     assert_eq!(constants(&program).len(), 1);
+}
+
+/// Issue #265: what a program only declares has its value from whatever
+/// runs it. It is no item, and where the program reads it is listed, but
+/// for the names the runtime has.
+#[test]
+fn names_declared_without_a_value_are_listed_where_they_are_read() {
+    let program = read_main(
+        "declare const process: { argv: string[] };
+declare const console: { log(...xs: unknown[]): void };
+declare const VERSION: string;
+declare let counter: number;
+declare var unread: number;
+declare function now(): number;
+declare class Buf { size: number; static of(n: number): Buf }
+declare namespace Host { const name: string }
+declare type Row = { n: number };
+declare interface Col { n: number }
+const args = process.argv.slice(2);
+function banner(): string { return `v${VERSION}`; }
+function unused(row: Row, col: Col): number { return now() + row.n + col.n; }
+const made = new Buf().size + counter;
+class Big extends Buf { more = { VERSION, unread: 1 }; }
+function own(VERSION: string): string { return VERSION; }
+console.log(banner(), args.length, made, Host.name, new Big().size, own(\"a\"));
+",
+    );
+    let names: Vec<&str> = program.modules[0].items.iter().map(Item::name).collect();
+    assert_eq!(
+        names,
+        [
+            "Row", "Col", "args", "banner", "unused", "made", "Big", "own"
+        ]
+    );
+    let reads = |name: &str| format!("name declared without a value ({name})");
+    let found: Vec<(u32, String)> = listed(&program)
+        .into_iter()
+        .map(|(line, construct)| (line, construct.to_string()))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            (8, "namespace".to_string()),
+            (12, reads("VERSION")),
+            (14, reads("Buf")),
+            (14, reads("counter")),
+            (15, reads("Buf")),
+            (15, reads("VERSION")),
+            (17, reads("Host")),
+        ]
+    );
+    assert_eq!(
+        program.notes,
+        [
+            "main.ts:13: now: 선언만 있고 값이 없는 이름이지만 진입점에서 닿지 않는 함수에만 있어 멈추지 않습니다"
+        ]
+    );
+    // `process` is Node's own, declared or not: reading its arguments does
+    // nothing else, so `args` needs no place in the order.
+    let args = &constants(&program)[0];
+    assert_eq!((args.0.as_str(), args.3), ("args", false));
+
+    // A pattern declares each of its names.
+    let program = read_main(
+        "declare const { VERSION, at: { day } }: { VERSION: string; at: { day: number } };
+const { own } = { own: 1 };
+console.log(VERSION, day, own);
+",
+    );
+    let names: Vec<&str> = program.modules[0].items.iter().map(Item::name).collect();
+    assert_eq!(names, ["own"]);
+    assert_eq!(
+        listed(&program),
+        [(3, reads("VERSION").as_str()), (3, reads("day").as_str())]
+    );
+}
+
+/// Issue #265: the same for the globals of a `.d.ts` file and of `declare
+/// global`, and for an exported name read in another file. A name the
+/// program has itself is its own.
+#[test]
+fn globals_of_declaration_files_are_listed_where_they_are_read() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, text) in [
+        (
+            "globals.d.ts",
+            "declare const BUILD: string, LEVEL: number;\ndeclare function trace(text: string): void;\ndeclare module \"pkg\" { export const inner: number }\n",
+        ),
+        (
+            "more.d.ts",
+            "export const hidden: number;\ndeclare global { var FLAG: boolean; interface Seen { n: number } }\n",
+        ),
+        (
+            "lib.ts",
+            "export declare const TAG: string;\ndeclare global { var seen: number }\nexport const ok = 1;\n",
+        ),
+        (
+            "main.ts",
+            "import * as lib from \"./lib.ts\";
+import { TAG as tag, ok } from \"./lib.ts\";
+const hidden = 1;
+const inner = 2;
+const options: any = { BUILD, LEVEL: 3 };
+function show(BUILD: string): string { return BUILD; }
+const { BUILD: renamed } = options;
+console.log(options.BUILD, options.trace(1), hidden, inner, show(\"a\"), renamed);
+if (FLAG) trace(tag);
+let kind: typeof tag | undefined;
+setTimeout(() => console.log(lib.TAG, lib.ok, ok, kind, seen), 1);
+",
+        ),
+    ] {
+        fs::write(dir.path().join(name), text).unwrap();
+    }
+    let program = extract_ts(dir.path()).unwrap_or_else(|e| panic!("{e:?}"));
+    let found: Vec<(&str, u32, &str)> = program
+        .unsupported
+        .iter()
+        .filter(|u| u.file == "main.ts")
+        .map(|u| (u.construct.as_str(), u.line, u.excerpt.as_str()))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("name declared without a value (BUILD)", 5, "BUILD"),
+            ("name declared without a value (FLAG)", 9, "FLAG"),
+            ("name declared without a value (trace)", 9, "trace"),
+            ("name declared without a value (tag)", 9, "tag"),
+            ("name declared without a value (TAG)", 11, "TAG"),
+            ("name declared without a value (seen)", 11, "seen"),
+        ]
+    );
+    let lib = program.module("lib.ts").unwrap();
+    let names: Vec<&str> = lib.items.iter().map(Item::name).collect();
+    assert_eq!(names, ["ok"]);
+
+    // A reference to the file changes nothing.
+    fs::write(
+        dir.path().join("main.ts"),
+        "/// <reference path=\"./globals.d.ts\" />
+console.log(BUILD, LEVEL.toFixed(1), setTimeout);
+export function unused(): void { trace(\"a\"); }
+",
+    )
+    .unwrap();
+    let program = extract_ts(dir.path()).unwrap_or_else(|e| panic!("{e:?}"));
+    let found: Vec<(&str, u32)> = program
+        .unsupported
+        .iter()
+        .filter(|u| u.file == "main.ts")
+        .map(|u| (u.construct.as_str(), u.line))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("name declared without a value (BUILD)", 2),
+            ("name declared without a value (LEVEL)", 2),
+        ]
+    );
+    assert!(program.notes[0].starts_with("main.ts:3: trace: 선언만 있고"));
 }
 
 /// Issue #155: a first value that reads what the program changes, or does
@@ -1947,12 +2108,20 @@ const args = process.argv.slice(2);
 const x: RustportNode = { mine: "a" };
 "#,
     );
-    // The `process` of the project is a constant too.
-    let all = constants(&program);
-    let args = all.iter().find(|(name, ..)| name == "args");
+    // `process` itself is no constant of the project (issue #265), and
+    // `RustportNode` is the project's own.
+    let types: Vec<(String, String)> = constants(&program)
+        .into_iter()
+        .map(|(name, ty, ..)| (name, shown(&ty)))
+        .collect();
     assert_eq!(
-        args.map(|(_, ty, ..)| shown(ty)).as_deref(),
-        Some("number[]")
+        types,
+        owned(&[("args", "number[]"), ("x", "@RustportNode")])
+    );
+    let x = &constants(&program)[1].1;
+    assert!(
+        matches!(x, Type::Named { file, .. } if file == "main.ts"),
+        "{x:?}"
     );
 
     let dir = tempfile::tempdir().unwrap();
