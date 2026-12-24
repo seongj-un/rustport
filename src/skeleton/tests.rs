@@ -3222,16 +3222,33 @@ fn a_generic_named_tuple_is_a_list_in_json() {
         class
     };
     let text = || ir_kind("string");
-    let value = serde_json::json!({"kind": "type_param", "name": "T"});
+    let param = |name: &str| serde_json::json!({"kind": "type_param", "name": name});
+    let odd = ["S", "S2", "SerializeTuple", "Result"];
     let items = vec![
         tuple(
             "Entry",
             1,
             &["K", "T"],
-            vec![field("name", text()), field("value", value)],
+            vec![field("name", text()), field("value", param("T"))],
         ),
         tuple("Mark", 2, &["T"], vec![field("label", text())]),
         tuple("Plain", 3, &[], vec![field("label", text())]),
+        // The method's own parameter is called `S` too.
+        tuple(
+            "Pair",
+            4,
+            &["T", "S"],
+            vec![field("first", param("T")), field("second", param("S"))],
+        ),
+        tuple("Only", 5, &["S"], vec![field("value", param("S"))]),
+        tuple(
+            "Odd",
+            6,
+            &odd,
+            (odd.iter())
+                .map(|name| field(&format!("in_{}", name.to_lowercase()), param(name)))
+                .collect(),
+        ),
     ];
     let s = generate(&ir_program("python", "main.py", items), "demo");
     let code = declarations(&s);
@@ -3247,6 +3264,10 @@ fn a_generic_named_tuple_is_a_list_in_json() {
             "impl serde::Serialize for Plain {{\n{head}        let mut items = s.serialize_tuple(1)?;\n"
         ),
         "#[derive(Debug, Clone, PartialEq)]\npub struct Mark<T> {\n    pub label: String,\n    pub unused_params: std::marker::PhantomData<T>,\n}".to_string(),
+        "impl<T, S> serde::Serialize for Pair<T, S> where T: serde::Serialize, S: serde::Serialize {\n    fn serialize<S2: serde::Serializer>(&self, s: S2) -> Result<S2::Ok, S2::Error> {\n".to_string(),
+        "impl<S> serde::Serialize for Only<S> where S: serde::Serialize {\n    fn serialize<S2: serde::Serializer>(".to_string(),
+        "impl<S, S2, SerializeTuple, Result2> serde::Serialize for Odd<S, S2, SerializeTuple, Result2> ".to_string(),
+        "    fn serialize<S3: serde::Serializer>(&self, s: S3) -> Result<S3::Ok, S3::Error> {\n".to_string(),
     ] {
         assert!(code.contains(&expect), "{expect}\n{code}");
     }

@@ -2776,8 +2776,13 @@ fn struct_code(
             items.iter().map(|f| f.ty.owned()),
             "serde::Serialize",
         );
+        // The method's own parameter: one of the type may have its name,
+        // which Rust refuses (E0403). The other names of the body are safe:
+        // no parameter is called `Result` (`name_params`), and the `use`
+        // hides one called `SerializeTuple`, which the body does not name.
+        let out = names::unique("S".to_string(), |n| type_params.iter().any(|p| p == n));
         code.push_str(&format!(
-            "\n/// `json.dumps` writes a NamedTuple as a list of its fields.\nimpl{bounded} serde::Serialize for {name}{generics}{bounds} {{\n    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {{\n        use serde::ser::SerializeTuple;\n        let mut items = s.serialize_tuple({})?;\n",
+            "\n/// `json.dumps` writes a NamedTuple as a list of its fields.\nimpl{bounded} serde::Serialize for {name}{generics}{bounds} {{\n    fn serialize<{out}: serde::Serializer>(&self, s: {out}) -> Result<{out}::Ok, {out}::Error> {{\n        use serde::ser::SerializeTuple;\n        let mut items = s.serialize_tuple({})?;\n",
             items.len()
         ));
         for f in items {
