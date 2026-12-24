@@ -2099,6 +2099,69 @@ console.log([new A(\"\"), new B(\"\"), new C(\"\"), new D(\"\"), new E(\"\"), ne
     assert_eq!(name("Alone"), None);
 }
 
+/// Review of PR #249: a pattern that takes a getter's value runs the getter
+/// also at the top level and in the parameters.
+#[test]
+fn a_pattern_outside_a_body_runs_the_getters_it_reads() {
+    let id = "class Id {
+  n = 0;
+  get next() { this.n += 1; if (this.n > 9) throw new Error(\"full\"); return this.n; }
+}
+";
+    let program = read_main(&format!(
+        "{id}const id = new Id();
+const still = new Id();
+const {{ next }} = id;
+const {{ n }} = still;
+const f = ({{ next }}: Id) => next;
+function g(box: number, {{ id: {{ next: n = 1 }} }}: {{ id: Id }}) {{ return n + box; }}
+function each(ids: Id[]) {{ return ids.map(({{ next }}) => next); }}
+function loop(ids: Id[]) {{ for (const {{ next }} of ids) console.log(next); }}
+function none({{ n }}: Id) {{ return n; }}
+console.log(next, n, f(id), g(1, {{ id }}), each([id]), none(id));
+"
+    ));
+    let state: Vec<(String, bool)> = constants(&program)
+        .into_iter()
+        .map(|(name, _, mutated, _)| (name, mutated))
+        .collect();
+    let state: Vec<(&str, bool)> = state.iter().map(|(n, m)| (n.as_str(), *m)).collect();
+    assert_eq!(
+        state,
+        [
+            ("id", true),
+            ("still", false),
+            ("next", false),
+            ("n", false)
+        ]
+    );
+    let facts = |name: &str| {
+        let f = function_of(&program, name);
+        let mutated: Vec<bool> = f.params.iter().map(|p| p.mutated).collect();
+        (mutated, f.throws)
+    };
+    assert_eq!(facts("f"), (vec![true], true));
+    assert_eq!(facts("g"), (vec![false, true], true));
+    assert_eq!(facts("each"), (vec![true], true));
+    assert_eq!(facts("loop"), (vec![true], true));
+    assert_eq!(facts("none"), (vec![false], false));
+
+    let program = read_main(
+        "class Clock { get hour() { return new Date().getHours(); } }
+const { hour } = new Clock();
+console.log(hour);
+",
+    );
+    let local = "local time outside the v1 range";
+    assert_eq!(
+        listed(&program),
+        [
+            (1, format!("{local} (Date.getHours)").as_str()),
+            (1, format!("{local} (new Date())").as_str())
+        ]
+    );
+}
+
 /// Issue #156: `const same = table.add(1)` is `table` when the method
 /// returns `this`, and `Table.all` one object whatever its other name.
 #[test]

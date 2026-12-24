@@ -1309,6 +1309,16 @@ function callbackUnit(e) {
   return fn !== undefined && units.has(fn) && ts.isFunctionLike(fn) ? fn : undefined;
 }
 
+/** The accessor that taking `el` out of an object reads (`const { size } =
+ * box`), if it is one. */
+function boundAccessor(el) {
+  if (!ts.isObjectBindingPattern(el.parent) || el.dotDotDotToken) return undefined;
+  const key = el.propertyName ?? el.name;
+  if (!ts.isIdentifier(key) && !ts.isStringLiteralLike(key)) return undefined;
+  const symbol = checker.getPropertyOfType(checker.getTypeAtLocation(el.parent), key.text);
+  return symbol !== undefined && symbol.flags & ts.SymbolFlags.Accessor ? symbol : undefined;
+}
+
 /** What a unit does directly: throws not caught inside, calls, and
  * changes to `this`, to its parameters and to module constants.
  *
@@ -1463,9 +1473,8 @@ function scanUnit(body, params, unit) {
     const root = rootName(e);
     if (root !== undefined && !isProjectFile(declarationOf(namedSymbol(root))?.getSourceFile())) facts.effects = true;
   };
-  // `decl`, called on `receiver`, can change what the receiver is part of.
-  const calledOn = (receiver, decl) => {
-    const v = value(receiver);
+  // `decl`, called on `v`, can change what `v` is part of.
+  const calledOn = (v, decl) => {
     // Not a part of anything the unit changes.
     if (v === undefined || v.copy) return;
     for (const who of owners(v)) {
@@ -1479,28 +1488,38 @@ function scanUnit(body, params, unit) {
   };
   // Reading `box.size` or assigning to it runs the getter or the setter
   // (issue #156), as a call does; `const { size } = box` runs the getter.
-  const runsAccessor = (symbol, kind, caught, receiver) => {
+  const runsAccessor = (symbol, kind, caught, on) => {
     for (const decl of symbol?.declarations ?? []) {
       if (decl.kind !== kind || !units.has(decl)) continue;
       facts.calls.add(decl);
       if (!caught) facts.callees.add(decl);
-      if (receiver) calledOn(receiver, decl);
+      calledOn(on, decl);
     }
   };
+  // What the value a pattern takes apart is part of.
+  const takenApart = (pattern) => {
+    let of = pattern.parent;
+    while (ts.isBindingElement(of)) of = of.parent.parent;
+    if (ts.isParameter(of)) {
+      return of.parent === unit ? { who: `arg${unit.parameters.indexOf(of)}`, copy: false } : elementsGiven.get(of);
+    }
+    if (of.initializer) return value(of.initializer);
+    const loop = of.parent.parent;
+    return ts.isForOfStatement(loop) ? element(value(loop.expression)) : undefined;
+  };
+  // The parameters of callbacks, and what they are given.
+  const elementsGiven = new Map();
   const visit = (node, caught) => {
     if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
       const symbol = checker.getSymbolAtLocation(ts.isPropertyAccessExpression(node) ? node.name : node.argumentExpression);
       if (symbol !== undefined && symbol.flags & ts.SymbolFlags.Accessor) {
-        if (targets.has(node)) runsAccessor(symbol, ts.SyntaxKind.SetAccessor, caught, node.expression);
-        if (targets.get(node) ?? true) runsAccessor(symbol, ts.SyntaxKind.GetAccessor, caught, node.expression);
+        if (targets.has(node)) runsAccessor(symbol, ts.SyntaxKind.SetAccessor, caught, value(node.expression));
+        if (targets.get(node) ?? true) runsAccessor(symbol, ts.SyntaxKind.GetAccessor, caught, value(node.expression));
       }
     }
     if (ts.isBindingElement(node) && ts.isObjectBindingPattern(node.parent) && !node.dotDotDotToken) {
-      const key = node.propertyName ?? node.name;
-      if (ts.isIdentifier(key)) {
-        runsAccessor(checker.getPropertyOfType(checker.getTypeAtLocation(node.parent), key.text), ts.SyntaxKind.GetAccessor, caught,
-          node.parent.parent.initializer);
-      }
+      const symbol = boundAccessor(node);
+      if (symbol !== undefined) runsAccessor(symbol, ts.SyntaxKind.GetAccessor, caught, takenApart(node.parent));
     }
     // Every unit this code can run: called (also inside `try`) or passed
     // as a value (`items.map(format)`), for what the entry point reaches.
@@ -1555,7 +1574,9 @@ function scanUnit(body, params, unit) {
           }
           if (!ts.isArrowFunction(argument) && !ts.isFunctionExpression(argument)) continue;
           argument.parameters.forEach((p, i) => {
-            if (!(i === 0 && accumulating)) bind(p.name, elements);
+            if (i === 0 && accumulating) return;
+            bind(p.name, elements);
+            elementsGiven.set(p, elements);
           });
         }
       }
@@ -1582,7 +1603,7 @@ function scanUnit(body, params, unit) {
       if (decl !== undefined) {
         if (!caught) facts.callees.add(decl);
         if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)) {
-          calledOn(node.expression.expression, decl);
+          calledOn(value(node.expression.expression), decl);
         }
         // Passed where the callee changes its parameter (worked out below).
         (node.arguments ?? []).forEach((argument, index) => {
@@ -1682,9 +1703,9 @@ function functionOf(node, name, exported, outer, asItem = false) {
   }
   // Scanned once every unit is known (below `modules`). Parameter default
   // values run with the body (`function stamp(now = new Date())`, issue
-  // #35).
+  // #35), and so do the getters a pattern reads.
   const body = [
-    ...node.parameters.filter((p) => p.initializer !== undefined).map((p) => p.initializer),
+    ...node.parameters.flatMap((p) => [...(p.initializer ? [p.initializer] : []), ...(ts.isIdentifier(p.name) ? [] : [p.name])]),
     ...(node.body ? [node.body] : []),
   ];
   units.set(node, { fn, facts: null, method: null, body, params: node.parameters.filter((p) => ts.isIdentifier(p.name)) });
@@ -2751,7 +2772,8 @@ function topLevelPattern(statement, decl, module, topLevel) {
     pattern.elements.forEach((el, index) => {
       if (ts.isOmittedExpression(el)) return;
       if (el.propertyName && ts.isComputedPropertyName(el.propertyName)) code.push(el.propertyName.expression);
-      if (el.initializer) code.push(el.initializer);
+      if (boundAccessor(el) !== undefined) code.push(el);
+      else if (el.initializer) code.push(el.initializer);
       const name = el.propertyName ?? el.name;
       const key = ts.isArrayBindingPattern(pattern) ? String(index) : ts.isComputedPropertyName(name) ? null : name.text;
       const from = sources.map((source) => ({ from: source.from, key: source.key === undefined ? key : source.key }));
