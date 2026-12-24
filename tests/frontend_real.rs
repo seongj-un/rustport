@@ -625,6 +625,402 @@ fn locale_calls_the_runtime_has_do_not_stop() {
     assert_eq!(got, want);
 }
 
+/// Issue #236: `new Date(year, month, ...)` needs the local time zone, but a
+/// date nothing in the program reads changes nothing it does. One read
+/// anywhere, or a place that hides a date from its type, stops as before.
+#[test]
+fn a_local_date_stops_only_where_the_program_reads_a_date() {
+    let head = r#"type Row = [Date, string, number];
+interface Named { name: string }
+interface Entry extends Named { at: Date }
+const day = (y: number, m: number, d: number): Date => new Date(y, m - 1, d);
+const rows: Row[] = [[day(2024, 1, 31), "a", 1], [day(2024, 2, 1), "b", 2]];
+const date: Date = day(2024, 3, 1);
+const entry: Entry = { at: date, name: "e" };
+const named: Named = { name: "n" };
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let local = format!(
+        "{} (new Date(year, month, ...))",
+        rustport::ir::LOCAL_TIME_OUTSIDE_V1
+    );
+    // The program's stops at the local date, and its notes.
+    let look = |name: &str, code: &str| {
+        let src = dir.path().join(name);
+        write(&src, "main.ts", &format!("{head}{code}\n"));
+        let program = extract_ts(&src).unwrap_or_else(|e| panic!("{code}: {e:?}"));
+        let stops = program.unsupported.iter();
+        let stops = stops.filter(|u| u.construct == local).count();
+        (stops, program.notes)
+    };
+    let put_away = [
+        r#"for (const row of rows) if (row[1] === "a") console.log(row[2]);"#,
+        "for (const [, name, n] of rows) console.log(name, n);",
+        r#"console.log(rows.filter((r) => r[2] > 1).map((r) => r[1]).join(","));"#,
+        "console.log(entry.name); entry.at = day(1, 2, 3);",
+        "const all: Row[] = []; for (const r of rows) all.push(r); console.log(all.length);",
+        "function total(xs: Row[]): number { let n = 0; for (const x of xs) n += x[2]; return n; }
+console.log(total(rows));",
+        "class Store { constructor(private rows: Row[], public at: Date) {} size(): number { return this.rows.length; } }
+console.log(new Store(rows, date).size());",
+        "const pick: Row = rows.length > 1 ? rows[0]! : rows[1]!; console.log(pick[1]);",
+        "function first<T>(xs: T[]): T { return xs[0]!; }
+console.log(first(rows)[1]);",
+        "const { name } = entry; console.log(name);",
+        "interface Lines { run(rows: Row[]): string }
+class Count implements Lines { constructor(public team: string) {} run(all: Row[]): string { return this.team + all.length; } }
+class Report { constructor(public lines: Lines) {} print(all: Row[]): void { console.log(this.lines.run(all)); } }
+new Report(new Count(\"n\")).print(rows);",
+        "abstract class Reader<T> { data: T[] = []; abstract toRow(s: string): T; read(): void { this.data = [\"a\"].map(this.toRow); } }
+class Rows extends Reader<Row> { toRow(s: string): Row { return [date, s, 1]; } }
+const reader = new Rows(); reader.read(); console.log(reader.data.length);",
+        "const some: { name: string; at?: Date } = { name: \"n\" }; console.log(some.name);",
+        "rows.forEach((r) => { console.log(r[1]); });",
+        "class Box<T> { constructor(private value: T) {} get(): T { return this.value; } }
+console.log(new Box(3).get());",
+        "class Bad extends Error { constructor(text: string) { super(text); this.name = \"Bad\"; } }
+console.log(new Bad(\"x\").message);",
+        "interface Opts { log?: (s: string) => void }
+function go(o: Opts): void { if (o.log) o.log(entry.name); if (!o.log) return; o.log && o.log(\"b\"); }
+go({ log: (s) => console.log(s) });",
+        "const twice = rows.map<Row>((r) => [r[0], r[1], r[2] * 2]); console.log(twice[0]![2]);",
+    ];
+    let blocks: Vec<String> = put_away
+        .iter()
+        .map(|code| format!("{{\n{code}\n}}"))
+        .collect();
+    // A top-level `let` and a destructured name (issue #155) as well.
+    let top = "let start = new Date(2024, 0, 1);\nconst [at, label] = [new Date(2024, 1, 1), \"a\"];\nconsole.log(label);\n";
+    let sum = format!("console.log(1{});", " + 1".repeat(1000));
+    let (stops, notes) = look("quiet", &format!("{top}{}\n{sum}", blocks.join("\n")));
+    assert_eq!(stops, 0);
+    assert_eq!(
+        notes,
+        [9, 10, 4].map(|line| {
+            format!(
+                "main.ts:{line}: new Date(year, month, ...): 지역 시각(v1 범위 밖)이지만 프로그램 어디에서도 Date 값을 읽지 않아 멈추지 않습니다. 크레이트에서는 js::Date이고 UTC로만 계산하므로 담긴 시각은 원본과 시간대만큼 다를 수 있습니다"
+            )
+        })
+    );
+    let reads = [
+        "console.log(date.getTime());",
+        "let start = new Date(2024, 0, 1); console.log(start.getTime());",
+        "const [at, label] = [new Date(2024, 1, 1), 1]; console.log(label, at);",
+        "export function unused(d: Date): number { return d.getTime(); }",
+        "console.log(date.getFullYear());",
+        "console.log(new Date(0).toISOString());",
+        "console.log(rows[0]![0] < rows[1]![0]);",
+        r#"if (date === entry.at) console.log("same");"#,
+        r#"const r = rows.find((x) => x[2] === 1); if (r === undefined) console.log("none");"#,
+        "const ms = Number(rows[0]![0]) - 1;",
+        "const ms = +date;",
+        r#"const s = "at " + date;"#,
+        "const s = `${date}`;",
+        "const s = `${rows[0]}`;",
+        r#"if (date) console.log("yes");"#,
+        "console.log(typeof date);",
+        "console.log(date instanceof Date);",
+        "console.log(rows);",
+        "class Store { static at: Date = date; }
+console.log(Store);",
+        "class Store { at: Date = date; show(): void { console.log(this); } }
+new Store().show();",
+        "const s = JSON.stringify(entry);",
+        "const s = String(date);",
+        "rows.sort((a, b) => a[2] - b[2]);",
+        r#"const s = rows[0]!.join(",");"#,
+        "rows.map(console.log);",
+        "const n = rows.reduce((n, r) => n + r[2], 0);",
+        r#"const m = new Map<string, Date>(); m.set("a", date);"#,
+        "declare function setTimeout(f: (d: Date) => void, ms: number, d: Date): void;
+setTimeout((d) => {}, 0, date);",
+        "class Mine extends Date {}
+const m = new Mine(0);",
+        "const copy = [...rows[0]!];",
+        "const copy = { ...entry };",
+        "const [first, ...rest] = rows[0]!;",
+        "for (const k in entry) console.log(k);",
+        "async function f(): Promise<Date> { return date; }",
+        "function f(): void { throw date; }",
+        // The type of the place the date goes to does not show it.
+        "const a: any = date; console.log(a);",
+        "const a: unknown = date; console.log(a);",
+        "const a: Named = entry; console.log(a);",
+        "function show(x: Named): void { console.log(x); }
+show(entry);",
+        "function get(): Named { return entry; }
+console.log(get());",
+        "const a: Named[] = []; a.push(entry); console.log(a);",
+        "const both = [entry, named]; console.log(both);",
+        "const one = rows.length > 1 ? entry : named; console.log(one);",
+        "const src: { name: string; at?: Date } = named; console.log(src);",
+        "function show<T>(x: T): void { console.log(x); }
+show(entry);",
+        "function each(xs: Row[], f: (r: Row) => void): void { for (const x of xs) f(x); }
+each(rows, (x: any) => console.log(x));",
+        "function each(xs: Row[], f: (r: Row) => void): void { for (const x of xs) f(x); }
+each(rows, console.log);",
+        "interface Shower { show(x: Entry): void }
+class Any implements Shower { show(x: any): void { console.log(x); } }
+const s: Shower = new Any(); s.show(entry);",
+        "function show(x: Entry): void;
+function show(x: any): void { console.log(x); }
+show(entry);",
+        "function isNamed(x: Named | Date): x is Named { return true; }
+if (isNamed(date)) console.log(date);",
+        r#"class Base { name = "b"; show(): void { console.log(this); } }
+class Dated extends Base { at: Date = date; }
+new Dated().show();"#,
+        "let last: Date | null = null;
+function keep(): void { last = date; }
+keep(); console.log(last);",
+        "const xs: (Date | null)[] = [null];
+function keep(): void { xs[0] = date; }
+xs[0] = null; keep(); console.log(xs[0]);",
+        "function f(d: Date): void { console.log(arguments[0]); }
+f(date);",
+        r#"const xs = JSON.parse("[1]").map(() => date); console.log(xs);"#,
+    ];
+    let wrong: Vec<&str> = std::thread::scope(|scope| {
+        let look = &look;
+        let parts: Vec<_> = reads
+            .chunks(reads.len().div_ceil(4))
+            .enumerate()
+            .map(|(part, codes)| {
+                scope.spawn(move || {
+                    let codes = codes.iter().enumerate();
+                    let missed =
+                        codes.filter(|(i, code)| look(&format!("{part}-{i}"), code).0 == 0);
+                    missed.map(|(_, code)| *code).collect::<Vec<&str>>()
+                })
+            })
+            .collect();
+        parts.into_iter().flat_map(|p| p.join().unwrap()).collect()
+    });
+    assert_eq!(wrong, [] as [&str; 0]);
+}
+
+/// The reviews of PR #257: ways to a date that the types of the values do
+/// not show. A method runs on another object, a literal takes in a function
+/// that hides a date, a type is the project's though it looks like the
+/// library's, and what takes too long to look at counts as read.
+#[test]
+fn a_date_the_types_do_not_show_counts_as_read() {
+    let head = r#"interface Named { name: string }
+interface Entry extends Named { at: Date }
+const date: Date = new Date(2024, 0, 1);
+const entry: Entry = { at: date, name: "e" };
+const quiet = (e: Entry): void => { console.log(e.name); };
+const loud = (e: Named): void => { console.log(JSON.stringify(e)); };
+"#;
+    let types = "export interface Entry { name: string; at?: Date }\n";
+    let nested = format!("const all = {}date{};", "[".repeat(100), "]".repeat(100));
+    let many: String = (0..100)
+        .map(|i| format!("interface K{i} {{ k: {i} }}\nfunction f{i}(b: Box<K{i}>): number {{ const c = b; return c.v.k; }}\n"))
+        .collect();
+    let many = format!("interface Box<T> {{ v: T; next: Box<Box<T>> | null }}\n{many}");
+    let chain: String = (1..500)
+        .map(|i| format!("class C{i} extends C{} {{ m{i} = 0; }}\n", i - 1))
+        .collect();
+    let chain = format!("class C0 {{ m0 = 0; }}\n{chain}");
+    let cases = [
+        (
+            "this of an object spread into another",
+            r#"const printable = { text(): string { return JSON.stringify(this); } };
+const row = { ...printable, at: date }; console.log(row.text());"#,
+        ),
+        (
+            "this of a borrowed method",
+            r#"class Plain { name = "p"; at: unknown = 0; show(): void { console.log(this.at); } }
+const row = { name: "r", at: date, show: new Plain().show }; row.show();"#,
+        ),
+        (
+            "this as a parameter",
+            r#"function show(this: Named): void { console.log(JSON.stringify(this)); }
+const row = { name: "r", at: date, show }; row.show();"#,
+        ),
+        (
+            "static this of the parent",
+            r#"class Base { static show(): void { console.log(this); } }
+class Dated extends Base { static at: Date = date; }
+Dated.show();"#,
+        ),
+        (
+            "functions in an array literal",
+            "for (const f of [quiet, loud]) f(entry);",
+        ),
+        (
+            "functions deeper in a literal",
+            "const all = { list: [quiet, loud] }; for (const f of all.list) f(entry);",
+        ),
+        (
+            "a method of a union",
+            r#"class Quiet { log(e: Entry): void { console.log(e.name); } }
+class Loud { log(e: Named): void { console.log(e); } }
+function run(l: Quiet | Loud): void { l.log(entry); }
+run(new Loud());"#,
+        ),
+        (
+            "a member behind a type parameter",
+            r#"function show<T extends { e: Named }>(x: T): void { console.log(x.e); }
+show({ e: entry });"#,
+        ),
+        (
+            "a parameter the type leaves out",
+            r#"const f = (e: Entry, i?: number, all?: unknown): void => { console.log(e.name, all); };
+const g: (e: Entry) => void = f; [entry].forEach(g);"#,
+        ),
+        (
+            "a type of a declaration file",
+            r#"import type { Entry as Kept } from "./types";
+const kept: Kept = { name: "k" }; kept.at = date; console.log(JSON.stringify(kept));"#,
+        ),
+        (
+            "a library type with a field of the program",
+            r#"interface Error { at?: Date }
+const e = new Error("x"); e.at = date; console.log(JSON.stringify(e));"#,
+        ),
+        (
+            "a call with type arguments left open",
+            r#"function tagger(tag: string) { return <T>(x: T): string => `${tag}`; }
+const f = tagger(date.toISOString())<string>; console.log(f("x"));"#,
+        ),
+        (
+            "a module loaded by a name",
+            r#"const name = "./main.ts"; const all = await import(name); console.log(all.date);"#,
+        ),
+        (
+            "members only a type parameter knows",
+            r#"function dump<T>(x: Readonly<T>): void { console.log(JSON.stringify(x)); }
+dump(entry);"#,
+        ),
+        (
+            "a mapped type of the program",
+            r#"type Same<T> = { [K in keyof T]: T[K] };
+class Box<T> { constructor(public all: Same<T>[]) {} show(): void { console.log(JSON.stringify(this.all)); } }
+new Box([entry]).show();"#,
+        ),
+        (
+            "a method behind an optional member",
+            r#"class Plain { at: unknown = 0; show(): void { console.log(this.at); } }
+const hooks: { show?: () => void } = new Plain();
+const row = { at: date, show: hooks.show }; row.show?.();"#,
+        ),
+        (
+            "a method behind unknown",
+            r#"class Plain { at: unknown = 0; show(): void { console.log(this.at); } }
+const holder: { show: unknown } = new Plain();
+const row = { at: date, show: holder.show as (() => void) | undefined }; row.show?.();"#,
+        ),
+        (
+            "a method behind a type parameter",
+            r#"class Plain { at: unknown = 0; show(): void { console.log(this.at); } }
+function pick<T>(from: { show: T }): T { return from.show; }
+const row = { at: date, show: pick(new Plain()) }; row.show();"#,
+        ),
+        (
+            "a method taken by an assignment pattern",
+            r#"class Plain { at: unknown = 0; show(): void { console.log(this.at); } }
+let show = (): void => {}; ({ show } = new Plain());
+const row = { at: date, show }; row.show();"#,
+        ),
+        (
+            "a parent with an index signature",
+            r#"class Bag { [key: string]: unknown; show(): void { console.log(this.at); } }
+class Dated extends Bag { at: Date = date; }
+new Dated().show();"#,
+        ),
+        (
+            "a field of the type of this",
+            r#"class Base { peer?: this; show(): void { console.log(this.peer); } }
+class Dated extends Base { at: Date = date; }
+const d = new Dated(); d.peer = d; d.show();"#,
+        ),
+        (
+            "this from a method of the library",
+            r#"class Base { show(): void { console.log(this.valueOf()); } }
+class Dated extends Base { at: Date = date; }
+new Dated().show();"#,
+        ),
+        (
+            "a member an object spread does not show",
+            r#"const box: object = { run: loud };
+const row: { run?: (e: Entry) => void } = { ...box }; row.run?.(entry);"#,
+        ),
+        (
+            "methods lent by __proto__",
+            r#"class Plain { at: unknown = 0; show(): void { console.log(this.at); } }
+const row = { __proto__: new Plain(), at: date } as unknown as Plain; row.show();"#,
+        ),
+        (
+            "map with the type of its results",
+            "console.log([entry].map<Named>((e) => e));",
+        ),
+        (
+            "map with a type for the date",
+            "console.log([entry].map<unknown>((e) => { return e.at; }));",
+        ),
+        (
+            "map with a type and the name of a function",
+            r#"function self(e: Entry): Entry { return e; }
+const all = [entry].map<Named>(self); console.log(all);"#,
+        ),
+        (
+            "map of what has no date",
+            "console.log([1].map<Named>(() => entry));",
+        ),
+        (
+            "a parent that is a constant",
+            r#"class Base { show(): void {} }
+class Loud extends Base { at: unknown = 0; show(): void { console.log(this.at); } }
+const Parent: typeof Base = Loud;
+class Dated extends Parent { at: Date = date; }
+new Dated().show();"#,
+        ),
+        (
+            "a parent that a function gives",
+            r#"class Base { show(): void {} }
+function loud(b: typeof Base): typeof Base {
+  return class extends b { at: unknown = 0; show(): void { console.log(this.at); } };
+}
+class Dated extends loud(Base) { at: Date = date; }
+new Dated().show();"#,
+        ),
+        (
+            "a parent out of a list",
+            r#"class Base { show(): void {} }
+class Loud extends Base { at: unknown = 0; show(): void { console.log(this.at); } }
+const kinds: (typeof Base)[] = [Loud];
+class Dated extends kinds[0]! { at: Date = date; }
+new Dated().show();"#,
+        ),
+        ("100 array literals in one another", &nested),
+        ("types that make new types", &many),
+        ("500 classes in one another", &chain),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let local = format!(
+        "{} (new Date(year, month, ...))",
+        rustport::ir::LOCAL_TIME_OUTSIDE_V1
+    );
+    let missed: Vec<&str> = (0..)
+        .zip(cases)
+        .filter(|(i, (name, code))| {
+            let src = dir.path().join(i.to_string());
+            write(&src, "types.d.ts", types);
+            let (imports, code) = match code.split_once('\n') {
+                Some((first, rest)) if first.starts_with("import") => (first, rest),
+                _ => ("", *code),
+            };
+            write(&src, "main.ts", &format!("{imports}\n{head}{code}\n"));
+            let program = extract_ts(&src).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+            !program.unsupported.iter().any(|u| u.construct == local)
+        })
+        .map(|(_, (name, _))| name)
+        .collect();
+    assert_eq!(missed, [] as [&str; 0]);
+}
+
 /// The library's `Date` as a parameter, a return and a field is the
 /// runtime's `js::Date` (Copy, passed by value); before, the rules said
 /// "알 수 없는 타입 `Date`" and left the signature to the model. `object`
